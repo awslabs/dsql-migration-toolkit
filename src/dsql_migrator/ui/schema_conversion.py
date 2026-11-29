@@ -74,6 +74,7 @@ from dsql_migrator.core.converter import (
     identity_strategy_applies,
     is_composite_key_placeholder,
     is_name_collision_placeholder,
+    loss_severity,
     parse_target_primary_key,
     pg_view_ddl,
     rename_index_script,
@@ -142,6 +143,7 @@ logger = logging.getLogger(__name__)
 # external/test import (`from dsql_migrator.ui.schema_conversion import run_schema_apply` ...)
 # resolve unchanged.
 from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
+    PRIMARY_KEY_STRATEGY_LABELS,
     ApplierFactory,
     ApplyMode,
     ApplyObject,
@@ -168,6 +170,7 @@ from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
     applied_table_conversions,
     applied_view_ddls,
     apply_progress_text,
+    apply_unit_digest,
     build_apply_objects,
     build_composite_conversion,
     build_identity_conversion,
@@ -188,6 +191,7 @@ from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
     object_create_kind,
     object_statement_role,
     override_apply_objects,
+    primary_key_strategy_from_ddl,
     replace_confirmation_message,
     run_schema_apply,
     schema_apply_is_complete,
@@ -372,7 +376,7 @@ def generate_previews(
     Each selected object is paired with its converted target DDL. Order follows
     ``node_ids``; unknown or non-previewable nodes are skipped. ``stored_ddl_of``
     gives a table's stored script: one the primary-key picker made for another strategy
-    than the default brings that strategy's notes (:func:`stored_strategy_notes`).
+    than the default brings that strategy's notes (:func:`effective_table_notes`).
     """
     previews: list[DdlPreview] = []
     for node_id in node_ids:
@@ -390,22 +394,44 @@ def generate_previews(
                 and not is_name_collision_placeholder(preview.target_ddl)
             ):
                 table = _find_table(inventory, preview.object_name)
-                swap = (
-                    stored_strategy_notes(
-                        table, stored, source_type=source_type,
+                if table is not None:
+                    preview = replace(preview, warnings=tuple(effective_table_notes(
+                        table, preview.warnings, stored, source_type=source_type,
                         index_names=result.index_renames.get(table.name),
-                    )
-                    if table is not None
-                    else None
-                )
-                if swap is not None:
-                    removed, added = swap
-                    preview = replace(
-                        preview,
-                        warnings=[w for w in preview.warnings if w not in removed] + added,
-                    )
+                    )))
             previews.append(preview)
     return previews
+
+
+def effective_table_notes(
+    table: TableDef,
+    notes: "Sequence[ConversionWarning]",
+    stored: Optional[str],
+    *,
+    source_type: SourceType = SourceType.MYSQL,
+    index_names: "Optional[Mapping[str, str]]" = None,
+) -> list[ConversionWarning]:
+    """The notes the screen shows for ``table``: ``notes`` (its conversion's) with the
+    primary-key strategy's notes swapped for the strategy ``stored`` encodes
+    (:func:`stored_strategy_notes`), or ``notes`` as they are when there is nothing to
+    swap.
+
+    ``stored`` is the table's stored script when it is a stored-script table (the
+    caller's rule: an edit is stored for it, and its conversion is not a name-collision
+    placeholder), else ``None``. :func:`generate_previews` shows these, and anything else
+    that reports a table's notes must use them too: a stored script's own conversion
+    (:func:`applied_table_conversions`) copies the DEFAULT conversion's notes, so after a
+    Keep source PK pick it still says the key keeps its value generation. Cached like
+    :func:`stored_strategy_notes`; makes no connection."""
+    swap = (
+        stored_strategy_notes(table, stored, source_type=source_type, index_names=index_names)
+        if stored
+        else None
+    )
+    if swap is None:
+        return list(notes)
+    removed, added = swap
+    return [w for w in notes if w not in removed] + added
 
 
 def stored_strategy_notes(
@@ -435,6 +461,10 @@ def stored_strategy_notes(
     return None if swap is None else (list(swap[0]), list(swap[1]))
 
 
+# 1,024 entries, one per (table, stored script): only stored-script tables reach it (the
+# screen, and anything reporting notes through effective_table_notes), and Aurora DSQL caps
+# a database at 1,000 tables (core.assessor._MAX_TABLES_PER_DATABASE). More stored scripts
+# than that only cost a recomputation (two convert_table calls each), never a wrong note.
 @functools.lru_cache(maxsize=1024)
 def _stored_strategy_notes(
     table_json: str,
@@ -447,26 +477,31 @@ def _stored_strategy_notes(
     names = dict(index_names) or None
     # The strategy the stored script ENCODES, read from its CREATE TABLE whatever its
     # layout or age (a script stored by an earlier version, or before an index rename,
-    # renders differently today but keys the table the same way).
-    leading = composite_leading_from_ddl(table, stored)
-    if leading is not None:
+    # renders differently today but keys the table the same way) -- by the one reader of
+    # it (primary_key_strategy_from_ddl), so the notes and anything that names the
+    # strategy agree. None: no strategy applies to the table, so there is nothing to swap.
+    strategy = primary_key_strategy_from_ddl(table, stored)
+    if strategy is None:
+        return None
+    if strategy is PrimaryKeyStrategy.COMPOSITE_KEY:
+        leading = composite_leading_from_ddl(table, stored)
+        assert leading is not None  # what COMPOSITE_KEY was read from
         picked = build_composite_conversion(
             converter, table, leading, index_names=names, size_checked=False
         )
         if is_composite_key_placeholder(picked.target_ddl):
             return None
-    elif table.auto_increment_column:
-        stored_identity = identity_from_ddl(table, stored)
-        default_identity = (
-            default_primary_key_strategy(table, is_postgres=source_type is SourceType.POSTGRES)
-            is PrimaryKeyStrategy.IDENTITY_WITH_CACHE
-        )
-        if stored_identity == default_identity:
-            return None
-        build = build_identity_conversion if stored_identity else build_keep_conversion
-        picked = build(converter, table, index_names=names)
-    else:
+    elif strategy is default_primary_key_strategy(
+        table, is_postgres=source_type is SourceType.POSTGRES
+    ):
         return None
+    else:
+        build = (
+            build_identity_conversion
+            if strategy is PrimaryKeyStrategy.IDENTITY_WITH_CACHE
+            else build_keep_conversion
+        )
+        picked = build(converter, table, index_names=names)
     default = converter.convert_table(table, index_names=names)
     removed = tuple(w for w in default.warnings if w not in picked.warnings)
     added = tuple(w for w in picked.warnings if w not in default.warnings)
@@ -4040,14 +4075,14 @@ def _object_header_summary(
             count = len(losses)
             warning_text = f"{count} warning{'s' if count != 1 else ''}"
             # Surface the severity (Unsupported > Review needed) so the user sees that
-            # an object needs manual work, not merely that it has "N warnings".
-            classes = {w.classification for w in losses}
-            if Classification.UNSUPPORTED in classes:
-                parts.append(f"{classification_label('UNSUPPORTED')} · {warning_text}")
-            elif Classification.MANUAL in classes:
-                parts.append(f"{classification_label('MANUAL')} · {warning_text}")
-            else:
+            # an object needs manual work, not merely that it has "N warnings". Graded
+            # by loss_severity, the one rule anything else grading a table's notes (the
+            # conversion report) uses, so the two cannot disagree about an object.
+            severity = loss_severity(preview.warnings)
+            if severity is Classification.AUTO:
                 parts.append(warning_text)
+            else:
+                parts.append(f"{classification_label(severity.value)} · {warning_text}")
         if recommendations:
             n = len(recommendations)
             parts.append(f"{n} recommendation{'s' if n != 1 else ''}")
@@ -4228,12 +4263,14 @@ def _render_pk_strategy_picker(
     # Offer only the strategies that actually apply to this table (radio_tiles has a
     # single group-level lock, so a tile that cannot be used is not shown rather than
     # rendered dead). Keep is always present; Server-generated for an AUTO_INCREMENT
-    # single-column key; Composite when a high-cardinality leading column exists.
+    # single-column key; Composite when a high-cardinality leading column exists. Each
+    # title is PRIMARY_KEY_STRATEGY_LABELS', so whatever names a table's strategy later
+    # (the conversion report) says what the operator chose it as.
     tiles: list[tuple[str, str, str, str]] = [
         (
             _KEEP_PK,
             "vpn_key",
-            "Keep source PK",
+            PRIMARY_KEY_STRATEGY_LABELS[PrimaryKeyStrategy.KEEP_INTEGER],
             f"Target key stays ({', '.join(table.primary_key)}), exactly as on "
             "the source. "
             + (
@@ -4253,7 +4290,7 @@ def _render_pk_strategy_picker(
             (
                 _IDENTITY_PK,
                 "pin",
-                "Server-generated (IDENTITY)",
+                PRIMARY_KEY_STRATEGY_LABELS[PrimaryKeyStrategy.IDENTITY_WITH_CACHE],
                 "DSQL fills the integer key (GENERATED BY DEFAULT AS IDENTITY, "
                 "CACHE 65536), spreading inserts across nodes. Faithful port of "
                 f"{_key_word}: the loader keeps the source ids; gaps/loose order "
@@ -4265,7 +4302,7 @@ def _render_pk_strategy_picker(
             (
                 _COMPOSITE_PK,
                 "shuffle",
-                "Composite key",
+                PRIMARY_KEY_STRATEGY_LABELS[PrimaryKeyStrategy.COMPOSITE_KEY],
                 "Prepend a high-cardinality column to spread writes across DSQL "
                 "partitions. Higher insert throughput, but the application must "
                 "key on the full composite key.",

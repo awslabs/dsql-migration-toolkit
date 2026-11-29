@@ -861,6 +861,66 @@ def test_download_rejects_unknown_format() -> None:
         assessment_download(_result(), "yaml")
 
 
+def test_an_unknown_format_error_names_every_format_including_html() -> None:
+    """F16. _download_parts said "(use 'json' or 'text')" although html is offered too. It
+    now names every format it serves, in the words the assessment renderer refuses one
+    with, so the screen says the same thing whichever of the two refuses."""
+    from dsql_migrator.ui.evaluation import _MEDIA_TYPES, _download_parts
+
+    with pytest.raises(ValueError) as caught:
+        _download_parts("compatibility_assessment", "yaml")
+    message = str(caught.value)
+    assert message == "unsupported report format: 'yaml' (use 'json', 'text', or 'html')"
+    assert all(repr(name) in message for name in _MEDIA_TYPES)
+    with pytest.raises(ValueError) as rendered:
+        assessment_download(_result(), "yaml")
+    assert str(rendered.value) == message
+
+
+def test_report_filename_stem_takes_the_reports_prefix() -> None:
+    """F16. The Schema Conversion report is named like the assessment, under its own
+    prefix; the assessment's default stem is unchanged."""
+    from dsql_migrator.ui.evaluation import report_filename_stem
+
+    result = _result()
+    assert report_filename_stem(result, _EXPORTED_AT) == (
+        "compatibility_assessment_app_20261017-010509"
+    )
+    assert report_filename_stem(result, _EXPORTED_AT, prefix="schema_conversion_report") == (
+        "schema_conversion_report_app_20261017-010509"
+    )
+
+
+def test_report_identity_lines_open_the_assessment_metadata(monkeypatch) -> None:
+    """report_identity_lines says which report a copy is (source, target, assessed,
+    exported, tool version, each when known); the assessment's metadata opens with exactly
+    those lines (a stand-in shows it takes them from there) and adds its verdict after."""
+    from dsql_migrator import __version__
+    import dsql_migrator.ui.evaluation as evaluation
+
+    result = replace(
+        _result(), target_endpoint="abc.dsql.us-east-1.on.aws", assessed_at="2026-10-17 01:00:00 UTC"
+    )
+    lines = evaluation.report_identity_lines(result, exported_at=_EXPORTED_AT)
+    assert [label for label, _value in lines] == [
+        "Source", "Target", "Assessed", "Exported", "Tool version",
+    ]
+    assert dict(lines)["Target"] == "abc.dsql.us-east-1.on.aws"
+    assert dict(lines)["Exported"] == _EXPORTED_AT
+    assert dict(lines)["Tool version"] == __version__
+    metadata = evaluation.report_metadata(result, exported_at=_EXPORTED_AT)
+    assert metadata[: len(lines)] == lines
+    assert [label for label, _value in metadata[len(lines):]][0] == "Readiness"
+    bare = replace(result, source_label=None, target_endpoint=None, assessed_at=None)
+    assert [label for label, _v in evaluation.report_identity_lines(
+        bare, exported_at=_EXPORTED_AT
+    )] == ["Exported", "Tool version"]
+    monkeypatch.setattr(
+        evaluation, "report_identity_lines", lambda result, *, exported_at: [("Stand-in", "x")]
+    )
+    assert evaluation.report_metadata(result, exported_at=_EXPORTED_AT)[0] == ("Stand-in", "x")
+
+
 # ---------------------------------------------------------------------------
 # Per-session evaluation state and store
 # ---------------------------------------------------------------------------

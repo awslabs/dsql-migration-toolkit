@@ -1442,7 +1442,11 @@ def _download_parts(stem: str, fmt: str) -> tuple[str, str]:
     """Return the ``(filename, media_type)`` for ``stem`` in ``fmt``."""
     normalized = fmt.lower()
     if normalized not in _MEDIA_TYPES:
-        raise ValueError(f"unsupported report format: {fmt!r} (use 'json' or 'text')")
+        # Every format _MEDIA_TYPES offers (it said "'json' or 'text'" long after html was
+        # added), in the words the assessment renderer refuses one with.
+        raise ValueError(
+            f"unsupported report format: {fmt!r} (use 'json', 'text', or 'html')"
+        )
     return f"{stem}.{_EXTENSIONS[normalized]}", _MEDIA_TYPES[normalized]
 
 
@@ -1453,10 +1457,14 @@ EFFORT_SCALE = (
 )
 
 
-def report_metadata(result: EvaluationResult, *, exported_at: str) -> "list[tuple[str, str]]":
-    """The ``(label, value)`` header of every export: what was assessed, against what,
-    when, by which version, and the verdict with the counts behind it -- so a shared copy
-    stands on its own. Never a credential."""
+def report_identity_lines(
+    result: EvaluationResult, *, exported_at: str
+) -> "list[tuple[str, str]]":
+    """The ``(label, value)`` lines that say which report a copy is: Source, Target and
+    Assessed (each when known), Exported and Tool version. Every exported report opens
+    with them -- this Evaluation's, and the Schema Conversion report of the same
+    assessment -- so two copies are told apart the same way. Never a credential: the
+    source label and the target endpoint are addresses."""
     from dsql_migrator import __version__
 
     lines: list[tuple[str, str]] = []
@@ -1468,6 +1476,14 @@ def report_metadata(result: EvaluationResult, *, exported_at: str) -> "list[tupl
         lines.append(("Assessed", result.assessed_at))
     lines.append(("Exported", exported_at))
     lines.append(("Tool version", __version__))
+    return lines
+
+
+def report_metadata(result: EvaluationResult, *, exported_at: str) -> "list[tuple[str, str]]":
+    """The ``(label, value)`` header of every export: what was assessed, against what,
+    when, by which version (:func:`report_identity_lines`), and the verdict with the
+    counts behind it -- so a shared copy stands on its own. Never a credential."""
+    lines = report_identity_lines(result, exported_at=exported_at)
     score = compute_migration_score(result.assessment)
     if score is None:
         lines.append(("Readiness", "No objects to rate"))
@@ -1485,10 +1501,17 @@ def report_metadata(result: EvaluationResult, *, exported_at: str) -> "list[tupl
 
 
 
-def report_filename_stem(result: EvaluationResult, exported_at: str) -> str:
-    """``compatibility_assessment_<database or host>_<YYYYMMDD-HHMMSS>``: two exports of two
-    sources, or of one source twice, no longer overwrite each other."""
-    parts = ["compatibility_assessment"]
+def report_filename_stem(
+    result: EvaluationResult,
+    exported_at: str,
+    *,
+    prefix: str = "compatibility_assessment",
+) -> str:
+    """``<prefix>_<database or host>_<YYYYMMDD-HHMMSS>``: two exports of two sources, or of
+    one source twice, no longer overwrite each other. ``prefix`` names the report
+    (``compatibility_assessment`` for this screen's, ``schema_conversion_report`` for the
+    Schema Conversion one)."""
+    parts = [prefix]
     match = _SOURCE_ADDRESS_RE.search(result.source_label or "")
     if match:
         name = match.group("database") or match.group("host").split(".")[0]

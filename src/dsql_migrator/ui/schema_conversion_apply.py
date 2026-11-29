@@ -20,7 +20,7 @@ primary key chosen -- is :mod:`dsql_migrator.core.ddl_text` (AS-7), whose every 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Callable, Mapping, Optional, Protocol, Sequence
 
@@ -42,6 +42,7 @@ from dsql_migrator.core.models import (
     TableDef,
     TargetConnectionConfig,
 )
+from dsql_migrator.core.overlay_ledger import ddl_digest
 from dsql_migrator.core.occ import (
     DEFAULT_BASE_DELAY_SECONDS,
     DEFAULT_MAX_ATTEMPTS,
@@ -167,11 +168,19 @@ class ObjectApplyStatus(str, Enum):
 
 @dataclass(frozen=True)
 class ObjectApplyResult:
-    """The result of applying a single object: status plus an optional detail."""
+    """The result of applying a single object: status plus an optional detail.
+
+    ``ddl_digest`` is :func:`apply_unit_digest` of the statements this result is for (set
+    by :func:`run_schema_apply` on every result; empty when there were none), so a reader
+    can tell an object edited AFTER it was applied: an edit leaves the result in place,
+    and the unit's digest then differs. It is not part of the result's value
+    (``compare=False``): two results that say the same thing about an object are equal.
+    """
 
     object_name: str
     status: ObjectApplyStatus
     detail: str = ""
+    ddl_digest: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -273,6 +282,15 @@ class ApplyObject:
     # converter could not auto-convert, like MySQL spatial types). It is reported
     # as SKIPPED with this reason and never sent to the applier.
     skip_reason: Optional[str] = None
+
+
+def apply_unit_digest(ddls: Sequence[str]) -> str:
+    """The digest of one apply unit's statements (:attr:`ApplyObject.ddls`), in order:
+    :func:`~dsql_migrator.core.overlay_ledger.ddl_digest` of them joined by ``\\n;\\n``, or
+    ``""`` when there are none. Recorded on each :class:`ObjectApplyResult`; comparing
+    it with the digest of the object's current unit tells whether the DDL changed since
+    the object was applied. Pure."""
+    return ddl_digest("\n;\n".join(ddls)) or ""
 
 
 class TargetExistenceChecker(Protocol):
@@ -1106,11 +1124,7 @@ def run_schema_apply(
                 status=ObjectApplyStatus.SKIPPED,
                 detail=obj.skip_reason,
             )
-            results.append(result)
-            if on_object_result is not None:
-                on_object_result(result)
-            continue
-        if require_confirmation:
+        elif require_confirmation:
             result = ObjectApplyResult(
                 object_name=obj.object_name,
                 status=ObjectApplyStatus.SKIPPED,
@@ -1150,6 +1164,9 @@ def run_schema_apply(
                     status=status,
                     detail=note or _apply_success_detail(outcome, mode),
                 )
+        # The one point every result leaves through, so each carries the digest of the
+        # statements it is for (an edit made after this apply is then detectable).
+        result = replace(result, ddl_digest=apply_unit_digest(obj.ddls))
         results.append(result)
         if on_object_result is not None:
             on_object_result(result)

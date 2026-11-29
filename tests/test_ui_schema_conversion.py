@@ -5725,3 +5725,272 @@ def test_a_view_sharing_a_stored_name_keeps_its_placeholder_in_the_preview() -> 
     (conversion,) = result.views
     preview = build_view_preview(view, conversion)
     assert is_name_collision_placeholder(preview.target_ddl)
+
+
+# ---------------------------------------------------------------------------
+# Conversion-report seams (step 4): the screen's own rules, lifted out so a report
+# grades, notes and names a table exactly as the screen does. No visible change.
+# ---------------------------------------------------------------------------
+
+
+def _one_note(classification: Classification, kind: ConversionNoteKind) -> ConversionWarning:
+    return ConversionWarning(
+        object_name="t", classification=classification, kind=kind, message=f"{classification} {kind}"
+    )
+
+
+def _notes_preview(*notes: ConversionWarning) -> DdlPreview:
+    return DdlPreview(
+        object_name="t", source_ddl="CREATE TABLE t (id int)", target_ddl="CREATE TABLE t (id INT)",
+        warnings=tuple(notes),
+    )
+
+
+def test_caption_severity_is_loss_severity_so_advice_alone_is_not_review_needed() -> None:
+    """F5 (caption side). A MySQL AUTO_INCREMENT table whose only note is the identity
+    RECOMMENDATION (classified MANUAL: it implies work) grades AUTO: no 'Review needed'.
+    For every mix of notes the caption's label is loss_severity's, the rule the report
+    grades by."""
+    from dsql_migrator.core.converter import loss_severity
+    from dsql_migrator.ui.evaluation import classification_label
+
+    table = _int_auto_inc_table()
+    conversion = SchemaConverter().convert(SourceInventory(tables=[table])).tables[0]
+    (note,) = conversion.warnings
+    assert note.classification is Classification.MANUAL
+    assert note.kind is ConversionNoteKind.RECOMMENDATION
+    assert loss_severity(conversion.warnings) is Classification.AUTO
+    caption = _object_header_summary(
+        build_table_preview(table, conversion), edited=False, applied=None
+    )
+    assert caption == "1 recommendation"
+
+    loss, advice = ConversionNoteKind.LOSS, ConversionNoteKind.RECOMMENDATION
+    mixes = [
+        (_one_note(Classification.MANUAL, advice),),
+        (_one_note(Classification.AUTO, loss),),
+        (_one_note(Classification.MANUAL, loss), _one_note(Classification.UNSUPPORTED, advice)),
+        (_one_note(Classification.UNSUPPORTED, loss), _one_note(Classification.MANUAL, loss)),
+    ]
+    labels = {c: classification_label(c.value) for c in Classification}
+    for notes in mixes:
+        caption = _object_header_summary(_notes_preview(*notes), edited=False, applied=None)
+        severity = loss_severity(notes)
+        shown = [c for c in (Classification.MANUAL, Classification.UNSUPPORTED) if labels[c] in caption]
+        assert shown == ([] if severity is Classification.AUTO else [severity]), (notes, caption)
+
+
+def test_caption_grades_through_the_shared_loss_severity(monkeypatch) -> None:
+    """The caption calls loss_severity rather than grading on its own: a stand-in rule
+    decides its label (so the report and the caption cannot drift apart)."""
+    import dsql_migrator.ui.schema_conversion as screen
+
+    preview = _notes_preview(_one_note(Classification.AUTO, ConversionNoteKind.LOSS))
+    assert _object_header_summary(preview, edited=False, applied=None) == "1 warning"
+    monkeypatch.setattr(screen, "loss_severity", lambda notes: Classification.UNSUPPORTED)
+    assert _object_header_summary(preview, edited=False, applied=None) == "Unsupported · 1 warning"
+
+
+@pytest.mark.parametrize("source_type", [SourceType.MYSQL, SourceType.POSTGRES])
+def test_effective_table_notes_follow_a_keep_pick_not_the_copied_default_notes(source_type) -> None:
+    """F14 (preview side). A Keep source PK pick on an identity-default table: the stored
+    script's applied conversion COPIES the default conversion's notes (it still says the
+    key KEEPS its value generation), so a report must take effective_table_notes, which
+    carry the Keep note -- the same notes generate_previews shows."""
+    from dsql_migrator.ui.schema_conversion import build_keep_conversion, effective_table_notes
+
+    table = _int_auto_inc_table()
+    inventory = SourceInventory(tables=[table])
+    converter = SchemaConverter(source_type=source_type)
+    result = converter.convert(inventory)
+    stored = render_target_ddl(build_keep_conversion(converter, table))
+    applied = applied_table_conversions(result, {table.name: stored})[table.name]
+    assert "KEEPS its value generation" in " ".join(w.message for w in applied.warnings)
+
+    notes = effective_table_notes(
+        table, result.tables[0].warnings, stored, source_type=source_type,
+        index_names=result.index_renames.get(table.name),
+    )
+    text = " ".join(w.message for w in notes)
+    assert "KEEPS its value generation" not in text
+    assert "was kept as a plain integer" in text
+    (preview,) = generate_previews(
+        [TABLE_PREFIX + table.name], inventory, result, source_type=source_type,
+        stored_ddl_of={table.name: stored}.get,
+    )
+    assert preview.warnings == tuple(notes)
+    # Nothing stored, or a stored script of the default strategy: the notes as they are.
+    default_notes = list(result.tables[0].warnings)
+    assert effective_table_notes(table, default_notes, None, source_type=source_type) == default_notes
+    default_script = render_target_ddl(result.tables[0])
+    assert effective_table_notes(
+        table, default_notes, default_script, source_type=source_type
+    ) == default_notes
+
+
+def test_generate_previews_shows_effective_table_notes(monkeypatch) -> None:
+    """generate_previews takes a stored-script table's notes from effective_table_notes (a
+    stand-in decides them), and never for a table with nothing stored."""
+    import dsql_migrator.ui.schema_conversion as screen
+
+    table = _int_auto_inc_table()
+    inventory = SourceInventory(tables=[table, _inventory().tables[1]])
+    result = SchemaConverter().convert(inventory)
+    sentinel = _one_note(Classification.MANUAL, ConversionNoteKind.LOSS)
+    calls: list[str] = []
+
+    def stand_in(table, notes, stored, *, source_type, index_names):
+        calls.append(table.name)
+        return [sentinel]
+
+    monkeypatch.setattr(screen, "effective_table_notes", stand_in)
+    previews = generate_previews(
+        [TABLE_PREFIX + table.name, TABLE_PREFIX + "customers"], inventory, result,
+        stored_ddl_of={table.name: "CREATE TABLE orders (id int)"}.get,
+    )
+    assert [p.warnings for p in previews] == [(sentinel,), tuple(result.tables[1].warnings)]
+    assert calls == [table.name]
+
+
+def test_stored_strategy_notes_read_the_strategy_with_the_shared_reader(monkeypatch) -> None:
+    """_stored_strategy_notes reads which strategy a stored script encodes through
+    primary_key_strategy_from_ddl, the reader anything naming the strategy uses: a stand-in
+    reading an identity script as Keep swaps in the Keep notes. None from the reader means
+    no strategy, so nothing is swapped."""
+    import dsql_migrator.ui.schema_conversion as screen
+    from dsql_migrator.core.converter import PrimaryKeyStrategy
+    from dsql_migrator.ui.schema_conversion import build_identity_conversion, stored_strategy_notes
+
+    table = _int_auto_inc_table()
+    converter = SchemaConverter()
+    identity_script = render_target_ddl(build_identity_conversion(converter, table))
+    screen._stored_strategy_notes.cache_clear()
+    try:
+        # The identity IS this table's default: nothing to swap.
+        assert stored_strategy_notes(table, identity_script) is None
+        screen._stored_strategy_notes.cache_clear()
+        monkeypatch.setattr(
+            screen, "primary_key_strategy_from_ddl",
+            lambda table, ddl: PrimaryKeyStrategy.KEEP_INTEGER,
+        )
+        removed, added = stored_strategy_notes(table, identity_script)
+        assert "KEEPS its value generation" in " ".join(w.message for w in removed)
+        assert "was kept as a plain integer" in " ".join(w.message for w in added)
+        screen._stored_strategy_notes.cache_clear()
+        monkeypatch.setattr(screen, "primary_key_strategy_from_ddl", lambda table, ddl: None)
+        keep_script = render_target_ddl(screen.build_keep_conversion(converter, table))
+        assert stored_strategy_notes(table, keep_script) is None
+    finally:
+        screen._stored_strategy_notes.cache_clear()
+
+
+def test_pk_picker_titles_come_from_the_strategy_labels(monkeypatch) -> None:
+    """The picker's tile titles are PRIMARY_KEY_STRATEGY_LABELS' (a stand-in mapping
+    renames them), so a report naming a strategy says what the operator chose it as."""
+    import dsql_migrator.ui.schema_conversion as screen
+    from dsql_migrator.core.converter import PrimaryKeyStrategy
+
+    stand_in = {
+        PrimaryKeyStrategy.KEEP_INTEGER: "Keep (stand-in)",
+        PrimaryKeyStrategy.IDENTITY_WITH_CACHE: "Identity (stand-in)",
+        PrimaryKeyStrategy.COMPOSITE_KEY: "Composite (stand-in)",
+    }
+    monkeypatch.setattr(screen, "PRIMARY_KEY_STRATEGY_LABELS", stand_in)
+    ui = _PickerUi()
+    _render_pk_strategy_picker(ui, _pk_table(), SchemaConversionState(), lambda: None)
+    assert [text for text in ui.texts if text in stand_in.values()] == list(stand_in.values())
+
+
+class _RaisingApplier:
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+    def apply_object(self, object_name, ddls, on_conflict):
+        raise self.exc
+
+
+def test_every_apply_result_carries_its_unit_digest() -> None:
+    """Each result run_schema_apply returns -- and hands to on_object_result -- records
+    apply_unit_digest of the statements it is for, on every path: created, skipped by the
+    target, failed (both kinds), an unconfirmed REPLACE, and an object with no applicable
+    DDL (no statements: an empty digest)."""
+    from dsql_migrator.ui.schema_conversion import StatementApplyResult, apply_unit_digest
+
+    placeholder = ApplyObject(object_name="app.spatial", ddls=(), skip_reason="redesign it")
+    # A skipped unit that does carry text is stamped too: the skip path leaves through the
+    # same point as the others.
+    commented = ApplyObject(
+        object_name="app.spatial_b", ddls=("-- not converted",), skip_reason="redesign it"
+    )
+    objects = [*build_apply_objects(_converted()), placeholder, commented]
+    ddls_of = {obj.object_name: obj.ddls for obj in objects}
+    runs = [
+        (_FakeApplier(ApplyOutcome.CREATED), ApplyMode.SKIP_IF_EXISTS, False),
+        (_FakeApplier(ApplyOutcome.SKIPPED), ApplyMode.SKIP_IF_EXISTS, False),
+        (
+            _RaisingApplier(ObjectApplyError("orders", [StatementApplyResult(
+                label="TABLE orders", status=ObjectApplyStatus.FAILED, detail="denied",
+            )])),
+            ApplyMode.SKIP_IF_EXISTS, False,
+        ),
+        (_RaisingApplier(RuntimeError("boom")), ApplyMode.SKIP_IF_EXISTS, False),
+        (_FakeApplier(ApplyOutcome.CREATED), ApplyMode.REPLACE, False),
+    ]
+    statuses = set()
+    for applier, mode, confirmed in runs:
+        streamed: list[ObjectApplyResult] = []
+        results = run_schema_apply(
+            objects, applier=applier, mode=mode, confirmed=confirmed,
+            on_object_result=streamed.append,
+        )
+        assert [r.ddl_digest for r in streamed] == [r.ddl_digest for r in results]
+        for result in results:
+            statuses.add(result.status)
+            assert result.ddl_digest == apply_unit_digest(ddls_of[result.object_name])
+            assert bool(result.ddl_digest) is bool(ddls_of[result.object_name])
+    assert statuses == set(ObjectApplyStatus)
+
+
+def test_ddl_digest_is_not_part_of_an_apply_results_value() -> None:
+    """compare=False: results that say the same thing about an object stay equal (and hash
+    alike) whatever DDL they were for, so every existing comparison is unchanged."""
+    bare = ObjectApplyResult(object_name="orders", status=ObjectApplyStatus.CREATED)
+    stamped = ObjectApplyResult(
+        object_name="orders", status=ObjectApplyStatus.CREATED, ddl_digest="abc"
+    )
+    assert bare.ddl_digest == ""
+    assert bare == stamped and hash(bare) == hash(stamped)
+    assert bare != ObjectApplyResult(object_name="orders", status=ObjectApplyStatus.SKIPPED)
+
+
+def test_apply_unit_digest_tells_an_edit_made_after_apply() -> None:
+    """The digest is ddl_digest of the unit's statements in order; an edit to the table
+    after it was applied changes its unit's digest, and re-applying the edited unit
+    records the new one."""
+    from dsql_migrator.core.overlay_ledger import ddl_digest
+    from dsql_migrator.ui.schema_conversion import apply_unit_digest
+
+    assert apply_unit_digest(()) == ""
+    assert apply_unit_digest(("a", "b")) == ddl_digest("a\n;\nb")
+    assert apply_unit_digest(("a", "b")) != apply_unit_digest(("b", "a"))
+    assert apply_unit_digest(("a b",)) != apply_unit_digest(("a", "b"))
+
+    result = _converted()
+    units = {u.object_name: u for u in override_apply_objects(build_apply_objects(result), {})}
+    (applied,) = run_schema_apply(
+        [units["customers"]], applier=_FakeApplier(), mode=ApplyMode.SKIP_IF_EXISTS,
+        confirmed=False,
+    )
+    assert applied.ddl_digest == apply_unit_digest(units["customers"].ddls)
+    edit = 'CREATE TABLE "customers" (\n  "id" INT NOT NULL,\n  "name" TEXT,\n  PRIMARY KEY ("id")\n);'
+    edited = {
+        u.object_name: u
+        for u in override_apply_objects(
+            build_apply_objects(result), {"customers": edit}, conversion=result
+        )
+    }
+    assert apply_unit_digest(edited["customers"].ddls) != applied.ddl_digest
+    (reapplied,) = run_schema_apply(
+        [edited["customers"]], applier=_FakeApplier(), mode=ApplyMode.REPLACE, confirmed=True,
+    )
+    assert reapplied.ddl_digest == apply_unit_digest(edited["customers"].ddls)
