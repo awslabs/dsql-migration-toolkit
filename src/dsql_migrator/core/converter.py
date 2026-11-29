@@ -3644,8 +3644,8 @@ def pg_view_ddl(name: str, definition: str) -> Optional[str]:
 def _wide_indexes(table: TableDef) -> list[tuple[str, int]]:
     """Return ``(index name, column count)`` for indexes over the DSQL key-column cap.
 
-    Shared by :func:`_build_index_ddls` (which skips them) and
-    :func:`_too_many_key_columns_warning` (which explains why), so the emitted DDL
+    The same test as :func:`_index_skip`'s MORE_THAN_8_COLUMNS (which skips them), read
+    by :func:`_too_many_key_columns_warning` (which explains why), so the emitted DDL
     and the note can never disagree about which indexes were dropped.
     """
     return [
@@ -3867,18 +3867,47 @@ def _index_predicate_carry(
     return carried, [], []
 
 
-def _emittable_secondary_indexes(
-    table: TableDef, *, is_postgres: bool = False
-) -> list[IndexDef]:
-    """The secondary indexes that survive DSQL's per-index skip filters, in order.
+class IndexSkip(str, Enum):
+    """Why the conversion creates no ``CREATE INDEX ASYNC`` for a source secondary index
+    (:func:`secondary_index_plan`). Each has a conversion note that says so."""
 
-    Excludes the indexes :func:`_build_index_ddls` would never emit -- an expression
-    index with an incomplete reflected column set, an index over DSQL's 8-column key
-    limit, and an index over a bytea (BINARY/VARBINARY/BLOB/spatial) or, for a PG source,
-    a DSQL-unsupported column type. Shared by :func:`_build_index_ddls` (which emits them,
-    capped) and :func:`_too_many_indexes_warning` (which counts/lists the over-budget
-    excess) so the emitted DDL and the note can never disagree about which indexes count.
-    """
+    # Reflected with an incomplete column set (SQLAlchemy dropped its expression key-part),
+    # so as reflected it would be a WRONG, narrower index (_expression_index_warning).
+    EXPRESSION_INDEX = "EXPRESSION_INDEX"
+    # No Aurora DSQL equivalent: a btree stand-in serves none of their queries
+    # (_unsupported_index_type_warning).
+    FULLTEXT_OR_SPATIAL = "FULLTEXT_OR_SPATIAL"
+    # Over Aurora DSQL's 8-column key limit, error 54011 (_too_many_key_columns_warning).
+    MORE_THAN_8_COLUMNS = "MORE_THAN_8_COLUMNS"
+    # Over a column Aurora DSQL cannot index: bytea, json/jsonb, interval, time with time
+    # zone, or a PostgreSQL type it has no column for (_bytea_key_warning and the
+    # unsupported/unindexable type notes).
+    UNINDEXABLE_COLUMN = "UNINDEXABLE_COLUMN"
+    # A partial UNIQUE index whose predicate cannot be carried: over every row it would
+    # refuse rows the source allowed (_pg_partial_or_nonbtree_index_warning).
+    UNCARRIABLE_UNIQUE_PREDICATE = "UNCARRIABLE_UNIQUE_PREDICATE"
+    # Past the per-table budget: Aurora DSQL allows 24 indexes per table including the
+    # primary key, error 54000 (_too_many_indexes_warning names these).
+    OVER_INDEX_LIMIT = "OVER_INDEX_LIMIT"
+
+
+@dataclass(frozen=True)
+class IndexPlan:
+    """One source secondary index and what the conversion does with it.
+
+    ``emitted_name`` is the name its statement carries: the source name, or the one
+    :func:`index_renames` gave it (for a skipped index, the name it would have carried).
+    ``statement`` is its ``CREATE [UNIQUE] INDEX ASYNC``, or ``None`` with ``skip`` saying
+    why it has none."""
+
+    index: IndexDef
+    emitted_name: str
+    skip: Optional[IndexSkip] = None
+    statement: Optional[str] = None
+
+
+def _unindexable_index_columns(table: TableDef, *, is_postgres: bool) -> "set[str]":
+    """The columns an index over which is skipped (:attr:`IndexSkip.UNINDEXABLE_COLUMN`)."""
     # DSQL cannot index a bytea column ("datatype bytea is not supported in a key"), so an
     # index over a BINARY/VARBINARY/BLOB/spatial column is skipped (reported by
     # _bytea_key_warning / _unsupported_index_type_warning).
@@ -3894,40 +3923,163 @@ def _emittable_secondary_indexes(
         # ... and the types Aurora DSQL keeps but cannot index (json/jsonb/interval/timetz;
         # reported by _pg_unindexable_column_warning).
         skip_columns |= set(_pg_unindexable_native_columns(table))
+    return skip_columns
+
+
+def _index_skip(
+    table: TableDef,
+    index: IndexDef,
+    *,
+    is_postgres: bool,
+    unindexable_columns: "Collection[str]",
+    expression_index_names: "Collection[str]",
+) -> Optional[IndexSkip]:
+    """Why ``index`` is never emitted, whatever the budget (``None``: it can be).
+
+    ``unindexable_columns`` is :func:`_unindexable_index_columns` and
+    ``expression_index_names`` the table's ``expression_indexes``, both computed once per
+    table by the caller. The checks run in this order, and the first that holds is the
+    reason given."""
     # An expression index reflected with an incomplete column set (SQLAlchemy dropped its
     # expression key-part) would create a WRONG, narrower index, so it is skipped entirely
     # (reported by _expression_index_warning).
+    if index.name in expression_index_names:
+        return IndexSkip.EXPRESSION_INDEX
+    # FULLTEXT/SPATIAL have no DSQL equivalent (reported by
+    # _unsupported_index_type_warning): a btree stand-in serves none of their queries.
+    if (index.index_type or "").strip().lower() in _UNSUPPORTED_INDEX_TYPES:
+        return IndexSkip.FULLTEXT_OR_SPATIAL
+    if len(index.columns) > _DSQL_MAX_PK_COLUMNS:
+        return IndexSkip.MORE_THAN_8_COLUMNS
+    if any(column in unindexable_columns for column in index.columns):
+        return IndexSkip.UNINDEXABLE_COLUMN
+    # A partial UNIQUE index whose predicate cannot be carried would enforce uniqueness
+    # over every row -- refusing rows the source allowed -- so it is left out
+    # (reported by _pg_partial_or_nonbtree_index_warning).
+    if (
+        is_postgres
+        and index.unique
+        and (index.where or "").strip()
+        and _carried_index_predicate(table, index) is None
+    ):
+        return IndexSkip.UNCARRIABLE_UNIQUE_PREDICATE
+    return None
+
+
+def _index_skips(
+    table: TableDef, *, is_postgres: bool = False, reserved_secondary: int = 0
+) -> "list[tuple[IndexDef, Optional[IndexSkip]]]":
+    """Every source secondary index, in order, with why it is not emitted (``None``: it is).
+
+    The one place the per-table budget is applied: once ``23 - reserved_secondary``
+    indexes pass :func:`_index_skip`, each later one that passes is
+    :attr:`IndexSkip.OVER_INDEX_LIMIT`. :func:`secondary_index_plan` renders from this;
+    the callers that need only names (the namespace build, the budget note) read it
+    directly, so they do not render statements they discard.
+    """
+    unindexable = _unindexable_index_columns(table, is_postgres=is_postgres)
     expression_index_names = set(table.expression_indexes)
-    kept: list[IndexDef] = []
+    budget = _secondary_index_budget(reserved_secondary)
+    skips: list[tuple[IndexDef, Optional[IndexSkip]]] = []
     for index in table.indexes:
-        if index.name in expression_index_names:
-            continue
-        # FULLTEXT/SPATIAL have no DSQL equivalent (reported by
-        # _unsupported_index_type_warning): a btree stand-in serves none of their queries.
-        if (index.index_type or "").strip().lower() in _UNSUPPORTED_INDEX_TYPES:
-            continue
-        if len(index.columns) > _DSQL_MAX_PK_COLUMNS:
-            continue
-        if any(column in skip_columns for column in index.columns):
-            continue
-        # A partial UNIQUE index whose predicate cannot be carried would enforce uniqueness
-        # over every row -- refusing rows the source allowed -- so it is left out
-        # (reported by _pg_partial_or_nonbtree_index_warning).
-        if (
-            is_postgres
-            and index.unique
-            and (index.where or "").strip()
-            and _carried_index_predicate(table, index) is None
-        ):
-            continue
-        kept.append(index)
-    return kept
+        skip = _index_skip(
+            table,
+            index,
+            is_postgres=is_postgres,
+            unindexable_columns=unindexable,
+            expression_index_names=expression_index_names,
+        )
+        if skip is None:
+            if budget > 0:
+                budget -= 1
+            else:
+                skip = IndexSkip.OVER_INDEX_LIMIT
+        skips.append((index, skip))
+    return skips
+
+
+def _emittable_secondary_indexes(
+    table: TableDef, *, is_postgres: bool = False
+) -> list[IndexDef]:
+    """The secondary indexes that survive DSQL's per-index skip filters, in order.
+
+    Excludes the indexes :func:`_index_skip` refuses -- an expression index with an
+    incomplete reflected column set, a FULLTEXT/SPATIAL one, an index over DSQL's
+    8-column key limit, one over a column DSQL cannot index, and a partial UNIQUE one
+    whose predicate cannot be carried. The over-budget ones are KEPT: the budget is
+    applied in one place (:func:`_index_skips`, which :func:`secondary_index_plan`
+    renders from), so the budget note (:func:`_too_many_indexes_warning`), Evaluation's
+    TOO_MANY_INDEXES and the emitted DDL can never disagree about which indexes count.
+    """
+    return [
+        index
+        for index, skip in _index_skips(table, is_postgres=is_postgres)
+        if skip is None or skip is IndexSkip.OVER_INDEX_LIMIT
+    ]
 
 
 def _secondary_index_budget(reserved_secondary: int = 0) -> int:
     """How many source secondary indexes may be emitted, given ``reserved_secondary``
     slots the conversion itself consumes (e.g. the COMPOSITE_KEY uniqueness index)."""
     return max(0, _MAX_SECONDARY_INDEXES_PER_TABLE - max(0, reserved_secondary))
+
+
+def secondary_index_plan(
+    table: TableDef,
+    *,
+    is_postgres: bool = False,
+    reserved_secondary: int = 0,
+    index_names: "Optional[Mapping[str, str]]" = None,
+) -> list[IndexPlan]:
+    """What the conversion does with each of the table's secondary indexes, in order.
+
+    Each index the conversion creates gets its ``CREATE [UNIQUE] INDEX ASYNC`` statement:
+    DSQL builds secondary indexes asynchronously, so each is a standalone statement
+    (Requirement 3.4). Identifiers are quoted via ``sqlglot`` to avoid injection
+    (Requirement 9.4). The index name stays unqualified (created in the table's schema);
+    the table reference is schema-qualified when the table name is. ``index_names`` maps
+    a source index name to the name to emit (:func:`index_renames`).
+
+    Every other index gets the :class:`IndexSkip` that says why it has none. An index
+    over DSQL's 8-column key limit (or over a bytea/unsupported column) is SKIPPED rather
+    than emitted: MySQL allows 16 columns per index, and DSQL rejects a 9+-column key
+    with error 54011. Because secondary indexes are built AFTER the data loads, emitting
+    a doomed one put the guaranteed failure at the very end of a multi-hour Full Load.
+    Likewise, only the first ``23 - reserved_secondary`` emittable indexes are kept: DSQL
+    allows 24 indexes per table INCLUDING the primary key (error 54000 past that), so the
+    excess is OMITTED to keep the applied script one that can actually succeed;
+    ``reserved_secondary`` counts the slots the conversion itself uses (the COMPOSITE_KEY
+    uniqueness index). The operator is told which indexes were left out (and why) by
+    :func:`_too_many_key_columns_warning` (wide) and :func:`_too_many_indexes_warning`
+    (over the per-table budget).
+    """
+    renamed = index_names or {}
+    table_identifier: Optional[str] = None
+    plan: list[IndexPlan] = []
+    for index, skip in _index_skips(
+        table, is_postgres=is_postgres, reserved_secondary=reserved_secondary
+    ):
+        name = renamed.get(index.name, index.name)
+        if skip is not None:
+            plan.append(IndexPlan(index=index, emitted_name=name, skip=skip))
+            continue
+        if table_identifier is None:
+            table_identifier = _quote_pg_qualified(table.name)
+        unique = "UNIQUE " if index.unique else ""
+        columns = ", ".join(_quote_pg_identifier(column) for column in index.columns)
+        # A PostgreSQL partial index keeps its predicate: Aurora DSQL accepts it.
+        predicate = _carried_index_predicate(table, index) if is_postgres else None
+        statement = (
+            f"CREATE {unique}INDEX ASYNC {_quote_pg_identifier(name)} "
+            f"ON {table_identifier} ({columns})"
+            # A PostgreSQL 15+ UNIQUE ... NULLS NOT DISTINCT keeps it (G151; Aurora DSQL
+            # accepts it, live-verified): without it the target took any number of rows
+            # with a NULL key the source refused. Before WHERE, as PostgreSQL's grammar has it.
+            + (" NULLS NOT DISTINCT" if index.unique and index.nulls_not_distinct else "")
+            + (f" WHERE {predicate}" if predicate else "")
+        )
+        plan.append(IndexPlan(index=index, emitted_name=name, statement=statement))
+    return plan
 
 
 def _build_index_ddls(
@@ -3937,46 +4089,18 @@ def _build_index_ddls(
     reserved_secondary: int = 0,
     index_names: "Optional[Mapping[str, str]]" = None,
 ) -> list[str]:
-    """Render the table's secondary indexes as ``CREATE INDEX ASYNC`` statements.
-
-    DSQL builds secondary indexes asynchronously, so each index is emitted as a
-    standalone ``CREATE INDEX ASYNC`` (Requirement 3.4). Identifiers are quoted
-    via ``sqlglot`` to avoid injection (Requirement 9.4). The index name stays
-    unqualified (created in the table's schema); the table reference is
-    schema-qualified when the table name is.
-
-    An index over DSQL's 8-column key limit (or over a bytea/unsupported column) is
-    SKIPPED rather than emitted: MySQL allows 16 columns per index, and DSQL rejects a
-    9+-column key with error 54011. Because secondary indexes are built AFTER the data
-    loads, emitting a doomed one put the guaranteed failure at the very end of a
-    multi-hour Full Load. Likewise, only the first ``23 - reserved_secondary`` emittable
-    indexes are kept: DSQL allows 24 indexes per table INCLUDING the primary key (error
-    54000 past that), so the excess is OMITTED to keep the applied script one that can
-    actually succeed. The operator is told which indexes were left out (and why) by
-    :func:`_too_many_key_columns_warning` (wide) and :func:`_too_many_indexes_warning`
-    (over the per-table budget).
-    """
-    table_identifier = _quote_pg_qualified(table.name)
-    emittable = _emittable_secondary_indexes(table, is_postgres=is_postgres)
-    budget = _secondary_index_budget(reserved_secondary)
-    statements: list[str] = []
-    renamed = index_names or {}
-    for index in emittable[:budget]:
-        unique = "UNIQUE " if index.unique else ""
-        columns = ", ".join(_quote_pg_identifier(column) for column in index.columns)
-        name = renamed.get(index.name, index.name)
-        # A PostgreSQL partial index keeps its predicate: Aurora DSQL accepts it.
-        predicate = _carried_index_predicate(table, index) if is_postgres else None
-        statements.append(
-            f"CREATE {unique}INDEX ASYNC {_quote_pg_identifier(name)} "
-            f"ON {table_identifier} ({columns})"
-            # A PostgreSQL 15+ UNIQUE ... NULLS NOT DISTINCT keeps it (G151; Aurora DSQL
-            # accepts it, live-verified): without it the target took any number of rows
-            # with a NULL key the source refused. Before WHERE, as PostgreSQL's grammar has it.
-            + (" NULLS NOT DISTINCT" if index.unique and index.nulls_not_distinct else "")
-            + (f" WHERE {predicate}" if predicate else "")
+    """The table's ``CREATE INDEX ASYNC`` statements: those of
+    :func:`secondary_index_plan`, in order."""
+    return [
+        entry.statement
+        for entry in secondary_index_plan(
+            table,
+            is_postgres=is_postgres,
+            reserved_secondary=reserved_secondary,
+            index_names=index_names,
         )
-    return statements
+        if entry.statement
+    ]
 
 
 # The referential actions Aurora DSQL accepts on a FOREIGN KEY (matches PostgreSQL).
@@ -5533,7 +5657,7 @@ def _too_many_indexes_warning(
     DSQL allows 24 indexes per table and the PRIMARY KEY counts toward that budget
     (verified on a live cluster), so a migrated table can carry at most 23 secondary
     indexes. Past that a ``CREATE INDEX ASYNC`` fails with error 54000, so
-    :func:`_build_index_ddls` now OMITS the over-budget indexes (keeping the applied
+    :func:`secondary_index_plan` now OMITS the over-budget indexes (keeping the applied
     script one that succeeds); this note names the omitted ones so the loss is not silent
     (consistent with the >8-column omit policy).
 
@@ -5543,17 +5667,22 @@ def _too_many_indexes_warning(
     23 source indexes converted with COMPOSITE_KEY produced 25 total (> 24) yet passed
     this gate silently.
 
-    Counts only the indexes actually EMITTABLE (via :func:`_emittable_secondary_indexes`):
-    one over DSQL's 8-column key limit, or over a bytea/unsupported column, is already
-    skipped by :func:`_build_index_ddls` (reported elsewhere), so counting it here would
-    claim a budget overflow the applied script cannot hit.
+    Counts only the indexes actually EMITTABLE (as :func:`_emittable_secondary_indexes`
+    does): one over DSQL's 8-column key limit, or over a bytea/unsupported column, is
+    already skipped by :func:`secondary_index_plan` (reported elsewhere), so counting it
+    here would claim a budget overflow the applied script cannot hit. The omitted ones it
+    names are the plan's :attr:`IndexSkip.OVER_INDEX_LIMIT` indexes.
     """
-    emittable = _emittable_secondary_indexes(table, is_postgres=is_postgres)
-    count = len(emittable) + extra_secondary_indexes
+    skips = _index_skips(
+        table, is_postgres=is_postgres, reserved_secondary=extra_secondary_indexes
+    )
+    count = (
+        sum(1 for _, skip in skips if skip is None or skip is IndexSkip.OVER_INDEX_LIMIT)
+        + extra_secondary_indexes
+    )
     if count <= _MAX_SECONDARY_INDEXES_PER_TABLE:
         return None
-    budget = _secondary_index_budget(extra_secondary_indexes)
-    omitted = [index.name for index in emittable[budget:]]
+    omitted = [index.name for index, skip in skips if skip is IndexSkip.OVER_INDEX_LIMIT]
     omitted_clause = (
         " The following were NOT emitted (kept the applied script runnable): "
         + ", ".join(omitted) + "."
@@ -5586,7 +5715,7 @@ def _too_many_key_columns_warning(table: TableDef) -> Optional[ConversionWarning
 
     - a **primary key** over the cap makes the generated ``CREATE TABLE`` REJECTED at
       apply, so the table and its data never migrate (UNSUPPORTED);
-    - a **secondary index** over the cap is now SKIPPED by :func:`_build_index_ddls`
+    - a **secondary index** over the cap is now SKIPPED by :func:`secondary_index_plan`
       (emitting it would guarantee a ``CREATE INDEX ASYNC`` failure wherever the index
       is created -- normally on the empty table at apply), so the target is missing
       that index -- a real LOSS the operator has to know about, since queries relying
@@ -6245,7 +6374,7 @@ def name_collisions(
     Names are compared as Aurora DSQL stores them: exactly (every table, view and index
     name is emitted quoted) and cut to 63 bytes on a character boundary
     (:func:`~dsql_migrator.core.target_introspector.pg_stored_name`). Only indexes the conversion actually emits are considered (the filter
-    and per-table budget of :func:`_build_index_ddls`). A table whose name is shared only
+    and per-table budget of :func:`secondary_index_plan`). A table whose name is shared only
     with its OWN indexes is not reported as a table (it is created first, so those indexes
     are what is lost). Returns object name (table or view) -> its collisions. Shared by
     Schema Conversion's note and Evaluation's ``NAME_COLLISION`` rule.
@@ -6295,7 +6424,6 @@ def _relation_namespaces(
     """schema -> stored name -> the relations (tables, views, emitted indexes) using it."""
     from dsql_migrator.core.target_introspector import pg_stored_name
 
-    budget = _secondary_index_budget(0)
     namespaces: dict[str, dict[str, list[_NamespaceEntry]]] = {}
 
     def _register(owner: str, kind: str, name: str, unique: bool, description: str) -> None:
@@ -6309,7 +6437,11 @@ def _relation_namespaces(
     for table in inventory.tables:
         _, table_name = _split_qualified(table.name)
         _register(table.name, "table", table_name, False, f"table {table_name}")
-        for index in _emittable_secondary_indexes(table, is_postgres=is_postgres)[:budget]:
+        # The indexes secondary_index_plan emits (budget included), read without
+        # rendering their statements: this runs over every table of the inventory.
+        for index, skip in _index_skips(table, is_postgres=is_postgres):
+            if skip is not None:
+                continue
             _register(
                 table.name,
                 "index",
@@ -8625,4 +8757,7 @@ __all__ = [
     "validate_composite_leading_column",
     "unkeyable_columns",
     "sql_statement_spans",
+    "IndexSkip",
+    "IndexPlan",
+    "secondary_index_plan",
 ]

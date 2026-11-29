@@ -16,6 +16,7 @@ import pytest
 
 from dsql_migrator.core.converter import (
     ConversionNoteKind,
+    IndexSkip,
     PrimaryKeyStrategy,
     SchemaConverter,
     SchemaConversionResult,
@@ -1636,6 +1637,303 @@ def test_over_budget_secondary_indexes_are_capped_and_named() -> None:
     assert warning is not None and warning.kind is ConversionNoteKind.LOSS
     assert "30 secondary indexes" in warning.message
     assert "ix23" in warning.message and "ix29" in warning.message  # omitted named
+
+
+# ---------------------------------------------------------------------------
+# Secondary-index plan: one reason per skipped index, the budget applied in one place
+# ---------------------------------------------------------------------------
+
+
+def _plan_table(indexes, *, columns=(), expression_indexes=(), name="app.plan") -> TableDef:
+    """A table with an int key, ``c0``..``c9`` int columns plus ``columns``, and ``indexes``."""
+    return TableDef(
+        name=name,
+        columns=[
+            ColumnDef(name="id", mysql_type="INT", nullable=False),
+            *(ColumnDef(name=f"c{i}", mysql_type="INT") for i in range(10)),
+            *columns,
+        ],
+        primary_key=["id"],
+        indexes=list(indexes),
+        expression_indexes=list(expression_indexes),
+    )
+
+
+def _plan_skips(table: TableDef, *, is_postgres: bool = False, reserved_secondary: int = 0):
+    from dsql_migrator.core.converter import secondary_index_plan
+
+    return {
+        entry.index.name: entry.skip
+        for entry in secondary_index_plan(
+            table, is_postgres=is_postgres, reserved_secondary=reserved_secondary
+        )
+    }
+
+
+_PG_ENUM_AND_ARRAY = (
+    ColumnDef(name="e", mysql_type="text"),
+    ColumnDef(name="tags", mysql_type="text[]", type_kind="array"),
+    ColumnDef(
+        name="status",
+        mysql_type="order_status",
+        type_kind="enum",
+        enum_labels=["new", "shipped", "done"],
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("is_postgres", "table", "expected"),
+    [
+        pytest.param(
+            False,
+            _plan_table([IndexDef(name="fx", columns=["c1"])], expression_indexes=["fx"]),
+            "EXPRESSION_INDEX",
+            id="expression",
+        ),
+        pytest.param(
+            False,
+            _plan_table(
+                [IndexDef(name="ft", columns=["body"], index_type="FULLTEXT")],
+                columns=[ColumnDef(name="body", mysql_type="text")],
+            ),
+            "FULLTEXT_OR_SPATIAL",
+            id="fulltext",
+        ),
+        pytest.param(
+            False,
+            _plan_table(
+                [IndexDef(name="sp", columns=["g"], index_type="SPATIAL")],
+                columns=[ColumnDef(name="g", mysql_type="geometry", nullable=False)],
+            ),
+            "FULLTEXT_OR_SPATIAL",
+            id="spatial",
+        ),
+        pytest.param(
+            False,
+            _plan_table([IndexDef(name="wide", columns=[f"c{i}" for i in range(9)])]),
+            "MORE_THAN_8_COLUMNS",
+            id="nine-columns",
+        ),
+        pytest.param(
+            False,
+            _plan_table(
+                [IndexDef(name="ix_b", columns=["b"])],
+                columns=[ColumnDef(name="b", mysql_type="blob")],
+            ),
+            "UNINDEXABLE_COLUMN",
+            id="mysql-blob",
+        ),
+        pytest.param(
+            True,
+            _plan_table(
+                [IndexDef(name="ix_doc", columns=["doc"], method="gin")],
+                columns=[ColumnDef(name="doc", mysql_type="jsonb")],
+            ),
+            "UNINDEXABLE_COLUMN",
+            id="pg-jsonb",
+        ),
+        pytest.param(
+            True,
+            _plan_table(
+                [
+                    IndexDef(
+                        name="ux_tags",
+                        columns=["e"],
+                        unique=True,
+                        where="(tags @> ARRAY['x'::text])",
+                    )
+                ],
+                columns=_PG_ENUM_AND_ARRAY,
+            ),
+            "UNCARRIABLE_UNIQUE_PREDICATE",
+            id="pg-unique-predicate-on-retyped-column",
+        ),
+        pytest.param(
+            True,
+            _plan_table(
+                [
+                    IndexDef(
+                        name="ux_after",
+                        columns=["e"],
+                        unique=True,
+                        where="(status > 'shipped'::order_status)",
+                    )
+                ],
+                columns=_PG_ENUM_AND_ARRAY,
+            ),
+            "UNCARRIABLE_UNIQUE_PREDICATE",
+            id="pg-unique-predicate-orders-an-enum",
+        ),
+    ],
+)
+def test_index_plan_gives_each_skipped_index_its_reason(is_postgres, table, expected) -> None:
+    from dsql_migrator.core.converter import _build_index_ddls, _emittable_secondary_indexes
+
+    (skip,) = _plan_skips(table, is_postgres=is_postgres).values()
+    assert skip is not None and skip.value == expected
+    # A skipped index is neither emitted nor counted toward the budget.
+    assert _build_index_ddls(table, is_postgres=is_postgres) == []
+    assert _emittable_secondary_indexes(table, is_postgres=is_postgres) == []
+
+
+def test_index_plan_reports_the_first_reason_that_holds() -> None:
+    # One index failing every check is reported by the first, in the filter's own order.
+    table = _plan_table(
+        [IndexDef(name="all", columns=["b", *(f"c{i}" for i in range(9))], index_type="FULLTEXT")],
+        columns=[ColumnDef(name="b", mysql_type="blob")],
+        expression_indexes=["all"],
+    )
+    assert _plan_skips(table) == {"all": IndexSkip.EXPRESSION_INDEX}
+    table = table.model_copy(update={"expression_indexes": []})
+    assert _plan_skips(table) == {"all": IndexSkip.FULLTEXT_OR_SPATIAL}
+    table = table.model_copy(
+        update={"indexes": [table.indexes[0].model_copy(update={"index_type": None})]}
+    )
+    assert _plan_skips(table) == {"all": IndexSkip.MORE_THAN_8_COLUMNS}
+
+
+def test_index_plan_carries_what_the_target_keeps_of_a_postgres_index() -> None:
+    # The statement is the only rendering: a carried predicate (its enum cast made text),
+    # NULLS NOT DISTINCT before WHERE, a non-btree method made btree, and a non-UNIQUE
+    # index whose predicate reads a re-typed column created FULL.
+    from dsql_migrator.core.converter import secondary_index_plan
+
+    table = _plan_table(
+        [
+            IndexDef(
+                name="ux_eq",
+                columns=["e"],
+                unique=True,
+                nulls_not_distinct=True,
+                where="(status = 'shipped'::order_status)",
+            ),
+            IndexDef(name="ix_gin", columns=["c1"], method="gin"),
+            IndexDef(name="ix_full", columns=["e"], where="(tags @> ARRAY['x'::text])"),
+        ],
+        columns=_PG_ENUM_AND_ARRAY,
+    )
+    plan = secondary_index_plan(table, is_postgres=True)
+    assert [(entry.skip, entry.statement) for entry in plan] == [
+        (
+            None,
+            'CREATE UNIQUE INDEX ASYNC "ux_eq" ON "app"."plan" ("e") NULLS NOT DISTINCT '
+            "WHERE (status = 'shipped'::text)",
+        ),
+        (None, 'CREATE INDEX ASYNC "ix_gin" ON "app"."plan" ("c1")'),
+        (None, 'CREATE INDEX ASYNC "ix_full" ON "app"."plan" ("e")'),
+    ]
+
+
+def test_index_plan_names_each_index_as_it_is_emitted() -> None:
+    from dsql_migrator.core.converter import secondary_index_plan
+
+    table = _plan_table(
+        [IndexDef(name="ix_a", columns=["c1"]), IndexDef(name="ix_b", columns=["c2"], unique=True)]
+    )
+    plan = secondary_index_plan(table, index_names={"ix_b": "plan_ix_b"})
+    assert [(entry.emitted_name, entry.statement) for entry in plan] == [
+        ("ix_a", 'CREATE INDEX ASYNC "ix_a" ON "app"."plan" ("c1")'),
+        ("plan_ix_b", 'CREATE UNIQUE INDEX ASYNC "plan_ix_b" ON "app"."plan" ("c2")'),
+    ]
+
+
+def test_f7_over_budget_indexes_stay_emittable_and_only_the_plan_omits_them() -> None:
+    # F7. 25 emittable indexes (plus one over a blob, skipped for that): the plan creates
+    # the first 23 and marks the last two OVER_INDEX_LIMIT. _emittable_secondary_indexes
+    # keeps all 25 -- applying the budget there would make the budget note and
+    # Evaluation's TOO_MANY_INDEXES count 23 and say nothing about the two left out.
+    from dsql_migrator.core.assessor import TooManyIndexesRule
+    from dsql_migrator.core.converter import (
+        _build_index_ddls,
+        _emittable_secondary_indexes,
+        _too_many_indexes_warning,
+        secondary_index_plan,
+    )
+
+    indexes = [IndexDef(name=f"ix{i:02d}", columns=[f"c{i % 10}"]) for i in range(25)]
+    indexes.insert(5, IndexDef(name="ix_blob", columns=["b"]))
+    table = _plan_table(indexes, columns=[ColumnDef(name="b", mysql_type="blob")])
+
+    assert len(_emittable_secondary_indexes(table)) == 25
+    plan = secondary_index_plan(table)
+    assert [entry.index.name for entry in plan] == [index.name for index in indexes]
+    skipped = {entry.index.name: entry.skip for entry in plan if entry.skip is not None}
+    assert skipped == {
+        "ix_blob": IndexSkip.UNINDEXABLE_COLUMN,
+        "ix23": IndexSkip.OVER_INDEX_LIMIT,
+        "ix24": IndexSkip.OVER_INDEX_LIMIT,
+    }
+    assert all(entry.statement is None for entry in plan if entry.skip is not None)
+
+    warning = _too_many_indexes_warning(table)
+    assert warning is not None
+    assert "This table has 25 secondary indexes" in warning.message
+    assert "The following were NOT emitted (kept the applied script runnable): ix23, ix24." in (
+        warning.message
+    )
+    (finding,) = TooManyIndexesRule().evaluate(SourceInventory(tables=[table]))
+    assert "The table has 25 secondary indexes" in finding.risk
+
+    ddls = _build_index_ddls(table)
+    assert ddls == [entry.statement for entry in plan if entry.statement]
+    assert len(ddls) == 23
+    assert ddls[0] == 'CREATE INDEX ASYNC "ix00" ON "app"."plan" ("c0")'
+    assert ddls[-1] == 'CREATE INDEX ASYNC "ix22" ON "app"."plan" ("c2")'
+
+    # The COMPOSITE_KEY uniqueness index takes one slot: ix22 goes too, and the note says so.
+    plan = secondary_index_plan(table, reserved_secondary=1)
+    assert [e.index.name for e in plan if e.skip is IndexSkip.OVER_INDEX_LIMIT] == [
+        "ix22",
+        "ix23",
+        "ix24",
+    ]
+    assert "NOT emitted (kept the applied script runnable): ix22, ix23, ix24." in (
+        _too_many_indexes_warning(table, 1).message
+    )
+    assert _build_index_ddls(table, reserved_secondary=1) == ddls[:22]
+
+
+def _render_index_plan() -> str:
+    """Every corpus table's index plan, both budgets: the pinned DDL of the index pass.
+
+    The statements were checked byte for byte against ``_build_index_ddls`` from before
+    the plan existed (v0.1.590)."""
+    from dsql_migrator.core.converter import index_renames, secondary_index_plan
+    from tests.test_evaluation_conversion_parity import _MYSQL_CORPUS, _PG_CORPUS
+    from tests.test_regression_corpus import _load_inventory
+
+    budget_table = _plan_table(
+        [IndexDef(name=f"ix{i:02d}", columns=[f"c{i % 10}"]) for i in range(25)],
+        name="app.over_budget",
+    )
+    lines: list[str] = []
+    for engine, tables in (
+        ("mysql", [*_MYSQL_CORPUS, *_load_inventory().tables, budget_table]),
+        ("postgres", [*_PG_CORPUS, budget_table]),
+    ):
+        is_postgres = engine == "postgres"
+        renames = index_renames(SourceInventory(tables=tables), is_postgres=is_postgres)
+        for table in tables:
+            if not table.indexes:
+                continue
+            for reserved in (0, 1):
+                lines.append(f"# {engine} {table.name} reserved_secondary={reserved}")
+                for entry in secondary_index_plan(
+                    table,
+                    is_postgres=is_postgres,
+                    reserved_secondary=reserved,
+                    index_names=renames.get(table.name),
+                ):
+                    outcome = entry.statement or f"-- {entry.skip.value}"
+                    lines.append(f"{entry.index.name} -> {entry.emitted_name}: {outcome}")
+    return "\n".join(lines) + "\n"
+
+
+def test_index_plan_over_the_converter_corpus_matches_the_snapshot() -> None:
+    from tests.test_regression_corpus import _assert_matches_snapshot
+
+    _assert_matches_snapshot("index_plan.txt", _render_index_plan())
 
 
 def test_composite_unique_index_over_length_name_is_flagged() -> None:
