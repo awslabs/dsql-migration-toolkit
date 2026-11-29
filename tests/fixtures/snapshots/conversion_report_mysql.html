@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MySQL to Aurora DSQL Schema Conversion Report</title>
+<style>
+body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:24px;color:#222;}
+h1{font-size:22px;} h2{font-size:16px;margin-top:24px;} h3{font-size:14px;margin-top:16px;}
+ul{margin:4px 0;} li{margin:2px 0;}
+table{border-collapse:collapse;width:100%;margin-top:8px;font-size:13px;}
+th,td{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top;}
+th{background:#f5f5f5;}
+.legend{display:flex;flex-wrap:wrap;gap:12px;margin:8px 0;font-size:12px;}
+.chip{display:inline-flex;align-items:center;gap:4px;}
+.chip i{width:12px;height:12px;border-radius:2px;display:inline-block;}
+.chart{display:flex;flex-direction:column;gap:6px;margin-top:8px;}
+.bar-row{display:flex;align-items:center;gap:8px;font-size:12px;}
+.bar-label{width:90px;flex:none;font-weight:600;}
+.bar{flex:1;display:flex;height:18px;border-radius:3px;overflow:hidden;background:#f0f0f0;}
+.bar span{display:inline-block;height:100%;}
+.bar-meta{width:150px;flex:none;color:#666;}
+.filters{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:8px 0;font-size:13px;}
+.filters label{display:inline-flex;align-items:center;gap:4px;}
+.filters select,.filters input{font-size:13px;padding:2px 4px;}
+.f-count{color:#666;}
+.target-section{border:1px solid #e0e0e0;border-radius:6px;padding:12px 16px;margin-top:24px;background:#fafafa;}
+.target-section h3{margin-top:14px;}
+.target-section .warn{color:#b35900;} .target-section .muted{color:#666;font-size:12px;}
+.conflict{display:inline-block;border:1px solid #e0a800;color:#8a6d00;border-radius:10px;padding:1px 8px;margin:2px;font-size:12px;}
+table.meta{width:auto;} table.meta th{width:9em;}
+.ok{background:#e8f5e9;}
+.warn{background:#fff8e1;}
+.bad{background:#ffebee;}
+.info{background:#e1f5fe;}
+.c{display:inline-block;border-radius:3px;padding:0 6px;font-size:12px;}
+.tiles{display:flex;flex-wrap:wrap;gap:12px;margin:8px 0;}
+.tile{border:1px solid #ddd;border-left-width:4px;border-radius:4px;padding:8px 12px;min-width:12em;font-size:13px;}
+.tile b{display:block;font-size:20px;}
+.tile-ok{border-left-color:#16a34a;}
+.tile-warn{border-left-color:#d97706;}
+.tile-bad{border-left-color:#dc2626;}
+details.obj{border:1px solid #ddd;border-radius:4px;margin:6px 0;padding:4px 8px;}
+details.obj>summary{cursor:pointer;font-size:13px;}
+details.obj h3{font-size:13px;}
+.muted{color:#666;}
+pre{white-space:pre-wrap;font-size:12px;background:#fafafa;border:1px solid #ddd;padding:8px;}
+.foot{color:#666;font-size:12px;margin-top:24px;}
+</style>
+</head>
+<body>
+<h1>MySQL to Aurora DSQL Schema Conversion Report</h1>
+<table class="meta"><tr><th>Source<td>mysql://admin@source.example:3306/shop<tr><th>Target<td>abc123.dsql.us-east-1.on.aws<tr><th>Assessed<td>2026-11-30 09:00:00 UTC<tr><th>Exported<td>2026-11-30 09:12:03 UTC<tr><th>Tool version<td>0.0.0-test<tr><th>Connected target<td>abc123.dsql.us-east-1.on.aws<tr><th>Scope<td>6 of 12 tables, 2 of 3 views<tr><th>Foreign keys<td>Preserved: added after the data load (at cut over for a CDC migration)<tr><th>Primary keys<td>Per-table default; 1 table uses a key you chose<tr><th>When an object already exists (current setting)<td>Skip<tr><th>Source time zone<td>&#x27;Asia/Seoul&#x27; (time_zone &#x27;Asia/Seoul&#x27;)<tr><th>Character set and collation<td>utf8mb4 / utf8mb4_0900_ai_ci<tr><th>Apply<td>Applied in this session: 2 created, 1 skipped, 1 failed, 4 not applied; 1 changed since applied<tr><th>Column exclusions<td>2 columns (as of this export; chosen in Data Migration)<tr><th>Schemas<td>Each MySQL database becomes an Aurora DSQL schema of the same name</table>
+<h2>At a glance</h2>
+<div class="tiles">
+<div class="tile tile-warn"><b>3</b>columns with loss notes</div>
+<div class="tile tile-warn"><b>1</b>dropped defaults</div>
+<div class="tile tile-warn"><b>1</b>foreign keys stripped or not created</div>
+<div class="tile tile-bad"><b>5</b>objects needing manual work</div>
+</div>
+<ul><li>Tables: 6 in scope, 4 converted, 2 not created, 2 from a stored script<li>Primary keys: 1 Server-generated (IDENTITY), 1 Composite key, 2 no generated key; 1 chosen by you<li>Columns: 21; 6 change type, 0 change nullability; defaults: 1 written in the source time zone, 0 rewritten, 1 added<li>Generated columns that became ordinary: 1; ON UPDATE not carried: 1; collation changes comparisons: 1; excluded from the load: 2<li>Indexes: 2 created (async), 2 not created, 1 changed, 2 added<li>Foreign keys: 2 added after the data load, 0 stripped, 1 not created, 2 changed by a stored script<li>CHECK constraints: 1 on the source not carried, 2 on the target<li>Constraints the target does not enforce as the source does: 0<li>Views: 1 converted, 1 not created<li>Notes: 3 unsupported, 12 review needed, 6 recommendations</ul>
+<h2>Needs attention</h2>
+<ul><li><a href="#t0004">shop.tokens</a>: has an Unsupported loss<li><a href="#t0005">shop.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxa</a>: not created. Names shared within schema shop: the table name xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxa is also used by table xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb. Aurora DSQL stores every name cut to 63 bytes, so two tables or views whose names agree in their first 63 bytes cannot both exist: every statement naming one (a CREATE, the load&#x27;s INSERT, a replace load&#x27;s DROP) would reach the other, mixing their rows. Schema Conversion therefore creates none of them until the names differ. Shorten the names on the source so they differ within their first 63 bytes: renaming a table only in the target DDL does not help, because the load and CDC write to the source name.<li><a href="#t0006">shop.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb</a>: not created. Names shared within schema shop: the table name xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb is also used by table xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxa. Aurora DSQL stores every name cut to 63 bytes, so two tables or views whose names agree in their first 63 bytes cannot both exist: every statement naming one (a CREATE, the load&#x27;s INSERT, a replace load&#x27;s DROP) would reach the other, mixing their rows. Schema Conversion therefore creates none of them until the names differ. Shorten the names on the source so they differ within their first 63 bytes: renaming a table only in the target DDL does not help, because the load and CDC write to the source name.<li><a href="#v0002">shop.v_missing</a>: view not created. The view definition was not captured from the source; reimplement the view manually on Aurora DSQL.<li><a href="#not-migrated">2 objects not migrated</a></ul>
+<h2>Tables (6)</h2>
+<div class="filters">
+<label>Search <input id="f-search" type="search" placeholder="table name"></label>
+<label>Show <select id="f-show"><option value="">All<option value="changes">With changes<option value="notes">With notes<option value="not-created">Not created<option value="stored">Stored script</select></label>
+<button type="button" id="f-expand">Expand all</button>
+<button type="button" id="f-collapse">Collapse all</button>
+<span id="f-count" class="f-count"></span>
+</div>
+<div id="tables">
+<details class="obj" id="t0001" data-name="shop.orders" data-flags="changes notes">
+<summary><b>shop.orders</b> → shop.orders · Server-generated (IDENTITY) · <span class="c warn">Review needed</span> · 8 warnings · 3 recommendations · exists on target · applied: CREATED · <span class="c warn">changed since applied</span></summary>
+<p class="muted">Apply: Created.
+<p>Primary key: (id) → (id); generated column id: Server-generated (IDENTITY) (the default); GENERATED BY DEFAULT AS IDENTITY (CACHE 65536).
+<h3>Columns</h3>
+<table><tr><th>Column<th>Source type<th>Target type<th>Null (source → target)<th>Default (source → target · status)<th>Identity / generated<th>Collation<th>Excluded<th>CHECKs and notes
+<tr><td><b>id</b><td>int unsigned<td class="info">BIGINT<td>NOT NULL → NOT NULL<td><span class="muted">none</span> → <span class="muted">none</span> · key generation (see the key line)<td>AUTO_INCREMENT → GENERATED BY DEFAULT AS IDENTITY (CACHE 65536)<td><td><td><span class="c info">Recommended</span> The AUTO_INCREMENT column &#x27;id&#x27; KEEPS its value generation on Aurora DSQL: it becomes a cached identity (bigint, GENERATED BY DEFAULT AS IDENTITY, CACHE 65536), so the target keeps generating the key: an INSERT that leaves the column out gets the next value, as on the source. The column is widened to bigint because Aurora DSQL supports an identity only on bigint -- lossless for an integer key. Two consequences to expect: each DSQL node draws its own block of values, so the key is no longer gap-free or strictly increasing (reconsider if the application treats it as a sequential number, e.g. an invoice number), and that same cache is what spreads inserts instead of concentrating them on one partition (DSQL stores rows in primary-key order). Full Load inserts the source&#x27;s own ids and the sequence is advanced past them -- and past any id the source issued and deleted -- afterwards, so later application inserts do not collide. What the application must not rely on any more: an explicit NULL or 0 for the key (MySQL generated the next value; Aurora DSQL rejects NULL and stores 0 as given -- leave the column out, or write DEFAULT), LAST_INSERT_ID() (use INSERT ... RETURNING), and an id it supplies itself advancing the counter (it does not, so a value generated later can collide with it).
+<tr><td><b>status</b><td>varchar(16)<td>VARCHAR(16)<td>NOT NULL → NOT NULL<td>&#x27;pending&#x27; → &#x27;pending&#x27; · carried<td><td class="warn">utf8mb4_0900_ai_ci → C · comparisons change<td><td>
+<tr><td><b>n</b><td>int(11)<td>INT<td>NULL → NULL<td>&#x27;0&#x27; → 0 · carried<td><td><td><td>
+<tr><td><b>kind</b><td>enum(&#x27;a&#x27;,&#x27;b&#x27;)<td class="info">TEXT<td>NULL → NULL<td>&#x27;a&#x27; → &#x27;a&#x27; · carried<td><td><td><td>CHECK (&quot;kind&quot; IN (&#x27;a&#x27;, &#x27;b&#x27;))<br><span class="c warn">Review needed</span> Converted to text with a CHECK that preserves the SAME allowed values: Aurora DSQL has no ENUM type, and this is the faithful port. Two things DO change for the application. Ordering and comparison are now TEXT: MySQL sorted an ENUM in DECLARATION order, which is not alphabetical, so any ORDER BY or range predicate on this column changes — sort on an explicit ranking if that order mattered. And adding a value later is ALTER TABLE ... DROP CONSTRAINT, then ADD CONSTRAINT ... CHECK (...) NOT VALID (one statement per transaction; Aurora DSQL adds a CHECK only as NOT VALID) rather than ALTER TABLE ... MODIFY the ENUM.
+<tr><td><b>created</b><td>timestamp<td>TIMESTAMPTZ<td>NULL → NULL<td>CURRENT_TIMESTAMP → CURRENT_TIMESTAMP · carried<td class="warn">ON UPDATE CURRENT_TIMESTAMP → ON UPDATE not carried<td><td><td>
+<tr><td><b>dt</b><td>datetime(6)<td class="info">TIMESTAMP<td>NULL → NULL<td class="info">CURRENT_TIMESTAMP(6) → (
+    NOW() AT TIME ZONE &#x27;Asia/Seoul&#x27;
+  ) · written in the source time zone<td><td><td><td>
+<tr><td><b>total</b><td>decimal(10,2)<td>DECIMAL(10, 2)<td>NULL → NULL<td><span class="muted">none</span> → <span class="muted">none</span><td class="warn">GENERATED STORED (`n` * 2) → an ordinary column<td><td><td>
+<tr><td><b>flag</b><td>tinyint(1)<td class="info">BOOLEAN<td>NULL → NULL<td class="warn">&#x27;7&#x27; → <span class="muted">none</span> · dropped: TINYINT(1) default 7 is not 0 or 1, so it cannot be mapped to a boolean default; the column is created without one.<td><td><td><td><span class="c warn">Review needed</span> TINYINT(1) default 7 is not 0 or 1, so it cannot be mapped to a boolean default; the column is created without one.<br><span class="c warn">Review needed</span> TINYINT(1) is mapped to boolean by convention; values outside 0/1 would not be represented and require review.
+<tr><td><b>body</b><td>text<td>TEXT<td>NULL → NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td>excluded from the load<td>
+<tr><td><b>customer_id</b><td>int<td>INT<td>NULL → NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td><td>
+</table>
+<h3>Indexes</h3>
+<table><tr><th>Source<th>Columns<th>Target<th>Status / reason / changes
+<tr><td><b>ix_status</b><td>status<td>ix_status<td class="info"><span class="c ok">Created (async)</span> prefix dropped: indexes the full column
+<tr><td><b>ft_body</b><td>body<td><td><span class="c warn">Not created</span> FULLTEXT / SPATIAL: no Aurora DSQL equivalent
+</table>
+<h3>Foreign keys</h3>
+<table><tr><th>Constraint<th>Columns → parent<th>Source actions<th>Target actions<th>Status<th>Statement
+<tr><td><b>fk_customer</b><td>customer_id → shop.customers (id)<td>ON DELETE RESTRICT; ON UPDATE CASCADE<td>ON DELETE NO ACTION; ON UPDATE CASCADE<td class="ok">Added after the data load<td><code>ALTER TABLE &quot;shop&quot;.&quot;orders&quot; ADD CONSTRAINT &quot;fk_customer&quot; FOREIGN KEY (&quot;customer_id&quot;) REFERENCES &quot;shop&quot;.&quot;customers&quot; (&quot;id&quot;) ON UPDATE CASCADE NOT VALID</code>
+</table>
+<h3>CHECK constraints</h3>
+<table><tr><th>Origin<th>Name<th>Expression<th>On the target
+<tr><td>source<td>chk_n<td>(`n` &gt; 0)<td class="warn">not carried
+</table>
+<h3>Conversion warnings</h3>
+<ul><li><span class="c warn">Review needed</span> CHECK constraint(s) were NOT carried over — chk_n: CHECK ((`n` &gt; 0)). Aurora DSQL supports CHECK, but a MySQL CHECK expression can use functions/operators DSQL does not accept, so the converter does not re-emit it blindly — the rule is no longer enforced on the target. If the expression is DSQL-compatible, add it after the load: ALTER TABLE &quot;shop&quot;.&quot;orders&quot; ADD CONSTRAINT &quot;chk_n&quot; CHECK ((`n` &gt; 0)) NOT VALID; (DSQL accepts ADD CONSTRAINT only as NOT VALID, which still enforces every NEW write; follow with ALTER TABLE ASYNC … VALIDATE CONSTRAINT to check the rows already loaded.) Otherwise enforce it in the application.<li><span class="c warn">Review needed</span> Aurora DSQL has no FULLTEXT or SPATIAL index type (ft_body (FULLTEXT)), so these indexes are NOT emitted: a btree over the same text column would serve no MATCH ... AGAINST and fail on long values, and a SPATIAL index is on a geometry column, which converts to bytea, which DSQL cannot index. The table and its data migrate, but the search those indexes served is gone: move it outside the database (e.g. Amazon OpenSearch Service) or redesign the query.<li><span class="c warn">Review needed</span> Columns (total) are MySQL generated columns, created as ORDINARY columns: the tool does not translate MySQL&#x27;s generating expression (Aurora DSQL itself supports STORED generated columns). Their MySQL expressions: total AS (`n` * 2). STORED (total): MySQL stores the value, so Full Load copies it and CDC carries each change&#x27;s value. After cut over nothing computes them, so a value drifts with the first insert or update that does not supply it. Compute the value in the application after cut over, or re-add the expression before applying: translate the MySQL expression shown above to PostgreSQL and edit the target DDL in Schema Conversion to GENERATED ALWAYS AS (&lt;expression&gt;) STORED. Full Load and CDC then leave the column out of every write (Aurora DSQL refuses a value for a generated column, SQLSTATE 428C9), and Aurora DSQL computes it. Decide before applying: Aurora DSQL can turn a generated column into an ordinary one (ALTER COLUMN ... DROP EXPRESSION) but cannot add an expression to an existing column.<li><span class="c warn">Review needed</span> Columns (status) use a case-INSENSITIVE MySQL collation. Aurora DSQL compares text case-SENSITIVELY, so equality, LIKE, ORDER BY and UNIQUE behaviour change even though the data migrates exactly and every row count and checksum will match. Queries that relied on case-insensitive matching need LOWER(...) on both sides (with a matching expression index), and a UNIQUE column that rejected &#x27;Bob&#x27; beside &#x27;bob&#x27; will now accept both.<li><span class="c warn">Review needed</span> Columns (created) use MySQL ON UPDATE CURRENT_TIMESTAMP. The DEFAULT is kept, so inserts still stamp them, but Aurora DSQL has no ON UPDATE clause and no triggers — nothing refreshes the value on an UPDATE. The application must set it explicitly on every write, or the column freezes at insert time and anything reading it (cache invalidation, incremental syncs, audit trails) silently goes stale.</ul>
+<h3>Recommendations</h3>
+<ul><li><span class="c info">Recommended</span> Foreign key constraints (fk_customer) are preserved and re-created on Aurora DSQL after the data load (at cut over for a CDC migration). Note: DML on referenced/referencing tables incurs extra reads (benchmark write-heavy tables); a concurrent conflict raises a retryable serialization error (SQLSTATE 40001); and CASCADE / SET NULL / SET DEFAULT actions count toward DSQL&#x27;s 3000-row transaction limit (a cascade touching more than 3000 rows fails).<li><span class="c info">Recommended</span> Prefix index(es) ix_status(status(4)) index only the first N characters/bytes in MySQL, but Aurora DSQL has no prefix index — the converter indexes the FULL column. A value whose full length exceeds DSQL&#x27;s 1024-byte index-key limit then fails (error 54000 &quot;key size too large&quot;) — which is the case a prefix index usually exists for. Before loading, confirm the column&#x27;s values fit the key limit, or replace the prefix index with an expression index on a bounded substring (e.g. on left(col, N)) / drop it if unused.</ul>
+<details><summary>DDL</summary><pre>CREATE SCHEMA IF NOT EXISTS &quot;shop&quot;;
+
+CREATE TABLE &quot;shop&quot;.&quot;orders&quot; (
+  &quot;id&quot; BIGINT NOT NULL GENERATED BY DEFAULT AS IDENTITY (CACHE 65536),
+  &quot;status&quot; VARCHAR(16) NOT NULL DEFAULT &#x27;pending&#x27;,
+  &quot;n&quot; INT DEFAULT 0,
+  &quot;kind&quot; TEXT DEFAULT &#x27;a&#x27; CHECK (&quot;kind&quot; IN (&#x27;a&#x27;, &#x27;b&#x27;)),
+  &quot;created&quot; TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+  &quot;dt&quot; TIMESTAMP DEFAULT (
+    NOW() AT TIME ZONE &#x27;Asia/Seoul&#x27;
+  ),
+  &quot;total&quot; DECIMAL(10, 2),
+  &quot;flag&quot; BOOLEAN,
+  &quot;body&quot; TEXT,
+  &quot;customer_id&quot; INT,
+  PRIMARY KEY (&quot;id&quot;)
+);
+
+CREATE INDEX ASYNC &quot;ix_status&quot; ON &quot;shop&quot;.&quot;orders&quot; (&quot;status&quot;);
+
+ALTER TABLE &quot;shop&quot;.&quot;orders&quot; ADD CONSTRAINT &quot;fk_customer&quot; FOREIGN KEY (&quot;customer_id&quot;) REFERENCES &quot;shop&quot;.&quot;customers&quot; (&quot;id&quot;) ON UPDATE CASCADE NOT VALID;</pre></details>
+</details>
+<details class="obj" id="t0002" data-name="shop.customers" data-flags="changes notes stored">
+<summary><b>shop.customers</b> → shop.customers · <span class="c warn">Review needed</span> · 1 warning · stored script · exists on target · applied: SKIPPED</summary>
+<p class="muted">Apply: Already exists on the target; left as it is (Skip mode).
+<p>Primary key: (id) → (id).
+<h3>Columns</h3>
+<table><tr><th>Column<th>Source type<th>Target type<th>Null (source → target)<th>Default (source → target · status)<th>Identity / generated<th>Collation<th>Excluded<th>CHECKs and notes
+<tr><td><b>id</b><td>int<td>INT<td>NOT NULL → NOT NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td><td>
+<tr><td><b>name</b><td>varchar(80)<td>VARCHAR(80)<td>NOT NULL → NOT NULL<td class="info"><span class="muted">none</span> → &#x27;&#x27; · added<td><td><td><td>
+<tr><td><b>active</b><td>tinyint(1)<td class="info">SMALLINT<td>NULL → NULL<td>&#x27;1&#x27; → 1 · carried<td><td><td><td><span class="c warn">Review needed</span> TINYINT(1) is mapped to boolean by convention; values outside 0/1 would not be represented and require review.
+<tr><td><b>legacy</b><td>varchar(10)<td class="warn">not in the target<td>NULL<td><span class="muted">none</span><td><td><td><td>
+<tr><td><b>email</b><td>varchar(120)<td>VARCHAR(120)<td>NOT NULL → NOT NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td>excluded from the load: DROP NOT NULL<td>
+</table>
+<h3>Columns only in the target</h3>
+<table><tr><th>Column<th>Target type<th>Null<th>Default
+<tr><td><b>note</b><td>TEXT<td>NULL<td>&#x27;n/a&#x27;
+</table>
+<h3>Indexes</h3>
+<table><tr><th>Source<th>Columns<th>Target<th>Status / reason / changes
+<tr><td><b>ix_email</b><td>email<td><td><span class="c warn">Not created</span> not in your stored script
+<tr><td><b>ix_name</b><td>name<td>ix_name<td><span class="c ok">Created (async)</span>
+<tr><td><span class="muted">none</span><td><td>ix_email_name<td class="info">added by your stored script
+</table>
+<h3>CHECK constraints</h3>
+<table><tr><th>Origin<th>Name<th>Expression<th>On the target
+<tr><td>target<td>chk_name<td>CHECK (length(&quot;name&quot;) &gt; 0)<td>yes
+</table>
+<details><summary>DDL</summary><pre>CREATE SCHEMA IF NOT EXISTS &quot;shop&quot;;
+
+CREATE TABLE &quot;shop&quot;.&quot;customers&quot; (
+  &quot;id&quot; INT NOT NULL,
+  &quot;name&quot; VARCHAR(80) NOT NULL DEFAULT &#x27;&#x27;,
+  &quot;active&quot; SMALLINT DEFAULT 1,
+  &quot;email&quot; VARCHAR(120) NOT NULL,
+  &quot;note&quot; TEXT DEFAULT &#x27;n/a&#x27;,
+  PRIMARY KEY (&quot;id&quot;),
+  CONSTRAINT &quot;chk_name&quot; CHECK (length(&quot;name&quot;) &gt; 0)
+);
+
+CREATE INDEX ASYNC &quot;ix_name&quot; ON &quot;shop&quot;.&quot;customers&quot; (&quot;name&quot;);
+
+CREATE INDEX ASYNC &quot;ix_email_name&quot; ON &quot;shop&quot;.&quot;customers&quot; (&quot;email&quot;, &quot;name&quot;);</pre></details>
+</details>
+<details class="obj" id="t0003" data-name="shop.lines" data-flags="changes notes stored">
+<summary><b>shop.lines</b> → shop.lines · Composite key · <span class="c warn">Review needed</span> · 2 warnings · 1 recommendation · stored script · applied: FAILED</summary>
+<p class="muted">Apply: TABLE shop.lines: FAILED (boom)
+<p>Primary key: (id) → (order_id, id); generated column id: Composite key (you chose it; the default is Server-generated (IDENTITY)).
+<h3>Columns</h3>
+<table><tr><th>Column<th>Source type<th>Target type<th>Null (source → target)<th>Default (source → target · status)<th>Identity / generated<th>Collation<th>Excluded<th>CHECKs and notes
+<tr><td><b>id</b><td>bigint<td>BIGINT<td>NOT NULL → NOT NULL<td><span class="muted">none</span> → <span class="muted">none</span> · key generation (see the key line)<td>AUTO_INCREMENT → none<td><td><td>
+<tr><td><b>order_id</b><td>int<td>INT<td>NOT NULL → NOT NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td><td>
+<tr><td><b>qty</b><td>int<td>INT<td>NULL → NULL<td>&#x27;1&#x27; → 1 · carried<td><td><td><td>
+</table>
+<h3>Indexes</h3>
+<table><tr><th>Source<th>Columns<th>Target<th>Status / reason / changes
+<tr><td><span class="muted">none</span><td><td>ux_lines_id<td class="info">keeps the source key unique (composite key)
+</table>
+<h3>Foreign keys</h3>
+<table><tr><th>Constraint<th>Columns → parent<th>Source actions<th>Target actions<th>Status<th>Statement
+<tr><td><b>fk_order</b><td>order_id → shop.orders (id)<td><td><td class="warn">Not in your stored script<td>
+<tr><td><b>fk_parent</b><td>qty → parent_t (id)<td><td>ON DELETE NO ACTION; ON UPDATE NO ACTION<td class="info">Added by your stored script<td><code>ALTER TABLE &quot;shop&quot;.&quot;lines&quot; ADD CONSTRAINT &quot;fk_parent&quot; FOREIGN KEY (&quot;qty&quot;) REFERENCES parent_t (&quot;id&quot;) NOT VALID</code>
+</table>
+<h3>Conversion warnings</h3>
+<ul><li><span class="c warn">Review needed</span> Primary key changed to composite (&#x27;order_id&#x27;, &#x27;id&#x27;) (leading column &#x27;order_id&#x27;) to spread writes across Aurora DSQL partitions and avoid the hot partition a monotonic key (id) causes. IMPORTANT: the application&#x27;s queries, joins, and upserts must now key on (&#x27;order_id&#x27;, &#x27;id&#x27;), and the leading column &#x27;order_id&#x27; must be immutable (DSQL primary keys cannot change after creation, and CDC keys on it). A UNIQUE INDEX on the original key (id) is added to preserve its uniqueness.<li><span class="c warn">Review needed</span> With the composite key, &#x27;id&#x27; stays a plain integer WITHOUT the source&#x27;s value generation: Aurora DSQL will NOT generate it after cut over, so the application must supply it on every insert (Server-generated IDENTITY, the default for this table, keeps it generated).</ul>
+<h3>Recommendations</h3>
+<ul><li><span class="c info">Recommended</span> Foreign key constraints (fk_order) are preserved and re-created on Aurora DSQL after the data load (at cut over for a CDC migration). Note: DML on referenced/referencing tables incurs extra reads (benchmark write-heavy tables); a concurrent conflict raises a retryable serialization error (SQLSTATE 40001); and CASCADE / SET NULL / SET DEFAULT actions count toward DSQL&#x27;s 3000-row transaction limit (a cascade touching more than 3000 rows fails).</ul>
+<details><summary>DDL</summary><pre>CREATE SCHEMA IF NOT EXISTS &quot;shop&quot;;
+
+CREATE TABLE &quot;shop&quot;.&quot;lines&quot; (
+  &quot;id&quot; BIGINT NOT NULL,
+  &quot;order_id&quot; INT NOT NULL,
+  &quot;qty&quot; INT DEFAULT 1,
+  PRIMARY KEY (&quot;order_id&quot;, &quot;id&quot;)
+);
+
+CREATE UNIQUE INDEX ASYNC &quot;ux_lines_id&quot; ON &quot;shop&quot;.&quot;lines&quot; (&quot;id&quot;);
+
+ALTER TABLE &quot;shop&quot;.&quot;lines&quot; ADD CONSTRAINT &quot;fk_parent&quot; FOREIGN KEY (&quot;qty&quot;) REFERENCES parent_t (&quot;id&quot;) NOT VALID;</pre></details>
+</details>
+<details class="obj" id="t0004" data-name="shop.tokens" data-flags="changes notes">
+<summary><b>shop.tokens</b> → shop.tokens · <span class="c bad">Unsupported</span> · 1 warning · exists on target</summary>
+<p class="muted">Apply: Apply in Skip mode will leave the existing object as it is; this describes the tool&#x27;s DDL, not that object.
+<p>Primary key: (id) → (id).
+<h3>Columns</h3>
+<table><tr><th>Column<th>Source type<th>Target type<th>Null (source → target)<th>Default (source → target · status)<th>Identity / generated<th>Collation<th>Excluded<th>CHECKs and notes
+<tr><td><b>id</b><td>binary(16)<td class="info">BYTEA<td>NOT NULL → NOT NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td><td>
+</table>
+<h3>Conversion warnings</h3>
+<ul><li><span class="c bad">Unsupported</span> Aurora DSQL cannot use a bytea column in a key (&quot;datatype bytea is not supported in a key&quot;): the primary key includes id (BINARY/VARBINARY/BLOB or spatial, which convert to bytea), so the generated CREATE TABLE will be REJECTED as-is and neither the table nor its data migrates — change the key column to a keyable type (store it as text, a uuid, or a hash) before applying.</ul>
+<details><summary>DDL</summary><pre>CREATE SCHEMA IF NOT EXISTS &quot;shop&quot;;
+
+CREATE TABLE &quot;shop&quot;.&quot;tokens&quot; (
+  &quot;id&quot; BYTEA NOT NULL,
+  PRIMARY KEY (&quot;id&quot;)
+);</pre></details>
+</details>
+<details class="obj" id="t0005" data-name="shop.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxa" data-flags="changes notes not-created">
+<summary><b>shop.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxa</b> · <span class="c bad">Not created</span> · <span class="c bad">Unsupported</span> · 1 warning · 1 recommendation</summary>
+<p><span class="c bad">Not created</span> Names shared within schema shop: the table name xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxa is also used by table xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb. Aurora DSQL stores every name cut to 63 bytes, so two tables or views whose names agree in their first 63 bytes cannot both exist: every statement naming one (a CREATE, the load&#x27;s INSERT, a replace load&#x27;s DROP) would reach the other, mixing their rows. Schema Conversion therefore creates none of them until the names differ. Shorten the names on the source so they differ within their first 63 bytes: renaming a table only in the target DDL does not help, because the load and CDC write to the source name.
+<p>Primary key: (id).
+<h3>Columns</h3>
+<table><tr><th>Column<th>Source type<th>Null<th>Default<th>Identity / generated<th>Collation<th>Excluded<th>Notes
+<tr><td><b>id</b><td>int<td>NOT NULL<td><span class="muted">none</span><td><td><td><td>
+</table>
+<h3>Conversion warnings</h3>
+<ul><li><span class="c bad">Unsupported</span> Names shared within schema shop: the table name xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxa is also used by table xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb. Aurora DSQL stores every name cut to 63 bytes, so two tables or views whose names agree in their first 63 bytes cannot both exist: every statement naming one (a CREATE, the load&#x27;s INSERT, a replace load&#x27;s DROP) would reach the other, mixing their rows. Schema Conversion therefore creates none of them until the names differ. Shorten the names on the source so they differ within their first 63 bytes: renaming a table only in the target DDL does not help, because the load and CDC write to the source name.</ul>
+<h3>Recommendations</h3>
+<ul><li><span class="c info">Recommended</span> PostgreSQL/Aurora DSQL limit identifiers to 63 bytes (MySQL allows 64 characters, and UTF-8 uses more bytes). This table has a table name over 63 bytes (xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxa) that DSQL silently truncates. No rename is needed to migrate: Aurora DSQL stores the shortened name(s), and SQL that uses the full name is shortened the same way (a shortened table, view or source index name that collides with another relation is reported separately; an index name a primary-key strategy generates is not checked). Rename on the source if the names must match exactly.</ul>
+</details>
+<details class="obj" id="t0006" data-name="shop.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb" data-flags="changes notes not-created">
+<summary><b>shop.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb</b> · <span class="c bad">Not created</span> · <span class="c bad">Unsupported</span> · 1 warning · 1 recommendation</summary>
+<p><span class="c bad">Not created</span> Names shared within schema shop: the table name xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb is also used by table xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxa. Aurora DSQL stores every name cut to 63 bytes, so two tables or views whose names agree in their first 63 bytes cannot both exist: every statement naming one (a CREATE, the load&#x27;s INSERT, a replace load&#x27;s DROP) would reach the other, mixing their rows. Schema Conversion therefore creates none of them until the names differ. Shorten the names on the source so they differ within their first 63 bytes: renaming a table only in the target DDL does not help, because the load and CDC write to the source name.
+<p>Primary key: (id).
+<h3>Columns</h3>
+<table><tr><th>Column<th>Source type<th>Null<th>Default<th>Identity / generated<th>Collation<th>Excluded<th>Notes
+<tr><td><b>id</b><td>int<td>NOT NULL<td><span class="muted">none</span><td><td><td><td>
+</table>
+<h3>Conversion warnings</h3>
+<ul><li><span class="c bad">Unsupported</span> Names shared within schema shop: the table name xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb is also used by table xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxa. Aurora DSQL stores every name cut to 63 bytes, so two tables or views whose names agree in their first 63 bytes cannot both exist: every statement naming one (a CREATE, the load&#x27;s INSERT, a replace load&#x27;s DROP) would reach the other, mixing their rows. Schema Conversion therefore creates none of them until the names differ. Shorten the names on the source so they differ within their first 63 bytes: renaming a table only in the target DDL does not help, because the load and CDC write to the source name.</ul>
+<h3>Recommendations</h3>
+<ul><li><span class="c info">Recommended</span> PostgreSQL/Aurora DSQL limit identifiers to 63 bytes (MySQL allows 64 characters, and UTF-8 uses more bytes). This table has a table name over 63 bytes (xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb) that DSQL silently truncates. No rename is needed to migrate: Aurora DSQL stores the shortened name(s), and SQL that uses the full name is shortened the same way (a shortened table, view or source index name that collides with another relation is reported separately; an index name a primary-key strategy generates is not checked). Rename on the source if the names must match exactly.</ul>
+</details>
+</div>
+<h2>Views (2)</h2>
+<details class="obj" id="v0001">
+<summary><b>shop.v_orders</b> → shop.v_orders · exists on target · applied: CREATED</summary>
+<p class="muted">Apply: Created.
+<details><summary>DDL</summary><pre>CREATE VIEW &quot;shop&quot;.&quot;v_orders&quot; AS
+SELECT
+  &quot;id&quot; AS &quot;id&quot;,
+  &quot;status&quot; AS &quot;status&quot;
+FROM &quot;shop&quot;.&quot;orders&quot;</pre></details>
+</details>
+<details class="obj" id="v0002">
+<summary><b>shop.v_missing</b> · <span class="c bad">Not created</span> · 1 note</summary>
+<p><span class="c bad">Not created</span> The view definition was not captured from the source; reimplement the view manually on Aurora DSQL.
+<h3>Conversion warnings</h3>
+<ul><li><span class="c warn">Review needed</span> The view definition was not captured from the source; reimplement the view manually on Aurora DSQL.</ul>
+</details>
+<h2 id="not-migrated">Objects not migrated</h2>
+<p>Covers the whole source, not only the generated objects.
+<table><tr><th>Kind<th>Name<th>Why<th>What to do
+<tr><td>Trigger<td><b>shop.trg_orders</b><td>Aurora DSQL has no triggers.<td>Reimplement it in the application.
+<tr><td>Event<td><b>shop.ev_purge</b><td>Aurora DSQL has no event scheduler.<td>Schedule it outside the database.
+</table>
+<h2>Column exclusions</h2>
+<p>As of this export; chosen in Data Migration.
+<table><tr><th>Table<th>Column<th>Overlay
+<tr><td>shop.customers<td><b>email</b><td>DROP NOT NULL
+<tr><td>shop.orders<td><b>body</b><td>
+</table>
+<p class="foot">Deterministic: every target fact is read from the DDL above, the DDL Schema Apply and Full Load use. No AI output, credentials or row data.
+<script>
+(function(){
+var q=document.getElementById('f-search'),s=document.getElementById('f-show'),c=document.getElementById('f-count');
+var items=document.querySelectorAll('#tables>details');
+function apply(){var t=(q.value||'').toLowerCase(),f=s.value,n=0;
+items.forEach(function(d){var ok=(!t||d.dataset.name.indexOf(t)>=0)&&(!f||(' '+d.dataset.flags+' ').indexOf(' '+f+' ')>=0);d.hidden=!ok;if(ok)n++;});
+c.textContent=n+' of '+items.length+' shown';}
+if(q){q.addEventListener('input',apply);s.addEventListener('change',apply);
+document.getElementById('f-expand').addEventListener('click',function(){items.forEach(function(d){if(!d.hidden)d.open=true;});});
+document.getElementById('f-collapse').addEventListener('click',function(){items.forEach(function(d){d.open=false;});});
+apply();}
+function reveal(){var d=document.getElementById(location.hash.slice(1));if(d&&d.tagName==='DETAILS')d.open=true;}
+window.addEventListener('hashchange',reveal);reveal();
+})();
+</script>
+</body>
+</html>

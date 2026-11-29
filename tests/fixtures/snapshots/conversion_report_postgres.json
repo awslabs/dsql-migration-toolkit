@@ -1,0 +1,766 @@
+{
+  "format": "dsql-migration-toolkit/schema-conversion-report",
+  "format_version": 1,
+  "metadata": {
+    "source": "postgresql://admin@source.example:5432/app",
+    "target": "abc123.dsql.us-east-1.on.aws",
+    "assessed": "2026-11-30 09:00:00 UTC",
+    "exported": "2026-11-30 09:12:03 UTC",
+    "tool_version": "0.0.0-test"
+  },
+  "source": {
+    "engine": "postgres",
+    "time_zone": {
+      "kind": "named",
+      "zone": "Asia/Seoul",
+      "setting": "TimeZone 'Asia/Seoul'"
+    },
+    "database_collation": "en_US.UTF-8"
+  },
+  "target": {
+    "collation": "C",
+    "connected": "abc123.dsql.us-east-1.on.aws"
+  },
+  "options": {
+    "preserve_foreign_keys": true,
+    "apply_mode": "REPLACE"
+  },
+  "apply": {
+    "state": "NOT_APPLIED",
+    "counts": {
+      "CREATED": 0,
+      "SKIPPED": 0,
+      "FAILED": 0,
+      "NOT_APPLIED": 3,
+      "CHANGED_SINCE_APPLY": 0
+    }
+  },
+  "scope": {
+    "tables": 2,
+    "source_tables": 12,
+    "views": 1,
+    "source_views": 3
+  },
+  "summary": {
+    "tables": {
+      "in_scope": 2,
+      "converted": 2,
+      "not_created": 0,
+      "stored_script": 1,
+      "key_strategy_chosen": 1,
+      "key_strategy": {
+        "IDENTITY_WITH_CACHE": 1,
+        "KEEP_INTEGER": 1,
+        "COMPOSITE_KEY": 0,
+        "NOT_APPLICABLE": 0
+      }
+    },
+    "columns": {
+      "total": 16,
+      "type_changed": 4,
+      "with_loss_notes": 5,
+      "nullability_changed": 1,
+      "defaults": {
+        "DROPPED": 0,
+        "SOURCE_TIME_ZONE": 1,
+        "REWRITTEN": 1,
+        "ADDED": 0
+      },
+      "generated_became_ordinary": 1,
+      "on_update_not_carried": 0,
+      "collation_behaviour_changes": 1,
+      "excluded": 0
+    },
+    "indexes": {
+      "created_async": 5,
+      "not_created": 1,
+      "changed": 1,
+      "added": 0
+    },
+    "foreign_keys": {
+      "added_after_load": 2,
+      "stripped": 0,
+      "not_created": 2,
+      "changed_by_script": 0
+    },
+    "check_constraints": {
+      "source_not_carried": 1,
+      "on_target": 1
+    },
+    "other_constraints_not_enforced": 3,
+    "views": {
+      "converted": 1,
+      "not_created": 0
+    },
+    "not_migrated": {
+      "TRIGGER": 0,
+      "ROUTINE": 0,
+      "EVENT": 0,
+      "EXTENSION": 1,
+      "SEQUENCE": 0,
+      "ROW_LEVEL_SECURITY": 1,
+      "DATABASE_COLLATION": 0
+    },
+    "notes": {
+      "unsupported": 0,
+      "review_needed": 14,
+      "recommendations": 7
+    }
+  },
+  "tables": [
+    {
+      "source_name": "app.items",
+      "status": "CONVERTED",
+      "severity": "MANUAL",
+      "apply": {
+        "status": "NOT_APPLIED"
+      },
+      "target_name": "app.items",
+      "ddl_source": "STORED_SCRIPT",
+      "facts": "READ",
+      "primary_key": {
+        "source": [
+          "id"
+        ],
+        "target": [
+          "id"
+        ],
+        "generated_column": "id",
+        "strategy": "KEEP_INTEGER",
+        "default_strategy": "IDENTITY_WITH_CACHE",
+        "chosen": true
+      },
+      "columns": [
+        {
+          "name": "id",
+          "source": {
+            "type": "integer",
+            "default": "nextval('app.items_id_seq'::regclass)",
+            "auto_increment": true
+          },
+          "target": {
+            "type": "INT"
+          },
+          "default": {
+            "status": "KEY_GENERATION"
+          },
+          "notes": [
+            {
+              "classification": "MANUAL",
+              "kind": "LOSS",
+              "message": "The integer key from serial / identity column 'id' was kept as a plain integer, WITHOUT the source's value generation. IMPORTANT: Aurora DSQL will NOT auto-generate this key after cut-over (nothing generates a value for it), so the application must supply the value on every insert — an app that relied on the database generating it will fail or collide. Choose the 'Server-generated (IDENTITY)' strategy instead if you want DSQL to fill the key. For higher insert throughput, consider a UUID/random key or a cached identity: DSQL stores rows in primary-key order, so a monotonically increasing key concentrates writes on one partition."
+            }
+          ]
+        },
+        {
+          "name": "code",
+          "source": {
+            "type": "character varying(40)",
+            "collation": "en_US"
+          },
+          "target": {
+            "type": "VARCHAR(40)"
+          },
+          "default": {
+            "status": "NONE"
+          },
+          "collation_behaviour_changes": true
+        },
+        {
+          "name": "ts",
+          "source": {
+            "type": "timestamp(6) without time zone",
+            "nullable": true,
+            "default": "now()"
+          },
+          "target": {
+            "type": "TIMESTAMP(6)",
+            "nullable": true,
+            "default": "(now() AT TIME ZONE 'Asia/Seoul')"
+          },
+          "default": {
+            "status": "SOURCE_TIME_ZONE"
+          }
+        },
+        {
+          "name": "ts2",
+          "source": {
+            "type": "timestamp without time zone",
+            "nullable": true,
+            "default": "(now() + '01:00:00'::interval)"
+          },
+          "target": {
+            "type": "TIMESTAMP",
+            "nullable": true,
+            "default": "(now() + '01:00:00'::interval)"
+          },
+          "default": {
+            "status": "KEPT",
+            "session_zone_clock": true
+          }
+        },
+        {
+          "name": "tags",
+          "source": {
+            "type": "text[]",
+            "nullable": true
+          },
+          "target": {
+            "type": "JSONB",
+            "nullable": true
+          },
+          "type_changed": true,
+          "default": {
+            "status": "NONE"
+          },
+          "notes": [
+            {
+              "classification": "MANUAL",
+              "kind": "LOSS",
+              "message": "Column type text[] was converted to jsonb: Aurora DSQL has no array column type. The values are preserved as a JSON array (Full Load reads them with to_jsonb), and jsonb is queryable with the JSON operators -- but the application must stop using array operators/indexing on this column. A child table keyed by this row's primary key is the alternative if you need to index or join on the elements."
+            }
+          ]
+        },
+        {
+          "name": "price",
+          "source": {
+            "type": "money",
+            "nullable": true
+          },
+          "target": {
+            "type": "DECIMAL(23, 4)",
+            "nullable": true
+          },
+          "type_changed": true,
+          "default": {
+            "status": "NONE"
+          },
+          "notes": [
+            {
+              "classification": "MANUAL",
+              "kind": "LOSS",
+              "message": "Column type money was converted to numeric(23,4): Aurora DSQL does not support money as a column type. The exact amount is preserved; its locale-formatted text is not used, but the type changed, so any operator or function specific to it must be replaced in the application."
+            }
+          ]
+        },
+        {
+          "name": "mood",
+          "source": {
+            "type": "mood",
+            "nullable": true,
+            "default": "'happy'::mood"
+          },
+          "target": {
+            "type": "TEXT",
+            "nullable": true,
+            "default": "'happy'",
+            "checks": [
+              "CHECK (\"mood\" IN ('happy', 'sad'))"
+            ]
+          },
+          "type_changed": true,
+          "default": {
+            "status": "REWRITTEN"
+          },
+          "notes": [
+            {
+              "classification": "MANUAL",
+              "kind": "LOSS",
+              "message": "Column 'mood' was converted from the user-defined ENUMERATED type 'mood' to text with a CHECK that preserves the SAME allowed values (happy, sad), and its DEFAULT is carried over as a text literal. Aurora DSQL has no CREATE TYPE, so the type itself cannot exist there; this is the faithful port and it is what the MySQL ENUM path does too. Two things DO change for the application. Ordering and comparison are now TEXT: an enum sorted in DECLARATION order (the order above, which is not alphabetical), so any ORDER BY or range predicate on this column changes — sort on an explicit ranking if that order mattered. And adding a value later is ALTER TABLE ... DROP CONSTRAINT, then ADD CONSTRAINT ... CHECK (...) NOT VALID (one statement per transaction; Aurora DSQL adds a CHECK only as NOT VALID) rather than ALTER TYPE ... ADD VALUE."
+            }
+          ]
+        },
+        {
+          "name": "qty",
+          "source": {
+            "type": "integer",
+            "nullable": true,
+            "default": "1"
+          },
+          "target": {
+            "type": "INT",
+            "nullable": true,
+            "default": "1"
+          },
+          "default": {
+            "status": "KEPT"
+          }
+        },
+        {
+          "name": "total",
+          "source": {
+            "type": "numeric(20,0)",
+            "nullable": true,
+            "generated": {
+              "kind": "STORED",
+              "expression": "(qty * 2)"
+            }
+          },
+          "target": {
+            "type": "DECIMAL(20, 0)",
+            "nullable": true,
+            "generated": "((qty * 2))"
+          },
+          "default": {
+            "status": "NONE"
+          }
+        },
+        {
+          "name": "parent",
+          "source": {
+            "type": "integer",
+            "nullable": true
+          },
+          "target": {
+            "type": "INT",
+            "nullable": true
+          },
+          "default": {
+            "status": "NONE"
+          }
+        },
+        {
+          "name": "nn",
+          "source": {
+            "type": "integer",
+            "nullable": true,
+            "not_null_not_valid": true
+          },
+          "target": {
+            "type": "INT",
+            "nullable": true
+          },
+          "default": {
+            "status": "NONE"
+          }
+        }
+      ],
+      "indexes": [
+        {
+          "source_name": "ix_code",
+          "columns": [
+            "code"
+          ],
+          "status": "CREATED_ASYNC",
+          "where": "(qty > 0)",
+          "target_name": "ix_code",
+          "statement": "CREATE INDEX ASYNC \"ix_code\" ON \"app\".\"items\" (\"code\") WHERE (qty > 0)"
+        },
+        {
+          "source_name": "ix_tags",
+          "columns": [
+            "tags"
+          ],
+          "status": "NOT_CREATED",
+          "method": "gin",
+          "skip": "UNINDEXABLE_COLUMN"
+        },
+        {
+          "source_name": "ix_qty",
+          "columns": [
+            "qty"
+          ],
+          "status": "CREATED_ASYNC",
+          "method": "hash",
+          "changes": [
+            "METHOD_TO_BTREE"
+          ],
+          "target_name": "ix_qty",
+          "statement": "CREATE INDEX ASYNC \"ix_qty\" ON \"app\".\"items\" (\"qty\")"
+        },
+        {
+          "source_name": "ux_code",
+          "columns": [
+            "code"
+          ],
+          "status": "CREATED_ASYNC",
+          "unique": true,
+          "target_name": "ux_code",
+          "statement": "CREATE UNIQUE INDEX ASYNC \"ux_code\" ON \"app\".\"items\" (\"code\") NULLS NOT DISTINCT"
+        }
+      ],
+      "foreign_keys": [
+        {
+          "status": "ADDED_AFTER_LOAD",
+          "name": "fk_parent",
+          "columns": [
+            "parent"
+          ],
+          "references": "app.items",
+          "referenced_columns": [
+            "id"
+          ],
+          "source": {
+            "on_delete": "RESTRICT",
+            "match_full": true,
+            "deferrable": true,
+            "initially_deferred": true,
+            "enforced": true
+          },
+          "target": {
+            "on_delete": "RESTRICT",
+            "on_update": "NO ACTION",
+            "match_full": true,
+            "deferrable": "INITIALLY DEFERRED"
+          },
+          "statement": "ALTER TABLE \"app\".\"items\" ADD CONSTRAINT \"fk_parent\" FOREIGN KEY (\"parent\") REFERENCES \"app\".\"items\" (\"id\") MATCH FULL ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED NOT VALID"
+        },
+        {
+          "status": "NOT_CREATED_NOT_ENFORCED",
+          "name": "fk_loose",
+          "columns": [
+            "parent"
+          ],
+          "references": "app.items",
+          "referenced_columns": [
+            "id"
+          ],
+          "source": {
+            "enforced": false
+          }
+        },
+        {
+          "status": "ADDED_AFTER_LOAD",
+          "name": "fk_pair",
+          "columns": [
+            "parent",
+            "qty"
+          ],
+          "references": "app.pairs",
+          "referenced_columns": [
+            "a",
+            "b"
+          ],
+          "source": {
+            "on_delete": "SET NULL (parent)",
+            "enforced": true
+          },
+          "target": {
+            "on_delete": "SET NULL (\"parent\")",
+            "on_update": "NO ACTION"
+          },
+          "statement": "ALTER TABLE \"app\".\"items\" ADD CONSTRAINT \"fk_pair\" FOREIGN KEY (\"parent\", \"qty\") REFERENCES \"app\".\"pairs\" (\"a\", \"b\") ON DELETE SET NULL (\"parent\") NOT VALID"
+        }
+      ],
+      "check_constraints": [
+        {
+          "origin": "SOURCE",
+          "expression": "qty > 0",
+          "name": "chk_qty",
+          "not_valid": true
+        }
+      ],
+      "other_constraints": [
+        {
+          "kind": "EXCLUDE",
+          "name": "ex_tags",
+          "on_target": "NOT_CREATED",
+          "definition": "EXCLUDE USING gist (tags WITH &&)"
+        }
+      ],
+      "notes": [
+        {
+          "classification": "MANUAL",
+          "kind": "LOSS",
+          "message": "1 secondary index(es) were NOT emitted because they are on column(s) whose PostgreSQL type Aurora DSQL does not support as a column type: ix_tags (on tags text[]). Remodelling those columns to a DSQL-supported type is not enough on its own -- re-create the index(es) on the remodelled column(s), or queries relying on them fall back to a scan."
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "RECOMMENDATION",
+          "message": "Foreign key constraints (fk_parent, fk_pair) are preserved and re-created on Aurora DSQL after the data load (at cut over for a CDC migration). Their deferral and matching are kept as the source declares them: fk_parent (MATCH FULL, DEFERRABLE INITIALLY DEFERRED). Their ON DELETE column lists are kept, so a deleted parent row sets only the listed key columns, as on the source: fk_pair (ON DELETE SET NULL (\"parent\")). Note: DML on referenced/referencing tables incurs extra reads (benchmark write-heavy tables); a concurrent conflict raises a retryable serialization error (SQLSTATE 40001); and CASCADE / SET NULL / SET DEFAULT actions count toward DSQL's 3000-row transaction limit (a cascade touching more than 3000 rows fails)."
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "LOSS",
+          "message": "CHECK constraint(s) were NOT carried over — chk_qty: CHECK (qty > 0). Aurora DSQL supports CHECK, but a PostgreSQL CHECK expression can use functions/operators DSQL does not accept, so the converter does not re-emit it blindly — the rule is no longer enforced on the target. If the expression is DSQL-compatible, add it after the load: ALTER TABLE \"app\".\"items\" ADD CONSTRAINT \"chk_qty\" CHECK (qty > 0) NOT VALID; (DSQL accepts ADD CONSTRAINT only as NOT VALID, which still enforces every NEW write; follow with ALTER TABLE ASYNC … VALIDATE CONSTRAINT to check the rows already loaded.) Otherwise enforce it in the application."
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "LOSS",
+          "message": "Exclusion constraint(s) are NOT created — ex_tags: EXCLUDE USING gist (tags WITH &&). Aurora DSQL does not support EXCLUDE constraints, so after cut over the target accepts rows that break such a rule; the index that enforced each one on the source is not created either (it existed for the rule: add an ordinary index if queries look rows up by its columns). Enforce the rule in the application, with concurrent writers made to conflict on a row they both update (otherwise each passes its check and both commit), or change the design."
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "RECOMMENDATION",
+          "message": "Foreign key constraints (fk_loose) are NOT ENFORCED on the source, so they are not created on Aurora DSQL, which has no NOT ENFORCED and would check every write against them, refusing rows the source accepts. The target, like the source, does not check them, and Validation's orphan check leaves them out."
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "LOSS",
+          "message": "NOT NULL ... NOT VALID column(s) are created without NOT NULL — nn. The source refuses a new NULL there but has not checked the rows it already holds, which may be NULL: created NOT NULL, Aurora DSQL would refuse each such row (Full Load would quarantine it), and it cannot add NOT NULL to a column later. After cut over the target accepts a NULL in them."
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "RECOMMENDATION",
+          "message": "Aurora DSQL secondary indexes are btree-only: index(es) ix_qty (hash) are created as btree, which serves every comparison those methods did (a BRIN index's small size is what changes)."
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "RECOMMENDATION",
+          "message": "Columns (total) are PostgreSQL STORED generated columns and are PRESERVED: the target DDL re-creates them as GENERATED ALWAYS AS (<expression>) STORED, and Aurora DSQL maintains the value on every insert and update — there is nothing to re-implement and no drift. Two consequences follow from that. Any write must OMIT the column: DSQL rejects an INSERT/UPDATE that supplies a value for it (exactly as PostgreSQL does), which is why Full Load and the CDC sink leave it out and let the target compute it. And the decision is made HERE: DSQL can DROP an expression from a column later but cannot ADD one, so if you edit this DDL to remove the clause the column can never be made generated again without recreating the table."
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "LOSS",
+          "message": "Columns (code (en_US)) use a non-default PostgreSQL collation, which is NOT carried to the target — the column is created under Aurora DSQL's default collation. The data migrates exactly and every row count and checksum will match, but text comparison can change: equality, LIKE, ORDER BY order and UNIQUE enforcement all follow the target collation instead. If the source collation was case- or accent-INSENSITIVE, a UNIQUE column that rejected 'Bob' beside 'bob' will now accept both. Note what the target does NOT offer for putting that back (all live-verified on Aurora DSQL): only the C / POSIX / default collations are accepted, there is no unaccent(), and because DSQL runs LC_CTYPE=C, LOWER()/UPPER() fold ASCII only -- lower('JOSÉ') is 'josÉ' -- so LOWER() on both sides does NOT give accent- or case-insensitive matching for non-ASCII text. Have the application store a normalised key column (folded at write time) and match/order on that. Check the ordering-dependent queries and unique keys on these columns before cutting over."
+        }
+      ],
+      "ddl": {
+        "create_table": "CREATE TABLE \"app\".\"items\" (\n  \"id\" INT NOT NULL,\n  \"code\" VARCHAR(40) NOT NULL,\n  \"ts\" TIMESTAMP(6) DEFAULT (now() AT TIME ZONE 'Asia/Seoul'),\n  \"ts2\" TIMESTAMP DEFAULT (now() + '01:00:00'::interval),\n  \"tags\" JSONB,\n  \"price\" DECIMAL(23, 4),\n  \"mood\" TEXT DEFAULT 'happy' CHECK (\"mood\" IN ('happy', 'sad')),\n  \"qty\" INT DEFAULT 1,\n  \"total\" DECIMAL(20, 0) GENERATED ALWAYS AS ((qty * 2)) STORED,\n  \"parent\" INT,\n  \"nn\" INT,\n  PRIMARY KEY (\"id\")\n)",
+        "schema": [
+          "CREATE SCHEMA IF NOT EXISTS \"app\""
+        ],
+        "indexes": [
+          "CREATE INDEX ASYNC \"ix_code\" ON \"app\".\"items\" (\"code\") WHERE (qty > 0)",
+          "CREATE INDEX ASYNC \"ix_qty\" ON \"app\".\"items\" (\"qty\")",
+          "CREATE UNIQUE INDEX ASYNC \"ux_code\" ON \"app\".\"items\" (\"code\") NULLS NOT DISTINCT"
+        ],
+        "foreign_keys": [
+          "ALTER TABLE \"app\".\"items\" ADD CONSTRAINT \"fk_parent\" FOREIGN KEY (\"parent\") REFERENCES \"app\".\"items\" (\"id\") MATCH FULL ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED NOT VALID",
+          "ALTER TABLE \"app\".\"items\" ADD CONSTRAINT \"fk_pair\" FOREIGN KEY (\"parent\", \"qty\") REFERENCES \"app\".\"pairs\" (\"a\", \"b\") ON DELETE SET NULL (\"parent\") NOT VALID"
+        ]
+      },
+      "create_table_sha256": "bf4cfe3e9496e033898382cc0becfbc3b86614540bb1e5cc6611bcad193a94ee"
+    },
+    {
+      "source_name": "app.bookings",
+      "status": "CONVERTED",
+      "severity": "MANUAL",
+      "apply": {
+        "status": "NOT_APPLIED"
+      },
+      "target_name": "app.bookings",
+      "ddl_source": "GENERATED",
+      "facts": "READ",
+      "primary_key": {
+        "source": [
+          "id"
+        ],
+        "target": [
+          "id"
+        ],
+        "generated_column": "id",
+        "strategy": "IDENTITY_WITH_CACHE",
+        "default_strategy": "IDENTITY_WITH_CACHE",
+        "identity": "GENERATED BY DEFAULT AS IDENTITY (CACHE 65536)"
+      },
+      "columns": [
+        {
+          "name": "id",
+          "source": {
+            "type": "bigint",
+            "auto_increment": true,
+            "identity": "ALWAYS"
+          },
+          "target": {
+            "type": "BIGINT",
+            "identity": "GENERATED BY DEFAULT AS IDENTITY (CACHE 65536)"
+          },
+          "default": {
+            "status": "KEY_GENERATION"
+          },
+          "notes": [
+            {
+              "classification": "MANUAL",
+              "kind": "RECOMMENDATION",
+              "message": "The serial / identity column 'id' KEEPS its value generation on Aurora DSQL: it becomes a cached identity (bigint, GENERATED BY DEFAULT AS IDENTITY, CACHE 65536), so the target keeps generating the key: an INSERT that leaves the column out gets the next value, as on the source. The column is widened to bigint because Aurora DSQL supports an identity only on bigint -- lossless for an integer key. Two consequences to expect: each DSQL node draws its own block of values, so the key is no longer gap-free or strictly increasing (reconsider if the application treats it as a sequential number, e.g. an invoice number), and that same cache is what spreads inserts instead of concentrating them on one partition (DSQL stores rows in primary-key order). Full Load inserts the source's own ids and the sequence is advanced past them -- and past any id the source issued and deleted -- afterwards, so later application inserts do not collide."
+            }
+          ]
+        },
+        {
+          "name": "room",
+          "source": {
+            "type": "integer"
+          },
+          "target": {
+            "type": "INT"
+          },
+          "default": {
+            "status": "NONE"
+          }
+        },
+        {
+          "name": "during",
+          "source": {
+            "type": "tstzrange"
+          },
+          "target": {
+            "type": "TEXT"
+          },
+          "type_changed": true,
+          "default": {
+            "status": "NONE"
+          },
+          "notes": [
+            {
+              "classification": "MANUAL",
+              "kind": "LOSS",
+              "message": "Column type tstzrange was converted to text: Aurora DSQL has no range column type. The value is preserved in its canonical form (e.g. '[1,5)'), so nothing is lost, but range operators (@>, &&, lower(), upper()) no longer work -- parse it in the application, or split it into two bound columns."
+            }
+          ]
+        },
+        {
+          "name": "span",
+          "source": {
+            "type": "integer",
+            "nullable": true,
+            "generated": {
+              "kind": "VIRTUAL",
+              "expression": "(room + 1)"
+            }
+          },
+          "target": {
+            "type": "INT",
+            "nullable": true
+          },
+          "default": {
+            "status": "NONE"
+          },
+          "generated_became_ordinary": true
+        },
+        {
+          "name": "ref",
+          "source": {
+            "type": "text"
+          },
+          "target": {
+            "type": "TEXT"
+          },
+          "default": {
+            "status": "NONE"
+          }
+        }
+      ],
+      "indexes": [
+        {
+          "source_name": "uq_ref",
+          "columns": [
+            "ref"
+          ],
+          "status": "CREATED_ASYNC",
+          "unique": true,
+          "target_name": "uq_ref",
+          "statement": "CREATE UNIQUE INDEX ASYNC \"uq_ref\" ON \"app\".\"bookings\" (\"ref\")"
+        },
+        {
+          "source_name": "bookings_room_key",
+          "columns": [
+            "room",
+            "during"
+          ],
+          "status": "CREATED_ASYNC",
+          "unique": true,
+          "target_name": "bookings_room_key",
+          "statement": "CREATE UNIQUE INDEX ASYNC \"bookings_room_key\" ON \"app\".\"bookings\" (\"room\", \"during\")"
+        }
+      ],
+      "foreign_keys": [
+        {
+          "status": "NOT_CREATED_PERIOD",
+          "name": "fk_room",
+          "columns": [
+            "room",
+            "during"
+          ],
+          "references": "app.rooms",
+          "referenced_columns": [
+            "id",
+            "valid"
+          ],
+          "source": {
+            "enforced": true,
+            "period": true
+          }
+        }
+      ],
+      "other_constraints": [
+        {
+          "kind": "WITHOUT_OVERLAPS",
+          "name": "bookings_room_key",
+          "on_target": "ORDINARY_KEY",
+          "definition": "UNIQUE (room, during WITHOUT OVERLAPS)"
+        },
+        {
+          "kind": "DEFERRABLE_KEY",
+          "name": "uq_ref",
+          "on_target": "ORDINARY_KEY",
+          "definition": "UNIQUE (ref) DEFERRABLE INITIALLY DEFERRED"
+        }
+      ],
+      "notes": [
+        {
+          "classification": "MANUAL",
+          "kind": "LOSS",
+          "message": "WITHOUT OVERLAPS key(s) are created as ordinary keys on the same columns — bookings_room_key: UNIQUE (room, during WITHOUT OVERLAPS). Aurora DSQL has no WITHOUT OVERLAPS, so after cut over such a key refuses only a row equal to another in every key column and accepts two rows with the same room whose during periods overlap; the period column stays in the key because the key without it is not unique. Enforce the no-overlap rule in the application, with concurrent writers made to conflict on a row they both update, or change the design."
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "LOSS",
+          "message": "DEFERRABLE key(s) are created as ordinary keys — uq_ref: UNIQUE (ref) DEFERRABLE INITIALLY DEFERRED. Aurora DSQL does not support deferrable unique keys, so the target checks such a key immediately, where the source checks it at the end of each statement or, INITIALLY DEFERRED, at commit: after cut over a statement or transaction that briefly gives two rows the same key value (swapping two rows' values, renumbering them) can fail where the source accepted it. Change such writes so no two rows share a key value at any point, for example by moving one row to a free value first."
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "LOSS",
+          "message": "PERIOD foreign key(s) are NOT created — fk_room: (room, PERIOD during) REFERENCES app.rooms (id, PERIOD valid). Such a key requires each child row's period to be covered by the referenced key's periods, and Aurora DSQL has no PERIOD: a plain foreign key on the same columns would demand an equal period instead, refusing rows the source accepts. After cut over the target does not check the rule, and Validation's orphan check leaves these keys out. Enforce it in the application, with concurrent writers made to conflict on a row they both update, or change the design."
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "RECOMMENDATION",
+          "message": "Aurora DSQL limits a primary key — and each secondary index — to 1024 bytes combined, and the declared column widths allow index uq_ref at up to ~1025 bytes; index bookings_room_key at up to ~1029 bytes (counting 4 bytes per character, as utf8mb4 can use). The DDL itself applies fine: DSQL checks the VALUE on INSERT, so only rows whose actual key exceeds the limit fail (error 54000 \"key size too large\") — a primary-key or index value during Full Load/CDC (that row is quarantined or dead-lettered: the secondary indexes are on the table before its rows load), or an index value in the CREATE INDEX ASYNC of an index built over rows already loaded. If your real values are well under the limit, nothing happens; if they are not, shorten the column(s) or drop them from the key before loading."
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "RECOMMENDATION",
+          "message": "Columns (ref (text)) have no length limit, so a value can exceed Aurora DSQL's 1 MiB per-value cap. The DDL itself is fine — the limit bites per ROW during migration: any oversized value is permanently dropped (quarantined in Full Load, dead-lettered in CDC) and reloading cannot fix it. The Data Migration prerequisite checks probe each column and report whether a value ALREADY exceeds 1 MiB; if one does, move that content to Amazon S3 and store a reference instead, or exclude the column on the Data Migration step. (For json/jsonb and text the limit applies to the COMPRESSED size, so a highly compressible document may still fit — treat this as a ceiling to check, not a certain failure.)"
+        },
+        {
+          "classification": "MANUAL",
+          "kind": "LOSS",
+          "message": "Columns (span) are PostgreSQL generated columns that could NOT be preserved — span: VIRTUAL (the default kind on PostgreSQL 18), which Aurora DSQL does not accept — only STORED. Each is created as an ORDINARY column. Full Load copies the value the source already computed, so the target starts correct, but nothing maintains it afterwards: any write that does not supply the value drifts, and the CDC stream does not carry it either (PostgreSQL does not publish generated columns, and a VIRTUAL one cannot be logically replicated at all). Compute the value in the application before cut over. Aurora DSQL cannot ADD an expression to an existing column, so making it generated later means recreating the table."
+        }
+      ],
+      "ddl": {
+        "create_table": "CREATE TABLE \"app\".\"bookings\" (\n  \"id\" BIGINT NOT NULL GENERATED BY DEFAULT AS IDENTITY (CACHE 65536),\n  \"room\" INT NOT NULL,\n  \"during\" TEXT NOT NULL,\n  \"span\" INT,\n  \"ref\" TEXT NOT NULL,\n  PRIMARY KEY (\"id\")\n)",
+        "schema": [
+          "CREATE SCHEMA IF NOT EXISTS \"app\""
+        ],
+        "indexes": [
+          "CREATE UNIQUE INDEX ASYNC \"uq_ref\" ON \"app\".\"bookings\" (\"ref\")",
+          "CREATE UNIQUE INDEX ASYNC \"bookings_room_key\" ON \"app\".\"bookings\" (\"room\", \"during\")"
+        ]
+      },
+      "create_table_sha256": "91853d58e0961e717f1d80f822ba5b1ad1aa3ce8861d94ccd2f266ae4b57f5fc"
+    }
+  ],
+  "views": [
+    {
+      "source_name": "app.v_items",
+      "status": "CONVERTED",
+      "apply": {
+        "status": "NOT_APPLIED"
+      },
+      "target_name": "app.v_items",
+      "ddl_source": "GENERATED",
+      "ddl": "CREATE VIEW \"app\".\"v_items\" AS\nSELECT items.id\n   FROM app.items"
+    }
+  ],
+  "not_migrated": [
+    {
+      "kind": "EXTENSION",
+      "name": "pgcrypto",
+      "from": "EVALUATION",
+      "reason": "Aurora DSQL does not support the extension.",
+      "action": "Replace its functions in the application."
+    },
+    {
+      "kind": "ROW_LEVEL_SECURITY",
+      "name": "app.items",
+      "from": "EVALUATION",
+      "reason": "Row-level security policies are not carried.",
+      "action": "Enforce the rule in the application."
+    }
+  ],
+  "column_exclusions": {
+    "state": "NONE"
+  }
+}

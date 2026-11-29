@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PostgreSQL to Aurora DSQL Schema Conversion Report</title>
+<style>
+body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:24px;color:#222;}
+h1{font-size:22px;} h2{font-size:16px;margin-top:24px;} h3{font-size:14px;margin-top:16px;}
+ul{margin:4px 0;} li{margin:2px 0;}
+table{border-collapse:collapse;width:100%;margin-top:8px;font-size:13px;}
+th,td{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top;}
+th{background:#f5f5f5;}
+.legend{display:flex;flex-wrap:wrap;gap:12px;margin:8px 0;font-size:12px;}
+.chip{display:inline-flex;align-items:center;gap:4px;}
+.chip i{width:12px;height:12px;border-radius:2px;display:inline-block;}
+.chart{display:flex;flex-direction:column;gap:6px;margin-top:8px;}
+.bar-row{display:flex;align-items:center;gap:8px;font-size:12px;}
+.bar-label{width:90px;flex:none;font-weight:600;}
+.bar{flex:1;display:flex;height:18px;border-radius:3px;overflow:hidden;background:#f0f0f0;}
+.bar span{display:inline-block;height:100%;}
+.bar-meta{width:150px;flex:none;color:#666;}
+.filters{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:8px 0;font-size:13px;}
+.filters label{display:inline-flex;align-items:center;gap:4px;}
+.filters select,.filters input{font-size:13px;padding:2px 4px;}
+.f-count{color:#666;}
+.target-section{border:1px solid #e0e0e0;border-radius:6px;padding:12px 16px;margin-top:24px;background:#fafafa;}
+.target-section h3{margin-top:14px;}
+.target-section .warn{color:#b35900;} .target-section .muted{color:#666;font-size:12px;}
+.conflict{display:inline-block;border:1px solid #e0a800;color:#8a6d00;border-radius:10px;padding:1px 8px;margin:2px;font-size:12px;}
+table.meta{width:auto;} table.meta th{width:9em;}
+.ok{background:#e8f5e9;}
+.warn{background:#fff8e1;}
+.bad{background:#ffebee;}
+.info{background:#e1f5fe;}
+.c{display:inline-block;border-radius:3px;padding:0 6px;font-size:12px;}
+.tiles{display:flex;flex-wrap:wrap;gap:12px;margin:8px 0;}
+.tile{border:1px solid #ddd;border-left-width:4px;border-radius:4px;padding:8px 12px;min-width:12em;font-size:13px;}
+.tile b{display:block;font-size:20px;}
+.tile-ok{border-left-color:#16a34a;}
+.tile-warn{border-left-color:#d97706;}
+.tile-bad{border-left-color:#dc2626;}
+details.obj{border:1px solid #ddd;border-radius:4px;margin:6px 0;padding:4px 8px;}
+details.obj>summary{cursor:pointer;font-size:13px;}
+details.obj h3{font-size:13px;}
+.muted{color:#666;}
+pre{white-space:pre-wrap;font-size:12px;background:#fafafa;border:1px solid #ddd;padding:8px;}
+.foot{color:#666;font-size:12px;margin-top:24px;}
+</style>
+</head>
+<body>
+<h1>PostgreSQL to Aurora DSQL Schema Conversion Report</h1>
+<table class="meta"><tr><th>Source<td>postgresql://admin@source.example:5432/app<tr><th>Target<td>abc123.dsql.us-east-1.on.aws<tr><th>Assessed<td>2026-11-30 09:00:00 UTC<tr><th>Exported<td>2026-11-30 09:12:03 UTC<tr><th>Tool version<td>0.0.0-test<tr><th>Connected target<td>abc123.dsql.us-east-1.on.aws (existence on target unknown: the browsed catalog is not current)<tr><th>Scope<td>2 of 12 tables, 1 of 3 views<tr><th>Foreign keys<td>Preserved: added after the data load (at cut over for a CDC migration)<tr><th>Primary keys<td>Per-table default; 1 table uses a key you chose<tr><th>When an object already exists (current setting)<td>Replace<tr><th>Source time zone<td>&#x27;Asia/Seoul&#x27; (TimeZone &#x27;Asia/Seoul&#x27;)<tr><th>Collation<td>Database collation en_US.UTF-8; Aurora DSQL compares in C<tr><th>Apply<td>Not applied yet: this is the DDL Apply will run<tr><th>Column exclusions<td>None set (as of this export; chosen in Data Migration)</table>
+<h2>At a glance</h2>
+<div class="tiles">
+<div class="tile tile-warn"><b>5</b>columns with loss notes</div>
+<div class="tile tile-ok"><b>0</b>dropped defaults</div>
+<div class="tile tile-warn"><b>2</b>foreign keys stripped or not created</div>
+<div class="tile tile-bad"><b>2</b>objects needing manual work</div>
+</div>
+<ul><li>Tables: 2 in scope, 2 converted, 0 not created, 1 from a stored script<li>Primary keys: 1 Server-generated (IDENTITY), 1 Keep source PK; 1 chosen by you<li>Columns: 16; 4 change type, 1 change nullability; defaults: 1 written in the source time zone, 1 rewritten, 0 added<li>Generated columns that became ordinary: 1; ON UPDATE not carried: 0; collation changes comparisons: 1; excluded from the load: 0<li>Indexes: 5 created (async), 1 not created, 1 changed, 0 added<li>Foreign keys: 2 added after the data load, 0 stripped, 2 not created, 0 changed by a stored script<li>CHECK constraints: 1 on the source not carried, 1 on the target<li>Constraints the target does not enforce as the source does: 3<li>Views: 1 converted, 0 not created<li>Notes: 0 unsupported, 14 review needed, 7 recommendations</ul>
+<h2>Needs attention</h2>
+<ul><li><a href="#not-migrated">2 objects not migrated</a></ul>
+<h2>Tables (2)</h2>
+<div class="filters">
+<label>Search <input id="f-search" type="search" placeholder="table name"></label>
+<label>Show <select id="f-show"><option value="">All<option value="changes">With changes<option value="notes">With notes<option value="not-created">Not created<option value="stored">Stored script</select></label>
+<button type="button" id="f-expand">Expand all</button>
+<button type="button" id="f-collapse">Collapse all</button>
+<span id="f-count" class="f-count"></span>
+</div>
+<div id="tables">
+<details class="obj" id="t0001" data-name="app.items" data-flags="changes notes stored">
+<summary><b>app.items</b> → app.items · Keep source PK · <span class="c warn">Review needed</span> · 9 warnings · 4 recommendations · stored script</summary>
+<p>Primary key: (id) → (id); generated column id: Keep source PK (you chose it; the default is Server-generated (IDENTITY)).
+<h3>Columns</h3>
+<table><tr><th>Column<th>Source type<th>Target type<th>Null (source → target)<th>Default (source → target · status)<th>Identity / generated<th>Collation<th>Excluded<th>CHECKs and notes
+<tr><td><b>id</b><td>integer<td>INT<td>NOT NULL → NOT NULL<td>nextval(&#x27;app.items_id_seq&#x27;::regclass) → <span class="muted">none</span> · key generation (see the key line)<td>the generated key → none<td><td><td><span class="c warn">Review needed</span> The integer key from serial / identity column &#x27;id&#x27; was kept as a plain integer, WITHOUT the source&#x27;s value generation. IMPORTANT: Aurora DSQL will NOT auto-generate this key after cut-over (nothing generates a value for it), so the application must supply the value on every insert — an app that relied on the database generating it will fail or collide. Choose the &#x27;Server-generated (IDENTITY)&#x27; strategy instead if you want DSQL to fill the key. For higher insert throughput, consider a UUID/random key or a cached identity: DSQL stores rows in primary-key order, so a monotonically increasing key concentrates writes on one partition.
+<tr><td><b>code</b><td>character varying(40)<td>VARCHAR(40)<td>NOT NULL → NOT NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td class="warn">en_US → C · comparisons change<td><td>
+<tr><td><b>ts</b><td>timestamp(6) without time zone<td>TIMESTAMP(6)<td>NULL → NULL<td class="info">now() → (now() AT TIME ZONE &#x27;Asia/Seoul&#x27;) · written in the source time zone<td><td><td><td>
+<tr><td><b>ts2</b><td>timestamp without time zone<td>TIMESTAMP<td>NULL → NULL<td>(now() + &#x27;01:00:00&#x27;::interval) → (now() + &#x27;01:00:00&#x27;::interval) · kept · reads the clock in the session's time zone<td><td><td><td>
+<tr><td><b>tags</b><td>text[]<td class="info">JSONB<td>NULL → NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td><td><span class="c warn">Review needed</span> Column type text[] was converted to jsonb: Aurora DSQL has no array column type. The values are preserved as a JSON array (Full Load reads them with to_jsonb), and jsonb is queryable with the JSON operators -- but the application must stop using array operators/indexing on this column. A child table keyed by this row&#x27;s primary key is the alternative if you need to index or join on the elements.
+<tr><td><b>price</b><td>money<td class="info">DECIMAL(23, 4)<td>NULL → NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td><td><span class="c warn">Review needed</span> Column type money was converted to numeric(23,4): Aurora DSQL does not support money as a column type. The exact amount is preserved; its locale-formatted text is not used, but the type changed, so any operator or function specific to it must be replaced in the application.
+<tr><td><b>mood</b><td>mood<td class="info">TEXT<td>NULL → NULL<td class="info">&#x27;happy&#x27;::mood → &#x27;happy&#x27; · rewritten<td><td><td><td>CHECK (&quot;mood&quot; IN (&#x27;happy&#x27;, &#x27;sad&#x27;))<br><span class="c warn">Review needed</span> Column &#x27;mood&#x27; was converted from the user-defined ENUMERATED type &#x27;mood&#x27; to text with a CHECK that preserves the SAME allowed values (happy, sad), and its DEFAULT is carried over as a text literal. Aurora DSQL has no CREATE TYPE, so the type itself cannot exist there; this is the faithful port and it is what the MySQL ENUM path does too. Two things DO change for the application. Ordering and comparison are now TEXT: an enum sorted in DECLARATION order (the order above, which is not alphabetical), so any ORDER BY or range predicate on this column changes — sort on an explicit ranking if that order mattered. And adding a value later is ALTER TABLE ... DROP CONSTRAINT, then ADD CONSTRAINT ... CHECK (...) NOT VALID (one statement per transaction; Aurora DSQL adds a CHECK only as NOT VALID) rather than ALTER TYPE ... ADD VALUE.
+<tr><td><b>qty</b><td>integer<td>INT<td>NULL → NULL<td>1 → 1 · kept<td><td><td><td>
+<tr><td><b>total</b><td>numeric(20,0)<td>DECIMAL(20, 0)<td>NULL → NULL<td><span class="muted">none</span> → <span class="muted">none</span><td>GENERATED STORED (qty * 2) → GENERATED ALWAYS AS ((qty * 2)) STORED<td><td><td>
+<tr><td><b>parent</b><td>integer<td>INT<td>NULL → NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td><td>
+<tr><td><b>nn</b><td>integer<td>INT<td class="info">NOT NULL NOT VALID → NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td><td>
+</table>
+<h3>Indexes</h3>
+<table><tr><th>Source<th>Columns<th>Target<th>Status / reason / changes
+<tr><td><b>ix_code</b> <span class="muted">WHERE (qty &gt; 0)</span><td>code<td>ix_code<td><span class="c ok">Created (async)</span>
+<tr><td><b>ix_tags</b> <span class="muted">gin</span><td>tags<td><td><span class="c warn">Not created</span> over a column Aurora DSQL cannot index
+<tr><td><b>ix_qty</b> <span class="muted">hash</span><td>qty<td>ix_qty<td class="info"><span class="c ok">Created (async)</span> created as btree
+<tr><td><b>ux_code</b> <span class="muted">unique</span><td>code<td>ux_code<td><span class="c ok">Created (async)</span>
+</table>
+<h3>Foreign keys</h3>
+<table><tr><th>Constraint<th>Columns → parent<th>Source actions<th>Target actions<th>Status<th>Statement
+<tr><td><b>fk_parent</b><td>parent → app.items (id)<td>ON DELETE RESTRICT; MATCH FULL; DEFERRABLE INITIALLY DEFERRED<td>ON DELETE RESTRICT; ON UPDATE NO ACTION; MATCH FULL; DEFERRABLE INITIALLY DEFERRED<td class="ok">Added after the data load<td><code>ALTER TABLE &quot;app&quot;.&quot;items&quot; ADD CONSTRAINT &quot;fk_parent&quot; FOREIGN KEY (&quot;parent&quot;) REFERENCES &quot;app&quot;.&quot;items&quot; (&quot;id&quot;) MATCH FULL ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED NOT VALID</code>
+<tr><td><b>fk_loose</b><td>parent → app.items (id)<td>NOT ENFORCED<td><td class="warn">Not created: NOT ENFORCED on the source<td>
+<tr><td><b>fk_pair</b><td>parent, qty → app.pairs (a, b)<td>ON DELETE SET NULL (parent)<td>ON DELETE SET NULL (&quot;parent&quot;); ON UPDATE NO ACTION<td class="ok">Added after the data load<td><code>ALTER TABLE &quot;app&quot;.&quot;items&quot; ADD CONSTRAINT &quot;fk_pair&quot; FOREIGN KEY (&quot;parent&quot;, &quot;qty&quot;) REFERENCES &quot;app&quot;.&quot;pairs&quot; (&quot;a&quot;, &quot;b&quot;) ON DELETE SET NULL (&quot;parent&quot;) NOT VALID</code>
+</table>
+<h3>CHECK constraints</h3>
+<table><tr><th>Origin<th>Name<th>Expression<th>On the target
+<tr><td>source (NOT VALID)<td>chk_qty<td>qty &gt; 0<td class="warn">not carried
+</table>
+<h3>Other constraints</h3>
+<table><tr><th>Kind<th>Name<th>Definition<th>On the target
+<tr><td>EXCLUDE<td>ex_tags<td>EXCLUDE USING gist (tags WITH &amp;&amp;)<td class="warn">not created
+</table>
+<h3>Conversion warnings</h3>
+<ul><li><span class="c warn">Review needed</span> 1 secondary index(es) were NOT emitted because they are on column(s) whose PostgreSQL type Aurora DSQL does not support as a column type: ix_tags (on tags text[]). Remodelling those columns to a DSQL-supported type is not enough on its own -- re-create the index(es) on the remodelled column(s), or queries relying on them fall back to a scan.<li><span class="c warn">Review needed</span> CHECK constraint(s) were NOT carried over — chk_qty: CHECK (qty &gt; 0). Aurora DSQL supports CHECK, but a PostgreSQL CHECK expression can use functions/operators DSQL does not accept, so the converter does not re-emit it blindly — the rule is no longer enforced on the target. If the expression is DSQL-compatible, add it after the load: ALTER TABLE &quot;app&quot;.&quot;items&quot; ADD CONSTRAINT &quot;chk_qty&quot; CHECK (qty &gt; 0) NOT VALID; (DSQL accepts ADD CONSTRAINT only as NOT VALID, which still enforces every NEW write; follow with ALTER TABLE ASYNC … VALIDATE CONSTRAINT to check the rows already loaded.) Otherwise enforce it in the application.<li><span class="c warn">Review needed</span> Exclusion constraint(s) are NOT created — ex_tags: EXCLUDE USING gist (tags WITH &amp;&amp;). Aurora DSQL does not support EXCLUDE constraints, so after cut over the target accepts rows that break such a rule; the index that enforced each one on the source is not created either (it existed for the rule: add an ordinary index if queries look rows up by its columns). Enforce the rule in the application, with concurrent writers made to conflict on a row they both update (otherwise each passes its check and both commit), or change the design.<li><span class="c warn">Review needed</span> NOT NULL ... NOT VALID column(s) are created without NOT NULL — nn. The source refuses a new NULL there but has not checked the rows it already holds, which may be NULL: created NOT NULL, Aurora DSQL would refuse each such row (Full Load would quarantine it), and it cannot add NOT NULL to a column later. After cut over the target accepts a NULL in them.<li><span class="c warn">Review needed</span> Columns (code (en_US)) use a non-default PostgreSQL collation, which is NOT carried to the target — the column is created under Aurora DSQL&#x27;s default collation. The data migrates exactly and every row count and checksum will match, but text comparison can change: equality, LIKE, ORDER BY order and UNIQUE enforcement all follow the target collation instead. If the source collation was case- or accent-INSENSITIVE, a UNIQUE column that rejected &#x27;Bob&#x27; beside &#x27;bob&#x27; will now accept both. Note what the target does NOT offer for putting that back (all live-verified on Aurora DSQL): only the C / POSIX / default collations are accepted, there is no unaccent(), and because DSQL runs LC_CTYPE=C, LOWER()/UPPER() fold ASCII only -- lower(&#x27;JOSÉ&#x27;) is &#x27;josÉ&#x27; -- so LOWER() on both sides does NOT give accent- or case-insensitive matching for non-ASCII text. Have the application store a normalised key column (folded at write time) and match/order on that. Check the ordering-dependent queries and unique keys on these columns before cutting over.</ul>
+<h3>Recommendations</h3>
+<ul><li><span class="c info">Recommended</span> Foreign key constraints (fk_parent, fk_pair) are preserved and re-created on Aurora DSQL after the data load (at cut over for a CDC migration). Their deferral and matching are kept as the source declares them: fk_parent (MATCH FULL, DEFERRABLE INITIALLY DEFERRED). Their ON DELETE column lists are kept, so a deleted parent row sets only the listed key columns, as on the source: fk_pair (ON DELETE SET NULL (&quot;parent&quot;)). Note: DML on referenced/referencing tables incurs extra reads (benchmark write-heavy tables); a concurrent conflict raises a retryable serialization error (SQLSTATE 40001); and CASCADE / SET NULL / SET DEFAULT actions count toward DSQL&#x27;s 3000-row transaction limit (a cascade touching more than 3000 rows fails).<li><span class="c info">Recommended</span> Foreign key constraints (fk_loose) are NOT ENFORCED on the source, so they are not created on Aurora DSQL, which has no NOT ENFORCED and would check every write against them, refusing rows the source accepts. The target, like the source, does not check them, and Validation&#x27;s orphan check leaves them out.<li><span class="c info">Recommended</span> Aurora DSQL secondary indexes are btree-only: index(es) ix_qty (hash) are created as btree, which serves every comparison those methods did (a BRIN index&#x27;s small size is what changes).<li><span class="c info">Recommended</span> Columns (total) are PostgreSQL STORED generated columns and are PRESERVED: the target DDL re-creates them as GENERATED ALWAYS AS (&lt;expression&gt;) STORED, and Aurora DSQL maintains the value on every insert and update — there is nothing to re-implement and no drift. Two consequences follow from that. Any write must OMIT the column: DSQL rejects an INSERT/UPDATE that supplies a value for it (exactly as PostgreSQL does), which is why Full Load and the CDC sink leave it out and let the target compute it. And the decision is made HERE: DSQL can DROP an expression from a column later but cannot ADD one, so if you edit this DDL to remove the clause the column can never be made generated again without recreating the table.</ul>
+<details><summary>DDL</summary><pre>CREATE SCHEMA IF NOT EXISTS &quot;app&quot;;
+
+CREATE TABLE &quot;app&quot;.&quot;items&quot; (
+  &quot;id&quot; INT NOT NULL,
+  &quot;code&quot; VARCHAR(40) NOT NULL,
+  &quot;ts&quot; TIMESTAMP(6) DEFAULT (now() AT TIME ZONE &#x27;Asia/Seoul&#x27;),
+  &quot;ts2&quot; TIMESTAMP DEFAULT (now() + &#x27;01:00:00&#x27;::interval),
+  &quot;tags&quot; JSONB,
+  &quot;price&quot; DECIMAL(23, 4),
+  &quot;mood&quot; TEXT DEFAULT &#x27;happy&#x27; CHECK (&quot;mood&quot; IN (&#x27;happy&#x27;, &#x27;sad&#x27;)),
+  &quot;qty&quot; INT DEFAULT 1,
+  &quot;total&quot; DECIMAL(20, 0) GENERATED ALWAYS AS ((qty * 2)) STORED,
+  &quot;parent&quot; INT,
+  &quot;nn&quot; INT,
+  PRIMARY KEY (&quot;id&quot;)
+);
+
+CREATE INDEX ASYNC &quot;ix_code&quot; ON &quot;app&quot;.&quot;items&quot; (&quot;code&quot;) WHERE (qty &gt; 0);
+
+CREATE INDEX ASYNC &quot;ix_qty&quot; ON &quot;app&quot;.&quot;items&quot; (&quot;qty&quot;);
+
+CREATE UNIQUE INDEX ASYNC &quot;ux_code&quot; ON &quot;app&quot;.&quot;items&quot; (&quot;code&quot;) NULLS NOT DISTINCT;
+
+ALTER TABLE &quot;app&quot;.&quot;items&quot; ADD CONSTRAINT &quot;fk_parent&quot; FOREIGN KEY (&quot;parent&quot;) REFERENCES &quot;app&quot;.&quot;items&quot; (&quot;id&quot;) MATCH FULL ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED NOT VALID;
+
+ALTER TABLE &quot;app&quot;.&quot;items&quot; ADD CONSTRAINT &quot;fk_pair&quot; FOREIGN KEY (&quot;parent&quot;, &quot;qty&quot;) REFERENCES &quot;app&quot;.&quot;pairs&quot; (&quot;a&quot;, &quot;b&quot;) ON DELETE SET NULL (&quot;parent&quot;) NOT VALID;</pre></details>
+</details>
+<details class="obj" id="t0002" data-name="app.bookings" data-flags="changes notes">
+<summary><b>app.bookings</b> → app.bookings · Server-generated (IDENTITY) · <span class="c warn">Review needed</span> · 5 warnings · 3 recommendations</summary>
+<p>Primary key: (id) → (id); generated column id: Server-generated (IDENTITY) (the default); GENERATED BY DEFAULT AS IDENTITY (CACHE 65536).
+<h3>Columns</h3>
+<table><tr><th>Column<th>Source type<th>Target type<th>Null (source → target)<th>Default (source → target · status)<th>Identity / generated<th>Collation<th>Excluded<th>CHECKs and notes
+<tr><td><b>id</b><td>bigint<td>BIGINT<td>NOT NULL → NOT NULL<td><span class="muted">none</span> → <span class="muted">none</span> · key generation (see the key line)<td>the generated key; IDENTITY ALWAYS → GENERATED BY DEFAULT AS IDENTITY (CACHE 65536)<td><td><td><span class="c info">Recommended</span> The serial / identity column &#x27;id&#x27; KEEPS its value generation on Aurora DSQL: it becomes a cached identity (bigint, GENERATED BY DEFAULT AS IDENTITY, CACHE 65536), so the target keeps generating the key: an INSERT that leaves the column out gets the next value, as on the source. The column is widened to bigint because Aurora DSQL supports an identity only on bigint -- lossless for an integer key. Two consequences to expect: each DSQL node draws its own block of values, so the key is no longer gap-free or strictly increasing (reconsider if the application treats it as a sequential number, e.g. an invoice number), and that same cache is what spreads inserts instead of concentrating them on one partition (DSQL stores rows in primary-key order). Full Load inserts the source&#x27;s own ids and the sequence is advanced past them -- and past any id the source issued and deleted -- afterwards, so later application inserts do not collide.
+<tr><td><b>room</b><td>integer<td>INT<td>NOT NULL → NOT NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td><td>
+<tr><td><b>during</b><td>tstzrange<td class="info">TEXT<td>NOT NULL → NOT NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td><td><span class="c warn">Review needed</span> Column type tstzrange was converted to text: Aurora DSQL has no range column type. The value is preserved in its canonical form (e.g. &#x27;[1,5)&#x27;), so nothing is lost, but range operators (@&gt;, &amp;&amp;, lower(), upper()) no longer work -- parse it in the application, or split it into two bound columns.
+<tr><td><b>span</b><td>integer<td>INT<td>NULL → NULL<td><span class="muted">none</span> → <span class="muted">none</span><td class="warn">GENERATED VIRTUAL (room + 1) → an ordinary column<td><td><td>
+<tr><td><b>ref</b><td>text<td>TEXT<td>NOT NULL → NOT NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td><td>
+</table>
+<h3>Indexes</h3>
+<table><tr><th>Source<th>Columns<th>Target<th>Status / reason / changes
+<tr><td><b>uq_ref</b> <span class="muted">unique</span><td>ref<td>uq_ref<td><span class="c ok">Created (async)</span>
+<tr><td><b>bookings_room_key</b> <span class="muted">unique</span><td>room, during<td>bookings_room_key<td><span class="c ok">Created (async)</span>
+</table>
+<h3>Foreign keys</h3>
+<table><tr><th>Constraint<th>Columns → parent<th>Source actions<th>Target actions<th>Status<th>Statement
+<tr><td><b>fk_room</b><td>room, during → app.rooms (id, valid)<td>PERIOD<td><td class="warn">Not created: a PERIOD key<td>
+</table>
+<h3>Other constraints</h3>
+<table><tr><th>Kind<th>Name<th>Definition<th>On the target
+<tr><td>WITHOUT OVERLAPS key<td>bookings_room_key<td>UNIQUE (room, during WITHOUT OVERLAPS)<td class="info">an ordinary key
+<tr><td>DEFERRABLE key<td>uq_ref<td>UNIQUE (ref) DEFERRABLE INITIALLY DEFERRED<td class="info">an ordinary key
+</table>
+<h3>Conversion warnings</h3>
+<ul><li><span class="c warn">Review needed</span> WITHOUT OVERLAPS key(s) are created as ordinary keys on the same columns — bookings_room_key: UNIQUE (room, during WITHOUT OVERLAPS). Aurora DSQL has no WITHOUT OVERLAPS, so after cut over such a key refuses only a row equal to another in every key column and accepts two rows with the same room whose during periods overlap; the period column stays in the key because the key without it is not unique. Enforce the no-overlap rule in the application, with concurrent writers made to conflict on a row they both update, or change the design.<li><span class="c warn">Review needed</span> DEFERRABLE key(s) are created as ordinary keys — uq_ref: UNIQUE (ref) DEFERRABLE INITIALLY DEFERRED. Aurora DSQL does not support deferrable unique keys, so the target checks such a key immediately, where the source checks it at the end of each statement or, INITIALLY DEFERRED, at commit: after cut over a statement or transaction that briefly gives two rows the same key value (swapping two rows&#x27; values, renumbering them) can fail where the source accepted it. Change such writes so no two rows share a key value at any point, for example by moving one row to a free value first.<li><span class="c warn">Review needed</span> PERIOD foreign key(s) are NOT created — fk_room: (room, PERIOD during) REFERENCES app.rooms (id, PERIOD valid). Such a key requires each child row&#x27;s period to be covered by the referenced key&#x27;s periods, and Aurora DSQL has no PERIOD: a plain foreign key on the same columns would demand an equal period instead, refusing rows the source accepts. After cut over the target does not check the rule, and Validation&#x27;s orphan check leaves these keys out. Enforce it in the application, with concurrent writers made to conflict on a row they both update, or change the design.<li><span class="c warn">Review needed</span> Columns (span) are PostgreSQL generated columns that could NOT be preserved — span: VIRTUAL (the default kind on PostgreSQL 18), which Aurora DSQL does not accept — only STORED. Each is created as an ORDINARY column. Full Load copies the value the source already computed, so the target starts correct, but nothing maintains it afterwards: any write that does not supply the value drifts, and the CDC stream does not carry it either (PostgreSQL does not publish generated columns, and a VIRTUAL one cannot be logically replicated at all). Compute the value in the application before cut over. Aurora DSQL cannot ADD an expression to an existing column, so making it generated later means recreating the table.</ul>
+<h3>Recommendations</h3>
+<ul><li><span class="c info">Recommended</span> Aurora DSQL limits a primary key — and each secondary index — to 1024 bytes combined, and the declared column widths allow index uq_ref at up to ~1025 bytes; index bookings_room_key at up to ~1029 bytes (counting 4 bytes per character, as utf8mb4 can use). The DDL itself applies fine: DSQL checks the VALUE on INSERT, so only rows whose actual key exceeds the limit fail (error 54000 &quot;key size too large&quot;) — a primary-key or index value during Full Load/CDC (that row is quarantined or dead-lettered: the secondary indexes are on the table before its rows load), or an index value in the CREATE INDEX ASYNC of an index built over rows already loaded. If your real values are well under the limit, nothing happens; if they are not, shorten the column(s) or drop them from the key before loading.<li><span class="c info">Recommended</span> Columns (ref (text)) have no length limit, so a value can exceed Aurora DSQL&#x27;s 1 MiB per-value cap. The DDL itself is fine — the limit bites per ROW during migration: any oversized value is permanently dropped (quarantined in Full Load, dead-lettered in CDC) and reloading cannot fix it. The Data Migration prerequisite checks probe each column and report whether a value ALREADY exceeds 1 MiB; if one does, move that content to Amazon S3 and store a reference instead, or exclude the column on the Data Migration step. (For json/jsonb and text the limit applies to the COMPRESSED size, so a highly compressible document may still fit — treat this as a ceiling to check, not a certain failure.)</ul>
+<details><summary>DDL</summary><pre>CREATE SCHEMA IF NOT EXISTS &quot;app&quot;;
+
+CREATE TABLE &quot;app&quot;.&quot;bookings&quot; (
+  &quot;id&quot; BIGINT NOT NULL GENERATED BY DEFAULT AS IDENTITY (CACHE 65536),
+  &quot;room&quot; INT NOT NULL,
+  &quot;during&quot; TEXT NOT NULL,
+  &quot;span&quot; INT,
+  &quot;ref&quot; TEXT NOT NULL,
+  PRIMARY KEY (&quot;id&quot;)
+);
+
+CREATE UNIQUE INDEX ASYNC &quot;uq_ref&quot; ON &quot;app&quot;.&quot;bookings&quot; (&quot;ref&quot;);
+
+CREATE UNIQUE INDEX ASYNC &quot;bookings_room_key&quot; ON &quot;app&quot;.&quot;bookings&quot; (&quot;room&quot;, &quot;during&quot;);</pre></details>
+</details>
+</div>
+<h2>Views (1)</h2>
+<details class="obj" id="v0001">
+<summary><b>app.v_items</b> → app.v_items</summary>
+<details><summary>DDL</summary><pre>CREATE VIEW &quot;app&quot;.&quot;v_items&quot; AS
+SELECT items.id
+   FROM app.items</pre></details>
+</details>
+<h2 id="not-migrated">Objects not migrated</h2>
+<p>Covers the whole source, not only the generated objects.
+<table><tr><th>Kind<th>Name<th>Why<th>What to do
+<tr><td>Extension<td><b>pgcrypto</b><td>Aurora DSQL does not support the extension.<td>Replace its functions in the application.
+<tr><td>Row-level security<td><b>app.items</b><td>Row-level security policies are not carried.<td>Enforce the rule in the application.
+</table>
+<h2>Column exclusions</h2>
+<p>As of this export; chosen in Data Migration.
+<p>None set.
+<p class="foot">Deterministic: every target fact is read from the DDL above, the DDL Schema Apply and Full Load use. No AI output, credentials or row data.
+<script>
+(function(){
+var q=document.getElementById('f-search'),s=document.getElementById('f-show'),c=document.getElementById('f-count');
+var items=document.querySelectorAll('#tables>details');
+function apply(){var t=(q.value||'').toLowerCase(),f=s.value,n=0;
+items.forEach(function(d){var ok=(!t||d.dataset.name.indexOf(t)>=0)&&(!f||(' '+d.dataset.flags+' ').indexOf(' '+f+' ')>=0);d.hidden=!ok;if(ok)n++;});
+c.textContent=n+' of '+items.length+' shown';}
+if(q){q.addEventListener('input',apply);s.addEventListener('change',apply);
+document.getElementById('f-expand').addEventListener('click',function(){items.forEach(function(d){if(!d.hidden)d.open=true;});});
+document.getElementById('f-collapse').addEventListener('click',function(){items.forEach(function(d){d.open=false;});});
+apply();}
+function reveal(){var d=document.getElementById(location.hash.slice(1));if(d&&d.tagName==='DETAILS')d.open=true;}
+window.addEventListener('hashchange',reveal);reveal();
+})();
+</script>
+</body>
+</html>
