@@ -60,7 +60,6 @@ from dsql_migrator.core.assessment_strategist import (
     source_engine_word,
 )
 from dsql_migrator.core.converter import (
-    ConversionNoteKind,
     ConversionWarning,
     PrimaryKeyStrategy,
     SchemaConversionResult,
@@ -79,6 +78,7 @@ from dsql_migrator.core.converter import (
     pg_view_ddl,
     rename_index_script,
     rename_index_statements,
+    split_conversion_notes,  # re-exported: it moved to core
     validate_composite_leading_column,
     without_composite_placeholder,
 )
@@ -209,34 +209,6 @@ ROUTINE_PREFIX = "routine:"
 _NOT_AUTO_CONVERTED = (
     "-- Not auto-converted for Aurora DSQL. Reimplement this object manually."
 )
-
-
-def split_conversion_notes(
-    notes: Sequence[ConversionWarning],
-) -> tuple[list[ConversionWarning], list[ConversionWarning]]:
-    """Split conversion notes into ``(losses, recommendations)``.
-
-    ``Classification`` says how much WORK a note implies (MANUAL vs UNSUPPORTED) but
-    not whether anything is actually wrong, so the two were conflated: a kept
-    AUTO_INCREMENT key converts perfectly and works, yet it was listed under
-    "Conversion warnings" with the same amber MANUAL badge as a genuine loss (e.g. a
-    dropped CHECK constraint). That presented throughput advice as a defect.
-
-    Notes default to ``LOSS`` (what every note historically meant), so anything that
-    does not explicitly opt into ``RECOMMENDATION`` -- including a payload
-    deserialized from an older session snapshot -- keeps its current treatment. Pure.
-    """
-    losses = [
-        n
-        for n in notes
-        if getattr(n, "kind", None) is not ConversionNoteKind.RECOMMENDATION
-    ]
-    recommendations = [
-        n
-        for n in notes
-        if getattr(n, "kind", None) is ConversionNoteKind.RECOMMENDATION
-    ]
-    return losses, recommendations
 
 
 # ---------------------------------------------------------------------------

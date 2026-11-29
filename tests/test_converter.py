@@ -3394,3 +3394,43 @@ def test_a_view_over_another_view_is_created_after_it() -> None:
         y.model_copy(update={"target_ddl": 'CREATE VIEW "shop"."m_mid" AS SELECT * FROM "shop"."a_report"'}),
     ]
     assert [v.view for v in views_in_dependency_order(looped)] == ["shop.a_report", "shop.m_mid"]
+
+
+# ---------------------------------------------------------------------------
+# Note grading shared by the screen and the conversion report
+# ---------------------------------------------------------------------------
+
+
+def _note(classification, kind=ConversionNoteKind.LOSS, column=None):
+    from dsql_migrator.core.converter import ConversionWarning
+
+    return ConversionWarning(object_name="app.t", column_name=column,
+                             classification=classification, kind=kind, message="m")
+
+
+def test_loss_severity_grades_losses_only():
+    from dsql_migrator.core.converter import loss_severity
+
+    recommendation = _note(Classification.MANUAL, ConversionNoteKind.RECOMMENDATION)
+    # The identity advice on a kept AUTO_INCREMENT key is MANUAL by classification, yet the
+    # conversion lost nothing: grading every note made the table read "Review needed".
+    assert loss_severity([recommendation]) is Classification.AUTO
+    assert loss_severity([]) is Classification.AUTO
+    assert loss_severity([_note(Classification.AUTO)]) is Classification.AUTO
+    assert loss_severity([recommendation, _note(Classification.MANUAL)]) is Classification.MANUAL
+    assert loss_severity(
+        [_note(Classification.MANUAL), _note(Classification.UNSUPPORTED, column="g"), recommendation]
+    ) is Classification.UNSUPPORTED
+    # A recommendation graded UNSUPPORTED still never raises it.
+    assert loss_severity(
+        [_note(Classification.UNSUPPORTED, ConversionNoteKind.RECOMMENDATION)]
+    ) is Classification.AUTO
+
+
+def test_split_conversion_notes_lives_in_core_and_the_screen_re_exports_it():
+    from dsql_migrator.core import converter
+    from dsql_migrator.ui import schema_conversion
+
+    assert schema_conversion.split_conversion_notes is converter.split_conversion_notes
+    loss, advice = _note(Classification.MANUAL), _note(Classification.MANUAL, ConversionNoteKind.RECOMMENDATION)
+    assert converter.split_conversion_notes([advice, loss]) == ([loss], [advice])

@@ -69,7 +69,7 @@ import decimal
 import functools
 import hashlib
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from enum import Enum
@@ -77,7 +77,7 @@ from typing import NamedTuple, Optional
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.tokens import TokenType
+from sqlglot.tokens import Token, TokenType
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dsql_migrator.core.dsql_limits import DSQL_NUMERIC_MAX_PRECISION, DSQL_NUMERIC_MAX_SCALE
@@ -415,6 +415,53 @@ class ConversionWarning(BaseModel):
         ),
     )
     message: str = Field(min_length=1, description="Human-readable reason (English).")
+
+
+def split_conversion_notes(
+    notes: Sequence[ConversionWarning],
+) -> tuple[list[ConversionWarning], list[ConversionWarning]]:
+    """Split conversion notes into ``(losses, recommendations)``.
+
+    ``Classification`` says how much WORK a note implies (MANUAL vs UNSUPPORTED) but
+    not whether anything is actually wrong, so the two were conflated: a kept
+    AUTO_INCREMENT key converts perfectly and works, yet it was listed under
+    "Conversion warnings" with the same amber MANUAL badge as a genuine loss (e.g. a
+    dropped CHECK constraint). That presented throughput advice as a defect.
+
+    Notes default to ``LOSS`` (what every note historically meant), so anything that
+    does not explicitly opt into ``RECOMMENDATION`` -- including a payload
+    deserialized from an older session snapshot -- keeps its current treatment. Pure.
+    (Moved here from ``ui.schema_conversion``, which re-exports it, so the conversion
+    report grades notes the way the screen does.)
+    """
+    losses = [
+        n
+        for n in notes
+        if getattr(n, "kind", None) is not ConversionNoteKind.RECOMMENDATION
+    ]
+    recommendations = [
+        n
+        for n in notes
+        if getattr(n, "kind", None) is ConversionNoteKind.RECOMMENDATION
+    ]
+    return losses, recommendations
+
+
+def loss_severity(notes: Sequence[ConversionWarning]) -> Classification:
+    """The severity of an object's notes, graded on its LOSS notes only: UNSUPPORTED over
+    MANUAL over AUTO (AUTO when there is no loss).
+
+    The Schema Conversion caption's rule (Unsupported > Review needed). A RECOMMENDATION
+    never raises it: the identity advice on a kept AUTO_INCREMENT key is classified MANUAL
+    (it implies work) yet the conversion lost nothing, so grading every note made such a
+    table read "Review needed". Pure.
+    """
+    classes = {note.classification for note in split_conversion_notes(notes)[0]}
+    if Classification.UNSUPPORTED in classes:
+        return Classification.UNSUPPORTED
+    if Classification.MANUAL in classes:
+        return Classification.MANUAL
+    return Classification.AUTO
 
 
 class TableConversion(BaseModel):
@@ -1654,90 +1701,315 @@ def parse_target_column_default_texts(create_ddl: str) -> "dict[str, str]":
     ``CURRENT_TIME()``, a dropped time zone, ``date_part`` -> an invalid ``EXTRACT``) --
     consistent for comparing two renders, wrong to quote as what the DDL declares. Keys as
     there (quoted as written, unquoted folded). ``{}`` for a text this cannot read; a
-    column the reader misses simply keeps the rendered form."""
+    column the reader misses simply keeps the rendered form. The projection of
+    :func:`parse_target_column_texts`'s defaults, cached by DDL text."""
     return dict(_column_default_texts(create_ddl or ""))
 
 
-# What ends a column DEFAULT's expression at its own nesting level (a constraint or
-# option that follows it), and what opens a table constraint instead of a column.
-_DEFAULT_ENDS = frozenset(
+class TargetCheckText(NamedTuple):
+    """One CHECK constraint of a CREATE TABLE: ``name`` as PostgreSQL stores it (``None``
+    when unnamed) and ``text`` from ``CHECK`` to its closing parenthesis, as written."""
+
+    name: Optional[str]
+    text: str
+
+
+@dataclass(frozen=True)
+class TargetColumnText:
+    """One column of a CREATE TABLE as its DDL writes it (:func:`parse_target_column_texts`).
+
+    ``name`` is the name PostgreSQL stores (quoted as written, unquoted folded), as in the
+    other applied-DDL readers. ``type``, ``default``, ``identity`` (the whole ``GENERATED
+    ... AS IDENTITY`` clause, its option list included) and ``generated`` (the expression of
+    ``GENERATED ALWAYS AS (...)``, parentheses included) are the DDL's own text;
+    ``collation`` is the COLLATE name as PostgreSQL stores it (qualified parts joined by
+    ``.``). ``not_null`` is an explicit ``NOT NULL`` and ``inline_pk`` a column-level
+    ``PRIMARY KEY``; :meth:`rejects_null` says whether the column accepts NULL at all.
+    """
+
+    name: str
+    type: str
+    not_null: bool = False
+    inline_pk: bool = False
+    default: Optional[str] = None
+    identity: Optional[str] = None
+    generated: Optional[str] = None
+    collation: Optional[str] = None
+    checks: "tuple[TargetCheckText, ...]" = ()
+
+    def rejects_null(self, primary_key: "Collection[str]" = ()) -> bool:
+        """Whether the target column is NOT NULL: an explicit ``NOT NULL``, an inline
+        ``PRIMARY KEY``, an identity (PostgreSQL makes one NOT NULL), or a column of the
+        table's key. Pass ``parse_target_primary_key(ddl, for_exclusion=True)``, which
+        names columns the way this reader does: a table-level or named key makes its
+        columns NOT NULL with neither word on the column itself."""
+        return (
+            self.not_null
+            or self.inline_pk
+            or self.identity is not None
+            or self.name in primary_key
+        )
+
+
+@dataclass(frozen=True)
+class TargetTableText:
+    """The columns of a CREATE TABLE, in DDL order, and its table-level CHECKs."""
+
+    columns: "tuple[TargetColumnText, ...]"
+    checks: "tuple[TargetCheckText, ...]" = ()
+
+
+def parse_target_column_texts(create_ddl: str) -> "Optional[TargetTableText]":
+    """Every column of a CREATE TABLE as written, from ONE token pass. Read-only, pure.
+
+    For DESCRIBING a DDL (the conversion report): each column's type as written
+    (``DECIMAL(10, 2)``, which :func:`parse_target_column_types` reads as ``decimal``), an
+    explicit NOT NULL, an inline PRIMARY KEY, the DEFAULT as written (the text
+    :func:`parse_target_column_default_texts` gives), the identity clause with its CACHE,
+    the generated expression, the COLLATE name and the column's CHECKs; and the table-level
+    CHECKs. There is no sqlglot parse, so what sqlglot's postgres reader rejects (an
+    identity's CACHE, an interval's fields) needs no strip first.
+
+    ``None`` when the text cannot be read as a CREATE TABLE column list: another statement
+    (a CREATE TABLE ... AS query too), an unbalanced list, a ``LIKE`` element (its columns
+    are another table's), or a column without a type. Uncached: the report reads each
+    table once, and the other readers' per-text caches must not grow for it.
+    """
+    return _table_text(create_ddl or "")
+
+
+# What ends a column's type, and each of its clauses, at its own nesting level -- so a
+# DEFAULT's expression ends at the constraint or option that follows it -- and what opens
+# a table constraint instead of a column. Matched on a token's FIRST word: sqlglot emits
+# ``PRIMARY KEY`` and ``FOREIGN KEY`` as ONE token each, and matching its whole text read
+# ``DEFAULT 0 PRIMARY KEY`` as the default ``0 PRIMARY KEY``.
+_COLUMN_CLAUSE_HEADS = frozenset(
     {"NOT", "NULL", "CONSTRAINT", "CHECK", "PRIMARY", "UNIQUE", "REFERENCES", "GENERATED",
      "COLLATE", "DEFAULT"}
 )
 _TABLE_CONSTRAINT_HEADS = frozenset(
     {"CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE", "LIKE"}
 )
+_LITERAL_TOKENS = (TokenType.STRING, TokenType.IDENTIFIER)
 
 
-@lru_cache(maxsize=DDL_CACHE_SIZE)
-def _column_default_texts(create_ddl: str) -> "tuple[tuple[str, str], ...]":
-    from sqlglot.tokens import TokenType
+def _first_word(token: "Token") -> str:
+    """A token's first word, upper-cased (sqlglot emits some keyword pairs as one token)."""
+    words = token.text.split(None, 1)
+    return words[0].upper() if words else ""
 
+
+def _token_name(token: "Token") -> str:
+    """A name token as PostgreSQL stores it: quoted as written, unquoted folded."""
+    if token.token_type == TokenType.IDENTIFIER:
+        return token.text
+    return fold_identifier(token.text)
+
+
+def _column_definitions(create_ddl: str) -> "Optional[list[list[tuple[Token, int]]]]":
+    """The elements of a CREATE TABLE's column list -- columns and table constraints --
+    each as its ``(token, nesting depth)`` pairs; ``None`` when the text is not a CREATE
+    TABLE with a closed column list.
+
+    Parentheses, brackets and a CASE ... END nest, so a comma inside ``numeric(10, 2)`` or
+    ``ARRAY[1, 2]`` never splits an element, and a NULL / NOT inside a CASE (PostgreSQL
+    deparses an ``ELSE NULL::text`` into every CASE) never ends a clause. An opening and
+    its closing token sit at the depth outside them.
+    """
     try:
         tokens = sqlglot.tokenize(create_ddl, read="postgres")
     except Exception:  # noqa: BLE001 - unreadable DDL -> unknown
-        return ()
+        return None
     if not tokens or tokens[0].token_type != TokenType.CREATE:
-        return ()
+        return None
     opening = next(
         (i for i, token in enumerate(tokens) if token.token_type == TokenType.L_PAREN), None
     )
     if opening is None:
-        return ()
-    literal = (TokenType.STRING, TokenType.IDENTIFIER)
-    out: list[tuple[str, str]] = []
-    cases: list[int] = []  # the depth each open CASE raised the nesting to
-
-    def _read(definition: "list[tuple[object, int]]") -> None:
-        if not definition:
-            return
-        head = definition[0][0]
-        if head.token_type != TokenType.IDENTIFIER and head.text.upper() in _TABLE_CONSTRAINT_HEADS:
-            return
-        name = head.text if head.token_type == TokenType.IDENTIFIER else fold_identifier(head.text)
-        for k, (token, depth) in enumerate(definition):
-            # Not the DEFAULT of an identity's "GENERATED BY DEFAULT".
-            if depth == 0 and token.token_type == TokenType.DEFAULT and (
-                k == 0 or definition[k - 1][0].text.upper() != "BY"
-            ):
-                break
-        else:
-            return
-        body = definition[k + 1:]
-        if not body:
-            return
-        last = len(body)
-        for j in range(1, len(body)):
-            token, depth = body[j]
-            if depth == 0 and token.token_type not in literal and token.text.upper() in _DEFAULT_ENDS:
-                last = j
-                break
-        out.append((name, create_ddl[body[0][0].start : body[last - 1][0].end + 1]))
-
-    definition: list[tuple[object, int]] = []
+        return None
+    before = {token.token_type for token in tokens[:opening]}
+    # Not a CREATE TABLE ... AS query (or another CREATE): its first parenthesis is no
+    # column list.
+    if TokenType.TABLE not in before or before & {TokenType.ALIAS, TokenType.SELECT}:
+        return None
+    elements: list[list[tuple[Token, int]]] = []
+    element: list[tuple[Token, int]] = []
     depth = 0
+    cases: list[int] = []  # the depth each open CASE raised the nesting to
     for token in tokens[opening + 1:]:
-        if token.token_type == TokenType.R_PAREN:
+        kind = token.token_type
+        if kind in (TokenType.R_PAREN, TokenType.R_BRACKET):
             if depth == 0:
-                _read(definition)
-                break
+                if kind == TokenType.R_BRACKET:
+                    return None
+                if element:
+                    elements.append(element)
+                return elements
             depth -= 1
-        elif token.token_type == TokenType.END and depth > 0 and cases and cases[-1] == depth:
-            # The END closing a CASE: a CASE nests like a parenthesis, so its NULL / NOT
-            # (PostgreSQL deparses an ELSE NULL::text into every CASE) never ends the DEFAULT.
+        elif kind == TokenType.END and depth > 0 and cases and cases[-1] == depth:
             cases.pop()
             depth -= 1
-        elif token.token_type == TokenType.COMMA and depth == 0:
-            _read(definition)
-            definition = []
+        elif kind == TokenType.COMMA and depth == 0:
+            if element:
+                elements.append(element)
+            element = []
             continue
-        definition.append((token, depth))
-        if token.token_type == TokenType.L_PAREN:
+        element.append((token, depth))
+        if kind in (TokenType.L_PAREN, TokenType.L_BRACKET):
             depth += 1
-        elif token.token_type == TokenType.CASE:
+        elif kind == TokenType.CASE:
             depth += 1
             cases.append(depth)
-    return tuple(out)
+    return None  # the column list never closes
+
+
+def _table_text(create_ddl: str) -> "Optional[TargetTableText]":
+    elements = _column_definitions(create_ddl)
+    if elements is None:
+        return None
+    columns: list[TargetColumnText] = []
+    checks: list[TargetCheckText] = []
+    for element in elements:
+        head = element[0][0]
+        word = _first_word(head)
+        if head.token_type != TokenType.IDENTIFIER and word in _TABLE_CONSTRAINT_HEADS:
+            if word == "LIKE":
+                return None
+            check = _table_check(create_ddl, element)
+            if check is not None:
+                checks.append(check)
+            continue
+        column = _column_text(create_ddl, element)
+        if column is None:
+            return None
+        columns.append(column)
+    return TargetTableText(tuple(columns), tuple(checks))
+
+
+def _span(ddl: str, element: "list[tuple[Token, int]]", start: int, stop: int) -> str:
+    """The DDL's own text of ``element[start:stop]`` (``stop > start``)."""
+    return ddl[element[start][0].start : element[stop - 1][0].end + 1]
+
+
+def _group_end(element: "list[tuple[Token, int]]", opening: int) -> "Optional[int]":
+    """The index of the token closing the group ``element[opening]`` opens: the next token
+    at its depth (everything inside sits deeper)."""
+    depth = element[opening][1]
+    return next((j for j in range(opening + 1, len(element)) if element[j][1] == depth), None)
+
+
+def _is_clause_head(element: "list[tuple[Token, int]]", k: int) -> bool:
+    token, depth = element[k]
+    if depth or token.token_type in _LITERAL_TOKENS:
+        return False
+    word = _first_word(token)
+    if word not in _COLUMN_CLAUSE_HEADS:
+        return False
+    # Not the DEFAULT of an identity's GENERATED BY DEFAULT, nor the DEFAULT / NULL of a
+    # referential action's SET DEFAULT / SET NULL.
+    if word in ("DEFAULT", "NULL") and k:
+        previous = element[k - 1][0]
+        return previous.token_type in _LITERAL_TOKENS or _first_word(previous) not in ("BY", "SET")
+    return True
+
+
+def _column_text(ddl: str, element: "list[tuple[Token, int]]") -> "Optional[TargetColumnText]":
+    """One column element read clause by clause; ``None`` when it has no type."""
+    n = len(element)
+
+    def _next_head(k: int) -> int:
+        while k < n and not _is_clause_head(element, k):
+            k += 1
+        return k
+
+    type_end = _next_head(1)
+    if type_end == 1:
+        return None
+    facts: dict[str, object] = {}
+    checks: list[TargetCheckText] = []
+    constraint: Optional[str] = None  # a CONSTRAINT name, for the clause it names
+    k = type_end
+    while k < n:
+        word = _first_word(element[k][0])
+        if word == "NOT" and k + 1 < n and _is_clause_head(element, k + 1) and (
+            _first_word(element[k + 1][0]) == "NULL"
+        ):
+            facts["not_null"] = True
+            k, constraint = _next_head(k + 2), None
+            continue
+        # A DEFAULT's expression is at least one token: DEFAULT NULL declares a default.
+        end = _next_head(min(k + 2, n) if word == "DEFAULT" else k + 1)
+        if word == "CONSTRAINT":
+            constraint = _token_name(element[k + 1][0]) if k + 1 < end else None
+            k = end
+            continue
+        if word == "PRIMARY":
+            facts["inline_pk"] = True
+        elif word == "DEFAULT" and "default" not in facts and end > k + 1:
+            facts["default"] = _span(ddl, element, k + 1, end)
+        elif word == "COLLATE" and end > k + 1:
+            facts["collation"] = ".".join(
+                _token_name(token) for token, _ in element[k + 1:end]
+                if token.token_type != TokenType.DOT
+            )
+        elif word == "CHECK" and k + 1 < n and element[k + 1][0].token_type == TokenType.L_PAREN:
+            close = _group_end(element, k + 1)
+            if close is not None:
+                checks.append(TargetCheckText(constraint, _span(ddl, element, k, close + 1)))
+        elif word == "GENERATED":
+            facts.update(_generated_clause(ddl, element, k, end))
+        k, constraint = end, None
+    return TargetColumnText(
+        name=_token_name(element[0][0]),
+        type=_span(ddl, element, 1, type_end),
+        checks=tuple(checks),
+        **facts,  # type: ignore[arg-type]
+    )
+
+
+def _generated_clause(
+    ddl: str, element: "list[tuple[Token, int]]", k: int, end: int
+) -> "dict[str, str]":
+    """``{"identity": clause}`` or ``{"generated": expression}`` for the GENERATED clause
+    ``element[k:end]``; ``{}`` for a shape that is neither."""
+    as_at = next((j for j in range(k + 1, end) if _first_word(element[j][0]) == "AS"), None)
+    if as_at is None or as_at + 1 >= end:
+        return {}
+    after = as_at + 1
+    if element[after][0].token_type == TokenType.L_PAREN:
+        close = _group_end(element, after)
+        return {} if close is None else {"generated": _span(ddl, element, after, close + 1)}
+    if _first_word(element[after][0]) != "IDENTITY":
+        return {}
+    last = after
+    if after + 1 < end and element[after + 1][0].token_type == TokenType.L_PAREN:
+        last = _group_end(element, after + 1) or after
+    return {"identity": _span(ddl, element, k, last + 1)}
+
+
+def _table_check(ddl: str, element: "list[tuple[Token, int]]") -> "Optional[TargetCheckText]":
+    """A table-level ``[CONSTRAINT name] CHECK (...)``; ``None`` for any other constraint."""
+    at, name = 0, None
+    if _first_word(element[0][0]) == "CONSTRAINT" and len(element) > 2:
+        at, name = 2, _token_name(element[1][0])
+    if (
+        _first_word(element[at][0]) != "CHECK"
+        or at + 1 >= len(element)
+        or element[at + 1][0].token_type != TokenType.L_PAREN
+    ):
+        return None
+    close = _group_end(element, at + 1)
+    return None if close is None else TargetCheckText(name, _span(ddl, element, at, close + 1))
+
+
+@lru_cache(maxsize=DDL_CACHE_SIZE)
+def _column_default_texts(create_ddl: str) -> "tuple[tuple[str, str], ...]":
+    table = _table_text(create_ddl)
+    if table is None:
+        return ()
+    return tuple(
+        (column.name, column.default) for column in table.columns if column.default is not None
+    )
 
 
 def _folded_name(node) -> str:
@@ -8334,6 +8606,12 @@ __all__ = [
     "map_mysql_type",
     "parse_target_column_constraints",
     "parse_target_column_default_texts",
+    "parse_target_column_texts",
+    "TargetCheckText",
+    "TargetColumnText",
+    "TargetTableText",
+    "split_conversion_notes",
+    "loss_severity",
     "views_in_dependency_order",
     "pg_views_remodelling",
     "PgViewRemodelling",
