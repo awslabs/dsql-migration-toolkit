@@ -50,7 +50,7 @@ import threading
 import functools
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Callable, Mapping, Optional, Protocol, Sequence
+from typing import Awaitable, Callable, Mapping, Optional, Protocol, Sequence
 
 from dsql_migrator.core.ai_assistant import validate_suggested_sql
 from dsql_migrator.core.assessment_strategist import (
@@ -126,6 +126,7 @@ from dsql_migrator.ui.design import (
 )
 from dsql_migrator.ui.evaluation import (
     EvaluationStore,
+    _utc_stamp,
     classification_label,
     target_inventory_is_stale,
 )
@@ -1296,6 +1297,10 @@ class SchemaConversionState:
         self._apply_total: int = 0
         self._apply_done: int = 0
         self._apply_current: Optional[str] = None
+        # True while a conversion report is being built (Export report: HTML / JSON). Read
+        # at render, so a re-render during the build draws both buttons disabled instead
+        # of re-enabling them. UI-thread only; never persisted.
+        self.report_building: bool = False
 
     def set_edited_target_ddl(self, object_name: str, ddl: str) -> None:
         """Record the user-edited target DDL for ``object_name``.
@@ -1595,6 +1600,11 @@ def build_schema_conversion_screen(
     ai_post_event: Optional[Callable[..., object]] = None,
     ai_tools: "Optional[Sequence[Mapping[str, object]]]" = None,
     ai_tool_execute: "Optional[Callable[[str, Mapping[str, object]], str]]" = None,
+    # The session's Data Migration state, for the conversion report's column exclusions
+    # (as of the export). Injected because this screen owns no data-migration state, and
+    # called on the UI thread: the store's get_or_create is not lock-guarded. None leaves
+    # the report's exclusions section out.
+    data_migration_state: Optional[Callable[[], object]] = None,
 ) -> tuple[Callable[[Callable[[], None]], None], Callable[[], None]]:
     """Build the Schema Conversion screen, returning ``(content_builder, runner)``.
 
@@ -1612,6 +1622,11 @@ def build_schema_conversion_screen(
     object with an editable target its "Use as target DDL" reply footer merges a fix
     into that target -> Apply (no separate approve/reject suggestion surface). Both
     returns plug into :func:`~dsql_migrator.ui.workflow.build_workflow_sidebar`.
+
+    The Generated DDL row's "Export report: HTML / JSON" downloads the conversion report
+    of the generated objects (:mod:`dsql_migrator.ui.schema_conversion_report`), built in
+    a worker from the DDL Schema Apply and Full Load use; ``data_migration_state`` gives
+    it the column exclusions.
     """
     from nicegui import ui
 
@@ -2464,6 +2479,100 @@ def build_schema_conversion_screen(
         _mark_schema_done_if_complete()
         return result
 
+    async def export_conversion_report(fmt: str) -> None:
+        """Build the conversion report of the generated objects in ``fmt`` and download it.
+
+        Only copies are taken here, on the UI thread (the scope, the stored scripts, the
+        apply results: :class:`ConversionReportInputs`), plus the Data Migration state,
+        whose store is not lock-guarded. The applied chain, the notes and the rendering all
+        run in ``run.io_bound``. ``conv_state.report_building`` is set for the build, so a
+        re-render meanwhile draws both buttons disabled; the final refresh draws them
+        enabled. Reads the browsed catalog only: nothing on the source or target is touched.
+        """
+        from nicegui import context as _ctx
+        from nicegui import run as _run
+
+        # Imported here: the report module imports this one (TABLE_PREFIX, the note swap).
+        from dsql_migrator.ui.schema_conversion_report import (
+            ConversionReportInputs,
+            _scope,
+            conversion_report_download,
+        )
+
+        if conv_state.report_building:
+            return  # the build already running ends with a refresh
+        client = _ctx.client
+        status = get_status(session.workflow, WorkflowStep.SCHEMA_CONVERSION)
+        result = eval_state.result
+        scope = conv_state.generated_node_ids
+        # Guards for a click a stale render let through. Each refreshes, because the
+        # render's click handler has already disabled both buttons in place.
+        if result is None or result.inventory is None or not scope:
+            ui.notify(_REPORT_NEEDS_GENERATE, type="warning")
+            _refresh_view()
+            return
+        if status is StepStatus.IN_PROGRESS:
+            ui.notify(f"{_REPORT_WAIT_FOR_APPLY}.", type="info")
+            _refresh_view()
+            return
+        tables, views = _scope(scope)
+        conv_state.report_building = True
+        progress = None
+        try:
+            target_config = getattr(session, "target_config", None)
+            inputs = ConversionReportInputs(
+                evaluation_result=result,
+                conversion=_conversion(result.inventory),  # warm: this render drew the row
+                source_type=_source_type(),
+                exported_at=_utc_stamp(),
+                generated_node_ids=scope,
+                edited_target_ddls=conv_state.edited_target_ddls,
+                apply_results=conv_state.apply_results or (),
+                preserve_foreign_keys=conv_state.preserve_foreign_keys,
+                apply_mode=conv_state.apply_mode,
+                step_done=status is StepStatus.DONE,
+                schema_conversion_skipped=bool(session.schema_conversion_skipped),
+                existence_checker=existence_checker,
+                target_inventory_stale=target_inventory_is_stale(result, target_config),
+                connected_endpoint=getattr(target_config, "cluster_endpoint", None) or None,
+                data_migration_state=(
+                    data_migration_state() if data_migration_state is not None else None
+                ),
+            )
+            progress = ui.notification(
+                f"Preparing the conversion report for {len(tables)} table(s) and "
+                f"{len(views)} view(s)",
+                type="ongoing",
+                position="top",
+                spinner=True,
+                timeout=None,
+            )
+            download = await _run.io_bound(conversion_report_download, inputs, fmt)
+        except Exception as exc:  # noqa: BLE001 - told to the operator, logged in full
+            logger.exception("The Schema Conversion report could not be built")
+            failure = (
+                f"The conversion report could not be built ({type(exc).__name__}: {exc}). "
+                "Nothing on the source or target was changed. Try again; the server log "
+                "has the details."
+            )
+            _safe_post_await_ui(client, lambda: ui.notify(failure, type="negative"))
+        else:
+
+            def _deliver() -> None:
+                ui.download.content(download.content, download.filename, download.media_type)
+                ui.notify(f"Conversion report ready: {download.filename}", type="positive")
+
+            _safe_post_await_ui(client, _deliver)
+        finally:
+            conv_state.report_building = False
+
+            def _settle() -> None:
+                if progress is not None:
+                    progress.dismiss()
+                _refresh_view()
+
+            _safe_post_await_ui(client, _settle)
+
     async def apply_object_confirmed(object_name: str) -> None:
         """Apply one object inline; for REPLACE, confirm via dialog first.
 
@@ -3066,6 +3175,7 @@ def build_schema_conversion_screen(
                     target_inventory=target_inventory,
                     ai_candidates=ai_candidates,
                     on_apply_object=apply_object_confirmed,
+                    on_export_report=export_conversion_report,
                     on_refresh_source=refresh_source,
                     on_refresh_target=refresh_target,
                     on_sync_target=lambda: refresh_target(announce=False),
@@ -3441,6 +3551,57 @@ async def generate_selected_ddl(
     refresh()
 
 
+# The conversion report's buttons (the Generated DDL row) and the handler's messages.
+_REPORT_HTML_TOOLTIP = (
+    "Conversion report for the generated objects: every type, default, key, index and "
+    "foreign-key decision, read from the DDL the tool applies (deterministic; no AI)."
+)
+_REPORT_JSON_TOOLTIP = "The same facts for tools (deterministic; no AI)."
+_REPORT_WAIT_FOR_APPLY = (
+    "Available when the apply finishes, so the report includes its results"
+)
+_REPORT_BUILDING = "Preparing the conversion report"
+_REPORT_NEEDS_GENERATE = "Generate DDL first: the report describes the generated objects."
+
+
+def _render_report_export(
+    ui: object,
+    on_export_report: Callable[[str], Awaitable[None]],
+    *,
+    apply_in_progress: bool,
+    building: bool,
+) -> None:
+    """The Generated DDL row's "Export report: HTML JSON" buttons (Evaluation's export look).
+
+    Disabled while an apply runs (the report would miss its results) and while a report
+    is being built (``building``: read from the state at render, so a re-render during the
+    build keeps them disabled). The labels stay visible: no Quasar ``loading``, which
+    swaps a label for a bare spinner; the ongoing notification carries the spinner. A
+    click disables both buttons in place before the build starts, so a double click does
+    nothing; the handler's final refresh draws them enabled again.
+    """
+    ui.label("Export report:").classes("text-sm text-gray-500")  # type: ignore[attr-defined]
+    buttons: list = []
+
+    async def _export(fmt: str) -> None:
+        for button in buttons:
+            button.disable()
+        await on_export_report(fmt)
+
+    for fmt, label, tooltip in (
+        ("html", "HTML", _REPORT_HTML_TOOLTIP),
+        ("json", "JSON", _REPORT_JSON_TOOLTIP),
+    ):
+        button = ui.button(  # type: ignore[attr-defined]
+            label, on_click=functools.partial(_export, fmt)
+        ).props("dense outline")
+        if apply_in_progress or building:
+            button.disable()
+            tooltip = _REPORT_WAIT_FOR_APPLY if apply_in_progress else _REPORT_BUILDING
+        button.tooltip(tooltip)
+        buttons.append(button)
+
+
 def _render_browser_and_preview(
     ui: object,
     inventory: SourceInventory,
@@ -3452,6 +3613,9 @@ def _render_browser_and_preview(
     target_inventory: Optional[TargetInventory] = None,
     ai_candidates: Optional[set[str]] = None,
     on_apply_object: Optional[Callable[[str], None]] = None,
+    # Builds and downloads the conversion report in the format given ("html" / "json").
+    # None leaves the Generated DDL row without the "Export report" buttons.
+    on_export_report: Optional[Callable[[str], Awaitable[None]]] = None,
     on_refresh_source: Optional[Callable[[], object]] = None,
     on_refresh_target: Optional[Callable[[], object]] = None,
     # Re-read the target catalog as a silent STEP of Generate (no toast, no extra
@@ -3956,6 +4120,13 @@ def _render_browser_and_preview(
             "text-md font-semibold"
         )
         ui.space()  # type: ignore[attr-defined]
+        if on_export_report is not None:
+            _render_report_export(
+                ui,
+                on_export_report,
+                apply_in_progress=apply_in_progress,
+                building=conv_state.report_building,
+            )
         ui.button(  # type: ignore[attr-defined]
             "Collapse all" if conv_state.expand_all else "Expand all",
             on_click=on_toggle_expand,

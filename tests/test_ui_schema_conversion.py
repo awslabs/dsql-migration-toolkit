@@ -5994,3 +5994,530 @@ def test_apply_unit_digest_tells_an_edit_made_after_apply() -> None:
         [edited["customers"]], applier=_FakeApplier(), mode=ApplyMode.REPLACE, confirmed=True,
     )
     assert reapplied.ddl_digest == apply_unit_digest(edited["customers"].ddls)
+
+
+# ---------------------------------------------------------------------------
+# The conversion report on the screen: "Export report: HTML JSON" in the Generated DDL row,
+# its disabled states, and a handler that takes copies on the UI thread and builds the
+# report in run.io_bound.
+# ---------------------------------------------------------------------------
+
+
+class _ReportUi(_RecordingUi):
+    """A whole-screen NiceGUI double that keeps each button as an object (label, click
+    handler, disabled state, tooltips, props), and records notifications, the ongoing
+    notification's handle and every ``ui.download.content`` call."""
+
+    class _Button(_RecordingUi._El):
+        def __init__(self, text: str, click_cb) -> None:
+            self.text = text
+            self.click_cb = click_cb
+            self.disabled = False
+            self.tooltips: list[str] = []
+            self.props_seen: list[str] = []
+
+        def props(self, spec="", *_a, **_k):
+            self.props_seen.append(str(spec))
+            if "disable" in str(spec).split():
+                self.disabled = True
+            return self
+
+        def disable(self):
+            self.disabled = True
+            return self
+
+        def enable(self):
+            self.disabled = False
+            return self
+
+        def tooltip(self, text="", *_a, **_k):
+            self.tooltips.append(str(text))
+            return self
+
+    class _Progress:
+        def __init__(self, message: str, kwargs: dict) -> None:
+            self.message = message
+            self.kwargs = kwargs
+            self.dismissed = False
+
+        def dismiss(self) -> None:
+            self.dismissed = True
+
+    def __init__(self) -> None:
+        import types
+
+        super().__init__()
+        self.buttons: list = []
+        self.render_starts: list[int] = []
+        self.notified: list[tuple[str, dict]] = []
+        self.progress: list = []
+        self.downloads: list[tuple[str, str, str]] = []
+        self.download = types.SimpleNamespace(
+            content=lambda content, filename, media_type=None: self.downloads.append(
+                (content, filename, media_type)
+            )
+        )
+
+    def button(self, text="", on_click=None, *_a, **_k):
+        self._record(text)
+        button = self._Button(str(text), on_click)
+        self.buttons.append(button)
+        return button
+
+    def notify(self, message="", *_a, **kwargs):
+        self.notified.append((str(message), kwargs))
+
+    def notification(self, message="", *_a, **kwargs):
+        handle = self._Progress(str(message), kwargs)
+        self.progress.append(handle)
+        return handle
+
+    def export_buttons(self) -> list:
+        """The latest render's HTML and JSON buttons."""
+        start = self.render_starts[-1] if self.render_starts else 0
+        return [b for b in self.buttons[start:] if b.text in ("HTML", "JSON")]
+
+
+class _ReportClient:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def _inline_io_bound(record: list):
+    async def io_bound(fn, *args, **kwargs):
+        record.append(fn)
+        return fn(*args, **kwargs)
+
+    return io_bound
+
+
+def _report_inventory() -> SourceInventory:
+    return SourceInventory(
+        tables=[
+            TableDef(
+                name="shop.orders",
+                columns=[
+                    ColumnDef(name="id", mysql_type="int", nullable=False),
+                    ColumnDef(
+                        name="status", mysql_type="varchar(16)", nullable=True,
+                        default="pending",
+                    ),
+                ],
+                primary_key=["id"],
+                indexes=[IndexDef(name="ix_status", columns=["status"], unique=False)],
+                auto_increment_column="id",
+            )
+        ],
+        views=[
+            ViewDef(name="shop.v_orders", definition="select `id` AS `id` from `shop`.`orders`")
+        ],
+    )
+
+
+def _report_screen(monkeypatch, *, io_bound=None, data_migration_state=None):
+    """Build and render the REAL Schema Conversion screen, generated over one table and one
+    view, with the report double; returns a namespace with the double, the states, the
+    export handler the screen passed the render, and ``refresh`` (a re-render)."""
+    import sys
+    import types
+
+    from dsql_migrator.core.assessor import AssessmentReport
+    from dsql_migrator.core.job_manager import JobManager
+    from dsql_migrator.core.models import SourceConnectionConfig
+    from dsql_migrator.ui import schema_conversion as sc
+    from dsql_migrator.ui.evaluation import EvaluationResult, EvaluationStore
+    from dsql_migrator.ui.session import SessionStore
+
+    ui = _ReportUi()
+    built: list = []
+    fake = types.ModuleType("nicegui")
+    fake.ui = ui  # type: ignore[attr-defined]
+    fake.run = types.SimpleNamespace(io_bound=io_bound or _inline_io_bound(built))  # type: ignore[attr-defined]
+    fake.context = types.SimpleNamespace(client=_ReportClient())  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "nicegui", fake)
+
+    store, eval_store, conv_store = SessionStore(), EvaluationStore(), sc.SchemaConversionStore()
+    session = store.get_or_create("s1")
+    session.set_source(
+        SourceConnectionConfig(host="a.example", port=3306, database="shop"), None
+    )
+    session.set_target(
+        TargetConnectionConfig(cluster_endpoint="c.dsql.us-east-1.on.aws", region="us-east-1")
+    )
+    eval_store.get_or_create("s1").set_result(
+        EvaluationResult(
+            inventory=_report_inventory(),
+            assessment=AssessmentReport.from_items([]),
+            target_inventory=TargetInventory(schemas=[]),
+            target_conflicts=[],
+            source_label="MySQL 8.0.39 at a.example:3306/shop",
+            target_endpoint="c.dsql.us-east-1.on.aws",
+        )
+    )
+    conv_state = conv_store.get_or_create("s1")
+    conv_state.ticked_node_ids = [f"{TABLE_PREFIX}shop.orders", f"{VIEW_PREFIX}shop.v_orders"]
+    conv_state.generated_node_ids = list(conv_state.ticked_node_ids)
+
+    captured: dict = {}
+    real = sc._render_browser_and_preview
+
+    def _spy(*a, **k):
+        captured.update(k)
+        return real(*a, **k)
+
+    monkeypatch.setattr(sc, "_render_browser_and_preview", _spy)
+    content, _runner = sc.build_schema_conversion_screen(
+        store, "s1", job_manager=JobManager(), eval_store=eval_store, conv_store=conv_store,
+        data_migration_state=data_migration_state,
+    )
+
+    def refresh() -> None:
+        ui.render_starts.append(len(ui.buttons))
+        content(refresh)
+
+    refresh()
+    return types.SimpleNamespace(
+        ui=ui, session=session, conv_state=conv_state, built=built, refresh=refresh,
+        handler=captured["on_export_report"],
+    )
+
+
+def test_export_report_buttons_sit_in_the_generated_ddl_row_left_of_expand_all(
+    monkeypatch,
+) -> None:
+    """[label] [space] [Export report: HTML JSON] [Expand all], Evaluation's export look, and
+    only after Generate: the report describes a reviewed scope."""
+    from dsql_migrator.ui.schema_conversion import (
+        _REPORT_HTML_TOOLTIP,
+        _REPORT_JSON_TOOLTIP,
+    )
+
+    screen = _report_screen(monkeypatch)
+    texts = screen.ui.texts
+    row = [
+        texts.index("Generated DDL (2 object(s))"),
+        texts.index("Export report:"),
+        texts.index("HTML"),
+        texts.index("JSON"),
+        texts.index("Expand all"),
+    ]
+    assert row == sorted(row), [texts[i] for i in row]
+    html, json_ = screen.ui.export_buttons()
+    assert (html.text, json_.text) == ("HTML", "JSON")
+    assert html.props_seen == ["dense outline"] and json_.props_seen == ["dense outline"]
+    assert html.tooltips == [_REPORT_HTML_TOOLTIP]
+    assert json_.tooltips == [_REPORT_JSON_TOOLTIP]
+    assert not html.disabled and not json_.disabled
+
+    # Before Generate the row (and so the buttons) does not exist.
+    screen.conv_state.generated_node_ids = None
+    screen.refresh()
+    assert screen.ui.export_buttons() == []
+    assert screen.ui.texts.count("Export report:") == 1, "only the first render drew it"
+
+
+def test_export_report_buttons_are_disabled_during_an_apply_and_while_building() -> None:
+    """Disabled during an apply (the report would miss its results, so the tooltip says
+    when it is available) and while a report is being built; labels stay (no ``loading``)."""
+    from dsql_migrator.ui.schema_conversion import (
+        _REPORT_BUILDING,
+        _REPORT_HTML_TOOLTIP,
+        _REPORT_JSON_TOOLTIP,
+        _REPORT_WAIT_FOR_APPLY,
+        _render_report_export,
+    )
+
+    async def _handler(_fmt: str) -> None:
+        return None
+
+    def render(**flags) -> list:
+        ui = _ReportUi()
+        _render_report_export(ui, _handler, **flags)
+        assert ui.texts[0] == "Export report:"
+        return ui.export_buttons()
+
+    idle = render(apply_in_progress=False, building=False)
+    assert [b.disabled for b in idle] == [False, False]
+    assert [b.tooltips for b in idle] == [[_REPORT_HTML_TOOLTIP], [_REPORT_JSON_TOOLTIP]]
+    applying = render(apply_in_progress=True, building=False)
+    assert [b.disabled for b in applying] == [True, True]
+    assert [b.tooltips for b in applying] == [[_REPORT_WAIT_FOR_APPLY]] * 2
+    assert "Available when the apply finishes" in _REPORT_WAIT_FOR_APPLY
+    building = render(apply_in_progress=False, building=True)
+    assert [b.disabled for b in building] == [True, True]
+    assert [b.tooltips for b in building] == [[_REPORT_BUILDING]] * 2
+    for button in (*idle, *applying, *building):
+        assert button.text in ("HTML", "JSON")
+        assert not any("loading" in spec for spec in button.props_seen)
+
+
+def test_the_report_is_built_in_the_worker_not_on_the_ui_thread(monkeypatch) -> None:
+    """F12: the click takes copies only. The applied chain (applied_table_conversions /
+    applied_view_ddls) first runs inside the injected run.io_bound, while the Data
+    Migration state is resolved before it, on the UI thread."""
+    import asyncio
+
+    from dsql_migrator.ui import schema_conversion as sc
+    from dsql_migrator.ui import schema_conversion_apply as sca
+    from dsql_migrator.ui import schema_conversion_report as scr
+
+    calls: list[str] = []
+
+    def spy(name, real):
+        def _spied(*a, **k):
+            calls.append(name)
+            return real(*a, **k)
+
+        return _spied
+
+    at_worker_start: list[list[str]] = []
+
+    async def io_bound(fn, *args, **kwargs):
+        at_worker_start.append(list(calls))
+        calls.append("worker")
+        return fn(*args, **kwargs)
+
+    screen = _report_screen(
+        monkeypatch, io_bound=io_bound,
+        data_migration_state=lambda: calls.append("data_migration_state") or None,
+    )
+    for module in (sc, sca, scr):
+        for name in ("applied_table_conversions", "applied_view_ddls"):
+            monkeypatch.setattr(module, name, spy(name, getattr(module, name)))
+    calls.clear()
+
+    html, _json = screen.ui.export_buttons()
+    asyncio.run(html.click_cb())
+
+    assert at_worker_start == [["data_migration_state"]], at_worker_start
+    worker_calls = calls[calls.index("worker") + 1:]
+    assert "applied_table_conversions" in worker_calls, calls
+    assert "applied_view_ddls" in worker_calls, calls
+    assert len(screen.ui.downloads) == 1
+
+
+def test_a_re_render_during_the_build_draws_both_buttons_disabled_until_it_ends(
+    monkeypatch,
+) -> None:
+    """F13: a click disables both buttons in place, a re-render while the worker runs draws
+    them disabled from conv_state.report_building, a second click builds nothing, and the
+    final refresh draws them enabled again."""
+    import asyncio
+
+    from dsql_migrator.ui.schema_conversion import _REPORT_BUILDING
+
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        started: list = []
+
+        async def io_bound(fn, *args, **kwargs):
+            started.append(fn)
+            if len(started) == 1:  # only the first build waits (a second one must not hang)
+                entered.set()
+                await release.wait()
+            return fn(*args, **kwargs)
+
+        screen = _report_screen(monkeypatch, io_bound=io_bound)
+        html, json_ = screen.ui.export_buttons()
+        task = asyncio.create_task(html.click_cb())
+        await entered.wait()
+
+        assert html.disabled and json_.disabled, "the click must disable both in place"
+        assert screen.conv_state.report_building is True
+        screen.refresh()  # e.g. Expand all, while the worker runs
+        redrawn = screen.ui.export_buttons()
+        assert [b.disabled for b in redrawn] == [True, True]
+        assert [b.tooltips for b in redrawn] == [[_REPORT_BUILDING]] * 2
+        await redrawn[1].click_cb()  # a click that slipped through: nothing is built
+        assert len(started) == 1
+
+        release.set()
+        await task
+        assert screen.conv_state.report_building is False
+        assert [b.disabled for b in screen.ui.export_buttons()] == [False, False]
+        assert len(screen.ui.downloads) == 1
+        assert [p.dismissed for p in screen.ui.progress] == [True]
+
+    asyncio.run(scenario())
+
+
+def test_export_report_downloads_html_and_json_under_the_report_stem(monkeypatch) -> None:
+    """The download is the report of the generated scope, named
+    schema_conversion_report_<database>_<stamp>, as text/html or application/json, with an
+    ongoing notification that is dismissed and a positive one naming the file."""
+    import asyncio
+    import json
+    import re
+
+    screen = _report_screen(monkeypatch)
+    for index, fmt in enumerate(("html", "json")):
+        button = screen.ui.export_buttons()[index]
+        asyncio.run(button.click_cb())
+    (html_body, html_name, html_type), (json_body, json_name, json_type) = screen.ui.downloads
+    assert re.fullmatch(r"schema_conversion_report_shop_\d{8}-\d{6}\.html", html_name)
+    assert re.fullmatch(r"schema_conversion_report_shop_\d{8}-\d{6}\.json", json_name)
+    assert (html_type, json_type) == ("text/html", "application/json")
+    assert html_body.startswith("<!DOCTYPE html>") or "<html" in html_body[:200]
+    report = json.loads(json_body)
+    assert report["format"] == "dsql-migration-toolkit/schema-conversion-report"
+    assert [t["source_name"] for t in report["tables"]] == ["shop.orders"]
+    assert [v["source_name"] for v in report["views"]] == ["shop.v_orders"]
+    assert report["target"]["connected"] == "c.dsql.us-east-1.on.aws"
+    assert report["source"]["engine"] == "mysql"
+
+    assert [p.message for p in screen.ui.progress] == [
+        "Preparing the conversion report for 1 table(s) and 1 view(s)"
+    ] * 2
+    for progress in screen.ui.progress:
+        assert progress.kwargs == {
+            "type": "ongoing", "position": "top", "spinner": True, "timeout": None
+        }
+        assert progress.dismissed
+    assert screen.ui.notified == [
+        (f"Conversion report ready: {html_name}", {"type": "positive"}),
+        (f"Conversion report ready: {json_name}", {"type": "positive"}),
+    ]
+    assert len(screen.built) == 2 and screen.conv_state.report_building is False
+
+
+def test_the_report_describes_the_state_at_the_click(monkeypatch) -> None:
+    """The screen's state is copied at the click: an edit made while the worker runs is
+    not in the report (and the worker never reads the live dictionaries)."""
+    import asyncio
+    import json
+
+    async def scenario() -> dict:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def io_bound(fn, *args, **kwargs):
+            entered.set()
+            await release.wait()
+            return fn(*args, **kwargs)
+
+        screen = _report_screen(monkeypatch, io_bound=io_bound)
+        _html, json_ = screen.ui.export_buttons()
+        task = asyncio.create_task(json_.click_cb())
+        await entered.wait()
+        screen.conv_state.set_edited_target_ddl(
+            "shop.orders", 'CREATE TABLE "shop"."orders" ("id" SMALLINT PRIMARY KEY);'
+        )
+        screen.conv_state.generated_node_ids.append(f"{TABLE_PREFIX}shop.other")
+        release.set()
+        await task
+        return json.loads(screen.ui.downloads[0][0])
+
+    report = asyncio.run(scenario())
+    (orders,) = report["tables"]
+    assert "SMALLINT" not in orders["ddl"]["create_table"]
+    assert orders["ddl_source"] == "GENERATED"
+    assert report["scope"]["tables"] == 1
+
+
+def test_a_failed_build_says_so_and_leaves_the_buttons_usable(monkeypatch) -> None:
+    """A build error is a negative notification that says nothing was changed; the progress
+    notification is dismissed, nothing is downloaded and the buttons are enabled again."""
+    import asyncio
+
+    from dsql_migrator.ui import schema_conversion_report as scr
+
+    screen = _report_screen(monkeypatch)
+
+    def _boom(_inputs, _fmt):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(scr, "conversion_report_download", _boom)
+    asyncio.run(screen.ui.export_buttons()[0].click_cb())
+
+    assert screen.ui.notified == [(
+        "The conversion report could not be built (ValueError: boom). Nothing on the "
+        "source or target was changed. Try again; the server log has the details.",
+        {"type": "negative"},
+    )]
+    assert screen.ui.downloads == []
+    assert [p.dismissed for p in screen.ui.progress] == [True]
+    assert screen.conv_state.report_building is False
+    assert [b.disabled for b in screen.ui.export_buttons()] == [False, False]
+
+
+def test_a_stale_click_without_a_scope_or_during_an_apply_builds_nothing(monkeypatch) -> None:
+    """A click a stale render let through: with no generated scope it says to Generate
+    first; during an apply it says when the report is available. Neither builds, and each
+    redraws the screen (the click already disabled the buttons in place)."""
+    import asyncio
+
+    from dsql_migrator.ui.schema_conversion import (
+        _REPORT_NEEDS_GENERATE,
+        _REPORT_WAIT_FOR_APPLY,
+    )
+    from dsql_migrator.ui.workflow import WorkflowStep, with_status
+
+    screen = _report_screen(monkeypatch)
+    starts = len(screen.ui.render_starts)
+    screen.conv_state.generated_node_ids = None
+    screen.conv_state.refresh_view = screen.refresh
+    asyncio.run(screen.handler("html"))
+    assert screen.ui.notified == [(_REPORT_NEEDS_GENERATE, {"type": "warning"})]
+    assert len(screen.ui.render_starts) == starts + 1
+
+    screen.conv_state.generated_node_ids = [f"{TABLE_PREFIX}shop.orders"]
+    screen.session.set_workflow(
+        with_status(
+            screen.session.workflow, WorkflowStep.SCHEMA_CONVERSION, StepStatus.IN_PROGRESS
+        )
+    )
+    asyncio.run(screen.handler("json"))
+    assert screen.ui.notified[-1] == (f"{_REPORT_WAIT_FOR_APPLY}.", {"type": "info"})
+    assert screen.built == [] and screen.ui.downloads == [] and screen.ui.progress == []
+    assert screen.conv_state.report_building is False
+
+
+def test_the_report_lists_column_exclusions_only_when_given_the_migration_state(
+    monkeypatch,
+) -> None:
+    """The builder's data_migration_state gives the report its exclusions section; without
+    it the section is left out."""
+    import asyncio
+    import json
+
+    from dsql_migrator.ui.data_migration import DataMigrationStore
+
+    state = DataMigrationStore().get_or_create("s1")
+    with_state = _report_screen(monkeypatch, data_migration_state=lambda: state)
+    asyncio.run(with_state.ui.export_buttons()[1].click_cb())
+    assert json.loads(with_state.ui.downloads[0][0])["column_exclusions"]["state"] == "NONE"
+
+    without = _report_screen(monkeypatch)
+    asyncio.run(without.ui.export_buttons()[1].click_cb())
+    assert "column_exclusions" not in json.loads(without.ui.downloads[0][0])
+
+
+def test_the_app_passes_the_sessions_data_migration_state_to_the_screen() -> None:
+    """ui/app.py hands the screen the session's Data Migration state lazily, like
+    cdc_active_check: ``lambda: DATA_MIGRATION_STORE.get_or_create(session_id)``."""
+    import ast
+    import inspect
+
+    from dsql_migrator.ui import app
+
+    calls = [
+        node for node in ast.walk(ast.parse(inspect.getsource(app)))
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", None) == "build_schema_conversion_screen"
+    ]
+    assert len(calls) == 1
+    (keyword,) = [k for k in calls[0].keywords if k.arg == "data_migration_state"]
+    assert isinstance(keyword.value, ast.Lambda)
+    assert ast.unparse(keyword.value.body) == "DATA_MIGRATION_STORE.get_or_create(session_id)"
+
+
+def test_report_building_is_ui_only_and_never_persisted() -> None:
+    """The flag lives on the screen state only; the session snapshot has no such field."""
+    from dsql_migrator.core.session_state_store import SessionSnapshot
+
+    assert SchemaConversionState().report_building is False
+    assert not any("building" in name for name in SessionSnapshot.model_fields)

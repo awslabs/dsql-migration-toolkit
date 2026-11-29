@@ -625,6 +625,9 @@ def build_page(
         # questions (e.g. "which triggers can't be converted?") on demand.
         ai_tool_execute=_ai_tool_execute,
         ai_tools=_AI_TOOL_SCHEMAS,
+        # The conversion report lists the Data Migration column exclusions as of the
+        # export; resolved on the UI thread at click time (get_or_create is not locked).
+        data_migration_state=lambda: DATA_MIGRATION_STORE.get_or_create(session_id),
     )
     # Data Migration is a single step with an inner migration-type selector
     # (Full load only / CDC only / Full load + CDC). One builder serves it; the
