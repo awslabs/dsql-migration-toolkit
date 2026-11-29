@@ -2050,6 +2050,125 @@ def test_identity_from_ddl_round_trips_and_is_false_for_other_strategies() -> No
     assert identity_from_ddl(table, generated_not_identity) is False
 
 
+def test_primary_key_strategy_from_ddl_reads_back_every_picker_choice() -> None:
+    """build -> render -> read: each strategy the picker stores is read back as itself, and
+    the table's own conversion is read as its default strategy, for both engines."""
+    from dsql_migrator.core.converter import PrimaryKeyStrategy, default_primary_key_strategy
+    from dsql_migrator.core.ddl_text import primary_key_strategy_from_ddl
+    from dsql_migrator.ui.schema_conversion import (
+        build_identity_conversion,
+        build_keep_conversion,
+    )
+
+    for source_type in (SourceType.MYSQL, SourceType.POSTGRES):
+        converter = SchemaConverter(source_type=source_type)
+        is_postgres = source_type is SourceType.POSTGRES
+        for table in (_pk_table(), _int_auto_inc_table()):
+            picks = {
+                PrimaryKeyStrategy.IDENTITY_WITH_CACHE: build_identity_conversion(converter, table),
+                PrimaryKeyStrategy.KEEP_INTEGER: build_keep_conversion(converter, table),
+            }
+            if composite_leading_candidates(table, is_postgres=is_postgres):
+                picks[PrimaryKeyStrategy.COMPOSITE_KEY] = build_composite_conversion(
+                    converter, table, "customer_id"
+                )
+            for strategy, conversion in picks.items():
+                read = primary_key_strategy_from_ddl(table, render_target_ddl(conversion))
+                assert read is strategy, (source_type, table.name, strategy, read)
+            default = render_target_ddl(converter.convert_table(table))
+            assert primary_key_strategy_from_ddl(table, default) is default_primary_key_strategy(
+                table, is_postgres=is_postgres
+            ), (source_type, table.name)
+
+
+def test_primary_key_strategy_from_ddl_is_none_without_a_generated_key() -> None:
+    """F6. A table with no generated key has no key strategy: None, not the KEEP_INTEGER
+    that default_primary_key_strategy falls back to for it, so a report comparing the two
+    cannot call its key one "you chose". A native uuid key is never read as
+    CONVERT_TO_UUID, and a key a hand edit gave a keyless table is not a composite key."""
+    from dsql_migrator.core.converter import (
+        PrimaryKeyStrategy,
+        SchemaConvertOptions,
+        default_primary_key_strategy,
+    )
+    from dsql_migrator.core.ddl_text import primary_key_strategy_from_ddl
+
+    natural = TableDef(
+        name="shop.countries",
+        columns=[
+            ColumnDef(name="code", mysql_type="char(2)", nullable=False),
+            ColumnDef(name="name", mysql_type="varchar(80)", nullable=False),
+        ],
+        primary_key=["code"],
+    )
+    ddl = render_target_ddl(SchemaConverter().convert_table(natural))
+    assert primary_key_strategy_from_ddl(natural, ddl) is None
+    # Why it must be None: the default for this table is a fallback, not a choice.
+    assert default_primary_key_strategy(natural) is PrimaryKeyStrategy.KEEP_INTEGER
+
+    uuid_key = TableDef(
+        name="app.sessions",
+        columns=[
+            ColumnDef(
+                name="id", mysql_type="uuid", nullable=False, default="gen_random_uuid()"
+            ),
+            ColumnDef(name="user_id", mysql_type="bigint", nullable=False),
+        ],
+        primary_key=["id"],
+    )
+    converter = SchemaConverter(source_type=SourceType.POSTGRES)
+    scripts = [render_target_ddl(converter.convert_table(uuid_key))]
+    scripts.append(render_target_ddl(build_composite_conversion(converter, uuid_key, "user_id")))
+    reads = [primary_key_strategy_from_ddl(uuid_key, script) for script in scripts]
+    assert reads == [None, PrimaryKeyStrategy.COMPOSITE_KEY]
+    # Even a key a script retyped to uuid reads as kept, never as the UUID strategy.
+    generated = _int_auto_inc_table()
+    uuid_script = render_target_ddl(
+        SchemaConverter().convert_table(
+            generated,
+            SchemaConvertOptions(primary_key_strategy=PrimaryKeyStrategy.CONVERT_TO_UUID),
+        )
+    )
+    assert "UUID" in uuid_script.upper()
+    assert primary_key_strategy_from_ddl(generated, uuid_script) is PrimaryKeyStrategy.KEEP_INTEGER
+
+    keyless = TableDef(
+        name="k",
+        columns=[
+            ColumnDef(name="id", mysql_type="int", nullable=False),
+            ColumnDef(name="v", mysql_type="int", nullable=True),
+        ],
+        primary_key=[],
+    )
+    edit = 'CREATE TABLE "k" (\n  "id" INT NOT NULL,\n  "v" INT,\n  PRIMARY KEY ("id")\n);'
+    # The composite reader alone takes the added key for a leading column over an empty one.
+    assert composite_leading_from_ddl(keyless, edit) == "id"
+    assert primary_key_strategy_from_ddl(keyless, edit) is None
+
+
+def test_primary_key_strategy_labels_are_the_pickers_tile_titles() -> None:
+    """The labels a report names a key strategy with are the titles of the tiles the
+    operator chose it from, one per offered strategy, and the picker offers no other."""
+    from dsql_migrator.core.converter import PrimaryKeyStrategy
+    from dsql_migrator.core.ddl_text import PRIMARY_KEY_STRATEGY_LABELS
+
+    assert set(PRIMARY_KEY_STRATEGY_LABELS) == {
+        PrimaryKeyStrategy.KEEP_INTEGER,
+        PrimaryKeyStrategy.IDENTITY_WITH_CACHE,
+        PrimaryKeyStrategy.COMPOSITE_KEY,
+    }
+    ui = _PickerUi()
+    # _pk_table() gets all three tiles: an AUTO_INCREMENT key and a composite candidate.
+    _render_pk_strategy_picker(ui, _pk_table(), SchemaConversionState(), lambda: None)
+    assert len(ui.tile_clicks) == 3
+    titles = [text for text in ui.texts if text in PRIMARY_KEY_STRATEGY_LABELS.values()]
+    assert titles == [
+        PRIMARY_KEY_STRATEGY_LABELS[PrimaryKeyStrategy.KEEP_INTEGER],
+        PRIMARY_KEY_STRATEGY_LABELS[PrimaryKeyStrategy.IDENTITY_WITH_CACHE],
+        PRIMARY_KEY_STRATEGY_LABELS[PrimaryKeyStrategy.COMPOSITE_KEY],
+    ]
+
+
 def test_identity_eligible_only_for_single_column_auto_increment_key() -> None:
     from dsql_migrator.ui.schema_conversion import _identity_eligible
 

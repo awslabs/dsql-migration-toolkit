@@ -21,8 +21,9 @@ no connection and no apply contract:
 - merging an object's edited statements back into a script (:func:`merge_object_ddl`, over
   the key definition :func:`_key_definition` reads);
 - what a stored DDL says about the primary key the picker chose
-  (:func:`identity_from_ddl`, :func:`composite_leading_from_ddl` and the column-clause
-  readers under them).
+  (:func:`identity_from_ddl`, :func:`composite_leading_from_ddl`, the strategy they add up
+  to, :func:`primary_key_strategy_from_ddl`, and the column-clause readers under them),
+  and the picker's title for each strategy (``PRIMARY_KEY_STRATEGY_LABELS``).
 
 It was split out of ``ui/schema_conversion_apply.py`` (AS-7), which re-exports every name
 defined here (private ones too) and which ``ui/schema_conversion.py`` re-exports in turn, so
@@ -30,17 +31,18 @@ defined here (private ones too) and which ``ui/schema_conversion.py`` re-exports
 dsql_migrator.ui.schema_conversion import ...`` of any of them keep resolving. The apply
 contracts, the OCC-retrying orchestration and the DSQL applier adapter stay there; this
 module must not import either of them, and imports no UI module at all. It reads
-``core.converter`` (``parse_target_primary_key``) at its top level, so the converter must not
-import it.
+``core.converter`` (``parse_target_primary_key``, ``PrimaryKeyStrategy``) at its top level,
+so the converter must not import it.
 """
 
 from __future__ import annotations
 
 import bisect
 import re
+from types import MappingProxyType
 from typing import Optional, Sequence
 
-from dsql_migrator.core.converter import parse_target_primary_key
+from dsql_migrator.core.converter import PrimaryKeyStrategy, parse_target_primary_key
 from dsql_migrator.core.models import TableDef
 from dsql_migrator.core.sql_text import sql_without_comments
 
@@ -664,6 +666,49 @@ def composite_leading_from_ddl(table: TableDef, target_ddl: str) -> Optional[str
     if target_pk and target_pk != source_pk and target_pk[1:] == source_pk:
         return target_pk[0]
     return None
+
+
+# The picker's tile title for each strategy it offers, so anything that names a table's key
+# strategy says what the operator saw when choosing it. CONVERT_TO_UUID has no title: the
+# picker does not offer it, and primary_key_strategy_from_ddl never reads a DDL as it.
+PRIMARY_KEY_STRATEGY_LABELS = MappingProxyType(
+    {
+        PrimaryKeyStrategy.KEEP_INTEGER: "Keep source PK",
+        PrimaryKeyStrategy.IDENTITY_WITH_CACHE: "Server-generated (IDENTITY)",
+        PrimaryKeyStrategy.COMPOSITE_KEY: "Composite key",
+    }
+)
+
+
+def primary_key_strategy_from_ddl(
+    table: TableDef, target_ddl: str
+) -> Optional[PrimaryKeyStrategy]:
+    """The primary-key strategy ``target_ddl`` encodes for ``table``, read the way the
+    picker reads its stored script; ``None`` when no strategy applies to the table.
+
+    - ``COMPOSITE_KEY`` when the DDL's key is ``(leading, source key...)``
+      (:func:`composite_leading_from_ddl`). Read first, as the picker does: it is the
+      rewrite that changes the key COLUMNS. Only over a source key: a table with none has
+      nothing to extend, so a key an edit gave it is not a composite key.
+    - With a generated key (``auto_increment_column``: MySQL ``AUTO_INCREMENT``, a
+      PostgreSQL serial / identity): ``IDENTITY_WITH_CACHE`` when the DDL declares that
+      column an identity (:func:`identity_from_ddl`), ``KEEP_INTEGER`` otherwise.
+    - Otherwise ``None``. Such a table has no strategy, and
+      :func:`~dsql_migrator.core.converter.default_primary_key_strategy`'s
+      ``KEEP_INTEGER`` for it is a fallback, not a choice, so the two are not comparable.
+
+    Never ``CONVERT_TO_UUID``: a uuid key the source already had is no strategy, and the
+    picker does not offer the conversion. It reads only the DDL, through the two readers it
+    combines (the identity by a text scan of the key's clause, which sqlglot cannot parse
+    with its ``CACHE``), and makes no connection.
+    """
+    if table.primary_key and composite_leading_from_ddl(table, target_ddl) is not None:
+        return PrimaryKeyStrategy.COMPOSITE_KEY
+    if not table.auto_increment_column:
+        return None
+    if identity_from_ddl(table, target_ddl):
+        return PrimaryKeyStrategy.IDENTITY_WITH_CACHE
+    return PrimaryKeyStrategy.KEEP_INTEGER
 
 
 # ---------------------------------------------------------------------------

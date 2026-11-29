@@ -1214,3 +1214,39 @@ def test_pg_source_with_more_than_ten_schemas_is_blocked_with_schema_wording() -
     assert "Consolidate the schemas on the source" in item.recommendation
     assert "Schema Conversion" in item.recommendation  # names the tool's own steps
     assert "Connect step" not in item.recommendation  # MySQL-only advice
+
+
+def test_the_inventory_level_pg_rule_ids_are_named_constants() -> None:
+    """The extension and database-collation items carry the ids by constant, so code that
+    reads a finished assessment for them matches on the constant and a renamed id cannot
+    leave it matching nothing. The values stay what every report and the
+    manual already show."""
+    import pathlib
+
+    from dsql_migrator.core import assessor
+    from dsql_migrator.core.assessor import (
+        PG_DATABASE_COLLATION_RULE_ID,
+        PG_EXTENSION_UNSUPPORTED_RULE_ID,
+        check_postgres_database_collation,
+        check_postgres_extensions,
+    )
+
+    assert PG_EXTENSION_UNSUPPORTED_RULE_ID == "PG_EXTENSION_UNSUPPORTED"
+    assert PG_DATABASE_COLLATION_RULE_ID == "PG_DATABASE_COLLATION"
+    assert {"PG_EXTENSION_UNSUPPORTED_RULE_ID", "PG_DATABASE_COLLATION_RULE_ID"} <= set(
+        assessor.__all__
+    )
+    inventory = SourceInventory(
+        tables=[], extensions=["pgcrypto (public)"], database_collation="en_US.utf8"
+    )
+    [extension] = check_postgres_extensions(inventory)
+    [collation] = check_postgres_database_collation(inventory)
+    assert extension.rule_id == PG_EXTENSION_UNSUPPORTED_RULE_ID
+    assert collation.rule_id == PG_DATABASE_COLLATION_RULE_ID
+    # Each item's single concern carries the same id (what a concern-level reader sees).
+    assert [c.rule_id for c in extension.concerns] == [PG_EXTENSION_UNSUPPORTED_RULE_ID]
+    assert [c.rule_id for c in collation.concerns] == [PG_DATABASE_COLLATION_RULE_ID]
+    # No string literal of either id is left in the rule module.
+    source = pathlib.Path(assessor.__file__).read_text(encoding="utf-8")
+    assert source.count('"PG_EXTENSION_UNSUPPORTED"') == 1
+    assert source.count('"PG_DATABASE_COLLATION"') == 1

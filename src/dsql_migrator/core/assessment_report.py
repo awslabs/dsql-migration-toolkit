@@ -7,8 +7,9 @@
 Split out of :mod:`dsql_migrator.core.assessor` (A8), which judges the inventory: this
 module only RENDERS a finished report -- the importance order the screen and every export
 share, the per-kind classification chart (its stats, labels, colours and order are read by
-the Evaluation screen's chart too, so the two agree), the target-analysis section, and the
-format dispatch. It reads no database and evaluates no rule. :mod:`~dsql_migrator.core.assessor`
+the Evaluation screen's chart too, so the two agree), the target-analysis section, the
+stylesheet every exported HTML report shares (``REPORT_BASE_CSS``), and the format
+dispatch. It reads no database and evaluates no rule. :mod:`~dsql_migrator.core.assessor`
 re-exports every name below, so ``from dsql_migrator.core.assessor import ...`` keeps
 working; this module imports nothing of it at import time (the HTML chart's kind label is
 the assessor's ``kind_label``, imported where it is used), so either can be imported first.
@@ -221,6 +222,46 @@ _CHART_CLASS_COLORS: dict[Classification, str] = {
     Classification.MANUAL: "#d97706",
     Classification.UNSUPPORTED: "#dc2626",
 }
+
+
+# The stylesheet every exported HTML report opens its <style> with: type scale, tables,
+# the metadata table, the filter bar, the classification legend chips and bars, and the
+# target-analysis box. A report adds only its own rules after it, so the downloads read
+# as one product. Every rule ends in a newline.
+REPORT_BASE_CSS = (
+    "body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;"
+    "margin:24px;color:#222;}\n"
+    "h1{font-size:22px;} h2{font-size:16px;margin-top:24px;} "
+    "h3{font-size:14px;margin-top:16px;}\n"
+    "ul{margin:4px 0;} li{margin:2px 0;}\n"
+    "table{border-collapse:collapse;width:100%;margin-top:8px;font-size:13px;}\n"
+    "th,td{border:1px solid #ddd;padding:6px 8px;text-align:left;"
+    "vertical-align:top;}\n"
+    "th{background:#f5f5f5;}\n"
+    ".legend{display:flex;flex-wrap:wrap;gap:12px;margin:8px 0;font-size:12px;}\n"
+    ".chip{display:inline-flex;align-items:center;gap:4px;}\n"
+    ".chip i{width:12px;height:12px;border-radius:2px;display:inline-block;}\n"
+    ".chart{display:flex;flex-direction:column;gap:6px;margin-top:8px;}\n"
+    ".bar-row{display:flex;align-items:center;gap:8px;font-size:12px;}\n"
+    ".bar-label{width:90px;flex:none;font-weight:600;}\n"
+    ".bar{flex:1;display:flex;height:18px;border-radius:3px;overflow:hidden;"
+    "background:#f0f0f0;}\n"
+    ".bar span{display:inline-block;height:100%;}\n"
+    ".bar-meta{width:150px;flex:none;color:#666;}\n"
+    ".filters{display:flex;flex-wrap:wrap;gap:12px;align-items:center;"
+    "margin:8px 0;font-size:13px;}\n"
+    ".filters label{display:inline-flex;align-items:center;gap:4px;}\n"
+    ".filters select,.filters input{font-size:13px;padding:2px 4px;}\n"
+    ".f-count{color:#666;}\n"
+    ".target-section{border:1px solid #e0e0e0;border-radius:6px;"
+    "padding:12px 16px;margin-top:24px;background:#fafafa;}\n"
+    ".target-section h3{margin-top:14px;}\n"
+    ".target-section .warn{color:#b35900;} .target-section .muted{color:#666;"
+    "font-size:12px;}\n"
+    ".conflict{display:inline-block;border:1px solid #e0a800;color:#8a6d00;"
+    "border-radius:10px;padding:1px 8px;margin:2px;font-size:12px;}\n"
+    "table.meta{width:auto;} table.meta th{width:9em;}\n"
+)
 
 
 def classification_stats_by_kind(
@@ -554,38 +595,7 @@ def render_html_report(
         '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         f"<title>{report_title}</title>\n"
         "<style>\n"
-        "body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;"
-        "margin:24px;color:#222;}\n"
-        "h1{font-size:22px;} h2{font-size:16px;margin-top:24px;} "
-        "h3{font-size:14px;margin-top:16px;}\n"
-        "ul{margin:4px 0;} li{margin:2px 0;}\n"
-        "table{border-collapse:collapse;width:100%;margin-top:8px;font-size:13px;}\n"
-        "th,td{border:1px solid #ddd;padding:6px 8px;text-align:left;"
-        "vertical-align:top;}\n"
-        "th{background:#f5f5f5;}\n"
-        ".legend{display:flex;flex-wrap:wrap;gap:12px;margin:8px 0;font-size:12px;}\n"
-        ".chip{display:inline-flex;align-items:center;gap:4px;}\n"
-        ".chip i{width:12px;height:12px;border-radius:2px;display:inline-block;}\n"
-        ".chart{display:flex;flex-direction:column;gap:6px;margin-top:8px;}\n"
-        ".bar-row{display:flex;align-items:center;gap:8px;font-size:12px;}\n"
-        ".bar-label{width:90px;flex:none;font-weight:600;}\n"
-        ".bar{flex:1;display:flex;height:18px;border-radius:3px;overflow:hidden;"
-        "background:#f0f0f0;}\n"
-        ".bar span{display:inline-block;height:100%;}\n"
-        ".bar-meta{width:150px;flex:none;color:#666;}\n"
-        ".filters{display:flex;flex-wrap:wrap;gap:12px;align-items:center;"
-        "margin:8px 0;font-size:13px;}\n"
-        ".filters label{display:inline-flex;align-items:center;gap:4px;}\n"
-        ".filters select,.filters input{font-size:13px;padding:2px 4px;}\n"
-        ".f-count{color:#666;}\n"
-        ".target-section{border:1px solid #e0e0e0;border-radius:6px;"
-        "padding:12px 16px;margin-top:24px;background:#fafafa;}\n"
-        ".target-section h3{margin-top:14px;}\n"
-        ".target-section .warn{color:#b35900;} .target-section .muted{color:#666;"
-        "font-size:12px;}\n"
-        ".conflict{display:inline-block;border:1px solid #e0a800;color:#8a6d00;"
-        "border-radius:10px;padding:1px 8px;margin:2px;font-size:12px;}\n"
-        "table.meta{width:auto;} table.meta th{width:9em;}\n"
+        f"{REPORT_BASE_CSS}"
         "</style>\n</head>\n<body>\n"
         f"<h1>{report_title}</h1>\n"
         f"{meta_section}"

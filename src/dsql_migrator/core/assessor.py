@@ -3156,6 +3156,13 @@ def check_view_count(
     return [item.model_copy(update={"concerns": _single_concern(item)}) for item in items]
 
 
+# Inventory-level PostgreSQL findings (one item per extension; one for the database's
+# collation), named so code that reads a finished assessment for them matches by constant
+# rather than by a copy of the string.
+PG_EXTENSION_UNSUPPORTED_RULE_ID = "PG_EXTENSION_UNSUPPORTED"
+PG_DATABASE_COLLATION_RULE_ID = "PG_DATABASE_COLLATION"
+
+
 def check_postgres_extensions(
     inventory: SourceInventory, target_inventory: Optional[TargetInventory] = None
 ) -> list[AssessmentItem]:
@@ -3176,7 +3183,7 @@ def check_postgres_extensions(
     items = [
         AssessmentItem(
             object_name=name,
-            rule_id="PG_EXTENSION_UNSUPPORTED",
+            rule_id=PG_EXTENSION_UNSUPPORTED_RULE_ID,
             classification=Classification.MANUAL,
             risk=(
                 f"The source has the PostgreSQL extension {name} installed. Aurora DSQL "
@@ -3227,7 +3234,7 @@ def check_postgres_database_collation(
     items = [
         AssessmentItem(
             object_name=collation,
-            rule_id="PG_DATABASE_COLLATION",
+            rule_id=PG_DATABASE_COLLATION_RULE_ID,
             classification=Classification.MANUAL,
             risk=(
                 f"The source database's default collation is {collation}; Aurora DSQL runs "
@@ -4573,6 +4580,7 @@ from dsql_migrator.core.assessment_report import (  # noqa: E402,F401
     _CHART_ORDER,
     _CLASS_CHART_LABELS,
     _CHART_CLASS_COLORS,
+    REPORT_BASE_CSS,
     _render_html_chart,
     _render_target_html_section,
 )
@@ -4650,6 +4658,8 @@ __all__ = [
     "KIND_SEQUENCE",
     "PG_CATALOG_UNREAD_RULE_ID",
     "PG_CATALOG_CHECKED_RULE_ID",
+    "PG_DATABASE_COLLATION_RULE_ID",
+    "PG_EXTENSION_UNSUPPORTED_RULE_ID",
     "PG_ROW_LEVEL_SECURITY_RULE_ID",
     "PG_STANDALONE_SEQUENCE_RULE_ID",
     "carry_probe_results",

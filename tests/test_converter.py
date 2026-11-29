@@ -3055,6 +3055,68 @@ def test_case_sensitive_collation_is_not_reported_as_a_change() -> None:
         assert "case-INSENSITIVE" not in messages, collation
 
 
+def _collated_table(*collations: "str | None") -> "TableDef":
+    from dsql_migrator.core.models import ColumnDef, TableDef
+
+    return TableDef(
+        name="t.x",
+        columns=[
+            ColumnDef(name="id", mysql_type="bigint", nullable=False),
+            *(
+                ColumnDef(name=f"c{i}", mysql_type="text", collation=collation)
+                for i, collation in enumerate(collations)
+            ),
+        ],
+        primary_key=["id"],
+    )
+
+
+def test_collation_changes_behaviour_per_engine() -> None:
+    """MySQL: only a case-INSENSITIVE collation compares differently from the target's C.
+    PostgreSQL: every collation the inventory records does, since its name cannot say."""
+    from dsql_migrator.core.converter import collation_changes_behaviour
+
+    table = _collated_table(
+        "utf8mb4_0900_ai_ci", " UTF8MB4_GENERAL_CI ", "utf8mb4_0900_as_cs", "utf8mb4_bin",
+        "latin1_swedish_ci", "en_US.utf8", "", None,
+    )
+    mysql = [c.name for c in table.columns if collation_changes_behaviour(c, is_postgres=False)]
+    pg = [c.name for c in table.columns if collation_changes_behaviour(c, is_postgres=True)]
+    assert mysql == ["c0", "c1", "c4"]
+    assert pg == ["c0", "c1", "c2", "c3", "c4", "c5"]
+
+
+def test_both_collation_warnings_report_exactly_the_columns_the_rule_picks(monkeypatch) -> None:
+    """One rule behind both notes: each warning names the columns collation_changes_behaviour
+    accepts, for its own engine, and no others -- replaced by a stand-in, the notes follow
+    the stand-in, so neither keeps a private copy of the test."""
+    from dsql_migrator.core import converter as conv
+    from dsql_migrator.core.models import SourceType
+
+    table = _collated_table("utf8mb4_general_ci", "utf8mb4_bin", "en_US.utf8", None)
+
+    def named(source_type: SourceType) -> str:
+        notes = SchemaConverter(source_type=source_type).convert_table(table).warnings
+        return " ".join(w.message for w in notes if "collation" in w.message)
+
+    assert "Columns (c0) use a case-INSENSITIVE MySQL collation" in named(SourceType.MYSQL)
+    assert (
+        "Columns (c0 (utf8mb4_general_ci), c1 (utf8mb4_bin), c2 (en_US.utf8)) use a "
+        "non-default PostgreSQL collation"
+    ) in named(SourceType.POSTGRES)
+
+    calls: list[tuple[str, bool]] = []
+
+    def only_c2(column, *, is_postgres):
+        calls.append((column.name, is_postgres))
+        return column.name == "c2"
+
+    monkeypatch.setattr(conv, "collation_changes_behaviour", only_c2)
+    assert "Columns (c2) use a case-INSENSITIVE MySQL collation" in named(SourceType.MYSQL)
+    assert "Columns (c2 (en_US.utf8)) use a non-default" in named(SourceType.POSTGRES)
+    assert {flag for _name, flag in calls} == {False, True}
+
+
 def test_generated_and_on_update_notes_name_the_drift_risk() -> None:
     """Both start CORRECT after Full Load and drift on the first application write.
 

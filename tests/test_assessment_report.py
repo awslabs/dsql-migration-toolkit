@@ -60,7 +60,7 @@ def test_it_imports_nothing_of_the_assessor_at_module_level() -> None:
 
 
 def test_the_assessor_re_exports_every_name() -> None:
-    assert len(_NAMES) == 13
+    assert len(_NAMES) == 14
     for name in _NAMES:
         assert getattr(assessor, name) is getattr(report_mod, name), name
 
@@ -69,3 +69,40 @@ def test_the_rule_engine_stays_in_the_assessor() -> None:
     for name in ("CompatibilityAssessor", "default_rules", "kind_label", "KIND_LABELS"):
         assert hasattr(assessor, name), name
         assert not hasattr(report_mod, name), name
+
+
+def _representative_html() -> str:
+    """The assessment HTML for the regression corpus, with every optional section drawn: a
+    metadata table, the chart, the filter bar and the target section."""
+    from dsql_migrator.core.models import TargetInventory
+    from tests.test_regression_corpus import _load_inventory
+
+    report = assessor.CompatibilityAssessor().assess(_load_inventory())
+    return report_mod.render_html_report(
+        report,
+        target=TargetInventory(),
+        conflicts=["shop.orders"],
+        blocked=[("shop.events", "an existing view selects from it")],
+        target_endpoint="abc.dsql.us-east-1.on.aws",
+        metadata=(("Source", "mysql://source"), ("Exported", "2026-11-30 09:12:03 UTC")),
+    )
+
+
+def test_the_html_report_is_unchanged_byte_for_byte() -> None:
+    """The stylesheet moved into REPORT_BASE_CSS, which the conversion report shares; the
+    assessment's own HTML stays exactly what v0.1.590 wrote (the snapshot was taken from
+    it before the move)."""
+    from tests.test_regression_corpus import _assert_matches_snapshot
+
+    _assert_matches_snapshot("assessment_report.html", _representative_html())
+
+
+def test_the_html_report_opens_its_style_with_the_shared_stylesheet() -> None:
+    """Another report reuses the stylesheet by name, so it must be the one this report
+    draws with, whole and in place: the type scale, tables, metadata table and filter bar a
+    second report needs are all in it."""
+    markup = _representative_html()
+    assert f"<style>\n{report_mod.REPORT_BASE_CSS}</style>\n" in markup
+    for rule in ("body{", "th,td{", "table.meta{", ".filters{", ".f-count{", ".chip i{"):
+        assert rule in report_mod.REPORT_BASE_CSS, rule
+    assert report_mod.REPORT_BASE_CSS.endswith("}\n")

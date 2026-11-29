@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MySQL to Aurora DSQL Compatibility Assessment</title>
+<style>
+body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:24px;color:#222;}
+h1{font-size:22px;} h2{font-size:16px;margin-top:24px;} h3{font-size:14px;margin-top:16px;}
+ul{margin:4px 0;} li{margin:2px 0;}
+table{border-collapse:collapse;width:100%;margin-top:8px;font-size:13px;}
+th,td{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top;}
+th{background:#f5f5f5;}
+.legend{display:flex;flex-wrap:wrap;gap:12px;margin:8px 0;font-size:12px;}
+.chip{display:inline-flex;align-items:center;gap:4px;}
+.chip i{width:12px;height:12px;border-radius:2px;display:inline-block;}
+.chart{display:flex;flex-direction:column;gap:6px;margin-top:8px;}
+.bar-row{display:flex;align-items:center;gap:8px;font-size:12px;}
+.bar-label{width:90px;flex:none;font-weight:600;}
+.bar{flex:1;display:flex;height:18px;border-radius:3px;overflow:hidden;background:#f0f0f0;}
+.bar span{display:inline-block;height:100%;}
+.bar-meta{width:150px;flex:none;color:#666;}
+.filters{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:8px 0;font-size:13px;}
+.filters label{display:inline-flex;align-items:center;gap:4px;}
+.filters select,.filters input{font-size:13px;padding:2px 4px;}
+.f-count{color:#666;}
+.target-section{border:1px solid #e0e0e0;border-radius:6px;padding:12px 16px;margin-top:24px;background:#fafafa;}
+.target-section h3{margin-top:14px;}
+.target-section .warn{color:#b35900;} .target-section .muted{color:#666;font-size:12px;}
+.conflict{display:inline-block;border:1px solid #e0a800;color:#8a6d00;border-radius:10px;padding:1px 8px;margin:2px;font-size:12px;}
+table.meta{width:auto;} table.meta th{width:9em;}
+</style>
+</head>
+<body>
+<h1>MySQL to Aurora DSQL Compatibility Assessment</h1>
+<table class="meta"><tr><th>Source</th><td>mysql://source</td></tr><tr><th>Exported</th><td>2026-11-30 09:12:03 UTC</td></tr></table>
+<h2>Classification summary</h2>
+<ul><li>AUTO: <strong>1</strong></li><li>MANUAL: <strong>1</strong></li><li>UNSUPPORTED: <strong>3</strong></li></ul>
+<h2>Estimated manual effort (non-automatic objects)</h2>
+<ul><li>SIMPLE: <strong>0</strong></li><li>MEDIUM: <strong>2</strong></li><li>SIGNIFICANT: <strong>2</strong></li></ul>
+<h2>Compatibility by object kind</h2>
+<div class="legend"><span class="chip"><i style="background:#16a34a"></i>Automatic</span><span class="chip"><i style="background:#d97706"></i>Review needed</span><span class="chip"><i style="background:#dc2626"></i>Unsupported</span></div>
+<div class="chart"><div class="bar-row"><div class="bar-label">Tables</div><div class="bar"><span style="width:33.33%;background:#16a34a" title="Automatic: 1"></span><span style="width:33.33%;background:#d97706" title="Review needed: 1"></span><span style="width:33.33%;background:#dc2626" title="Unsupported: 1"></span></div><div class="bar-meta">3 objects &middot; 67% need attention</div></div><div class="bar-row"><div class="bar-label">Routines</div><div class="bar"><span style="width:33.33%;background:#dc2626" title="Unsupported: 1"></span></div><div class="bar-meta">1 object &middot; 100% need attention</div></div><div class="bar-row"><div class="bar-label">Triggers</div><div class="bar"><span style="width:33.33%;background:#dc2626" title="Unsupported: 1"></span></div><div class="bar-meta">1 object &middot; 100% need attention</div></div></div>
+<h2>Assessed objects</h2>
+<div class="filters" id="assessed-filters">
+<label>Type <select id="f-kind"><option value="">All</option><option value="ROUTINE">ROUTINE</option><option value="TABLE">TABLE</option><option value="TRIGGER">TRIGGER</option></select></label>
+<label>Classification <select id="f-class"><option value="">All</option><option value="AUTO">AUTO</option><option value="MANUAL">MANUAL</option><option value="UNSUPPORTED">UNSUPPORTED</option></select></label>
+<label>Effort <select id="f-effort"><option value="">All</option><option value="SIMPLE">SIMPLE</option><option value="MEDIUM">MEDIUM</option><option value="SIGNIFICANT">SIGNIFICANT</option><option value="-">-</option></select></label>
+<label>Search <input id="f-search" type="search" placeholder="object name"></label>
+<span id="f-count" class="f-count"></span>
+</div>
+<table id="assessed-objects">
+<thead><tr><th>Object</th><th>Kind</th><th>Classification</th><th>Effort</th><th>Rule</th><th>Risk</th><th>Recommendation</th></tr></thead>
+<tbody>
+<tr data-kind="ROUTINE" data-classification="UNSUPPORTED" data-effort="SIGNIFICANT" data-name="sp_recalc_totals"><td>sp_recalc_totals</td><td>ROUTINE</td><td style="background:#ffebee">UNSUPPORTED</td><td>SIGNIFICANT</td><td>PROC_PLPGSQL</td><td>Aurora DSQL does not support procedural routines; there is no target object to migrate the routine into.</td><td>Reimplement as a LANGUAGE SQL function or move the logic to the application or a Lambda function.</td></tr>
+<tr data-kind="TRIGGER" data-classification="UNSUPPORTED" data-effort="SIGNIFICANT" data-name="trg_users_audit"><td>trg_users_audit</td><td>TRIGGER</td><td style="background:#ffebee">UNSUPPORTED</td><td>SIGNIFICANT</td><td>TRIGGER_UNSUPPORTED</td><td>Aurora DSQL has no trigger object; there is no target to migrate the trigger into.</td><td>Reimplement the trigger logic in the application or with event-driven processing (e.g., EventBridge).</td></tr>
+<tr data-kind="TABLE" data-classification="UNSUPPORTED" data-effort="MEDIUM" data-name="events"><td rowspan="2">events</td><td rowspan="2">TABLE</td><td style="background:#ffebee">UNSUPPORTED</td><td>MEDIUM</td><td>NO_PRIMARY_KEY</td><td>This table has no primary key. Aurora DSQL can create a table without one, but this migrator cannot migrate it: Full Load reads rows by primary-key keyset and CDC replicates by primary key, so there is no unit to paginate or stable row identity.</td><td>Add a primary key on the source (e.g. a UUID/random key) before migrating the table.</td></tr>
+<tr data-kind="TABLE" data-classification="UNSUPPORTED" data-effort="MEDIUM" data-name="events" data-concern="1"><td style="background:#fff8e1">MANUAL</td><td>MEDIUM</td><td>OVERSIZED_LOB</td><td>Columns (payload) use a large MySQL LOB/TEXT or JSON type whose values can exceed the Aurora DSQL 1 MiB per-value limit. An oversized value cannot be stored: the row is quarantined during Full Load or dead-lettered during CDC, and reloading cannot fix it. A change event larger than the CDC message limit (4 MiB by default; an UPDATE carries the value twice) is not dead-lettered: it stops CDC for every table until the column is excluded at capture.</td><td>Run the Data Migration prerequisite checks: they probe each column and report whether a value ALREADY exceeds that column&#x27;s limit. If one does, move the content to external storage (e.g. Amazon S3) and store a reference instead, or exclude the column on the Data Migration step. For a TEXT family or JSON column the limit applies to the COMPRESSED size (outside a key), so a highly compressible value may still fit; a BLOB family column becomes bytea, which Aurora DSQL does not compress.</td></tr>
+<tr data-kind="TABLE" data-classification="MANUAL" data-effort="MEDIUM" data-name="users"><td rowspan="5">users</td><td rowspan="5">TABLE</td><td style="background:#fff8e1">MANUAL</td><td>MEDIUM</td><td>CI_COLLATION</td><td>Case-insensitive collation on columns (email) changes sorting and uniqueness under the DSQL &#x27;C&#x27; collation.</td><td>Review sorting/uniqueness behavior and adjust comparisons for the &#x27;C&#x27; collation.</td></tr>
+<tr data-kind="TABLE" data-classification="MANUAL" data-effort="MEDIUM" data-name="users" data-concern="1"><td style="background:#fff8e1">MANUAL</td><td>MEDIUM</td><td>OVERSIZED_LOB</td><td>Columns (metadata) use a large MySQL LOB/TEXT or JSON type whose values can exceed the Aurora DSQL 1 MiB per-value limit. An oversized value cannot be stored: the row is quarantined during Full Load or dead-lettered during CDC, and reloading cannot fix it. A change event larger than the CDC message limit (4 MiB by default; an UPDATE carries the value twice) is not dead-lettered: it stops CDC for every table until the column is excluded at capture.</td><td>Run the Data Migration prerequisite checks: they probe each column and report whether a value ALREADY exceeds that column&#x27;s limit. If one does, move the content to external storage (e.g. Amazon S3) and store a reference instead, or exclude the column on the Data Migration step. For a TEXT family or JSON column the limit applies to the COMPRESSED size (outside a key), so a highly compressible value may still fit; a BLOB family column becomes bytea, which Aurora DSQL does not compress.</td></tr>
+<tr data-kind="TABLE" data-classification="MANUAL" data-effort="MEDIUM" data-name="users" data-concern="1"><td style="background:#fff8e1">MANUAL</td><td>SIMPLE</td><td>ENUM_SET_TYPE</td><td>Aurora DSQL has no ENUM or SET type: ENUM column(s) status are mapped to text with a generated CHECK (col IN (...)), so the ALLOWED VALUES are kept; what is lost is ENUM ORDERING -- comparisons and ORDER BY follow text collation, not the declaration order -- and MySQL&#x27;s empty-string sentinel for an invalid value would now violate that CHECK; SET column(s) roles are mapped to text as the comma-joined value with NO CHECK, so both the allowed-value set and the multi-value semantics are lost.</td><td>For the ENUM column(s), review any comparison or ORDER BY that relied on the declaration order (store an explicit sort key if it matters); no application-side value check is needed. For the SET column(s), enforce the allowed values and the multi-value semantics in the application (or remodel to a child table or a jsonb array).</td></tr>
+<tr data-kind="TABLE" data-classification="MANUAL" data-effort="MEDIUM" data-name="users" data-concern="1"><td style="background:#fff8e1">MANUAL</td><td>MEDIUM</td><td>TINYINT_BOOLEAN</td><td>Columns (is_active) are MySQL TINYINT(1) (the BOOL convention), mapped to Aurora DSQL boolean; a value outside 0/1 has no boolean representation and fails the load.</td><td>Confirm every value is 0 or 1, or migrate the column as a small integer instead of boolean.</td></tr>
+<tr data-kind="TABLE" data-classification="MANUAL" data-effort="MEDIUM" data-name="users" data-concern="1"><td style="background:#e1f5fe">RECOMMENDED</td><td>MEDIUM (if taken)</td><td>AUTO_INCREMENT</td><td>The key from AUTO_INCREMENT column &#x27;id&#x27; converts cleanly AND keeps generating values: the default conversion makes it a cached identity, so the application still does not supply the key. Two things change. The column is WIDENED to bigint (Aurora DSQL supports an identity only on bigint) — lossless for the values, but check anything that assumes a 4-byte id. And because each DSQL node draws its own block of values from the cache, the key is no longer gap-free or strictly increasing, which also spreads inserts instead of concentrating them on one partition (DSQL stores rows in primary-key order). What the application must not rely on any more: an explicit NULL or 0 for the key (MySQL generated the next value; Aurora DSQL rejects NULL and stores 0 as given -- leave the column out, or write DEFAULT), LAST_INSERT_ID() (use INSERT ... RETURNING), and an id it supplies itself advancing the counter (it does not, so a value generated later can collide with it).</td><td>Schema Conversion defaults to &#x27;Server-generated (IDENTITY)&#x27; for this table, and Full Load loads the source&#x27;s own ids before advancing the sequence past them and past the source&#x27;s own counter (again at cut over); check the insert idioms above in the application. Switch to &#x27;Keep source PK&#x27; only if the application supplies the key itself — that, like a &#x27;Composite key&#x27;, leaves the column a plain integer with no generator. Optional, for throughput only: a UUID/random key spreads the writes further.</td></tr>
+<tr data-kind="TABLE" data-classification="AUTO" data-effort="-" data-name="orders"><td rowspan="2">orders</td><td rowspan="2">TABLE</td><td style="background:#e1f5fe">RECOMMENDED</td><td>-</td><td>FK_PRESERVED</td><td>Foreign key constraints (fk_orders_user) convert cleanly and are re-created on Aurora DSQL after the data load. DSQL enforces them with commit-time optimistic concurrency, so DML on referenced/referencing tables incurs extra reads.</td><td>No action needed -- foreign keys are preserved automatically. Benchmark write-heavy child/parent tables (the extra reads add cost), and note that CASCADE / SET NULL / SET DEFAULT actions count toward DSQL&#x27;s 3000-row transaction limit. To skip re-creating them, disable foreign-key preservation in Schema Conversion.</td></tr>
+<tr data-kind="TABLE" data-classification="AUTO" data-effort="-" data-name="orders" data-concern="1"><td style="background:#e1f5fe">RECOMMENDED</td><td>MEDIUM (if taken)</td><td>AUTO_INCREMENT</td><td>The key from AUTO_INCREMENT column &#x27;id&#x27; converts cleanly AND keeps generating values: the default conversion makes it a cached identity, so the application still does not supply the key. Two things change. The column is WIDENED to bigint (Aurora DSQL supports an identity only on bigint) — lossless for the values, but check anything that assumes a 4-byte id. And because each DSQL node draws its own block of values from the cache, the key is no longer gap-free or strictly increasing, which also spreads inserts instead of concentrating them on one partition (DSQL stores rows in primary-key order). What the application must not rely on any more: an explicit NULL or 0 for the key (MySQL generated the next value; Aurora DSQL rejects NULL and stores 0 as given -- leave the column out, or write DEFAULT), LAST_INSERT_ID() (use INSERT ... RETURNING), and an id it supplies itself advancing the counter (it does not, so a value generated later can collide with it).</td><td>Schema Conversion defaults to &#x27;Server-generated (IDENTITY)&#x27; for this table, and Full Load loads the source&#x27;s own ids before advancing the sequence past them and past the source&#x27;s own counter (again at cut over); check the insert idioms above in the application. Switch to &#x27;Keep source PK&#x27; only if the application supplies the key itself — that, like a &#x27;Composite key&#x27;, leaves the column a plain integer with no generator. Optional, for throughput only: a UUID/random key spreads the writes further.</td></tr>
+</tbody>
+</table>
+<script>
+(function(){
+function apply(){
+var k=document.getElementById('f-kind').value;
+var c=document.getElementById('f-class').value;
+var e=document.getElementById('f-effort').value;
+var q=(document.getElementById('f-search').value||'').toLowerCase();
+var rows=document.querySelectorAll('#assessed-objects tbody tr[data-kind]');
+var shown=0;
+rows.forEach(function(r){
+var ok=(!k||r.dataset.kind===k)&&(!c||r.dataset.classification===c)&&(!e||r.dataset.effort===e)&&(!q||(r.dataset.name||'').indexOf(q)>=0);
+r.style.display=ok?'':'none';
+if(ok&&!r.dataset.concern)shown++;});
+var total=document.querySelectorAll('#assessed-objects tbody tr[data-kind]:not([data-concern])').length;
+var cnt=document.getElementById('f-count');
+if(cnt)cnt.textContent=shown+' of '+total+' shown';
+}
+['f-kind','f-class','f-effort'].forEach(function(id){
+var el=document.getElementById(id);if(el)el.addEventListener('change',apply);});
+var s=document.getElementById('f-search');if(s)s.addEventListener('input',apply);
+apply();
+})();
+</script>
+<section class="target-section">
+<h2>Target analysis (Aurora DSQL)</h2>
+<p>Assessed against <strong>abc.dsql.us-east-1.on.aws</strong>.</p>
+<p>Target catalog: <strong>0</strong> schemas, <strong>0</strong> tables, <strong>0</strong> views.</p>
+<p class="warn">1 source object(s) already exist on the target and may conflict when applying converted DDL:</p>
+<p><span class="conflict">shop.orders</span></p>
+<p class="muted">Resolve these in Schema Conversion: choose SKIP (keep the existing object) or REPLACE (recreate it) when you apply.</p>
+<p class="warn">1 source object(s) cannot be created in either apply mode while another object holds the name on the target:</p>
+<p><span class="conflict">shop.events: an existing view selects from it</span></p>
+<p class="muted">Drop or rename that object on the target, then apply -- except the copy an earlier version made of an index: apply that index&#x27;s table first (it creates the index under its new name; a Replace of it also drops the copy), then drop the copy if it is still there.</p>
+</section>
+</body>
+</html>

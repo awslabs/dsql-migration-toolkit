@@ -54,6 +54,7 @@ from dsql_migrator.core.occ import (
 # ``schema_conversion``'s own re-export of it) resolves unchanged. This module calls the
 # ones it needs through these names; a test patches the module whose code reads them.
 from dsql_migrator.core.ddl_text import (  # noqa: F401
+    PRIMARY_KEY_STRATEGY_LABELS,
     _ALTER_OR_DROP_LABEL_RE,
     _ANY_NAME,
     _ANY_NAME_PART,
@@ -114,6 +115,7 @@ from dsql_migrator.core.ddl_text import (  # noqa: F401
     merge_object_ddl,
     object_create_kind,
     object_statement_role,
+    primary_key_strategy_from_ddl,
     split_glued_statements,
     split_sql_statements,
     split_target_ddl_fk_sections,

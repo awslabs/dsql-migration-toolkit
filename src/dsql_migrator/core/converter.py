@@ -5511,6 +5511,28 @@ def _pg_generated_column_warning(table: TableDef) -> "list[ConversionWarning]":
     return warnings
 
 
+def collation_changes_behaviour(column: ColumnDef, *, is_postgres: bool) -> bool:
+    """Whether ``column``'s source collation compares text differently from the target's.
+
+    Aurora DSQL creates every column under its default collation, C (the converter writes no
+    ``COLLATE``), so the question is only whether the source compared differently:
+
+    - MySQL: a case-INSENSITIVE (``_ci``) collation. A case-sensitive (``_cs``) or binary
+      (``_bin``) one already matches the target's case-sensitive comparison.
+    - PostgreSQL: any collation the inventory records. The enricher leaves out ``default``,
+      ``C`` and ``POSIX``, which match the target, and a ``collname`` does not say whether it
+      is case- or accent-insensitive, so every recorded one counts.
+
+    The one rule behind both conversion warnings (:func:`_collation_warning`,
+    :func:`_pg_collation_warning`), so anything that reports a column's collation change says
+    what those notes say.
+    """
+    collation = column.collation
+    if not collation:
+        return False
+    return is_postgres or collation.strip().lower().endswith("_ci")
+
+
 def _collation_warning(table: TableDef) -> Optional[ConversionWarning]:
     """Warn about case-INSENSITIVE collations, which change query results on the target.
 
@@ -5526,7 +5548,7 @@ def _collation_warning(table: TableDef) -> Optional[ConversionWarning]:
     columns = [
         column.name
         for column in table.columns
-        if column.collation and column.collation.strip().lower().endswith("_ci")
+        if collation_changes_behaviour(column, is_postgres=False)
     ]
     if not columns:
         return None
@@ -5567,7 +5589,7 @@ def _pg_collation_warning(table: TableDef) -> Optional[ConversionWarning]:
     columns = [
         f"{column.name} ({column.collation})"
         for column in table.columns
-        if column.collation
+        if collation_changes_behaviour(column, is_postgres=True)
     ]
     if not columns:
         return None
@@ -8749,6 +8771,7 @@ __all__ = [
     "PgViewRemodelling",
     "dropped_default_notes",
     "zoned_default_columns",
+    "collation_changes_behaviour",
     "parse_target_column_types",
     "parse_target_identity_columns",
     "parse_target_primary_key",
