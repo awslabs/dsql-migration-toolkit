@@ -95,7 +95,9 @@ The report reads from the top down:
   surprise. You choose to skip or replace each one when you apply
   ([Review, edit and apply](#review-edit-and-apply)).
 - **Export:** the **HTML**, **JSON** and **Text** reports list every object and the target
-  analysis. They are deterministic and hold no AI output.
+  analysis. They are deterministic and hold no AI output. What the conversion then does
+  with each object is in Schema Conversion's own report
+  ([Download the conversion report](#download-the-conversion-report)).
 
 **The readiness score.** An **Automatic** object costs nothing, and any other object costs
 its effort weight (Simple 1, Medium 3, Significant 7; an **Unsupported** object with no
@@ -322,9 +324,64 @@ DDL side by side, with what the conversion changed highlighted, and lists its
   **Confirm REPLACE**.
 - **Apply results** shows each object as created, skipped or failed. Fix a failed object's
   DDL and click **Retry failed (N)**.
+- **Export report:** **HTML** / **JSON**, beside **Expand all**, records every conversion
+  decision for the generated objects
+  ([Download the conversion report](#download-the-conversion-report)).
 
 Foreign keys are not part of the apply ([Foreign keys](#foreign-keys)), and while CDC
 streams into the target the apply is blocked ([The end state](#the-end-state)).
+
+### Download the conversion report
+
+After **Generate DDL for selected**, **Export report:** **HTML** or **JSON**, in the
+**Generated DDL** row, downloads what the conversion does with each generated table and
+view. It is read from the DDL the tool applies, so it follows your edits and the
+primary-key strategy you chose. The HTML is for people to read and share; the JSON holds
+the same facts for tools.
+
+For each table the report gives:
+
+- its source and target names, and why it is not created when it is not;
+- its primary key, how the key's values are generated, and whether you chose that
+  strategy;
+- each column's type, nullability and default on the source and on Aurora DSQL, why a
+  default was dropped, whether a generated column stays generated, MySQL's
+  `ON UPDATE CURRENT_TIMESTAMP` (not carried), and a collation that changes how text
+  compares;
+- each index, and why one is not created; each foreign key, its actions, and whether it is
+  added after the load, stripped or not created; its CHECK constraints;
+- its **Conversion warnings** and **Recommendations**, and its DDL.
+
+Then come the views, and the objects not migrated: triggers, routines and events, and on
+PostgreSQL also extensions, standalone sequences, row-level security and the database
+collation. That list covers the whole source, not only the generated objects.
+
+The report's header says how far Apply has gone:
+
+| Header | What it means |
+|---|---|
+| **Not applied yet** (`NOT_APPLIED`) | The report is the DDL Apply will run. |
+| **Applied in this session** (`APPLIED`) | Each object shows what Apply did with it (created, skipped or failed), and **changed since applied** when its DDL changed after you applied it. |
+| **Applied before the app restarted** (`APPLIED_BEFORE_RESTART`) | The step was applied, but per-object results are not kept across a restart. |
+| **Schema Conversion was skipped** (`STEP_SKIPPED`) | You chose **Skip conversion & continue to Data Migration**: the report is the DDL the tool would apply. |
+
+A **skipped** object already existed on the target, and Apply left it as it was: the report
+describes the tool's DDL, not that object. The same goes, before you apply, for an object
+that already exists while **Skip if the object already exists** is chosen. The buttons are
+unavailable while an apply runs, so the report always includes its results. The columns
+you exclude in Data Migration ([Chapter 13](13-excluding-tables-and-columns.md)) are
+listed as they stand when you export.
+
+**The JSON, for tools.** Its top-level keys are `format` and `format_version`, the header
+(`metadata`, `source`, `target`, `options`, `apply`, `scope`), `summary` (the counts),
+`tables`, `views`, `additional_views` (views your edited DDL creates), `not_migrated` and
+`column_exclusions`. A key that is absent means null, false or empty; `exists_on_target`
+is written whenever the tool knows, so its absence means unknown.
+
+The report is deterministic, changes nothing on the source or target, and holds no AI
+output, credentials or row data. The file is
+`schema_conversion_report_<database>_<YYYYMMDD-HHMMSS>.html` (or `.json`): the source
+database (or host) and the export time in UTC.
 
 ### The end state
 

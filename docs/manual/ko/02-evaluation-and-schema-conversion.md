@@ -88,7 +88,8 @@ Evaluation이 평가하는 각 객체는 세 가지 분류 중 하나를 받습�
   도중에 실패하지 않습니다. 각각을 건너뛸지 교체할지는 적용할 때
   선택합니다([검토, 편집, 적용](#검토-편집-적용)).
 - **Export:** **HTML**, **JSON**, **Text** 리포트에는 모든 객체와 타깃 분석이 들어 있습니다. 이
-  리포트는 결정론적이며 AI 출력을 담지 않습니다.
+  리포트는 결정론적이며 AI 출력을 담지 않습니다. 그다음 변환이 각 객체를 어떻게 처리하는지는
+  Schema Conversion의 리포트에 있습니다([변환 리포트 다운로드](#변환-리포트-다운로드)).
 
 **준비도 점수.** **Automatic** 객체는 비용이 0이고, 그 외 객체는 작업량 가중치만큼 비용이
 듭니다(Simple 1, Medium 3, Significant 7; 추정치가 없는 **Unsupported** 객체는 Significant로 계산).
@@ -293,9 +294,57 @@ CDC는 고아 자식 행이나 낡은 자식 행을 남길 수 있습니다(`FK_
   요청합니다.
 - **Apply results**는 각 객체를 생성됨, 건너뜀, 실패로 보여 줍니다. 실패한 객체의 DDL을 고치고
   **Retry failed (N)** 버튼을 클릭하세요.
+- **Expand all** 옆의 **Export report:** **HTML** / **JSON**은 생성된 객체에 대한 변환 결정을 모두
+  기록합니다([변환 리포트 다운로드](#변환-리포트-다운로드)).
 
 외래 키는 적용에 포함되지 않으며([외래 키](#외래-키)), CDC가 타깃으로 스트리밍하는 동안에는 적용이
 차단됩니다([최종 상태](#최종-상태)).
+
+### 변환 리포트 다운로드
+
+**Generate DDL for selected** 후에는 **Generated DDL** 행의 **Export report:** **HTML** 또는
+**JSON**으로, 변환이 생성된 각 테이블과 뷰를 어떻게 처리하는지 기록한 리포트를 내려받을 수 있습니다.
+리포트는 도구가 적용하는 DDL에서 읽으므로, 여러분의 편집과 여러분이 고른 기본 키 전략을 따릅니다.
+HTML은 사람이 읽고 공유하기 위한 것이고, JSON은 같은 사실을 도구용으로 담습니다.
+
+리포트는 테이블마다 다음을 보여 줍니다:
+
+- 소스 이름과 타깃 이름, 그리고 생성되지 않는다면 그 이유
+- 기본 키, 키 값이 생성되는 방식, 그리고 그 전략을 여러분이 골랐는지 여부
+- 각 컬럼의 소스와 Aurora DSQL에서의 타입, NULL 허용 여부, 기본값, 기본값이 버려진 이유, 생성 컬럼이
+  생성 컬럼으로 남는지 여부, MySQL의 `ON UPDATE CURRENT_TIMESTAMP`(옮겨지지 않음), 그리고 텍스트를
+  비교하는 방식을 바꾸는 collation
+- 각 인덱스와 생성되지 않는 인덱스의 이유, 각 외래 키와 그 동작, 그리고 로드 후 추가되는지 빠지는지
+  생성되지 않는지 여부, CHECK 제약 조건
+- **Conversion warnings**와 **Recommendations**, 그리고 DDL
+
+그다음에 뷰와, 마이그레이션되지 않는 객체가 나옵니다: 트리거, 루틴, 이벤트, 그리고 PostgreSQL에서는
+확장, 어떤 컬럼도 소유하지 않는 시퀀스, 행 수준 보안, 데이터베이스 collation도 있습니다. 이 목록은
+생성된 객체만이 아니라 소스 전체를 다룹니다.
+
+리포트의 헤더는 Apply가 어디까지 진행됐는지 알려 줍니다:
+
+| 헤더 | 의미 |
+|---|---|
+| **Not applied yet** (`NOT_APPLIED`) | 리포트는 Apply가 실행할 DDL입니다. |
+| **Applied in this session** (`APPLIED`) | 각 객체에 Apply가 한 일(생성됨, 건너뜀, 실패)이 나오고, 적용한 뒤 DDL이 바뀌었으면 **changed since applied**가 붙습니다. |
+| **Applied before the app restarted** (`APPLIED_BEFORE_RESTART`) | 이 단계는 적용됐지만, 객체별 결과는 재시작 후에 남지 않습니다. |
+| **Schema Conversion was skipped** (`STEP_SKIPPED`) | **Skip conversion & continue to Data Migration**을 골랐습니다: 리포트는 도구가 적용할 DDL입니다. |
+
+**건너뜀**(skipped) 객체는 타깃에 이미 있었고 Apply가 그대로 두었습니다: 리포트는 그 객체가 아니라
+도구의 DDL을 설명합니다. 적용하기 전에도, **Skip if the object already exists**를 고른 상태에서 이미
+있는 객체는 마찬가지입니다. 적용이 실행되는 동안에는 버튼을 쓸 수 없으므로, 리포트에는 항상 적용 결과가
+들어갑니다. Data Migration에서 제외한 컬럼([13장](13-excluding-tables-and-columns.md))은 내보내는
+시점의 상태로 나열됩니다.
+
+**도구를 위한 JSON.** 최상위 키는 `format`과 `format_version`, 헤더(`metadata`, `source`, `target`,
+`options`, `apply`, `scope`), `summary`(개수), `tables`, `views`, `additional_views`(편집한 DDL이
+만드는 뷰), `not_migrated`, `column_exclusions`입니다. 없는 키는 null, false 또는 빈 값을 뜻합니다.
+`exists_on_target`은 도구가 알 때마다 기록되므로, 이 키가 없으면 알 수 없다는 뜻입니다.
+
+리포트는 결정론적이고, 소스나 타깃에서 아무것도 바꾸지 않으며, AI 출력, 자격증명, 행 데이터를 담지
+않습니다. 파일 이름은 `schema_conversion_report_<database>_<YYYYMMDD-HHMMSS>.html`(또는
+`.json`)입니다: 소스 데이터베이스(또는 호스트)와 UTC 기준 내보낸 시각입니다.
 
 ### 최종 상태
 

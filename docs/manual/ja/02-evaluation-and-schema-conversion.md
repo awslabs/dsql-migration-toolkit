@@ -96,6 +96,8 @@ Aurora DSQL でうまく動かすための助言です: 無視した場合に失
   適用するときに選びます ([確認・編集・適用](#確認編集適用))。
 - **Export:** **HTML**、**JSON**、**Text** のレポートは、
   すべてのオブジェクトとターゲット分析を一覧します。内容は決定論的で、AI の出力は含みません。
+  その後に変換が各オブジェクトをどう扱うかは、Schema Conversion のレポートにあります
+  ([変換レポートをダウンロードする](#変換レポートをダウンロードする))。
 
 **準備度スコア。** **Automatic** のオブジェクトのコストは 0 で、それ以外のオブジェクトは工数の重み
 (Simple 1、Medium 3、Significant 7。見積もりのない **Unsupported** のオブジェクトは Significant
@@ -308,9 +310,59 @@ PostgreSQL 18 のキーは作成されません (`PG_FK_NOT_ENFORCED`、`PG_FK_P
   テーブルはその行を失います: ツールは削除するものを一覧し、**Confirm REPLACE** を求めます。
 - **Apply results** は、各オブジェクトを作成・スキップ・失敗のいずれかとして示します。
   失敗したオブジェクトの DDL を修正し、**Retry failed (N)** をクリックします。
+- **Expand all** の横の **Export report:** **HTML** / **JSON** は、
+  生成したオブジェクトについての変換の判断をすべて記録します
+  ([変換レポートをダウンロードする](#変換レポートをダウンロードする))。
 
 外部キーは適用に含まれず ([外部キー](#外部キー))、CDC
 がターゲットにストリーミングしている間は適用がブロックされます ([最終状態](#最終状態))。
+
+### 変換レポートをダウンロードする
+
+**Generate DDL for selected** の後、**Generated DDL** の行の **Export report:** **HTML** または
+**JSON** で、生成した各テーブルとビューを変換がどう扱うかを記録したレポートをダウンロードできます。
+レポートはツールが適用する DDL から読み取るため、あなたの編集と、あなたが選んだ主キー戦略に従います。
+HTML は人が読んで共有するためのもので、JSON は同じ事実をツール向けに保持します。
+
+レポートはテーブルごとに次を示します:
+
+- ソースとターゲットの名前、そして作成されない場合はその理由
+- 主キー、キーの値の生成方法、そしてその戦略をあなたが選んだかどうか
+- 各列のソースと Aurora DSQL での型、NULL 許容、デフォルト、デフォルトが破棄された理由、
+  生成列が生成列のまま残るかどうか、MySQL の `ON UPDATE CURRENT_TIMESTAMP` (引き継がれません)、
+  そしてテキストの比較方法を変える照合順序
+- 各インデックスと、作成されないインデックスの理由、各外部キーとそのアクション、
+  そしてロード後に追加されるか、除外されるか、作成されないか、CHECK 制約
+- **Conversion warnings** と **Recommendations**、そして DDL
+
+続いてビューと、移行されないオブジェクトが並びます: トリガー、ルーチン、イベント、そして PostgreSQL
+では拡張機能、どの列にも所有されていないシーケンス、行レベルセキュリティ、データベースの照合順序です。
+この一覧は、生成したオブジェクトだけでなくソース全体を対象とします。
+
+レポートのヘッダーは、Apply がどこまで進んだかを示します:
+
+| ヘッダー | 意味 |
+|---|---|
+| **Not applied yet** (`NOT_APPLIED`) | レポートは Apply が実行する DDL です。 |
+| **Applied in this session** (`APPLIED`) | 各オブジェクトに Apply が行ったこと (作成・スキップ・失敗) が示され、適用後に DDL が変わった場合は **changed since applied** が付きます。 |
+| **Applied before the app restarted** (`APPLIED_BEFORE_RESTART`) | このステップは適用済みですが、オブジェクトごとの結果は再起動後には残りません。 |
+| **Schema Conversion was skipped** (`STEP_SKIPPED`) | **Skip conversion & continue to Data Migration** を選びました: レポートはツールが適用するはずの DDL です。 |
+
+**スキップ** (skipped) されたオブジェクトはターゲットにすでに存在し、Apply はそれをそのまま残しました:
+レポートはそのオブジェクトではなく、ツールの DDL を説明します。適用する前でも、
+**Skip if the object already exists** を選んでいるときにすでに存在するオブジェクトは同じです。
+適用の実行中はボタンを使えないため、レポートには常に適用の結果が含まれます。Data Migration
+で除外した列 ([第 13 章](13-excluding-tables-and-columns.md)) は、エクスポートした時点の状態で一覧されます。
+
+**ツール向けの JSON。** 最上位のキーは `format` と `format_version`、ヘッダー (`metadata`、`source`、
+`target`、`options`、`apply`、`scope`)、`summary` (件数)、`tables`、`views`、`additional_views`
+(編集した DDL が作成するビュー)、`not_migrated`、`column_exclusions` です。存在しないキーは null、false
+または空を意味します。`exists_on_target` はツールが把握しているときは必ず書かれるため、
+このキーがなければ不明という意味です。
+
+レポートは決定論的で、ソースにもターゲットにも何も変更を加えず、AI の出力、認証情報、行データを含みません。
+ファイル名は `schema_conversion_report_<database>_<YYYYMMDD-HHMMSS>.html` (または `.json`) です:
+ソースのデータベース (またはホスト) と、UTC でのエクスポート時刻です。
 
 ### 最終状態
 
