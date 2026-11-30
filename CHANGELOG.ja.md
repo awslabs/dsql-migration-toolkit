@@ -5,6 +5,49 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 このプロジェクトの主要な変更点はすべてここに記録されます。本プロジェクトは
 [セマンティックバージョニング(semver)](https://semver.org/)に従います(バグ修正はパッチリリース)。
 
+## v0.1.591
+
+Schema Conversion の機能リリースです。**Generate DDL for selected** の後、**Export report: HTML / JSON** で変換レポートをダウンロードできます。生成した各テーブルとビューを変換がどう扱うかを、ツールが適用する DDL から読み取って記録します。ほかに、編集した DDL から列の DEFAULT を読み取る表示用の処理と、ダウンロードのエラーメッセージ 1 つの文言を修正しました。ECS Fargate のアプリスタックはイメージのみの更新で適用でき、CDC インフラは再デプロイ不要です。
+
+### 追加
+
+- **Schema Conversion で、生成したテーブルとビューの変換レポートをダウンロードできるようになりました。*Generate DDL for selected* の後、*Generated DDL* の行の *Expand all* の横にある *Export report: HTML / JSON* です。** レポートは Apply が実行し Full Load がデータを入れる DDL から読み取るため、あなたが編集した DDL と、あなたが選んだ主キー戦略に従います。テーブルごとに次を示します。
+  - ソースとターゲットの名前、そして作成されない場合はその理由
+  - 主キー、キーの値の生成方法、そしてその戦略をあなたが選んだかどうか
+  - 各列のソースと Aurora DSQL での型、NULL 許容、デフォルト、デフォルトが破棄された理由、通常の列になる生成列、MySQL の `ON UPDATE CURRENT_TIMESTAMP` (引き継がれません)、テキストの比較方法を変える照合順序、そして Data Migration で選んだ列の除外 (エクスポートした時点の状態)
+  - 各インデックスと、作成されないインデックスの理由、各外部キーとそのアクション、そしてロード後に追加されるか、除外されるか、作成されないか、CHECK 制約とそのほかの制約
+  - 画面の **Conversion warnings** と **Recommendations** に分け、画面と同じ方法で判定した注記、そして DDL
+
+  続いて、ビューと、ソース全体のうち移行されないオブジェクトが並びます: トリガー、ルーチン、イベント、そして PostgreSQL では拡張機能、どの列にも所有されていないシーケンス、行レベルセキュリティ、データベースの照合順序です。ヘッダーは Apply がどこまで進んだかを示します: まだ適用していない、このセッションで適用済み (オブジェクトごとの結果 (作成・スキップ・失敗) と、その後 DDL が変わったかどうか)、アプリの再起動前に適用済み (オブジェクトごとの結果は残りません)、または Schema Conversion をスキップ、のいずれかです。HTML は単独で開ける 1 つのファイルで、概要の件数、*Needs attention* の一覧、検索とフィルターのバー、テーブルごとに折りたたんだセクションがあります。JSON (`format` `dsql-migration-toolkit/schema-conversion-report`、`format_version` 1) は同じ事実をツール向けに保持します: 存在しないキーは null、false または空を意味し、`exists_on_target` がないのはツールが把握していないときだけです。ファイル名は `schema_conversion_report_<database またはホスト>_<YYYYMMDD-HHMMSS>.html` (または `.json`) です。レポートは進行状況の通知を表示したままバックグラウンドで作成され、データベースを呼び出さず、ソースにもターゲットにも何も変更を加えず、AI の出力、認証情報、行データを含みません。適用の実行中はボタンを使えないため、レポートには適用の結果が含まれます。ファイルはページの既存の接続でブラウザに届くため、新しいルート、ポート、設定はありません。MySQL と PostgreSQL のソースが対象です。
+- **`dsql_migrator` を import するプログラム向けの新しい公開ヘルパー** (既存のシグネチャはそのまま動作します):
+  - 新しいモジュール: `dsql_migrator.core.conversion_report` には、レポートのレコードと `table_record`、`view_record`、`foreign_key_statement_facts`、そしてレコードを iterable で受け取って 1 つずつ描画する `render_report_json` / `render_report_html` があります。`dsql_migrator.ui.schema_conversion_report` (NiceGUI を import しません) には、`ConversionReportInputs` と、`ReportDownload` を返す `conversion_report_download(inputs, fmt)` (`fmt` は `html` または `json`) があります。
+  - `dsql_migrator.core.converter`: `parse_target_column_texts(create_ddl)` は CREATE TABLE の各列を書かれたとおりに読み取ります。型、NOT NULL、インラインのキー、デフォルト、identity 句、生成式、照合順序、CHECK と、テーブルの CHECK を保持し (`TargetTableText`、`TargetColumnText`、`TargetCheckText`)、DDL を読み取れなければ `None` です。`secondary_index_plan(table, *, is_postgres=False, reserved_secondary=0, index_names=None)` はソースのインデックスごとに `IndexPlan` を返し、そこには `CREATE INDEX ASYNC` 文か、文がない理由の `IndexSkip` (`EXPRESSION_INDEX`、`FULLTEXT_OR_SPATIAL`、`MORE_THAN_8_COLUMNS`、`UNINDEXABLE_COLUMN`、`UNCARRIABLE_UNIQUE_PREDICATE`、`OVER_INDEX_LIMIT`) が入ります。`loss_severity(notes)` は、画面のキャプションと同じく損失の注記だけでテーブルを判定します。`collation_changes_behaviour(column, *, is_postgres)` は、2 つの照合順序の注記が共有する規則です。`split_conversion_notes` は `dsql_migrator.ui.schema_conversion` からここに移り、元のモジュールも引き続き再エクスポートします。
+  - `dsql_migrator.core.ddl_text`: `primary_key_strategy_from_ddl(table, target_ddl)` は DDL が表す主キー戦略を返し (当てはまる戦略がなければ `None`、`CONVERT_TO_UUID` は返しません)、`PRIMARY_KEY_STRATEGY_LABELS` は選択画面のタイルのタイトルです。どちらも `dsql_migrator.ui.schema_conversion_apply` からも import できます。
+  - `dsql_migrator.ui.schema_conversion_apply`: `ObjectApplyResult.ddl_digest` は、オブジェクトを適用したときの DDL のダイジェストで (既定値 `""`、結果の等価比較とハッシュには含まれません)、`apply_unit_digest(ddls)` がこれを計算します。
+  - `dsql_migrator.ui.evaluation`: `report_filename_stem` は省略可能なキーワード専用引数 `prefix` を取り (既定値は `compatibility_assessment` なので、Evaluation のファイル名は変わりません)、`report_identity_lines(result, *, exported_at)` は、エクスポートする 2 つのレポートがどちらも先頭に置く Source、Target、Assessed、Exported、Tool version の行を返します。
+  - `dsql_migrator.ui.schema_conversion`: `effective_table_notes` は、保存されたスクリプトの主キー戦略に合わせて画面が注記を差し替えた後のテーブルの注記を返し、`build_schema_conversion_screen` は省略可能なキーワード専用引数 `data_migration_state` を取ります。
+  - `dsql_migrator.core.assessor.PG_EXTENSION_UNSUPPORTED_RULE_ID` と `PG_DATABASE_COLLATION_RULE_ID`、そして変換レポートが共有する Evaluation の HTML レポートのスタイルシート `dsql_migrator.core.assessment_report.REPORT_BASE_CSS` (Evaluation のレポートは変わりません)。
+
+### 変更
+
+- **内部の変更で、動作は変わりません:** セカンダリインデックスの DDL とテーブルごとのインデックスの上限は 1 つのインデックス計画 (`secondary_index_plan`) から、2 つの照合順序の注記は `collation_changes_behaviour` から、Schema Conversion 画面の注記の差し替え、キャプションの判定、主キー戦略のタイルは上記の共有ヘルパーから得るようになりました。生成される DDL、注記、Evaluation のレポートは変わらず、テストのコーパスで v0.1.590 の出力と照合して固定しています。
+
+### 修正
+
+- **編集した DDL に書かれたとおりに読み取る列の DEFAULT が、その後ろの句まで取り込まなくなりました。** Data Migration の列の除外に関する注記がこのテキストを引用します (*DEFAULT … is dropped for the migration and restored at Cut over* と、omit-only のエントリの *Aurora DSQL fills its DEFAULT …*)。`id INT DEFAULT 0 PRIMARY KEY` はデフォルト `0 PRIMARY KEY` と読み取られ、`ARRAY[1, 2]` の中のカンマはデフォルトを `ARRAY[1` で切り、インラインの外部キーの `ON DELETE SET DEFAULT ON UPDATE CASCADE` の `SET DEFAULT` は列の DEFAULT (`ON UPDATE CASCADE`) と読み取られていました。表示だけの問題です: Apply、除外のオーバーレイ、Cut over はこのテキストを使っていません。ツールが生成する DDL にはこうした形がないため、影響を受けたのは DDL を編集したテーブルだけです。
+- **Evaluation のレポートのダウンロード (`dsql_migrator.ui.evaluation`) の形式チェックが、3 つの形式すべてを示すようになりました: `(use 'json', 'text', or 'html')`。** 以前は、HTML のエクスポートが加わってからも長く `(use 'json' or 'text')` と示していました。この文言は評価レポートのレンダラーのもので、レンダラーがこのチェックより先に未知の形式を拒否するため、画面にも `assessment_download` にも以前の文言が表示されたことはありません。
+
+### ドキュメント
+
+- **マニュアルの第 2 章が変換レポートを説明するようになりました:** 新しい小節 [変換レポートをダウンロードする](docs/manual/ja/02-evaluation-and-schema-conversion.md#変換レポートをダウンロードする) が、レポートが記録するもの、ヘッダーの適用状態の意味、JSON の最上位のキー、ファイル名を説明し、*確認・編集・適用* がボタンを挙げ、§2.1 のエクスポートの項目がこの小節を指します。英語・韓国語・日本語のいずれも同様です。
+
+### アップグレードの注意
+
+- **アプリスタック (ECS Fargate): イメージのみの更新で十分です。`ContainerImageUri` を 0.1.591 のイメージに設定してください。** `deploy/cloudformation.yaml` は既定のイメージ以外は変わらず、IAM の変更もありません。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
+- **単一 EC2 ホスト: 何もする必要はありません。** `deploy/cloudformation-ec2.yaml` は変わりません。ホストは最初の起動時に取得したコードを使い続けるため、変換レポートがあるのはこのリリースで起動したホストだけです。
+- **CDC インフラストラクチャ: 再デプロイは不要です。** sink プラグインは引き続き v57 で、CDC スタックのテンプレートは変わりません。
+- **移行すべきものはなく、v0.1.590 に戻しても安全です。** このバージョンは v0.1.590 と同じ Full Load の記録、保存済みのセッション、バケットを読み書きし、同じ設定を受け付けます。新しく加えたものは保存しません。v0.1.590 の Schema Conversion には *Export report* のボタンがありません。
+
 ## v0.1.590
 
 名前の変更と、S3 バケットの拒否メッセージを改めたリリースです。ディストリビューション名とコマンド名は `dsql-migration-toolkit` になり、アプリのタイトルは *Aurora DSQL Migration Toolkit* になりました。`mysql-dsql-migrator` コマンドは引き続き動作し、AWS リソースの名前は一切変わらないため、既存のスタック、保存済みのセッション、CDC パイプラインでは何もする必要はありません。管理バケットまたは状態用 S3 バケットの拒否は、それぞれのケースに合った対処を示すようになりました。ECS Fargate のアプリスタックはイメージのみの更新で適用でき、CDC インフラは再デプロイ不要です。

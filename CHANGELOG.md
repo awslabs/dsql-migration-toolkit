@@ -5,6 +5,49 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.591
+
+A Schema Conversion feature release. After **Generate DDL for selected**, **Export report: HTML / JSON** downloads a conversion report: what the conversion does with each generated table and view, read from the DDL the tool applies. Also fixed: the display-only read of a column DEFAULT in DDL you edited, and the wording of one download error. An image-only update of the ECS Fargate app stack applies it; CDC infrastructure has nothing to redeploy.
+
+### Added
+
+- **Schema Conversion now downloads a conversion report of the generated tables and views, with *Export report: HTML / JSON* in the *Generated DDL* row next to *Expand all*, after *Generate DDL for selected*.** The report is read from the DDL Apply runs and Full Load loads into, so it follows your edited DDL and the primary-key strategy you chose. For each table it gives:
+  - its source and target names, and why it is not created when it is not;
+  - its primary key, how the key's values are generated, and whether you chose that strategy;
+  - each column's type, nullability and default on the source and on Aurora DSQL, why a default was dropped, a generated column that becomes an ordinary one, MySQL's `ON UPDATE CURRENT_TIMESTAMP` (not carried), a collation that changes how text compares, and the column exclusions chosen in Data Migration as they stand at the export;
+  - each index and why one is not created; each foreign key, its actions, and whether it is added after the load, stripped or not created; its CHECK and other constraints;
+  - its notes, split into the screen's **Conversion warnings** and **Recommendations** and graded as the screen grades them, and its DDL.
+
+  Then come the views and the objects not migrated, over the whole source: triggers, routines and events, and on PostgreSQL also extensions, standalone sequences, row-level security and the database collation. The header says how far Apply has gone: not applied yet; applied in this session, with each object's result (created, skipped or failed) and whether its DDL changed since; applied before the app restarted (per-object results are not kept); or Schema Conversion skipped. The HTML is one standalone file, with at-a-glance counts, a *Needs attention* list, a search and filter bar and one collapsed section per table. The JSON (`format` `dsql-migration-toolkit/schema-conversion-report`, `format_version` 1) holds the same facts for tools: a key that is absent means null, false or empty, and `exists_on_target` is absent only when the tool does not know. The file is `schema_conversion_report_<database or host>_<YYYYMMDD-HHMMSS>.html` (or `.json`). The report is built in the background behind a progress notification; it makes no database call, changes nothing on the source or target, and holds no AI output, credentials or row data. The buttons are unavailable while an apply runs, so the report includes its results. The file reaches the browser over the page's existing connection, so there is no new route, port or setting. For MySQL and PostgreSQL sources.
+- **New public helpers, for a program that imports `dsql_migrator`** (existing signatures keep working):
+  - New modules: `dsql_migrator.core.conversion_report`, with the report's records, `table_record`, `view_record`, `foreign_key_statement_facts`, and `render_report_json` / `render_report_html`, which take the records as iterables and render them one at a time; and `dsql_migrator.ui.schema_conversion_report` (it does not import NiceGUI), with `ConversionReportInputs` and `conversion_report_download(inputs, fmt)`, which returns a `ReportDownload` (`fmt` is `html` or `json`).
+  - In `dsql_migrator.core.converter`: `parse_target_column_texts(create_ddl)` reads each column of a CREATE TABLE as written, with its type, NOT NULL, inline key, default, identity clause, generated expression, collation and CHECKs, and the table's CHECKs (`TargetTableText`, `TargetColumnText`, `TargetCheckText`; `None` when the DDL cannot be read). `secondary_index_plan(table, *, is_postgres=False, reserved_secondary=0, index_names=None)` gives each source index an `IndexPlan`, with its `CREATE INDEX ASYNC` statement or the `IndexSkip` reason it has none (`EXPRESSION_INDEX`, `FULLTEXT_OR_SPATIAL`, `MORE_THAN_8_COLUMNS`, `UNINDEXABLE_COLUMN`, `UNCARRIABLE_UNIQUE_PREDICATE`, `OVER_INDEX_LIMIT`). `loss_severity(notes)` grades a table by its loss notes only, as the screen's caption does. `collation_changes_behaviour(column, *, is_postgres)` is the rule both collation notes use. `split_conversion_notes` moved here from `dsql_migrator.ui.schema_conversion`, which still re-exports it.
+  - In `dsql_migrator.core.ddl_text`: `primary_key_strategy_from_ddl(table, target_ddl)`, the primary-key strategy a DDL encodes (`None` when none applies; never `CONVERT_TO_UUID`), and `PRIMARY_KEY_STRATEGY_LABELS`, the picker's tile titles. Both are also importable from `dsql_migrator.ui.schema_conversion_apply`.
+  - In `dsql_migrator.ui.schema_conversion_apply`: `ObjectApplyResult.ddl_digest`, the digest of the DDL an object was applied with (default `""`, and not part of the result's equality or hash), and `apply_unit_digest(ddls)`, which computes it.
+  - In `dsql_migrator.ui.evaluation`: `report_filename_stem` takes an optional keyword-only `prefix` (default `compatibility_assessment`, so Evaluation's file names do not change), and `report_identity_lines(result, *, exported_at)` gives the Source, Target, Assessed, Exported and Tool version lines both exported reports open with.
+  - In `dsql_migrator.ui.schema_conversion`: `effective_table_notes`, a table's notes after the screen's swap for a stored script's primary-key strategy; and `build_schema_conversion_screen` takes an optional keyword-only `data_migration_state`.
+  - `dsql_migrator.core.assessor.PG_EXTENSION_UNSUPPORTED_RULE_ID` and `PG_DATABASE_COLLATION_RULE_ID`, and `dsql_migrator.core.assessment_report.REPORT_BASE_CSS`, the stylesheet of Evaluation's HTML report (which is unchanged), which the conversion report shares.
+
+### Changed
+
+- **Internal, with no behaviour change:** the secondary-index DDL and the per-table index budget now come from one index plan (`secondary_index_plan`); both collation notes from `collation_changes_behaviour`; and the Schema Conversion screen's note swap, its caption's grading and its primary-key strategy tiles from the shared helpers above. The generated DDL, the notes and Evaluation's report are unchanged, pinned against v0.1.590's output over the test corpora.
+
+### Fixed
+
+- **A column's DEFAULT, read as the DDL you edited writes it, no longer takes in the clause after it.** Data Migration's notes on excluding a column quote that text (*DEFAULT … is dropped for the migration and restored at Cut over*, and an omit-only entry's *Aurora DSQL fills its DEFAULT …*). `id INT DEFAULT 0 PRIMARY KEY` read as the default `0 PRIMARY KEY`, a comma inside `ARRAY[1, 2]` cut the default to `ARRAY[1`, and the `SET DEFAULT` of an inline foreign key's `ON DELETE SET DEFAULT ON UPDATE CASCADE` was read as the column's DEFAULT (`ON UPDATE CASCADE`). Display only: Apply, the exclusion overlay and Cut over never used this text. The DDL the tool generates has none of these forms, so only a table whose DDL you edited was affected.
+- **The format check of Evaluation's report download (`dsql_migrator.ui.evaluation`) now names all three formats, `(use 'json', 'text', or 'html')`,** where it said `(use 'json' or 'text')` long after the HTML export was added. The words are the assessment renderer's, which refuses an unknown format before this check runs, so neither the screen nor `assessment_download` showed the old text.
+
+### Documentation
+
+- **Manual chapter 2 describes the conversion report:** a new subsection, [Download the conversion report](docs/manual/en/02-evaluation-and-schema-conversion.md#download-the-conversion-report), says what the report records, what its header's apply states mean, the JSON's top-level keys and what the file is called; *Review, edit and apply* lists the buttons, and §2.1's export bullet points to it. All in English, Korean and Japanese.
+
+### Upgrade notes
+
+- **App stack (ECS Fargate): an image-only update is enough: set `ContainerImageUri` to the 0.1.591 image.** `deploy/cloudformation.yaml` is unchanged apart from its default image, and there is no IAM change. Finish or stop running jobs first: the task replacement ends them.
+- **Single EC2 host: nothing to do.** `deploy/cloudformation-ec2.yaml` is unchanged. The host keeps the code it fetched at first boot, so it has the conversion report only when launched from this release.
+- **CDC infrastructure: nothing to redeploy.** The sink plugin is still v57, and the CDC stack template is unchanged.
+- **Nothing to migrate, and going back to v0.1.590 is safe.** This version reads and writes the same Full Load records, saved sessions and buckets as v0.1.590 and accepts the same settings; nothing it adds is saved. v0.1.590 has no *Export report* buttons on Schema Conversion.
+
 ## v0.1.590
 
 A naming release with clearer S3 bucket refusals. The distribution and its command are now `dsql-migration-toolkit`, and the app's title is *Aurora DSQL Migration Toolkit*; the command `mysql-dsql-migrator` keeps working, and no AWS resource name changes, so existing stacks, saved sessions and CDC pipelines have nothing to do. Each refusal of the managed or a state S3 bucket now gives the remedy for its own case. An image-only update of the ECS Fargate app stack applies it; CDC infrastructure has nothing to redeploy.

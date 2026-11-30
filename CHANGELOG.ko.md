@@ -5,6 +5,49 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 이 프로젝트의 주요 변경 사항을 기록합니다. [유의적 버전(semver)](https://semver.org/)을
 따르며, 버그 수정은 패치 릴리스로 올립니다.
 
+## v0.1.591
+
+Schema Conversion 기능 릴리스입니다. **Generate DDL for selected** 후에 **Export report: HTML / JSON**으로 변환 리포트를 내려받을 수 있습니다. 변환이 생성된 각 테이블과 뷰를 어떻게 처리하는지를, 도구가 적용하는 DDL에서 읽어 기록합니다. 그 밖에 편집한 DDL에서 컬럼 DEFAULT를 읽는 화면 표시용 판독과, 다운로드 오류 메시지 하나의 문구를 고쳤습니다. ECS Fargate 앱 스택은 이미지만 업데이트하면 되고, CDC 인프라는 다시 배포할 것이 없습니다.
+
+### 추가
+
+- **Schema Conversion에서 생성된 테이블과 뷰의 변환 리포트를 내려받을 수 있습니다. *Generate DDL for selected* 후 *Generated DDL* 행의 *Expand all* 옆에 있는 *Export report: HTML / JSON*입니다.** 리포트는 Apply가 실행하고 Full Load가 데이터를 넣는 DDL에서 읽으므로, 여러분이 편집한 DDL과 여러분이 고른 기본 키 전략을 따릅니다. 테이블마다 다음을 보여 줍니다.
+  - 소스 이름과 타깃 이름, 그리고 생성되지 않는다면 그 이유
+  - 기본 키, 키 값이 생성되는 방식, 그리고 그 전략을 여러분이 골랐는지 여부
+  - 각 컬럼의 소스와 Aurora DSQL에서의 타입, NULL 허용 여부, 기본값, 기본값이 버려진 이유, 일반 컬럼이 되는 생성 컬럼, MySQL의 `ON UPDATE CURRENT_TIMESTAMP`(옮겨지지 않음), 텍스트를 비교하는 방식을 바꾸는 collation, 그리고 Data Migration에서 고른 컬럼 제외(내보내는 시점의 상태)
+  - 각 인덱스와 생성되지 않는 인덱스의 이유, 각 외래 키와 그 동작, 그리고 로드 후 추가되는지 빠지는지 생성되지 않는지 여부, CHECK 제약 조건과 그 밖의 제약 조건
+  - 화면의 **Conversion warnings**와 **Recommendations**로 나누고 화면과 같은 방식으로 평가한 노트, 그리고 DDL
+
+  그다음에 뷰와, 소스 전체에서 마이그레이션되지 않는 객체가 나옵니다: 트리거, 루틴, 이벤트, 그리고 PostgreSQL에서는 확장, 어떤 컬럼도 소유하지 않는 시퀀스, 행 수준 보안, 데이터베이스 collation도 있습니다. 헤더는 Apply가 어디까지 진행됐는지 알려 줍니다: 아직 적용 전, 이 세션에서 적용됨(객체마다 결과(생성됨, 건너뜀, 실패)와 그 뒤 DDL이 바뀌었는지 여부), 앱이 재시작되기 전에 적용됨(객체별 결과는 남지 않음), 또는 Schema Conversion을 건너뜀입니다. HTML은 따로 열 수 있는 파일 하나로, 한눈에 보는 개수, *Needs attention* 목록, 검색·필터 막대, 테이블마다 접힌 섹션이 있습니다. JSON(`format` `dsql-migration-toolkit/schema-conversion-report`, `format_version` 1)은 같은 사실을 도구용으로 담습니다: 없는 키는 null, false 또는 빈 값을 뜻하며, `exists_on_target`은 도구가 모를 때만 빠집니다. 파일 이름은 `schema_conversion_report_<database 또는 host>_<YYYYMMDD-HHMMSS>.html`(또는 `.json`)입니다. 리포트는 진행 알림을 띄운 채 백그라운드에서 만들어지며, 데이터베이스를 호출하지 않고, 소스나 타깃에서 아무것도 바꾸지 않으며, AI 출력, 자격증명, 행 데이터를 담지 않습니다. 적용이 실행되는 동안에는 버튼을 쓸 수 없으므로, 리포트에는 적용 결과가 들어갑니다. 파일은 페이지의 기존 연결로 브라우저에 전달되므로, 새 경로(route), 포트, 설정은 없습니다. MySQL과 PostgreSQL 소스 모두 해당합니다.
+- **`dsql_migrator`를 import하는 프로그램을 위한 새 공개 헬퍼**(기존 시그니처는 그대로 동작합니다):
+  - 새 모듈: `dsql_migrator.core.conversion_report`에는 리포트의 레코드와 `table_record`, `view_record`, `foreign_key_statement_facts`, 그리고 레코드를 iterable로 받아 하나씩 렌더링하는 `render_report_json` / `render_report_html`이 있습니다. `dsql_migrator.ui.schema_conversion_report`(NiceGUI를 import하지 않음)에는 `ConversionReportInputs`와, `ReportDownload`를 돌려주는 `conversion_report_download(inputs, fmt)`(`fmt`는 `html` 또는 `json`)가 있습니다.
+  - `dsql_migrator.core.converter`: `parse_target_column_texts(create_ddl)`는 CREATE TABLE의 각 컬럼을 쓰인 그대로 읽습니다. 타입, NOT NULL, 인라인 키, 기본값, identity 절, 생성 식, collation, CHECK와 테이블의 CHECK를 담으며(`TargetTableText`, `TargetColumnText`, `TargetCheckText`), DDL을 읽을 수 없으면 `None`입니다. `secondary_index_plan(table, *, is_postgres=False, reserved_secondary=0, index_names=None)`은 소스 인덱스마다 `IndexPlan`을 주며, 여기에는 `CREATE INDEX ASYNC` 문이나 문이 없는 이유인 `IndexSkip`(`EXPRESSION_INDEX`, `FULLTEXT_OR_SPATIAL`, `MORE_THAN_8_COLUMNS`, `UNINDEXABLE_COLUMN`, `UNCARRIABLE_UNIQUE_PREDICATE`, `OVER_INDEX_LIMIT`)이 들어 있습니다. `loss_severity(notes)`는 화면의 캡션처럼 손실 노트만으로 테이블을 평가합니다. `collation_changes_behaviour(column, *, is_postgres)`는 두 collation 노트가 함께 쓰는 규칙입니다. `split_conversion_notes`는 `dsql_migrator.ui.schema_conversion`에서 이곳으로 옮겨졌고, 원래 모듈도 계속 다시 내보냅니다(re-export).
+  - `dsql_migrator.core.ddl_text`: `primary_key_strategy_from_ddl(table, target_ddl)`은 DDL이 담은 기본 키 전략을 돌려주며(해당하는 전략이 없으면 `None`, `CONVERT_TO_UUID`는 돌려주지 않음), `PRIMARY_KEY_STRATEGY_LABELS`는 선택기 타일의 제목입니다. 둘 다 `dsql_migrator.ui.schema_conversion_apply`에서도 import할 수 있습니다.
+  - `dsql_migrator.ui.schema_conversion_apply`: `ObjectApplyResult.ddl_digest`는 객체를 적용할 때 쓴 DDL의 다이제스트이며(기본값 `""`, 결과의 동등 비교와 해시에는 들어가지 않음), `apply_unit_digest(ddls)`가 이를 계산합니다.
+  - `dsql_migrator.ui.evaluation`: `report_filename_stem`이 선택적 키워드 전용(keyword-only) 인자 `prefix`를 받으며(기본값이 `compatibility_assessment`이므로 Evaluation의 파일 이름은 바뀌지 않음), `report_identity_lines(result, *, exported_at)`는 내보내는 두 리포트가 모두 맨 앞에 두는 Source, Target, Assessed, Exported, Tool version 줄을 돌려줍니다.
+  - `dsql_migrator.ui.schema_conversion`: `effective_table_notes`는 저장된 스크립트의 기본 키 전략에 맞춰 화면이 노트를 바꾼 뒤의 테이블 노트를 돌려주며, `build_schema_conversion_screen`은 선택적 키워드 전용 인자 `data_migration_state`를 받습니다.
+  - `dsql_migrator.core.assessor.PG_EXTENSION_UNSUPPORTED_RULE_ID`와 `PG_DATABASE_COLLATION_RULE_ID`, 그리고 변환 리포트가 함께 쓰는 Evaluation HTML 리포트의 스타일시트 `dsql_migrator.core.assessment_report.REPORT_BASE_CSS`(Evaluation 리포트는 그대로임).
+
+### 변경
+
+- **내부 변경으로 동작은 바뀌지 않습니다:** 보조 인덱스 DDL과 테이블별 인덱스 한도는 이제 하나의 인덱스 계획(`secondary_index_plan`)에서, 두 collation 노트는 `collation_changes_behaviour`에서, Schema Conversion 화면의 노트 교체, 캡션의 평가, 기본 키 전략 타일은 위의 공용 헬퍼에서 나옵니다. 생성되는 DDL, 노트, Evaluation 리포트는 그대로이며, 테스트 코퍼스에서 v0.1.590의 출력과 대조해 고정했습니다.
+
+### 수정
+
+- **편집한 DDL에 쓰인 그대로 읽는 컬럼의 DEFAULT가 더 이상 그 뒤의 절까지 끌어오지 않습니다.** Data Migration에서 컬럼 제외에 대한 노트가 이 텍스트를 인용합니다(*DEFAULT … is dropped for the migration and restored at Cut over*, 그리고 omit-only 항목의 *Aurora DSQL fills its DEFAULT …*). `id INT DEFAULT 0 PRIMARY KEY`는 기본값 `0 PRIMARY KEY`로 읽혔고, `ARRAY[1, 2]` 안의 쉼표는 기본값을 `ARRAY[1`로 잘랐으며, 인라인 외래 키의 `ON DELETE SET DEFAULT ON UPDATE CASCADE`에 있는 `SET DEFAULT`는 컬럼의 DEFAULT(`ON UPDATE CASCADE`)로 읽혔습니다. 화면 표시에만 해당합니다: Apply, 제외 오버레이, Cut over는 이 텍스트를 쓴 적이 없습니다. 도구가 생성하는 DDL에는 이런 형태가 없으므로, DDL을 편집한 테이블만 영향을 받았습니다.
+- **Evaluation 리포트 다운로드(`dsql_migrator.ui.evaluation`)의 형식 검사가 이제 세 형식을 모두 밝힙니다: `(use 'json', 'text', or 'html')`.** 예전에는 HTML 내보내기가 추가된 지 한참 뒤에도 `(use 'json' or 'text')`라고 했습니다. 이 문구는 평가 리포트 렌더러의 것이며, 렌더러가 이 검사보다 먼저 알 수 없는 형식을 거부하므로, 화면에도 `assessment_download`에도 예전 문구가 나온 적은 없습니다.
+
+### 문서
+
+- **매뉴얼 2장이 변환 리포트를 설명합니다:** 새 하위 절 [변환 리포트 다운로드](docs/manual/ko/02-evaluation-and-schema-conversion.md#변환-리포트-다운로드)가 리포트가 기록하는 것, 헤더의 적용 상태가 뜻하는 것, JSON의 최상위 키, 파일 이름을 설명하고, *검토, 편집, 적용*이 버튼을 나열하며, §2.1의 내보내기 항목이 이 절을 가리킵니다. 영어, 한국어, 일본어 모두 같습니다.
+
+### 업그레이드 참고
+
+- **앱 스택(ECS Fargate): 이미지만 업데이트하면 됩니다. `ContainerImageUri`를 0.1.591 이미지로 설정하세요.** `deploy/cloudformation.yaml`은 기본 이미지 말고는 그대로이고 IAM 변경은 없습니다. 실행 중인 작업은 먼저 끝내거나 멈추세요. task 교체가 작업을 끝냅니다.
+- **단일 EC2 호스트: 할 일이 없습니다.** `deploy/cloudformation-ec2.yaml`은 그대로입니다. 호스트는 처음 부팅할 때 받은 코드를 계속 쓰므로, 이 릴리스로 시작한 호스트에만 변환 리포트가 있습니다.
+- **CDC 인프라: 다시 배포할 것이 없습니다.** 싱크 플러그인은 여전히 v57이고, CDC 스택 템플릿은 그대로입니다.
+- **따로 옮길 것이 없고, v0.1.590으로 되돌리는 것도 안전합니다.** 이 버전은 v0.1.590과 같은 Full Load 기록, 저장된 세션, 버킷을 읽고 쓰며 같은 설정을 받아들이고, 새로 추가한 것은 저장하지 않습니다. v0.1.590의 Schema Conversion에는 *Export report* 버튼이 없습니다.
+
 ## v0.1.590
 
 이름을 바꾸고 S3 버킷 거부 메시지를 다듬은 릴리스입니다. 배포 이름(distribution)과 명령 이름이 이제 `dsql-migration-toolkit`이고, 앱의 제목은 *Aurora DSQL Migration Toolkit*입니다. `mysql-dsql-migrator` 명령도 계속 동작하며 AWS 리소스 이름은 하나도 바뀌지 않으므로, 기존 스택, 저장된 세션, CDC 파이프라인은 할 일이 없습니다. 관리형 버킷이나 상태 S3 버킷의 거부는 이제 각자의 경우에 맞는 해결 방법을 알려 줍니다. ECS Fargate 앱 스택은 이미지만 업데이트하면 되고, CDC 인프라는 다시 배포할 것이 없습니다.

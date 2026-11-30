@@ -354,7 +354,7 @@ wheels = [
 
 [[package]]
 name = "dsql-migration-toolkit"
-version = "0.1.590"
+version = "0.1.591"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
