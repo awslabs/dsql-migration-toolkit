@@ -26,9 +26,9 @@ from __future__ import annotations
 import re
 from typing import Callable
 
-# Imported at module level (as in app.py) so the tool bodies reference it as a bare
-# name. ``data_migration`` is a leaf relative to app.py, so there is no import cycle.
-from dsql_migrator.ui.data_migration import cdc_streaming_started
+# Imported at module level (as in app.py) so the tool bodies reference them as bare
+# names. ``data_migration`` is a leaf relative to app.py, so there is no import cycle.
+from dsql_migrator.ui.data_migration import cdc_streaming_started, session_source_type
 
 # The AI DBA's read-only tool schemas. Each name maps to a branch in the executor
 # returned by build_ai_tool_executor. Anthropic tool-schema shape.
@@ -383,7 +383,7 @@ def build_ai_tool_executor(
                     SchemaConverter,
                     SchemaConvertOptions,
                 )
-                from dsql_migrator.core.models import Classification, SourceType
+                from dsql_migrator.core.models import Classification
                 from dsql_migrator.ui.schema_conversion import (
                     TABLE_PREFIX,
                     VIEW_PREFIX,
@@ -401,9 +401,11 @@ def build_ai_tool_executor(
                          "message": "Run Evaluation (Step 1) first to read the source schema."}
                     )
                 # Convert with the migration's SOURCE engine so a PostgreSQL source
-                # previews with PG (not MySQL) semantics.
-                _sc = getattr(SESSION_STORE.get_or_create(session_id), "source_config", None)
-                _stype = _sc.source_type if _sc is not None else SourceType.MYSQL
+                # previews with PG (not MySQL) semantics. Through session_source_type, the
+                # screen's own rule: a session restored from a snapshot without the source
+                # address has no source_config but still knows it is PostgreSQL, and a
+                # source_config read with a MySQL fallback converted it as MySQL.
+                _stype = session_source_type(SESSION_STORE.get_or_create(session_id))
                 # The DDL Schema Conversion shows and applies: its foreign-key choice, and the
                 # operator's edit (a primary-key strategy is stored as one) when there is
                 # one. Converted once per inventory, not on every lookup.

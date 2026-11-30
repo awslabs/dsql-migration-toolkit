@@ -7,7 +7,7 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 ## v0.1.591
 
-Schema Conversion の機能リリースです。**Generate DDL for selected** の後、**Export report: HTML / JSON** で変換レポートをダウンロードできます。生成した各テーブルとビューを変換がどう扱うかを、ツールが適用する DDL から読み取って記録します。ほかに、編集した DDL から列の DEFAULT を読み取る表示用の処理と、ダウンロードのエラーメッセージ 1 つの文言を修正しました。ECS Fargate のアプリスタックはイメージのみの更新で適用でき、CDC インフラは再デプロイ不要です。
+Schema Conversion の機能リリースです。**Generate DDL for selected** の後、**Export report: HTML / JSON** で変換レポートをダウンロードできます。生成した各テーブルとビューを変換がどう扱うかを、ツールが適用する DDL から読み取って記録します。ほかに、編集した DDL から列の DEFAULT を読み取る表示用の処理、ダウンロードのエラーメッセージ 1 つの文言、復元した PostgreSQL のセッションで AI DBA が読む変換後の DDL を修正しました。ECS Fargate のアプリスタックはイメージのみの更新で適用でき、CDC インフラは再デプロイ不要です。
 
 ### 追加
 
@@ -36,6 +36,7 @@ Schema Conversion の機能リリースです。**Generate DDL for selected** �
 
 - **編集した DDL に書かれたとおりに読み取る列の DEFAULT が、その後ろの句まで取り込まなくなりました。** Data Migration の列の除外に関する注記がこのテキストを引用します (*DEFAULT … is dropped for the migration and restored at Cut over* と、omit-only のエントリの *Aurora DSQL fills its DEFAULT …*)。`id INT DEFAULT 0 PRIMARY KEY` はデフォルト `0 PRIMARY KEY` と読み取られ、`ARRAY[1, 2]` の中のカンマはデフォルトを `ARRAY[1` で切り、インラインの外部キーの `ON DELETE SET DEFAULT ON UPDATE CASCADE` の `SET DEFAULT` は列の DEFAULT (`ON UPDATE CASCADE`) と読み取られていました。表示だけの問題です: Apply、除外のオーバーレイ、Cut over はこのテキストを使っていません。ツールが生成する DDL にはこうした形がないため、影響を受けたのは DDL を編集したテーブルだけです。
 - **Evaluation のレポートのダウンロード (`dsql_migrator.ui.evaluation`) の形式チェックが、3 つの形式すべてを示すようになりました: `(use 'json', 'text', or 'html')`。** 以前は、HTML のエクスポートが加わってからも長く `(use 'json' or 'text')` と示していました。この文言は評価レポートのレンダラーのもので、レンダラーがこのチェックより先に未知の形式を拒否するため、画面にも `assessment_download` にも以前の文言が表示されたことはありません。
+- **AI DBA がテーブルやビューの変換後の DDL を参照するとき、復元した PostgreSQL のセッションには、Schema Conversion と同じように PostgreSQL の規則を使うようになりました。** PostgreSQL のソースを記録しているもののそのアドレスを記録していないスナップショット (v0.1.413 以前が保存したもの) から復元したセッションでは、ソースにもう一度接続するまで、この参照がソースを MySQL とみなしていたため、AI DBA は Apply が実行しない DDL をもとに回答していました: `text[]` の列は Apply が `JSONB` にするのに `TEXT[]` のまま、`int4range` の列は Apply が `TEXT` にするのに `INT4RANGE` のままで、ソースの DDL は MySQL のバッククォートの形でした。影響は AI DBA の回答だけです: 画面、Apply、Full Load はすでにセッションのエンジンを読んでいました。
 
 ### ドキュメント
 

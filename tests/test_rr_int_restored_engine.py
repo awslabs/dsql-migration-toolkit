@@ -329,6 +329,61 @@ def test_the_app_wide_ai_dba_chat_grounds_a_restored_session_as_postgresql() -> 
     assert "THIS PostgreSQL -> Aurora DSQL migration" in system
 
 
+def test_the_ai_dbas_converted_ddl_tool_converts_a_restored_session_as_postgresql() -> None:
+    # The AI DBA's get_converted_ddl tool read the engine off source_config with a MySQL
+    # fallback, so for a restored PostgreSQL session it handed the model MySQL-rule DDL:
+    # a text[] column kept as TEXT[] (Apply writes JSONB), an int4range as INT4RANGE (Apply
+    # writes TEXT), and the source in MySQL's backtick form. It now reads the engine
+    # through session_source_type, the rule the Schema Conversion screen applies.
+    import json
+    from types import SimpleNamespace
+
+    from dsql_migrator.core.models import ColumnDef, SourceInventory, TableDef
+    from dsql_migrator.ui.ai_tools import build_ai_tool_executor
+    from dsql_migrator.ui.schema_conversion import SchemaConversionStore
+    from dsql_migrator.ui.session import SessionStore
+
+    sessions = SessionStore()
+    session = sessions.get_or_create("s1")
+    session.set_restored_source_type(SourceType.POSTGRES)
+    assert session.source_config is None
+    events = TableDef(
+        name="app.events",
+        columns=[ColumnDef(name="id", mysql_type="bigint", nullable=False),
+                 ColumnDef(name="tags", mysql_type="text[]"),
+                 ColumnDef(name="span", mysql_type="int4range")],
+        primary_key=["id"],
+    )
+    evaluation = SimpleNamespace(result=SimpleNamespace(
+        inventory=SourceInventory(tables=[events]), assessment=None,
+    ))
+    unused = SimpleNamespace(get_or_create=lambda _sid: None, get=lambda _sid: None)
+    execute = build_ai_tool_executor(
+        session_id="s1",
+        session_store=sessions,
+        evaluation_store=SimpleNamespace(get_or_create=lambda _sid: evaluation,
+                                         get=lambda _sid: evaluation),
+        schema_conversion_store=SchemaConversionStore(),
+        validation_store=unused,
+        data_migration_store=unused,
+        job_manager=None,
+        full_load_rate_eta=lambda *_a, **_k: (None, None),
+    )
+
+    out = json.loads(execute("get_converted_ddl", {"object_name": "app.events"}))
+    assert out["status"] == "ok", out
+    assert '"tags" JSONB' in out["target_ddl"] and '"span" TEXT,' in out["target_ddl"]
+    assert 'CREATE TABLE "app"."events"' in out["source_ddl"] and "`" not in out["source_ddl"]
+
+    # A live source_config still decides over a stale hint (the converted-DDL memo is
+    # keyed by engine, so the same inventory is converted again).
+    session.set_source(SourceConnectionConfig(source_type=SourceType.MYSQL, host="h",
+                                              database="d", username="u"), None)
+    session.set_restored_source_type(SourceType.POSTGRES)
+    out = json.loads(execute("get_converted_ddl", {"object_name": "app.events"}))
+    assert '"tags" TEXT[]' in out["target_ddl"] and "`app`.`events`" in out["source_ddl"]
+
+
 # -- The CDC step ---------------------------------------------------------------------------------
 
 

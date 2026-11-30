@@ -7,7 +7,7 @@ All notable changes to this project are recorded here. This project follows
 
 ## v0.1.591
 
-A Schema Conversion feature release. After **Generate DDL for selected**, **Export report: HTML / JSON** downloads a conversion report: what the conversion does with each generated table and view, read from the DDL the tool applies. Also fixed: the display-only read of a column DEFAULT in DDL you edited, and the wording of one download error. An image-only update of the ECS Fargate app stack applies it; CDC infrastructure has nothing to redeploy.
+A Schema Conversion feature release. After **Generate DDL for selected**, **Export report: HTML / JSON** downloads a conversion report: what the conversion does with each generated table and view, read from the DDL the tool applies. Also fixed: the display-only read of a column DEFAULT in DDL you edited, the wording of one download error, and the converted DDL the AI DBA reads for a restored PostgreSQL session. An image-only update of the ECS Fargate app stack applies it; CDC infrastructure has nothing to redeploy.
 
 ### Added
 
@@ -36,6 +36,7 @@ A Schema Conversion feature release. After **Generate DDL for selected**, **Expo
 
 - **A column's DEFAULT, read as the DDL you edited writes it, no longer takes in the clause after it.** Data Migration's notes on excluding a column quote that text (*DEFAULT … is dropped for the migration and restored at Cut over*, and an omit-only entry's *Aurora DSQL fills its DEFAULT …*). `id INT DEFAULT 0 PRIMARY KEY` read as the default `0 PRIMARY KEY`, a comma inside `ARRAY[1, 2]` cut the default to `ARRAY[1`, and the `SET DEFAULT` of an inline foreign key's `ON DELETE SET DEFAULT ON UPDATE CASCADE` was read as the column's DEFAULT (`ON UPDATE CASCADE`). Display only: Apply, the exclusion overlay and Cut over never used this text. The DDL the tool generates has none of these forms, so only a table whose DDL you edited was affected.
 - **The format check of Evaluation's report download (`dsql_migrator.ui.evaluation`) now names all three formats, `(use 'json', 'text', or 'html')`,** where it said `(use 'json' or 'text')` long after the HTML export was added. The words are the assessment renderer's, which refuses an unknown format before this check runs, so neither the screen nor `assessment_download` showed the old text.
+- **The AI DBA's lookup of a table's or view's converted DDL now uses the PostgreSQL rules for a restored PostgreSQL session, as Schema Conversion does.** For a session restored from a snapshot that records a PostgreSQL source but not its address (one saved by v0.1.413 or earlier), the lookup took the source for MySQL until you connected the source again, so the AI DBA reasoned over DDL that Apply does not run: a `text[]` column stayed `TEXT[]` where Apply writes `JSONB`, an `int4range` column stayed `INT4RANGE` where Apply writes `TEXT`, and the source DDL came in MySQL's backtick form. Only the AI DBA's answers were affected: the screen, Apply and Full Load already read the session's engine.
 
 ### Documentation
 

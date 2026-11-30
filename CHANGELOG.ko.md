@@ -7,7 +7,7 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 
 ## v0.1.591
 
-Schema Conversion 기능 릴리스입니다. **Generate DDL for selected** 후에 **Export report: HTML / JSON**으로 변환 리포트를 내려받을 수 있습니다. 변환이 생성된 각 테이블과 뷰를 어떻게 처리하는지를, 도구가 적용하는 DDL에서 읽어 기록합니다. 그 밖에 편집한 DDL에서 컬럼 DEFAULT를 읽는 화면 표시용 판독과, 다운로드 오류 메시지 하나의 문구를 고쳤습니다. ECS Fargate 앱 스택은 이미지만 업데이트하면 되고, CDC 인프라는 다시 배포할 것이 없습니다.
+Schema Conversion 기능 릴리스입니다. **Generate DDL for selected** 후에 **Export report: HTML / JSON**으로 변환 리포트를 내려받을 수 있습니다. 변환이 생성된 각 테이블과 뷰를 어떻게 처리하는지를, 도구가 적용하는 DDL에서 읽어 기록합니다. 그 밖에 편집한 DDL에서 컬럼 DEFAULT를 읽는 화면 표시용 판독, 다운로드 오류 메시지 하나의 문구, 복원된 PostgreSQL 세션에서 AI DBA가 읽는 변환된 DDL을 고쳤습니다. ECS Fargate 앱 스택은 이미지만 업데이트하면 되고, CDC 인프라는 다시 배포할 것이 없습니다.
 
 ### 추가
 
@@ -36,6 +36,7 @@ Schema Conversion 기능 릴리스입니다. **Generate DDL for selected** 후�
 
 - **편집한 DDL에 쓰인 그대로 읽는 컬럼의 DEFAULT가 더 이상 그 뒤의 절까지 끌어오지 않습니다.** Data Migration에서 컬럼 제외에 대한 노트가 이 텍스트를 인용합니다(*DEFAULT … is dropped for the migration and restored at Cut over*, 그리고 omit-only 항목의 *Aurora DSQL fills its DEFAULT …*). `id INT DEFAULT 0 PRIMARY KEY`는 기본값 `0 PRIMARY KEY`로 읽혔고, `ARRAY[1, 2]` 안의 쉼표는 기본값을 `ARRAY[1`로 잘랐으며, 인라인 외래 키의 `ON DELETE SET DEFAULT ON UPDATE CASCADE`에 있는 `SET DEFAULT`는 컬럼의 DEFAULT(`ON UPDATE CASCADE`)로 읽혔습니다. 화면 표시에만 해당합니다: Apply, 제외 오버레이, Cut over는 이 텍스트를 쓴 적이 없습니다. 도구가 생성하는 DDL에는 이런 형태가 없으므로, DDL을 편집한 테이블만 영향을 받았습니다.
 - **Evaluation 리포트 다운로드(`dsql_migrator.ui.evaluation`)의 형식 검사가 이제 세 형식을 모두 밝힙니다: `(use 'json', 'text', or 'html')`.** 예전에는 HTML 내보내기가 추가된 지 한참 뒤에도 `(use 'json' or 'text')`라고 했습니다. 이 문구는 평가 리포트 렌더러의 것이며, 렌더러가 이 검사보다 먼저 알 수 없는 형식을 거부하므로, 화면에도 `assessment_download`에도 예전 문구가 나온 적은 없습니다.
+- **AI DBA가 테이블이나 뷰의 변환된 DDL을 조회할 때, 복원된 PostgreSQL 세션에는 이제 Schema Conversion처럼 PostgreSQL 규칙을 씁니다.** PostgreSQL 소스는 기록했지만 그 주소는 기록하지 않은 스냅샷(v0.1.413 이하가 저장한 것)에서 복원한 세션에서는, 소스를 다시 연결하기 전까지 이 조회가 소스를 MySQL로 보았으므로, AI DBA는 Apply가 실행하지 않는 DDL을 놓고 답했습니다: `text[]` 컬럼은 Apply가 `JSONB`로 쓰는데 `TEXT[]`로 남았고, `int4range` 컬럼은 Apply가 `TEXT`로 쓰는데 `INT4RANGE`로 남았으며, 소스 DDL은 MySQL의 백틱 형식으로 나왔습니다. AI DBA의 답변에만 해당합니다: 화면, Apply, Full Load는 이미 세션의 엔진을 읽었습니다.
 
 ### 문서
 
