@@ -331,11 +331,14 @@ HTML은 사람이 읽고 공유하기 위한 것이고, JSON은 같은 사실을
 | **Applied before the app restarted** (`APPLIED_BEFORE_RESTART`) | 이 단계는 적용됐지만, 객체별 결과는 재시작 후에 남지 않습니다. |
 | **Schema Conversion was skipped** (`STEP_SKIPPED`) | **Skip conversion & continue to Data Migration**을 골랐습니다: 리포트는 도구가 적용할 DDL입니다. |
 
-**건너뜀**(skipped) 객체는 타깃에 이미 있었고 Apply가 그대로 두었습니다: 리포트는 그 객체가 아니라
-도구의 DDL을 설명합니다. 적용하기 전에도, **Skip if the object already exists**를 고른 상태에서 이미
-있는 객체는 마찬가지입니다. 적용이 실행되는 동안에는 버튼을 쓸 수 없으므로, 리포트에는 항상 적용 결과가
-들어갑니다. Data Migration에서 제외한 컬럼([13장](13-excluding-tables-and-columns.md))은 내보내는
-시점의 상태로 나열됩니다.
+**건너뜀**(skipped) 객체는 Apply가 바꾸지 않은 객체입니다. 타깃에 이미 있어서 Apply가 그대로 두었다면
+리포트는 그 객체가 아니라 도구의 DDL을 설명합니다. Apply가 DDL을 실행하지 않았다면(도구가 만들지 않는
+테이블, 또는 확인하지 않은 Replace) 리포트가 그 이유를 알려 줍니다. 적용하기 전에도, **Skip if the object
+already exists**를 고른 상태에서 이미 있는 객체는 마찬가지로 설명됩니다. 다만 DDL을 편집한 객체는 그
+객체의 **Apply to target**이 확인을 받은 뒤 교체합니다. 적용이 실행되는 동안에는 버튼을 쓸 수 없으므로,
+리포트에는 항상 적용 결과가 들어갑니다. Data Migration에서 제외한
+컬럼([13장](13-excluding-tables-and-columns.md))은 생성된 테이블의 것이 내보내는 시점의 상태로 나열되고,
+다른 테이블의 것은 개수로 나옵니다.
 
 **도구를 위한 JSON.** 최상위 키는 `format`과 `format_version`, 헤더(`metadata`, `source`, `target`,
 `options`, `apply`, `scope`), `summary`(개수), `tables`, `views`, `additional_views`(편집한 DDL이

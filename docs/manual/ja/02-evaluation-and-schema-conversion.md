@@ -348,11 +348,14 @@ HTML は人が読んで共有するためのもので、JSON は同じ事実を�
 | **Applied before the app restarted** (`APPLIED_BEFORE_RESTART`) | このステップは適用済みですが、オブジェクトごとの結果は再起動後には残りません。 |
 | **Schema Conversion was skipped** (`STEP_SKIPPED`) | **Skip conversion & continue to Data Migration** を選びました: レポートはツールが適用するはずの DDL です。 |
 
-**スキップ** (skipped) されたオブジェクトはターゲットにすでに存在し、Apply はそれをそのまま残しました:
-レポートはそのオブジェクトではなく、ツールの DDL を説明します。適用する前でも、
-**Skip if the object already exists** を選んでいるときにすでに存在するオブジェクトは同じです。
-適用の実行中はボタンを使えないため、レポートには常に適用の結果が含まれます。Data Migration
-で除外した列 ([第 13 章](13-excluding-tables-and-columns.md)) は、エクスポートした時点の状態で一覧されます。
+**スキップ** (skipped) されたオブジェクトは、Apply が変更しなかったオブジェクトです。ターゲットにすでに
+存在し、Apply がそのまま残した場合、レポートはそのオブジェクトではなく、ツールの DDL を説明します。Apply が
+DDL を実行しなかった場合 (ツールが作成しないテーブル、または確認しなかった Replace)、レポートがその理由を
+示します。適用する前でも、**Skip if the object already exists** を選んでいるときにすでに存在するオブジェクト
+は同じように説明されます。ただし DDL を編集したオブジェクトは、そのオブジェクトの **Apply to target** が
+確認の後に置き換えます。適用の実行中はボタンを使えないため、レポートには常に適用の結果が含まれます。
+Data Migration で除外した列 ([第 13 章](13-excluding-tables-and-columns.md)) は、生成したテーブルのものが
+エクスポートした時点の状態で一覧され、ほかのテーブルのものは件数で示されます。
 
 **ツール向けの JSON。** 最上位のキーは `format` と `format_version`、ヘッダー (`metadata`、`source`、
 `target`、`options`、`apply`、`scope`)、`summary` (件数)、`tables`、`views`、`additional_views`

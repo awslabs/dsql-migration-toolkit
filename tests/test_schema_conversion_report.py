@@ -821,8 +821,37 @@ def test_f11_an_edit_after_apply_is_changed_since_apply_until_applied_again() ->
     assert report["apply"]["counts"]["CHANGED_SINCE_APPLY"] == 0
 
 
+def test_a_skipped_placeholder_given_a_stored_script_is_changed_since_apply() -> None:
+    """A table the converter cannot parse is a placeholder Apply skips (no statements). A
+    CREATE TABLE stored for it afterwards (a hand edit, the AI DBA's "Use as target DDL")
+    makes it creatable, so its SKIPPED result -- whose reason no longer holds -- is changed
+    since applied. Before, a unit with no statements recorded the digest "", which reads as
+    "no digest", so the change went unnoticed."""
+    inventory = SourceInventory(tables=[TableDef(
+        name="shop.bad", columns=[_pk("id", "int"), ColumnDef(name="x", mysql_type="int(((")],
+        primary_key=["id"],
+    )])
+    conversion = _convert(inventory, MYSQL)
+    (unit,) = build_apply_objects(conversion)
+    assert unit.ddls == () and unit.skip_reason
+    results = _apply(conversion, {}, {"shop.bad"})
+    assert [r.status for r in results] == [ObjectApplyStatus.SKIPPED]
+    assert results[0].ddl_digest
+    report = _json(_inputs(inventory, MYSQL, conversion=conversion, apply_results=results))
+    assert "changed_since_apply" not in _table(report, "shop.bad")["apply"]
+
+    script = 'CREATE TABLE "shop"."bad" ("id" INT NOT NULL, "x" INT, PRIMARY KEY ("id"));'
+    report = _json(_inputs(inventory, MYSQL, conversion=conversion, apply_results=results,
+                           edited_target_ddls={"shop.bad": script}))
+    bad = _table(report, "shop.bad")
+    assert bad["status"] == "CONVERTED" and bad["ddl_source"] == "STORED_SCRIPT"
+    assert bad["apply"]["status"] == "SKIPPED"
+    assert bad["apply"]["changed_since_apply"] is True
+    assert report["apply"]["counts"]["CHANGED_SINCE_APPLY"] == 1
+
+
 def test_a_result_without_a_digest_is_never_changed_since_apply() -> None:
-    # A result recorded before the digest existed (or a unit with no statements).
+    # A result recorded before the digest existed (run_schema_apply stamps every result).
     inventory = _small()
     results = [ObjectApplyResult("shop.t", ObjectApplyStatus.CREATED, "made")]
     report = _json(_inputs(inventory, MYSQL, apply_results=results,
@@ -944,11 +973,65 @@ def test_exclusions_set_with_what_the_overlay_drops_for_each_column() -> None:
         {"table": "shop.docs", "column": "body", "overlay": ["DROP NOT NULL", "DROP DEFAULT"]},
         {"table": "shop.docs", "column": "memo", "overlay": []},
     ]
+    # ... but it is counted, so the report never reads as "Data Migration has no others".
+    assert exclusions["outside_scope"] == 1
     docs = _table(report, "shop.docs")
     assert _column(docs, "body")["excluded"] == {"overlay": ["DROP NOT NULL", "DROP DEFAULT"]}
     assert _column(docs, "memo")["excluded"] == {"overlay": []}
     assert "excluded" not in _column(docs, "id")
     assert report["summary"]["columns"]["excluded"] == 2
+
+
+def test_exclusions_only_outside_the_scope_are_not_none_set() -> None:
+    """Data Migration's picker also offers tables already on the target, so a session can
+    hold exclusions only on tables outside the generated scope. The report then says none
+    are on its tables and counts the others; before, it said "None set" in the header, the
+    section and the JSON (state NONE and nothing else)."""
+    inventory = _exclusion_inventory()
+    inputs = _inputs(inventory, MYSQL, data_migration_state=_state(("shop.other", "blob")),
+                     scope=["table:shop.docs"])
+    assert _json(inputs)["column_exclusions"] == {"state": "NONE", "outside_scope": 1}
+    html_text = _html(inputs)
+    assert "None set" not in html_text
+    assert "None on the generated tables; 1 column on other tables (as of this export" in (
+        html_text
+    )
+
+
+def test_the_exclusions_never_run_the_data_migration_screens_live_resolver() -> None:
+    """The report's worker reads the state's lock-guarded copies only. The Data Migration
+    screen registers a resolver of its LIVE exclusion inputs (it reads the Schema Conversion
+    state as it is now and may convert the whole inventory); effective_lob_exclusions asked
+    it on every build, in the worker, for a result the report then discarded. The set is
+    the one effective_lob_exclusions gives for the same applied conversions."""
+    from dsql_migrator.ui.data_migration._exclusion_models import effective_lob_exclusions
+    from dsql_migrator.ui.schema_conversion_apply import applied_table_conversions
+
+    inventory = _exclusion_inventory()
+    state = _state(("shop.docs", "body"), ("shop.docs", "id"), ("shop.other", "blob"))
+    calls: list[str] = []
+
+    def _resolver():
+        calls.append("resolved")
+        raise AssertionError("the report must not resolve the live exclusion inputs")
+
+    conversion = _convert(inventory, MYSQL)
+    applied = applied_table_conversions(conversion, {}, preserve_foreign_keys=True)
+    expected = effective_lob_exclusions(
+        state, inventory, applied_conversions=applied, preserve_foreign_keys=True
+    )
+    assert expected == {"shop.docs": frozenset({"body"}), "shop.other": frozenset({"blob"})}
+    state.set_exclusion_inputs_resolver(_resolver)
+    for fmt in ("json", "html"):
+        conversion_report_download(
+            _inputs(inventory, MYSQL, conversion=conversion, data_migration_state=state), fmt
+        )
+    assert calls == []
+    report = _json(_inputs(inventory, MYSQL, conversion=conversion, data_migration_state=state))
+    assert [(e["table"], e["column"]) for e in report["column_exclusions"]["tables"]] == [
+        (table, column) for table in sorted(expected) for column in sorted(expected[table])
+    ]
+    assert calls == []
 
 
 def test_an_omit_only_or_computed_exclusion_has_no_overlay() -> None:

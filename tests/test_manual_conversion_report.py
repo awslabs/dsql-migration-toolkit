@@ -216,3 +216,111 @@ def test_the_json_keys_it_lists_are_the_renderers(lang: str) -> None:
     assert named - keys == {"exists_on_target"}, (lang, named - keys)
     assert keys <= named, (lang, keys - named)
     assert _has(lang, _flat(lang, paragraph), _ABSENT[lang]), lang
+
+
+# What the manual says a skipped object is: both causes Apply reports SKIPPED for, and the
+# edited object its own Apply to target replaces (review follow-up, 2026-11-30).
+_SKIPPED_PARAGRAPH = {
+    "en": "A **skipped** object", "ko": "**건너뜀**(skipped)", "ja": "**スキップ** (skipped)",
+}
+_SKIPPED_CAUSES = {
+    "en": ("already existed on the target", "a table the tool does not create",
+           "a Replace you did not confirm", "the report gives the reason"),
+    "ko": ("타깃에 이미 있어서", "도구가 만들지 않는 테이블", "확인하지 않은 Replace",
+           "리포트가 그 이유를 알려 줍니다"),
+    "ja": ("ターゲットにすでに存在し", "ツールが作成しないテーブル", "確認しなかった Replace",
+           "レポートがその理由を示します"),
+}
+_EDITED_REPLACES = {
+    "en": "unless you edited its DDL: its own **Apply to target** replaces it",
+    "ko": "DDL을 편집한 객체는 그 객체의 **Apply to target**이 확인을 받은 뒤 교체합니다",
+    "ja": (
+        "DDL を編集したオブジェクトは、そのオブジェクトの **Apply to target** が確認の後に"
+        "置き換えます"
+    ),
+}
+_OTHER_TABLES_COUNTED = {
+    "en": "those on other tables are counted",
+    "ko": "다른 테이블의 것은 개수로 나옵니다",
+    "ja": "ほかのテーブルのものは件数で示されます",
+}
+
+
+def _skipped_paragraph(lang: str) -> str:
+    _, body = _subsection(lang)
+    (paragraph,) = [p for p in body.split("\n\n") if p.startswith(_SKIPPED_PARAGRAPH[lang])]
+    return _flat(lang, paragraph)
+
+
+def test_skipped_names_every_reason_apply_skips_an_object() -> None:
+    """The code first: Apply reports SKIPPED for an object that already exists (Skip mode),
+    for a table it does not create (no CREATE DDL: the reason is the result's detail, which
+    the report prints after "Apply:") and for a Replace not confirmed."""
+    from dsql_migrator.core.converter import SchemaConverter
+    from dsql_migrator.core.models import ColumnDef, SourceInventory, TableDef
+    from dsql_migrator.ui.schema_conversion_apply import (
+        ApplyMode,
+        ApplyOutcome,
+        ObjectApplyStatus,
+        build_apply_objects,
+        run_schema_apply,
+    )
+
+    class _Applier:
+        def __init__(self, outcome) -> None:
+            self.outcome = outcome
+
+        def apply_object(self, object_name, ddls, on_conflict):
+            return self.outcome
+
+    key = ColumnDef(name="id", mysql_type="int", nullable=False)
+    inventory = SourceInventory(tables=[
+        TableDef(name="shop.ok", columns=[key], primary_key=["id"]),
+        # A type the converter cannot parse: a placeholder with no CREATE DDL.
+        TableDef(name="shop.bad", columns=[key, ColumnDef(name="x", mysql_type="int(((")],
+                 primary_key=["id"]),
+    ])
+    units = {u.object_name: u for u in build_apply_objects(SchemaConverter().convert(inventory))}
+    (exists,) = run_schema_apply([units["shop.ok"]], applier=_Applier(ApplyOutcome.SKIPPED),
+                                 mode=ApplyMode.SKIP_IF_EXISTS, confirmed=False)
+    created = _Applier(ApplyOutcome.CREATED)
+    (not_created,) = run_schema_apply([units["shop.bad"]], applier=created,
+                                      mode=ApplyMode.SKIP_IF_EXISTS, confirmed=False)
+    (unconfirmed,) = run_schema_apply([units["shop.ok"]], applier=created,
+                                      mode=ApplyMode.REPLACE, confirmed=False)
+    for result in (exists, not_created, unconfirmed):
+        assert result.status is ObjectApplyStatus.SKIPPED and result.detail, result
+    assert "could not be auto-converted" in not_created.detail
+    assert "not confirmed" in unconfirmed.detail
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_manual_tells_both_causes_of_skipped(lang: str) -> None:
+    text = _skipped_paragraph(lang)
+    for phrase in _SKIPPED_CAUSES[lang]:
+        assert _has(lang, text, phrase), (lang, phrase)
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_manual_tells_an_edited_objects_apply_replaces_it(lang: str) -> None:
+    """The code first: under Skip mode, an edited object's own Apply to target replaces it
+    (an edit forces Replace) and the report's note before Apply says so."""
+    from dsql_migrator.core import conversion_report as cr
+    from dsql_migrator.ui.schema_conversion_apply import ApplyMode, _apply_should_replace
+
+    assert _apply_should_replace(apply_mode=ApplyMode.SKIP_IF_EXISTS, edited=True)
+    assert "Apply to target replaces it" in cr.SKIP_MODE_EXISTING_EDITED_NOTE
+    text = _skipped_paragraph(lang)
+    assert _has(lang, text, "**Skip if the object already exists**"), lang
+    assert _has(lang, text, _EDITED_REPLACES[lang]), lang
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_manual_tells_exclusions_on_other_tables_are_counted(lang: str) -> None:
+    import dataclasses
+
+    from dsql_migrator.core import conversion_report as cr
+
+    # The report counts them (ColumnExclusions.outside_scope) rather than listing them.
+    assert "outside_scope" in {f.name for f in dataclasses.fields(cr.ColumnExclusions)}
+    assert _has(lang, _skipped_paragraph(lang), _OTHER_TABLES_COUNTED[lang]), lang

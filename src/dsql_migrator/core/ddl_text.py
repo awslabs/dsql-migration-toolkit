@@ -42,7 +42,11 @@ import re
 from types import MappingProxyType
 from typing import Optional, Sequence
 
-from dsql_migrator.core.converter import PrimaryKeyStrategy, parse_target_primary_key
+from dsql_migrator.core.converter import (
+    PrimaryKeyStrategy,
+    parse_target_column_texts,
+    parse_target_primary_key,
+)
 from dsql_migrator.core.models import TableDef
 from dsql_migrator.core.sql_text import sql_without_comments
 
@@ -692,15 +696,21 @@ def primary_key_strategy_from_ddl(
       nothing to extend, so a key an edit gave it is not a composite key.
     - With a generated key (``auto_increment_column``: MySQL ``AUTO_INCREMENT``, a
       PostgreSQL serial / identity): ``IDENTITY_WITH_CACHE`` when the DDL declares that
-      column an identity (:func:`identity_from_ddl`), ``KEEP_INTEGER`` otherwise.
+      column an identity (:func:`identity_from_ddl`); ``KEEP_INTEGER`` when it declares it
+      a plain number, with no DEFAULT and nothing generating it (what Keep source PK
+      stores: the source's integer, its widening, or the REAL / DOUBLE PRECISION of a MySQL
+      floating-point key); ``None`` for any other form an edit gives it -- a uuid, a
+      DEFAULT, the column gone. No strategy describes such a key, so nothing may name it
+      Keep source PK or say the target does not generate it.
     - Otherwise ``None``. Such a table has no strategy, and
       :func:`~dsql_migrator.core.converter.default_primary_key_strategy`'s
       ``KEEP_INTEGER`` for it is a fallback, not a choice, so the two are not comparable.
 
     Never ``CONVERT_TO_UUID``: a uuid key the source already had is no strategy, and the
-    picker does not offer the conversion. It reads only the DDL, through the two readers it
+    picker does not offer the conversion. It reads only the DDL, through the readers it
     combines (the identity by a text scan of the key's clause, which sqlglot cannot parse
-    with its ``CACHE``), and makes no connection.
+    with its ``CACHE``; the kept key by the column reader over that clause), and makes no
+    connection.
     """
     if table.primary_key and composite_leading_from_ddl(table, target_ddl) is not None:
         return PrimaryKeyStrategy.COMPOSITE_KEY
@@ -708,7 +718,38 @@ def primary_key_strategy_from_ddl(
         return None
     if identity_from_ddl(table, target_ddl):
         return PrimaryKeyStrategy.IDENTITY_WITH_CACHE
-    return PrimaryKeyStrategy.KEEP_INTEGER
+    if _declares_kept_key(table.auto_increment_column, target_ddl):
+        return PrimaryKeyStrategy.KEEP_INTEGER
+    return None
+
+
+# The types a kept generated key has on the target: an integer (the source's, or the BIGINT
+# / DECIMAL(20, 0) an unsigned one widens to), or the REAL / DOUBLE PRECISION a MySQL
+# floating-point AUTO_INCREMENT key keeps. Whitespace collapsed, any case.
+_KEPT_KEY_TYPE_RE = re.compile(
+    r"(?:SMALLINT|INTEGER|INT|BIGINT|INT2|INT4|INT8|REAL|FLOAT4|FLOAT8|DOUBLE PRECISION"
+    r"|(?:DECIMAL|NUMERIC|FLOAT)(?: ?\( ?\d+ ?(?:, ?0 ?)?\))?)",
+    re.IGNORECASE,
+)
+
+
+def _declares_kept_key(column: str, target_ddl: str) -> bool:
+    """Whether ``target_ddl``'s CREATE TABLE declares ``column`` the way Keep source PK
+    does: a plain number (:data:`_KEPT_KEY_TYPE_RE`) with no DEFAULT, identity or
+    generated expression. The clause is the one :func:`identity_from_ddl` reads."""
+    clause = _column_clause(_first_create_table(target_ddl or ""), column)
+    if clause is None:
+        return False
+    text = parse_target_column_texts(f"CREATE TABLE t ({clause})")
+    if text is None or len(text.columns) != 1:
+        return False
+    (key,) = text.columns
+    return (
+        key.default is None
+        and key.identity is None
+        and key.generated is None
+        and _KEPT_KEY_TYPE_RE.fullmatch(" ".join(key.type.split())) is not None
+    )
 
 
 # ---------------------------------------------------------------------------

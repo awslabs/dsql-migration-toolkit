@@ -105,6 +105,20 @@ SKIP_MODE_EXISTING_NOTE = (
     "Apply in Skip mode will leave the existing object as it is; this describes the "
     "tool's DDL, not that object."
 )
+# The same for an object whose DDL is a stored script: Apply all skips it, but its own Apply
+# to target replaces an edited object whatever the mode (Skip would drop the edit), once the
+# operator confirms the drop and recreate.
+SKIP_MODE_EXISTING_EDITED_NOTE = (
+    "Apply all in Skip mode will leave the existing object as it is, but this object's DDL "
+    "is edited, so its own Apply to target replaces it (drops and recreates it, after you "
+    "confirm). This describes the tool's DDL, not that object."
+)
+# The Needs attention section with nothing to list: it claims only what the list checks.
+NOTHING_TO_ATTEND = (
+    "Nothing to list: every table and view in scope is created, no table has a loss graded "
+    "Review needed or Unsupported, no apply failed, nothing changed since it was applied, "
+    "and no source object is left out. Each table below lists its own warnings."
+)
 NO_STORED_DEFAULT_REASON = "Your stored script declares no DEFAULT for this column."
 NO_STORED_COLUMN_REASON = "Your stored script does not declare this column."
 VIEW_NOT_CONVERTED_REASON = "Not auto-converted; reimplement manually."
@@ -516,11 +530,14 @@ class ExcludedColumn:
 
 @dataclass(frozen=True)
 class ColumnExclusions:
-    """The Data Migration column exclusions as of the export (``state`` NONE / SET /
-    UNREADABLE: they could not be read, never "none")."""
+    """The Data Migration column exclusions of the report's tables as of the export
+    (``state`` NONE / SET / UNREADABLE: they could not be read, never "none").
+    ``outside_scope`` counts the excluded columns of tables outside the report's scope
+    (``None`` when there are none), so NONE never reads as "Data Migration has none"."""
 
     state: ExclusionState
     tables: "tuple[ExcludedColumn, ...]" = ()
+    outside_scope: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -847,15 +864,23 @@ def _note(note: ConversionWarning) -> NoteRecord:
 
 
 def _object_apply(
-    apply: Optional[ObjectApply], exists_on_target: Optional[bool], apply_mode: object
+    apply: Optional[ObjectApply],
+    exists_on_target: Optional[bool],
+    apply_mode: object,
+    *,
+    stored_script: bool = False,
 ) -> ObjectApply:
+    """``apply`` as the record states it. A NOT_APPLIED object that exists on the target
+    under Skip mode is told what Apply will do with it: Apply all leaves it as it is, and so
+    does its own Apply to target -- unless its DDL is a stored script, which that button
+    replaces (``_apply_should_replace``: an edit forces Replace, after a confirmation)."""
     if apply is not None and apply.status != NOT_APPLIED:
         return apply
     mode = str(getattr(apply_mode, "value", apply_mode))
     if exists_on_target is True and mode == "SKIP_IF_EXISTS":
         return ObjectApply(
             NOT_APPLIED,
-            detail=SKIP_MODE_EXISTING_NOTE,
+            detail=SKIP_MODE_EXISTING_EDITED_NOTE if stored_script else SKIP_MODE_EXISTING_NOTE,
             changed_since_apply=bool(apply and apply.changed_since_apply),
         )
     return apply or ObjectApply()
@@ -953,7 +978,7 @@ def table_record(
     common = dict(
         source_name=table.name,
         severity=loss_severity(notes),
-        apply=_object_apply(apply, exists_on_target, apply_mode),
+        apply=_object_apply(apply, exists_on_target, apply_mode, stored_script=stored_script),
         ddl_source=DdlSource.STORED_SCRIPT if stored_script else DdlSource.GENERATED,
         exists_on_target=exists_on_target,
         notes=tuple(table_notes),
@@ -1335,13 +1360,16 @@ def view_record(
     text, else its first LOSS note, else that it needs reimplementing; a stored edit of it
     is never applied. ``notes`` default to the view conversion's own. Pure."""
     notes = list(view.warnings if notes is None else notes)
+    created = bool(view.auto_converted and applied_ddl)
     common = dict(
         source_name=view.view,
-        apply=_object_apply(apply, exists_on_target, apply_mode),
+        apply=_object_apply(
+            apply, exists_on_target, apply_mode, stored_script=stored_script and created
+        ),
         exists_on_target=exists_on_target,
         notes=tuple(_note(note) for note in notes),
     )
-    if view.auto_converted and applied_ddl:
+    if created:
         return ViewRecord(
             status=TableStatus.CONVERTED,
             target_name=_created_name(applied_ddl),
@@ -1482,14 +1510,6 @@ class ReportSummary:
 
     def add_not_migrated(self, record: NotMigratedRecord) -> None:
         self.not_migrated[record.kind.value] += 1
-
-    @property
-    def manual_work(self) -> int:
-        """Objects needing manual work: tables and views not created, objects not migrated."""
-        return (
-            self.tables["not_created"] + self.views["not_created"]
-            + sum(self.not_migrated.values())
-        )
 
     def as_json(self) -> dict:
         return {
@@ -1720,7 +1740,9 @@ _NOT_MIGRATED_LABELS = {
 }
 _STRATEGY_SUMMARY_LABELS = {
     **{strategy.value: label for strategy, label in PRIMARY_KEY_STRATEGY_LABELS.items()},
-    "NOT_APPLICABLE": "no generated key",
+    # No generated key on the source, or a key a stored script declares in a form none of
+    # the strategies produces (primary_key_strategy_from_ddl reads it as no strategy).
+    "NOT_APPLICABLE": "with no key strategy",
 }
 
 
@@ -1822,6 +1844,11 @@ def _key_line(record: TableRecord) -> str:
             line += " (you chose it)"
         else:
             line += " (the default)"
+    elif key.default_strategy is not None:
+        # A generated key the applied DDL declares in a form no strategy produces: a stored
+        # script's own key (a uuid, a DEFAULT, a renamed column), never a strategy's label.
+        default = _strategy_label(key.default_strategy)
+        line += f": as your stored script declares it (the default is {_esc(default)})"
     if key.identity:
         line += f"; {_esc(key.identity)}"
     return f"<p>{line}."
@@ -2200,6 +2227,11 @@ def _metadata_rows(
             ExclusionState.SET: _plural(len(exclusions.tables), "column"),
             ExclusionState.UNREADABLE: "Could not be read",
         }[exclusions.state]
+        outside = _exclusions_outside_scope(exclusions)
+        if outside and exclusions.state is ExclusionState.NONE:
+            state = f"None on the generated tables; {outside}"
+        elif outside:
+            state += f"; {outside}"
         rows.append((
             "Column exclusions", f"{state} (as of this export; chosen in Data Migration)"
         ))
@@ -2210,13 +2242,52 @@ def _metadata_rows(
     return rows
 
 
-def _glance(summary: ReportSummary) -> str:
+def _exclusions_outside_scope(exclusions: ColumnExclusions) -> str:
+    """The exclusions on tables outside the report's scope, as a phrase ("" for none)."""
+    if exclusions.state is ExclusionState.UNREADABLE or not exclusions.outside_scope:
+        return ""
+    return f"{_plural(exclusions.outside_scope, 'column')} on other tables"
+
+
+def _attention_item(
+    record: "TableRecord | ViewRecord", anchor: str
+) -> "Optional[tuple[bool, str]]":
+    """What the Needs attention list says about one table or view: ``(blocking, item)``, or
+    ``None`` when nothing does. Blocking: the tool does not create it, it has an Unsupported
+    loss, or its apply failed. To review: a loss graded Review needed (the caption's amber
+    chip), or a DDL changed since it was applied."""
+    is_view = isinstance(record, ViewRecord)
+    blocking: list[str] = []
+    review: list[str] = []
+    if not is_view and record.status is TableStatus.CONVERTED:
+        if record.severity is Classification.UNSUPPORTED:
+            blocking.append("has an Unsupported loss")
+        elif record.severity is Classification.MANUAL:
+            losses = sum(
+                n.kind is not ConversionNoteKind.RECOMMENDATION for n in record.all_notes
+            )
+            review.append(f"Review needed: {_plural(losses, 'warning')}")
+    if record.apply.status == "FAILED":
+        detail = f": {_esc(record.apply.detail)}" if record.apply.detail else ""
+        blocking.append(f"apply failed{detail}")
+    if record.apply.changed_since_apply:
+        review.append("changed since applied: the target has the DDL it was applied with")
+    if record.status is TableStatus.NOT_CREATED:
+        blocking.append(f"{'view ' if is_view else ''}not created. {_esc(record.reason)}")
+    if not blocking and not review:
+        return None
+    return bool(blocking), f"<li>{anchor}: " + "; ".join([*blocking, *review])
+
+
+def _glance(summary: ReportSummary, *, attention: int, blocking: bool) -> str:
+    """The four tiles and the counts. ``attention`` is how many objects the Needs attention
+    list names (its tile is red when one of them blocks, amber when all are to review)."""
     fk = summary.foreign_keys
     tiles = (
         (summary.columns["with_loss_notes"], "columns with loss notes", "warn"),
         (summary.defaults["DROPPED"], "dropped defaults", "warn"),
         (fk["stripped"] + fk["not_created"], "foreign keys stripped or not created", "warn"),
-        (summary.manual_work, "objects needing manual work", "bad"),
+        (attention, "objects needing attention", "bad" if blocking else "warn"),
     )
     out = ['<div class="tiles">']
     out.extend(
@@ -2278,31 +2349,35 @@ def render_report_html(
     they arrive (``tables`` / ``views`` may be generators) and the pieces joined once."""
     summary = ReportSummary()
     not_migrated = list(not_migrated)
-    attention: list[str] = []
+    # Needs attention: what blocks first (not created, an Unsupported loss, a failed apply,
+    # the objects not migrated), then what to review; each object once, in report order.
+    to_fix: list[str] = []
+    to_review: list[str] = []
+
+    def attend(record: "TableRecord | ViewRecord", anchor: str) -> None:
+        item = _attention_item(record, anchor)
+        if item is not None:
+            (to_fix if item[0] else to_review).append(item[1])
+
     table_chunks: list[str] = []
     for position, record in enumerate(tables, start=1):
         summary.add_table(record)
         table_chunks.append(_table_html(record, position))
-        anchor = f'<a href="#t{position:04d}">{_esc(record.source_name)}</a>'
-        if record.status is TableStatus.NOT_CREATED:
-            attention.append(f"<li>{anchor}: not created. {_esc(record.reason)}")
-        elif record.severity is Classification.UNSUPPORTED:
-            attention.append(f"<li>{anchor}: has an Unsupported loss")
+        attend(record, f'<a href="#t{position:04d}">{_esc(record.source_name)}</a>')
     view_chunks: list[str] = []
     for position, record in enumerate(views, start=1):
         summary.add_view(record)
         view_chunks.append(_view_html(record, position))
-        if record.status is TableStatus.NOT_CREATED:
-            attention.append(
-                f'<li><a href="#v{position:04d}">{_esc(record.source_name)}</a>: view not '
-                f"created. {_esc(record.reason)}"
-            )
+        attend(record, f'<a href="#v{position:04d}">{_esc(record.source_name)}</a>')
     for record in not_migrated:
         summary.add_not_migrated(record)
+    # The tile counts objects: each table or view listed, and every object not migrated.
+    needing_attention = len(to_fix) + len(to_review) + len(not_migrated)
     if not_migrated:
-        attention.append(
+        to_fix.append(
             f'<li><a href="#not-migrated">{_plural(len(not_migrated), "object")} not migrated</a>'
         )
+    attention = [*to_fix, *to_review]
     engine = "PostgreSQL" if header.source_type is SourceType.POSTGRES else "MySQL"
     title = f"{engine} to Aurora DSQL Schema Conversion Report"
     pieces = [
@@ -2313,9 +2388,11 @@ def render_report_html(
             f"<tr><th>{_esc(label)}<td>{_esc(value)}"
             for label, value in _metadata_rows(header, summary, column_exclusions)
         ) + "</table>\n",
-        "<h2>At a glance</h2>\n", _glance(summary), "\n<h2>Needs attention</h2>\n",
+        "<h2>At a glance</h2>\n",
+        _glance(summary, attention=needing_attention, blocking=bool(to_fix)),
+        "\n<h2>Needs attention</h2>\n",
         ("<ul>" + "".join(attention) + "</ul>\n") if attention
-        else "<p>Nothing needs manual work.\n",
+        else f"<p>{_esc(NOTHING_TO_ATTEND)}\n",
         f"<h2>Tables ({len(table_chunks):,})</h2>\n",
     ]
     if table_chunks:
@@ -2368,10 +2445,14 @@ def render_report_html(
         pieces.append(
             "<h2>Column exclusions</h2>\n<p>As of this export; chosen in Data Migration.\n"
         )
+        outside = _exclusions_outside_scope(column_exclusions)
         if column_exclusions.state is ExclusionState.UNREADABLE:
             pieces.append("<p>The column exclusions could not be read.\n")
         elif not column_exclusions.tables:
-            pieces.append("<p>None set.\n")
+            pieces.append(
+                f"<p>None on the generated tables; {_esc(outside)}.\n" if outside
+                else "<p>None set.\n"
+            )
         else:
             pieces.append(_rows(
                 ["Table", "Column", "Overlay"],
@@ -2380,6 +2461,8 @@ def render_report_html(
                     for e in column_exclusions.tables
                 ),
             ) + "\n")
+            if outside:
+                pieces.append(f"<p>Also excluded: {_esc(outside)}.\n")
     pieces.append(
         '<p class="foot">Deterministic: every target fact is read from the DDL above, the '
         "DDL Schema Apply and Full Load use. No AI output, credentials or row data.\n"
@@ -2395,11 +2478,12 @@ __all__ = [
     "ColumnTarget", "ConstraintOrigin", "DdlSource", "DefaultFacts", "DefaultStatus",
     "ExcludedColumn", "ExclusionState", "FactsState", "ForeignKeyRecord", "ForeignKeySource",
     "ForeignKeyStatementFacts", "ForeignKeyStatus", "ForeignKeyTarget", "GeneratedSource",
-    "IndexChange", "IndexRecord", "IndexStatus", "NOT_APPLIED", "NOT_IN_STORED_SCRIPT",
-    "NO_STORED_COLUMN_REASON", "NO_STORED_DEFAULT_REASON", "NoteRecord", "NotMigratedFrom",
-    "NotMigratedKind", "NotMigratedRecord", "ObjectApply", "OtherConstraintKind",
-    "OtherConstraintOnTarget", "OtherConstraintRecord", "PrimaryKeyRecord", "REPORT_FORMAT",
-    "REPORT_FORMAT_VERSION", "ReportHeader", "ReportSummary", "SKIP_MODE_EXISTING_NOTE",
+    "IndexChange", "IndexRecord", "IndexStatus", "NOTHING_TO_ATTEND", "NOT_APPLIED",
+    "NOT_IN_STORED_SCRIPT", "NO_STORED_COLUMN_REASON", "NO_STORED_DEFAULT_REASON",
+    "NoteRecord", "NotMigratedFrom", "NotMigratedKind", "NotMigratedRecord", "ObjectApply",
+    "OtherConstraintKind", "OtherConstraintOnTarget", "OtherConstraintRecord",
+    "PrimaryKeyRecord", "REPORT_FORMAT", "REPORT_FORMAT_VERSION", "ReportHeader",
+    "ReportSummary", "SKIP_MODE_EXISTING_EDITED_NOTE", "SKIP_MODE_EXISTING_NOTE",
     "TARGET_COLLATION", "TableDdl", "TableRecord", "TableStatus", "VIEW_NOT_CONVERTED_REASON",
     "ViewRecord", "foreign_key_statement_facts", "render_report_html", "render_report_json",
     "table_record", "view_record",

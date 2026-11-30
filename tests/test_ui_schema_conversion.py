@@ -2121,7 +2121,7 @@ def test_primary_key_strategy_from_ddl_is_none_without_a_generated_key() -> None
     scripts.append(render_target_ddl(build_composite_conversion(converter, uuid_key, "user_id")))
     reads = [primary_key_strategy_from_ddl(uuid_key, script) for script in scripts]
     assert reads == [None, PrimaryKeyStrategy.COMPOSITE_KEY]
-    # Even a key a script retyped to uuid reads as kept, never as the UUID strategy.
+    # A key a script retyped to uuid is never read as the UUID strategy...
     generated = _int_auto_inc_table()
     uuid_script = render_target_ddl(
         SchemaConverter().convert_table(
@@ -2130,7 +2130,25 @@ def test_primary_key_strategy_from_ddl_is_none_without_a_generated_key() -> None
         )
     )
     assert "UUID" in uuid_script.upper()
-    assert primary_key_strategy_from_ddl(generated, uuid_script) is PrimaryKeyStrategy.KEEP_INTEGER
+    # ...nor as kept: a uuid key (with or without a DEFAULT generating it), an integer key
+    # with a DEFAULT, or a script that renamed the key column is no strategy at all, so
+    # nothing calls it Keep source PK or says the target will not generate it.
+    for edited_key in (
+        uuid_script,
+        'CREATE TABLE "orders" ("id" UUID NOT NULL DEFAULT gen_random_uuid(), '
+        '"total" DECIMAL(10, 2), PRIMARY KEY ("id"));',
+        'CREATE TABLE "orders" ("id" BIGINT NOT NULL DEFAULT 0, "total" DECIMAL(10, 2), '
+        'PRIMARY KEY ("id"));',
+        'CREATE TABLE "orders" ("key" BIGINT NOT NULL, PRIMARY KEY ("key"));',
+    ):
+        assert primary_key_strategy_from_ddl(generated, edited_key) is None, edited_key
+    # A plain integer key, however written, is the kept one.
+    for kept in (
+        'CREATE TABLE "orders" ("id" INT NOT NULL, PRIMARY KEY ("id"));',
+        "CREATE TABLE orders (id bigint not null primary key, total numeric(10,2));",
+        'CREATE TABLE "orders" ("id" NUMERIC(20) NOT NULL, PRIMARY KEY ("id"));',
+    ):
+        assert primary_key_strategy_from_ddl(generated, kept) is PrimaryKeyStrategy.KEEP_INTEGER
 
     keyless = TableDef(
         name="k",
@@ -5913,7 +5931,8 @@ def test_every_apply_result_carries_its_unit_digest() -> None:
     """Each result run_schema_apply returns -- and hands to on_object_result -- records
     apply_unit_digest of the statements it is for, on every path: created, skipped by the
     target, failed (both kinds), an unconfirmed REPLACE, and an object with no applicable
-    DDL (no statements: an empty digest)."""
+    DDL. Never an empty digest: a unit with no statements records the sha256 of no text,
+    so a stored script that later gives it a CREATE TABLE shows as changed since applied."""
     from dsql_migrator.ui.schema_conversion import StatementApplyResult, apply_unit_digest
 
     placeholder = ApplyObject(object_name="app.spatial", ddls=(), skip_reason="redesign it")
@@ -5947,7 +5966,7 @@ def test_every_apply_result_carries_its_unit_digest() -> None:
         for result in results:
             statuses.add(result.status)
             assert result.ddl_digest == apply_unit_digest(ddls_of[result.object_name])
-            assert bool(result.ddl_digest) is bool(ddls_of[result.object_name])
+            assert result.ddl_digest, result
     assert statuses == set(ObjectApplyStatus)
 
 
@@ -5970,7 +5989,10 @@ def test_apply_unit_digest_tells_an_edit_made_after_apply() -> None:
     from dsql_migrator.core.overlay_ledger import ddl_digest
     from dsql_migrator.ui.schema_conversion import apply_unit_digest
 
-    assert apply_unit_digest(()) == ""
+    import hashlib
+
+    # No statements (a table Apply skips) is a digest too: "" would read as "none recorded".
+    assert apply_unit_digest(()) == hashlib.sha256(b"").hexdigest()
     assert apply_unit_digest(("a", "b")) == ddl_digest("a\n;\nb")
     assert apply_unit_digest(("a", "b")) != apply_unit_digest(("b", "a"))
     assert apply_unit_digest(("a b",)) != apply_unit_digest(("a", "b"))
@@ -6117,10 +6139,12 @@ def _report_inventory() -> SourceInventory:
     )
 
 
-def _report_screen(monkeypatch, *, io_bound=None, data_migration_state=None):
+def _report_screen(monkeypatch, *, io_bound=None, data_migration_state=None,
+                   applier_factory=None):
     """Build and render the REAL Schema Conversion screen, generated over one table and one
     view, with the report double; returns a namespace with the double, the states, the
-    export handler the screen passed the render, and ``refresh`` (a re-render)."""
+    export handler and the per-object apply handler the screen passed the render, and
+    ``refresh`` (a re-render)."""
     import sys
     import types
 
@@ -6171,7 +6195,7 @@ def _report_screen(monkeypatch, *, io_bound=None, data_migration_state=None):
     monkeypatch.setattr(sc, "_render_browser_and_preview", _spy)
     content, _runner = sc.build_schema_conversion_screen(
         store, "s1", job_manager=JobManager(), eval_store=eval_store, conv_store=conv_store,
-        data_migration_state=data_migration_state,
+        data_migration_state=data_migration_state, applier_factory=applier_factory,
     )
 
     def refresh() -> None:
@@ -6181,7 +6205,7 @@ def _report_screen(monkeypatch, *, io_bound=None, data_migration_state=None):
     refresh()
     return types.SimpleNamespace(
         ui=ui, session=session, conv_state=conv_state, built=built, refresh=refresh,
-        handler=captured["on_export_report"],
+        handler=captured["on_export_report"], apply_object=captured["on_apply_object"],
     )
 
 
@@ -6474,6 +6498,63 @@ def test_a_stale_click_without_a_scope_or_during_an_apply_builds_nothing(monkeyp
     assert screen.ui.notified[-1] == (f"{_REPORT_WAIT_FOR_APPLY}.", {"type": "info"})
     assert screen.built == [] and screen.ui.downloads == [] and screen.ui.progress == []
     assert screen.conv_state.report_building is False
+
+
+def test_the_report_waits_for_one_objects_apply_to_target_too(monkeypatch) -> None:
+    """One object's Apply to target does not put the step IN_PROGRESS (only Apply all does),
+    yet a report taken during it would miss the object's result and, on the Replace path,
+    record Replace as the current setting. While it runs, a click builds nothing and says
+    when the report is available, a re-render draws both buttons disabled with that
+    tooltip, and once it ends the report includes the result."""
+    import asyncio
+    import json
+
+    from dsql_migrator.ui.schema_conversion import _REPORT_WAIT_FOR_APPLY
+    from dsql_migrator.ui.schema_conversion_apply import run_schema_apply
+
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        built: list = []
+
+        async def io_bound(fn, *args, **kwargs):
+            if fn is run_schema_apply:
+                entered.set()
+                await release.wait()
+            else:
+                built.append(fn)
+            return fn(*args, **kwargs)
+
+        screen = _report_screen(
+            monkeypatch, io_bound=io_bound, applier_factory=lambda _cfg: _FakeApplier(),
+        )
+        screen.conv_state.refresh_view = screen.refresh
+        task = asyncio.create_task(screen.apply_object("shop.orders"))
+        await entered.wait()
+        assert screen.conv_state.object_applies_in_progress == 1
+
+        html, json_ = screen.ui.export_buttons()
+        await json_.click_cb()  # the click a stale render let through
+        assert built == [] and screen.ui.downloads == [] and screen.ui.progress == []
+        assert (f"{_REPORT_WAIT_FOR_APPLY}.", {"type": "info"}) in screen.ui.notified
+        assert html.disabled and json_.disabled, "left disabled until the apply ends"
+        screen.refresh()  # any re-render meanwhile draws them disabled too
+        redrawn = screen.ui.export_buttons()
+        assert [b.disabled for b in redrawn] == [True, True]
+        assert [b.tooltips for b in redrawn] == [[_REPORT_WAIT_FOR_APPLY]] * 2
+
+        release.set()
+        await task
+        assert screen.conv_state.object_applies_in_progress == 0
+        after = screen.ui.export_buttons()
+        assert [b.disabled for b in after] == [False, False]
+        await after[1].click_cb()
+        report = json.loads(screen.ui.downloads[-1][0])
+        (orders,) = report["tables"]
+        assert orders["apply"]["status"] == "CREATED"
+        assert report["options"]["apply_mode"] == "SKIP_IF_EXISTS"
+
+    asyncio.run(scenario())
 
 
 def test_the_report_lists_column_exclusions_only_when_given_the_migration_state(

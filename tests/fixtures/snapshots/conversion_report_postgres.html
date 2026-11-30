@@ -55,11 +55,11 @@ pre{white-space:pre-wrap;font-size:12px;background:#fafafa;border:1px solid #ddd
 <div class="tile tile-warn"><b>5</b>columns with loss notes</div>
 <div class="tile tile-ok"><b>0</b>dropped defaults</div>
 <div class="tile tile-warn"><b>2</b>foreign keys stripped or not created</div>
-<div class="tile tile-bad"><b>2</b>objects needing manual work</div>
+<div class="tile tile-bad"><b>4</b>objects needing attention</div>
 </div>
 <ul><li>Tables: 2 in scope, 2 converted, 0 not created, 1 from a stored script<li>Primary keys: 1 Server-generated (IDENTITY), 1 Keep source PK; 1 chosen by you<li>Columns: 16; 4 change type, 1 change nullability; defaults: 1 written in the source time zone, 1 rewritten, 0 added<li>Generated columns that became ordinary: 1; ON UPDATE not carried: 0; collation changes comparisons: 1; excluded from the load: 0<li>Indexes: 5 created (async), 1 not created, 1 changed, 0 added<li>Foreign keys: 2 added after the data load, 0 stripped, 2 not created, 0 changed by a stored script<li>CHECK constraints: 1 on the source not carried, 1 on the target<li>Constraints the target does not enforce as the source does: 3<li>Views: 1 converted, 0 not created<li>Notes: 0 unsupported, 14 review needed, 7 recommendations</ul>
 <h2>Needs attention</h2>
-<ul><li><a href="#not-migrated">2 objects not migrated</a></ul>
+<ul><li><a href="#not-migrated">2 objects not migrated</a><li><a href="#t0001">app.items</a>: Review needed: 9 warnings<li><a href="#t0002">app.bookings</a>: Review needed: 5 warnings</ul>
 <h2>Tables (2)</h2>
 <div class="filters">
 <label>Search <input id="f-search" type="search" placeholder="table name"></label>

@@ -365,12 +365,16 @@ The report's header says how far Apply has gone:
 | **Applied before the app restarted** (`APPLIED_BEFORE_RESTART`) | The step was applied, but per-object results are not kept across a restart. |
 | **Schema Conversion was skipped** (`STEP_SKIPPED`) | You chose **Skip conversion & continue to Data Migration**: the report is the DDL the tool would apply. |
 
-A **skipped** object already existed on the target, and Apply left it as it was: the report
-describes the tool's DDL, not that object. The same goes, before you apply, for an object
-that already exists while **Skip if the object already exists** is chosen. The buttons are
-unavailable while an apply runs, so the report always includes its results. The columns
-you exclude in Data Migration ([Chapter 13](13-excluding-tables-and-columns.md)) are
-listed as they stand when you export.
+A **skipped** object is one Apply did not change. Either it already existed on the target
+and Apply left it as it was, so the report describes the tool's DDL, not that object; or
+Apply did not run its DDL (a table the tool does not create, or a Replace you did not
+confirm), and the report gives the reason. Before you apply, an object that already exists
+while **Skip if the object already exists** is chosen is described the same way, unless
+you edited its DDL: its own **Apply to target** replaces it, after you confirm. The
+buttons are unavailable while an apply runs, so the report always includes its results.
+The columns you exclude in Data Migration ([Chapter 13](13-excluding-tables-and-columns.md))
+are listed for the generated tables as they stand when you export; those on other tables
+are counted.
 
 **The JSON, for tools.** Its top-level keys are `format` and `format_version`, the header
 (`metadata`, `source`, `target`, `options`, `apply`, `scope`), `summary` (the counts),

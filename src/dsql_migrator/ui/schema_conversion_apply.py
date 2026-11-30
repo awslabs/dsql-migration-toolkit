@@ -19,6 +19,7 @@ primary key chosen -- is :mod:`dsql_migrator.core.ddl_text` (AS-7), whose every 
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -74,6 +75,7 @@ from dsql_migrator.core.ddl_text import (  # noqa: F401
     _INDENT_RE,
     _INDEX_KIND,
     _INDEX_LABEL_RE,
+    _KEPT_KEY_TYPE_RE,
     _KEY_DEFAULTS,
     _KEY_DEFAULT_STARTS,
     _KIND_WORDS,
@@ -97,6 +99,7 @@ from dsql_migrator.core.ddl_text import (  # noqa: F401
     _case_keywords,
     _column_clause,
     _column_list_elements,
+    _declares_kept_key,
     _describe_ddl,
     _first_create_table,
     _is_foreign_key_ddl,
@@ -171,7 +174,7 @@ class ObjectApplyResult:
     """The result of applying a single object: status plus an optional detail.
 
     ``ddl_digest`` is :func:`apply_unit_digest` of the statements this result is for (set
-    by :func:`run_schema_apply` on every result; empty when there were none), so a reader
+    by :func:`run_schema_apply` on every result, a unit with none included), so a reader
     can tell an object edited AFTER it was applied: an edit leaves the result in place,
     and the unit's digest then differs. It is not part of the result's value
     (``compare=False``): two results that say the same thing about an object are equal.
@@ -284,13 +287,20 @@ class ApplyObject:
     skip_reason: Optional[str] = None
 
 
+# What a unit with no statements digests to: the sha256 of no text, never "" -- a result
+# recorded with "" reads as "no digest", so a placeholder table Apply skipped would never
+# show that a stored script has since given it a CREATE TABLE.
+_EMPTY_UNIT_DIGEST = hashlib.sha256(b"").hexdigest()
+
+
 def apply_unit_digest(ddls: Sequence[str]) -> str:
     """The digest of one apply unit's statements (:attr:`ApplyObject.ddls`), in order:
-    :func:`~dsql_migrator.core.overlay_ledger.ddl_digest` of them joined by ``\\n;\\n``, or
-    ``""`` when there are none. Recorded on each :class:`ObjectApplyResult`; comparing
-    it with the digest of the object's current unit tells whether the DDL changed since
-    the object was applied. Pure."""
-    return ddl_digest("\n;\n".join(ddls)) or ""
+    :func:`~dsql_migrator.core.overlay_ledger.ddl_digest` of them joined by ``\\n;\\n``,
+    and the sha256 of no text when there are none (a table Apply skips as having no CREATE
+    DDL). Never empty, so a result always carries one. Recorded on each
+    :class:`ObjectApplyResult`; comparing it with the digest of the object's current unit
+    tells whether the DDL changed since the object was applied. Pure."""
+    return ddl_digest("\n;\n".join(ddls)) or _EMPTY_UNIT_DIGEST
 
 
 class TargetExistenceChecker(Protocol):

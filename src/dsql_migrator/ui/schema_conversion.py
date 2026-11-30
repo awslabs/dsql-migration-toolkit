@@ -480,7 +480,8 @@ def _stored_strategy_notes(
     # layout or age (a script stored by an earlier version, or before an index rename,
     # renders differently today but keys the table the same way) -- by the one reader of
     # it (primary_key_strategy_from_ddl), so the notes and anything that names the
-    # strategy agree. None: no strategy applies to the table, so there is nothing to swap.
+    # strategy agree. None: no strategy applies to the table, or the script declares its
+    # generated key in a form none produces (a uuid, a DEFAULT): there is nothing to swap.
     strategy = primary_key_strategy_from_ddl(table, stored)
     if strategy is None:
         return None
@@ -1301,6 +1302,12 @@ class SchemaConversionState:
         # at render, so a re-render during the build draws both buttons disabled instead
         # of re-enabling them. UI-thread only; never persisted.
         self.report_building: bool = False
+        # How many objects' "Apply to target" are running (each expansion has its own
+        # button). The step is not IN_PROGRESS then (only Apply all sets that), so the
+        # report buttons read this too: a report taken meanwhile would miss the object's
+        # result and record the Replace that path sets for the apply as the current setting.
+        # UI-thread only; never persisted.
+        self.object_applies_in_progress: int = 0
 
     def set_edited_target_ddl(self, object_name: str, ddl: str) -> None:
         """Record the user-edited target DDL for ``object_name``.
@@ -2408,7 +2415,18 @@ def build_schema_conversion_screen(
         (expansion, scroll position) is preserved. Problems are surfaced via
         notifications rather than a page-level error render. Returns the result,
         or ``None`` when the apply could not be attempted.
+
+        ``conv_state.object_applies_in_progress`` counts it for the whole call, set before
+        its first await -- so also across the Replace its callers set around it -- and the
+        conversion report waits for it as for Apply all.
         """
+        conv_state.object_applies_in_progress += 1
+        try:
+            return await _apply_object_inline(object_name)
+        finally:
+            conv_state.object_applies_in_progress -= 1
+
+    async def _apply_object_inline(object_name: str) -> "Optional[ObjectApplyResult]":
         from nicegui import context as _ctx
         from nicegui import run as _run
 
@@ -2514,6 +2532,12 @@ def build_schema_conversion_screen(
         if status is StepStatus.IN_PROGRESS:
             ui.notify(f"{_REPORT_WAIT_FOR_APPLY}.", type="info")
             _refresh_view()
+            return
+        if conv_state.object_applies_in_progress:
+            # One object's Apply to target is running. No refresh here: a redraw would also
+            # redraw that object's busy Apply button as idle. The click left both report
+            # buttons disabled, and the apply's own closing refresh enables them.
+            ui.notify(f"{_REPORT_WAIT_FOR_APPLY}.", type="info")
             return
         tables, views = _scope(scope)
         conv_state.report_building = True
@@ -4124,7 +4148,10 @@ def _render_browser_and_preview(
             _render_report_export(
                 ui,
                 on_export_report,
-                apply_in_progress=apply_in_progress,
+                # Apply all (the step IN_PROGRESS) or one object's Apply to target.
+                apply_in_progress=(
+                    apply_in_progress or conv_state.object_applies_in_progress > 0
+                ),
                 building=conv_state.report_building,
             )
         ui.button(  # type: ignore[attr-defined]

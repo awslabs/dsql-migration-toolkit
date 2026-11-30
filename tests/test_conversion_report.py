@@ -1206,3 +1206,203 @@ def test_note_record_kind_defaults_to_loss() -> None:
         object_name="t", classification=Classification.MANUAL, message="m"
     )
     assert cr._note(note).kind is ConversionNoteKind.LOSS
+
+
+# ---------------------------------------------------------------------------------------
+# Review follow-up (2026-11-30): Needs attention, the edited key, the Skip-mode note
+# ---------------------------------------------------------------------------------------
+
+
+def _attention(html_text: str) -> str:
+    """The Needs attention section of a rendered report."""
+    return html_text.split("<h2>Needs attention</h2>\n", 1)[1].split("<h2>Tables", 1)[0]
+
+
+def _attention_tile(html_text: str) -> str:
+    (tile,) = re.findall(r'<div class="tile [^"]+"><b>[\d,]+</b>objects needing attention</div>',
+                         html_text)
+    return tile
+
+
+def test_needs_attention_lists_tables_graded_review_needed() -> None:
+    """A table graded Review needed (the caption's amber chip) is on the Needs attention
+    list, linked to its section, and its tile counts it in the warning tone. Before, the list
+    took only tables not created, Unsupported losses, views not created and objects not
+    migrated, and said "Nothing needs manual work." over a lost CHECK, a dropped zero-date
+    default on a NOT NULL column and a TINYINT(1) review note, with a green 0 tile."""
+    check = TableDef(
+        name="shop.t", columns=[_pk(), ColumnDef(name="n", mysql_type="int")],
+        primary_key=["id"],
+        check_constraints=[CheckConstraintDef(name="chk_n", expression="(`n` > 0)")],
+    )
+    zero_date = TableDef(
+        name="shop.orders",
+        columns=[
+            _pk(),
+            ColumnDef(name="flag", mysql_type="tinyint(1)"),
+            ColumnDef(name="placed", mysql_type="datetime", nullable=False,
+                      default="0000-00-00 00:00:00"),
+        ],
+        primary_key=["id"],
+    )
+    for table in (check, zero_date):
+        record = _one(table)
+        assert record.status is cr.TableStatus.CONVERTED
+        assert record.severity is Classification.MANUAL, table.name
+        html_text = cr.render_report_html(cr.ReportHeader(MYSQL), [record])
+        section = _attention(html_text)
+        assert f'<a href="#t0001">{table.name}</a>: Review needed: ' in section, section
+        assert "Nothing needs manual work" not in html_text
+        assert cr.NOTHING_TO_ATTEND not in html_text
+        assert _attention_tile(html_text) == (
+            '<div class="tile tile-warn"><b>1</b>objects needing attention</div>'
+        )
+
+
+def test_needs_attention_lists_failed_applies_and_changes_since_apply() -> None:
+    """A failed apply blocks (red tile) and a DDL changed since it was applied is to review:
+    both are listed even for a table whose notes need nothing, and a view's too."""
+    plain = TableDef(name="shop.t", columns=[_pk()], primary_key=["id"])
+    assert _one(plain).severity is Classification.AUTO
+    failed = _one(plain, apply={"shop.t": cr.ObjectApply("FAILED", detail="TABLE shop.t: boom")})
+    html_text = cr.render_report_html(cr.ReportHeader(MYSQL), [failed])
+    assert '<a href="#t0001">shop.t</a>: apply failed: TABLE shop.t: boom' in _attention(
+        html_text
+    )
+    assert _attention_tile(html_text).startswith('<div class="tile tile-bad"><b>1</b>')
+
+    changed = _one(plain, apply={
+        "shop.t": cr.ObjectApply("CREATED", detail="Created.", changed_since_apply=True)
+    })
+    view = cr.view_record(
+        ViewConversion(view="shop.v", target_ddl='CREATE VIEW "shop"."v" AS SELECT 1',
+                       auto_converted=True),
+        applied_ddl='CREATE VIEW "shop"."v" AS SELECT 1',
+        apply=cr.ObjectApply("FAILED", detail="VIEW shop.v: boom"),
+    )
+    html_text = cr.render_report_html(cr.ReportHeader(MYSQL), [changed], [view])
+    section = _attention(html_text)
+    # What blocks comes first, then what to review.
+    assert section.index('href="#v0001">shop.v</a>: apply failed') < section.index(
+        'href="#t0001">shop.t</a>: changed since applied'
+    ), section
+    assert _attention_tile(html_text).startswith('<div class="tile tile-bad"><b>2</b>')
+
+
+def test_needs_attention_with_nothing_to_list_claims_only_what_it_checked() -> None:
+    plain = TableDef(name="shop.t", columns=[_pk()], primary_key=["id"])
+    html_text = cr.render_report_html(cr.ReportHeader(MYSQL), [_one(plain)])
+    assert f"<p>{cr.NOTHING_TO_ATTEND}" in _attention(html_text)
+    assert "Nothing needs manual work" not in html_text
+    assert _attention_tile(html_text) == (
+        '<div class="tile tile-ok"><b>0</b>objects needing attention</div>'
+    )
+    # Objects not migrated alone block, and the tile counts each of them.
+    trigger = cr.NotMigratedRecord(
+        cr.NotMigratedKind.TRIGGER, "shop.trg", cr.NotMigratedFrom.CONVERSION
+    )
+    html_text = cr.render_report_html(
+        cr.ReportHeader(MYSQL), [_one(plain)], not_migrated=[trigger, trigger]
+    )
+    assert "2 objects not migrated" in _attention(html_text)
+    assert _attention_tile(html_text).startswith('<div class="tile tile-bad"><b>2</b>')
+
+
+def _uuid_key_script() -> "tuple[TableDef, str]":
+    table = TableDef(
+        name="shop.orders", columns=[_pk(), ColumnDef(name="n", mysql_type="int")],
+        primary_key=["id"], auto_increment_column="id",
+    )
+    script = (
+        'CREATE SCHEMA IF NOT EXISTS "shop";\n\n'
+        'CREATE TABLE "shop"."orders" (\n'
+        '  "id" UUID NOT NULL DEFAULT gen_random_uuid(),\n'
+        '  "n" INT,\n'
+        '  PRIMARY KEY ("id")\n'
+        ");"
+    )
+    return table, script
+
+
+def test_a_stored_key_no_strategy_produces_is_never_called_keep_source_pk() -> None:
+    """An edit that makes the AUTO_INCREMENT key a uuid the target generates is no key
+    strategy: the report names none (not "Keep source PK", the label the picker's Keep tile
+    has), says the stored script declares it, and carries no Keep note that the target
+    will NOT generate it. Before, any key without an identity read as KEEP_INTEGER."""
+    table, script = _uuid_key_script()
+    record = _one(table, edits={"shop.orders": script})
+    key = record.primary_key
+    assert key.strategy is None
+    assert key.default_strategy is PrimaryKeyStrategy.IDENTITY_WITH_CACHE
+    messages = [note.message for note in record.all_notes]
+    assert not any("WITHOUT the source's value generation" in m for m in messages), messages
+    html_text = cr.render_report_html(cr.ReportHeader(MYSQL), [record])
+    assert "Keep source PK" not in html_text
+    assert (
+        "generated column id: as your stored script declares it (the default is "
+        "Server-generated (IDENTITY))" in html_text
+    )
+    assert "with no key strategy" in html_text
+    # The picker's own Keep script is still read as kept, with its note.
+    kept = render_target_ddl(build_keep_conversion(SchemaConverter(), table))
+    record = _one(table, edits={"shop.orders": kept})
+    assert record.primary_key.strategy is PrimaryKeyStrategy.KEEP_INTEGER
+    assert any(
+        "WITHOUT the source's value generation" in note.message for note in record.all_notes
+    )
+
+
+def test_the_skip_mode_note_of_an_edited_object_says_its_own_apply_replaces_it() -> None:
+    """Before Apply, under Skip mode, an object that exists on the target is told what Apply
+    does with it. Apply all leaves it as it is; so does its own Apply to target -- except for
+    an object whose DDL is a stored script, which that button replaces after a confirmation
+    (_apply_should_replace: an edit forces Replace). The note says so for such an object."""
+    from dsql_migrator.ui.schema_conversion_apply import ApplyMode, _apply_should_replace
+
+    assert _apply_should_replace(apply_mode=ApplyMode.SKIP_IF_EXISTS, edited=True)
+    assert not _apply_should_replace(apply_mode=ApplyMode.SKIP_IF_EXISTS, edited=False)
+    table = TableDef(name="shop.t", columns=[_pk(), ColumnDef(name="n", mysql_type="int")],
+                     primary_key=["id"])
+    script = 'CREATE TABLE "shop"."t" ("id" INT NOT NULL, "n" BIGINT, PRIMARY KEY ("id"));'
+    edited = _one(table, edits={"shop.t": script}, exists={"shop.t": True})
+    assert edited.ddl_source is cr.DdlSource.STORED_SCRIPT
+    assert edited.apply == cr.ObjectApply(
+        cr.NOT_APPLIED, detail=cr.SKIP_MODE_EXISTING_EDITED_NOTE
+    )
+    assert "Apply to target replaces it" in cr.SKIP_MODE_EXISTING_EDITED_NOTE
+    assert _one(table, exists={"shop.t": True}).apply.detail == cr.SKIP_MODE_EXISTING_NOTE
+    # Replace mode: no note; an edited view the same way as a table.
+    assert _one(table, edits={"shop.t": script}, exists={"shop.t": True},
+                apply_mode="REPLACE").apply == cr.ObjectApply()
+    view = ViewConversion(view="shop.v", target_ddl='CREATE VIEW "shop"."v" AS SELECT 1',
+                          auto_converted=True)
+    edited_view = cr.view_record(view, applied_ddl='CREATE VIEW "shop"."v" AS SELECT 2',
+                                 stored_script=True, exists_on_target=True)
+    assert edited_view.apply.detail == cr.SKIP_MODE_EXISTING_EDITED_NOTE
+    plain_view = cr.view_record(view, applied_ddl=view.target_ddl, exists_on_target=True)
+    assert plain_view.apply.detail == cr.SKIP_MODE_EXISTING_NOTE
+
+
+def test_exclusions_outside_the_scope_are_counted_not_called_none() -> None:
+    header = cr.ReportHeader(MYSQL)
+    plain = _one(TableDef(name="shop.t", columns=[_pk()], primary_key=["id"]))
+    only_outside = cr.ColumnExclusions(cr.ExclusionState.NONE, outside_scope=3)
+    html_text = cr.render_report_html(header, [plain], column_exclusions=only_outside)
+    assert "None on the generated tables; 3 columns on other tables (as of this export" in (
+        html_text
+    )
+    assert "<p>None on the generated tables; 3 columns on other tables." in html_text
+    assert "None set" not in html_text
+    data = json.loads(cr.render_report_json(header, [plain], column_exclusions=only_outside))
+    assert data["column_exclusions"] == {"state": "NONE", "outside_scope": 3}
+    both = cr.ColumnExclusions(
+        cr.ExclusionState.SET, (cr.ExcludedColumn("shop.t", "id", ()),), outside_scope=1
+    )
+    html_text = cr.render_report_html(header, [plain], column_exclusions=both)
+    assert "1 column; 1 column on other tables (as of this export" in html_text
+    assert "<p>Also excluded: 1 column on other tables." in html_text
+    none = cr.ColumnExclusions(cr.ExclusionState.NONE)
+    assert "<p>None set." in cr.render_report_html(header, [plain], column_exclusions=none)
+    assert json.loads(cr.render_report_json(header, [plain], column_exclusions=none))[
+        "column_exclusions"
+    ] == {"state": "NONE"}

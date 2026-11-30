@@ -259,28 +259,47 @@ def _column_exclusions(
     """The Data Migration column exclusions of the report's tables, as of now, and per
     table ``{column: what the overlay drops for it}``.
 
-    The excluded set is the one every path uses (``effective_lob_exclusions``: the stored
-    set minus key columns), judged against the same applied conversions as the report. The
-    overlay of a column is what ``build_overlay_statements`` runs for it on the applied
+    The excluded set is the one every path uses (``effective_lob_exclusions``' rule: the
+    stored set minus key columns), judged against the same applied conversions as the
+    report. It is computed here from the state's lock-guarded reads (the stored set, the CDC
+    message keys) rather than by ``effective_lob_exclusions``, which also asks the state for
+    its LIVE exclusion inputs: that runs the Data Migration screen's resolver, which reads
+    the Schema Conversion state as it is NOW and may convert the whole inventory -- in this
+    worker, for a result the report would discard. The excluded columns of tables outside
+    ``tables`` are counted (``outside_scope``), so NONE is never read as "none at all".
+
+    The overlay of a column is what ``build_overlay_statements`` runs for it on the applied
     DDL's facts: nothing for an omit-only (legacy) entry, a column Aurora DSQL computes,
     a column the DDL lacks or a table the tool does not create. Anything that cannot be
     read makes the section UNREADABLE, never NONE."""
     try:
+        from dsql_migrator.core.column_exclusion import (
+            build_exclusion_context,
+            effective_exclusions,
+        )
         from dsql_migrator.core.exclusion_overlay import (
             OverlayRefusedError,
             build_overlay_statements,
             ddl_column_facts,
         )
-        from dsql_migrator.ui.data_migration._exclusion_models import (
-            effective_lob_exclusions,
-        )
 
-        effective = effective_lob_exclusions(
-            state, inventory, applied_conversions=applied,
-            preserve_foreign_keys=preserve_foreign_keys,
-        )
+        stored = state.lob_exclusions()
+        if inventory is None or not getattr(inventory, "tables", None):
+            effective = {table: frozenset(cols) for table, cols in stored.items() if cols}
+        else:
+            message_keys_of = getattr(state, "cdc_message_key_columns", None)
+            context = build_exclusion_context(
+                inventory,
+                applied,
+                message_key_columns=message_keys_of() if callable(message_keys_of) else None,
+                preserve_foreign_keys=preserve_foreign_keys,
+                focus_tables=stored.keys(),
+            )
+            effective = dict(effective_exclusions(stored, context).columns)
         legacy_of = getattr(state, "legacy_exclusions", None)
         legacy = legacy_of() if callable(legacy_of) else {}
+        in_scope = set(tables)
+        outside = sum(len(cols) for table, cols in effective.items() if table not in in_scope)
         by_table: dict[str, dict[str, tuple[str, ...]]] = {}
         rows: list[cr.ExcludedColumn] = []
         for table in tables:
@@ -310,7 +329,7 @@ def _column_exclusions(
         logger.warning("conversion report: column exclusions unreadable: %r", exc)
         return cr.ColumnExclusions(cr.ExclusionState.UNREADABLE), {}
     state_code = cr.ExclusionState.SET if rows else cr.ExclusionState.NONE
-    return cr.ColumnExclusions(state_code, tuple(rows)), by_table
+    return cr.ColumnExclusions(state_code, tuple(rows), outside_scope=outside or None), by_table
 
 
 def conversion_report_download(
