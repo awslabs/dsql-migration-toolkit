@@ -366,3 +366,99 @@ def test_mysql_only_rewrites_do_not_run_for_a_pg_source() -> None:
     result = QueryConverter(source_type=SourceType.POSTGRES).convert(sql)
     assert result.converted_sql is not None
     assert not any(w.code == CODE_ON_DUPLICATE_KEY_UPDATE for w in result.warnings)
+
+
+# ---------------------------------------------------------------------------
+# Savepoints: SAVEPOINT / RELEASE [SAVEPOINT] / ROLLBACK TO [SAVEPOINT] pass through
+# ---------------------------------------------------------------------------
+
+
+def _convert_as(source: str, sql: str) -> QueryConversionResult:
+    from dsql_migrator.core.models import SourceType
+
+    source_type = SourceType.POSTGRES if source == "postgres" else SourceType.MYSQL
+    return QueryConverter(source_type=source_type).convert(sql)
+
+
+@pytest.mark.parametrize("source", ["mysql", "postgres"])
+@pytest.mark.parametrize("sql", ["SAVEPOINT sp1", "savepoint sp1", "SAVEPOINT sp1;"])
+def test_savepoint_passes_through(source: str, sql: str) -> None:
+    # sqlglot read it as a column aliased sp1 -- SAVEPOINT AS sp1, refused by Aurora DSQL --
+    # and graded it AUTO (on MySQL also with a bogus mixed-case-name note).
+    result = _convert_as(source, sql)
+    assert result.converted_sql == "SAVEPOINT sp1"
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+    assert result.statement_kind is StatementKind.OTHER
+
+
+@pytest.mark.parametrize("source", ["mysql", "postgres"])
+@pytest.mark.parametrize("sql", ["RELEASE SAVEPOINT sp1", "RELEASE sp1", "release savepoint sp1"])
+def test_release_savepoint_passes_through(source: str, sql: str) -> None:
+    # RELEASE SAVEPOINT sp1 did not parse at all, and RELEASE sp1 became RELEASE AS sp1.
+    result = _convert_as(source, sql)
+    assert result.converted_sql == "RELEASE SAVEPOINT sp1"
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+    assert result.statement_kind is StatementKind.OTHER
+
+
+def test_mysql_savepoint_name_is_folded_to_lower_case() -> None:
+    # MySQL compares savepoint names regardless of case, so `Sp1` and a later sp1 are one
+    # savepoint there; written "Sp1" and sp1 they would be two on Aurora DSQL.
+    assert _convert_as("mysql", "SAVEPOINT `Sp1`").converted_sql == 'SAVEPOINT "sp1"'
+    assert _convert_as("mysql", "SAVEPOINT `Sp 1`").converted_sql == 'SAVEPOINT "sp 1"'
+    assert _convert_as("mysql", "SAVEPOINT Sp1").converted_sql == "SAVEPOINT sp1"
+    assert _convert_as("mysql", "RELEASE SAVEPOINT `Sp1`").converted_sql == 'RELEASE SAVEPOINT "sp1"'
+    # ROLLBACK TO names the same savepoint, so it is folded the same way.
+    assert _convert_as("mysql", "ROLLBACK TO SAVEPOINT `Sp1`").converted_sql == 'ROLLBACK TO "sp1"'
+    result = _convert_as("mysql", "START TRANSACTION; SAVEPOINT `Sp1`; RELEASE SAVEPOINT sp1; COMMIT")
+    assert result.converted_sql == 'BEGIN; SAVEPOINT "sp1"; RELEASE SAVEPOINT sp1; COMMIT'
+    assert result.classification is Classification.AUTO
+
+
+def test_pg_savepoint_name_keeps_its_case() -> None:
+    # PostgreSQL's own rule: a quoted name keeps its case, an unquoted one PostgreSQL folds.
+    assert _convert_as("postgres", 'SAVEPOINT "Sp1"').converted_sql == 'SAVEPOINT "Sp1"'
+    assert _convert_as("postgres", 'RELEASE "Sp1"').converted_sql == 'RELEASE SAVEPOINT "Sp1"'
+    assert _convert_as("postgres", 'ROLLBACK TO "Sp1"').converted_sql == 'ROLLBACK TO "Sp1"'
+    assert _convert_as("postgres", "SAVEPOINT Sp1").converted_sql == "SAVEPOINT Sp1"
+
+
+@pytest.mark.parametrize("source", ["mysql", "postgres"])
+def test_transaction_block_with_savepoints(source: str) -> None:
+    sql = "BEGIN; SAVEPOINT a; UPDATE t SET x = 1; RELEASE a; ROLLBACK TO SAVEPOINT a; COMMIT"
+    result = _convert_as(source, sql)
+    assert result.converted_sql == (
+        "BEGIN; SAVEPOINT a; UPDATE t SET x = 1; RELEASE SAVEPOINT a; ROLLBACK TO a; COMMIT"
+    )
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize("source", ["mysql", "postgres"])
+@pytest.mark.parametrize(
+    "sql", ["ROLLBACK TO SAVEPOINT sp1", "ROLLBACK TO sp1", "ROLLBACK WORK TO SAVEPOINT sp1"]
+)
+def test_rollback_to_savepoint_still_converts(source: str, sql: str) -> None:
+    result = _convert_as(source, sql)
+    assert result.converted_sql == "ROLLBACK TO sp1"
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize("source", ["mysql", "postgres"])
+def test_release_and_savepoint_stay_identifiers(source: str) -> None:
+    # Only a whole SAVEPOINT / RELEASE statement is read as one: columns of those names,
+    # and a statement that only starts with the word, are read as before.
+    sql = "SELECT release, savepoint FROM t WHERE release = 1"
+    result = _convert_as(source, sql)
+    assert result.converted_sql == sql
+    assert result.statement_kind is StatementKind.SELECT
+    assert _convert_as(source, "SAVEPOINT a b").classification is Classification.MANUAL
+
+
+@pytest.mark.parametrize("source", ["mysql", "postgres"])
+def test_savepoint_keeps_its_comments(source: str) -> None:
+    result = _convert_as(source, "/* step 2 */ SAVEPOINT sp1 -- before the batch")
+    assert result.converted_sql == "/* step 2 */ /* before the batch */ SAVEPOINT sp1"

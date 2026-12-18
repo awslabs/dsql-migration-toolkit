@@ -4,5 +4,6 @@
   "SELECT u.`id` FROM `users` AS u JOIN `orders` AS o ON o.`user_id` = u.`id` WHERE u.`id` = 7 FOR UPDATE",
   "SELECT `id` FROM `orders` WHERE `total` > 100 FOR UPDATE",
   "SELECT IFNULL(`email`, 'n/a') AS email, CONCAT(`status`, '!') AS tag FROM `users` LIMIT 10, 5",
-  "SELECT `id`, `total` FROM `orders` ORDER BY `placed_at` DESC LIMIT 20"
+  "SELECT `id`, `total` FROM `orders` ORDER BY `placed_at` DESC LIMIT 20",
+  "SAVEPOINT `sp1`"
 ]

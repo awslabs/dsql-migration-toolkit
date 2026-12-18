@@ -31,3 +31,8 @@ class:     AUTO
 original:  SELECT `id`, `total` FROM `orders` ORDER BY `placed_at` DESC LIMIT 20
 converted: SELECT "id", "total" FROM "orders" ORDER BY "placed_at" DESC NULLS LAST LIMIT 20
 class:     AUTO
+
+# query 6
+original:  SAVEPOINT `sp1`
+converted: SAVEPOINT "sp1"
+class:     AUTO

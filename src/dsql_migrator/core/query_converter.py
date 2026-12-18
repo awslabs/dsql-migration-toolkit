@@ -55,6 +55,7 @@ from typing import Callable, Optional, Sequence
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.postgres import Postgres
 from sqlglot.tokens import TokenType
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -2241,6 +2242,62 @@ def _inventory_columns(
     return columns
 
 
+class _SavepointStatements:
+    """Parser mixin: ``SAVEPOINT name`` and ``RELEASE [SAVEPOINT] name`` read as the
+    statements they are. sqlglot reads either as a column aliased by the name (``SAVEPOINT
+    AS sp1``), and ``RELEASE SAVEPOINT sp1`` not at all; each is written as Aurora DSQL runs
+    it, ``SAVEPOINT name`` / ``RELEASE SAVEPOINT name``. A statement that only starts with
+    one of the words (a column named ``release``) is read as before.
+
+    ``FOLD_SAVEPOINT_NAMES``: the source compares savepoint names regardless of case (MySQL),
+    so each name -- a ``ROLLBACK TO``'s too -- is written in lower case, and a quoted
+    ``Sp1`` and a later ``sp1`` stay one savepoint on Aurora DSQL."""
+
+    FOLD_SAVEPOINT_NAMES = False
+
+    def _parse_statement(self) -> "Optional[exp.Expression]":
+        start = self._index
+        word = self._curr.text.upper() if self._curr.token_type == TokenType.VAR else ""
+        if word in ("SAVEPOINT", "RELEASE"):
+            self._advance()
+            following = self._curr.text.upper() if self._curr.token_type == TokenType.VAR else ""
+            if word == "RELEASE" and following == "SAVEPOINT":
+                self._advance()  # RELEASE [SAVEPOINT] name
+            name = self._parse_id_var(any_token=False)
+            if name is not None and (not self._curr or self._curr.token_type == TokenType.SEMICOLON):
+                text = name.name.lower() if self.FOLD_SAVEPOINT_NAMES else name.name
+                written = exp.to_identifier(text, quoted=name.quoted).sql(dialect=_POSTGRES)
+                command = exp.Command(
+                    this="SAVEPOINT" if word == "SAVEPOINT" else "RELEASE SAVEPOINT",
+                    expression=exp.Literal.string(written),
+                )
+                read = self._tokens[start : self._index]
+                command.add_comments([comment for token in read for comment in token.comments or ()])
+                return command
+            self._retreat(start)
+        statement = super()._parse_statement()
+        savepoint = statement.args.get("savepoint") if isinstance(statement, exp.Rollback) else None
+        if self.FOLD_SAVEPOINT_NAMES and isinstance(savepoint, exp.Identifier):
+            savepoint.set("this", savepoint.name.lower())
+        return statement
+
+
+class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
+    """MySQL as the Query Converter reads it: :data:`MYSQL_EXPRESSION_DIALECT` (a view's
+    semantics) plus the savepoint statements, their names folded to lower case."""
+
+    class Parser(_SavepointStatements, MYSQL_EXPRESSION_DIALECT.Parser):
+        FOLD_SAVEPOINT_NAMES = True
+
+
+class _PostgresQueryDialect(Postgres):
+    """PostgreSQL as the Query Converter reads it: the savepoint statements, their names
+    kept as PostgreSQL reads them."""
+
+    class Parser(_SavepointStatements, Postgres.Parser):
+        pass
+
+
 class QueryConverter:
     """Converts source DML/SELECT to DSQL PostgreSQL and flags lock anti-patterns.
 
@@ -2323,7 +2380,7 @@ class QueryConverter:
         # SQL_NO_CACHE ... after a SELECT, which sqlglot refuses or reads as a table or a
         # column: the parse is of the statement without them.
         parsed, modifiers = (sql, []) if self._is_postgres else _without_dml_modifiers(sql)
-        read = _POSTGRES if self._is_postgres else MYSQL_EXPRESSION_DIALECT
+        read = _PostgresQueryDialect if self._is_postgres else _MySqlQueryDialect
         mysql57 = False
         try:
             tree = sqlglot.parse_one(parsed, read=read)
