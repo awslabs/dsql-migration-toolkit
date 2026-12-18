@@ -2796,6 +2796,34 @@ def network_type_plugin_refusal(
     )
 
 
+def network_type_unconfirmed_notice(
+    tables: "Iterable[str]", *, sink_plugin: object = None
+) -> "Optional[str]":
+    """What the Start CDC section says, without refusing, about captured tables whose applied
+    DDL gives them a column of one of :data:`NETWORK_COLUMN_TYPES` while the target catalog
+    it last read does not hold them, on a stack whose sink plugin is ``sink_plugin`` (older
+    than :data:`NETWORK_TYPE_MIN_PLUGIN_VERSION`, or not identified), or ``None``. Pure.
+
+    Such a table may be one 0.1.591 or earlier created with that column as text, which any
+    plugin streams, so only the target as it is decides: Start CDC reads its network-address
+    columns before it starts and refuses the table then (:func:`network_type_plugin_refusal`).
+    The text names the tables (at most five, :func:`_bounded_names`) and the deployed plugin."""
+    names = list(dict.fromkeys(tables))
+    if not names or plugin_streams_network_types(sink_plugin):
+        return None
+    one = len(names) == 1
+    return (
+        f"The applied Schema Conversion DDL gives {_bounded_names(names)} an inet, cidr, "
+        f"macaddr or macaddr8 column, but the Aurora DSQL catalog this step last read does not "
+        f"hold {'it' if one else 'them'}. A CDC sink plugin older than "
+        f"{NETWORK_TYPE_MIN_PLUGIN_VERSION} cannot stream such a column, while a text column "
+        "(as 0.1.591 and earlier created these types) streams on any plugin. "
+        f"{deployed_sink_plugin_sentence(sink_plugin)} Start CDC reads the column types on "
+        f"Aurora DSQL before it starts, and refuses {'the table' if one else 'such a table'} "
+        "only if it has such a column there."
+    )
+
+
 def deployed_sink_plugin_sentence(sink_plugin: object) -> str:
     """"This CDC infrastructure was deployed with sink plugin v<N>." -- or, for ``None`` or a
     value this version cannot identify, "... with a sink plugin this version cannot identify."

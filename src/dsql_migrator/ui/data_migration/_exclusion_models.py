@@ -1619,6 +1619,21 @@ def cdc_capture_exclusions(
     )
 
 
+def cdc_uncaptured_columns(capture: CdcCaptureExclusions) -> "dict[str, frozenset[str]]":
+    """``{table: columns}`` CDC does not send for the captured tables of ``capture``
+    (:func:`cdc_capture_exclusions`): the column exclusions and the STORED generated columns
+    of its structured set, by source name. An entry a stack kept on the 0.1.561 form may not
+    match exactly (``capture.inexact``) is left out, so it still counts as sent. Pure.
+
+    The network-type checks read it (``_models.cdc_network_type_tables``): Debezium never
+    sends such a column, so the sink never binds a value for it."""
+    inexact = set(capture.inexact)
+    return {
+        table: frozenset(c for c in columns if f"{table}.{c}" not in inexact)
+        for table, columns in capture.structured.items()
+    }
+
+
 def applied_conversions_of(migration_state) -> "Optional[Mapping[str, object]]":
     """The applied Schema Conversion recorded on ``migration_state`` (``None`` when there is
     none to read, e.g. a test double)."""

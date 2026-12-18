@@ -129,11 +129,13 @@ from dsql_migrator.ui.data_migration._models import (
     missing_column_block_reason,
     capture_exclusion_mismatch,
     cdc_capture_exclusions,
+    cdc_uncaptured_columns,
     CAPTURE_SIZE_REMEDY_UNLOCKED,
     CDC_TABLE_LIST_HEADER,
     CDC_TABLE_LIST_WORST_CASE_HEADER,
     CDC_TOPIC_NAME_HEADER,
     CDC_NETWORK_TYPE_HEADER,
+    CDC_NETWORK_TYPE_UNCONFIRMED_HEADER,
     capture_ambiguity_warning,
     cdc_partition_map_worst_case,
     cdc_pre_load_table_list_routes,
@@ -143,6 +145,7 @@ from dsql_migrator.ui.data_migration._models import (
     cdc_topic_name_refused,
     cdc_network_type_refusal,
     cdc_network_type_tables,
+    cdc_network_type_unconfirmed,
     stored_exclusion_block_reason,
     stored_exclusion_issues,
     format_column_exclude_list,
@@ -4130,18 +4133,31 @@ def _render_cdc_start_button(
             _topic_refusal, migration_state, job_manager,
             _table_lock(migration_state, job_manager, session), deploy=False,
         )
-    # ...and a captured table with an inet, cidr, macaddr or macaddr8 column must be one the
-    # deployed stack's sink plugin streams (v58 or later; Start CDC keeps the plugin).
-    _network_context = _network_type_context(migration_state, deploy=False)
+    # ...and a captured table with an inet, cidr, macaddr or macaddr8 column CDC sends must be
+    # one the deployed stack's sink plugin streams (v58 or later; Start CDC keeps the plugin).
+    # On PostgreSQL a table judged by its applied DDL alone (the catalog read does not hold
+    # it) is not refused here: it may be one 0.1.591 created as text, and Start CDC reads the
+    # live target before it starts -- the warning below says so.
+    _network_context = _network_type_context(
+        migration_state, deploy=False, uncaptured=cdc_uncaptured_columns(_capture)
+    )
+    _network_catalog_only = _network_type_live_read_decides(session)
     _network_refusal = cdc_network_type_refusal(
-        [t.name for t in _captured_now], **_network_context
+        [t.name for t in _captured_now], **_network_context,
+        catalog_only=_network_catalog_only,
     )
     if _network_refusal:
         _network_refusal = _network_type_hold_remedy(
             _network_refusal, migration_state, job_manager,
             _table_lock(migration_state, job_manager, session),
             [t.name for t in _captured_now], _network_context,
+            catalog_only=_network_catalog_only,
         )
+    _network_unconfirmed = (
+        cdc_network_type_unconfirmed([t.name for t in _captured_now], **_network_context)
+        if _network_catalog_only
+        else None
+    )
     # A source column the target certainly lacks: the sink would dead-letter every change
     # to it (42703). Checked HERE as well as at Deploy, because Attach (which moves no data)
     # does not check it and the DDL can change between Deploy and Start. Not tied to any
@@ -4172,6 +4188,11 @@ def _render_cdc_start_button(
         render_notice(ui, tone="error", header=CDC_TOPIC_NAME_HEADER, body=_topic_refusal)
     elif _network_refusal and not prereq_block:
         render_notice(ui, tone="error", header=CDC_NETWORK_TYPE_HEADER, body=_network_refusal)
+    if _network_unconfirmed and not prereq_block:
+        render_notice(
+            ui, tone="warning", header=CDC_NETWORK_TYPE_UNCONFIRMED_HEADER,
+            body=_network_unconfirmed,
+        )
     _ambiguity = capture_ambiguity_warning(_capture)
     if _ambiguity:
         render_notice(ui, tone="warning", header="CDC capture needs attention", body=_ambiguity)
@@ -5003,10 +5024,12 @@ def _judged_sink_plugin(migration_state, *, deploy: bool) -> object:
     return getattr(migration_state, "cdc_deployed_plugin_version", None)
 
 
-def _network_type_context(migration_state, *, deploy: bool) -> "dict[str, object]":
+def _network_type_context(
+    migration_state, *, deploy: bool, uncaptured: "Optional[Mapping[str, object]]" = None
+) -> "dict[str, object]":
     """The keywords of every network-type check of the CDC step
-    (:func:`cdc_network_type_refusal`, :func:`cdc_pre_load_network_type_warning`). Pure apart
-    from the state reads.
+    (:func:`cdc_network_type_refusal`, :func:`cdc_network_type_unconfirmed`,
+    :func:`cdc_pre_load_network_type_warning`). Pure apart from the state reads.
 
     - ``sink_plugin``: as :func:`_topic_name_context` judges it (``deploy``: the bundled
       plugin; else the deployed stack's, which Start CDC and Retry CDC keep).
@@ -5014,23 +5037,55 @@ def _network_type_context(migration_state, *, deploy: bool) -> "dict[str, object
       ``live_column_types``: the target catalog's column types
       (``live_target_column_types``) -- read only when ``sink_plugin`` cannot stream such a
       column; otherwise ``{}`` and ``None``, since there is nothing to judge.
+    - ``uncaptured``: the columns CDC does not send for the judged tables
+      (:func:`_network_uncaptured`: their column exclusions and STORED generated columns), as
+      the caller passes it (``None``: none known), which no check counts.
     """
     from dsql_migrator.core.cdc import plugin_streams_network_types
 
     sink_plugin = _judged_sink_plugin(migration_state, deploy=deploy)
     if plugin_streams_network_types(sink_plugin):
-        return {"sink_plugin": sink_plugin, "applied": {}, "live_column_types": None}
+        return {
+            "sink_plugin": sink_plugin, "applied": {}, "live_column_types": None,
+            "uncaptured": None,
+        }
     applied_getter = getattr(migration_state, "applied_conversions", None)
     live_getter = getattr(migration_state, "live_target_column_types", None)
     return {
         "sink_plugin": sink_plugin,
         "applied": applied_getter()[0] if callable(applied_getter) else {},
         "live_column_types": live_getter() if callable(live_getter) else None,
+        "uncaptured": uncaptured,
     }
 
 
+def _network_uncaptured(migration_state, inventory, tables) -> "dict[str, frozenset[str]]":
+    """``{table: columns}`` CDC does not send for ``tables`` (the captured or selected
+    tables): the column exclusions and STORED generated columns of their capture
+    (:func:`cdc_capture_exclusions`, :func:`cdc_uncaptured_columns`), which the network-type
+    checks do not count. Pure apart from the state reads; ``{}`` without an inventory."""
+    if inventory is None or not tables:
+        return {}
+    return cdc_uncaptured_columns(cdc_capture_exclusions(migration_state, inventory, tables))
+
+
+def _network_type_live_read_decides(session) -> bool:
+    """Does Start CDC read the live target's network-address columns for this session
+    (:func:`_live_network_type_context`: a PostgreSQL source)? Then the Start section and
+    Retry CDC's pre-submit check refuse only a table the target catalog holds with such a
+    column (``catalog_only``), and leave one judged by its applied DDL alone to that read --
+    it may be one 0.1.591 or earlier created as text. A MySQL source (Schema Conversion never
+    emits these types; an edit can) keeps the applied DDL's judgement, which nothing reads
+    again."""
+    return _cdc_source_type(session) is SourceType.POSTGRES
+
+
 def _live_network_type_context(
-    migration_state, session, names: "Sequence[str]"
+    migration_state,
+    session,
+    names: "Sequence[str]",
+    *,
+    uncaptured: "Optional[Mapping[str, object]]" = None,
 ) -> "Optional[dict[str, object]]":
     """The keywords of Start CDC's own network-type check (:func:`cdc_network_type_refusal`),
     read from the LIVE target catalog, or ``None`` when there is nothing to read. BLOCKING
@@ -5046,19 +5101,23 @@ def _live_network_type_context(
     judged by the target as it is now: ``live_column_types`` holds each of them with its
     network columns as read (``{}``: none, or no such table). A MySQL source (Schema
     Conversion never emits these types), a stack whose plugin streams them, no such table or
-    no target read nothing. Raises when the target cannot be read.
+    no target read nothing. Raises when the target cannot be read. ``uncaptured`` (the
+    columns CDC does not send, :func:`_network_uncaptured`) is carried into the keywords and
+    not counted, in the candidates either.
     """
     from dsql_migrator.core.cdc import plugin_streams_network_types
     from dsql_migrator.core.target_introspector import target_network_columns
 
-    if _cdc_source_type(session) is not SourceType.POSTGRES:
+    if not _network_type_live_read_decides(session):
         return None
-    context = _network_type_context(migration_state, deploy=False)
+    context = _network_type_context(migration_state, deploy=False, uncaptured=uncaptured)
     if plugin_streams_network_types(context["sink_plugin"]):
         return None
     candidates = list(dict.fromkeys(
-        cdc_network_type_tables(names, applied=context["applied"])
-        + cdc_network_type_tables(names, live_column_types=context["live_column_types"])
+        cdc_network_type_tables(names, applied=context["applied"], uncaptured=uncaptured)
+        + cdc_network_type_tables(
+            names, live_column_types=context["live_column_types"], uncaptured=uncaptured
+        )
     ))
     connect = _cdc_fk_connection_factory(session) if candidates else None
     if connect is None:
@@ -5068,6 +5127,7 @@ def _live_network_type_context(
         "sink_plugin": context["sink_plugin"],
         "applied": {},
         "live_column_types": {name: found.get(name, {}) for name in candidates},
+        "uncaptured": uncaptured,
     }
 
 
@@ -5076,19 +5136,29 @@ _NETWORK_CHECK_UNKNOWN_ACTION = "network-type column check unknown"
 
 
 def _network_type_hold_remedy(
-    refusal: str, migration_state, job_manager, lock, names: "Sequence[str]", context
+    refusal: str,
+    migration_state,
+    job_manager,
+    lock,
+    names: "Sequence[str]",
+    context,
+    *,
+    catalog_only: bool = False,
 ) -> str:
     """A network-type refusal (Start CDC, Retry CDC) with the table picker's remedy (``lock``
     is its lock reason), as :func:`_topic_name_hold_remedy` says a topic-name one: a refused
     table the Full Load read in parts that still waits for CDC's replay (G137) is named as
     one that cannot be deselected yet. The refused tables are those of the captured ``names``
-    the refusal judged with ``context`` (:func:`_network_type_context`)."""
+    the refusal judged with ``context`` (:func:`_network_type_context`) and
+    ``catalog_only``."""
     job = _current_job(job_manager, getattr(migration_state, "job_id", None))
     refused = set(
         cdc_network_type_tables(
             names,
             applied=context["applied"],
             live_column_types=context["live_column_types"],
+            uncaptured=context.get("uncaptured"),
+            catalog_only=catalog_only,
         )
     )
     _split = [t for t in _captured_split_tables(migration_state, job) if t in refused]
@@ -7588,11 +7658,11 @@ async def _open_cdc_start_dialog(
             # -> run.io_bound; unknown does not block (the job reads it again).
             _network_names: list = []
             try:
-                _network_names = [
-                    t.name for t in _cdc_tables_for_config(migration_state, inventory, _wm)
-                ]
+                _network_tables = _cdc_tables_for_config(migration_state, inventory, _wm)
+                _network_names = [t.name for t in _network_tables]
                 _network_context = await run.io_bound(
-                    _live_network_type_context, migration_state, session, _network_names
+                    _live_network_type_context, migration_state, session, _network_names,
+                    uncaptured=_network_uncaptured(migration_state, inventory, _network_tables),
                 )
             except Exception:  # noqa: BLE001 - unknown here; the job re-checks
                 _network_context = None
@@ -9375,11 +9445,17 @@ def _start_cdc_deploy(
             ),
         )
         return
-    # ...and a captured table with an inet, cidr, macaddr or macaddr8 column must be one the
-    # deployed stack's sink plugin streams: an older one would dead-letter its every change.
-    _network_context = _network_type_context(migration_state, deploy=False)
+    # ...and a captured table with an inet, cidr, macaddr or macaddr8 column CDC sends must be
+    # one the deployed stack's sink plugin streams: an older one would dead-letter its every
+    # change. On PostgreSQL only a table the catalog read holds with one is refused here; one
+    # judged by its applied DDL alone is left to the job's read of the live target (below).
+    _network_context = _network_type_context(
+        migration_state, deploy=False, uncaptured=cdc_uncaptured_columns(_capture)
+    )
+    _network_catalog_only = _network_type_live_read_decides(session)
     _network_refusal = cdc_network_type_refusal(
-        [t.name for t in tables_for_config], **_network_context
+        [t.name for t in tables_for_config], **_network_context,
+        catalog_only=_network_catalog_only,
     )
     if _network_refusal:
         render_notice(
@@ -9390,6 +9466,7 @@ def _start_cdc_deploy(
                 _network_refusal, migration_state, job_manager,
                 _table_lock(migration_state, job_manager, session),
                 [t.name for t in tables_for_config], _network_context,
+                catalog_only=_network_catalog_only,
             ),
         )
         return
@@ -9842,20 +9919,26 @@ def _start_cdc_deploy(
         # catalog read may have re-created a captured table with a native inet, cidr, macaddr
         # or macaddr8 column, which a sink plugin older than v58 binds as varchar -- every
         # change to it dead-lettered (42804). The submit fixed the table set (G25), so the
-        # remedy is the redeploy alone. Unknown does not block: the Start section judged the
-        # applied DDL and the catalog read, and the activity log says this check did not run.
+        # remedy is the redeploy alone. It is also the only judge of a table the Start
+        # section and Retry CDC left to it (judged by its applied DDL alone on PostgreSQL:
+        # it may be one 0.1.591 created as text). Unknown falls back to what the step knows,
+        # the applied DDL and the last catalog read, and the activity log says so.
         try:
             _network_context = _live_network_type_context(
-                migration_state, session, [t.name for t in tables_for_config]
+                migration_state, session, [t.name for t in tables_for_config],
+                uncaptured=cdc_uncaptured_columns(_capture),
             )
         except Exception as exc:  # noqa: BLE001 - unreadable is not "none"; say so
-            _network_context = None
+            _network_context = _network_type_context(
+                migration_state, deploy=False, uncaptured=cdc_uncaptured_columns(_capture)
+            )
             _log_cdc_event(
                 _NETWORK_CHECK_UNKNOWN_ACTION,
                 status=ActivityStatus.WARNING,
                 detail=(
                     f"could not read the target's column types ({type(exc).__name__}), so "
-                    "Start CDC went ahead on the applied DDL and the last catalog read"
+                    "Start CDC judged the captured tables by the applied DDL and the last "
+                    "catalog read"
                 ),
             )
         _network_refusal = (

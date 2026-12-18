@@ -4194,7 +4194,9 @@ def _pre_load_cdc_warning(
     sink plugin, which Start CDC keeps; else the one this version bundles -- no stack yet,
     one being deleted, or the one this session's deploy is creating, which records it.
     ``network_types`` (the network-type warning) judges the tables for the same stack, with
-    the applied DDL and the target catalog's column types (``_cdc_ui._network_type_context``).
+    the applied DDL and the target catalog's column types (``_cdc_ui._network_type_context``),
+    not counting a column CDC will not send (``_cdc_ui._network_uncaptured``: the selection's
+    column exclusions and STORED generated columns).
     """
     if (
         migration_state.migration_type is not MigrationType.FULL_LOAD_AND_CDC
@@ -4206,6 +4208,7 @@ def _pre_load_cdc_warning(
         return None
     scope = exclusion_scope(migration_state)
     wanted = None if scope is None else set(scope)
+    selected = [t for t in inventory.tables if wanted is None or t.name in wanted]
     prep = cdc_infra_prep_state(migration_state, job_manager)
     planned = prep in ("ready", "deploying") and not cdc_stack_being_deleted(
         migration_state, job_manager
@@ -4217,8 +4220,14 @@ def _pre_load_cdc_warning(
         if network_types
         else {}
     )
+    if network_types:
+        from dsql_migrator.core.cdc import plugin_streams_network_types
+
+        # Read only for a stack whose plugin cannot stream them: else nothing is judged.
+        if not plugin_streams_network_types(context["sink_plugin"]):
+            context["uncaptured"] = _network_uncaptured(migration_state, inventory, selected)
     return warning(
-        [t.name for t in inventory.tables if wanted is None or t.name in wanted],
+        [t.name for t in selected],
         planned=planned,
         table_lock=table_set_lock_reason(migration_state, job_manager, session),
         # G137: a table the load reads in parts is carved out of the untick route.
@@ -5464,6 +5473,7 @@ from dsql_migrator.ui.data_migration._cdc_ui import (  # noqa: E402
     _render_cdc_least_privilege_note,
     _topic_name_context,
     _network_type_context,
+    _network_uncaptured,
     START_TOOLTIP_NARROWING,
     WILL_STREAM_NONE,
     WILL_STREAM_NONE_LOCKED_LIST,

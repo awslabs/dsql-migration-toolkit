@@ -89,6 +89,7 @@ from dsql_migrator.ui.data_migration._exclusion_models import (  # noqa: F401
     capture_exclusion_mismatch,
     CdcCaptureExclusions,
     cdc_capture_exclusions,
+    cdc_uncaptured_columns,
     applied_conversions_of,
     generated_capture_columns,
     target_generated_capture_columns,
@@ -2577,6 +2578,9 @@ CDC_TOPIC_NAME_HEADER = "Table names CDC cannot stream"
 # the warning before a Full load + CDC load whose selection holds such a table
 # (cdc_pre_load_network_type_warning).
 CDC_NETWORK_TYPE_HEADER = "This CDC infrastructure cannot stream network-address columns"
+# The notice header of the Start CDC section's warning about such tables the target catalog
+# it last read does not hold (cdc_network_type_unconfirmed): Start CDC checks them then.
+CDC_NETWORK_TYPE_UNCONFIRMED_HEADER = "Start CDC will check network-address columns"
 
 
 def _cdc_table_lists(names: "Sequence[str]") -> "list[tuple[str, str]]":
@@ -2696,14 +2700,62 @@ def _is_network_type(spelled: object) -> bool:
 
 
 # A column definition whose type is one of core.cdc NETWORK_COLUMN_TYPES, in a CREATE TABLE
-# the parser cannot read: a column name (quoted or bare) at the start of a definition (after
-# the opening parenthesis or a comma), then the type, maybe qualified or quoted, not an array.
-# Conservative: a definition-shaped phrase inside a string literal counts too.
+# the parser cannot read: a column name (quoted or bare; group 1) at the start of a definition
+# (after the opening parenthesis or a comma), then the type, maybe qualified or quoted, not an
+# array. Conservative: a definition-shaped phrase inside a string literal counts too.
 _DDL_NETWORK_COLUMN = re.compile(
-    r'(?:^|[(,])\s*(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)\s+'
+    r'(?:^|[(,])\s*("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)\s+'
     r'(?:pg_catalog\s*\.\s*)?"?(?:inet|cidr|macaddr8?)"?(?![A-Za-z0-9_$\[])',
     re.IGNORECASE,
 )
+
+
+def _ddl_column_name(spelled: str) -> str:
+    """A column name as :data:`_DDL_NETWORK_COLUMN` read it, as the catalog stores it: a
+    quoted one unquoted, a bare one folded to lower case."""
+    if len(spelled) >= 2 and spelled.startswith('"') and spelled.endswith('"'):
+        return spelled[1:-1].replace('""', '"')
+    return spelled.lower()
+
+
+def _network_columns_by_table(
+    table_names: "Sequence[str]",
+    *,
+    applied: "Optional[Mapping[str, object]]",
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]",
+    uncaptured: "Optional[Mapping[str, Iterable[str]]]",
+) -> "list[tuple[str, bool]]":
+    """``(table, held)`` for each table of ``table_names`` (once, in order) whose Aurora DSQL
+    table has a network-address column CDC sends, ``held`` when the target catalog holds the
+    table (judged by its live column types) rather than only the applied DDL. See
+    :func:`cdc_network_type_tables`."""
+    from dsql_migrator.core.converter import parse_target_column_types
+
+    live = live_column_types or {}
+    conversions = applied or {}
+    left_out = uncaptured or {}
+    found: "list[tuple[str, bool]]" = []
+    for name in dict.fromkeys(table_names):
+        skipped = set(left_out.get(name) or ())
+        columns = live.get(name)
+        held = columns is not None
+        if columns is None:
+            ddl = getattr(conversions.get(name), "target_ddl", None)
+            columns = parse_target_column_types(ddl) if ddl else {}
+            if ddl and not columns:
+                if any(
+                    _ddl_column_name(match.group(1)) not in skipped
+                    for match in _DDL_NETWORK_COLUMN.finditer(ddl)
+                ):
+                    found.append((name, False))
+                continue
+        if any(
+            _is_network_type(spelled)
+            for column, spelled in columns.items()
+            if column not in skipped
+        ):
+            found.append((name, held))
+    return found
 
 
 def cdc_network_type_tables(
@@ -2711,39 +2763,43 @@ def cdc_network_type_tables(
     *,
     applied: "Optional[Mapping[str, object]]" = None,
     live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+    uncaptured: "Optional[Mapping[str, Iterable[str]]]" = None,
+    catalog_only: bool = False,
 ) -> "list[str]":
     """The tables of ``table_names`` whose Aurora DSQL table has an inet, cidr, macaddr or
-    macaddr8 column (core.cdc ``NETWORK_COLUMN_TYPES``), each once, in order. Pure.
+    macaddr8 column (core.cdc ``NETWORK_COLUMN_TYPES``) that CDC sends, each once, in order.
+    Pure.
 
     A table the target catalog holds (``live_column_types``, :func:`live_target_column_types_of`)
     is judged by its live column types: the sink writes that table, so one created as text (by
     0.1.591 or earlier, or edited to text) is never counted, whatever the applied DDL says now.
     Any other table is judged by its applied target DDL (``applied``, the applied conversions,
-    edits honoured), which Schema Conversion Apply or the load creates it from. A DDL the
-    parser cannot read counts when a column definition in it declares one of these types
+    edits honoured), which Schema Conversion Apply or the load creates it from -- unless
+    ``catalog_only``: then it is not counted, and Start CDC's read of the live target decides
+    (``_cdc_ui._live_network_type_context``; the Start section and Retry CDC's pre-submit
+    check pass it for a PostgreSQL source, where that read runs). A DDL the parser cannot read
+    counts when a column definition in it declares one of these types
     (:data:`_DDL_NETWORK_COLUMN`): their own operators (``<<=`` in a GENERATED expression or an
     edited CHECK) are one thing that makes it unreadable, so "unknown" would miss exactly such
     a table. A table neither knows is not counted (unknown: no claim). A table re-created after
     the last catalog read is judged by that read here; Start CDC reads the live catalog
-    itself before it starts (``_cdc_ui._live_network_type_context``).
-    """
-    from dsql_migrator.core.converter import parse_target_column_types
+    itself before it starts.
 
-    live = live_column_types or {}
-    conversions = applied or {}
-    found: list[str] = []
-    for name in dict.fromkeys(table_names):
-        columns = live.get(name)
-        if columns is None:
-            ddl = getattr(conversions.get(name), "target_ddl", None)
-            columns = parse_target_column_types(ddl) if ddl else {}
-            if ddl and not columns:
-                if _DDL_NETWORK_COLUMN.search(ddl):
-                    found.append(name)
-                continue
-        if any(_is_network_type(spelled) for spelled in columns.values()):
-            found.append(name)
-    return found
+    A column CDC does not send -- ``uncaptured`` (``{table: columns}``,
+    :func:`cdc_uncaptured_columns`: the column exclusions and the STORED generated columns of
+    the capture) -- is not counted: Debezium never sends it, so the sink never binds a value
+    for it. A name is matched as the catalog spells it; one spelled otherwise still counts.
+    """
+    return [
+        name
+        for name, held in _network_columns_by_table(
+            table_names,
+            applied=applied,
+            live_column_types=live_column_types,
+            uncaptured=uncaptured,
+        )
+        if held or not catalog_only
+    ]
 
 
 def cdc_network_type_refusal(
@@ -2752,18 +2808,22 @@ def cdc_network_type_refusal(
     sink_plugin: object = None,
     applied: "Optional[Mapping[str, object]]" = None,
     live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+    uncaptured: "Optional[Mapping[str, Iterable[str]]]" = None,
+    catalog_only: bool = False,
 ) -> "Optional[str]":
     """Why CDC cannot stream some of these tables on a stack whose sink plugin is
     ``sink_plugin``, or ``None``. Pure.
 
     ``core.cdc.network_type_plugin_refusal`` over :func:`cdc_network_type_tables` (with the
-    same ``applied`` and ``live_column_types``): a sink plugin older than core.cdc
-    ``NETWORK_TYPE_MIN_PLUGIN_VERSION`` -- or one this version cannot identify, ``None``
-    included -- binds the string Debezium sends for such a column as varchar, which Aurora
-    DSQL refuses. A stack whose plugin streams them reads no type at all. Every caller passes
-    the three keywords (``_cdc_ui._network_type_context``); each appends
-    :func:`table_picker_remedy` (``_cdc_ui._network_type_hold_remedy``; before a Full load +
-    CDC load, :func:`cdc_pre_load_network_type_routes`).
+    same ``applied``, ``live_column_types``, ``uncaptured`` and ``catalog_only``): a sink
+    plugin older than core.cdc ``NETWORK_TYPE_MIN_PLUGIN_VERSION`` -- or one this version
+    cannot identify, ``None`` included -- binds the string Debezium sends for such a column as
+    varchar, which Aurora DSQL refuses. A stack whose plugin streams them reads no type at
+    all. Every caller passes the context's keywords (``_cdc_ui._network_type_context``); each
+    appends :func:`table_picker_remedy` (``_cdc_ui._network_type_hold_remedy``; before a Full
+    load + CDC load, :func:`cdc_pre_load_network_type_routes`). A table judged by its applied
+    DDL alone (``catalog_only`` leaves it out) is the subject of
+    :func:`cdc_network_type_unconfirmed` instead.
     """
     from dsql_migrator.core.cdc import network_type_plugin_refusal, plugin_streams_network_types
 
@@ -2771,8 +2831,47 @@ def cdc_network_type_refusal(
         return None
     return network_type_plugin_refusal(
         cdc_network_type_tables(
-            table_names, applied=applied, live_column_types=live_column_types
+            table_names,
+            applied=applied,
+            live_column_types=live_column_types,
+            uncaptured=uncaptured,
+            catalog_only=catalog_only,
         ),
+        sink_plugin=sink_plugin,
+    )
+
+
+def cdc_network_type_unconfirmed(
+    table_names: "Sequence[str]",
+    *,
+    sink_plugin: object = None,
+    applied: "Optional[Mapping[str, object]]" = None,
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+    uncaptured: "Optional[Mapping[str, Iterable[str]]]" = None,
+) -> "Optional[str]":
+    """The Start CDC section's warning for the tables :func:`cdc_network_type_refusal` with
+    ``catalog_only`` leaves to Start CDC's read of the live target: those whose applied DDL
+    gives them a network-address column CDC sends while the target catalog the step last read
+    does not hold them, on a stack whose sink plugin cannot stream one -- or ``None``. Pure.
+
+    Not a refusal: such a table may be one 0.1.591 or earlier created as text, which streams
+    on any plugin (``core.cdc.network_type_unconfirmed_notice`` says so, and that Start CDC
+    checks it)."""
+    from dsql_migrator.core.cdc import network_type_unconfirmed_notice, plugin_streams_network_types
+
+    if plugin_streams_network_types(sink_plugin):
+        return None
+    return network_type_unconfirmed_notice(
+        [
+            name
+            for name, held in _network_columns_by_table(
+                table_names,
+                applied=applied,
+                live_column_types=live_column_types,
+                uncaptured=uncaptured,
+            )
+            if not held
+        ],
         sink_plugin=sink_plugin,
     )
 
@@ -3030,11 +3129,12 @@ def cdc_pre_load_network_type_warning(
     sink_plugin: object = None,
     applied: "Optional[Mapping[str, object]]" = None,
     live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+    uncaptured: "Optional[Mapping[str, Iterable[str]]]" = None,
 ) -> "Optional[tuple[str, str]]":
     """``(header, body)`` of what Full load + CDC says before its load when ``table_names``
     (the load's selection) holds a table the CDC infrastructure the next CDC operation judges
     for cannot stream (:func:`cdc_network_type_refusal`, with the same ``sink_plugin``,
-    ``applied`` and ``live_column_types``), or ``None``. Pure.
+    ``applied``, ``live_column_types`` and ``uncaptured``), or ``None``. Pure.
 
     A warning, never a hold, like :func:`cdc_pre_load_topic_name_warning`. The body is the
     refusal's facts without its remedy, then the routes
@@ -3051,6 +3151,7 @@ def cdc_pre_load_network_type_warning(
         sink_plugin=sink_plugin,
         applied=applied,
         live_column_types=live_column_types,
+        uncaptured=uncaptured,
     )
     if refusal is None:
         return None

@@ -268,8 +268,9 @@ def test_the_live_context_judges_the_target_as_it_is_now(monkeypatch) -> None:
     reads = _target(monkeypatch, {"app.orders": {"ip": "inet"}, "app.other": {"m": "macaddr"}})
     context = _live_network_type_context(state, _pg(), names)
     assert reads == ["connect"]
+    # DELIBERATE v0.1.592 follow-up update: the keywords carry ``uncaptured`` (here none).
     assert context == {"sink_plugin": "v57", "applied": {},
-                       "live_column_types": {"app.orders": {"ip": "inet"}}}
+                       "live_column_types": {"app.orders": {"ip": "inet"}}, "uncaptured": None}
     refusal = cdc_network_type_refusal(names, **context)
     assert refusal is not None and refusal.startswith("CDC cannot stream app.orders on this")
     # Still text on the target (appended, never re-created): nothing to refuse.

@@ -412,14 +412,19 @@ def test_the_context_reads_the_types_only_for_an_older_plugin(monkeypatch) -> No
     monkeypatch.setattr(s3_provision, "PLUGIN_VERSION", "v58")
     state = _with_live(_state(_NAMES, phase="infra"), {"app.hosts": {"ip": "inet"}})
     state.set_cdc_deployed_plugin_version("v57")
+    # DELIBERATE v0.1.592 follow-up update: the context carries the columns CDC does not
+    # send (``uncaptured``, as the caller passes it), which no check counts.
     assert _network_type_context(state, deploy=False) == {
         "sink_plugin": "v57", "applied": dict(_APPLIED),
-        "live_column_types": {"app.hosts": {"ip": "inet"}}}
-    assert _network_type_context(state, deploy=True) == {
-        "sink_plugin": "v58", "applied": {}, "live_column_types": None}
+        "live_column_types": {"app.hosts": {"ip": "inet"}}, "uncaptured": None}
+    assert _network_type_context(state, deploy=False, uncaptured={"app.hosts": {"ip"}}) == {
+        "sink_plugin": "v57", "applied": dict(_APPLIED),
+        "live_column_types": {"app.hosts": {"ip": "inet"}}, "uncaptured": {"app.hosts": {"ip"}}}
+    assert _network_type_context(state, deploy=True, uncaptured={"app.hosts": {"ip"}}) == {
+        "sink_plugin": "v58", "applied": {}, "live_column_types": None, "uncaptured": None}
     state.set_cdc_deployed_plugin_version("v58")
     assert _network_type_context(state, deploy=False) == {
-        "sink_plugin": "v58", "applied": {}, "live_column_types": None}
+        "sink_plugin": "v58", "applied": {}, "live_column_types": None, "uncaptured": None}
 
 
 def test_the_older_plugin_advisory_says_the_redeploy_streams_them(monkeypatch) -> None:
@@ -610,7 +615,9 @@ def test_every_start_surface_judges_network_types_for_the_deployed_plugin() -> N
 
     root = pathlib.Path(ui_pkg.__file__).parent
     contexts: dict = {}
+    uncaptured: dict = {}
     refusals: set = set()
+    catalog_only: dict = {}
     topic_starts: set = set()
     for path in sorted(root.rglob("*.py")):
         if path.name == "_models.py":
@@ -620,19 +627,43 @@ def test_every_start_surface_judges_network_types_for_the_deployed_plugin() -> N
             deploy = [ast.unparse(k.value) for k in call.keywords if k.arg == "deploy"]
             if callee == "_network_type_context":
                 contexts.setdefault(fn, set()).update(deploy)
+                uncaptured.setdefault(fn, set()).update(
+                    ast.unparse(k.value) for k in call.keywords if k.arg == "uncaptured")
             elif callee == "cdc_network_type_refusal":
                 spread = [ast.unparse(k.value) for k in call.keywords if k.arg is None]
                 assert spread == ["_network_context"], (path.name, fn, call.lineno)
                 refusals.add(fn)
+                catalog_only.setdefault(fn, set()).update(
+                    ast.unparse(k.value) for k in call.keywords if k.arg == "catalog_only")
             elif deploy == ["False"] and fn != "_topic_name_hold_remedy":
                 topic_starts.add(fn)
     # DELIBERATE step 6 review update: Start CDC's dialog and its job (which Retry CDC takes)
     # also judge the live target (_live_network_type_context, for the deployed plugin).
+    # DELIBERATE v0.1.592 follow-up update: the job falls back to the step's own judgement
+    # when the live target cannot be read.
     assert contexts == {
         "_render_cdc_start_button": {"False"},
         "_start_cdc_deploy": {"False"},
         "_live_network_type_context": {"False"},
+        "_work": {"False"},
         "_pre_load_cdc_warning": {"not (planned and prep == 'ready')"},
+    }
+    # Every Start / Retry surface leaves out the columns CDC does not send (the pre-load
+    # warning adds them to the context only when its plugin cannot stream such a column).
+    assert uncaptured == {
+        "_render_cdc_start_button": {"cdc_uncaptured_columns(_capture)"},
+        "_start_cdc_deploy": {"cdc_uncaptured_columns(_capture)"},
+        "_live_network_type_context": {"uncaptured"},
+        "_work": {"cdc_uncaptured_columns(_capture)"},
+        "_pre_load_cdc_warning": set(),
     }
     assert topic_starts == {"_render_cdc_start_button", "_start_cdc_deploy"}
     assert refusals == topic_starts | {"_open_cdc_start_dialog", "_work"}
+    # The two checks before the live read leave a table judged by its DDL alone to it on
+    # PostgreSQL; the live read's own judgement (dialog, job) has nothing to leave out.
+    assert catalog_only == {
+        "_render_cdc_start_button": {"_network_catalog_only"},
+        "_start_cdc_deploy": {"_network_catalog_only"},
+        "_open_cdc_start_dialog": set(),
+        "_work": set(),
+    }
