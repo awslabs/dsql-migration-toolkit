@@ -1,14 +1,16 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Aurora DSQL type limits that several modules enforce, each defined once.
+"""Aurora DSQL limits that several modules enforce, each defined once.
 
 Constants only, with no imports, so any module can read them without an import cycle.
-Every figure is from the service documentation ("Supported data types in Aurora DSQL") and
-was re-verified live on a real cluster. A hardcoded quota goes stale without anything
-failing: the numeric limit was once 38 in three modules, and when the service raised it to
-1000 none of them followed. Re-check a figure against the documentation before relying on
-it. The modules that enforce these keep their own private names as aliases.
+The type limits are from the service documentation ("Supported data types in Aurora DSQL")
+and were re-verified live on a real cluster; the schema quota is from the quotas page and
+says below how it was checked. A hardcoded quota goes stale without anything failing: the
+numeric limit was once 38 in three modules, and when the service raised it to 1000 none of
+them followed; the schema limit was 10 in two modules when the service raised it to 1,000.
+Re-check a figure against the documentation before relying on it. The modules that enforce
+these keep their own private names as aliases.
 
 The 1 MiB per-value ceiling is not here: it has one definition,
 ``prerequisites.DSQL_MAX_VALUE_BYTES``, beside the per-type table it anchors.
@@ -34,8 +36,16 @@ DSQL_NUMERIC_MAX_SCALE = 1000
 DSQL_MAX_VARCHAR_LENGTH = 65535
 DSQL_MAX_CHAR_LENGTH = 4096
 
+# User-created schemas per database ("Cluster quotas and database limits"): 1,000 -- documented
+# (CHAP_quotas, Dec 2026), not probed live. It was 10 until the service raised it. Not
+# configurable, and enforced on CREATE SCHEMA with SQLSTATE 54000 "creating more than 1000
+# schemas is not allowed" (the earlier wording was "more than 10 schemas not allowed").
+# ``public``, which every database already has, is not user-created and is not counted.
+DSQL_MAX_SCHEMAS_PER_DATABASE = 1000
+
 __all__ = [
     "DSQL_MAX_CHAR_LENGTH",
+    "DSQL_MAX_SCHEMAS_PER_DATABASE",
     "DSQL_MAX_VARCHAR_LENGTH",
     "DSQL_NUMERIC_MAX_PRECISION",
     "DSQL_NUMERIC_MAX_SCALE",

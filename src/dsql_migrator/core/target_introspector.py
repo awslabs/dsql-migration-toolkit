@@ -67,8 +67,8 @@ from dsql_migrator.core.pg_names import (  # noqa: F401 - re-exported (harness, 
 # excludes its own ``sys`` (``MYSQL_SYSTEM_SCHEMAS``), so this is the symmetric rule.
 SYSTEM_SCHEMAS = ("pg_catalog", "information_schema", "pg_toast", "sys")
 
-# Every user schema, so an EMPTY one is seen: Aurora DSQL counts it toward its 10-schema
-# limit, and a schema holding no table or view never appears in RELATIONS_QUERY.
+# Every user schema, so an EMPTY one is seen: Aurora DSQL counts it toward its schema limit
+# (core/dsql_limits.py), and a schema holding no table or view never appears in RELATIONS_QUERY.
 SCHEMAS_QUERY = (
     "SELECT nspname FROM pg_catalog.pg_namespace "
     "WHERE nspname <> ALL(%(excluded_schemas)s) AND nspname NOT LIKE 'pg\\_%%' "

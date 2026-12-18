@@ -35,7 +35,10 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, ClassVar, Iterable, Optional, Sequence
 
-from dsql_migrator.core.dsql_limits import DSQL_NUMERIC_MAX_PRECISION
+from dsql_migrator.core.dsql_limits import (
+    DSQL_MAX_SCHEMAS_PER_DATABASE,
+    DSQL_NUMERIC_MAX_PRECISION,
+)
 from dsql_migrator.core.models import (
     AssessmentConcern,
     AssessmentItem,
@@ -124,9 +127,10 @@ KIND_DATABASE = "database"
 
 # Aurora DSQL database limits ("Cluster quotas and database limits", CHAP_quotas): none is
 # configurable, and each is enforced at CREATE time with SQLSTATE 54000 -- so a migration
-# that needs more is a planning-time blocker, not something an apply can work around.
+# that needs more is a planning-time blocker, not something an apply can work around. The
+# schema limit is shared with the apply (core/dsql_limits.py holds it and its source).
 _MAX_TABLES_PER_DATABASE = 1000
-_MAX_SCHEMAS_PER_DATABASE = 10
+_MAX_SCHEMAS_PER_DATABASE = DSQL_MAX_SCHEMAS_PER_DATABASE
 _MAX_VIEWS_PER_DATABASE = 5000
 
 # Rule id -> (plural noun, limit) of each database-level limit check. The Evaluation score
@@ -138,9 +142,8 @@ DSQL_DATABASE_LIMITS: dict[str, tuple[str, int]] = {
     "VIEW_COUNT_LIMIT": ("views", _MAX_VIEWS_PER_DATABASE),
 }
 
-# Aurora DSQL creates ``public`` in every database, so the migration never adds it. Whether
-# it counts toward the 10-schema limit is not documented; it is left out of the count so a
-# source that needs exactly 10 schemas of its own is not reported as blocked on a guess.
+# Aurora DSQL creates ``public`` in every database, so the migration never adds it. The
+# quota is on USER-CREATED schemas, which ``public`` is not, so it is left out of the count.
 _BUILTIN_TARGET_SCHEMA = "public"
 
 # MySQL spatial base types with no native DSQL (PostgreSQL 16) equivalent. The
@@ -2920,7 +2923,7 @@ def check_multiple_source_databases(
     ``"db"."table"``), so nothing has to be consolidated by hand. This used to be a
     MANUAL/MEDIUM finding telling the operator to "consolidate the databases into one
     cluster using separate schemas" -- the conversion's own work, and impossible past
-    Aurora DSQL's 10-schema limit. A migration over that limit gets
+    Aurora DSQL's 1,000-schema limit. A migration over that limit gets
     :func:`check_schema_count`'s blocker instead of this note.
     """
     databases = _source_databases(inventory)
@@ -2949,8 +2952,8 @@ def check_multiple_source_databases(
             recommendation=(
                 "Point the application at the schema-qualified names, or set its "
                 "search_path to the schema, as for any database that moves into an "
-                f"Aurora DSQL schema. Aurora DSQL allows {_MAX_SCHEMAS_PER_DATABASE} "
-                f"schemas per database; this migration needs {needed}, counting the "
+                f"Aurora DSQL schema. Aurora DSQL allows {_MAX_SCHEMAS_PER_DATABASE:,} "
+                f"schemas per database; this migration needs {needed:,}, counting the "
                 "cluster's existing schemas."
             ),
             effort=None,
@@ -3038,11 +3041,12 @@ def check_schema_count(
     """Flag a migration that needs more schemas than one Aurora DSQL database allows.
 
     Each source database (MySQL) or schema (PostgreSQL) becomes a target schema, and Aurora
-    DSQL allows at most 10 per database: a hard limit (54000 "more than 10 schemas not
-    allowed") that previously surfaced only part-way through Schema Conversion's apply,
-    after the first schemas' tables had been created. Schemas already on the cluster count
-    too; ``public`` does not (see :data:`_BUILTIN_TARGET_SCHEMA`). ``is_postgres`` selects
-    the engine's wording (and :func:`check_pg_schema_count` is the PostgreSQL entry).
+    DSQL allows at most 1,000 per database: a hard limit (54000 "creating more than 1000
+    schemas is not allowed") that previously surfaced only part-way through Schema
+    Conversion's apply, after the first schemas' tables had been created. Schemas already on
+    the cluster count too, named only up to ten so the text stays short at the limit;
+    ``public`` does not (see :data:`_BUILTIN_TARGET_SCHEMA`). ``is_postgres`` selects the
+    engine's wording (and :func:`check_pg_schema_count` is the PostgreSQL entry).
     """
     source, existing = _schemas_needed(inventory, target_inventory)
     total = len(source) + len(existing)
@@ -3051,23 +3055,23 @@ def check_schema_count(
         return []
     unit = "schema" if is_postgres else "database"
     on_cluster = (
-        f" plus {len(existing)} already on the cluster ({', '.join(existing)})"
+        f" plus {len(existing):,} already on the cluster ({_first_names(existing)})"
         if existing
         else ""
     )
     risk = (
-        f"This migration needs {total} schemas in the target database ({len(source)} "
+        f"This migration needs {total:,} schemas in the target database ({len(source):,} "
         f"from the source, one per source {unit}{on_cluster}), but Aurora DSQL allows at "
-        f"most {limit} schemas per database (a hard limit). Schema Conversion's apply "
-        "would create the first ones and then fail with \"more than 10 schemas not "
-        "allowed\", leaving a partially created target."
+        f"most {limit:,} schemas per database (a hard limit). Schema Conversion's apply "
+        f"would create the first ones and then fail with \"creating more than {limit} "
+        "schemas is not allowed\", leaving a partially created target."
     )
     if len(source) > limit:
         clusters = _ceil_div(len(source), limit)
         if is_postgres:
             recommendation = (
-                f"Consolidate the schemas on the source to at most {limit}, or plan for "
-                f"at least {clusters} Aurora DSQL clusters (at most {limit} schemas each). "
+                f"Consolidate the schemas on the source to at most {limit:,}, or plan for "
+                f"at least {clusters:,} Aurora DSQL clusters (at most {limit:,} schemas each). "
                 "This tool reads every schema of the connected database together, so a "
                 "split is done by selection: for each cluster, generate and apply only that "
                 "group's objects in Schema Conversion and select the same tables in Data "
@@ -3075,21 +3079,21 @@ def check_schema_count(
             )
         else:
             recommendation = (
-                f"Plan for at least {clusters} Aurora DSQL clusters (at most {limit} "
+                f"Plan for at least {clusters:,} Aurora DSQL clusters (at most {limit:,} "
                 "schemas each): set Database on the Connect step to migrate one database "
-                f"per run, and put at most {limit} databases into each cluster."
+                f"per run, and put at most {limit:,} databases into each cluster."
             )
         if existing:
             recommendation += " Schemas already on this cluster count toward its limit too."
     else:
         recommendation = (
-            f"The source's {len(source)} schemas fit on their own, but the schemas "
+            f"The source's {len(source):,} schemas fit on their own, but the schemas "
             "already on this cluster push it past the limit: migrate into a cluster with "
             "room, or remove the schemas you no longer need from this one."
         )
     items = [
         AssessmentItem(
-            object_name=f"{total} schemas",
+            object_name=f"{total:,} schemas",
             rule_id="SCHEMA_COUNT_LIMIT",
             classification=Classification.UNSUPPORTED,
             risk=risk,

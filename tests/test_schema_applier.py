@@ -654,10 +654,10 @@ def test_recreate_table_connect_gives_up_after_max_attempts() -> None:
 
 class _SchemaLimitError(Exception):
     """A psycopg-like ``program_limit_exceeded`` (SQLSTATE 54000) for DSQL's
-    10-schema cap: ``CREATE SCHEMA`` beyond the limit ("more than 10 schemas
-    not allowed")."""
+    schema cap: ``CREATE SCHEMA`` beyond the limit ("creating more than 1000
+    schemas is not allowed")."""
 
-    def __init__(self, message: str = "more than 10 schemas not allowed",
+    def __init__(self, message: str = "creating more than 1000 schemas is not allowed",
                  sqlstate: str = "54000") -> None:
         super().__init__(message)
         self.sqlstate = sqlstate
@@ -688,8 +688,27 @@ def test_is_schema_limit_exceeded_detects_54000_with_schema_message() -> None:
     assert _is_schema_limit_exceeded(RuntimeError("boom")) is False
 
 
+def test_the_message_fallback_knows_the_current_schema_limit_message() -> None:
+    """At 1,000 schemas Aurora DSQL says "creating more than 1000 schemas is not allowed";
+    the fallback looked for "schemas not allowed" or "more than 10 schemas", which that
+    misses, so a wrapped limit error went out as an opaque driver error."""
+    from dsql_migrator.core.schema_applier import _is_schema_limit_exceeded
+
+    assert _is_schema_limit_exceeded(
+        Exception("creating more than 1000 schemas is not allowed")
+    ) is True
+    assert _is_schema_limit_exceeded(
+        RuntimeError("ERROR:  creating more than 1000 schemas is not allowed")
+    ) is True
+    # The earlier wording still matches, and the table limit's message does not.
+    assert _is_schema_limit_exceeded(Exception("more than 10 schemas not allowed")) is True
+    assert _is_schema_limit_exceeded(
+        Exception("creating more than 1000 tables not allowed")
+    ) is False
+
+
 def test_recreate_table_translates_schema_limit_to_actionable_error() -> None:
-    # DSQL's hard 10-schema cap surfaces on CREATE SCHEMA as an opaque driver error;
+    # DSQL's hard schema cap surfaces on CREATE SCHEMA as an opaque driver error;
     # it must become an actionable SchemaApplyError (not be retried -- it's a hard
     # limit) telling the user to free a schema.
     connection = _SchemaLimitConnection()
@@ -704,7 +723,7 @@ def test_recreate_table_translates_schema_limit_to_actionable_error() -> None:
             jitter=_zero_jitter,
         )
     msg = str(exc_info.value)
-    assert "10 schemas" in msg
+    assert "already holds 1,000 schemas" in msg
     assert 'Schema "app"' in msg  # names the schema it could not create
     assert len(msg) < 200  # Full Load keeps only the first couple of hundred characters
     assert "DROP SCHEMA" not in msg  # no destructive advice for a shared cluster
@@ -740,8 +759,9 @@ class _AtCapConnection(_SchemaLimitConnection):
 
 
 def test_a_schema_ensure_at_the_cap_succeeds_when_the_schema_already_exists() -> None:
-    """Every table's CREATE SCHEMA IF NOT EXISTS failed once the target held 10 schemas, so
-    a migration that filled the 10th (or any into a full cluster) failed table by table."""
+    """Every table's CREATE SCHEMA IF NOT EXISTS failed once the target held the limit's
+    schemas (10 then), so a migration that filled the last one (or any into a full cluster)
+    failed table by table."""
     connection = _AtCapConnection(present={"app"})
     recreate_table(
         ['CREATE SCHEMA IF NOT EXISTS "app"'],

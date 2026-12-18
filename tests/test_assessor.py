@@ -902,7 +902,7 @@ def test_inventory_rule_notes_multiple_source_databases_as_advice() -> None:
     (concern,) = item.concerns
     assert concern.is_advisory
     assert "Consolidate" not in item.recommendation
-    assert "Aurora DSQL allows 10 schemas per database; this migration needs 2" in (
+    assert "Aurora DSQL allows 1,000 schemas per database; this migration needs 2" in (
         item.recommendation
     )
 
@@ -2174,44 +2174,80 @@ def _target_with(schemas: dict[str, int], *, views: int = 0, table_prefix: str =
     return TargetInventory(schemas=nodes)
 
 
-def test_more_than_ten_target_schemas_is_a_database_level_blocker() -> None:
-    """Every MySQL database becomes a target schema, and Aurora DSQL allows 10 per database.
+def _view_only_databases(count: int) -> SourceInventory:
+    """``count`` MySQL databases holding one view each: as many target schemas, with no
+    table, so the table limit cannot co-fire."""
+    return SourceInventory(
+        views=[ViewDef(name=f"db{i}.v", definition="SELECT 1") for i in range(count)]
+    )
 
-    The old report graded 12 databases one MANUAL "consolidate them into schemas" item --
-    the conversion's own work, and impossible past 10 -- and Schema Conversion then failed
-    part-way with "more than 10 schemas not allowed".
+
+def test_more_than_1000_target_schemas_is_a_database_level_blocker() -> None:
+    """Every MySQL database becomes a target schema, and Aurora DSQL allows 1,000 per database.
+
+    The old report graded many databases one MANUAL "consolidate them into schemas" item --
+    the conversion's own work, and impossible past the limit -- and Schema Conversion then
+    failed part-way with DSQL's 54000 "creating more than 1000 schemas is not allowed".
     """
     from dsql_migrator.core.assessor import check_schema_count
 
-    eleven = SourceInventory(tables=[_table_with_pk(f"db{i}.t") for i in range(11)])
-    (item,) = check_schema_count(eleven)
+    over = _view_only_databases(1001)
+    (item,) = check_schema_count(over)
     assert item.rule_id == "SCHEMA_COUNT_LIMIT"
     assert item.classification is Classification.UNSUPPORTED
     assert item.kind == "DATABASE"
-    assert item.object_name == "11 schemas"
+    assert item.object_name == "1,001 schemas"  # separated like "1,001 tables"
+    assert "at most 1,000 schemas per database" in item.risk
+    # The service's own message, quoted as it reads (no separator in it).
+    assert '"creating more than 1000 schemas is not allowed"' in item.risk
     assert "Database on the Connect step" in item.recommendation
-    assert "at least 2 Aurora DSQL clusters" in item.recommendation
+    assert "at least 2 Aurora DSQL clusters (at most 1,000 schemas each)" in (
+        item.recommendation
+    )
     # The multi-database note steps aside for the blocker (one item, not two).
-    database_items = {i.rule_id for i in _assess(eleven).items if i.kind == "DATABASE"}
+    database_items = {i.rule_id for i in _assess(over).items if i.kind == "DATABASE"}
     assert database_items == {"SCHEMA_COUNT_LIMIT"}
-    # Exactly ten fits.
-    ten = SourceInventory(tables=[_table_with_pk(f"db{i}.t") for i in range(10)])
-    assert check_schema_count(ten) == []
+    # Exactly 1,000 fits.
+    assert check_schema_count(_view_only_databases(1000)) == []
+
+
+def test_eleven_source_databases_are_no_longer_blocked() -> None:
+    """The limit was 10; at 1,000 eleven databases are only the multi-database note."""
+    eleven = SourceInventory(tables=[_table_with_pk(f"db{i}.t") for i in range(11)])
+    database_items = {i.rule_id for i in _assess(eleven).items if i.kind == "DATABASE"}
+    assert database_items == {"MULTIPLE_DATABASES"}
 
 
 def test_schema_count_includes_the_schemas_already_on_the_target() -> None:
     from dsql_migrator.core.assessor import check_schema_count
 
     three = SourceInventory(tables=[_table_with_pk(f"db{i}.t") for i in range(3)])
-    others = {f"old{i}": 1 for i in range(8)}
+    others = {f"old{i}": 0 for i in range(998)}
     (item,) = check_schema_count(three, _target_with(others))
-    assert item.object_name == "11 schemas"
-    assert "8 already on the cluster" in item.risk
+    assert item.object_name == "1,001 schemas"
+    assert "998 already on the cluster" in item.risk
     assert "already on this cluster push it past the limit" in item.recommendation
     # A source schema that is already on the target is not counted twice, and public --
     # which Aurora DSQL provides in every database -- is not counted at all.
-    overlap = _target_with({"db0": 1, "public": 5, **{f"old{i}": 1 for i in range(7)}})
+    overlap = _target_with(
+        {"db0": 1, "public": 5, **{f"old{i}": 0 for i in range(997)}}
+    )
     assert check_schema_count(three, overlap) == []
+
+
+def test_the_schemas_already_on_the_target_are_named_only_up_to_ten() -> None:
+    """At 1,000 schemas the risk text named every one of them; it lists ten and a count."""
+    from dsql_migrator.core.assessor import check_schema_count
+
+    three = SourceInventory(tables=[_table_with_pk(f"db{i}.t") for i in range(3)])
+    (item,) = check_schema_count(three, _target_with({f"old{i}": 0 for i in range(1000)}))
+    assert item.object_name == "1,003 schemas"
+    assert (
+        "plus 1,000 already on the cluster (old0, old1, old2, old3, old4, old5, old6, "
+        "old7, old8, old9 and 990 more)"
+    ) in item.risk
+    assert "old10" not in item.risk
+    assert len(item.risk) < 600
 
 
 def test_table_count_limit_counts_the_tables_already_on_the_target() -> None:

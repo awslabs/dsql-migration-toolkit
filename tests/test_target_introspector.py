@@ -1531,7 +1531,7 @@ def test_a_sys_relation_is_not_browsed_as_a_user_object() -> None:
 
 
 def test_an_empty_schema_on_the_target_is_part_of_the_tree() -> None:
-    """Aurora DSQL counts an empty schema toward its 10-schema limit; the browse read only
+    """Aurora DSQL counts an empty schema toward its schema limit; the browse read only
     relations, so Evaluation said Ready at the cap."""
     from dsql_migrator.core.target_introspector import build_inventory
 

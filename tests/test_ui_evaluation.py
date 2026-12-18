@@ -1814,21 +1814,15 @@ def test_a_cluster_level_row_renders_like_every_table_row() -> None:
     empty concerns list, so it looked like a different application beside the tables.
     """
     from dsql_migrator.core.assessor import CompatibilityAssessor
-    from dsql_migrator.core.models import ColumnDef, SourceInventory, TableDef
+    from dsql_migrator.core.models import SourceInventory, ViewDef
     from dsql_migrator.ui.evaluation import _render_assessment_item
 
-    # Eleven databases need eleven target schemas: the database-level SCHEMA_COUNT_LIMIT
-    # blocker (the multi-database note itself is advice now, and renders as such).
+    # 1,001 databases need 1,001 target schemas: the database-level SCHEMA_COUNT_LIMIT
+    # blocker (the multi-database note itself is advice now, and renders as such). One view
+    # each, so the 1,000-table limit does not fire beside it.
     report = CompatibilityAssessor().assess(
         SourceInventory(
-            tables=[
-                TableDef(
-                    name=f"db{n}.t",
-                    columns=[ColumnDef(name="id", mysql_type="int", nullable=False)],
-                    primary_key=["id"],
-                )
-                for n in range(11)
-            ]
+            views=[ViewDef(name=f"db{n}.v", definition="SELECT 1") for n in range(1001)]
         )
     )
     cluster = next(i for i in report.items if i.kind == "DATABASE")

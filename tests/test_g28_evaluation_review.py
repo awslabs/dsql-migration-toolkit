@@ -297,19 +297,23 @@ def test_a_target_with_tables_and_views_counts_each_against_its_own_limit() -> N
 
 
 def test_schemas_on_the_target_can_push_a_multi_database_source_over_the_limit() -> None:
+    # 4 source databases plus 997 (empty) schemas already on the cluster: 1,001 schemas.
     report = _assess(
         *[_table(f"db{i}.t") for i in range(4)],
-        target=_target(tables={f"old{i}": 1 for i in range(7)}),
+        target=_target(tables={f"old{i}": 0 for i in range(997)}),
     )
-    rule_ids = {i.rule_id for i in report.items if i.kind == "DATABASE"}
-    assert rule_ids == {"SCHEMA_COUNT_LIMIT"}  # the advisory note steps aside
+    database = {i.rule_id: i for i in report.items if i.kind == "DATABASE"}
+    assert set(database) == {"SCHEMA_COUNT_LIMIT"}  # the advisory note steps aside
+    assert database["SCHEMA_COUNT_LIMIT"].object_name == "1,001 schemas"
 
 
 def test_the_source_public_schema_is_not_counted() -> None:
     from dsql_migrator.core.assessor import check_pg_schema_count
 
+    # public plus 1,000 schemas of the source's own: exactly at the limit, not over it.
     source = SourceInventory(
-        tables=[_table("public.t")] + [_table(f"s{i}.t") for i in range(10)]
+        tables=[_table("public.t")],
+        views=[ViewDef(name=f"s{i}.v", definition="SELECT 1") for i in range(1000)],
     )
     assert check_pg_schema_count(source) == []
 
@@ -350,12 +354,12 @@ def test_a_database_item_that_is_not_a_limit_does_not_block() -> None:
 
 
 def test_several_blockers_are_named_in_one_plural_sentence() -> None:
-    report = _assess(*[_table(f"db{i}.t{j}") for i in range(11) for j in range(100)])
+    report = _assess(*[_table(f"db{i}.t") for i in range(1001)])
     score = compute_migration_score(report)
     assert score.band == "Blocked"
     assert score.summary.startswith("This migration exceeds Aurora DSQL database limits: ")
-    assert "1,100 tables (Aurora DSQL allows 1,000 tables per database)" in score.summary
-    assert "11 schemas (Aurora DSQL allows 10 schemas per database)" in score.summary
+    assert "1,001 tables (Aurora DSQL allows 1,000 tables per database)" in score.summary
+    assert "1,001 schemas (Aurora DSQL allows 1,000 schemas per database)" in score.summary
     assert "items below" in score.summary
 
 

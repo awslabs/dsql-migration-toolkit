@@ -61,6 +61,7 @@ from typing import (
 from psycopg import sql
 
 from dsql_migrator.core.batched_import import UNCONFIRMED_INDEX_NOTE
+from dsql_migrator.core.dsql_limits import DSQL_MAX_SCHEMAS_PER_DATABASE
 from dsql_migrator.core.models import (
     ApplyMode,
     ApplyResult,
@@ -172,12 +173,12 @@ _DUPLICATE_OBJECT_SQLSTATE = "42P07"
 _DUPLICATE_CONSTRAINT_SQLSTATE = "42710"
 
 # PostgreSQL ``program_limit_exceeded``. Aurora DSQL raises this on ``CREATE SCHEMA``
-# when the cluster is already at its hard cap of 10 schemas ("more than 10 schemas
-# not allowed"). It is a HARD limit, not a transient/OCC conflict -- retrying never
-# clears it -- so it must surface immediately as an actionable message telling the
-# user to free a schema, not be swallowed or retried.
+# when the database is already at its hard cap of user schemas ("creating more than 1000
+# schemas is not allowed"; core/dsql_limits.py holds the figure). It is a HARD limit, not
+# a transient/OCC conflict -- retrying never clears it -- so it must surface immediately
+# as an actionable message telling the user to free a schema, not be swallowed or retried.
 _PROGRAM_LIMIT_SQLSTATE = "54000"
-_DSQL_MAX_SCHEMAS = 10
+_DSQL_MAX_SCHEMAS = DSQL_MAX_SCHEMAS_PER_DATABASE
 
 # PostgreSQL ``dependent_objects_still_exist``. Raised when a destructive REPLACE
 # tries to DROP a table that a VIEW still selects from. The apply already pre-drops
@@ -1085,7 +1086,7 @@ def _build_drop_statement(parsed: _ParsedObject) -> sql.Composed:
 def _execute_single_ddl(connection: Any, statement: object) -> None:
     """Execute exactly one DDL statement on ``connection`` (one transaction).
 
-    DSQL's hard 10-schema-per-cluster limit surfaces here (on ``CREATE SCHEMA``) as
+    DSQL's hard schema-per-database limit surfaces here (on ``CREATE SCHEMA``) as
     a raw ``program_limit_exceeded``; it is translated into an actionable
     :class:`SchemaApplyError` so the user is told to free a schema rather than
     seeing an opaque driver error. It is NOT retried (a hard limit, not transient),
@@ -1097,19 +1098,19 @@ def _execute_single_ddl(connection: Any, statement: object) -> None:
     except Exception as exc:  # noqa: BLE001 - translate specific, actionable failures
         if _is_schema_limit_exceeded(exc):
             # Aurora DSQL checks the limit BEFORE the existence check (live-verified on a
-            # disposable cluster, 2026-10-16): once the database holds 10 user schemas,
-            # EVERY CREATE SCHEMA fails -- an IF NOT EXISTS for a schema that is already
-            # there, and even for ``public``. The converter emits that idempotent ensure with
-            # every table, so a migration that filled the 10th schema (or any migration into
-            # a cluster already at 10) failed on every later table. An ensure for a schema
-            # the catalog already has is therefore complete, not failed.
+            # disposable cluster, 2026-10-16, when the limit was 10): once the database is
+            # at the limit, EVERY CREATE SCHEMA fails -- an IF NOT EXISTS for a schema that
+            # is already there, and even for ``public``. The converter emits that idempotent
+            # ensure with every table, so a migration that filled the last schema (or any
+            # migration into a cluster already at the limit) failed on every later table. An
+            # ensure for a schema the catalog already has is therefore complete, not failed.
             schema = _ensured_schema_name(statement)
             if schema is not None and _schema_present(connection, schema):
                 return
             named = f' "{schema}"' if schema else ""
             raise SchemaApplyError(
                 f"Schema{named} could not be created: the target already holds "
-                f"{_DSQL_MAX_SCHEMAS} schemas, the Aurora DSQL limit (public not counted). "
+                f"{_DSQL_MAX_SCHEMAS:,} schemas, the Aurora DSQL limit (public not counted). "
                 "Free schemas it no longer uses, or use another cluster."
             ) from exc
         if _is_dependent_objects_error(exc):
@@ -1706,17 +1707,19 @@ def dependent_objects_hint(error_text: str) -> str:
 def _is_schema_limit_exceeded(exc: BaseException) -> bool:
     """Return ``True`` if ``exc`` is DSQL's "too many schemas" hard-limit error.
 
-    DSQL caps a cluster at ``_DSQL_MAX_SCHEMAS`` schemas and raises
+    DSQL caps a database at ``_DSQL_MAX_SCHEMAS`` schemas and raises
     ``program_limit_exceeded`` (SQLSTATE ``54000``) on a ``CREATE SCHEMA`` that
     would exceed it. Match the SQLSTATE and require the message to mention schemas
     (``54000`` also covers other program limits, e.g. too many columns), and fall
-    back to a message signature when the SQLSTATE was lost (wrapped/re-raised).
+    back to a message signature when the SQLSTATE was lost (wrapped/re-raised). The
+    signature holds no number or verb form, so it matches both the current "creating more
+    than 1000 schemas is not allowed" and the earlier "more than 10 schemas not allowed".
     """
     state = getattr(exc, "sqlstate", None)
     message = str(exc).lower()
     if state == _PROGRAM_LIMIT_SQLSTATE:
         return "schema" in message
-    return "schemas not allowed" in message or "more than 10 schemas" in message
+    return "more than" in message and "schemas" in message and "not allowed" in message
 
 
 def _default_connection_factory(target: TargetConnectionConfig) -> ConnectionFactory:

@@ -19,6 +19,7 @@ from dsql_migrator.core.models import (
     SourceInventory,
     SourceType,
     TableDef,
+    ViewDef,
 )
 
 _EXPECTED_PG_RULE_IDS = {
@@ -1196,21 +1197,19 @@ def test_pg_bare_numeric_is_flagged_because_dsql_rounds_it_to_six_digits() -> No
     assert "up to 1000" in item.risk  # not the stale 38/37
 
 
-def test_pg_source_with_more_than_ten_schemas_is_blocked_with_schema_wording() -> None:
-    report = _pg_assess(
-        *(
-            TableDef(
-                name=f"tenant{i}.t",
-                columns=[ColumnDef(name="id", mysql_type="bigint")],
-                primary_key=["id"],
-            )
-            for i in range(12)
+def test_pg_source_with_more_than_1000_schemas_is_blocked_with_schema_wording() -> None:
+    # View-only schemas, so 1,002 schemas do not also exceed the 1,000-table limit.
+    report = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(
+        SourceInventory(
+            views=[ViewDef(name=f"tenant{i}.v", definition="SELECT 1") for i in range(1002)]
         )
     )
     (item,) = [i for i in report.items if i.kind == "DATABASE"]
     assert item.rule_id == "SCHEMA_COUNT_LIMIT"
     assert item.classification is Classification.UNSUPPORTED
+    assert item.object_name == "1,002 schemas"
     assert "one per source schema" in item.risk
+    assert "Consolidate the schemas on the source to at most 1,000" in item.recommendation
     assert "Consolidate the schemas on the source" in item.recommendation
     assert "Schema Conversion" in item.recommendation  # names the tool's own steps
     assert "Connect step" not in item.recommendation  # MySQL-only advice
