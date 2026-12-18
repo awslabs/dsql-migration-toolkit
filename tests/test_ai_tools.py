@@ -402,3 +402,71 @@ def test_dlq_samples_sent_to_the_model_carry_no_row_values() -> None:
     assert "a@b.c" not in text and "id=14" not in text and "INSERT" not in text
     assert 'violates unique constraint "ux_email"' in text and "| op: c" in text
     assert "secret" not in ai_safe_dlq_message("violates check constraint \"c\" Failing row contains (1, secret).")
+
+
+def _unsupported_objects_payload(inventory, session) -> dict:  # noqa: ANN001
+    execute = build_ai_tool_executor(
+        session_id="s1",
+        session_store=_Store(session),
+        evaluation_store=_Store(get_returns=_Obj(result=_Obj(inventory=inventory))),
+        schema_conversion_store=_Store(_Obj(generated_node_ids=[], apply_results=[])),
+        validation_store=_Store(_Obj(result=None)),
+        data_migration_store=_Store(_Obj(job_id=None, get_prereq_report=lambda _m: None)),
+        job_manager=_Obj(),
+        full_load_rate_eta=lambda *_a, **_k: (None, None),
+    )
+    return json.loads(execute("list_unsupported_objects", {}))
+
+
+def test_list_unsupported_objects_says_re_create_by_hand_in_the_engines_words() -> None:
+    """The tool told the model "Aurora DSQL supports none of these; reimplement each one's
+    logic in the application". Aurora DSQL supports triggers and SQL / PL/pgSQL routines:
+    the note now says the tool does not migrate them and they are re-created by hand (a
+    trigger only after the data load), in the source engine's words -- a PostgreSQL note
+    never names MySQL -- and a PostgreSQL aggregate or window function is listed apart, as
+    having no Aurora DSQL form."""
+    from dsql_migrator.core.models import ObjectRef, ObjectType, SourceInventory, SourceType
+
+    mysql_inv = SourceInventory(
+        triggers=[ObjectRef(name="trg_audit", object_type=ObjectType.TRIGGER)],
+        routines=[ObjectRef(name="recalc", object_type=ObjectType.PROCEDURE)],
+        events=[ObjectRef(name="nightly", object_type=ObjectType.EVENT)],
+    )
+    mysql = _unsupported_objects_payload(
+        mysql_inv, _Obj(source_config=None, restored_source_type=None)
+    )
+    assert mysql["status"] == "ok"
+    assert mysql["triggers"] == ["trg_audit"] and mysql["routines"] == ["recalc"]
+    assert mysql["events"] == ["nightly"] and mysql["routines_without_dsql_form"] == []
+    note = mysql["note"]
+    assert "supports none of these" not in note and "in the application" not in note
+    assert "rewrite each MySQL trigger and routine in PL/pgSQL" in note
+    assert "Create a trigger only after the data load" in note
+    assert "EventBridge Scheduler" in note
+
+    pg_inv = SourceInventory(
+        triggers=[ObjectRef(name="app.trg on app.t", object_type=ObjectType.TRIGGER)],
+        routines=[
+            ObjectRef(name="app.f()", object_type=ObjectType.FUNCTION),
+            ObjectRef(name="app.agg(integer)", object_type=ObjectType.FUNCTION,
+                      unsupported_kind="aggregate"),
+        ],
+    )
+    pg = _unsupported_objects_payload(
+        pg_inv, _Obj(source_config=None, restored_source_type=SourceType.POSTGRES)
+    )
+    assert pg["routines"] == ["app.f()", "app.agg(integer)"]
+    assert pg["routines_without_dsql_form"] == ["app.agg(integer)"]
+    assert "MySQL" not in pg["note"] and "event" not in pg["note"].lower()
+    assert "pg_get_triggerdef()" in pg["note"]
+    assert "Create a trigger only after the data load" in pg["note"]
+    assert "has no Aurora DSQL form" in pg["note"]
+
+
+def test_list_unsupported_objects_description_no_longer_says_cannot_convert() -> None:
+    schema = next(t for t in AI_TOOL_SCHEMAS if t["name"] == "list_unsupported_objects")
+    assert "this tool does not migrate" in schema["description"]
+    assert "cannot convert" not in schema["description"]
+    assert "re-created on the target by hand" in schema["description"]
+    detail = next(t for t in AI_TOOL_SCHEMAS if t["name"] == "get_source_object_detail")
+    assert "PL/pgSQL rewrite" in detail["description"]

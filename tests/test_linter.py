@@ -90,6 +90,21 @@ def test_detects_create_trigger() -> None:
     assert AntiPatternType.TRIGGER_OR_ROUTINE_USAGE in _patterns(findings)
 
 
+def test_trigger_or_routine_advice_rewrites_in_plpgsql_not_the_application() -> None:
+    """Aurora DSQL supports triggers, PL/pgSQL routines and CALL, so the advice no longer
+    says it supports neither nor sends the logic to the application: the MySQL body is
+    rewritten in PL/pgSQL (within its gaps), a trigger created only after the load."""
+    (finding,) = [
+        f for f in _scan_sql("CALL recalc_totals(42)")
+        if f.pattern is AntiPatternType.TRIGGER_OR_ROUTINE_USAGE
+    ]
+    advice = finding.recommendation
+    assert "does not support triggers" not in advice and "in the application" not in advice
+    assert "Aurora DSQL supports triggers, PL/pgSQL functions and procedures, and CALL" in advice
+    assert "rewrite it in PL/pgSQL" in advice and "no EXCEPTION blocks" in advice
+    assert "create a trigger only after the data load" in advice
+
+
 def test_detects_unsupported_function() -> None:
     findings = _scan_sql("SELECT GROUP_CONCAT(name) FROM t")
     assert AntiPatternType.UNSUPPORTED_FUNCTION in _patterns(findings)

@@ -208,9 +208,10 @@ VIEW_PREFIX = "view:"
 TRIGGER_PREFIX = "trigger:"
 ROUTINE_PREFIX = "routine:"
 
-# Text shown as the converted target DDL for objects the deterministic converter
-# does not auto-convert (views, triggers, routines). They require manual
-# reimplementation for DSQL; the screen never fabricates a target DDL for them.
+# Text shown as the converted target DDL for a view the deterministic converter
+# could not convert: it is re-created by hand, and the screen never fabricates a
+# target DDL for it. (Triggers and routines get no preview at all: the tool does not
+# migrate them, and the banner over the generated list says so.)
 _NOT_AUTO_CONVERTED = (
     "-- Not auto-converted for Aurora DSQL. Reimplement this object manually."
 )
@@ -1117,8 +1118,8 @@ def preview_for_selection(
 
     Returns ``None`` for a category/schema node or an unknown selection. Tables
     are paired with their converted DDL; views show their definition with a
-    not-auto-converted target note. Triggers/routines have no DDL preview (they
-    are flagged for manual reimplementation in the conversion warnings).
+    not-auto-converted target note. Triggers/routines have no DDL preview (the tool
+    does not migrate them; the conversion's notes say how to re-create each one).
     """
     if not node_id:
         return None
@@ -2450,8 +2451,9 @@ def build_schema_conversion_screen(
         ]
         if not one:
             ui.notify(
-                f"'{object_name}' has no applicable target DDL (only tables are "
-                "applied; views/triggers/routines are reimplemented manually).",
+                f"'{object_name}' has no applicable target DDL (only tables and "
+                "converted views are applied; a view that was not converted, a "
+                "trigger or a routine is re-created by hand).",
                 type="negative",
             )
             return None
@@ -3146,10 +3148,11 @@ def build_schema_conversion_screen(
                     footer_action=_use_as_target_ddl,
                 )
 
-            # Opener for the "reimplement the unconvertible objects" chat, shown on
-            # the banner listing the triggers/routines/events DSQL can't convert. It
+            # Opener for the "re-create the objects not migrated" chat, shown on the
+            # banner listing the triggers/routines/events this tool does not migrate. It
             # deep-links AI DBA seeded to NAME each object (via list_unsupported_objects)
-            # and give a per-kind reimplementation path -- turning the banner's bare
+            # and say how to re-create each one on Aurora DSQL (PL/pgSQL for a trigger or
+            # routine, an external scheduler for an event) -- turning the banner's bare
             # counts into actionable guidance. Requires the shared tools; when AI is off
             # (or the panel is not wired) no opener is passed and the banner has no button.
             def open_reimplementation_chat() -> None:
@@ -3178,14 +3181,9 @@ def build_schema_conversion_screen(
                 open_ai_scope(
                     scope_id="schema_conversion:reimplement",
                     title="AI DBA",
-                    subtitle="Reimplement unconvertible objects",
-                    chip="Schema conversion · unconvertible objects",
-                    seed_question=(
-                        "List every trigger, stored routine, and scheduled event in my "
-                        "source that Aurora DSQL can't convert. For each one, give its "
-                        "name, briefly explain what it does, and how to reimplement it "
-                        "(application logic, or an external scheduler for events)."
-                    ),
+                    subtitle="Re-create objects not migrated",
+                    chip="Schema conversion · objects not migrated",
+                    seed_question=not_migrated_seed_question(engine),
                     streamer=_reimpl_streamer,
                 )
 
@@ -3404,15 +3402,122 @@ def _install_poll_timer(
     ui.timer(_POLL_INTERVAL_SECONDS, poll)  # type: ignore[attr-defined]
 
 
+def _not_migrated_counts(inventory: SourceInventory) -> dict:
+    """How many of each source object kind this tool does not migrate.
+
+    ``triggers`` and ``routines`` are re-created by hand on Aurora DSQL, which supports
+    triggers and SQL / PL/pgSQL functions and procedures; ``unsupported_routines`` (a
+    PostgreSQL aggregate or window function, marked by the collector) and ``events``
+    have no Aurora DSQL form. ``routines`` and ``unsupported_routines`` are disjoint."""
+    unsupported_routines = sum(
+        1 for routine in inventory.routines if getattr(routine, "unsupported_kind", None)
+    )
+    return {
+        "triggers": len(inventory.triggers),
+        "routines": len(inventory.routines) - unsupported_routines,
+        "unsupported_routines": unsupported_routines,
+        "events": len(inventory.events),
+    }
+
+
+def _not_migrated_parts(counts: dict) -> list[str]:
+    """``counts`` (:func:`_not_migrated_counts`, or a stored event's data) as the
+    "2 trigger(s), 1 stored routine(s)" phrases, zero counts left out."""
+    parts: list[str] = []
+    for key, noun in (
+        ("triggers", "trigger(s)"),
+        ("routines", "stored routine(s)"),
+        ("unsupported_routines", "aggregate or window function(s)"),
+        ("events", "event(s)"),
+    ):
+        count = int(counts.get(key, 0) or 0)
+        if count:
+            parts.append(f"{count} {noun}")
+    return parts
+
+
+def _recreated_kinds(counts: dict) -> str:
+    """"triggers and routines", "triggers" or "routines": the kinds in ``counts`` that
+    are re-created by hand on Aurora DSQL ("" when there are none)."""
+    return " and ".join(
+        noun for noun in ("triggers", "routines") if int(counts.get(noun, 0) or 0)
+    )
+
+
+def not_migrated_notice(
+    inventory: SourceInventory, *, is_postgres: bool
+) -> Optional[tuple[str, str]]:
+    """``(header, body)`` of the banner over the generated DDL naming the source objects
+    this tool does not migrate (so they are not listed below it), or ``None`` when there
+    are none.
+
+    The body says what to do with each kind, in the words Evaluation's findings use: a
+    trigger or routine is re-created by hand (a MySQL one rewritten in PL/pgSQL, a
+    PostgreSQL one from its definition), a trigger only after the data load; an
+    aggregate or window function, and an event, have no Aurora DSQL form."""
+    counts = _not_migrated_counts(inventory)
+    parts = _not_migrated_parts(counts)
+    if not parts:
+        return None
+    body = f"{', '.join(parts)} are not shown below: this tool does not migrate them."
+    recreated = _recreated_kinds(counts)
+    if recreated:
+        body += (
+            " Aurora DSQL supports triggers, and functions and procedures in SQL or "
+            "PL/pgSQL, so "
+            + (
+                f"re-create the {recreated} on the target by hand from their definitions."
+                if is_postgres
+                else f"rewrite the {recreated} in PL/pgSQL and create them on the target "
+                "by hand."
+            )
+        )
+        if counts["triggers"]:
+            body += (
+                " Create a trigger only after the data load (at cut over for a CDC "
+                "migration): the copied rows already hold what the source trigger did, "
+                "so a trigger created earlier applies it again."
+            )
+    if counts["unsupported_routines"]:
+        body += (
+            " Aurora DSQL has no user-defined aggregates or window functions: compute "
+            "those in a query or the application."
+        )
+    if counts["events"]:
+        body += (
+            " Aurora DSQL has no event scheduler: move the events to an external "
+            "scheduler such as Amazon EventBridge Scheduler."
+        )
+    return "Some source objects are not migrated", body
+
+
+def not_migrated_seed_question(source_engine: str) -> str:
+    """The first question of the banner's "Ask AI DBA how to re-create these" chat: name
+    each object this tool does not migrate and say how to re-create it on Aurora DSQL. A
+    PostgreSQL source has no scheduled events, so it is not asked about them."""
+    if source_engine == "PostgreSQL":
+        return (
+            "List every trigger and routine in my source that this tool does not "
+            "migrate. For each one, give its name, briefly explain what it does, and "
+            "how to re-create it on Aurora DSQL."
+        )
+    return (
+        "List every trigger, stored routine, and scheduled event in my source that this "
+        "tool does not migrate. For each one, give its name, briefly explain what it "
+        "does, and how to re-create it on Aurora DSQL (rewritten in PL/pgSQL for a "
+        "trigger or routine, an external scheduler for an event)."
+    )
+
+
 def generate_ddl_event_data(
     generated_node_ids: "Sequence[str]", inventory: SourceInventory
 ) -> dict:
     """Credential-free counts for the Generate-DDL AI activity event.
 
-    ``converted`` = the table/view objects that got converted DDL; the trigger /
-    stored-routine / scheduled-event counts are the source kinds Aurora DSQL cannot
-    convert (the same ones the on-screen banner warns about). Pure + deterministic so
-    the AI feed's Generate event (text AND its visual breakdown) is unit-testable.
+    ``converted`` = the table/view objects that got converted DDL; the rest are the
+    source objects this tool does not migrate (:func:`_not_migrated_counts`, the same
+    ones the on-screen banner names). Pure + deterministic so the AI feed's Generate
+    event (text AND its visual breakdown) is unit-testable.
     """
     tables = sum(1 for nid in generated_node_ids if nid.startswith(TABLE_PREFIX))
     views = sum(1 for nid in generated_node_ids if nid.startswith(VIEW_PREFIX))
@@ -3420,9 +3525,7 @@ def generate_ddl_event_data(
         "converted": tables + views,
         "tables": tables,
         "views": views,
-        "triggers": len(inventory.triggers),
-        "routines": len(inventory.routines),
-        "events": len(inventory.events),
+        **_not_migrated_counts(inventory),
     }
 
 
@@ -3436,18 +3539,22 @@ def generate_ddl_summary(data: dict) -> str:
         + " — a preview to review; NOT applied to Aurora DSQL yet (Apply creates them "
         "on the target)"
     )
-    unsupported = []
-    if data.get("triggers"):
-        unsupported.append(f"{data['triggers']} trigger(s)")
-    if data.get("routines"):
-        unsupported.append(f"{data['routines']} stored routine(s)")
-    if data.get("events"):
-        unsupported.append(f"{data['events']} event(s)")
-    if unsupported:
+    parts = _not_migrated_parts(data)
+    if parts:
+        advice: list[str] = []
+        recreated = _recreated_kinds(data)
+        if recreated:
+            advice.append(
+                f"re-create the {recreated} on Aurora DSQL by hand"
+                + (", a trigger only after the data load" if data.get("triggers") else "")
+            )
+        if data.get("unsupported_routines"):
+            advice.append("aggregates and window functions have no Aurora DSQL form")
+        if data.get("events"):
+            advice.append("move events to an external scheduler")
         text += (
-            ". Not converted — Aurora DSQL doesn't support "
-            + ", ".join(unsupported)
-            + " (reimplement that logic in the application)"
+            ". Not migrated by this tool: " + ", ".join(parts)
+            + " (" + "; ".join(advice) + ")"
         )
     return text
 
@@ -3930,15 +4037,15 @@ def _render_browser_and_preview(
             selection_is_convertible=_selection_is_convertible,
         )
         # Mirror the generate action into the AI activity feed with a real summary:
-        # how many objects got converted DDL AND which source-object kinds Aurora DSQL
-        # cannot convert (the same triggers/routines/events the on-screen banner warns
-        # about) -- so the assistant reflects the full outcome, not just a count. The
+        # how many objects got converted DDL AND which source objects this tool does
+        # not migrate (the same triggers/routines/events the on-screen banner names)
+        # -- so the assistant reflects the full outcome, not just a count. The
         # assistant can then be asked about it via its tools (list_converted_tables /
         # get_converted_ddl).
         if ai_post_event is not None and conv_state.generated_node_ids is not None:
             # ``inventory`` is this helper's own param (always present). Post a VISUAL
-            # conversion event (kind="conversion" -> a Converted/Not-supported bar in
-            # the panel); the text is the plain grounding fallback.
+            # conversion event (kind="conversion" -> a Converted / Re-create by hand /
+            # Not supported bar in the panel); the text is the plain grounding fallback.
             _data = generate_ddl_event_data(
                 conv_state.generated_node_ids, inventory
             )
@@ -3948,11 +4055,11 @@ def _render_browser_and_preview(
                 kind="conversion",
                 data=_data,
             )
-            # The unconvertible triggers/routines/events are surfaced in the event (the
-            # "Not supported" bar segment + a note) and the on-screen banner. Explaining
-            # + reimplementing them is ON-DEMAND via the banner's "Ask AI DBA how to
-            # reimplement these" button -- matching every other step's on-demand AI
-            # pattern (no auto-fired turn on a deterministic action).
+            # The triggers/routines/events not migrated are surfaced in the event (its
+            # bar segments + a note) and the on-screen banner. Explaining + re-creating
+            # them is ON-DEMAND via the banner's "Ask AI DBA how to re-create these"
+            # button -- matching every other step's on-demand AI pattern (no
+            # auto-fired turn on a deterministic action).
 
     def on_clear() -> None:
         # Full reset: discard the generated DDL, the per-object edits (a DDL
@@ -4099,37 +4206,24 @@ def _render_browser_and_preview(
         )
         return
 
-    # Warn that DSQL-unsupported source object kinds (triggers, stored
-    # routines, scheduled events) are NOT auto-converted and not listed below;
-    # they need manual reimplementation. Shown at the top of the generated list.
-    unsupported_parts: list[str] = []
-    if inventory.triggers:
-        unsupported_parts.append(f"{len(inventory.triggers)} trigger(s)")
-    if inventory.routines:
-        unsupported_parts.append(f"{len(inventory.routines)} stored routine(s)")
-    if inventory.events:
-        unsupported_parts.append(f"{len(inventory.events)} event(s)")
-    if unsupported_parts:
-        render_notice(
-            ui,
-            tone="warning",
-            header="Some source objects can't be converted to Aurora DSQL",
-            body=(
-                f"{', '.join(unsupported_parts)} are not shown below. Aurora DSQL "
-                "does not support triggers, stored procedures/functions, or "
-                "scheduled events — reimplement that logic in your application "
-                "(or an external scheduler) instead."
-            ),
-        )
+    # Name the source objects this tool does not migrate (triggers, stored routines,
+    # scheduled events): they are not listed below, and each needs re-creating by hand
+    # on Aurora DSQL (or, for an event, outside it). Shown at the top of the generated list.
+    not_migrated = not_migrated_notice(
+        inventory, is_postgres=source_type is SourceType.POSTGRES
+    )
+    if not_migrated is not None:
+        header, body = not_migrated
+        render_notice(ui, tone="warning", header=header, body=body)
         # The detailed object list (names + what to do) is delivered in the AI window
         # ON DEMAND -- the button below opens it (matching every step's on-demand AI
         # pattern; there is no auto-fired turn on Generate) -- so it is intentionally
         # NOT duplicated inline under the banner.
         # AI DBA names each trigger/routine/event (via list_unsupported_objects) and
-        # gives a per-kind reimplementation path. Shown only when AI assist is on.
+        # says how to re-create it on Aurora DSQL. Shown only when AI assist is on.
         if on_reimplement_chat is not None:
             ui.button(  # type: ignore[attr-defined]
-                "Ask AI DBA how to reimplement these",
+                "Ask AI DBA how to re-create these",
                 icon="auto_awesome",
                 on_click=lambda: on_reimplement_chat(),
             ).props("flat dense no-caps color=primary").classes("mt-1")
@@ -4698,11 +4792,11 @@ def _render_preview(
     side-by-side, change-highlighted diff (via the editable target), so the user
     sees exactly what the conversion changed. The target is editable (the edit is
     remembered per object and used on apply, and the diff re-computes against the
-    edit). Objects that are not auto-converted (views, triggers, routines) show
-    their source + a read-only not-converted note, plus (for an AI candidate) the
-    per-object AI-chat icon so the user can reimplement it with AI DBA -- with no
-    "Use as target DDL" footer: Schema Apply does not create such an object, so the
-    chat says to create it on the target by hand.
+    edit). An object that is not auto-converted (a view or table the conversion could
+    not convert) shows its source + a read-only not-converted note, plus (for an AI
+    candidate) the per-object AI-chat icon so the user can re-create it with AI DBA --
+    with no "Use as target DDL" footer: Schema Apply does not create such an object, so
+    the chat says to create it on the target by hand.
     """
     if preview.held_on_target is not None:
         render_notice(

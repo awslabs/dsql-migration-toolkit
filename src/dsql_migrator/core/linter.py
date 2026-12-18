@@ -18,8 +18,10 @@ Detected patterns (Requirement 7.2):
 - **AUTO_INCREMENT dependency** (``AUTO_INCREMENT``, ``LAST_INSERT_ID``): DSQL
   does not provide MySQL auto-increment semantics.
 - **Trigger / stored-routine usage** (``CREATE TRIGGER``, ``CREATE
-  PROCEDURE``/``FUNCTION``, ``CALL <name>``): DSQL supports neither triggers nor
-  stored procedures.
+  PROCEDURE``/``FUNCTION``, ``CALL <name>``): Aurora DSQL supports triggers and
+  PL/pgSQL functions and procedures (and CALL), but a MySQL trigger or routine body
+  does not run there as written -- it is rewritten in PL/pgSQL, a trigger created only
+  after the data load -- and this tool migrates neither.
 - **Unsupported MySQL functions** (e.g. ``GROUP_CONCAT``, ``DATE_FORMAT``):
   MySQL-specific functions with no direct Aurora DSQL (PostgreSQL 16) equivalent.
 
@@ -268,9 +270,11 @@ def _default_patterns() -> list[_PatternDef]:
             ),
             matched_text=lambda m: m.group(0),
             recommendation=lambda m: (
-                "Aurora DSQL does not support triggers or stored procedures. "
-                "Reimplement this logic in the application or with event-driven "
-                "processing (e.g., EventBridge/Lambda)."
+                "Aurora DSQL supports triggers, PL/pgSQL functions and procedures, and "
+                "CALL, but a MySQL trigger or routine body does not run there as "
+                "written: rewrite it in PL/pgSQL (Aurora DSQL's PL/pgSQL has no "
+                "EXCEPTION blocks, explicit cursors or RAISE LOG/DEBUG), and create a "
+                "trigger only after the data load (at cut over for a CDC migration)."
             ),
         ),
         _PatternDef(

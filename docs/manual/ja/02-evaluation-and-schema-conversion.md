@@ -750,7 +750,7 @@ AI アシストは両方のステップで使えます。この節では何を�
 AI アシストはオプションで既定では無効であり、Amazon Bedrock 上でのみ動作します。変換のうち、人による判断が必要な部分を支援します:
 
 - **Evaluation** では、検出結果の横にある **Ask AI about this finding** アイコンが、その検出結果について **AI DBA** パネルを開きます。
-- **Schema Conversion** では、変換の警告の横にある AI アイコン、または **Ask AI DBA about converting this object** が、そのオブジェクトについて AI DBA を開きます。回答に DDL が含まれる場合、**Use as target DDL** はそれらの文をターゲット DDL にコピーし、ほかの編集と同じように確認して適用します。トリガー、ルーチン、イベントについては、**Ask AI DBA how to reimplement these** がそれぞれを作り直す方法を示します。
+- **Schema Conversion** では、変換の警告の横にある AI アイコン、または **Ask AI DBA about converting this object** が、そのオブジェクトについて AI DBA を開きます。回答に DDL が含まれる場合、**Use as target DDL** はそれらの文をターゲット DDL にコピーし、ほかの編集と同じように確認して適用します。トリガー、ルーチン、イベントについては、**Ask AI DBA how to re-create these** がそれぞれを作り直す方法を示します。
 
 AI アシストが決定論的な変換を置き換えることはなく (AI を無効にしてもワークフローは同じです)、自分で適用するまでターゲットに届かず、見るのはスキーマと DDL のメタデータだけで、Full Load や CDC の行データを見ることはありません。
 

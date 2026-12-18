@@ -385,9 +385,10 @@ def _render_table_selection(
         # move it to a hover ⓘ next to the title (matches the app's other header
         # tooltips) instead of a standing paragraph.
         ui.icon("info").classes("text-gray-400 text-sm cursor-help").tooltip(
-            "Only tables are listed — they hold the row data. Views, triggers and "
-            "routines have no data of their own; they are created in Schema "
-            "Conversion, not migrated in this step."
+            "Only tables are listed — they hold the row data. Views have no data of "
+            "their own; they are created in Schema Conversion. Triggers and routines "
+            "are not migrated by this tool: re-create them on Aurora DSQL by hand, a "
+            "trigger only after the data load (at cut over for a CDC migration)."
         )
         # The refresh button is hidden once locked: re-introspecting could change the
         # migratable set out from under a committed migration (a running/finished load,

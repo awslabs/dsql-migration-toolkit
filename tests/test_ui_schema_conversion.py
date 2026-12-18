@@ -127,20 +127,60 @@ def test_generate_ddl_event_data_and_summary() -> None:
     data = generate_ddl_event_data(node_ids, inv)
     assert data["converted"] == 2 and data["tables"] == 1 and data["views"] == 1
     assert data["triggers"] == 2 and data["routines"] == 1 and data["events"] == 1
+    assert data["unsupported_routines"] == 0
     text = generate_ddl_summary(data)
     assert "generated target DDL for 2 objects" in text
     # It must be clear Generate is a preview, not an apply/migration to the target.
     assert "NOT applied to Aurora DSQL" in text
     assert "2 trigger(s)" in text and "1 stored routine(s)" in text
-    assert "Aurora DSQL doesn't support" in text
+    # Not migrated by this tool -- never "Aurora DSQL doesn't support" -- with what to
+    # do per kind: triggers and routines re-created by hand, events to a scheduler.
+    assert "Not migrated by this tool: 2 trigger(s), 1 stored routine(s), 1 event(s)" in text
+    assert "doesn't support" not in text
+    assert (
+        "(re-create the triggers and routines on Aurora DSQL by hand, a trigger only "
+        "after the data load; move events to an external scheduler)"
+    ) in text
 
-    # No unsupported kinds -> no "Not converted" clause; singular grammar.
+    # No objects left out -> no "Not migrated" clause; singular grammar.
     solo = generate_ddl_event_data([f"{TABLE_PREFIX}orders"], SourceInventory(
         tables=[TableDef(name="orders")]
     ))
     solo_text = generate_ddl_summary(solo)
     assert "generated target DDL for 1 object " in solo_text
-    assert "Not converted" not in solo_text
+    assert "Not migrated" not in solo_text
+
+
+def test_generate_ddl_summary_counts_a_postgres_aggregate_apart() -> None:
+    """A PostgreSQL aggregate or window function is not re-created by hand (Aurora DSQL
+    has no form for it, Evaluation grades it UNSUPPORTED), so the Generate event counts
+    it apart from the routines and the summary says it has no Aurora DSQL form; with
+    routines alone there is no trigger timing."""
+    from dsql_migrator.core.models import ObjectRef, ObjectType
+    from dsql_migrator.ui.schema_conversion import (
+        generate_ddl_event_data,
+        generate_ddl_summary,
+    )
+
+    inv = SourceInventory(
+        tables=[TableDef(name="orders")],
+        routines=[
+            ObjectRef(name="app.f()", object_type=ObjectType.FUNCTION),
+            ObjectRef(
+                name="app.agg(integer)", object_type=ObjectType.FUNCTION,
+                unsupported_kind="aggregate",
+            ),
+        ],
+    )
+    data = generate_ddl_event_data([f"{TABLE_PREFIX}orders"], inv)
+    assert data["routines"] == 1 and data["unsupported_routines"] == 1
+    text = generate_ddl_summary(data)
+    assert (
+        "Not migrated by this tool: 1 stored routine(s), 1 aggregate or window "
+        "function(s) (re-create the routines on Aurora DSQL by hand; aggregates and "
+        "window functions have no Aurora DSQL form)"
+    ) in text
+    assert "trigger" not in text
 
 
 def test_apply_event_data_and_summary() -> None:
@@ -2873,23 +2913,123 @@ def test_object_browser_takes_a_reimplement_opener() -> None:
     assert params["on_reimplement_chat"].default is None  # AI-off -> no button
 
 
-def test_unconvertible_banner_offers_reimplementation_ai_action() -> None:
-    # The banner listing the triggers/routines/events DSQL can't convert carries an
-    # AI DBA action that deep-links the reimplementation chat -- turning bare counts
-    # into "name each object + how to reimplement it". Gated on the opener (AI on).
+def test_not_migrated_banner_offers_the_re_create_ai_action() -> None:
+    # The banner listing the triggers/routines/events this tool does not migrate carries
+    # an AI DBA action that deep-links the re-create chat -- turning bare counts into
+    # "name each object + how to re-create it". Gated on the opener (AI on).
     src = _browser_fn_source()
-    assert "Ask AI DBA how to reimplement these" in src
-    banner_at = src.index("Some source objects can't be converted")
-    button_at = src.index("Ask AI DBA how to reimplement these")
+    assert "Ask AI DBA how to re-create these" in src
+    banner_at = src.index("not_migrated_notice(")
+    button_at = src.index('"Ask AI DBA how to re-create these",')  # the button's label
     assert banner_at < button_at  # the action sits with the banner
     guard_at = src.rindex("if on_reimplement_chat is not None:", 0, button_at)
     assert guard_at < button_at  # no button unless the opener was wired
+    # The banner is rendered with the source engine's wording.
+    assert "is_postgres=source_type is SourceType.POSTGRES" in src[banner_at:button_at]
+
+
+def _not_migrated_inventory(*, aggregate: bool = False, events: bool = True):
+    from dsql_migrator.core.models import ObjectRef, ObjectType
+
+    routines = [ObjectRef(name="r1", object_type=ObjectType.PROCEDURE)]
+    if aggregate:
+        routines.append(
+            ObjectRef(name="agg(integer)", object_type=ObjectType.FUNCTION,
+                      unsupported_kind="aggregate")
+        )
+    return SourceInventory(
+        tables=[TableDef(name="orders")],
+        triggers=[
+            ObjectRef(name="t1", object_type=ObjectType.TRIGGER),
+            ObjectRef(name="t2", object_type=ObjectType.TRIGGER),
+        ],
+        routines=routines,
+        events=[ObjectRef(name="e1", object_type=ObjectType.EVENT)] if events else [],
+    )
+
+
+def test_not_migrated_banner_says_triggers_and_routines_are_re_created_by_hand() -> None:
+    """Aurora DSQL supports triggers and PL/pgSQL routines, so the banner no longer says
+    it "does not support" them or sends their logic to the application: the tool does not
+    migrate them, a MySQL one is rewritten in PL/pgSQL and created by hand, a trigger only
+    after the data load; only events (no scheduler) go outside the database."""
+    from dsql_migrator.ui.schema_conversion import not_migrated_notice
+
+    header, body = not_migrated_notice(_not_migrated_inventory(), is_postgres=False)
+    assert header == "Some source objects are not migrated"
+    assert body.startswith(
+        "2 trigger(s), 1 stored routine(s), 1 event(s) are not shown below: this tool "
+        "does not migrate them."
+    )
+    assert (
+        "rewrite the triggers and routines in PL/pgSQL and create them on the target by hand"
+        in body
+    )
+    assert "Create a trigger only after the data load (at cut over for a CDC migration)" in body
+    assert "the copied rows already hold what the source trigger did" in body
+    assert "move the events to an external scheduler such as Amazon EventBridge Scheduler" in body
+    assert "does not support" not in body and "in your application" not in body
+
+    # Nothing left out -> no banner.
+    assert not_migrated_notice(
+        SourceInventory(tables=[TableDef(name="orders")]), is_postgres=False
+    ) is None
+
+
+def test_not_migrated_banner_postgres_wording_and_aggregates() -> None:
+    """A PostgreSQL trigger or routine is re-created from its definition (never "rewritten
+    in PL/pgSQL", never "MySQL"); an aggregate or window function, which Evaluation grades
+    UNSUPPORTED, is counted apart and has no Aurora DSQL form; with no trigger there is no
+    trigger timing."""
+    from dsql_migrator.ui.schema_conversion import not_migrated_notice
+
+    _header, body = not_migrated_notice(
+        _not_migrated_inventory(aggregate=True, events=False), is_postgres=True
+    )
+    assert body.startswith(
+        "2 trigger(s), 1 stored routine(s), 1 aggregate or window function(s) are not "
+        "shown below"
+    )
+    assert (
+        "re-create the triggers and routines on the target by hand from their definitions"
+        in body
+    )
+    assert "rewrite" not in body and "MySQL" not in body
+    assert "no user-defined aggregates or window functions: compute those in a query" in body
+    assert "event" not in body
+
+    from dsql_migrator.core.models import ObjectRef, ObjectType
+
+    routines_only = SourceInventory(
+        routines=[ObjectRef(name="f()", object_type=ObjectType.FUNCTION)]
+    )
+    _h, solo = not_migrated_notice(routines_only, is_postgres=True)
+    assert "re-create the routines on the target by hand" in solo
+    assert "Create a trigger" not in solo
+
+
+def test_not_migrated_seed_question_per_engine() -> None:
+    """The re-create chat's first question asks how to re-create each object on Aurora
+    DSQL (no longer "that Aurora DSQL can't convert" / "reimplement it in application
+    logic"); a PostgreSQL source, which has no scheduled events, is not asked about them
+    and never reads MySQL's "rewritten in PL/pgSQL"."""
+    from dsql_migrator.ui.schema_conversion import not_migrated_seed_question
+
+    mysql = not_migrated_seed_question("MySQL")
+    assert "this tool does not migrate" in mysql and "can't convert" not in mysql
+    assert "give its name, briefly explain what it does" in mysql
+    assert "rewritten in PL/pgSQL for a trigger or routine" in mysql
+    assert "an external scheduler for an event" in mysql
+    pg = not_migrated_seed_question("PostgreSQL")
+    assert "this tool does not migrate" in pg
+    assert "give its name, briefly explain what it does" in pg
+    assert "event" not in pg and "rewritten" not in pg
 
 
 def test_generate_does_not_auto_open_ai_reimplementation_chat() -> None:
-    # Reimplementation help is ON-DEMAND, matching every other step: Generate posts the
+    # Re-create help is ON-DEMAND, matching every other step: Generate posts the
     # conversion event (counts) but must NOT auto-fire an AI turn -- the user opens it
-    # via the banner's "Ask AI DBA how to reimplement these" button. (Auto-opening was
+    # via the banner's "Ask AI DBA how to re-create these" button. (Auto-opening was
     # the app's only auto-fired AI turn; it was removed for consistency + to not spend
     # tokens without a click.)
     src = _browser_fn_source()
@@ -2907,7 +3047,7 @@ def test_generate_does_not_auto_open_ai_reimplementation_chat() -> None:
     module_src = inspect.getsource(sc)
     assert "give its " in module_src and "briefly explain what it does" in module_src
     # ...and the banner button remains the on-demand entry point.
-    assert "Ask AI DBA how to reimplement these" in src
+    assert "Ask AI DBA how to re-create these" in src
 
 
 def test_apply_in_progress_locks_every_selection_control() -> None:

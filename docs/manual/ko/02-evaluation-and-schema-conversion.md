@@ -721,7 +721,7 @@ AI 어시스트는 선택 사항이며 기본적으로 꺼져 있고, Amazon Bed
 - **Schema Conversion**에서는 변환 경고 옆의 AI 아이콘이나
   **Ask AI DBA about converting this object**가 그 객체에 대한 AI DBA를 엽니다. 답변에 DDL이 있으면
   **Use as target DDL**이 그 문장들을 객체의 타깃 DDL로 복사하며, 다른 편집과 마찬가지로 검토하고
-  적용합니다. 트리거·루틴·이벤트에 대해서는 **Ask AI DBA how to reimplement these**가 각각을 다시
+  적용합니다. 트리거·루틴·이벤트에 대해서는 **Ask AI DBA how to re-create these**가 각각을 다시
   만드는 방법을 알려 줍니다.
 
 AI 어시스트는 결정론적 변환을 대체하지 않고(AI를 꺼도 워크플로는 같습니다), 여러분이 적용하기 전에는

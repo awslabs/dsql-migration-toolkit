@@ -11389,6 +11389,24 @@ def test_render_table_selection_editable_shows_controls_and_no_lock_icon() -> No
     assert not any("Locked" in t for t in ui.tooltips)
 
 
+def test_table_picker_tooltip_says_triggers_and_routines_are_re_created_by_hand() -> None:
+    """The "why only tables?" hint said views, triggers and routines "are created in Schema
+    Conversion". Schema Conversion creates views; it does not migrate triggers or
+    routines, which are re-created by hand on Aurora DSQL, a trigger only after the load."""
+    from dsql_migrator.ui.data_migration import _render_table_selection
+
+    ui = _PickerUi()
+    _render_table_selection(
+        ui, _inventory(), DataMigrationState(), ["orders", "customers"],
+        target_existing=["orders"],
+    )
+    (hint,) = [t for t in ui.tooltips if t.startswith("Only tables are listed")]
+    assert "Views have no data of their own; they are created in Schema Conversion." in hint
+    assert "Triggers and routines are not migrated by this tool" in hint
+    assert "re-create them on Aurora DSQL by hand, a trigger only after the data load" in hint
+    assert "triggers and routines have no data" not in hint.lower()
+
+
 def test_render_table_selection_locked_shows_the_reason_on_the_tooltip() -> None:
     # The rendered lock tooltip must carry the caller's per-cause reason verbatim, not
     # the old hardcoded "re-run the checks" string (which was wrong for CDC locks).

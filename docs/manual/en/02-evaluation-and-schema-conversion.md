@@ -776,7 +776,7 @@ parts of the conversion that need a human decision:
   **Ask AI DBA about converting this object**, opens the AI DBA on that object. When a
   reply holds DDL, **Use as target DDL** copies it into the object's target DDL, where you
   review and apply it like any edit. For triggers, routines and events,
-  **Ask AI DBA how to reimplement these** says how to rebuild each one.
+  **Ask AI DBA how to re-create these** says how to re-create each one.
 
 It never replaces the deterministic conversion (with AI off, the workflow is the same),
 nothing it writes reaches the target until you apply it, and it sees schema and DDL

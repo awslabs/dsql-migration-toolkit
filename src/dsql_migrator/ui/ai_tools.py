@@ -95,9 +95,9 @@ AI_TOOL_SCHEMAS: list[dict] = [
             "cascade), CHECK constraints, and the partitioned flag. For a VIEW it "
             "returns the definition; for a stored PROCEDURE / FUNCTION / TRIGGER / "
             "EVENT it fetches the actual CREATE body from the live source (read-only), "
-            "so you can propose a concrete application-side reimplementation instead of "
-            "guessing. Schema/definition only, never any row data. Use it to name the "
-            "EXACT offending column/key/FK, or to read a routine's real code."
+            "so you can propose a concrete PL/pgSQL rewrite (or an application-side one) "
+            "instead of guessing. Schema/definition only, never any row data. Use it to "
+            "name the EXACT offending column/key/FK, or to read a routine's real code."
         ),
         "input_schema": {
             "type": "object",
@@ -108,11 +108,14 @@ AI_TOOL_SCHEMAS: list[dict] = [
     {
         "name": "list_unsupported_objects",
         "description": (
-            "List the SOURCE objects Aurora DSQL cannot convert — triggers, stored "
-            "procedures/functions (routines), and scheduled events — BY NAME. Their "
-            "logic must be reimplemented in the application (or an external scheduler "
-            "like Amazon EventBridge Scheduler for events). Use this to name the "
-            "objects and advise how to reimplement each. No arguments."
+            "List the SOURCE objects this tool does not migrate — triggers, stored "
+            "procedures/functions (routines), and scheduled events — BY NAME. Aurora "
+            "DSQL supports triggers and SQL / PL/pgSQL functions and procedures, so "
+            "those are re-created on the target by hand (a trigger only after the data "
+            "load); a routine in routines_without_dsql_form (a PostgreSQL aggregate or "
+            "window function) has no Aurora DSQL form, and an event moves to an "
+            "external scheduler such as Amazon EventBridge Scheduler. Use this to name "
+            "the objects and advise how to re-create each. No arguments."
         ),
         "input_schema": {"type": "object", "properties": {}},
     },
@@ -281,6 +284,34 @@ AI_TOOLS_SYSTEM_HINT = (
     "```sql block for DDL."
 )
 
+
+def unsupported_objects_note(*, is_postgres: bool) -> str:
+    """The ``note`` of ``list_unsupported_objects``: what to do with the triggers,
+    routines and events this tool does not migrate, in the source engine's words (the
+    gist of Evaluation's ``TRIGGER_UNSUPPORTED`` / ``PROC_PLPGSQL`` / ``EVENT_UNSUPPORTED``
+    findings). A PostgreSQL source has no events, and its note never names MySQL."""
+    timing = (
+        " Create a trigger only after the data load (at cut over for a CDC migration, "
+        "after the final drain): the copied rows already hold what the source trigger "
+        "did, so a trigger that exists while the tool writes applies it again."
+    )
+    if is_postgres:
+        return (
+            "This tool does not migrate these. Aurora DSQL supports triggers and SQL / "
+            "PL/pgSQL functions and procedures, so re-create each trigger and routine by "
+            "hand from its definition (pg_get_triggerdef(), pg_get_functiondef()), a "
+            "trigger after its function." + timing + " A routine in "
+            "routines_without_dsql_form (an aggregate or window function) has no Aurora "
+            "DSQL form: compute it in a query or the application."
+        )
+    return (
+        "This tool does not migrate these. Aurora DSQL supports triggers and SQL / "
+        "PL/pgSQL functions and procedures, so rewrite each MySQL trigger and routine in "
+        "PL/pgSQL and create it by hand." + timing + " Aurora DSQL has no event "
+        "scheduler: an event moves to an external scheduler such as Amazon EventBridge "
+        "Scheduler (invoking a Lambda function that runs its SQL, or that CALLs a "
+        "procedure re-created from its body)."
+    )
 
 
 # The most objects one list tool returns; the count stays exact.
@@ -593,8 +624,8 @@ def build_ai_tool_executor(
                     # has no body in the inventory (only its name+kind). Fetch the real
                     # CREATE body from the LIVE source (read-only SHOW CREATE) using the
                     # session's in-memory credentials, so the chat can reason over the
-                    # actual code (e.g. propose an app-side reimplementation of an
-                    # UNSUPPORTED procedure). On-demand + best-effort: if the source is
+                    # actual code (e.g. propose a PL/pgSQL rewrite of a MySQL procedure).
+                    # On-demand + best-effort: if the source is
                     # not connected in this session, fall back to name/kind only.
                     for _pool in (_inv.routines, _inv.triggers, _inv.events):
                         _o = next((o for o in _pool if _matches(o.name)), None)
@@ -698,14 +729,25 @@ def build_ai_tool_executor(
                         {"status": "not_run",
                          "message": "Run Evaluation (Step 1) first to read the source."}
                     )
+                from dsql_migrator.core.models import SourceType
+
+                # The note in the migration's own engine (a PostgreSQL chat never reads
+                # "MySQL"): what Evaluation's findings on these objects say, in brief.
+                _pg = (
+                    session_source_type(SESSION_STORE.get_or_create(session_id))
+                    is SourceType.POSTGRES
+                )
                 return _json.dumps(
                     {"status": "ok",
                      "triggers": [t.name for t in _inv.triggers],
                      "routines": [r.name for r in _inv.routines],
+                     # A PostgreSQL aggregate or window function: no Aurora DSQL form.
+                     "routines_without_dsql_form": [
+                         r.name for r in _inv.routines
+                         if getattr(r, "unsupported_kind", None)
+                     ],
                      "events": [e.name for e in _inv.events],
-                     "note": ("Aurora DSQL supports none of these; reimplement each "
-                              "one's logic in the application (an event can move to an "
-                              "external scheduler such as Amazon EventBridge Scheduler).")}
+                     "note": unsupported_objects_note(is_postgres=_pg)}
                 )
             if name == "get_validation_summary":
                 from dsql_migrator.ui.validation import summarize_validation

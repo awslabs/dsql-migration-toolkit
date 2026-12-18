@@ -805,7 +805,7 @@ def test_post_event_records_and_renders_when_enabled() -> None:
 def test_conversion_activity_event_reads_as_preview_not_applied() -> None:
     # The Generate-DDL visual event must read as a PREVIEW (DDL generated to review),
     # NOT an apply/migration ("N objects converted" overstated it), and name the
-    # DSQL-unconvertible kinds.
+    # source objects this tool does not migrate.
     state = _enabled_state()
     ui = _Ui()
     panel = build_ai_panel(ui, state=state)
@@ -822,7 +822,59 @@ def test_conversion_activity_event_reads_as_preview_not_applied() -> None:
     texts = " ".join(el.text for el in ui.labels)
     assert "DDL generated for 3 objects" in texts  # headline: generated, not "converted"
     assert "nothing is applied to Aurora DSQL until you Apply" in texts  # preview note
-    assert "can't convert 2 trigger(s), 1 routine(s)" in texts  # unconvertible kinds
+    # Not migrated, and re-created by hand -- Aurora DSQL supports them (never "can't
+    # convert", never "reimplement that logic in the application").
+    assert "Not migrated by this tool: 2 trigger(s), 1 routine(s)." in texts
+    assert (
+        "Re-create the triggers and routines on Aurora DSQL by hand, a trigger only "
+        "after the data load."
+    ) in texts
+    assert "can't convert" not in texts and "in the application" not in texts
+
+
+def test_conversion_activity_event_splits_re_create_from_not_supported() -> None:
+    """Triggers and routines are re-created by hand (an amber "Re-create by hand"
+    segment); only an event, or a PostgreSQL aggregate or window function, has no Aurora
+    DSQL form (the red "Not supported" segment). It was one red "Not supported" segment
+    for all of them."""
+    state = _enabled_state()
+    ui = _Ui()
+    panel = build_ai_panel(ui, state=state)
+    panel.post_event(
+        text="Schema conversion generated target DDL for 3 objects — a preview",
+        status="success",
+        kind="conversion",
+        data={
+            "converted": 3, "tables": 3, "views": 0,
+            "triggers": 2, "routines": 1, "unsupported_routines": 1, "events": 1,
+        },
+    )
+    _drain_events(ui)
+    labels = [el.text for el in ui.labels]
+    # Legend: value label followed by its segment label.
+    pairs = dict(zip(labels[1:], labels))
+    assert pairs.get("Re-create by hand") == "3"
+    assert pairs.get("Not supported") == "2"
+    texts = " ".join(labels)
+    assert "1 aggregate or window function(s), 1 event(s)." in texts
+    assert "Aggregates and window functions have no Aurora DSQL form." in texts
+    assert "Move the events to an external scheduler." in texts
+
+    # An event stored before unsupported_routines existed still renders (read as 0),
+    # and routines alone get no trigger timing.
+    ui2 = _Ui()
+    panel2 = build_ai_panel(ui2, state=_enabled_state())
+    panel2.post_event(
+        text="Schema conversion generated target DDL for 1 object — a preview",
+        status="success",
+        kind="conversion",
+        data={"converted": 1, "tables": 1, "views": 0,
+              "triggers": 0, "routines": 2, "events": 0},
+    )
+    _drain_events(ui2)
+    texts2 = " ".join(el.text for el in ui2.labels)
+    assert "Re-create the routines on Aurora DSQL by hand." in texts2
+    assert "a trigger only" not in texts2
 
 
 def test_apply_activity_event_renders_created_skipped_failed_summary() -> None:

@@ -187,13 +187,63 @@ def test_build_reimplementation_chat_system_names_tools_and_per_kind_paths() -> 
     # It must drive the model to look up the REAL object names, not invent them.
     assert "list_unsupported_objects" in system
     assert "get_source_object_detail" in system
-    # A concrete path per unconvertible kind, incl. the external-scheduler answer.
+    # A concrete path per kind not migrated, incl. the external-scheduler answer.
     assert "Trigger" in system and "procedure" in system.lower() and "EVENT" in system
     assert "EventBridge Scheduler" in system
-    # CDC caveat (trigger/cascade side effects aren't replicated) is grounded.
-    assert "not replicated" in system.lower() or "NOT replicated" in system
+    # Triggers and routines are re-created in PL/pgSQL on Aurora DSQL, not moved to the
+    # application wholesale.
+    assert "does NOT support triggers" not in system
+    assert "rewrite its body as a PL/pgSQL function that RETURNS trigger" in system
+    assert "rewrite it in PL/pgSQL" in system
+    # The CDC fact, corrected: the source trigger's row changes ARE replicated, so a
+    # target trigger that exists during the load would fire again -- create it after the
+    # load / at cut over. Only a MySQL InnoDB cascade is missing from the stream.
+    assert "not replicated" not in system.lower()
+    assert "ARE replicated" in system and "fire again" in system
+    assert "only after the data load" in system and "at cut over" in system
+    assert "InnoDB foreign-key cascade" in system
     assert "Aurora DSQL constraints" in system
     assert "decline" in system.lower()  # scope guard retained
+
+
+def test_postgres_reimplementation_chat_system_has_no_mysql_cascade_or_events() -> None:
+    """A PostgreSQL source's re-create chat names its own capture path (logical
+    decoding), re-creates from pg_get_triggerdef() / pg_get_functiondef(), and carries
+    neither the MySQL-only cascade clause nor the event bullet (PostgreSQL has no
+    scheduled events)."""
+    from dsql_migrator.core.assessment_strategist import (
+        build_reimplementation_chat_system,
+    )
+
+    system = build_reimplementation_chat_system(source_engine="PostgreSQL")
+    assert "MySQL" not in system and "InnoDB" not in system and "binlog" not in system
+    # No cascade clause (MySQL InnoDB only) in the prompt's own text; the shared
+    # constraints below it mention CASCADE only as an Aurora DSQL foreign-key action.
+    own_text = system.split("Aurora DSQL constraints:")[0]
+    assert "cascade" not in own_text.lower()
+    assert "PostgreSQL's logical decoding carries them" in system
+    assert "pg_get_triggerdef()" in system and "pg_get_functiondef()" in system
+    assert "routines_without_dsql_form" in system
+    assert "Scheduled EVENT" not in system
+    assert "ARE replicated" in system and "fire again" in system
+
+
+def test_dsql_constraints_say_triggers_and_plpgsql_are_supported() -> None:
+    """The constraints every AI DBA chat is grounded on said "triggers and stored
+    procedures are unsupported". Aurora DSQL supports both (PL/pgSQL, with its gaps); the
+    tool still does not migrate them, and a FOR ... IN query loop is supported."""
+    from dsql_migrator.core.assessment_strategist import DSQL_CONSTRAINTS
+
+    assert "triggers and stored procedures are unsupported" not in DSQL_CONSTRAINTS
+    assert (
+        "SQL / PL/pgSQL functions and procedures (with CALL and DO) are supported"
+        in DSQL_CONSTRAINTS
+    )
+    assert "no EXCEPTION blocks" in DSQL_CONSTRAINTS
+    assert "a FOR ... IN query loop works" in DSQL_CONSTRAINTS
+    assert "this migration tool does not migrate triggers or routines" in DSQL_CONSTRAINTS
+    assert "a trigger only after the data load" in DSQL_CONSTRAINTS
+    assert "MySQL" not in DSQL_CONSTRAINTS
 
 
 def test_build_query_chat_system_grounds_on_query_and_error() -> None:

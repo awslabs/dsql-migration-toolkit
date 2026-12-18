@@ -622,7 +622,7 @@ def build_page(
         ai_post_event=_ai_post_event,
         # Give the per-object conversion chat the same read-only tools as Evaluation,
         # so it can name the exact offending column/key and answer wider-migration
-        # questions (e.g. "which triggers can't be converted?") on demand.
+        # questions (e.g. "which triggers are not migrated?") on demand.
         ai_tool_execute=_ai_tool_execute,
         ai_tools=_AI_TOOL_SCHEMAS,
         # The conversion report lists the Data Migration column exclusions as of the

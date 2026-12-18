@@ -693,13 +693,19 @@ def build_ai_panel(
 
     def _render_conversion_event(text: str, data: dict) -> None:
         """A compact VISUAL for a completed Schema Conversion: a headline + a
-        Converted / Not-supported breakdown bar + a note naming the DSQL-unsupported
-        source kinds. ``text`` stays the plain grounding line the AI sees."""
+        Converted / Re-create by hand / Not supported breakdown bar + a note naming the
+        source objects this tool does not migrate. Aurora DSQL supports triggers and
+        SQL / PL/pgSQL routines, so those are re-created by hand (amber); an event or a
+        PostgreSQL aggregate / window function has no Aurora DSQL form (red). ``text``
+        stays the plain grounding line the AI sees. An event stored before
+        ``unsupported_routines`` existed reads it as 0."""
         converted = int(data.get("converted", 0) or 0)
         triggers = int(data.get("triggers", 0) or 0)
         routines = int(data.get("routines", 0) or 0)
+        unsupported_routines = int(data.get("unsupported_routines", 0) or 0)
         events = int(data.get("events", 0) or 0)
-        unsupported = triggers + routines + events
+        recreated = triggers + routines
+        unsupported = unsupported_routines + events
         with convo:  # type: ignore[attr-defined]
             with ui.card().classes(  # type: ignore[attr-defined]
                 "w-full bg-white border border-gray-200 rounded-md !shadow-none "
@@ -715,6 +721,7 @@ def build_ai_panel(
                     ui,
                     segments=[
                         ("Converted", converted, "ok"),
+                        ("Re-create by hand", recreated, "warning"),
                         ("Not supported", unsupported, "bad"),
                     ],
                 )
@@ -723,18 +730,33 @@ def build_ai_panel(
                 ui.label(  # type: ignore[attr-defined]
                     "Preview only — nothing is applied to Aurora DSQL until you Apply."
                 ).classes("text-xs text-gray-500")
-                if unsupported:
+                if recreated or unsupported:
                     _parts = []
                     if triggers:
                         _parts.append(f"{triggers} trigger(s)")
                     if routines:
                         _parts.append(f"{routines} routine(s)")
+                    if unsupported_routines:
+                        _parts.append(
+                            f"{unsupported_routines} aggregate or window function(s)"
+                        )
                     if events:
                         _parts.append(f"{events} event(s)")
-                    ui.label(  # type: ignore[attr-defined]
-                        "Aurora DSQL can't convert " + ", ".join(_parts)
-                        + " — reimplement that logic in the application."
-                    ).classes("text-xs text-gray-500")
+                    _note = "Not migrated by this tool: " + ", ".join(_parts) + "."
+                    if recreated:
+                        _kinds = " and ".join(
+                            noun for noun, count in (
+                                ("triggers", triggers), ("routines", routines)
+                            ) if count
+                        )
+                        _note += f" Re-create the {_kinds} on Aurora DSQL by hand" + (
+                            ", a trigger only after the data load." if triggers else "."
+                        )
+                    if unsupported_routines:
+                        _note += " Aggregates and window functions have no Aurora DSQL form."
+                    if events:
+                        _note += " Move the events to an external scheduler."
+                    ui.label(_note).classes("text-xs text-gray-500")  # type: ignore[attr-defined]
 
     def _render_apply_event(text: str, data: dict) -> None:
         """A compact VISUAL for a completed schema APPLY: a headline + a
