@@ -45,6 +45,7 @@ CDC は実際に動く構成要素（MSK、MSK Connect、シンクコネクタ�
 2. スナップショット以降にソースへの書き込みがあった場合は **「Drop & reload」で Full Load を再実行** します (既定の *Append* は欠けている行を追加するだけで、その後の UPDATE や DELETE は適用しません)。その後 CHECKSUM で検証します。再ロードするとテーブルの外部キーも一緒に消えるため、Data Migration ステップ (または Cut over) で **Apply foreign keys** をもう一度クリックしてください — 各キーはすぐに追加されてすべての新規書き込みを強制し、ロード済みの行は Aurora DSQL がバックグラウンドで検証します。再ロードするとテーブルのトリガーも一緒に消えますが、Cut over ステップはこれを示しません (ツールはトリガーを移行しません): 再ロードの後、アプリケーションを再ポイントする前にそれらを作り直し、まだ作成していないトリガーも一緒に作成してください。
 3. **Validation** — クリーンな **MATCH** を確認します（go/no-go のゲート）。PostgreSQL ソースでは、どの列にも所有されていないシーケンス (Evaluation の `PG_STANDALONE_SEQUENCE`) を、ここで自分でソースの最終値の先へ進めます: Cut over ステップが *Before you repoint: move standalone sequences past the source* の下にそれぞれを、ソースで実行する読み取り (`SELECT last_value, is_called FROM <seq>`) と、その読み取りが返した 2 つの値で Aurora DSQL で実行する文 (`SELECT setval('<seq>', <last_value>, <is_called>)`) とともに一覧します。
 4. **アプリケーションを再ポイント** して DSQL エンドポイントへ向けます（PostgreSQL ワイヤ、IAM トークン認証 — パスワードなし）。重要な読み取り／書き込みパスをスモークテストします。
+   - **再ポイントする前にトリガーを作成する。** Cut over ステップはこれを示しません: ツールはトリガーを移行しないため、ロードが終わったこの時点で Aurora DSQL に自分で作成します (ステップ 2 の再ロードで消えたトリガーも含みます)。
 5. **凍結を解除する** — アプリケーションはこれで DSQL 上でライブになります。
 
 ### Full Load + CDC（ほぼ無停止）

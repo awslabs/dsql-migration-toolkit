@@ -3546,7 +3546,11 @@ def generate_ddl_summary(data: dict) -> str:
         if recreated:
             advice.append(
                 f"re-create the {recreated} on Aurora DSQL by hand"
-                + (", a trigger only after the data load" if data.get("triggers") else "")
+                + (
+                    ", a trigger only after the data load, at cut over for a CDC migration"
+                    if data.get("triggers")
+                    else ""
+                )
             )
         if data.get("unsupported_routines"):
             advice.append("aggregates and window functions have no Aurora DSQL form")

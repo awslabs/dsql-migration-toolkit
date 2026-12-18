@@ -827,7 +827,7 @@ def test_conversion_activity_event_reads_as_preview_not_applied() -> None:
     assert "Not migrated by this tool: 2 trigger(s), 1 routine(s)." in texts
     assert (
         "Re-create the triggers and routines on Aurora DSQL by hand, a trigger only "
-        "after the data load."
+        "after the data load (at cut over for a CDC migration)."
     ) in texts
     assert "can't convert" not in texts and "in the application" not in texts
 

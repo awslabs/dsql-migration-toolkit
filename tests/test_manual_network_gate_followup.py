@@ -10,11 +10,17 @@ v0.1.592 release follow-up, and chapter 13 lists it among the capture-table refu
   (*Start CDC will check network-address columns*).
 * Only the columns CDC sends count: one excluded from the capture, or a STORED generated
   column, does not.
+* Chapter 6 gives the remedy (Delete CDC infrastructure and deploy it again, or leave the
+  table out) right after the refusal, for a refused table, and not after the Start CDC
+  section's warning, which needs no redeploy unless Start CDC then refuses the table; it
+  says what Start CDC does when its read fails (it stops, changing nothing, until the read
+  succeeds).
 * Chapter 13's table of what the table set can do in Full load + CDC lists the names CDC
   cannot stream and the pipeline's table cap, but not this refusal on CDC infrastructure
   older than sink plugin v58: it now has a row in the same shape (what the user sees, why,
   and the two ways on -- Delete CDC infrastructure and deploy it again, or untick the
-  table -- and that a table created as text by 0.1.591 or earlier is not refused).
+  table -- and that a table created as text by 0.1.591 or earlier is not refused). Its
+  untick route carries no "not one the Full Load read in parts": that lock is MySQL's only.
 
 Fact pins: the headers and the plugin version come from the gate, and the judgement from
 ``cdc_network_type_tables`` itself.
@@ -58,12 +64,14 @@ def test_the_gate_judges_by_the_catalog_and_counts_only_the_columns_cdc_sends() 
     from dsql_migrator.ui.data_migration._models import (
         CDC_NETWORK_TYPE_HEADER,
         CDC_NETWORK_TYPE_UNCONFIRMED_HEADER,
+        CDC_NETWORK_TYPE_UNREAD_HEADER,
         cdc_network_type_tables,
     )
 
     assert NETWORK_TYPE_MIN_PLUGIN_VERSION == "v58"
     assert CDC_NETWORK_TYPE_HEADER == "This CDC infrastructure cannot stream network-address columns"
     assert CDC_NETWORK_TYPE_UNCONFIRMED_HEADER == "Start CDC will check network-address columns"
+    assert CDC_NETWORK_TYPE_UNREAD_HEADER == "Could not check network-address columns on Aurora DSQL"
     names = ["app.hosts"]
     applied = {"app.hosts": _ddl("inet")}
     native = {"app.hosts": {"id": "bigint", "ip": "inet"}}
@@ -164,8 +172,8 @@ _NETWORK_ROW_SAYS = {
         "such a sink writes the value as `varchar`, which Aurora DSQL rejects for these types",
         "**Delete CDC infrastructure** and deploy it again, which registers sink plugin v58",
         "[Why the set locks](#why-the-set-locks)",
-        "or untick the table here (not one the Full Load read in parts, above) and copy it in a "
-        "Full load only migration once its writes stop",
+        "or untick the table here and copy it in a Full load only migration once its writes "
+        "stop",
         "Only a column CDC sends counts (not one excluded from the capture, nor a STORED "
         "generated column)",
         "so one that version 0.1.591 or earlier created with such a column as `text` is not "
@@ -176,7 +184,7 @@ _NETWORK_ROW_SAYS = {
         "그런 싱크는 값을 `varchar`로 쓰는데 Aurora DSQL은 이 타입들에 대해 이를 거부하므로",
         "**Delete CDC infrastructure** 후 다시 배포해 싱크 플러그인 v58을 등록하거나",
         "[집합이 잠기는 이유](#집합이-잠기는-이유)",
-        "여기서 그 테이블의 선택을 해제하고(Full Load가 나누어 읽은 테이블은 제외, 위 참고)",
+        "여기서 그 테이블의 선택을 해제하고 쓰기가 멈춘 뒤 Full load only 마이그레이션으로 복사하세요",
         "CDC가 보내는 컬럼만 세며(캡처에서 제외한 컬럼과 STORED 생성 컬럼은 세지 않음)",
         "0.1.591 이하 버전이 그런 컬럼을 `text`로 만든 테이블은 거부되지 않습니다",
     ),
@@ -186,7 +194,8 @@ _NETWORK_ROW_SAYS = {
         "拒否するため",
         "**Delete CDC infrastructure** して再デプロイし、シンクプラグイン v58 を登録するか",
         "[集合がロックされる理由](#集合がロックされる理由)",
-        "ここでそのテーブルの選択を外し (Full Load が分割して読んだテーブルは除く、上記参照)",
+        "ここでそのテーブルの選択を外し、書き込みが止まってから Full load only の移行でコピーして"
+        "ください",
         "数えるのは CDC が送る列だけで (キャプチャから除外した列と STORED の生成列は数えません)",
         "バージョン 0.1.591 以前がそうした列を `text` として作成したテーブルは拒否されません",
     ),
@@ -221,3 +230,96 @@ def test_chapter_13_lists_the_network_type_refusal_beside_the_dotted_name_one(
     # Deploy CDC infrastructure registers the bundled plugin, which streams such a table, so
     # the row does not say it refuses (unlike the dotted-name row).
     assert "Deploy CDC infrastructure" not in flat, language
+    # FAILS WITHOUT THE FIX: the row (PostgreSQL tables only) carried the MySQL-only
+    # exception of a table the Full Load read in parts, which never locks a PostgreSQL one.
+    assert not _has(language, flat, _READ_IN_PARTS[language]), language
+
+
+# How each language words the read-in-parts exception the dotted-name and table-cap rows
+# keep (both apply to MySQL).
+_READ_IN_PARTS = {
+    "en": "not one the Full Load read in parts",
+    "ko": "Full Load가 나누어 읽은 테이블은 제외",
+    "ja": "Full Load が分割して読んだテーブルは除く",
+}
+
+
+def test_a_postgresql_full_load_locks_no_table_as_read_in_parts() -> None:
+    """The fact the network-type row is pinned to: a PostgreSQL job's watermark has no
+    binlog start point, so split_read_tables names none of its tables, sharded or not."""
+    from dsql_migrator.ui.data_migration._models import split_read_tables
+
+    job = SimpleNamespace(
+        watermark=SimpleNamespace(slot_name="slot", wal_lsn="0/1", binlog_file=None),
+        chunks=[SimpleNamespace(chunk_id="app.hosts", reader_shards=4)],
+    )
+    assert split_read_tables(job) == []
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_other_capture_rows_keep_the_read_in_parts_exception(language: str) -> None:
+    text = (_MANUAL / language / "13-excluding-tables-and-columns.md").read_text(encoding="utf-8")
+    (dotted,) = [line for line in text.splitlines() if line.startswith(_DOTTED_ROW[language])]
+    assert _has(language, _flat(language, dotted), _READ_IN_PARTS[language]), language
+
+
+# Chapter 6: the remedy follows the refusal, for a refused table; the warning case says
+# nothing needs redeploying unless Start CDC refuses; and the read failure stops Start.
+_CH6_ORDER = {
+    "en": (
+        "but is not held. For a refused table, **Delete CDC infrastructure** and deploy it again",
+        "the Start CDC section only warns (*Start CDC will check network-address columns*) "
+        "instead of refusing it. Start CDC then decides from that read, and nothing needs "
+        "redeploying unless it refuses the table.",
+        "If that read fails, Start CDC stops for such a table without changing anything",
+        "run it again once Aurora DSQL can be read.",
+    ),
+    "ko": (
+        "적재를 막지는 않습니다. 거부된 테이블은 **Delete CDC infrastructure** 후 다시 배포하거나",
+        "Start CDC 섹션은 거부하지 않고 경고만 합니다(*Start CDC will check network-address "
+        "columns*). 그러면 Start CDC가 그 읽기로 판단하며, Start CDC가 테이블을 거부하지 않는 한 "
+        "다시 배포할 필요가 없습니다.",
+        "그 읽기가 실패하면 Start CDC는 아무것도 바꾸지 않고 그런 테이블에서 멈춥니다",
+        "Aurora DSQL을 읽을 수 있게 되면 다시 실행하세요.",
+    ),
+    "ja": (
+        "ロードは止めません。拒否されたテーブルは、CDC インフラを削除 (**Delete CDC "
+        "infrastructure**) して再デプロイするか",
+        "Start CDC のセクションは拒否せず、警告だけを表示します (*Start CDC will check "
+        "network-address columns*)。その場合は Start CDC がその読み取りで判定し、Start CDC が"
+        "テーブルを拒否しない限り再デプロイは必要ありません。",
+        "その読み取りに失敗すると、Start CDC は何も変更せずにそうしたテーブルで止まります",
+        "Aurora DSQL を読み取れるようになったら、もう一度実行してください。",
+    ),
+}
+_CH6_STALE = {
+    "en": "if that read fails, by its DDL and the last catalog read",
+    "ko": "그 읽기가 실패하면 DDL과 마지막으로 읽은 카탈로그로 판단하고",
+    "ja": "その読み取りに失敗すると DDL と最後に読み取ったカタログで判定し",
+}
+_PG_SPECIFICS = {
+    "en": "PostgreSQL: network-address columns stream only on CDC infrastructure",
+    "ko": "PostgreSQL: 네트워크 주소 컬럼은 0.1.592 이상 버전이 배포한 CDC 인프라에서만",
+    "ja": "PostgreSQL: ネットワークアドレスの列をストリーミングできるのは",
+}
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_chapter_6_gives_the_remedy_for_a_refused_table_not_the_warning(language: str) -> None:
+    # FAILS WITHOUT THE FIX: the remedy came right after the warning case ("only warns ...
+    # instead of refusing it. Delete CDC infrastructure ..."), so it read as the action for
+    # the warning, and the read-failure clause described the fallback this version replaced.
+    from dsql_migrator.ui.data_migration._models import CDC_NETWORK_TYPE_UNREAD_HEADER
+
+    text = _chapter(language, "06-limitations.md")
+    bullet = text.split(_flat(language, _PG_SPECIFICS[language]), 1)[1]
+    bullet = bullet.split(_flat(language, "- **"), 1)[0]
+    remedy, warns, fails, again = (_flat(language, p).strip() for p in _CH6_ORDER[language])
+    for phrase in (remedy, warns, fails, again):
+        assert phrase in bullet, (language, phrase)
+    assert bullet.index(remedy) < bullet.index(warns) < bullet.index(fails), language
+    assert f"*{_flat(language, CDC_NETWORK_TYPE_UNREAD_HEADER)}*" in bullet, language
+    assert not _has(language, bullet, _CH6_STALE[language]), language
+    # The redeploy is named once, before the warning case: never as its action.
+    delete = _flat(language, "Delete CDC infrastructure")
+    assert bullet.count(delete) == 1 and bullet.index(delete) < bullet.index(warns), language

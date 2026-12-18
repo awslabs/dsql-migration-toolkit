@@ -136,6 +136,7 @@ from dsql_migrator.ui.data_migration._models import (
     CDC_TOPIC_NAME_HEADER,
     CDC_NETWORK_TYPE_HEADER,
     CDC_NETWORK_TYPE_UNCONFIRMED_HEADER,
+    CDC_NETWORK_TYPE_UNREAD_HEADER,
     capture_ambiguity_warning,
     cdc_partition_map_worst_case,
     cdc_pre_load_table_list_routes,
@@ -146,6 +147,7 @@ from dsql_migrator.ui.data_migration._models import (
     cdc_network_type_refusal,
     cdc_network_type_tables,
     cdc_network_type_unconfirmed,
+    cdc_network_type_unread,
     stored_exclusion_block_reason,
     stored_exclusion_issues,
     format_column_exclude_list,
@@ -9922,13 +9924,17 @@ def _start_cdc_deploy(
         # remedy is the redeploy alone. It is also the only judge of a table the Start
         # section and Retry CDC left to it (judged by its applied DDL alone on PostgreSQL:
         # it may be one 0.1.591 created as text). Unknown falls back to what the step knows,
-        # the applied DDL and the last catalog read, and the activity log says so.
+        # the last catalog read, and the activity log says so: a table that read holds is
+        # judged by it, and one it does not hold stops this Start (cdc_network_type_unread)
+        # -- not refused as having such a column, which only this read could tell.
+        _network_unread: Optional[str] = None
         try:
             _network_context = _live_network_type_context(
                 migration_state, session, [t.name for t in tables_for_config],
                 uncaptured=cdc_uncaptured_columns(_capture),
             )
         except Exception as exc:  # noqa: BLE001 - unreadable is not "none"; say so
+            _network_unread = type(exc).__name__
             _network_context = _network_type_context(
                 migration_state, deploy=False, uncaptured=cdc_uncaptured_columns(_capture)
             )
@@ -9941,9 +9947,13 @@ def _start_cdc_deploy(
                     "catalog read"
                 ),
             )
+        _network_catalog_only = _network_unread is not None and _network_type_live_read_decides(
+            session
+        )
         _network_refusal = (
             cdc_network_type_refusal(
-                [t.name for t in tables_for_config], **_network_context
+                [t.name for t in tables_for_config], **_network_context,
+                catalog_only=_network_catalog_only,
             )
             if _network_context
             else None
@@ -9958,6 +9968,19 @@ def _start_cdc_deploy(
                     _network_refusal.removesuffix(CDC_NETWORK_TYPE_REMEDY)
                     + CDC_NETWORK_TYPE_REDEPLOY,
                 ),
+                getattr(handle, "job_id", None),
+            )
+        _network_unread_stop = (
+            cdc_network_type_unread(
+                [t.name for t in tables_for_config], error=_network_unread, **_network_context
+            )
+            if _network_catalog_only
+            else None
+        )
+        if _network_unread_stop:
+            raise _start_refusal(
+                migration_state,
+                ("error", "", CDC_NETWORK_TYPE_UNREAD_HEADER, _network_unread_stop),
                 getattr(handle, "job_id", None),
             )
         # BACKSTOP for the PostgreSQL publication/slot precondition, on the worker thread

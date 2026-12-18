@@ -583,17 +583,19 @@ finding), 어떻게 대처할지는 [§2.4](02-evaluation-and-schema-conversion.
   v58 이상만 그런 값을 Aurora DSQL이 이 타입으로 받아들이는 형태로 씁니다. 이전 버전이 배포한 CDC
   인프라에서는 Start CDC와 Retry CDC가 그런 컬럼이 있는 테이블을 거부하고(*This CDC infrastructure
   cannot stream network-address columns*, 테이블 이름을 함께 표시), Full load + CDC라면 Full Load
-  단계가 적재 전에 경고하지만 적재를 막지는 않습니다. Fix target schema는 소스가 추가한 이 타입의
-  컬럼을 보류하고, 대신 `text`로 추가하는 문장을 제시합니다. CDC가 보내는 컬럼만 셉니다: 캡처에서
-  제외한 컬럼이나 STORED 생성 컬럼은 세지 않습니다. 테이블은 Start CDC와 Retry CDC가 시작하기 전에
-  읽는 Aurora DSQL의 컬럼 타입으로 판단하며(그 읽기가 실패하면 DDL과 마지막으로 읽은 카탈로그로
-  판단하고, 활동 로그에 그 사실을 남깁니다), 도구가 Aurora DSQL에서 아직 그 테이블을 읽어 두지
-  않았다면 Start CDC 섹션은 거부하지 않고 경고만 합니다(*Start CDC will check network-address
-  columns*). **Delete CDC infrastructure** 후 다시
-  배포하거나(그 대가는 [13장](13-excluding-tables-and-columns.md#집합이-잠기는-이유)의 "삭제 후 다시
-  CDC 시작" 참고. 적재 전이라면 스트림 위치를 잃지 않습니다), 그 테이블을 CDC에서 빼고 쓰기가 멈춘 뒤
-  Full load only 마이그레이션으로 복사하세요. 0.1.591 이하 버전이 이런 컬럼을 `text`로 만든 테이블은
-  어떤 플러그인에서도 스트리밍되며, **Drop & reload**로 다시 만들면 그 컬럼은 원래 타입이 됩니다.
+  단계가 적재 전에 경고하지만 적재를 막지는 않습니다. 거부된 테이블은 **Delete CDC infrastructure**
+  후 다시 배포하거나(그 대가는 [13장](13-excluding-tables-and-columns.md#집합이-잠기는-이유)의 "삭제 후
+  다시 CDC 시작" 참고. 적재 전이라면 스트림 위치를 잃지 않습니다), CDC에서 빼고 쓰기가 멈춘 뒤 Full
+  load only 마이그레이션으로 복사하세요. Fix target schema는 소스가 추가한 이 타입의 컬럼을 보류하고,
+  대신 `text`로 추가하는 문장을 제시합니다. CDC가 보내는 컬럼만 셉니다: 캡처에서 제외한 컬럼이나
+  STORED 생성 컬럼은 세지 않습니다. 테이블은 Start CDC와 Retry CDC가 시작하기 전에 읽는 Aurora DSQL의
+  컬럼 타입으로 판단하며, 도구가 Aurora DSQL에서 아직 그 테이블을 읽어 두지 않았다면 Start CDC 섹션은
+  거부하지 않고 경고만 합니다(*Start CDC will check network-address columns*). 그러면 Start CDC가 그
+  읽기로 판단하며, Start CDC가 테이블을 거부하지 않는 한 다시 배포할 필요가 없습니다. 그 읽기가
+  실패하면 Start CDC는 아무것도 바꾸지 않고 그런 테이블에서 멈춥니다
+  (*Could not check network-address columns on Aurora DSQL*): Aurora DSQL을 읽을 수 있게 되면 다시
+  실행하세요. 0.1.591 이하 버전이 이런 컬럼을 `text`로 만든 테이블은 어떤 플러그인에서도
+  스트리밍되며, **Drop & reload**로 다시 만들면 그 컬럼은 원래 타입이 됩니다.
 - **PostgreSQL 17/18 소스 — 버전별 엣지 4가지(어느 것도 마이그레이션을 막지 않음).** PG 13–18을
   지원하며, 17·18에서 유의할 점이 4가지 있습니다:
   - **`interval`의 `infinity`/`-infinity`**(PG17 신규): Aurora DSQL의 `interval` 입력은 이 값을

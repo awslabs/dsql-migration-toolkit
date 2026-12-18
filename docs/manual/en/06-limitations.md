@@ -669,20 +669,23 @@ it.
   Aurora DSQL accepts for these types. On CDC infrastructure deployed by an earlier
   version, Start CDC and Retry CDC refuse a table that has one (*This CDC infrastructure
   cannot stream network-address columns*, naming the tables), and with Full load + CDC the
-  Full Load step warns before the load but is not held; Fix target schema holds a column of
-  these types the source adds, and gives the statement that adds it as `text` instead.
+  Full Load step warns before the load but is not held. For a refused table, **Delete CDC
+  infrastructure** and deploy it again (for what that costs, see "Starting CDC again after
+  a delete" in [Chapter 13](13-excluding-tables-and-columns.md#why-the-set-locks); before
+  the load it costs no stream position), or leave the table out of CDC and copy it in a
+  Full load only migration once its writes stop. Fix target schema holds a column of these
+  types the source adds, and gives the statement that adds it as `text` instead.
   Only a column CDC sends counts: one excluded from the capture, or a STORED generated
   column, does not. A table is judged by its column types on Aurora DSQL, which Start CDC
-  and Retry CDC read before they start (if that read fails, by its DDL and the last
-  catalog read, and the activity log says so): where the tool has not read the table there
-  yet, the Start CDC section only warns (*Start CDC will check network-address columns*)
-  instead of refusing it.
-  **Delete CDC infrastructure** and deploy it again (for what that costs, see "Starting
-  CDC again after a delete" in [Chapter 13](13-excluding-tables-and-columns.md#why-the-set-locks);
-  before the load it costs no stream position), or leave the table out of CDC and copy it
-  in a Full load only migration once its writes stop. A table version 0.1.591 or earlier
-  created with such a column as `text` streams on any plugin, until a **Drop & reload**
-  re-creates it with the column's own type.
+  and Retry CDC read before they start: where the tool has not read the table there yet,
+  the Start CDC section only warns (*Start CDC will check network-address columns*)
+  instead of refusing it. Start CDC then decides from that read, and nothing needs
+  redeploying unless it refuses the table. If that read fails, Start CDC stops for such a
+  table without changing anything
+  (*Could not check network-address columns on Aurora DSQL*): run it again once Aurora
+  DSQL can be read. A table version 0.1.591 or earlier created with such a column as
+  `text` streams on any plugin, until a **Drop & reload** re-creates it with the column's
+  own type.
 - **PostgreSQL 17/18 sources — four version-specific edges (none block a migration).** PG
   13–18 are supported; 17 and 18 add four things to keep in mind:
   - **`interval` `infinity` / `-infinity`** (new in PG17): Aurora DSQL's `interval` input

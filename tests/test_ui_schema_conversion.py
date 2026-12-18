@@ -139,7 +139,8 @@ def test_generate_ddl_event_data_and_summary() -> None:
     assert "doesn't support" not in text
     assert (
         "(re-create the triggers and routines on Aurora DSQL by hand, a trigger only "
-        "after the data load; move events to an external scheduler)"
+        "after the data load, at cut over for a CDC migration; move events to an external "
+        "scheduler)"
     ) in text
 
     # No objects left out -> no "Not migrated" clause; singular grammar.

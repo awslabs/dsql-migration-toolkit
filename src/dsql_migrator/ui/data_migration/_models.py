@@ -2581,6 +2581,9 @@ CDC_NETWORK_TYPE_HEADER = "This CDC infrastructure cannot stream network-address
 # The notice header of the Start CDC section's warning about such tables the target catalog
 # it last read does not hold (cdc_network_type_unconfirmed): Start CDC checks them then.
 CDC_NETWORK_TYPE_UNCONFIRMED_HEADER = "Start CDC will check network-address columns"
+# The notice header of Start CDC's stop when it could not make that check: the live read
+# failed (cdc_network_type_unread). Nothing changed; it runs again with the next Start.
+CDC_NETWORK_TYPE_UNREAD_HEADER = "Could not check network-address columns on Aurora DSQL"
 
 
 def _cdc_table_lists(names: "Sequence[str]") -> "list[tuple[str, str]]":
@@ -2862,18 +2865,64 @@ def cdc_network_type_unconfirmed(
     if plugin_streams_network_types(sink_plugin):
         return None
     return network_type_unconfirmed_notice(
-        [
-            name
-            for name, held in _network_columns_by_table(
-                table_names,
-                applied=applied,
-                live_column_types=live_column_types,
-                uncaptured=uncaptured,
-            )
-            if not held
-        ],
+        _unheld_network_tables(
+            table_names, applied=applied, live_column_types=live_column_types,
+            uncaptured=uncaptured,
+        ),
         sink_plugin=sink_plugin,
     )
+
+
+def cdc_network_type_unread(
+    table_names: "Sequence[str]",
+    *,
+    error: "Optional[str]" = None,
+    sink_plugin: object = None,
+    applied: "Optional[Mapping[str, object]]" = None,
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+    uncaptured: "Optional[Mapping[str, Iterable[str]]]" = None,
+) -> "Optional[str]":
+    """Start CDC's stop when its read of the live target failed (``error``, the exception's
+    class name), for the tables :func:`cdc_network_type_unconfirmed` warns about -- judged by
+    their applied DDL alone, which this read was to decide -- or ``None``. Pure.
+
+    Not :func:`cdc_network_type_refusal`: such a table may be one 0.1.591 or earlier created
+    as text, so ``core.cdc.network_type_unread_refusal`` says the read failed, that nothing
+    was changed and to run Start CDC again, and names the redeploy only for a table that does
+    have such a column."""
+    from dsql_migrator.core.cdc import network_type_unread_refusal, plugin_streams_network_types
+
+    if plugin_streams_network_types(sink_plugin):
+        return None
+    return network_type_unread_refusal(
+        _unheld_network_tables(
+            table_names, applied=applied, live_column_types=live_column_types,
+            uncaptured=uncaptured,
+        ),
+        sink_plugin=sink_plugin,
+        error=error,
+    )
+
+
+def _unheld_network_tables(
+    table_names: "Sequence[str]",
+    *,
+    applied: "Optional[Mapping[str, object]]",
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]",
+    uncaptured: "Optional[Mapping[str, Iterable[str]]]",
+) -> "list[str]":
+    """The tables of ``table_names`` counted by their applied DDL alone: a network-address
+    column CDC sends, and no entry in the target catalog (``live_column_types``). Pure."""
+    return [
+        name
+        for name, held in _network_columns_by_table(
+            table_names,
+            applied=applied,
+            live_column_types=live_column_types,
+            uncaptured=uncaptured,
+        )
+        if not held
+    ]
 
 
 def cdc_tables_per_pipeline(table_count: int, list_bytes: int) -> int:

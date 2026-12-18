@@ -116,6 +116,9 @@ lasts the length of the load + validation.
    with the two values it returns (`SELECT setval('<seq>', <last_value>, <is_called>)`).
 4. **Repoint the application** to the DSQL endpoint (PostgreSQL wire, IAM-token auth — no
    password). Smoke-test the critical read/write paths.
+   - **Create the triggers before you repoint.** The Cut over step does not list this: the
+     tool migrates no trigger, so you create them on Aurora DSQL yourself, now that the load
+     is done (with any a reload in step 2 dropped).
 5. **Lift the freeze** — the application is now live on DSQL.
 
 ### Full Load + CDC (near-zero-downtime)

@@ -327,14 +327,17 @@ retryable `40001`, and a `CASCADE`/`SET NULL`/`SET DEFAULT` action counts toward
 
 **Triggers and stored procedures/functions** are supported by Aurora DSQL (a trigger with
 a PL/pgSQL trigger function, a routine in SQL or PL/pgSQL), but the tool does not migrate
-them: Evaluation flags each one **MANUAL** and says how to re-create it. Rewrite a MySQL
-one in PL/pgSQL; a PostgreSQL one can usually be re-created from its definition. Create a
-trigger only after the data load (for a CDC migration, at cut over after the final
-drain): the copied rows already hold what the source trigger did, so a trigger that
+them: Evaluation flags each one **MANUAL** and says how to re-create it (a PostgreSQL
+aggregate or window function is **UNSUPPORTED**: it has no Aurora DSQL form). Rewrite a
+MySQL one in PL/pgSQL; a PostgreSQL one can usually be re-created from its definition.
+Create a trigger only after the data load (for a CDC migration, at cut over after the
+final drain): the copied rows already hold what the source trigger did, so a trigger that
 exists while the tool writes them does it again. **Scheduled jobs** have no Aurora DSQL
-form: Evaluation flags each MySQL Event Scheduler event UNSUPPORTED, but it does not
-detect a PostgreSQL scheduler such as `pg_cron`, so list its jobs yourself (its `cron.job`
-table). Move both to EventBridge / Lambda. See
+form: Evaluation flags each MySQL Event Scheduler event UNSUPPORTED, but not the jobs a
+PostgreSQL scheduler such as `pg_cron` runs. It lists `pg_cron` itself only as an
+installed extension (`PG_EXTENSION_UNSUPPORTED`), when it is installed in the migrated
+database, so list its jobs yourself (its `cron.job` table). Move both to EventBridge /
+Lambda. See
 [Chapter 6 §6.1](06-limitations.md#61-aurora-dsql-feature-limits-your-schema-must-fit-these).
 
 **Q21. My table has no primary key. Can I migrate it?**

@@ -11,8 +11,10 @@
   read of the live target never ran. Now on a PostgreSQL source they refuse only a table the
   catalog holds with such a column; the section warns about the others, and the live read
   (the dialog, and the job Retry CDC takes) decides. When the job cannot read the target it
-  judges by the applied DDL and the catalog read, as the section did before. A MySQL source
-  keeps the applied DDL's judgement (nothing reads the target again for it).
+  judges a table the catalog read holds by that read, and stops for one judged by its applied
+  DDL alone with a notice that says the read failed and to run Start CDC again -- not with
+  the refusal, which would state as a fact a column the target may hold as text. A MySQL
+  source keeps the applied DDL's judgement (nothing reads the target again for it).
 - **Only the network-address columns CDC sends count.** A column excluded from the capture,
   or a STORED generated column (never captured), carries no value to the sink, so an older
   plugin streams the table: every gate on ``cdc_network_type_tables`` (Start section, Start
@@ -47,7 +49,7 @@ _UNCONFIRMED = (
     "plugin older than v58 cannot stream such a column, while a text column (as 0.1.591 and "
     "earlier created these types) streams on any plugin. This CDC infrastructure was deployed "
     "with sink plugin v57. Start CDC reads the column types on Aurora DSQL before it starts, "
-    "and refuses the table only if it has such a column there."
+    "and refuses the table only if it has such a column there or that read fails."
 )
 
 
@@ -110,8 +112,23 @@ def test_the_warning_names_several_tables_and_an_unidentified_plugin() -> None:
     assert text.startswith("The applied Schema Conversion DDL gives app.a, app.b an inet,")
     assert "does not hold them." in text
     assert "deployed with a sink plugin this version cannot identify." in text
-    assert text.endswith("and refuses such a table only if it has such a column there.")
+    assert text.endswith(
+        "and refuses such a table only if it has such a column there or that read fails.")
     assert network_type_unconfirmed_notice([], sink_plugin="v57") is None
+
+
+def test_the_unread_stop_names_several_tables_and_an_unidentified_plugin() -> None:
+    from dsql_migrator.core.cdc import CDC_NETWORK_TYPE_REDEPLOY, network_type_unread_refusal
+
+    text = network_type_unread_refusal(["app.a", "app.b"], sink_plugin=None)
+    assert text.startswith("The applied Schema Conversion DDL gives app.a, app.b an inet,")
+    assert "does not hold them." in text
+    # No exception named: no empty parentheses.
+    assert "Start CDC could not read the column types on Aurora DSQL, so CDC did not start" in text
+    assert "Start CDC then refuses such a table only if it has such a column there." in text
+    assert text.endswith(CDC_NETWORK_TYPE_REDEPLOY)
+    assert network_type_unread_refusal([], sink_plugin="v57") is None
+    assert network_type_unread_refusal(["app.a"], sink_plugin="v58") is None
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +273,24 @@ def test_the_start_dialog_decides_a_table_judged_by_its_ddl_alone(monkeypatch) -
     assert ui.buttons["Start CDC"].enabled is False
 
 
-def test_the_start_job_decides_and_falls_back_to_the_ddl_when_unreadable(monkeypatch) -> None:
+_UNREAD_HEADER = "Could not check network-address columns on Aurora DSQL"
+_UNREAD_BODY = (
+    "The applied Schema Conversion DDL gives app.orders an inet, cidr, macaddr or macaddr8 "
+    "column, but the Aurora DSQL catalog this step last read does not hold it. A CDC sink "
+    "plugin older than v58 cannot stream such a column, while a text column (as 0.1.591 and "
+    "earlier created these types) streams on any plugin. This CDC infrastructure was deployed "
+    "with sink plugin v57. Start CDC could not read the column types on Aurora DSQL (OSError), "
+    "so CDC did not start and nothing was changed: run Start CDC (or Retry CDC) again once "
+    "Aurora DSQL can be read. Start CDC then refuses the table only if it has such a column "
+    "there. CDC infrastructure deployed with this version (sink plugin v58 or later) streams "
+    "such a table: Delete CDC infrastructure and deploy it again (on MySQL, CDC then starts "
+    "again from the Full Load's start point or your Manual start point; on PostgreSQL the "
+    "teardown also drops the replication slot, and the Delete confirmation says what Start CDC "
+    "then needs)."
+)
+
+
+def test_the_start_job_decides_and_stops_when_unreadable(monkeypatch) -> None:
     # FAILS WITHOUT THE FIX (the fallback): with the section no longer refusing such a table,
     # an unreadable target let the job stream it on v57 unjudged.
     from tests.test_cdc_network_type_gate_review import _start
@@ -264,12 +298,81 @@ def test_the_start_job_decides_and_falls_back_to_the_ddl_when_unreadable(monkeyp
     run, _reads = _start(monkeypatch, _uncataloged_state(), {})
     assert run["error"] is None and run["kwargs"]  # text on the target: run_cdc_start called
     run, _reads = _start(monkeypatch, _uncataloged_state(), OSError("unreachable"))
+    assert run["kwargs"] == {}  # run_cdc_start never called
     first = str(run["error"]).splitlines()[0]
-    assert first.startswith(f"Start CDC blocked: {_HEADER}.")
+    assert first.startswith(f"Start CDC blocked: {_UNREAD_HEADER}. Nothing was changed")
+    assert len(first) <= 300
     detail = [k["detail"] for a, k in run["events"] if a == "network-type column check unknown"]
     assert detail == [
         "could not read the target's column types (OSError), so Start CDC judged the captured "
         "tables by the applied DDL and the last catalog read"]
+
+
+def test_an_unreadable_target_is_not_reported_as_a_network_column(monkeypatch) -> None:
+    # FAILS WITHOUT THE FIX: the job judged the table by its applied DDL alone and refused it
+    # as a fact ("it has an inet ... column on Aurora DSQL"), offering only the redeploy --
+    # which on PostgreSQL drops the replication slot -- for a table that may be text (as
+    # 0.1.591 created it) and would stream on v57 once Aurora DSQL could be read.
+    from tests.test_cdc_network_type_gate_review import _start
+
+    state = _uncataloged_state()
+    run, reads = _start(monkeypatch, state, OSError("unreachable"))
+    assert reads == ["connect"]
+    _job, tone, _icon, header, body = getattr(state, "cdc_start_refusal_notice")
+    assert (tone, header, body) == ("error", _UNREAD_HEADER, _UNREAD_BODY)
+    assert "it has an inet, cidr, macaddr or macaddr8 column on Aurora DSQL" not in body
+    assert _HEADER not in str(run["error"])
+
+
+def test_an_unreadable_target_still_refuses_a_table_the_catalog_holds_natively(
+    monkeypatch,
+) -> None:
+    """The last catalog read holds app.orders with inet: that is no guess, so the job refuses
+    it with the redeploy as when the read succeeds. (The pre-submit check refuses it on the
+    same catalog, so the catalog here is read between the submit and the job.)"""
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    from tests.test_cdc_network_type_gate_review import _REDEPLOY, _resolver, _start
+
+    state = _uncataloged_state()
+    real = _cdc_ui._logged_cdc_lifecycle
+
+    def _lifecycle(action, *, detail, work, residue=None):
+        wrapped = real(action, detail=detail, work=work, residue=residue)
+
+        def _job(handle):
+            state.set_exclusion_inputs_resolver(
+                _resolver({"app.orders": {"id": "integer", "qty": "integer", "ip": "inet"}}))
+            return wrapped(handle)
+
+        return _job
+
+    monkeypatch.setattr(_cdc_ui, "_logged_cdc_lifecycle", _lifecycle)
+    run, _reads = _start(monkeypatch, state, OSError("unreachable"))
+    assert run["submitted"] and run["kwargs"] == {}
+    _job, tone, _icon, header, body = getattr(state, "cdc_start_refusal_notice")
+    assert (tone, header) == ("error", _HEADER)
+    assert body.startswith("CDC cannot stream app.orders on this CDC infrastructure: it has an")
+    assert body.endswith(_REDEPLOY)
+
+
+def test_the_unread_stop_names_only_tables_judged_by_their_ddl_alone() -> None:
+    from dsql_migrator.ui.data_migration._models import cdc_network_type_unread
+
+    names = ["app.hosts"]
+    assert cdc_network_type_unread(
+        names, error="OSError", sink_plugin="v57", applied=_APPLIED
+    ).startswith("The applied Schema Conversion DDL gives app.hosts an inet")
+    # Held by the catalog (text or inet): the catalog judges it, not this stop.
+    for held in ("text", "inet"):
+        assert cdc_network_type_unread(
+            names, error="OSError", sink_plugin="v57", applied=_APPLIED,
+            live_column_types={"app.hosts": {"id": "bigint", "ip": held}},
+        ) is None
+    # A plugin that streams such a column needs no read at all.
+    assert cdc_network_type_unread(
+        names, error="OSError", sink_plugin="v58", applied=_APPLIED
+    ) is None
 
 
 # ---------------------------------------------------------------------------

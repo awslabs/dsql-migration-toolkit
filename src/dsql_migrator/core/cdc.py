@@ -2796,6 +2796,21 @@ def network_type_plugin_refusal(
     )
 
 
+def _network_type_unjudged_facts(names: "Sequence[str]", sink_plugin: object) -> str:
+    """What :func:`network_type_unconfirmed_notice` and :func:`network_type_unread_refusal`
+    open with: the applied DDL gives ``names`` such a column, the catalog read does not hold
+    them, and which plugins stream such a column against a text one. Pure."""
+    one = len(names) == 1
+    return (
+        f"The applied Schema Conversion DDL gives {_bounded_names(names)} an inet, cidr, "
+        f"macaddr or macaddr8 column, but the Aurora DSQL catalog this step last read does not "
+        f"hold {'it' if one else 'them'}. A CDC sink plugin older than "
+        f"{NETWORK_TYPE_MIN_PLUGIN_VERSION} cannot stream such a column, while a text column "
+        "(as 0.1.591 and earlier created these types) streams on any plugin. "
+        f"{deployed_sink_plugin_sentence(sink_plugin)}"
+    )
+
+
 def network_type_unconfirmed_notice(
     tables: "Iterable[str]", *, sink_plugin: object = None
 ) -> "Optional[str]":
@@ -2806,21 +2821,45 @@ def network_type_unconfirmed_notice(
 
     Such a table may be one 0.1.591 or earlier created with that column as text, which any
     plugin streams, so only the target as it is decides: Start CDC reads its network-address
-    columns before it starts and refuses the table then (:func:`network_type_plugin_refusal`).
+    columns before it starts and refuses the table then (:func:`network_type_plugin_refusal`),
+    or, when that read fails, stops until it succeeds (:func:`network_type_unread_refusal`).
     The text names the tables (at most five, :func:`_bounded_names`) and the deployed plugin."""
     names = list(dict.fromkeys(tables))
     if not names or plugin_streams_network_types(sink_plugin):
         return None
     one = len(names) == 1
     return (
-        f"The applied Schema Conversion DDL gives {_bounded_names(names)} an inet, cidr, "
-        f"macaddr or macaddr8 column, but the Aurora DSQL catalog this step last read does not "
-        f"hold {'it' if one else 'them'}. A CDC sink plugin older than "
-        f"{NETWORK_TYPE_MIN_PLUGIN_VERSION} cannot stream such a column, while a text column "
-        "(as 0.1.591 and earlier created these types) streams on any plugin. "
-        f"{deployed_sink_plugin_sentence(sink_plugin)} Start CDC reads the column types on "
-        f"Aurora DSQL before it starts, and refuses {'the table' if one else 'such a table'} "
-        "only if it has such a column there."
+        f"{_network_type_unjudged_facts(names, sink_plugin)} Start CDC reads the column types "
+        f"on Aurora DSQL before it starts, and refuses {'the table' if one else 'such a table'} "
+        "only if it has such a column there or that read fails."
+    )
+
+
+def network_type_unread_refusal(
+    tables: "Iterable[str]", *, sink_plugin: object = None, error: "Optional[str]" = None
+) -> "Optional[str]":
+    """Why Start CDC stops for these captured tables when it cannot read their column types
+    on Aurora DSQL, or ``None``. Pure.
+
+    ``tables`` are the ones :func:`network_type_unconfirmed_notice` names: their applied DDL
+    gives them a column of one of :data:`NETWORK_COLUMN_TYPES`, the target catalog the step
+    last read does not hold them, and the stack's sink plugin ``sink_plugin`` cannot stream
+    such a column. Each may be one 0.1.591 or earlier created as text, so the text does not
+    say it has such a column: it says the read failed (``error``, the exception's class
+    name), that nothing was changed, and to run Start CDC again once Aurora DSQL can be read
+    -- and only then the redeploy (:data:`CDC_NETWORK_TYPE_REDEPLOY`), for a table that
+    does have such a column there."""
+    names = list(dict.fromkeys(tables))
+    if not names or plugin_streams_network_types(sink_plugin):
+        return None
+    one = len(names) == 1
+    failed = f" ({error})" if error else ""
+    return (
+        f"{_network_type_unjudged_facts(names, sink_plugin)} Start CDC could not read the column "
+        f"types on Aurora DSQL{failed}, so CDC did not start and nothing was changed: run Start "
+        "CDC (or Retry CDC) again once Aurora DSQL can be read. Start CDC then refuses "
+        f"{'the table' if one else 'such a table'} only if it has such a column there. "
+        f"{CDC_NETWORK_TYPE_REDEPLOY}"
     )
 
 

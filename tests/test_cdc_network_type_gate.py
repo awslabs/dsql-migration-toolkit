@@ -661,9 +661,11 @@ def test_every_start_surface_judges_network_types_for_the_deployed_plugin() -> N
     assert refusals == topic_starts | {"_open_cdc_start_dialog", "_work"}
     # The two checks before the live read leave a table judged by its DDL alone to it on
     # PostgreSQL; the live read's own judgement (dialog, job) has nothing to leave out.
+    # DELIBERATE v0.1.592 follow-up update: when the job cannot read the live target, it
+    # leaves such a table out of the refusal too, and stops with cdc_network_type_unread.
     assert catalog_only == {
         "_render_cdc_start_button": {"_network_catalog_only"},
         "_start_cdc_deploy": {"_network_catalog_only"},
         "_open_cdc_start_dialog": set(),
-        "_work": set(),
+        "_work": {"_network_catalog_only"},
     }

@@ -17,6 +17,15 @@ the tool does not have (v0.1.592 release follow-up).
   screen does not list it instead of claiming to mirror it.
 * FAQ Q20 said a PostgreSQL scheduler like pg_cron is flagged UNSUPPORTED; the PostgreSQL
   collector returns no events and no rule reads pg_cron, so only a MySQL event is flagged.
+  pg_cron itself is listed like any extension installed in the migrated database
+  (``PG_EXTENSION_UNSUPPORTED``), so Q20 says the tool does not flag its jobs (not that it
+  does not detect pg_cron), and that a PostgreSQL aggregate or window function is
+  UNSUPPORTED, not MANUAL like the other routines.
+* The Full Load only runbook gave the trigger task only inside its conditional step 2 (the
+  reload), so a reader who skipped the reload was never told to create the triggers; step 4
+  (repoint) now gives it unconditionally.
+* The v0.1.592 changelog entries (en, ko, ja) carry the CDC qualifier wherever they give the
+  timing, as the manual does.
 * The Korean feature-limits row made "window functions" its own item, so it read as if
   Aurora DSQL had no window functions at all; "user-defined" now covers both, as in en/ja.
 """
@@ -168,6 +177,9 @@ _RUNBOOK = {
         "tool does not migrate.",
         "full-load-only": "A reload drops the table's triggers too, which the Cut over step "
         "does not list (the tool migrates none): re-create them after the reload",
+        "full-load-only-repoint": "**Create the triggers before you repoint.** The Cut over "
+        "step does not list this: the tool migrates no trigger, so you create them on Aurora "
+        "DSQL yourself, now that the load is done",
         "cdc": (
             "**Re-create the triggers before you repoint.** The Cut over step does not list "
             "this",
@@ -179,6 +191,9 @@ _RUNBOOK = {
         "다시 만드는 일입니다.",
         "full-load-only": "다시 적재하면 테이블의 트리거도 함께 사라집니다. Cut over 단계는 이를 "
         "안내하지 않으니",
+        "full-load-only-repoint": "**애플리케이션을 전환하기 전에 트리거를 만드세요.** Cut over "
+        "단계는 이를 안내하지 않습니다: 도구는 트리거를 마이그레이션하지 않으므로, 적재가 끝난 지금 "
+        "Aurora DSQL에 직접 만드세요",
         "cdc": (
             "**애플리케이션을 전환하기 전에 트리거를 다시 만드세요.** Cut over 단계는 이를 안내하지 "
             "않습니다",
@@ -191,6 +206,9 @@ _RUNBOOK = {
         "作り直しです。",
         "full-load-only": "再ロードするとテーブルのトリガーも一緒に消えますが、Cut over ステップは"
         "これを示しません",
+        "full-load-only-repoint": "**再ポイントする前にトリガーを作成する。** Cut over ステップは"
+        "これを示しません: ツールはトリガーを移行しないため、ロードが終わったこの時点で Aurora DSQL "
+        "に自分で作成します",
         "cdc": (
             "**再ポイントする前にトリガーを作り直す。** Cut over ステップはこれを示しません",
             "最終ドレインの後に Aurora DSQL で自分で作成するか、無効にして作成しておいたトリガーを"
@@ -233,6 +251,12 @@ def test_the_runbooks_say_to_re_create_triggers_and_that_the_screen_does_not(
     step2 = full_load_only.split(" 2. " if language != "ja" else "2.", 1)[1]
     step2 = step2.split(" 3. **" if language != "ja" else "3.**", 1)[0]
     assert _has(language, step2, expected["full-load-only"]), (language, step2[-400:])
+    # ...and, whether or not the reader re-ran the load, in step 4 (repoint), before step 5.
+    # FAILS WITHOUT THE FIX: step 2 runs only if the source took writes since the snapshot,
+    # and no other step of this runbook named the triggers.
+    step4 = full_load_only.split(" 4. **" if language != "ja" else "4.**", 1)[1]
+    step4 = step4.split(" 5. **" if language != "ja" else "5.**", 1)[0]
+    assert _has(language, step4, expected["full-load-only-repoint"]), (language, step4[-400:])
     # Full Load + CDC: in step 5 (after the final drain and validation, before step 6's
     # teardown), linking section 4.4.
     step5 = with_cdc.split(" 5. **" if language != "ja" else "5.**", 1)[1]
@@ -242,25 +266,51 @@ def test_the_runbooks_say_to_re_create_triggers_and_that_the_screen_does_not(
     assert f"({_flat(language, _ANCHOR_4_4[language])})" in step5, language
 
 
-# -- 3. FAQ Q20 flags only MySQL events, and says pg_cron is not detected -------------------
+# -- 3. FAQ Q20 flags only MySQL events, and lists pg_cron only as an extension ------------
 
 _SCHEDULED_JOBS = {
     "en": (
-        "Evaluation flags each MySQL Event Scheduler event UNSUPPORTED, but it does not detect "
-        "a PostgreSQL scheduler such as `pg_cron`, so list its jobs yourself",
-        "or a PostgreSQL scheduler like `pg_cron`) are flagged UNSUPPORTED",
+        "Evaluation flags each MySQL Event Scheduler event UNSUPPORTED, but not the jobs a "
+        "PostgreSQL scheduler such as `pg_cron` runs. It lists `pg_cron` itself only as an "
+        "installed extension (`PG_EXTENSION_UNSUPPORTED`), when it is installed in the migrated "
+        "database, so list its jobs yourself",
+        (
+            "or a PostgreSQL scheduler like `pg_cron`) are flagged UNSUPPORTED",
+            "it does not detect a PostgreSQL scheduler such as `pg_cron`",
+        ),
     ),
     "ko": (
         "Evaluation은 MySQL Event Scheduler의 이벤트를 각각 UNSUPPORTED로 표시하지만, `pg_cron` "
-        "같은 PostgreSQL 스케줄러는 감지하지 못하므로 그 작업 목록은 직접 확인하세요",
-        "PostgreSQL의 `pg_cron` 같은 스케줄러)은 UNSUPPORTED로 표시되며",
+        "같은 PostgreSQL 스케줄러가 실행하는 작업은 표시하지 않습니다. `pg_cron` 자체는 "
+        "마이그레이션하는 데이터베이스에 설치되어 있을 때 설치된 확장(`PG_EXTENSION_UNSUPPORTED`)"
+        "으로만 나열되므로, 그 작업 목록은 직접 확인하세요",
+        (
+            "PostgreSQL의 `pg_cron` 같은 스케줄러)은 UNSUPPORTED로 표시되며",
+            "`pg_cron` 같은 PostgreSQL 스케줄러는 감지하지 못하므로",
+        ),
     ),
     "ja": (
         "Evaluation は MySQL の Event Scheduler のイベントをそれぞれ UNSUPPORTED としてフラグ"
-        "しますが、`pg_cron` のような PostgreSQL のスケジューラーは検出しないため、そのジョブは"
-        "自分で洗い出してください",
-        "PostgreSQL の `pg_cron` のようなスケジューラー）は UNSUPPORTED としてフラグが立つ",
+        "しますが、`pg_cron` のような PostgreSQL のスケジューラーが実行するジョブはフラグしません。"
+        "`pg_cron` 自体は、移行するデータベースにインストールされている場合に、インストール済みの"
+        "拡張機能 (`PG_EXTENSION_UNSUPPORTED`) として示されるだけなので、そのジョブは自分で"
+        "洗い出してください",
+        (
+            "PostgreSQL の `pg_cron` のようなスケジューラー）は UNSUPPORTED としてフラグが立つ",
+            "`pg_cron` のような PostgreSQL のスケジューラーは検出しないため",
+        ),
     ),
+}
+# A PostgreSQL aggregate or window function is the one routine Evaluation does not flag
+# MANUAL.
+_AGGREGATE_UNSUPPORTED = {
+    "en": "Evaluation flags each one **MANUAL** and says how to re-create it (a PostgreSQL "
+    "aggregate or window function is **UNSUPPORTED**: it has no Aurora DSQL form)",
+    "ko": "Evaluation이 각각을 **MANUAL**로 표시하고 다시 만드는 방법을 알려 줍니다(PostgreSQL의 "
+    "집계 함수나 윈도 함수는 Aurora DSQL에 대응하는 형태가 없으므로 **UNSUPPORTED**입니다)",
+    "ja": "Evaluation がそれぞれを **MANUAL** としてフラグを立て、作り直す方法を示します "
+    "(PostgreSQL の集約関数やウィンドウ関数は Aurora DSQL に対応する形がないため "
+    "**UNSUPPORTED** です)",
 }
 
 
@@ -278,15 +328,65 @@ def test_the_tool_does_not_detect_a_postgresql_scheduler() -> None:
     ).read_text(encoding="utf-8")
 
 
+def test_pg_cron_is_listed_as_an_installed_extension() -> None:
+    """The fact the FAQ's extension clause is pinned to: the collector lists every extension
+    of the migrated database but plpgsql, and each one is a PG_EXTENSION_UNSUPPORTED item."""
+    from dsql_migrator.core.assessor import (
+        PG_EXTENSION_UNSUPPORTED_RULE_ID,
+        check_postgres_extensions,
+    )
+    from dsql_migrator.core.models import SourceInventory
+    from dsql_migrator.core.source_dialect.postgres import PostgresSourceDialect
+
+    class _Rows:
+        def mappings(self):
+            return [{"name": "pg_cron", "nsp": "pg_catalog"}]
+
+    class _Connection:
+        sql = ""
+
+        def execute(self, statement):
+            _Connection.sql = str(statement)
+            return _Rows()
+
+    names = PostgresSourceDialect().list_extensions(_Connection())
+    assert names == ["pg_cron (pg_catalog)"]
+    assert "WHERE e.extname <> 'plpgsql'" in _Connection.sql
+    (item,) = check_postgres_extensions(SourceInventory(extensions=names))
+    assert item.rule_id == PG_EXTENSION_UNSUPPORTED_RULE_ID
+    assert "extension pg_cron (pg_catalog) installed" in item.risk
+
+
+def test_an_aggregate_is_the_routine_evaluation_grades_unsupported() -> None:
+    from dsql_migrator.core.assessor import routine_finding_parts
+    from dsql_migrator.core.models import Classification, ObjectRef, ObjectType
+
+    for kind in ("aggregate", "window function"):
+        routine = ObjectRef(
+            name="app.f(integer)", object_type=ObjectType.FUNCTION, unsupported_kind=kind)
+        assert routine_finding_parts(routine, is_postgres=True)[0] is Classification.UNSUPPORTED
+    plain = ObjectRef(name="app.g()", object_type=ObjectType.FUNCTION)
+    assert routine_finding_parts(plain, is_postgres=True)[0] is Classification.MANUAL
+
+
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_faq_flags_only_mysql_events(language: str) -> None:
     # FAILS WITHOUT THE FIX: Q20 said a PostgreSQL scheduler like pg_cron is flagged
-    # UNSUPPORTED, which no rule does.
+    # UNSUPPORTED, which no rule does, then that pg_cron is not detected at all, though an
+    # installed pg_cron is listed as an extension.
     faq = _chapter(language, "11-customer-faq.md")
     now, stale = _SCHEDULED_JOBS[language]
     assert _has(language, faq, now), language
-    assert not _has(language, faq, stale), language
+    for phrase in stale:
+        assert not _has(language, faq, phrase), (language, phrase)
     assert "EventBridge / Lambda" in faq or "EventBridge/Lambda" in faq, language
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_faq_says_an_aggregate_is_unsupported(language: str) -> None:
+    # FAILS WITHOUT THE FIX: Q20 said Evaluation flags every routine MANUAL.
+    faq = _chapter(language, "11-customer-faq.md")
+    assert _has(language, faq, _AGGREGATE_UNSUPPORTED[language]), language
 
 
 # -- 4. The Korean feature-limits row: "user-defined" covers window functions too -----------
@@ -305,3 +405,57 @@ def test_the_feature_limits_row_says_user_defined_window_functions(language: str
     limits = _chapter(language, "06-limitations.md")
     assert _has(language, limits, _USER_DEFINED_ROW[language]), language
     assert not _has(language, limits, "사용자 정의 집계 함수, 윈도 함수"), language
+
+
+# -- 5. The v0.1.592 changelog entries give the timing with the CDC qualifier too ----------
+
+_CHANGELOG = {"en": "CHANGELOG.md", "ko": "CHANGELOG.ko.md", "ja": "CHANGELOG.ja.md"}
+# Where an entry gives "a trigger only after the (data) load", and the words for "cut over"
+# that must follow it closely.
+_CHANGELOG_TIMING = {
+    "en": (r"trigger[^.;]{0,30}only after the (?:data )?load", "cut over", 70),
+    "ko": (r"트리거[는를][^.]{0,30}적재가 끝난 뒤에", "cut over", 40),
+    "ja": (r"トリガー[はを][^。]{0,30}ロード(?:が終わった後|の後)", "カットオーバー", 40),
+}
+# The Fixed bullet on the table picker's tooltip, which said only "a trigger only after the
+# load" though the tooltip says at cut over for a CDC migration.
+_TOOLTIP_BULLET = {
+    "en": "a trigger only after the load (at cut over for a CDC migration).",
+    "ko": "트리거는 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만듭니다.",
+    "ja": "トリガーはロードの後に (CDC マイグレーションならカットオーバー時に) 作成します。",
+}
+
+
+def _v0_1_592_entry(language: str) -> str:
+    text = (_ROOT / _CHANGELOG[language]).read_text(encoding="utf-8")
+    return text.split("## v0.1.592", 1)[1].split("## v0.1.591", 1)[0]
+
+
+def test_the_table_picker_tooltip_gives_the_cdc_timing() -> None:
+    """The fact the Fixed bullet is pinned to."""
+    from dsql_migrator.ui.data_migration import DataMigrationState, _render_table_selection
+
+    from tests.test_ui_data_migration import _inventory, _PickerUi
+
+    ui = _PickerUi()
+    _render_table_selection(
+        ui, _inventory(), DataMigrationState(), ["orders", "customers"],
+        target_existing=["orders"],
+    )
+    (hint,) = [t for t in ui.tooltips if t.startswith("Only tables are listed")]
+    assert hint.endswith("a trigger only after the data load (at cut over for a CDC migration).")
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_changelog_gives_the_trigger_timing_with_cut_over(language: str) -> None:
+    # FAILS WITHOUT THE FIX: the Fixed bullet on the tooltip said only "a trigger only after
+    # the load".
+    entry = _v0_1_592_entry(language)
+    assert _TOOLTIP_BULLET[language] in entry, language
+    pattern, qualifier, window = _CHANGELOG_TIMING[language]
+    seen = 0
+    for match in re.finditer(pattern, entry):
+        seen += 1
+        after = entry[match.end() : match.end() + window]
+        assert qualifier in after, (language, entry[match.start() : match.end() + window])
+    assert seen >= 4, (language, seen)

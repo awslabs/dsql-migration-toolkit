@@ -313,13 +313,15 @@ DML은 **추가 읽기**를 발생시키고, 동시 충돌은 재시도 가능�
 
 **트리거와 저장 프로시저/함수**는 Aurora DSQL이 지원하지만(트리거는 PL/pgSQL 트리거 함수로, 루틴은
 SQL이나 PL/pgSQL로), 도구는 이를 마이그레이션하지 않습니다: Evaluation이 각각을 **MANUAL**로 표시하고
-다시 만드는 방법을 알려 줍니다. MySQL의 것은 PL/pgSQL로 다시 작성하고, PostgreSQL의 것은 대개 그
+다시 만드는 방법을 알려 줍니다(PostgreSQL의 집계 함수나 윈도 함수는 Aurora DSQL에 대응하는 형태가
+없으므로 **UNSUPPORTED**입니다). MySQL의 것은 PL/pgSQL로 다시 작성하고, PostgreSQL의 것은 대개 그
 정의로 그대로 다시 만들 수 있습니다. 트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 최종
 드레인 후 cut over 시점에) 만드세요: 복사된 행에는 소스 트리거가 한 일이 이미 담겨 있으므로, 도구가
 행을 쓰는 동안 트리거가 있으면 같은 일을 한 번 더 합니다. **예약 작업(scheduled job)**은 Aurora
 DSQL에 대응하는 기능이 없습니다: Evaluation은 MySQL Event Scheduler의 이벤트를 각각 UNSUPPORTED로
-표시하지만, `pg_cron` 같은 PostgreSQL 스케줄러는 감지하지 못하므로 그 작업 목록은 직접
-확인하세요(`cron.job` 테이블). 둘 다 EventBridge / Lambda로 옮기세요.
+표시하지만, `pg_cron` 같은 PostgreSQL 스케줄러가 실행하는 작업은 표시하지 않습니다. `pg_cron` 자체는
+마이그레이션하는 데이터베이스에 설치되어 있을 때 설치된 확장(`PG_EXTENSION_UNSUPPORTED`)으로만
+나열되므로, 그 작업 목록은 직접 확인하세요(`cron.job` 테이블). 둘 다 EventBridge / Lambda로 옮기세요.
 [6장 §6.1](06-limitations.md#61-aurora-dsql-기능-한계-스키마가-이에-맞아야-함)을 참조하세요.
 
 **Q21. 테이블에 기본 키가 없습니다. 이전할 수 있나요?**

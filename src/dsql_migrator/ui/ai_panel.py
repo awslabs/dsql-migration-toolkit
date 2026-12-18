@@ -750,7 +750,8 @@ def build_ai_panel(
                             ) if count
                         )
                         _note += f" Re-create the {_kinds} on Aurora DSQL by hand" + (
-                            ", a trigger only after the data load." if triggers else "."
+                            ", a trigger only after the data load (at cut over for a CDC "
+                            "migration)." if triggers else "."
                         )
                     if unsupported_routines:
                         _note += " Aggregates and window functions have no Aurora DSQL form."
