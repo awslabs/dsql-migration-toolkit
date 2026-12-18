@@ -104,6 +104,11 @@ _PG_TRANSIENT_SQLSTATES = frozenset(
 )
 
 
+# PostgreSQL's network address types (lower-cased base names), read as text (see
+# _reads_as_text).
+_PG_NETWORK_TYPES = frozenset({"inet", "cidr", "macaddr", "macaddr8"})
+
+
 def _reads_as_text(type_string: str) -> bool:
     """True for PG types Full Load must read via a text cast rather than natively.
 
@@ -114,7 +119,9 @@ def _reads_as_text(type_string: str) -> bool:
     - ``interval`` (incl. fields-qualified ``interval day to second``): psycopg loads it as
       a ``datetime.timedelta``, which CANNOT hold months/years -- it silently collapses
       ``1 mon`` -> 30 days / ``1 year`` -> 365 days, and raises under a non-default
-      ``IntervalStyle``.
+      ``IntervalStyle``;
+    - the date/time types (below), and the network types ``inet`` / ``cidr`` /
+      ``macaddr`` / ``macaddr8``, whose text suits a native and a text target alike.
     Reading these as their exact source text (``CAST(col AS text)``) and binding that text
     to the identical target column as an unknown-typed literal (oid 0, which the server
     re-parses) is faithful for all of them -- the same path MySQL's JSON text uses.
@@ -131,7 +138,18 @@ def _reads_as_text(type_string: str) -> bool:
     # Live-verified on PostgreSQL 16; the text cast reads all three faithfully, and the
     # session already pins ISO DateStyle + UTC so the text is unambiguous and re-parses
     # into the identical value on the target.
-    return base in ("date", "timestamp", "timestamptz") or base.startswith("timestamp")
+    if base in ("date", "timestamp", "timestamptz") or base.startswith("timestamp"):
+        return True
+    # The network types, whatever the target type. Aurora DSQL has them natively since
+    # v0.1.592, while a table created by an earlier version holds them as text -- and both
+    # take the text: the native column parses it as an unknown-typed literal, and a text
+    # column stores exactly what v0.1.591's CAST(col AS text) stored, with no live catalog
+    # read to tell the two apart. Natively psycopg would build an ``ipaddress`` object per
+    # inet/cidr value (1.2 to 3.8 us each, measured) only for the target to print it. A
+    # text-read inet/cidr KEY is compared back in Python on the recovery path, which
+    # parses both sides (batched_import._normalize_key); macaddr/macaddr8 have no psycopg
+    # loader and are plain str either way.
+    return base in _PG_NETWORK_TYPES
 
 
 def _base_type_name(type_string: str) -> str:
@@ -142,10 +160,10 @@ def _base_type_name(type_string: str) -> str:
 # Target types that accept a value's canonical SOURCE TEXT verbatim. Reading a remodelled
 # column as ``CAST(col AS text)`` and binding it as an unknown-typed literal (oid 0, which
 # the server re-parses) is faithful for these -- the same mechanism json/interval already
-# use. This is what makes the tool's own remodel advice ("inet -> text, its canonical
-# address string round-trips losslessly", xml/tsvector/point/geometric -> text) actually
-# work on the data path; without it the value arrived in the SOURCE type and the target
-# rejected it, or -- worse -- accepted a wrong one.
+# use. This is what makes the tool's own remodel advice (xml/tsvector/point/geometric ->
+# text, "its canonical text form") actually work on the data path; without it the value
+# arrived in the SOURCE type and the target rejected it, or -- worse -- accepted a wrong
+# one.
 _PG_TEXTUAL_TARGETS = frozenset(
     {"text", "varchar", "character varying", "char", "character", "citext"}
 )

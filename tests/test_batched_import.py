@@ -2195,6 +2195,106 @@ def test_a_blank_padded_char_key_is_recognised_as_already_present() -> None:
     assert _normalize_key(("A", "B"), bpchar) == ("A", "B")
 
 
+def test_a_text_read_network_key_meets_its_native_value_read_back() -> None:
+    """Full Load reads the network types as TEXT, so an inet key arrives as '1.2.3.4/32',
+    while the SELECT-filter reads a native inet column back as psycopg's
+    ``IPv4Address('1.2.3.4')`` (an ``IPv4Interface`` off /32, an ``IPv4Network`` for cidr).
+    Compared verbatim they never met, so every present row looked missing."""
+    import ipaddress
+
+    from dsql_migrator.core.batched_import import _CIDR_OID, _INET_OID, _normalize_key
+
+    class _Col:
+        def __init__(self, oid: int) -> None:
+            self.type_code = oid
+
+    inet, cidr = (_Col(_INET_OID),), (_Col(_CIDR_OID),)
+    for text, native in (
+        ("1.2.3.4/32", ipaddress.IPv4Address("1.2.3.4")),
+        ("10.1.2.3/24", ipaddress.IPv4Interface("10.1.2.3/24")),
+        ("2001:db8::5/128", ipaddress.IPv6Address("2001:db8::5")),
+        ("2001:db8::5/64", ipaddress.IPv6Interface("2001:db8::5/64")),
+        ("::ffff:1.2.3.4/128", ipaddress.IPv6Address("::ffff:1.2.3.4")),
+    ):
+        assert _normalize_key((text,), inet) == _normalize_key((native,), inet), text
+    for text, native in (
+        ("10.0.0.0/8", ipaddress.IPv4Network("10.0.0.0/8")),
+        ("2001:db8::/32", ipaddress.IPv6Network("2001:db8::/32")),
+    ):
+        assert _normalize_key((text,), cidr) == _normalize_key((native,), cidr), text
+    # The netmask is part of an inet value: a host is not the same address in a /24.
+    assert _normalize_key(("10.1.2.3/24",), inet) != _normalize_key(
+        (ipaddress.IPv4Address("10.1.2.3"),), inet
+    )
+    # A composite key normalizes each column by its own type.
+    both = (_Col(20), _Col(_INET_OID))
+    assert _normalize_key((7, "1.2.3.4/32"), both) == (7, ipaddress.IPv4Interface("1.2.3.4/32"))
+    # A text column (a table an earlier version created) compares its strings as before.
+    assert _normalize_key(("1.2.3.4/32",), (_Col(25),)) == ("1.2.3.4/32",)
+
+
+class _NativeInetConnection(_FakeConnection):
+    """A target whose key column is a native inet: the server matches a text key against
+    the stored value (the store holds the source's own text), and the SELECT reads the key
+    back the way psycopg loads an inet -- an address for a host, an interface otherwise."""
+
+    def handle_execute(
+        self, query: Any, params: Optional[list[object]], cursor: _FakeCursor
+    ) -> None:
+        import ipaddress
+
+        super().handle_execute(query, params, cursor)
+        text = query if isinstance(query, str) else query.as_string(None)
+        if text.lstrip().upper().startswith("SELECT"):
+
+            def loaded(value: str) -> object:
+                interface = ipaddress.ip_interface(value)
+                host = interface.network.prefixlen == interface.max_prefixlen
+                return interface.ip if host else interface
+
+            column = type("Column", (), {"type_code": 869})
+            cursor._result = [tuple(loaded(v) for v in key) for key in cursor._result]
+            cursor.description = tuple(column() for _ in self._key_columns)
+
+
+def test_an_append_over_a_loaded_native_inet_key_skips_every_present_row() -> None:
+    """The append (SKIP_EXISTING) over a table whose rows are all there: the optimistic
+    INSERT hits 23505, the SELECT-filter must then find every key present and insert
+    nothing. Before the network types were read as text this compared '1.2.3.4/32' with
+    ``IPv4Address('1.2.3.4')``, re-inserted every row into a 23505 and failed the batch
+    once its retries ran out."""
+    store = _FakeStore()
+    rows = [
+        {"ip": key, "note": f"n{index}"}
+        for index, key in enumerate(("1.2.3.4/32", "10.1.2.3/24", "2001:db8::5/128"))
+    ]
+    store.seed(rows, ["ip"])
+
+    def factory() -> _FakeConnection:
+        return _NativeInetConnection(store, ["ip", "note"], ["ip"])
+
+    importer = BatchedImporter(
+        BatchedImportOptions(on_conflict=OnConflictMode.SKIP_EXISTING),
+        connection_factory=factory,
+        occ_max_attempts=3,
+        occ_base_delay=0.0,
+        sleep=_no_sleep,
+        jitter=_zero_jitter,
+    )
+    table = TableDef(
+        name="app.hosts",
+        columns=[
+            ColumnDef(name="ip", mysql_type="inet", nullable=False),
+            ColumnDef(name="note", mysql_type="text"),
+        ],
+        primary_key=["ip"],
+    )
+    result = importer.import_rows(rows, table)
+    assert result.failures == 0, result
+    assert result.rows_loaded == 0 and result.conflicts == 3, result
+    assert store.select_calls == 1
+
+
 def test_a_sharded_table_divides_the_one_quarantine_budget() -> None:
     """The cap is per-importer, and a sharded table builds one importer per PROCESS.
 

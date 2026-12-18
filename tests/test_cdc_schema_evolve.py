@@ -163,6 +163,22 @@ def test_plan_postgres_skips_a_dsql_unsupported_type() -> None:
     assert [s.column for s in plan.skipped] == ["labels"]
 
 
+def test_plan_postgres_adds_a_network_column_as_its_own_type() -> None:
+    from dsql_migrator.core.models import SourceType
+
+    # Native on Aurora DSQL since v0.1.592: added as itself, where it used to be skipped.
+    plan = plan_add_columns(
+        "public.t",
+        [("ip", "inet"), ("net", "cidr"), ("mac", "macaddr"), ("mac8", "macaddr8")],
+        [],
+        source_type=SourceType.POSTGRES,
+    )
+    assert [(s.column, s.target_type) for s in plan.steps] == [
+        ("ip", "inet"), ("net", "cidr"), ("mac", "macaddr"), ("mac8", "macaddr8"),
+    ]
+    assert plan.skipped == ()
+
+
 # --------------------------------------------------------------------------- #
 # applier
 # --------------------------------------------------------------------------- #

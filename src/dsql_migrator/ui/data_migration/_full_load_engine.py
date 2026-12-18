@@ -7869,7 +7869,7 @@ def _target_columns_the_conversion_would_drop(
     the reload's own row counts look clean.
 
     Compares column NAMES only, deliberately. Schema Conversion remaps types on the
-    tool's own advice (``money`` -> ``numeric``, an array -> ``jsonb``, ``inet`` ->
+    tool's own advice (``money`` -> ``numeric``, an array -> ``jsonb``, ``xml`` ->
     ``text``, a clamped scale/length), so any type comparison here would false-alarm
     every migration that followed that advice; a name-only comparison cannot.
 

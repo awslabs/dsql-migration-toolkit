@@ -436,7 +436,7 @@ def test_cdc_drops_extension_type_reads_the_name_not_the_schema_or_kind() -> Non
 def test_the_unsupported_type_finding_says_cdc_cannot_carry_a_vector_either() -> None:
     """The finding advises a TARGET remodel (jsonb or text), and the connector decides by the
     SOURCE type, so that remodel does not reach CDC: say so where it is advised."""
-    unsupported = _concerns(_table(_col("emb", "vector(3)"), _col("ip", "inet")))[
+    unsupported = _concerns(_table(_col("emb", "vector(3)"), _col("doc", "xml")))[
         "PG_UNSUPPORTED_TYPE"
     ]
     assert unsupported.classification is Classification.UNSUPPORTED
@@ -444,7 +444,7 @@ def test_the_unsupported_type_finding_says_cdc_cannot_carry_a_vector_either() ->
         ' CDC cannot carry "emb" either, whatever its type on Aurora DSQL: the bundled CDC '
         "connector does not know its extension type and leaves it out of every change event."
     )
-    assert '"ip"' not in unsupported.risk.split("CDC cannot carry", 1)[1]
+    assert '"doc"' not in unsupported.risk.split("CDC cannot carry", 1)[1]
     # An array of one is re-typed (MANUAL) and gets the same sentence, in the plural here.
     retyped = _concerns(_table(_col("a", "vector(3)[]"), _col("b", "cube[]")))[
         "PG_UNSUPPORTED_TYPE"
@@ -455,7 +455,7 @@ def test_the_unsupported_type_finding_says_cdc_cannot_carry_a_vector_either() ->
         "CDC connector does not know their extension types and leaves them out of every "
         "change event."
     )
-    plain = _concerns(_table(_col("ip", "inet"), _col("tags", "text[]")))["PG_UNSUPPORTED_TYPE"]
+    plain = _concerns(_table(_col("doc", "xml"), _col("tags", "text[]")))["PG_UNSUPPORTED_TYPE"]
     assert "CDC cannot carry" not in plain.risk
 
 

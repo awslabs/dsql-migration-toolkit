@@ -664,8 +664,10 @@ def _pg_default_unsupported_type(raw: str) -> "Optional[str]":
 # "Supported data types" page (numeric / character / date-time / miscellaneous tables).
 # NOTE arrays are supported only at QUERY RUNTIME, not as column types (see below), so
 # they are NOT in this set. dsql_lint confirms `array_type` is an unfixable error, and
-# the docs list geometric/pgvector (and, by omission, network/xml/money/bit/enum/
-# composite/range) as unsupported column types.
+# the docs list geometric/pgvector (and, by omission, xml/money/bit/enum/composite/range)
+# as unsupported column types. The network types (inet, cidr, macaddr, macaddr8) ARE on
+# that page, native with "Index support: Yes" (its own example keys a table on an inet
+# column), so they pass through as themselves; until v0.1.592 they were re-typed to text.
 _DSQL_SUPPORTED_PG_BASE_TYPES = frozenset(
     {
         # Numeric
@@ -689,6 +691,8 @@ _DSQL_SUPPORTED_PG_BASE_TYPES = frozenset(
         # Miscellaneous
         "boolean", "bool",
         "bytea", "uuid", "json", "jsonb",
+        # Network
+        "inet", "cidr", "macaddr", "macaddr8",
     }
 )
 
@@ -865,10 +869,6 @@ _PG_SUBSTITUTE_TARGET = {
     # every amount from 10^12 up. money is an int64 of the locale's minor unit, so 19
     # integer digits (no decimals) to 4 decimals covers every lc_monetary.
     "money": "numeric(23,4)",
-    "inet": "text",
-    "cidr": "text",
-    "macaddr": "text",
-    "macaddr8": "text",
     "xml": "text",
     "bit": "text",
     "bit varying": "text",
@@ -1004,10 +1004,6 @@ def normalize_pg_base_type(pg_type: str) -> str:
 # general fallback here. The column type still changes, so the application must adapt --
 # hence a warning to remodel deliberately rather than a silent auto-substitution.
 _PG_UNSUPPORTED_REMODEL = {
-    "inet": "text (its canonical address string round-trips losslessly)",
-    "cidr": "text (its canonical address string round-trips losslessly)",
-    "macaddr": "text",
-    "macaddr8": "text",
     "xml": "text",
     "money": "numeric(23,4) (preserves the exact amount; avoid locale-formatted text)",
     # NOT bytea: the loader reads a bit string as its text, so binding it to bytea
@@ -1056,14 +1052,15 @@ def unsupported_dsql_reason(
     """Return why a PostgreSQL column type is unsupported on Aurora DSQL, else ``None``.
 
     Arrays (any ``...[]``) are unsupported as column types; otherwise a base type outside
-    DSQL's documented supported set (geometric, network, xml, money, bit, enum/composite/
-    range, pgvector, ...) is unsupported. Returns a human-readable reason that names the
-    FAITHFUL remodel target for the type (e.g. array -> jsonb, inet -> text, money ->
+    DSQL's documented supported set (geometric, xml, money, bit, enum/composite/range,
+    pgvector, ...) is unsupported. Returns a human-readable reason that names the
+    FAITHFUL remodel target for the type (e.g. array -> jsonb, xml -> text, money ->
     numeric) so the operator knows what to change it to -- or ``None`` when the type is
     DSQL-supported (int/bigint/numeric/text/varchar/uuid/json[b]/bytea/boolean/date-time/
-    interval). PG->DSQL is otherwise near-identity, so supported types pass through
-    verbatim. The column is NOT auto-substituted (the app must adapt to the new type);
-    the user remodels deliberately -- Property 6 (no silent loss / no silent degradation).
+    interval/inet/cidr/macaddr[8]). PG->DSQL is otherwise near-identity, so supported
+    types pass through verbatim. The column is NOT auto-substituted (the app must adapt to
+    the new type); the user remodels deliberately -- Property 6 (no silent loss / no
+    silent degradation).
     """
     if not pg_type:
         return None

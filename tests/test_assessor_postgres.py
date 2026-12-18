@@ -178,7 +178,8 @@ def test_pg_unsupported_type_rule_flags_dsql_unsupported_columns() -> None:
         columns=[
             ColumnDef(name="id", mysql_type="bigint"),     # supported
             ColumnDef(name="tags", mysql_type="text[]"),   # array -> unsupported
-            ColumnDef(name="ip", mysql_type="inet"),       # network -> unsupported
+            ColumnDef(name="spec", mysql_type="xml"),      # xml -> unsupported
+            ColumnDef(name="ip", mysql_type="inet"),       # supported (native since 0.1.592)
             ColumnDef(name="note", mysql_type="text"),     # supported
         ],
         primary_key=["id"],
@@ -187,12 +188,12 @@ def test_pg_unsupported_type_rule_flags_dsql_unsupported_columns() -> None:
     assert len(findings) == 1
     f = findings[0]
     assert f.rule_id == "PG_UNSUPPORTED_TYPE"
-    # Schema Conversion re-types both (text[] -> jsonb, inet -> text): the table applies,
+    # Schema Conversion re-types both (text[] -> jsonb, xml -> text): the table applies,
     # the application adapts -- MANUAL, as the conversion grades it, not UNSUPPORTED.
     assert f.classification is Classification.MANUAL
     assert f.effort is EffortLevel.MEDIUM
-    assert '"tags" (text[] -> jsonb)' in f.risk and '"ip" (inet -> text)' in f.risk
-    assert "note" not in f.risk  # a supported column is not
+    assert '"tags" (text[] -> jsonb)' in f.risk and '"spec" (xml -> text)' in f.risk
+    assert "note" not in f.risk and '"ip"' not in f.risk  # a supported column is not
     # A type with no stand-in (a composite) is still rejected as-is.
     composite = table.model_copy(update={"columns": [*table.columns, ColumnDef(
         name="addr", mysql_type="app.address", type_kind="composite")]})
@@ -1169,7 +1170,7 @@ def test_the_unsupported_type_risk_line_says_a_user_defined_type_cannot_be_creat
         name="ecommerce.events",
         columns=[
             ColumnDef(name="id", mysql_type="bigint", nullable=False),
-            ColumnDef(name="client_ip", mysql_type="inet"),
+            ColumnDef(name="search", mysql_type="tsvector"),
         ],
         primary_key=["id"],
     )

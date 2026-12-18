@@ -151,8 +151,8 @@ class UnsupportedPostgresTypeRule(Rule):
     """Flag columns whose PostgreSQL type Aurora DSQL does not support as a column type.
 
     Surfaces at Evaluation (Step 1) the SAME DSQL-unsupported PG column types the Schema
-    Conversion step warns about via ``unsupported_dsql_reason`` (arrays, geometric,
-    network, xml, money, bit, range, tsvector, enum/composite, pgvector). Without it a
+    Conversion step warns about via ``unsupported_dsql_reason`` (arrays, geometric, xml,
+    money, bit, range, tsvector, enum/composite, pgvector). Without it a
     table using such a type reads AUTO at Evaluation and the problem only appears at
     Schema Conversion. Reuses that single source of truth so the two steps never drift.
     PostgreSQL-source only. For a column of an extension type CDC does not carry (pgvector's
@@ -186,7 +186,7 @@ class UnsupportedPostgresTypeRule(Rule):
                     continue
                 # What Schema Conversion does with the column decides the grade, as it
                 # decides the conversion's: a type it re-types (an array as jsonb, an enum
-                # as text with a CHECK, inet as text, money as numeric) applies -- the
+                # as text with a CHECK, xml as text, money as numeric) applies -- the
                 # application adapts to the new type -- while one with no stand-in (a
                 # composite, a domain, a label-less enum) is rejected as-is.
                 target = (
@@ -227,7 +227,7 @@ class UnsupportedPostgresTypeRule(Rule):
                             "Aurora DSQL does not have, so Schema Conversion re-types each "
                             f"to one that holds the same data: {listed}. {applies}, so "
                             "application code that relies on the old type's operators or "
-                            "functions (array subscripts, range or network operators, enum "
+                            "functions (array subscripts, range or geometric operators, enum "
                             "ordering) must change."
                             + _cdc_drops_too(uncarried)
                         ),

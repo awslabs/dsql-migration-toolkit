@@ -297,9 +297,10 @@ def _checksum_kind(column: "ColumnDef", source_is_postgres: bool = False) -> str
     rendered via ``to_jsonb`` for a PostgreSQL source, where one expression serves both
     ends, and excluded for a MySQL source whose float text is not that text),
     ``"json"`` (always excluded -- no byte-identical cross-engine
-    text form), or ``"plain"`` (all safe types rendered by the engine's native text
-    cast). Reuses the SAME converter classification the Full
-    Load loader used to STORE the value (converter.map_mysql_type / the exporter's
+    text form), ``"inet"`` (a PostgreSQL inet, rendered through ``::inet::text`` so a text
+    target's two spellings of a host address agree), or ``"plain"`` (all safe types
+    rendered by the engine's native text cast). Reuses the SAME converter classification
+    the Full Load loader used to STORE the value (converter.map_mysql_type / the exporter's
     _target_kind), so the rendered text matches the stored value on the target.
     """
     mysql_type = column.mysql_type
@@ -395,6 +396,25 @@ def _checksum_kind(column: "ColumnDef", source_is_postgres: bool = False) -> str
         in ("vector", "halfvec")
     ):
         return "vector_json"
+    # A PostgreSQL inet column on a native inet or a text target. On a TEXT target (a table
+    # v0.1.591 or earlier created, or one retyped to text) the two write paths spell a host
+    # address differently: Full Load stores text(inet), which keeps the netmask
+    # ('1.2.3.4/32'), and CDC stores Debezium's value, inet's OUTPUT form, which drops a full
+    # one ('1.2.3.4'). One ``::text`` false-MISMATCHED every CDC-written host address.
+    # ``(col)::inet::text`` reads both spellings back as the same inet and prints text(inet)
+    # on both ends; on the source and on a native inet target it renders what ``::text``
+    # did. cidr needs nothing (its output always carries the mask), nor do macaddr and
+    # macaddr8. Any other applied type (a domain, a deliberate bytea) keeps its own arm.
+    _storage_base = (
+        _TYPE_MODIFIER_RE.sub("", getattr(column, "base_type", None) or mysql_type)
+        .strip().lower()
+    )
+    if (
+        source_is_postgres
+        and _storage_base == "inet"
+        and _applied_base in ("", "inet", "text", "varchar", "character varying")
+    ):
+        return "inet"
     if applied:
         kind = applied.split("(", 1)[0].strip().lower()
     elif source_is_postgres:
@@ -421,7 +441,8 @@ def _checksum_kind(column: "ColumnDef", source_is_postgres: bool = False) -> str
     # ``plain`` renders ``(col)::text``, byte-identical to what the loader stored
     # (``CAST(col AS text)``, see source_dialect/postgres.py). An earlier draft added such
     # an arm; it was removed after a mutation check proved it changed nothing for
-    # point/polygon/xml/tsvector/inet/cidr. The behaviour that actually matters is the
+    # point/polygon/xml/tsvector/cidr (inet has its own arm above, for CDC's spelling of a
+    # host address, not for the textual target as such). The behaviour that matters is the
     # PG-gated spatial arm above (which stops ``point`` being mistaken for MySQL's spatial
     # ``point``) and the substitution-derived fallback (which stops ``money`` rendering as
     # plain text when its target is numeric).
@@ -557,6 +578,10 @@ def _pg_checksum_expr(
         # ONE expression for both ends too: a pgvector value's text is a JSON array, and on
         # the jsonb target the casts are the identity. See _checksum_kind.
         return sql.SQL("(CAST(CAST({col} AS text) AS jsonb))::text").format(col=ident)
+    if kind == "inet":
+        # One expression for both ends: text(inet) of the value, whichever form a text
+        # target holds it in. See _checksum_kind.
+        return sql.SQL("({col})::inet::text").format(col=ident)
     if kind == "bit":
         return sql.SQL("{col}::text").format(col=ident)
     if kind == "boolean":

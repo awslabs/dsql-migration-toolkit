@@ -3074,7 +3074,7 @@ def test_the_value_size_ceiling_is_per_type_not_a_flat_1_mib() -> None:
         ("longblob", 1024 * 1024),
         # An unknown type falls back to the database-wide per-column maximum, never lower
         # (reporting a limit BELOW the truth would invent a problem).
-        ("inet", 1024 * 1024),
+        ("point", 1024 * 1024),
     ):
         assert dsql_value_limit_bytes(column_type) == expected, column_type
 

@@ -3660,7 +3660,7 @@ def _pg_unsupported_key_columns(table: TableDef) -> set[str]:
     """Names of PG-source columns whose type is not a valid DSQL COLUMN type at all.
 
     On a PostgreSQL source a column typed ``varbit``/``bit varying``, an array, or a
-    geometric/network/xml/... type is not a DSQL column (surfaced per-column, as
+    geometric/xml/... type is not a DSQL column (surfaced per-column, as
     UNSUPPORTED, by the ``is_postgres`` type-check loop in :meth:`convert_table`). It
     therefore cannot participate in a key/index
     either, so an index over it must be skipped (not emitted as a doomed ``CREATE INDEX
@@ -3680,7 +3680,8 @@ def _pg_unsupported_key_columns(table: TableDef) -> set[str]:
     # DSQL supported-data-types page, json/jsonb and bytea have "Index support: No", so an
     # array substituted to jsonb must keep its index skipped or the CREATE INDEX ASYNC is
     # a doomed statement; text/numeric substitutes ARE indexable and their index is now
-    # correctly emitted (an index over an inet column used to be dropped silently).
+    # correctly emitted (an index over a column re-typed to text used to be dropped
+    # silently).
     unindexable_substitutes = {"json", "jsonb", "bytea"}
     excluded: set[str] = set()
     for column in table.columns:
@@ -3812,7 +3813,7 @@ def _without_null_tests(masked: str, name: str) -> str:
     """``masked`` with every ``<name> IS [NOT] NULL`` (or ``IS [NOT] DISTINCT FROM NULL``)
     removed: a test whose answer no change of the column's type can alter. Only of the
     column itself, bare or in its own brackets -- ``upper(r) IS NULL`` tests a FUNCTION of
-    it, whose meaning the new type changes -- and never one with a cast (``NULL::macaddr``
+    it, whose meaning the new type changes -- and never one with a cast (``NULL::xml``
     names a type the target does not have)."""
     ident = rf'(?:"{re.escape(name)}"|(?<![\w$."]){re.escape(name)}(?![\w$"]))'
     return re.sub(
@@ -4294,7 +4295,13 @@ _KEY_TYPE_BYTES: dict = {
     # key" warning, even though both are small fixed-width DSQL-supported key types.
     _T.TIMETZ: 12,  # time (8) + zone offset (4)
     _T.INTERVAL: 16,  # months (4) + days (4) + micros (8)
+    # The network types, native on Aurora DSQL since v0.1.592 (PostgreSQL documents inet and
+    # cidr at 7 or 19 bytes, macaddr 6 and macaddr8 8). Without them an inet key, or an index
+    # over a MAC address, read "up to ~1025 bytes", the unbounded-varlen fallback.
+    _T.INET: 19,
 }
+# The same for the network types sqlglot parses as a user-defined name.
+_USERDEFINED_KEY_TYPE_BYTES = {"cidr": 19, "macaddr": 6, "macaddr8": 8}
 # Assumed bytes for a variable-length key column with NO declared length (``text``,
 # or a type we cannot size). Not a DSQL cap: the docs list no per-column key cap --
 # varchar is indexable up to 65,535 bytes and char up to 4,096 -- so a declared
@@ -4365,6 +4372,13 @@ def _estimate_type_key_bytes(data_type: object) -> int:
     kind = data_type.this
     if kind in _KEY_TYPE_BYTES:
         return _KEY_TYPE_BYTES[kind]
+    name = data_type.args.get("kind")
+    if (
+        kind == _T.USERDEFINED
+        and isinstance(name, exp.Identifier)
+        and name.name.lower() in _USERDEFINED_KEY_TYPE_BYTES
+    ):
+        return _USERDEFINED_KEY_TYPE_BYTES[name.name.lower()]
     if kind in (_T.DECIMAL,):
         params = [int(e.name) for e in data_type.expressions if e.name.isdigit()]
         precision = params[0] if params else 38
@@ -6888,7 +6902,7 @@ def _pg_unsupported_index_column_warning(
 
     The SKIP itself is deliberate and tested (:func:`_pg_unsupported_key_columns` --
     emitting a doomed ``CREATE INDEX ASYNC`` would just fail at apply). What was missing is
-    any record of it: the operator reads "remodel inet to text", does exactly that, and has
+    any record of it: the operator reads "remodel xml to text", does exactly that, and has
     no way to learn that two indexes went with it, so the post-migration workload silently
     falls back to scans. The adjacent bytea skip in the same function IS reported by name
     (:func:`_pg_bytea_key_warning`) -- this is the same disclosure for the PG type case.
@@ -7962,7 +7976,7 @@ class SchemaConverter:
             )
 
         # PostgreSQL source: warn on columns whose PG type Aurora DSQL does not support
-        # as a column type (arrays, and geometric/network/xml/money/bit/enum/composite/
+        # as a column type (arrays, and geometric/xml/money/bit/enum/composite/
         # range/pgvector -- anything outside DSQL's documented supported set). PG->DSQL is
         # otherwise near-identity, but these cannot be safely auto-substituted in v1 (that
         # needs the Full Load value path), so the DDL keeps the faithful source type and

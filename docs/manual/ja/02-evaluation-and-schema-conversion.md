@@ -182,7 +182,7 @@ Data Migration の **Exclude tables & columns...** を使います
 
 | | MySQL ソース | PostgreSQL ソース |
 |---|---|---|
-| 変わるもの | 各型は Aurora DSQL の型にマッピングされます: `TINYINT(1)` → `boolean`、`DATETIME` → `timestamp`、`BLOB` → `bytea`、`ENUM` → CHECK 付きの `text`。 | ほとんどの型はそのままです。Aurora DSQL にない型は、同じデータを保持する型に変更されます: 配列 → `jsonb`、`money` → `numeric(23,4)`、`inet` → `text`。 |
+| 変わるもの | 各型は Aurora DSQL の型にマッピングされます: `TINYINT(1)` → `boolean`、`DATETIME` → `timestamp`、`BLOB` → `bytea`、`ENUM` → CHECK 付きの `text`。 | ほとんどの型はそのままです。Aurora DSQL にない型は、同じデータを保持する型に変更されます: 配列 → `jsonb`、`money` → `numeric(23,4)`、`xml` → `text`。 |
 | Review needed | `TINYINT(1)`、`BIT`、`YEAR`、`TIME`、`ENUM`/`SET`、空間型、`MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`、大文字小文字を区別しない照合順序 | 精度のない `numeric`、変更されるすべての型、`bytea`/`json`/`jsonb`、長すぎる `varchar(n)`/`char(n)`、`C` 以外の照合順序 |
 | Unsupported | — | composite 型、domain、ユーザー定義の範囲型、拡張機能の型 (`citext`、`hstore`、PostGIS、pgvector)、システム型 (`oid`、`pg_lsn`、…) |
 | 完全なマッピング | [MySQL → Aurora DSQL](#mysql--aurora-dsql) | [PostgreSQL → Aurora DSQL](#postgresql--aurora-dsql) |
@@ -560,7 +560,7 @@ Schema Conversion で列を変更するまでテーブルは UNSUPPORTED と評�
 | A user-defined range (`CREATE TYPE … AS RANGE`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | Schema Conversion で列を `text` に変更してください。 |
 | `point` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | テキスト形式 (`(1,2)`) で保たれ、幾何演算子はもう使えません。 |
 | `line`, `lseg`, `box`, `path`, `polygon`, `circle` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL で届く | `point` と同じです。 |
-| `inet`, `cidr`, `macaddr`, `macaddr8` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 正規化されたアドレスのテキストが保たれ、ネットワーク演算子と関数はもう使えません。 |
+| `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | 同じ型のままで、演算子・関数・インデックスもそのまま使えます。CDC で移すには、0.1.592 以降のバージョンがデプロイした CDC インフラ (シンクプラグイン v58) が必要です。`inet` のキー列は `inet` のままにしてください。`text` に変えると、同じホストアドレスが Full Load からは `1.2.3.4/32`、CDC からは `1.2.3.4` として入るため、CDC の更新と削除がその行を見つけられません。 |
 | `bit(n)`, with n of 2 or more | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | ビット列 (`'10101010'`) として保たれ、ビット演算子はもう使えません。 |
 | `bit(1)` (`bit`), `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | 別の値で届く | 上と同じです。CDC は `bit(1)` の値を `true`/`false` として書き込み、n より短い `bit varying(n)` の値は先頭をゼロで埋めて書き込みます。 |
 | `bit varying` (`varbit`), with no length | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | デッドレターになる | 上と同じです。 |

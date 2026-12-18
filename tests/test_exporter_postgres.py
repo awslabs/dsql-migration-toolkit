@@ -139,9 +139,38 @@ def test_the_read_follows_the_applied_target_type_for_a_remodelled_column() -> N
 
     # Unchanged when the target matches the source, or when no target is known.
     assert read("text", "text") == '"v"'
-    assert read("inet", None) == '"v"'
+    assert read("xml", None) == '"v"'
     # ...and the source-driven json/interval rule still applies underneath.
     assert read("jsonb", "jsonb") == 'CAST("v" AS text) AS "v"'
+
+
+def test_the_network_types_are_read_as_text_whatever_the_target() -> None:
+    """inet, cidr, macaddr and macaddr8 are native on Aurora DSQL since v0.1.592, so their
+    applied type is now the source type -- which used to mean a BARE read: psycopg built an
+    ``ipaddress`` object per inet/cidr value for the target to print again. Read as text they
+    load into a native column (the server parses the unknown-typed literal) AND into a table
+    an earlier version created as ``text``, byte-identically to v0.1.591's
+    ``CAST(col AS text)``, with no live catalog read to tell the two apart."""
+    from dsql_migrator.core.models import ColumnDef
+    from dsql_migrator.core.source_dialect.postgres import PostgresSourceDialect
+
+    dialect = PostgresSourceDialect()
+    cast = 'CAST("v" AS text) AS "v"'
+    for source in ("inet", "cidr", "macaddr", "macaddr8"):
+        for target in (source, None, "text"):
+            got = dialect.select_column_sql(
+                ColumnDef(name="v", mysql_type=source, nullable=True), target_type=target
+            )
+            assert got == cast, (source, target, got)
+    # A domain over inet reads by its storage type, as a domain over jsonb does.
+    assert dialect.select_column_sql(
+        ColumnDef(name="v", mysql_type="app.ipaddr", base_type="inet", type_kind="domain"),
+        target_type="app.ipaddr",
+    ) == cast
+    # An inet ARRAY is still read as JSON for its jsonb target, not as the array's text.
+    assert dialect.select_column_sql(
+        ColumnDef(name="v", mysql_type="inet[]", nullable=True), target_type="jsonb"
+    ) == 'CAST(to_jsonb("v") AS text) AS "v"'
 
 
 def test_bit_is_no_longer_advised_to_bytea_because_the_loader_cannot_produce_it() -> None:
@@ -178,7 +207,7 @@ def test_the_exporter_hands_the_applied_target_types_to_the_read_expression() ->
             ColumnDef(name="id", mysql_type="integer", nullable=False),
             ColumnDef(name="amount", mysql_type="money", nullable=True),
             ColumnDef(name="tags", mysql_type="text[]", nullable=True),
-            ColumnDef(name="addr", mysql_type="inet", nullable=True),
+            ColumnDef(name="doc", mysql_type="xml", nullable=True),
         ],
         primary_key=["id"],
         indexes=[],
@@ -199,14 +228,14 @@ def test_the_exporter_hands_the_applied_target_types_to_the_read_expression() ->
         keyset_stream(
             _Connection(), table,
             dialect=dialect_for(SourceType.POSTGRES),
-            target_types={"amount": "numeric", "tags": "jsonb", "addr": "text"},
+            target_types={"amount": "numeric", "tags": "jsonb", "doc": "text"},
         )
     )
     assert statements, "keyset_stream issued no statement"
     select_sql = statements[0]
     assert 'CAST("amount" AS numeric)' in select_sql, select_sql
     assert 'CAST(to_jsonb("tags") AS text)' in select_sql, select_sql
-    assert 'CAST("addr" AS text)' in select_sql, select_sql
+    assert 'CAST("doc" AS text)' in select_sql, select_sql
 
 
 def test_the_live_streaming_path_threads_the_target_types_into_keyset_stream() -> None:

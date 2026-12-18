@@ -236,18 +236,20 @@ def test_an_enum_array_in_a_carried_predicate_becomes_a_text_array() -> None:
 
 
 def test_a_null_test_on_a_re_typed_column_is_carried() -> None:
-    """G47 left `UNIQUE (mac) WHERE mac IS NOT NULL` out entirely; NULLs never collide, so
-    the predicate holds whatever the column's type."""
+    """G47 left `UNIQUE (terms) WHERE terms IS NOT NULL` out entirely; NULLs never collide,
+    so the predicate holds whatever the column's type. (The example was a macaddr column
+    until v0.1.592 made the network types native; tsvector is still re-typed to text.)"""
     table = _table(
-        "app.devices", ColumnDef(name="mac", mysql_type="macaddr"),
-        indexes=[IndexDef(name="ux_mac", columns=["mac"], unique=True, where="(mac IS NOT NULL)")],
+        "app.docs", ColumnDef(name="terms", mysql_type="tsvector"),
+        indexes=[IndexDef(name="ux_terms", columns=["terms"], unique=True,
+                          where="(terms IS NOT NULL)")],
     )
     (ddl,) = _index_ddls(table)
-    assert ddl.startswith('CREATE UNIQUE INDEX ASYNC "ux_mac"')
-    assert ddl.endswith("WHERE (mac IS NOT NULL)")
+    assert ddl.startswith('CREATE UNIQUE INDEX ASYNC "ux_terms"')
+    assert ddl.endswith("WHERE (terms IS NOT NULL)")
     reads = table.model_copy(update={"indexes": [
-        IndexDef(name="ux_mac", columns=["mac"], unique=True,
-                 where="(mac <> '00:00:00:00:00:00'::macaddr)")
+        IndexDef(name="ux_terms", columns=["terms"], unique=True,
+                 where="(terms <> ''::tsvector)")
     ]})
     assert _index_ddls(reads) == []
 
@@ -317,9 +319,9 @@ def test_a_function_of_a_re_typed_column_tested_for_null_is_not_carried() -> Non
     (ddl,) = _index_ddls(plain)
     assert ddl.endswith("WHERE (valid IS NOT NULL)")
     cast = _table(
-        "app.devices", ColumnDef(name="mac", mysql_type="macaddr"),
-        indexes=[IndexDef(name="ux_mac", columns=["mac"], unique=True,
-                          where="(mac IS DISTINCT FROM NULL::macaddr)")],
+        "app.docs", ColumnDef(name="terms", mysql_type="tsvector"),
+        indexes=[IndexDef(name="ux_terms", columns=["terms"], unique=True,
+                          where="(terms IS DISTINCT FROM NULL::tsvector)")],
     )
     assert _index_ddls(cast) == []
 

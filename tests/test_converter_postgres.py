@@ -100,6 +100,9 @@ def test_double_quotes_are_escaped_and_reparse() -> None:
         # interval[fields][(p)] is DSQL-supported; format_type spells the fields inline.
         "interval", "interval(6)", "interval day to second", "interval year",
         "interval hour to minute", "interval second(3)", "interval day to second(6)",
+        # The network types are native on Aurora DSQL (its supported-data-types page,
+        # "Index support: Yes"); until v0.1.592 they were re-typed to text.
+        "inet", "cidr", "macaddr", "macaddr8",
     ],
 )
 def test_supported_pg_types_are_not_flagged(pg_type: str) -> None:
@@ -117,11 +120,11 @@ def test_array_types_are_flagged_as_unsupported(pg_type: str) -> None:
 
 @pytest.mark.parametrize(
     "pg_type",
-    ["money", "xml", "inet", "cidr", "macaddr", "point", "polygon",
+    ["money", "xml", "point", "polygon",
      "tsvector", "bit(8)", "bit varying(8)", "mood", "public.currency", "vector(3)"],
 )
 def test_nonallowlisted_pg_types_are_flagged(pg_type: str) -> None:
-    # Geometric/network/xml/money/bit/pgvector plus user-defined enum/composite type
+    # Geometric/xml/money/bit/pgvector plus user-defined enum/composite type
     # NAMES (which format_type returns verbatim, e.g. "mood") fall outside DSQL's
     # documented supported set -> flagged so the user remodels rather than hitting a
     # rejected CREATE at apply time.
@@ -147,9 +150,8 @@ def test_unsupported_reason_names_the_faithful_remodel_target() -> None:
     # Option (a): the warning names WHAT to remodel each unsupported type to (the faithful
     # DSQL target), not a blanket "unsupported" -- and NOT a blanket bytea. No auto-substitution.
     assert "jsonb" in unsupported_dsql_reason("text[]").lower()  # array -> jsonb/child table
-    assert "text" in unsupported_dsql_reason("inet").lower()
-    assert "text" in unsupported_dsql_reason("cidr").lower()
     assert "text" in unsupported_dsql_reason("xml").lower()
+    assert "text" in unsupported_dsql_reason("tsquery").lower()
     assert "numeric" in unsupported_dsql_reason("money").lower()  # currency -> numeric
     assert "text" in unsupported_dsql_reason("bit(8)").lower()
     assert "text" in unsupported_dsql_reason("tsvector").lower()
@@ -163,7 +165,7 @@ def test_unsupported_reason_names_the_faithful_remodel_target() -> None:
     enum_reason = unsupported_dsql_reason("mood").lower()
     assert "mood" in enum_reason and ("enum" in enum_reason or "remodel" in enum_reason)
     # bytea is NOT used as a general fallback (only mentioned as a secondary option for bit).
-    assert "bytea" not in unsupported_dsql_reason("inet").lower()
+    assert "bytea" not in unsupported_dsql_reason("xml").lower()
     assert "bytea" not in unsupported_dsql_reason("money").lower()
 
 
@@ -815,7 +817,7 @@ def test_pg_index_over_an_unindexable_column_is_not_emitted(typ: str) -> None:
     assert not any("bytes combined" in w.message for w in r.warnings)
 
 
-@pytest.mark.parametrize("typ", ["bit varying(64)", "int4range", "inet", "xml"])
+@pytest.mark.parametrize("typ", ["bit varying(64)", "int4range", "tsvector", "xml"])
 def test_pg_index_over_a_substituted_but_indexable_column_IS_emitted(typ: str) -> None:
     """These used to be dropped silently along with the column's "unsupported" verdict.
 
@@ -838,6 +840,54 @@ def test_pg_index_over_a_substituted_but_indexable_column_IS_emitted(typ: str) -
         w.column_name == "c" and w.classification is Classification.MANUAL
         for w in r.warnings
     ), r.warnings
+
+
+def test_the_network_types_keep_their_type_with_keys_indexes_defaults_and_predicates() -> None:
+    """Aurora DSQL has inet, cidr, macaddr and macaddr8 natively ("Index support: Yes"; its
+    docs key a table on an inet column). They were re-typed to text, graded MANUAL
+    ``PG_UNSUPPORTED_TYPE`` at Evaluation, their DEFAULTs dropped and their partial-index
+    predicates left out. Now each is emitted as itself with nothing to review: a key over
+    one, an index, a DEFAULT and a predicate all carry, and no key-size note counts it as
+    unbounded text. An array of one is still jsonb."""
+    from dsql_migrator.core.assessor import CompatibilityAssessor
+    from dsql_migrator.core.models import IndexDef, SourceInventory
+
+    table = TableDef(
+        name="app.hosts",
+        columns=[
+            _col("ip", "inet", False),
+            ColumnDef(name="net", mysql_type="cidr", default="'10.0.0.0/8'::cidr"),
+            _col("mac", "macaddr"),
+            _col("mac8", "macaddr8"),
+            _col("seen", "bigint"),
+        ],
+        primary_key=["ip"],
+        indexes=[
+            IndexDef(name="ix_net", columns=["net", "seen"]),
+            IndexDef(name="ux_mac", columns=["mac"], unique=True,
+                     where="(mac <> '00:00:00:00:00:00'::macaddr)"),
+            IndexDef(name="ix_mac8", columns=["mac8"]),
+        ],
+    )
+    conv = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table)
+    ddl = " ".join(conv.target_ddl.split())
+    for fragment in ('"ip" INET NOT NULL', "\"net\" cidr DEFAULT '10.0.0.0/8'::cidr",
+                     '"mac" macaddr', '"mac8" macaddr8', 'PRIMARY KEY ("ip")'):
+        assert fragment in ddl, (fragment, conv.target_ddl)
+    assert len(conv.index_ddls) == 3, conv.index_ddls
+    assert any(d.endswith("WHERE (mac <> '00:00:00:00:00:00'::macaddr)") for d in conv.index_ddls)
+    assert conv.warnings == [], [w.message for w in conv.warnings]
+    (item,) = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(
+        SourceInventory(tables=[table])
+    ).assessed_items
+    assert item.classification is Classification.AUTO, item.concerns
+    assert not any(c.rule_id == "PG_UNSUPPORTED_TYPE" for c in item.concerns or [])
+
+    array = TableDef(name="app.t", columns=[_col("id", "bigint", False), _col("ips", "inet[]")],
+                     primary_key=["id"])
+    assert '"ips" JSONB' in SchemaConverter(source_type=SourceType.POSTGRES).convert_table(
+        array
+    ).target_ddl
 
 
 def test_pg_geometric_key_column_is_not_mislabeled_as_bytea() -> None:
@@ -1190,7 +1240,7 @@ def test_pg_oversized_lob_is_advice_not_per_table_manual_work() -> None:
 def test_an_index_skipped_for_an_unsupported_pg_type_is_named_not_silent() -> None:
     """The skip is deliberate; its SILENCE was the defect.
 
-    The operator reads "remodel inet to text", does exactly that, and had no way to learn
+    The operator reads "remodel tsvector to text", does exactly that, and had no way to learn
     that the index on it went too — so the post-migration workload falls back to scans with
     nothing in the conversion output about it. The adjacent bytea skip in the same function
     IS reported by name.
@@ -1207,30 +1257,30 @@ def test_an_index_skipped_for_an_unsupported_pg_type_is_named_not_silent() -> No
         name="ecommerce.events",
         columns=[
             ColumnDef(name="id", mysql_type="bigint"),
-            ColumnDef(name="client_ip", mysql_type="inet"),
+            ColumnDef(name="search", mysql_type="tsvector"),
             ColumnDef(name="tags", mysql_type="text[]"),
             ColumnDef(name="note", mysql_type="text"),
         ],
         primary_key=["id"],
         indexes=[
-            IndexDef(name="idx_ip", columns=["client_ip"]),
+            IndexDef(name="idx_search", columns=["search"]),
             IndexDef(name="idx_tags", columns=["tags"]),
             IndexDef(name="idx_note", columns=["note"]),
         ],
     )
     conv = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table)
-    # inet is substituted to TEXT, which is indexable, so its index now ships too -- it used
+    # tsvector is substituted to TEXT, which is indexable, so its index now ships too -- it used
     # to be dropped silently. Only the array (-> jsonb, "Index support: No") is skipped.
     assert len(conv.index_ddls) == 2, conv.index_ddls
     assert any("idx_note" in d for d in conv.index_ddls)
-    assert any("idx_ip" in d for d in conv.index_ddls)
+    assert any("idx_search" in d for d in conv.index_ddls)
     assert not any("idx_tags" in d for d in conv.index_ddls)
 
     skipped = [w for w in conv.warnings if "were NOT emitted because" in w.message]
     assert len(skipped) == 1, [w.message for w in conv.warnings]
     message = skipped[0].message
     assert "idx_tags (on tags text[])" in message, message
-    assert "idx_ip" not in message, message  # it ships now, so it must not be listed
+    assert "idx_search" not in message, message  # it ships now, so it must not be listed
     # Remodelling the column is NOT sufficient -- say so, or the index stays missing.
     assert "not enough on its own" in message, message
     assert "1 secondary index(es)" in message, message
@@ -1754,9 +1804,8 @@ def test_a_dsql_unsupported_pg_type_is_substituted_so_the_ddl_applies() -> None:
         ("int4range", "text"),
         # Declared: a bare numeric is numeric(18,6) on Aurora DSQL, which refuses 10^12.
         ("money", "numeric(23,4)"),
-        ("inet", "text"),
-        ("cidr", "text"),
         ("xml", "text"),
+        ("tsquery", "text"),
         ("bit(8)", "text"),
         ("bit varying", "text"),
         ("tsvector", "text"),
@@ -1770,7 +1819,8 @@ def test_a_dsql_unsupported_pg_type_is_substituted_so_the_ddl_applies() -> None:
 
     # Types DSQL supports are untouched, and so is a user-defined kind (an enum has its own
     # text+CHECK path; a composite/domain must not be guessed at).
-    for unchanged in ("text", "numeric(12,2)", "jsonb", "bytea", "timestamp with time zone"):
+    for unchanged in ("text", "numeric(12,2)", "jsonb", "bytea", "timestamp with time zone",
+                      "inet", "cidr", "macaddr", "macaddr8"):
         assert substitute_pg_unsupported_type(unchanged) == (None, None), unchanged
     # A user-defined kind is excluded even when its NAME collides with a substitutable base
     # type (a domain may legally be called `money`): an enum has its own text+CHECK path,
@@ -1778,7 +1828,7 @@ def test_a_dsql_unsupported_pg_type_is_substituted_so_the_ddl_applies() -> None:
     for kind in ("enum", "composite", "domain"):
         assert substitute_pg_unsupported_type("ecommerce.x", type_kind=kind) == (None, None)
         assert substitute_pg_unsupported_type("money", type_kind=kind) == (None, None), kind
-        assert substitute_pg_unsupported_type("inet", type_kind=kind) == (None, None), kind
+        assert substitute_pg_unsupported_type("xml", type_kind=kind) == (None, None), kind
 
     # End to end: the emitted DDL carries the substitutes, reported as MANUAL type changes
     # rather than UNSUPPORTED dead ends.
@@ -1788,14 +1838,14 @@ def test_a_dsql_unsupported_pg_type_is_substituted_so_the_ddl_applies() -> None:
             ColumnDef(name="id", mysql_type="bigint", nullable=False),
             ColumnDef(name="tags", mysql_type="text[]"),
             ColumnDef(name="price_band", mysql_type="numrange"),
-            ColumnDef(name="ip", mysql_type="inet"),
+            ColumnDef(name="spec", mysql_type="xml"),
         ],
         primary_key=["id"],
     )
     conv = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table)
     assert '"tags" JSONB' in conv.target_ddl, conv.target_ddl
     assert '"price_band" TEXT' in conv.target_ddl, conv.target_ddl
-    assert '"ip" TEXT' in conv.target_ddl, conv.target_ddl
+    assert '"spec" TEXT' in conv.target_ddl, conv.target_ddl
     assert not any(
         w.classification is Classification.UNSUPPORTED for w in conv.warnings
     ), conv.warnings
@@ -1816,7 +1866,7 @@ def test_the_read_expression_matches_the_type_the_converter_now_emits() -> None:
 
     columns = [ColumnDef(name="id", mysql_type="bigint", nullable=False)] + [
         ColumnDef(name=f"c{i}", mysql_type=t)
-        for i, t in enumerate(("text[]", "numrange", "money", "inet"))
+        for i, t in enumerate(("text[]", "numrange", "money", "xml"))
     ]
     table = TableDef(name="s.t", columns=columns, primary_key=["id"])
     conv = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table)

@@ -105,6 +105,7 @@ and primary key. A structured :class:`BatchedImportResult` is returned.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
 import os
 import random
@@ -1095,6 +1096,16 @@ _MAX_QUARANTINE_RECORDS = MAX_QUARANTINE_RECORDS
 # reports needs no new plumbing.
 _BPCHAR_OID = 1042
 
+# inet / cidr keys, by the same type report. Full Load reads the network types as TEXT
+# (source_dialect/postgres._reads_as_text), so a source key arrives as '1.2.3.4/32' while
+# the SELECT reads a native inet column back as psycopg's ``IPv4Address('1.2.3.4')`` (an
+# ``IPv4Interface`` when the prefix is not /32, an ``IPv4Network`` for cidr): never equal,
+# so every present row looked missing, and the recovery re-inserted it into a 23505 until
+# its retries ran out. Both sides are PARSED (never formatted, so Python's own spelling of
+# an IPv6 address cannot matter). macaddr / macaddr8 come back as str and need nothing.
+_INET_OID = 869
+_CIDR_OID = 650
+
 
 def _key_parameter(value: object) -> object:
     """A key value as the SELECT-filter binds it: a whole ``Decimal`` as an ``int``.
@@ -1112,17 +1123,28 @@ def _key_parameter(value: object) -> object:
 
 
 def _normalize_key(values: tuple, description: object) -> tuple:
-    """Make a key tuple comparable across the wire's padding rules (see :data:`_BPCHAR_OID`)."""
+    """Make a key tuple comparable across the wire's padding rules (see :data:`_BPCHAR_OID`)
+    and the network types' text and native forms (see :data:`_INET_OID`)."""
     columns = tuple(description or ())
     if not columns or len(columns) != len(values):
         return values
     return tuple(
-        value.rstrip(" ")
-        if isinstance(value, str)
-        and getattr(column, "type_code", None) == _BPCHAR_OID
-        else value
+        _normalize_key_value(value, getattr(column, "type_code", None))
         for value, column in zip(values, columns)
     )
+
+
+def _normalize_key_value(value: object, type_code: object) -> object:
+    """One key value as :func:`_normalize_key` compares it, by the SELECT's type report."""
+    if type_code == _BPCHAR_OID:
+        return value.rstrip(" ") if isinstance(value, str) else value
+    if type_code in (_INET_OID, _CIDR_OID) and value is not None:
+        parse = ipaddress.ip_interface if type_code == _INET_OID else ipaddress.ip_network
+        try:
+            return parse(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return value
+    return value
 
 
 def _quarantined_row_identity(work: "_BatchWork", row: Mapping[str, object]) -> tuple:

@@ -2863,6 +2863,50 @@ def test_pg_point_money_and_xml_are_checksummable_for_a_postgres_source() -> Non
     )
 
 
+def test_a_pg_inet_column_is_compared_as_inet_whatever_wrote_a_text_target() -> None:
+    """On a text target (a table v0.1.591 or earlier created, or one retyped to text) Full
+    Load stores text(inet), which keeps the netmask ('1.2.3.4/32'), while CDC stores
+    Debezium's value, inet's output form, which drops a full one ('1.2.3.4'). A plain
+    ``::text`` on both ends then reported every CDC-written host address as a mismatch.
+    ``(col)::inet::text`` prints text(inet) whichever spelling the target holds, and is the
+    same text as ``::text`` on the source and on a native inet target."""
+    from dsql_migrator.core.models import ColumnDef, TableDef
+    from dsql_migrator.core.validation_sql import (
+        _checksum_kind,
+        _checksum_omits_column,
+        _pg_checksum_expr,
+        build_pg_checksum_sql,
+    )
+
+    for applied in ("inet", "text", "character varying(64)", None):
+        col = ColumnDef(name="ip", mysql_type="inet", target_type=applied)
+        assert _checksum_kind(col, True) == "inet", applied
+        assert (
+            _pg_checksum_expr(col, source_is_postgres=True).as_string(None)
+            == '("ip")::inet::text'
+        ), applied
+        assert not _checksum_omits_column(col, True)
+    # A domain over inet reads by its storage type; its own applied type keeps its arm.
+    domain = ColumnDef(name="ip", mysql_type="app.ipaddr", base_type="inet", target_type="text")
+    assert _checksum_kind(domain, True) == "inet"
+    # cidr's output always carries the mask, and the MAC types have one spelling: plain.
+    for spelling in ("cidr", "macaddr", "macaddr8"):
+        col = ColumnDef(name="c", mysql_type=spelling, target_type=spelling)
+        assert _pg_checksum_expr(col, source_is_postgres=True).as_string(None) == '"c"::text'
+    # Not for a deliberate non-text remap, nor for a MySQL source's DSQL side.
+    remapped = ColumnDef(name="ip", mysql_type="inet", target_type="bytea")
+    assert _checksum_kind(remapped, True) == "binary"
+    assert _checksum_kind(ColumnDef(name="ip", mysql_type="inet"), False) != "inet"
+    table = TableDef(
+        name="app.hosts",
+        columns=[ColumnDef(name="id", mysql_type="bigint"),
+                 ColumnDef(name="ip", mysql_type="inet", target_type="text")],
+        primary_key=["id"],
+    )
+    rendered = build_pg_checksum_sql(table, source_is_postgres=True).as_string(None)
+    assert '("ip")::inet::text' in rendered
+
+
 def test_pg_checksum_bigint_unsigned_scale_matches_mysql_source() -> None:
     # B1 regression: for a MySQL source the DSQL TARGET side is rendered by
     # _pg_checksum_expr with source_is_postgres=False. A MySQL `bigint unsigned` -- the

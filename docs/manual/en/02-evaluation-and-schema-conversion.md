@@ -182,7 +182,7 @@ in short (the full mappings are in [§2.3](#23-type-mapping-reference)):
 
 | | MySQL source | PostgreSQL source |
 |---|---|---|
-| What changes | Each type is mapped to an Aurora DSQL type: `TINYINT(1)` → `boolean`, `DATETIME` → `timestamp`, `BLOB` → `bytea`, `ENUM` → `text` with a CHECK. | Most types stay as they are. A type Aurora DSQL lacks is changed to one that holds the same data: an array → `jsonb`, `money` → `numeric(23,4)`, `inet` → `text`. |
+| What changes | Each type is mapped to an Aurora DSQL type: `TINYINT(1)` → `boolean`, `DATETIME` → `timestamp`, `BLOB` → `bytea`, `ENUM` → `text` with a CHECK. | Most types stay as they are. A type Aurora DSQL lacks is changed to one that holds the same data: an array → `jsonb`, `money` → `numeric(23,4)`, `xml` → `text`. |
 | Review needed | `TINYINT(1)`, `BIT`, `YEAR`, `TIME`, `ENUM`/`SET`, spatial types, `MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`, case-insensitive collations | `numeric` with no precision, every changed type, `bytea`/`json`/`jsonb`, an over-long `varchar(n)`/`char(n)`, collations other than `C` |
 | Unsupported | — | Composite types, domains, user-defined ranges, extension types (`citext`, `hstore`, PostGIS, pgvector), system types (`oid`, `pg_lsn`, …) |
 | Full mapping | [MySQL → Aurora DSQL](#mysql--aurora-dsql) | [PostgreSQL → Aurora DSQL](#postgresql--aurora-dsql) |
@@ -578,7 +578,7 @@ such a non-key column: `NON_KEY_SEQUENCE`).
 | A user-defined range (`CREATE TYPE … AS RANGE`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives NULL | Change the column to `text` in Schema Conversion. |
 | `point` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | Kept in its text form (`(1,2)`); geometric operators no longer apply. |
 | `line`, `lseg`, `box`, `path`, `polygon`, `circle` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | Arrives NULL | As for `point`. |
-| `inet`, `cidr`, `macaddr`, `macaddr8` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | The canonical address text is kept; network operators and functions no longer apply. |
+| `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | The same type, with its operators, functions and indexes. Streaming them with CDC needs CDC infrastructure deployed by version 0.1.592 or later (sink plugin v58). Keep an `inet` key column as `inet`: changed to `text`, it gets a host address as `1.2.3.4/32` from Full Load and as `1.2.3.4` from CDC, so CDC's updates and deletes of that row miss it. |
 | `bit(n)`, with n of 2 or more | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | Kept as the bit string (`'10101010'`); bit operators no longer apply. |
 | `bit(1)` (`bit`), `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | Arrives altered | As above. CDC writes a `bit(1)` value as `true`/`false`, and a `bit varying(n)` value shorter than n padded with leading zeros. |
 | `bit varying` (`varbit`), with no length | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | Dead-lettered | As above. |

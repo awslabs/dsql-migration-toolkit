@@ -1646,7 +1646,7 @@ def build_schema_conversion_screen(
     # the whole memoized preview/apply/result path, which is why falling back to MySQL was
     # the worst place to get it wrong: a PostgreSQL inventory converted with the MySQL
     # dialect renders backticked AUTO_INCREMENT source DDL, tells the primary-key picker to
-    # say AUTO_INCREMENT, DROPS every PG-only warning (array/inet unsupported, the 1 MiB
+    # say AUTO_INCREMENT, DROPS every PG-only warning (array/xml unsupported, the 1 MiB
     # per-value cap, numeric precision), and emits genuinely WRONG target DDL that Apply
     # then writes to DSQL -- a PG expression default is re-quoted as a string literal, so
     # `DEFAULT 'pending'::text` becomes the literal 15-character text and `DEFAULT now()`

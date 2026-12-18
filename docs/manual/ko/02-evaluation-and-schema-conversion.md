@@ -167,7 +167,7 @@ Migration의 **Exclude tables & columns...** 기능을
 
 | | MySQL 소스 | PostgreSQL 소스 |
 |---|---|---|
-| 바뀌는 것 | 각 타입이 Aurora DSQL 타입으로 매핑됩니다: `TINYINT(1)` → `boolean`, `DATETIME` → `timestamp`, `BLOB` → `bytea`, `ENUM` → CHECK가 붙은 `text`. | 대부분의 타입은 그대로입니다. Aurora DSQL에 없는 타입은 같은 데이터를 담는 타입으로 바뀝니다: 배열 → `jsonb`, `money` → `numeric(23,4)`, `inet` → `text`. |
+| 바뀌는 것 | 각 타입이 Aurora DSQL 타입으로 매핑됩니다: `TINYINT(1)` → `boolean`, `DATETIME` → `timestamp`, `BLOB` → `bytea`, `ENUM` → CHECK가 붙은 `text`. | 대부분의 타입은 그대로입니다. Aurora DSQL에 없는 타입은 같은 데이터를 담는 타입으로 바뀝니다: 배열 → `jsonb`, `money` → `numeric(23,4)`, `xml` → `text`. |
 | Review needed | `TINYINT(1)`, `BIT`, `YEAR`, `TIME`, `ENUM`/`SET`, 공간 타입, `MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`, 대소문자 무시 collation | 정밀도 없는 `numeric`, 바뀌는 모든 타입, `bytea`/`json`/`jsonb`, 너무 긴 `varchar(n)`/`char(n)`, `C` 이외의 collation |
 | Unsupported | — | composite 타입, domain, 사용자 정의 range, 확장 타입(`citext`, `hstore`, PostGIS, pgvector), 시스템 타입(`oid`, `pg_lsn`, …) |
 | 전체 매핑 | [MySQL → Aurora DSQL](#mysql--aurora-dsql) | [PostgreSQL → Aurora DSQL](#postgresql--aurora-dsql) |
@@ -533,7 +533,7 @@ Load는 변환된 컬럼의 모든 값을 옮깁니다.
 | A user-defined range (`CREATE TYPE … AS RANGE`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | Schema Conversion에서 컬럼을 `text`로 바꾸세요. |
 | `point` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 텍스트 형태(`(1,2)`)로 유지되며, 기하 연산자는 더 이상 적용되지 않습니다. |
 | `line`, `lseg`, `box`, `path`, `polygon`, `circle` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL로 도착 | `point`와 같습니다. |
-| `inet`, `cidr`, `macaddr`, `macaddr8` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 정규화된 주소 텍스트가 유지되며, 네트워크 연산자와 함수는 더 이상 적용되지 않습니다. |
+| `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | 같은 타입 그대로이며 연산자, 함수, 인덱스도 그대로 쓸 수 있습니다. CDC로 옮기려면 0.1.592 이상 버전이 배포한 CDC 인프라(싱크 플러그인 v58)가 필요합니다. `inet` 키 컬럼은 `inet`으로 두세요. `text`로 바꾸면 같은 호스트 주소가 Full Load에서는 `1.2.3.4/32`로, CDC에서는 `1.2.3.4`로 들어와 CDC의 업데이트와 삭제가 그 행을 찾지 못합니다. |
 | `bit(n)`, with n of 2 or more | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 비트 문자열(`'10101010'`)로 유지되며, 비트 연산자는 더 이상 적용되지 않습니다. |
 | `bit(1)` (`bit`), `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | 바뀐 값으로 도착 | 위와 같습니다. CDC는 `bit(1)` 값을 `true`/`false`로 쓰고, n보다 짧은 `bit varying(n)` 값은 앞에 0을 채워 씁니다. |
 | `bit varying` (`varbit`), with no length | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | dead-letter 처리 | 위와 같습니다. |

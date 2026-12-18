@@ -313,10 +313,10 @@ def test_the_postgres_converter_converts_by_position_as_it_converts_a_mapping() 
 
 
 def test_a_postgres_read_converts_by_position_as_by_name() -> None:
-    import ipaddress
     import uuid
 
-    pg_values = [uuid.UUID(int=7), [1, None, 3], Decimal("1e-30"), ipaddress.ip_address("10.0.0.1"),
+    # An inet value arrives as its text: Full Load reads the network types as text.
+    pg_values = [uuid.UUID(int=7), [1, None, 3], Decimal("1e-30"), "10.0.0.1/32",
                  b"\x00\xff", memoryview(b"ab"), True, datetime(2024, 1, 1, tzinfo=_PLUS9), timedelta(days=-1),
                  date(2024, 2, 29), time(23, 59, 59, 999999), "P1Y2M", '{"a": [1]}', float("-inf"), None]
     columns = [ColumnDef(name=f"c{i}", mysql_type=t) for i, t in enumerate(

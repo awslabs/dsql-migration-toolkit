@@ -546,7 +546,7 @@ def test_the_stale_target_notice_sits_at_the_score_and_only_when_one_is_shown() 
 
 def test_a_refresh_grades_the_reread_inventory_with_its_own_engine() -> None:
     """Switching the Connect engine and refreshing used to grade PostgreSQL tables with the
-    MySQL rules (inet/array tables read AUTO) and keep the report titled MySQL."""
+    MySQL rules (xml/array tables read AUTO) and keep the report titled MySQL."""
     result = _result(SourceInventory(tables=[_table("app.t")]))
     pg_inventory = SourceInventory(
         tables=[
@@ -554,7 +554,7 @@ def test_a_refresh_grades_the_reread_inventory_with_its_own_engine() -> None:
                 name="public.hosts",
                 columns=[
                     ColumnDef(name="id", mysql_type="bigint"),
-                    ColumnDef(name="addr", mysql_type="inet"),
+                    ColumnDef(name="spec", mysql_type="xml"),
                 ],
                 primary_key=["id"],
             )

@@ -864,9 +864,10 @@ def keyset_pages(
     table_sql = dialect.text_table(table.name)
     # Table-QUALIFY each PK reference in ORDER BY so it resolves to the NATIVE input
     # column, never a same-name SELECT output alias. PostgreSQL resolves a bare
-    # ``ORDER BY "col"`` to the matching OUTPUT column, so a text-cast PK (json/jsonb/
-    # interval are read as ``CAST("col" AS text) AS "col"``) would sort by TEXT order
-    # while the keyset WHERE boundary (``"col" > :last``) compares the NATIVE type -- the
+    # ``ORDER BY "col"`` to the matching OUTPUT column, so a text-cast PK (interval, the
+    # date/time and the network types are read as ``CAST("col" AS text) AS "col"``, see
+    # source_dialect/postgres._reads_as_text) would sort by TEXT order while the keyset
+    # WHERE boundary (``"col" > :last``) compares the NATIVE type -- the
     # two orderings disagree and gapless pagination then SILENTLY skips or duplicates rows
     # across pages/resume (e.g. an interval PK where text order != interval order).
     # Qualifying with the FROM item (``<table>."col"``, matching ``table_sql`` above)
