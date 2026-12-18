@@ -78,7 +78,8 @@ def test_the_sink_readmes_logging_note_does_not_claim_a_complete_list() -> None:
     for literal in (
         '"Table {}: Aurora DSQL rejected a row for a schema reason (SQLSTATE {}); applying "',
         '"Table {}: no further rejections for 60 s; batching resumed."',
-        '"Value-fit check is off for table {}: its Aurora DSQL column types could not be "',
+        # DELIBERATE v0.1.592 follow-up update: the column-types WARN says both uses of the read.
+        '"Column types of table {} could not be read from Aurora DSQL (sqlstate={}): its inserts and "',
         '"Source-key deletes are off for table {}: its Aurora DSQL unique indexes could not be '
         'read "',
         '"Could not roll back the failed attempt before its retry (sqlstate={}); the retry "',

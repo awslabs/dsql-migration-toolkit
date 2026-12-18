@@ -984,9 +984,11 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #     (DsqlSinkTask.Applicable.untyped), so a one-row replay, a held change's try and a move's
 #     delete bind the same way. A text column (the type earlier versions gave these columns), a
 #     MySQL table, and a table whose column types cannot be read bind exactly as before (the
-#     last keeps Aurora DSQL's 42804 dead letter naming the column). A table seen only through
-#     deletes now costs the same bounded information_schema read per table per 10 minutes as
-#     any other. A type mismatch (42804 / 42883) now drops the table's cached types, as a
+#     last keeps Aurora DSQL's 42804 dead letter naming the column, and its one WARN per table,
+#     DsqlSinkTask.TARGET_TYPES_WARN, says both uses of the read are off and when it is read
+#     again: on the next put after 60 s, or after a rejection that drops the entry). A table
+#     seen only through deletes now costs the same bounded information_schema read per table
+#     per 10 minutes as any other. A type mismatch (42804 / 42883) now drops the table's cached types, as a
 #     missing column, table or schema (42703 / 42P01 / 3F000) already did: the cached types
 #     decide the bind, so a column that became inet after a read (a Fix target schema ADD
 #     COLUMN applied while a put was in flight, or a table recreated between two puts) is read

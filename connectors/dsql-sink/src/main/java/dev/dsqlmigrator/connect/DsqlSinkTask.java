@@ -233,6 +233,24 @@ public class DsqlSinkTask extends SinkTask {
           + "every 60 s";
 
   /**
+   * The WARN when a table's Aurora DSQL column types cannot be read (permanent error). The read
+   * has two uses since plugin v58, and both are off for the table: the value-fit check of its
+   * inserts and updates, and the untyped bind of a network-address string, which therefore binds
+   * as varchar and is rejected (42804; 42883 on a delete's key compare). The read runs again on
+   * the table's next put once {@link ValueFit#UNKNOWN_RETRY_NANOS} have passed, or as soon as
+   * Aurora DSQL rejects one of its writes with a SQLSTATE that drops the entry
+   * ({@link ValueFit#invalidatesTargetTypes}). Table name and SQLSTATE only, never a value
+   * (Property 7). Package-private for tests.
+   */
+  static final String TARGET_TYPES_WARN =
+      "Column types of table {} could not be read from Aurora DSQL (sqlstate={}): its inserts and "
+          + "updates are written without the value-fit check (Aurora DSQL still rejects a number "
+          + "other than 0 or 1 for a boolean column), and an inet, cidr, macaddr or macaddr8 value "
+          + "binds as varchar, which Aurora DSQL rejects (42804, or 42883 on a key compare); the "
+          + "read is retried on the table's next put after 60 s, or after Aurora DSQL rejects one "
+          + "of its writes with 42703, 42P01, 3F000, 42804 or 42883";
+
+  /**
    * How long a table stays on the one-row-per-transaction path after its LAST structural
    * rejection when no row of it is applied in between (the ValueFit 60 s scale). Each further
    * structural rejection refreshes it, so sustained drift never pays a periodic failed batch;
@@ -1752,9 +1770,11 @@ public class DsqlSinkTask extends SinkTask {
    * throws a {@link RetriableException} so Connect redelivers the batch (a transient failure
    * never fails open); any other failure FAILS OPEN -- the table's values are written unchecked
    * and bound as before plugin v58 (a string for a network-address column as varchar, which
-   * Aurora DSQL rejects with a 42804 naming the column), with one WARN per table per task, and
-   * the read is retried after {@link ValueFit#UNKNOWN_RETRY_NANOS}. It never fails the task and
-   * never dead-letters a row for this.
+   * Aurora DSQL rejects with a 42804 naming the column), with one WARN per table per task
+   * ({@link #TARGET_TYPES_WARN}), and the read is retried after
+   * {@link ValueFit#UNKNOWN_RETRY_NANOS}, or sooner when a rejection drops the entry
+   * ({@link ValueFit#invalidatesTargetTypes}). It never fails the task and never dead-letters a
+   * row for this.
    */
   Map<String, ValueFit.TargetType> readTargetTypes(String table) {
     String[] key = ValueFit.catalogKey(table);
@@ -1770,16 +1790,12 @@ public class DsqlSinkTask extends SinkTask {
       }
       if (catalogWarned.add(table)) {
         // Table name and SQLSTATE only: the driver message is not logged (Property 7).
-        log.warn(
-            "Value-fit check is off for table {}: its Aurora DSQL column types could not be "
-                + "read (sqlstate={}); its values are written unchecked and the read is retried "
-                + "every 60 s (a number other than 0 or 1 for a boolean column is still "
-                + "rejected by Aurora DSQL)",
-            table,
-            e.getSQLState());
+        log.warn(TARGET_TYPES_WARN, table, e.getSQLState());
       } else {
         log.debug(
-            "Value-fit check still off for table {} (sqlstate={})", table, e.getSQLState());
+            "Column types of table {} still could not be read (sqlstate={})",
+            table,
+            e.getSQLState());
       }
       return null;
     }

@@ -706,6 +706,30 @@ class DsqlSinkTaskTest {
   }
 
   @Test
+  void theUnreadableColumnTypesWarningSaysBothUsesAndTheRetryTiming() {
+    // FAILS WITHOUT THE FIX: the WARN said only that the value-fit check was off and that the
+    // read was retried every 60 s. Since v58 the same read decides how a network-address string
+    // binds (so such a value now binds as varchar and is rejected), and a 42804 / 42883
+    // rejection drops the entry, so the read runs again on the next put. Table name and
+    // SQLSTATE only, never a value (Property 7).
+    String line = DsqlSinkTask.TARGET_TYPES_WARN;
+    assertEquals(
+        "Column types of table {} could not be read from Aurora DSQL (sqlstate={}): its inserts "
+            + "and updates are written without the value-fit check (Aurora DSQL still rejects a "
+            + "number other than 0 or 1 for a boolean column), and an inet, cidr, macaddr or "
+            + "macaddr8 value binds as varchar, which Aurora DSQL rejects (42804, or 42883 on a "
+            + "key compare); the read is retried on the table's next put after 60 s, or after "
+            + "Aurora DSQL rejects one of its writes with 42703, 42P01, 3F000, 42804 or 42883",
+        line);
+    assertEquals(2, line.split("\\{\\}", -1).length - 1);
+    // The SQLSTATEs it names are exactly those that drop the entry.
+    for (String state : List.of("42703", "42P01", "3F000", "42804", "42883")) {
+      assertTrue(ValueFit.invalidatesTargetTypes(state), state);
+    }
+    assertEquals(TimeUnit.SECONDS.toNanos(60), ValueFit.UNKNOWN_RETRY_NANOS);
+  }
+
+  @Test
   void aServerUnavailableCatalogReadIsRetriedThenRedeliveredNeverFailedOpen() {
     // G22: an XX000 on the column-type read is retried like a 40001, and one that never
     // clears is redelivered. FAILS WITHOUT G22: it FAILED OPEN -- the table's values were

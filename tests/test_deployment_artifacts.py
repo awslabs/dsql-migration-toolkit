@@ -2946,6 +2946,13 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
         "type mismatch re-reads the column types": (
             "dev/dsqlmigrator/connect/ValueFit.class", b"42883"
         ),
+        # ...and the WARN when a table's column types cannot be read says both uses of the read
+        # are off -- the value-fit check, and the untyped bind, so a network-address value binds
+        # as varchar and is rejected -- and when it is read again (DsqlSinkTask.TARGET_TYPES_WARN).
+        "unreadable column types WARN names the varchar bind": (
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class",
+            b"macaddr8 value binds as varchar, which Aurora DSQL rejects",
+        ),
         # v57: a table name may hold a '.' (the sink reads a qualified name at its FIRST '.', so
         # `shop`.`orders.v2` is "shop"."orders.v2"), and a change whose database or schema name
         # holds one (Evaluation: DOTTED_SCHEMA_NAME) is dead-lettered instead of being written
