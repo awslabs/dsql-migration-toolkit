@@ -31,8 +31,10 @@ _MAX_TEXT_CHARS = 4000
 # Aurora DSQL constraints the AI DBA's chats are grounded on. Mirrors the
 # constraints the deterministic assessor/converter apply so the AI analysis
 # stays consistent with the factual backbone.
+# Every prompt prints it under its own "Aurora DSQL constraints:" heading, so the text itself
+# does not repeat it.
 DSQL_CONSTRAINTS = (
-    "Aurora DSQL constraints: foreign keys ARE supported and enforced (preserved "
+    "Foreign keys ARE supported and enforced (preserved "
     "and re-created after the data load, with extra-read cost and a 3000-row limit "
     "on CASCADE actions); Aurora DSQL can create a table without a primary key, but this "
     "migration tool needs one (Full Load reads by primary-key keyset, CDC applies changes "
@@ -220,7 +222,7 @@ def build_reimplementation_chat_system(*, source_engine: str = "MySQL") -> str:
     stream = "PostgreSQL's logical decoding" if is_postgres else "MySQL's row-based binlog"
     trigger_body = (
         "re-create it from its definition (pg_get_triggerdef()) after its trigger "
-        "function, which is listed with the routines"
+        "function, which is listed with the functions"
         if is_postgres
         else "rewrite its body as a PL/pgSQL function that RETURNS trigger (SET NEW.col = "
         "... becomes NEW.col := ... followed by RETURN NEW, and SIGNAL becomes RAISE "
