@@ -5,6 +5,64 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 このプロジェクトの主要な変更点はすべてここに記録されます。本プロジェクトは
 [セマンティックバージョニング(semver)](https://semver.org/)に従います(バグ修正はパッチリリース)。
 
+## v0.1.592
+
+Aurora DSQL が新たにサポートした機能に合わせたリリースです。Aurora DSQL がトリガーと SQL・PL/pgSQL の関数・プロシージャを実行できるようになったため、Evaluation はトリガーとルーチンを **Unsupported** ではなく **Review needed** と判定します。ツールは引き続きこれらを移行せず、各検出結果が手作業で作り直す方法を示します: トリガーを作成するのはデータのロードが終わった後、CDC ならカットオーバーのときです。PostgreSQL の `inet`、`cidr`、`macaddr`、`macaddr8` の列は Aurora DSQL でも型を保つようになり、このバージョンがデプロイした CDC インフラ (sink プラグイン v58) がそれらをストリーミングします。Evaluation と Apply は、データベースあたり 1,000 スキーマという Aurora DSQL の新しい上限を使います (以前は 10)。ほかに、CDC が `text` の列に書き込んだ `inet` のホストアドレスで起きていた誤った CHECKSUM の不一致と、ソースのトリガーが行った処理を CDC は複製しないという AI DBA の誤った説明を修正しました。ECS Fargate のアプリスタックはイメージのみの更新で適用でき、CDC インフラで Delete CDC infrastructure と再デプロイが必要なのは、PostgreSQL のネットワークアドレスの列をストリーミングする場合だけです。
+
+### 変更
+
+- **トリガー (`TRIGGER_UNSUPPORTED`) と関数・ストアドプロシージャ (`PROC_PLPGSQL`) は、Unsupported ではなく Review needed (`MANUAL`) になりました。ルール ID は変わりません。** Aurora DSQL は、PL/pgSQL のトリガー関数によるトリガーと、SQL・PL/pgSQL の関数・プロシージャ (`CALL` と `DO` を含む) をサポートしています。ツールは引き続きこれらを移行しないため、各検出結果がすべきことを示し、そのオブジェクトに対する Schema Conversion の注記も同じことを述べます。
+  - MySQL のトリガーやルーチンは PL/pgSQL で書き直します (`SET NEW.col = …` は `NEW.col := …` と `RETURN NEW` に、`SIGNAL` は `RAISE EXCEPTION` に、カーソルのループは `FOR … IN` のクエリループになります)。PostgreSQL のものはその定義 (`pg_get_triggerdef()`、`pg_get_functiondef()`) から作り直し、たいていはそのまま動作します。
+  - Aurora DSQL の PL/pgSQL には、`EXCEPTION` ブロック、明示的なカーソルとカーソルの `FOR` ループ、`RAISE LOG`/`DEBUG`、システム予約のエラーコードがないため、それらが必要なロジックはアプリケーションに移します。3,000 行を超えて書き込むプロシージャは、分割して `COMMIT` する必要があります。ルーチンは、何かが呼び出す前に作成してください。
+  - トリガーをターゲットに作成するのは、データのロードが終わった後、CDC の移行なら最終ドレインの後のカットオーバーのときにしてください。Full Load と CDC がコピーする行には、ソースのトリガーが行った処理がすでに反映されているため (MySQL の行ベースの binlog と PostgreSQL のロジカルデコーディングは、トリガーが変更した行も運びます)、それらが書き込んでいる間にトリガーがあると同じ処理がもう一度行われ、トリガー自身の書き込みも各バッチの 3,000 行のトランザクションに算入されます。**Drop & reload**、または Schema Conversion の Replace はテーブルのトリガーも削除するため、その後で作り直してください。
+
+  作業量の判定は次のとおりになりました。
+
+  | オブジェクト | MySQL のソース | PostgreSQL のソース |
+  |---|---|---|
+  | トリガー | Medium | Simple (トリガー関数は別に判定) |
+  | 関数、ストアドプロシージャ | Significant | Medium |
+
+  移行準備度のスコアが上がり、これらのオブジェクトのために判定が **Unsupported objects** にとどまることはなくなりました。たとえば、問題のないテーブル 50 個と MySQL のトリガー 5 個は 91 点 (*Unsupported objects*) でしたが、今は 96 点 (*Ready*) です。PostgreSQL のトリガーとその関数が作業量の重みに加える値は 14 ではなく 4 になりました。引き続き **Unsupported** なのは、MySQL のスケジュールイベント (`EVENT_UNSUPPORTED`。推奨事項に、イベントの本体を PL/pgSQL のプロシージャとして作り直して `CALL` する Lambda 関数という方法が加わりました) と、PostgreSQL で Aurora DSQL が扱えないユーザー定義の集約関数とウィンドウ関数 (`PROC_PLPGSQL`。クエリかアプリケーションで計算するという専用の推奨事項が付きます) です。
+- **Schema Conversion、AI DBA、アプリケーションコードのスキャンも同じことを述べます。** 生成した DDL の上のバナーは *Some source objects are not migrated* (引き続き warning) になり、ソースのエンジンに合わせて作り直す方法を示します。ボタンは **Ask AI DBA how to re-create these** になり、最初の質問もエンジンに合わせます (PostgreSQL のソースではイベントについて尋ねません)。変換レポートの *Objects not migrated* の表は、トリガー、ルーチン、イベントの *What to do* を埋めるようになり、JSON ではそうしたオブジェクトごとに `classification` (`MANUAL` または `UNSUPPORTED`。`format_version` は 1 のまま) が付きます。Unsupported のものが 1 つもなければ、*Needs attention* の一覧はそれらを修正するものではなく確認するものとして数えます。AI パネルの変換のバーは *Converted*、*Re-create by hand*、*Not supported* に分かれます。AI DBA に伝える Aurora DSQL の説明、`TRIGGER_OR_ROUTINE_USAGE` の推奨事項、Data Migration のテーブル選択のツールチップもこれに合わせました。
+- **MySQL の `ON UPDATE CURRENT_TIMESTAMP` に対する推奨事項 (`ON_UPDATE_TIMESTAMP`、引き続き Review needed、Simple) が、`BEFORE UPDATE` トリガー (`NEW.col := CURRENT_TIMESTAMP`) を示すようになりました。** このトリガーはロードの後 (CDC ならカットオーバーのとき) に作成します: それより前に作成すると、CDC が適用する更新のたびに、コピーした値のタイムスタンプが付け直されます。Evaluation と Schema Conversion のどちらも同じです。
+- **PostgreSQL の `inet`、`cidr`、`macaddr`、`macaddr8` の列は Aurora DSQL でも型を保ち、Automatic と判定されるようになりました。** 以前は `text` になり、`PG_UNSUPPORTED_TYPE` の検出結果 (Review needed、Medium) が付いていました。ターゲットでもその演算子、関数、インデックスが使え、キー、DEFAULT (`'10.0.0.0/8'::cidr` など)、部分インデックスの条件式もそのまま移ります。そうした列にかかるキーやインデックスは型の固定長で見積もるため、キーのサイズに関する注記は付きません。CDC の実行中にソースがこれらの型の列を追加すると、Fix target schema はその型のまま追加します。これらの型の配列は引き続き `jsonb` です。Full Load はターゲットの型にかかわらず 4 つの型をテキストとして読み取るため、Aurora DSQL が各値をその列の型として解釈し、以前のバージョンがそうした列を `text` として作成したテーブルは以前とまったく同じようにロードされます。Full Load が Aurora DSQL にすでにある行を確かめるとき (既存の行をスキップするときや、コミットの応答がなかったバッチを再試行するとき) は `inet` と `cidr` のキーを値として比較するため、キーが本来の型で保存された行も見つけます。`PG_UNSUPPORTED_TYPE` のリスクの説明は、ネットワークの演算子ではなく幾何の演算子を例に挙げるようになりました。
+- **このバージョンがデプロイした CDC インフラの sink プラグインは v58 で、これらの列をストリーミングします。** そうした値を型を指定せずに送るため、Aurora DSQL がそれを列の型として解釈します。v57 は `varchar` として送っており、Aurora DSQL はこれらの型に対してそれを拒否するため (42804、そうしたキーによる削除なら 42883)、そうした列の変更をすべて、スキーマドリフトのバナーとともにデッドレターにしていました。`text` の列、MySQL のテーブル、そのほかのすべての値は以前と同じように書き込みます。型の不一致のエラー (42804 または 42883) でも、sink は次のバッチでそのテーブルの列の型を読み直すようになりました。存在しない列やテーブルでは、すでにそうしていました。以前のバージョンがデプロイした CDC インフラでは:
+  - Start CDC と Retry CDC は、何かを変更する前に、そうした列を持つテーブルを拒否します (*This CDC infrastructure cannot stream network-address columns*。テーブルとデプロイ済みのプラグインを示します)。テーブルは、ツールが読み取った Aurora DSQL の列の型で判定するため、`text` として作成したテーブルが拒否されることはありません。Start CDC は開始の直前にターゲットのネットワークアドレスの列も一度読み取り (PostgreSQL のソースのみ)、読み取れなければそのまま進めて、そのことをアクティビティログに記録します。
+  - Full load + CDC では、まだ再デプロイしてもストリームの位置を失わないロードの前に、Full Load ステップが警告します。ロードは止めません。
+  - Fix target schema は、ソースが追加したそうした列を保留し、代わりに `text` として追加する文を示します。
+  - CDC ステップの古いプラグインに関する案内に、そのスタックではこれらの列をストリーミングできないことが加わります。
+- **`dsql_migrator` を import するプログラム向けの新しい公開ヘルパー** (既存のシグネチャはそのまま動作します):
+  - `dsql_migrator.core.dsql_limits.DSQL_MAX_SCHEMAS_PER_DATABASE` (1000)。assessor と schema applier がこの値を使います。
+  - `dsql_migrator.core.assessor`: Evaluation と Schema Conversion が共有するテキストである `trigger_finding_texts(*, is_postgres)`、`routine_finding_texts(noun, *, is_postgres)`、`routine_finding_parts(routine, *, is_postgres)`、`unsupported_routine_finding_texts(kind)`、`event_finding_texts()`、`routine_noun(routine)`、`TRIGGER_TIMING`、`ON_UPDATE_TRIGGER_ADVICE`。`TriggerRule` と `ProcedureRule` は、省略可能なキーワード専用引数 `is_postgres` を受け取ります (既定は `False` で、MySQL の文言と判定)。
+  - `dsql_migrator.core.models.ObjectRef.unsupported_kind`: Aurora DSQL が扱えない PostgreSQL のルーチンなら `aggregate` または `window function`、それ以外は `None`。`dsql_migrator.core.conversion_report.NotMigratedRecord.classification` (既定は `UNSUPPORTED`)。
+  - `dsql_migrator.core.cdc`: `NETWORK_TYPE_MIN_PLUGIN_VERSION` (`v58`)、`NETWORK_COLUMN_TYPES`、`is_network_column_type`、`plugin_streams_network_types`、`network_type_plugin_refusal(tables, *, sink_plugin=None)`、`deployed_sink_plugin_sentence`、`CDC_NETWORK_TYPE_REDEPLOY`、`CDC_NETWORK_TYPE_REMEDY`。`dsql_migrator.core.cdc_schema_evolve.plan_target_fix` は省略可能なキーワード専用引数 `hold_network_types` (既定は `False`) を受け取り、`HELD_NETWORK_PLUGIN` が新しい保留の理由です。`dsql_migrator.core.target_introspector.target_network_columns(*, connection_factory)` は、ターゲットのネットワークアドレスの列を読み取ります。
+  - `dsql_migrator.ui.data_migration`: `live_target_column_types_of(target_inventory)`、`ExclusionInputs.live_column_types` (最後のフィールドで、既定は `None`)、`DataMigrationState.live_target_column_types()`、`pre_load_network_type_warning`、`cdc_pre_load_network_type_warning`。`dsql_migrator.ui.schema_conversion`: `not_migrated_notice(inventory, *, is_postgres)` と `not_migrated_seed_question(source_engine)`。`generate_ddl_event_data` には `unsupported_routines` が加わり、`routines` はそれを数えなくなりました。`dsql_migrator.ui.ai_tools.unsupported_objects_note(*, is_postgres)`。AI DBA の `list_unsupported_objects` は `routines_without_dsql_form` も返します。
+
+### 修正
+
+- **Aurora DSQL はデータベースあたり 1,000 スキーマまで許すようになり、Evaluation と Apply がこの上限を使います (以前は 10)。** Evaluation の `SCHEMA_COUNT_LIMIT` の blocker は、移行が作成するスキーマとターゲットのクラスターにすでにあるスキーマを合わせて 1,000 を超えるときだけ出るため、データベースが 11 から 1,000 個の MySQL のソース (データベースごとにスキーマ 1 つ) は **Blocked** にならず、`MULTIPLE_DATABASES` の注記だけを受け取ります。この blocker はサービスの新しいメッセージ (*creating more than 1000 schemas is not allowed*) を引用し、クラスターにすでにあるスキーマは最大 10 個だけ示し (*… and 990 more*)、複数データベースの注記もデータベースを最大 10 個だけ示し、どちらも 3 桁区切りを使います (*1,001 schemas*)。上限に達したときの Apply のエラーは、ターゲットにはすでに 1,000 スキーマがあると示し、Apply は以前のメッセージと同じく新しいメッセージもその上限として認識します。エラーから SQLSTATE が失われた場合も同じです。
+- **CDC が `text` の列に書き込んだ PostgreSQL の `inet` のホストアドレスについて、Validation が CHECKSUM の不一致を報告しなくなりました。** Full Load はそうした値を `1.2.3.4/32` と、CDC は `1.2.3.4` と書き込みます。Validation は両側を `inet` として読むようになりました。ソースと、Aurora DSQL の `inet` の列では、比較は変わりません。
+- **これらのオブジェクトの作り直しを手伝う AI DBA が、ソースのトリガーが行った処理を CDC は複製しない、と言わなくなりました。** CDC は複製します: ソースのトリガーが変更した行は binlog とロジカルデコーディングのストリームに含まれるため、ロードの前にターゲットに作成したトリガーは同じ処理をもう一度行います。InnoDB のカスケード (CDC からは見えません) とイベントに触れるのは MySQL のソースのプロンプトだけで、PostgreSQL のソースのプロンプトは MySQL に言及しません。
+- **Data Migration のテーブル選択のツールチップが、Schema Conversion がトリガーとルーチンを作成する、と言わなくなりました。** Schema Conversion が作成するのはビューで、トリガーとルーチンは手作業で作り直し、トリガーはロードの後に作成します。
+
+### 既知の問題
+
+- **以前のバージョンから: Aurora DSQL で `text` として保存した PostgreSQL の `inet` の主キーは、CDC と組み合わせて使えません。** このバージョンより前は、すべての `inet` の列を `text` として作成しており、今も Schema Conversion で `text` に変更できます。Full Load はホストアドレスを `1.2.3.4/32` と、CDC は `1.2.3.4` と書き込むため、CDC は Full Load が書いた行を見つけられません: 更新ではその行の 2 つ目のコピーが入り、削除ではその行が残ります。そうしたキーは `inet` のままにしてください。以前のバージョンが `text` として作成したテーブルを `inet` に移すには、テーブルを作り直してください (**Drop & reload** がこのバージョンの DDL で作成します)。CDC がそのテーブルをストリーミングするなら、このバージョンがデプロイした CDC インフラで行ってください。
+
+### ドキュメント
+
+- **マニュアルが、Aurora DSQL が新たにサポートしたものと、ツールが引き続き移行しないものを説明するようになりました:** トリガーとルーチンは Review needed で、手作業で作り直し、ルーチンは呼び出し元より先に、トリガーはデータのロードが終わった後に作成します ([§2.4](docs/manual/ja/02-evaluation-and-schema-conversion.md#24-検出結果リファレンス)、および第 0 章、第 6 章、第 8 章から第 11 章、README)。[§4.4](docs/manual/ja/04-cdc-and-dsql-constraints.md#44-sink-がデータパスで-dsql-の制約を処理する方法) には CDC でのトリガーの行が加わりました: 最終ドレインの後のカットオーバーで作り直すか、何も書き込まないうちに作成して、それまで無効にしておきます (`ALTER TABLE … DISABLE TRIGGER`)。型マッピング ([§2.3](docs/manual/ja/02-evaluation-and-schema-conversion.md#23-型マッピング-リファレンス)) は 4 つのネットワークアドレスの型を保ち、上の `inet` のキーに関する注意を載せています。第 4 章と第 6 章 ([PostgreSQL 固有の事項](docs/manual/ja/06-limitations.md#postgresql-固有の事項)) は、どの CDC インフラがそれらをストリーミングするかを説明し、第 2 章と第 6 章の上限の行は 1,000 スキーマになりました。ツールが `text` に対応付ける型の一覧からは、ネットワークの型と `inet` がすべて外れました。英語・韓国語・日本語のいずれも同様です。sink コネクタの README は、プラグイン v58 がこれらの列を書き込む方法を説明します。
+
+### アップグレードの注意
+
+- **アプリスタック (ECS Fargate): イメージのみの更新で十分です。`ContainerImageUri` を 0.1.592 のイメージに設定してください。** `deploy/cloudformation.yaml` は既定のイメージ以外は変わらず、IAM の変更もありません。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
+- **単一 EC2 ホスト: 何もする必要はありません。** `deploy/cloudformation-ec2.yaml` は変わりません。ホストは最初の起動時に取得したコードを使い続けるため、このリリースが動くのは、このリリースで起動したホストだけです。
+- **CDC インフラ: PostgreSQL のソースが本来の型の `inet`、`cidr`、`macaddr`、`macaddr8` の列をストリーミングしないなら、再デプロイは不要です。** CDC スタックのテンプレートと Debezium のプラグインは変わりません。以前のバージョンがデプロイした CDC インフラは、その sink プラグインのままで (Start CDC が新しいプラグインを登録することはありません)、MySQL も含めて、ほかのすべてのテーブルを以前どおりにストリーミングします。そうした列をストリーミングするには、**Delete CDC infrastructure** を実行し、このバージョンでもう一度デプロイしてください。sink プラグイン v58 が登録されます。Full load + CDC でロードの前に行えば、ストリームの位置は失われません。Full Load または Start CDC がレプリケーションスロットを作成した後なら、teardown がスロットとパブリケーションを削除し、次の Start CDC がそれらを作り直します。それが Full Load のスロットだった場合は、Start CDC のダイアログで *Re-snapshot every table instead* を選ぶか、Full Load を Drop & reload で再実行してください (マニュアルの第 13 章、*削除後に再び CDC を開始する*)。それまでは、Start CDC と Retry CDC がそうしたテーブルを拒否し、Full load + CDC はロードの前に警告します。
+- **以前のバージョンがそうした列を `text` として作成したテーブルは、そのまま動作します:** Full Load は以前どおりにロードし、CDC はどの sink プラグインでもストリーミングします。Schema Conversion はその列に本来の型を生成するようになり、Apply は **Replace existing objects** を選ばない限り既存のテーブルをそのままにします。Replace または Drop & reload はテーブルを本来の型で作り直します: 以前のバージョンがデプロイした CDC インフラでは、その後 Start CDC がそのテーブルを拒否するため、先に再デプロイするか、今のままにしておくなら Schema Conversion でその列を `text` に変更してください (キーなら既知の問題を参照)。
+- **保存済みのセッションは、復元のときにこのバージョンの規則で判定し直されるため、** 復元した Evaluation には新しい判定とスコアが表示されます。以前のバージョンが保存したセッションの PostgreSQL の集約関数やウィンドウ関数は、Evaluation をもう一度実行するまで関数 (Review needed) として判定されます。以前のバージョンはルーチンの種類を記録していなかったためです。
+- **移行すべきものはなく、v0.1.591 に戻すこともできます。** v0.1.591 は同じ Full Load の記録、保存済みのセッション、バケットを読みます。このバージョンが保存したセッションは、v0.1.591 が知らないフィールド 1 つ (各トリガー、ルーチン、イベントの `unsupported_kind`。アプリのログがその名前を記録します) を除いて復元され、トリガーとルーチンは再び Unsupported と判定されます。ネットワークアドレスの列は再び `text` に変換され、以前のバージョンがデプロイした CDC インフラでもそうしたテーブルを拒否しないため、その sink がそのテーブルの変更をすべてデッドレターにします。
+
 ## v0.1.591
 
 Schema Conversion の機能リリースです。**Generate DDL for selected** の後、**Export report: HTML / JSON** で変換レポートをダウンロードできます。生成した各テーブルとビューを変換がどう扱うかを、ツールが適用する DDL から読み取って記録します。ほかに、編集した DDL から列の DEFAULT を読み取る表示用の処理、ダウンロードのエラーメッセージ 1 つの文言、復元した PostgreSQL のセッションで AI DBA が読む変換後の DDL を修正しました。ECS Fargate のアプリスタックはイメージのみの更新で適用でき、CDC インフラは再デプロイ不要です。

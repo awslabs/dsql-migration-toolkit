@@ -5,6 +5,64 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 이 프로젝트의 주요 변경 사항을 기록합니다. [유의적 버전(semver)](https://semver.org/)을
 따르며, 버그 수정은 패치 릴리스로 올립니다.
 
+## v0.1.592
+
+Aurora DSQL이 새로 지원하게 된 기능을 반영한 릴리스입니다. Aurora DSQL이 트리거와 SQL·PL/pgSQL 함수·프로시저를 실행하므로, Evaluation은 트리거와 루틴을 **Unsupported** 대신 **Review needed**로 평가합니다. 도구는 여전히 이를 마이그레이션하지 않으며, 각 항목이 직접 다시 만드는 방법을 알려 줍니다: 트리거는 데이터 적재가 끝난 뒤에, CDC라면 cut over 시점에 만듭니다. PostgreSQL의 `inet`, `cidr`, `macaddr`, `macaddr8` 컬럼은 이제 Aurora DSQL에서 자기 타입을 유지하며, 이 버전이 배포한 CDC 인프라(싱크 플러그인 v58)가 이를 스트리밍합니다. Evaluation과 Apply는 데이터베이스당 스키마 1,000개라는 Aurora DSQL의 새 한도를 씁니다(예전에는 10개). 그 밖에 CDC가 `text` 컬럼에 쓴 `inet` 호스트 주소에서 생기던 잘못된 CHECKSUM 불일치와, CDC가 소스 트리거가 한 일을 복제하지 않는다는 AI DBA의 잘못된 설명을 고쳤습니다. ECS Fargate 앱 스택은 이미지만 업데이트하면 되고, CDC 인프라는 PostgreSQL 네트워크 주소 컬럼을 스트리밍하려는 경우에만 Delete CDC infrastructure 후 다시 배포하면 됩니다.
+
+### 변경
+
+- **트리거(`TRIGGER_UNSUPPORTED`)와 함수·저장 프로시저(`PROC_PLPGSQL`)가 이제 Unsupported가 아니라 Review needed(`MANUAL`)입니다. 규칙 ID는 그대로입니다.** Aurora DSQL은 트리거(PL/pgSQL 트리거 함수 사용)와 SQL·PL/pgSQL 함수·프로시저(`CALL`, `DO` 포함)를 지원합니다. 도구는 여전히 이를 마이그레이션하지 않으므로, 각 항목이 할 일을 알려 주고, 그 객체에 대한 Schema Conversion의 노트도 같은 내용을 말합니다.
+  - MySQL의 트리거나 루틴은 PL/pgSQL로 다시 작성합니다(`SET NEW.col = …`은 `NEW.col := …`과 `RETURN NEW`로, `SIGNAL`은 `RAISE EXCEPTION`으로, 커서 루프는 `FOR … IN` 쿼리 루프로 바뀝니다). PostgreSQL의 것은 그 정의(`pg_get_triggerdef()`, `pg_get_functiondef()`)로 다시 만들며, 대개 그대로 동작합니다.
+  - Aurora DSQL의 PL/pgSQL에는 `EXCEPTION` 블록, 명시적 커서와 커서 `FOR` 루프, `RAISE LOG`/`DEBUG`, 시스템 예약 오류 코드가 없으므로, 이것이 필요한 로직은 애플리케이션으로 옮깁니다. 3,000행이 넘게 쓰는 프로시저는 나누어 `COMMIT`해야 합니다. 루틴은 무언가가 호출하기 전에 만드세요.
+  - 트리거는 데이터 적재가 끝난 뒤에, CDC 마이그레이션이라면 최종 드레인 후 cut over 시점에 타깃에 만드세요. Full Load와 CDC가 복사하는 행에는 소스 트리거가 한 일이 이미 담겨 있으므로(MySQL의 행 기반 binlog와 PostgreSQL의 논리 디코딩이 트리거가 바꾼 행도 싣습니다), 이들이 쓰는 동안 트리거가 있으면 같은 일을 한 번 더 하고, 트리거 자신의 쓰기도 각 배치의 3,000행 트랜잭션 한도에 포함됩니다. **Drop & reload**나 Schema Conversion의 Replace는 테이블의 트리거도 함께 삭제하니, 그 뒤에 다시 만드세요.
+
+  작업량 등급은 이제 다음과 같습니다.
+
+  | 객체 | MySQL 소스 | PostgreSQL 소스 |
+  |---|---|---|
+  | 트리거 | Medium | Simple(트리거 함수는 따로 평가) |
+  | 함수, 저장 프로시저 | Significant | Medium |
+
+  준비도 점수가 오르고, 이 객체들 때문에 등급이 **Unsupported objects**에 묶이지 않습니다. 예를 들어 문제없는 테이블 50개와 MySQL 트리거 5개는 91점(*Unsupported objects*)이었지만 이제 96점(*Ready*)이며, PostgreSQL 트리거와 그 함수는 작업량 가중치에 14 대신 4를 더합니다. 여전히 **Unsupported**인 것: MySQL의 예약 이벤트(`EVENT_UNSUPPORTED`. 권장 사항에 이벤트 본문을 PL/pgSQL 프로시저로 다시 만들어 `CALL`하는 Lambda 함수라는 방법이 더해졌습니다)와, PostgreSQL에서 Aurora DSQL이 담을 수 없는 사용자 정의 집계 함수나 윈도 함수(`PROC_PLPGSQL`. 쿼리나 애플리케이션에서 계산하라는 별도의 권장 사항이 붙습니다)입니다.
+- **Schema Conversion, AI DBA, 애플리케이션 코드 스캔도 같은 내용을 말합니다.** 생성된 DDL 위의 배너는 *Some source objects are not migrated*(여전히 warning)로 바뀌었고, 소스 엔진에 맞춰 다시 만드는 방법을 알려 줍니다. 버튼은 이제 **Ask AI DBA how to re-create these**이며, 첫 질문도 엔진에 맞춥니다(PostgreSQL 소스에는 이벤트를 묻지 않습니다). 변환 리포트의 *Objects not migrated* 표가 이제 트리거, 루틴, 이벤트에 *What to do*를 채우고, JSON에서는 그런 객체마다 `classification`(`MANUAL` 또는 `UNSUPPORTED`. `format_version`은 1 그대로)이 붙으며, Unsupported가 하나도 없으면 *Needs attention* 목록은 이들을 고칠 것이 아니라 검토할 것으로 셉니다. AI 패널의 변환 막대는 *Converted*, *Re-create by hand*, *Not supported*로 나뉩니다. AI DBA가 Aurora DSQL에 대해 전달받는 내용, `TRIGGER_OR_ROUTINE_USAGE` 권장 사항, Data Migration 테이블 선택기의 툴팁도 이에 맞췄습니다.
+- **MySQL의 `ON UPDATE CURRENT_TIMESTAMP`에 대한 권장 사항(`ON_UPDATE_TIMESTAMP`, 여전히 Review needed, Simple)이 이제 `BEFORE UPDATE` 트리거(`NEW.col := CURRENT_TIMESTAMP`)를 제안합니다.** 이 트리거는 적재가 끝난 뒤에(CDC라면 cut over 시점에) 만들어야 합니다: 그보다 먼저 만들면 CDC가 적용하는 갱신마다 복사된 값에 타임스탬프를 다시 찍습니다. Evaluation과 Schema Conversion 모두 같습니다.
+- **PostgreSQL의 `inet`, `cidr`, `macaddr`, `macaddr8` 컬럼이 Aurora DSQL에서 자기 타입을 유지하며, Automatic으로 평가됩니다.** 예전에는 `text`가 되었고 `PG_UNSUPPORTED_TYPE` 항목(Review needed, Medium)이 붙었습니다. 이제 타깃에서도 그 연산자, 함수, 인덱스가 동작하고, 키, DEFAULT(`'10.0.0.0/8'::cidr` 등), 부분 인덱스 조건식도 그대로 옮겨집니다. 이런 컬럼에 걸린 키나 인덱스는 그 타입의 고정 크기로 계산하므로 키 크기 노트가 붙지 않으며, CDC가 도는 동안 소스가 이런 타입의 컬럼을 추가하면 Fix target schema가 그 타입 그대로 추가합니다. 이런 타입의 배열은 여전히 `jsonb`입니다. Full Load는 타깃 타입과 상관없이 네 타입을 텍스트로 읽으므로, Aurora DSQL이 각 값을 그 컬럼의 타입으로 해석하며, 이전 버전이 이런 컬럼을 `text`로 만든 테이블은 예전과 똑같이 적재됩니다. Full Load가 Aurora DSQL에 이미 있는 행을 확인할 때(기존 행을 건너뛰거나, 커밋 응답을 받지 못한 배치를 다시 시도할 때)는 `inet`과 `cidr` 키를 값으로 비교하므로, 키가 원래 타입으로 저장된 행도 찾아냅니다. `PG_UNSUPPORTED_TYPE`의 위험 설명은 네트워크 연산자 대신 기하 연산자를 예로 듭니다.
+- **이 버전이 배포한 CDC 인프라의 싱크 플러그인은 v58이며, 이런 컬럼을 스트리밍합니다.** 그런 값을 타입 없이 보내므로 Aurora DSQL이 그 컬럼의 타입으로 해석합니다. v57은 이를 `varchar`로 보냈고, Aurora DSQL은 이 타입들에 대해 그것을 거부하므로(42804, 그런 키로 하는 삭제라면 42883) 이런 컬럼의 변경을 모두 스키마 드리프트 배너와 함께 데드레터로 보냈습니다. `text` 컬럼, MySQL 테이블, 그 밖의 모든 값은 예전과 같이 씁니다. 타입 불일치 오류(42804 또는 42883)가 나도 이제 싱크가 다음 배치에서 그 테이블의 컬럼 타입을 다시 읽습니다. 없는 컬럼이나 테이블에서는 이미 그렇게 했습니다. 이전 버전이 배포한 CDC 인프라에서는:
+  - Start CDC와 Retry CDC가 무엇이든 바꾸기 전에 이런 컬럼이 있는 테이블을 거부합니다(*This CDC infrastructure cannot stream network-address columns*. 테이블과 배포된 플러그인을 밝힙니다). 테이블은 도구가 읽어 둔 Aurora DSQL의 컬럼 타입으로 판단하므로, `text`로 만든 테이블은 거부되지 않습니다. Start CDC는 시작 직전에 타깃의 네트워크 주소 컬럼도 한 번 읽으며(PostgreSQL 소스만), 읽지 못하면 그대로 진행하고 활동 로그에 그 사실을 남깁니다.
+  - Full load + CDC에서는 Full Load 단계가 적재 전, 아직 다시 배포해도 스트림 위치를 잃지 않을 때 경고하지만 적재를 막지는 않습니다.
+  - Fix target schema는 소스가 추가한 이런 컬럼을 보류하고, 대신 `text`로 추가하는 문을 보여 줍니다.
+  - CDC 단계의 오래된 플러그인 안내에 그런 스택은 이런 컬럼을 스트리밍할 수 없다는 내용이 더해집니다.
+- **`dsql_migrator`를 import하는 프로그램을 위한 새 공개 헬퍼**(기존 시그니처는 그대로 동작합니다):
+  - `dsql_migrator.core.dsql_limits.DSQL_MAX_SCHEMAS_PER_DATABASE`(1000). assessor와 schema applier가 이 값을 씁니다.
+  - `dsql_migrator.core.assessor`: Evaluation과 Schema Conversion이 함께 쓰는 텍스트인 `trigger_finding_texts(*, is_postgres)`, `routine_finding_texts(noun, *, is_postgres)`, `routine_finding_parts(routine, *, is_postgres)`, `unsupported_routine_finding_texts(kind)`, `event_finding_texts()`, `routine_noun(routine)`, `TRIGGER_TIMING`, `ON_UPDATE_TRIGGER_ADVICE`. `TriggerRule`과 `ProcedureRule`은 선택적 키워드 전용(keyword-only) 인자 `is_postgres`를 받습니다(기본값 `False`, MySQL의 문구와 등급).
+  - `dsql_migrator.core.models.ObjectRef.unsupported_kind`: Aurora DSQL이 담을 수 없는 PostgreSQL 루틴이면 `aggregate` 또는 `window function`, 그 밖에는 `None`. `dsql_migrator.core.conversion_report.NotMigratedRecord.classification`(기본값 `UNSUPPORTED`).
+  - `dsql_migrator.core.cdc`: `NETWORK_TYPE_MIN_PLUGIN_VERSION`(`v58`), `NETWORK_COLUMN_TYPES`, `is_network_column_type`, `plugin_streams_network_types`, `network_type_plugin_refusal(tables, *, sink_plugin=None)`, `deployed_sink_plugin_sentence`, `CDC_NETWORK_TYPE_REDEPLOY`, `CDC_NETWORK_TYPE_REMEDY`. `dsql_migrator.core.cdc_schema_evolve.plan_target_fix`는 선택적 키워드 전용 인자 `hold_network_types`(기본값 `False`)를 받으며, `HELD_NETWORK_PLUGIN`이 새 보류 사유입니다. `dsql_migrator.core.target_introspector.target_network_columns(*, connection_factory)`는 타깃의 네트워크 주소 컬럼을 읽습니다.
+  - `dsql_migrator.ui.data_migration`: `live_target_column_types_of(target_inventory)`, `ExclusionInputs.live_column_types`(마지막 필드, 기본값 `None`), `DataMigrationState.live_target_column_types()`, `pre_load_network_type_warning`, `cdc_pre_load_network_type_warning`. `dsql_migrator.ui.schema_conversion`: `not_migrated_notice(inventory, *, is_postgres)`와 `not_migrated_seed_question(source_engine)`. `generate_ddl_event_data`에는 `unsupported_routines`가 더해지고, `routines`는 더 이상 이를 세지 않습니다. `dsql_migrator.ui.ai_tools.unsupported_objects_note(*, is_postgres)`. AI DBA의 `list_unsupported_objects`는 `routines_without_dsql_form`을 더해 돌려줍니다.
+
+### 수정
+
+- **Aurora DSQL이 이제 데이터베이스당 스키마를 1,000개까지 허용하며, Evaluation과 Apply가 이 한도를 씁니다(예전에는 10개).** Evaluation의 `SCHEMA_COUNT_LIMIT` blocker는 마이그레이션이 만드는 스키마와 타깃 클러스터에 이미 있는 스키마를 합쳐 1,000개를 넘을 때만 나오므로, 데이터베이스가 11~1,000개인 MySQL 소스(데이터베이스마다 스키마 하나)는 더 이상 **Blocked**가 아니고 `MULTIPLE_DATABASES` 노트만 받습니다. 이 blocker는 서비스의 새 메시지(*creating more than 1000 schemas is not allowed*)를 인용하고 클러스터에 이미 있는 스키마는 최대 열 개만 밝히며(*… and 990 more*), 여러 데이터베이스 노트도 데이터베이스를 최대 열 개만 밝히고, 둘 다 천 단위 구분 기호를 씁니다(*1,001 schemas*). 한도에 걸렸을 때 Apply의 오류는 타깃에 이미 스키마가 1,000개 있다고 알려 주며, Apply는 예전 메시지처럼 새 메시지도 그 한도로 알아봅니다. 오류에서 SQLSTATE가 사라졌을 때도 마찬가지입니다.
+- **CDC가 `text` 컬럼에 쓴 PostgreSQL `inet` 호스트 주소에 대해 Validation이 더 이상 CHECKSUM 불일치를 보고하지 않습니다.** Full Load는 그런 값을 `1.2.3.4/32`로, CDC는 `1.2.3.4`로 씁니다. Validation은 이제 양쪽을 `inet`으로 읽습니다. 소스와 Aurora DSQL의 `inet` 컬럼에서는 비교가 달라지지 않습니다.
+- **이런 객체를 다시 만드는 일을 돕는 AI DBA가 더 이상 CDC가 소스 트리거가 한 일을 복제하지 않는다고 말하지 않습니다.** CDC는 복제합니다: 소스 트리거가 바꾼 행은 binlog와 논리 디코딩 스트림에 실리므로, 적재 전에 타깃에 만든 트리거는 같은 일을 한 번 더 합니다. InnoDB 캐스케이드(CDC가 보지 못함)와 이벤트는 MySQL 소스의 프롬프트에만 나오고, PostgreSQL 소스의 프롬프트는 MySQL을 언급하지 않습니다.
+- **Data Migration 테이블 선택기의 툴팁이 더 이상 Schema Conversion이 트리거와 루틴을 만든다고 말하지 않습니다.** Schema Conversion은 뷰를 만들고, 트리거와 루틴은 직접 다시 만들며, 트리거는 적재가 끝난 뒤에 만듭니다.
+
+### 알려진 문제
+
+- **이전 버전부터: Aurora DSQL에서 `text`로 저장한 PostgreSQL `inet` 기본 키는 CDC와 함께 쓸 수 없습니다.** 이 버전 이전에는 모든 `inet` 컬럼을 `text`로 만들었고, 지금도 Schema Conversion에서 `text`로 바꿀 수 있습니다. Full Load는 호스트 주소를 `1.2.3.4/32`로, CDC는 `1.2.3.4`로 쓰므로 CDC가 Full Load가 쓴 행을 찾지 못합니다: 갱신은 그 행의 두 번째 사본을 넣고, 삭제는 그 행을 남겨 둡니다. 그런 키는 `inet`으로 두세요. 이전 버전이 `text`로 만든 테이블을 `inet`으로 옮기려면 테이블을 다시 만드세요(**Drop & reload**가 이 버전의 DDL로 만듭니다). CDC가 그 테이블을 스트리밍한다면 이 버전이 배포한 CDC 인프라에서 하세요.
+
+### 문서
+
+- **매뉴얼이 Aurora DSQL이 새로 지원하는 것과 도구가 여전히 마이그레이션하지 않는 것을 설명합니다:** 트리거와 루틴은 Review needed이며 직접 다시 만들고, 루틴은 호출하는 쪽보다 먼저, 트리거는 데이터 적재가 끝난 뒤에 만듭니다([§2.4](docs/manual/ko/02-evaluation-and-schema-conversion.md#24-evaluation-항목-참조), 그리고 0, 6, 8~11장과 README). [§4.4](docs/manual/ko/04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식)에는 CDC에서의 트리거 행이 생겼습니다: 최종 드레인 후 cut over에서 다시 만들거나, 아무것도 쓰지 않을 때 만들어 그때까지 비활성화해 두세요(`ALTER TABLE … DISABLE TRIGGER`). 타입 매핑([§2.3](docs/manual/ko/02-evaluation-and-schema-conversion.md#23-타입-매핑-참조))은 네 네트워크 주소 타입을 유지하고 위의 `inet` 키 주의 사항을 담았으며, 4장과 6장([PostgreSQL 관련 사항](docs/manual/ko/06-limitations.md#postgresql-관련-사항))은 어떤 CDC 인프라가 이를 스트리밍하는지 설명하고, 2장과 6장의 한도 행은 스키마 1,000개로 바뀌었습니다. 도구가 `text`로 매핑하는 타입 목록에서는 네트워크 타입과 `inet`이 모두 빠졌습니다. 영어·한국어·일본어 모두 반영했습니다. 싱크 커넥터의 README는 플러그인 v58이 이런 컬럼을 쓰는 방식을 설명합니다.
+
+### 업그레이드 참고
+
+- **앱 스택(ECS Fargate): 이미지만 업데이트하면 됩니다. `ContainerImageUri`를 0.1.592 이미지로 설정하세요.** `deploy/cloudformation.yaml`은 기본 이미지 말고는 그대로이고 IAM 변경은 없습니다. 실행 중인 작업은 먼저 끝내거나 멈추세요. task 교체가 작업을 끝냅니다.
+- **단일 EC2 호스트: 할 일이 없습니다.** `deploy/cloudformation-ec2.yaml`은 그대로입니다. 호스트는 처음 부팅할 때 받은 코드를 계속 쓰므로, 이 릴리스로 시작한 호스트에서만 이 릴리스가 동작합니다.
+- **CDC 인프라: PostgreSQL 소스가 원래 타입의 `inet`, `cidr`, `macaddr`, `macaddr8` 컬럼을 스트리밍하지 않는다면 다시 배포할 것이 없습니다.** CDC 스택 템플릿과 Debezium 플러그인은 그대로입니다. 이전 버전이 배포한 CDC 인프라는 그 싱크 플러그인을 그대로 쓰며(Start CDC는 새 플러그인을 등록하지 않습니다), MySQL을 포함해 다른 모든 테이블을 예전처럼 스트리밍합니다. 이런 컬럼을 스트리밍하려면 **Delete CDC infrastructure**를 실행하고 이 버전으로 다시 배포하세요. 그러면 싱크 플러그인 v58이 등록됩니다. Full load + CDC에서 적재 전에 하면 스트림 위치를 잃지 않습니다. Full Load나 Start CDC가 복제 슬롯을 만든 뒤라면, teardown이 슬롯과 퍼블리케이션을 삭제하고 다음 Start CDC가 이를 다시 만듭니다. 그 슬롯이 Full Load의 것이었다면 Start CDC 대화 상자에서 *Re-snapshot every table instead*를 고르거나 Full Load를 Drop & reload로 다시 실행하세요(매뉴얼 13장의 *삭제 후 다시 CDC 시작*). 그때까지 Start CDC와 Retry CDC는 그런 테이블을 거부하고, Full load + CDC는 적재 전에 경고합니다.
+- **이전 버전이 이런 컬럼을 `text`로 만든 테이블은 그대로 동작합니다:** Full Load는 예전처럼 적재하고, CDC는 어느 싱크 플러그인에서든 스트리밍합니다. Schema Conversion은 이제 그 컬럼에 원래 타입을 생성하며, Apply는 **Replace existing objects**를 고르지 않으면 기존 테이블을 그대로 둡니다. Replace나 Drop & reload는 원래 타입으로 테이블을 다시 만듭니다: 이전 버전이 배포한 CDC 인프라에서는 그 뒤 Start CDC가 그 테이블을 거부하므로, 먼저 다시 배포하거나, 지금처럼 두려면 Schema Conversion에서 그 컬럼을 `text`로 바꾸세요(키라면 알려진 문제를 보세요).
+- **저장된 세션은 복원할 때 이 버전의 규칙으로 다시 평가되므로,** 복원한 Evaluation에 새 등급과 점수가 나옵니다. 이전 버전이 저장한 세션의 PostgreSQL 집계 함수나 윈도 함수는 Evaluation을 다시 실행하기 전까지 함수(Review needed)로 평가됩니다. 이전 버전은 루틴의 종류를 기록하지 않았기 때문입니다.
+- **따로 옮길 것이 없고, v0.1.591로 되돌릴 수 있습니다.** v0.1.591은 같은 Full Load 기록, 저장된 세션, 버킷을 읽습니다. 이 버전이 저장한 세션은 v0.1.591이 모르는 필드 하나(각 트리거, 루틴, 이벤트의 `unsupported_kind`. 앱 로그가 그 이름을 남깁니다)를 빼고 복원하며, 트리거와 루틴은 다시 Unsupported로 평가됩니다. 네트워크 주소 컬럼은 다시 `text`로 변환되고, 이전 버전이 배포한 CDC 인프라에서도 그런 테이블을 거부하지 않으므로, 그 싱크가 그 테이블의 변경을 모두 데드레터로 보냅니다.
+
 ## v0.1.591
 
 Schema Conversion 기능 릴리스입니다. **Generate DDL for selected** 후에 **Export report: HTML / JSON**으로 변환 리포트를 내려받을 수 있습니다. 변환이 생성된 각 테이블과 뷰를 어떻게 처리하는지를, 도구가 적용하는 DDL에서 읽어 기록합니다. 그 밖에 편집한 DDL에서 컬럼 DEFAULT를 읽는 화면 표시용 판독, 다운로드 오류 메시지 하나의 문구, 복원된 PostgreSQL 세션에서 AI DBA가 읽는 변환된 DDL을 고쳤습니다. ECS Fargate 앱 스택은 이미지만 업데이트하면 되고, CDC 인프라는 다시 배포할 것이 없습니다.
