@@ -115,6 +115,18 @@ handling DSQL's constraints directly:
   `25P02`, so the dead letter carries the describe's own SQLSTATE instead (in
   practice `42703`, a column the target lacks): the row gets its drift
   classification and arms the table's cool-down.
+- **Network-address columns (plugin v58)** — Debezium sends a PostgreSQL
+  `inet`, `cidr`, `macaddr` or `macaddr8` value as a plain string, which the
+  driver binds as `varchar`, and Aurora DSQL rejects that for a column of one of
+  these types (`42804` on an insert or update, `42883` on a delete's key
+  compare). Before any write, the task reads which of the table's columns have
+  one of these types (the same bounded `information_schema.columns` read per
+  table, cached 10 minutes, that the value-fit guard uses; for a delete's table
+  too, so no read runs inside a write transaction) and binds a string for such
+  a column untyped (`setObject(i, s, Types.OTHER)`), so Aurora DSQL parses it as
+  the column's type, the way Full Load's text reaches it. A `text` column (the
+  type the tool gave these columns before v0.1.592), a MySQL table, and a table
+  whose column types cannot be read bind exactly as before.
 - **≤ 3,000 rows / transaction** — small idempotent batches (`Batches` +
   `DsqlSinkTask`).
 - **PK-keyed idempotent upsert/delete** — `INSERT ... ON CONFLICT (pk) DO
@@ -148,13 +160,14 @@ errors — it does **not** run this connector in-process. This connector is the
 | `DsqlSinkTask.java` | `SinkTask`: parse → batch (≤3,000) → OCC/`XX000`-retried upsert/delete → commit; IAM-token reconnect; a unique conflict (`23505`) held on its partition, for up to 5 min per held change (restarted after a transient failure of that task), until the earlier change that frees the value applies, released only when a put returns normally and counted as its table's lag meanwhile; failures re-thrown for the Connect DLQ |
 | `DebeziumEvents.java` | Maps a Debezium envelope `SinkRecord` to a `ChangeEvent` (record key = PK; `c/r/u`→upsert, `d`→delete; the target table is `source` db/schema + table, read back at its first '.', so a table name may hold a '.' but a change whose database or schema name holds one, or that has no `source.table`, is dead-lettered). A table listed in `target.key.columns` whose record is keyed on the SOURCE primary key is written by its composite key instead: an `UPDATE` of a composite-key column becomes delete-old + insert-new in one transaction, and a delete uses the exact composite key of its before-image (or the source key once its unique index is valid). `DsqlSinkTask` skips every tombstone before parsing |
 | `ChangeEvent.java` | Parsed change event (table, delete flag, columns/values, pk columns/values) |
+| `ValueFit.java` | The pre-write value-fit guard (a value its Aurora DSQL column would silently change, such as a number other than 0/1 for a boolean, a decimal or fraction the column would round, or a MySQL `TIME` duration for a `time`, is dead-lettered before any write) and the per-table column-type cache it shares with binding: an `inet`, `cidr`, `macaddr` or `macaddr8` column (`Kind.UNTYPED_TEXT`) is never refused, and a string for it binds untyped |
 | `DsqlDialect.java` | Pure DSQL SQL builders: identifier quoting, `INSERT ... ON CONFLICT` upsert, `DELETE` |
 | `Batches.java` | Partitions events into ≤`batch.size` chunks (rows weighted: a move counts 2) |
 | `SourceKeyIndex.java` | Per-task cache of whether a re-keyed table's unique index on its source key is valid (one `pg_index` read per table; 10 min when valid, 60 s otherwise), so a delete is keyed on the source key only when that is a single-row lookup |
 | `OccRetry.java` | Re-runs a transaction (a chunk, or one row) that failed with a `40001` conflict or Aurora DSQL's `XX000` server unavailable, with backoff + jitter (mirrors `core/occ.py`), rolling back the failed attempt first (the step between attempts receives the retried error, which the task counts by SQLSTATE); injectable sleeper/jitter for tests |
 | `DsqlIamTokenProvider.java` | DSQL IAM token cache + refresh policy (mirrors `core/target_connection.py`); injectable token source + clock for tests |
 | `AwsDsqlTokenSource.java` | The only class touching the AWS SDK: `DsqlUtilities` admin/non-admin token generation |
-| `src/test/java/...` | JUnit 5 tests: dialect SQL, OCC retry (incl. a `40001` or `XX000` raised while a statement runs or at COMMIT, against a double with PostgreSQL's aborted-transaction semantics; a COMMIT that landed re-runs to the same rows for every write shape), the unique-conflict hold (`DsqlSinkUniqueHoldTest`: a primary-key change across partitions, per-key order, a genuine conflict's dead letter, redelivery, rebalance; `DsqlSinkHoldRedeliveryTest`: a put that ends a hold and then fails, redelivered and crashed under `ConnectSinkLoop`, a model of Kafka Connect 3.7's `WorkerSinkTask` loop, and a skipped change that such a redelivery runs again — skipped again, or written once its conflict has cleared — and never dead-letters; `DsqlSinkHoldBudgetAndLagTest`: an outage longer than the wait, a held change's tries backing off and logged while Aurora DSQL does not answer, the held change's lag; `DsqlSinkSupersededSkipTest`: the skip of a replaced change, in the batch or one poll further, and its known limit, another row's change it strands dead-lettered after its wait), the retry summary (`DsqlSinkRetrySummaryTest`), a failed describe inside a move (`MoveDescribeCauseTest`), batch partition, Debezium parse, token refresh |
+| `src/test/java/...` | JUnit 5 tests: dialect SQL, OCC retry (incl. a `40001` or `XX000` raised while a statement runs or at COMMIT, against a double with PostgreSQL's aborted-transaction semantics; a COMMIT that landed re-runs to the same rows for every write shape), the unique-conflict hold (`DsqlSinkUniqueHoldTest`: a primary-key change across partitions, per-key order, a genuine conflict's dead letter, redelivery, rebalance; `DsqlSinkHoldRedeliveryTest`: a put that ends a hold and then fails, redelivered and crashed under `ConnectSinkLoop`, a model of Kafka Connect 3.7's `WorkerSinkTask` loop, and a skipped change that such a redelivery runs again — skipped again, or written once its conflict has cleared — and never dead-letters; `DsqlSinkHoldBudgetAndLagTest`: an outage longer than the wait, a held change's tries backing off and logged while Aurora DSQL does not answer, the held change's lag; `DsqlSinkSupersededSkipTest`: the skip of a replaced change, in the batch or one poll further, and its known limit, another row's change it strands dead-lettered after its wait), the retry summary (`DsqlSinkRetrySummaryTest`), a failed describe inside a move (`MoveDescribeCauseTest`), a string for a network-address column bound untyped on every write path (`DsqlSinkNetworkTypeBindTest`), batch partition, Debezium parse, token refresh |
 
 ## Build and test
 

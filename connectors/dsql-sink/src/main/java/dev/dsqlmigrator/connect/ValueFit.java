@@ -14,6 +14,7 @@ import java.math.RoundingMode;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
@@ -56,6 +57,16 @@ import org.postgresql.util.PGobject;
  * {@code float} value for a {@code numeric} column (PostgreSQL first renders it to 15
  * significant digits, so exact detection is not reliable), and any value for a
  * {@code real}/{@code double precision} column.
+ *
+ * <p><b>Network-address columns (plugin v58).</b> The same catalog read names the table's
+ * {@code inet}, {@code cidr}, {@code macaddr} and {@code macaddr8} columns ({@link
+ * Kind#UNTYPED_TEXT}), which are never refused. Debezium sends their values as plain strings
+ * (the PostgreSQL connector does not propagate source column types), and a string binds as
+ * {@code varchar}, which Aurora DSQL rejects for such a column (42804 on a write, 42883 on a
+ * key compare). So the sink binds a string for one of them untyped ({@code
+ * java.sql.Types.OTHER}), and Aurora DSQL parses it as the column's type, as it parses the
+ * text Full Load sends. A column of any other type -- {@code text} included, the type the tool
+ * gave these columns before v0.1.592 -- binds exactly as before.
  */
 final class ValueFit {
 
@@ -89,17 +100,25 @@ final class ValueFit {
    */
   static final long RECHECK_BEFORE_REFUSE_NANOS = TimeUnit.SECONDS.toNanos(30);
 
-  /** The guarded target kinds. Every other type is not guarded (absent from the map). */
+  /**
+   * The target kinds the catalog read keeps: four guarded ones, and {@link #UNTYPED_TEXT},
+   * which is never refused and changes only how a string is bound. Every other type is absent
+   * from the map.
+   */
   enum Kind {
     BOOLEAN,
     INTEGRAL,
     NUMERIC,
     // A time-of-day column, guarded only against a MySQL TIME duration (bound as interval).
-    TIME
+    TIME,
+    // A network-address column (inet, cidr, macaddr, macaddr8): never refused. A String value
+    // is bound untyped (Types.OTHER), so Aurora DSQL parses it as the column's type; bound as
+    // varchar it is rejected (42804, or 42883 on a key compare). See the class javadoc.
+    UNTYPED_TEXT
   }
 
   /**
-   * One guarded target column.
+   * One target column the catalog read keeps (see {@link Kind}).
    *
    * @param scale the decimal places the column keeps (NUMERIC only; 6 for the default numeric)
    * @param defaultNumeric a bare {@code numeric}, or an explicit {@code numeric(18,6)} -- the
@@ -109,9 +128,9 @@ final class ValueFit {
   record TargetType(Kind kind, int scale, boolean defaultNumeric, String sqlName) {
 
     /**
-     * Map one {@code information_schema.columns} row to a guarded type, or {@code null} when
-     * the type is not guarded. {@code precision}/{@code scale} are null for a numeric declared
-     * without them.
+     * Map one {@code information_schema.columns} row to a kept type, or {@code null} when the
+     * type is neither guarded nor bound untyped. {@code precision}/{@code scale} are null for a
+     * numeric declared without them.
      */
     static TargetType fromCatalog(String dataType, Integer precision, Integer scale) {
       if (dataType == null) {
@@ -130,6 +149,14 @@ final class ValueFit {
           return new TargetType(Kind.TIME, 0, false, "time");
         case "time with time zone":
           return new TargetType(Kind.TIME, 0, false, "time with time zone");
+        case "inet":
+          return new TargetType(Kind.UNTYPED_TEXT, 0, false, "inet");
+        case "cidr":
+          return new TargetType(Kind.UNTYPED_TEXT, 0, false, "cidr");
+        case "macaddr":
+          return new TargetType(Kind.UNTYPED_TEXT, 0, false, "macaddr");
+        case "macaddr8":
+          return new TargetType(Kind.UNTYPED_TEXT, 0, false, "macaddr8");
         case "numeric":
           if (precision == null || scale == null) {
             return new TargetType(
@@ -329,18 +356,38 @@ final class ValueFit {
   }
 
   /**
-   * Per-task cache: table -> guarded column types. Bounded by captured tables x guarded
-   * columns. Not thread-safe: {@code put()} is single-threaded per task.
+   * The columns of {@code cols} whose string value binds untyped ({@link Kind#UNTYPED_TEXT}),
+   * or an empty set (every MySQL table, and every PostgreSQL table without a network-address
+   * column). Pure; computed once per catalog read.
+   */
+  static Set<String> untypedColumns(Map<String, TargetType> cols) {
+    Set<String> out = null;
+    for (Map.Entry<String, TargetType> e : cols.entrySet()) {
+      if (e.getValue() != null && e.getValue().kind() == Kind.UNTYPED_TEXT) {
+        if (out == null) {
+          out = new java.util.HashSet<>();
+        }
+        out.add(e.getKey());
+      }
+    }
+    return out == null ? Set.of() : Set.copyOf(out);
+  }
+
+  /**
+   * Per-task cache: table -> kept column types (guarded, or bound untyped), with the untyped
+   * ones as a set. Bounded by captured tables x kept columns. Not thread-safe: {@code put()} is
+   * single-threaded per task.
    */
   static final class TargetTypeCache {
 
-    private record Entry(Map<String, TargetType> cols, long loadedAt, long lifeNanos) {}
+    private record Entry(
+        Map<String, TargetType> cols, Set<String> untyped, long loadedAt, long lifeNanos) {}
 
     private final Function<String, Map<String, TargetType>> loader;
     private final Map<String, Entry> entries = new HashMap<>();
 
     /**
-     * @param loader returns the guarded columns of a table (possibly empty), or {@code null}
+     * @param loader returns the kept columns of a table (possibly empty), or {@code null}
      *     when they are unknown (unreadable, or the table is not visible); it may throw a
      *     {@code RetriableException}, which caches nothing
      */
@@ -349,17 +396,30 @@ final class ValueFit {
     }
 
     Map<String, TargetType> get(String table, long nowNanos) {
+      return entry(table, nowNanos).cols();
+    }
+
+    /**
+     * The table's columns whose string value binds untyped ({@link #untypedColumns}), read the
+     * way {@link #get} reads: from a fresh entry, else through the loader. Empty when the
+     * types are unknown, so such a table binds exactly as before.
+     */
+    Set<String> untyped(String table, long nowNanos) {
+      return entry(table, nowNanos).untyped();
+    }
+
+    private Entry entry(String table, long nowNanos) {
       Entry entry = entries.get(table);
       if (entry != null && nowNanos - entry.loadedAt() < entry.lifeNanos()) {
-        return entry.cols();
+        return entry;
       }
       Map<String, TargetType> loaded = loader.apply(table);
       Entry fresh =
           loaded == null
-              ? new Entry(Map.of(), nowNanos, UNKNOWN_RETRY_NANOS) // never final: retried
-              : new Entry(Map.copyOf(loaded), nowNanos, TTL_NANOS);
+              ? new Entry(Map.of(), Set.of(), nowNanos, UNKNOWN_RETRY_NANOS) // never final
+              : new Entry(Map.copyOf(loaded), untypedColumns(loaded), nowNanos, TTL_NANOS);
       entries.put(table, fresh);
-      return fresh.cols();
+      return fresh;
     }
 
     /** Age of the table's entry, or {@link Long#MAX_VALUE} when there is none. */

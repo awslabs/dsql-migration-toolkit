@@ -660,7 +660,8 @@ class DsqlSinkTaskTest {
     // Past 30 s: re-read before refusing; the wider column holds the value.
     assertNull(task.valueFitRefusal(null, event, t0 + TimeUnit.SECONDS.toNanos(31)));
     assertEquals(2, task.loads);
-    // A delete is never refused and never reads the catalog.
+    // A delete is never refused, and this guard never reads the catalog for one (put reads a
+    // delete's table before any write for its bind: DsqlSinkNetworkTypeBindTest).
     ChangeEvent delete =
         ChangeEvent.delete("shop.other", List.of("id"), List.of(new BigDecimal("5.5")), 0L);
     assertNull(task.valueFitRefusal(null, delete, t0));

@@ -2140,17 +2140,17 @@ def test_chapter_4_does_not_say_the_sink_applies_tombstones(lang, stale) -> None
 
 
 # ---------------------------------------------------------------------------
-# 7. This version bundles sink plugin v57, which streams a '.' inside a table name
+# 7. This version bundles a sink plugin (v57 or later) that streams a '.' inside a table name
 # ---------------------------------------------------------------------------
 
 
 def test_the_bundled_sink_plugin_reads_a_dot_inside_a_table_name() -> None:
     # FAILS WITHOUT THE FIX: this version bundled sink plugin v56, so every stack it deployed
     # was judged (and recorded) as one whose sink splits a qualified name at every '.'.
-    assert s3_provision.PLUGIN_VERSION == "v57"
+    # The bundle is at or past the gate's own version (v57; v58 since the network-address
+    # types): an earlier bundle would refuse at every Deploy.
     assert plugin_reads_dotted_tables(s3_provision.PLUGIN_VERSION)
-    # The release is the gate's own version: an earlier bundle would refuse at every Deploy.
-    assert s3_provision.PLUGIN_VERSION == DOTTED_TABLE_MIN_PLUGIN_VERSION
+    assert DOTTED_TABLE_MIN_PLUGIN_VERSION == "v57"
 
 
 @pytest.mark.parametrize("engine", ["mysql", "postgres"])
@@ -2200,7 +2200,7 @@ def test_the_plugin_history_records_v57() -> None:
     # no v57: what changed in the sink and seeder ZIPs, and that Delete + Deploy picks it up.
     source = pathlib.Path(s3_provision.__file__).read_text(encoding="utf-8")
     history = " ".join(source.replace("#", " ").split())
-    note = history.split("v57 (dotted table names):", 1)[1].split('PLUGIN_VERSION = "v57"', 1)[0]
+    note = history.split("v57 (dotted table names):", 1)[1].split("v58 (network-address types):", 1)[0]
     for fact in (
         "the sink reads a qualified table name at its FIRST '.'",
         "or one with no source.table, is dead-lettered",

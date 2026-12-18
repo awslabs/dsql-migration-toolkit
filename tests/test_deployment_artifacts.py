@@ -2929,6 +2929,17 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
     # A marker a shaded dependency also holds proves nothing blob-wide, so it is looked for
     # in the class that owns it.
     class_markers = {
+        # v58: a string for an inet, cidr, macaddr or macaddr8 column is bound untyped
+        # (Types.OTHER), so Aurora DSQL parses it as the column's type; bound as varchar every
+        # insert and update was rejected (42804) and every delete keyed on one (42883). The
+        # catalog read keeps those four types (ValueFit.TargetType.fromCatalog), and bind names
+        # each placeholder's column (DsqlSinkTask.bindColumn) to look it up.
+        "network-address types kept": (
+            "dev/dsqlmigrator/connect/ValueFit$TargetType.class", b"macaddr8"
+        ),
+        "network-address string bound untyped": (
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"bindColumn"
+        ),
         # v57: a table name may hold a '.' (the sink reads a qualified name at its FIRST '.', so
         # `shop`.`orders.v2` is "shop"."orders.v2"), and a change whose database or schema name
         # holds one (Evaluation: DOTTED_SCHEMA_NAME) is dead-lettered instead of being written
@@ -3584,8 +3595,9 @@ def test_plugin_v52_history_records_the_g22_rebuild() -> None:
     source = pathlib.Path(__file__).resolve().parents[1] / "src" / "dsql_migrator" / "core"
     text = (source / "s3_provision.py").read_text(encoding="utf-8")
     history = " ".join(text.replace("#", " ").split())
-    # v55 A7, v56 T1, v57 dotted table names (s3_provision's history lists every bump).
-    assert 'PLUGIN_VERSION = "v57"' in text
+    # v55 A7, v56 T1, v57 dotted table names, v58 network-address types (s3_provision's
+    # history lists every bump).
+    assert 'PLUGIN_VERSION = "v58"' in text
     assert "rebuilt in place (G22" in history
     assert "XX000" in history
     # G22 also changed paths other than XX000 (a failed error-path rollback drops the

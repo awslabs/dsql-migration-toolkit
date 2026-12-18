@@ -114,6 +114,16 @@ import software.amazon.awssdk.services.cloudwatch.model.StandardUnit;
  * more decimal places than a {@code numeric(p,s)} keeps, or a fraction for an integer column
  * ({@link ValueFit}, fed by a per-table catalog read cached on this task).
  *
+ * <p><b>Network-address columns (plugin v58).</b> The same pre-write pass -- for a delete too --
+ * reads which of the table's columns are {@code inet}, {@code cidr}, {@code macaddr} or
+ * {@code macaddr8} ({@link ValueFit.TargetTypeCache#untyped}) and keeps that set with the event
+ * ({@link Applicable#untyped}), so no catalog read ever runs inside a chunk transaction or a
+ * one-row replay. {@link #bind} then sends a string for one of those columns untyped
+ * ({@code java.sql.Types.OTHER}), and Aurora DSQL parses it as the column's type; Debezium sends
+ * these values as plain strings, which bound as {@code varchar} Aurora DSQL rejects (42804, and
+ * 42883 on a key compare). A {@code text} column (the type the tool gave them before v0.1.592),
+ * a MySQL table, or a table whose column types could not be read binds exactly as before.
+ *
  * <p><b>Drift cool-down (per table).</b> A source DDL the target lacks (an added column, a
  * changed type or key, a dropped table), or a value sent for a column the target generates,
  * makes DSQL reject EVERY upsert of that one table, so without memory each chunk holding one
@@ -191,10 +201,11 @@ public class DsqlSinkTask extends SinkTask {
   private Connection connection;
   private ErrantRecordReporter dlqReporter; // null if the runtime has no DLQ wired
 
-  // The target column types the value-fit guard checks against (see ValueFit): one catalog
-  // read per newly seen table, then at most one per ValueFit.TTL_NANOS per table, dropped on
-  // 42703/42P01/3F000. In memory, per task: Stop CDC deletes the connector, so every Start
-  // begins cold.
+  // The target column types the value-fit guard checks against, and the network-address
+  // columns bind() sends untyped (see ValueFit): one catalog read per newly seen table, then at
+  // most one per ValueFit.TTL_NANOS per table, dropped on 42703/42P01/3F000. Read only in a
+  // put's pre-write pass, never inside a write transaction. In memory, per task: Stop CDC
+  // deletes the connector, so every Start begins cold.
   private final ValueFit.TargetTypeCache targetTypes =
       new ValueFit.TargetTypeCache(this::readTargetTypes);
   // Tables whose unreadable column types were already WARNed about on this task (once each).
@@ -637,6 +648,11 @@ public class DsqlSinkTask extends SinkTask {
         refused.add(record);
         continue;
       }
+      // The table's network-address columns, whose string values bind untyped (plugin v58):
+      // read here, for a delete too (its key may be one), so the catalog read -- one per table
+      // per ValueFit.TTL_NANOS, a cache hit otherwise -- never runs inside a chunk transaction.
+      // Kept with the event, so a later invalidation or expiry cannot change its bind.
+      Set<String> untyped = targetTypes.untyped(event.table(), now);
       // A source-keyed delete or move (G15): key its delete on the SOURCE key once Aurora
       // DSQL's unique index on exactly those columns is valid -- a REPLICA IDENTITY DEFAULT
       // before-image carries a placeholder in the added column, so the exact composite key
@@ -647,7 +663,7 @@ public class DsqlSinkTask extends SinkTask {
           && (event.isDelete() || event.isMove() || event.oldKeyUnknown())) {
         event = sourceKeySwitch(event, now);
       }
-      batch.add(new Applicable(record, event));
+      batch.add(new Applicable(record, event, untyped));
     }
     if (lookedAhead != null) {
       endLookaheads(lookedAhead);
@@ -969,7 +985,7 @@ public class DsqlSinkTask extends SinkTask {
         continue; // its partition was held earlier in this chunk: fetched again later
       }
       try {
-        commitOne(a.event());
+        commitOne(a);
         recordOps(a.event()); // committed this row: count its applied op
         if (!driftCooldown.isEmpty()) {
           clearDriftCooldownOnSuccess(a.event());
@@ -1344,7 +1360,7 @@ public class DsqlSinkTask extends SinkTask {
       TopicPartition tp = entry.getKey();
       ChangeEvent event = hold.head.event();
       try {
-        commitOne(event);
+        commitOne(hold.head);
       } catch (SQLException e) {
         rollbackQuietly();
         if (isTransient(e)) {
@@ -1728,15 +1744,16 @@ public class DsqlSinkTask extends SinkTask {
   }
 
   /**
-   * The cache loader: the guarded column types of a {@code schema.table} target, or
-   * {@code null} when they are unknown. Mirrors the apply path's failure semantics: a 40001 or
-   * an XX000 is retried ({@link OccRetry}); a transient failure -- including a 40001 or XX000
-   * whose budget ran out -- discards the connection and throws a {@link RetriableException} so
-   * Connect redelivers the batch (a transient failure never fails open); any other failure
-   * FAILS OPEN -- the table's values are written unchecked, as before this guard existed, with
-   * one WARN per table per task, and the read is retried after
-   * {@link ValueFit#UNKNOWN_RETRY_NANOS}. It never fails the task and never dead-letters a row
-   * for this.
+   * The cache loader: the kept column types of a {@code schema.table} target (guarded, or bound
+   * untyped: {@link ValueFit.Kind}), or {@code null} when they are unknown. Mirrors the apply
+   * path's failure semantics: a 40001 or an XX000 is retried ({@link OccRetry}); a transient
+   * failure -- including a 40001 or XX000 whose budget ran out -- discards the connection and
+   * throws a {@link RetriableException} so Connect redelivers the batch (a transient failure
+   * never fails open); any other failure FAILS OPEN -- the table's values are written unchecked
+   * and bound as before plugin v58 (a string for a network-address column as varchar, which
+   * Aurora DSQL rejects with a 42804 naming the column), with one WARN per table per task, and
+   * the read is retried after {@link ValueFit#UNKNOWN_RETRY_NANOS}. It never fails the task and
+   * never dead-letters a row for this.
    */
   Map<String, ValueFit.TargetType> readTargetTypes(String table) {
     String[] key = ValueFit.catalogKey(table);
@@ -1943,7 +1960,7 @@ public class DsqlSinkTask extends SinkTask {
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         Described described = describe(ps); // once per statement
         for (Applicable a : run) {
-          bind(ps, a.event(), described.meta());
+          bind(ps, a.event(), described.meta(), a.untyped());
           ps.addBatch();
         }
         try {
@@ -1994,7 +2011,8 @@ public class DsqlSinkTask extends SinkTask {
         continue;
       }
       for (int j = i; j < end; j++) {
-        out.add(new Applicable(chunk.get(j).record(), chunk.get(j).event().moveDelete()));
+        Applicable move = chunk.get(j);
+        out.add(new Applicable(move.record(), move.event().moveDelete(), move.untyped()));
       }
       out.addAll(chunk.subList(i, end));
       i = end;
@@ -2152,34 +2170,37 @@ public class DsqlSinkTask extends SinkTask {
   /**
    * Execute one change event (upsert or delete) on the open connection. A move (G15) runs its
    * delete first, on the same connection and so in the same transaction: the caller commits or
-   * rolls back both together.
+   * rolls back both together. {@code untyped} is the event's set from its put's pre-write pass
+   * ({@link Applicable#untyped}).
    */
-  private void executeOne(Connection conn, ChangeEvent event) throws SQLException {
+  private void executeOne(Connection conn, ChangeEvent event, Set<String> untyped)
+      throws SQLException {
     if (event.isMove()) {
-      executeStatement(conn, event.moveDelete());
+      executeStatement(conn, event.moveDelete(), untyped);
     }
-    executeStatement(conn, event);
+    executeStatement(conn, event, untyped);
   }
 
   /**
-   * Apply {@code event} alone in one transaction and commit it, under {@link #retried}: a row of
-   * {@link #applyRecordByRecord} and a held change's try ({@link #resolveDueHolds}). The caller
-   * rolls back on the error it throws.
+   * Apply {@code a}'s event alone in one transaction and commit it, under {@link #retried}: a row
+   * of {@link #applyRecordByRecord} and a held change's try ({@link #resolveDueHolds}). The
+   * caller rolls back on the error it throws.
    */
-  private void commitOne(ChangeEvent event) throws SQLException {
+  private void commitOne(Applicable a) throws SQLException {
     retried(
         () -> {
           Connection conn = connection();
-          executeOne(conn, event);
+          executeOne(conn, a.event(), a.untyped());
           conn.commit();
           return null;
         });
   }
 
-  private void executeStatement(Connection conn, ChangeEvent event) throws SQLException {
+  private void executeStatement(Connection conn, ChangeEvent event, Set<String> untyped)
+      throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(renderSql(event))) {
       Described described = describe(ps);
-      bind(ps, event, described.meta());
+      bind(ps, event, described.meta(), untyped);
       try {
         ps.executeUpdate();
       } catch (SQLException e) {
@@ -2608,9 +2629,21 @@ public class DsqlSinkTask extends SinkTask {
    * BIT-&gt;int decode so both data paths agree. (Only BIT(1) reaches here as a
    * Boolean: BIT(2..64) arrives as {@code io.debezium.data.Bits} bytes and TINYINT(1)
    * as an INT16, so this never mis-coerces a genuine boolean-target column.)
+   *
+   * <p><b>Network-address columns (plugin v58).</b> A {@code String} for a column in
+   * {@code untyped} (the table's {@code inet}, {@code cidr}, {@code macaddr} and
+   * {@code macaddr8} columns, read before any write: {@link ValueFit.TargetTypeCache#untyped})
+   * is bound with {@code setObject(i, s, Types.OTHER)}, which pgjdbc sends untyped, so Aurora
+   * DSQL parses it as the column's type -- the way Full Load's text reaches such a column.
+   * Bound as {@code varchar} (pgjdbc's default for a string) it is rejected: 42804 on an insert
+   * or update, 42883 on the key compare of a delete. Every other value, and every value when
+   * {@code untyped} is empty, binds exactly as before. Static: it can read no catalog.
    */
   private static void bind(
-      PreparedStatement ps, ChangeEvent event, java.sql.ParameterMetaData meta)
+      PreparedStatement ps,
+      ChangeEvent event,
+      java.sql.ParameterMetaData meta,
+      Set<String> untyped)
       throws SQLException {
     List<Object> binds = event.isDelete() ? event.deleteBindValues() : event.values();
     for (int i = 0; i < binds.size(); i++) {
@@ -2636,8 +2669,34 @@ public class DsqlSinkTask extends SinkTask {
                 + " Schema Conversion, as for Full Load)",
             "22008");
       }
+      if (value instanceof String text
+          && !untyped.isEmpty()
+          && untyped.contains(bindColumn(event, i))) {
+        ps.setObject(i + 1, text, java.sql.Types.OTHER); // untyped: Aurora DSQL parses it
+        continue;
+      }
       ps.setObject(i + 1, bindValue(value, booleanParam, integerParam));
     }
+  }
+
+  /**
+   * The column bound at 0-based placeholder {@code i} of {@code event}'s statement: an upsert's
+   * {@link ChangeEvent#columns()}; a delete's key columns, then any spared columns
+   * ({@link ChangeEvent#deleteBindValues()}). {@code null} past the end. Pure and
+   * package-private for tests.
+   */
+  static String bindColumn(ChangeEvent event, int i) {
+    if (!event.isDelete()) {
+      List<String> columns = event.columns();
+      return i < columns.size() ? columns.get(i) : null;
+    }
+    List<String> key = event.pkColumns();
+    if (i < key.size()) {
+      return key.get(i);
+    }
+    List<String> spared = event.unlessColumns();
+    int j = i - key.size();
+    return spared != null && j < spared.size() ? spared.get(j) : null;
   }
 
   /** An interval (a TIME duration) bound to a time / timetz parameter. */
@@ -3140,14 +3199,33 @@ public class DsqlSinkTask extends SinkTask {
     }
   }
 
-  /** A change event paired with the SinkRecord it came from (for DLQ reporting). */
+  /**
+   * A change event paired with the SinkRecord it came from (for DLQ reporting), and its table's
+   * network-address columns as its put's pre-write pass read them ({@link #untyped}).
+   */
   static final class Applicable {
     private final SinkRecord record;
     private final ChangeEvent event;
+    private final Set<String> untyped;
 
     Applicable(SinkRecord record, ChangeEvent event) {
+      this(record, event, Set.of());
+    }
+
+    Applicable(SinkRecord record, ChangeEvent event, Set<String> untyped) {
       this.record = record;
       this.event = event;
+      this.untyped = untyped == null ? Set.of() : untyped;
+    }
+
+    /**
+     * The columns of this event's table whose string value binds untyped ({@link #bind}): its
+     * {@code inet}, {@code cidr}, {@code macaddr} and {@code macaddr8} columns, empty when it has
+     * none or its column types could not be read. Kept with the event, so a held change's later
+     * try, a one-row replay and a move's delete bind as its put read them, with no catalog read.
+     */
+    Set<String> untyped() {
+      return untyped;
     }
 
     SinkRecord record() {

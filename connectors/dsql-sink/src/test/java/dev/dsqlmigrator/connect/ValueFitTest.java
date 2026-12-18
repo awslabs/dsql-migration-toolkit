@@ -311,6 +311,64 @@ class ValueFitTest {
   }
 
   @Test
+  void networkAddressColumnsAreKeptToBindUntypedAndAreNeverRefused() throws Exception {
+    // FAILS WITHOUT THE FIX (plugin v57): these types were not kept (fromCatalog null), so the
+    // sink could not tell such a column from text and bound its string as varchar (42804).
+    for (String type : List.of("inet", "cidr", "macaddr", "macaddr8")) {
+      ValueFit.TargetType target = ValueFit.TargetType.fromCatalog(type, null, null);
+      assertNotNull(target, type);
+      assertEquals(ValueFit.Kind.UNTYPED_TEXT, target.kind(), type);
+      assertEquals(type, target.sqlName());
+      assertEquals(target, ValueFit.TargetType.fromCatalog(" " + type.toUpperCase() + " ", null, null));
+      // Never refused, whatever reaches it: the string Debezium sends, a number, an interval.
+      assertNull(rule(5L, target), type);
+      assertNull(rule(new BigDecimal("1.5"), target), type);
+      org.postgresql.util.PGobject interval = new org.postgresql.util.PGobject();
+      interval.setType("interval");
+      interval.setValue("PT30H");
+      ChangeEvent event =
+          ChangeEvent.upsert(
+              "net.hosts", List.of("id", "a", "b", "c"),
+              List.of(1L, "10.0.0.1/8", 7L, interval), List.of("id"), List.of(1L), 0L);
+      assertNull(
+          ValueFit.refusal(event, Map.of("a", target, "b", target, "c", target), c -> false),
+          type);
+    }
+    // An array of them is jsonb on the target (data_type ARRAY): not kept.
+    assertNull(ValueFit.TargetType.fromCatalog("ARRAY", null, null));
+  }
+
+  @Test
+  void untypedColumnsAreReadOnceWithTheGuardedTypes() {
+    ValueFit.TargetType inet = ValueFit.TargetType.fromCatalog("inet", null, null);
+    ValueFit.TargetType mac = ValueFit.TargetType.fromCatalog("macaddr", null, null);
+    assertEquals(
+        java.util.Set.of("ip", "mac"),
+        ValueFit.untypedColumns(Map.of("flag", BOOL, "ip", inet, "mac", mac, "n", NUM_10_2)));
+    assertTrue(ValueFit.untypedColumns(Map.of("flag", BOOL)).isEmpty());
+    assertTrue(ValueFit.untypedColumns(Map.of()).isEmpty());
+
+    AtomicInteger loads = new AtomicInteger();
+    ValueFit.TargetTypeCache cache =
+        new ValueFit.TargetTypeCache(
+            table -> {
+              loads.incrementAndGet();
+              return table.equals("net.gone") ? null : Map.of("flag", BOOL, "ip", inet);
+            });
+    long t0 = 1_000_000_000L;
+    assertEquals(java.util.Set.of("ip"), cache.untyped("net.hosts", t0));
+    assertEquals(Map.of("flag", BOOL, "ip", inet), cache.get("net.hosts", t0 + 1));
+    assertEquals(java.util.Set.of("ip"), cache.untyped("net.hosts", t0 + 2));
+    assertEquals(1, loads.get(), "the set comes with the entry: one read");
+    cache.untyped("net.hosts", t0 + ValueFit.TTL_NANOS);
+    assertEquals(2, loads.get(), "read again after the TTL, like the guarded types");
+    // Unknown types bind as before: an empty set, retried like the guarded types.
+    assertTrue(cache.untyped("net.gone", t0).isEmpty());
+    assertTrue(cache.untyped("net.gone", t0 + TimeUnit.SECONDS.toNanos(59)).isEmpty());
+    assertEquals(3, loads.get());
+  }
+
+  @Test
   void aValueThatFitsIsTheSameObject() {
     // The guard never produces a replacement value: it only says yes or no. Pinned so a later
     // "normalise while checking" change cannot slip a rescaled BigDecimal onto the bind path.

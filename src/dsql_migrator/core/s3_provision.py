@@ -968,7 +968,34 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   Delete + Deploy CDC infrastructure to pick up v57 (Start CDC does not re-register the
 #   plugin, and the seeder Lambda's key is set only at Deploy), which also drops the stream
 #   position (MySQL re-reads from the watermark; the PostgreSQL slot is recreated).
-PLUGIN_VERSION = "v57"
+# v58 (network-address types): the sink ZIP's CONTENT changed --
+#   * a string for an inet, cidr, macaddr or macaddr8 column is bound untyped
+#     (setObject(i, s, Types.OTHER)), so Aurora DSQL parses it as the column's type, as it
+#     parses the text Full Load sends. Since 0.1.592 Schema Conversion keeps these four
+#     PostgreSQL types as themselves (earlier versions made them text). The PostgreSQL source
+#     connector does not propagate source column types, so Debezium sends their values as plain
+#     strings, which pgjdbc binds as varchar: v57 and every earlier sink had each insert and
+#     update of such a column rejected (42804) and each delete keyed on one (42883), every row
+#     dead-lettered under a TYPE_CHANGE drift banner (core/cdc.py classifies both so). The sink
+#     reads which columns have one of these types from the per-table catalog read it already
+#     makes for the value-fit guard (ValueFit.CATALOG_SQL; a new kind, ValueFit.Kind.UNTYPED_TEXT,
+#     that the guard never refuses), now for a delete's table too, in the put's pre-write pass,
+#     so no catalog read runs inside a chunk transaction; each event keeps the set its put read
+#     (DsqlSinkTask.Applicable.untyped), so a one-row replay, a held change's try and a move's
+#     delete bind the same way. A text column (the type earlier versions gave these columns), a
+#     MySQL table, and a table whose column types cannot be read bind exactly as before (the
+#     last keeps Aurora DSQL's 42804 dead letter naming the column). A table seen only through
+#     deletes now costs the same bounded information_schema read per table per 10 minutes as
+#     any other. A NULL, and an array of these types (jsonb on the target), are unchanged.
+#   No config key, template property or Start CDC change; the worker configuration, connector
+#   properties, Debezium ZIPs, seeder Lambda and the sink's version() string are unchanged (the
+#   bump renames only the CustomPlugins and the worker configurations). Bumped because the ZIP
+#   changed; a live cdc-stack needs Delete + Deploy CDC infrastructure to pick up v58 (Start CDC
+#   does not re-register the plugin), which also drops the stream position (MySQL re-reads from
+#   the watermark; the PostgreSQL slot is recreated). Only a stack that streams a native network
+#   column needs it: a MySQL migration, or a PostgreSQL table whose network columns are text on
+#   the target, streams the same on any plugin.
+PLUGIN_VERSION = "v58"
 
 
 class S3ProvisionError(RuntimeError):
