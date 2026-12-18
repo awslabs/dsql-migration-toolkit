@@ -331,9 +331,10 @@ them: Evaluation flags each one **MANUAL** and says how to re-create it. Rewrite
 one in PL/pgSQL; a PostgreSQL one can usually be re-created from its definition. Create a
 trigger only after the data load (for a CDC migration, at cut over after the final
 drain): the copied rows already hold what the source trigger did, so a trigger that
-exists while the tool writes them does it again. **Scheduled jobs** (MySQL's Event
-Scheduler, or a PostgreSQL scheduler like `pg_cron`) are flagged UNSUPPORTED: move them to
-EventBridge / Lambda. See
+exists while the tool writes them does it again. **Scheduled jobs** have no Aurora DSQL
+form: Evaluation flags each MySQL Event Scheduler event UNSUPPORTED, but it does not
+detect a PostgreSQL scheduler such as `pg_cron`, so list its jobs yourself (its `cron.job`
+table). Move both to EventBridge / Lambda. See
 [Chapter 6 §6.1](06-limitations.md#61-aurora-dsql-feature-limits-your-schema-must-fit-these).
 
 **Q21. My table has no primary key. Can I migrate it?**

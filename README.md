@@ -84,7 +84,7 @@ source again).
 - **Single region only** — the source and target must be in the same AWS region.
 - **Doesn't migrate triggers or routines** — Aurora DSQL supports triggers and PL/pgSQL
   functions and procedures, but you re-create them yourself (Evaluation lists each one and
-  says how), a trigger only after the data load.
+  says how), a trigger only after the data load (at cut over for a CDC migration).
 - **Inherits DSQL's constraints** — a per-transaction row limit; a ~1 MiB per-value
   limit; no event scheduler; and more.
 

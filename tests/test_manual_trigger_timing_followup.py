@@ -1,0 +1,307 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The manual and READMEs (en, ko, ja) say when to re-create a trigger everywhere they say it,
+the cut-over runbook reminds the reader to do it, and the FAQ claims no scheduler detection
+the tool does not have (v0.1.592 release follow-up).
+
+* Every summary of the trigger timing ("a trigger only after the data load") now carries the
+  CDC qualifier the detailed sites already had (at cut over for a CDC migration): the root
+  READMEs, chapter 0, chapter 2's most-common-findings bullet, the Korean manual index and
+  section 10.2 (whose Korean and Japanese flow dropped the timing altogether).
+* Section 10.3's runbooks never mentioned triggers, though chapters 2, 4, 6 and 11 send the
+  reader to re-create them at cut over. The Full Load only runbook now says a Drop & reload
+  drops a table's triggers, and the Full Load + CDC one says to re-create them after the
+  final drain and before repointing (or ENABLE the ones created disabled), linking 4.4. The
+  Cut over screen has no such step (the tool migrates no trigger), so the runbook says the
+  screen does not list it instead of claiming to mirror it.
+* FAQ Q20 said a PostgreSQL scheduler like pg_cron is flagged UNSUPPORTED; the PostgreSQL
+  collector returns no events and no rule reads pg_cron, so only a MySQL event is flagged.
+* The Korean feature-limits row made "window functions" its own item, so it read as if
+  Aurora DSQL had no window functions at all; "user-defined" now covers both, as in en/ja.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+LANGUAGES = ("en", "ko", "ja")
+_ROOT = Path(__file__).resolve().parents[1]
+_MANUAL = _ROOT / "docs" / "manual"
+_README = {"en": "README.md", "ko": "README.ko.md", "ja": "README.ja.md"}
+
+
+def _flat(language: str, text: str) -> str:
+    """``text`` with its line wrapping undone (all whitespace dropped for Japanese, whose
+    lines break between characters)."""
+    if language == "ja":
+        return re.sub(r"\s+", "", text)
+    return re.sub(r"\s+", " ", text)
+
+
+def _read(language: str, path: Path) -> str:
+    return _flat(language, path.read_text(encoding="utf-8"))
+
+
+def _chapter(language: str, name: str) -> str:
+    return _read(language, _MANUAL / language / name)
+
+
+def _has(language: str, text: str, phrase: str) -> bool:
+    return _flat(language, phrase).strip() in text
+
+
+# -- 1. Every summary of the trigger timing names cut over for a CDC migration -------------
+
+# The phrase each language uses for "a trigger only after the data load", and the words for
+# "cut over" that must follow it closely.
+_TIMING = {
+    "en": ("a trigger only after the data load", "cut over", 60),
+    "ko": ("트리거는 데이터 적재", "cut over", 60),
+    "ja": ("トリガーはデータのロード", "カットオーバー", 40),
+}
+
+# The summary sites the follow-up fixed (each must exist, so the sweep below cannot pass by
+# finding none of them).
+_SUMMARY_SITES = {
+    "en": {
+        _ROOT / "README.md": "a trigger only after the data load (at cut over for a CDC migration).",
+        _MANUAL / "en" / "00-before-you-begin.md": (
+            "a trigger only after the data load (at cut over for a CDC migration)."
+        ),
+        _MANUAL / "en" / "02-evaluation-and-schema-conversion.md": (
+            "(rewrite a MySQL one in PL/pgSQL), a trigger only after the data load (at cut over "
+            "for a CDC migration). **Events**"
+        ),
+        _MANUAL / "en" / "10-conclusion.md": (
+            "a trigger only after the data load, at cut over for a CDC migration; cascade FKs"
+        ),
+    },
+    "ko": {
+        _ROOT / "README.ko.md": "트리거는 데이터 적재 후에(CDC 마이그레이션이라면 cut over 시점에).",
+        _MANUAL / "ko" / "00-before-you-begin.md": (
+            "트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만듭니다."
+        ),
+        _MANUAL / "ko" / "02-evaluation-and-schema-conversion.md": (
+            "(MySQL의 것은 PL/pgSQL로 다시 작성), 트리거는 데이터 적재가 끝난 뒤에(CDC "
+            "마이그레이션이라면 cut over 시점에) 만드세요. **이벤트**"
+        ),
+        _MANUAL / "ko" / "README.md": (
+            "트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만듭니다."
+        ),
+        _MANUAL / "ko" / "10-conclusion.md": (
+            "결정하세요. 트리거는 데이터 적재가 끝난 뒤에, CDC 마이그레이션이라면 cut over 시점에 "
+            "만듭니다."
+        ),
+    },
+    "ja": {
+        _ROOT / "README.ja.md": (
+            "トリガーはデータのロード後に（CDC マイグレーションならカットオーバー時に）作成する。"
+        ),
+        _MANUAL / "ja" / "00-before-you-begin.md": (
+            "トリガーはデータのロードが終わってから（CDC マイグレーションならカットオーバー時に）"
+            "作成します。"
+        ),
+        _MANUAL / "ja" / "02-evaluation-and-schema-conversion.md": (
+            "(MySQL のものは PL/pgSQL で書き直します)、トリガーはデータのロードが終わってから "
+            "(CDC マイグレーションならカットオーバー時に) 作成します。**イベント**"
+        ),
+        _MANUAL / "ja" / "10-conclusion.md": (
+            "について判断します。トリガーはデータのロードが終わってから、CDC マイグレーションなら"
+            "カットオーバー時に作成します。"
+        ),
+    },
+}
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_each_fixed_summary_site_carries_the_cdc_qualifier(language: str) -> None:
+    # FAILS WITHOUT THE FIX: these sites said only "a trigger only after the data load" (ko
+    # and ja 10.2 not even that), while every detailed site says it is cut over for CDC.
+    for path, phrase in _SUMMARY_SITES[language].items():
+        assert _has(language, _read(language, path), phrase), (language, path.name, phrase)
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_no_site_gives_the_trigger_timing_without_cut_over(language: str) -> None:
+    """A sweep over the README and every manual page: wherever the timing is given, cut over
+    follows within a few words, so a new summary cannot drop the CDC case again."""
+    base, qualifier, window = _TIMING[language]
+    base, qualifier = _flat(language, base), _flat(language, qualifier)
+    pages = [_ROOT / _README[language], *sorted((_MANUAL / language).glob("*.md"))]
+    seen = 0
+    for path in pages:
+        text = _read(language, path)
+        for match in re.finditer(re.escape(base), text):
+            seen += 1
+            after = text[match.end() : match.end() + window]
+            assert qualifier in after, (language, path.name, after)
+    assert seen >= len(_SUMMARY_SITES[language]), (language, seen)
+
+
+# -- 2. The cut-over runbook reminds the reader to re-create triggers -----------------------
+
+_SECTION_10_3 = {"en": "## 10.3", "ko": "## 10.3", "ja": "## 10.3"}
+_FULL_LOAD_ONLY = {
+    "en": "### Full Load only (a short maintenance freeze)",
+    "ko": "### Full load only (짧은 점검 동결)",
+    "ja": "### Full Load のみ（短いメンテナンス凍結）",
+}
+_WITH_CDC = {
+    "en": "### Full Load + CDC (near-zero-downtime)",
+    "ko": "### Full load + CDC (거의 무중단)",
+    "ja": "### Full Load + CDC（ほぼ無停止）",
+}
+_ROLLBACK = {"en": "### Rollback anchor", "ko": "### 롤백 앵커", "ja": "### ロールバックのアンカー"}
+_ANCHOR_4_4 = {
+    "en": "04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path",
+    "ko": "04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식",
+    "ja": "04-cdc-and-dsql-constraints.md#44-sink-がデータパスで-dsql-の制約を処理する方法",
+}
+# What each part of 10.3 must now say.
+_RUNBOOK = {
+    "en": {
+        "intro": "plus one task the screen does not list: re-creating the triggers, which the "
+        "tool does not migrate.",
+        "full-load-only": "A reload drops the table's triggers too, which the Cut over step "
+        "does not list (the tool migrates none): re-create them after the reload",
+        "cdc": (
+            "**Re-create the triggers before you repoint.** The Cut over step does not list "
+            "this",
+            "after the final drain, or `ENABLE TRIGGER` the ones you created disabled",
+        ),
+    },
+    "ko": {
+        "intro": "화면에는 없는 작업 하나를 더한 것입니다: 도구가 마이그레이션하지 않는 트리거를 "
+        "다시 만드는 일입니다.",
+        "full-load-only": "다시 적재하면 테이블의 트리거도 함께 사라집니다. Cut over 단계는 이를 "
+        "안내하지 않으니",
+        "cdc": (
+            "**애플리케이션을 전환하기 전에 트리거를 다시 만드세요.** Cut over 단계는 이를 안내하지 "
+            "않습니다",
+            "최종 드레인 뒤에 Aurora DSQL에 직접 만들거나, 비활성화한 채 만들어 둔 트리거를 "
+            "활성화하세요(`ENABLE TRIGGER`",
+        ),
+    },
+    "ja": {
+        "intro": "画面には載っていない作業を 1 つ加えたものです: ツールが移行しないトリガーの"
+        "作り直しです。",
+        "full-load-only": "再ロードするとテーブルのトリガーも一緒に消えますが、Cut over ステップは"
+        "これを示しません",
+        "cdc": (
+            "**再ポイントする前にトリガーを作り直す。** Cut over ステップはこれを示しません",
+            "最終ドレインの後に Aurora DSQL で自分で作成するか、無効にして作成しておいたトリガーを"
+            "有効にします (`ENABLE TRIGGER`",
+        ),
+    },
+}
+
+
+def _cut_over_screen_text() -> str:
+    """Every step of both runbooks the Cut over screen shows."""
+    from tests.test_g25_fl_r8 import _cutover_steps
+
+    return " ".join(
+        text for cdc in (False, True) for text in _cutover_steps(cdc_in_use=cdc).values()
+    )
+
+
+def test_the_cut_over_screen_lists_no_trigger_step() -> None:
+    """The fact the manual is pinned to: the tool migrates no trigger and its Cut over runbook
+    has no trigger step, so the manual must not present one as mirrored from the screen."""
+    assert "trigger" not in _cut_over_screen_text().lower()
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_runbooks_say_to_re_create_triggers_and_that_the_screen_does_not(
+    language: str,
+) -> None:
+    # FAILS WITHOUT THE FIX: 10.3 never mentioned triggers, and said it was "the same
+    # guidance" as the screen's runbook.
+    assert "trigger" not in _cut_over_screen_text().lower()
+    chapter = _chapter(language, "10-conclusion.md")
+    section = chapter.split(_flat(language, _SECTION_10_3[language]), 1)[1]
+    intro, rest = section.split(_flat(language, _FULL_LOAD_ONLY[language]), 1)
+    full_load_only, rest = rest.split(_flat(language, _WITH_CDC[language]), 1)
+    with_cdc = rest.split(_flat(language, _ROLLBACK[language]), 1)[0]
+    expected = _RUNBOOK[language]
+    assert _has(language, intro, expected["intro"]), (language, intro[-300:])
+    # Full Load only: in step 2 (the Drop & reload), before step 3.
+    step2 = full_load_only.split(" 2. " if language != "ja" else "2.", 1)[1]
+    step2 = step2.split(" 3. **" if language != "ja" else "3.**", 1)[0]
+    assert _has(language, step2, expected["full-load-only"]), (language, step2[-400:])
+    # Full Load + CDC: in step 5 (after the final drain and validation, before step 6's
+    # teardown), linking section 4.4.
+    step5 = with_cdc.split(" 5. **" if language != "ja" else "5.**", 1)[1]
+    step5 = step5.split(" 6. **" if language != "ja" else "6.**", 1)[0]
+    for phrase in expected["cdc"]:
+        assert _has(language, step5, phrase), (language, phrase)
+    assert f"({_flat(language, _ANCHOR_4_4[language])})" in step5, language
+
+
+# -- 3. FAQ Q20 flags only MySQL events, and says pg_cron is not detected -------------------
+
+_SCHEDULED_JOBS = {
+    "en": (
+        "Evaluation flags each MySQL Event Scheduler event UNSUPPORTED, but it does not detect "
+        "a PostgreSQL scheduler such as `pg_cron`, so list its jobs yourself",
+        "or a PostgreSQL scheduler like `pg_cron`) are flagged UNSUPPORTED",
+    ),
+    "ko": (
+        "Evaluation은 MySQL Event Scheduler의 이벤트를 각각 UNSUPPORTED로 표시하지만, `pg_cron` "
+        "같은 PostgreSQL 스케줄러는 감지하지 못하므로 그 작업 목록은 직접 확인하세요",
+        "PostgreSQL의 `pg_cron` 같은 스케줄러)은 UNSUPPORTED로 표시되며",
+    ),
+    "ja": (
+        "Evaluation は MySQL の Event Scheduler のイベントをそれぞれ UNSUPPORTED としてフラグ"
+        "しますが、`pg_cron` のような PostgreSQL のスケジューラーは検出しないため、そのジョブは"
+        "自分で洗い出してください",
+        "PostgreSQL の `pg_cron` のようなスケジューラー）は UNSUPPORTED としてフラグが立つ",
+    ),
+}
+
+
+def test_the_tool_does_not_detect_a_postgresql_scheduler() -> None:
+    """The facts the FAQ is pinned to: the PostgreSQL collector returns no events, and no
+    assessor rule reads pg_cron."""
+    from dsql_migrator.core import assessor, assessor_postgres
+    from dsql_migrator.core.source_dialect import postgres
+
+    for module in (assessor, assessor_postgres, postgres):
+        source = Path(module.__file__).read_text(encoding="utf-8")
+        assert "pg_cron" not in source and "cron.job" not in source, module.__name__
+    assert "Events stay empty -- PostgreSQL has no scheduled" in Path(
+        postgres.__file__
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_faq_flags_only_mysql_events(language: str) -> None:
+    # FAILS WITHOUT THE FIX: Q20 said a PostgreSQL scheduler like pg_cron is flagged
+    # UNSUPPORTED, which no rule does.
+    faq = _chapter(language, "11-customer-faq.md")
+    now, stale = _SCHEDULED_JOBS[language]
+    assert _has(language, faq, now), language
+    assert not _has(language, faq, stale), language
+    assert "EventBridge / Lambda" in faq or "EventBridge/Lambda" in faq, language
+
+
+# -- 4. The Korean feature-limits row: "user-defined" covers window functions too -----------
+
+_USER_DEFINED_ROW = {
+    "en": "No scheduled events, user-defined aggregates or window functions",
+    "ko": "스케줄 이벤트와 사용자 정의 집계 함수·윈도 함수가 없습니다",
+    "ja": "スケジュールイベント、ユーザー定義の集約関数・ウィンドウ関数がありません",
+}
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_feature_limits_row_says_user_defined_window_functions(language: str) -> None:
+    # FAILS WITHOUT THE FIX (ko): "사용자 정의 집계 함수, 윈도 함수가 없습니다" made window
+    # functions their own item, so Aurora DSQL read as having none at all.
+    limits = _chapter(language, "06-limitations.md")
+    assert _has(language, limits, _USER_DEFINED_ROW[language]), language
+    assert not _has(language, limits, "사용자 정의 집계 함수, 윈도 함수"), language

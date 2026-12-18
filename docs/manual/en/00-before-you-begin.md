@@ -63,13 +63,14 @@ full, enforced limits are in [Chapter 6 — Limitations](06-limitations.md).
       re-creates them after the data load, for a CDC migration at cut over.) **Triggers
       and PL/pgSQL functions and procedures are supported, but the tool does not migrate
       them:** you re-create them yourself (a MySQL one rewritten in PL/pgSQL), a trigger
-      only after the data load. You don't have to hunt for these: **Evaluation** flags
-      every one as `AUTO` / `MANUAL` / `UNSUPPORTED` with a recommended action. For a
-      **PostgreSQL source** it also covers PG-only column types DSQL can't store: most are
-      re-typed to one that holds the same data (an array → `jsonb`, `money` → `numeric`,
-      `enum` → `text`) for you to review, and only a type with no stand-in (a composite, a
-      domain, an extension type such as pgvector) is `UNSUPPORTED`. Resolve the
-      `UNSUPPORTED` items and decide the `MANUAL` ones before loading data.
+      only after the data load (at cut over for a CDC migration). You don't have to hunt
+      for these: **Evaluation** flags every one as `AUTO` / `MANUAL` / `UNSUPPORTED` with a
+      recommended action. For a **PostgreSQL source** it also covers PG-only column types
+      DSQL can't store: most are re-typed to one that holds the same data (an array →
+      `jsonb`, `money` → `numeric`, `enum` → `text`) for you to review, and only a type with
+      no stand-in (a composite, a domain, an extension type such as pgvector) is
+      `UNSUPPORTED`. Resolve the `UNSUPPORTED` items and decide the `MANUAL` ones before
+      loading data.
       → [Chapter 2](02-evaluation-and-schema-conversion.md), [Chapter 6](06-limitations.md)
 
 - [ ] **PostgreSQL row-level security needs a migration user that reads every row.** DSQL

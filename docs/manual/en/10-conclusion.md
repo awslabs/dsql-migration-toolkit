@@ -51,9 +51,9 @@ Full Load alone is simpler and cheaper.
 2. **Evaluation** — read the compatibility report. Resolve every **UNSUPPORTED** item (no
    primary key, scheduled events, PostgreSQL types with no DSQL equivalent) and decide
    each **MANUAL** item (triggers and routines to re-create by hand, a trigger only after
-   the data load; cascade FKs that CDC can't replicate, spatial types,
-   FULLTEXT/SPATIAL indexes, `ENUM`/`SET`, oversized LOB/JSON columns — check their sizes
-   first, etc.). *Don't skip this* — it's what turns "the load failed mysteriously" into
+   the data load, at cut over for a CDC migration; cascade FKs that CDC can't replicate,
+   spatial types, FULLTEXT/SPATIAL indexes, `ENUM`/`SET`, oversized LOB/JSON columns —
+   check their sizes first, etc.). *Don't skip this* — it's what turns "the load failed mysteriously" into
    "I knew that object needed changing." It is also where you learn whether CDC is viable
    at all: a source cascade (`ON DELETE/UPDATE CASCADE`) never reaches the binary log, so
    CDC can't replicate it — the orphaned child rows it leaves then fail Aurora DSQL's
@@ -89,7 +89,8 @@ shows the matching runbook on the **Cut over** step once Validation is a clean M
 for CDC, the dead-letter check in
 [§5.5](05-validation.md#55-cdc-dead-letters-and-cut-over) and the source schema re-check
 in [§5.7](05-validation.md#57-source-schema-changes-and-cut-over) clear); below is the
-same guidance for each path.
+same guidance for each path, plus one task the screen does not list: re-creating the
+triggers, which the tool does not migrate.
 
 ### Full Load only (a short maintenance freeze)
 
@@ -104,7 +105,9 @@ lasts the length of the load + validation.
    made since), then validate with CHECKSUM. A reload drops a table's foreign keys with
    it: click **Apply foreign keys** again on the Data Migration step (or on Cut over) —
    each key is added at once and enforces every new write, and Aurora DSQL validates the
-   rows already loaded in the background.
+   rows already loaded in the background. A reload drops the table's triggers too, which
+   the Cut over step does not list (the tool migrates none): re-create them after the
+   reload, with any you have not created yet, before you repoint.
 3. **Validation** — confirm a clean **MATCH** (the go/no-go gate). On a PostgreSQL source,
    a sequence no column owns (Evaluation's `PG_STANDALONE_SEQUENCE`) is then yours to move
    past the source's final value: the Cut over step lists each one under *Before you
@@ -160,6 +163,11 @@ shrinks to just the final drain + smoke test.
      does Start CDC's **Remove foreign keys**, so apply the keys again after the final
      drain. Keys not in place and keys not validated are two separate holds, each with its
      own choice.
+   - **Re-create the triggers before you repoint.** The Cut over step does not list this:
+     the tool migrates no trigger, so you create them on Aurora DSQL yourself, after the
+     final drain, or `ENABLE TRIGGER` the ones you created disabled
+     ([§4.4](04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path)).
+     A trigger that exists while CDC writes does again what the copied rows already hold.
 6. **Tear the CDC pipeline down LAST** — click **Start over (top right)** → *Delete all
    CDC infrastructure*. It ends replication, stops MSK / MSK Connect / NAT cost, and
    clears the old stack (a future fresh Full Load or CDC needs it removed before it can

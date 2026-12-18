@@ -144,7 +144,8 @@ Work the list top-down by severity:
   (`BYTEA_KEY`): add or re-key it on the source.
 - **Triggers and routines**: they are not migrated. Aurora DSQL supports them, so
   re-create them on the target (rewrite a MySQL one in PL/pgSQL), a trigger only after the
-  data load. **Events**: move their schedule outside the database.
+  data load (at cut over for a CDC migration). **Events**: move their schedule outside the
+  database.
 - **Text compares differently** (`CI_COLLATION`): Aurora DSQL compares text by its bytes, so after a
   case-insensitive MySQL collation `=`, `LIKE` and `UNIQUE` become case-sensitive.
 - A **dropped default**, or MySQL `ON UPDATE CURRENT_TIMESTAMP` (`DEFAULT_DROPPED`,
