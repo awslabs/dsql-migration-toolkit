@@ -2242,6 +2242,25 @@ def _inventory_columns(
     return columns
 
 
+# PostgreSQL 16's reserved and type/function-name key words: none is a name PostgreSQL
+# takes unquoted where a savepoint is named (its grammar wants a ColId there), though MySQL
+# takes several (end, user, do, only, offset) -- written unquoted, Aurora DSQL refuses the
+# statement (42601).
+_POSTGRES_RESERVED_WORDS = frozenset(
+    """
+    all analyse analyze and any array as asc asymmetric authorization binary both case cast
+    check collate collation column concurrently constraint create cross current_catalog
+    current_date current_role current_schema current_time current_timestamp current_user
+    default deferrable desc distinct do else end except false fetch for foreign freeze from
+    full grant group having ilike in initially inner intersect into is isnull join lateral
+    leading left like limit localtime localtimestamp natural not notnull null offset on
+    only or order outer overlaps placing primary references returning right select
+    session_user similar some symmetric system_user table tablesample then to trailing true
+    union unique user using variadic verbose when where window with
+    """.split()
+)
+
+
 class _SavepointStatements:
     """Parser mixin: ``SAVEPOINT name`` and ``RELEASE [SAVEPOINT] name`` read as the
     statements they are. sqlglot reads either as a column aliased by the name (``SAVEPOINT
@@ -2251,9 +2270,17 @@ class _SavepointStatements:
 
     ``FOLD_SAVEPOINT_NAMES``: the source compares savepoint names regardless of case (MySQL),
     so each name -- a ``ROLLBACK TO``'s too -- is written in lower case, and a quoted
-    ``Sp1`` and a later ``sp1`` stay one savepoint on Aurora DSQL."""
+    ``Sp1`` and a later ``sp1`` stay one savepoint on Aurora DSQL. An unquoted name PostgreSQL
+    reserves (MySQL's ``SAVEPOINT end``) is written quoted, in lower case: the same savepoint."""
 
     FOLD_SAVEPOINT_NAMES = False
+
+    def _savepoint_name(self, name: exp.Identifier) -> exp.Identifier:
+        """``name`` as Aurora DSQL is to read it (see the class)."""
+        text = name.name.lower() if self.FOLD_SAVEPOINT_NAMES else name.name
+        if not name.quoted and text.lower() in _POSTGRES_RESERVED_WORDS:
+            return exp.to_identifier(text.lower(), quoted=True)
+        return exp.to_identifier(text, quoted=name.quoted)
 
     def _parse_statement(self) -> "Optional[exp.Expression]":
         start = self._index
@@ -2265,8 +2292,7 @@ class _SavepointStatements:
                 self._advance()  # RELEASE [SAVEPOINT] name
             name = self._parse_id_var(any_token=False)
             if name is not None and (not self._curr or self._curr.token_type == TokenType.SEMICOLON):
-                text = name.name.lower() if self.FOLD_SAVEPOINT_NAMES else name.name
-                written = exp.to_identifier(text, quoted=name.quoted).sql(dialect=_POSTGRES)
+                written = self._savepoint_name(name).sql(dialect=_POSTGRES)
                 command = exp.Command(
                     this="SAVEPOINT" if word == "SAVEPOINT" else "RELEASE SAVEPOINT",
                     expression=exp.Literal.string(written),
@@ -2277,14 +2303,18 @@ class _SavepointStatements:
             self._retreat(start)
         statement = super()._parse_statement()
         savepoint = statement.args.get("savepoint") if isinstance(statement, exp.Rollback) else None
-        if self.FOLD_SAVEPOINT_NAMES and isinstance(savepoint, exp.Identifier):
-            savepoint.set("this", savepoint.name.lower())
+        if isinstance(savepoint, exp.Identifier):
+            statement.set("savepoint", self._savepoint_name(savepoint))
         return statement
 
 
 class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
     """MySQL as the Query Converter reads it: :data:`MYSQL_EXPRESSION_DIALECT` (a view's
-    semantics) plus the savepoint statements, their names folded to lower case."""
+    semantics) plus the savepoint statements, their names folded to lower case.
+
+    The tokenizer is the base dialect's own, as in :class:`_PostgresQueryDialect`."""
+
+    Tokenizer = MYSQL_EXPRESSION_DIALECT.tokenizer_class
 
     class Parser(_SavepointStatements, MYSQL_EXPRESSION_DIALECT.Parser):
         FOLD_SAVEPOINT_NAMES = True
@@ -2292,7 +2322,13 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
 
 class _PostgresQueryDialect(Postgres):
     """PostgreSQL as the Query Converter reads it: the savepoint statements, their names
-    kept as PostgreSQL reads them."""
+    kept as PostgreSQL reads them.
+
+    The tokenizer is PostgreSQL's own: a dialect that declares none gets a new subclass of
+    it, and sqlglot resets a subclass's ``BYTE_STRING_ESCAPES`` to its ``STRING_ESCAPES``
+    -- the backslash escape of an ``E'...'`` string lost, ``E'it\\'s'`` no longer read."""
+
+    Tokenizer = Postgres.tokenizer_class
 
     class Parser(_SavepointStatements, Postgres.Parser):
         pass

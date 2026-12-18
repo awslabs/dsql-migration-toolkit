@@ -462,3 +462,56 @@ def test_release_and_savepoint_stay_identifiers(source: str) -> None:
 def test_savepoint_keeps_its_comments(source: str) -> None:
     result = _convert_as(source, "/* step 2 */ SAVEPOINT sp1 -- before the batch")
     assert result.converted_sql == "/* step 2 */ /* before the batch */ SAVEPOINT sp1"
+
+
+def test_mysql_savepoint_name_postgresql_reserves_is_quoted() -> None:
+    # MySQL takes end / user / do / only / offset as unquoted savepoint names; PostgreSQL
+    # reserves them (its grammar wants a ColId there), so written unquoted Aurora DSQL
+    # refused each statement (42601). Quoted in lower case, it is the same savepoint.
+    source = "mysql"
+    for word in ("end", "user", "do", "only", "offset"):
+        assert _convert_as(source, f"SAVEPOINT {word}").converted_sql == f'SAVEPOINT "{word}"'
+    assert _convert_as(source, "RELEASE SAVEPOINT end").converted_sql == 'RELEASE SAVEPOINT "end"'
+    assert _convert_as(source, "RELEASE user").converted_sql == 'RELEASE SAVEPOINT "user"'
+    assert _convert_as(source, "ROLLBACK TO SAVEPOINT offset").converted_sql == 'ROLLBACK TO "offset"'
+    result = _convert_as(source, "BEGIN; SAVEPOINT END; ROLLBACK TO end; RELEASE end; COMMIT")
+    assert result.converted_sql == (
+        'BEGIN; SAVEPOINT "end"; ROLLBACK TO "end"; RELEASE SAVEPOINT "end"; COMMIT'
+    )
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+    # A name PostgreSQL does not reserve stays as written.
+    assert _convert_as(source, "SAVEPOINT name").converted_sql == "SAVEPOINT name"
+    assert _convert_as(source, "ROLLBACK TO name").converted_sql == "ROLLBACK TO name"
+
+
+# ---------------------------------------------------------------------------
+# The query dialects read as their base dialects do, savepoints aside
+# ---------------------------------------------------------------------------
+
+
+def test_pg_query_reads_an_e_string_with_an_escaped_quote() -> None:
+    # A query dialect that declared no tokenizer got a new subclass of PostgreSQL's, whose
+    # byte-string escapes sqlglot reset to the plain-string ones: E'it\'s' failed to
+    # tokenize (MANUAL, PARSE_ERROR) though PostgreSQL runs it.
+    result = _convert_as("postgres", r"SELECT * FROM t WHERE a = E'it\'s'")
+    assert result.converted_sql == "SELECT * FROM t WHERE a = e'it''s'"
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+    result = _convert_as("postgres", r"UPDATE t SET note = E'it\'s' WHERE id = 1")
+    assert result.converted_sql == "UPDATE t SET note = e'it''s' WHERE id = 1"
+    assert result.classification is Classification.AUTO
+
+
+def test_query_dialects_tokenize_as_their_base_dialects() -> None:
+    from sqlglot.dialects.postgres import Postgres
+
+    from dsql_migrator.core.mysql_view_sql import MYSQL_EXPRESSION_DIALECT
+    from dsql_migrator.core.query_converter import _MySqlQueryDialect, _PostgresQueryDialect
+
+    def settings(klass: type) -> dict:
+        return {name: getattr(klass, name) for name in dir(klass) if name.isupper()}
+
+    for dialect, base in ((_PostgresQueryDialect, Postgres), (_MySqlQueryDialect, MYSQL_EXPRESSION_DIALECT)):
+        assert dialect.tokenizer_class is base.tokenizer_class
+        assert settings(dialect) == settings(base)
