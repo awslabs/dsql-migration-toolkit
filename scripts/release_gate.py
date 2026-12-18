@@ -30,9 +30,12 @@ types (integer PK, numeric, text, timestamptz), INSERT + read a row back, then D
 proving DDL apply + typed round-trip work end-to-end on the live cluster. It also loads
 a few rows through Full Load's own write path (the real ``BatchedImporter``: multi-row
 INSERTs rendered once to ``$n`` text and sent through psycopg's ``RawCursor`` on loader
-connections with prepared statements off), into a table with a ``%`` in a column name,
-and reads them back value for value. Uses its own scratch schema
-(``release_gate_smoke``); never touches migration data.
+connections with prepared statements off), into a table with a ``%`` in a column name and
+native ``inet`` / ``cidr`` / ``macaddr`` columns -- their values sent as text, an
+unknown-typed literal Aurora DSQL parses into the column's type, exactly as Full Load binds a
+PostgreSQL network-address value it read as text -- and reads them back value for value
+(the network columns as their text output, as Validation compares them). Uses its own
+scratch schema (``release_gate_smoke``); never touches migration data.
 
 Config comes from .env / the environment (TARGET_* for DSQL; DB_* / SOURCE_TYPE for the
 source), the same source of truth the other scripts/ helpers use.
@@ -153,28 +156,38 @@ def _dsql_roundtrip(cur, connect) -> str:
     return f"scratch round-trip ok (numeric/text/ts); {loaded}"
 
 
-GATE_ROWS_COLUMNS = ("id", "amount", "note", "ts", "pct%off")
+GATE_ROWS_COLUMNS = ("id", "amount", "note", "ts", "pct%off", "ip", "net", "mac")
+# The network-address columns of the scratch table (Aurora DSQL types since v0.1.592), read
+# back as text.
+GATE_NETWORK_COLUMNS = {"ip": "inet", "net": "cidr", "mac": "macaddr"}
 
 
 def _gate_rows() -> list:
     """The rows :func:`_importer_roundtrip` loads, two per batch: two full-size batches and a
     partial one. NULLs, a negative and a 4-byte-limit integer, multi-byte text and text that
-    looks like placeholders (``%s``, ``$1``) -- bound, never interpolated."""
+    looks like placeholders (``%s``, ``$1``) -- bound, never interpolated. The network-address
+    values are the text PostgreSQL prints for them (``CAST(col AS text)``, the form Full Load
+    reads from a PostgreSQL source): IPv4 and IPv6 hosts and networks, an IPv4-mapped address
+    and MAC addresses, with NULLs."""
     from datetime import datetime, timezone
     from decimal import Decimal
 
     utc = timezone.utc
     return [
         {"id": 1, "amount": Decimal("3.14"), "note": "gate",
-         "ts": datetime(2020, 1, 2, 3, 4, 5, tzinfo=utc), "pct%off": 10},
+         "ts": datetime(2020, 1, 2, 3, 4, 5, tzinfo=utc), "pct%off": 10,
+         "ip": "192.0.2.1/32", "net": "10.0.0.0/8", "mac": "08:00:2b:01:02:03"},
         {"id": 2, "amount": Decimal("-0.50"), "note": "100% off, %s and $1 'q'",
-         "ts": None, "pct%off": None},
+         "ts": None, "pct%off": None, "ip": None, "net": None, "mac": None},
         {"id": 3, "amount": None, "note": "ünïcode 日本語",
-         "ts": datetime(2026, 10, 25, 0, 0, 0, 123456, tzinfo=utc), "pct%off": -7},
+         "ts": datetime(2026, 10, 25, 0, 0, 0, 123456, tzinfo=utc), "pct%off": -7,
+         "ip": "2001:db8::5/128", "net": "2001:db8::/32", "mac": "ab:cd:ef:01:23:45"},
         {"id": 4, "amount": Decimal("1234567890.12"), "note": "",
-         "ts": datetime(1999, 12, 31, 23, 59, 59, tzinfo=utc), "pct%off": 2147483647},
+         "ts": datetime(1999, 12, 31, 23, 59, 59, tzinfo=utc), "pct%off": 2147483647,
+         "ip": "10.1.2.3/24", "net": "192.168.0.0/16", "mac": None},
         {"id": 5, "amount": Decimal("0.00"), "note": None,
-         "ts": datetime(2000, 2, 29, 12, 0, 0, tzinfo=utc), "pct%off": 0},
+         "ts": datetime(2000, 2, 29, 12, 0, 0, tzinfo=utc), "pct%off": 0,
+         "ip": "::ffff:1.2.3.4/128", "net": None, "mac": "00:00:00:00:00:00"},
     ]
 
 
@@ -185,7 +198,9 @@ def _importer_roundtrip(cur, connect) -> str:
     through psycopg's ``RawCursor``, on connections the importer's pool opens from
     ``connect`` (the real connector's) with prepared statements off. A clean load (plain
     INSERT, no ON CONFLICT), two rows per batch, into a table whose column name has a
-    ``%`` -- which psycopg's own placeholder scan used to reject.
+    ``%`` -- which psycopg's own placeholder scan used to reject -- and whose ``inet``,
+    ``cidr`` and ``macaddr`` columns get their values as Python ``str`` (psycopg sends one as
+    an unknown-typed literal, oid 0), so Aurora DSQL's own parsing of these types is checked.
     """
     from dsql_migrator.core.batched_import import (
         BatchedImporter,
@@ -194,9 +209,10 @@ def _importer_roundtrip(cur, connect) -> str:
     )
     from dsql_migrator.core.models import ColumnDef, TableDef
 
+    network = ", ".join(f"{name} {kind}" for name, kind in GATE_NETWORK_COLUMNS.items())
     cur.execute(
         f'CREATE TABLE "{SCRATCH_SCHEMA}"."gate_rows" (id bigint PRIMARY KEY, '
-        'amount numeric(12,2), note text, ts timestamptz, "pct%off" integer)'
+        f'amount numeric(12,2), note text, ts timestamptz, "pct%off" integer, {network})'
     )
     rows = _gate_rows()
     table = TableDef(
@@ -214,9 +230,10 @@ def _importer_roundtrip(cur, connect) -> str:
             f"importer round-trip loaded {result.rows_loaded} of {len(rows)} row(s), "
             f"{result.failures} batch(es) failed: {result.first_error}"
         )
+    as_text = ", ".join(f"CAST({name} AS text)" for name in GATE_NETWORK_COLUMNS)
     cur.execute(
-        f'SELECT id, amount, note, ts, "pct%off" FROM "{SCRATCH_SCHEMA}"."gate_rows" '
-        "ORDER BY id"
+        f'SELECT id, amount, note, ts, "pct%off", {as_text} '
+        f'FROM "{SCRATCH_SCHEMA}"."gate_rows" ORDER BY id'
     )
     back = [dict(zip(GATE_ROWS_COLUMNS, row)) for row in cur.fetchall()]
     if back != rows:
@@ -226,7 +243,7 @@ def _importer_roundtrip(cur, connect) -> str:
         raise RuntimeError(f"importer round-trip mismatch on id(s) {differ}")
     return (
         f"importer round-trip ok ({result.rows_loaded} rows in "
-        f"{result.batches_completed} multi-row INSERTs)"
+        f"{result.batches_completed} multi-row INSERTs, inet/cidr/macaddr included)"
     )
 
 

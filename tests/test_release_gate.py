@@ -65,6 +65,8 @@ class _GateServer:
     def __init__(self, *, lose_a_row: bool = False) -> None:
         self.gate_rows: list = []
         self.importer_inserts: list = []  # the rendered statements as sent, in order
+        self.importer_params: list = []  # their parameters, as bound
+        self.statements: list = []  # every statement, in order
         self.lose_a_row = lose_a_row
 
 
@@ -79,6 +81,7 @@ class _GateCursor:
 
         text = query if isinstance(query, str) else query.as_string(None)
         server = self._server
+        server.statements.append(text)
         if text == "SELECT 1":
             self._result = [(1,)]
         elif text.startswith("SHOW "):
@@ -91,7 +94,8 @@ class _GateCursor:
             self._result = [(Decimal("3.14"), "gate")]
         elif text.startswith('INSERT INTO "release_gate_smoke"."gate_rows" '):
             server.importer_inserts.append(text)
-            width = 5
+            server.importer_params.append(list(params))
+            width = 8
             rows = [tuple(params[i : i + width]) for i in range(0, len(params), width)]
             server.gate_rows.extend(rows)
             self.rowcount = len(rows)
@@ -146,17 +150,68 @@ def test_roundtrip_loads_rows_through_the_full_load_write_path(gate, monkeypatch
     ok, detail = gate.check_dsql(roundtrip=True)
 
     assert ok is True, detail
-    assert "importer round-trip ok (5 rows in 3 multi-row INSERTs)" in detail
+    assert ("importer round-trip ok (5 rows in 3 multi-row INSERTs, inet/cidr/macaddr "
+            "included)") in detail
     inserts = server.importer_inserts
     assert len(inserts) == 3
     assert inserts[0] == inserts[1] == (
         'INSERT INTO "release_gate_smoke"."gate_rows" ("id", "amount", "note", "ts", '
-        '"pct%off") VALUES ($1, $2, $3, $4, $5), ($6, $7, $8, $9, $10) '
+        '"pct%off", "ip", "net", "mac") VALUES ($1, $2, $3, $4, $5, $6, $7, $8), '
+        '($9, $10, $11, $12, $13, $14, $15, $16) '
     )
-    assert inserts[2].endswith("VALUES ($1, $2, $3, $4, $5) ")
+    assert inserts[2].endswith("VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ")
     # The values were bound, never interpolated -- the placeholder-looking one included.
     assert all("100%" not in text for text in inserts)
     assert [row[0] for row in server.gate_rows] == [1, 2, 3, 4, 5]
+
+
+def test_roundtrip_round_trips_native_network_address_columns(gate, monkeypatch):
+    # FAILS WITHOUT THE FIX: the live gate never exercised Aurora DSQL's parsing of the
+    # inet, cidr and macaddr types Schema Conversion keeps native since v0.1.592.
+    monkeypatch.setenv("TARGET_ENDPOINT", "c.dsql.ap-northeast-2.on.aws")
+    server = _GateServer()
+    _doubled_connector(monkeypatch, server)
+
+    ok, detail = gate.check_dsql(roundtrip=True)
+
+    assert ok is True, detail
+    (create,) = [s for s in server.statements if '"gate_rows" (' in s and "CREATE" in s]
+    assert create.endswith('"pct%off" integer, ip inet, net cidr, mac macaddr)')
+    # Each value is sent as a Python str -- psycopg's unknown-typed literal, the way Full Load
+    # binds a network-address value it read as text -- never interpolated.
+    sent = [value for params in server.importer_params for value in params]
+    for value in ("192.0.2.1/32", "2001:db8::/32", "08:00:2b:01:02:03", "::ffff:1.2.3.4/128"):
+        assert value in sent
+        assert all(value not in text for text in server.importer_inserts)
+    # Read back as their text output, which the gate compares value for value.
+    (select,) = [s for s in server.statements if s.startswith("SELECT id, amount, note, ts")]
+    assert ('"pct%off", CAST(ip AS text), CAST(net AS text), CAST(mac AS text) FROM '
+            '"release_gate_smoke"."gate_rows" ORDER BY id') in select
+    # Still a scratch table: the scratch schema is dropped at the end.
+    assert server.statements[-1] == 'DROP SCHEMA IF EXISTS "release_gate_smoke" CASCADE'
+
+
+def test_roundtrip_fails_closed_when_a_network_value_comes_back_different(gate, monkeypatch):
+    # A text output that differs from what was sent (e.g. a dropped netmask) fails the gate.
+    monkeypatch.setenv("TARGET_ENDPOINT", "c.dsql.ap-northeast-2.on.aws")
+    server = _GateServer()
+    _doubled_connector(monkeypatch, server)
+    real_execute = _GateCursor.execute
+
+    def _execute(self, query, params=None):
+        real_execute(self, query, params)
+        text = query if isinstance(query, str) else query.as_string(None)
+        if text.startswith("SELECT id, amount, note, ts"):
+            self._result = [
+                tuple("192.0.2.1" if v == "192.0.2.1/32" else v for v in row)
+                for row in self._result
+            ]
+
+    monkeypatch.setattr(_GateCursor, "execute", _execute)
+    ok, detail = gate.check_dsql(roundtrip=True)
+
+    assert ok is False
+    assert "mismatch on id(s) [1]" in detail
 
 
 def test_roundtrip_fails_closed_when_the_rows_do_not_come_back(gate, monkeypatch):
