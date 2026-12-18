@@ -907,8 +907,9 @@ def routine_finding_texts(noun: str, *, is_postgres: bool) -> tuple[str, str]:
             "Check it first, then re-create it from its definition (pg_get_functiondef()) "
             "before anything calls it. "
             + _PLPGSQL_GAPS
-            + " A procedure that writes more than 3,000 rows must COMMIT in batches. One "
-            "written in another language (C, PL/Python, PL/Perl) has no Aurora DSQL form: "
+            + " A procedure that writes more than 3,000 rows must COMMIT in batches, which "
+            "it can do only when it is CALLed at the top level, not inside an explicit "
+            "transaction block. One written in another language (C, PL/Python, PL/Perl) has no Aurora DSQL form: "
             "move that logic to the application.",
         )
     return (
@@ -921,7 +922,8 @@ def routine_finding_texts(noun: str, *, is_postgres: bool) -> tuple[str, str]:
         "anyway. A handler that catches an error and carries on has no Aurora DSQL form "
         "(there are no EXCEPTION blocks), so that logic moves to the application. Create "
         "it before anything calls it. A procedure that writes more than 3,000 rows must "
-        "COMMIT in batches.",
+        "COMMIT in batches, which it can do only when it is CALLed at the top level, not "
+        "inside an explicit transaction block.",
     )
 
 

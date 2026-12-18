@@ -232,7 +232,8 @@ def build_reimplementation_chat_system(*, source_engine: str = "MySQL") -> str:
         "- Function / procedure → re-create it from its definition "
         "(pg_get_functiondef()) after checking it against the PL/pgSQL gaps in the "
         "constraints below and the 3,000-row transaction limit (a procedure that writes "
-        "more than that must COMMIT in batches). One written in another language (C, "
+        "more than that must COMMIT in batches, which it can do only when it is CALLed at "
+        "the top level, not inside an explicit transaction block). One written in another language (C, "
         "PL/Python, PL/Perl), and an aggregate or window function (the tool lists those "
         "under routines_without_dsql_form), has no Aurora DSQL form: move that logic to a "
         "query or the application.\n"
@@ -243,7 +244,8 @@ def build_reimplementation_chat_system(*, source_engine: str = "MySQL") -> str:
         "back and re-signals can go; a handler that catches an error and carries on has "
         "no Aurora DSQL form (no EXCEPTION blocks), so that logic moves to the "
         "application. A procedure that writes more than 3,000 rows must COMMIT in "
-        "batches.\n"
+        "batches, which it can do only when it is CALLed at the top level, not inside an "
+        "explicit transaction block.\n"
     )
     cascade = (
         ""

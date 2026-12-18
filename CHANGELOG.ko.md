@@ -13,7 +13,7 @@ Aurora DSQL이 새로 지원하게 된 기능을 반영한 릴리스입니다. A
 
 - **트리거(`TRIGGER_UNSUPPORTED`)와 함수·저장 프로시저(`PROC_PLPGSQL`)가 이제 Unsupported가 아니라 Review needed(`MANUAL`)입니다. 규칙 ID는 그대로입니다.** Aurora DSQL은 트리거(PL/pgSQL 트리거 함수 사용)와 SQL·PL/pgSQL 함수·프로시저(`CALL`, `DO` 포함)를 지원합니다. 도구는 여전히 이를 마이그레이션하지 않으므로, 각 항목이 할 일을 알려 주고, 그 객체에 대한 Schema Conversion의 노트도 같은 내용을 말합니다.
   - MySQL의 트리거나 루틴은 PL/pgSQL로 다시 작성합니다(`SET NEW.col = …`은 `NEW.col := …`과 `RETURN NEW`로, `SIGNAL`은 `RAISE EXCEPTION`으로, 커서 루프는 `FOR … IN` 쿼리 루프로 바뀝니다). PostgreSQL의 것은 그 정의(`pg_get_triggerdef()`, `pg_get_functiondef()`)로 다시 만들며, 대개 그대로 동작합니다.
-  - Aurora DSQL의 PL/pgSQL에는 `EXCEPTION` 블록, 명시적 커서와 커서 `FOR` 루프, `RAISE LOG`/`DEBUG`, 시스템 예약 오류 코드가 없으므로, 이것이 필요한 로직은 애플리케이션으로 옮깁니다. 3,000행이 넘게 쓰는 프로시저는 나누어 `COMMIT`해야 합니다. 루틴은 무언가가 호출하기 전에 만드세요.
+  - Aurora DSQL의 PL/pgSQL에는 `EXCEPTION` 블록, 명시적 커서와 커서 `FOR` 루프, `RAISE LOG`/`DEBUG`, 시스템 예약 오류 코드가 없으므로, 이것이 필요한 로직은 애플리케이션으로 옮깁니다. 3,000행이 넘게 쓰는 프로시저는 나누어 `COMMIT`해야 하는데, 이는 명시적 트랜잭션 블록 안이 아니라 최상위에서 `CALL`했을 때만 할 수 있습니다. 루틴은 무언가가 호출하기 전에 만드세요.
   - 트리거는 데이터 적재가 끝난 뒤에, CDC 마이그레이션이라면 최종 드레인 후 cut over 시점에 타깃에 만드세요. Full Load와 CDC가 복사하는 행에는 소스 트리거가 한 일이 이미 담겨 있으므로(MySQL의 행 기반 binlog와 PostgreSQL의 논리 디코딩이 트리거가 바꾼 행도 싣습니다), 이들이 쓰는 동안 트리거가 있으면 같은 일을 한 번 더 하고, 트리거 자신의 쓰기도 각 배치의 3,000행 트랜잭션 한도에 포함됩니다. **Drop & reload**나 Schema Conversion의 Replace는 테이블의 트리거도 함께 삭제하니, 그 뒤에 다시 만드세요.
 
   작업량 등급은 이제 다음과 같습니다.
