@@ -131,6 +131,7 @@ from dsql_migrator.ui.data_migration._models import (
     CDC_TABLE_LIST_HEADER,
     CDC_TABLE_LIST_WORST_CASE_HEADER,
     CDC_TOPIC_NAME_HEADER,
+    CDC_NETWORK_TYPE_HEADER,
     capture_ambiguity_warning,
     cdc_partition_map_worst_case,
     cdc_pre_load_table_list_routes,
@@ -138,6 +139,8 @@ from dsql_migrator.ui.data_migration._models import (
     cdc_table_list_refusal,
     cdc_topic_name_refusal,
     cdc_topic_name_refused,
+    cdc_network_type_refusal,
+    cdc_network_type_tables,
     stored_exclusion_block_reason,
     stored_exclusion_issues,
     format_column_exclude_list,
@@ -3223,12 +3226,20 @@ def _render_cdc_plugin_advisory(ui, migration_state) -> None:
     defect fixed since -- until Delete + Deploy CDC infrastructure. The version is the one
     the stack-phase probe read (no AWS call here); unknown says nothing.
     """
-    from dsql_migrator.core.cdc import plugin_version_is_older
+    from dsql_migrator.core.cdc import plugin_streams_network_types, plugin_version_is_older
     from dsql_migrator.core.s3_provision import PLUGIN_VERSION
 
     deployed = getattr(migration_state, "cdc_deployed_plugin_version", None)
     if not plugin_version_is_older(deployed, PLUGIN_VERSION):
         return
+    # A plugin older than NETWORK_TYPE_MIN_PLUGIN_VERSION: Start CDC refuses a table with a
+    # network-address column (cdc_network_type_refusal), which the redeploy also fixes.
+    network = (
+        ""
+        if plugin_streams_network_types(deployed)
+        else ", nor can it stream an inet, cidr, macaddr or macaddr8 column (Start CDC refuses "
+        "a table that has one),"
+    )
     render_notice(
         ui,
         tone="warning",
@@ -3236,9 +3247,10 @@ def _render_cdc_plugin_advisory(ui, migration_state) -> None:
         body=(
             f"It was deployed with sink plugin {deployed}, and this version of the tool "
             f"bundles {PLUGIN_VERSION}. Start CDC keeps the plugin a stack was deployed "
-            f"with, so the sink fixes made since {deployed} do not reach this pipeline "
-            "until you Delete CDC infrastructure and deploy it again, which registers "
-            f"{PLUGIN_VERSION}. The Delete confirmation says what deleting also removes."
+            f"with, so the sink fixes made since {deployed} do not reach this pipeline"
+            f"{network} until you Delete CDC infrastructure and deploy it again, which "
+            f"registers {PLUGIN_VERSION}. The Delete confirmation says what deleting also "
+            "removes."
         ),
     )
 
@@ -4116,6 +4128,18 @@ def _render_cdc_start_button(
             _topic_refusal, migration_state, job_manager,
             _table_lock(migration_state, job_manager, session), deploy=False,
         )
+    # ...and a captured table with an inet, cidr, macaddr or macaddr8 column must be one the
+    # deployed stack's sink plugin streams (v58 or later; Start CDC keeps the plugin).
+    _network_context = _network_type_context(migration_state, deploy=False)
+    _network_refusal = cdc_network_type_refusal(
+        [t.name for t in _captured_now], **_network_context
+    )
+    if _network_refusal:
+        _network_refusal = _network_type_hold_remedy(
+            _network_refusal, migration_state, job_manager,
+            _table_lock(migration_state, job_manager, session),
+            [t.name for t in _captured_now], _network_context,
+        )
     # A source column the target certainly lacks: the sink would dead-letter every change
     # to it (42703). Checked HERE as well as at Deploy, because Attach (which moves no data)
     # does not check it and the DDL can change between Deploy and Start. Not tied to any
@@ -4125,7 +4149,7 @@ def _render_cdc_start_button(
     )
     if (
         _missing and not prereq_block and not _capture_error and not _tables_refusal
-        and not _topic_refusal
+        and not _topic_refusal and not _network_refusal
     ):
         render_notice(
             ui,
@@ -4144,6 +4168,8 @@ def _render_cdc_start_button(
         render_notice(ui, tone="error", header=CDC_TABLE_LIST_HEADER, body=_tables_refusal)
     elif _topic_refusal and not prereq_block:
         render_notice(ui, tone="error", header=CDC_TOPIC_NAME_HEADER, body=_topic_refusal)
+    elif _network_refusal and not prereq_block:
+        render_notice(ui, tone="error", header=CDC_NETWORK_TYPE_HEADER, body=_network_refusal)
     _ambiguity = capture_ambiguity_warning(_capture)
     if _ambiguity:
         render_notice(ui, tone="warning", header="CDC capture needs attention", body=_ambiguity)
@@ -4183,6 +4209,9 @@ def _render_cdc_start_button(
     elif _topic_refusal:
         start_btn.props("disable")
         start_btn.tooltip(_topic_refusal)
+    elif _network_refusal:
+        start_btn.props("disable")
+        start_btn.tooltip(_network_refusal)
     elif _missing:
         start_btn.props("disable")
         start_btn.tooltip(_missing)
@@ -4954,16 +4983,72 @@ def _topic_name_context(migration_state, *, deploy: bool) -> "dict[str, object]"
       (``cdc_dotted_schema_tables``, set on every Data Migration render; ``None`` without an
       Evaluation report).
     """
+    return {
+        "sink_plugin": _judged_sink_plugin(migration_state, deploy=deploy),
+        "dotted_schema_tables": getattr(migration_state, "cdc_dotted_schema_tables", None),
+    }
+
+
+def _judged_sink_plugin(migration_state, *, deploy: bool) -> object:
+    """The sink plugin a CDC check judges the capture for (:func:`_topic_name_context`,
+    :func:`_network_type_context`): with ``deploy`` the one this version bundles
+    (core.s3_provision PLUGIN_VERSION), else the deployed stack's PluginVersion as the
+    stack-phase probe read it (``None`` when not read, judged as the oldest)."""
     if deploy:
         from dsql_migrator.core.s3_provision import PLUGIN_VERSION
 
-        sink_plugin: object = PLUGIN_VERSION
-    else:
-        sink_plugin = getattr(migration_state, "cdc_deployed_plugin_version", None)
+        return PLUGIN_VERSION
+    return getattr(migration_state, "cdc_deployed_plugin_version", None)
+
+
+def _network_type_context(migration_state, *, deploy: bool) -> "dict[str, object]":
+    """The keywords of every network-type check of the CDC step
+    (:func:`cdc_network_type_refusal`, :func:`cdc_pre_load_network_type_warning`). Pure apart
+    from the state reads.
+
+    - ``sink_plugin``: as :func:`_topic_name_context` judges it (``deploy``: the bundled
+      plugin; else the deployed stack's, which Start CDC and Retry CDC keep).
+    - ``applied``: the applied conversions (``applied_conversions``, edits honoured), and
+      ``live_column_types``: the target catalog's column types
+      (``live_target_column_types``) -- read only when ``sink_plugin`` cannot stream such a
+      column; otherwise ``{}`` and ``None``, since there is nothing to judge.
+    """
+    from dsql_migrator.core.cdc import plugin_streams_network_types
+
+    sink_plugin = _judged_sink_plugin(migration_state, deploy=deploy)
+    if plugin_streams_network_types(sink_plugin):
+        return {"sink_plugin": sink_plugin, "applied": {}, "live_column_types": None}
+    applied_getter = getattr(migration_state, "applied_conversions", None)
+    live_getter = getattr(migration_state, "live_target_column_types", None)
     return {
         "sink_plugin": sink_plugin,
-        "dotted_schema_tables": getattr(migration_state, "cdc_dotted_schema_tables", None),
+        "applied": applied_getter()[0] if callable(applied_getter) else {},
+        "live_column_types": live_getter() if callable(live_getter) else None,
     }
+
+
+def _network_type_hold_remedy(
+    refusal: str, migration_state, job_manager, lock, names: "Sequence[str]", context
+) -> str:
+    """A network-type refusal (Start CDC, Retry CDC) with the table picker's remedy (``lock``
+    is its lock reason), as :func:`_topic_name_hold_remedy` says a topic-name one: a refused
+    table the Full Load read in parts that still waits for CDC's replay (G137) is named as
+    one that cannot be deselected yet. The refused tables are those of the captured ``names``
+    the refusal judged with ``context`` (:func:`_network_type_context`)."""
+    job = _current_job(job_manager, getattr(migration_state, "job_id", None))
+    refused = set(
+        cdc_network_type_tables(
+            names,
+            applied=context["applied"],
+            live_column_types=context["live_column_types"],
+        )
+    )
+    _split = [t for t in _captured_split_tables(migration_state, job) if t in refused]
+    return topic_name_hold_remedy(
+        refusal, lock, _split,
+        split_route_view(migration_state, job_manager, job) if _split else job,
+        cdc_only=_split_cdc_only(migration_state),
+    )
 
 
 def _deploy_topic_name_refused(refusal: str, migration_state, job_manager, session) -> str:
@@ -9195,6 +9280,24 @@ def _start_cdc_deploy(
             body=_topic_name_hold_remedy(
                 _topic_refusal, migration_state, job_manager,
                 _table_lock(migration_state, job_manager, session), deploy=False,
+            ),
+        )
+        return
+    # ...and a captured table with an inet, cidr, macaddr or macaddr8 column must be one the
+    # deployed stack's sink plugin streams: an older one would dead-letter its every change.
+    _network_context = _network_type_context(migration_state, deploy=False)
+    _network_refusal = cdc_network_type_refusal(
+        [t.name for t in tables_for_config], **_network_context
+    )
+    if _network_refusal:
+        render_notice(
+            ui,
+            tone="error",
+            header=CDC_NETWORK_TYPE_HEADER,
+            body=_network_type_hold_remedy(
+                _network_refusal, migration_state, job_manager,
+                _table_lock(migration_state, job_manager, session),
+                [t.name for t in tables_for_config], _network_context,
             ),
         )
         return

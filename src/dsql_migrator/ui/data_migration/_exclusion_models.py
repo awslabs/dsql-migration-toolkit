@@ -301,7 +301,8 @@ class ExclusionInputs:
     ``selected`` -- the tables the migration moves (the picker, else the Schema Conversion
     default); ``applied`` -- the applied conversion (edits honoured); ``live_columns`` --
     each existing target table's columns from the target catalog (``None`` when there is
-    no current catalog).
+    no current catalog); ``live_column_types`` -- the same tables' columns with their
+    catalog ``data_type`` (``None`` likewise), which the CDC network-type gate reads.
     """
 
     selected: "list[str]"
@@ -313,6 +314,7 @@ class ExclusionInputs:
     migratable: "list[str]" = field(default_factory=list)
     view_ddls: "Mapping[str, str]" = field(default_factory=dict)
     signature: tuple = ()
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None
 
 
 def live_target_columns_of(target_inventory) -> "Optional[dict[str, frozenset[str]]]":
@@ -321,6 +323,22 @@ def live_target_columns_of(target_inventory) -> "Optional[dict[str, frozenset[st
         return None
     return {
         f"{rel.schema_name}.{rel.name}": frozenset(c.name for c in rel.columns)
+        for schema in getattr(target_inventory, "schemas", None) or ()
+        for rel in getattr(schema, "tables", None) or ()
+    }
+
+
+def live_target_column_types_of(target_inventory) -> "Optional[dict[str, dict[str, str]]]":
+    """``{schema.table: {column: data_type}}`` of the target catalog's tables, or ``None``.
+
+    ``data_type`` as the catalog read spells it (information_schema: ``inet``, ``text``,
+    ``character varying``, ``ARRAY``, ``USER-DEFINED``). The tables of
+    :func:`live_target_columns_of`.
+    """
+    if target_inventory is None:
+        return None
+    return {
+        f"{rel.schema_name}.{rel.name}": {c.name: str(c.data_type) for c in rel.columns}
         for schema in getattr(target_inventory, "schemas", None) or ()
         for rel in getattr(schema, "tables", None) or ()
     }

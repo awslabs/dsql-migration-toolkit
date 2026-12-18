@@ -2182,6 +2182,16 @@ SINK_KEYS_MIN_PLUGIN_VERSION = "v51"
 # sink read from the topic name. The oldest deployed plugin Start CDC streams such a table
 # on (:func:`plugin_reads_dotted_tables`).
 DOTTED_TABLE_MIN_PLUGIN_VERSION = "v57"
+# The sink plugin version that streams a column Aurora DSQL holds as inet, cidr, macaddr or
+# macaddr8 (NETWORK_COLUMN_TYPES; Schema Conversion keeps a PostgreSQL one native from
+# v0.1.592): it binds the string Debezium sends for one untyped. An older sink binds it as
+# varchar, which Aurora DSQL refuses for such a column (42804; 42883 for a delete's key
+# compare). The oldest deployed plugin Start CDC streams such a table on
+# (:func:`plugin_streams_network_types`).
+NETWORK_TYPE_MIN_PLUGIN_VERSION = "v58"
+# The Aurora DSQL column types that version binds untyped, as the target catalog
+# (information_schema data_type) and the applied DDL (parse_target_column_types) spell them.
+NETWORK_COLUMN_TYPES = frozenset({"inet", "cidr", "macaddr", "macaddr8"})
 
 _PLUGIN_VERSION_RE = re.compile(r"v(\d+)")
 
@@ -2218,6 +2228,19 @@ def plugin_reads_dotted_tables(plugin_version: object) -> bool:
     (:func:`topic_name_refusal`). Pure.
     """
     return _plugin_at_least(plugin_version, DOTTED_TABLE_MIN_PLUGIN_VERSION)
+
+
+def plugin_streams_network_types(plugin_version: object) -> bool:
+    """Does a stack whose ``PluginVersion`` parameter is ``plugin_version`` stream a column
+    Aurora DSQL holds as one of :data:`NETWORK_COLUMN_TYPES`?
+
+    ``v<N>`` with N at least :data:`NETWORK_TYPE_MIN_PLUGIN_VERSION`'s. ``None``, ``""`` and
+    any other shape are ``False``: an older sink binds the string Debezium sends for such a
+    column as varchar, which Aurora DSQL refuses, so each change it writes to such a table
+    was dead-lettered. A plugin this version cannot identify is refused such a table
+    (:func:`network_type_plugin_refusal`). Pure.
+    """
+    return _plugin_at_least(plugin_version, NETWORK_TYPE_MIN_PLUGIN_VERSION)
 
 
 def plugin_version_is_older(deployed: object, bundled: object) -> bool:
@@ -2567,12 +2590,27 @@ def _together(group: "Sequence[str]") -> str:
     return f"{first} together with {others}"
 
 
+# The redeploy a refusal on an older sink plugin names, with what it costs on each engine
+# (:func:`topic_name_refusal`, :func:`network_type_plugin_refusal`).
+_PLUGIN_REDEPLOY = (
+    "Delete CDC infrastructure and deploy it again (on MySQL, CDC then starts again from the "
+    "Full Load's start point or your Manual start point; on PostgreSQL the teardown also drops "
+    "the replication slot, and the Delete confirmation says what Start CDC then needs)."
+)
+
+
+def _identified_plugin(sink_plugin: object) -> "Optional[str]":
+    """``sink_plugin`` as written (``v<N>``, stripped), or ``None`` when it is not one."""
+    version = str(sink_plugin).strip() if sink_plugin is not None else ""
+    return version if _PLUGIN_VERSION_RE.fullmatch(version) else None
+
+
 def _old_plugin_fact(names: "Sequence[str]", sink_plugin: object) -> str:
     """The fact :func:`topic_name_refusal` states for a table whose name holds a '.' on a
     stack whose sink plugin (``sink_plugin``) predates :data:`DOTTED_TABLE_MIN_PLUGIN_VERSION`
     or cannot be identified. Pure."""
-    version = str(sink_plugin).strip() if sink_plugin is not None else ""
-    if _PLUGIN_VERSION_RE.fullmatch(version):
+    version = _identified_plugin(sink_plugin)
+    if version is not None:
         deployed = f"it was deployed with CDC sink plugin {version}, which reads"
     else:
         deployed = (
@@ -2583,10 +2621,7 @@ def _old_plugin_fact(names: "Sequence[str]", sink_plugin: object) -> str:
         "every '.' in a table's qualified name as the one between its database or schema and "
         "its table, so each change to such a table would fail or land in another table. CDC "
         "infrastructure deployed with this version (sink plugin "
-        f"{DOTTED_TABLE_MIN_PLUGIN_VERSION} or later) streams it: Delete CDC infrastructure "
-        "and deploy it again (on MySQL, CDC then starts again from the Full Load's start point "
-        "or your Manual start point; on PostgreSQL the teardown also drops the replication "
-        "slot, and the Delete confirmation says what Start CDC then needs)."
+        f"{DOTTED_TABLE_MIN_PLUGIN_VERSION} or later) streams it: {_PLUGIN_REDEPLOY}"
     )
 
 
@@ -2701,6 +2736,58 @@ def topic_name_refusal(
     if may_be_dotted_schema:
         facts.append(CDC_TOPIC_NAME_DOTTED_SCHEMA)
     return " ".join(facts) + " " + CDC_TOPIC_NAME_REMEDY
+
+
+# The remedy a network-type refusal ends with (:func:`network_type_plugin_refusal`): the
+# redeploy, then the route that needs none. The Data Migration step strips it with
+# ``removesuffix`` before its own routes, as for CDC_TOPIC_NAME_REMEDY.
+CDC_NETWORK_TYPE_REMEDY = (
+    "CDC infrastructure deployed with this version (sink plugin "
+    f"{NETWORK_TYPE_MIN_PLUGIN_VERSION} or later) streams such a table: {_PLUGIN_REDEPLOY} Or "
+    "leave such a table out of this CDC pipeline (it stays on Aurora DSQL as it is, and CDC "
+    "and Validation skip it) and copy it in a Full load only migration once its writes stop."
+)
+
+
+def network_type_plugin_refusal(
+    tables: "Iterable[str]", *, sink_plugin: object = None
+) -> "Optional[str]":
+    """Why CDC cannot stream these captured tables on a stack whose sink plugin is
+    ``sink_plugin``, or ``None``. Pure.
+
+    ``tables`` are the captured tables whose Aurora DSQL table has a column of one of
+    :data:`NETWORK_COLUMN_TYPES` (the Data Migration step judges that from the target catalog
+    or the applied DDL; this module holds no target types, so the deployer has no such
+    backstop). Debezium sends such a value as a plain string, and a sink plugin older than
+    :data:`NETWORK_TYPE_MIN_PLUGIN_VERSION` (:func:`plugin_streams_network_types`) binds it as
+    varchar, which Aurora DSQL refuses for such a column: 42804 on an insert or update, 42883
+    on a delete's key compare -- both read as a type change, so each such change was
+    dead-lettered under a drift banner. ``sink_plugin`` is the PluginVersion of the stack the
+    capture is judged for (Start CDC and Retry CDC: the deployed one -- Deploy CDC
+    infrastructure registers the bundled one, which streams them); ``None``, or any value this
+    version cannot identify, is judged as the oldest. The text names the tables (at most five,
+    :func:`_bounded_names`) and the deployed plugin, and ends with
+    :data:`CDC_NETWORK_TYPE_REMEDY`.
+    """
+    names = list(dict.fromkeys(tables))
+    if not names or plugin_streams_network_types(sink_plugin):
+        return None
+    one = len(names) == 1
+    version = _identified_plugin(sink_plugin)
+    deployed = (
+        f"This CDC infrastructure was deployed with sink plugin {version}."
+        if version is not None
+        else "This CDC infrastructure was deployed with a sink plugin this version cannot "
+        "identify."
+    )
+    return (
+        f"CDC cannot stream {_bounded_names(names)} on this CDC infrastructure: "
+        f"{'it has' if one else 'each has'} an inet, cidr, macaddr or macaddr8 column on Aurora "
+        f"DSQL, and a CDC sink plugin older than {NETWORK_TYPE_MIN_PLUGIN_VERSION} sends such a "
+        "value as varchar, which Aurora DSQL refuses for these types, so the sink would "
+        f"dead-letter {'its' if one else 'their'} changes (42804, or 42883 for a delete by such "
+        f"a key). {deployed} {CDC_NETWORK_TYPE_REMEDY}"
+    )
 
 
 def deployed_rekey_map(

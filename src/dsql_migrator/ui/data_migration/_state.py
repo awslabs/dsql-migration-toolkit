@@ -1175,6 +1175,12 @@ class DataMigrationState:
         inputs = self.exclusion_inputs()
         return None if inputs is None else inputs.live_columns
 
+    def live_target_column_types(self) -> "Optional[Mapping[str, Mapping[str, str]]]":
+        """Each live target table's ``{column: data_type}`` (from the target catalog), or
+        ``None``."""
+        inputs = self.exclusion_inputs()
+        return None if inputs is None else inputs.live_column_types
+
     def set_resolved_selection(self, names: "Sequence[str]") -> None:
         """Record the table selection the render resolved (see ``_resolved_selection``)."""
         with self._lock:

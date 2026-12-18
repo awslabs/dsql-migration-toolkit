@@ -275,8 +275,10 @@ from dsql_migrator.ui.data_migration._models import (
     exclusion_scope,
     ExclusionInputs,
     live_target_columns_of,
+    live_target_column_types_of,
     cdc_pre_load_table_list_warning,
     cdc_pre_load_topic_name_warning,
+    cdc_pre_load_network_type_warning,
     mysql_reads_may_split,
     make_lob_candidates_for,
     cutover_restore_block_reason,
@@ -1894,6 +1896,11 @@ def build_data_migration_screen(
             _topic_name_warning = pre_load_topic_name_warning(
                 migration_state, job_manager, session, inventory
             )
+            # ...nor one with a network-address column the deployed CDC infrastructure's sink
+            # plugin cannot stream (cdc_network_type_refusal): a redeploy before the load fixes it.
+            _network_type_warning = pre_load_network_type_warning(
+                migration_state, job_manager, session, inventory
+            )
             # After a set change (Full load only, G12): the tables selected since the load are
             # not vouched for by its prerequisite pass. Full load + CDC (G17): the tables its
             # watermark does not cover yet, whatever the record holds for them -- the same
@@ -2937,6 +2944,7 @@ def build_data_migration_screen(
                             guard_reason=guard_reason,
                             pre_load_warning=_table_list_warning,
                             pre_load_topic_warning=_topic_name_warning,
+                            pre_load_network_warning=_network_type_warning,
                             start_full_load=start_full_load,
                             retry_failed_load=retry_failed_load,
                             retry_tables=retry_tables,
@@ -3822,7 +3830,9 @@ def make_exclusion_inputs_resolver(
             )
         if "target" not in memo or memo["target"] is not target_inventory:
             memo.update(
-                target=target_inventory, live=live_target_columns_of(target_inventory)
+                target=target_inventory,
+                live=live_target_columns_of(target_inventory),
+                live_types=live_target_column_types_of(target_inventory),
             )
         return ExclusionInputs(
             selected=resolve_migration_selection(
@@ -3836,6 +3846,7 @@ def make_exclusion_inputs_resolver(
             ),
             view_ddls=memo["view_ddls"],
             signature=signature,
+            live_column_types=memo["live_types"],
         )
 
     resolve.seed = seed  # type: ignore[attr-defined]
@@ -4148,20 +4159,43 @@ def pre_load_topic_name_warning(
     )
 
 
+def pre_load_network_type_warning(
+    migration_state, job_manager, session, inventory
+) -> Optional[tuple[str, str]]:
+    """Full load + CDC, before any load: ``(header, body)`` of the Full Load card's warning
+    that a selected table has a network-address column the deployed CDC infrastructure's sink
+    plugin cannot stream (:func:`cdc_pre_load_network_type_warning`), or ``None``.
+
+    Not a hold, like :func:`pre_load_topic_name_warning` and under the same gate: before the
+    load a Delete + Deploy of CDC infrastructure costs no stream position, after it (on
+    PostgreSQL the teardown drops the replication slot) it costs a reload; Start CDC and
+    Retry CDC hold on the capture they really send.
+    """
+    return _pre_load_cdc_warning(
+        cdc_pre_load_network_type_warning, migration_state, job_manager, session, inventory,
+        network_types=True,
+    )
+
+
 def _pre_load_cdc_warning(
-    warning, migration_state, job_manager, session, inventory, *, topic_names: bool = False
+    warning, migration_state, job_manager, session, inventory, *, topic_names: bool = False,
+    network_types: bool = False,
 ):
     """The one gate of the Full Load card's CDC warnings (:func:`pre_load_table_list_warning`,
-    :func:`pre_load_topic_name_warning`), so they cannot drift apart: Full load + CDC, no
-    load yet, a selection, and CDC never started for this migration. Then ``warning`` (a
-    ``_models`` pre-load warning) over the load's selection, ``planned`` when a cdc-stack
-    already owns the partition plan (deployed, or deploying), with the table picker's lock
-    and whether the load may read a table in parts. Else ``None``.
+    :func:`pre_load_topic_name_warning`, :func:`pre_load_network_type_warning`), so they
+    cannot drift apart: Full load + CDC, no load yet, a selection, and CDC never started for
+    this migration. Then ``warning`` (a ``_models`` pre-load warning) over the load's
+    selection, ``planned`` when a cdc-stack already owns the partition plan (deployed, or
+    deploying), with the table picker's lock and whether the load may read a table in parts.
+    Else ``None``.
 
     ``topic_names`` (the topic-name warning) also judges the names for the stack the next
     CDC operation judges them for (``_cdc_ui._topic_name_context``): a deployed stack's
     sink plugin, which Start CDC keeps; else the one this version bundles -- no stack yet,
-    one being deleted, or the one this session's deploy is creating, which records it."""
+    one being deleted, or the one this session's deploy is creating, which records it.
+    ``network_types`` (the network-type warning) judges the tables for the same stack, with
+    the applied DDL and the target catalog's column types (``_cdc_ui._network_type_context``).
+    """
     if (
         migration_state.migration_type is not MigrationType.FULL_LOAD_AND_CDC
         or getattr(migration_state, "job_id", None) is not None
@@ -4179,6 +4213,8 @@ def _pre_load_cdc_warning(
     context = (
         _topic_name_context(migration_state, deploy=not (planned and prep == "ready"))
         if topic_names
+        else _network_type_context(migration_state, deploy=not (planned and prep == "ready"))
+        if network_types
         else {}
     )
     return warning(
@@ -5343,6 +5379,7 @@ __all__ = [
     "data_migration_exclusion_block",
     "pre_load_table_list_warning",
     "pre_load_topic_name_warning",
+    "pre_load_network_type_warning",
     "exclusion_card_locked",
     "table_set_lock_reason",
     "make_exclusion_inputs_resolver",
@@ -5426,6 +5463,7 @@ from dsql_migrator.ui.data_migration._cdc_ui import (  # noqa: E402
     cdc_infra_prep_state,
     _render_cdc_least_privilege_note,
     _topic_name_context,
+    _network_type_context,
     START_TOOLTIP_NARROWING,
     WILL_STREAM_NONE,
     WILL_STREAM_NONE_LOCKED_LIST,

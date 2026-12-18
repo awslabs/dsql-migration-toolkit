@@ -1230,6 +1230,9 @@ def _render_full_load_step(
     # ...and a selected table's name is one CDC cannot stream (pre_load_topic_name_warning).
     # A second warning beside it, never a hold.
     pre_load_topic_warning: Optional[tuple[str, str]] = None,
+    # ...and a selected table has a network-address column the deployed CDC infrastructure's
+    # sink plugin cannot stream (pre_load_network_type_warning). A third, never a hold.
+    pre_load_network_warning: Optional[tuple[str, str]] = None,
 ) -> None:
     """Render the Full Load step: confirm the selected workloads, then run it.
 
@@ -1991,6 +1994,15 @@ def _render_full_load_step(
     if pre_load_topic_warning and job is None and status is not StepStatus.IN_PROGRESS:
         render_notice(
             ui, tone="warning", header=pre_load_topic_warning[0], body=pre_load_topic_warning[1]
+        )
+    # ...or one with a network-address column the deployed sink plugin cannot stream: a Delete
+    # + Deploy of CDC infrastructure costs no stream position before the load.
+    if pre_load_network_warning and job is None and status is not StepStatus.IN_PROGRESS:
+        render_notice(
+            ui,
+            tone="warning",
+            header=pre_load_network_warning[0],
+            body=pre_load_network_warning[1],
         )
 
     if status is StepStatus.IN_PROGRESS:

@@ -51,6 +51,7 @@ from dsql_migrator.ui.data_migration._exclusion_models import (  # noqa: F401
     scope_lob_candidates,
     ExclusionInputs,
     live_target_columns_of,
+    live_target_column_types_of,
     exclusion_context_for,
     effective_lob_exclusions,
     RestoredExclusionFacts,
@@ -2570,6 +2571,11 @@ CDC_TABLE_LIST_WORST_CASE_HEADER = "Possibly too many tables for one CDC pipelin
 # a '_'), and of the warning before a Full load + CDC load whose selection holds such a table
 # (cdc_pre_load_topic_name_warning).
 CDC_TOPIC_NAME_HEADER = "Table names CDC cannot stream"
+# The notice header of a network-type refusal (cdc_network_type_refusal: a captured table with
+# an inet, cidr, macaddr or macaddr8 column on a sink plugin that binds it as varchar), and of
+# the warning before a Full load + CDC load whose selection holds such a table
+# (cdc_pre_load_network_type_warning).
+CDC_NETWORK_TYPE_HEADER = "This CDC infrastructure cannot stream network-address columns"
 
 
 def _cdc_table_lists(names: "Sequence[str]") -> "list[tuple[str, str]]":
@@ -2677,6 +2683,77 @@ def cdc_topic_name_refused(
         _cdc_table_lists(list(table_names)),
         sink_plugin=sink_plugin,
         dotted_schema_tables=dotted_schema_tables,
+    )
+
+
+def _is_network_type(spelled: object) -> bool:
+    """Is ``spelled`` (a catalog ``data_type`` or an applied-DDL type) one of core.cdc
+    ``NETWORK_COLUMN_TYPES``? A ``pg_catalog.`` qualifier and case do not count."""
+    from dsql_migrator.core.cdc import NETWORK_COLUMN_TYPES
+
+    return str(spelled).strip().lower().removeprefix("pg_catalog.") in NETWORK_COLUMN_TYPES
+
+
+def cdc_network_type_tables(
+    table_names: "Sequence[str]",
+    *,
+    applied: "Optional[Mapping[str, object]]" = None,
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+) -> "list[str]":
+    """The tables of ``table_names`` whose Aurora DSQL table has an inet, cidr, macaddr or
+    macaddr8 column (core.cdc ``NETWORK_COLUMN_TYPES``), each once, in order. Pure.
+
+    A table the target catalog holds (``live_column_types``, :func:`live_target_column_types_of`)
+    is judged by its live column types: the sink writes that table, so one created as text (by
+    0.1.591 or earlier, or edited to text) is never counted, whatever the applied DDL says now.
+    Any other table is judged by its applied target DDL (``applied``, the applied conversions,
+    edits honoured), which Schema Conversion Apply or the load creates it from. A table neither
+    knows, or whose DDL does not parse, is not counted (unknown: no claim). A table re-created
+    after the last catalog read is judged by that read.
+    """
+    from dsql_migrator.core.converter import parse_target_column_types
+
+    live = live_column_types or {}
+    conversions = applied or {}
+    found: list[str] = []
+    for name in dict.fromkeys(table_names):
+        columns = live.get(name)
+        if columns is None:
+            ddl = getattr(conversions.get(name), "target_ddl", None)
+            columns = parse_target_column_types(ddl) if ddl else {}
+        if any(_is_network_type(spelled) for spelled in columns.values()):
+            found.append(name)
+    return found
+
+
+def cdc_network_type_refusal(
+    table_names: "Sequence[str]",
+    *,
+    sink_plugin: object = None,
+    applied: "Optional[Mapping[str, object]]" = None,
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+) -> "Optional[str]":
+    """Why CDC cannot stream some of these tables on a stack whose sink plugin is
+    ``sink_plugin``, or ``None``. Pure.
+
+    ``core.cdc.network_type_plugin_refusal`` over :func:`cdc_network_type_tables` (with the
+    same ``applied`` and ``live_column_types``): a sink plugin older than core.cdc
+    ``NETWORK_TYPE_MIN_PLUGIN_VERSION`` -- or one this version cannot identify, ``None``
+    included -- binds the string Debezium sends for such a column as varchar, which Aurora
+    DSQL refuses. A stack whose plugin streams them reads no type at all. Every caller passes
+    the three keywords (``_cdc_ui._network_type_context``); each appends
+    :func:`table_picker_remedy` (``_cdc_ui._network_type_hold_remedy``; before a Full load +
+    CDC load, :func:`cdc_pre_load_network_type_routes`).
+    """
+    from dsql_migrator.core.cdc import network_type_plugin_refusal, plugin_streams_network_types
+
+    if plugin_streams_network_types(sink_plugin):
+        return None
+    return network_type_plugin_refusal(
+        cdc_network_type_tables(
+            table_names, applied=applied, live_column_types=live_column_types
+        ),
+        sink_plugin=sink_plugin,
     )
 
 
@@ -2894,6 +2971,74 @@ def cdc_pre_load_topic_name_warning(
         + cdc_pre_load_topic_name_routes(
             table_lock, split=split, dotted_schema=CDC_TOPIC_NAME_DOTTED_SCHEMA in fact
         ),
+    )
+
+
+def cdc_pre_load_network_type_routes(
+    table_lock: "Optional[str]", *, split: bool = False
+) -> str:
+    """The routes for a Full load + CDC selection holding a table the deployed CDC
+    infrastructure cannot stream (:func:`cdc_network_type_refusal`), before its load and with
+    CDC never started: Delete CDC infrastructure and deploy it again now, when it costs no
+    stream position (the Full Load sets CDC's start point; on PostgreSQL it creates the
+    replication slot); or load such a table and, until CDC starts, untick it (G16), then copy
+    it again in a Full load only migration once its writes stop; or leave it out now
+    (:func:`table_picker_remedy`; ``table_lock`` is the table picker's lock reason). ``split``
+    (:func:`mysql_reads_may_split`) carves a table the load reads in parts out of the second
+    route (G137). Pure."""
+    from dsql_migrator.core.cdc import NETWORK_TYPE_MIN_PLUGIN_VERSION
+
+    return (
+        "Before the load, Delete CDC infrastructure and deploy it again: the new "
+        "infrastructure gets this version's sink plugin "
+        f"({NETWORK_TYPE_MIN_PLUGIN_VERSION} or later), which streams such a table, and no "
+        "stream position is lost yet, because the Full Load sets CDC's start point. Or the "
+        "Full Load can still load such a table: after it, until CDC starts, untick it in the "
+        "table list (it stays on Aurora DSQL as loaded; CDC and Validation skip it) and copy it "
+        "again in a Full load only migration once its writes stop."
+        + (PRE_LOAD_SPLIT_CARVE_OUT if split else "")
+        + " Or leave it out before the load: " + table_picker_remedy(table_lock)
+    )
+
+
+def cdc_pre_load_network_type_warning(
+    table_names: "Sequence[str]",
+    *,
+    planned: bool,
+    table_lock: "Optional[str]",
+    split: bool = False,
+    sink_plugin: object = None,
+    applied: "Optional[Mapping[str, object]]" = None,
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+) -> "Optional[tuple[str, str]]":
+    """``(header, body)`` of what Full load + CDC says before its load when ``table_names``
+    (the load's selection) holds a table the CDC infrastructure the next CDC operation judges
+    for cannot stream (:func:`cdc_network_type_refusal`, with the same ``sink_plugin``,
+    ``applied`` and ``live_column_types``), or ``None``. Pure.
+
+    A warning, never a hold, like :func:`cdc_pre_load_topic_name_warning`. The body is the
+    refusal's facts without its remedy, then the routes
+    (:func:`cdc_pre_load_network_type_routes`, ``table_lock`` and ``split`` as there). Only
+    Start CDC refuses such a table -- Deploy CDC infrastructure registers the bundled plugin,
+    which streams it -- so ``planned`` (taken for the shared gate,
+    ``_pre_load_cdc_warning``) changes nothing: in practice only a stack deployed before the
+    load, on an older plugin, is warned about.
+    """
+    from dsql_migrator.core.cdc import CDC_NETWORK_TYPE_REMEDY
+
+    refusal = cdc_network_type_refusal(
+        table_names,
+        sink_plugin=sink_plugin,
+        applied=applied,
+        live_column_types=live_column_types,
+    )
+    if refusal is None:
+        return None
+    fact = refusal.removesuffix(CDC_NETWORK_TYPE_REMEDY).rstrip()
+    return (
+        CDC_NETWORK_TYPE_HEADER,
+        f"{fact} Start CDC refuses a capture holding such a table. "
+        + cdc_pre_load_network_type_routes(table_lock, split=split),
     )
 
 
