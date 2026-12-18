@@ -50,13 +50,15 @@ _언어: [English](../en/00-before-you-begin.md) | **한국어** | [日本語](.
       `UNSUPPORTED`로 표시하고 Full Load도 거부합니다. 적재 전에 PK를 추가하세요(단일 컬럼·복합 PK 모두
       지원). → [§6.1](06-limitations.md#61-aurora-dsql-기능-한계-스키마가-이에-맞아야-함)
 
-- [ ] **DSQL은 소스 엔진이 가질 수 있는 일부 기능을 의도적으로 제외합니다:** **트리거 / 저장 프로시저 /
-      이벤트** 없음, **트랜잭션당 행 수 제한(≤ 3000)**, **값당 1 MiB 제한**, **공간 타입** 없음.
-      (**외래 키**는 반대로 DSQL이 지원·강제합니다 — 도구가 이를 보존해 데이터 적재 후, CDC
-      마이그레이션이라면 cut over 시점에 다시 생성합니다.) 직접 찾을 필요는 없습니다 — **Evaluation**이
+- [ ] **DSQL은 소스 엔진이 가질 수 있는 일부 기능을 의도적으로 제외합니다:** **이벤트 스케줄러** 없음,
+      **트랜잭션당 행 수 제한(≤ 3000)**, **값당 1 MiB 제한**, **공간 타입** 없음. (**외래 키**는 반대로
+      DSQL이 지원·강제합니다 — 도구가 이를 보존해 데이터 적재 후, CDC 마이그레이션이라면 cut over
+      시점에 다시 생성합니다.) **트리거와 PL/pgSQL 함수·프로시저는 DSQL이 지원하지만, 도구가
+      마이그레이션하지는 않습니다:** 직접 다시 만들어야 하며(MySQL의 것은 PL/pgSQL로 다시 작성),
+      트리거는 데이터 적재가 끝난 뒤에 만듭니다. 직접 찾을 필요는 없습니다 — **Evaluation**이
       각각을 권장 조치와 함께 `AUTO` / `MANUAL` / `UNSUPPORTED`로 플래그합니다. **PostgreSQL 소스**의
       경우 DSQL이 저장할 수 없는 PG 전용 컬럼 타입도 다룹니다: 대부분은 같은 데이터를 담는 타입으로 바꿔
-      (배열 → `jsonb`, `money` → `numeric`, `inet`/`enum` → `text`) 검토하게 하고, 대체 타입이 없는
+      (배열 → `jsonb`, `money` → `numeric`, `enum` → `text`) 검토하게 하고, 대체 타입이 없는
       타입(composite, domain, pgvector 같은 확장 타입)만 `UNSUPPORTED`입니다. 데이터 적재 전에
       `UNSUPPORTED` 항목을 해결하고 `MANUAL` 항목을 결정하세요.
       → [2장](02-evaluation-and-schema-conversion.md), [6장](06-limitations.md)

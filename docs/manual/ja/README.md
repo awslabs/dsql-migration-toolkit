@@ -60,7 +60,7 @@ Data Migration は **Full Load**（ツール独自のバルクローダー）と
 |---|---|---|
 | 0 | [Before you begin](00-before-you-begin.md) | 事前チェックリスト — 最初のステップから計画を左右する、必ず知っておくべき事実（同一リージョン限定、読み取り専用ソース — ただし PostgreSQL CDC の監査されるスロット／publication は例外、DSQL が省いている機能、CDC は任意・課金対象）。**ここから始めてください。** |
 | 1 | [Set up](01-setup.md) | 前提条件、ツールの実行方法（ローカルまたは AWS）、ソースとターゲットへの接続方法、CDC のためのソース準備。 |
-| 2 | [Evaluation and Schema Conversion](02-evaluation-and-schema-conversion.md) | DSQL に移せるもの／移せないものをツールがどう評価するか（AUTO / MANUAL / UNSUPPORTED、工数見積り、名前の衝突）と、スキーマの変換・適用。完全な **MySQL → DSQL および PostgreSQL → DSQL の型・制約リファレンス** を含みます（PostgreSQL リファレンスはほぼ同一で、DSQL が非対応の PG 型 — 配列、幾何（geometric）、ネットワーク、xml、money、bit/varbit、range/multirange、enum、composite、tsvector/tsquery、pgvector — は Evaluation と Schema Conversion で示します: 値を保持する代替型は MANUAL、代替型がなければ UNSUPPORTED）。 |
+| 2 | [Evaluation and Schema Conversion](02-evaluation-and-schema-conversion.md) | DSQL に移せるもの／移せないものをツールがどう評価するか（AUTO / MANUAL / UNSUPPORTED、工数見積り、名前の衝突）と、スキーマの変換・適用。完全な **MySQL → DSQL および PostgreSQL → DSQL の型・制約リファレンス** を含みます（PostgreSQL リファレンスはほぼ同一で、DSQL が非対応の PG 型 — 配列、幾何（geometric）、xml、money、bit/varbit、range/multirange、enum、composite、tsvector/tsquery、pgvector — は Evaluation と Schema Conversion で示します: 値を保持する代替型は MANUAL、代替型がなければ UNSUPPORTED）。 |
 | 3 | [Full Load](03-full-load.md) | バルクスナップショットロードの動作: ストリーミング export、冪等なバッチロード、ウォーターマーク（watermark）、そして失敗をどう隔離するか。 |
 | 4 | [CDC and DSQL constraints](04-cdc-and-dsql-constraints.md) | ストリーミング CDC の動作、隙間のない Full Load → CDC ハンドオフ、そして DSQL の制約（値あたり 1 MiB、OCC、IAM 認証、外部キー適用の延期）をデータ経路でどう扱うか。 |
 | 5 | [Validation](05-validation.md) | ターゲットがソースと一致することをツールがどう証明するか: 行数、チェックサム、PK 全体の突き合わせ、ライブソースのドリフト。 |
@@ -78,11 +78,12 @@ Data Migration は **Full Load**（ツール独自のバルクローダー）と
 Aurora DSQL は **MySQL ではなく**、**Aurora MySQL をそのまま置き換えられるものでもありません**。
 **PostgreSQL** ワイヤプロトコルを話し、**短命の IAM トークン**（パスワードなし）で認証し、
 **分散型**（ロックではなく楽観的並行性）であり、水平方向にスケールしない機能は意図的に省いて
-います — **トリガーなし、ストアドプロシージャなし、トランザクションあたりの行数制限、値あたり
-1 MiB の制限**（一方、外部キーは **サポートされ、強制されます**）。そして PostgreSQL ワイヤを話すとはいえ、
+います — **トランザクションあたりの行数制限、値あたり 1 MiB の制限、イベントスケジューラーなし**
+（一方、外部キー、トリガー、PL/pgSQL の関数・プロシージャは **サポートされます**。外部キーはツールが
+移行し、トリガーとルーチンは自分で作り直します）。そして PostgreSQL ワイヤを話すとはいえ、
 **Aurora PostgreSQL をそのまま置き換えられるものでもありません**。IAM トークン認証と上記のトランザクション
-あたり・値あたりの制限が加わり、トリガー・ストアドプロシージャの
-サポートが省かれた **制約された分散型 PostgreSQL** であるため、PostgreSQL ユーザーも通常の Aurora
+あたり・値あたりの制限が加わり、PL/pgSQL に `EXCEPTION` ブロックや明示的なカーソルがない
+**制約された分散型 PostgreSQL** であるため、PostgreSQL ユーザーも通常の Aurora
 PostgreSQL のように扱うことはできません。（これらの DSQL の相違は、ソースエンジンに関係なく適用されます。）
 本マニュアルは、これらが問題になる箇所ごとに一つひとつ指摘し、
 ツールがそれに対して何を行うかを示します。これにより、DSQL のルールを苦労して学び直す必要が

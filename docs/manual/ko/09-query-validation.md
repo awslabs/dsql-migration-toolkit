@@ -27,7 +27,7 @@ Aurora DSQL(PostgreSQL)로 변환하고 분류합니다 — Convert 단계는 �
 `JSON_UNQUOTE(JSON_EXTRACT(...))` → `JSON_EXTRACT_PATH_TEXT`, MySQL `HAVING`-별칭 참조 인라인화,
 그리고 `SELECT ... FOR UPDATE`(DSQL의 낙관적 동시성 제어에서 다르게 동작). 이런 발견은 모두
 **MANUAL**로 분류됩니다. 애플리케이션 코드 전반의 안티패턴 스캔(단조 증가 키 — `AUTO_INCREMENT`,
-serial / `IDENTITY` — /트리거 의존, 미지원 함수)은 [2장](02-evaluation-and-schema-conversion.md)
+serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema-conversion.md)
 참조.
 
 > **PostgreSQL 소스.** Convert는 **MySQL** 관용구를 트랜스파일하므로 위

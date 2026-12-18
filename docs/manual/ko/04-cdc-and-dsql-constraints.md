@@ -322,10 +322,15 @@ DSQL은 분산형이면서 PostgreSQL 호환이라, 싱크는 기존 MySQL/JDBC 
 | **문장 단위 UPDATE/재생 없음** | 모든 변경을 **PK 기준 멱등 upsert/delete**로 적용(`INSERT ... ON CONFLICT (pk) DO UPDATE`, `DELETE ... WHERE pk = ?`). 같은 이벤트를 다시 적용해도 안전. |
 | **커넥션 끊김(idle close / 토큰 만료 / 워커 교체)** | 죽은 커넥션이나 half-open(끊겼지만 살아있는 듯 보이는) 커넥션을 감지해 새 토큰으로 재연결하고 **같은 오프셋부터 다시 적용**합니다. 같은 변경을 다시 적용해도 중복이 안 생기므로 안전하며, 레코드를 버리지 않습니다. 연결 오류는 일시적(transient) 오류로 보고 재시도하며, 손상된 행(poison row)으로 오인하지 않습니다. Aurora DSQL이 연결을 여는 것 자체를 거부할 때 — IAM 토큰(`28xxx`), 열린 연결이 너무 많음(`53300`), 연결 속도 초과(`53400`) — 도 마찬가지입니다: 새로 서명한 토큰으로 배치를 다시 시도하며 아무것도 dead-letter 처리하지 않습니다. |
 | **외래 키(드레인 후 cut over에서 적용)** | 싱크가 스트리밍하는 동안 타깃에는 외래 키가 없습니다: 싱크는 테이블 간 변경을 부모→자식 순서 없이 적용하므로, 강제되는 키가 있으면 먼저 도착한 자식 행을 거부합니다(`23503`, dead-letter 처리). 키는 최종 드레인 뒤 cut over에서 추가됩니다: `NOT VALID`로 바로(몇 초, 그때부터 모든 신규 쓰기를 강제) 추가하고, 이미 적재된 행은 Aurora DSQL이 백그라운드에서 검증합니다([2장](02-evaluation-and-schema-conversion.md)). 소스의 `ON DELETE` / `ON UPDATE` 동작은 스트림에 오지 않으므로(InnoDB가 엔진 내부에서 적용) 그 동작이 바꾼 자식 행 때문에 그 검증이 실패할 수 있습니다: MySQL 소스라면 **I've cut over**는 이런 키가 검증될 때까지, 또는 그 검사 없이 cut over하기로 선택할 때까지 기다립니다. |
+| **트리거(도구가 만들지 않음)** | 도구는 트리거도 루틴도 마이그레이션하지 않습니다. 싱크가 쓰는 행에는 소스 트리거가 한 일이 이미 담겨 있으므로(트리거가 바꾼 행도 다른 변경처럼 스트림에 실립니다), 싱크가 스트리밍하는 동안 타깃에 트리거가 있으면 같은 일을 한 번 더 하고, 트리거 자신의 쓰기도 각 청크의 3,000행 트랜잭션 한도에 포함됩니다. 트리거는 최종 드레인 후 cut over에서 다시 만드세요. 미리 준비하려면 아직 아무것도 그 테이블에 쓰지 않을 때 만들어 곧바로 비활성화하고(`ALTER TABLE … DISABLE TRIGGER …`), cut over에서 활성화하세요(`ENABLE TRIGGER`). 루틴은 무언가가 호출하기 전이라면 언제 만들어도 됩니다. **Drop & reload**나 Schema Conversion의 Replace는 테이블의 트리거도 함께 삭제하니, 그 뒤에 다시 만드세요. |
 
 CDC 스택은 배포될 때의 플러그인을 그대로 씁니다: 오래된 싱크 플러그인이 이 표와 다르게 동작하면 CDC
 단계가 그렇게 알려 주며(*This CDC infrastructure runs an older sink plugin*), **Delete CDC
-infrastructure** 후 다시 배포할 때까지 그대로입니다.
+infrastructure** 후 다시 배포할 때까지 그대로입니다. Aurora DSQL에서 자기 타입을 유지하는 PostgreSQL
+`inet`, `cidr`, `macaddr`, `macaddr8` 컬럼은 0.1.592 이상 버전이 배포한 CDC 인프라(싱크 플러그인
+v58)에서만 스트리밍됩니다: 그보다 오래된 스택에서는 Start CDC와 Retry CDC가 그런 컬럼이 있는 테이블을
+거부하고(*This CDC infrastructure cannot stream network-address columns*), Full load + CDC라면 Full
+Load 단계가 적재 전에 경고합니다([6장](06-limitations.md#postgresql-관련-사항)).
 
 ---
 

@@ -31,7 +31,8 @@ publication(teardown 시 삭제), 재키잉된 테이블의 `REPLICA IDENTITY FU
 
 아니요. DSQL은 **PostgreSQL** 와이어 프로토콜을 쓰고, 짧은 수명의 **IAM 토큰**으로 인증(비밀번호
 없음)하며, 락 대신 **낙관적 동시성 제어**(OCC)를 사용하고, 수평 확장에 맞지 않는 기능을 의도적으로
-제외합니다 — **트리거/저장 프로시저 없음, 트랜잭션당 행 수 제한, 값당 1 MiB 제한** 등. 따라서
+제외합니다 — **트랜잭션당 행 수 제한, 값당 1 MiB 제한, 이벤트 스케줄러 없음** 등(트리거와
+PL/pgSQL 함수·프로시저는 지원되지만, 도구가 마이그레이션하지는 않습니다). 따라서
 애플리케이션을 코드 변경 없이 DSQL로 그냥 연결할 수는 없고, 스키마와 일부 애플리케이션 로직을 DSQL에
 맞게 바꿔야 합니다. 어디를 바꿔야 하는지는 Evaluation(1단계)이 정확히 알려줍니다.
 
@@ -292,8 +293,8 @@ CDC 싱크가 동일한 매핑을 따르므로, 어느 경로로 옮겨도 같�
 **PostgreSQL 소스**의 경우, 변환과 데이터 경로는 **거의 동일한(near-identity) PG-16 → DSQL
 패스스루**입니다: Aurora DSQL이 지원하는 타입은 **그대로** 넘어갑니다. 대응이 없는 타입은 값을
 보존하는 대체 타입이 있으면 경고와 함께 바뀌고 **MANUAL**로 평가됩니다(애플리케이션이 맞춤): 배열 →
-`jsonb` 또는 자식 테이블; `money` → `numeric(23,4)`; `enum`, 네트워크, 기하(geometric), `xml`,
-`bit`, `tsvector`, `range` 타입 → `text`. composite 타입, domain, pgvector 같은 확장 타입은 대체
+`jsonb` 또는 자식 테이블; `money` → `numeric(23,4)`; `enum`, 기하(geometric), `xml`, `bit`,
+`tsvector`, `range` 타입 → `text`. composite 타입, domain, pgvector 같은 확장 타입은 대체
 타입이 없어 재모델링 전까지 **UNSUPPORTED**입니다. `STORED` 생성 컬럼은 **보존**되고, `VIRTUAL` 생성
 컬럼은 일반 컬럼이 되어 애플리케이션에서 다시 계산해야 합니다.
 
@@ -310,9 +311,14 @@ PostgreSQL 키의 `MATCH FULL`과 `DEFERRABLE` / `INITIALLY DEFERRED`는 유지�
 DML은 **추가 읽기**를 발생시키고, 동시 충돌은 재시도 가능한 `40001`이며,
 `CASCADE`/`SET NULL`/`SET DEFAULT` 동작은 트랜잭션당 3,000행 한도에 포함됩니다.
 
-**트리거, 저장 프로시저/함수, 예약 작업(scheduled job)**은 생략되고 UNSUPPORTED로 표시되므로
-애플리케이션에서 다시 구현하세요(MySQL의 Event Scheduler나 PostgreSQL의 `pg_cron` 같은 예약 작업은
-EventBridge / Lambda로 대체합니다).
+**트리거와 저장 프로시저/함수**는 Aurora DSQL이 지원하지만(트리거는 PL/pgSQL 트리거 함수로, 루틴은
+SQL이나 PL/pgSQL로), 도구는 이를 마이그레이션하지 않습니다: Evaluation이 각각을 **MANUAL**로 표시하고
+다시 만드는 방법을 알려 줍니다. MySQL의 것은 PL/pgSQL로 다시 작성하고, PostgreSQL의 것은 대개 그
+정의로 그대로 다시 만들 수 있습니다. 트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 최종
+드레인 후 cut over 시점에) 만드세요: 복사된 행에는 소스 트리거가 한 일이 이미 담겨 있으므로, 도구가
+행을 쓰는 동안 트리거가 있으면 같은 일을 한 번 더 합니다. **예약 작업(scheduled job)**(MySQL의 Event
+Scheduler나 PostgreSQL의 `pg_cron` 같은 스케줄러)은 UNSUPPORTED로 표시되며, EventBridge / Lambda로
+옮기세요.
 [6장 §6.1](06-limitations.md#61-aurora-dsql-기능-한계-스키마가-이에-맞아야-함)을 참조하세요.
 
 **Q21. 테이블에 기본 키가 없습니다. 이전할 수 있나요?**

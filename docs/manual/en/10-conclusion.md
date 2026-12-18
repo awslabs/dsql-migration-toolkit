@@ -49,8 +49,9 @@ Full Load alone is simpler and cheaper.
 
 1. **Connect** to source (read-only) and target (DSQL, IAM-token).
 2. **Evaluation** — read the compatibility report. Resolve every **UNSUPPORTED** item (no
-   primary key, triggers, routines, PostgreSQL types with no DSQL equivalent) and decide
-   each **MANUAL** item (cascade FKs that CDC can't replicate, spatial types,
+   primary key, scheduled events, PostgreSQL types with no DSQL equivalent) and decide
+   each **MANUAL** item (triggers and routines to re-create by hand, a trigger only after
+   the data load; cascade FKs that CDC can't replicate, spatial types,
    FULLTEXT/SPATIAL indexes, `ENUM`/`SET`, oversized LOB/JSON columns — check their sizes
    first, etc.). *Don't skip this* — it's what turns "the load failed mysteriously" into
    "I knew that object needed changing." It is also where you learn whether CDC is viable

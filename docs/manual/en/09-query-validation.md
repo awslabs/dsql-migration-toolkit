@@ -30,7 +30,7 @@ conflict target), `JSON_UNQUOTE(JSON_EXTRACT(...))` → `JSON_EXTRACT_PATH_TEXT`
 `HAVING`-alias references inlined, and `SELECT ... FOR UPDATE` (which behaves differently
 under DSQL's optimistic concurrency). Every such finding is classified **MANUAL**. For the
 broader application-code anti-pattern scan (monotonic keys — `AUTO_INCREMENT`, serial /
-`IDENTITY` — / trigger reliance, unsupported functions) see
+`IDENTITY` — and unsupported functions) see
 [Chapter 2](02-evaluation-and-schema-conversion.md).
 
 > **PostgreSQL source.** Convert transpiles **MySQL** idioms, so the rewrites above

@@ -82,8 +82,11 @@ source again).
   yourself; the CDC step detects most of them and offers **Fix target schema…** for an
   added or renamed column.
 - **Single region only** — the source and target must be in the same AWS region.
-- **Inherits DSQL's constraints** — no triggers or stored procedures; a
-  per-transaction row limit; a ~1 MiB per-value limit; and more.
+- **Doesn't migrate triggers or routines** — Aurora DSQL supports triggers and PL/pgSQL
+  functions and procedures, but you re-create them yourself (Evaluation lists each one and
+  says how), a trigger only after the data load.
+- **Inherits DSQL's constraints** — a per-transaction row limit; a ~1 MiB per-value
+  limit; no event scheduler; and more.
 
 > Full enforced-limit list and workarounds: User Manual
 > [Chapter 6 — Limitations](docs/manual/en/06-limitations.md).

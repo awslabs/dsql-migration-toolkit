@@ -62,8 +62,8 @@ exported reports show the value in brackets.
 | Class | What it means | What you do |
 |---|---|---|
 | **Automatic** (`AUTO`) | Converts with no action from you, like an ordinary table with a primary key. | Nothing. |
-| **Review needed** (`MANUAL`) | Converts, but something is lost or behaves differently: a dropped case-insensitive collation, an `ENUM`, a large LOB or JSON column, an `ON UPDATE` timestamp. | Decide: accept it, change the target DDL in Schema Conversion, or change the application before cut over. |
-| **Unsupported** (`UNSUPPORTED`) | Cannot move as it is: a table with no primary key, a trigger, routine or event, a primary key on a binary column, more objects than one Aurora DSQL database holds. | Change the source, or rebuild the object outside the database, before you migrate it. |
+| **Review needed** (`MANUAL`) | Converts, but something is lost or behaves differently: a dropped case-insensitive collation, an `ENUM`, a large LOB or JSON column, an `ON UPDATE` timestamp. A trigger or routine, which the tool does not migrate, is here too. | Decide: accept it, change the target DDL in Schema Conversion, or change the application before cut over. Re-create a trigger or routine on the target yourself. |
+| **Unsupported** (`UNSUPPORTED`) | Cannot move as it is: a table with no primary key, a scheduled event, a primary key on a binary column, more objects than one Aurora DSQL database holds. | Change the source, or rebuild the object outside the database, before you migrate it. |
 
 A finding can also be a **Recommended** note. The conversion is then complete and correct,
 and the note is advice about running well on Aurora DSQL: ignoring it costs performance,
@@ -119,12 +119,14 @@ by blockers first, so a large source cannot average them away:
 Work the list top-down by severity:
 
 1. **Resolve every Unsupported item** (`UNSUPPORTED`). These block the migration. Add a
-   primary key where one is missing, move triggers, routines and events into the
-   application (a schedule to Amazon EventBridge Scheduler), and re-key a table whose
+   primary key where one is missing, move a scheduled event's schedule outside the
+   database (for example to Amazon EventBridge Scheduler), and re-key a table whose
    primary key Aurora DSQL cannot index. [§2.4](#24-findings-reference) says what to do for each.
 2. **Decide every Review needed item** (`MANUAL`). Each one says what is lost or changes,
    and what to do: accept it, change the target DDL in Schema Conversion, or change the
-   application before cut over. For an oversized LOB or JSON column (`OVERSIZED_LOB`), run
+   application before cut over. Re-create triggers and routines on the target yourself, a
+   trigger only after the data load (at cut over for a CDC migration). For an oversized
+   LOB or JSON column (`OVERSIZED_LOB`), run
    the Data Migration prerequisite checks (or **Check sizes**,
    [§13.5](13-excluding-tables-and-columns.md#135-oversized-lob-candidates-and-check-sizes))
    first, and act only if a value already exceeds the limit: move that content to external
@@ -140,8 +142,9 @@ Work the list top-down by severity:
 
 - A table with **no primary key** (`NO_PRIMARY_KEY`), or a primary key on a binary column
   (`BYTEA_KEY`): add or re-key it on the source.
-- **Triggers, routines and events**: they are not migrated; rebuild the logic in the
-  application.
+- **Triggers and routines**: they are not migrated. Aurora DSQL supports them, so
+  re-create them on the target (rewrite a MySQL one in PL/pgSQL), a trigger only after the
+  data load. **Events**: move their schedule outside the database.
 - **Text compares differently** (`CI_COLLATION`): Aurora DSQL compares text by its bytes, so after a
   case-insensitive MySQL collation `=`, `LIKE` and `UNIQUE` become case-sensitive.
 - A **dropped default**, or MySQL `ON UPDATE CURRENT_TIMESTAMP` (`DEFAULT_DROPPED`,
@@ -626,7 +629,7 @@ section.
 | Finding | What to do |
 |---|---|
 | No primary key (`NO_PRIMARY_KEY`) | Add one on the source (the finding names a unique key you can promote): the tool loads, replicates and validates every table by its key. |
-| Triggers, stored procedures and functions, events; PostgreSQL materialized views and foreign tables (`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`, `EVENT_UNSUPPORTED`, `PG_UNSUPPORTED_RELATION`) | They are not migrated. Rebuild the logic in the application, a schedule outside the database (for example Amazon EventBridge Scheduler with AWS Lambda), and a materialized view as a table that a job refreshes. |
+| Scheduled events; PostgreSQL materialized views and foreign tables (`EVENT_UNSUPPORTED`, `PG_UNSUPPORTED_RELATION`) | Aurora DSQL has none of them, so they are not migrated. Rebuild an event's schedule outside the database (for example Amazon EventBridge Scheduler with an AWS Lambda function that runs its SQL, or calls a procedure you re-created from its body), a materialized view as a table that a job refreshes, and a foreign table's data access in the application. |
 | A primary key on a column Aurora DSQL cannot index (`BYTEA_KEY`, `PG_UNINDEXABLE_COLUMN`) | Re-key the table on the source, for example on a text or hash form of the value. Such columns are MySQL `BINARY`, `VARBINARY`, `BLOB` and spatial types (all `bytea` on Aurora DSQL), and PostgreSQL `bytea`, `json`, `jsonb`, `interval`, `time with time zone` and arrays. An index over one is not created (**Review needed**), so a `UNIQUE` one no longer enforces uniqueness. |
 | Over an Aurora DSQL database limit (`TABLE_COUNT_LIMIT`, `SCHEMA_COUNT_LIMIT`, `VIEW_COUNT_LIMIT`) | The target database would hold more than 1,000 tables, 1,000 schemas or 5,000 views, counting what it already holds, and the score reads **Blocked**. Split the migration across clusters. |
 | Over a table or name limit (`TOO_MANY_COLUMNS`, `TOO_MANY_KEY_COLUMNS`, `IDENTIFIER_LENGTH`, `NAME_COLLISION`) | More than 255 columns, a primary key over more than 8 columns, or (on MySQL) names that agree in their first 63 bytes: two such columns make the table's `CREATE TABLE` fail, and of two such tables or views neither is created. Change the table or the names on the source. |
@@ -644,10 +647,11 @@ section.
 
 | Finding | What to do |
 |---|---|
-| A dropped default, or MySQL `ON UPDATE CURRENT_TIMESTAMP` (`DEFAULT_DROPPED`, `ON_UPDATE_TIMESTAMP`) | Have the application set the value: an `INSERT` that leaves the column out stores NULL (or is refused on a `NOT NULL` column), and an update no longer refreshes the timestamp. For a dropped default you can also add one after apply. |
+| A dropped default, or MySQL `ON UPDATE CURRENT_TIMESTAMP` (`DEFAULT_DROPPED`, `ON_UPDATE_TIMESTAMP`) | Have the application set the value: an `INSERT` that leaves the column out stores NULL (or is refused on a `NOT NULL` column), and an update no longer refreshes the timestamp. For a dropped default you can also add one after apply. For `ON UPDATE`, a `BEFORE UPDATE` trigger that sets the column (`NEW.col := CURRENT_TIMESTAMP`) also works, created only after the data load (at cut over for a CDC migration): one that exists earlier re-stamps the copied values. |
 | A generated column that becomes ordinary (`GENERATED_COLUMN`) | Nothing computes the value after cut over: compute it in the application, or re-add the expression before applying ([What the conversion does for you](#what-the-conversion-does-for-you)). A PostgreSQL `STORED` column is kept. |
 | Source `CHECK` constraints (`CHECK_CONSTRAINT_DROPPED`) | They are not carried. Re-add each one Aurora DSQL accepts after the load (the conversion note gives the statement), or enforce the rule in the application. |
 | A view the tool cannot reproduce (`VIEW_NOT_CONVERTED`, `VIEW_UNSUPPORTED_SQL`, `VIEW_REMODELLED_COLUMN`) | As converted it would fail to apply or return different results: edit its target DDL before applying, or re-create it by hand after the load. |
+| Triggers, stored procedures and functions (`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`) | Aurora DSQL supports triggers (with a PL/pgSQL trigger function) and SQL and PL/pgSQL functions and procedures, but the tool does not migrate them: until you re-create one on the target, nothing there does what it did. Rewrite a MySQL one in PL/pgSQL; a PostgreSQL one can usually be re-created from its definition. Aurora DSQL's PL/pgSQL has no `EXCEPTION` blocks, explicit cursors or `RAISE LOG`/`DEBUG` (a `FOR … IN` query loop works), so logic that needs them moves to the application. Create a routine before anything calls it, and a trigger only after the data load (at cut over for a CDC migration, after the final drain): the copied rows already hold what the source trigger did, so a trigger that exists while the tool writes them does it again ([§4.4](04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path)). A **Drop & reload**, or Replace in Schema Conversion, drops a table's triggers: re-create them afterwards. |
 | An index that is not carried as it was (`UNSUPPORTED_INDEX_TYPE`, `PG_INDEX_NOT_PRESERVED`, `EXPRESSION_INDEX`, `TOO_MANY_INDEXES`) | Move full-text, spatial, GIN or GiST searches outside the database (for example Amazon OpenSearch Service), re-create an expression index after the load (`CREATE INDEX ASYNC`), and keep at most 23 secondary indexes per table. |
 
 #### MySQL only
@@ -675,6 +679,7 @@ section.
 |---|---|
 | Row-level security (`PG_ROW_LEVEL_SECURITY`) | After cut over every role that reaches the table reaches every row: enforce the policies in the application (the finding lists them). Migrate as a user that reads every row (a superuser, a role with `BYPASSRLS`, or the owner of a table that is not `FORCE ROW LEVEL SECURITY`), or the load stops on that table. |
 | A column type with no stand-in (`PG_UNSUPPORTED_TYPE`) | A composite type, a domain, an extension type (`citext`, `hstore`, PostGIS, pgvector) or a system type: change the column's target type in Schema Conversion (for example to `text`) before applying. |
+| A user-defined aggregate or window function (`PROC_PLPGSQL`) | Aurora DSQL has neither: compute it in a query, with the built-in aggregate and window functions, or in the application. |
 
 **Changes or refuses data** (Review needed)
 

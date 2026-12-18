@@ -34,10 +34,11 @@ PostgreSQL)?**
 
 No. DSQL speaks the **PostgreSQL** wire protocol, authenticates with short-lived **IAM
 tokens** (no password), uses **optimistic concurrency** instead of locks, and
-intentionally omits features that don't scale horizontally — **no triggers/stored
-procedures, a per-transaction row limit, a 1 MiB per-value limit**, and more (foreign
-keys, by contrast, **are supported and enforced**). Your schema and, in places, your
-application must adapt. Evaluation (step 1) tells you exactly where.
+intentionally omits features that don't scale horizontally — **a per-transaction row
+limit, a 1 MiB per-value limit, no event scheduler**, and more (foreign keys, by
+contrast, **are supported and enforced**, and triggers and PL/pgSQL functions and
+procedures are supported, though the tool does not migrate them). Your schema and, in
+places, your application must adapt. Evaluation (step 1) tells you exactly where.
 
 **Q3. Should I run the tool locally, deploy it on ECS Fargate, or run it on a single EC2
 host?**
@@ -302,8 +303,8 @@ whichever path migrates it.
 For a **PostgreSQL source**, conversion and the data path are a **near-identity PG-16 →
 DSQL pass-through**: the types Aurora DSQL supports carry over **verbatim**. A type with
 no equivalent is re-typed where a stand-in keeps the value (arrays → `jsonb` or a child
-table; `money` → `numeric(23,4)`; `enum`, network, geometric, `xml`, `bit`, `tsvector` and
-`range` types → `text`), with a warning, and graded **MANUAL** (the application adapts). A
+table; `money` → `numeric(23,4)`; `enum`, geometric, `xml`, `bit`, `tsvector` and `range`
+types → `text`), with a warning, and graded **MANUAL** (the application adapts). A
 composite type, a domain, or an extension type such as pgvector has no stand-in and is
 **UNSUPPORTED** until you remodel it. `STORED` generated columns are **preserved**;
 `VIRTUAL` ones become ordinary columns and must be recomputed in the application.
@@ -324,10 +325,15 @@ runtime costs: DML on related tables incurs **extra reads**, a concurrent confli
 retryable `40001`, and a `CASCADE`/`SET NULL`/`SET DEFAULT` action counts toward the
 3,000-row transaction limit.
 
-**Triggers, stored procedures/functions and scheduled jobs** are omitted and flagged
-UNSUPPORTED, so reimplement them in your application (scheduled jobs, such as MySQL's
-Event Scheduler or a PostgreSQL scheduler like `pg_cron`, move to EventBridge / Lambda).
-See
+**Triggers and stored procedures/functions** are supported by Aurora DSQL (a trigger with
+a PL/pgSQL trigger function, a routine in SQL or PL/pgSQL), but the tool does not migrate
+them: Evaluation flags each one **MANUAL** and says how to re-create it. Rewrite a MySQL
+one in PL/pgSQL; a PostgreSQL one can usually be re-created from its definition. Create a
+trigger only after the data load (for a CDC migration, at cut over after the final
+drain): the copied rows already hold what the source trigger did, so a trigger that
+exists while the tool writes them does it again. **Scheduled jobs** (MySQL's Event
+Scheduler, or a PostgreSQL scheduler like `pg_cron`) are flagged UNSUPPORTED: move them to
+EventBridge / Lambda. See
 [Chapter 6 §6.1](06-limitations.md#61-aurora-dsql-feature-limits-your-schema-must-fit-these).
 
 **Q21. My table has no primary key. Can I migrate it?**

@@ -59,8 +59,8 @@ Evaluation이 평가하는 각 객체는 세 가지 분류 중 하나를 받습�
 | 분류 | 의미 | 할 일 |
 |---|---|---|
 | **Automatic** (`AUTO`) | 아무 조치 없이 변환됩니다. 기본 키가 있는 일반 테이블이 그렇습니다. | 없음. |
-| **Review needed** (`MANUAL`) | 변환되지만 무언가를 잃거나 다르게 동작합니다: 버려지는 대소문자 무시 collation, `ENUM`, 큰 LOB나 JSON 컬럼, `ON UPDATE` 타임스탬프. | 결정하세요: 그대로 받아들이거나, Schema Conversion에서 타깃 DDL을 바꾸거나, 컷오버 전에 애플리케이션을 바꿉니다. |
-| **Unsupported** (`UNSUPPORTED`) | 그대로는 옮길 수 없습니다: 기본 키가 없는 테이블, 트리거·루틴·이벤트, 바이너리 컬럼의 기본 키, Aurora DSQL 데이터베이스 하나가 담을 수 있는 것보다 많은 객체. | 마이그레이션하기 전에 소스를 바꾸거나, 그 객체를 데이터베이스 밖에서 다시 만드세요. |
+| **Review needed** (`MANUAL`) | 변환되지만 무언가를 잃거나 다르게 동작합니다: 버려지는 대소문자 무시 collation, `ENUM`, 큰 LOB나 JSON 컬럼, `ON UPDATE` 타임스탬프. 도구가 마이그레이션하지 않는 트리거와 루틴도 여기에 속합니다. | 결정하세요: 그대로 받아들이거나, Schema Conversion에서 타깃 DDL을 바꾸거나, 컷오버 전에 애플리케이션을 바꿉니다. 트리거와 루틴은 타깃에 직접 다시 만드세요. |
+| **Unsupported** (`UNSUPPORTED`) | 그대로는 옮길 수 없습니다: 기본 키가 없는 테이블, 스케줄 이벤트, 바이너리 컬럼의 기본 키, Aurora DSQL 데이터베이스 하나가 담을 수 있는 것보다 많은 객체. | 마이그레이션하기 전에 소스를 바꾸거나, 그 객체를 데이터베이스 밖에서 다시 만드세요. |
 
 항목은 **Recommended** 노트일 수도 있습니다. 이때 변환은 완전하고 정확하며, 노트는 Aurora DSQL에서
 잘 돌리기 위한 조언입니다: 무시하면 성능을 잃지만 정확성은 잃지 않고, 객체의 작업량이나 준비도
@@ -111,13 +111,14 @@ Evaluation이 평가하는 각 객체는 세 가지 분류 중 하나를 받습�
 심각도 순으로 위에서부터 처리하세요:
 
 1. **모든 Unsupported 항목을 해결하세요**(`UNSUPPORTED`). 이 항목들은 마이그레이션을 가로막습니다.
-   기본 키가 없으면 추가하고, 트리거·루틴·이벤트는 애플리케이션으로 옮기며(스케줄은 Amazon
-   EventBridge Scheduler로), Aurora DSQL이 인덱싱할 수 없는 기본 키를 가진 테이블은 키를 다시
+   기본 키가 없으면 추가하고, 스케줄 이벤트는 그 스케줄을 데이터베이스 밖(예: Amazon EventBridge
+   Scheduler)으로 옮기며, Aurora DSQL이 인덱싱할 수 없는 기본 키를 가진 테이블은 키를 다시
    잡으세요(re-key). 각각 무엇을 할지는 [§2.4](#24-evaluation-항목-참조)에 있습니다.
 2. **모든 Review needed 항목을 결정하세요**(`MANUAL`). 각 항목은 무엇을 잃거나 무엇이 바뀌는지와 할
    일을 알려 줍니다: 그대로 받아들이거나, Schema Conversion에서 타깃 DDL을 바꾸거나, 컷오버 전에
-   애플리케이션을 바꿉니다. 초대형 LOB·JSON 컬럼(`OVERSIZED_LOB`)은 먼저 Data Migration 사전
-   점검(또는 **Check sizes**, [§13.5](13-excluding-tables-and-columns.md#135-초대형-lob-후보와-check-sizes))을
+   애플리케이션을 바꿉니다. 트리거와 루틴은 타깃에 직접 다시 만들되, 트리거는 데이터 적재가 끝난
+   뒤에(CDC 마이그레이션이라면 cut over 시점에) 만드세요. 초대형 LOB·JSON 컬럼(`OVERSIZED_LOB`)은
+   먼저 Data Migration 사전 점검(또는 **Check sizes**, [§13.5](13-excluding-tables-and-columns.md#135-초대형-lob-후보와-check-sizes))을
    실행하고, 값이 이미 한도를 넘는 경우에만 조치하세요: 그 내용을 외부 스토리지(예: Amazon S3)로
    옮기거나 컬럼을 제외합니다(그러면 도구가 그 컬럼에 NULL을 씁니다).
 3. **Automatic 항목**(`AUTO`)은 할 일이 없고, **Recommended** 노트는 선택적인 조언입니다.
@@ -129,7 +130,9 @@ Evaluation이 평가하는 각 객체는 세 가지 분류 중 하나를 받습�
 
 - **기본 키가 없는** 테이블(`NO_PRIMARY_KEY`)이나 바이너리 컬럼의 기본 키(`BYTEA_KEY`): 소스에서 키를
   추가하거나 다시 잡으세요.
-- **트리거, 루틴, 이벤트**: 마이그레이션되지 않으니 로직을 애플리케이션에서 다시 만드세요.
+- **트리거와 루틴**: 마이그레이션되지 않습니다. Aurora DSQL이 지원하므로 타깃에 직접 다시
+  만들되(MySQL의 것은 PL/pgSQL로 다시 작성), 트리거는 데이터 적재가 끝난 뒤에 만드세요.
+  **이벤트**: 그 스케줄을 데이터베이스 밖으로 옮기세요.
 - **텍스트 비교가 달라짐**(`CI_COLLATION`): Aurora DSQL은 텍스트를 바이트로 비교하므로, 대소문자를
   무시하던 MySQL collation에서는 `=`, `LIKE`, `UNIQUE`가 대소문자를 구분하게 됩니다.
 - **버려진 기본값**, 또는 MySQL `ON UPDATE CURRENT_TIMESTAMP`(`DEFAULT_DROPPED`,
@@ -579,7 +582,7 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 | 항목 | 할 일 |
 |---|---|
 | 기본 키 없음(`NO_PRIMARY_KEY`) | 소스에서 기본 키를 추가하세요(항목이 승격할 수 있는 유니크 키를 알려 줍니다): 도구는 모든 테이블을 그 키로 적재·복제·검증합니다. |
-| 트리거, 저장 프로시저와 함수, 이벤트; PostgreSQL materialized view와 foreign table(`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`, `EVENT_UNSUPPORTED`, `PG_UNSUPPORTED_RELATION`) | 마이그레이션되지 않습니다. 로직은 애플리케이션에, 스케줄은 데이터베이스 밖에(예: Amazon EventBridge Scheduler와 AWS Lambda) 다시 만들고, materialized view는 작업(job)이 갱신하는 테이블로 다시 만드세요. |
+| 스케줄 이벤트; PostgreSQL materialized view와 foreign table(`EVENT_UNSUPPORTED`, `PG_UNSUPPORTED_RELATION`) | Aurora DSQL에는 셋 다 없으므로 마이그레이션되지 않습니다. 이벤트는 그 스케줄을 데이터베이스 밖에 다시 만들고(예: Amazon EventBridge Scheduler로, 그 SQL을 실행하거나 이벤트 본문으로 다시 만든 프로시저를 호출하는 AWS Lambda 함수를 실행), materialized view는 작업(job)이 갱신하는 테이블로 다시 만들며, foreign table의 데이터는 애플리케이션에서 읽으세요. |
 | Aurora DSQL이 인덱싱할 수 없는 컬럼의 기본 키(`BYTEA_KEY`, `PG_UNINDEXABLE_COLUMN`) | 소스에서 테이블의 키를 다시 잡으세요. 예를 들어 그 값의 텍스트나 해시 형태를 키로 씁니다. 그런 컬럼은 MySQL `BINARY`, `VARBINARY`, `BLOB`과 공간 타입(Aurora DSQL에서는 모두 `bytea`), 그리고 PostgreSQL `bytea`, `json`, `jsonb`, `interval`, `time with time zone`과 배열입니다. 그런 컬럼에 대한 인덱스는 생성되지 않으므로(**Review needed**), `UNIQUE` 인덱스였다면 더 이상 유일성을 강제하지 않습니다. |
 | Aurora DSQL 데이터베이스 한도 초과(`TABLE_COUNT_LIMIT`, `SCHEMA_COUNT_LIMIT`, `VIEW_COUNT_LIMIT`) | 타깃 데이터베이스가 이미 담고 있는 것을 포함해 테이블 1,000개, 스키마 1,000개 또는 뷰 5,000개를 넘게 되며, 점수는 **Blocked**가 됩니다. 마이그레이션을 여러 클러스터로 나누세요. |
 | 테이블이나 이름의 한도 초과(`TOO_MANY_COLUMNS`, `TOO_MANY_KEY_COLUMNS`, `IDENTIFIER_LENGTH`, `NAME_COLLISION`) | 컬럼이 255개를 넘거나, 기본 키가 8개를 넘는 컬럼으로 되어 있거나, (MySQL에서) 이름의 앞 63바이트가 같은 경우입니다: 그런 컬럼이 둘이면 테이블의 `CREATE TABLE`이 실패하고, 그런 테이블이나 뷰가 둘이면 어느 쪽도 생성되지 않습니다. 소스에서 테이블이나 이름을 바꾸세요. |
@@ -597,10 +600,11 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 
 | 항목 | 할 일 |
 |---|---|
-| 버려진 기본값, 또는 MySQL `ON UPDATE CURRENT_TIMESTAMP`(`DEFAULT_DROPPED`, `ON_UPDATE_TIMESTAMP`) | 애플리케이션이 값을 설정하게 하세요: 그 컬럼을 생략한 `INSERT`는 NULL을 저장하고(`NOT NULL` 컬럼이면 거부되고), 갱신은 더 이상 타임스탬프를 새로 고치지 않습니다. 버려진 기본값은 적용한 뒤 다시 추가할 수도 있습니다. |
+| 버려진 기본값, 또는 MySQL `ON UPDATE CURRENT_TIMESTAMP`(`DEFAULT_DROPPED`, `ON_UPDATE_TIMESTAMP`) | 애플리케이션이 값을 설정하게 하세요: 그 컬럼을 생략한 `INSERT`는 NULL을 저장하고(`NOT NULL` 컬럼이면 거부되고), 갱신은 더 이상 타임스탬프를 새로 고치지 않습니다. 버려진 기본값은 적용한 뒤 다시 추가할 수도 있습니다. `ON UPDATE`는 그 컬럼을 설정하는 `BEFORE UPDATE` 트리거(`NEW.col := CURRENT_TIMESTAMP`)로 대신할 수도 있는데, 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만드세요. 그보다 먼저 있으면 복사된 값에 타임스탬프를 다시 찍습니다. |
 | 일반 컬럼이 되는 생성 컬럼(`GENERATED_COLUMN`) | 컷오버 후에는 아무것도 그 값을 계산하지 않습니다: 애플리케이션에서 계산하거나, 적용하기 전에 식을 다시 추가하세요([변환이 대신 해 주는 것](#변환이-대신-해-주는-것)). PostgreSQL `STORED` 컬럼은 유지됩니다. |
 | 소스의 `CHECK` 제약(`CHECK_CONSTRAINT_DROPPED`) | 옮겨지지 않습니다. Aurora DSQL이 받아들이는 제약은 적재 후 다시 추가하거나(변환 노트가 그 문장을 제시합니다), 애플리케이션에서 규칙을 강제하세요. |
 | 도구가 재현할 수 없는 뷰(`VIEW_NOT_CONVERTED`, `VIEW_UNSUPPORTED_SQL`, `VIEW_REMODELLED_COLUMN`) | 변환된 그대로는 적용에 실패하거나 다른 결과를 돌려줍니다: 적용하기 전에 타깃 DDL을 편집하거나, 적재 후 직접 다시 만드세요. |
+| 트리거, 저장 프로시저와 함수(`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`) | Aurora DSQL은 트리거(PL/pgSQL 트리거 함수 사용)와 SQL·PL/pgSQL 함수·프로시저를 지원하지만, 도구는 이를 마이그레이션하지 않습니다: 타깃에 다시 만들기 전까지는 타깃의 어떤 것도 그 일을 대신하지 않습니다. MySQL의 것은 PL/pgSQL로 다시 작성하고, PostgreSQL의 것은 대개 그 정의로 그대로 다시 만들 수 있습니다. Aurora DSQL의 PL/pgSQL에는 `EXCEPTION` 블록, 명시적 커서, `RAISE LOG`/`DEBUG`가 없으므로(`FOR … IN` 쿼리 루프는 쓸 수 있습니다), 이것이 필요한 로직은 애플리케이션으로 옮기세요. 루틴은 무언가가 호출하기 전에 만들고, 트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 최종 드레인 후 cut over 시점에) 만드세요: 복사된 행에는 소스 트리거가 한 일이 이미 담겨 있으므로, 도구가 행을 쓰는 동안 트리거가 있으면 같은 일을 한 번 더 합니다([§4.4](04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식)). **Drop & reload**나 Schema Conversion의 Replace는 테이블의 트리거도 함께 삭제하니, 그 뒤에 다시 만드세요. |
 | 그대로 옮겨지지 않는 인덱스(`UNSUPPORTED_INDEX_TYPE`, `PG_INDEX_NOT_PRESERVED`, `EXPRESSION_INDEX`, `TOO_MANY_INDEXES`) | 전문(full-text)·공간·GIN·GiST 검색은 데이터베이스 밖(예: Amazon OpenSearch Service)으로 옮기고, 식 인덱스는 적재 후 다시 만들며(`CREATE INDEX ASYNC`), 보조 인덱스는 테이블당 23개 이하로 유지하세요. |
 
 #### MySQL 전용
@@ -628,6 +632,7 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 |---|---|
 | 행 수준 보안(`PG_ROW_LEVEL_SECURITY`) | 컷오버 후에는 그 테이블에 접근하는 모든 역할이 모든 행에 접근합니다: 정책은 애플리케이션에서 강제하세요(항목이 정책을 나열합니다). 모든 행을 읽는 사용자(슈퍼유저, `BYPASSRLS` 역할, 또는 `FORCE ROW LEVEL SECURITY`가 아닌 테이블의 소유자)로 마이그레이션하세요. 그렇지 않으면 적재가 그 테이블에서 멈춥니다. |
 | 대체 타입이 없는 컬럼 타입(`PG_UNSUPPORTED_TYPE`) | composite 타입, domain, 확장 타입(`citext`, `hstore`, PostGIS, pgvector) 또는 시스템 타입입니다: 적용하기 전에 Schema Conversion에서 컬럼의 타깃 타입을 바꾸세요(예: `text`로). |
+| 사용자 정의 집계 함수나 윈도 함수(`PROC_PLPGSQL`) | Aurora DSQL에는 둘 다 없습니다: 기본 제공 집계·윈도 함수를 쓰는 쿼리나 애플리케이션에서 계산하세요. |
 
 **데이터를 바꾸거나 거부함** (Review needed)
 

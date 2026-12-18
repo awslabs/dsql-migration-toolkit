@@ -48,7 +48,7 @@ Data Migration은 **Full Load**(도구 자체의 벌크 로더)와, 선택적으
 |---|---|---|
 | 0 | [시작하기 전에](00-before-you-begin.md) | 사전 점검 체크리스트 — 첫 단계부터 계획을 좌우하는 반드시 알아야 할 사실(동일 리전 필수, 읽기 전용 소스 — 단 PostgreSQL CDC의 감사되는 슬롯/publication은 예외, DSQL이 제외한 기능, CDC는 선택·과금). **여기서 시작하세요.** |
 | 1 | [설정](01-setup.md) | 사전 요구사항, 도구 실행 방법(로컬 또는 AWS), 소스/타깃 연결 방법, CDC용 소스 준비. |
-| 2 | [Evaluation과 Schema Conversion](02-evaluation-and-schema-conversion.md) | DSQL로 옮길 수 있는 것/없는 것을 평가하는 방식(AUTO / MANUAL / UNSUPPORTED, 작업량 추정, 이름 충돌)과 스키마 변환·적용. 완전한 **MySQL → DSQL 및 PostgreSQL → DSQL 타입·제약 참조**를 포함합니다(PostgreSQL 참조는 거의 동일하며, DSQL이 지원하지 않는 PG 타입 — 배열, 기하(geometric), 네트워크, xml, money, bit/varbit, range/multirange, enum, composite, tsvector/tsquery, pgvector — 은 Evaluation과 Schema Conversion에서 표시합니다: 값을 보존하는 대체 타입은 MANUAL, 대체 타입이 없으면 UNSUPPORTED). |
+| 2 | [Evaluation과 Schema Conversion](02-evaluation-and-schema-conversion.md) | DSQL로 옮길 수 있는 것/없는 것을 평가하는 방식(AUTO / MANUAL / UNSUPPORTED, 작업량 추정, 이름 충돌)과 스키마 변환·적용. 완전한 **MySQL → DSQL 및 PostgreSQL → DSQL 타입·제약 참조**를 포함합니다(PostgreSQL 참조는 거의 동일하며, DSQL이 지원하지 않는 PG 타입 — 배열, 기하(geometric), xml, money, bit/varbit, range/multirange, enum, composite, tsvector/tsquery, pgvector — 은 Evaluation과 Schema Conversion에서 표시합니다: 값을 보존하는 대체 타입은 MANUAL, 대체 타입이 없으면 UNSUPPORTED). |
 | 3 | [Full Load](03-full-load.md) | 벌크 스냅샷 로드 동작 방식: 스트리밍 export, 다시 적용해도 안전한 배치 로드, 워터마크, 실패 격리 방식. |
 | 4 | [CDC와 DSQL 제약](04-cdc-and-dsql-constraints.md) | 스트리밍 CDC 동작, 무손실 Full Load → CDC 핸드오프, 그리고 DSQL 제약(트랜잭션당 행 한도, 1 MiB 값 한도, OCC, IAM 인증)을 데이터 경로에서 처리하는 방식. |
 | 5 | [Validation](05-validation.md) | 타깃이 소스와 일치함을 증명하는 방식: 행 수, 체크섬, 전체 PK 대조, 라이브 소스 드리프트. |
@@ -74,12 +74,12 @@ MySQL을 쓰던 입장에서 미리 알아 두면 좋은 주요 차이는 다음
 | MySQL 프로토콜 | **PostgreSQL 프로토콜** | 접속 드라이버·SQL 방언이 PostgreSQL 계열로 바뀝니다. |
 | 아이디/비밀번호로 접속 | **단기 IAM 토큰**으로 접속(비밀번호 없음) | 고정 비밀번호 대신, 수명이 짧은 토큰을 계속 발급받아 접속합니다(도구가 자동 처리). |
 | 한 서버에서 락으로 동시성 제어 | **분산형 + 낙관적 동시성(OCC)** | 락을 잡지 않고, 커밋 시점에 충돌을 감지해 재시도합니다. |
-| 트리거·저장 프로시저 사용 | **없음** | 서버측 로직은 애플리케이션 쪽으로 옮겨야 합니다. (외래 키는 DSQL이 지원·강제하므로 도구가 보존해 적재 후 다시 생성합니다.) |
+| 트리거·저장 프로시저 사용 | **지원**(PL/pgSQL), 단 도구가 옮기지 않음 | 트리거와 루틴은 PL/pgSQL로 다시 작성해 직접 만들어야 하며, 트리거는 데이터 적재가 끝난 뒤에 만듭니다. 이벤트 스케줄러는 없으므로 예약 작업은 데이터베이스 밖으로 옮깁니다. (외래 키는 DSQL이 지원·강제하므로 도구가 보존해 적재 후 다시 생성합니다.) |
 | 큰 트랜잭션·큰 값도 대체로 허용 | **트랜잭션당 행 수 제한, 값당 1 MiB 제한** | 대량 쓰기는 나눠서, 초대형 값(예: 큰 LOB)은 미리 걸러야 합니다. |
 
 PostgreSQL 사용자라면: DSQL이 PostgreSQL 와이어를 쓴다고 해도 **Aurora PostgreSQL을 그대로 갈아
-끼우는 대체재는 아닙니다.** IAM 토큰 인증과 위의 트랜잭션당·값당 제한이 더해지고, 트리거·저장
-프로시저가 빠진 **제약된 분산형 PostgreSQL**이므로(외래 키, 컬럼 `DEFAULT`, `STORED` 생성 열은 반대로 지원됩니다 — `VIRTUAL` 생성 열은 미지원), 평범한
+끼우는 대체재는 아닙니다.** IAM 토큰 인증과 위의 트랜잭션당·값당 제한이 더해지고, PL/pgSQL에
+`EXCEPTION` 블록이나 명시적 커서가 없는 **제약된 분산형 PostgreSQL**이므로(외래 키, 컬럼 `DEFAULT`, `STORED` 생성 열은 반대로 지원됩니다 — `VIRTUAL` 생성 열은 미지원), 평범한
 Aurora PostgreSQL처럼 다룰 수는 없습니다. (이 DSQL 차이는 소스 엔진과 무관하게 적용됩니다.)
 
 이런 제약은 DSQL이 **수평 확장**(대규모 분산)을 위해 의도적으로 택한 설계입니다. 걱정하지 않아도

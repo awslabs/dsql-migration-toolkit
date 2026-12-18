@@ -17,7 +17,7 @@ MySQL 文を貼り付けると、スキーマ変換と同じ決定論優先（de
 - **AUTO** — 決定論的に変換完了。すぐにテストできます。
 - **MANUAL** — 変換はされましたが、確認が必要です（DSQL で注意点のあるイディオム）。
 
-また、MySQL のイディオムを**書き換え**、DSQL で問題となるものを**フラグ**します。例: `ON DUPLICATE KEY UPDATE` → `INSERT ... ON CONFLICT DO UPDATE`(MANUAL — 競合ターゲットは自分で確認)、 `JSON_UNQUOTE(JSON_EXTRACT(...))` → `JSON_EXTRACT_PATH_TEXT`、MySQL の `HAVING` エイリアス参照のインライン化、そして `SELECT ... FOR UPDATE`（DSQL の楽観的並行性制御のもとで異なる動作）。これらの指摘はすべて **MANUAL** に分類されます。アプリケーションコード全体のアンチパターンスキャン（単調増加キー — `AUTO_INCREMENT`、 serial / `IDENTITY` — / トリガー依存、未対応関数）は [第 2 章](02-evaluation-and-schema-conversion.md) を参照してください。
+また、MySQL のイディオムを**書き換え**、DSQL で問題となるものを**フラグ**します。例: `ON DUPLICATE KEY UPDATE` → `INSERT ... ON CONFLICT DO UPDATE`(MANUAL — 競合ターゲットは自分で確認)、 `JSON_UNQUOTE(JSON_EXTRACT(...))` → `JSON_EXTRACT_PATH_TEXT`、MySQL の `HAVING` エイリアス参照のインライン化、そして `SELECT ... FOR UPDATE`（DSQL の楽観的並行性制御のもとで異なる動作）。これらの指摘はすべて **MANUAL** に分類されます。アプリケーションコード全体のアンチパターンスキャン（単調増加キー — `AUTO_INCREMENT`、 serial / `IDENTITY` — と未対応関数）は [第 2 章](02-evaluation-and-schema-conversion.md) を参照してください。
 
 > **PostgreSQL ソース。** Convert は **MySQL** のイディオムをトランスパイルするため、上記の書き換え (`ON DUPLICATE KEY UPDATE`、`JSON_UNQUOTE`/`JSON_EXTRACT`、MySQL の `HAVING` エイリアスのインライン化) は PostgreSQL ソースには当てはまりません — PostgreSQL ソースではアプリケーション SQL が既に PostgreSQL であり、 Aurora DSQL でほぼそのまま（PG → DSQL はほぼ同一の方言で）実行されるため、ほとんどのクエリが既に有効な DSQL です。エンジン中立な **Test on target** と **AI DBA** へそのまま進んでください。楽観的並行性制御のもとで `SELECT ... FOR UPDATE` が異なる動作をするといった DSQL 実行モデルの注意点は、PostgreSQL ソースのクエリにも引き続き当てはまります。
 

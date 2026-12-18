@@ -13,9 +13,9 @@ in **Evaluation**, handles them where it can, and fails **loudly** where it can'
 
 ## 6.1 Aurora DSQL feature limits (your schema must fit these)
 
-> **Bottom line for schema design:** push large blobs, server-side logic, and
-> very-high-precision numerics out of the database and into the application *before* you
-> rely on DSQL for them, and keep any cascade fan-out within DSQL's per-transaction limit.
+> **Bottom line for schema design:** push large blobs and very-high-precision numerics
+> out of the database and into the application *before* you rely on DSQL for them, and
+> keep any cascade fan-out within DSQL's per-transaction limit.
 > Evaluation tells you exactly which objects need this.
 
 Aurora DSQL does not support, or caps, the items below. Evaluation flags each one (the
@@ -28,7 +28,7 @@ it.
 | Aurora DSQL | What happens, and what to do |
 |---|---|
 | A primary key is required (`NO_PRIMARY_KEY`) | A table without one can't be migrated: Full Load pages by primary key and CDC applies changes by key. |
-| No triggers, stored procedures, functions or scheduled events (`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`, `EVENT_UNSUPPORTED`) | Server-side logic doesn't move: reimplement it in the application (events → EventBridge/Lambda). |
+| No scheduled events, user-defined aggregates or window functions (`EVENT_UNSUPPORTED`; on a PostgreSQL source, `PROC_PLPGSQL`) | They don't move: run an event's schedule outside the database (EventBridge Scheduler/Lambda), and compute an aggregate or window function in a query, with the built-in ones, or in the application. |
 | No row-level security (PostgreSQL source; `PG_ROW_LEVEL_SECURITY`) | After cut over every role that can read or write the table reaches every row, so enforce each policy's condition in the application. The migration user must bypass the policies (a superuser, `BYPASSRLS`, or the table's owner, except under `FORCE ROW LEVEL SECURITY`), or the table is refused rather than copied as a subset (prerequisite check `ROW_SECURITY`). |
 | At most 255 columns per table, and 1,000 tables, 1,000 schemas and 5,000 views per database (`TOO_MANY_COLUMNS`, `TABLE_COUNT_LIMIT`, `SCHEMA_COUNT_LIMIT`, `VIEW_COUNT_LIMIT`) | Beyond these the `CREATE` fails (`54011` for columns, `54000` for the database limits). The database counts include what the target cluster already holds, and any of them makes the readiness score read **Blocked**. |
 | At most 8 columns in a primary key or index; a MySQL source allows 16 (`TOO_MANY_KEY_COLUMNS`) | A wider primary key is rejected (error `54011`), so nothing loads. A wider index is left out of the converted DDL and named in Schema Conversion's note, so the table loads without it: a query that relied on it falls back to a scan, and a `UNIQUE` one's uniqueness is not enforced. Flagged **Review needed**. |
@@ -37,12 +37,13 @@ it.
 
 | Aurora DSQL | What happens, and what to do |
 |---|---|
+| Triggers, stored procedures and functions are supported but not migrated (`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`) | The tool creates none of them, so nothing on the target does what they did until you re-create them: a trigger with a PL/pgSQL trigger function, a routine in SQL or PL/pgSQL (rewrite a MySQL one; Aurora DSQL's PL/pgSQL has no `EXCEPTION` blocks, explicit cursors or `RAISE LOG`/`DEBUG`). Create a trigger only after the data load, at cut over for a CDC migration ([§4.4](04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path)). |
 | Source `CHECK` constraints (`CHECK_CONSTRAINT_DROPPED`) | Not translated (for example a MySQL `CHECK`, 8.0.16+): dropped from the DDL. Re-add a DSQL-compatible `CHECK` or enforce the rule in the application. The `CHECK … IN (...)` generated for an enum is unaffected, but a value added to the source enum later is dead-lettered with `23514` until you replace it ([§4.2](04-cdc-and-dsql-constraints.md#detecting-and-handling-source-schema-drift)). |
 | No `EXCLUDE` constraints, `WITHOUT OVERLAPS` keys or `PERIOD` (PostgreSQL source; `PG_EXCLUSION_CONSTRAINT`, `PG_TEMPORAL_KEY`, `PG_FK_PERIOD`) | Aurora DSQL has none of them, so after cut over a row that breaks such a rule is accepted. An `EXCLUDE` constraint and a `FOREIGN KEY … PERIOD` are not created, and a `WITHOUT OVERLAPS` key becomes an ordinary key (refusing only an exact duplicate). Enforce the rule in the application (make concurrent writers conflict on a row they both update), or change the design; before loading a large table with a `WITHOUT OVERLAPS` primary key, add a btree index on its key columns on the source. |
 | No deferrable unique keys (PostgreSQL source; `PG_DEFERRABLE_KEY`) | Aurora DSQL does not support deferrable unique keys, so the key is checked at once: a write that briefly gives two rows one key value (swapping, renumbering) can fail where the source accepted it. With CDC, a `DEFERRABLE` primary key is also no `REPLICA IDENTITY`: a table left at `REPLICA IDENTITY DEFAULT` fails the CDC prerequisite check until you re-create the key `NOT DEFERRABLE` or set the table `REPLICA IDENTITY FULL`. |
 | Sequences and identity columns are `bigint` (`PG_STANDALONE_SEQUENCE`, `NON_KEY_SEQUENCE`) | A sequence is always `bigint` with `CACHE` 1 or ≥ 65536, and an identity is allowed only on a `bigint` column (whose type cannot change after apply). A sequence no column owns is not created, and a non-key `serial`/identity column loses its generation: [§2.4](02-evaluation-and-schema-conversion.md#24-findings-reference) says how to keep them (for a column, declare it `bigint … AS IDENTITY` in the target DDL before applying). |
 | No table inheritance (PostgreSQL source) | A parent and each of its child tables migrate as separate tables, each only if selected. The Full Load and Validation read a parent's own rows only, as CDC captures them, so a parent whose rows all live in its children (inheritance used as partitioning) loads none, and a child needs a primary key of its own (PostgreSQL does not inherit one). The prerequisite check warns about each such parent, and Start CDC refuses to snapshot it (*CDC cannot snapshot a table that has inheritance child tables*, [§4.3](04-cdc-and-dsql-constraints.md)). With CDC only, untick the parent (each child still migrates as a table of its own); with Full load + CDC, CDC starts from the Full Load's snapshot point, with no snapshot. |
-| Spatial and PostgreSQL-only types (`SPATIAL_TYPE`, `PG_UNSUPPORTED_TYPE`) | A MySQL source's spatial columns become `bytea` (raw WKB is preserved). A PostgreSQL type with no Aurora DSQL equivalent gets a stand-in that keeps the value (arrays → `jsonb`, `money` → `numeric(23,4)`, geometric, network, enum and the rest → `text`), graded **Review needed**: the data migrates and the application adapts ([§2.3](02-evaluation-and-schema-conversion.md#23-type-mapping-reference)). A composite type, a domain and pgvector have no stand-in and stay **Unsupported**. |
+| Spatial and PostgreSQL-only types (`SPATIAL_TYPE`, `PG_UNSUPPORTED_TYPE`) | A MySQL source's spatial columns become `bytea` (raw WKB is preserved). A PostgreSQL type with no Aurora DSQL equivalent gets a stand-in that keeps the value (arrays → `jsonb`, `money` → `numeric(23,4)`, geometric, enum and the rest → `text`), graded **Review needed**: the data migrates and the application adapts ([§2.3](02-evaluation-and-schema-conversion.md#23-type-mapping-reference)). A composite type, a domain and pgvector have no stand-in and stay **Unsupported**. |
 | FULLTEXT and SPATIAL indexes (`UNSUPPORTED_INDEX_TYPE`) | Not emitted and flagged **Review needed**: the table and its data migrate, but the search the index served must move outside the database (for example Amazon OpenSearch Service). |
 
 **Size and count caps**
@@ -662,6 +663,20 @@ it.
   primary key you change in Schema Conversion to one that leaves the column out is not
   held: CDC keys its changes by that key, and the column is treated like any other column
   of its type (except that a source primary-key column cannot be excluded).
+- **PostgreSQL: network-address columns stream only on CDC infrastructure deployed by
+  version 0.1.592 or later.** An `inet`, `cidr`, `macaddr` or `macaddr8` column keeps its
+  type on Aurora DSQL, and only sink plugin v58 or later writes such a value in a form
+  Aurora DSQL accepts for these types. On CDC infrastructure deployed by an earlier
+  version, Start CDC and Retry CDC refuse a table that has one (*This CDC infrastructure
+  cannot stream network-address columns*, naming the tables), and with Full load + CDC the
+  Full Load step warns before the load but is not held; Fix target schema holds a column of
+  these types the source adds, and gives the statement that adds it as `text` instead.
+  **Delete CDC infrastructure** and deploy it again (for what that costs, see "Starting
+  CDC again after a delete" in [Chapter 13](13-excluding-tables-and-columns.md#why-the-set-locks);
+  before the load it costs no stream position), or leave the table out of CDC and copy it
+  in a Full load only migration once its writes stop. A table version 0.1.591 or earlier
+  created with such a column as `text` streams on any plugin, until a **Drop & reload**
+  re-creates it with the column's own type.
 - **PostgreSQL 17/18 sources — four version-specific edges (none block a migration).** PG
   13–18 are supported; 17 and 18 add four things to keep in mind:
   - **`interval` `infinity` / `-infinity`** (new in PG17): Aurora DSQL's `interval` input

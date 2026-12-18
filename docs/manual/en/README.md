@@ -57,7 +57,7 @@ application to DSQL once Validation passes.
 |---|---|---|
 | 0 | [Before you begin](00-before-you-begin.md) | The pre-flight checklist — the must-know facts (same-region only, read-only source — apart from PostgreSQL CDC's audited slot/publication, DSQL's omitted features, CDC is optional/billable) that shape your plan from step one. **Start here.** |
 | 1 | [Set up](01-setup.md) | Prerequisites, how to run the tool (local or on AWS), how to connect to your source and target, and the source-side setup for CDC. |
-| 2 | [Evaluation and Schema Conversion](02-evaluation-and-schema-conversion.md) | How the tool assesses what will/won't move to DSQL (AUTO / MANUAL / UNSUPPORTED, effort estimates, name conflicts) and converts + applies the schema. Includes the complete **MySQL → DSQL and PostgreSQL → DSQL type and constraint reference** (the PostgreSQL reference is near-identity, with DSQL-unsupported PG types — arrays, geometric, network, xml, money, bit/varbit, range/multirange, enum, composite, tsvector/tsquery, pgvector — flagged at Evaluation and Schema Conversion: a stand-in that keeps the value is MANUAL, a type with none is UNSUPPORTED). |
+| 2 | [Evaluation and Schema Conversion](02-evaluation-and-schema-conversion.md) | How the tool assesses what will/won't move to DSQL (AUTO / MANUAL / UNSUPPORTED, effort estimates, name conflicts) and converts + applies the schema. Includes the complete **MySQL → DSQL and PostgreSQL → DSQL type and constraint reference** (the PostgreSQL reference is near-identity, with DSQL-unsupported PG types — arrays, geometric, xml, money, bit/varbit, range/multirange, enum, composite, tsvector/tsquery, pgvector — flagged at Evaluation and Schema Conversion: a stand-in that keeps the value is MANUAL, a type with none is UNSUPPORTED). |
 | 3 | [Full Load](03-full-load.md) | How the bulk snapshot load works: streaming export, batched idempotent load, the watermark, and how failures are isolated. |
 | 4 | [CDC and DSQL constraints](04-cdc-and-dsql-constraints.md) | How streaming CDC works, the gapless Full Load → CDC handoff, and how DSQL's constraints (1 MiB values, OCC, IAM auth, deferred foreign-key apply) are handled in the data path. |
 | 5 | [Validation](05-validation.md) | How the tool proves the target matches the source: row counts, checksums, full PK reconciliation, and live-source drift. |
@@ -75,13 +75,14 @@ application to DSQL once Validation passes.
 Aurora DSQL is **not MySQL** and **not a drop-in Aurora MySQL replacement**. It
 speaks the **PostgreSQL** wire protocol, authenticates with **short-lived IAM
 tokens** (no password), is **distributed** (optimistic concurrency, not locks),
-and intentionally omits features that don't scale horizontally — **no triggers, no
-stored procedures, a per-transaction row limit, and a 1 MiB per-value limit**
-(foreign keys, by contrast, **are supported and enforced**). And even though it
-speaks the PostgreSQL wire, it is **not a drop-in Aurora PostgreSQL replacement
-either**: it is a constrained, distributed PostgreSQL that adds IAM-token auth and
-those same per-transaction / per-value limits, and drops triggers and stored
-procedures — so PostgreSQL users can't
+and intentionally omits features that don't scale horizontally — **a per-transaction
+row limit, a 1 MiB per-value limit, and no event scheduler** (foreign keys,
+triggers and PL/pgSQL functions and procedures, by contrast, **are supported**; the
+tool migrates the foreign keys, and you re-create the triggers and routines). And even
+though it speaks the PostgreSQL wire, it is **not a drop-in Aurora PostgreSQL
+replacement either**: it is a constrained, distributed PostgreSQL that adds IAM-token
+auth and those same per-transaction / per-value limits, and whose PL/pgSQL has no
+`EXCEPTION` blocks or explicit cursors — so PostgreSQL users can't
 treat it as vanilla Aurora PostgreSQL. (These DSQL differences apply regardless of
 the source engine.) This manual calls out each of these where it matters and shows
 what the tool does about it, so you don't have to learn DSQL's rules the hard way.

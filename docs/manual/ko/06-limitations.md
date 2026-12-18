@@ -13,7 +13,7 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
 
 ## 6.1 Aurora DSQL 기능 한계 (스키마가 이에 맞아야 함)
 
-> **스키마 설계의 결론:** 대형 blob, 서버 측 로직, 매우 높은 정밀도의 숫자는 DSQL에 맡기기 *전에*
+> **스키마 설계의 결론:** 대형 blob과 매우 높은 정밀도의 숫자는 DSQL에 맡기기 *전에*
 > 데이터베이스 밖의 애플리케이션으로 옮기고, 연쇄(cascade) 팬아웃은 DSQL의 트랜잭션당 한도 안에
 > 두세요. 어떤 객체에 이 작업이 필요한지는 Evaluation이 정확히 알려 줍니다.
 
@@ -26,7 +26,7 @@ finding), 어떻게 대처할지는 [§2.4](02-evaluation-and-schema-conversion.
 | Aurora DSQL | 어떻게 되나, 무엇을 하나 |
 |---|---|
 | 기본 키가 필요합니다(`NO_PRIMARY_KEY`) | 기본 키가 없는 테이블은 마이그레이션할 수 없습니다. Full Load는 기본 키로 페이지를 나눠 읽고 CDC는 키 기준으로 변경을 적용하기 때문입니다. |
-| 트리거, 저장 프로시저, 함수, 스케줄 이벤트가 없습니다(`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`, `EVENT_UNSUPPORTED`) | 서버 측 로직은 옮겨지지 않습니다. 애플리케이션으로 재구현하세요(이벤트 → EventBridge/Lambda). |
+| 스케줄 이벤트, 사용자 정의 집계 함수, 윈도 함수가 없습니다(`EVENT_UNSUPPORTED`, PostgreSQL 소스는 `PROC_PLPGSQL`) | 옮겨지지 않습니다. 이벤트의 스케줄은 데이터베이스 밖에서 실행하고(EventBridge Scheduler/Lambda), 집계·윈도 함수는 기본 제공 함수를 쓰는 쿼리나 애플리케이션에서 계산하세요. |
 | 행 수준 보안이 없습니다(PostgreSQL 소스, `PG_ROW_LEVEL_SECURITY`) | 컷오버 후에는 테이블을 읽거나 쓸 수 있는 모든 역할이 모든 행에 접근하므로 각 정책의 조건을 애플리케이션에서 강제하세요. 마이그레이션 사용자는 정책을 우회할 수 있어야 하며(슈퍼유저, `BYPASSRLS`, 또는 테이블 소유자 — `FORCE ROW LEVEL SECURITY`일 때는 제외), 그렇지 않으면 일부 행만 복사하는 대신 해당 테이블이 거부됩니다(사전 점검 `ROW_SECURITY`). |
 | 테이블당 최대 255컬럼, 데이터베이스당 테이블 1,000개·스키마 1,000개·뷰 5,000개(`TOO_MANY_COLUMNS`, `TABLE_COUNT_LIMIT`, `SCHEMA_COUNT_LIMIT`, `VIEW_COUNT_LIMIT`) | 초과 시 `CREATE`가 실패합니다(컬럼은 `54011`, 데이터베이스 한도는 `54000`). 데이터베이스 단위 개수는 타깃 클러스터에 이미 있는 것을 포함하며, 하나라도 넘으면 준비도 점수가 **Blocked**가 됩니다. |
 | 기본 키·인덱스의 컬럼 수는 최대 8개(MySQL 소스는 16개; `TOO_MANY_KEY_COLUMNS`) | 더 넓은 기본 키는 거부되어(error `54011`) 아무 데이터도 적재되지 않습니다. 더 넓은 인덱스는 변환된 DDL에서 빠지고 Schema Conversion 노트에 그 이름이 적힙니다. 그래서 테이블은 그 인덱스 없이 적재되고, 그 인덱스에 의존하던 쿼리는 스캔으로 대체되며, `UNIQUE` 인덱스라면 그 유일성은 강제되지 않습니다. **Review needed**로 표시됩니다. |
@@ -35,12 +35,13 @@ finding), 어떻게 대처할지는 [§2.4](02-evaluation-and-schema-conversion.
 
 | Aurora DSQL | 어떻게 되나, 무엇을 하나 |
 |---|---|
+| 트리거, 저장 프로시저, 함수는 지원되지만 마이그레이션되지 않습니다(`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`) | 도구는 이 중 아무것도 만들지 않으므로, 다시 만들기 전까지는 타깃의 어떤 것도 그 일을 대신하지 않습니다: 트리거는 PL/pgSQL 트리거 함수로, 루틴은 SQL이나 PL/pgSQL로 다시 만드세요(MySQL의 것은 다시 작성해야 하며, Aurora DSQL의 PL/pgSQL에는 `EXCEPTION` 블록, 명시적 커서, `RAISE LOG`/`DEBUG`가 없습니다). 트리거는 데이터 적재가 끝난 뒤에, CDC 마이그레이션이라면 cut over 시점에 만드세요([§4.4](04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식)). |
 | 소스 `CHECK` 제약(`CHECK_CONSTRAINT_DROPPED`) | 변환되지 않고(예: MySQL `CHECK`, 8.0.16+) DDL에서 제외됩니다. DSQL 호환 `CHECK`를 다시 추가하거나 규칙을 애플리케이션에서 강제하세요. enum용으로 생성하는 `CHECK … IN (...)`은 영향이 없지만, 나중에 소스 enum에 추가된 값은 그 `CHECK`를 바꿀 때까지 `23514`로 데드레터됩니다([§4.2](04-cdc-and-dsql-constraints.md#cdc-중-소스-스키마-드리프트-감지처리)). |
 | `EXCLUDE` 제약, `WITHOUT OVERLAPS` 키, `PERIOD`가 없습니다(PostgreSQL 소스, `PG_EXCLUSION_CONSTRAINT`, `PG_TEMPORAL_KEY`, `PG_FK_PERIOD`) | Aurora DSQL에는 셋 다 없으므로 컷오버 후에는 그런 규칙에 어긋나는 행이 받아들여집니다. `EXCLUDE` 제약과 `FOREIGN KEY … PERIOD`는 생성되지 않고, `WITHOUT OVERLAPS` 키는 일반 키로 생성되어 정확한 중복만 거부합니다. 규칙은 애플리케이션에서 강제하거나(동시 쓰기들이 함께 갱신하는 행에서 충돌하게 하세요) 설계를 바꾸세요. `WITHOUT OVERLAPS` 기본 키가 있는 큰 테이블을 적재하기 전에는 소스에서 그 키 컬럼들에 btree 인덱스를 추가하세요. |
 | 지연 가능한 유니크 키가 없습니다(PostgreSQL 소스, `PG_DEFERRABLE_KEY`) | Aurora DSQL은 지연 가능한 유니크 키를 지원하지 않으므로 키가 즉시 검사됩니다. 두 행이 잠시 같은 키 값을 갖게 하는 쓰기(값 맞바꾸기, 번호 다시 매기기)가 소스에서는 받아들여졌더라도 실패할 수 있습니다. CDC를 쓰면 `DEFERRABLE` 기본 키는 `REPLICA IDENTITY`도 되지 못합니다. `REPLICA IDENTITY DEFAULT`인 테이블은 키를 `NOT DEFERRABLE`로 다시 만들거나 테이블을 `REPLICA IDENTITY FULL`로 설정할 때까지 CDC 사전 요구사항 검사가 실패로 판정합니다. |
 | 시퀀스와 identity 컬럼은 `bigint`입니다(`PG_STANDALONE_SEQUENCE`, `NON_KEY_SEQUENCE`) | 시퀀스는 항상 `bigint`이고 `CACHE`는 1 또는 65536 이상이며, identity는 `bigint` 컬럼에만 허용됩니다(적용 후에는 컬럼 타입을 바꿀 수 없음). 어떤 컬럼도 소유하지 않는 시퀀스는 만들어지지 않고 키가 아닌 `serial`/identity 컬럼은 값 생성을 잃습니다. 유지하는 방법은 [§2.4](02-evaluation-and-schema-conversion.md#24-evaluation-항목-참조)에 있습니다(컬럼은 적용 전에 타깃 DDL에서 `bigint … AS IDENTITY`로 선언). |
 | 테이블 상속이 없습니다(PostgreSQL 소스) | PostgreSQL 상속(`INHERITS`) 부모와 각 자식 테이블은 별개의 테이블로, 선택한 것만 마이그레이션됩니다. Full Load와 Validation은 CDC가 캡처하는 것과 같이 부모 자신의 행만 읽으므로 모든 행이 자식에 있는 부모(파티셔닝 용도의 상속)는 행을 하나도 로드하지 않고, 자식 테이블에는 자체 기본 키가 필요합니다(PostgreSQL은 기본 키를 상속하지 않음). 사전 요구사항 검사는 그런 부모마다 경고하고, Start CDC는 그 스냅샷을 거부합니다(*CDC cannot snapshot a table that has inheritance child tables*, [§4.3](04-cdc-and-dsql-constraints.md)). CDC only에서는 부모의 선택을 해제하세요(각 자식은 여전히 별개의 테이블로 마이그레이션됩니다). Full load + CDC에서는 CDC가 스냅샷 없이 Full Load의 스냅샷 지점에서 시작합니다. |
-| 공간 타입과 PostgreSQL 전용 타입(`SPATIAL_TYPE`, `PG_UNSUPPORTED_TYPE`) | MySQL 소스의 공간 컬럼은 `bytea`가 됩니다(원본 WKB 보존). PostgreSQL에서 Aurora DSQL에 대응이 없는 타입은 값을 보존하는 대체 타입을 받으며(배열 → `jsonb`, `money` → `numeric(23,4)`, geometric·network·enum 등 나머지 → `text`) **Review needed**로 평가됩니다: 데이터는 옮겨지고 애플리케이션이 맞춥니다([§2.3](02-evaluation-and-schema-conversion.md#23-타입-매핑-참조)). 대체 타입이 없는 composite 타입, domain, pgvector는 **Unsupported**로 남습니다. |
+| 공간 타입과 PostgreSQL 전용 타입(`SPATIAL_TYPE`, `PG_UNSUPPORTED_TYPE`) | MySQL 소스의 공간 컬럼은 `bytea`가 됩니다(원본 WKB 보존). PostgreSQL에서 Aurora DSQL에 대응이 없는 타입은 값을 보존하는 대체 타입을 받으며(배열 → `jsonb`, `money` → `numeric(23,4)`, geometric·enum 등 나머지 → `text`) **Review needed**로 평가됩니다: 데이터는 옮겨지고 애플리케이션이 맞춥니다([§2.3](02-evaluation-and-schema-conversion.md#23-타입-매핑-참조)). 대체 타입이 없는 composite 타입, domain, pgvector는 **Unsupported**로 남습니다. |
 | FULLTEXT·SPATIAL 인덱스(`UNSUPPORTED_INDEX_TYPE`) | 생성하지 않으며 **Review needed**로 표시됩니다. 테이블과 데이터는 옮겨지지만, 그 인덱스가 하던 검색은 데이터베이스 밖(예: Amazon OpenSearch Service)으로 옮겨야 합니다. |
 
 **크기·개수 상한**
@@ -577,6 +578,17 @@ finding), 어떻게 대처할지는 [§2.4](02-evaluation-and-schema-conversion.
   마이그레이션하거나, 소스에서 키 컬럼을 CDC가 옮기는 타입으로 바꾸세요. Schema Conversion에서 그
   컬럼을 뺀 기본 키로 바꾼 테이블은 막지 않습니다: CDC는 그 테이블의 변경을 그 키로 적용하고, 그
   컬럼은 같은 타입의 다른 컬럼처럼 다룹니다(다만 소스 기본 키 컬럼은 제외할 수 없습니다).
+- **PostgreSQL: 네트워크 주소 컬럼은 0.1.592 이상 버전이 배포한 CDC 인프라에서만 스트리밍됨.**
+  `inet`, `cidr`, `macaddr`, `macaddr8` 컬럼은 Aurora DSQL에서 자기 타입을 유지하며, 싱크 플러그인
+  v58 이상만 그런 값을 Aurora DSQL이 이 타입으로 받아들이는 형태로 씁니다. 이전 버전이 배포한 CDC
+  인프라에서는 Start CDC와 Retry CDC가 그런 컬럼이 있는 테이블을 거부하고(*This CDC infrastructure
+  cannot stream network-address columns*, 테이블 이름을 함께 표시), Full load + CDC라면 Full Load
+  단계가 적재 전에 경고하지만 적재를 막지는 않습니다. Fix target schema는 소스가 추가한 이 타입의
+  컬럼을 보류하고, 대신 `text`로 추가하는 문장을 제시합니다. **Delete CDC infrastructure** 후 다시
+  배포하거나(그 대가는 [13장](13-excluding-tables-and-columns.md#집합이-잠기는-이유)의 "삭제 후 다시
+  CDC 시작" 참고. 적재 전이라면 스트림 위치를 잃지 않습니다), 그 테이블을 CDC에서 빼고 쓰기가 멈춘 뒤
+  Full load only 마이그레이션으로 복사하세요. 0.1.591 이하 버전이 이런 컬럼을 `text`로 만든 테이블은
+  어떤 플러그인에서도 스트리밍되며, **Drop & reload**로 다시 만들면 그 컬럼은 원래 타입이 됩니다.
 - **PostgreSQL 17/18 소스 — 버전별 엣지 4가지(어느 것도 마이그레이션을 막지 않음).** PG 13–18을
   지원하며, 17·18에서 유의할 점이 4가지 있습니다:
   - **`interval`의 `infinity`/`-infinity`**(PG17 신규): Aurora DSQL의 `interval` 입력은 이 값을
