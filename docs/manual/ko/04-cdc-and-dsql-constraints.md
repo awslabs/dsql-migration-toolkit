@@ -330,7 +330,10 @@ infrastructure** 후 다시 배포할 때까지 그대로입니다. Aurora DSQL�
 `inet`, `cidr`, `macaddr`, `macaddr8` 컬럼은 0.1.592 이상 버전이 배포한 CDC 인프라(싱크 플러그인
 v58)에서만 스트리밍됩니다: 그보다 오래된 스택에서는 Start CDC와 Retry CDC가 그런 컬럼이 있는 테이블을
 거부하고(*This CDC infrastructure cannot stream network-address columns*), Full load + CDC라면 Full
-Load 단계가 적재 전에 경고합니다([6장](06-limitations.md#postgresql-관련-사항)).
+Load 단계가 적재 전에 경고합니다([6장](06-limitations.md#postgresql-관련-사항)). 테이블은 Start CDC가
+시작하기 전에 읽는 Aurora DSQL의 컬럼 타입으로, 그리고 CDC가 보내는 컬럼만으로 판단합니다: 이전
+버전이 그런 컬럼을 `text`로 만든 테이블은 거부되지 않으며, 그런 컬럼이 캡처에서 제외되었거나 STORED
+생성 컬럼인 테이블도 거부되지 않습니다.
 
 ---
 

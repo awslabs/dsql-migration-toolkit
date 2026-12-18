@@ -378,7 +378,11 @@ sink plugin*) until you **Delete CDC infrastructure** and deploy it again. A Pos
 streams only on CDC infrastructure deployed by version 0.1.592 or later (sink plugin v58):
 on an older stack Start CDC and Retry CDC refuse a table that has one (*This CDC
 infrastructure cannot stream network-address columns*), and with Full load + CDC the Full
-Load step warns before the load ([Chapter 6](06-limitations.md#postgresql-specifics)).
+Load step warns before the load ([Chapter 6](06-limitations.md#postgresql-specifics)). A
+table is judged by its column types on Aurora DSQL, which Start CDC reads before it
+starts, and only by the columns CDC sends: a table an earlier version created with such a
+column as `text` is not refused, nor is one whose such column is excluded from the capture
+or is a STORED generated column.
 
 ---
 
