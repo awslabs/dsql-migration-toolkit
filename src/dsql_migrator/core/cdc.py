@@ -2193,6 +2193,14 @@ NETWORK_TYPE_MIN_PLUGIN_VERSION = "v58"
 # (information_schema data_type) and the applied DDL (parse_target_column_types) spell them.
 NETWORK_COLUMN_TYPES = frozenset({"inet", "cidr", "macaddr", "macaddr8"})
 
+
+def is_network_column_type(spelled: object) -> bool:
+    """Is ``spelled`` (a catalog ``data_type``, an applied-DDL type or a source column type)
+    one of :data:`NETWORK_COLUMN_TYPES`? A ``pg_catalog.`` qualifier and case do not count.
+    Pure."""
+    return str(spelled).strip().lower().removeprefix("pg_catalog.") in NETWORK_COLUMN_TYPES
+
+
 _PLUGIN_VERSION_RE = re.compile(r"v(\d+)")
 
 
@@ -2738,14 +2746,19 @@ def topic_name_refusal(
     return " ".join(facts) + " " + CDC_TOPIC_NAME_REMEDY
 
 
+# The redeploy a network-type refusal names: alone where the table set is already fixed (a
+# submitted Start CDC's own re-check), else followed by the route that needs none.
+CDC_NETWORK_TYPE_REDEPLOY = (
+    "CDC infrastructure deployed with this version (sink plugin "
+    f"{NETWORK_TYPE_MIN_PLUGIN_VERSION} or later) streams such a table: {_PLUGIN_REDEPLOY}"
+)
 # The remedy a network-type refusal ends with (:func:`network_type_plugin_refusal`): the
 # redeploy, then the route that needs none. The Data Migration step strips it with
 # ``removesuffix`` before its own routes, as for CDC_TOPIC_NAME_REMEDY.
 CDC_NETWORK_TYPE_REMEDY = (
-    "CDC infrastructure deployed with this version (sink plugin "
-    f"{NETWORK_TYPE_MIN_PLUGIN_VERSION} or later) streams such a table: {_PLUGIN_REDEPLOY} Or "
-    "leave such a table out of this CDC pipeline (it stays on Aurora DSQL as it is, and CDC "
-    "and Validation skip it) and copy it in a Full load only migration once its writes stop."
+    f"{CDC_NETWORK_TYPE_REDEPLOY} Or leave such a table out of this CDC pipeline (it stays on "
+    "Aurora DSQL as it is, and CDC and Validation skip it) and copy it in a Full load only "
+    "migration once its writes stop."
 )
 
 
@@ -2773,20 +2786,26 @@ def network_type_plugin_refusal(
     if not names or plugin_streams_network_types(sink_plugin):
         return None
     one = len(names) == 1
-    version = _identified_plugin(sink_plugin)
-    deployed = (
-        f"This CDC infrastructure was deployed with sink plugin {version}."
-        if version is not None
-        else "This CDC infrastructure was deployed with a sink plugin this version cannot "
-        "identify."
-    )
     return (
         f"CDC cannot stream {_bounded_names(names)} on this CDC infrastructure: "
         f"{'it has' if one else 'each has'} an inet, cidr, macaddr or macaddr8 column on Aurora "
         f"DSQL, and a CDC sink plugin older than {NETWORK_TYPE_MIN_PLUGIN_VERSION} sends such a "
         "value as varchar, which Aurora DSQL refuses for these types, so the sink would "
         f"dead-letter {'its' if one else 'their'} changes (42804, or 42883 for a delete by such "
-        f"a key). {deployed} {CDC_NETWORK_TYPE_REMEDY}"
+        f"a key). {deployed_sink_plugin_sentence(sink_plugin)} {CDC_NETWORK_TYPE_REMEDY}"
+    )
+
+
+def deployed_sink_plugin_sentence(sink_plugin: object) -> str:
+    """"This CDC infrastructure was deployed with sink plugin v<N>." -- or, for ``None`` or a
+    value this version cannot identify, "... with a sink plugin this version cannot identify."
+    (:func:`network_type_plugin_refusal`; Fix target schema's hold of a network-type column).
+    Pure."""
+    version = _identified_plugin(sink_plugin)
+    if version is not None:
+        return f"This CDC infrastructure was deployed with sink plugin {version}."
+    return (
+        "This CDC infrastructure was deployed with a sink plugin this version cannot identify."
     )
 
 

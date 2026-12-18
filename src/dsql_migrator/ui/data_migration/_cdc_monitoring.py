@@ -169,6 +169,7 @@ from dsql_migrator.ui.data_migration._cdc_drift_fix import (  # noqa: F401
     _FIX_RENAME_EVIDENCE,
     _fix_rename_notice,
     _fix_held_notices,
+    _fix_network_notice,
     _fix_orphan_notice,
     _FIX_RESUMES,
     _FIX_ADD_STEPS,

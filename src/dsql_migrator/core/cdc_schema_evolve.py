@@ -157,6 +157,11 @@ HELD_EXCLUDED_GONE = "excluded-gone"  # new columns while an excluded column is 
 HELD_NAME_TAKEN = "name-taken"  # a rename whose new name the target already has
 HELD_GENERATED = "generated"  # the source computes it
 HELD_RULES_UNKNOWN = "rules-unknown"  # the saved rules could not be evaluated
+# A column Aurora DSQL would hold as inet, cidr, macaddr or macaddr8 (core.cdc
+# NETWORK_COLUMN_TYPES) on a stack whose sink plugin binds such a value as varchar
+# (plan_target_fix's ``hold_network_types``): added, every change carrying it would still be
+# dead-lettered (42804). ``ddl`` is the ADD withheld.
+HELD_NETWORK_PLUGIN = "network-plugin"
 
 
 @dataclass(frozen=True)
@@ -423,6 +428,7 @@ def plan_target_fix(
     excluded: Iterable[str] = (),
     rule_matches: Optional[Mapping[str, Optional[str]]] = None,
     source_type: SourceType = SourceType.MYSQL,
+    hold_network_types: bool = False,
 ) -> AddColumnPlan:
     """What Fix target schema… offers for ``table``: ADD / RENAME steps, held columns, or a
     whole-table key refusal. Pure; the ONE plan both entry points (and the re-check's
@@ -442,9 +448,13 @@ def plan_target_fix(
     name on the target) an add; per other new column: excluded (not captured, nothing to
     do), rule-matched (on PostgreSQL a generated column is withheld as generated before the
     rule check: CDC never sends it), or an add -- generated adds are withheld; the adds go
-    through :func:`plan_add_columns` unchanged; while an excluded column is gone from the
-    source (it may be one of them, renamed) every add is held with its statement. Names
-    are compared exactly.
+    through :func:`plan_add_columns` unchanged; with ``hold_network_types`` (the deployed
+    sink plugin binds an inet, cidr, macaddr or macaddr8 value as varchar: core.cdc
+    ``plugin_streams_network_types`` is false) an add of such a type is held
+    (:data:`HELD_NETWORK_PLUGIN`, with its statement; the re-check's ``fixable`` need not
+    pass it: a held column offers a fix as an added one does); while an excluded column is
+    gone from the source (it may be one of them, renamed) every other add is held with its
+    statement. Names are compared exactly.
     """
     cols = sorted(live.columns, key=lambda c: c.position)
     live_by = {c.name: c for c in cols}
@@ -563,6 +573,17 @@ def plan_target_fix(
         source_type=source_type,
     )
     adds = list(sub.steps)
+    # 6b. A network-address column on a sink plugin that binds it as varchar: adding it only
+    # turns the missing-column dead letter (42703) into a type one (42804). Before step 7: an
+    # excluded column (a large value kept out) renamed to a network address is not plausible.
+    if hold_network_types:
+        from dsql_migrator.core.cdc import is_network_column_type
+
+        held.extend(
+            HeldColumn(step.column, HELD_NETWORK_PLUGIN, ddl=step.ddl)
+            for step in adds if is_network_column_type(step.target_type)
+        )
+        adds = [step for step in adds if not is_network_column_type(step.target_type)]
     # 7. An excluded column gone from the source may be one of these, renamed.
     gone_excluded = tuple(sorted(e for e in excl if e not in live_by and e not in pair_olds))
     if gone_excluded and adds:
@@ -675,6 +696,7 @@ __all__ = [
     "HELD_EXCLUDED_GONE",
     "HELD_GENERATED",
     "HELD_NAME_TAKEN",
+    "HELD_NETWORK_PLUGIN",
     "HELD_RENAMED_EXCLUDED",
     "HELD_RULE",
     "HELD_RULES_UNKNOWN",

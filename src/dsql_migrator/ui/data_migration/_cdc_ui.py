@@ -47,6 +47,8 @@ from typing import (
 )
 
 from dsql_migrator.core.cdc import (
+    CDC_NETWORK_TYPE_REDEPLOY,
+    CDC_NETWORK_TYPE_REMEDY,
     CDC_TABLE_LIST_REMEDY,
     CDC_TOPIC_NAME_DOTTED_SCHEMA,
     CDC_TOPIC_NAME_REMEDY,
@@ -5027,6 +5029,52 @@ def _network_type_context(migration_state, *, deploy: bool) -> "dict[str, object
     }
 
 
+def _live_network_type_context(
+    migration_state, session, names: "Sequence[str]"
+) -> "Optional[dict[str, object]]":
+    """The keywords of Start CDC's own network-type check (:func:`cdc_network_type_refusal`),
+    read from the LIVE target catalog, or ``None`` when there is nothing to read. BLOCKING
+    I/O, one catalog query (``target_introspector.target_network_columns``): the Start CDC
+    dialog runs it through ``run.io_bound``, the Start CDC job on its worker thread.
+
+    The Start section judges by the target catalog Evaluation or Schema Conversion Apply
+    read (:func:`_network_type_context`), and that read can predate a reload: Drop & reload,
+    Reload specific tables or any other recreate creates the table from Schema Conversion's
+    DDL, which keeps a PostgreSQL network column native since 0.1.592, so a table that read
+    as text there can hold inet now. So, on a stack whose deployed sink plugin cannot stream
+    such a column, the captured ``names`` whose applied DDL or catalog read has one are
+    judged by the target as it is now: ``live_column_types`` holds each of them with its
+    network columns as read (``{}``: none, or no such table). A MySQL source (Schema
+    Conversion never emits these types), a stack whose plugin streams them, no such table or
+    no target read nothing. Raises when the target cannot be read.
+    """
+    from dsql_migrator.core.cdc import plugin_streams_network_types
+    from dsql_migrator.core.target_introspector import target_network_columns
+
+    if _cdc_source_type(session) is not SourceType.POSTGRES:
+        return None
+    context = _network_type_context(migration_state, deploy=False)
+    if plugin_streams_network_types(context["sink_plugin"]):
+        return None
+    candidates = list(dict.fromkeys(
+        cdc_network_type_tables(names, applied=context["applied"])
+        + cdc_network_type_tables(names, live_column_types=context["live_column_types"])
+    ))
+    connect = _cdc_fk_connection_factory(session) if candidates else None
+    if connect is None:
+        return None
+    found = target_network_columns(connection_factory=connect)
+    return {
+        "sink_plugin": context["sink_plugin"],
+        "applied": {},
+        "live_column_types": {name: found.get(name, {}) for name in candidates},
+    }
+
+
+# The activity line of a Start CDC whose network-type check could not read the target.
+_NETWORK_CHECK_UNKNOWN_ACTION = "network-type column check unknown"
+
+
 def _network_type_hold_remedy(
     refusal: str, migration_state, job_manager, lock, names: "Sequence[str]", context
 ) -> str:
@@ -7422,6 +7470,8 @@ async def _open_cdc_start_dialog(
     overlay_changes: object = None
     binlog_gap: Optional[str] = None
     fk_block = None
+    # A captured table the deployed sink plugin cannot stream, judged by the live target.
+    network_block: Optional[str] = None
     pg_objects_block: Optional[tuple] = None
     # The same gate for the Start the block's re-snapshot remedy would unlock (G25).
     pg_resnapshot_block: Optional[tuple] = None
@@ -7530,6 +7580,41 @@ async def _open_cdc_start_dialog(
                 )
             if probed is not None and probed.blocking:
                 fk_block = probed
+            # A captured table with a network-address column on a stack whose sink plugin
+            # binds one as varchar, judged by the target as it is NOW: the catalog the Start
+            # section judged may predate a reload that re-created the table from Schema
+            # Conversion's DDL. A hard block (every change to it would be dead-lettered,
+            # 42804), refused here while the table can still be left out. Blocking DSQL I/O
+            # -> run.io_bound; unknown does not block (the job reads it again).
+            _network_names: list = []
+            try:
+                _network_names = [
+                    t.name for t in _cdc_tables_for_config(migration_state, inventory, _wm)
+                ]
+                _network_context = await run.io_bound(
+                    _live_network_type_context, migration_state, session, _network_names
+                )
+            except Exception:  # noqa: BLE001 - unknown here; the job re-checks
+                _network_context = None
+                _log_cdc_event(
+                    _NETWORK_CHECK_UNKNOWN_ACTION,
+                    status=ActivityStatus.INFO,
+                    detail=(
+                        "could not read the target's column types before Start CDC; the "
+                        "job re-checks before creating any connector"
+                    ),
+                )
+            _network_refusal = (
+                cdc_network_type_refusal(_network_names, **_network_context)
+                if _network_context
+                else None
+            )
+            if _network_refusal:
+                network_block = _network_type_hold_remedy(
+                    _network_refusal, migration_state, job_manager,
+                    _table_lock(migration_state, job_manager, session),
+                    _network_names, _network_context,
+                )
             # MySQL: a recovery-mode start rebuilds Debezium's schema history from the
             # tables as they are NOW and reads OLDER binlog rows with it, so a captured
             # table changed since the start point breaks the stream -- loudly or SILENTLY.
@@ -7759,6 +7844,8 @@ async def _open_cdc_start_dialog(
                 body=sp_notice[3],
             )
         _render_cdc_overlay_changes(ui, overlay_changes)
+        if network_block:
+            _render_notice(ui, tone="error", header=CDC_NETWORK_TYPE_HEADER, body=network_block)
         if pg_unread and not conn_blocker:
             # The publication/slot gate could not read the source (G25): Start stays enabled
             # -- a missing publication or slot stops the connector loudly -- but the checks
@@ -8064,6 +8151,11 @@ async def _open_cdc_start_dialog(
                     "blocked while this is unknown — re-test the target connection "
                     "and retry."
                 )
+            elif network_block:
+                # Hard block: the deployed sink plugin would dead-letter every change to such
+                # a table (42804).
+                start_btn.props("disable")
+                start_btn.tooltip(network_block)
             elif _gtid_blocks:
                 # Hard block: on a gtid_mode=ON source this start point would make Debezium
                 # re-read the retained binary log, or skip changes, or fail on every Start.
@@ -9742,6 +9834,46 @@ def _start_cdc_deploy(
                         for c in t.columns
                         if getattr(c, "generated", False)
                     },
+                ),
+                getattr(handle, "job_id", None),
+            )
+        # BACKSTOP for the network-type check (the Start CDC dialog reads it first; Retry
+        # CDC comes here directly), against the target as it is NOW: a reload since the
+        # catalog read may have re-created a captured table with a native inet, cidr, macaddr
+        # or macaddr8 column, which a sink plugin older than v58 binds as varchar -- every
+        # change to it dead-lettered (42804). The submit fixed the table set (G25), so the
+        # remedy is the redeploy alone. Unknown does not block: the Start section judged the
+        # applied DDL and the catalog read, and the activity log says this check did not run.
+        try:
+            _network_context = _live_network_type_context(
+                migration_state, session, [t.name for t in tables_for_config]
+            )
+        except Exception as exc:  # noqa: BLE001 - unreadable is not "none"; say so
+            _network_context = None
+            _log_cdc_event(
+                _NETWORK_CHECK_UNKNOWN_ACTION,
+                status=ActivityStatus.WARNING,
+                detail=(
+                    f"could not read the target's column types ({type(exc).__name__}), so "
+                    "Start CDC went ahead on the applied DDL and the last catalog read"
+                ),
+            )
+        _network_refusal = (
+            cdc_network_type_refusal(
+                [t.name for t in tables_for_config], **_network_context
+            )
+            if _network_context
+            else None
+        )
+        if _network_refusal:
+            raise _start_refusal(
+                migration_state,
+                (
+                    "error",
+                    "",
+                    CDC_NETWORK_TYPE_HEADER,
+                    _network_refusal.removesuffix(CDC_NETWORK_TYPE_REMEDY)
+                    + CDC_NETWORK_TYPE_REDEPLOY,
                 ),
                 getattr(handle, "job_id", None),
             )

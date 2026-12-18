@@ -16,6 +16,7 @@ here resolves unchanged; ``_exclusion_models``' docstring says what a patch here
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -2689,9 +2690,20 @@ def cdc_topic_name_refused(
 def _is_network_type(spelled: object) -> bool:
     """Is ``spelled`` (a catalog ``data_type`` or an applied-DDL type) one of core.cdc
     ``NETWORK_COLUMN_TYPES``? A ``pg_catalog.`` qualifier and case do not count."""
-    from dsql_migrator.core.cdc import NETWORK_COLUMN_TYPES
+    from dsql_migrator.core.cdc import is_network_column_type
 
-    return str(spelled).strip().lower().removeprefix("pg_catalog.") in NETWORK_COLUMN_TYPES
+    return is_network_column_type(spelled)
+
+
+# A column definition whose type is one of core.cdc NETWORK_COLUMN_TYPES, in a CREATE TABLE
+# the parser cannot read: a column name (quoted or bare) at the start of a definition (after
+# the opening parenthesis or a comma), then the type, maybe qualified or quoted, not an array.
+# Conservative: a definition-shaped phrase inside a string literal counts too.
+_DDL_NETWORK_COLUMN = re.compile(
+    r'(?:^|[(,])\s*(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)\s+'
+    r'(?:pg_catalog\s*\.\s*)?"?(?:inet|cidr|macaddr8?)"?(?![A-Za-z0-9_$\[])',
+    re.IGNORECASE,
+)
 
 
 def cdc_network_type_tables(
@@ -2707,9 +2719,13 @@ def cdc_network_type_tables(
     is judged by its live column types: the sink writes that table, so one created as text (by
     0.1.591 or earlier, or edited to text) is never counted, whatever the applied DDL says now.
     Any other table is judged by its applied target DDL (``applied``, the applied conversions,
-    edits honoured), which Schema Conversion Apply or the load creates it from. A table neither
-    knows, or whose DDL does not parse, is not counted (unknown: no claim). A table re-created
-    after the last catalog read is judged by that read.
+    edits honoured), which Schema Conversion Apply or the load creates it from. A DDL the
+    parser cannot read counts when a column definition in it declares one of these types
+    (:data:`_DDL_NETWORK_COLUMN`): their own operators (``<<=`` in a GENERATED expression or an
+    edited CHECK) are one thing that makes it unreadable, so "unknown" would miss exactly such
+    a table. A table neither knows is not counted (unknown: no claim). A table re-created after
+    the last catalog read is judged by that read here; Start CDC reads the live catalog
+    itself before it starts (``_cdc_ui._live_network_type_context``).
     """
     from dsql_migrator.core.converter import parse_target_column_types
 
@@ -2721,6 +2737,10 @@ def cdc_network_type_tables(
         if columns is None:
             ddl = getattr(conversions.get(name), "target_ddl", None)
             columns = parse_target_column_types(ddl) if ddl else {}
+            if ddl and not columns:
+                if _DDL_NETWORK_COLUMN.search(ddl):
+                    found.append(name)
+                continue
         if any(_is_network_type(spelled) for spelled in columns.values()):
             found.append(name)
     return found

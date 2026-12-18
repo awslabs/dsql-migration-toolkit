@@ -1038,6 +1038,51 @@ def target_generated_columns_of(
     )
 
 
+# The columns of every user table whose type is one a CDC sink plugin older than v58 binds as
+# varchar (core.cdc NETWORK_COLUMN_TYPES, bound as %(types)s), as information_schema spells
+# data_type -- the same catalog Evaluation's COLUMNS_QUERY reads.
+NETWORK_COLUMNS_QUERY = (
+    "SELECT table_schema, table_name, column_name, data_type "
+    "FROM information_schema.columns "
+    "WHERE table_schema <> ALL(%(excluded_schemas)s) AND data_type = ANY(%(types)s)"
+)
+
+
+def target_network_columns(
+    *, connection_factory: Callable[[], Any]
+) -> "dict[str, dict[str, str]]":
+    """``{schema.table: {column: data_type}}`` of every user table column Aurora DSQL holds
+    as inet, cidr, macaddr or macaddr8 (core.cdc ``NETWORK_COLUMN_TYPES``), read now (read-
+    only). ONE catalog query over one connection, bounded by the number of such columns.
+
+    Start CDC's check that the deployed sink plugin can stream every captured table reads it
+    (``_cdc_ui._live_network_type_context``): the catalog Evaluation read may predate a
+    reload that re-created a table from Schema Conversion's DDL. Raises when the target
+    cannot be read -- never ``{}``, which would read as "none"."""
+    from dsql_migrator.core.cdc import NETWORK_COLUMN_TYPES
+
+    connection = connection_factory()
+    try:
+        cursor = connection.cursor()
+        try:
+            cursor.execute(
+                NETWORK_COLUMNS_QUERY,
+                {
+                    "excluded_schemas": list(SYSTEM_SCHEMAS),
+                    "types": sorted(NETWORK_COLUMN_TYPES),
+                },
+            )
+            rows = list(cursor.fetchall())
+        finally:
+            _safe_close(cursor)
+    finally:
+        _safe_close(connection)
+    found: dict[str, dict[str, str]] = {}
+    for schema, table, column, data_type in rows:
+        found.setdefault(f"{schema}.{table}", {})[str(column)] = str(data_type)
+    return found
+
+
 def target_primary_keys(
     table_names: Sequence[str],
     *,
@@ -2371,6 +2416,8 @@ __all__ = [
     "target_unique_keys",
     "target_foreign_keys",
     "target_index_names",
+    "target_network_columns",
+    "NETWORK_COLUMNS_QUERY",
     "INDEX_BUILD_UNLISTED_DETAILS",
     "IndexBuildRead",
     "index_build_states",

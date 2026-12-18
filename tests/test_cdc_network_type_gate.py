@@ -626,9 +626,13 @@ def test_every_start_surface_judges_network_types_for_the_deployed_plugin() -> N
                 refusals.add(fn)
             elif deploy == ["False"] and fn != "_topic_name_hold_remedy":
                 topic_starts.add(fn)
+    # DELIBERATE step 6 review update: Start CDC's dialog and its job (which Retry CDC takes)
+    # also judge the live target (_live_network_type_context, for the deployed plugin).
     assert contexts == {
         "_render_cdc_start_button": {"False"},
         "_start_cdc_deploy": {"False"},
+        "_live_network_type_context": {"False"},
         "_pre_load_cdc_warning": {"not (planned and prep == 'ready')"},
     }
-    assert refusals == topic_starts == {"_render_cdc_start_button", "_start_cdc_deploy"}
+    assert topic_starts == {"_render_cdc_start_button", "_start_cdc_deploy"}
+    assert refusals == topic_starts | {"_open_cdc_start_dialog", "_work"}

@@ -11,8 +11,9 @@ the table: the drift labels and their "why" (:data:`_DRIFT_LABELS`, :func:`_drif
 runbooks (:func:`_ddl_runbook`, :func:`_truncate_runbook`, :func:`_value_fit_runbook`,
 :func:`_key_change_remedy`), the Fix target schema dialog's notices and runbook
 (:func:`_fix_refusal_notice`, :func:`_fix_rename_notice`, :func:`_fix_held_notices`,
-:func:`_fix_orphan_notice`, :func:`_fix_runbook`), its inputs (:func:`_fix_inputs`) and the
-dialog itself (:func:`_open_add_column_dialog`, the one function here that renders).
+:func:`_fix_network_notice`, :func:`_fix_orphan_notice`, :func:`_fix_runbook`), its inputs
+(:func:`_fix_inputs`) and the dialog itself (:func:`_open_add_column_dialog`, the one
+function here that renders).
 
 Its top-level imports are ``core.models`` and ``ui.design`` only; the rest are imported
 inside functions, as they were. Nothing from the package or ``_cdc_monitoring`` at the top:
@@ -830,17 +831,19 @@ def _fix_rename_notice(step, table: str, *, source_type) -> "tuple[str, str]":
 
 
 def _fix_held_notices(
-    plan, table: str, *, migration_type, is_pg: bool
+    plan, table: str, *, migration_type, is_pg: bool, sink_plugin: object = None
 ) -> "list[tuple[str, str, Optional[str]]]":
     """``[(header, body, code)]`` of the ``warning`` notices for the held columns, in plan
-    order. The new rule-matched, the excluded-gone and the rules-unknown columns collapse
-    into one notice each (one remedy covers them all). ``code`` is the statements to run by
-    hand, one per line with its ``;`` (Aurora DSQL runs one DDL per transaction), or
-    ``None``."""
+    order. The new rule-matched, the excluded-gone, the rules-unknown and the network-type
+    columns collapse into one notice each (one remedy covers them all). ``code`` is the
+    statements to run by hand, one per line with its ``;`` (Aurora DSQL runs one DDL per
+    transaction), or ``None``. ``sink_plugin`` is the deployed stack's PluginVersion, named
+    by the network-type notice."""
     from dsql_migrator.core.cdc_schema_evolve import (
         HELD_EXCLUDED_GONE,
         HELD_GENERATED,
         HELD_NAME_TAKEN,
+        HELD_NETWORK_PLUGIN,
         HELD_RENAMED_EXCLUDED,
         HELD_RULE,
         HELD_RULES_UNKNOWN,
@@ -1033,6 +1036,14 @@ def _fix_held_notices(
                 "add it by hand (ALTER TABLE … ADD COLUMN, nullable, with no default).",
                 None,
             ))
+        elif held.reason == HELD_NETWORK_PLUGIN:
+            if HELD_NETWORK_PLUGIN in grouped:
+                continue
+            grouped.add(HELD_NETWORK_PLUGIN)
+            out.append(_fix_network_notice(
+                [h.column for h in plan.held if h.reason == HELD_NETWORK_PLUGIN],
+                table, cdc_only=cdc_only, engine=engine, sink_plugin=sink_plugin,
+            ))
         elif held.reason == HELD_RULES_UNKNOWN:
             if HELD_RULES_UNKNOWN in grouped:
                 continue
@@ -1063,6 +1074,56 @@ def _fix_held_notices(
                 None,
             ))
     return out
+
+
+def _fix_network_notice(
+    columns, table: str, *, cdc_only: bool, engine: str, sink_plugin: object
+) -> "tuple[str, str, str]":
+    """``(header, body, code)`` of the ``warning`` for the new columns Fix target schema… holds
+    because the deployed sink plugin binds an inet, cidr, macaddr or macaddr8 value as varchar
+    (core.cdc ``plugin_streams_network_types``): the redeploy that streams them as that type,
+    or each added as text by hand (``code``), which this plugin streams."""
+    from dsql_migrator.core.cdc import (
+        NETWORK_TYPE_MIN_PLUGIN_VERSION,
+        deployed_sink_plugin_sentence,
+    )
+    from dsql_migrator.core.cdc_schema_evolve import _quote_ident, _quote_qualified
+
+    one = len(columns) == 1
+    names = _fix_names(columns)
+    it, its = ("it", "its") if one else ("them", "their")
+    backfill = (
+        " The rows already set aside are not replayed: correct them on Aurora DSQL by hand "
+        "(CDC only has no Full Load step to reload from)."
+        if cdc_only
+        else " To backfill the rows already set aside: re-run Step 1 (Evaluation), change "
+        f"{its} type to text in Schema Conversion (a reload creates the table from it, so "
+        f"{it} would come back as a network type), Stop CDC, reload the table with "
+        "'Drop & reload', then Start CDC."
+    )
+    return (
+        f"{names} {'is' if one else 'are'} not added: this CDC infrastructure cannot stream "
+        f"{it}",
+        f"The source added {names} to {table} with an inet, cidr, macaddr or macaddr8 type, "
+        f"which Aurora DSQL keeps. {deployed_sink_plugin_sentence(sink_plugin)} A sink plugin "
+        f"older than {NETWORK_TYPE_MIN_PLUGIN_VERSION} sends such a value as varchar, which "
+        f"Aurora DSQL refuses for these types, so with {it} added every insert and update "
+        f"that carries {it} would still be dead-lettered (42804). To keep {its} type: Stop "
+        "CDC, Delete CDC infrastructure and deploy it again (this version's sink plugin, "
+        f"{NETWORK_TYPE_MIN_PLUGIN_VERSION} or later, streams such a column), then add {it} "
+        f"with that type and Start CDC.{engine} Or add {it} as text, which this sink plugin "
+        + (
+            "streams, with the statement below."
+            if one
+            else "streams: run each statement below on its own (Aurora DSQL allows one DDL "
+            "per transaction)."
+        )
+        + backfill,
+        "\n".join(
+            f"ALTER TABLE {_quote_qualified(table)} ADD COLUMN {_quote_ident(c)} text;"
+            for c in columns
+        ),
+    )
 
 
 def _fix_orphan_notice(plan, table: str) -> "Optional[tuple[str, str]]":
@@ -1131,11 +1192,12 @@ def _fix_still_sent(plan) -> "list[str]":
     insert and update that carries one stays dead-lettered whatever the plan applies."""
     from dsql_migrator.core.cdc_schema_evolve import (
         HELD_EXCLUDED_GONE,
+        HELD_NETWORK_PLUGIN,
         HELD_RENAMED_EXCLUDED,
         HELD_RULE,
     )
 
-    sent = (HELD_RULE, HELD_RENAMED_EXCLUDED, HELD_EXCLUDED_GONE)
+    sent = (HELD_RULE, HELD_RENAMED_EXCLUDED, HELD_EXCLUDED_GONE, HELD_NETWORK_PLUGIN)
     return [h.column for h in plan.held if h.reason in sent]
 
 
@@ -1188,6 +1250,7 @@ class _FixInputs(NamedTuple):
     rekey: tuple = ()  # current + deployed message.key.columns
     seen_renames: tuple = ()  # ((old, new, old type), ...) the re-check recorded
     migration_type: object = None
+    sink_plugin: object = None  # the deployed stack's PluginVersion (None: not read)
 
 
 def _fix_inputs(migration_state, table: str, session=None) -> _FixInputs:
@@ -1228,6 +1291,7 @@ def _fix_inputs(migration_state, table: str, session=None) -> _FixInputs:
             rekey=tuple(sorted(cdc_rekey_columns(migration_state).get(table, ()))),
             seen_renames=seen,
             migration_type=migration_type,
+            sink_plugin=getattr(migration_state, "cdc_deployed_plugin_version", None),
         )
     except Exception:  # noqa: BLE001 - fail closed: nothing is added or renamed
         _LOGGER.warning("Fix target schema inputs could not be read", exc_info=True)
@@ -1262,6 +1326,7 @@ async def _open_add_column_dialog(
     from nicegui import run
 
     from dsql_migrator.core import target_introspector
+    from dsql_migrator.core.cdc import plugin_streams_network_types
     from dsql_migrator.core.cdc_schema_evolve import (
         AddColumnStep,
         RenameColumnStep,
@@ -1347,6 +1412,9 @@ async def _open_add_column_dialog(
             excluded=inputs.excluded,
             rule_matches=rule_matches,
             source_type=source_type,
+            # A sink plugin older than v58 (or not identified) binds an inet, cidr, macaddr or
+            # macaddr8 value as varchar: such a column is held, never added as that type.
+            hold_network_types=not plugin_streams_network_types(inputs.sink_plugin),
         )
 
     try:
@@ -1419,7 +1487,8 @@ async def _open_add_column_dialog(
                     header, body = _fix_rename_notice(step, table, source_type=source_type)
                     render_notice(ui, tone="info", header=header, body=body)
             for header, body, code in _fix_held_notices(
-                plan, table, migration_type=migration_type, is_pg=is_pg
+                plan, table, migration_type=migration_type, is_pg=is_pg,
+                sink_plugin=inputs.sink_plugin,
             ):
                 render_notice(ui, tone="warning", header=header, body=body)
                 if code:
