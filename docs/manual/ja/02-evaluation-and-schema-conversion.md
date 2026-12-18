@@ -560,7 +560,7 @@ Schema Conversion で列を変更するまでテーブルは UNSUPPORTED と評�
 | A user-defined range (`CREATE TYPE … AS RANGE`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | Schema Conversion で列を `text` に変更してください。 |
 | `point` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | テキスト形式 (`(1,2)`) で保たれ、幾何演算子はもう使えません。 |
 | `line`, `lseg`, `box`, `path`, `polygon`, `circle` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL で届く | `point` と同じです。 |
-| `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | 同じ型のままで、演算子・関数・インデックスもそのまま使えます。CDC で移すには、0.1.592 以降のバージョンがデプロイした CDC インフラ (シンクプラグイン v58) が必要です。`inet` のキー列は `inet` のままにしてください。`text` に変えると、同じホストアドレスが Full Load からは `1.2.3.4/32`、CDC からは `1.2.3.4` として入るため、CDC の更新と削除がその行を見つけられません。 |
+| `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | 同じ型のままで、演算子・関数・インデックスもそのまま使えます。CDC で移すには、0.1.592 以降のバージョンがデプロイした CDC インフラ (シンクプラグイン v58) が必要です。`inet` のキー列は `inet` のままにしてください。`text` に変えると、同じホストアドレスが Full Load からは `1.2.3.4/32`、CDC からは `1.2.3.4` として入るため、CDC は Full Load が書いた行を見つけられません。CDC の更新では同じ行がもう 1 行でき、削除ではその行が残ったままになります。このようなキーを `inet` に戻すには (0.1.591 以前のバージョンが `text` で作ったキーも含めて)、テーブルを作り直してください ([最終状態](#最終状態))。 |
 | `bit(n)`, with n of 2 or more | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | ビット列 (`'10101010'`) として保たれ、ビット演算子はもう使えません。 |
 | `bit(1)` (`bit`), `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | 別の値で届く | 上と同じです。CDC は `bit(1)` の値を `true`/`false` として書き込み、n より短い `bit varying(n)` の値は先頭をゼロで埋めて書き込みます。 |
 | `bit varying` (`varbit`), with no length | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | デッドレターになる | 上と同じです。 |

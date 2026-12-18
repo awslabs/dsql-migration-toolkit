@@ -4372,13 +4372,12 @@ def _estimate_type_key_bytes(data_type: object) -> int:
     kind = data_type.this
     if kind in _KEY_TYPE_BYTES:
         return _KEY_TYPE_BYTES[kind]
+    # A parsed CREATE holds the user-defined name as an Identifier; DataType.build(...,
+    # udt=True) -- how Evaluation sizes a type it has no CREATE for -- holds it as a str.
     name = data_type.args.get("kind")
-    if (
-        kind == _T.USERDEFINED
-        and isinstance(name, exp.Identifier)
-        and name.name.lower() in _USERDEFINED_KEY_TYPE_BYTES
-    ):
-        return _USERDEFINED_KEY_TYPE_BYTES[name.name.lower()]
+    label = name.name if isinstance(name, exp.Identifier) else name if isinstance(name, str) else None
+    if kind == _T.USERDEFINED and label and label.lower() in _USERDEFINED_KEY_TYPE_BYTES:
+        return _USERDEFINED_KEY_TYPE_BYTES[label.lower()]
     if kind in (_T.DECIMAL,):
         params = [int(e.name) for e in data_type.expressions if e.name.isdigit()]
         precision = params[0] if params else 38
@@ -6143,8 +6142,10 @@ def _pg_partial_or_nonbtree_index_warning(
             # sizes it.
             return max(len(label.encode("utf-8")) for label in definition.enum_labels)
         try:  # Evaluation has no converted CREATE: size the type the conversion emits
+            # (udt=True: sqlglot parses cidr / macaddr / macaddr8 only as a user-defined
+            # name, which without it raises and would count a MAC address as unbounded).
             return _estimate_type_key_bytes(
-                exp.DataType.build(emitted_type(column), dialect="postgres")
+                exp.DataType.build(emitted_type(column), dialect="postgres", udt=True)
             )
         except Exception:  # noqa: BLE001 - an unsizable type counts as unbounded
             return _UNBOUNDED_VARLEN_KEY_BYTES

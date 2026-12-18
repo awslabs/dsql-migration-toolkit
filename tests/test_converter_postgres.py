@@ -890,6 +890,57 @@ def test_the_network_types_keep_their_type_with_keys_indexes_defaults_and_predic
     ).target_ddl
 
 
+@pytest.mark.parametrize("typ", ["inet", "cidr", "macaddr", "macaddr8"])
+def test_a_hash_index_over_a_network_type_is_advice_at_evaluation_as_at_conversion(typ: str) -> None:
+    """Evaluation sizes a hash index's column from its type name, with no converted CREATE.
+    sqlglot parses cidr, macaddr and macaddr8 only as user-defined names, so the build
+    raised and a 6-byte MAC address counted as unbounded: Evaluation graded the table
+    MANUAL with a LOSS ('DSQL caps at 1024 bytes ... md5') while Schema Conversion, which
+    sizes the parsed CREATE, made the same btree a RECOMMENDATION."""
+    from dsql_migrator.core.assessor import CompatibilityAssessor
+    from dsql_migrator.core.models import ConversionNoteKind, IndexDef, SourceInventory
+
+    table = TableDef(
+        name="app.devices",
+        columns=[_col("id", "bigint", False), _col("addr", typ)],
+        primary_key=["id"],
+        indexes=[IndexDef(name="ix_addr_hash", columns=["addr"], method="hash")],
+    )
+    inventory = SourceInventory(tables=[table])
+    (item,) = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(inventory).items
+    (concern,) = [c for c in item.concerns if c.rule_id == "PG_INDEX_NOT_PRESERVED"]
+    (converted,) = SchemaConverter(source_type=SourceType.POSTGRES).convert(inventory).tables
+    (note,) = [w for w in converted.warnings if "btree-only" in w.message]
+    assert concern.note_kind is note.kind is ConversionNoteKind.RECOMMENDATION, concern.risk
+    assert "caps at" not in concern.risk and "caps at" not in note.message
+    assert item.classification is Classification.AUTO, item.concerns
+
+
+@pytest.mark.parametrize(
+    ("lang", "update", "delete"),
+    [
+        ("en", "an update inserts a second copy of it", "a delete leaves it in place"),
+        ("ko", "CDC의 업데이트는 같은 행을 하나 더 만들고", "삭제는 그 행을 그대로 남깁니다"),
+        ("ja", "CDC の更新では同じ行がもう 1 行でき", "削除ではその行が残ったままになります"),
+    ],
+)
+def test_the_manual_says_a_text_inet_key_duplicates_on_a_cdc_update(
+    lang: str, update: str, delete: str
+) -> None:
+    """The sink applies every CDC update as INSERT ... ON CONFLICT (key), and CDC's key
+    '1.2.3.4' does not conflict with Full Load's '1.2.3.4/32' on a text key: an update
+    inserts a second row, only a delete misses. The type-map row said both "miss" the row,
+    so a user expected lost updates and met extra rows in Validation."""
+    from pathlib import Path
+
+    page = Path(__file__).resolve().parents[1] / "docs" / "manual" / lang / (
+        "02-evaluation-and-schema-conversion.md")
+    (row,) = [line for line in page.read_text(encoding="utf-8").splitlines()
+              if line.startswith("| `inet`, `cidr`, `macaddr`, `macaddr8` |")]
+    assert update in row and delete in row, row
+    assert "0.1.591" in row, row  # a key an earlier version created as text: recreate it
+
+
 def test_pg_geometric_key_column_is_not_mislabeled_as_bytea() -> None:
     # PG reuses the names point/polygon (which appear in the MySQL _SPATIAL_TYPES set), but a
     # PG source must NOT get the MySQL "convert to bytea" wording: it is substituted to
