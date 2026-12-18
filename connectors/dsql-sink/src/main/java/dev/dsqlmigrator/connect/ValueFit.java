@@ -350,9 +350,21 @@ final class ValueFit {
     return parts;
   }
 
-  /** The SQLSTATEs that mean a table's cached column types may be stale. */
+  /**
+   * The SQLSTATEs that mean a table's cached column types may be stale: a missing column,
+   * table or schema (42703, 42P01, 3F000), and a type mismatch (42804 on a write, 42883 on a
+   * key compare). Since plugin v58 the cached types also decide how a network-address string
+   * is bound, so a column that became {@code inet} after the read (a Fix target schema ADD
+   * COLUMN that committed while a put was in flight, or a table recreated between two puts)
+   * would keep binding as {@code varchar} -- and every such row would be dead-lettered -- until
+   * the {@link #TTL_NANOS} expiry; dropping the entry limits that to the put that read it.
+   */
   static boolean invalidatesTargetTypes(String sqlState) {
-    return "42703".equals(sqlState) || "42P01".equals(sqlState) || "3F000".equals(sqlState);
+    return "42703".equals(sqlState)
+        || "42P01".equals(sqlState)
+        || "3F000".equals(sqlState)
+        || "42804".equals(sqlState)
+        || "42883".equals(sqlState);
   }
 
   /**

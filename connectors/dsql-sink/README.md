@@ -126,7 +126,11 @@ handling DSQL's constraints directly:
   a column untyped (`setObject(i, s, Types.OTHER)`), so Aurora DSQL parses it as
   the column's type, the way Full Load's text reaches it. A `text` column (the
   type the tool gave these columns before v0.1.592), a MySQL table, and a table
-  whose column types cannot be read bind exactly as before.
+  whose column types cannot be read bind exactly as before. A `42804` or `42883`
+  drops the table's cached types, as a missing column, table or schema does, so
+  a column that became one of these types after the read (an `ADD COLUMN`
+  applied while CDC runs, or a recreated table) is read again on the next batch
+  instead of binding as `varchar` until the cache expires.
 - **≤ 3,000 rows / transaction** — small idempotent batches (`Batches` +
   `DsqlSinkTask`).
 - **PK-keyed idempotent upsert/delete** — `INSERT ... ON CONFLICT (pk) DO

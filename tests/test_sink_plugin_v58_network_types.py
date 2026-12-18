@@ -51,6 +51,8 @@ def test_the_plugin_history_records_v58() -> None:
         "a live cdc-stack needs Delete + Deploy CDC infrastructure to pick up v58",
         "MySQL re-reads from the watermark; the PostgreSQL slot is recreated",
         "Only a stack that streams a native network column needs it",
+        "A type mismatch (42804 / 42883) now drops the table's cached types",
+        "is read again on the next put instead of binding as varchar",
     ):
         assert fact in note, fact
     # The v57 note ends where the v58 one starts; the history keeps every bump.
@@ -73,9 +75,26 @@ def test_the_sink_reads_the_network_columns_before_any_write() -> None:
     assert sink.count("bind(ps, ") == 2
     assert "bind(ps, a.event(), described.meta(), a.untyped());" in sink
     assert "bind(ps, event, described.meta(), untyped);" in sink
+    # A move run as one event (a one-row replay, a held change's try) deletes its old key with
+    # the same set (DsqlSinkNetworkTypeBindTest's move replay test).
+    assert "executeStatement(conn, event.moveDelete(), untyped);" in sink
     value_fit = _VALUE_FIT.read_text(encoding="utf-8")
     for type_ in ("inet", "cidr", "macaddr", "macaddr8"):
         assert f'case "{type_}":\n          return new TargetType(Kind.UNTYPED_TEXT' in value_fit
+
+
+def test_a_type_mismatch_drops_the_cached_column_types() -> None:
+    # The cached types decide how a network-address string binds, so a 42804 / 42883 drops
+    # them (as a missing column, table or schema does) and the next put reads them again: a
+    # column that became inet after a read must not keep binding as varchar for 10 minutes.
+    value_fit = _VALUE_FIT.read_text(encoding="utf-8")
+    predicate = value_fit[value_fit.index("static boolean invalidatesTargetTypes(") :]
+    predicate = predicate[: predicate.index("}")]
+    for state in ("42703", "42P01", "3F000", "42804", "42883"):
+        assert f'"{state}".equals(sqlState)' in predicate, state
+    sink = _TASK.read_text(encoding="utf-8")
+    report = sink[sink.index("if (ValueFit.invalidatesTargetTypes(cause.getSQLState())) {") :]
+    assert report.index("targetTypes.invalidate(event.table());") < report.index("}")
 
 
 def test_the_sink_readme_documents_the_untyped_bind() -> None:
@@ -89,6 +108,7 @@ def test_the_sink_readme_documents_the_untyped_bind() -> None:
         "binds a string for such a column untyped (`setObject(i, s, Types.OTHER)`)",
         "A `text` column (the type the tool gave these columns before v0.1.592), a MySQL table, "
         "and a table whose column types cannot be read bind exactly as before.",
+        "A `42804` or `42883` drops the table's cached types",
         "| `ValueFit.java` |",
         "`DsqlSinkNetworkTypeBindTest`",
     ):

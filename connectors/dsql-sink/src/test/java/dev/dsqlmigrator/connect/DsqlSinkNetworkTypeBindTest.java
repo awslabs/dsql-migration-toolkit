@@ -91,6 +91,18 @@ class DsqlSinkNetworkTypeBindTest {
           .field("note", Schema.OPTIONAL_STRING_SCHEMA)
           .optional()
           .build();
+  // net.leases, re-keyed (target.key.columns): Aurora DSQL primary key (gw, id) with gw inet,
+  // unique index on the source key (id); its records are keyed on {id}.
+  private static final Schema LEASE_KEY =
+      SchemaBuilder.struct().name("Key").field("id", Schema.INT64_SCHEMA).build();
+  private static final Schema LEASE_ROW =
+      SchemaBuilder.struct()
+          .name("Row")
+          .field("gw", Schema.STRING_SCHEMA)
+          .field("id", Schema.INT64_SCHEMA)
+          .field("note", Schema.OPTIONAL_STRING_SCHEMA)
+          .optional()
+          .build();
   private static final Schema SOURCE =
       SchemaBuilder.struct()
           .name("Source")
@@ -113,6 +125,7 @@ class DsqlSinkNetworkTypeBindTest {
 
   private static final Schema HOST_ENVELOPE = envelope(HOST_ROW);
   private static final Schema PEER_ENVELOPE = envelope(PEER_ROW);
+  private static final Schema LEASE_ENVELOPE = envelope(LEASE_ROW);
 
   private static Struct postgres(String table) {
     return new Struct(SOURCE)
@@ -141,6 +154,30 @@ class DsqlSinkNetworkTypeBindTest {
     return new SinkRecord(
         "dsqlcdc.net.peers", 0, PEER_KEY, new Struct(PEER_KEY).put("ip", ip), PEER_ENVELOPE,
         envelope, offset);
+  }
+
+  /**
+   * A change (op {@code c}, or {@code u} with a before-image) of net.leases row {@code id},
+   * keyed on its source key {id}. An update that changes {@code gw} is a move: the delete of
+   * the old composite key (gw, id), then the insert of the new one, in one transaction.
+   */
+  private static SinkRecord lease(long offset, Struct before, Struct after) {
+    Struct envelope =
+        new Struct(LEASE_ENVELOPE)
+            .put("op", before == null ? "c" : "u")
+            .put("after", after)
+            .put("source", postgres("leases"));
+    if (before != null) {
+      envelope.put("before", before);
+    }
+    long id = after.getInt64("id");
+    return new SinkRecord(
+        "dsqlcdc.net.leases", 0, LEASE_KEY, new Struct(LEASE_KEY).put("id", id), LEASE_ENVELOPE,
+        envelope, offset);
+  }
+
+  private static Struct leaseRow(String gw, long id, String note) {
+    return new Struct(LEASE_ROW).put("gw", gw).put("id", id).put("note", note);
   }
 
   // --- The JDBC double --------------------------------------------------------------------------
@@ -177,6 +214,9 @@ class DsqlSinkNetworkTypeBindTest {
     private final List<Executed> pending = new ArrayList<>();
     SQLException catalogFailure;
     Function<Executed, SQLException> reject = e -> null;
+    // Runs right after a catalog read has answered: an ALTER that commits after the sink read
+    // the table's column types and before it writes.
+    Runnable afterCatalogRead = () -> {};
 
     @SuppressWarnings("unchecked")
     private static <T> T proxy(Class<T> type, InvocationHandler handler) {
@@ -279,6 +319,7 @@ class DsqlSinkNetworkTypeBindTest {
                   columns
                       .getOrDefault(params.get(1) + "." + params.get(2), Map.of())
                       .forEach((c, type) -> rows.add(new Object[] {c, type, null, null}));
+                  afterCatalogRead.run();
                   yield catalogRows(rows);
                 }
                 case "close" -> null;
@@ -361,9 +402,18 @@ class DsqlSinkNetworkTypeBindTest {
     }
   }
 
-  /** The real catalog read (loadTargetTypes) over the double; CloudWatch stubbed. */
+  /**
+   * The real catalog read (loadTargetTypes) over the double; a re-keyed table's unique index on
+   * its source key not valid yet (so a delete keeps the exact composite key); CloudWatch
+   * stubbed.
+   */
   private static final class Task extends DsqlSinkTask {
     final RecordingSinkTaskContext ctx = new RecordingSinkTaskContext();
+
+    @Override
+    boolean loadSourceKeyIndex(String schema, String table, List<String> columns) {
+      return false;
+    }
 
     @Override
     void emitMetrics() {
@@ -375,12 +425,17 @@ class DsqlSinkNetworkTypeBindTest {
   private final RecordingReporter dlq = new RecordingReporter();
 
   private Task task() throws Exception {
+    return task(Map.of());
+  }
+
+  private Task task(Map<String, String> extraProps) throws Exception {
     Task task = new Task();
     task.initialize(task.ctx);
     Map<String, String> props = new HashMap<>();
     props.put(DsqlSinkConnectorConfig.CLUSTER_ENDPOINT, "example.dsql.us-east-1.on.aws");
     props.put(DsqlSinkConnectorConfig.REGION, "us-east-1");
     props.put(DsqlSinkConnectorConfig.RETRY_BACKOFF_MS, "0");
+    props.putAll(extraProps);
     task.startMetrics(props);
     setField(task, "connection", dsql.connection());
     setField(task, "dlqReporter", dlq);
@@ -402,10 +457,35 @@ class DsqlSinkNetworkTypeBindTest {
   }
 
   private void peers() {
+    peers("inet");
+  }
+
+  private void peers(String ipType) {
     Map<String, String> cols = new java.util.LinkedHashMap<>();
-    cols.put("ip", "inet");
+    cols.put("ip", ipType);
     cols.put("note", "text");
     dsql.columns.put("net.peers", cols);
+  }
+
+  private void leases() {
+    Map<String, String> cols = new java.util.LinkedHashMap<>();
+    cols.put("gw", "inet");
+    cols.put("id", "bigint");
+    cols.put("note", "text");
+    dsql.columns.put("net.leases", cols);
+  }
+
+  /** The table's column {@code column} becomes {@code type} once the next catalog read is in. */
+  private void retypeAfterTheNextCatalogRead(String table, String column, String type) {
+    dsql.afterCatalogRead =
+        () -> {
+          dsql.columns.get(table).put(column, type);
+          dsql.afterCatalogRead = () -> {};
+        };
+  }
+
+  private long catalogReads() {
+    return dsql.calls.stream().filter("catalog"::equals).count();
   }
 
   private static final String HOST_UPSERT =
@@ -413,6 +493,11 @@ class DsqlSinkNetworkTypeBindTest {
           + "ON CONFLICT (\"id\") DO UPDATE SET \"addr\" = EXCLUDED.\"addr\", "
           + "\"note\" = EXCLUDED.\"note\"";
   private static final String PEER_DELETE = "DELETE FROM \"net\".\"peers\" WHERE \"ip\" = ?";
+  private static final String LEASE_DELETE =
+      "DELETE FROM \"net\".\"leases\" WHERE \"gw\" = ? AND \"id\" = ?";
+  private static final String LEASE_UPSERT =
+      "INSERT INTO \"net\".\"leases\" (\"gw\", \"id\", \"note\") VALUES (?, ?, ?) "
+          + "ON CONFLICT (\"gw\", \"id\") DO UPDATE SET \"note\" = EXCLUDED.\"note\"";
 
   // --- Through put() ----------------------------------------------------------------------------
 
@@ -573,6 +658,96 @@ class DsqlSinkNetworkTypeBindTest {
     int firstWrite = dsql.calls.indexOf("write");
     assertEquals(-1, dsql.calls.subList(firstWrite, dsql.calls.size()).indexOf("catalog"),
         dsql.calls::toString);
+  }
+
+  @Test
+  void aMovesDeleteReplayedOneRowPerTransactionBindsItsNetworkKeyUntyped() throws Exception {
+    // A re-keyed table whose composite key holds an inet column: a move (an UPDATE of gw) is
+    // one record whose old composite key is deleted before the new row is inserted. Another
+    // row of the chunk fails (42703, which also drops the table's cached column types), so the
+    // chunk is replayed one row per transaction, where the move runs as one event: its delete
+    // must bind the old inet key untyped, with the set its put read before any write. FAILS
+    // if that delete binds without the set (the key as varchar: 42883, the move dead-lettered)
+    // or reads it anew (a catalog read inside the replay's write transaction).
+    leases();
+    dsql.reject =
+        row ->
+            row.sql().startsWith("INSERT") && Long.valueOf(8L).equals(row.binds().get(1).value())
+                ? new SQLException("column \"note\" does not exist", "42703")
+                : null;
+    Task task =
+        task(Map.of(DsqlSinkConnectorConfig.TARGET_KEY_COLUMNS, "net\\.leases:gw,id"));
+
+    task.put(
+        List.of(
+            lease(0, null, leaseRow("10.0.0.3", 8L, "c")),
+            lease(1, leaseRow("10.0.0.1", 7L, "a"), leaseRow("10.0.0.2", 7L, "b"))));
+
+    assertEquals(List.of(0L), dlq.offsets, () -> String.valueOf(dlq.causes));
+    assertEquals(
+        List.of(
+            new Executed(LEASE_DELETE, List.of(Bind.untyped("10.0.0.1"), Bind.plain(7L))),
+            new Executed(
+                LEASE_UPSERT,
+                List.of(Bind.untyped("10.0.0.2"), Bind.plain(7L), Bind.plain("b")))),
+        dsql.committed);
+    int firstWrite = dsql.calls.indexOf("write");
+    assertEquals(-1, dsql.calls.subList(firstWrite, dsql.calls.size()).indexOf("catalog"),
+        dsql.calls::toString);
+    assertEquals(1, catalogReads(), dsql.calls::toString);
+  }
+
+  @Test
+  void aColumnThatBecameInetAfterTheReadIsReadAgainOnTheNextPut() throws Exception {
+    // The column types were read while addr was still text, and the column became inet before
+    // the write (a Fix target schema ADD COLUMN that committed while a put was in flight, or a
+    // table recreated between two puts): that put binds addr as varchar and Aurora DSQL rejects
+    // it (42804). The rejection drops the table's cached types, so the next put reads them
+    // again and binds addr untyped. FAILS WITHOUT THE FIX: a 42804 kept the entry, so every
+    // later put bound addr as varchar and dead-lettered its row for up to 10 minutes.
+    hosts("text");
+    retypeAfterTheNextCatalogRead("net.hosts", "addr", "inet");
+    Task task = task();
+
+    task.put(List.of(host(0, 1L, "10.0.0.1")));
+    assertEquals(List.of(0L), dlq.offsets);
+    assertEquals("42804", ((SQLException) dlq.causes.get(0)).getSQLState());
+    assertEquals(1, catalogReads(), dsql.calls::toString);
+
+    int firstPutCalls = dsql.calls.size();
+    task.put(List.of(host(1, 2L, "10.0.0.2")));
+
+    assertEquals(List.of(0L), dlq.offsets, () -> String.valueOf(dlq.causes));
+    assertEquals(
+        List.of(
+            new Executed(
+                HOST_UPSERT, List.of(Bind.plain(2L), Bind.untyped("10.0.0.2"), Bind.plain("n")))),
+        dsql.committed);
+    List<String> secondPut = dsql.calls.subList(firstPutCalls, dsql.calls.size());
+    assertEquals(List.of("catalog", "commit", "write", "commit"), secondPut);
+  }
+
+  @Test
+  void aKeyThatBecameInetAfterTheReadIsReadAgainOnTheNextPut() throws Exception {
+    // The same for a delete's key compare: bound as varchar against an inet column, Aurora
+    // DSQL has no operator for it (42883). FAILS WITHOUT THE FIX: the next delete reused the
+    // stale entry, bound its key as varchar again, and was dead-lettered too.
+    peers("text");
+    retypeAfterTheNextCatalogRead("net.peers", "ip", "inet");
+    Task task = task();
+
+    task.put(List.of(peerDelete(0, "10.0.0.1")));
+    assertEquals(List.of(0L), dlq.offsets);
+    assertEquals("42883", ((SQLException) dlq.causes.get(0)).getSQLState());
+
+    int firstPutCalls = dsql.calls.size();
+    task.put(List.of(peerDelete(1, "10.0.0.2")));
+
+    assertEquals(List.of(0L), dlq.offsets, () -> String.valueOf(dlq.causes));
+    assertEquals(
+        List.of(new Executed(PEER_DELETE, List.of(Bind.untyped("10.0.0.2")))), dsql.committed);
+    List<String> secondPut = dsql.calls.subList(firstPutCalls, dsql.calls.size());
+    assertEquals(List.of("catalog", "commit", "write", "commit"), secondPut);
   }
 
   @Test

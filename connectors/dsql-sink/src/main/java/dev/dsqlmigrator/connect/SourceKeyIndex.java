@@ -34,8 +34,10 @@ import java.util.function.BiFunction;
  * <p>One catalog read per table, cached: {@link #VALID_TTL_NANOS} once valid,
  * {@link #NOT_VALID_TTL_NANOS} while not valid or unknown (so a finished build is picked up
  * within a minute), re-read when the requested columns differ, and dropped by
- * {@link #invalidate} when Aurora DSQL reports the table or a column missing. Bounded by the
- * captured tables. Not thread-safe: {@code put()} is single-threaded per task.
+ * {@link #invalidate} when Aurora DSQL reports the table or a column missing, or a type
+ * mismatch ({@link ValueFit#invalidatesTargetTypes}: the table may have been recreated, and
+ * its unique index with it). Bounded by the captured tables. Not thread-safe: {@code put()} is
+ * single-threaded per task.
  */
 final class SourceKeyIndex {
 
@@ -95,7 +97,10 @@ final class SourceKeyIndex {
     return valid;
   }
 
-  /** Forget {@code table}'s state (Aurora DSQL reported it, or a column of it, missing). */
+  /**
+   * Forget {@code table}'s state (Aurora DSQL reported it or a column of it missing, or a type
+   * mismatch: {@link ValueFit#invalidatesTargetTypes}).
+   */
   void invalidate(String table) {
     entries.remove(table);
   }

@@ -2940,6 +2940,12 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
         "network-address string bound untyped": (
             "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"bindColumn"
         ),
+        # ...and a type mismatch (42804 / 42883) drops the table's cached column types
+        # (ValueFit.invalidatesTargetTypes), so a column that became inet after the read is read
+        # again on the next put instead of binding as varchar until the 10-minute expiry.
+        "type mismatch re-reads the column types": (
+            "dev/dsqlmigrator/connect/ValueFit.class", b"42883"
+        ),
         # v57: a table name may hold a '.' (the sink reads a qualified name at its FIRST '.', so
         # `shop`.`orders.v2` is "shop"."orders.v2"), and a change whose database or schema name
         # holds one (Evaluation: DOTTED_SCHEMA_NAME) is dead-lettered instead of being written

@@ -203,9 +203,10 @@ public class DsqlSinkTask extends SinkTask {
 
   // The target column types the value-fit guard checks against, and the network-address
   // columns bind() sends untyped (see ValueFit): one catalog read per newly seen table, then at
-  // most one per ValueFit.TTL_NANOS per table, dropped on 42703/42P01/3F000. Read only in a
-  // put's pre-write pass, never inside a write transaction. In memory, per task: Stop CDC
-  // deletes the connector, so every Start begins cold.
+  // most one per ValueFit.TTL_NANOS per table, dropped on 42703/42P01/3F000 and on a type
+  // mismatch, 42804/42883 (ValueFit.invalidatesTargetTypes). Read only in a put's pre-write
+  // pass, never inside a write transaction. In memory, per task: Stop CDC deletes the
+  // connector, so every Start begins cold.
   private final ValueFit.TargetTypeCache targetTypes =
       new ValueFit.TargetTypeCache(this::readTargetTypes);
   // Tables whose unreadable column types were already WARNed about on this task (once each).
@@ -217,7 +218,7 @@ public class DsqlSinkTask extends SinkTask {
   private Map<String, List<String>> targetKeys = Map.of();
   // Whether a source-keyed table's unique index on its source key is valid, so a delete (or a
   // move's delete) can be keyed on it: one catalog read per table, cached (SourceKeyIndex),
-  // dropped on 42703/42P01/3F000 like targetTypes. In memory, per task.
+  // dropped with targetTypes (ValueFit.invalidatesTargetTypes). In memory, per task.
   private final SourceKeyIndex sourceKeyIndex = new SourceKeyIndex(this::readSourceKeyIndex);
   // Tables whose unreadable unique indexes were already WARNed about on this task (once each).
   private final Set<String> sourceKeyWarned = new HashSet<>();
@@ -2361,9 +2362,12 @@ public class DsqlSinkTask extends SinkTask {
    * structural one ({@link #isStructuralDrift}) puts the table on the drift cool-down.
    */
   private void reportOrThrow(SinkRecord record, ChangeEvent event, SQLException cause) {
-    // A missing column / table / schema means the table's cached column types -- and its
-    // source-key index state -- may be stale (the target was recreated or altered): read them
-    // again on the next put().
+    // A missing column / table / schema, or a type mismatch (42804 / 42883), means the table's
+    // cached column types -- and its source-key index state -- may be stale (the target was
+    // recreated or altered): read them again on the next put(). The cached types decide how a
+    // network-address string binds (plugin v58), so a stale entry would otherwise keep binding
+    // a column that became inet as varchar, dead-lettering its rows until the TTL expiry. This
+    // put's events keep the set they were read with: no catalog read inside a write.
     if (ValueFit.invalidatesTargetTypes(cause.getSQLState())) {
       targetTypes.invalidate(event.table());
       sourceKeyIndex.invalidate(event.table());

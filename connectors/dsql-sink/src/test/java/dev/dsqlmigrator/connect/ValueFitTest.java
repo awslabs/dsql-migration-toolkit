@@ -258,7 +258,11 @@ class ValueFitTest {
     assertTrue(ValueFit.invalidatesTargetTypes("42703"));
     assertTrue(ValueFit.invalidatesTargetTypes("42P01"));
     assertTrue(ValueFit.invalidatesTargetTypes("3F000"));
-    for (String other : new String[] {"42804", "23505", "22003", null}) {
+    // A type mismatch too (plugin v58): the cached types decide how a network-address string
+    // binds, so a column that became inet after the read must not keep binding as varchar.
+    assertTrue(ValueFit.invalidatesTargetTypes("42804"));
+    assertTrue(ValueFit.invalidatesTargetTypes("42883"));
+    for (String other : new String[] {"23505", "22003", "23502", "42P10", "428C9", null}) {
       assertFalse(ValueFit.invalidatesTargetTypes(other), String.valueOf(other));
     }
   }

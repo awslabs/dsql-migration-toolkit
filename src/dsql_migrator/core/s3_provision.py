@@ -986,7 +986,13 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #     MySQL table, and a table whose column types cannot be read bind exactly as before (the
 #     last keeps Aurora DSQL's 42804 dead letter naming the column). A table seen only through
 #     deletes now costs the same bounded information_schema read per table per 10 minutes as
-#     any other. A NULL, and an array of these types (jsonb on the target), are unchanged.
+#     any other. A type mismatch (42804 / 42883) now drops the table's cached types, as a
+#     missing column, table or schema (42703 / 42P01 / 3F000) already did: the cached types
+#     decide the bind, so a column that became inet after a read (a Fix target schema ADD
+#     COLUMN applied while a put was in flight, or a table recreated between two puts) is read
+#     again on the next put instead of binding as varchar, and dead-lettering its rows, until
+#     the 10-minute expiry. A NULL, and an array of these types (jsonb on the target), are
+#     unchanged.
 #   No config key, template property or Start CDC change; the worker configuration, connector
 #   properties, Debezium ZIPs, seeder Lambda and the sink's version() string are unchanged (the
 #   bump renames only the CustomPlugins and the worker configurations). Bumped because the ZIP
