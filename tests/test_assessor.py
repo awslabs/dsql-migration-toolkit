@@ -150,22 +150,61 @@ def test_advisory_only_table_is_auto_but_mixed_table_stays_manual() -> None:
     assert mixed_item.effort is not None
 
 
-def test_trigger_unsupported_rule_classifies_trigger_unsupported() -> None:
+def test_a_mysql_trigger_is_review_needed_and_rewritten_in_plpgsql() -> None:
+    """Aurora DSQL supports triggers (with a PL/pgSQL trigger function), so a MySQL trigger
+    is no longer UNSUPPORTED / SIGNIFICANT: the tool still does not migrate it, so it is
+    MANUAL (a LOSS until re-created), MEDIUM, and the advice is to rewrite its body and
+    create it only after the load. The rule id stays, because the docs and saved sessions
+    name it."""
+    from dsql_migrator.core.assessor import TRIGGER_TIMING
+
     inventory = SourceInventory(
         triggers=[ObjectRef(name="trg_audit", object_type=ObjectType.TRIGGER)]
     )
     item = _item_for(_assess(inventory), "trg_audit")
     assert item.rule_id == "TRIGGER_UNSUPPORTED"
-    assert item.classification is Classification.UNSUPPORTED
+    assert item.classification is Classification.MANUAL
+    assert item.effort is EffortLevel.MEDIUM
+    (concern,) = item.concerns
+    assert concern.note_kind is ConversionNoteKind.LOSS
+    assert item.risk.startswith("This tool does not migrate triggers.")
+    assert "PL/pgSQL trigger function" in item.risk and "MySQL trigger" in item.risk
+    assert "RETURNS trigger" in item.recommendation
+    assert "NEW.col := ... followed by RETURN NEW" in item.recommendation
+    assert "SIGNAL becomes RAISE EXCEPTION" in item.recommendation
+    # The PL/pgSQL gaps -- and a query loop is NOT one of them.
+    assert "no EXCEPTION blocks" in item.recommendation
+    assert "(a FOR ... IN query loop works)" in item.recommendation
+    # When to create it: after the load, at cut over for CDC, because the copied rows
+    # already hold what the source trigger did.
+    assert item.recommendation.endswith(TRIGGER_TIMING)
+    assert "only after the data load" in TRIGGER_TIMING
+    assert "at cut over, after the final drain" in TRIGGER_TIMING
+    assert "applies it again" in TRIGGER_TIMING
+    assert "Drop & reload" in TRIGGER_TIMING
+    assert "no trigger object" not in item.risk
+    assert "application" not in item.recommendation  # a MySQL trigger body has a DSQL form
 
 
-def test_proc_plpgsql_rule_classifies_routine_unsupported() -> None:
+def test_a_mysql_routine_is_review_needed_and_rewritten_in_plpgsql() -> None:
     inventory = SourceInventory(
         routines=[ObjectRef(name="sp_recalc", object_type=ObjectType.ROUTINE)]
     )
     item = _item_for(_assess(inventory), "sp_recalc")
     assert item.rule_id == "PROC_PLPGSQL"
-    assert item.classification is Classification.UNSUPPORTED
+    assert item.classification is Classification.MANUAL
+    assert item.effort is EffortLevel.SIGNIFICANT
+    assert item.risk == (
+        "This tool does not migrate routines. Aurora DSQL runs SQL and PL/pgSQL functions "
+        "and procedures (with CALL and DO), but this routine is written in MySQL's "
+        "procedural SQL, so it has to be rewritten."
+    )
+    assert item.recommendation.startswith("Rewrite it in PL/pgSQL")
+    # A cursor loop has a PL/pgSQL form; only a HANDLER (no EXCEPTION blocks) does not.
+    assert "A cursor loop becomes a FOR ... IN query loop." in item.recommendation
+    assert "DECLARE ... HANDLER has no Aurora DSQL form" in item.recommendation
+    assert "3,000 rows" in item.recommendation
+    assert "LANGUAGE SQL function" not in item.recommendation
 
 
 def test_procedures_and_functions_are_categorized_separately() -> None:
@@ -178,10 +217,43 @@ def test_procedures_and_functions_are_categorized_separately() -> None:
     report = _assess(inventory)
     proc = _item_for(report, "sp_recalc")
     func = _item_for(report, "fn_total")
-    assert proc.kind == "PROCEDURE" and proc.classification is Classification.UNSUPPORTED
-    assert func.kind == "FUNCTION" and func.classification is Classification.UNSUPPORTED
-    assert "stored procedure" in proc.risk.lower()
-    assert "function" in func.risk.lower()
+    assert proc.kind == "PROCEDURE" and proc.classification is Classification.MANUAL
+    assert func.kind == "FUNCTION" and func.classification is Classification.MANUAL
+    assert "does not migrate stored procedures" in proc.risk
+    assert "this stored procedure is written" in proc.risk
+    assert "does not migrate functions" in func.risk
+    assert "this function is written" in func.risk
+
+
+def test_trigger_and_routine_findings_match_the_shared_texts() -> None:
+    """Evaluation and Schema Conversion say the same thing about one trigger or routine:
+    both read these helpers, per engine."""
+    from dsql_migrator.core.assessor import (
+        ProcedureRule,
+        TriggerRule,
+        routine_finding_texts,
+        trigger_finding_texts,
+    )
+
+    inventory = SourceInventory(
+        triggers=[ObjectRef(name="t", object_type=ObjectType.TRIGGER)],
+        routines=[ObjectRef(name="f", object_type=ObjectType.FUNCTION)],
+    )
+    for is_postgres in (False, True):
+        (trigger,) = TriggerRule(is_postgres=is_postgres).evaluate(inventory)
+        (routine,) = ProcedureRule(is_postgres=is_postgres).evaluate(inventory)
+        assert (trigger.risk, trigger.recommendation) == trigger_finding_texts(
+            is_postgres=is_postgres
+        )
+        assert (routine.risk, routine.recommendation) == routine_finding_texts(
+            "function", is_postgres=is_postgres
+        )
+    assert trigger_finding_texts(is_postgres=True) != trigger_finding_texts(
+        is_postgres=False
+    )
+    assert routine_finding_texts("function", is_postgres=True) != routine_finding_texts(
+        "function", is_postgres=False
+    )
 
 
 def test_auto_increment_rule_reads_as_throughput_advice_not_a_failure() -> None:
@@ -704,6 +776,15 @@ def test_on_update_timestamp_rule_classifies_table_manual() -> None:
     item = _item_for(_assess(SourceInventory(tables=[table])), "orders")
     assert item.rule_id == "ON_UPDATE_TIMESTAMP"
     assert item.classification is Classification.MANUAL
+    assert item.effort is EffortLevel.SIMPLE
+    # Aurora DSQL has triggers now: a BEFORE UPDATE one reproduces the clause, created
+    # after the load so it does not re-stamp the rows CDC copies.
+    assert "no ON UPDATE clause" in item.recommendation
+    assert "or triggers" not in item.recommendation
+    assert "BEFORE UPDATE trigger" in item.recommendation
+    assert "NEW.col := CURRENT_TIMESTAMP" in item.recommendation
+    assert "only after the data load (at cut over for a CDC migration)" in item.recommendation
+    assert "re-stamps the copied value" in item.recommendation
 
 
 def test_unsupported_index_type_rule_flags_fulltext_spatial() -> None:
@@ -727,8 +808,12 @@ def test_event_unsupported_rule_classifies_event_unsupported() -> None:
     )
     item = _item_for(_assess(inventory), "evt_nightly")
     assert item.rule_id == "EVENT_UNSUPPORTED"
+    # Unchanged by Aurora DSQL's trigger and PL/pgSQL support: it has no scheduler.
     assert item.classification is Classification.UNSUPPORTED
+    assert item.effort is EffortLevel.SIGNIFICANT
     assert item.kind == "EVENT"
+    assert "EventBridge Scheduler" in item.recommendation
+    assert "CALLs a PL/pgSQL procedure" in item.recommendation
 
 
 def test_too_many_columns_rule_classifies_table_unsupported() -> None:

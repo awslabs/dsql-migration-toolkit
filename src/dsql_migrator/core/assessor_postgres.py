@@ -42,8 +42,9 @@ reads a MySQL TYPE STRING or a structural field:
 
 The DSQL-unsupported PostgreSQL TYPE rule IS included (``UnsupportedPostgresTypeRule``,
 below) so Evaluation flags an unsupported column type the same as Schema Conversion does.
-GIN/GiST/BRIN index-method notes and stored trigger/function/event flagging (which depends
-on PostgreSQL-catalog enrichment) are still later refinements.
+GIN/GiST/BRIN index-method notes are still a later refinement. Triggers and routines read
+by the PostgreSQL catalog enrichment are flagged by the shared rules with their PostgreSQL
+wording and grades (``TriggerRule(is_postgres=True)``, ``ProcedureRule(is_postgres=True)``).
 """
 
 from __future__ import annotations
@@ -1062,9 +1063,9 @@ def _row_security_finding(
 
     UNSUPPORTED because Aurora DSQL has no row-level security at all (its ALTER TABLE has no
     ENABLE ROW LEVEL SECURITY, and pg_policy / pg_policies are not part of it), so the
-    access rule has no target and has to be redesigned in the application -- the same
-    grade a trigger gets, and for the same reason. The table's DATA still migrates, which is
-    why the finding sits on the table's own item rather than replacing it.
+    access rule has no target and has to be redesigned in the application. The table's DATA
+    still migrates, which is why the finding sits on the table's own item rather than
+    replacing it.
     """
     enabled = "Row-level security is enabled on this table" + (
         " and FORCED (it applies to the table's owner too)" if table.forced else ""
@@ -1667,8 +1668,9 @@ def default_rules() -> "list[Rule]":
         pg_period_foreign_key_rule(),
         # ... and PostgreSQL 18 NOT NULL ... NOT VALID columns, created nullable (G167).
         pg_not_null_not_valid_rule(),
-        TriggerRule(),
-        ProcedureRule(),
+        # PG wording and grades: a trigger or routine can usually be re-created as is.
+        TriggerRule(is_postgres=True),
+        ProcedureRule(is_postgres=True),
         EventRule(),
         NoPrimaryKeyRule(is_postgres=True),
         ByteaKeyRule(is_postgres=True),

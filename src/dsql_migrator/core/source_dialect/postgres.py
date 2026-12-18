@@ -991,15 +991,15 @@ def _pg_collect_triggers(connection: object, nsp: str) -> list:
     """Read user trigger names for the schema (mirrors MySQL ``collect_triggers`` shape).
 
     Excludes internal triggers (``tgisinternal``, e.g. FK-enforcement triggers) and
-    returns bare ``ObjectRef``s of type TRIGGER; the caller qualifies the names. Aurora
-    DSQL has no trigger object, so TriggerRule flags each UNSUPPORTED.
+    returns bare ``ObjectRef``s of type TRIGGER; the caller qualifies the names. The tool
+    does not migrate triggers, so TriggerRule flags each MANUAL, to re-create by hand.
 
     ``tgisinternal`` alone is NOT enough: it marks only SYSTEM-generated constraint
     triggers, so a trigger an extension creates in its install script has
     ``tgisinternal = false`` and was reported as the user's. Filtered via its TABLE, since
     the trigger itself carries no extension-membership row -- see
     :func:`_not_extension_owned`. A trigger an extension puts on a USER table is still
-    reported, which is right: that one really does have no DSQL target.
+    reported, which is right: the tool does not create it on the target either.
 
     The name carries its TABLE for exactly the reason the routine collector carries identity
     arguments: a PostgreSQL trigger name is unique only per table (``pg_trigger`` is keyed on
@@ -1028,7 +1028,7 @@ def _pg_collect_routines(connection: object, nsp: str) -> list:
 
     ``prokind`` distinguishes a procedure ('p') from a function ('f'); an aggregate ('a')
     or window ('w') routine is reported as a FUNCTION (DSQL supports none of them). Bare
-    ObjectRefs; the caller qualifies. ProcedureRule flags each UNSUPPORTED.
+    ObjectRefs; the caller qualifies. ProcedureRule flags each MANUAL, to re-create by hand.
 
     EXTENSION-owned routines are excluded (see :func:`_not_extension_owned`). Without that
     filter a single ``CREATE EXTENSION pgcrypto`` -- which defaults to ``public``, a schema
@@ -1605,7 +1605,8 @@ class PostgresSourceDialect(SourceDialect):
 
         # (4) Stored triggers + routines (functions/procedures) for the schema, returned as
         # the ObjectRef shape the MySQL path uses so TriggerRule/ProcedureRule flag them
-        # (DSQL has neither). Events stay empty -- PostgreSQL has no scheduled events.
+        # (the tool migrates neither). Events stay empty -- PostgreSQL has no scheduled
+        # events.
         triggers = _pg_collect_triggers(connection, enrich_db)
         routines = _pg_collect_routines(connection, enrich_db)
         return (triggers, routines, [])

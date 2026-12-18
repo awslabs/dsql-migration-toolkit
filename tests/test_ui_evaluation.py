@@ -644,6 +644,62 @@ def test_compute_migration_score_mixed_lands_in_a_middle_band() -> None:
     assert score.manual == 1
 
 
+def test_mysql_triggers_no_longer_force_the_unsupported_objects_band() -> None:
+    """Aurora DSQL supports triggers, so a MySQL trigger is Review needed at MEDIUM (3
+    points), not UNSUPPORTED at SIGNIFICANT (7). 50 clean tables plus 5 triggers scored 91
+    and read "Unsupported objects"; they now score 96 and read "Ready"."""
+    from dsql_migrator.core.assessor import CompatibilityAssessor
+    from dsql_migrator.core.models import ObjectRef, ObjectType
+    from dsql_migrator.ui.evaluation import compute_migration_score
+
+    inventory = SourceInventory(
+        tables=_clean_tables(50, schema="shop"),
+        triggers=[
+            ObjectRef(name=f"shop.trg{i}", object_type=ObjectType.TRIGGER) for i in range(5)
+        ],
+    )
+    score = compute_migration_score(CompatibilityAssessor().assess(inventory))
+    assert score is not None
+    assert (score.score, score.band, score.tone) == (96, "Ready", "success")
+    assert (score.auto, score.manual, score.unsupported) == (50, 5, 0)
+
+
+def test_a_postgres_trigger_and_its_function_cost_four_points_not_fourteen() -> None:
+    """A PostgreSQL trigger (SIMPLE, 1) and its trigger function (MEDIUM, 3) can usually be
+    re-created as they are; both were UNSUPPORTED / SIGNIFICANT (7 + 7)."""
+    from dsql_migrator.core.assessor import CompatibilityAssessor
+    from dsql_migrator.core.models import ObjectRef, ObjectType
+    from dsql_migrator.ui.evaluation import compute_migration_score
+
+    tables = [
+        TableDef(
+            name=f"app.t{i}",
+            columns=[ColumnDef(name="id", mysql_type="bigint")],
+            primary_key=["id"],
+        )
+        for i in range(10)
+    ]
+    inventory = SourceInventory(
+        tables=tables,
+        triggers=[ObjectRef(name="app.t0.audit", object_type=ObjectType.TRIGGER)],
+        routines=[ObjectRef(name="app.audit_fn()", object_type=ObjectType.FUNCTION)],
+    )
+    report = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(inventory)
+    efforts = {
+        item.object_name: (item.classification, item.effort)
+        for item in report.items
+        if item.classification is not Classification.AUTO
+    }
+    assert efforts == {
+        "app.t0.audit": (Classification.MANUAL, EffortLevel.SIMPLE),
+        "app.audit_fn()": (Classification.MANUAL, EffortLevel.MEDIUM),
+    }
+    score = compute_migration_score(report)
+    assert score is not None
+    # 4 points over a worst case of 12 * 7 = 84: 95, "Ready" (14 points read 83).
+    assert (score.score, score.band, score.unsupported) == (95, "Ready", 0)
+
+
 def _clean_tables(n: int, *, schema: str = "app") -> list:
     return [
         TableDef(

@@ -91,7 +91,9 @@ def _representative_html() -> str:
 def test_the_html_report_is_unchanged_byte_for_byte() -> None:
     """The stylesheet moved into REPORT_BASE_CSS, which the conversion report shares; the
     assessment's own HTML stays exactly what v0.1.590 wrote (the snapshot was taken from
-    it before the move)."""
+    it before the move). The one deliberate change since: v0.1.592 grades the fixture's
+    trigger and routine Review needed (MANUAL) with their new texts, which moves their rows
+    and the summary counts."""
     from tests.test_regression_corpus import _assert_matches_snapshot
 
     _assert_matches_snapshot("assessment_report.html", _representative_html())

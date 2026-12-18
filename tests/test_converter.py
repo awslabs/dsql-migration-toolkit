@@ -813,17 +813,56 @@ def test_table_without_primary_key_warns_unsupported() -> None:
 
 
 def test_triggers_and_routines_flagged_for_reimplementation() -> None:
+    """Aurora DSQL supports triggers and PL/pgSQL, so the conversion's note on a trigger or
+    routine is MANUAL -- re-create it by hand -- worded as Evaluation's finding on it; an
+    event, which has no scheduler to go to, stays UNSUPPORTED."""
+    from dsql_migrator.core.assessor import (
+        TRIGGER_TIMING,
+        routine_finding_texts,
+        trigger_finding_texts,
+    )
+
     inventory = SourceInventory(
         triggers=[ObjectRef(name="trg_audit", object_type=ObjectType.TRIGGER)],
         routines=[ObjectRef(name="sp_calc", object_type=ObjectType.ROUTINE)],
+        events=[ObjectRef(name="ev_purge", object_type=ObjectType.EVENT)],
     )
     result = SchemaConverter().convert(inventory)
     flagged = {w.object_name: w for w in result.warnings}
-    assert flagged["trg_audit"].classification is Classification.UNSUPPORTED
-    assert "trigger" in flagged["trg_audit"].message.lower()
-    assert flagged["sp_calc"].classification is Classification.UNSUPPORTED
+    trigger, routine = flagged["trg_audit"], flagged["sp_calc"]
+    assert trigger.classification is Classification.MANUAL
+    assert trigger.kind is ConversionNoteKind.LOSS
+    assert trigger.message == " ".join(trigger_finding_texts(is_postgres=False))
+    assert "rewritten" in trigger.message and TRIGGER_TIMING in trigger.message
+    assert "Triggers are not supported" not in trigger.message
+    assert routine.classification is Classification.MANUAL
+    assert routine.message == " ".join(routine_finding_texts("routine", is_postgres=False))
+    assert "LANGUAGE SQL functions" not in routine.message
+    assert flagged["ev_purge"].classification is Classification.UNSUPPORTED
+    assert "EventBridge Scheduler" in flagged["ev_purge"].message
     # Triggers/routines are never auto-converted into target DDL objects.
     assert result.tables == []
+
+
+def test_postgres_triggers_and_routines_get_the_postgres_wording() -> None:
+    """A PostgreSQL trigger or function can usually be re-created as it is, so its note
+    says that -- not the MySQL "rewrite it in PL/pgSQL" advice."""
+    from dsql_migrator.core.assessor import routine_finding_texts, trigger_finding_texts
+
+    inventory = SourceInventory(
+        triggers=[ObjectRef(name="app.t.audit", object_type=ObjectType.TRIGGER)],
+        routines=[ObjectRef(name="app.audit_fn()", object_type=ObjectType.FUNCTION)],
+    )
+    result = SchemaConverter(source_type=SourceType.POSTGRES).convert(inventory)
+    flagged = {w.object_name: w for w in result.warnings}
+    assert flagged["app.t.audit"].message == " ".join(trigger_finding_texts(is_postgres=True))
+    assert flagged["app.audit_fn()"].message == " ".join(
+        routine_finding_texts("function", is_postgres=True)
+    )
+    assert "pg_get_triggerdef()" in flagged["app.t.audit"].message
+    for warning in flagged.values():
+        assert warning.classification is Classification.MANUAL
+        assert "MySQL" not in warning.message
 
 
 def test_convert_applies_pk_strategy_across_inventory() -> None:
@@ -2340,7 +2379,7 @@ def test_on_update_is_never_emitted_into_the_target_ddl() -> None:
     (so it never arrives here), and this strips it anyway for any inventory that still
     carries the reflected form. Nothing is lost: the ON UPDATE fact rides on
     ``auto_update_timestamp`` and the assessor already reports it MANUAL, since DSQL has
-    neither an ON UPDATE clause nor triggers.
+    no ON UPDATE clause (a BEFORE UPDATE trigger created after the load can stand in).
     """
     ddl = _convert_table(
         _single_column_table(
@@ -3147,7 +3186,14 @@ def test_generated_and_on_update_notes_name_the_drift_risk() -> None:
     assert "ORDINARY columns" in generated
     assert "drift" in generated
     on_update = next(m for m in messages if "ON UPDATE CURRENT_TIMESTAMP" in m)
-    assert "no triggers" in on_update
+    # Aurora DSQL has triggers now: a BEFORE UPDATE one stands in for the clause, created
+    # after the load -- the same advice Evaluation gives.
+    from dsql_migrator.core.assessor import ON_UPDATE_TRIGGER_ADVICE
+
+    assert "no triggers" not in on_update
+    assert "no ON UPDATE clause" in on_update
+    assert "BEFORE UPDATE trigger" in on_update and ON_UPDATE_TRIGGER_ADVICE in on_update
+    assert "at cut over for a CDC migration" in on_update
     assert "stale" in on_update
 
 

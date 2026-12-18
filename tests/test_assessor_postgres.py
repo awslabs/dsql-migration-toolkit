@@ -244,9 +244,16 @@ def test_multi_schema_pg_source_is_not_flagged_as_multiple_databases() -> None:
 
 def test_pg_evaluation_flags_collected_triggers_and_routines() -> None:
     # Fix #2: once enrich populates inventory.triggers/routines for a PG source, the PG
-    # rule set (which wires TriggerRule/ProcedureRule) must flag them UNSUPPORTED -- they
-    # were always empty before, so these rules never fired for PostgreSQL.
-    from dsql_migrator.core.models import Classification, ObjectRef, ObjectType
+    # rule set (which wires TriggerRule/ProcedureRule) must flag them -- they were always
+    # empty before, so these rules never fired for PostgreSQL. Aurora DSQL supports
+    # triggers and PL/pgSQL now, so each is MANUAL (the tool still does not migrate it).
+    from dsql_migrator.core.assessor import TRIGGER_TIMING
+    from dsql_migrator.core.models import (
+        Classification,
+        EffortLevel,
+        ObjectRef,
+        ObjectType,
+    )
 
     inventory = SourceInventory(
         tables=[
@@ -260,11 +267,32 @@ def test_pg_evaluation_flags_collected_triggers_and_routines() -> None:
     )
     report = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(inventory)
     by_name = {item.object_name: item for item in report.items}
-    assert by_name["shop.audit_ins"].rule_id == "TRIGGER_UNSUPPORTED"
-    assert by_name["shop.audit_ins"].classification is Classification.UNSUPPORTED
-    assert by_name["shop.calc_total"].rule_id == "PROC_PLPGSQL"
-    assert by_name["shop.calc_total"].classification is Classification.UNSUPPORTED
-    assert by_name["shop.do_thing"].classification is Classification.UNSUPPORTED
+    trigger = by_name["shop.audit_ins"]
+    assert trigger.rule_id == "TRIGGER_UNSUPPORTED"
+    assert trigger.classification is Classification.MANUAL
+    # Its trigger function is graded on its own, so the trigger itself is SIMPLE.
+    assert trigger.effort is EffortLevel.SIMPLE
+    assert "can usually be re-created as it is" in trigger.risk
+    assert "INSTEAD OF" in trigger.risk and "transition tables" in trigger.risk
+    assert "pg_get_triggerdef()" in trigger.recommendation
+    assert TRIGGER_TIMING in trigger.recommendation
+    assert "A TRUNCATE trigger" in trigger.recommendation
+    assert "MySQL" not in trigger.risk + trigger.recommendation
+    assert "SIGNAL" not in trigger.recommendation
+    function = by_name["shop.calc_total"]
+    assert function.rule_id == "PROC_PLPGSQL"
+    assert function.classification is Classification.MANUAL
+    assert function.effort is EffortLevel.MEDIUM
+    assert "does not migrate functions" in function.risk
+    assert "a function written in either can usually be re-created" in function.risk
+    assert "pg_get_functiondef()" in function.recommendation
+    assert "(a FOR ... IN query loop works)" in function.recommendation
+    assert "another language" in function.recommendation
+    assert "MySQL" not in function.risk + function.recommendation
+    procedure = by_name["shop.do_thing"]
+    assert procedure.classification is Classification.MANUAL
+    assert procedure.effort is EffortLevel.MEDIUM
+    assert "does not migrate stored procedures" in procedure.risk
 
 
 def test_pg_evaluation_flags_materialized_views_and_foreign_tables() -> None:

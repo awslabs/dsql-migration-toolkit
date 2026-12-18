@@ -765,8 +765,38 @@ def test_triggers_routines_and_events_cover_the_whole_source() -> None:
         ("ROUTINE", "shop.sp", "CONVERSION"),
         ("EVENT", "shop.ev", "CONVERSION"),
     ]
-    assert all("Aurora DSQL" in i["reason"] or "Reimplement" in i["reason"]
-               for i in report["not_migrated"])
+    # Why, and what to do, in columns of their own: the "What to do" column was empty.
+    from dsql_migrator.core.assessor import routine_finding_texts, trigger_finding_texts
+
+    trigger, routine, event = report["not_migrated"]
+    assert (trigger["reason"], trigger["action"]) == trigger_finding_texts(is_postgres=False)
+    assert (routine["reason"], routine["action"]) == routine_finding_texts(
+        "routine", is_postgres=False
+    )
+    assert event["reason"] == (
+        "Scheduled events are not supported by Aurora DSQL (no event scheduler)."
+    )
+    assert "EventBridge Scheduler" in event["action"]
+    # The HTML report shows the action too.
+    html = _html(_inputs(inventory, MYSQL, scope=[]))
+    assert "Rewrite its body as a PL/pgSQL function that RETURNS trigger" in html
+
+
+def test_postgres_triggers_and_routines_are_worded_for_postgres() -> None:
+    from dsql_migrator.core.assessor import routine_finding_texts, trigger_finding_texts
+
+    inventory = SourceInventory(
+        tables=[TableDef(name="app.t", columns=[_pk()], primary_key=["id"])],
+        triggers=[ObjectRef(name="app.t.audit", object_type=ObjectType.TRIGGER)],
+        routines=[ObjectRef(name="app.audit_fn()", object_type=ObjectType.FUNCTION)],
+    )
+    report = _json(_inputs(inventory, POSTGRES, scope=[]))
+    by_name = {i["name"]: i for i in report["not_migrated"]}
+    trigger, function = by_name["app.t.audit"], by_name["app.audit_fn()"]
+    assert (trigger["reason"], trigger["action"]) == trigger_finding_texts(is_postgres=True)
+    assert (function["reason"], function["action"]) == routine_finding_texts(
+        "function", is_postgres=True
+    )
 
 
 # ---------------------------------------------------------------------------------------

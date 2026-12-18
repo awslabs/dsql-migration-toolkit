@@ -39,7 +39,7 @@ from dsql_migrator.core.assessor import (
 from dsql_migrator.core.converter import (
     SchemaConversionResult,
     TableConversion,
-    _object_reimplementation_warnings,
+    _object_reimplementation_notes,
     is_name_collision_placeholder,
 )
 from dsql_migrator.core.models import SourceInventory, SourceType
@@ -206,20 +206,22 @@ def _not_migrated(
     """The objects the tool does not create, over the WHOLE source (as the screen's banner).
 
     Triggers, routines and events are the conversion's own list (the one ``convert()``
-    reports). For PostgreSQL, Evaluation's items for each extension, standalone sequence
-    and the database collation, and each row-level-security concern on a table, are read
-    from the assessment -- never ``inventory.extensions``, which the extension item already
-    stands for."""
+    reports), each with its why and its what to do in the engine's wording (a trigger or
+    routine is re-created by hand on Aurora DSQL). For PostgreSQL, Evaluation's items for
+    each extension, standalone sequence and the database collation, and each
+    row-level-security concern on a table, are read from the assessment -- never
+    ``inventory.extensions``, which the extension item already stands for."""
     kinds = (
         [cr.NotMigratedKind.TRIGGER] * len(inventory.triggers)
         + [cr.NotMigratedKind.ROUTINE] * len(inventory.routines)
         + [cr.NotMigratedKind.EVENT] * len(inventory.events)
     )
+    notes = _object_reimplementation_notes(inventory, is_postgres=is_postgres)
     records = [
         cr.NotMigratedRecord(
-            kind, note.object_name, cr.NotMigratedFrom.CONVERSION, reason=note.message
+            kind, name, cr.NotMigratedFrom.CONVERSION, reason=why, action=action
         )
-        for kind, note in zip(kinds, _object_reimplementation_warnings(inventory), strict=True)
+        for kind, (name, _classification, why, action) in zip(kinds, notes, strict=True)
     ]
     if not is_postgres or assessment is None:
         return records

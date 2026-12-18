@@ -876,7 +876,8 @@ def render_source_table_ddl(
     recommendation and ``ON_UPDATE_TIMESTAMP`` MANUAL rule) -- so an operator who came
     here to see the consequence of that finding could not locate it. Both need
     application changes: inserts must supply the key value, and ``updated_at`` must be
-    written explicitly since DSQL has neither an ON UPDATE clause nor triggers.
+    written explicitly (or by a BEFORE UPDATE trigger created after the load) since DSQL
+    has no ON UPDATE clause.
 
     NOTE: this renderer is DISPLAY-ONLY and deliberately separate from
     ``converter._build_source_ddl``, whose output is *parsed* to produce the target. The

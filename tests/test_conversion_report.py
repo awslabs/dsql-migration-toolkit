@@ -1024,8 +1024,8 @@ def _mysql_report(fmt: str) -> str:
         not_migrated=[
             cr.NotMigratedRecord(
                 cr.NotMigratedKind.TRIGGER, "shop.trg_orders", cr.NotMigratedFrom.CONVERSION,
-                reason="Aurora DSQL has no triggers.",
-                action="Reimplement it in the application.",
+                reason="This tool does not migrate triggers.",
+                action="Re-create it on Aurora DSQL after the data load.",
             ),
             cr.NotMigratedRecord(
                 cr.NotMigratedKind.EVENT, "shop.ev_purge", cr.NotMigratedFrom.CONVERSION,

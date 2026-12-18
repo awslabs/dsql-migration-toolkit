@@ -3974,7 +3974,8 @@ def test_source_ddl_shows_auto_increment_and_on_update() -> None:
     ON_UPDATE_TIMESTAMP MANUAL rule), but the reconstructed source DDL omitted both -- so
     the side-by-side claimed nothing was lost, and an operator following up on that finding
     could not locate the column. Each needs an application change: inserts must supply the
-    key, and updated_at must be written explicitly (DSQL has no ON UPDATE and no triggers).
+    key, and updated_at must be written explicitly (DSQL has no ON UPDATE clause; a BEFORE
+    UPDATE trigger created after the load can stand in).
     """
     from dsql_migrator.ui.schema_conversion import render_source_table_ddl
 

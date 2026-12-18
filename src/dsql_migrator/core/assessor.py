@@ -831,61 +831,169 @@ class CdcTopicNameRule(Rule):
         return cdc_topic_name_findings(table.name for table in inventory.tables)
 
 
+# What Aurora DSQL's PL/pgSQL cannot run, in the words the trigger and routine findings
+# (and Schema Conversion's notes on the same objects) share. A ``FOR ... IN query`` loop
+# IS supported -- only explicit cursors and cursor FOR loops are not -- so the advice
+# never sends a query loop to the application.
+_PLPGSQL_GAPS = (
+    "Aurora DSQL's PL/pgSQL has no EXCEPTION blocks, no explicit cursors (CURSOR, "
+    "REFCURSOR, OPEN/FETCH) or cursor FOR loops, no RAISE LOG/DEBUG, and no "
+    "system-reserved error codes in RAISE (a FOR ... IN query loop works)."
+)
+
+# When a re-created trigger may exist on the target. The rows Full Load and CDC copy
+# already hold what the source trigger did -- MySQL's row-based binlog and PostgreSQL's
+# logical decoding both carry the trigger's own row changes -- so a target trigger that
+# fires while they write does it a second time. (The one source effect missing from the
+# stream is a MySQL InnoDB cascade, which FK_CASCADE_CDC_GAP reports.) Engine-neutral, so
+# a PostgreSQL finding never names MySQL.
+TRIGGER_TIMING = (
+    "Create it on the target only after the data load. For a CDC migration, that means "
+    "at cut over, after the final drain. The rows Full Load and CDC copy already hold "
+    "what the source trigger did, so a target trigger that exists while they write "
+    "applies it again, and its own writes count toward each batch's 3,000-row "
+    "transaction. A Drop & reload or Replace drops the table's triggers; re-create them "
+    "afterwards."
+)
+
+
+def trigger_finding_texts(*, is_postgres: bool) -> tuple[str, str]:
+    """``(risk, recommendation)`` for a source trigger, which this tool does not migrate.
+
+    Aurora DSQL supports triggers with a PL/pgSQL trigger function, so the trigger is
+    re-created by hand: a MySQL one is rewritten, a PostgreSQL one can usually be re-created
+    from its definition. Shared by Evaluation's ``TRIGGER_UNSUPPORTED`` and Schema
+    Conversion's note on the trigger, so the two steps say the same thing."""
+    if is_postgres:
+        return (
+            "This tool does not migrate triggers. Aurora DSQL supports them (BEFORE, "
+            "AFTER and INSTEAD OF; row or statement level; WHEN, UPDATE OF, transition "
+            "tables, constraint triggers) with a PL/pgSQL trigger function, so this one "
+            "can usually be re-created as it is. Until it is, nothing on the target does "
+            "what it did.",
+            "Re-create it from its definition (pg_get_triggerdef()) after its trigger "
+            "function, which is listed with the functions. "
+            + TRIGGER_TIMING
+            + " A TRUNCATE trigger, or one whose function is not PL/pgSQL, has no Aurora "
+            "DSQL form: move that logic to the application.",
+        )
+    return (
+        "This tool does not migrate triggers. Aurora DSQL supports them with a PL/pgSQL "
+        "trigger function, so this MySQL trigger has to be rewritten. Until it is "
+        "re-created on the target, nothing there does what it did.",
+        "Rewrite its body as a PL/pgSQL function that RETURNS trigger. SET NEW.col = ... "
+        "becomes NEW.col := ... followed by RETURN NEW, and SIGNAL becomes RAISE "
+        "EXCEPTION. "
+        + _PLPGSQL_GAPS
+        + " Then run its CREATE FUNCTION and CREATE TRIGGER. "
+        + TRIGGER_TIMING,
+    )
+
+
+def routine_finding_texts(noun: str, *, is_postgres: bool) -> tuple[str, str]:
+    """``(risk, recommendation)`` for a source function or procedure (``noun``: "function",
+    "stored procedure" or "routine"), which this tool does not migrate.
+
+    Aurora DSQL runs SQL and PL/pgSQL functions and procedures, so the routine is
+    re-created by hand: a MySQL one is rewritten in PL/pgSQL, a PostgreSQL one can usually
+    be re-created from its definition. The PostgreSQL routine collector does not read the
+    routine's language, so the advice covers one written in another language too. Shared by
+    Evaluation's ``PROC_PLPGSQL`` and Schema Conversion's note on the routine."""
+    if is_postgres:
+        return (
+            f"This tool does not migrate {noun}s. Aurora DSQL runs SQL and PL/pgSQL "
+            f"functions and procedures (with CALL and DO), so a {noun} written in either "
+            "can usually be re-created as it is.",
+            "Check it first, then re-create it from its definition (pg_get_functiondef()) "
+            "before anything calls it. "
+            + _PLPGSQL_GAPS
+            + " A procedure that writes more than 3,000 rows must COMMIT in batches. One "
+            "written in another language (C, PL/Python, PL/Perl) has no Aurora DSQL form: "
+            "move that logic to the application.",
+        )
+    return (
+        f"This tool does not migrate {noun}s. Aurora DSQL runs SQL and PL/pgSQL functions "
+        f"and procedures (with CALL and DO), but this {noun} is written in MySQL's "
+        "procedural SQL, so it has to be rewritten.",
+        "Rewrite it in PL/pgSQL (LANGUAGE sql for a single query). A cursor loop becomes "
+        "a FOR ... IN query loop. A DECLARE ... HANDLER has no Aurora DSQL form, because "
+        "there are no EXCEPTION blocks, so it moves to the application. Create it before "
+        "anything calls it. A procedure that writes more than 3,000 rows must COMMIT in "
+        "batches.",
+    )
+
+
+def routine_noun(routine: object) -> str:
+    """The word a finding uses for a collected routine: "stored procedure", "function",
+    or "routine" when the collector could not tell."""
+    kind = _routine_kind(routine)
+    if kind == KIND_PROCEDURE:
+        return "stored procedure"
+    if kind == KIND_FUNCTION:
+        return "function"
+    return "routine"
+
+
 class TriggerRule(Rule):
-    """Flag triggers (Aurora DSQL has no trigger object at all)."""
+    """Flag triggers: Aurora DSQL supports them, but this tool does not migrate them.
+
+    MANUAL (a LOSS: until it is re-created nothing on the target does what it did), graded
+    MEDIUM for a MySQL trigger, whose body is rewritten in PL/pgSQL, and SIMPLE for a
+    PostgreSQL one, which can usually be re-created from its definition (its trigger
+    function is graded on its own, by :class:`ProcedureRule`). The rule id predates Aurora
+    DSQL's trigger support and is kept: the docs and saved sessions name it."""
 
     rule_id = "TRIGGER_UNSUPPORTED"
 
+    def __init__(self, *, is_postgres: bool = False) -> None:
+        """``is_postgres`` selects the PostgreSQL wording and grade (see the class)."""
+        self._is_postgres = is_postgres
+
     def evaluate(self, inventory: SourceInventory) -> list[Finding]:
+        risk, recommendation = trigger_finding_texts(is_postgres=self._is_postgres)
+        effort = EffortLevel.SIMPLE if self._is_postgres else EffortLevel.MEDIUM
         return [
             Finding(
                 object=ObjectKey(KIND_TRIGGER, trigger.name),
                 rule_id=self.rule_id,
-                classification=Classification.UNSUPPORTED,
-                risk=(
-                    "Aurora DSQL has no trigger object; there is no target to "
-                    "migrate the trigger into."
-                ),
-                recommendation=(
-                    "Reimplement the trigger logic in the application or with "
-                    "event-driven processing (e.g., EventBridge)."
-                ),
-                effort=EffortLevel.SIGNIFICANT,
+                classification=Classification.MANUAL,
+                risk=risk,
+                recommendation=recommendation,
+                effort=effort,
             )
             for trigger in inventory.triggers
         ]
 
 
 class ProcedureRule(Rule):
-    """Flag stored procedures/functions (Aurora DSQL has no procedural routines)."""
+    """Flag stored procedures and functions: Aurora DSQL runs SQL and PL/pgSQL ones, but
+    this tool does not migrate them.
+
+    MANUAL (a LOSS), graded SIGNIFICANT for a MySQL routine, which is rewritten in
+    PL/pgSQL, and MEDIUM for a PostgreSQL one, which can usually be re-created from its
+    definition once checked against what Aurora DSQL's PL/pgSQL lacks."""
 
     rule_id = "PROC_PLPGSQL"
 
+    def __init__(self, *, is_postgres: bool = False) -> None:
+        """``is_postgres`` selects the PostgreSQL wording and grade (see the class)."""
+        self._is_postgres = is_postgres
+
     def evaluate(self, inventory: SourceInventory) -> list[Finding]:
+        effort = EffortLevel.MEDIUM if self._is_postgres else EffortLevel.SIGNIFICANT
         findings: list[Finding] = []
         for routine in inventory.routines:
-            kind = _routine_kind(routine)
-            noun = (
-                "stored procedure"
-                if kind == KIND_PROCEDURE
-                else "function"
-                if kind == KIND_FUNCTION
-                else "routine"
+            risk, recommendation = routine_finding_texts(
+                routine_noun(routine), is_postgres=self._is_postgres
             )
             findings.append(
                 Finding(
-                    object=ObjectKey(kind, routine.name),
+                    object=ObjectKey(_routine_kind(routine), routine.name),
                     rule_id=self.rule_id,
-                    classification=Classification.UNSUPPORTED,
-                    risk=(
-                        f"Aurora DSQL does not support procedural {noun}s; there "
-                        f"is no target object to migrate the {noun} into."
-                    ),
-                    recommendation=(
-                        "Reimplement as a LANGUAGE SQL function or move the logic "
-                        "to the application or a Lambda function."
-                    ),
-                    effort=EffortLevel.SIGNIFICANT,
+                    classification=Classification.MANUAL,
+                    risk=risk,
+                    recommendation=recommendation,
+                    effort=effort,
                 )
             )
         return findings
@@ -908,7 +1016,9 @@ class EventRule(Rule):
                 ),
                 recommendation=(
                     "Reimplement the schedule outside the database, e.g. with "
-                    "Amazon EventBridge Scheduler invoking a Lambda function."
+                    "Amazon EventBridge Scheduler invoking a Lambda function that runs "
+                    "its SQL, or that CALLs a PL/pgSQL procedure re-created from its "
+                    "body."
                 ),
                 effort=EffortLevel.SIGNIFICANT,
             )
@@ -2256,6 +2366,17 @@ class GeneratedColumnRule(Rule):
         return findings
 
 
+# The trigger half of the ON UPDATE CURRENT_TIMESTAMP advice, shared with Schema
+# Conversion's note on the same columns. Aurora DSQL has no ON UPDATE clause, but a BEFORE
+# UPDATE trigger reproduces it -- created after the load, or it re-stamps every copied
+# value CDC updates (the source's timestamp is already in the row).
+ON_UPDATE_TRIGGER_ADVICE = (
+    "re-create it with a BEFORE UPDATE trigger (PL/pgSQL, NEW.col := CURRENT_TIMESTAMP) "
+    "created only after the data load (at cut over for a CDC migration): one that exists "
+    "earlier re-stamps the copied value on every update CDC applies."
+)
+
+
 class AutoUpdateTimestampRule(Rule):
     """Flag columns using MySQL ON UPDATE CURRENT_TIMESTAMP."""
 
@@ -2279,8 +2400,8 @@ class AutoUpdateTimestampRule(Rule):
                         ),
                         recommendation=(
                             "Set the timestamp explicitly in the application on "
-                            "each update (DSQL has no ON UPDATE clause or "
-                            "triggers)."
+                            "each update (Aurora DSQL has no ON UPDATE clause), or "
+                            + ON_UPDATE_TRIGGER_ADVICE
                         ),
                         effort=EffortLevel.SIMPLE,
                     )
@@ -4600,6 +4721,10 @@ __all__ = [
     "TriggerRule",
     "ProcedureRule",
     "EventRule",
+    "TRIGGER_TIMING",
+    "trigger_finding_texts",
+    "routine_finding_texts",
+    "routine_noun",
     "AutoIncrementRule",
     "NoPrimaryKeyRule",
     "ByteaKeyRule",
@@ -4620,6 +4745,7 @@ __all__ = [
     "YearTypeRule",
     "GeneratedColumnRule",
     "AutoUpdateTimestampRule",
+    "ON_UPDATE_TRIGGER_ADVICE",
     "UnsupportedIndexTypeRule",
     "ViewCompatibilityRule",
     "InventoryRule",

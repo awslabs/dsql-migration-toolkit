@@ -420,7 +420,7 @@
         {
           "classification": "MANUAL",
           "kind": "LOSS",
-          "message": "Columns (created) use MySQL ON UPDATE CURRENT_TIMESTAMP. The DEFAULT is kept, so inserts still stamp them, but Aurora DSQL has no ON UPDATE clause and no triggers — nothing refreshes the value on an UPDATE. The application must set it explicitly on every write, or the column freezes at insert time and anything reading it (cache invalidation, incremental syncs, audit trails) silently goes stale."
+          "message": "Columns (created) use MySQL ON UPDATE CURRENT_TIMESTAMP. The DEFAULT is kept, so inserts still stamp them, but Aurora DSQL has no ON UPDATE clause — nothing refreshes the value on an UPDATE. Set it explicitly in the application on every write, or re-create it with a BEFORE UPDATE trigger (PL/pgSQL, NEW.col := CURRENT_TIMESTAMP) created only after the data load (at cut over for a CDC migration): one that exists earlier re-stamps the copied value on every update CDC applies. Otherwise the column freezes at insert time and anything reading it (cache invalidation, incremental syncs, audit trails) silently goes stale."
         }
       ],
       "ddl": {
@@ -885,8 +885,8 @@
       "kind": "TRIGGER",
       "name": "shop.trg_orders",
       "from": "CONVERSION",
-      "reason": "Aurora DSQL has no triggers.",
-      "action": "Reimplement it in the application."
+      "reason": "This tool does not migrate triggers.",
+      "action": "Re-create it on Aurora DSQL after the data load."
     },
     {
       "kind": "EVENT",

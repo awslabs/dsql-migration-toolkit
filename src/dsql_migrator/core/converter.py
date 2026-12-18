@@ -52,8 +52,9 @@ type-mapping foundation:
 - A primary-key strategy (:class:`PrimaryKeyStrategy`) controls how a
   monotonic ``AUTO_INCREMENT`` key is handled, and the converter emits
   hot-partition and primary-key-required warnings (Requirement 3.5).
-- Triggers and procedural stored procedures/functions are never auto-converted;
-  they are flagged as manual reimplementation targets (Requirement 3.7).
+- Triggers and stored procedures/functions are never auto-converted: Aurora DSQL
+  supports triggers and PL/pgSQL routines, but each is flagged MANUAL to re-create by
+  hand (Requirement 3.7); scheduled events, which it has no scheduler for, UNSUPPORTED.
 
 Execution-unit output (Requirement 3.6) builds on the per-table DDL above: a
 :class:`SchemaConversionResult` is flattened into an ordered list of
@@ -381,7 +382,7 @@ class ConversionWarning(BaseModel):
 
     Property 6 (no silent data loss): semantic or lossy type mappings, and DSQL
     structural constraints (removed foreign keys, primary-key requirements,
-    hot-partition risk, triggers/routines that need reimplementation), are
+    hot-partition risk, triggers/routines to re-create by hand), are
     surfaced here instead of being applied silently. ``classification`` reuses
     the shared :class:`Classification` enum (``MANUAL``/``UNSUPPORTED``).
 
@@ -1125,9 +1126,8 @@ class SchemaConversionResult(BaseModel):
         """Build a result and aggregate every warning into one list.
 
         ``extra_warnings`` carries object-level warnings that are not tied to a
-        single table conversion (e.g., triggers and routines flagged for manual
-        reimplementation). ``views`` carries the converted views (their warnings
-        are aggregated too).
+        single table conversion (e.g., triggers and routines to re-create by hand).
+        ``views`` carries the converted views (their warnings are aggregated too).
         """
         view_list = list(views or [])
         warnings = [warning for table in tables for warning in table.warnings]
@@ -2699,7 +2699,8 @@ def _strip_on_update(default: str) -> str:
     any persisted inventory or caller that still carries the reflected form. Nothing is
     lost: the ON UPDATE fact rides on ``ColumnDef.auto_update_timestamp`` and is already
     reported MANUAL by the assessor's ``ON_UPDATE_TIMESTAMP`` rule (DSQL has no ON UPDATE
-    clause and no triggers, so it is unreproducible either way).
+    clause, so only the application or a BEFORE UPDATE trigger created after the load can
+    reproduce it).
     """
     return re.split(r"\s+ON\s+UPDATE\s+", default, maxsplit=1, flags=re.IGNORECASE)[0].strip()
 
@@ -4947,6 +4948,7 @@ def _foreign_key_warning(
 # drifted apart before (the GEOMCOLLECTION fix had to edit a spatial set kept in each). The
 # numeric limits come from core/dsql_limits.py, imported at the top of this module.
 from dsql_migrator.core.assessor import (  # noqa: E402 - avoids duplicate literals
+    ON_UPDATE_TRIGGER_ADVICE,
     _MAX_COLUMNS_PER_TABLE,
     _MAX_INDEXES_PER_TABLE,
     _MAX_KEY_COLUMNS,
@@ -4959,6 +4961,9 @@ from dsql_migrator.core.assessor import (  # noqa: E402 - avoids duplicate liter
     is_pg_oversized_lob_type,
     pg_lob_is_deliberately_large,
     pg_oversized_lob_column_names,
+    routine_finding_texts,
+    routine_noun,
+    trigger_finding_texts,
 )
 
 # The converter's own names for two of them, which its functions read: the MySQL spatial
@@ -5623,10 +5628,12 @@ def _on_update_timestamp_warning(table: TableDef) -> Optional[ConversionWarning]
 
     The DEFAULT survives, so the column looks fully converted -- and it is, for INSERTs.
     What is gone is the UPDATE half: MySQL refreshed the value on every row change, and
-    DSQL has neither an ON UPDATE clause nor triggers to do it. So ``updated_at`` freezes
-    at its insert time and every consumer of it (cache invalidation, incremental syncs,
-    audit trails, "recently changed" queries) quietly reads stale data. Evaluation reports
-    it (``ON_UPDATE_TIMESTAMP``); the conversion screen did not.
+    DSQL has no ON UPDATE clause to do it. Unless the application sets it, or a BEFORE
+    UPDATE trigger created after the load does (an earlier one re-stamps every row CDC
+    updates), ``updated_at`` freezes at its insert time and every consumer of it (cache
+    invalidation, incremental syncs, audit trails, "recently changed" queries) quietly
+    reads stale data. Evaluation reports it (``ON_UPDATE_TIMESTAMP``) with the same trigger
+    advice (:data:`~dsql_migrator.core.assessor.ON_UPDATE_TRIGGER_ADVICE`).
     """
     columns = [column.name for column in table.columns if column.auto_update_timestamp]
     if not columns:
@@ -5639,10 +5646,11 @@ def _on_update_timestamp_warning(table: TableDef) -> Optional[ConversionWarning]
         message=(
             f"Columns ({names}) use MySQL ON UPDATE CURRENT_TIMESTAMP. The DEFAULT is "
             "kept, so inserts still stamp them, but Aurora DSQL has no ON UPDATE clause "
-            "and no triggers — nothing refreshes the value on an UPDATE. The application "
-            "must set it explicitly on every write, or the column freezes at insert time "
-            "and anything reading it (cache invalidation, incremental syncs, audit "
-            "trails) silently goes stale."
+            "— nothing refreshes the value on an UPDATE. Set it explicitly in the "
+            "application on every write, or "
+            + ON_UPDATE_TRIGGER_ADVICE
+            + " Otherwise the column freezes at insert time and anything reading it "
+            "(cache invalidation, incremental syncs, audit trails) silently goes stale."
         ),
     )
 
@@ -7520,53 +7528,56 @@ def _no_primary_key_warning(table: TableDef) -> Optional[ConversionWarning]:
     )
 
 
-def _object_reimplementation_warnings(
-    inventory: SourceInventory,
-) -> list[ConversionWarning]:
-    """Flag triggers and procedural routines as unsupported objects.
+def _object_reimplementation_notes(
+    inventory: SourceInventory, *, is_postgres: bool = False
+) -> "list[tuple[str, Classification, str, str]]":
+    """``(object name, classification, why, what to do)`` for each trigger, routine and
+    event, in that order -- the objects this tool does not migrate.
 
-    DSQL has no trigger object and no procedural stored procedures/functions, so
-    there is no target to convert them into; each is flagged ``UNSUPPORTED`` with
-    a reimplementation recommendation (Requirement 3.7).
-    """
-    warnings: list[ConversionWarning] = []
-    for trigger in inventory.triggers:
-        warnings.append(
-            ConversionWarning(
-                object_name=trigger.name,
-                classification=Classification.UNSUPPORTED,
-                message=(
-                    "Triggers are not supported by Aurora DSQL and are not "
-                    "auto-converted. Reimplement the trigger logic in the "
-                    "application or with event-driven processing."
-                ),
-            )
-        )
+    Aurora DSQL supports triggers and SQL / PL/pgSQL functions and procedures, so each
+    trigger and routine is MANUAL, re-created by hand, worded exactly as Evaluation's
+    finding on it (:func:`~dsql_migrator.core.assessor.trigger_finding_texts`,
+    :func:`~dsql_migrator.core.assessor.routine_finding_texts`). An event has no target
+    (Aurora DSQL has no event scheduler), so it stays UNSUPPORTED. The conversion report
+    shows the why and the what to do in columns of their own;
+    :func:`_object_reimplementation_warnings` joins them into one note (Requirement 3.7)."""
+    trigger_why, trigger_action = trigger_finding_texts(is_postgres=is_postgres)
+    notes: list[tuple[str, Classification, str, str]] = [
+        (trigger.name, Classification.MANUAL, trigger_why, trigger_action)
+        for trigger in inventory.triggers
+    ]
     for routine in inventory.routines:
-        warnings.append(
-            ConversionWarning(
-                object_name=routine.name,
-                classification=Classification.UNSUPPORTED,
-                message=(
-                    "Procedural stored procedures/functions are not "
-                    "auto-converted. Reimplement them as LANGUAGE SQL functions "
-                    "or move the logic to the application."
-                ),
-            )
+        why, action = routine_finding_texts(routine_noun(routine), is_postgres=is_postgres)
+        notes.append((routine.name, Classification.MANUAL, why, action))
+    notes.extend(
+        (
+            event.name,
+            Classification.UNSUPPORTED,
+            "Scheduled events are not supported by Aurora DSQL (no event scheduler).",
+            "Reimplement the schedule with Amazon EventBridge Scheduler invoking a Lambda "
+            "function.",
         )
-    for event in inventory.events:
-        warnings.append(
-            ConversionWarning(
-                object_name=event.name,
-                classification=Classification.UNSUPPORTED,
-                message=(
-                    "Scheduled events are not supported by Aurora DSQL (no event "
-                    "scheduler). Reimplement the schedule with Amazon EventBridge "
-                    "Scheduler invoking a Lambda function."
-                ),
-            )
+        for event in inventory.events
+    )
+    return notes
+
+
+def _object_reimplementation_warnings(
+    inventory: SourceInventory, *, is_postgres: bool = False
+) -> list[ConversionWarning]:
+    """The conversion's note on each trigger, routine and event (see
+    :func:`_object_reimplementation_notes`): a trigger or routine is MANUAL, to re-create
+    by hand on Aurora DSQL, an event UNSUPPORTED. ``is_postgres`` selects the PostgreSQL
+    wording (re-create it from its definition) over the MySQL one (rewrite it in
+    PL/pgSQL)."""
+    return [
+        ConversionWarning(
+            object_name=name, classification=classification, message=f"{why} {action}"
         )
-    return warnings
+        for name, classification, why, action in _object_reimplementation_notes(
+            inventory, is_postgres=is_postgres
+        )
+    ]
 
 
 def _pg_column_type_warnings(
@@ -8151,9 +8162,9 @@ class SchemaConverter:
     ) -> SchemaConversionResult:
         """Convert every table in ``inventory`` to DSQL-compatible DDL.
 
-        Triggers and procedural routines are flagged for manual reimplementation
-        rather than auto-converted (Requirement 3.7). Warnings from all tables
-        and objects are aggregated into the result (Property 6).
+        Triggers and routines are flagged to re-create by hand, and events for an
+        external scheduler, rather than auto-converted (Requirement 3.7). Warnings from
+        all tables and objects are aggregated into the result (Property 6).
 
         Clock defaults and MySQL views are written in the source's time zone (G149): the
         converter's own, else the one Evaluation read into ``inventory``.
@@ -8226,7 +8237,9 @@ class SchemaConverter:
                         "warnings": [*view_conversion.warnings, warning],
                     }
                 )
-        object_warnings = _object_reimplementation_warnings(inventory)
+        object_warnings = _object_reimplementation_warnings(
+            inventory, is_postgres=is_postgres
+        )
         return SchemaConversionResult.from_tables(
             conversions, object_warnings, views=view_conversions, index_renames=renames
         )
