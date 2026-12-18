@@ -886,14 +886,16 @@
       "name": "shop.trg_orders",
       "from": "CONVERSION",
       "reason": "This tool does not migrate triggers.",
-      "action": "Re-create it on Aurora DSQL after the data load."
+      "action": "Re-create it on Aurora DSQL after the data load.",
+      "classification": "MANUAL"
     },
     {
       "kind": "EVENT",
       "name": "shop.ev_purge",
       "from": "CONVERSION",
       "reason": "Aurora DSQL has no event scheduler.",
-      "action": "Schedule it outside the database."
+      "action": "Schedule it outside the database.",
+      "classification": "UNSUPPORTED"
     }
   ],
   "column_exclusions": {

@@ -1023,12 +1023,20 @@ def _pg_collect_triggers(connection: object, nsp: str) -> list:
     return [ObjectRef(name=row["name"], object_type=ObjectType.TRIGGER) for row in rows]
 
 
+# The pg_proc.prokind values with no Aurora DSQL form, by the label the findings use.
+_PG_UNSUPPORTED_PROKINDS = {"a": "aggregate", "w": "window function"}
+
+
 def _pg_collect_routines(connection: object, nsp: str) -> list:
     """Read stored functions/procedures for the schema (mirrors ``collect_routines``).
 
     ``prokind`` distinguishes a procedure ('p') from a function ('f'); an aggregate ('a')
-    or window ('w') routine is reported as a FUNCTION (DSQL supports none of them). Bare
-    ObjectRefs; the caller qualifies. ProcedureRule flags each MANUAL, to re-create by hand.
+    or window ('w') routine is reported as a FUNCTION marked with its
+    ``unsupported_kind``. Bare ObjectRefs; the caller qualifies. ProcedureRule flags a
+    function or procedure MANUAL, to re-create by hand (Aurora DSQL runs SQL and PL/pgSQL
+    ones), and an aggregate or window function UNSUPPORTED: Aurora DSQL has no
+    CREATE AGGREGATE, a window function can only be written in C, and
+    pg_get_functiondef() refuses an aggregate, so neither can be re-created.
 
     EXTENSION-owned routines are excluded (see :func:`_not_extension_owned`). Without that
     filter a single ``CREATE EXTENSION pgcrypto`` -- which defaults to ``public``, a schema
@@ -1059,11 +1067,17 @@ def _pg_collect_routines(connection: object, nsp: str) -> list:
     ).mappings()
     out: list[ObjectRef] = []
     for row in rows:
-        object_type = (
-            ObjectType.PROCEDURE if str(row.get("kind")) == "p" else ObjectType.FUNCTION
+        kind = str(row.get("kind"))
+        object_type = ObjectType.PROCEDURE if kind == "p" else ObjectType.FUNCTION
+        out.append(
+            ObjectRef(
+                name=row["name"],
+                object_type=object_type,
+                unsupported_kind=_PG_UNSUPPORTED_PROKINDS.get(kind),
+            )
         )
-        out.append(ObjectRef(name=row["name"], object_type=object_type))
     return out
+
 
 
 # Sent on every new source connection (see ``PostgresSourceDialect.session_setup_sql``), as

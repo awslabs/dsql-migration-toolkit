@@ -750,14 +750,16 @@
       "name": "pgcrypto",
       "from": "EVALUATION",
       "reason": "Aurora DSQL does not support the extension.",
-      "action": "Replace its functions in the application."
+      "action": "Replace its functions in the application.",
+      "classification": "MANUAL"
     },
     {
       "kind": "ROW_LEVEL_SECURITY",
       "name": "app.items",
       "from": "EVALUATION",
       "reason": "Row-level security policies are not carried.",
-      "action": "Enforce the rule in the application."
+      "action": "Enforce the rule in the application.",
+      "classification": "UNSUPPORTED"
     }
   ],
   "column_exclusions": {

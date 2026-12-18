@@ -4957,12 +4957,12 @@ from dsql_migrator.core.assessor import (  # noqa: E402 - avoids duplicate liter
     _SPATIAL_TYPE_BASES,
     _UNSUPPORTED_INDEX_TYPES,
     _base_type,
+    event_finding_texts,
     foreign_key_clauses_kept,
     is_pg_oversized_lob_type,
     pg_lob_is_deliberately_large,
     pg_oversized_lob_column_names,
-    routine_finding_texts,
-    routine_noun,
+    routine_finding_parts,
     trigger_finding_texts,
 )
 
@@ -7535,28 +7535,26 @@ def _object_reimplementation_notes(
     event, in that order -- the objects this tool does not migrate.
 
     Aurora DSQL supports triggers and SQL / PL/pgSQL functions and procedures, so each
-    trigger and routine is MANUAL, re-created by hand, worded exactly as Evaluation's
-    finding on it (:func:`~dsql_migrator.core.assessor.trigger_finding_texts`,
-    :func:`~dsql_migrator.core.assessor.routine_finding_texts`). An event has no target
-    (Aurora DSQL has no event scheduler), so it stays UNSUPPORTED. The conversion report
-    shows the why and the what to do in columns of their own;
+    trigger and routine is MANUAL, re-created by hand, worded and graded exactly as
+    Evaluation's finding on it (:func:`~dsql_migrator.core.assessor.trigger_finding_texts`,
+    :func:`~dsql_migrator.core.assessor.routine_finding_parts`) -- save a PostgreSQL
+    aggregate or window function, which has no Aurora DSQL form and so is UNSUPPORTED. An
+    event has no target (Aurora DSQL has no event scheduler), so it stays UNSUPPORTED, with
+    Evaluation's words too (:func:`~dsql_migrator.core.assessor.event_finding_texts`). The
+    conversion report shows the why and the what to do in columns of their own;
     :func:`_object_reimplementation_warnings` joins them into one note (Requirement 3.7)."""
     trigger_why, trigger_action = trigger_finding_texts(is_postgres=is_postgres)
     notes: list[tuple[str, Classification, str, str]] = [
         (trigger.name, Classification.MANUAL, trigger_why, trigger_action)
         for trigger in inventory.triggers
     ]
-    for routine in inventory.routines:
-        why, action = routine_finding_texts(routine_noun(routine), is_postgres=is_postgres)
-        notes.append((routine.name, Classification.MANUAL, why, action))
     notes.extend(
-        (
-            event.name,
-            Classification.UNSUPPORTED,
-            "Scheduled events are not supported by Aurora DSQL (no event scheduler).",
-            "Reimplement the schedule with Amazon EventBridge Scheduler invoking a Lambda "
-            "function.",
-        )
+        (routine.name, *routine_finding_parts(routine, is_postgres=is_postgres))
+        for routine in inventory.routines
+    )
+    event_why, event_action = event_finding_texts()
+    notes.extend(
+        (event.name, Classification.UNSUPPORTED, event_why, event_action)
         for event in inventory.events
     )
     return notes
@@ -7567,7 +7565,8 @@ def _object_reimplementation_warnings(
 ) -> list[ConversionWarning]:
     """The conversion's note on each trigger, routine and event (see
     :func:`_object_reimplementation_notes`): a trigger or routine is MANUAL, to re-create
-    by hand on Aurora DSQL, an event UNSUPPORTED. ``is_postgres`` selects the PostgreSQL
+    by hand on Aurora DSQL, an event (or a PostgreSQL aggregate or window function)
+    UNSUPPORTED. ``is_postgres`` selects the PostgreSQL
     wording (re-create it from its definition) over the MySQL one (rewrite it in
     PL/pgSQL)."""
     return [

@@ -915,11 +915,28 @@ def routine_finding_texts(noun: str, *, is_postgres: bool) -> tuple[str, str]:
         f"This tool does not migrate {noun}s. Aurora DSQL runs SQL and PL/pgSQL functions "
         f"and procedures (with CALL and DO), but this {noun} is written in MySQL's "
         "procedural SQL, so it has to be rewritten.",
-        "Rewrite it in PL/pgSQL (LANGUAGE sql for a single query). A cursor loop becomes "
-        "a FOR ... IN query loop. A DECLARE ... HANDLER has no Aurora DSQL form, because "
-        "there are no EXCEPTION blocks, so it moves to the application. Create it before "
-        "anything calls it. A procedure that writes more than 3,000 rows must COMMIT in "
-        "batches.",
+        "Rewrite it in PL/pgSQL (LANGUAGE sql for a single query). A cursor loop and its "
+        "NOT FOUND handler become a FOR ... IN query loop, and an EXIT handler that only "
+        "rolls back and re-signals can go, because the error aborts the transaction "
+        "anyway. A handler that catches an error and carries on has no Aurora DSQL form "
+        "(there are no EXCEPTION blocks), so that logic moves to the application. Create "
+        "it before anything calls it. A procedure that writes more than 3,000 rows must "
+        "COMMIT in batches.",
+    )
+
+
+def unsupported_routine_finding_texts(kind: str) -> tuple[str, str]:
+    """``(risk, recommendation)`` for a PostgreSQL routine Aurora DSQL cannot host at all
+    (``kind``: the collector's ``unsupported_kind``, "aggregate" or "window function").
+
+    Aurora DSQL has no CREATE AGGREGATE, a window function can only be written in C, and
+    pg_get_functiondef() refuses an aggregate -- so neither is re-created by hand, unlike a
+    function or procedure (:func:`routine_finding_texts`)."""
+    return (
+        f"This {kind} has no Aurora DSQL form: Aurora DSQL has no user-defined aggregates "
+        "or window functions.",
+        "Compute it in a query (with the built-in aggregate and window functions) or in "
+        "the application.",
     )
 
 
@@ -932,6 +949,23 @@ def routine_noun(routine: object) -> str:
     if kind == KIND_FUNCTION:
         return "function"
     return "routine"
+
+
+def routine_finding_parts(
+    routine: object, *, is_postgres: bool
+) -> tuple[Classification, str, str]:
+    """``(classification, risk, recommendation)`` for one collected routine, shared by
+    Evaluation's ``PROC_PLPGSQL`` and Schema Conversion's note on it: MANUAL, to re-create
+    by hand (:func:`routine_finding_texts`), unless the collector marked it a kind Aurora
+    DSQL cannot host (a PostgreSQL aggregate or window function), which is UNSUPPORTED
+    (:func:`unsupported_routine_finding_texts`)."""
+    unsupported_kind = getattr(routine, "unsupported_kind", None)
+    if unsupported_kind:
+        return (Classification.UNSUPPORTED, *unsupported_routine_finding_texts(unsupported_kind))
+    return (
+        Classification.MANUAL,
+        *routine_finding_texts(routine_noun(routine), is_postgres=is_postgres),
+    )
 
 
 class TriggerRule(Rule):
@@ -971,7 +1005,9 @@ class ProcedureRule(Rule):
 
     MANUAL (a LOSS), graded SIGNIFICANT for a MySQL routine, which is rewritten in
     PL/pgSQL, and MEDIUM for a PostgreSQL one, which can usually be re-created from its
-    definition once checked against what Aurora DSQL's PL/pgSQL lacks."""
+    definition once checked against what Aurora DSQL's PL/pgSQL lacks. A PostgreSQL
+    aggregate or window function has no Aurora DSQL form, so it stays UNSUPPORTED,
+    SIGNIFICANT (:func:`routine_finding_parts`)."""
 
     rule_id = "PROC_PLPGSQL"
 
@@ -980,23 +1016,40 @@ class ProcedureRule(Rule):
         self._is_postgres = is_postgres
 
     def evaluate(self, inventory: SourceInventory) -> list[Finding]:
-        effort = EffortLevel.MEDIUM if self._is_postgres else EffortLevel.SIGNIFICANT
+        manual_effort = EffortLevel.MEDIUM if self._is_postgres else EffortLevel.SIGNIFICANT
         findings: list[Finding] = []
         for routine in inventory.routines:
-            risk, recommendation = routine_finding_texts(
-                routine_noun(routine), is_postgres=self._is_postgres
+            classification, risk, recommendation = routine_finding_parts(
+                routine, is_postgres=self._is_postgres
             )
             findings.append(
                 Finding(
                     object=ObjectKey(_routine_kind(routine), routine.name),
                     rule_id=self.rule_id,
-                    classification=Classification.MANUAL,
+                    classification=classification,
                     risk=risk,
                     recommendation=recommendation,
-                    effort=effort,
+                    effort=(
+                        EffortLevel.SIGNIFICANT
+                        if classification is Classification.UNSUPPORTED
+                        else manual_effort
+                    ),
                 )
             )
         return findings
+
+
+def event_finding_texts() -> tuple[str, str]:
+    """``(risk, recommendation)`` for a MySQL scheduled event, shared by Evaluation's
+    ``EVENT_UNSUPPORTED`` and Schema Conversion's note on the event (and so the conversion
+    report's "What to do"), so the two steps say the same thing."""
+    return (
+        "Aurora DSQL has no event scheduler; there is no target to migrate the scheduled "
+        "event into.",
+        "Reimplement the schedule outside the database, e.g. with Amazon EventBridge "
+        "Scheduler invoking a Lambda function that runs its SQL, or that CALLs a PL/pgSQL "
+        "procedure re-created from its body.",
+    )
 
 
 class EventRule(Rule):
@@ -1005,21 +1058,14 @@ class EventRule(Rule):
     rule_id = "EVENT_UNSUPPORTED"
 
     def evaluate(self, inventory: SourceInventory) -> list[Finding]:
+        risk, recommendation = event_finding_texts()
         return [
             Finding(
                 object=ObjectKey(KIND_EVENT, event.name),
                 rule_id=self.rule_id,
                 classification=Classification.UNSUPPORTED,
-                risk=(
-                    "Aurora DSQL has no event scheduler; there is no target to "
-                    "migrate the scheduled event into."
-                ),
-                recommendation=(
-                    "Reimplement the schedule outside the database, e.g. with "
-                    "Amazon EventBridge Scheduler invoking a Lambda function that runs "
-                    "its SQL, or that CALLs a PL/pgSQL procedure re-created from its "
-                    "body."
-                ),
+                risk=risk,
+                recommendation=recommendation,
                 effort=EffortLevel.SIGNIFICANT,
             )
             for event in inventory.events
@@ -4724,6 +4770,9 @@ __all__ = [
     "TRIGGER_TIMING",
     "trigger_finding_texts",
     "routine_finding_texts",
+    "unsupported_routine_finding_texts",
+    "routine_finding_parts",
+    "event_finding_texts",
     "routine_noun",
     "AutoIncrementRule",
     "NoPrimaryKeyRule",

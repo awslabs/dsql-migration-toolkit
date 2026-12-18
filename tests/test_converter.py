@@ -1320,8 +1320,9 @@ def test_parse_target_primary_key_round_trips_real_converted_ddl() -> None:
 # ---------------------------------------------------------------------------
 # Column DEFAULT values -- Aurora DSQL supports them, so they must be carried
 # across. Verified against a live DSQL cluster: literals, expressions,
-# CURRENT_TIMESTAMP/now(), gen_random_uuid() and NOT NULL DEFAULT all work; only
-# triggers and plpgsql functions are unsupported (so no ON UPDATE equivalent).
+# CURRENT_TIMESTAMP/now(), gen_random_uuid() and NOT NULL DEFAULT all work. There is no
+# ON UPDATE clause: only the application, or a BEFORE UPDATE trigger created after the
+# load, can stand in for it.
 # ---------------------------------------------------------------------------
 
 

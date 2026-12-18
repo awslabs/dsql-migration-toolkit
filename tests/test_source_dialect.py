@@ -375,7 +375,74 @@ def test_postgres_enrich_collects_triggers_and_routines() -> None:
     assert by["calc_total"] is ObjectType.FUNCTION
     assert by["do_thing"] is ObjectType.PROCEDURE
     assert by["agg_stats"] is ObjectType.FUNCTION
+    # ... marked with the kind Aurora DSQL cannot host, which a plain function is not.
+    assert {r.name: r.unsupported_kind for r in routines} == {
+        "calc_total": None,
+        "do_thing": None,
+        "agg_stats": "aggregate",
+    }
     assert events == []
+
+
+def test_a_pg_aggregate_or_window_function_stays_unsupported() -> None:
+    """A PostgreSQL aggregate ('a') or window function ('w') is reported as a FUNCTION, and
+    once functions became Review needed it was graded MANUAL / MEDIUM and told "a function
+    written in either can usually be re-created as it is ... from its definition
+    (pg_get_functiondef())" -- which raises on an aggregate, while Aurora DSQL has no
+    CREATE AGGREGATE and a window function can only be written in C. Collected, assessed
+    and converted end to end, both stay UNSUPPORTED / SIGNIFICANT with advice that has a
+    form, and a plain function next to them stays MANUAL."""
+    from dsql_migrator.core.assessor import CompatibilityAssessor
+    from dsql_migrator.core.converter import _object_reimplementation_warnings
+    from dsql_migrator.core.models import (
+        Classification,
+        EffortLevel,
+        SourceInventory,
+    )
+    from dsql_migrator.core.source_dialect.postgres import _pg_collect_routines
+
+    routines = _pg_collect_routines(
+        _DispatchPgConnection({"pg_proc": lambda _p: [
+            {"name": "median(numeric)", "kind": "a"},
+            {"name": "my_rank()", "kind": "w"},
+            {"name": "calc_total(integer)", "kind": "f"},
+        ]}),
+        "app",
+    )
+    report = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(
+        SourceInventory(routines=routines)
+    )
+    by_name = {item.object_name: item for item in report.items}
+    for name, label in (("median(numeric)", "aggregate"), ("my_rank()", "window function")):
+        item = by_name[name]
+        assert item.rule_id == "PROC_PLPGSQL"
+        assert (item.classification, item.effort) == (
+            Classification.UNSUPPORTED,
+            EffortLevel.SIGNIFICANT,
+        )
+        assert item.risk.startswith(f"This {label} has no Aurora DSQL form")
+        assert "no user-defined aggregates or window functions" in item.risk
+        assert "pg_get_functiondef" not in item.risk + item.recommendation
+        assert "re-created as it is" not in item.risk + item.recommendation
+        assert "in a query" in item.recommendation
+    function = by_name["calc_total(integer)"]
+    assert (function.classification, function.effort) == (
+        Classification.MANUAL,
+        EffortLevel.MEDIUM,
+    )
+    assert "pg_get_functiondef()" in function.recommendation
+
+    # Schema Conversion's notes (and so the conversion report) grade and word them alike.
+    notes = {
+        w.object_name: w
+        for w in _object_reimplementation_warnings(
+            SourceInventory(routines=routines), is_postgres=True
+        )
+    }
+    for name in ("median(numeric)", "my_rank()", "calc_total(integer)"):
+        item = by_name[name]
+        assert notes[name].classification is item.classification
+        assert notes[name].message == f"{item.risk} {item.recommendation}"
 
 
 def test_postgres_enrich_removes_partition_children_and_flags_parent() -> None:

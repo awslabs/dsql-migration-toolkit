@@ -716,6 +716,16 @@ class ObjectRef(BaseModel):
 
     name: str = Field(min_length=1)
     object_type: ObjectType
+    unsupported_kind: Optional[str] = Field(
+        default=None,
+        description=(
+            "Set on a PostgreSQL routine Aurora DSQL cannot host, which is reported as a "
+            "FUNCTION: the human label ``aggregate`` (pg_proc.prokind 'a') or ``window "
+            "function`` ('w'). None for every other object. Keeps the routine findings "
+            "UNSUPPORTED instead of advising to re-create it from pg_get_functiondef(), "
+            "which refuses an aggregate."
+        ),
+    )
 
 
 class SourceInventory(BaseModel):

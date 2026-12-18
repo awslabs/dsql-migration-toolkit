@@ -206,11 +206,14 @@ def _not_migrated(
     """The objects the tool does not create, over the WHOLE source (as the screen's banner).
 
     Triggers, routines and events are the conversion's own list (the one ``convert()``
-    reports), each with its why and its what to do in the engine's wording (a trigger or
-    routine is re-created by hand on Aurora DSQL). For PostgreSQL, Evaluation's items for
-    each extension, standalone sequence and the database collation, and each
-    row-level-security concern on a table, are read from the assessment -- never
-    ``inventory.extensions``, which the extension item already stands for."""
+    reports), each with its grade, its why and its what to do in the engine's wording (a
+    trigger or routine is MANUAL, re-created by hand on Aurora DSQL; an event, or a
+    PostgreSQL aggregate or window function, UNSUPPORTED). For PostgreSQL, Evaluation's
+    items for each extension, standalone sequence and the database collation, and each
+    row-level-security concern on a table, are read from the assessment with their own
+    grades -- never ``inventory.extensions``, which the extension item already stands
+    for. The grade decides whether the report's Needs attention list counts the objects
+    not migrated as blocking (an UNSUPPORTED one) or to review (all MANUAL)."""
     kinds = (
         [cr.NotMigratedKind.TRIGGER] * len(inventory.triggers)
         + [cr.NotMigratedKind.ROUTINE] * len(inventory.routines)
@@ -219,9 +222,10 @@ def _not_migrated(
     notes = _object_reimplementation_notes(inventory, is_postgres=is_postgres)
     records = [
         cr.NotMigratedRecord(
-            kind, name, cr.NotMigratedFrom.CONVERSION, reason=why, action=action
+            kind, name, cr.NotMigratedFrom.CONVERSION, reason=why, action=action,
+            classification=classification,
         )
-        for kind, (name, _classification, why, action) in zip(kinds, notes, strict=True)
+        for kind, (name, classification, why, action) in zip(kinds, notes, strict=True)
     ]
     if not is_postgres or assessment is None:
         return records
@@ -231,6 +235,7 @@ def _not_migrated(
             records.append(cr.NotMigratedRecord(
                 kind, item.object_name, cr.NotMigratedFrom.EVALUATION,
                 reason=item.risk or None, action=item.recommendation or None,
+                classification=item.classification,
             ))
         concerns = [c for c in item.concerns if c.rule_id == PG_ROW_LEVEL_SECURITY_RULE_ID]
         if not concerns and not item.concerns and item.rule_id == PG_ROW_LEVEL_SECURITY_RULE_ID:
@@ -240,6 +245,7 @@ def _not_migrated(
                 cr.NotMigratedKind.ROW_LEVEL_SECURITY, item.object_name,
                 cr.NotMigratedFrom.EVALUATION,
                 reason=concern.risk or None, action=concern.recommendation or None,
+                classification=concern.classification,
             )
             for concern in concerns
         )

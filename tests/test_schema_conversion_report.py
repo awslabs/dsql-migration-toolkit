@@ -726,6 +726,9 @@ def test_f8_postgres_lists_an_extension_once_and_row_level_security_from_its_con
     assert "pgcrypto" in extension["reason"] and extension["action"]
     assert rls["name"] == "app.orders" and "row-level security" in rls["reason"]
     assert rls["action"]
+    # Each carries Evaluation's grade: the extension is Review needed there, row-level
+    # security Unsupported -- so the report's Needs attention list blocks on the latter.
+    assert (extension["classification"], rls["classification"]) == ("MANUAL", "UNSUPPORTED")
     assert report["summary"]["not_migrated"]["EXTENSION"] == 1
     assert report["summary"]["not_migrated"]["ROW_LEVEL_SECURITY"] == 1
 
@@ -766,29 +769,81 @@ def test_triggers_routines_and_events_cover_the_whole_source() -> None:
         ("EVENT", "shop.ev", "CONVERSION"),
     ]
     # Why, and what to do, in columns of their own: the "What to do" column was empty.
-    from dsql_migrator.core.assessor import routine_finding_texts, trigger_finding_texts
+    # Evaluation's words for each, the event's included (its CALL option was missing here).
+    from dsql_migrator.core.assessor import (
+        event_finding_texts,
+        routine_finding_texts,
+        trigger_finding_texts,
+    )
 
     trigger, routine, event = report["not_migrated"]
     assert (trigger["reason"], trigger["action"]) == trigger_finding_texts(is_postgres=False)
     assert (routine["reason"], routine["action"]) == routine_finding_texts(
         "routine", is_postgres=False
     )
-    assert event["reason"] == (
-        "Scheduled events are not supported by Aurora DSQL (no event scheduler)."
-    )
+    assert (event["reason"], event["action"]) == event_finding_texts()
     assert "EventBridge Scheduler" in event["action"]
+    assert "CALLs a PL/pgSQL procedure" in event["action"]
+    # Evaluation's grades: a trigger or routine is Review needed, an event Unsupported.
+    assert [i["classification"] for i in report["not_migrated"]] == [
+        "MANUAL", "MANUAL", "UNSUPPORTED",
+    ]
     # The HTML report shows the action too.
     html = _html(_inputs(inventory, MYSQL, scope=[]))
     assert "Rewrite its body as a PL/pgSQL function that RETURNS trigger" in html
 
 
+def test_triggers_and_routines_alone_are_to_review_not_blocking() -> None:
+    """A trigger or routine the tool does not migrate is Review needed in Evaluation (it is
+    re-created by hand on Aurora DSQL), so the report's Needs attention tile is amber and
+    its list puts them with what to review. Every object not migrated used to count as
+    blocking: 5 triggers on a source Evaluation scored "Ready" gave a red tile. One event
+    (no Aurora DSQL form) still blocks."""
+    triggers = [ObjectRef(name=f"shop.trg{i}", object_type=ObjectType.TRIGGER) for i in range(5)]
+    table = TableDef(name="shop.t", columns=[_pk()], primary_key=["id"])
+    html = _html(_inputs(
+        SourceInventory(
+            tables=[table],
+            triggers=triggers,
+            routines=[ObjectRef(name="shop.sp", object_type=ObjectType.PROCEDURE)],
+        ),
+        MYSQL,
+    ))
+    (tile,) = re.findall(r'<div class="tile tile-(\w+)"><b>([\d,]+)</b>objects needing attention',
+                         html)
+    assert tile == ("warn", "6")
+    assert "6 objects not migrated" in html
+    blocking = _html(_inputs(
+        SourceInventory(
+            tables=[table],
+            triggers=triggers,
+            events=[ObjectRef(name="shop.ev", object_type=ObjectType.EVENT)],
+        ),
+        MYSQL,
+    ))
+    (tile,) = re.findall(r'<div class="tile tile-(\w+)"><b>([\d,]+)</b>objects needing attention',
+                         blocking)
+    assert tile == ("bad", "6")
+
+
 def test_postgres_triggers_and_routines_are_worded_for_postgres() -> None:
-    from dsql_migrator.core.assessor import routine_finding_texts, trigger_finding_texts
+    from dsql_migrator.core.assessor import (
+        routine_finding_texts,
+        trigger_finding_texts,
+        unsupported_routine_finding_texts,
+    )
 
     inventory = SourceInventory(
         tables=[TableDef(name="app.t", columns=[_pk()], primary_key=["id"])],
         triggers=[ObjectRef(name="app.t.audit", object_type=ObjectType.TRIGGER)],
-        routines=[ObjectRef(name="app.audit_fn()", object_type=ObjectType.FUNCTION)],
+        routines=[
+            ObjectRef(name="app.audit_fn()", object_type=ObjectType.FUNCTION),
+            ObjectRef(
+                name="app.median(numeric)",
+                object_type=ObjectType.FUNCTION,
+                unsupported_kind="aggregate",
+            ),
+        ],
     )
     report = _json(_inputs(inventory, POSTGRES, scope=[]))
     by_name = {i["name"]: i for i in report["not_migrated"]}
@@ -796,6 +851,14 @@ def test_postgres_triggers_and_routines_are_worded_for_postgres() -> None:
     assert (trigger["reason"], trigger["action"]) == trigger_finding_texts(is_postgres=True)
     assert (function["reason"], function["action"]) == routine_finding_texts(
         "function", is_postgres=True
+    )
+    assert (trigger["classification"], function["classification"]) == ("MANUAL", "MANUAL")
+    # An aggregate has no Aurora DSQL form: Unsupported, and never sent to
+    # pg_get_functiondef(), which refuses one.
+    aggregate = by_name["app.median(numeric)"]
+    assert aggregate["classification"] == "UNSUPPORTED"
+    assert (aggregate["reason"], aggregate["action"]) == unsupported_routine_finding_texts(
+        "aggregate"
     )
 
 

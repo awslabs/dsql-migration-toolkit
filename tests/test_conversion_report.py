@@ -1026,11 +1026,13 @@ def _mysql_report(fmt: str) -> str:
                 cr.NotMigratedKind.TRIGGER, "shop.trg_orders", cr.NotMigratedFrom.CONVERSION,
                 reason="This tool does not migrate triggers.",
                 action="Re-create it on Aurora DSQL after the data load.",
+                classification=Classification.MANUAL,
             ),
             cr.NotMigratedRecord(
                 cr.NotMigratedKind.EVENT, "shop.ev_purge", cr.NotMigratedFrom.CONVERSION,
                 reason="Aurora DSQL has no event scheduler.",
                 action="Schedule it outside the database.",
+                classification=Classification.UNSUPPORTED,
             ),
         ],
         column_exclusions=cr.ColumnExclusions(cr.ExclusionState.SET, (
@@ -1155,12 +1157,14 @@ def _postgres_report(fmt: str) -> str:
                 cr.NotMigratedKind.EXTENSION, "pgcrypto", cr.NotMigratedFrom.EVALUATION,
                 reason="Aurora DSQL does not support the extension.",
                 action="Replace its functions in the application.",
+                classification=Classification.MANUAL,
             ),
             cr.NotMigratedRecord(
                 cr.NotMigratedKind.ROW_LEVEL_SECURITY, "app.items",
                 cr.NotMigratedFrom.EVALUATION,
                 reason="Row-level security policies are not carried.",
                 action="Enforce the rule in the application.",
+                classification=Classification.UNSUPPORTED,
             ),
         ],
         column_exclusions=cr.ColumnExclusions(cr.ExclusionState.NONE),
@@ -1297,15 +1301,46 @@ def test_needs_attention_with_nothing_to_list_claims_only_what_it_checked() -> N
     assert _attention_tile(html_text) == (
         '<div class="tile tile-ok"><b>0</b>objects needing attention</div>'
     )
-    # Objects not migrated alone block, and the tile counts each of them.
+    # Objects not migrated are listed, and the tile counts each of them: in the warning
+    # tone when every one is Review needed (a trigger re-created by hand), ...
     trigger = cr.NotMigratedRecord(
-        cr.NotMigratedKind.TRIGGER, "shop.trg", cr.NotMigratedFrom.CONVERSION
+        cr.NotMigratedKind.TRIGGER, "shop.trg", cr.NotMigratedFrom.CONVERSION,
+        classification=Classification.MANUAL,
     )
     html_text = cr.render_report_html(
         cr.ReportHeader(MYSQL), [_one(plain)], not_migrated=[trigger, trigger]
     )
     assert "2 objects not migrated" in _attention(html_text)
-    assert _attention_tile(html_text).startswith('<div class="tile tile-bad"><b>2</b>')
+    assert _attention_tile(html_text).startswith('<div class="tile tile-warn"><b>2</b>')
+    # ... and blocking once one is Unsupported (an event: no Aurora DSQL form), which is
+    # also what a record that does not say is taken for.
+    event = cr.NotMigratedRecord(
+        cr.NotMigratedKind.EVENT, "shop.ev", cr.NotMigratedFrom.CONVERSION,
+        classification=Classification.UNSUPPORTED,
+    )
+    unsaid = cr.NotMigratedRecord(
+        cr.NotMigratedKind.EVENT, "shop.ev2", cr.NotMigratedFrom.CONVERSION
+    )
+    for blocker in (event, unsaid):
+        html_text = cr.render_report_html(
+            cr.ReportHeader(MYSQL), [_one(plain)], not_migrated=[trigger, blocker]
+        )
+        assert "2 objects not migrated" in _attention(html_text)
+        assert _attention_tile(html_text).startswith('<div class="tile tile-bad"><b>2</b>')
+    # Placed by that grade: after a table to review when all are Review needed, before it
+    # when one blocks (what blocks comes first).
+    check = TableDef(
+        name="shop.c", columns=[_pk(), ColumnDef(name="n", mysql_type="int")],
+        primary_key=["id"],
+        check_constraints=[CheckConstraintDef(name="chk_n", expression="(`n` > 0)")],
+    )
+    for not_migrated, objects_first in (([trigger], False), ([trigger, event], True)):
+        section = _attention(cr.render_report_html(
+            cr.ReportHeader(MYSQL), [_one(check)], not_migrated=not_migrated
+        ))
+        table_at = section.index('<a href="#t0001">shop.c</a>: Review needed')
+        objects_at = section.index("not migrated</a>")
+        assert (objects_at < table_at) is objects_first, section
 
 
 def _uuid_key_script() -> "tuple[TableDef, str]":

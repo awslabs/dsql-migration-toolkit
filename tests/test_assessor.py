@@ -200,9 +200,21 @@ def test_a_mysql_routine_is_review_needed_and_rewritten_in_plpgsql() -> None:
         "procedural SQL, so it has to be rewritten."
     )
     assert item.recommendation.startswith("Rewrite it in PL/pgSQL")
-    # A cursor loop has a PL/pgSQL form; only a HANDLER (no EXCEPTION blocks) does not.
-    assert "A cursor loop becomes a FOR ... IN query loop." in item.recommendation
-    assert "DECLARE ... HANDLER has no Aurora DSQL form" in item.recommendation
+    # A cursor loop and its NOT FOUND handler have a PL/pgSQL form (a FOR ... IN query
+    # loop), and an EXIT handler that only rolls back and re-signals is PL/pgSQL's default
+    # (the error aborts the transaction): only a handler that catches an error and carries
+    # on has none (no EXCEPTION blocks). Telling the user that every handler "moves to the
+    # application" sent the whole cursor-loop idiom out of the database.
+    assert (
+        "A cursor loop and its NOT FOUND handler become a FOR ... IN query loop"
+        in item.recommendation
+    )
+    assert "an EXIT handler that only rolls back and re-signals can go" in item.recommendation
+    assert (
+        "A handler that catches an error and carries on has no Aurora DSQL form"
+        in item.recommendation
+    )
+    assert "DECLARE ... HANDLER has no Aurora DSQL form" not in item.recommendation
     assert "3,000 rows" in item.recommendation
     assert "LANGUAGE SQL function" not in item.recommendation
 
@@ -814,6 +826,27 @@ def test_event_unsupported_rule_classifies_event_unsupported() -> None:
     assert item.kind == "EVENT"
     assert "EventBridge Scheduler" in item.recommendation
     assert "CALLs a PL/pgSQL procedure" in item.recommendation
+
+
+def test_event_finding_and_conversion_note_share_one_text() -> None:
+    """Evaluation's EVENT_UNSUPPORTED and Schema Conversion's note on the same event (which
+    the conversion report's "What to do" shows) read one shared pair: the conversion note
+    used to stop at "invoking a Lambda function", without Evaluation's CALL option."""
+    from dsql_migrator.core.assessor import EventRule, event_finding_texts
+    from dsql_migrator.core.converter import _object_reimplementation_notes
+
+    inventory = SourceInventory(
+        events=[ObjectRef(name="evt_nightly", object_type=ObjectType.EVENT)]
+    )
+    (finding,) = EventRule().evaluate(inventory)
+    assert (finding.risk, finding.recommendation) == event_finding_texts()
+    for is_postgres in (False, True):
+        ((name, classification, why, action),) = _object_reimplementation_notes(
+            inventory, is_postgres=is_postgres
+        )
+        assert (name, classification) == ("evt_nightly", Classification.UNSUPPORTED)
+        assert (why, action) == event_finding_texts()
+    assert "CALLs a PL/pgSQL procedure" in event_finding_texts()[1]
 
 
 def test_too_many_columns_rule_classifies_table_unsupported() -> None:

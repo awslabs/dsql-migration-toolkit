@@ -513,11 +513,17 @@ class AdditionalView:
 
 @dataclass(frozen=True)
 class NotMigratedRecord:
+    """An object the tool does not create. ``classification`` is its grade where it comes
+    from (Evaluation's, which Schema Conversion's note on it shares): MANUAL (Review
+    needed, e.g. a trigger or routine to re-create by hand) or UNSUPPORTED (no Aurora DSQL
+    form, e.g. an event), which is what blocks in the Needs attention list."""
+
     kind: NotMigratedKind
     name: str
     from_: NotMigratedFrom
     reason: Optional[str] = None
     action: Optional[str] = None
+    classification: Classification = Classification.UNSUPPORTED
 
 
 @dataclass(frozen=True)
@@ -2350,7 +2356,9 @@ def render_report_html(
     summary = ReportSummary()
     not_migrated = list(not_migrated)
     # Needs attention: what blocks first (not created, an Unsupported loss, a failed apply,
-    # the objects not migrated), then what to review; each object once, in report order.
+    # an object not migrated that is Unsupported), then what to review (a Review needed
+    # loss, a change since applied, objects not migrated that are all Review needed, such
+    # as triggers and routines to re-create by hand); each object once, in report order.
     to_fix: list[str] = []
     to_review: list[str] = []
 
@@ -2374,7 +2382,8 @@ def render_report_html(
     # The tile counts objects: each table or view listed, and every object not migrated.
     needing_attention = len(to_fix) + len(to_review) + len(not_migrated)
     if not_migrated:
-        to_fix.append(
+        blocks = any(r.classification is Classification.UNSUPPORTED for r in not_migrated)
+        (to_fix if blocks else to_review).append(
             f'<li><a href="#not-migrated">{_plural(len(not_migrated), "object")} not migrated</a>'
         )
     attention = [*to_fix, *to_review]
