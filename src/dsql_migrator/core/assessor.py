@@ -2933,20 +2933,22 @@ def check_multiple_source_databases(
     needed = len(source) + len(existing)
     if needed > _MAX_SCHEMAS_PER_DATABASE:
         return []
-    names = ", ".join(databases)
+    # Bounded: up to 1,000 databases fit the schema limit, and every name would land in
+    # the Evaluation row, the exported report and the AI DBA's prompt.
+    names = _first_names(databases)
     # Unless two database names agree in their first 63 bytes: those are ONE schema (and
     # their tables' clashes are reported as NAME_COLLISION).
     apart = len(source) == len(databases)
     items = [
         AssessmentItem(
-            object_name=f"{len(databases)} source databases",
+            object_name=f"{len(databases):,} source databases",
             rule_id="MULTIPLE_DATABASES",
             classification=Classification.AUTO,
             risk=(
-                f"The source spans {len(databases)} databases ({names}). Aurora DSQL has "
-                "one database per cluster, so Schema Conversion creates each of them as "
-                "its own schema in it (db.table becomes schema.table): nothing has to be "
-                "consolidated by hand"
+                f"The source spans {len(databases):,} databases ({names}). "
+                "Aurora DSQL has one database per cluster, so Schema Conversion creates "
+                "each of them as its own schema in it (db.table becomes schema.table): "
+                "nothing has to be consolidated by hand"
                 + (", and names cannot collide across databases." if apart else ".")
             ),
             recommendation=(

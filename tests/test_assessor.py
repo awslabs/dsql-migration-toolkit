@@ -2250,6 +2250,28 @@ def test_the_schemas_already_on_the_target_are_named_only_up_to_ten() -> None:
     assert len(item.risk) < 600
 
 
+def test_the_multi_database_note_names_only_ten_databases() -> None:
+    """At 1,000 databases the note fits the limit, and its risk text named every one.
+
+    Under the old 10-schema limit the note held at most ten names; at 1,000 it listed
+    all of them (some 24,000 characters) in the Evaluation row, the exported report and
+    the AI DBA's prompt. It lists ten and a count, and separates the counts.
+    """
+    (item,) = (
+        i
+        for i in _assess(_view_only_databases(1000)).items
+        if i.rule_id == "MULTIPLE_DATABASES"
+    )
+    assert item.object_name == "1,000 source databases"
+    assert item.risk.startswith(
+        "The source spans 1,000 databases (db0, db1, db2, db3, db4, db5, db6, db7, "
+        "db8, db9 and 990 more). "
+    )
+    assert "db10" not in item.risk
+    assert len(item.risk) < 400
+    assert "this migration needs 1,000" in item.recommendation
+
+
 def test_table_count_limit_counts_the_tables_already_on_the_target() -> None:
     """700 new tables into a cluster that already holds 400 others is 1,100 > 1,000."""
     source = SourceInventory(tables=[_table_with_pk(f"app.t{i}") for i in range(700)])
