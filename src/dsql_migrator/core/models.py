@@ -718,6 +718,9 @@ class ObjectRef(BaseModel):
     object_type: ObjectType
     unsupported_kind: Optional[str] = Field(
         default=None,
+        # Left out of the payload at its default, so a v0.1.591 build (extra="forbid") still
+        # loads every trigger, routine and event this version saved but such a routine.
+        exclude_if=lambda v: v is None,
         description=(
             "Set on a PostgreSQL routine Aurora DSQL cannot host, which is reported as a "
             "FUNCTION: the human label ``aggregate`` (pg_proc.prokind 'a') or ``window "
