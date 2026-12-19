@@ -214,8 +214,8 @@ The rest of what the conversion does:
   check option and `SQL SECURITY INVOKER` (on PostgreSQL its `check_option`,
   `security_invoker` and `security_barrier` options) are kept. A MySQL `WITH CHECK OPTION`
   on a view Aurora DSQL cannot write through (a join, `GROUP BY`, `DISTINCT`, an
-  aggregate, no plain column, …) is left out and flagged, and that view is read-only on
-  Aurora DSQL.
+  aggregate, no plain column, …), or on a view that reads such a view, is left out and
+  flagged, and that view is read-only on Aurora DSQL.
 - **Indexes** are created with the table, before any row loads (`CREATE INDEX ASYNC`;
   Aurora DSQL builds them in the background). MySQL FULLTEXT and SPATIAL indexes are not
   created, and a PostgreSQL GIN or GiST index becomes a btree that no longer serves its

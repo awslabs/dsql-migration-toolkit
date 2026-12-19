@@ -17,7 +17,8 @@ The Query Converter reads and rewrites a MySQL statement with it
 - the row-lock rewrite both converters share (:func:`rewrite_unsupported_lock_strength`);
 - the view conversion itself (:func:`_converted_mysql_view`, cached), with the view's
   check option and SQL SECURITY INVOKER as Aurora DSQL view options
-  (:func:`_mysql_view_writable_through`, :func:`view_check_option_note`).
+  (:func:`_mysql_view_writable_through`, :func:`view_check_option_note`; the views another
+  view reads that Aurora DSQL cannot write through, :func:`mysql_view_index`).
 
 It was split out of ``core/converter.py``, which re-exports every name defined here
 (private ones too), so ``from dsql_migrator.core.converter import ...`` keeps resolving.
@@ -32,7 +33,7 @@ import datetime
 import decimal
 import functools
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Any, Callable, Optional
 
 import sqlglot
@@ -838,10 +839,11 @@ _MYSQL_QUALIFIED_NAME = re.compile(r"`((?:[^`]|``)+)`\s*\.\s*`((?:[^`]|``)+)`")
 _MYSQL_QUOTED_NAME = re.compile(r"`((?:[^`]|``)+)`")
 
 
-def _mysql_view_reads(name: str, definition: str, views: "Mapping[str, str]") -> "set[str]":
+def _mysql_view_reads(name: str, definition: str, views: "Collection[str]") -> "set[str]":
     """The views of ``views`` (by name) a MySQL view's body names, as
     :func:`view_column_types` finds the tables it reads: `db`.`name`, and a bare `name` of
-    the view's own schema. A column spelled like a view is a false read, which only orders."""
+    the view's own schema. A column spelled like a view is a false read, which only orders
+    (and only widens the cache key of a conversion given the read-only views it reads)."""
     schema, _ = _split_qualified(name)
     found = {
         key
@@ -869,7 +871,23 @@ def mysql_type_index(
     column, and writes the clock it meets (``zone``: the source's, as convert_view is given
     it), as a view over the table does. Each view is typed after the views it reads, by the
     cached conversion :meth:`SchemaConverter.convert_view` then reuses; one whose body does
-    not convert, or whose columns cannot be told, gets no entry and is read untyped."""
+    not convert, or whose columns cannot be told, gets no entry and is read untyped. The
+    index of :func:`mysql_view_index`."""
+    return mysql_view_index(tables, views, zone)[0]
+
+
+def mysql_view_index(
+    tables: "Iterable[TableDef]",
+    views: "Iterable[ViewDef]" = (),
+    zone: "Optional[SourceZone]" = None,
+) -> "tuple[dict[str, tuple], frozenset[str]]":
+    """``(type index, read-only views)``: :func:`mysql_type_index`, and the names of the
+    MySQL views another view reads that Aurora DSQL cannot write through -- the converted
+    view fails :func:`_mysql_view_writable_through`, or the view it reads is one of these.
+    PostgreSQL judges only the view it creates: a check option over such a view is
+    accepted, and every write through it then fails, so its conversion leaves the option out
+    with a note (:func:`view_check_option_note`). One walk, each view after the views it
+    reads, for both."""
     index = table_type_index(tables)
     bodies = {
         view.name: (view.definition or "").strip()
@@ -879,6 +897,7 @@ def mysql_type_index(
     reads = {name: _mysql_view_reads(name, body, bodies) for name, body in bodies.items()}
     shifted = zone if zone is not None and zone.shifts else None
     done: set[str] = set()
+    read_only: set[str] = set()
     for start in sorted(set().union(*reads.values()) if reads else ()):
         if start in done:
             continue
@@ -901,10 +920,14 @@ def mysql_type_index(
                 body,
                 view_column_types(body, index, schema=_split_qualified(name)[0]),
                 shifted,
+                tuple(sorted(reads[name] & read_only)),
             )
             if converted is not None and converted[4]:
                 index[name] = (name, converted[4])
-    return index
+            # One whose body does not convert is the user's to rewrite: not judged.
+            if converted is not None and not converted[5]:
+                read_only.add(name)
+    return index, frozenset(read_only)
 
 
 def _type_source_items(entry: Optional[exp.Expression]) -> "list[exp.Expression]":
@@ -5137,15 +5160,25 @@ _MYSQL_CHECK_OPTION_RE = re.compile(
 )
 
 
-def view_check_option_note(kind: str) -> str:
+def view_check_option_note(kind: str, *, over_view: bool = False) -> str:
     """The view note for a MySQL ``WITH {kind} CHECK OPTION`` left out because Aurora DSQL
-    cannot write through the converted view (:func:`_mysql_view_writable_through`)."""
+    cannot write through the converted view (:func:`_mysql_view_writable_through`) --
+    ``over_view``: its own body is one it can write through, but the view that body reads is
+    not (:func:`mysql_view_index`)."""
+    why = (
+        "Aurora DSQL writes through a view over another view only where it can write "
+        "through that view too, and the view this one reads is not one it can write through "
+        "(a join, DISTINCT, GROUP BY, an aggregate, no column read straight from a table, or "
+        "a view over one of those)"
+        if over_view
+        else "Aurora DSQL accepts a check option only on a view it can write through -- one "
+        "table in FROM, at least one column read straight from it, and no join, DISTINCT, "
+        "GROUP BY, HAVING, LIMIT, set operation, aggregate or window function -- and this "
+        "view is not one"
+    )
     return (
         "MySQL checks each INSERT and UPDATE through this view against its WHERE clause "
-        f"(WITH {kind} CHECK OPTION). Aurora DSQL accepts a check option only on a view it "
-        "can write through -- one table in FROM, at least one column read straight from it, "
-        "and no join, DISTINCT, GROUP BY, HAVING, LIMIT, set operation, aggregate or window "
-        "function -- and this view is not one, so the clause is left out and on Aurora DSQL "
+        f"(WITH {kind} CHECK OPTION). {why}, so the clause is left out and on Aurora DSQL "
         "the view is read-only: write to its tables instead, and check the rule in the "
         "application where it matters."
     )
@@ -5158,7 +5191,9 @@ def _mysql_view_writable_through(select: exp.Expression) -> bool:
     plain column). A top-level SELECT with no WITH, one table in FROM and no join, nothing
     MySQL would materialize (:func:`_mysql_materializes`: DISTINCT, GROUP BY, HAVING, LIMIT,
     an aggregate or window of its own), and at least one output read straight from a
-    column. Judged on the converted body, as it is created."""
+    column. Judged on the converted body, as it is created; a view over a view is writable
+    through only where that view is too (:func:`mysql_view_index`), which PostgreSQL does
+    not check at the CREATE."""
     if not isinstance(select, exp.Select):
         return False
     if select.args.get("with_") or select.args.get("with") or select.args.get("joins"):
@@ -5174,6 +5209,13 @@ def _mysql_view_writable_through(select: exp.Expression) -> bool:
         or (isinstance(item, exp.Alias) and isinstance(item.this, exp.Column))
         for item in select.expressions
     )
+
+
+def _mysql_view_from_name(select: exp.Select) -> str:
+    """The inventory name (`db`.`name`) of the one table a view
+    :func:`_mysql_view_writable_through` reads, which may be another view."""
+    table = (select.args.get("from_") or select.args.get("from")).this
+    return f"{table.db}.{table.name}" if table.db else table.name
 
 
 def rewrite_unsupported_lock_strength(lock: exp.Lock) -> Optional[str]:
@@ -5218,14 +5260,16 @@ def _converted_mysql_view(
     definition: str,
     column_types: "tuple" = (),
     zone: "Optional[SourceZone]" = None,
+    read_only: "tuple[str, ...]" = (),
 ) -> "Optional[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]]":
     """``(target CREATE VIEW, calls left untranslated, date formats left with a MySQL
     token, what else is not faithful)`` for a MySQL view, or ``None`` when its body does
     not parse or render. Cached (:func:`_mysql_view_conversion`) by name, body, the column
-    types of what it reads and the source's time zone its clock is written in (``None``: the
-    session's; G149): Schema Conversion and Evaluation (VIEW_NOT_CONVERTED) convert the same
-    views."""
-    converted = _mysql_view_conversion(name, definition, column_types, zone)
+    types of what it reads, the source's time zone its clock is written in (``None``: the
+    session's; G149) and the views it reads that Aurora DSQL cannot write through
+    (``read_only``, sorted: :func:`mysql_view_index`): Schema Conversion and Evaluation
+    (VIEW_NOT_CONVERTED) convert the same views."""
+    converted = _mysql_view_conversion(name, definition, column_types, zone, read_only)
     return None if converted is None else converted[:4]
 
 
@@ -5235,10 +5279,12 @@ def _mysql_view_conversion(
     definition: str,
     column_types: "tuple" = (),
     zone: "Optional[SourceZone]" = None,
-) -> "Optional[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], Optional[tuple]]]":
-    """:func:`_converted_mysql_view`, and the view's columns' types: the
+    read_only: "tuple[str, ...]" = (),
+) -> "Optional[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], Optional[tuple], bool]]":
+    """:func:`_converted_mysql_view`, the view's columns' types -- the
     :meth:`_ColumnTypes.outputs` a view over this one is typed by (:func:`mysql_type_index`,
-    G188), None when they cannot be told."""
+    G188), None when they cannot be told -- and whether Aurora DSQL can write through the
+    converted view (:func:`mysql_view_index`)."""
     try:
         check = _MYSQL_CHECK_OPTION_RE.search(definition)
         check_kind = (check.group(1) or "CASCADED").upper() if check else None
@@ -5314,17 +5360,22 @@ def _mysql_view_conversion(
         issues.extend(inline_having_aliases(select))
         # Both as Aurora DSQL's view options (WITH (security_invoker=TRUE,
         # check_option=cascaded), live-probed). The check option only where Aurora DSQL can
-        # write through the converted view; elsewhere it refuses the CREATE VIEW.
+        # write through the converted view; elsewhere it refuses the CREATE VIEW -- or, over
+        # a view it cannot write through, creates it and refuses every write through it
+        # (PostgreSQL judges only the view it creates).
+        writable = _mysql_view_writable_through(select)
+        over_read_only = writable and _mysql_view_from_name(select) in read_only
+        writable = writable and not over_read_only
         options: list[exp.Expression] = []
         if invoker:
             options.append(exp.Property(this=exp.var("security_invoker"), value=exp.true()))
         if check_kind is not None:
-            if _mysql_view_writable_through(select):
+            if writable:
                 options.append(
                     exp.Property(this=exp.var("check_option"), value=exp.var(check_kind.lower()))
                 )
             else:
-                issues.append(view_check_option_note(check_kind))
+                issues.append(view_check_option_note(check_kind, over_view=over_read_only))
         # The name is QUOTED, like every table and index name the converter emits:
         # unquoted, Aurora DSQL folded it (``V_Orders`` became ``v_orders``, and a
         # view in schema ``MyApp`` landed in a different schema, ``myapp``), so it
@@ -5344,6 +5395,7 @@ def _mysql_view_conversion(
             tuple(misformatted),
             tuple(issues),
             outputs[0] if outputs else None,
+            writable,
         )
     except Exception:  # noqa: BLE001 - any parse/generation failure -> manual
         return None

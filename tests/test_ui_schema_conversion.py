@@ -3126,9 +3126,10 @@ def test_view_source_ddl_is_pretty_printed() -> None:
 
 
 def test_view_source_ddl_drops_server_metadata() -> None:
-    # ALGORITHM/DEFINER/SQL SECURITY is server bookkeeping irrelevant to the
+    # ALGORITHM, DEFINER and SQL SECURITY DEFINER are server bookkeeping irrelevant to the
     # conversion -- and sqlglot mangles DEFINER's backticks into double quotes when it
-    # round-trips them, which would show the user invalid MySQL.
+    # round-trips them, which would show the user invalid MySQL. SQL SECURITY INVOKER is
+    # kept: the conversion carries it (test_view_source_ddl_keeps_what_the_conversion_carries).
     from dsql_migrator.ui.schema_conversion import render_source_view_ddl
 
     out = render_source_view_ddl(ViewDef(name="v", definition=_RAW_VIEW))

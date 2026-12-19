@@ -2311,6 +2311,44 @@ def test_a_view_check_option_is_graded_by_what_the_conversion_does(
     assert "Rewrite the view's target DDL" not in note.recommendation, note.recommendation
 
 
+def test_a_check_option_over_a_join_view_is_graded_as_schema_conversion_leaves_it() -> None:
+    """Step 3 review: a check option over a view Aurora DSQL cannot write through (a join)
+    was kept and Evaluation said nothing, although every write through the view fails on
+    Aurora DSQL. Evaluation reads the views it cannot write through, as Schema Conversion
+    does, and gives the note with the advice for the application."""
+    from dsql_migrator.core.assessor import MySqlViewConversionRule
+    from dsql_migrator.core.models import SourceInventory, TableDef, ViewDef
+
+    header = "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW "
+    inventory = SourceInventory(
+        tables=[
+            TableDef(
+                name="shop.orders",
+                columns=[ColumnDef(name="id", mysql_type="bigint")],
+                primary_key=["id"],
+            )
+        ],
+        views=[
+            ViewDef(
+                name="shop.vj",
+                definition=header + "`vj` AS select `o`.`id` AS `id` from (`orders` `o` "
+                "join `orders` `p` on((`p`.`id` = `o`.`id`)))",
+            ),
+            ViewDef(
+                name="shop.v",
+                definition=header + "`v` AS select `vj`.`id` AS `id` from `vj` "
+                "where (`vj`.`id` > 0) WITH CASCADED CHECK OPTION",
+            ),
+        ],
+    )
+    (note,) = MySqlViewConversionRule().evaluate(inventory)
+    assert note.object.name == "shop.v"
+    assert note.classification is Classification.MANUAL
+    assert "(WITH CASCADED CHECK OPTION)" in note.risk and "read-only" in note.risk, note.risk
+    assert "view over another view" in note.risk, note.risk
+    assert "applies as converted" in note.recommendation, note.recommendation
+
+
 def test_the_numeric_precision_rule_uses_dsqls_documented_maximum() -> None:
     """The rule graded a storable numeric(40,10) UNSUPPORTED while the constant said 38.
 

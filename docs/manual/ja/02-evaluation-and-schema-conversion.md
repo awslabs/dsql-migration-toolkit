@@ -213,8 +213,8 @@ Data Migration の **Exclude tables & columns...** を使います
   PostgreSQL では、型が変わる列を読むビューに `VIEW_REMODELLED_COLUMN`)。ビューのチェックオプションと
   `SQL SECURITY INVOKER` (PostgreSQL では `check_option`・`security_invoker`・`security_barrier`
   オプション) は保持されます。Aurora DSQL がそのビューを通して書き込めない場合 (結合、`GROUP BY`、
-  `DISTINCT`、集約、通常の列がない場合など)、MySQL の `WITH CHECK OPTION` は省かれてフラグが付き、
-  そのビューは Aurora DSQL では読み取り専用になります。
+  `DISTINCT`、集約、通常の列がない場合など) や、そのようなビューを読むビューの場合、MySQL の
+  `WITH CHECK OPTION` は省かれてフラグが付き、そのビューは Aurora DSQL では読み取り専用になります。
 - **インデックス** はテーブルと一緒に、どの行もロードする前に作成されます (`CREATE INDEX ASYNC`。
   Aurora DSQL がバックグラウンドで構築します)。MySQL の FULLTEXT と
   SPATIAL のインデックスは作成されず、PostgreSQL の GIN や GiST のインデックスは btree

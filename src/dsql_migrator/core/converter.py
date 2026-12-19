@@ -200,6 +200,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     _mysql_quotient_digits,
     _mysql_select_options,
     _mysql_view_conversion,
+    _mysql_view_from_name,
     _mysql_view_reads,
     _mysql_view_writable_through,
     _never_null,
@@ -228,6 +229,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     _zone_instant,
     inline_having_aliases,
     mysql_type_index,
+    mysql_view_index,
     rewrite_mysql_expressions,
     rewrite_unsupported_lock_strength,
     table_type_index,
@@ -8219,11 +8221,12 @@ class SchemaConverter:
         remodellings = (
             pg_views_remodelling(inventory.views, inventory.tables) if is_postgres else {}
         )
-        # A MySQL view over a view reads that view's column types (G188).
-        table_index = (
-            table_type_index(inventory.tables)
+        # A MySQL view over a view reads that view's column types (G188), and is read-only
+        # on Aurora DSQL where that view is.
+        table_index, read_only_views = (
+            (table_type_index(inventory.tables), frozenset())
             if is_postgres
-            else mysql_type_index(inventory.tables, inventory.views, zone)
+            else mysql_view_index(inventory.tables, inventory.views, zone)
         )
         view_conversions = [
             self.convert_view(
@@ -8231,6 +8234,7 @@ class SchemaConverter:
                 tables=inventory.tables,
                 remodelling=remodellings.get(view.name),
                 table_index=table_index,
+                read_only_views=read_only_views,
                 source_zone=zone,
             )
             for view in inventory.views
@@ -8278,6 +8282,7 @@ class SchemaConverter:
         tables: "Sequence[TableDef]" = (),
         remodelling: "Optional[PgViewRemodelling]" = None,
         table_index: "Optional[Mapping[str, tuple]]" = None,
+        read_only_views: "Collection[str]" = (),
         source_zone: "Optional[SourceZone]" = None,
     ) -> ViewConversion:
         """Convert a single source view to a DSQL-compatible ``CREATE VIEW``.
@@ -8286,6 +8291,10 @@ class SchemaConverter:
         built once by a caller converting many views): a MySQL view's expressions are written by
         the types of the columns they read (a binary column's bytes, a CHAR(n) column's
         padding, a DATETIME in JSON).
+
+        ``read_only_views`` are the MySQL views another view reads that Aurora DSQL cannot
+        write through (:func:`mysql_view_index`, built once with ``table_index``): a check
+        option over one of them is left out with a note, as on a join.
 
         ``source_zone`` (default: the converter's own) is the source's time zone (G149): a
         MySQL view's clock -- NOW() and its synonyms, SYSDATE(), CURDATE(), CURTIME() -- is
@@ -8386,6 +8395,9 @@ class SchemaConverter:
             definition,
             view_column_types(definition, table_index, schema=schema_name),
             zone if zone is not None and zone.shifts else None,
+            tuple(sorted(_mysql_view_reads(view.name, definition, read_only_views)))
+            if read_only_views
+            else (),
         )
         if converted is None:
             return _manual_view_conversion(view.name, schema_ddls)

@@ -169,6 +169,100 @@ def test_check_option_is_left_out_where_aurora_dsql_cannot_write_through(body: s
     assert [note for note in issues if "CHECK OPTION" in note], issues
 
 
+def _app_view(name: str, body: str) -> "object":
+    """As SHOW CREATE VIEW stores it in single-database mode (the view's own tables bare)."""
+    from dsql_migrator.core.models import ViewDef
+
+    return ViewDef(
+        name=f"app.{name}",
+        definition=(
+            "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW "
+            f"`{name}` AS {body}"
+        ),
+    )
+
+
+def _views_over_views() -> "object":
+    """vj joins two tables (MySQL writes through it, Aurora DSQL does not); vplain reads vj
+    alone; vt reads one table. Each check-option view reads one of them."""
+    from dsql_migrator.core.models import ColumnDef, SourceInventory, TableDef
+
+    def table(name: str, *columns: str) -> TableDef:
+        return TableDef(
+            name=f"app.{name}",
+            columns=[ColumnDef(name=c, mysql_type="int", nullable=False) for c in columns],
+            primary_key=["id"],
+        )
+
+    return SourceInventory(
+        tables=[table("orders", "id", "cid"), table("customers", "id", "name")],
+        views=[
+            _app_view(
+                "vj",
+                "select `o`.`id` AS `id`,`c`.`name` AS `name` from (`orders` `o` join "
+                "`customers` `c` on((`c`.`id` = `o`.`cid`)))",
+            ),
+            _app_view(
+                "v2",
+                "select `vj`.`id` AS `id`,`vj`.`name` AS `name` from `vj` "
+                "where (`vj`.`id` > 0) WITH CASCADED CHECK OPTION",
+            ),
+            _app_view("vplain", "select `vj`.`id` AS `id` from `vj` where (`vj`.`id` > 5)"),
+            _app_view(
+                "v3",
+                "select `vplain`.`id` AS `id` from `vplain` where (`vplain`.`id` > 9) "
+                "WITH LOCAL CHECK OPTION",
+            ),
+            _app_view(
+                "vt", "select `orders`.`id` AS `id`,`orders`.`cid` AS `cid` from `orders`"
+            ),
+            _app_view(
+                "v4",
+                "select `vt`.`id` AS `id` from `vt` where (`vt`.`cid` > 0) "
+                "WITH CASCADED CHECK OPTION",
+            ),
+        ],
+    )
+
+
+def test_check_option_over_a_view_aurora_dsql_cannot_write_through_is_left_out() -> None:
+    """Step 3 review: PostgreSQL judges only the view it creates, so Aurora DSQL accepts
+    v2's check option over the join view vj -- and every INSERT and UPDATE through v2 then
+    fails. It was kept with no note (v2's own body reads one relation). Now a view over a
+    view Aurora DSQL cannot write through -- a join, or a view over one (v3 over vplain over
+    vj) -- loses the check option with the note, as a join does; one over a view it can
+    write through (v4 over vt) keeps it."""
+    from dsql_migrator.core.converter import SchemaConverter
+    from dsql_migrator.core.models import Classification, SourceType
+    from dsql_migrator.core.mysql_view_sql import view_check_option_note
+
+    result = SchemaConverter(source_type=SourceType.MYSQL).convert(_views_over_views())
+    views = {view.view: view for view in result.views}
+    for name, kind in (("app.v2", "CASCADED"), ("app.v3", "LOCAL")):
+        conversion = views[name]
+        assert conversion.auto_converted is True
+        assert "check_option" not in conversion.target_ddl, conversion.target_ddl
+        (warning,) = conversion.warnings
+        assert warning.classification is Classification.MANUAL
+        assert warning.message == view_check_option_note(kind, over_view=True)
+        assert "view over another view" in warning.message and "read-only" in warning.message
+    assert "WITH (\n  check_option=cascaded\n) AS" in views["app.v4"].target_ddl
+    assert views["app.v4"].warnings == []
+    assert all(views[name].warnings == [] for name in ("app.vj", "app.vplain", "app.vt"))
+
+
+def test_mysql_view_index_names_the_views_read_only_on_aurora_dsql() -> None:
+    """Only views another view reads, judged after what they read: vplain is read-only
+    because vj is; vt is not; v2 / v3 / v4 are read by no view."""
+    from dsql_migrator.core.mysql_view_sql import mysql_type_index, mysql_view_index
+
+    inventory = _views_over_views()
+    index, read_only = mysql_view_index(inventory.tables, inventory.views)
+    assert read_only == frozenset({"app.vj", "app.vplain"})
+    assert index == mysql_type_index(inventory.tables, inventory.views)
+    assert {"app.vj", "app.vplain", "app.vt"} <= set(index)
+
+
 def test_sql_security_invoker_becomes_security_invoker() -> None:
     """Left out, the view read its tables with its owner's privileges on Aurora DSQL: a
     user who may read the view would read those tables through it."""

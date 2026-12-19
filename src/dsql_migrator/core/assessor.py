@@ -2578,8 +2578,11 @@ class MySqlViewConversionRule(Rule):
         # as converted.
         advice = {
             VIEW_LOCK_REWRITTEN_NOTE: _VIEW_LOCK_REWRITTEN_ADVICE,
-            view_check_option_note("CASCADED"): _VIEW_CHECK_OPTION_ADVICE,
-            view_check_option_note("LOCAL"): _VIEW_CHECK_OPTION_ADVICE,
+            **{
+                view_check_option_note(kind, over_view=over_view): _VIEW_CHECK_OPTION_ADVICE
+                for kind in ("CASCADED", "LOCAL")
+                for over_view in (False, True)
+            },
         }
 
         # In the source's time zone, as Schema Conversion converts each view (G149): under
@@ -2589,15 +2592,19 @@ class MySqlViewConversionRule(Rule):
         findings: list[Finding] = []
         # With the tables' column types, and those of the views a view reads (G188), as
         # Schema Conversion converts each view (a binary column's bytes, a CHAR(n) column's
-        # padding): the two steps grade it alike.
-        from dsql_migrator.core.converter import mysql_type_index
+        # padding), and the views Aurora DSQL cannot write through (a check option over one
+        # is left out): the two steps grade it alike.
+        from dsql_migrator.core.converter import mysql_view_index
 
-        table_index = mysql_type_index(inventory.tables, inventory.views, zone)
+        table_index, read_only_views = mysql_view_index(inventory.tables, inventory.views, zone)
         for view in inventory.views:
             if getattr(view, "unsupported_kind", None) or not (view.definition or "").strip():
                 continue  # graded by VIEW_DEFINITION_UNREADABLE and the kind rules
             converted = converter.convert_view(
-                view, tables=inventory.tables, table_index=table_index
+                view,
+                tables=inventory.tables,
+                table_index=table_index,
+                read_only_views=read_only_views,
             )
             for warning in converted.warnings:
                 findings.append(
