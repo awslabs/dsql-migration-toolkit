@@ -620,8 +620,14 @@ _OUTER_LOCK = "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE {} FOR UPD
         # Controls, noted ROW_LOCK_OCC before too.
         ("b.x = 1", "b.x = 1"),
         ("b.x IN (1, 2)", "b.x IN (1, 2)"),
-        # b.x >= NULL AND b.x <= 2: the NULL arm is NULL, the other still needs b's row.
-        ("b.x BETWEEN NULL AND 2", "b.x BETWEEN NULL AND 2"),
+        # NOT b.x BETWEEN NULL AND 2 is b.x < NULL OR b.x > 2: PostgreSQL treats the NULL arm
+        # of a WHERE's OR as FALSE and drops it, leaving b.x > 2 (live, 2026-12-20: ran).
+        ("b.x NOT BETWEEN NULL AND 2", "NOT b.x BETWEEN NULL AND 2"),
+        ("b.x IN (a.y, NULL)", "b.x IN (a.y, NULL)"),
+        ("b.x IN (NULL) OR b.x = 2", "b.x IN (NULL) OR b.x = 2"),
+        ("(b.x = 1 AND NULL) OR b.y = 2", "(b.x = 1 AND NULL) OR b.y = 2"),
+        ("b.x = 1 OR NULL", "b.x = 1 OR NULL"),
+        ("b.x = NULLIF(b.y, NULL)", "b.x = NULLIF(b.y, NULL)"),
         # Final review follow-up. MySQL's DIV, and its / over two literals, are written with
         # PostgreSQL's strict div(); a NULLIF(divisor, 0) divisor counts for no table, but
         # the dividend does. The two DIV rows were noted ROW_LOCK_REFUSED.
@@ -634,9 +640,7 @@ _OUTER_LOCK = "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE {} FOR UPD
         ("b.x IN (NULL, NULL)", "b.x IN (NULL, NULL)"),
         ("b.x IN (1, NULL)", "b.x IN (1, NULL)"),
         ("NOT b.x IN (NULL, NULL)", "NOT b.x IN (NULL, NULL)"),
-        ("b.x NOT IN (a.y, NULL)", "NOT b.x IN (a.y, NULL)"),
         ("b.x IN (1)", "b.x IN (1)"),
-        ("b.x = NULLIF(NULL, a.y)", "b.x = NULLIF(NULL, a.y)"),
     ],
 )
 def test_mysql_lock_not_refused_through_a_strict_expression(where: str, fragment: str) -> None:
@@ -696,8 +700,16 @@ def test_mysql_lock_not_refused_when_an_inner_join_on_needs_the_row_through_arit
             "b.x / 0 = 1",
             "MOD(b.x, 0) = 1",
             "b.x % 0 = 1",
-            "b.x NOT BETWEEN NULL AND 2",
+            # PostgreSQL treats a NULL in a WHERE's AND / OR tree as FALSE (canonicalize_qual):
+            # an AND with a NULL arm is FALSE, a constant that needs no row (live,
+            # 2026-12-20: 0A000). b.x BETWEEN NULL AND 2 is b.x >= NULL AND b.x <= 2;
+            # NOT IN (a.y, NULL) is b.x <> a.y AND b.x <> NULL; NULLIF(NULL, y) is NULL.
+            "b.x BETWEEN NULL AND 2",
             "b.x BETWEEN NULL AND NULL",
+            "b.x NOT IN (a.y, NULL)",
+            "b.x = NULLIF(NULL, a.y)",
+            "b.x = 1 AND FALSE",
+            "b.x = 1 AND (b.y = NULL AND a.y = 2)",
             # Final review follow-up, the same fold: MySQL's division by 0 over two literals
             # is written DIV(x, NULLIF(0, 0)), its DIV and modulo by NULL NULLIF(NULL, 0),
             # and an IN list with one item that holds no column is a comparison with it
@@ -715,8 +727,6 @@ def test_mysql_lock_not_refused_when_an_inner_join_on_needs_the_row_through_arit
             "NOT (b.x IN (NULL))",
             "b.x IN (NULL) AND a.y = 1",
             "b.x IN (10 / 0)",
-            # x IN (y, NULL), with y a column, is x = y OR x = NULL: the NULL arm is NULL.
-            "b.x IN (a.y, NULL)",
             # Control: the divisor is written NULLIF(b.x, 0), which counts for no table.
             "a.y DIV b.x = 1",
             # Written b.x = NOT 1 IS TRUE, which Aurora DSQL reads as b.x = (NOT (1 IS

@@ -100,7 +100,7 @@ def test_the_outer_join_lock_verdicts_the_bullets_state() -> None:
     # Fixed (sub-bullet): these were called runnable and are now refused.
     for where in (
         "b.x = ALL (SELECT 1)", "b.x = 1 IS NULL", "b.x = NULL", "b.x IN (NULL)",
-        "b.x NOT BETWEEN NULL AND 2", "b.x = 10 / 0",
+        "b.x BETWEEN NULL AND 2", "b.x NOT IN (a.y, NULL)", "b.x = 10 / 0",
     ):
         assert _lock_codes(where) == [CODE_ROW_LOCK_REFUSED], where
     # Known issue: a function the tool does not count, and the null-tolerant ones.

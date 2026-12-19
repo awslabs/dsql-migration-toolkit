@@ -5498,11 +5498,13 @@ def _null_constant(node: Optional[exp.Expression]) -> bool:
     if isinstance(node, exp.Null):
         return True
     if isinstance(node, exp.Nullif):
+        # PostgreSQL folds NULLIF(NULL, y) to NULL whatever y is, and NULLIF(x, NULL) to x
+        # ("if either argument is NULL they can't be equal"; live: b.x = NULLIF(NULL, a.y)
+        # leaves the join outer).
+        if _null_constant(node.this):
+            return True
         value = _number(node.this)
-        if value is None:
-            # NULLIF(NULL, 0): both arguments are constants, so PostgreSQL folds it to NULL.
-            return _null_constant(node.this) and _number(node.expression) is not None
-        return value == _number(node.expression)
+        return value is not None and value == _number(node.expression)
     if isinstance(node, exp.Div) and node.args.get("safe"):
         divisor = node.expression
         return _number(divisor) == 0 or _null_constant(divisor) or _null_constant(node.this)
@@ -5539,9 +5541,63 @@ def _strict_value_rels(node: Optional[exp.Expression]) -> "set[str]":
         return set()
     if isinstance(node, exp.Div) and node.args.get("safe"):
         return _strict_value_rels(node.this)
+    if isinstance(node, exp.Nullif) and _null_constant(node.expression):
+        return _strict_value_rels(node.this)  # NULLIF(x, NULL) is folded to x
     if _strict_node(node):
         return set().union(*(_strict_value_rels(arg) for arg in node.iter_expressions()))
     return set()
+
+
+def _in_list_arms(condition: exp.In) -> "list[tuple[bool, set[str]]]":
+    """The comparisons PostgreSQL's transformAExprIn writes for ``x IN (list)``, OR'ed (AND'ed
+    for NOT IN), as ``(folds_to_null, tables)``. Items that hold no column become one
+    ``x = ANY (ARRAY[...])`` when there are more than one of them, strict on x; every other
+    item gets its own comparison, NULL when the item (or x) is a NULL constant: ``x IN (NULL)``
+    is ``x = NULL``, ``x IN (y, NULL)`` is ``x = y OR x = NULL``."""
+    value = condition.this
+    value_null = _null_constant(value)
+    rels = set() if value_null else _strict_value_rels(value)
+    items = condition.expressions
+    constants = [item for item in items if item.find(exp.Column) is None]
+    arms = []
+    if len(constants) > 1:
+        arms.append((value_null, rels))
+        items = [item for item in items if item.find(exp.Column) is not None]
+    for item in items:
+        null = value_null or _null_constant(item)
+        arms.append((null, set() if null else rels))
+    return arms
+
+
+def _false_in_where(condition: Optional[exp.Expression], negated: bool = False) -> bool:
+    """Whether PostgreSQL reduces the WHERE or ON ``condition`` to a FALSE or NULL constant
+    before it looks at the joins. eval_const_expressions folds a strict operator over a NULL
+    constant to NULL (:func:`_null_constant`), and canonicalize_qual then treats a NULL in a
+    WHERE or ON clause's AND / OR tree as FALSE: an OR drops it and an AND becomes FALSE. A
+    constant needs no table's row, so ``b.x BETWEEN NULL AND 2`` (``b.x >= NULL AND b.x <=
+    2``) leaves an outer join outer, while ``b.x NOT BETWEEN NULL AND 2`` (``b.x < NULL OR
+    b.x > 2``) is ``b.x > 2`` (live, Aurora DSQL, 2026-12-20)."""
+    if isinstance(condition, exp.Paren):
+        return _false_in_where(condition.this, negated)
+    if isinstance(condition, exp.Not):
+        return _false_in_where(condition.this, not negated)
+    if isinstance(condition, exp.Null):
+        return True
+    if isinstance(condition, exp.Boolean):
+        return condition.this == negated  # FALSE, or NOT TRUE
+    if isinstance(condition, (exp.And, exp.Or)):
+        sides = (_false_in_where(condition.left, negated), _false_in_where(condition.right, negated))
+        return any(sides) if isinstance(condition, exp.And) != negated else all(sides)
+    if isinstance(condition, exp.Between):
+        sides = [
+            _null_constant(condition.this) or _null_constant(condition.args.get(bound))
+            for bound in ("low", "high")
+        ]
+        return all(sides) if negated else any(sides)
+    if isinstance(condition, exp.In) and condition.args.get("query") is None:
+        nulls = [null for null, _rels in _in_list_arms(condition)]
+        return bool(nulls) and (any(nulls) if negated else all(nulls))
+    return _null_constant(condition)
 
 
 def _strict_rels(
@@ -5572,10 +5628,17 @@ def _strict_rels(
     if isinstance(condition, exp.Not):
         return _strict_rels(condition.this, top, not negated)
     if isinstance(condition, (exp.And, exp.Or)):
-        left = _strict_rels(condition.left, top, negated)
-        right = _strict_rels(condition.right, top, negated)
         conjunction = isinstance(condition, exp.And) != negated
-        return left | right if conjunction and top else left & right
+        sides = [condition.left, condition.right]
+        if top:
+            # A FALSE or NULL arm makes an AND FALSE and drops out of an OR
+            # (:func:`_false_in_where`).
+            kept = [side for side in sides if not _false_in_where(side, negated)]
+            if (conjunction and len(kept) < 2) or not kept:
+                return set()
+            sides = kept
+        rels = [_strict_rels(side, top, negated) for side in sides]
+        return set().union(*rels) if conjunction and top else set.intersection(*rels)
     if isinstance(condition, exp.Is) and isinstance(condition.expression, exp.Null):
         return _strict_value_rels(condition.this) if negated and top else set()  # IS NOT NULL
     if isinstance(condition, exp.Is) and isinstance(condition.expression, exp.Boolean):
@@ -5588,32 +5651,36 @@ def _strict_rels(
             # x IN (SELECT ...) is a semi-join on x; NOT x IN (SELECT ...) is true for a NULL
             # x when the subquery returns no row.
             return _strict_value_rels(condition.this) if top and not negated else set()
-        value = condition.this
-        items = condition.expressions
-        if sum(1 for item in items if item.find(exp.Column) is None) > 1:
-            # x IN (1, 2) is x = ANY (ARRAY[1, 2]), strict on its left operand only.
-            return _strict_value_rels(value)
-        # With one item that holds no column, PostgreSQL's transformAExprIn writes a
-        # comparison per item instead: x IN (y) is x = y, x IN (y, z) is x = y OR x = z
-        # (NOT IN: x <> y AND x <> z). An arm over a NULL constant (x IN (NULL) is x = NULL)
-        # is folded to NULL and counts for no table.
-        arms = [set() if _null_constant(item) else _strict_value_rels(value) for item in items]
-        if not arms:
-            return set()
-        if negated and top:
-            return set().union(*arms)
-        return set.intersection(*arms)
+        # x IN (list) is an OR of comparisons (NOT IN: an AND), one x = ANY (ARRAY[...]) for
+        # the items that hold no column when there are several (:func:`_in_list_arms`). A
+        # NULL arm drops out of the OR and makes the AND FALSE (:func:`_false_in_where`).
+        arms = _in_list_arms(condition)
+        if not top:
+            return set.intersection(*(rels for _null, rels in arms)) if arms else set()
+        if negated:
+            if not arms or any(null for null, _rels in arms):
+                return set()
+            return set().union(*(rels for _null, rels in arms))
+        kept = [rels for null, rels in arms if not null]
+        return set.intersection(*kept) if kept else set()
     if isinstance(condition, exp.Between):
         # x BETWEEN lo AND hi is x >= lo AND x <= hi; negated, x < lo OR x > hi. An arm with
-        # a NULL constant (x >= NULL) is NULL.
+        # a NULL constant (x >= NULL) is NULL, which makes the AND FALSE and drops out of the
+        # OR (:func:`_false_in_where`): x BETWEEN NULL AND 2 needs no row of x's table, and
+        # NOT x BETWEEN NULL AND 2 is x > 2.
         value = condition.this
-        low, high = (
-            set()
-            if _null_constant(value) or _null_constant(bound)
-            else _strict_value_rels(value) | _strict_value_rels(bound)
-            for bound in (condition.args.get("low"), condition.args.get("high"))
-        )
-        return low | high if top and not negated else low & high
+        arms = []
+        for bound in (condition.args.get("low"), condition.args.get("high")):
+            null = _null_constant(value) or _null_constant(bound)
+            arms.append(
+                (null, set() if null else _strict_value_rels(value) | _strict_value_rels(bound))
+            )
+        if not top:
+            return arms[0][1] & arms[1][1]
+        if not negated:
+            return set() if any(null for null, _rels in arms) else arms[0][1] | arms[1][1]
+        kept = [rels for null, rels in arms if not null]
+        return set.intersection(*kept) if kept else set()
     if _misread_is(condition):
         test = condition.expression
         if isinstance(test, exp.Not):
