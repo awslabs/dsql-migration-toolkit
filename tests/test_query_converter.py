@@ -19,6 +19,7 @@ import sqlglot
 from dsql_migrator.core.models import Classification
 from dsql_migrator.core.query_converter import (
     CODE_JSON_UNQUOTE_UNSUPPORTED,
+    CODE_MIXED_CASE_NAME,
     CODE_ON_DUPLICATE_KEY_UPDATE,
     CODE_PARSE_ERROR,
     CODE_ROW_LOCK_OCC,
@@ -1253,3 +1254,254 @@ def test_query_dialects_tokenize_as_their_base_dialects() -> None:
     ours, base = settings(_PostgresQueryDialect), settings(Postgres)
     assert ours.keys() == base.keys()
     assert {name for name in ours if ours[name] != base[name]} == {"UNICODE_START", "UNICODE_END"}
+
+
+# ---------------------------------------------------------------------------
+# A MySQL name PostgreSQL reserves (user, end, offset, do, ...) is written quoted
+# ---------------------------------------------------------------------------
+
+
+def test_a_mysql_column_named_user_is_quoted() -> None:
+    # It came back unchanged and AUTO: Aurora DSQL read it as the SQL function and returned
+    # the role's name instead of the column, and Test on target passed it.
+    result = _convert("SELECT user FROM accounts")
+    assert result.converted_sql == 'SELECT "user" FROM accounts'
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize("word", ["end", "offset", "do", "only", "some", "verbose", "session_user"])
+def test_a_mysql_name_postgresql_reserves_is_quoted(word: str) -> None:
+    # Unquoted, Aurora DSQL refused each as a syntax error (42601), or read session_user as
+    # the SQL function.
+    result = _convert(f"SELECT id, {word} FROM t")
+    assert result.converted_sql == f'SELECT id, "{word}" FROM t'
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+def test_a_label_after_as_is_left_as_written() -> None:
+    # Aurora DSQL takes a reserved word as the label after AS; the reference is quoted, and
+    # folded it names the same label.
+    result = _convert("SELECT id AS user FROM t ORDER BY user")
+    assert result.converted_sql == 'SELECT id AS user FROM t ORDER BY "user" NULLS FIRST'
+    assert result.classification is Classification.AUTO
+    assert _convert("SELECT x end FROM t").converted_sql == "SELECT x AS end FROM t"
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT x FROM user", 'SELECT x FROM "user"'),
+        ("SELECT do.x FROM t AS do", 'SELECT "do".x FROM t AS "do"'),
+        (
+            "WITH user AS (SELECT 1 AS x) SELECT x FROM user",
+            'WITH "user" AS (SELECT 1 AS x) SELECT x FROM "user"',
+        ),
+        ("SELECT a FROM t JOIN u USING (user)", 'SELECT a FROM t JOIN u USING ("user")'),
+        ("SELECT x FROM (SELECT 1 AS x) AS a (user)", 'SELECT x FROM (SELECT 1 AS x) AS a("user")'),
+        ("SELECT d.do FROM (SELECT 1 AS do) AS d", 'SELECT d."do" FROM (SELECT 1 AS do) AS d'),
+        ("SELECT * FROM user.end", 'SELECT * FROM "user"."end"'),
+        (
+            "SELECT session_user, current_schema FROM t",
+            'SELECT "session_user", "current_schema" FROM t',
+        ),
+    ],
+)
+def test_a_reserved_name_is_quoted_wherever_it_names_something(sql: str, expected: str) -> None:
+    result = _convert(sql)
+    assert result.converted_sql == expected
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # MySQL matches the label whatever its case; Aurora DSQL names it "User".
+        (
+            "SELECT id AS `User` FROM t ORDER BY user",
+            'SELECT id AS "User" FROM t ORDER BY "User" NULLS FIRST',
+        ),
+        (
+            "SELECT d.user FROM (SELECT `User` FROM t) d",
+            'SELECT d."User" FROM (SELECT "User" FROM t) AS d',
+        ),
+    ],
+)
+def test_a_reference_to_a_quoted_label_is_quoted_as_the_label(sql: str, expected: str) -> None:
+    assert _convert(sql).converted_sql == expected
+
+
+def test_a_reserved_name_in_a_lock_of_list_is_quoted() -> None:
+    result = _convert("SELECT a FROM t AS end FOR UPDATE OF end")
+    assert result.converted_sql == 'SELECT a FROM t AS "end" FOR UPDATE OF "end"'
+    assert [w.code for w in result.warnings] == [CODE_ROW_LOCK_OCC]
+
+
+def test_a_reserved_name_in_dml_is_quoted() -> None:
+    result = _convert("UPDATE accounts SET user = 'x' WHERE end = 1")
+    assert result.converted_sql == "UPDATE accounts SET \"user\" = 'x' WHERE \"end\" = 1"
+    assert result.classification is Classification.AUTO
+    result = _convert(
+        "INSERT INTO accounts (id, user) VALUES (1, 'a') "
+        "ON DUPLICATE KEY UPDATE user = VALUES(user)"
+    )
+    assert '(id, "user")' in result.converted_sql
+    assert 'SET "user" = EXCLUDED."user"' in result.converted_sql
+    assert _codes(result) == {CODE_ON_DUPLICATE_KEY_UPDATE}
+
+
+def test_a_reserved_name_with_upper_case_is_quoted_and_still_noted() -> None:
+    result = _convert("SELECT End FROM t")
+    assert result.converted_sql == 'SELECT "end" FROM t'
+    assert CODE_MIXED_CASE_NAME in _codes(result)
+    assert result.classification is Classification.MANUAL
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # SET x = DEFAULT's keyword, which sqlglot reads as a column: DEFAULT is a MySQL word.
+        ("UPDATE t SET x = DEFAULT", "UPDATE t SET x = DEFAULT"),
+        ("SELECT a FROM t LIMIT 5 OFFSET 2", "SELECT a FROM t LIMIT 5 OFFSET 2"),
+        ("SELECT CASE WHEN a THEN 1 END FROM t", "SELECT CASE WHEN a THEN 1 END FROM t"),
+        ("SELECT `user` FROM t", 'SELECT "user" FROM t'),
+        ("SELECT name, value FROM t", "SELECT name, value FROM t"),
+    ],
+)
+def test_keywords_and_other_names_are_left_as_before(sql: str, expected: str) -> None:
+    assert _convert(sql).converted_sql == expected
+    # The function and the keyword stay what they are.
+    assert _convert("SELECT USER(), CURRENT_USER").converted_sql == "SELECT USER(), CURRENT_USER"
+
+
+def test_a_postgresql_source_reserved_name_is_left_as_written() -> None:
+    # PostgreSQL's own SQL: an unquoted user there is the function the application means.
+    result = _convert_as("postgres", "SELECT user FROM t")
+    assert result.converted_sql == "SELECT user FROM t"
+    assert result.classification is Classification.AUTO
+
+
+def test_the_reserved_names_quoted_are_postgresql_reserved_words_mysql_takes() -> None:
+    from sqlglot.dialects.mysql import MySQL
+
+    from dsql_migrator.core.query_converter import (
+        _MYSQL_NAMES_POSTGRES_RESERVES,
+        _POSTGRES_RESERVED_WORDS,
+    )
+
+    assert _MYSQL_NAMES_POSTGRES_RESERVES <= _POSTGRES_RESERVED_WORDS
+    assert "default" not in _MYSQL_NAMES_POSTGRES_RESERVES
+    mysql_reserved = {word.lower() for word in MySQL.Generator.RESERVED_KEYWORDS}
+    only_from_8_0 = {"window", "lateral", "except", "intersect"}
+    assert not (_MYSQL_NAMES_POSTGRES_RESERVES - only_from_8_0) & mysql_reserved
+    assert _MYSQL_NAMES_POSTGRES_RESERVES == (
+        _POSTGRES_RESERVED_WORDS - mysql_reserved
+    ) | only_from_8_0
+
+
+def test_a_having_label_named_by_a_reserved_word_is_still_inlined() -> None:
+    # The quoting runs after the HAVING inlining, which matches the label unquoted.
+    result = _convert("SELECT COUNT(*) AS end FROM t GROUP BY a HAVING end > 1")
+    assert result.converted_sql == "SELECT COUNT(*) AS end FROM t GROUP BY a HAVING COUNT(*) > 1"
+    assert result.classification is Classification.AUTO
+
+
+# The Evaluation inventory spells a column User: Schema Conversion keeps it so ("User"), so a
+# reference to it is quoted as the inventory spells it.
+
+
+def _inventory_converter() -> QueryConverter:
+    from dsql_migrator.core.converter import table_type_index
+    from dsql_migrator.core.models import ColumnDef, TableDef
+    from dsql_migrator.core.query_converter import table_column_names
+
+    tables = [
+        TableDef(
+            name=f"shop.{name}",
+            columns=[ColumnDef(name=column, mysql_type="int") for column in columns],
+            primary_key=[columns[0]],
+        )
+        for name, columns in {
+            "accounts": ("id", "User", "End"),
+            "logins": ("id", "account_id", "user"),
+        }.items()
+    ]
+    return QueryConverter(
+        column_types=tuple(table_type_index(tables).values()),
+        column_names=table_column_names(tables),
+    )
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT user FROM accounts", 'SELECT "User" FROM accounts'),
+        ("SELECT a.user, a.end FROM accounts a", 'SELECT a."User", a."End" FROM accounts AS a'),
+        ("SELECT user FROM logins", 'SELECT "user" FROM logins'),
+        (
+            "SELECT user FROM accounts ORDER BY user",
+            'SELECT "User" FROM accounts ORDER BY "User" NULLS FIRST',
+        ),
+        (
+            "UPDATE accounts SET user = 'x' WHERE end = 1",
+            "UPDATE accounts SET \"User\" = 'x' WHERE \"End\" = 1",
+        ),
+        # Through a derived table or a CTE that puts the column out.
+        (
+            "SELECT d.user FROM (SELECT user FROM accounts) d",
+            'SELECT d."User" FROM (SELECT "User" FROM accounts) AS d',
+        ),
+        (
+            "WITH c AS (SELECT user FROM accounts) SELECT c.user FROM c",
+            'WITH c AS (SELECT "User" FROM accounts) SELECT c."User" FROM c',
+        ),
+    ],
+)
+def test_a_reserved_column_is_quoted_as_the_inventory_spells_it(sql: str, expected: str) -> None:
+    result = _inventory_converter().convert(sql)
+    assert result.converted_sql == expected
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+def test_an_insert_column_is_quoted_as_the_inventory_spells_it() -> None:
+    result = _inventory_converter().convert(
+        "INSERT INTO accounts (id, user) VALUES (1, 'a') "
+        "ON DUPLICATE KEY UPDATE user = VALUES(user)"
+    )
+    assert '(id, "User")' in result.converted_sql
+    assert 'SET "User" = EXCLUDED."User"' in result.converted_sql
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # A table the inventory lacks, or two tables holding the name: folded, as without one.
+        ("SELECT user FROM other", 'SELECT "user" FROM other'),
+        (
+            "SELECT user FROM accounts JOIN other ON 1 = 1",
+            'SELECT "user" FROM accounts JOIN other ON 1 = 1',
+        ),
+        (
+            "SELECT user FROM accounts JOIN logins ON 1 = 1",
+            'SELECT "user" FROM accounts JOIN logins ON 1 = 1',
+        ),
+        # A * whose columns are not followed, and a label after AS.
+        (
+            "SELECT d.user FROM (SELECT * FROM accounts) d",
+            'SELECT d."user" FROM (SELECT * FROM accounts) AS d',
+        ),
+        (
+            "SELECT id AS user FROM accounts ORDER BY user",
+            'SELECT id AS user FROM accounts ORDER BY "user" NULLS FIRST',
+        ),
+        (
+            "SELECT d.user FROM (SELECT id AS user FROM accounts) d",
+            'SELECT d."user" FROM (SELECT id AS user FROM accounts) AS d',
+        ),
+    ],
+)
+def test_a_reserved_column_the_inventory_cannot_spell_is_folded(sql: str, expected: str) -> None:
+    assert _inventory_converter().convert(sql).converted_sql == expected

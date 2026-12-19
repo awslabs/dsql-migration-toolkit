@@ -17,6 +17,11 @@ What it does:
   ``INSERT ... ON DUPLICATE KEY UPDATE`` idiom is rewritten to
   ``INSERT ... ON CONFLICT DO UPDATE SET`` with ``VALUES(col)`` references
   rewritten to ``EXCLUDED.col``.
+- **Reserved names:** an unquoted MySQL name that PostgreSQL reserves (``user``, ``end``,
+  ``offset``, ``do``, ...), which Aurora DSQL refuses unquoted or, for ``user``, reads as
+  the SQL function, is written quoted: in lower case, or as the Evaluation inventory spells
+  the column. A label after ``AS`` is left as written (see
+  :func:`_quote_postgres_reserved_names`).
 - **Row locks** (Requirement 4.2): Aurora DSQL runs ``SELECT ... FOR UPDATE`` (with
   any WHERE clause, across joins) and ``FOR KEY SHARE`` but takes no locks: it checks
   the selected rows at COMMIT and fails the transaction with SQLSTATE 40001 on a
@@ -2309,6 +2314,100 @@ def _explain_warning(tree: exp.Expression) -> "Optional[QueryWarning]":
     )
 
 
+def _quote_postgres_reserved_names(
+    tree: exp.Expression,
+    table_spellings: "Optional[Callable[[exp.Table], Optional[frozenset]]]" = None,
+) -> None:
+    """Each unquoted MySQL name PostgreSQL reserves (``_MYSQL_NAMES_POSTGRES_RESERVES``)
+    written quoted, in place: as written, Aurora DSQL refused it (42601: SELECT end FROM t) or
+    read it as the SQL function (SELECT user FROM accounts returned the role's name). It is
+    written in lower case, the name Schema Conversion gives a column the source spells so --
+    or, for a column ``table_spellings`` (the Evaluation inventory) spells otherwise, as it
+    spells it, and for a reference to a quoted label as the label (:func:`_column_spelling`).
+    A label after AS (SELECT id AS user), which Aurora DSQL takes as written, is left so.
+    MySQL only, and last of its passes: the checks before it read whether a name is quoted."""
+    found = [
+        ident
+        for ident in tree.find_all(exp.Identifier)
+        if not ident.quoted
+        and pg_fold_unquoted(ident.name) in _MYSQL_NAMES_POSTGRES_RESERVES
+        and not (isinstance(ident.parent, exp.Alias) and ident.arg_key == "alias")
+    ]
+    if not found:
+        return
+    memo: dict = {}
+    scopes = _Scopes(tree, None, table_spellings)
+    # Every spelling first: one name's is read through another's (a derived table's output).
+    spelled = [(ident, _column_spelling(ident, scopes, memo)) for ident in found]
+    for ident, spelling in spelled:
+        ident.set("this", spelling or pg_fold_unquoted(ident.name))
+        ident.set("quoted", True)
+
+
+def _column_spelling(ident: exp.Identifier, scopes: "_Scopes", memo: dict) -> "Optional[str]":
+    """How Aurora DSQL names the column ``ident`` names (MySQL's names have no case), when it
+    can mean one spelling only: a column of a real table the Evaluation inventory lists, as
+    the inventory spells it; a derived table's or CTE's output, as it puts it out; and in
+    ORDER BY / GROUP BY / HAVING a select-list label, as PostgreSQL names it. Else ``None`` (a
+    table the inventory lacks, a ``*``, a name two spellings may mean). An INSERT's column
+    list, its ON CONFLICT's SET and EXCLUDED name its target's columns. Memoized."""
+    if id(ident) in memo:
+        return memo[id(ident)]
+    memo[id(ident)] = None  # a CTE whose output reads itself stays unknown
+    fold = pg_fold_unquoted(ident.name)
+    parent = ident.parent
+    items: "Optional[list]" = None
+    spellings: set = set()
+    if isinstance(parent, exp.Schema) and isinstance(parent.parent, exp.Insert):
+        items = [parent.this] if ident.arg_key == "expressions" else None
+    elif isinstance(parent, exp.Join) and ident.arg_key == "using":
+        items = [item for side in scopes.operands(parent) for item in side]
+    elif isinstance(parent, exp.Column) and ident.arg_key == "this" and not parent.args.get("db"):
+        scope = scopes.scope_of(parent)
+        qualifier = parent.args.get("table")
+        if isinstance(scope, exp.Insert):
+            target = scope.this.this if isinstance(scope.this, exp.Schema) else scope.this
+            if qualifier is None or _key(qualifier) in ("excluded", _item_key(target)):
+                items = [target]
+        elif qualifier is not None:
+            item = scopes.bound(scope, _key(qualifier)) if scope is not None else None
+            items = [item] if item is not None else None
+        elif scope is not None:
+            # In ORDER BY / GROUP BY / HAVING a select-list label's, as PostgreSQL names it.
+            if scopes.in_alias_clause(parent):
+                spellings = {k for k in scopes.labels(parent) if pg_fold_unquoted(k) == fold}
+            on = scopes.on_of(parent)
+            if spellings:
+                items = []
+            elif on is not None:
+                items = [item for side in scopes.operands(on) for item in side]
+            else:
+                items = scopes.items(scope)
+    for item in items or ():
+        known = scopes.spelled(item)
+        if known is not None:
+            spellings.update(name for name in known if pg_fold_unquoted(name) == fold)
+            continue
+        outputs = scopes.source_outputs(item)
+        if outputs is None:
+            return None  # a real table the inventory lacks: it may hold the name, in any case
+        labels = [
+            label for label in _star_labels(item, scopes) if pg_fold_unquoted(label.name) == fold
+        ]
+        if not labels and isinstance(outputs, _OpenOutputs):
+            return None  # its * may bring the name
+        for label in labels:
+            if label.quoted:
+                spellings.add(label.name)
+            elif isinstance(label.parent, exp.Column) and label.arg_key == "this":
+                spellings.add(_column_spelling(label, scopes, memo) or fold)
+            else:
+                spellings.add(fold)  # a label after AS, or a column list's: folded
+    result = spellings.pop() if len(spellings) == 1 else None
+    memo[id(ident)] = result
+    return result
+
+
 def table_column_names(tables: "Sequence") -> "tuple[tuple[str, tuple[str, ...]], ...]":
     """``((table, (column, ...)), ...)``: the Evaluation inventory's tables' columns as the
     source spells them -- Schema Conversion keeps each so, quoted, so they are Aurora DSQL's
@@ -2367,6 +2466,19 @@ _POSTGRES_RESERVED_WORDS = frozenset(
     only or order outer overlaps placing primary references returning right select
     session_user similar some symmetric system_user table tablesample then to trailing true
     union unique user using variadic verbose when where window with
+    """.split()
+)
+
+# The words of _POSTGRES_RESERVED_WORDS that MySQL takes as an unquoted name: those minus
+# MySQL's reserved words (sqlglot's MySQL.Generator.RESERVED_KEYWORDS), plus window, lateral,
+# except and intersect, which MySQL reserves only from 8.0. Not the whole list: sqlglot reads
+# a MySQL keyword as a column at times (SET x = DEFAULT), and quoted it would be a name.
+_MYSQL_NAMES_POSTGRES_RESERVES = frozenset(
+    """
+    analyse any array asymmetric authorization cast collation concurrently current_catalog
+    current_role current_schema deferrable do end freeze full ilike initially isnull notnull
+    offset only overlaps placing returning session_user similar some symmetric system_user
+    tablesample user variadic verbose window lateral except intersect
     """.split()
 )
 
@@ -2713,11 +2825,8 @@ class QueryConverter:
             # Before anything reads a hint's content as calls or names.
             settings = _drop_optimizer_hints(tree)
             # On the SOURCE's names, before a rewrite adds its own (EXCLUDED.col).
-            scopes = _Scopes(
-                tree,
-                _inventory_columns(self._column_types),
-                _inventory_columns(self._column_names, spelled=True),
-            )
+            spellings = _inventory_columns(self._column_names, spelled=True)
+            scopes = _Scopes(tree, _inventory_columns(self._column_types), spellings)
             mismatched: list[str] = []
             natural: list[str] = []
             shadowed: list[tuple[str, str]] = []
@@ -2768,6 +2877,9 @@ class QueryConverter:
             for found in (_rewrite_with_rollup(tree), _user_variable_warning(tree)):
                 if found is not None:
                     warnings.append(found)
+            # After every check that reads whether a name is quoted (mixed case, a quote
+            # mismatch, case-only aliases, the HAVING inlining).
+            _quote_postgres_reserved_names(tree, spellings)
         # Last, on the converted tree PostgreSQL will read, and before the render, so a
         # rewritten lock strength reaches the converted SQL.
         warnings.extend(_row_lock_warnings(tree, is_postgres=self._is_postgres))
