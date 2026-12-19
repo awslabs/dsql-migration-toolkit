@@ -3283,6 +3283,7 @@ def cdc_pre_load_network_type_warning(
     applied: "Optional[Mapping[str, object]]" = None,
     live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
     uncaptured: "Optional[Mapping[str, Iterable[str]]]" = None,
+    inventory=None,
 ) -> "Optional[tuple[str, str]]":
     """``(header, body)`` of what Full load + CDC says before its load when ``table_names``
     (the load's selection) holds a table the CDC infrastructure the next CDC operation judges
@@ -3307,6 +3308,11 @@ def cdc_pre_load_network_type_warning(
     registers the bundled plugin, which streams it -- so ``planned`` (taken for the shared
     gate, ``_pre_load_cdc_warning``) changes nothing: in practice only a stack deployed before
     the load, on an older plugin, is warned about.
+
+    ``inventory`` (the source's) names a reloaded table whose PostgreSQL inet primary key is a
+    character column (:func:`cdc_inet_text_key_tables` with ``either``, as the inet-key
+    warning on the same card judges it): kept as it is, CDC would not find the rows this load
+    writes, so its sentence does not say to load it without re-creating it.
     """
     from dsql_migrator.core.cdc import (
         CDC_NETWORK_TYPE_REMEDY,
@@ -3326,14 +3332,22 @@ def cdc_pre_load_network_type_warning(
     )
     catalog = set(by_catalog)
     reloaded = [t for t in by_ddl if t not in catalog]
+    inet_keyed = {
+        table for table, _column, _type in cdc_inet_text_key_tables(
+            reloaded, inventory=inventory, applied=applied,
+            live_column_types=live_column_types, either=True,
+        )
+    } if reloaded else set()
     refusal = network_type_plugin_refusal(by_catalog, sink_plugin=sink_plugin)
     if refusal is not None:
         facts = refusal.removesuffix(CDC_NETWORK_TYPE_REMEDY).rstrip()
-        more = network_type_reload_sentence(reloaded)
+        more = network_type_reload_sentence(reloaded, inet_keyed=inet_keyed)
         if more:
             facts = f"{facts} {more}"
     else:
-        facts = network_type_reload_sentence(reloaded, sink_plugin=sink_plugin, opening=True)
+        facts = network_type_reload_sentence(
+            reloaded, sink_plugin=sink_plugin, opening=True, inet_keyed=inet_keyed
+        )
         if facts is None:
             return None
     return (

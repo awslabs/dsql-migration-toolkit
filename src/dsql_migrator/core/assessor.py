@@ -592,6 +592,15 @@ class ForeignKeyRule(Rule):
 # silently dropped (an invisible truncation would be its own false reassurance).
 _MAX_CHECKS_SHOWN = 6
 _MAX_VIEW_MATCHES_SHOWN = 6
+# After the linter's row-lock advice (keep the clause): a lock PostgreSQL's locking rules,
+# and so Aurora DSQL, refuse as written fails whatever its strength, and the view's
+# conversion note (VIEW_NOT_CONVERTED, from row_lock_refusal) says how to change it.
+_VIEW_REFUSED_LOCK_CAVEAT = (
+    " Where Schema Conversion notes that this view's row lock fails on Aurora DSQL as "
+    "converted (with an aggregate, GROUP BY, DISTINCT, a window function or a UNION, in a "
+    "subquery in FROM with one of them, or on the nullable side of an outer join), change "
+    "the view's target DDL as that note says instead."
+)
 
 
 class CheckConstraintRule(Rule):
@@ -2634,7 +2643,9 @@ class ViewCompatibilityRule(Rule):
     each view's SELECT body; a view that matches any anti-pattern is flagged ``MANUAL``
     for review, its recommendation the linter's own advice for each match (a row lock is
     kept: Aurora DSQL runs ``FOR UPDATE``, and Schema Conversion writes ``LOCK IN SHARE
-    MODE`` as one). Views with a clean (or empty) definition stay ``AUTO``.
+    MODE`` as one), which for a row lock defers to the view's conversion note where that
+    says Aurora DSQL refuses the lock as written (``_VIEW_REFUSED_LOCK_CAVEAT``). Views with
+    a clean (or empty) definition stay ``AUTO``.
     """
 
     rule_id = "VIEW_UNSUPPORTED_SQL"
@@ -2697,7 +2708,16 @@ class ViewCompatibilityRule(Rule):
                     ),
                     # Each match's own action: "rewrite the view to avoid them" contradicted
                     # the row-lock advice, which is to keep the clause.
-                    recommendation=" ".join(actions[:_MAX_VIEW_MATCHES_SHOWN]),
+                    recommendation=" ".join(actions[:_MAX_VIEW_MATCHES_SHOWN])
+                    + (
+                        _VIEW_REFUSED_LOCK_CAVEAT
+                        if any(
+                            getattr(getattr(m, "pattern", None), "value", None)
+                            == "PESSIMISTIC_LOCK"
+                            for m in matches
+                        )
+                        else ""
+                    ),
                     effort=EffortLevel.MEDIUM,
                 )
             )

@@ -14,7 +14,9 @@ The Query Converter reads and rewrites a MySQL statement with it
 - the call rewrites (:func:`_rewrite_mysql_calls`), the HAVING alias inlining
   (:func:`inline_having_aliases`) and the JSON extract unquoting
   (:func:`unquote_json_extracts`);
-- the row-lock rewrite both converters share (:func:`rewrite_unsupported_lock_strength`);
+- the row-lock rewrite and check both converters share
+  (:func:`rewrite_unsupported_lock_strength`, :func:`row_lock_refusal`,
+  :func:`view_lock_refused_note`);
 - the view conversion itself (:func:`_converted_mysql_view`, cached), with the view's
   check option and SQL SECURITY INVOKER as Aurora DSQL view options
   (:func:`_mysql_view_writable_through`, :func:`view_check_option_note`; the views another
@@ -34,7 +36,7 @@ import decimal
 import functools
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 import sqlglot
 from sqlglot import exp
@@ -5234,6 +5236,398 @@ def rewrite_unsupported_lock_strength(lock: exp.Lock) -> Optional[str]:
     return was
 
 
+# --- Row locks PostgreSQL, and so Aurora DSQL, refuses as written ------------------------
+# MySQL takes each lock below; PostgreSQL's locking rules, which Aurora DSQL follows, refuse
+# it (0A000). The Query Converter's ROW_LOCK_REFUSED note and a MySQL view's note (Schema
+# Conversion, and Evaluation's VIEW_NOT_CONVERTED) share this check, so the two steps agree.
+
+
+def _locked_query(lock: exp.Lock) -> exp.Expression:
+    """The query a lock clause is on: its parent, a parenthesized query's inner one."""
+    query = lock.parent
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    return query
+
+
+def _in_set_operation(lock: exp.Lock) -> bool:
+    """Whether ``lock`` is on a set operation, or on an arm of one -- sqlglot hangs the
+    FOR UPDATE that ends ``... UNION SELECT ... FOR UPDATE`` on the last arm, and an arm may
+    be parenthesized (``(SELECT ... FOR UPDATE) UNION ...``)."""
+    if isinstance(_locked_query(lock), exp.SetOperation):
+        return True
+    node = lock.parent
+    while isinstance(node.parent, exp.Subquery) and not node.parent.alias:
+        node = node.parent
+    return isinstance(node.parent, exp.SetOperation)
+
+
+def _aggregates_rows(select: exp.Select) -> bool:
+    """Whether PostgreSQL refuses a row lock on ``select`` for what its own level computes:
+    GROUP BY, HAVING, DISTINCT, an aggregate (in its output, HAVING or ORDER BY) or a window
+    function -- not one in a nested query, which PostgreSQL allows."""
+    if any(select.args.get(key) for key in ("group", "having", "distinct")):
+        return True
+    for node in select.walk(prune=lambda n: n is not select and isinstance(n, exp.Query)):
+        if isinstance(node, (exp.AggFunc, exp.Window)) or (
+            isinstance(node, exp.Anonymous) and (node.name or "").upper() in _ANONYMOUS_AGGREGATES
+        ):
+            return True
+    return False
+
+
+class _FromItem(NamedTuple):
+    """One entry of a FROM clause as PostgreSQL's join tree has it: a leaf (``node``: a
+    table, a derived table, a LATERAL) or a join (``head``: its first item; ``joins``: each
+    JOIN with the item it joins) -- a parenthesized one, or a SELECT's own FROM and JOINs."""
+
+    node: Optional[exp.Expression]
+    head: Optional["_FromItem"]
+    joins: "tuple[tuple[exp.Join, _FromItem], ...]"
+
+
+def _joined(joins: "Iterable[exp.Join]") -> "tuple[tuple[exp.Join, _FromItem], ...]":
+    return tuple((join, _from_item(join.this)) for join in joins)
+
+
+def _from_item(node: exp.Expression, *, bare: bool = False) -> _FromItem:
+    """``node`` (a FROM or JOIN target) as a :class:`_FromItem`. sqlglot hangs a
+    parenthesized join's JOINs on its first table (``(b JOIN c ON ...)``: the table b, with
+    joins), or, when that first item is a parenthesized join itself, on the unaliased
+    Subquery around it (``((a JOIN b ON ...) LEFT JOIN c ON ...)``, as MySQL writes a view's
+    joins); each further pair of parentheses is an unaliased Subquery with none. ``bare``:
+    ``node`` is such a first table, read without the JOINs hung on it."""
+    while not bare:
+        if isinstance(node, exp.Subquery) and not node.alias:
+            joins = node.args.get("joins") or []
+            if joins:
+                return _FromItem(None, _from_item(node.this), _joined(joins))
+            if isinstance(node.this, (exp.Table, exp.Subquery)):
+                node = node.this
+                continue
+        elif isinstance(node, exp.Table) and node.args.get("joins"):
+            return _FromItem(None, _from_item(node, bare=True), _joined(node.args["joins"]))
+        break
+    return _FromItem(node, None, ())
+
+
+def _select_from(select: exp.Select) -> Optional[_FromItem]:
+    """``select``'s FROM and JOINs as one join (:class:`_FromItem`), or ``None``."""
+    source = select.args.get("from_") or select.args.get("from")
+    if source is None:
+        return None
+    return _FromItem(None, _from_item(source.this), _joined(select.args.get("joins") or []))
+
+
+def _leaves(item: _FromItem) -> "list[exp.Expression]":
+    """The tables, derived tables and LATERALs of ``item``, in FROM order, at any depth."""
+    if item.head is None:
+        return [item.node]
+    found = _leaves(item.head)
+    for _join, joined in item.joins:
+        found.extend(_leaves(joined))
+    return found
+
+
+def _item_names(item: _FromItem) -> "list[str]":
+    """The names ``item``'s leaves are referred to by: a table's or a derived table's alias,
+    else the table's name."""
+    return [leaf.alias_or_name for leaf in _leaves(item) if leaf.alias_or_name]
+
+
+def _derived_query(source: exp.Expression) -> Optional[exp.Expression]:
+    """The query of a derived table in FROM -- an aliased subquery, or ``LATERAL`` over a
+    subquery (``JOIN LATERAL (SELECT ...) AS s``, which sqlglot parses as an
+    :class:`~sqlglot.exp.Lateral` that carries the alias) -- else ``None``."""
+    if isinstance(source, exp.Lateral) and isinstance(source.this, exp.Subquery):
+        inner = source.this
+    elif isinstance(source, exp.Subquery) and source.alias:
+        inner = source.this
+    else:
+        return None
+    while isinstance(inner, exp.Subquery):
+        inner = inner.this
+    return inner
+
+
+def _cte_names(select: exp.Select, item: _FromItem) -> "set[str]":
+    """The names (lowercased) of ``item``'s leaves that read a WITH query -- ``select``'s own
+    or an enclosing query's. PostgreSQL locks none without an OF list, and refuses an OF list
+    that names one (0A000 "cannot be applied to a WITH query"), so none is a table to lock."""
+    visible: set[str] = set()
+    node: Optional[exp.Expression] = select
+    while node is not None:
+        if isinstance(node, exp.Query):
+            with_ = node.args.get("with_") or node.args.get("with")
+            for cte in getattr(with_, "expressions", None) or ():
+                if cte.alias:
+                    visible.add(cte.alias.lower())
+        node = node.parent
+    return {
+        leaf.alias_or_name.lower()
+        for leaf in _leaves(item)
+        if isinstance(leaf, exp.Table)
+        and not leaf.args.get("db")
+        and leaf.name.lower() in visible
+        and leaf.alias_or_name
+    }
+
+
+def _refused_derived(select: exp.Select, locked: "frozenset[str]") -> "list[str]":
+    """The aliases of the derived tables in ``select``'s FROM -- in a parenthesized join too,
+    at any depth -- that PostgreSQL would lock (every one without an OF list, else those the
+    OF list names, ``locked``) and refuses to: a set operation, one that aggregates its rows,
+    one with a table on the nullable side of an outer join, or one over such a derived table
+    itself (a lock pushed down into a derived table locks all its FROM)."""
+    item = _select_from(select)
+    refused: list[str] = []
+    for leaf in _leaves(item) if item is not None else ():
+        inner = _derived_query(leaf)
+        if inner is None:
+            continue
+        if locked and leaf.alias.lower() not in locked:
+            continue
+        if isinstance(inner, exp.SetOperation) or (
+            isinstance(inner, exp.Select)
+            and (
+                _aggregates_rows(inner)
+                or _refused_derived(inner, frozenset())
+                or _nullable_sources(inner)[0]
+            )
+        ):
+            refused.append(leaf.alias)
+    return refused
+
+
+# The tests that are not true when a column they compare is NULL (PostgreSQL's strict
+# operators): a comparison, LIKE, IN (BETWEEN has its own case). Not IS [NOT] DISTINCT FROM
+# (MySQL's <=>).
+_STRICT_TESTS = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like, exp.ILike, exp.In)
+
+
+def _qualifier(node: Optional[exp.Expression]) -> "set[str]":
+    """The table (lowercased) that qualifies ``node`` when it is a column, in parentheses or
+    a CAST too, else nothing -- an unqualified column could be any table's."""
+    while isinstance(node, (exp.Paren, exp.Cast)):
+        node = node.this
+    return {node.table.lower()} if isinstance(node, exp.Column) and node.table else set()
+
+
+def _strict_rels(
+    condition: Optional[exp.Expression], top: bool = True, negated: bool = False
+) -> "set[str]":
+    """The tables (lowercased qualifiers) a WHERE or ON ``condition`` is never true for when
+    their row is NULL -- PostgreSQL's find_nonnullable_rels, narrowed to what is cheap to
+    tell. It runs after PostgreSQL has pushed each NOT down (eval_const_expressions'
+    negate_clause), which this mirrors with ``negated`` (an odd number of NOTs above):
+    NOT (x AND y) is NOT x OR NOT y, NOT (x OR y) is NOT x AND NOT y, NOT (x IS NULL) is
+    x IS NOT NULL, and a negated comparison is its negator, as strict. A qualified column
+    itself, a comparison, LIKE, BETWEEN or IN on one counts for its table; IS NOT NULL only
+    at the top level; the union over an AND at the top level, else the intersection (an
+    OR, or an AND below the top, is NULL only when every arm is). Anything else (a function
+    call, COALESCE, IS NULL, an unqualified column) counts for no table, so an outer join it
+    reads stays outer."""
+    if isinstance(condition, exp.Paren):
+        return _strict_rels(condition.this, top, negated)
+    if isinstance(condition, exp.Not):
+        return _strict_rels(condition.this, top, not negated)
+    if isinstance(condition, (exp.And, exp.Or)):
+        left = _strict_rels(condition.left, top, negated)
+        right = _strict_rels(condition.right, top, negated)
+        conjunction = isinstance(condition, exp.And) != negated
+        return left | right if conjunction and top else left & right
+    if isinstance(condition, exp.Is) and isinstance(condition.expression, exp.Null):
+        return _qualifier(condition.this) if negated and top else set()  # IS NOT NULL
+    if isinstance(condition, exp.Column):
+        return _qualifier(condition)
+    if isinstance(condition, exp.In) and condition.args.get("query") is not None:
+        # x IN (SELECT ...) is a semi-join on x; NOT x IN (SELECT ...) is true for a NULL x
+        # when the subquery returns no row.
+        return _qualifier(condition.this) if top and not negated else set()
+    if isinstance(condition, exp.Between):
+        # x BETWEEN lo AND hi is x >= lo AND x <= hi; negated, x < lo OR x > hi.
+        value = _qualifier(condition.this)
+        low = _qualifier(condition.args.get("low"))
+        high = _qualifier(condition.args.get("high"))
+        return value | low | high if top and not negated else value | (low & high)
+    if isinstance(condition, _STRICT_TESTS):
+        return _qualifier(condition.args.get("this")) | _qualifier(
+            condition.args.get("expression")
+        )
+    return set()
+
+
+def _nullable_names(group: _FromItem, upper: "set[str]") -> "set[str]":
+    """The names (lowercased) on the nullable side of an outer join in ``group`` (a join:
+    its first item, then each JOIN's), and in a parenthesized join inside it, at any depth.
+    As PostgreSQL's reduce_outer_joins does before it checks a lock, an outer join whose
+    nullable side a condition above it needs non-null (``upper``, from :func:`_strict_rels`:
+    the WHERE, an inner join's ON) is an inner join: PostgreSQL accepts ``LEFT JOIN u b ...
+    WHERE b.x = 1 FOR UPDATE``. Walked from the last join down, each join passing on what
+    its children may use."""
+    parts = [group.head, *(joined for _join, joined in group.joins)]
+    own = [{name.lower() for name in _item_names(part)} for part in parts]
+    nullable: set[str] = set()
+    for index in range(len(parts) - 1, 0, -1):
+        join = group.joins[index - 1][0]
+        left = set().union(*own[:index])
+        right = own[index]
+        side = join.side
+        if side == "FULL":
+            side = {(True, True): "", (True, False): "LEFT", (False, True): "RIGHT"}.get(
+                (bool(upper & left), bool(upper & right)), "FULL"
+            )
+        elif (side == "LEFT" and upper & right) or (side == "RIGHT" and upper & left):
+            side = ""
+        on = _strict_rels(join.args.get("on"))
+        if side == "LEFT":
+            nullable |= right
+            upper, below = upper, on
+        elif side == "RIGHT":
+            nullable |= left
+            upper, below = on, upper
+        elif side == "FULL":
+            nullable |= left | right
+            upper, below = set(), set()
+        else:
+            upper = below = upper | on
+        if parts[index].head is not None:
+            nullable |= _nullable_names(parts[index], below)
+    if parts[0].head is not None:
+        nullable |= _nullable_names(parts[0], upper)
+    return nullable
+
+
+def _nullable_sources(select: exp.Select) -> "tuple[list[str], list[str]]":
+    """``(nullable, preserved)``: the names of the tables and derived tables in ``select``'s
+    FROM, in FROM order, on the nullable side of an outer join -- ``LEFT JOIN x``'s x,
+    everything before a ``RIGHT JOIN``, both sides of a ``FULL JOIN``, in a parenthesized
+    join too, unless a condition makes PostgreSQL plan it as an inner join
+    (:func:`_nullable_names`) -- and the others. A WITH query is in neither: PostgreSQL does
+    not lock it (:func:`_cte_names`)."""
+    item = _select_from(select)
+    if item is None:
+        return [], []
+    names = _item_names(item)
+    where = select.args.get("where")
+    nullable = _nullable_names(item, _strict_rels(where.this if where else None))
+    ctes = _cte_names(select, item)
+    names = [name for name in names if name.lower() not in ctes]
+    return (
+        [name for name in names if name.lower() in nullable],
+        [name for name in names if name.lower() not in nullable],
+    )
+
+
+def row_lock_refusal(lock: exp.Lock) -> Optional[str]:
+    """Why PostgreSQL, and so Aurora DSQL, refuses ``lock`` as written -- the text that says
+    so and the rewrite to use -- or ``None``. Live-probed: each case below is refused with
+    0A000, while a lock inside a subquery (an aggregate over it included) and an OF list that
+    leaves out a derived table or the nullable side are accepted. The nullable side of a
+    parenthesized join (at any depth, as MySQL writes a view's joins), a derived table inside
+    one, a LATERAL derived table, a derived table with an outer join, and an outer join that
+    a WHERE needing its nullable side's row turns into an inner one follow PostgreSQL 16's
+    planner (checked against it, not probed live). MySQL takes every one of these; a
+    PostgreSQL source's query already obeys them. A WITH query the locked query reads is not
+    locked without an OF list, and is never offered as one (:func:`_cte_names`). The Query
+    Converter (a MySQL source's statement) and a MySQL view's conversion share it."""
+    if _in_set_operation(lock):
+        return (
+            "PostgreSQL, and so Aurora DSQL, does not allow FOR UPDATE in a UNION, INTERSECT "
+            "or EXCEPT, so this query is refused as written: lock each part's rows in a "
+            "subquery in its FROM (SELECT ... FROM (SELECT ... FOR UPDATE) AS s) or in a "
+            "separate SELECT ... FOR UPDATE, and combine the results outside it."
+        )
+    select = _locked_query(lock)
+    if not isinstance(select, exp.Select):
+        return None
+    if _aggregates_rows(select):
+        return (
+            "PostgreSQL, and so Aurora DSQL, does not allow FOR UPDATE in a query with an "
+            "aggregate, GROUP BY, HAVING, DISTINCT or a window function, so this query is "
+            "refused as written: select and lock the rows in a subquery (SELECT ... FROM "
+            "(SELECT ... FOR UPDATE) AS s) or in a separate SELECT ... FOR UPDATE, and "
+            "aggregate outside it."
+        )
+    locked = frozenset(table.name.lower() for table in lock.expressions if table.name)
+    derived = _refused_derived(select, locked)
+    nullable, preserved = _nullable_sources(select)
+    if derived:
+        # The tables an OF list can name: not a derived table, and not the nullable side of
+        # an outer join, which PostgreSQL refuses to lock too.
+        item = _select_from(select)
+        subqueries = {
+            leaf.alias.lower()
+            for leaf in (_leaves(item) if item is not None else ())
+            if _derived_query(leaf) is not None
+        }
+        tables = [name for name in preserved if name.lower() not in subqueries]
+        outer = [name for name in nullable if name.lower() not in subqueries]
+        lead = (
+            "An OF list that names a subquery in FROM makes PostgreSQL, and so Aurora DSQL, "
+            "lock the rows it reads"
+            if locked
+            else "Without an OF list, PostgreSQL, and so Aurora DSQL, also locks the rows that "
+            "each subquery in FROM reads"
+        )
+        if not tables:
+            remedy = "select the rows the transaction relies on FOR UPDATE in a separate query"
+        else:
+            remedy = (
+                "write FOR UPDATE OF and name the tables whose rows the transaction relies on "
+                f"({', '.join(tables)})"
+            )
+            if outer:
+                remedy += (
+                    f", and if it relies on the joined rows of {', '.join(outer)}, which are on "
+                    "the nullable side of an outer join, select them FOR UPDATE in a separate "
+                    "query"
+                )
+        return (
+            f"{lead}, and it refuses that for a subquery with an aggregate, GROUP BY, HAVING, "
+            f"DISTINCT, a window function, a UNION or an outer join ({', '.join(derived)}), so "
+            f"this query is refused as written: {remedy}."
+        )
+    if nullable and (not locked or any(name.lower() in locked for name in nullable)):
+        shown = ", ".join(nullable)
+        # Not a derived table PostgreSQL refuses to lock (an OF list may leave it out).
+        refused = {alias.lower() for alias in _refused_derived(select, frozenset())}
+        lockable = [name for name in preserved if name.lower() not in refused]
+        remedy = (
+            f"write FOR UPDATE OF {', '.join(lockable)}, and if the transaction relies on the "
+            f"joined rows of {shown}, select them FOR UPDATE in a separate query"
+            if lockable
+            else "select the rows the transaction relies on FOR UPDATE in a separate query"
+        )
+        return (
+            "PostgreSQL, and so Aurora DSQL, cannot lock the rows on the nullable side of an "
+            f"outer join ({shown}), so FOR UPDATE without an OF list, or with one that names "
+            f"that side, is refused as written: {remedy}."
+        )
+    return None
+
+
+def view_lock_refused_note(refusal: str, *, rewritten: bool = False) -> str:
+    """The view note on a MySQL view's row lock that PostgreSQL's locking rules, and so
+    Aurora DSQL, refuse as written (``refusal``, :func:`row_lock_refusal`'s text): Aurora
+    DSQL refuses the CREATE VIEW, or (the nullable side of an outer join, which PostgreSQL
+    judges when it plans a query) creates the view and refuses every SELECT from it.
+    ``rewritten``: the view's LOCK IN SHARE MODE was written FOR UPDATE
+    (:data:`VIEW_LOCK_REWRITTEN_NOTE` says why). Not a note on what the conversion already
+    did: the view's target DDL needs the change."""
+    lead = (
+        "MySQL's LOCK IN SHARE MODE (FOR SHARE) in this view is written FOR UPDATE, because "
+        "Aurora DSQL does not support FOR SHARE, but the lock still fails on Aurora DSQL as "
+        "converted."
+        if rewritten
+        else "This view's row lock fails on Aurora DSQL as converted."
+    )
+    return (
+        f"{lead} {refusal} Change the view's target DDL in Schema Conversion that way before "
+        "you apply it."
+    )
+
+
 def view_column_types(
     definition: str, type_index: "Mapping[str, tuple]", *, schema: Optional[str] = None
 ) -> "tuple":
@@ -5351,9 +5745,23 @@ def _mysql_view_conversion(
         )
         issues = [*issues, *_mysql_select_options(select)]
         # MySQL's LOCK IN SHARE MODE (FOR SHARE): Aurora DSQL creates such a view, but every
-        # SELECT from it fails (0A000), so the view's lock is written FOR UPDATE.
-        locks = list(select.find_all(exp.Lock))
-        if [lock for lock in locks if rewrite_unsupported_lock_strength(lock)]:
+        # SELECT from it fails (0A000), so the view's lock is written FOR UPDATE. A lock
+        # PostgreSQL's locking rules refuse as written (an aggregate, a UNION, the nullable
+        # side of an outer join, ...) fails whatever its strength: the note says how to
+        # change the target DDL, not that the view applies as converted.
+        rewritten = False
+        refusals: list[str] = []
+        for lock in list(select.find_all(exp.Lock)):
+            refusal = row_lock_refusal(lock)
+            rewritten = bool(rewrite_unsupported_lock_strength(lock)) or rewritten
+            if refusal is not None:
+                refusals.append(refusal)
+        if refusals:
+            issues.extend(
+                view_lock_refused_note(text, rewritten=rewritten)
+                for text in dict.fromkeys(refusals)
+            )
+        elif rewritten:
             issues.append(VIEW_LOCK_REWRITTEN_NOTE)
         # MySQL stores a HAVING name by its alias (having (`total` > 1000)), which Aurora
         # DSQL never resolves there.

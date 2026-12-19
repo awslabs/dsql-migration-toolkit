@@ -54,6 +54,62 @@ def test_for_update_in_a_view_is_kept_with_no_note() -> None:
 
 
 @pytest.mark.parametrize(
+    "body, says",
+    [
+        ("select count(0) AS `n` from `app`.`t` for update", "with an aggregate"),
+        ("select `a`.`id` AS `id` from (`app`.`t` `a` left join `app`.`u` `b` "
+         "on((`b`.`x` = `a`.`id`))) for update", "nullable side of an outer join (b)"),
+        # MySQL writes a view's nested joins in double parentheses.
+        ("select `a`.`id` AS `id` from ((`app`.`t` `a` join `app`.`u` `b` "
+         "on((`b`.`x` = `a`.`id`))) left join `app`.`w` `c` on((`c`.`y` = `b`.`x`))) for update",
+         "nullable side of an outer join (c)"),
+    ],
+)
+def test_a_view_lock_aurora_dsql_refuses_gets_the_rewrite(body: str, says: str) -> None:
+    """v0.1.593 final review. FAILS WITHOUT THE FIX: such a view was graded as applying as
+    converted, with no note -- Aurora DSQL refuses its CREATE VIEW (an aggregate), or creates
+    it and refuses every SELECT from it (the nullable side of an outer join)."""
+    from dsql_migrator.core.mysql_view_sql import (
+        VIEW_LOCK_REWRITTEN_NOTE,
+        _converted_mysql_view,
+    )
+
+    _ddl, _untranslated, _misformatted, issues = _converted_mysql_view("app.v", body)
+    (issue,) = [text for text in issues if "row lock" in text]
+    assert issue.startswith("This view's row lock fails on Aurora DSQL as converted. "), issue
+    assert says in issue, issue
+    assert issue.endswith(
+        "Change the view's target DDL in Schema Conversion that way before you apply it."
+    ), issue
+    assert VIEW_LOCK_REWRITTEN_NOTE not in issues
+
+
+def test_a_refused_lock_in_share_mode_says_it_was_rewritten_and_still_fails() -> None:
+    """The rewritten note says the view runs as FOR UPDATE; for a lock that fails anyway it
+    would mislead, so the refused note says both."""
+    from dsql_migrator.core.mysql_view_sql import (
+        VIEW_LOCK_REWRITTEN_NOTE,
+        _converted_mysql_view,
+    )
+
+    ddl, _untranslated, _misformatted, issues = _converted_mysql_view(
+        "app.v",
+        "select `a`.`id` AS `id` from (`app`.`t` `a` left join `app`.`u` `b` "
+        "on((`b`.`x` = `a`.`id`))) lock in share mode",
+    )
+    assert "FOR UPDATE" in ddl and "SHARE" not in ddl, ddl
+    assert VIEW_LOCK_REWRITTEN_NOTE not in issues
+    (issue,) = [text for text in issues if "LOCK IN SHARE MODE" in text]
+    assert issue.startswith(
+        "MySQL's LOCK IN SHARE MODE (FOR SHARE) in this view is written FOR UPDATE, because "
+        "Aurora DSQL does not support FOR SHARE, but the lock still fails on Aurora DSQL as "
+        "converted. "
+    ), issue
+    assert "nullable side of an outer join (b)" in issue
+    assert "write FOR UPDATE OF a" in issue
+
+
+@pytest.mark.parametrize(
     "sql, written, was",
     [
         ("SELECT id FROM t FOR SHARE", "SELECT id FROM t FOR UPDATE", "FOR SHARE"),

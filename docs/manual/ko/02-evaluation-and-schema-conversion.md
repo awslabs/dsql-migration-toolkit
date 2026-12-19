@@ -173,7 +173,7 @@ Migration의 **Exclude tables & columns...** 기능을
 |---|---|---|
 | 바뀌는 것 | 각 타입이 Aurora DSQL 타입으로 매핑됩니다: `TINYINT(1)` → `boolean`, `DATETIME` → `timestamp`, `BLOB` → `bytea`, `ENUM` → CHECK가 붙은 `text`. | 대부분의 타입은 그대로입니다. Aurora DSQL에 없는 타입은 같은 데이터를 담는 타입으로 바뀝니다: 배열 → `jsonb`, `money` → `numeric(23,4)`, `xml` → `text`. |
 | Review needed | `TINYINT(1)`, `BIT`, `YEAR`, `TIME`, `ENUM`/`SET`, 공간 타입, `MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`, 대소문자 무시 collation | 정밀도 없는 `numeric`, 바뀌는 모든 타입, `bytea`/`json`/`jsonb`, 너무 긴 `varchar(n)`/`char(n)`, `C` 이외의 collation, domain(먼저 만들어야 함) |
-| Unsupported | — | composite 타입, Aurora DSQL에 없는 타입을 기반으로 한 domain, 사용자 정의 range, 확장 타입(`citext`, `hstore`, PostGIS, pgvector), 시스템 타입(`oid`, `pg_lsn`, …) |
+| Unsupported | — | composite 타입, Aurora DSQL에 없는 타입이나 Aurora DSQL이 받는 길이보다 긴 `varchar(n)`/`char(n)`을 기반으로 한 domain, 사용자 정의 range, 확장 타입(`citext`, `hstore`, PostGIS, pgvector), 시스템 타입(`oid`, `pg_lsn`, …) |
 | 전체 매핑 | [MySQL → Aurora DSQL](#mysql--aurora-dsql) | [PostgreSQL → Aurora DSQL](#postgresql--aurora-dsql) |
 
 변환이 하는 나머지 일:
@@ -534,8 +534,8 @@ Load는 변환된 컬럼의 모든 값을 옮깁니다.
 |---|---|---|---|---|
 | A user-defined enum (`CREATE TYPE … AS ENUM`) | `text`, with a CHECK on the values | MANUAL `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL에는 `CREATE TYPE`이 없습니다. CHECK가 허용 값을 유지하고 기본값은 텍스트로 유지되며, 정렬은 enum의 순서가 아니라 알파벳순이 됩니다. |
 | A composite type (`CREATE TYPE … AS (…)`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | Aurora DSQL에는 `CREATE TYPE`이 없습니다. Schema Conversion에서 컬럼을 `text`로 바꾸세요(그러면 Full Load가 `(1,abc)` 같은 값의 텍스트 형태를 복사합니다). |
-| A domain (`CREATE DOMAIN`) | As on the source | MANUAL `PG_UNSUPPORTED_TYPE` | — | 도구는 domain을 만들지 않습니다: 적용하기 전에 Aurora DSQL에 domain을 만들거나(정의는 소스에서 `\dD+`로 복사하세요), Schema Conversion에서 컬럼을 domain의 기본 타입(과 그 CHECK)으로 바꾸세요. CDC는 그 컬럼을 기본 타입으로 다룹니다. |
-| A domain over a type Aurora DSQL lacks (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 이 domain은 Aurora DSQL에 만들 수 없습니다: Schema Conversion에서 컬럼의 타입을 바꾸세요(예: `money`를 기반으로 한 domain이면 `numeric(23,4)`로, 그 밖에는 `text`로). CDC는 그 컬럼을 기본 타입으로 다룹니다: `cube`처럼 이 표에서 *NULL로 도착*으로 표시한 타입을 기반으로 한 domain도 NULL로 도착합니다. 다른 domain을 기반으로 한 domain도 같은 등급입니다: 안쪽 domain의 기본 타입을 Aurora DSQL이 지원하면, 적용하기 전에 두 domain을 모두 Aurora DSQL에 만드세요. |
+| A domain (`CREATE DOMAIN`) | As on the source | MANUAL `PG_UNSUPPORTED_TYPE` | — | 도구는 domain을 만들지 않습니다: 적용하기 전에 Aurora DSQL에 domain을 만들거나(정의는 소스에서 `\dD+`로 복사하세요. 그 스키마가 아직 Aurora DSQL에 없으면 `CREATE SCHEMA IF NOT EXISTS`로 먼저 만드세요), Schema Conversion에서 컬럼을 domain의 기본 타입(과 그 CHECK)으로 바꾸세요. CDC는 그 컬럼을 기본 타입으로 다룹니다. |
+| A domain over a type Aurora DSQL lacks (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 이 domain은 Aurora DSQL에 만들 수 없습니다: Schema Conversion에서 컬럼의 타입을 바꾸세요(예: `money`를 기반으로 한 domain이면 `numeric(23,4)`로, 그 밖에는 `text`로). CDC는 그 컬럼을 기본 타입으로 다룹니다: `cube`처럼 이 표에서 *NULL로 도착*으로 표시한 타입을 기반으로 한 domain도 NULL로 도착합니다. 다른 domain을 기반으로 한 domain도 같은 등급입니다: 안쪽 domain의 기본 타입을 Aurora DSQL이 지원하면, 적용하기 전에 두 domain을 모두 Aurora DSQL에 만드세요. 65535보다 긴 `varchar(n)`이나 4096보다 긴 `char(n)`을 기반으로 한 domain도 Aurora DSQL이 거부하므로 같은 등급입니다: 컬럼을 `text`로 바꾸세요. |
 | `int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 텍스트 형태(`[1,5)`)로 유지되며, range 연산자(`@>`, `&&`)와 함수(`lower()`, `upper()`)는 더 이상 적용되지 않습니다. |
 | `int4multirange`, `int8multirange`, `nummultirange`, `tsmultirange`, `tstzmultirange`, `datemultirange` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL로 도착 | range와 같습니다(텍스트 형태 `{[1,3),[5,7)}`). |
 | A user-defined range (`CREATE TYPE … AS RANGE`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | Schema Conversion에서 컬럼을 `text`로 바꾸세요. |
@@ -609,7 +609,7 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 | 일반 컬럼이 되는 생성 컬럼(`GENERATED_COLUMN`) | 컷오버 후에는 아무것도 그 값을 계산하지 않습니다: 애플리케이션에서 계산하거나, 적용하기 전에 식을 다시 추가하세요([변환이 대신 해 주는 것](#변환이-대신-해-주는-것)). PostgreSQL `STORED` 컬럼은 유지됩니다. |
 | 소스의 `CHECK` 제약(`CHECK_CONSTRAINT_DROPPED`) | 옮겨지지 않습니다. Aurora DSQL이 받아들이는 제약은 적재 후 다시 추가하거나(변환 노트가 그 문장을 제시합니다), 애플리케이션에서 규칙을 강제하세요. |
 | 도구가 재현할 수 없는 뷰(`VIEW_NOT_CONVERTED`, `VIEW_UNSUPPORTED_SQL`, `VIEW_REMODELLED_COLUMN`) | 변환된 그대로는 적용에 실패하거나 다른 결과를 돌려줍니다: 적용하기 전에 타깃 DDL을 편집하거나, 적재 후 직접 다시 만드세요. 행 잠금에 관한 항목은 예외입니다(다음 행). |
-| MySQL 뷰의 행 잠금(`VIEW_UNSUPPORTED_SQL`, `LOCK IN SHARE MODE`라면 `VIEW_NOT_CONVERTED`도) | 변환된 그대로 적용됩니다: `FOR UPDATE`는 유지되고, Aurora DSQL이 지원하지 않는 `LOCK IN SHARE MODE`(`FOR SHARE`)는 `FOR UPDATE`로 바뀝니다. Aurora DSQL은 행을 잠그지 않고 커밋 시점에 검사하므로, 애플리케이션이 SQLSTATE 40001에서 트랜잭션 전체를 재시도하게 하세요. 같은 키를 가진 행이 존재하는지만 중요하다면 타깃 DDL에 대신 `FOR KEY SHARE`를 쓰세요. |
+| MySQL 뷰의 행 잠금(`VIEW_UNSUPPORTED_SQL`, `LOCK IN SHARE MODE`이거나 Aurora DSQL이 거부하는 잠금이라면 `VIEW_NOT_CONVERTED`도) | 변환된 그대로 적용됩니다: `FOR UPDATE`는 유지되고, Aurora DSQL이 지원하지 않는 `LOCK IN SHARE MODE`(`FOR SHARE`)는 `FOR UPDATE`로 바뀝니다. Aurora DSQL은 행을 잠그지 않고 커밋 시점에 검사하므로, 애플리케이션이 SQLSTATE 40001에서 트랜잭션 전체를 재시도하게 하세요. 같은 키를 가진 행이 존재하는지만 중요하다면 타깃 DDL에 대신 `FOR KEY SHARE`를 쓰세요. 예외는 `VIEW_NOT_CONVERTED`가 변환된 그대로는 Aurora DSQL에서 실패한다고 알리는 잠금입니다(집계, `GROUP BY`, `DISTINCT`, 윈도 함수, `UNION`이 있는 뷰이거나 외부 조인의 NULL 쪽): 적용하기 전에 그 안내대로 타깃 DDL을 바꾸세요. |
 | 트리거, 저장 프로시저와 함수(`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`) | Aurora DSQL은 트리거(PL/pgSQL 트리거 함수 사용)와 SQL·PL/pgSQL 함수·프로시저를 지원하지만, 도구는 이를 마이그레이션하지 않습니다: 타깃에 다시 만들기 전까지는 타깃의 어떤 것도 그 일을 대신하지 않습니다. MySQL의 것은 PL/pgSQL로 다시 작성하고, PostgreSQL의 것은 대개 그 정의로 그대로 다시 만들 수 있습니다. Aurora DSQL의 PL/pgSQL에는 `EXCEPTION` 블록, 명시적 커서, `RAISE LOG`/`DEBUG`가 없으므로(`FOR … IN` 쿼리 루프는 쓸 수 있습니다), 이것이 필요한 로직은 애플리케이션으로 옮기세요. 루틴은 무언가가 호출하기 전에 만들고, 트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 최종 드레인 후 cut over 시점에) 만드세요: 복사된 행에는 소스 트리거가 한 일이 이미 담겨 있으므로, 도구가 행을 쓰는 동안 트리거가 있으면 같은 일을 한 번 더 합니다([§4.4](04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식)). **Drop & reload**나 Schema Conversion의 Replace는 테이블의 트리거도 함께 삭제하니, 그 뒤에 다시 만드세요. |
 | 그대로 옮겨지지 않는 인덱스(`UNSUPPORTED_INDEX_TYPE`, `PG_INDEX_NOT_PRESERVED`, `EXPRESSION_INDEX`, `TOO_MANY_INDEXES`) | 전문(full-text)·공간·GIN·GiST 검색은 데이터베이스 밖(예: Amazon OpenSearch Service)으로 옮기고, 식 인덱스는 적재 후 다시 만들며(`CREATE INDEX ASYNC`), 보조 인덱스는 테이블당 23개 이하로 유지하세요. |
 
@@ -637,7 +637,7 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 | 항목 | 할 일 |
 |---|---|
 | 행 수준 보안(`PG_ROW_LEVEL_SECURITY`) | 컷오버 후에는 그 테이블에 접근하는 모든 역할이 모든 행에 접근합니다: 정책은 애플리케이션에서 강제하세요(항목이 정책을 나열합니다). 모든 행을 읽는 사용자(슈퍼유저, `BYPASSRLS` 역할, 또는 `FORCE ROW LEVEL SECURITY`가 아닌 테이블의 소유자)로 마이그레이션하세요. 그렇지 않으면 적재가 그 테이블에서 멈춥니다. |
-| 대체 타입이 없는 컬럼 타입(`PG_UNSUPPORTED_TYPE`) | composite 타입, Aurora DSQL에 없는 타입을 기반으로 한 domain, 확장 타입(`citext`, `hstore`, PostGIS, pgvector) 또는 시스템 타입입니다: 적용하기 전에 Schema Conversion에서 컬럼의 타깃 타입을 바꾸세요(예: `text`로). |
+| 대체 타입이 없는 컬럼 타입(`PG_UNSUPPORTED_TYPE`) | composite 타입, Aurora DSQL에 없는 타입(또는 Aurora DSQL이 받는 길이보다 긴 `varchar(n)`/`char(n)`)을 기반으로 한 domain, 확장 타입(`citext`, `hstore`, PostGIS, pgvector) 또는 시스템 타입입니다: 적용하기 전에 Schema Conversion에서 컬럼의 타깃 타입을 바꾸세요(예: `text`로). |
 | 사용자 정의 집계 함수나 윈도 함수(`PROC_PLPGSQL`) | Aurora DSQL에는 둘 다 없습니다: 기본 제공 집계·윈도 함수를 쓰는 쿼리나 애플리케이션에서 계산하세요. |
 
 **데이터를 바꾸거나 거부함** (Review needed)
@@ -653,7 +653,7 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 |---|---|
 | 키가 아닌 `serial`이나 identity 컬럼(`NON_KEY_SEQUENCE`) | 타깃에서는 값을 생성하는 것이 없으므로, 그 컬럼을 생략한 `INSERT`는 거부되거나(`23502`) NULL을 허용하는 컬럼이면 NULL을 저장합니다. 애플리케이션이 값을 지정하게 하거나, 적용하기 전에 타깃 DDL에서 컬럼을 `bigint GENERATED BY DEFAULT AS IDENTITY`로 선언하고(나중에는 타입을 바꿀 수 없습니다) 컷오버 전에 적재된 값 다음으로 재시작하세요. |
 | 어떤 컬럼도 소유하지 않는 시퀀스(`PG_STANDALONE_SEQUENCE`) | 생성되지 않습니다. 컷오버 전에 만들고(항목이 그 문장을 제시합니다), 컷오버 때 소스의 마지막 값 다음으로 옮기세요: 도구는 이를 동기화하지 않습니다([§10.3](10-conclusion.md#103-cut-over-애플리케이션을-dsql로-전환)). |
-| domain 컬럼(`PG_UNSUPPORTED_TYPE`) | 도구는 domain을 만들지 않습니다: 적용하기 전에 각 domain을 Aurora DSQL에 만들거나, Schema Conversion에서 컬럼을 domain의 기본 타입과 그 CHECK로 바꾸세요. |
+| domain 컬럼(`PG_UNSUPPORTED_TYPE`) | 도구는 domain을 만들지 않습니다: 적용하기 전에 각 domain을 Aurora DSQL에 만들거나(그 스키마가 아직 없으면 스키마부터), Schema Conversion에서 컬럼을 domain의 기본 타입과 그 CHECK로 바꾸세요. |
 | Aurora DSQL이 선언대로 강제할 수 없는 규칙(`PG_EXCLUSION_CONSTRAINT`, `PG_TEMPORAL_KEY`, `PG_FK_PERIOD`) | `EXCLUDE` 제약, `WITHOUT OVERLAPS` 키, `FOREIGN KEY … PERIOD`는 컷오버 후 강제되지 않습니다: 애플리케이션에서 규칙을 강제하거나 설계를 바꾸세요. `WITHOUT OVERLAPS` 기본 키를 가진 큰 테이블은 적재하기 전에 소스에서 그 키 컬럼들에 btree 인덱스를 추가하세요. |
 | `DEFERRABLE` 기본 키나 유니크 키(`PG_DEFERRABLE_KEY`) | 즉시 검사되므로, 두 행이 잠시 같은 키 값을 갖게 하는 쓰기(값 맞바꾸기, 번호 다시 매기기)는 실패합니다. CDC를 쓰면 그런 기본 키는 테이블의 `REPLICA IDENTITY`가 될 수 없습니다: `REPLICA IDENTITY DEFAULT`인 테이블은 소스에서 키를 `NOT DEFERRABLE`로 다시 만들거나 테이블을 `REPLICA IDENTITY FULL`로 설정할 때까지 CDC 사전 요구사항 검사에서 실패합니다. |
 | 설치된 확장(`PG_EXTENSION_UNSUPPORTED`) | Aurora DSQL에는 확장(extension)이 없습니다: 애플리케이션의 확장 호출을 바꾸세요(`gen_random_uuid()`는 내장되어 있습니다). |

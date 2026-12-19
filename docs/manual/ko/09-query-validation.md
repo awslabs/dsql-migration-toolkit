@@ -32,7 +32,9 @@ Aurora DSQL이 지원하지 않는 `FOR SHARE`(`LOCK IN SHARE MODE`)와 `FOR NO 
 바뀝니다. `SKIP LOCKED`와 `NOWAIT`는 그대로 두고 표시합니다. 아무것도 잠기지 않으므로 `SKIP LOCKED`는
 건너뛰는 행이 없어 워커들이 같은 행을 받고, `NOWAIT`는 실패하는 일이 없기 때문입니다. 그리고 Aurora DSQL이
 작성된 그대로는 거부하는 잠금(집계, `GROUP BY`, `DISTINCT`, 윈도 함수 또는 `UNION`과 함께 쓰거나, 외부 조인에서
-`OF` 없이 쓴 경우)은 대신 쓸 형태와 함께 표시합니다. 이런 발견은 모두 **MANUAL**로 분류됩니다.
+`OF` 없이 쓴 경우)은 대신 쓸 형태와 함께 표시합니다. Aurora DSQL에 없는 테이블 잠금(`LOCK TABLES`,
+PostgreSQL의 `LOCK`), `DECLARE ... CURSOR`, advisory lock 호출(`pg_advisory_lock()`)은 작성된 그대로 두고
+대신 할 일과 함께 표시합니다. 이런 발견은 모두 **MANUAL**로 분류됩니다.
 애플리케이션 코드 전반의 안티패턴 스캔(단조 증가 키 — `AUTO_INCREMENT`,
 serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema-conversion.md)
 참조.

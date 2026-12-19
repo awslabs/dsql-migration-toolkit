@@ -2266,6 +2266,48 @@ def test_a_view_lock_the_conversion_rewrote_is_not_sent_back_to_be_rewritten() -
 
 
 @pytest.mark.parametrize(
+    "definition",
+    [
+        "select count(0) AS `n` from `shop`.`orders` for update",
+        "select `o`.`id` AS `id` from (`shop`.`orders` `o` left join `shop`.`items` `i` "
+        "on((`i`.`order_id` = `o`.`id`))) lock in share mode",
+    ],
+)
+def test_a_view_lock_aurora_dsql_refuses_is_sent_back_to_be_rewritten(definition: str) -> None:
+    """v0.1.593 final review. FAILS WITHOUT THE FIX: Evaluation said such a view applies as
+    converted (or gave it no conversion finding at all), and Aurora DSQL refuses its CREATE
+    VIEW, or every SELECT from it."""
+    from dsql_migrator.core.assessor import MySqlViewConversionRule, ViewCompatibilityRule
+    from dsql_migrator.core.models import SourceInventory, TableDef, ViewDef
+
+    inventory = SourceInventory(
+        tables=[
+            TableDef(name="shop.orders", columns=[ColumnDef(name="id", mysql_type="bigint")],
+                     primary_key=["id"]),
+            TableDef(name="shop.items",
+                     columns=[ColumnDef(name="id", mysql_type="bigint"),
+                              ColumnDef(name="order_id", mysql_type="bigint")],
+                     primary_key=["id"]),
+        ],
+        views=[ViewDef(name="shop.v", definition=definition)],
+    )
+    (note,) = MySqlViewConversionRule().evaluate(inventory)
+    assert note.rule_id == "VIEW_NOT_CONVERTED"
+    assert note.classification is Classification.MANUAL
+    assert "fails on Aurora DSQL as converted" in note.risk, note.risk
+    assert "Rewrite the view's target DDL" in note.recommendation, note.recommendation
+    assert "applies as converted" not in note.recommendation, note.recommendation
+    # The linter's "keep the clause" advice on the same view defers to that note.
+    (lock,) = ViewCompatibilityRule().evaluate(inventory)
+    assert lock.recommendation.endswith(
+        "Where Schema Conversion notes that this view's row lock fails on Aurora DSQL as "
+        "converted (with an aggregate, GROUP BY, DISTINCT, a window function or a UNION, in a "
+        "subquery in FROM with one of them, or on the nullable side of an outer join), change "
+        "the view's target DDL as that note says instead."
+    ), lock.recommendation
+
+
+@pytest.mark.parametrize(
     "definition, graded",
     [
         # One table: the check option is kept (WITH (check_option=cascaded)), no finding.

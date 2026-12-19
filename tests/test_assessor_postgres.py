@@ -1319,10 +1319,13 @@ def test_domain_over_text_is_manual() -> None:
         '"email" (app.email_address, a domain over text). Aurora DSQL supports CREATE DOMAIN, '
         "but until each domain exists on the target, the table's CREATE TABLE fails."
     ) == f.risk
+    # In its schema first (v0.1.593 final review): a new cluster has no schema app until
+    # the Apply creates it, so CREATE DOMAIN app.email_address alone fails there (3F000).
     assert f.recommendation.startswith(
         "Before you apply the schema, create each domain on Aurora DSQL with its definition "
-        "from the source (psql's \\dD+ shows it), for example CREATE DOMAIN "
-        "app.email_address AS text CHECK (...)."
+        "from the source (psql's \\dD+ shows it), in its schema, which a new Aurora DSQL "
+        "cluster does not have until the Apply creates it: for example CREATE SCHEMA IF NOT "
+        "EXISTS app; CREATE DOMAIN app.email_address AS text CHECK (...)."
     ), f.recommendation
     assert "change the column to the domain's base type in Schema Conversion" in f.recommendation
 

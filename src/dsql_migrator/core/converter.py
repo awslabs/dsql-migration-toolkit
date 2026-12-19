@@ -232,10 +232,12 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     mysql_view_index,
     rewrite_mysql_expressions,
     rewrite_unsupported_lock_strength,
+    row_lock_refusal,
     table_type_index,
     unquote_json_extracts,
     view_check_option_note,
     view_column_types,
+    view_lock_refused_note,
 )
 
 # The quote-aware SQL text scan (the literal / comment skip and mask, the view name scan,

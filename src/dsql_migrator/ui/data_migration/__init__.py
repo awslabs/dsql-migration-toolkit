@@ -4222,7 +4222,8 @@ def _pre_load_cdc_warning(
     ``network_types`` (the network-type warning) judges the tables for the same stack, with
     the applied DDL and the target catalog's column types (``_cdc_ui._network_type_context``),
     not counting a column CDC will not send (``_cdc_ui._network_uncaptured``: the selection's
-    column exclusions and STORED generated columns).
+    column exclusions and STORED generated columns), and the source inventory, by which a
+    reloaded table with an inet primary key held as text is told the inet-key warning's route.
     ``inet_text_key`` (the inet-key warning, a PostgreSQL source only) reads its own inputs
     on every sink plugin: the source inventory, the applied DDL and the target catalog's
     column types. The network-type context reads neither of the last two on a plugin that
@@ -4258,6 +4259,8 @@ def _pre_load_cdc_warning(
         # Read only for a stack whose plugin cannot stream them: else nothing is judged.
         if not plugin_streams_network_types(context["sink_plugin"]):
             context["uncaptured"] = _network_uncaptured(migration_state, inventory, selected)
+        # A reloaded table with an inet key held as text gets the inet-key warning's route.
+        context["inventory"] = inventory
     if inet_text_key:
         live_getter = getattr(migration_state, "live_target_column_types", None)
         context = {

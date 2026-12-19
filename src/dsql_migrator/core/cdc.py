@@ -2806,7 +2806,11 @@ def _network_type_varchar_reason(one: bool) -> str:
 
 
 def network_type_reload_sentence(
-    tables: "Iterable[str]", *, sink_plugin: object = None, opening: bool = False
+    tables: "Iterable[str]",
+    *,
+    sink_plugin: object = None,
+    opening: bool = False,
+    inet_keyed: "Iterable[str]" = (),
 ) -> "Optional[str]":
     """What the Full Load card's network-type warning (the Data Migration step's
     ``cdc_pre_load_network_type_warning``) says about ``tables``, or ``None`` when there is
@@ -2823,10 +2827,22 @@ def network_type_reload_sentence(
     catalog (:func:`network_type_plugin_refusal`'s facts are not there to say why such a
     column cannot stream, so it says so itself, on ``sink_plugin`` -- the deployed one);
     without, it follows those facts. The text names the tables (at most five,
-    :func:`_bounded_names`). Pure."""
+    :func:`_bounded_names`). Pure.
+
+    ``inet_keyed`` are the tables whose PostgreSQL inet primary key is a character column
+    (:data:`CDC_INET_TEXT_KEY_HEADER`'s warning, on the same Full Load card): kept as they
+    are, CDC would not find the rows Full Load writes, so they are not told to load without
+    re-creating them, but to redeploy CDC infrastructure for the Drop & reload that warning
+    asks for."""
     names = list(dict.fromkeys(tables))
     if not names:
         return None
+    keyed_set = set(inet_keyed)
+    keyed = [name for name in names if name in keyed_set]
+    if keyed:
+        return _network_type_reload_with_inet_keys(
+            names, keyed, sink_plugin=sink_plugin, opening=opening
+        )
     one = len(names) == 1
     it = "it" if one else "them"
     as_is = "it is" if one else "they are"
@@ -2846,6 +2862,54 @@ def network_type_reload_sentence(
         f"{_network_type_varchar_reason(one)}. {deployed_sink_plugin_sentence(sink_plugin)} "
         f"On Aurora DSQL now, {'the table has' if one else 'the tables have'} no such column "
         f"that CDC captures, {keep}: {load}"
+    )
+
+
+def _network_type_reload_with_inet_keys(
+    names: "Sequence[str]", keyed: "Sequence[str]", *, sink_plugin: object, opening: bool
+) -> str:
+    """:func:`network_type_reload_sentence` when some of ``names`` (``keyed``) have an inet
+    primary key held as a character column: those need the Drop & reload the inet-key
+    warning asks for, which this CDC infrastructure cannot stream, so their sentence says to
+    redeploy it before the load; the others (if any) can still stream as they are. Pure."""
+    plain = [name for name in names if name not in set(keyed)]
+    one = len(names) == 1
+    if opening:
+        text = (
+            f"A Drop & reload, or an Apply with Replace existing objects, re-creates "
+            f"{_bounded_names(names)} from Schema Conversion's DDL with an inet, cidr, macaddr "
+            "or macaddr8 column, which CDC cannot stream on this CDC infrastructure: "
+            f"{_network_type_varchar_reason(one)}. {deployed_sink_plugin_sentence(sink_plugin)}"
+        )
+        if plain:
+            one_plain = len(plain) == 1
+            it = "it" if one_plain else "them"
+            text += (
+                f" On Aurora DSQL now, {_bounded_names(plain)} {'has' if one_plain else 'have'} "
+                f"no such column that CDC captures, so CDC can stream {it} as "
+                f"{'it is' if one_plain else 'they are'}: load {it} without re-creating {it}."
+            )
+    else:
+        text = (
+            f"{_bounded_names(names)} {'has' if one else 'have'} no such column that CDC "
+            "captures on Aurora DSQL now, but a Drop & reload, or an Apply with Replace "
+            f"existing objects, re-creates {'it' if one else 'them'} from Schema Conversion's "
+            "DDL with such a column."
+        )
+        if plain:
+            one_plain = len(plain) == 1
+            it = "it" if one_plain else "them"
+            text += (
+                f" CDC can stream {_bounded_names(plain)} as "
+                f"{'it is' if one_plain else 'they are'}: load {it} without re-creating {it}."
+            )
+    one_keyed = len(keyed) == 1
+    return (
+        f"{text} {_bounded_names(keyed)} cannot stay as "
+        f"{'it is' if one_keyed else 'they are'}: {'its' if one_keyed else 'their'} inet "
+        f"primary key needs the Drop & reload that the warning '{CDC_INET_TEXT_KEY_HEADER}' "
+        "describes, which CDC streams only on CDC infrastructure deployed again, so Delete "
+        "CDC infrastructure and deploy it again before the load."
     )
 
 
@@ -2985,8 +3049,9 @@ def inet_text_key_warning(
             "(1.2.3.4), so CDC does not find the row Full Load wrote: an update inserts a "
             "second copy of the row, a delete leaves it in place, and only Validation shows "
             "it. Keep the key as inet: make sure Schema Conversion's DDL has the column as "
-            "inet, then run Full Load again with Drop & reload so the table is re-created "
-            "from it, on CDC infrastructure deployed by version 0.1.592 or later."
+            "inet, then reload the table on the Full Load step ('Reload specific tables…') "
+            "choosing Drop & reload, so it is re-created from it, on CDC infrastructure "
+            "deployed by version 0.1.592 or later."
         )
     return CDC_INET_TEXT_KEY_HEADER, body
 

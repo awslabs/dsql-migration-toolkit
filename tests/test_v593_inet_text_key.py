@@ -193,9 +193,13 @@ def test_the_start_cdc_text() -> None:
         "writes it without (1.2.3.4), so CDC does not find the row Full Load wrote: an update "
         "inserts a second copy of the row, a delete leaves it in place, and only Validation "
         "shows it. Keep the key as inet: make sure Schema Conversion's DDL has the column as "
-        "inet, then run Full Load again with Drop & reload so the table is re-created from it, "
-        "on CDC infrastructure deployed by version 0.1.592 or later."
+        "inet, then reload the table on the Full Load step ('Reload specific tables…') "
+        "choosing Drop & reload, so it is re-created from it, on CDC infrastructure deployed "
+        "by version 0.1.592 or later."
     )
+    # v0.1.593 final review: after the load, "run Full Load again" read as reloading every
+    # table; the card names the one-table reload the Validation step names too.
+    assert "run Full Load again" not in body, body
 
 
 @pytest.mark.parametrize("text_in, where", [
@@ -379,6 +383,50 @@ def test_the_pre_load_card_says_nothing_otherwise() -> None:
         assert pre_load_inet_text_key_warning(_text_state(mtype), jobs, _pg(), inv) is None
     native = _text_state(live={"app.hosts": {"ip": "inet"}})
     assert pre_load_inet_text_key_warning(native, jobs, _pg(), inv) is None
+
+
+def test_the_network_type_card_agrees_with_the_inet_key_card() -> None:
+    """v0.1.593 final review. FAILS WITHOUT THE FIX: on a stack deployed with an older sink
+    plugin, a table whose target holds its inet key as text while the applied DDL has inet
+    got two cards that disagreed -- the network-type card said "load it without re-creating
+    it", the inet-key card that a Drop & reload must re-create it as inet."""
+    from dsql_migrator.ui.data_migration import (
+        pre_load_inet_text_key_warning,
+        pre_load_network_type_warning,
+    )
+
+    state = _text_state(plugin="v57", applied=_applied("inet"))
+    _h, network = pre_load_network_type_warning(state, _Jobs({}), _pg(), _inventory())
+    _h, inet_key = pre_load_inet_text_key_warning(state, _Jobs({}), _pg(), _inventory())
+    assert "load with Drop & reload" in inet_key, inet_key
+    assert "without re-creating" not in network, network
+    assert (
+        "app.hosts cannot stay as it is: its inet primary key needs the Drop & reload that "
+        f"the warning '{_HEADER}' describes, which CDC streams only on CDC infrastructure "
+        "deployed again, so Delete CDC infrastructure and deploy it again before the load."
+    ) in network, network
+
+
+def test_the_network_type_card_still_offers_the_plain_tables_their_route() -> None:
+    """A reloaded table without such a key keeps "load it without re-creating it" beside
+    one that has it."""
+    from dsql_migrator.ui.data_migration import pre_load_network_type_warning
+    from dsql_migrator.ui.data_migration._models import cdc_pre_load_network_type_warning
+
+    applied = {"app.hosts": _ddl("hosts", '"ip" inet PRIMARY KEY, "seen" text'),
+               "app.users": _ddl("users", '"id" bigint PRIMARY KEY, "ip" inet')}
+    state = _text_state(plugin="v57", applied=applied)
+    _h, body = pre_load_network_type_warning(state, _Jobs({}), _pg(), _inventory())
+    assert (
+        "On Aurora DSQL now, app.users has no such column that CDC captures, so CDC can "
+        "stream it as it is: load it without re-creating it. app.hosts cannot stay as it is:"
+    ) in body, body
+    # Without the inventory (a MySQL source has no inet), the card is as it was.
+    plain = cdc_pre_load_network_type_warning(
+        _NAMES, planned=True, table_lock=None, sink_plugin="v57", applied=applied,
+        live_column_types=_TEXT_CATALOG)
+    assert "cannot stay as" not in plain[1]
+    assert "CDC can stream them as they are: load them without re-creating them." in plain[1]
 
 
 def _render_card(monkeypatch, *, job, warning):

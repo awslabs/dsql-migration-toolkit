@@ -36,6 +36,9 @@ retries the transaction on SQLSTATE 40001, and a check-then-insert needs a uniqu
 `SKIP LOCKED` skips nothing, so workers get the same rows, and `NOWAIT` never fails; and a
 lock that Aurora DSQL refuses as written (with an aggregate, `GROUP BY`, `DISTINCT`, a window
 function or `UNION`, or with an outer join and no `OF`) is flagged with the rewrite to use.
+A table lock (`LOCK TABLES`, or PostgreSQL's `LOCK`), a `DECLARE ... CURSOR` and a call to
+an advisory lock (`pg_advisory_lock()`), none of which Aurora DSQL has, are kept as written
+and flagged with what to do instead.
 Every such finding is classified **MANUAL**. For the broader application-code anti-pattern
 scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupported functions) see
 [Chapter 2](02-evaluation-and-schema-conversion.md).

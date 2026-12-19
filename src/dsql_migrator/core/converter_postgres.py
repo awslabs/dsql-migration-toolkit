@@ -852,6 +852,20 @@ def clamp_pg_character(pg_type: str) -> "tuple[str, Optional[str]]":
     )
 
 
+def _pg_over_long_character(pg_type: str) -> "Optional[tuple[str, int]]":
+    """``("varchar", 65535)`` / ``("char", 4096)`` when ``pg_type`` is a character type whose
+    declared length is above Aurora DSQL's ceiling (:func:`clamp_pg_character` converts such
+    a column to text), else ``None``. What a domain over one is judged by
+    (:func:`pg_domain_verdict`): the domain over the declared length is refused as the
+    column would be. Pure."""
+    match = _PG_CHAR_SPEC_RE.match(pg_type or "")
+    if match is None:
+        return None
+    fixed = match.group(1).lower() in {"character", "char", "bpchar"}
+    ceiling = _DSQL_MAX_CHAR_LENGTH if fixed else _DSQL_MAX_VARCHAR_LENGTH
+    return ("char" if fixed else "varchar", ceiling) if int(match.group(2)) > ceiling else None
+
+
 # The DSQL type each unsupported PostgreSQL type is SUBSTITUTED with, and why that
 # substitution is safe on the DATA path (not just the DDL). Every target here is one
 # ``_pg_read_expression`` already knows how to read the source value into:
@@ -1060,6 +1074,50 @@ def _pg_remodel_target(base: str, *, type_kind: Optional[str] = None) -> Optiona
     return target
 
 
+def _pg_type_schema(name: str) -> Optional[str]:
+    """The schema a ``format_type`` name is qualified with, as it is written there (``app``
+    of ``app.email``, ``"My App"`` of ``"My App".email``), or ``None`` for an unqualified
+    name (a type on the source's search_path, such as one in public). Pure."""
+    quoted = False
+    cut = -1
+    for index, char in enumerate(name):
+        if char == '"':
+            quoted = not quoted
+        elif char == "." and not quoted:
+            cut = index
+    return name[:cut] if cut > 0 else None
+
+
+def _pg_domain_create_how(pg_type: str, base_type: Optional[str]) -> str:
+    """How to create a domain on Aurora DSQL before the Apply, for the notes that say to:
+    with its source definition, for example ``CREATE DOMAIN app.email AS text CHECK
+    (...)``, after its schema -- which a new cluster does not have until the Apply creates
+    it with the tables (``CREATE SCHEMA IF NOT EXISTS``), so the CREATE DOMAIN alone fails
+    there (3F000). ``base_type`` ``None``: written ``<base type>``. Pure."""
+    create = f"CREATE DOMAIN {pg_type} AS {base_type or '<base type>'} CHECK (...)"
+    schema = _pg_type_schema(pg_type)
+    if schema is None:
+        return f"with its definition from the source (psql's \\dD+ shows it), for example {create}"
+    return (
+        "with its definition from the source (psql's \\dD+ shows it), in its schema, which a "
+        "new Aurora DSQL cluster does not have until the Apply creates it: for example "
+        f"CREATE SCHEMA IF NOT EXISTS {schema}; {create}"
+    )
+
+
+def _pg_domain_note(pg_type: str, base_type: Optional[str]) -> str:
+    """The note on a column of a domain Aurora DSQL can create (see
+    :func:`unsupported_dsql_reason`). Pure."""
+    return (
+        f"'{pg_type}' is a user-defined DOMAIN. Aurora DSQL supports CREATE DOMAIN, so "
+        "this column can keep its type -- but the domain does not exist on the target "
+        "yet and the converter does not create it, so the CREATE TABLE would be "
+        "rejected as-is. Create the domain on Aurora DSQL first, "
+        f"{_pg_domain_create_how(pg_type, base_type)}. Or replace the column's type with the "
+        "domain's base type and re-add its CHECK on the column."
+    )
+
+
 def unsupported_dsql_reason(
     pg_type: Optional[str],
     *,
@@ -1115,17 +1173,10 @@ def unsupported_dsql_reason(
         # created, used as a column type, and an out-of-range value rejected by the
         # domain's CHECK). The domain itself still has to be created on the target, which
         # the caller's own DDL does not do yet, so it is reported as an ACTION rather than
-        # as a loss. This is the text for a domain over a type Aurora DSQL supports; one
-        # over a type it lacks gets pg_domain_reason's, which reads the base type.
-        return (
-            f"'{pg_type}' is a user-defined DOMAIN. Aurora DSQL supports CREATE DOMAIN, so "
-            "this column can keep its type -- but the domain does not exist on the target "
-            "yet and the converter does not create it, so the CREATE TABLE would be "
-            "rejected as-is. Create the domain on Aurora DSQL first (CREATE DOMAIN "
-            f"{pg_type} AS <base type> CHECK (...), copying the definition from the source "
-            "with \\dD), or replace the column's type with the domain's base type and "
-            "re-add its CHECK on the column."
-        )
+        # as a loss. This is the text for a domain over a type Aurora DSQL supports, without
+        # its base type (pg_domain_reason gives it with); one over a type it lacks gets
+        # pg_domain_reason's, which reads the base type.
+        return _pg_domain_note(pg_type, None)
     no_create_type = (
         "Aurora DSQL has no CREATE TYPE, so the type cannot be created on the target and "
         "any column declared with it is rejected"
@@ -1192,12 +1243,16 @@ def pg_domain_verdict(column: ColumnDef) -> PgDomainVerdict:
     over a type Aurora DSQL lacks (an array, money, xml, an extension's type such as cube or
     citext, a system type such as oid) cannot be created: ``"base_unsupported"``. ``"base_unknown"`` is a base this tool did
     not read -- a type of the user's, possibly a domain itself, since ``base_type`` is read
-    one level deep -- or no base at all. For a column whose ``type_kind`` is ``"domain"``.
-    Pure.
+    one level deep -- or no base at all. A domain over varchar or char whose declared
+    length is above what Aurora DSQL accepts (:func:`_pg_over_long_character`) is
+    ``"base_unsupported"`` too: its base type's name is supported, but not at that length.
+    For a column whose ``type_kind`` is ``"domain"``. Pure.
     """
     base = column.base_type
     if not base:
         return "base_unknown"
+    if _pg_over_long_character(base) is not None:
+        return "base_unsupported"
     if unsupported_dsql_reason(base) is None:
         return "creatable"
     from dsql_migrator.core.prerequisites_postgres import (
@@ -1242,6 +1297,13 @@ def pg_domain_base_clause(column: ColumnDef) -> str:
     if verdict == "creatable":
         return f"a domain over {base}"
     if verdict == "base_unsupported":
+        over_long = _pg_over_long_character(base)
+        if over_long is not None:
+            kind, ceiling = over_long
+            return (
+                f"a domain over {base}, a declared length above the {ceiling} bytes Aurora "
+                f"DSQL accepts for {kind}, so the domain cannot be created there as it is"
+            )
         return (
             f"a domain over {base}, which Aurora DSQL does not support, so the domain "
             "cannot be created there"
@@ -1256,11 +1318,11 @@ def pg_domain_base_clause(column: ColumnDef) -> str:
 
 def pg_domain_reason(column: ColumnDef) -> str:
     """The note on a DOMAIN column: for one Aurora DSQL can create, that it has to be
-    created there first (:func:`unsupported_dsql_reason`'s domain text); for one it
-    cannot, why, and the column's type to change instead. Pure."""
+    created there first, with its base type (:func:`unsupported_dsql_reason`'s domain text
+    has none); for one it cannot, why, and the column's type to change instead. Pure."""
     verdict = pg_domain_verdict(column)
     if verdict == "creatable" or not column.base_type:
-        return str(unsupported_dsql_reason(column.mysql_type, type_kind="domain"))
+        return _pg_domain_note(column.mysql_type, column.base_type)
     clause = pg_domain_base_clause(column)
     if verdict == "base_unsupported":
         target = substitute_pg_unsupported_type(column.base_type)[0] or "text"

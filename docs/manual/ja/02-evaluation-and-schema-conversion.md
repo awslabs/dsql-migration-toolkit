@@ -189,7 +189,7 @@ Data Migration の **Exclude tables & columns...** を使います
 |---|---|---|
 | 変わるもの | 各型は Aurora DSQL の型にマッピングされます: `TINYINT(1)` → `boolean`、`DATETIME` → `timestamp`、`BLOB` → `bytea`、`ENUM` → CHECK 付きの `text`。 | ほとんどの型はそのままです。Aurora DSQL にない型は、同じデータを保持する型に変更されます: 配列 → `jsonb`、`money` → `numeric(23,4)`、`xml` → `text`。 |
 | Review needed | `TINYINT(1)`、`BIT`、`YEAR`、`TIME`、`ENUM`/`SET`、空間型、`MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`、大文字小文字を区別しない照合順序 | 精度のない `numeric`、変更されるすべての型、`bytea`/`json`/`jsonb`、長すぎる `varchar(n)`/`char(n)`、`C` 以外の照合順序、domain (先に作成が必要) |
-| Unsupported | — | composite 型、Aurora DSQL にない型を基にした domain、ユーザー定義の範囲型、拡張機能の型 (`citext`、`hstore`、PostGIS、pgvector)、システム型 (`oid`、`pg_lsn`、…) |
+| Unsupported | — | composite 型、Aurora DSQL にない型や Aurora DSQL が受け付ける長さを超える `varchar(n)`/`char(n)` を基にした domain、ユーザー定義の範囲型、拡張機能の型 (`citext`、`hstore`、PostGIS、pgvector)、システム型 (`oid`、`pg_lsn`、…) |
 | 完全なマッピング | [MySQL → Aurora DSQL](#mysql--aurora-dsql) | [PostgreSQL → Aurora DSQL](#postgresql--aurora-dsql) |
 
 変換が行うその他のこと:
@@ -563,8 +563,8 @@ Schema Conversion で列を変更するまでテーブルは UNSUPPORTED と評�
 |---|---|---|---|---|
 | A user-defined enum (`CREATE TYPE … AS ENUM`) | `text`, with a CHECK on the values | MANUAL `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL には `CREATE TYPE` がありません。CHECK が許可される値を保ち、デフォルトはテキストとして保たれます。並べ替えは enum の順序ではなくアルファベット順になります。 |
 | A composite type (`CREATE TYPE … AS (…)`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | Aurora DSQL には `CREATE TYPE` がありません。Schema Conversion で列を `text` に変更してください (その場合 Full Load は、`(1,abc)` のような値のテキスト形式をコピーします)。 |
-| A domain (`CREATE DOMAIN`) | As on the source | MANUAL `PG_UNSUPPORTED_TYPE` | — | ツールは domain を作成しません: 適用する前に Aurora DSQL で domain を作成する (定義はソースから `\dD+` でコピーします) か、Schema Conversion で列を domain の基本型 (とその CHECK) に変更してください。CDC はこの列を基本型として扱います。 |
-| A domain over a type Aurora DSQL lacks (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | この domain は Aurora DSQL で作成できません: Schema Conversion で列の型を変更してください (例: `money` を基にした domain なら `numeric(23,4)` に、それ以外なら `text` に)。CDC はこの列を基本型として扱います: `cube` のように、この表で *NULL で届く* とされている型を基にした domain も、NULL で届きます。別の domain を基にした domain も同じ分類になります: 内側の domain の基本型を Aurora DSQL がサポートしている場合は、適用する前に両方の domain を Aurora DSQL で作成してください。 |
+| A domain (`CREATE DOMAIN`) | As on the source | MANUAL `PG_UNSUPPORTED_TYPE` | — | ツールは domain を作成しません: 適用する前に Aurora DSQL で domain を作成する (定義はソースから `\dD+` でコピーします。そのスキーマがまだ Aurora DSQL にない場合は、先に `CREATE SCHEMA IF NOT EXISTS` で作成します) か、Schema Conversion で列を domain の基本型 (とその CHECK) に変更してください。CDC はこの列を基本型として扱います。 |
+| A domain over a type Aurora DSQL lacks (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | この domain は Aurora DSQL で作成できません: Schema Conversion で列の型を変更してください (例: `money` を基にした domain なら `numeric(23,4)` に、それ以外なら `text` に)。CDC はこの列を基本型として扱います: `cube` のように、この表で *NULL で届く* とされている型を基にした domain も、NULL で届きます。別の domain を基にした domain も同じ分類になります: 内側の domain の基本型を Aurora DSQL がサポートしている場合は、適用する前に両方の domain を Aurora DSQL で作成してください。65535 を超える `varchar(n)` や 4096 を超える `char(n)` を基にした domain も、Aurora DSQL が拒否するため同じ分類になります: 列を `text` に変更してください。 |
 | `int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | テキスト形式 (`[1,5)`) で保たれ、範囲演算子 (`@>`、`&&`) と関数 (`lower()`、`upper()`) はもう使えません。 |
 | `int4multirange`, `int8multirange`, `nummultirange`, `tsmultirange`, `tstzmultirange`, `datemultirange` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL で届く | 範囲型と同じです (テキスト形式は `{[1,3),[5,7)}`)。 |
 | A user-defined range (`CREATE TYPE … AS RANGE`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | Schema Conversion で列を `text` に変更してください。 |
@@ -636,7 +636,7 @@ Evaluation が報告する検出結果をソースエンジン別にまとめた
 | 通常の列になる生成列 (`GENERATED_COLUMN`) | カットオーバー後は何も値を計算しません: アプリケーションで計算するか、適用する前に式を再追加してください ([変換が代わりに行ってくれること](#変換が代わりに行ってくれること))。PostgreSQL の `STORED` 列は保持されます。 |
 | ソースの `CHECK` 制約 (`CHECK_CONSTRAINT_DROPPED`) | 引き継がれません。Aurora DSQL が受け付けるものはロードの後に 1 つずつ再追加するか (変換の注記がその文を示します)、規則をアプリケーションで強制してください。 |
 | ツールが再現できないビュー (`VIEW_NOT_CONVERTED`、`VIEW_UNSUPPORTED_SQL`、`VIEW_REMODELLED_COLUMN`) | 変換したままでは適用に失敗するか、異なる結果を返します: 適用する前にターゲット DDL を編集するか、ロードの後に手作業で作り直してください。行ロックについての検出結果は例外です (次の行)。 |
-| MySQL ビューの行ロック (`VIEW_UNSUPPORTED_SQL`、`LOCK IN SHARE MODE` なら `VIEW_NOT_CONVERTED` も) | 変換したまま適用できます: `FOR UPDATE` はそのまま残り、Aurora DSQL がサポートしない `LOCK IN SHARE MODE` (`FOR SHARE`) は `FOR UPDATE` になります。Aurora DSQL は行をロックせずにコミット時に検査するため、アプリケーションが SQLSTATE 40001 でトランザクション全体を再試行するようにしてください。同じキーの行が存在することだけが重要なら、代わりにターゲット DDL に `FOR KEY SHARE` と書いてください。 |
+| MySQL ビューの行ロック (`VIEW_UNSUPPORTED_SQL`、`LOCK IN SHARE MODE` か Aurora DSQL が拒否するロックなら `VIEW_NOT_CONVERTED` も) | 変換したまま適用できます: `FOR UPDATE` はそのまま残り、Aurora DSQL がサポートしない `LOCK IN SHARE MODE` (`FOR SHARE`) は `FOR UPDATE` になります。Aurora DSQL は行をロックせずにコミット時に検査するため、アプリケーションが SQLSTATE 40001 でトランザクション全体を再試行するようにしてください。同じキーの行が存在することだけが重要なら、代わりにターゲット DDL に `FOR KEY SHARE` と書いてください。例外は、変換したままでは Aurora DSQL で失敗すると `VIEW_NOT_CONVERTED` が示すロックです (集計、`GROUP BY`、`DISTINCT`、ウィンドウ関数、`UNION` のあるビュー、または外部結合の NULL になる側): 適用する前に、その説明のとおりにターゲット DDL を変更してください。 |
 | トリガー、ストアドプロシージャと関数 (`TRIGGER_UNSUPPORTED`、`PROC_PLPGSQL`) | Aurora DSQL はトリガー (PL/pgSQL のトリガー関数を使用) と SQL・PL/pgSQL の関数・プロシージャをサポートしますが、ツールはこれらを移行しません: ターゲットに作り直すまで、ターゲットではそれが行っていた処理を何も行いません。MySQL のものは PL/pgSQL で書き直し、PostgreSQL のものはたいていその定義からそのまま作り直せます。Aurora DSQL の PL/pgSQL には `EXCEPTION` ブロック、明示的なカーソル、`RAISE LOG`/`DEBUG` がないため (`FOR … IN` のクエリループは使えます)、それらが必要なロジックはアプリケーションへ移します。ルーチンは何かが呼び出す前に作成し、トリガーはデータのロードが終わってから (CDC マイグレーションなら最終ドレインの後、カットオーバー時に) 作成します: コピーされた行にはソースのトリガーが行った処理がすでに反映されているため、ツールが行を書き込んでいる間にトリガーがあると、同じ処理がもう一度行われます ([§4.4](04-cdc-and-dsql-constraints.md#44-sink-がデータパスで-dsql-の制約を処理する方法))。**Drop & reload**、または Schema Conversion の Replace はテーブルのトリガーも削除するため、その後で作り直してください。 |
 | そのままの形では引き継がれないインデックス (`UNSUPPORTED_INDEX_TYPE`、`PG_INDEX_NOT_PRESERVED`、`EXPRESSION_INDEX`、`TOO_MANY_INDEXES`) | 全文検索、空間検索、GIN や GiST による検索はデータベースの外 (例: Amazon OpenSearch Service) へ移し、式インデックスはロードの後に作り直し (`CREATE INDEX ASYNC`)、セカンダリインデックスはテーブルあたり 23 個までにしてください。 |
 
@@ -664,7 +664,7 @@ Evaluation が報告する検出結果をソースエンジン別にまとめた
 | 検出結果 | 対処 |
 |---|---|
 | 行レベルセキュリティ (`PG_ROW_LEVEL_SECURITY`) | カットオーバー後は、テーブルにアクセスできるすべてのロールがすべての行にアクセスできます: ポリシーはアプリケーションで強制してください (検出結果がそれらを一覧します)。すべての行を読めるユーザー (スーパーユーザー、`BYPASSRLS` を持つロール、または `FORCE ROW LEVEL SECURITY` でないテーブルの所有者) で移行してください。そうでないと、ロードはそのテーブルで停止します。 |
-| 代替型のない列型 (`PG_UNSUPPORTED_TYPE`) | composite 型、Aurora DSQL にない型を基にした domain、拡張機能の型 (`citext`、`hstore`、PostGIS、pgvector)、またはシステム型です: 適用する前に、Schema Conversion で列のターゲット型を変更してください (例: `text` に)。 |
+| 代替型のない列型 (`PG_UNSUPPORTED_TYPE`) | composite 型、Aurora DSQL にない型 (または Aurora DSQL が受け付ける長さを超える `varchar(n)`/`char(n)`) を基にした domain、拡張機能の型 (`citext`、`hstore`、PostGIS、pgvector)、またはシステム型です: 適用する前に、Schema Conversion で列のターゲット型を変更してください (例: `text` に)。 |
 | ユーザー定義の集約関数またはウィンドウ関数 (`PROC_PLPGSQL`) | Aurora DSQL にはどちらもありません: 組み込みの集約関数・ウィンドウ関数を使うクエリか、アプリケーションで計算してください。 |
 
 **データを変更または拒否するもの** (Review needed)
@@ -680,7 +680,7 @@ Evaluation が報告する検出結果をソースエンジン別にまとめた
 |---|---|
 | キーではない `serial` 列や identity 列 (`NON_KEY_SEQUENCE`) | ターゲットには値を生成するものがないため、その列を省略した `INSERT` は拒否されるか (`23502`)、NULL を許す列では NULL を格納します。値はアプリケーションが指定するか、適用する前にターゲット DDL で列を `bigint GENERATED BY DEFAULT AS IDENTITY` と宣言し (列の型は後から変更できません)、カットオーバー前にロード済みの値の次から再開させてください。 |
 | どの列にも所有されていないシーケンス (`PG_STANDALONE_SEQUENCE`) | 作成されません。カットオーバー前に作成し (検出結果がその文を示します)、カットオーバー時にソースの最終値の次へ進めてください: ツールはこれを同期しません ([§10.3](10-conclusion.md#103-カットオーバー-アプリケーションを-dsql-へ切り替える))。 |
-| domain の列 (`PG_UNSUPPORTED_TYPE`) | ツールは domain を作成しません: 適用する前に各 domain を Aurora DSQL で作成するか、Schema Conversion で列を domain の基本型とその CHECK に変更してください。 |
+| domain の列 (`PG_UNSUPPORTED_TYPE`) | ツールは domain を作成しません: 適用する前に各 domain を Aurora DSQL で作成する (そのスキーマがまだない場合はスキーマから) か、Schema Conversion で列を domain の基本型とその CHECK に変更してください。 |
 | Aurora DSQL が宣言どおりに強制できない規則 (`PG_EXCLUSION_CONSTRAINT`、`PG_TEMPORAL_KEY`、`PG_FK_PERIOD`) | `EXCLUDE` 制約、`WITHOUT OVERLAPS` のキー、`FOREIGN KEY … PERIOD` は、カットオーバー後は強制されません: 規則をアプリケーションで強制するか、設計を変更してください。`WITHOUT OVERLAPS` の主キーを持つ大きなテーブルは、ロードする前にソースでそのキー列に btree インデックスを追加してください。 |
 | `DEFERRABLE` の主キーまたは一意キー (`PG_DEFERRABLE_KEY`) | 即時に検査されるため、2 つの行に一時的に同じキー値を持たせる書き込み (入れ替えや番号の振り直し) は失敗します。CDC を使う場合、そのような主キーはテーブルの `REPLICA IDENTITY` になれません: `REPLICA IDENTITY DEFAULT` のままのテーブルは、ソースでキーを `NOT DEFERRABLE` で作り直すか、テーブルを `REPLICA IDENTITY FULL` に設定するまで、CDC の前提条件チェックで失敗します。 |
 | インストール済みの拡張機能 (`PG_EXTENSION_UNSUPPORTED`) | Aurora DSQL には拡張機能がありません: アプリケーションからの呼び出しを置き換えてください (`gen_random_uuid()` は組み込みです)。 |

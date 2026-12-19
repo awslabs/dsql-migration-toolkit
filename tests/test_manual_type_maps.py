@@ -132,7 +132,10 @@ ROW_PROBES: "dict[tuple[str, str], dict[str, list[Probe]]]" = {
     ("postgres", "CREATE DOMAIN … AS money"): {"replace": [
         Probe("ch02.price", _kw(type_kind="domain", base_type="money")),
         Probe("ch02.email", _kw(type_kind="domain", base_type="citext")),
-        Probe("ch02.ref", _kw(type_kind="domain", base_type="oid"))]},
+        Probe("ch02.ref", _kw(type_kind="domain", base_type="oid")),
+        # v0.1.593 final review: a length above what Aurora DSQL accepts is graded so too.
+        Probe("ch02.memo", _kw(type_kind="domain", base_type="character varying(70000)")),
+        Probe("ch02.code", _kw(type_kind="domain", base_type="character(5000)"))]},
     ("postgres", "CREATE TYPE … AS RANGE"): {"replace": [
         Probe("ch02.floatrange", _kw(type_kind="range"))]},
     ("postgres", "integer[] | text[]"): {"extra": [

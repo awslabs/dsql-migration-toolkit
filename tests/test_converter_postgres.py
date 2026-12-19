@@ -11,6 +11,7 @@ from dsql_migrator.core.converter_postgres import (
     build_pg_source_ddl,
     clamp_pg_numeric,
     normalize_pg_base_type,
+    pg_domain_reason,
     unconstrained_numeric_note,
     unsupported_dsql_reason,
 )
@@ -2113,8 +2114,73 @@ def test_a_domain_over_text_column_is_manual_with_its_type_kept() -> None:
     r = _convert_pg(_domain_col("email", "app.email_address", "text"))
     (note,) = [w for w in r.warnings if w.column_name == "email"]
     assert note.classification is Classification.MANUAL
-    assert note.message == unsupported_dsql_reason("app.email_address", type_kind="domain")
+    # The note gives the domain's real base type and the schema step (v0.1.593 final
+    # review): a new cluster has no schema app until the Apply creates it, so a bare
+    # CREATE DOMAIN app.email_address fails there (3F000).
+    assert note.message == pg_domain_reason(_domain_col("email", "app.email_address", "text"))
+    assert "CREATE DOMAIN app.email_address AS text CHECK (...)" in note.message, note.message
+    assert "CREATE SCHEMA IF NOT EXISTS app; CREATE DOMAIN" in note.message, note.message
+    assert "psql's \\dD+ shows it" in note.message, note.message
+    assert "<base type>" not in note.message, note.message
     assert '"email" app.email_address NOT NULL' in r.target_ddl, r.target_ddl
+
+
+def test_a_domain_note_without_a_schema_or_a_base_says_so() -> None:
+    """An unqualified domain (on the source's search_path) gets no schema step, and with
+    no base type read the example keeps the placeholder."""
+    plain = pg_domain_reason(_domain_col("email", "email_address", "text"))
+    assert "CREATE SCHEMA" not in plain, plain
+    assert "for example CREATE DOMAIN email_address AS text CHECK (...)" in plain, plain
+    quoted = pg_domain_reason(_domain_col("email", '"My App".email', "text"))
+    assert 'CREATE SCHEMA IF NOT EXISTS "My App"; CREATE DOMAIN "My App".email' in quoted
+    bare = unsupported_dsql_reason("app.email_address", type_kind="domain")
+    assert "CREATE SCHEMA IF NOT EXISTS app; CREATE DOMAIN app.email_address AS <base type>" in (
+        bare
+    ), bare
+
+
+@pytest.mark.parametrize(
+    "base, kind, ceiling",
+    [
+        ("character varying(70000)", "varchar", 65535),
+        ("character(5000)", "char", 4096),
+        ("bpchar(5000)", "char", 4096),
+    ],
+)
+def test_a_domain_over_an_over_long_character_type_is_unsupported(
+    base: str, kind: str, ceiling: int
+) -> None:
+    """Aurora DSQL refuses varchar above 65535 and char above 4096, so a domain over one
+    cannot be created there as it is: Unsupported, not Review needed with a CREATE DOMAIN
+    that would fail."""
+    from dsql_migrator.core.assessor import CompatibilityAssessor
+    from dsql_migrator.core.models import SourceInventory
+
+    column = _domain_col("v", "app.long_text", base, nullable=True)
+    r = _convert_pg(column)
+    (note,) = [w for w in r.warnings if w.column_name == "v"]
+    assert note.classification is Classification.UNSUPPORTED, note
+    assert note.message == (
+        f"'app.long_text' is a domain over {base}, a declared length above the {ceiling} "
+        f"bytes Aurora DSQL accepts for {kind}, so the domain cannot be created there as it "
+        "is: change the column's type in Schema Conversion (for example to text) before "
+        "you apply."
+    )
+    table = TableDef(name="app.t", columns=[_col("id", "bigint", False), column],
+                     primary_key=["id"])
+    report = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(
+        SourceInventory(tables=[table])
+    )
+    (item,) = report.items
+    assert item.classification is Classification.UNSUPPORTED, item.concerns
+
+
+@pytest.mark.parametrize("base", ["character varying(65535)", "character(4096)", "varchar"])
+def test_a_domain_over_a_character_type_at_the_ceiling_stays_creatable(base: str) -> None:
+    r = _convert_pg(_domain_col("v", "app.v", base, nullable=True))
+    (note,) = [w for w in r.warnings if w.column_name == "v"]
+    assert note.classification is Classification.MANUAL, note
+    assert f"CREATE DOMAIN app.v AS {base} CHECK (...)" in note.message, note.message
 
 
 def test_a_unique_index_on_a_domain_over_text_is_emitted() -> None:

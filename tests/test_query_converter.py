@@ -491,6 +491,210 @@ def test_mysql_lock_refusal_suggests_an_of_list_that_runs(of: str) -> None:
         )
 
 
+# v0.1.593 final review: shapes the refusal check missed or got wrong. Each FAILS WITHOUT
+# THE FIX (the note said the query runs, or named an OF list PostgreSQL refuses).
+
+
+@pytest.mark.parametrize(
+    "sql, says, of",
+    [
+        # A join group inside another pair of parentheses, or alone in double ones.
+        ("SELECT a.id FROM ((t a JOIN u b ON b.x = a.id) LEFT JOIN v c ON c.y = b.id) "
+         "FOR UPDATE", "nullable side of an outer join (c)", "a, b"),
+        ("SELECT a.id FROM ((t a LEFT JOIN v c ON c.y = a.id)) FOR UPDATE",
+         "nullable side of an outer join (c)", "a"),
+        ("SELECT a.id FROM w JOIN ((t a JOIN u b ON b.x = a.id) LEFT JOIN v c ON c.y = b.id) "
+         "ON w.k = a.id FOR UPDATE", "nullable side of an outer join (c)", "w, a, b"),
+        # A derived table inside a join group: the lock is pushed down into it too.
+        ("SELECT a.id FROM (t a JOIN (SELECT k, COUNT(*) n FROM u GROUP BY k) s ON s.k = a.id) "
+         "FOR UPDATE", "a UNION or an outer join (s)", "a"),
+        ("SELECT a.id FROM w JOIN (t a JOIN (SELECT k, COUNT(*) n FROM u GROUP BY k) s "
+         "ON s.k = a.id) ON w.k = a.id FOR UPDATE", "a UNION or an outer join (s)", "w, a"),
+        ("SELECT a.id FROM t a JOIN (u b JOIN (SELECT k, COUNT(*) n FROM v GROUP BY k) s "
+         "ON s.k = b.id) ON b.y = a.id FOR UPDATE", "a UNION or an outer join (s)", "a, b"),
+        # NOT of an AND is an OR of NOTs (PostgreSQL pushes the NOT down before it judges
+        # the join), which does not need b's row.
+        ("SELECT a.id FROM t a LEFT JOIN u b ON b.x = a.id WHERE NOT (b.y = 1 AND a.z = 2) "
+         "FOR UPDATE", "nullable side of an outer join (b)", "a"),
+        ("SELECT a.id FROM t a LEFT JOIN u b ON b.x = a.id WHERE NOT (a.y BETWEEN b.lo AND 2) "
+         "FOR UPDATE", "nullable side of an outer join (b)", "a"),
+    ],
+)
+def test_mysql_lock_refused_in_a_nested_shape(sql: str, says: str, of: str) -> None:
+    (warning,) = _lock_warnings(_convert_as("mysql", sql))
+    assert warning.code == CODE_ROW_LOCK_REFUSED, warning.message
+    assert warning.classification is Classification.MANUAL
+    assert says in warning.message, warning.message
+    assert _suggested_of(warning.message) == of, warning.message
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # NOT of an OR is an AND of NOTs, which needs b's row; so do NOT (b.y IS NULL),
+        # a double NOT, and a NOT BETWEEN on b's column.
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.x = a.id WHERE NOT (b.y = 1 OR a.z = 2) "
+        "FOR UPDATE",
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.x = a.id WHERE NOT (b.y IS NULL) FOR UPDATE",
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.x = a.id WHERE NOT (NOT (b.y = 1)) FOR UPDATE",
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.x = a.id WHERE NOT (b.y BETWEEN 1 AND 2) "
+        "FOR UPDATE",
+        # A CTE is not locked by a lock without an OF list, so one on the nullable side
+        # takes no lock there.
+        "WITH c AS (SELECT id FROM t) SELECT w.id FROM w LEFT JOIN c ON c.id = w.id FOR UPDATE",
+    ],
+)
+def test_mysql_lock_not_refused_in_a_nested_shape(sql: str) -> None:
+    (warning,) = _lock_warnings(_convert_as("mysql", sql))
+    assert warning.code == CODE_ROW_LOCK_OCC, warning.message
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH c AS (SELECT id FROM t) SELECT c.id FROM c LEFT JOIN u ON u.x = c.id FOR UPDATE",
+        "WITH c AS (SELECT id FROM t) SELECT c.id FROM c JOIN (SELECT k, COUNT(*) n FROM u "
+        "GROUP BY k) s ON s.k = c.id FOR UPDATE",
+    ],
+)
+def test_mysql_lock_refusal_never_names_a_cte_in_the_of_list(sql: str) -> None:
+    """PostgreSQL refuses an OF list that names a WITH query, so a query whose only other
+    table is one is told to select its rows in a separate query."""
+    (warning,) = _lock_warnings(_convert_as("mysql", sql))
+    assert warning.code == CODE_ROW_LOCK_REFUSED
+    assert "OF c" not in warning.message, warning.message
+    assert "select the rows the transaction relies on FOR UPDATE in a separate query" in (
+        warning.message
+    ), warning.message
+
+
+def test_mysql_lock_refusal_names_the_base_table_beside_a_cte() -> None:
+    (warning,) = _lock_warnings(_convert_as(
+        "mysql",
+        "WITH c AS (SELECT id FROM t) SELECT w.id FROM w JOIN c ON c.id = w.id "
+        "LEFT JOIN u ON u.x = w.id FOR UPDATE",
+    ))
+    assert warning.code == CODE_ROW_LOCK_REFUSED
+    assert _suggested_of(warning.message) == "w", warning.message
+
+
+# v0.1.593 final review: the locks Aurora DSQL does not have at all. FAILS WITHOUT THE FIX:
+# LOCK TABLES, UNLOCK TABLES, a PostgreSQL cursor and an advisory-lock call converted AUTO,
+# PostgreSQL's ``LOCK t`` was written as the query ``LOCK AS t``, and LOCK TABLE t READ,
+# LOCK TABLE ... IN ... MODE and a MySQL cursor were a parse error.
+
+
+@pytest.mark.parametrize(
+    "source, sql",
+    [
+        ("mysql", "LOCK TABLES t WRITE"),
+        ("mysql", "LOCK TABLE t READ"),
+        ("mysql", "lock tables t read, u write"),
+        ("postgres", "LOCK t"),
+        ("postgres", "LOCK TABLE t"),
+        ("postgres", "LOCK TABLE ONLY t IN ACCESS EXCLUSIVE MODE NOWAIT"),
+    ],
+)
+def test_a_table_lock_gets_the_table_lock_note(source: str, sql: str) -> None:
+    from dsql_migrator.core.query_converter import CODE_TABLE_LOCK
+
+    result = _convert_as(source, sql)
+    assert result.classification is Classification.MANUAL
+    (warning,) = result.warnings
+    assert warning.code == CODE_TABLE_LOCK
+    assert warning.classification is Classification.MANUAL
+    assert "Aurora DSQL has no table locks and no LOCK statement" in warning.message
+    assert "select those rows FOR UPDATE" in warning.message
+    assert "40001" in warning.message
+    # Kept as written, never re-rendered as another statement.
+    assert result.converted_sql is not None
+    assert result.converted_sql.upper() == sql.upper(), result.converted_sql
+    assert " AS " not in result.converted_sql
+
+
+@pytest.mark.parametrize("sql", ["UNLOCK TABLES", "UNLOCK TABLE"])
+def test_unlock_tables_gets_its_own_note(sql: str) -> None:
+    from dsql_migrator.core.query_converter import CODE_TABLE_LOCK
+
+    result = _convert_as("mysql", sql)
+    (warning,) = result.warnings
+    assert warning.code == CODE_TABLE_LOCK
+    assert warning.classification is Classification.MANUAL
+    assert "UNLOCK TABLES has nothing to release" in warning.message
+    assert result.converted_sql == sql
+
+
+def test_a_block_with_table_locks_gets_each_note_once() -> None:
+    from dsql_migrator.core.query_converter import CODE_TABLE_LOCK
+
+    result = _convert_as(
+        "mysql", "BEGIN; LOCK TABLES t WRITE; UPDATE t SET x = 1; LOCK TABLES u WRITE; "
+        "UNLOCK TABLES; COMMIT"
+    )
+    assert result.classification is Classification.MANUAL
+    assert [w.code for w in result.warnings] == [CODE_TABLE_LOCK, CODE_TABLE_LOCK]
+    assert "LOCK TABLES t WRITE; UPDATE t SET x = 1; LOCK TABLES u WRITE;" in (
+        result.converted_sql
+    ), result.converted_sql
+
+
+@pytest.mark.parametrize(
+    "sql, calls",
+    [
+        ("SELECT pg_advisory_xact_lock(1)", "the call to pg_advisory_xact_lock() fails"),
+        ("SELECT pg_try_advisory_lock(1), pg_advisory_unlock(1)",
+         "the calls to pg_try_advisory_lock(), pg_advisory_unlock() fail"),
+    ],
+)
+def test_an_advisory_lock_call_gets_the_advisory_lock_note(sql: str, calls: str) -> None:
+    from dsql_migrator.core.query_converter import CODE_ADVISORY_LOCK
+
+    result = _convert_as("postgres", sql)
+    assert result.classification is Classification.MANUAL
+    (warning,) = result.warnings
+    assert warning.code == CODE_ADVISORY_LOCK
+    assert warning.classification is Classification.MANUAL
+    assert f"Aurora DSQL has no advisory locks, so {calls} there" in warning.message
+    assert "guard row FOR UPDATE" in warning.message
+
+
+@pytest.mark.parametrize(
+    "source, sql",
+    [
+        ("postgres", "DECLARE c CURSOR FOR SELECT id FROM t FOR SHARE"),
+        ("mysql", "DECLARE c CURSOR FOR SELECT id FROM t"),
+    ],
+)
+def test_a_cursor_gets_the_declare_cursor_note(source: str, sql: str) -> None:
+    from dsql_migrator.core.query_converter import CODE_DECLARE_CURSOR
+
+    result = _convert_as(source, sql)
+    assert result.classification is Classification.MANUAL
+    (warning,) = result.warnings
+    assert warning.code == CODE_DECLARE_CURSOR
+    assert "does not support server-side cursors" in warning.message
+    assert result.converted_sql == sql
+
+
+@pytest.mark.parametrize(
+    "source, sql",
+    [
+        ("mysql", "SELECT `lock` FROM t"),
+        ("postgres", "SELECT lock FROM t"),
+        ("postgres", "SELECT unlock, declare_cursor FROM t"),
+    ],
+)
+def test_a_column_named_lock_is_read_as_before(source: str, sql: str) -> None:
+    result = _convert_as(source, sql)
+    assert result.classification is Classification.AUTO, result.warnings
+    assert result.warnings == []
+
+
+def test_a_mysql_variable_declare_is_not_called_a_cursor() -> None:
+    result = _convert_as("mysql", "DECLARE x INT DEFAULT 0")
+    assert [w.code for w in result.warnings] == [CODE_PARSE_ERROR]
+
+
 def test_pg_source_lock_is_not_refusal_checked() -> None:
     """A PostgreSQL-source query already obeys PostgreSQL's locking rules."""
     result = _convert_as("postgres", "SELECT count(*) FROM t FOR UPDATE")

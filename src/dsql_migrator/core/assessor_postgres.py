@@ -348,14 +348,17 @@ def _domain_risk(domains: "list[ColumnDef]") -> str:
 
 def _domain_advice(domains: "list[ColumnDef]") -> str:
     """The recommendation for those columns (A-D), or ``""``. Pure."""
+    from dsql_migrator.core.converter_postgres import _pg_domain_create_how
+
     if not domains:
         return ""
     first = domains[0]
+    # In its schema, which a new cluster does not have until the Apply creates it with the
+    # tables: a CREATE DOMAIN app.x before then fails (3F000).
     return (
-        "Before you apply the schema, create each domain on Aurora DSQL with its definition "
-        "from the source (psql's \\dD+ shows it), for example CREATE DOMAIN "
-        f"{first.mysql_type} AS {first.base_type} CHECK (...). Or change the column to the "
-        "domain's base type in Schema Conversion and re-add its CHECK on the column."
+        "Before you apply the schema, create each domain on Aurora DSQL "
+        f"{_pg_domain_create_how(first.mysql_type, first.base_type)}. Or change the column to "
+        "the domain's base type in Schema Conversion and re-add its CHECK on the column."
     )
 
 
