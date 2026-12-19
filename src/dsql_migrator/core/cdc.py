@@ -2863,6 +2863,81 @@ def network_type_unread_refusal(
     )
 
 
+# The header of the warning that a PostgreSQL source's inet primary key is a character column
+# on Aurora DSQL (inet_text_key_warning): the Start CDC section and, before a Full load + CDC
+# load, the Full Load card.
+CDC_INET_TEXT_KEY_HEADER = "An inet primary key is stored as text on Aurora DSQL"
+
+# Where the pre-load warning found the key as text (inet_text_key_warning's ``text_in``).
+_INET_TEXT_KEY_WHERE = {
+    "target": "on Aurora DSQL it is text now",
+    "ddl": "Schema Conversion's DDL has it as text",
+    "mixed": "on Aurora DSQL it is text now or Schema Conversion's DDL has it as text",
+}
+
+
+def _double_quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _inet_text_key_entry(table: str, column: str, target_type: str) -> str:
+    """``"app"."hosts" (key column "ip", text)``: the table split at its first '.', as the
+    sink splits it."""
+    schema, dot, obj = table.partition(".")
+    quoted = f"{_double_quoted(schema)}.{_double_quoted(obj)}" if dot else _double_quoted(table)
+    return f"{quoted} (key column {_double_quoted(column)}, {target_type})"
+
+
+def inet_text_key_warning(
+    entries: "Iterable[tuple[str, str, str]]",
+    *,
+    before_load: bool = False,
+    text_in: str = "target",
+) -> "Optional[tuple[str, str]]":
+    """``(header, body)`` of the warning that a PostgreSQL source's ``inet`` primary key
+    column is a character column on Aurora DSQL, or ``None`` when ``entries`` is empty. Pure.
+
+    ``entries`` are ``(table, key column, target type)``. Full Load writes such a key's host
+    address with its netmask (``1.2.3.4/32``, the text form of the source's inet) and CDC
+    without it (``1.2.3.4``), so CDC does not find the row Full Load wrote: an update inserts
+    a second copy and a delete leaves the row. Not a refusal: CDC streams the table, and only
+    Validation would show the extra rows. The body names the keys (at most five,
+    :func:`_bounded_names`) and the way out: keep the key as inet and re-create the table
+    from Schema Conversion's DDL (Drop & reload), on CDC infrastructure that streams an inet
+    column (version 0.1.592 or later, sink plugin :data:`NETWORK_TYPE_MIN_PLUGIN_VERSION`).
+
+    ``before_load`` words it for the Full Load card before a Full load + CDC load, with
+    ``text_in`` saying where the key is text: ``"target"`` (the table on Aurora DSQL),
+    ``"ddl"`` (the applied DDL the load creates it from) or ``"mixed"`` (some keys each).
+    Without it, for the Start CDC section, after the load.
+    """
+    listed = list(dict.fromkeys(_inet_text_key_entry(*entry) for entry in entries))
+    if not listed:
+        return None
+    names = _bounded_names(listed)
+    if before_load:
+        where = _INET_TEXT_KEY_WHERE.get(text_in, _INET_TEXT_KEY_WHERE["mixed"])
+        body = (
+            f"{names}: the source column is inet, but {where}. Full Load writes a host address "
+            "with its netmask (1.2.3.4/32) and CDC without it (1.2.3.4), so CDC would not find "
+            "the rows this load writes: an update would insert a second copy of the row and a "
+            "delete would leave it in place. Keep the key as inet: make sure Schema "
+            "Conversion's DDL has the column as inet, and load with Drop & reload so the table "
+            "is re-created from it, on CDC infrastructure deployed by version 0.1.592 or later."
+        )
+    else:
+        body = (
+            f"{names}: the source column is inet, but on Aurora DSQL it is text. Full Load "
+            "wrote a host address with its netmask (1.2.3.4/32) and CDC writes it without "
+            "(1.2.3.4), so CDC does not find the row Full Load wrote: an update inserts a "
+            "second copy of the row, a delete leaves it in place, and only Validation shows "
+            "it. Keep the key as inet: make sure Schema Conversion's DDL has the column as "
+            "inet, then run Full Load again with Drop & reload so the table is re-created "
+            "from it, on CDC infrastructure deployed by version 0.1.592 or later."
+        )
+    return CDC_INET_TEXT_KEY_HEADER, body
+
+
 def deployed_sink_plugin_sentence(sink_plugin: object) -> str:
     """"This CDC infrastructure was deployed with sink plugin v<N>." -- or, for ``None`` or a
     value this version cannot identify, "... with a sink plugin this version cannot identify."

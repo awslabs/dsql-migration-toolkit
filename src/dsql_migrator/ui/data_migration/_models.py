@@ -2925,6 +2925,83 @@ def _unheld_network_tables(
     ]
 
 
+# The character types an inet key can be held as on Aurora DSQL, as the target catalog
+# (information_schema data_type) and the applied DDL (parse_target_column_types) spell them.
+_CHARACTER_COLUMN_TYPES = frozenset(
+    {"text", "character varying", "varchar", "character", "char", "bpchar"}
+)
+
+
+def _is_character_type(spelled: object) -> bool:
+    return (
+        spelled is not None
+        and str(spelled).strip().lower().removeprefix("pg_catalog.") in _CHARACTER_COLUMN_TYPES
+    )
+
+
+def _inet_key_columns(table) -> "list[str]":
+    """The primary-key columns of the source ``table`` whose type is inet (a domain over inet
+    by its base type), in key order."""
+    by_name = {column.name: column for column in getattr(table, "columns", None) or ()}
+    found: "list[str]" = []
+    for name in getattr(table, "primary_key", None) or ():
+        column = by_name.get(name)
+        spelled = column and (column.base_type or column.mysql_type)
+        if spelled and str(spelled).strip().lower().removeprefix("pg_catalog.") == "inet":
+            found.append(name)
+    return found
+
+
+def cdc_inet_text_key_tables(
+    table_names: "Sequence[str]",
+    *,
+    inventory,
+    applied: "Optional[Mapping[str, object]]" = None,
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+    either: bool = False,
+) -> "list[tuple[str, str, str]]":
+    """``(table, key column, target type)`` for each primary-key column of the tables of
+    ``table_names`` (once, in order) that is inet on the source (``inventory``; a domain over
+    inet by its base type) and a character type on Aurora DSQL (text, varchar, char). Pure.
+
+    Full Load writes such a key's host address as ``1.2.3.4/32`` and CDC as ``1.2.3.4``, so
+    CDC does not find the rows Full Load wrote (core.cdc ``inet_text_key_warning``). A table
+    the target catalog holds (``live_column_types``) is judged by its live column types, any
+    other by its applied DDL (``applied``, edits honoured); a table neither knows is not
+    counted. ``either`` (before a Full load + CDC load, which may append into the table as it
+    is or re-create it from the DDL) counts a key that either says is character, with the
+    catalog's type when it says so. Only a table with an inet key column has its DDL read,
+    so a schema without one costs a scan of its key columns.
+    """
+    from dsql_migrator.core.converter import parse_target_column_types
+
+    if inventory is None:
+        return []
+    wanted = set(table_names)
+    tables = {t.name: t for t in getattr(inventory, "tables", None) or () if t.name in wanted}
+    live = live_column_types or {}
+    conversions = applied or {}
+    found: "list[tuple[str, str, str]]" = []
+    for name in dict.fromkeys(table_names):
+        keys = _inet_key_columns(tables.get(name))
+        if not keys:
+            continue
+        held = live.get(name)
+        ddl_types: "Optional[dict[str, str]]" = None
+        for column in keys:
+            live_type = held.get(column) if held is not None else None
+            if held is not None and (not either or _is_character_type(live_type)):
+                if _is_character_type(live_type):
+                    found.append((name, column, str(live_type)))
+                continue
+            if ddl_types is None:
+                ddl = getattr(conversions.get(name), "target_ddl", None)
+                ddl_types = parse_target_column_types(ddl) if ddl else {}
+            if _is_character_type(ddl_types.get(column)):
+                found.append((name, column, ddl_types[column]))
+    return found
+
+
 def cdc_tables_per_pipeline(table_count: int, list_bytes: int) -> int:
     """About how many tables like these one CDC pipeline captures, from one of their lists:
     ``table_count`` comma-joined entries in ``list_bytes`` bytes, scaled to CloudFormation's
@@ -3210,6 +3287,42 @@ def cdc_pre_load_network_type_warning(
         f"{fact} Start CDC refuses a capture holding such a table. "
         + cdc_pre_load_network_type_routes(table_lock, split=split),
     )
+
+
+def cdc_pre_load_inet_text_key_warning(
+    table_names: "Sequence[str]",
+    *,
+    planned: bool = False,
+    table_lock: "Optional[str]" = None,
+    split: bool = False,
+    inventory=None,
+    applied: "Optional[Mapping[str, object]]" = None,
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+) -> "Optional[tuple[str, str]]":
+    """``(header, body)`` of what Full load + CDC says before its load when ``table_names``
+    (the load's selection) holds a PostgreSQL inet primary key that the target catalog or the
+    applied DDL has as a character type (:func:`cdc_inet_text_key_tables` with ``either``),
+    or ``None``. Pure.
+
+    A warning, never a hold, on every sink plugin: CDC streams such a table, but does not
+    find the rows this load writes (core.cdc ``inet_text_key_warning``). ``planned``,
+    ``table_lock`` and ``split`` are the shared gate's (``_pre_load_cdc_warning``) and change
+    nothing: the remedy is Schema Conversion's DDL and a Drop & reload, not the table picker.
+    The body says where the key is text: on Aurora DSQL (the catalog), in the DDL, or some
+    keys each.
+    """
+    from dsql_migrator.core.cdc import inet_text_key_warning
+
+    entries = cdc_inet_text_key_tables(
+        table_names, inventory=inventory, applied=applied,
+        live_column_types=live_column_types, either=True,
+    )
+    live = live_column_types or {}
+    on_target = {
+        _is_character_type((live.get(table) or {}).get(column)) for table, column, _t in entries
+    }
+    text_in = "mixed" if len(on_target) > 1 else "target" if True in on_target else "ddl"
+    return inet_text_key_warning(entries, before_load=True, text_in=text_in)
 
 
 # DSQL caps a single value at 1 MiB. Used for display.

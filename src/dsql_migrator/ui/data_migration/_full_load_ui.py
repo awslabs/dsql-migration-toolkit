@@ -1233,6 +1233,9 @@ def _render_full_load_step(
     # ...and a selected table has a network-address column the deployed CDC infrastructure's
     # sink plugin cannot stream (pre_load_network_type_warning). A third, never a hold.
     pre_load_network_warning: Optional[tuple[str, str]] = None,
+    # ...and a selected PostgreSQL table's inet primary key is text on Aurora DSQL or in the
+    # DDL the load creates it from (pre_load_inet_text_key_warning). A fourth, never a hold.
+    pre_load_inet_key_warning: Optional[tuple[str, str]] = None,
 ) -> None:
     """Render the Full Load step: confirm the selected workloads, then run it.
 
@@ -2003,6 +2006,14 @@ def _render_full_load_step(
             tone="warning",
             header=pre_load_network_warning[0],
             body=pre_load_network_warning[1],
+        )
+    # ...or an inet primary key that is text: CDC would not find the rows this load writes.
+    if pre_load_inet_key_warning and job is None and status is not StepStatus.IN_PROGRESS:
+        render_notice(
+            ui,
+            tone="warning",
+            header=pre_load_inet_key_warning[0],
+            body=pre_load_inet_key_warning[1],
         )
 
     if status is StepStatus.IN_PROGRESS:

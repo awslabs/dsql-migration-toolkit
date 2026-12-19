@@ -69,6 +69,7 @@ from dsql_migrator.core.cdc import (
     split_column_exclude_value,
     cdc_stack_name_suffix,
     cdc_stack_params_to_json,
+    inet_text_key_warning,
 )
 from dsql_migrator.core.cdc_coords import (
     gtid_mode_is_on,
@@ -148,6 +149,8 @@ from dsql_migrator.ui.data_migration._models import (
     cdc_network_type_tables,
     cdc_network_type_unconfirmed,
     cdc_network_type_unread,
+    cdc_inet_text_key_tables,
+    applied_conversions_of,
     stored_exclusion_block_reason,
     stored_exclusion_issues,
     format_column_exclude_list,
@@ -4195,6 +4198,15 @@ def _render_cdc_start_button(
             ui, tone="warning", header=CDC_NETWORK_TYPE_UNCONFIRMED_HEADER,
             body=_network_unconfirmed,
         )
+    # ...and a PostgreSQL inet primary key that is text on Aurora DSQL: Full Load wrote its
+    # host addresses as 1.2.3.4/32 and CDC writes 1.2.3.4, so CDC does not find those rows.
+    # On every sink plugin (the network-type context reads no type where the plugin streams
+    # them, which is where this happens). A warning: CDC streams the table.
+    _inet_text_key = _inet_text_key_notice(
+        migration_state, session, inventory, [t.name for t in _captured_now]
+    )
+    if _inet_text_key and not prereq_block:
+        render_notice(ui, tone="warning", header=_inet_text_key[0], body=_inet_text_key[1])
     _ambiguity = capture_ambiguity_warning(_capture)
     if _ambiguity:
         render_notice(ui, tone="warning", header="CDC capture needs attention", body=_ambiguity)
@@ -5059,6 +5071,29 @@ def _network_type_context(
         "live_column_types": live_getter() if callable(live_getter) else None,
         "uncaptured": uncaptured,
     }
+
+
+def _inet_text_key_notice(
+    migration_state, session, inventory, names: "Sequence[str]"
+) -> "Optional[tuple[str, str]]":
+    """The Start CDC section's ``(header, body)`` about the captured ``names`` whose
+    PostgreSQL inet primary key is a character column on Aurora DSQL
+    (:func:`cdc_inet_text_key_tables`: the catalog read when it holds the table, else the
+    applied DDL), or ``None``. Full load + CDC only: the netmask Full Load writes and CDC
+    does not is what keeps CDC from finding the row. Read on every sink plugin. Pure apart
+    from the state reads."""
+    if (
+        getattr(migration_state, "migration_type", None) is not MigrationType.FULL_LOAD_AND_CDC
+        or _cdc_source_type(session) is not SourceType.POSTGRES
+    ):
+        return None
+    live_getter = getattr(migration_state, "live_target_column_types", None)
+    return inet_text_key_warning(cdc_inet_text_key_tables(
+        names,
+        inventory=inventory,
+        applied=applied_conversions_of(migration_state),
+        live_column_types=live_getter() if callable(live_getter) else None,
+    ))
 
 
 def _network_uncaptured(migration_state, inventory, tables) -> "dict[str, frozenset[str]]":

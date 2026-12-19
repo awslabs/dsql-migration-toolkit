@@ -594,8 +594,10 @@ finding), 어떻게 대처할지는 [§2.4](02-evaluation-and-schema-conversion.
   읽기로 판단하며, Start CDC가 테이블을 거부하지 않는 한 다시 배포할 필요가 없습니다. 그 읽기가
   실패하면 Start CDC는 아무것도 바꾸지 않고 그런 테이블에서 멈춥니다
   (*Could not check network-address columns on Aurora DSQL*): Aurora DSQL을 읽을 수 있게 되면 다시
-  실행하세요. 0.1.591 이하 버전이 이런 컬럼을 `text`로 만든 테이블은 어떤 플러그인에서도
-  스트리밍되며, **Drop & reload**로 다시 만들면 그 컬럼은 원래 타입이 됩니다.
+  실행하세요. 0.1.591 이하 버전이 이런 컬럼을 `text`로 만든 테이블은 **Drop & reload**가 그
+  컬럼을 원래 타입으로 바꿔 테이블을 다시 만들기 전까지는 어떤 플러그인에서도 스트리밍됩니다. 단,
+  `inet` 기본 키는 예외입니다: Full Load와 CDC가 그 호스트 주소를 서로 다르게 쓰므로 키를 `inet`으로
+  해서 테이블을 다시 만드세요(Full load + CDC라면 Start CDC 섹션이 그런 키에 대해 경고합니다).
 - **PostgreSQL 17/18 소스 — 버전별 엣지 4가지(어느 것도 마이그레이션을 막지 않음).** PG 13–18을
   지원하며, 17·18에서 유의할 점이 4가지 있습니다:
   - **`interval`의 `infinity`/`-infinity`**(PG17 신규): Aurora DSQL의 `interval` 입력은 이 값을
