@@ -365,8 +365,9 @@ def _clamp_numeric_spec(params: list) -> tuple[str, Optional[str]]:
 # Aurora DSQL hard limits on primary/secondary keys (see the DSQL quotas docs).
 # Used to validate a COMPOSITE_KEY request so the converter never emits DDL that
 # DSQL would reject at CREATE/INSERT time. These are not configurable in DSQL.
-# The column limit (>8 -> error 54011 "more than 8 column keys ...") is the assessor's
-# _MAX_KEY_COLUMNS, bound as _DSQL_MAX_PK_COLUMNS after the assessor import further down.
+# The column limit (>8 -> error 54011 "more than 8 column keys in an index are not
+# supported") is the assessor's _MAX_KEY_COLUMNS, bound as _DSQL_MAX_PK_COLUMNS after the
+# assessor import further down.
 _DSQL_MAX_KEY_BYTES = 1024  # combined key >1 KiB -> error 54000 "key size too large"
 
 _MYSQL = "mysql"
@@ -1359,8 +1360,9 @@ def map_data_type(data_type: exp.DataType) -> Optional[_Mapping]:
         # DECIMAL(p,s) UNSIGNED -> sqlglot ``UDECIMAL(p,s)`` (nonexistent), so it must be
         # mapped to numeric here; unsigned-ness is not representable. SIGNED DECIMAL
         # renders correctly on its own, but is routed through the same branch so the
-        # DSQL precision/scale ceiling is applied to both -- MySQL allows DECIMAL(65,30)
-        # and DSQL rejects anything past (38,37).
+        # DSQL precision/scale ceiling is applied to both. MySQL allows DECIMAL(65,30),
+        # well within DSQL's precision and scale of up to 1000 (core/dsql_limits.py), so
+        # a MySQL DECIMAL keeps its spec; the clamp is only the guard.
         params = data_type.expressions
         if params:
             spec, clamp_warning = _clamp_numeric_spec(list(params))
@@ -4091,9 +4093,10 @@ def secondary_index_plan(
     Every other index gets the :class:`IndexSkip` that says why it has none. An index
     over DSQL's 8-column key limit (or over a bytea/unsupported column) is SKIPPED rather
     than emitted: MySQL allows 16 columns per index, and DSQL rejects a 9+-column key
-    with error 54011. Because secondary indexes are built AFTER the data loads, emitting
-    a doomed one put the guaranteed failure at the very end of a multi-hour Full Load.
-    Likewise, only the first ``23 - reserved_secondary`` emittable indexes are kept: DSQL
+    with error 54011. Secondary indexes are created on the empty table before its rows
+    load (at Schema Conversion's apply, or before a table the Full Load recreates gets
+    its rows), so a doomed one would fail Apply (or that reload); left out, the table and
+    its data migrate without it. Likewise, only the first ``23 - reserved_secondary`` emittable indexes are kept: DSQL
     allows 24 indexes per table INCLUDING the primary key (error 54000 past that), so the
     excess is OMITTED to keep the applied script one that can actually succeed;
     ``reserved_secondary`` counts the slots the conversion itself uses (the COMPOSITE_KEY
@@ -5827,8 +5830,9 @@ def _too_many_key_columns_warning(table: TableDef) -> Optional[ConversionWarning
     """Warn when the primary key or a secondary index exceeds DSQL's 8-column key cap.
 
     MySQL allows 16 columns per index, Aurora DSQL only 8 (error 54011 "more than 8
-    column keys are not allowed"), so a 9..16-column key comes from a perfectly valid
-    source and must be surfaced here -- the conversion otherwise looked clean:
+    column keys in an index are not supported"), so a 9..16-column key comes from a
+    perfectly valid source and must be surfaced here -- the conversion otherwise looked
+    clean:
 
     - a **primary key** over the cap makes the generated ``CREATE TABLE`` REJECTED at
       apply, so the table and its data never migrate (UNSUPPORTED);

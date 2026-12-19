@@ -672,10 +672,12 @@ def _reflect_tables(
                 if col in index_columns
             }
             # PostgreSQL partial-index predicate and access method (SQLAlchemy exposes
-            # both under dialect_options): a PARTIAL index (postgresql_where) and a
-            # non-btree method (postgresql_using) have no Aurora DSQL equivalent, so they
-            # must be carried so the converter can warn rather than emit a plain
-            # btree/full index silently. Absent (None) on a MySQL index / a normal index.
+            # both under dialect_options). A PARTIAL index (postgresql_where) is carried
+            # with its predicate, which Aurora DSQL accepts (CREATE INDEX ASYNC ... WHERE);
+            # a non-btree method (postgresql_using) has no Aurora DSQL equivalent. Both
+            # must be read so the converter keeps the predicate, or warns when it cannot,
+            # and warns about the method rather than emit a plain btree/full index
+            # silently. Absent (None) on a MySQL index / a normal index.
             pg_where = dialect_options.get("postgresql_where")
             pg_using = dialect_options.get("postgresql_using")
             if index_name and index_columns:

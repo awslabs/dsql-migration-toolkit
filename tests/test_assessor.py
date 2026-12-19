@@ -1427,6 +1427,10 @@ def test_wide_primary_key_is_unsupported_because_nothing_loads() -> None:
     assert finding.effort is EffortLevel.SIGNIFICANT
     assert "12 columns" in finding.risk
     assert "54011" in finding.risk  # the error the user would otherwise hit
+    # Quoted as Aurora DSQL words it (the quotas page, and live: a nine-column primary key
+    # fails 54011 "more than 8 column keys in an index are not supported").
+    assert '"more than 8 column keys in an index are not supported"' in finding.risk
+    assert "are not allowed" not in finding.risk
     # Source-neutral (shared MySQL/PostgreSQL rule): no MySQL-specific comparison.
     assert "MySQL" not in finding.risk
     assert "not transient" in finding.recommendation.lower()

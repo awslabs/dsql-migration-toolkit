@@ -178,7 +178,8 @@ _MAX_INDEXES_PER_TABLE = 24
 _MAX_SECONDARY_INDEXES_PER_TABLE = _MAX_INDEXES_PER_TABLE - 1
 
 # DSQL hard limit: a primary key or secondary index may span at most 8 columns --
-# error 54011 "more than 8 column keys are not allowed". MySQL allows up to 16
+# error 54011 "more than 8 column keys in an index are not supported" (the quotas page's
+# wording, and what a nine-column primary key gets live). MySQL allows up to 16
 # columns per index, so a 9..16-column source key is a real schema the assessment
 # has to flag: the PK failure lands when the table DDL is applied, and a secondary
 # index's failure wherever its CREATE INDEX ASYNC runs (normally Schema Conversion's
@@ -1545,10 +1546,10 @@ class TooManyIndexesRule(Rule):
 class TooManyKeyColumnsRule(Rule):
     """Flag primary keys / secondary indexes that span more than 8 columns.
 
-    Aurora DSQL caps a key at 8 columns (error 54011 "more than 8 column keys are
-    not allowed"); MySQL allows 16, so a 9..16-column key migrates from a perfectly
-    valid source. The two cases end differently, which is why both are reported on
-    one finding but described separately:
+    Aurora DSQL caps a key at 8 columns (error 54011 "more than 8 column keys in an
+    index are not supported"); MySQL allows 16, so a 9..16-column key migrates from a
+    perfectly valid source. The two cases end differently, which is why both are
+    reported on one finding but described separately:
 
     - a **primary key** over 8 columns fails when the table DDL is applied, so
       nothing loads at all -- UNSUPPORTED, the table cannot migrate as-is;
@@ -1632,7 +1633,8 @@ class TooManyKeyColumnsRule(Rule):
                         f"{'; '.join(risk_parts)}. Aurora DSQL allows at most "
                         f"{_MAX_KEY_COLUMNS} columns in a primary key or secondary "
                         "index (error 54011 "
-                        f'"more than {_MAX_KEY_COLUMNS} column keys are not allowed"). '
+                        f'"more than {_MAX_KEY_COLUMNS} column keys in an index are not '
+                        'supported"). '
                         f"{'. '.join(when)}."
                     ),
                     recommendation=(
