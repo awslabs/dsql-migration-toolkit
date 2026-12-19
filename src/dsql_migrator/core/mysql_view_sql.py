@@ -15,7 +15,9 @@ The Query Converter reads and rewrites a MySQL statement with it
   (:func:`inline_having_aliases`) and the JSON extract unquoting
   (:func:`unquote_json_extracts`);
 - the row-lock rewrite both converters share (:func:`rewrite_unsupported_lock_strength`);
-- the view conversion itself (:func:`_converted_mysql_view`, cached).
+- the view conversion itself (:func:`_converted_mysql_view`, cached), with the view's
+  check option and SQL SECURITY INVOKER as Aurora DSQL view options
+  (:func:`_mysql_view_writable_through`, :func:`view_check_option_note`).
 
 It was split out of ``core/converter.py``, which re-exports every name defined here
 (private ones too), so ``from dsql_migrator.core.converter import ...`` keeps resolving.
@@ -5126,6 +5128,54 @@ VIEW_LOCK_REWRITTEN_NOTE = (
 )
 
 
+# A MySQL view's trailing WITH [CASCADED | LOCAL] CHECK OPTION (SHOW CREATE VIEW writes
+# one of the two; a bare WITH CHECK OPTION is CASCADED). sqlglot cannot read it: the whole
+# definition fell back to a raw command, which was emitted inside a CREATE VIEW and graded
+# AUTO, and failed at Apply. It is taken off before the body is parsed.
+_MYSQL_CHECK_OPTION_RE = re.compile(
+    r"\s+WITH\s+(?:(CASCADED|LOCAL)\s+)?CHECK\s+OPTION\s*;?\s*$", re.IGNORECASE
+)
+
+
+def view_check_option_note(kind: str) -> str:
+    """The view note for a MySQL ``WITH {kind} CHECK OPTION`` left out because Aurora DSQL
+    cannot write through the converted view (:func:`_mysql_view_writable_through`)."""
+    return (
+        "MySQL checks each INSERT and UPDATE through this view against its WHERE clause "
+        f"(WITH {kind} CHECK OPTION). Aurora DSQL accepts a check option only on a view it "
+        "can write through -- one table in FROM, at least one column read straight from it, "
+        "and no join, DISTINCT, GROUP BY, HAVING, LIMIT, set operation, aggregate or window "
+        "function -- and this view is not one, so the clause is left out and on Aurora DSQL "
+        "the view is read-only: write to its tables instead, and check the rule in the "
+        "application where it matters."
+    )
+
+
+def _mysql_view_writable_through(select: exp.Expression) -> bool:
+    """Whether Aurora DSQL can write through the converted view, so that it takes a check
+    option: Aurora DSQL refuses one on any other view (0A000 "WITH CHECK OPTION is supported
+    only on automatically updatable views", live-probed on a join and on a view with no
+    plain column). A top-level SELECT with no WITH, one table in FROM and no join, nothing
+    MySQL would materialize (:func:`_mysql_materializes`: DISTINCT, GROUP BY, HAVING, LIMIT,
+    an aggregate or window of its own), and at least one output read straight from a
+    column. Judged on the converted body, as it is created."""
+    if not isinstance(select, exp.Select):
+        return False
+    if select.args.get("with_") or select.args.get("with") or select.args.get("joins"):
+        return False
+    source = select.args.get("from_") or select.args.get("from")
+    table = source.this if source is not None else None
+    if not isinstance(table, exp.Table) or not isinstance(table.this, exp.Identifier):
+        return False
+    if _mysql_materializes(select):
+        return False
+    return any(
+        isinstance(item, (exp.Column, exp.Star))
+        or (isinstance(item, exp.Alias) and isinstance(item.this, exp.Column))
+        for item in select.expressions
+    )
+
+
 def rewrite_unsupported_lock_strength(lock: exp.Lock) -> Optional[str]:
     """A row lock Aurora DSQL does not support written ``FOR UPDATE``, in place: ``FOR
     SHARE`` (MySQL's ``LOCK IN SHARE MODE``) and ``FOR NO KEY UPDATE``, which it refuses
@@ -5190,15 +5240,31 @@ def _mysql_view_conversion(
     :meth:`_ColumnTypes.outputs` a view over this one is typed by (:func:`mysql_type_index`,
     G188), None when they cannot be told."""
     try:
-        parsed = sqlglot.parse_one(definition, read=_MySqlViewDialect)
+        check = _MYSQL_CHECK_OPTION_RE.search(definition)
+        check_kind = (check.group(1) or "CASCADED").upper() if check else None
+        parsed = sqlglot.parse_one(
+            definition[: check.start()] if check else definition, read=_MySqlViewDialect
+        )
+        # What sqlglot cannot read falls back to a raw command, which is no view body:
+        # wrapped in a CREATE VIEW it was graded AUTO and failed at Apply.
+        if isinstance(parsed, exp.Command):
+            raise ValueError("the view definition parsed only as a raw command")
         select = parsed.expression if isinstance(parsed, exp.Create) else parsed
-        if select is None:
+        if not isinstance(select, exp.Query):
             raise ValueError("no SELECT body parsed from the view definition")
         # SHOW CREATE VIEW's text (what the introspector reads) keeps the view's ALGORITHM:
         # MySQL materializes an ALGORITHM=TEMPTABLE view whatever its body.
         properties = parsed.args.get("properties") if isinstance(parsed, exp.Create) else None
         temptable = any(
             isinstance(prop, exp.AlgorithmProperty) and prop.name.upper() == "TEMPTABLE"
+            for prop in (properties.expressions if properties is not None else ())
+        )
+        # SQL SECURITY INVOKER: the view reads its tables with the privileges of the user
+        # who queries it. DEFINER (MySQL's default) needs nothing -- an Aurora DSQL view
+        # reads them with its owner's -- but INVOKER left out would widen what the view
+        # lets a user read.
+        invoker = any(
+            isinstance(prop, exp.SqlSecurityProperty) and prop.name.upper() == "INVOKER"
             for prop in (properties.expressions if properties is not None else ())
         )
         # SHOW CREATE VIEW writes a table of the session's database bare (`from `t``) -- in
@@ -5246,6 +5312,19 @@ def _mysql_view_conversion(
         # MySQL stores a HAVING name by its alias (having (`total` > 1000)), which Aurora
         # DSQL never resolves there.
         issues.extend(inline_having_aliases(select))
+        # Both as Aurora DSQL's view options (WITH (security_invoker=TRUE,
+        # check_option=cascaded), live-probed). The check option only where Aurora DSQL can
+        # write through the converted view; elsewhere it refuses the CREATE VIEW.
+        options: list[exp.Expression] = []
+        if invoker:
+            options.append(exp.Property(this=exp.var("security_invoker"), value=exp.true()))
+        if check_kind is not None:
+            if _mysql_view_writable_through(select):
+                options.append(
+                    exp.Property(this=exp.var("check_option"), value=exp.var(check_kind.lower()))
+                )
+            else:
+                issues.append(view_check_option_note(check_kind))
         # The name is QUOTED, like every table and index name the converter emits:
         # unquoted, Aurora DSQL folded it (``V_Orders`` became ``v_orders``, and a
         # view in schema ``MyApp`` landed in a different schema, ``myapp``), so it
@@ -5257,6 +5336,7 @@ def _mysql_view_conversion(
             ),
             kind="VIEW",
             expression=select,
+            properties=exp.Properties(expressions=options) if options else None,
         )
         return (
             create.sql(dialect=_POSTGRES, pretty=True),

@@ -327,6 +327,44 @@ def _pg_drop_extension_relations(connection: object, nsp: str, tables: list) -> 
     return owned
 
 
+# The view options Aurora DSQL accepts (live-probed: each kept in its reloptions), and the
+# values written back (on/off, true/false, local/cascaded): no other text reaches the DDL.
+_PG_VIEW_OPTION_NAMES = frozenset({"check_option", "security_barrier", "security_invoker"})
+_PG_VIEW_OPTION_VALUE_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _pg_read_view_options(connection: object, nsp: str, views: list) -> None:
+    """Set each view's :attr:`ViewDef.options` from ``pg_class.reloptions``, in place:
+    ``pg_get_viewdef`` returns only the query, so a view's ``check_option``,
+    ``security_invoker`` and ``security_barrier`` were lost. One catalog read per schema,
+    of the views that have options."""
+    if not views:
+        return
+    rows = connection.execute(  # type: ignore[attr-defined]
+        text(
+            "SELECT c.relname AS relname, c.reloptions AS reloptions "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = :nsp AND c.relkind = 'v' AND c.reloptions IS NOT NULL"
+        ),
+        {"nsp": nsp},
+    ).mappings()
+    found: dict[str, tuple[str, ...]] = {}
+    for row in rows:
+        entries = row.get("reloptions") or ()
+        if isinstance(entries, str):  # a driver that returns the array's text form
+            entries = entries.strip("{}").split(",")
+        kept = []
+        for entry in entries:
+            name, equals, value = str(entry).strip().strip('"').partition("=")
+            if equals and name in _PG_VIEW_OPTION_NAMES and _PG_VIEW_OPTION_VALUE_RE.match(value):
+                kept.append(f"{name}={value}")
+        if kept:
+            found[str(row.get("relname"))] = tuple(kept)
+    for view in views:
+        if view.name in found:
+            view.options = found[view.name]
+
+
 # pg_type.typtype -> the KIND name used in messages. 'b' (base/built-in) is deliberately
 # absent: it is normalised to NULL in the query, since only a USER-DEFINED kind changes
 # what the operator has to do. "enum" here names a KIND, not a type -- PostgreSQL has no
@@ -1609,6 +1647,10 @@ class PostgresSourceDialect(SourceDialect):
         owned = _pg_drop_extension_relations(connection, enrich_db, tables)
         if views is not None and owned:
             views[:] = [view for view in views if view.name not in owned]
+
+        # (1c) Each view's options (check_option, security_invoker, security_barrier), which
+        # pg_get_viewdef leaves out, so the target CREATE VIEW keeps them.
+        _pg_read_view_options(connection, enrich_db, views or [])
 
         # (2) Exact column types + generated flag, scoped to THIS schema (``enrich_db``).
         # format_type keeps array element types (text[], not the lossy "ARRAY"),

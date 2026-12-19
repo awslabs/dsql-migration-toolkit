@@ -1026,12 +1026,14 @@ def render_source_view_ddl(
     target side is pretty-printed, so a one-line source could never align with it.
 
     So the definition is re-rendered with sqlglot in MySQL dialect (``pretty=True``).
-    The ``ALGORITHM``/``DEFINER``/``SQL SECURITY`` prefix is stripped FIRST: it is
+    The ``ALGORITHM``/``DEFINER``/``SQL SECURITY DEFINER`` prefix is stripped FIRST: it is
     server bookkeeping with no bearing on the conversion, and sqlglot mangles the
     ``DEFINER=`user`@`host`` backticks into double quotes when it round-trips them,
-    which would show the user invalid MySQL. The original text is returned unchanged
-    when it cannot be parsed: an unparseable definition is exactly the case where the
-    user needs to see the source verbatim.
+    which would show the user invalid MySQL. ``SQL SECURITY INVOKER`` stays, and so does a
+    trailing ``WITH ... CHECK OPTION`` (which sqlglot cannot read, so it is put back after
+    the formatted body): the conversion carries both, as Aurora DSQL view options. The
+    original text is returned unchanged when it cannot be parsed: an unparseable
+    definition is exactly the case where the user needs to see the source verbatim.
     """
     body = (view.definition or "").strip()
     if not body:
@@ -1039,16 +1041,20 @@ def render_source_view_ddl(
     if source_type is SourceType.POSTGRES:
         if body.upper().startswith("CREATE"):
             return body
-        return pg_view_ddl(view.name, body) or body
+        return pg_view_ddl(view.name, body, options=view.options) or body
     try:
         import sqlglot
 
         # Drop the server metadata between CREATE and VIEW (ALGORITHM=..., DEFINER=...,
-        # SQL SECURITY ...) so what is shown is the view itself.
+        # SQL SECURITY DEFINER) so what is shown is the view itself.
         stripped = re.sub(
             r"^CREATE\s+(?:ALGORITHM\s*=\s*\S+\s+|DEFINER\s*=\s*\S+\s+"
-            r"|SQL\s+SECURITY\s+\w+\s+)+VIEW\b",
-            "CREATE VIEW",
+            r"|SQL\s+SECURITY\s+(\w+)\s+)+VIEW\b",
+            lambda match: (
+                "CREATE SQL SECURITY INVOKER VIEW"
+                if (match.group(1) or "").upper() == "INVOKER"
+                else "CREATE VIEW"
+            ),
             body,
             count=1,
             flags=re.IGNORECASE,
@@ -1058,7 +1064,14 @@ def render_source_view_ddl(
         # the pretty-printed source would silently lose the object's identity.
         if not stripped.upper().startswith("CREATE"):
             stripped = f"CREATE VIEW {view.name} AS {stripped}"
-        from dsql_migrator.core.converter import MYSQL_EXPRESSION_DIALECT
+        from dsql_migrator.core.converter import (
+            _MYSQL_CHECK_OPTION_RE,
+            MYSQL_EXPRESSION_DIALECT,
+        )
+
+        check = _MYSQL_CHECK_OPTION_RE.search(stripped)
+        if check is not None:
+            stripped = stripped[: check.start()]
 
         # Read and written back as the conversion reads MySQL: VAR_SAMP stays VAR_SAMP (not
         # VARIANCE, MySQL's population one), a CHAR(n) cast keeps its n, and a DATE_FORMAT
@@ -1067,6 +1080,8 @@ def render_source_view_ddl(
         if parsed is not None:
             pretty = parsed.sql(dialect=MYSQL_EXPRESSION_DIALECT, pretty=True).strip()
             if pretty:
+                if check is not None:
+                    pretty += "\n" + check.group(0).strip().rstrip(";").rstrip()
                 return pretty
     except Exception:  # noqa: BLE001 - unparseable: show the source verbatim
         logger.debug("View %s could not be pretty-printed; showing raw", view.name)

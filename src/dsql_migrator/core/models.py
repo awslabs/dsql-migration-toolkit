@@ -697,6 +697,20 @@ class ViewDef(BaseModel):
             "Conversion from silently converting it to a plain view."
         ),
     )
+    # Left out of the payload while empty, like TableDef.exclusion_constraints: this model is
+    # extra="forbid", so an inventory or saved session that never read them still loads on
+    # an older build (one that holds any is restored there without them, logged by name).
+    options: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=lambda v: not v,
+        description=(
+            "A PostgreSQL view's options, as ``name=value`` (``check_option=cascaded``, "
+            "``security_invoker=true``, ``security_barrier=true``), from "
+            "``pg_class.reloptions``: pg_get_viewdef returns only the query. Written in the "
+            "target CREATE VIEW's ``WITH (...)``. Empty for a MySQL view, whose check "
+            "option and SQL SECURITY are in its definition."
+        ),
+    )
 
 
 class ObjectType(str, Enum):

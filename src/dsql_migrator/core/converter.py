@@ -127,6 +127,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     _KIND_TYPES,
     _MAX_TYPED_DEPTH,
     _MAX_ZERO_STEPS,
+    _MYSQL_CHECK_OPTION_RE,
     _MYSQL_DATE_SPECIFIERS,
     _MYSQL_FORMAT_NO_PG,
     _MYSQL_FORMAT_TO_PG,
@@ -200,6 +201,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     _mysql_select_options,
     _mysql_view_conversion,
     _mysql_view_reads,
+    _mysql_view_writable_through,
     _never_null,
     _node_names,
     _null_strict,
@@ -230,6 +232,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     rewrite_unsupported_lock_strength,
     table_type_index,
     unquote_json_extracts,
+    view_check_option_note,
     view_column_types,
 )
 
@@ -3594,7 +3597,9 @@ _PG_VIEW_HEADER_RE = re.compile(
 _PG_CREATE_PREFIX_RE = re.compile(r"CREATE\s", re.IGNORECASE)
 
 
-def pg_view_ddl(name: str, definition: str) -> Optional[str]:
+def pg_view_ddl(
+    name: str, definition: str, *, options: "Sequence[str]" = ()
+) -> Optional[str]:
     """The ``CREATE VIEW`` of a PostgreSQL view, its definition VERBATIM. Pure.
 
     ``definition`` is ``pg_get_viewdef`` output: PostgreSQL's own deparse of the view, so it
@@ -3622,6 +3627,11 @@ def pg_view_ddl(name: str, definition: str) -> Optional[str]:
     The name is quoted like every table and index name (unquoted, Aurora DSQL folded
     ``V_Orders`` to ``v_orders``).
 
+    ``options`` are the view's own (:attr:`ViewDef.options`: ``check_option``,
+    ``security_invoker``, ``security_barrier``, read from ``pg_class.reloptions``, which
+    pg_get_viewdef leaves out), written ``WITH (...)`` after the name; Aurora DSQL accepts
+    each (live-probed).
+
     pg_get_viewdef never returns a ``CREATE`` header; a definition that carries one (a
     hand-built inventory) keeps everything after the name as written -- a column list,
     ``WITH (...)``, ``WITH CHECK OPTION`` -- with the name re-targeted and ``OR REPLACE`` /
@@ -3636,7 +3646,8 @@ def pg_view_ddl(name: str, definition: str) -> Optional[str]:
         return None
     quoted = _quote_pg_qualified(name)
     if _PG_CREATE_PREFIX_RE.match(text) is None:
-        return f"CREATE VIEW {quoted} AS\n{text}"
+        with_options = f" WITH ({', '.join(options)})" if options else ""
+        return f"CREATE VIEW {quoted}{with_options} AS\n{text}"
     header = _PG_VIEW_HEADER_RE.match(text)
     if header is None:
         return None
@@ -8355,7 +8366,9 @@ class SchemaConverter:
             # enum the conversion turns into text (that type does not exist on DSQL).
             if remodelling is None:  # a lone view: only what it reads directly
                 remodelling = pg_views_remodelling([view], tables)[view.name]
-            verbatim = pg_view_ddl(view.name, remodelling.definition)
+            verbatim = pg_view_ddl(
+                view.name, remodelling.definition, options=getattr(view, "options", ())
+            )
             if verbatim is None:
                 return _manual_view_conversion(view.name, schema_ddls)
             return ViewConversion(

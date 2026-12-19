@@ -74,3 +74,134 @@ def test_rewrite_unsupported_lock_strength(sql: str, written: str, was: "str | N
     tree = sqlglot.parse_one(sql, read="postgres")
     assert rewrite_unsupported_lock_strength(tree.find(exp.Lock)) == was
     assert tree.sql(dialect="postgres") == written
+
+
+# ---------------------------------------------------------------------------
+# A view's check option and SQL SECURITY (v0.1.593 A2). Aurora DSQL accepts
+# WITH (check_option=...), the trailing WITH ... CHECK OPTION and security_invoker, and
+# refuses a check option on a view it cannot write through (a join, no plain column:
+# 0A000 "WITH CHECK OPTION is supported only on automatically updatable views"), all
+# live-probed.
+# ---------------------------------------------------------------------------
+
+_SHOW_CREATE = (
+    "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY {security} VIEW `app`.`v` AS "
+)
+_ONE_TABLE = (
+    "select `app`.`t`.`id` AS `id`,`app`.`t`.`s` AS `s` from `app`.`t` "
+    "where (`app`.`t`.`s` = 'open')"
+)
+
+
+def _convert(body: str, security: str = "DEFINER"):
+    from dsql_migrator.core.mysql_view_sql import _converted_mysql_view
+
+    return _converted_mysql_view("app.v", _SHOW_CREATE.format(security=security) + body)
+
+
+def test_cascaded_check_option_is_kept_as_a_view_option() -> None:
+    """sqlglot cannot read the trailing clause: the whole SHOW CREATE VIEW text fell back to
+    a raw command, emitted inside a CREATE VIEW (CREATE VIEW ... AS CREATE ALGORITHM=...)
+    and graded AUTO, so Apply failed."""
+    import sqlglot
+    from sqlglot import exp
+
+    ddl, untranslated, misformatted, issues = _convert(f"{_ONE_TABLE} WITH CASCADED CHECK OPTION")
+    assert "CREATE ALGORITHM" not in ddl and "DEFINER" not in ddl, ddl
+    assert "check_option=cascaded" in ddl, ddl
+    assert (untranslated, misformatted, issues) == ((), (), ())
+    reparsed = sqlglot.parse_one(ddl, read="postgres")
+    assert isinstance(reparsed, exp.Create)
+    assert "WITH (check_option=cascaded) AS SELECT" in reparsed.sql(dialect="postgres")
+
+
+@pytest.mark.parametrize("clause", ["WITH LOCAL CHECK OPTION", "with local check option;"])
+def test_local_check_option(clause: str) -> None:
+    ddl, _untranslated, _misformatted, issues = _convert(f"{_ONE_TABLE} {clause}")
+    assert "check_option=local" in ddl and "CHECK OPTION" not in ddl.upper(), ddl
+    assert issues == ()
+
+
+def test_a_bare_check_option_is_cascaded() -> None:
+    """MySQL's default: WITH CHECK OPTION is WITH CASCADED CHECK OPTION."""
+    ddl, _untranslated, _misformatted, _issues = _convert(f"{_ONE_TABLE} WITH CHECK OPTION")
+    assert "check_option=cascaded" in ddl, ddl
+
+
+def test_check_option_on_a_join_view_is_left_out_with_a_note() -> None:
+    ddl, _untranslated, _misformatted, issues = _convert(
+        "select `a`.`id` AS `id`,`b`.`x` AS `x` from (`app`.`t` `a` join `app`.`u` `b` "
+        "on((`a`.`id` = `b`.`id`))) WITH CASCADED CHECK OPTION"
+    )
+    assert "check_option" not in ddl and "CHECK OPTION" not in ddl, ddl
+    assert 'JOIN "app"."u"' in ddl, ddl
+    (note,) = issues
+    assert "(WITH CASCADED CHECK OPTION)" in note
+    assert "the clause is left out" in note and "the view is read-only" in note
+
+
+def test_check_option_on_a_view_with_no_plain_column_is_left_out() -> None:
+    ddl, _untranslated, _misformatted, issues = _convert(
+        "select upper(`app`.`t`.`s`) AS `u` from `app`.`t` where (`app`.`t`.`s` = 'open') "
+        "WITH LOCAL CHECK OPTION"
+    )
+    assert "check_option" not in ddl, ddl
+    (note,) = issues
+    assert "(WITH LOCAL CHECK OPTION)" in note and "at least one column read straight" in note
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "select distinct `app`.`t`.`id` AS `id` from `app`.`t`",
+        "select `app`.`t`.`s` AS `s`,count(0) AS `n` from `app`.`t` group by `app`.`t`.`s`",
+        "select `app`.`t`.`id` AS `id` from `app`.`t` limit 5",
+        "select `app`.`t`.`id` AS `id` from `app`.`t` union select `app`.`u`.`id` AS `id` "
+        "from `app`.`u`",
+        "with `c` as (select `app`.`t`.`id` AS `id` from `app`.`t`) select `c`.`id` AS `id` "
+        "from `c`",
+        "select `a`.`id` AS `id` from `app`.`t` `a`, `app`.`u` `b`",
+    ],
+)
+def test_check_option_is_left_out_where_aurora_dsql_cannot_write_through(body: str) -> None:
+    ddl, _untranslated, _misformatted, issues = _convert(f"{body} WITH CASCADED CHECK OPTION")
+    assert "check_option" not in ddl, ddl
+    assert [note for note in issues if "CHECK OPTION" in note], issues
+
+
+def test_sql_security_invoker_becomes_security_invoker() -> None:
+    """Left out, the view read its tables with its owner's privileges on Aurora DSQL: a
+    user who may read the view would read those tables through it."""
+    ddl, _untranslated, _misformatted, issues = _convert(
+        f"{_ONE_TABLE} WITH LOCAL CHECK OPTION", security="INVOKER"
+    )
+    assert "security_invoker=TRUE" in ddl, ddl
+    assert ddl.index("security_invoker") < ddl.index("check_option=local"), ddl
+    assert issues == ()
+    ddl, *_rest = _convert("select `app`.`t`.`id` AS `id` from `app`.`t`", security="INVOKER")
+    assert "security_invoker=TRUE" in ddl and "check_option" not in ddl, ddl
+
+
+def test_sql_security_definer_adds_nothing() -> None:
+    """MySQL's DEFINER rights are what an Aurora DSQL view has by default (its owner's)."""
+    ddl, _untranslated, _misformatted, issues = _convert(_ONE_TABLE)
+    assert ddl.startswith('CREATE VIEW "app"."v" AS\nSELECT'), ddl
+    assert "security" not in ddl.lower() and issues == ()
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        # sqlglot falls back to a raw command for what it cannot read.
+        _SHOW_CREATE.format(security="DEFINER")
+        + "select `app`.`t`.`id` AS `id` from `app`.`t` procedure analyse()",
+        # MySQL's TABLE statement, which sqlglot reads as no query at all.
+        "table `t`",
+    ],
+)
+def test_an_unparsed_view_text_is_not_converted(definition: str) -> None:
+    """None: the view is then Schema Conversion's not-converted MANUAL placeholder
+    (VIEW_NOT_CONVERTED), not that text wrapped in a CREATE VIEW and graded AUTO."""
+    from dsql_migrator.core.mysql_view_sql import _converted_mysql_view
+
+    assert _converted_mysql_view("app.v", definition) is None

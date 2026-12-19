@@ -1332,6 +1332,56 @@ def test_extension_owned_relations_are_dropped_from_tables_and_views() -> None:
     assert [v.name for v in views] == ["order_summary"]
 
 
+def test_postgres_enrich_reads_each_views_options() -> None:
+    """v0.1.593 A2: pg_get_viewdef returns only the query, so a view's check_option,
+    security_invoker and security_barrier (pg_class.reloptions) were lost. Each is read onto
+    ViewDef.options; another option, a view of another name and a value that is not one
+    word are not."""
+    from dsql_migrator.core.models import ViewDef
+    from dsql_migrator.core.source_dialect.postgres import PostgresSourceDialect
+
+    views = [
+        ViewDef(name="v_open", definition="SELECT 1"),
+        ViewDef(name="v_plain", definition="SELECT 1"),
+    ]
+    seen: dict = {}
+
+    def _reloptions(params):
+        seen.update(params)
+        return [
+            {
+                "relname": "v_open",
+                "reloptions": [
+                    "security_invoker=true",
+                    "check_option=local",
+                    "fillfactor=70",
+                    "security_barrier=1); DROP TABLE x",
+                ],
+            },
+            {"relname": "v_elsewhere", "reloptions": ["security_barrier=true"]},
+        ]
+
+    conn = _DispatchPgConnection({"c.reloptions IS NOT NULL": _reloptions})
+    PostgresSourceDialect().enrich(conn, "shop", [], views)
+    assert seen == {"nsp": "shop"}
+    assert views[0].options == ("security_invoker=true", "check_option=local")
+    assert views[1].options == ()
+
+
+def test_postgres_enrich_reads_view_options_from_the_array_text_form() -> None:
+    from dsql_migrator.core.models import ViewDef
+    from dsql_migrator.core.source_dialect.postgres import PostgresSourceDialect
+
+    views = [ViewDef(name="v", definition="SELECT 1")]
+    conn = _DispatchPgConnection({
+        "c.reloptions IS NOT NULL": lambda _p: [
+            {"relname": "v", "reloptions": "{security_barrier=true,check_option=cascaded}"}
+        ],
+    })
+    PostgresSourceDialect().enrich(conn, "app", [], views)
+    assert views[0].options == ("security_barrier=true", "check_option=cascaded")
+
+
 def test_enrich_without_views_still_drops_extension_tables() -> None:
     # ``views`` is optional so an existing caller/test that passes none is unaffected.
     from dsql_migrator.core.models import ColumnDef, TableDef

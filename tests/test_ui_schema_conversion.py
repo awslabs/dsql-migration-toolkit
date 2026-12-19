@@ -3138,6 +3138,45 @@ def test_view_source_ddl_drops_server_metadata() -> None:
     assert '"appuser"' not in out  # the mangled form must never appear
 
 
+def test_view_source_ddl_keeps_what_the_conversion_carries() -> None:
+    """v0.1.593 A2: the conversion carries SQL SECURITY INVOKER and a check option (as Aurora
+    DSQL view options), so the source pane shows both. A trailing CHECK OPTION, which
+    sqlglot cannot read, left the whole source on one line; it is formatted, the clause put
+    back after the body as written."""
+    from dsql_migrator.ui.schema_conversion import render_source_view_ddl
+
+    out = render_source_view_ddl(
+        ViewDef(
+            name="app.v",
+            definition=(
+                "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY INVOKER VIEW "
+                "`app`.`v` AS select `app`.`t`.`id` AS `id` from `app`.`t` "
+                "where (`app`.`t`.`id` > 0) WITH LOCAL CHECK OPTION"
+            ),
+        )
+    )
+    assert out.startswith("CREATE SQL SECURITY INVOKER VIEW `app`.`v` AS\nSELECT"), out
+    assert out.endswith("\nWITH LOCAL CHECK OPTION"), out
+    assert "DEFINER" not in out and "ALGORITHM" not in out
+    assert len(out.splitlines()) > 3
+
+
+def test_pg_view_source_ddl_shows_the_views_options() -> None:
+    """The PostgreSQL source pane is the converter's verbatim CREATE VIEW: with the view's
+    options (pg_class.reloptions), as the target has them."""
+    from dsql_migrator.ui.schema_conversion import render_source_view_ddl
+
+    out = render_source_view_ddl(
+        ViewDef(
+            name="app.v",
+            definition=" SELECT t.id\n   FROM app.t;",
+            options=("security_invoker=true",),
+        ),
+        source_type=SourceType.POSTGRES,
+    )
+    assert out == 'CREATE VIEW "app"."v" WITH (security_invoker=true) AS\nSELECT t.id\n   FROM app.t'
+
+
 def test_view_source_ddl_keeps_unparseable_definitions_verbatim() -> None:
     # An unparseable definition is exactly when the user needs the source as-is.
     from dsql_migrator.ui.schema_conversion import render_source_view_ddl

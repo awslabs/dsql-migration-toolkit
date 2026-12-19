@@ -2548,6 +2548,13 @@ _VIEW_LOCK_REWRITTEN_ADVICE = (
     "only the row's existence with the same key matters, you can write FOR KEY SHARE in the "
     "view's target DDL instead."
 )
+# The advice for the view note on a check option left out (view_check_option_note): the
+# view applies as converted, read-only on Aurora DSQL, so it is the application that
+# changes, not the DDL.
+_VIEW_CHECK_OPTION_ADVICE = (
+    "The view applies as converted. Have the application write to the view's tables "
+    "instead of through the view, and check the view's WHERE rule itself where it matters."
+)
 
 
 class MySqlViewConversionRule(Rule):
@@ -2560,8 +2567,20 @@ class MySqlViewConversionRule(Rule):
     rule_id = "VIEW_NOT_CONVERTED"
 
     def evaluate(self, inventory: SourceInventory) -> list[Finding]:
-        from dsql_migrator.core.converter import VIEW_LOCK_REWRITTEN_NOTE, SchemaConverter
+        from dsql_migrator.core.converter import (
+            VIEW_LOCK_REWRITTEN_NOTE,
+            SchemaConverter,
+            view_check_option_note,
+        )
         from dsql_migrator.core.source_time_zone import resolve_source_zone
+
+        # A note on what the conversion already did gets its own advice: the view applies
+        # as converted.
+        advice = {
+            VIEW_LOCK_REWRITTEN_NOTE: _VIEW_LOCK_REWRITTEN_ADVICE,
+            view_check_option_note("CASCADED"): _VIEW_CHECK_OPTION_ADVICE,
+            view_check_option_note("LOCAL"): _VIEW_CHECK_OPTION_ADVICE,
+        }
 
         # In the source's time zone, as Schema Conversion converts each view (G149): under
         # one that is not UTC its SYSDATE() is written, not left untranslated.
@@ -2587,12 +2606,10 @@ class MySqlViewConversionRule(Rule):
                         rule_id=self.rule_id,
                         classification=warning.classification,
                         risk=warning.message,
-                        recommendation=(
-                            # What the conversion already did: the view applies as written.
-                            _VIEW_LOCK_REWRITTEN_ADVICE
-                            if warning.message == VIEW_LOCK_REWRITTEN_NOTE
-                            else "Rewrite the view's target DDL in Schema Conversion before "
-                            "applying, or re-create the view by hand after the load."
+                        recommendation=advice.get(
+                            warning.message,
+                            "Rewrite the view's target DDL in Schema Conversion before "
+                            "applying, or re-create the view by hand after the load.",
                         ),
                         effort=EffortLevel.MEDIUM,
                         note_kind=warning.kind,

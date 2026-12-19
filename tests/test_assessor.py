@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from dsql_migrator.core.assessor import (
     CompatibilityAssessor,
     Rule,
@@ -2257,6 +2259,56 @@ def test_a_view_lock_the_conversion_rewrote_is_not_sent_back_to_be_rewritten() -
     assert "written FOR UPDATE" in note.risk, note.risk
     assert "applies as converted" in note.recommendation, note.recommendation
     assert "40001" in note.recommendation and "FOR KEY SHARE" in note.recommendation
+
+
+@pytest.mark.parametrize(
+    "definition, graded",
+    [
+        # One table: the check option is kept (WITH (check_option=cascaded)), no finding.
+        (
+            "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW "
+            "`shop`.`v` AS select `shop`.`orders`.`id` AS `id` from `shop`.`orders` "
+            "where (`shop`.`orders`.`id` > 0) WITH CASCADED CHECK OPTION",
+            False,
+        ),
+        # A join: left out, with the note and advice that the application changes.
+        (
+            "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW "
+            "`shop`.`v` AS select `o`.`id` AS `id` from (`shop`.`orders` `o` join "
+            "`shop`.`orders` `p` on((`p`.`id` = `o`.`id`))) WITH LOCAL CHECK OPTION",
+            True,
+        ),
+    ],
+)
+def test_a_view_check_option_is_graded_by_what_the_conversion_does(
+    definition: str, graded: bool
+) -> None:
+    """v0.1.593 A2: a SHOW CREATE VIEW text ending WITH ... CHECK OPTION was read as a raw
+    command, emitted inside a CREATE VIEW and graded AUTO. Where the view keeps no check
+    option, the view itself applies as converted: the advice is for the application, not
+    to rewrite the DDL."""
+    from dsql_migrator.core.assessor import MySqlViewConversionRule
+    from dsql_migrator.core.models import SourceInventory, TableDef, ViewDef
+
+    inventory = SourceInventory(
+        tables=[
+            TableDef(
+                name="shop.orders",
+                columns=[ColumnDef(name="id", mysql_type="bigint")],
+                primary_key=["id"],
+            )
+        ],
+        views=[ViewDef(name="shop.v", definition=definition)],
+    )
+    findings = MySqlViewConversionRule().evaluate(inventory)
+    if not graded:
+        assert findings == []
+        return
+    (note,) = findings
+    assert note.classification is Classification.MANUAL
+    assert "(WITH LOCAL CHECK OPTION)" in note.risk and "read-only" in note.risk, note.risk
+    assert "applies as converted" in note.recommendation, note.recommendation
+    assert "Rewrite the view's target DDL" not in note.recommendation, note.recommendation
 
 
 def test_the_numeric_precision_rule_uses_dsqls_documented_maximum() -> None:

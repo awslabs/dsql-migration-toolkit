@@ -192,7 +192,10 @@ Migration의 **Exclude tables & columns...** 기능을
 - **뷰.** MySQL 뷰는 MySQL의 날짜·문자열·숫자·JSON 동작까지 포함해 번역되고, PostgreSQL 뷰는
   PostgreSQL이 저장한 그대로 복사됩니다. 표시된 뷰는 적용하기 전에 나란히 놓고
   검토하세요(`VIEW_NOT_CONVERTED`, 또는 결과가 다르다는 노트. PostgreSQL에서는 타입이 바뀌는 컬럼을
-  읽는 뷰의 `VIEW_REMODELLED_COLUMN`).
+  읽는 뷰의 `VIEW_REMODELLED_COLUMN`). 뷰의 체크 옵션과 `SQL SECURITY INVOKER`(PostgreSQL에서는
+  `check_option`·`security_invoker`·`security_barrier` 옵션)는 유지됩니다. MySQL `WITH CHECK OPTION`은
+  Aurora DSQL이 그 뷰를 통해 쓸 수 없는 경우(조인, `GROUP BY`, `DISTINCT`, 집계, 일반 컬럼이 없는 경우
+  등) 빠지고 표시되며, 그 뷰는 Aurora DSQL에서 읽기 전용이 됩니다.
 - **인덱스**는 테이블과 함께, 행이 적재되기 전에 만들어집니다(`CREATE INDEX ASYNC`, Aurora DSQL이
   백그라운드에서 빌드합니다). MySQL FULLTEXT·SPATIAL 인덱스는 생성되지 않고, PostgreSQL GIN이나 GiST
   인덱스는 더 이상 원래의 검색에 쓰이지 않는 btree가 됩니다.

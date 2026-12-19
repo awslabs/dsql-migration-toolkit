@@ -472,6 +472,47 @@ def test_every_view_header_the_converter_emits_is_one_the_applier_accepts() -> N
         assert parse_create_object(ddl) == ("public.Nums", "VIEW"), (definition, ddl)
 
 
+def test_pg_view_ddl_writes_the_views_options() -> None:
+    """v0.1.593 A2: pg_get_viewdef leaves a view's options out (they are reloptions), so the
+    target view lost its check_option, security_invoker and security_barrier. A
+    definition with its own header keeps its own."""
+    from dsql_migrator.core.converter import pg_view_ddl
+    from dsql_migrator.core.schema_applier import parse_create_object
+
+    ddl = pg_view_ddl("s.v", "SELECT 1", options=("security_invoker=true",))
+    assert ddl == 'CREATE VIEW "s"."v" WITH (security_invoker=true) AS\nSELECT 1'
+    assert parse_create_object(ddl) == ("s.v", "VIEW")
+    both = pg_view_ddl(
+        "s.v", " SELECT t.id\n   FROM s.t;", options=("security_barrier=true", "check_option=local")
+    )
+    assert both == (
+        'CREATE VIEW "s"."v" WITH (security_barrier=true, check_option=local) AS\n'
+        "SELECT t.id\n   FROM s.t"
+    )
+    assert pg_view_ddl("s.v", "SELECT 1") == 'CREATE VIEW "s"."v" AS\nSELECT 1'
+    header = "CREATE VIEW nums WITH (security_barrier) AS SELECT 1"
+    assert pg_view_ddl("s.v", header, options=("check_option=local",)) == (
+        'CREATE VIEW "s"."v" WITH (security_barrier) AS SELECT 1'
+    )
+
+
+def test_convert_view_carries_a_pg_views_options() -> None:
+    from dsql_migrator.core.column_exclusion import _view_table_refs
+
+    conversion = SchemaConverter(source_type=_PG).convert_view(
+        ViewDef(
+            name="app.v_open",
+            definition=" SELECT o.id\n   FROM app.orders o\n  WHERE (o.id > 0);",
+            options=("check_option=cascaded", "security_invoker=true"),
+        )
+    )
+    assert conversion.auto_converted is True and conversion.warnings == []
+    assert conversion.target_ddl.startswith(
+        'CREATE VIEW "app"."v_open" WITH (check_option=cascaded, security_invoker=true) AS\n'
+    ), conversion.target_ddl
+    assert _view_table_refs(conversion.target_ddl) == frozenset({"app.orders"})
+
+
 def test_a_view_over_re_typed_columns_is_flagged_and_its_enum_casts_become_text() -> None:
     """Emitted verbatim and graded AUTO, such a view failed at apply: the enum type does not
     exist on Aurora DSQL, and array/range expressions break on jsonb/text columns."""

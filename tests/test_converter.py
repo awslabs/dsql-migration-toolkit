@@ -1112,6 +1112,61 @@ def test_convert_view_unparseable_is_manual_not_raise() -> None:
     assert conversion.warnings[0].classification is Classification.MANUAL
 
 
+_SHOW_CREATE_OPEN_ORDERS = (
+    "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `app`.`v_open` AS "
+    "select `app`.`orders`.`id` AS `id` from `app`.`orders` "
+    "where (`app`.`orders`.`status` = 'open') "
+)
+
+
+def test_convert_view_keeps_a_check_option_column_exclusion_can_read() -> None:
+    """v0.1.593 A2: SHOW CREATE VIEW's trailing WITH CASCADED CHECK OPTION made sqlglot read
+    the whole text as a raw command, emitted inside a CREATE VIEW and graded AUTO -- DDL
+    that failed at Apply, and that column exclusion read as reading no table at all."""
+    from dsql_migrator.core.column_exclusion import _view_table_refs
+
+    conversion = SchemaConverter().convert_view(
+        ViewDef(
+            name="app.v_open",
+            definition=_SHOW_CREATE_OPEN_ORDERS + "WITH CASCADED CHECK OPTION",
+        )
+    )
+    assert conversion.auto_converted is True and conversion.warnings == []
+    assert "check_option=cascaded" in conversion.target_ddl
+    assert "ALGORITHM" not in conversion.target_ddl
+    assert _view_table_refs(conversion.target_ddl) == frozenset({"app.orders"})
+
+
+def test_convert_view_a_command_shaped_definition_is_manual() -> None:
+    """What sqlglot reads only as a raw command is the not-converted placeholder (MANUAL),
+    never that text inside a CREATE VIEW graded AUTO."""
+    conversion = SchemaConverter().convert_view(
+        ViewDef(name="app.v_open", definition=_SHOW_CREATE_OPEN_ORDERS + "procedure analyse()")
+    )
+    assert conversion.auto_converted is False
+    assert conversion.target_ddl.lstrip().startswith("--")
+    assert conversion.warnings[0].classification is Classification.MANUAL
+
+
+def test_convert_view_a_check_option_it_cannot_keep_is_a_manual_note() -> None:
+    conversion = SchemaConverter().convert_view(
+        ViewDef(
+            name="app.v_open",
+            definition=(
+                "select `o`.`id` AS `id`,`c`.`name` AS `name` from (`app`.`orders` `o` join "
+                "`app`.`customers` `c` on((`c`.`id` = `o`.`customer_id`))) "
+                "WITH LOCAL CHECK OPTION"
+            ),
+        )
+    )
+    assert conversion.auto_converted is True
+    assert "check_option" not in conversion.target_ddl
+    (warning,) = conversion.warnings
+    assert warning.classification is Classification.MANUAL
+    assert warning.kind is ConversionNoteKind.LOSS
+    assert "(WITH LOCAL CHECK OPTION)" in warning.message
+
+
 def test_convert_includes_views_and_orders_them_after_tables() -> None:
     inventory = SourceInventory(
         tables=[

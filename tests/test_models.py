@@ -101,6 +101,19 @@ def test_source_inventory_round_trip() -> None:
     assert restored == inventory
 
 
+def test_view_options_are_left_out_of_the_payload_while_empty() -> None:
+    """ViewDef is extra="forbid": a view with no options serializes as before (v0.1.592
+    loads it), and one with options round-trips them."""
+    import json
+
+    plain = ViewDef(name="app.v", definition="SELECT 1")
+    assert "options" not in json.loads(plain.model_dump_json())
+    assert "options" not in plain.model_dump()
+    kept = ViewDef(name="app.v", definition="SELECT 1", options=("security_invoker=true",))
+    assert json.loads(kept.model_dump_json())["options"] == ["security_invoker=true"]
+    assert ViewDef.model_validate_json(kept.model_dump_json()) == kept
+
+
 def test_assessment_report_from_items_computes_complete_summary() -> None:
     items = [
         AssessmentItem(object_name="t1", rule_id="FK_PRESERVED", classification=Classification.MANUAL),
