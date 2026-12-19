@@ -228,6 +228,35 @@ def test_postgres_reimplementation_chat_system_has_no_mysql_cascade_or_events() 
     assert "ARE replicated" in system and "fire again" in system
 
 
+def test_reimplementation_chat_names_truncate_triggers_and_other_language_routines() -> None:
+    """v0.1.594 (q). FAILS WITHOUT THE FIX: the PostgreSQL prompt lumped a routine in
+    another language with an aggregate ("move that logic to a query or the application")
+    and said nothing of a TRUNCATE trigger, which Aurora DSQL refuses. It now reads both
+    lists the tool returns, with what to do for each; a MySQL prompt, whose tool lists are
+    always empty, names neither."""
+    from dsql_migrator.core.assessment_strategist import (
+        build_reimplementation_chat_system,
+    )
+
+    pg = build_reimplementation_chat_system(source_engine="PostgreSQL")
+    own = pg.split("Aurora DSQL constraints:")[0]
+    assert "triggers_without_dsql_form" in own and "routines_without_dsql_form" in own
+    assert "other than SQL or PL/pgSQL" in own
+    assert (
+        "A trigger the tool lists under triggers_without_dsql_form fires on TRUNCATE, "
+        "which Aurora DSQL lacks: give a statement-level DELETE trigger with the same "
+        "timing (BEFORE or AFTER) instead"
+    ) in own
+    assert "once per DELETE batch" in own and "at most 3,000 rows" in own
+    assert "rewrite it in PL/pgSQL" in own
+    assert "get_source_object_detail shows which" in own
+    # The lumped sentence is gone.
+    assert "One written in another language" not in pg
+    mysql = build_reimplementation_chat_system(source_engine="MySQL")
+    assert "triggers_without_dsql_form" not in mysql
+    assert "other than SQL or PL/pgSQL" not in mysql
+
+
 def test_dsql_constraints_say_triggers_and_plpgsql_are_supported() -> None:
     """The constraints every AI DBA chat is grounded on said "triggers and stored
     procedures are unsupported". Aurora DSQL supports both (PL/pgSQL, with its gaps); the

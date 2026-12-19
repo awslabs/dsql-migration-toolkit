@@ -112,10 +112,13 @@ AI_TOOL_SCHEMAS: list[dict] = [
             "procedures/functions (routines), and scheduled events — BY NAME. Aurora "
             "DSQL supports triggers and SQL / PL/pgSQL functions and procedures, so "
             "those are re-created on the target by hand (a trigger only after the data "
-            "load); a routine in routines_without_dsql_form (a PostgreSQL aggregate or "
-            "window function) has no Aurora DSQL form, and an event moves to an "
-            "external scheduler such as Amazon EventBridge Scheduler. Use this to name "
-            "the objects and advise how to re-create each. No arguments."
+            "load); a trigger in triggers_without_dsql_form (a PostgreSQL trigger that "
+            "fires on TRUNCATE, which Aurora DSQL lacks) becomes a statement-level "
+            "DELETE trigger; a routine in routines_without_dsql_form (a PostgreSQL "
+            "aggregate or window function, or a function or procedure in a language "
+            "other than SQL or PL/pgSQL) has no Aurora DSQL form, and an event moves to "
+            "an external scheduler such as Amazon EventBridge Scheduler. Use this to "
+            "name the objects and advise how to re-create each. No arguments."
         ),
         "input_schema": {"type": "object", "properties": {}},
     },
@@ -300,9 +303,14 @@ def unsupported_objects_note(*, is_postgres: bool) -> str:
             "This tool does not migrate these. Aurora DSQL supports triggers and SQL / "
             "PL/pgSQL functions and procedures, so re-create each trigger and routine by "
             "hand from its definition (pg_get_triggerdef(), pg_get_functiondef()), a "
-            "trigger after its function." + timing + " A routine in "
-            "routines_without_dsql_form (an aggregate or window function) has no Aurora "
-            "DSQL form: compute it in a query or the application."
+            "trigger after its function." + timing + " A trigger in "
+            "triggers_without_dsql_form fires on TRUNCATE, which Aurora DSQL lacks: put "
+            "its logic in a statement-level DELETE trigger with the same timing (BEFORE "
+            "or AFTER): the application deletes in transactions of at most 3,000 rows, "
+            "so it fires once per batch. A routine in routines_without_dsql_form "
+            "has no Aurora DSQL form: compute an aggregate or window function in a query "
+            "or the application, and rewrite a function or procedure in a language other "
+            "than SQL or PL/pgSQL in PL/pgSQL, or move its logic to the application."
         )
     return (
         "This tool does not migrate these. Aurora DSQL supports triggers and SQL / "
@@ -653,6 +661,14 @@ def build_ai_tool_executor(
                         _out = {
                             "status": "ok", "object_name": _o.name,
                             "kind": _o.object_type.value.lower(),
+                            # Why a PostgreSQL routine or trigger has no Aurora DSQL form
+                            # as it is ("LANGUAGE plperl function", "aggregate",
+                            # "TRUNCATE trigger"), known without the live body.
+                            **(
+                                {"unsupported_kind": _o.unsupported_kind}
+                                if getattr(_o, "unsupported_kind", None)
+                                else {}
+                            ),
                             "definition": (_body or "")[:8000],
                         }
                         if not _body:
@@ -740,8 +756,16 @@ def build_ai_tool_executor(
                 return _json.dumps(
                     {"status": "ok",
                      "triggers": [t.name for t in _inv.triggers],
+                     # A PostgreSQL trigger that fires on TRUNCATE: no Aurora DSQL form
+                     # as it is (it becomes a statement-level DELETE trigger).
+                     "triggers_without_dsql_form": [
+                         t.name for t in _inv.triggers
+                         if getattr(t, "unsupported_kind", None)
+                     ],
                      "routines": [r.name for r in _inv.routines],
-                     # A PostgreSQL aggregate or window function: no Aurora DSQL form.
+                     # A PostgreSQL aggregate or window function, or a function or
+                     # procedure in a language other than SQL or PL/pgSQL: no Aurora
+                     # DSQL form.
                      "routines_without_dsql_form": [
                          r.name for r in _inv.routines
                          if getattr(r, "unsupported_kind", None)

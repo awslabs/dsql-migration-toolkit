@@ -856,8 +856,11 @@ def test_conversion_activity_event_splits_re_create_from_not_supported() -> None
     assert pairs.get("Re-create by hand") == "3"
     assert pairs.get("Not supported") == "2"
     texts = " ".join(labels)
-    assert "1 aggregate or window function(s), 1 event(s)." in texts
-    assert "Aggregates and window functions have no Aurora DSQL form." in texts
+    assert "1 routine(s) with no Aurora DSQL form, 1 event(s)." in texts
+    assert (
+        "Aggregates, window functions and routines in other languages have no Aurora DSQL "
+        "form." in texts
+    )
     assert "Move the events to an external scheduler." in texts
 
     # An event stored before unsupported_routines existed still renders (read as 0),
@@ -875,6 +878,64 @@ def test_conversion_activity_event_splits_re_create_from_not_supported() -> None
     texts2 = " ".join(el.text for el in ui2.labels)
     assert "Re-create the routines on Aurora DSQL by hand." in texts2
     assert "a trigger only" not in texts2
+
+
+def test_conversion_activity_event_names_a_truncate_trigger() -> None:
+    """v0.1.594 (o). FAILS WITHOUT THE FIX: a TRUNCATE trigger was left out of the event's
+    breakdown and note. It is Review needed in Evaluation (its logic moves to a
+    statement-level DELETE trigger), so it joins the amber "Re-create by hand" segment, is
+    named apart in the note, and gets the trigger timing once."""
+    state = _enabled_state()
+    ui = _Ui()
+    panel = build_ai_panel(ui, state=state)
+    panel.post_event(
+        text="Schema conversion generated target DDL for 1 object — a preview",
+        status="success",
+        kind="conversion",
+        data={
+            "converted": 1, "tables": 1, "views": 0,
+            "triggers": 1, "truncate_triggers": 1, "routines": 0,
+            "unsupported_routines": 1, "events": 0,
+        },
+    )
+    _drain_events(ui)
+    labels = [el.text for el in ui.labels]
+    pairs = dict(zip(labels[1:], labels))
+    assert pairs.get("Re-create by hand") == "2"
+    assert pairs.get("Not supported") == "1"
+    texts = " ".join(labels)
+    assert (
+        "Not migrated by this tool: 1 trigger(s), 1 TRUNCATE trigger(s), 1 routine(s) with "
+        "no Aurora DSQL form."
+    ) in texts
+    assert (
+        "Re-create the triggers on Aurora DSQL by hand, a trigger only after the data load "
+        "(at cut over for a CDC migration). Aurora DSQL has no TRUNCATE: put a TRUNCATE "
+        "trigger's logic in a statement-level DELETE trigger."
+    ) in texts
+    assert texts.count("only after the data load") == 1
+
+    # A TRUNCATE trigger alone: no "Re-create the  on Aurora DSQL", and the timing is
+    # given with its own advice.
+    ui2 = _Ui()
+    panel2 = build_ai_panel(ui2, state=_enabled_state())
+    panel2.post_event(
+        text="Schema conversion generated target DDL for 1 object — a preview",
+        status="success",
+        kind="conversion",
+        data={"converted": 1, "tables": 1, "views": 0, "triggers": 0,
+              "truncate_triggers": 1, "routines": 0, "events": 0},
+    )
+    _drain_events(ui2)
+    labels2 = [el.text for el in ui2.labels]
+    assert dict(zip(labels2[1:], labels2)).get("Re-create by hand") == "1"
+    texts2 = " ".join(labels2)
+    assert "Re-create the" not in texts2
+    assert (
+        "Not migrated by this tool: 1 TRUNCATE trigger(s). Aurora DSQL has no TRUNCATE: put "
+        "a TRUNCATE trigger's logic in a statement-level DELETE trigger, a trigger only "
+        "after the data load (at cut over for a CDC migration)."
+    ) in texts2
 
 
 def test_apply_activity_event_renders_created_skipped_failed_summary() -> None:

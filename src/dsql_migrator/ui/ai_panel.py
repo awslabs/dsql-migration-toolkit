@@ -695,16 +695,18 @@ def build_ai_panel(
         """A compact VISUAL for a completed Schema Conversion: a headline + a
         Converted / Re-create by hand / Not supported breakdown bar + a note naming the
         source objects this tool does not migrate. Aurora DSQL supports triggers and
-        SQL / PL/pgSQL routines, so those are re-created by hand (amber); an event or a
-        PostgreSQL aggregate / window function has no Aurora DSQL form (red). ``text``
-        stays the plain grounding line the AI sees. An event stored before
-        ``unsupported_routines`` existed reads it as 0."""
+        SQL / PL/pgSQL routines, so those are re-created by hand (amber), a PostgreSQL
+        TRUNCATE trigger as a statement-level DELETE trigger; an event, or a PostgreSQL
+        aggregate / window function or routine in another language, has no Aurora DSQL
+        form (red). ``text`` stays the plain grounding line the AI sees. An event stored
+        before ``unsupported_routines`` or ``truncate_triggers`` existed reads it as 0."""
         converted = int(data.get("converted", 0) or 0)
         triggers = int(data.get("triggers", 0) or 0)
+        truncate_triggers = int(data.get("truncate_triggers", 0) or 0)
         routines = int(data.get("routines", 0) or 0)
         unsupported_routines = int(data.get("unsupported_routines", 0) or 0)
         events = int(data.get("events", 0) or 0)
-        recreated = triggers + routines
+        recreated = triggers + truncate_triggers + routines
         unsupported = unsupported_routines + events
         with convo:  # type: ignore[attr-defined]
             with ui.card().classes(  # type: ignore[attr-defined]
@@ -734,27 +736,43 @@ def build_ai_panel(
                     _parts = []
                     if triggers:
                         _parts.append(f"{triggers} trigger(s)")
+                    if truncate_triggers:
+                        _parts.append(f"{truncate_triggers} TRUNCATE trigger(s)")
                     if routines:
                         _parts.append(f"{routines} routine(s)")
                     if unsupported_routines:
                         _parts.append(
-                            f"{unsupported_routines} aggregate or window function(s)"
+                            f"{unsupported_routines} routine(s) with no Aurora DSQL form"
                         )
                     if events:
                         _parts.append(f"{events} event(s)")
                     _note = "Not migrated by this tool: " + ", ".join(_parts) + "."
-                    if recreated:
+                    _timing = (
+                        ", a trigger only after the data load (at cut over for a CDC "
+                        "migration)."
+                    )
+                    if triggers or routines:
                         _kinds = " and ".join(
                             noun for noun, count in (
                                 ("triggers", triggers), ("routines", routines)
                             ) if count
                         )
                         _note += f" Re-create the {_kinds} on Aurora DSQL by hand" + (
-                            ", a trigger only after the data load (at cut over for a CDC "
-                            "migration)." if triggers else "."
+                            _timing if triggers else "."
+                        )
+                    if truncate_triggers:
+                        # The trigger timing is given once: here when no plain trigger
+                        # gave it above.
+                        _note += (
+                            " Aurora DSQL has no TRUNCATE: put a TRUNCATE trigger's logic "
+                            "in a statement-level DELETE trigger"
+                            + ("." if triggers else _timing)
                         )
                     if unsupported_routines:
-                        _note += " Aggregates and window functions have no Aurora DSQL form."
+                        _note += (
+                            " Aggregates, window functions and routines in other "
+                            "languages have no Aurora DSQL form."
+                        )
                     if events:
                         _note += " Move the events to an external scheduler."
                     ui.label(_note).classes("text-xs text-gray-500")  # type: ignore[attr-defined]

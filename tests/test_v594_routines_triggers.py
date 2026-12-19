@@ -28,6 +28,7 @@ Doubles only: no database, no AWS.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import pytest
 
@@ -422,3 +423,95 @@ def test_routine_finding_parts_grade_a_language_label_unsupported() -> None:
     assert routine_finding_parts(ref, is_postgres=True) == (
         Classification.UNSUPPORTED, *unsupported_routine_finding_texts("LANGUAGE c function"),
     )
+
+
+# ---------------------------------------------------------------------------------------
+# The manual (en, ko, ja): chapter 2 section 2.4, chapter 6 section 6.1 (FAQ Q20 is pinned
+# in test_manual_trigger_timing_followup)
+# ---------------------------------------------------------------------------------------
+
+_LANGUAGES = ("en", "ko", "ja")
+_MANUAL = Path(__file__).resolve().parents[1] / "docs" / "manual"
+_POSTGRES_ONLY = {"en": "#### PostgreSQL only", "ko": "#### PostgreSQL 전용",
+                  "ja": "#### PostgreSQL のみ"}
+# Chapter 2's PostgreSQL Blocks row, which names the other-language routine.
+_LANGUAGE_ROW = {
+    "en": "or a function or procedure in a language other than SQL or PL/pgSQL "
+    "(`PROC_PLPGSQL`) |",
+    "ko": "또는 SQL이나 PL/pgSQL이 아닌 언어로 작성한 함수·프로시저(`PROC_PLPGSQL`) |",
+    "ja": "または SQL・PL/pgSQL 以外の言語で書かれた関数・プロシージャ (`PROC_PLPGSQL`) |",
+}
+# Chapter 2's PostgreSQL row for a TRUNCATE trigger (Review needed, as Evaluation grades it).
+_TRUNCATE_ROW = {
+    "en": "| A trigger that fires on `TRUNCATE` (`TRIGGER_UNSUPPORTED`) |",
+    "ko": "| `TRUNCATE` 때 실행되는 트리거(`TRIGGER_UNSUPPORTED`) |",
+    "ja": "| `TRUNCATE` で起動するトリガー (`TRIGGER_UNSUPPORTED`) |",
+}
+_CUT_OVER = {"en": "at cut over for a CDC migration", "ko": "cut over 시점에",
+             "ja": "カットオーバー時に"}
+# Chapter 6's Blocks row, first cell.
+_LIMITS_LANGUAGE = {
+    "en": "or functions and procedures in a language other than SQL or PL/pgSQL",
+    "ko": "SQL이나 PL/pgSQL이 아닌 언어로는 함수·프로시저를 만들 수 없습니다",
+    "ja": "SQL・PL/pgSQL 以外の言語では関数・プロシージャを作成できません",
+}
+
+
+def _manual_chapter(language: str, name: str) -> str:
+    return " ".join((_MANUAL / language / name).read_text(encoding="utf-8").split())
+
+
+def _under(section: str, unsupported: str, review: str) -> tuple[str, str]:
+    """``section``'s text under its Unsupported label, and under its Review needed one."""
+    after = section.split(unsupported, 1)[1]
+    return after.split(review, 1)[0], after.split(review, 1)[1]
+
+
+def test_the_grades_the_manual_rows_follow() -> None:
+    """The facts the rows below are pinned to: Aurora DSQL's routine languages, an
+    other-language routine Unsupported, a TRUNCATE trigger Review needed."""
+    from dsql_migrator.core.source_dialect.postgres import _DSQL_ROUTINE_LANGUAGES
+
+    assert _DSQL_ROUTINE_LANGUAGES == frozenset({"sql", "plpgsql"})
+    (routine,) = _routines([{"name": "f()", "kind": "f", "language": "plperl"}])
+    assert routine_finding_parts(routine, is_postgres=True)[0] is Classification.UNSUPPORTED
+    (trigger,) = _triggers([{"name": "t.x", "on_truncate": True}])
+    classification, _risk, recommendation = trigger_finding_parts(trigger, is_postgres=True)
+    assert classification is Classification.MANUAL
+    assert "statement-level DELETE trigger" in recommendation
+
+
+@pytest.mark.parametrize("language", _LANGUAGES)
+def test_the_findings_reference_names_both(language: str) -> None:
+    """FAILS WITHOUT THE FIX: section 2.4 named only an aggregate or window function under
+    PROC_PLPGSQL, and had no row for a TRUNCATE trigger. The TRUNCATE trigger's row sits
+    under Review needed, not Blocks the migration, as Evaluation grades it."""
+    from dsql_migrator.core.batched_import import MAX_BATCH_ROWS
+
+    chapter = _manual_chapter(language, "02-evaluation-and-schema-conversion.md")
+    postgres = chapter.split("## 2.4", 1)[1].split(_POSTGRES_ONLY[language], 1)[1]
+    postgres = postgres.split("#### ", 1)[0]
+    blocks, review = _under(postgres, "(Unsupported)", "(Review needed)")
+    assert _LANGUAGE_ROW[language] in blocks, language
+    assert "PL/Perl" in blocks and "PL/Python" in blocks, language
+    assert "TRUNCATE" not in blocks, language
+    assert _TRUNCATE_ROW[language] in review, language
+    row = review.split(_TRUNCATE_ROW[language], 1)[1].split(" | | ", 1)[0]
+    for present in ("`FOR EACH STATEMENT`", "`OR TRUNCATE`", f"{MAX_BATCH_ROWS:,}",
+                    _CUT_OVER[language]):
+        assert present in row, (language, present)
+
+
+@pytest.mark.parametrize("language", _LANGUAGES)
+def test_the_feature_limits_name_both(language: str) -> None:
+    """FAILS WITHOUT THE FIX: section 6.1 named no other-language routine and no TRUNCATE
+    trigger. The routine joins the Blocks row with PROC_PLPGSQL; the TRUNCATE trigger is a
+    sentence of the Review needed triggers row."""
+    limits = _manual_chapter(language, "06-limitations.md")
+    limits = limits.split("## 6.1", 1)[1].split("## 6.2", 1)[0]
+    blocks, review = _under(limits, "(**Unsupported**)", "(**Review needed**)")
+    (row,) = [r for r in blocks.split(" | | ") if "`PROC_PLPGSQL`" in r]
+    assert _LIMITS_LANGUAGE[language] in row, language
+    assert "TRUNCATE" not in blocks, language
+    (triggers,) = [r for r in review.split(" | | ") if "`TRIGGER_UNSUPPORTED`" in r]
+    assert "`TRUNCATE`" in triggers and "`DELETE`" in triggers, language

@@ -17,6 +17,7 @@ from dsql_migrator.ui.ai_tools import (
     AI_TOOL_SCHEMAS,
     AI_TOOLS_SYSTEM_HINT,
     build_ai_tool_executor,
+    unsupported_objects_note,
 )
 
 
@@ -438,6 +439,7 @@ def test_list_unsupported_objects_says_re_create_by_hand_in_the_engines_words() 
     assert mysql["status"] == "ok"
     assert mysql["triggers"] == ["trg_audit"] and mysql["routines"] == ["recalc"]
     assert mysql["events"] == ["nightly"] and mysql["routines_without_dsql_form"] == []
+    assert mysql["triggers_without_dsql_form"] == []
     note = mysql["note"]
     assert "supports none of these" not in note and "in the application" not in note
     assert "rewrite each MySQL trigger and routine in PL/pgSQL" in note
@@ -463,10 +465,102 @@ def test_list_unsupported_objects_says_re_create_by_hand_in_the_engines_words() 
     assert "has no Aurora DSQL form" in pg["note"]
 
 
+def test_list_unsupported_objects_names_truncate_triggers_and_other_language_routines() -> None:
+    """v0.1.594 (p). FAILS WITHOUT THE FIX: the payload had no triggers_without_dsql_form,
+    and its note sent a TRUNCATE trigger and a PL/Perl function to be re-created from
+    their definitions, which Aurora DSQL refuses. The inventory is read by the real
+    collectors (doubles only), so the label contract is pinned end to end."""
+    from dsql_migrator.core.models import SourceInventory, SourceType
+    from dsql_migrator.core.source_dialect.postgres import (
+        _pg_collect_routines,
+        _pg_collect_triggers,
+    )
+
+    from tests.test_source_dialect import _DispatchPgConnection
+
+    triggers = _pg_collect_triggers(_DispatchPgConnection({"pg_trigger": lambda _p: [
+        {"name": "orders.audit_ins", "on_truncate": False},
+        {"name": "orders.orders_trunc", "on_truncate": True},
+    ]}), "app")
+    routines = _pg_collect_routines(_DispatchPgConnection({"pg_proc": lambda _p: [
+        {"name": "audit_perl()", "kind": "f", "language": "plperl"},
+        {"name": "calc()", "kind": "f", "language": "plpgsql"},
+    ]}), "app")
+    inventory = SourceInventory(
+        triggers=[t.model_copy(update={"name": f"app.{t.name}"}) for t in triggers],
+        routines=[r.model_copy(update={"name": f"app.{r.name}"}) for r in routines],
+    )
+    pg = _unsupported_objects_payload(
+        inventory, _Obj(source_config=None, restored_source_type=SourceType.POSTGRES)
+    )
+    # Both triggers stay listed; the TRUNCATE one is listed apart too (additive).
+    assert pg["triggers"] == ["app.orders.audit_ins", "app.orders.orders_trunc"]
+    assert pg["triggers_without_dsql_form"] == ["app.orders.orders_trunc"]
+    assert pg["routines_without_dsql_form"] == ["app.audit_perl()"]
+    note = pg["note"]
+    assert (
+        "A trigger in triggers_without_dsql_form fires on TRUNCATE, which Aurora DSQL "
+        "lacks: put its logic in a statement-level DELETE trigger with the same timing"
+    ) in note
+    assert "at most 3,000 rows" in note
+    assert (
+        "rewrite a function or procedure in a language other than SQL or PL/pgSQL in "
+        "PL/pgSQL, or move its logic to the application"
+    ) in note
+    assert "MySQL" not in note
+    # A MySQL note never names the PostgreSQL-only lists.
+    assert "_without_dsql_form" not in unsupported_objects_note(is_postgres=False)
+
+
+def test_object_detail_says_why_a_routine_or_trigger_has_no_dsql_form() -> None:
+    """v0.1.594: the re-create chat is told get_source_object_detail shows which kind a
+    routine in routines_without_dsql_form is. Without the live body (source not connected)
+    nothing said so: the detail now carries the collector's label, and a plain object's
+    detail has no such key."""
+    from dsql_migrator.core.models import ObjectRef, ObjectType, SourceInventory
+
+    inventory = SourceInventory(
+        triggers=[ObjectRef(name="app.t.t_trunc", object_type=ObjectType.TRIGGER,
+                            unsupported_kind="TRUNCATE trigger")],
+        routines=[
+            ObjectRef(name="app.audit_perl()", object_type=ObjectType.FUNCTION,
+                      unsupported_kind="LANGUAGE plperl function"),
+            ObjectRef(name="app.calc()", object_type=ObjectType.FUNCTION),
+        ],
+    )
+    execute = build_ai_tool_executor(
+        session_id="s1",
+        session_store=_Store(_Obj(target_config=None, target_verified=False,
+                                  source_config=None, source_password=None)),
+        evaluation_store=_Store(get_returns=_Obj(result=_Obj(inventory=inventory))),
+        schema_conversion_store=_Store(_Obj(generated_node_ids=[], apply_results=[])),
+        validation_store=_Store(_Obj(result=None)),
+        data_migration_store=_Store(_Obj(job_id=None, get_prereq_report=lambda _m: None)),
+        job_manager=_Obj(),
+        full_load_rate_eta=lambda *_a, **_k: (None, None),
+    )
+
+    def _detail(name: str) -> dict:
+        return json.loads(execute("get_source_object_detail", {"object_name": name}))
+
+    assert _detail("app.audit_perl()")["unsupported_kind"] == "LANGUAGE plperl function"
+    assert _detail("app.t.t_trunc")["unsupported_kind"] == "TRUNCATE trigger"
+    plain = _detail("app.calc()")
+    assert plain["status"] == "ok" and "unsupported_kind" not in plain
+
+
 def test_list_unsupported_objects_description_no_longer_says_cannot_convert() -> None:
     schema = next(t for t in AI_TOOL_SCHEMAS if t["name"] == "list_unsupported_objects")
     assert "this tool does not migrate" in schema["description"]
     assert "cannot convert" not in schema["description"]
     assert "re-created on the target by hand" in schema["description"]
+    # v0.1.594: it names both PostgreSQL lists and what each holds.
+    assert "triggers_without_dsql_form (a PostgreSQL trigger that fires on TRUNCATE" in (
+        schema["description"]
+    )
+    assert (
+        "a function or procedure in a language other than SQL or PL/pgSQL) has no Aurora "
+        "DSQL form" in schema["description"]
+    )
     detail = next(t for t in AI_TOOL_SCHEMAS if t["name"] == "get_source_object_detail")
     assert "PL/pgSQL rewrite" in detail["description"]

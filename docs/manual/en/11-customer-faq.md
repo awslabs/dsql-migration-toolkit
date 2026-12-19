@@ -333,7 +333,9 @@ retryable `40001`, and a `CASCADE`/`SET NULL`/`SET DEFAULT` action counts toward
 **Triggers and stored procedures/functions** are supported by Aurora DSQL (a trigger with
 a PL/pgSQL trigger function, a routine in SQL or PL/pgSQL), but the tool does not migrate
 them: Evaluation flags each one **MANUAL** and says how to re-create it (a PostgreSQL
-aggregate or window function is **UNSUPPORTED**: it has no Aurora DSQL form). Rewrite a
+aggregate or window function, or a routine in a language other than SQL or PL/pgSQL, is
+**UNSUPPORTED**: it has no Aurora DSQL form; a trigger that fires on `TRUNCATE`, which
+Aurora DSQL lacks, is re-created as a statement-level `DELETE` trigger). Rewrite a
 MySQL one in PL/pgSQL; a PostgreSQL one can usually be re-created from its definition.
 Create a trigger only after the data load (for a CDC migration, at cut over after the
 final drain): the copied rows already hold what the source trigger did, so a trigger that

@@ -315,16 +315,22 @@ _SCHEDULED_JOBS = {
         ),
     ),
 }
-# A PostgreSQL aggregate or window function is the one routine Evaluation does not flag
-# MANUAL.
+# A PostgreSQL aggregate or window function, and (v0.1.594) a routine in a language other
+# than SQL or PL/pgSQL, are the routines Evaluation does not flag MANUAL; a TRUNCATE trigger
+# stays MANUAL, re-created as a statement-level DELETE trigger.
 _AGGREGATE_UNSUPPORTED = {
     "en": "Evaluation flags each one **MANUAL** and says how to re-create it (a PostgreSQL "
-    "aggregate or window function is **UNSUPPORTED**: it has no Aurora DSQL form)",
+    "aggregate or window function, or a routine in a language other than SQL or PL/pgSQL, "
+    "is **UNSUPPORTED**: it has no Aurora DSQL form; a trigger that fires on `TRUNCATE`, "
+    "which Aurora DSQL lacks, is re-created as a statement-level `DELETE` trigger)",
     "ko": "Evaluation이 각각을 **MANUAL**로 표시하고 다시 만드는 방법을 알려 줍니다(PostgreSQL의 "
-    "집계 함수나 윈도 함수는 Aurora DSQL에 대응하는 형태가 없으므로 **UNSUPPORTED**입니다)",
+    "집계 함수나 윈도 함수, 그리고 SQL이나 PL/pgSQL이 아닌 언어로 작성한 루틴은 Aurora DSQL에 "
+    "대응하는 형태가 없으므로 **UNSUPPORTED**입니다. `TRUNCATE` 때 실행되는 트리거는 Aurora "
+    "DSQL에 `TRUNCATE`가 없으므로 문장 단위 `DELETE` 트리거로 다시 만듭니다)",
     "ja": "Evaluation がそれぞれを **MANUAL** としてフラグを立て、作り直す方法を示します "
-    "(PostgreSQL の集約関数やウィンドウ関数は Aurora DSQL に対応する形がないため "
-    "**UNSUPPORTED** です)",
+    "(PostgreSQL の集約関数やウィンドウ関数、および SQL・PL/pgSQL 以外の言語で書かれたルーチンは "
+    "Aurora DSQL に対応する形がないため **UNSUPPORTED** です。`TRUNCATE` で起動するトリガーは、"
+    "Aurora DSQL に `TRUNCATE` がないため、文レベルの `DELETE` トリガーとして作り直します)",
 }
 
 
@@ -372,15 +378,21 @@ def test_pg_cron_is_listed_as_an_installed_extension() -> None:
 
 
 def test_an_aggregate_is_the_routine_evaluation_grades_unsupported() -> None:
-    from dsql_migrator.core.assessor import routine_finding_parts
+    from dsql_migrator.core.assessor import routine_finding_parts, trigger_finding_parts
     from dsql_migrator.core.models import Classification, ObjectRef, ObjectType
 
-    for kind in ("aggregate", "window function"):
+    for kind in ("aggregate", "window function", "LANGUAGE plperl function"):
         routine = ObjectRef(
             name="app.f(integer)", object_type=ObjectType.FUNCTION, unsupported_kind=kind)
         assert routine_finding_parts(routine, is_postgres=True)[0] is Classification.UNSUPPORTED
     plain = ObjectRef(name="app.g()", object_type=ObjectType.FUNCTION)
     assert routine_finding_parts(plain, is_postgres=True)[0] is Classification.MANUAL
+    # The FAQ's TRUNCATE trigger clause: still MANUAL, told to become a DELETE trigger.
+    trunc = ObjectRef(name="app.t.x", object_type=ObjectType.TRIGGER,
+                      unsupported_kind="TRUNCATE trigger")
+    classification, _risk, recommendation = trigger_finding_parts(trunc, is_postgres=True)
+    assert classification is Classification.MANUAL
+    assert "statement-level DELETE trigger" in recommendation
 
 
 @pytest.mark.parametrize("language", LANGUAGES)

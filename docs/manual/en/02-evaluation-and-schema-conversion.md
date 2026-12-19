@@ -694,7 +694,7 @@ section.
 |---|---|
 | Row-level security (`PG_ROW_LEVEL_SECURITY`) | After cut over every role that reaches the table reaches every row: enforce the policies in the application (the finding lists them). Migrate as a user that reads every row (a superuser, a role with `BYPASSRLS`, or the owner of a table that is not `FORCE ROW LEVEL SECURITY`), or the load stops on that table. |
 | A column type with no stand-in (`PG_UNSUPPORTED_TYPE`) | A composite type, a domain over a type Aurora DSQL lacks (or over a `varchar(n)`/`char(n)` longer than it accepts), an extension type (`citext`, `hstore`, PostGIS, pgvector) or a system type: change the column's target type in Schema Conversion (for example to `text`) before applying. |
-| A user-defined aggregate or window function (`PROC_PLPGSQL`) | Aurora DSQL has neither: compute it in a query, with the built-in aggregate and window functions, or in the application. |
+| A user-defined aggregate or window function, or a function or procedure in a language other than SQL or PL/pgSQL (`PROC_PLPGSQL`) | Aurora DSQL has no user-defined aggregates or window functions: compute one in a query, with the built-in aggregate and window functions, or in the application. It creates functions and procedures only in SQL and PL/pgSQL, and refuses any other language (C, `internal`, PL/Perl, PL/Python, PL/v8…): rewrite such a routine in PL/pgSQL, or move the logic that needs its language to the application. |
 
 **Changes or refuses data** (Review needed)
 
@@ -714,6 +714,7 @@ section.
 | A `DEFERRABLE` primary or unique key (`PG_DEFERRABLE_KEY`) | It is checked at once, so a write that briefly gives two rows one key value (swapping or renumbering) fails. With CDC, such a primary key cannot be the table's `REPLICA IDENTITY`: a table left at `REPLICA IDENTITY DEFAULT` fails the CDC prerequisite check until you re-create the key `NOT DEFERRABLE` on the source or set the table `REPLICA IDENTITY FULL`. |
 | An installed extension (`PG_EXTENSION_UNSUPPORTED`) | Aurora DSQL has no extensions: replace the application's calls to it (`gen_random_uuid()` is built in). |
 | A view holding `FOR SHARE` or `FOR NO KEY UPDATE` (`VIEW_ROW_LOCK_REWRITTEN`) | It is created with `FOR UPDATE`, which Aurora DSQL runs: retry the whole transaction on `40001`; for a `FOR SHARE`, where only the row's existence with the same key matters, write `FOR KEY SHARE` in the view's target DDL. |
+| A trigger that fires on `TRUNCATE` (`TRIGGER_UNSUPPORTED`) | Aurora DSQL has no `TRUNCATE` and refuses such a trigger: put its logic in a statement-level `DELETE` trigger (`FOR EACH STATEMENT`) with the same timing (`BEFORE` or `AFTER`), without `OR TRUNCATE` if it also fires on other events. Create it after its trigger function, and only after the data load (at cut over for a CDC migration). The application deletes in transactions of at most 3,000 rows, so the trigger fires once per batch, and a `DELETE` also fires the table's row-level `DELETE` triggers, which `TRUNCATE` did not. |
 
 #### Advice, and an incomplete report
 

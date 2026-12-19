@@ -228,7 +228,10 @@ def build_reimplementation_chat_system(*, source_engine: str = "MySQL") -> str:
     constraints: a trigger only after the data load, because the rows Full Load and CDC
     copy already hold what the source trigger did. Only a MySQL source is told about the
     one source effect missing from the stream (an InnoDB foreign-key cascade) and about
-    events; a PostgreSQL prompt never names MySQL.
+    events; a PostgreSQL prompt never names MySQL, and only it is told about the objects
+    with no Aurora DSQL form as they are: a TRUNCATE trigger (``triggers_without_dsql_form``,
+    re-created as a statement-level DELETE trigger) and an aggregate, window function or
+    routine in a language other than SQL or PL/pgSQL (``routines_without_dsql_form``).
     """
     is_postgres = source_engine == "PostgreSQL"
     stream = "PostgreSQL's logical decoding" if is_postgres else "MySQL's row-based binlog"
@@ -245,10 +248,13 @@ def build_reimplementation_chat_system(*, source_engine: str = "MySQL") -> str:
         "(pg_get_functiondef()) after checking it against the PL/pgSQL gaps in the "
         "constraints below and the 3,000-row transaction limit (a procedure that writes "
         "more than that must COMMIT in batches, which it can do only when it is CALLed at "
-        "the top level, not inside an explicit transaction block). One written in another language (C, "
-        "PL/Python, PL/Perl), and an aggregate or window function (the tool lists those "
-        "under routines_without_dsql_form), has no Aurora DSQL form: move that logic to a "
-        "query or the application.\n"
+        "the top level, not inside an explicit transaction block). A routine the tool "
+        "lists under routines_without_dsql_form has no Aurora DSQL form: an aggregate or "
+        "window function (compute it in a query or the application), or a function or "
+        "procedure in a language other than SQL or PL/pgSQL (rewrite it in PL/pgSQL, "
+        "LANGUAGE sql for a single query; logic that needs that language itself, such as "
+        "a C library or a Python or Perl module, moves to the application); "
+        "get_source_object_detail shows which.\n"
         if is_postgres
         else "- Stored procedure/function → rewrite it in PL/pgSQL (LANGUAGE sql for a "
         "single query) and create it before anything calls it. A cursor loop and its NOT "
@@ -258,6 +264,16 @@ def build_reimplementation_chat_system(*, source_engine: str = "MySQL") -> str:
         "application. A procedure that writes more than 3,000 rows must COMMIT in "
         "batches, which it can do only when it is CALLed at the top level, not inside an "
         "explicit transaction block.\n"
+    )
+    truncate = (
+        " A trigger the tool lists under triggers_without_dsql_form fires on TRUNCATE, "
+        "which Aurora DSQL lacks: give a statement-level DELETE trigger with the same "
+        "timing (BEFORE or AFTER) instead, without OR TRUNCATE if it also fires on other "
+        "events. The application deletes in transactions of at most 3,000 rows, so it "
+        "fires once per DELETE batch, and a DELETE also fires the table's row-level "
+        "DELETE triggers, which TRUNCATE did not."
+        if is_postgres
+        else ""
     )
     cascade = (
         ""
@@ -299,7 +315,7 @@ def build_reimplementation_chat_system(*, source_engine: str = "MySQL") -> str:
         "them) -- so a target trigger that exists while the tool writes would fire "
         "again and apply its change a second time, and its own writes count toward each "
         "batch's 3,000-row transaction. A Drop & reload or Replace drops the table's "
-        f"triggers; they are re-created afterwards.{cascade}\n"
+        f"triggers; they are re-created afterwards.{truncate}{cascade}\n"
         f"{routine}"
         f"{event}"
         "Answer naturally and conversationally; light GitHub-flavored Markdown and "

@@ -177,9 +177,9 @@ def test_generate_ddl_summary_counts_a_postgres_aggregate_apart() -> None:
     assert data["routines"] == 1 and data["unsupported_routines"] == 1
     text = generate_ddl_summary(data)
     assert (
-        "Not migrated by this tool: 1 stored routine(s), 1 aggregate or window "
-        "function(s) (re-create the routines on Aurora DSQL by hand; aggregates and "
-        "window functions have no Aurora DSQL form)"
+        "Not migrated by this tool: 1 stored routine(s), 1 routine(s) with no Aurora "
+        "DSQL form (re-create the routines on Aurora DSQL by hand; aggregates, window "
+        "functions and routines in other languages have no Aurora DSQL form)"
     ) in text
     assert "trigger" not in text
 
@@ -2988,15 +2988,22 @@ def test_not_migrated_banner_postgres_wording_and_aggregates() -> None:
         _not_migrated_inventory(aggregate=True, events=False), is_postgres=True
     )
     assert body.startswith(
-        "2 trigger(s), 1 stored routine(s), 1 aggregate or window function(s) are not "
+        "2 trigger(s), 1 stored routine(s), 1 routine(s) with no Aurora DSQL form are not "
         "shown below"
     )
     assert (
         "re-create the triggers and routines on the target by hand from their definitions"
         in body
     )
-    assert "rewrite" not in body and "MySQL" not in body
-    assert "no user-defined aggregates or window functions: compute those in a query" in body
+    assert "MySQL" not in body
+    # "rewrite" appears only in the advice for a routine in another language.
+    assert "rewrite the" not in body
+    assert (
+        "Aurora DSQL has no user-defined aggregates or window functions, and runs "
+        "functions and procedures only in SQL or PL/pgSQL: compute an aggregate or window "
+        "function in a query or the application, and rewrite a routine in another "
+        "language in PL/pgSQL or move it to the application."
+    ) in body
     assert "event" not in body
 
     from dsql_migrator.core.models import ObjectRef, ObjectType
@@ -3007,6 +3014,106 @@ def test_not_migrated_banner_postgres_wording_and_aggregates() -> None:
     _h, solo = not_migrated_notice(routines_only, is_postgres=True)
     assert "re-create the routines on the target by hand" in solo
     assert "Create a trigger" not in solo
+
+
+def _collected_truncate_and_language_inventory():
+    """A PostgreSQL inventory read by the real collectors (doubles only): one trigger that
+    fires on TRUNCATE, one plain trigger and one PL/Perl function."""
+    from dsql_migrator.core.source_dialect.postgres import (
+        _pg_collect_routines,
+        _pg_collect_triggers,
+    )
+
+    from tests.test_source_dialect import _DispatchPgConnection
+
+    triggers = _pg_collect_triggers(_DispatchPgConnection({"pg_trigger": lambda _p: [
+        {"name": "orders.orders_trunc", "on_truncate": True},
+        {"name": "orders.audit_ins", "on_truncate": False},
+    ]}), "app")
+    routines = _pg_collect_routines(_DispatchPgConnection({"pg_proc": lambda _p: [
+        {"name": "audit_perl()", "kind": "f", "language": "plperl"},
+    ]}), "app")
+    return SourceInventory(
+        tables=[TableDef(name="app.orders")],
+        triggers=[t.model_copy(update={"name": f"app.{t.name}"}) for t in triggers],
+        routines=[r.model_copy(update={"name": f"app.{r.name}"}) for r in routines],
+    )
+
+
+def test_generate_ddl_counts_a_truncate_trigger_and_a_routine_in_another_language() -> None:
+    """v0.1.594 (l). FAILS WITHOUT THE FIX: the TRUNCATE trigger was counted with the
+    triggers re-created from their definitions, and the PL/Perl function with the
+    routines, though Aurora DSQL refuses both as they are. Evaluation now marks them, so the
+    Generate event counts them apart, and its summary says what to do with each."""
+    from dsql_migrator.ui.schema_conversion import (
+        generate_ddl_event_data,
+        generate_ddl_summary,
+    )
+
+    data = generate_ddl_event_data(
+        [f"{TABLE_PREFIX}app.orders"], _collected_truncate_and_language_inventory()
+    )
+    assert (data["triggers"], data["truncate_triggers"]) == (1, 1)
+    assert (data["routines"], data["unsupported_routines"]) == (0, 1)
+    text = generate_ddl_summary(data)
+    assert (
+        "Not migrated by this tool: 1 trigger(s), 1 TRUNCATE trigger(s), 1 routine(s) with "
+        "no Aurora DSQL form (re-create the triggers on Aurora DSQL by hand, a trigger only "
+        "after the data load, at cut over for a CDC migration; TRUNCATE triggers have no "
+        "Aurora DSQL form: put their logic in a statement-level DELETE trigger; aggregates, "
+        "window functions and routines in other languages have no Aurora DSQL form)"
+    ) in text
+
+    # A TRUNCATE trigger alone still gets the trigger timing, once.
+    alone = generate_ddl_summary({"converted": 1, "truncate_triggers": 2})
+    assert alone.endswith(
+        "Not migrated by this tool: 2 TRUNCATE trigger(s) (TRUNCATE triggers have no "
+        "Aurora DSQL form: put their logic in a statement-level DELETE trigger, a trigger "
+        "only after the data load, at cut over for a CDC migration)"
+    )
+
+
+def test_not_migrated_banner_names_a_truncate_trigger_and_a_routine_in_another_language() -> None:
+    """v0.1.594 (m). FAILS WITHOUT THE FIX: the banner told the operator to re-create the
+    TRUNCATE trigger and the PL/Perl function "from their definitions", which Aurora DSQL
+    refuses. It now names them apart and says what to do with each, in Evaluation's words."""
+    from dsql_migrator.ui.schema_conversion import not_migrated_notice
+
+    header, body = not_migrated_notice(
+        _collected_truncate_and_language_inventory(), is_postgres=True
+    )
+    assert header == "Some source objects are not migrated"
+    assert body.startswith(
+        "1 trigger(s), 1 TRUNCATE trigger(s), 1 routine(s) with no Aurora DSQL form are not "
+        "shown below: this tool does not migrate them."
+    )
+    # The plain trigger is re-created from its definition; the routine is not among those.
+    assert "re-create the triggers on the target by hand from their definitions." in body
+    assert "triggers and routines" not in body
+    assert (
+        " Aurora DSQL has no TRUNCATE: put a TRUNCATE trigger's logic in a statement-level "
+        "DELETE trigger. Create a trigger only after the data load (at cut over for a CDC "
+        "migration)"
+    ) in body
+    assert body.count("Create a trigger only after the data load") == 1
+    assert "only in SQL or PL/pgSQL" in body
+    assert "rewrite a routine in another language in PL/pgSQL" in body
+
+    # A TRUNCATE trigger alone: its own advice, then the timing; nothing re-created "from
+    # their definitions".
+    from dsql_migrator.core.models import ObjectRef, ObjectType
+
+    _h, alone = not_migrated_notice(SourceInventory(triggers=[ObjectRef(
+        name="app.t.t_trunc", object_type=ObjectType.TRIGGER,
+        unsupported_kind="TRUNCATE trigger",
+    )]), is_postgres=True)
+    assert alone == (
+        "1 TRUNCATE trigger(s) are not shown below: this tool does not migrate them. "
+        "Aurora DSQL has no TRUNCATE: put a TRUNCATE trigger's logic in a statement-level "
+        "DELETE trigger. Create a trigger only after the data load (at cut over for a CDC "
+        "migration): the copied rows already hold what the source trigger did, so a "
+        "trigger created earlier applies it again."
+    )
 
 
 def test_not_migrated_seed_question_per_engine() -> None:

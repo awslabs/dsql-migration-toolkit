@@ -3423,14 +3423,22 @@ def _not_migrated_counts(inventory: SourceInventory) -> dict:
     """How many of each source object kind this tool does not migrate.
 
     ``triggers`` and ``routines`` are re-created by hand on Aurora DSQL, which supports
-    triggers and SQL / PL/pgSQL functions and procedures; ``unsupported_routines`` (a
-    PostgreSQL aggregate or window function, marked by the collector) and ``events``
-    have no Aurora DSQL form. ``routines`` and ``unsupported_routines`` are disjoint."""
+    triggers and SQL / PL/pgSQL functions and procedures. ``truncate_triggers`` (a
+    PostgreSQL trigger that fires on TRUNCATE, marked by the collector) are re-created by
+    hand too, as statement-level DELETE triggers: Aurora DSQL has no TRUNCATE.
+    ``unsupported_routines`` (a PostgreSQL aggregate, window function, or function or
+    procedure in a language other than SQL or PL/pgSQL, marked by the collector) and
+    ``events`` have no Aurora DSQL form. ``triggers`` and ``truncate_triggers`` are
+    disjoint, and so are ``routines`` and ``unsupported_routines``."""
+    truncate_triggers = sum(
+        1 for trigger in inventory.triggers if getattr(trigger, "unsupported_kind", None)
+    )
     unsupported_routines = sum(
         1 for routine in inventory.routines if getattr(routine, "unsupported_kind", None)
     )
     return {
-        "triggers": len(inventory.triggers),
+        "triggers": len(inventory.triggers) - truncate_triggers,
+        "truncate_triggers": truncate_triggers,
         "routines": len(inventory.routines) - unsupported_routines,
         "unsupported_routines": unsupported_routines,
         "events": len(inventory.events),
@@ -3443,8 +3451,9 @@ def _not_migrated_parts(counts: dict) -> list[str]:
     parts: list[str] = []
     for key, noun in (
         ("triggers", "trigger(s)"),
+        ("truncate_triggers", "TRUNCATE trigger(s)"),
         ("routines", "stored routine(s)"),
-        ("unsupported_routines", "aggregate or window function(s)"),
+        ("unsupported_routines", "routine(s) with no Aurora DSQL form"),
         ("events", "event(s)"),
     ):
         count = int(counts.get(key, 0) or 0)
@@ -3470,8 +3479,10 @@ def not_migrated_notice(
 
     The body says what to do with each kind, in the words Evaluation's findings use: a
     trigger or routine is re-created by hand (a MySQL one rewritten in PL/pgSQL, a
-    PostgreSQL one from its definition), a trigger only after the data load; an
-    aggregate or window function, and an event, have no Aurora DSQL form."""
+    PostgreSQL one from its definition), a TRUNCATE trigger as a statement-level DELETE
+    trigger, any trigger only after the data load; an aggregate or window function, a
+    routine in a language other than SQL or PL/pgSQL, and an event have no Aurora DSQL
+    form."""
     counts = _not_migrated_counts(inventory)
     parts = _not_migrated_parts(counts)
     if not parts:
@@ -3489,16 +3500,23 @@ def not_migrated_notice(
                 "by hand."
             )
         )
-        if counts["triggers"]:
-            body += (
-                " Create a trigger only after the data load (at cut over for a CDC "
-                "migration): the copied rows already hold what the source trigger did, "
-                "so a trigger created earlier applies it again."
-            )
+    if counts["truncate_triggers"]:
+        body += (
+            " Aurora DSQL has no TRUNCATE: put a TRUNCATE trigger's logic in a "
+            "statement-level DELETE trigger."
+        )
+    if counts["triggers"] or counts["truncate_triggers"]:
+        body += (
+            " Create a trigger only after the data load (at cut over for a CDC "
+            "migration): the copied rows already hold what the source trigger did, "
+            "so a trigger created earlier applies it again."
+        )
     if counts["unsupported_routines"]:
         body += (
-            " Aurora DSQL has no user-defined aggregates or window functions: compute "
-            "those in a query or the application."
+            " Aurora DSQL has no user-defined aggregates or window functions, and runs "
+            "functions and procedures only in SQL or PL/pgSQL: compute an aggregate or "
+            "window function in a query or the application, and rewrite a routine in "
+            "another language in PL/pgSQL or move it to the application."
         )
     if counts["events"]:
         body += (
@@ -3559,18 +3577,25 @@ def generate_ddl_summary(data: dict) -> str:
     parts = _not_migrated_parts(data)
     if parts:
         advice: list[str] = []
+        timing = ", a trigger only after the data load, at cut over for a CDC migration"
         recreated = _recreated_kinds(data)
         if recreated:
             advice.append(
                 f"re-create the {recreated} on Aurora DSQL by hand"
-                + (
-                    ", a trigger only after the data load, at cut over for a CDC migration"
-                    if data.get("triggers")
-                    else ""
-                )
+                + (timing if data.get("triggers") else "")
+            )
+        if data.get("truncate_triggers"):
+            # The trigger timing is given once: here when no plain trigger gave it above.
+            advice.append(
+                "TRUNCATE triggers have no Aurora DSQL form: put their logic in a "
+                "statement-level DELETE trigger"
+                + ("" if data.get("triggers") else timing)
             )
         if data.get("unsupported_routines"):
-            advice.append("aggregates and window functions have no Aurora DSQL form")
+            advice.append(
+                "aggregates, window functions and routines in other languages have no "
+                "Aurora DSQL form"
+            )
         if data.get("events"):
             advice.append("move events to an external scheduler")
         text += (
@@ -4229,7 +4254,9 @@ def _render_browser_and_preview(
 
     # Name the source objects this tool does not migrate (triggers, stored routines,
     # scheduled events): they are not listed below, and each needs re-creating by hand
-    # on Aurora DSQL (or, for an event, outside it). Shown at the top of the generated list.
+    # on Aurora DSQL (a TRUNCATE trigger as a DELETE trigger), or has no Aurora DSQL form
+    # (an event, an aggregate or window function, a routine in another language). Shown
+    # at the top of the generated list.
     not_migrated = not_migrated_notice(
         inventory, is_postgres=source_type is SourceType.POSTGRES
     )

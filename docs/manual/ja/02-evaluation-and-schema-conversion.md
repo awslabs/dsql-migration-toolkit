@@ -671,7 +671,7 @@ Evaluation が報告する検出結果をソースエンジン別にまとめた
 |---|---|
 | 行レベルセキュリティ (`PG_ROW_LEVEL_SECURITY`) | カットオーバー後は、テーブルにアクセスできるすべてのロールがすべての行にアクセスできます: ポリシーはアプリケーションで強制してください (検出結果がそれらを一覧します)。すべての行を読めるユーザー (スーパーユーザー、`BYPASSRLS` を持つロール、または `FORCE ROW LEVEL SECURITY` でないテーブルの所有者) で移行してください。そうでないと、ロードはそのテーブルで停止します。 |
 | 代替型のない列型 (`PG_UNSUPPORTED_TYPE`) | composite 型、Aurora DSQL にない型 (または Aurora DSQL が受け付ける長さを超える `varchar(n)`/`char(n)`) を基にした domain、拡張機能の型 (`citext`、`hstore`、PostGIS、pgvector)、またはシステム型です: 適用する前に、Schema Conversion で列のターゲット型を変更してください (例: `text` に)。 |
-| ユーザー定義の集約関数またはウィンドウ関数 (`PROC_PLPGSQL`) | Aurora DSQL にはどちらもありません: 組み込みの集約関数・ウィンドウ関数を使うクエリか、アプリケーションで計算してください。 |
+| ユーザー定義の集約関数またはウィンドウ関数、または SQL・PL/pgSQL 以外の言語で書かれた関数・プロシージャ (`PROC_PLPGSQL`) | Aurora DSQL にはユーザー定義の集約関数もウィンドウ関数もありません: 組み込みの集約関数・ウィンドウ関数を使うクエリか、アプリケーションで計算してください。関数とプロシージャは SQL と PL/pgSQL でしか作成できず、ほかの言語 (C、`internal`、PL/Perl、PL/Python、PL/v8 など) は拒否されます: そのようなルーチンは PL/pgSQL で書き直すか、その言語が必要なロジックをアプリケーションへ移してください。 |
 
 **データを変更または拒否するもの** (Review needed)
 
@@ -691,6 +691,7 @@ Evaluation が報告する検出結果をソースエンジン別にまとめた
 | `DEFERRABLE` の主キーまたは一意キー (`PG_DEFERRABLE_KEY`) | 即時に検査されるため、2 つの行に一時的に同じキー値を持たせる書き込み (入れ替えや番号の振り直し) は失敗します。CDC を使う場合、そのような主キーはテーブルの `REPLICA IDENTITY` になれません: `REPLICA IDENTITY DEFAULT` のままのテーブルは、ソースでキーを `NOT DEFERRABLE` で作り直すか、テーブルを `REPLICA IDENTITY FULL` に設定するまで、CDC の前提条件チェックで失敗します。 |
 | インストール済みの拡張機能 (`PG_EXTENSION_UNSUPPORTED`) | Aurora DSQL には拡張機能がありません: アプリケーションからの呼び出しを置き換えてください (`gen_random_uuid()` は組み込みです)。 |
 | `FOR SHARE` や `FOR NO KEY UPDATE` があるビュー (`VIEW_ROW_LOCK_REWRITTEN`) | Aurora DSQL が実行する `FOR UPDATE` で作成されます: `40001` ではトランザクション全体を再試行してください。元が `FOR SHARE` で、同じキーの行が存在することだけが重要なら、ビューのターゲット DDL に `FOR KEY SHARE` と書いてください。 |
+| `TRUNCATE` で起動するトリガー (`TRIGGER_UNSUPPORTED`) | Aurora DSQL には `TRUNCATE` がなく、そのようなトリガーは拒否されます: そのロジックは、同じタイミング (`BEFORE` または `AFTER`) の文レベルの `DELETE` トリガー (`FOR EACH STATEMENT`) に移してください。ほかのイベントでも起動するトリガーは、`OR TRUNCATE` を外して作り直します。トリガー関数を先に作成し、トリガーはデータのロードが終わってから (CDC マイグレーションならカットオーバー時に) 作成します。アプリケーションは 1 トランザクションあたり最大 3,000 行ずつ削除するため、このトリガーはバッチごとに 1 回起動し、`DELETE` は `TRUNCATE` と違ってテーブルの行レベルの `DELETE` トリガーも起動します。 |
 
 #### 助言、および不完全なレポート
 
