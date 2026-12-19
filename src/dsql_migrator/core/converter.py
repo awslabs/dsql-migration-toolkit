@@ -107,7 +107,6 @@ from dsql_migrator.core.source_time_zone import SourceZone, resolve_source_zone
 # import ...` resolve unchanged.
 from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     MYSQL_EXPRESSION_DIALECT,
-    VIEW_LOCK_REWRITTEN_NOTE,
     _ANONYMOUS_AGGREGATES,
     _ARGUMENT_SCALED,
     _ARITHMETIC,
@@ -237,7 +236,6 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     unquote_json_extracts,
     view_check_option_note,
     view_column_types,
-    view_lock_refused_note,
 )
 
 # The quote-aware SQL text scan (the literal / comment skip and mask, the view name scan,

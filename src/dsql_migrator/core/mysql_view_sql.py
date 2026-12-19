@@ -14,9 +14,8 @@ The Query Converter reads and rewrites a MySQL statement with it
 - the call rewrites (:func:`_rewrite_mysql_calls`), the HAVING alias inlining
   (:func:`inline_having_aliases`) and the JSON extract unquoting
   (:func:`unquote_json_extracts`);
-- the row-lock rewrite and check both converters share
-  (:func:`rewrite_unsupported_lock_strength`, :func:`row_lock_refusal`,
-  :func:`view_lock_refused_note`);
+- the row-lock rewrite and check the Query Converter uses
+  (:func:`rewrite_unsupported_lock_strength`, :func:`row_lock_refusal`);
 - the view conversion itself (:func:`_converted_mysql_view`, cached), with the view's
   check option and SQL SECURITY INVOKER as Aurora DSQL view options
   (:func:`_mysql_view_writable_through`, :func:`view_check_option_note`; the views another
@@ -5144,16 +5143,6 @@ def _mysql_select_options(select: exp.Expression) -> "list[str]":
     return notes
 
 
-# The view note for a rewritten LOCK IN SHARE MODE. It reports what the conversion did, so
-# Evaluation (VIEW_NOT_CONVERTED) gives it its own advice, not "rewrite the view's DDL".
-VIEW_LOCK_REWRITTEN_NOTE = (
-    "MySQL's LOCK IN SHARE MODE (FOR SHARE) in this view is written FOR UPDATE, because "
-    "Aurora DSQL does not support FOR SHARE: a transaction that reads the view commits only "
-    "if none of the rows it read changed before its COMMIT, and two transactions that read "
-    "the same row through it now conflict (SQLSTATE 40001; retry the whole transaction)."
-)
-
-
 # A MySQL view's trailing WITH [CASCADED | LOCAL] CHECK OPTION (SHOW CREATE VIEW writes
 # one of the two; a bare WITH CHECK OPTION is CASCADED). sqlglot cannot read it: the whole
 # definition fell back to a raw command, which was emitted inside a CREATE VIEW and graded
@@ -5227,7 +5216,7 @@ def rewrite_unsupported_lock_strength(lock: exp.Lock) -> Optional[str]:
     (0A000), where ``FOR UPDATE`` checks the same rows and more. The clause it was --
     ``"FOR SHARE"`` / ``"FOR NO KEY UPDATE"`` -- or ``None`` for ``FOR UPDATE`` and ``FOR
     KEY SHARE``, which Aurora DSQL runs and which are kept. Its ``OF`` list, ``NOWAIT`` and
-    ``SKIP LOCKED`` are kept. The Query Converter and a MySQL view's conversion share it."""
+    ``SKIP LOCKED`` are kept. The Query Converter uses it."""
     update, key = bool(lock.args.get("update")), bool(lock.args.get("key"))
     if update != key:  # FOR UPDATE (update, no key) and FOR KEY SHARE (key, no update)
         return None
@@ -5239,8 +5228,7 @@ def rewrite_unsupported_lock_strength(lock: exp.Lock) -> Optional[str]:
 
 # --- Row locks PostgreSQL, and so Aurora DSQL, refuses as written ------------------------
 # MySQL takes each lock below; PostgreSQL's locking rules, which Aurora DSQL follows, refuse
-# it (0A000). The Query Converter's ROW_LOCK_REFUSED note and a MySQL view's note (Schema
-# Conversion, and Evaluation's VIEW_NOT_CONVERTED) share this check, so the two steps agree.
+# it (0A000). The Query Converter's ROW_LOCK_REFUSED note reads this check.
 
 
 def _locked_query(lock: exp.Lock) -> exp.Expression:
@@ -5549,7 +5537,7 @@ def row_lock_refusal(lock: exp.Lock) -> Optional[str]:
     planner (checked against it, not probed live). MySQL takes every one of these; a
     PostgreSQL source's query already obeys them. A WITH query the locked query reads is not
     locked without an OF list, and is never offered as one (:func:`_cte_names`). The Query
-    Converter (a MySQL source's statement) and a MySQL view's conversion share it."""
+    Converter uses it on a MySQL source's statement."""
     if _in_set_operation(lock):
         return (
             "PostgreSQL, and so Aurora DSQL, does not allow FOR UPDATE in a UNION, INTERSECT "
@@ -5627,27 +5615,6 @@ def row_lock_refusal(lock: exp.Lock) -> Optional[str]:
             f"that side, is refused as written: {remedy}."
         )
     return None
-
-
-def view_lock_refused_note(refusal: str, *, rewritten: bool = False) -> str:
-    """The view note on a MySQL view's row lock that PostgreSQL's locking rules, and so
-    Aurora DSQL, refuse as written (``refusal``, :func:`row_lock_refusal`'s text): Aurora
-    DSQL refuses the CREATE VIEW, or (the nullable side of an outer join, which PostgreSQL
-    judges when it plans a query) creates the view and refuses every SELECT from it.
-    ``rewritten``: the view's LOCK IN SHARE MODE was written FOR UPDATE
-    (:data:`VIEW_LOCK_REWRITTEN_NOTE` says why). Not a note on what the conversion already
-    did: the view's target DDL needs the change."""
-    lead = (
-        "MySQL's LOCK IN SHARE MODE (FOR SHARE) in this view is written FOR UPDATE, because "
-        "Aurora DSQL does not support FOR SHARE, but the lock still fails on Aurora DSQL as "
-        "converted."
-        if rewritten
-        else "This view's row lock fails on Aurora DSQL as converted."
-    )
-    return (
-        f"{lead} {refusal} Change the view's target DDL in Schema Conversion that way before "
-        "you apply it."
-    )
 
 
 def view_column_types(
@@ -5766,25 +5733,9 @@ def _mysql_view_conversion(
             on_typed=read_outputs,
         )
         issues = [*issues, *_mysql_select_options(select)]
-        # MySQL's LOCK IN SHARE MODE (FOR SHARE): Aurora DSQL creates such a view, but every
-        # SELECT from it fails (0A000), so the view's lock is written FOR UPDATE. A lock
-        # PostgreSQL's locking rules refuse as written (an aggregate, a UNION, the nullable
-        # side of an outer join, ...) fails whatever its strength: the note says how to
-        # change the target DDL, not that the view applies as converted.
-        rewritten = False
-        refusals: list[str] = []
-        for lock in list(select.find_all(exp.Lock)):
-            refusal = row_lock_refusal(lock)
-            rewritten = bool(rewrite_unsupported_lock_strength(lock)) or rewritten
-            if refusal is not None:
-                refusals.append(refusal)
-        if refusals:
-            issues.extend(
-                view_lock_refused_note(text, rewritten=rewritten)
-                for text in dict.fromkeys(refusals)
-            )
-        elif rewritten:
-            issues.append(VIEW_LOCK_REWRITTEN_NOTE)
+        # No row lock to convert: MySQL 5.7, 8.0 and 8.4 store a view without its locking
+        # clause, at any depth (a derived table, a subquery, a WITH query; live).
+
         # MySQL stores a HAVING name by its alias (having (`total` > 1000)), which Aurora
         # DSQL never resolves there.
         issues.extend(inline_having_aliases(select))

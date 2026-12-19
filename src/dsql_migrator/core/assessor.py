@@ -592,15 +592,6 @@ class ForeignKeyRule(Rule):
 # silently dropped (an invisible truncation would be its own false reassurance).
 _MAX_CHECKS_SHOWN = 6
 _MAX_VIEW_MATCHES_SHOWN = 6
-# After the linter's row-lock advice (keep the clause): a lock PostgreSQL's locking rules,
-# and so Aurora DSQL, refuse as written fails whatever its strength, and the view's
-# conversion note (VIEW_NOT_CONVERTED, from row_lock_refusal) says how to change it.
-_VIEW_REFUSED_LOCK_CAVEAT = (
-    " Where Schema Conversion notes that this view's row lock fails on Aurora DSQL as "
-    "converted (with an aggregate, GROUP BY, DISTINCT, a window function or a UNION, in a "
-    "subquery in FROM with one of them, or on the nullable side of an outer join), change "
-    "the view's target DDL as that note says instead."
-)
 
 
 class CheckConstraintRule(Rule):
@@ -2551,14 +2542,6 @@ class ViewDefinitionUnreadableRule(Rule):
         return findings
 
 
-# The advice for the view note on a LOCK IN SHARE MODE the conversion wrote FOR UPDATE
-# (VIEW_LOCK_REWRITTEN_NOTE): the DDL needs no edit, as VIEW_UNSUPPORTED_SQL says too.
-_VIEW_LOCK_REWRITTEN_ADVICE = (
-    "The view applies as converted: the conversion already writes FOR UPDATE, which Aurora "
-    "DSQL runs. Have the application retry the whole transaction on SQLSTATE 40001; where "
-    "only the row's existence with the same key matters, you can write FOR KEY SHARE in the "
-    "view's target DDL instead."
-)
 # The advice for the view note on a check option left out (view_check_option_note): the
 # view applies as converted, read-only on Aurora DSQL, so it is the application that
 # changes, not the DDL.
@@ -2578,22 +2561,15 @@ class MySqlViewConversionRule(Rule):
     rule_id = "VIEW_NOT_CONVERTED"
 
     def evaluate(self, inventory: SourceInventory) -> list[Finding]:
-        from dsql_migrator.core.converter import (
-            VIEW_LOCK_REWRITTEN_NOTE,
-            SchemaConverter,
-            view_check_option_note,
-        )
+        from dsql_migrator.core.converter import SchemaConverter, view_check_option_note
         from dsql_migrator.core.source_time_zone import resolve_source_zone
 
         # A note on what the conversion already did gets its own advice: the view applies
         # as converted.
         advice = {
-            VIEW_LOCK_REWRITTEN_NOTE: _VIEW_LOCK_REWRITTEN_ADVICE,
-            **{
-                view_check_option_note(kind, over_view=over_view): _VIEW_CHECK_OPTION_ADVICE
-                for kind in ("CASCADED", "LOCAL")
-                for over_view in (False, True)
-            },
+            view_check_option_note(kind, over_view=over_view): _VIEW_CHECK_OPTION_ADVICE
+            for kind in ("CASCADED", "LOCAL")
+            for over_view in (False, True)
         }
 
         # In the source's time zone, as Schema Conversion converts each view (G149): under
@@ -2639,13 +2615,13 @@ class MySqlViewConversionRule(Rule):
 class ViewCompatibilityRule(Rule):
     """Flag views whose definition uses DSQL-unsupported/risky SQL constructs.
 
-    Reuses the application anti-pattern linter (row locks, trigger/routine calls) on
-    each view's SELECT body; a view that matches any anti-pattern is flagged ``MANUAL``
-    for review, its recommendation the linter's own advice for each match (a row lock is
-    kept: Aurora DSQL runs ``FOR UPDATE``, and Schema Conversion writes ``LOCK IN SHARE
-    MODE`` as one), which for a row lock defers to the view's conversion note where that
-    says Aurora DSQL refuses the lock as written (``_VIEW_REFUSED_LOCK_CAVEAT``). Views with
-    a clean (or empty) definition stay ``AUTO``.
+    Reuses the application anti-pattern linter on each view's definition
+    (``AUTO_INCREMENT`` / ``LAST_INSERT_ID``, trigger and routine calls); a view that
+    matches any of them is flagged ``MANUAL`` for review, its recommendation the linter's
+    own advice for each match. The linter's row-lock and function-name matches are not
+    used: MySQL stores a view without its row lock, so a lock-like match is a string or a
+    name, and a function call is judged by the view's conversion (``VIEW_NOT_CONVERTED``).
+    Views with a clean (or empty) definition stay ``AUTO``.
     """
 
     rule_id = "VIEW_UNSUPPORTED_SQL"
@@ -2673,9 +2649,13 @@ class ViewCompatibilityRule(Rule):
             # A function call is judged by the conversion instead (VIEW_NOT_CONVERTED):
             # GROUP_CONCAT, DATE_FORMAT, STR_TO_DATE and FROM_UNIXTIME are translated, and
             # the name list missed every function that is not (FIND_IN_SET, a user one).
+            # MySQL stores a view without its row lock (FOR UPDATE, LOCK IN SHARE MODE, at
+            # any depth; live on 5.7, 8.0 and 8.4), so a lock match is a string or a name
+            # ('wait for update', a column named `for update`), never a lock.
             matches = [
                 match for match in matches
-                if getattr(getattr(match, "pattern", None), "value", None) != "UNSUPPORTED_FUNCTION"
+                if getattr(getattr(match, "pattern", None), "value", None)
+                not in ("UNSUPPORTED_FUNCTION", "PESSIMISTIC_LOCK")
             ]
             if not matches:
                 continue
@@ -2706,18 +2686,8 @@ class ViewCompatibilityRule(Rule):
                         + (f", and {extra} more" if extra > 0 else "")
                         + "."
                     ),
-                    # Each match's own action: "rewrite the view to avoid them" contradicted
-                    # the row-lock advice, which is to keep the clause.
-                    recommendation=" ".join(actions[:_MAX_VIEW_MATCHES_SHOWN])
-                    + (
-                        _VIEW_REFUSED_LOCK_CAVEAT
-                        if any(
-                            getattr(getattr(m, "pattern", None), "value", None)
-                            == "PESSIMISTIC_LOCK"
-                            for m in matches
-                        )
-                        else ""
-                    ),
+                    # Each match's own action, not one generic "rewrite the view".
+                    recommendation=" ".join(actions[:_MAX_VIEW_MATCHES_SHOWN]),
                     effort=EffortLevel.MEDIUM,
                 )
             )
