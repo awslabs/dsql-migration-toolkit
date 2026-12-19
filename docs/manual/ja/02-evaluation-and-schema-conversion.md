@@ -215,6 +215,8 @@ Data Migration の **Exclude tables & columns...** を使います
   オプション) は保持されます。Aurora DSQL がそのビューを通して書き込めない場合 (結合、`GROUP BY`、
   `DISTINCT`、集約、通常の列がない場合など) や、そのようなビューを読むビューの場合、MySQL の
   `WITH CHECK OPTION` は省かれてフラグが付き、そのビューは Aurora DSQL では読み取り専用になります。
+  MySQL はビューを保存するときにビューの行ロック (`FOR UPDATE`、`LOCK IN SHARE MODE`) を外すため
+  (MySQL 8.0 と 8.4 で確認)、MySQL のビューは行ロックなしで Aurora DSQL に届きます。
 - **インデックス** はテーブルと一緒に、どの行もロードする前に作成されます (`CREATE INDEX ASYNC`。
   Aurora DSQL がバックグラウンドで構築します)。MySQL の FULLTEXT と
   SPATIAL のインデックスは作成されず、PostgreSQL の GIN や GiST のインデックスは btree
@@ -635,8 +637,7 @@ Evaluation が報告する検出結果をソースエンジン別にまとめた
 | 破棄されたデフォルト、または MySQL の `ON UPDATE CURRENT_TIMESTAMP` (`DEFAULT_DROPPED`、`ON_UPDATE_TIMESTAMP`) | 値はアプリケーションが設定するようにしてください: その列を省略した `INSERT` は NULL を格納し (`NOT NULL` 列では拒否され)、更新してもタイムスタンプはもう更新されません。破棄されたデフォルトは、適用後に追加することもできます。`ON UPDATE` は、その列を設定する `BEFORE UPDATE` トリガー (`NEW.col := CURRENT_TIMESTAMP`) で代替することもできます。データのロードが終わってから (CDC マイグレーションならカットオーバー時に) 作成してください。それより前にあると、コピーされた値にタイムスタンプを付け直してしまいます。 |
 | 通常の列になる生成列 (`GENERATED_COLUMN`) | カットオーバー後は何も値を計算しません: アプリケーションで計算するか、適用する前に式を再追加してください ([変換が代わりに行ってくれること](#変換が代わりに行ってくれること))。PostgreSQL の `STORED` 列は保持されます。 |
 | ソースの `CHECK` 制約 (`CHECK_CONSTRAINT_DROPPED`) | 引き継がれません。Aurora DSQL が受け付けるものはロードの後に 1 つずつ再追加するか (変換の注記がその文を示します)、規則をアプリケーションで強制してください。 |
-| ツールが再現できないビュー (`VIEW_NOT_CONVERTED`、`VIEW_UNSUPPORTED_SQL`、`VIEW_REMODELLED_COLUMN`) | 変換したままでは適用に失敗するか、異なる結果を返します: 適用する前にターゲット DDL を編集するか、ロードの後に手作業で作り直してください。行ロックについての検出結果は例外です (次の行)。 |
-| MySQL ビューの行ロック (`VIEW_UNSUPPORTED_SQL`、`LOCK IN SHARE MODE` か Aurora DSQL が拒否するロックなら `VIEW_NOT_CONVERTED` も) | 変換したまま適用できます: `FOR UPDATE` はそのまま残り、Aurora DSQL がサポートしない `LOCK IN SHARE MODE` (`FOR SHARE`) は `FOR UPDATE` になります。Aurora DSQL は行をロックせずにコミット時に検査するため、アプリケーションが SQLSTATE 40001 でトランザクション全体を再試行するようにしてください。同じキーの行が存在することだけが重要なら、代わりにターゲット DDL に `FOR KEY SHARE` と書いてください。例外は、変換したままでは Aurora DSQL で失敗すると `VIEW_NOT_CONVERTED` が示すロックです (集計、`GROUP BY`、`DISTINCT`、ウィンドウ関数、`UNION` のあるビュー、または外部結合の NULL になる側): 適用する前に、その説明のとおりにターゲット DDL を変更してください。 |
+| ツールが再現できないビュー (`VIEW_NOT_CONVERTED`、`VIEW_UNSUPPORTED_SQL`、`VIEW_REMODELLED_COLUMN`) | 変換したままでは適用に失敗するか、異なる結果を返します: 適用する前にターゲット DDL を編集するか、ロードの後に手作業で作り直してください。 |
 | トリガー、ストアドプロシージャと関数 (`TRIGGER_UNSUPPORTED`、`PROC_PLPGSQL`) | Aurora DSQL はトリガー (PL/pgSQL のトリガー関数を使用) と SQL・PL/pgSQL の関数・プロシージャをサポートしますが、ツールはこれらを移行しません: ターゲットに作り直すまで、ターゲットではそれが行っていた処理を何も行いません。MySQL のものは PL/pgSQL で書き直し、PostgreSQL のものはたいていその定義からそのまま作り直せます。Aurora DSQL の PL/pgSQL には `EXCEPTION` ブロック、明示的なカーソル、`RAISE LOG`/`DEBUG` がないため (`FOR … IN` のクエリループは使えます)、それらが必要なロジックはアプリケーションへ移します。ルーチンは何かが呼び出す前に作成し、トリガーはデータのロードが終わってから (CDC マイグレーションなら最終ドレインの後、カットオーバー時に) 作成します: コピーされた行にはソースのトリガーが行った処理がすでに反映されているため、ツールが行を書き込んでいる間にトリガーがあると、同じ処理がもう一度行われます ([§4.4](04-cdc-and-dsql-constraints.md#44-sink-がデータパスで-dsql-の制約を処理する方法))。**Drop & reload**、または Schema Conversion の Replace はテーブルのトリガーも削除するため、その後で作り直してください。 |
 | そのままの形では引き継がれないインデックス (`UNSUPPORTED_INDEX_TYPE`、`PG_INDEX_NOT_PRESERVED`、`EXPRESSION_INDEX`、`TOO_MANY_INDEXES`) | 全文検索、空間検索、GIN や GiST による検索はデータベースの外 (例: Amazon OpenSearch Service) へ移し、式インデックスはロードの後に作り直し (`CREATE INDEX ASYNC`)、セカンダリインデックスはテーブルあたり 23 個までにしてください。 |
 

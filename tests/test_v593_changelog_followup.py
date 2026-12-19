@@ -13,10 +13,17 @@ follow-up).
 * Known issues now lists a PostgreSQL view whose definition holds ``FOR SHARE`` or
   ``FOR NO KEY UPDATE``: it is still converted as written and graded Automatic, and every
   ``SELECT`` from it fails on Aurora DSQL.
-* The "Run Evaluation and Schema Conversion again" upgrade note names the MySQL views an
-  earlier version applied that need re-applying with Replace existing objects: one with
-  ``LOCK IN SHARE MODE`` (applied with ``FOR SHARE``, so every ``SELECT`` from it fails) and
-  one with ``SQL SECURITY INVOKER`` (it reads with its owner's privileges).
+* The "Run Evaluation and Schema Conversion again" upgrade note names the MySQL view an
+  earlier version applied that needs re-applying with Replace existing objects: one with
+  ``SQL SECURITY INVOKER`` (it reads with its owner's privileges). It no longer names one with
+  ``LOCK IN SHARE MODE``: MySQL drops a view's row lock when it stores the view (live, MySQL
+  8.0.46 and 8.4.13: neither ``information_schema.VIEWS`` nor ``SHOW CREATE VIEW`` holds it), so
+  no earlier version applied a MySQL view with ``FOR SHARE`` -- and the Changed bullet that said
+  a MySQL view's ``LOCK IN SHARE MODE`` is written ``FOR UPDATE`` is gone with it (live
+  probe follow-up).
+* Known issues lists the Query Converter's one verdict the live probe found wrong: an outer
+  join that a ``WHERE`` condition makes inner only through arithmetic (``b.x + 1 = 2``) is
+  noted ``ROW_LOCK_REFUSED``, though Aurora DSQL runs it (live probe follow-up).
 * The domain upgrade note said the finding gives the definition to copy; the finding gives a
   template and says to take the definition from the source (psql's ``\\dD+``).
 * The Korean network-type bullet read "an Apply that chose Drop & reload or Replace existing
@@ -170,17 +177,94 @@ def test_apply_skips_an_existing_object_by_default() -> None:
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_rerun_note_names_the_mysql_views_to_reapply(language: str) -> None:
+def test_the_rerun_note_names_the_mysql_view_to_reapply(language: str) -> None:
     # FAILS WITHOUT THE FIX: the note's examples were a PostgreSQL view and a table only.
     notes = _section(language, _HEADINGS[language][3])
-    bullet = _bullet(notes, "(0A000)")
-    for needle in (
-        "`LOCK IN SHARE MODE`", "`FOR SHARE`", "`SQL SECURITY INVOKER`",
-        "**Replace existing objects**",
-    ):
-        assert needle in bullet, (language, needle)
+    bullet = _bullet(notes, "`SQL SECURITY INVOKER`")
+    assert "**Replace existing objects**" in bullet, language
     # The one bullet is the "run Evaluation and Schema Conversion again" note.
     assert "Evaluation" in bullet and "Schema Conversion" in bullet, language
+    # Live probe follow-up: MySQL stores a view without its row lock, so no earlier version
+    # applied a MySQL view with FOR SHARE, and the note no longer says one did.
+    assert "`LOCK IN SHARE MODE`" not in bullet and "`FOR SHARE`" not in bullet, language
+    assert "(0A000)" not in bullet, language
+
+
+# -- 4b. MySQL stores a view without its row lock (live probe follow-up) -------------------
+
+# The claims a real MySQL source cannot reach: the summary's "in a MySQL view too", the
+# Changed bullet on a MySQL view's LOCK IN SHARE MODE, and the Documentation bullet's
+# section 2.4 row for it.
+_GONE = {
+    "en": ("in a MySQL view too", "A MySQL view's `LOCK IN SHARE MODE` is written `FOR UPDATE`",
+           "a row for a row lock in a MySQL view"),
+    "ko": ("MySQL 뷰 안에서도", "MySQL 뷰의 `LOCK IN SHARE MODE`는 Schema Conversion에서",
+           "MySQL 뷰의 행 잠금("),
+    "ja": ("MySQL のビューの中でも", "MySQL のビューの `LOCK IN SHARE MODE` は Schema Conversion で",
+           "MySQL のビューの行ロック ("),
+}
+# The Documentation bullet's clause on the manual's new sentence.
+_STORED_WITHOUT_LOCK = {
+    "en": "that MySQL stores a view without its row lock, so none reaches Aurora DSQL",
+    "ko": "MySQL은 뷰를 저장할 때 행 잠금을 빼므로 Aurora DSQL에는 행 잠금이 전해지지 않는다는 것",
+    "ja": "MySQL はビューを保存するときに行ロックを外すため、Aurora DSQL には行ロックが届かないこと",
+}
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_entry_no_longer_claims_a_mysql_view_lock_is_rewritten(language: str) -> None:
+    entry = _entry(language)
+    for gone in _GONE[language]:
+        assert gone not in entry, (language, gone)
+    assert _STORED_WITHOUT_LOCK[language] in entry, language
+
+
+_MANUAL_CH2 = "docs/manual/{}/02-evaluation-and-schema-conversion.md"
+_MANUAL_STORED_WITHOUT_LOCK = {
+    "en": "MySQL drops a view's row lock (`FOR UPDATE`, `LOCK IN SHARE MODE`) when it stores the "
+          "view (tested on MySQL 8.0 and 8.4), so a MySQL view reaches Aurora DSQL without one.",
+    "ko": "MySQL은 뷰를 저장할 때 뷰의 행 잠금(`FOR UPDATE`, `LOCK IN SHARE MODE`)을 빼므로(MySQL "
+          "8.0과 8.4에서 확인), MySQL 뷰는 행 잠금 없이 Aurora DSQL에 전해집니다.",
+    "ja": "MySQL はビューを保存するときにビューの行ロック (`FOR UPDATE`、`LOCK IN SHARE MODE`) を外すため "
+          "(MySQL 8.0 と 8.4 で確認)、MySQL のビューは行ロックなしで Aurora DSQL に届きます。",
+}
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_manual_says_mysql_stores_a_view_without_its_row_lock(language: str) -> None:
+    text = (_ROOT / _MANUAL_CH2.format(language)).read_text(encoding="utf-8")
+    flat = " ".join(text.split())
+    # The Views bullet's sentence (hard-wrapped in the file).
+    assert " ".join(_MANUAL_STORED_WITHOUT_LOCK[language].split()) in flat, language
+    # Section 2.4 no longer has a row for a row lock in a MySQL view, nor points at one.
+    assert _GONE[language][2] not in text, language
+    for pointer in ("(next row)", "(다음 행)", "(次の行)"):
+        assert pointer not in text, (language, pointer)
+
+
+# -- 4c. Known issues: the arithmetic outer-join false alarm (live probe follow-up) --------
+
+
+def test_an_arithmetic_where_on_the_nullable_side_is_still_noted_refused() -> None:
+    """The fact the known issue is pinned to. When this fails, the tool reads arithmetic as
+    strict: drop the known issue."""
+    from dsql_migrator.core.query_converter import CODE_ROW_LOCK_REFUSED, QueryConverter
+
+    def codes(where: str) -> "list[str]":
+        sql = f"SELECT a.id FROM a LEFT JOIN b ON a.b_id = b.id WHERE {where} FOR UPDATE"
+        return [w.code for w in QueryConverter().convert(sql).warnings]
+
+    assert CODE_ROW_LOCK_REFUSED in codes("b.x + 1 = 2")
+    assert CODE_ROW_LOCK_REFUSED not in codes("b.x = 1")  # inner: not refused (live: it ran)
+    assert CODE_ROW_LOCK_REFUSED in codes("b.x IS NULL")  # still outer: refused (live: 0A000)
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_known_issues_lists_the_arithmetic_outer_join_false_alarm(language: str) -> None:
+    known = _section(language, _HEADINGS[language][2])
+    bullet = _bullet(known, "`WHERE b.x + 1 = 2`")
+    for needle in ("`ROW_LOCK_REFUSED`", "`WHERE b.x = 1`"):
+        assert needle in bullet, (language, needle)
 
 
 # -- 5. Upgrade notes: where a domain's definition comes from ------------------------------
