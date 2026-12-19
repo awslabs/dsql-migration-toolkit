@@ -1636,6 +1636,44 @@ class PgViewRemodelledColumnRule(Rule):
         return findings
 
 
+class PgViewRowLockRule(Rule):
+    """A PostgreSQL view holding ``FOR SHARE`` or ``FOR NO KEY UPDATE``.
+
+    pg_get_viewdef keeps a view's lock, and Aurora DSQL creates such a view but fails every
+    SELECT from it (0A000). The view was graded AUTO and copied as written; Schema Conversion
+    now writes the lock ``FOR UPDATE`` with a MANUAL note, and this gives one finding per
+    rewritten clause with that note's own text, decided by the same rewrite. Its own id:
+    ``VIEW_UNSUPPORTED_SQL`` is the MySQL linter's (never run on a PostgreSQL source) and is
+    documented as a view that would fail to apply, which this one does not."""
+
+    rule_id = "VIEW_ROW_LOCK_REWRITTEN"
+
+    def evaluate(self, inventory: "SourceInventory") -> "list[Finding]":
+        from dsql_migrator.core.converter import pg_view_lock_note, pg_view_lock_rewrite
+
+        findings: list[Finding] = []
+        for view in inventory.views:
+            if getattr(view, "unsupported_kind", None):
+                continue
+            _, clauses = pg_view_lock_rewrite(view.definition or "")
+            findings.extend(
+                Finding(
+                    object=ObjectKey(KIND_VIEW, view.name),
+                    rule_id=self.rule_id,
+                    classification=Classification.MANUAL,
+                    risk=pg_view_lock_note(clause),
+                    recommendation=(
+                        "The view applies as converted: the conversion already writes FOR "
+                        "UPDATE, which Aurora DSQL runs. Have the application retry the "
+                        "whole transaction on SQLSTATE 40001."
+                    ),
+                    effort=EffortLevel.SIMPLE,
+                )
+                for clause in clauses
+            )
+        return findings
+
+
 class PgCdcUncarryableColumnRule(Rule):
     """Columns whose PostgreSQL type a CDC change event cannot carry to Aurora DSQL.
 
@@ -1777,6 +1815,8 @@ def default_rules() -> "list[Rule]":
         # ... and the tables whose Kafka topic name CDC cannot use (shared with MySQL).
         CdcTopicNameRule(),
         PgViewRemodelledColumnRule(),
+        # ... and a view's FOR SHARE / FOR NO KEY UPDATE, which the conversion rewrites.
+        PgViewRowLockRule(),
         # Conversion warnings Evaluation had no finding for (the parity test's known gaps).
         pg_index_not_preserved_rule(),
         expression_index_rule(),

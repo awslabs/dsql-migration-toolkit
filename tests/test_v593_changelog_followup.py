@@ -126,21 +126,22 @@ def test_the_savepoint_bullet_gives_the_false_mixed_case_name_grade(language: st
 # -- 3. Known issues: a PostgreSQL view with FOR SHARE / FOR NO KEY UPDATE -----------------
 
 
-def test_a_postgresql_view_lock_is_still_emitted_as_written() -> None:
-    """The fact the known issue states, at this release: the PostgreSQL view DDL is not
-    re-written, so the refused lock reaches Aurora DSQL, graded Automatic. A release that
-    rewrites the lock changes this test and says so in its own entry; this entry's known
-    issue stays as it is."""
+def test_a_postgresql_view_lock_is_now_rewritten() -> None:
+    """The fact the known issue stated at this release (the PostgreSQL view DDL kept the
+    refused lock, graded Automatic) no longer holds: v0.1.594 writes it FOR UPDATE with a
+    Review-needed note (VIEW_ROW_LOCK_REWRITTEN; tests/test_v594_views.py) and says so in
+    its own entry. This entry's known issue stays as released (pinned below)."""
     from dsql_migrator.core.converter import SchemaConverter
-    from dsql_migrator.core.models import SourceType, ViewDef
+    from dsql_migrator.core.models import Classification, SourceType, ViewDef
 
     converter = SchemaConverter(source_type=SourceType.POSTGRES)
     for lock in ("FOR SHARE", "FOR NO KEY UPDATE"):
         result = converter.convert_view(
             ViewDef(name="v", definition=f" SELECT t.id FROM public.t t WHERE t.id = 1 {lock}")
         )
-        assert result.target_ddl.endswith(lock), result.target_ddl
-        assert result.auto_converted and not result.warnings
+        assert result.target_ddl.endswith("WHERE t.id = 1 FOR UPDATE"), result.target_ddl
+        (warning,) = result.warnings
+        assert result.auto_converted and warning.classification is Classification.MANUAL
 
 
 _KNOWN_ISSUE = {

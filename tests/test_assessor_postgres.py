@@ -46,6 +46,9 @@ _EXPECTED_PG_RULE_IDS = {
     "PG_COLLATION_DROPPED",
     # PG-specific: a view over columns the conversion re-types.
     "VIEW_REMODELLED_COLUMN",
+    # PG-specific: a view's FOR SHARE / FOR NO KEY UPDATE, which the conversion writes
+    # FOR UPDATE (pg_get_viewdef keeps a view's lock; MySQL drops it).
+    "VIEW_ROW_LOCK_REWRITTEN",
     "FK_PRESERVED",
     "CHECK_CONSTRAINT_DROPPED",
     # PG-specific (G151): EXCLUDE constraints and PostgreSQL 18 WITHOUT OVERLAPS keys,

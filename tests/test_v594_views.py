@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""v0.1.594: MySQL views.
+"""v0.1.594: views.
 
 * A MySQL view is no longer flagged for a row lock it cannot have. MySQL drops a view's
   locking clause when it stores the view (live, MySQL 5.7.44, 8.0.46 and 8.4.13: at the top
@@ -17,6 +17,12 @@
   select list's aliases (``id``, ``x``), graded Automatic, and a query or a view reading it
   by the declared names failed (42703). It is now written as declared, before the view
   options, each name quoted as spelled.
+* A PostgreSQL view's ``FOR SHARE`` or ``FOR NO KEY UPDATE`` is written ``FOR UPDATE`` and
+  graded Review needed (``VIEW_ROW_LOCK_REWRITTEN``), at Evaluation and in Schema
+  Conversion, with one note per lock. pg_get_viewdef keeps a view's lock, and Aurora DSQL
+  creates such a view but fails every SELECT from it (0A000, live); it was copied as
+  written and graded Automatic (v0.1.593's known issue). The rest of the text is still kept
+  byte for byte.
 """
 
 import pytest
@@ -492,3 +498,281 @@ def test_long_listed_names_that_differ_within_63_bytes_are_not_flagged(
         ),
     )
     assert ddl.startswith(f'CREATE VIEW "d"."v" (\n  "{first}",\n  "{second}"\n) AS'), ddl
+
+
+# --- step 9: a PostgreSQL view's FOR SHARE / FOR NO KEY UPDATE ---------------------------
+#
+# The shapes are pg_get_viewdef's own (live, PostgreSQL 16 and 17, identical): each lock
+# upper case and contiguous, "OF <rel>" always written, one clause per line when there are
+# several, NOWAIT / SKIP LOCKED after the OF list, a lock inside a subquery too.
+
+_PG_VIEW = (
+    " SELECT id,\n    x\n   FROM app.a\n  WHERE (id > 0)\n FOR SHARE OF a;"
+)
+
+
+def _pg_view(definition: str, **kwargs) -> ViewDef:
+    return ViewDef(name="app.v", definition=definition, **kwargs)
+
+
+def _pg_convert(view: ViewDef, tables=()):
+    from dsql_migrator.core.converter import SchemaConverter
+
+    return SchemaConverter(source_type=SourceType.POSTGRES).convert_view(view, tables=tables)
+
+
+def _pg_item(view: ViewDef, tables=()):
+    report = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(
+        SourceInventory(tables=list(tables), views=[view])
+    )
+    (item,) = [item for item in report.items if item.object_name == view.name]
+    return item
+
+
+def test_a_pg_view_for_share_is_written_for_update() -> None:
+    """FAILS WITHOUT THE FIX: the view was copied with its FOR SHARE, graded Automatic with
+    no note, and every SELECT from it failed on Aurora DSQL (0A000)."""
+    from dsql_migrator.core.converter import pg_view_ddl
+    from dsql_migrator.core.models import ConversionNoteKind
+
+    conversion = _pg_convert(_pg_view(_PG_VIEW))
+    assert conversion.target_ddl == pg_view_ddl(
+        "app.v", _PG_VIEW.replace("FOR SHARE", "FOR UPDATE")
+    )
+    assert conversion.target_ddl == (
+        'CREATE VIEW "app"."v" AS\nSELECT id,\n    x\n   FROM app.a\n  WHERE (id > 0)\n'
+        " FOR UPDATE OF a"
+    )
+    assert conversion.auto_converted
+    (warning,) = conversion.warnings
+    assert (warning.classification, warning.kind) == (
+        Classification.MANUAL,
+        ConversionNoteKind.LOSS,
+    )
+    assert "FOR KEY SHARE in the view's target DDL instead" in warning.message
+    assert "40001" in warning.message and "(0A000)" in warning.message
+
+
+@pytest.mark.parametrize(
+    ("wait", "sentence"),
+    [("NOWAIT", "_ROW_LOCK_NOWAIT"), ("SKIP LOCKED", "_ROW_LOCK_SKIP_LOCKED")],
+)
+def test_for_no_key_update_keeps_nowait_and_gives_no_key_share_advice(
+    wait: str, sentence: str
+) -> None:
+    """FAILS WITHOUT THE FIX (no rewrite, no note). The wait policy after the OF list is
+    kept, and the note adds the Query Converter's own sentence on it; a FOR NO KEY UPDATE
+    note gives no FOR KEY SHARE advice (that would weaken the protection of a row the
+    transaction means to update)."""
+    from dsql_migrator.core import query_converter
+
+    definition = f" SELECT t.id\n   FROM app.t\n FOR NO KEY UPDATE OF t {wait};"
+    conversion = _pg_convert(_pg_view(definition))
+    assert conversion.target_ddl.endswith(f"\n FOR UPDATE OF t {wait}"), conversion.target_ddl
+    (warning,) = conversion.warnings
+    assert warning.message.startswith("Aurora DSQL does not support FOR NO KEY UPDATE")
+    assert "FOR KEY SHARE in the view's target DDL instead" not in warning.message
+    assert warning.message.endswith(" " + getattr(query_converter, sentence))
+
+
+def test_a_for_share_nowait_gets_the_nowait_sentence() -> None:
+    from dsql_migrator.core.converter import pg_view_lock_rewrite
+    from dsql_migrator.core.query_converter import _ROW_LOCK_NOWAIT
+
+    definition = " SELECT t.id\n   FROM t\n FOR SHARE OF t NOWAIT;"
+    assert pg_view_lock_rewrite(definition) == (
+        definition.replace("FOR SHARE", "FOR UPDATE"),
+        ("FOR SHARE NOWAIT",),
+    )
+    (warning,) = _pg_convert(_pg_view(definition)).warnings
+    assert "FOR KEY SHARE in the view's target DDL instead" in warning.message
+    assert warning.message.endswith(" " + _ROW_LOCK_NOWAIT)
+
+
+def test_two_clauses_and_a_subquery_lock_are_each_rewritten() -> None:
+    """FAILS WITHOUT THE FIX. Each lock is rewritten in place and gets its note, in order;
+    the wait policy belongs to its own clause; two locks of one kind give one note."""
+    from dsql_migrator.core.converter import pg_view_lock_note, pg_view_lock_rewrite
+
+    two = " SELECT a.id\n   FROM app.a,\n    app.b\n FOR SHARE OF a\n FOR NO KEY UPDATE OF b NOWAIT;"
+    conversion = _pg_convert(_pg_view(two))
+    assert conversion.target_ddl.endswith("\n FOR UPDATE OF a\n FOR UPDATE OF b NOWAIT")
+    assert [w.message for w in conversion.warnings] == [
+        pg_view_lock_note("FOR SHARE"),
+        pg_view_lock_note("FOR NO KEY UPDATE NOWAIT"),
+    ]
+    # A derived table's lock, and one inside an IN-subquery.
+    derived = " SELECT s.id\n   FROM ( SELECT a.id\n           FROM app.a a\n         FOR SHARE OF a) s;"
+    nested = (
+        " SELECT t.id\n   FROM t\n  WHERE (t.id IN ( SELECT u.id\n           FROM u\n"
+        "         FOR SHARE OF u));"
+    )
+    for definition in (derived, nested):
+        assert pg_view_lock_rewrite(definition) == (
+            definition.replace("FOR SHARE", "FOR UPDATE"),
+            ("FOR SHARE",),
+        )
+    # FOR SHARE beside a FOR UPDATE: only the FOR SHARE is rewritten, and the FOR UPDATE's
+    # NOWAIT is not the FOR SHARE's.
+    mixed = " SELECT t.id\n   FROM t,\n    u\n FOR SHARE OF t\n FOR UPDATE OF u NOWAIT;"
+    assert pg_view_lock_rewrite(mixed) == (
+        mixed.replace("FOR SHARE", "FOR UPDATE"),
+        ("FOR SHARE",),
+    )
+    # pg_get_viewdef writes FOR SHARE over two tables as one clause per table: one note.
+    both = " SELECT t.id\n   FROM t,\n    u\n FOR SHARE OF t\n FOR SHARE OF u;"
+    assert pg_view_lock_rewrite(both) == (
+        both.replace("FOR SHARE", "FOR UPDATE"),
+        ("FOR SHARE",),
+    )
+    # A quoted relation name in the OF list does not hide the wait policy.
+    quoted = ' SELECT "T".id\n   FROM "T"\n FOR SHARE OF "T" SKIP LOCKED;'
+    assert pg_view_lock_rewrite(quoted) == (
+        quoted.replace("FOR SHARE", "FOR UPDATE"),
+        ("FOR SHARE SKIP LOCKED",),
+    )
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        " SELECT 'FOR SHARE'::text AS s\n   FROM t;",
+        " SELECT E'FOR NO KEY UPDATE'::text AS s\n   FROM t;",
+        ' SELECT t."FOR SHARE"\n   FROM t;',
+        # pg_get_viewdef writes a column named share lower case.
+        ' SELECT SUBSTRING(t.s FROM 1 FOR t.share) AS "substring"\n   FROM t;',
+        ' SELECT SUBSTRING(s FROM 1 FOR share) AS "substring"\n   FROM t;',
+        " SELECT t.id\n   FROM t -- FOR SHARE\n;",
+        " SELECT t.id\n   FROM t /* FOR NO KEY UPDATE */;",
+        # Aurora DSQL runs these two.
+        " SELECT t.id\n   FROM t\n FOR KEY SHARE OF t;",
+        " SELECT t.id\n   FROM t\n FOR UPDATE OF a;",
+    ],
+)
+def test_lock_like_text_is_left_verbatim(definition: str) -> None:
+    from dsql_migrator.core.assessor_postgres import PgViewRowLockRule
+    from dsql_migrator.core.converter import pg_view_ddl, pg_view_lock_rewrite
+
+    assert pg_view_lock_rewrite(definition) == (definition, ())
+    conversion = _pg_convert(_pg_view(definition))
+    assert conversion.target_ddl == pg_view_ddl("app.v", definition)
+    assert conversion.warnings == [] and conversion.auto_converted
+    view = _pg_view(definition)
+    assert PgViewRowLockRule().evaluate(SourceInventory(views=[view])) == []
+    assert _pg_item(view).classification is Classification.AUTO
+
+
+def test_lock_rewrite_composes_with_options_and_enum_cast() -> None:
+    """The enum-cast rewrite, the view's options and the lock rewrite each do their part,
+    and the view gets both notes."""
+    from dsql_migrator.core.converter import pg_view_lock_note
+
+    orders = TableDef(
+        name="app.orders",
+        columns=[
+            ColumnDef(name="id", mysql_type="bigint", nullable=False),
+            ColumnDef(name="status", mysql_type="app.order_status", type_kind="enum",
+                      enum_labels=["new", "paid"]),
+        ],
+        primary_key=["id"],
+    )
+    view = ViewDef(
+        name="app.v_paid",
+        definition=" SELECT o.id\n   FROM app.orders o\n  WHERE (o.status = 'paid'::app.order_status)\n"
+        " FOR SHARE OF o;",
+        options=("security_barrier=true",),
+    )
+    conversion = _pg_convert(view, tables=[orders])
+    assert conversion.target_ddl == (
+        'CREATE VIEW "app"."v_paid" WITH (security_barrier=true) AS\nSELECT o.id\n'
+        "   FROM app.orders o\n  WHERE (o.status = 'paid'::text)\n FOR UPDATE OF o"
+    )
+    remodelled, lock = conversion.warnings
+    assert "app.orders.status (app.order_status -> text)" in remodelled.message
+    assert lock.message == pg_view_lock_note("FOR SHARE")
+    item = _pg_item(view, tables=[orders])
+    assert item.classification is Classification.MANUAL
+    assert [c.rule_id for c in item.concerns] == [
+        "VIEW_REMODELLED_COLUMN",
+        "VIEW_ROW_LOCK_REWRITTEN",
+    ]
+
+
+def test_evaluation_grades_the_view_review_needed_with_the_same_note() -> None:
+    """FAILS WITHOUT THE FIX: Evaluation graded the view Automatic. One finding per
+    rewritten clause, in order, each with the conversion note's own text."""
+    from dsql_migrator.core.models import EffortLevel
+
+    two = " SELECT a.id\n   FROM app.a,\n    app.b\n FOR SHARE OF a\n FOR NO KEY UPDATE OF b NOWAIT;"
+    for definition in (_PG_VIEW, two):
+        view = _pg_view(definition)
+        conversion = _pg_convert(view)
+        item = _pg_item(view)
+        assert item.classification is Classification.MANUAL
+        assert item.rule_id == "VIEW_ROW_LOCK_REWRITTEN"
+        assert item.effort is EffortLevel.SIMPLE
+        assert [(c.rule_id, c.risk) for c in item.concerns] == [
+            ("VIEW_ROW_LOCK_REWRITTEN", w.message) for w in conversion.warnings
+        ]
+        assert all(
+            "the conversion already writes FOR UPDATE" in c.recommendation for c in item.concerns
+        )
+    (concern,) = _pg_item(_pg_view(_PG_VIEW)).concerns
+    assert concern.risk == _pg_convert(_pg_view(_PG_VIEW)).warnings[0].message
+
+
+def test_a_materialized_view_gets_no_row_lock_finding() -> None:
+    """A materialized view is not converted at all (PG_UNSUPPORTED_RELATION): its lock
+    has nothing to be rewritten in."""
+    from dsql_migrator.core.assessor_postgres import PgViewRowLockRule
+
+    view = _pg_view(_PG_VIEW, unsupported_kind="materialized view")
+    assert PgViewRowLockRule().evaluate(SourceInventory(views=[view])) == []
+
+
+@pytest.mark.parametrize(
+    ("language", "bullet", "row"),
+    [
+        (
+            "en",
+            "a PostgreSQL view is copied as PostgreSQL stores it, except that a `FOR SHARE` or "
+            "`FOR NO KEY UPDATE` in it, which Aurora DSQL does not run, is written `FOR UPDATE` "
+            "(`VIEW_ROW_LOCK_REWRITTEN`).",
+            "| A view holding `FOR SHARE` or `FOR NO KEY UPDATE` (`VIEW_ROW_LOCK_REWRITTEN`) |",
+        ),
+        (
+            "ko",
+            "단, 뷰 안의 `FOR SHARE`나 `FOR NO KEY UPDATE`는 Aurora DSQL이 실행하지 않으므로 "
+            "`FOR UPDATE`로 바뀝니다(`VIEW_ROW_LOCK_REWRITTEN`).",
+            "| `FOR SHARE`나 `FOR NO KEY UPDATE`가 있는 뷰(`VIEW_ROW_LOCK_REWRITTEN`) |",
+        ),
+        (
+            "ja",
+            "ただし、ビューの中の `FOR SHARE` や `FOR NO KEY UPDATE` は Aurora DSQL が実行しないため、"
+            "`FOR UPDATE` になります (`VIEW_ROW_LOCK_REWRITTEN`)。",
+            "| `FOR SHARE` や `FOR NO KEY UPDATE` があるビュー (`VIEW_ROW_LOCK_REWRITTEN`) |",
+        ),
+    ],
+)
+def test_the_manual_says_a_pg_view_lock_is_written_for_update(
+    language: str, bullet: str, row: str
+) -> None:
+    """The Views bullet says it, and the findings reference lists the finding under
+    PostgreSQL only, Review needed (Needs an application change before cut over), with
+    the FOR KEY SHARE advice."""
+    from pathlib import Path
+
+    text = (
+        Path(__file__).resolve().parents[1]
+        / f"docs/manual/{language}/02-evaluation-and-schema-conversion.md"
+    ).read_text(encoding="utf-8")
+    assert bullet in " ".join(text.split()), language
+    postgres_only = text.split(
+        {"en": "#### PostgreSQL only", "ko": "#### PostgreSQL 전용", "ja": "#### PostgreSQL のみ"}[
+            language
+        ],
+        1,
+    )[1].split("\n#### ", 1)[0]
+    review = postgres_only.split("(Review needed)")[-1]
+    (line,) = [line for line in review.splitlines() if line.startswith(row)]
+    assert "`FOR KEY SHARE`" in line and "`40001`" in line, language

@@ -702,6 +702,9 @@ def test_default_rules_source_type_seam() -> None:
         "PG_UNINDEXABLE_COLUMN",
         # A PostgreSQL view over enum / array / range columns the conversion re-types.
         "VIEW_REMODELLED_COLUMN",
+        # A PostgreSQL view's FOR SHARE / FOR NO KEY UPDATE: MySQL stores a view without
+        # its row lock.
+        "VIEW_ROW_LOCK_REWRITTEN",
         # EXCLUDE constraints and PostgreSQL 18 WITHOUT OVERLAPS keys (G151): MySQL has
         # neither.
         "PG_EXCLUSION_CONSTRAINT",

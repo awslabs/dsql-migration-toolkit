@@ -1017,8 +1017,10 @@ def render_source_view_ddl(
     whole jsonb ``->``, ``POSITION`` arguments swapped), and since the target used to be
     the same round trip, the diff showed identical mangled SQL on both sides. It is the
     converter's own verbatim ``CREATE VIEW`` (:func:`pg_view_ddl`), so the two panes
-    agree: nothing is translated for a PostgreSQL view. A definition that already
-    carries a ``CREATE`` header is shown exactly as captured.
+    differ only where the conversion rewrites the view (a cast to an enum it turns into
+    text, a ``FOR SHARE`` or ``FOR NO KEY UPDATE`` it writes ``FOR UPDATE``): nothing is
+    translated for a PostgreSQL view. A definition that already carries a ``CREATE``
+    header is shown exactly as captured.
 
     MySQL's ``SHOW CREATE VIEW`` returns the whole definition on ONE line, prefixed
     with server metadata (``ALGORITHM=``, ``DEFINER=``, ``SQL SECURITY``). Shown raw it

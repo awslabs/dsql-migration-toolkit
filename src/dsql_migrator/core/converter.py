@@ -97,6 +97,9 @@ from dsql_migrator.core.models import (
     ViewDef,
 )
 from dsql_migrator.core.pg_names import _PG_NAME_MAX_BYTES, pg_fold_unquoted
+# A PostgreSQL view's SKIP LOCKED / NOWAIT gets the Query Converter's own sentence
+# (pg_view_lock_note); query_converter does not import this module.
+from dsql_migrator.core.query_converter import _ROW_LOCK_NOWAIT, _ROW_LOCK_SKIP_LOCKED
 from dsql_migrator.core.source_time_zone import SourceZone, resolve_source_zone
 
 # The MySQL view / query expression rewriter (the sqlglot dialect Schema Conversion and
@@ -3665,6 +3668,99 @@ def pg_view_ddl(
         return None
     recursive = "RECURSIVE " if header.group("recursive") else ""
     return f"CREATE {recursive}VIEW {quoted}{text[header.end():]}"
+
+
+# A PostgreSQL view's row lock that Aurora DSQL does not run: it creates the view, and every
+# SELECT from it fails (0A000, live). pg_get_viewdef writes each lock upper case with single
+# spaces, one clause per locked relation (" FOR SHARE OF t", then " NOWAIT" or
+# " SKIP LOCKED"; live, PostgreSQL 16 and 17), and a name that needs no quotes lower case,
+# so the match is case-sensitive: SUBSTRING(s FROM 1 FOR share) reads a column. FOR KEY
+# SHARE and FOR UPDATE run on Aurora DSQL and are not matched.
+_PG_VIEW_LOCK_RE = re.compile(r"(?<![\w$])FOR (SHARE|NO KEY UPDATE)(?![\w$])")
+_PG_LOCK_REL = r'(?:"(?:[^"]|"")*"|[\w$]+)'
+# What follows a lock's strength: its OF list, then its wait policy.
+_PG_VIEW_LOCK_WAIT_RE = re.compile(
+    rf"(?:\s+OF\s+{_PG_LOCK_REL}(?:\s*,\s*{_PG_LOCK_REL})*)?\s+(NOWAIT|SKIP\s+LOCKED)(?![\w$])"
+)
+_PG_QUOTED_NAME_RE = re.compile(r'"(?:[^"]|"")*"')
+
+
+def pg_view_lock_rewrite(definition: str) -> "tuple[str, tuple[str, ...]]":
+    """``definition`` (``pg_get_viewdef`` text) with each ``FOR SHARE`` and ``FOR NO KEY
+    UPDATE`` written ``FOR UPDATE``, and the distinct clauses it rewrote, in order. Pure.
+
+    Aurora DSQL creates a view holding either lock, but every SELECT from the view fails
+    (0A000); it runs ``FOR UPDATE`` (and ``FOR KEY SHARE``, left as written). The rest of the
+    text is kept byte for byte, its ``OF`` list and wait policy included, so this is a text
+    rewrite: :func:`pg_view_ddl` never re-renders a PostgreSQL view through sqlglot. A string
+    literal, a dollar-quoted body, a comment and a quoted name are not read, and the match
+    is case-sensitive (pg_get_viewdef writes the lock upper case and an unquoted name lower
+    case), so a lower-case ``for share`` in a hand-built inventory is not rewritten.
+
+    A clause is its strength and its wait policy (``"FOR SHARE"``, ``"FOR NO KEY UPDATE
+    NOWAIT"``, ``"FOR SHARE SKIP LOCKED"``): what :func:`pg_view_lock_note` explains. ``()``,
+    and ``definition`` unchanged, when the view holds neither lock.
+    """
+    text = definition or ""
+    masked = _mask_sql_literals(text)
+    unnamed = _PG_QUOTED_NAME_RE.sub(lambda match: " " * len(match.group(0)), masked)
+    pieces: list[str] = []
+    clauses: list[str] = []
+    pos = 0
+    for match in _PG_VIEW_LOCK_RE.finditer(unnamed):
+        wait = _PG_VIEW_LOCK_WAIT_RE.match(masked, match.end())
+        clause = f"FOR {match.group(1)}" + (f" {' '.join(wait.group(1).split())}" if wait else "")
+        if clause not in clauses:
+            clauses.append(clause)
+        pieces += [text[pos : match.start()], "FOR UPDATE"]
+        pos = match.end()
+    if not clauses:
+        return text, ()
+    pieces.append(text[pos:])
+    return "".join(pieces), tuple(clauses)
+
+
+_PG_VIEW_LOCK_OCC_TAIL = (
+    "Aurora DSQL takes no locks: the transaction that commits second fails with SQLSTATE "
+    "40001, so have the application retry the whole transaction."
+)
+_PG_VIEW_FOR_SHARE_NOTE = (
+    "Aurora DSQL does not support FOR SHARE in this view: a SELECT from the view fails with "
+    "it (0A000). So the conversion writes FOR UPDATE: a transaction that reads the view still "
+    "commits only if none of the rows it read changed before its COMMIT. Unlike FOR SHARE, "
+    "two transactions that read the same row through the view now conflict, and so does a "
+    "concurrent insert or update of a row whose foreign key references it. Where only the "
+    "row's existence with the same key matters, write FOR KEY SHARE in the view's target DDL "
+    "instead. " + _PG_VIEW_LOCK_OCC_TAIL
+)
+_PG_VIEW_NO_KEY_UPDATE_NOTE = (
+    "Aurora DSQL does not support FOR NO KEY UPDATE in this view: a SELECT from the view "
+    "fails with it (0A000). So the conversion writes FOR UPDATE, which checks the same rows "
+    "and also conflicts with another transaction's FOR KEY SHARE of them, including the check "
+    "Aurora DSQL makes at COMMIT for a foreign key that references the row. "
+    + _PG_VIEW_LOCK_OCC_TAIL
+)
+
+
+def pg_view_lock_note(clause: str) -> str:
+    """The MANUAL note on a PostgreSQL view's lock that :func:`pg_view_lock_rewrite` wrote
+    ``FOR UPDATE`` (``clause`` is one it returned). Pure.
+
+    It says what ``FOR UPDATE`` changes, as the Query Converter's note on the same lock does:
+    a ``FOR SHARE`` note says where ``FOR KEY SHARE`` is enough, a ``FOR NO KEY UPDATE`` one
+    does not (that would weaken the protection of a row the transaction means to update).
+    A ``SKIP LOCKED`` or ``NOWAIT`` adds the Query Converter's sentence on it: Aurora DSQL
+    accepts both, and neither does anything there."""
+    note = (
+        _PG_VIEW_NO_KEY_UPDATE_NOTE
+        if clause.startswith("FOR NO KEY UPDATE")
+        else _PG_VIEW_FOR_SHARE_NOTE
+    )
+    if clause.endswith("SKIP LOCKED"):
+        note += " " + _ROW_LOCK_SKIP_LOCKED
+    elif clause.endswith("NOWAIT"):
+        note += " " + _ROW_LOCK_NOWAIT
+    return note
 
 
 def _wide_indexes(table: TableDef) -> list[tuple[str, int]]:
@@ -8439,7 +8535,10 @@ class SchemaConverter:
         captured definition is transpiled to PostgreSQL via sqlglot; a PostgreSQL
         view's definition (``pg_get_viewdef``) is emitted VERBATIM -- it is PostgreSQL
         already, and re-rendering it changed what views return (see
-        :func:`pg_view_ddl`). Either way it is re-targeted to the view's (possibly
+        :func:`pg_view_ddl`) -- but for a cast to an enum the conversion turns into text
+        and a ``FOR SHARE`` / ``FOR NO KEY UPDATE`` written ``FOR UPDATE``
+        (:func:`pg_view_lock_rewrite`, MANUAL, with :func:`pg_view_lock_note`). Either
+        way it is re-targeted to the view's (possibly
         schema-qualified, always quoted) name, with a ``CREATE SCHEMA IF NOT EXISTS``
         for its schema. If the definition is missing or cannot be
         parsed/transpiled, the view is surfaced for manual reimplementation
@@ -8504,13 +8603,15 @@ class SchemaConverter:
         if self._source_type is SourceType.POSTGRES:
             # Verbatim, and sqlglot is no gate either: a body it cannot parse (it raises on
             # the jsonb `@?` operator, for one) is still the text PostgreSQL deparsed
-            # itself, and Evaluation grades the view AUTO. The one rewrite is a cast to an
-            # enum the conversion turns into text (that type does not exist on DSQL).
+            # itself, and Evaluation grades the view AUTO. The two rewrites: a cast to an
+            # enum the conversion turns into text (that type does not exist on DSQL), and a
+            # FOR SHARE / FOR NO KEY UPDATE written FOR UPDATE (a SELECT from the view
+            # fails with either), each lock with its note (Evaluation's
+            # VIEW_ROW_LOCK_REWRITTEN finding gives the same one).
             if remodelling is None:  # a lone view: only what it reads directly
                 remodelling = pg_views_remodelling([view], tables)[view.name]
-            verbatim = pg_view_ddl(
-                view.name, remodelling.definition, options=getattr(view, "options", ())
-            )
+            body, clauses = pg_view_lock_rewrite(remodelling.definition)
+            verbatim = pg_view_ddl(view.name, body, options=getattr(view, "options", ()))
             if verbatim is None:
                 return _manual_view_conversion(view.name, schema_ddls)
             return ViewConversion(
@@ -8518,7 +8619,18 @@ class SchemaConverter:
                 target_ddl=verbatim,
                 schema_ddls=schema_ddls,
                 auto_converted=True,
-                warnings=_remodelled_reference_warnings(view, remodelling),
+                warnings=[
+                    *_remodelled_reference_warnings(view, remodelling),
+                    *(
+                        ConversionWarning(
+                            object_name=view.name,
+                            classification=Classification.MANUAL,
+                            kind=ConversionNoteKind.LOSS,
+                            message=pg_view_lock_note(clause),
+                        )
+                        for clause in clauses
+                    ),
+                ],
             )
         if table_index is None:
             table_index = table_type_index(tables)
@@ -8956,6 +9068,8 @@ __all__ = [
     "views_in_dependency_order",
     "pg_views_remodelling",
     "PgViewRemodelling",
+    "pg_view_lock_rewrite",
+    "pg_view_lock_note",
     "dropped_default_notes",
     "zoned_default_columns",
     "collation_changes_behaviour",
