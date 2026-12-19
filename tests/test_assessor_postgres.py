@@ -282,7 +282,10 @@ def test_pg_evaluation_flags_collected_triggers_and_routines() -> None:
     assert "INSTEAD OF" in trigger.risk and "transition tables" in trigger.risk
     assert "pg_get_triggerdef()" in trigger.recommendation
     assert TRIGGER_TIMING in trigger.recommendation
-    assert "A TRUNCATE trigger" in trigger.recommendation
+    # A TRUNCATE trigger is marked by the collector and worded on its own, so a plain
+    # trigger's advice no longer mentions one; it says to rewrite an Unsupported function.
+    assert "A TRUNCATE trigger" not in trigger.recommendation
+    assert "rewrite that function in PL/pgSQL first" in trigger.recommendation
     assert "MySQL" not in trigger.risk + trigger.recommendation
     assert "SIGNAL" not in trigger.recommendation
     function = by_name["shop.calc_total"]
@@ -293,7 +296,9 @@ def test_pg_evaluation_flags_collected_triggers_and_routines() -> None:
     assert "a function written in either can usually be re-created" in function.risk
     assert "pg_get_functiondef()" in function.recommendation
     assert "(a FOR ... IN query loop works)" in function.recommendation
-    assert "another language" in function.recommendation
+    # The collector reads the language, so a routine in another language is graded on its
+    # own (Unsupported), and a re-creatable one is no longer told about them.
+    assert "another language" not in function.recommendation
     assert "MySQL" not in function.risk + function.recommendation
     procedure = by_name["shop.do_thing"]
     assert procedure.classification is Classification.MANUAL

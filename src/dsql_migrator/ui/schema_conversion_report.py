@@ -207,13 +207,14 @@ def _not_migrated(
 
     Triggers, routines and events are the conversion's own list (the one ``convert()``
     reports), each with its grade, its why and its what to do in the engine's wording (a
-    trigger or routine is MANUAL, re-created by hand on Aurora DSQL; an event, or a
-    PostgreSQL aggregate or window function, UNSUPPORTED). For PostgreSQL, Evaluation's
-    items for each extension, standalone sequence and the database collation, and each
-    row-level-security concern on a table, are read from the assessment with their own
-    grades -- never ``inventory.extensions``, which the extension item already stands
-    for. The grade decides whether the report's Needs attention list counts the objects
-    not migrated as blocking (an UNSUPPORTED one) or to review (all MANUAL)."""
+    trigger or routine is MANUAL, re-created by hand on Aurora DSQL, a PostgreSQL trigger
+    that fires on TRUNCATE as a DELETE trigger; an event, or a PostgreSQL aggregate, window
+    function, or routine in a language other than SQL or PL/pgSQL, UNSUPPORTED). For
+    PostgreSQL, Evaluation's items for each extension, standalone sequence and the database
+    collation, and each row-level-security concern on a table, are read from the assessment
+    with their own grades -- never ``inventory.extensions``, which the extension item
+    already stands for. The grade decides whether the report's Needs attention list counts
+    the objects not migrated as blocking (an UNSUPPORTED one) or to review (all MANUAL)."""
     kinds = (
         [cr.NotMigratedKind.TRIGGER] * len(inventory.triggers)
         + [cr.NotMigratedKind.ROUTINE] * len(inventory.routines)

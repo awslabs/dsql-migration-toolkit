@@ -1083,6 +1083,12 @@ def _pg_collect_triggers(connection: object, nsp: str) -> list:
     returns bare ``ObjectRef``s of type TRIGGER; the caller qualifies the names. The tool
     does not migrate triggers, so TriggerRule flags each MANUAL, to re-create by hand.
 
+    A trigger that fires on TRUNCATE -- the TRIGGER_TYPE_TRUNCATE bit (32) of ``tgtype``,
+    alone or with other events -- is marked ``unsupported_kind="TRUNCATE trigger"``:
+    Aurora DSQL has no TRUNCATE and refuses such a trigger, so TriggerRule tells the
+    operator to put its logic in a statement-level DELETE trigger instead of re-creating it
+    as it is. Read in the same query, from the same row.
+
     ``tgisinternal`` alone is NOT enough: it marks only SYSTEM-generated constraint
     triggers, so a trigger an extension creates in its install script has
     ``tgisinternal = false`` and was reported as the user's. Filtered via its TABLE, since
@@ -1100,7 +1106,8 @@ def _pg_collect_triggers(connection: object, nsp: str) -> list:
     """
     rows = connection.execute(  # type: ignore[attr-defined]
         text(
-            "SELECT c.relname || '.' || t.tgname AS name FROM pg_trigger t "
+            "SELECT c.relname || '.' || t.tgname AS name, "
+            "(t.tgtype::int & 32) <> 0 AS on_truncate FROM pg_trigger t "
             "JOIN pg_class c ON c.oid = t.tgrelid "
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
             "WHERE NOT t.tgisinternal AND n.nspname = :nsp "
@@ -1109,11 +1116,42 @@ def _pg_collect_triggers(connection: object, nsp: str) -> list:
         ),
         {"nsp": nsp},
     ).mappings()
-    return [ObjectRef(name=row["name"], object_type=ObjectType.TRIGGER) for row in rows]
+    return [
+        ObjectRef(
+            name=row["name"],
+            object_type=ObjectType.TRIGGER,
+            unsupported_kind=_PG_TRUNCATE_TRIGGER if row.get("on_truncate") else None,
+        )
+        for row in rows
+    ]
 
+
+# The label a trigger that fires on TRUNCATE carries (see _pg_collect_triggers).
+_PG_TRUNCATE_TRIGGER = "TRUNCATE trigger"
 
 # The pg_proc.prokind values with no Aurora DSQL form, by the label the findings use.
 _PG_UNSUPPORTED_PROKINDS = {"a": "aggregate", "w": "window function"}
+
+# The languages Aurora DSQL creates a function or procedure in (its pg_language also lists
+# c and internal, but CREATE FUNCTION in either is refused, as in any other language).
+_DSQL_ROUTINE_LANGUAGES = frozenset({"sql", "plpgsql"})
+
+
+def _pg_routine_unsupported_kind(kind: str, language: Optional[str]) -> Optional[str]:
+    """The ``unsupported_kind`` of a routine with ``prokind`` ``kind`` written in
+    ``language`` (``pg_language.lanname``), or ``None`` when Aurora DSQL can host it.
+
+    The prokind decides first: an aggregate's ``prolang`` is ``internal`` and a window
+    function's is usually ``c``, and neither has an Aurora DSQL form whatever the language.
+    A function or procedure in any language but SQL or PL/pgSQL is ``LANGUAGE <lanname>
+    function`` / ``procedure``. An unknown language (``None``) is never graded as one: it
+    keeps the re-create-by-hand advice."""
+    label = _PG_UNSUPPORTED_PROKINDS.get(kind)
+    if label is not None:
+        return label
+    if not language or language in _DSQL_ROUTINE_LANGUAGES:
+        return None
+    return f"LANGUAGE {language} {'procedure' if kind == 'p' else 'function'}"
 
 
 def _pg_collect_routines(connection: object, nsp: str) -> list:
@@ -1126,6 +1164,13 @@ def _pg_collect_routines(connection: object, nsp: str) -> list:
     ones), and an aggregate or window function UNSUPPORTED: Aurora DSQL has no
     CREATE AGGREGATE, a window function can only be written in C, and
     pg_get_functiondef() refuses an aggregate, so neither can be re-created.
+
+    The routine's LANGUAGE (``pg_language.lanname``, through ``prolang``) is read too:
+    Aurora DSQL creates functions and procedures only in SQL and PL/pgSQL and refuses any
+    other language (C, internal, PL/Perl, PL/Python, PL/v8...), so such a routine is marked
+    ``LANGUAGE <lanname> function`` / ``procedure`` and graded UNSUPPORTED as well (see
+    :func:`_pg_routine_unsupported_kind`). A LEFT JOIN, so a routine whose language row
+    cannot be read is still listed, with no language and the re-create-by-hand advice.
 
     EXTENSION-owned routines are excluded (see :func:`_not_extension_owned`). Without that
     filter a single ``CREATE EXTENSION pgcrypto`` -- which defaults to ``public``, a schema
@@ -1146,8 +1191,9 @@ def _pg_collect_routines(connection: object, nsp: str) -> list:
         text(
             "SELECT p.proname || '(' "
             "|| pg_get_function_identity_arguments(p.oid) || ')' AS name, "
-            "p.prokind AS kind FROM pg_proc p "
+            "p.prokind AS kind, l.lanname AS language FROM pg_proc p "
             "JOIN pg_namespace n ON n.oid = p.pronamespace "
+            "LEFT JOIN pg_language l ON l.oid = p.prolang "
             "WHERE n.nspname = :nsp "
             + _not_extension_owned("pg_proc", "p.oid")
             + "ORDER BY p.proname, 1"
@@ -1157,12 +1203,15 @@ def _pg_collect_routines(connection: object, nsp: str) -> list:
     out: list[ObjectRef] = []
     for row in rows:
         kind = str(row.get("kind"))
+        language = row.get("language")
         object_type = ObjectType.PROCEDURE if kind == "p" else ObjectType.FUNCTION
         out.append(
             ObjectRef(
                 name=row["name"],
                 object_type=object_type,
-                unsupported_kind=_PG_UNSUPPORTED_PROKINDS.get(kind),
+                unsupported_kind=_pg_routine_unsupported_kind(
+                    kind, str(language) if language is not None else None
+                ),
             )
         )
     return out

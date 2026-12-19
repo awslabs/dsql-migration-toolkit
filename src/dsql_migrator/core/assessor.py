@@ -880,8 +880,10 @@ def trigger_finding_texts(*, is_postgres: bool) -> tuple[str, str]:
 
     Aurora DSQL supports triggers with a PL/pgSQL trigger function, so the trigger is
     re-created by hand: a MySQL one is rewritten, a PostgreSQL one can usually be re-created
-    from its definition. Shared by Evaluation's ``TRIGGER_UNSUPPORTED`` and Schema
-    Conversion's note on the trigger, so the two steps say the same thing."""
+    from its definition. A PostgreSQL trigger that fires on TRUNCATE has texts of its own
+    (:func:`truncate_trigger_finding_texts`; :func:`trigger_finding_parts` picks). Shared by
+    Evaluation's ``TRIGGER_UNSUPPORTED`` and Schema Conversion's note on the trigger, so the
+    two steps say the same thing."""
     if is_postgres:
         return (
             "This tool does not migrate triggers. Aurora DSQL supports them (BEFORE, "
@@ -890,10 +892,10 @@ def trigger_finding_texts(*, is_postgres: bool) -> tuple[str, str]:
             "can usually be re-created as it is. Until it is, nothing on the target does "
             "what it did.",
             "Re-create it from its definition (pg_get_triggerdef()) after its trigger "
-            "function, which is listed with the functions. "
-            + TRIGGER_TIMING
-            + " A TRUNCATE trigger, or one whose function is not PL/pgSQL, has no Aurora "
-            "DSQL form: move that logic to the application.",
+            "function, which is listed with the functions. If its trigger function is "
+            "graded Unsupported for its language, rewrite that function in PL/pgSQL "
+            "first. "
+            + TRIGGER_TIMING,
         )
     return (
         "This tool does not migrate triggers. Aurora DSQL supports them with a PL/pgSQL "
@@ -908,14 +910,52 @@ def trigger_finding_texts(*, is_postgres: bool) -> tuple[str, str]:
     )
 
 
+def truncate_trigger_finding_texts() -> tuple[str, str]:
+    """``(risk, recommendation)`` for a PostgreSQL trigger that fires on TRUNCATE (alone or
+    with other events; the collector marks it ``unsupported_kind="TRUNCATE trigger"``).
+
+    Aurora DSQL has no TRUNCATE and refuses a TRUNCATE trigger (0A000), so the trigger
+    cannot be re-created as it is; its logic moves to a statement-level DELETE trigger,
+    which fires once per DELETE -- and the application deletes in batches of at most 3,000
+    rows -- and a DELETE also fires the table's row-level DELETE triggers. Still Review
+    needed (MANUAL), effort MEDIUM: the logic has an Aurora DSQL form, only the event
+    changes. Shared by Evaluation's ``TRIGGER_UNSUPPORTED`` and Schema Conversion's note on
+    the trigger."""
+    return (
+        "This tool does not migrate triggers, and this one fires on TRUNCATE, which has no "
+        "Aurora DSQL form: Aurora DSQL has no TRUNCATE and refuses a TRUNCATE trigger.",
+        "On Aurora DSQL the application removes rows with DELETE, in transactions of at "
+        "most 3,000 rows, so put this trigger's logic in a statement-level DELETE trigger "
+        "with the same timing, created after its trigger function (a trigger that also "
+        "fires on other events is re-created without OR TRUNCATE). A statement-level "
+        "trigger then fires once per DELETE, so once per batch, and a DELETE also fires "
+        "the table's row-level DELETE triggers, which TRUNCATE did not. "
+        + TRIGGER_TIMING,
+    )
+
+
+def trigger_finding_parts(
+    trigger: object, *, is_postgres: bool
+) -> tuple[Classification, str, str]:
+    """``(classification, risk, recommendation)`` for one collected trigger, shared by
+    Evaluation's ``TRIGGER_UNSUPPORTED`` and Schema Conversion's note on it: MANUAL, to
+    re-create by hand (:func:`trigger_finding_texts`), worded for a trigger that fires on
+    TRUNCATE when the collector marked it so (:func:`truncate_trigger_finding_texts`; only a
+    PostgreSQL trigger is ever marked). Every trigger is MANUAL: even a TRUNCATE trigger's
+    logic has an Aurora DSQL form, in a DELETE trigger."""
+    if getattr(trigger, "unsupported_kind", None):
+        return (Classification.MANUAL, *truncate_trigger_finding_texts())
+    return (Classification.MANUAL, *trigger_finding_texts(is_postgres=is_postgres))
+
+
 def routine_finding_texts(noun: str, *, is_postgres: bool) -> tuple[str, str]:
     """``(risk, recommendation)`` for a source function or procedure (``noun``: "function",
     "stored procedure" or "routine"), which this tool does not migrate.
 
     Aurora DSQL runs SQL and PL/pgSQL functions and procedures, so the routine is
     re-created by hand: a MySQL one is rewritten in PL/pgSQL, a PostgreSQL one can usually
-    be re-created from its definition. The PostgreSQL routine collector does not read the
-    routine's language, so the advice covers one written in another language too. Shared by
+    be re-created from its definition. A PostgreSQL routine in a language other than SQL or
+    PL/pgSQL is graded by :func:`unsupported_routine_finding_texts` instead. Shared by
     Evaluation's ``PROC_PLPGSQL`` and Schema Conversion's note on the routine."""
     if is_postgres:
         return (
@@ -927,8 +967,7 @@ def routine_finding_texts(noun: str, *, is_postgres: bool) -> tuple[str, str]:
             + _PLPGSQL_GAPS
             + " A procedure that writes more than 3,000 rows must COMMIT in batches, which "
             "it can do only when it is CALLed at the top level, not inside an explicit "
-            "transaction block. One written in another language (C, PL/Python, PL/Perl) has no Aurora DSQL form: "
-            "move that logic to the application.",
+            "transaction block.",
         )
     return (
         f"This tool does not migrate {noun}s. Aurora DSQL runs SQL and PL/pgSQL functions "
@@ -947,11 +986,25 @@ def routine_finding_texts(noun: str, *, is_postgres: bool) -> tuple[str, str]:
 
 def unsupported_routine_finding_texts(kind: str) -> tuple[str, str]:
     """``(risk, recommendation)`` for a PostgreSQL routine Aurora DSQL cannot host at all
-    (``kind``: the collector's ``unsupported_kind``, "aggregate" or "window function").
+    (``kind``: the collector's ``unsupported_kind``, "aggregate", "window function", or
+    "LANGUAGE <lanname> function" / "LANGUAGE <lanname> procedure").
 
     Aurora DSQL has no CREATE AGGREGATE, a window function can only be written in C, and
     pg_get_functiondef() refuses an aggregate -- so neither is re-created by hand, unlike a
-    function or procedure (:func:`routine_finding_texts`)."""
+    function or procedure (:func:`routine_finding_texts`). A function or procedure in a
+    language other than SQL or PL/pgSQL is refused by CREATE FUNCTION, so it is rewritten in
+    PL/pgSQL, or its logic moves to the application."""
+    if kind.startswith("LANGUAGE "):
+        return (
+            f"This {kind} has no Aurora DSQL form: Aurora DSQL creates functions and "
+            "procedures only in LANGUAGE sql and LANGUAGE plpgsql, and refuses any other "
+            "language.",
+            "Rewrite it in PL/pgSQL (LANGUAGE sql for a single query) and create it before "
+            "anything calls it. "
+            + _PLPGSQL_GAPS
+            + " Logic that needs the language itself (a C library, a Python or Perl "
+            "module) moves to the application.",
+        )
     return (
         f"This {kind} has no Aurora DSQL form: Aurora DSQL has no user-defined aggregates "
         "or window functions.",
@@ -977,7 +1030,8 @@ def routine_finding_parts(
     """``(classification, risk, recommendation)`` for one collected routine, shared by
     Evaluation's ``PROC_PLPGSQL`` and Schema Conversion's note on it: MANUAL, to re-create
     by hand (:func:`routine_finding_texts`), unless the collector marked it a kind Aurora
-    DSQL cannot host (a PostgreSQL aggregate or window function), which is UNSUPPORTED
+    DSQL cannot host (a PostgreSQL aggregate, window function, or function or procedure in
+    a language other than SQL or PL/pgSQL), which is UNSUPPORTED
     (:func:`unsupported_routine_finding_texts`)."""
     unsupported_kind = getattr(routine, "unsupported_kind", None)
     if unsupported_kind:
@@ -994,8 +1048,10 @@ class TriggerRule(Rule):
     MANUAL (a LOSS: until it is re-created nothing on the target does what it did), graded
     MEDIUM for a MySQL trigger, whose body is rewritten in PL/pgSQL, and SIMPLE for a
     PostgreSQL one, which can usually be re-created from its definition (its trigger
-    function is graded on its own, by :class:`ProcedureRule`). The rule id predates Aurora
-    DSQL's trigger support and is kept: the docs and saved sessions name it."""
+    function is graded on its own, by :class:`ProcedureRule`). A PostgreSQL trigger that
+    fires on TRUNCATE, which Aurora DSQL refuses, is MEDIUM too: its logic moves to a
+    statement-level DELETE trigger (:func:`trigger_finding_parts`). The rule id predates
+    Aurora DSQL's trigger support and is kept: the docs and saved sessions name it."""
 
     rule_id = "TRIGGER_UNSUPPORTED"
 
@@ -1004,19 +1060,27 @@ class TriggerRule(Rule):
         self._is_postgres = is_postgres
 
     def evaluate(self, inventory: SourceInventory) -> list[Finding]:
-        risk, recommendation = trigger_finding_texts(is_postgres=self._is_postgres)
-        effort = EffortLevel.SIMPLE if self._is_postgres else EffortLevel.MEDIUM
-        return [
-            Finding(
-                object=ObjectKey(KIND_TRIGGER, trigger.name),
-                rule_id=self.rule_id,
-                classification=Classification.MANUAL,
-                risk=risk,
-                recommendation=recommendation,
-                effort=effort,
+        plain_effort = EffortLevel.SIMPLE if self._is_postgres else EffortLevel.MEDIUM
+        findings: list[Finding] = []
+        for trigger in inventory.triggers:
+            classification, risk, recommendation = trigger_finding_parts(
+                trigger, is_postgres=self._is_postgres
             )
-            for trigger in inventory.triggers
-        ]
+            findings.append(
+                Finding(
+                    object=ObjectKey(KIND_TRIGGER, trigger.name),
+                    rule_id=self.rule_id,
+                    classification=classification,
+                    risk=risk,
+                    recommendation=recommendation,
+                    effort=(
+                        EffortLevel.MEDIUM
+                        if getattr(trigger, "unsupported_kind", None)
+                        else plain_effort
+                    ),
+                )
+            )
+        return findings
 
 
 class ProcedureRule(Rule):
@@ -1026,8 +1090,9 @@ class ProcedureRule(Rule):
     MANUAL (a LOSS), graded SIGNIFICANT for a MySQL routine, which is rewritten in
     PL/pgSQL, and MEDIUM for a PostgreSQL one, which can usually be re-created from its
     definition once checked against what Aurora DSQL's PL/pgSQL lacks. A PostgreSQL
-    aggregate or window function has no Aurora DSQL form, so it stays UNSUPPORTED,
-    SIGNIFICANT (:func:`routine_finding_parts`)."""
+    aggregate or window function, and a function or procedure in a language other than SQL
+    or PL/pgSQL, has no Aurora DSQL form, so it is UNSUPPORTED, SIGNIFICANT
+    (:func:`routine_finding_parts`)."""
 
     rule_id = "PROC_PLPGSQL"
 
@@ -4809,6 +4874,8 @@ __all__ = [
     "EventRule",
     "TRIGGER_TIMING",
     "trigger_finding_texts",
+    "truncate_trigger_finding_texts",
+    "trigger_finding_parts",
     "routine_finding_texts",
     "unsupported_routine_finding_texts",
     "routine_finding_parts",

@@ -5150,7 +5150,7 @@ from dsql_migrator.core.assessor import (  # noqa: E402 - avoids duplicate liter
     pg_not_null_domain_sentence,
     pg_oversized_lob_column_names,
     routine_finding_parts,
-    trigger_finding_texts,
+    trigger_finding_parts,
 )
 
 # The converter's own names for two of them, which its functions read: the MySQL spatial
@@ -7820,16 +7820,17 @@ def _object_reimplementation_notes(
 
     Aurora DSQL supports triggers and SQL / PL/pgSQL functions and procedures, so each
     trigger and routine is MANUAL, re-created by hand, worded and graded exactly as
-    Evaluation's finding on it (:func:`~dsql_migrator.core.assessor.trigger_finding_texts`,
-    :func:`~dsql_migrator.core.assessor.routine_finding_parts`) -- save a PostgreSQL
-    aggregate or window function, which has no Aurora DSQL form and so is UNSUPPORTED. An
+    Evaluation's finding on it (:func:`~dsql_migrator.core.assessor.trigger_finding_parts`,
+    :func:`~dsql_migrator.core.assessor.routine_finding_parts`) -- a PostgreSQL trigger that
+    fires on TRUNCATE, still MANUAL, is told to become a statement-level DELETE trigger --
+    save a PostgreSQL aggregate, window function, or function or procedure in a language
+    other than SQL or PL/pgSQL, which has no Aurora DSQL form and so is UNSUPPORTED. An
     event has no target (Aurora DSQL has no event scheduler), so it stays UNSUPPORTED, with
     Evaluation's words too (:func:`~dsql_migrator.core.assessor.event_finding_texts`). The
     conversion report shows the why and the what to do in columns of their own;
     :func:`_object_reimplementation_warnings` joins them into one note (Requirement 3.7)."""
-    trigger_why, trigger_action = trigger_finding_texts(is_postgres=is_postgres)
     notes: list[tuple[str, Classification, str, str]] = [
-        (trigger.name, Classification.MANUAL, trigger_why, trigger_action)
+        (trigger.name, *trigger_finding_parts(trigger, is_postgres=is_postgres))
         for trigger in inventory.triggers
     ]
     notes.extend(
@@ -7849,9 +7850,9 @@ def _object_reimplementation_warnings(
 ) -> list[ConversionWarning]:
     """The conversion's note on each trigger, routine and event (see
     :func:`_object_reimplementation_notes`): a trigger or routine is MANUAL, to re-create
-    by hand on Aurora DSQL, an event (or a PostgreSQL aggregate or window function)
-    UNSUPPORTED. ``is_postgres`` selects the PostgreSQL
-    wording (re-create it from its definition) over the MySQL one (rewrite it in
+    by hand on Aurora DSQL, an event (or a PostgreSQL aggregate, window function, or routine
+    in a language other than SQL or PL/pgSQL) UNSUPPORTED. ``is_postgres`` selects the
+    PostgreSQL wording (re-create it from its definition) over the MySQL one (rewrite it in
     PL/pgSQL)."""
     return [
         ConversionWarning(

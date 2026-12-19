@@ -759,14 +759,19 @@ class ObjectRef(BaseModel):
     unsupported_kind: Optional[str] = Field(
         default=None,
         # Left out of the payload at its default, so a v0.1.591 build (extra="forbid") still
-        # loads every trigger, routine and event this version saved but such a routine.
+        # loads every trigger, routine and event this version saved but such a routine or
+        # trigger.
         exclude_if=lambda v: v is None,
         description=(
-            "Set on a PostgreSQL routine Aurora DSQL cannot host, which is reported as a "
-            "FUNCTION: the human label ``aggregate`` (pg_proc.prokind 'a') or ``window "
-            "function`` ('w'). None for every other object. Keeps the routine findings "
-            "UNSUPPORTED instead of advising to re-create it from pg_get_functiondef(), "
-            "which refuses an aggregate."
+            "Set on a PostgreSQL object Aurora DSQL cannot host as it is, as a human label. "
+            "A routine: ``aggregate`` (pg_proc.prokind 'a') or ``window function`` ('w'), "
+            "both reported as a FUNCTION, or ``LANGUAGE <lanname> function`` / ``LANGUAGE "
+            "<lanname> procedure`` for one written in a language other than SQL or "
+            "PL/pgSQL. A trigger: ``TRUNCATE trigger`` for one that fires on TRUNCATE "
+            "(alone or with other events). None for every other object. Keeps a routine's "
+            "findings UNSUPPORTED instead of advising to re-create it from "
+            "pg_get_functiondef() (which refuses an aggregate), and gives a TRUNCATE "
+            "trigger the advice to put its logic in a statement-level DELETE trigger."
         ),
     )
 
