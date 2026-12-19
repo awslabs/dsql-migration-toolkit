@@ -39,6 +39,8 @@ _CODE_RE = re.compile(r"`([^`]+)`")
 _RULE_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
 _CLASSES = ("AUTO", "MANUAL", "UNSUPPORTED")
 NOT_CONVERTED = "—"
+# A target cell for a type the conversion keeps as the source spells it (a domain).
+KEPT = "As on the source"
 
 # en phrase -> prerequisites_postgres reason code (None = carried like Full Load).
 CDC_PHRASES = {
@@ -125,6 +127,8 @@ ROW_PROBES: "dict[tuple[str, str], dict[str, list[Probe]]]" = {
         Probe("ch02.pair", _kw(type_kind="composite"))]},
     ("postgres", "CREATE DOMAIN"): {"replace": [
         Probe("ch02.email", _kw(type_kind="domain", base_type="text"))]},
+    ("postgres", "CREATE DOMAIN … AS cube"): {"replace": [
+        Probe("ch02.earth", _kw(type_kind="domain", base_type="cube"))]},
     ("postgres", "CREATE TYPE … AS RANGE"): {"replace": [
         Probe("ch02.floatrange", _kw(type_kind="range"))]},
     ("postgres", "integer[] | text[]"): {"extra": [
@@ -358,6 +362,7 @@ def test_row_matches_the_code(row: Row) -> None:
     note_rules = frozenset(t for t, _ in _tokens(row.note) if _RULE_TOKEN_RE.match(t))
     assert note_rules <= KNOWN_RULE_IDS, (row.label, note_rules - KNOWN_RULE_IDS)
     not_converted = row.target.strip() == NOT_CONVERTED
+    kept = row.target.strip() == KEPT
     want_types = [t for t, _ in _tokens(row.target)]
     want_check = "CHECK" in row.target
     if not_converted:
@@ -369,7 +374,12 @@ def test_row_matches_the_code(row: Row) -> None:
     for probe, bound in probes:
         got = run(row.engine, probe)
         where = f"{probe.spelling} {dict(probe.kwargs) or ''}".strip()
-        if not not_converted:
+        if kept:
+            if got.type_sql != _norm(probe.spelling):
+                problems.append(f"{where}: emitted {got.type_sql!r}, doc says {KEPT!r}")
+            if got.check:
+                problems.append(f"{where}: CHECK emitted, doc says none")
+        elif not not_converted:
             candidates = []
             for doc_type in want_types:
                 filled, _ = doc_type, None
@@ -408,7 +418,7 @@ def test_row_matches_the_code(row: Row) -> None:
                     problems.append(f"{where}: CDC {got.cdc!r}, doc says {row.cdc!r}")
             elif (got.cdc is None) != (row.cdc == NOT_CONVERTED):
                 problems.append(f"{where}: CDC {got.cdc!r}, doc says {row.cdc!r}")
-    if not not_converted:
+    if not not_converted and not kept:
         unmatched = set(want_types) - matched
         if unmatched:
             problems.append(f"doc types no probe produced: {sorted(unmatched)}")

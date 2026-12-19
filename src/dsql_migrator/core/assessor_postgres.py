@@ -85,7 +85,7 @@ from dsql_migrator.core.models import (
 )
 
 if TYPE_CHECKING:
-    from dsql_migrator.core.models import SourceInventory
+    from dsql_migrator.core.models import ColumnDef, SourceInventory
 
 
 # How many columns one finding spells out in full before it summarises the rest. A wide
@@ -103,12 +103,24 @@ def _render_bad_columns(bad: "list[tuple[str, object, str]]") -> str:
     (``ecommerce.order_status``), and this tool writes ``schema.table`` everywhere else --
     so the original ``status (ecommerce.order_status)`` was read as a reference to another
     TABLE, and an operator asked why a different table appeared in this one's finding.
-    Naming the kind is what removes the ambiguity; parentheses alone cannot.
+    Naming the kind is what removes the ambiguity; parentheses alone cannot. The last field
+    is that description (``None`` for a built-in type): :func:`_described_kind`.
     """
     return ", ".join(
-        f"column \"{name}\" of type {typ}" + (f" (a user-defined {kind} type)" if kind else "")
-        for name, typ, _reason, kind in bad
+        f"column \"{name}\" of type {typ}" + (f" ({described})" if described else "")
+        for name, typ, _reason, described in bad
     )
+
+
+def _described_kind(column: "ColumnDef") -> Optional[str]:
+    """What a column's user-defined type is, for :func:`_render_bad_columns`: a domain by
+    its base type (:func:`pg_domain_base_clause`), any other kind by name, ``None`` for a
+    built-in type. Pure."""
+    from dsql_migrator.core.converter_postgres import pg_domain_base_clause
+
+    if column.type_kind == "domain":
+        return pg_domain_base_clause(column)
+    return f"a user-defined {column.type_kind} type" if column.type_kind else None
 
 
 def _render_remodel_guidance(bad: "list[tuple[str, object, str, object]]") -> str:
@@ -158,13 +170,17 @@ class UnsupportedPostgresTypeRule(Rule):
     PostgreSQL-source only. For a column of an extension type CDC does not carry (pgvector's
     ``vector``, ...; ``cdc_drops_extension_type``) the finding also says CDC cannot carry it,
     since the remodel advised here is on the target and does not reach CDC;
-    ``CDC_UNCARRYABLE_COLUMN`` says what that does to the table.
+    ``CDC_UNCARRYABLE_COLUMN`` says what that does to the table. A DOMAIN is judged by its
+    base type (:func:`pg_domain_verdict`): one over a type Aurora DSQL supports is MANUAL
+    (the user creates the domain there first), one over a type it lacks UNSUPPORTED.
     """
 
     rule_id = "PG_UNSUPPORTED_TYPE"
 
     def evaluate(self, inventory: "SourceInventory") -> "list[Finding]":
         from dsql_migrator.core.converter_postgres import (
+            pg_domain_reason,
+            pg_domain_verdict,
             substitute_pg_unsupported_type,
             unsupported_dsql_reason,
         )
@@ -174,9 +190,17 @@ class UnsupportedPostgresTypeRule(Rule):
         for table in inventory.tables:
             bad = []
             retyped = []
+            # Columns of a domain Aurora DSQL can create (over a type it supports): the
+            # column keeps its type once the user creates the domain there -- an action, not
+            # a loss. One over a type Aurora DSQL lacks cannot be created, so it is in bad.
+            domains = []
             guidance = []  # every such column's own remodel line, in table order
             uncarried = []  # those CDC cannot carry whatever their target type (G153)
+            no_create_type = False  # an enum, composite or range: no CREATE TYPE on DSQL
             for col in table.columns:
+                if col.type_kind == "domain" and pg_domain_verdict(col) == "creatable":
+                    domains.append(col)
+                    continue
                 reason = unsupported_dsql_reason(
                     col.mysql_type,
                     type_kind=col.type_kind,
@@ -184,11 +208,14 @@ class UnsupportedPostgresTypeRule(Rule):
                 )
                 if reason is None:
                     continue
+                if col.type_kind == "domain":
+                    reason = pg_domain_reason(col)
                 # What Schema Conversion does with the column decides the grade, as it
                 # decides the conversion's: a type it re-types (an array as jsonb, an enum
                 # as text with a CHECK, xml as text, money as numeric) applies -- the
                 # application adapts to the new type -- while one with no stand-in (a
-                # composite, a domain, a label-less enum) is rejected as-is.
+                # composite, a domain over a type Aurora DSQL lacks, a label-less enum) is
+                # rejected as-is.
                 target = (
                     "text" if col.type_kind == "enum" and col.enum_labels
                     else substitute_pg_unsupported_type(col.mysql_type, type_kind=col.type_kind)[0]
@@ -197,11 +224,17 @@ class UnsupportedPostgresTypeRule(Rule):
                     retyped.append((col.name, col.mysql_type, target))
                     guidance.append((col.name, col.mysql_type, reason, col.type_kind))
                 else:
-                    bad.append((col.name, col.mysql_type, reason, col.type_kind))
+                    bad.append((col.name, col.mysql_type, reason, _described_kind(col)))
                     guidance.append((col.name, col.mysql_type, reason, col.type_kind))
+                    no_create_type = no_create_type or col.type_kind in (
+                        "enum", "composite", "range", "multirange"
+                    )
                 if cdc_drops_extension_type(col):
                     uncarried.append(col.name)
-            if retyped and not bad:
+            # Each domain the user creates first, and how (R-D / A-D).
+            domain_risk = _domain_risk(domains)
+            domain_advice = _domain_advice(domains)
+            if (retyped or domains) and not bad:
                 listed = ", ".join(f'"{name}" ({old} -> {new})' for name, old, new in retyped)
                 # A key column re-typed to one Aurora DSQL cannot index (an array key, now
                 # jsonb) has the CREATE TABLE rejected: PG_UNINDEXABLE_COLUMN grades that.
@@ -217,22 +250,32 @@ class UnsupportedPostgresTypeRule(Rule):
                     "DSQL cannot index, so the CREATE TABLE is rejected until the table has a "
                     "key of indexable columns; beyond that the TYPE changes"
                 )
+                retyped_risk = (
+                    f"{len(retyped)} column(s) of this table use a PostgreSQL type "
+                    "Aurora DSQL does not have, so Schema Conversion re-types each "
+                    f"to one that holds the same data: {listed}. {applies}, so "
+                    "application code that relies on the old type's operators or "
+                    "functions (array subscripts, range or geometric operators, enum "
+                    "ordering) must change."
+                    if retyped
+                    else ""
+                )
                 findings.append(
                     Finding(
                         object=ObjectKey(KIND_TABLE, table.name),
                         rule_id=self.rule_id,
                         classification=Classification.MANUAL,
                         risk=(
-                            f"{len(retyped)} column(s) of this table use a PostgreSQL type "
-                            "Aurora DSQL does not have, so Schema Conversion re-types each "
-                            f"to one that holds the same data: {listed}. {applies}, so "
-                            "application code that relies on the old type's operators or "
-                            "functions (array subscripts, range or geometric operators, enum "
-                            "ordering) must change."
+                            " ".join(part for part in (retyped_risk, domain_risk) if part)
                             + _cdc_drops_too(uncarried)
                         ),
-                        recommendation=_render_remodel_guidance(guidance),
-                        effort=EffortLevel.MEDIUM,
+                        recommendation=" ".join(
+                            part
+                            for part in (_render_remodel_guidance(guidance), domain_advice)
+                            if part
+                        ),
+                        # Creating a domain from its source definition is one statement each.
+                        effort=EffortLevel.MEDIUM if retyped else EffortLevel.SIMPLE,
                     )
                 )
                 continue
@@ -255,15 +298,18 @@ class UnsupportedPostgresTypeRule(Rule):
                             if retyped
                             else ""
                         )
+                        + (" " + domain_risk if domain_risk else "")
                         # The KIND is what the operator needs first -- a user-defined type
                         # cannot be created on DSQL at all (no CREATE TYPE), which is a
                         # different problem from a built-in type that is merely outside the
                         # supported set. Without it, the finding read as if
-                        # `ecommerce.order_status` were a type DSQL had simply left out.
+                        # `ecommerce.order_status` were a type DSQL had simply left out. Not
+                        # for a domain: Aurora DSQL has CREATE DOMAIN, and the column's own
+                        # description says whether this one can be created.
                         + (
                             " Aurora DSQL has no CREATE TYPE, so a user-defined type cannot "
                             "be created there."
-                            if any(kind for *_rest, kind in bad)
+                            if no_create_type
                             else ""
                         )
                         + _cdc_drops_too(uncarried)
@@ -274,11 +320,43 @@ class UnsupportedPostgresTypeRule(Rule):
                     # generic mappings and left to work out which of them applied, while
                     # Schema Conversion (the same function, same column) told them
                     # precisely. Two steps, one column, different answers.
-                    recommendation=_render_remodel_guidance(guidance),
+                    recommendation=_render_remodel_guidance(guidance)
+                    + (" " + domain_advice if domain_advice else ""),
                     effort=EffortLevel.MEDIUM,
                 )
             )
         return findings
+
+
+def _domain_risk(domains: "list[ColumnDef]") -> str:
+    """The risk sentence for the columns of a domain Aurora DSQL can create (R-D), or
+    ``""``: the tool does not create domains, so the CREATE TABLE fails until each exists
+    on the target. Pure."""
+    from dsql_migrator.core.converter_postgres import pg_domain_base_clause
+
+    if not domains:
+        return ""
+    listed = ", ".join(
+        f'"{col.name}" ({col.mysql_type}, {pg_domain_base_clause(col)})' for col in domains
+    )
+    return (
+        f"{len(domains)} column(s) of this table use a user-defined domain that this tool "
+        f"does not create: {listed}. Aurora DSQL supports CREATE DOMAIN, but until each "
+        "domain exists on the target, the table's CREATE TABLE fails."
+    )
+
+
+def _domain_advice(domains: "list[ColumnDef]") -> str:
+    """The recommendation for those columns (A-D), or ``""``. Pure."""
+    if not domains:
+        return ""
+    first = domains[0]
+    return (
+        "Before you apply the schema, create each domain on Aurora DSQL with its definition "
+        "from the source (psql's \\dD+ shows it), for example CREATE DOMAIN "
+        f"{first.mysql_type} AS {first.base_type} CHECK (...). Or change the column to the "
+        "domain's base type in Schema Conversion and re-add its CHECK on the column."
+    )
 
 
 # A matview definition is unbounded (a whole SELECT), and this text lands in an HTML

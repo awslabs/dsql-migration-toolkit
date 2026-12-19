@@ -68,8 +68,8 @@ full, enforced limits are in [Chapter 6 — Limitations](06-limitations.md).
       recommended action. For a **PostgreSQL source** it also covers PG-only column types
       DSQL can't store: most are re-typed to one that holds the same data (an array →
       `jsonb`, `money` → `numeric`, `enum` → `text`) for you to review, and only a type with
-      no stand-in (a composite, a domain, an extension type such as pgvector) is
-      `UNSUPPORTED`. Resolve the `UNSUPPORTED` items and decide the `MANUAL` ones before
+      no stand-in (a composite, an extension type such as pgvector) is
+      `UNSUPPORTED`; a domain is `MANUAL`: create it on Aurora DSQL first. Resolve the `UNSUPPORTED` items and decide the `MANUAL` ones before
       loading data.
       → [Chapter 2](02-evaluation-and-schema-conversion.md), [Chapter 6](06-limitations.md)
 

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import functools
 import re
-from typing import TYPE_CHECKING, Optional, Sequence
+from typing import TYPE_CHECKING, Literal, Optional, Sequence
 
 import sqlglot
 
@@ -1043,6 +1043,23 @@ _PG_RANGE_TYPES = frozenset(
 )
 
 
+def _pg_remodel_target(base: str, *, type_kind: Optional[str] = None) -> Optional[str]:
+    """The remodel target :func:`unsupported_dsql_reason` names for an unsupported base type
+    (normalized), or ``None`` when it knows none (a user-defined type, an extension's type
+    it has no advice for). Pure."""
+    if base in _PG_RANGE_TYPES:
+        return (
+            "text (its canonical form, e.g. '[1,5)'), or two columns for the lower and "
+            "upper bounds"
+        )
+    target = _PG_UNSUPPORTED_REMODEL.get(base)
+    bare = base.rpartition(".")[2]
+    # An extension's type is a base type: an enum or composite so named is not one.
+    if target is None and type_kind is None and bare in _PG_EXTENSION_REMODEL_TYPES:
+        target = _PG_UNSUPPORTED_REMODEL[bare]
+    return target
+
+
 def unsupported_dsql_reason(
     pg_type: Optional[str],
     *,
@@ -1079,17 +1096,7 @@ def unsupported_dsql_reason(
         return None
     if base in _DSQL_SUPPORTED_PG_BASE_TYPES:
         return None
-    if base in _PG_RANGE_TYPES:
-        target = (
-            "text (its canonical form, e.g. '[1,5)'), or two columns for the lower and "
-            "upper bounds"
-        )
-    else:
-        target = _PG_UNSUPPORTED_REMODEL.get(base)
-        bare = base.rpartition(".")[2]
-        # An extension's type is a base type: an enum or composite so named is not one.
-        if target is None and type_kind is None and bare in _PG_EXTENSION_REMODEL_TYPES:
-            target = _PG_UNSUPPORTED_REMODEL[bare]
+    target = _pg_remodel_target(base, type_kind=type_kind)
     if target is not None:
         return (
             f"Aurora DSQL does not support the PostgreSQL type '{pg_type}' as a column "
@@ -1108,7 +1115,8 @@ def unsupported_dsql_reason(
         # created, used as a column type, and an out-of-range value rejected by the
         # domain's CHECK). The domain itself still has to be created on the target, which
         # the caller's own DDL does not do yet, so it is reported as an ACTION rather than
-        # as a loss.
+        # as a loss. This is the text for a domain over a type Aurora DSQL supports; one
+        # over a type it lacks gets pg_domain_reason's, which reads the base type.
         return (
             f"'{pg_type}' is a user-defined DOMAIN. Aurora DSQL supports CREATE DOMAIN, so "
             "this column can keep its type -- but the domain does not exist on the target "
@@ -1157,6 +1165,88 @@ def unsupported_dsql_reason(
         "its values; a composite type -> separate columns or jsonb). See the Aurora DSQL "
         "supported data types."
     )
+
+
+PgDomainVerdict = Literal["creatable", "base_unsupported", "base_unknown"]
+
+
+def pg_domain_verdict(column: ColumnDef) -> PgDomainVerdict:
+    """Whether a DOMAIN column's domain can be created on Aurora DSQL, by its base type.
+
+    Aurora DSQL supports CREATE DOMAIN (live-verified with a CHECK, NOT NULL, a DEFAULT, a
+    named constraint, as a primary key, and over another domain), so a domain over a type it
+    supports is ``"creatable"``: the column keeps its type once the domain exists there. One
+    over a type Aurora DSQL lacks (an array, money, xml, an extension's type such as cube)
+    cannot be created: ``"base_unsupported"``. ``"base_unknown"`` is a base this tool did
+    not read -- a type of the user's, possibly a domain itself, since ``base_type`` is read
+    one level deep -- or no base at all. For a column whose ``type_kind`` is ``"domain"``.
+    Pure.
+    """
+    base = column.base_type
+    if not base:
+        return "base_unknown"
+    if unsupported_dsql_reason(base) is None:
+        return "creatable"
+    from dsql_migrator.core.prerequisites_postgres import cdc_drops_extension_type
+
+    if (
+        "[]" in base
+        or _pg_remodel_target(normalize_pg_base_type(base)) is not None
+        # An extension's type by name, as CDC judges it (a domain over cube, earthdistance's
+        # earth): no stand-in, but no type of the user's either.
+        or cdc_drops_extension_type(column)
+    ):
+        return "base_unsupported"
+    return "base_unknown"
+
+
+def pg_storage_type(column: ColumnDef) -> str:
+    """The type a PostgreSQL-source column is stored as: a domain's base type when it has
+    one, else the column's own. What a key or an index on the column is judged by: Aurora
+    DSQL refuses a key or an index on a domain over bytea or jsonb as it does on the base
+    type (live-verified), and indexes a domain over text. Pure."""
+    if column.type_kind == "domain" and column.base_type:
+        return column.base_type
+    return column.mysql_type
+
+
+def pg_domain_base_clause(column: ColumnDef) -> str:
+    """A DOMAIN column's type described by its base: ``a domain over text``, and for a
+    domain Aurora DSQL cannot create, why and what to do. Pure."""
+    base = column.base_type
+    if not base:
+        return "a user-defined domain type"
+    verdict = pg_domain_verdict(column)
+    if verdict == "creatable":
+        return f"a domain over {base}"
+    if verdict == "base_unsupported":
+        return (
+            f"a domain over {base}, which Aurora DSQL does not support, so the domain "
+            "cannot be created there"
+        )
+    return (
+        f"a domain over {base}, a type this tool did not read: if {base} is itself a domain "
+        "over a type Aurora DSQL supports, create both domains there, "
+        f"{base} first, before you apply; otherwise change the column's type in Schema "
+        "Conversion"
+    )
+
+
+def pg_domain_reason(column: ColumnDef) -> str:
+    """The note on a DOMAIN column: for one Aurora DSQL can create, that it has to be
+    created there first (:func:`unsupported_dsql_reason`'s domain text); for one it
+    cannot, why, and the column's type to change instead. Pure."""
+    verdict = pg_domain_verdict(column)
+    if verdict == "creatable" or not column.base_type:
+        return str(unsupported_dsql_reason(column.mysql_type, type_kind="domain"))
+    clause = pg_domain_base_clause(column)
+    if verdict == "base_unsupported":
+        target = substitute_pg_unsupported_type(column.base_type)[0] or "text"
+        return (
+            f"'{column.mysql_type}' is {clause}: change the column's type in Schema "
+            f"Conversion (for example to {target}) before you apply."
+        )
+    return f"'{column.mysql_type}' is {clause} (for example to text)."
 
 
 def build_pg_source_ddl(table: TableDef) -> str:
@@ -1214,8 +1304,12 @@ __all__ = [
     "dsql_create_sequence_sql",
     "normalize_pg_base_type",
     "pg_column_default_sql",
+    "pg_domain_base_clause",
+    "pg_domain_reason",
+    "pg_domain_verdict",
     "pg_identity_fallback",
     "pg_sequence_next_value",
+    "pg_storage_type",
     "pg_unzoned_clock_default",
     "pg_zoned_clock_default",
     "unsupported_dsql_reason",

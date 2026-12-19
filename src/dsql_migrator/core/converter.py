@@ -3408,7 +3408,14 @@ def _maps_to_bytea(column: ColumnDef, *, is_postgres: bool = False) -> bool:
     index -> it is not emitted). ``bytea`` never appears as a MySQL column type, so this
     leaves the MySQL classification unchanged.
     """
-    tokens = column.mysql_type.strip().lower().replace("(", " ").split()
+    type_string, type_kind = column.mysql_type, column.type_kind
+    # A PG domain is stored as its base type, which is what a key on it is judged by: a
+    # domain over bytea is refused in a key as bytea is (live-verified).
+    if is_postgres and column.type_kind == "domain" and column.base_type:
+        from dsql_migrator.core.converter_postgres import pg_storage_type
+
+        type_string, type_kind = pg_storage_type(column), None
+    tokens = type_string.strip().lower().replace("(", " ").split()
     base = tokens[0] if tokens else ""
     # PostgreSQL reuses the geometric names (point, polygon, ...) that MySQL's spatial set
     # also holds, but a PG source SUBSTITUTES them to text -- which IS indexable -- so
@@ -3420,9 +3427,10 @@ def _maps_to_bytea(column: ColumnDef, *, is_postgres: bool = False) -> bool:
             substitute_pg_unsupported_type,
         )
 
-        if substitute_pg_unsupported_type(
-            column.mysql_type, type_kind=column.type_kind
-        )[0] not in (None, "bytea"):
+        if substitute_pg_unsupported_type(type_string, type_kind=type_kind)[0] not in (
+            None,
+            "bytea",
+        ):
             return False
     return base in _BINARY_BASE_TYPES or base in _SPATIAL_TYPES or base == "bytea"
 
@@ -3686,6 +3694,7 @@ def _pg_unsupported_key_columns(table: TableDef) -> set[str]:
     must never be applied to a MySQL type string.
     """
     from dsql_migrator.core.converter_postgres import (
+        pg_domain_verdict,
         substitute_pg_unsupported_type,
         unsupported_dsql_reason,
     )
@@ -3704,6 +3713,11 @@ def _pg_unsupported_key_columns(table: TableDef) -> set[str]:
         # the MySQL ENUM path does): a valid, indexable column. Its indexes -- a UNIQUE one
         # included -- were left out with a stale "not a column type" note.
         if column.type_kind == "enum" and column.enum_labels:
+            continue
+        # A domain over a type Aurora DSQL supports is a valid column once the domain is
+        # created: judged by its base type like any other column (an index on a domain over
+        # text is built; one over bytea or jsonb is skipped by its own check).
+        if column.type_kind == "domain" and pg_domain_verdict(column) == "creatable":
             continue
         substituted, _note = substitute_pg_unsupported_type(
             column.mysql_type, type_kind=column.type_kind
@@ -3732,22 +3746,34 @@ _DSQL_UNINDEXABLE_BASES = frozenset({"json", "jsonb", "time with time zone", "ti
 
 def _pg_unindexable_native_columns(table: TableDef) -> "dict[str, str]":
     """``{column: type}`` of the PG-source columns Aurora DSQL keeps as they are but cannot
-    index: json, jsonb, interval (with any fields) and time with time zone. A substituted
-    type is judged by :func:`_pg_unsupported_key_columns` instead."""
+    index: json, jsonb, interval (with any fields) and time with time zone -- and a domain
+    over one of them, judged by its base type (named ``app.doc (a domain over jsonb)``). A
+    substituted type, and a domain Aurora DSQL cannot create, is judged by
+    :func:`_pg_unsupported_key_columns` instead."""
     from dsql_migrator.core.converter_postgres import (
         normalize_pg_base_type,
+        pg_domain_base_clause,
+        pg_domain_verdict,
+        pg_storage_type,
         substitute_pg_unsupported_type,
     )
 
     found: dict[str, str] = {}
     for column in table.columns:
-        if column.type_kind in ("enum", "composite", "domain") or not column.mysql_type:
+        if column.type_kind == "domain":
+            if pg_domain_verdict(column) != "creatable":
+                continue
+            stored = pg_storage_type(column)
+            label = f"{column.mysql_type} ({pg_domain_base_clause(column)})"
+        elif column.type_kind in ("enum", "composite") or not column.mysql_type:
             continue
-        if substitute_pg_unsupported_type(column.mysql_type, type_kind=column.type_kind)[0]:
+        elif substitute_pg_unsupported_type(column.mysql_type, type_kind=column.type_kind)[0]:
             continue
-        base = normalize_pg_base_type(column.mysql_type)
+        else:
+            stored = label = column.mysql_type
+        base = normalize_pg_base_type(stored)
         if base in _DSQL_UNINDEXABLE_BASES or base.split(" ", 1)[0] == "interval":
-            found[column.name] = column.mysql_type
+            found[column.name] = label
     return found
 
 
@@ -3755,11 +3781,16 @@ def unkeyable_columns(table: TableDef, *, is_postgres: bool = False) -> "dict[st
     """``{column: target type}`` of the columns Aurora DSQL cannot make part of a primary
     key or an index ("Index support: No"): bytea (BINARY/VARBINARY/BLOB/spatial, PG
     bytea), json/jsonb (a MySQL JSON, a PostgreSQL array now jsonb), interval and time with
-    time zone. What a composite key's leading column must not be."""
+    time zone, and a PG domain over one of them. What a composite key's leading column must
+    not be."""
     found: dict[str, str] = {}
     for column in table.columns:
         if _maps_to_bytea(column, is_postgres=is_postgres):
             found[column.name] = "bytea"
+            if is_postgres and column.type_kind == "domain":
+                from dsql_migrator.core.converter_postgres import pg_domain_base_clause
+
+                found[column.name] = f"{column.mysql_type} ({pg_domain_base_clause(column)})"
         elif not is_postgres and (column.mysql_type or "").strip().lower().startswith("json"):
             found[column.name] = "json"
     if is_postgres:
@@ -4332,7 +4363,9 @@ _MAX_BYTES_PER_CHAR = 4
 _VARLEN_KEY_TYPES = frozenset({_T.VARCHAR, _T.CHAR, _T.NCHAR, _T.NVARCHAR, _T.BPCHAR, _T.TEXT})
 
 
-def _estimate_key_column_bytes(create: exp.Expression, column_name: str) -> int:
+def _estimate_key_column_bytes(
+    create: exp.Expression, column_name: str, *, table: Optional[TableDef] = None
+) -> int:
     """Estimate the DSQL key bytes a converted column contributes (upper bound).
 
     Reads the post-type-mapping :class:`exp.DataType` from ``create`` so the
@@ -4354,15 +4387,41 @@ def _estimate_key_column_bytes(create: exp.Expression, column_name: str) -> int:
     the actual values may be far shorter. Callers therefore use it to WARN (see
     :func:`_key_size_warning`), and only the composite-key picker -- where the user
     is actively choosing to add a column -- treats it as blocking.
+
+    ``table`` (the source table) lets a PostgreSQL DOMAIN column be sized by its base
+    type: the CREATE names only the domain, which would count as unbounded.
     """
     column_def = _find_column_def(create, column_name)
     data_type = column_def.args.get("kind") if column_def is not None else None
+    if not isinstance(data_type, exp.DataType) or data_type.this == _T.USERDEFINED:
+        domain_bytes = _pg_domain_key_bytes(table, column_name)
+        if domain_bytes is not None:
+            return domain_bytes
     estimate = _estimate_type_key_bytes(data_type)
     # A column whose own CHECK lists its values (a converted ENUM: TEXT CHECK (col IN
     # ('new', 'paid'))) can hold nothing longer than its longest value, so a key over it
     # is not "up to ~1025 bytes" (the unbounded-text fallback).
     allowed = _check_in_list_bytes(column_def) if column_def is not None else None
     return estimate if allowed is None else min(estimate, allowed)
+
+
+def _pg_domain_key_bytes(table: Optional[TableDef], column_name: str) -> Optional[int]:
+    """The key bytes of a PostgreSQL DOMAIN column of ``table``, sized by its base type as
+    Aurora DSQL stores it (a domain over integer is 4 bytes, not unbounded); ``None`` for
+    any other column."""
+    column = (
+        next((c for c in table.columns if c.name == column_name), None) if table else None
+    )
+    if column is None or column.type_kind != "domain" or not column.base_type:
+        return None
+    from dsql_migrator.core.converter_postgres import _ddl_column_type
+
+    try:  # udt=True, as Evaluation sizes a type it has no CREATE for
+        return _estimate_type_key_bytes(
+            exp.DataType.build(_ddl_column_type(column.base_type), dialect="postgres", udt=True)
+        )
+    except Exception:  # noqa: BLE001 - an unsizable type counts as unbounded
+        return _UNBOUNDED_VARLEN_KEY_BYTES
 
 
 def _check_in_list_bytes(column_def: exp.ColumnDef) -> Optional[int]:
@@ -4495,7 +4554,7 @@ def validate_composite_leading_column(
             f"columns; Aurora DSQL allows at most {_DSQL_MAX_PK_COLUMNS}."
         )
     if create is not None:
-        total = sum(_estimate_key_column_bytes(create, c) for c in key_columns)
+        total = sum(_estimate_key_column_bytes(create, c, table=table) for c in key_columns)
         if total > _DSQL_MAX_KEY_BYTES:
             return (
                 f"The composite key {tuple(key_columns)} is estimated at ~{total} "
@@ -4535,7 +4594,7 @@ def _oversized_composite_leaders(
     found = []
     for name in names:
         key_columns = _composite_key_columns(table, name)
-        total = sum(_estimate_key_column_bytes(create, c) for c in key_columns)
+        total = sum(_estimate_key_column_bytes(create, c, table=table) for c in key_columns)
         if total > _DSQL_MAX_KEY_BYTES:
             found.append((
                 name,
@@ -5872,7 +5931,7 @@ def _key_size_warning(
     emitted = {index.name for index in _emittable_secondary_indexes(table, is_postgres=is_postgres)}
 
     def estimate(columns: list[str]) -> int:
-        return sum(_estimate_key_column_bytes(create, c) for c in columns)
+        return sum(_estimate_key_column_bytes(create, c, table=table) for c in columns)
 
     target_pk = _target_key_columns(create) or table.primary_key
     if target_pk and not any(c in skip_columns for c in target_pk):
@@ -6150,7 +6209,7 @@ def _pg_partial_or_nonbtree_index_warning(
 
     def key_bytes(column: str) -> int:
         if create is not None:
-            return _estimate_key_column_bytes(create, column)
+            return _estimate_key_column_bytes(create, column, table=table)
         definition = columns_by_name.get(column)
         if definition is not None and definition.type_kind == "enum" and definition.enum_labels:
             # Its text holds only its labels (the converted CHECK), as Schema Conversion
@@ -6895,8 +6954,12 @@ def _is_pg_bytea(column: ColumnDef) -> bool:
     the MySQL binary/blob families and the spatial names ``point``/``polygon`` that PG reuses
     for its geometric types). Those PG geometric types are not bytea and are surfaced
     per-column by the unsupported-type warning, so they must not be described as bytea here.
+    A domain is judged by its base type (:func:`pg_storage_type`): a domain over bytea is
+    refused in a key as bytea is.
     """
-    tokens = column.mysql_type.strip().lower().replace("(", " ").split()
+    from dsql_migrator.core.converter_postgres import pg_storage_type
+
+    tokens = pg_storage_type(column).strip().lower().replace("(", " ").split()
     return (tokens[0] if tokens else "") == "bytea"
 
 
@@ -7623,6 +7686,8 @@ def _pg_column_type_warnings(
         clamp_pg_numeric,
         substitute_pg_unsupported_type,
         pg_column_default_sql,
+        pg_domain_reason,
+        pg_domain_verdict,
         unconstrained_numeric_note,
         unsupported_dsql_reason,
     )
@@ -7688,6 +7753,25 @@ def _pg_column_type_warnings(
                     target_type=substituted,
                     classification=Classification.MANUAL,
                     message=substitute_note,
+                )
+            )
+            continue
+        # A DOMAIN keeps its type: one over a type Aurora DSQL supports applies once the
+        # user creates the domain there (MANUAL, an action); one over a type it lacks
+        # cannot be created at all (UNSUPPORTED). Judged by the base type.
+        if column.type_kind == "domain":
+            warnings.append(
+                ConversionWarning(
+                    object_name=table.name,
+                    column_name=column.name,
+                    source_type=column.mysql_type,
+                    target_type=column.mysql_type,
+                    classification=(
+                        Classification.MANUAL
+                        if pg_domain_verdict(column) == "creatable"
+                        else Classification.UNSUPPORTED
+                    ),
+                    message=pg_domain_reason(column),
                 )
             )
             continue

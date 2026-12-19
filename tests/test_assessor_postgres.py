@@ -1278,3 +1278,138 @@ def test_the_inventory_level_pg_rule_ids_are_named_constants() -> None:
     source = pathlib.Path(assessor.__file__).read_text(encoding="utf-8")
     assert source.count('"PG_EXTENSION_UNSUPPORTED"') == 1
     assert source.count('"PG_DATABASE_COLLATION"') == 1
+
+
+# --- v0.1.593 A4: a domain is judged by its base type ---------------------------------
+
+
+def _domain(name: str, typ: str, base: "str | None", nullable: bool = True) -> ColumnDef:
+    return ColumnDef(
+        name=name, mysql_type=typ, type_kind="domain", base_type=base, nullable=nullable
+    )
+
+
+def _type_finding(*columns: ColumnDef):
+    from dsql_migrator.core.assessor_postgres import UnsupportedPostgresTypeRule
+
+    table = TableDef(
+        name="app.users",
+        columns=[ColumnDef(name="id", mysql_type="bigint", nullable=False), *columns],
+        primary_key=["id"],
+    )
+    (finding,) = UnsupportedPostgresTypeRule().evaluate(SourceInventory(tables=[table]))
+    return finding
+
+
+def test_domain_over_text_is_manual() -> None:
+    """Aurora DSQL supports CREATE DOMAIN (live-verified with a CHECK, as a key, under the
+    loader's upsert), so the column keeps its type once the domain exists there: an action,
+    graded Review needed. It was UNSUPPORTED with "rejected as-is" and "no CREATE TYPE",
+    beside a reason that said Aurora DSQL supports CREATE DOMAIN."""
+    f = _type_finding(_domain("email", "app.email_address", "text"))
+    assert f.classification is Classification.MANUAL
+    assert f.effort is EffortLevel.SIMPLE
+    text = f.risk + " " + f.recommendation
+    for stale in ("no CREATE TYPE", "rejected as-is", "does not exist on Aurora DSQL yet"):
+        assert stale not in text, (stale, text)
+    assert (
+        '1 column(s) of this table use a user-defined domain that this tool does not create: '
+        '"email" (app.email_address, a domain over text). Aurora DSQL supports CREATE DOMAIN, '
+        "but until each domain exists on the target, the table's CREATE TABLE fails."
+    ) == f.risk
+    assert f.recommendation.startswith(
+        "Before you apply the schema, create each domain on Aurora DSQL with its definition "
+        "from the source (psql's \\dD+ shows it), for example CREATE DOMAIN "
+        "app.email_address AS text CHECK (...)."
+    ), f.recommendation
+    assert "change the column to the domain's base type in Schema Conversion" in f.recommendation
+
+
+def test_domain_over_cube_stays_unsupported() -> None:
+    """A domain over a type Aurora DSQL lacks cannot be created there (earthdistance's earth
+    is a domain over the extension type cube): still UNSUPPORTED, now saying why."""
+    f = _type_finding(_domain("ea", "earth", "cube"))
+    assert f.classification is Classification.UNSUPPORTED
+    assert (
+        'column "ea" of type earth (a domain over cube, which Aurora DSQL does not support, '
+        "so the domain cannot be created there)"
+    ) in f.risk, f.risk
+    # Aurora DSQL has CREATE DOMAIN: the no-CREATE-TYPE suffix is for enums, composites
+    # and ranges only.
+    assert "no CREATE TYPE" not in f.risk
+    assert "change the column's type in Schema Conversion (for example to text)" in (
+        f.recommendation
+    ), f.recommendation
+    assert "Aurora DSQL supports CREATE DOMAIN, so this column can keep its type" not in (
+        f.recommendation
+    )
+
+
+def test_domain_over_money_names_the_stand_in_to_change_to() -> None:
+    f = _type_finding(_domain("price", "app.price", "money"))
+    assert f.classification is Classification.UNSUPPORTED
+    assert "a domain over money, which Aurora DSQL does not support" in f.risk
+    assert "(for example to numeric(23,4))" in f.recommendation, f.recommendation
+
+
+def test_domain_over_a_domain_names_both() -> None:
+    """base_type is read one level deep, so a domain over a domain carries the inner
+    domain's NAME as its base: a type this tool did not read. It stays UNSUPPORTED and
+    says what to do in either case."""
+    f = _type_finding(_domain("work_email", "app.work_email", "app.email"))
+    assert f.classification is Classification.UNSUPPORTED
+    assert (
+        "(a domain over app.email, a type this tool did not read: if app.email is itself a "
+        "domain over a type Aurora DSQL supports, create both domains there, app.email "
+        "first, before you apply; otherwise change the column's type in Schema Conversion)"
+    ) in f.risk, f.risk
+    assert "no CREATE TYPE" not in f.risk
+
+
+def test_domain_plus_composite_is_unsupported_and_names_both() -> None:
+    f = _type_finding(
+        _domain("email", "app.email_address", "text"),
+        ColumnDef(name="addr", mysql_type="app.address", type_kind="composite"),
+    )
+    assert f.classification is Classification.UNSUPPORTED
+    assert 'column "addr" of type app.address (a user-defined composite type)' in f.risk
+    # The composite is what has no CREATE TYPE; the domain is named as an action.
+    assert "Aurora DSQL has no CREATE TYPE" in f.risk
+    assert '"email" (app.email_address, a domain over text)' in f.risk
+    assert 'column "email"' not in f.risk  # not listed among the rejected columns
+    assert "CREATE DOMAIN app.email_address AS text CHECK (...)" in f.recommendation
+    assert "addr:" in f.recommendation
+
+
+def test_domain_plus_a_retyped_column_is_manual_with_both_parts() -> None:
+    f = _type_finding(
+        _domain("email", "app.email_address", "text"), ColumnDef(name="tags", mysql_type="text[]")
+    )
+    assert f.classification is Classification.MANUAL
+    assert f.effort is EffortLevel.MEDIUM
+    assert '"tags" (text[] -> jsonb)' in f.risk
+    assert '"email" (app.email_address, a domain over text)' in f.risk
+    assert f.recommendation.startswith("tags: ")
+    assert "CREATE DOMAIN app.email_address AS text" in f.recommendation
+
+
+def test_a_unique_domain_column_is_offered_as_the_key_to_promote() -> None:
+    """unkeyable_columns judges a domain by its base type, so a NOT NULL unique domain over
+    text is the natural key NO_PRIMARY_KEY names; one over jsonb still is not."""
+    from dsql_migrator.core.models import IndexDef
+
+    def recommendation(base: str) -> str:
+        table = TableDef(
+            name="app.accounts",
+            columns=[_domain("email", "app.email_address", base, nullable=False)],
+            indexes=[IndexDef(name="accounts_email_key", columns=["email"], unique=True)],
+        )
+        report = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(
+            SourceInventory(tables=[table])
+        )
+        (item,) = report.items
+        (concern,) = [c for c in item.concerns if c.rule_id == "NO_PRIMARY_KEY"]
+        return concern.recommendation
+
+    assert "accounts_email_key (email) already identifies each row" in recommendation("text")
+    assert "accounts_email_key" not in recommendation("jsonb")

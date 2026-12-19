@@ -65,8 +65,9 @@ PostgreSQL-16 のワイヤプロトコルを話すため DSQL により近いも
       自分で見つける必要はありません — **Evaluation** がそれぞれを推奨アクションとともに
       `AUTO` / `MANUAL` / `UNSUPPORTED` としてフラグします。**PostgreSQL ソース**では DSQL が格納できない
       PG 固有のカラム型も扱います: 大半は同じデータを保持できる型に置き換えて（配列 → `jsonb`、
-      `money` → `numeric`、`enum` → `text`）確認を促し、代わりの型がないもの（composite、domain、
-      pgvector などの拡張型）だけが `UNSUPPORTED` です。データをロードする前に、`UNSUPPORTED` 項目を
+      `money` → `numeric`、`enum` → `text`）確認を促し、代わりの型がないもの（composite、
+      pgvector などの拡張型）だけが `UNSUPPORTED` です。domain は `MANUAL` です: 先に Aurora DSQL で
+      作成してください。データをロードする前に、`UNSUPPORTED` 項目を
       解決し、`MANUAL` 項目を判断してください。
       → [第 2 章](02-evaluation-and-schema-conversion.md), [第 6 章](06-limitations.md)
 

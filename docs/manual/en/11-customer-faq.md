@@ -305,8 +305,9 @@ DSQL pass-through**: the types Aurora DSQL supports carry over **verbatim**. A t
 no equivalent is re-typed where a stand-in keeps the value (arrays → `jsonb` or a child
 table; `money` → `numeric(23,4)`; `enum`, geometric, `xml`, `bit`, `tsvector` and `range`
 types → `text`), with a warning, and graded **MANUAL** (the application adapts). A
-composite type, a domain, or an extension type such as pgvector has no stand-in and is
-**UNSUPPORTED** until you remodel it. `STORED` generated columns are **preserved**;
+composite type or an extension type such as pgvector has no stand-in and is
+**UNSUPPORTED** until you remodel it; a domain is **MANUAL**: create it on Aurora DSQL
+first. `STORED` generated columns are **preserved**;
 `VIRTUAL` ones become ordinary columns and must be recomputed in the application.
 
 **Q20. What happens to foreign keys, triggers, and stored procedures?**

@@ -2086,3 +2086,161 @@ def test_an_array_default_is_judged_by_what_the_column_becomes() -> None:
     assert emitted is None and "'[\"user\"]'::jsonb" in reason
     emitted, reason = resolve("integer[]", "ARRAY[0, 0]")
     assert emitted is None and "becomes jsonb" in reason
+
+
+# --- v0.1.593 A4: a domain is judged by its base type ---------------------------------
+
+
+def _domain_col(name: str, typ: str, base: str, nullable: bool = False) -> ColumnDef:
+    return ColumnDef(
+        name=name, mysql_type=typ, type_kind="domain", base_type=base, nullable=nullable
+    )
+
+
+def _convert_pg(*columns: ColumnDef, primary_key=("id",), indexes=()):
+    table = TableDef(
+        name="app.t",
+        columns=[_col("id", "bigint", False), *columns]
+        if "id" in primary_key
+        else list(columns),
+        primary_key=list(primary_key),
+        indexes=list(indexes),
+    )
+    return SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table)
+
+
+def test_a_domain_over_text_column_is_manual_with_its_type_kept() -> None:
+    r = _convert_pg(_domain_col("email", "app.email_address", "text"))
+    (note,) = [w for w in r.warnings if w.column_name == "email"]
+    assert note.classification is Classification.MANUAL
+    assert note.message == unsupported_dsql_reason("app.email_address", type_kind="domain")
+    assert '"email" app.email_address NOT NULL' in r.target_ddl, r.target_ddl
+
+
+def test_a_unique_index_on_a_domain_over_text_is_emitted() -> None:
+    """Live: CREATE UNIQUE INDEX ASYNC on a domain-over-text column builds. It was skipped
+    with a note calling the domain a type Aurora DSQL does not support."""
+    from dsql_migrator.core.models import IndexDef
+
+    r = _convert_pg(
+        _domain_col("email", "app.email_address", "text"),
+        indexes=[IndexDef(name="ux_email", columns=["email"], unique=True)],
+    )
+    assert any(
+        d.startswith("CREATE UNIQUE INDEX ASYNC") and "ux_email" in d for d in r.index_ddls
+    ), r.index_ddls
+    assert not any("NOT emitted" in w.message for w in r.warnings), r.warnings
+
+
+def test_a_domain_over_a_type_aurora_dsql_lacks_stays_unsupported() -> None:
+    r = _convert_pg(_domain_col("ea", "earth", "cube", nullable=True))
+    (note,) = [w for w in r.warnings if w.column_name == "ea"]
+    assert note.classification is Classification.UNSUPPORTED
+    assert note.message == (
+        "'earth' is a domain over cube, which Aurora DSQL does not support, so the domain "
+        "cannot be created there: change the column's type in Schema Conversion (for "
+        "example to text) before you apply."
+    )
+
+
+@pytest.mark.parametrize("base", ["jsonb", "bytea"])
+def test_an_index_on_a_domain_over_an_unindexable_type_is_still_skipped(base: str) -> None:
+    """Live: an index on a domain over jsonb or bytea is refused at CREATE, as on the base
+    type. Lifting the domain exclusion must not emit it."""
+    from dsql_migrator.core.models import IndexDef
+
+    r = _convert_pg(
+        _domain_col("v", "app.v", base),
+        indexes=[IndexDef(name="ix_v", columns=["v"], unique=False)],
+    )
+    assert not any("ix_v" in d for d in r.index_ddls), r.index_ddls
+    (skip,) = [w for w in r.warnings if "ix_v" in w.message]
+    assert skip.classification is Classification.MANUAL
+    if base == "jsonb":
+        assert "ix_v (on v app.v (a domain over jsonb))" in skip.message, skip.message
+    else:
+        assert "bytea" in skip.message
+
+
+def test_a_primary_key_on_a_domain_over_bytea_is_bytea_key() -> None:
+    """Live: "datatype probe593.bin is not supported in a key" -- a domain over bytea is
+    refused in a key as bytea is."""
+    from dsql_migrator.core.assessor import CompatibilityAssessor
+    from dsql_migrator.core.models import SourceInventory
+
+    key = _domain_col("k", "app.bin", "bytea")
+    r = _convert_pg(key, _col("v", "text"), primary_key=("k",))
+    assert any(
+        "datatype bytea is not supported in a key" in w.message
+        and "primary key" in w.message
+        and w.classification is Classification.UNSUPPORTED
+        for w in r.warnings
+    ), r.warnings
+    table = TableDef(name="app.t", columns=[key, _col("v", "text")], primary_key=["k"])
+    report = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(
+        SourceInventory(tables=[table])
+    )
+    (item,) = report.items
+    assert item.classification is Classification.UNSUPPORTED
+    assert any(
+        c.rule_id == "BYTEA_KEY" and c.classification is Classification.UNSUPPORTED
+        for c in item.concerns
+    ), item.concerns
+
+
+def test_a_primary_key_on_a_domain_over_jsonb_is_unindexable() -> None:
+    from dsql_migrator.core.assessor import CompatibilityAssessor
+    from dsql_migrator.core.models import SourceInventory
+
+    key = _domain_col("k", "app.doc", "jsonb")
+    r = _convert_pg(key, primary_key=("k",))
+    (note,) = [w for w in r.warnings if "cannot index json" in w.message]
+    assert note.classification is Classification.UNSUPPORTED
+    assert "the primary key includes k app.doc (a domain over jsonb)" in note.message
+    table = TableDef(name="app.t", columns=[key], primary_key=["k"])
+    report = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(
+        SourceInventory(tables=[table])
+    )
+    (item,) = report.items
+    assert any(
+        c.rule_id == "PG_UNINDEXABLE_COLUMN" and c.classification is Classification.UNSUPPORTED
+        for c in item.concerns
+    ), item.concerns
+
+
+def test_a_key_on_a_domain_over_integer_is_sized_by_its_base_type() -> None:
+    """The CREATE names only the domain, which sized as an unknown type would be a false
+    "up to ~1025 bytes" key-size note on a 4-byte key."""
+    from dsql_migrator.core.models import IndexDef
+
+    r = _convert_pg(
+        _domain_col("id", "app.posint", "integer"),
+        _domain_col("code", "app.code", "character varying(20)"),
+        indexes=[IndexDef(name="ix_code", columns=["code"], unique=True)],
+    )
+    assert any("ix_code" in d for d in r.index_ddls), r.index_ddls
+    assert not any("bytes combined" in w.message for w in r.warnings), r.warnings
+
+
+def test_a_domain_column_can_lead_a_composite_key_by_its_base_type() -> None:
+    from dsql_migrator.core.converter import unkeyable_columns, validate_composite_leading_column
+    from dsql_migrator.ui.schema_conversion_apply import composite_leading_candidates
+
+    table = TableDef(
+        name="app.t",
+        columns=[
+            _col("id", "bigint", False),
+            _domain_col("tenant", "app.tenant_id", "integer"),
+            _domain_col("doc", "app.doc", "jsonb"),
+            _domain_col("blob", "app.bin", "bytea"),
+            _domain_col("ea", "earth", "cube"),
+        ],
+        primary_key=["id"],
+    )
+    assert composite_leading_candidates(table, is_postgres=True) == ["tenant"]
+    assert validate_composite_leading_column(table, "tenant", is_postgres=True) is None
+    assert unkeyable_columns(table, is_postgres=True) == {
+        "doc": "app.doc (a domain over jsonb)",
+        "blob": "app.bin (a domain over bytea)",
+        "ea": "earth",
+    }

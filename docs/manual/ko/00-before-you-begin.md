@@ -60,7 +60,8 @@ _언어: [English](../en/00-before-you-begin.md) | **한국어** | [日本語](.
       플래그합니다. **PostgreSQL 소스**의
       경우 DSQL이 저장할 수 없는 PG 전용 컬럼 타입도 다룹니다: 대부분은 같은 데이터를 담는 타입으로 바꿔
       (배열 → `jsonb`, `money` → `numeric`, `enum` → `text`) 검토하게 하고, 대체 타입이 없는
-      타입(composite, domain, pgvector 같은 확장 타입)만 `UNSUPPORTED`입니다. 데이터 적재 전에
+      타입(composite, pgvector 같은 확장 타입)만 `UNSUPPORTED`입니다. domain은 `MANUAL`입니다:
+      먼저 Aurora DSQL에 만드세요. 데이터 적재 전에
       `UNSUPPORTED` 항목을 해결하고 `MANUAL` 항목을 결정하세요.
       → [2장](02-evaluation-and-schema-conversion.md), [6장](06-limitations.md)
 

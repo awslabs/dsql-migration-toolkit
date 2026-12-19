@@ -294,8 +294,9 @@ CDC 싱크가 동일한 매핑을 따르므로, 어느 경로로 옮겨도 같�
 패스스루**입니다: Aurora DSQL이 지원하는 타입은 **그대로** 넘어갑니다. 대응이 없는 타입은 값을
 보존하는 대체 타입이 있으면 경고와 함께 바뀌고 **MANUAL**로 평가됩니다(애플리케이션이 맞춤): 배열 →
 `jsonb` 또는 자식 테이블; `money` → `numeric(23,4)`; `enum`, 기하(geometric), `xml`, `bit`,
-`tsvector`, `range` 타입 → `text`. composite 타입, domain, pgvector 같은 확장 타입은 대체
-타입이 없어 재모델링 전까지 **UNSUPPORTED**입니다. `STORED` 생성 컬럼은 **보존**되고, `VIRTUAL` 생성
+`tsvector`, `range` 타입 → `text`. composite 타입이나 pgvector 같은 확장 타입은 대체
+타입이 없어 재모델링 전까지 **UNSUPPORTED**입니다. domain은 **MANUAL**입니다: 먼저 Aurora DSQL에
+만드세요. `STORED` 생성 컬럼은 **보존**되고, `VIRTUAL` 생성
 컬럼은 일반 컬럼이 되어 애플리케이션에서 다시 계산해야 합니다.
 
 **Q20. 외래 키, 트리거, 저장 프로시저는 어떻게 되나요?**

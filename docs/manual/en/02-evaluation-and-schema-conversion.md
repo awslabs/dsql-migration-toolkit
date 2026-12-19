@@ -187,8 +187,8 @@ in short (the full mappings are in [§2.3](#23-type-mapping-reference)):
 | | MySQL source | PostgreSQL source |
 |---|---|---|
 | What changes | Each type is mapped to an Aurora DSQL type: `TINYINT(1)` → `boolean`, `DATETIME` → `timestamp`, `BLOB` → `bytea`, `ENUM` → `text` with a CHECK. | Most types stay as they are. A type Aurora DSQL lacks is changed to one that holds the same data: an array → `jsonb`, `money` → `numeric(23,4)`, `xml` → `text`. |
-| Review needed | `TINYINT(1)`, `BIT`, `YEAR`, `TIME`, `ENUM`/`SET`, spatial types, `MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`, case-insensitive collations | `numeric` with no precision, every changed type, `bytea`/`json`/`jsonb`, an over-long `varchar(n)`/`char(n)`, collations other than `C` |
-| Unsupported | — | Composite types, domains, user-defined ranges, extension types (`citext`, `hstore`, PostGIS, pgvector), system types (`oid`, `pg_lsn`, …) |
+| Review needed | `TINYINT(1)`, `BIT`, `YEAR`, `TIME`, `ENUM`/`SET`, spatial types, `MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`, case-insensitive collations | `numeric` with no precision, every changed type, `bytea`/`json`/`jsonb`, an over-long `varchar(n)`/`char(n)`, collations other than `C`, a domain (create it first) |
+| Unsupported | — | Composite types, a domain over a type Aurora DSQL lacks, user-defined ranges, extension types (`citext`, `hstore`, PostGIS, pgvector), system types (`oid`, `pg_lsn`, …) |
 | Full mapping | [MySQL → Aurora DSQL](#mysql--aurora-dsql) | [PostgreSQL → Aurora DSQL](#postgresql--aurora-dsql) |
 
 The rest of what the conversion does:
@@ -581,7 +581,8 @@ such a non-key column: `NON_KEY_SEQUENCE`).
 |---|---|---|---|---|
 | A user-defined enum (`CREATE TYPE … AS ENUM`) | `text`, with a CHECK on the values | MANUAL `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL has no `CREATE TYPE`. The CHECK keeps the allowed values and a default is kept as text; sorting becomes alphabetical instead of the enum's order. |
 | A composite type (`CREATE TYPE … AS (…)`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives NULL | Aurora DSQL has no `CREATE TYPE`. Change the column to `text` in Schema Conversion (Full Load then copies the value's text form, such as `(1,abc)`). |
-| A domain (`CREATE DOMAIN`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL supports domains, but the tool does not create them: create the domain on Aurora DSQL first, or change the column to the domain's base type (and its CHECK) in Schema Conversion. CDC treats the column as its base type. |
+| A domain (`CREATE DOMAIN`) | As on the source | MANUAL `PG_UNSUPPORTED_TYPE` | — | The tool does not create domains: create the domain on Aurora DSQL before you apply (copy its definition from the source with `\dD+`), or change the column to the domain's base type (and its CHECK) in Schema Conversion. CDC treats the column as its base type. |
+| A domain over a type Aurora DSQL lacks (`CREATE DOMAIN … AS cube`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives NULL | The domain cannot be created on Aurora DSQL: change the column's type in Schema Conversion (for example to `text`). A domain over another domain is graded the same way: if the inner one is over a type Aurora DSQL supports, create both there before you apply. |
 | `int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | Kept in its text form (`[1,5)`); range operators (`@>`, `&&`) and functions (`lower()`, `upper()`) no longer apply. |
 | `int4multirange`, `int8multirange`, `nummultirange`, `tsmultirange`, `tstzmultirange`, `datemultirange` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | Arrives NULL | As for ranges (text form `{[1,3),[5,7)}`). |
 | A user-defined range (`CREATE TYPE … AS RANGE`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives NULL | Change the column to `text` in Schema Conversion. |
@@ -606,8 +607,8 @@ another collation (`PG_COLLATION_DROPPED`), or a database whose default collatio
 although every value migrates exactly.
 
 **Columns Aurora DSQL cannot index.** A `bytea`, `json`, `jsonb`, `interval` or
-`time with time zone` column, and an array (now `jsonb`), cannot be part of a primary key
-or index: a primary key over one makes the table fail to apply, and an index over one is
+`time with time zone` column, a domain over one of them, and an array (now `jsonb`), cannot
+be part of a primary key or index: a primary key over one makes the table fail to apply, and an index over one is
 not created (`BYTEA_KEY`, `PG_UNINDEXABLE_COLUMN`).
 
 ---
@@ -685,7 +686,7 @@ section.
 | Finding | What to do |
 |---|---|
 | Row-level security (`PG_ROW_LEVEL_SECURITY`) | After cut over every role that reaches the table reaches every row: enforce the policies in the application (the finding lists them). Migrate as a user that reads every row (a superuser, a role with `BYPASSRLS`, or the owner of a table that is not `FORCE ROW LEVEL SECURITY`), or the load stops on that table. |
-| A column type with no stand-in (`PG_UNSUPPORTED_TYPE`) | A composite type, a domain, an extension type (`citext`, `hstore`, PostGIS, pgvector) or a system type: change the column's target type in Schema Conversion (for example to `text`) before applying. |
+| A column type with no stand-in (`PG_UNSUPPORTED_TYPE`) | A composite type, a domain over a type Aurora DSQL lacks, an extension type (`citext`, `hstore`, PostGIS, pgvector) or a system type: change the column's target type in Schema Conversion (for example to `text`) before applying. |
 | A user-defined aggregate or window function (`PROC_PLPGSQL`) | Aurora DSQL has neither: compute it in a query, with the built-in aggregate and window functions, or in the application. |
 
 **Changes or refuses data** (Review needed)
@@ -701,6 +702,7 @@ section.
 |---|---|
 | A `serial` or identity column that is not the key (`NON_KEY_SEQUENCE`) | It has no generator on the target, so an `INSERT` that leaves it out is refused (`23502`), or stores NULL in a nullable column. Have the application supply the value, or declare the column `bigint GENERATED BY DEFAULT AS IDENTITY` in the target DDL before applying (its type cannot change later) and restart it past the loaded values before cut over. |
 | A sequence no column owns (`PG_STANDALONE_SEQUENCE`) | It is not created. Create it before cut over (the finding gives the statement), and move it past the source's last value at cut over: the tool does not sync it ([§10.3](10-conclusion.md#103-the-cut-over-switching-your-application-to-dsql)). |
+| A domain column (`PG_UNSUPPORTED_TYPE`) | The tool does not create domains: create each one on Aurora DSQL before you apply, or change the column to the domain's base type and its CHECK in Schema Conversion. |
 | Rules Aurora DSQL cannot enforce as declared (`PG_EXCLUSION_CONSTRAINT`, `PG_TEMPORAL_KEY`, `PG_FK_PERIOD`) | An `EXCLUDE` constraint, a `WITHOUT OVERLAPS` key and a `FOREIGN KEY … PERIOD` are not enforced after cut over: enforce the rule in the application, or change the design. For a large table with a `WITHOUT OVERLAPS` primary key, add a btree index on its key columns on the source before loading. |
 | A `DEFERRABLE` primary or unique key (`PG_DEFERRABLE_KEY`) | It is checked at once, so a write that briefly gives two rows one key value (swapping or renumbering) fails. With CDC, such a primary key cannot be the table's `REPLICA IDENTITY`: a table left at `REPLICA IDENTITY DEFAULT` fails the CDC prerequisite check until you re-create the key `NOT DEFERRABLE` on the source or set the table `REPLICA IDENTITY FULL`. |
 | An installed extension (`PG_EXTENSION_UNSUPPORTED`) | Aurora DSQL has no extensions: replace the application's calls to it (`gen_random_uuid()` is built in). |
