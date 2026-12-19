@@ -270,6 +270,34 @@ def test_a_truncate_trigger_is_review_needed_with_delete_trigger_advice() -> Non
     assert "one whose function is not PL/pgSQL" not in plain.recommendation
 
 
+def test_a_truncate_trigger_is_told_its_delete_trigger_fires_on_every_delete() -> None:
+    """Step 16 review follow-up. FAILS WITHOUT THE FIX: the advice named two differences of
+    the statement-level DELETE trigger (once per batch; row-level DELETE triggers fire) but
+    not the biggest one: it fires on every DELETE, including the application's ordinary
+    deletes, which TRUNCATE never covered. A ``BEFORE TRUNCATE`` guard that raises, moved to
+    ``BEFORE DELETE``, would refuse every DELETE (Aurora DSQL has no TRUNCATE, so it needs no
+    replacement at all). Read by the real collector, graded by the real assessor."""
+    (trigger,) = _triggers([{"name": "audit_log.no_wipe", "on_truncate": True}])
+    by_name = _pg_items(SourceInventory(tables=[_table()], triggers=[
+        trigger.model_copy(update={"name": f"app.{trigger.name}"})
+    ]))
+    recommendation = by_name["app.audit_log.no_wipe"].recommendation
+    assert recommendation.startswith(
+        "A trigger that only refuses TRUNCATE needs no replacement: Aurora DSQL has no "
+        "TRUNCATE to refuse. Otherwise, "
+    )
+    assert (
+        "The trigger also fires on every other DELETE, not only on the deletes that empty "
+        "the table in place of TRUNCATE: make its logic act only on those (an AFTER trigger "
+        "can check that the table is now empty), or run that logic from the application "
+        "where it empties the table. "
+    ) in recommendation
+    # TRIGGER_TIMING's "Create it" still follows a sentence about the DELETE trigger.
+    assert recommendation.endswith("the table. " + TRIGGER_TIMING)
+    # The same words reach Schema Conversion's note on it and the conversion report.
+    assert truncate_trigger_finding_texts()[1] == recommendation
+
+
 def test_a_plain_pg_trigger_covers_a_trigger_function_the_tool_never_lists() -> None:
     """Step 15 review follow-up. FAILS WITHOUT THE FIX: the routine collector leaves out an
     extension's functions (lo_manage, moddatetime...) and reads only the swept schemas, so a
@@ -449,6 +477,31 @@ _TRUNCATE_ROW = {
 }
 _CUT_OVER = {"en": "at cut over for a CDC migration", "ko": "cut over 시점에",
              "ja": "カットオーバー時に"}
+# The TRUNCATE trigger row's caveats (step 16 review follow-up): a DELETE trigger fires on
+# every DELETE, so it acts only on the deletes that empty the table; a trigger that only
+# refuses TRUNCATE needs no replacement.
+_EVERY_DELETE = {
+    "en": "The trigger also fires on every other `DELETE`, not only on the deletes that "
+    "empty the table in place of `TRUNCATE`: make its logic act only on those",
+    "ko": "또한 이 트리거는 `TRUNCATE` 대신 테이블을 비우는 삭제뿐 아니라 다른 모든 `DELETE`에서도 "
+    "실행되므로, 그 로직이 테이블을 비우는 삭제에서만 동작하게 하거나",
+    "ja": "また、このトリガーは `TRUNCATE` の代わりにテーブルを空にする削除だけでなく、ほかのすべての "
+    "`DELETE` でも起動します: そのロジックがテーブルを空にする削除のときだけ動作するようにするか",
+}
+_ONLY_REFUSES = {
+    "en": "A trigger that only refuses `TRUNCATE` needs no replacement.",
+    "ko": "`TRUNCATE`를 막기만 하는 트리거는 다시 만들 필요가 없습니다.",
+    "ja": "`TRUNCATE` を拒否するだけのトリガーは、作り直す必要はありません。",
+}
+# Chapter 6's sentence on a TRUNCATE trigger, in the Review needed triggers row.
+_LIMITS_EVERY_DELETE = {
+    "en": "is re-created as a statement-level `DELETE` trigger that acts only on the "
+    "deletes that empty the table, since a `DELETE` trigger fires on every `DELETE`",
+    "ko": "문장 단위 `DELETE` 트리거로 다시 만들되, `DELETE` 트리거는 모든 `DELETE`에서 "
+    "실행되므로 테이블을 비우는 삭제에서만 동작하게 합니다",
+    "ja": "文レベルの `DELETE` トリガーとして作り直し、`DELETE` トリガーはすべての `DELETE` で"
+    "起動するので、テーブルを空にする削除のときだけ動作するようにします",
+}
 # Chapter 6's Blocks row, first cell.
 _LIMITS_LANGUAGE = {
     "en": "or functions and procedures in a language other than SQL or PL/pgSQL",
@@ -500,6 +553,33 @@ def test_the_findings_reference_names_both(language: str) -> None:
     for present in ("`FOR EACH STATEMENT`", "`OR TRUNCATE`", f"{MAX_BATCH_ROWS:,}",
                     _CUT_OVER[language]):
         assert present in row, (language, present)
+
+
+@pytest.mark.parametrize("language", _LANGUAGES)
+def test_the_truncate_trigger_row_says_a_delete_trigger_fires_on_every_delete(
+    language: str,
+) -> None:
+    """Step 16 review follow-up. FAILS WITHOUT THE FIX: section 2.4's TRUNCATE trigger row
+    named only two differences of the DELETE trigger (once per batch; row-level DELETE
+    triggers fire), not that it fires on every DELETE, and never said a trigger that only
+    refuses TRUNCATE needs no replacement. Section 6.1's sentence names the first too."""
+    chapter = _manual_chapter(language, "02-evaluation-and-schema-conversion.md")
+    postgres = chapter.split("## 2.4", 1)[1].split(_POSTGRES_ONLY[language], 1)[1]
+    _blocks, review = _under(postgres.split("#### ", 1)[0], "(Unsupported)",
+                             "(Review needed)")
+    row = review.split(_TRUNCATE_ROW[language], 1)[1].split(" | | ", 1)[0]
+    assert _EVERY_DELETE[language] in row, language
+    assert _ONLY_REFUSES[language] in row, language
+    # Evaluation's own words carry both (the facts the row is pinned to).
+    recommendation = truncate_trigger_finding_texts()[1]
+    assert "fires on every other DELETE" in recommendation
+    assert "A trigger that only refuses TRUNCATE needs no replacement" in recommendation
+
+    limits = _manual_chapter(language, "06-limitations.md")
+    limits = limits.split("## 6.1", 1)[1].split("## 6.2", 1)[0]
+    _blocks, review = _under(limits, "(**Unsupported**)", "(**Review needed**)")
+    (triggers,) = [r for r in review.split(" | | ") if "`TRIGGER_UNSUPPORTED`" in r]
+    assert _LIMITS_EVERY_DELETE[language] in triggers, language
 
 
 @pytest.mark.parametrize("language", _LANGUAGES)

@@ -3060,16 +3060,23 @@ def test_generate_ddl_counts_a_truncate_trigger_and_a_routine_in_another_languag
         "Not migrated by this tool: 1 trigger(s), 1 TRUNCATE trigger(s), 1 routine(s) with "
         "no Aurora DSQL form (re-create the triggers on Aurora DSQL by hand, a trigger only "
         "after the data load, at cut over for a CDC migration; TRUNCATE triggers have no "
-        "Aurora DSQL form: put their logic in a statement-level DELETE trigger; aggregates, "
-        "window functions and routines in other languages have no Aurora DSQL form)"
+        "Aurora DSQL form: put their logic in a statement-level DELETE trigger that acts "
+        "only on the deletes that empty the table (it fires on every DELETE), re-create one "
+        "that also fires on other events for them without OR TRUNCATE, and skip one that "
+        "only refuses TRUNCATE; aggregates, window functions and routines in other "
+        "languages have no Aurora DSQL form)"
     ) in text
+    assert text.count("only after the data load") == 1
 
-    # A TRUNCATE trigger alone still gets the trigger timing, once.
+    # A TRUNCATE trigger alone still gets the trigger timing, once, as its own advice.
     alone = generate_ddl_summary({"converted": 1, "truncate_triggers": 2})
     assert alone.endswith(
         "Not migrated by this tool: 2 TRUNCATE trigger(s) (TRUNCATE triggers have no "
-        "Aurora DSQL form: put their logic in a statement-level DELETE trigger, a trigger "
-        "only after the data load, at cut over for a CDC migration)"
+        "Aurora DSQL form: put their logic in a statement-level DELETE trigger that acts "
+        "only on the deletes that empty the table (it fires on every DELETE), re-create one "
+        "that also fires on other events for them without OR TRUNCATE, and skip one that "
+        "only refuses TRUNCATE; create a trigger only after the data load, at cut over for "
+        "a CDC migration)"
     )
 
 
@@ -3092,7 +3099,10 @@ def test_not_migrated_banner_names_a_truncate_trigger_and_a_routine_in_another_l
     assert "triggers and routines" not in body
     assert (
         " Aurora DSQL has no TRUNCATE: put a TRUNCATE trigger's logic in a statement-level "
-        "DELETE trigger. Create a trigger only after the data load (at cut over for a CDC "
+        "DELETE trigger that acts only on the deletes that empty the table (a DELETE "
+        "trigger fires on every DELETE). A TRUNCATE trigger that also fires on other events "
+        "is re-created for them without OR TRUNCATE; one that only refuses TRUNCATE needs "
+        "no replacement. Create a trigger only after the data load (at cut over for a CDC "
         "migration)"
     ) in body
     assert body.count("Create a trigger only after the data load") == 1
@@ -3110,10 +3120,52 @@ def test_not_migrated_banner_names_a_truncate_trigger_and_a_routine_in_another_l
     assert alone == (
         "1 TRUNCATE trigger(s) are not shown below: this tool does not migrate them. "
         "Aurora DSQL has no TRUNCATE: put a TRUNCATE trigger's logic in a statement-level "
-        "DELETE trigger. Create a trigger only after the data load (at cut over for a CDC "
+        "DELETE trigger that acts only on the deletes that empty the table (a DELETE "
+        "trigger fires on every DELETE). A TRUNCATE trigger that also fires on other events "
+        "is re-created for them without OR TRUNCATE; one that only refuses TRUNCATE needs "
+        "no replacement. Create a trigger only after the data load (at cut over for a CDC "
         "migration): the copied rows already hold what the source trigger did, so a "
         "trigger created earlier applies it again."
     )
+
+
+def test_a_truncate_trigger_on_other_events_too_is_told_to_keep_them_and_act_only_on_a_wipe() -> None:
+    """v0.1.594 step 16 review follow-up. FAILS WITHOUT THE FIX, both ways:
+
+    * ``AFTER INSERT OR TRUNCATE`` is marked a TRUNCATE trigger by the collector, so it
+      never counts among the plain triggers told to be re-created from their definitions;
+      the banner and the Generate summary said only to put its logic in a DELETE trigger,
+      and its INSERT firing was lost on the target.
+    * The replacement DELETE trigger fires on every DELETE, not only on the deletes that
+      empty the table (what TRUNCATE did), so a guard that refused TRUNCATE would refuse
+      every DELETE; neither text said so, nor that such a guard needs no replacement."""
+    from dsql_migrator.core.source_dialect.postgres import _pg_collect_triggers
+    from dsql_migrator.ui.schema_conversion import (
+        generate_ddl_event_data,
+        generate_ddl_summary,
+        not_migrated_notice,
+    )
+
+    from tests.test_source_dialect import _DispatchPgConnection
+
+    (trigger,) = _pg_collect_triggers(_DispatchPgConnection({"pg_trigger": lambda _p: [
+        {"name": "orders.t_ins_trunc", "on_truncate": True},
+    ]}), "app")
+    inventory = SourceInventory(tables=[TableDef(name="app.orders")], triggers=[trigger])
+    _header, body = not_migrated_notice(inventory, is_postgres=True)
+    summary = generate_ddl_summary(
+        generate_ddl_event_data([f"{TABLE_PREFIX}app.orders"], inventory)
+    )
+    assert "from their definitions" not in body
+    assert "re-created for them without OR TRUNCATE" in body
+    assert "re-create one that also fires on other events for them without OR TRUNCATE" in (
+        summary
+    )
+    for text in (body, summary):
+        assert "fires on every DELETE" in text, text
+        assert "acts only on the deletes that empty the table" in text, text
+    assert "one that only refuses TRUNCATE needs no replacement" in body
+    assert "skip one that only refuses TRUNCATE" in summary
 
 
 def test_not_migrated_seed_question_per_engine() -> None:

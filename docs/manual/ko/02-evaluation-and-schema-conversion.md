@@ -664,7 +664,7 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 | `DEFERRABLE` 기본 키나 유니크 키(`PG_DEFERRABLE_KEY`) | 즉시 검사되므로, 두 행이 잠시 같은 키 값을 갖게 하는 쓰기(값 맞바꾸기, 번호 다시 매기기)는 실패합니다. CDC를 쓰면 그런 기본 키는 테이블의 `REPLICA IDENTITY`가 될 수 없습니다: `REPLICA IDENTITY DEFAULT`인 테이블은 소스에서 키를 `NOT DEFERRABLE`로 다시 만들거나 테이블을 `REPLICA IDENTITY FULL`로 설정할 때까지 CDC 사전 요구사항 검사에서 실패합니다. |
 | 설치된 확장(`PG_EXTENSION_UNSUPPORTED`) | Aurora DSQL에는 확장(extension)이 없습니다: 애플리케이션의 확장 호출을 바꾸세요(`gen_random_uuid()`는 내장되어 있습니다). |
 | `FOR SHARE`나 `FOR NO KEY UPDATE`가 있는 뷰(`VIEW_ROW_LOCK_REWRITTEN`) | Aurora DSQL이 실행하는 `FOR UPDATE`로 만들어집니다: `40001`이 나면 트랜잭션 전체를 재시도하세요. `FOR SHARE`였고 같은 키를 가진 행이 존재하는지만 중요하다면 뷰의 타깃 DDL에 `FOR KEY SHARE`를 쓰세요. |
-| `TRUNCATE` 때 실행되는 트리거(`TRIGGER_UNSUPPORTED`) | Aurora DSQL에는 `TRUNCATE`가 없고 그런 트리거를 거부합니다: 그 로직을 같은 타이밍(`BEFORE`나 `AFTER`)의 문장 단위 `DELETE` 트리거(`FOR EACH STATEMENT`)에 넣으세요. 다른 이벤트에서도 실행되는 트리거라면 `OR TRUNCATE`를 빼고 다시 만듭니다. 트리거 함수를 먼저 만들고, 트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만드세요. 애플리케이션은 한 트랜잭션에 최대 3,000행씩 삭제하므로 이 트리거는 배치마다 한 번 실행되며, `DELETE`는 `TRUNCATE`와 달리 테이블의 행 단위 `DELETE` 트리거도 실행합니다. |
+| `TRUNCATE` 때 실행되는 트리거(`TRIGGER_UNSUPPORTED`) | Aurora DSQL에는 `TRUNCATE`가 없고 그런 트리거를 거부합니다. `TRUNCATE`를 막기만 하는 트리거는 다시 만들 필요가 없습니다. 그렇지 않다면 그 로직을 같은 타이밍(`BEFORE`나 `AFTER`)의 문장 단위 `DELETE` 트리거(`FOR EACH STATEMENT`)에 넣으세요. 다른 이벤트에서도 실행되는 트리거라면 `OR TRUNCATE`를 빼고 다시 만듭니다. 트리거 함수를 먼저 만들고, 트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만드세요. 애플리케이션은 한 트랜잭션에 최대 3,000행씩 삭제하므로 이 트리거는 배치마다 한 번 실행되며, `DELETE`는 `TRUNCATE`와 달리 테이블의 행 단위 `DELETE` 트리거도 실행합니다. 또한 이 트리거는 `TRUNCATE` 대신 테이블을 비우는 삭제뿐 아니라 다른 모든 `DELETE`에서도 실행되므로, 그 로직이 테이블을 비우는 삭제에서만 동작하게 하거나(`AFTER` 트리거라면 테이블이 이제 비었는지 확인할 수 있습니다), 그 로직을 애플리케이션이 테이블을 비우는 곳에서 실행하세요. |
 
 #### 조언, 그리고 불완전한 리포트
 

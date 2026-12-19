@@ -914,6 +914,19 @@ def test_conversion_activity_event_names_a_truncate_trigger() -> None:
         "trigger's logic in a statement-level DELETE trigger."
     ) in texts
     assert texts.count("only after the data load") == 1
+    # Step 16 review follow-up. FAILS WITHOUT THE FIX: the note never said the DELETE
+    # trigger fires on every DELETE (so it must act only on the deletes that empty the
+    # table), that a TRUNCATE trigger on other events too keeps them without OR TRUNCATE,
+    # or that one that only refuses TRUNCATE needs no replacement.
+    caveat = (
+        " Make that DELETE trigger act only on the deletes that empty the table, as it "
+        "fires on every DELETE. A TRUNCATE trigger that also fires on other events is "
+        "re-created for them without OR TRUNCATE; one that only refuses TRUNCATE needs no "
+        "replacement."
+    )
+    assert (
+        "put a TRUNCATE trigger's logic in a statement-level DELETE trigger." + caveat
+    ) in texts
 
     # A TRUNCATE trigger alone: no "Re-create the  on Aurora DSQL", and the timing is
     # given with its own advice.
@@ -934,7 +947,7 @@ def test_conversion_activity_event_names_a_truncate_trigger() -> None:
     assert (
         "Not migrated by this tool: 1 TRUNCATE trigger(s). Aurora DSQL has no TRUNCATE: put "
         "a TRUNCATE trigger's logic in a statement-level DELETE trigger, a trigger only "
-        "after the data load (at cut over for a CDC migration)."
+        "after the data load (at cut over for a CDC migration)." + caveat
     ) in texts2
 
 

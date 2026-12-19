@@ -922,19 +922,27 @@ def truncate_trigger_finding_texts() -> tuple[str, str]:
     Aurora DSQL has no TRUNCATE and refuses a TRUNCATE trigger (0A000), so the trigger
     cannot be re-created as it is; its logic moves to a statement-level DELETE trigger,
     which fires once per DELETE -- and the application deletes in batches of at most 3,000
-    rows -- and a DELETE also fires the table's row-level DELETE triggers. Still Review
-    needed (MANUAL), effort MEDIUM: the logic has an Aurora DSQL form, only the event
-    changes. Shared by Evaluation's ``TRIGGER_UNSUPPORTED`` and Schema Conversion's note on
-    the trigger."""
+    rows -- and a DELETE also fires the table's row-level DELETE triggers. It also fires on
+    the application's ordinary deletes, which TRUNCATE never covered, so its logic must act
+    only on the deletes that empty the table (or run from the application), and a trigger
+    that only refuses TRUNCATE needs no replacement at all. Still Review needed
+    (MANUAL), effort MEDIUM: the logic has an Aurora DSQL form, only the event changes.
+    Shared by Evaluation's ``TRIGGER_UNSUPPORTED`` and Schema Conversion's note on the
+    trigger."""
     return (
         "This tool does not migrate triggers, and this one fires on TRUNCATE, which has no "
         "Aurora DSQL form: Aurora DSQL has no TRUNCATE and refuses a TRUNCATE trigger.",
-        "On Aurora DSQL the application removes rows with DELETE, in transactions of at "
-        "most 3,000 rows, so put this trigger's logic in a statement-level DELETE trigger "
-        "with the same timing, created after its trigger function (a trigger that also "
-        "fires on other events is re-created without OR TRUNCATE). A statement-level "
-        "trigger then fires once per DELETE, so once per batch, and a DELETE also fires "
-        "the table's row-level DELETE triggers, which TRUNCATE did not. "
+        "A trigger that only refuses TRUNCATE needs no replacement: Aurora DSQL has no "
+        "TRUNCATE to refuse. Otherwise, on Aurora DSQL the application removes rows with "
+        "DELETE, in transactions of at most 3,000 rows, so put this trigger's logic in a "
+        "statement-level DELETE trigger with the same timing, created after its trigger "
+        "function (a trigger that also fires on other events is re-created without OR "
+        "TRUNCATE). A statement-level trigger then fires once per DELETE, so once per "
+        "batch, and a DELETE also fires the table's row-level DELETE triggers, which "
+        "TRUNCATE did not. The trigger also fires on every other DELETE, not only on the "
+        "deletes that empty the table in place of TRUNCATE: make its logic act only on "
+        "those (an AFTER trigger can check that the table is now empty), or run that logic "
+        "from the application where it empties the table. "
         + TRIGGER_TIMING,
     )
 

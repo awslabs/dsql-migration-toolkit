@@ -230,8 +230,10 @@ def build_reimplementation_chat_system(*, source_engine: str = "MySQL") -> str:
     one source effect missing from the stream (an InnoDB foreign-key cascade) and about
     events; a PostgreSQL prompt never names MySQL, and only it is told about the objects
     with no Aurora DSQL form as they are: a TRUNCATE trigger (``triggers_without_dsql_form``,
-    re-created as a statement-level DELETE trigger) and an aggregate, window function or
-    routine in a language other than SQL or PL/pgSQL (``routines_without_dsql_form``).
+    re-created as a statement-level DELETE trigger that acts only on the deletes that empty
+    the table, or not at all when it only refuses TRUNCATE) and an aggregate, window
+    function or routine in a language other than SQL or PL/pgSQL
+    (``routines_without_dsql_form``).
     """
     is_postgres = source_engine == "PostgreSQL"
     stream = "PostgreSQL's logical decoding" if is_postgres else "MySQL's row-based binlog"
@@ -271,7 +273,12 @@ def build_reimplementation_chat_system(*, source_engine: str = "MySQL") -> str:
         "timing (BEFORE or AFTER) instead, without OR TRUNCATE if it also fires on other "
         "events. The application deletes in transactions of at most 3,000 rows, so it "
         "fires once per DELETE batch, and a DELETE also fires the table's row-level "
-        "DELETE triggers, which TRUNCATE did not."
+        "DELETE triggers, which TRUNCATE did not. It also fires on every other DELETE, "
+        "not only on the deletes that empty the table in place of TRUNCATE: make its "
+        "logic act only on those (an AFTER trigger can check that the table is now "
+        "empty), or run that logic from the application where it empties the table. A "
+        "trigger that only refuses TRUNCATE needs no replacement: Aurora DSQL has no "
+        "TRUNCATE to refuse."
         if is_postgres
         else ""
     )

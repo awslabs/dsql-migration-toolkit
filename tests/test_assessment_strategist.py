@@ -248,6 +248,14 @@ def test_reimplementation_chat_names_truncate_triggers_and_other_language_routin
         "timing (BEFORE or AFTER) instead"
     ) in own
     assert "once per DELETE batch" in own and "at most 3,000 rows" in own
+    # Step 16 review follow-up. FAILS WITHOUT THE FIX: the DELETE trigger fires on every
+    # DELETE, not only on the deletes that empty the table; a guard that only refused
+    # TRUNCATE needs no replacement.
+    assert (
+        "It also fires on every other DELETE, not only on the deletes that empty the table "
+        "in place of TRUNCATE: make its logic act only on those"
+    ) in own
+    assert "A trigger that only refuses TRUNCATE needs no replacement" in own
     assert "rewrite it in PL/pgSQL" in own
     assert "get_source_object_detail shows which" in own
     # The lumped sentence is gone.
@@ -255,6 +263,7 @@ def test_reimplementation_chat_names_truncate_triggers_and_other_language_routin
     mysql = build_reimplementation_chat_system(source_engine="MySQL")
     assert "triggers_without_dsql_form" not in mysql
     assert "other than SQL or PL/pgSQL" not in mysql
+    assert "only refuses TRUNCATE" not in mysql and "every other DELETE" not in mysql
 
 
 def test_dsql_constraints_say_triggers_and_plpgsql_are_supported() -> None:

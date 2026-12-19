@@ -696,9 +696,9 @@ def build_ai_panel(
         Converted / Re-create by hand / Not supported breakdown bar + a note naming the
         source objects this tool does not migrate. Aurora DSQL supports triggers and
         SQL / PL/pgSQL routines, so those are re-created by hand (amber), a PostgreSQL
-        TRUNCATE trigger as a statement-level DELETE trigger; an event, or a PostgreSQL
-        aggregate / window function or routine in another language, has no Aurora DSQL
-        form (red). ``text`` stays the plain grounding line the AI sees. An event stored
+        TRUNCATE trigger as a statement-level DELETE trigger that acts only on the deletes
+        that empty the table; an event, or a PostgreSQL aggregate / window function or
+        routine in another language, has no Aurora DSQL form (red). ``text`` stays the plain grounding line the AI sees. An event stored
         before ``unsupported_routines`` or ``truncate_triggers`` existed reads it as 0."""
         converted = int(data.get("converted", 0) or 0)
         triggers = int(data.get("triggers", 0) or 0)
@@ -767,6 +767,11 @@ def build_ai_panel(
                             " Aurora DSQL has no TRUNCATE: put a TRUNCATE trigger's logic "
                             "in a statement-level DELETE trigger"
                             + ("." if triggers else _timing)
+                            + " Make that DELETE trigger act only on the deletes that "
+                            "empty the table, as it fires on every DELETE. A TRUNCATE "
+                            "trigger that also fires on other events is re-created for them "
+                            "without OR TRUNCATE; one that only refuses TRUNCATE needs no "
+                            "replacement."
                         )
                     if unsupported_routines:
                         _note += (

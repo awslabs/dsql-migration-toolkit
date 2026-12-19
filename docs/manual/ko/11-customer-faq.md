@@ -320,7 +320,8 @@ DML은 **추가 읽기**를 발생시키고, 동시 충돌은 재시도 가능�
 SQL이나 PL/pgSQL로), 도구는 이를 마이그레이션하지 않습니다: Evaluation이 각각을 **MANUAL**로 표시하고
 다시 만드는 방법을 알려 줍니다(PostgreSQL의 집계 함수나 윈도 함수, 그리고 SQL이나 PL/pgSQL이 아닌
 언어로 작성한 루틴은 Aurora DSQL에 대응하는 형태가 없으므로 **UNSUPPORTED**입니다. `TRUNCATE` 때
-실행되는 트리거는 Aurora DSQL에 `TRUNCATE`가 없으므로 문장 단위 `DELETE` 트리거로 다시 만듭니다).
+실행되는 트리거는 Aurora DSQL에 `TRUNCATE`가 없으므로 테이블을 비우는 삭제에서만 동작하는 문장 단위
+`DELETE` 트리거로 다시 만듭니다).
 MySQL의 것은 PL/pgSQL로 다시 작성하고, PostgreSQL의 것은 대개 그 정의로 그대로 다시 만들 수 있습니다.
 트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 최종
 드레인 후 cut over 시점에) 만드세요: 복사된 행에는 소스 트리거가 한 일이 이미 담겨 있으므로, 도구가

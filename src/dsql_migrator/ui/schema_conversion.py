@@ -3480,9 +3480,10 @@ def not_migrated_notice(
     The body says what to do with each kind, in the words Evaluation's findings use: a
     trigger or routine is re-created by hand (a MySQL one rewritten in PL/pgSQL, a
     PostgreSQL one from its definition), a TRUNCATE trigger as a statement-level DELETE
-    trigger, any trigger only after the data load; an aggregate or window function, a
-    routine in a language other than SQL or PL/pgSQL, and an event have no Aurora DSQL
-    form."""
+    trigger that acts only on the deletes that empty the table (one that only refuses
+    TRUNCATE needs none), any trigger only after the data load; an aggregate or window
+    function, a routine in a language other than SQL or PL/pgSQL, and an event have no
+    Aurora DSQL form."""
     counts = _not_migrated_counts(inventory)
     parts = _not_migrated_parts(counts)
     if not parts:
@@ -3503,7 +3504,10 @@ def not_migrated_notice(
     if counts["truncate_triggers"]:
         body += (
             " Aurora DSQL has no TRUNCATE: put a TRUNCATE trigger's logic in a "
-            "statement-level DELETE trigger."
+            "statement-level DELETE trigger that acts only on the deletes that empty the "
+            "table (a DELETE trigger fires on every DELETE). A TRUNCATE trigger that also "
+            "fires on other events is re-created for them without OR TRUNCATE; one that "
+            "only refuses TRUNCATE needs no replacement."
         )
     if counts["triggers"] or counts["truncate_triggers"]:
         body += (
@@ -3585,12 +3589,19 @@ def generate_ddl_summary(data: dict) -> str:
                 + (timing if data.get("triggers") else "")
             )
         if data.get("truncate_triggers"):
-            # The trigger timing is given once: here when no plain trigger gave it above.
             advice.append(
                 "TRUNCATE triggers have no Aurora DSQL form: put their logic in a "
-                "statement-level DELETE trigger"
-                + ("" if data.get("triggers") else timing)
+                "statement-level DELETE trigger that acts only on the deletes that empty "
+                "the table (it fires on every DELETE), re-create one that also fires on "
+                "other events for them without OR TRUNCATE, and skip one that only refuses "
+                "TRUNCATE"
             )
+            if not data.get("triggers"):
+                # The trigger timing is given once: here when no plain trigger gave it.
+                advice.append(
+                    "create a trigger only after the data load, at cut over for a CDC "
+                    "migration"
+                )
         if data.get("unsupported_routines"):
             advice.append(
                 "aggregates, window functions and routines in other languages have no "

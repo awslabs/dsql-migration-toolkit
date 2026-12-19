@@ -503,6 +503,21 @@ def test_list_unsupported_objects_names_truncate_triggers_and_other_language_rou
         "lacks: put its logic in a statement-level DELETE trigger with the same timing"
     ) in note
     assert "at most 3,000 rows" in note
+    # Step 16 review follow-up. FAILS WITHOUT THE FIX: the note never said the DELETE
+    # trigger fires on every DELETE (so its logic must act only on the deletes that empty
+    # the table), nor what to do with one that also fires on INSERT, UPDATE or DELETE, or
+    # with one that only refuses TRUNCATE. Worded without "event", so the PostgreSQL note
+    # still never reads like a MySQL scheduled event.
+    assert (
+        "It also fires on every other DELETE, so make it act only on the deletes that "
+        "empty the table (an AFTER trigger can check that the table is now empty), or run "
+        "that logic from the application where it empties the table."
+    ) in note
+    assert (
+        "Such a trigger that also fires on INSERT, UPDATE or DELETE is re-created for "
+        "those without OR TRUNCATE; one that only refuses TRUNCATE needs no replacement."
+    ) in note
+    assert "event" not in note.lower()
     assert (
         "rewrite a function or procedure in a language other than SQL or PL/pgSQL in "
         "PL/pgSQL, or move its logic to the application"
