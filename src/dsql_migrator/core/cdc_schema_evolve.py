@@ -81,6 +81,7 @@ from dsql_migrator.core.cdc_catalog_drift import (
 from dsql_migrator.core.converter import map_mysql_type
 from dsql_migrator.core.converter_postgres import (
     clamp_pg_numeric,
+    pg_is_unbounded_varchar,
     unsupported_dsql_reason,
 )
 from dsql_migrator.core.models import SourceType
@@ -262,13 +263,15 @@ def _resolve_target_type(
     ``target_type`` / ``skip_reason`` is set. MySQL types go through the shared
     ``map_mysql_type`` remap; a PostgreSQL type is near-identity (it IS a PG type
     already), so it is emitted verbatim except that a DSQL-unsupported PG type is
-    skipped (never approximated) and an over-precise numeric is clamped with a note --
-    mirroring the converter's PG table path.
+    skipped (never approximated), a varchar with no length is added as text and an
+    over-precise numeric is clamped with a note -- mirroring the converter's PG table path.
     """
     if source_engine is SourceType.POSTGRES:
         reason = unsupported_dsql_reason(source_type_str)
         if reason is not None:
             return None, None, reason
+        if pg_is_unbounded_varchar(source_type_str):
+            return "text", _ADDED_UNBOUNDED_VARCHAR_WARNING, None
         clamped, clamp_note = clamp_pg_numeric(source_type_str)
         return clamped, clamp_note, None
     try:
@@ -295,6 +298,13 @@ _ADDED_ENUM_WARNING = (
 )
 # Deliberately names no reload: the warning is shown for every migration type, and CDC only
 # has no Full Load step (the dialog's own runbook gives Full Load + CDC its backfill route).
+# Schema Conversion creates such a column as text too (converter._pg_unbounded_varchar_note).
+_ADDED_UNBOUNDED_VARCHAR_WARNING = (
+    "Added as text, as Schema Conversion creates a character varying with no length: Aurora "
+    "DSQL caps such a varchar at 65,535 bytes per value and accepts up to 1 MiB in a text, "
+    "which PostgreSQL treats the same way. A tool that reads the column type back reports "
+    "text."
+)
 
 
 def plan_add_columns(

@@ -554,7 +554,8 @@ Schema Conversion で列を変更するまでテーブルは UNSUPPORTED と評�
 <!-- type-map: postgres -->
 | PostgreSQL 型 | Aurora DSQL 型 | 分類 | CDC | 知っておくべきこと |
 |---|---|---|---|---|
-| `character varying(n)`, `character varying`, `character(n)`, `text` (`varchar(n)`, `varchar`, `char(n)`) | `varchar(n)`, `varchar`, `char(n)`, `text` | AUTO | — | 同じ型です。Aurora DSQL では、値は `varchar` で最大 65,535 バイト、`char` で 4,096 バイト、`text` で 1 MiB を保持します。長さの制限がない列については、Evaluation がサイズの確認を推奨します (`OVERSIZED_LOB`)。 |
+| `character varying(n)`, `character(n)`, `text` (`varchar(n)`, `char(n)`) | `varchar(n)`, `char(n)`, `text` | AUTO | — | 同じ型です。Aurora DSQL では、値は `varchar` で最大 65,535 バイト、`char` で 4,096 バイト、`text` で 1 MiB を保持します。`text` 列については、Evaluation がサイズの確認を推奨します (`OVERSIZED_LOB`)。 |
+| `character varying` (`varchar`), with no length | `text` | AUTO | — | `text` として作成されます。PostgreSQL はこの 2 つを同じように扱います。Aurora DSQL では、値は `varchar` で最大 65,535 バイト、`text` で 1 MiB を保持します。型を読み戻すツールには `text` と表示されます。Evaluation がサイズの確認を推奨します (`OVERSIZED_LOB`)。 |
 | `character varying(n)` with n over 65535, `character(n)` with n over 4096 | `text` | MANUAL `PG_CHARACTER_LENGTH` | — | Aurora DSQL はそのような宣言の長さを拒否します。`text` は 1 MiB までのすべての値を保持しますが、長さの制限はもう強制されません: アプリケーションがそれに依存している場合は `CHECK (length(col) <= n)` を追加してください。 |
 | `bytea` | `bytea` | MANUAL `OVERSIZED_LOB` | — | バイトはそのままコピーされます。1 MiB を超える値は格納できず (Aurora DSQL は `bytea` を圧縮しません)、この列は主キーやインデックスの一部にできません (`BYTEA_KEY`)。 |
 | `boolean`, `uuid` (`bool`) | `boolean`, `uuid` | AUTO | — | 同じ型です。 |

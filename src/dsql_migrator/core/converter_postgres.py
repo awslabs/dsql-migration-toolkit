@@ -802,9 +802,9 @@ _DSQL_MAX_VARCHAR_LENGTH = DSQL_MAX_VARCHAR_LENGTH
 _DSQL_MAX_CHAR_LENGTH = DSQL_MAX_CHAR_LENGTH
 
 # `character varying(n)`/`varchar(n)` and `character(n)`/`char(n)`, capturing n. Deliberately
-# NOT matching a bare spelling (no modifier): an unbounded varchar is already emitted as
-# VARCHAR and DSQL applies its default ceiling to the VALUE, which is the oversized-LOB
-# check's business, not the DDL's.
+# NOT matching a bare spelling (no modifier): no declared length can exceed a ceiling. A
+# bare varchar is created as text instead (pg_is_unbounded_varchar), and a bare bpchar is
+# kept; the value's size is the oversized-LOB check's business, not the DDL's.
 _PG_CHAR_SPEC_RE = re.compile(
     r"^\s*(character\s+varying|varchar|character|char|bpchar)\s*\(\s*(\d+)\s*\)\s*$",
     re.IGNORECASE,
@@ -951,10 +951,23 @@ def substitute_pg_unsupported_type(
     )
 
 
+def pg_is_unbounded_varchar(pg_type: str) -> bool:
+    """True for a PostgreSQL ``character varying`` / ``varchar`` with no length (not an
+    array of one). Schema Conversion creates such a column as ``text``
+    (:func:`_ddl_column_type`): PostgreSQL treats the two the same way, but Aurora DSQL
+    caps a value at 65,535 bytes in a ``varchar`` and at 1 MiB in a ``text``
+    (live-verified). A bare ``bpchar`` is not one: it trims trailing blanks, so it is kept.
+    Pure."""
+    return " ".join((pg_type or "").lower().split()) in ("character varying", "varchar")
+
+
 def _ddl_column_type(pg_type: str) -> str:
     """The type string to emit in the rebuilt ``CREATE TABLE`` (usually verbatim).
 
-    PostgreSQL -> DSQL is near-identity, so types are emitted as-is. The one exception is
+    PostgreSQL -> DSQL is near-identity, so types are emitted as-is, except that a
+    DSQL-unsupported type gets its substitute, an over-long ``varchar(n)`` / ``char(n)`` or
+    an over-precise ``numeric(p,s)`` is clamped, and a ``character varying`` with no length
+    is created as ``text`` (:func:`pg_is_unbounded_varchar`). The other exception is
     an ``interval`` carrying a ``(N)`` precision, in either shape:
 
     - fields-qualified with a precision (``interval second(3)``, ``interval day to
@@ -978,6 +991,13 @@ def _ddl_column_type(pg_type: str) -> str:
     substituted = substitute_pg_unsupported_type(pg_type)[0]
     if substituted is not None:
         return substituted
+    # A varchar with no length is text to PostgreSQL, but Aurora DSQL caps its value at
+    # 65,535 bytes against text's 1 MiB, so a longer value the source holds would be
+    # quarantined by Full Load and dead-lettered by CDC. The converter's per-table note
+    # (_pg_unbounded_varchar_note) says the type changed. Not a substitution: the column
+    # keeps every operator, so an index predicate or a view over it is unaffected.
+    if pg_is_unbounded_varchar(pg_type):
+        return "text"
     lowered = pg_type.lower()
     if lowered.startswith("interval"):
         return _TYPE_MODIFIER_RE.sub("", pg_type).rstrip()
@@ -1320,7 +1340,8 @@ def pg_value_limit_type(column: ColumnDef) -> str:
     """The type whose Aurora DSQL per-value limit a PostgreSQL-source column gets: a
     domain's base type, as the domain is created on Aurora DSQL as on the source (a domain
     over a bare varchar keeps varchar's 65,535 bytes), else the type the conversion
-    creates the column as (:func:`_ddl_column_type`). Pure."""
+    creates the column as (:func:`_ddl_column_type`: a bare varchar column is created as
+    text, so it gets text's 1 MiB). Pure."""
     if column.type_kind == "domain" and column.base_type:
         return column.base_type
     return _ddl_column_type(column.mysql_type)
@@ -1410,8 +1431,9 @@ def build_pg_source_ddl(table: TableDef) -> str:
     column_clauses: list[str] = []
     for column in table.columns:
         # column.mysql_type holds the EXACT PostgreSQL type string (from enrich's
-        # format_type); emit it (near-verbatim; _ddl_column_type only massages a
-        # fields+precision interval sqlglot can't parse) so the postgres reader parses it.
+        # format_type); emit it near-verbatim (_ddl_column_type substitutes or clamps a
+        # type Aurora DSQL refuses, creates a bare varchar as text and massages an interval
+        # precision sqlglot can't parse) so the postgres reader parses it.
         # A user-defined ENUM cannot exist on Aurora DSQL (no CREATE TYPE), so the column
         # is declared `text` here and the allowed values are re-added as a
         # CHECK ... IN (...) after the parse -- the same faithful port MySQL's ENUM has

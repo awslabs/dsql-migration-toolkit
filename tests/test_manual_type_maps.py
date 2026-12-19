@@ -121,6 +121,8 @@ ROW_PROBES: "dict[tuple[str, str], dict[str, list[Probe]]]" = {
         Probe("interval year to month")]},
     ("postgres", "character varying(n) | character(n)"): {"replace": [
         Probe("character varying(70000)"), Probe("character(5000)")]},
+    # v0.1.594: a varchar with no length is created as text, in either spelling.
+    ("postgres", "character varying | varchar"): {"extra": [Probe("varchar")]},
     ("postgres", "CREATE TYPE … AS ENUM"): {"replace": [
         Probe("ch02.mood", _kw(type_kind="enum", enum_labels=("sad", "ok", "happy")))]},
     ("postgres", "CREATE TYPE … AS (…)"): {"replace": [

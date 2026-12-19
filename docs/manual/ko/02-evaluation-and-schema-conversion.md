@@ -525,7 +525,8 @@ Load는 변환된 컬럼의 모든 값을 옮깁니다.
 <!-- type-map: postgres -->
 | PostgreSQL 타입 | Aurora DSQL 타입 | 분류 | CDC | 알아 둘 점 |
 |---|---|---|---|---|
-| `character varying(n)`, `character varying`, `character(n)`, `text` (`varchar(n)`, `varchar`, `char(n)`) | `varchar(n)`, `varchar`, `char(n)`, `text` | AUTO | — | 같은 타입입니다. Aurora DSQL에서 값은 `varchar`에 최대 65,535바이트, `char`에 4,096바이트, `text`에 1 MiB까지 담깁니다. 길이 제한이 없는 컬럼에 대해서는 Evaluation이 크기 확인을 권장합니다(`OVERSIZED_LOB`). |
+| `character varying(n)`, `character(n)`, `text` (`varchar(n)`, `char(n)`) | `varchar(n)`, `char(n)`, `text` | AUTO | — | 같은 타입입니다. Aurora DSQL에서 값은 `varchar`에 최대 65,535바이트, `char`에 4,096바이트, `text`에 1 MiB까지 담깁니다. `text` 컬럼에 대해서는 Evaluation이 크기 확인을 권장합니다(`OVERSIZED_LOB`). |
+| `character varying` (`varchar`), with no length | `text` | AUTO | — | `text`로 생성되며, PostgreSQL은 둘을 똑같이 다룹니다. Aurora DSQL에서 값은 `varchar`에 최대 65,535바이트, `text`에 1 MiB까지 담깁니다. 타입을 다시 읽는 도구에는 `text`로 보입니다. Evaluation이 크기 확인을 권장합니다(`OVERSIZED_LOB`). |
 | `character varying(n)` with n over 65535, `character(n)` with n over 4096 | `text` | MANUAL `PG_CHARACTER_LENGTH` | — | Aurora DSQL은 그런 선언 길이를 거부합니다. `text`는 1 MiB까지 모든 값을 담지만 길이 제한은 더 이상 강제되지 않습니다: 애플리케이션이 그 제한에 의존한다면 `CHECK (length(col) <= n)`을 추가하세요. |
 | `bytea` | `bytea` | MANUAL `OVERSIZED_LOB` | — | 바이트가 정확히 복사됩니다. 1 MiB를 넘는 값은 저장할 수 없으며(Aurora DSQL은 `bytea`를 압축하지 않습니다), 이 컬럼은 기본 키나 인덱스의 일부가 될 수 없습니다(`BYTEA_KEY`). |
 | `boolean`, `uuid` (`bool`) | `boolean`, `uuid` | AUTO | — | 같은 타입입니다. |

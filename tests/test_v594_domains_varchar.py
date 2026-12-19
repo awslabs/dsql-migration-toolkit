@@ -30,6 +30,12 @@
   (``lob_exclusion_candidates(offerable=False)``), a typed rule or a saved entry for it is
   refused (``column_exclusion`` B5, "NOT NULL domain"), and the oversized-LOB advice says it
   cannot be excluded.
+* A ``character varying`` with no length is created as ``text``. Aurora DSQL caps a value
+  at 65,535 bytes in such a varchar and at 1 MiB in a text (live-verified), so a value in
+  between was quarantined by Full Load and dead-lettered by CDC, though PostgreSQL treats
+  the two types the same way. One RECOMMENDATION per table says so, ``OVERSIZED_LOB`` gives
+  such a column text's limit, and Fix target schema adds one as text too. A declared length,
+  an array, a bare ``bpchar`` and a domain over a bare varchar keep their type.
 
 Doubles only: no database, no AWS.
 """
@@ -1012,3 +1018,181 @@ def test_the_manual_says_a_not_null_domain_column_cannot_be_excluded(lang, needl
         assert "same columns Evaluation flags" not in page
         for needle in wanted:
             assert needle in page, (lang, name, needle)
+
+
+# ---------------------------------------------------------------------------
+# Step 14, tests 9-13: a character varying with no length is created as text
+# ---------------------------------------------------------------------------
+
+
+def _varchars(*columns: ColumnDef) -> TableDef:
+    return TableDef(
+        name="app.notes",
+        columns=[ColumnDef(name="id", mysql_type="bigint", nullable=False), *columns],
+        primary_key=["id"],
+    )
+
+
+def _column_types(ddl: str) -> "dict[str, str]":
+    import sqlglot
+    from sqlglot import exp
+
+    create = sqlglot.parse_one(ddl, read="postgres")
+    return {
+        column.name: column.args["kind"].sql(dialect="postgres")
+        for column in create.find_all(exp.ColumnDef)
+    }
+
+
+def test_a_varchar_with_no_length_is_created_as_text() -> None:
+    """Test 9: Aurora DSQL caps a bare varchar's value at 65,535 bytes and a text's at
+    1 MiB, so a bare character varying (either spelling) is created as text. A declared
+    length, an array, a bare bpchar and a domain over a bare varchar keep their type."""
+    from dsql_migrator.core.converter_postgres import _ddl_column_type, pg_is_unbounded_varchar
+
+    table = _varchars(
+        ColumnDef(name="notes", mysql_type="character varying"),
+        ColumnDef(name="slug", mysql_type="varchar"),
+        ColumnDef(name="code", mysql_type="character varying(20)"),
+        ColumnDef(name="tags", mysql_type="character varying[]"),
+        ColumnDef(name="pad", mysql_type="bpchar"),
+        _dom("dvc", "app.dvc", "character varying"),
+    )
+    result = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table)
+    assert _column_types(result.target_ddl) == {
+        "id": "BIGINT", "notes": "TEXT", "slug": "TEXT", "code": "VARCHAR(20)",
+        "tags": "JSONB", "pad": "BPCHAR", "dvc": "app.dvc",
+    }, result.target_ddl
+    assert [t for t in ("character varying", "varchar", " Character  Varying ")
+            if pg_is_unbounded_varchar(t)] == ["character varying", "varchar",
+                                               " Character  Varying "]
+    assert not any(pg_is_unbounded_varchar(t) for t in (
+        "character varying(20)", "varchar(20)", "character varying[]", "bpchar", "text",
+        "app.dvc", ""))
+    assert _ddl_column_type("character varying(70000)") == "text"  # the clamp, unchanged
+    assert _ddl_column_type("character varying(20)") == "character varying(20)"
+
+
+def test_one_review_free_note_per_table_names_every_bare_varchar_column() -> None:
+    """Test 10: one RECOMMENDATION per table (no column of its own) names the bare varchar
+    columns and why they are text; it does not raise the table's grade."""
+    from dsql_migrator.core.converter import loss_severity
+
+    table = _varchars(
+        ColumnDef(name="notes", mysql_type="character varying"),
+        ColumnDef(name="code", mysql_type="character varying(20)"),
+        ColumnDef(name="slug", mysql_type="varchar"),
+        _dom("dvc", "app.dvc", "character varying"),
+    )
+    result = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table)
+    (note,) = [w for w in result.warnings if "with no length" in w.message]
+    assert note.kind is ConversionNoteKind.RECOMMENDATION
+    assert note.classification is Classification.MANUAL
+    assert note.column_name is None and note.object_name == "app.notes"
+    assert note.message == (
+        "Columns (notes, slug) are character varying with no length, which Aurora DSQL caps "
+        "at 65,535 bytes per value; they are created as text, which PostgreSQL treats the same "
+        "way and Aurora DSQL accepts up to 1 MiB, so a longer value the source holds is not "
+        "quarantined by Full Load or dead-lettered by CDC. Queries and the application see no "
+        "difference, but a tool that reads the column type back (information_schema, an "
+        "ORM's schema dump) reports text."
+    )
+
+    only = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(
+        _varchars(ColumnDef(name="notes", mysql_type="character varying"),
+                  ColumnDef(name="slug", mysql_type="varchar"))
+    )
+    assert loss_severity(only.warnings) is Classification.AUTO, only.warnings
+    none = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(
+        _varchars(ColumnDef(name="code", mysql_type="character varying(20)"),
+                  _dom("dvc", "app.dvc", "character varying"))
+    )
+    assert not [w for w in none.warnings if "with no length" in w.message]
+
+
+def test_the_oversized_lob_finding_gives_a_bare_varchar_texts_limit() -> None:
+    """Test 11: a bare varchar is created as text, so its OVERSIZED_LOB limit is 1 MiB (it
+    said 65,535 bytes) and the label says so; a domain over one keeps 65,535 bytes."""
+    (finding,) = _lob_findings(
+        ColumnDef(name="notes", mysql_type="character varying"),
+        ColumnDef(name="slug", mysql_type="varchar"),
+        _dom("dvc", "app.dvc", "character varying"),
+    )
+    assert finding.note_kind is ConversionNoteKind.RECOMMENDATION
+    assert "notes (character varying, created as text, limit 1 MiB)" in finding.risk, \
+        finding.risk
+    assert "slug (varchar, created as text, limit 1 MiB)" in finding.risk
+    assert "dvc (app.dvc, a domain over character varying, limit 65,535 bytes)" in finding.risk
+    assert "For dvc, notes, slug the limit applies to the COMPRESSED size" \
+        in finding.recommendation
+
+
+def test_fix_target_schema_adds_a_bare_varchar_as_text() -> None:
+    """Test 12: Fix target schema adds such a column as Schema Conversion creates it."""
+    from dsql_migrator.core.cdc_schema_evolve import _resolve_target_type, plan_add_columns
+
+    for spelling in ("character varying", "varchar"):
+        target, warning, skip = _resolve_target_type(spelling, SourceType.POSTGRES)
+        assert (target, skip) == ("text", None)
+        assert warning.startswith(
+            "Added as text, as Schema Conversion creates a character varying with no length: "
+            "Aurora DSQL caps such a varchar at 65,535 bytes per value"), warning
+    assert _resolve_target_type("character varying(20)", SourceType.POSTGRES) == (
+        "character varying(20)", None, None)
+    (step,) = plan_add_columns(
+        "app.notes", [("memo", "character varying")], ["id"], source_type=SourceType.POSTGRES
+    ).steps
+    assert step.ddl == 'ALTER TABLE "app"."notes" ADD COLUMN "memo" text'
+
+
+def test_the_data_path_reads_a_bare_varchar_into_its_text_column_unchanged() -> None:
+    """Test 13: pins that must not change. Full Load reads the column as text with the key's
+    ORDER BY on the native column, Validation renders it plain, and the size check's limit
+    is text's with the applied DDL and the source type's without one (a target the user
+    created); the exclusion popup's limit follows the applied DDL the same way."""
+    from dsql_migrator.core.exporter import keyset_stream
+    from dsql_migrator.core.prerequisites import check_source_value_size
+    from dsql_migrator.core.source_dialect import dialect_for
+    from dsql_migrator.core.validation_sql import _checksum_kind
+    from dsql_migrator.ui.data_migration import _exclusion_dialog as dialog
+
+    keyed = TableDef(
+        name="app.tags",
+        columns=[ColumnDef(name="tag", mysql_type="character varying", nullable=False),
+                 ColumnDef(name="notes", mysql_type="character varying")],
+        primary_key=["tag"],
+    )
+    applied = _column_types(
+        SchemaConverter(source_type=SourceType.POSTGRES).convert_table(keyed).target_ddl)
+    assert applied == {"tag": "TEXT", "notes": "TEXT"}
+    statements: list[str] = []
+
+    class _Result:
+        def mappings(self):
+            return iter(())
+
+    class _Connection:
+        def execute(self, statement, *args, **kwargs):
+            statements.append(str(statement))
+            return _Result()
+
+    list(keyset_stream(_Connection(), keyed, dialect=dialect_for(SourceType.POSTGRES),
+                       target_types={"tag": "text", "notes": "text"}))
+    assert statements[0].startswith(
+        'SELECT CAST("tag" AS text) AS "tag", CAST("notes" AS text) AS "notes" '
+        'FROM "app"."tags" ORDER BY "app"."tags"."tag" LIMIT'), statements[0]
+
+    notes = keyed.columns[1]
+    assert _checksum_kind(notes.model_copy(update={"target_type": "text"}), True) == "plain"
+    assert _checksum_kind(notes, True) == "plain"
+
+    with_ddl = check_source_value_size(keyed, ["notes"], {"notes": False},
+                                       limit_types={"notes": "text"})
+    without = check_source_value_size(keyed, ["notes"], {"notes": False})
+    assert with_ddl.measured_limits == {"notes": 1048576}
+    assert without.measured_limits == {"notes": 65535}
+
+    table = _docs(ColumnDef(name="notes", mysql_type="character varying"))
+    for applied_ddl, limit in ((True, 1048576), (False, 65535)):
+        _ctx, inventory, inputs, _resolution = _pg_popup(table, applied_ddl=applied_ddl)
+        assert dialog._current_value_limit(inventory, inputs, "app.docs", "notes") == limit

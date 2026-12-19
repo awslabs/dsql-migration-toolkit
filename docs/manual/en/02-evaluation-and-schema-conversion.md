@@ -572,7 +572,8 @@ such a non-key column: `NON_KEY_SEQUENCE`).
 <!-- type-map: postgres -->
 | PostgreSQL type | Aurora DSQL type | Classification | CDC | What to know |
 |---|---|---|---|---|
-| `character varying(n)`, `character varying`, `character(n)`, `text` (`varchar(n)`, `varchar`, `char(n)`) | `varchar(n)`, `varchar`, `char(n)`, `text` | AUTO | — | The same type. On Aurora DSQL a value holds at most 65,535 bytes in a `varchar`, 4,096 in a `char` and 1 MiB in a `text`; for the columns with no length limit, Evaluation recommends a size check (`OVERSIZED_LOB`). |
+| `character varying(n)`, `character(n)`, `text` (`varchar(n)`, `char(n)`) | `varchar(n)`, `char(n)`, `text` | AUTO | — | The same type. On Aurora DSQL a value holds at most 65,535 bytes in a `varchar`, 4,096 in a `char` and 1 MiB in a `text`; for a `text` column, Evaluation recommends a size check (`OVERSIZED_LOB`). |
+| `character varying` (`varchar`), with no length | `text` | AUTO | — | Created as `text`, which PostgreSQL treats the same way: on Aurora DSQL a `varchar` holds at most 65,535 bytes, a `text` 1 MiB. A tool that reads the type back sees `text`. Evaluation recommends a size check (`OVERSIZED_LOB`). |
 | `character varying(n)` with n over 65535, `character(n)` with n over 4096 | `text` | MANUAL `PG_CHARACTER_LENGTH` | — | Aurora DSQL refuses such a declared length. `text` holds every value up to 1 MiB, but the length limit is no longer enforced: add `CHECK (length(col) <= n)` if the application relies on it. |
 | `bytea` | `bytea` | MANUAL `OVERSIZED_LOB` | — | The bytes are copied exactly. A value over 1 MiB cannot be stored (Aurora DSQL does not compress `bytea`), and the column cannot be part of a primary key or index (`BYTEA_KEY`). |
 | `boolean`, `uuid` (`bool`) | `boolean`, `uuid` | AUTO | — | The same type. |

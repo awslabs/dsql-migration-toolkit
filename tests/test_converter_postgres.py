@@ -696,10 +696,12 @@ def test_bit_varying_ddl_is_emitted_as_parseable_varbit() -> None:
 def test_bare_parameterless_pg_types_emit_verbatim_and_parse(bare: str) -> None:
     # T4-5 regression guard: a parameterless PG type passes through _ddl_column_type
     # unchanged (no spurious numeric clamp) and the emitted CREATE TABLE still parses as
-    # postgres (no parse abort).
+    # postgres (no parse abort). v0.1.594: except a varchar with no length, which is
+    # created as text (Aurora DSQL caps a varchar value at 65,535 bytes, a text at 1 MiB).
     from dsql_migrator.core.converter_postgres import _ddl_column_type
 
-    assert _ddl_column_type(bare) == bare
+    expected = "text" if bare in ("varchar", "character varying") else bare
+    assert _ddl_column_type(bare) == expected
     table = TableDef(
         name="t", columns=[_col("id", "bigint", False), _col("c", bare)], primary_key=["id"]
     )

@@ -617,6 +617,7 @@ class PgOversizedLobRule(Rule):
         )
         from dsql_migrator.core.converter_postgres import (
             pg_domain_base_clause,
+            pg_is_unbounded_varchar,
             pg_storage_type,
             pg_value_limit_type,
         )
@@ -637,6 +638,7 @@ class PgOversizedLobRule(Rule):
             at_risk = set(pg_oversized_lob_column_names(table))
             # A domain column is graded by the type it is stored as (its base type) and
             # takes that type's limit; its label names the domain and what it is built on.
+            # A bare varchar takes the limit of the text it is created as, and says so.
             by_name = {column.name: column for column in table.columns}
             stored = {name: pg_storage_type(by_name[name]) for name in at_risk}
             limit_type = {name: pg_value_limit_type(by_name[name]) for name in at_risk}
@@ -644,6 +646,8 @@ class PgOversizedLobRule(Rule):
                 name: (
                     f"{by_name[name].mysql_type}, {pg_domain_base_clause(by_name[name])}"
                     if by_name[name].type_kind == "domain" and by_name[name].base_type
+                    else f"{by_name[name].mysql_type}, created as text"
+                    if pg_is_unbounded_varchar(by_name[name].mysql_type)
                     else by_name[name].mysql_type
                 )
                 for name in at_risk
@@ -683,8 +687,9 @@ class PgOversizedLobRule(Rule):
                 if not names:
                     continue
                 # The ceiling is PER TYPE, and it was previously printed as a flat 1 MiB
-                # for all of them: an unbounded `character varying` is capped at 65535
-                # bytes and a `character(n)` at 4096, so the finding overstated the headroom
+                # for all of them: a `character varying` is capped at 65535 bytes (a bare
+                # one is now created as text, but a domain over one is not) and a
+                # `character(n)` at 4096, so the finding overstated the headroom
                 # 16x/256x and an operator sizing a 200 KB value would have been told it
                 # fits (live-verified: 65536 bytes -> "datatype limit greater than 65535
                 # bytes not supported for varchar").
