@@ -178,10 +178,11 @@ class AntiPatternFinding(BaseModel):
     recommendation: str = Field(min_length=1, description="Recommended action (English).")
 
 
-# The row-lock recommendations (Requirement 7.3). Aurora DSQL runs FOR UPDATE under OCC --
-# no locks, the selected rows checked at COMMIT, a conflict failing the transaction with
-# 40001 -- and does not support FOR SHARE, which the conversion writes FOR UPDATE (a FOR
-# SHARE view is created, but every SELECT from it fails).
+# The row-lock recommendations (Requirement 7.3), for application SQL. Aurora DSQL runs FOR
+# UPDATE under OCC -- no locks, the selected rows checked at COMMIT, a conflict failing the
+# transaction with 40001 -- and refuses FOR SHARE (0A000), which the Query Converter writes
+# FOR UPDATE. Evaluation's view rule, the linter's only caller in the tool, leaves these
+# matches out: MySQL stores a view without its row lock.
 _FOR_UPDATE_RECOMMENDATION = (
     "Aurora DSQL runs FOR UPDATE but takes no locks (optimistic concurrency control, OCC): "
     "it checks the selected rows at COMMIT, and the transaction fails with SQLSTATE 40001 if "
@@ -193,7 +194,7 @@ _FOR_UPDATE_RECOMMENDATION = (
 )
 _FOR_SHARE_RECOMMENDATION = (
     "Aurora DSQL does not support FOR SHARE (LOCK IN SHARE MODE), so the conversion writes "
-    "FOR UPDATE: a transaction that reads the view this way commits only if none of the rows "
+    "FOR UPDATE: a transaction that reads rows this way commits only if none of the rows "
     "it read changed before its COMMIT, and two transactions that read the same row this way "
     "now conflict. Where only the row's existence with the same key matters, write FOR KEY "
     "SHARE instead. Aurora DSQL takes no locks (optimistic concurrency control, OCC), so "

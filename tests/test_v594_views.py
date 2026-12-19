@@ -9,7 +9,8 @@
   the linter found in a MySQL view's text was a string or a name (``'wait for update'``, a
   column named ``for update``), graded Review needed (``VIEW_UNSUPPORTED_SQL``) with advice
   to keep a lock that is not there. The view conversion's row-lock rewrite and notes, which
-  no real MySQL view reached, are removed with it.
+  no real MySQL view reached, are removed with it, and the linter's FOR SHARE advice no
+  longer speaks of a view.
 """
 
 import pytest
@@ -74,6 +75,9 @@ def test_last_insert_id_in_a_view_is_still_flagged() -> None:
     (finding,) = ViewCompatibilityRule().evaluate(inventory)
     assert finding.rule_id == "VIEW_UNSUPPORTED_SQL"
     assert "last_insert_id (line 1)" in finding.risk, finding.risk
+    # The match's own advice, not a generic "review the view".
+    assert "UUID/random key" in finding.recommendation, finding.recommendation
+    assert "identity/sequence" in finding.recommendation, finding.recommendation
     item = _view_item(inventory)
     assert item.classification is Classification.MANUAL
     assert item.rule_id == "VIEW_NOT_CONVERTED", item.rule_id
@@ -95,3 +99,20 @@ def test_the_removed_view_lock_names_are_gone() -> None:
         converter.rewrite_unsupported_lock_strength
         is mysql_view_sql.rewrite_unsupported_lock_strength
     )
+
+
+@pytest.mark.parametrize("clause", ["FOR SHARE", "LOCK IN SHARE MODE"])
+def test_the_linter_for_share_advice_speaks_of_rows_not_a_view(clause: str) -> None:
+    """FAILS WITHOUT THE FIX: the linter's FOR SHARE advice said "a transaction that reads
+    the view this way", left over from the MySQL view conversion this release removes. The
+    linter serves application SQL, where the lock is real."""
+    from dsql_migrator.core.linter import AntiPatternType, AppLinter, AppSource
+
+    (finding,) = [
+        finding
+        for finding in AppLinter().scan(AppSource.from_sql(f"SELECT * FROM t {clause}"))
+        if finding.pattern is AntiPatternType.PESSIMISTIC_LOCK
+    ]
+    assert "view" not in finding.recommendation.lower(), finding.recommendation
+    assert "reads rows this way" in finding.recommendation, finding.recommendation
+    assert "the conversion writes FOR UPDATE" in finding.recommendation

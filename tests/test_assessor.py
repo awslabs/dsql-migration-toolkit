@@ -2212,9 +2212,12 @@ def test_the_view_finding_names_the_real_constructs_not_internal_tokens() -> Non
     assert "AUTO_INCREMENT_DEPENDENCY" not in f.risk, f.risk
     assert "PESSIMISTIC_LOCK" not in f.risk, f.risk
     assert "UNSUPPORTED_FUNCTION" not in f.risk, f.risk
-    # The dead pointer is gone, replaced by the linter's own per-match advice.
+    # The dead pointer is gone, replaced by the linter's own per-match advice: here the
+    # LAST_INSERT_ID match's own action, not a generic "rewrite the view".
     assert "anti-pattern report" not in f.recommendation, f.recommendation
     assert "Rewrite the view to avoid them" not in f.recommendation, f.recommendation
+    assert "LAST_INSERT_ID semantics" in f.recommendation, f.recommendation
+    assert "identity/sequence" in f.recommendation, f.recommendation
     from dsql_migrator.core.assessor import MySqlViewConversionRule
 
     (call,) = MySqlViewConversionRule().evaluate(inventory)
