@@ -1160,6 +1160,65 @@ def test_pg_unicode_escape_string_is_kept() -> None:
     assert tree.find(sqlglot.exp.UnicodeString) is None
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO t (a) VALUES (E'x\r\ny')",
+        "SELECT a FROM t WHERE s = E'line1\nline2' AND x = 1",
+        "SELECT E'x\ny'",
+        "SELECT U&'l1\nl2'",
+        "SELECT E'x\ny' FROM t WHERE s = U&'a\nb' UESCAPE '!'",
+    ],
+)
+def test_pg_multi_line_escape_string_is_kept_pretty(sql: str) -> None:
+    # Pretty mode indents every line of a nested expression: a newline inside a kept
+    # literal got the indentation spaces in its value (E'line1\n  line2'), graded AUTO.
+    import re
+
+    from dsql_migrator.core.models import SourceType
+
+    result = QueryConverter(source_type=SourceType.POSTGRES).convert(sql, pretty=True)
+    assert result.converted_sql is not None and "\n  " in result.converted_sql
+    for literal in re.findall(r"(?:E|U&)'[^']*'", sql):
+        assert literal in result.converted_sql
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        r'SELECT U&"d\0061t" FROM t',
+        r'SELECT u&"d\0061t" FROM t',
+        """SELECT U&"d!0061t" UESCAPE '!' FROM t""",
+        r'SELECT t.U&"x" FROM t',
+    ],
+)
+def test_pg_unicode_escape_identifier_is_manual(sql: str) -> None:
+    # It was read as the column u AND a quoted name (U & "d\0061t"), graded AUTO: on Aurora
+    # DSQL that reads the column u (42703 when there is none), not the column dat.
+    result = _convert_as("postgres", sql)
+    assert result.converted_sql is None
+    assert result.classification is Classification.MANUAL
+    assert [w.code for w in result.warnings] == ["PARSE_ERROR"]
+    assert "Unicode escape identifier" in result.warnings[0].message
+    assert "write the name with its characters" in result.warnings[0].message
+
+
+def test_pg_spaced_u_and_quoted_name_is_still_the_operator() -> None:
+    # PostgreSQL reads U&" as one token only with nothing in between.
+    for sql in ('SELECT U & "x" FROM t', 'SELECT U& "x" FROM t', 'SELECT "U"&"x" FROM t'):
+        result = _convert_as("postgres", sql)
+        assert result.converted_sql is not None and " & " in result.converted_sql
+        assert result.classification is Classification.AUTO
+    # In a string it is text.
+    assert _convert_as("postgres", "SELECT 'U&\"x\"' FROM t").classification is Classification.AUTO
+    # MySQL has no such identifier: unchanged there.
+    mysql = _convert_as("mysql", "SELECT u&`x` FROM t")
+    assert mysql.converted_sql == 'SELECT u & "x" FROM t'
+    assert mysql.classification is Classification.AUTO
+
+
 def test_pg_dollar_quoted_and_plain_strings_still_convert() -> None:
     assert _convert_as("postgres", r"SELECT $$a\b$$").converted_sql == r"SELECT 'a\b'"
     assert _convert_as("postgres", "SELECT $q$it's$q$").converted_sql == "SELECT 'it''s'"

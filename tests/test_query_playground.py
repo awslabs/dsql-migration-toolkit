@@ -660,6 +660,12 @@ def test_pretty_sql_keeps_e_string() -> None:
 
     assert r"E'a\\b'" in _pretty_sql(r"SELECT E'a\\b' FROM t")
     assert r"U&'d\0061t'" in _pretty_sql(r"SELECT U&'d\0061t' FROM t")
+    # A newline inside one keeps its line: pretty-printing indented it (E'line1\n  line2').
+    multi_line = _pretty_sql("SELECT id FROM t WHERE note = E'line1\nline2'")
+    assert "\n  " in multi_line and "E'line1\nline2'" in multi_line
+    assert "U&'a\nb'" in _pretty_sql("SELECT id FROM t WHERE note = U&'a\nb'")
+    # A Unicode escape identifier the converter refuses is shown as written.
+    assert _pretty_sql(r'SELECT U&"d\0061t" FROM t') == r'SELECT U&"d\0061t" FROM t'
     turn = _build_retest_turn(
         _probe(ProbeOutcome.PASSED, dpu_total=0.03, plan="Seq Scan", analyzed=True),
         None,

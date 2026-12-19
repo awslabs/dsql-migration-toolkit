@@ -2518,11 +2518,35 @@ class _PostgresQueryDialect(Postgres):
 
     ``BYTE_STRING_ESCAPES`` is declared: sqlglot resets an undeclared tokenizer subclass's
     to its ``STRING_ESCAPES`` -- the backslash escape of an ``E'...'`` string lost,
-    ``E'it\\'s'`` no longer read."""
+    ``E'it\\'s'`` no longer read.
+
+    A Unicode escape identifier (``U&"d\\0061t"``) is refused (a parse error, so Manual):
+    sqlglot reads it as the column ``u`` AND a quoted name, which on Aurora DSQL reads
+    another column, or fails."""
 
     class Tokenizer(Postgres.Tokenizer):
         BYTE_STRING_ESCAPES = Postgres.Tokenizer.BYTE_STRING_ESCAPES
         UNICODE_STRINGS = [(prefix + "'", "'") for prefix in ("U&", "u&")]
+
+        def tokenize(self, sql: str) -> list:
+            tokens = super().tokenize(sql)
+            # U&"..." with nothing between the three parts, as PostgreSQL reads one (a
+            # spaced u & "x" is the operator there too).
+            for u, amp, name in zip(tokens, tokens[1:], tokens[2:]):
+                if (
+                    u.token_type is TokenType.VAR
+                    and u.text in ("U", "u")
+                    and amp.token_type is TokenType.AMP
+                    and amp.start == u.end + 1
+                    and name.token_type is TokenType.IDENTIFIER
+                    and name.start == amp.end + 1
+                ):
+                    raise sqlglot.errors.TokenError(
+                        f"{sql[u.start : name.end + 1]} is a Unicode escape identifier, which "
+                        "the converter cannot read; write the name with its characters "
+                        "instead."
+                    )
+            return tokens
 
     class Parser(_SavepointStatements, Postgres.Parser):
         def _as_written(self, parse: Callable, token: "sqlglot.tokens.Token") -> exp.Expression:
@@ -2550,13 +2574,20 @@ class _PostgresQueryDialect(Postgres):
         }
 
     class Generator(Postgres.Generator):
+        # A kept literal goes through _replace_line_breaks as sqlglot's own string renders
+        # do (escape_str): pretty mode indents every line of a nested expression, and a
+        # newline inside the literal would get those spaces in its value.
         def bytestring_sql(self, expression: exp.ByteString) -> str:
             written = expression.meta.get(_WRITTEN)
-            return written if isinstance(written, str) else super().bytestring_sql(expression)
+            if isinstance(written, str):
+                return self._replace_line_breaks(written)
+            return super().bytestring_sql(expression)
 
         def unicodestring_sql(self, expression: exp.UnicodeString) -> str:
             written = expression.meta.get(_WRITTEN)
-            return written if isinstance(written, str) else super().unicodestring_sql(expression)
+            if isinstance(written, str):
+                return self._replace_line_breaks(written)
+            return super().unicodestring_sql(expression)
 
 
 class QueryConverter:

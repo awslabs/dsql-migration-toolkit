@@ -52,7 +52,9 @@ scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupport
 > locks the same way (above): `FOR UPDATE` under optimistic concurrency, and `FOR SHARE` /
 > `FOR NO KEY UPDATE` rewritten to `FOR UPDATE`. String literals are kept as written: an
 > escape string (`E'...'`) or a Unicode escape string (`U&'...'`) is copied unchanged, and a
-> dollar-quoted string becomes a plain quoted one with the same value.
+> dollar-quoted string becomes a plain quoted one with the same value. A Unicode escape
+> identifier (`U&"..."`) is flagged for manual review: write the name with its characters
+> instead.
 
 The original and the converted SQL are shown side by side so you can see exactly what
 changed.
