@@ -710,7 +710,7 @@ section.
 | Rules Aurora DSQL cannot enforce as declared (`PG_EXCLUSION_CONSTRAINT`, `PG_TEMPORAL_KEY`, `PG_FK_PERIOD`) | An `EXCLUDE` constraint, a `WITHOUT OVERLAPS` key and a `FOREIGN KEY … PERIOD` are not enforced after cut over: enforce the rule in the application, or change the design. For a large table with a `WITHOUT OVERLAPS` primary key, add a btree index on its key columns on the source before loading. |
 | A `DEFERRABLE` primary or unique key (`PG_DEFERRABLE_KEY`) | It is checked at once, so a write that briefly gives two rows one key value (swapping or renumbering) fails. With CDC, such a primary key cannot be the table's `REPLICA IDENTITY`: a table left at `REPLICA IDENTITY DEFAULT` fails the CDC prerequisite check until you re-create the key `NOT DEFERRABLE` on the source or set the table `REPLICA IDENTITY FULL`. |
 | An installed extension (`PG_EXTENSION_UNSUPPORTED`) | Aurora DSQL has no extensions: replace the application's calls to it (`gen_random_uuid()` is built in). |
-| A view holding `FOR SHARE` or `FOR NO KEY UPDATE` (`VIEW_ROW_LOCK_REWRITTEN`) | It is created with `FOR UPDATE`, which Aurora DSQL runs: retry the whole transaction on `40001`, and where only the row's existence with the same key matters, write `FOR KEY SHARE` in the view's target DDL. |
+| A view holding `FOR SHARE` or `FOR NO KEY UPDATE` (`VIEW_ROW_LOCK_REWRITTEN`) | It is created with `FOR UPDATE`, which Aurora DSQL runs: retry the whole transaction on `40001`; for a `FOR SHARE`, where only the row's existence with the same key matters, write `FOR KEY SHARE` in the view's target DDL. |
 
 #### Advice, and an incomplete report
 

@@ -661,7 +661,7 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 | Aurora DSQL이 선언대로 강제할 수 없는 규칙(`PG_EXCLUSION_CONSTRAINT`, `PG_TEMPORAL_KEY`, `PG_FK_PERIOD`) | `EXCLUDE` 제약, `WITHOUT OVERLAPS` 키, `FOREIGN KEY … PERIOD`는 컷오버 후 강제되지 않습니다: 애플리케이션에서 규칙을 강제하거나 설계를 바꾸세요. `WITHOUT OVERLAPS` 기본 키를 가진 큰 테이블은 적재하기 전에 소스에서 그 키 컬럼들에 btree 인덱스를 추가하세요. |
 | `DEFERRABLE` 기본 키나 유니크 키(`PG_DEFERRABLE_KEY`) | 즉시 검사되므로, 두 행이 잠시 같은 키 값을 갖게 하는 쓰기(값 맞바꾸기, 번호 다시 매기기)는 실패합니다. CDC를 쓰면 그런 기본 키는 테이블의 `REPLICA IDENTITY`가 될 수 없습니다: `REPLICA IDENTITY DEFAULT`인 테이블은 소스에서 키를 `NOT DEFERRABLE`로 다시 만들거나 테이블을 `REPLICA IDENTITY FULL`로 설정할 때까지 CDC 사전 요구사항 검사에서 실패합니다. |
 | 설치된 확장(`PG_EXTENSION_UNSUPPORTED`) | Aurora DSQL에는 확장(extension)이 없습니다: 애플리케이션의 확장 호출을 바꾸세요(`gen_random_uuid()`는 내장되어 있습니다). |
-| `FOR SHARE`나 `FOR NO KEY UPDATE`가 있는 뷰(`VIEW_ROW_LOCK_REWRITTEN`) | Aurora DSQL이 실행하는 `FOR UPDATE`로 만들어집니다: `40001`이 나면 트랜잭션 전체를 재시도하고, 같은 키를 가진 행이 존재하는지만 중요하다면 뷰의 타깃 DDL에 `FOR KEY SHARE`를 쓰세요. |
+| `FOR SHARE`나 `FOR NO KEY UPDATE`가 있는 뷰(`VIEW_ROW_LOCK_REWRITTEN`) | Aurora DSQL이 실행하는 `FOR UPDATE`로 만들어집니다: `40001`이 나면 트랜잭션 전체를 재시도하세요. `FOR SHARE`였고 같은 키를 가진 행이 존재하는지만 중요하다면 뷰의 타깃 DDL에 `FOR KEY SHARE`를 쓰세요. |
 
 #### 조언, 그리고 불완전한 리포트
 

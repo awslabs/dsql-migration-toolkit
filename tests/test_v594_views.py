@@ -633,6 +633,95 @@ def test_two_clauses_and_a_subquery_lock_are_each_rewritten() -> None:
     )
 
 
+# The G4 gate's views, byte for byte as pg_get_viewdef(oid, true) returned them (live,
+# PostgreSQL 16.15 and 17, identical), over t (id, s, share) and u (id):
+#   v_fs    SELECT id FROM t FOR SHARE
+#   v_nku   SELECT id FROM t FOR NO KEY UPDATE
+#   v_ks    SELECT id FROM t FOR KEY SHARE
+#   v_fs_of SELECT t.id FROM t JOIN u ON u.id = t.id FOR SHARE OF t NOWAIT
+#   v_fs_sk SELECT id FROM t FOR NO KEY UPDATE SKIP LOCKED
+#   v_multi SELECT t.id FROM t JOIN u ON u.id = t.id FOR SHARE OF t FOR UPDATE OF u
+#   v_subq  SELECT id FROM t WHERE id IN (SELECT id FROM u FOR SHARE)
+#   v_sub   SELECT substring(s from 1 for share) FROM t
+_G4_VIEWDEFS = {
+    "v_fs": (" SELECT id\n   FROM t\n FOR SHARE OF t;", ("FOR SHARE",)),
+    "v_nku": (" SELECT id\n   FROM t\n FOR NO KEY UPDATE OF t;", ("FOR NO KEY UPDATE",)),
+    "v_ks": (" SELECT id\n   FROM t\n FOR KEY SHARE OF t;", ()),
+    "v_fs_of": (
+        " SELECT t.id\n   FROM t\n     JOIN u ON u.id = t.id\n FOR SHARE OF t NOWAIT;",
+        ("FOR SHARE NOWAIT",),
+    ),
+    "v_fs_sk": (
+        " SELECT id\n   FROM t\n FOR NO KEY UPDATE OF t SKIP LOCKED;",
+        ("FOR NO KEY UPDATE SKIP LOCKED",),
+    ),
+    "v_multi": (
+        " SELECT t.id\n   FROM t\n     JOIN u ON u.id = t.id\n FOR SHARE OF t\n FOR UPDATE OF u;",
+        ("FOR SHARE",),
+    ),
+    "v_subq": (
+        " SELECT id\n   FROM t\n  WHERE (id IN ( SELECT u.id\n           FROM u\n"
+        "         FOR SHARE OF u));",
+        ("FOR SHARE",),
+    ),
+    "v_sub": (' SELECT SUBSTRING(s FROM 1 FOR share) AS "substring"\n   FROM t;', ()),
+    # The introspector reads pg_get_viewdef(oid) (one argument, through SQLAlchemy's
+    # get_view_definition). PostgreSQL's ruleutils indents that form too (PRETTYFLAG_INDENT
+    # is always set), so each lock is still on its own line; it only adds the parentheses
+    # the pretty form leaves out.
+    "v_multi, one-argument form": (
+        " SELECT t.id\n   FROM (t\n     JOIN u ON ((u.id = t.id)))\n FOR SHARE OF t\n"
+        " FOR UPDATE OF u;",
+        ("FOR SHARE",),
+    ),
+    # Not a pg_get_viewdef layout, but a hand-built inventory may hold one line: the wait
+    # policy still belongs to its own clause, and the strength match needs no newline.
+    "one line, FOR UPDATE ... NOWAIT after FOR SHARE": (
+        " SELECT t.id FROM t JOIN u ON u.id = t.id FOR SHARE OF t FOR UPDATE OF u NOWAIT",
+        ("FOR SHARE",),
+    ),
+    "one line, two rewritten clauses": (
+        " SELECT a.id FROM app.a, app.b FOR SHARE OF a FOR NO KEY UPDATE OF b NOWAIT;",
+        ("FOR SHARE", "FOR NO KEY UPDATE NOWAIT"),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_G4_VIEWDEFS))
+def test_the_g4_viewdef_shapes(name: str) -> None:
+    """Each G4 shape: only FOR SHARE / FOR NO KEY UPDATE are written FOR UPDATE, in place
+    and byte for byte otherwise, and the view gets one note per clause, in order."""
+    from dsql_migrator.core.converter import pg_view_ddl, pg_view_lock_note, pg_view_lock_rewrite
+
+    definition, clauses = _G4_VIEWDEFS[name]
+    rewritten = definition.replace("FOR SHARE", "FOR UPDATE").replace(
+        "FOR NO KEY UPDATE", "FOR UPDATE"
+    )
+    assert pg_view_lock_rewrite(definition) == (rewritten, clauses)
+    conversion = _pg_convert(_pg_view(definition))
+    assert conversion.target_ddl == pg_view_ddl("app.v", rewritten)
+    assert [w.message for w in conversion.warnings] == [pg_view_lock_note(c) for c in clauses]
+    expected = Classification.MANUAL if clauses else Classification.AUTO
+    assert _pg_item(_pg_view(definition)).classification is expected
+
+
+def test_the_g4_for_no_key_update_view_without_a_wait_policy() -> None:
+    """v_nku exactly: its note is the FOR NO KEY UPDATE one, with no wait-policy sentence
+    and no FOR KEY SHARE advice."""
+    from dsql_migrator.core import query_converter
+    from dsql_migrator.core.converter import pg_view_lock_note
+
+    definition, _ = _G4_VIEWDEFS["v_nku"]
+    conversion = _pg_convert(_pg_view(definition))
+    assert conversion.target_ddl.endswith("\n FOR UPDATE OF t"), conversion.target_ddl
+    (warning,) = conversion.warnings
+    assert warning.message == pg_view_lock_note("FOR NO KEY UPDATE")
+    assert warning.message.startswith("Aurora DSQL does not support FOR NO KEY UPDATE")
+    assert "FOR KEY SHARE in the view's target DDL" not in warning.message
+    assert query_converter._ROW_LOCK_NOWAIT not in warning.message
+    assert query_converter._ROW_LOCK_SKIP_LOCKED not in warning.message
+
+
 @pytest.mark.parametrize(
     "definition",
     [
@@ -731,7 +820,7 @@ def test_a_materialized_view_gets_no_row_lock_finding() -> None:
 
 
 @pytest.mark.parametrize(
-    ("language", "bullet", "row"),
+    ("language", "bullet", "row", "advice"),
     [
         (
             "en",
@@ -739,27 +828,35 @@ def test_a_materialized_view_gets_no_row_lock_finding() -> None:
             "`FOR NO KEY UPDATE` in it, which Aurora DSQL does not run, is written `FOR UPDATE` "
             "(`VIEW_ROW_LOCK_REWRITTEN`).",
             "| A view holding `FOR SHARE` or `FOR NO KEY UPDATE` (`VIEW_ROW_LOCK_REWRITTEN`) |",
+            "; for a `FOR SHARE`, where only the row's existence with the same key matters, "
+            "write `FOR KEY SHARE` in the view's target DDL.",
         ),
         (
             "ko",
             "단, 뷰 안의 `FOR SHARE`나 `FOR NO KEY UPDATE`는 Aurora DSQL이 실행하지 않으므로 "
             "`FOR UPDATE`로 바뀝니다(`VIEW_ROW_LOCK_REWRITTEN`).",
             "| `FOR SHARE`나 `FOR NO KEY UPDATE`가 있는 뷰(`VIEW_ROW_LOCK_REWRITTEN`) |",
+            "재시도하세요. `FOR SHARE`였고 같은 키를 가진 행이 존재하는지만 중요하다면 뷰의 "
+            "타깃 DDL에 `FOR KEY SHARE`를 쓰세요.",
         ),
         (
             "ja",
             "ただし、ビューの中の `FOR SHARE` や `FOR NO KEY UPDATE` は Aurora DSQL が実行しないため、"
             "`FOR UPDATE` になります (`VIEW_ROW_LOCK_REWRITTEN`)。",
             "| `FOR SHARE` や `FOR NO KEY UPDATE` があるビュー (`VIEW_ROW_LOCK_REWRITTEN`) |",
+            "再試行してください。元が `FOR SHARE` で、同じキーの行が存在することだけが重要なら、"
+            "ビューのターゲット DDL に `FOR KEY SHARE` と書いてください。",
         ),
     ],
 )
 def test_the_manual_says_a_pg_view_lock_is_written_for_update(
-    language: str, bullet: str, row: str
+    language: str, bullet: str, row: str, advice: str
 ) -> None:
     """The Views bullet says it, and the findings reference lists the finding under
     PostgreSQL only, Review needed (Needs an application change before cut over), with
-    the FOR KEY SHARE advice."""
+    the FOR KEY SHARE advice for a FOR SHARE only: as pg_view_lock_note, it is not given for
+    a FOR NO KEY UPDATE, where it would let a concurrent update of the row's non-key columns
+    commit (a lost update the source's lock prevented)."""
     from pathlib import Path
 
     text = (
@@ -775,4 +872,5 @@ def test_the_manual_says_a_pg_view_lock_is_written_for_update(
     )[1].split("\n#### ", 1)[0]
     review = postgres_only.split("(Review needed)")[-1]
     (line,) = [line for line in review.splitlines() if line.startswith(row)]
-    assert "`FOR KEY SHARE`" in line and "`40001`" in line, language
+    assert "`40001`" in line, language
+    assert advice in line and line.count("`FOR KEY SHARE`") == 1, language
