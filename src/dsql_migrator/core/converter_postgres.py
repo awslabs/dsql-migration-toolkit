@@ -1169,6 +1169,19 @@ def unsupported_dsql_reason(
 
 PgDomainVerdict = Literal["creatable", "base_unsupported", "base_unknown"]
 
+# PostgreSQL's system types (pg_catalog) Aurora DSQL lacks, as format_type prints them, for
+# telling a domain over one from a domain over a type of the user's. The ranges and
+# multiranges are _PG_RANGE_TYPES; the rest have a remodel target above.
+_PG_SYSTEM_TYPES = frozenset(
+    {
+        '"char"', "name", "oid", "pg_lsn", "jsonpath", "xid", "xid8", "cid", "tid",
+        "aclitem", "regclass", "regtype", "regproc", "regprocedure", "regoper",
+        "regoperator", "regconfig", "regdictionary", "regnamespace", "regrole",
+        "regcollation", "txid_snapshot", "pg_snapshot", "int2vector", "oidvector",
+        "refcursor",
+    }
+)
+
 
 def pg_domain_verdict(column: ColumnDef) -> PgDomainVerdict:
     """Whether a DOMAIN column's domain can be created on Aurora DSQL, by its base type.
@@ -1176,8 +1189,8 @@ def pg_domain_verdict(column: ColumnDef) -> PgDomainVerdict:
     Aurora DSQL supports CREATE DOMAIN (live-verified with a CHECK, NOT NULL, a DEFAULT, a
     named constraint, as a primary key, and over another domain), so a domain over a type it
     supports is ``"creatable"``: the column keeps its type once the domain exists there. One
-    over a type Aurora DSQL lacks (an array, money, xml, an extension's type such as cube)
-    cannot be created: ``"base_unsupported"``. ``"base_unknown"`` is a base this tool did
+    over a type Aurora DSQL lacks (an array, money, xml, an extension's type such as cube or
+    citext, a system type such as oid) cannot be created: ``"base_unsupported"``. ``"base_unknown"`` is a base this tool did
     not read -- a type of the user's, possibly a domain itself, since ``base_type`` is read
     one level deep -- or no base at all. For a column whose ``type_kind`` is ``"domain"``.
     Pure.
@@ -1187,14 +1200,23 @@ def pg_domain_verdict(column: ColumnDef) -> PgDomainVerdict:
         return "base_unknown"
     if unsupported_dsql_reason(base) is None:
         return "creatable"
-    from dsql_migrator.core.prerequisites_postgres import cdc_drops_extension_type
+    from dsql_migrator.core.prerequisites_postgres import (
+        CDC_CARRIED_EXTENSION_TYPES,
+        cdc_drops_extension_type,
+    )
 
+    # The name as format_type prints it, without a modifier (geometry(Point,4326)).
+    name = normalize_pg_base_type(base).split("(", 1)[0].strip()
     if (
         "[]" in base
         or _pg_remodel_target(normalize_pg_base_type(base)) is not None
         # An extension's type by name, as CDC judges it (a domain over cube, earthdistance's
-        # earth): no stand-in, but no type of the user's either.
+        # earth, citext, hstore, PostGIS geometry): no stand-in, but no type of the user's
+        # either -- in whatever schema the extension was installed.
         or cdc_drops_extension_type(column)
+        or name.rpartition(".")[2] in CDC_CARRIED_EXTENSION_TYPES
+        # A PostgreSQL system type, which format_type never qualifies (oid, pg_lsn).
+        or name in _PG_SYSTEM_TYPES
     ):
         return "base_unsupported"
     return "base_unknown"

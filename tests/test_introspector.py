@@ -1427,6 +1427,66 @@ def test_postgres_introspection_keeps_the_user_defined_TYPE_KIND_and_enum_labels
     assert "NULLIF(t.typtype, 'b')" in connection.sql, connection.sql
 
 
+def test_a_domains_base_type_is_read_with_the_domains_own_modifier() -> None:
+    """v0.1.593 step 4 review: a domain-typed column's ``atttypmod`` is always -1 (the
+    modifier is the domain's, ``pg_type.typtypmod``, as information_schema's
+    _pg_truetypmod and the CDC probe read it), so ``format_type(typbasetype, atttypmod)``
+    gave a domain over varchar(20) the base ``character varying``. Its key was then sized
+    as unbounded: a false "about 1025 bytes" note on Schema Conversion, and the column
+    refused as a composite key's leader."""
+    from dsql_migrator.core.converter import SchemaConverter
+    from dsql_migrator.core.models import ColumnDef, SourceType, TableDef
+    from dsql_migrator.core.source_dialect.postgres import _pg_enrich_columns
+    from dsql_migrator.ui.schema_conversion_apply import composite_leading_candidates
+
+    class _Result:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def mappings(self):
+            return self._rows
+
+    class _Connection:
+        def execute(self, statement, params):  # noqa: ANN001, ANN201
+            self.sql = " ".join(str(statement).split())
+            # What PostgreSQL returns for the query as written: format_type over the
+            # domain's typtypmod spells the base type's length.
+            return _Result(
+                [
+                    {"col": "id", "typ": "bigint", "gen": "", "ident": ""},
+                    {"col": "code", "typ": "app.code", "gen": "", "ident": "",
+                     "typkind": "d", "base_typ": "character varying(20)"},
+                    {"col": "tenant", "typ": "app.tenant", "gen": "", "ident": "",
+                     "typkind": "d", "base_typ": "character varying(20)"},
+                ]
+            )
+
+    connection = _Connection()
+    keyed = TableDef(
+        name="app.t",
+        columns=[ColumnDef(name="code", mysql_type="x", nullable=False),
+                 ColumnDef(name="v", mysql_type="bigint")],
+        primary_key=["code"],
+    )
+    _pg_enrich_columns(connection, "app", [keyed])
+    assert "format_type(t.typbasetype, t.typtypmod) END AS base_typ" in connection.sql, (
+        connection.sql
+    )
+    assert "format_type(t.typbasetype, a.atttypmod)" not in connection.sql
+    assert keyed.columns[0].base_type == "character varying(20)"
+    result = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(keyed)
+    assert not any("1024" in w.message for w in result.warnings), result.warnings
+
+    by_id = TableDef(
+        name="app.t",
+        columns=[ColumnDef(name="id", mysql_type="bigint", nullable=False),
+                 ColumnDef(name="tenant", mysql_type="x", nullable=False)],
+        primary_key=["id"],
+    )
+    _pg_enrich_columns(connection, "app", [by_id])
+    assert composite_leading_candidates(by_id, is_postgres=True) == ["tenant"]
+
+
 def test_a_pending_rollback_error_is_judged_by_the_disconnect_behind_it():
     # SQLAlchemy raises PendingRollbackError on a connection an earlier disconnect
     # invalidated; it is transient exactly when that earlier error was.

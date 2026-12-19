@@ -1412,6 +1412,33 @@ def test_shardable_leading_int_pk_postgres_membership() -> None:
         assert shardable_leading_int_pk(table, pg) is None, t
 
 
+def test_a_key_on_a_domain_over_bigint_is_range_sharded() -> None:
+    """v0.1.593 step 4 review: a domain is judged by its base type, as keys and indexes
+    are. By its NAME (``app.posint``) a large table keyed on a domain over bigint was read
+    by one reader whatever Reader shards said, while the same table keyed on a plain bigint
+    was split."""
+    from dsql_migrator.core.exporter import shardable_leading_int_pk
+    from dsql_migrator.core.source_dialect import PostgresSourceDialect
+
+    pg = PostgresSourceDialect()
+
+    def domain(name: str, base: str) -> ColumnDef:
+        return ColumnDef(name=name, mysql_type=f"app.{name}_t", type_kind="domain", base_type=base)
+
+    single = TableDef(name="t", columns=[domain("id", "bigint")], primary_key=["id"])
+    assert shardable_leading_int_pk(single, pg) == "id"
+    composite = TableDef(
+        name="t",
+        columns=[domain("tenant", "integer"), ColumnDef(name="uid", mysql_type="uuid")],
+        primary_key=["tenant", "uid"],
+    )
+    assert shardable_leading_int_pk(composite, pg) == "tenant"
+    # A domain over a non-integer base stays one reader.
+    for base in ("text", "uuid", "numeric(10,0)", "character varying(20)"):
+        table = TableDef(name="t", columns=[domain("id", base)], primary_key=["id"])
+        assert shardable_leading_int_pk(table, pg) is None, base
+
+
 def test_governor_reading_expires_after_the_ttl() -> None:
     """The cache-MISS half of the TTL, which a frozen clock cannot express.
 

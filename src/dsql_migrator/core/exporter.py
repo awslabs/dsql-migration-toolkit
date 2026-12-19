@@ -369,6 +369,9 @@ def shardable_leading_int_pk(
     value co-locate in one shard (a composite key is never split across shards) and
     the within-shard keyset walk still uses the full composite cursor. A non-integer
     leading column returns None -> one reader (always correct, just not parallel).
+    A PostgreSQL DOMAIN is judged by its base type (``base_type``, set only for a domain):
+    a key on a domain over bigint is an integer key, as Aurora DSQL stores and the source
+    orders it.
     """
     pk = list(table.primary_key)
     if not pk:
@@ -376,7 +379,8 @@ def shardable_leading_int_pk(
     leading = pk[0]
     for column in table.columns:
         if column.name == leading:
-            base = column.mysql_type.split("(")[0].strip().lower().split()[0]
+            stored = column.base_type or column.mysql_type
+            base = stored.split("(")[0].strip().lower().split()[0]
             return leading if base in dialect.integer_pk_types else None
     return None
 

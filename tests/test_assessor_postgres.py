@@ -10,6 +10,8 @@ condition is a STRUCTURAL field the PG inventory populates are kept -- with PG-w
 variants where the MySQL prose would have been wrong.
 """
 
+import pytest
+
 from dsql_migrator.core.assessor import CompatibilityAssessor, default_rules
 from dsql_migrator.core.assessor_postgres import default_rules as pg_default_rules
 from dsql_migrator.core.models import (
@@ -1350,6 +1352,32 @@ def test_domain_over_money_names_the_stand_in_to_change_to() -> None:
     assert f.classification is Classification.UNSUPPORTED
     assert "a domain over money, which Aurora DSQL does not support" in f.risk
     assert "(for example to numeric(23,4))" in f.recommendation, f.recommendation
+
+
+@pytest.mark.parametrize(
+    "base",
+    ["citext", "ext.citext", "hstore", "ltree", "isbn", "geometry(Point,4326)", "oid", "pg_lsn"],
+)
+def test_domain_over_an_extension_or_system_type_says_aurora_dsql_lacks_it(base: str) -> None:
+    """v0.1.593 step 4 review: a domain over citext (a common email domain), hstore, PostGIS
+    geometry, or a system type such as oid was told "a type this tool did not read: if
+    citext is itself a domain ..., create both domains there, citext first". The tool knows
+    these names, and Aurora DSQL has none of them."""
+    f = _type_finding(_domain("email", "app.email", base))
+    assert f.classification is Classification.UNSUPPORTED
+    assert (
+        f"a domain over {base}, which Aurora DSQL does not support, so the domain cannot be "
+        "created there"
+    ) in f.risk, f.risk
+    assert "did not read" not in f.risk + f.recommendation
+    assert "create both domains" not in f.risk + f.recommendation
+
+
+def test_a_domain_over_a_user_type_named_like_a_system_type_is_not_read() -> None:
+    """A system type is never qualified by format_type, so a qualified ``app.oid`` is a type
+    of the user's (perhaps a domain): still the did-not-read text."""
+    f = _type_finding(_domain("ref", "app.ref", "app.oid"))
+    assert "a type this tool did not read" in f.risk, f.risk
 
 
 def test_domain_over_a_domain_names_both() -> None:

@@ -2156,10 +2156,11 @@ def test_an_index_on_a_domain_over_an_unindexable_type_is_still_skipped(base: st
     assert not any("ix_v" in d for d in r.index_ddls), r.index_ddls
     (skip,) = [w for w in r.warnings if "ix_v" in w.message]
     assert skip.classification is Classification.MANUAL
-    if base == "jsonb":
-        assert "ix_v (on v app.v (a domain over jsonb))" in skip.message, skip.message
-    else:
-        assert "bytea" in skip.message
+    # The index is named with the domain it is over, as the column's own note names it.
+    assert f"ix_v (on v app.v (a domain over {base}))" in skip.message, skip.message
+    if base == "bytea":
+        # Live: for a domain the error names the domain, not bytea.
+        assert '"datatype app.v is not supported in a key"' in skip.message, skip.message
 
 
 def test_a_primary_key_on_a_domain_over_bytea_is_bytea_key() -> None:
@@ -2170,22 +2171,54 @@ def test_a_primary_key_on_a_domain_over_bytea_is_bytea_key() -> None:
 
     key = _domain_col("k", "app.bin", "bytea")
     r = _convert_pg(key, _col("v", "text"), primary_key=("k",))
-    assert any(
-        "datatype bytea is not supported in a key" in w.message
-        and "primary key" in w.message
-        and w.classification is Classification.UNSUPPORTED
-        for w in r.warnings
-    ), r.warnings
+    (note,) = [w for w in r.warnings if "not supported in a key" in w.message]
+    assert note.classification is Classification.UNSUPPORTED
+    # Named by its domain (the user sees app.bin in the source DDL, not bytea), with the
+    # error Aurora DSQL gives for a domain.
+    assert "the primary key includes k app.bin (a domain over bytea), so" in note.message
+    assert "k (bytea)" not in note.message, note.message
+    assert '"datatype app.bin is not supported in a key"' in note.message, note.message
     table = TableDef(name="app.t", columns=[key, _col("v", "text")], primary_key=["k"])
     report = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(
         SourceInventory(tables=[table])
     )
     (item,) = report.items
     assert item.classification is Classification.UNSUPPORTED
-    assert any(
-        c.rule_id == "BYTEA_KEY" and c.classification is Classification.UNSUPPORTED
-        for c in item.concerns
-    ), item.concerns
+    (concern,) = [c for c in item.concerns if c.rule_id == "BYTEA_KEY"]
+    assert concern.classification is Classification.UNSUPPORTED
+    assert concern.risk == note.message  # Evaluation says what Schema Conversion says
+
+
+def test_a_bytea_key_note_names_each_domain_and_keeps_the_plain_bytea_wording() -> None:
+    """A key over a plain bytea column and a domain over bytea: each is named as it is
+    declared, an index over a plain bytea column keeps its bare name, and a table with no
+    domain keeps the wording it always had."""
+    from dsql_migrator.core.models import IndexDef
+
+    r = _convert_pg(
+        _col("raw", "bytea", False),
+        _domain_col("k", "app.bin", "bytea"),
+        _col("blob", "bytea"),
+        primary_key=("raw", "k"),
+        indexes=[IndexDef(name="ix_blob", columns=["blob"], unique=False)],
+    )
+    (note,) = [w for w in r.warnings if "not supported in a key" in w.message]
+    assert "the primary key includes raw (bytea), k app.bin (a domain over bytea), so" in (
+        note.message
+    ), note.message
+    assert "secondary index(es) ix_blob are on bytea column(s)" in note.message, note.message
+    plain = _convert_pg(
+        _col("raw", "bytea", False),
+        _col("blob", "bytea"),
+        primary_key=("raw",),
+        indexes=[IndexDef(name="ix_blob", columns=["blob"], unique=False)],
+    )
+    (note,) = [w for w in plain.warnings if "not supported in a key" in w.message]
+    assert note.message.startswith(
+        'Aurora DSQL cannot use a bytea column in a key ("datatype bytea is not supported '
+        'in a key"): the primary key includes raw (bytea), so'
+    ), note.message
+    assert "domain" not in note.message
 
 
 def test_a_primary_key_on_a_domain_over_jsonb_is_unindexable() -> None:
@@ -2215,6 +2248,8 @@ def test_a_key_on_a_domain_over_integer_is_sized_by_its_base_type() -> None:
 
     r = _convert_pg(
         _domain_col("id", "app.posint", "integer"),
+        # The base as the introspector reads it, with the domain's own modifier
+        # (test_introspector's test_a_domains_base_type_is_read_with_the_domains_own_modifier).
         _domain_col("code", "app.code", "character varying(20)"),
         indexes=[IndexDef(name="ix_code", columns=["code"], unique=True)],
     )

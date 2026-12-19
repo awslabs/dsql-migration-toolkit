@@ -6890,18 +6890,56 @@ def _bytea_key_note(
     pk_bytea, index_bytea, unique_bytea = bytea_key_parts(table, is_postgres=is_postgres)
     if not pk_bytea and not index_bytea:
         return None
+    # A PostgreSQL domain over bytea is named by its domain, as the column's own note and
+    # the source DDL name it, and Aurora DSQL's error names the domain too (live-verified:
+    # "datatype probe593.bin is not supported in a key").
+    domains: dict[str, ColumnDef] = (
+        {c.name: c for c in table.columns if c.type_kind == "domain" and _is_pg_bytea(c)}
+        if is_postgres
+        else {}
+    )
+    labels: dict[str, str] = {}
+    if domains:
+        from dsql_migrator.core.converter_postgres import pg_domain_base_clause
+
+        labels = {
+            name: f"{c.mysql_type} ({pg_domain_base_clause(c)})" for name, c in domains.items()
+        }
+    indexes_by_name = {index.name: index for index in table.indexes}
+    # The domain columns the note is about, in its own order: the key's, then each index's.
+    named = [
+        c
+        for c in [*pk_bytea, *(c for n in index_bytea for c in indexes_by_name[n].columns)]
+        if c in domains
+    ]
     parts: list[str] = []
     if pk_bytea:
+        listed = (
+            ", ".join(
+                f"{name} {labels[name]}" if name in domains else f"{name} {key_type_phrase}"
+                for name in pk_bytea
+            )
+            if any(name in domains for name in pk_bytea)
+            else f"{', '.join(pk_bytea)} {key_type_phrase}"
+        )
         parts.append(
-            f"the primary key includes {', '.join(pk_bytea)} {key_type_phrase}, so the "
+            f"the primary key includes {listed}, so the "
             "generated CREATE TABLE will be REJECTED as-is and neither the table nor its "
             "data migrates — change the key column to a keyable type (store it as text, "
             "a uuid, or a hash) before applying"
         )
     if index_bytea:
+
+        def _index_label(name: str) -> str:
+            on = [c for c in indexes_by_name[name].columns if c in domains]
+            if not on:
+                return name
+            return f"{name} (on {', '.join(f'{c} {labels[c]}' for c in on)})"
+
         index_part = (
-            f"secondary index(es) {', '.join(index_bytea)} are on bytea column(s) and were "
-            "therefore NOT emitted (queries relying on them will fall back to a scan)"
+            f"secondary index(es) {', '.join(_index_label(n) for n in index_bytea)} are on "
+            "bytea column(s) and were therefore NOT emitted (queries relying on them will "
+            "fall back to a scan)"
         )
         if unique_bytea:
             # A skipped UNIQUE index is not just slower queries: the target accepts the
@@ -6921,7 +6959,14 @@ def _bytea_key_note(
         kind=ConversionNoteKind.LOSS,
         message=(
             "Aurora DSQL cannot use a bytea column in a key (\"datatype bytea is not "
-            f"supported in a key\"): {'; also, '.join(parts)}."
+            "supported in a key\""
+            + (
+                "; for a domain over bytea the error names the domain, as in \"datatype "
+                f"{domains[named[0]].mysql_type} is not supported in a key\""
+                if named
+                else ""
+            )
+            + f"): {'; also, '.join(parts)}."
         ),
     )
 

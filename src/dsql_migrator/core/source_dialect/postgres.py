@@ -554,9 +554,12 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                 # A DOMAIN's format_type is the domain NAME, but PostgreSQL still
                 # describes the result with the BASE type's OID (so psycopg applies the
                 # base loader). Carry the base type so read decisions see the storage
-                # type; NULL for a non-domain (typtype <> 'd').
+                # type; NULL for a non-domain (typtype <> 'd'). With the DOMAIN's own
+                # modifier, as information_schema's _pg_truetypmod reads it: a domain-typed
+                # column's atttypmod is always -1, so a domain over varchar(20) read as an
+                # unbounded "character varying" and its key was sized as up to ~1025 bytes.
                 ", CASE WHEN t.typtype = 'd' THEN "
-                "  format_type(t.typbasetype, a.atttypmod) END AS base_typ "
+                "  format_type(t.typbasetype, t.typtypmod) END AS base_typ "
                 # The generated column's EXPRESSION. attgenerated above only says a column
                 # IS generated, so the rendered source DDL had to print
                 # "/* expression not captured */" -- while the Evaluation finding told the

@@ -127,8 +127,12 @@ ROW_PROBES: "dict[tuple[str, str], dict[str, list[Probe]]]" = {
         Probe("ch02.pair", _kw(type_kind="composite"))]},
     ("postgres", "CREATE DOMAIN"): {"replace": [
         Probe("ch02.email", _kw(type_kind="domain", base_type="text"))]},
-    ("postgres", "CREATE DOMAIN … AS cube"): {"replace": [
-        Probe("ch02.earth", _kw(type_kind="domain", base_type="cube"))]},
+    # Its CDC cell is the money domain's ("—"): CDC follows the base type, which the note
+    # says, so a domain over cube (Arrives NULL) is not a probe of this row.
+    ("postgres", "CREATE DOMAIN … AS money"): {"replace": [
+        Probe("ch02.price", _kw(type_kind="domain", base_type="money")),
+        Probe("ch02.email", _kw(type_kind="domain", base_type="citext")),
+        Probe("ch02.ref", _kw(type_kind="domain", base_type="oid"))]},
     ("postgres", "CREATE TYPE … AS RANGE"): {"replace": [
         Probe("ch02.floatrange", _kw(type_kind="range"))]},
     ("postgres", "integer[] | text[]"): {"extra": [
