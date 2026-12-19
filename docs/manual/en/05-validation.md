@@ -35,10 +35,11 @@ Validation works **per table**, with increasing levels of rigor you can choose:
   as a false match).
 - **CDC migrations:** any table the stream dead-lettered a change for is also compared by
   **CHECKSUM**, whatever mode you pick — a row count cannot see a missed UPDATE (see 5.5).
-- **Reconcile applies to single-column integer PKs**, which have a well-defined ordering
-  across both engines. Composite or non-integer PKs are skipped for the reconcile pass
-  (count and checksum still apply). A `TINYINT(1)` key, a boolean on Aurora DSQL, is
-  reconciled too: its `false` / `true` are compared as MySQL's 0 / 1.
+- **Reconcile applies to single-column integer PKs** (a PostgreSQL domain over an integer
+  type counts), which have a well-defined ordering across both engines. Composite or
+  non-integer PKs are skipped for the reconcile pass (count and checksum still apply). A
+  `TINYINT(1)` key, a boolean on Aurora DSQL, is reconciled too: its `false` / `true` are
+  compared as MySQL's 0 / 1.
 - **Checksum leaves out floating-point and JSON columns of a MySQL source**
   (`FLOAT`/`DOUBLE`, `JSON`: no text form that renders identically on both engines); the
   report lists them as **"not value-compared."** On a **PostgreSQL** source only plain

@@ -1407,6 +1407,10 @@ def integer_pk_column(table: TableDef) -> Optional[str]:
     (text/collation ordering can differ across engines). A composite, missing, or
     non-integer PK returns ``None`` (the table is reconciled by count/checksum
     only, never scanned).
+
+    A PostgreSQL DOMAIN is judged by its base type (``base_type``, set only for a
+    domain), as the Full Load reader's shard-key check is: a key on a domain over
+    bigint is an integer key, which both engines order numerically.
     """
     if len(table.primary_key) != 1:
         return None
@@ -1416,7 +1420,8 @@ def integer_pk_column(table: TableDef) -> Optional[str]:
         return None
     # Strip a display width ("int(11)" -> "int") and modifiers ("int unsigned"
     # -> "int") to the base type token.
-    base = column.mysql_type.strip().lower().split("(")[0].split()[0]
+    stored = column.base_type or column.mysql_type
+    base = stored.strip().lower().split("(")[0].split()[0]
     return pk if base in _INTEGER_BASE_TYPES else None
 
 
