@@ -45,7 +45,9 @@ serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema
 > PostgreSQL이고 Aurora DSQL에서 거의 그대로 (PG → DSQL은 거의 동일한 방언) 실행되므로 대부분의
 > 쿼리가 이미 유효한 DSQL입니다. 엔진 중립적인 **Test on target**과 **AI DBA**로 바로 넘어가세요.
 > Convert는 PostgreSQL 쿼리의 행 잠금도 위와 같이 표시합니다: 낙관적 동시성 제어에서의 `FOR UPDATE`, 그리고
-> `FOR UPDATE`로 바뀌는 `FOR SHARE` / `FOR NO KEY UPDATE`.
+> `FOR UPDATE`로 바뀌는 `FOR SHARE` / `FOR NO KEY UPDATE`. 문자열 리터럴은 작성한 그대로 유지됩니다.
+> 이스케이프 문자열(`E'...'`)과 유니코드 이스케이프 문자열(`U&'...'`)은 바뀌지 않고 복사되며, 달러 인용
+> 문자열은 값이 같은 일반 따옴표 문자열이 됩니다.
 
 원본과 변환된 SQL을 나란히 보여줘 무엇이 바뀌었는지 정확히 확인할 수 있습니다.
 

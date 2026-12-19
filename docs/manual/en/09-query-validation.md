@@ -50,7 +50,9 @@ scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupport
 > dialect), so most queries are already valid DSQL. Skip straight to **Test on target**
 > and the **AI DBA**, which are engine-neutral. Convert still flags a PostgreSQL query's row
 > locks the same way (above): `FOR UPDATE` under optimistic concurrency, and `FOR SHARE` /
-> `FOR NO KEY UPDATE` rewritten to `FOR UPDATE`.
+> `FOR NO KEY UPDATE` rewritten to `FOR UPDATE`. String literals are kept as written: an
+> escape string (`E'...'`) or a Unicode escape string (`U&'...'`) is copied unchanged, and a
+> dollar-quoted string becomes a plain quoted one with the same value.
 
 The original and the converted SQL are shown side by side so you can see exactly what
 changed.

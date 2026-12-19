@@ -653,6 +653,21 @@ def test_pretty_sql_multilines_and_falls_back_on_garbage() -> None:
     assert _pretty_sql("") == ""
 
 
+def test_pretty_sql_keeps_e_string() -> None:
+    # Re-rendered as plain PostgreSQL, E'a\\b' (a\b) was shown e'a\b' (a and a backspace):
+    # the turn named a query other than the one that ran.
+    from dsql_migrator.ui.query_playground import _pretty_sql
+
+    assert r"E'a\\b'" in _pretty_sql(r"SELECT E'a\\b' FROM t")
+    assert r"U&'d\0061t'" in _pretty_sql(r"SELECT U&'d\0061t' FROM t")
+    turn = _build_retest_turn(
+        _probe(ProbeOutcome.PASSED, dpu_total=0.03, plan="Seq Scan", analyzed=True),
+        None,
+        rewrite_sql=r"SELECT id FROM t WHERE p = E'a\\b'",
+    )
+    assert r"E'a\\b'" in turn
+
+
 def test_retest_turn_includes_pretty_tested_query() -> None:
     # The turn should show the exact query it ran, pretty-printed in a ```sql block.
     turn = _build_retest_turn(

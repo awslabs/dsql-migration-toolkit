@@ -1061,14 +1061,116 @@ def test_savepoint_keyword_before_a_name_is_still_the_keyword(
 def test_pg_query_reads_an_e_string_with_an_escaped_quote() -> None:
     # A query dialect that declared no tokenizer got a new subclass of PostgreSQL's, whose
     # byte-string escapes sqlglot reset to the plain-string ones: E'it\'s' failed to
-    # tokenize (MANUAL, PARSE_ERROR) though PostgreSQL runs it.
+    # tokenize (MANUAL, PARSE_ERROR) though PostgreSQL runs it. It is now kept as written
+    # (it was written e'it''s', the same value).
     result = _convert_as("postgres", r"SELECT * FROM t WHERE a = E'it\'s'")
-    assert result.converted_sql == "SELECT * FROM t WHERE a = e'it''s'"
+    assert result.converted_sql == r"SELECT * FROM t WHERE a = E'it\'s'"
     assert result.classification is Classification.AUTO
     assert result.warnings == []
     result = _convert_as("postgres", r"UPDATE t SET note = E'it\'s' WHERE id = 1")
-    assert result.converted_sql == "UPDATE t SET note = e'it''s' WHERE id = 1"
+    assert result.converted_sql == r"UPDATE t SET note = E'it\'s' WHERE id = 1"
     assert result.classification is Classification.AUTO
+    for literal in (r"E'a\nb'", r"e'\x41'", r"E'\101'", r"E'\u00e9'"):
+        result = _convert_as("postgres", f"SELECT {literal}")
+        assert result.converted_sql == f"SELECT {literal}"
+        assert result.classification is Classification.AUTO
+        assert result.warnings == []
+
+
+# A PostgreSQL escape string is kept as written. sqlglot decodes \\ to \ (and \b, \f, \n
+# ... to the characters) but keeps \x41 raw, and never doubles a backslash again: E'a\\b'
+# (a\b, 3 characters) came out e'a\b' (a and a backspace) on Aurora DSQL, graded AUTO.
+
+
+@pytest.mark.parametrize(
+    "literal",
+    [r"E'a\\b'", r"E'C:\\dir\\file'", r"E'^\\d+$'", r"E'\\'", r"E'a\\\\b'", r"E'\\x4142'"],
+)
+@pytest.mark.parametrize(
+    "template",
+    ["SELECT {}", "INSERT INTO t VALUES ({})", "SELECT * FROM t WHERE s ~ {}"],
+)
+def test_pg_e_string_with_escaped_backslash_is_kept_as_written(template: str, literal: str) -> None:
+    result = _convert_as("postgres", template.format(literal))
+    assert result.converted_sql is not None
+    assert literal in result.converted_sql
+    assert result.converted_sql == template.format(literal)
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+def test_pg_lone_backslash_e_string_stays_terminated() -> None:
+    # Written e'\' it was a string that never ends.
+    result = _convert_as("postgres", r"SELECT E'\\'")
+    assert result.converted_sql == r"SELECT E'\\'"
+    assert result.classification is Classification.AUTO
+    sqlglot.tokenize(result.converted_sql, read="postgres")  # raises on an unterminated string
+
+
+def test_pg_e_string_hex_escape_is_not_confused_with_an_escaped_backslash() -> None:
+    # E'\\x41' is the four characters \x41; E'\x41' is the one character A. Decoded, the
+    # two read the same.
+    result = _convert_as("postgres", r"SELECT E'\\x41', E'\x41'")
+    assert result.converted_sql == r"SELECT E'\\x41', E'\x41'"
+    assert result.classification is Classification.AUTO
+
+
+def test_pg_e_string_kept_pretty_in_blocks_and_rewrites() -> None:
+    from dsql_migrator.core.models import SourceType
+
+    converter = QueryConverter(source_type=SourceType.POSTGRES)
+    pretty = converter.convert(r"SELECT E'a\\b' AS p FROM t WHERE id = 1", pretty=True)
+    assert "\n" in pretty.converted_sql
+    assert r"E'a\\b'" in pretty.converted_sql
+    block = _convert_as("postgres", r"BEGIN; UPDATE t SET p = E'C:\\x' WHERE id = 1; COMMIT")
+    assert block.converted_sql == r"BEGIN; UPDATE t SET p = E'C:\\x' WHERE id = 1; COMMIT"
+    assert block.classification is Classification.AUTO
+    # Through the row-lock rewrite, which copies the tree.
+    locked = _convert_as("postgres", r"SELECT * FROM t WHERE p = E'a\\b' FOR SHARE")
+    assert locked.converted_sql == r"SELECT * FROM t WHERE p = E'a\\b' FOR UPDATE"
+    assert [w.code for w in locked.warnings] == ["ROW_LOCK_REWRITTEN"]
+    upsert = _convert_as(
+        "postgres", r"INSERT INTO t (a) VALUES (E'\\') ON CONFLICT (a) DO UPDATE SET a = E'q\\'"
+    )
+    assert r"VALUES (E'\\')" in upsert.converted_sql
+    assert r"SET a = E'q\\'" in upsert.converted_sql
+    assert upsert.classification is Classification.AUTO
+
+
+def test_pg_unicode_escape_string_is_kept() -> None:
+    # sqlglot read U&'...' as the column u AND a string (U & '...'), graded AUTO: 42703 on
+    # Aurora DSQL. With UESCAPE it could not be read at all (MANUAL, PARSE_ERROR).
+    for sql in (
+        r"SELECT U&'d\0061t\+000061'",
+        r"SELECT u&'d\0061t'",
+        r"SELECT U&'d!0061t' UESCAPE '!' AS x",
+        r"SELECT * FROM t WHERE s = U&'d!0061t' UESCAPE '!'",
+    ):
+        result = _convert_as("postgres", sql)
+        assert result.converted_sql == sql
+        assert result.classification is Classification.AUTO
+        assert result.warnings == []
+    # Spaced, it is still the bitwise AND of a column and a string.
+    from dsql_migrator.core.query_converter import _PostgresQueryDialect
+
+    spaced = _convert_as("postgres", "SELECT u & 'x' FROM t")
+    assert spaced.converted_sql == "SELECT u & 'x' FROM t"
+    tree = sqlglot.parse_one("SELECT u & 'x' FROM t", read=_PostgresQueryDialect)
+    assert tree.find(sqlglot.exp.BitwiseAnd) is not None
+    assert tree.find(sqlglot.exp.UnicodeString) is None
+
+
+def test_pg_dollar_quoted_and_plain_strings_still_convert() -> None:
+    assert _convert_as("postgres", r"SELECT $$a\b$$").converted_sql == r"SELECT 'a\b'"
+    assert _convert_as("postgres", "SELECT $q$it's$q$").converted_sql == "SELECT 'it''s'"
+    assert _convert_as("postgres", r"SELECT 'a\b'").converted_sql == r"SELECT 'a\b'"
+    assert _convert_as("postgres", "SELECT B'101', X'1F'").converted_sql == "SELECT b'101', x'1F'"
+
+
+def test_mysql_backslash_string_is_not_written_as_an_e_string() -> None:
+    result = _convert_as("mysql", r"SELECT 'a\\b'")
+    assert result.converted_sql == r"SELECT 'a\b'"
+    assert "E'" not in result.converted_sql and "e'" not in result.converted_sql
 
 
 def test_query_dialects_tokenize_as_their_base_dialects() -> None:
@@ -1080,6 +1182,15 @@ def test_query_dialects_tokenize_as_their_base_dialects() -> None:
     def settings(klass: type) -> dict:
         return {name: getattr(klass, name) for name in dir(klass) if name.isupper()}
 
-    for dialect, base in ((_PostgresQueryDialect, Postgres), (_MySqlQueryDialect, MYSQL_EXPRESSION_DIALECT)):
-        assert dialect.tokenizer_class is base.tokenizer_class
-        assert settings(dialect) == settings(base)
+    # MySQL's is the base tokenizer itself.
+    assert _MySqlQueryDialect.tokenizer_class is MYSQL_EXPRESSION_DIALECT.tokenizer_class
+    assert settings(_MySqlQueryDialect) == settings(MYSQL_EXPRESSION_DIALECT)
+    # PostgreSQL's adds the U&'...' string: it keeps the base's byte-string escapes (an
+    # undeclared subclass's would be reset to the plain-string ones), and the dialect
+    # settings differ only in where a Unicode string starts and ends.
+    tokenizer = _PostgresQueryDialect.tokenizer_class
+    assert issubclass(tokenizer, Postgres.tokenizer_class)
+    assert tokenizer.BYTE_STRING_ESCAPES == Postgres.tokenizer_class.BYTE_STRING_ESCAPES
+    ours, base = settings(_PostgresQueryDialect), settings(Postgres)
+    assert ours.keys() == base.keys()
+    assert {name for name in ours if ours[name] != base[name]} == {"UNICODE_START", "UNICODE_END"}

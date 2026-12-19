@@ -52,6 +52,7 @@ from dsql_migrator.core.query_converter import (
     QueryConversionResult,
     QueryConverter,
     StatementKind,
+    _PostgresQueryDialect,
     table_column_names,
 )
 from dsql_migrator.core.query_playground import (
@@ -282,7 +283,9 @@ def _pretty_sql(sql: str) -> str:
 
     The re-test turn is shown verbatim in the chat drawer, so a one-line rewritten
     query reads much better multi-lined. Uses ``sqlglot`` (already a dependency)
-    with the PostgreSQL dialect (DSQL is PG-wire). Falls back to the original text
+    with the Query Converter's PostgreSQL dialect (DSQL is PG-wire), which keeps an
+    escape string (``E'...'``) or a Unicode escape string (``U&'...'``) as written, so
+    the turn shows the query as it ran. Falls back to the original text
     if parsing fails — never raises, since this is display polish, not correctness.
     """
     text = (sql or "").strip().rstrip(";")
@@ -292,7 +295,7 @@ def _pretty_sql(sql: str) -> str:
         import sqlglot
 
         formatted = sqlglot.transpile(
-            text, read="postgres", write="postgres", pretty=True
+            text, read=_PostgresQueryDialect, write=_PostgresQueryDialect, pretty=True
         )
         return formatted[0] if formatted else text
     except Exception:  # noqa: BLE001 - display only; keep the original on any error

@@ -2488,7 +2488,9 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
     """MySQL as the Query Converter reads it: :data:`MYSQL_EXPRESSION_DIALECT` (a view's
     semantics) plus the savepoint statements, their names folded to lower case.
 
-    The tokenizer is the base dialect's own, as in :class:`_PostgresQueryDialect`."""
+    The tokenizer is the base dialect's own: a dialect that declares none gets a new
+    subclass of it, whose ``BYTE_STRING_ESCAPES`` sqlglot resets to its ``STRING_ESCAPES``
+    (see :class:`_PostgresQueryDialect`)."""
 
     Tokenizer = MYSQL_EXPRESSION_DIALECT.tokenizer_class
 
@@ -2496,18 +2498,65 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
         FOLD_SAVEPOINT_NAMES = True
 
 
+_BYTE_STRING = Postgres.Parser.PRIMARY_PARSERS[TokenType.BYTE_STRING]
+_UNICODE_STRING = Postgres.Parser.PRIMARY_PARSERS[TokenType.UNICODE_STRING]
+_WRITTEN = "dsql_migrator.written"  # node.meta key: a literal's text as the source wrote it
+
+
 class _PostgresQueryDialect(Postgres):
-    """PostgreSQL as the Query Converter reads it: the savepoint statements, their names
-    kept as PostgreSQL reads them.
+    """PostgreSQL as the Query Converter reads and writes it: the savepoint statements, their
+    names kept as PostgreSQL reads them, and an escape string (``E'...'``) or a Unicode
+    escape string (``U&'...'``, with or without ``UESCAPE``) written exactly as the source
+    wrote it.
 
-    The tokenizer is PostgreSQL's own: a dialect that declares none gets a new subclass of
-    it, and sqlglot resets a subclass's ``BYTE_STRING_ESCAPES`` to its ``STRING_ESCAPES``
-    -- the backslash escape of an ``E'...'`` string lost, ``E'it\\'s'`` no longer read."""
+    A literal is kept as written because its decoded text is ambiguous: sqlglot decodes
+    ``\\\\`` to ``\\`` and ``\\b`` / ``\\f`` / ``\\n`` ... to the characters, but keeps ``\\x41``
+    / ``\\101`` / ``\\u0041`` raw, so ``E'\\\\x41'`` and ``E'\\x41'`` read the same; and its
+    render never doubles a backslash again (``E'a\\\\b'``, the three characters ``a\\b``,
+    came out ``e'a\\b'``, ``a`` and a backspace). sqlglot's PostgreSQL tokenizer reads
+    ``U&'...'`` as the column ``u`` AND a string; this one reads it as the string.
 
-    Tokenizer = Postgres.tokenizer_class
+    ``BYTE_STRING_ESCAPES`` is declared: sqlglot resets an undeclared tokenizer subclass's
+    to its ``STRING_ESCAPES`` -- the backslash escape of an ``E'...'`` string lost,
+    ``E'it\\'s'`` no longer read."""
+
+    class Tokenizer(Postgres.Tokenizer):
+        BYTE_STRING_ESCAPES = Postgres.Tokenizer.BYTE_STRING_ESCAPES
+        UNICODE_STRINGS = [(prefix + "'", "'") for prefix in ("U&", "u&")]
 
     class Parser(_SavepointStatements, Postgres.Parser):
-        pass
+        def _as_written(self, parse: Callable, token: "sqlglot.tokens.Token") -> exp.Expression:
+            """The literal ``parse`` reads from ``token``, with its source text (through a
+            ``UESCAPE '<c>'``) kept for the render."""
+            node = parse(self, token)
+            node.meta[_WRITTEN] = self._find_sql(token, self._prev)
+            return node
+
+        # sqlglot looks a literal's token up in three maps (BYTE_STRING in the numeric and
+        # primary ones, UNICODE_STRING in the string and primary ones), each a copy made
+        # when the class was created, so each map that holds the token type is overridden.
+        NUMERIC_PARSERS = {
+            **Postgres.Parser.NUMERIC_PARSERS,
+            TokenType.BYTE_STRING: lambda self, token: self._as_written(_BYTE_STRING, token),
+        }
+        STRING_PARSERS = {
+            **Postgres.Parser.STRING_PARSERS,
+            TokenType.UNICODE_STRING: lambda self, token: self._as_written(_UNICODE_STRING, token),
+        }
+        PRIMARY_PARSERS = {
+            **Postgres.Parser.PRIMARY_PARSERS,
+            TokenType.BYTE_STRING: NUMERIC_PARSERS[TokenType.BYTE_STRING],
+            TokenType.UNICODE_STRING: STRING_PARSERS[TokenType.UNICODE_STRING],
+        }
+
+    class Generator(Postgres.Generator):
+        def bytestring_sql(self, expression: exp.ByteString) -> str:
+            written = expression.meta.get(_WRITTEN)
+            return written if isinstance(written, str) else super().bytestring_sql(expression)
+
+        def unicodestring_sql(self, expression: exp.UnicodeString) -> str:
+            written = expression.meta.get(_WRITTEN)
+            return written if isinstance(written, str) else super().unicodestring_sql(expression)
 
 
 class QueryConverter:
@@ -2575,7 +2624,9 @@ class QueryConverter:
 
         Parses ``sql`` in the source dialect, rewrites ``ON DUPLICATE KEY UPDATE``,
         notes each row-locking clause (``FOR SHARE`` / ``FOR NO KEY UPDATE`` written ``FOR
-        UPDATE``), and renders the result in the ``postgres`` dialect. ``pretty`` renders
+        UPDATE``), and renders the result in the ``postgres`` dialect (a PostgreSQL source's
+        ``E'...'`` / ``U&'...'`` strings as written, see :class:`_PostgresQueryDialect`).
+        ``pretty`` renders
         the converted SQL multi-line and indented (sqlglot pretty-print) so a long
         statement is readable in the UI;
         it changes only the formatting, never the semantics. Unparseable or
@@ -2692,7 +2743,9 @@ class QueryConverter:
         warnings.extend(_lock_statement_warnings(tree, is_postgres=self._is_postgres))
 
         try:
-            converted_sql = tree.sql(dialect=_POSTGRES, pretty=pretty)
+            # A PostgreSQL source's own dialect writes its escape strings as it wrote them.
+            write = read if self._is_postgres else _POSTGRES
+            converted_sql = tree.sql(dialect=write, pretty=pretty)
             if ignored:
                 converted_sql = _with_ignore(converted_sql, ignored)
         except sqlglot.errors.SqlglotError as exc:
