@@ -1469,9 +1469,15 @@ def test_a_domains_base_type_is_read_with_the_domains_own_modifier() -> None:
         primary_key=["code"],
     )
     _pg_enrich_columns(connection, "app", [keyed])
-    assert "format_type(t.typbasetype, t.typtypmod) END AS base_typ" in connection.sql, (
-        connection.sql
-    )
+    # v0.1.594: the base is read through a domain chain (test_v594_domains_varchar), each
+    # level with the domain's own modifier, and the deepest level's is what format_type
+    # spells the base with.
+    assert "SELECT t.typbasetype, t.typtypmod, 1," in connection.sql, connection.sql
+    assert "SELECT d.typbasetype, d.typtypmod, chain.depth + 1," in connection.sql
+    assert "format_type(base_oid, typmod) AS base_typ" in connection.sql
+    assert "atttypmod" not in connection.sql.split("LEFT JOIN LATERAL", 1)[1].split(
+        ") dom ON true", 1
+    )[0]
     assert "format_type(t.typbasetype, a.atttypmod)" not in connection.sql
     assert keyed.columns[0].base_type == "character varying(20)"
     result = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(keyed)

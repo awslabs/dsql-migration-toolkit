@@ -259,7 +259,31 @@ class ColumnDef(BaseModel):
             "therefore read NATIVELY -- collapsing a JSON literal ``null`` to SQL NULL -- "
             "and a domain over interval lost months/years to days, both silently, because "
             "the text-cast rule matched the domain name and found no jsonb/interval. "
+            "For a domain over a domain it is the type the chain is finally built on (see "
+            "``inner_domains``). "
             "``None`` when ``mysql_type`` already IS the storage type (the normal case)."
+        ),
+    )
+    inner_domains: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=lambda v: not v,
+        description=(
+            "For a PostgreSQL domain over another domain, the domains between the column's "
+            "own domain and ``base_type``, innermost first (the order they have to be "
+            "created in), as ``format_type`` names them: ``('app.email',)`` for a column of "
+            "``app.work_email``, a domain over ``app.email``, itself a domain over text. "
+            "Empty for any other column, and then left out of the payload, so an inventory "
+            "or saved session without such a column is unchanged."
+        ),
+    )
+    domain_not_null: bool = Field(
+        default=False,
+        exclude_if=lambda v: not v,
+        description=(
+            "True for a PostgreSQL domain column when its domain, or any domain under it, "
+            "is NOT NULL (``pg_type.typnotnull``). ``nullable`` follows the column's own "
+            "NOT NULL only, so it is True for such a column although the source refuses a "
+            "NULL in it. Left out of the payload while False."
         ),
     )
     comment: Optional[str] = Field(

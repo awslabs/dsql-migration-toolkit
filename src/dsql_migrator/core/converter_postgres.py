@@ -1088,33 +1088,59 @@ def _pg_type_schema(name: str) -> Optional[str]:
     return name[:cut] if cut > 0 else None
 
 
-def _pg_domain_create_how(pg_type: str, base_type: Optional[str]) -> str:
+def _pg_domain_create_how(
+    pg_type: str, base_type: Optional[str], *, inner_domains: "Sequence[str]" = ()
+) -> str:
     """How to create a domain on Aurora DSQL before the Apply, for the notes that say to:
     with its source definition, for example ``CREATE DOMAIN app.email AS text CHECK
     (...)``, after its schema -- which a new cluster does not have until the Apply creates
     it with the tables (``CREATE SCHEMA IF NOT EXISTS``), so the CREATE DOMAIN alone fails
-    there (3F000). ``base_type`` ``None``: written ``<base type>``. Pure."""
-    create = f"CREATE DOMAIN {pg_type} AS {base_type or '<base type>'} CHECK (...)"
-    schema = _pg_type_schema(pg_type)
-    if schema is None:
-        return f"with its definition from the source (psql's \\dD+ shows it), for example {create}"
+    there (3F000). ``base_type`` ``None``: written ``<base type>``. A domain over a domain
+    (``inner_domains``, innermost first) is created inner first: each schema the chain uses,
+    in order, then each domain over the one below it, starting ``inner first, ``. Pure."""
+    chain = [*inner_domains, pg_type]
+    create = "; ".join(
+        f"CREATE DOMAIN {name} AS {over} CHECK (...)"
+        for name, over in zip(chain, [base_type or "<base type>", *inner_domains])
+    )
+    schemas = list(dict.fromkeys(name for name in map(_pg_type_schema, chain) if name))
+    first = "inner first, " if inner_domains else ""
+    if not schemas:
+        return (
+            f"{first}with its definition from the source (psql's \\dD+ shows it), for "
+            f"example {create}"
+        )
     return (
-        "with its definition from the source (psql's \\dD+ shows it), in its schema, which a "
-        "new Aurora DSQL cluster does not have until the Apply creates it: for example "
-        f"CREATE SCHEMA IF NOT EXISTS {schema}; {create}"
+        f"{first}with its definition from the source (psql's \\dD+ shows it), in its schema, "
+        "which a new Aurora DSQL cluster does not have until the Apply creates it: for "
+        "example "
+        + "".join(f"CREATE SCHEMA IF NOT EXISTS {schema}; " for schema in schemas)
+        + create
     )
 
 
-def _pg_domain_note(pg_type: str, base_type: Optional[str]) -> str:
+def _pg_domain_note(
+    pg_type: str, base_type: Optional[str], *, inner_domains: "Sequence[str]" = ()
+) -> str:
     """The note on a column of a domain Aurora DSQL can create (see
-    :func:`unsupported_dsql_reason`). Pure."""
+    :func:`unsupported_dsql_reason`); for a domain over a domain (``inner_domains``,
+    innermost first), on every domain of the chain, inner first. Pure."""
+    how = _pg_domain_create_how(pg_type, base_type, inner_domains=inner_domains)
+    if inner_domains:
+        return (
+            f"'{pg_type}' is a user-defined DOMAIN over another domain. Aurora DSQL supports "
+            "CREATE DOMAIN, so this column can keep its type -- but the domains do not exist "
+            "on the target yet and the converter does not create them, so the CREATE TABLE "
+            f"would be rejected as-is. Create each domain on Aurora DSQL before you apply, "
+            f"{how}. Or replace the column's type with {base_type or '<base type>'}, the type "
+            "they are built on, and re-add their CHECKs on the column."
+        )
     return (
         f"'{pg_type}' is a user-defined DOMAIN. Aurora DSQL supports CREATE DOMAIN, so "
         "this column can keep its type -- but the domain does not exist on the target "
         "yet and the converter does not create it, so the CREATE TABLE would be "
-        "rejected as-is. Create the domain on Aurora DSQL first, "
-        f"{_pg_domain_create_how(pg_type, base_type)}. Or replace the column's type with the "
-        "domain's base type and re-add its CHECK on the column."
+        f"rejected as-is. Create the domain on Aurora DSQL first, {how}. Or replace the "
+        "column's type with the domain's base type and re-add its CHECK on the column."
     )
 
 
@@ -1241,12 +1267,15 @@ def pg_domain_verdict(column: ColumnDef) -> PgDomainVerdict:
     named constraint, as a primary key, and over another domain), so a domain over a type it
     supports is ``"creatable"``: the column keeps its type once the domain exists there. One
     over a type Aurora DSQL lacks (an array, money, xml, an extension's type such as cube or
-    citext, a system type such as oid) cannot be created: ``"base_unsupported"``. ``"base_unknown"`` is a base this tool did
-    not read -- a type of the user's, possibly a domain itself, since ``base_type`` is read
-    one level deep -- or no base at all. A domain over varchar or char whose declared
-    length is above what Aurora DSQL accepts (:func:`_pg_over_long_character`) is
-    ``"base_unsupported"`` too: its base type's name is supported, but not at that length.
-    For a column whose ``type_kind`` is ``"domain"``. Pure.
+    citext, a system type such as oid) cannot be created: ``"base_unsupported"``. A domain
+    over a domain is judged by ``base_type``, the type the chain is finally built on.
+    ``"base_unknown"`` is a base this tool did not read -- a type of the user's, possibly a
+    domain itself (a chain deeper than the 16 levels the inventory reads, or one in a saved
+    session from a build that read one level) -- or no base at all. A domain over varchar or
+    char whose declared length is above what Aurora DSQL accepts
+    (:func:`_pg_over_long_character`) is ``"base_unsupported"`` too: its base type's name is
+    supported, but not at that length. For a column whose ``type_kind`` is ``"domain"``.
+    Pure.
     """
     base = column.base_type
     if not base:
@@ -1289,27 +1318,31 @@ def pg_storage_type(column: ColumnDef) -> str:
 
 def pg_domain_base_clause(column: ColumnDef) -> str:
     """A DOMAIN column's type described by its base: ``a domain over text``, and for a
-    domain Aurora DSQL cannot create, why and what to do. Pure."""
+    domain Aurora DSQL cannot create, why and what to do. A domain over a domain names the
+    chain down to its base: ``a domain over app.email, itself a domain over text``. Pure."""
     base = column.base_type
     if not base:
         return "a user-defined domain type"
+    over = "a domain over " + ", itself a domain over ".join(
+        [*reversed(column.inner_domains), base]
+    )
     verdict = pg_domain_verdict(column)
     if verdict == "creatable":
-        return f"a domain over {base}"
+        return over
     if verdict == "base_unsupported":
         over_long = _pg_over_long_character(base)
         if over_long is not None:
             kind, ceiling = over_long
             return (
-                f"a domain over {base}, a declared length above the {ceiling} bytes Aurora "
+                f"{over}, a declared length above the {ceiling} bytes Aurora "
                 f"DSQL accepts for {kind}, so the domain cannot be created there as it is"
             )
         return (
-            f"a domain over {base}, which Aurora DSQL does not support, so the domain "
+            f"{over}, which Aurora DSQL does not support, so the domain "
             "cannot be created there"
         )
     return (
-        f"a domain over {base}, a type this tool did not read: if {base} is itself a domain "
+        f"{over}, a type this tool did not read: if {base} is itself a domain "
         "over a type Aurora DSQL supports, create both domains there, "
         f"{base} first, before you apply; otherwise change the column's type in Schema "
         "Conversion"
@@ -1322,7 +1355,9 @@ def pg_domain_reason(column: ColumnDef) -> str:
     has none); for one it cannot, why, and the column's type to change instead. Pure."""
     verdict = pg_domain_verdict(column)
     if verdict == "creatable" or not column.base_type:
-        return _pg_domain_note(column.mysql_type, column.base_type)
+        return _pg_domain_note(
+            column.mysql_type, column.base_type, inner_domains=column.inner_domains
+        )
     clause = pg_domain_base_clause(column)
     if verdict == "base_unsupported":
         target = substitute_pg_unsupported_type(column.base_type)[0] or "text"

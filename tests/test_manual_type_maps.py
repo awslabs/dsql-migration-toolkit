@@ -126,7 +126,10 @@ ROW_PROBES: "dict[tuple[str, str], dict[str, list[Probe]]]" = {
     ("postgres", "CREATE TYPE … AS (…)"): {"replace": [
         Probe("ch02.pair", _kw(type_kind="composite"))]},
     ("postgres", "CREATE DOMAIN"): {"replace": [
-        Probe("ch02.email", _kw(type_kind="domain", base_type="text"))]},
+        Probe("ch02.email", _kw(type_kind="domain", base_type="text")),
+        # v0.1.594: a domain over a domain, graded by the type it is finally built on.
+        Probe("ch02.work_email",
+              _kw(type_kind="domain", base_type="text", inner_domains=("ch02.email",)))]},
     # Its CDC cell is the money domain's ("—"): CDC follows the base type, which the note
     # says, so a domain over cube (Arrives NULL) is not a probe of this row.
     ("postgres", "CREATE DOMAIN … AS money"): {"replace": [
@@ -135,7 +138,10 @@ ROW_PROBES: "dict[tuple[str, str], dict[str, list[Probe]]]" = {
         Probe("ch02.ref", _kw(type_kind="domain", base_type="oid")),
         # v0.1.593 final review: a length above what Aurora DSQL accepts is graded so too.
         Probe("ch02.memo", _kw(type_kind="domain", base_type="character varying(70000)")),
-        Probe("ch02.code", _kw(type_kind="domain", base_type="character(5000)"))]},
+        Probe("ch02.code", _kw(type_kind="domain", base_type="character(5000)")),
+        # v0.1.594: a domain over a domain over money.
+        Probe("ch02.list_price",
+              _kw(type_kind="domain", base_type="money", inner_domains=("ch02.price",)))]},
     ("postgres", "CREATE TYPE … AS RANGE"): {"replace": [
         Probe("ch02.floatrange", _kw(type_kind="range"))]},
     ("postgres", "integer[] | text[]"): {"extra": [

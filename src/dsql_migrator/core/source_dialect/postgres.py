@@ -388,15 +388,16 @@ _PG_TYPE_KINDS = {
 # the inventory carries, and it is search_path-dependent (``money[]`` may be pg_catalog's or
 # a user enum's) while for a DOMAIN it is just the domain's NAME. The joins resolve both, by
 # OID:
-#   bt  -- a DOMAIN column resolved to its base type (the same idiom as
-#          _pg_enrich_columns' base_typ), so a domain over an array becomes the array.
+#   bt  -- a DOMAIN column resolved to its base type, one level deep, so a domain over
+#          an array becomes the array.
 #   et  -- the ELEMENT of a TRUE array type. ``typcategory = 'A'`` alone is wrong in BOTH
 #          directions, hence the pairing with ``typelem <> 0``: point/box/lseg/line/name all
 #          carry a non-zero typelem while being category G/S, and a DOMAIN over an array is
 #          category 'A' with typelem = 0. (Verified on PostgreSQL 17.11.)
 #   ebt -- an array OF a domain resolved to the domain's base element type, so
 #          ``ttz_dom[]`` classifies as ``timetz[]``.
-# Known limit: ONE level of domain resolution, matching _pg_enrich_columns' precedent. A
+# Known limit: ONE level of domain resolution (_pg_enrich_columns reads the whole chain,
+# so Evaluation judges a domain over a domain by the type it is finally built on). Here a
 # domain over a domain resolves to a user-schema type, fails the pg_catalog filter and is
 # simply not flagged -- a miss, never a false alarm.
 #
@@ -554,12 +555,8 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                 # A DOMAIN's format_type is the domain NAME, but PostgreSQL still
                 # describes the result with the BASE type's OID (so psycopg applies the
                 # base loader). Carry the base type so read decisions see the storage
-                # type; NULL for a non-domain (typtype <> 'd'). With the DOMAIN's own
-                # modifier, as information_schema's _pg_truetypmod reads it: a domain-typed
-                # column's atttypmod is always -1, so a domain over varchar(20) read as an
-                # unbounded "character varying" and its key was sized as up to ~1025 bytes.
-                ", CASE WHEN t.typtype = 'd' THEN "
-                "  format_type(t.typbasetype, t.typtypmod) END AS base_typ "
+                # type; NULL for a non-domain (typtype <> 'd'), from the `dom` join below.
+                ", dom.base_typ, dom.inner_domains, dom.domain_not_null "
                 # The generated column's EXPRESSION. attgenerated above only says a column
                 # IS generated, so the rendered source DDL had to print
                 # "/* expression not captured */" -- while the Evaluation finding told the
@@ -605,6 +602,32 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                 "JOIN pg_type t ON t.oid = a.atttypid "
                 "JOIN pg_class c ON c.oid = a.attrelid "
                 "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                # A domain's base type, through a domain over a domain down to the type it
+                # is finally built on. Read one level deep, a domain over app.email carried
+                # the NAME app.email as its base, so Evaluation called it a type it did not
+                # read (Unsupported), and Full Load read a chain over jsonb or interval
+                # natively (a JSON null became SQL NULL, months became days). Bounded at 16
+                # levels: a deeper chain keeps the deepest domain reached as its base. Each
+                # row carries the type below a domain with that domain's own modifier, as
+                # information_schema's _pg_truetypmod reads it (a domain-typed column's
+                # atttypmod is always -1, so a domain over varchar(20) read as an unbounded
+                # "character varying"); the deepest row pairs the innermost domain's
+                # modifier with its base. inner_domains names the domains below the
+                # column's own, outermost first; domain_not_null is whether any domain of
+                # the chain is NOT NULL (the column's attnotnull does not say so).
+                "LEFT JOIN LATERAL ("
+                "  WITH RECURSIVE chain(base_oid, typmod, depth, names, not_null) AS ("
+                "    SELECT t.typbasetype, t.typtypmod, 1, ARRAY[]::text[], t.typnotnull "
+                "    WHERE t.typtype = 'd' "
+                "    UNION ALL "
+                "    SELECT d.typbasetype, d.typtypmod, chain.depth + 1, "
+                "           chain.names || format_type(d.oid, NULL), "
+                "           chain.not_null OR d.typnotnull "
+                "    FROM chain JOIN pg_type d ON d.oid = chain.base_oid "
+                "    WHERE d.typtype = 'd' AND chain.depth < 16) "
+                "  SELECT format_type(base_oid, typmod) AS base_typ, names AS inner_domains, "
+                "         not_null AS domain_not_null "
+                "  FROM chain ORDER BY depth DESC LIMIT 1) dom ON true "
                 "LEFT JOIN pg_attrdef ad "
                 "  ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum "
                 "WHERE c.relname = :rel AND a.attnum > 0 "
@@ -620,6 +643,7 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                 tuple(
                     zip(row.get("default_functions") or (), row.get("default_function_names") or ())
                 ),
+                row.get("inner_domains"), row.get("domain_not_null"),
             )
             for row in rows
         }
@@ -662,6 +686,12 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                 # text-cast rule matches on it rather than on the domain's own name.
                 if len(resolved) > 4 and resolved[4]:
                     column.base_type = str(resolved[4])
+                # A domain over a domain: the domains between the column's own and that
+                # type, innermost first (the order they are created in).
+                if len(resolved) > 9 and resolved[9]:
+                    column.inner_domains = tuple(str(name) for name in reversed(resolved[9]))
+                if len(resolved) > 10 and resolved[10]:
+                    column.domain_not_null = True
                 # The type's KIND and, for an enum, its labels. Both are read from the
                 # pg_type join that was already there; only the values were missing.
                 if len(resolved) > 6 and resolved[6]:

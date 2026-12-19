@@ -352,12 +352,17 @@ def _domain_advice(domains: "list[ColumnDef]") -> str:
 
     if not domains:
         return ""
-    first = domains[0]
+    # The example is a domain over a domain when there is one: its domains are created
+    # inner first.
+    first = next((col for col in domains if col.inner_domains), domains[0])
+    how = _pg_domain_create_how(
+        first.mysql_type, first.base_type, inner_domains=first.inner_domains
+    )
     # In its schema, which a new cluster does not have until the Apply creates it with the
     # tables: a CREATE DOMAIN app.x before then fails (3F000).
     return (
-        "Before you apply the schema, create each domain on Aurora DSQL "
-        f"{_pg_domain_create_how(first.mysql_type, first.base_type)}. Or change the column to "
+        "Before you apply the schema, create each domain on Aurora DSQL"
+        f"{', ' if first.inner_domains else ' '}{how}. Or change the column to "
         "the domain's base type in Schema Conversion and re-add its CHECK on the column."
     )
 

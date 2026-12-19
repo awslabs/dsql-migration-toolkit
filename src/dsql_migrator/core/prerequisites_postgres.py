@@ -301,9 +301,9 @@ def _catalog_discriminators(declared: str) -> "tuple[bool, str, int]":
 
 
 def _judged_type(column: ColumnDef) -> "tuple[str, Optional[str]]":
-    """``(type, kind)`` CDC's verdict on ``column`` follows: a DOMAIN's base type, one level
-    deep as the probe resolves it (G171, PG-9; the inventory carries it), else the column's
-    own."""
+    """``(type, kind)`` CDC's verdict on ``column`` follows: a DOMAIN's base type (G171, PG-9;
+    the inventory carries it, through a domain over a domain down to the type it is finally
+    built on, where the probe resolves one level), else the column's own."""
     if column.type_kind == "domain" and column.base_type:
         return column.base_type, None
     return column.mysql_type, column.type_kind
@@ -327,8 +327,9 @@ def cdc_drops_extension_type(column: ColumnDef) -> bool:
 def uncarryable_columns_of(table: TableDef) -> "list[UncarryableCdcColumn]":
     """The columns of ``table`` CDC cannot carry, judged from the inventory's own column
     types -- the same verdict the Step 3 probe reaches from the catalog, for Evaluation,
-    which reads no catalog for it. A DOMAIN is judged by its base type, one level deep as
-    the probe does (G171); a composite, a multirange and a range other than the built-in six
+    which reads no catalog for it. A DOMAIN is judged by its base type (G171; for a domain
+    over a domain, the type it is finally built on, which the probe, reading one level, does
+    not reach); a composite, a multirange and a range other than the built-in six
     by their kind. An ARRAY of a composite or range type of the user's is not seen here (the
     inventory records no element kind), nor an extension's type
     :func:`cdc_drops_extension_type` does not name; the probe still sees both. Pure."""
