@@ -46,8 +46,10 @@ it, and a result column keeps the name the query gives it (`SELECT user` becomes
 `SELECT "User" AS user`). A label after `AS` stays as written.
 `SET time_zone = '+09:00'` becomes `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE` (a zone
 name: `SET TIME ZONE 'Asia/Seoul'`); one it cannot write (`SYSTEM` or `DEFAULT` when Evaluation
-could not tell the source's zone, `SET GLOBAL`, an expression) is flagged with the statement
-to write.
+could not tell the zone it names, `SET GLOBAL`, an expression) is flagged with the statement
+to write. One set inside a transaction is flagged too: Aurora DSQL undoes it when the
+transaction rolls back or fails with 40001, so set the zone outside the transaction, on every
+new connection.
 Every such finding is classified **MANUAL**. For the broader application-code anti-pattern
 scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupported functions) see
 [Chapter 2](02-evaluation-and-schema-conversion.md).

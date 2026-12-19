@@ -28,7 +28,8 @@ What it does:
 - **Time zone:** MySQL's ``SET time_zone = ...``, which Aurora DSQL has no parameter for, is
   written as its ``SET TIME ZONE`` (a fixed offset as an INTERVAL); one the conversion cannot
   write -- ``SET GLOBAL``, a variable, a ``SYSTEM`` the Evaluation inventory does not tell --
-  is left as written and flagged (see :func:`_rewrite_time_zone`).
+  is left as written and flagged, and one inside a transaction is flagged too: Aurora DSQL
+  undoes it if the transaction does not commit (see :func:`_rewrite_time_zone`).
 - **Row locks** (Requirement 4.2): Aurora DSQL runs ``SELECT ... FOR UPDATE`` (with
   any WHERE clause, across joins) and ``FOR KEY SHARE`` but takes no locks: it checks
   the selected rows at COMMIT and fails the transaction with SQLSTATE 40001 on a
@@ -2426,13 +2427,22 @@ def _time_zone_note(
         )
     zone, system = _assigned_zone(value, settings)
     if system and zone.kind == "unknown":
+        # Not Evaluation's SOURCE_TIME_ZONE: that is the zone a session starts in (init_connect's,
+        # else the GLOBAL time_zone), which is neither SYSTEM's nor, with init_connect, DEFAULT's.
+        read = any(isinstance(settings.get(key), str) for key in ("time_zone", "system_time_zone"))
         return (
-            "time_zone = SYSTEM (or DEFAULT) gives the session the MySQL server's own zone "
-            "(its host's zone, or its GLOBAL time_zone), which the statement does not name. It "
-            "is left as written and fails on Aurora DSQL (42704): write SET TIME ZONE with that "
-            "zone ('Asia/Seoul', or INTERVAL '+09:00' HOUR TO MINUTE for a fixed offset), or SET "
-            "TIME ZONE 'UTC' if it is UTC. Evaluation names the source's zone when it is not UTC "
-            "(SOURCE_TIME_ZONE)."
+            "time_zone = SYSTEM gives the session the MySQL server's own zone, its host's "
+            "(@@system_time_zone), and DEFAULT the server's GLOBAL time_zone (@@GLOBAL.time_zone): "
+            "the statement names neither. It is left as written and fails on Aurora DSQL "
+            "(42704): write SET TIME ZONE with that zone ('Asia/Seoul', or INTERVAL '+09:00' HOUR "
+            "TO MINUTE for a fixed offset), or SET TIME ZONE 'UTC' if it is UTC."
+            + (
+                ""
+                if read
+                else " Or run Evaluation, then convert again: from the settings it reads, SYSTEM "
+                "is written SET TIME ZONE 'UTC' when the server's own zone is UTC, and DEFAULT as "
+                "the GLOBAL time_zone."
+            )
         )
     if zone.kind == "unknown":
         return (
@@ -2452,6 +2462,38 @@ def _time_zone_note(
     )
 
 
+def _in_transaction(tree: exp.Expression) -> "set[int]":
+    """The ids of a block's statements that run in a transaction the block opens: after a
+    ``BEGIN`` / ``START TRANSACTION``, before the ``COMMIT`` or ``ROLLBACK`` that ends it (a
+    ``ROLLBACK TO`` a savepoint does not)."""
+    inside: set[int] = set()
+    if not isinstance(tree, exp.Block):
+        return inside
+    open_ = False
+    for statement in tree.expressions:
+        if isinstance(statement, exp.Transaction):
+            open_ = True
+        elif isinstance(statement, (exp.Commit, exp.Rollback)) and not statement.args.get(
+            "savepoint"
+        ):
+            open_ = False
+        elif open_:
+            inside.add(id(statement))
+    return inside
+
+
+def _transaction_zone_note(statement: str) -> str:
+    """Why ``statement``, a SET TIME ZONE written in a transaction, is flagged: the zone does
+    not last as MySQL's does."""
+    return (
+        f"{statement} is written inside a transaction. MySQL keeps a time_zone set there when "
+        "the transaction rolls back; Aurora DSQL, as PostgreSQL does, undoes a SET made in a "
+        "transaction that does not commit -- a ROLLBACK, or a COMMIT that fails with 40001 -- "
+        "and the session goes back to its earlier zone (UTC unless it set one). Run "
+        f"{statement} outside the transaction, on every new connection."
+    )
+
+
 def _rewrite_time_zone(
     tree: exp.Expression, settings: "Mapping[str, str]"
 ) -> "tuple[exp.Expression, list[QueryWarning]]":
@@ -2462,7 +2504,10 @@ def _rewrite_time_zone(
     writes the source's zone: a tzdata link as the zone it links to). MySQL's ``SET LOCAL``
     is the session's setting, so it is never written as PostgreSQL's, which lasts only for
     the transaction. ``SYSTEM`` and ``DEFAULT`` name the source server's zone: written as it,
-    from the ``settings`` Evaluation read, when they tell it.
+    from the ``settings`` Evaluation read, when they tell it. One a block writes inside its
+    transaction (after ``BEGIN``, before ``COMMIT``) is written too, with a MANUAL note: MySQL
+    keeps the zone when the transaction rolls back, Aurora DSQL undoes it -- also when the
+    COMMIT fails with 40001.
 
     The rest is left as written, with a MANUAL note (CODE_TIME_ZONE) giving the statement to
     write: a value the conversion cannot read (a variable, an expression, a zone tzdata does
@@ -2470,6 +2515,7 @@ def _rewrite_time_zone(
     other variables too. Returns the tree -- a SET that is the whole statement is replaced --
     and the notes. First in the MySQL block, so no check reads the variable as a column."""
     notes: list[str] = []
+    inside = _in_transaction(tree)
     for statement in list(tree.find_all(exp.Set)):
         found = _time_zone_assignment(statement)
         if found is None:
@@ -2477,6 +2523,8 @@ def _rewrite_time_zone(
         item, server = found
         zone, _system = _assigned_zone(item.this.expression, settings)
         if not server and zone.kind != "unknown" and len(statement.expressions) == 1:
+            if id(statement) in inside:
+                notes.append(_transaction_zone_note(zone.set_statement()))
             command = exp.Command(
                 this="SET TIME ZONE", expression=exp.Literal.string(zone.set_clause())
             )

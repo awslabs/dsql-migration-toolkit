@@ -1818,8 +1818,20 @@ def test_a_time_zone_variable_keeps_its_user_variable_note() -> None:
 
 def test_each_time_zone_note_says_why_and_what_to_write() -> None:
     (system,) = _time_zone_notes(_convert("SET time_zone = SYSTEM"))
-    assert system.startswith("time_zone = SYSTEM (or DEFAULT) gives the session the MySQL server's")
-    assert "(SOURCE_TIME_ZONE)" in system
+    assert system.startswith(
+        "time_zone = SYSTEM gives the session the MySQL server's own zone, its host's "
+        "(@@system_time_zone), and DEFAULT the server's GLOBAL time_zone (@@GLOBAL.time_zone): "
+        "the statement names neither."
+    )
+    # Not Evaluation's SOURCE_TIME_ZONE, the zone a session starts in (init_connect's, else the
+    # GLOBAL time_zone): neither SYSTEM's zone nor, with init_connect, DEFAULT's.
+    assert "SOURCE_TIME_ZONE" not in system
+    # Without the settings Evaluation reads, the note says Convert writes both from them.
+    assert system.endswith(
+        " Or run Evaluation, then convert again: from the settings it reads, SYSTEM is written "
+        "SET TIME ZONE 'UTC' when the server's own zone is UTC, and DEFAULT as the GLOBAL "
+        "time_zone."
+    )
     assert _time_zone_notes(_convert("SET time_zone = DEFAULT")) == [system]
     (server,) = _time_zone_notes(_convert("SET GLOBAL time_zone = '+09:00'"))
     assert "Aurora DSQL has no server-wide setting" in server
@@ -1863,9 +1875,14 @@ def test_a_scope_keyword_holds_for_the_assignments_after_it() -> None:
     [
         ("/* app */ SET time_zone = '+09:00'", f"/* app */ {_PLUS_NINE}"),
         ("SET time_zone = 'UTC' /* d */", "/* d */ SET TIME ZONE 'UTC'"),
+        # Outside the block's transaction: before its BEGIN, or after its COMMIT / ROLLBACK.
         (
-            "BEGIN; SET time_zone='+09:00'; SELECT 1; COMMIT",
-            f"BEGIN; {_PLUS_NINE}; SELECT 1; COMMIT",
+            "SET time_zone='+09:00'; BEGIN; SELECT 1; COMMIT",
+            f"{_PLUS_NINE}; BEGIN; SELECT 1; COMMIT",
+        ),
+        (
+            "START TRANSACTION; SELECT 1; ROLLBACK; SET time_zone = 'Asia/Seoul'",
+            "BEGIN; SELECT 1; ROLLBACK; SET TIME ZONE 'Asia/Seoul'",
         ),
     ],
 )
@@ -1874,6 +1891,48 @@ def test_a_time_zone_in_a_block_or_with_a_comment_is_written_in_place(sql: str, 
     assert result.converted_sql == expected
     assert result.classification is Classification.AUTO
     assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected", "statement"),
+    [
+        (
+            "START TRANSACTION; SET time_zone = '+09:00'; UPDATE t SET d = NOW(); ROLLBACK",
+            f"BEGIN; {_PLUS_NINE}; UPDATE t SET d = DATE_TRUNC('second', LOCALTIMESTAMP); "
+            "ROLLBACK",
+            _PLUS_NINE,
+        ),
+        (
+            "BEGIN; SET time_zone='+09:00'; SELECT 1; COMMIT",
+            f"BEGIN; {_PLUS_NINE}; SELECT 1; COMMIT",
+            _PLUS_NINE,
+        ),
+        # A transaction the block leaves open, and one a ROLLBACK TO a savepoint keeps open.
+        ("BEGIN; SET time_zone = 'UTC'", "BEGIN; SET TIME ZONE 'UTC'", "SET TIME ZONE 'UTC'"),
+        (
+            "BEGIN; SAVEPOINT sp; ROLLBACK TO sp; SET time_zone = 'Asia/Seoul'; COMMIT",
+            "BEGIN; SAVEPOINT sp; ROLLBACK TO sp; SET TIME ZONE 'Asia/Seoul'; COMMIT",
+            "SET TIME ZONE 'Asia/Seoul'",
+        ),
+    ],
+)
+def test_a_time_zone_set_inside_a_transaction_is_written_and_flagged(
+    sql: str, expected: str, statement: str
+) -> None:
+    # MySQL's system variables are not transactional: the zone stays set after a ROLLBACK.
+    # Aurora DSQL, as PostgreSQL, undoes a SET made in a transaction that does not commit --
+    # a ROLLBACK, or a COMMIT that fails with 40001 -- and the session is back in UTC.
+    result = _convert(sql)
+    assert result.converted_sql == expected
+    assert result.classification is Classification.MANUAL
+    assert _time_zone_notes(result) == [
+        f"{statement} is written inside a transaction. MySQL keeps a time_zone set there when "
+        "the transaction rolls back; Aurora DSQL, as PostgreSQL does, undoes a SET made in a "
+        "transaction that does not commit -- a ROLLBACK, or a COMMIT that fails with 40001 -- "
+        "and the session goes back to its earlier zone (UTC unless it set one). Run "
+        f"{statement} outside the transaction, on every new connection."
+    ]
+    assert len(result.warnings) == 1
 
 
 def test_one_note_for_a_time_zone_set_twice_alike() -> None:
@@ -1934,7 +1993,11 @@ def test_system_and_default_are_written_as_the_zone_evaluation_read(
         result = converter.convert(sql)
         if written is None:
             assert result.classification is Classification.MANUAL, sql
-            assert _time_zone_notes(result), sql
+            (note,) = _time_zone_notes(result)
+            # Run Evaluation and convert again only when it has not read the settings: once it
+            # has, they do not tell the zone, and the note names what to look up instead.
+            assert ("Or run Evaluation, then convert again" in note) is (not settings), sql
+            assert "@@system_time_zone" in note and "@@GLOBAL.time_zone" in note, sql
         else:
             assert result.converted_sql == f"SET TIME ZONE {written}", sql
             assert result.warnings == [], sql

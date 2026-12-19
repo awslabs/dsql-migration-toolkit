@@ -39,8 +39,10 @@ PostgreSQL의 `LOCK`), `DECLARE ... CURSOR`, advisory lock 호출(`pg_advisory_l
 Evaluation을 실행했다면 Evaluation이 나열한 테이블의 컬럼은 소스의 표기 그대로 쓰고, 결과 컬럼은 쿼리가 붙인
 이름을 그대로 유지합니다(`SELECT user`는 `SELECT "User" AS user`가 됩니다). `AS` 뒤의 레이블은 작성된 그대로 둡니다.
 `SET time_zone = '+09:00'`은 `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE`이 됩니다(시간대 이름이면
-`SET TIME ZONE 'Asia/Seoul'`). 변환할 수 없는 것(Evaluation이 소스의 시간대를 알아내지 못했을 때의 `SYSTEM`이나
-`DEFAULT`, `SET GLOBAL`, 식)은 대신 쓸 문과 함께 표시합니다.
+`SET TIME ZONE 'Asia/Seoul'`). 변환할 수 없는 것(가리키는 시간대를 Evaluation이 알아내지 못했을 때의 `SYSTEM`이나
+`DEFAULT`, `SET GLOBAL`, 식)은 대신 쓸 문과 함께 표시합니다. 트랜잭션 안에서 설정하는 것도 표시합니다.
+트랜잭션이 롤백되거나 40001로 실패하면 Aurora DSQL은 그 설정을 되돌리므로, 시간대는 트랜잭션 밖에서
+새 연결마다 설정하세요.
 이런 발견은 모두 **MANUAL**로 분류됩니다.
 애플리케이션 코드 전반의 안티패턴 스캔(단조 증가 키 — `AUTO_INCREMENT`,
 serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema-conversion.md)
