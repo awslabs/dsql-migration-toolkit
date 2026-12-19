@@ -280,10 +280,12 @@ class ColumnDef(BaseModel):
         default=False,
         exclude_if=lambda v: not v,
         description=(
-            "True for a PostgreSQL domain column when its domain, or any domain under it, "
-            "is NOT NULL (``pg_type.typnotnull``). ``nullable`` follows the column's own "
-            "NOT NULL only, so it is True for such a column although the source refuses a "
-            "NULL in it. Left out of the payload while False."
+            "True for a PostgreSQL domain column when its own domain or any domain under it "
+            "is NOT NULL (``pg_type.typnotnull``), so also for a NOT NULL domain over a "
+            "plain type. ``nullable`` folds in the NOT NULL of the column's own domain "
+            "(SQLAlchemy's reflection, one level) but not an inner domain's, so it is still "
+            "True for a column whose NOT NULL is only on a domain under its own, although "
+            "the source refuses a NULL in it. Left out of the payload while False."
         ),
     )
     comment: Optional[str] = Field(

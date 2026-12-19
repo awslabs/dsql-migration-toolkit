@@ -1319,7 +1319,9 @@ def pg_storage_type(column: ColumnDef) -> str:
 def pg_domain_base_clause(column: ColumnDef) -> str:
     """A DOMAIN column's type described by its base: ``a domain over text``, and for a
     domain Aurora DSQL cannot create, why and what to do. A domain over a domain names the
-    chain down to its base: ``a domain over app.email, itself a domain over text``. Pure."""
+    chain down to its base: ``a domain over app.email, itself a domain over text``; over a
+    base this tool does not know, it is told to change the column's type, never to create
+    the base as a domain. Pure."""
     base = column.base_type
     if not base:
         return "a user-defined domain type"
@@ -1340,6 +1342,15 @@ def pg_domain_base_clause(column: ColumnDef) -> str:
         return (
             f"{over}, which Aurora DSQL does not support, so the domain "
             "cannot be created there"
+        )
+    if column.inner_domains:
+        # The inventory read the chain down to this type, so it is not a domain -- a type of
+        # the user's such as an enum, which Aurora DSQL cannot create (no CREATE TYPE) --
+        # unless the chain is deeper than the 16 levels it reads, and then this is not the
+        # innermost domain. Either way not "create both domains there, <base> first".
+        return (
+            f"{over}, which Aurora DSQL does not support, or which is a domain deeper than "
+            "the 16 levels this tool reads: change the column's type in Schema Conversion"
         )
     return (
         f"{over}, a type this tool did not read: if {base} is itself a domain "

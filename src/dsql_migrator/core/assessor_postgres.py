@@ -360,10 +360,19 @@ def _domain_advice(domains: "list[ColumnDef]") -> str:
     )
     # In its schema, which a new cluster does not have until the Apply creates it with the
     # tables: a CREATE DOMAIN app.x before then fails (3F000).
+    if first.inner_domains:
+        # Not "the domain's base type": psql's \dD+ shows that as the inner domain, which
+        # does not exist on Aurora DSQL, and its CHECK is only the outer domain's. The same
+        # alternative as the column's note in Schema Conversion (_pg_domain_note).
+        return (
+            f"Before you apply the schema, create each domain on Aurora DSQL, {how}. Or "
+            f'change "{first.name}" to {first.base_type or "<base type>"}, the type its '
+            "domains are built on, in Schema Conversion and re-add their CHECKs on the column."
+        )
     return (
-        "Before you apply the schema, create each domain on Aurora DSQL"
-        f"{', ' if first.inner_domains else ' '}{how}. Or change the column to "
-        "the domain's base type in Schema Conversion and re-add its CHECK on the column."
+        f"Before you apply the schema, create each domain on Aurora DSQL {how}. Or change the "
+        "column to the domain's base type in Schema Conversion and re-add its CHECK on the "
+        "column."
     )
 
 

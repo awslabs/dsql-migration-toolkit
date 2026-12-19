@@ -267,6 +267,27 @@ def test_a_domain_over_a_domain_over_text_is_review_needed_with_the_domains_inne
     assert item.classification is Classification.MANUAL
 
 
+def test_a_chains_other_option_is_the_type_it_is_built_on_with_every_check() -> None:
+    """Step 11 review: Evaluation's other option for a domain over a domain said "change the
+    column to the domain's base type ... and re-add its CHECK". psql's \\dD+ shows app.jd2's
+    base as app.jd, which Aurora DSQL does not have, and re-adding app.jd2's CHECK alone
+    loses app.jd's. It now says what the Schema Conversion note for the column says."""
+    f = _type_finding(_chain("j", "app.jd2", "jsonb", "app.jd"))
+    assert f.recommendation.endswith(
+        "CREATE DOMAIN app.jd AS jsonb CHECK (...); CREATE DOMAIN app.jd2 AS app.jd CHECK "
+        '(...). Or change "j" to jsonb, the type its domains are built on, in Schema '
+        "Conversion and re-add their CHECKs on the column."
+    ), f.recommendation
+    assert "the domain's base type" not in f.recommendation
+    warnings = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(
+        _users(_chain("j", "app.jd2", "jsonb", "app.jd"))
+    ).warnings
+    assert any(
+        "replace the column's type with jsonb, the type they are built on, and re-add their "
+        "CHECKs on the column" in w.message for w in warnings if w.column_name == "j"
+    ), warnings
+
+
 def test_a_three_level_chain_names_every_domain_and_creates_them_inner_first() -> None:
     f = _type_finding(_chain("v", "app.top", "integer", "app.inner", "app.mid"))
     assert f.classification is Classification.MANUAL
@@ -355,6 +376,68 @@ def test_a_domain_chain_over_money_is_unsupported_and_names_the_chain() -> None:
     (note,) = [w for w in result.warnings if w.column_name == "price"]
     assert note.classification is Classification.UNSUPPORTED
     assert "itself a domain over money" in note.message
+
+
+_NOT_KNOWN = (
+    "which Aurora DSQL does not support, or which is a domain deeper than the 16 levels this "
+    "tool reads: change the column's type in Schema Conversion"
+)
+
+
+@pytest.mark.parametrize("column", [
+    # A chain over an enum: the inventory read the chain down to it, so it is no domain,
+    # and Aurora DSQL has no CREATE TYPE.
+    _chain("x", "app.top", "app.mood", "app.mid"),
+    # A chain of 20 domains: the inventory stops after 16 (app.c20 down to app.c5) with the
+    # base app.c4, which is not the innermost.
+    _chain("v", "app.c20", "app.c4", *(f"app.c{i}" for i in range(5, 20))),
+], ids=["over-an-enum", "deeper-than-16"])
+def test_a_chain_over_a_base_this_tool_does_not_know_is_told_to_change_the_type(
+    column: ColumnDef,
+) -> None:
+    """Step 11 review: the one-level "a type this tool did not read: if <base> is itself a
+    domain ..., create both domains there, <base> first" followed the chain, so it said
+    "both" for three or more domains and called an enum, or a domain that is not the
+    innermost, the first to create."""
+    over = "a domain over " + ", itself a domain over ".join(
+        [*reversed(column.inner_domains), column.base_type]
+    )
+    f = _type_finding(column)
+    assert f.classification is Classification.UNSUPPORTED
+    assert f"({over}, {_NOT_KNOWN})" in f.risk, f.risk
+    assert f"'{column.mysql_type}' is {over}, {_NOT_KNOWN} (for example to text)." \
+        in f.recommendation, f.recommendation
+    result = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(_users(column))
+    (note,) = [w for w in result.warnings if w.column_name == column.name]
+    assert note.classification is Classification.UNSUPPORTED
+    assert _NOT_KNOWN in note.message, note.message
+    for text in (f.risk, f.recommendation, note.message):
+        assert "create both domains" not in text and "did not read" not in text
+
+
+@pytest.mark.parametrize("lang, needles", [
+    ("en", ("graded by the type it is finally built on: create the domains inner first, or "
+            "change the column to that type and re-add every domain's CHECK.",
+            "(for a domain over a domain, the type it is finally built on and every domain's "
+            "CHECK)")),
+    ("ko", ("최종적으로 기반이 되는 타입으로 판정됩니다: domain을 안쪽부터 만들거나, 컬럼을 그 "
+            "타입으로 바꾸고 모든 domain의 CHECK를 다시 추가하세요.",
+            "(다른 domain을 기반으로 한 domain이면 최종적으로 기반이 되는 타입과 모든 domain의 "
+            "CHECK로)")),
+    ("ja", ("最終的に基になっている型で分類されます: domain を内側から作成するか、列をその型に"
+            "変更してすべての domain の CHECK を追加し直してください。",
+            "(別の domain を基にした domain の場合は、最終的に基になっている型とすべての domain "
+            "の CHECK に)")),
+])
+def test_the_manual_gives_a_chains_other_option_with_every_check(lang, needles) -> None:
+    """Section 2.3's domain row and section 2.4's: changing the column of a domain over a
+    domain means the type it is finally built on and every domain's CHECK."""
+    page = (Path(__file__).resolve().parents[1]
+            / f"docs/manual/{lang}/02-evaluation-and-schema-conversion.md"
+            ).read_text(encoding="utf-8")
+    flat = re.sub(r"\s+", " ", page)
+    for needle in needles:
+        assert needle in flat, (lang, needle)
 
 
 # ---------------------------------------------------------------------------
