@@ -1501,7 +1501,7 @@ async def _open_add_column_dialog(
                     if step.warning:
                         render_notice(
                             ui,
-                            tone="warning",
+                            tone="info" if step.informational else "warning",
                             header=f"{step.column} ({step.source_type})",
                             body=step.warning,
                         )

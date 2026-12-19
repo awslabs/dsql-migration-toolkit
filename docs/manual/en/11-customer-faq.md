@@ -303,7 +303,9 @@ Full Load loader and the CDC sink apply the identical mapping, so a row lands th
 whichever path migrates it.
 
 For a **PostgreSQL source**, conversion and the data path are a **near-identity PG-16 →
-DSQL pass-through**: the types Aurora DSQL supports carry over **verbatim**. A type with
+DSQL pass-through**: the types Aurora DSQL supports carry over **verbatim**, except a
+`character varying` with no length, which is created as `text` (Aurora DSQL caps such a
+`varchar` at 65,535 bytes per value, a `text` at 1 MiB). A type with
 no equivalent is re-typed where a stand-in keeps the value (arrays → `jsonb` or a child
 table; `money` → `numeric(23,4)`; `enum`, geometric, `xml`, `bit`, `tsvector` and `range`
 types → `text`), with a warning, and graded **MANUAL** (the application adapts). A

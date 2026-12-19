@@ -6184,9 +6184,11 @@ def _pg_unbounded_varchar_note(table: TableDef) -> Optional[ConversionWarning]:
     """One note per PostgreSQL table naming its ``character varying`` columns with no
     length, which the conversion creates as ``text``
     (``converter_postgres.pg_is_unbounded_varchar``). A RECOMMENDATION, so it does not
-    raise the table's grade (:func:`loss_severity`): no value or behaviour is lost, only
-    the type name a tool reads back changes. A domain over a bare varchar is not listed:
-    the domain is created as on the source."""
+    raise the table's grade (:func:`loss_severity`): no value is lost, only the type name
+    a tool reads back changes, and a PL/pgSQL ``RETURN QUERY`` into a ``character varying``
+    result needs a cast (PL/pgSQL requires the exact result type; the routine is
+    re-created by hand anyway). A domain over a bare varchar is not listed: the domain is
+    created as on the source."""
     from dsql_migrator.core.converter_postgres import pg_is_unbounded_varchar
 
     columns = [
@@ -6203,8 +6205,10 @@ def _pg_unbounded_varchar_note(table: TableDef) -> Optional[ConversionWarning]:
             "Aurora DSQL caps at 65,535 bytes per value; they are created as text, which "
             "PostgreSQL treats the same way and Aurora DSQL accepts up to 1 MiB, so a longer "
             "value the source holds is not quarantined by Full Load or dead-lettered by CDC. "
-            "Queries and the application see no difference, but a tool that reads the column "
-            "type back (information_schema, an ORM's schema dump) reports text."
+            "Queries see no difference, but a tool that reads the column type back "
+            "(information_schema, an ORM's schema dump) reports text, and a PL/pgSQL "
+            "function that returns the column with RETURN QUERY as a character varying "
+            "result needs a ::varchar cast (or a text result)."
         ),
     )
 

@@ -187,8 +187,8 @@ Data Migration の **Exclude tables & columns...** を使います
 
 | | MySQL ソース | PostgreSQL ソース |
 |---|---|---|
-| 変わるもの | 各型は Aurora DSQL の型にマッピングされます: `TINYINT(1)` → `boolean`、`DATETIME` → `timestamp`、`BLOB` → `bytea`、`ENUM` → CHECK 付きの `text`。 | ほとんどの型はそのままです。Aurora DSQL にない型は、同じデータを保持する型に変更されます: 配列 → `jsonb`、`money` → `numeric(23,4)`、`xml` → `text`。 |
-| Review needed | `TINYINT(1)`、`BIT`、`YEAR`、`TIME`、`ENUM`/`SET`、空間型、`MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`、大文字小文字を区別しない照合順序 | 精度のない `numeric`、変更されるすべての型、`bytea`/`json`/`jsonb`、長すぎる `varchar(n)`/`char(n)`、`C` 以外の照合順序、domain (先に作成が必要) |
+| 変わるもの | 各型は Aurora DSQL の型にマッピングされます: `TINYINT(1)` → `boolean`、`DATETIME` → `timestamp`、`BLOB` → `bytea`、`ENUM` → CHECK 付きの `text`。 | ほとんどの型はそのままです。Aurora DSQL にない型は、同じデータを保持する型に変更されます: 配列 → `jsonb`、`money` → `numeric(23,4)`、`xml` → `text`。長さのない `varchar` は `text` として作成され、Aurora DSQL ではより長い値を保持できます。 |
+| Review needed | `TINYINT(1)`、`BIT`、`YEAR`、`TIME`、`ENUM`/`SET`、空間型、`MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`、大文字小文字を区別しない照合順序 | 精度のない `numeric`、Aurora DSQL にないために変更されるすべての型、`bytea`/`json`/`jsonb`、長すぎる `varchar(n)`/`char(n)`、`C` 以外の照合順序、domain (先に作成が必要) |
 | Unsupported | — | composite 型、Aurora DSQL にない型や Aurora DSQL が受け付ける長さを超える `varchar(n)`/`char(n)` を基にした domain、ユーザー定義の範囲型、拡張機能の型 (`citext`、`hstore`、PostGIS、pgvector)、システム型 (`oid`、`pg_lsn`、…) |
 | 完全なマッピング | [MySQL → Aurora DSQL](#mysql--aurora-dsql) | [PostgreSQL → Aurora DSQL](#postgresql--aurora-dsql) |
 
@@ -498,8 +498,9 @@ Schema Conversion は各列を下の Aurora DSQL の型で書き、Full Load と
 Aurora DSQL は PostgreSQL 互換なので、ほとんどの型はそのまま保たれます。Aurora DSQL
 にない型は、同じデータを保持する型に変更されるか (MANUAL:
 アプリケーションは新しい型に合わせる必要があります)、そのような型がない場合はそのまま残され、
-Schema Conversion で列を変更するまでテーブルは UNSUPPORTED と評価されます。Full Load
-は、変換された列のすべての値を運びます。
+Schema Conversion で列を変更するまでテーブルは UNSUPPORTED と評価されます。長さのない
+`varchar` も `text` として作成され、AUTO のままです: PostgreSQL はこの 2 つを同じように扱い、Aurora
+DSQL では `text` のほうが長い値を保持できます。Full Load は、変換された列のすべての値を運びます。
 
 **CDC** 列は、CDC が Full Load と異なる箇所を示します。Evaluation はこれらの列を
 `CDC_UNCARRYABLE_COLUMN` として報告します。これが問題になるのは CDC で複製する場合だけです:
@@ -555,7 +556,7 @@ Schema Conversion で列を変更するまでテーブルは UNSUPPORTED と評�
 | PostgreSQL 型 | Aurora DSQL 型 | 分類 | CDC | 知っておくべきこと |
 |---|---|---|---|---|
 | `character varying(n)`, `character(n)`, `text` (`varchar(n)`, `char(n)`) | `varchar(n)`, `char(n)`, `text` | AUTO | — | 同じ型です。Aurora DSQL では、値は `varchar` で最大 65,535 バイト、`char` で 4,096 バイト、`text` で 1 MiB を保持します。`text` 列については、Evaluation がサイズの確認を推奨します (`OVERSIZED_LOB`)。 |
-| `character varying` (`varchar`), with no length | `text` | AUTO | — | `text` として作成されます。PostgreSQL はこの 2 つを同じように扱います。Aurora DSQL では、値は `varchar` で最大 65,535 バイト、`text` で 1 MiB を保持します。型を読み戻すツールには `text` と表示されます。Evaluation がサイズの確認を推奨します (`OVERSIZED_LOB`)。 |
+| `character varying` (`varchar`), with no length | `text` | AUTO | — | `text` として作成されます。PostgreSQL はこの 2 つを同じように扱います。Aurora DSQL では、値は `varchar` で最大 65,535 バイト、`text` で 1 MiB を保持します。型を読み戻すツールには `text` と表示され、この列を `RETURN QUERY` で `varchar` の結果として返す PL/pgSQL 関数には `::varchar` のキャストが必要です。Evaluation がサイズの確認を推奨します (`OVERSIZED_LOB`)。 |
 | `character varying(n)` with n over 65535, `character(n)` with n over 4096 | `text` | MANUAL `PG_CHARACTER_LENGTH` | — | Aurora DSQL はそのような宣言の長さを拒否します。`text` は 1 MiB までのすべての値を保持しますが、長さの制限はもう強制されません: アプリケーションがそれに依存している場合は `CHECK (length(col) <= n)` を追加してください。 |
 | `bytea` | `bytea` | MANUAL `OVERSIZED_LOB` | — | バイトはそのままコピーされます。1 MiB を超える値は格納できず (Aurora DSQL は `bytea` を圧縮しません)、この列は主キーやインデックスの一部にできません (`BYTEA_KEY`)。 |
 | `boolean`, `uuid` (`bool`) | `boolean`, `uuid` | AUTO | — | 同じ型です。 |

@@ -171,8 +171,8 @@ Migration의 **Exclude tables & columns...** 기능을
 
 | | MySQL 소스 | PostgreSQL 소스 |
 |---|---|---|
-| 바뀌는 것 | 각 타입이 Aurora DSQL 타입으로 매핑됩니다: `TINYINT(1)` → `boolean`, `DATETIME` → `timestamp`, `BLOB` → `bytea`, `ENUM` → CHECK가 붙은 `text`. | 대부분의 타입은 그대로입니다. Aurora DSQL에 없는 타입은 같은 데이터를 담는 타입으로 바뀝니다: 배열 → `jsonb`, `money` → `numeric(23,4)`, `xml` → `text`. |
-| Review needed | `TINYINT(1)`, `BIT`, `YEAR`, `TIME`, `ENUM`/`SET`, 공간 타입, `MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`, 대소문자 무시 collation | 정밀도 없는 `numeric`, 바뀌는 모든 타입, `bytea`/`json`/`jsonb`, 너무 긴 `varchar(n)`/`char(n)`, `C` 이외의 collation, domain(먼저 만들어야 함) |
+| 바뀌는 것 | 각 타입이 Aurora DSQL 타입으로 매핑됩니다: `TINYINT(1)` → `boolean`, `DATETIME` → `timestamp`, `BLOB` → `bytea`, `ENUM` → CHECK가 붙은 `text`. | 대부분의 타입은 그대로입니다. Aurora DSQL에 없는 타입은 같은 데이터를 담는 타입으로 바뀝니다: 배열 → `jsonb`, `money` → `numeric(23,4)`, `xml` → `text`. 길이 없는 `varchar`는 `text`로 생성되며, Aurora DSQL에서는 `text`가 더 긴 값을 담습니다. |
+| Review needed | `TINYINT(1)`, `BIT`, `YEAR`, `TIME`, `ENUM`/`SET`, 공간 타입, `MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`, 대소문자 무시 collation | 정밀도 없는 `numeric`, Aurora DSQL에 없어서 바뀌는 모든 타입, `bytea`/`json`/`jsonb`, 너무 긴 `varchar(n)`/`char(n)`, `C` 이외의 collation, domain(먼저 만들어야 함) |
 | Unsupported | — | composite 타입, Aurora DSQL에 없는 타입이나 Aurora DSQL이 받는 길이보다 긴 `varchar(n)`/`char(n)`을 기반으로 한 domain, 사용자 정의 range, 확장 타입(`citext`, `hstore`, PostGIS, pgvector), 시스템 타입(`oid`, `pg_lsn`, …) |
 | 전체 매핑 | [MySQL → Aurora DSQL](#mysql--aurora-dsql) | [PostgreSQL → Aurora DSQL](#postgresql--aurora-dsql) |
 
@@ -472,8 +472,9 @@ collation은 이미 대소문자를 구분하므로 표시되지 않습니다.
 
 Aurora DSQL은 PostgreSQL 호환이므로 대부분의 타입은 그대로 유지됩니다. Aurora DSQL에 없는 타입은
 같은 데이터를 담는 타입으로 바뀌거나(MANUAL: 애플리케이션이 새 타입을 따라야 합니다), 그런 타입이
-없으면 그대로 두고 Schema Conversion에서 컬럼을 바꿀 때까지 테이블이 UNSUPPORTED로 평가됩니다. Full
-Load는 변환된 컬럼의 모든 값을 옮깁니다.
+없으면 그대로 두고 Schema Conversion에서 컬럼을 바꿀 때까지 테이블이 UNSUPPORTED로 평가됩니다. 길이
+없는 `varchar`도 `text`로 생성되며 AUTO로 남습니다: PostgreSQL은 둘을 똑같이 다루고, Aurora DSQL에서는
+`text`가 더 긴 값을 담습니다. Full Load는 변환된 컬럼의 모든 값을 옮깁니다.
 
 **CDC** 열은 CDC가 Full Load와 다른 곳을 알려 줍니다. Evaluation은 이런 컬럼을
 `CDC_UNCARRYABLE_COLUMN`으로 보고하며, CDC로 복제할 때에만 문제가 됩니다:
@@ -526,7 +527,7 @@ Load는 변환된 컬럼의 모든 값을 옮깁니다.
 | PostgreSQL 타입 | Aurora DSQL 타입 | 분류 | CDC | 알아 둘 점 |
 |---|---|---|---|---|
 | `character varying(n)`, `character(n)`, `text` (`varchar(n)`, `char(n)`) | `varchar(n)`, `char(n)`, `text` | AUTO | — | 같은 타입입니다. Aurora DSQL에서 값은 `varchar`에 최대 65,535바이트, `char`에 4,096바이트, `text`에 1 MiB까지 담깁니다. `text` 컬럼에 대해서는 Evaluation이 크기 확인을 권장합니다(`OVERSIZED_LOB`). |
-| `character varying` (`varchar`), with no length | `text` | AUTO | — | `text`로 생성되며, PostgreSQL은 둘을 똑같이 다룹니다. Aurora DSQL에서 값은 `varchar`에 최대 65,535바이트, `text`에 1 MiB까지 담깁니다. 타입을 다시 읽는 도구에는 `text`로 보입니다. Evaluation이 크기 확인을 권장합니다(`OVERSIZED_LOB`). |
+| `character varying` (`varchar`), with no length | `text` | AUTO | — | `text`로 생성되며, PostgreSQL은 둘을 똑같이 다룹니다. Aurora DSQL에서 값은 `varchar`에 최대 65,535바이트, `text`에 1 MiB까지 담깁니다. 타입을 다시 읽는 도구에는 `text`로 보이고, 이 컬럼을 `RETURN QUERY`로 반환하면서 결과 타입이 `varchar`인 PL/pgSQL 함수에는 `::varchar` 캐스트가 필요합니다. Evaluation이 크기 확인을 권장합니다(`OVERSIZED_LOB`). |
 | `character varying(n)` with n over 65535, `character(n)` with n over 4096 | `text` | MANUAL `PG_CHARACTER_LENGTH` | — | Aurora DSQL은 그런 선언 길이를 거부합니다. `text`는 1 MiB까지 모든 값을 담지만 길이 제한은 더 이상 강제되지 않습니다: 애플리케이션이 그 제한에 의존한다면 `CHECK (length(col) <= n)`을 추가하세요. |
 | `bytea` | `bytea` | MANUAL `OVERSIZED_LOB` | — | 바이트가 정확히 복사됩니다. 1 MiB를 넘는 값은 저장할 수 없으며(Aurora DSQL은 `bytea`를 압축하지 않습니다), 이 컬럼은 기본 키나 인덱스의 일부가 될 수 없습니다(`BYTEA_KEY`). |
 | `boolean`, `uuid` (`bool`) | `boolean`, `uuid` | AUTO | — | 같은 타입입니다. |

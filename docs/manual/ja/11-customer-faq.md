@@ -159,7 +159,7 @@ Evaluation は **すべてのオブジェクト** を、**AUTO**（自動的に�
 
 **すべての型についての完全なマッピング**（Aurora DSQL の型と知っておくべきこと）は、 [第 2 章 §2.3](02-evaluation-and-schema-conversion.md#23-型マッピング-リファレンス) にあります。Full Load ローダーと CDC シンクは同一のマッピングに従うため、どちらのパスで移行しても、行は同じように着地します。
 
-**PostgreSQL ソース** の場合、変換とデータパスは **ほぼ同一（near-identity）の PG-16 → DSQL パススルー** です: Aurora DSQL がサポートする型は **そのまま** 引き継がれます。相当のない型は、値を保つ代替型がある場合は警告付きで置き換えられ、**MANUAL** と評価されます（アプリケーションが合わせます）: 配列 → `jsonb` / 子テーブル、`money` → `numeric(23,4)`、`enum`・幾何（geometric）・`xml`・`bit`・`tsvector`・`range` 型 → `text`。composite 型や pgvector のような拡張型には代替型がなく、再モデリングするまで **UNSUPPORTED** です。domain は **MANUAL** です: 先に Aurora DSQL で作成してください。`STORED` 生成列は **保持** され、`VIRTUAL` 生成列は通常の列になりアプリケーションでの再計算が必要です。
+**PostgreSQL ソース** の場合、変換とデータパスは **ほぼ同一（near-identity）の PG-16 → DSQL パススルー** です: Aurora DSQL がサポートする型は **そのまま** 引き継がれます。ただし、長さのない `character varying` は `text` として作成されます (Aurora DSQL はそのような `varchar` の値を 65,535 バイトまで、`text` の値を 1 MiB までに制限します)。相当のない型は、値を保つ代替型がある場合は警告付きで置き換えられ、**MANUAL** と評価されます（アプリケーションが合わせます）: 配列 → `jsonb` / 子テーブル、`money` → `numeric(23,4)`、`enum`・幾何（geometric）・`xml`・`bit`・`tsvector`・`range` 型 → `text`。composite 型や pgvector のような拡張型には代替型がなく、再モデリングするまで **UNSUPPORTED** です。domain は **MANUAL** です: 先に Aurora DSQL で作成してください。`STORED` 生成列は **保持** され、`VIRTUAL` 生成列は通常の列になりアプリケーションでの再計算が必要です。
 
 **Q20. 外部キー、トリガー、ストアドプロシージャはどうなりますか？**
 

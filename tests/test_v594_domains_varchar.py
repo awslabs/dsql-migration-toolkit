@@ -35,7 +35,10 @@
   between was quarantined by Full Load and dead-lettered by CDC, though PostgreSQL treats
   the two types the same way. One RECOMMENDATION per table says so, ``OVERSIZED_LOB`` gives
   such a column text's limit, and Fix target schema adds one as text too. A declared length,
-  an array, a bare ``bpchar`` and a domain over a bare varchar keep their type.
+  an array, a bare ``bpchar`` and a domain over a bare varchar keep their type. Step 14
+  review follow-up: Fix target schema shows its note as info (``AddColumnStep.informational``),
+  both notes say a PL/pgSQL ``RETURN QUERY`` into a varchar result needs a cast, and the
+  manual's summaries (chapter 2, FAQ Q19) say the type changes.
 
 Doubles only: no database, no AWS.
 """
@@ -1093,9 +1096,10 @@ def test_one_review_free_note_per_table_names_every_bare_varchar_column() -> Non
         "Columns (notes, slug) are character varying with no length, which Aurora DSQL caps "
         "at 65,535 bytes per value; they are created as text, which PostgreSQL treats the same "
         "way and Aurora DSQL accepts up to 1 MiB, so a longer value the source holds is not "
-        "quarantined by Full Load or dead-lettered by CDC. Queries and the application see no "
-        "difference, but a tool that reads the column type back (information_schema, an "
-        "ORM's schema dump) reports text."
+        "quarantined by Full Load or dead-lettered by CDC. Queries see no difference, but a "
+        "tool that reads the column type back (information_schema, an ORM's schema dump) "
+        "reports text, and a PL/pgSQL function that returns the column with RETURN QUERY as a "
+        "character varying result needs a ::varchar cast (or a text result)."
     )
 
     only = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(
@@ -1134,15 +1138,26 @@ def test_fix_target_schema_adds_a_bare_varchar_as_text() -> None:
     for spelling in ("character varying", "varchar"):
         target, warning, skip = _resolve_target_type(spelling, SourceType.POSTGRES)
         assert (target, skip) == ("text", None)
-        assert warning.startswith(
+        assert warning == (
             "Added as text, as Schema Conversion creates a character varying with no length: "
-            "Aurora DSQL caps such a varchar at 65,535 bytes per value"), warning
+            "Aurora DSQL caps such a varchar at 65,535 bytes per value and accepts up to 1 MiB "
+            "in a text, which PostgreSQL treats the same way. A tool that reads the column "
+            "type back reports text, and a PL/pgSQL function that returns the column with "
+            "RETURN QUERY as a character varying result needs a ::varchar cast (or a text "
+            "result)."), warning
     assert _resolve_target_type("character varying(20)", SourceType.POSTGRES) == (
         "character varying(20)", None, None)
     (step,) = plan_add_columns(
         "app.notes", [("memo", "character varying")], ["id"], source_type=SourceType.POSTGRES
     ).steps
     assert step.ddl == 'ALTER TABLE "app"."notes" ADD COLUMN "memo" text'
+    # Step 14 review follow-up: the note changes no value or behaviour of the column, so the
+    # dialog shows it as info; a real change (an ENUM added without its CHECK) is not.
+    assert step.informational is True
+    (enum,) = plan_add_columns(
+        "app.notes", [("status", "enum('a','b')")], ["id"], source_type=SourceType.MYSQL
+    ).steps
+    assert enum.warning and enum.informational is False
 
 
 def test_the_data_path_reads_a_bare_varchar_into_its_text_column_unchanged() -> None:
@@ -1196,3 +1211,111 @@ def test_the_data_path_reads_a_bare_varchar_into_its_text_column_unchanged() -> 
     for applied_ddl, limit in ((True, 1048576), (False, 65535)):
         _ctx, inventory, inputs, _resolution = _pg_popup(table, applied_ddl=applied_ddl)
         assert dialog._current_value_limit(inventory, inputs, "app.docs", "notes") == limit
+
+
+# ---------------------------------------------------------------------------
+# Step 14 review follow-up: the Fix target schema note's tone and the manual's summaries
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pg, column, source_type, target, tone", [
+    (True, "memo", "character varying", "text", "info"),
+    (False, "status", "enum('a','b')", "TEXT", "warning"),
+])
+def test_fix_target_schema_shows_a_bare_varchar_note_as_info(
+    monkeypatch, pg, column, source_type, target, tone
+) -> None:
+    """A bare varchar added as text is a fact to know (no value or behaviour changes), so
+    the dialog shows its note as info, as Schema Conversion's note is Review-free; a real
+    change, an ENUM added without its CHECK, stays a warning."""
+    from tests.test_ui_data_migration import (
+        _g2_fake_nicegui,
+        _g2_logged,
+        _g2_session,
+        _g2_tones,
+        _g4_state,
+        _g4_stub_fix_dialog,
+        _g4_target_config,
+        _g6_open,
+        _g6_statements,
+    )
+
+    _g2_fake_nicegui(monkeypatch)
+    _g2_logged(monkeypatch)
+    tones = _g2_tones(monkeypatch)
+    session = _g2_session(pg=pg)
+    session.set_target(_g4_target_config())
+    state = _g4_state(session, pg=pg)
+    _g4_stub_fix_dialog(
+        monkeypatch, source_columns=[("id", "integer" if pg else "int"), (column, source_type)],
+        added={column},
+    )
+    ui = _g6_open(session, state)
+    assert _g6_statements(ui) == [f'ALTER TABLE "app"."orders" ADD COLUMN "{column}" {target}']
+    (note,) = [n for n in tones if n[1] == f"{column} ({source_type})"]
+    assert note[0] == tone, note
+
+
+_SUMMARY_PINS = {
+    "en": (
+        "A `varchar` with no length is created as `text`, which holds longer values on Aurora "
+        "DSQL. |",
+        "| `numeric` with no precision, every type changed because Aurora DSQL lacks it, ",
+        "A `varchar` with no length is also created as `text`, and stays AUTO: PostgreSQL "
+        "treats the two the same way, and Aurora DSQL holds a longer value in a `text`.",
+    ),
+    "ko": (
+        "길이 없는 `varchar`는 `text`로 생성되며, Aurora DSQL에서는 `text`가 더 긴 값을 "
+        "담습니다. |",
+        "| 정밀도 없는 `numeric`, Aurora DSQL에 없어서 바뀌는 모든 타입, ",
+        "길이 없는 `varchar`도 `text`로 생성되며 AUTO로 남습니다: PostgreSQL은 둘을 똑같이 "
+        "다루고, Aurora DSQL에서는 `text`가 더 긴 값을 담습니다.",
+    ),
+    "ja": (
+        "長さのない `varchar` は `text` として作成され、Aurora DSQL ではより長い値を保持"
+        "できます。 |",
+        "| 精度のない `numeric`、Aurora DSQL にないために変更されるすべての型、",
+        "長さのない `varchar` も `text` として作成され、AUTO のままです: PostgreSQL はこの 2 "
+        "つを同じように扱い、Aurora DSQL では `text` のほうが長い値を保持できます。",
+    ),
+}
+_STALE_SUMMARY = {
+    "en": "every changed type", "ko": "바뀌는 모든 타입,", "ja": "変更されるすべての型、",
+}
+_FAQ_PINS = {
+    "en": "the types Aurora DSQL supports carry over **verbatim**, except a `character "
+          "varying` with no length, which is created as `text` (Aurora DSQL caps such a "
+          "`varchar` at 65,535 bytes per value, a `text` at 1 MiB).",
+    "ko": "Aurora DSQL이 지원하는 타입은 **그대로** 넘어갑니다. 단, 길이 없는 `character "
+          "varying`은 `text`로 생성됩니다(Aurora DSQL은 그런 `varchar`의 값을 65,535바이트까지, "
+          "`text`의 값을 1 MiB까지 받습니다).",
+    "ja": "Aurora DSQL がサポートする型は **そのまま** 引き継がれます。ただし、長さのない "
+          "`character varying` は `text` として作成されます (Aurora DSQL はそのような `varchar` "
+          "の値を 65,535 バイトまで、`text` の値を 1 MiB までに制限します)。",
+}
+_ROW_ROUTINE_PINS = {
+    "en": "and a PL/pgSQL function that returns the column with `RETURN QUERY` as a `varchar` "
+          "result needs a `::varchar` cast.",
+    "ko": "이 컬럼을 `RETURN QUERY`로 반환하면서 결과 타입이 `varchar`인 PL/pgSQL 함수에는 "
+          "`::varchar` 캐스트가 필요합니다.",
+    "ja": "この列を `RETURN QUERY` で `varchar` の結果として返す PL/pgSQL 関数には "
+          "`::varchar` のキャストが必要です。",
+}
+
+
+@pytest.mark.parametrize("lang", ["en", "ko", "ja"])
+def test_the_manuals_summaries_say_a_bare_varchar_is_created_as_text(lang) -> None:
+    """Chapter 2's summary table and the 2.3 PostgreSQL intro said only a type Aurora DSQL
+    lacks is changed and that every changed type is Review needed, and FAQ Q19 that every
+    type Aurora DSQL supports carries over verbatim; a bare varchar is now created as text
+    and graded AUTO. The 2.3 row names the PL/pgSQL RETURN QUERY cast."""
+    root = Path(__file__).resolve().parents[1] / f"docs/manual/{lang}"
+
+    def page(name: str) -> str:
+        return re.sub(r"\s+", " ", (root / name).read_text(encoding="utf-8"))
+
+    chapter = page("02-evaluation-and-schema-conversion.md")
+    for needle in (*_SUMMARY_PINS[lang], _ROW_ROUTINE_PINS[lang]):
+        assert needle in chapter, (lang, needle)
+    assert _STALE_SUMMARY[lang] not in chapter.replace(_SUMMARY_PINS[lang][1], ""), lang
+    assert _FAQ_PINS[lang] in page("11-customer-faq.md"), lang

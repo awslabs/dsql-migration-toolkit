@@ -293,7 +293,9 @@ UNSUPPORTED 항목을 해결하고, 각 MANUAL 항목을 어떻게 처리할지 
 CDC 싱크가 동일한 매핑을 따르므로, 어느 경로로 옮겨도 같은 행이 동일하게 적재됩니다.
 
 **PostgreSQL 소스**의 경우, 변환과 데이터 경로는 **거의 동일한(near-identity) PG-16 → DSQL
-패스스루**입니다: Aurora DSQL이 지원하는 타입은 **그대로** 넘어갑니다. 대응이 없는 타입은 값을
+패스스루**입니다: Aurora DSQL이 지원하는 타입은 **그대로** 넘어갑니다. 단, 길이 없는
+`character varying`은 `text`로 생성됩니다(Aurora DSQL은 그런 `varchar`의 값을 65,535바이트까지,
+`text`의 값을 1 MiB까지 받습니다). 대응이 없는 타입은 값을
 보존하는 대체 타입이 있으면 경고와 함께 바뀌고 **MANUAL**로 평가됩니다(애플리케이션이 맞춤): 배열 →
 `jsonb` 또는 자식 테이블; `money` → `numeric(23,4)`; `enum`, 기하(geometric), `xml`, `bit`,
 `tsvector`, `range` 타입 → `text`. composite 타입이나 pgvector 같은 확장 타입은 대체

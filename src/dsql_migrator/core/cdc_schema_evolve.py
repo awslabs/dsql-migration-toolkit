@@ -117,6 +117,9 @@ class AddColumnStep:
     target_type: str
     ddl: str
     warning: Optional[str] = None
+    # True when ``warning`` is a fact to know, not a change to the column's values or
+    # behaviour (a bare varchar added as text): the dialog shows it as info, not a warning.
+    informational: bool = False
 
 
 @dataclass(frozen=True)
@@ -303,7 +306,8 @@ _ADDED_UNBOUNDED_VARCHAR_WARNING = (
     "Added as text, as Schema Conversion creates a character varying with no length: Aurora "
     "DSQL caps such a varchar at 65,535 bytes per value and accepts up to 1 MiB in a text, "
     "which PostgreSQL treats the same way. A tool that reads the column type back reports "
-    "text."
+    "text, and a PL/pgSQL function that returns the column with RETURN QUERY as a character "
+    "varying result needs a ::varchar cast (or a text result)."
 )
 
 
@@ -362,6 +366,8 @@ def plan_add_columns(
                     f"ADD COLUMN {_quote_ident(column)} {target_type}"
                 ),
                 warning=warning,
+                # Schema Conversion's note on the same fact is a Review-free recommendation.
+                informational=warning == _ADDED_UNBOUNDED_VARCHAR_WARNING,
             )
         )
     return AddColumnPlan(table=table, steps=tuple(steps), skipped=tuple(skipped))

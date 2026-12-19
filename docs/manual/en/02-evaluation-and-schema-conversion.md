@@ -186,8 +186,8 @@ in short (the full mappings are in [§2.3](#23-type-mapping-reference)):
 
 | | MySQL source | PostgreSQL source |
 |---|---|---|
-| What changes | Each type is mapped to an Aurora DSQL type: `TINYINT(1)` → `boolean`, `DATETIME` → `timestamp`, `BLOB` → `bytea`, `ENUM` → `text` with a CHECK. | Most types stay as they are. A type Aurora DSQL lacks is changed to one that holds the same data: an array → `jsonb`, `money` → `numeric(23,4)`, `xml` → `text`. |
-| Review needed | `TINYINT(1)`, `BIT`, `YEAR`, `TIME`, `ENUM`/`SET`, spatial types, `MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`, case-insensitive collations | `numeric` with no precision, every changed type, `bytea`/`json`/`jsonb`, an over-long `varchar(n)`/`char(n)`, collations other than `C`, a domain (create it first) |
+| What changes | Each type is mapped to an Aurora DSQL type: `TINYINT(1)` → `boolean`, `DATETIME` → `timestamp`, `BLOB` → `bytea`, `ENUM` → `text` with a CHECK. | Most types stay as they are. A type Aurora DSQL lacks is changed to one that holds the same data: an array → `jsonb`, `money` → `numeric(23,4)`, `xml` → `text`. A `varchar` with no length is created as `text`, which holds longer values on Aurora DSQL. |
+| Review needed | `TINYINT(1)`, `BIT`, `YEAR`, `TIME`, `ENUM`/`SET`, spatial types, `MEDIUMTEXT`/`LONGTEXT`/`MEDIUMBLOB`/`LONGBLOB`/`JSON`, case-insensitive collations | `numeric` with no precision, every type changed because Aurora DSQL lacks it, `bytea`/`json`/`jsonb`, an over-long `varchar(n)`/`char(n)`, collations other than `C`, a domain (create it first) |
 | Unsupported | — | Composite types, a domain over a type Aurora DSQL lacks or over a `varchar(n)`/`char(n)` longer than it accepts, user-defined ranges, extension types (`citext`, `hstore`, PostGIS, pgvector), system types (`oid`, `pg_lsn`, …) |
 | Full mapping | [MySQL → Aurora DSQL](#mysql--aurora-dsql) | [PostgreSQL → Aurora DSQL](#postgresql--aurora-dsql) |
 
@@ -516,8 +516,10 @@ Neither can an `interval` column, so a keyed `TIME` column that holds durations 
 Aurora DSQL is PostgreSQL-compatible, so most types are kept as they are. A type Aurora
 DSQL does not have is changed to one that holds the same data (MANUAL: the application
 must follow the new type), or, when no such type exists, left as it is and the table
-graded UNSUPPORTED until you change the column in Schema Conversion. Full Load carries
-every value of a converted column.
+graded UNSUPPORTED until you change the column in Schema Conversion. A `varchar` with no
+length is also created as `text`, and stays AUTO: PostgreSQL treats the two the same way,
+and Aurora DSQL holds a longer value in a `text`. Full Load carries every value of a
+converted column.
 
 The **CDC** column says where CDC differs from Full Load. Evaluation reports these columns
 as `CDC_UNCARRYABLE_COLUMN`; they matter only when you replicate with CDC:
@@ -573,7 +575,7 @@ such a non-key column: `NON_KEY_SEQUENCE`).
 | PostgreSQL type | Aurora DSQL type | Classification | CDC | What to know |
 |---|---|---|---|---|
 | `character varying(n)`, `character(n)`, `text` (`varchar(n)`, `char(n)`) | `varchar(n)`, `char(n)`, `text` | AUTO | — | The same type. On Aurora DSQL a value holds at most 65,535 bytes in a `varchar`, 4,096 in a `char` and 1 MiB in a `text`; for a `text` column, Evaluation recommends a size check (`OVERSIZED_LOB`). |
-| `character varying` (`varchar`), with no length | `text` | AUTO | — | Created as `text`, which PostgreSQL treats the same way: on Aurora DSQL a `varchar` holds at most 65,535 bytes, a `text` 1 MiB. A tool that reads the type back sees `text`. Evaluation recommends a size check (`OVERSIZED_LOB`). |
+| `character varying` (`varchar`), with no length | `text` | AUTO | — | Created as `text`, which PostgreSQL treats the same way: on Aurora DSQL a `varchar` holds at most 65,535 bytes, a `text` 1 MiB. A tool that reads the type back sees `text`, and a PL/pgSQL function that returns the column with `RETURN QUERY` as a `varchar` result needs a `::varchar` cast. Evaluation recommends a size check (`OVERSIZED_LOB`). |
 | `character varying(n)` with n over 65535, `character(n)` with n over 4096 | `text` | MANUAL `PG_CHARACTER_LENGTH` | — | Aurora DSQL refuses such a declared length. `text` holds every value up to 1 MiB, but the length limit is no longer enforced: add `CHECK (length(col) <= n)` if the application relies on it. |
 | `bytea` | `bytea` | MANUAL `OVERSIZED_LOB` | — | The bytes are copied exactly. A value over 1 MiB cannot be stored (Aurora DSQL does not compress `bytea`), and the column cannot be part of a primary key or index (`BYTEA_KEY`). |
 | `boolean`, `uuid` (`bool`) | `boolean`, `uuid` | AUTO | — | The same type. |
