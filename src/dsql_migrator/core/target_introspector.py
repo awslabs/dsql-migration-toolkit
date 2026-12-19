@@ -1720,7 +1720,7 @@ def unique_index_state(
     ``there is no unique constraint matching given keys for referenced table``) whether
     that index is MISSING or merely still BUILDING. The distinction decides what to do:
 
-    * ``building`` -- the post-load ``CREATE INDEX ASYNC`` has not finished, so the ADD
+    * ``building`` -- its ``CREATE INDEX ASYNC`` has not finished, so the ADD
       will succeed shortly. WAIT. (Live-verified on DSQL: right after
       ``CREATE UNIQUE INDEX ASYNC`` the index row exists with ``indisvalid = false`` and
       the ADD fails 42830; once ``indisvalid`` flips true the same ADD succeeds.)

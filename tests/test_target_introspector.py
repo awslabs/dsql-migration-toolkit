@@ -1411,8 +1411,10 @@ class _IdxCursor:
 def test_unique_index_state_distinguishes_building_from_absent() -> None:
     """THE distinction the FK post-pass was missing.
 
-    A table Full Load RECREATED gets its secondary indexes only after the load, as
-    ``CREATE INDEX ASYNC`` (returns immediately, builds in the background). DSQL raises the
+    A table Full Load RECREATED gets its secondary indexes as ``CREATE INDEX ASYNC``
+    (returns immediately, builds in the background), and one can still be building when the
+    FK post-pass starts (past the bounded wait before the load, or submitted by the run's
+    index pass after all the data). DSQL raises the
     SAME SQLSTATE 42830 ("no unique constraint matching given keys") whether the required
     unique index is MISSING or merely still BUILDING, so the pass could not tell "wait" from
     "give up" -- and it waited for neither, silently dropping the FK on a composite-PK

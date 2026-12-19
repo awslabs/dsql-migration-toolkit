@@ -331,12 +331,17 @@ def apply_preserved_foreign_keys(
             index_state: Optional[str] = None
             index_waited = 0.0
             try:
-                # A table Full Load RECREATED gets its secondary indexes only after the
-                # load, via CREATE INDEX ASYNC (returns immediately, builds in the
-                # background). If this FK's parent gets its uniqueness from one of those,
-                # adding the constraint now races the build and fails 42830 -- so wait for
-                # the index to become valid first. "absent" returns at once (waiting would
-                # be pointless) and the ADD then fails with an actionable reason.
+                # A table Full Load RECREATED normally gets its secondary indexes on the
+                # empty table before its first row, and the run waits for their builds
+                # (P4d; 600 s at most by default). CREATE INDEX ASYNC returns immediately
+                # and builds in the background, so one can still be building when this
+                # pass starts: a build past that bound, or an index left to the run's index
+                # pass after all the data (P4a: e.g. a table a worker recreated itself, one
+                # a Stop kept the submissions from reaching, or the after-load measurement
+                # seam). If this FK's parent gets its uniqueness from one of those, adding
+                # the constraint now races the build and fails 42830 -- so wait for the
+                # index to become valid first. "absent" returns at once (waiting would be
+                # pointless) and the ADD then fails with an actionable reason.
                 index_state, index_waited = _wait_for_referenced_unique_index(
                     fk, connection_factory, cache=index_state_cache,
                     # Up to 300 s per distinct parent index, so the poll is the only unit
@@ -856,12 +861,17 @@ def _wait_for_referenced_unique_index(
     """Wait while the FK's referenced unique index is still building. Returns its state.
 
     THE RACE this closes: a table Full Load had to RECREATE (e.g. a composite-PK re-key)
-    gets its secondary indexes only AFTER the load, as ``CREATE INDEX ASYNC`` -- which
-    returns immediately while DSQL builds in the background. The FK post-pass then runs
-    within seconds, and an FK whose parent's single-column uniqueness comes ONLY from one
-    of those async indexes fails 42830. Nothing waited for the index, so the migration
-    finished "successfully" with referential integrity silently missing -- and being a
-    race, the same procedure could pass on one run and drop an FK on the next.
+    gets its secondary indexes as ``CREATE INDEX ASYNC`` -- which returns immediately
+    while DSQL builds in the background. They normally go on the empty table before its
+    rows, and the run waits for the builds (P4d; 600 s at most by default), but a build
+    can still be running when the FK post-pass starts: one past that bound, or one the
+    run's index pass submitted after all the data (P4a: e.g. a table a worker recreated
+    itself, one a Stop kept the submissions from reaching, or the after-load measurement
+    seam). The FK post-pass runs within seconds of the last load, and an FK whose parent's
+    single-column uniqueness comes ONLY from one of those async indexes fails 42830.
+    Before this wait nothing waited for the index, so the migration finished
+    "successfully" with referential integrity silently missing -- and being a race, the
+    same procedure could pass on one run and drop an FK on the next.
 
     Returns ``(state, waited_seconds)``: ``"valid"`` (safe to add), ``"absent"`` (waiting
     is pointless -- fail fast), ``"building"`` (still not ready when the budget ran out),

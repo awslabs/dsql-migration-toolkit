@@ -9348,9 +9348,13 @@ class BatchedTableMigrator:
             else []
         ) or None
         # If the user confirmed loading this table fresh over existing data, DROP
-        # and recreate its empty target first (DSQL has no TRUNCATE); the returned
-        # secondary-index DDLs are (re)created after the load -- by this call, or with
-        # ``defer_indexes`` by the run's index pass once every table has loaded (P4a).
+        # and recreate its empty target first (DSQL has no TRUNCATE). P4d: its secondary
+        # indexes may already be on the empty table before its first row -- submitted by
+        # the parent (``pre_indexed``: this load owes none) or by ``before_load_indexes``
+        # right after this call's recreate (it owes only what that did not submit). The
+        # secondary-index DDLs it still owes are (re)created after the load -- by this
+        # call, or with ``defer_indexes`` by the run's index pass once every table has
+        # loaded (P4a).
         index_ddls: Optional[list[str]] = None
         # A CHANGED target PK on an EMPTY target is promoted to the replace path (see
         # _needs_empty_target_promotion; the probes stay lazy).
