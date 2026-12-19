@@ -516,34 +516,79 @@ def _pre_load(live, applied, *, plugin="v57", names=_A6_NAMES, uncaptured=None):
     )
 
 
+def _reload_opening(deployed="This CDC infrastructure was deployed with sink plugin v57."):
+    """The body's opening when the applied DDL alone counts app.hosts."""
+    return (
+        "A Drop & reload, or an Apply with Replace existing objects, re-creates app.hosts from "
+        "Schema Conversion's DDL with an inet, cidr, macaddr or macaddr8 column, which CDC "
+        "cannot stream on this CDC infrastructure: a CDC sink plugin older than v58 sends such "
+        "a value as varchar, which Aurora DSQL refuses for these types, so the sink would "
+        f"dead-letter its changes (42804, or 42883 for a delete by such a key). {deployed} "
+        "On Aurora DSQL now, the table has no such column that CDC captures, so CDC can stream "
+        "it as it is: load it without re-creating it."
+    )
+
+
+_UNIDENTIFIED = (
+    "This CDC infrastructure was deployed with a sink plugin this version cannot identify.")
 _RELOAD_ONE = (
-    "app.hosts has that column as text on Aurora DSQL now, but a Drop & reload, or an Apply "
-    "with Replace existing objects, re-creates it from Schema Conversion's DDL, which has the "
-    "network-address type."
+    "app.hosts has no such column that CDC captures on Aurora DSQL now, so CDC can stream it "
+    "as it is, but a Drop & reload, or an Apply with Replace existing objects, re-creates it "
+    "from Schema Conversion's DDL with such a column: load it without re-creating it."
 )
+# What the catalog-refusal facts say of a table: never of one the applied DDL alone counts.
+_HAS_ONE = "has an inet, cidr, macaddr or macaddr8 column on Aurora DSQL"
 
 
 @pytest.mark.parametrize("plugin", ["v57", None])
 def test_the_pre_load_warning_counts_a_table_a_reload_re_creates_natively(plugin) -> None:
-    # FAILS WITHOUT THE FIX: judged by the catalog alone, a table 0.1.591 created as text was
-    # not warned about, while a Drop & reload (or an Apply with Replace existing objects)
+    # FAILS WITHOUT THE FIX (A6): judged by the catalog alone, a table 0.1.591 created as text
+    # was not warned about, while a Drop & reload (or an Apply with Replace existing objects)
     # re-creates it from the applied DDL as inet, which Start CDC then refuses on this stack.
-    from tests.test_cdc_network_type_gate import _PRE_LOAD_ROUTES, _UNKNOWN, _fact
+    # FAILS WITHOUT THE FIX (step 6 review): the body opened with the refusal's "CDC cannot
+    # stream app.hosts ... it has an inet ... column on Aurora DSQL", then said the column is
+    # text there -- and left out that a load which keeps the table streams it.
+    from tests.test_cdc_network_type_gate import _PRE_LOAD_ROUTES
 
     applied = {"app.hosts": _a6_ddl("hosts", "inet"), "app.users": _a6_ddl("users", "text")}
     live = {"app.hosts": {"id": "bigint", "ip": "text"}, "app.users": {"id": "bigint"}}
-    fact = _fact() if plugin else _UNKNOWN
-    assert _pre_load(live, applied, plugin=plugin) == (
+    (header, body) = _pre_load(live, applied, plugin=plugin)
+    assert (header, body) == (
         _HEADER,
-        f"{fact} {_RELOAD_ONE} Start CDC refuses a capture holding such a table. "
-        f"{_PRE_LOAD_ROUTES}{_OPEN}",
+        f"{_reload_opening() if plugin else _reload_opening(_UNIDENTIFIED)} Start CDC refuses "
+        f"a capture holding such a table. {_PRE_LOAD_ROUTES}{_OPEN}",
     )
+    assert _HAS_ONE not in body and not body.startswith("CDC cannot stream")
     # A plugin that streams them: nothing to say, whatever the DDL or the catalog has.
     assert _pre_load(live, applied, plugin="v58") is None
     # The DDL has it as text too: a reload keeps it text, which any plugin streams.
     assert _pre_load(live, {"app.hosts": _a6_ddl("hosts", "text")}) is None
     # A column CDC does not send is not counted by either.
     assert _pre_load(live, applied, uncaptured={"app.hosts": ["ip"]}) is None
+
+
+@pytest.mark.parametrize(("hosts", "uncaptured"), [
+    ({"id": "bigint", "ip": "text"}, None),
+    ({"id": "bigint"}, None),
+    ({"id": "bigint", "ip": "character varying"}, None),
+    ({"id": "bigint", "ip": "text", "gen": "inet"}, {"app.hosts": ["gen"]}),
+], ids=["text", "absent", "varchar", "uncaptured-native"])
+def test_the_reload_text_holds_whatever_the_catalog_has_for_the_column(hosts, uncaptured) -> None:
+    # FAILS WITHOUT THE FIX (step 6 review): the text said "app.hosts has that column as text
+    # on Aurora DSQL now" for each of these -- also where the column is not there at all (the
+    # source gained it after the table was created) or was edited to another type. It now says
+    # only what every one of them shares: no such column that CDC captures.
+    from tests.test_cdc_network_type_gate import _PRE_LOAD_ROUTES
+
+    (_header, body) = _pre_load(
+        {"app.hosts": hosts}, {"app.hosts": _a6_ddl("hosts", "inet")}, names=["app.hosts"],
+        uncaptured=uncaptured,
+    )
+    assert body == (
+        f"{_reload_opening()} Start CDC refuses a capture holding such a table. "
+        f"{_PRE_LOAD_ROUTES}{_OPEN}"
+    )
+    assert "as text" not in body
 
 
 def test_a_native_table_whose_ddl_is_text_is_still_warned_about() -> None:
@@ -563,17 +608,22 @@ def test_a_native_table_whose_ddl_is_text_is_still_warned_about() -> None:
 
 
 def test_the_reload_sentence_names_only_the_tables_the_ddl_alone_counts() -> None:
+    # FAILS WITHOUT THE FIX (step 6 review): the refusal's facts named app.a and app.b too,
+    # which stream as Aurora DSQL holds them now.
     names = ["app.a", "app.b", "app.c"]
     applied = {"app.a": _a6_ddl("a", "inet"), "app.b": _a6_ddl("b", "cidr"),
                "app.c": _a6_ddl("c", "text")}
-    live = {"app.a": {"ip": "text"}, "app.b": {"ip": "text"}, "app.c": {"ip": "macaddr"}}
+    live = {"app.a": {"ip": "text"}, "app.b": {"id": "bigint"}, "app.c": {"ip": "macaddr"}}
     (_header, body) = _pre_load(live, applied, names=names)
-    assert body.startswith("CDC cannot stream app.a, app.b, app.c on this CDC infrastructure: "
-                           "each has an inet")
+    (facts, _rest) = body.split(" This CDC infrastructure was deployed with sink plugin v57. ")
+    assert facts.startswith("CDC cannot stream app.c on this CDC infrastructure: it has an inet")
+    assert "app.a" not in facts and "app.b" not in facts
     assert (
-        "app.a, app.b have that column as text on Aurora DSQL now, but a Drop & reload, or an "
-        "Apply with Replace existing objects, re-creates them from Schema Conversion's DDL, "
-        "which has the network-address type. Start CDC refuses a capture"
+        "This CDC infrastructure was deployed with sink plugin v57. app.a, app.b have no such "
+        "column that CDC captures on Aurora DSQL now, so CDC can stream them as they are, but a "
+        "Drop & reload, or an Apply with Replace existing objects, re-creates them from Schema "
+        "Conversion's DDL with such a column: load them without re-creating them. Start CDC "
+        "refuses a capture"
     ) in body
     assert "app.c have" not in body and "app.c has" not in body
 
@@ -582,10 +632,22 @@ def test_the_reload_sentence_on_its_own() -> None:
     from dsql_migrator.core.cdc import network_type_reload_sentence
 
     assert network_type_reload_sentence([]) is None
+    assert network_type_reload_sentence([], opening=True) is None
     assert network_type_reload_sentence(["app.hosts", "app.hosts"]) == _RELOAD_ONE
     many = network_type_reload_sentence([f"app.t{i}" for i in range(7)])
-    assert many.startswith("app.t0, app.t1, app.t2, app.t3, app.t4 and 2 more have that column")
-    assert "re-creates them from" in many
+    assert many.startswith(
+        "app.t0, app.t1, app.t2, app.t3, app.t4 and 2 more have no such column that CDC captures")
+    assert "so CDC can stream them as they are" in many and "re-creates them from" in many
+    assert network_type_reload_sentence(
+        ["app.hosts"], sink_plugin="v57", opening=True) == _reload_opening()
+    several = network_type_reload_sentence(["app.a", "app.b"], opening=True)
+    assert several.startswith(
+        "A Drop & reload, or an Apply with Replace existing objects, re-creates app.a, app.b "
+        "from Schema Conversion's DDL with an inet")
+    assert "dead-letter their changes" in several and _UNIDENTIFIED in several
+    assert several.endswith(
+        "On Aurora DSQL now, the tables have no such column that CDC captures, so CDC can "
+        "stream them as they are: load them without re-creating them.")
 
 
 def _rename(source_type, *, evidence="inventory"):

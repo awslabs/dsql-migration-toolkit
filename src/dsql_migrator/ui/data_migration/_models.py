@@ -3290,17 +3290,20 @@ def cdc_pre_load_network_type_warning(
 
     The tables are those :func:`cdc_network_type_tables` counts by the target catalog
     (``live_column_types``) together with those it counts by the applied DDL alone (with the
-    same ``applied`` and ``uncaptured``): a table Aurora DSQL holds with such a column as text
-    (0.1.591 or earlier created it so) is re-created from the applied DDL, with the column's
-    network-address type, by a Drop & reload or an Apply with Replace existing objects, which
-    this load may be. Such a table, counted by the DDL only, is named in a sentence of its own
-    (core.cdc ``network_type_reload_sentence``). A table the catalog holds natively still
-    counts whatever the DDL says: a load that appends keeps it as it is.
+    same ``applied`` and ``uncaptured``): a table Aurora DSQL holds with no such column CDC
+    captures (one 0.1.591 or earlier created as text, say) is re-created from the applied DDL,
+    with the column's network-address type, by a Drop & reload or an Apply with Replace
+    existing objects, which this load may be. A table the catalog holds natively still counts
+    whatever the DDL says: a load that appends keeps it as it is.
 
-    A warning, never a hold, like :func:`cdc_pre_load_topic_name_warning`. The body is the
-    refusal's facts (core.cdc ``network_type_plugin_refusal``, on ``sink_plugin``) without its
-    remedy, then the routes (:func:`cdc_pre_load_network_type_routes`, ``table_lock`` and
-    ``split`` as there). Only Start CDC refuses such a table -- Deploy CDC infrastructure
+    A warning, never a hold, like :func:`cdc_pre_load_topic_name_warning`. The body opens with
+    the refusal's facts (core.cdc ``network_type_plugin_refusal``, on ``sink_plugin``) without
+    its remedy, for the tables counted by the catalog only: a table counted by the DDL alone
+    streams as Aurora DSQL holds it now, so it gets a sentence of its own (core.cdc
+    ``network_type_reload_sentence``), which says what re-creates it and that a load that
+    keeps it can stream it; when there is no other table, that text opens the body itself.
+    Then the routes (:func:`cdc_pre_load_network_type_routes`, ``table_lock`` and ``split``
+    as there). Only Start CDC refuses such a table -- Deploy CDC infrastructure
     registers the bundled plugin, which streams it -- so ``planned`` (taken for the shared
     gate, ``_pre_load_cdc_warning``) changes nothing: in practice only a stack deployed before
     the load, on an older plugin, is warned about.
@@ -3321,18 +3324,21 @@ def cdc_pre_load_network_type_warning(
     by_ddl = cdc_network_type_tables(
         table_names, applied=applied, live_column_types=None, uncaptured=uncaptured,
     )
-    refusal = network_type_plugin_refusal(
-        dict.fromkeys([*by_catalog, *by_ddl]), sink_plugin=sink_plugin
-    )
-    if refusal is None:
-        return None
-    fact = refusal.removesuffix(CDC_NETWORK_TYPE_REMEDY).rstrip()
     catalog = set(by_catalog)
-    reloaded = network_type_reload_sentence(t for t in by_ddl if t not in catalog)
+    reloaded = [t for t in by_ddl if t not in catalog]
+    refusal = network_type_plugin_refusal(by_catalog, sink_plugin=sink_plugin)
+    if refusal is not None:
+        facts = refusal.removesuffix(CDC_NETWORK_TYPE_REMEDY).rstrip()
+        more = network_type_reload_sentence(reloaded)
+        if more:
+            facts = f"{facts} {more}"
+    else:
+        facts = network_type_reload_sentence(reloaded, sink_plugin=sink_plugin, opening=True)
+        if facts is None:
+            return None
     return (
         CDC_NETWORK_TYPE_HEADER,
-        f"{fact} " + (f"{reloaded} " if reloaded else "")
-        + "Start CDC refuses a capture holding such a table. "
+        f"{facts} Start CDC refuses a capture holding such a table. "
         + cdc_pre_load_network_type_routes(table_lock, split=split),
     )
 

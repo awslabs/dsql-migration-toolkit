@@ -2789,31 +2789,63 @@ def network_type_plugin_refusal(
     return (
         f"CDC cannot stream {_bounded_names(names)} on this CDC infrastructure: "
         f"{'it has' if one else 'each has'} an inet, cidr, macaddr or macaddr8 column on Aurora "
-        f"DSQL, and a CDC sink plugin older than {NETWORK_TYPE_MIN_PLUGIN_VERSION} sends such a "
-        "value as varchar, which Aurora DSQL refuses for these types, so the sink would "
-        f"dead-letter {'its' if one else 'their'} changes (42804, or 42883 for a delete by such "
-        f"a key). {deployed_sink_plugin_sentence(sink_plugin)} {CDC_NETWORK_TYPE_REMEDY}"
+        f"DSQL, and {_network_type_varchar_reason(one)}. "
+        f"{deployed_sink_plugin_sentence(sink_plugin)} {CDC_NETWORK_TYPE_REMEDY}"
     )
 
 
-def network_type_reload_sentence(tables: "Iterable[str]") -> "Optional[str]":
+def _network_type_varchar_reason(one: bool) -> str:
+    """Why a sink plugin older than :data:`NETWORK_TYPE_MIN_PLUGIN_VERSION` cannot stream a
+    network-address column, for one table (``one``) or several: what
+    :func:`network_type_plugin_refusal` and :func:`network_type_reload_sentence` say. Pure."""
+    return (
+        f"a CDC sink plugin older than {NETWORK_TYPE_MIN_PLUGIN_VERSION} sends such a value as "
+        "varchar, which Aurora DSQL refuses for these types, so the sink would dead-letter "
+        f"{'its' if one else 'their'} changes (42804, or 42883 for a delete by such a key)"
+    )
+
+
+def network_type_reload_sentence(
+    tables: "Iterable[str]", *, sink_plugin: object = None, opening: bool = False
+) -> "Optional[str]":
     """What the Full Load card's network-type warning (the Data Migration step's
-    ``cdc_pre_load_network_type_warning``) adds about ``tables``: captured tables that Aurora
-    DSQL holds with such a column as text now (as 0.1.591 and earlier created it), while the
-    applied Schema Conversion DDL gives it one of :data:`NETWORK_COLUMN_TYPES`, so a Drop &
-    reload, or an Apply with Replace existing objects, re-creates them with that type, which
-    a sink plugin older than :data:`NETWORK_TYPE_MIN_PLUGIN_VERSION` cannot stream. ``None``
-    when there is none. The text names the tables (at most five, :func:`_bounded_names`).
-    Pure."""
+    ``cdc_pre_load_network_type_warning``) says about ``tables``, or ``None`` when there is
+    none: captured tables that Aurora DSQL holds with no column of one of
+    :data:`NETWORK_COLUMN_TYPES` that CDC captures, while the applied Schema Conversion DDL
+    gives them such a column -- which the catalog may have as text (as 0.1.591 and earlier
+    created it), as another type (edited), or not at all (the source gained it after the table
+    was created). A Drop & reload, or an Apply with Replace existing objects, re-creates them
+    with it, which a sink plugin older than :data:`NETWORK_TYPE_MIN_PLUGIN_VERSION` cannot
+    stream; a load that keeps them as they are can. The text claims nothing about what type,
+    if any, the catalog gives that column, so it is true in every one of those states.
+
+    With ``opening`` the text opens the warning's body, when no table is refused by the
+    catalog (:func:`network_type_plugin_refusal`'s facts are not there to say why such a
+    column cannot stream, so it says so itself, on ``sink_plugin`` -- the deployed one);
+    without, it follows those facts. The text names the tables (at most five,
+    :func:`_bounded_names`). Pure."""
     names = list(dict.fromkeys(tables))
     if not names:
         return None
     one = len(names) == 1
+    it = "it" if one else "them"
+    as_is = "it is" if one else "they are"
+    keep = f"so CDC can stream {it} as {as_is}"
+    load = f"load {it} without re-creating {it}."
+    if not opening:
+        return (
+            f"{_bounded_names(names)} {'has' if one else 'have'} no such column that CDC "
+            f"captures on Aurora DSQL now, {keep}, but a Drop & reload, or an Apply with Replace "
+            f"existing objects, re-creates {it} from Schema Conversion's DDL with such a column: "
+            f"{load}"
+        )
     return (
-        f"{_bounded_names(names)} {'has' if one else 'have'} that column as text on Aurora "
-        "DSQL now, but a Drop & reload, or an Apply with Replace existing objects, re-creates "
-        f"{'it' if one else 'them'} from Schema Conversion's DDL, which has the "
-        "network-address type."
+        f"A Drop & reload, or an Apply with Replace existing objects, re-creates "
+        f"{_bounded_names(names)} from Schema Conversion's DDL with an inet, cidr, macaddr or "
+        "macaddr8 column, which CDC cannot stream on this CDC infrastructure: "
+        f"{_network_type_varchar_reason(one)}. {deployed_sink_plugin_sentence(sink_plugin)} "
+        f"On Aurora DSQL now, {'the table has' if one else 'the tables have'} no such column "
+        f"that CDC captures, {keep}: {load}"
     )
 
 

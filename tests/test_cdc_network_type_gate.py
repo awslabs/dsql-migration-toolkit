@@ -527,7 +527,8 @@ def test_the_pre_load_warning_follows_the_state(monkeypatch) -> None:
     reloaded.set_cdc_deployed_plugin_version("v57")
     (header, body) = pre_load_network_type_warning(reloaded, jobs, None, inv)
     assert header == _HEADER
-    assert "app.hosts has that column as text on Aurora DSQL now, but a Drop & reload" in body
+    assert body.startswith("A Drop & reload, or an Apply with Replace existing objects, "
+                           "re-creates app.hosts from Schema Conversion's DDL with an inet")
     # This session's deploy is creating the stack: the bundled plugin, whatever was read last.
     deploying = _with_applied(_state(_NAMES))
     deploying.set_cdc_deployed_plugin_version("v57")
