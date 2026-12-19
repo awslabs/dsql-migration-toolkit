@@ -5460,28 +5460,78 @@ def _quantified(node: exp.Expression) -> "Optional[exp.Expression]":
     return None
 
 
+def _strict_node(node: Optional[exp.Expression]) -> bool:
+    """Whether ``node`` is a strict operator or function: :data:`_STRICT_VALUES`, a CONCAT
+    written ``||`` (one that does not coalesce its NULLs; CONCAT_WS, a subclass, is not
+    strict), and the LENGTH and OCTET_LENGTH the converter writes."""
+    return (
+        isinstance(node, _STRICT_VALUES)
+        or (type(node) is exp.Concat and not node.args.get("coalesce"))
+        or (isinstance(node, exp.Anonymous) and node.name.upper() in _STRICT_ANONYMOUS)
+    )
+
+
+def _number(node: Optional[exp.Expression]) -> "Optional[decimal.Decimal]":
+    """The value of a number written as a literal (in parentheses too), else ``None``."""
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Literal) and not node.is_string:
+        try:
+            return decimal.Decimal(node.this)
+        except decimal.InvalidOperation:
+            return None
+    return None
+
+
+def _null_constant(node: Optional[exp.Expression]) -> bool:
+    """Whether PostgreSQL folds the value ``node`` to a NULL constant before it looks at the
+    joins (eval_const_expressions runs before reduce_outer_joins): NULL, NULLIF of two equal
+    numbers (MySQL's modulo by 0 is written NULLIF(0, 0)), MySQL's division by 0 or NULL
+    (written / NULLIF(divisor, 0)), and a strict operator or function over one of them,
+    whatever its other arguments are. Such a value is NULL for every row, so it needs no
+    table's row to be non-NULL: ``b.x + NULL = 1`` leaves an outer join outer."""
+    if isinstance(node, exp.Null):
+        return True
+    if isinstance(node, exp.Nullif):
+        value = _number(node.this)
+        return value is not None and value == _number(node.expression)
+    if isinstance(node, exp.Div) and node.args.get("safe"):
+        divisor = node.expression
+        return _number(divisor) == 0 or _null_constant(divisor) or _null_constant(node.this)
+    return _strict_node(node) and any(_null_constant(arg) for arg in node.iter_expressions())
+
+
+def _misread_is(node: Optional[exp.Expression]) -> bool:
+    """Whether sqlglot read the comparison ``node`` with an IS bound into its right operand.
+    sqlglot binds IS more tightly than a comparison, the other way round from MySQL and
+    PostgreSQL: it reads ``x = y IS NULL`` -- ``(x = y) IS NULL`` to both -- as
+    ``x = (y IS NULL)``, and writes it back without parentheses, so Aurora DSQL runs
+    ``(x = y) IS NULL``. ``x = y IS NOT TRUE`` is read ``x = NOT (y IS TRUE)``."""
+    if not isinstance(node, _COMPARISONS):
+        return False
+    right = node.expression
+    if isinstance(right, exp.Not):
+        right = right.this
+    return isinstance(right, exp.Is)
+
+
 def _strict_value_rels(node: Optional[exp.Expression]) -> "set[str]":
     """The tables (lowercased qualifiers) whose NULL row makes the value ``node`` NULL: a
     qualified column's table (an unqualified column could be any table's), and over a strict
-    operator or function (:data:`_STRICT_VALUES`, ``||``-written CONCAT, LENGTH and
-    OCTET_LENGTH) the union over its arguments -- the List branch of PostgreSQL's
-    find_nonnullable_rels_walker. Anything else counts for no table: another function, a
-    subquery, an AND or OR inside a value, a comparison with ``ANY`` or ``ALL (SELECT ...)``.
-    A division's divisor counts only when the division is not MySQL's NULL-on-zero one, whose
+    operator or function (:func:`_strict_node`) the union over its arguments -- the List
+    branch of PostgreSQL's find_nonnullable_rels_walker. Anything else counts for no table:
+    another function, a subquery, an AND or OR inside a value, a comparison with ``ANY`` or
+    ``ALL (SELECT ...)``, a value PostgreSQL folds to NULL (:func:`_null_constant`), and a
+    comparison with an IS read into it (:func:`_misread_is`), which is an IS test. A
+    division's divisor counts only when the division is not MySQL's NULL-on-zero one, whose
     divisor is written NULLIF(divisor, 0), which PostgreSQL does not count."""
     if isinstance(node, exp.Column):
         return {node.table.lower()} if node.table else set()
+    if _misread_is(node) or _null_constant(node) or _quantified(node) is not None:
+        return set()
     if isinstance(node, exp.Div) and node.args.get("safe"):
         return _strict_value_rels(node.this)
-    if _quantified(node) is not None:
-        return set()
-    if (
-        isinstance(node, _STRICT_VALUES)
-        # CONCAT is written || (strict) unless it coalesces its NULLs; CONCAT_WS, a
-        # subclass, is not strict.
-        or (type(node) is exp.Concat and not node.args.get("coalesce"))
-        or (isinstance(node, exp.Anonymous) and node.name.upper() in _STRICT_ANONYMOUS)
-    ):
+    if _strict_node(node):
         return set().union(*(_strict_value_rels(arg) for arg in node.iter_expressions()))
     return set()
 
@@ -5502,8 +5552,11 @@ def _strict_rels(
     ...) and ANY (SELECT ...) only at the top level and not negated. The union over an AND
     at the top level, else the intersection (an OR, or an AND below the top, is NULL only
     when every arm is). Anything else (COALESCE, NULLIF, CASE, IS NULL, IS NOT TRUE, ALL
-    (SELECT ...), EXISTS, an unqualified column) counts for no table, so an outer join it
-    reads stays outer."""
+    (SELECT ...), EXISTS, an unqualified column, a value PostgreSQL folds to NULL) counts
+    for no table, so an outer join it reads stays outer. A comparison with an IS read into
+    it (:func:`_misread_is`) is judged as the IS test over the comparison that PostgreSQL
+    reads; one with IS NOT ... counts for no table (it is written ``x = NOT y IS ...``, which
+    PostgreSQL reads as ``x = (NOT (y IS ...))``, not what MySQL meant)."""
     if isinstance(condition, exp.Paren):
         return _strict_rels(condition.this, top, negated)
     if isinstance(condition, exp.Not):
@@ -5527,11 +5580,25 @@ def _strict_rels(
             return _strict_value_rels(condition.this) if top and not negated else set()
         return _strict_value_rels(condition.this)  # x IN (1, 2): its left operand only
     if isinstance(condition, exp.Between):
-        # x BETWEEN lo AND hi is x >= lo AND x <= hi; negated, x < lo OR x > hi.
-        value = _strict_value_rels(condition.this)
-        low = _strict_value_rels(condition.args.get("low"))
-        high = _strict_value_rels(condition.args.get("high"))
-        return value | low | high if top and not negated else value | (low & high)
+        # x BETWEEN lo AND hi is x >= lo AND x <= hi; negated, x < lo OR x > hi. An arm with
+        # a NULL constant (x >= NULL) is NULL.
+        value = condition.this
+        low, high = (
+            set()
+            if _null_constant(value) or _null_constant(bound)
+            else _strict_value_rels(value) | _strict_value_rels(bound)
+            for bound in (condition.args.get("low"), condition.args.get("high"))
+        )
+        return low | high if top and not negated else low & high
+    if _misread_is(condition):
+        test = condition.expression
+        if isinstance(test, exp.Not):
+            return set()  # written x = NOT y IS ...: not what MySQL meant
+        # (x = y) IS ..., as PostgreSQL reads it; built from copies, so the tree is untouched.
+        compared = type(condition)(this=condition.this.copy(), expression=test.this.copy())
+        return _strict_rels(
+            exp.Is(this=compared, expression=test.expression.copy()), top, negated
+        )
     quantified = _quantified(condition)
     if quantified is not None:
         # x = ANY (SELECT ...) is x IN (SELECT ...); x = ALL (SELECT ...) is true for a NULL

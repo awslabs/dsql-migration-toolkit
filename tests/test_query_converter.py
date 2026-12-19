@@ -620,6 +620,8 @@ _OUTER_LOCK = "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE {} FOR UPD
         # Controls, noted ROW_LOCK_OCC before too.
         ("b.x = 1", "b.x = 1"),
         ("b.x IN (1, 2)", "b.x IN (1, 2)"),
+        # b.x >= NULL AND b.x <= 2: the NULL arm is NULL, the other still needs b's row.
+        ("b.x BETWEEN NULL AND 2", "b.x BETWEEN NULL AND 2"),
     ],
 )
 def test_mysql_lock_not_refused_through_a_strict_expression(where: str, fragment: str) -> None:
@@ -668,6 +670,22 @@ def test_mysql_lock_not_refused_when_an_inner_join_on_needs_the_row_through_arit
             # NULLIF(b.x, 0), which PostgreSQL does not count (live: NULLIF is 0A000).
             "2 / b.x = 1",
             "2 % b.x = 1",
+            # PostgreSQL folds a strict value over a NULL constant to NULL before it looks
+            # at the joins, so it needs no row of b (a division or modulo by 0 is written
+            # NULLIF(0, 0), which folds to NULL). Each was noted ROW_LOCK_OCC.
+            "b.x = NULL",
+            "NOT (b.x = NULL)",
+            "b.x + NULL = 1",
+            "b.x + CAST(NULL AS SIGNED) = 1",
+            "CONCAT(b.s, NULL) = 'A'",
+            "b.x / 0 = 1",
+            "MOD(b.x, 0) = 1",
+            "b.x % 0 = 1",
+            "b.x NOT BETWEEN NULL AND 2",
+            "b.x BETWEEN NULL AND NULL",
+            # Written b.x = NOT 1 IS TRUE, which Aurora DSQL reads as b.x = (NOT (1 IS
+            # TRUE)), not MySQL's (b.x = 1) IS NOT TRUE: it counts for no table.
+            "b.x = 1 IS NOT TRUE",
             # Strict on Aurora DSQL, but not on the list (the narrowed known issue): the
             # note is conservative.
             "TRIM(b.s) = 'a'",
@@ -683,6 +701,81 @@ def test_mysql_lock_still_refused_through_a_non_strict_expression(sql: str) -> N
     (warning,) = _lock_warnings(_convert_as("mysql", sql))
     assert warning.code == CODE_ROW_LOCK_REFUSED, warning.message
     assert "nullable side of an outer join (b)" in warning.message, warning.message
+
+
+# sqlglot binds IS more tightly than a comparison, the other way round from MySQL and
+# PostgreSQL: it reads x = y IS NULL as x = (y IS NULL) and writes it back without
+# parentheses, so Aurora DSQL runs (x = y) IS NULL, as MySQL means it -- a NullTest or
+# BooleanTest over the comparison, which leaves the join outer unless it is IS TRUE or IS
+# FALSE. The lock is judged on that reading; the fragment pins the rendering it relies on.
+# FAILS WITHOUT THE FIX: each REFUSED row was noted ROW_LOCK_OCC.
+
+
+@pytest.mark.parametrize(
+    "where, fragment, code",
+    [
+        ("b.x + 1 = 2 IS NULL", "WHERE b.x + 1 = 2 IS NULL FOR", CODE_ROW_LOCK_REFUSED),
+        ("b.x = 1 IS NULL", "WHERE b.x = 1 IS NULL FOR", CODE_ROW_LOCK_REFUSED),
+        ("LOWER(b.s) = 'a' IS NULL", "WHERE LOWER(b.s) = 'a' IS NULL", CODE_ROW_LOCK_REFUSED),
+        ("CONCAT(b.s, 'x') = 'Ax' IS NULL", "b.s || 'x' = 'Ax' IS NULL", CODE_ROW_LOCK_REFUSED),
+        ("b.x + 1 > 2 IS UNKNOWN", "WHERE b.x + 1 > 2 IS NULL", CODE_ROW_LOCK_REFUSED),
+        ("NOT (b.x + 1 = 2 IS TRUE)", "NOT (b.x + 1 = 2 IS TRUE)", CODE_ROW_LOCK_REFUSED),
+        ("NOT (ABS(b.x) > 2 IS TRUE)", "NOT (ABS(b.x) > 2 IS TRUE)", CODE_ROW_LOCK_REFUSED),
+        ("NOT (b.x + 1 = 2 IS FALSE)", "NOT (b.x + 1 = 2 IS FALSE)", CODE_ROW_LOCK_REFUSED),
+        # The ALL / ANY (SELECT ...) under the IS test counts for no table.
+        (
+            "b.x + 1 = ALL (SELECT x FROM v) IS TRUE",
+            "WHERE b.x + 1 = ALL (SELECT x FROM v) IS TRUE",
+            CODE_ROW_LOCK_REFUSED,
+        ),
+        (
+            "b.x = ALL (SELECT x FROM v) IS TRUE",
+            "WHERE b.x = ALL (SELECT x FROM v) IS TRUE",
+            CODE_ROW_LOCK_REFUSED,
+        ),
+        (
+            "b.x + 1 = ANY (SELECT x FROM v) IS TRUE",
+            "WHERE b.x + 1 = ANY (SELECT x FROM v) IS TRUE",
+            CODE_ROW_LOCK_REFUSED,
+        ),
+        (
+            "b.x = ANY (SELECT x FROM v) IS TRUE",
+            "WHERE b.x = ANY (SELECT x FROM v) IS TRUE",
+            CODE_ROW_LOCK_REFUSED,
+        ),
+        # Inside a value: an IS test is not strict.
+        ("(b.x = 1 IS NULL) IS TRUE", "(b.x = 1 IS NULL) IS TRUE", CODE_ROW_LOCK_REFUSED),
+        ("b.x = b.y IS NULL = 1", "CAST(b.x = b.y IS NULL AS INT) = 1", CODE_ROW_LOCK_REFUSED),
+        # Controls: (cmp) IS TRUE / IS FALSE is false for the NULL row, so the join is inner.
+        ("b.x + 1 = 2 IS FALSE", "WHERE b.x + 1 = 2 IS FALSE FOR", CODE_ROW_LOCK_OCC),
+        ("b.x + 1 = 2 IS TRUE", "WHERE b.x + 1 = 2 IS TRUE FOR", CODE_ROW_LOCK_OCC),
+        # NOT ((b.x = 1) IS NULL) is (b.x = 1) IS NOT NULL.
+        ("NOT (b.x = 1 IS NULL)", "WHERE NOT (b.x = 1 IS NULL) FOR", CODE_ROW_LOCK_OCC),
+    ],
+)
+def test_mysql_lock_reads_a_comparison_before_is_as_postgresql_does(
+    where: str, fragment: str, code: str
+) -> None:
+    result = _convert_as("mysql", _OUTER_LOCK.format(where))
+    (warning,) = _lock_warnings(result)
+    assert warning.code == code, warning.message
+    assert fragment in result.converted_sql, result.converted_sql
+
+
+def test_strict_rels_leaves_a_misread_comparison_as_it_is() -> None:
+    """The IS test is judged on a new tree: the parsed one, rendered afterwards, keeps its
+    parent links."""
+    import sqlglot
+    from sqlglot import exp
+
+    from dsql_migrator.core.mysql_view_sql import _strict_rels
+
+    where = sqlglot.parse_one("b.x + 1 = 2 IS FALSE", read="mysql")
+    assert isinstance(where, exp.EQ) and isinstance(where.expression, exp.Is)
+    assert _strict_rels(where) == {"b"}
+    assert where.this.parent is where and where.expression.parent is where
+    assert where.expression.this.parent is where.expression
+    assert where.sql("postgres") == "b.x + 1 = 2 IS FALSE"
 
 
 def test_mysql_lock_not_refused_through_arithmetic_on_a_reserved_alias() -> None:
@@ -719,6 +812,17 @@ def test_strict_value_rels_reads_the_converted_tree() -> None:
     assert _strict_value_rels(
         exp.Div(this=exp.Literal.number(2), expression=column, safe=True)
     ) == set()
+    # A NULL constant makes a strict value NULL whatever its column is: PostgreSQL folds it.
+    zero, two = exp.Literal.number(0), exp.Literal.number(2)
+    assert _strict_value_rels(exp.Add(this=column, expression=exp.Null())) == set()
+    assert _strict_value_rels(exp.Div(this=column, expression=zero, safe=True)) == set()
+    assert _strict_value_rels(exp.Div(this=column, expression=two, safe=True)) == {"b"}
+    assert _strict_value_rels(
+        exp.Mod(this=column, expression=exp.Nullif(this=zero, expression=zero.copy()))
+    ) == set()
+    assert _strict_value_rels(
+        exp.Mod(this=column, expression=exp.Nullif(this=two, expression=zero.copy()))
+    ) == {"b"}
 
 
 # v0.1.593 final review: the locks Aurora DSQL does not have at all. FAILS WITHOUT THE FIX:

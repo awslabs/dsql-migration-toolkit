@@ -543,8 +543,7 @@ def _row_lock_warnings(tree: exp.Expression, *, is_postgres: bool) -> "list[Quer
     set operation's too. ``FOR SHARE`` / ``LOCK IN SHARE MODE`` and ``FOR NO KEY UPDATE`` are
     written ``FOR UPDATE`` in place (:func:`rewrite_unsupported_lock_strength`); ``OF``,
     ``NOWAIT`` and ``SKIP LOCKED`` are kept (Aurora DSQL accepts them). A MySQL source's
-    lock is also checked against PostgreSQL's locking rules (:func:`row_lock_refusal`,
-    shared with a MySQL view's conversion).
+    lock is also checked against PostgreSQL's locking rules (:func:`row_lock_refusal`).
 
     The code: ``ROW_LOCK_REFUSED`` for a refused lock, else ``SKIP_LOCKED``, else
     ``ROW_LOCK_REWRITTEN`` for a rewritten strength, else ``ROW_LOCK_OCC``."""
