@@ -5432,18 +5432,58 @@ def _refused_derived(select: exp.Select, locked: "frozenset[str]") -> "list[str]
     return refused
 
 
-# The tests that are not true when a column they compare is NULL (PostgreSQL's strict
-# operators): a comparison, LIKE, IN (BETWEEN has its own case). Not IS [NOT] DISTINCT FROM
-# (MySQL's <=>).
-_STRICT_TESTS = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like, exp.ILike, exp.In)
+# The values that are NULL when any value they are made of is (PostgreSQL's strict operators
+# and functions), as the converted tree holds them: the probe-verified + - * / %, unary -,
+# ||, CAST, LOWER, UPPER, ABS, LENGTH, SUBSTRING, EXTRACT, ROUND, the comparisons, LIKE and
+# ILIKE (live, Aurora DSQL, 2026-12-19), and what the converter writes for them: TsOrDsToDate
+# and TsOrDsToTimestamp are written CAST(...). A function neither probe list names is taken
+# as not strict: a wrong "accepted" fails with 0A000, a wrong "refused" only adds a rewrite
+# to SQL that is kept as written. Not COALESCE, NULLIF, CASE, GREATEST, LEAST, CONCAT_WS or
+# IS [NOT] DISTINCT FROM (MySQL's <=>): each can be non-NULL over a NULL.
+_STRICT_VALUES = (
+    exp.Paren, exp.Cast, exp.TsOrDsToDate, exp.TsOrDsToTimestamp, exp.Add, exp.Sub, exp.Mul,
+    exp.Div, exp.Mod, exp.Neg, exp.DPipe, exp.Lower, exp.Upper, exp.Abs, exp.Length,
+    exp.Substring, exp.Extract, exp.Round, exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE,
+    exp.Like, exp.ILike,
+)
+# The converter writes MySQL's LENGTH as OCTET_LENGTH(...) and CHAR_LENGTH as LENGTH(...).
+_STRICT_ANONYMOUS = frozenset({"LENGTH", "OCTET_LENGTH"})
 
 
-def _qualifier(node: Optional[exp.Expression]) -> "set[str]":
-    """The table (lowercased) that qualifies ``node`` when it is a column, in parentheses or
-    a CAST too, else nothing -- an unqualified column could be any table's."""
-    while isinstance(node, (exp.Paren, exp.Cast)):
-        node = node.this
-    return {node.table.lower()} if isinstance(node, exp.Column) and node.table else set()
+def _quantified(node: exp.Expression) -> "Optional[exp.Expression]":
+    """The ``ANY`` / ``SOME`` or ``ALL`` over a subquery that the comparison ``node``
+    compares with (``x = ANY (SELECT ...)``), else ``None``."""
+    if isinstance(node, _COMPARISONS):
+        for operand in (node.this, node.expression):
+            if isinstance(operand, (exp.Any, exp.All)) and isinstance(operand.this, exp.Query):
+                return operand
+    return None
+
+
+def _strict_value_rels(node: Optional[exp.Expression]) -> "set[str]":
+    """The tables (lowercased qualifiers) whose NULL row makes the value ``node`` NULL: a
+    qualified column's table (an unqualified column could be any table's), and over a strict
+    operator or function (:data:`_STRICT_VALUES`, ``||``-written CONCAT, LENGTH and
+    OCTET_LENGTH) the union over its arguments -- the List branch of PostgreSQL's
+    find_nonnullable_rels_walker. Anything else counts for no table: another function, a
+    subquery, an AND or OR inside a value, a comparison with ``ANY`` or ``ALL (SELECT ...)``.
+    A division's divisor counts only when the division is not MySQL's NULL-on-zero one, whose
+    divisor is written NULLIF(divisor, 0), which PostgreSQL does not count."""
+    if isinstance(node, exp.Column):
+        return {node.table.lower()} if node.table else set()
+    if isinstance(node, exp.Div) and node.args.get("safe"):
+        return _strict_value_rels(node.this)
+    if _quantified(node) is not None:
+        return set()
+    if (
+        isinstance(node, _STRICT_VALUES)
+        # CONCAT is written || (strict) unless it coalesces its NULLs; CONCAT_WS, a
+        # subclass, is not strict.
+        or (type(node) is exp.Concat and not node.args.get("coalesce"))
+        or (isinstance(node, exp.Anonymous) and node.name.upper() in _STRICT_ANONYMOUS)
+    ):
+        return set().union(*(_strict_value_rels(arg) for arg in node.iter_expressions()))
+    return set()
 
 
 def _strict_rels(
@@ -5454,11 +5494,15 @@ def _strict_rels(
     tell. It runs after PostgreSQL has pushed each NOT down (eval_const_expressions'
     negate_clause), which this mirrors with ``negated`` (an odd number of NOTs above):
     NOT (x AND y) is NOT x OR NOT y, NOT (x OR y) is NOT x AND NOT y, NOT (x IS NULL) is
-    x IS NOT NULL, and a negated comparison is its negator, as strict. A qualified column
-    itself, a comparison, LIKE, BETWEEN or IN on one counts for its table; IS NOT NULL only
-    at the top level; the union over an AND at the top level, else the intersection (an
-    OR, or an AND below the top, is NULL only when every arm is). Anything else (a function
-    call, COALESCE, IS NULL, an unqualified column) counts for no table, so an outer join it
+    x IS NOT NULL, and a negated comparison is its negator, as strict. A test is never true
+    for the NULL row of a table that a value it tests needs (:func:`_strict_value_rels`: a
+    qualified column, through arithmetic and the strict functions of :data:`_STRICT_VALUES`
+    too), so it counts for that table: a comparison, LIKE, ILIKE, BETWEEN, a qualified
+    column itself, IN on its left operand, and IS NOT NULL, IS TRUE, IS FALSE, IN (SELECT
+    ...) and ANY (SELECT ...) only at the top level and not negated. The union over an AND
+    at the top level, else the intersection (an OR, or an AND below the top, is NULL only
+    when every arm is). Anything else (COALESCE, NULLIF, CASE, IS NULL, IS NOT TRUE, ALL
+    (SELECT ...), EXISTS, an unqualified column) counts for no table, so an outer join it
     reads stays outer."""
     if isinstance(condition, exp.Paren):
         return _strict_rels(condition.this, top, negated)
@@ -5470,24 +5514,33 @@ def _strict_rels(
         conjunction = isinstance(condition, exp.And) != negated
         return left | right if conjunction and top else left & right
     if isinstance(condition, exp.Is) and isinstance(condition.expression, exp.Null):
-        return _qualifier(condition.this) if negated and top else set()  # IS NOT NULL
+        return _strict_value_rels(condition.this) if negated and top else set()  # IS NOT NULL
+    if isinstance(condition, exp.Is) and isinstance(condition.expression, exp.Boolean):
+        # x IS TRUE / IS FALSE is false for a NULL x; negated (IS NOT TRUE), it is true.
+        return _strict_value_rels(condition.this) if top and not negated else set()
     if isinstance(condition, exp.Column):
-        return _qualifier(condition)
-    if isinstance(condition, exp.In) and condition.args.get("query") is not None:
-        # x IN (SELECT ...) is a semi-join on x; NOT x IN (SELECT ...) is true for a NULL x
-        # when the subquery returns no row.
-        return _qualifier(condition.this) if top and not negated else set()
+        return _strict_value_rels(condition)
+    if isinstance(condition, exp.In):
+        if condition.args.get("query") is not None:
+            # x IN (SELECT ...) is a semi-join on x; NOT x IN (SELECT ...) is true for a NULL
+            # x when the subquery returns no row.
+            return _strict_value_rels(condition.this) if top and not negated else set()
+        return _strict_value_rels(condition.this)  # x IN (1, 2): its left operand only
     if isinstance(condition, exp.Between):
         # x BETWEEN lo AND hi is x >= lo AND x <= hi; negated, x < lo OR x > hi.
-        value = _qualifier(condition.this)
-        low = _qualifier(condition.args.get("low"))
-        high = _qualifier(condition.args.get("high"))
+        value = _strict_value_rels(condition.this)
+        low = _strict_value_rels(condition.args.get("low"))
+        high = _strict_value_rels(condition.args.get("high"))
         return value | low | high if top and not negated else value | (low & high)
-    if isinstance(condition, _STRICT_TESTS):
-        return _qualifier(condition.args.get("this")) | _qualifier(
-            condition.args.get("expression")
-        )
-    return set()
+    quantified = _quantified(condition)
+    if quantified is not None:
+        # x = ANY (SELECT ...) is x IN (SELECT ...); x = ALL (SELECT ...) is true for a NULL
+        # x when the subquery returns no row.
+        if isinstance(quantified, exp.All) or not top or negated:
+            return set()
+        other = condition.expression if quantified is condition.this else condition.this
+        return _strict_value_rels(other)
+    return _strict_value_rels(condition)  # a comparison, LIKE, ILIKE
 
 
 def _nullable_names(group: _FromItem, upper: "set[str]") -> "set[str]":
@@ -5556,11 +5609,13 @@ def row_lock_refusal(lock: exp.Lock) -> Optional[str]:
     """Why PostgreSQL, and so Aurora DSQL, refuses ``lock`` as written -- the text that says
     so and the rewrite to use -- or ``None``. Live-probed: each case below is refused with
     0A000, while a lock inside a subquery (an aggregate over it included) and an OF list that
-    leaves out a derived table or the nullable side are accepted. The nullable side of a
-    parenthesized join (at any depth, as MySQL writes a view's joins), a derived table inside
-    one, a LATERAL derived table, a derived table with an outer join, and an outer join that
-    a WHERE needing its nullable side's row turns into an inner one follow PostgreSQL 16's
-    planner (checked against it, not probed live). MySQL takes every one of these; a
+    leaves out a derived table or the nullable side are accepted. An outer join that a WHERE,
+    or an inner join's ON, needing its nullable side's row turns into an inner one is
+    accepted too -- live-probed 2026-12-19, including through arithmetic and the strict
+    functions listed at :data:`_STRICT_VALUES` (:func:`_strict_rels`). The nullable side of a
+    parenthesized join (at any depth), a derived table inside one, a LATERAL derived table
+    and a derived table with an outer join follow PostgreSQL 16's planner (checked against
+    it, not probed live). MySQL takes every one of these; a
     PostgreSQL source's query already obeys them. A WITH query the locked query reads is not
     locked without an OF list, and is never offered as one (:func:`_cte_names`). The Query
     Converter uses it on a MySQL source's statement."""

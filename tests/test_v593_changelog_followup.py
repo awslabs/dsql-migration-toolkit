@@ -245,17 +245,22 @@ def test_the_manual_says_mysql_stores_a_view_without_its_row_lock(language: str)
 # -- 4c. Known issues: the arithmetic outer-join false alarm (live probe follow-up) --------
 
 
-def test_an_arithmetic_where_on_the_nullable_side_is_still_noted_refused() -> None:
-    """The fact the known issue is pinned to. When this fails, the tool reads arithmetic as
-    strict: drop the known issue."""
-    from dsql_migrator.core.query_converter import CODE_ROW_LOCK_REFUSED, QueryConverter
+def test_an_arithmetic_where_on_the_nullable_side_is_no_longer_noted_refused() -> None:
+    """The fact the known issue was pinned to, fixed in v0.1.594: the tool reads arithmetic
+    as strict, as Aurora DSQL does (live: the query ran). The v0.1.593 entry stays as
+    released (history); its known-issue text is pinned below."""
+    from dsql_migrator.core.query_converter import (
+        CODE_ROW_LOCK_OCC,
+        CODE_ROW_LOCK_REFUSED,
+        QueryConverter,
+    )
 
     def codes(where: str) -> "list[str]":
         sql = f"SELECT a.id FROM a LEFT JOIN b ON a.b_id = b.id WHERE {where} FOR UPDATE"
         return [w.code for w in QueryConverter().convert(sql).warnings]
 
-    assert CODE_ROW_LOCK_REFUSED in codes("b.x + 1 = 2")
-    assert CODE_ROW_LOCK_REFUSED not in codes("b.x = 1")  # inner: not refused (live: it ran)
+    assert codes("b.x + 1 = 2") == [CODE_ROW_LOCK_OCC]  # inner (live: it ran)
+    assert codes("b.x = 1") == [CODE_ROW_LOCK_OCC]  # inner: not refused (live: it ran)
     assert CODE_ROW_LOCK_REFUSED in codes("b.x IS NULL")  # still outer: refused (live: 0A000)
 
 

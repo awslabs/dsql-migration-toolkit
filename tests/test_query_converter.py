@@ -579,6 +579,148 @@ def test_mysql_lock_refusal_names_the_base_table_beside_a_cte() -> None:
     assert _suggested_of(warning.message) == "w", warning.message
 
 
+# v0.1.594: a WHERE (or an inner join's ON) that needs the nullable side's row through
+# arithmetic or a strict function makes the outer join inner, as it does on PostgreSQL and
+# Aurora DSQL (live probe 2026-12-19, find_nonnullable_rels). It was noted ROW_LOCK_REFUSED
+# (v0.1.593's known issue). The fragment pins what the converted tree is rendered as -- the
+# strictness is judged on that tree, so a rendering change must be checked against it.
+
+_OUTER_LOCK = "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE {} FOR UPDATE"
+
+
+@pytest.mark.parametrize(
+    "where, fragment",
+    [
+        ("b.x + 1 = 2", "b.x + 1 = 2"),
+        ("b.x - 1 = 0", "b.x - 1 = 0"),
+        ("b.x * 2 > 1", "b.x * 2 > 1"),
+        ("-b.x < 0", "-b.x < 0"),
+        ("ABS(b.x) = 1", "ABS(b.x)"),
+        ("LOWER(b.s) = 'a'", "LOWER(b.s)"),
+        ("UPPER(b.s) = 'A'", "UPPER(b.s)"),
+        ("LENGTH(b.s) > 0", "OCTET_LENGTH(b.s || '')"),
+        ("CHAR_LENGTH(b.s) > 0", "LENGTH(b.s || '')"),
+        ("SUBSTR(b.s, 1, 1) = 'A'", "SUBSTRING(b.s || '' FROM 1 FOR 1)"),
+        ("YEAR(b.d) = 2026", "EXTRACT(YEAR FROM CAST(b.d AS DATE))"),
+        ("DATE(b.d) = '2026-01-01'", "CAST(b.d AS DATE)"),
+        ("ROUND(b.x, 1) = 1", "ROUND(CAST(b.x AS DECIMAL), 1)"),
+        ("MOD(b.x, 2) = 1", "b.x % 2"),
+        ("b.x / 2 = 1", "CAST(b.x AS DOUBLE PRECISION) / NULLIF(2, 0)"),
+        ("CONCAT(b.s, 'x') = 'Ax'", "b.s || 'x' = 'Ax'"),
+        ("(b.x = 1) IS TRUE", "(b.x = 1) IS TRUE"),
+        ("b.flag IS FALSE", "b.flag IS FALSE"),
+        ("b.x + 1 IN (2, 3)", "b.x + 1 IN (2, 3)"),
+        ("b.x + 1 = 2 OR b.x = 5", "b.x + 1 = 2 OR b.x = 5"),
+        ("a.x + b.x = 3", "a.x + b.x = 3"),
+        ("NOT (b.x + 1 = 2)", "NOT (b.x + 1 = 2)"),
+        ("b.x + 1 IS NOT NULL", "b.x + 1 IS NULL"),
+        # ANY (SELECT ...) is IN (SELECT ...) (live: both ran).
+        ("b.x = ANY (SELECT x FROM v)", "b.x = ANY (SELECT x FROM v)"),
+        ("b.x + 1 IN (SELECT x FROM v)", "b.x + 1 IN (SELECT x FROM v)"),
+        # Controls, noted ROW_LOCK_OCC before too.
+        ("b.x = 1", "b.x = 1"),
+        ("b.x IN (1, 2)", "b.x IN (1, 2)"),
+    ],
+)
+def test_mysql_lock_not_refused_through_a_strict_expression(where: str, fragment: str) -> None:
+    result = _convert_as("mysql", _OUTER_LOCK.format(where))
+    (warning,) = _lock_warnings(result)
+    assert warning.code == CODE_ROW_LOCK_OCC, warning.message
+    assert fragment in result.converted_sql, result.converted_sql
+
+
+def test_mysql_lock_not_refused_when_an_inner_join_on_needs_the_row_through_arithmetic() -> None:
+    result = _convert_as(
+        "mysql",
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id JOIN v c ON c.k = b.x + 1 FOR UPDATE",
+    )
+    (warning,) = _lock_warnings(result)
+    assert warning.code == CODE_ROW_LOCK_OCC, warning.message
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        *(_OUTER_LOCK.format(where) for where in (
+            # Not strict: each can be non-NULL, or true, over a NULL (live: 0A000).
+            "COALESCE(b.x, 0) = 1",
+            "IFNULL(b.x, 0) = 1",
+            "NULLIF(b.x, 0) = 1",
+            "CASE WHEN b.x = 1 THEN TRUE ELSE FALSE END",
+            "IF(b.x = 1, 1, 0) = 1",
+            "b.x <=> 1",
+            "NOT (b.x <=> 0)",
+            "GREATEST(b.x, 0) = 1",
+            "LEAST(b.x, 0) = 1",
+            "CONCAT_WS(',', b.s) = 'a'",
+            "b.x + 1 IS NULL",
+            "b.x IS NOT TRUE",
+            "b.flag IS NOT FALSE",
+            "NOT ((b.x = 1) IS TRUE)",
+            "b.x + 1 = 2 OR a.x = 2",
+            # ALL (SELECT ...) is true for a NULL when the subquery returns no row (live:
+            # 0A000), in a value too; NOT ... = ANY (SELECT ...) is NOT ... IN (SELECT ...).
+            "b.x = ALL (SELECT x FROM v)",
+            "b.x <> ALL (SELECT x FROM v)",
+            "(b.x = ALL (SELECT x FROM v)) IS TRUE",
+            "NOT (b.x = ANY (SELECT x FROM v))",
+            # MySQL's NULL-on-zero division and modulo: the divisor is written
+            # NULLIF(b.x, 0), which PostgreSQL does not count (live: NULLIF is 0A000).
+            "2 / b.x = 1",
+            "2 % b.x = 1",
+            # Strict on Aurora DSQL, but not on the list (the narrowed known issue): the
+            # note is conservative.
+            "TRIM(b.s) = 'a'",
+            "b.s REGEXP '^A'",
+            "DATE_ADD(b.d, INTERVAL 1 DAY) > '2026-01-01'",
+            "EXISTS (SELECT 1 FROM u b2 WHERE b2.id = b.id)",
+        )),
+        # The outer join's own ON never makes it inner (live: 0A000).
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id AND b.x + 1 = 2 FOR UPDATE",
+    ],
+)
+def test_mysql_lock_still_refused_through_a_non_strict_expression(sql: str) -> None:
+    (warning,) = _lock_warnings(_convert_as("mysql", sql))
+    assert warning.code == CODE_ROW_LOCK_REFUSED, warning.message
+    assert "nullable side of an outer join (b)" in warning.message, warning.message
+
+
+def test_mysql_lock_not_refused_through_arithmetic_on_a_reserved_alias() -> None:
+    """The reserved-name quoting runs before the lock check: the quoted qualifier still names
+    the nullable side."""
+    result = _convert_as(
+        "mysql",
+        "SELECT a.id FROM t a LEFT JOIN u AS end ON end.k = a.id WHERE end.x + 1 = 2 FOR UPDATE",
+    )
+    (warning,) = _lock_warnings(result)
+    assert warning.code == CODE_ROW_LOCK_OCC, warning.message
+    assert '"end".x + 1 = 2' in result.converted_sql, result.converted_sql
+
+
+def test_strict_value_rels_reads_the_converted_tree() -> None:
+    """The cases the converted tree holds but a query rarely shows: CONCAT_WS (a subclass of
+    CONCAT) is not strict even when it does not coalesce, a coalescing CONCAT is not either,
+    and ALL is never strict."""
+    from sqlglot import exp
+
+    from dsql_migrator.core.mysql_view_sql import _strict_value_rels
+
+    column = exp.column("s", table="B")
+    comma = exp.Literal.string(",")
+    assert _strict_value_rels(column) == {"b"}
+    assert _strict_value_rels(exp.Concat(expressions=[column, comma], coalesce=False)) == {"b"}
+    assert _strict_value_rels(exp.Concat(expressions=[column, comma], coalesce=True)) == set()
+    assert _strict_value_rels(exp.ConcatWs(expressions=[comma, column], coalesce=False)) == set()
+    assert _strict_value_rels(exp.All(this=column)) == set()
+    assert _strict_value_rels(exp.Anonymous(this="octet_length", expressions=[column])) == {"b"}
+    assert _strict_value_rels(exp.Anonymous(this="md5", expressions=[column])) == set()
+    # A division that is not MySQL's NULL-on-zero one counts its divisor.
+    assert _strict_value_rels(exp.Div(this=exp.Literal.number(2), expression=column)) == {"b"}
+    assert _strict_value_rels(
+        exp.Div(this=exp.Literal.number(2), expression=column, safe=True)
+    ) == set()
+
+
 # v0.1.593 final review: the locks Aurora DSQL does not have at all. FAILS WITHOUT THE FIX:
 # LOCK TABLES, UNLOCK TABLES, a PostgreSQL cursor and an advisory-lock call converted AUTO,
 # PostgreSQL's ``LOCK t`` was written as the query ``LOCK AS t``, and LOCK TABLE t READ,
