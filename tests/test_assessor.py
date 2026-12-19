@@ -2208,6 +2208,10 @@ def test_the_view_finding_names_the_real_constructs_not_internal_tokens() -> Non
     # The dead pointer is gone, replaced by the linter's own per-match advice.
     assert "anti-pattern report" not in f.recommendation, f.recommendation
     assert "optimistic concurrency" in f.recommendation.lower(), f.recommendation
+    # Aurora DSQL runs FOR UPDATE: the advice is to keep the clause, never to remove it.
+    assert "Rewrite the view to avoid them" not in f.recommendation, f.recommendation
+    assert "Remove the lock" not in f.recommendation, f.recommendation
+    assert "Keep the clause" in f.recommendation, f.recommendation
     from dsql_migrator.core.assessor import MySqlViewConversionRule
 
     (call,) = MySqlViewConversionRule().evaluate(inventory)

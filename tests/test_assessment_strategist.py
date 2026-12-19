@@ -246,6 +246,21 @@ def test_dsql_constraints_say_triggers_and_plpgsql_are_supported() -> None:
     assert "MySQL" not in DSQL_CONSTRAINTS
 
 
+def test_dsql_constraints_state_occ_row_locks() -> None:
+    """The AI DBA is grounded on the Query Converter's row-lock rules (live-probed): FOR
+    UPDATE runs with any WHERE clause, checked at COMMIT; SKIP LOCKED is accepted but skips
+    nothing; savepoints are supported."""
+    from dsql_migrator.core.assessment_strategist import DSQL_CONSTRAINTS
+
+    assert "SELECT ... FOR UPDATE (with any WHERE clause, across joins)" in DSQL_CONSTRAINTS
+    assert "40001" in DSQL_CONSTRAINTS
+    assert "does not conflict" in DSQL_CONSTRAINTS
+    assert "FOR SHARE and FOR NO KEY UPDATE are not supported" in DSQL_CONSTRAINTS
+    assert "SKIP LOCKED is accepted but has no locked row to skip" in DSQL_CONSTRAINTS
+    assert "ROLLBACK TO SAVEPOINT does not clear a 40001" in DSQL_CONSTRAINTS
+    assert "MySQL" not in DSQL_CONSTRAINTS
+
+
 def test_build_query_chat_system_grounds_on_query_and_error() -> None:
     from dsql_migrator.core.assessment_strategist import build_query_chat_system
 

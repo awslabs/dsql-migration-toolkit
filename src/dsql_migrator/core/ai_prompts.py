@@ -63,8 +63,20 @@ DSQL_CONSTRAINTS = (
     "STORED generated columns ARE supported (GENERATED ALWAYS AS (expr) STORED) and Aurora "
     "DSQL maintains them -- an INSERT/UPDATE must NOT supply a value for such a column; "
     "VIRTUAL generated columns are not supported; an expression can be DROPPED from a "
-    "column but never ADDED to an existing one; there are transaction limits (a single "
-    "DDL statement per transaction, at most 3000 rows per transaction)."
+    "column but never ADDED to an existing one; concurrency is optimistic and no row locks "
+    "are taken: SELECT ... FOR UPDATE (with any WHERE clause, across joins) and FOR KEY "
+    "SHARE are supported, their rows are checked at COMMIT, and a conflict fails the "
+    "transaction with SQLSTATE 40001, which the application retries as a whole; only the "
+    "rows a query returned are checked, so a row another transaction inserts that would "
+    "match does not conflict (a check-then-insert needs a unique key or a row both "
+    "transactions select FOR UPDATE); PostgreSQL's limits on row locks apply (none with an "
+    "aggregate, GROUP BY, DISTINCT, a window function or UNION, nor on the nullable side of "
+    "an outer join); FOR SHARE and FOR NO KEY UPDATE are not supported, and SKIP LOCKED is "
+    "accepted but has no locked row to skip (workers select the same rows), and NOWAIT is "
+    "accepted but never fails, since nothing waits; SAVEPOINT, RELEASE SAVEPOINT and "
+    "ROLLBACK TO SAVEPOINT are supported, but ROLLBACK TO SAVEPOINT does not clear a 40001 "
+    "(the whole transaction is retried); there are transaction limits (a single DDL "
+    "statement per transaction, at most 3000 rows per transaction)."
 )
 
 

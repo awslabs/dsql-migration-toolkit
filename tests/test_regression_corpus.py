@@ -16,8 +16,8 @@ Inputs (the corpus) live under ``tests/fixtures/corpus/``:
   bytea, ``JSON``, foreign-key removal, ``CREATE INDEX ASYNC``, a table with no
   primary key, and ``AUTO_INCREMENT`` hot-partition handling).
 - ``queries.json`` -- a representative set of MySQL DML/SELECT statements
-  (``ON DUPLICATE KEY UPDATE`` -> ``ON CONFLICT``, ``FOR UPDATE`` anti-patterns,
-  MySQL function/``LIMIT`` rewrites).
+  (``ON DUPLICATE KEY UPDATE`` -> ``ON CONFLICT``, row-lock notes and ``LOCK IN SHARE
+  MODE`` -> ``FOR UPDATE``, MySQL function/``LIMIT`` rewrites, ``SAVEPOINT``).
 
 Expected outputs (snapshots) live under ``tests/fixtures/snapshots/``. Each test
 renders the current output and compares it byte-for-byte to the committed

@@ -8,19 +8,19 @@ warning:   [ON_DUPLICATE_KEY_UPDATE] INSERT ... ON DUPLICATE KEY UPDATE was conv
 original:  SELECT `id`, `email` FROM `users` WHERE `id` = 42 FOR UPDATE
 converted: SELECT "id", "email" FROM "users" WHERE "id" = 42 FOR UPDATE
 class:     MANUAL
-warning:   [FOR_UPDATE_VERIFY_PK] Aurora DSQL allows SELECT ... FOR UPDATE only on a single table with a full primary-key equality predicate; this FOR UPDATE targets a single table with an equality predicate. Verify the predicate covers the full primary key, as primary-key metadata is not available to confirm it here.
+warning:   [ROW_LOCK_OCC] Aurora DSQL runs SELECT ... FOR UPDATE with any WHERE clause and across joins, but it takes no locks, so nothing waits: at COMMIT it checks the selected rows as if this transaction had written them, and the transaction fails with SQLSTATE 40001 (OC000) if another transaction changed one of those rows, or selected it FOR UPDATE or FOR KEY SHARE, and committed first. Keep the clause where the transaction relies on those rows staying as it read them, and have the application retry the whole transaction on 40001. It checks only the rows the query returned: a row that another transaction inserts, or changes so that it would match, does not conflict (MySQL's gap locks block such a write), so a check-then-insert needs a unique key or a row that both transactions select FOR UPDATE (such as a parent or counter row). Aurora DSQL's transaction limits still apply.
 
 # query 2
 original:  SELECT u.`id` FROM `users` AS u JOIN `orders` AS o ON o.`user_id` = u.`id` WHERE u.`id` = 7 FOR UPDATE
 converted: SELECT u."id" FROM "users" AS u JOIN "orders" AS o ON o."user_id" = u."id" WHERE u."id" = 7 FOR UPDATE
 class:     MANUAL
-warning:   [FOR_UPDATE_MULTI_TABLE] Aurora DSQL allows SELECT ... FOR UPDATE only on a single table with a full primary-key equality predicate; this FOR UPDATE locks 2 tables (join), which violates the constraint. Lock a single table by primary key instead.
+warning:   [ROW_LOCK_OCC] Aurora DSQL runs SELECT ... FOR UPDATE with any WHERE clause and across joins, but it takes no locks, so nothing waits: at COMMIT it checks the selected rows as if this transaction had written them, and the transaction fails with SQLSTATE 40001 (OC000) if another transaction changed one of those rows, or selected it FOR UPDATE or FOR KEY SHARE, and committed first. Keep the clause where the transaction relies on those rows staying as it read them, and have the application retry the whole transaction on 40001. It checks only the rows the query returned: a row that another transaction inserts, or changes so that it would match, does not conflict (MySQL's gap locks block such a write), so a check-then-insert needs a unique key or a row that both transactions select FOR UPDATE (such as a parent or counter row). Aurora DSQL's transaction limits still apply.
 
 # query 3
 original:  SELECT `id` FROM `orders` WHERE `total` > 100 FOR UPDATE
 converted: SELECT "id" FROM "orders" WHERE "total" > 100 FOR UPDATE
 class:     MANUAL
-warning:   [FOR_UPDATE_NO_EQUALITY_PREDICATE] Aurora DSQL allows SELECT ... FOR UPDATE only on a single table with a full primary-key equality predicate; this FOR UPDATE has no primary-key equality predicate (a range or multi-row lock), which violates the constraint.
+warning:   [ROW_LOCK_OCC] Aurora DSQL runs SELECT ... FOR UPDATE with any WHERE clause and across joins, but it takes no locks, so nothing waits: at COMMIT it checks the selected rows as if this transaction had written them, and the transaction fails with SQLSTATE 40001 (OC000) if another transaction changed one of those rows, or selected it FOR UPDATE or FOR KEY SHARE, and committed first. Keep the clause where the transaction relies on those rows staying as it read them, and have the application retry the whole transaction on 40001. It checks only the rows the query returned: a row that another transaction inserts, or changes so that it would match, does not conflict (MySQL's gap locks block such a write), so a check-then-insert needs a unique key or a row that both transactions select FOR UPDATE (such as a parent or counter row). Aurora DSQL's transaction limits still apply.
 
 # query 4
 original:  SELECT IFNULL(`email`, 'n/a') AS email, CONCAT(`status`, '!') AS tag FROM `users` LIMIT 10, 5
@@ -36,3 +36,9 @@ class:     AUTO
 original:  SAVEPOINT `sp1`
 converted: SAVEPOINT "sp1"
 class:     AUTO
+
+# query 7
+original:  SELECT `id` FROM `users` WHERE `id` = 42 LOCK IN SHARE MODE
+converted: SELECT "id" FROM "users" WHERE "id" = 42 FOR UPDATE
+class:     MANUAL
+warning:   [ROW_LOCK_REWRITTEN] Aurora DSQL does not support FOR SHARE (MySQL's LOCK IN SHARE MODE is the same lock), so the conversion writes FOR UPDATE: the transaction still commits only if none of the selected rows changed before its COMMIT. Unlike FOR SHARE, two transactions that select the same row this way now conflict, and so does a concurrent insert or update of a row whose foreign key references it, because Aurora DSQL checks a referenced row as FOR KEY SHARE at COMMIT. If the transaction relies only on the row existing with the same key (such as a parent row it references), write FOR KEY SHARE instead: it conflicts only with a delete, a change to the key columns (those of the primary key, or of another unique index that has no WHERE clause or expression) or a FOR UPDATE. Aurora DSQL takes no locks: it checks the selected rows at COMMIT and fails the transaction with SQLSTATE 40001 (OC000) if another transaction changed one of them and committed first, so have the application retry the whole transaction on 40001. It checks only the rows the query returned: a row that another transaction inserts, or changes so that it would match, does not conflict (MySQL's gap locks block such a write), so a check-then-insert needs a unique key or a row that both transactions select FOR UPDATE (such as a parent or counter row). Aurora DSQL's transaction limits still apply.

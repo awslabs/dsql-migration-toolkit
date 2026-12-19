@@ -14,6 +14,7 @@ The Query Converter reads and rewrites a MySQL statement with it
 - the call rewrites (:func:`_rewrite_mysql_calls`), the HAVING alias inlining
   (:func:`inline_having_aliases`) and the JSON extract unquoting
   (:func:`unquote_json_extracts`);
+- the row-lock rewrite both converters share (:func:`rewrite_unsupported_lock_strength`);
 - the view conversion itself (:func:`_converted_mysql_view`, cached).
 
 It was split out of ``core/converter.py``, which re-exports every name defined here
@@ -5115,6 +5116,22 @@ def _mysql_select_options(select: exp.Expression) -> "list[str]":
     return notes
 
 
+def rewrite_unsupported_lock_strength(lock: exp.Lock) -> Optional[str]:
+    """A row lock Aurora DSQL does not support written ``FOR UPDATE``, in place: ``FOR
+    SHARE`` (MySQL's ``LOCK IN SHARE MODE``) and ``FOR NO KEY UPDATE``, which it refuses
+    (0A000), where ``FOR UPDATE`` checks the same rows and more. The clause it was --
+    ``"FOR SHARE"`` / ``"FOR NO KEY UPDATE"`` -- or ``None`` for ``FOR UPDATE`` and ``FOR
+    KEY SHARE``, which Aurora DSQL runs and which are kept. Its ``OF`` list, ``NOWAIT`` and
+    ``SKIP LOCKED`` are kept. The Query Converter and a MySQL view's conversion share it."""
+    update, key = bool(lock.args.get("update")), bool(lock.args.get("key"))
+    if update != key:  # FOR UPDATE (update, no key) and FOR KEY SHARE (key, no update)
+        return None
+    was = "FOR NO KEY UPDATE" if update else "FOR SHARE"
+    lock.set("update", True)
+    lock.set("key", None)
+    return was
+
+
 def view_column_types(
     definition: str, type_index: "Mapping[str, tuple]", *, schema: Optional[str] = None
 ) -> "tuple":
@@ -5211,6 +5228,17 @@ def _mysql_view_conversion(
             on_typed=read_outputs,
         )
         issues = [*issues, *_mysql_select_options(select)]
+        # MySQL's LOCK IN SHARE MODE (FOR SHARE): Aurora DSQL creates such a view, but every
+        # SELECT from it fails (0A000), so the view's lock is written FOR UPDATE.
+        locks = list(select.find_all(exp.Lock))
+        if [lock for lock in locks if rewrite_unsupported_lock_strength(lock)]:
+            issues.append(
+                "MySQL's LOCK IN SHARE MODE (FOR SHARE) in this view is written FOR UPDATE, "
+                "because Aurora DSQL does not support FOR SHARE: a transaction that reads the "
+                "view commits only if none of the rows it read changed before its COMMIT, and "
+                "two transactions that read the same row through it now conflict (SQLSTATE "
+                "40001; retry the whole transaction)."
+            )
         # MySQL stores a HAVING name by its alias (having (`total` > 1000)), which Aurora
         # DSQL never resolves there.
         issues.extend(inline_having_aliases(select))

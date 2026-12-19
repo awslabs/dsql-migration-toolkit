@@ -1,12 +1,12 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Query (DML) converter: MySQL -> Aurora DSQL (PostgreSQL 16) + lock checks.
+"""Query (DML) converter: MySQL -> Aurora DSQL (PostgreSQL 16) + row-lock notes.
 
 This module implements the :class:`QueryConverter` component (design.md section
 "4. Query Converter"). It transpiles MySQL DML/SELECT statements to the
-PostgreSQL dialect with ``sqlglot`` and inspects the parsed AST for the DSQL
-``FOR UPDATE`` lock anti-pattern (Requirements 4.1, 4.2, 4.3, 4.4).
+PostgreSQL dialect with ``sqlglot`` and notes each row-locking clause in the parsed
+AST under Aurora DSQL's optimistic concurrency (Requirements 4.1, 4.2, 4.3, 4.4).
 
 What it does:
 
@@ -17,12 +17,16 @@ What it does:
   ``INSERT ... ON DUPLICATE KEY UPDATE`` idiom is rewritten to
   ``INSERT ... ON CONFLICT DO UPDATE SET`` with ``VALUES(col)`` references
   rewritten to ``EXCLUDED.col``.
-- **Lock anti-pattern detection** (Requirement 4.2): DSQL only allows
-  ``SELECT ... FOR UPDATE`` when the locked query targets a *single table* and
-  carries a *full primary-key equality predicate*. This converter has no schema
-  or primary-key metadata, so it detects the structural anti-pattern
-  conservatively and never asserts a definite primary-key violation it cannot
-  prove (see :func:`_for_update_warnings`).
+- **Row locks** (Requirement 4.2): Aurora DSQL runs ``SELECT ... FOR UPDATE`` (with
+  any WHERE clause, across joins) and ``FOR KEY SHARE`` but takes no locks: it checks
+  the selected rows at COMMIT and fails the transaction with SQLSTATE 40001 on a
+  conflict. Each locking clause gets one MANUAL note that says so. ``FOR SHARE``
+  (MySQL's ``LOCK IN SHARE MODE``) and ``FOR NO KEY UPDATE``, which Aurora DSQL
+  refuses, are written ``FOR UPDATE``; ``SKIP LOCKED`` and ``NOWAIT``, which it accepts
+  with no effect, are kept and noted; and a MySQL lock that PostgreSQL's own rules
+  refuse as written (in a set operation, with an aggregate, over a derived table it
+  would lock, on the nullable side of an outer join) is flagged with the rewrite to
+  use (see :func:`_row_lock_warnings`).
 - **No silent data loss** (Requirement 4.3 / Property 6): unparseable SQL, or an
   idiom that cannot be converted losslessly (such as ``ON DUPLICATE KEY UPDATE``
   whose conflict target columns are unknown), is never silently dropped. It is
@@ -41,10 +45,9 @@ review/complete the conversion); statements with no findings are
 Security: input SQL is treated as untrusted (Requirement 9.4). It is only parsed
 and transpiled with ``sqlglot``; it is never executed or evaluated.
 
-This converter intentionally has no primary-key/schema knowledge: that metadata
-lives in the source inventory and is not threaded in here. Where a definite
-``FOR UPDATE`` primary-key violation cannot be proven without it, the converter
-emits a *verify* warning rather than asserting a violation.
+This converter has no primary-key knowledge, and its row-lock notes need none: what
+Aurora DSQL does with a locking clause -- check the selected rows at COMMIT -- does not
+depend on the key the query filters by.
 """
 
 from __future__ import annotations
@@ -61,10 +64,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from dsql_migrator.core.models import Classification, SourceType
 from dsql_migrator.core.mysql_view_sql import (
+    _ANONYMOUS_AGGREGATES,
     _COMMA_JOIN,
     MYSQL_EXPRESSION_DIALECT,
     inline_having_aliases,
     rewrite_mysql_expressions,
+    rewrite_unsupported_lock_strength,
     unquote_json_extracts,
 )
 from dsql_migrator.core.pg_names import pg_fold_unquoted
@@ -86,8 +91,8 @@ class StatementKind(str, Enum):
     - ``DDL`` -- ``CREATE`` / ``ALTER`` / ``DROP`` / ``TRUNCATE``; executable as a
       dry run inside a transaction that is always rolled back, so it proves the
       statement is accepted by DSQL without persisting anything.
-    - ``OTHER`` -- anything else (e.g. ``SET``, ``SHOW``, transaction control, or a
-      statement that could not be parsed); not test-run.
+    - ``OTHER`` -- anything else (e.g. ``SET``, ``SHOW``, transaction control such as
+      ``BEGIN`` or ``SAVEPOINT``, or a statement that could not be parsed); not test-run.
     """
 
     SELECT = "SELECT"
@@ -158,21 +163,21 @@ def classify_statement(tree: exp.Expression) -> StatementKind:
     return StatementKind.OTHER
 
 
-# A single, reused description of the DSQL FOR UPDATE constraint so every lock
-# warning explains the same rule (Requirement 4.2).
-_FOR_UPDATE_CONSTRAINT = (
-    "Aurora DSQL allows SELECT ... FOR UPDATE only on a single table with a "
-    "full primary-key equality predicate"
-)
-
 # Warning codes. Plain string constants (not an enum) keep the result model
 # minimal while still letting callers/tests branch on the kind of finding.
 CODE_PARSE_ERROR = "PARSE_ERROR"
 CODE_RENDER_ERROR = "RENDER_ERROR"
 CODE_ON_DUPLICATE_KEY_UPDATE = "ON_DUPLICATE_KEY_UPDATE"
-CODE_FOR_UPDATE_MULTI_TABLE = "FOR_UPDATE_MULTI_TABLE"
-CODE_FOR_UPDATE_NO_EQUALITY = "FOR_UPDATE_NO_EQUALITY_PREDICATE"
-CODE_FOR_UPDATE_VERIFY_PK = "FOR_UPDATE_VERIFY_PK"
+# A row-locking clause Aurora DSQL runs under optimistic concurrency (FOR UPDATE, FOR KEY
+# SHARE): checked at COMMIT, retried on 40001.
+CODE_ROW_LOCK_OCC = "ROW_LOCK_OCC"
+# FOR SHARE / LOCK IN SHARE MODE / FOR NO KEY UPDATE, which Aurora DSQL refuses, written
+# FOR UPDATE.
+CODE_ROW_LOCK_REWRITTEN = "ROW_LOCK_REWRITTEN"
+# SKIP LOCKED, which Aurora DSQL accepts with nothing locked to skip.
+CODE_SKIP_LOCKED = "SKIP_LOCKED"
+# A MySQL row lock PostgreSQL's locking rules, and so Aurora DSQL, refuse as written.
+CODE_ROW_LOCK_REFUSED = "ROW_LOCK_REFUSED"
 # JSON_UNQUOTE that wraps something other than JSON_EXTRACT (no direct PG
 # equivalent), left as-is and flagged for manual review.
 CODE_JSON_UNQUOTE_UNSUPPORTED = "JSON_UNQUOTE_UNSUPPORTED"
@@ -229,7 +234,7 @@ class QueryWarning(BaseModel):
 
     Mirrors the schema converter's ``ConversionWarning`` shape but is
     query-specific. ``code`` is one of the module ``CODE_*`` constants and lets
-    callers branch on the kind of finding (lock anti-pattern, unconvertible
+    callers branch on the kind of finding (row lock, unconvertible
     idiom, parse failure). ``classification`` reuses the shared
     :class:`Classification` enum (``MANUAL`` for the design's ``MANUAL_REVIEW``).
     """
@@ -428,98 +433,289 @@ def _mysql_expression_warnings(
     return warnings
 
 
-def _has_equality_predicate(where: exp.Where) -> bool:
-    """Return ``True`` if ``where`` contains a top-level ``column = value``.
+# Row locks (Requirement 4.2). Aurora DSQL takes no row locks: it checks a locking clause's
+# rows at COMMIT (optimistic concurrency), so each clause gets one MANUAL note, its parts
+# joined in this order: why it is refused as written (a MySQL source), what the clause does
+# there, the phantom caveat (a MySQL source's FOR UPDATE / FOR SHARE), the transaction
+# limits, then SKIP LOCKED or NOWAIT.
+_ROW_LOCK_FOR_UPDATE = (
+    "Aurora DSQL runs SELECT ... FOR UPDATE with any WHERE clause and across joins, but it "
+    "takes no locks, so nothing waits: at COMMIT it checks the selected rows as if this "
+    "transaction had written them, and the transaction fails with SQLSTATE 40001 (OC000) if "
+    "another transaction changed one of those rows, or selected it FOR UPDATE or FOR KEY "
+    "SHARE, and committed first. Keep the clause where the transaction relies on those rows "
+    "staying as it read them, and have the application retry the whole transaction on 40001."
+)
+_ROW_LOCK_PHANTOM = (
+    "It checks only the rows the query returned: a row that another transaction inserts, or "
+    "changes so that it would match, does not conflict (MySQL's gap locks block such a "
+    "write), so a check-then-insert needs a unique key or a row that both transactions select "
+    "FOR UPDATE (such as a parent or counter row)."
+)
+_ROW_LOCK_KEY_SHARE = (
+    "Aurora DSQL runs SELECT ... FOR KEY SHARE but takes no locks, so nothing waits: at "
+    "COMMIT the transaction fails with SQLSTATE 40001 (OC000) if another transaction deleted "
+    "one of the selected rows, changed one of its key columns (those of its primary key, or "
+    "of another unique index that has no WHERE clause or expression), or selected it FOR "
+    "UPDATE, and committed first; a change to its other columns does not conflict. Keep the "
+    "clause where the transaction relies on those rows existing with the same key (for "
+    "example a parent row it references), and have the application retry the whole "
+    "transaction on 40001."
+)
+_ROW_LOCK_OCC_TAIL = (
+    "Aurora DSQL takes no locks: it checks the selected rows at COMMIT and fails the "
+    "transaction with SQLSTATE 40001 (OC000) if another transaction changed one of them and "
+    "committed first, so have the application retry the whole transaction on 40001."
+)
+_ROW_LOCK_FOR_SHARE = (
+    "Aurora DSQL does not support FOR SHARE (MySQL's LOCK IN SHARE MODE is the same lock), "
+    "so the conversion writes FOR UPDATE: the transaction still commits only if none of the "
+    "selected rows changed before its COMMIT. Unlike FOR SHARE, two transactions that select "
+    "the same row this way now conflict, and so does a concurrent insert or update of a row "
+    "whose foreign key references it, because Aurora DSQL checks a referenced row as FOR KEY "
+    "SHARE at COMMIT. If the transaction relies only on the row existing with the same key "
+    "(such as a parent row it references), write FOR KEY SHARE instead: it conflicts only "
+    "with a delete, a change to the key columns (those of the primary key, or of another "
+    "unique index that has no WHERE clause or expression) or a FOR UPDATE. "
+    + _ROW_LOCK_OCC_TAIL
+)
+_ROW_LOCK_NO_KEY_UPDATE = (
+    "Aurora DSQL does not support FOR NO KEY UPDATE, so the conversion writes FOR UPDATE, "
+    "which checks the same rows and also conflicts with another transaction's FOR KEY SHARE "
+    "of them, including the check Aurora DSQL makes at COMMIT for a foreign key that "
+    "references the row: a concurrent insert or update of a referencing row now conflicts "
+    "with this transaction. " + _ROW_LOCK_OCC_TAIL
+)
+# Live-probed: locking 3,001 rows FOR UPDATE / FOR KEY SHARE in a read-only transaction is
+# accepted, so the locked rows are not said to count toward the 3,000-row limit.
+_ROW_LOCK_LIMITS = "Aurora DSQL's transaction limits still apply."
+# Live-probed: SKIP LOCKED and NOWAIT are accepted and change nothing -- a second session's
+# SKIP LOCKED returned the row the first had selected FOR UPDATE, its NOWAIT returned it with
+# no error, and the first transaction's COMMIT failed with 40001.
+_ROW_LOCK_SKIP_LOCKED = (
+    "Aurora DSQL accepts SKIP LOCKED but takes no row locks, so there is no locked row for it "
+    "to skip: workers that claim rows from a queue this way select the same rows instead of "
+    "different ones, and with FOR UPDATE all but the first of them to commit fail with "
+    "SQLSTATE 40001. Redesign the queue so that workers do not claim the same rows (for "
+    "example, give each worker its own range or hash bucket of keys), and retry on 40001."
+)
+_ROW_LOCK_NOWAIT = (
+    "Aurora DSQL accepts NOWAIT, but it changes nothing, since nothing waits: the query does "
+    "not fail when another transaction has selected the same row FOR UPDATE, and if the two "
+    "conflict, the one that commits second fails with 40001 instead."
+)
 
-    Only top-level AND-connected conjuncts are considered an equality predicate;
-    a top-level ``OR`` matches multiple rows and is treated as not a simple
-    equality. An equality is an ``=`` comparison with a column on one side and a
-    non-column (literal or bound parameter) on the other.
-    """
-    predicate = where.this
-    if predicate is None:
-        return False
-    # A top-level OR can match multiple rows: not a simple equality lock.
-    if isinstance(predicate, exp.Or):
-        return False
-    conjuncts = predicate.flatten() if isinstance(predicate, exp.And) else [predicate]
-    for conjunct in conjuncts:
-        if not isinstance(conjunct, exp.EQ):
-            continue
-        left, right = conjunct.this, conjunct.expression
-        left_is_column = isinstance(left, exp.Column)
-        right_is_column = isinstance(right, exp.Column)
-        if left_is_column != right_is_column:
+
+def _locked_query(lock: exp.Lock) -> exp.Expression:
+    """The query a lock clause is on: its parent, a parenthesized query's inner one."""
+    query = lock.parent
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    return query
+
+
+def _in_set_operation(lock: exp.Lock) -> bool:
+    """Whether ``lock`` is on a set operation, or on an arm of one -- sqlglot hangs the
+    FOR UPDATE that ends ``... UNION SELECT ... FOR UPDATE`` on the last arm, and an arm may
+    be parenthesized (``(SELECT ... FOR UPDATE) UNION ...``)."""
+    if isinstance(_locked_query(lock), exp.SetOperation):
+        return True
+    node = lock.parent
+    while isinstance(node.parent, exp.Subquery) and not node.parent.alias:
+        node = node.parent
+    return isinstance(node.parent, exp.SetOperation)
+
+
+def _aggregates_rows(select: exp.Select) -> bool:
+    """Whether PostgreSQL refuses a row lock on ``select`` for what its own level computes:
+    GROUP BY, HAVING, DISTINCT, an aggregate (in its output, HAVING or ORDER BY) or a window
+    function -- not one in a nested query, which PostgreSQL allows."""
+    if any(select.args.get(key) for key in ("group", "having", "distinct")):
+        return True
+    for node in select.walk(prune=lambda n: n is not select and isinstance(n, exp.Query)):
+        if isinstance(node, (exp.AggFunc, exp.Window)) or (
+            isinstance(node, exp.Anonymous) and (node.name or "").upper() in _ANONYMOUS_AGGREGATES
+        ):
             return True
     return False
 
 
-def _for_update_warnings(tree: exp.Expression) -> list[QueryWarning]:
-    """Return warnings for every ``SELECT ... FOR UPDATE`` in ``tree``.
+def _lock_sources(select: exp.Select) -> "list[exp.Expression]":
+    """``select``'s FROM entries in order: the FROM's, then each JOIN's."""
+    source = select.args.get("from_") or select.args.get("from")
+    head = [source.this] if source is not None else []
+    return head + [join.this for join in select.args.get("joins") or []]
 
-    DSQL only permits ``FOR UPDATE`` on a single table with a full primary-key
-    equality predicate (Requirement 4.2). Detection is conservative because no
-    primary-key metadata is available here:
 
-    - More than one table (a join or comma-join) is a definite violation.
-    - A single table with no ``WHERE`` or no equality predicate (a range or
-      multi-row lock) is a definite violation.
-    - A single table with an equality predicate cannot be proven to satisfy the
-      *full primary-key* requirement without schema metadata, so it yields a
-      *verify* warning instead of a false assertion.
-    """
-    warnings: list[QueryWarning] = []
-    for lock in tree.find_all(exp.Lock):
-        if not lock.args.get("update"):
+def _source_names(source: exp.Expression) -> "list[str]":
+    """The names a FROM entry is referred to by: a table's or a derived table's alias (else
+    the table's name), every table of a parenthesized join (``(b JOIN c ON ...)``)."""
+    if isinstance(source, exp.Subquery) and not source.alias and isinstance(source.this, exp.Table):
+        source = source.this
+    names = [source.alias_or_name] if source.alias_or_name else []
+    if isinstance(source, exp.Table):
+        for join in source.args.get("joins") or []:
+            names.extend(_source_names(join.this))
+    return names
+
+
+def _refused_derived(select: exp.Select, locked: "frozenset[str]") -> "list[str]":
+    """The aliases of the derived tables in ``select``'s FROM that PostgreSQL would lock --
+    every one without an OF list, else those the OF list names (``locked``) -- and refuses
+    to: a set operation, one that aggregates its rows, or one over such a derived table
+    itself (a lock pushed down into a derived table locks all its FROM)."""
+    refused: list[str] = []
+    for source in _lock_sources(select):
+        if not isinstance(source, exp.Subquery) or not source.alias:
             continue
-        select = lock.find_ancestor(exp.Select)
-        if select is None:
+        if locked and source.alias.lower() not in locked:
             continue
+        inner = source.this
+        while isinstance(inner, exp.Subquery):
+            inner = inner.this
+        if isinstance(inner, exp.SetOperation) or (
+            isinstance(inner, exp.Select)
+            and (_aggregates_rows(inner) or _refused_derived(inner, frozenset()))
+        ):
+            refused.append(source.alias)
+    return refused
 
-        joins = select.args.get("joins") or []
-        from_clause = next(
-            (arg for arg in select.args.values() if isinstance(arg, exp.From)), None
+
+def _nullable_sources(select: exp.Select) -> "tuple[list[str], list[str]]":
+    """``(nullable, preserved)``: the names of ``select``'s FROM entries on the nullable side
+    of an outer join -- ``LEFT JOIN x``'s x, everything before a ``RIGHT JOIN``, both sides
+    of a ``FULL JOIN`` -- and of the others, each in FROM order."""
+    names: list[str] = []
+    nullable: set[str] = set()
+    sources = _lock_sources(select)
+    joins = select.args.get("joins") or []
+    for index, source in enumerate(sources):
+        side = joins[index - 1].side if index else ""
+        own = _source_names(source)
+        if side in ("RIGHT", "FULL"):
+            nullable.update(names)
+        if side in ("LEFT", "FULL"):
+            nullable.update(own)
+        names.extend(own)
+    return (
+        [name for name in names if name in nullable],
+        [name for name in names if name not in nullable],
+    )
+
+
+def _lock_refusal(lock: exp.Lock) -> "Optional[str]":
+    """Why PostgreSQL, and so Aurora DSQL, refuses ``lock`` as written -- the text that says
+    so and the rewrite to use -- or ``None``. Live-probed: each case below is refused with
+    0A000, while a lock inside a subquery (an aggregate over it included) and an OF list that
+    leaves out a derived table or the nullable side are accepted. MySQL takes every one of
+    these; a PostgreSQL source's query already obeys them. Not checked: a CTE the query
+    reads, which PostgreSQL does not lock without an OF list."""
+    if _in_set_operation(lock):
+        return (
+            "PostgreSQL, and so Aurora DSQL, does not allow FOR UPDATE in a UNION, INTERSECT "
+            "or EXCEPT, so this query is refused as written: lock each part's rows in a "
+            "subquery in its FROM (SELECT ... FROM (SELECT ... FOR UPDATE) AS s) or in a "
+            "separate SELECT ... FOR UPDATE, and combine the results outside it."
         )
-        table_count = (1 if from_clause is not None else 0) + len(joins)
-        where = select.args.get("where")
+    select = _locked_query(lock)
+    if not isinstance(select, exp.Select):
+        return None
+    if _aggregates_rows(select):
+        return (
+            "PostgreSQL, and so Aurora DSQL, does not allow FOR UPDATE in a query with an "
+            "aggregate, GROUP BY, HAVING, DISTINCT or a window function, so this query is "
+            "refused as written: select and lock the rows in a subquery (SELECT ... FROM "
+            "(SELECT ... FOR UPDATE) AS s) or in a separate SELECT ... FOR UPDATE, and "
+            "aggregate outside it."
+        )
+    locked = frozenset(table.name.lower() for table in lock.expressions if table.name)
+    derived = _refused_derived(select, locked)
+    if derived:
+        tables = [
+            name
+            for source in _lock_sources(select)
+            if not (isinstance(source, exp.Subquery) and source.alias)
+            for name in _source_names(source)
+        ]
+        lead = (
+            "An OF list that names a subquery in FROM makes PostgreSQL, and so Aurora DSQL, "
+            "lock the rows it reads"
+            if locked
+            else "Without an OF list, PostgreSQL, and so Aurora DSQL, also locks the rows that "
+            "each subquery in FROM reads"
+        )
+        remedy = (
+            "write FOR UPDATE OF and name the tables whose rows the transaction relies on "
+            f"({', '.join(tables)})"
+            if tables
+            else "select the rows the transaction relies on FOR UPDATE in a separate query"
+        )
+        return (
+            f"{lead}, and it refuses that for a subquery with an aggregate, GROUP BY, HAVING, "
+            f"DISTINCT, a window function or a UNION ({', '.join(derived)}), so this query is "
+            f"refused as written: {remedy}."
+        )
+    nullable, preserved = _nullable_sources(select)
+    if nullable and (not locked or any(name.lower() in locked for name in nullable)):
+        shown = ", ".join(nullable)
+        remedy = (
+            f"write FOR UPDATE OF {', '.join(preserved)}, and if the transaction relies on the "
+            f"joined rows of {shown}, select them FOR UPDATE in a separate query"
+            if preserved
+            else "select the rows the transaction relies on FOR UPDATE in a separate query"
+        )
+        return (
+            "PostgreSQL, and so Aurora DSQL, cannot lock the rows on the nullable side of an "
+            f"outer join ({shown}), so FOR UPDATE without an OF list, or with one that names "
+            f"that side, is refused as written: {remedy}."
+        )
+    return None
 
-        if table_count > 1:
-            warnings.append(
-                QueryWarning(
-                    code=CODE_FOR_UPDATE_MULTI_TABLE,
-                    classification=Classification.MANUAL,
-                    message=(
-                        f"{_FOR_UPDATE_CONSTRAINT}; this FOR UPDATE locks "
-                        f"{table_count} tables (join), which violates the "
-                        "constraint. Lock a single table by primary key instead."
-                    ),
-                )
-            )
-        elif where is None or not _has_equality_predicate(where):
-            warnings.append(
-                QueryWarning(
-                    code=CODE_FOR_UPDATE_NO_EQUALITY,
-                    classification=Classification.MANUAL,
-                    message=(
-                        f"{_FOR_UPDATE_CONSTRAINT}; this FOR UPDATE has no "
-                        "primary-key equality predicate (a range or multi-row "
-                        "lock), which violates the constraint."
-                    ),
-                )
-            )
+
+def _row_lock_warnings(tree: exp.Expression, *, is_postgres: bool) -> "list[QueryWarning]":
+    """One MANUAL note per row-locking clause in ``tree`` (Requirement 4.2), on the tree
+    about to be rendered -- every :class:`~sqlglot.exp.Lock`, a parenthesized query's and a
+    set operation's too. ``FOR SHARE`` / ``LOCK IN SHARE MODE`` and ``FOR NO KEY UPDATE`` are
+    written ``FOR UPDATE`` in place (:func:`rewrite_unsupported_lock_strength`); ``OF``,
+    ``NOWAIT`` and ``SKIP LOCKED`` are kept (Aurora DSQL accepts them). A MySQL source's
+    lock is also checked against PostgreSQL's locking rules (:func:`_lock_refusal`).
+
+    The code: ``ROW_LOCK_REFUSED`` for a refused lock, else ``SKIP_LOCKED``, else
+    ``ROW_LOCK_REWRITTEN`` for a rewritten strength, else ``ROW_LOCK_OCC``."""
+    warnings: list[QueryWarning] = []
+    for lock in list(tree.find_all(exp.Lock)):
+        refusal = None if is_postgres else _lock_refusal(lock)
+        key_share = not lock.args.get("update") and bool(lock.args.get("key"))
+        was = rewrite_unsupported_lock_strength(lock)
+        wait = lock.args.get("wait")
+        parts = [refusal] if refusal else []
+        if was == "FOR SHARE":
+            parts.append(_ROW_LOCK_FOR_SHARE)
+        elif was == "FOR NO KEY UPDATE":
+            parts.append(_ROW_LOCK_NO_KEY_UPDATE)
+        elif key_share:
+            parts.append(_ROW_LOCK_KEY_SHARE)
         else:
-            warnings.append(
-                QueryWarning(
-                    code=CODE_FOR_UPDATE_VERIFY_PK,
-                    classification=Classification.MANUAL,
-                    message=(
-                        f"{_FOR_UPDATE_CONSTRAINT}; this FOR UPDATE targets a "
-                        "single table with an equality predicate. Verify the "
-                        "predicate covers the full primary key, as primary-key "
-                        "metadata is not available to confirm it here."
-                    ),
-                )
-            )
+            # A refused FOR UPDATE does not "run with any WHERE clause and across joins".
+            parts.append(_ROW_LOCK_OCC_TAIL if refusal else _ROW_LOCK_FOR_UPDATE)
+        if not is_postgres and not key_share and was != "FOR NO KEY UPDATE":
+            parts.append(_ROW_LOCK_PHANTOM)  # MySQL's gap locks are what changes
+        parts.append(_ROW_LOCK_LIMITS)
+        if wait is False:
+            parts.append(_ROW_LOCK_SKIP_LOCKED)
+        elif wait is True:
+            parts.append(_ROW_LOCK_NOWAIT)
+        if refusal:
+            code = CODE_ROW_LOCK_REFUSED
+        elif wait is False:
+            code = CODE_SKIP_LOCKED
+        elif was:
+            code = CODE_ROW_LOCK_REWRITTEN
+        else:
+            code = CODE_ROW_LOCK_OCC
+        warnings.append(
+            QueryWarning(code=code, classification=Classification.MANUAL, message=" ".join(parts))
+        )
     return warnings
 
 
@@ -2335,12 +2531,11 @@ class _PostgresQueryDialect(Postgres):
 
 
 class QueryConverter:
-    """Converts source DML/SELECT to DSQL PostgreSQL and flags lock anti-patterns.
+    """Converts source DML/SELECT to DSQL PostgreSQL and notes its row locks.
 
     See the module docstring for the full contract (Requirements 4.1-4.4,
-    Property 6). The converter is stateless and has no schema/primary-key
-    knowledge; lock detection is therefore conservative and never asserts a
-    primary-key violation it cannot prove.
+    Property 6). The converter is stateless and has no primary-key knowledge, which
+    none of its row-lock notes needs.
 
     ``source_type`` selects the READ dialect, defaulting to MySQL (the original engine) --
     the same constructor shape as ``converter.SchemaConverter``. It is not cosmetic: read
@@ -2399,9 +2594,10 @@ class QueryConverter:
         """Convert one source statement and return the original/converted pair.
 
         Parses ``sql`` in the source dialect, rewrites ``ON DUPLICATE KEY UPDATE``,
-        inspects the AST for ``FOR UPDATE`` anti-patterns, and renders the result in the
-        ``postgres`` dialect. ``pretty`` renders the converted SQL multi-line and
-        indented (sqlglot pretty-print) so a long statement is readable in the UI;
+        notes each row-locking clause (``FOR SHARE`` / ``FOR NO KEY UPDATE`` written ``FOR
+        UPDATE``), and renders the result in the ``postgres`` dialect. ``pretty`` renders
+        the converted SQL multi-line and indented (sqlglot pretty-print) so a long
+        statement is readable in the UI;
         it changes only the formatting, never the semantics. Unparseable or
         unrenderable input is flagged for manual review with ``converted_sql=None``
         rather than being dropped silently (Property 6). The input is only
@@ -2510,7 +2706,9 @@ class QueryConverter:
             for found in (_rewrite_with_rollup(tree), _user_variable_warning(tree)):
                 if found is not None:
                     warnings.append(found)
-        warnings.extend(_for_update_warnings(tree))
+        # Last, on the converted tree PostgreSQL will read, and before the render, so a
+        # rewritten lock strength reaches the converted SQL.
+        warnings.extend(_row_lock_warnings(tree, is_postgres=self._is_postgres))
 
         try:
             converted_sql = tree.sql(dialect=_POSTGRES, pretty=pretty)
@@ -2566,9 +2764,10 @@ __all__ = [
     "CODE_PARSE_ERROR",
     "CODE_RENDER_ERROR",
     "CODE_ON_DUPLICATE_KEY_UPDATE",
-    "CODE_FOR_UPDATE_MULTI_TABLE",
-    "CODE_FOR_UPDATE_NO_EQUALITY",
-    "CODE_FOR_UPDATE_VERIFY_PK",
+    "CODE_ROW_LOCK_OCC",
+    "CODE_ROW_LOCK_REWRITTEN",
+    "CODE_SKIP_LOCKED",
+    "CODE_ROW_LOCK_REFUSED",
     "CODE_JSON_UNQUOTE_UNSUPPORTED",
     "CODE_MIXED_CASE_NAME",
     "CODE_MIXED_CASE_LABEL",

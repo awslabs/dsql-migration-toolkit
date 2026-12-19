@@ -11,10 +11,12 @@ finding with its file/location and a recommended action (Requirements 7.1, 7.2,
 
 Detected patterns (Requirement 7.2):
 
-- **Pessimistic locking** (``FOR UPDATE``, ``FOR SHARE``, ``LOCK IN SHARE
-  MODE``): DSQL uses optimistic concurrency control (OCC) and does not support
-  pessimistic locks. The recommendation for these findings includes applying the
-  ``40001`` (OC000/OC001) retry middleware when moving to OCC (Requirement 7.3).
+- **Row locks** (``FOR UPDATE``, ``FOR SHARE``, ``LOCK IN SHARE MODE``): Aurora DSQL
+  uses optimistic concurrency control (OCC) and takes no locks. It runs ``FOR UPDATE``
+  and checks the selected rows at COMMIT; it does not support ``FOR SHARE``, which the
+  conversion writes ``FOR UPDATE``. Each recommendation says to keep the clause where the
+  application relies on it and to retry the whole transaction on ``40001``
+  (Requirement 7.3).
 - **AUTO_INCREMENT dependency** (``AUTO_INCREMENT``, ``LAST_INSERT_ID``): DSQL
   does not provide MySQL auto-increment semantics.
 - **Trigger / stored-routine usage** (``CREATE TRIGGER``, ``CREATE
@@ -176,14 +178,28 @@ class AntiPatternFinding(BaseModel):
     recommendation: str = Field(min_length=1, description="Recommended action (English).")
 
 
-# A reusable note appended to pessimistic-lock recommendations: moving off
-# pessimistic locking means relying on OCC, which requires retrying on 40001
-# serialization failures (Requirement 7.3).
-_OCC_RETRY_NOTE = (
-    "When moving this transaction to OCC, wrap it with the `40001` (OC000/OC001) "
-    "retry middleware (see `with_occ_retry`) so serialization failures are retried "
-    "idempotently."
+# The row-lock recommendations (Requirement 7.3). Aurora DSQL runs FOR UPDATE under OCC --
+# no locks, the selected rows checked at COMMIT, a conflict failing the transaction with
+# 40001 -- and does not support FOR SHARE, which the conversion writes FOR UPDATE (a FOR
+# SHARE view is created, but every SELECT from it fails).
+_FOR_UPDATE_RECOMMENDATION = (
+    "Aurora DSQL runs FOR UPDATE but takes no locks (optimistic concurrency control, OCC): "
+    "it checks the selected rows at COMMIT, and the transaction fails with SQLSTATE 40001 if "
+    "another transaction changed one of them and committed first. It checks only the rows "
+    "the query returned: a row that another transaction inserts, or changes so that it would "
+    "match, does not conflict (MySQL's gap locks block such a write), so a check-then-insert "
+    "needs a unique key or a row that both transactions select FOR UPDATE. Keep the clause "
+    "where the application relies on it, and retry the whole transaction on 40001."
 )
+_FOR_SHARE_RECOMMENDATION = (
+    "Aurora DSQL does not support FOR SHARE (LOCK IN SHARE MODE), so the conversion writes "
+    "FOR UPDATE: a transaction that reads the view this way commits only if none of the rows "
+    "it read changed before its COMMIT, and two transactions that read the same row this way "
+    "now conflict. Where only the row's existence with the same key matters, write FOR KEY "
+    "SHARE instead. Aurora DSQL takes no locks (optimistic concurrency control, OCC), so "
+    "retry the whole transaction on SQLSTATE 40001."
+)
+_FOR_UPDATE_TEXT = re.compile(r"FOR\s+UPDATE", re.IGNORECASE)
 
 # MySQL-specific functions with no direct Aurora DSQL (PostgreSQL 16) equivalent.
 # Each maps to a short pointer to the PostgreSQL replacement.
@@ -240,9 +256,9 @@ def _default_patterns() -> list[_PatternDef]:
             ),
             matched_text=lambda m: m.group(0),
             recommendation=lambda m: (
-                "Aurora DSQL uses optimistic concurrency control and does not "
-                "support pessimistic locking. Remove the lock and rely on OCC. "
-                + _OCC_RETRY_NOTE
+                _FOR_UPDATE_RECOMMENDATION
+                if _FOR_UPDATE_TEXT.fullmatch(m.group(0))
+                else _FOR_SHARE_RECOMMENDATION
             ),
         ),
         # NOTE: no FOREIGN_KEY_DEPENDENCY pattern. Aurora DSQL now supports enforced

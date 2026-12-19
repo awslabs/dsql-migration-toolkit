@@ -1,11 +1,12 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for the query (DML) converter and FOR UPDATE anti-pattern checks.
+"""Unit tests for the query (DML) converter and its row-lock notes.
 
 Covers MySQL -> Aurora DSQL (PostgreSQL 16) transpilation
 (``ON DUPLICATE KEY UPDATE`` -> ``ON CONFLICT``, ``LIMIT`` syntax, function
-mapping), the ``SELECT ... FOR UPDATE`` lock anti-pattern detection, and the
+mapping), the row-lock notes (``FOR UPDATE`` under optimistic concurrency, ``FOR SHARE``
+written ``FOR UPDATE``, locks PostgreSQL refuses as written), and the
 manual-review flagging that keeps the original SQL when a statement cannot be
 converted (Property 6 / Requirements 4.1, 4.2, 4.3, 4.4).
 """
@@ -17,12 +18,13 @@ import sqlglot
 
 from dsql_migrator.core.models import Classification
 from dsql_migrator.core.query_converter import (
-    CODE_FOR_UPDATE_MULTI_TABLE,
-    CODE_FOR_UPDATE_NO_EQUALITY,
-    CODE_FOR_UPDATE_VERIFY_PK,
     CODE_JSON_UNQUOTE_UNSUPPORTED,
     CODE_ON_DUPLICATE_KEY_UPDATE,
     CODE_PARSE_ERROR,
+    CODE_ROW_LOCK_OCC,
+    CODE_ROW_LOCK_REFUSED,
+    CODE_ROW_LOCK_REWRITTEN,
+    CODE_SKIP_LOCKED,
     QueryConversionResult,
     QueryConverter,
     StatementKind,
@@ -178,53 +180,251 @@ def test_order_by_alias_is_preserved() -> None:
 
 
 # ---------------------------------------------------------------------------
-# FOR UPDATE lock anti-pattern detection (Requirement 4.2)
+# Row locks under Aurora DSQL's optimistic concurrency (Requirement 4.2)
 # ---------------------------------------------------------------------------
 
 
-def test_for_update_single_table_equality_emits_verify_warning() -> None:
-    """Single table + equality cannot be proven a violation: verify warning."""
-    result = _convert("SELECT * FROM t WHERE id = 1 FOR UPDATE")
-    assert result.converted_sql is not None
-    assert "FOR UPDATE" in result.converted_sql.upper()
-    assert CODE_FOR_UPDATE_VERIFY_PK in _codes(result)
+def _lock_warnings(result: QueryConversionResult) -> list:
+    lock_codes = {
+        CODE_ROW_LOCK_OCC, CODE_ROW_LOCK_REWRITTEN, CODE_SKIP_LOCKED, CODE_ROW_LOCK_REFUSED
+    }
+    return [warning for warning in result.warnings if warning.code in lock_codes]
+
+
+@pytest.mark.parametrize("source", ["mysql", "postgres"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM t WHERE id = 1 FOR UPDATE",
+        "SELECT * FROM a JOIN b ON a.id = b.id WHERE a.id = 1 FOR UPDATE",
+        "SELECT * FROM t, u WHERE t.id = 1 FOR UPDATE",
+        "SELECT * FROM t WHERE created > 5 FOR UPDATE",
+        "SELECT * FROM t FOR UPDATE",
+        "SELECT * FROM t WHERE id = 1 OR id = 2 FOR UPDATE",
+    ],
+)
+def test_for_update_gets_the_occ_note_on_any_shape(source: str, sql: str) -> None:
+    """Aurora DSQL runs FOR UPDATE with any WHERE clause and across joins (live-probed); the
+    note was the stale "a single table with a full primary-key equality predicate" rule."""
+    result = _convert_as(source, sql)
+    assert "FOR UPDATE" in result.converted_sql
+    (warning,) = _lock_warnings(result)
+    assert warning.code == CODE_ROW_LOCK_OCC
+    assert warning.classification is Classification.MANUAL
     assert result.classification is Classification.MANUAL
+    assert "40001" in warning.message and "retry the whole transaction" in warning.message
+    assert "primary-key" not in warning.message and "single table" not in warning.message
+    assert "transaction limits still apply" in warning.message
+    # MySQL's gap locks are what changes; PostgreSQL has none.
+    assert ("gap locks" in warning.message) is (source == "mysql")
 
 
-def test_for_update_multi_table_join_is_flagged_as_violation() -> None:
-    """A FOR UPDATE across a join violates the single-table constraint."""
-    result = _convert(
-        "SELECT * FROM a JOIN b ON a.id = b.id WHERE a.id = 1 FOR UPDATE"
+def test_lock_on_a_parenthesized_query_is_judged() -> None:
+    """sqlglot hangs such a lock on the Subquery, which the Select-ancestor walk skipped."""
+    result = _convert_as("mysql", "(SELECT id FROM t) FOR SHARE")
+    assert result.converted_sql == "(SELECT id FROM t) FOR UPDATE"
+    assert [w.code for w in _lock_warnings(result)] == [CODE_ROW_LOCK_REWRITTEN]
+    assert result.classification is Classification.MANUAL
+    result = _convert_as("postgres", "(SELECT id FROM t UNION SELECT id FROM u) FOR SHARE")
+    assert result.converted_sql == "(SELECT id FROM t UNION SELECT id FROM u) FOR UPDATE"
+    assert [w.code for w in _lock_warnings(result)] == [CODE_ROW_LOCK_REWRITTEN]
+
+
+def test_lock_in_share_mode_becomes_for_update() -> None:
+    """Aurora DSQL refuses FOR SHARE (0A000, live-probed); it was AUTO, written FOR SHARE."""
+    result = _convert_as("mysql", "SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE")
+    assert result.converted_sql == "SELECT id FROM t WHERE id = 1 FOR UPDATE"
+    assert "SHARE" not in result.converted_sql
+    (warning,) = _lock_warnings(result)
+    assert warning.code == CODE_ROW_LOCK_REWRITTEN
+    assert warning.classification is Classification.MANUAL
+    assert result.classification is Classification.MANUAL
+    message = warning.message
+    assert "commits only if none of the selected rows changed" in message
+    assert "foreign key" in message and "gap locks" in message
+    assert "do not change before COMMIT" not in message
+
+
+@pytest.mark.parametrize("source", ["mysql", "postgres"])
+def test_for_share_becomes_for_update(source: str) -> None:
+    result = _convert_as(source, "SELECT id FROM t WHERE id = 1 FOR SHARE")
+    assert result.converted_sql == "SELECT id FROM t WHERE id = 1 FOR UPDATE"
+    (warning,) = _lock_warnings(result)
+    assert warning.code == CODE_ROW_LOCK_REWRITTEN
+    assert "does not support FOR SHARE" in warning.message
+    assert "transaction limits still apply" in warning.message
+
+
+def test_for_no_key_update_becomes_for_update() -> None:
+    result = _convert_as("postgres", "SELECT id FROM t WHERE id = 1 FOR NO KEY UPDATE")
+    assert result.converted_sql == "SELECT id FROM t WHERE id = 1 FOR UPDATE"
+    (warning,) = _lock_warnings(result)
+    assert warning.code == CODE_ROW_LOCK_REWRITTEN
+    assert warning.classification is Classification.MANUAL
+    assert "does not support FOR NO KEY UPDATE" in warning.message
+    assert "referencing row" in warning.message
+    assert "transaction limits still apply" in warning.message
+    assert "gap locks" not in warning.message
+
+
+def test_for_key_share_gets_the_key_share_note() -> None:
+    """Aurora DSQL runs FOR KEY SHARE (live-probed); it was AUTO with no note."""
+    result = _convert_as("postgres", "SELECT id FROM t WHERE id = 1 FOR KEY SHARE")
+    assert result.converted_sql == "SELECT id FROM t WHERE id = 1 FOR KEY SHARE"
+    (warning,) = _lock_warnings(result)
+    assert warning.code == CODE_ROW_LOCK_OCC
+    assert result.classification is Classification.MANUAL
+    assert "key columns (those of its primary key" in warning.message
+    assert "transaction limits still apply" in warning.message
+
+
+@pytest.mark.parametrize(
+    "source, sql, converted",
+    [
+        ("mysql", "SELECT id FROM q WHERE status = 'open' LIMIT 1 FOR UPDATE SKIP LOCKED",
+         "SELECT id FROM q WHERE status = 'open' LIMIT 1 FOR UPDATE SKIP LOCKED"),
+        ("postgres", "SELECT id FROM q WHERE status = 'open' FOR SHARE SKIP LOCKED",
+         "SELECT id FROM q WHERE status = 'open' FOR UPDATE SKIP LOCKED"),
+    ],
+)
+def test_skip_locked_gets_the_queue_note(source: str, sql: str, converted: str) -> None:
+    """Aurora DSQL accepts SKIP LOCKED but locks nothing, so it skips nothing (live-probed:
+    a second session's SKIP LOCKED returned the row the first had selected FOR UPDATE), and
+    the clause is kept."""
+    result = _convert_as(source, sql)
+    assert result.converted_sql == converted
+    (warning,) = _lock_warnings(result)
+    assert warning.code == CODE_SKIP_LOCKED
+    assert warning.classification is Classification.MANUAL
+    assert "accepts SKIP LOCKED" in warning.message
+    assert "no locked row for it to skip" in warning.message
+    assert "Redesign the queue" in warning.message
+    if source == "postgres":
+        assert "does not support FOR SHARE" in warning.message
+
+
+@pytest.mark.parametrize(
+    "source, sql, converted, strength",
+    [
+        ("mysql", "SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT",
+         "SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT", "runs SELECT ... FOR UPDATE"),
+        ("postgres", "SELECT id FROM t WHERE id = 1 FOR NO KEY UPDATE NOWAIT",
+         "SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT", "does not support FOR NO KEY UPDATE"),
+    ],
+)
+def test_nowait_sentence(source: str, sql: str, converted: str, strength: str) -> None:
+    """Aurora DSQL accepts NOWAIT, which never fails there (live-probed: it returned a row
+    another transaction had selected FOR UPDATE, with no error); it is kept and noted."""
+    result = _convert_as(source, sql)
+    assert result.converted_sql == converted
+    (warning,) = _lock_warnings(result)
+    assert strength in warning.message
+    assert "accepts NOWAIT, but it changes nothing" in warning.message
+
+
+@pytest.mark.parametrize("source", ["mysql", "postgres"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT a.id FROM t a JOIN u b ON b.k = a.id WHERE b.id = 1 FOR UPDATE OF a",
+        "SELECT id FROM t WHERE id = 1 FOR UPDATE OF t",
+    ],
+)
+def test_for_update_of_list_is_kept(source: str, sql: str) -> None:
+    """Aurora DSQL accepts an OF list (live-probed): kept, with the plain FOR UPDATE note."""
+    result = _convert_as(source, sql)
+    assert result.converted_sql.endswith(sql[sql.index("FOR UPDATE OF"):])
+    (warning,) = _lock_warnings(result)
+    assert warning.code == CODE_ROW_LOCK_OCC
+    assert "OF list" not in warning.message
+
+
+@pytest.mark.parametrize(
+    "sql, says",
+    [
+        ("SELECT COUNT(*) FROM t WHERE status = 'open' FOR UPDATE", "with an aggregate"),
+        ("SELECT status, COUNT(*) FROM t GROUP BY status FOR UPDATE", "with an aggregate"),
+        ("SELECT DISTINCT status FROM t FOR UPDATE", "with an aggregate"),
+        ("SELECT status FROM t GROUP BY status HAVING status > 'a' FOR UPDATE", "with an aggregate"),
+        ("SELECT id FROM t ORDER BY COUNT(*) FOR UPDATE", "with an aggregate"),
+        ("SELECT JSON_ARRAYAGG(x) FROM t FOR UPDATE", "with an aggregate"),
+        ("SELECT id, RANK() OVER (ORDER BY id) FROM t FOR UPDATE", "with an aggregate"),
+        ("SELECT id FROM t UNION SELECT id FROM u FOR UPDATE", "in a UNION, INTERSECT or EXCEPT"),
+        ("(SELECT id FROM t FOR UPDATE) UNION (SELECT id FROM u)", "in a UNION, INTERSECT or EXCEPT"),
+        ("SELECT a.id FROM t a JOIN (SELECT k, COUNT(*) AS c FROM u GROUP BY k) s ON s.k = a.id "
+         "FOR UPDATE", "a window function or a UNION (s)"),
+        ("SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id FOR UPDATE",
+         "nullable side of an outer join (b)"),
+        ("SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id FOR UPDATE OF b",
+         "nullable side of an outer join (b)"),
+        ("SELECT a.id FROM t a RIGHT JOIN u b ON b.k = a.id FOR UPDATE",
+         "nullable side of an outer join (a)"),
+    ],
+)
+def test_mysql_lock_refused_as_written(sql: str, says: str) -> None:
+    """MySQL takes each of these; PostgreSQL's locking rules, and so Aurora DSQL, refuse them
+    (0A000, live-probed). The note said the query runs."""
+    result = _convert_as("mysql", sql)
+    (warning,) = _lock_warnings(result)
+    assert warning.code == CODE_ROW_LOCK_REFUSED
+    assert warning.classification is Classification.MANUAL
+    assert "refused as written" in warning.message
+    assert says in warning.message
+    # Not the "runs with any WHERE clause and across joins" of a lock that runs.
+    assert "across joins" not in warning.message
+    assert "40001" in warning.message
+
+
+def test_mysql_lock_refusal_names_the_rewrite() -> None:
+    derived = _convert_as(
+        "mysql",
+        "SELECT a.id FROM t a JOIN (SELECT k, COUNT(*) AS c FROM u GROUP BY k) s ON s.k = a.id "
+        "FOR UPDATE",
     )
-    assert CODE_FOR_UPDATE_MULTI_TABLE in _codes(result)
-    assert result.classification is Classification.MANUAL
-    message = result.warnings[0].message.lower()
-    assert "single table" in message
+    assert "write FOR UPDATE OF and name the tables whose rows the transaction relies on (a)" in (
+        _lock_warnings(derived)[0].message
+    )
+    outer = _convert_as("mysql", "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id FOR UPDATE")
+    assert "write FOR UPDATE OF a, and if the transaction relies on the joined rows of b" in (
+        _lock_warnings(outer)[0].message
+    )
+    # The SQL is left as written.
+    assert outer.converted_sql == (
+        "SELECT a.id FROM t AS a LEFT JOIN u AS b ON b.k = a.id FOR UPDATE"
+    )
 
 
-def test_for_update_comma_join_is_flagged_as_violation() -> None:
-    """A comma-join FOR UPDATE is also a multi-table violation."""
-    result = _convert("SELECT * FROM t, u WHERE t.id = 1 FOR UPDATE")
-    assert CODE_FOR_UPDATE_MULTI_TABLE in _codes(result)
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id, (SELECT MAX(x) FROM u) AS m FROM t WHERE id = 1 FOR UPDATE",
+        "SELECT a.id FROM t a JOIN (SELECT k, COUNT(*) AS c FROM u GROUP BY k) s ON s.k = a.id "
+        "FOR UPDATE OF a",
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id FOR UPDATE OF a",
+        "SELECT id FROM t WHERE status = 'open' LIMIT 10 FOR UPDATE",
+        "SELECT * FROM (SELECT id FROM t WHERE id = 1 FOR UPDATE) s",
+        "SELECT COUNT(*) FROM (SELECT id FROM t WHERE status = 'open' FOR UPDATE) s",
+    ],
+)
+def test_mysql_lock_not_refused(sql: str) -> None:
+    """What PostgreSQL accepts (live-probed): an aggregate in a nested query, an OF list that
+    leaves out the derived table or the nullable side, a LIMIT, a lock inside a subquery."""
+    (warning,) = _lock_warnings(_convert_as("mysql", sql))
+    assert warning.code == CODE_ROW_LOCK_OCC
 
 
-def test_for_update_range_predicate_is_flagged_as_violation() -> None:
-    """A FOR UPDATE with only a range predicate is a multi-row lock violation."""
-    result = _convert("SELECT * FROM t WHERE created > 5 FOR UPDATE")
-    assert CODE_FOR_UPDATE_NO_EQUALITY in _codes(result)
-    assert result.classification is Classification.MANUAL
+def test_pg_source_lock_is_not_refusal_checked() -> None:
+    """A PostgreSQL-source query already obeys PostgreSQL's locking rules."""
+    result = _convert_as("postgres", "SELECT count(*) FROM t FOR UPDATE")
+    assert [w.code for w in result.warnings] == [CODE_ROW_LOCK_OCC]
 
 
-def test_for_update_without_where_is_flagged_as_violation() -> None:
-    """A FOR UPDATE with no WHERE locks every row: a violation."""
-    result = _convert("SELECT * FROM t FOR UPDATE")
-    assert CODE_FOR_UPDATE_NO_EQUALITY in _codes(result)
-
-
-def test_for_update_or_predicate_is_flagged_as_violation() -> None:
-    """A top-level OR can match multiple rows: not a simple equality lock."""
-    result = _convert("SELECT * FROM t WHERE id = 1 OR id = 2 FOR UPDATE")
-    assert CODE_FOR_UPDATE_NO_EQUALITY in _codes(result)
+def test_each_lock_clause_gets_its_own_note() -> None:
+    result = _convert_as(
+        "postgres", "SELECT * FROM t JOIN u ON u.id = t.id FOR UPDATE OF t FOR SHARE OF u"
+    )
+    assert result.converted_sql.endswith("FOR UPDATE OF t FOR UPDATE OF u")
+    assert [w.code for w in _lock_warnings(result)] == [CODE_ROW_LOCK_OCC, CODE_ROW_LOCK_REWRITTEN]
 
 
 def test_select_without_for_update_has_no_lock_warning() -> None:

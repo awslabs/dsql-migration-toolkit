@@ -27,10 +27,17 @@ parses the input as **MySQL**, so it is MySQL-source-specific — then classifie
 It also **rewrites** MySQL idioms and **flags** ones that matter on DSQL — e.g.
 `ON DUPLICATE KEY UPDATE` → `INSERT ... ON CONFLICT DO UPDATE` (MANUAL — you confirm the
 conflict target), `JSON_UNQUOTE(JSON_EXTRACT(...))` → `JSON_EXTRACT_PATH_TEXT`, MySQL
-`HAVING`-alias references inlined, and `SELECT ... FOR UPDATE` (which behaves differently
-under DSQL's optimistic concurrency). Every such finding is classified **MANUAL**. For the
-broader application-code anti-pattern scan (monotonic keys — `AUTO_INCREMENT`, serial /
-`IDENTITY` — and unsupported functions) see
+`HAVING`-alias references inlined, and row locks: `SELECT ... FOR UPDATE` is kept, with a
+note that Aurora DSQL checks only the rows the query returned, at commit, so the application
+retries the transaction on SQLSTATE 40001, and a check-then-insert needs a unique key
+(MySQL's gap locks no longer block the other transaction's insert); `FOR SHARE`
+(`LOCK IN SHARE MODE`) and `FOR NO KEY UPDATE`, which Aurora DSQL does not support, become
+`FOR UPDATE`; `SKIP LOCKED` and `NOWAIT` are kept and flagged, because nothing is locked:
+`SKIP LOCKED` skips nothing, so workers get the same rows, and `NOWAIT` never fails; and a
+lock that Aurora DSQL refuses as written (with an aggregate, `GROUP BY`, `DISTINCT`, a window
+function or `UNION`, or with an outer join and no `OF`) is flagged with the rewrite to use.
+Every such finding is classified **MANUAL**. For the broader application-code anti-pattern
+scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupported functions) see
 [Chapter 2](02-evaluation-and-schema-conversion.md).
 
 > **PostgreSQL source.** Convert transpiles **MySQL** idioms, so the rewrites above
@@ -38,9 +45,9 @@ broader application-code anti-pattern scan (monotonic keys — `AUTO_INCREMENT`,
 > inlining) don't apply to a PostgreSQL source — there, application SQL is already
 > PostgreSQL and runs on Aurora DSQL near-identically (PG → DSQL is a near-identity
 > dialect), so most queries are already valid DSQL. Skip straight to **Test on target**
-> and the **AI DBA**, which are engine-neutral. DSQL execution-model caveats such as
-> `SELECT ... FOR UPDATE` under optimistic concurrency still apply to PostgreSQL-source
-> queries too.
+> and the **AI DBA**, which are engine-neutral. Convert still flags a PostgreSQL query's row
+> locks the same way (above): `FOR UPDATE` under optimistic concurrency, and `FOR SHARE` /
+> `FOR NO KEY UPDATE` rewritten to `FOR UPDATE`.
 
 The original and the converted SQL are shown side by side so you can see exactly what
 changed.

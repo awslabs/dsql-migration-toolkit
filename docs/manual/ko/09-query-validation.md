@@ -25,8 +25,15 @@ Aurora DSQL(PostgreSQL)로 변환하고 분류합니다 — Convert 단계는 �
 또한 MySQL 관용구를 **재작성**하고 DSQL에서 문제가 되는 것을 **표시**합니다 — 예:
 `ON DUPLICATE KEY UPDATE` → `INSERT ... ON CONFLICT DO UPDATE`(MANUAL — 충돌 타깃을 직접 확인),
 `JSON_UNQUOTE(JSON_EXTRACT(...))` → `JSON_EXTRACT_PATH_TEXT`, MySQL `HAVING`-별칭 참조 인라인화,
-그리고 `SELECT ... FOR UPDATE`(DSQL의 낙관적 동시성 제어에서 다르게 동작). 이런 발견은 모두
-**MANUAL**로 분류됩니다. 애플리케이션 코드 전반의 안티패턴 스캔(단조 증가 키 — `AUTO_INCREMENT`,
+그리고 행 잠금: `SELECT ... FOR UPDATE`는 그대로 두되, Aurora DSQL은 쿼리가 반환한 행만 커밋 시점에
+검사하므로 애플리케이션이 SQLSTATE 40001에서 트랜잭션을 재시도해야 하고, 확인 후 삽입(check-then-insert)에는
+고유 키가 필요하다는 안내를 붙입니다(MySQL의 갭 락이 더 이상 다른 트랜잭션의 삽입을 막지 않음).
+Aurora DSQL이 지원하지 않는 `FOR SHARE`(`LOCK IN SHARE MODE`)와 `FOR NO KEY UPDATE`는 `FOR UPDATE`로
+바뀝니다. `SKIP LOCKED`와 `NOWAIT`는 그대로 두고 표시합니다. 아무것도 잠기지 않으므로 `SKIP LOCKED`는
+건너뛰는 행이 없어 워커들이 같은 행을 받고, `NOWAIT`는 실패하는 일이 없기 때문입니다. 그리고 Aurora DSQL이
+작성된 그대로는 거부하는 잠금(집계, `GROUP BY`, `DISTINCT`, 윈도 함수 또는 `UNION`과 함께 쓰거나, 외부 조인에서
+`OF` 없이 쓴 경우)은 대신 쓸 형태와 함께 표시합니다. 이런 발견은 모두 **MANUAL**로 분류됩니다.
+애플리케이션 코드 전반의 안티패턴 스캔(단조 증가 키 — `AUTO_INCREMENT`,
 serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema-conversion.md)
 참조.
 
@@ -35,8 +42,8 @@ serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema
 > PostgreSQL 소스에는 해당하지 않습니다 — PostgreSQL 소스에서는 애플리케이션 SQL이 이미
 > PostgreSQL이고 Aurora DSQL에서 거의 그대로 (PG → DSQL은 거의 동일한 방언) 실행되므로 대부분의
 > 쿼리가 이미 유효한 DSQL입니다. 엔진 중립적인 **Test on target**과 **AI DBA**로 바로 넘어가세요.
-> `SELECT ... FOR UPDATE`가 낙관적 동시성 제어에서 다르게 동작하는 것 같은 DSQL 실행 모델 주의점은
-> PostgreSQL 소스 쿼리에도 여전히 적용됩니다.
+> Convert는 PostgreSQL 쿼리의 행 잠금도 위와 같이 표시합니다: 낙관적 동시성 제어에서의 `FOR UPDATE`, 그리고
+> `FOR UPDATE`로 바뀌는 `FOR SHARE` / `FOR NO KEY UPDATE`.
 
 원본과 변환된 SQL을 나란히 보여줘 무엇이 바뀌었는지 정확히 확인할 수 있습니다.
 

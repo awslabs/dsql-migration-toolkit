@@ -42,16 +42,17 @@ def test_convert_renders_converted_sql_and_test_affordance(page_unlocked: Page) 
     assert "SELECT" in body  # converted SQL is shown
 
 
-def test_convert_flags_lock_anti_pattern(page_unlocked: Page) -> None:
-    # FOR UPDATE is a DSQL lock anti-pattern the converter warns about — a good
-    # end-to-end check that conversion + warning rendering works in the browser.
+def test_convert_shows_the_row_lock_note(page_unlocked: Page) -> None:
+    # FOR UPDATE gets the converter's row-lock note (Aurora DSQL checks the rows at
+    # COMMIT) — a good end-to-end check that conversion + warning rendering works in
+    # the browser.
     _open_query_validation(page_unlocked)
     page_unlocked.get_by_label("MySQL SQL", exact=False).first.fill(
         "SELECT * FROM orders WHERE id = 1 FOR UPDATE"
     )
     page_unlocked.get_by_role("button", name="Convert").click()
     page_unlocked.wait_for_timeout(800)
-    # The screen stays responsive and shows conversion output (the anti-pattern
-    # notice / converted SQL); assert the Convert cycle completed without a crash.
+    # The screen stays responsive and shows conversion output (the row-lock notice /
+    # converted SQL); assert the Convert cycle completed without a crash.
     expect(page_unlocked.get_by_role("button", name="Convert")).to_be_visible()
     assert "SELECT" in page_unlocked.inner_text("body")

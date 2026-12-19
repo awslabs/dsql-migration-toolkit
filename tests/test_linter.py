@@ -3,9 +3,10 @@
 
 """Unit tests for the application anti-pattern linter.
 
-Covers per-pattern detection (pessimistic locks, foreign-key dependency,
+Covers per-pattern detection (row locks, foreign-key dependency,
 AUTO_INCREMENT dependency, trigger/stored-routine usage, unsupported MySQL
-functions), location reporting, the OCC `40001` retry middleware recommendation,
+functions), location reporting, the row-lock recommendations (keep the clause,
+retry on `40001`),
 directory scanning, and report export.
 
 Requirements covered: 7.1, 7.2, 7.3.
@@ -14,6 +15,8 @@ Requirements covered: 7.1, 7.2, 7.3.
 from __future__ import annotations
 
 import json
+
+import pytest
 
 from dsql_migrator.core.linter import (
     AntiPatternReport,
@@ -137,11 +140,13 @@ def test_finding_reports_file_and_location() -> None:
 
 
 # ---------------------------------------------------------------------------
-# OCC retry middleware recommendation (Requirement 7.3)
+# Row-lock recommendations (Requirement 7.3)
 # ---------------------------------------------------------------------------
 
 
-def test_pessimistic_lock_recommends_40001_retry_middleware() -> None:
+def test_for_update_recommendation_keeps_the_clause() -> None:
+    """Aurora DSQL runs FOR UPDATE (live-probed); the advice was to remove the lock, and it
+    pointed at with_occ_retry, a helper of this tool the application does not have."""
     findings = _scan_sql("SELECT * FROM t WHERE id = 1 FOR UPDATE")
     finding = next(
         f for f in findings if f.pattern is AntiPatternType.PESSIMISTIC_LOCK
@@ -150,6 +155,22 @@ def test_pessimistic_lock_recommends_40001_retry_middleware() -> None:
     assert "40001" in recommendation
     assert "occ" in recommendation
     assert "retry" in recommendation
+    assert "gap locks" in recommendation
+    assert "keep the clause" in recommendation
+    assert "remove the lock" not in recommendation
+    assert "with_occ_retry" not in recommendation
+
+
+@pytest.mark.parametrize("clause", ["FOR SHARE", "LOCK IN SHARE MODE", "lock  in share mode"])
+def test_for_share_recommendation_says_the_conversion_writes_for_update(clause: str) -> None:
+    findings = _scan_sql(f"SELECT * FROM t WHERE id = 1 {clause}")
+    finding = next(
+        f for f in findings if f.pattern is AntiPatternType.PESSIMISTIC_LOCK
+    )
+    assert "the conversion writes FOR UPDATE" in finding.recommendation
+    assert "commits only if none" in finding.recommendation
+    assert "40001" in finding.recommendation
+    assert "Remove the lock" not in finding.recommendation
 
 
 # ---------------------------------------------------------------------------

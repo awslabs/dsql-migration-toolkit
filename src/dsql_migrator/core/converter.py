@@ -226,6 +226,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     inline_having_aliases,
     mysql_type_index,
     rewrite_mysql_expressions,
+    rewrite_unsupported_lock_strength,
     table_type_index,
     unquote_json_extracts,
     view_column_types,

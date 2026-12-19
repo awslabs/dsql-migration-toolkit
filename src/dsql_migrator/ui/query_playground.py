@@ -15,7 +15,7 @@ A standalone, optional tool (not part of the four-step migration) where a user
 pastes a real MySQL statement and sees:
 
 1. how it converts to Aurora DSQL (PostgreSQL) -- the original and converted SQL
-   side by side, plus any conversion warnings (lock anti-patterns, unconvertible
+   side by side, plus any conversion warnings (row-lock notes, unconvertible
    idioms) -- via :class:`~dsql_migrator.core.query_converter.QueryConverter`, and
 2. (optionally) whether the converted statement actually runs on the target,
    probed non-destructively by

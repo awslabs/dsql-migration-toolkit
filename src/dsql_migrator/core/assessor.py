@@ -2591,10 +2591,11 @@ class MySqlViewConversionRule(Rule):
 class ViewCompatibilityRule(Rule):
     """Flag views whose definition uses DSQL-unsupported/risky SQL constructs.
 
-    Reuses the application anti-pattern linter (unsupported MySQL functions,
-    ``FOR UPDATE``, trigger/routine calls) on each view's SELECT body; a view
-    that matches any anti-pattern is flagged ``MANUAL`` for review. Views with a
-    clean (or empty) definition stay ``AUTO``.
+    Reuses the application anti-pattern linter (row locks, trigger/routine calls) on
+    each view's SELECT body; a view that matches any anti-pattern is flagged ``MANUAL``
+    for review, its recommendation the linter's own advice for each match (a row lock is
+    kept: Aurora DSQL runs ``FOR UPDATE``, and Schema Conversion writes ``LOCK IN SHARE
+    MODE`` as one). Views with a clean (or empty) definition stay ``AUTO``.
     """
 
     rule_id = "VIEW_UNSUPPORTED_SQL"
@@ -2655,10 +2656,9 @@ class ViewCompatibilityRule(Rule):
                         + (f", and {extra} more" if extra > 0 else "")
                         + "."
                     ),
-                    recommendation=(
-                        "Rewrite the view to avoid them. "
-                        + " ".join(actions[:_MAX_VIEW_MATCHES_SHOWN])
-                    ),
+                    # Each match's own action: "rewrite the view to avoid them" contradicted
+                    # the row-lock advice, which is to keep the clause.
+                    recommendation=" ".join(actions[:_MAX_VIEW_MATCHES_SHOWN]),
                     effort=EffortLevel.MEDIUM,
                 )
             )
