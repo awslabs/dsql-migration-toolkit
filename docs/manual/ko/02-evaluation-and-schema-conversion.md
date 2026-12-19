@@ -193,7 +193,8 @@ Migration의 **Exclude tables & columns...** 기능을
   PostgreSQL이 저장한 그대로 복사됩니다. 표시된 뷰는 적용하기 전에 나란히 놓고
   검토하세요(`VIEW_NOT_CONVERTED`, 또는 결과가 다르다는 노트. PostgreSQL에서는 타입이 바뀌는 컬럼을
   읽는 뷰의 `VIEW_REMODELLED_COLUMN`). 뷰의 체크 옵션과 `SQL SECURITY INVOKER`(PostgreSQL에서는
-  `check_option`·`security_invoker`·`security_barrier` 옵션)는 유지됩니다. MySQL `WITH CHECK OPTION`은
+  `check_option`·`security_invoker`·`security_barrier` 옵션)는 유지됩니다. MySQL 뷰의 컬럼
+  목록(`CREATE VIEW v (a, b) AS …`)도 유지됩니다. MySQL `WITH CHECK OPTION`은
   Aurora DSQL이 그 뷰를 통해 쓸 수 없는 경우(조인, `GROUP BY`, `DISTINCT`, 집계, 일반 컬럼이 없는 경우
   등)나 그런 뷰를 읽는 뷰인 경우 빠지고 표시되며, 그 뷰는 Aurora DSQL에서 읽기 전용이 됩니다.
   MySQL은 뷰를 저장할 때 뷰의 행 잠금(`FOR UPDATE`, `LOCK IN SHARE MODE`)을 빼므로(MySQL 8.0과

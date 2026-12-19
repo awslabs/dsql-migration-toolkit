@@ -5761,11 +5761,20 @@ def _mysql_view_conversion(
         # unquoted, Aurora DSQL folded it (``V_Orders`` became ``v_orders``, and a
         # view in schema ``MyApp`` landed in a different schema, ``myapp``), so it
         # could collide with a relation whose name differs only in case.
+        target: exp.Expression = exp.Table(
+            this=exp.to_identifier(view_name, quoted=True),
+            db=(exp.to_identifier(view_schema, quoted=True) if view_schema else None),
+        )
+        # The view's own column list (SHOW CREATE VIEW's `v` (`a`,`b`)) names what it puts
+        # out, whatever the select list's aliases: left out, the view's columns were the
+        # aliases, and a query or a view reading it by the declared names failed (42703).
+        # Each name quoted as spelled, like every column the converter creates.
+        if listed:
+            target = exp.Schema(
+                this=target, expressions=[exp.to_identifier(n, quoted=True) for n in listed]
+            )
         create = exp.Create(
-            this=exp.Table(
-                this=exp.to_identifier(view_name, quoted=True),
-                db=(exp.to_identifier(view_schema, quoted=True) if view_schema else None),
-            ),
+            this=target,
             kind="VIEW",
             expression=select,
             properties=exp.Properties(expressions=options) if options else None,

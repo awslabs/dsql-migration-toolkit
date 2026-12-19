@@ -212,7 +212,8 @@ Data Migration の **Exclude tables & columns...** を使います
   適用する前にソースと並べて確認してください (`VIEW_NOT_CONVERTED`、または結果が異なるという注記。
   PostgreSQL では、型が変わる列を読むビューに `VIEW_REMODELLED_COLUMN`)。ビューのチェックオプションと
   `SQL SECURITY INVOKER` (PostgreSQL では `check_option`・`security_invoker`・`security_barrier`
-  オプション) は保持されます。Aurora DSQL がそのビューを通して書き込めない場合 (結合、`GROUP BY`、
+  オプション) は保持されます。MySQL のビューの列リスト (`CREATE VIEW v (a, b) AS …`)
+  も保持されます。Aurora DSQL がそのビューを通して書き込めない場合 (結合、`GROUP BY`、
   `DISTINCT`、集約、通常の列がない場合など) や、そのようなビューを読むビューの場合、MySQL の
   `WITH CHECK OPTION` は省かれてフラグが付き、そのビューは Aurora DSQL では読み取り専用になります。
   MySQL はビューを保存するときにビューの行ロック (`FOR UPDATE`、`LOCK IN SHARE MODE`) を外すため

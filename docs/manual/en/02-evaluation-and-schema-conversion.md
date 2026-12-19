@@ -212,7 +212,8 @@ The rest of what the conversion does:
   side by side before applying (`VIEW_NOT_CONVERTED`, or a note that its results differ;
   on PostgreSQL, `VIEW_REMODELLED_COLUMN` for a view over a re-typed column). A view's
   check option and `SQL SECURITY INVOKER` (on PostgreSQL its `check_option`,
-  `security_invoker` and `security_barrier` options) are kept. A MySQL `WITH CHECK OPTION`
+  `security_invoker` and `security_barrier` options) are kept. A MySQL view's column list
+  (`CREATE VIEW v (a, b) AS …`) is kept. A MySQL `WITH CHECK OPTION`
   on a view Aurora DSQL cannot write through (a join, `GROUP BY`, `DISTINCT`, an
   aggregate, no plain column, …), or on a view that reads such a view, is left out and
   flagged, and that view is read-only on Aurora DSQL. MySQL drops a view's row lock
