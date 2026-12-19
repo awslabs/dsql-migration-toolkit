@@ -1083,6 +1083,62 @@ def target_network_columns(
     return found
 
 
+# The data types of the columns asked for (target_column_types), as information_schema spells
+# data_type -- the same catalog Evaluation's COLUMNS_QUERY reads (a domain column reads as its
+# base type). Bound to the schemas, table names and column names asked for; the exact
+# (schema, table, column) triples are kept from the rows.
+COLUMN_TYPES_QUERY = (
+    "SELECT table_schema, table_name, column_name, data_type "
+    "FROM information_schema.columns "
+    "WHERE table_schema = ANY(%(schemas)s) AND table_name = ANY(%(tables)s) "
+    "AND column_name = ANY(%(columns)s)"
+)
+
+
+def target_column_types(
+    columns: "Mapping[str, Sequence[str]]", *, connection_factory: Callable[[], Any]
+) -> "dict[str, dict[str, str]]":
+    """``{schema.table: {column: data_type}}`` of the ``columns`` asked for (``{schema.table:
+    [column, ...]}``, a name split at its first '.') that Aurora DSQL holds, read now (read-
+    only); a table or column it does not hold is absent, and a name without a schema is not
+    read. ONE catalog query over one connection (none when nothing is asked for), bounded by
+    the columns so named.
+
+    Start CDC's inet-key warning reads it (``_cdc_ui._live_inet_text_key_notice``): the
+    catalog Evaluation read may predate a Drop & reload that re-created a table from Schema
+    Conversion's DDL. Raises when the target cannot be read: an empty answer would read as
+    "no such table"."""
+    wanted: dict[tuple[str, str], set[str]] = {}
+    for name, names in columns.items():
+        schema, dot, table = str(name).partition(".")
+        if dot and names:
+            wanted.setdefault((schema, table), set()).update(str(c) for c in names)
+    if not wanted:
+        return {}
+    connection = connection_factory()
+    try:
+        cursor = connection.cursor()
+        try:
+            cursor.execute(
+                COLUMN_TYPES_QUERY,
+                {
+                    "schemas": sorted({schema for schema, _table in wanted}),
+                    "tables": sorted({table for _schema, table in wanted}),
+                    "columns": sorted(set().union(*wanted.values())),
+                },
+            )
+            rows = list(cursor.fetchall())
+        finally:
+            _safe_close(cursor)
+    finally:
+        _safe_close(connection)
+    found: dict[str, dict[str, str]] = {}
+    for schema, table, column, data_type in rows:
+        if str(column) in wanted.get((str(schema), str(table)), ()):
+            found.setdefault(f"{schema}.{table}", {})[str(column)] = str(data_type)
+    return found
+
+
 def target_primary_keys(
     table_names: Sequence[str],
     *,

@@ -15,8 +15,10 @@ network types (sink plugin v58 and later), where the network-type checks read no
   target catalog when it holds the table, else by the applied DDL (``either``: by either).
 - ``core.cdc.inet_text_key_warning`` words it, for the Start CDC section and for the Full Load
   card before the load.
-- With Full load + CDC and a PostgreSQL source, the Start CDC section and the Full Load card
-  before the load warn, on every sink plugin, and hold nothing.
+- With Full load + CDC and a PostgreSQL source, the Full Load card before the load and Start
+  CDC after it warn, on every sink plugin, and hold nothing: the Start CDC section where the
+  catalog read and the applied DDL agree, its dialog by a read of the target as it is now
+  (step 5 review follow-up, section 6).
 
 Doubles only: no AWS, no source, no Aurora DSQL.
 """
@@ -242,9 +244,10 @@ def test_the_names_are_quoted_and_bounded_to_five() -> None:
 
 
 def _text_state(mtype=MigrationType.FULL_LOAD_AND_CDC, *, plugin="v58", phase="infra",
-                live=_TEXT_CATALOG, applied=None):
+                live=_TEXT_CATALOG, applied=None, loaded=False):
     """``_NAMES`` selected, with the applied DDL and the target catalog (``live``) of the
-    screen's exclusion inputs, on a stack deployed with sink plugin ``plugin``."""
+    screen's exclusion inputs, on a stack deployed with sink plugin ``plugin``; ``loaded``:
+    after a Full Load (job ``job-1``)."""
     from dsql_migrator.ui.data_migration._models import ExclusionInputs
 
     state = _state(_NAMES, mtype, phase=phase)
@@ -254,12 +257,16 @@ def _text_state(mtype=MigrationType.FULL_LOAD_AND_CDC, *, plugin="v58", phase="i
         live_column_types=live))
     if plugin is not None:
         state.set_cdc_deployed_plugin_version(plugin)
+    if loaded:
+        state.job_id = "job-1"
     return state
 
 
 def _start_section(monkeypatch, state, session):
     from dsql_migrator.ui.data_migration import _cdc_ui
 
+    from tests.test_cdc_topic_names import _counts
+    from tests.test_g131_table_list_warning import _loaded
     from tests.test_ui_data_migration import _RecordingUi
 
     notices: list = []
@@ -268,8 +275,10 @@ def _start_section(monkeypatch, state, session):
         _cdc_ui, "render_notice", lambda ui, **kw: notices.append(kw) or real(ui, **kw))
     state.set_prereq_gated_mode(MigrationMode.CDC)
     ui = _RecordingUi()
+    # The Full Load the state records (``loaded``): a finished one.
+    jobs = _Jobs({"job-1": _loaded(_NAMES, _counts(_NAMES))} if state.job_id else {})
     _cdc_ui._render_cdc_start_button(
-        ui, state, _Jobs({}), lambda: None, inventory=_inventory(), session=session)
+        ui, state, jobs, lambda: None, inventory=_inventory(), session=session)
     (start,) = [b for b in ui.buttons if b.text == "Start CDC"]
     return [(n["tone"], n["body"]) for n in notices if n.get("header") == _HEADER], start
 
@@ -280,7 +289,10 @@ def test_the_start_section_warns_about_a_text_inet_key_on_every_plugin(monkeypat
     # a second copy of every updated row and left every deleted one in place.
     from dsql_migrator.ui.data_migration._cdc_ui import _network_type_context
 
-    state = _text_state(plugin=plugin)
+    # DELIBERATE step 5 review update: after a Full Load (before it, the Full Load card
+    # warns), and with the applied DDL agreeing with the catalog read: where they disagree,
+    # only the dialog's read of the target can tell (section 6).
+    state = _text_state(plugin=plugin, applied=_applied("text"), loaded=True)
     if plugin == "v58":
         # Why the check reads its own inputs: on v58 the network-type context reads no type.
         assert _network_type_context(state, deploy=False)["live_column_types"] is None
@@ -296,13 +308,16 @@ def test_the_start_section_warns_about_a_text_inet_key_on_every_plugin(monkeypat
 
 @pytest.mark.parametrize("case", ["cdc only", "mysql", "inet target"])
 def test_the_start_section_says_nothing_otherwise(monkeypatch, case) -> None:
+    # DELIBERATE step 5 review update: after a Full Load with a DDL that has the key as text,
+    # so each case says nothing for its own reason only.
     session = _pg()
+    loaded = {"applied": _applied("text"), "loaded": True}
     if case == "cdc only":
-        state = _text_state(MigrationType.CDC_ONLY)
+        state = _text_state(MigrationType.CDC_ONLY, **loaded)
     elif case == "mysql":
-        state, session = _text_state(), _mysql()
+        state, session = _text_state(**loaded), _mysql()
     else:
-        state = _text_state(live={"app.hosts": {"ip": "inet"}})
+        state = _text_state(live={"app.hosts": {"ip": "inet"}}, **loaded)
     hits, _start = _start_section(monkeypatch, state, session)
     assert hits == []
 
@@ -459,3 +474,234 @@ def test_the_pre_load_text_says_mixed_when_keys_are_text_in_both_places() -> Non
         "column is inet, but on Aurora DSQL it is text now or Schema Conversion's DDL has it as "
         "text.")
     assert cdc_pre_load_inet_text_key_warning(["app.a"], inventory=inv, applied=applied) is None
+
+
+# ---------------------------------------------------------------------------
+# 6. Step 5 review follow-up: Start CDC judges the key as it is after the load
+# ---------------------------------------------------------------------------
+#
+# The target catalog the Start section reads is the one Evaluation or Schema Conversion read,
+# and nothing reads it again after a load: a Drop & reload re-creates the table from the
+# applied DDL, an append keeps it. So the section warns only where that catalog and the DDL
+# agree, and the Start CDC dialog reads the target for the rest. Before any load, the Full
+# Load card warns, in the words for a load not run yet, and the section says nothing.
+
+
+def test_both_counts_a_key_the_catalog_and_the_ddl_agree_about() -> None:
+    from dsql_migrator.ui.data_migration._models import (
+        cdc_inet_key_columns,
+        cdc_inet_text_key_tables,
+    )
+
+    inv = _inventory()
+
+    def judged(live, applied):
+        return cdc_inet_text_key_tables(
+            ["app.hosts"], inventory=inv, applied=applied, live_column_types=live, both=True)
+
+    text, native = {"app.hosts": {"ip": "text"}}, {"app.hosts": {"ip": "inet"}}
+    # Both text: counted, with the catalog's type.
+    assert judged(text, _applied("text")) == [("app.hosts", "ip", "text")]
+    assert judged({"app.hosts": {"ip": "character varying"}}, _applied("text")) == [
+        ("app.hosts", "ip", "character varying")]
+    # FAILS WITHOUT THE FIX (the catalog alone decided): the catalog read text, the DDL a
+    # Drop & reload re-creates the table from says inet -- the load may have done either.
+    assert judged(text, _applied("inet")) == []
+    assert cdc_inet_text_key_tables(
+        ["app.hosts"], inventory=inv, applied=_applied("inet"), live_column_types=text,
+    ) == [("app.hosts", "ip", "text")]
+    # The catalog read inet: nothing, whatever the DDL says (the dialog reads the target).
+    assert judged(native, _applied("text")) == []
+    # No DDL for the table: nothing could have re-created it, the catalog stands.
+    assert judged(text, {}) == [("app.hosts", "ip", "text")]
+    # The catalog does not hold the table: its DDL decides, as before.
+    assert judged(None, _applied("text")) == [("app.hosts", "ip", "text")]
+    assert judged(None, _applied("inet")) == []
+    # The key columns the dialog's read asks for: inet source keys only, in key order.
+    assert cdc_inet_key_columns(_NAMES, inventory=inv) == {"app.hosts": ["ip"]}
+    assert cdc_inet_key_columns(_NAMES, inventory=None) == {}
+
+
+def test_the_start_section_says_nothing_before_a_full_load(monkeypatch) -> None:
+    # FAILS WITHOUT THE FIX: with the CDC infrastructure deployed before the load, the section
+    # said Full Load "wrote" rows and to run it "again", beside the Full Load card's warning
+    # for a load not run yet.
+    from dsql_migrator.ui.data_migration import pre_load_inet_text_key_warning
+
+    state = _text_state(applied=_applied("text"))
+    assert state.job_id is None
+    hits, start = _start_section(monkeypatch, state, _pg())
+    assert hits == []
+    assert "disable" not in start.props_seen
+    # The Full Load card says it, in its own words.
+    _header, body = pre_load_inet_text_key_warning(state, _Jobs({}), _pg(), _inventory())
+    assert "so CDC would not find the rows this load writes" in body
+
+
+@pytest.mark.parametrize("live, ddl", [("text", "inet"), ("inet", "text")])
+def test_the_start_section_leaves_a_disagreement_to_the_dialog(monkeypatch, live, ddl) -> None:
+    # FAILS WITHOUT THE FIX (text, inet): the catalog read before a Drop & reload said text,
+    # and the section kept telling the operator to Drop & reload, which they had just done.
+    state = _text_state(live={"app.hosts": {"ip": live}}, applied=_applied(ddl), loaded=True)
+    hits, start = _start_section(monkeypatch, state, _pg())
+    assert hits == []
+    assert "disable" not in start.props_seen
+
+
+def _dialog(monkeypatch, state, found, *, session=None):
+    """The REAL Start CDC dialog over ``_inventory()``, with the target's column types
+    ``found`` (``{table: {column: type}}``, or raised). Returns ``(ui, hits, reads)``: the
+    inet-key notices as ``(tone, body)`` and what each read of the target asked for."""
+    import asyncio
+
+    import nicegui
+
+    from dsql_migrator.core import target_introspector
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    from dsql_migrator.core.models import Watermark
+
+    from tests.test_cdc_topic_names import _counts
+    from tests.test_g25_pg import AT_START, CAPTURED
+    from tests.test_ui_data_migration import _DialogUi
+
+    ui = _DialogUi()
+    notices: list = []
+    reads: list = []
+
+    def _notice(_ui, *, tone="info", icon=None, header="", body=""):
+        ui.notices.append((tone, header))
+        notices.append((tone, header, body))
+
+    def _read(columns, *, connection_factory):
+        reads.append({name: list(cols) for name, cols in columns.items()})
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    class _Run:
+        @staticmethod
+        async def io_bound(fn, *a, **k):
+            return fn(*a, **k)
+
+    # The Full Load's start point, covering the selection.
+    watermark = Watermark(slot_name="slot", publication_name="pub", wal_lsn=AT_START,
+                          snapshot_timestamp=CAPTURED, table_row_counts=_counts(_NAMES))
+    fl_job = SimpleNamespace(job_id="job-1", watermark=watermark, status="DONE")
+    monkeypatch.setattr(target_introspector, "target_column_types", _read)
+    monkeypatch.setattr(_cdc_ui, "_cdc_fk_connection_factory", lambda _s: "connect")
+    monkeypatch.setattr(_cdc_ui, "_render_notice", _notice)
+    for name in ("cdc_deploy_connection_blocker", "_probe_binlog_resume_gap",
+                 "_probe_cdc_blocking_foreign_keys", "_pg_objects_gate_block",
+                 "_live_network_type_context", "_table_lock", "_log_cdc_event"):
+        monkeypatch.setattr(_cdc_ui, name, lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        _cdc_ui, "_current_job", lambda _jm, job_id: fl_job if job_id == "job-1" else None)
+    monkeypatch.setattr(nicegui, "run", _Run, raising=False)
+    asyncio.run(_cdc_ui._open_cdc_start_dialog(
+        ui, state, lambda: None, session=session or _pg(), job_manager=object(),
+        inventory=_inventory(),
+    ))
+    return ui, [(tone, body) for tone, header, body in notices if header == _HEADER], reads
+
+
+@pytest.mark.parametrize("live, ddl, now, shown", [
+    ("text", "inet", "inet", False),   # Drop & reload re-created it from the DDL
+    ("text", "inet", "text", True),    # appended into the table 0.1.591 created as text
+    ("inet", "text", "text", True),    # Drop & reload re-created it from a DDL edited to text
+    ("inet", "text", "inet", False),   # appended into the inet table
+])
+def test_the_start_dialog_judges_the_key_by_the_target_now(monkeypatch, live, ddl, now, shown) -> None:
+    # FAILS WITHOUT THE FIX: the dialog read nothing, so a Drop & reload from a DDL edited to
+    # text (the catalog read inet) was never warned about, and an append into a text key
+    # only by the section, whatever the load had done.
+    state = _text_state(live={"app.hosts": {"ip": live}}, applied=_applied(ddl), loaded=True)
+    ui, hits, reads = _dialog(monkeypatch, state, {"app.hosts": {"ip": now}})
+    # One read, of the inet key columns only.
+    assert reads == [{"app.hosts": ["ip"]}]
+    if shown:
+        assert len(hits) == 1
+        tone, body = hits[0]
+        assert tone == "warning"
+        assert body.startswith(f'"app"."hosts" (key column "ip", {now}): the source column is '
+                               "inet, but on Aurora DSQL it is text. Full Load wrote ")
+    else:
+        assert hits == []
+    # A warning only: Start CDC stays offered.
+    assert ui.buttons["Start CDC"].enabled is not False
+
+
+def test_the_start_dialog_says_nothing_when_the_target_cannot_be_read(monkeypatch) -> None:
+    state = _text_state(applied=_applied("text"), loaded=True)
+    ui, hits, reads = _dialog(monkeypatch, state, OSError("unreachable"))
+    assert reads == [{"app.hosts": ["ip"]}]
+    assert hits == []
+    assert ui.buttons["Start CDC"].enabled is not False
+
+
+@pytest.mark.parametrize("case", ["no load", "mysql", "cdc only", "no inet key", "no target"])
+def test_the_start_dialog_reads_nothing_when_there_is_nothing_to_judge(monkeypatch, case) -> None:
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    session = _pg()
+    state = _text_state(applied=_applied("text"), loaded=case != "no load")
+    if case == "mysql":
+        session = _mysql()
+    elif case == "cdc only":
+        state = _text_state(MigrationType.CDC_ONLY, applied=_applied("text"), loaded=True)
+    if case == "no inet key":
+        names = ["app.users"]
+    else:
+        names = list(_NAMES)
+    reads: list = []
+    from dsql_migrator.core import target_introspector
+
+    monkeypatch.setattr(target_introspector, "target_column_types",
+                        lambda columns, **_k: reads.append(columns) or {})
+    monkeypatch.setattr(_cdc_ui, "_cdc_fk_connection_factory",
+                        lambda _s: None if case == "no target" else "connect")
+    assert _cdc_ui._live_inet_text_key_notice(state, session, _inventory(), names) is None
+    assert reads == []
+
+
+def test_the_target_read_asks_for_the_key_columns_in_one_query() -> None:
+    from dsql_migrator.core.target_introspector import COLUMN_TYPES_QUERY, target_column_types
+
+    executed: list = []
+    closed: list = []
+
+    class _Cursor:
+        def execute(self, statement, params=None):
+            executed.append((statement, params))
+
+        def fetchall(self):
+            # The query's bounds are a superset: app.users.ip and other.hosts.ip match them
+            # too, and are not kept.
+            return [("app", "hosts", "ip", "inet"), ("app", "users", "ip", "text"),
+                    ("other", "hosts", "ip", "text"), ("other", "users", "id", "bigint")]
+
+        def close(self):
+            closed.append("cursor")
+
+    class _Connection:
+        def cursor(self):
+            return _Cursor()
+
+        def close(self):
+            closed.append("connection")
+
+    asked = {"app.hosts": ["ip"], "other.users": ["id"], "bare": ["ip"], "app.none": []}
+    assert target_column_types(asked, connection_factory=_Connection) == {
+        "app.hosts": {"ip": "inet"}, "other.users": {"id": "bigint"}}
+    assert executed == [(COLUMN_TYPES_QUERY, {
+        "schemas": ["app", "other"], "tables": ["hosts", "users"], "columns": ["id", "ip"]})]
+    assert "information_schema.columns" in COLUMN_TYPES_QUERY
+    assert closed == ["cursor", "connection"]
+    # Nothing to ask for: no connection at all.
+    assert target_column_types({"bare": ["ip"]}, connection_factory=lambda: 1 / 0) == {}
+
+    def _down():
+        raise OSError("unreachable")
+
+    with pytest.raises(OSError):
+        target_column_types({"app.hosts": ["ip"]}, connection_factory=_down)

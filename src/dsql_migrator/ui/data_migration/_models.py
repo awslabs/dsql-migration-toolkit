@@ -2952,6 +2952,30 @@ def _inet_key_columns(table) -> "list[str]":
     return found
 
 
+def cdc_inet_key_columns(table_names: "Sequence[str]", *, inventory) -> "dict[str, list[str]]":
+    """``{table: [key column, ...]}`` for the tables of ``table_names`` (once, in order) whose
+    source primary key has an inet column (a domain over inet by its base type), in key
+    order. Pure; ``{}`` without an inventory."""
+    if inventory is None:
+        return {}
+    wanted = set(table_names)
+    tables = {t.name: t for t in getattr(inventory, "tables", None) or () if t.name in wanted}
+    found: "dict[str, list[str]]" = {}
+    for name in dict.fromkeys(table_names):
+        keys = _inet_key_columns(tables.get(name))
+        if keys:
+            found[name] = keys
+    return found
+
+
+def _applied_column_types(applied: "Mapping[str, object]", name: str) -> "dict[str, str]":
+    """``{column: type}`` of ``name``'s applied DDL (``{}`` without one)."""
+    from dsql_migrator.core.converter import parse_target_column_types
+
+    ddl = getattr(applied.get(name), "target_ddl", None)
+    return parse_target_column_types(ddl) if ddl else {}
+
+
 def cdc_inet_text_key_tables(
     table_names: "Sequence[str]",
     *,
@@ -2959,6 +2983,7 @@ def cdc_inet_text_key_tables(
     applied: "Optional[Mapping[str, object]]" = None,
     live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
     either: bool = False,
+    both: bool = False,
 ) -> "list[tuple[str, str, str]]":
     """``(table, key column, target type)`` for each primary-key column of the tables of
     ``table_names`` (once, in order) that is inet on the source (``inventory``; a domain over
@@ -2970,33 +2995,34 @@ def cdc_inet_text_key_tables(
     other by its applied DDL (``applied``, edits honoured); a table neither knows is not
     counted. ``either`` (before a Full load + CDC load, which may append into the table as it
     is or re-create it from the DDL) counts a key that either says is character, with the
-    catalog's type when it says so. Only a table with an inet key column has its DDL read,
-    so a schema without one costs a scan of its key columns.
+    catalog's type when it says so. ``both`` (after the load, judged by a catalog read that
+    may predate it: a Drop & reload re-created the table from the DDL, an append kept it)
+    counts a key the catalog has as character only when the applied DDL does not have it as
+    another type; where they disagree, only a read of the target now can tell
+    (``_cdc_ui._live_inet_text_key_notice``). Only a table with an inet key column has its
+    DDL read, so a schema without one costs a scan of its key columns.
     """
-    from dsql_migrator.core.converter import parse_target_column_types
-
-    if inventory is None:
-        return []
-    wanted = set(table_names)
-    tables = {t.name: t for t in getattr(inventory, "tables", None) or () if t.name in wanted}
     live = live_column_types or {}
     conversions = applied or {}
     found: "list[tuple[str, str, str]]" = []
-    for name in dict.fromkeys(table_names):
-        keys = _inet_key_columns(tables.get(name))
-        if not keys:
-            continue
+    for name, keys in cdc_inet_key_columns(table_names, inventory=inventory).items():
         held = live.get(name)
         ddl_types: "Optional[dict[str, str]]" = None
         for column in keys:
             live_type = held.get(column) if held is not None else None
             if held is not None and (not either or _is_character_type(live_type)):
-                if _is_character_type(live_type):
-                    found.append((name, column, str(live_type)))
+                if not _is_character_type(live_type):
+                    continue
+                if both:
+                    if ddl_types is None:
+                        ddl_types = _applied_column_types(conversions, name)
+                    planned = ddl_types.get(column)
+                    if planned is not None and not _is_character_type(planned):
+                        continue
+                found.append((name, column, str(live_type)))
                 continue
             if ddl_types is None:
-                ddl = getattr(conversions.get(name), "target_ddl", None)
-                ddl_types = parse_target_column_types(ddl) if ddl else {}
+                ddl_types = _applied_column_types(conversions, name)
             if _is_character_type(ddl_types.get(column)):
                 found.append((name, column, ddl_types[column]))
     return found

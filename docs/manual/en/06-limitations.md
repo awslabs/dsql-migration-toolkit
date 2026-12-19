@@ -686,8 +686,8 @@ it.
   DSQL can be read. A table version 0.1.591 or earlier created with such a column as
   `text` streams on any plugin until a **Drop & reload** re-creates it with the column's
   own type, except an `inet` primary key: Full Load and CDC write its host addresses
-  differently, so re-create such a table with the key as `inet` (with Full load + CDC, the
-  Start CDC section warns about such a key).
+  differently, so re-create such a table with the key as `inet` (with Full load + CDC,
+  Start CDC warns about such a key).
 - **PostgreSQL 17/18 sources — four version-specific edges (none block a migration).** PG
   13–18 are supported; 17 and 18 add four things to keep in mind:
   - **`interval` `infinity` / `-infinity`** (new in PG17): Aurora DSQL's `interval` input

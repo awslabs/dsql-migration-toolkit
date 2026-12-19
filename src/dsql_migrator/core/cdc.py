@@ -2864,8 +2864,8 @@ def network_type_unread_refusal(
 
 
 # The header of the warning that a PostgreSQL source's inet primary key is a character column
-# on Aurora DSQL (inet_text_key_warning): the Start CDC section and, before a Full load + CDC
-# load, the Full Load card.
+# on Aurora DSQL (inet_text_key_warning): after a Full load + CDC load, the Start CDC section
+# and its dialog; before it, the Full Load card.
 CDC_INET_TEXT_KEY_HEADER = "An inet primary key is stored as text on Aurora DSQL"
 
 # Where the pre-load warning found the key as text (inet_text_key_warning's ``text_in``).
@@ -2909,7 +2909,7 @@ def inet_text_key_warning(
     ``before_load`` words it for the Full Load card before a Full load + CDC load, with
     ``text_in`` saying where the key is text: ``"target"`` (the table on Aurora DSQL),
     ``"ddl"`` (the applied DDL the load creates it from) or ``"mixed"`` (some keys each).
-    Without it, for the Start CDC section, after the load.
+    Without it, for Start CDC (its section and its dialog), after the load.
     """
     listed = list(dict.fromkeys(_inet_text_key_entry(*entry) for entry in entries))
     if not listed:

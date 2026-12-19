@@ -149,6 +149,7 @@ from dsql_migrator.ui.data_migration._models import (
     cdc_network_type_tables,
     cdc_network_type_unconfirmed,
     cdc_network_type_unread,
+    cdc_inet_key_columns,
     cdc_inet_text_key_tables,
     applied_conversions_of,
     stored_exclusion_block_reason,
@@ -4201,7 +4202,9 @@ def _render_cdc_start_button(
     # ...and a PostgreSQL inet primary key that is text on Aurora DSQL: Full Load wrote its
     # host addresses as 1.2.3.4/32 and CDC writes 1.2.3.4, so CDC does not find those rows.
     # On every sink plugin (the network-type context reads no type where the plugin streams
-    # them, which is where this happens). A warning: CDC streams the table.
+    # them, which is where this happens), after a Full Load, where the catalog read and the
+    # applied DDL agree (the dialog reads the target for the rest). A warning: CDC streams
+    # the table.
     _inet_text_key = _inet_text_key_notice(
         migration_state, session, inventory, [t.name for t in _captured_now]
     )
@@ -5073,19 +5076,35 @@ def _network_type_context(
     }
 
 
+def _inet_text_key_judged(migration_state, session) -> bool:
+    """Do Start CDC's inet-key warnings (:func:`_inet_text_key_notice`,
+    :func:`_live_inet_text_key_notice`) judge this migration? Full load + CDC with a
+    PostgreSQL source (the netmask Full Load writes and CDC does not is what keeps CDC from
+    finding the row), once a Full Load has run (``job_id``): before it, the Full Load card's
+    pre-load warning, whose gate is the same ``job_id``, says it in the words for a load not
+    run yet."""
+    return (
+        getattr(migration_state, "migration_type", None) is MigrationType.FULL_LOAD_AND_CDC
+        and _cdc_source_type(session) is SourceType.POSTGRES
+        and getattr(migration_state, "job_id", None) is not None
+    )
+
+
 def _inet_text_key_notice(
     migration_state, session, inventory, names: "Sequence[str]"
 ) -> "Optional[tuple[str, str]]":
     """The Start CDC section's ``(header, body)`` about the captured ``names`` whose
-    PostgreSQL inet primary key is a character column on Aurora DSQL
-    (:func:`cdc_inet_text_key_tables`: the catalog read when it holds the table, else the
-    applied DDL), or ``None``. Full load + CDC only: the netmask Full Load writes and CDC
-    does not is what keeps CDC from finding the row. Read on every sink plugin. Pure apart
-    from the state reads."""
-    if (
-        getattr(migration_state, "migration_type", None) is not MigrationType.FULL_LOAD_AND_CDC
-        or _cdc_source_type(session) is not SourceType.POSTGRES
-    ):
+    PostgreSQL inet primary key is a character column on Aurora DSQL, or ``None``
+    (:func:`_inet_text_key_judged`). Read on every sink plugin. Pure apart from the state
+    reads.
+
+    Judged by the target catalog Evaluation or Schema Conversion read, which can predate the
+    load (a Drop & reload re-created the table from the applied DDL; an append kept it), so
+    only where that catalog and the applied DDL agree (:func:`cdc_inet_text_key_tables` with
+    ``both``), or by the DDL for a table the catalog does not hold. Where they disagree the
+    section says nothing and Start CDC's dialog reads the target
+    (:func:`_live_inet_text_key_notice`)."""
+    if not _inet_text_key_judged(migration_state, session):
         return None
     live_getter = getattr(migration_state, "live_target_column_types", None)
     return inet_text_key_warning(cdc_inet_text_key_tables(
@@ -5093,6 +5112,34 @@ def _inet_text_key_notice(
         inventory=inventory,
         applied=applied_conversions_of(migration_state),
         live_column_types=live_getter() if callable(live_getter) else None,
+        both=True,
+    ))
+
+
+def _live_inet_text_key_notice(
+    migration_state, session, inventory, names: "Sequence[str]"
+) -> "Optional[tuple[str, str]]":
+    """Start CDC's dialog's ``(header, body)`` about the captured ``names`` whose PostgreSQL
+    inet primary key is a character column on Aurora DSQL, judged by the LIVE target, or
+    ``None`` (:func:`_inet_text_key_judged`; no such key; no target). BLOCKING I/O, one
+    catalog query (``target_introspector.target_column_types``) over those key columns only:
+    the dialog runs it through ``run.io_bound``. Raises when the target cannot be read.
+
+    The Start section's judgement (:func:`_inet_text_key_notice`) cannot tell a table the
+    load re-created from one it appended into; this read can. A table the target does not
+    hold is not counted."""
+    from dsql_migrator.core.target_introspector import target_column_types
+
+    if not _inet_text_key_judged(migration_state, session):
+        return None
+    keys = cdc_inet_key_columns(names, inventory=inventory)
+    connect = _cdc_fk_connection_factory(session) if keys else None
+    if connect is None:
+        return None
+    return inet_text_key_warning(cdc_inet_text_key_tables(
+        names,
+        inventory=inventory,
+        live_column_types=target_column_types(keys, connection_factory=connect),
     ))
 
 
@@ -7579,6 +7626,8 @@ async def _open_cdc_start_dialog(
     fk_block = None
     # A captured table the deployed sink plugin cannot stream, judged by the live target.
     network_block: Optional[str] = None
+    # ...and a captured PostgreSQL inet primary key that is text there (a warning).
+    inet_key_notice: Optional[tuple] = None
     pg_objects_block: Optional[tuple] = None
     # The same gate for the Start the block's re-snapshot remedy would unlock (G25).
     pg_resnapshot_block: Optional[tuple] = None
@@ -7722,6 +7771,18 @@ async def _open_cdc_start_dialog(
                     _table_lock(migration_state, job_manager, session),
                     _network_names, _network_context,
                 )
+            # A captured PostgreSQL inet primary key that is text on Aurora DSQL, judged by the
+            # target as it is NOW (the same captured tables): the Start section cannot tell a
+            # table the load re-created from the DDL from one it appended into, and says
+            # nothing where the catalog read and the DDL disagree. A warning, never a hold;
+            # unknown says nothing. Blocking DSQL I/O -> run.io_bound.
+            try:
+                inet_key_notice = await run.io_bound(
+                    _live_inet_text_key_notice, migration_state, session, inventory,
+                    _network_names,
+                )
+            except Exception:  # noqa: BLE001 - advisory only; never block the dialog
+                inet_key_notice = None
             # MySQL: a recovery-mode start rebuilds Debezium's schema history from the
             # tables as they are NOW and reads OLDER binlog rows with it, so a captured
             # table changed since the start point breaks the stream -- loudly or SILENTLY.
@@ -7953,6 +8014,10 @@ async def _open_cdc_start_dialog(
         _render_cdc_overlay_changes(ui, overlay_changes)
         if network_block:
             _render_notice(ui, tone="error", header=CDC_NETWORK_TYPE_HEADER, body=network_block)
+        if inet_key_notice:
+            _render_notice(
+                ui, tone="warning", header=inet_key_notice[0], body=inet_key_notice[1]
+            )
         if pg_unread and not conn_blocker:
             # The publication/slot gate could not read the source (G25): Start stays enabled
             # -- a missing publication or slot stops the connector loudly -- but the checks
