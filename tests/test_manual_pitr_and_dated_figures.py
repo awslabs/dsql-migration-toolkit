@@ -12,7 +12,8 @@
   onto the generally available version (`MVR.2025.1`).
 - The ~20,000 rows/s of one key range was measured in October 2026, before Aurora DSQL's
   November 2026 storage upgrade: its first mention in each chapter (and in each of 7.1, 7.2
-  and 7.5) says so.
+  and 7.5) says so, and so does every README line that gives it (the Settings and config
+  texts are pinned in tests/test_p3_in_flight_caps.py).
 
 Fact pins over the flattened text (ja's has no spaces), so a re-wrap does not break them.
 """
@@ -23,7 +24,9 @@ import re
 
 import pytest
 
-from tests.test_g25_docs import LANGS, MANUAL, _flat, _has, _page
+from tests.test_g25_docs import LANGS, MANUAL, ROOT, _flat, _has, _page
+
+_README = {"en": "README.md", "ko": "README.ko.md", "ja": "README.ja.md"}
 
 _ROLLBACK = {"en": "### Rollback anchor", "ko": "### 롤백 앵커", "ja": "### ロールバックのアンカー"}
 _PITR = {
@@ -101,3 +104,15 @@ def test_the_one_key_range_figure_is_dated(lang) -> None:
         if end is not None:
             section = section.split(_flat(lang, end), 1)[0]
         assert _first_mention_is_dated(lang, section), (lang, start)
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_readme_dates_the_one_key_range_figure(lang) -> None:
+    # FAILS WITHOUT THE FIX: the environment-variable table's Batches per table row gave the
+    # figure undated, contradicting the manual it links to.
+    lines = [line for line in (ROOT / _README[lang]).read_text(encoding="utf-8").splitlines()
+             if "20,000" in line]
+    assert any(line.startswith("| `DSQL_MIGRATOR_FULL_LOAD_BATCH_PARALLELISM` |")
+               for line in lines), lang
+    for line in lines:
+        assert _has(lang, _flat(lang, line), _UPGRADE[lang]), (lang, line[:80])

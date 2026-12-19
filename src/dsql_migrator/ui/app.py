@@ -1161,10 +1161,12 @@ def _render_tuning_group_controls(group: str) -> None:
             body=(
                 "Each batch in flight holds one Aurora DSQL connection; a table also never "
                 "exceeds its Batches per table setting. A key range of an Aurora DSQL "
-                "table takes about 20,000 rows a second whatever the batches in flight, so "
-                "more batches only add commit latency and Aurora DSQL compute cost there; "
-                "the tool caps them. Tables in parallel is how many tables, or parts of a "
-                "large table, load at once."
+                "table takes about 20,000 rows a second whatever the batches in flight "
+                "(measured in October 2026, before Aurora DSQL's November 2026 storage "
+                "upgrade, which AWS says raises write throughput), so more batches only add "
+                "commit latency and Aurora DSQL compute cost there; the tool caps them. "
+                "Tables in parallel is how many tables, or parts of a large table, load at "
+                "once."
             ),
         )
 

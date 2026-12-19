@@ -764,6 +764,13 @@ def test_the_report_carries_each_tables_ranges_and_cap(mp) -> None:  # noqa: F81
 # ---------------------------------------------------------------------------
 
 
+# v0.1.593 A8: the ~20,000 rows/s of one key range was measured in October 2026, before
+# Aurora DSQL's November 2026 storage upgrade (which AWS says raises write throughput), so
+# every text that gives it says so, as the manual does.
+_DATED = ("(measured in October 2026, before Aurora DSQL's November 2026 storage upgrade, "
+          "which AWS says raises write throughput)")
+
+
 def test_the_settings_notice_names_the_caps_the_loader_applies(monkeypatch) -> None:
     ui = _FormUi()
     _render_tuning_tab("Full Load", ui)
@@ -776,9 +783,11 @@ def test_the_settings_notice_names_the_caps_the_loader_applies(monkeypatch) -> N
     assert "at least 4" not in blob
     assert "4 per key range" not in blob
     # The live measurement: one key range writes about 20K rows/s however many batches are
-    # in flight; more of them only cost commit latency and Aurora DSQL compute.
+    # in flight; more of them only cost commit latency and Aurora DSQL compute. It is dated
+    # (v0.1.593 A8): it was measured before the November 2026 storage upgrade, so it is no
+    # standing limit of Aurora DSQL.
     assert ("A key range of an Aurora DSQL table takes about 20,000 rows a second "
-            "whatever the batches in flight") in blob
+            f"whatever the batches in flight {_DATED}") in blob
     assert "only add commit latency and Aurora DSQL compute cost" in blob
     # The seams (one-image A/Bs) are what the loader applies, so the notice follows them;
     # the floor is not a seam.
@@ -811,13 +820,13 @@ def test_the_knob_descriptions_name_the_caps_not_the_product() -> None:
     assert "at most 128" in batches
     # What more in flight costs, as measured live: commit latency and compute, no rows/s --
     # and not more OCC (40001) conflicts, which the description used to claim.
-    assert "about 20,000 rows a second whatever the batches in flight" in batches
+    assert f"about 20,000 rows a second whatever the batches in flight {_DATED}" in batches
     assert "commit latency and Aurora DSQL compute cost" in batches
     assert "40001" not in batches and "collision" not in batches
     shards = fields["full_load_reader_shards"].description
     shards_help = {k.field: k for k in TUNABLE_KNOBS}["full_load_reader_shards"].help_text
     for text in (shards, shards_help):
-        assert "one key range of a table at about 20,000 rows a second" in text
+        assert f"one key range of a table at about 20,000 rows a second {_DATED}" in text
         assert "commits a second" not in text
     assert "parts of a large table" in tables and "at most 128 per run" in tables
     assert "x full_load_batch_parallelism" not in tables
