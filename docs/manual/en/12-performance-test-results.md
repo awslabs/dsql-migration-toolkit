@@ -48,7 +48,9 @@ Aurora DSQL (sub-millisecond network RTT).
 ### What drives throughput
 
 - **Key ranges, not batches in flight.** Aurora DSQL writes one key range of a table at
-  about 20,000 rows/s whatever is in flight, so a large table goes faster only with its
+  about 20,000 rows/s whatever is in flight (measured in October 2026, before Aurora
+  DSQL's November 2026 storage upgrade, which AWS says raises write throughput, most for a
+  table whose primary key always increases), so a large table goes faster only with its
   writes spread over key ranges, which the loader does by default
   ([§7.2](07-performance-and-tuning.md#72-tuning-parallelism)). Against one range per
   table, the 150M-row table loaded about 10× faster on PostgreSQL and 8× on MySQL in parts

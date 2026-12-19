@@ -51,7 +51,10 @@ each; only where the tool *process* runs differs.
 - A target **Amazon Aurora DSQL** cluster in the **same AWS region** as the tool. DSQL has
   no password: you give the tool the cluster **endpoint** and your AWS identity (which must
   be allowed to connect to that cluster), and it mints the short-lived IAM tokens itself,
-  renewing each before it expires.
+  renewing each before it expires. Use a cluster on Aurora DSQL's generally available
+  version (PostgreSQL 16, `MVR.2025.1`). The PostgreSQL 18 preview (`MVR.2026.1`) runs only
+  on an ephemeral cluster, which has no backups or point-in-time recovery and is deleted
+  with its data within 7 days: use it for a trial run only, never as a migration's target.
 
 **For running locally**
 

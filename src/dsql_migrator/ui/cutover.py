@@ -3176,7 +3176,11 @@ def _render_cutover_section(
 
         # Rollback caveat: once the app writes to DSQL, those rows exist only there
         # (this tool does not replicate DSQL -> MySQL), so keep the source as a
-        # read-only rollback anchor until sign-off.
+        # read-only rollback anchor until sign-off. Point-in-time recovery is off by
+        # default on Aurora DSQL and its window opens only when it is turned on, so the
+        # notice says to turn it on (or take an AWS Backup) before the repoint: a restore
+        # is a new cluster, which undoes a bad change on the target but is no way back to
+        # the source.
         render_notice(
             ui,
             tone="info",
@@ -3187,7 +3191,12 @@ def _render_cutover_section(
                 "rollback is trivial — the source is untouched and still authoritative. "
                 "After the application writes to DSQL, those new rows live only on "
                 f"DSQL (this tool replicates {source_engine} -> DSQL, not the reverse), "
-                "so rolling back then means reconciling them yourself first."
+                "so rolling back then means reconciling them yourself first. "
+                "Turn on point-in-time recovery for the Aurora DSQL cluster before you "
+                "repoint (it is off by default, and its recovery window starts when you "
+                "turn it on), or back the cluster up with AWS Backup: a restore creates a "
+                "new cluster with a new endpoint, so it undoes a bad change on Aurora DSQL, "
+                "but it does not take you back to the source."
             ),
         )
 

@@ -173,8 +173,8 @@ _ANCHOR_4_4 = {
 # What each part of 10.3 must now say.
 _RUNBOOK = {
     "en": {
-        "intro": "plus one task the screen does not list: re-creating the triggers, which the "
-        "tool does not migrate.",
+        "intro": "plus one task the screen does not list: re-creating the triggers, functions "
+        "and procedures, which the tool does not migrate.",
         "full-load-only": "A reload drops the table's triggers too, which the Cut over step "
         "does not list (the tool migrates none): re-create them after the reload",
         "full-load-only-repoint": "**Create the triggers before you repoint.** The Cut over "
@@ -187,8 +187,8 @@ _RUNBOOK = {
         ),
     },
     "ko": {
-        "intro": "화면에는 없는 작업 하나를 더한 것입니다: 도구가 마이그레이션하지 않는 트리거를 "
-        "다시 만드는 일입니다.",
+        "intro": "화면에는 없는 작업 하나를 더한 것입니다: 도구가 마이그레이션하지 않는 트리거, "
+        "함수, 프로시저를 다시 만드는 일입니다.",
         "full-load-only": "다시 적재하면 테이블의 트리거도 함께 사라집니다. Cut over 단계는 이를 "
         "안내하지 않으니",
         "full-load-only-repoint": "**애플리케이션을 전환하기 전에 트리거를 만드세요.** Cut over "
@@ -202,8 +202,8 @@ _RUNBOOK = {
         ),
     },
     "ja": {
-        "intro": "画面には載っていない作業を 1 つ加えたものです: ツールが移行しないトリガーの"
-        "作り直しです。",
+        "intro": "画面には載っていない作業を 1 つ加えたものです: ツールが移行しないトリガー、"
+        "関数、プロシージャの作り直しです。",
         "full-load-only": "再ロードするとテーブルのトリガーも一緒に消えますが、Cut over ステップは"
         "これを示しません",
         "full-load-only-repoint": "**再ポイントする前にトリガーを作成する。** Cut over ステップは"
@@ -215,6 +215,18 @@ _RUNBOOK = {
             "有効にします (`ENABLE TRIGGER`",
         ),
     },
+}
+
+
+# v0.1.593 A8: both runbooks also name the functions and procedures (the tool migrates no
+# routine either), and when each must exist: a trigger's function before its trigger.
+_ROUTINES = {
+    "en": "Also create the functions and procedures the application calls (a routine any time "
+    "before its callers, a trigger's function before its trigger).",
+    "ko": "애플리케이션이 호출하는 함수와 프로시저도 만드세요(루틴은 그것을 호출하는 쪽보다 먼저라면 "
+    "언제든, 트리거의 함수는 그 트리거보다 먼저).",
+    "ja": "アプリケーションが呼び出す関数とプロシージャも作成します (ルーチンは呼び出し側より前なら"
+    "いつでも、トリガーの関数はそのトリガーより前に)。",
 }
 
 
@@ -257,12 +269,14 @@ def test_the_runbooks_say_to_re_create_triggers_and_that_the_screen_does_not(
     step4 = full_load_only.split(" 4. **" if language != "ja" else "4.**", 1)[1]
     step4 = step4.split(" 5. **" if language != "ja" else "5.**", 1)[0]
     assert _has(language, step4, expected["full-load-only-repoint"]), (language, step4[-400:])
+    assert _has(language, step4, _ROUTINES[language]), (language, step4[-400:])
     # Full Load + CDC: in step 5 (after the final drain and validation, before step 6's
     # teardown), linking section 4.4.
     step5 = with_cdc.split(" 5. **" if language != "ja" else "5.**", 1)[1]
     step5 = step5.split(" 6. **" if language != "ja" else "6.**", 1)[0]
     for phrase in expected["cdc"]:
         assert _has(language, step5, phrase), (language, phrase)
+    assert _has(language, step5, _ROUTINES[language]), (language, step5[-400:])
     assert f"({_flat(language, _ANCHOR_4_4[language])})" in step5, language
 
 

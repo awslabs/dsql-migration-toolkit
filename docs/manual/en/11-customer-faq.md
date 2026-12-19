@@ -147,7 +147,9 @@ and [Chapter 7 §7.2](07-performance-and-tuning.md#72-tuning-parallelism).
 **Q11. Why does raising parallelism sometimes not speed things up?**
 
 Because DSQL distributes storage **by primary key**, and writes into one key range of a
-table run at about 20,000 rows/s whatever the batch size or the batches in flight: more
+table run at about 20,000 rows/s whatever the batch size or the batches in flight
+(measured in October 2026, before Aurora DSQL's November 2026 storage upgrade, which AWS
+says raises write throughput, most for a table whose primary key always increases): more
 in flight only waits there, adding commit latency and cost. What scales is spreading a
 table's writes over key ranges, which the Full Load does for a large table by default; on
 MySQL the task's CPU (about one core per table loading at once) can be the limit too
@@ -440,7 +442,9 @@ Yes, if you plan it. Keep the source **frozen (read-only), not dropped** until y
 signed off on DSQL — before you repoint, rollback is trivial (the source is untouched and
 authoritative). **After** the application writes to DSQL, those new rows live **only** on
 DSQL (this tool replicates source → DSQL, **not** the reverse), so rolling back then means
-reconciling them yourself. Decide your rollback rule *before* you cut over.
+reconciling them yourself. Decide your rollback rule *before* you cut over. Before you
+repoint, turn on point-in-time recovery for the Aurora DSQL cluster (off by default) or
+back it up with AWS Backup; a restore creates a new cluster with a new endpoint.
 
 **Q29. What credentials and permissions are needed, and how is my data protected?**
 

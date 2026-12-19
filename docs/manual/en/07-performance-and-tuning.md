@@ -31,7 +31,7 @@ it:
 |---|---|
 | Write conflicts are detected at commit, and the losing transaction fails with `40001` (there are no row locks) | Keeps every write transaction small and idempotent (a Full Load batch or CDC chunk is at most 3,000 rows, written by primary key), so a re-run is cheap and safe |
 | A transaction holds at most 3,000 rows and 10 MiB, runs at most 5 minutes, and carries one DDL | Batches to at most 3,000 rows and an 8 MiB byte budget, and runs one DDL per transaction |
-| Storage is partitioned by primary key, so a primary-key-ordered stream of inserts goes to one key range at a time: measured, about 20,000 rows/s whatever the batch size or the batches in flight | Reads a large table in primary-key ranges, so its writes go to several key ranges at once, and caps the batches in flight at 2 per key range (never fewer than 4 per table or part unless *Batches per table* is lower) and 128 per run: more would only wait (§7.2) |
+| Storage is partitioned by primary key, so a primary-key-ordered stream of inserts goes to one key range at a time (in October 2026 measurements, before Aurora DSQL's November 2026 storage upgrade, about 20,000 rows/s whatever the batch size or the batches in flight) | Reads a large table in primary-key ranges, so its writes go to several key ranges at once, and caps the batches in flight at 2 per key range (never fewer than 4 per table or part unless *Batches per table* is lower) and 128 per run: more would only wait (§7.2) |
 | `CREATE INDEX ASYNC` builds an index in the background | Creates a table's secondary indexes while it is empty, before any row: Schema Conversion's apply does, and a **Drop & reload** does again and waits up to 10 minutes for the builds before loading. Measured, an index builds far faster on the empty table, so the load and its index builds end sooner (§7.5) |
 | IAM tokens last about 15 minutes, and connections end after 60 | Renews the token before it expires, and at once if Aurora DSQL refuses it, so an hours-long load or CDC stream never stalls on authentication |
 | There is no logical-replication slot to target | Copies with its own bulk loader (keyset streaming: resumable, bounded memory), then streams changes through Debezium → MSK → a custom sink; Kafka buffers the changes, so the sink can fall behind during a conflict burst without losing events |
@@ -115,7 +115,9 @@ measurements in §7.5.
 | `DSQL_MIGRATOR_FULL_LOAD_SHARD_MIN_ROWS` | 1000000 | — | A table must have at least this many (estimated) rows to be split (automatic also needs 5,000,000); smaller tables use one reader. |
 
 > **Key ranges: why they help, and what they cost.** Aurora DSQL writes one key range of a
-> table at about 20,000 rows/s whatever the batch size or the batches in flight, so a
+> table at about 20,000 rows/s whatever the batch size or the batches in flight (measured
+> in October 2026, before Aurora DSQL's November 2026 storage upgrade, which AWS says
+> raises write throughput, most for a table whose primary key always increases), so a
 > large table loads faster with its writes spread over several key ranges (a 150M-row
 > PostgreSQL table in 32 ranges loaded at about 205,000 rows/s, §7.5). How the ranges are
 > read depends on the source:
@@ -422,8 +424,10 @@ What they, and smaller runs on a 4 vCPU task with `db.r7g.large` sources, show:
 
 - **One key range is the wall, not the batches.** One primary-key-ordered stream into a
   table took about 20,000 rows/s with 8 or 32 batches in flight and with 3,000-row batches
-  alike; more in flight only raised Aurora DSQL's commit latency (26 ms at a light load,
-  0.7 s at 8 in flight, 3 s at 32) and its compute cost (`ComputeDPU`, about 4×) at the
+  alike (measured in October 2026, before Aurora DSQL's November 2026 storage upgrade,
+  which AWS says raises write throughput, most for a table whose primary key always
+  increases); more in flight only raised Aurora DSQL's commit latency (26 ms at a light
+  load, 0.7 s at 8 in flight, 3 s at 32) and its compute cost (`ComputeDPU`, about 4×) at the
   same rows/s. An 80M-row PostgreSQL table read in 31–32 key ranges, two per process,
   loaded at about 150,000 rows/s with 2 batches in flight per range as with 4, at about
   half the commit latency (1.4–1.6 s against 2.8 s) and half the `ComputeDPU` (`TotalDPU`

@@ -90,7 +90,7 @@ for CDC, the dead-letter check in
 [§5.5](05-validation.md#55-cdc-dead-letters-and-cut-over) and the source schema re-check
 in [§5.7](05-validation.md#57-source-schema-changes-and-cut-over) clear); below is the
 same guidance for each path, plus one task the screen does not list: re-creating the
-triggers, which the tool does not migrate.
+triggers, functions and procedures, which the tool does not migrate.
 
 ### Full Load only (a short maintenance freeze)
 
@@ -118,7 +118,9 @@ lasts the length of the load + validation.
    password). Smoke-test the critical read/write paths.
    - **Create the triggers before you repoint.** The Cut over step does not list this: the
      tool migrates no trigger, so you create them on Aurora DSQL yourself, now that the load
-     is done (with any a reload in step 2 dropped).
+     is done (with any a reload in step 2 dropped). Also create the functions and
+     procedures the application calls (a routine any time before its callers, a trigger's
+     function before its trigger).
 5. **Lift the freeze** — the application is now live on DSQL.
 
 ### Full Load + CDC (near-zero-downtime)
@@ -171,6 +173,8 @@ shrinks to just the final drain + smoke test.
      final drain, or `ENABLE TRIGGER` the ones you created disabled
      ([§4.4](04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path)).
      A trigger that exists while CDC writes does again what the copied rows already hold.
+     Also create the functions and procedures the application calls (a routine any time
+     before its callers, a trigger's function before its trigger).
 6. **Tear the CDC pipeline down LAST** — click **Start over (top right)** → *Delete all
    CDC infrastructure*. It ends replication, stops MSK / MSK Connect / NAT cost, and
    clears the old stack (a future fresh Full Load or CDC needs it removed before it can
@@ -182,7 +186,11 @@ Decide your rollback rule *before* you cut over. Until you've signed off on DSQL
 MySQL source **frozen (read-only), not dropped**. Before you repoint, rollback is trivial
 — the source is untouched and still authoritative. After the application writes to DSQL,
 those new rows live **only** on DSQL (this tool replicates MySQL → DSQL, **not** the
-reverse), so rolling back then means reconciling them yourself first.
+reverse), so rolling back then means reconciling them yourself first. Turn on
+point-in-time recovery for the Aurora DSQL cluster before you repoint (it is off by
+default, and its recovery window starts when you turn it on), or back the cluster up with
+AWS Backup: a restore creates a new cluster with a new endpoint, so it undoes a bad change
+on Aurora DSQL, but it does not take you back to the source.
 
 ---
 

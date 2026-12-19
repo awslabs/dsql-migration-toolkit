@@ -685,6 +685,28 @@ def test_the_runbook_names_each_standalone_sequence_with_its_source_read_and_set
     assert acks and "standalone sequences left to the operator: 1" in acks[0]
 
 
+@pytest.mark.parametrize("postgres", [True, False])
+@pytest.mark.parametrize("mtype", [MigrationType.FULL_LOAD_ONLY, MigrationType.FULL_LOAD_AND_CDC])
+def test_the_rollback_notice_says_to_turn_on_point_in_time_recovery_before_the_repoint(
+        monkeypatch, mtype, postgres) -> None:
+    # FAILS WITHOUT THE FIX (v0.1.593 A8): the rollback notice named only the frozen source,
+    # and Aurora DSQL's point-in-time recovery is off by default with a window that opens
+    # only when it is turned on -- so a bad change on the target after the repoint had no
+    # restore point unless the reader had turned it on (or taken an AWS Backup) beforehand.
+    body, _runner = _standalone_screen(monkeypatch, mtype, postgres=postgres)
+    lines = body.split("\n")
+    header = "Keep the source as your rollback anchor"
+    notice = lines[lines.index(header) + 1]
+    assert "reconciling them yourself first" in notice  # the notice's own body
+    assert (
+        "Turn on point-in-time recovery for the Aurora DSQL cluster before you repoint (it is "
+        "off by default, and its recovery window starts when you turn it on), or back the "
+        "cluster up with AWS Backup" in notice
+    )
+    assert "a restore creates a new cluster with a new endpoint" in notice
+    assert "it does not take you back to the source" in notice
+
+
 def test_the_cdc_step_four_says_it_advances_identity_sequences_only(monkeypatch) -> None:
     body, _runner = _standalone_screen(monkeypatch, MigrationType.FULL_LOAD_AND_CDC)
     assert "advances any auto-generated / identity key sequence" not in body

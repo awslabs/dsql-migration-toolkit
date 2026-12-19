@@ -424,8 +424,10 @@ table unticked after the load is left as is on Aurora DSQL and no longer holds t
 Tables load in parallel, each in its own worker process, so a Full Load can use up to 16
 vCPUs of the task it runs on. `table_parallelism` (*Tables in parallel*) sets how many
 workers run at once. A large table is also read in primary-key ranges, because Aurora DSQL
-writes one key range of a table at about 20,000 rows/s: spread over several, its writes go
-faster ([§7.2](07-performance-and-tuning.md#72-tuning-parallelism)).
+writes one key range of a table at about 20,000 rows/s (measured in October 2026, before
+Aurora DSQL's November 2026 storage upgrade, which AWS says raises write throughput, most
+for a table whose primary key always increases): spread over several, its writes go faster
+([§7.2](07-performance-and-tuning.md#72-tuning-parallelism)).
 
 ### How it works
 
