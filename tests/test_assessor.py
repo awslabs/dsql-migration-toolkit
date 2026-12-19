@@ -2216,6 +2216,47 @@ def test_the_view_finding_names_the_real_constructs_not_internal_tokens() -> Non
 
     (call,) = MySqlViewConversionRule().evaluate(inventory)
     assert "SLEEP()" in call.risk, call.risk
+    # A call the conversion does not translate still needs the DDL edited.
+    assert "Rewrite the view's target DDL" in call.recommendation, call.recommendation
+
+
+def test_a_view_lock_the_conversion_rewrote_is_not_sent_back_to_be_rewritten() -> None:
+    """Schema Conversion writes a view's LOCK IN SHARE MODE as FOR UPDATE, which Aurora DSQL
+    runs, and says so; Evaluation paired that note with "Rewrite the view's target DDL ...,
+    or re-create the view by hand", contradicting VIEW_UNSUPPORTED_SQL on the same view."""
+    from dsql_migrator.core.assessor import MySqlViewConversionRule, ViewCompatibilityRule
+    from dsql_migrator.core.models import SourceInventory, TableDef, ViewDef
+
+    inventory = SourceInventory(
+        tables=[
+            TableDef(
+                name="shop.orders",
+                columns=[ColumnDef(name="id", mysql_type="bigint")],
+                primary_key=["id"],
+            )
+        ],
+        views=[
+            ViewDef(
+                name="shop.v_orders",
+                definition=(
+                    "select `orders`.`id` AS `id` from `orders` where `orders`.`id` = 1 "
+                    "lock in share mode"
+                ),
+            )
+        ],
+    )
+    findings = [
+        *ViewCompatibilityRule().evaluate(inventory),
+        *MySqlViewConversionRule().evaluate(inventory),
+    ]
+    assert {f.rule_id for f in findings} == {"VIEW_UNSUPPORTED_SQL", "VIEW_NOT_CONVERTED"}
+    for f in findings:
+        assert "Rewrite the view's target DDL" not in f.recommendation, f.recommendation
+        assert "re-create the view by hand" not in f.recommendation, f.recommendation
+    (note,) = [f for f in findings if f.rule_id == "VIEW_NOT_CONVERTED"]
+    assert "written FOR UPDATE" in note.risk, note.risk
+    assert "applies as converted" in note.recommendation, note.recommendation
+    assert "40001" in note.recommendation and "FOR KEY SHARE" in note.recommendation
 
 
 def test_the_numeric_precision_rule_uses_dsqls_documented_maximum() -> None:

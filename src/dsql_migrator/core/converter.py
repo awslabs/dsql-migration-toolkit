@@ -107,6 +107,7 @@ from dsql_migrator.core.source_time_zone import SourceZone, resolve_source_zone
 # import ...` resolve unchanged.
 from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     MYSQL_EXPRESSION_DIALECT,
+    VIEW_LOCK_REWRITTEN_NOTE,
     _ANONYMOUS_AGGREGATES,
     _ARGUMENT_SCALED,
     _ARITHMETIC,

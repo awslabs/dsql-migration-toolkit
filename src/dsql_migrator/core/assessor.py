@@ -2540,6 +2540,16 @@ class ViewDefinitionUnreadableRule(Rule):
         return findings
 
 
+# The advice for the view note on a LOCK IN SHARE MODE the conversion wrote FOR UPDATE
+# (VIEW_LOCK_REWRITTEN_NOTE): the DDL needs no edit, as VIEW_UNSUPPORTED_SQL says too.
+_VIEW_LOCK_REWRITTEN_ADVICE = (
+    "The view applies as converted: the conversion already writes FOR UPDATE, which Aurora "
+    "DSQL runs. Have the application retry the whole transaction on SQLSTATE 40001; where "
+    "only the row's existence with the same key matters, you can write FOR KEY SHARE in the "
+    "view's target DDL instead."
+)
+
+
 class MySqlViewConversionRule(Rule):
     """Grade a MySQL view by what Schema Conversion does with it: a body it cannot convert
     (the conversion leaves a placeholder), or one calling a function it leaves untranslated
@@ -2550,7 +2560,7 @@ class MySqlViewConversionRule(Rule):
     rule_id = "VIEW_NOT_CONVERTED"
 
     def evaluate(self, inventory: SourceInventory) -> list[Finding]:
-        from dsql_migrator.core.converter import SchemaConverter
+        from dsql_migrator.core.converter import VIEW_LOCK_REWRITTEN_NOTE, SchemaConverter
         from dsql_migrator.core.source_time_zone import resolve_source_zone
 
         # In the source's time zone, as Schema Conversion converts each view (G149): under
@@ -2578,7 +2588,10 @@ class MySqlViewConversionRule(Rule):
                         classification=warning.classification,
                         risk=warning.message,
                         recommendation=(
-                            "Rewrite the view's target DDL in Schema Conversion before "
+                            # What the conversion already did: the view applies as written.
+                            _VIEW_LOCK_REWRITTEN_ADVICE
+                            if warning.message == VIEW_LOCK_REWRITTEN_NOTE
+                            else "Rewrite the view's target DDL in Schema Conversion before "
                             "applying, or re-create the view by hand after the load."
                         ),
                         effort=EffortLevel.MEDIUM,

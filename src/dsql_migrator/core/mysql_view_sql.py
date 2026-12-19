@@ -5116,6 +5116,16 @@ def _mysql_select_options(select: exp.Expression) -> "list[str]":
     return notes
 
 
+# The view note for a rewritten LOCK IN SHARE MODE. It reports what the conversion did, so
+# Evaluation (VIEW_NOT_CONVERTED) gives it its own advice, not "rewrite the view's DDL".
+VIEW_LOCK_REWRITTEN_NOTE = (
+    "MySQL's LOCK IN SHARE MODE (FOR SHARE) in this view is written FOR UPDATE, because "
+    "Aurora DSQL does not support FOR SHARE: a transaction that reads the view commits only "
+    "if none of the rows it read changed before its COMMIT, and two transactions that read "
+    "the same row through it now conflict (SQLSTATE 40001; retry the whole transaction)."
+)
+
+
 def rewrite_unsupported_lock_strength(lock: exp.Lock) -> Optional[str]:
     """A row lock Aurora DSQL does not support written ``FOR UPDATE``, in place: ``FOR
     SHARE`` (MySQL's ``LOCK IN SHARE MODE``) and ``FOR NO KEY UPDATE``, which it refuses
@@ -5232,13 +5242,7 @@ def _mysql_view_conversion(
         # SELECT from it fails (0A000), so the view's lock is written FOR UPDATE.
         locks = list(select.find_all(exp.Lock))
         if [lock for lock in locks if rewrite_unsupported_lock_strength(lock)]:
-            issues.append(
-                "MySQL's LOCK IN SHARE MODE (FOR SHARE) in this view is written FOR UPDATE, "
-                "because Aurora DSQL does not support FOR SHARE: a transaction that reads the "
-                "view commits only if none of the rows it read changed before its COMMIT, and "
-                "two transactions that read the same row through it now conflict (SQLSTATE "
-                "40001; retry the whole transaction)."
-            )
+            issues.append(VIEW_LOCK_REWRITTEN_NOTE)
         # MySQL stores a HAVING name by its alias (having (`total` > 1000)), which Aurora
         # DSQL never resolves there.
         issues.extend(inline_having_aliases(select))

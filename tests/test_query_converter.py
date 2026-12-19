@@ -352,13 +352,35 @@ def test_for_update_of_list_is_kept(source: str, sql: str) -> None:
         ("SELECT id FROM t UNION SELECT id FROM u FOR UPDATE", "in a UNION, INTERSECT or EXCEPT"),
         ("(SELECT id FROM t FOR UPDATE) UNION (SELECT id FROM u)", "in a UNION, INTERSECT or EXCEPT"),
         ("SELECT a.id FROM t a JOIN (SELECT k, COUNT(*) AS c FROM u GROUP BY k) s ON s.k = a.id "
-         "FOR UPDATE", "a window function or a UNION (s)"),
+         "FOR UPDATE", "a UNION or an outer join (s)"),
         ("SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id FOR UPDATE",
          "nullable side of an outer join (b)"),
         ("SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id FOR UPDATE OF b",
          "nullable side of an outer join (b)"),
         ("SELECT a.id FROM t a RIGHT JOIN u b ON b.k = a.id FOR UPDATE",
          "nullable side of an outer join (a)"),
+        # A parenthesized join's own outer join (c is on its nullable side).
+        ("SELECT a.id FROM t a JOIN (u b LEFT JOIN v c ON c.k = b.id) ON b.id = a.id FOR UPDATE",
+         "nullable side of an outer join (c)"),
+        # A lock without an OF list is pushed down into s, and reaches c.
+        ("SELECT a.id FROM t a JOIN (SELECT b.id FROM u b LEFT JOIN v c ON c.k = b.id) s "
+         "ON s.id = a.id FOR UPDATE", "a UNION or an outer join (s)"),
+        # A LATERAL derived table is locked as any other.
+        ("SELECT * FROM t JOIN LATERAL (SELECT k, COUNT(*) FROM u WHERE u.k = t.id GROUP BY k) s "
+         "ON TRUE FOR UPDATE", "a UNION or an outer join (s)"),
+        # A WHERE that does not need b's row (IS NULL, COALESCE, an OR with another table's
+        # test) leaves the join outer.
+        ("SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE b.x IS NULL FOR UPDATE",
+         "nullable side of an outer join (b)"),
+        ("SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE COALESCE(b.x, 0) = 1 FOR UPDATE",
+         "nullable side of an outer join (b)"),
+        ("SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE b.x = 1 OR a.x = 1 FOR UPDATE",
+         "nullable side of an outer join (b)"),
+        ("SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE b.x <=> 1 FOR UPDATE",
+         "nullable side of an outer join (b)"),
+        # The WHERE needs b's row, not c's.
+        ("SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id LEFT JOIN v c ON c.k = b.id "
+         "WHERE b.x = 1 FOR UPDATE", "nullable side of an outer join (c)"),
     ],
 )
 def test_mysql_lock_refused_as_written(sql: str, says: str) -> None:
@@ -404,13 +426,69 @@ def test_mysql_lock_refusal_names_the_rewrite() -> None:
         "SELECT id FROM t WHERE status = 'open' LIMIT 10 FOR UPDATE",
         "SELECT * FROM (SELECT id FROM t WHERE id = 1 FOR UPDATE) s",
         "SELECT COUNT(*) FROM (SELECT id FROM t WHERE status = 'open' FOR UPDATE) s",
+        "SELECT a.id FROM t a JOIN (u b LEFT JOIN v c ON c.k = b.id) ON b.id = a.id "
+        "FOR UPDATE OF a, b",
+        "SELECT * FROM t JOIN LATERAL (SELECT k, COUNT(*) FROM u WHERE u.k = t.id GROUP BY k) s "
+        "ON TRUE FOR UPDATE OF t",
+        "SELECT * FROM t JOIN LATERAL (SELECT k FROM u WHERE u.k = t.id) s ON TRUE FOR UPDATE",
+        # An outer join PostgreSQL plans as an inner one: a condition above it needs the
+        # nullable side's row (reduce_outer_joins runs before the lock is checked).
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE b.x = 1 FOR UPDATE",
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE b.x IS NOT NULL FOR UPDATE",
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE b.x IN (1, 2) AND a.x > 0 "
+        "FOR UPDATE",
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE b.x = 1 OR b.k = 2 FOR UPDATE",
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE NOT (b.x = 1) FOR UPDATE",
+        "SELECT a.id FROM t a RIGHT JOIN u b ON b.k = a.id WHERE a.x > 1 FOR UPDATE",
+        "SELECT a.id FROM t a FULL JOIN u b ON b.k = a.id WHERE a.x > 1 AND b.x > 1 FOR UPDATE",
+        # c's row is needed, so is b's (c's inner join needs it in its ON).
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id LEFT JOIN v c ON c.k = b.id "
+        "WHERE c.x = 1 FOR UPDATE",
+        "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id JOIN v c ON c.k = b.id FOR UPDATE",
+        "SELECT a.id FROM t a JOIN (SELECT b.id FROM u b LEFT JOIN v c ON c.k = b.id "
+        "WHERE c.x = 1) s ON s.id = a.id FOR UPDATE",
     ],
 )
 def test_mysql_lock_not_refused(sql: str) -> None:
-    """What PostgreSQL accepts (live-probed): an aggregate in a nested query, an OF list that
-    leaves out the derived table or the nullable side, a LIMIT, a lock inside a subquery."""
+    """What PostgreSQL accepts (live-probed, and the outer-join, parenthesized-join and LATERAL
+    shapes checked on PostgreSQL 16, whose locking rules Aurora DSQL follows): an aggregate in
+    a nested query, an OF list that leaves out the derived table or the nullable side, a
+    LIMIT, a lock inside a subquery, an outer join a condition above it makes inner."""
     (warning,) = _lock_warnings(_convert_as("mysql", sql))
     assert warning.code == CODE_ROW_LOCK_OCC
+
+
+def _suggested_of(message: str) -> str:
+    """The OF list a ROW_LOCK_REFUSED note tells the user to write."""
+    import re
+
+    found = re.search(r"relies on \(([^)]*)\)", message) or re.search(
+        r"write FOR UPDATE OF (.+?), and if", message
+    )
+    assert found, message
+    return found.group(1)
+
+
+@pytest.mark.parametrize("of", ["", " OF a, b", " OF a, s"])
+def test_mysql_lock_refusal_suggests_an_of_list_that_runs(of: str) -> None:
+    """A derived table that aggregates (s) and an outer join (b) in one query: each refusal
+    suggested an OF list the other refuses (OF a, b, then OF a, s), sending the user back and
+    forth. The OF list it suggests now runs (on PostgreSQL 16 too)."""
+    base = (
+        "SELECT a.id FROM t a JOIN (SELECT k, COUNT(*) AS c FROM u GROUP BY k) s ON s.k = a.id "
+        "LEFT JOIN v b ON b.id = a.id FOR UPDATE"
+    )
+    (warning,) = _lock_warnings(_convert_as("mysql", base + of))
+    assert warning.code == CODE_ROW_LOCK_REFUSED
+    suggested = _suggested_of(warning.message)
+    assert suggested == "a", warning.message
+    (after,) = _lock_warnings(_convert_as("mysql", f"{base} OF {suggested}"))
+    assert after.code == CODE_ROW_LOCK_OCC, after.message
+    if not of:
+        # b is left out of the OF list for being on the nullable side, and the note says so.
+        assert "joined rows of b, which are on the nullable side of an outer join" in (
+            warning.message
+        )
 
 
 def test_pg_source_lock_is_not_refusal_checked() -> None:
