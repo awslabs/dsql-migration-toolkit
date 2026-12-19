@@ -880,7 +880,10 @@ def trigger_finding_texts(*, is_postgres: bool) -> tuple[str, str]:
 
     Aurora DSQL supports triggers with a PL/pgSQL trigger function, so the trigger is
     re-created by hand: a MySQL one is rewritten, a PostgreSQL one can usually be re-created
-    from its definition. A PostgreSQL trigger that fires on TRUNCATE has texts of its own
+    from its definition. The trigger's function is graded on its own only when the routine
+    collector lists it; one it does not (extension-owned, or in a schema outside the
+    sweep) is covered by a sentence of the PostgreSQL advice, since it does not exist on
+    Aurora DSQL either. A PostgreSQL trigger that fires on TRUNCATE has texts of its own
     (:func:`truncate_trigger_finding_texts`; :func:`trigger_finding_parts` picks). Shared by
     Evaluation's ``TRIGGER_UNSUPPORTED`` and Schema Conversion's note on the trigger, so the
     two steps say the same thing."""
@@ -894,7 +897,9 @@ def trigger_finding_texts(*, is_postgres: bool) -> tuple[str, str]:
             "Re-create it from its definition (pg_get_triggerdef()) after its trigger "
             "function, which is listed with the functions. If its trigger function is "
             "graded Unsupported for its language, rewrite that function in PL/pgSQL "
-            "first. "
+            "first. If it is not listed (an extension's function, or one in a schema "
+            "outside this migration), it does not exist on Aurora DSQL: write it in "
+            "PL/pgSQL and create it first, or move that logic to the application. "
             + TRIGGER_TIMING,
         )
     return (

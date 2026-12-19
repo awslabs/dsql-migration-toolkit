@@ -263,10 +263,49 @@ def test_a_truncate_trigger_is_review_needed_with_delete_trigger_advice() -> Non
     assert (plain.classification, plain.effort) == (Classification.MANUAL, EffortLevel.SIMPLE)
     assert "pg_get_triggerdef()" in plain.recommendation
     # The plain trigger's advice: rewrite an Unsupported trigger function first; the old
-    # "A TRUNCATE trigger ... move that logic to the application" sentence is gone.
+    # "A TRUNCATE trigger, or one whose function is not PL/pgSQL, ..." sentence is gone.
     assert "rewrite that function in PL/pgSQL first" in plain.recommendation
     assert "TRUNCATE" not in plain.recommendation
-    assert "move that logic to the application" not in plain.recommendation
+    assert "one whose function is not PL/pgSQL" not in plain.recommendation
+
+
+def test_a_plain_pg_trigger_covers_a_trigger_function_the_tool_never_lists() -> None:
+    """Step 15 review follow-up. FAILS WITHOUT THE FIX: the routine collector leaves out an
+    extension's functions (lo_manage, moddatetime...) and reads only the swept schemas, so a
+    trigger that EXECUTEs such a function has no graded function beside it, yet was told
+    only to re-create itself after its trigger function, "which is listed with the
+    functions". The advice now says that an unlisted trigger function does not exist on
+    Aurora DSQL either, and what to do -- in Evaluation, and so in Schema Conversion's note
+    and the report, which share the texts."""
+    (trigger,) = _triggers([{"name": "docs.docs_lo", "on_truncate": False}])
+    inventory = SourceInventory(
+        tables=[_table()],
+        triggers=[trigger.model_copy(update={"name": "app.docs.docs_lo"})],
+        extensions=["lo"],
+    )
+    item = _pg_items(inventory)["app.docs.docs_lo"]
+    assert (item.classification, item.effort) == (Classification.MANUAL, EffortLevel.SIMPLE)
+    hedge = (
+        "If it is not listed (an extension's function, or one in a schema outside this "
+        "migration), it does not exist on Aurora DSQL: write it in PL/pgSQL and create it "
+        "first, or move that logic to the application."
+    )
+    assert hedge in item.recommendation
+    # It follows the Unsupported-language sentence and precedes the timing advice.
+    rec = item.recommendation
+    assert rec.index("rewrite that function in PL/pgSQL first") < rec.index(hedge)
+    assert rec.index(hedge) < rec.index(TRIGGER_TIMING)
+    # Schema Conversion's note carries the same advice.
+    notes = {
+        name: (classification, why, action)
+        for name, classification, why, action in _object_reimplementation_notes(
+            inventory, is_postgres=True
+        )
+    }
+    assert hedge in notes["app.docs.docs_lo"][2]
+    # A MySQL trigger's advice is untouched, and a TRUNCATE trigger keeps its own texts.
+    assert "is not listed" not in " ".join(trigger_finding_texts(is_postgres=False))
+    assert "is not listed" not in " ".join(truncate_trigger_finding_texts())
 
 
 def test_trigger_finding_parts_pick_the_texts_by_the_mark() -> None:
