@@ -19,12 +19,14 @@ the code fails here rather than leaving the entry wrong.
   is refused, so there is nothing left to warn about); the entry has no numeric(18,6) domain
   text (that item was not shipped).
 * A trigger that fires on TRUNCATE is Review needed at effort Medium, not Unsupported; a
-  routine in another language is Unsupported at effort Significant.
+  routine in another language is Unsupported at effort Significant. The other PostgreSQL
+  triggers' bullet says PostgreSQL's built-in trigger functions exist on Aurora DSQL.
 * The bare-varchar Upgrade note says the size check treats such a column as text while the
   table an earlier version created still holds varchar; the downgrade note names the two
   ColumnDef fields v0.1.593 drops on restore.
 * The domain size-check bullet says Schema Conversion's oversized-LOB note gives each column
-  its own limit (it said 1 MiB for every column, a bare ``bpchar`` included).
+  its own limit (it said 1 MiB for every column, a bare ``bpchar`` included), and that the
+  NOT NULL-domain refusal, the offer and the advice follow the applied DDL.
 """
 
 from __future__ import annotations
@@ -91,10 +93,15 @@ def test_the_outer_join_lock_verdicts_the_bullets_state() -> None:
     from dsql_migrator.core.query_converter import CODE_ROW_LOCK_OCC, CODE_ROW_LOCK_REFUSED
 
     # Fixed: arithmetic and common functions make the join inner.
-    for where in ("b.x + 1 = 2", "ABS(b.x) = 1", "LOWER(b.s) = 'a'", "(b.x = 1) IS TRUE"):
+    for where in (
+        "b.x + 1 = 2", "ABS(b.x) = 1", "LOWER(b.s) = 'a'", "(b.x = 1) IS TRUE", "b.x DIV 2 = 1",
+    ):
         assert _lock_codes(where) == [CODE_ROW_LOCK_OCC], where
     # Fixed (sub-bullet): these were called runnable and are now refused.
-    for where in ("b.x = ALL (SELECT 1)", "b.x = 1 IS NULL", "b.x = NULL"):
+    for where in (
+        "b.x = ALL (SELECT 1)", "b.x = 1 IS NULL", "b.x = NULL", "b.x IN (NULL)",
+        "b.x NOT BETWEEN NULL AND 2", "b.x = 10 / 0",
+    ):
         assert _lock_codes(where) == [CODE_ROW_LOCK_REFUSED], where
     # Known issue: a function the tool does not count, and the null-tolerant ones.
     for where in ("TRIM(b.s) = 'a'", "COALESCE(b.x, 0) = 0"):
@@ -108,6 +115,10 @@ def test_the_outer_join_bullet_names_the_known_issue_and_row_lock_occ(language: 
     assert "`ROW_LOCK_OCC`" in bullet and "`ROW_LOCK_REFUSED`" in bullet, language
     refused = _bullet(_section(language, _FIXED), "`b.x = 1 IS NULL`")
     assert refused.startswith("  - **") and "`ROW_LOCK_REFUSED`" in refused, language
+    # The examples test_the_outer_join_lock_verdicts_the_bullets_state checks.
+    assert "`b.x DIV 2 = 1`" in bullet, language
+    for example in ("`b.x = NULL`", "`b.x IN (NULL)`", "`b.x = 10 / 0`"):
+        assert example in refused, (language, example)
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -208,6 +219,46 @@ def test_known_issues_drop_what_this_release_fixes(language: str) -> None:
     assert "numeric(18,6)" not in _entry(language), language
 
 
+_FOLLOWS_THE_APPLIED_DDL = {
+    "en": "the offer, the refusal and the size check's advice follow the applied DDL",
+    "ko": "제외 제안, 거부, 크기 검사의 안내는 적용된 DDL을 따릅니다",
+    "ja": "除外の候補、拒否、サイズの確認の助言は適用済みの DDL に従います",
+}
+
+
+def test_a_not_null_domain_column_given_its_base_type_can_be_excluded() -> None:
+    from types import SimpleNamespace
+
+    from dsql_migrator.core.column_exclusion import (
+        build_exclusion_context,
+        column_exclusion_verdict,
+    )
+    from dsql_migrator.core.models import ColumnDef, SourceInventory, TableDef
+
+    table = TableDef(
+        name="app.docs",
+        columns=[
+            ColumnDef(name="id", mysql_type="bigint", nullable=False),
+            ColumnDef(name="doc", mysql_type="app.req_doc", type_kind="domain",
+                      base_type="jsonb", domain_not_null=True),
+        ],
+        primary_key=["id"],
+    )
+    inventory = SourceInventory(tables=[table])
+    ddl = 'CREATE TABLE "app"."docs" ("id" BIGINT NOT NULL, "doc" JSONB, PRIMARY KEY ("id"))'
+    ctx = build_exclusion_context(inventory, {"app.docs": SimpleNamespace(target_ddl=ddl)})
+    assert not column_exclusion_verdict("app.docs", "doc", ctx).blocked
+    assert column_exclusion_verdict("app.docs", "doc", build_exclusion_context(inventory)).blocked
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_domain_bullet_says_the_refusal_follows_the_applied_ddl(language: str) -> None:
+    bullet = _bullet(_section(language, _FIXED), "(*NOT NULL domain*)")
+    assert _FOLLOWS_THE_APPLIED_DDL[language] in bullet, language
+    changed = _bullet(_section(language, _CHANGED), "`not_null_domain_blocks(")
+    assert "`ExclusionContext.applied_types`" in changed and "`applied`" in changed, language
+
+
 # -- 5. TRUNCATE triggers and routines in other languages ---------------------------------
 
 
@@ -248,6 +299,31 @@ def test_the_truncate_trigger_is_review_needed_and_the_routine_unsupported(
     assert "`DELETE`" in trigger and "3,000" in trigger, language
     routine = _bullet(fixed, "`PROC_PLPGSQL`")
     assert "Unsupported" in routine and significant in routine, language
+
+
+_BUILT_IN_TRIGGER_FUNCTIONS = {
+    "en": "PostgreSQL's built-in trigger functions (such as "
+          "`suppress_redundant_updates_trigger()`) exist on Aurora DSQL",
+    "ko": "PostgreSQL의 기본 제공 트리거 함수(`suppress_redundant_updates_trigger()` 등)는 "
+          "Aurora DSQL에 있지만",
+    "ja": "PostgreSQL の組み込みのトリガー関数 (`suppress_redundant_updates_trigger()` など) は "
+          "Aurora DSQL にあるものの",
+}
+
+
+def test_a_plain_pg_trigger_is_told_built_in_trigger_functions_exist() -> None:
+    from dsql_migrator.core.assessor import trigger_finding_texts
+
+    _risk, recommendation = trigger_finding_texts(is_postgres=True)
+    assert "built-in trigger functions, such as suppress_redundant_updates_trigger(), " \
+        "exist on Aurora DSQL" in recommendation
+    assert "Any other that is not listed" in recommendation
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_trigger_function_bullet_says_built_in_ones_exist(language: str) -> None:
+    bullet = _bullet(_section(language, _FIXED), "`suppress_redundant_updates_trigger()`")
+    assert _BUILT_IN_TRIGGER_FUNCTIONS[language] in bullet, language
 
 
 # -- 6. Upgrade notes: a bare varchar, and going back to v0.1.593 -------------------------

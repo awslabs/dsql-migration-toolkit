@@ -5436,15 +5436,18 @@ def _refused_derived(select: exp.Select, locked: "frozenset[str]") -> "list[str]
 # and functions), as the converted tree holds them: the probe-verified + - * / %, unary -,
 # ||, CAST, LOWER, UPPER, ABS, LENGTH, SUBSTRING, EXTRACT, ROUND, the comparisons, LIKE and
 # ILIKE (live, Aurora DSQL, 2026-12-19), and what the converter writes for them: TsOrDsToDate
-# and TsOrDsToTimestamp are written CAST(...). A function neither probe list names is taken
-# as not strict: a wrong "accepted" fails with 0A000, a wrong "refused" only adds a rewrite
-# to SQL that is kept as written. Not COALESCE, NULLIF, CASE, GREATEST, LEAST, CONCAT_WS or
-# IS [NOT] DISTINCT FROM (MySQL's <=>): each can be non-NULL over a NULL.
+# and TsOrDsToTimestamp are written CAST(...), and MySQL's / over a DECIMAL or two literals
+# (DIV(x * 1000000000, NULLIF(y, 0)) * 0.000000001) and its DIV (DIV(x, y)) are written with
+# PostgreSQL's div(numeric, numeric), strict like every built-in numeric function. A
+# function neither probe list names is taken as not strict: a wrong "accepted" fails with
+# 0A000, a wrong "refused" only adds a rewrite to SQL that is kept as written. Not COALESCE,
+# NULLIF, CASE, GREATEST, LEAST, CONCAT_WS or IS [NOT] DISTINCT FROM (MySQL's <=>): each can
+# be non-NULL over a NULL.
 _STRICT_VALUES = (
     exp.Paren, exp.Cast, exp.TsOrDsToDate, exp.TsOrDsToTimestamp, exp.Add, exp.Sub, exp.Mul,
-    exp.Div, exp.Mod, exp.Neg, exp.DPipe, exp.Lower, exp.Upper, exp.Abs, exp.Length,
-    exp.Substring, exp.Extract, exp.Round, exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE,
-    exp.Like, exp.ILike,
+    exp.Div, exp.IntDiv, exp.Mod, exp.Neg, exp.DPipe, exp.Lower, exp.Upper, exp.Abs,
+    exp.Length, exp.Substring, exp.Extract, exp.Round, exp.EQ, exp.NEQ, exp.GT, exp.GTE,
+    exp.LT, exp.LTE, exp.Like, exp.ILike,
 )
 # The converter writes MySQL's LENGTH as OCTET_LENGTH(...) and CHAR_LENGTH as LENGTH(...).
 _STRICT_ANONYMOUS = frozenset({"LENGTH", "OCTET_LENGTH"})
@@ -5486,15 +5489,20 @@ def _number(node: Optional[exp.Expression]) -> "Optional[decimal.Decimal]":
 def _null_constant(node: Optional[exp.Expression]) -> bool:
     """Whether PostgreSQL folds the value ``node`` to a NULL constant before it looks at the
     joins (eval_const_expressions runs before reduce_outer_joins): NULL, NULLIF of two equal
-    numbers (MySQL's modulo by 0 is written NULLIF(0, 0)), MySQL's division by 0 or NULL
-    (written / NULLIF(divisor, 0)), and a strict operator or function over one of them,
-    whatever its other arguments are. Such a value is NULL for every row, so it needs no
-    table's row to be non-NULL: ``b.x + NULL = 1`` leaves an outer join outer."""
+    numbers or of a NULL constant and a number (MySQL's modulo or DIV by 0 or NULL is
+    written NULLIF(0, 0) or NULLIF(NULL, 0)), MySQL's division by 0 or NULL (written
+    / NULLIF(divisor, 0), or DIV(..., NULLIF(divisor, 0)) over a DECIMAL or two literals), and
+    a strict operator or function over one of them, whatever its other arguments are. Such a
+    value is NULL for every row, so it needs no table's row to be non-NULL:
+    ``b.x + NULL = 1`` and ``b.x = 10 / 0`` leave an outer join outer."""
     if isinstance(node, exp.Null):
         return True
     if isinstance(node, exp.Nullif):
         value = _number(node.this)
-        return value is not None and value == _number(node.expression)
+        if value is None:
+            # NULLIF(NULL, 0): both arguments are constants, so PostgreSQL folds it to NULL.
+            return _null_constant(node.this) and _number(node.expression) is not None
+        return value == _number(node.expression)
     if isinstance(node, exp.Div) and node.args.get("safe"):
         divisor = node.expression
         return _number(divisor) == 0 or _null_constant(divisor) or _null_constant(node.this)
@@ -5548,15 +5556,17 @@ def _strict_rels(
     for the NULL row of a table that a value it tests needs (:func:`_strict_value_rels`: a
     qualified column, through arithmetic and the strict functions of :data:`_STRICT_VALUES`
     too), so it counts for that table: a comparison, LIKE, ILIKE, BETWEEN, a qualified
-    column itself, IN on its left operand, and IS NOT NULL, IS TRUE, IS FALSE, IN (SELECT
-    ...) and ANY (SELECT ...) only at the top level and not negated. The union over an AND
-    at the top level, else the intersection (an OR, or an AND below the top, is NULL only
-    when every arm is). Anything else (COALESCE, NULLIF, CASE, IS NULL, IS NOT TRUE, ALL
-    (SELECT ...), EXISTS, an unqualified column, a value PostgreSQL folds to NULL) counts
-    for no table, so an outer join it reads stays outer. A comparison with an IS read into
-    it (:func:`_misread_is`) is judged as the IS test over the comparison that PostgreSQL
-    reads; one with IS NOT ... counts for no table (it is written ``x = NOT y IS ...``, which
-    PostgreSQL reads as ``x = (NOT (y IS ...))``, not what MySQL meant)."""
+    column itself, IN on its left operand (unless PostgreSQL writes the list as one
+    comparison per item and an item is a NULL constant: ``x IN (NULL)`` is ``x = NULL``),
+    and IS NOT NULL, IS TRUE, IS FALSE, IN (SELECT ...) and ANY (SELECT ...) only at the
+    top level and not negated. The union over an AND at the top level, else the
+    intersection (an OR, or an AND below the top, is NULL only when every arm is). Anything
+    else (COALESCE, NULLIF, CASE, IS NULL, IS NOT TRUE, ALL (SELECT ...), EXISTS, an
+    unqualified column, a value PostgreSQL folds to NULL) counts for no table, so an outer
+    join it reads stays outer. A comparison with an IS read into it (:func:`_misread_is`) is
+    judged as the IS test over the comparison that PostgreSQL reads; one with IS NOT ...
+    counts for no table (it is written ``x = NOT y IS ...``, which PostgreSQL reads as
+    ``x = (NOT (y IS ...))``, not what MySQL meant)."""
     if isinstance(condition, exp.Paren):
         return _strict_rels(condition.this, top, negated)
     if isinstance(condition, exp.Not):
@@ -5578,7 +5588,21 @@ def _strict_rels(
             # x IN (SELECT ...) is a semi-join on x; NOT x IN (SELECT ...) is true for a NULL
             # x when the subquery returns no row.
             return _strict_value_rels(condition.this) if top and not negated else set()
-        return _strict_value_rels(condition.this)  # x IN (1, 2): its left operand only
+        value = condition.this
+        items = condition.expressions
+        if sum(1 for item in items if item.find(exp.Column) is None) > 1:
+            # x IN (1, 2) is x = ANY (ARRAY[1, 2]), strict on its left operand only.
+            return _strict_value_rels(value)
+        # With one item that holds no column, PostgreSQL's transformAExprIn writes a
+        # comparison per item instead: x IN (y) is x = y, x IN (y, z) is x = y OR x = z
+        # (NOT IN: x <> y AND x <> z). An arm over a NULL constant (x IN (NULL) is x = NULL)
+        # is folded to NULL and counts for no table.
+        arms = [set() if _null_constant(item) else _strict_value_rels(value) for item in items]
+        if not arms:
+            return set()
+        if negated and top:
+            return set().union(*arms)
+        return set.intersection(*arms)
     if isinstance(condition, exp.Between):
         # x BETWEEN lo AND hi is x >= lo AND x <= hi; negated, x < lo OR x > hi. An arm with
         # a NULL constant (x >= NULL) is NULL.

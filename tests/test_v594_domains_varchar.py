@@ -31,7 +31,9 @@
   refused (``column_exclusion`` B5, "NOT NULL domain"), and the oversized-LOB advice says it
   cannot be excluded. Step 17 review follow-up: the Schema Conversion note lists each column
   with the label and limit Evaluation gives it (a domain over a bare varchar 65,535 bytes,
-  a bare bpchar 4,096), not a flat 1 MiB.
+  a bare bpchar 4,096), not a flat 1 MiB. Final review follow-up: the refusal, the offer and
+  the size check's advice follow the applied DDL, so a column an edit gives the type its
+  domain is built on can be excluded, and the advice says how.
 * A ``character varying`` with no length is created as ``text``. Aurora DSQL caps a value
   at 65,535 bytes in such a varchar and at 1 MiB in a text (live-verified), so a value in
   between was quarantined by Full Load and dead-lettered by CDC, though PostgreSQL treats
@@ -780,24 +782,28 @@ def test_the_popup_limits_and_measures_a_domain_column_by_its_base_type(
             "`bytea`, `json` or `jsonb` is flagged as that type is.",
             "`bpchar`) with no length, or a domain over one of these. A column that a CHECK "
             "limits to a fixed set of literals is not listed. These are the columns Evaluation "
-            "flags `OVERSIZED_LOB`, less two kinds that are never listed: a primary-key column, "
-            "and a column whose domain is `NOT NULL`. Excluding the latter would make every row "
-            "fail, because the domain still refuses the NULL; the prerequisite checks still "
-            "measure its values.")),
+            "flags `OVERSIZED_LOB`, less two kinds that are not listed: a primary-key column, "
+            "and a column whose domain is `NOT NULL` (unless Schema Conversion's target DDL "
+            "gives it another type, such as the type its domain is built on). Excluding the "
+            "latter would make every row fail, because the domain still refuses the NULL; the "
+            "prerequisite checks still measure its values.")),
     ("ko", ("크기 확인(`OVERSIZED_LOB`)은 기본 타입을 따릅니다: `text`, `bytea`, `json`, "
             "`jsonb`를 기반으로 한 domain은 그 타입과 똑같이 표시됩니다.",
             "`bpchar`), 또는 이들 중 하나를 기반으로 한 domain. CHECK가 고정된 리터럴 집합으로 "
             "제한하는 컬럼은 나열하지 않습니다. Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼에서, "
-            "절대 나열하지 않는 두 종류를 뺀 컬럼들입니다: 기본 키 컬럼, 그리고 domain이 "
-            "`NOT NULL`인 컬럼입니다. 후자는 제외해도 domain이 여전히 NULL을 거부하므로 모든 "
-            "행이 실패합니다. 사전 점검은 그런 컬럼의 값도 측정합니다.")),
+            "나열하지 않는 두 종류를 뺀 컬럼들입니다: 기본 키 컬럼, 그리고 domain이 "
+            "`NOT NULL`인 컬럼입니다(Schema Conversion의 타깃 DDL이 domain이 기반으로 하는 타입 "
+            "같은 다른 타입을 주면 나열합니다). 후자는 제외해도 domain이 여전히 NULL을 거부하므로 "
+            "모든 행이 실패합니다. 사전 점검은 그런 컬럼의 값도 측정합니다.")),
     ("ja", ("サイズの確認 (`OVERSIZED_LOB`) は基本型に従います: `text`、`bytea`、`json`、"
             "`jsonb` を基にした domain は、その型と同じようにフラグ付けされます。",
             "またはこれらのいずれかを基にした domain。CHECK によって固定のリテラル集合に制限され"
             "ている列は一覧されません。 これらは、Evaluation が `OVERSIZED_LOB` としてフラグ付け"
-            "する列から、決して一覧されない 2 種類を除いたものです: 主キー列と、domain が "
-            "`NOT NULL` の列です。後者を除外すると、domain が引き続き NULL を拒否するため、すべて"
-            "の行が失敗します。前提条件チェックは、その列の値も測定します。")),
+            "する列から、一覧されない 2 種類を除いたものです: 主キー列と、domain が "
+            "`NOT NULL` の列です (Schema Conversion のターゲット DDL が、domain の基になっている"
+            "型など別の型を与えている場合は一覧されます)。後者を除外すると、domain が引き続き "
+            "NULL を拒否するため、すべての行が失敗します。前提条件チェックは、その列の値も測定"
+            "します。")),
 ])
 def test_the_manual_says_a_domain_gets_its_base_types_size_check(lang, needles) -> None:
     """Section 2.3's domain row, and chapter 13's list of the popup's oversized-LOB
@@ -863,7 +869,8 @@ def test_the_prerequisite_size_check_measures_a_column_the_popup_does_not_offer(
     assert (
         "or exclude the column on the Data Migration step so the rest of the row migrates. "
         "A column whose domain is NOT NULL cannot be excluded (`doc`): the domain refuses the "
-        "NULL an excluded column gets. Proceeding as-is"
+        "NULL an excluded column gets. To exclude one, change its type in Schema "
+        "Conversion's target DDL to the type its domain is built on. Proceeding as-is"
     ) in row.remediation, row.remediation
 
 
@@ -965,16 +972,18 @@ def test_the_oversized_lob_advice_says_a_not_null_domain_column_cannot_be_exclud
                            _dom("blob", "app.blobby", "bytea"))
     assert (
         "or exclude the column on the Data Migration step. A column whose domain is NOT NULL "
-        "cannot be excluded (doc): the domain refuses the NULL an excluded column gets. For "
-        "doc the limit applies"
+        "cannot be excluded (doc): the domain refuses the NULL an excluded column gets. To "
+        "exclude one, change its type in Schema Conversion's target DDL to the type its "
+        "domain is built on. For doc the limit applies"
     ) in doc.recommendation, doc.recommendation
 
     result = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(_not_null_docs())
     (note,) = [w for w in result.warnings if "have no length limit" in w.message]
     assert (
         "or exclude the column on the Data Migration step. A column whose domain is NOT NULL "
-        "cannot be excluded (doc): the domain refuses the NULL an excluded column gets. (For "
-        "json/jsonb and text"
+        "cannot be excluded (doc): the domain refuses the NULL an excluded column gets. To "
+        "exclude one, change its type in Schema Conversion's target DDL to the type its "
+        "domain is built on. (For json/jsonb and text"
     ) in note.message, note.message
 
     (body,) = _lob_findings(_dom("body", "app.big_text", "text"))
@@ -991,7 +1000,9 @@ def test_the_oversized_lob_advice_says_a_not_null_domain_column_cannot_be_exclud
         "13-excluding-tables-and-columns.md": (
             "| A PostgreSQL column whose domain, or a domain it is built on, is `NOT NULL` | "
             "NOT NULL domain | Excluding the column drops its own NOT NULL, not the domain's: "
-            "the domain refuses the NULL, so every row would fail (23502). |",
+            "the domain refuses the NULL, so every row would fail (23502). Change the column's "
+            "type in Schema Conversion's target DDL to the type its domain is built on, and it "
+            "can be excluded. |",
             "A column referenced by a foreign key, or one whose domain is `NOT NULL`, \"stays "
             "excluded, but: ...\".",
         ),
@@ -1011,7 +1022,9 @@ def test_the_oversized_lob_advice_says_a_not_null_domain_column_cannot_be_exclud
         "13-excluding-tables-and-columns.md": (
             "| domain(또는 그 domain이 기반으로 하는 domain)이 `NOT NULL`인 PostgreSQL 컬럼 | "
             "NOT NULL domain | 컬럼을 제외하면 컬럼 자신의 NOT NULL은 제거되지만 domain의 NOT "
-            "NULL은 제거되지 않습니다: domain이 NULL을 거부하므로 모든 행이 실패합니다(23502). |",
+            "NULL은 제거되지 않습니다: domain이 NULL을 거부하므로 모든 행이 실패합니다(23502). "
+            "Schema Conversion의 타깃 DDL에서 컬럼 타입을 domain이 기반으로 하는 타입으로 바꾸면 "
+            "제외할 수 있습니다. |",
             "외래 키가 참조하는 컬럼과 domain이 `NOT NULL`인 컬럼은 \"stays excluded, but: "
             "...\"로 보고됩니다.",
         ),
@@ -1030,7 +1043,8 @@ def test_the_oversized_lob_advice_says_a_not_null_domain_column_cannot_be_exclud
             "| domain (またはその domain の基になっている domain) が `NOT NULL` の PostgreSQL 列 | "
             "NOT NULL domain | 列を除外すると列自身の NOT NULL は削除されますが、domain の NOT "
             "NULL は削除されません: domain が NULL を拒否するため、すべての行が失敗します "
-            "(23502)。 |",
+            "(23502)。Schema Conversion のターゲット DDL で列の型を domain の基になっている型に"
+            "変えると、除外できます。 |",
             "外部キーから参照される列と、domain が `NOT NULL` の列は「stays excluded, but: ...」"
             "です。",
         ),
@@ -1353,3 +1367,120 @@ def test_the_manuals_summaries_say_a_bare_varchar_is_created_as_text(lang) -> No
         assert needle in chapter, (lang, needle)
     assert _STALE_SUMMARY[lang] not in chapter.replace(_SUMMARY_PINS[lang][1], ""), lang
     assert _FAQ_PINS[lang] in page("11-customer-faq.md"), lang
+
+
+# ---------------------------------------------------------------------------
+# Final review follow-up: the NOT NULL-domain refusal (B5), the exclusion offer and the
+# size check's advice follow the applied DDL. The column's domain note advises replacing the
+# domain with the type it is built on; once the applied DDL does so, the target column has no
+# domain to refuse the NULL, and excluding it only drops the column's own NOT NULL. Every
+# one of the three read the source inventory only, so the column stayed unexcludable.
+# ---------------------------------------------------------------------------
+
+_RETYPED_DDL = (
+    'CREATE TABLE "app"."docs" ("id" BIGINT NOT NULL, "body" app.big_text, '
+    '"doc" JSONB NOT NULL, PRIMARY KEY ("id"))'
+)
+
+
+def _applied(ddl: str) -> dict:
+    from types import SimpleNamespace
+
+    return {"app.docs": SimpleNamespace(target_ddl=ddl)}
+
+
+@pytest.mark.parametrize("applied, blocked", [
+    ("", True),  # no applied DDL: the source's domain decides
+    ("app.req_doc", True),
+    ('"app"."req_doc"', True),  # quoted, as parse_target_column_types keeps it
+    ("APP.REQ_DOC", True),
+    ("req_doc", True),  # unqualified
+    ("app.inner_doc", True),  # a domain it is built on
+    ("jsonb", False),  # the type its domains are built on
+    ("text", False),
+])
+def test_not_null_domain_blocks_follows_the_applied_type(applied: str, blocked: bool) -> None:
+    from dsql_migrator.core.column_exclusion import not_null_domain_blocks
+
+    column = _dom("doc", "app.req_doc", "jsonb", inner_domains=("app.inner_doc",),
+                  domain_not_null=True)
+    assert not_null_domain_blocks(column, applied) is blocked
+    # A column with no NOT NULL domain never blocks.
+    assert not not_null_domain_blocks(_dom("doc", "app.req_doc", "jsonb"), applied)
+    assert not not_null_domain_blocks(None, applied)
+
+
+def test_an_exclusion_of_a_retyped_not_null_domain_column_is_allowed() -> None:
+    """FAILS WITHOUT THE FIX: the verdict read ``domain_not_null`` from the source and
+    refused (B5) a column whose applied type is the domain's base type."""
+    from dsql_migrator.core.column_exclusion import (
+        B5,
+        build_exclusion_context,
+        check_stored_exclusions,
+        column_exclusion_verdict,
+    )
+    from dsql_migrator.core.exclusion_rules import resolve_exclusion_rules
+
+    table = _not_null_docs()
+    inventory = SourceInventory(tables=[table])
+    retyped = build_exclusion_context(inventory, _applied(_RETYPED_DDL))
+    assert not column_exclusion_verdict("app.docs", "doc", retyped).blocked
+    assert not check_stored_exclusions({"app.docs": ["doc"]}, retyped, committed=False)
+    res = resolve_exclusion_rules(
+        "exclude app.docs.doc",
+        migratable=[table], source_type=SourceType.POSTGRES,
+        effective_selection=[table.name],
+        context_factory=lambda selected, focus: build_exclusion_context(
+            inventory, _applied(_RETYPED_DDL), selected_tables=selected, focus_tables=focus,
+            warnings=True),
+    )
+    assert res.columns == {"app.docs": frozenset({"doc"})} and not res.blocked
+
+    # The DDL Schema Conversion generates keeps the domain: still refused.
+    generated = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table)
+    assert '"doc" app.req_doc' in generated.target_ddl, generated.target_ddl
+    kept = build_exclusion_context(inventory, {"app.docs": generated})
+    assert [f.code for f in column_exclusion_verdict("app.docs", "doc", kept).findings] == [B5]
+    # Outside the focus there is no applied type, so the source's domain decides.
+    unfocused = build_exclusion_context(inventory, _applied(_RETYPED_DDL), focus_tables=[])
+    assert column_exclusion_verdict("app.docs", "doc", unfocused).blocked
+
+
+def test_the_offer_lists_a_retyped_not_null_domain_column() -> None:
+    """FAILS WITHOUT THE FIX: the popup's candidates left the column out whatever the
+    applied DDL said."""
+    from types import SimpleNamespace
+
+    from dsql_migrator.ui.data_migration import DataMigrationState
+    from dsql_migrator.ui.data_migration._models import make_lob_candidates_for
+
+    table = _not_null_docs()
+    inventory = SourceInventory(tables=[table])
+    (offer,) = lob_exclusion_candidates(
+        inventory, source_type=SourceType.POSTGRES, applied=_applied(_RETYPED_DDL))
+    assert offer.columns == ("body", "doc")
+    generated = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table)
+    (kept,) = lob_exclusion_candidates(
+        inventory, source_type=SourceType.POSTGRES, applied={"app.docs": generated})
+    assert kept.columns == ("body",)
+
+    # The post-quarantine "Exclude column" reads the applied conversion the render recorded.
+    state = DataMigrationState()
+    state._session = SimpleNamespace(
+        source_config=SimpleNamespace(source_type=SourceType.POSTGRES))
+    state.set_applied_conversions(_applied(_RETYPED_DDL), preserve_foreign_keys=True)
+    lob_for = make_lob_candidates_for(inventory, state._session, state)
+    assert [name for name, _type in lob_for("app.docs")] == ["body", "doc"]
+
+
+def test_the_size_check_advice_leaves_out_a_retyped_not_null_domain_column() -> None:
+    """FAILS WITHOUT THE FIX: the advice said the column cannot be excluded although its
+    applied type (the limit type the Run checks handler passes) is jsonb."""
+    from dsql_migrator.core.prerequisites import check_source_value_size
+
+    table = _not_null_docs()
+    retyped = check_source_value_size(table, ["doc"], {"doc": True}, limit_types={"doc": "jsonb"})
+    assert "cannot be excluded" not in retyped.remediation, retyped.remediation
+    kept = check_source_value_size(
+        table, ["doc"], {"doc": True}, limit_types={"doc": "app.req_doc"})
+    assert "cannot be excluded (`doc`)" in kept.remediation, kept.remediation

@@ -314,12 +314,19 @@ def test_a_plain_pg_trigger_covers_a_trigger_function_the_tool_never_lists() -> 
     )
     item = _pg_items(inventory)["app.docs.docs_lo"]
     assert (item.classification, item.effort) == (Classification.MANUAL, EffortLevel.SIMPLE)
+    # Final review follow-up: PostgreSQL's built-in trigger functions (pg_catalog, which the
+    # collector never reads) exist on Aurora DSQL (live, 2026-12-19:
+    # suppress_redundant_updates_trigger and tsvector_update_trigger), so the advice no
+    # longer says that every unlisted trigger function is missing there.
     hedge = (
-        "If it is not listed (an extension's function, or one in a schema outside this "
-        "migration), it does not exist on Aurora DSQL: write it in PL/pgSQL and create it "
-        "first, or move that logic to the application."
+        "PostgreSQL's built-in trigger functions, such as "
+        "suppress_redundant_updates_trigger(), exist on Aurora DSQL. Any other that is not "
+        "listed (an extension's function, or one in a schema outside this migration) does "
+        "not exist there: write it in PL/pgSQL and create it first, or move that logic to "
+        "the application."
     )
     assert hedge in item.recommendation
+    assert "If it is not listed" not in item.recommendation
     # It follows the Unsupported-language sentence and precedes the timing advice.
     rec = item.recommendation
     assert rec.index("rewrite that function in PL/pgSQL first") < rec.index(hedge)

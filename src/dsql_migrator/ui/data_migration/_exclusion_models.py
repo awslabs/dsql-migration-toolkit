@@ -67,6 +67,7 @@ def lob_exclusion_candidates(
     *,
     source_type: SourceType = SourceType.MYSQL,
     offerable: bool = True,
+    applied: "Optional[Mapping[str, object]]" = None,
 ) -> list[LobExclusionCandidate]:
     """Return the oversized-LOB columns per table, sorted by table name.
 
@@ -80,8 +81,12 @@ def lob_exclusion_candidates(
     ``OVERSIZED_LOB`` rule and the Schema Conversion note agree about which columns are at
     risk; the offer then leaves out the ones that cannot be excluded. Primary-key columns
     are never offered (a PK can't be dropped), nor is a PostgreSQL column whose domain is
-    NOT NULL (``domain_not_null``): the exclusion drops the column's own NOT NULL, not its
-    domain's, so Aurora DSQL would refuse every row (``column_exclusion`` B5).
+    NOT NULL (``domain_not_null``) while its type on the target is still that domain: the
+    exclusion drops the column's own NOT NULL, not its domain's, so Aurora DSQL would refuse
+    every row (``column_exclusion`` B5, ``not_null_domain_blocks``). ``applied`` (table ->
+    its applied conversion, anything with a ``target_ddl``) says which type that is, as it
+    does for the refusal: a column an edit gives another type, such as the type its domain
+    is built on, is offered.
 
     ``offerable=False`` gives the columns to MEASURE instead (the Data Migration
     prerequisite size check): it keeps a column whose domain is NOT NULL, which cannot be
@@ -90,9 +95,18 @@ def lob_exclusion_candidates(
     """
     if inventory is None:
         return []
+    from dsql_migrator.core.column_exclusion import not_null_domain_blocks
+    from dsql_migrator.core.converter import parse_target_column_types
+
     candidates: list[LobExclusionCandidate] = []
     for table in inventory.tables:
         pk = set(table.primary_key)
+        ddl = getattr((applied or {}).get(table.name), "target_ddl", None) or ""
+        types = (
+            parse_target_column_types(ddl)
+            if ddl and offerable and any(c.domain_not_null for c in table.columns)
+            else {}
+        )
         if source_type is SourceType.POSTGRES:
             # Table-aware: a CHECK limiting the column to a finite literal set means it
             # cannot hold an oversized value, so it must not be OFFERED for exclusion
@@ -109,7 +123,7 @@ def lob_exclusion_candidates(
             for column in table.columns
             if column.name in at_risk
             and column.name not in pk
-            and not (offerable and column.domain_not_null)
+            and not (offerable and not_null_domain_blocks(column, types.get(column.name, "")))
         )
         if columns:
             candidates.append(
@@ -252,7 +266,9 @@ def make_lob_candidates_for(inventory, session, migration_state=None):
             # it on a table with no json column, and elsewhere offer only the json column.
             for c in (
                 lob_exclusion_candidates(
-                    inventory, source_type=session_source_type(session)
+                    inventory,
+                    source_type=session_source_type(session),
+                    applied=applied_conversions_of(migration_state),
                 )
                 or ()
             )

@@ -622,6 +622,21 @@ _OUTER_LOCK = "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id WHERE {} FOR UPD
         ("b.x IN (1, 2)", "b.x IN (1, 2)"),
         # b.x >= NULL AND b.x <= 2: the NULL arm is NULL, the other still needs b's row.
         ("b.x BETWEEN NULL AND 2", "b.x BETWEEN NULL AND 2"),
+        # Final review follow-up. MySQL's DIV, and its / over two literals, are written with
+        # PostgreSQL's strict div(); a NULLIF(divisor, 0) divisor counts for no table, but
+        # the dividend does. The two DIV rows were noted ROW_LOCK_REFUSED.
+        ("b.x DIV 2 = 1", "DIV(b.x, 2) = 1"),
+        ("b.x DIV a.y = 1", "DIV(b.x, NULLIF(a.y, 0)) = 1"),
+        ("b.x = 10 / 4", "b.x = DIV(CAST(10 AS DECIMAL) * 1000000000, NULLIF(4, 0))"),
+        # An IN list with more than one item that holds no column is x = ANY (ARRAY[...]),
+        # strict on x even when an item is NULL; NOT IN with a column item is an AND of
+        # x <> item, which the non-NULL arm keeps strict at the top level.
+        ("b.x IN (NULL, NULL)", "b.x IN (NULL, NULL)"),
+        ("b.x IN (1, NULL)", "b.x IN (1, NULL)"),
+        ("NOT b.x IN (NULL, NULL)", "NOT b.x IN (NULL, NULL)"),
+        ("b.x NOT IN (a.y, NULL)", "NOT b.x IN (a.y, NULL)"),
+        ("b.x IN (1)", "b.x IN (1)"),
+        ("b.x = NULLIF(NULL, a.y)", "b.x = NULLIF(NULL, a.y)"),
     ],
 )
 def test_mysql_lock_not_refused_through_a_strict_expression(where: str, fragment: str) -> None:
@@ -683,6 +698,27 @@ def test_mysql_lock_not_refused_when_an_inner_join_on_needs_the_row_through_arit
             "b.x % 0 = 1",
             "b.x NOT BETWEEN NULL AND 2",
             "b.x BETWEEN NULL AND NULL",
+            # Final review follow-up, the same fold: MySQL's division by 0 over two literals
+            # is written DIV(x, NULLIF(0, 0)), its DIV and modulo by NULL NULLIF(NULL, 0),
+            # and an IN list with one item that holds no column is a comparison with it
+            # (x IN (NULL) is x = NULL; PostgreSQL's transformAExprIn). Each was noted
+            # ROW_LOCK_OCC.
+            "b.x = 10 / 0",
+            "b.x = 0 / 0",
+            "b.x + 10 / 0 = 1",
+            "b.x = 10 DIV 0",
+            "b.x = 10 DIV NULL",
+            "b.x = 1 % NULL",
+            "b.x = NULLIF(NULL, 0)",
+            "b.x IN (NULL)",
+            "b.x NOT IN (NULL)",
+            "NOT (b.x IN (NULL))",
+            "b.x IN (NULL) AND a.y = 1",
+            "b.x IN (10 / 0)",
+            # x IN (y, NULL), with y a column, is x = y OR x = NULL: the NULL arm is NULL.
+            "b.x IN (a.y, NULL)",
+            # Control: the divisor is written NULLIF(b.x, 0), which counts for no table.
+            "a.y DIV b.x = 1",
             # Written b.x = NOT 1 IS TRUE, which Aurora DSQL reads as b.x = (NOT (1 IS
             # TRUE)), not MySQL's (b.x = 1) IS NOT TRUE: it counts for no table.
             "b.x = 1 IS NOT TRUE",

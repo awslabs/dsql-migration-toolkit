@@ -233,7 +233,7 @@ include public.settings.preferences
 | Schema Conversion에서 고른 타깃 기본 키 컬럼: 복합 키의 선두 컬럼, 편집한 DDL의 이름 붙은 `CONSTRAINT ... PRIMARY KEY`의 컬럼, 또는 CDC 재키(re-key) 컬럼(`message.key.columns`) | target key | 로더는 모든 행의 모든 타깃 키 컬럼을 읽으며, CDC는 각 행을 그 키로 쓰고 삭제하므로 이 컬럼이 필요합니다. |
 | 선택된 테이블의 보존된 외래 키가 참조하는 컬럼(외래 키를 보존하는 동안만) | referenced by a foreign key | 모든 자식 행이 고아가 되고, 외래 키를 추가할 수 없게 됩니다. |
 | Aurora DSQL이 계산하는 컬럼: 보존된 `GENERATED ... STORED` 컬럼, 또는 기본 키 밖의 identity 컬럼 | computed | Aurora DSQL이 계산하며, 도구는 절대 쓰지 않습니다. DEFAULT를 제거해도 identity 컬럼을 NULL로 만들 수 없습니다. |
-| domain(또는 그 domain이 기반으로 하는 domain)이 `NOT NULL`인 PostgreSQL 컬럼 | NOT NULL domain | 컬럼을 제외하면 컬럼 자신의 NOT NULL은 제거되지만 domain의 NOT NULL은 제거되지 않습니다: domain이 NULL을 거부하므로 모든 행이 실패합니다(23502). |
+| domain(또는 그 domain이 기반으로 하는 domain)이 `NOT NULL`인 PostgreSQL 컬럼 | NOT NULL domain | 컬럼을 제외하면 컬럼 자신의 NOT NULL은 제거되지만 domain의 NOT NULL은 제거되지 않습니다: domain이 NULL을 거부하므로 모든 행이 실패합니다(23502). Schema Conversion의 타깃 DDL에서 컬럼 타입을 domain이 기반으로 하는 타입으로 바꾸면 제외할 수 있습니다. |
 
 ### 더 이상 적용되지 않는 저장된 제외 항목
 
@@ -316,8 +316,9 @@ Aurora DSQL은 단일 값의 크기를 제한합니다(대부분의 타입에서
   `bpchar`), 또는 이들 중 하나를 기반으로 한 domain. CHECK가 고정된 리터럴 집합으로 제한하는 컬럼은
   나열하지 않습니다.
 
-Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼에서, 절대 나열하지 않는 두 종류를 뺀 컬럼들입니다: 기본
-키 컬럼, 그리고 domain이 `NOT NULL`인 컬럼입니다. 후자는 제외해도 domain이 여전히 NULL을 거부하므로
+Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼에서, 나열하지 않는 두 종류를 뺀 컬럼들입니다: 기본
+키 컬럼, 그리고 domain이 `NOT NULL`인 컬럼입니다(Schema Conversion의 타깃 DDL이 domain이 기반으로
+하는 타입 같은 다른 타입을 주면 나열합니다). 후자는 제외해도 domain이 여전히 NULL을 거부하므로
 모든 행이 실패합니다. 사전 점검은 그런 컬럼의 값도 측정합니다. 각 행은 소스 타입과 타깃 타입, 그
 타입이 허용하는 크기(예: "Type allows up to 4 GiB."), 한도, 그리고 편집기에
 `exclude schema.table.column`을 추가하는 **+ add rule** 버튼을 보여 줍니다. 적격성 규칙이 거부하는

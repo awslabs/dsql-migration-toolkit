@@ -28,9 +28,11 @@ BLOCKED columns (never excludable; the reason is always shown):
   counts too: an omitted one would get the next identity value rather than NULL, because
   dropping a DEFAULT cannot make an identity column NULL.
 * **B5** a PostgreSQL column whose domain (or a domain it is built on) is NOT NULL
-  (``ColumnDef.domain_not_null``): the overlay drops the column's own NOT NULL, not the
-  domain's, and PostgreSQL checks the domain on the NULL an omitted column gets, so every
-  row would fail (23502).
+  (``ColumnDef.domain_not_null``) while its type in the applied DDL is still one of those
+  domains (:func:`not_null_domain_blocks`): the overlay drops the column's own NOT NULL,
+  not the domain's, and PostgreSQL checks the domain on the NULL an omitted column gets,
+  so every row would fail (23502). An edit that gives the column another type, such as
+  the type its domain is built on, leaves no domain to refuse the NULL.
 
 B1/B2 entries are always DROPPED from the effective set (before and after data moved),
 because keeping them would break the load or the stream. B3-B5 block a stored entry only
@@ -104,6 +106,28 @@ _MESSAGES = {
 }
 
 
+def not_null_domain_blocks(column: object, applied: str = "") -> bool:
+    """Whether excluding ``column`` hits a PostgreSQL domain's NOT NULL (B5): its domain, or
+    one it is built on, is NOT NULL (``ColumnDef.domain_not_null``), and its type on the
+    target is still one of those domains -- there is no applied DDL to say otherwise, or
+    ``applied`` (its type in the applied DDL, as ``converter.parse_target_column_types``
+    gives it) names the column's own domain or one under it. Names are compared without
+    quotes, case or schema, so a spelling the tool cannot match keeps the refusal. An edit
+    that gives the column another type, such as the type its domain is built on (Schema
+    Conversion's domain note suggests it), leaves no domain to refuse the NULL. Pure."""
+    if not getattr(column, "domain_not_null", False):
+        return False
+    if not applied:
+        return True
+
+    def name(type_name: str) -> str:
+        return (type_name or "").replace('"', "").strip().lower().rsplit(".", 1)[-1]
+
+    domains = [getattr(column, "mysql_type", "") or ""]
+    domains.extend(getattr(column, "inner_domains", ()) or ())
+    return name(applied) in {name(domain) for domain in domains}
+
+
 def _b3_message(referencers: Iterable[str]) -> str:
     refs = ", ".join(sorted(referencers))
     return (
@@ -148,6 +172,9 @@ class ExclusionContext:
         field(default_factory=dict)
     )
     view_ddls: Mapping[str, str] = field(default_factory=dict)
+    # ``{table: {column: its type in the applied DDL}}`` for the focus tables that have a
+    # NOT NULL-domain column (B5); a table without an applied DDL has no entry.
+    applied_types: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     # ``{table: {generated column: its expression}}`` from the applied DDL (else the source).
     generated_expressions: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     # Lazily filled per table: the views that read it (one scan per table, not per column).
@@ -315,6 +342,7 @@ def build_exclusion_context(
     from dsql_migrator.core.converter import (
         parse_target_column_constraints,
         parse_target_column_default_texts,
+        parse_target_column_types,
         pg_preserved_generated_columns,
     )
 
@@ -322,6 +350,7 @@ def build_exclusion_context(
     conversions = applied_conversions or {}
     target_pk: dict[str, frozenset[str]] = {}
     generated: dict[str, frozenset[str]] = {}
+    applied_types: dict[str, dict[str, str]] = {}
     target_constraints: dict[str, Mapping[str, "tuple[bool, Optional[str]]"]] = {}
     unique_columns: dict[str, frozenset[str]] = {}
     generated_expressions: dict[str, dict[str, str]] = {}
@@ -345,6 +374,9 @@ def build_exclusion_context(
             target_pk[name] = frozenset(pk)
         if gen:
             generated[name] = frozenset(gen)
+        if ddl and any(getattr(c, "domain_not_null", False) for c in table.columns):
+            # B5 follows the applied type: an edit can give the column its base type.
+            applied_types[name] = parse_target_column_types(ddl)
         if not warnings:
             continue
         if ddl:
@@ -436,6 +468,7 @@ def build_exclusion_context(
         unique_columns=unique_columns,
         nulls_not_distinct=nulls_not_distinct,
         view_ddls=dict(view_ddls or {}) if warnings else {},
+        applied_types=applied_types,
         generated_expressions=generated_expressions,
     )
 
@@ -903,7 +936,8 @@ def column_exclusion_verdict(
     if column in ctx.generated.get(table_name, ()):
         findings.append(ExclusionFinding(B4, _MESSAGES[B4]))
     if table is not None and any(
-        c.name == column and getattr(c, "domain_not_null", False)
+        c.name == column
+        and not_null_domain_blocks(c, ctx.applied_types.get(table_name, {}).get(column, ""))
         for c in getattr(table, "columns", ())
     ):
         findings.append(ExclusionFinding(B5, _MESSAGES[B5]))

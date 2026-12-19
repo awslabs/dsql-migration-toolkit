@@ -392,12 +392,14 @@ def pg_oversized_lob_column_names(table: "TableDef") -> "list[str]":
 def pg_not_null_domain_sentence(names: "Sequence[str]") -> str:
     """The sentence an oversized-LOB note's "or exclude the column" advice needs when some
     of its columns cannot be excluded because their PostgreSQL domain is NOT NULL (the
-    ``column_exclusion`` B5 refusal), naming them as given; ``""`` for none. Pure."""
+    ``column_exclusion`` B5 refusal), naming them as given, and the way to make one
+    excludable (B5 follows the applied type); ``""`` for none. Pure."""
     if not names:
         return ""
     return (
         f" A column whose domain is NOT NULL cannot be excluded ({', '.join(names)}): the "
-        "domain refuses the NULL an excluded column gets."
+        "domain refuses the NULL an excluded column gets. To exclude one, change its type "
+        "in Schema Conversion's target DDL to the type its domain is built on."
     )
 
 
@@ -881,12 +883,13 @@ def trigger_finding_texts(*, is_postgres: bool) -> tuple[str, str]:
     Aurora DSQL supports triggers with a PL/pgSQL trigger function, so the trigger is
     re-created by hand: a MySQL one is rewritten, a PostgreSQL one can usually be re-created
     from its definition. The trigger's function is graded on its own only when the routine
-    collector lists it; one it does not (extension-owned, or in a schema outside the
-    sweep) is covered by a sentence of the PostgreSQL advice, since it does not exist on
-    Aurora DSQL either. A PostgreSQL trigger that fires on TRUNCATE has texts of its own
-    (:func:`truncate_trigger_finding_texts`; :func:`trigger_finding_parts` picks). Shared by
-    Evaluation's ``TRIGGER_UNSUPPORTED`` and Schema Conversion's note on the trigger, so the
-    two steps say the same thing."""
+    collector lists it; one it does not is covered by a sentence of the PostgreSQL advice:
+    a built-in one (in pg_catalog, such as suppress_redundant_updates_trigger(); live,
+    Aurora DSQL, 2026-12-19) exists on Aurora DSQL, and any other (extension-owned, or in a
+    schema outside the sweep) does not. A PostgreSQL trigger that fires on TRUNCATE has
+    texts of its own (:func:`truncate_trigger_finding_texts`; :func:`trigger_finding_parts`
+    picks). Shared by Evaluation's ``TRIGGER_UNSUPPORTED`` and Schema Conversion's note on
+    the trigger, so the two steps say the same thing."""
     if is_postgres:
         return (
             "This tool does not migrate triggers. Aurora DSQL supports them (BEFORE, "
@@ -897,9 +900,11 @@ def trigger_finding_texts(*, is_postgres: bool) -> tuple[str, str]:
             "Re-create it from its definition (pg_get_triggerdef()) after its trigger "
             "function, which is listed with the functions. If its trigger function is "
             "graded Unsupported for its language, rewrite that function in PL/pgSQL "
-            "first. If it is not listed (an extension's function, or one in a schema "
-            "outside this migration), it does not exist on Aurora DSQL: write it in "
-            "PL/pgSQL and create it first, or move that logic to the application. "
+            "first. PostgreSQL's built-in trigger functions, such as "
+            "suppress_redundant_updates_trigger(), exist on Aurora DSQL. Any other that "
+            "is not listed (an extension's function, or one in a schema outside this "
+            "migration) does not exist there: write it in PL/pgSQL and create it first, "
+            "or move that logic to the application. "
             + TRIGGER_TIMING,
         )
     return (

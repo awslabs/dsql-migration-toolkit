@@ -234,7 +234,10 @@ def render_exclusion_button_row(ui, ctx: ExclusionDialogContext):
         errors = sum(1 for i in issues if i.severity is IssueSeverity.ERROR)
         lob = open_lob_candidates(
             scope_lob_candidates(
-                lob_exclusion_candidates(inventory, source_type=session_source_type(ctx.session)),
+                lob_exclusion_candidates(
+                    inventory, source_type=session_source_type(ctx.session),
+                    applied=inputs.applied,
+                ),
                 selected_tables=inputs.selected,
                 stored_selection=state.selection.selected_tables,
             ),
@@ -841,12 +844,13 @@ def _render_review_all(ui, resolution, view: dict, rerun) -> None:
         ).props("dense flat wrap-cells").classes("w-full")
 
 
-def _lob_candidates_open(ctx: ExclusionDialogContext, inventory, resolution):
+def _lob_candidates_open(ctx: ExclusionDialogContext, inventory, resolution, applied=None):
     """The type-based candidates of the tables in scope, minus what the OPEN rules exclude
-    (never a primary key: the candidates never offer one)."""
+    (never a primary key: the candidates never offer one). ``applied``: the applied
+    conversions, which decide whether a NOT NULL-domain column is still that domain."""
     source_type = session_source_type(ctx.session)
     candidates = scope_lob_candidates(
-        lob_exclusion_candidates(inventory, source_type=source_type),
+        lob_exclusion_candidates(inventory, source_type=source_type, applied=applied),
         selected_tables=list(resolution.in_scope), stored_selection=(),
     )
     return open_lob_candidates(candidates, resolution.columns)
@@ -916,7 +920,7 @@ def lob_rows(ctx: ExclusionDialogContext, inventory, inputs, resolution) -> "lis
     from dsql_migrator.ui.data_migration._models import exclusion_context_for
 
     source_type = session_source_type(ctx.session)
-    open_candidates = _lob_candidates_open(ctx, inventory, resolution)
+    open_candidates = _lob_candidates_open(ctx, inventory, resolution, inputs.applied)
     if not open_candidates:
         return []
     sizes = ctx.migration_state.value_sizes()
@@ -989,7 +993,7 @@ def _render_lob_section(ui, ctx, inventory, inputs, resolution, view, add_rules,
                         go_to_line=None) -> None:
     # The title needs only the counts, so the rows (target types, verdicts) are built only
     # while the section is open.
-    candidates = _lob_candidates_open(ctx, inventory, resolution)
+    candidates = _lob_candidates_open(ctx, inventory, resolution, inputs.applied)
     count = sum(len(c.columns) for c in candidates)
     over_count = len(current_over(ctx.migration_state, inventory, inputs, candidates))
     title = f"Oversized-LOB candidates ({count})"
