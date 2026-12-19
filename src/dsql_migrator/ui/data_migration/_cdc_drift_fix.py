@@ -786,15 +786,28 @@ _FIX_RENAME_EVIDENCE = {
 }
 
 
-def _fix_rename_notice(step, table: str, *, source_type) -> "tuple[str, str]":
+def _fix_rename_notice(
+    step, table: str, *, source_type, hold_network_types: bool = False
+) -> "tuple[str, str]":
     """``(header, body)`` of the ``info`` notice explaining one RENAME statement.
 
     Inventory and re-check evidence pair a gone column with a new one at the same position
     and type, and a dropped column plus an added one of the same type looks exactly like
     that when the added column lands where the dropped one was (an added column goes at
     the end of the table): the notice says "looks renamed" and how to add the column
-    instead. A case-only pair is stated as a rename."""
-    from dsql_migrator.core.cdc_schema_evolve import EVIDENCE_CASE, plan_add_columns
+    instead. A case-only pair is stated as a rename.
+
+    ``hold_network_types`` is the plan's (``plan_target_fix``: the deployed sink plugin
+    cannot stream an inet, cidr, macaddr or macaddr8 column, core.cdc
+    ``plugin_streams_network_types``): the column to add by hand is then text, which that
+    plugin streams, as :func:`_fix_network_notice` gives it, never the network type."""
+    from dsql_migrator.core.cdc import is_network_column_type
+    from dsql_migrator.core.cdc_schema_evolve import (
+        EVIDENCE_CASE,
+        _quote_ident,
+        _quote_qualified,
+        plan_add_columns,
+    )
 
     old, new = step.old, step.column
     evidence = _FIX_RENAME_EVIDENCE.get(step.evidence, "").format(old=old, new=new)
@@ -804,6 +817,13 @@ def _fix_rename_notice(step, table: str, *, source_type) -> "tuple[str, str]":
             table, [(new, step.source_type)], [], source_type=source_type
         ).steps
         manual = adds[0].ddl if adds else "ALTER TABLE … ADD COLUMN, nullable, with no default"
+        if adds and hold_network_types and is_network_column_type(adds[0].target_type):
+            native = str(adds[0].target_type).strip().lower().removeprefix("pg_catalog.")
+            manual = (
+                f"ALTER TABLE {_quote_qualified(table)} ADD COLUMN {_quote_ident(new)} text, "
+                "as text because this CDC infrastructure's sink plugin cannot stream a native "
+                f"{native} column"
+            )
         caveat = (
             f" The source catalog cannot tell this from {old} dropped and {new} added with "
             "the same type (an added column goes at the end of the table, where a dropped "
@@ -1356,6 +1376,10 @@ async def _open_add_column_dialog(
     inputs = _fix_inputs(migration_state, table, session)
     source_type = source_config.source_type
     is_pg = source_type is SourceType.POSTGRES
+    # A sink plugin older than v58 (or not identified) binds an inet, cidr, macaddr or
+    # macaddr8 value as varchar: the plan holds such a column, never adding it as that type,
+    # and a rename's notice gives it as text.
+    hold_network_types = not plugin_streams_network_types(inputs.sink_plugin)
 
     def _build_plan():
         engine = make_source_engine_factory(
@@ -1412,9 +1436,7 @@ async def _open_add_column_dialog(
             excluded=inputs.excluded,
             rule_matches=rule_matches,
             source_type=source_type,
-            # A sink plugin older than v58 (or not identified) binds an inet, cidr, macaddr or
-            # macaddr8 value as varchar: such a column is held, never added as that type.
-            hold_network_types=not plugin_streams_network_types(inputs.sink_plugin),
+            hold_network_types=hold_network_types,
         )
 
     try:
@@ -1484,7 +1506,10 @@ async def _open_add_column_dialog(
                             body=step.warning,
                         )
                 for step in renames:
-                    header, body = _fix_rename_notice(step, table, source_type=source_type)
+                    header, body = _fix_rename_notice(
+                        step, table, source_type=source_type,
+                        hold_network_types=hold_network_types,
+                    )
                     render_notice(ui, tone="info", header=header, body=body)
             for header, body, code in _fix_held_notices(
                 plan, table, migration_type=migration_type, is_pg=is_pg,

@@ -510,13 +510,24 @@ def test_the_pre_load_warning_follows_the_state(monkeypatch) -> None:
     inv, jobs = _inventory(_NAMES), _Jobs({})
     # No stack yet: the deploy registers the bundled plugin, which streams them.
     assert pre_load_network_type_warning(_with_applied(_state(_NAMES)), jobs, None, inv) is None
-    # A stack deployed with v58, and one with v57 whose target holds the column as text.
+    # A stack deployed with v58, and one with v57 whose target holds the column as text, as
+    # the applied DDL does.
     v58 = _with_applied(_state(_NAMES, phase="infra"))
     v58.set_cdc_deployed_plugin_version("v58")
     assert pre_load_network_type_warning(v58, jobs, None, inv) is None
-    text = _with_live(_state(_NAMES, phase="infra"), {"app.hosts": {"ip": "text"}})
+    all_text = {"app.hosts": SimpleNamespace(target_ddl=_ddl("hosts", "text")),
+                "app.users": _APPLIED["app.users"]}
+    text = _with_live(_state(_NAMES, phase="infra"), {"app.hosts": {"ip": "text"}},
+                      applied=all_text)
     text.set_cdc_deployed_plugin_version("v57")
     assert pre_load_network_type_warning(text, jobs, None, inv) is None
+    # v0.1.593 A6: the target holds it as text but the applied DDL has inet, which a Drop &
+    # reload re-creates it with -- warned about, and the warning says why.
+    reloaded = _with_live(_state(_NAMES, phase="infra"), {"app.hosts": {"ip": "text"}})
+    reloaded.set_cdc_deployed_plugin_version("v57")
+    (header, body) = pre_load_network_type_warning(reloaded, jobs, None, inv)
+    assert header == _HEADER
+    assert "app.hosts has that column as text on Aurora DSQL now, but a Drop & reload" in body
     # This session's deploy is creating the stack: the bundled plugin, whatever was read last.
     deploying = _with_applied(_state(_NAMES))
     deploying.set_cdc_deployed_plugin_version("v57")

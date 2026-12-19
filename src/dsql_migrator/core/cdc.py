@@ -2796,6 +2796,27 @@ def network_type_plugin_refusal(
     )
 
 
+def network_type_reload_sentence(tables: "Iterable[str]") -> "Optional[str]":
+    """What the Full Load card's network-type warning (the Data Migration step's
+    ``cdc_pre_load_network_type_warning``) adds about ``tables``: captured tables that Aurora
+    DSQL holds with such a column as text now (as 0.1.591 and earlier created it), while the
+    applied Schema Conversion DDL gives it one of :data:`NETWORK_COLUMN_TYPES`, so a Drop &
+    reload, or an Apply with Replace existing objects, re-creates them with that type, which
+    a sink plugin older than :data:`NETWORK_TYPE_MIN_PLUGIN_VERSION` cannot stream. ``None``
+    when there is none. The text names the tables (at most five, :func:`_bounded_names`).
+    Pure."""
+    names = list(dict.fromkeys(tables))
+    if not names:
+        return None
+    one = len(names) == 1
+    return (
+        f"{_bounded_names(names)} {'has' if one else 'have'} that column as text on Aurora "
+        "DSQL now, but a Drop & reload, or an Apply with Replace existing objects, re-creates "
+        f"{'it' if one else 'them'} from Schema Conversion's DDL, which has the "
+        "network-address type."
+    )
+
+
 def _network_type_unjudged_facts(names: "Sequence[str]", sink_plugin: object) -> str:
     """What :func:`network_type_unconfirmed_notice` and :func:`network_type_unread_refusal`
     open with: the applied DDL gives ``names`` such a column, the catalog read does not hold

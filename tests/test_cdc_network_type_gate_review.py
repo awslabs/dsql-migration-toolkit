@@ -493,3 +493,187 @@ def test_the_start_section_holds_such_a_table(monkeypatch) -> None:
                applied={"app.hosts": SimpleNamespace(target_ddl=_GENERATED_DDL)})
     hits, _start, _ui = _start_section(monkeypatch, state, names=["app.hosts"])
     assert hits == []
+
+
+# ---------------------------------------------------------------------------
+# 4. v0.1.593 A6: the pre-load warning counts a reload's DDL; a rename's note adds text
+# ---------------------------------------------------------------------------
+
+_A6_NAMES = ["app.hosts", "app.users"]
+
+
+def _a6_ddl(table, column_type):
+    return SimpleNamespace(
+        target_ddl=f'CREATE TABLE "app"."{table}" ("id" bigint PRIMARY KEY, "ip" {column_type})')
+
+
+def _pre_load(live, applied, *, plugin="v57", names=_A6_NAMES, uncaptured=None):
+    from dsql_migrator.ui.data_migration._models import cdc_pre_load_network_type_warning
+
+    return cdc_pre_load_network_type_warning(
+        names, planned=True, table_lock=None, sink_plugin=plugin, applied=applied,
+        live_column_types=live, uncaptured=uncaptured,
+    )
+
+
+_RELOAD_ONE = (
+    "app.hosts has that column as text on Aurora DSQL now, but a Drop & reload, or an Apply "
+    "with Replace existing objects, re-creates it from Schema Conversion's DDL, which has the "
+    "network-address type."
+)
+
+
+@pytest.mark.parametrize("plugin", ["v57", None])
+def test_the_pre_load_warning_counts_a_table_a_reload_re_creates_natively(plugin) -> None:
+    # FAILS WITHOUT THE FIX: judged by the catalog alone, a table 0.1.591 created as text was
+    # not warned about, while a Drop & reload (or an Apply with Replace existing objects)
+    # re-creates it from the applied DDL as inet, which Start CDC then refuses on this stack.
+    from tests.test_cdc_network_type_gate import _PRE_LOAD_ROUTES, _UNKNOWN, _fact
+
+    applied = {"app.hosts": _a6_ddl("hosts", "inet"), "app.users": _a6_ddl("users", "text")}
+    live = {"app.hosts": {"id": "bigint", "ip": "text"}, "app.users": {"id": "bigint"}}
+    fact = _fact() if plugin else _UNKNOWN
+    assert _pre_load(live, applied, plugin=plugin) == (
+        _HEADER,
+        f"{fact} {_RELOAD_ONE} Start CDC refuses a capture holding such a table. "
+        f"{_PRE_LOAD_ROUTES}{_OPEN}",
+    )
+    # A plugin that streams them: nothing to say, whatever the DDL or the catalog has.
+    assert _pre_load(live, applied, plugin="v58") is None
+    # The DDL has it as text too: a reload keeps it text, which any plugin streams.
+    assert _pre_load(live, {"app.hosts": _a6_ddl("hosts", "text")}) is None
+    # A column CDC does not send is not counted by either.
+    assert _pre_load(live, applied, uncaptured={"app.hosts": ["ip"]}) is None
+
+
+def test_a_native_table_whose_ddl_is_text_is_still_warned_about() -> None:
+    # Guard: an append keeps the table as the catalog has it (inet), so it still counts; it
+    # is not one a reload re-creates natively, so no reload sentence.
+    from tests.test_cdc_network_type_gate import _PRE_LOAD_ROUTES, _fact
+
+    applied = {"app.hosts": _a6_ddl("hosts", "text")}
+    live = {"app.hosts": {"id": "bigint", "ip": "inet"}}
+    assert _pre_load(live, applied) == (
+        _HEADER,
+        f"{_fact()} Start CDC refuses a capture holding such a table. {_PRE_LOAD_ROUTES}{_OPEN}",
+    )
+    # No catalog read at all: the applied DDL decides, as before, with no reload sentence.
+    (_header, body) = _pre_load(None, {"app.hosts": _a6_ddl("hosts", "inet")})
+    assert "Drop & reload" not in body.split("Start CDC refuses")[0]
+
+
+def test_the_reload_sentence_names_only_the_tables_the_ddl_alone_counts() -> None:
+    names = ["app.a", "app.b", "app.c"]
+    applied = {"app.a": _a6_ddl("a", "inet"), "app.b": _a6_ddl("b", "cidr"),
+               "app.c": _a6_ddl("c", "text")}
+    live = {"app.a": {"ip": "text"}, "app.b": {"ip": "text"}, "app.c": {"ip": "macaddr"}}
+    (_header, body) = _pre_load(live, applied, names=names)
+    assert body.startswith("CDC cannot stream app.a, app.b, app.c on this CDC infrastructure: "
+                           "each has an inet")
+    assert (
+        "app.a, app.b have that column as text on Aurora DSQL now, but a Drop & reload, or an "
+        "Apply with Replace existing objects, re-creates them from Schema Conversion's DDL, "
+        "which has the network-address type. Start CDC refuses a capture"
+    ) in body
+    assert "app.c have" not in body and "app.c has" not in body
+
+
+def test_the_reload_sentence_on_its_own() -> None:
+    from dsql_migrator.core.cdc import network_type_reload_sentence
+
+    assert network_type_reload_sentence([]) is None
+    assert network_type_reload_sentence(["app.hosts", "app.hosts"]) == _RELOAD_ONE
+    many = network_type_reload_sentence([f"app.t{i}" for i in range(7)])
+    assert many.startswith("app.t0, app.t1, app.t2, app.t3, app.t4 and 2 more have that column")
+    assert "re-creates them from" in many
+
+
+def _rename(source_type, *, evidence="inventory"):
+    from dsql_migrator.core.cdc_schema_evolve import RenameColumnStep
+
+    return RenameColumnStep(
+        column="ip", old="addr", source_type=source_type,
+        ddl='ALTER TABLE "public"."hosts" RENAME COLUMN "addr" TO "ip"', evidence=evidence,
+    )
+
+
+def _rename_body(step, **kwargs):
+    from dsql_migrator.ui.data_migration._cdc_drift_fix import _fix_rename_notice
+
+    return _fix_rename_notice(step, "public.hosts", source_type=SourceType.POSTGRES, **kwargs)[1]
+
+
+@pytest.mark.parametrize("spelled", ["inet", "cidr", "macaddr", "macaddr8"])
+def test_the_rename_notice_adds_a_text_column_on_an_older_plugin(spelled) -> None:
+    # FAILS WITHOUT THE FIX: "looks renamed" told the user to add ip by hand as
+    # ADD COLUMN "ip" inet on a v57 stack, whose sink binds the value as varchar and
+    # dead-letters every change carrying it (42804) -- the column the plan itself holds.
+    held = _rename_body(_rename(spelled), hold_network_types=True)
+    assert (
+        'Cancel and add ip by hand instead (ALTER TABLE "public"."hosts" ADD COLUMN "ip" text, '
+        "as text because this CDC infrastructure's sink plugin cannot stream a native "
+        f"{spelled} column): renaming would show the values of addr as ip."
+    ) in held
+    assert f'ADD COLUMN "ip" {spelled}' not in held
+    # A plugin that streams them (the default): the column's own type, as before.
+    for body in (_rename_body(_rename(spelled)),
+                 _rename_body(_rename(spelled), hold_network_types=False)):
+        assert f'(ALTER TABLE "public"."hosts" ADD COLUMN "ip" {spelled}): renaming' in body
+        assert "as text because" not in body
+
+
+def test_the_rename_notice_keeps_any_other_type_and_a_case_only_rename() -> None:
+    assert _rename_body(_rename("text"), hold_network_types=True) == _rename_body(_rename("text"))
+    assert '(ALTER TABLE "public"."hosts" ADD COLUMN "ip" text): renaming' in _rename_body(
+        _rename("text"), hold_network_types=True)
+    # A case-only rename offers no ADD at all.
+    case = _rename_body(_rename("inet", evidence="case"), hold_network_types=True)
+    assert "ADD COLUMN" not in case
+
+
+def _rename_dialog(monkeypatch, plugin):
+    """The REAL Fix target schema dialog for app.orders on a PostgreSQL CDC pipeline whose
+    stack was deployed with sink plugin ``plugin``: the inventory has addr inet where the
+    source now has ip inet, and Aurora DSQL still has addr."""
+    from tests.test_ui_data_migration import (
+        _g2_fake_nicegui,
+        _g2_logged,
+        _g2_session,
+        _g2_tones,
+        _g4_state,
+        _g4_stub_fix_dialog,
+        _g4_target_config,
+        _g6_inventory,
+        _g6_open,
+    )
+
+    _g2_fake_nicegui(monkeypatch)
+    _g2_logged(monkeypatch)
+    tones = _g2_tones(monkeypatch)
+    session = _g2_session(pg=True)
+    session.set_target(_g4_target_config())
+    state = _g4_state(
+        session, pg=True, inventory=_g6_inventory([("id", "integer"), ("addr", "inet")]))
+    state.set_cdc_deployed_plugin_version(plugin)
+    _g4_stub_fix_dialog(
+        monkeypatch, source_columns=[("id", "integer"), ("ip", "inet")],
+        target_columns=("id", "addr"), added=set(),
+    )
+    ui = _g6_open(session, state)
+    (rename,) = [(t, b) for t, h, b in tones if h == "addr looks renamed to ip on the source"]
+    return ui, rename
+
+
+@pytest.mark.parametrize("plugin", ["v57", None])
+def test_the_fix_dialog_passes_the_hold_to_the_rename_notice(monkeypatch, plugin) -> None:
+    # FAILS WITHOUT THE FIX: the dialog built the rename notice without the plan's hold.
+    ui, (tone, body) = _rename_dialog(monkeypatch, plugin)
+    assert 'ALTER TABLE "app"."orders" RENAME COLUMN "addr" TO "ip"' in ui.texts
+    assert tone == "info"
+    assert 'ADD COLUMN "ip" text, as text because this CDC infrastructure' in body
+    assert 'ADD COLUMN "ip" inet' not in body
+
+
+def test_the_fix_dialog_rename_notice_keeps_inet_on_a_plugin_that_streams_it(monkeypatch) -> None:
+    _ui, (_tone, body) = _rename_dialog(monkeypatch, "v58")
+    assert '(ALTER TABLE "app"."orders" ADD COLUMN "ip" inet): renaming' in body
