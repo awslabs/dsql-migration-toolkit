@@ -196,6 +196,23 @@ def test_the_zone_clock_is_a_name_at_time_zone_or_the_utc_clock_plus_an_offset()
             zone.clock_sql()
 
 
+def test_the_zone_set_statement_is_a_name_or_an_interval() -> None:
+    """v0.1.594: the statement the findings tell the application to run, and the Query
+    Converter writes for MySQL's SET time_zone (moved from the assessor)."""
+    assert SEOUL.set_statement() == "SET TIME ZONE 'Asia/Seoul'"
+    assert UTC.set_statement() == "SET TIME ZONE 'UTC'"
+    # The live-verified INTERVAL form: SET TIME ZONE '+09:00' is read as a POSIX zone.
+    assert PLUS_NINE.set_statement() == "SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE"
+    assert SourceZone("offset", "-05:30").set_statement() == (
+        "SET TIME ZONE INTERVAL '-05:30' HOUR TO MINUTE"
+    )
+    assert PLUS_NINE.set_clause() == "INTERVAL '+09:00' HOUR TO MINUTE"
+    linked = resolve_source_zone({"time_zone": "US/Eastern"}, _MY)
+    assert linked.set_statement() == "SET TIME ZONE 'America/New_York'"
+    with pytest.raises(ValueError):
+        UNKNOWN.set_statement()
+
+
 def test_a_zone_is_hashable_so_a_conversion_cache_can_key_on_it() -> None:
     assert {SEOUL, SourceZone("named", "Asia/Seoul", "time_zone 'Asia/Seoul'")} == {SEOUL}
 

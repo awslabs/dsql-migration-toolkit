@@ -1073,3 +1073,48 @@ def test_query_converter_ai_dba_answers_with_the_current_settings(
     session.set_aws_profile("dev")
     opened[-1]["streamer"]([{"role": "user", "text": "And now?"}], lambda _d: None)
     assert built[-1] == ("model-b", "dev")
+
+
+def test_convert_reads_the_zone_set_time_zone_system_names_from_evaluation() -> None:
+    """v0.1.594: once Evaluation has run, MySQL's SET time_zone = SYSTEM is written as the zone
+    the source server reported (its system_time_zone), not left for review."""
+    import sys
+    import types
+
+    from dsql_migrator.core.models import SourceInventory
+    from dsql_migrator.ui import query_playground as qp
+    from dsql_migrator.ui.session import SessionStore
+    from tests.test_ui_connect_ai_status import _io_bound, _Ui
+
+    inventory = SourceInventory(server_settings={"time_zone": "Asia/Seoul", "system_time_zone": "UTC"})
+    evaluation = types.SimpleNamespace(result=types.SimpleNamespace(inventory=inventory))
+    eval_store = types.SimpleNamespace(get_or_create=lambda _sid: evaluation)
+
+    def convert(sql: str, *, evaluated: bool) -> Optional[str]:
+        playground = PlaygroundStore()
+        state = playground.get_or_create("s")
+        state.sql = sql
+        ui = _Ui()
+        fake = types.ModuleType("nicegui")
+        fake.ui = ui  # type: ignore[attr-defined]
+        fake.run = types.SimpleNamespace(io_bound=_io_bound, cpu_bound=_io_bound)  # type: ignore[attr-defined]
+        saved = sys.modules.get("nicegui")
+        sys.modules["nicegui"] = fake
+        try:
+            content = qp.build_query_playground_screen(
+                SessionStore(), "s", playground_store=playground,
+                eval_store=eval_store if evaluated else None,
+            )
+            content(lambda: None)
+            ui.find_button("Convert").click()
+        finally:
+            if saved is None:
+                sys.modules.pop("nicegui", None)
+            else:
+                sys.modules["nicegui"] = saved
+        assert state.result is not None
+        return state.result.converted_sql
+
+    assert convert("SET time_zone = SYSTEM", evaluated=True) == "SET TIME ZONE 'UTC'"
+    assert convert("SET time_zone = DEFAULT", evaluated=True) == "SET TIME ZONE 'Asia/Seoul'"
+    assert convert("SET time_zone = SYSTEM", evaluated=False) == "SET time_zone = SYSTEM"

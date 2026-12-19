@@ -25,6 +25,10 @@ What it does:
   :func:`_quote_postgres_reserved_names`). A query that starts with ``FROM``, as sqlglot
   reads one after a name MySQL 5.7 takes and 8.0 reserves (``SELECT id, lateral FROM t``),
   is refused as a parse error.
+- **Time zone:** MySQL's ``SET time_zone = ...``, which Aurora DSQL has no parameter for, is
+  written as its ``SET TIME ZONE`` (a fixed offset as an INTERVAL); one the conversion cannot
+  write -- ``SET GLOBAL``, a variable, a ``SYSTEM`` the Evaluation inventory does not tell --
+  is left as written and flagged (see :func:`_rewrite_time_zone`).
 - **Row locks** (Requirement 4.2): Aurora DSQL runs ``SELECT ... FOR UPDATE`` (with
   any WHERE clause, across joins) and ``FOR KEY SHARE`` but takes no locks: it checks
   the selected rows at COMMIT and fails the transaction with SQLSTATE 40001 on a
@@ -65,7 +69,7 @@ from __future__ import annotations
 
 import re
 from enum import Enum
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import sqlglot
 from sqlglot import exp
@@ -84,6 +88,12 @@ from dsql_migrator.core.mysql_view_sql import (
     unquote_json_extracts,
 )
 from dsql_migrator.core.pg_names import PG_RESERVED_WORDS, pg_fold_unquoted
+from dsql_migrator.core.source_time_zone import (
+    UNREAD_ZONE,
+    SourceZone,
+    _is_tzdata_name,
+    resolve_source_zone,
+)
 
 _POSTGRES = "postgres"
 
@@ -228,6 +238,9 @@ CODE_WITH_ROLLUP = "WITH_ROLLUP"
 CODE_USER_VARIABLE = "USER_VARIABLE"
 # MySQL's EXPLAIN / DESCRIBE, which is written DESCRIBE: Aurora DSQL has no such statement.
 CODE_EXPLAIN_STATEMENT = "EXPLAIN_STATEMENT"
+# A MySQL SET time_zone the conversion cannot write as Aurora DSQL's SET TIME ZONE (SYSTEM,
+# a variable, SET GLOBAL, ...): Aurora DSQL has no time_zone parameter.
+CODE_TIME_ZONE = "TIME_ZONE"
 # A MySQL call the conversion leaves as written (a MySQL-only or user function): it fails
 # on Aurora DSQL unless the function exists there.
 CODE_UNTRANSLATED_CALL = "UNTRANSLATED_CALL"
@@ -2300,6 +2313,193 @@ def _rewrite_with_rollup(tree: exp.Expression) -> "Optional[QueryWarning]":
     )
 
 
+# MySQL's scope keywords for a system variable (SET GLOBAL x, or @@global.x): the session's,
+# and the server's -- its default for new sessions.
+_SESSION_SCOPES = frozenset({"SESSION", "LOCAL"})
+_SERVER_SCOPES = frozenset({"GLOBAL", "PERSIST", "PERSIST_ONLY"})
+# The statement a time-zone note offers when it cannot name the zone.
+_ANY_ZONE_SET = "SET TIME ZONE 'Area/City'"
+
+
+def _is_time_zone_variable(variable: Optional[exp.Expression]) -> bool:
+    """``variable`` names MySQL's ``time_zone`` (in any case, backquoted or not), unqualified
+    or as a system variable (``@@time_zone``, ``@@session.time_zone``)."""
+    if isinstance(variable, exp.Column):
+        return not variable.table and variable.name.lower() == "time_zone"
+    return isinstance(variable, exp.SessionParameter) and variable.name.lower() == "time_zone"
+
+
+def _time_zone_assignment(statement: exp.Set) -> "Optional[tuple[exp.SetItem, bool]]":
+    """The SET's last ``time_zone`` assignment -- MySQL applies them in order -- and whether it
+    sets the server's default (GLOBAL, PERSIST, PERSIST_ONLY, @@global. ...) rather than the
+    session's zone. As in MySQL, a scope keyword holds for the assignments after it that name
+    none (SET GLOBAL sql_mode = '', time_zone = ...)."""
+    found = None
+    scope = "SESSION"
+    for item in statement.expressions:
+        if not isinstance(item, exp.SetItem):
+            continue
+        kind = item.text("kind").upper()
+        if kind in _SESSION_SCOPES or kind in _SERVER_SCOPES:
+            scope = kind
+        assignment = item.this
+        if isinstance(assignment, exp.EQ) and _is_time_zone_variable(assignment.this):
+            variable = assignment.this
+            own = variable.text("kind").upper() if isinstance(variable, exp.SessionParameter) else ""
+            found = (item, (own or scope) in _SERVER_SCOPES)
+    return found
+
+
+def _tzdata_zone(zone: SourceZone) -> SourceZone:
+    """``zone``, or unknown for a name tzdata does not give: MySQL's time_zone takes any name
+    its time zone tables hold, and Aurora DSQL refuses one tzdata lacks (22023)."""
+    if zone.kind == "named" and not zone.link and not _is_tzdata_name(zone.zone):
+        return UNREAD_ZONE
+    return zone
+
+
+def _session_zone(text: str) -> SourceZone:
+    """The zone ``SET time_zone = 'text'`` gives a MySQL session, as :func:`resolve_source_zone`
+    reads a time_zone: a fixed offset, UTC, or a zone name tzdata gives -- a link as the zone
+    it links to (``US/Eastern`` is ``America/New_York``), tzdata's ``posix/`` copy of a zone
+    as the zone itself; else unknown. Not a ``right/`` copy, which counts leap seconds: its
+    clock is some seconds behind the zone's."""
+    text = text.strip()
+    if text[:6].lower() == "posix/" and _is_tzdata_name(text[6:]):
+        text = text[6:]
+    return _tzdata_zone(resolve_source_zone({"time_zone": text}, SourceType.MYSQL))
+
+
+def _server_zone(settings: "Mapping[str, str]", word: str) -> SourceZone:
+    """The zone ``time_zone = SYSTEM`` (the server's own, ``system_time_zone``) or ``DEFAULT``
+    (its GLOBAL ``time_zone``) gives a session, from the settings Evaluation read; unknown when
+    they were not read or do not tell it (SYSTEM is told only when the server reports UTC)."""
+    read = {
+        key: settings[key]
+        for key in ("time_zone", "system_time_zone")
+        if isinstance(settings.get(key), str)
+    }
+    if word == "SYSTEM":
+        read["time_zone"] = "SYSTEM"
+    if "time_zone" not in read:
+        return UNREAD_ZONE
+    return _tzdata_zone(resolve_source_zone(read, SourceType.MYSQL))
+
+
+def _assigned_zone(
+    value: Optional[exp.Expression], settings: "Mapping[str, str]"
+) -> "tuple[SourceZone, bool]":
+    """The zone ``time_zone = value`` gives the session -- unknown for an expression -- and
+    whether ``value`` is SYSTEM or DEFAULT, the server's zone, which the statement does not
+    name."""
+    if isinstance(value, exp.Var) or (isinstance(value, exp.Literal) and value.is_string):
+        text = value.name.strip()
+        word = text.upper()
+        if word == "SYSTEM" or (word == "DEFAULT" and isinstance(value, exp.Var)):
+            return _server_zone(settings, word), True
+        return _session_zone(text), False
+    return UNREAD_ZONE, False
+
+
+def _set_item_name(item: exp.Expression) -> str:
+    """What a SET item sets, as MySQL writes it: ``sql_mode``, ``@x``, ``NAMES``."""
+    assignment = item.this if isinstance(item, exp.SetItem) else None
+    if isinstance(assignment, exp.EQ):
+        return assignment.this.sql(dialect=MYSQL_EXPRESSION_DIALECT)
+    return item.text("kind").upper() or item.sql(dialect=MYSQL_EXPRESSION_DIALECT)
+
+
+def _time_zone_note(
+    statement: exp.Set, item: exp.SetItem, server: bool, settings: "Mapping[str, str]"
+) -> str:
+    """Why ``item``, a time_zone assignment the conversion does not write, is left as written,
+    and the statement to write instead."""
+    value = item.this.expression
+    if server:
+        zone, _system = _assigned_zone(value, {})
+        suggest = zone.set_statement() if zone.kind != "unknown" else _ANY_ZONE_SET
+        return (
+            "SET GLOBAL time_zone (or PERSIST) sets the MySQL server's default zone. Aurora "
+            "DSQL has no server-wide setting: a session runs in UTC unless it sets its own "
+            "zone. The statement is left as written and fails there (42704): leave it out, and "
+            f"have the application run {suggest} on every new connection."
+        )
+    zone, system = _assigned_zone(value, settings)
+    if system and zone.kind == "unknown":
+        return (
+            "time_zone = SYSTEM (or DEFAULT) gives the session the MySQL server's own zone "
+            "(its host's zone, or its GLOBAL time_zone), which the statement does not name. It "
+            "is left as written and fails on Aurora DSQL (42704): write SET TIME ZONE with that "
+            "zone ('Asia/Seoul', or INTERVAL '+09:00' HOUR TO MINUTE for a fixed offset), or SET "
+            "TIME ZONE 'UTC' if it is UTC. Evaluation names the source's zone when it is not UTC "
+            "(SOURCE_TIME_ZONE)."
+        )
+    if zone.kind == "unknown":
+        return (
+            f"time_zone is set to {value.sql(dialect=MYSQL_EXPRESSION_DIALECT)}, which the "
+            "conversion cannot read as a zone. Aurora DSQL's SET TIME ZONE takes a literal: SET "
+            "TIME ZONE 'Asia/Seoul', or SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE for a "
+            "fixed offset (not '+09:00' alone, which PostgreSQL reads as a POSIX zone, "
+            "UTC-09:00). Left as written, the statement fails there (42704)."
+        )
+    others = ", ".join(
+        dict.fromkeys(_set_item_name(other) for other in statement.expressions if other is not item)
+    )
+    return (
+        f"This SET also sets {others}. Aurora DSQL has no time_zone parameter (42704) and its "
+        f"SET takes one setting per statement: run {zone.set_statement()} as a statement of its "
+        "own. The statement is left as written."
+    )
+
+
+def _rewrite_time_zone(
+    tree: exp.Expression, settings: "Mapping[str, str]"
+) -> "tuple[exp.Expression, list[QueryWarning]]":
+    """MySQL's ``SET time_zone = ...`` written as Aurora DSQL's ``SET TIME ZONE``: Aurora DSQL
+    has no ``time_zone`` parameter (42704). A session's fixed offset is written ``SET TIME
+    ZONE INTERVAL '+09:00' HOUR TO MINUTE`` -- as a string, '+09:00' is read as a POSIX zone,
+    UTC-09:00 -- and a zone name, or UTC, ``SET TIME ZONE 'Asia/Seoul'`` (as Schema Conversion
+    writes the source's zone: a tzdata link as the zone it links to). MySQL's ``SET LOCAL``
+    is the session's setting, so it is never written as PostgreSQL's, which lasts only for
+    the transaction. ``SYSTEM`` and ``DEFAULT`` name the source server's zone: written as it,
+    from the ``settings`` Evaluation read, when they tell it.
+
+    The rest is left as written, with a MANUAL note (CODE_TIME_ZONE) giving the statement to
+    write: a value the conversion cannot read (a variable, an expression, a zone tzdata does
+    not name), the server's default (SET GLOBAL / PERSIST, @@global.), and a SET that sets
+    other variables too. Returns the tree -- a SET that is the whole statement is replaced --
+    and the notes. First in the MySQL block, so no check reads the variable as a column."""
+    notes: list[str] = []
+    for statement in list(tree.find_all(exp.Set)):
+        found = _time_zone_assignment(statement)
+        if found is None:
+            continue
+        item, server = found
+        zone, _system = _assigned_zone(item.this.expression, settings)
+        if not server and zone.kind != "unknown" and len(statement.expressions) == 1:
+            command = exp.Command(
+                this="SET TIME ZONE", expression=exp.Literal.string(zone.set_clause())
+            )
+            command.add_comments([c for node in statement.walk() for c in node.comments or ()])
+            if statement is tree:
+                tree = command
+            else:
+                statement.replace(command)
+            continue
+        notes.append(_time_zone_note(statement, item, server, settings))
+        # Left as written: the variable is MySQL's, not a column, so it is kept as it renders,
+        # where neither the MIXED_CASE_NAME note (TIME_ZONE) nor the reserved-name quoting
+        # reads it.
+        variable = item.this.this
+        if isinstance(variable, exp.Column):
+            variable.replace(exp.var(variable.sql(dialect=_POSTGRES)))
+    warnings = [
+        QueryWarning(code=CODE_TIME_ZONE, classification=Classification.MANUAL, message=note)
+        for note in dict.fromkeys(notes)
+    ]
+    return tree, warnings
+
+
 def _user_variable_warning(tree: exp.Expression) -> "Optional[QueryWarning]":
     """MANUAL for MySQL's user variables (@rn, @rn := @rn + 1, SET @x = 1), which Aurora DSQL
     has no form for -- each written back as MySQL spells it (PostgreSQL's rendering, $rn, is
@@ -2843,6 +3043,7 @@ class QueryConverter:
         source_type: SourceType = SourceType.MYSQL,
         column_types: "Sequence[tuple[str, Sequence[tuple[str, str]]]]" = (),
         column_names: "Sequence[tuple[str, Sequence[str]]]" = (),
+        server_settings: "Optional[Mapping[str, str]]" = None,
     ) -> None:
         self._source_type = source_type
         # The Evaluation inventory's column types (table_type_index entries), so a MySQL
@@ -2852,6 +3053,9 @@ class QueryConverter:
         # Its columns as the source spells them (table_column_names), so a NATURAL JOIN's
         # label is matched to a table's column as Aurora DSQL matches it.
         self._column_names = tuple(column_names)
+        # The source's server settings Evaluation read (SourceInventory.server_settings), so
+        # a MySQL SET time_zone = SYSTEM / DEFAULT is written as the zone it names there.
+        self._server_settings = dict(server_settings or {})
 
     @property
     def _is_postgres(self) -> bool:
@@ -2896,8 +3100,9 @@ class QueryConverter:
         parsed/transpiled, never executed (Requirement 9.4).
 
         The MySQL-only rewrites (``ON DUPLICATE KEY UPDATE`` -> ``ON CONFLICT``,
-        ``JSON_UNQUOTE``) are skipped for a PostgreSQL source: neither construct exists
-        there, so running them could only misfire.
+        ``JSON_UNQUOTE``, ``SET time_zone`` -> ``SET TIME ZONE``) are skipped for a
+        PostgreSQL source: none of these constructs exists there, so running them could only
+        misfire.
         """
         engine = "PostgreSQL" if self._is_postgres else "MySQL"
         # MySQL's LOW_PRIORITY / QUICK / IGNORE ... after the verb and HIGH_PRIORITY /
@@ -2940,6 +3145,9 @@ class QueryConverter:
         warnings: list[QueryWarning] = []
 
         if not self._is_postgres:
+            # First: SET time_zone becomes a statement no later check reads as names.
+            tree, zone_notes = _rewrite_time_zone(tree, self._server_settings)
+            warnings.extend(zone_notes)
             # Before anything reads a hint's content as calls or names.
             settings = _drop_optimizer_hints(tree)
             # On the SOURCE's names, before a rewrite adds its own (EXCLUDED.col).
@@ -3080,6 +3288,7 @@ __all__ = [
     "CODE_WITH_ROLLUP",
     "CODE_USER_VARIABLE",
     "CODE_EXPLAIN_STATEMENT",
+    "CODE_TIME_ZONE",
     "CODE_UNTRANSLATED_CALL",
     "CODE_UNMAPPED_DATE_FORMAT",
     "CODE_MYSQL_SEMANTICS",

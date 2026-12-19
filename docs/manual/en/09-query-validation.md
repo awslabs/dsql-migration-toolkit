@@ -44,6 +44,10 @@ quoted, in lower case (`"user"`, the name Schema Conversion gives a column the s
 `user`). Once Evaluation has run, a column of a table it lists is written as the source spells
 it, and a result column keeps the name the query gives it (`SELECT user` becomes
 `SELECT "User" AS user`). A label after `AS` stays as written.
+`SET time_zone = '+09:00'` becomes `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE` (a zone
+name: `SET TIME ZONE 'Asia/Seoul'`); one it cannot write (`SYSTEM` or `DEFAULT` when Evaluation
+could not tell the source's zone, `SET GLOBAL`, an expression) is flagged with the statement
+to write.
 Every such finding is classified **MANUAL**. For the broader application-code anti-pattern
 scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupported functions) see
 [Chapter 2](02-evaluation-and-schema-conversion.md).

@@ -1684,3 +1684,271 @@ def test_a_keyword_name_sqlglot_reads_as_a_name_is_quoted(sql: str, expected: st
     result = _convert(sql)
     assert result.converted_sql == expected
     assert result.classification is Classification.AUTO
+
+
+# ---------------------------------------------------------------------------
+# MySQL's SET time_zone is written as Aurora DSQL's SET TIME ZONE (v0.1.594)
+# ---------------------------------------------------------------------------
+
+_PLUS_NINE = "SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE"
+
+
+def _time_zone_notes(result: QueryConversionResult) -> "list[str]":
+    from dsql_migrator.core.query_converter import CODE_TIME_ZONE
+
+    return [warning.message for warning in result.warnings if warning.code == CODE_TIME_ZONE]
+
+
+def test_a_mysql_set_time_zone_offset_is_written_as_an_interval() -> None:
+    # It came back unchanged and Automatic, and failed on Aurora DSQL, which has no
+    # time_zone parameter (42704). SET TIME ZONE '+09:00' would be read as a POSIX zone,
+    # UTC-09:00, so the offset is an INTERVAL.
+    result = _convert("SET time_zone = '+09:00'")
+    assert result.converted_sql == _PLUS_NINE
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+    assert result.statement_kind is StatementKind.OTHER
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SET SESSION time_zone = '+09:00'",
+        "SET LOCAL time_zone = '+09:00'",
+        "SET @@time_zone = '+09:00'",
+        "SET @@session.time_zone = '+09:00'",
+        "SET @@SESSION.TIME_ZONE = '+09:00'",
+        "SET @@local.time_zone = '+09:00'",
+        "SET `time_zone` = '+09:00'",
+        # mysqldump's spelling: it also got a false MIXED_CASE_NAME note.
+        "SET TIME_ZONE = '+09:00'",
+        "SET time_zone := '+09:00'",
+        "set time_zone='+09:00';",
+    ],
+)
+def test_every_spelling_of_the_sessions_time_zone_is_written_alike(sql: str) -> None:
+    result = _convert(sql)
+    assert result.converted_sql == _PLUS_NINE
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+def test_mysql_set_local_time_zone_is_not_postgresqls_set_local() -> None:
+    # MySQL's LOCAL is the session's setting; PostgreSQL's SET LOCAL lasts only for the
+    # transaction.
+    for value, written in (("'+09:00'", _PLUS_NINE), ("'Asia/Seoul'", "SET TIME ZONE 'Asia/Seoul'")):
+        converted = _convert(f"SET LOCAL time_zone = {value}").converted_sql
+        assert converted == written
+        assert not converted.upper().startswith("SET LOCAL")
+
+
+@pytest.mark.parametrize(
+    ("value", "written"),
+    [
+        ("'+9:00'", "INTERVAL '+09:00' HOUR TO MINUTE"),
+        ("'-05:30'", "INTERVAL '-05:30' HOUR TO MINUTE"),
+        ("'+14:00'", "INTERVAL '+14:00' HOUR TO MINUTE"),
+        ("'+00:00'", "'UTC'"),
+        ("'-00:00'", "'UTC'"),
+        ("'UTC'", "'UTC'"),
+        ("'GMT'", "'UTC'"),
+        ("UTC", "'UTC'"),
+        ("'Asia/Seoul'", "'Asia/Seoul'"),
+        ("'asia/seoul'", "'asia/seoul'"),
+        ("'America/Argentina/Salta'", "'America/Argentina/Salta'"),
+        ("'Etc/GMT-9'", "'Etc/GMT-9'"),
+        # A tzdata link is written as the zone it links to, as Schema Conversion writes the
+        # source's zone: a PostgreSQL build need not have the link.
+        ("'US/Eastern'", "'America/New_York'"),
+        ("'Japan'", "'Asia/Tokyo'"),
+        # tzdata's posix/ copy of a zone is the zone; Aurora DSQL refuses the prefix (22023).
+        ("'posix/Asia/Seoul'", "'Asia/Seoul'"),
+    ],
+)
+def test_a_readable_time_zone_is_written_as_set_time_zone(value: str, written: str) -> None:
+    result = _convert(f"SET time_zone = {value}")
+    assert result.converted_sql == f"SET TIME ZONE {written}"
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "as_written"),
+    [
+        ("SET time_zone = SYSTEM", "SET time_zone = SYSTEM"),
+        ("SET time_zone = 'SYSTEM'", "SET time_zone = 'SYSTEM'"),
+        ("SET time_zone = DEFAULT", "SET time_zone = DEFAULT"),
+        ("SET time_zone = @old_tz", "SET time_zone = @old_tz"),
+        ("SET TIME_ZONE = @OLD_TIME_ZONE", "SET TIME_ZONE = @OLD_TIME_ZONE"),
+        ("SET time_zone = CONCAT('+0', '9:00')", "SET time_zone = '+0' || '9:00'"),
+        ("SET time_zone = 9", "SET time_zone = 9"),
+        ("SET time_zone = ''", "SET time_zone = ''"),
+        ("SET time_zone = '+15:00'", "SET time_zone = '+15:00'"),
+        # A word the zone-name shape takes, but no zone tzdata gives: Aurora DSQL refuses it.
+        ("SET time_zone = 'foo'", "SET time_zone = 'foo'"),
+        ("SET time_zone = 'Foo/Bar'", "SET time_zone = 'Foo/Bar'"),
+        # tzdata's right/ copy counts leap seconds: its clock is not the zone's.
+        ("SET time_zone = 'right/Asia/Seoul'", "SET time_zone = 'right/Asia/Seoul'"),
+        ("SET GLOBAL time_zone = '+09:00'", "SET GLOBAL time_zone = '+09:00'"),
+        ("SET PERSIST time_zone = '+09:00'", "SET PERSIST time_zone = '+09:00'"),
+        ("SET PERSIST_ONLY time_zone = 'UTC'", "SET PERSIST_ONLY time_zone = 'UTC'"),
+        ("SET @@global.time_zone = '+09:00'", "SET @@global.time_zone = '+09:00'"),
+        ("SET @@persist.time_zone = '+09:00'", "SET @@persist.time_zone = '+09:00'"),
+    ],
+)
+def test_a_time_zone_the_conversion_cannot_write_is_left_as_written_for_review(
+    sql: str, as_written: str
+) -> None:
+    result = _convert(sql)
+    assert result.converted_sql == as_written
+    assert result.classification is Classification.MANUAL
+    assert len(_time_zone_notes(result)) == 1
+    assert CODE_MIXED_CASE_NAME not in _codes(result)
+
+
+def test_a_time_zone_variable_keeps_its_user_variable_note() -> None:
+    from dsql_migrator.core.query_converter import CODE_TIME_ZONE, CODE_USER_VARIABLE
+
+    result = _convert("SET time_zone = @old_tz")
+    assert _codes(result) == {CODE_TIME_ZONE, CODE_USER_VARIABLE}
+    (note,) = _time_zone_notes(result)
+    assert note.startswith("time_zone is set to @old_tz, which the conversion cannot read as a zone.")
+    assert "SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE for a fixed offset" in note
+
+
+def test_each_time_zone_note_says_why_and_what_to_write() -> None:
+    (system,) = _time_zone_notes(_convert("SET time_zone = SYSTEM"))
+    assert system.startswith("time_zone = SYSTEM (or DEFAULT) gives the session the MySQL server's")
+    assert "(SOURCE_TIME_ZONE)" in system
+    assert _time_zone_notes(_convert("SET time_zone = DEFAULT")) == [system]
+    (server,) = _time_zone_notes(_convert("SET GLOBAL time_zone = '+09:00'"))
+    assert "Aurora DSQL has no server-wide setting" in server
+    assert f"have the application run {_PLUS_NINE} on every new connection." in server
+    # A value it cannot read gives no statement of its own.
+    (unread,) = _time_zone_notes(_convert("SET GLOBAL time_zone = @tz"))
+    assert "run SET TIME ZONE 'Area/City' on every new connection." in unread
+    (foo,) = _time_zone_notes(_convert("SET time_zone = 'foo'"))
+    assert foo.startswith("time_zone is set to 'foo', which the conversion cannot read as a zone.")
+
+
+@pytest.mark.parametrize(
+    ("sql", "others", "statement"),
+    [
+        ("SET NAMES utf8mb4, time_zone = '+00:00'", "NAMES", "SET TIME ZONE 'UTC'"),
+        ("SET time_zone = '+09:00', sql_mode = ''", "sql_mode", _PLUS_NINE),
+        ("SET @a = 1, time_zone = 'US/Eastern'", "@a", "SET TIME ZONE 'America/New_York'"),
+    ],
+)
+def test_a_set_of_several_variables_is_left_as_written_with_the_statement_to_run(
+    sql: str, others: str, statement: str
+) -> None:
+    result = _convert(sql)
+    assert result.classification is Classification.MANUAL
+    assert "SET TIME ZONE" not in result.converted_sql
+    (note,) = _time_zone_notes(result)
+    assert note.startswith(f"This SET also sets {others}. ")
+    assert f"run {statement} as a statement of its own." in note
+
+
+def test_a_scope_keyword_holds_for_the_assignments_after_it() -> None:
+    # As in MySQL: SET GLOBAL a = ..., b = ... sets both GLOBAL.
+    (note,) = _time_zone_notes(_convert("SET GLOBAL sql_mode = '', time_zone = '+00:00'"))
+    assert "Aurora DSQL has no server-wide setting" in note
+    (note,) = _time_zone_notes(_convert("SET GLOBAL sql_mode = '', SESSION time_zone = '+00:00'"))
+    assert note.startswith("This SET also sets sql_mode. ")
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("/* app */ SET time_zone = '+09:00'", f"/* app */ {_PLUS_NINE}"),
+        ("SET time_zone = 'UTC' /* d */", "/* d */ SET TIME ZONE 'UTC'"),
+        (
+            "BEGIN; SET time_zone='+09:00'; SELECT 1; COMMIT",
+            f"BEGIN; {_PLUS_NINE}; SELECT 1; COMMIT",
+        ),
+    ],
+)
+def test_a_time_zone_in_a_block_or_with_a_comment_is_written_in_place(sql: str, expected: str) -> None:
+    result = _convert(sql)
+    assert result.converted_sql == expected
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+def test_one_note_for_a_time_zone_set_twice_alike() -> None:
+    result = _convert("BEGIN; SET time_zone = SYSTEM; SELECT 1; SET time_zone = SYSTEM; COMMIT")
+    assert len(_time_zone_notes(result)) == 1
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SET time_zone = SYSTEM",
+        "SET time_zone = DEFAULT",
+        "SET time_zone = @old_tz",
+        "SET time_zone = '+15:00'",
+        "SET time_zone = 'foo'",
+        "SET GLOBAL time_zone = '+09:00'",
+        "SET GLOBAL time_zone = @tz",
+        "SET NAMES utf8mb4, time_zone = '+09:00'",
+        "SET time_zone = '-05:30', sql_mode = ''",
+    ],
+)
+def test_no_time_zone_note_offers_an_offset_as_a_zone_name(sql: str) -> None:
+    notes = _time_zone_notes(_convert(sql))
+    assert notes
+    for note in notes:
+        assert "SET TIME ZONE '+" not in note and "SET TIME ZONE '-" not in note
+
+
+@pytest.mark.parametrize(
+    ("settings", "system", "default"),
+    [
+        # The server reports UTC: SYSTEM is UTC, and DEFAULT (GLOBAL time_zone SYSTEM) too.
+        ({"time_zone": "SYSTEM", "system_time_zone": "UTC"}, "'UTC'", "'UTC'"),
+        # SYSTEM is the server's own zone, not its GLOBAL time_zone; DEFAULT is that.
+        ({"time_zone": "Asia/Seoul", "system_time_zone": "UTC"}, "'UTC'", "'Asia/Seoul'"),
+        ({"time_zone": "+09:00", "system_time_zone": "UTC"}, "'UTC'", "INTERVAL '+09:00' HOUR TO MINUTE"),
+        # DEFAULT is the GLOBAL value, not the one init_connect sets.
+        (
+            {"time_zone": "US/Eastern", "time_zone (init_connect)": "UTC"},
+            None,
+            "'America/New_York'",
+        ),
+        # An abbreviation tells no zone.
+        ({"time_zone": "SYSTEM", "system_time_zone": "KST"}, None, None),
+        ({"system_time_zone": "UTC"}, "'UTC'", None),
+        ({}, None, None),
+    ],
+)
+def test_system_and_default_are_written_as_the_zone_evaluation_read(
+    settings: dict, system: "str | None", default: "str | None"
+) -> None:
+    converter = QueryConverter(server_settings=settings)
+    for sql, written in (
+        ("SET time_zone = SYSTEM", system),
+        ("SET SESSION time_zone = 'system'", system),
+        ("SET time_zone = DEFAULT", default),
+    ):
+        result = converter.convert(sql)
+        if written is None:
+            assert result.classification is Classification.MANUAL, sql
+            assert _time_zone_notes(result), sql
+        else:
+            assert result.converted_sql == f"SET TIME ZONE {written}", sql
+            assert result.warnings == [], sql
+    # The server's default is never written for the session, whatever the settings.
+    assert converter.convert("SET GLOBAL time_zone = SYSTEM").classification is Classification.MANUAL
+
+
+def test_a_postgresql_source_and_other_mysql_settings_are_left_as_before() -> None:
+    from dsql_migrator.core.models import SourceType
+
+    postgres = QueryConverter(source_type=SourceType.POSTGRES)
+    for sql in ("SET TIME ZONE 'UTC'", "SET timezone = 'UTC'", "SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE"):
+        result = postgres.convert(sql)
+        assert result.converted_sql == sql
+        assert result.classification is Classification.AUTO
+    result = _convert("SET sql_mode = ''")
+    assert (result.converted_sql, result.warnings) == ("SET sql_mode = ''", [])

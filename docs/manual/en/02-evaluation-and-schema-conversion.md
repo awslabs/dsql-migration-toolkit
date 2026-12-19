@@ -756,10 +756,12 @@ clock for you to review.
 
 The `SOURCE_TIME_ZONE` item (**Review needed**) names those columns and views. Your part
 is in the application: if it relies on the session's zone (`NOW()` or `CURRENT_DATE`
-written into such a column, or compared with one), it runs `SET TIME ZONE 'Asia/Seoul'` on
-every new Aurora DSQL connection, or names the zone in its SQL. When the zone cannot be
-told, an advisory item says so and the conversion assumes UTC: if the source is not in
-UTC, edit those defaults in Schema Conversion and set the zone in the application. The
+written into such a column, or compared with one), it runs `SET TIME ZONE 'Asia/Seoul'` (for
+a fixed offset, `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE`: written as `'+09:00'`,
+PostgreSQL reads the offset as west of UTC) on every new Aurora DSQL connection, or names
+the zone in its SQL. When the zone cannot be told, an advisory item says so and the
+conversion assumes UTC: if the source is not in UTC, edit those defaults in Schema
+Conversion and set the zone in the application. The
 zone read is the one an application session gets by default: on MySQL the GLOBAL
 `time_zone` (or the one the parameter group's `init_connect` sets), on PostgreSQL the
 default `TimeZone`, including an `ALTER DATABASE` or `ALTER ROLE` default but not the

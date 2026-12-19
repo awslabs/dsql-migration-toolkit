@@ -702,7 +702,9 @@ Aurora DSQL 세션은 다른 시간대를 설정하지 않는 한 UTC로 실행�
 `SOURCE_TIME_ZONE` 항목(**Review needed**)은 해당 컬럼과 뷰를 알려 줍니다. 여러분이 할 일은
 애플리케이션에 있습니다: 애플리케이션이 세션 시간대에 의존한다면(그런 컬럼에 `NOW()`나
 `CURRENT_DATE`를 쓰거나 그런 컬럼과 비교한다면), 새 Aurora DSQL 연결마다
-`SET TIME ZONE 'Asia/Seoul'`을 실행하거나 SQL에 시간대를 직접 쓰게 하세요. 시간대를 판별할 수 없으면
+`SET TIME ZONE 'Asia/Seoul'`(고정 오프셋이면 `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE`:
+`'+09:00'`로 쓰면 PostgreSQL은 그 오프셋을 UTC 서쪽으로 읽습니다)을 실행하거나 SQL에 시간대를
+직접 쓰게 하세요. 시간대를 판별할 수 없으면
 권고 항목이 그렇다고 알리며, 변환은 UTC를 가정합니다: 소스가 UTC가 아니라면 Schema Conversion에서 그
 기본값들을 편집하고 애플리케이션에서 시간대를 설정하세요. 읽는 시간대는 애플리케이션 세션이 기본으로
 받는 시간대입니다: MySQL에서는 GLOBAL `time_zone`(또는 파라미터 그룹의 `init_connect`가 설정하는

@@ -585,29 +585,36 @@ def build_query_playground_screen(
         """
         if converter is not None:
             return converter
-        column_types, column_names = _inventory_columns()
+        column_types, column_names, server_settings = _inventory_inputs()
         return QueryConverter(
             source_type=session_source_type(session),
             column_types=column_types,
             column_names=column_names,
+            server_settings=server_settings,
         )
 
-    def _inventory_columns() -> "tuple[tuple, tuple]":
+    def _inventory_inputs() -> "tuple[tuple, tuple, dict]":
         """The Evaluation inventory's column types, when Step 1 ran: a MySQL expression
         is then written by what its columns hold, as a view's is (a BLOB's LENGTH its own
-        bytes, CONVERT(blob USING ...) its decoded text) -- and its columns as the source
-        spells them, which a NATURAL JOIN's labels are matched to."""
+        bytes, CONVERT(blob USING ...) its decoded text) -- its columns as the source
+        spells them, which a NATURAL JOIN's labels are matched to -- and the server
+        settings it read, which tell the zone SET time_zone = SYSTEM / DEFAULT names."""
         if eval_store is None:
-            return (), ()
+            return (), (), {}
         try:
             from dsql_migrator.core.converter import table_type_index
 
             result = eval_store.get_or_create(session_id).result  # type: ignore[attr-defined]
             inventory = getattr(result, "inventory", None) if result is not None else None
             tables = getattr(inventory, "tables", None) or ()
-            return tuple(table_type_index(tables).values()), table_column_names(tables)
+            settings = getattr(inventory, "server_settings", None)
+            return (
+                tuple(table_type_index(tables).values()),
+                table_column_names(tables),
+                dict(settings) if isinstance(settings, dict) else {},
+            )
         except Exception:  # noqa: BLE001 - no inventory: the columns are untyped
-            return (), ()
+            return (), (), {}
 
     def _inferred_source_schema() -> Optional[str]:
         """The schema inferred from the connection: a MySQL DB maps to a same-named

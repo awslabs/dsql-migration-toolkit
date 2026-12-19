@@ -123,6 +123,21 @@ class SourceZone:
             return f"(({instant} AT TIME ZONE 'UTC') + INTERVAL {_sql_string(self.zone)})"
         raise ValueError(f"no wall clock to write for a {self.kind} zone")
 
+    def set_statement(self) -> str:
+        """The statement that gives an Aurora DSQL session this zone: ``SET TIME ZONE
+        'Asia/Seoul'``, ``SET TIME ZONE 'UTC'``, or a fixed offset as an INTERVAL, ``SET TIME
+        ZONE INTERVAL '+09:00' HOUR TO MINUTE`` -- as a string, '+09:00' is read as a POSIX
+        zone name, west of UTC."""
+        return f"SET TIME ZONE {self.set_clause()}"
+
+    def set_clause(self) -> str:
+        """What :meth:`set_statement` writes after ``SET TIME ZONE``."""
+        if self.kind == "offset":
+            return f"INTERVAL {_sql_string(self.zone)} HOUR TO MINUTE"
+        if self.kind in ("named", "utc"):
+            return _sql_string(self.zone)
+        raise ValueError(f"no SET TIME ZONE to write for a {self.kind} zone")
+
     def date_sql(self, instant: str = "now()") -> str:
         """The date of :meth:`clock_sql` (``CURRENT_DATE`` in this zone)."""
         return f"({self.clock_sql(instant)}::date)"
@@ -193,6 +208,29 @@ def _named(value: str, setting: str) -> SourceZone:
     if linked.lower() in _UTC_NAMES:
         return SourceZone("utc", "UTC", setting)
     return SourceZone("named", linked, setting, link=value)
+
+
+# IANA's areas: the first part of each zone name tzdata gives that is not one of its links
+# ('Asia/Seoul', 'America/Argentina/Salta', 'Etc/GMT-9'); TZ_LINKS holds the links ('Japan',
+# 'US/Eastern', 'ROK').
+_TZDATA_AREAS = frozenset(
+    {
+        "africa", "america", "antarctica", "arctic", "asia", "atlantic", "australia", "etc",
+        "europe", "indian", "pacific",
+    }
+)
+
+
+def _is_tzdata_name(name: str) -> bool:
+    """Whether ``name`` is a zone name tzdata gives, in any case: UTC's, a link's (TZ_LINKS),
+    or an Area/Location in one of IANA's areas. Not a word :func:`_named` takes only by its
+    shape ('foo'), nor the copy of a zone under ``posix/`` or ``right/`` a MySQL server's time
+    zone tables may hold: Aurora DSQL refuses 'foo' and 'posix/Asia/Seoul' (22023)."""
+    folded = name.lower()
+    if folded in _UTC_NAMES or folded in TZ_LINKS:
+        return True
+    area, _, location = folded.partition("/")
+    return bool(location) and area in _TZDATA_AREAS and _ZONE_NAME_RE.match(name) is not None
 
 
 def written_zone_name(name: str) -> str:

@@ -4153,14 +4153,6 @@ def check_mysql_auto_increment_step(
 SOURCE_TIME_ZONE_RULE_ID = "SOURCE_TIME_ZONE"
 
 
-def _zone_set_statement(zone: "SourceZone") -> str:
-    """The statement that gives an Aurora DSQL session ``zone``. A fixed offset as an
-    INTERVAL: quoted, '+09:00' is read as a POSIX zone name, west of UTC."""
-    if zone.kind == "offset":
-        return f"SET TIME ZONE INTERVAL '{zone.zone}' HOUR TO MINUTE"
-    return f"SET TIME ZONE '{zone.zone}'"
-
-
 def _zone_clock_text(zone: "SourceZone") -> str:
     """:meth:`SourceZone.clock_sql` as a sentence quotes it, without its outer parentheses."""
     return zone.clock_sql()[1:-1]
@@ -4325,7 +4317,7 @@ def _mysql_time_zone_item(inventory: SourceInventory, zone: "SourceZone") -> Ass
             "An application that relies on the session's time zone -- NOW(), "
             "CURRENT_TIMESTAMP or CURDATE() written into DATETIME or DATE columns, or "
             "compared with them -- gets UTC on Aurora DSQL: have it run "
-            f"{_zone_set_statement(zone)} on every new connection (Aurora DSQL allows "
+            f"{zone.set_statement()} on every new connection (Aurora DSQL allows "
             f"it{offset_note}), or write the zone explicitly ({_zone_clock_text(zone)}). Test "
             "those statements on Aurora DSQL before cut over; the Query Converter writes them "
             "for the session's zone."
@@ -4443,7 +4435,7 @@ def _pg_time_zone_item(inventory: SourceInventory, zone: "SourceZone") -> Assess
         recommendation=(
             "An application that relies on the session's time zone -- now() or CURRENT_DATE "
             "written into such columns, or compared with them -- gets UTC on Aurora DSQL: "
-            f"have it run {_zone_set_statement(zone)} on every new connection (Aurora DSQL "
+            f"have it run {zone.set_statement()} on every new connection (Aurora DSQL "
             f"allows it{offset_note}), or write the zone explicitly ({_zone_clock_text(zone)})."
             + (
                 " Edit the clock defaults carried as written in Schema Conversion to name the "
