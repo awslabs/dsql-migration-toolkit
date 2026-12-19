@@ -599,9 +599,9 @@ def views_referencing(
     every view that reads one of ``tables`` -- by its FROM / JOIN relations, bound as the
     target resolves them (a bare name is public's) -- and then every view that reads a
     selected view. An unrelated view is never needlessly dropped. Case-insensitive. Only
-    the view's body is read, never its own name: a quoted ``CREATE VIEW
-    "archive"."orders"`` would otherwise "reference" the table ``shop.orders``. In name
-    order they were dropped and
+    the view's body is read, never its own name or column list (:func:`_view_body`): a
+    quoted ``CREATE VIEW "archive"."orders"`` would otherwise "reference" the table
+    ``shop.orders``. In name order they were dropped and
     re-created regardless of which reads which: a view over a later-named view failed
     its CREATE (and was left missing), or an earlier-named view still read blocked the
     DROP and with it the reload. ``known_tables`` are every table's name, so a bare
@@ -620,9 +620,7 @@ def views_referencing(
     # falls back to its words (literals masked), which errs toward selecting a view.
     readers_of: dict[str, list[str]] = {}
     for view_name in sorted(view_ddls):
-        ddl = view_ddls[view_name]
-        head = _VIEW_HEAD_RE.match(ddl)
-        body = ddl[head.end():] if head is not None else ddl
+        body = _view_body(view_ddls[view_name])
         relations = _scan_sql_names(body).relations
         if relations:
             keys = {
@@ -675,6 +673,23 @@ _VIEW_HEAD_RE = re.compile(
     r'(?:"(?:[^"]|"")+"|[\w$]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$]+))*',
     re.IGNORECASE,
 )
+# The view's own column list after its name (``CREATE VIEW "v" ("a", "b")``, a MySQL
+# view's as declared): the names the view puts out, not what it reads.
+_VIEW_COLUMN_LIST_RE = re.compile(
+    r'\s*\(\s*(?:"(?:[^"]|"")+"|[\w$]+)(?:\s*,\s*(?:"(?:[^"]|"")+"|[\w$]+))*\s*\)'
+)
+
+
+def _view_body(ddl: str) -> str:
+    """An applied CREATE VIEW without its head -- the view's name and its column list --
+    so a name the view is called or puts out is not read as one it reads: a MySQL view
+    ``v (id, name) AS SELECT id, full_name FROM users`` reads no column ``name``. The whole
+    text when the head is not recognised."""
+    head = _VIEW_HEAD_RE.match(ddl)
+    if head is None:
+        return ddl
+    columns = _VIEW_COLUMN_LIST_RE.match(ddl, head.end())
+    return ddl[(columns or head).end():]
 
 
 def names_in(haystack_lower: str, candidates: "Sequence[str]") -> bool:
@@ -712,7 +727,7 @@ def _views_reading(table_name: str, ctx: ExclusionContext) -> list[str]:
         ddl = ctx.view_ddls[view]
         refs = _view_table_refs(ddl)
         if refs is None:
-            if names_in(ddl.lower().replace('"', ""), (table_name.lower(), bare)):
+            if names_in(_view_body(ddl).lower().replace('"', ""), (table_name.lower(), bare)):
                 found.append(view)
         elif table_name in refs:
             found.append(view)
@@ -787,7 +802,8 @@ def column_exclusion_warnings(
             message = f"{other.name} will be computed from NULL and differ from the source."
         found.append(ExclusionFinding(W5, message))
     for view in _views_reading(table_name, ctx):
-        if _mentions(ctx.view_ddls[view], column, ignore_case=True):
+        # Its body: the view's name and column list name no column it reads.
+        if _mentions(_view_body(ctx.view_ddls[view]), column, ignore_case=True):
             found.append(ExclusionFinding(
                 W6, f"View {view} mentions it (text match) and will read NULL."))
     return tuple(found)

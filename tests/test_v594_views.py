@@ -326,3 +326,169 @@ def test_the_manual_says_a_mysql_view_column_list_is_kept(language: str, kept: s
     )
     # The Views bullet's sentence (hard-wrapped in the file).
     assert kept in " ".join(path.read_text(encoding="utf-8").split()), language
+
+
+# --- step 6 review follow-up --------------------------------------------------------------
+#
+# * The column-exclusion text readers read a view's body, not its head: the applied DDL now
+#   carries the view's column list, and a name in it is one the view puts out, not one it
+#   reads (W6, the reload's view selection, and the unparseable-view reader check).
+# * Two names in a MySQL view's column list that agree in their first 63 bytes are flagged:
+#   Aurora DSQL cuts each to 63 bytes, so they become one and the CREATE VIEW is refused
+#   (42701), where the view was graded Automatic.
+
+
+def _users() -> TableDef:
+    return TableDef(
+        name="d.users",
+        columns=[
+            ColumnDef(name="id", mysql_type="bigint"),
+            ColumnDef(name="full_name", mysql_type="varchar(10)"),
+            ColumnDef(name="name", mysql_type="varchar(10)"),
+        ],
+        primary_key=["id"],
+    )
+
+
+def _exclusion_context(tables: "list[TableDef]", view_ddls: "dict[str, str]"):
+    from dsql_migrator.core.column_exclusion import build_exclusion_context
+
+    return build_exclusion_context(
+        SourceInventory(tables=tables), view_ddls=view_ddls, warnings=True
+    )
+
+
+def test_a_declared_view_column_name_is_no_column_the_view_reads() -> None:
+    """FAILS WITHOUT THE FIX: `v (id, name) AS SELECT id, full_name FROM users` puts out a
+    column ``name`` but never reads users.name, yet excluding users.name warned that the view
+    "mentions it (text match) and will read NULL" (W6) -- the match was the view's own column
+    list. A column the body does read still warns."""
+    from dsql_migrator.core.column_exclusion import W6, column_exclusion_warnings
+    from dsql_migrator.core.mysql_view_sql import _converted_mysql_view
+
+    converted = _converted_mysql_view(
+        "d.v",
+        _listed_view(
+            "`v` (`id`,`name`)",
+            "select `d`.`users`.`id` AS `id`,`d`.`users`.`full_name` AS `full_name` "
+            "from `d`.`users`",
+        ),
+    )
+    assert converted is not None
+    ddl = converted[0]
+    assert ddl.startswith('CREATE VIEW "d"."v" (\n  "id",\n  "name"\n) AS'), ddl
+    ctx = _exclusion_context([_users()], {"d.v": ddl})
+    assert column_exclusion_warnings("d.users", "name", ctx) == ()
+    (w6,) = column_exclusion_warnings("d.users", "full_name", ctx)
+    assert (w6.code, w6.message) == (W6, "View d.v mentions it (text match) and will read NULL.")
+
+
+def test_a_reload_does_not_take_a_view_by_a_declared_column_name() -> None:
+    """FAILS WITHOUT THE FIX: a view that reads no table is selected by the words of its
+    body, and the column list was read as body: a reload of a table named like a declared
+    column (``d.a``) dropped and re-created the view. A view that reads the table is still
+    taken."""
+    from dsql_migrator.core.column_exclusion import views_referencing
+
+    listed = _view_ddl("d.v", _listed_view("`d`.`v` (`a`)", "select 1 AS `1`"))
+    assert listed.startswith('CREATE VIEW "d"."v" (\n  "a"\n) AS'), listed
+    assert views_referencing({"d.v": listed}, frozenset({"d.a"})) == []
+    reader = 'CREATE VIEW "d"."r" (\n  "k"\n) AS\nSELECT\n  "d"."a"."id" AS "id"\nFROM "d"."a"'
+    assert views_referencing({"d.v": listed, "d.r": reader}, frozenset({"d.a"})) == [reader]
+
+
+def test_an_unreadable_view_is_no_reader_by_a_declared_column_name() -> None:
+    """FAILS WITHOUT THE FIX: a view DDL the tool cannot parse (an edit left a parenthesis
+    open) is judged by its text, and the column list's ``users`` made it a reader of the
+    table d.users ("will return no rows" when d.users is unselected). The table it does name
+    keeps the finding."""
+    from dsql_migrator.core.column_exclusion import T3, table_exclusion_findings
+
+    t = TableDef(
+        name="d.t",
+        columns=[ColumnDef(name="id", mysql_type="bigint"), ColumnDef(name="x", mysql_type="int")],
+        primary_key=["id"],
+    )
+    broken = (
+        'CREATE VIEW "d"."v" (\n  "users"\n) AS\nSELECT\n  "d"."t"."x" AS "x"\nFROM "d"."t"\n'
+        'WHERE ((("d"."t"."x" > 0)'
+    )
+    ctx = _exclusion_context([_users(), t], {"d.v": broken})
+    assert not any(f.code == T3 for f in table_exclusion_findings("d.users", ctx))
+    assert [f.message for f in table_exclusion_findings("d.t", ctx) if f.code == T3] == [
+        "View d.v will return no rows."
+    ]
+
+
+_COLLIDING_NOTE = (
+    "PostgreSQL/Aurora DSQL limit identifiers to 63 bytes (MySQL allows 64 characters, and "
+    "UTF-8 uses more bytes). This view's column list has names that collide after truncation "
+    "to 63 bytes ({pair}), so the CREATE VIEW is refused (\"column specified more than "
+    "once\"). Rename them in the view's target DDL so they differ within their first 63 "
+    "bytes, and read the view by the new names."
+)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        # 64 characters each, the same first 63.
+        ("c" * 63 + "1", "c" * 63 + "2"),
+        # 22 Korean characters each (66 bytes), the same first 21 (63 bytes).
+        ("가" * 21 + "나", "가" * 21 + "다"),
+    ],
+)
+def test_listed_names_that_agree_in_their_first_63_bytes_are_flagged(
+    first: str, second: str
+) -> None:
+    """FAILS WITHOUT THE FIX: Aurora DSQL cuts each name to 63 bytes, so the two become one
+    and the CREATE VIEW is refused (42701), while the view was graded Automatic (the table
+    columns get IDENTIFIER_LENGTH; a view's list had no check). Now a Review-needed note in
+    both steps, whose remedy is the view's target DDL: no load writes a view's columns."""
+    from dsql_migrator.core.converter import SchemaConverter
+    from dsql_migrator.core.models import ConversionNoteKind
+    from dsql_migrator.core.mysql_view_sql import _converted_mysql_view
+
+    definition = _listed_view(
+        f"`d`.`v` (`{first}`,`{second}`)",
+        "select `d`.`t`.`id` AS `id`,`d`.`t`.`x` AS `x` from `d`.`t`",
+    )
+    note = _COLLIDING_NOTE.format(pair=f"{first} / {second}")
+    converted = _converted_mysql_view("d.v", definition)
+    assert converted is not None
+    ddl, untranslated, misformatted, issues = converted
+    assert (untranslated, misformatted, issues) == ((), (), (note,)), converted
+    assert ddl.startswith(f'CREATE VIEW "d"."v" (\n  "{first}",\n  "{second}"\n) AS'), ddl
+    conversion = SchemaConverter(source_type=SourceType.MYSQL).convert_view(
+        ViewDef(name="d.v", definition=definition), tables=_tables()
+    )
+    assert [
+        (w.classification, w.kind, w.message) for w in conversion.warnings
+    ] == [(Classification.MANUAL, ConversionNoteKind.LOSS, note)]
+    item = _view_item(
+        SourceInventory(tables=_tables(), views=[ViewDef(name="d.v", definition=definition)])
+    )
+    assert item.classification is Classification.MANUAL
+    assert [(c.rule_id, c.risk) for c in item.concerns] == [("VIEW_NOT_CONVERTED", note)]
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        # Over 63 bytes but different within them: each is stored cut, and they stay two.
+        ("c" * 62 + "12", "c" * 62 + "21"),
+        ("c" * 64, "id"),
+    ],
+)
+def test_long_listed_names_that_differ_within_63_bytes_are_not_flagged(
+    names: "tuple[str, str]",
+) -> None:
+    first, second = names
+    ddl = _view_ddl(
+        "d.v",
+        _listed_view(
+            f"`d`.`v` (`{first}`,`{second}`)",
+            "select `d`.`t`.`id` AS `id`,`d`.`t`.`x` AS `x` from `d`.`t`",
+        ),
+    )
+    assert ddl.startswith(f'CREATE VIEW "d"."v" (\n  "{first}",\n  "{second}"\n) AS'), ddl

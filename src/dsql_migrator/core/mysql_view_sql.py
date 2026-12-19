@@ -45,7 +45,7 @@ from sqlglot.tokens import TokenType
 
 from dsql_migrator.core.models import TableDef, ViewDef
 from dsql_migrator.core.mysql_zero_dates import dateless_kind
-from dsql_migrator.core.pg_names import pg_quote_if_needed
+from dsql_migrator.core.pg_names import pg_quote_if_needed, pg_stored_name
 from dsql_migrator.core.source_time_zone import SourceZone, written_zone_name
 
 _POSTGRES = "postgres"
@@ -5176,6 +5176,32 @@ def view_check_option_note(kind: str, *, over_view: bool = False) -> str:
     )
 
 
+def _view_column_collision_note(names: "Sequence[str]") -> Optional[str]:
+    """The view note for a MySQL view column list with names that agree in their first 63
+    bytes, or ``None``. Aurora DSQL stores each name cut to 63 bytes (on a character
+    boundary, :func:`~dsql_migrator.core.pg_names.pg_stored_name`), as it does a table's
+    columns (the converter's ``_identifier_length_warning``), so two such names become one
+    and the CREATE VIEW is refused (42701). Unlike a table's columns, which the load writes
+    by their source names, a view's are renamed in its target DDL."""
+    first: dict[str, str] = {}
+    collisions: list[str] = []
+    for name in names:
+        stored = pg_stored_name(name)
+        if stored in first and first[stored] != name:
+            collisions.append(f"{first[stored]} / {name}")
+        else:
+            first.setdefault(stored, name)
+    if not collisions:
+        return None
+    return (
+        "PostgreSQL/Aurora DSQL limit identifiers to 63 bytes (MySQL allows 64 characters, "
+        "and UTF-8 uses more bytes). This view's column list has names that collide after "
+        f"truncation to 63 bytes ({'; '.join(collisions)}), so the CREATE VIEW is refused "
+        '("column specified more than once"). Rename them in the view\'s target DDL so they '
+        "differ within their first 63 bytes, and read the view by the new names."
+    )
+
+
 def _mysql_view_writable_through(select: exp.Expression) -> bool:
     """Whether Aurora DSQL can write through the converted view, so that it takes a check
     option: Aurora DSQL refuses one on any other view (0A000 "WITH CHECK OPTION is supported
@@ -5770,6 +5796,9 @@ def _mysql_view_conversion(
         # aliases, and a query or a view reading it by the declared names failed (42703).
         # Each name quoted as spelled, like every column the converter creates.
         if listed:
+            collision = _view_column_collision_note(listed)
+            if collision is not None:
+                issues.append(collision)
             target = exp.Schema(
                 this=target, expressions=[exp.to_identifier(n, quoted=True) for n in listed]
             )
