@@ -711,7 +711,7 @@
         {
           "classification": "MANUAL",
           "kind": "RECOMMENDATION",
-          "message": "Columns (ref (text)) have no length limit, so a value can exceed Aurora DSQL's 1 MiB per-value cap. The DDL itself is fine — the limit bites per ROW during migration: any oversized value is permanently dropped (quarantined in Full Load, dead-lettered in CDC) and reloading cannot fix it. The Data Migration prerequisite checks probe each column and report whether a value ALREADY exceeds 1 MiB; if one does, move that content to Amazon S3 and store a reference instead, or exclude the column on the Data Migration step. (For json/jsonb and text the limit applies to the COMPRESSED size, so a highly compressible document may still fit — treat this as a ceiling to check, not a certain failure.)"
+          "message": "Columns (ref (text, limit 1 MiB)) have no length limit, so a value can exceed Aurora DSQL's per-value limit for its type. The DDL itself is fine — the limit bites per ROW during migration: any oversized value is permanently dropped (quarantined in Full Load, dead-lettered in CDC) and reloading cannot fix it. The Data Migration prerequisite checks probe each column and report whether a value ALREADY exceeds that column's limit; if one does, move that content to Amazon S3 and store a reference instead, or exclude the column on the Data Migration step. (For json/jsonb and text the limit applies to the COMPRESSED size, so a highly compressible document may still fit — treat this as a ceiling to check, not a certain failure.)"
         },
         {
           "classification": "MANUAL",

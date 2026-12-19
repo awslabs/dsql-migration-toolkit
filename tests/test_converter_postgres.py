@@ -1215,9 +1215,10 @@ def test_pg_source_gets_an_oversized_lob_note_at_schema_conversion() -> None:
         primary_key=["id"],
     )
     conv = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table)
-    note = next(w for w in conv.warnings if "1 MiB per-value" in w.message)
-    assert "content (bytea)" in note.message
-    assert "body (text)" in note.message
+    note = next(w for w in conv.warnings if "have no length limit" in w.message)
+    # Each column with its own Aurora DSQL limit (v0.1.594: the limit is per type).
+    assert "content (bytea, limit 1 MiB)" in note.message
+    assert "body (text, limit 1 MiB)" in note.message
     assert "code" not in note.message  # a bounded varchar cannot exceed the cap
     assert "MySQL" not in note.message
     # Names the in-tool remedy, not only "move it to S3".
@@ -1239,6 +1240,7 @@ def test_mysql_oversized_lob_note_is_unchanged_for_a_mysql_source() -> None:
     assert "exclude the column" in note.message
     # And the PG variant does not also fire for a MySQL source.
     assert sum(1 for w in conv.warnings if "1 MiB per-value" in w.message) == 1
+    assert not any("have no length limit" in w.message for w in conv.warnings)
 
 
 def test_non_pk_generated_as_identity_is_reported_not_only_serial() -> None:

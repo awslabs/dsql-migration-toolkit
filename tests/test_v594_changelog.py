@@ -23,6 +23,8 @@ the code fails here rather than leaving the entry wrong.
 * The bare-varchar Upgrade note says the size check treats such a column as text while the
   table an earlier version created still holds varchar; the downgrade note names the two
   ColumnDef fields v0.1.593 drops on restore.
+* The domain size-check bullet says Schema Conversion's oversized-LOB note gives each column
+  its own limit (it said 1 MiB for every column, a bare ``bpchar`` included).
 """
 
 from __future__ import annotations
@@ -305,3 +307,46 @@ def test_the_downgrade_note_names_the_dropped_fields(language: str) -> None:
     bullet = _bullet(_section(language, _UPGRADE), "`inner_domains`")
     assert "`domain_not_null`" in bullet and "v0.1.593" in bullet, language
     assert "`CREATE DOMAIN`" in bullet and "Unsupported" in bullet, language
+
+
+# -- 6. Schema Conversion's oversized-LOB note gives each column its limit -----------------
+
+_NOTE_LIMIT_SENTENCE = {
+    "en": "Schema Conversion's note now labels each column with its limit, as the finding "
+          "does; it said 1 MiB for every column, also for a bare `bpchar`, which holds 4,096 "
+          "bytes.",
+    "ko": "이제 Schema Conversion 노트도 `OVERSIZED_LOB` 항목처럼 각 컬럼을 그 한도와 함께 "
+          "표시합니다. 예전에는 모든 컬럼에 1 MiB라고 했으며, 4,096바이트까지만 담는 길이 없는 "
+          "`bpchar`도 그랬습니다.",
+    "ja": "Schema Conversion の注記も、`OVERSIZED_LOB` の検出結果と同じく、各列をその上限と"
+          "ともに示すようになりました。以前はすべての列を 1 MiB としており、4,096 バイトまで"
+          "しか入らない長さのない `bpchar` も同じでした。",
+}
+
+
+def test_the_schema_conversion_lob_note_gives_each_column_its_limit() -> None:
+    from dsql_migrator.core.converter import SchemaConverter
+    from dsql_migrator.core.models import ColumnDef, SourceType, TableDef
+
+    table = TableDef(
+        name="app.docs",
+        columns=[
+            ColumnDef(name="id", mysql_type="bigint", nullable=False),
+            ColumnDef(name="code", mysql_type="bpchar"),
+            ColumnDef(name="note", mysql_type="app.note", type_kind="domain",
+                      base_type="character varying"),
+        ],
+        primary_key=["id"],
+    )
+    result = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table)
+    (warning,) = [w for w in result.warnings if "have no length limit" in w.message]
+    assert "code (bpchar, limit 4,096 bytes)" in warning.message, warning.message
+    assert "note (app.note, a domain over character varying, limit 65,535 bytes)" \
+        in warning.message, warning.message
+    assert "1 MiB" not in warning.message.split(" (For json/jsonb", 1)[0], warning.message
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_domain_bullet_says_the_note_gives_each_column_its_limit(language: str) -> None:
+    bullet = _bullet(_section(language, _FIXED), "(*NOT NULL domain*)")
+    assert _NOTE_LIMIT_SENTENCE[language] in bullet, language

@@ -6126,20 +6126,31 @@ def _pg_oversized_lob_warning(table: TableDef) -> Optional[ConversionWarning]:
     breach cannot be fixed by reloading was the one the PostgreSQL path never mentioned.
 
     A domain column is judged by its base type and listed with it (``body (app.doc, a
-    domain over jsonb)``).
+    domain over jsonb, limit 1 MiB)``). Each column is listed with its own Aurora DSQL
+    limit, labelled as Evaluation's ``OVERSIZED_LOB`` finding labels it
+    (``PgOversizedLobRule``): the limit is per type, so a flat "1 MiB" overstated it 16x
+    for a domain over a bare varchar (65,535 bytes) and 256x for a bare bpchar (4,096).
     """
-    from dsql_migrator.core.converter_postgres import pg_domain_base_clause, pg_storage_type
+    from dsql_migrator.core.converter_postgres import (
+        pg_domain_base_clause,
+        pg_is_unbounded_varchar,
+        pg_storage_type,
+        pg_value_limit_type,
+    )
+    from dsql_migrator.core.prerequisites import _format_limit, dsql_value_limit_bytes
+
+    def _label(column: ColumnDef) -> str:
+        if column.type_kind == "domain" and column.base_type:
+            label = f"{column.mysql_type}, {pg_domain_base_clause(column)}"
+        elif pg_is_unbounded_varchar(column.mysql_type):
+            label = f"{column.mysql_type}, created as text"
+        else:
+            label = column.mysql_type
+        limit = _format_limit(dsql_value_limit_bytes(pg_value_limit_type(column)))
+        return f"{column.name} ({label}, limit {limit})"
 
     at_risk = set(pg_oversized_lob_column_names(table))
-    columns = [
-        (
-            f"{column.name} ({column.mysql_type}, {pg_domain_base_clause(column)})"
-            if column.type_kind == "domain" and column.base_type
-            else f"{column.name} ({column.mysql_type})"
-        )
-        for column in table.columns
-        if column.name in at_risk
-    ]
+    columns = [_label(column) for column in table.columns if column.name in at_risk]
     if not columns:
         return None
     names = ", ".join(columns)
@@ -6164,12 +6175,13 @@ def _pg_oversized_lob_warning(table: TableDef) -> Optional[ConversionWarning]:
         ),
         message=(
             f"Columns ({names}) have no length limit, so a value can exceed Aurora DSQL's "
-            "1 MiB per-value cap. The DDL itself is fine — the limit bites per ROW during "
-            "migration: any oversized value is permanently dropped (quarantined in Full "
-            "Load, dead-lettered in CDC) and reloading cannot fix it. The Data Migration "
-            "prerequisite checks probe each column and report whether a value ALREADY "
-            "exceeds 1 MiB; if one does, move that content to Amazon S3 and store a "
-            "reference instead, or exclude the column on the Data Migration step."
+            "per-value limit for its type. The DDL itself is fine — the limit bites per "
+            "ROW during migration: any oversized value is permanently dropped (quarantined "
+            "in Full Load, dead-lettered in CDC) and reloading cannot fix it. The Data "
+            "Migration prerequisite checks probe each column and report whether a value "
+            "ALREADY exceeds that column's limit; if one does, move that content to Amazon "
+            "S3 and store a reference instead, or exclude the column on the Data Migration "
+            "step."
             + pg_not_null_domain_sentence(
                 [c.name for c in table.columns if c.name in at_risk and c.domain_not_null]
             )

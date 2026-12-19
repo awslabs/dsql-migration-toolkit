@@ -29,7 +29,9 @@
   Step 12 review follow-up: such a column is still MEASURED by the prerequisite size check
   (``lob_exclusion_candidates(offerable=False)``), a typed rule or a saved entry for it is
   refused (``column_exclusion`` B5, "NOT NULL domain"), and the oversized-LOB advice says it
-  cannot be excluded.
+  cannot be excluded. Step 17 review follow-up: the Schema Conversion note lists each column
+  with the label and limit Evaluation gives it (a domain over a bare varchar 65,535 bytes,
+  a bare bpchar 4,096), not a flat 1 MiB.
 * A ``character varying`` with no length is created as ``text``. Aurora DSQL caps a value
   at 65,535 bytes in such a varchar and at 1 MiB in a text (live-verified), so a value in
   between was quarantined by Full Load and dead-lettered by CDC, though PostgreSQL treats
@@ -577,10 +579,42 @@ def test_schema_conversion_lists_a_domain_column_in_the_lob_note() -> None:
     assert both.kind is ConversionNoteKind.LOSS
     assert both.classification is Classification.MANUAL
     assert both.message.startswith(
-        "Columns (body (app.big_text, a domain over text), blob (app.blobby, a domain over "
-        "bytea)) have no length limit"
+        "Columns (body (app.big_text, a domain over text, limit 1 MiB), blob (app.blobby, a "
+        "domain over bytea, limit 1 MiB)) have no length limit"
     ), both.message
     assert note(_dom("body", "app.big_text", "text")).kind is ConversionNoteKind.RECOMMENDATION
+
+
+def test_the_schema_conversion_lob_note_gives_each_column_its_own_limit() -> None:
+    """Step 17 review: the Schema Conversion note said every listed column "can exceed Aurora
+    DSQL's 1 MiB per-value cap", though a domain over a bare varchar keeps varchar's 65,535
+    bytes (it is created as on the source; live: 65,536 bytes -> "datatype limit greater than
+    65535 bytes not supported for varchar") and a bare bpchar holds 4,096. An operator sizing
+    a 200 KB value from the note was told it fits, while Evaluation's ``OVERSIZED_LOB`` and
+    the size check said 65,535 bytes. Each column now carries the limit and label Evaluation
+    gives it."""
+    columns = (
+        _dom("dv", "app.dv", "character varying"),
+        ColumnDef(name="c", mysql_type="bpchar"),
+        ColumnDef(name="v", mysql_type="character varying"),
+        _dom("body", "app.big_text", "text"),
+    )
+    result = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(_docs(*columns))
+    (note,) = [w for w in result.warnings if "have no length limit" in w.message]
+    assert note.message.startswith(
+        "Columns (dv (app.dv, a domain over character varying, limit 65,535 bytes), c (bpchar, "
+        "limit 4,096 bytes), v (character varying, created as text, limit 1 MiB), body "
+        "(app.big_text, a domain over text, limit 1 MiB)) have no length limit, so a value can "
+        "exceed Aurora DSQL's per-value limit for its type."
+    ), note.message
+    assert "report whether a value ALREADY exceeds that column's limit;" in note.message
+    assert "1 MiB per-value cap" not in note.message
+    assert "exceeds 1 MiB" not in note.message
+    # The same label, column for column, as Evaluation's finding.
+    (finding,) = _lob_findings(*columns)
+    for column in columns:
+        label = re.search(rf"\b{column.name} \([^()]*\)", note.message).group(0)
+        assert label in finding.risk, (label, finding.risk)
 
 
 def test_the_exclusion_offer_has_a_domain_column_but_never_a_key_or_a_not_null_domain() -> None:
