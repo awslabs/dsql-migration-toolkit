@@ -41,8 +41,9 @@ an advisory lock (`pg_advisory_lock()`), none of which Aurora DSQL has, are kept
 and flagged with what to do instead.
 A name MySQL takes unquoted but PostgreSQL reserves (`user`, `end`, `offset`, `do`, …) is
 quoted, in lower case (`"user"`, the name Schema Conversion gives a column the source spells
-`user`); once Evaluation has run, a column is written as the source spells it (`"User"`). A
-label after `AS` stays as written.
+`user`). Once Evaluation has run, a column of a table it lists is written as the source spells
+it, and a result column keeps the name the query gives it (`SELECT user` becomes
+`SELECT "User" AS user`). A label after `AS` stays as written.
 Every such finding is classified **MANUAL**. For the broader application-code anti-pattern
 scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupported functions) see
 [Chapter 2](02-evaluation-and-schema-conversion.md).

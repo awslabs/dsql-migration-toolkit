@@ -20,8 +20,11 @@ What it does:
 - **Reserved names:** an unquoted MySQL name that PostgreSQL reserves (``user``, ``end``,
   ``offset``, ``do``, ...), which Aurora DSQL refuses unquoted or, for ``user``, reads as
   the SQL function, is written quoted: in lower case, or as the Evaluation inventory spells
-  the column. A label after ``AS`` is left as written (see
-  :func:`_quote_postgres_reserved_names`).
+  the column, which then keeps the name it is written with as its label (``"User" AS
+  user``). A label after ``AS`` is left as written (see
+  :func:`_quote_postgres_reserved_names`). A query that starts with ``FROM``, as sqlglot
+  reads one after a name MySQL 5.7 takes and 8.0 reserves (``SELECT id, lateral FROM t``),
+  is refused as a parse error.
 - **Row locks** (Requirement 4.2): Aurora DSQL runs ``SELECT ... FOR UPDATE`` (with
   any WHERE clause, across joins) and ``FOR KEY SHARE`` but takes no locks: it checks
   the selected rows at COMMIT and fails the transaction with SQLSTATE 40001 on a
@@ -62,7 +65,7 @@ from __future__ import annotations
 
 import re
 from enum import Enum
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import sqlglot
 from sqlglot import exp
@@ -80,7 +83,7 @@ from dsql_migrator.core.mysql_view_sql import (
     row_lock_refusal,
     unquote_json_extracts,
 )
-from dsql_migrator.core.pg_names import pg_fold_unquoted
+from dsql_migrator.core.pg_names import PG_RESERVED_WORDS, pg_fold_unquoted
 
 _POSTGRES = "postgres"
 
@@ -791,6 +794,7 @@ class _Scopes:
         self._ctes: dict = {}
         self._outputs: dict[int, Optional[set]] = {}
         self._labels: dict[int, set] = {}
+        self._label_identifiers: dict[int, list] = {}
         self._items: dict[int, list] = {}
         self._outer: dict[int, Optional[exp.Expression]] = {}
         self._names: dict = {}
@@ -982,26 +986,41 @@ class _Scopes:
     def labels(self, column: exp.Column) -> set:
         """The keys a bare ORDER BY / GROUP BY / HAVING name of ``column``'s query can mean:
         its select-list aliases, and for a set operation its first branch's labels."""
-        if id(column) in self._query:
-            node = self._query[id(column)]
-        else:
-            node = column.parent
-            while node is not None and not isinstance(node, (exp.Select, exp.SetOperation)):
-                node = node.parent
+        node = self._query_of(column)
         if node is None:
             return set()
-        if id(node) in self._labels:
-            return self._labels[id(node)]
-        if isinstance(node, exp.SetOperation):
-            found = {_key(i) for i in _output_identifiers(node, None)}
-        else:
-            found = {
-                _key(projection.args.get("alias"))
-                for projection in node.expressions
-                if isinstance(projection, exp.Alias) and projection.alias
-            }
-        self._labels[id(node)] = found
-        return found
+        if id(node) not in self._labels:
+            self._labels[id(node)] = {_key(i) for i in self.label_identifiers(column)}
+        return self._labels[id(node)]
+
+    def label_identifiers(self, column: exp.Column) -> "list[exp.Identifier]":
+        """The identifiers of :meth:`labels`: the label after each select-list AS, and for a
+        set operation each of its first branch's labels (a column's own name among them)."""
+        node = self._query_of(column)
+        if node is None:
+            return []
+        if id(node) not in self._label_identifiers:
+            if isinstance(node, exp.SetOperation):
+                found = _output_identifiers(node, None)
+            else:
+                found = [
+                    projection.args["alias"]
+                    for projection in node.expressions
+                    if isinstance(projection, exp.Alias)
+                    and projection.alias
+                    and isinstance(projection.args.get("alias"), exp.Identifier)
+                ]
+            self._label_identifiers[id(node)] = found
+        return self._label_identifiers[id(node)]
+
+    def _query_of(self, column: exp.Column) -> Optional[exp.Expression]:
+        """The query level (a SELECT or a set operation) ``column`` is in."""
+        if id(column) in self._query:
+            return self._query[id(column)]
+        node = column.parent
+        while node is not None and not isinstance(node, (exp.Select, exp.SetOperation)):
+            node = node.parent
+        return node
 
     def qualified_source(self, column: exp.Column, qualifier: str) -> "tuple[bool, Optional[set]]":
         """``(found, outputs)`` for the FROM item ``qualifier`` names in the column's scope
@@ -1056,6 +1075,18 @@ class _Scopes:
                 break
             item = further
         return chain
+
+    def reading_items(self, scope: exp.Expression, items: list, column: str) -> list:
+        """The FROM items MySQL reads a bare ``column`` from: ``items`` (its scope's own, or an
+        ON's join operands), else -- when each lacks it for certain (:meth:`lacks`) -- the
+        nearest enclosing scope's that do not all lack it (a correlated reference)."""
+        node: Optional[exp.Expression] = scope
+        while items and all(self.lacks(item, column) for item in items):
+            node = self._enclosing_items_scope(node) if node is not None else None
+            if node is None:
+                break
+            items = self.items(node)
+        return items
 
     def lacks(self, item: exp.Expression, column: str) -> bool:
         """``item`` has no column ``column`` for certain: its columns are known
@@ -2324,8 +2355,12 @@ def _quote_postgres_reserved_names(
     written in lower case, the name Schema Conversion gives a column the source spells so --
     or, for a column ``table_spellings`` (the Evaluation inventory) spells otherwise, as it
     spells it, and for a reference to a quoted label as the label (:func:`_column_spelling`).
-    A label after AS (SELECT id AS user), which Aurora DSQL takes as written, is left so.
-    MySQL only, and last of its passes: the checks before it read whether a name is quoted."""
+    A select-list column so respelled keeps the name it is written with as its label
+    (SELECT user over a column User is SELECT "User" AS user): MySQL labels a column as the
+    query writes it, and a client reading the result by name, or a reference to a derived
+    table's output, still finds it. A label after AS (SELECT id AS user), which Aurora DSQL
+    takes as written, is left so. MySQL only, and last of its passes: the checks before it
+    read whether a name is quoted."""
     found = [
         ident
         for ident in tree.find_all(exp.Identifier)
@@ -2335,22 +2370,44 @@ def _quote_postgres_reserved_names(
     ]
     if not found:
         return
+
+    def columns(table: exp.Table) -> "Optional[frozenset]":
+        known = table_spellings(table) if table_spellings is not None else None
+        return None if known is None else frozenset(name.lower() for name in known)
+
     memo: dict = {}
-    scopes = _Scopes(tree, None, table_spellings)
+    # The inventory's columns, lower-cased, tell which FROM item lacks a name (_Scopes.lacks).
+    scopes = _Scopes(tree, columns, table_spellings)
     # Every spelling first: one name's is read through another's (a derived table's output).
-    spelled = [(ident, _column_spelling(ident, scopes, memo)) for ident in found]
-    for ident, spelling in spelled:
-        ident.set("this", spelling or pg_fold_unquoted(ident.name))
+    spelled = [(ident, ident.name, _column_spelling(ident, scopes, memo)) for ident in found]
+    for ident, written, spelling in spelled:
+        ident.set("this", spelling or pg_fold_unquoted(written))
         ident.set("quoted", True)
+    # Then the labels, once every name in a column is written (end.user: two of them).
+    for ident, written, spelling in spelled:
+        column = ident.parent
+        if (
+            spelling is not None
+            and spelling != written
+            and isinstance(column, exp.Column)
+            and ident.arg_key == "this"
+            and isinstance(column.parent, exp.Select)
+            and column.arg_key == "expressions"
+        ):
+            label = exp.to_identifier(written, quoted=pg_fold_unquoted(written) != written)
+            column.replace(exp.alias_(column, label))
 
 
 def _column_spelling(ident: exp.Identifier, scopes: "_Scopes", memo: dict) -> "Optional[str]":
     """How Aurora DSQL names the column ``ident`` names (MySQL's names have no case), when it
     can mean one spelling only: a column of a real table the Evaluation inventory lists, as
     the inventory spells it; a derived table's or CTE's output, as it puts it out; and in
-    ORDER BY / GROUP BY / HAVING a select-list label, as PostgreSQL names it. Else ``None`` (a
-    table the inventory lacks, a ``*``, a name two spellings may mean). An INSERT's column
-    list, its ON CONFLICT's SET and EXCLUDED name its target's columns. Memoized."""
+    ORDER BY / GROUP BY / HAVING a select-list label, as PostgreSQL names it -- in a GROUP BY
+    only when no FROM item may hold the name, as MySQL reads it there. A bare name no FROM
+    item of its own query holds is read from the query around it (a correlated reference).
+    Else ``None`` (a table the inventory lacks, a ``*``, a name two spellings may mean). An
+    INSERT's column list, its ON CONFLICT's SET and EXCLUDED name its target's columns.
+    Memoized."""
     if id(ident) in memo:
         return memo[id(ident)]
     memo[id(ident)] = None  # a CTE whose output reads itself stays unknown
@@ -2362,27 +2419,52 @@ def _column_spelling(ident: exp.Identifier, scopes: "_Scopes", memo: dict) -> "O
         items = [parent.this] if ident.arg_key == "expressions" else None
     elif isinstance(parent, exp.Join) and ident.arg_key == "using":
         items = [item for side in scopes.operands(parent) for item in side]
-    elif isinstance(parent, exp.Column) and ident.arg_key == "this" and not parent.args.get("db"):
+    elif (
+        isinstance(parent, exp.Column)
+        and ident.arg_key == "this"
+        and not parent.args.get("catalog")
+    ):
         scope = scopes.scope_of(parent)
         qualifier = parent.args.get("table")
+        db = parent.args.get("db")
         if isinstance(scope, exp.Insert):
             target = scope.this.this if isinstance(scope.this, exp.Schema) else scope.this
-            if qualifier is None or _key(qualifier) in ("excluded", _item_key(target)):
+            if (
+                qualifier is None
+                or (db is None and _key(qualifier) == "excluded")
+                or (
+                    _key(qualifier) == _item_key(target)
+                    and (db is None or _names_with_db(target, db))
+                )
+            ):
                 items = [target]
         elif qualifier is not None:
             item = scopes.bound(scope, _key(qualifier)) if scope is not None else None
+            if db is not None and not _names_with_db(item, db):
+                item = None
             items = [item] if item is not None else None
         elif scope is not None:
-            # In ORDER BY / GROUP BY / HAVING a select-list label's, as PostgreSQL names it.
-            if scopes.in_alias_clause(parent):
-                spellings = {k for k in scopes.labels(parent) if pg_fold_unquoted(k) == fold}
+            # What the name can mean: every FROM item, but in an ON only its join's operands.
             on = scopes.on_of(parent)
-            if spellings:
-                items = []
-            elif on is not None:
-                items = [item for side in scopes.operands(on) for item in side]
+            if on is not None:
+                visible = [item for side in scopes.operands(on) for item in side]
             else:
-                items = scopes.items(scope)
+                visible = scopes.items(scope)
+            # In ORDER BY / GROUP BY / HAVING a select-list label's, as PostgreSQL names it;
+            # MySQL reads a GROUP BY name as a FROM item's column first.
+            if scopes.in_alias_clause(parent):
+                spellings = {
+                    _output_spelling(label, scopes, memo)
+                    for label in scopes.label_identifiers(parent)
+                    if pg_fold_unquoted(label.name) == fold
+                }
+                if (
+                    spellings
+                    and _in_group_by(parent)
+                    and not all(scopes.lacks(item, fold) for item in visible)
+                ):
+                    spellings = set()
+            items = [] if spellings else scopes.reading_items(scope, visible, fold)
     for item in items or ():
         known = scopes.spelled(item)
         if known is not None:
@@ -2396,16 +2478,47 @@ def _column_spelling(ident: exp.Identifier, scopes: "_Scopes", memo: dict) -> "O
         ]
         if not labels and isinstance(outputs, _OpenOutputs):
             return None  # its * may bring the name
-        for label in labels:
-            if label.quoted:
-                spellings.add(label.name)
-            elif isinstance(label.parent, exp.Column) and label.arg_key == "this":
-                spellings.add(_column_spelling(label, scopes, memo) or fold)
-            else:
-                spellings.add(fold)  # a label after AS, or a column list's: folded
+        spellings.update(_output_spelling(label, scopes, memo) for label in labels)
     result = spellings.pop() if len(spellings) == 1 else None
     memo[id(ident)] = result
     return result
+
+
+def _output_spelling(label: exp.Identifier, scopes: "_Scopes", memo: dict) -> str:
+    """How Aurora DSQL names the output ``label`` names (a select-list label, a derived
+    table's or CTE's output, a set operation's first branch's): as written when quoted; a
+    column :func:`_quote_postgres_reserved_names` respells by the name it is written with,
+    which it keeps as its label; else folded."""
+    if label.quoted:
+        return label.name
+    if (
+        isinstance(label.parent, exp.Column)
+        and label.arg_key == "this"
+        and _column_spelling(label, scopes, memo) is not None
+    ):
+        return label.name
+    return pg_fold_unquoted(label.name)
+
+
+def _names_with_db(item: Optional[exp.Expression], db: exp.Expression) -> bool:
+    """``item`` is a table a ``db.table.column`` reference can name: by its own name, not an
+    alias, in database ``db`` -- or in the session's, when the statement names none."""
+    if not isinstance(item, exp.Table) or item.alias:
+        return False
+    own = item.args.get("db")
+    return own is None or _key(own) == _key(db)
+
+
+def _in_group_by(column: exp.Column) -> bool:
+    """``column`` is in its query's GROUP BY (not its ORDER BY, HAVING or a window)."""
+    node = column.parent
+    while node is not None and not isinstance(
+        node, (exp.Select, exp.SetOperation, exp.Order, exp.Having, exp.Window)
+    ):
+        if isinstance(node, exp.Group):
+            return True
+        node = node.parent
+    return False
 
 
 def table_column_names(tables: "Sequence") -> "tuple[tuple[str, tuple[str, ...]], ...]":
@@ -2451,23 +2564,10 @@ def _inventory_columns(
     return columns
 
 
-# PostgreSQL 16's reserved and type/function-name key words: none is a name PostgreSQL
-# takes unquoted where a savepoint is named (its grammar wants a ColId there), though MySQL
-# takes several (end, user, do, only, offset) -- written unquoted, Aurora DSQL refuses the
-# statement (42601).
-_POSTGRES_RESERVED_WORDS = frozenset(
-    """
-    all analyse analyze and any array as asc asymmetric authorization binary both case cast
-    check collate collation column concurrently constraint create cross current_catalog
-    current_date current_role current_schema current_time current_timestamp current_user
-    default deferrable desc distinct do else end except false fetch for foreign freeze from
-    full grant group having ilike in initially inner intersect into is isnull join lateral
-    leading left like limit localtime localtimestamp natural not notnull null offset on
-    only or order outer overlaps placing primary references returning right select
-    session_user similar some symmetric system_user table tablesample then to trailing true
-    union unique user using variadic verbose when where window with
-    """.split()
-)
+# PostgreSQL's reserved words (pg_names): none is a name PostgreSQL takes unquoted where a
+# savepoint is named, though MySQL takes several (end, user, do, only, offset) -- written
+# unquoted, Aurora DSQL refuses the statement (42601).
+_POSTGRES_RESERVED_WORDS = PG_RESERVED_WORDS
 
 # The words of _POSTGRES_RESERVED_WORDS that MySQL takes as an unquoted name: those minus
 # MySQL's reserved words (sqlglot's MySQL.Generator.RESERVED_KEYWORDS), plus window, lateral,
@@ -2608,6 +2708,24 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
 
     class Parser(_SavepointStatements, MYSQL_EXPRESSION_DIALECT.Parser):
         FOLD_SAVEPOINT_NAMES = True
+
+        def _parse_select(self, *args: Any, **kwargs: Any) -> "Optional[exp.Expression]":
+            """No query that starts with FROM, which MySQL has none of (sqlglot reads DuckDB's
+            FROM-first query in every dialect). Read as one, a name MySQL 5.7 takes unquoted
+            and 8.0 reserves made another statement, graded Automatic: SELECT id, intersect
+            FROM t was SELECT id INTERSECT SELECT * FROM t, and SELECT id, lateral FROM t a
+            LATERAL over FROM t. Refused (a parse error, so Manual), naming the word."""
+            if (
+                kwargs.get("from_") is None
+                and self._curr is not None
+                and self._curr.token_type == TokenType.FROM
+            ):
+                word = self._prev.text if self._prev is not None else "FROM"
+                self.raise_error(
+                    f"MySQL has no query that starts with FROM: if {word} is a name, write it "
+                    f"in backquotes (`{word}`)"
+                )
+            return super()._parse_select(*args, **kwargs)
 
 
 _BYTE_STRING = Postgres.Parser.PRIMARY_PARSERS[TokenType.BYTE_STRING]

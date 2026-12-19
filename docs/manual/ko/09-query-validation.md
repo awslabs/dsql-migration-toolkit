@@ -36,7 +36,8 @@ Aurora DSQL이 지원하지 않는 `FOR SHARE`(`LOCK IN SHARE MODE`)와 `FOR NO 
 PostgreSQL의 `LOCK`), `DECLARE ... CURSOR`, advisory lock 호출(`pg_advisory_lock()`)은 작성된 그대로 두고
 대신 할 일과 함께 표시합니다. MySQL은 따옴표 없이 받지만 PostgreSQL이 예약한 이름(`user`, `end`, `offset`,
 `do` 등)은 따옴표로 감싸 소문자로 씁니다(`"user"` — 소스가 `user`로 쓴 컬럼에 Schema Conversion이 붙이는 이름).
-Evaluation을 실행했다면 컬럼은 소스의 표기 그대로 씁니다(`"User"`). `AS` 뒤의 레이블은 작성된 그대로 둡니다.
+Evaluation을 실행했다면 Evaluation이 나열한 테이블의 컬럼은 소스의 표기 그대로 쓰고, 결과 컬럼은 쿼리가 붙인
+이름을 그대로 유지합니다(`SELECT user`는 `SELECT "User" AS user`가 됩니다). `AS` 뒤의 레이블은 작성된 그대로 둡니다.
 이런 발견은 모두 **MANUAL**로 분류됩니다.
 애플리케이션 코드 전반의 안티패턴 스캔(단조 증가 키 — `AUTO_INCREMENT`,
 serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema-conversion.md)

@@ -1323,9 +1323,10 @@ def test_a_reserved_name_is_quoted_wherever_it_names_something(sql: str, expecte
             "SELECT id AS `User` FROM t ORDER BY user",
             'SELECT id AS "User" FROM t ORDER BY "User" NULLS FIRST',
         ),
+        # The result column keeps the label MySQL gives it, user.
         (
             "SELECT d.user FROM (SELECT `User` FROM t) d",
-            'SELECT d."User" FROM (SELECT "User" FROM t) AS d',
+            'SELECT d."User" AS user FROM (SELECT "User" FROM t) AS d',
         ),
     ],
 )
@@ -1437,25 +1438,66 @@ def _inventory_converter() -> QueryConverter:
 @pytest.mark.parametrize(
     ("sql", "expected"),
     [
-        ("SELECT user FROM accounts", 'SELECT "User" FROM accounts'),
-        ("SELECT a.user, a.end FROM accounts a", 'SELECT a."User", a."End" FROM accounts AS a'),
+        # A select-list column keeps the label MySQL gives it (as written, user), so a
+        # client reading the result by name still finds it.
+        ("SELECT user FROM accounts", 'SELECT "User" AS user FROM accounts'),
+        (
+            "SELECT a.user, a.end FROM accounts a",
+            'SELECT a."User" AS user, a."End" AS end FROM accounts AS a',
+        ),
         ("SELECT user FROM logins", 'SELECT "user" FROM logins'),
         (
             "SELECT user FROM accounts ORDER BY user",
-            'SELECT "User" FROM accounts ORDER BY "User" NULLS FIRST',
+            'SELECT "User" AS user FROM accounts ORDER BY "User" NULLS FIRST',
         ),
         (
             "UPDATE accounts SET user = 'x' WHERE end = 1",
             "UPDATE accounts SET \"User\" = 'x' WHERE \"End\" = 1",
         ),
-        # Through a derived table or a CTE that puts the column out.
+        # Through a derived table or a CTE, whose output keeps the label user.
         (
             "SELECT d.user FROM (SELECT user FROM accounts) d",
-            'SELECT d."User" FROM (SELECT "User" FROM accounts) AS d',
+            'SELECT d."user" FROM (SELECT "User" AS user FROM accounts) AS d',
         ),
         (
             "WITH c AS (SELECT user FROM accounts) SELECT c.user FROM c",
-            'WITH c AS (SELECT "User" FROM accounts) SELECT c."User" FROM c',
+            'WITH c AS (SELECT "User" AS user FROM accounts) SELECT c."user" FROM c',
+        ),
+        ("SELECT * FROM (SELECT user FROM accounts) d", (
+            'SELECT * FROM (SELECT "User" AS user FROM accounts) AS d'
+        )),
+        (
+            "SELECT * FROM (SELECT user FROM accounts) d JOIN logins USING (user)",
+            'SELECT * FROM (SELECT "User" AS user FROM accounts) AS d JOIN logins USING ("user")',
+        ),
+        # A set operation's ORDER BY names its output, the first branch's label.
+        (
+            "SELECT user FROM accounts UNION SELECT user FROM accounts ORDER BY user",
+            'SELECT "User" AS user FROM accounts UNION SELECT "User" AS user FROM accounts '
+            'ORDER BY "user" NULLS FIRST',
+        ),
+        # USING, when both sides spell the column alike.
+        (
+            "SELECT * FROM accounts a JOIN accounts b USING (end)",
+            'SELECT * FROM accounts AS a JOIN accounts AS b USING ("End")',
+        ),
+        # A column qualified with its database, and a correlated reference, which MySQL
+        # reads from the query around it when no FROM item of its own holds the name.
+        (
+            "SELECT shop.accounts.user FROM shop.accounts",
+            'SELECT shop.accounts."User" AS user FROM shop.accounts',
+        ),
+        (
+            "SELECT a.id FROM accounts a WHERE EXISTS "
+            "(SELECT 1 FROM logins l WHERE l.id = a.id AND end = 1)",
+            "SELECT a.id FROM accounts AS a WHERE EXISTS"
+            '(SELECT 1 FROM logins AS l WHERE l.id = a.id AND "End" = 1)',
+        ),
+        (
+            "SELECT a.id FROM accounts a WHERE EXISTS "
+            "(SELECT 1 FROM logins l WHERE l.id = a.id AND user = 'x')",
+            "SELECT a.id FROM accounts AS a WHERE EXISTS"
+            "(SELECT 1 FROM logins AS l WHERE l.id = a.id AND \"user\" = 'x')",
         ),
     ],
 )
@@ -1501,7 +1543,144 @@ def test_an_insert_column_is_quoted_as_the_inventory_spells_it() -> None:
             "SELECT d.user FROM (SELECT id AS user FROM accounts) d",
             'SELECT d."user" FROM (SELECT id AS user FROM accounts) AS d',
         ),
+        # USING over two spellings (User, user): either may be meant.
+        (
+            "SELECT * FROM accounts JOIN logins USING (user)",
+            'SELECT * FROM accounts JOIN logins USING ("user")',
+        ),
+        # A database-qualified column whose table the FROM aliases (MySQL refuses it).
+        (
+            "SELECT shop.accounts.user FROM shop.accounts a",
+            'SELECT shop.accounts."user" FROM shop.accounts AS a',
+        ),
     ],
 )
 def test_a_reserved_column_the_inventory_cannot_spell_is_folded(sql: str, expected: str) -> None:
     assert _inventory_converter().convert(sql).converted_sql == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        # MySQL reads a GROUP BY name as a FROM column first: the End column, not the label.
+        (
+            "SELECT DATE(end) AS end, COUNT(*) FROM accounts GROUP BY end",
+            'SELECT CAST("End" AS DATE) AS end, COUNT(*) FROM accounts GROUP BY "End"',
+        ),
+        (
+            "SELECT MAX(id) AS end FROM accounts GROUP BY end",
+            'SELECT MAX(id) AS end FROM accounts GROUP BY "End"',
+        ),
+        # ORDER BY the other way round: the label.
+        (
+            "SELECT DATE(end) AS end FROM accounts ORDER BY end",
+            'SELECT CAST("End" AS DATE) AS end FROM accounts ORDER BY "end" NULLS FIRST',
+        ),
+        # No FROM item holds the name: the GROUP BY names the label.
+        (
+            "SELECT COUNT(*) AS end FROM logins GROUP BY end",
+            'SELECT COUNT(*) AS end FROM logins GROUP BY "end"',
+        ),
+    ],
+)
+def test_a_group_by_name_is_read_as_a_from_column_first(sql: str, expected: str) -> None:
+    result = _inventory_converter().convert(sql)
+    assert result.converted_sql == expected
+    assert result.classification is Classification.AUTO
+
+
+def test_a_respelled_column_keeps_the_label_as_written() -> None:
+    converter = _inventory_converter()
+    # Written with upper-case letters, the label keeps them, quoted.
+    result = converter.convert("SELECT USER FROM accounts")
+    assert result.converted_sql == 'SELECT "User" AS "USER" FROM accounts'
+    assert CODE_MIXED_CASE_NAME in _codes(result)
+    # Spelled as the inventory spells it, the column already labels itself so.
+    result = converter.convert("SELECT user, User FROM accounts")
+    assert result.converted_sql == 'SELECT "User" AS user, "User" FROM accounts'
+    # A set operation's ORDER BY names that label.
+    result = converter.convert(
+        "SELECT * FROM (SELECT USER FROM accounts UNION SELECT user FROM accounts "
+        "ORDER BY user) d"
+    )
+    assert result.converted_sql == (
+        'SELECT * FROM (SELECT "User" AS "USER" FROM accounts UNION SELECT "User" AS user '
+        'FROM accounts ORDER BY "USER" NULLS FIRST) AS d'
+    )
+
+
+@pytest.mark.parametrize(
+    ("sql", "of_list"),
+    [
+        # The OF list a refused lock's note offers, as PostgreSQL is to read it.
+        ("SELECT end.x FROM t AS end LEFT JOIN u ON u.id = end.id FOR UPDATE", 'OF "end"'),
+        ("SELECT x FROM user LEFT JOIN u ON u.id = user.id FOR UPDATE", 'OF "user"'),
+        ("SELECT `End`.x FROM t AS `End` LEFT JOIN u ON u.id = `End`.id FOR UPDATE", 'OF "End"'),
+        ("SELECT a.x FROM t a LEFT JOIN u ON u.id = a.id FOR UPDATE", "OF a"),
+        ("SELECT `a`.x FROM t `a` LEFT JOIN u ON u.id = `a`.id FOR UPDATE", "OF a"),
+        (
+            "SELECT end.x FROM t AS end JOIN (SELECT COUNT(*) AS n FROM v) d ON 1 = 1 FOR UPDATE",
+            'OF and name the tables whose rows the transaction relies on ("end")',
+        ),
+    ],
+)
+def test_a_refused_lock_note_quotes_the_names_it_offers(sql: str, of_list: str) -> None:
+    result = _convert(sql)
+    (refused,) = [w for w in result.warnings if w.code == CODE_ROW_LOCK_REFUSED]
+    assert f"write FOR UPDATE {of_list}" in refused.message
+
+
+def test_pg_quote_if_needed_quotes_only_what_bare_would_read_otherwise() -> None:
+    from dsql_migrator.core.pg_names import pg_quote_if_needed
+
+    assert [pg_quote_if_needed(n) for n in ("a", "t_1$", "end", "user", "End", "my t", 'a"b')] == [
+        "a", "t_1$", '"end"', '"user"', '"End"', '"my t"', '"a""b"'
+    ]
+
+
+# MySQL 5.7 takes lateral, intersect and except as names; sqlglot reads one written unquoted in a
+# select list as the keyword, followed by a query that starts with FROM (another statement).
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id, lateral FROM t",
+        "SELECT x lateral FROM t",
+        "SELECT intersect FROM t",
+        "SELECT id, intersect FROM t",
+        "SELECT id, except FROM t",
+    ],
+)
+def test_a_keyword_name_read_as_another_statement_is_manual(sql: str) -> None:
+    result = _convert(sql)
+    assert result.converted_sql is None
+    assert result.classification is Classification.MANUAL
+    (warning,) = result.warnings
+    assert warning.code == CODE_PARSE_ERROR
+    word = sql.split()[-3]
+    assert f"if {word} is a name, write it in backquotes (`{word}`)" in warning.message
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT t.lateral FROM t", 'SELECT t."lateral" FROM t'),
+        ("SELECT t.except FROM t", 'SELECT t."except" FROM t'),
+        ("SELECT x FROM window", 'SELECT x FROM "window"'),
+        ("SELECT id, window FROM t", 'SELECT id, "window" FROM t'),
+        ("UPDATE t SET window = 1", 'UPDATE t SET "window" = 1'),
+        ("SELECT x FROM t AS intersect", 'SELECT x FROM t AS "intersect"'),
+        # The keywords themselves.
+        ("SELECT a FROM t INTERSECT SELECT a FROM u", "SELECT a FROM t INTERSECT SELECT a FROM u"),
+        ("SELECT a FROM t EXCEPT SELECT a FROM u", "SELECT a FROM t EXCEPT SELECT a FROM u"),
+        (
+            "SELECT a FROM t JOIN LATERAL (SELECT 1 AS y) AS l ON TRUE",
+            "SELECT a FROM t JOIN LATERAL (SELECT 1 AS y) AS l ON TRUE",
+        ),
+    ],
+)
+def test_a_keyword_name_sqlglot_reads_as_a_name_is_quoted(sql: str, expected: str) -> None:
+    result = _convert(sql)
+    assert result.converted_sql == expected
+    assert result.classification is Classification.AUTO

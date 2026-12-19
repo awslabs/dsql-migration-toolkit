@@ -46,6 +46,7 @@ from sqlglot.tokens import TokenType
 
 from dsql_migrator.core.models import TableDef, ViewDef
 from dsql_migrator.core.mysql_zero_dates import dateless_kind
+from dsql_migrator.core.pg_names import pg_quote_if_needed
 from dsql_migrator.core.source_time_zone import SourceZone, written_zone_name
 
 _POSTGRES = "postgres"
@@ -5335,6 +5336,24 @@ def _item_names(item: _FromItem) -> "list[str]":
     return [leaf.alias_or_name for leaf in _leaves(item) if leaf.alias_or_name]
 
 
+def _of_names(item: Optional[_FromItem]) -> "dict[str, str]":
+    """How an OF list writes each name :func:`_item_names` gives ``item``'s leaves, for
+    PostgreSQL to read the name the converted SQL gives it: unquoted as written (both fold
+    it), quoted only where bare would read another name (``"end"``, ``"End"``)."""
+    found: dict[str, str] = {}
+    for leaf in _leaves(item) if item is not None else ():
+        alias = leaf.args.get("alias")
+        if isinstance(alias, exp.TableAlias) and alias.name:
+            ident = alias.this
+        else:
+            ident = leaf.this if isinstance(leaf, exp.Table) else None
+        name = leaf.alias_or_name
+        if name:
+            quoted = isinstance(ident, exp.Identifier) and ident.quoted
+            found.setdefault(name, pg_quote_if_needed(name) if quoted else name)
+    return found
+
+
 def _derived_query(source: exp.Expression) -> Optional[exp.Expression]:
     """The query of a derived table in FROM -- an aliased subquery, or ``LATERAL`` over a
     subquery (``JOIN LATERAL (SELECT ...) AS s``, which sqlglot parses as an
@@ -5563,6 +5582,7 @@ def row_lock_refusal(lock: exp.Lock) -> Optional[str]:
         }
         tables = [name for name in preserved if name.lower() not in subqueries]
         outer = [name for name in nullable if name.lower() not in subqueries]
+        written = _of_names(item)
         lead = (
             "An OF list that names a subquery in FROM makes PostgreSQL, and so Aurora DSQL, "
             "lock the rows it reads"
@@ -5575,7 +5595,7 @@ def row_lock_refusal(lock: exp.Lock) -> Optional[str]:
         else:
             remedy = (
                 "write FOR UPDATE OF and name the tables whose rows the transaction relies on "
-                f"({', '.join(tables)})"
+                f"({', '.join(written.get(name, name) for name in tables)})"
             )
             if outer:
                 remedy += (
@@ -5593,8 +5613,10 @@ def row_lock_refusal(lock: exp.Lock) -> Optional[str]:
         # Not a derived table PostgreSQL refuses to lock (an OF list may leave it out).
         refused = {alias.lower() for alias in _refused_derived(select, frozenset())}
         lockable = [name for name in preserved if name.lower() not in refused]
+        written = _of_names(_select_from(select))
         remedy = (
-            f"write FOR UPDATE OF {', '.join(lockable)}, and if the transaction relies on the "
+            f"write FOR UPDATE OF {', '.join(written.get(name, name) for name in lockable)}, "
+            "and if the transaction relies on the "
             f"joined rows of {shown}, select them FOR UPDATE in a separate query"
             if lockable
             else "select the rows the transaction relies on FOR UPDATE in a separate query"
