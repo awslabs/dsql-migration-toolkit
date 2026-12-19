@@ -59,6 +59,7 @@ def test_the_reimplementation_prompt_says_batched_commits_need_a_top_level_call(
 )
 def test_the_changelog_entry_says_it_too(name, said) -> None:
     # FAILS WITHOUT THE FIX: each language stopped at the batching sentence.
-    entry = (_ROOT / name).read_text(encoding="utf-8").split("\n## ", 2)[1]
-    assert entry.splitlines()[0] == "v0.1.592"
+    # The v0.1.592 entry by its heading, not by position: a later release sits above it.
+    text = (_ROOT / name).read_text(encoding="utf-8")
+    entry = text.split("\n## v0.1.592\n", 1)[1].split("\n## v0.1.591\n", 1)[0]
     assert said in entry
