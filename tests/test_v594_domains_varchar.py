@@ -19,6 +19,13 @@
   (``inner_domains``, innermost first) and whether any domain of the chain is NOT NULL
   (``domain_not_null``); the findings give the CREATE DOMAIN statements inner first. The
   query was run read-only on PostgreSQL 13 and 18 (finch containers).
+* A domain column gets the 1 MiB size checks of its base type. The oversized-LOB predicate
+  judged a domain by its NAME, so a domain over text, bytea, json or jsonb had no
+  ``OVERSIZED_LOB`` finding, no Schema Conversion note, no offer in the Data Migration
+  exclusion popup and no size check. They now read the type the domain is stored as, with
+  that type's limit and compression (also when the applied DDL names the domain itself),
+  and a domain over json/jsonb is measured as text. A column whose domain is NOT NULL is not
+  offered for exclusion: the exclusion drops the column's own NOT NULL, not the domain's.
 
 Doubles only: no database, no AWS.
 """
@@ -31,19 +38,27 @@ from typing import Optional
 
 import pytest
 
-from dsql_migrator.core.assessor import CompatibilityAssessor
-from dsql_migrator.core.assessor_postgres import UnsupportedPostgresTypeRule
+from dsql_migrator.core.assessor import CompatibilityAssessor, pg_oversized_lob_column_names
+from dsql_migrator.core.assessor_postgres import PgOversizedLobRule, UnsupportedPostgresTypeRule
 from dsql_migrator.core.converter import SchemaConverter
 from dsql_migrator.core.models import (
     Classification,
     ColumnDef,
+    ConversionNoteKind,
     IndexDef,
+    MigrationMode,
+    PrerequisiteCheckId,
+    PrerequisiteCheckRequest,
+    PrerequisiteStatus,
     SourceInventory,
     SourceType,
     TableDef,
 )
+from dsql_migrator.core.prerequisites import PrerequisiteChecker
 from dsql_migrator.core.source_dialect.postgres import PostgresSourceDialect, _pg_enrich_columns
 from dsql_migrator.core.validation_sql import integer_pk_column
+from dsql_migrator.ui.data_migration._exclusion_models import lob_exclusion_candidates
+from dsql_migrator.ui.prerequisite_probes import SessionSourceProbe
 from tests.test_g138_composite_validation import (
     _PG_SOURCE,
     _TARGET,
@@ -52,6 +67,8 @@ from tests.test_g138_composite_validation import (
     _Table,
     _validator,
 )
+from tests.test_prerequisites import _FakeSource as _PrereqFakeSource
+from tests.test_prerequisites import _FakeTarget as _PrereqFakeTarget
 
 
 def _keyed(key_type: str, base_type: Optional[str]) -> TableDef:
@@ -456,3 +473,288 @@ def test_inner_domains_and_domain_not_null_are_left_out_while_empty_and_round_tr
     again = ColumnDef.model_validate_json(chained.model_dump_json())
     assert again == chained
     assert again.inner_domains == ("app.email",) and again.domain_not_null is True
+
+
+# ---------------------------------------------------------------------------
+# Step 12, tests 1-5: a domain column gets the size checks of its base type
+# ---------------------------------------------------------------------------
+
+
+def _dom(name: str, typ: str, base: str, **extra: object) -> ColumnDef:
+    return ColumnDef(name=name, mysql_type=typ, type_kind="domain", base_type=base, **extra)
+
+
+def _docs(*columns: ColumnDef) -> TableDef:
+    return TableDef(
+        name="app.docs",
+        columns=[ColumnDef(name="id", mysql_type="bigint", nullable=False), *columns],
+        primary_key=["id"],
+    )
+
+
+def _lob_findings(*columns: ColumnDef):
+    return PgOversizedLobRule().evaluate(SourceInventory(tables=[_docs(*columns)]))
+
+
+def test_a_domain_over_a_lob_type_is_at_risk_by_its_base_type() -> None:
+    """Test 1: the one predicate Evaluation, Schema Conversion and the exclusion offer
+    share judged a domain by its NAME, so a domain over text, bytea, json or jsonb was
+    never at risk."""
+    table = _docs(
+        _dom("body", "app.big_text", "text"),
+        _dom("blob", "app.blobby", "bytea"),
+        _dom("doc", "app.doc", "jsonb"),
+        _dom("dvc", "app.dvc", "character varying"),
+        _dom("code", "app.code", "character varying(20)"),
+        _dom("n", "app.n", "integer"),
+        _chain("w", "app.work_email", "text", "app.email"),
+    )
+    assert pg_oversized_lob_column_names(table) == ["body", "blob", "doc", "dvc", "w"]
+
+
+def test_the_oversized_lob_finding_grades_and_labels_a_domain_by_its_base_type() -> None:
+    """Test 2: a domain over bytea or jsonb is a LOSS, one over text or a bare varchar a
+    RECOMMENDATION, each labelled with the domain and its base, with the base type's limit
+    and compression."""
+    (blob,) = _lob_findings(_dom("blob", "app.blobby", "bytea"))
+    assert blob.note_kind is ConversionNoteKind.LOSS
+    assert blob.classification is Classification.MANUAL
+    assert "Columns (blob (app.blobby, a domain over bytea, limit 1 MiB)) are binary" \
+        in blob.risk, blob.risk
+    assert blob.recommendation.endswith(
+        "This limit is on the stored bytes: Aurora DSQL does not compress bytea, so there is "
+        "no headroom beyond it."
+    ), blob.recommendation
+
+    (doc,) = _lob_findings(_dom("doc", "app.doc", "jsonb"))
+    assert doc.note_kind is ConversionNoteKind.LOSS
+    assert "doc (app.doc, a domain over jsonb, limit 1 MiB)" in doc.risk
+    assert "For doc the limit applies to the COMPRESSED size" in doc.recommendation
+
+    (body,) = _lob_findings(_dom("body", "app.big_text", "text"))
+    assert body.note_kind is ConversionNoteKind.RECOMMENDATION
+    assert "Columns (body (app.big_text, a domain over text, limit 1 MiB)) are unbounded " \
+        "character columns" in body.risk, body.risk
+    assert "For body the limit applies to the COMPRESSED size" in body.recommendation
+
+    (dvc,) = _lob_findings(_dom("dvc", "app.dvc", "character varying"))
+    assert dvc.note_kind is ConversionNoteKind.RECOMMENDATION
+    assert "dvc (app.dvc, a domain over character varying, limit 65,535 bytes)" in dvc.risk
+
+    (chain,) = _lob_findings(_chain("w", "app.work_email", "text", "app.email"))
+    assert "w (app.work_email, a domain over app.email, itself a domain over text, limit " \
+        "1 MiB)" in chain.risk, chain.risk
+
+    assert _lob_findings(_dom("code", "app.code", "character varying(20)"),
+                         _dom("n", "app.n", "integer")) == []
+    # A column that is not a domain keeps its label.
+    (plain,) = _lob_findings(ColumnDef(name="notes", mysql_type="text"))
+    assert "Columns (notes (text, limit 1 MiB)) are unbounded" in plain.risk
+
+
+def test_schema_conversion_lists_a_domain_column_in_the_lob_note() -> None:
+    """Test 3: the Schema Conversion note lists the domain column with its base, and a
+    domain over bytea makes it a LOSS."""
+    def note(*columns: ColumnDef):
+        result = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(_docs(*columns))
+        (warning,) = [w for w in result.warnings if "have no length limit" in w.message]
+        return warning
+
+    both = note(_dom("body", "app.big_text", "text"), _dom("blob", "app.blobby", "bytea"))
+    assert both.kind is ConversionNoteKind.LOSS
+    assert both.classification is Classification.MANUAL
+    assert both.message.startswith(
+        "Columns (body (app.big_text, a domain over text), blob (app.blobby, a domain over "
+        "bytea)) have no length limit"
+    ), both.message
+    assert note(_dom("body", "app.big_text", "text")).kind is ConversionNoteKind.RECOMMENDATION
+
+
+def test_the_exclusion_offer_has_a_domain_column_but_never_a_key_or_a_not_null_domain() -> None:
+    """Test 4: the Data Migration exclusion popup offers a domain column like its base
+    type, never a key column, and never a column whose domain is NOT NULL: the exclusion
+    drops the column's own NOT NULL, not its domain's, so every row would fail."""
+    table = TableDef(
+        name="app.docs",
+        columns=[
+            _dom("id", "app.doc_key", "text", nullable=False),
+            _dom("body", "app.big_text", "text"),
+            _dom("must", "app.required_text", "text", nullable=False, domain_not_null=True),
+            _chain("deep", "app.work_email", "text", "app.email").model_copy(
+                update={"domain_not_null": True}),
+            ColumnDef(name="notes", mysql_type="text", nullable=False),
+        ],
+        primary_key=["id"],
+    )
+    inventory = SourceInventory(tables=[table])
+    (candidate,) = lob_exclusion_candidates(inventory, source_type=SourceType.POSTGRES)
+    assert candidate.columns == ("body", "notes")
+    # Evaluation still flags every one of them.
+    assert pg_oversized_lob_column_names(table) == ["id", "body", "must", "deep", "notes"]
+
+
+class _SizeProbe(_PrereqFakeSource):
+    def __init__(self, over=()) -> None:
+        super().__init__()
+        self.asked: list = []
+        self.over = set(over)
+
+    def oversized_values(self, table_name, columns, *, limit_bytes, timeout_seconds,
+                         limits=None, column_types=None):
+        self.asked.append((dict(limits or {}), dict(column_types or {})))
+        return {name: name in self.over for name in columns}
+
+
+def test_the_size_check_measures_and_limits_a_domain_as_its_base_type() -> None:
+    """Test 5: the prerequisite size probe gets the base type, so a domain over jsonb is
+    measured as text (plain octet_length() has none for jsonb), and the limit is the base
+    type's, also when the applied DDL names the domain itself. An edit to another type
+    still wins."""
+    table = _docs(_dom("doc", "app.doc", "jsonb"), _dom("dvc", "app.dvc", "character varying"))
+    probe = _SizeProbe(over={"doc"})
+    checker = PrerequisiteChecker(source_probe=probe, target_probe=_PrereqFakeTarget())
+    request = PrerequisiteCheckRequest(mode=MigrationMode.FULL_LOAD, tables=[table.name])
+    lob = {table.name: ("doc", "dvc")}
+    reports = [
+        checker.check(request, tables=[table], lob_columns=lob),
+        checker.check(request, tables=[table], lob_columns=lob,
+                      lob_limit_types={table.name: {"doc": "app.doc", "dvc": "app.dvc"}}),
+    ]
+    checker.check(request, tables=[table], lob_columns=lob,
+                  lob_limit_types={table.name: {"dvc": "text"}})
+    want_types = {"id": "bigint", "doc": "jsonb", "dvc": "character varying"}
+    assert probe.asked == [
+        ({"doc": 1048576, "dvc": 65535}, want_types),
+        ({"doc": 1048576, "dvc": 65535}, want_types),
+        ({"doc": 1048576, "dvc": 1048576}, want_types),
+    ]
+    assert SessionSourceProbe._measured_expression(
+        '"doc"', probe.asked[0][1]["doc"], is_postgres=True) == 'octet_length("doc"::text)'
+    for report in reports:
+        (row,) = [r for r in report.results
+                  if r.check_id is PrerequisiteCheckId.SOURCE_VALUE_SIZE]
+        assert row.status is PrerequisiteStatus.WARN
+        assert row.measured_limits == {"doc": 1048576, "dvc": 65535}
+        assert "`doc` (1 MiB) already holds" in row.detail, row.detail
+        assert "For `doc`, `dvc` the limit applies to the COMPRESSED size" in row.remediation
+
+
+def _pg_popup(table: TableDef, *, applied_ddl: bool):
+    from types import SimpleNamespace
+
+    from dsql_migrator.ui.data_migration import DataMigrationState
+    from dsql_migrator.ui.data_migration._exclusion_dialog import ExclusionDialogContext
+    from dsql_migrator.ui.data_migration._models import ExclusionInputs, popup_resolution
+
+    inventory = SourceInventory(tables=[table])
+    applied = {}
+    if applied_ddl:
+        ddl = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table).target_ddl
+        applied = {table.name: SimpleNamespace(target_ddl=ddl, foreign_key_ddls=[],
+                                               preserved_foreign_keys=[], index_ddls=[])}
+    state = DataMigrationState()
+    state._session = SimpleNamespace(
+        source_config=SimpleNamespace(source_type=SourceType.POSTGRES))
+    inputs = ExclusionInputs(selected=[table.name], applied=applied,
+                             preserve_foreign_keys=True, migratable=[table.name],
+                             signature=("s",))
+    ctx = ExclusionDialogContext(
+        migration_state=state, job_manager=SimpleNamespace(), session=state._session,
+        inventory_fn=lambda: inventory, inputs_fn=lambda: inputs, refresh=lambda: None,
+    )
+    resolution = popup_resolution(state, inventory, "", inputs=inputs,
+                                  source_type=SourceType.POSTGRES)
+    return ctx, inventory, inputs, resolution
+
+
+@pytest.mark.parametrize("applied_ddl", [False, True], ids=["no-applied-ddl", "applied-ddl"])
+def test_the_popup_limits_and_measures_a_domain_column_by_its_base_type(
+    applied_ddl: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exclusion popup's row: the domain's name is shown, but what the type allows, the
+    limit and the compression are its base type's (the applied DDL names the domain
+    itself), and Check sizes measures it as the base type."""
+    import asyncio
+
+    import nicegui.run as nrun
+
+    import dsql_migrator.ui.connect as connect
+    import dsql_migrator.ui.prerequisite_probes as probes
+    from dsql_migrator.ui.data_migration import _exclusion_dialog as dialog
+
+    table = _docs(_dom("doc", "app.doc", "jsonb"), _dom("dvc", "app.dvc", "character varying"))
+    ctx, inventory, inputs, resolution = _pg_popup(table, applied_ddl=applied_ddl)
+    rows = dialog.lob_rows(ctx, inventory, inputs, resolution)
+    by_column = {r["column"]: r for r in rows}
+    assert [(r["source"], r["stored"], r["allows"], r["limit"], r["limit_bytes"],
+             r["compressed"]) for r in (by_column["doc"], by_column["dvc"])] == [
+        ("app.doc", "jsonb", "about 256 MiB", "1 MiB", 1048576, True),
+        ("app.dvc", "character varying", "about 1 GB", "65,535 bytes", 65535, True),
+    ]
+    assert by_column["dvc"]["target"] == ("app.dvc" if applied_ddl else "")
+    assert dialog._current_value_limit(inventory, inputs, "app.docs", "dvc") == 65535
+
+    seen: dict = {}
+
+    async def io_bound(fn, *a, **k):
+        return fn(*a, **k)
+
+    class _Engine:
+        def connect(self):
+            import contextlib
+
+            return contextlib.nullcontext()
+
+        def dispose(self):
+            pass
+
+    class _Probe:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def oversized_values(self, table_name, columns, **kwargs):
+            seen.update(limits=kwargs["limits"], column_types=kwargs["column_types"])
+            return {name: False for name in columns}
+
+    monkeypatch.setattr(nrun, "io_bound", io_bound)
+    monkeypatch.setattr(connect, "make_source_engine_factory",
+                        lambda _password, **_k: (lambda _config: _Engine()))
+    monkeypatch.setattr(probes, "SessionSourceProbe", _Probe)
+    ctx.session.connection_ready = lambda: True
+    ctx.session.source_config.host = "db.example.com"
+    ctx.session.source_password = None
+    asyncio.run(dialog._check_sizes(ctx, rows, lambda: None))
+    assert seen == {"limits": {"doc": 1048576, "dvc": 65535},
+                    "column_types": {"doc": "jsonb", "dvc": "character varying"}}
+
+
+@pytest.mark.parametrize("lang, needles", [
+    ("en", ("The size check (`OVERSIZED_LOB`) follows its base type: a domain over `text`, "
+            "`bytea`, `json` or `jsonb` is flagged as that type is.",
+            "`bpchar`) with no length, or a domain over one of these. A column that a CHECK "
+            "limits to a fixed set of literals is not listed, nor is a column whose domain is "
+            "`NOT NULL`: excluding it would make every row fail, because the domain still "
+            "refuses the NULL.")),
+    ("ko", ("크기 확인(`OVERSIZED_LOB`)은 기본 타입을 따릅니다: `text`, `bytea`, `json`, "
+            "`jsonb`를 기반으로 한 domain은 그 타입과 똑같이 표시됩니다.",
+            "`bpchar`), 또는 이들 중 하나를 기반으로 한 domain. CHECK가 고정된 리터럴 집합으로 "
+            "제한하는 컬럼은 나열하지 않으며, domain이 `NOT NULL`인 컬럼도 나열하지 않습니다: "
+            "제외해도 domain이 여전히 NULL을 거부하므로 모든 행이 실패합니다.")),
+    ("ja", ("サイズの確認 (`OVERSIZED_LOB`) は基本型に従います: `text`、`bytea`、`json`、"
+            "`jsonb` を基にした domain は、その型と同じようにフラグ付けされます。",
+            "またはこれらのいずれかを基にした domain。CHECK によって固定のリテラル集合に制限され"
+            "ている列は一覧されません。domain が `NOT NULL` の列も一覧されません: 除外しても "
+            "domain が NULL を拒否するため、すべての行が失敗します。")),
+])
+def test_the_manual_says_a_domain_gets_its_base_types_size_check(lang, needles) -> None:
+    """Section 2.3's domain row, and chapter 13's list of the popup's oversized-LOB
+    candidates: a domain over one of those types is listed, one whose domain is NOT NULL
+    is not."""
+    root = Path(__file__).resolve().parents[1] / f"docs/manual/{lang}"
+    pages = [
+        re.sub(r"\s+", " ", (root / name).read_text(encoding="utf-8"))
+        for name in ("02-evaluation-and-schema-conversion.md",
+                     "13-excluding-tables-and-columns.md")
+    ]
+    for page, needle in zip(pages, needles):
+        assert needle in page, (lang, needle)

@@ -614,6 +614,11 @@ class PgOversizedLobRule(Rule):
             pg_lob_is_deliberately_large,
             pg_oversized_lob_column_names,
         )
+        from dsql_migrator.core.converter_postgres import (
+            pg_domain_base_clause,
+            pg_storage_type,
+            pg_value_limit_type,
+        )
 
         findings: list[Finding] = []
         # Lazy import: `prerequisites` is the single source of truth for DSQL's per-type
@@ -629,7 +634,19 @@ class PgOversizedLobRule(Rule):
             # just noise-reduction: such a column CANNOT hold an oversized value, and
             # reporting it both states something false and buries the genuine one.
             at_risk = set(pg_oversized_lob_column_names(table))
-            by_type = {column.name: column.mysql_type for column in table.columns}
+            # A domain column is graded by the type it is stored as (its base type) and
+            # takes that type's limit; its label names the domain and what it is built on.
+            by_name = {column.name: column for column in table.columns}
+            stored = {name: pg_storage_type(by_name[name]) for name in at_risk}
+            limit_type = {name: pg_value_limit_type(by_name[name]) for name in at_risk}
+            label = {
+                name: (
+                    f"{by_name[name].mysql_type}, {pg_domain_base_clause(by_name[name])}"
+                    if by_name[name].type_kind == "domain" and by_name[name].base_type
+                    else by_name[name].mysql_type
+                )
+                for name in at_risk
+            }
             # Split by what the TYPE declares, and emit one finding per family present, so a
             # genuinely-large column is never averaged in with an idiomatic short string.
             # Grading them together is what went wrong twice: as one LOSS an 18-table schema
@@ -638,7 +655,7 @@ class PgOversizedLobRule(Rule):
             # read "Moderate effort".
             groups = [
                 (
-                    [n for n in sorted(at_risk) if pg_lob_is_deliberately_large(by_type[n])],
+                    [n for n in sorted(at_risk) if pg_lob_is_deliberately_large(stored[n])],
                     ConversionNoteKind.LOSS,
                     (
                         "are binary/document columns with no length limit, so a value can "
@@ -649,7 +666,7 @@ class PgOversizedLobRule(Rule):
                     [
                         n
                         for n in sorted(at_risk)
-                        if not pg_lob_is_deliberately_large(by_type[n])
+                        if not pg_lob_is_deliberately_large(stored[n])
                     ],
                     ConversionNoteKind.RECOMMENDATION,
                     (
@@ -671,15 +688,15 @@ class PgOversizedLobRule(Rule):
                 # fits (live-verified: 65536 bytes -> "datatype limit greater than 65535
                 # bytes not supported for varchar").
                 listed = ", ".join(
-                    f"{n} ({by_type[n]}, limit "
-                    f"{_format_limit(dsql_value_limit_bytes(by_type[n]))})"
+                    f"{n} ({label[n]}, limit "
+                    f"{_format_limit(dsql_value_limit_bytes(limit_type[n]))})"
                     for n in names
                 )
                 # Compression applies to the character and json types, NOT to bytea, and
                 # only outside a key -- saying "for json/jsonb and text" on a bytea finding
                 # implied headroom that does not exist.
                 compressible = [
-                    n for n in names if dsql_value_limit_is_compressed(by_type[n])
+                    n for n in names if dsql_value_limit_is_compressed(limit_type[n])
                 ]
                 compression_clause = (
                     " For "

@@ -311,7 +311,9 @@ Aurora DSQL은 단일 값의 크기를 제한합니다(대부분의 타입에서
 
 - **MySQL:** `mediumtext`, `longtext`, `mediumblob`, `longblob`, `json`;
 - **PostgreSQL:** `text`, `bytea`, `json`, `jsonb`, 그리고 길이 없는 `character varying`(또는 단독
-  `bpchar`). CHECK가 고정된 리터럴 집합으로 제한하는 컬럼은 나열하지 않습니다.
+  `bpchar`), 또는 이들 중 하나를 기반으로 한 domain. CHECK가 고정된 리터럴 집합으로 제한하는 컬럼은
+  나열하지 않으며, domain이 `NOT NULL`인 컬럼도 나열하지 않습니다: 제외해도 domain이 여전히 NULL을
+  거부하므로 모든 행이 실패합니다.
 
 Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼과 같은 컬럼들입니다. 각 행은 소스 타입과 타깃 타입, 그
 타입이 허용하는 크기(예: "Type allows up to 4 GiB."), 한도, 그리고 편집기에

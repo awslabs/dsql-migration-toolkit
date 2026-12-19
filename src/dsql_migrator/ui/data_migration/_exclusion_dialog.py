@@ -854,19 +854,19 @@ def _lob_candidates_open(ctx: ExclusionDialogContext, inventory, resolution):
 
 def _current_value_limit(inventory, inputs, table: str, column: str, *, tables=None) -> int:
     """The per-value limit (bytes) of ``table.column`` now: its applied target type's,
-    else its source type's -- the limit lob_rows shows. ``tables``: a prebuilt
+    else its source type's (a domain's base type's, also when the applied DDL names the
+    domain) -- the limit lob_rows shows. ``tables``: a prebuilt
     ``{name: TableDef}`` map (a caller looking up many columns builds it once)."""
     from dsql_migrator.core.converter import parse_target_column_types
-    from dsql_migrator.core.prerequisites import dsql_value_limit_bytes
+    from dsql_migrator.core.prerequisites import dsql_value_limit_bytes, value_limit_type
 
     if tables is None:
         tables = {t.name: t for t in getattr(inventory, "tables", None) or ()}
     tdef = tables.get(table)
     col = next((c for c in tdef.columns if c.name == column), None) if tdef else None
-    base = (getattr(col, "mysql_type", "") or "").strip().lower().split("(")[0].strip()
     ddl = getattr((getattr(inputs, "applied", None) or {}).get(table), "target_ddl", None) or ""
     target = parse_target_column_types(ddl).get(column, "") if ddl else ""
-    return dsql_value_limit_bytes(target or base)
+    return dsql_value_limit_bytes(value_limit_type(col, target))
 
 
 def _verdict_for_limit(entry, limit_bytes: int):
@@ -905,11 +905,13 @@ def lob_rows(ctx: ExclusionDialogContext, inventory, inputs, resolution) -> "lis
     reason instead of [+ add rule]."""
     from dsql_migrator.core.column_exclusion import column_exclusion_verdict
     from dsql_migrator.core.converter import parse_target_column_types
+    from dsql_migrator.core.converter_postgres import pg_storage_type
     from dsql_migrator.core.exclusion_rules import rule_part_token
     from dsql_migrator.core.prerequisites import (
         _format_limit,
         dsql_value_limit_bytes,
         dsql_value_limit_is_compressed,
+        value_limit_type,
     )
     from dsql_migrator.ui.data_migration._models import exclusion_context_for
 
@@ -933,9 +935,12 @@ def lob_rows(ctx: ExclusionDialogContext, inventory, inputs, resolution) -> "lis
         for name in candidate.columns:
             column = next((c for c in table.columns if c.name == name), None) if table else None
             source = (getattr(column, "mysql_type", "") or "").strip()
-            base = source.lower().split("(")[0].strip()
+            # A PostgreSQL domain column is measured and limited as its base type, the type
+            # it is stored as; its row still shows the domain's name.
+            stored = (pg_storage_type(column) or "").strip() if column is not None else ""
+            base = stored.lower().split("(")[0].strip()
             target = target_types.get(name, "")
-            limit_type = target or base
+            limit_type = value_limit_type(column, target)
             limit_bytes = dsql_value_limit_bytes(limit_type)
             limit = _format_limit(limit_bytes)
             # A verdict measured against another limit (the target type was edited since)
@@ -951,6 +956,7 @@ def lob_rows(ctx: ExclusionDialogContext, inventory, inputs, resolution) -> "lis
             schema, _sep, rest = candidate.table.partition(".")
             rows.append({
                 "table": candidate.table, "column": name, "source": source, "target": target,
+                "stored": stored,
                 "allows": _TYPE_ALLOWS.get(source_type, {}).get(base),
                 "limit": limit, "limit_bytes": limit_bytes, "compressed": compressed,
                 "charset": charset, "result": result,
@@ -1167,7 +1173,7 @@ async def _check_sizes(ctx: ExclusionDialogContext, rows, rerun, notify=None) ->
                     limit_bytes=dsql_value_limit_bytes(""),
                     timeout_seconds=VALUE_SIZE_PROBE_TIMEOUT_SECONDS,
                     limits=limits,
-                    column_types={r["column"]: r["source"] for r in cols},
+                    column_types={r["column"]: r.get("stored") or r["source"] for r in cols},
                     engine=engine, should_cancel=state.size_check_cancelled,
                 )
                 state.record_value_sizes(table, answer or {}, asked=names, limits=limits)

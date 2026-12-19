@@ -77,8 +77,10 @@ def lob_exclusion_candidates(
     shared ``json`` spelling).
     Both come from :mod:`core.assessor`, so this offer, the Evaluation
     ``OVERSIZED_LOB`` rule and the Schema Conversion note can never disagree about which
-    columns are at risk. Primary-key columns are never offered (a PK can't be dropped);
-    returns ``[]`` when nothing qualifies.
+    columns are at risk. Primary-key columns are never offered (a PK can't be dropped), nor
+    is a PostgreSQL column whose domain is NOT NULL (``domain_not_null``): the exclusion
+    drops the column's own NOT NULL, not its domain's, so Aurora DSQL would refuse every
+    row. Returns ``[]`` when nothing qualifies.
     """
     if inventory is None:
         return []
@@ -99,7 +101,9 @@ def lob_exclusion_candidates(
         columns = tuple(
             column.name
             for column in table.columns
-            if column.name in at_risk and column.name not in pk
+            if column.name in at_risk
+            and column.name not in pk
+            and not column.domain_not_null
         )
         if columns:
             candidates.append(

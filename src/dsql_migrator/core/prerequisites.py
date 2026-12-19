@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 from dsql_migrator.core.cdc_coords import gtid_mode_is_on
 from dsql_migrator.core.dsql_limits import DSQL_MAX_CHAR_LENGTH, DSQL_MAX_VARCHAR_LENGTH
 from dsql_migrator.core.models import (
+    ColumnDef,
     ConnectionResult,
     MigrationMode,
     PrerequisiteCheckId,
@@ -628,6 +629,26 @@ def dsql_value_limit_is_compressed(column_type: str) -> bool:
     return _base_column_type(column_type) in _DSQL_COMPRESSED_BASE_TYPES
 
 
+def value_limit_type(column: Optional[ColumnDef], applied: str = "") -> str:
+    """The type whose per-value limit ``column`` has on Aurora DSQL. Pure.
+
+    ``applied`` is the column's type in the applied DDL (as
+    ``converter.parse_target_column_types`` gives it), which wins: an edit can remap a
+    type. Without one, or when it is the column's own type as the source spells it, the
+    type the source stores the column as (``converter_postgres.pg_storage_type``). That is
+    a PostgreSQL domain's base type: the applied DDL names the domain itself (it is created
+    as on the source), and a domain over a bare varchar keeps varchar's limit. Any other
+    column is unchanged.
+    """
+    if column is None:
+        return applied
+    from dsql_migrator.core.converter_postgres import pg_storage_type
+
+    if not applied or applied == (column.mysql_type or "").strip().lower():
+        return pg_storage_type(column)
+    return applied
+
+
 def _base_column_type(column_type: str) -> str:
     """Lower-cased type name with any length/precision modifier stripped."""
     text_value = " ".join((column_type or "").strip().lower().split())
@@ -686,9 +707,9 @@ def check_source_value_size(
 
     def limit_of(name: str) -> int:
         # The TARGET type's ceiling when the applied DDL is known (an edit can remap a
-        # type), else the source type's -- the same limit the exclusion popup shows.
-        column = by_name.get(name)
-        return dsql_value_limit_bytes(targets.get(name) or (column.mysql_type if column else ""))
+        # type), else the source type's -- the same limit the exclusion popup shows. A
+        # domain column's is its base type's (value_limit_type).
+        return dsql_value_limit_bytes(value_limit_type(by_name.get(name), targets.get(name, "")))
 
     def describe(names: "Sequence[str]") -> str:
         """`col` (limit) for each, grouping is unnecessary and per-column is clearer."""
@@ -700,8 +721,7 @@ def check_source_value_size(
     exceeded = [name for name in columns if measured.get(name)]
 
     compressed = [name for name in columns if
-                  dsql_value_limit_is_compressed((by_name[name].mysql_type
-                                                  if name in by_name else ""))]
+                  dsql_value_limit_is_compressed(value_limit_type(by_name.get(name)))]
     compression_note = (
         " For "
         + ", ".join(f"`{name}`" for name in compressed)
@@ -1445,6 +1465,9 @@ class PrerequisiteChecker:
             if lob_columns:
                 _limit_types = (lob_limit_types or {}).get(table.name) or {}
                 if source_ok:
+                    from dsql_migrator.core.converter_postgres import pg_storage_type
+
+                    by_name = {c.name: c for c in table.columns}
                     results.append(
                         check_source_value_size(
                             table,
@@ -1452,8 +1475,15 @@ class PrerequisiteChecker:
                             self._probe_oversized_values(
                                 table.name,
                                 lob_columns,
-                                {c.name: (c.mysql_type or "") for c in table.columns},
-                                limit_types=_limit_types,
+                                # A domain column is measured as its base type: there is
+                                # no octet_length() for json/jsonb or a domain over them.
+                                {c.name: pg_storage_type(c) or "" for c in table.columns},
+                                limit_types={
+                                    name: value_limit_type(
+                                        by_name.get(name), _limit_types.get(name, "")
+                                    )
+                                    for name in lob_columns
+                                },
                             ),
                             limit_types=_limit_types,
                         )

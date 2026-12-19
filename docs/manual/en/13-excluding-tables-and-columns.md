@@ -332,8 +332,9 @@ whose **type** can hold a value over the limit:
 
 - **MySQL:** `mediumtext`, `longtext`, `mediumblob`, `longblob`, `json`;
 - **PostgreSQL:** `text`, `bytea`, `json`, `jsonb`, and `character varying` (or a bare
-  `bpchar`) with no length. A column that a CHECK limits to a fixed set of literals is not
-  listed.
+  `bpchar`) with no length, or a domain over one of these. A column that a CHECK limits to
+  a fixed set of literals is not listed, nor is a column whose domain is `NOT NULL`:
+  excluding it would make every row fail, because the domain still refuses the NULL.
 
 These are the same columns Evaluation flags `OVERSIZED_LOB`. Each row shows the source and
 target type, what the type allows (for example "Type allows up to 4 GiB."), the limit, and

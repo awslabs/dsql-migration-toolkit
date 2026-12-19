@@ -375,12 +375,17 @@ def pg_oversized_lob_column_names(table: "TableDef") -> "list[str]":
 
     The TYPE predicate plus the CHECK exclusion above, in one place, so Evaluation, Schema
     Conversion and the UI's exclusion offer cannot disagree about which columns are at risk.
+    A domain column is judged by its base type (``pg_storage_type``): a domain over text,
+    bytea, json or jsonb holds the same values as its base, under the same limit.
     """
+    # Lazy: importing converter_postgres loads this module, so an eager import is a cycle.
+    from dsql_migrator.core.converter_postgres import pg_storage_type
+
     bounded = pg_columns_bounded_by_check(table)
     return [
         column.name
         for column in table.columns
-        if is_pg_oversized_lob_type(column.mysql_type) and column.name not in bounded
+        if is_pg_oversized_lob_type(pg_storage_type(column)) and column.name not in bounded
     ]
 
 

@@ -6123,10 +6123,19 @@ def _pg_oversized_lob_warning(table: TableDef) -> Optional[ConversionWarning]:
     the optional-warning tuple already uses. Until now oversized-LOB was the only item in
     that tuple suppressed for PostgreSQL with no counterpart, so the one DSQL limit whose
     breach cannot be fixed by reloading was the one the PostgreSQL path never mentioned.
+
+    A domain column is judged by its base type and listed with it (``body (app.doc, a
+    domain over jsonb)``).
     """
+    from dsql_migrator.core.converter_postgres import pg_domain_base_clause, pg_storage_type
+
     at_risk = set(pg_oversized_lob_column_names(table))
     columns = [
-        f"{column.name} ({column.mysql_type})"
+        (
+            f"{column.name} ({column.mysql_type}, {pg_domain_base_clause(column)})"
+            if column.type_kind == "domain" and column.base_type
+            else f"{column.name} ({column.mysql_type})"
+        )
         for column in table.columns
         if column.name in at_risk
     ]
@@ -6140,7 +6149,7 @@ def _pg_oversized_lob_warning(table: TableDef) -> Optional[ConversionWarning]:
     # only unbounded character columns, which is PostgreSQL's idiomatic spelling for an
     # ordinary short string.
     deliberately_large = any(
-        pg_lob_is_deliberately_large(column.mysql_type)
+        pg_lob_is_deliberately_large(pg_storage_type(column))
         for column in table.columns
         if column.name in at_risk
     )

@@ -1316,6 +1316,16 @@ def pg_storage_type(column: ColumnDef) -> str:
     return column.mysql_type
 
 
+def pg_value_limit_type(column: ColumnDef) -> str:
+    """The type whose Aurora DSQL per-value limit a PostgreSQL-source column gets: a
+    domain's base type, as the domain is created on Aurora DSQL as on the source (a domain
+    over a bare varchar keeps varchar's 65,535 bytes), else the type the conversion
+    creates the column as (:func:`_ddl_column_type`). Pure."""
+    if column.type_kind == "domain" and column.base_type:
+        return column.base_type
+    return _ddl_column_type(column.mysql_type)
+
+
 def pg_domain_base_clause(column: ColumnDef) -> str:
     """A DOMAIN column's type described by its base: ``a domain over text``, and for a
     domain Aurora DSQL cannot create, why and what to do. A domain over a domain names the

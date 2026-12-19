@@ -219,7 +219,7 @@ Aurora DSQL は 1 つの値のサイズを制限しています(ほとんどの�
 ポップアップの折りたたまれた **Oversized-LOB candidates (N)** セクションは、対象範囲内の列のうち、その **型**が上限を超える値を保持しうるものを一覧します。
 
 - **MySQL:** `mediumtext`、`longtext`、`mediumblob`、`longblob`、`json`。
-- **PostgreSQL:** `text`、`bytea`、`json`、`jsonb`、および長さ指定のない `character varying`(または長さのない `bpchar`)。CHECK によって固定のリテラル集合に制限されている列は一覧されません。
+- **PostgreSQL:** `text`、`bytea`、`json`、`jsonb`、および長さ指定のない `character varying`(または長さのない `bpchar`)、またはこれらのいずれかを基にした domain。CHECK によって固定のリテラル集合に制限されている列は一覧されません。domain が `NOT NULL` の列も一覧されません: 除外しても domain が NULL を拒否するため、すべての行が失敗します。
 
 これらは、Evaluation が `OVERSIZED_LOB` としてフラグ付けするのと同じ列です。各行には、ソースとターゲットの型、その型が許容する内容(たとえば「Type allows up to 4 GiB.」)、上限、そしてエディタに `exclude schema.table.column` を追加する **+ add rule** ボタンが表示されます。適格性ルールが拒否する列には、代わりにその理由が表示されます。`include` が残す列には、その include の行へのボタン(たとえば **Go to L5**) が表示されます。
 
