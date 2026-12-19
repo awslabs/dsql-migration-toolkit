@@ -389,6 +389,18 @@ def pg_oversized_lob_column_names(table: "TableDef") -> "list[str]":
     ]
 
 
+def pg_not_null_domain_sentence(names: "Sequence[str]") -> str:
+    """The sentence an oversized-LOB note's "or exclude the column" advice needs when some
+    of its columns cannot be excluded because their PostgreSQL domain is NOT NULL (the
+    ``column_exclusion`` B5 refusal), naming them as given; ``""`` for none. Pure."""
+    if not names:
+        return ""
+    return (
+        f" A column whose domain is NOT NULL cannot be excluded ({', '.join(names)}): the "
+        "domain refuses the NULL an excluded column gets."
+    )
+
+
 def is_pg_oversized_lob_type(mysql_type: str) -> bool:
     """True when this PostgreSQL column type can hold a value over DSQL's 1 MiB limit."""
     return (

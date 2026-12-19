@@ -199,7 +199,7 @@ Validation（ステップ4）は **証拠** を提供し、ソースとターゲ
 
 **Q24. DSQL が格納できない行（例：1 MiB を超える値）はどうなりますか？**
 
-**決して黙って破棄されることはありません。** Full Load では、DSQL の値あたり ~1 MiB の制限を超える値は行単位で **隔離（quarantine）** され（主キーと理由がエラーログに記録される）、テーブルの残りはロードされます。CDC では、そのような行は **DLQ** に送られます。パイプラインを通過することさえできない値（> ~8 MiB）は **キャプチャの時点で除外** します — Data Migration ステップの **Exclude tables & columns** でルールを追加するか、*Oversized-LOB candidates* セクションの **+ add rule** を使います。このセクションは Evaluation が `OVERSIZED_LOB` としてフラグ付けするものと同じ集合を示し、**Check sizes** で実際のサイズを測れます。ツールが書き込む行では、除外した列は NULL になります。CDC 開始前から Aurora DSQL にあった行は値を保持し、Validation がそれらの行を数えます。[第6章 §6.1](06-limitations.md#61-aurora-dsql-の機能制限スキーマがこれらに適合している必要があります) をご覧ください。
+**決して黙って破棄されることはありません。** Full Load では、DSQL の値あたり ~1 MiB の制限を超える値は行単位で **隔離（quarantine）** され（主キーと理由がエラーログに記録される）、テーブルの残りはロードされます。CDC では、そのような行は **DLQ** に送られます。パイプラインを通過することさえできない値（> ~8 MiB）は **キャプチャの時点で除外** します — Data Migration ステップの **Exclude tables & columns** でルールを追加するか、*Oversized-LOB candidates* セクションの **+ add rule** を使います。このセクションは Evaluation が `OVERSIZED_LOB` としてフラグ付けする列を示し (ただし、除外できないキー列と domain が `NOT NULL` の列は除きます。[第 13 章 §13.5](13-excluding-tables-and-columns.md#135-特大-lob-の候補と-check-sizes) を参照)、**Check sizes** で実際のサイズを測れます。ツールが書き込む行では、除外した列は NULL になります。CDC 開始前から Aurora DSQL にあった行は値を保持し、Validation がそれらの行を数えます。[第6章 §6.1](06-limitations.md#61-aurora-dsql-の機能制限スキーマがこれらに適合している必要があります) をご覧ください。
 
 **Q25. 「silent より loud」とは、実際にはどういう意味ですか？**
 

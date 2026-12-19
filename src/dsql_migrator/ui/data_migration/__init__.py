@@ -1324,12 +1324,15 @@ def build_data_migration_screen(
                 # core gate must not import it. Without this the size check does not run
                 # at all -- and until it existed, the finding's own instruction ("check
                 # the largest value in each column") had no tool support anywhere.
+                # offerable=False: a column that cannot be excluded (its PostgreSQL domain
+                # is NOT NULL) is still measured -- an oversized value fails its row too.
                 _prereq_lob_columns = {
                     candidate.table: tuple(candidate.columns)
                     for candidate in (
                         lob_exclusion_candidates(
                             SourceInventory(tables=list(tables)),
                             source_type=session_source_type(session),
+                            offerable=False,
                         )
                         or ()
                     )

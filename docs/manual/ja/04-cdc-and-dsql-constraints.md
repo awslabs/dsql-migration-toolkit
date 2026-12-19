@@ -176,7 +176,7 @@ DSQL は **1 MiB を超える単一の値** を拒否します。`bytea` 値は�
 |---|---|
 | **≤ 1 MiB** | 通常どおり適用されます。 |
 | **1 MiB – 8 MiB** | sink は 1 MiB を超える `bytea` 値を **書き込み前に** 拒否し、その行を **DLQ** に **隔離 (quarantine)** します (適用されることは決してありません)。`text` や JSON の値は Full Load と同じく Aurora DSQL に送られ、圧縮して 1 MiB 未満になれば保存されます。Aurora DSQL が拒否した場合、その行は特大サイズの値として **DLQ** に隔離され、列を特定できればその列名も示されます。いずれの場合も、そのレコードのテーブルの残りはそのまま流れ続けます。 |
-| **> 8 MiB** | Kafka にまったく入ることができません。これらは **キャプチャ時に除外** する必要があり、そうすれば特大サイズの LOB 列はパイプラインに到達しません。ドロップする列は Data Migration ステップのテーブル一覧の下にある **Exclude tables & columns** でルールにより除外します — その *Oversized-LOB candidates* セクションが Evaluation が `OVERSIZED_LOB` としてフラグ付けするのと同じ集合を示します。ツールが書き込む行では、除外した列は NULL になります。CDC 開始前から Aurora DSQL にあった行は値を保持し(CDC は除外した列を書き込みません)、Validation がそれらの行を数えます。 |
+| **> 8 MiB** | Kafka にまったく入ることができません。これらは **キャプチャ時に除外** する必要があり、そうすれば特大サイズの LOB 列はパイプラインに到達しません。ドロップする列は Data Migration ステップのテーブル一覧の下にある **Exclude tables & columns** でルールにより除外します — その *Oversized-LOB candidates* セクションが Evaluation が `OVERSIZED_LOB` としてフラグ付けする列を示します。ただし、除外できないキー列と domain が `NOT NULL` の列は除きます ([§13.5](13-excluding-tables-and-columns.md#135-特大-lob-の候補と-check-sizes))。ツールが書き込む行では、除外した列は NULL になります。CDC 開始前から Aurora DSQL にあった行は値を保持し(CDC は除外した列を書き込みません)、Validation がそれらの行を数えます。 |
 
 ### デッドレター化される対象
 

@@ -901,7 +901,7 @@ def current_over(state, inventory, inputs, candidates) -> "set[tuple[str, str]]"
 def lob_rows(ctx: ExclusionDialogContext, inventory, inputs, resolution) -> "list[dict]":
     """Section 4's rows (built only while the section is expanded): each open candidate
     with its source -> target type, ceiling, limit, charset caveat, cached size result,
-    the include lines keeping it, and -- for a column the rule refuses (B1-B4) -- the
+    the include lines keeping it, and -- for a column the rule refuses (B1-B5) -- the
     reason instead of [+ add rule]."""
     from dsql_migrator.core.column_exclusion import column_exclusion_verdict
     from dsql_migrator.core.converter import parse_target_column_types

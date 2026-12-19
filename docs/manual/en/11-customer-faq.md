@@ -405,7 +405,9 @@ while the rest of the table loads; in CDC, such a row goes to the **DLQ**. A val
 large to travel through the pipeline at all (> ~8 MiB) is **excluded at capture**: add a
 rule under **Exclude tables & columns** (Data Migration step), or use **+ add rule** in
 its *Oversized-LOB candidates* section, which lists the columns Evaluation flags
-`OVERSIZED_LOB` (**Check sizes** measures them on request). An excluded column is NULL in
+`OVERSIZED_LOB` except a key column or one whose domain is `NOT NULL`, which cannot be
+excluded ([Chapter 13 §13.5](13-excluding-tables-and-columns.md#135-oversized-lob-candidates-and-check-sizes));
+**Check sizes** measures them on request. An excluded column is NULL in
 the rows the tool writes; rows already on Aurora DSQL before CDC started keep their
 values, and Validation counts them. See
 [Chapter 6 §6.1](06-limitations.md#61-aurora-dsql-feature-limits-your-schema-must-fit-these).

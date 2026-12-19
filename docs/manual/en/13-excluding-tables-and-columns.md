@@ -248,6 +248,7 @@ Save; the column simply migrates.
 | A target primary-key column chosen in Schema Conversion: the leading column of a composite key, a column of a named `CONSTRAINT ... PRIMARY KEY` in an edited DDL, or a CDC re-key column (`message.key.columns`) | target key | The loader reads every target-key column of every row, and CDC needs it to write and delete each row by that key. |
 | A column that a preserved foreign key of a selected table references (only while foreign keys are preserved) | referenced by a foreign key | Every child row would become an orphan, and the foreign key could not be added. |
 | A column Aurora DSQL computes: a preserved `GENERATED ... STORED` column, or an identity column outside the primary key | computed | Aurora DSQL computes it and the tool never writes it. Dropping a DEFAULT cannot make an identity column NULL. |
+| A PostgreSQL column whose domain, or a domain it is built on, is `NOT NULL` | NOT NULL domain | Excluding the column drops its own NOT NULL, not the domain's: the domain refuses the NULL, so every row would fail (23502). |
 
 ### Saved exclusions that no longer apply
 
@@ -262,8 +263,8 @@ every time:
 - **After data has moved,** nothing is held, because the set is already part of what was
   loaded or captured. Each entry is reported instead. A key entry "is still migrated" (key
   entries are dropped from the set on every path, so Validation compares that column). A
-  computed one "is already omitted". A column referenced by a foreign key "stays excluded,
-  but: ...".
+  computed one "is already omitted". A column referenced by a foreign key, or one whose
+  domain is `NOT NULL`, "stays excluded, but: ...".
 
 ### Warnings (allowed, but read them)
 
@@ -333,10 +334,12 @@ whose **type** can hold a value over the limit:
 - **MySQL:** `mediumtext`, `longtext`, `mediumblob`, `longblob`, `json`;
 - **PostgreSQL:** `text`, `bytea`, `json`, `jsonb`, and `character varying` (or a bare
   `bpchar`) with no length, or a domain over one of these. A column that a CHECK limits to
-  a fixed set of literals is not listed, nor is a column whose domain is `NOT NULL`:
-  excluding it would make every row fail, because the domain still refuses the NULL.
+  a fixed set of literals is not listed.
 
-These are the same columns Evaluation flags `OVERSIZED_LOB`. Each row shows the source and
+These are the columns Evaluation flags `OVERSIZED_LOB`, less two kinds that are never
+listed: a primary-key column, and a column whose domain is `NOT NULL`. Excluding the latter
+would make every row fail, because the domain still refuses the NULL; the prerequisite
+checks still measure its values. Each row shows the source and
 target type, what the type allows (for example "Type allows up to 4 GiB."), the limit, and
 a **+ add rule** button that adds `exclude schema.table.column` to the editor. A column
 the eligibility rule refuses shows its reason instead. A column that an `include` keeps

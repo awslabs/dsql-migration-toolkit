@@ -26,6 +26,10 @@
   that type's limit and compression (also when the applied DDL names the domain itself),
   and a domain over json/jsonb is measured as text. A column whose domain is NOT NULL is not
   offered for exclusion: the exclusion drops the column's own NOT NULL, not the domain's.
+  Step 12 review follow-up: such a column is still MEASURED by the prerequisite size check
+  (``lob_exclusion_candidates(offerable=False)``), a typed rule or a saved entry for it is
+  refused (``column_exclusion`` B5, "NOT NULL domain"), and the oversized-LOB advice says it
+  cannot be excluded.
 
 Doubles only: no database, no AWS.
 """
@@ -732,19 +736,25 @@ def test_the_popup_limits_and_measures_a_domain_column_by_its_base_type(
     ("en", ("The size check (`OVERSIZED_LOB`) follows its base type: a domain over `text`, "
             "`bytea`, `json` or `jsonb` is flagged as that type is.",
             "`bpchar`) with no length, or a domain over one of these. A column that a CHECK "
-            "limits to a fixed set of literals is not listed, nor is a column whose domain is "
-            "`NOT NULL`: excluding it would make every row fail, because the domain still "
-            "refuses the NULL.")),
+            "limits to a fixed set of literals is not listed. These are the columns Evaluation "
+            "flags `OVERSIZED_LOB`, less two kinds that are never listed: a primary-key column, "
+            "and a column whose domain is `NOT NULL`. Excluding the latter would make every row "
+            "fail, because the domain still refuses the NULL; the prerequisite checks still "
+            "measure its values.")),
     ("ko", ("크기 확인(`OVERSIZED_LOB`)은 기본 타입을 따릅니다: `text`, `bytea`, `json`, "
             "`jsonb`를 기반으로 한 domain은 그 타입과 똑같이 표시됩니다.",
             "`bpchar`), 또는 이들 중 하나를 기반으로 한 domain. CHECK가 고정된 리터럴 집합으로 "
-            "제한하는 컬럼은 나열하지 않으며, domain이 `NOT NULL`인 컬럼도 나열하지 않습니다: "
-            "제외해도 domain이 여전히 NULL을 거부하므로 모든 행이 실패합니다.")),
+            "제한하는 컬럼은 나열하지 않습니다. Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼에서, "
+            "절대 나열하지 않는 두 종류를 뺀 컬럼들입니다: 기본 키 컬럼, 그리고 domain이 "
+            "`NOT NULL`인 컬럼입니다. 후자는 제외해도 domain이 여전히 NULL을 거부하므로 모든 "
+            "행이 실패합니다. 사전 점검은 그런 컬럼의 값도 측정합니다.")),
     ("ja", ("サイズの確認 (`OVERSIZED_LOB`) は基本型に従います: `text`、`bytea`、`json`、"
             "`jsonb` を基にした domain は、その型と同じようにフラグ付けされます。",
             "またはこれらのいずれかを基にした domain。CHECK によって固定のリテラル集合に制限され"
-            "ている列は一覧されません。domain が `NOT NULL` の列も一覧されません: 除外しても "
-            "domain が NULL を拒否するため、すべての行が失敗します。")),
+            "ている列は一覧されません。 これらは、Evaluation が `OVERSIZED_LOB` としてフラグ付け"
+            "する列から、決して一覧されない 2 種類を除いたものです: 主キー列と、domain が "
+            "`NOT NULL` の列です。後者を除外すると、domain が引き続き NULL を拒否するため、すべて"
+            "の行が失敗します。前提条件チェックは、その列の値も測定します。")),
 ])
 def test_the_manual_says_a_domain_gets_its_base_types_size_check(lang, needles) -> None:
     """Section 2.3's domain row, and chapter 13's list of the popup's oversized-LOB
@@ -758,3 +768,247 @@ def test_the_manual_says_a_domain_gets_its_base_types_size_check(lang, needles) 
     ]
     for page, needle in zip(pages, needles):
         assert needle in page, (lang, needle)
+
+
+# ---------------------------------------------------------------------------
+# Step 12 review follow-up: a column whose domain is NOT NULL is measured, not offered,
+# and an exclusion of it is refused (B5)
+# ---------------------------------------------------------------------------
+
+
+def _not_null_docs() -> TableDef:
+    """``doc`` is a NOT NULL domain over jsonb (the reviewer's ``app.req_doc``), ``body`` an
+    ordinary domain over text."""
+    return _docs(
+        _dom("body", "app.big_text", "text"),
+        _dom("doc", "app.req_doc", "jsonb", domain_not_null=True),
+    )
+
+
+def test_the_prerequisite_size_check_measures_a_column_the_popup_does_not_offer() -> None:
+    """The prerequisite size check took its columns from the exclusion OFFER, which leaves
+    out a column whose domain is NOT NULL, so such a column was never measured: a 2 MiB
+    document there surfaced only as quarantined rows. The UI now asks for the columns to
+    measure (``offerable=False``), built exactly as the Run checks handler builds them."""
+    table = _not_null_docs()
+    inventory = SourceInventory(tables=[table])
+    (offer,) = lob_exclusion_candidates(inventory, source_type=SourceType.POSTGRES)
+    assert offer.columns == ("body",)
+
+    lob = {
+        candidate.table: tuple(candidate.columns)
+        for candidate in (
+            lob_exclusion_candidates(
+                SourceInventory(tables=[table]),
+                source_type=SourceType.POSTGRES,
+                offerable=False,
+            )
+            or ()
+        )
+    }
+    assert lob == {"app.docs": ("body", "doc")}
+
+    probe = _SizeProbe(over={"doc"})
+    checker = PrerequisiteChecker(source_probe=probe, target_probe=_PrereqFakeTarget())
+    request = PrerequisiteCheckRequest(mode=MigrationMode.FULL_LOAD, tables=[table.name])
+    report = checker.check(request, tables=[table], lob_columns=lob)
+    assert probe.asked and probe.asked[0][1]["doc"] == "jsonb"
+    (row,) = [r for r in report.results if r.check_id is PrerequisiteCheckId.SOURCE_VALUE_SIZE]
+    assert row.status is PrerequisiteStatus.WARN
+    assert "`doc` (1 MiB) already holds" in row.detail, row.detail
+    # Its advice does not send the operator to an exclusion the tool refuses.
+    assert (
+        "or exclude the column on the Data Migration step so the rest of the row migrates. "
+        "A column whose domain is NOT NULL cannot be excluded (`doc`): the domain refuses the "
+        "NULL an excluded column gets. Proceeding as-is"
+    ) in row.remediation, row.remediation
+
+
+def test_the_run_checks_handler_asks_for_the_columns_to_measure() -> None:
+    """The Run checks handler builds its size-check columns with ``offerable=False``; the
+    exclusion offer (the default) would drop a NOT NULL-domain column from the check."""
+    import ast
+    import inspect
+
+    from dsql_migrator.ui import data_migration as dm
+
+    tree = ast.parse(inspect.getsource(dm.build_data_migration_screen))
+    calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", getattr(node.func, "attr", None)) == "lob_exclusion_candidates"
+    ]
+    assert calls, "the prerequisite size check no longer derives its columns here"
+    for call in calls:
+        flags = {kw.arg: kw.value for kw in call.keywords}
+        assert "offerable" in flags and isinstance(flags["offerable"], ast.Constant) \
+            and flags["offerable"].value is False, ast.unparse(call)
+
+
+def test_an_exclusion_of_a_not_null_domain_column_is_refused() -> None:
+    """A typed ``exclude`` rule for a column whose domain is NOT NULL was accepted with no
+    warning, and every row then failed (23502): the overlay drops the column's own NOT NULL,
+    not the domain's. The eligibility rule now refuses it (B5) everywhere it is read: the
+    rule editor reports it blocked and never stores it, a saved entry holds the start
+    before data moved, and a post-quarantine "Exclude column" never offers it."""
+    from dsql_migrator.core.column_exclusion import (
+        B5,
+        IssueSeverity,
+        build_exclusion_context,
+        check_stored_exclusions,
+        column_exclusion_verdict,
+        effective_exclusions,
+    )
+    from dsql_migrator.core.exclusion_rules import resolve_exclusion_rules
+
+    table = _not_null_docs()
+    inventory = SourceInventory(tables=[table])
+    ctx = build_exclusion_context(inventory)
+    verdict = column_exclusion_verdict("app.docs", "doc", ctx)
+    assert verdict.blocked
+    assert [(f.code, f.message) for f in verdict.findings] == [(
+        B5,
+        "Its domain is NOT NULL: the domain refuses the NULL an excluded column gets, so "
+        "every row would fail.",
+    )]
+    assert not column_exclusion_verdict("app.docs", "body", ctx).blocked
+
+    res = resolve_exclusion_rules(
+        "exclude app.docs.doc\nexclude app.docs.body",
+        migratable=[table], source_type=SourceType.POSTGRES,
+        effective_selection=[table.name],
+        context_factory=lambda selected, focus: build_exclusion_context(
+            inventory, selected_tables=selected, focus_tables=focus, warnings=True),
+    )
+    assert res.columns == {"app.docs": frozenset({"body"})}
+    assert [(b.column, b.labels) for b in res.blocked] == [("doc", ("NOT NULL domain",))]
+
+    stored = {"app.docs": ["doc"]}
+    (before,) = check_stored_exclusions(stored, ctx, committed=False)
+    assert before.severity is IssueSeverity.ERROR
+    assert before.message.startswith("app.docs.doc cannot be excluded: Its domain is NOT NULL")
+    (after,) = check_stored_exclusions(stored, ctx, committed=True)
+    assert after.severity is IssueSeverity.WARNING
+    assert after.message.startswith("app.docs.doc stays excluded, but: Its domain is NOT NULL")
+    assert effective_exclusions(stored, ctx).columns == {"app.docs": frozenset({"doc"})}
+
+    # A MySQL column, or a PostgreSQL one with no NOT NULL domain, is unaffected.
+    plain = build_exclusion_context(SourceInventory(tables=[_docs(
+        ColumnDef(name="notes", mysql_type="text", nullable=False))]))
+    assert not column_exclusion_verdict("app.docs", "notes", plain).blocked
+
+
+def test_the_post_quarantine_exclude_never_offers_a_not_null_domain_column() -> None:
+    """The post-quarantine / dead-letter "Exclude column" routes read the OFFER, so they
+    leave the column out as the popup does."""
+    from types import SimpleNamespace
+
+    from dsql_migrator.ui.data_migration import DataMigrationState
+    from dsql_migrator.ui.data_migration._models import make_lob_candidates_for
+
+    table = _not_null_docs()
+    state = DataMigrationState()
+    session = SimpleNamespace(source_config=SimpleNamespace(source_type=SourceType.POSTGRES))
+    state._session = session
+    lob_for = make_lob_candidates_for(SourceInventory(tables=[table]), session, state)
+    assert [name for name, _type in lob_for("app.docs")] == ["body"]
+
+
+def test_the_oversized_lob_advice_says_a_not_null_domain_column_cannot_be_excluded() -> None:
+    """Evaluation and Schema Conversion advise "or exclude the column"; for a column whose
+    domain is NOT NULL they now say it cannot be excluded, and for any other column the
+    text is as before."""
+    (doc,) = _lob_findings(_dom("doc", "app.req_doc", "jsonb", domain_not_null=True),
+                           _dom("blob", "app.blobby", "bytea"))
+    assert (
+        "or exclude the column on the Data Migration step. A column whose domain is NOT NULL "
+        "cannot be excluded (doc): the domain refuses the NULL an excluded column gets. For "
+        "doc the limit applies"
+    ) in doc.recommendation, doc.recommendation
+
+    result = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(_not_null_docs())
+    (note,) = [w for w in result.warnings if "have no length limit" in w.message]
+    assert (
+        "or exclude the column on the Data Migration step. A column whose domain is NOT NULL "
+        "cannot be excluded (doc): the domain refuses the NULL an excluded column gets. (For "
+        "json/jsonb and text"
+    ) in note.message, note.message
+
+    (body,) = _lob_findings(_dom("body", "app.big_text", "text"))
+    assert "cannot be excluded" not in body.recommendation
+    plain = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(
+        _docs(_dom("body", "app.big_text", "text")))
+    (plain_note,) = [w for w in plain.warnings if "have no length limit" in w.message]
+    assert "or exclude the column on the Data Migration step. (For json/jsonb" \
+        in plain_note.message
+
+
+@pytest.mark.parametrize("lang, needles", [
+    ("en", {
+        "13-excluding-tables-and-columns.md": (
+            "| A PostgreSQL column whose domain, or a domain it is built on, is `NOT NULL` | "
+            "NOT NULL domain | Excluding the column drops its own NOT NULL, not the domain's: "
+            "the domain refuses the NULL, so every row would fail (23502). |",
+            "A column referenced by a foreign key, or one whose domain is `NOT NULL`, \"stays "
+            "excluded, but: ...\".",
+        ),
+        "04-cdc-and-dsql-constraints.md": (
+            "its *Oversized-LOB candidates* section lists the columns Evaluation flags "
+            "`OVERSIZED_LOB`, except a key column or one whose domain is `NOT NULL`, which "
+            "cannot be excluded ([§13.5](13-excluding-tables-and-columns.md#135-oversized-lob-"
+            "candidates-and-check-sizes)).",
+        ),
+        "11-customer-faq.md": (
+            "which lists the columns Evaluation flags `OVERSIZED_LOB` except a key column or "
+            "one whose domain is `NOT NULL`, which cannot be excluded ([Chapter 13 §13.5]"
+            "(13-excluding-tables-and-columns.md#135-oversized-lob-candidates-and-check-sizes));",
+        ),
+    }),
+    ("ko", {
+        "13-excluding-tables-and-columns.md": (
+            "| domain(또는 그 domain이 기반으로 하는 domain)이 `NOT NULL`인 PostgreSQL 컬럼 | "
+            "NOT NULL domain | 컬럼을 제외하면 컬럼 자신의 NOT NULL은 제거되지만 domain의 NOT "
+            "NULL은 제거되지 않습니다: domain이 NULL을 거부하므로 모든 행이 실패합니다(23502). |",
+            "외래 키가 참조하는 컬럼과 domain이 `NOT NULL`인 컬럼은 \"stays excluded, but: "
+            "...\"로 보고됩니다.",
+        ),
+        "04-cdc-and-dsql-constraints.md": (
+            "단, 제외할 수 없는 키 컬럼과 domain이 `NOT NULL`인 컬럼은 빠집니다([§13.5]"
+            "(13-excluding-tables-and-columns.md#135-초대형-lob-후보와-check-sizes)).",
+        ),
+        "11-customer-faq.md": (
+            "Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼을 보여 주고(단, 제외할 수 없는 키 "
+            "컬럼과 domain이 `NOT NULL`인 컬럼은 빠집니다. [13장 §13.5]"
+            "(13-excluding-tables-and-columns.md#135-초대형-lob-후보와-check-sizes) 참고),",
+        ),
+    }),
+    ("ja", {
+        "13-excluding-tables-and-columns.md": (
+            "| domain (またはその domain の基になっている domain) が `NOT NULL` の PostgreSQL 列 | "
+            "NOT NULL domain | 列を除外すると列自身の NOT NULL は削除されますが、domain の NOT "
+            "NULL は削除されません: domain が NULL を拒否するため、すべての行が失敗します "
+            "(23502)。 |",
+            "外部キーから参照される列と、domain が `NOT NULL` の列は「stays excluded, but: ...」"
+            "です。",
+        ),
+        "04-cdc-and-dsql-constraints.md": (
+            "ただし、除外できないキー列と domain が `NOT NULL` の列は除きます ([§13.5]"
+            "(13-excluding-tables-and-columns.md#135-特大-lob-の候補と-check-sizes))。",
+        ),
+        "11-customer-faq.md": (
+            "このセクションは Evaluation が `OVERSIZED_LOB` としてフラグ付けする列を示し "
+            "(ただし、除外できないキー列と domain が `NOT NULL` の列は除きます。[第 13 章 §13.5]"
+            "(13-excluding-tables-and-columns.md#135-特大-lob-の候補と-check-sizes) を参照)、",
+        ),
+    }),
+])
+def test_the_manual_says_a_not_null_domain_column_cannot_be_excluded(lang, needles) -> None:
+    """Section 13.4 lists the refusal; 4.5 and FAQ Q24 no longer say the candidates are
+    exactly the columns Evaluation flags (they leave out a key column and a NOT NULL-domain
+    column) and point to 13.5."""
+    root = Path(__file__).resolve().parents[1] / f"docs/manual/{lang}"
+    for name, wanted in needles.items():
+        page = re.sub(r"\s+", " ", (root / name).read_text(encoding="utf-8"))
+        assert "same columns Evaluation flags" not in page
+        for needle in wanted:
+            assert needle in page, (lang, name, needle)

@@ -5147,6 +5147,7 @@ from dsql_migrator.core.assessor import (  # noqa: E402 - avoids duplicate liter
     foreign_key_clauses_kept,
     is_pg_oversized_lob_type,
     pg_lob_is_deliberately_large,
+    pg_not_null_domain_sentence,
     pg_oversized_lob_column_names,
     routine_finding_parts,
     trigger_finding_texts,
@@ -6168,10 +6169,13 @@ def _pg_oversized_lob_warning(table: TableDef) -> Optional[ConversionWarning]:
             "Load, dead-lettered in CDC) and reloading cannot fix it. The Data Migration "
             "prerequisite checks probe each column and report whether a value ALREADY "
             "exceeds 1 MiB; if one does, move that content to Amazon S3 and store a "
-            "reference instead, or exclude the column on the Data Migration step. (For "
-            "json/jsonb and text the limit applies to the COMPRESSED size, so a highly "
-            "compressible document may still fit — treat this as a ceiling to check, not "
-            "a certain failure.)"
+            "reference instead, or exclude the column on the Data Migration step."
+            + pg_not_null_domain_sentence(
+                [c.name for c in table.columns if c.name in at_risk and c.domain_not_null]
+            )
+            + " (For json/jsonb and text the limit applies to the COMPRESSED size, so a "
+            "highly compressible document may still fit — treat this as a ceiling to "
+            "check, not a certain failure.)"
         ),
     )
 

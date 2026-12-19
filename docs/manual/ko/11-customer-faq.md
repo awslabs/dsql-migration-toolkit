@@ -384,9 +384,11 @@ Load 워터마크와 대조해 **drift(변경 누적)**를 보고합니다(MySQL
 적재됩니다. CDC에서는 그런 행이 **DLQ**로 보내집니다. 파이프라인을 통과조차 못 하는 값(> ~8 MiB)은
 **캡처 단계에서 제외**됩니다 — Data Migration 단계의 **Exclude tables & columns**에서 규칙을
 추가하거나, 그 안의 *Oversized-LOB candidates* 섹션에서 **+ add rule**을 누르세요. 이 섹션은
-Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼과 같은 집합을 보여 주고, **Check sizes**로 실제 크기를
-잴 수 있습니다. 도구가 쓰는 행에서 제외한 컬럼은 NULL이며, CDC 시작 전에 이미 Aurora DSQL에 있던
-행은 그 값을 유지하고 Validation이 그 행을 집계합니다.
+Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼을 보여 주고(단, 제외할 수 없는 키 컬럼과 domain이
+`NOT NULL`인 컬럼은 빠집니다.
+[13장 §13.5](13-excluding-tables-and-columns.md#135-초대형-lob-후보와-check-sizes) 참고),
+**Check sizes**로 실제 크기를 잴 수 있습니다. 도구가 쓰는 행에서 제외한 컬럼은 NULL이며, CDC
+시작 전에 이미 Aurora DSQL에 있던 행은 그 값을 유지하고 Validation이 그 행을 집계합니다.
 [6장 §6.1](06-limitations.md#61-aurora-dsql-기능-한계-스키마가-이에-맞아야-함)을 참조하세요.
 
 **Q25. "문제가 생기면 조용히 넘어가지 않고 알린다(loud over silent)"는 게 실제로 무슨 뜻인가요?**

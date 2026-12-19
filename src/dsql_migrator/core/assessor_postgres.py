@@ -612,6 +612,7 @@ class PgOversizedLobRule(Rule):
         from dsql_migrator.core.assessor import (
             OVERSIZED_ROW_SENTENCE,
             pg_lob_is_deliberately_large,
+            pg_not_null_domain_sentence,
             pg_oversized_lob_column_names,
         )
         from dsql_migrator.core.converter_postgres import (
@@ -739,6 +740,9 @@ class PgOversizedLobRule(Rule):
                             "column's limit. If one does, move that content to external "
                             "storage (e.g. Amazon S3) and store a reference instead, or "
                             "exclude the column on the Data Migration step."
+                            + pg_not_null_domain_sentence(
+                                [n for n in names if by_name[n].domain_not_null]
+                            )
                             + compression_clause
                         ),
                         effort=EffortLevel.MEDIUM,

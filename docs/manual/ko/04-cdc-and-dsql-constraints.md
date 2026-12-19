@@ -347,7 +347,7 @@ DSQL은 **1 MiB를 초과하는 단일 값**을 거부합니다: `bytea` 값은 
 |---|---|
 | **≤ 1 MiB** | 정상 적용. |
 | **1 MiB – 8 MiB** | 싱크는 1 MiB를 넘는 `bytea` 값을 쓰기 **전에** 거부하고 그 행을 **DLQ로 격리**(quarantine)합니다(절대 적용 불가). `text`나 JSON 값은 Full Load와 마찬가지로 Aurora DSQL로 보내며, 압축해서 1 MiB 아래가 되면 저장됩니다. Aurora DSQL이 거부하면 그 행은 초대형 값으로 **DLQ**에 격리되고, 컬럼을 알아낼 수 있으면 그 컬럼 이름이 함께 표시됩니다. 어느 경우든 그 레코드의 테이블에서 나머지는 계속 흐릅니다. |
-| **> 8 MiB** | Kafka에 들어갈 수 없음. **캡처 단계에서 제외**해야 초대형 LOB 컬럼이 파이프라인에 닿지 않습니다. 드롭할 컬럼은 Data Migration 단계의 테이블 목록 아래 **Exclude tables & columns**에서 규칙으로 제외합니다 — 그 안의 *Oversized-LOB candidates* 섹션이 Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼과 같은 집합을 보여 줍니다. 도구가 쓰는 행에서 제외한 컬럼은 NULL입니다. CDC 시작 전에 이미 Aurora DSQL에 있던 행은 그 값을 유지하며(CDC는 제외한 컬럼을 쓰지 않음), Validation이 그 행을 집계합니다. |
+| **> 8 MiB** | Kafka에 들어갈 수 없음. **캡처 단계에서 제외**해야 초대형 LOB 컬럼이 파이프라인에 닿지 않습니다. 드롭할 컬럼은 Data Migration 단계의 테이블 목록 아래 **Exclude tables & columns**에서 규칙으로 제외합니다 — 그 안의 *Oversized-LOB candidates* 섹션이 Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼을 보여 줍니다. 단, 제외할 수 없는 키 컬럼과 domain이 `NOT NULL`인 컬럼은 빠집니다([§13.5](13-excluding-tables-and-columns.md#135-초대형-lob-후보와-check-sizes)). 도구가 쓰는 행에서 제외한 컬럼은 NULL입니다. CDC 시작 전에 이미 Aurora DSQL에 있던 행은 그 값을 유지하며(CDC는 제외한 컬럼을 쓰지 않음), Validation이 그 행을 집계합니다. |
 
 ### DLQ로 가는 것
 

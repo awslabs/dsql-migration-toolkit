@@ -702,6 +702,9 @@ def check_source_value_size(
     """
     if not columns:
         return None
+    # Lazy, like value_limit_type's import: assessor's rules import this module lazily too.
+    from dsql_migrator.core.assessor import pg_not_null_domain_sentence
+
     by_name = {column.name: column for column in table.columns}
     targets = dict(limit_types or {})
 
@@ -755,8 +758,13 @@ def check_source_value_size(
             remediation=(
                 "Decide before loading: move the content to external storage (e.g. Amazon "
                 "S3) and store a reference, shrink the value, or exclude the column on the "
-                "Data Migration step so the rest of the row migrates. Proceeding as-is "
-                "loads every other row and quarantines these." + compression_note
+                "Data Migration step so the rest of the row migrates."
+                + pg_not_null_domain_sentence(
+                    [f"`{name}`" for name in exceeded
+                     if getattr(by_name.get(name), "domain_not_null", False)]
+                )
+                + " Proceeding as-is loads every other row and quarantines these."
+                + compression_note
             ),
         )
 

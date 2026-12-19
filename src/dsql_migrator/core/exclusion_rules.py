@@ -39,6 +39,7 @@ from dsql_migrator.core.column_exclusion import (
     B2,
     B3,
     B4,
+    B5,
     T2,
     T3,
     WL_REJECT,
@@ -707,11 +708,12 @@ def hint_for(
 # the line, a warning describes an excluded column), so neither copy nor tests can collide.
 LINE_ONLY_UNSELECTED = "only_unselected"  # a warning: every match is on an unselected table
 LINE_NO_EFFECT = "no_effect"  # an include that cancels nothing
-LINE_ONLY_BLOCKED = "only_blocked"  # every candidate this line names is blocked (B1-B4)
+LINE_ONLY_BLOCKED = "only_blocked"  # every candidate this line names is blocked (B1-B5)
 
 # Short labels for a blocked candidate (the full reason is the verdict's message).
 _BLOCKED_LABELS = {
     B1: "primary key", B2: "target key", B3: "referenced by a foreign key", B4: "computed",
+    B5: "NOT NULL domain",
 }
 
 @dataclass(frozen=True)
@@ -753,7 +755,7 @@ class LineStatus:
 
 @dataclass(frozen=True)
 class BlockedItem:
-    """A candidate column that cannot be excluded (B1-B4); reported, never stored."""
+    """A candidate column that cannot be excluded (B1-B5); reported, never stored."""
 
     table: str
     column: str

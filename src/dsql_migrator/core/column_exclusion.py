@@ -27,9 +27,13 @@ BLOCKED columns (never excludable; the reason is always shown):
   it is never written anyway, so excluding it means nothing. A non-key IDENTITY column
   counts too: an omitted one would get the next identity value rather than NULL, because
   dropping a DEFAULT cannot make an identity column NULL.
+* **B5** a PostgreSQL column whose domain (or a domain it is built on) is NOT NULL
+  (``ColumnDef.domain_not_null``): the overlay drops the column's own NOT NULL, not the
+  domain's, and PostgreSQL checks the domain on the NULL an omitted column gets, so every
+  row would fail (23502).
 
 B1/B2 entries are always DROPPED from the effective set (before and after data moved),
-because keeping them would break the load or the stream. B3/B4 block a stored entry only
+because keeping them would break the load or the stream. B3-B5 block a stored entry only
 before data has moved; afterwards they are reported but no longer block, since the set is
 already baked into what was loaded or captured.
 
@@ -79,6 +83,7 @@ B1 = "B1"  # source primary key
 B2 = "B2"  # target primary key / re-key
 B3 = "B3"  # referenced by a preserved foreign key of a selected table
 B4 = "B4"  # computed by Aurora DSQL
+B5 = "B5"  # its PostgreSQL domain is NOT NULL
 # Codes whose entries are dropped from the effective set on every path, always.
 ALWAYS_DROPPED = frozenset({B1, B2})
 
@@ -92,6 +97,10 @@ _MESSAGES = {
     B1: "Primary key: needed to read, de-duplicate and replicate rows.",
     B2: "Part of the target primary key chosen in Schema Conversion.",
     B4: "Computed by Aurora DSQL; never written.",
+    B5: (
+        "Its domain is NOT NULL: the domain refuses the NULL an excluded column gets, so "
+        "every row would fail."
+    ),
 }
 
 
@@ -893,6 +902,11 @@ def column_exclusion_verdict(
         findings.append(ExclusionFinding(B3, _b3_message(refs)))
     if column in ctx.generated.get(table_name, ()):
         findings.append(ExclusionFinding(B4, _MESSAGES[B4]))
+    if table is not None and any(
+        c.name == column and getattr(c, "domain_not_null", False)
+        for c in getattr(table, "columns", ())
+    ):
+        findings.append(ExclusionFinding(B5, _MESSAGES[B5]))
     if not findings:
         return _OK
     return ColumnVerdict(ExclusionStatus.BLOCKED, tuple(findings))
@@ -918,7 +932,7 @@ def effective_exclusions(
 ) -> EffectiveExclusions:
     """``stored`` minus every B1/B2 (key) entry, which would break the load or the stream.
 
-    B3/B4 entries are kept here: before data moved they are blocked by
+    B3-B5 entries are kept here: before data moved they are blocked by
     :func:`check_stored_exclusions` at the gates; afterwards the set is already baked in.
     """
     kept: dict[str, frozenset[str]] = {}
@@ -1048,7 +1062,8 @@ def check_stored_exclusions(
             elif codes == {B4}:
                 severity, text = IssueSeverity.INFO, f"{table}.{column}: computed by Aurora DSQL; already omitted."
             else:
-                # B3 is kept in the effective set once the set is baked in: it IS excluded.
+                # B3/B5 are kept in the effective set once the set is baked in: it IS
+                # excluded.
                 severity, text = IssueSeverity.WARNING, f"{table}.{column} stays excluded, but: {reason}"
             issues.append(StoredEntryIssue(table, column, severity, text))
     return tuple(issues)
@@ -1061,6 +1076,7 @@ __all__ = [
     "B2",
     "B3",
     "B4",
+    "B5",
     "ColumnVerdict",
     "DroppedEntry",
     "EffectiveExclusions",

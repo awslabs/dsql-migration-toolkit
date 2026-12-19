@@ -66,6 +66,7 @@ def lob_exclusion_candidates(
     inventory: Optional[SourceInventory],
     *,
     source_type: SourceType = SourceType.MYSQL,
+    offerable: bool = True,
 ) -> list[LobExclusionCandidate]:
     """Return the oversized-LOB columns per table, sorted by table name.
 
@@ -76,11 +77,16 @@ def lob_exclusion_candidates(
     SOURCE engine's type name (the MySQL set matched against PG types finds at most the
     shared ``json`` spelling).
     Both come from :mod:`core.assessor`, so this offer, the Evaluation
-    ``OVERSIZED_LOB`` rule and the Schema Conversion note can never disagree about which
-    columns are at risk. Primary-key columns are never offered (a PK can't be dropped), nor
-    is a PostgreSQL column whose domain is NOT NULL (``domain_not_null``): the exclusion
-    drops the column's own NOT NULL, not its domain's, so Aurora DSQL would refuse every
-    row. Returns ``[]`` when nothing qualifies.
+    ``OVERSIZED_LOB`` rule and the Schema Conversion note agree about which columns are at
+    risk; the offer then leaves out the ones that cannot be excluded. Primary-key columns
+    are never offered (a PK can't be dropped), nor is a PostgreSQL column whose domain is
+    NOT NULL (``domain_not_null``): the exclusion drops the column's own NOT NULL, not its
+    domain's, so Aurora DSQL would refuse every row (``column_exclusion`` B5).
+
+    ``offerable=False`` gives the columns to MEASURE instead (the Data Migration
+    prerequisite size check): it keeps a column whose domain is NOT NULL, which cannot be
+    excluded, but whose value over the limit still fails its row. Returns ``[]`` when
+    nothing qualifies.
     """
     if inventory is None:
         return []
@@ -103,7 +109,7 @@ def lob_exclusion_candidates(
             for column in table.columns
             if column.name in at_risk
             and column.name not in pk
-            and not column.domain_not_null
+            and not (offerable and column.domain_not_null)
         )
         if columns:
             candidates.append(

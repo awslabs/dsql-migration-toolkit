@@ -168,13 +168,14 @@ include public.settings.preferences
 | Schema Conversion で選んだターゲットの主キー列: 複合キーの先頭列、編集した DDL 内の名前付き `CONSTRAINT ... PRIMARY KEY` の列、または CDC の再キー化の列(`message.key.columns`) | target key | ローダーはすべての行のすべてのターゲットキー列を読み、CDC は各行をそのキーで書き込み・削除するため、この列を必要とします。 |
 | 選択されたテーブルの保持される外部キーが参照する列(外部キーを保持している間のみ) | referenced by a foreign key | すべての子行が孤立し、外部キーを追加できなくなります。 |
 | Aurora DSQL が計算する列: 保持される `GENERATED ... STORED` 列、または主キー外の identity 列 | computed | Aurora DSQL がその値を計算し、ツールが書き込むことは決してありません。DEFAULT を削除しても identity 列を NULL にはできません。 |
+| domain (またはその domain の基になっている domain) が `NOT NULL` の PostgreSQL 列 | NOT NULL domain | 列を除外すると列自身の NOT NULL は削除されますが、domain の NOT NULL は削除されません: domain が NULL を拒否するため、すべての行が失敗します (23502)。 |
 
 ### 適用できなくなった保存済みの除外設定
 
 保存済みの除外設定は古いセッションや復元から来ることがあるため、毎回改めて判定されます。
 
 - **その集合のもとでまだデータが移動していない間は、** 適格性ルールが拒否するエントリ、またはソースにもう存在しないテーブルや列を指すエントリがあると、**Continue / Start Full Load**(ページヘッダーの Run を含む)、**Deploy CDC infrastructure**、既存スタックへの **Attach** が止められます: 「N saved column exclusions no longer apply: ... Remove them in Exclude tables & columns (under the table list) first.」
-- **データが移動した後は、** 集合が既にロードまたはキャプチャされた内容の一部であるため、何も止めません。代わりに各エントリが報告されます。キーのエントリは「is still migrated」です(キーのエントリはすべての経路で集合から外されるため、Validation はその列を比較します)。計算列のエントリは「is already omitted」です。外部キーから参照される列は「stays excluded, but: ...」です。
+- **データが移動した後は、** 集合が既にロードまたはキャプチャされた内容の一部であるため、何も止めません。代わりに各エントリが報告されます。キーのエントリは「is still migrated」です(キーのエントリはすべての経路で集合から外されるため、Validation はその列を比較します)。計算列のエントリは「is already omitted」です。外部キーから参照される列と、domain が `NOT NULL` の列は「stays excluded, but: ...」です。
 
 ### 警告(許可されますが、内容を確認してください)
 
@@ -219,9 +220,9 @@ Aurora DSQL は 1 つの値のサイズを制限しています(ほとんどの�
 ポップアップの折りたたまれた **Oversized-LOB candidates (N)** セクションは、対象範囲内の列のうち、その **型**が上限を超える値を保持しうるものを一覧します。
 
 - **MySQL:** `mediumtext`、`longtext`、`mediumblob`、`longblob`、`json`。
-- **PostgreSQL:** `text`、`bytea`、`json`、`jsonb`、および長さ指定のない `character varying`(または長さのない `bpchar`)、またはこれらのいずれかを基にした domain。CHECK によって固定のリテラル集合に制限されている列は一覧されません。domain が `NOT NULL` の列も一覧されません: 除外しても domain が NULL を拒否するため、すべての行が失敗します。
+- **PostgreSQL:** `text`、`bytea`、`json`、`jsonb`、および長さ指定のない `character varying`(または長さのない `bpchar`)、またはこれらのいずれかを基にした domain。CHECK によって固定のリテラル集合に制限されている列は一覧されません。
 
-これらは、Evaluation が `OVERSIZED_LOB` としてフラグ付けするのと同じ列です。各行には、ソースとターゲットの型、その型が許容する内容(たとえば「Type allows up to 4 GiB.」)、上限、そしてエディタに `exclude schema.table.column` を追加する **+ add rule** ボタンが表示されます。適格性ルールが拒否する列には、代わりにその理由が表示されます。`include` が残す列には、その include の行へのボタン(たとえば **Go to L5**) が表示されます。
+これらは、Evaluation が `OVERSIZED_LOB` としてフラグ付けする列から、決して一覧されない 2 種類を除いたものです: 主キー列と、domain が `NOT NULL` の列です。後者を除外すると、domain が引き続き NULL を拒否するため、すべての行が失敗します。前提条件チェックは、その列の値も測定します。各行には、ソースとターゲットの型、その型が許容する内容(たとえば「Type allows up to 4 GiB.」)、上限、そしてエディタに `exclude schema.table.column` を追加する **+ add rule** ボタンが表示されます。適格性ルールが拒否する列には、代わりにその理由が表示されます。`include` が残す列には、その include の行へのボタン(たとえば **Go to L5**) が表示されます。
 
 **ポップアップは既定では何も測定しません**(前提条件チェックは独自のサイズチェックを実行します。前提条件チェックが測定した列は、その結果がここにも表示されます)。型はあくまで上限にすぎない点に注意してください。 `longtext` や `json` の列が数キロバイトを超える値を一度も保持しないこともあります。確実に知るには、 **Check sizes** をクリックします。
 
