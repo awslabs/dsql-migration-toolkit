@@ -967,6 +967,92 @@ def test_mysql_savepoint_name_postgresql_reserves_is_quoted() -> None:
     assert _convert_as(source, "ROLLBACK TO name").converted_sql == "ROLLBACK TO name"
 
 
+# A savepoint named savepoint: the word is the optional SAVEPOINT keyword only when a name
+# follows it. MySQL's grammar has no RELEASE without SAVEPOINT, so the RELEASE rows are
+# PostgreSQL's (RELEASE ColId); the MySQL rows are forms MySQL accepts.
+
+
+@pytest.mark.parametrize("sql", ["RELEASE savepoint", "release savepoint;"])
+def test_pg_release_of_a_savepoint_named_savepoint(sql: str) -> None:
+    # It became RELEASE AS savepoint (a column alias), AUTO: a syntax error on Aurora DSQL.
+    result = _convert_as("postgres", sql)
+    assert result.converted_sql == "RELEASE SAVEPOINT savepoint"
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("source", "sql"),
+    [
+        ("postgres", "ROLLBACK TO savepoint"),
+        ("postgres", "ROLLBACK WORK TO savepoint"),
+        ("postgres", "ROLLBACK TRANSACTION TO savepoint;"),
+        ("mysql", "ROLLBACK TO savepoint"),
+    ],
+)
+def test_rollback_to_a_savepoint_named_savepoint_keeps_its_name(source: str, sql: str) -> None:
+    # It became a plain ROLLBACK, AUTO: the whole transaction rolled back instead of
+    # returning to the savepoint. sqlglot read the name as the optional SAVEPOINT keyword.
+    result = _convert_as(source, sql)
+    assert result.converted_sql != "ROLLBACK"
+    assert result.converted_sql == "ROLLBACK TO savepoint"
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("source", "sql"), [("postgres", 'ROLLBACK TO "savepoint"'), ("mysql", "ROLLBACK TO `savepoint`")]
+)
+def test_rollback_to_a_quoted_savepoint_named_savepoint_keeps_its_name(source: str, sql: str) -> None:
+    # The keyword match ignores quoting, so the quoted name was lost the same way.
+    result = _convert_as(source, sql)
+    assert result.converted_sql == 'ROLLBACK TO "savepoint"'
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+def test_pg_release_savepoint_alone_names_the_savepoint() -> None:
+    # PostgreSQL reads RELEASE SAVEPOINT / ROLLBACK TO SAVEPOINT with nothing after the
+    # word as the savepoint named savepoint (an unquoted name it folds).
+    result = _convert_as("postgres", "RELEASE SAVEPOINT")
+    assert result.converted_sql == "RELEASE SAVEPOINT SAVEPOINT"
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+    result = _convert_as("postgres", "ROLLBACK TO SAVEPOINT")
+    assert result.converted_sql == "ROLLBACK TO SAVEPOINT"
+    assert result.classification is Classification.AUTO
+
+
+def test_pg_transaction_block_with_a_savepoint_named_savepoint() -> None:
+    sql = "BEGIN; SAVEPOINT savepoint; RELEASE savepoint; ROLLBACK TO savepoint; COMMIT"
+    result = _convert_as("postgres", sql)
+    assert result.converted_sql == (
+        "BEGIN; SAVEPOINT savepoint; RELEASE SAVEPOINT savepoint; ROLLBACK TO savepoint; COMMIT"
+    )
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("source", "sql", "expected"),
+    [
+        ("postgres", "RELEASE SAVEPOINT savepoint", "RELEASE SAVEPOINT savepoint"),
+        ("mysql", "RELEASE SAVEPOINT `savepoint`", 'RELEASE SAVEPOINT "savepoint"'),
+        ("postgres", "ROLLBACK TO SAVEPOINT savepoint", "ROLLBACK TO savepoint"),
+        ("mysql", "ROLLBACK TO SAVEPOINT savepoint", "ROLLBACK TO savepoint"),
+        ("postgres", "ROLLBACK", "ROLLBACK"),
+        ("mysql", "ROLLBACK", "ROLLBACK"),
+    ],
+)
+def test_savepoint_keyword_before_a_name_is_still_the_keyword(
+    source: str, sql: str, expected: str
+) -> None:
+    result = _convert_as(source, sql)
+    assert result.converted_sql == expected
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
 # ---------------------------------------------------------------------------
 # The query dialects read as their base dialects do, savepoints aside
 # ---------------------------------------------------------------------------

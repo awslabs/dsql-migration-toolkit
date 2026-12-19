@@ -2383,9 +2383,36 @@ class _SavepointStatements:
     ``FOLD_SAVEPOINT_NAMES``: the source compares savepoint names regardless of case (MySQL),
     so each name -- a ``ROLLBACK TO``'s too -- is written in lower case, and a quoted
     ``Sp1`` and a later ``sp1`` stay one savepoint on Aurora DSQL. An unquoted name PostgreSQL
-    reserves (MySQL's ``SAVEPOINT end``) is written quoted, in lower case: the same savepoint."""
+    reserves (MySQL's ``SAVEPOINT end``) is written quoted, in lower case: the same savepoint.
+
+    A savepoint may be named ``savepoint``: the word is the optional keyword only when a name
+    follows it, so ``RELEASE savepoint`` is ``RELEASE SAVEPOINT savepoint`` and ``ROLLBACK TO
+    savepoint`` keeps its name (:meth:`_parse_commit_or_rollback`)."""
 
     FOLD_SAVEPOINT_NAMES = False
+
+    def _name_follows(self) -> bool:
+        """Whether a token other than the statement's end follows the current one (sqlglot's
+        end-of-input token is falsy, not None)."""
+        return bool(self._next) and self._next.token_type != TokenType.SEMICOLON
+
+    def _parse_commit_or_rollback(self) -> "exp.Commit | exp.Rollback":
+        """``ROLLBACK [WORK | TRANSACTION] TO savepoint`` as the rollback to the savepoint
+        named ``savepoint``. sqlglot reads the word as the optional SAVEPOINT keyword whether
+        or not a name follows (quoted, too), finds no name, and writes a plain ``ROLLBACK``,
+        which rolls back the whole transaction."""
+        if self._prev.token_type == TokenType.ROLLBACK:
+            start = self._index
+            self._match_texts(("TRANSACTION", "WORK"))
+            if (
+                self._match_text_seq("TO")
+                and self._curr
+                and self._curr.text.upper() == "SAVEPOINT"
+                and not self._name_follows()
+            ):
+                return self.expression(exp.Rollback(savepoint=self._parse_id_var(any_token=True)))
+            self._retreat(start)
+        return super()._parse_commit_or_rollback()
 
     def _savepoint_name(self, name: exp.Identifier) -> exp.Identifier:
         """``name`` as Aurora DSQL is to read it (see the class)."""
@@ -2437,8 +2464,8 @@ class _SavepointStatements:
         if word in ("SAVEPOINT", "RELEASE"):
             self._advance()
             following = self._curr.text.upper() if self._curr.token_type == TokenType.VAR else ""
-            if word == "RELEASE" and following == "SAVEPOINT":
-                self._advance()  # RELEASE [SAVEPOINT] name
+            if word == "RELEASE" and following == "SAVEPOINT" and self._name_follows():
+                self._advance()  # RELEASE [SAVEPOINT] name; alone, the word is the name
             name = self._parse_id_var(any_token=False)
             if name is not None and (not self._curr or self._curr.token_type == TokenType.SEMICOLON):
                 written = self._savepoint_name(name).sql(dialect=_POSTGRES)
