@@ -729,8 +729,7 @@ def test_mysql_lock_not_refused_when_an_inner_join_on_needs_the_row_through_arit
             "b.x IN (10 / 0)",
             # Control: the divisor is written NULLIF(b.x, 0), which counts for no table.
             "a.y DIV b.x = 1",
-            # Written b.x = NOT 1 IS TRUE, which Aurora DSQL reads as b.x = (NOT (1 IS
-            # TRUE)), not MySQL's (b.x = 1) IS NOT TRUE: it counts for no table.
+            # (b.x = 1) IS NOT TRUE, written NOT (b.x = 1) IS TRUE: true for the NULL row.
             "b.x = 1 IS NOT TRUE",
             # Strict on Aurora DSQL, but not on the list (the narrowed known issue): the
             # note is conservative.
@@ -749,54 +748,56 @@ def test_mysql_lock_still_refused_through_a_non_strict_expression(sql: str) -> N
     assert "nullable side of an outer join (b)" in warning.message, warning.message
 
 
-# sqlglot binds IS more tightly than a comparison, the other way round from MySQL and
-# PostgreSQL: it reads x = y IS NULL as x = (y IS NULL) and writes it back without
-# parentheses, so Aurora DSQL runs (x = y) IS NULL, as MySQL means it -- a NullTest or
-# BooleanTest over the comparison, which leaves the join outer unless it is IS TRUE or IS
-# FALSE. The lock is judged on that reading; the fragment pins the rendering it relies on.
-# FAILS WITHOUT THE FIX: each REFUSED row was noted ROW_LOCK_OCC.
+# MySQL and PostgreSQL read x = y IS NULL as (x = y) IS NULL, and so does the converter's
+# parser (v0.1.595; sqlglot reads x = (y IS NULL)): a NullTest or BooleanTest over the
+# comparison, which leaves the join outer unless it is IS TRUE, IS FALSE or IS NOT NULL. The
+# fragment pins the parentheses that reading is written with.
+# FAILS WITHOUT THE FIX: before v0.1.594 each REFUSED row was noted ROW_LOCK_OCC; before
+# v0.1.595 no fragment had the parentheses, and b.x = 1 IS NOT NULL was ROW_LOCK_REFUSED.
 
 
 @pytest.mark.parametrize(
     "where, fragment, code",
     [
-        ("b.x + 1 = 2 IS NULL", "WHERE b.x + 1 = 2 IS NULL FOR", CODE_ROW_LOCK_REFUSED),
-        ("b.x = 1 IS NULL", "WHERE b.x = 1 IS NULL FOR", CODE_ROW_LOCK_REFUSED),
-        ("LOWER(b.s) = 'a' IS NULL", "WHERE LOWER(b.s) = 'a' IS NULL", CODE_ROW_LOCK_REFUSED),
-        ("CONCAT(b.s, 'x') = 'Ax' IS NULL", "b.s || 'x' = 'Ax' IS NULL", CODE_ROW_LOCK_REFUSED),
-        ("b.x + 1 > 2 IS UNKNOWN", "WHERE b.x + 1 > 2 IS NULL", CODE_ROW_LOCK_REFUSED),
-        ("NOT (b.x + 1 = 2 IS TRUE)", "NOT (b.x + 1 = 2 IS TRUE)", CODE_ROW_LOCK_REFUSED),
-        ("NOT (ABS(b.x) > 2 IS TRUE)", "NOT (ABS(b.x) > 2 IS TRUE)", CODE_ROW_LOCK_REFUSED),
-        ("NOT (b.x + 1 = 2 IS FALSE)", "NOT (b.x + 1 = 2 IS FALSE)", CODE_ROW_LOCK_REFUSED),
+        ("b.x + 1 = 2 IS NULL", "WHERE (b.x + 1 = 2) IS NULL FOR", CODE_ROW_LOCK_REFUSED),
+        ("b.x = 1 IS NULL", "WHERE (b.x = 1) IS NULL FOR", CODE_ROW_LOCK_REFUSED),
+        ("LOWER(b.s) = 'a' IS NULL", "WHERE (LOWER(b.s) = 'a') IS NULL", CODE_ROW_LOCK_REFUSED),
+        ("CONCAT(b.s, 'x') = 'Ax' IS NULL", "(b.s || 'x' = 'Ax') IS NULL", CODE_ROW_LOCK_REFUSED),
+        ("b.x + 1 > 2 IS UNKNOWN", "WHERE (b.x + 1 > 2) IS NULL", CODE_ROW_LOCK_REFUSED),
+        ("NOT (b.x + 1 = 2 IS TRUE)", "NOT ((b.x + 1 = 2) IS TRUE)", CODE_ROW_LOCK_REFUSED),
+        ("NOT (ABS(b.x) > 2 IS TRUE)", "NOT ((ABS(b.x) > 2) IS TRUE)", CODE_ROW_LOCK_REFUSED),
+        ("NOT (b.x + 1 = 2 IS FALSE)", "NOT ((b.x + 1 = 2) IS FALSE)", CODE_ROW_LOCK_REFUSED),
         # The ALL / ANY (SELECT ...) under the IS test counts for no table.
         (
             "b.x + 1 = ALL (SELECT x FROM v) IS TRUE",
-            "WHERE b.x + 1 = ALL (SELECT x FROM v) IS TRUE",
+            "WHERE (b.x + 1 = ALL (SELECT x FROM v)) IS TRUE",
             CODE_ROW_LOCK_REFUSED,
         ),
         (
             "b.x = ALL (SELECT x FROM v) IS TRUE",
-            "WHERE b.x = ALL (SELECT x FROM v) IS TRUE",
+            "WHERE (b.x = ALL (SELECT x FROM v)) IS TRUE",
             CODE_ROW_LOCK_REFUSED,
         ),
         (
             "b.x + 1 = ANY (SELECT x FROM v) IS TRUE",
-            "WHERE b.x + 1 = ANY (SELECT x FROM v) IS TRUE",
+            "WHERE (b.x + 1 = ANY (SELECT x FROM v)) IS TRUE",
             CODE_ROW_LOCK_REFUSED,
         ),
         (
             "b.x = ANY (SELECT x FROM v) IS TRUE",
-            "WHERE b.x = ANY (SELECT x FROM v) IS TRUE",
+            "WHERE (b.x = ANY (SELECT x FROM v)) IS TRUE",
             CODE_ROW_LOCK_REFUSED,
         ),
         # Inside a value: an IS test is not strict.
-        ("(b.x = 1 IS NULL) IS TRUE", "(b.x = 1 IS NULL) IS TRUE", CODE_ROW_LOCK_REFUSED),
-        ("b.x = b.y IS NULL = 1", "CAST(b.x = b.y IS NULL AS INT) = 1", CODE_ROW_LOCK_REFUSED),
+        ("(b.x = 1 IS NULL) IS TRUE", "((b.x = 1) IS NULL) IS TRUE", CODE_ROW_LOCK_REFUSED),
+        ("b.x = b.y IS NULL = 1", "CAST((b.x = b.y) IS NULL AS INT) = 1", CODE_ROW_LOCK_REFUSED),
         # Controls: (cmp) IS TRUE / IS FALSE is false for the NULL row, so the join is inner.
-        ("b.x + 1 = 2 IS FALSE", "WHERE b.x + 1 = 2 IS FALSE FOR", CODE_ROW_LOCK_OCC),
-        ("b.x + 1 = 2 IS TRUE", "WHERE b.x + 1 = 2 IS TRUE FOR", CODE_ROW_LOCK_OCC),
+        ("b.x + 1 = 2 IS FALSE", "WHERE (b.x + 1 = 2) IS FALSE FOR", CODE_ROW_LOCK_OCC),
+        ("b.x + 1 = 2 IS TRUE", "WHERE (b.x + 1 = 2) IS TRUE FOR", CODE_ROW_LOCK_OCC),
         # NOT ((b.x = 1) IS NULL) is (b.x = 1) IS NOT NULL.
-        ("NOT (b.x = 1 IS NULL)", "WHERE NOT (b.x = 1 IS NULL) FOR", CODE_ROW_LOCK_OCC),
+        ("NOT (b.x = 1 IS NULL)", "WHERE NOT ((b.x = 1) IS NULL) FOR", CODE_ROW_LOCK_OCC),
+        # b.x = 1 IS NOT NULL / IS NOT FALSE, and with Evaluation's types:
+        # tests/test_v595_qc_expressions.py.
     ],
 )
 def test_mysql_lock_reads_a_comparison_before_is_as_postgresql_does(
@@ -806,22 +807,6 @@ def test_mysql_lock_reads_a_comparison_before_is_as_postgresql_does(
     (warning,) = _lock_warnings(result)
     assert warning.code == code, warning.message
     assert fragment in result.converted_sql, result.converted_sql
-
-
-def test_strict_rels_leaves_a_misread_comparison_as_it_is() -> None:
-    """The IS test is judged on a new tree: the parsed one, rendered afterwards, keeps its
-    parent links."""
-    import sqlglot
-    from sqlglot import exp
-
-    from dsql_migrator.core.mysql_view_sql import _strict_rels
-
-    where = sqlglot.parse_one("b.x + 1 = 2 IS FALSE", read="mysql")
-    assert isinstance(where, exp.EQ) and isinstance(where.expression, exp.Is)
-    assert _strict_rels(where) == {"b"}
-    assert where.this.parent is where and where.expression.parent is where
-    assert where.expression.this.parent is where.expression
-    assert where.sql("postgres") == "b.x + 1 = 2 IS FALSE"
 
 
 def test_mysql_lock_not_refused_through_arithmetic_on_a_reserved_alias() -> None:

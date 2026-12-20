@@ -91,6 +91,7 @@ from dsql_migrator.core.models import Classification, SourceType
 from dsql_migrator.core.mysql_view_sql import (
     _COMMA_JOIN,
     MYSQL_EXPRESSION_DIALECT,
+    _IsAfterComparison,
     inline_having_aliases,
     rewrite_mysql_expressions,
     rewrite_unsupported_lock_strength,
@@ -3753,7 +3754,9 @@ class _PostgresQueryDialect(Postgres):
     escape string (``U&'...'``, with or without ``UESCAPE``) written exactly as the source
     wrote it -- also as the escape character after ``ESCAPE`` and when continued on the next
     line. A string continued on the next line is read as PostgreSQL reads it (see
-    :func:`_joined_string_continuations`).
+    :func:`_joined_string_continuations`), and so is a comparison followed by an IS test:
+    ``x = y IS NOT NULL`` is ``NOT (x = y) IS NULL`` (:class:`_IsAfterComparison`; sqlglot
+    read ``x = NOT y IS NULL``).
 
     A literal is kept as written because its decoded text is ambiguous: sqlglot decodes
     ``\\\\`` to ``\\`` and ``\\b`` / ``\\f`` / ``\\n`` ... to the characters, but keeps ``\\x41``
@@ -3794,7 +3797,7 @@ class _PostgresQueryDialect(Postgres):
                     )
             return _joined_string_continuations(sql, tokens)
 
-    class Parser(_SavepointStatements, Postgres.Parser):
+    class Parser(_IsAfterComparison, _SavepointStatements, Postgres.Parser):
         ABORT_IS_ROLLBACK = True
 
         def _as_written(self, parse: Callable, token: "sqlglot.tokens.Token") -> exp.Expression:

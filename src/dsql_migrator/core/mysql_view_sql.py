@@ -224,6 +224,76 @@ def _mysql_assignments(holder: exp.Expression) -> None:
             target.set("expression", item)
 
 
+# The meta key marking the NOT that an IS NOT test is read as (y IS NOT NULL is NOT (y IS
+# NULL)), not one written before a value (NOT y IS NULL, MySQL's !y IS NULL).
+_IS_NOT = "is_not_test"
+# The comparisons sqlglot's parser builds from its EQUALITY and COMPARISON maps (=, <>, <=>,
+# >, >=, <, <=), each of which MySQL and PostgreSQL bind more tightly than IS.
+_IS_COMPARISONS = (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)
+
+
+def _is_assignment(node: exp.Expression) -> bool:
+    """An UPDATE's or an upsert's SET item (ON DUPLICATE KEY UPDATE, ON CONFLICT), or a SET
+    statement's: ``f = y IS NULL`` there assigns ``y IS NULL``."""
+    parent = node.parent
+    return (
+        node.arg_key == "expressions" and isinstance(parent, (exp.Update, exp.OnConflict))
+    ) or (node.arg_key == "this" and isinstance(parent, exp.SetItem))
+
+
+def _regroup_is_tests(tree: exp.Expression) -> exp.Expression:
+    """``tree`` with each comparison followed by an IS test read as MySQL and PostgreSQL
+    read it, in place (the new top node returned): ``x = y IS NULL`` is ``(x = y) IS
+    NULL``. sqlglot binds IS more tightly than a comparison and reads ``x = (y IS NULL)``,
+    which a later rewrite took as written (``x = CAST(y IS NULL AS INT)`` once Evaluation
+    has typed the columns), and ``x = y IS NOT NULL`` as ``x = NOT (y IS NULL)``, written
+    ``x = NOT y IS NULL`` (42883 on Aurora DSQL). The comparison goes in parentheses under
+    the IS test, written ``NOT (x = y) IS NULL``; under the first one of a chain of them
+    (``x = y IS NULL IS NULL`` is ``((x = y) IS NULL) IS NULL``). Innermost first, so ``x = y
+    = z IS NULL`` is ``((x = y) = z) IS NULL``. Not an assignment (:func:`_is_assignment`),
+    and not through a NOT written before the value (``x = !y IS NULL``)."""
+    for node in _innermost_first(tree, *_IS_COMPARISONS):
+        if _is_assignment(node):
+            continue
+        holder = None  # the first IS test of the chain on the right
+        test = node.expression
+        while True:
+            if isinstance(test, exp.Not) and test.meta.get(_IS_NOT):
+                test = test.this
+            if not isinstance(test, exp.Is):
+                break
+            holder, test = test, test.this
+        if holder is None:
+            continue
+        right = node.expression
+        if node is tree:
+            tree = right.pop()  # the new top node, held by nothing
+        else:
+            node.replace(right)
+        node.set("expression", holder.this)
+        holder.set("this", exp.Paren(this=node))
+    return tree
+
+
+class _IsAfterComparison:
+    """Parser mixin: a comparison followed by an IS test read as MySQL and PostgreSQL read it,
+    ``(x = y) IS NULL`` (:func:`_regroup_is_tests`). After the whole statement is read, so
+    an UPDATE's SET items are read as MySQL reads them first (:func:`_mysql_assignments`),
+    and ``SET f = y IS NULL`` stays the assignment of ``y IS NULL``."""
+
+    def _parse_is(self, this: Any) -> Any:
+        test = super()._parse_is(this)  # type: ignore[misc]
+        if isinstance(test, exp.Not) and isinstance(test.this, exp.Is):
+            test.meta[_IS_NOT] = True
+        return test
+
+    def parse(self, raw_tokens: list, sql: str) -> list:
+        return [
+            None if tree is None else _regroup_is_tests(tree)
+            for tree in super().parse(raw_tokens, sql)  # type: ignore[misc]
+        ]
+
+
 class _MySqlViewDialect(_SqlglotMySQL):
     """MySQL as the tool reads a view body or a query.
 
@@ -250,9 +320,12 @@ class _MySqlViewDialect(_SqlglotMySQL):
     * An UPDATE's or an upsert's ``SET col = a = b`` assigns ``(a = b)`` (``<>`` and ``<=>``
       too): sqlglot reads the equalities left to right, ``((col = a) = b)``, the target an
       operand there.
+    * A comparison followed by an IS test is the IS test's operand: ``x = y IS NOT NULL`` is
+      ``NOT ((x = y) IS NULL)`` (:class:`_IsAfterComparison`). sqlglot binds IS more
+      tightly, ``x = (NOT (y IS NULL))``.
     Written back as MySQL (the Schema Conversion source pane), each reads as it did."""
 
-    class Parser(_SqlglotMySQL.Parser):
+    class Parser(_IsAfterComparison, _SqlglotMySQL.Parser):
         TERM = {token: node for token, node in _SqlglotMySQL.Parser.TERM.items() if token != TokenType.MOD}
         FACTOR = {**_SqlglotMySQL.Parser.FACTOR, TokenType.MOD: exp.Mod}
         LAMBDAS = {
@@ -5511,33 +5584,18 @@ def _null_constant(node: Optional[exp.Expression]) -> bool:
     return _strict_node(node) and any(_null_constant(arg) for arg in node.iter_expressions())
 
 
-def _misread_is(node: Optional[exp.Expression]) -> bool:
-    """Whether sqlglot read the comparison ``node`` with an IS bound into its right operand.
-    sqlglot binds IS more tightly than a comparison, the other way round from MySQL and
-    PostgreSQL: it reads ``x = y IS NULL`` -- ``(x = y) IS NULL`` to both -- as
-    ``x = (y IS NULL)``, and writes it back without parentheses, so Aurora DSQL runs
-    ``(x = y) IS NULL``. ``x = y IS NOT TRUE`` is read ``x = NOT (y IS TRUE)``."""
-    if not isinstance(node, _COMPARISONS):
-        return False
-    right = node.expression
-    if isinstance(right, exp.Not):
-        right = right.this
-    return isinstance(right, exp.Is)
-
-
 def _strict_value_rels(node: Optional[exp.Expression]) -> "set[str]":
     """The tables (lowercased qualifiers) whose NULL row makes the value ``node`` NULL: a
     qualified column's table (an unqualified column could be any table's), and over a strict
     operator or function (:func:`_strict_node`) the union over its arguments -- the List
     branch of PostgreSQL's find_nonnullable_rels_walker. Anything else counts for no table:
     another function, a subquery, an AND or OR inside a value, a comparison with ``ANY`` or
-    ``ALL (SELECT ...)``, a value PostgreSQL folds to NULL (:func:`_null_constant`), and a
-    comparison with an IS read into it (:func:`_misread_is`), which is an IS test. A
+    ``ALL (SELECT ...)``, and a value PostgreSQL folds to NULL (:func:`_null_constant`). A
     division's divisor counts only when the division is not MySQL's NULL-on-zero one, whose
     divisor is written NULLIF(divisor, 0), which PostgreSQL does not count."""
     if isinstance(node, exp.Column):
         return {node.table.lower()} if node.table else set()
-    if _misread_is(node) or _null_constant(node) or _quantified(node) is not None:
+    if _null_constant(node) or _quantified(node) is not None:
         return set()
     if isinstance(node, exp.Div) and node.args.get("safe"):
         return _strict_value_rels(node.this)
@@ -5619,10 +5677,7 @@ def _strict_rels(
     intersection (an OR, or an AND below the top, is NULL only when every arm is). Anything
     else (COALESCE, NULLIF, CASE, IS NULL, IS NOT TRUE, ALL (SELECT ...), EXISTS, an
     unqualified column, a value PostgreSQL folds to NULL) counts for no table, so an outer
-    join it reads stays outer. A comparison with an IS read into it (:func:`_misread_is`) is
-    judged as the IS test over the comparison that PostgreSQL reads; one with IS NOT ...
-    counts for no table (it is written ``x = NOT y IS ...``, which PostgreSQL reads as
-    ``x = (NOT (y IS ...))``, not what MySQL meant)."""
+    join it reads stays outer."""
     if isinstance(condition, exp.Paren):
         return _strict_rels(condition.this, top, negated)
     if isinstance(condition, exp.Not):
@@ -5681,15 +5736,6 @@ def _strict_rels(
             return set() if any(null for null, _rels in arms) else arms[0][1] | arms[1][1]
         kept = [rels for null, rels in arms if not null]
         return set.intersection(*kept) if kept else set()
-    if _misread_is(condition):
-        test = condition.expression
-        if isinstance(test, exp.Not):
-            return set()  # written x = NOT y IS ...: not what MySQL meant
-        # (x = y) IS ..., as PostgreSQL reads it; built from copies, so the tree is untouched.
-        compared = type(condition)(this=condition.this.copy(), expression=test.this.copy())
-        return _strict_rels(
-            exp.Is(this=compared, expression=test.expression.copy()), top, negated
-        )
     quantified = _quantified(condition)
     if quantified is not None:
         # x = ANY (SELECT ...) is x IN (SELECT ...); x = ALL (SELECT ...) is true for a NULL
