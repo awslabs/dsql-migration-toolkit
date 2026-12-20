@@ -934,7 +934,8 @@ rename a stack. Use your stack's name in the update and teardown commands.
 
 Use the helper script (deletes the stack and waits; keeps the ECR repo by
 default). It needs the stack's name, and when no stack in the Region has that name it
-deletes no stack and says so; even then, `DELETE_ECR=true` still removes the ECR repo:
+deletes nothing and says so. If the stack was already deleted, `DELETE_ECR=true` still
+removes the ECR repo:
 
 ```bash
 export AWS_REGION=us-east-1

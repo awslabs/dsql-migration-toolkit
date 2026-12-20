@@ -15,8 +15,10 @@
 #                Default 'false' (images are kept; the repo is not in the stack).
 #
 # A stack that does not exist in the region is not deleted (CloudFormation's delete and
-# its waiter both succeed for a name no stack has): the script says so and exits non-zero,
-# or, with DELETE_ECR=true, goes on to delete the ECR repository.
+# its waiter both succeed for a name no stack has): the script says so and exits non-zero.
+# With DELETE_ECR=true it goes on to delete the ECR repository only when CloudFormation
+# lists a deleted stack of that name (it lists deleted stacks for 90 days): a name no stack
+# had may be a wrong name for a stack that still runs from the repository.
 #
 # Route 53 records created manually are NOT removed by this script.
 
@@ -59,7 +61,25 @@ if [ "${STACK_FOUND}" = "true" ]; then
   aws cloudformation wait stack-delete-complete --stack-name "${STACK_NAME}" --region "${REGION}"
   echo "==> Stack deleted."
 elif [ "${DELETE_ECR}" = "true" ]; then
-  echo "==> Stack ${STACK_NAME} not found in ${REGION}: no stack deleted."
+  # JSON output applies --query to the whole listing (text output would apply it per page).
+  if ! DELETED=$(aws cloudformation list-stacks --stack-status-filter DELETE_COMPLETE \
+      --region "${REGION}" --output json \
+      --query "StackSummaries[?StackName=='${STACK_NAME}'] | [0].StackName"); then
+    echo "error: could not check whether stack ${STACK_NAME} was deleted in ${REGION}:" >&2
+    echo "       nothing deleted, the ECR repository included." >&2
+    exit 1
+  fi
+  if [ "${DELETED}" = "\"${STACK_NAME}\"" ]; then
+    echo "==> Stack ${STACK_NAME} in ${REGION} was already deleted: no stack deleted."
+  else
+    echo "error: stack ${STACK_NAME} not found in ${REGION}, and no stack of that name was deleted" >&2
+    echo "       there in the last 90 days: nothing deleted, the ECR repository included." >&2
+    echo "       Check the stack name and AWS_REGION. An app stack from an earlier version of" >&2
+    echo "       the deployment guide is named mysql-dsql-migrator." >&2
+    echo "       If the stack was deleted more than 90 days ago, delete the repository with:" >&2
+    echo "       aws ecr delete-repository --repository-name ${ECR_REPO} --force --region ${REGION}" >&2
+    exit 1
+  fi
 else
   echo "error: stack ${STACK_NAME} not found in ${REGION}: nothing deleted." >&2
   echo "       Check the stack name and AWS_REGION. An app stack from an earlier version of" >&2

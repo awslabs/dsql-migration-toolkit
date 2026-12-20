@@ -14,7 +14,9 @@ its ``stack-delete-complete`` waiter both succeed for a name no stack has (the w
 the ValidationError of a missing stack as success): ``deploy/teardown.sh`` printed *Stack
 deleted.* while the real stack kept running. It now needs the stack's name (no default),
 reads the stack first, and deletes nothing when it does not exist -- except the ECR repository
-with ``DELETE_ECR=true``, so the repository can still be removed after the stack is gone.
+with ``DELETE_ECR=true`` when CloudFormation lists a deleted stack of that name, so the
+repository can still be removed after the stack is gone, but not for a wrong name of a stack
+that still runs from it.
 
 No AWS: the script runs against a stub ``aws`` that records its calls.
 """
@@ -27,6 +29,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import jmespath
 import pytest
 
 from dsql_migrator.core.cdc import CDC_STACK_NAME_LEGACY_PREFIX, CDC_STACK_NAME_PREFIX
@@ -134,6 +137,31 @@ def test_every_teardown_sh_call_names_its_stack(name: str) -> None:
     assert any(line.startswith("DELETE_ECR=true ") for line in calls), name
 
 
+# What the guide says teardown.sh does for a name no stack in the Region has, flattened.
+_TEARDOWN_MISSING = {
+    "DEPLOYMENT.md": (
+        "when no stack in the Region has that name it deletes nothing and says so. If the "
+        "stack was already deleted, `DELETE_ECR=true` still removes the ECR repo:"
+    ),
+    "DEPLOYMENT.ko.md": (
+        "리전에 그 이름의 스택이 없으면 아무것도 삭제하지 않고 그렇다고 알립니다. 스택을 이미 "
+        "삭제했다면 `DELETE_ECR=true`로 ECR repo를 삭제할 수 있습니다:"
+    ),
+    "DEPLOYMENT.ja.md": (
+        "リージョンにその名前のスタックがなければ 何も削除せずにそう表示します。スタックがすでに"
+        "削除済みなら、`DELETE_ECR=true` を付ければ ECR リポジトリを削除できます:"
+    ),
+}
+
+
+@pytest.mark.parametrize("name", _GUIDES)
+def test_the_guide_says_teardown_keeps_the_repo_for_a_name_no_stack_had(name: str) -> None:
+    # FAILS WITHOUT THE FIX: the guide said DELETE_ECR=true removed the ECR repo for any name
+    # no stack had -- a wrong name for a stack still running from it included.
+    teardown = _flat(_section(_guide(name), "### Teardown"))
+    assert _TEARDOWN_MISSING[name] in teardown, name
+
+
 @pytest.mark.parametrize("name", _GUIDES)
 def test_the_guide_says_an_earlier_stack_keeps_its_name(name: str) -> None:
     # FAILS WITHOUT THE FIX: nothing told the operator of an earlier deployment that its stack
@@ -180,10 +208,16 @@ _DENIED = (
     "An error occurred (AccessDenied) when calling the DescribeStacks operation: "
     "User is not authorized to perform: cloudformation:DescribeStacks"
 )
+_LIST_DENIED = (
+    "An error occurred (AccessDenied) when calling the ListStacks operation: "
+    "User is not authorized to perform: cloudformation:ListStacks"
+)
 # The stub records each call (tab-separated arguments) and answers describe-stacks as
 # STUB_STACK says: the stack exists, does not exist (the CLI's ValidationError, exit 254), or
-# the call is refused. Every other call succeeds -- as CloudFormation's delete and waiter do
-# for a missing stack.
+# the call is refused. It answers list-stacks with STUB_DELETED, the JSON the script's query
+# returns (the deleted stack's name as a JSON string, or null when none is listed), or
+# refuses it when STUB_DELETED is "denied". Every other call succeeds -- as
+# CloudFormation's delete and waiter do for a missing stack.
 _STUB_AWS = r"""#!/bin/sh
 { printf 'aws'; for a in "$@"; do printf '\t%s' "$a"; done; printf '\n'; } >> "$STUB_LOG"
 if [ "$1" = cloudformation ] && [ "$2" = describe-stacks ]; then
@@ -193,12 +227,18 @@ if [ "$1" = cloudformation ] && [ "$2" = describe-stacks ]; then
     denied) echo "An error occurred (AccessDenied) when calling the DescribeStacks operation: User is not authorized to perform: cloudformation:DescribeStacks" >&2; exit 254 ;;
   esac
 fi
+if [ "$1" = cloudformation ] && [ "$2" = list-stacks ]; then
+  case "$STUB_DELETED" in
+    denied) echo "An error occurred (AccessDenied) when calling the ListStacks operation: User is not authorized to perform: cloudformation:ListStacks" >&2; exit 254 ;;
+    *) echo "$STUB_DELETED"; exit 0 ;;
+  esac
+fi
 exit 0
 """
 
 
 def _teardown(
-    tmp_path: Path, *args: str, stack: str = "present", **env: str
+    tmp_path: Path, *args: str, stack: str = "present", deleted: str = "null", **env: str
 ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
     bash = shutil.which("bash")
     assert bash is not None
@@ -210,7 +250,8 @@ def _teardown(
     log.write_text("")
     base = {
         "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin", "HOME": str(tmp_path),
-        "STUB_LOG": str(log), "STUB_STACK": stack, "AWS_REGION": _REGION,
+        "STUB_LOG": str(log), "STUB_STACK": stack, "STUB_DELETED": deleted,
+        "AWS_REGION": _REGION,
     }
     base.update(env)
     run = subprocess.run(
@@ -224,10 +265,11 @@ def _ops(calls: list[list[str]]) -> list[tuple[str, str]]:
     return [(c[0], c[1]) for c in calls]
 
 
-_DESCRIBE, _DELETE, _WAIT = (
+_DESCRIBE, _DELETE, _WAIT, _LIST = (
     ("cloudformation", "describe-stacks"),
     ("cloudformation", "delete-stack"),
     ("cloudformation", "wait"),
+    ("cloudformation", "list-stacks"),
 )
 _ECR_DELETE = ("ecr", "delete-repository")
 
@@ -246,15 +288,79 @@ def test_teardown_deletes_nothing_when_the_stack_does_not_exist(tmp_path: Path) 
     assert "Stack deleted." not in run.stdout
 
 
+def _arg(call: list[str], flag: str) -> str:
+    return call[call.index(flag) + 1]
+
+
 @needs_bash
 def test_teardown_still_deletes_the_ecr_repo_when_the_stack_is_gone(tmp_path: Path) -> None:
     # FAILS WITHOUT THE FIX: the stack was "deleted" again. With the guard alone, the repo
     # could no longer be removed once the stack was gone.
-    run, calls = _teardown(tmp_path, "gone", stack="missing", DELETE_ECR="true")
+    run, calls = _teardown(
+        tmp_path, "gone", stack="missing", deleted='"gone"', DELETE_ECR="true"
+    )
     assert run.returncode == 0, run.stderr
-    assert _ops(calls) == [_DESCRIBE, _ECR_DELETE]
-    assert calls[1][calls[1].index("--repository-name") + 1] == "mysql-dsql-migrator"
-    assert f"Stack gone not found in {_REGION}: no stack deleted." in run.stdout
+    assert _ops(calls) == [_DESCRIBE, _LIST, _ECR_DELETE]
+    assert _arg(calls[2], "--repository-name") == "mysql-dsql-migrator"
+    assert f"Stack gone in {_REGION} was already deleted: no stack deleted." in run.stdout
+
+
+@needs_bash
+def test_teardown_asks_cloudformation_for_a_deleted_stack_of_exactly_that_name(
+    tmp_path: Path,
+) -> None:
+    # The script's list-stacks call, read as the CLI runs it: the deleted stacks of the
+    # Region, the whole listing (JSON output applies --query after every page is fetched;
+    # text output would apply it page by page), matched by exact name.
+    _, calls = _teardown(
+        tmp_path, "gone", stack="missing", deleted='"gone"', DELETE_ECR="true"
+    )
+    (listing,) = [c for c in calls if (c[0], c[1]) == _LIST]
+    assert _arg(listing, "--stack-status-filter") == "DELETE_COMPLETE"
+    assert _arg(listing, "--region") == _REGION
+    assert _arg(listing, "--output") == "json"
+    query = _arg(listing, "--query")
+
+    def deleted(*names: str) -> object:
+        summaries = [{"StackName": n, "StackStatus": "DELETE_COMPLETE"} for n in names]
+        return jmespath.search(query, {"StackSummaries": summaries})
+
+    assert deleted("gone") == "gone"
+    assert deleted("other", "gone", "gone") == "gone"  # deleted twice
+    assert deleted() is None
+    assert deleted("gone-2", "Gone", "ungone", _APP) is None
+    assert jmespath.search(query, {}) is None  # no listing at all: no error either
+
+
+@needs_bash
+def test_teardown_keeps_the_ecr_repo_for_a_name_no_stack_had(tmp_path: Path) -> None:
+    # FAILS WITHOUT THE FIX: a wrong name -- an earlier deployment's stack is
+    # mysql-dsql-migrator, while the guide's teardown now names dsql-migration-toolkit --
+    # with DELETE_ECR=true deleted the ECR repository the still-running stack pulls its image
+    # from, and exited 0 after a routine-looking progress line.
+    run, calls = _teardown(tmp_path, _APP, stack="missing", deleted="null", DELETE_ECR="true")
+    assert run.returncode == 1
+    assert _ops(calls) == [_DESCRIBE, _LIST]
+    assert (
+        f"stack {_APP} not found in {_REGION}, and no stack of that name was deleted there "
+        "in the last 90 days: nothing deleted, the ECR repository included."
+    ) in _flat(run.stderr)
+    assert _OLD_APP in run.stderr  # the next step: the earlier name
+    assert "Deleting ECR repository" not in run.stdout
+
+
+@needs_bash
+def test_teardown_keeps_the_ecr_repo_when_it_cannot_list_deleted_stacks(tmp_path: Path) -> None:
+    run, calls = _teardown(
+        tmp_path, "gone", stack="missing", deleted="denied", DELETE_ECR="true"
+    )
+    assert run.returncode == 1
+    assert _ops(calls) == [_DESCRIBE, _LIST]
+    assert _LIST_DENIED in run.stderr
+    assert (
+        f"could not check whether stack gone was deleted in {_REGION}: nothing deleted, the "
+        "ECR repository included."
+    ) in _flat(run.stderr)
 
 
 @needs_bash

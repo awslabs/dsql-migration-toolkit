@@ -864,8 +864,8 @@ UI에서 AI를 켜고 **Verify AI access**를 실행하세요. 모델이 지금 
 업데이트와 정리(teardown) 명령에는 내 스택의 이름을 쓰세요.
 
 헬퍼 스크립트 사용(스택을 삭제하고 대기; 기본적으로 ECR repo 유지). 스택 이름을 지정해야 하며,
-리전에 그 이름의 스택이 없으면 스택을 삭제하지 않고 그렇다고 알립니다. 이때도 `DELETE_ECR=true`를
-주면 ECR repo는 삭제합니다:
+리전에 그 이름의 스택이 없으면 아무것도 삭제하지 않고 그렇다고 알립니다. 스택을 이미 삭제했다면
+`DELETE_ECR=true`로 ECR repo를 삭제할 수 있습니다:
 
 ```bash
 export AWS_REGION=us-east-1
