@@ -104,7 +104,9 @@ set -a; source .env; set +a
 ```
 
 테이블별로 `SOURCE` vs `TARGET` 카운트와 `MATCH` / `DIFFER (Δ=…)`, 그리고 불일치 시 PK min..max
-범위를 출력합니다. `0` 종료 = 전부 일치.
+범위를 출력합니다. `COUNT MATCH (range moving)`은 카운트는 같지만 PK 범위가 다르다는 뜻으로, 쓰기가
+아직 진행 중이면 흔히 나옵니다. 쓰기가 멈춘 뒤 `cdc_consistency_check.py`를 실행하면 키 단위로
+확인할 수 있습니다. `0` 종료 = 전부 일치.
 
 **언제 쓰나:** Full Load 직후(카운트 일치 기대), 또는 CDC 중 타깃이 수렴하는지 지켜볼 때.
 
@@ -160,3 +162,7 @@ set -a; source .env; set +a
 
 이 스크립트들은 명령줄 기반 Full Load와 읽기 전용 검증을 다룹니다; 체크섬, 전체 조정, 드리프트 귀속은
 도구 내장 **Validation** 단계(매뉴얼 5장)를 사용하세요.
+
+엔드투엔드 테스트 하니스 `run_pg_cdc_e2e.py`(PostgreSQL 소스 + CDC)는 `--timeout`에서 멈추지
+않습니다: Full Load가 아직 실행 중이라고 한 번 로그를 남기고 끝날 때까지 기다립니다. 하니스를
+멈추려면 Ctrl-C를 누르세요.

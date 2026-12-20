@@ -5,9 +5,11 @@
 
 A read-only consistency check for Full Load + CDC testing: for each table it
 reports the source vs target row count (and single-column PK min/max range), and
-whether they MATCH. Designed to be called repeatedly during a migration --
-before Full Load (expect target empty), after Full Load (expect counts equal),
-and during CDC (run again after each DML batch to watch the target converge).
+whether they MATCH -- ``COUNT MATCH (range moving)`` when the counts agree but the
+PK range does not, usual while writes still run. Designed to be called repeatedly
+during a migration -- before Full Load (expect target empty), after Full Load
+(expect counts equal), and during CDC (run again after each DML batch to watch the
+target converge).
 
 Connection settings come from .env (DB_HOST/DB_PORT/DB_USER/DB_PASSWORD for the
 source; TARGET_ENDPOINT for DSQL), matching the other scripts/ helpers. The DSQL
@@ -38,7 +40,9 @@ import time
 import pymysql
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _common import load_dotenv, log, validate_identifier  # noqa: E402
+from _common import (  # noqa: E402
+    compare_verdict, count_result, load_dotenv, log, validate_identifier,
+)
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -198,6 +202,7 @@ def compare_once(tables: list[str]) -> bool:
     src = source_connect()
     tgt = target_connect()
     all_match = True
+    results: list[str] = []
     try:
         print(f"{'TABLE':<28} {'SOURCE':>10} {'TARGET':>10}  RESULT")
         print("-" * 66)
@@ -207,18 +212,20 @@ def compare_once(tables: list[str]) -> bool:
             s = source_stats(src, schema, name)
             if not s.get("exists"):
                 print(f"{label:<28} {'(absent)':>10} {'-':>10}  SOURCE MISSING")
+                results.append("SOURCE MISSING")
                 all_match = False
                 continue
             t = target_stats(tgt, schema, name, s.get("pk") or [])
             s_cnt = s["count"]
             if not t.get("exists"):
                 print(f"{label:<28} {s_cnt:>10} {'(absent)':>10}  TARGET MISSING")
+                results.append("TARGET MISSING")
                 all_match = False
                 continue
             t_cnt = t["count"]
-            same = (s_cnt == t_cnt and s.get("min") == t.get("min")
-                    and s.get("max") == t.get("max"))
-            result = "MATCH" if same else f"DIFFER (Δ={s_cnt - t_cnt:+d})"
+            result, same = count_result(
+                s_cnt, t_cnt, (s.get("min"), s.get("max")), (t.get("min"), t.get("max")))
+            results.append(result)
             sch_note = "" if t.get("schema") == schema else f" [target schema: {t.get('schema')}]"
             print(f"{label:<28} {s_cnt:>10} {t_cnt:>10}  {result}{sch_note}")
             if not same:
@@ -227,7 +234,7 @@ def compare_once(tables: list[str]) -> bool:
                       f"src {s.get('min')}..{s.get('max')}  "
                       f"tgt {t.get('min')}..{t.get('max')}")
         print("-" * 66)
-        print("VERDICT:", "ALL TABLES MATCH ✓" if all_match else "MISMATCH ✗")
+        print("VERDICT:", compare_verdict(results))
         return all_match
     finally:
         try:

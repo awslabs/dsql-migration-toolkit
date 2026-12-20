@@ -112,7 +112,10 @@ without a schema defaults to the `cdc_demo` schema, so always qualify it.
 ```
 
 For each table it prints `SOURCE` vs `TARGET` counts and `MATCH` / `DIFFER (Δ=…)`,
-plus the PK min..max range on a mismatch. Exit `0` = all match.
+plus the PK min..max range on a mismatch. `COUNT MATCH (range moving)` means the
+counts agree but the PK range does not, which is usual while writes are still running;
+once they stop, run `cdc_consistency_check.py` for a key-by-key answer. Exit `0` = all
+match.
 
 **When to use:** right after Full Load (expect counts equal), or during CDC to
 watch the target converge.
@@ -174,3 +177,7 @@ set -a; source .env; set +a
 These scripts cover a CLI-driven Full Load and read-only verification; for
 checksums, full reconciliation, and drift attribution use the tool's built-in
 **Validation** step (Chapter 5 of the manual).
+
+The end-to-end test harness `run_pg_cdc_e2e.py` (a PostgreSQL source with CDC) does
+not stop at `--timeout`: it logs once that the Full Load is still running and waits
+for it to end; press Ctrl-C to stop the harness.

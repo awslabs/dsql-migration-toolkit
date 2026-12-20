@@ -2,19 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Shared helpers for the command-line scripts (``.env`` parsing + logging +
-SQL-identifier validation).
+SQL-identifier validation + waiting for a job + compare_rows' verdicts).
 
-These are the small, byte-identical utilities that ``run_full_load.py`` and
-``compare_rows.py`` both need. They are intentionally dependency-free so the
-scripts still parse and run from a bare checkout. Each script keeps its own
-``cfg`` getter (their env-vs-.env precedence differs on purpose), so only the
-truly shared pieces live here.
+These are the small, byte-identical utilities that ``run_full_load.py``,
+``compare_rows.py`` and ``run_pg_cdc_e2e.py`` need. They are intentionally
+dependency-free so the scripts still parse and run from a bare checkout. Each
+script keeps its own ``cfg`` getter (their env-vs-.env precedence differs on
+purpose), so only the truly shared pieces live here.
 """
 
 from __future__ import annotations
 
 import datetime as _dt
 import re as _re
+import time as _time
 
 # A schema/table/column name can NOT be passed as a bind parameter, so any script
 # that builds `... FROM `{schema}`.`{table}`` has to interpolate it. Every such
@@ -61,3 +62,60 @@ def load_dotenv(path: str) -> dict:
 def log(msg: str) -> None:
     """Print ``msg`` prefixed with a local ``[HH:MM:SS]`` timestamp, flushed."""
     print(f"[{_dt.datetime.now():%H:%M:%S}] {msg}", flush=True)
+
+
+_JOB_ENDED = ("DONE", "FAILED", "CANCELLED")
+
+
+def wait_for_job(jm, job_id: str, *, timeout: float, poll: float, label: str, log_fn,
+                 option: str = "--timeout", clock=_time.time, sleep=_time.sleep):
+    """Poll ``jm.get_status(job_id)`` until the job ends (DONE / FAILED / CANCELLED).
+
+    *timeout* (seconds) is when to say the job is taking long, not when to stop. The
+    job runs in this process, so leaving at the deadline read a job still RUNNING,
+    reported it as a failure (no watermark, "ended RUNNING") and killed it on exit.
+    At the deadline this logs once, naming *option*, and keeps waiting; Ctrl-C stops
+    the harness. A job that hangs still ends: the ``JobManager`` stall watchdog marks
+    one that makes no progress FAILED. Returns the ended job.
+    """
+    deadline = clock() + timeout
+    said = False
+    while True:
+        job = jm.get_status(job_id)
+        if job.status in _JOB_ENDED:
+            return job
+        if not said and clock() >= deadline:
+            log_fn(f"{label} still {job.status} after {timeout:.0f}s ({option}); "
+                   "waiting for it to end -- Ctrl-C stops the harness.")
+            said = True
+        sleep(poll)
+
+
+RANGE_MOVING = "COUNT MATCH (range moving)"
+
+
+def count_result(s_cnt: int, t_cnt: int, s_range, t_range) -> tuple[str, bool]:
+    """compare_rows' result for one table: ``(text, matched)``.
+
+    Counts differ -> ``DIFFER (Δ=+N)``. Counts equal but the single-column PK
+    min..max differs -> ``COUNT MATCH (range moving)``, usual while writes still
+    run; it is not a match, because a moved range can also hide a lost row plus an
+    extra one. Otherwise ``MATCH``. A table without a single-column PK has
+    ``(None, None)`` on both sides, so its counts decide.
+    """
+    if s_cnt != t_cnt:
+        return f"DIFFER (Δ={s_cnt - t_cnt:+d})", False
+    if tuple(s_range) != tuple(t_range):
+        return RANGE_MOVING, False
+    return "MATCH", True
+
+
+def compare_verdict(results) -> str:
+    """compare_rows' VERDICT text for the per-table result texts *results*."""
+    pending = [r for r in results if r != "MATCH"]
+    if not pending:
+        return "ALL TABLES MATCH ✓"
+    if all(r == RANGE_MOVING for r in pending):
+        return ("COUNTS MATCH, PK RANGE STILL MOVING ✗ "
+                "(writes still running? check again once they stop)")
+    return "MISMATCH ✗"

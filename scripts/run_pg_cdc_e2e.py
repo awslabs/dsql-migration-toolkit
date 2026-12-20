@@ -91,7 +91,8 @@ from datetime import datetime, timezone
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_ROOT, "src"))
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # for _exclusion_harness
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # _exclusion_harness, _common
+from _common import wait_for_job  # noqa: E402
 
 # The cdc-stack CloudFormation template (staged into the plugin bucket by the deployer;
 # too large for CloudFormation's 51,200-byte inline --template-body limit).
@@ -250,13 +251,14 @@ def _load_watermark():
     )
 
 
-def _run_cdc_job(label, work_fn, timeout):
+def _run_cdc_job(label, work_fn, timeout, option):
     """Submit a run_cdc_* deploy fn to a JobManager and poll to completion.
 
     The deploy-engine functions (run_cdc_infra_deploy / run_cdc_start / run_cdc_delete)
     drive their stages through a JobManager job handle, exactly as the UI runs them; we
     reproduce that here (same pattern as run_full_load in _pg18_e2e_check.py) instead of
-    re-implementing the CloudFormation calls.
+    re-implementing the CloudFormation calls. Past *timeout* the job is logged once
+    (naming *option*) and still waited for: leaving would kill it mid-stage.
     """
     from dsql_migrator.core.job_manager import JobManager
 
@@ -271,13 +273,8 @@ def _run_cdc_job(label, work_fn, timeout):
             raise
 
     job_id = jm.submit(work)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        job = jm.get_status(job_id)
-        if job.status in ("DONE", "FAILED", "CANCELLED"):
-            break
-        time.sleep(10)
-    job = jm.get_status(job_id)
+    job = wait_for_job(jm, job_id, timeout=timeout, poll=10, label=label, log_fn=log,
+                       option=option)
     if job.status != "DONE":
         raise SystemExit(f"{label} ended {job.status}: {captured.get('exc')}")
     log(f"{label}: DONE.")
@@ -413,13 +410,10 @@ def stage_full_load(args) -> None:
     log(f"Full Load {len(tables)} tables into {cfg('TARGET_ENDPOINT')} "
         f"(slot @ {STACK_NAME}) …")
     job_id = jm.submit(work)
-    deadline = time.time() + args.timeout
-    while time.time() < deadline:
-        job = jm.get_status(job_id)
-        if job.status in ("DONE", "FAILED", "CANCELLED"):
-            break
-        time.sleep(5)
-    job = jm.get_status(job_id)
+    # Wait for the job to END: past --timeout a still-RUNNING load has no watermark
+    # yet, and exiting would kill it.
+    job = wait_for_job(jm, job_id, timeout=args.timeout, poll=5, label="Full Load",
+                       log_fn=log)
     log(f"Full Load status: {job.status}")
     for c in job.chunks:
         log(f"  {c.chunk_id:<28} {c.status:<10} loaded={c.rows_loaded} "
@@ -681,7 +675,8 @@ def stage_deploy_infra(args) -> None:
             create_timeout_seconds=args.infra_timeout,
         )
 
-    _run_cdc_job("deploy-infra", work, timeout=args.infra_timeout + 300)
+    _run_cdc_job("deploy-infra", work, timeout=args.infra_timeout + 300,
+                 option="--infra-timeout")
 
 
 # --------------------------------------------------------------------------- #
@@ -860,7 +855,8 @@ def stage_start_cdc(args) -> None:
             pg_source_password=_password(),
         )
 
-    _run_cdc_job("start-cdc", work, timeout=args.connector_timeout + 600)
+    _run_cdc_job("start-cdc", work, timeout=args.connector_timeout + 600,
+                 option="--connector-timeout")
 
 
 # --------------------------------------------------------------------------- #
@@ -984,7 +980,8 @@ def stage_teardown(args) -> None:
             delete_timeout_seconds=args.delete_timeout,
         )
 
-    _run_cdc_job("teardown", work, timeout=args.delete_timeout + 300)
+    _run_cdc_job("teardown", work, timeout=args.delete_timeout + 300,
+                 option="--delete-timeout")
 
 
 # --------------------------------------------------------------------------- #
@@ -1014,7 +1011,9 @@ def main() -> int:
     ap.add_argument("--from-stage", choices=STAGES, default=STAGES[0],
                     help="start at this stage (resume)")
     ap.add_argument("--only", choices=STAGES, help="run only this one stage")
-    ap.add_argument("--timeout", type=float, default=1800.0, help="Full Load timeout (s)")
+    ap.add_argument("--timeout", type=float, default=1800.0,
+                    help="seconds after which a Full Load still running is logged; the "
+                         "harness keeps waiting for it to end (Ctrl-C stops it)")
     ap.add_argument("--infra-timeout", type=float, default=2400.0,
                     help="cdc-stack CREATE_COMPLETE timeout (s)")
     ap.add_argument("--connector-timeout", type=float, default=2700.0,
