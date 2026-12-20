@@ -1,7 +1,8 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""v0.1.595: a comparison followed by an IS test in the Query Converter.
+"""v0.1.595: a comparison followed by an IS test in the Query Converter (Q2, sections 1-4),
+and a MySQL number tested as a condition (Q6, section 5).
 
 MySQL and PostgreSQL bind a comparison (``=``, ``<>``, ``<``, ``<=``, ``>``, ``>=``, MySQL's
 ``<=>``) more tightly than IS: ``x = y IS NOT NULL`` is ``(x = y) IS NOT NULL`` on both
@@ -22,7 +23,16 @@ An IS NOT test followed by another IS test is that test's operand, written in pa
 ``x = y IS NOT NULL IS NULL`` is ``((x = y) IS NOT NULL) IS NULL`` on both, written ``(NOT (x
 = y) IS NULL) IS NULL``. Without them, ``NOT (x = y) IS NULL IS NULL`` is ``NOT (((x = y) IS
 NULL) IS NULL)`` there, the opposite result, graded Automatic (``y IS NOT NULL IS NULL`` too).
+
+MySQL tests a number as a condition (``WHERE n``, ``NOT n``, ``HAVING COUNT(*)``, ``IF(n,
+...)``, ``n IS TRUE``) true where it is not 0; Aurora DSQL needs a boolean there (42804), and
+each was left as written, Automatic. A value known to be a number is now written ``(n <> 0)``,
+in the Query Converter and in a MySQL view's conversion alike; a TINYINT(1) is a boolean on
+Aurora DSQL and is left as it is. A Query Converter column of unknown type, and a string, a
+date, JSON, an ENUM or a SET, are left as written and graded Review needed.
 """
+
+import re
 
 import pytest
 import sqlglot
@@ -32,6 +42,7 @@ from dsql_migrator.core.converter import table_type_index
 from dsql_migrator.core.models import Classification, ColumnDef, SourceType, TableDef
 from dsql_migrator.core.mysql_view_sql import MYSQL_EXPRESSION_DIALECT
 from dsql_migrator.core.query_converter import (
+    CODE_MYSQL_SEMANTICS,
     CODE_ON_DUPLICATE_KEY_UPDATE,
     CODE_ROW_LOCK_OCC,
     CODE_ROW_LOCK_REFUSED,
@@ -305,3 +316,279 @@ def test_a_lock_is_judged_on_the_is_test_over_the_comparison(typed, where, fragm
     result = _convert("mysql", _OUTER_LOCK.format(where), typed=typed)
     assert _lock_code(result) == code, result.warnings
     assert fragment in result.converted_sql, result.converted_sql
+
+
+# -- 5. A MySQL number tested as a condition (Q6) ------------------------------------------
+#
+# MySQL tests a number as a condition -- WHERE n, NOT n, n AND ..., HAVING COUNT(*), IF(n, ...),
+# CASE WHEN n, n IS TRUE -- true where it is not 0; Aurora DSQL needs a boolean there and
+# refused each (42804), graded Automatic. A value known to be a number is written (n <> 0)
+# (TRUE / FALSE for an integer literal), which returns MySQL 8.0's rows, NULL included (live);
+# a TINYINT(1), a boolean on Aurora DSQL, is left as it is. A column of unknown type and a
+# string, date, ENUM or SET are left as written, Review needed, with what to write.
+
+_Q6_TABLES = [
+    TableDef(
+        name="shop.t",
+        columns=[
+            ColumnDef(name=column, mysql_type=mysql_type)
+            for column, mysql_type in (
+                ("id", "int"), ("n", "int"), ("x", "int"), ("d", "decimal(5,2)"), ("r", "double"),
+                ("u", "tinyint(1) unsigned"), ("f", "tinyint(1)"), ("s", "varchar(20)"),
+                ("dt", "date"), ("e", "enum('a','b','')"), ("st", "set('x','y')"), ("j", "json"),
+            )
+        ],
+        primary_key=["id"],
+    ),
+    TableDef(
+        name="shop.u",
+        columns=[ColumnDef(name="id", mysql_type="int"), ColumnDef(name="n", mysql_type="int")],
+        primary_key=["id"],
+    ),
+]
+
+
+def _q6(sql: str, *, typed: bool = True) -> QueryConversionResult:
+    """``sql`` converted from MySQL, with Evaluation's column types of t and u (``typed``)."""
+    column_types = tuple(table_type_index(_Q6_TABLES).values()) if typed else ()
+    return QueryConverter(column_types=column_types).convert(sql)
+
+
+_NUMBER_CONDITIONS = [
+    ("SELECT id FROM t WHERE n", "SELECT id FROM t WHERE n <> 0"),
+    ("SELECT id FROM t WHERE NOT n", "SELECT id FROM t WHERE NOT (n <> 0)"),
+    ("SELECT id FROM t WHERE !n", "SELECT id FROM t WHERE NOT (n <> 0)"),
+    ("SELECT id FROM t WHERE n AND x = 1", "SELECT id FROM t WHERE (n <> 0) AND x = 1"),
+    ("SELECT id FROM t WHERE n OR d", "SELECT id FROM t WHERE (n <> 0) OR (d <> 0)"),
+    (
+        "SELECT id FROM t WHERE n XOR x",
+        "SELECT id FROM t WHERE ((n <> 0) AND (NOT (x <> 0))) OR ((NOT (n <> 0)) AND (x <> 0))",
+    ),
+    ("SELECT id FROM t WHERE (n)", "SELECT id FROM t WHERE (n <> 0)"),
+    ("SELECT id FROM t WHERE n IS TRUE", "SELECT id FROM t WHERE (n <> 0) IS TRUE"),
+    ("SELECT id FROM t WHERE n IS NOT FALSE", "SELECT id FROM t WHERE NOT (n <> 0) IS FALSE"),
+    ("SELECT n FROM t GROUP BY n HAVING COUNT(*)", "SELECT n FROM t GROUP BY n HAVING COUNT(*) <> 0"),
+    ("SELECT a.id FROM t a JOIN t b ON a.n", "SELECT a.id FROM t AS a JOIN t AS b ON a.n <> 0"),
+    ("SELECT CASE WHEN n THEN 1 END FROM t", "SELECT CASE WHEN n <> 0 THEN 1 END FROM t"),
+    ("SELECT IF(n, 1, 0) FROM t", "SELECT CASE WHEN n <> 0 THEN 1 ELSE 0 END FROM t"),
+    ("SELECT id FROM t WHERE 1", "SELECT id FROM t WHERE TRUE"),
+    ("SELECT id FROM t WHERE 0", "SELECT id FROM t WHERE FALSE"),
+    ("SELECT id FROM t WHERE n + 1", "SELECT id FROM t WHERE (n + 1) <> 0"),
+    ("SELECT id FROM t WHERE r", "SELECT id FROM t WHERE r <> 0"),
+    # An unsigned TINYINT(1) is a smallint on Aurora DSQL, a number.
+    ("SELECT id FROM t WHERE u", "SELECT id FROM t WHERE u <> 0"),
+    # A TINYINT(1) read as a number is its integer first.
+    ("SELECT id FROM t WHERE f + 0", "SELECT id FROM t WHERE (CAST(f AS INT) + 0) <> 0"),
+    ("SELECT SUM(n AND f) FROM t", "SELECT SUM(CAST((n <> 0) AND f AS INT)) FROM t"),
+    # &, | and ^ of integers: an integer on both, 0 where MySQL's is.
+    ("SELECT id FROM t WHERE n & 4", "SELECT id FROM t WHERE (n & 4) <> 0"),
+    ("SELECT id FROM t WHERE NOT n | x", "SELECT id FROM t WHERE NOT ((n | x) <> 0)"),
+    (
+        "SELECT id FROM t WHERE (SELECT COUNT(*) FROM u WHERE u.id = t.id)",
+        "SELECT id FROM t WHERE (SELECT COUNT(*) FROM u WHERE u.id = t.id) <> 0",
+    ),
+    ("UPDATE t SET n = 1 WHERE n", "UPDATE t SET n = 1 WHERE n <> 0"),
+    ("DELETE FROM t WHERE n AND f", "DELETE FROM t WHERE (n <> 0) AND f"),
+    # A HAVING name is the output it names, written in after (decision 5).
+    (
+        "SELECT n, COUNT(*) AS c FROM t GROUP BY n HAVING c",
+        "SELECT n, COUNT(*) AS c FROM t GROUP BY n HAVING COUNT(*) <> 0",
+    ),
+    (
+        "SELECT n AS n, COUNT(*) AS c FROM t GROUP BY n HAVING c AND n",
+        "SELECT n AS n, COUNT(*) AS c FROM t GROUP BY n HAVING (COUNT(*) <> 0) AND (n <> 0)",
+    ),
+    ("SELECT n AS a FROM t HAVING a", "SELECT n AS a FROM t WHERE n <> 0"),
+]
+
+
+@pytest.mark.parametrize("sql, converted", _NUMBER_CONDITIONS)
+def test_a_number_tested_as_a_condition_is_written_as_a_test(sql, converted) -> None:
+    # FAILS WITHOUT THE FIX: each was left as written (42804 on Aurora DSQL), Automatic.
+    _assert_auto(_q6(sql), converted)
+
+
+@pytest.mark.parametrize(
+    "sql, converted",
+    [
+        # A TINYINT(1) is a boolean on Aurora DSQL.
+        ("SELECT id FROM t WHERE f", "SELECT id FROM t WHERE f"),
+        ("SELECT id FROM t WHERE f IS TRUE", "SELECT id FROM t WHERE f IS TRUE"),
+        ("SELECT id FROM t WHERE NOT f", "SELECT id FROM t WHERE NOT f"),
+        # A simple CASE compares its operand with each WHEN value: no condition.
+        ("SELECT CASE n WHEN 1 THEN 2 END FROM t", "SELECT CASE n WHEN 1 THEN 2 END FROM t"),
+        # A comparison under IS (step 4) is a boolean already.
+        ("SELECT id FROM t WHERE n = 1 IS TRUE", "SELECT id FROM t WHERE (n = 1) IS TRUE"),
+        # IS UNKNOWN is IS NULL, true for NULL alone on both.
+        ("SELECT id FROM t WHERE n IS UNKNOWN", "SELECT id FROM t WHERE n IS NULL"),
+        # Inside an aggregate MySQL reads a HAVING name from FROM.
+        (
+            "SELECT n AS c FROM t GROUP BY n HAVING SUM(IF(f, 1, 0)) > 1",
+            "SELECT n AS c FROM t GROUP BY n HAVING SUM(CASE WHEN f THEN 1 ELSE 0 END) > 1",
+        ),
+    ],
+)
+def test_a_boolean_tested_as_a_condition_is_left_as_it_is(sql, converted) -> None:
+    result = _q6(sql)
+    _assert_auto(result, converted)
+    assert "CAST(f" not in result.converted_sql
+
+
+def test_a_having_count_alias_needs_no_column_types() -> None:
+    # FAILS WITHOUT THE FIX: HAVING COUNT(*), 42804. Its kind is known without Evaluation.
+    _assert_auto(
+        _q6("SELECT n, COUNT(*) AS c FROM t GROUP BY n HAVING c", typed=False),
+        "SELECT n, COUNT(*) AS c FROM t GROUP BY n HAVING COUNT(*) <> 0",
+    )
+
+
+def _semantics(result: QueryConversionResult) -> "list[str]":
+    return [w.message for w in result.warnings if w.code == CODE_MYSQL_SEMANTICS]
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_a_column_of_unknown_type_tested_as_a_condition_is_review_needed(typed) -> None:
+    # FAILS WITHOUT THE FIX: Automatic. No inventory, or a column Evaluation does not list.
+    sql = "SELECT id FROM t WHERE active AND NOT deleted"
+    result = _q6(sql, typed=typed)
+    assert result.converted_sql == sql
+    assert result.classification is Classification.MANUAL
+    (note,) = _semantics(result)
+    assert note.startswith("active, deleted are tested as conditions")
+    assert "(active <> 0)" in note
+    assert "A TINYINT(1) or BOOLEAN column is one on Aurora DSQL and runs as written." in note
+    assert "The converter writes this itself for a column whose type Evaluation read." in note
+
+
+def test_a_column_of_unknown_type_is_named_once_and_by_the_having_output() -> None:
+    result = _q6("SELECT active AS a FROM t GROUP BY id HAVING a; SELECT id FROM t WHERE active")
+    (note,) = _semantics(result)
+    assert note.startswith("active is tested as a condition (WHERE active, NOT active, active IS TRUE)")
+
+
+@pytest.mark.parametrize(
+    "sql, start, advice",
+    [
+        (
+            "SELECT id FROM t WHERE s",
+            "s (a string) is tested as a condition. MySQL reads it as a number there ('a' is "
+            "false, '1' true), and Aurora DSQL refuses it (42804: it needs a boolean).",
+            "Write the test you mean, for example s <> '', s IS NOT NULL, or (CAST(s AS NUMERIC) "
+            "<> 0) where it always holds a number.",
+        ),
+        (
+            "SELECT id FROM t WHERE NOT dt",
+            "dt (a DATE) is tested as a condition. MySQL reads it as a number there, and Aurora "
+            "DSQL refuses it (42804: it needs a boolean).",
+            "Write the test you mean, for example dt IS NOT NULL.",
+        ),
+        (
+            "SELECT id FROM t WHERE j IS TRUE",
+            "j (a JSON value) is tested as a condition.",
+            "for example j IS NOT NULL.",
+        ),
+        # An ENUM is true for every value in its list, a declared '' too (live).
+        (
+            "SELECT id FROM t WHERE e",
+            "e (an ENUM) is tested as a condition. MySQL reads it as its position in the list "
+            "there, true for every value in the list, and Aurora DSQL refuses it",
+            "Write e IS NOT NULL.",
+        ),
+        # A SET is false for the empty set alone (live).
+        (
+            "SELECT id FROM t WHERE st",
+            "st (a SET) is tested as a condition. MySQL reads it as the number its members' bits "
+            "make there, true for any set that is not empty, and Aurora DSQL refuses it",
+            "Write st <> ''.",
+        ),
+    ],
+)
+def test_a_value_that_is_no_number_tested_as_a_condition_is_review_needed(sql, start, advice) -> None:
+    # FAILS WITHOUT THE FIX: Automatic, 42804 on Aurora DSQL.
+    result = _q6(sql)
+    assert result.classification is Classification.MANUAL
+    (note,) = _semantics(result)
+    assert note.startswith(start) and note.endswith(advice), note
+
+
+def test_a_lock_over_a_number_tested_as_a_condition_is_still_judged() -> None:
+    # b.n <> 0 is false for b's NULL row, as b.n is: the join is inner.
+    result = _q6("SELECT a.id FROM t a LEFT JOIN u b ON b.id = a.id WHERE b.n FOR UPDATE")
+    assert "WHERE b.n <> 0 FOR UPDATE" in result.converted_sql
+    assert [w.code for w in result.warnings] == [CODE_ROW_LOCK_OCC]
+
+
+# A view: MySQL 8.0 stores WHERE n, NOT n, n IS TRUE, HAVING COUNT(*) and n AND f resolved --
+# (0 <> n), (0 = n), ((0 <> n) is true) -- and keeps IF(n, ...) and CASE WHEN n bare; MySQL 5.7
+# stores every one bare (live, information_schema.views).
+_VIEW_CONDITIONS = [
+    # MySQL 8.0 and 5.7.
+    ("select if(`t`.`n`,1,0) AS `x` from `shop`.`t` `t`", 'SELECT CASE WHEN "t"."n" <> 0 THEN 1 ELSE 0 END AS "x"'),
+    ("select (case when `t`.`n` then 1 end) AS `x` from `shop`.`t` `t`", '(CASE WHEN "t"."n" <> 0 THEN 1 END) AS "x"'),
+    # MySQL 5.7.
+    ("select `t`.`id` AS `id` from `shop`.`t` `t` where `t`.`n`", 'WHERE "t"."n" <> 0'),
+    ("select `t`.`id` AS `id` from `shop`.`t` `t` where (not(`t`.`n`))", 'WHERE (NOT ("t"."n" <> 0))'),
+    ("select `t`.`id` AS `id` from `shop`.`t` `t` where (`t`.`n` is true)", 'WHERE (("t"."n" <> 0) IS TRUE)'),
+    ("select `t`.`id` AS `id` from `shop`.`t` `t` where (`t`.`n` and `t`.`f`)", 'WHERE (("t"."n" <> 0) AND "t"."f")'),
+    (
+        "select `t`.`n` AS `n`,count(0) AS `c` from `shop`.`t` `t` group by `t`.`n` having count(0)",
+        "HAVING COUNT(0) <> 0",
+    ),
+    (
+        "select `t`.`n` AS `n`,count(0) AS `c` from `shop`.`t` `t` group by `t`.`n` having `c`",
+        "HAVING COUNT(0) <> 0",
+    ),
+]
+
+
+def _view(definition: str, **options):
+    from dsql_migrator.core.converter import SchemaConverter
+    from dsql_migrator.core.models import ViewDef
+
+    view = SchemaConverter().convert_view(
+        ViewDef(name="shop.v", definition=definition), tables=_Q6_TABLES, **options
+    )
+    # The DDL with its whitespace collapsed and none just inside a parenthesis.
+    ddl = re.sub(r"\s+\)", ")", re.sub(r"\(\s+", "(", " ".join(view.target_ddl.split())))
+    return ddl, view
+
+
+@pytest.mark.parametrize("definition, fragment", _VIEW_CONDITIONS)
+def test_a_views_number_tested_as_a_condition_is_written_as_a_test(definition, fragment) -> None:
+    # FAILS WITHOUT THE FIX: left as stored, Apply failed (42804).
+    ddl, view = _view(definition)
+    assert fragment in ddl, ddl
+    assert view.auto_converted and view.warnings == []
+
+
+def test_a_views_condition_mysql_80_resolved_is_left_as_it_is() -> None:
+    ddl, view = _view("select `t`.`id` AS `id` from `shop`.`t` `t` where (0 <> `t`.`n`)")
+    assert 'WHERE (0 <> "t"."n")' in ddl and view.warnings == []
+
+
+def test_a_views_string_tested_as_a_condition_is_review_needed() -> None:
+    # FAILS WITHOUT THE FIX: no note, Apply failed (42804).
+    ddl, view = _view("select `t`.`id` AS `id` from `shop`.`t` `t` where `t`.`s`")
+    assert 'WHERE "t"."s"' in ddl
+    assert [w.message[:40] for w in view.warnings] == ['"t"."s" (a string) is tested as a condit']
+
+
+def test_a_view_over_a_view_tests_another_views_column_as_written() -> None:
+    """Decision 4: another view's column whose type is not read (here: no index of the views)
+    is left as written and unnoted in a view -- a TINYINT(1) one, a boolean on Aurora DSQL,
+    applies as it is. With the inner view typed (mysql_type_index), its TINYINT(1) stays and
+    its integer is tested."""
+    from dsql_migrator.core.converter import mysql_type_index
+    from dsql_migrator.core.models import ViewDef
+
+    inner = ViewDef(
+        name="shop.v1", definition="select `t`.`id` AS `id`,`t`.`n` AS `n`,`t`.`f` AS `flag` from `shop`.`t` `t`"
+    )
+    outer = "select if(`v1`.`flag`,1,0) AS `x`,if(`v1`.`n`,1,0) AS `y` from `shop`.`v1` `v1`"
+    ddl, view = _view(outer)
+    assert 'CASE WHEN "v1"."flag" THEN 1 ELSE 0 END AS "x", CASE WHEN "v1"."n" THEN 1 ELSE 0 END' in ddl
+    assert view.auto_converted and view.warnings == []
+    index = mysql_type_index(_Q6_TABLES, [inner, ViewDef(name="shop.v", definition=outer)])
+    ddl, view = _view(outer, table_index=index)
+    assert 'CASE WHEN "v1"."flag" THEN 1 ELSE 0 END AS "x", CASE WHEN "v1"."n" <> 0 THEN 1 ELSE 0 END' in ddl
+    assert view.auto_converted and view.warnings == []

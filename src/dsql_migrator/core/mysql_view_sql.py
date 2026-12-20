@@ -656,6 +656,9 @@ _NUMERIC_OPERATIONS = (
     exp.BitwiseXor, exp.BitwiseLeftShift, exp.BitwiseRightShift, exp.Abs, exp.Round, exp.Trunc,
     exp.Floor, exp.Ceil, exp.Sign, exp.Pow, exp.Sqrt, exp.Exp, exp.Ln, exp.Log, *_NUMERIC_AGGREGATES,
 )
+# MySQL's &, | and ^ -- over integers an integer on Aurora DSQL too, 0 exactly where MySQL's
+# is (the same bits; a shift past the type's width differs).
+_BITWISE = (exp.BitwiseAnd, exp.BitwiseOr, exp.BitwiseXor)
 # What a left-deep chain of thousands of operators (a + b + c is ((a + b) + c)) is made of:
 # the typing reads walk one in a loop, not a Python frame per operator.
 _CHAINED = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)
@@ -840,6 +843,64 @@ def _integer_literal(node: Optional[exp.Expression]) -> Optional[int]:
     if isinstance(node, exp.Literal) and not node.is_string and re.fullmatch(r"\d+", node.name):
         return int(node.name)
     return None
+
+
+# What a value MySQL tests as a condition, and Aurora DSQL refuses there, is named in its
+# note -- by its kind (:func:`_mysql_kind`) where it is not a string.
+_CONDITION_KIND_NAMES = {
+    "date": "a DATE", "datetime": "a DATETIME", "timestamp": "a TIMESTAMP", "time": "a TIME",
+    "json": "a JSON value", "binary": "a binary string",
+}
+
+
+def _shown_value(value: exp.Expression) -> str:
+    """A value as a note names it: as Aurora DSQL is given it, cut at 60 characters."""
+    shown = value.sql(dialect=_POSTGRES)
+    return shown if len(shown) <= 60 else shown[:57] + "..."
+
+
+def _condition_value_note(name: str, kind: str, declared: Optional[str]) -> str:
+    """The note on ``name``, a value MySQL reads as a number where it tests a condition and
+    Aurora DSQL refuses there (a string, a date, JSON, bytes), of ``kind`` -- an ENUM or a
+    SET by its ``declared`` type: what to write instead."""
+    refused = "and Aurora DSQL refuses it (42804: it needs a boolean)."
+    declared = (declared or "").strip().lower()
+    if re.match(r"enum\s*\(", declared):
+        return (
+            f"{name} (an ENUM) is tested as a condition. MySQL reads it as its position in the "
+            f"list there, true for every value in the list, {refused} Write {name} IS NOT NULL."
+        )
+    if re.match(r"set\s*\(", declared):
+        return (
+            f"{name} (a SET) is tested as a condition. MySQL reads it as the number its members' "
+            f"bits make there, true for any set that is not empty, {refused} Write {name} <> ''."
+        )
+    if kind in ("text", "char"):
+        return (
+            f"{name} (a string) is tested as a condition. MySQL reads it as a number there ('a' "
+            f"is false, '1' true), {refused} Write the test you mean, for example {name} <> '', "
+            f"{name} IS NOT NULL, or (CAST({name} AS NUMERIC) <> 0) where it always holds a number."
+        )
+    return (
+        f"{name} ({_CONDITION_KIND_NAMES.get(kind, 'not a number')}) is tested as a condition. "
+        f"MySQL reads it as a number there, {refused} Write the test you mean, for example "
+        f"{name} IS NOT NULL."
+    )
+
+
+def _untyped_condition_note(names: "Sequence[str]") -> str:
+    """The note on the columns of unknown type a Query Converter statement tests as a
+    condition: a number there fails on Aurora DSQL, a boolean runs."""
+    one = len(names) == 1
+    shown = ", ".join(names[:5]) + (" ..." if len(names) > 5 else "")
+    first = names[0]
+    return (
+        f"{shown} {'is' if one else 'are'} tested as {'a condition' if one else 'conditions'} "
+        f"(WHERE {first}, NOT {first}, {first} IS TRUE), and Aurora DSQL needs a boolean there. "
+        "A TINYINT(1) or BOOLEAN column is one on Aurora DSQL and runs as written. For any other "
+        f"number, write ({first} <> 0), which is true exactly where MySQL's test is. The "
+        "converter writes this itself for a column whose type Evaluation read."
+    )
 
 
 @functools.lru_cache(maxsize=1024)
@@ -2239,8 +2300,11 @@ def _rewrite_mysql_calls(
       NULL as MySQL's; a FLOAT in double precision (its SUM, real * real); ROUND /
       TRUNCATE(x, d) of a FLOAT / DOUBLE in double precision as MySQL computes it, of an
       integer the integer; a TINYINT(1) or a comparison read as a number as its integer, a
-      number assigned to a TINYINT(1) as a boolean; INTERVAL x unit + d as d + INTERVAL x
-      unit;
+      number assigned to a TINYINT(1) as a boolean, a number tested as a condition (WHERE
+      n, NOT n, n AND ..., IF(n, ...), CASE WHEN n, n IS TRUE, HAVING an output name)
+      as (n <> 0) -- TRUE / FALSE for an integer literal -- a string, a date, JSON or bytes
+      there reported (a Query Converter statement's column of unknown type too); INTERVAL
+      x unit + d as d + INTERVAL x unit;
     * GROUP_CONCAT(x) -> STRING_AGG over text (a TINYINT(1) or a comparison as its digit),
       and with DISTINCT x ORDER BY x ->
       ARRAY_TO_STRING(ARRAY_AGG(DISTINCT x ORDER BY x) FILTER (WHERE x IS NOT NULL));
@@ -3119,17 +3183,19 @@ def _rewrite_mysql_calls(
             node.replace(cast)
             cast.set("this", node)
 
-    def as_flag(value: exp.Expression) -> None:
+    def as_flag(value: exp.Expression) -> exp.Expression:
         """A number stored in a TINYINT(1) -- a boolean on Aurora DSQL, which has no cast from
-        an integer to one -- written where it stands: TRUE / FALSE for a literal, else (v <>
-        0)."""
+        an integer to one -- or tested as a condition, written where it stands: TRUE / FALSE
+        for an integer literal, else (v <> 0). Returns what it wrote."""
         literal = _integer_literal(value)
         if literal is not None:
-            value.replace(exp.Boolean(this=literal != 0))
-            return
+            flag: exp.Expression = exp.Boolean(this=literal != 0)
+            value.replace(flag)
+            return flag
         flag = exp.NEQ(this=exp.Null(), expression=exp.Literal.number(0))
         value.replace(flag)
         flag.set("this", exp.Paren(this=value) if isinstance(value, exp.Binary) else value)
+        return flag
 
     for node in [n for n in walked if assigned(n)]:
         if kind_of(node.this) == "boolean" and kind_of(node.expression) == "integer":
@@ -4973,6 +5039,81 @@ def _rewrite_mysql_calls(
                 for value in values:
                     if zone_wall_clock(value):
                         value.replace(_zone_instant(zone, value.copy(), kind_of(value)))
+
+    # MySQL tests a number as a condition -- WHERE qty, NOT qty, qty AND ..., HAVING COUNT(*),
+    # IF(qty, ...), CASE WHEN qty, qty IS TRUE -- true where it is not 0; Aurora DSQL needs a
+    # boolean there (42804). Last, over the values the passes above wrote: a number is written
+    # (v <> 0) -- TRUE / FALSE for an integer literal -- true, false and NULL exactly where
+    # MySQL's test is; a boolean (a TINYINT(1), a predicate) is one already. A string, a date,
+    # JSON or bytes, which MySQL reads as a number there, is reported, and so is a Query
+    # Converter statement's column of unknown type (before Evaluation, or of a table it does
+    # not list); a view's (another view's column) is left as written. A simple CASE's WHEN
+    # values are compared with its operand, no condition.
+    def conditions(slot: exp.Expression) -> "list[Optional[exp.Expression]]":
+        if isinstance(slot, exp.Join):
+            return [slot.args.get("on")]
+        if isinstance(slot, exp.Connector):
+            return [slot.this, slot.expression]
+        if isinstance(slot, exp.Is):
+            return [slot.this] if isinstance(slot.expression, exp.Boolean) else []
+        if isinstance(slot, exp.If) and slot.arg_key == "ifs" and isinstance(slot.parent, exp.Case):
+            return [] if slot.parent.this is not None else [slot.this]
+        return [slot.this]  # WHERE, HAVING, NOT, MySQL's IF()
+
+    # The bare HAVING names (outside an aggregate) MySQL reads as an output -- its documented
+    # preference: a GROUP BY column of the name, else the output -- by the output they name:
+    # each is typed and reported as that output, which inline_having_aliases writes in its
+    # place after this rewrite (HAVING c, written c <> 0, becomes COUNT(*) <> 0).
+    outputs_named: dict = {}
+    for having in nodes(exp.Having):
+        query = having.parent
+        if not isinstance(query, exp.Select) or having.this is None:
+            continue
+        outputs = {
+            item.alias.translate(_ASCII_FOLD_TABLE): item.this
+            for item in reversed(query.expressions) if isinstance(item, exp.Alias)
+        }
+        group = query.args.get("group")
+        for item in group.expressions if group is not None else ():
+            if isinstance(item, exp.Literal) and item.is_int and 0 < int(item.name) <= len(query.expressions):
+                item = query.expressions[int(item.name) - 1].unalias()  # GROUP BY 1
+            if isinstance(item, exp.Column):
+                outputs.pop(item.name.translate(_ASCII_FOLD_TABLE), None)
+        for node in having.this.walk(prune=lambda n: isinstance(n, (exp.Query, exp.AggFunc))):
+            if isinstance(node, exp.Column) and not node.table:
+                output = outputs.get(node.name.translate(_ASCII_FOLD_TABLE))
+                if output is not None:
+                    outputs_named[id(node)] = (node, output)
+
+    untyped: list[str] = []
+    for slot in nodes(exp.Where, exp.Having, exp.Join, exp.Connector, exp.Not, exp.If, exp.Is):
+        for value in conditions(slot):
+            while isinstance(value, exp.Paren):
+                value = value.this
+            if value is None or isinstance(value, (exp.Boolean, exp.Null, exp.Placeholder)):
+                continue
+            named = outputs_named.get(id(value))
+            read = named[1] if named is not None and named[0] is value else value
+            kind = kind_of(read)
+            if kind is None and isinstance(read, _BITWISE):  # WHERE flags & 4
+                kind = "integer" if kind_of(read.this) == kind_of(read.expression) == "integer" else None
+            if kind in _NUMERIC_KINDS:
+                flag = as_flag(value)
+                if isinstance(flag, exp.NEQ) and flag.parent is slot and isinstance(
+                    slot, (exp.Not, exp.Connector, exp.Is)
+                ):
+                    paren = exp.Paren(this=exp.Null())
+                    flag.replace(paren)
+                    paren.set("this", flag)
+            elif kind is not None and kind != "boolean":
+                declared = column_type(read) if column_type is not None and isinstance(read, exp.Column) else None
+                issue(_condition_value_note(_shown_value(read), kind, declared))
+            elif kind is None and isinstance(read, exp.Column) and not view:
+                name = _shown_value(read)
+                if name not in untyped:
+                    untyped.append(name)
+    if untyped:
+        issue(_untyped_condition_note(untyped))
 
     # A call sqlglot does not know stays an Anonymous function and is emitted as written:
     # a MySQL-only function (FIND_IN_SET, UNIX_TIMESTAMP) or a user one -- unless
