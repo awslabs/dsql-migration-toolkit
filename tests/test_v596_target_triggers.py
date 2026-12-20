@@ -10,8 +10,9 @@ Cut over check read the target's triggers and routines through these primitives:
 - ``TARGET_TRIGGERS_QUERY`` is schema-scoped and has no ``tgenabled`` predicate: every user
   trigger comes back with its state, its events (``tgtype``) and its ``pg_get_triggerdef``
   definition, and the callers filter on the client (``TargetTrigger.fires``: 'O' and 'A'
-  fire; 'D' and 'R' never do on Aurora DSQL, verified live; ``fires_on_load`` /
-  ``fires_on_cdc`` add the events each writer's statements fire).
+  fire; 'D' and 'R' never do on Aurora DSQL, verified live; ``fires_on_load`` (INSERT: the
+  load only inserts) and ``fires_on_cdc`` (the sink's upsert and DELETE) add the events each
+  writer's statements fire).
 - ``target_triggers`` is a thin wrapper over ``target_user_triggers`` that keeps only the
   exact (schema, table) pairs asked for, each matched in its stored form (cut to 63 bytes).
 - Every read raises when the target cannot be read (an empty answer would read as "none"),
@@ -187,29 +188,38 @@ def test_only_an_enabled_or_always_trigger_fires(enabled: str, fires: bool) -> N
 
 
 @pytest.mark.parametrize(
-    ("tgtype", "on_load", "on_cdc"),
+    ("tgtype", "on_load", "on_upsert", "on_delete"),
     [
-        (_ROW | _BEFORE | _INSERT, True, True),
-        (_ROW | _UPDATE, True, True),  # INSERT ... ON CONFLICT DO UPDATE fires it
-        (_INSERT, True, True),  # a statement-level trigger fires once per statement
-        (_AIU | _DELETE, True, True),
-        # Full Load only inserts: a DELETE-only trigger never fires during the load, but
-        # CDC's sink applies the source's deletes.
-        (_ROW | _DELETE, False, True),
-        (_BEFORE | _DELETE, False, True),
+        (_ROW | _BEFORE | _INSERT, True, True, False),
+        # Full Load only inserts (a plain INSERT, never ON CONFLICT DO UPDATE): an
+        # UPDATE-only trigger never fires during the load, but the sink's upsert fires it.
+        (_ROW | _UPDATE, False, True, False),
+        (_ROW | _BEFORE | _UPDATE, False, True, False),
+        (_INSERT, True, True, False),  # a statement-level trigger fires once per statement
+        (_AIU, True, True, False),
+        (_AIU | _DELETE, True, True, True),
+        # A DELETE-only trigger never fires during the load either, but CDC's sink applies
+        # the source's deletes.
+        (_ROW | _DELETE, False, False, True),
+        (_BEFORE | _DELETE, False, False, True),
+        (_ROW | _UPDATE | _DELETE, False, True, True),
         # Neither writer truncates (a source TRUNCATE is dead-lettered by the sink).
-        (_TRUNCATE, False, False),
+        (_TRUNCATE, False, False, False),
     ],
 )
 def test_each_writer_fires_only_the_triggers_on_the_events_it_writes(
-    tgtype: int, on_load: bool, on_cdc: bool
+    tgtype: int, on_load: bool, on_upsert: bool, on_delete: bool
 ) -> None:
     enabled = TargetTrigger("app", "orders", "t", "O", "", tgtype)
-    assert (enabled.fires_on_load, enabled.fires_on_cdc) == (on_load, on_cdc)
+    assert (enabled.fires_on_load, enabled.fires_on_upsert, enabled.fires_on_delete) == (
+        on_load, on_upsert, on_delete
+    )
+    assert enabled.fires_on_cdc is (on_upsert or on_delete)
     # A disabled or replica-only trigger fires on neither, whatever its events.
     for state in ("D", "R"):
         off = TargetTrigger("app", "orders", "t", state, "", tgtype)
-        assert (off.fires_on_load, off.fires_on_cdc) == (False, False)
+        assert (off.fires_on_load, off.fires_on_upsert, off.fires_on_delete) == (False,) * 3
+        assert off.fires_on_cdc is False
 
 
 def test_a_delete_only_trigger_read_from_the_target_does_not_fire_on_the_load() -> None:
@@ -225,6 +235,7 @@ def test_a_delete_only_trigger_read_from_the_target_does_not_fire_on_the_load() 
 def test_a_trigger_built_without_its_events_counts_as_firing_on_every_write() -> None:
     trigger = TargetTrigger("app", "orders", "t", "O", "")
     assert trigger.fires_on_load and trigger.fires_on_cdc
+    assert trigger.fires_on_upsert and trigger.fires_on_delete
 
 
 # 64 ASCII characters: MySQL allows it, and Aurora DSQL stores it cut to 63 bytes.

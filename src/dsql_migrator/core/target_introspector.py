@@ -1201,18 +1201,29 @@ class TargetTrigger:
 
     @property
     def fires_on_load(self) -> bool:
-        """Whether Full Load's writes fire it: :attr:`fires`, on INSERT or UPDATE. The load
-        only inserts (a plain INSERT, or INSERT ... ON CONFLICT, whose DO UPDATE fires the
-        UPDATE triggers), so a DELETE- or TRUNCATE-only trigger never fires during it."""
+        """Whether Full Load's writes fire it: :attr:`fires`, on INSERT. The load only
+        inserts: a plain INSERT into a table it recreates, and for an appended one a plain
+        INSERT of the keys the target lacks (never ``ON CONFLICT DO UPDATE``), so an UPDATE-,
+        DELETE- or TRUNCATE-only trigger never fires during it."""
+        return self.fires and bool(self.tgtype & _TRIGGER_TYPE_INSERT)
+
+    @property
+    def fires_on_upsert(self) -> bool:
+        """Whether the CDC sink's upsert (``INSERT … ON CONFLICT DO UPDATE``) fires it:
+        :attr:`fires`, on INSERT or UPDATE."""
         return self.fires and bool(self.tgtype & (_TRIGGER_TYPE_INSERT | _TRIGGER_TYPE_UPDATE))
 
     @property
+    def fires_on_delete(self) -> bool:
+        """Whether the CDC sink's DELETE (a source row's delete) fires it: :attr:`fires`, on
+        DELETE."""
+        return self.fires and bool(self.tgtype & _TRIGGER_TYPE_DELETE)
+
+    @property
     def fires_on_cdc(self) -> bool:
-        """Whether CDC's writes fire it: :attr:`fires`, on INSERT, UPDATE or DELETE. The sink
-        upserts and deletes; a source TRUNCATE is dead-lettered, never applied."""
-        return self.fires and bool(
-            self.tgtype & (_TRIGGER_TYPE_INSERT | _TRIGGER_TYPE_UPDATE | _TRIGGER_TYPE_DELETE)
-        )
+        """Whether CDC's writes fire it: its upsert (:attr:`fires_on_upsert`) or its DELETE
+        (:attr:`fires_on_delete`); a source TRUNCATE is dead-lettered, never applied."""
+        return self.fires_on_upsert or self.fires_on_delete
 
 
 def _schemas_bound(schemas: "Collection[str]") -> "list[str]":

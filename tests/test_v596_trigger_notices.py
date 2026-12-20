@@ -11,11 +11,14 @@ over check build their texts and statements with ``ui.trigger_notices``:
 - one ``ALTER TABLE … DISABLE | ENABLE TRIGGER …;`` text for every screen, quoted only where
   PostgreSQL needs it;
 - only an 'O' or 'A' trigger fires ('R' never does on Aurora DSQL, verified live), and only on
-  an event the writer's statements fire;
+  an event the writer's statements fire: the load only inserts (pinned next to the fact that
+  its two modes issue no UPDATE), and the CDC text says which of the sink's statements fires
+  which trigger;
 - a dropped trigger is re-created enabled from its definition, so a disabled or replica-only
   one is marked, and the notice says when to disable it again;
 - the batch-limit sentences take their number from ``MAX_BATCH_ROWS``, and the Full Load one
-  ("splits the batch into smaller transactions") is pinned next to the fact it states;
+  ("splits the batch into smaller transactions") is pinned next to the fact it states, in
+  both modes Full Load loads with;
 - the activity-log detail names at most 6 triggers and fits ``_MAX_DETAIL_CHARS``.
 
 Pure functions and the in-memory Aurora DSQL double of test_batched_import: no database, no
@@ -34,6 +37,7 @@ from dsql_migrator.core.activity_log import _MAX_DETAIL_CHARS, _safe_detail
 from dsql_migrator.core.batched_import import (
     MAX_BATCH_ROWS,
     BatchedImportOptions,
+    OnConflictMode,
     _is_retryable_load_error,
 )
 from dsql_migrator.core.target_introspector import TargetTrigger
@@ -52,10 +56,17 @@ from dsql_migrator.ui.trigger_notices import (
 )
 from tests.test_batched_import import _FakeSerializationFailure, _FakeStore, _importer, _rows, _table
 
-# pg_trigger.tgtype bits (PostgreSQL's catalog/pg_trigger.h): ROW 1, INSERT 4, DELETE 8,
-# UPDATE 16, TRUNCATE 32.
-_ROW, _INSERT, _DELETE, _UPDATE, _TRUNCATE = 1, 4, 8, 16, 32
+# pg_trigger.tgtype bits (PostgreSQL's catalog/pg_trigger.h): ROW 1, BEFORE 2, INSERT 4,
+# DELETE 8, UPDATE 16, TRUNCATE 32.
+_ROW, _BEFORE, _INSERT, _DELETE, _UPDATE, _TRUNCATE = 1, 2, 4, 8, 16, 32
 _AIU = _ROW | _INSERT | _UPDATE
+
+# The two modes Full Load loads with: a plain INSERT into a table it recreates, and for an
+# appended one a SELECT of the batch's keys then a plain INSERT of the missing ones
+# (_full_load_engine: replaces(name) -> NONE, else SKIP_EXISTING).
+_FULL_LOAD_MODES = (OnConflictMode.NONE, OnConflictMode.SKIP_EXISTING)
+
+_SRC = Path(trigger_notices.__file__).resolve().parents[1]
 
 _ORDERS_DEF = (
     "CREATE TRIGGER orders_audit AFTER INSERT OR UPDATE ON app.orders "
@@ -103,17 +114,60 @@ _LOAD_LIMIT_SENTENCE = (
 # ---------------------------------------------------------------------------
 
 
+def _forbidden_imports(source: str) -> "list[str]":
+    """Each import in ``source`` of NiceGUI or of anything in ``dsql_migrator.ui``: the package
+    itself (``from dsql_migrator.ui import data_migration``), a module in it, or a relative
+    import (``from . import design``, ``from .data_migration import x``)."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                found.append(f"{'.' * node.level}{node.module or ''}")
+                continue
+            modules = [node.module or ""]
+        else:
+            continue
+        for module in modules:
+            if (
+                module.split(".")[0] == "nicegui"
+                or module == "dsql_migrator.ui"
+                or module.startswith("dsql_migrator.ui.")
+            ):
+                found.append(module)
+    return found
+
+
 def test_the_module_imports_no_nicegui() -> None:
     """Schema Conversion and the Data Migration package import it at their top level."""
-    tree = ast.parse(Path(trigger_notices.__file__).read_text(encoding="utf-8"))
-    imported = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            imported.add(node.module or "")
-    assert not any(name.split(".")[0] == "nicegui" for name in imported)
-    assert not any(name.startswith("dsql_migrator.ui.") for name in imported)
+    source = Path(trigger_notices.__file__).read_text(encoding="utf-8")
+    assert _forbidden_imports(source) == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "import nicegui",
+        "from nicegui import ui",
+        "import dsql_migrator.ui",
+        "import dsql_migrator.ui.design",
+        "from dsql_migrator.ui import data_migration",
+        "from dsql_migrator.ui.design import render_notice",
+        "from . import design",
+        "from .data_migration import x",
+    ],
+)
+def test_the_import_guard_catches_every_form_of_a_ui_import(line: str) -> None:
+    assert _forbidden_imports(line) != []
+
+
+def test_the_import_guard_lets_core_imports_through() -> None:
+    assert _forbidden_imports(
+        "from dsql_migrator.core import batched_import\n"
+        "from dsql_migrator.core.target_introspector import TargetTrigger\n"
+        "import dsql_migrator.uiutil\n"
+    ) == []
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +275,53 @@ def test_the_load_fires_no_delete_only_trigger_and_cdc_does() -> None:
     assert firing_triggers([delete_only, truncate_only], writer="cdc") == (delete_only,)
 
 
+@pytest.mark.parametrize("tgtype", [_ROW | _UPDATE, _ROW | _BEFORE | _UPDATE, _UPDATE])
+def test_the_load_fires_no_update_only_trigger_and_cdc_does(tgtype: int) -> None:
+    """A BEFORE UPDATE updated_at trigger (the one Evaluation advises a MySQL source's ON
+    UPDATE column to get) never fires on the load's plain INSERTs: no warning, no log line.
+    The sink's upsert (ON CONFLICT DO UPDATE) does fire it."""
+    on_update = _t("set_updated_at", tgtype=tgtype)
+    assert firing_triggers([on_update], writer="load") == ()
+    assert firing_notice([on_update], writer="load", cdc_migration=False) is None
+    assert firing_notice([on_update], writer="load", cdc_migration=True) is None
+    assert trigger_log_detail([on_update], writer="load", cdc_migration=False) is None
+    assert firing_triggers([on_update], writer="cdc") == (on_update,)
+    assert firing_notice([on_update], writer="cdc", cdc_migration=True) is not None
+    assert trigger_log_detail([on_update], writer="cdc", cdc_migration=True) is not None
+
+
+@pytest.mark.parametrize("mode", _FULL_LOAD_MODES)
+def test_fact_full_load_writes_with_a_plain_insert_never_an_update(mode: OnConflictMode) -> None:
+    """The fact behind "the load fires only INSERT triggers": in both of Full Load's modes the
+    importer sends a plain INSERT (no ON CONFLICT, so no DO UPDATE) and never an UPDATE, even
+    when the target already holds a key the batch carries (an appended table)."""
+    store = _FakeStore()
+    if mode is OnConflictMode.SKIP_EXISTING:
+        store.seed(_rows(1), ["id"])
+    importer = _importer(store, ["id", "name"], ["id"], options=BatchedImportOptions(on_conflict=mode))
+    result = importer.import_rows(_rows(3), _table())
+    assert result.failures == 0
+    assert store.executed_inserts
+    for insert in store.executed_inserts:
+        assert insert.sql_text.lstrip().upper().startswith("INSERT")
+        assert "ON CONFLICT" not in insert.sql_text
+        assert "UPDATE" not in insert.sql_text.upper()
+
+
+def test_fact_no_module_but_the_importer_names_the_upsert_mode() -> None:
+    """Full Load picks NONE or SKIP_EXISTING per table and nothing in the tool asks the importer
+    for DO_UPDATE: if a writer starts to upsert, ``TargetTrigger.fires_on_load`` must count
+    the UPDATE triggers again."""
+    importer = _SRC / "core" / "batched_import.py"
+    naming = sorted(
+        str(path.relative_to(_SRC))
+        for path in _SRC.rglob("*.py")
+        if path != importer
+        and ("DO_UPDATE" in (text := path.read_text(encoding="utf-8")) or '"do-update"' in text)
+    )
+    assert naming == []
+
+
 def test_an_unknown_writer_is_refused() -> None:
     with pytest.raises(ValueError):
         firing_triggers([_t()], writer="validation")
@@ -294,15 +395,20 @@ def test_the_load_warning_states_the_batch_limit_and_its_consequence() -> None:
     assert _LOAD_LIMIT_SENTENCE in body
 
 
-def test_fact_a_batch_aurora_dsql_refuses_as_over_its_row_limit_is_split_not_failed() -> None:
+@pytest.mark.parametrize("mode", _FULL_LOAD_MODES)
+def test_fact_a_batch_aurora_dsql_refuses_as_over_its_row_limit_is_split_not_failed(
+    mode: OnConflictMode,
+) -> None:
     """The fact behind "the load then splits the batch into smaller transactions": Aurora
     DSQL refuses a transaction over its row limit with SQLSTATE 54000 (its quotas page), which
     is not a retryable load error, so the loader binary-splits the batch and each half loads
-    -- nothing fails and nothing is quarantined."""
+    -- nothing fails and nothing is quarantined. In both modes Full Load loads with."""
     assert _is_retryable_load_error(_FakeSerializationFailure(sqlstate="54000")) is False
     store = _FakeStore()
     store.insert_failures = ["54000"]  # the 2-row batch's INSERT is refused once
-    importer = _importer(store, ["id", "name"], ["id"], options=BatchedImportOptions(batch_size=2))
+    importer = _importer(
+        store, ["id", "name"], ["id"], options=BatchedImportOptions(batch_size=2, on_conflict=mode)
+    )
     result = importer.import_rows(_rows(2), _table())
     assert [insert.num_rows for insert in store.executed_inserts] == [1, 1]
     assert sorted(store.rows) == [(0,), (1,)]
@@ -331,6 +437,35 @@ def test_the_cdc_warning_for_one_trigger() -> None:
     assert statements == "ALTER TABLE app.orders DISABLE TRIGGER orders_audit;"
     # The sink falls back to one change per transaction: no "fails" or "splits" clause.
     assert "past that limit" not in body
+
+
+def test_the_cdc_warning_for_a_delete_only_trigger_names_the_deletes() -> None:
+    header, body, statements = firing_notice(
+        [_t("on_delete_audit", tgtype=_ROW | _DELETE)], writer="cdc", cdc_migration=True
+    )
+    assert header == "1 enabled trigger on a table CDC writes"
+    assert body.startswith(
+        "on_delete_audit on app.orders fires on every delete the sink applies. The changes CDC "
+        "streams already hold what the source's triggers did"
+    )
+    assert "upsert" not in body
+    assert "every change" not in body
+    assert statements == "ALTER TABLE app.orders DISABLE TRIGGER on_delete_audit;"
+
+
+@pytest.mark.parametrize(
+    "triggers",
+    [
+        [_t(tgtype=_AIU | _DELETE)],
+        [_t("a"), _t("b", tgtype=_ROW | _DELETE)],
+    ],
+)
+def test_the_cdc_warning_says_a_delete_fires_the_delete_triggers(triggers) -> None:  # noqa: ANN001
+    body = firing_notice(triggers, writer="cdc", cdc_migration=True)[1]
+    assert (
+        " on every change the sink applies (its upsert fires the INSERT and the UPDATE "
+        "triggers, and a delete fires the DELETE ones). The changes CDC streams"
+    ) in body
 
 
 def test_the_cdc_warning_for_several_triggers() -> None:
@@ -468,6 +603,20 @@ def test_the_cdc_log_detail() -> None:
         "orders_audit on app.orders. Disable it (ALTER TABLE … DISABLE TRIGGER …, one "
         "statement at a time) and enable it at cut over, after the final drain."
     )
+
+
+def test_the_cdc_log_detail_for_delete_only_triggers_names_the_deletes() -> None:
+    assert trigger_log_detail(
+        [_t("on_delete_audit", tgtype=_ROW | _DELETE)], writer="cdc", cdc_migration=True
+    ) == (
+        "1 enabled trigger on a table CDC writes fires on every delete the sink applies: "
+        "on_delete_audit on app.orders. Disable it (ALTER TABLE … DISABLE TRIGGER …, one "
+        "statement at a time) and enable it at cut over, after the final drain."
+    )
+    mixed = trigger_log_detail(
+        [_t("a"), _t("b", tgtype=_ROW | _DELETE)], writer="cdc", cdc_migration=True
+    )
+    assert mixed.startswith("2 enabled triggers on tables CDC writes fire on every change the sink")
 
 
 @pytest.mark.parametrize("writer", ["load", "cdc"])

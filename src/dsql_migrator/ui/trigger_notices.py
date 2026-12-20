@@ -13,7 +13,8 @@ with the texts built here, from the triggers
 Only an 'O' (enabled) or 'A' (always) trigger fires: an 'R' (replica only) one never does on
 Aurora DSQL (a session cannot leave the 'origin' replication role, verified live), and a 'D'
 one is disabled. :func:`firing_triggers` also keeps only the triggers on the events the
-writer's statements fire (``TargetTrigger.fires_on_load`` / ``fires_on_cdc``).
+writer's statements fire (``TargetTrigger.fires_on_load`` / ``fires_on_cdc``): the load only
+inserts, and the CDC sink upserts and deletes.
 
 Imports no NiceGUI, so Schema Conversion and the Data Migration package both import it at
 their top level without the package-init cycle a ``ui.data_migration`` import would close.
@@ -119,12 +120,27 @@ def firing_triggers(
     triggers: Iterable[TargetTrigger], *, writer: str
 ) -> "tuple[TargetTrigger, ...]":
     """The triggers the writer's statements fire: enabled ('O' or 'A'; never 'D' or 'R') on
-    an event it writes -- INSERT or UPDATE for the load (``"load"``), INSERT, UPDATE or
-    DELETE for the CDC sink (``"cdc"``)."""
+    an event it writes -- INSERT for the load (``"load"``: a plain INSERT, never
+    ``ON CONFLICT DO UPDATE``), INSERT, UPDATE or DELETE for the CDC sink (``"cdc"``: its
+    upsert and its DELETE)."""
     _check_writer(writer)
     if writer == "load":
         return tuple(trigger for trigger in _unique(triggers) if trigger.fires_on_load)
     return tuple(trigger for trigger in _unique(triggers) if trigger.fires_on_cdc)
+
+
+def _cdc_fired_by(firing: "tuple[TargetTrigger, ...]") -> "tuple[str, str]":
+    """What the sink applies that fires ``firing``, and the parenthesis that says which of its
+    statements fires which: ``("every change", " (its upsert fires the INSERT and the UPDATE
+    triggers…)")``, or ``("every delete", "")`` when each of them fires only on DELETE."""
+    if not any(trigger.fires_on_upsert for trigger in firing):
+        return "every delete", ""
+    deletes = (
+        ", and a delete fires the DELETE ones"
+        if any(trigger.fires_on_delete for trigger in firing)
+        else ""
+    )
+    return "every change", f" (its upsert fires the INSERT and the UPDATE triggers{deletes})"
 
 
 def firing_notice(
@@ -169,13 +185,13 @@ def firing_notice(
             if one
             else f"{len(firing)} enabled triggers on tables CDC writes"
         )
+        applied, which = _cdc_fired_by(firing)
         body = (
-            f"{names} {fires} on every change the sink applies (its upsert fires the INSERT "
-            "and the UPDATE triggers). The changes CDC streams already hold what the source's "
-            "triggers did, so a trigger that fires on them does it again, and its own writes "
-            f"count toward each chunk's {limit}-row transaction. Disable {it} before you "
-            f"start CDC: run {statement} below on Aurora DSQL, {_ONE_AT_A_TIME}, and enable "
-            f"{it} again at cut over, after the final drain."
+            f"{names} {fires} on {applied} the sink applies{which}. The changes CDC streams "
+            "already hold what the source's triggers did, so a trigger that fires on them does "
+            f"it again, and its own writes count toward each chunk's {limit}-row transaction. "
+            f"Disable {it} before you start CDC: run {statement} below on Aurora DSQL, "
+            f"{_ONE_AT_A_TIME}, and enable {it} again at cut over, after the final drain."
         )
     return header, body, disable_statements(firing)
 
@@ -268,8 +284,9 @@ def trigger_log_detail(
         if one
         else f"{len(firing)} enabled triggers on tables CDC writes"
     )
+    applied, _which = _cdc_fired_by(firing)
     return (
-        f"{counted} {fires} on every change the sink applies: {names}. "
+        f"{counted} {fires} on {applied} the sink applies: {names}. "
         f"{disable} and enable {it} at cut over, after the final drain."
     )
 
