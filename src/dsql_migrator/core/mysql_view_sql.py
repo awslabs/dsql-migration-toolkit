@@ -251,7 +251,12 @@ def _regroup_is_tests(tree: exp.Expression) -> exp.Expression:
     the IS test, written ``NOT (x = y) IS NULL``; under the first one of a chain of them
     (``x = y IS NULL IS NULL`` is ``((x = y) IS NULL) IS NULL``). Innermost first, so ``x = y
     = z IS NULL`` is ``((x = y) = z) IS NULL``. Not an assignment (:func:`_is_assignment`),
-    and not through a NOT written before the value (``x = !y IS NULL``)."""
+    and not through a NOT written before the value (``x = !y IS NULL``).
+
+    Then an IS NOT test that is another IS test's operand goes in parentheses: ``y IS NOT
+    NULL IS NULL`` (``x = y IS NOT NULL IS NULL`` too) is ``(y IS NOT NULL) IS NULL``,
+    written ``(NOT y IS NULL) IS NULL``. sqlglot writes it ``NOT y IS NULL IS NULL``, which
+    MySQL and PostgreSQL read as ``NOT ((y IS NULL) IS NULL)``, the opposite result."""
     for node in _innermost_first(tree, *_IS_COMPARISONS):
         if _is_assignment(node):
             continue
@@ -272,6 +277,11 @@ def _regroup_is_tests(tree: exp.Expression) -> exp.Expression:
             node.replace(right)
         node.set("expression", holder.this)
         holder.set("this", exp.Paren(this=node))
+    for test in list(tree.find_all(exp.Not)):
+        if test.meta.get(_IS_NOT) and test.arg_key == "this" and isinstance(test.parent, exp.Is):
+            paren = exp.Paren()
+            test.replace(paren)
+            paren.set("this", test)
     return tree
 
 
@@ -322,7 +332,8 @@ class _MySqlViewDialect(_SqlglotMySQL):
       operand there.
     * A comparison followed by an IS test is the IS test's operand: ``x = y IS NOT NULL`` is
       ``NOT ((x = y) IS NULL)`` (:class:`_IsAfterComparison`). sqlglot binds IS more
-      tightly, ``x = (NOT (y IS NULL))``.
+      tightly, ``x = (NOT (y IS NULL))``. An IS NOT test followed by another IS test is
+      written in parentheses, ``(NOT y IS NULL) IS NULL``.
     Written back as MySQL (the Schema Conversion source pane), each reads as it did."""
 
     class Parser(_IsAfterComparison, _SqlglotMySQL.Parser):

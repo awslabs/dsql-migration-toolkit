@@ -17,6 +17,11 @@ outer (refused; noted ROW_LOCK_OCC before once the columns were typed).
 
 An UPDATE's or an upsert's SET item and a SET statement assign the IS test (``SET f = y IS
 NULL``) and are left as they were.
+
+An IS NOT test followed by another IS test is that test's operand, written in parentheses:
+``x = y IS NOT NULL IS NULL`` is ``((x = y) IS NOT NULL) IS NULL`` on both, written ``(NOT (x
+= y) IS NULL) IS NULL``. Without them, ``NOT (x = y) IS NULL IS NULL`` is ``NOT (((x = y) IS
+NULL) IS NULL)`` there, the opposite result, graded Automatic (``y IS NOT NULL IS NULL`` too).
 """
 
 import pytest
@@ -87,6 +92,27 @@ _BOTH = [
     ),
     # A chain of IS tests: under the first one.
     ("SELECT * FROM t WHERE x = y IS NULL IS NULL", "SELECT * FROM t WHERE (x = y) IS NULL IS NULL"),
+    # An IS NOT test inside the chain, in parentheses: was NOT (x = y) IS NULL IS NULL, NOT
+    # (((x = y) IS NULL) IS NULL) on Aurora DSQL, true where the source is false.
+    (
+        "SELECT * FROM t WHERE x = y IS NOT NULL IS NULL",
+        "SELECT * FROM t WHERE (NOT (x = y) IS NULL) IS NULL",
+    ),
+    (
+        "SELECT * FROM t WHERE x = y IS NOT NULL IS NOT NULL",
+        "SELECT * FROM t WHERE NOT (NOT (x = y) IS NULL) IS NULL",
+    ),
+    (
+        "SELECT * FROM t WHERE x = y IS NOT TRUE IS NULL",
+        "SELECT * FROM t WHERE (NOT (x = y) IS TRUE) IS NULL",
+    ),
+    # Without a comparison too: was NOT y IS NULL IS NULL.
+    ("SELECT * FROM t WHERE y IS NOT NULL IS NULL", "SELECT * FROM t WHERE (NOT y IS NULL) IS NULL"),
+    # The last test of the chain needs none: NOT (((x = y) IS NULL) IS NULL).
+    (
+        "SELECT * FROM t WHERE x = y IS NULL IS NOT NULL",
+        "SELECT * FROM t WHERE NOT (x = y) IS NULL IS NULL",
+    ),
     # A pasted block: each statement.
     (
         "SELECT 1 FROM t WHERE x = y IS NOT NULL; SELECT 2 FROM t WHERE x <> y IS NULL",
@@ -111,6 +137,7 @@ _MYSQL = [
     ),
     # MySQL assigns (x = y) IS NOT NULL (:func:`_mysql_assignments`): was f = x = NOT y IS NULL.
     ("UPDATE t SET f = x = y IS NOT NULL", "UPDATE t SET f = NOT (x = y) IS NULL"),
+    ("UPDATE t SET f = x = y IS NOT NULL IS NULL", "UPDATE t SET f = (NOT (x = y) IS NULL) IS NULL"),
 ]
 
 
@@ -177,6 +204,12 @@ def test_an_upsert_and_a_set_statement_assign_the_is_test() -> None:
         # The assignment of an IS test is still its integer.
         ("UPDATE t SET f = y IS NULL", "UPDATE t SET f = CAST(y IS NULL AS INT)"),
         ("UPDATE t SET f = x = y IS NOT NULL", "UPDATE t SET f = CAST(NOT (x = y) IS NULL AS INT)"),
+        # An IS NOT test inside a chain, in parentheses.
+        (
+            "SELECT * FROM t WHERE x = y IS NOT NULL IS NULL",
+            "SELECT * FROM t WHERE (NOT (x = y) IS NULL) IS NULL",
+        ),
+        ("UPDATE t SET f = y IS NOT NULL IS NULL", "UPDATE t SET f = CAST((NOT y IS NULL) IS NULL AS INT)"),
     ],
 )
 def test_a_typed_comparison_before_is_is_not_cast(sql, converted) -> None:
@@ -207,6 +240,28 @@ def test_the_parse_puts_the_comparison_under_the_is_test(dialect) -> None:
     assert isinstance(condition, exp.Is) and condition.parent is None
     _assert_linked(condition)
     assert condition.sql(dialect="postgres") == "(b.x + 1 = 2) IS FALSE"
+
+
+@pytest.mark.parametrize("dialect", [MYSQL_EXPRESSION_DIALECT, _PostgresQueryDialect])
+@pytest.mark.parametrize(
+    "sql, written",
+    [
+        ("SELECT x = y IS NOT NULL IS NULL", "SELECT (NOT (x = y) IS NULL) IS NULL"),
+        ("SELECT y IS NOT NULL IS NULL", "SELECT (NOT y IS NULL) IS NULL"),
+    ],
+)
+def test_the_parse_puts_an_is_not_test_under_the_next_is_test_in_parentheses(
+    dialect, sql, written
+) -> None:
+    # FAILS WITHOUT THE FIX: written NOT (x = y) IS NULL IS NULL, NOT y IS NULL IS NULL.
+    tree = sqlglot.parse_one(sql, read=dialect)
+    test = tree.expressions[0]
+    assert isinstance(test, exp.Is) and isinstance(test.this, exp.Paren)
+    assert isinstance(test.this.this, exp.Not) and isinstance(test.this.this.this, exp.Is)
+    _assert_linked(tree)
+    assert tree.sql(dialect=dialect) == written
+    # Written back and read again, it is the same tree (the Query Playground's display).
+    assert sqlglot.parse_one(written, read=dialect) == tree
 
 
 def test_a_not_before_the_value_is_not_an_is_not() -> None:
@@ -242,6 +297,8 @@ def _lock_code(result: QueryConversionResult) -> str:
         ("b.x = 1 IS NOT FALSE", "WHERE NOT (b.x = 1) IS FALSE FOR", CODE_ROW_LOCK_REFUSED),
         ("b.x = 1 IS TRUE", "WHERE (b.x = 1) IS TRUE FOR", CODE_ROW_LOCK_OCC),
         ("b.x = 1 IS FALSE", "WHERE (b.x = 1) IS FALSE FOR", CODE_ROW_LOCK_OCC),
+        # (b.x = 1) IS NOT NULL is never NULL: IS NULL over it is no test of b's row.
+        ("b.x = 1 IS NOT NULL IS NULL", "WHERE (NOT (b.x = 1) IS NULL) IS NULL FOR", CODE_ROW_LOCK_REFUSED),
     ],
 )
 def test_a_lock_is_judged_on_the_is_test_over_the_comparison(typed, where, fragment, code) -> None:

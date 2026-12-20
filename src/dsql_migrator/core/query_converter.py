@@ -3756,7 +3756,7 @@ class _PostgresQueryDialect(Postgres):
     line. A string continued on the next line is read as PostgreSQL reads it (see
     :func:`_joined_string_continuations`), and so is a comparison followed by an IS test:
     ``x = y IS NOT NULL`` is ``NOT (x = y) IS NULL`` (:class:`_IsAfterComparison`; sqlglot
-    read ``x = NOT y IS NULL``).
+    read ``x = NOT y IS NULL``), and ``y IS NOT NULL IS NULL`` is ``(NOT y IS NULL) IS NULL``.
 
     A literal is kept as written because its decoded text is ambiguous: sqlglot decodes
     ``\\\\`` to ``\\`` and ``\\b`` / ``\\f`` / ``\\n`` ... to the characters, but keeps ``\\x41``
