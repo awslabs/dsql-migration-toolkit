@@ -3,9 +3,11 @@
 
 """NiceGUI-agnostic schema-apply engine (extracted from ``schema_conversion.py``).
 
-The apply contracts (ApplyMode/ApplyObject/SchemaApplier protocols), the
-OCC-retrying orchestration (``run_schema_apply`` + ``build_apply_objects`` family),
-the AI-candidate selector, and the DSQL applier adapter. Pure domain/apply logic
+The apply contracts (ApplyObject/SchemaApplier protocols; ``ApplyMode`` is
+re-exported from :mod:`dsql_migrator.core.models`, so the screen and the core
+applier share one enum), the OCC-retrying orchestration (``run_schema_apply`` +
+``build_apply_objects`` family), the AI-candidate selector, and the DSQL applier
+adapter. Pure domain/apply logic
 with NO NiceGUI dependency (heavily unit-tested); the screen builder + render
 helpers stay in ``schema_conversion.py``, which re-exports these names so every
 consumer/test import resolves unchanged. One-directional: this module imports
@@ -37,6 +39,7 @@ from dsql_migrator.core.converter import (
     views_in_dependency_order,
 )
 from dsql_migrator.core.models import (
+    ApplyMode,
     AssessmentReport,
     Classification,
     StepStatus,
@@ -129,19 +132,6 @@ from dsql_migrator.core.ddl_text import (  # noqa: F401
 # ---------------------------------------------------------------------------
 # Apply contracts (NiceGUI-agnostic) -- the Task 15 Schema Applier seam
 # ---------------------------------------------------------------------------
-
-
-class ApplyMode(str, Enum):
-    """How to apply a converted object when it already exists on the target.
-
-    - ``SKIP_IF_EXISTS``: leave an existing object untouched (the safe default).
-    - ``REPLACE``: drop and recreate the object. This is destructive and
-      therefore requires an explicit confirmation before it is applied
-      (Requirement 10.6 / Property 12).
-    """
-
-    SKIP_IF_EXISTS = "SKIP_IF_EXISTS"
-    REPLACE = "REPLACE"
 
 
 class ApplyOutcome(str, Enum):
@@ -1372,10 +1362,9 @@ class DsqlSchemaApplier:
         with a ``note`` (an earlier version's copy kept under another name) makes the
         outcome a :class:`NotedApplyOutcome`.
         """
-        from dsql_migrator.core.models import ApplyMode as _CoreMode, ApplyStatus
+        from dsql_migrator.core.models import ApplyStatus
 
         core = self._ensure_core()
-        core_mode = _CoreMode(on_conflict.value)
 
         statements: list[StatementApplyResult] = []
         notes: list[str] = []
@@ -1392,7 +1381,7 @@ class DsqlSchemaApplier:
                     )
                 )
                 continue
-            result = core.apply(ddl, core_mode, confirmed=True)  # type: ignore[attr-defined]
+            result = core.apply(ddl, on_conflict, confirmed=True)  # type: ignore[attr-defined]
             statements.append(
                 StatementApplyResult(
                     label,

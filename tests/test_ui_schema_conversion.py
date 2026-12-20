@@ -818,8 +818,25 @@ def test_dsql_applier_maps_replace_mode_to_core_enum() -> None:
 
     applier.apply_object("orders", ("CREATE TABLE ...",), ApplyMode.REPLACE)
 
-    # The UI ApplyMode is mapped to the core ApplyMode by value.
-    assert core.calls[0][1].value == ApplyMode.REPLACE.value
+    # The screen's ApplyMode IS core's (one enum, re-exported), so the mode the user chose
+    # reaches the core applier as the same member -- the `is` tests there hold.
+    assert core.calls[0][1] is ApplyMode.REPLACE
+
+
+def test_the_ui_apply_mode_is_the_core_enum() -> None:
+    """``ApplyMode`` was defined twice with the same members; ``mode is ApplyMode.REPLACE``
+    between the two classes was silently False. The UI modules now re-export core's."""
+    from dsql_migrator.core import models
+    from dsql_migrator.ui import (
+        schema_conversion,
+        schema_conversion_apply,
+        schema_conversion_report,
+    )
+
+    assert schema_conversion_apply.ApplyMode is models.ApplyMode
+    assert schema_conversion.ApplyMode is models.ApplyMode
+    assert schema_conversion_report.ApplyMode is models.ApplyMode
+    assert schema_conversion_apply.ApplyMode.REPLACE is models.ApplyMode.REPLACE
 
 
 def test_dsql_applier_drop_delegates_to_core_applier() -> None:
