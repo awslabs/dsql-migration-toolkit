@@ -1141,12 +1141,14 @@ def target_column_types(
 
 # Every user trigger on a table in the schemas asked for (target_user_triggers), whatever its
 # state: the callers filter on tgenabled ('O' enabled, 'A' always, 'D' disabled, 'R' replica
-# only; TargetTrigger.fires), so the query has no tgenabled predicate. NOT t.tgisinternal
-# leaves out the triggers PostgreSQL makes for a constraint. pg_get_triggerdef is the CREATE
-# TRIGGER a dropped trigger is re-created from (it carries no enable state). Bounded by the
-# number of user triggers in those schemas.
+# only; TargetTrigger.fires) and on the events in tgtype (TargetTrigger.fires_on_load /
+# fires_on_cdc), so the query has no tgenabled predicate. NOT t.tgisinternal leaves out the
+# triggers PostgreSQL makes for a constraint. pg_get_triggerdef is the CREATE TRIGGER a
+# dropped trigger is re-created from (it carries no enable state). Bounded by the number of
+# user triggers in those schemas.
 TARGET_TRIGGERS_QUERY = (
-    "SELECT n.nspname, c.relname, t.tgname, t.tgenabled, pg_catalog.pg_get_triggerdef(t.oid) "
+    "SELECT n.nspname, c.relname, t.tgname, t.tgenabled, t.tgtype, "
+    "pg_catalog.pg_get_triggerdef(t.oid) "
     "FROM pg_catalog.pg_trigger t "
     "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
@@ -1164,9 +1166,16 @@ TARGET_ROUTINES_QUERY = (
 )
 
 
+# The event bits of pg_trigger.tgtype (PostgreSQL's TRIGGER_TYPE_* in catalog/pg_trigger.h).
+_TRIGGER_TYPE_INSERT = 1 << 2
+_TRIGGER_TYPE_DELETE = 1 << 3
+_TRIGGER_TYPE_UPDATE = 1 << 4
+
+
 @dataclass(frozen=True)
 class TargetTrigger:
-    """One user trigger Aurora DSQL holds, as :data:`TARGET_TRIGGERS_QUERY` reads it."""
+    """One user trigger Aurora DSQL holds, as :data:`TARGET_TRIGGERS_QUERY` reads it. Its
+    schema, table and name are as the catalog stores them (:func:`pg_stored_name`)."""
 
     schema: str
     table: str
@@ -1175,6 +1184,9 @@ class TargetTrigger:
     enabled: str
     # pg_get_triggerdef: the CREATE TRIGGER statement, without a trailing ';'.
     definition: str
+    # pg_trigger.tgtype: the events it fires on (and its timing and level). One built without
+    # it counts as firing on INSERT, UPDATE and DELETE, every event the tool writes.
+    tgtype: int = _TRIGGER_TYPE_INSERT | _TRIGGER_TYPE_DELETE | _TRIGGER_TYPE_UPDATE
 
     @property
     def qualified_table(self) -> str:
@@ -1182,14 +1194,31 @@ class TargetTrigger:
 
     @property
     def fires(self) -> bool:
-        """Whether it fires on a write. An 'R' (ENABLE REPLICA) trigger never does on Aurora
-        DSQL: a session cannot set session_replication_role (0A000), so every session runs
-        as 'origin' (verified live)."""
+        """Whether it is in a state that fires. An 'R' (ENABLE REPLICA) trigger never fires
+        on Aurora DSQL: a session cannot set session_replication_role (0A000), so every
+        session runs as 'origin' (verified live)."""
         return self.enabled in ("O", "A")
+
+    @property
+    def fires_on_load(self) -> bool:
+        """Whether Full Load's writes fire it: :attr:`fires`, on INSERT or UPDATE. The load
+        only inserts (a plain INSERT, or INSERT ... ON CONFLICT, whose DO UPDATE fires the
+        UPDATE triggers), so a DELETE- or TRUNCATE-only trigger never fires during it."""
+        return self.fires and bool(self.tgtype & (_TRIGGER_TYPE_INSERT | _TRIGGER_TYPE_UPDATE))
+
+    @property
+    def fires_on_cdc(self) -> bool:
+        """Whether CDC's writes fire it: :attr:`fires`, on INSERT, UPDATE or DELETE. The sink
+        upserts and deletes; a source TRUNCATE is dead-lettered, never applied."""
+        return self.fires and bool(
+            self.tgtype & (_TRIGGER_TYPE_INSERT | _TRIGGER_TYPE_UPDATE | _TRIGGER_TYPE_DELETE)
+        )
 
 
 def _schemas_bound(schemas: "Collection[str]") -> "list[str]":
-    return sorted({str(schema) for schema in schemas if schema})
+    # The catalog holds a name cut to 63 bytes (a 64-character MySQL name migrates
+    # shortened), so each schema is bound in that stored form.
+    return sorted({pg_stored_name(str(schema)) for schema in schemas if schema})
 
 
 def _read_by_schemas(
@@ -1213,8 +1242,10 @@ def target_user_triggers(
     schemas: "Collection[str]", *, connection_factory: Callable[[], Any]
 ) -> "tuple[TargetTrigger, ...]":
     """Every user trigger on a table in ``schemas`` that Aurora DSQL holds, read now (read-
-    only), enabled or not, with its definition. ONE catalog query over one connection, none
-    when no schema is asked for, bounded by the user triggers in those schemas.
+    only), enabled or not, with its events and definition. Each schema is matched in its
+    stored form (:func:`pg_stored_name`), and the triggers carry the stored names. ONE
+    catalog query over one connection, none when no schema is asked for, bounded by the user
+    triggers in those schemas.
 
     Raises when the target cannot be read: an empty answer would read as "no trigger"."""
     bound = _schemas_bound(schemas)
@@ -1228,8 +1259,9 @@ def target_user_triggers(
             name=str(name),
             enabled=str(enabled),
             definition="" if definition is None else str(definition),
+            tgtype=int(tgtype),
         )
-        for schema, table, name, enabled, definition in rows
+        for schema, table, name, enabled, tgtype, definition in rows
     )
 
 
@@ -1237,25 +1269,28 @@ def target_triggers(
     table_names: "Collection[str]", *, connection_factory: Callable[[], Any]
 ) -> "dict[str, tuple[TargetTrigger, ...]]":
     """``{schema.table: (trigger, ...)}`` of the user triggers on the tables asked for (each
-    name split at its first '.'), enabled or not, read now (read-only). A table with no
-    trigger, or one Aurora DSQL does not hold, is absent, and a name without a schema is not
-    read. ONE catalog query (:func:`target_user_triggers` over the tables' schemas; none when
-    nothing is asked for); only the exact (schema, table) pairs asked for are kept.
+    name split at its first '.'), enabled or not, read now (read-only), keyed by the name
+    asked for. A table with no trigger, or one Aurora DSQL does not hold, is absent, and a
+    name without a schema is not read. ONE catalog query (:func:`target_user_triggers` over
+    the tables' schemas; none when nothing is asked for); only the exact (schema, table)
+    pairs asked for are kept, each matched in its stored form (:func:`pg_stored_name`: a
+    name over 63 bytes is stored cut, and the load's statements reach the table that way).
 
     Raises when the target cannot be read: an empty answer would read as "no trigger"."""
-    wanted: dict[tuple[str, str], str] = {}
+    wanted: dict[tuple[str, str], list[str]] = {}
     for name in table_names:
         schema, dot, table = str(name).partition(".")
         if dot and schema and table:
-            wanted[(schema, table)] = f"{schema}.{table}"
+            asked = wanted.setdefault((pg_stored_name(schema), pg_stored_name(table)), [])
+            if f"{schema}.{table}" not in asked:
+                asked.append(f"{schema}.{table}")
     if not wanted:
         return {}
     found: dict[str, list[TargetTrigger]] = {}
     for trigger in target_user_triggers(
         {schema for schema, _table in wanted}, connection_factory=connection_factory
     ):
-        key = wanted.get((trigger.schema, trigger.table))
-        if key is not None:
+        for key in wanted.get((trigger.schema, trigger.table), ()):
             found.setdefault(key, []).append(trigger)
     return {key: tuple(triggers) for key, triggers in found.items()}
 
@@ -1264,8 +1299,9 @@ def target_routine_names(
     schemas: "Collection[str]", *, connection_factory: Callable[[], Any]
 ) -> "set[tuple[str, str]]":
     """``{(schema, name)}`` of the functions and procedures in ``schemas`` that Aurora DSQL
-    holds, read now (read-only); overloads share one entry. ONE catalog query over one
-    connection, none when no schema is asked for.
+    holds, read now (read-only); overloads share one entry. Each schema is matched in its
+    stored form (:func:`pg_stored_name`), and the names returned are the stored ones. ONE
+    catalog query over one connection, none when no schema is asked for.
 
     Raises when the target cannot be read: an empty answer would read as "none there"."""
     bound = _schemas_bound(schemas)
