@@ -259,21 +259,59 @@ def _longest_batch_wait(attempts: int) -> float:
 _ABOUT_SECONDS = {"en": "about {} s", "ko": "약 {}초", "ja": "約 {} 秒"}
 
 
-@pytest.mark.parametrize("lang", LANGS)
-def test_the_full_load_table_lists_the_batch_retry_budget(lang) -> None:
-    # FAILS WITHOUT THE FIX: 7.2's Full Load table had no row for the per-batch retry
-    # budget, though it is read from the environment and decides when a batch gives up.
+def _batch_retry_row(lang: str) -> str:
+    """7.2's Full Load row for the per-batch retry budget, led by the code's default and
+    bounds."""
     default, low, high = _field_bounds("full_load_occ_max_attempts")
     raw = (MANUAL / lang / "07-performance-and-tuning.md").read_text(encoding="utf-8")
     table = raw.split("\n## 7.2", 1)[1].split("\n### Full Load\n", 1)[1].split("\n### ", 1)[0]
     head = f"| `DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS` | {default} | {low}–{high} | "
     (row,) = [line for line in table.splitlines() if line.startswith(head)]
+    return row
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_full_load_table_lists_the_batch_retry_budget(lang) -> None:
+    # FAILS WITHOUT THE FIX: 7.2's Full Load table had no row for the per-batch retry
+    # budget, though it is read from the environment and decides when a batch gives up.
+    row = _batch_retry_row(lang)
+    default = _field_bounds("full_load_occ_max_attempts")[0]
     wait = _ABOUT_SECONDS[lang].format(round(_longest_batch_wait(default)))
     assert _has(lang, _flat(lang, row), wait), (lang, wait)
     assert "**Retry unfinished tables**" in row, lang
 
 
+_NEW_CONNECTION = {"en": "new connection", "ko": "새 연결", "ja": "新しい接続"}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_batch_retry_row_does_not_say_a_conflict_reconnects(lang) -> None:
+    # FAILS WITHOUT THE FIX (step 15 review): the row said every retry, a 40001 conflict's
+    # included, runs on a new connection. The loader keeps an idle connection after a
+    # conflict and retries on it (tests/test_p4c_keep_connection.py); only XX000 and a lost
+    # connection are reconnected, as 7's "When a write fails" says.
+    from types import SimpleNamespace
+
+    import psycopg
+
+    from dsql_migrator.core.batched_import import _session_survives
+
+    class _Conflict(Exception):
+        sqlstate = "40001"
+
+    idle = SimpleNamespace(
+        closed=False, broken=False,
+        info=SimpleNamespace(transaction_status=psycopg.pq.TransactionStatus.IDLE),
+    )
+    assert _session_survives(_Conflict("OC000"), idle)
+    assert not _has(lang, _flat(lang, _batch_retry_row(lang)), _NEW_CONNECTION[lang]), lang
+
+
 _STACK_NAME = {"en": "<CDC stack name>", "ko": "<CDC 스택 이름>", "ja": "<CDC スタック名>"}
+
+
+def _faq_q29(lang: str) -> str:
+    return _page(lang, "11-customer-faq.md").split("**Q29.", 1)[1].split("**Q30.", 1)[0]
 
 
 @pytest.mark.parametrize("lang", LANGS)
@@ -287,7 +325,7 @@ def test_faq_q29_describes_the_cdc_source_secret_and_its_kms_key(lang) -> None:
     assert "DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID" in (
         AppConfig.model_fields["cdc_secret_kms_key_id"].description
     )
-    q29 = _page(lang, "11-customer-faq.md").split("**Q29.", 1)[1].split("**Q30.", 1)[0]
+    q29 = _faq_q29(lang)
     for fact in (
         f"`{cdc_source_secret_name(_STACK_NAME[lang])}`",
         "**Deploy CDC infrastructure**",
@@ -299,5 +337,84 @@ def test_faq_q29_describes_the_cdc_source_secret_and_its_kms_key(lang) -> None:
         "`kms:CallerAccount`",
         "`kms:ViaService`",
         "`/etc/dsql-migrator.env`",
+    ):
+        assert _has(lang, q29, fact), (lang, fact)
+
+
+# What Q29 says about when the KMS key applies: {days} is the teardown's recovery window.
+_KEY_AT_CREATE = {
+    "en": (
+        "The setting applies only when **Deploy CDC infrastructure** creates the secret",
+        "a secret that already exists keeps its key",
+        "scheduled for deletion less than {days} days ago, because the next deploy restores it",
+        "set the variable before the first **Deploy CDC infrastructure**",
+    ),
+    "ko": (
+        "이 설정은 **Deploy CDC infrastructure**가 시크릿을 새로 만들 때만 적용됩니다",
+        "이미 있는 시크릿은 원래 키를 그대로 쓰며",
+        "삭제를 예약한 지 {days}일이 지나지 않은 시크릿도 다음 배포가 복원하므로",
+        "이 변수는 첫 **Deploy CDC infrastructure** 전에 설정하세요",
+    ),
+    "ja": (
+        "この設定が適用されるのは **Deploy CDC infrastructure** がシークレットを新しく作成するときだけです",
+        "すでにあるシークレットは元のキーのままで",
+        "削除をスケジュールしてから {days} 日たっていないシークレットも、次のデプロイが復元するため",
+        "この変数は最初の **Deploy CDC infrastructure** の前に設定してください",
+    ),
+}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_faq_q29_says_the_kms_key_applies_only_to_a_new_secret(lang) -> None:
+    # FAILS WITHOUT THE FIX (step 15 review): Q29 said the key "is used only when the
+    # secret is created" -- false read literally (every read decrypts with it) -- and never
+    # said that an existing secret keeps its key, nor that one a teardown scheduled for
+    # deletion is restored, old key included, by the next deploy inside the recovery window.
+    import inspect
+
+    from dsql_migrator.core import cdc_deployer
+    from dsql_migrator.core.secrets import delete_source_secret
+
+    from tests.test_secrets import _ensure, _FakeProvisionClient
+
+    # The code first: a new secret gets the key; a scheduled one is restored and only its
+    # value rewritten (the fake's put_secret_value takes no KmsKeyId and has no update).
+    created = _FakeProvisionClient()
+    _ensure(created, kms_key_id="alias/cdc-source")
+    assert created.create_calls[0]["KmsKeyId"] == "alias/cdc-source"
+    restored = _FakeProvisionClient(deletion_pending=True)
+    _ensure(restored, kms_key_id="alias/cdc-source")
+    assert restored.restore_calls and restored.put_calls
+    # The teardown takes delete_source_secret's default recovery window.
+    days = inspect.signature(delete_source_secret).parameters["recovery_window_in_days"].default
+    assert "recovery_window_in_days" not in inspect.getsource(cdc_deployer)
+
+    q29 = _faq_q29(lang)
+    for fact in _KEY_AT_CREATE[lang]:
+        phrase = fact.format(days=days)
+        assert _has(lang, q29, phrase), (lang, phrase)
+
+
+_COOKIE_SECRET = {"en": "cookie-signing secret", "ko": "쿠키 서명 시크릿", "ja": "クッキー署名シークレット"}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_faq_q29_adds_the_ec2_line_without_opening_the_env_file(lang) -> None:
+    # FAILS WITHOUT THE FIX (step 15 review): Q29 said to "add it to /etc/dsql-migrator.env",
+    # so an operator opened the file in an editor or with cat and showed the cookie-signing
+    # secret it also holds, on screen and in the Session Manager log. The deployment guide
+    # appends a line without opening the file; the host's unit reads that file.
+    template = (ROOT / "deploy" / "cloudformation-ec2.yaml").read_text(encoding="utf-8")
+    env_file = template.split("cat > /etc/dsql-migrator.env <<EOF\n", 1)[1].split("EOF\n", 1)[0]
+    assert "DSQL_MIGRATOR_STORAGE_SECRET=" in env_file
+    assert "cat > /etc/systemd/system/dsql-migrator.service" in template
+    assert "EnvironmentFile=/etc/dsql-migrator.env" in template
+
+    q29 = _faq_q29(lang)
+    for fact in (
+        "`echo 'DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID=<key>' | "
+        "sudo tee -a /etc/dsql-migrator.env >/dev/null`",
+        "`sudo systemctl restart dsql-migrator`",
+        _COOKIE_SECRET[lang],
     ):
         assert _has(lang, q29, fact), (lang, fact)

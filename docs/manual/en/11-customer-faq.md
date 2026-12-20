@@ -499,16 +499,23 @@ must hold them**):
 credentials only from Secrets Manager; **Delete CDC infrastructure** schedules it for
 deletion. It is encrypted with the AWS managed key `aws/secretsmanager` unless
 `DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID` names a customer managed KMS key (key ID, ARN or
-alias), which is used only when the secret is created. Neither stack grants access to such
-a key, so its key policy must let the identity the app runs as (yours locally, the host
-role on the EC2 host) use it through Secrets Manager (`kms:GenerateDataKey` and
-`kms:Decrypt`), and let the CDC connectors' role, whose name the CDC stack generates,
-decrypt with it (`kms:Decrypt`). For example, allow both to principals of this account
-(`kms:CallerAccount`) only via `secretsmanager.<region>.amazonaws.com` (`kms:ViaService`),
-as the AWS managed key's own policy does. For a local run, export the variable in the
-shell you start the app from (the app does not read it from `.env`); on the single EC2
-host, add it to `/etc/dsql-migrator.env` and restart the app. The ECS Fargate template has
-no parameter for it. Not tested on a live deployment.
+alias). The setting applies only when **Deploy CDC infrastructure** creates the secret: a
+secret that already exists keeps its key, and so does one that **Delete CDC
+infrastructure** scheduled for deletion less than 7 days ago, because the next deploy
+restores it. So set the variable before the first **Deploy CDC infrastructure**. Neither
+stack grants access to such a key, so its key policy must let the identity the app runs as
+(yours locally, the host role on the EC2 host) use it through Secrets Manager
+(`kms:GenerateDataKey` and `kms:Decrypt`), and let the CDC connectors' role, whose name
+the CDC stack generates, decrypt with it (`kms:Decrypt`). For example, allow both to
+principals of this account (`kms:CallerAccount`) only via
+`secretsmanager.<region>.amazonaws.com` (`kms:ViaService`), as the AWS managed key's own
+policy does. For a local run, export the variable in the shell you start the app from (the
+app does not read it from `.env`); the ECS Fargate template has no parameter for it. On
+the single EC2 host, add the line in an SSM session without opening
+`/etc/dsql-migrator.env`, which also holds the app's cookie-signing secret (an editor or
+`cat` would show it on screen, and in the session log if Session Manager keeps one): run
+`echo 'DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID=<key>' | sudo tee -a /etc/dsql-migrator.env >/dev/null`,
+then `sudo systemctl restart dsql-migrator`. Not tested on a live deployment.
 
 **Q30. Can I run more than one migration / scale the tool horizontally?**
 

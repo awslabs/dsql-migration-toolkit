@@ -497,15 +497,23 @@ Full Load만 쓰는 경우를 포함한 전체 컷오버 절차는
 저장합니다. Debezium 커넥터는 자격증명을 Secrets Manager에서만 읽기 때문입니다.
 **Delete CDC infrastructure**는 이 시크릿의 삭제를 예약합니다. 시크릿은 AWS 관리형 키
 `aws/secretsmanager`로 암호화되며, `DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID`가 고객 관리형 KMS
-키(키 ID, ARN 또는 별칭)를 지정하면 그 키로 암호화됩니다. 이 키는 시크릿을 만들 때만 쓰입니다.
-어느 스택도 그런 키에 대한 권한을 부여하지 않으므로, 키 정책이 앱이 실행되는 신원(로컬에서는
-본인 신원, EC2 호스트에서는 호스트 역할)에게는 Secrets Manager를 통한 사용(`kms:GenerateDataKey`,
+키(키 ID, ARN 또는 별칭)를 지정하면 그 키로 암호화됩니다. 이 설정은 **Deploy CDC
+infrastructure**가 시크릿을 새로 만들 때만 적용됩니다. 이미 있는 시크릿은 원래 키를 그대로 쓰며,
+**Delete CDC infrastructure**가 삭제를 예약한 지 7일이 지나지 않은 시크릿도 다음 배포가 복원하므로
+마찬가지입니다. 그러니 이 변수는 첫 **Deploy CDC infrastructure** 전에 설정하세요. 어느 스택도
+그런 키에 대한 권한을 부여하지 않으므로, 키 정책이 앱이 실행되는 신원(로컬에서는 본인 신원,
+EC2 호스트에서는 호스트 역할)에게는 Secrets Manager를 통한 사용(`kms:GenerateDataKey`,
 `kms:Decrypt`)을, CDC 커넥터 역할(이름은 CDC 스택이 생성)에게는 복호화(`kms:Decrypt`)를 허용해야
 합니다. 예를 들어 AWS 관리형 키 자체의 정책처럼, 이 계정의 보안 주체(`kms:CallerAccount`)에게
 `secretsmanager.<region>.amazonaws.com`을 통한 경우(`kms:ViaService`)에만 둘 다 허용합니다.
 로컬 실행에서는 앱을 시작하는 셸에서 이 변수를 export 하세요(앱은 `.env`에서 이 값을 읽지
-않습니다). 단일 EC2 호스트에서는 `/etc/dsql-migrator.env`에 추가하고 앱을 재시작하세요. ECS
-Fargate 템플릿에는 이를 위한 파라미터가 없습니다. 실제 배포 환경에서는 테스트하지 않았습니다.
+않습니다). ECS Fargate 템플릿에는 이를 위한 파라미터가 없습니다. 단일 EC2 호스트에서는 SSM
+세션에서 `/etc/dsql-migrator.env`를 열지 말고 줄을 추가하세요. 이 파일에는 앱의 쿠키 서명
+시크릿도 들어 있어서, 편집기나 `cat`으로 열면 시크릿이 화면에 나오고, Session Manager가 세션
+로그를 남긴다면 로그에도 남습니다.
+`echo 'DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID=<key>' | sudo tee -a /etc/dsql-migrator.env >/dev/null`을
+실행한 다음 `sudo systemctl restart dsql-migrator`로 앱을 재시작하세요. 실제 배포 환경에서는
+테스트하지 않았습니다.
 
 **Q30. 여러 마이그레이션을 동시에 하거나 도구를 수평 확장할 수 있나요?**
 
