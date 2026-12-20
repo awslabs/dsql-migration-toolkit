@@ -18,7 +18,7 @@ Query Converter가 트랜잭션, 세션 설정, 문자열, 조건을 쓰는 방�
 
 - **`COMMIT AND CHAIN`과 `ROLLBACK AND CHAIN`은 `COMMIT; BEGIN`과 `ROLLBACK; BEGIN`이 됩니다(v0.1.594의 알려진 문제).** MySQL의 `COMMIT RELEASE`는 `COMMIT`이 되며 Review needed(`CONNECTION_RELEASE`)입니다.
 - **MySQL 세션 `SET`을 변환하거나 표시합니다(v0.1.594의 알려진 문제):** `SET NAMES utf8mb4`는 `SET client_encoding = 'UTF8'`이 되고, `sql_mode`는 Review needed(`SESSION_SETTING`)입니다.
-- **PostgreSQL의 `LIKE … ESCAPE E'\\'`와 이어지는 문자열을 변환합니다(v0.1.594의 알려진 문제).** 다음 줄로 이어지는 문자열이나 MySQL의 `'2024-01-' '01'`은 하나의 문자열이 됩니다.
+- **PostgreSQL의 `LIKE … ESCAPE E'\\'`와 이어지는 문자열을 변환합니다(v0.1.594의 알려진 문제).** 다음 줄로 이어지는 일반 문자열이나 MySQL의 `'2024-01-' '01'`은 하나의 문자열이 됩니다.
 - **`IS` 앞의 비교를 묶은 채로 씁니다(v0.1.594의 알려진 문제):** `x = y IS NOT NULL`은 `NOT (x = y) IS NULL`이 되고, 이것이 있는 외부 조인의 행 잠금은 `ROW_LOCK_REFUSED`가 아니라 `ROW_LOCK_OCC`입니다.
 - **조건으로 검사한 MySQL 값(`WHERE qty`)은 Aurora DSQL이 거부했지만(42804), 숫자임을 알면 `qty <> 0`이 되고,** 그렇지 않으면 Review needed(`MYSQL_SEMANTICS`)입니다.
 - **`TINYINT(1) AUTO_INCREMENT` 키는 boolean이 아니라 `bigint`로 읽습니다.**
@@ -28,12 +28,12 @@ Query Converter가 트랜잭션, 세션 설정, 문자열, 조건을 쓰는 방�
 ### 알려진 문제
 
 - **여전히: `text`로 저장한 PostgreSQL `inet` 기본 키는 CDC와 함께 쓸 수 없습니다:** 키는 `inet`으로 두세요.
-- **외부 조인의 MySQL 행 잠금은 `TRIM`이나 상관 `EXISTS`를 거치면 잘못된 `ROW_LOCK_REFUSED`를 받을 수 있습니다.**
+- **외부 조인의 MySQL 행 잠금은 `TRIM`이나 상관 `EXISTS`를 거치면 잘못된 `ROW_LOCK_REFUSED`를 받을 수 있습니다:** 그 조건에 NULL이 아닌 값이 필요하다면 무시하세요.
 - **Evaluation 전에는 대문자로 쓴 예약어를 소문자로 잘못 따옴표에 감쌉니다:** Evaluation을 먼저 실행하세요.
-- **길이 없는 `varchar`를 기반으로 한 PostgreSQL domain은 65,535바이트 한도를 유지합니다.**
+- **길이 없는 `varchar`를 기반으로 한 PostgreSQL domain은 65,535바이트 한도를 유지합니다:** `text`를 기반으로 만드세요.
 - **PostgreSQL 소스에서 Aurora DSQL이 거부하는 `SET`이나 `BEGIN`(`session_replication_role`, `READ COMMITTED`)은 여전히 Automatic입니다:** 그 설정은 빼세요.
 - **여러 설정을 한 번에 하는 MySQL `SET`은 나누지 않고 표시합니다.**
-- **MySQL의 `!y IS NULL`과 Evaluation 전의 `x <=> y = z`는 Aurora DSQL의 우선순위대로 쓰입니다:** 괄호를 넣으세요.
+- **비교나 `IS` 앞의 MySQL `!`(`!x = y`, `!y IS NULL`)와 Evaluation 전의 `x <=> y = z`는 Aurora DSQL의 우선순위대로 쓰입니다:** 괄호를 넣으세요.
 - **`smallint`로 바꾼 `TINYINT(1)`은 여전히 boolean으로 취급됩니다:** `flag <> 0`으로 쓰세요.
 - **MySQL 5.7에서 값만 쓴 `WHERE`는 -0.5와 0.5 사이의 0이 아닌 decimal(double은 ±0.5까지)을 거짓으로 읽지만, `v <> 0`은 참입니다.**
 - **JSON 경로 바로 뒤의 MySQL 문자열 별칭(`attrs->>'$.a' 'a'`)은 경로에 붙습니다(Review needed):** `AS`를 쓰세요.
@@ -43,7 +43,7 @@ Query Converter가 트랜잭션, 세션 설정, 문자열, 조건을 쓰는 방�
 
 ### 문서
 
-- **배포 가이드는 새 앱 스택의 이름을 `dsql-migration-toolkit`으로 합니다.** 기존 스택은 이름을 유지합니다.
+- **배포 가이드는 새 앱 스택의 이름을 `dsql-migration-toolkit`으로 합니다.** 기존 스택은 이름을 유지하며, EC2 호스트의 정리(teardown)는 먼저 스택이 있는지 확인합니다.
 - **매뉴얼이 이 변경 사항을 따르며, PostgreSQL CDC가 소스에서 바꾸는 것을 밝히고 성능 수치의 측정 시기를 적었습니다.** 한국어·일본어 조사 앞의 굵은 글씨가 다시 제대로 표시됩니다.
 
 ### 업그레이드 참고

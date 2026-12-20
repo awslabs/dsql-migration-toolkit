@@ -281,8 +281,9 @@ Raising either is a redeploy: Fargate does not auto-scale a task's memory.
 [DEPLOYMENT.md → Task sizing](../../../deploy/DEPLOYMENT.md#task-sizing--containercpu--containermemory)
 has the full CPU↔memory pairing table.
 
-> **Local runs** read the same environment variables — set them in your shell or `.env`
-> before launching `dsql-migration-toolkit ui`.
+> **Local runs** read the same environment variables — export them in the shell you launch
+> `dsql-migration-toolkit ui` from. The app does not read them from `.env`, which only
+> prefills the **Connect** screen.
 
 ---
 

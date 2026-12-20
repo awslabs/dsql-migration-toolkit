@@ -1351,8 +1351,11 @@ CDC를 배포했다면 **호스트가 살아 있는 동안 먼저** 제거하세
 정리하세요:
 
 ```bash
-aws cloudformation delete-stack --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
-aws cloudformation wait stack-delete-complete --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
+# 이 이름의 스택이 있을 때만 삭제합니다: 없으면 describe-stacks가 실패합니다. 이 확인이
+# 없으면 이름이 틀려도 delete-stack과 그 대기(wait) 명령이 아무것도 삭제하지 않은 채 성공합니다.
+aws cloudformation describe-stacks --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION" >/dev/null \
+  && aws cloudformation delete-stack --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION" \
+  && aws cloudformation wait stack-delete-complete --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
 ```
 
 > [!WARNING]

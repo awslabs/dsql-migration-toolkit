@@ -18,7 +18,7 @@ This release fixes how the Query Converter writes transactions, session settings
 
 - **`COMMIT AND CHAIN` and `ROLLBACK AND CHAIN` become `COMMIT; BEGIN` and `ROLLBACK; BEGIN` (v0.1.594's known issue);** MySQL's `COMMIT RELEASE` becomes `COMMIT`, Review needed (`CONNECTION_RELEASE`).
 - **MySQL session `SET`s are converted or flagged (v0.1.594's known issue):** `SET NAMES utf8mb4` becomes `SET client_encoding = 'UTF8'`, `sql_mode` Review needed (`SESSION_SETTING`).
-- **PostgreSQL's `LIKE … ESCAPE E'\\'` and continued strings are converted (v0.1.594's known issue);** a string continued on the next line, or MySQL's `'2024-01-' '01'`, becomes one string.
+- **PostgreSQL's `LIKE … ESCAPE E'\\'` and continued strings are converted (v0.1.594's known issue);** a plain string continued on the next line, or MySQL's `'2024-01-' '01'`, becomes one string.
 - **A comparison before `IS` stays grouped (v0.1.594's known issue):** `x = y IS NOT NULL` becomes `NOT (x = y) IS NULL`, and its outer-join row lock `ROW_LOCK_OCC`, not `ROW_LOCK_REFUSED`.
 - **A MySQL value tested as a condition (`WHERE qty`), refused by Aurora DSQL (42804), becomes `qty <> 0` when known to be a number,** else Review needed (`MYSQL_SEMANTICS`).
 - **A `TINYINT(1) AUTO_INCREMENT` key is read as `bigint`, not a boolean.**
@@ -28,12 +28,12 @@ This release fixes how the Query Converter writes transactions, session settings
 ### Known issues
 
 - **Still: a PostgreSQL `inet` primary key held as `text` breaks CDC:** keep it `inet`.
-- **A MySQL outer-join row lock can get a false `ROW_LOCK_REFUSED` via `TRIM` or a correlated `EXISTS`.**
+- **A MySQL outer-join row lock can get a false `ROW_LOCK_REFUSED` via `TRIM` or a correlated `EXISTS`:** ignore it if the condition needs a non-NULL value.
 - **Before Evaluation, an upper-case reserved word is wrongly quoted in lower case:** run Evaluation first.
-- **A PostgreSQL domain over a bare `varchar` keeps its 65,535-byte limit.**
+- **A PostgreSQL domain over a bare `varchar` keeps its 65,535-byte limit:** create it over `text`.
 - **From PostgreSQL, a `SET` or `BEGIN` Aurora DSQL refuses (`session_replication_role`, `READ COMMITTED`) stays Automatic:** drop the setting.
 - **A MySQL `SET` of several settings is flagged, not split.**
-- **MySQL's `!y IS NULL`, and `x <=> y = z` before Evaluation, keep Aurora DSQL's precedence:** parenthesize them.
+- **MySQL's `!` before a comparison or `IS` (`!x = y`, `!y IS NULL`), and `x <=> y = z` before Evaluation, keep Aurora DSQL's precedence:** parenthesize them.
 - **A `TINYINT(1)` changed to `smallint` still reads as a boolean:** write `flag <> 0`.
 - **On MySQL 5.7, a bare `WHERE` reads a nonzero decimal between -0.5 and 0.5 (a double up to ±0.5) as false, `v <> 0` as true.**
 - **A MySQL string alias after a JSON path (`attrs->>'$.a' 'a'`) joins the path (Review needed):** write `AS`.
@@ -43,7 +43,7 @@ This release fixes how the Query Converter writes transactions, session settings
 
 ### Documentation
 
-- **The deployment guide names a new app stack `dsql-migration-toolkit`;** existing stacks keep their names.
+- **The deployment guide names a new app stack `dsql-migration-toolkit`;** existing stacks keep their names, and the EC2 host's teardown first checks that the stack exists.
 - **The manual follows these changes, names what PostgreSQL CDC changes on the source and dates its performance figures;** Korean and Japanese bold displays correctly again.
 
 ### Upgrade notes

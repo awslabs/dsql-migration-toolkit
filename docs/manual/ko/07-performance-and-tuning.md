@@ -256,8 +256,9 @@ CPU↔메모리 짝 표는
 [DEPLOYMENT.ko.md → 태스크 사이징](../../../deploy/DEPLOYMENT.ko.md#태스크-사이징--containercpu--containermemory)을
 참고하세요.
 
-> **로컬 실행**도 동일 환경 변수를 읽습니다 — `dsql-migration-toolkit ui` 실행 전 셸이나 `.env`에
-> 설정하세요.
+> **로컬 실행**도 동일 환경 변수를 읽습니다 — `dsql-migration-toolkit ui`를 실행하는 셸에서
+> export 하세요. 앱은 이 값을 `.env`에서 읽지 않습니다. `.env`는 **Connect** 화면을 미리 채우는 데만
+> 쓰입니다.
 
 ---
 

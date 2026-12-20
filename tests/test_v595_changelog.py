@@ -23,6 +23,9 @@ the code fails here rather than leaving the entry wrong.
   parse error.
 * Documentation: the manual bullet names what PostgreSQL CDC changes on the source, which
   10.4 lists.
+* Final review follow-up: the ``!`` line names ``!`` before a comparison, the continued-string
+  bullet says a plain string, the two carried-over known issues keep what to do, and the
+  guide bullet names the EC2 host's teardown check.
 """
 
 from __future__ import annotations
@@ -378,3 +381,82 @@ def test_the_manual_names_what_postgresql_cdc_changes_on_the_source() -> None:
 def test_the_manual_bullet_names_the_source_changes(language: str) -> None:
     docs = _section(language, _DOCS)
     assert _SOURCE_WRITES[language] in docs, language
+
+
+# -- 5. Final review follow-up ---------------------------------------------------------------
+
+
+def test_mysql_not_before_any_comparison_keeps_its_precedence() -> None:
+    # MySQL reads !x = y as (!x) = y (live, P-5: !2 = 1 is 0, NOT 2 = 1 is 1); the converter
+    # writes NOT x = y, Automatic, typed or not -- so the known issue names the comparison too.
+    typed = _typed(("x", "int"), ("y", "int"))
+    for kwargs in ({}, {"column_types": typed}):
+        result = _convert("SELECT !x = y FROM t", **kwargs)
+        assert result.converted_sql == "SELECT NOT x = y FROM t"
+        assert result.classification is Classification.AUTO
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_precedence_line_names_not_before_a_comparison(language: str) -> None:
+    # FAILS WITHOUT THE FIX (final review, finding 7): only `!y IS NULL` was named.
+    line = _bullet(_section(language, _KNOWN), "`!y IS NULL`")
+    assert "`!x = y`" in line and "`IS`" in line, language
+
+
+# How each language says "a plain string" in the continued-string bullet.
+_PLAIN_STRING = {
+    "en": "a plain string continued", "ko": "이어지는 일반 문자열", "ja": "続く通常の文字列",
+}
+
+
+def test_a_continued_escape_string_keeps_its_line_break() -> None:
+    # Only a plain string becomes one; an E'' / U&'' one is copied with its line break.
+    assert _convert("SELECT 'a'\n'b'", SourceType.POSTGRES).converted_sql == "SELECT 'ab'"
+    for sql in ("SELECT E'a'\n'b'", "SELECT U&'a'\n'b'"):
+        result = _convert(sql, SourceType.POSTGRES)
+        assert result.converted_sql == sql
+        assert result.classification is Classification.AUTO
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_continued_string_bullet_says_a_plain_string(language: str) -> None:
+    # FAILS WITHOUT THE FIX (final review, finding 8): "a string continued on the next line".
+    bullet = _bullet(_section(language, _FIXED), "`'2024-01-' '01'`")
+    assert _PLAIN_STRING[language] in bullet, language
+
+
+# The action each carried-over known issue ends with, as v0.1.594 gave it.
+_KEPT_ACTIONS = {
+    "en": (
+        ("65,535", "create it over `text`"),
+        ("`TRIM`", "ignore it if the condition needs a non-NULL value"),
+    ),
+    "ko": (("65,535", "`text`를 기반으로 만드세요"), ("`TRIM`", "NULL이 아닌 값이 필요하다면 무시하세요")),
+    "ja": (
+        ("65,535", "`text` を基にして作成してください"),
+        ("`TRIM`", "NULL でない値が必要なら、無視してください"),
+    ),
+}
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_carried_over_known_issues_keep_what_to_do(language: str) -> None:
+    # FAILS WITHOUT THE FIX (final review, finding 9): the trim dropped both actions.
+    known = _section(language, _KNOWN)
+    for marker, action in _KEPT_ACTIONS[language]:
+        assert action in _bullet(known, marker), (language, marker)
+
+
+# How each language says the EC2 host's teardown first checks that the stack exists.
+_EC2_TEARDOWN = {
+    "en": "the EC2 host's teardown first checks that the stack exists",
+    "ko": "EC2 호스트의 정리(teardown)는 먼저 스택이 있는지 확인합니다",
+    "ja": "EC2 ホストの解体は、まずスタックがあることを確認します",
+}
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_guide_bullet_names_the_ec2_teardown_check(language: str) -> None:
+    # The fact: tests/test_docs_stack_names.py runs the guide's block against a stub aws.
+    bullet = _bullet(_section(language, _DOCS), "`dsql-migration-toolkit`")
+    assert _EC2_TEARDOWN[language] in bullet, language

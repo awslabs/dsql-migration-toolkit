@@ -18,7 +18,7 @@ Query Converter によるトランザクション、セッションの設定、�
 
 - **`COMMIT AND CHAIN` と `ROLLBACK AND CHAIN` は `COMMIT; BEGIN` と `ROLLBACK; BEGIN` になります (v0.1.594 の既知の問題)。** MySQL の `COMMIT RELEASE` は `COMMIT` になり、Review needed (`CONNECTION_RELEASE`) です。
 - **MySQL のセッションの `SET` を変換するか、フラグするようになりました (v0.1.594 の既知の問題):** `SET NAMES utf8mb4` は `SET client_encoding = 'UTF8'` になり、`sql_mode` は Review needed (`SESSION_SETTING`) です。
-- **PostgreSQL の `LIKE … ESCAPE E'\\'` と次の行に続く文字列を変換するようになりました (v0.1.594 の既知の問題)。** 次の行に続く文字列や MySQL の `'2024-01-' '01'` は 1 つの文字列になります。
+- **PostgreSQL の `LIKE … ESCAPE E'\\'` と次の行に続く文字列を変換するようになりました (v0.1.594 の既知の問題)。** 次の行に続く通常の文字列や MySQL の `'2024-01-' '01'` は 1 つの文字列になります。
 - **`IS` の前の比較をまとめたまま書くようになりました (v0.1.594 の既知の問題):** `x = y IS NOT NULL` は `NOT (x = y) IS NULL` になり、これを含む外部結合の行ロックは `ROW_LOCK_REFUSED` ではなく `ROW_LOCK_OCC` です。
 - **条件として調べる MySQL の値 (`WHERE qty`) は Aurora DSQL に拒否されていましたが (42804)、数値だとわかれば `qty <> 0` になり、** そうでなければ Review needed (`MYSQL_SEMANTICS`) です。
 - **`TINYINT(1) AUTO_INCREMENT` のキーは、boolean ではなく `bigint` として読むようになりました。**
@@ -28,12 +28,12 @@ Query Converter によるトランザクション、セッションの設定、�
 ### 既知の問題
 
 - **引き続き: `text` として保存した PostgreSQL の `inet` の主キーは、CDC と組み合わせて使えません:** キーは `inet` のままにしてください。
-- **外部結合の MySQL の行ロックは、`TRIM` や相関のある `EXISTS` を通ると、誤って `ROW_LOCK_REFUSED` を受けることがあります。**
+- **外部結合の MySQL の行ロックは、`TRIM` や相関のある `EXISTS` を通ると、誤って `ROW_LOCK_REFUSED` を受けることがあります:** その条件に NULL でない値が必要なら、無視してください。
 - **Evaluation の前は、大文字で書いた予約語を誤って小文字で引用符で囲みます:** 先に Evaluation を実行してください。
-- **長さのない `varchar` を基にした PostgreSQL の domain は、65,535 バイトの上限を保ちます。**
+- **長さのない `varchar` を基にした PostgreSQL の domain は、65,535 バイトの上限を保ちます:** `text` を基にして作成してください。
 - **PostgreSQL のソースで Aurora DSQL が拒否する `SET` や `BEGIN` (`session_replication_role`、`READ COMMITTED`) は、引き続き Automatic です:** その設定は外してください。
 - **複数の設定をまとめた MySQL の `SET` は、分割せずにフラグします。**
-- **MySQL の `!y IS NULL` と、Evaluation の前の `x <=> y = z` は、Aurora DSQL の優先順位のまま書かれます:** 括弧を付けてください。
+- **比較や `IS` の前の MySQL の `!` (`!x = y`、`!y IS NULL`) と、Evaluation の前の `x <=> y = z` は、Aurora DSQL の優先順位のまま書かれます:** 括弧を付けてください。
 - **`smallint` に変えた `TINYINT(1)` は、引き続き boolean とみなされます:** `flag <> 0` と書いてください。
 - **MySQL 5.7 では、値だけを書いた `WHERE` は -0.5 と 0.5 の間の 0 でない decimal (double は ±0.5 まで) を偽と読みますが、`v <> 0` は真です。**
 - **JSON パスの直後にある MySQL の文字列の別名 (`attrs->>'$.a' 'a'`) はパスに結合されます (Review needed):** `AS` を使ってください。
@@ -43,7 +43,7 @@ Query Converter によるトランザクション、セッションの設定、�
 
 ### ドキュメント
 
-- **デプロイガイドは、新しいアプリスタックを `dsql-migration-toolkit` と名付けます。** 既存のスタックは名前を保ちます。
+- **デプロイガイドは、新しいアプリスタックを `dsql-migration-toolkit` と名付けます。** 既存のスタックは名前を保ち、EC2 ホストの解体は、まずスタックがあることを確認します。
 - **マニュアルはこれらの変更に合わせて更新され、PostgreSQL の CDC がソースで変更するものを示し、性能の数値を測定した時期を記しました。** 韓国語と日本語の助詞の前の太字が、再び正しく表示されます。
 
 ### アップグレードの注意

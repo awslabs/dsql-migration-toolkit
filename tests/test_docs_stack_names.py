@@ -406,3 +406,57 @@ def test_teardown_stops_when_it_cannot_read_the_stack(tmp_path: Path, delete_ecr
     assert _ops(calls) == [_DESCRIBE]
     assert _DENIED in run.stderr
     assert f"could not read stack {_APP} in {_REGION}: nothing deleted" in run.stderr
+
+
+# ---------------------------------------------------------------------------
+# The single EC2 host's teardown block (6. Teardown), against the same stub aws
+# ---------------------------------------------------------------------------
+
+
+def _ec2_teardown_block(name: str) -> str:
+    """The guide's fenced bash block that deletes the EC2 host stack."""
+    (block,) = [
+        block for block in _FENCED_BASH.findall(_section(_guide(name), "### 6. Teardown"))
+        if "stack-delete-complete" in block
+    ]
+    return block
+
+
+def _run_block(tmp_path: Path, block: str, *, stack: str) -> tuple[int, list[list[str]]]:
+    bash = shutil.which("bash")
+    assert bash is not None
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "aws").write_text(_STUB_AWS)
+    (bin_dir / "aws").chmod(0o755)
+    log = tmp_path / "calls.log"
+    log.write_text("")
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin", "HOME": str(tmp_path),
+        "STUB_LOG": str(log), "STUB_STACK": stack, "STUB_DELETED": "null", "AWS_REGION": _REGION,
+    }
+    run = subprocess.run(
+        [bash, "-c", block], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        check=False,
+    )
+    return run.returncode, [line.split("\t")[1:] for line in log.read_text().splitlines()]
+
+
+@needs_bash
+@pytest.mark.parametrize("name", _GUIDES)
+def test_the_ec2_teardown_deletes_nothing_for_a_name_no_stack_has(
+    tmp_path: Path, name: str
+) -> None:
+    # FAILS WITHOUT THE FIX: the block ran delete-stack and its waiter for a name no stack has
+    # -- an EC2 host stack from an earlier guide is mysql-dsql-migrator-ec2 -- both exited 0,
+    # and the host kept running (final review, finding 5).
+    block = _ec2_teardown_block(name)
+    code, calls = _run_block(tmp_path, block, stack="missing")
+    assert code != 0, name
+    assert _ops(calls) == [_DESCRIBE], name
+    assert _arg(calls[0], "--stack-name") == _EC2
+    # A stack of that name is deleted, then waited for.
+    code, calls = _run_block(tmp_path, block, stack="present")
+    assert code == 0, name
+    assert _ops(calls) == [_DESCRIBE, _DELETE, _WAIT], name
+    assert {_arg(call, "--stack-name") for call in calls} == {_EC2}

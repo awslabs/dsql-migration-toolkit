@@ -2920,8 +2920,9 @@ def _rewrite_session_settings(
             written = f"SET {item.sql(dialect=MYSQL_EXPRESSION_DIALECT)}"
             if kind in ("NAMES", "CHARACTER SET"):
                 charset, collate = item.this, item.args.get("collate")
+                # A word, a string or a backquoted name (SET NAMES `utf8mb4`): one to MySQL.
                 if not (
-                    isinstance(charset, (exp.Var, exp.Literal))
+                    isinstance(charset, (exp.Var, exp.Literal, exp.Identifier))
                     and charset.name.lower() in _MYSQL_UTF8
                 ):
                     note(
@@ -3613,7 +3614,19 @@ class _SavepointStatements:
         savepoint = statement.args.get("savepoint") if isinstance(statement, exp.Rollback) else None
         if isinstance(savepoint, exp.Identifier):
             statement.set("savepoint", self._savepoint_name(savepoint))
+        if isinstance(statement, (exp.Commit, exp.Rollback, exp.Transaction)):
+            self._drop_repeated_keyword_comments(statement, self._tokens[start])
         return statement
+
+    @staticmethod
+    def _drop_repeated_keyword_comments(statement: exp.Expression, keyword) -> None:
+        """sqlglot gives a COMMIT / ROLLBACK / BEGIN its keyword's comments twice when nothing
+        follows the keyword (``COMMIT /* x */`` wrote ``COMMIT /* x */ /* x */``): the statement
+        takes them, and so does the node built at that token. The second copy is dropped."""
+        own = list(keyword.comments or ())
+        comments = list(statement.comments or ())
+        if own and comments[: len(own)] == own and comments[len(own) : 2 * len(own)] == own:
+            statement.comments = comments[len(own) :]
 
 
 # Where MySQL's grammar reads exactly one quoted string, not a run of them: a typed temporal

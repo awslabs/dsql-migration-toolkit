@@ -31,7 +31,9 @@ in the Query Converter and in a MySQL view's conversion alike; a TINYINT(1) is a
 Aurora DSQL and is left as it is. A Query Converter column of unknown type, and a string, a
 date, JSON, an ENUM or a SET, are left as written and graded Review needed. Arithmetic, a
 numeric function or aggregate of a column of unknown type is written ``(v <> 0)``: it is never
-a boolean on Aurora DSQL.
+a boolean on Aurora DSQL. MIN / MAX are of their argument's type: MIN / MAX of a column of
+unknown type is left as written and graded Review needed, as the column is. A USING / NATURAL
+join's column, unqualified, has the type its sources agree on.
 """
 
 import re
@@ -475,15 +477,103 @@ def test_a_having_count_alias_needs_no_column_types() -> None:
         ("SELECT id FROM t WHERE NOT (qty * 2)", "SELECT id FROM t WHERE NOT ((qty * 2) <> 0)"),
         ("SELECT id FROM t WHERE -qty", "SELECT id FROM t WHERE -qty <> 0"),
         ("SELECT id FROM t GROUP BY id HAVING SUM(qty)", "SELECT id FROM t GROUP BY id HAVING SUM(qty) <> 0"),
+        # MIN / MAX are of their argument's type: of arithmetic a number, and arithmetic of
+        # one of a column of unknown type is arithmetic of a value of unknown type.
         (
-            "SELECT id FROM t GROUP BY id HAVING AVG(qty) AND MAX(qty)",
-            "SELECT id FROM t GROUP BY id HAVING (AVG(qty) <> 0) AND (MAX(qty) <> 0)",
+            "SELECT id FROM t GROUP BY id HAVING AVG(qty) AND MAX(qty + 1)",
+            "SELECT id FROM t GROUP BY id HAVING (AVG(qty) <> 0) AND (MAX(qty + 1) <> 0)",
+        ),
+        (
+            "SELECT id FROM t GROUP BY id HAVING MIN(DISTINCT -qty)",
+            "SELECT id FROM t GROUP BY id HAVING MIN(DISTINCT -qty) <> 0",
+        ),
+        (
+            "SELECT id FROM t GROUP BY id HAVING MAX(qty) + 1",
+            "SELECT id FROM t GROUP BY id HAVING (MAX(qty) + 1) <> 0",
         ),
     ],
 )
 def test_arithmetic_of_a_column_of_unknown_type_is_written_as_a_test(sql, converted) -> None:
     # FAILS WITHOUT THE FIX: left as written, Automatic (42804 on Aurora DSQL).
     _assert_auto(_q6(sql, typed=False), converted)
+
+
+# MIN / MAX return their argument's type (MAX(name) a string, MIN(created_at) a date): of a
+# column of unknown type, they were written (v <> 0), Automatic -- 42883 on Aurora DSQL for a
+# string or a date (text <> integer), and not MySQL's test of a string anyway. They are left
+# as written and graded Review needed, as the column alone is (final review, finding 1).
+# (sql, with Evaluation's types, the conversion -- None: as written -- and the value named).
+_UNTYPED_EXTREMES = [
+    # A table Evaluation does not list.
+    ("SELECT g FROM other GROUP BY g HAVING MAX(name)", True, None, "MAX(name)"),
+    # Before Evaluation.
+    ("SELECT g FROM t GROUP BY g HAVING MIN(created_at)", False, None, "MIN(created_at)"),
+    # A HAVING name, written in.
+    (
+        "SELECT g, MAX(name) AS m FROM other GROUP BY g HAVING m",
+        True,
+        "SELECT g, MAX(name) AS m FROM other GROUP BY g HAVING MAX(name)",
+        "MAX(name)",
+    ),
+    (
+        "SELECT IF(MAX(dt), 1, 0) FROM t2",
+        False,
+        "SELECT CASE WHEN MAX(dt) THEN 1 ELSE 0 END FROM t2",
+        "MAX(dt)",
+    ),
+    ("SELECT g FROM t2 GROUP BY g HAVING NOT MAX(DISTINCT (dt))", False, None, "MAX(DISTINCT (dt))"),
+]
+
+
+@pytest.mark.parametrize("sql, typed, converted, shown", _UNTYPED_EXTREMES)
+def test_min_or_max_of_a_column_of_unknown_type_is_review_needed(
+    sql, typed, converted, shown
+) -> None:
+    # FAILS WITHOUT THE FIX: written MAX(name) <> 0 (MIN(created_at) <> 0, ...), Automatic.
+    result = _q6(sql, typed=typed)
+    assert result.converted_sql == (converted or sql)
+    assert result.classification is Classification.MANUAL
+    (note,) = _semantics(result)
+    assert note == (
+        f"{shown} is tested as a condition, and Aurora DSQL needs a boolean there. MIN and MAX "
+        f"return their column's type: for a number, write ({shown} <> 0), which is true exactly "
+        "where MySQL's test is, and for a string or a date the test you mean. The converter "
+        "writes this itself for a column whose type Evaluation read."
+    )
+
+
+def test_min_or_max_of_a_typed_column_is_read_as_the_column() -> None:
+    # Evaluation's types: of an int a number, of a string the string's note.
+    _assert_auto(
+        _q6("SELECT n FROM t GROUP BY n HAVING MAX(n)"), "SELECT n FROM t GROUP BY n HAVING MAX(n) <> 0"
+    )
+    result = _q6("SELECT n FROM t GROUP BY n HAVING MAX(s)")
+    assert result.converted_sql == "SELECT n FROM t GROUP BY n HAVING MAX(s)"
+    (note,) = _semantics(result)
+    assert note.startswith("MAX(s) (a string) is tested as a condition."), note
+
+
+def test_min_and_max_of_columns_of_unknown_type_share_a_note_beside_the_columns_one() -> None:
+    sql = "SELECT g FROM other GROUP BY g HAVING MAX(name) AND MIN(x) AND active AND MAX(name)"
+    result = _q6(sql)
+    assert result.converted_sql == sql
+    column, extremes = _semantics(result)
+    assert column.startswith(
+        "active is tested as a condition (WHERE active, NOT active, active IS TRUE)"
+    )
+    assert extremes.startswith("MAX(name), MIN(x) are tested as conditions, and Aurora DSQL needs")
+    assert "write (MAX(name) <> 0)" in extremes
+
+
+def test_a_views_min_or_max_of_another_views_column_is_left_as_written() -> None:
+    # Decision 4: a view's value of unknown type is left as written and unnoted -- was MAX(...)
+    # <> 0, Automatic.
+    ddl, view = _view(
+        "select max(`v1`.`created_at`) AS `m` from `shop`.`v1` `v1` group by `v1`.`id` "
+        "having max(`v1`.`created_at`)"
+    )
+    assert 'HAVING MAX("v1"."created_at")' in ddl and "<> 0" not in ddl, ddl
+    assert view.auto_converted and view.warnings == []
 
 
 def test_a_group_by_alias_tested_in_having_is_read_as_what_it_names() -> None:
@@ -533,6 +623,62 @@ def test_a_column_of_unknown_type_is_named_once_and_by_the_having_output() -> No
     result = _q6("SELECT active AS a FROM t GROUP BY id HAVING a; SELECT id FROM t WHERE active")
     (note,) = _semantics(result)
     assert note.startswith("active is tested as a condition (WHERE active, NOT active, active IS TRUE)")
+
+
+# A USING / NATURAL join's column, unqualified, is the one column MySQL makes of its sources'
+# columns of that name: of the type they agree on (final review, finding 3). It was read as
+# a column of unknown type -- left as written, Review needed, with a note saying Evaluation
+# had not read a type it had.
+@pytest.mark.parametrize(
+    "sql, converted",
+    [
+        ("SELECT * FROM t JOIN u USING (n) WHERE n", "SELECT * FROM t JOIN u USING (n) WHERE n <> 0"),
+        (
+            "SELECT * FROM t LEFT JOIN u USING (id, n) WHERE NOT n",
+            "SELECT * FROM t LEFT JOIN u USING (id, n) WHERE NOT (n <> 0)",
+        ),
+        ("SELECT * FROM t NATURAL JOIN u WHERE n", "SELECT * FROM t NATURAL JOIN u WHERE n <> 0"),
+        (
+            "SELECT * FROM (t JOIN u USING (n)) WHERE n",
+            "SELECT * FROM (t JOIN u USING (n)) WHERE n <> 0",
+        ),
+        (
+            "SELECT n FROM t JOIN u USING (n) GROUP BY n HAVING n",
+            "SELECT n FROM t JOIN u USING (n) GROUP BY n HAVING n <> 0",
+        ),
+        # The other passes read its type too, as t.n's.
+        (
+            "SELECT CONCAT(n, 'x') FROM t JOIN u USING (n)",
+            "SELECT CAST(n AS TEXT) || 'x' FROM t JOIN u USING (n)",
+        ),
+    ],
+)
+def test_a_using_joins_column_has_the_type_its_sources_agree_on(sql, converted) -> None:
+    # FAILS WITHOUT THE FIX: n left as written, Review needed (the untyped note).
+    _assert_auto(_q6(sql), converted)
+
+
+def test_a_column_two_sources_hold_outside_using_or_of_two_types_is_still_unknown() -> None:
+    # Not in the USING list: MySQL refuses the name as ambiguous.
+    result = _q6("SELECT * FROM t JOIN u USING (id) WHERE n")
+    assert result.converted_sql == "SELECT * FROM t JOIN u USING (id) WHERE n"
+    (note,) = _semantics(result)
+    assert note.startswith("n is tested as a condition"), note
+    # Of two types: no one type to read.
+    tables = [
+        TableDef(
+            name=f"shop.{name}",
+            columns=[ColumnDef(name="id", mysql_type="int"), ColumnDef(name="n", mysql_type=kind)],
+            primary_key=["id"],
+        )
+        for name, kind in (("a", "int"), ("b", "varchar(5)"))
+    ]
+    column_types = tuple(table_type_index(tables).values())
+    sql = "SELECT * FROM a JOIN b USING (n) WHERE n"
+    result = QueryConverter(column_types=column_types).convert(sql)
+    assert result.converted_sql == sql
+    (note,) = _semantics(result)
+    assert note.startswith("n is tested as a condition"), note
 
 
 @pytest.mark.parametrize(

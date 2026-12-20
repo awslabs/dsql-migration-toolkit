@@ -26,6 +26,8 @@ storage upgrade.
 v0.1.595 D6: two settings the manual did not name. 7.2's Full Load table lists
 DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS (its default, bounds and the longest wait are the
 code's), and FAQ Q29 describes the CDC source secret and DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID.
+7.2's local-run note says to export the settings in the shell, as Q29 does: the app reads
+them from the environment, never from `.env`, which only prefills the Connect screen.
 
 Fact pins over the flattened text (ja's has no spaces), so a re-wrap does not break them.
 """
@@ -418,3 +420,45 @@ def test_faq_q29_adds_the_ec2_line_without_opening_the_env_file(lang) -> None:
         _COOKIE_SECRET[lang],
     ):
         assert _has(lang, q29, fact), (lang, fact)
+
+
+# 7.2's local-run note: what to do, in each language.
+_LOCAL_RUN = {
+    "en": (
+        "export them in the shell you launch `dsql-migration-toolkit ui` from. The app does not "
+        "read them from `.env`, which only prefills the **Connect** screen."
+    ),
+    "ko": (
+        "`dsql-migration-toolkit ui`를 실행하는 셸에서 export 하세요. 앱은 이 값을 `.env`에서 "
+        "읽지 않습니다. `.env`는 **Connect** 화면을 미리 채우는 데만 쓰입니다."
+    ),
+    "ja": (
+        "`dsql-migration-toolkit ui` を起動するシェルで export してください。アプリはこれらの値を "
+        "`.env` からは読みません。`.env` は **Connect** 画面の事前入力にしか使われません。"
+    ),
+}
+_STALE_LOCAL_RUN = {
+    "en": "in your shell or `.env`", "ko": "셸이나 `.env`에", "ja": "シェルまたは `.env` に",
+}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_local_run_note_says_env_settings_are_not_read_from_dotenv(
+    lang, monkeypatch, tmp_path
+) -> None:
+    # FAILS WITHOUT THE FIX (final review, finding 6): 7.2 said to set the variables "in your
+    # shell or .env", and FAQ Q29 that the app does not read them from .env. Q29 is right: the
+    # engine's settings come from load_config(), which reads the process environment only;
+    # .env feeds only the Connect form's prefill.
+    from dsql_migrator.config import load_config
+
+    monkeypatch.chdir(tmp_path)
+    variable = "DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS"
+    (tmp_path / ".env").write_text(f"{variable}=50\n", encoding="utf-8")
+    monkeypatch.delenv(variable, raising=False)
+    default = _field_bounds("full_load_occ_max_attempts")[0]
+    assert default != 50 and load_config().full_load_occ_max_attempts == default
+
+    chapter = _page(lang, "07-performance-and-tuning.md")
+    assert _has(lang, chapter, _LOCAL_RUN[lang]), lang
+    assert not _has(lang, chapter, _STALE_LOCAL_RUN[lang]), lang

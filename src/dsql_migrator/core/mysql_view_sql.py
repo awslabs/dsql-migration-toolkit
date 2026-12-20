@@ -663,10 +663,12 @@ _NUMERIC_OPERATIONS = (
 # is (the same bits; a shift past the type's width differs).
 _BITWISE = (exp.BitwiseAnd, exp.BitwiseOr, exp.BitwiseXor)
 # The values Aurora DSQL never computes as a boolean, each 0 where MySQL's is: arithmetic,
-# &, | and ^, the numeric functions and aggregates (MIN / MAX of a number). Not a shift: past
-# the type's width its result differs.
+# &, | and ^, the numeric functions and aggregates. Not a shift: past the type's width its
+# result differs. Not MIN / MAX: of their argument's type (MAX(name) a string), a number
+# only when it is one.
 _NUMBER_OPERATIONS = tuple(
-    cls for cls in _NUMERIC_OPERATIONS if cls not in (exp.BitwiseLeftShift, exp.BitwiseRightShift)
+    cls for cls in _NUMERIC_OPERATIONS
+    if cls not in (exp.BitwiseLeftShift, exp.BitwiseRightShift, exp.Min, exp.Max)
 )
 # What a left-deep chain of thousands of operators (a + b + c is ((a + b) + c)) is made of:
 # the typing reads walk one in a loop, not a Python frame per operator.
@@ -909,6 +911,20 @@ def _untyped_condition_note(names: "Sequence[str]") -> str:
         "A TINYINT(1) or BOOLEAN column is one on Aurora DSQL and runs as written. For any other "
         f"number, write ({first} <> 0), which is true exactly where MySQL's test is. The "
         "converter writes this itself for a column whose type Evaluation read."
+    )
+
+
+def _untyped_extreme_note(names: "Sequence[str]") -> str:
+    """The note on the MIN / MAX of a column of unknown type a Query Converter statement
+    tests as a condition: of the column's type, a number only when the column is one."""
+    one = len(names) == 1
+    shown = ", ".join(names[:5]) + (" ..." if len(names) > 5 else "")
+    return (
+        f"{shown} {'is' if one else 'are'} tested as {'a condition' if one else 'conditions'}, "
+        "and Aurora DSQL needs a boolean there. MIN and MAX return their column's type: for a "
+        f"number, write ({names[0]} <> 0), which is true exactly where MySQL's test is, and for "
+        "a string or a date the test you mean. The converter writes this itself for a column "
+        "whose type Evaluation read."
     )
 
 
@@ -1272,6 +1288,8 @@ class _ColumnTypes:
         self._typing: set = set()
         self.typed_by: "Optional[Callable[[exp.Expression], Optional[str]]]" = None
         self._scopes: dict[int, tuple] = {}
+        # Per scope, the names its USING / NATURAL joins make one column (see _coalesced).
+        self._joins: dict[int, tuple] = {}
         # Per node, the CTEs a table under it reads by name (see _cte).
         self._visible: dict[int, tuple] = {}
 
@@ -1521,10 +1539,42 @@ class _ColumnTypes:
                 holders = [t for t in tables if t is not None and name in t]
                 if len(holders) == 1:
                     return holders[0][name]
+                if (
+                    len(holders) > 1
+                    and all(t is not None for t in tables)
+                    and self._coalesced(scope, listed, name)
+                ):
+                    # MySQL's one column of a USING / NATURAL join: of the type its sources
+                    # agree on.
+                    typed = {self._typed(holder[name]) for holder in holders}
+                    return typed.pop() if len(typed) == 1 else None
                 if holders or any(t is None for t in tables):
                     return None
             scope = self._scope(scope)
         return None
+
+    def _coalesced(self, scope: exp.Expression, listed: "list[exp.Expression]", name: str) -> bool:
+        """Whether a USING join naming ``name``, or a NATURAL join, joins ``scope``'s sources
+        (``listed``): MySQL reads the unqualified ``name`` as the one column it makes of the
+        sources' columns of that name (t JOIN u USING (n) ... WHERE n). Read once per scope."""
+        cached = self._joins.get(id(scope))
+        if cached is None or cached[0] is not scope:
+            natural, names, seen = False, set(), set()
+            for item in listed:
+                node = item.parent
+                while node is not None and node is not scope:
+                    if isinstance(node, exp.Join) and id(node) not in seen:
+                        seen.add(id(node))
+                        natural = natural or (node.args.get("method") or "").upper() == "NATURAL"
+                        using = node.args.get("using")
+                        names.update(
+                            part.name.lower() for part in (using if isinstance(using, list) else ())
+                            if isinstance(part, exp.Expression)
+                        )
+                    node = node.parent
+            cached = (scope, natural, frozenset(names))
+            self._joins[id(scope)] = cached
+        return cached[1] or name in cached[2]
 
 
 def _column_type_resolver(
@@ -1537,7 +1587,8 @@ def _column_type_resolver(
     exactly, as MySQL (on Linux) and the quoted output both do -- to the source of its own
     or an enclosing query (a SELECT's FROM / JOIN, a parenthesised join included, the table
     an UPDATE / DELETE / ON DUPLICATE KEY UPDATE writes) that MySQL binds it to, and for an
-    unqualified column the one source of its query that has it. A column written
+    unqualified column the one source of its query that has it -- a USING / NATURAL join's
+    column the type its sources agree on (:meth:`_ColumnTypes._coalesced`). A column written
     `db`.`table`.`col` is the unaliased table of that database -- in a Query Converter
     statement also one written without it (the session's) -- and one read through an alias
     has lost its database by now (:func:`_drop_alias_db`). A derived table's or a CTE's
@@ -5102,11 +5153,12 @@ def _rewrite_mysql_calls(
     # with its output names written in: a number is written (v <> 0) -- TRUE / FALSE for an
     # integer literal -- true, false and NULL exactly where MySQL's test is; a boolean (a
     # TINYINT(1), a predicate) is one already. So is arithmetic, a numeric function or
-    # aggregate of a value of unknown type (unknown_number). A string, a date, JSON or bytes,
-    # which MySQL reads as a number there, is reported, and so is a Query Converter
-    # statement's column of unknown type (before Evaluation, or of a table it does not list);
-    # a view's (another view's column) is left as written. A simple CASE's WHEN values are
-    # compared with its operand, no condition.
+    # aggregate of a value of unknown type (unknown_number) -- MIN / MAX only of a number,
+    # being of their argument's type. A string, a date, JSON or bytes, which MySQL reads as
+    # a number there, is reported, and so is a Query Converter statement's column of unknown
+    # type, or its MIN / MAX (before Evaluation, or of a table it does not list); a view's
+    # (another view's column) is left as written. A simple CASE's WHEN values are compared
+    # with its operand, no condition.
     def conditions(slot: exp.Expression) -> "list[Optional[exp.Expression]]":
         if isinstance(slot, exp.Join):
             return [slot.args.get("on")]
@@ -5118,14 +5170,28 @@ def _rewrite_mysql_calls(
             return [] if slot.parent.this is not None else [slot.this]
         return [slot.this]  # WHERE, HAVING, NOT, MySQL's IF()
 
+    def extreme_argument(node: Optional[exp.Expression]) -> Optional[exp.Expression]:
+        """``node`` through parentheses and MIN / MAX (a DISTINCT one too), which are of
+        their argument's type: the value whose type they have."""
+        while True:
+            while isinstance(node, exp.Paren):
+                node = node.this
+            if not isinstance(node, (exp.Min, exp.Max)) or node.expressions:
+                return node
+            node = node.this
+            if isinstance(node, exp.Distinct) and len(node.expressions) == 1:
+                node = node.expressions[0]
+
     def unknown_number(value: exp.Expression) -> bool:
         """Whether ``value`` -- of no kind :func:`kind_of` can tell -- is arithmetic, &, | or
         ^, a numeric function or aggregate (:data:`_NUMBER_OPERATIONS`), of operands none of
         which is known to be anything but a number (&, | and ^: an integer): never a boolean
         on Aurora DSQL, where (v <> 0) is MySQL's test wherever it computes the value -- a
-        column of unknown type as a number -- and only a boolean runs as written. Not date
-        arithmetic (MySQL's dt - 1 is a number, Aurora DSQL's a date)."""
-        pending = [value]
+        column of unknown type as a number -- and only a boolean runs as written. MIN / MAX
+        are read as their argument: MAX(qty + 1) is a number, MAX(name) of unknown type not
+        (a string or a date as often), and MAX(qty) + 1 arithmetic of a value of unknown
+        type. Not date arithmetic (MySQL's dt - 1 is a number, Aurora DSQL's a date)."""
+        pending = [extreme_argument(value)]
         while pending:
             node = pending.pop()
             if not isinstance(node, _NUMBER_OPERATIONS) or interval_of(node) is not None:
@@ -5137,8 +5203,7 @@ def _rewrite_mysql_calls(
                 operands = list(node.iter_expressions())
             allowed = {"integer"} if isinstance(node, _BITWISE) else _NUMERIC_KINDS
             for operand in operands:
-                while isinstance(operand, exp.Paren):
-                    operand = operand.this
+                operand = extreme_argument(operand)
                 kind = kind_of(operand)
                 if kind is None and isinstance(operand, _NUMBER_OPERATIONS):
                     pending.append(operand)
@@ -5151,6 +5216,7 @@ def _rewrite_mysql_calls(
         # the name, which MySQL prefers -- as Aurora DSQL will read it.
         inline_having()
     untyped: list[str] = []
+    untyped_extremes: list[str] = []
     for slot in nodes(exp.Where, exp.Having, exp.Join, exp.Connector, exp.Not, exp.If, exp.Is):
         for value in conditions(slot):
             while isinstance(value, exp.Paren):
@@ -5172,12 +5238,16 @@ def _rewrite_mysql_calls(
             elif kind is not None and kind != "boolean":
                 declared = column_type(value) if column_type is not None and isinstance(value, exp.Column) else None
                 issue(_condition_value_note(_shown_value(value), kind, declared))
-            elif kind is None and isinstance(value, exp.Column) and not view:
+            elif kind is None and isinstance(extreme_argument(value), exp.Column) and not view:
+                # A column of unknown type, or its MIN / MAX (named in a note of their own).
+                found = untyped if isinstance(value, exp.Column) else untyped_extremes
                 name = _shown_value(value)
-                if name not in untyped:
-                    untyped.append(name)
+                if name not in found:
+                    found.append(name)
     if untyped:
         issue(_untyped_condition_note(untyped))
+    if untyped_extremes:
+        issue(_untyped_extreme_note(untyped_extremes))
 
     # A call sqlglot does not know stays an Anonymous function and is emitted as written:
     # a MySQL-only function (FIND_IN_SET, UNIX_TIMESTAMP) or a user one -- unless

@@ -337,6 +337,38 @@ def test_a_comment_on_release_or_no_release_stays(sql, converted) -> None:
 @pytest.mark.parametrize(
     "sql, converted",
     [
+        ("COMMIT /* x */", "COMMIT /* x */"),
+        ("/* x */ ROLLBACK", "ROLLBACK /* x */"),
+        ("BEGIN -- x", "BEGIN /* x */"),
+        ("COMMIT /* x */; SELECT 1", "COMMIT /* x */; SELECT 1"),
+        # Written twice by the source: twice.
+        ("COMMIT /* x */ /* x */", "COMMIT /* x */ /* x */"),
+    ],
+)
+@pytest.mark.parametrize("source", SOURCES)
+def test_a_comment_after_the_keyword_alone_is_written_once(source, sql, converted) -> None:
+    # FAILS WITHOUT THE FIX: written twice (COMMIT /* x */ /* x */) -- sqlglot gave the
+    # statement its keyword's comments twice when nothing followed the keyword (final review,
+    # finding 2).
+    assert _convert(source, sql).converted_sql == converted
+
+
+@pytest.mark.parametrize(
+    "sql, converted",
+    [
+        ("COMMIT /* x */ RELEASE", "COMMIT /* x */"),
+        ("COMMIT /* x */ NO RELEASE", "COMMIT /* x */"),
+        ("/* a */ ROLLBACK /* b */ RELEASE /* c */", "ROLLBACK /* a */ /* b */ /* c */"),
+    ],
+)
+def test_a_comment_before_release_is_written_once(sql, converted) -> None:
+    # FAILS WITHOUT THE FIX: COMMIT /* x */ /* x */.
+    assert _convert("mysql", sql).converted_sql == converted
+
+
+@pytest.mark.parametrize(
+    "sql, converted",
+    [
         ("START TRANSACTION", "BEGIN"),
         ("start transaction;", "BEGIN"),
         ("/* app */ START TRANSACTION", "BEGIN /* app */"),
@@ -398,6 +430,27 @@ def _session_notes(result: QueryConversionResult) -> list[str]:
 )
 def test_set_names_utf8_is_written_client_encoding(sql) -> None:
     _assert_auto(_convert("mysql", sql), _CLIENT_ENCODING)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SET NAMES `utf8mb4`",
+        "SET CHARACTER SET `utf8`",
+        "SET NAMES `utf8mb4` COLLATE `utf8mb4_bin`",
+    ],
+)
+def test_a_backquoted_utf8_charset_is_written_client_encoding(sql) -> None:
+    # FAILS WITHOUT THE FIX: left as written (SET NAMES "utf8mb4"), Review needed, with the
+    # note that Aurora DSQL takes PostgreSQL's encoding names -- though MySQL reads `utf8mb4`
+    # as utf8mb4 (final review, finding 4).
+    _assert_auto(_convert("mysql", sql), _CLIENT_ENCODING)
+
+
+def test_a_backquoted_charset_that_is_not_utf8_is_still_flagged() -> None:
+    result = _convert("mysql", "SET NAMES `latin1`")
+    assert result.converted_sql == 'SET NAMES "latin1"'
+    assert [w.code for w in result.warnings] == [CODE_SESSION_SETTING]
 
 
 @pytest.mark.parametrize(

@@ -1478,8 +1478,11 @@ the app on the host, so deleting the host first leaves you to remove the cdc-sta
 hand (`aws cloudformation delete-stack`). Then tear down the EC2 host:
 
 ```bash
-aws cloudformation delete-stack --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
-aws cloudformation wait stack-delete-complete --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
+# Deletes only if a stack of this name exists: describe-stacks fails otherwise. Without
+# that check, delete-stack and its waiter both succeed for a wrong name and delete nothing.
+aws cloudformation describe-stacks --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION" >/dev/null \
+  && aws cloudformation delete-stack --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION" \
+  && aws cloudformation wait stack-delete-complete --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
 ```
 
 > [!WARNING]

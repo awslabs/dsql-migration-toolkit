@@ -1456,8 +1456,11 @@ CDC をデプロイした場合は、**ホストが稼働しているうちに�
 なります。その後、EC2 ホストを解体します:
 
 ```bash
-aws cloudformation delete-stack --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
-aws cloudformation wait stack-delete-complete --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
+# この名前のスタックがあるときだけ削除します: なければ describe-stacks が失敗します。この確認が
+# ないと、名前が違っても delete-stack とその待機 (wait) コマンドは何も削除せずに成功します。
+aws cloudformation describe-stacks --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION" >/dev/null \
+  && aws cloudformation delete-stack --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION" \
+  && aws cloudformation wait stack-delete-complete --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
 ```
 
 > [!WARNING]
