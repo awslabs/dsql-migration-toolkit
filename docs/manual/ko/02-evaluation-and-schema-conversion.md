@@ -400,7 +400,7 @@ dead-letter 처리합니다. MySQL의 표시 폭(`INT(11)`)과 `ZEROFILL`은 MyS
 | MySQL 타입 | Aurora DSQL 타입 | 분류 | 알아 둘 점 |
 |---|---|---|---|
 | `TINYINT`, `TINYINT UNSIGNED` | `smallint` | AUTO | PostgreSQL에는 1바이트 정수가 없습니다. |
-| `TINYINT(1)` (`BOOL`, `BOOLEAN`) | `boolean` | MANUAL `TINYINT_BOOLEAN` | MySQL의 boolean 관례입니다: `0`과 `1`은 `false`와 `true`가 됩니다. 그 밖의 값은 거부됩니다. 컬럼에 다른 숫자가 있다면 적용하기 전에 Schema Conversion에서 타입을 `smallint`로 바꾸세요. `TINYINT(1) UNSIGNED`는 일반 `smallint`입니다. |
+| `TINYINT(1)` (`BOOL`, `BOOLEAN`) | `boolean` | MANUAL `TINYINT_BOOLEAN` | MySQL의 boolean 관례입니다: `0`과 `1`은 `false`와 `true`가 됩니다. 그 밖의 값은 거부됩니다. 컬럼에 다른 숫자가 있다면 적용하기 전에 Schema Conversion에서 타입을 `smallint`로 바꾸세요. `smallint`로 바꾸면 조건으로 검사하는 쿼리(`WHERE flag`)에는 `flag <> 0`이 필요합니다(Query Converter는 여전히 boolean으로 봅니다). `TINYINT(1) UNSIGNED`는 일반 `smallint`입니다. |
 | `SMALLINT` | `smallint` | AUTO | |
 | `SMALLINT UNSIGNED`, `MEDIUMINT`, `MEDIUMINT UNSIGNED`, `INT` (`INTEGER`) | `integer` | AUTO | 필요한 곳은 넓혀서 모든 값이 들어갑니다. |
 | `INT UNSIGNED`, `BIGINT` | `bigint` | AUTO | |

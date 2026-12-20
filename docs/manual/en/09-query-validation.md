@@ -6,9 +6,9 @@ _Language: **English** | [한국어](../ko/09-query-validation.md) | [日本語]
 
 Migrating the schema and the data is only part of the story — your application's
 **queries** have to run on Aurora DSQL too, and run *well*. The **Query Converter** (an
-optional tool in the sidebar) is where you convert a single MySQL query to Aurora DSQL,
-test it read-only on the target, and — with AI assist on — have an **AI DBA** rewrite it
-for DSQL efficiency and prove the improvement.
+optional tool in the sidebar) is where you convert a single query from your source to Aurora
+DSQL, test it read-only on the target, and — with AI assist on — have an **AI DBA** rewrite
+it for DSQL efficiency and prove the improvement.
 
 This chapter covers that workflow. It never writes to the source, and it never executes
 DML against the target.
@@ -17,9 +17,10 @@ DML against the target.
 
 ## 9.1 Convert a query
 
-Paste a MySQL statement and the tool converts its MySQL idioms to Aurora DSQL (PostgreSQL)
+Paste a statement written for the source and the tool converts it to Aurora DSQL (PostgreSQL)
 with the same deterministic-first engine used for schema conversion — the Convert step
-parses the input as **MySQL**, so it is MySQL-source-specific — then classifies it:
+parses the input in the source's dialect (**MySQL** or **PostgreSQL**, as chosen on
+Connect) — then classifies it:
 
 - **AUTO** — converted deterministically; ready to test.
 - **MANUAL** — converted, but review it (an idiom that has a caveat on DSQL).
@@ -50,6 +51,23 @@ could not tell the zone it names, `SET GLOBAL`, an expression) is flagged with t
 to write. One set inside a transaction is flagged too: Aurora DSQL undoes it when the
 transaction rolls back or fails with 40001, so set the zone outside the transaction, on every
 new connection.
+`COMMIT AND CHAIN` and `ROLLBACK AND CHAIN` (with or without `WORK`), which Aurora DSQL
+refuses, become `COMMIT; BEGIN` and `ROLLBACK; BEGIN`, which start the next transaction as
+the source's chain does. `AND NO CHAIN` and MySQL's `NO RELEASE` are left out, since they
+change nothing, and MySQL's `RELEASE`, which also closes the connection, is flagged.
+MySQL's session `SET`s are written where Aurora DSQL has the setting: `SET NAMES utf8mb4`
+(or `utf8`, or `SET CHARACTER SET`) becomes `SET client_encoding = 'UTF8'`, and
+`SET [SESSION] TRANSACTION ISOLATION LEVEL REPEATABLE READ` (or
+`SET transaction_isolation = 'REPEATABLE-READ'`) becomes
+`SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ`. Any other
+MySQL setting is left as written and flagged with what to do instead: Aurora DSQL has no
+`sql_mode`, `autocommit`, `foreign_key_checks`, `unique_checks` or other MySQL system
+variable, runs every transaction at `REPEATABLE READ`, and has no server-wide (`SET GLOBAL`)
+settings.
+A number MySQL tests as a condition (`WHERE qty`, `NOT qty`, `qty AND …`, `qty IS TRUE`,
+`IF(qty, …)`) is written `qty <> 0` once Evaluation has read the column's type; a
+`TINYINT(1)` column, a boolean on Aurora DSQL, is left as it is, and a column of unknown type
+or a value that is not a number (a string, a date, JSON) is flagged with the test to write.
 Every such finding is classified **MANUAL**. For the broader application-code anti-pattern
 scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupported functions) see
 [Chapter 2](02-evaluation-and-schema-conversion.md).
@@ -61,11 +79,16 @@ scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupport
 > dialect), so most queries are already valid DSQL. Skip straight to **Test on target**
 > and the **AI DBA**, which are engine-neutral. Convert still flags a PostgreSQL query's row
 > locks the same way (above): `FOR UPDATE` under optimistic concurrency, and `FOR SHARE` /
-> `FOR NO KEY UPDATE` rewritten to `FOR UPDATE`. String literals are kept as written: an
-> escape string (`E'...'`) or a Unicode escape string (`U&'...'`) is copied unchanged, and a
-> dollar-quoted string becomes a plain quoted one with the same value. A Unicode escape
-> identifier (`U&"..."`) is flagged for manual review: write the name with its characters
-> instead.
+> `FOR NO KEY UPDATE` rewritten to `FOR UPDATE`. `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`
+> (and `END AND CHAIN` / `ABORT AND CHAIN`) are written `COMMIT; BEGIN` / `ROLLBACK; BEGIN`,
+> as for MySQL. String literals are kept as written: an escape string (`E'...'`) or a Unicode
+> escape string (`U&'...'`) is copied unchanged, also as the `ESCAPE` character of a `LIKE`,
+> `ILIKE` or `SIMILAR TO` and when it is continued in a `'...'` on the next line (the line
+> break is kept: PostgreSQL reads the continued part as part of the same escape string); a
+> plain string continued on the next line becomes the one string PostgreSQL reads
+> (`'2024-01-'` then `'01'` is `'2024-01-01'`), and a dollar-quoted string becomes a plain
+> quoted one with the same value. A Unicode escape identifier (`U&"..."`) is flagged for
+> manual review: write the name with its characters instead.
 
 The original and the converted SQL are shown side by side so you can see exactly what
 changed.

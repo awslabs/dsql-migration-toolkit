@@ -1,0 +1,160 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""v0.1.595 step 11: chapter 9.1 and the 2.3 TINYINT(1) row say what the Query Converter does.
+
+- The Convert step reads the input in the source's dialect (MySQL or PostgreSQL, as chosen on
+  Connect): 9.1 no longer calls it MySQL-source-specific.
+- Each example 9.1 quotes (a chained COMMIT / ROLLBACK, MySQL's session SETs, a number tested
+  as a condition, a PostgreSQL ESCAPE E'...' and a continued string) converts as it says,
+  with the real QueryConverter, and appears in every language.
+- A TINYINT(1) column changed to smallint still reads as a boolean to the Query Converter
+  (it goes by Evaluation's source type), so the 2.3 row says a condition needs flag <> 0.
+
+Fact pins over the flattened text (ja's has no spaces), so a re-wrap does not break them.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from dsql_migrator.core.models import Classification, ColumnDef, SourceType, TableDef
+from dsql_migrator.core.mysql_view_sql import table_type_index
+from dsql_migrator.core.query_converter import QueryConverter
+from tests.test_g25_docs import LANGS, _flat, _has, _page
+from tests.test_g25_docs import MANUAL as MANUAL_DIR
+
+AUTO, MANUAL = Classification.AUTO, Classification.MANUAL
+MYSQL, POSTGRES = SourceType.MYSQL, SourceType.POSTGRES
+
+_TABLES = [
+    TableDef(
+        name="shop.t",
+        columns=[
+            ColumnDef(name=name, mysql_type=mysql_type)
+            for name, mysql_type in (
+                ("id", "int"), ("qty", "int"), ("flag", "tinyint(1)"), ("s", "varchar(20)"),
+                ("dt", "date"), ("j", "json"),
+            )
+        ],
+        primary_key=["id"],
+    )
+]
+
+
+def _convert(source: SourceType, sql: str, *, typed: bool = True):
+    column_types = tuple(table_type_index(_TABLES).values()) if typed else ()
+    return QueryConverter(source_type=source, column_types=column_types).convert(sql)
+
+
+def _section_91(lang: str) -> str:
+    text = _page(lang, "09-query-validation.md")
+    return text.split(_flat(lang, "## 9.1"), 1)[1].split(_flat(lang, "## 9.2"), 1)[0]
+
+
+_DIALECT = {
+    "en": "(**MySQL** or **PostgreSQL**, as chosen on Connect)",
+    "ko": "(Connect에서 고른 **MySQL** 또는 **PostgreSQL**)",
+    "ja": "（Connect で選んだ **MySQL** または **PostgreSQL**）",
+}
+_STALE = {"en": "MySQL-source-specific", "ko": "MySQL 소스 전용", "ja": "MySQL ソース専用"}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_9_1_says_convert_reads_the_source_dialect(lang: str) -> None:
+    section = _section_91(lang)
+    assert _has(lang, section, _DIALECT[lang]), lang
+    assert not _has(lang, section, _STALE[lang]), lang
+    # The QueryConverter takes the engine as its source_type: a PostgreSQL END AND CHAIN is
+    # read as PostgreSQL (MySQL has no END statement).
+    assert _convert(POSTGRES, "END AND CHAIN").converted_sql == "COMMIT; BEGIN"
+
+
+# (source, statement, what it becomes, grade, code spans 9.1 quotes for it)
+_FACTS = [
+    (MYSQL, "COMMIT AND CHAIN", "COMMIT; BEGIN", AUTO, ["`COMMIT AND CHAIN`", "`COMMIT; BEGIN`"]),
+    (MYSQL, "ROLLBACK WORK AND CHAIN", "ROLLBACK; BEGIN", AUTO,
+     ["`ROLLBACK AND CHAIN`", "`WORK`", "`ROLLBACK; BEGIN`"]),
+    (MYSQL, "COMMIT AND NO CHAIN", "COMMIT", AUTO, ["`AND NO CHAIN`"]),
+    (MYSQL, "COMMIT NO RELEASE", "COMMIT", AUTO, ["`NO RELEASE`"]),
+    (MYSQL, "COMMIT RELEASE", "COMMIT", MANUAL, ["`RELEASE`"]),
+    (MYSQL, "SET NAMES utf8mb4", "SET client_encoding = 'UTF8'", AUTO,
+     ["`SET NAMES utf8mb4`", "`SET client_encoding = 'UTF8'`"]),
+    (MYSQL, "SET NAMES utf8", "SET client_encoding = 'UTF8'", AUTO, ["`utf8`"]),
+    (MYSQL, "SET CHARACTER SET utf8mb4", "SET client_encoding = 'UTF8'", AUTO,
+     ["`SET CHARACTER SET`"]),
+    (MYSQL, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+     "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ", AUTO,
+     ["`SET [SESSION] TRANSACTION ISOLATION LEVEL REPEATABLE READ`",
+      "`SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ`"]),
+    (MYSQL, "SET transaction_isolation = 'REPEATABLE-READ'",
+     "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ", AUTO,
+     ["`SET transaction_isolation = 'REPEATABLE-READ'`"]),
+    (MYSQL, "SET sql_mode = ''", "SET sql_mode = ''", MANUAL, ["`sql_mode`"]),
+    (MYSQL, "SET autocommit = 0", "SET autocommit = 0", MANUAL, ["`autocommit`"]),
+    (MYSQL, "SET foreign_key_checks = 0", "SET foreign_key_checks = 0", MANUAL,
+     ["`foreign_key_checks`"]),
+    (MYSQL, "SET unique_checks = 0", "SET unique_checks = 0", MANUAL, ["`unique_checks`"]),
+    (MYSQL, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+     "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", MANUAL, ["`REPEATABLE READ`"]),
+    (MYSQL, "SET GLOBAL sql_mode = ''", "SET GLOBAL sql_mode = ''", MANUAL, ["`SET GLOBAL`"]),
+    # "Any other MySQL setting": a PostgreSQL parameter Aurora DSQL takes is not flagged.
+    (MYSQL, "SET search_path = public", "SET search_path = public", AUTO, []),
+    (MYSQL, "SELECT id FROM t WHERE qty", "SELECT id FROM t WHERE qty <> 0", AUTO,
+     ["`WHERE qty`", "`qty <> 0`"]),
+    (MYSQL, "SELECT id FROM t WHERE NOT qty", "SELECT id FROM t WHERE NOT (qty <> 0)", AUTO,
+     ["`NOT qty`"]),
+    (MYSQL, "SELECT id FROM t WHERE qty IS TRUE", "SELECT id FROM t WHERE (qty <> 0) IS TRUE",
+     AUTO, ["`qty IS TRUE`"]),
+    (MYSQL, "SELECT IF(qty, 1, 0) FROM t", "SELECT CASE WHEN qty <> 0 THEN 1 ELSE 0 END FROM t",
+     AUTO, ["`IF(qty, …)`"]),
+    (MYSQL, "SELECT id FROM t WHERE flag", "SELECT id FROM t WHERE flag", AUTO, ["`TINYINT(1)`"]),
+    (MYSQL, "SELECT id FROM t WHERE s", "SELECT id FROM t WHERE s", MANUAL, []),
+    (MYSQL, "SELECT id FROM t WHERE dt", "SELECT id FROM t WHERE dt", MANUAL, []),
+    (MYSQL, "SELECT id FROM t WHERE j", "SELECT id FROM t WHERE j", MANUAL, []),
+    (POSTGRES, "COMMIT AND CHAIN", "COMMIT; BEGIN", AUTO, []),
+    (POSTGRES, "END AND CHAIN", "COMMIT; BEGIN", AUTO, ["`END AND CHAIN`"]),
+    (POSTGRES, "ABORT AND CHAIN", "ROLLBACK; BEGIN", AUTO, ["`ABORT AND CHAIN`"]),
+    (POSTGRES, "SELECT 1 WHERE 'a_b' LIKE 'a!_b' ESCAPE E'!'",
+     "SELECT 1 WHERE 'a_b' LIKE 'a!_b' ESCAPE E'!'", AUTO, ["`ESCAPE`", "`E'...'`"]),
+    (POSTGRES, "SELECT E'a\\n'\n'b'", "SELECT E'a\\n'\n'b'", AUTO, ["`'...'`"]),
+    (POSTGRES, "SELECT '2024-01-'\n'01'", "SELECT '2024-01-01'", AUTO,
+     ["`'2024-01-'`", "`'01'`", "`'2024-01-01'`"]),
+]
+
+
+@pytest.mark.parametrize(("source", "sql", "written", "grade", "spans"), _FACTS,
+                         ids=[f"{s.value}:{q}" for s, q, *_ in _FACTS])
+def test_each_example_9_1_quotes_converts_as_it_says(source, sql, written, grade, spans) -> None:
+    result = _convert(source, sql)
+    assert (result.converted_sql, result.classification) == (written, grade)
+    for lang in LANGS:
+        section = _section_91(lang)
+        missing = [span for span in spans if not _has(lang, section, span)]
+        assert not missing, (lang, missing)
+
+
+def test_a_number_column_of_unknown_type_is_flagged_with_the_test_to_write() -> None:
+    # "once Evaluation has read the column's type": before it, qty is Review needed, and the
+    # note gives the rewrite.
+    result = _convert(MYSQL, "SELECT id FROM t WHERE qty", typed=False)
+    assert result.converted_sql == "SELECT id FROM t WHERE qty"
+    assert result.classification is MANUAL
+    assert any("(qty <> 0)" in warning.message for warning in result.warnings)
+
+
+def _tinyint_row(lang: str) -> str:
+    text = (MANUAL_DIR / lang / "02-evaluation-and-schema-conversion.md").read_text(encoding="utf-8")
+    (row,) = [line for line in text.splitlines()
+              if line.startswith("| `TINYINT(1)` (`BOOL`, `BOOLEAN`) |")]
+    return _flat(lang, row)
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_2_3_tinyint_row_says_a_smallint_condition_needs_flag_not_zero(lang: str) -> None:
+    row = _tinyint_row(lang)
+    assert _has(lang, row, "`WHERE flag`") and _has(lang, row, "`flag <> 0`"), lang
+    # The claim behind it: the Query Converter reads Evaluation's source type, so a
+    # TINYINT(1) column is still a boolean to it after its target type is changed.
+    result = _convert(MYSQL, "SELECT id FROM t WHERE flag")
+    assert (result.converted_sql, result.classification) == ("SELECT id FROM t WHERE flag", AUTO)

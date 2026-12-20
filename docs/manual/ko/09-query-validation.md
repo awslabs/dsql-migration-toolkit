@@ -5,7 +5,7 @@ _언어: [English](../en/09-query-validation.md) | **한국어** | [日本語](.
 > **이전:** [8. 테스트 및 검증](08-testing-and-verification.md)
 
 스키마와 데이터를 옮기는 것만으로는 끝이 아닙니다 — 애플리케이션의 **쿼리**도 Aurora DSQL에서
-돌아가야 하고, *잘* 돌아가야 합니다. **Query Converter**(사이드바의 선택적 도구)는 MySQL 쿼리 하나를
+돌아가야 하고, *잘* 돌아가야 합니다. **Query Converter**(사이드바의 선택적 도구)는 소스의 쿼리 하나를
 Aurora DSQL로 변환하고, 타깃에서 읽기 전용으로 테스트하며, AI 보조를 켜면 **AI DBA**가 DSQL에 맞게
 효율적으로 재작성하고 그 개선을 증명하는 곳입니다.
 
@@ -15,9 +15,9 @@ Aurora DSQL로 변환하고, 타깃에서 읽기 전용으로 테스트하며, A
 
 ## 9.1 쿼리 변환
 
-MySQL 문을 붙여넣으면 스키마 변환과 동일한 규칙 기반(deterministic-first) 엔진으로 MySQL 관용구를
-Aurora DSQL(PostgreSQL)로 변환하고 분류합니다 — Convert 단계는 입력을 **MySQL**로 파싱하므로 MySQL
-소스 전용입니다:
+소스용으로 작성한 문을 붙여넣으면 스키마 변환과 동일한 규칙 기반(deterministic-first) 엔진으로
+Aurora DSQL(PostgreSQL)로 변환하고 분류합니다 — Convert 단계는 입력을 소스의 방언(Connect에서 고른
+**MySQL** 또는 **PostgreSQL**)으로 파싱합니다:
 
 - **AUTO** — 규칙 기반으로 변환 완료; 바로 테스트 가능.
 - **MANUAL** — 변환은 됐으나 검토 필요(DSQL에서 주의점이 있는 관용구).
@@ -43,6 +43,20 @@ Evaluation을 실행했다면 Evaluation이 나열한 테이블의 컬럼은 소
 `DEFAULT`, `SET GLOBAL`, 식)은 대신 쓸 문과 함께 표시합니다. 트랜잭션 안에서 설정하는 것도 표시합니다.
 트랜잭션이 롤백되거나 40001로 실패하면 Aurora DSQL은 그 설정을 되돌리므로, 시간대는 트랜잭션 밖에서
 새 연결마다 설정하세요.
+`COMMIT AND CHAIN`과 `ROLLBACK AND CHAIN`(`WORK`가 붙은 형태도)은 Aurora DSQL이 거부하므로
+`COMMIT; BEGIN`, `ROLLBACK; BEGIN`이 되어 소스의 체인처럼 다음 트랜잭션을 시작합니다. 아무것도 바꾸지
+않는 `AND NO CHAIN`과 MySQL의 `NO RELEASE`는 빼고, 연결까지 닫는 MySQL의 `RELEASE`는 표시합니다.
+MySQL의 세션 `SET`은 Aurora DSQL에 같은 설정이 있으면 바꿔 씁니다: `SET NAMES utf8mb4`(또는 `utf8`,
+`SET CHARACTER SET`)는 `SET client_encoding = 'UTF8'`,
+`SET [SESSION] TRANSACTION ISOLATION LEVEL REPEATABLE READ`(또는
+`SET transaction_isolation = 'REPEATABLE-READ'`)는
+`SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ`가 됩니다. 그 밖의 MySQL
+설정은 작성된 그대로 두고 대신 할 일과 함께 표시합니다. Aurora DSQL에는 `sql_mode`, `autocommit`,
+`foreign_key_checks`, `unique_checks` 같은 MySQL 시스템 변수가 없고, 모든 트랜잭션을 `REPEATABLE READ`로
+실행하며, 서버 전체(`SET GLOBAL`) 설정도 없습니다.
+MySQL이 조건으로 검사하는 숫자(`WHERE qty`, `NOT qty`, `qty AND …`, `qty IS TRUE`, `IF(qty, …)`)는
+Evaluation이 컬럼 타입을 읽은 뒤에는 `qty <> 0`으로 씁니다. Aurora DSQL에서 boolean인 `TINYINT(1)` 컬럼은
+그대로 두고, 타입을 모르는 컬럼이나 숫자가 아닌 값(문자열, 날짜, JSON)은 대신 쓸 조건과 함께 표시합니다.
 이런 발견은 모두 **MANUAL**로 분류됩니다.
 애플리케이션 코드 전반의 안티패턴 스캔(단조 증가 키 — `AUTO_INCREMENT`,
 serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema-conversion.md)
@@ -54,10 +68,14 @@ serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema
 > PostgreSQL이고 Aurora DSQL에서 거의 그대로 (PG → DSQL은 거의 동일한 방언) 실행되므로 대부분의
 > 쿼리가 이미 유효한 DSQL입니다. 엔진 중립적인 **Test on target**과 **AI DBA**로 바로 넘어가세요.
 > Convert는 PostgreSQL 쿼리의 행 잠금도 위와 같이 표시합니다: 낙관적 동시성 제어에서의 `FOR UPDATE`, 그리고
-> `FOR UPDATE`로 바뀌는 `FOR SHARE` / `FOR NO KEY UPDATE`. 문자열 리터럴은 작성한 그대로 유지됩니다.
-> 이스케이프 문자열(`E'...'`)과 유니코드 이스케이프 문자열(`U&'...'`)은 바뀌지 않고 복사되며, 달러 인용
-> 문자열은 값이 같은 일반 따옴표 문자열이 됩니다. 유니코드 이스케이프 식별자(`U&"..."`)는 수동 검토로
-> 표시되므로, 이스케이프 대신 실제 문자로 이름을 적어 주세요.
+> `FOR UPDATE`로 바뀌는 `FOR SHARE` / `FOR NO KEY UPDATE`. `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`(그리고
+> `END AND CHAIN` / `ABORT AND CHAIN`)은 MySQL과 같이 `COMMIT; BEGIN` / `ROLLBACK; BEGIN`으로 씁니다.
+> 문자열 리터럴은 작성한 그대로 유지됩니다. 이스케이프 문자열(`E'...'`)과 유니코드 이스케이프
+> 문자열(`U&'...'`)은 `LIKE`·`ILIKE`·`SIMILAR TO`의 `ESCAPE` 문자로 쓰일 때와 다음 줄의 `'...'`로
+> 이어질 때에도 바뀌지 않고 복사되며(줄바꿈도 그대로 둡니다: PostgreSQL은 이어진 부분도 같은 이스케이프
+> 문자열로 읽습니다), 다음 줄로 이어진 일반 문자열은 PostgreSQL이 읽는 하나의 문자열(`'2024-01-'`와
+> `'01'`은 `'2024-01-01'`)이 됩니다. 달러 인용 문자열은 값이 같은 일반 따옴표 문자열이 됩니다. 유니코드
+> 이스케이프 식별자(`U&"..."`)는 수동 검토로 표시되므로, 이스케이프 대신 실제 문자로 이름을 적어 주세요.
 
 원본과 변환된 SQL을 나란히 보여줘 무엇이 바뀌었는지 정확히 확인할 수 있습니다.
 
