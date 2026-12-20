@@ -18,8 +18,8 @@ in **Evaluation**, handles them where it can, and fails **loudly** where it can'
 > keep any cascade fan-out within DSQL's per-transaction limit.
 > Evaluation tells you exactly which objects need this.
 
-Aurora DSQL does not support, or caps, the items below. Evaluation flags each one (the
-finding is in parentheses), and
+Aurora DSQL does not support, or caps, the items below, except the first: the primary key
+is this tool's own requirement. Evaluation flags each one (the finding is in parentheses), and
 [§2.4](02-evaluation-and-schema-conversion.md#24-findings-reference) says what to do about
 it.
 

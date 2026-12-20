@@ -2891,6 +2891,22 @@ def test_pk_legend_is_below_the_tree_so_both_panels_align() -> None:
     )
 
 
+def test_pk_legend_says_the_key_is_needed_to_migrate_not_by_aurora_dsql() -> None:
+    # v0.1.595 D2 follow-up -- FAILS WITHOUT THE FIX: the legend read "No primary key
+    # (required for Aurora DSQL)", but Aurora DSQL can create a table without one; the
+    # tool needs it (Full Load pages by it, CDC applies by it). Same words as the leaf
+    # tooltip and the Data Migration table picker's legend.
+    import inspect
+
+    from dsql_migrator.ui.data_migration import _selection_ui
+
+    legend = '"No primary key (required to migrate to Aurora DSQL)"'
+    src = _browser_fn_source()
+    assert legend in src
+    assert legend in inspect.getsource(_selection_ui)
+    assert "required for Aurora DSQL" not in src
+
+
 def test_object_browser_takes_an_apply_in_progress_flag() -> None:
     import inspect
 

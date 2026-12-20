@@ -17,8 +17,9 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
 > 데이터베이스 밖의 애플리케이션으로 옮기고, 연쇄(cascade) 팬아웃은 DSQL의 트랜잭션당 한도 안에
 > 두세요. 어떤 객체에 이 작업이 필요한지는 Evaluation이 정확히 알려 줍니다.
 
-아래는 Aurora DSQL이 지원하지 않거나 상한을 두는 항목입니다. Evaluation이 각각을 표시하며(괄호 안이
-finding), 어떻게 대처할지는 [§2.4](02-evaluation-and-schema-conversion.md#24-evaluation-항목-참조)에
+아래는 Aurora DSQL이 지원하지 않거나 상한을 두는 항목입니다. 단, 첫 항목인 기본 키는 이 도구의
+요구 사항입니다. Evaluation이 각각을 표시하며(괄호 안이 finding), 어떻게 대처할지는
+[§2.4](02-evaluation-and-schema-conversion.md#24-evaluation-항목-참조)에
 있습니다.
 
 **마이그레이션을 막는 것**(**Unsupported**)

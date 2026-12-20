@@ -6,7 +6,8 @@
 Aurora DSQL can create a table without a primary key (verified live; the
 ``NO_PRIMARY_KEY`` finding and FAQ Q21 already say so). The tool needs one because Full
 Load pages each table by it and CDC applies changes by key. Chapters 0, 3 and 6 said
-Aurora DSQL requires one too, and so did a few source comments.
+Aurora DSQL requires one too, and so did a few source comments and the Schema
+Conversion tree's PK legend.
 
 Fact pins over the flattened text (ja's has no spaces), so a re-wrap does not break them.
 """
@@ -78,14 +79,40 @@ def test_the_limits_row_names_the_key_as_the_tools_requirement(lang) -> None:
     assert "(`NO_PRIMARY_KEY`)" in first, lang
 
 
-def test_no_source_comment_says_aurora_dsql_requires_a_primary_key() -> None:
+def test_no_source_file_says_aurora_dsql_requires_a_primary_key() -> None:
     # FAILS WITHOUT THE FIX: assessor.py, target_introspector.py, the Full Load table
-    # picker and the Schema Conversion tree said so (the tool requires it, not Aurora DSQL).
+    # picker and the Schema Conversion tree said so (the tool requires it, not Aurora DSQL),
+    # and the Schema Conversion tree's legend read "No primary key (required for Aurora
+    # DSQL)" (the passive form). "required to migrate to Aurora DSQL" is right and passes.
     claim = re.compile(
-        r"DSQL\s+(?:always\s+)?(?:requires|needs)\s+(?:a\s+)?(?:PK|primary\s+key)", re.I
+        r"DSQL\s+(?:always\s+)?(?:requires|needs)\s+(?:a\s+)?(?:PK|primary\s+key)"
+        r"|(?:PK|primary\s+key)[^.]{0,40}?(?:required|needed)\s+(?:for|by)\s+(?:Aurora\s+)?DSQL",
+        re.I,
     )
     hits = []
     for path in sorted((ROOT / "src").rglob("*.py")):
         source = re.sub(r"\s*\n\s*#?\s*", " ", path.read_text(encoding="utf-8"))
         hits += [f"{path.relative_to(ROOT)}: {m.group(0)}" for m in claim.finditer(source)]
     assert hits == []
+
+
+# Chapter 6.1's intro sentence and the exception it now makes for the first row.
+_LIMITS_INTRO = {
+    "en": ("Aurora DSQL does not support, or caps, the items below",
+           "except the first: the primary key is this tool's own requirement"),
+    "ko": ("아래는 Aurora DSQL이 지원하지 않거나 상한을 두는 항목입니다",
+           "첫 항목인 기본 키는 이 도구의 요구 사항입니다"),
+    "ja": ("以下は Aurora DSQL がサポートしない、または上限を設けている項目です",
+           "最初の項目の主キーはこのツールの要件です"),
+}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_limits_intro_says_the_first_row_is_the_tools_requirement(lang) -> None:
+    # FAILS WITHOUT THE FIX: the sentence above the table said every row below is something
+    # Aurora DSQL does not support or caps, and the first row then said it does support it.
+    text = _page(lang, "06-limitations.md")
+    intro, exception = (_flat(lang, phrase) for phrase in _LIMITS_INTRO[lang])
+    start = text.index(intro)
+    before_table = text[start:text.index("|---|---|", start)]
+    assert exception in before_table, lang

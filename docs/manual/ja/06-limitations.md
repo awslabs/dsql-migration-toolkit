@@ -12,7 +12,7 @@ _言語: [English](../en/06-limitations.md) | [한국어](../ko/06-limitations.m
 
 > **スキーマ設計における結論:** 大きな blob と非常に高精度な数値は、 DSQL に依存する*前に*、データベースの外(アプリケーション)へ移してください。また、カスケードのファンアウトは DSQL のトランザクションあたりの制限内に収めてください。どのオブジェクトにこの対応が必要かは、Evaluation が正確に教えてくれます。
 
-以下は Aurora DSQL がサポートしない、または上限を設けている項目です。Evaluation が各項目をフラグ付けし (括弧内が finding)、対処方法は [§2.4](02-evaluation-and-schema-conversion.md#24-検出結果リファレンス) にあります。
+以下は Aurora DSQL がサポートしない、または上限を設けている項目です。ただし、最初の項目の主キーはこのツールの要件です。Evaluation が各項目をフラグ付けし (括弧内が finding)、対処方法は [§2.4](02-evaluation-and-schema-conversion.md#24-検出結果リファレンス) にあります。
 
 **マイグレーションをブロックするもの** (**Unsupported**)
 

@@ -3991,7 +3991,7 @@ def _render_browser_and_preview(
                     ui.label("Table has a primary key")  # type: ignore[attr-defined]
                 with ui.row().classes("items-center gap-1 no-wrap"):  # type: ignore[attr-defined]
                     ui.icon("warning", color="amber-7").classes("text-sm")  # type: ignore[attr-defined]
-                    ui.label("No primary key (required for Aurora DSQL)")  # type: ignore[attr-defined]
+                    ui.label("No primary key (required to migrate to Aurora DSQL)")  # type: ignore[attr-defined]
             if apply_in_progress:
                 inline_hint(
                     ui,
