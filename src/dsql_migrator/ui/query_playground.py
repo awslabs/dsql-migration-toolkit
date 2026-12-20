@@ -1432,7 +1432,8 @@ def _render_conversion(ui: object, result: QueryConversionResult) -> None:
             ui,
             tone="success",
             header="Converted cleanly",
-            body="No conversion issues were found for this statement.",
+            body="No conversion issues were found for this statement."
+            + (" The note below says what the conversion left out." if result.warnings else ""),
         )
     else:
         render_notice(
@@ -1442,9 +1443,14 @@ def _render_conversion(ui: object, result: QueryConversionResult) -> None:
             body="Review the conversion notes below before using this statement.",
         )
 
-    # Per-warning notices.
+    # Per-warning notices. An Automatic note (SET NAMES utf8mb4 COLLATE x, written without
+    # its COLLATE) is for information: no action needed.
     for warning in result.warnings:
-        w_tone, _ = classification_tone(warning.classification)
+        w_tone = (
+            "info"
+            if warning.classification is Classification.AUTO
+            else classification_tone(warning.classification)[0]
+        )
         render_notice(
             ui,
             tone=w_tone,

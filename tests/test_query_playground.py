@@ -1118,3 +1118,51 @@ def test_convert_reads_the_zone_set_time_zone_system_names_from_evaluation() -> 
     assert convert("SET time_zone = SYSTEM", evaluated=True) == "SET TIME ZONE 'UTC'"
     assert convert("SET time_zone = DEFAULT", evaluated=True) == "SET TIME ZONE 'Asia/Seoul'"
     assert convert("SET time_zone = SYSTEM", evaluated=False) == "SET time_zone = SYSTEM"
+
+
+def test_an_automatic_note_is_shown_for_information(monkeypatch) -> None:
+    # v0.1.595: SET NAMES utf8mb4 COLLATE x is Automatic with a note that the COLLATE is left
+    # out -- the first Automatic note. It read "No conversion issues were found" over a green
+    # success box; the note is an info box, and the verdict points to it.
+    import dsql_migrator.ui.query_playground as qp
+
+    notices: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        qp,
+        "render_notice",
+        lambda _ui, *, tone, header, body, **_k: notices.append((tone, header, body)),
+    )
+    monkeypatch.setattr(qp, "_render_sql_card", lambda *_a, **_k: None)
+
+    class _El:
+        def classes(self, *_a, **_k):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    class _Ui:
+        def row(self, *_a, **_k):
+            return _El()
+
+        def label(self, *_a, **_k):
+            return _El()
+
+    result = QueryConverter().convert("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+    assert result.classification is Classification.AUTO and len(result.warnings) == 1
+    qp._render_conversion(_Ui(), result)
+    (verdict_tone, verdict_header, verdict_body), (note_tone, _header, note_body) = notices
+    assert (verdict_tone, verdict_header) == ("success", "Converted cleanly")
+    assert verdict_body.endswith("The note below says what the conversion left out.")
+    assert note_tone == "info"
+    assert note_body.startswith("COLLATE utf8mb4_0900_ai_ci is left out")
+
+    # A clean conversion reads as before.
+    notices.clear()
+    qp._render_conversion(_Ui(), QueryConverter().convert("SET NAMES utf8mb4"))
+    assert notices == [
+        ("success", "Converted cleanly", "No conversion issues were found for this statement.")
+    ]

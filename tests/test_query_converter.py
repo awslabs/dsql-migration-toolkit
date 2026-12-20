@@ -2297,13 +2297,17 @@ def test_system_and_default_are_written_as_the_zone_evaluation_read(
     assert converter.convert("SET GLOBAL time_zone = SYSTEM").classification is Classification.MANUAL
 
 
-def test_a_postgresql_source_and_other_mysql_settings_are_left_as_before() -> None:
+def test_a_postgresql_source_is_left_as_before_and_another_mysql_setting_is_flagged() -> None:
     from dsql_migrator.core.models import SourceType
+    from dsql_migrator.core.query_converter import CODE_SESSION_SETTING
 
     postgres = QueryConverter(source_type=SourceType.POSTGRES)
     for sql in ("SET TIME ZONE 'UTC'", "SET timezone = 'UTC'", "SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE"):
         result = postgres.convert(sql)
         assert result.converted_sql == sql
         assert result.classification is Classification.AUTO
+    # v0.1.595: MySQL's sql_mode, which Aurora DSQL has no parameter for (42704), was Automatic.
     result = _convert("SET sql_mode = ''")
-    assert (result.converted_sql, result.warnings) == ("SET sql_mode = ''", [])
+    assert result.converted_sql == "SET sql_mode = ''"
+    assert result.classification is Classification.MANUAL
+    assert [warning.code for warning in result.warnings] == [CODE_SESSION_SETTING]
