@@ -1,0 +1,288 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The texts and DDL of the target-trigger warnings (NiceGUI-free).
+
+Aurora DSQL runs triggers, so a trigger on a target table fires on the rows Full Load writes
+and on the changes CDC applies (it does again what the copied rows already hold), and a
+``DROP TABLE`` drops it with nothing to re-create it. The Full Load, Start CDC and Replace
+confirmations, the Full Load and CDC jobs' activity-log lines, and the Cut over check say so
+with the texts built here, from the triggers
+:func:`~dsql_migrator.core.target_introspector.target_triggers` read.
+
+Only an 'O' (enabled) or 'A' (always) trigger fires: an 'R' (replica only) one never does on
+Aurora DSQL (a session cannot leave the 'origin' replication role, verified live), and a 'D'
+one is disabled. :func:`firing_triggers` also keeps only the triggers on the events the
+writer's statements fire (``TargetTrigger.fires_on_load`` / ``fires_on_cdc``).
+
+Imports no NiceGUI, so Schema Conversion and the Data Migration package both import it at
+their top level without the package-init cycle a ``ui.data_migration`` import would close.
+"""
+
+from __future__ import annotations
+
+from typing import Iterable, Mapping, Optional
+
+from dsql_migrator.core import batched_import
+from dsql_migrator.core.pg_names import pg_quote_if_needed
+from dsql_migrator.core.target_introspector import TargetTrigger
+
+# The most trigger names a sentence spells out before "and N more" (the statements and the
+# definitions always hold every one).
+_NAMES_SHOWN = 6
+
+_VERBS = ("DISABLE", "ENABLE")
+_WRITERS = ("load", "cdc")
+
+# How a trigger that is not enabled is marked in a list of names.
+_STATE_MARKS = {"D": " (disabled)", "R": " (replica only)"}
+
+_ONE_AT_A_TIME = (
+    "one statement at a time outside an explicit transaction (Aurora DSQL runs one DDL "
+    "statement per transaction)"
+)
+
+# A dropped trigger is re-created from its definition, which carries no enable state.
+DISABLED_RECREATED_SENTENCE = (
+    "A disabled or replica-only trigger is created enabled from its definition: disable it "
+    "again only if it was off for a reason other than this migration."
+)
+
+
+def _row_limit() -> str:
+    # Read when the text is built: Aurora DSQL's rows-per-transaction limit the batches and
+    # the sink's chunks are held to.
+    return f"{batched_import.MAX_BATCH_ROWS:,}"
+
+
+def _unique(triggers: Iterable[TargetTrigger]) -> "tuple[TargetTrigger, ...]":
+    """Each trigger once (two names asked for can be stored as one table), by schema, table
+    and name."""
+    seen: dict[tuple[str, str, str], TargetTrigger] = {}
+    for trigger in triggers:
+        seen.setdefault((trigger.schema, trigger.table, trigger.name), trigger)
+    return tuple(seen[key] for key in sorted(seen))
+
+
+def _check_writer(writer: str) -> None:
+    if writer not in _WRITERS:
+        raise ValueError(f"writer must be one of {_WRITERS}, not {writer!r}")
+
+
+def alter_trigger_statement(trigger: TargetTrigger, verb: str) -> str:
+    """``ALTER TABLE <schema>.<table> <verb> TRIGGER <name>;``, each name quoted only where
+    PostgreSQL needs it (an upper-case letter, a space, a reserved word). ``verb`` is
+    ``"DISABLE"`` or ``"ENABLE"``. The one statement text every screen shows."""
+    if verb not in _VERBS:
+        raise ValueError(f"verb must be one of {_VERBS}, not {verb!r}")
+    return (
+        f"ALTER TABLE {pg_quote_if_needed(trigger.schema)}.{pg_quote_if_needed(trigger.table)} "
+        f"{verb} TRIGGER {pg_quote_if_needed(trigger.name)};"
+    )
+
+
+def trigger_names_text(triggers: Iterable[TargetTrigger]) -> str:
+    """``orders_audit on app.orders, … and legacy on app.items (disabled)``: at most
+    :data:`_NAMES_SHOWN` names, then ``and N more``. A disabled or replica-only trigger is
+    marked so."""
+    unique = _unique(triggers)
+    names = [
+        f"{trigger.name} on {trigger.qualified_table}{_STATE_MARKS.get(trigger.enabled, '')}"
+        for trigger in unique[:_NAMES_SHOWN]
+    ]
+    more = len(unique) - len(names)
+    if more:
+        return f"{', '.join(names)} and {more} more"
+    if len(names) <= 1:
+        return "".join(names)
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def disable_statements(triggers: Iterable[TargetTrigger]) -> str:
+    """The ``ALTER TABLE … DISABLE TRIGGER …;`` of every trigger, one per line (never
+    capped)."""
+    return "\n".join(alter_trigger_statement(trigger, "DISABLE") for trigger in _unique(triggers))
+
+
+def definitions_text(triggers: Iterable[TargetTrigger]) -> str:
+    """The ``CREATE TRIGGER`` of every trigger (its ``pg_get_triggerdef``), one per line, each
+    ending in one ``;``."""
+    lines = []
+    for trigger in _unique(triggers):
+        definition = trigger.definition.strip().rstrip(";").rstrip()
+        if definition:
+            lines.append(f"{definition};")
+    return "\n".join(lines)
+
+
+def firing_triggers(
+    triggers: Iterable[TargetTrigger], *, writer: str
+) -> "tuple[TargetTrigger, ...]":
+    """The triggers the writer's statements fire: enabled ('O' or 'A'; never 'D' or 'R') on
+    an event it writes -- INSERT or UPDATE for the load (``"load"``), INSERT, UPDATE or
+    DELETE for the CDC sink (``"cdc"``)."""
+    _check_writer(writer)
+    if writer == "load":
+        return tuple(trigger for trigger in _unique(triggers) if trigger.fires_on_load)
+    return tuple(trigger for trigger in _unique(triggers) if trigger.fires_on_cdc)
+
+
+def firing_notice(
+    triggers: Iterable[TargetTrigger], *, writer: str, cdc_migration: bool
+) -> "Optional[tuple[str, str, str]]":
+    """``(header, body, statements)`` of the warning about the triggers the load
+    (``writer="load"``) or CDC (``"cdc"``) fires, with the DISABLE statement of each; None
+    when none of ``triggers`` fires (:func:`firing_triggers`). ``cdc_migration`` (a Full
+    load + CDC run) moves the load's re-enable to cut over; CDC's always is."""
+    firing = firing_triggers(triggers, writer=writer)
+    if not firing:
+        return None
+    one = len(firing) == 1
+    names = trigger_names_text(firing)
+    it, fires = ("it", "fires") if one else ("them", "fire")
+    statement = "the statement" if one else "the statements"
+    limit = _row_limit()
+    if writer == "load":
+        header = (
+            "1 enabled trigger on a table this load writes"
+            if one
+            else f"{len(firing)} enabled triggers on tables this load writes"
+        )
+        enable_again = (
+            f"Enable {it} again at cut over, after CDC's final drain: CDC's writes fire {it} too."
+            if cdc_migration
+            else f"Enable {it} again after the load (ALTER TABLE … ENABLE TRIGGER …)."
+        )
+        body = (
+            f"{names} {fires} as the load writes each row. The copied rows already hold what "
+            "the source's triggers did, so a trigger that fires on them does it again, and a "
+            "row it changes no longer matches the source in Validation's CHECKSUM. "
+            f"Its own writes count toward each batch's {limit}-row transaction, so a trigger "
+            "that writes a row for each row can push a batch past that limit, and the load "
+            "then splits the batch into smaller transactions (slower). "
+            f"Disable {it} before you start: run {statement} below on Aurora DSQL, "
+            f"{_ONE_AT_A_TIME}. {enable_again}"
+        )
+    else:
+        header = (
+            "1 enabled trigger on a table CDC writes"
+            if one
+            else f"{len(firing)} enabled triggers on tables CDC writes"
+        )
+        body = (
+            f"{names} {fires} on every change the sink applies (its upsert fires the INSERT "
+            "and the UPDATE triggers). The changes CDC streams already hold what the source's "
+            "triggers did, so a trigger that fires on them does it again, and its own writes "
+            f"count toward each chunk's {limit}-row transaction. Disable {it} before you "
+            f"start CDC: run {statement} below on Aurora DSQL, {_ONE_AT_A_TIME}, and enable "
+            f"{it} again at cut over, after the final drain."
+        )
+    return header, body, disable_statements(firing)
+
+
+def dropped_notice(
+    dropped: Iterable[TargetTrigger], *, cdc_migration: bool
+) -> "Optional[tuple[str, str, str]]":
+    """``(header, body, definitions)`` of the notice about the triggers this load drops with
+    their tables (a Drop & reload or a recreate), whatever their state, with the
+    ``CREATE TRIGGER`` of each; None when there are none. ``cdc_migration`` (a Full load +
+    CDC run) moves the re-create to cut over."""
+    unique = _unique(dropped)
+    if not unique:
+        return None
+    one = len(unique) == 1
+    names = trigger_names_text(unique)
+    when = "at cut over, after CDC's final drain" if cdc_migration else "after the load"
+    if one:
+        header = "1 trigger is dropped with its table"
+        body = (
+            f"{names} is dropped when this load recreates its table, and nothing re-creates "
+            "it (its function is kept). Copy its definition below and run it on Aurora DSQL "
+            f"{when}."
+        )
+    else:
+        header = f"{len(unique)} triggers are dropped with their tables"
+        body = (
+            f"{names} are dropped when this load recreates their tables, and nothing "
+            "re-creates them (their functions are kept). Copy their definitions below and "
+            f"run them on Aurora DSQL {when}."
+        )
+    if any(not trigger.fires for trigger in unique):
+        body = f"{body} {DISABLED_RECREATED_SENTENCE}"
+    return header, body, definitions_text(unique)
+
+
+def replace_triggers_sentence(
+    triggers: "Optional[Mapping[str, Iterable[TargetTrigger]]]",
+) -> str:
+    """What Schema Conversion's REPLACE confirmation adds about the triggers its
+    ``DROP TABLE`` takes: ``""`` when the replaced tables have none, the triggers (whatever
+    their state) when ``triggers`` (``{table: (trigger, ...)}``) names some, and a generic
+    sentence when the target's triggers could not be read (``None``). Starts with a space."""
+    if triggers is None:
+        return (
+            " Any trigger on a replaced table is dropped with it (the target's triggers "
+            "could not be read)."
+        )
+    unique = _unique(trigger for listed in triggers.values() for trigger in listed)
+    if not unique:
+        return ""
+    sentence = (
+        f" It also drops the triggers on these tables: {trigger_names_text(unique)}. Their "
+        "functions are kept, and nothing re-creates the triggers: copy their definitions below "
+        "and run them after the data load (for a CDC migration, at cut over, after the final "
+        "drain)."
+    )
+    if any(not trigger.fires for trigger in unique):
+        sentence = f"{sentence} {DISABLED_RECREATED_SENTENCE}"
+    return sentence
+
+
+def trigger_log_detail(
+    triggers: Iterable[TargetTrigger], *, writer: str, cdc_migration: bool
+) -> Optional[str]:
+    """The one-line activity-log detail of the triggers the Full Load job (``"load"``) or
+    the CDC job (``"cdc"``) fires (:func:`firing_triggers`), naming at most
+    :data:`_NAMES_SHOWN`; None when none fires. ``cdc_migration`` moves the load's re-enable
+    to cut over; CDC's always is."""
+    firing = firing_triggers(triggers, writer=writer)
+    if not firing:
+        return None
+    one = len(firing) == 1
+    names = trigger_names_text(firing)
+    it, fires = ("it", "fires") if one else ("them", "fire")
+    disable = f"Disable {it} (ALTER TABLE … DISABLE TRIGGER …, one statement at a time)"
+    if writer == "load":
+        counted = (
+            "1 enabled trigger on a table this load writes"
+            if one
+            else f"{len(firing)} enabled triggers on tables this load writes"
+        )
+        when = "at cut over, after CDC's final drain" if cdc_migration else "after the load"
+        return (
+            f"{counted} {fires} as the load writes each row: {names}. "
+            f"{disable} and enable {it} again {when}."
+        )
+    counted = (
+        "1 enabled trigger on a table CDC writes"
+        if one
+        else f"{len(firing)} enabled triggers on tables CDC writes"
+    )
+    return (
+        f"{counted} {fires} on every change the sink applies: {names}. "
+        f"{disable} and enable {it} at cut over, after the final drain."
+    )
+
+
+__all__ = [
+    "DISABLED_RECREATED_SENTENCE",
+    "alter_trigger_statement",
+    "definitions_text",
+    "disable_statements",
+    "dropped_notice",
+    "firing_notice",
+    "firing_triggers",
+    "replace_triggers_sentence",
+    "trigger_log_detail",
+    "trigger_names_text",
+]
