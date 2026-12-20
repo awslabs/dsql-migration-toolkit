@@ -1139,6 +1139,142 @@ def target_column_types(
     return found
 
 
+# Every user trigger on a table in the schemas asked for (target_user_triggers), whatever its
+# state: the callers filter on tgenabled ('O' enabled, 'A' always, 'D' disabled, 'R' replica
+# only; TargetTrigger.fires), so the query has no tgenabled predicate. NOT t.tgisinternal
+# leaves out the triggers PostgreSQL makes for a constraint. pg_get_triggerdef is the CREATE
+# TRIGGER a dropped trigger is re-created from (it carries no enable state). Bounded by the
+# number of user triggers in those schemas.
+TARGET_TRIGGERS_QUERY = (
+    "SELECT n.nspname, c.relname, t.tgname, t.tgenabled, pg_catalog.pg_get_triggerdef(t.oid) "
+    "FROM pg_catalog.pg_trigger t "
+    "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE NOT t.tgisinternal AND n.nspname = ANY(%(schemas)s) "
+    "ORDER BY n.nspname, c.relname, t.tgname"
+)
+
+# The names of the functions and procedures in the schemas asked for (target_routine_names):
+# overloads share a name, so one row each is enough to say a routine exists under it.
+TARGET_ROUTINES_QUERY = (
+    "SELECT n.nspname, p.proname "
+    "FROM pg_catalog.pg_proc p "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+    "WHERE n.nspname = ANY(%(schemas)s)"
+)
+
+
+@dataclass(frozen=True)
+class TargetTrigger:
+    """One user trigger Aurora DSQL holds, as :data:`TARGET_TRIGGERS_QUERY` reads it."""
+
+    schema: str
+    table: str
+    name: str
+    # pg_trigger.tgenabled: 'O' (enabled), 'A' (always), 'D' (disabled), 'R' (replica only).
+    enabled: str
+    # pg_get_triggerdef: the CREATE TRIGGER statement, without a trailing ';'.
+    definition: str
+
+    @property
+    def qualified_table(self) -> str:
+        return f"{self.schema}.{self.table}"
+
+    @property
+    def fires(self) -> bool:
+        """Whether it fires on a write. An 'R' (ENABLE REPLICA) trigger never does on Aurora
+        DSQL: a session cannot set session_replication_role (0A000), so every session runs
+        as 'origin' (verified live)."""
+        return self.enabled in ("O", "A")
+
+
+def _schemas_bound(schemas: "Collection[str]") -> "list[str]":
+    return sorted({str(schema) for schema in schemas if schema})
+
+
+def _read_by_schemas(
+    statement: str, schemas: "list[str]", connection_factory: Callable[[], Any]
+) -> "list[tuple]":
+    """The rows of ``statement`` bound to ``{"schemas": schemas}``, over one connection that
+    is closed whatever happens. Raises when the target cannot be read."""
+    connection = connection_factory()
+    try:
+        cursor = connection.cursor()
+        try:
+            cursor.execute(statement, {"schemas": schemas})
+            return list(cursor.fetchall())
+        finally:
+            _safe_close(cursor)
+    finally:
+        _safe_close(connection)
+
+
+def target_user_triggers(
+    schemas: "Collection[str]", *, connection_factory: Callable[[], Any]
+) -> "tuple[TargetTrigger, ...]":
+    """Every user trigger on a table in ``schemas`` that Aurora DSQL holds, read now (read-
+    only), enabled or not, with its definition. ONE catalog query over one connection, none
+    when no schema is asked for, bounded by the user triggers in those schemas.
+
+    Raises when the target cannot be read: an empty answer would read as "no trigger"."""
+    bound = _schemas_bound(schemas)
+    if not bound:
+        return ()
+    rows = _read_by_schemas(TARGET_TRIGGERS_QUERY, bound, connection_factory)
+    return tuple(
+        TargetTrigger(
+            schema=str(schema),
+            table=str(table),
+            name=str(name),
+            enabled=str(enabled),
+            definition="" if definition is None else str(definition),
+        )
+        for schema, table, name, enabled, definition in rows
+    )
+
+
+def target_triggers(
+    table_names: "Collection[str]", *, connection_factory: Callable[[], Any]
+) -> "dict[str, tuple[TargetTrigger, ...]]":
+    """``{schema.table: (trigger, ...)}`` of the user triggers on the tables asked for (each
+    name split at its first '.'), enabled or not, read now (read-only). A table with no
+    trigger, or one Aurora DSQL does not hold, is absent, and a name without a schema is not
+    read. ONE catalog query (:func:`target_user_triggers` over the tables' schemas; none when
+    nothing is asked for); only the exact (schema, table) pairs asked for are kept.
+
+    Raises when the target cannot be read: an empty answer would read as "no trigger"."""
+    wanted: dict[tuple[str, str], str] = {}
+    for name in table_names:
+        schema, dot, table = str(name).partition(".")
+        if dot and schema and table:
+            wanted[(schema, table)] = f"{schema}.{table}"
+    if not wanted:
+        return {}
+    found: dict[str, list[TargetTrigger]] = {}
+    for trigger in target_user_triggers(
+        {schema for schema, _table in wanted}, connection_factory=connection_factory
+    ):
+        key = wanted.get((trigger.schema, trigger.table))
+        if key is not None:
+            found.setdefault(key, []).append(trigger)
+    return {key: tuple(triggers) for key, triggers in found.items()}
+
+
+def target_routine_names(
+    schemas: "Collection[str]", *, connection_factory: Callable[[], Any]
+) -> "set[tuple[str, str]]":
+    """``{(schema, name)}`` of the functions and procedures in ``schemas`` that Aurora DSQL
+    holds, read now (read-only); overloads share one entry. ONE catalog query over one
+    connection, none when no schema is asked for.
+
+    Raises when the target cannot be read: an empty answer would read as "none there"."""
+    bound = _schemas_bound(schemas)
+    if not bound:
+        return set()
+    rows = _read_by_schemas(TARGET_ROUTINES_QUERY, bound, connection_factory)
+    return {(str(schema), str(name)) for schema, name in rows}
+
+
 def target_primary_keys(
     table_names: Sequence[str],
     *,
@@ -2474,6 +2610,12 @@ __all__ = [
     "target_index_names",
     "target_network_columns",
     "NETWORK_COLUMNS_QUERY",
+    "TargetTrigger",
+    "TARGET_TRIGGERS_QUERY",
+    "TARGET_ROUTINES_QUERY",
+    "target_user_triggers",
+    "target_triggers",
+    "target_routine_names",
     "INDEX_BUILD_UNLISTED_DETAILS",
     "IndexBuildRead",
     "index_build_states",
