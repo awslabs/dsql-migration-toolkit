@@ -1217,13 +1217,16 @@ def test_every_query_converter_code_has_a_header() -> None:
     from dsql_migrator.ui.query_playground import _WARNING_HEADERS, warning_header
 
     codes = _converter_codes()
-    assert {"SESSION_SETTING", "COLLATION_LEFT_OUT", "MYSQL_SEMANTICS"} <= codes
+    assert {
+        "SESSION_SETTING", "CONNECTION_RELEASE", "COLLATION_LEFT_OUT", "MYSQL_SEMANTICS"
+    } <= codes
     assert sorted(codes - set(_WARNING_HEADERS)) == []
     assert sorted(set(_WARNING_HEADERS) - codes) == []
     for code in codes:
         assert warning_header(code) == _WARNING_HEADERS[code]
         assert warning_header(code) != code.replace("_", " ").title(), code
     assert warning_header("SESSION_SETTING") == "Session setting to review"
+    assert warning_header("CONNECTION_RELEASE") == "RELEASE left out"
     assert warning_header("MYSQL_SEMANTICS") == "MySQL behaviour that differs on Aurora DSQL"
 
 
@@ -1264,6 +1267,19 @@ def test_the_conversion_notices_use_the_mapped_header(monkeypatch) -> None:
     setting = QueryConverter().convert("SET sql_mode = ''")
     assert [w.code for w in setting.warnings] == ["SESSION_SETTING"]
     assert _recorded_headers(monkeypatch, setting)[1:] == ["Session setting to review"]
+
+
+@pytest.mark.parametrize("sql", ["COMMIT RELEASE", "ROLLBACK WORK AND NO CHAIN RELEASE"])
+def test_a_mysql_release_note_is_not_titled_a_session_setting(monkeypatch, sql: str) -> None:
+    # MySQL's COMMIT / ROLLBACK ... RELEASE sets nothing: its note (close the connection in the
+    # application) was titled "Session setting to review", pointing at a setting that does not
+    # exist. It is titled by the option it leaves out.
+    result = QueryConverter().convert(sql)
+    assert [w.code for w in result.warnings] == ["CONNECTION_RELEASE"]
+    assert "closes the connection" in result.warnings[0].message
+    headers = _recorded_headers(monkeypatch, result)
+    assert headers[1:] == ["RELEASE left out"]
+    assert "Session setting to review" not in headers
 
 
 def test_a_postgresql_statement_is_labelled_original_postgresql(monkeypatch) -> None:
@@ -1324,3 +1340,85 @@ def test_the_screen_labels_the_original_with_the_sessions_source(
     assert state.result is not None
     shown = [el.text for el in ui.els if el.kind == "label" and el.text.startswith("Original")]
     assert shown and set(shown) == {label}
+
+
+def test_a_stored_conversion_keeps_the_engine_it_was_converted_as(monkeypatch) -> None:
+    # The screen is reachable before a source is connected, when it converts as MySQL, and its
+    # state outlives a change of the session's source. The stored result's card read the
+    # session's CURRENT engine, so a MySQL conversion was labelled "Original (PostgreSQL)"
+    # (and its AI DBA chats grounded as PostgreSQL) once a PostgreSQL source was connected. It
+    # keeps the engine it was converted as; the next Convert uses the new one.
+    import sys
+    import types
+
+    from dsql_migrator.core.models import Classification, SourceType, TargetConnectionConfig
+    from dsql_migrator.core.query_playground import ExecutionProbe, ProbeMode, ProbeOutcome
+    from dsql_migrator.ui import query_playground as qp
+    from dsql_migrator.ui.ai_assist import build_ai_assist_config
+    from dsql_migrator.ui.session import SessionStore
+    from tests.test_ui_connect_ai_status import _io_bound, _Ui
+
+    engines: list = []
+    for name in ("build_query_chat_system", "build_query_optimize_system"):
+        real = getattr(qp, name)
+
+        def _spy(*a, source_engine=None, _real=real, _name=name, **k):
+            engines.append((_name, source_engine))
+            return _real(*a, source_engine=source_engine, **k)
+
+        monkeypatch.setattr(qp, name, _spy)
+
+    store = SessionStore()
+    session = store.get_or_create("s")
+    session.set_target(
+        TargetConnectionConfig(cluster_endpoint="c.dsql.us-east-1.on.aws", region="us-east-1")
+    )
+    session.set_ai_assist(build_ai_assist_config(enabled=True))
+    playground = PlaygroundStore()
+    state = playground.get_or_create("s")
+    state.sql = "SELECT id FROM t WHERE qty LIMIT 1 FOR UPDATE"
+    fake = types.ModuleType("nicegui")
+    fake.run = types.SimpleNamespace(io_bound=_io_bound, cpu_bound=_io_bound)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "nicegui", fake)
+
+    def screen() -> _Ui:
+        ui = _Ui()
+        fake.ui = ui  # type: ignore[attr-defined]
+        content = qp.build_query_playground_screen(
+            store, "s", playground_store=playground, open_ai_scope=lambda **_k: None
+        )
+        content(lambda: None)
+        return ui
+
+    def originals(ui: _Ui) -> set:
+        return {el.text for el in ui.els if el.kind == "label" and el.text.startswith("Original")}
+
+    ui = screen()
+    ui.find_button("Convert").click()
+    converted = state.result
+    assert converted is not None
+    assert converted.classification is Classification.MANUAL  # MySQL's rules: a row-lock note
+    assert originals(ui) == {"Original (MySQL)"}
+
+    # A PostgreSQL source is connected (here: restored) and the user comes back.
+    session.set_restored_source_type(SourceType.POSTGRES)
+    state.set_probe(ExecutionProbe(outcome=ProbeOutcome.PASSED, mode=ProbeMode.EXPLAIN))
+    ui = screen()
+    assert any(el.text.startswith("Paste a PostgreSQL statement") for el in ui.els)
+    assert state.result is converted
+    assert originals(ui) == {"Original (MySQL)"}
+    ui.find_button("Review with AI DBA").click()
+    ui.find_button("Tune with AI DBA").click()
+    assert engines == [
+        ("build_query_chat_system", "MySQL"),
+        ("build_query_optimize_system", "MySQL"),
+    ], engines
+
+    # Converting again converts as PostgreSQL and labels it so.
+    ui.find_button("Convert").click()
+    assert state.result is not converted
+    ui = screen()
+    assert originals(ui) == {"Original (PostgreSQL)"}
+    assert state.result_source_word == "PostgreSQL"
+    state.clear()
+    assert state.result is None and state.result_source_word is None

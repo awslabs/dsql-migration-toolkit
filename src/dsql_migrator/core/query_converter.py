@@ -252,10 +252,12 @@ CODE_EXPLAIN_STATEMENT = "EXPLAIN_STATEMENT"
 # A MySQL SET time_zone the conversion cannot write as Aurora DSQL's SET TIME ZONE (SYSTEM,
 # a variable, SET GLOBAL, ...): Aurora DSQL has no time_zone parameter.
 CODE_TIME_ZONE = "TIME_ZONE"
-# A MySQL session behaviour Aurora DSQL has no form for: COMMIT / ROLLBACK ... RELEASE,
-# written without its RELEASE (the application closes the connection), and a session SET
-# (sql_mode, autocommit, foreign_key_checks, another isolation level, ...) left as written.
+# A MySQL session SET Aurora DSQL has no form for (sql_mode, autocommit, foreign_key_checks,
+# another isolation level, ...), left as written.
 CODE_SESSION_SETTING = "SESSION_SETTING"
+# MySQL's COMMIT / ROLLBACK ... RELEASE, written without its RELEASE: Aurora DSQL has no
+# option that closes the connection, so the application closes it.
+CODE_CONNECTION_RELEASE = "CONNECTION_RELEASE"
 # MySQL's SET NAMES utf8mb4 COLLATE x, written SET client_encoding = 'UTF8', has no COLLATE:
 # Aurora DSQL compares text by its C collation. For information (Automatic), no action needed.
 CODE_COLLATION_LEFT_OUT = "COLLATION_LEFT_OUT"
@@ -2529,7 +2531,7 @@ def _rewrite_transaction_chains(
     as the two statements it is -- ``COMMIT; BEGIN`` / ``ROLLBACK; BEGIN``: MySQL and
     PostgreSQL end the transaction and start a new one. ``AND NO CHAIN`` and MySQL's ``NO
     RELEASE`` change nothing and are left out; MySQL's ``RELEASE``, which also closes the
-    connection, is left out with a MANUAL note (CODE_SESSION_SETTING). A ``ROLLBACK TO`` a
+    connection, is left out with a MANUAL note (CODE_CONNECTION_RELEASE). A ``ROLLBACK TO`` a
     savepoint is never chained.
 
     Returns the tree (a single statement that becomes two is a block), the notes, and the
@@ -2557,7 +2559,9 @@ def _rewrite_transaction_chains(
         if statement is not None and not isinstance(statement, exp.Semicolon):
             place += 1
     warnings = [
-        QueryWarning(code=CODE_SESSION_SETTING, classification=Classification.MANUAL, message=note)
+        QueryWarning(
+            code=CODE_CONNECTION_RELEASE, classification=Classification.MANUAL, message=note
+        )
         for note in dict.fromkeys(notes)
     ]
     if chained:
@@ -4147,6 +4151,7 @@ __all__ = [
     "CODE_EXPLAIN_STATEMENT",
     "CODE_TIME_ZONE",
     "CODE_SESSION_SETTING",
+    "CODE_CONNECTION_RELEASE",
     "CODE_COLLATION_LEFT_OUT",
     "CODE_UNTRANSLATED_CALL",
     "CODE_UNMAPPED_DATE_FORMAT",

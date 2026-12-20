@@ -13,7 +13,7 @@
   (it was ``START AS TRANSACTION``).
 * ``AND NO CHAIN`` and MySQL's ``NO RELEASE`` are left out, their comments kept. MySQL's
   ``RELEASE`` (close the connection after it), a parse error before, is left out with a
-  Review needed note (``SESSION_SETTING``).
+  Review needed note (``CONNECTION_RELEASE``: it sets nothing, so not ``SESSION_SETTING``).
 * The new BEGIN is seen by the checks after it (a ``SET time_zone`` in the chained
   transaction gets its note) and moves a later statement's IGNORE with it, counted as the
   IGNORE's place is: without empty statements (``;;``) or a comment between two ``;``.
@@ -37,6 +37,7 @@ import pytest
 from dsql_migrator.core.models import Classification, SourceType
 from dsql_migrator.core.query_converter import (
     CODE_COLLATION_LEFT_OUT,
+    CODE_CONNECTION_RELEASE,
     CODE_MIXED_CASE_NAME,
     CODE_MYSQL_ONLY_DML,
     CODE_PARSE_ERROR,
@@ -139,12 +140,13 @@ def test_mysql_no_release_is_left_out(sql, converted) -> None:
         ("ROLLBACK WORK AND NO CHAIN RELEASE", "ROLLBACK"),
     ],
 )
-def test_mysql_release_is_left_out_with_a_session_setting_note(sql, converted) -> None:
-    # A parse error before: written without it, Review needed, the connection the app's.
+def test_mysql_release_is_left_out_with_a_connection_release_note(sql, converted) -> None:
+    # A parse error before: written without it, Review needed, the connection the app's. Its
+    # own code: RELEASE sets no session setting (it was SESSION_SETTING, titled so in the UI).
     result = _convert("mysql", sql)
     assert result.converted_sql == converted
     assert result.classification is Classification.MANUAL
-    assert [warning.code for warning in result.warnings] == [CODE_SESSION_SETTING]
+    assert [warning.code for warning in result.warnings] == [CODE_CONNECTION_RELEASE]
     message = result.warnings[0].message
     assert result.warnings[0].classification is Classification.MANUAL
     assert message == (
@@ -157,7 +159,14 @@ def test_mysql_release_is_left_out_with_a_session_setting_note(sql, converted) -
 def test_two_releases_give_one_note() -> None:
     result = _convert("mysql", "COMMIT RELEASE; ROLLBACK RELEASE")
     assert result.converted_sql == "COMMIT; ROLLBACK"
-    assert [warning.code for warning in result.warnings] == [CODE_SESSION_SETTING]
+    assert [warning.code for warning in result.warnings] == [CODE_CONNECTION_RELEASE]
+    # Next to a session SET, each keeps its own code.
+    result = _convert("mysql", "COMMIT RELEASE; SET sql_mode = ''")
+    assert result.converted_sql == "COMMIT; SET sql_mode = ''"
+    assert [warning.code for warning in result.warnings] == [
+        CODE_CONNECTION_RELEASE,
+        CODE_SESSION_SETTING,
+    ]
 
 
 @pytest.mark.parametrize(

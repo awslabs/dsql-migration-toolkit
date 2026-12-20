@@ -135,6 +135,7 @@ _WARNING_HEADERS: dict[str, str] = {
     "EXPLAIN_STATEMENT": "MySQL EXPLAIN / DESCRIBE",
     "TIME_ZONE": "Time zone setting to review",
     "SESSION_SETTING": "Session setting to review",
+    "CONNECTION_RELEASE": "RELEASE left out",
     "COLLATION_LEFT_OUT": "COLLATE left out",
     "UNTRANSLATED_CALL": "Function call left as written",
     "UNMAPPED_DATE_FORMAT": "Date format with no Aurora DSQL pattern",
@@ -452,8 +453,9 @@ def probe_outcome_tone(outcome: ProbeOutcome) -> str:
 class PlaygroundState:
     """Per-session Query Playground inputs/outputs.
 
-    ``sql`` is the editable input; ``result`` is the last conversion and ``probe``
-    the last target test. ``probe`` is produced by a background worker (the test
+    ``sql`` is the editable input; ``result`` is the last conversion, ``result_source_word``
+    the source engine it was converted as ("MySQL", "PostgreSQL"), and ``probe`` the last
+    target test. ``probe`` is produced by a background worker (the test
     is a network round-trip) and read by the UI poller, so it is guarded by a lock
     for the cross-thread handoff (mirroring the step screens). AI assistance is
     handled by the shared right chat drawer (the same component the Evaluation /
@@ -465,6 +467,11 @@ class PlaygroundState:
         self._lock = threading.Lock()
         self.sql: str = ""
         self.result: Optional[QueryConversionResult] = None
+        # The engine ``result`` was converted as. Kept with it because the state outlives
+        # a change of the session's source (the screen is reachable before a source is
+        # connected, when it converts as MySQL): the stored result stays a conversion of
+        # that engine's SQL. None = not recorded (fall back to the session's engine).
+        self.result_source_word: Optional[str] = None
         self._probe: Optional[ExecutionProbe] = None
         self._probing: bool = False
         # When True, a SELECT target test uses EXPLAIN ANALYZE (actually runs the
@@ -482,9 +489,13 @@ class PlaygroundState:
         self.target_schemas: Optional[list[str]] = None
         self.schemas_loading: bool = False
 
-    def set_result(self, result: QueryConversionResult) -> None:
-        """Record the latest conversion and clear any stale probe verdict."""
+    def set_result(
+        self, result: QueryConversionResult, *, source_word: Optional[str] = None
+    ) -> None:
+        """Record the latest conversion, the source engine it was converted as, and clear
+        any stale probe verdict."""
         self.result = result
+        self.result_source_word = source_word
         with self._lock:
             self._probe = None
 
@@ -518,6 +529,7 @@ class PlaygroundState:
             self._probe = None
             self._probing = False
         self.result = None
+        self.result_source_word = None
 
 
 @dataclass
@@ -613,8 +625,14 @@ def build_query_playground_screen(
     make_factory = target_connection_factory or _default_target_connection_factory
 
     def _engine_word() -> str:
-        """The session's CURRENT source engine word, for the intro and the AI grounding."""
+        """The session's CURRENT source engine word, for the intro and a new conversion."""
         return source_engine_word(session_source_type(session))
+
+    def _result_engine_word() -> str:
+        """The engine the stored result was converted as, for its card and its AI chats:
+        the session's source may have changed since (a MySQL conversion made before a
+        PostgreSQL source was connected is still MySQL's)."""
+        return state.result_source_word or _engine_word()
 
     def _query_converter() -> QueryConverter:
         """The converter for the session's CURRENT source engine.
@@ -782,7 +800,7 @@ def build_query_playground_screen(
                 ):
                     ui.timer(0.01, _load_test_schemas, once=True)
                 with ui.column().classes("w-full gap-3") as results_box:
-                    _render_conversion(ui, result, source_word=_engine_word())
+                    _render_conversion(ui, result, source_word=_result_engine_word())
                     _render_test_panel(result, on_test, render_results.refresh)
                     _render_ai_panel(result, on_ask_ai, on_optimize_ai)
                 if scroll_after_convert["pending"]:
@@ -815,7 +833,9 @@ def build_query_playground_screen(
                     pass
                 # Pretty-print the converted SQL (multi-line, indented) so a long
                 # statement is readable; formatting only, never semantics.
-                state.set_result(_query_converter().convert(sql, pretty=True))
+                state.set_result(
+                    _query_converter().convert(sql, pretty=True), source_word=_engine_word()
+                )
                 if ai_post_event is not None:
                     converted = state.result
                     if converted is not None:
@@ -967,7 +987,7 @@ def build_query_playground_screen(
                     if probe is not None and probe.outcome is ProbeOutcome.FAILED
                     else None
                 )
-                engine = _engine_word()
+                engine = _result_engine_word()
                 system = build_query_chat_system(
                     result.original_sql,
                     result.converted_sql or "",
@@ -1028,7 +1048,7 @@ def build_query_playground_screen(
                     if probe is not None and probe.dpu is not None
                     else None
                 )
-                engine = _engine_word()
+                engine = _result_engine_word()
                 system = build_query_optimize_system(
                     result.original_sql,
                     result.converted_sql or "",
