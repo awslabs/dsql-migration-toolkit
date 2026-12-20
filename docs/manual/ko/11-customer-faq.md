@@ -492,6 +492,21 @@ Full Load만 쓰는 경우를 포함한 전체 컷오버 절차는
 > 태스크는 절대 보유하지 않지만, **로컬 실행 시에는 사용자 본인 신원이 CDC 행 전체를 보유**해야
 > 하므로 CDC에는 Fargate를 권장합니다.
 
+**CDC 소스 시크릿.** 소스를 사용자명과 비밀번호로 연결했다면 **Deploy CDC infrastructure**가
+그 자격증명을 Secrets Manager 시크릿 `mysql-dsql-migrator/cdc/<CDC 스택 이름>/source`에
+저장합니다. Debezium 커넥터는 자격증명을 Secrets Manager에서만 읽기 때문입니다.
+**Delete CDC infrastructure**는 이 시크릿의 삭제를 예약합니다. 시크릿은 AWS 관리형 키
+`aws/secretsmanager`로 암호화되며, `DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID`가 고객 관리형 KMS
+키(키 ID, ARN 또는 별칭)를 지정하면 그 키로 암호화됩니다. 이 키는 시크릿을 만들 때만 쓰입니다.
+어느 스택도 그런 키에 대한 권한을 부여하지 않으므로, 키 정책이 앱이 실행되는 신원(로컬에서는
+본인 신원, EC2 호스트에서는 호스트 역할)에게는 Secrets Manager를 통한 사용(`kms:GenerateDataKey`,
+`kms:Decrypt`)을, CDC 커넥터 역할(이름은 CDC 스택이 생성)에게는 복호화(`kms:Decrypt`)를 허용해야
+합니다. 예를 들어 AWS 관리형 키 자체의 정책처럼, 이 계정의 보안 주체(`kms:CallerAccount`)에게
+`secretsmanager.<region>.amazonaws.com`을 통한 경우(`kms:ViaService`)에만 둘 다 허용합니다.
+로컬 실행에서는 앱을 시작하는 셸에서 이 변수를 export 하세요(앱은 `.env`에서 이 값을 읽지
+않습니다). 단일 EC2 호스트에서는 `/etc/dsql-migrator.env`에 추가하고 앱을 재시작하세요. ECS
+Fargate 템플릿에는 이를 위한 파라미터가 없습니다. 실제 배포 환경에서는 테스트하지 않았습니다.
+
 **Q30. 여러 마이그레이션을 동시에 하거나 도구를 수평 확장할 수 있나요?**
 
 AWS에 배포하는 형태는 **ECS Fargate 태스크 하나로 동작**하며, **태스크를 두 개 이상 늘려 실행하지

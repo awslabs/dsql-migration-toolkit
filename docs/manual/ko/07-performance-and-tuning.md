@@ -101,6 +101,7 @@ Load**와 **Validation**은 환경 변수나 **Settings**(§7.6)로 튜닝하고
 | `DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM` | 4 | ≤ 16 | 동시에 적재하는 테이블, 또는 큰 테이블의 부분 수: 각각 worker 프로세스 하나와 소스 연결 하나를 씁니다. 큰 실행에서는 태스크의 vCPU 수(최대 16)로 설정하세요. |
 | `DSQL_MIGRATOR_FULL_LOAD_BATCH_PARALLELISM` | 8 | ≤ 32 | 테이블 또는 부분당 동시 진행 배치의 최대 수(배치마다 자신의 Aurora DSQL 연결). 그 안에서 도구는 읽는 키 범위당 최대 2개, 이 값이 더 작지 않으면 최소 4개를 두므로(실행 전체로는 최대 128개), 키 범위 한두 개로 읽는 테이블에서는 4보다 큰 값이 아무것도 바꾸지 않습니다. |
 | `DSQL_MIGRATOR_FULL_LOAD_BATCH_ROWS` | 2000 | ≤ 3000 | 배치 쓰기당 행 수(DSQL 3000행 하드 상한). |
+| `DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS` | 20 | 1–100 | 배치 하나를 시도하는 횟수: 쓰기 충돌(`40001`), Aurora DSQL의 일시적 사용 불가(`XX000`), 연결 끊김이 생기면 점점 길어지는 대기 후 새 연결로 다시 시도합니다(20이면 대기는 모두 합쳐 최대 약 66초). 횟수를 다 쓴 배치는 그 테이블을 실패시키며, 그 테이블은 **Retry unfinished tables**로 다시 적재합니다. 그 때문에 quarantine되는 행은 없습니다. 연결이 한꺼번에 끊기는 동안 테이블이 이렇게 실패할 때만 올리세요. |
 | `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS` | `0`(자동) | ≤ 32 | **큰** 테이블을 몇 개의 기본 키 구간(K)으로 나누어 읽고 쓰는지([§3.8](03-full-load.md#38-병렬-적재)). `0`: 추정 5,000,000행부터 2,500,000행마다 구간 하나, 최대 32; `1`: 꺼짐; `2`–`32`: 정확히 그 수. *Tables in parallel*이 1보다 크고 선행 기본 키 컬럼이 정수여야 합니다. **Settings → Full Load**의 *Reader shards per large table*로도 설정. |
 | `DSQL_MIGRATOR_FULL_LOAD_SHARD_MIN_ROWS` | 1000000 | — | 이 추정 행수 이상인 테이블만 나눔(자동은 5,000,000행도 필요); 더 작은 테이블은 단일 리더. |
 

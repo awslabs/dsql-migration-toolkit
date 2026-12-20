@@ -493,6 +493,23 @@ must hold them**):
 > never holds it; **running locally, your own identity must hold the entire CDC row**,
 > which is why Fargate is recommended for CDC.
 
+**The CDC source secret.** When the source was connected with a username and password,
+**Deploy CDC infrastructure** stores them in the Secrets Manager secret
+`mysql-dsql-migrator/cdc/<CDC stack name>/source`, because the Debezium connector reads
+credentials only from Secrets Manager; **Delete CDC infrastructure** schedules it for
+deletion. It is encrypted with the AWS managed key `aws/secretsmanager` unless
+`DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID` names a customer managed KMS key (key ID, ARN or
+alias), which is used only when the secret is created. Neither stack grants access to such
+a key, so its key policy must let the identity the app runs as (yours locally, the host
+role on the EC2 host) use it through Secrets Manager (`kms:GenerateDataKey` and
+`kms:Decrypt`), and let the CDC connectors' role, whose name the CDC stack generates,
+decrypt with it (`kms:Decrypt`). For example, allow both to principals of this account
+(`kms:CallerAccount`) only via `secretsmanager.<region>.amazonaws.com` (`kms:ViaService`),
+as the AWS managed key's own policy does. For a local run, export the variable in the
+shell you start the app from (the app does not read it from `.env`); on the single EC2
+host, add it to `/etc/dsql-migrator.env` and restart the app. The ECS Fargate template has
+no parameter for it. Not tested on a live deployment.
+
 **Q30. Can I run more than one migration / scale the tool horizontally?**
 
 The AWS-hosted form is a **single ECS Fargate task**; don't run more than one. Its job and

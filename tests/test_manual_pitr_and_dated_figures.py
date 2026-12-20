@@ -23,6 +23,10 @@ v0.1.595 D4: 7.5's conditions box and chapter 12's intro say when their figures 
 measured: Full Load in October 2026 and CDC in July 2026, both before the November 2026
 storage upgrade.
 
+v0.1.595 D6: two settings the manual did not name. 7.2's Full Load table lists
+DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS (its default, bounds and the longest wait are the
+code's), and FAQ Q29 describes the CDC source secret and DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID.
+
 Fact pins over the flattened text (ja's has no spaces), so a re-wrap does not break them.
 """
 
@@ -223,3 +227,77 @@ def test_the_performance_appendix_dates_each_data_path(lang) -> None:
     assert _has(lang, intro, _UPGRADE[lang]), lang
     for fact in _PATH_DATES[lang]:
         assert _has(lang, intro, fact), (lang, fact)
+
+
+def _field_bounds(name: str) -> tuple:
+    from dsql_migrator.config import AppConfig
+
+    field = AppConfig.model_fields[name]
+    bounds = {
+        kind: getattr(meta, kind)
+        for meta in field.metadata
+        for kind in ("ge", "le")
+        if getattr(meta, kind, None) is not None
+    }
+    return field.default, bounds["ge"], bounds["le"]
+
+
+def _longest_batch_wait(attempts: int) -> float:
+    """The most a batch can sleep over ``attempts`` tries: one jittered, capped backoff
+    (``with_occ_retry``) before each retry, at the batched loader's base delay."""
+    import inspect
+
+    from dsql_migrator.core.batched_import import BatchedImporter
+    from dsql_migrator.core.occ import DEFAULT_MAX_DELAY_SECONDS, with_occ_retry
+
+    base = inspect.signature(BatchedImporter).parameters["occ_base_delay"].default
+    cap = inspect.signature(with_occ_retry).parameters["max_delay"].default
+    assert cap == DEFAULT_MAX_DELAY_SECONDS
+    return sum(min(cap, base * 2**retry) for retry in range(attempts - 1))
+
+
+_ABOUT_SECONDS = {"en": "about {} s", "ko": "약 {}초", "ja": "約 {} 秒"}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_full_load_table_lists_the_batch_retry_budget(lang) -> None:
+    # FAILS WITHOUT THE FIX: 7.2's Full Load table had no row for the per-batch retry
+    # budget, though it is read from the environment and decides when a batch gives up.
+    default, low, high = _field_bounds("full_load_occ_max_attempts")
+    raw = (MANUAL / lang / "07-performance-and-tuning.md").read_text(encoding="utf-8")
+    table = raw.split("\n## 7.2", 1)[1].split("\n### Full Load\n", 1)[1].split("\n### ", 1)[0]
+    head = f"| `DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS` | {default} | {low}–{high} | "
+    (row,) = [line for line in table.splitlines() if line.startswith(head)]
+    wait = _ABOUT_SECONDS[lang].format(round(_longest_batch_wait(default)))
+    assert _has(lang, _flat(lang, row), wait), (lang, wait)
+    assert "**Retry unfinished tables**" in row, lang
+
+
+_STACK_NAME = {"en": "<CDC stack name>", "ko": "<CDC 스택 이름>", "ja": "<CDC スタック名>"}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_faq_q29_describes_the_cdc_source_secret_and_its_kms_key(lang) -> None:
+    # FAILS WITHOUT THE FIX: Q29 named neither the secret Deploy CDC infrastructure creates
+    # for a password-connected source nor the setting that picks its KMS key, and no stack
+    # grants the key policy a customer managed key needs.
+    from dsql_migrator.config import AppConfig
+    from dsql_migrator.core.secrets import cdc_source_secret_name
+
+    assert "DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID" in (
+        AppConfig.model_fields["cdc_secret_kms_key_id"].description
+    )
+    q29 = _page(lang, "11-customer-faq.md").split("**Q29.", 1)[1].split("**Q30.", 1)[0]
+    for fact in (
+        f"`{cdc_source_secret_name(_STACK_NAME[lang])}`",
+        "**Deploy CDC infrastructure**",
+        "**Delete CDC infrastructure**",
+        "`DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID`",
+        "`aws/secretsmanager`",
+        "`kms:GenerateDataKey`",
+        "`kms:Decrypt`",
+        "`kms:CallerAccount`",
+        "`kms:ViaService`",
+        "`/etc/dsql-migrator.env`",
+    ):
+        assert _has(lang, q29, fact), (lang, fact)
