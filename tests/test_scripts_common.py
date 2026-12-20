@@ -8,9 +8,11 @@
 killed the load by exiting. Past the deadline it now logs once and keeps waiting.
 
 ``count_result`` / ``compare_verdict``: ``compare_rows.py`` called a table whose counts
-agree but whose PK range moved (usual while writes run) ``DIFFER (Δ=+0)``. It is now
-``COUNT MATCH (range moving)``: still not a match (the exit code and ``--watch`` are
-unchanged), but no longer read as lost rows.
+agree but whose PK range differs ``DIFFER (Δ=+0)``. It is now ``COUNT MATCH, PK RANGE
+DIFFERS``: still not a match (the exit code and ``--watch`` are unchanged), but no
+longer read as lost rows. The text names no cause: writes may still be running, or the
+two sides sort the key differently for good (a text key under the source's collation
+vs Aurora DSQL's C collation), so it must not say "still moving".
 
 Nothing here connects anywhere: the helpers take a job manager double, a fake clock
 and plain values, and the scripts are only parsed.
@@ -128,8 +130,20 @@ def test_count_result_counts_that_differ():
 
 def test_count_result_equal_counts_with_a_moved_range():
     # FAILS WITHOUT THE FIX: compare_rows printed "DIFFER (Δ=+0)" here.
-    assert c.count_result(10, 10, (3, 12), (1, 10)) == ("COUNT MATCH (range moving)", False)
-    assert c.count_result(10, 10, (1, 11), (1, 10)) == ("COUNT MATCH (range moving)", False)
+    differs = ("COUNT MATCH, PK RANGE DIFFERS", False)
+    assert c.count_result(10, 10, (3, 12), (1, 10)) == differs
+    assert c.count_result(10, 10, (1, 11), (1, 10)) == differs
+
+
+def test_count_result_a_text_key_sorted_by_two_collations_is_not_called_moving():
+    # The same two rows, nothing writing: the source's case-insensitive collation puts
+    # 'alpha' first, Aurora DSQL's C collation puts 'Zeta' first. Still not a match
+    # (exit code unchanged), but the text must not blame writes in flight.
+    text, matched = c.count_result(2, 2, ("alpha", "Zeta"), ("Zeta", "alpha"))
+    assert (text, matched) == ("COUNT MATCH, PK RANGE DIFFERS", False)
+    assert "moving" not in text.lower()
+    verdict = c.compare_verdict([text])
+    assert "STILL MOVING" not in verdict and "sort the key differently" in verdict
 
 
 def test_count_result_match():
@@ -140,13 +154,25 @@ def test_count_result_match():
 
 
 def test_compare_verdict():
-    moving = "COUNT MATCH (range moving)"
+    differs = "COUNT MATCH, PK RANGE DIFFERS"
     assert c.compare_verdict(["MATCH", "MATCH"]) == "ALL TABLES MATCH ✓"
-    assert c.compare_verdict(["MATCH", moving, moving]) == (
-        "COUNTS MATCH, PK RANGE STILL MOVING ✗ "
-        "(writes still running? check again once they stop)")
+    assert c.compare_verdict(["MATCH", differs, differs]) == (
+        "COUNTS MATCH, PK RANGE DIFFERS ✗ (writes may still be running, or the source "
+        "and target sort the key differently; once writes stop, run "
+        "cdc_consistency_check.py)")
     for other in ("DIFFER (Δ=+1)", "TARGET MISSING", "SOURCE MISSING"):
-        assert c.compare_verdict([moving, other]) == "MISMATCH ✗"
+        assert c.compare_verdict([differs, other]) == "MISMATCH ✗"
+
+
+def test_the_readmes_name_the_result_compare_rows_prints():
+    # scripts/README(.ko).md explain the result by its printed text, and give both
+    # causes (not only writes in flight).
+    for name, cause in (("README.md", "sort the key differently"),
+                        ("README.ko.md", "키를 다르게 정렬")):
+        text = " ".join((_SCRIPTS / name).read_text(encoding="utf-8").split())
+        assert f"`{c.RANGE_DIFFERS}`" in text, name
+        assert cause in text and "cdc_consistency_check.py" in text, name
+        assert "range moving" not in text, name
 
 
 # --------------------------------------------------------------------------- #

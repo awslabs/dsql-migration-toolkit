@@ -112,10 +112,11 @@ without a schema defaults to the `cdc_demo` schema, so always qualify it.
 ```
 
 For each table it prints `SOURCE` vs `TARGET` counts and `MATCH` / `DIFFER (Δ=…)`,
-plus the PK min..max range on a mismatch. `COUNT MATCH (range moving)` means the
-counts agree but the PK range does not, which is usual while writes are still running;
-once they stop, run `cdc_consistency_check.py` for a key-by-key answer. Exit `0` = all
-match.
+plus the PK min..max range on a mismatch. `COUNT MATCH, PK RANGE DIFFERS` means the
+counts agree but the PK range does not: writes may still be running, or the source and
+target sort the key differently (a text key sorts by the source's collation there and
+by C collation on Aurora DSQL), so the range can differ for good. Once writes stop, run
+`cdc_consistency_check.py` for a key-by-key answer. Exit `0` = all match.
 
 **When to use:** right after Full Load (expect counts equal), or during CDC to
 watch the target converge.

@@ -5,8 +5,9 @@
 
 A read-only consistency check for Full Load + CDC testing: for each table it
 reports the source vs target row count (and single-column PK min/max range), and
-whether they MATCH -- ``COUNT MATCH (range moving)`` when the counts agree but the
-PK range does not, usual while writes still run. Designed to be called repeatedly
+whether they MATCH -- ``COUNT MATCH, PK RANGE DIFFERS`` when the counts agree but the
+PK range does not (writes still running, or a key the two sides sort differently,
+such as a text key under the source's collation). Designed to be called repeatedly
 during a migration -- before Full Load (expect target empty), after Full Load
 (expect counts equal), and during CDC (run again after each DML batch to watch the
 target converge).

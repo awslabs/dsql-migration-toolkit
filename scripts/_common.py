@@ -91,22 +91,25 @@ def wait_for_job(jm, job_id: str, *, timeout: float, poll: float, label: str, lo
         sleep(poll)
 
 
-RANGE_MOVING = "COUNT MATCH (range moving)"
+RANGE_DIFFERS = "COUNT MATCH, PK RANGE DIFFERS"
 
 
 def count_result(s_cnt: int, t_cnt: int, s_range, t_range) -> tuple[str, bool]:
     """compare_rows' result for one table: ``(text, matched)``.
 
     Counts differ -> ``DIFFER (Δ=+N)``. Counts equal but the single-column PK
-    min..max differs -> ``COUNT MATCH (range moving)``, usual while writes still
-    run; it is not a match, because a moved range can also hide a lost row plus an
+    min..max differs -> ``COUNT MATCH, PK RANGE DIFFERS``. The text names no cause,
+    because there are two: writes still running, or a key the two sides sort
+    differently for good (a text key sorts by the source's collation there and by C
+    collation on Aurora DSQL; a naive vs an aware datetime never compares equal).
+    It is not a match either way: a moved range can also hide a lost row plus an
     extra one. Otherwise ``MATCH``. A table without a single-column PK has
     ``(None, None)`` on both sides, so its counts decide.
     """
     if s_cnt != t_cnt:
         return f"DIFFER (Δ={s_cnt - t_cnt:+d})", False
     if tuple(s_range) != tuple(t_range):
-        return RANGE_MOVING, False
+        return RANGE_DIFFERS, False
     return "MATCH", True
 
 
@@ -115,7 +118,8 @@ def compare_verdict(results) -> str:
     pending = [r for r in results if r != "MATCH"]
     if not pending:
         return "ALL TABLES MATCH ✓"
-    if all(r == RANGE_MOVING for r in pending):
-        return ("COUNTS MATCH, PK RANGE STILL MOVING ✗ "
-                "(writes still running? check again once they stop)")
+    if all(r == RANGE_DIFFERS for r in pending):
+        return ("COUNTS MATCH, PK RANGE DIFFERS ✗ (writes may still be running, or the "
+                "source and target sort the key differently; once writes stop, run "
+                "cdc_consistency_check.py)")
     return "MISMATCH ✗"
