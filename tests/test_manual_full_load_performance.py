@@ -309,6 +309,8 @@ _STALE = {
            "Drop & reload 후 인덱스를 만들 수 없습니다",
            "새 연결마다 새 토큰을 발급해",
            "벽이 쓰기 측이면 대신 **`BATCH_PARALLELISM`**을 올리세요",
+           # The same wording in the bold form D5 (v0.1.595) made the rule: particle inside.
+           "벽이 쓰기 측이면 대신 **`BATCH_PARALLELISM`을** 올리세요",
            "*Reader shards per large table*이 1보다",
            "Full Load로 모든 행을 쓴 **뒤에** 실패하므로"),
     "ja": ("**インデックスは最後です。**",
@@ -327,3 +329,9 @@ def test_the_old_full_load_story_is_gone_from_every_page(lang: str) -> None:
     for phrase in (*_STALE_EVERYWHERE, *_STALE[lang]):
         stale = [name for name, text in pages.items() if _has(lang, text, phrase)]
         assert not stale, (lang, phrase, stale)
+
+
+def test_the_korean_stale_advice_is_caught_in_the_new_bold_form() -> None:
+    # FAILS WITHOUT THE FIX: the guard quoted only the **`…`**을 form that D5 retired.
+    page = _flat("ko", "벽이 쓰기 측이면 대신 **`BATCH_PARALLELISM`을** 올리세요.")
+    assert any(_has("ko", page, phrase) for phrase in _STALE["ko"])

@@ -11,11 +11,16 @@ reader sees the asterisks and no bold. The particle goes inside instead: ``**`x`
 
 The checker finds emphasis delimiters the way CommonMark 0.31 does ("left-flanking" and
 "right-flanking" delimiter runs; punctuation is Unicode P* or S*; the start and end of a line
-count as whitespace). Fenced code and HTML lines are skipped. A paragraph, list item, heading
-or table cell is one unit. Code-span contents are masked, keeping the backticks. The ``**``
-runs of a unit pair in order: each opener must be left-flanking and have a closer, and each
-closer must be right-flanking. Single ``*`` runs pair the same way, except that a unit with an
-odd number of them is read as literal asterisks (the deployment guides' ``no*`` marks).
+count as whitespace). Fenced code and HTML blocks are skipped. An HTML block starts the way
+CommonMark starts one (a comment, a block tag such as ``<details>`` or ``<div>``, or a line
+that is one whole tag such as ``<br>``) and runs to its end; a line that starts with an
+autolink (``<https://…>``) or inline HTML (``<kbd>``) is text. A paragraph, list item, heading
+or table cell is one unit. Code-span contents are masked, keeping the backticks. The ``**`` runs of a
+unit pair in order: each opener must be left-flanking and have a closer, and each closer must
+be right-flanking. Single ``*`` runs pair the same way, except that a ``*`` between brackets
+(``COUNT(*)``) is a literal asterisk, flagged only when it falls inside an italic (CommonMark
+closes the italic there), and a unit left with one single ``*`` is a literal mark (the
+deployment guides' ``no*``).
 
 Scope: the manual in all three languages, the READMEs, the deployment guides and the scripts
 READMEs, plus the CHANGELOG.ko/.ja sections from v0.1.595 on. Older changelog entries are
@@ -47,6 +52,27 @@ _LIST_ITEM = re.compile(r"^\s*(?:[-+*]|\d{1,9}[.)])(?:\s+|$)")
 _HEADING_OR_BREAK = re.compile(r"^\s{0,3}(?:#{1,6}(?:\s|$)|(?:-{3,}|={3,}|\*{3,})\s*$)")
 _RELEASE_HEADING = re.compile(r"^## v(\d+)\.(\d+)\.(\d+)\b")
 
+# CommonMark 0.31 HTML blocks (spec section 4.6). Types 1-5 end at a marker, 6-7 at a blank line.
+_HTML_RAW = re.compile(r"<(pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE)
+_HTML_MARKED = (("<!--", "-->"), ("<?", "?>"), ("<![CDATA[", "]]>"))
+_HTML_DECLARATION = re.compile(r"<![A-Za-z]")
+_HTML_BLOCK_TAG = re.compile(r"</?([A-Za-z][A-Za-z0-9]*)(?:[ \t]|/?>|$)")
+_HTML_BLOCK_TAGS = frozenset({
+    "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center",
+    "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset",
+    "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5",
+    "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link", "main", "menu",
+    "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section",
+    "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul",
+})
+_ATTRIBUTE = (
+    r"""[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"""
+    r"""(?:[ \t]*=[ \t]*(?:[^ \t"'=<>`]+|'[^']*'|"[^"]*"))?"""
+)
+_HTML_TAG_LINE = re.compile(
+    rf"(?:<[A-Za-z][A-Za-z0-9-]*(?:{_ATTRIBUTE})*[ \t]*/?>|</[A-Za-z][A-Za-z0-9-]*[ \t]*>)[ \t]*$"
+)
+
 
 def _space(ch: str) -> bool:
     return ch == "" or ch in "\t\n\f\r" or unicodedata.category(ch) == "Zs"
@@ -73,12 +99,35 @@ def _fence_opener(line: str) -> str | None:
     return m.group(1)
 
 
+def _html_block_end(line: str, in_paragraph: bool) -> str | None:
+    """How the HTML block that ``line`` (stripped) starts ends: a marker such as ``-->``, or
+    "" for the next blank line. None when the line starts no HTML block: an autolink
+    (``<https://…>``) or a line that opens with inline HTML (``<kbd>C</kbd> …``) is text, and a
+    line that is one whole tag continues a paragraph instead of starting a block."""
+    raw = _HTML_RAW.match(line)
+    if raw:
+        return f"</{raw.group(1).lower()}>"
+    for opener, end in _HTML_MARKED:
+        if line.startswith(opener):
+            return end
+    if _HTML_DECLARATION.match(line):
+        return ">"
+    tag = _HTML_BLOCK_TAG.match(line)
+    if tag and tag.group(1).lower() in _HTML_BLOCK_TAGS:
+        return ""
+    if not in_paragraph and _HTML_TAG_LINE.match(line):
+        return ""
+    return None
+
+
 def _units(text: str) -> list[tuple[int, str]]:
-    """(line number of its first line, text) for each inline unit outside fenced code."""
+    """(line number of its first line, text) for each inline unit outside fenced code and
+    HTML blocks."""
     units: list[tuple[int, str]] = []
     buf: list[str] = []
     start = 0
     fence: str | None = None
+    html: str | None = None  # the end of the HTML block being skipped ("" = a blank line)
 
     def flush() -> None:
         if buf:
@@ -92,16 +141,27 @@ def _units(text: str) -> list[tuple[int, str]]:
                     and not line[m.end():].strip()):
                 fence = None
             continue
-        opener = _fence_opener(line)
+        quoted = line
+        while _QUOTE.match(line):
+            line = _QUOTE.sub("", line, count=1)
+        stripped = line.strip()
+        if html is not None:
+            if (html in stripped.lower()) if html else not stripped:
+                html = None
+            continue
+        opener = _fence_opener(quoted)
         if opener:
             flush()
             fence = opener
             continue
-        while _QUOTE.match(line):
-            line = _QUOTE.sub("", line, count=1)
-        stripped = line.strip()
-        if not stripped or stripped.startswith("<"):
+        if not stripped:
             flush()
+            continue
+        end = _html_block_end(stripped, bool(buf))
+        if end is not None:
+            flush()
+            if not end or end not in stripped.lower():
+                html = end
             continue
         if stripped.startswith("|"):
             flush()
@@ -161,6 +221,13 @@ def _mask_code(text: str) -> str:
     return "".join(out)
 
 
+def _bracketed(before: str, after: str) -> bool:
+    """``(*)``: a single ``*`` between an opening and a closing bracket."""
+    return bool(before and after) and (
+        unicodedata.category(before) == "Ps" and unicodedata.category(after) == "Pe"
+    )
+
+
 def _unclosed(unit: str) -> list[int]:
     """Positions of the ``**`` / ``*`` runs that cannot open or close as written."""
     masked = _mask_code(unit)
@@ -171,11 +238,19 @@ def _unclosed(unit: str) -> list[int]:
             for m in re.finditer(r"\*+", masked)
             if len(m.group()) == length
         ]
-        if length == 1 and len(runs) % 2:
-            continue  # literal asterisks
+        literal: list[int] = []
+        if length == 1:
+            # COUNT(*) is a literal asterisk, but CommonMark lets it close an italic open
+            # before it, so it is checked only against the pairs below.
+            literal = [pos for pos, before, after in runs if _bracketed(before, after)]
+            runs = [run for run in runs if run[0] not in literal]
+            if len(runs) == 1:
+                continue  # one literal asterisk, such as the guides' no* marks
         for i, (pos, before, after) in enumerate(runs):
             if i % 2 == 0:
                 ok = _left_flanking(before, after) and i + 1 < len(runs)
+                if ok:
+                    bad += [p for p in literal if pos < p < runs[i + 1][0]]
             else:
                 ok = _right_flanking(before, after)
             if not ok:
@@ -231,6 +306,22 @@ def _documents() -> list:
         ("| `Id` | no* | SG; *One of this / `Cidr` is required. |", False),
         ("```\n**`x`**로\n```", False),
         ("> **`AppUrl`**을 복사", True),
+        # A line that starts with an autolink or inline HTML is text, not an HTML block.
+        ("<https://console.aws.amazon.com/cloudformation/home> → **\"Create stack\"**을 선택",
+         True),
+        ("<kbd>Ctrl</kbd>+<kbd>C</kbd> 다음 **`AppUrl`**을 복사", True),
+        ("**열린\n<br>\n채**", False),  # one whole tag inside a paragraph continues it
+        # A real HTML block is raw up to its end: a blank line, or --> for a comment.
+        ("<br>\n**`x`**로", False),
+        ("<details>\n**`x`**로\n</details>", False),
+        ("<details>\n<summary>S</summary>\n\n**`y`**로\n\n</details>", True),
+        ("<!-- type-map: mysql -->\n**`x`**로", True),
+        # COUNT(*) is a literal asterisk: the italic next to it is still checked ...
+        ("소스를 스캔하는 COUNT(*)와 달리 *Start CDC blocked: …*로 실패합니다", True),
+        ("소스를 스캔하는 COUNT(*)와 달리 *Start CDC blocked: …로* 실패합니다", False),
+        # ... and inside an italic it closes it (*Exact COUNT(* ...).
+        ("*Exact COUNT(*) matched* 입니다", True),
+        ("*a* 그리고 *b", True),
     ],
 )
 def test_the_checker_finds_a_delimiter_that_commonmark_does_not_close(text, flagged) -> None:

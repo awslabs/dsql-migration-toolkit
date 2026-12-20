@@ -51,6 +51,7 @@ from tests.test_g25_docs import (
     _PAGE,
     LANGS,
     _fact,
+    _flat,
     _has,
     _inheritance_blocks,
     _page,
@@ -266,9 +267,12 @@ _OFFERED_WHEN = {
     },
 }
 _STALE_OFFERED = {  # ch. 6 before: the remedy named as if it were always there
-    "en": "(Full load + CDC: choose **\"Re-snapshot every table instead\"**)",
-    "ko": "(Full load + CDC: **\"Re-snapshot every table instead\"**를 선택)",
-    "ja": "(Full load + CDC: **「Re-snapshot every table instead」** を選択)",
+    "en": ("(Full load + CDC: choose **\"Re-snapshot every table instead\"**)",),
+    # Both bold forms: since v0.1.595 the Korean particle sits inside the bold (D5), so the
+    # wording would come back as **"…"를**, not as the **"…"**를 it was first written in.
+    "ko": ("(Full load + CDC: **\"Re-snapshot every table instead\"**를 선택)",
+           "(Full load + CDC: **\"Re-snapshot every table instead\"를** 선택)"),
+    "ja": ("(Full load + CDC: **「Re-snapshot every table instead」** を選択)",),
 }
 
 
@@ -319,4 +323,12 @@ def test_the_re_snapshot_remedy_is_offered_only_when_its_own_start_passes(
     assert _has(lang, never_started, f"*{lead}라고*" if lang == "ko" else f"*{lead}*"), lang
     for chapter, phrases in _OFFERED_WHEN.items():
         assert _has(lang, _page(lang, _PAGE[chapter]), phrases[lang]), (lang, chapter)
-    assert not _stale(lang, (_STALE_OFFERED[lang], _STALE_RESNAPSHOT[lang])), lang
+    assert not _stale(lang, (*_STALE_OFFERED[lang], _STALE_RESNAPSHOT[lang])), lang
+
+
+@pytest.mark.parametrize("bold", ["**\"Re-snapshot every table instead\"**를",
+                                  "**\"Re-snapshot every table instead\"를**"])
+def test_the_korean_stale_remedy_guard_matches_either_bold_form(bold: str) -> None:
+    # FAILS WITHOUT THE FIX for the second form: the guard quoted only the form D5 retired.
+    page = _flat("ko", f"오류가 나면 (Full load + CDC: {bold} 선택) 그 사이 소스에서")
+    assert any(_has("ko", page, phrase) for phrase in _STALE_OFFERED["ko"])
