@@ -401,9 +401,10 @@ _PG_DOMAIN_CHAIN_DEPTH = 16
 #   domain_not_null  -- whether any domain of the chain is NOT NULL (the column's
 #                       attnotnull does not say so)
 # Cost, measured on PostgreSQL 13.23, 16.15 and 18.7 with the probe's statement over 500
-# tables of 40 columns (three chain columns each): 0.25 s on 13, which re-runs the LATERAL
-# for every attribute (about 12 us each; 0.02 s without it), and 0.02 s on 16 and 18, which
-# memoize it per type.
+# tables of 40 columns (three chain columns each): 0.25 s on 13 and 0.02 s on 16 and 18.
+# Most of 13's time is JIT (0.24 of 0.30 s under EXPLAIN ANALYZE; 0.04 s with jit off): its
+# plan, which re-runs the LATERAL for every attribute, costs above jit_above_cost, while 16
+# and 18 memoize the LATERAL per type and stay below it at this size.
 _PG_DOMAIN_CHAIN_LATERAL = (
     "LEFT JOIN LATERAL ("
     "  WITH RECURSIVE chain(base_oid, typmod, depth, names, not_null) AS ("

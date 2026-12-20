@@ -14,8 +14,9 @@
 #   DELETE_ECR   When 'true', also delete the ECR repository and its images.
 #                Default 'false' (images are kept; the repo is not in the stack).
 #
-# A stack that does not exist in the region is not deleted (CloudFormation's delete and
-# its waiter both succeed for a name no stack has): the script says so and exits non-zero.
+# A stack that does not exist in the region is not deleted: the script says so and exits
+# non-zero. (The stack-delete-complete waiter takes describe-stacks' "does not exist" error
+# as success, so a delete of a wrong name would otherwise look done.)
 # With DELETE_ECR=true it goes on to delete the ECR repository only when CloudFormation
 # lists a deleted stack of that name (it lists deleted stacks for 90 days): a name no stack
 # had may be a wrong name for a stack that still runs from the repository.

@@ -611,7 +611,7 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
     sentinel 값)하세요. 이전 버전이 배포한 CDC 인프라라면 **Delete CDC infrastructure** 후 다시
     배포하고, 태스크가 멈추지 않았더라도 그런 테이블을 다시 적재(Drop & reload, 또는 다음 Start가
     제안하는 재스냅샷)한 뒤 CHECKSUM으로 검증하세요.
-  - **VIRTUAL 생성 컬럼**(PG18의 기본 종류): Aurora DSQL은 `GENERATED ALWAYS AS (expr) **STORED**`를
+  - **VIRTUAL 생성 컬럼**(PG18의 기본 종류): Aurora DSQL은 `GENERATED ALWAYS AS (expr) STORED`를
     지원하고 값을 스스로 유지하므로 STORED 컬럼은 **보존**됩니다(쓰기에서 그 컬럼을 빼면 되고, Full
     Load와 CDC 싱크가 그렇게 합니다). **VIRTUAL** 컬럼은 일반 컬럼으로 생성되고 **MANUAL/LOSS**로
     표시됩니다: Full Load가 소스의 계산값을 실체화하므로 타깃은 처음엔 정확하지만 이후엔 아무것도

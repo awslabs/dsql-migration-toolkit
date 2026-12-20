@@ -703,7 +703,7 @@ it.
     reload, or the re-snapshot the next Start offers) and validate with CHECKSUM, even if
     no task stopped.
   - **VIRTUAL generated columns** (the DEFAULT kind on PG18): Aurora DSQL supports
-    `GENERATED ALWAYS AS (expr) **STORED**` and maintains the value itself, so a STORED
+    `GENERATED ALWAYS AS (expr) STORED` and maintains the value itself, so a STORED
     column is **preserved** (a write must simply omit the column, which Full Load and the
     CDC sink do). A **VIRTUAL** column is created as an ordinary column and flagged
     **MANUAL/LOSS**: Full Load materializes the value the source computed (the target
