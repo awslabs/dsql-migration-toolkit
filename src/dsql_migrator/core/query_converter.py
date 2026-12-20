@@ -3611,30 +3611,37 @@ class _SavepointStatements:
         return statement
 
 
-# MySQL's typed temporal literals (DATE '...', TIME '...', TIMESTAMP '...') take one quoted
-# string: a string after it is the column's alias (SELECT DATE '2024-01-01' 'd').
-_TEMPORAL_LITERAL_TOKENS = (
+# Where MySQL's grammar reads exactly one quoted string, not a run of them: a typed temporal
+# literal (DATE '...', TIME '...', TIMESTAMP '...'), a JSON path (col->'$.a', col->>'$.a'),
+# a collation name (COLLATE '...') and an alias (AS '...'). A string after that one is the
+# column's alias (SELECT attrs->>'$.color' 'color') or a syntax error, never more of it.
+_ONE_STRING_TOKENS = (
     TokenType.DATE, TokenType.TIME, TokenType.TIMESTAMP, TokenType.TIMESTAMPTZ,
+    TokenType.ARROW, TokenType.DARROW, TokenType.COLLATE, TokenType.ALIAS,
 )
 
 
 def _joined_adjacent_strings(tokens: list) -> list:
     """``tokens`` with each run of quoted strings next to each other made one string, as
     MySQL reads them -- with spaces, a line break or a comment between them or not:
-    ``'2024-01-' '01'`` is ``'2024-01-01'``. sqlglot read them as a CONCAT, written
-    ``'2024-01-' || '01'``: text, so a comparison with a ``date`` column failed on Aurora
-    DSQL (42883). A string after a typed temporal literal is left alone (an alias there)."""
+    ``'2024-01-' '01'`` is ``'2024-01-01'``, and ``N'2024-01-' '01'`` is ``N'2024-01-01'``.
+    sqlglot read the first as a CONCAT, written ``'2024-01-' || '01'``: text, so a comparison
+    with a ``date`` column failed on Aurora DSQL (42883); and the second as a string aliased
+    ``"01"``. A string after one MySQL reads alone (see :data:`_ONE_STRING_TOKENS`) is left
+    alone too: MySQL reads ``attrs->>'$.color' 'color'`` as the path ``'$.color'`` and the
+    alias ``color``. Joined, it was the path ``'$.colorcolor'``, graded Automatic; left alone,
+    sqlglot's CONCAT of the two is a path computed at run time, so Review needed."""
     out: list = []
     for token in tokens:
         prev = out[-1] if out else None
         if (
             prev is not None
-            and prev.token_type is TokenType.STRING
+            and prev.token_type in (TokenType.STRING, TokenType.NATIONAL_STRING)
             and token.token_type is TokenType.STRING
-            and not (len(out) > 1 and out[-2].token_type in _TEMPORAL_LITERAL_TOKENS)
+            and not (len(out) > 1 and out[-2].token_type in _ONE_STRING_TOKENS)
         ):
             out[-1] = Token(
-                TokenType.STRING, prev.text + token.text, prev.line, prev.col,
+                prev.token_type, prev.text + token.text, prev.line, prev.col,
                 prev.start, token.end, prev.comments + token.comments,
             )
             continue

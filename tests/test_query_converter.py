@@ -1687,6 +1687,60 @@ def test_mysql_string_after_a_temporal_literal_and_escape_unchanged() -> None:
     assert escaped.classification is Classification.AUTO
 
 
+@pytest.mark.parametrize(
+    ("sql", "joined"),
+    [
+        ("SELECT id, attrs->>'$.color' 'color' FROM products", "colorcolor"),
+        ("SELECT id, attrs->'$.size' \"size\" FROM products", "sizesize"),
+    ],
+)
+def test_mysql_string_after_a_json_path_is_not_joined_into_it(sql: str, joined: str) -> None:
+    # MySQL's -> / ->> take one string: the next is the column's alias. Joined, the path was
+    # '$.colorcolor' (NULL on every row), the alias lost, graded Automatic. Left unjoined it
+    # is Review needed, as before the join.
+    result = _convert_as("mysql", sql)
+    assert joined not in (result.converted_sql or "")
+    assert result.classification is not Classification.AUTO
+
+
+def test_mysql_string_after_collate_or_an_alias_is_not_joined_into_it() -> None:
+    # COLLATE '...' and AS '...' take one string too: never the collation utf8mb4_binx, and
+    # AS 'al' 'ias' (which MySQL refuses) stays refused, not the alias "alias".
+    collated = _convert_as("mysql", "SELECT 'a' COLLATE 'utf8mb4_bin' 'x'")
+    assert collated.converted_sql is not None and "utf8mb4_binx" not in collated.converted_sql
+    aliased = _convert_as("mysql", "SELECT x AS 'al' 'ias'")
+    assert aliased.converted_sql is None
+    assert [w.code for w in aliased.warnings] == ["PARSE_ERROR"]
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT N'2024-01-' '01'", "SELECT N'2024-01-01'"),
+        ("SELECT n'a'\n'b' 'c'", "SELECT N'abc'"),
+        ("SELECT N'it''s' 'ok'", "SELECT N'it''sok'"),
+        ("INSERT INTO t (a) VALUES (N'a' 'b')", "INSERT INTO t (a) VALUES (N'ab')"),
+    ],
+)
+def test_mysql_national_string_and_the_strings_after_it_are_one_literal(
+    sql: str, expected: str
+) -> None:
+    # MySQL reads N'2024-01-' '01' as N'2024-01-01'; it was N'2024-01-' AS "01", graded
+    # Automatic (the value cut short, an alias made up).
+    result = _convert_as("mysql", sql)
+    assert result.converted_sql == expected
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize("sql", ["SELECT N'a' N'b'", "SELECT 'a' N'b'"])
+def test_mysql_national_string_after_a_string_is_not_joined(sql: str) -> None:
+    # MySQL joins only plain strings onto a run: these are syntax errors there.
+    result = _convert_as("mysql", sql)
+    assert result.converted_sql is None
+    assert [w.code for w in result.warnings] == ["PARSE_ERROR"]
+
+
 def test_mysql_backslash_string_is_not_written_as_an_e_string() -> None:
     result = _convert_as("mysql", r"SELECT 'a\\b'")
     assert result.converted_sql == r"SELECT 'a\b'"
