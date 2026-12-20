@@ -7,288 +7,225 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 ## v0.1.594
 
-Query Converter を通してもクエリの意味がより多く保たれるようにし、ビュー、PostgreSQL の domain、ルーチン、トリガーの変換と判定を正したリリースです。ECS Fargate のアプリスタックはイメージのみの更新で適用でき、CDC インフラは再デプロイ不要です。MySQL と PostgreSQL のソースから Aurora DSQL で、またこのイメージで ECS Fargate 上でライブでテストしました。
+Query Converter と、ビュー、PostgreSQL の domain、ルーチン、トリガーの変換と判定を正したリリースです。
 
 ### 変更
 
-- **長さのない PostgreSQL の `character varying` は `text` として作成されるようになりました。** Aurora DSQL はそうした `varchar` の値を 65,535 バイトに、`text` の値を 1 MiB に制限するため、その間の大きさの値は Full Load では隔離され、CDC ではデッドレターになっていました。今は Schema Conversion がそうした列 (その型の配列は除く) を `text` として作成し、テーブルごとに注記を 1 つ付け (テーブルの判定は変わりません)、Fix target schema もそうした列を `text` として追加し、`OVERSIZED_LOB` はその列に 1 MiB の上限を示します。型を読み返すツールは `text` と報告し、その列を `RETURN QUERY` で `character varying` の結果として返す PL/pgSQL の関数には `::varchar` のキャストが必要です。
-- **`dsql_migrator` を import するプログラム向けの新しい公開名** (既存のシグネチャはそのまま動作します。削除された名前はアップグレードの注意にあります): `dsql_migrator.core.query_converter`: `CODE_TIME_ZONE` と `QueryConverter` のキーワード引数 `server_settings`。`dsql_migrator.core.source_time_zone`: `SourceZone.set_statement()` と `SourceZone.set_clause()`。`dsql_migrator.core.pg_names`: `PG_RESERVED_WORDS` と `pg_quote_if_needed()`。`dsql_migrator.core.converter`: `pg_view_lock_rewrite()` と `pg_view_lock_note()`。`dsql_migrator.core.assessor_postgres`: `PgViewRowLockRule`。`dsql_migrator.core.models`: `ColumnDef.inner_domains` と `ColumnDef.domain_not_null`。`dsql_migrator.core.converter_postgres`: `pg_value_limit_type()` と `pg_is_unbounded_varchar()`。`dsql_migrator.core.prerequisites`: `value_limit_type()`。`dsql_migrator.core.assessor`: `pg_not_null_domain_sentence()`、`trigger_finding_parts()`、`truncate_trigger_finding_texts()`。`dsql_migrator.core.column_exclusion`: `B5`、`not_null_domain_blocks()`、`ExclusionContext.applied_types`。`dsql_migrator.ui.data_migration`: `lob_exclusion_candidates` のキーワード専用引数 `offerable` と `applied`。`dsql_migrator.core.cdc_schema_evolve`: `AddColumnStep.informational`。そして AI DBA のツールの `triggers_without_dsql_form` (`list_unsupported_objects`) と `unsupported_kind` (`get_source_object_detail`)。
+- **長さのない PostgreSQL の `varchar` (配列は除く) は `text` として作成されるようになりました (65,535 バイトではなく 1 MiB)。** その列を `RETURN QUERY` で `character varying` の結果として返す PL/pgSQL には `::varchar` のキャストが必要です。
 
 ### 修正
 
-- **`savepoint` という名前のセーブポイントの `RELEASE` と `ROLLBACK TO` が保たれるようになりました。** `ROLLBACK TO savepoint` はトランザクション全体を取り消すただの `ROLLBACK` になり、`RELEASE savepoint` は Aurora DSQL で構文エラーになっていましたが、いずれも Automatic と判定されていました。今は `ROLLBACK TO savepoint` と `RELEASE SAVEPOINT savepoint` と書かれ (引用符付きの形も)、Automatic です。
-- **PostgreSQL のエスケープ文字列の値が Query Converter で変わらなくなりました。** `E'a\\b'` (3 文字の `a\b`) は `e'a\b'` (`a` とバックスペース) と書かれ、Automatic と判定されていたため、パス、正規表現、`LIKE` のパターンが別の行に一致し、`INSERT` は別のデータを書き込みました。今は `E'...'` の文字列と Unicode エスケープの文字列 (Aurora DSQL で失敗していた `U&'d\0061t'`) を書かれたとおりに残し、Unicode エスケープの識別子 (`U&"d\0061t"`) は Review needed です: 名前をその文字で書いてください。
-- **Query Converter は、PostgreSQL が予約している MySQL の名前 (`user`、`end`、`offset` など) を引用符で囲むようになりました。** そうした名前はそのまま Automatic で変換され、Aurora DSQL はそれを拒否するか、`user` なら SQL の関数として読みました: `SELECT user FROM accounts` はロールの名前を返しました。今は小文字で引用符で囲んで書くか (`"user"`)、Evaluation を実行した後はソースの列の綴りのまま書き、結果の列はクエリが付けた名前を保ちます (`SELECT "User" AS user`)。別のクエリとして変換されていた、選択リストにある MySQL 5.7 の `intersect`、`except`、`lateral` は Review needed になりました (バッククォートで囲んで書いてください)。
-- **MySQL の `SET time_zone` を Aurora DSQL の `SET TIME ZONE` と書くようになりました。** `SET time_zone = '+09:00'` はそのまま Automatic で変換され、`time_zone` パラメータのない Aurora DSQL で失敗していました。今は固定のオフセットを `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE` と (PostgreSQL は `SET TIME ZONE '+09:00'` を UTC-09:00 として読みます)、タイムゾーンの名前を `SET TIME ZONE 'Asia/Seoul'` と書き、Evaluation がソースのサーバー設定を読み取った後は `SYSTEM` (サーバーのタイムゾーンが UTC の場合) や `DEFAULT` も指すタイムゾーンとして書き、いずれも Automatic です。安全に書けないもの、たとえば `SET GLOBAL` (Aurora DSQL にはサーバー全体の設定がありません) は書かれたまま残し、新しいコード `TIME_ZONE` と書くべき文とともに Review needed と判定します。貼り付けたブロックのトランザクションの中では Review needed の注記も付きます (トランザクションがコミットされないと、Aurora DSQL はその `SET` を取り消します): タイムゾーンはトランザクションの外で、新しい接続ごとに設定してください。
-- **`WHERE` の条件が算術やよく使う関数を通して外部結合を内部結合にする場合に、Query Converter が MySQL の行ロックを拒否されると示すことはなくなりました** (v0.1.593 の既知の問題)。`b.x + 1 = 2`、`LOWER(b.s) = 'a'`、`b.x DIV 2 = 1` のような NULL になる側の条件は NULL の行では決して真にならないため、Aurora DSQL はその結合を内部結合として計画し、ロックを実行します: そうしたクエリは `ROW_LOCK_REFUSED` ではなく `ROW_LOCK_OCC` を受けるようになりました。`COALESCE`、`CASE`、`IS NULL` などは引き続き結合を外部結合のままにしてロックは拒否され、変換後の SQL は変わりません。
-  - **NULL になる側にかける一部のロックは、Aurora DSQL が拒否するにもかかわらず、実行できると示されていました。今は代わりに使う書き方とともに `ROW_LOCK_REFUSED` を受けます:** `= ALL (SELECT …)` との比較、括弧なしで `IS NULL` の前に書いた比較 (`b.x = 1 IS NULL`)、そして `NULL` やゼロ除算の値との比較 (`b.x = NULL`、`b.x IN (NULL)`、`b.x = 10 / 0`) です。
-- **MySQL のビューが、持ちえない行ロックでフラグされることはなくなりました。** ロック句のように読めるテキスト (`select 'wait for update'`) があると、そのビューは Review needed (`VIEW_UNSUPPORTED_SQL`) になっていました。MySQL は行ロックを外してビューを保存するため、Evaluation は MySQL のビューの中でロックを探さなくなりました (ビューの他の検出結果は変わりません)。
-- **MySQL のビューの列のリストが保持されるようになりました。** `CREATE VIEW v (a, b) AS SELECT id, x FROM t` は列が `id` と `x` のビューになり、Automatic と判定されていたため、宣言された名前によるクエリは失敗し、その名前でそのビューを読むビューの Apply も失敗しました。今はリストを MySQL が宣言したとおりに書き、最初の 63 バイトが同じ 2 つの名前があると、そのビューは Review needed (`VIEW_NOT_CONVERTED`) になります: ビューのターゲットの DDL で名前を変えてください。
-- **定義に `FOR SHARE` や `FOR NO KEY UPDATE` がある PostgreSQL のビューは `FOR UPDATE` で変換され、Review needed と判定されるようになりました** (`VIEW_ROW_LOCK_REWRITTEN`。v0.1.593 の既知の問題)。以前は書かれたままコピーされ、Automatic と判定されていましたが、Aurora DSQL ではそうしたビューからの `SELECT` はすべて失敗します。注記は `FOR UPDATE` で何が変わるかを示します: `FOR SHARE` では、同じ行をビューを通して読む 2 つのトランザクションが競合するようになります (同じキーの行が存在することだけが重要なら、代わりにビューのターゲットの DDL に `FOR KEY SHARE` と書いてください)。
-- **PostgreSQL の domain の列は、Aurora DSQL の 1 MiB の値の上限について、基本型で確認されるようになりました。** `text`、`bytea`、`json`、`jsonb` を基にした domain には、`OVERSIZED_LOB` の検出結果も、注記も、除外の候補への提示も、サイズの確認もなかったため、上限を超える値は隔離された行やデッドレターになった行としてしか現れませんでしたが、今はその 4 つをすべて受けます。Schema Conversion の注記も、`OVERSIZED_LOB` の検出結果と同じく、各列をその上限とともに示すようになりました。以前はすべての列を 1 MiB としており、4,096 バイトまでしか入らない長さのない `bpchar` も同じでした。自身の domain、またはそれが基にしている domain が `NOT NULL` の列は、測定しますが除外の候補には示さず、すべての行を失敗させる (23502) その列の除外は拒否されます (*NOT NULL domain*): 保存された除外は、データが動く前にロードの開始を止めます。Schema Conversion のターゲット DDL で列に domain の基本型を与えると除外できます: 除外の候補、拒否、サイズの確認の助言は適用済みの DDL に従います。
-- **最終的に基にしている型を Aurora DSQL がサポートしていれば、別の domain を基にした PostgreSQL の domain は Unsupported ではなく Review needed になりました。** Evaluation は 1 段階しか読まなかったため、そうした列は Unsupported とされ、Schema Conversion はその列のインデックスを省き、Full Load は `jsonb` や `interval` に至るチェーンで JSON の `null` を SQL の NULL に、月を日に変えていました。今は Evaluation がチェーン全体を (16 段階まで) 読み、`CREATE DOMAIN` の文を内側から示し、キー、インデックス、Full Load は最終的な型に従います。Aurora DSQL にない型 (`money` など) や enum を基にしたチェーン、16 段階より深いチェーンは、引き続き Unsupported です: 列の型を変更してください。
-- **主キーが整数型を基にした PostgreSQL の domain であるテーブルで、Validation がキーを reconcile するようになり、** 不一致があれば欠けているキーと余分なキーを一覧にします。以前はそうしたテーブルを対象外と報告していました。
-- **SQL や PL/pgSQL 以外の言語で書かれた PostgreSQL の関数やプロシージャは Unsupported (`PROC_PLPGSQL`、作業量は Significant) になり、その言語を示します。** PL/Perl、PL/Python、C、`internal` のルーチンは Review needed (作業量は Medium) と判定されていましたが、Aurora DSQL は `LANGUAGE sql` と `LANGUAGE plpgsql` でしかルーチンを作成しません。検出結果は、PL/pgSQL で (単一のクエリなら `LANGUAGE sql` で) 書き直し、その言語自体を必要とするロジックはアプリケーションに移すよう示します。
-- **`TRUNCATE` で発火する PostgreSQL のトリガーには、置き換える方法を示すようになりました (`TRIGGER_UNSUPPORTED`、Review needed、作業量は Medium)。** 以前は他のトリガーと同じく判定されていましたが (作業量は Simple)、Aurora DSQL はそうしたトリガーを拒否します。`TRUNCATE` を拒否するだけのトリガーは置き換えが不要です。それ以外では、検出結果はそのロジックを同じタイミングの文レベルの `DELETE` トリガーに入れるよう示します (他のイベントでも発火するトリガーは、`OR TRUNCATE` なしでそれらのイベントについて作り直します): アプリケーションは 1 つのトランザクションで最大 3,000 行ずつ `DELETE` で行を削除するため、そのトリガーはバッチごとに 1 回、さらに他のすべての `DELETE` でも発火し、そのロジックはテーブルを空にする削除だけで動くようにするか、アプリケーションから実行します。
-- **他の PostgreSQL のトリガーの助言が、そのトリガー関数を示すようになりました。** 以前は、関数が PL/pgSQL でないトリガーは Aurora DSQL での形がないと述べていました。今は、Evaluation がその関数を Unsupported と判定するなら、まずトリガー関数を PL/pgSQL で書き直すよう示し、PostgreSQL の組み込みのトリガー関数 (`suppress_redundant_updates_trigger()` など) は Aurora DSQL にあるものの、一覧にないそれ以外の関数は存在しないと示します: PL/pgSQL で書いて先に作成するか、そのロジックをアプリケーションに移してください。
-- **Schema Conversion の注記、変換レポート、*Some source objects are not migrated* のバナー、AI DBA は、これらのルーチンとトリガーを Evaluation と同じく判定して表現し、** バナーは *TRUNCATE trigger(s)* と *routine(s) with no Aurora DSQL form* をどうするかを示します。
+- **Query Converter は、`savepoint` という名前のセーブポイントの `ROLLBACK TO` と `RELEASE`、そして `E'...'` の文字列の値を保ち、PostgreSQL が予約している MySQL の名前 (`user` など) を引用符で囲むようになりました。**
+- **MySQL の `SET time_zone` を `SET TIME ZONE` と書き、安全でない場合 (`SET GLOBAL` など) は Review needed (`TIME_ZONE`) と判定します。**
+- **外部結合の MySQL の行ロックがより正確に判定されるようになりました:** `WHERE` の算術やよく使う関数が結合を内部結合にする場合、そのロックは `ROW_LOCK_REFUSED` ではなく `ROW_LOCK_OCC` を受けます (v0.1.593 の既知の問題)。Aurora DSQL が拒否するのに実行できると示していたロック (`WHERE b.x = NULL` など) は、`ROW_LOCK_REFUSED` を受けるようになりました。
+- **MySQL のビューは列のリストを保ち、ロックのように読めるテキストで `VIEW_UNSUPPORTED_SQL` とフラグされることはなくなりました。**
+- **`FOR SHARE` や `FOR NO KEY UPDATE` がある PostgreSQL のビューは `FOR UPDATE` で書かれ、Review needed と判定されるようになりました (`VIEW_ROW_LOCK_REWRITTEN`。v0.1.593 の既知の問題)。**
+- **`text`、`bytea`、`json`、`jsonb` を基にした PostgreSQL の domain は、1 MiB の `OVERSIZED_LOB` の確認を受けるようになりました。** domain が `NOT NULL` の列は、ターゲット DDL が基本型を使わない限り除外できず (*NOT NULL domain*)、保存された除外はロードを止めます。
+- **別の domain を基にした PostgreSQL の domain は、最終的な基本型がサポートされていれば、Unsupported ではなく Review needed になりました。** 以前は、そうしたチェーンで Full Load が一部の `jsonb` と `interval` の値を変えていました。
+- **SQL や PL/pgSQL 以外の言語で書かれた PostgreSQL のルーチンは Unsupported (`PROC_PLPGSQL`、作業量は Significant) です:** PL/pgSQL で書き直してください。
+- **`TRUNCATE` で発火する PostgreSQL のトリガーは Review needed (`TRIGGER_UNSUPPORTED`、作業量は Medium) です:** そのロジックを文レベルの `DELETE` トリガーに移してください。
+- **他の PostgreSQL のトリガーの助言は、PostgreSQL の組み込みのトリガー関数 (`suppress_redundant_updates_trigger()` など) が Aurora DSQL にあると示します。**
 
 ### 既知の問題
 
-- **引き続き以前のバージョンから: Aurora DSQL で `text` として保存した PostgreSQL の `inet` の主キーは、CDC と組み合わせて使えません** (v0.1.592 の既知の問題)。ツールは Full load + CDC でこれを警告しますが、そうしたキーを変更はしません: キーは `inet` のままにし、以前のバージョンがそのキーを `text` として作成したテーブルは作り直してください (**Drop & reload** がこのバージョンの DDL で作成します)。CDC がそのテーブルをストリーミングするなら、バージョン 0.1.592 以降がデプロイした CDC インフラで行ってください。
-- **Query Converter は、Aurora DSQL が実行する外部結合の MySQL の行ロックを、引き続き拒否されると示すことがあります。** 結合を内部結合にする条件が、`TRIM(b.s) = 'a'` のようにツールが数えない関数や、相関のある `EXISTS` を通る場合です。そうしたクエリは `ROW_LOCK_REFUSED` を受けますが SQL は書かれたままなので、その条件が NULL でない値でしか真にならないなら、注記は無視してください。
-- **Evaluation を実行する前は (または Evaluation が一覧にしないテーブル、あるいはその名前が複数の列を指しうる箇所では)、ソースが大文字を含めて綴る予約語は小文字で書かれます。** 列 `User` に対する `SELECT user` は `SELECT "user"` になり、Aurora DSQL はそれを拒否します。先に Evaluation を実行するか、スキーマの綴りのとおりに名前を引用符で囲んでください。
-- **Query Converter は、MySQL の `x = y IS NOT NULL` (または `IS NOT TRUE`、`IS NOT FALSE`) を引き続き `x = NOT y IS NULL` と書き、Automatic と判定します。** Aurora DSQL はそれを `x = (NOT (y IS NULL))` と読みます。比較を括弧で囲んでください: `(x = y) IS NOT NULL`。
-- **`ROLLBACK AND CHAIN` は引き続き `ROLLBACK` と書かれ、Automatic と判定されるため、** その後に新しいトランザクションは始まりません: 続く `BEGIN` を自分で書いてください。
-- **他の MySQL のセッションの `SET` (`sql_mode`、`NAMES`、`autocommit`、`foreign_key_checks`) は、引き続きそのまま Automatic で変換されます** (大文字の形には誤った `MIXED_CASE_NAME` の注記も付きます)。Aurora DSQL には `sql_mode`、`autocommit`、`foreign_key_checks` の設定がなく、MySQL の文字セットの名前も知りません。アプリケーションの接続時の設定からこれらを外してください。
-- **長さのない `varchar` を基にした PostgreSQL の domain は、Aurora DSQL では `varchar` の 65,535 バイトの上限を保ちます。** domain はソースと同じように作成されるためです。値がそれより長くなりうるなら、Aurora DSQL ではその domain を `text` を基にして作成してください。
-- **Data Migration ステップの PostgreSQL の CDC の前提条件チェックは domain の 1 段階までしか読まないため、** CDC が運べない型に至る domain のチェーンにはフラグを付けません。チェーン全体を読む Evaluation の CDC の確認は、フラグを付けます。
-- **PostgreSQL の `LIKE … ESCAPE E'\\'` と、次の行に続く `E'...'` の文字列は、引き続き Query Converter が読めません** (以前と同じく Review needed)。
+- **引き続き: `text` として保存した PostgreSQL の `inet` の主キーは、CDC と組み合わせて使えません:** キーは `inet` のままにし、そうしたテーブルはバージョン 0.1.592 以降の CDC インフラで作り直してください (**Drop & reload**)。
+- **ツールが数えない関数 (`TRIM` など) や相関のある `EXISTS` を通ると、外部結合の MySQL の行ロックが引き続き誤って `ROW_LOCK_REFUSED` を受けることがあります:** その条件に NULL でない値が必要なら、無視してください。
+- **Evaluation を実行する前や、ツールが列を特定できない箇所では、ソースが大文字を含めて綴る予約語が小文字で引用符で囲まれ、Aurora DSQL はそれを拒否します:** 先に Evaluation を実行するか、スキーマの綴りのとおりに名前を引用符で囲んでください。
+- **Query Converter が引き続き Automatic と判定するもの:** `x = y IS NOT NULL` (`x = y` を括弧で囲んでください)、`ROLLBACK AND CHAIN` (続く `BEGIN` を追加してください)、`sql_mode` などの他の MySQL のセッションの `SET` (接続時の設定から外してください)。
+- **長さのない `varchar` を基にした PostgreSQL の domain は、65,535 バイトの上限を保ちます:** 値がそれより長くなりうるなら、`text` を基にして作成してください。
+- **Data Migration ステップの PostgreSQL の CDC の前提条件チェックは、domain の 1 段階までしか読みません。** Evaluation の確認はチェーン全体を読みます。
+- **Query Converter は、`LIKE … ESCAPE E'\\'` と、複数行にわたる `E'...'` の文字列を引き続き読めません** (Review needed)。
 
 ### ドキュメント
 
-- **マニュアルがこれらの変更に合わせて更新されました:** [§9.1](docs/manual/ja/09-query-validation.md#91-クエリを変換する) (Query Converter)、第 2 章と [§2.3](docs/manual/ja/02-evaluation-and-schema-conversion.md#23-型マッピング-リファレンス)、[§2.4](docs/manual/ja/02-evaluation-and-schema-conversion.md#24-検出結果リファレンス) (ビュー、domain、`varchar`、ルーチン、トリガー) と *ソースのタイムゾーンとサーバー設定* (`INTERVAL` の形)、第 5 章 (domain のキー)、[§6.1](docs/manual/ja/06-limitations.md#61-aurora-dsql-の機能制限スキーマがこれらに適合している必要があります)、§13.4 と [§13.5](docs/manual/ja/13-excluding-tables-and-columns.md#135-特大-lob-の候補と-check-sizes) (domain の列)、§4.5、FAQ の Q19、Q20、Q24。
-- 英語・韓国語・日本語のいずれも同様です。
+- マニュアルはこれらの変更に合わせて更新され、英語・韓国語・日本語のいずれも同様です。
 
 ### アップグレードの注意
 
-- **アプリスタック (ECS Fargate): イメージのみの更新で十分です。`ContainerImageUri` を 0.1.594 のイメージに設定してください。** `deploy/cloudformation.yaml` は既定のイメージ以外は変わらず、IAM の変更もありません。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
-- **単一 EC2 ホスト: 何もする必要はありません。** `deploy/cloudformation-ec2.yaml` は変わりません。ホストは最初の起動時に取得したコードを使い続けるため、このリリースが動くのは、このリリースで起動したホストだけです。
-- **CDC インフラ: 再デプロイは不要です。** sink プラグインは引き続き v58 で、CDC スタックのテンプレートは変わりません。
-- **Evaluation と Schema Conversion をもう一度実行してください。** 保存済みのセッションは復元のときにすぐ判定し直されますが、ルーチンの言語、トリガーの `TRUNCATE` のイベント、domain のチェーン、`NOT NULL` の domain はソースから読み取るため、Evaluation をもう一度実行してから現れます (それまでは、別の domain を基にした domain は引き続き Unsupported で、domain が `NOT NULL` の列は引き続き除外の候補に示されます)。MySQL のビューの列のリストと、`text` として作成する長さのない `varchar` は、Schema Conversion をもう一度実行すると現れます。
-- **このリリースで DDL が変わるものは、以前のバージョンが適用したものを適用し直してください。** Apply は **Replace existing objects** を選ばない限り、すでにあるオブジェクトをそのままにします: 列のリストのある MySQL のビュー (そのビューを読むビューと一緒に) と、`FOR SHARE` や `FOR NO KEY UPDATE` のある PostgreSQL のビューにはこれを使ってください。以前のバージョンが長さのない `varchar` で作成したテーブルは、作り直すまで (**Drop & reload**、または **Replace existing objects** を選んだ Apply) それを保ちます。それまでは、Schema Conversion をもう一度実行した後なら、サイズの確認と除外のポップアップはそうした列を `text` (1 MiB) として扱いますが、Aurora DSQL のテーブルは引き続き `varchar` (65,535 バイト) なので、確認に頼る前にテーブルを作り直してください。
-- **`dsql_migrator` を import するプログラム:**
-  - v0.1.593 の `VIEW_LOCK_REWRITTEN_NOTE` と `view_lock_refused_note` は、`dsql_migrator.core.mysql_view_sql` と `dsql_migrator.core.converter` から削除されました。`rewrite_unsupported_lock_strength` と `row_lock_refusal` は残ります。
-  - Query Converter の出力とコードは修正の項目に書いたとおりに変わり (`E'it\'s'` は `e'it''s'` に書き換えられなくなりました)、選択リストに引用符のない `intersect`、`except`、`lateral` を含む MySQL のクエリは、パースエラーになります。
-- **移行すべきものはなく、v0.1.593 に戻すこともできます。** v0.1.593 は同じ Full Load の記録、保存済みのセッション、バケットを読みます。このバージョンが保存したセッションは `inner_domains` と `domain_not_null` を除いて復元されるため、v0.1.593 は別の domain を基にした domain を、そこで Evaluation をもう一度実行して再び Unsupported と判定するまでは、列自身の domain の `CREATE DOMAIN` の文だけを示す Review needed とします。別の言語で書かれたルーチンには集約関数の文言を示し、`TRUNCATE` のトリガーを他のトリガーと同じく判定し、長さのない `varchar` を `varchar` として作成し、新しい注記や拒否はどれも示しません。
+- **アプリスタック (ECS Fargate): 0.1.594 へのイメージのみの更新で十分で、IAM の変更はありません。** 実行中のジョブは先に終えるか止めてください。単一 EC2 ホストでこのリリースが動くのは、このリリースで起動したときだけです。
+- **CDC インフラ: 再デプロイは不要です** (sink プラグインは引き続き v58)。
+- **Evaluation と Schema Conversion をもう一度実行し、** 上で修正したビューは **Replace existing objects** で適用し直し、以前のバージョンが長さのない `varchar` で作成したテーブルは、サイズの確認に頼る前に作り直してください (**Drop & reload**)。
+- **`dsql_migrator` を import するプログラム:** v0.1.593 の `VIEW_LOCK_REWRITTEN_NOTE` と `view_lock_refused_note` は削除されました。MySQL の選択リストにある引用符のない `intersect`、`except`、`lateral` は、パースエラーになりました。
+- **移行すべきものはなく、v0.1.593 に戻すこともできます。** 戻したら Evaluation をもう一度実行してください。それまで v0.1.593 は、別の domain を基にした domain を、列自身の domain の `CREATE DOMAIN` だけを示す Review needed とします。
 
 ## v0.1.593
 
-行ロック、セーブポイント、PostgreSQL の domain、MySQL のビューについてツールが書き出す SQL を現在の Aurora DSQL が実行できるものに合わせ、PostgreSQL の `inet` の主キーが `text` として保存されていれば警告するリリースです。MySQL 8.0 と PostgreSQL 16 のソースから Aurora DSQL で検証しました。
+行ロック、セーブポイント、PostgreSQL の domain、MySQL のビューについてツールが書き出す SQL が、Aurora DSQL に合うようになりました。
 
 ### 変更
 
-- **Query Converter の行ロックの注記が Aurora DSQL の楽観的並行性制御に従うようになりました。** 以前は Aurora DSQL にはもうない `FOR UPDATE` の規則を使い、Aurora DSQL が拒否する `FOR SHARE` を Automatic として通していました。今は、ロック句ごとに Review needed の注記が 1 つ付きます。
-  - `FOR UPDATE` と `FOR KEY SHARE` はそのまま残します (`ROW_LOCK_OCC`): 何も待たず、選択した行への競合する変更が先にコミットされていれば (`FOR KEY SHARE` では削除、キーの変更、`FOR UPDATE` だけ)、トランザクションはコミット時に 40001 で失敗するため、トランザクション全体を再試行します。MySQL のソースでは、ギャップロックがないため、確認してから挿入する処理 (check-then-insert) には一意キー (または両方のトランザクションが `FOR UPDATE` で選択する行) が必要なことが注記に加わります。
-  - `FOR SHARE`、`LOCK IN SHARE MODE`、`FOR NO KEY UPDATE` は `FOR UPDATE` と書きます (`ROW_LOCK_REWRITTEN`)。`FOR SHARE` と `LOCK IN SHARE MODE` では、同じ行を選択する 2 つのトランザクションが競合するようになり、その行を外部キーで参照する行の挿入や更新も競合します。同じキーの行が存在することだけが重要なら、代わりに `FOR KEY SHARE` と書いてください。`FOR NO KEY UPDATE` では、別のトランザクションがその行に対して行う `FOR KEY SHARE` とも競合するようになり、その行を外部キーで参照する行を挿入または更新するときに Aurora DSQL がコミット時に行う確認もこれに含まれます。
-  - `SKIP LOCKED` (`SKIP_LOCKED`) と `NOWAIT` はそのまま残しますが、コミットの前には何もロックされないため、何の効果もありません: キューのすべてのワーカーが同じ行を受け取り、`FOR UPDATE` と組み合わせると、最初にコミットしたワーカー以外はすべて 40001 で失敗します (ワーカーごとに別々のキーを割り当ててください)。
-  - MySQL のソースで Aurora DSQL が書かれたままでは拒否するロック (たとえば `GROUP BY` と一緒に使うロックや、`WHERE` の条件が内部結合にしない外部結合の NULL になる側にかけるロック) は、そのままにして、代わりに使う書き方を添えてフラグを付けます (`ROW_LOCK_REFUSED`)。
-- **AI DBA にも同じ規則を伝え、** セーブポイントはサポートされるものの、`ROLLBACK TO SAVEPOINT` では 40001 は解消されないため、トランザクション全体を再試行することも伝えます。
-- **Aurora DSQL が domain の基本型をサポートしていれば、PostgreSQL の domain の列は Unsupported ではなく Review needed (`PG_UNSUPPORTED_TYPE`、`MANUAL`) になりました:** ツールは domain を作成しないため、先に domain を作成する (アップグレードの注意を参照) か、列に domain の基本型と CHECK を与えてください。その列のキーとインデックスは基本型とその長さで判定します: `text` を基にした domain にかかるインデックスは作成されるようになり、`jsonb` や `bytea` を基にしたものは引き続き作成されず、主キーにも入れられず (`PG_UNINDEXABLE_COLUMN`、`BYTEA_KEY`)、`varchar(20)` を基にした domain にかけたキーには誤ったキーのサイズの注記が付かず、`bigint` を基にした domain をキーとする大きなテーブルはキーの範囲に分けて読み取ります。引き続き **Unsupported** で、その理由を示すのは、Aurora DSQL にない型 (`money` など)、65535 を超える `varchar(n)` や 4096 を超える `char(n)`、または別の domain を基にした domain です (内側の domain がサポートされる型を基にしているなら、両方の domain を Aurora DSQL に作成してください)。
-- **`dsql_migrator` を import するプログラム向けの新しい公開名** (既存のシグネチャはそのまま動作します。削除されたコードはアップグレードの注意にあります): `dsql_migrator.core.mysql_view_sql` (`dsql_migrator.core.converter` からも import できます): `rewrite_unsupported_lock_strength`、`VIEW_LOCK_REWRITTEN_NOTE`、`view_check_option_note`、`mysql_view_index`、`row_lock_refusal`、`view_lock_refused_note`。`dsql_migrator.core.converter`: 省略可能なキーワード専用引数 `SchemaConverter.convert_view(read_only_views=)` と `pg_view_ddl(options=)`。`dsql_migrator.core.models.ViewDef.options`。`dsql_migrator.core.converter_postgres`: `pg_domain_verdict`、`pg_storage_type`、`pg_domain_base_clause`、`pg_domain_reason`。`dsql_migrator.core.cdc`: `CDC_INET_TEXT_KEY_HEADER`、`inet_text_key_warning`、`network_type_reload_sentence`。`dsql_migrator.core.target_introspector.target_column_types`。`dsql_migrator.ui.data_migration`: `pre_load_inet_text_key_warning`、`cdc_pre_load_inet_text_key_warning`、`cdc_inet_text_key_tables`、そして `cdc_pre_load_network_type_warning` の省略可能なキーワード専用引数 `inventory`。`dsql_migrator.core.query_converter`: `CODE_TABLE_LOCK`、`CODE_ADVISORY_LOCK`、`CODE_DECLARE_CURSOR`。
+- **Query Converter の行ロックの注記が Aurora DSQL の楽観的並行性制御に従うようになりました** (Review needed: `ROW_LOCK_OCC`、`ROW_LOCK_REWRITTEN`、`SKIP_LOCKED`、`ROW_LOCK_REFUSED`)。`FOR SHARE`、`LOCK IN SHARE MODE`、`FOR NO KEY UPDATE` は `FOR UPDATE` になります。
+- **Aurora DSQL が domain の基本型をサポートしていれば、PostgreSQL の domain の列は Unsupported ではなく Review needed (`PG_UNSUPPORTED_TYPE`) になり、その列のキーとインデックスはその基本型に従います。**
 
 ### 修正
 
-- **`WITH CASCADED CHECK OPTION` または `WITH LOCAL CHECK OPTION` の付いた MySQL のビューが、Automatic と判定されながら適用に失敗する DDL にはならなくなりました。** Aurora DSQL が通して書き込めるビュー (テーブルが 1 つで、結合も集約もない) ではチェックオプションを `WITH (check_option=cascaded)` (または `local`) として保持し、それ以外のビューではチェックオプションを省いて Review needed の注記 (`VIEW_NOT_CONVERTED`) を付けます: ビューのテーブルに直接書き込み、規則はアプリケーションで確認してください。ツールがクエリとして読めないビュー (`TABLE t` など) は、変換できなかったことを示すプレースホルダーになります。
-- **ビューの `SQL SECURITY INVOKER` と、PostgreSQL のビューのオプションが保持されるようになりました。** MySQL の `SQL SECURITY INVOKER` が省かれていたため、ビューが所有者の権限でテーブルを読んでいました。今は `security_invoker=TRUE` になります。PostgreSQL のビューの `check_option`、`security_invoker`、`security_barrier` は失われていましたが、今は Evaluation がそれらをソースから読み取り、Schema Conversion が `WITH (…)` として書きます。
-- **`SAVEPOINT` と `RELEASE [SAVEPOINT]` が Query Converter をそのまま通り、`SAVEPOINT sp1` と `RELEASE SAVEPOINT sp1` になって Automatic です。** 以前は `SAVEPOINT AS sp1` と `RELEASE AS sp1` になって Automatic と判定され (MySQL のソースでキーワードを大文字で書くと、誤った `MIXED_CASE_NAME` の注記とともに Review needed)、`RELEASE SAVEPOINT sp1` は読めませんでした。
-- **Query Converter は、Aurora DSQL にないロックにフラグを付け、書かれたまま残します。** MySQL の `LOCK TABLES`、PostgreSQL の `DECLARE ... CURSOR`、`pg_advisory_lock()` などのアドバイザリーロックは Automatic で変換されていました。今はそれぞれに代わりの方法を示す Review needed の注記が付きます: `TABLE_LOCK` (その文を外し、頼る行を `FOR UPDATE` で選択)、`DECLARE_CURSOR` (クエリを単独で実行し、キーでページに分けて読む)、`ADVISORY_LOCK` (見張り用の行を `FOR UPDATE` で選択)。
-- **PostgreSQL のソースの Full load + CDC は、`inet` の主キーが Aurora DSQL で `text` なら警告するようになりました** (*An inet primary key is stored as text on Aurora DSQL*)。Full Load はそうしたキーを `1.2.3.4/32` と、CDC は `1.2.3.4` と書き込むため、CDC は Full Load が書いた行を見つけられません (更新では 2 つ目のコピーが入り、削除ではその行が残ります)。ロードの前には Full Load ステップが、ロードの後には Start CDC が警告します: Schema Conversion の DDL でキーを `inet` のままにし、バージョン 0.1.592 以降がデプロイした CDC インフラで **Drop & reload** によりロードしてください。何も止めず、CDC のみの移行では警告しません。
-- **sink プラグイン v58 より古い (またはプラグインのバージョンがわからない) CDC インフラでの、ネットワークアドレスの確認の 2 つの抜け:**
-  - Full load + CDC のロードの前、以前のバージョンがネットワークアドレスの列 (`macaddr` など) を `text` として作成したテーブルには触れていませんでしたが、Full Load の **Drop & reload**、または **Replace existing objects** を選んだ Apply は、そのテーブルを、そのスタックで Start CDC が拒否する型で作り直します。警告はそうしたテーブルを示し、作り直さずにロードするよう示すようになりました。ただし、`inet` の主キーが `text` のテーブルは例外です (このときは先に CDC インフラをデプロイし直して **Drop & reload**)。
-  - ソースで *名前が変わったように見える (looks renamed)* 列についての Fix target schema の注記は、ネットワークアドレスの型ではなく `ALTER TABLE … ADD COLUMN … text` を示すようになりました。
-- **キー列の検出結果 (`TOO_MANY_KEY_COLUMNS`) が、Aurora DSQL のエラー 54011 をドキュメントどおりに引用するようになりました: *more than 8 column keys in an index are not supported*** (以前は *… column keys are not allowed*)。
-- **Cut over の *Keep the source as your rollback anchor* の通知が、再ポイントする前に Aurora DSQL クラスターのポイントインタイムリカバリ (point-in-time recovery) を有効にする** (既定では無効で、復旧できる期間は有効にした時点から始まります) か、AWS Backup でクラスターをバックアップするよう示すようになりました。復元 (新しいエンドポイントを持つ新しいクラスター) は Aurora DSQL 上の誤った変更を元に戻せますが、ソースへ戻れるわけではありません。
+- **MySQL のビューのチェックオプションは、Aurora DSQL が通して書き込めるビューでは保持し、それ以外のビューでは省いて Review needed の注記 (`VIEW_NOT_CONVERTED`) を付けます:** 規則はアプリケーションで確認してください。
+- **PostgreSQL のビューのオプションと MySQL のビューの `SQL SECURITY INVOKER` が保持されるようになりました。** 以前は `SQL SECURITY INVOKER` が省かれていたため、ビューが所有者の権限でテーブルを読んでいました。
+- **`SAVEPOINT` と `RELEASE SAVEPOINT` が Query Converter をそのまま通り、Automatic です。** `SAVEPOINT AS sp1` にはならず、MySQL のセーブポイントの名前は小文字で書きます。
+- **`LOCK TABLES`、`DECLARE ... CURSOR`、アドバイザリーロックには、Automatic ではなく、代わりの方法を示す Review needed の注記 (`TABLE_LOCK`、`DECLARE_CURSOR`、`ADVISORY_LOCK`) が付きます。**
+- **Full load + CDC は、`text` として保存した PostgreSQL の `inet` の主キーを警告します** (既知の問題を参照)。
+- **sink プラグイン v58 より古い CDC インフラで、ロードの前の警告が、以前のバージョンがネットワークアドレスの列を `text` として作成したテーブルを示すようになりました:** Full Load の **Drop & reload**、または **Replace existing objects** を選んだ Apply は、そのテーブルを Start CDC が拒否する型で作り直すため、作り直さずにロードしてください。
+- **Cut over のロールバックのアンカーの通知が、再ポイントする前に Aurora DSQL クラスターのポイントインタイムリカバリ (point-in-time recovery、既定では無効) を有効にするか、AWS Backup でクラスターをバックアップするよう示すようになりました。**
 
 ### 既知の問題
 
-- **引き続き以前のバージョンから: Aurora DSQL で `text` として保存した PostgreSQL の `inet` の主キーは、CDC と組み合わせて使えません** (v0.1.592 の既知の問題)。ツールはこれを警告するようになりましたが、そうしたキーを変更はしません: キーは `inet` のままにし、そのキーが `text` のテーブルは **Drop & reload** で作り直してください (CDC がそのテーブルをストリーミングするなら、バージョン 0.1.592 以降がデプロイした CDC インフラで)。
-- **定義に `FOR SHARE` や `FOR NO KEY UPDATE` がある PostgreSQL のビューは、引き続き書かれたまま変換され、Automatic と判定されます。** Aurora DSQL はそのビューを作成しますが、そのビューからの `SELECT` はすべて失敗するため (0A000)、適用する前にビューのターゲットの DDL でロックを `FOR UPDATE` に変えてください (同じキーの行が存在することだけが重要なら `FOR KEY SHARE` に)。
-- **Query Converter は、Aurora DSQL が実行する外部結合の MySQL の行ロックを、拒否されると示すことがあります。** NULL になる側にかけた `WHERE` の条件が、列そのもの (`WHERE b.x = 1`) ではなく算術や関数を通して (`WHERE b.x + 1 = 2`) 結合を内部結合にするクエリは、引き続き `ROW_LOCK_REFUSED` の注記を受けます。SQL は書かれたままなので、その条件が NULL でない値でしか真にならないなら、その注記は無視してください。
+- **`text` として保存した PostgreSQL の `inet` の主キーは、引き続き CDC と組み合わせて使えません:** キーは `inet` のままにし、そのテーブルは **Drop & reload** で作り直してください (バージョン 0.1.592 以降がデプロイした CDC インフラで)。
+- **定義に `FOR SHARE` や `FOR NO KEY UPDATE` がある PostgreSQL のビューは、引き続き Automatic と判定されますが、そのビューからの `SELECT` はすべて失敗します:** ビューのターゲットの DDL でロックを `FOR UPDATE` と書いてください (キーだけが重要なら `FOR KEY SHARE`)。
+- **Query Converter は、`WHERE` の条件が算術や関数を通して内部結合にする外部結合の MySQL の行ロックに、誤って `ROW_LOCK_REFUSED` を付けることがあります** (`WHERE b.x = 1` ではなく `WHERE b.x + 1 = 2`)。そうしたクエリでは、その注記は無視してください。
 
 ### ドキュメント
 
-- **マニュアルがこれらの変更に合わせて更新されました:** [§9.1](docs/manual/ja/09-query-validation.md#91-クエリを変換する) は新しいロックの注記を説明します。[§2.4](docs/manual/ja/02-evaluation-and-schema-conversion.md#24-検出結果リファレンス) と型マッピング ([§2.3](docs/manual/ja/02-evaluation-and-schema-conversion.md#23-型マッピング-リファレンス)) には domain の行があります。第 2 章のビューの項目は、チェックオプション、`SQL SECURITY INVOKER`、PostgreSQL のビューのオプションを扱い、MySQL はビューを保存するときに行ロックを外すため、Aurora DSQL には行ロックが届かないことも説明します。第 6 章の [PostgreSQL 固有の事項](docs/manual/ja/06-limitations.md#postgresql-固有の事項) は、`inet` のキーの警告を示します。
-- **Cut over と準備:** [§10.3](docs/manual/ja/10-conclusion.md#103-カットオーバー-アプリケーションを-dsql-へ切り替える) のロールバックのアンカーと FAQ の Q28 は、ポイントインタイムリカバリを有効にするよう示し、2 つのランブックには、ツールが移行しない、アプリケーションが呼び出す関数とプロシージャが加わりました (それぞれ、それを呼び出す側より前に)。[§1.1](docs/manual/ja/01-setup.md#11-前提条件) は、PostgreSQL 18 のプレビュー (`MVR.2026.1`) ではなく、Aurora DSQL の一般提供 (GA) バージョン (PostgreSQL 16、`MVR.2025.1`) を使うよう示します。プレビューはエフェメラル (ephemeral) クラスターでしか動きません (バックアップなし、7 日以内に削除)。
-- **Aurora DSQL がテーブルの 1 つのキー範囲に書き込む毎秒約 20,000 行という数値に、それが出てくるすべての箇所で測定時期を示しました:** この数値は 2026 年 10 月、AWS が書き込みのスループットを高めるとしている Aurora DSQL の 2026 年 11 月のストレージのアップグレードの前に測定したものです。
-- **以前のバージョンがネットワークアドレスの列を `text` として作成したテーブルについての v0.1.592 のアップグレードの注意で、`inet` の主キーを例外として示しました** (既知の問題を参照)。
-- 英語・韓国語・日本語のいずれも同様です。
+- マニュアルはこれらの変更に合わせて更新されました。英語・韓国語・日本語のいずれも同様です。
 
 ### アップグレードの注意
 
-- **アプリスタック (ECS Fargate): イメージのみの更新で十分です。`ContainerImageUri` を 0.1.593 のイメージに設定してください。** そのほかのテンプレートの変更も IAM の変更もありません。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
-- **単一 EC2 ホスト: 何もする必要はありません。** `deploy/cloudformation-ec2.yaml` は変わらず、このリリースが動くのは、このリリースで起動したホストだけです。
-- **CDC インフラ: 再デプロイは不要です。** sink プラグインは引き続き v58 で、CDC スタックのテンプレートは変わりません。
-- **Evaluation と Schema Conversion をもう一度実行してください。** 復元したセッションはすぐに判定し直されますが、ソースから読み取る PostgreSQL のビューのオプションと domain の基本型の長さは、Evaluation をもう一度実行してから表示されます。Apply は **Replace existing objects** を選ばない限り、Aurora DSQL にすでにあるオブジェクトをそのままにします (オプションのない PostgreSQL のビュー、domain の列に新しく作成されるインデックスのないテーブル)。以前のバージョンが適用した `SQL SECURITY INVOKER` の MySQL のビューは、単独で選んで **Replace existing objects** で適用し直してください: そのビューは、そのテーブルを所有者の権限で読み取ります。
-- **列が使う PostgreSQL の domain は、そのテーブルを適用する前に、それぞれ Aurora DSQL で作成してください** (定義はソースからコピーしてください。psql の `\dD+` で確認できます)。Aurora DSQL にまだそのスキーマがなければ `CREATE SCHEMA IF NOT EXISTS` の後に作成します: それまで、そのテーブルの `CREATE TABLE` は失敗します。
-- **`dsql_migrator` を import するプログラム: Query Converter のコード `FOR_UPDATE_MULTI_TABLE`、`FOR_UPDATE_NO_EQUALITY_PREDICATE`、`FOR_UPDATE_VERIFY_PK` は、その定数 (`CODE_FOR_UPDATE_MULTI_TABLE`、`CODE_FOR_UPDATE_NO_EQUALITY`、`CODE_FOR_UPDATE_VERIFY_PK`) とともに削除されました。** 代わりに `ROW_LOCK_OCC`、`ROW_LOCK_REWRITTEN`、`SKIP_LOCKED`、`ROW_LOCK_REFUSED` (`dsql_migrator.core.query_converter` の `CODE_ROW_LOCK_OCC`、`CODE_ROW_LOCK_REWRITTEN`、`CODE_SKIP_LOCKED`、`CODE_ROW_LOCK_REFUSED`) を使います。
-- **Query Converter は MySQL のセーブポイントの名前を小文字で書きます。** 引用符で囲んだ名前と PostgreSQL が予約している名前は引用符で囲みます: ``SAVEPOINT `Sp1` `` は `SAVEPOINT "sp1"` になり、Aurora DSQL では引用符なしの `sp1` や `Sp1` と同じセーブポイントを指します。
-- **移行すべきものはなく、v0.1.592 に戻すこともできます。** v0.1.592 は同じ Full Load の記録、保存済みのセッション、バケットを読み (PostgreSQL のビューのオプションは除かれ、アプリのログがそのフィールドの名前を記録します)、以前どおりに判定・変換し、新しい警告はどれも表示しません。
+- **アプリスタック: イメージのみの更新で、IAM の変更はありません** (実行中のジョブは先に終えるか止めてください)。単一 EC2 ホストでこのリリースが動くのは、このリリースで起動したホストだけです。**CDC インフラ: 何もする必要はありません** (sink プラグインは引き続き v58)。
+- **Evaluation と Schema Conversion をもう一度実行し、** 以前のバージョンが適用した `SQL SECURITY INVOKER` の MySQL のビューは **Replace existing objects** で適用し直してください。
+- **列が使う PostgreSQL の domain は、そのテーブルを適用する前に、それぞれ Aurora DSQL で作成してください** (定義はソースからコピーしてください。psql の `\dD+` で確認できます)。
+- **削除された名前:** Query Converter のコード `FOR_UPDATE_MULTI_TABLE`、`FOR_UPDATE_NO_EQUALITY_PREDICATE`、`FOR_UPDATE_VERIFY_PK` と定数 `CODE_FOR_UPDATE_MULTI_TABLE`、`CODE_FOR_UPDATE_NO_EQUALITY`、`CODE_FOR_UPDATE_VERIFY_PK`。
+- **v0.1.592 に戻すこともできます。** v0.1.592 は PostgreSQL のビューのオプションを除きます。
 
 ## v0.1.592
 
-Aurora DSQL が新たにサポートした機能に合わせたリリースです: トリガーとルーチンは **Unsupported** ではなく **Review needed** と判定され (トリガーはデータのロードが終わった後、CDC ならカットオーバーのときに手作業で作り直します)、PostgreSQL のネットワークアドレスの列は型を保ち、スキーマの上限はデータベースあたり 1,000 になりました (以前は 10)。ECS Fargate 上で PostgreSQL ソースを使って検証しました (判定、Full Load、CDC、CHECKSUM Validation)。
+トリガーとルーチンは **Review needed** と判定されるようになり (トリガーはデータのロードが終わった後、CDC ならカットオーバーのときに作り直します)、PostgreSQL のネットワークアドレスの列は型を保ち、データベースあたり 1,000 スキーマまで持てるようになりました。
 
 ### 変更
 
-- **トリガー (`TRIGGER_UNSUPPORTED`) と関数・ストアドプロシージャ (`PROC_PLPGSQL`) は、Unsupported ではなく Review needed (`MANUAL`) になりました。ルール ID は変わりません。** ツールは引き続きこれらを移行しないため、各検出結果がすべきことを示します。
-  - MySQL のトリガーやルーチンは PL/pgSQL で書き直します (たとえば `SIGNAL` は `RAISE EXCEPTION` になります)。PostgreSQL のものはその定義 (`pg_get_triggerdef()`、`pg_get_functiondef()`) から作り直します。
-  - Aurora DSQL の PL/pgSQL には `EXCEPTION` ブロックなど一部の機能がないため、それらが必要なロジックはアプリケーションに移します。3,000 行を超えて書き込むプロシージャは、分割して `COMMIT` する必要があります。これができるのは、明示的なトランザクションブロックの中ではなく、トップレベルで `CALL` したときだけです。ルーチンは、何かが呼び出す前に作成してください。
-  - トリガーをターゲットに作成するのは、データのロードが終わった後、CDC の移行なら最終ドレインの後のカットオーバーのときにしてください。コピーされる行にはソースのトリガーが行った処理がすでに反映されているため、それより前に作成したトリガーは同じ処理をもう一度行います。**Drop & reload**、または Schema Conversion の Replace はテーブルのトリガーも削除するため、その後で作り直してください。
-
-  作業量の判定は次のとおりになりました。
-
-  | オブジェクト | MySQL のソース | PostgreSQL のソース |
-  |---|---|---|
-  | トリガー | Medium | Simple (トリガー関数は別に判定) |
-  | 関数、ストアドプロシージャ | Significant | Medium |
-
-  移行準備度のスコアが上がり、これらのオブジェクトのために判定が **Unsupported objects** にとどまることはなくなりました (問題のないテーブル 50 個と MySQL のトリガー 5 個は 91 点でしたが、今は 96 点、*Ready* です)。引き続き **Unsupported** なのは、MySQL のスケジュールイベント (`EVENT_UNSUPPORTED`。推奨事項に、PL/pgSQL のプロシージャを `CALL` する Lambda 関数という方法が加わりました) と、PostgreSQL のユーザー定義の集約関数とウィンドウ関数 (`PROC_PLPGSQL`) です。
-- **Schema Conversion、AI DBA、アプリケーションコードのスキャン (`TRIGGER_OR_ROUTINE_USAGE`) も同じことを述べます。** 生成した DDL の上のバナーは *Some source objects are not migrated* (ボタンは **Ask AI DBA how to re-create these**) になり、変換レポートの *Objects not migrated* の表は *What to do* を埋め、レポートの JSON はそうしたオブジェクトごとに `classification` (`MANUAL` または `UNSUPPORTED`。`format_version` は 1 のまま) を付けます。
-- **`ON_UPDATE_TIMESTAMP` の推奨事項 (MySQL の `ON UPDATE CURRENT_TIMESTAMP`) が、`BEFORE UPDATE` トリガーを示すようになりました。** このトリガーはロードの後 (CDC ならカットオーバーのとき) に作成します。それより前に作成すると、CDC が適用する更新のたびに、コピーした値のタイムスタンプが付け直されます。
-- **PostgreSQL の `inet`、`cidr`、`macaddr`、`macaddr8` の列は Aurora DSQL でも型を保ち、Automatic と判定されるようになりました。** 以前のように、`PG_UNSUPPORTED_TYPE` の検出結果が付いた `text` にはなりません。ターゲットでもその演算子、関数、インデックス、キー、DEFAULT が使え、CDC の実行中にソースがそうした列を追加すると、Fix target schema はその型のまま追加します。これらの型の配列は引き続き `jsonb` です。
-- **このバージョンがデプロイした CDC インフラの sink プラグインは v58 で、これらの列をストリーミングします。** v57 は `varchar` として送っており、Aurora DSQL がそれを拒否するため、そうした列の変更をすべてデッドレターにしていました。以前のバージョンがデプロイした CDC インフラでは:
-  - Start CDC と Retry CDC は、何かを変更する前に、そうした列を持つテーブルを拒否します (*This CDC infrastructure cannot stream network-address columns*)。数えるのは、Aurora DSQL でこれらの型を持つ列 (Start CDC が開始の直前に読み取ります) のうち、CDC が送る列だけです。この読み取りに失敗すると、Start CDC は何も変更せずに止まることがあります (*Could not check network-address columns on Aurora DSQL*: Aurora DSQL を読み取れるようになったら Start CDC をもう一度実行してください)。
-  - Full load + CDC では、Full Load ステップがロードの前に警告しますが、ロードは止めません。
-  - Fix target schema は、ソースが追加したそうした列を保留し、代わりに `text` として追加する文を示します。
-- **`dsql_migrator` を import するプログラム向けの新しい公開ヘルパー** (既存のシグネチャはそのまま動作します): `dsql_migrator.core.dsql_limits.DSQL_MAX_SCHEMAS_PER_DATABASE`、`dsql_migrator.core.assessor` の `trigger_finding_texts`、`routine_finding_texts`、`routine_finding_parts`、`unsupported_routine_finding_texts`、`event_finding_texts`、`routine_noun`、`TRIGGER_TIMING`、`ON_UPDATE_TRIGGER_ADVICE`、`TriggerRule` と `ProcedureRule` のキーワード専用引数 `is_postgres`、`dsql_migrator.core.models.ObjectRef.unsupported_kind`、`dsql_migrator.core.conversion_report.NotMigratedRecord.classification`、`dsql_migrator.core.cdc` の `NETWORK_TYPE_MIN_PLUGIN_VERSION`、`NETWORK_COLUMN_TYPES`、`is_network_column_type`、`plugin_streams_network_types`、`network_type_plugin_refusal`、`network_type_unconfirmed_notice`、`network_type_unread_refusal`、`deployed_sink_plugin_sentence`、`CDC_NETWORK_TYPE_REDEPLOY`、`CDC_NETWORK_TYPE_REMEDY`、`dsql_migrator.core.cdc_schema_evolve` の `HELD_NETWORK_PLUGIN` と `plan_target_fix` のキーワード専用引数 `hold_network_types`、`dsql_migrator.core.target_introspector.target_network_columns`、`dsql_migrator.ui.data_migration` の `live_target_column_types_of`、`ExclusionInputs.live_column_types`、`DataMigrationState.live_target_column_types`、`pre_load_network_type_warning`、`cdc_pre_load_network_type_warning`、`dsql_migrator.ui.schema_conversion` の `not_migrated_notice`、`not_migrated_seed_question`、`generate_ddl_event_data` の `unsupported_routines` (その `routines` はこれを数えなくなりました)、`dsql_migrator.ui.ai_tools.unsupported_objects_note`、AI DBA の `list_unsupported_objects` が返す `routines_without_dsql_form`。
+- **トリガー (`TRIGGER_UNSUPPORTED`) と関数・ストアドプロシージャ (`PROC_PLPGSQL`) は Unsupported ではなく Review needed (`MANUAL`) になりました。** それぞれ手作業で作り直してください: ルーチンは呼び出し元より先に、トリガーはデータのロードが終わった後、CDC の移行ならカットオーバーのときに作成し、Drop & reload や Replace の後にも作り直します。
+- **移行準備度のスコアが上がります: これらのオブジェクトのために判定が Unsupported objects にとどまることはなくなりました。** 引き続き **Unsupported** なのは、MySQL のスケジュールイベント (`EVENT_UNSUPPORTED`) と、PostgreSQL のユーザー定義の集約関数とウィンドウ関数 (`PROC_PLPGSQL`) です。
+- **Schema Conversion、AI DBA、アプリケーションコードのスキャン (`TRIGGER_OR_ROUTINE_USAGE`) も同じ推奨事項を示します。**
+- **`ON_UPDATE_TIMESTAMP` の推奨事項が `BEFORE UPDATE` トリガーを示すようになり、このトリガーはロードの後 (CDC ならカットオーバーのとき) に作成します。**
+- **PostgreSQL の `inet`、`cidr`、`macaddr`、`macaddr8` の列は型を保ち、Automatic と判定されるようになりました** (`PG_UNSUPPORTED_TYPE` の検出結果が付いた `text` にはなりません)。
+- **このバージョンがデプロイした CDC インフラ (sink プラグイン v58) は、これらの列をストリーミングします。** 以前のバージョンがデプロイした CDC インフラでは、Start CDC と Retry CDC がそうしたテーブルを拒否し、Full Load が警告します。
 
 ### 修正
 
-- **Aurora DSQL はデータベースあたり 1,000 スキーマまで許すようになり、Evaluation と Apply がこの上限を使います (以前は 10)。** データベースが 11 から 1,000 個の MySQL のソースは、`SCHEMA_COUNT_LIMIT` (ターゲットのクラスターにすでにあるスキーマも数えます) で **Blocked** にならず、`MULTIPLE_DATABASES` の注記だけを受け取ります。Apply はサービスの新しい上限のメッセージ (*creating more than 1000 schemas is not allowed*) を認識します。
-- **CDC が `text` の列に書き込んだ PostgreSQL の `inet` のホストアドレスについて、Validation が CHECKSUM の不一致を報告しなくなりました。** Full Load はそうした値を `1.2.3.4/32` と、CDC は `1.2.3.4` と書き込みます。Validation は両側を `inet` として読むようになりました。
-- **AI DBA が、ソースのトリガーが行った処理を CDC は複製しない、と言わなくなりました。** CDC は複製するため、ロードの前にターゲットに作成したトリガーは同じ処理をもう一度行います。
-- **Data Migration のテーブル選択のツールチップが、Schema Conversion がトリガーとルーチンを作成する、と言わなくなりました。** Schema Conversion が作成するのはビューで、トリガーとルーチンは手作業で作り直し、トリガーはロードの後に (CDC マイグレーションならカットオーバー時に) 作成します。
+- **Evaluation と Apply が、データベースあたり 1,000 スキーマという上限を使います (以前は 10)。** データベースが 11 から 1,000 個の MySQL のソースは、`SCHEMA_COUNT_LIMIT` で **Blocked** にならなくなりました。
+- **CDC が `text` に書き込んだ `inet` のホストアドレスについて、Validation が誤った CHECKSUM の不一致を報告しなくなりました。**
+- **AI DBA と、テーブル選択のツールチップが、トリガーとルーチンについて誤った説明をしなくなりました。** トリガーとルーチンは手作業で作り直し、トリガーはロードの後に (CDC マイグレーションならカットオーバー時に) 作成します。
 
 ### 既知の問題
 
-- **以前のバージョンから: Aurora DSQL で `text` として保存した PostgreSQL の `inet` の主キーは、CDC と組み合わせて使えません。** Full Load はホストアドレスを `1.2.3.4/32` と、CDC は `1.2.3.4` と書き込むため、CDC の更新ではその行が重複し、削除ではその行が残ります。そうしたキーは `inet` のままにしてください: 以前のバージョンはすべての `inet` の列を `text` として作成していたため、そうしたテーブルは **Drop & reload** で作り直し、CDC がそのテーブルをストリーミングするなら、このバージョンがデプロイした CDC インフラで行ってください。
+- **以前のバージョンから: Aurora DSQL で PostgreSQL の `inet` の主キーが `text` だと、CDC は更新した行を重複させ、削除した行を残します。** キーは `inet` のままにし、そのテーブルは **Drop & reload** で作り直してください (CDC がそのテーブルをストリーミングするなら、このバージョンがデプロイした CDC インフラで)。
 
 ### ドキュメント
 
-- **マニュアルが、ツールが引き続き移行しないものを説明するようになりました:** ルーチンは呼び出し元より先に、トリガーはデータのロードが終わった後 (CDC マイグレーションならカットオーバー時) に作り直します ([§2.4](docs/manual/ja/02-evaluation-and-schema-conversion.md#24-検出結果リファレンス)、[§4.4](docs/manual/ja/04-cdc-and-dsql-constraints.md#44-sink-がデータパスで-dsql-の制約を処理する方法)、[§10.3](docs/manual/ja/10-conclusion.md#103-カットオーバー-アプリケーションを-dsql-へ切り替える))。FAQ は、`pg_cron` のような PostgreSQL のスケジューラーが実行するジョブを Evaluation がフラグしないことを説明します。型マッピング ([§2.3](docs/manual/ja/02-evaluation-and-schema-conversion.md#23-型マッピング-リファレンス))、[PostgreSQL 固有の事項](docs/manual/ja/06-limitations.md#postgresql-固有の事項)、[第 13 章](docs/manual/ja/13-excluding-tables-and-columns.md) は、ネットワークアドレスの型と CDC の拒否を扱います。
+- マニュアルは、これらの変更を英語、韓国語、日本語で反映しています。
 
 ### アップグレードの注意
 
-- **アプリスタック (ECS Fargate): イメージのみの更新で十分です。`ContainerImageUri` を 0.1.592 のイメージに設定してください。** IAM の変更はありません。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
-- **単一 EC2 ホスト: 何もする必要はありません。** `deploy/cloudformation-ec2.yaml` は変わりません。このリリースが動くのは、このリリースで起動したホストだけです。
-- **CDC インフラ: PostgreSQL のソースが本来の型の `inet`、`cidr`、`macaddr`、`macaddr8` の列をストリーミングしないなら、再デプロイは不要です。** そうした列をストリーミングするには、**Delete CDC infrastructure** を実行し、このバージョンで再デプロイしてください (sink プラグイン v58)。Full load + CDC でロードの前に行えば、ストリームの位置は失われません。Full Load がレプリケーションスロットを作成した後なら、teardown がそのスロットを削除するため、Start CDC のダイアログで *Re-snapshot every table instead* を選ぶか、Full Load を Drop & reload で再実行してください (マニュアルの第 13 章)。
-- **以前のバージョンがそうした列を `text` として作成したテーブルは、そのまま動作します (`inet` の主キーは除く。既知の問題を参照)。** Apply は **Replace existing objects** を選ばない限り、それらをそのままにします。Replace または Drop & reload はテーブルを本来の型で作り直し、以前の CDC インフラはそのテーブルを拒否するため、先に再デプロイするか、Schema Conversion でその列を `text` のままにしてください (キーは除く)。
-- **保存済みのセッションは、復元のときにこのバージョンの規則で判定し直されます。** 以前のバージョンが保存した PostgreSQL の集約関数やウィンドウ関数は、Evaluation をもう一度実行するまで関数 (Review needed) として判定されます。
-- **移行すべきものはなく、v0.1.591 に戻すこともできます。** v0.1.591 は同じ Full Load の記録、保存済みのセッション (ルーチンの `unsupported_kind` は除く)、バケットを読みます。トリガーとルーチンは再び Unsupported と判定され、ネットワークアドレスの列は再び `text` に変換され、以前の CDC インフラでもそうしたテーブルを拒否しないため、その sink がその変更をデッドレターにします。
+- **アプリスタック (ECS Fargate): 0.1.592 へのイメージのみの更新で十分で、IAM の変更はありません。** 実行中のジョブは先に終えるか止めてください。単一 EC2 ホストでこのリリースが動くのは、このリリースで起動したときだけです。
+- **CDC インフラ: 本来の型のネットワークアドレスの列をストリーミングするときだけ再デプロイしてください** (**Delete CDC infrastructure** の後、sink プラグイン v58 でデプロイ)。できれば Full Load の前に行ってください。その後だと teardown がレプリケーションスロットを削除するため、Start CDC で *Re-snapshot every table instead* を選ぶか、Full Load を Drop & reload で再実行してください。
+- **以前のバージョンがそうした列を `text` として作成したテーブルは、そのまま動作します (`inet` の主キーは除く)。** Replace または Drop & reload はその列を本来の型にするため、先に CDC インフラを再デプロイするか、Schema Conversion でその列を `text` のままにしてください (キーは除く)。
+- **保存済みのセッションは、復元のときに判定し直されます。以前のバージョンが保存した PostgreSQL の集約関数やウィンドウ関数があれば、Evaluation をもう一度実行してください。**
+- **v0.1.591 に戻すこともできます。** v0.1.591 はトリガーとルーチンを再び Unsupported と判定し、以前の CDC インフラはネットワークアドレスの列の変更をデッドレターにします。
 
 ## v0.1.591
 
-Schema Conversion の機能リリースです。**Generate DDL for selected** の後、**Export report: HTML / JSON** で変換レポートをダウンロードできます。生成した各テーブルとビューを変換がどう扱うかを、ツールが適用する DDL から読み取って記録します。ほかに、編集した DDL から列の DEFAULT を読み取る表示用の処理、ダウンロードのエラーメッセージ 1 つの文言、復元した PostgreSQL のセッションで AI DBA が読む変換後の DDL を修正しました。ECS Fargate のアプリスタックはイメージのみの更新で適用でき、CDC インフラは再デプロイ不要です。
+Schema Conversion で、生成したテーブルとビューの変換レポートをダウンロードできるようになり (**Export report: HTML / JSON**)、小さな修正 3 件も含まれます。
 
 ### 追加
 
-- **Schema Conversion で、生成したテーブルとビューの変換レポートをダウンロードできるようになりました。*Generate DDL for selected* の後、*Generated DDL* の行の *Expand all* の横にある *Export report: HTML / JSON* です。** レポートは Apply が実行し Full Load がデータを入れる DDL から読み取るため、あなたが編集した DDL と、あなたが選んだ主キー戦略に従います。テーブルごとに次を示します。
-  - ソースとターゲットの名前、そして作成されない場合はその理由
-  - 主キー、キーの値の生成方法、そしてその戦略をあなたが選んだかどうか
-  - 各列のソースと Aurora DSQL での型、NULL 許容、デフォルト、デフォルトが破棄された理由、通常の列になる生成列、MySQL の `ON UPDATE CURRENT_TIMESTAMP` (引き継がれません)、テキストの比較方法を変える照合順序、そして Data Migration で選んだ列の除外 (エクスポートした時点の状態)
-  - 各インデックスと、作成されないインデックスの理由、各外部キーとそのアクション、そしてロード後に追加されるか、除外されるか、作成されないか、CHECK 制約とそのほかの制約
-  - 画面の **Conversion warnings** と **Recommendations** に分け、画面と同じ方法で判定した注記、そして DDL
-
-  続いて、ビューと、ソース全体のうち移行されないオブジェクトが並びます: トリガー、ルーチン、イベント、そして PostgreSQL では拡張機能、どの列にも所有されていないシーケンス、行レベルセキュリティ、データベースの照合順序です。ヘッダーは Apply がどこまで進んだかを示します: まだ適用していない、このセッションで適用済み (オブジェクトごとの結果 (作成・スキップ・失敗) と、その後 DDL が変わったかどうか)、アプリの再起動前に適用済み (オブジェクトごとの結果は残りません)、または Schema Conversion をスキップ、のいずれかです。HTML は単独で開ける 1 つのファイルで、概要の件数、*Needs attention* の一覧、検索とフィルターのバー、テーブルごとに折りたたんだセクションがあります。JSON (`format` `dsql-migration-toolkit/schema-conversion-report`、`format_version` 1) は同じ事実をツール向けに保持します: 存在しないキーは null、false または空を意味し、`exists_on_target` がないのはツールが把握していないときだけです。ファイル名は `schema_conversion_report_<database またはホスト>_<YYYYMMDD-HHMMSS>.html` (または `.json`) です。レポートは進行状況の通知を表示したままバックグラウンドで作成され、データベースを呼び出さず、ソースにもターゲットにも何も変更を加えず、AI の出力、認証情報、行データを含みません。適用の実行中はボタンを使えないため、レポートには適用の結果が含まれます。ファイルはページの既存の接続でブラウザに届くため、新しいルート、ポート、設定はありません。MySQL と PostgreSQL のソースが対象です。
-- **`dsql_migrator` を import するプログラム向けの新しい公開ヘルパー** (既存のシグネチャはそのまま動作します):
-  - 新しいモジュール: `dsql_migrator.core.conversion_report` には、レポートのレコードと `table_record`、`view_record`、`foreign_key_statement_facts`、そしてレコードを iterable で受け取って 1 つずつ描画する `render_report_json` / `render_report_html` があります。`dsql_migrator.ui.schema_conversion_report` (NiceGUI を import しません) には、`ConversionReportInputs` と、`ReportDownload` を返す `conversion_report_download(inputs, fmt)` (`fmt` は `html` または `json`) があります。
-  - `dsql_migrator.core.converter`: `parse_target_column_texts(create_ddl)` は CREATE TABLE の各列を書かれたとおりに読み取ります。型、NOT NULL、インラインのキー、デフォルト、identity 句、生成式、照合順序、CHECK と、テーブルの CHECK を保持し (`TargetTableText`、`TargetColumnText`、`TargetCheckText`)、DDL を読み取れなければ `None` です。`secondary_index_plan(table, *, is_postgres=False, reserved_secondary=0, index_names=None)` はソースのインデックスごとに `IndexPlan` を返し、そこには `CREATE INDEX ASYNC` 文か、文がない理由の `IndexSkip` (`EXPRESSION_INDEX`、`FULLTEXT_OR_SPATIAL`、`MORE_THAN_8_COLUMNS`、`UNINDEXABLE_COLUMN`、`UNCARRIABLE_UNIQUE_PREDICATE`、`OVER_INDEX_LIMIT`) が入ります。`loss_severity(notes)` は、画面のキャプションと同じく損失の注記だけでテーブルを判定します。`collation_changes_behaviour(column, *, is_postgres)` は、2 つの照合順序の注記が共有する規則です。`split_conversion_notes` は `dsql_migrator.ui.schema_conversion` からここに移り、元のモジュールも引き続き再エクスポートします。
-  - `dsql_migrator.core.ddl_text`: `primary_key_strategy_from_ddl(table, target_ddl)` は DDL が表す主キー戦略を返し (当てはまる戦略がなければ `None` で、編集した DDL が生成キーをどの戦略も作らない形 (`uuid` キーや `DEFAULT` のあるキーなど) で宣言している場合も同じです。`CONVERT_TO_UUID` は返しません)、`PRIMARY_KEY_STRATEGY_LABELS` は選択画面のタイルのタイトルです。どちらも `dsql_migrator.ui.schema_conversion_apply` からも import できます。
-  - `dsql_migrator.ui.schema_conversion_apply`: `ObjectApplyResult.ddl_digest` は、オブジェクトを適用したときの DDL のダイジェストで (既定値 `""`、結果の等価比較とハッシュには含まれません)、`apply_unit_digest(ddls)` がこれを計算します。
-  - `dsql_migrator.ui.evaluation`: `report_filename_stem` は省略可能なキーワード専用引数 `prefix` を取り (既定値は `compatibility_assessment` なので、Evaluation のファイル名は変わりません)、`report_identity_lines(result, *, exported_at)` は、エクスポートする 2 つのレポートがどちらも先頭に置く Source、Target、Assessed、Exported、Tool version の行を返します。
-  - `dsql_migrator.ui.schema_conversion`: `effective_table_notes` は、保存されたスクリプトの主キー戦略に合わせて画面が注記を差し替えた後のテーブルの注記を返し、`build_schema_conversion_screen` は省略可能なキーワード専用引数 `data_migration_state` を取ります。
-  - `dsql_migrator.core.assessor.PG_EXTENSION_UNSUPPORTED_RULE_ID` と `PG_DATABASE_COLLATION_RULE_ID`、そして変換レポートが共有する Evaluation の HTML レポートのスタイルシート `dsql_migrator.core.assessment_report.REPORT_BASE_CSS` (Evaluation のレポートは変わりません)。
+- **Schema Conversion で変換レポートをダウンロードできるようになりました。*Generate DDL for selected* の後、*Generated DDL* の行にある *Export report: HTML / JSON* です。** レポートは Apply が実行する DDL から読み取るため、あなたが編集した DDL と選んだ主キー戦略に従い、MySQL と PostgreSQL のソースが対象です。
+- **テーブルごとに、ソースとターゲットの名前、主キー、列、インデックス、外部キー、制約、注記 (画面と同じ方法で判定)、DDL を示し、テーブル、列のデフォルト、インデックスが引き継がれない理由も示します。** 続いて、ビューと、トリガー、ルーチン、イベントなど移行されないオブジェクトが並びます。
+- **ヘッダーは Apply がどこまで進んだかを示し、このセッションで適用した場合はオブジェクトごとの結果も示します。HTML は単独で開ける 1 つのファイルで、JSON は同じ事実をツール向けに保持します。**
+- **レポートはデータベースを呼び出さず、ソースにもターゲットにも何も変更を加えず、AI の出力、認証情報、行データを含みません。** 新しいルート、ポート、設定はありません。
 
 ### 変更
 
-- **内部の変更で、動作は変わりません:** セカンダリインデックスの DDL とテーブルごとのインデックスの上限は 1 つのインデックス計画 (`secondary_index_plan`) から、2 つの照合順序の注記は `collation_changes_behaviour` から、Schema Conversion 画面の注記の差し替え、キャプションの判定、主キー戦略のタイルは上記の共有ヘルパーから得るようになりました。生成される DDL、注記、Evaluation のレポートは変わらず、テストのコーパスで v0.1.590 の出力と照合して固定しています。
+- **内部の変更のみです: 生成される DDL、注記、Evaluation のレポートは変わりません。**
 
 ### 修正
 
-- **編集した DDL に書かれたとおりに読み取る列の DEFAULT が、その後ろの句まで取り込まなくなりました。** Data Migration の列の除外に関する注記がこのテキストを引用します (*DEFAULT … is dropped for the migration and restored at Cut over* と、omit-only のエントリの *Aurora DSQL fills its DEFAULT …*)。`id INT DEFAULT 0 PRIMARY KEY` はデフォルト `0 PRIMARY KEY` と読み取られ、`ARRAY[1, 2]` の中のカンマはデフォルトを `ARRAY[1` で切り、インラインの外部キーの `ON DELETE SET DEFAULT ON UPDATE CASCADE` の `SET DEFAULT` は列の DEFAULT (`ON UPDATE CASCADE`) と読み取られていました。表示だけの問題です: Apply、除外のオーバーレイ、Cut over はこのテキストを使っていません。ツールが生成する DDL にはこうした形がないため、影響を受けたのは DDL を編集したテーブルだけです。
-- **Evaluation のレポートのダウンロード (`dsql_migrator.ui.evaluation`) の形式チェックが、3 つの形式すべてを示すようになりました: `(use 'json', 'text', or 'html')`。** 以前は、HTML のエクスポートが加わってからも長く `(use 'json' or 'text')` と示していました。この文言は評価レポートのレンダラーのもので、レンダラーがこのチェックより先に未知の形式を拒否するため、画面にも `assessment_download` にも以前の文言が表示されたことはありません。
-- **AI DBA がテーブルやビューの変換後の DDL を参照するとき、復元した PostgreSQL のセッションには、Schema Conversion と同じように PostgreSQL の規則を使うようになりました。** PostgreSQL のソースを記録しているもののそのアドレスを記録していないスナップショット (v0.1.413 以前が保存したもの) から復元したセッションでは、ソースにもう一度接続するまで、この参照がソースを MySQL とみなしていたため、AI DBA は Apply が実行しない DDL をもとに回答していました: `text[]` の列は Apply が `JSONB` にするのに `TEXT[]` のまま、`int4range` の列は Apply が `TEXT` にするのに `INT4RANGE` のままで、ソースの DDL は MySQL のバッククォートの形でした。影響は AI DBA の回答だけです: 画面、Apply、Full Load はすでにセッションのエンジンを読んでいました。
+- **Data Migration の列の除外に関する注記が、編集した DDL から列の DEFAULT を正しく引用するようになりました。** その後ろの句まで取り込むことがありましたが (`id INT DEFAULT 0 PRIMARY KEY` が `0 PRIMARY KEY` と表示)、表示だけの問題で、Apply と Cut over はこのテキストを使っていません。
+- **Evaluation のレポートのダウンロードのエラーメッセージが、3 つの形式 (`json`、`text`、`html`) すべてを示すようになりました。** 以前の文言が画面に表示されたことはありません。
+- **復元した PostgreSQL のセッションで、AI DBA が Schema Conversion と同じように PostgreSQL の規則で変換後の DDL を読むようになりました。** v0.1.413 以前が保存したセッションでは、ソースにもう一度接続するまで MySQL の規則が使われており、画面、Apply、Full Load は影響を受けていません。
 
 ### ドキュメント
 
-- **マニュアルの第 2 章が変換レポートを説明するようになりました:** 新しい小節 [変換レポートをダウンロードする](docs/manual/ja/02-evaluation-and-schema-conversion.md#変換レポートをダウンロードする) が、レポートが記録するもの、ヘッダーの適用状態の意味、JSON の最上位のキー、ファイル名を説明し、*確認・編集・適用* がボタンを挙げ、§2.1 のエクスポートの項目がこの小節を指します。英語・韓国語・日本語のいずれも同様です。
+- マニュアルの第 2 章が[変換レポート](docs/manual/ja/02-evaluation-and-schema-conversion.md#変換レポートをダウンロードする)を説明するようになりました。英語・韓国語・日本語のいずれも同様です。
 
 ### アップグレードの注意
 
-- **アプリスタック (ECS Fargate): イメージのみの更新で十分です。`ContainerImageUri` を 0.1.591 のイメージに設定してください。** `deploy/cloudformation.yaml` は既定のイメージ以外は変わらず、IAM の変更もありません。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
-- **単一 EC2 ホスト: 何もする必要はありません。** `deploy/cloudformation-ec2.yaml` は変わりません。ホストは最初の起動時に取得したコードを使い続けるため、変換レポートがあるのはこのリリースで起動したホストだけです。
-- **CDC インフラストラクチャ: 再デプロイは不要です。** sink プラグインは引き続き v57 で、CDC スタックのテンプレートは変わりません。
-- **移行すべきものはなく、v0.1.590 に戻しても安全です。** このバージョンは v0.1.590 と同じ Full Load の記録、保存済みのセッション、バケットを読み書きし、同じ設定を受け付けます。新しく加えたものは保存しません。v0.1.590 の Schema Conversion には *Export report* のボタンがありません。
+- **アプリスタック (ECS Fargate): イメージのみの更新で十分です。`ContainerImageUri` を 0.1.591 のイメージに設定してください。IAM の変更はありません。** 実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
+- **単一 EC2 ホスト: 何もする必要はありません。** 変換レポートがあるのはこのリリースで起動したホストだけです。
+- **CDC インフラストラクチャ: 再デプロイは不要です。** sink プラグインは引き続き v57 です。
+- **移行すべきものはなく、v0.1.590 に戻しても安全です。** v0.1.590 の Schema Conversion には *Export report* のボタンがありません。
 
 ## v0.1.590
 
-名前の変更と、S3 バケットの拒否メッセージを改めたリリースです。ディストリビューション名とコマンド名は `dsql-migration-toolkit` になり、アプリのタイトルは *Aurora DSQL Migration Toolkit* になりました。`mysql-dsql-migrator` コマンドは引き続き動作し、AWS リソースの名前は一切変わらないため、既存のスタック、保存済みのセッション、CDC パイプラインでは何もする必要はありません。管理バケットまたは状態用 S3 バケットの拒否は、それぞれのケースに合った対処を示すようになりました。ECS Fargate のアプリスタックはイメージのみの更新で適用でき、CDC インフラは再デプロイ不要です。
+ツールの名前は `dsql-migration-toolkit` (*Aurora DSQL Migration Toolkit*) になりましたが、以前のコマンドは残り、AWS リソースの名前は一切変わらず、S3 バケットの拒否はケースごとの対処を示すようになりました。
 
 ### 変更
 
-- **ディストリビューション名とコマンド名が `dsql-migration-toolkit` になりました (以前は `mysql-dsql-migrator`)。アプリは `uv run dsql-migration-toolkit ui` で起動します。** `mysql-dsql-migrator` コマンドは同じプログラムの 2 つ目の名前として恒久的に残るため、スクリプト、シェルのエイリアス、単一 EC2 ホストの systemd ユニット (引き続き `mysql-dsql-migrator ui` を実行します) は変更不要です。どちらの名前で実行しても、`--version` と `--help` は `dsql-migration-toolkit` と表示するようになりました。コンテナイメージの ENTRYPOINT は `dsql-migration-toolkit` になりました。コマンド (`ui` など) だけを上書きする ECS タスクはこれまでどおり動作します。Python パッケージは `dsql_migrator` のままなので、名前の変更はこれを import するプログラムに影響しません。
-- **アプリのヘッダーとブラウザのタブのタイトルが *Aurora DSQL Migration Toolkit* になりました** (以前は *Aurora DSQL Migration Tool* と *DSQL Migration Tool*)。README、マニュアル、デプロイガイド、`NOTICE`、`THIRD-PARTY-NOTICES.md` も同じ名前を使います。
-- **変わらないもの: すべての AWS リソースの名前。** コンテナイメージのリポジトリ (`public.ecr.aws/z0q0i9j0/mysql-dsql-migrator`)、管理バケット (`mysql-dsql-migrator-plugins-<account>-<region>`、新しいバケットには `-an` が付きます)、CDC のソースシークレット (`mysql-dsql-migrator/cdc/<stack>/source`)、CDC のメトリクス名前空間 `MysqlDsqlMigrator/CDC`、アプリのロググループ (`/ecs/<stack>-mysql-dsql-migrator`)、デプロイガイドの例のスタック名、`DSQL_MIGRATOR_` の設定は名前が変わりません。
-- **内部の変更で、動作は変わりません: オフセットシーダーのビルドを `deploy/cdc-stack/lambda/requirements.lock` が固定します。** このファイルは `connectors/plugins/offset-seeder-lambda.zip` が同梱する 10 個のディストリビューションの正確なバージョン (kafka-python 3.0.10 と aws-msk-iam-sasl-signer-python 1.0.2、および署名ライブラリの依存関係) で、テストはクローンのたびに、コミット済みの zip と `THIRD-PARTY-NOTICES.md` をこのファイルと照合します。zip は変わりません。
-- **`dsql_migrator.core.s3_provision.state_bucket` は必須のキーワード専用引数 `setting` を取るようになりました:** バケットの名前を決める設定 (`DSQL_MIGRATOR_JOB_STATE_BUCKET` など) で、バケットが拒否されると、拒否メッセージはオペレーターにこの設定を変えるよう示します。これを渡さない呼び出しは `TypeError` を送出します。拒否メッセージの対処のために新しく加わったもの: `dsql_migrator.core.s3_ownership` に `Remedy` (拒否がオペレーターに示す対処) と `DELETE_OR_SUPPORT` (以前のバージョンが示した唯一の対処で、引き続き既定値) が加わり、`OwnedBucket`、`not_owned_message`、`already_exists_message` は省略可能なキーワード専用引数 `remedy` を取り、`OwnedBucket` には `remedy` プロパティが加わりました。`dsql_migrator.core.s3_provision` には、管理バケットの以前の名前が拒否されたときの対処を返す `managed_bucket_remedy(name, owner, region)` が加わりました (ほかの名前では `None`)。
+- **ディストリビューション名とコマンド名が `dsql-migration-toolkit` になりました (以前は `mysql-dsql-migrator`)。アプリは `uv run dsql-migration-toolkit ui` で起動します。** `mysql-dsql-migrator` コマンドは恒久的に残るため、スクリプト、シェルのエイリアス、単一 EC2 ホストの systemd ユニットは変更不要です。
+- **`--version`、`--help`、コンテナイメージの ENTRYPOINT は `dsql-migration-toolkit` を使うようになりました。** コマンド (`ui` など) だけを上書きする ECS タスクはこれまでどおり動作します。
+- **アプリのヘッダーとブラウザのタブのタイトルが *Aurora DSQL Migration Toolkit* になりました** (以前は *Aurora DSQL Migration Tool* と *DSQL Migration Tool*)。ドキュメントも同じ名前を使います。
+- **AWS リソース (イメージのリポジトリ、管理バケット、CDC のシークレットとメトリクス、ロググループ) と `DSQL_MIGRATOR_` の設定は名前が変わりません。** 既存のスタック、保存済みのセッション、CDC パイプラインでは何もする必要はありません。
+- **Python パッケージは `dsql_migrator` のままで、`dsql_migrator.core.s3_provision.state_bucket` を呼び出すプログラムは、必須のキーワード専用引数 `setting` (バケットの名前を決める設定) を渡す必要があります。** 渡さないと `TypeError` になります。
 
 ### 修正
 
-- **管理バケットまたは状態用バケットの拒否が、それぞれのケースで何をすべきかを示すようになりました。** v0.1.587 から v0.1.589 までは、拒否したバケットに「If the bucket is yours in another AWS account, empty and delete it there (S3 cannot rename a bucket), then retry; otherwise, contact AWS Support」という 1 つの対処だけを示していましたが、v0.1.589 の `-an` バケット以降、これが当てはまるのはツールにほかの名前がない場所だけです。現在は次のとおりです。
-  - **me-south-1 と me-central-1 で**、管理バケットの名前のバケットをほかのアカウントが所有している場合: 拒否メッセージはまず、そのリージョンには S3 アカウントリージョナル名前空間がないため、ツールにはそこで使えるほかの名前がないことを示し、そのうえで上記の対処を示します。
-  - **`DSQL_MIGRATOR_JOB_STATE_BUCKET` または `DSQL_MIGRATOR_SESSION_STATE_BUCKET` を独自のバケット名に設定し**、そのバケットをほかのアカウントが所有している場合: その設定を自分のアカウントが所有するバケットに向けるか、ツールが管理バケットとして読む `mysql-dsql-migrator-plugins-<account>-<region>` (ECS Fargate テンプレートが設定する値) に設定してから、アプリを再起動するよう示します。ツールがその名前を決めた、あるいは CDC がそのバケットから実行された可能性がある、とはもう言いません。
-  - **使える管理バケットがない場合** (v0.1.589 より古いアプリスタックのテンプレート、SCP、またはアクセス許可の境界のために、この ID が `-an` バケットを作成できず、以前の名前はほかのアカウントのものか、それも作成できない場合): 対処は 1 つだけです。この ID に、`s3:x-amz-bucket-namespace` が `account-regional` であるリクエストに対する `-an` の名前への `s3:CreateBucket` と、そのバケットへの `s3:ListBucket` を許可するよう示し、このバージョンのアプリスタックのテンプレートがこれらを付与します。その中に含まれる以前の名前の拒否は、上記の対処も、ほかのアカウントが取得できる名前である以前の名前のバケットを自分で作成する、という対処も、もう付け加えません。
-  - **既存のデプロイが使い続けてきた以前の名前のバケットが、アプリの実行中に拒否された場合** (所有者がバケットを削除し、ほかのアカウントがその名前を作成した場合): 再試行するよう示し (ジョブとセッションの状態は次の保存時に再試行します)、ツールは `-an` バケットに移ります。拒否されたバケットの中身はそこにコピーされません。この ID が `-an` の名前を使えない場合 (イメージのみを更新したアプリスタックは、以前の名前だけを許可する古いテンプレートのままです) は、再試行だけでは両方の名前が拒否されるため、拒否メッセージは S3 の応答とともにそのことを示し、先にその名前を許可するよう示します。
+- **管理バケットまたは状態用バケットの拒否が、それぞれのケースで何をすべきかを示すようになりました。** v0.1.587 から v0.1.589 までは、どのケースにも同じ 1 つの対処 (バケットを空にして削除するか、AWS Support に問い合わせる) を示していました。
+- **me-south-1 と me-central-1 で、管理バケットをほかのアカウントが所有している場合:** 拒否メッセージはまず、そのリージョンには S3 アカウントリージョナル名前空間がないことを示し、そのうえでその対処を示します。
+- **`DSQL_MIGRATOR_JOB_STATE_BUCKET` または `DSQL_MIGRATOR_SESSION_STATE_BUCKET` が指すバケットをほかのアカウントが所有している場合:** その設定を、自分のアカウントが所有するバケットか `mysql-dsql-migrator-plugins-<account>-<region>` (管理バケット) に向けてから、アプリを再起動してください。
+- **使える管理バケットがない場合:** この ID に、`s3:x-amz-bucket-namespace` が `account-regional` であるリクエストについて `-an` の名前への `s3:CreateBucket` と、そのバケットへの `s3:ListBucket` を許可してください。このバージョンのアプリスタックのテンプレートがこれらを付与します。
+- **以前の名前のバケットがアプリの実行中に拒否された場合 (ほかのアカウントがその名前を取得した場合):** 再試行するとツールは `-an` バケットに移り、拒否されたバケットの中身はコピーしません。この ID が `-an` の名前を使えない場合は、拒否メッセージが先にその名前を許可するよう示します。
 
 ### ドキュメント
 
-- **README、マニュアル、デプロイガイドは、アプリを `uv run dsql-migration-toolkit ui` で起動します。** README とマニュアルの [§1.2](docs/manual/ja/01-setup.md#12-ツールをローカルで実行する) は、以前のコマンドも引き続き動作することを示します。英語、韓国語、日本語のすべてで同じです。AWS リソース (管理バケット、CDC シークレット、ロググループ、イメージのリポジトリ、スタック名) を指す文は、その実際の名前のままです。
+- README、マニュアル、デプロイガイドは `uv run dsql-migration-toolkit ui` を使い、マニュアルの [§1.2](docs/manual/ja/01-setup.md#12-ツールをローカルで実行する) は以前のコマンドも引き続き動作することを示します。英語、韓国語、日本語のすべてで同じです。
 
 ### アップグレードの注意
 
-- **アプリスタック (ECS Fargate): イメージのみの更新で十分です。`ContainerImageUri` を 0.1.590 のイメージに設定してください。** `deploy/cloudformation.yaml` は既定のイメージ以外は変わらず、IAM の変更もなく、イメージは同じリポジトリにあります。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
-- **単一 EC2 ホスト: 何もする必要はありません。** `deploy/cloudformation-ec2.yaml` はコメントだけが変わり、ホストのユーザーデータは変わりません。このリリースで起動したホストや、スタックの更新で置き換えられたホスト (リポジトリをもう一度クローンします) は `dsql-migration-toolkit` をインストールし、その systemd ユニットは、このリリースが残す `mysql-dsql-migrator ui` を引き続き実行します。ホストは最初の起動時に取得したコードを使い続けます。実際のホストではテストしていません。
-- **CDC インフラストラクチャ: 再デプロイは不要です。** sink プラグインは引き続き v57 で、CDC スタックのテンプレートは変わりません。
-- **ローカル実行 (リポジトリの `.venv`): `uv run` だけでなく、`uv sync` を一度実行してください。** `uv sync` は、インストール済みの `mysql-dsql-migrator` ディストリビューションを `dsql-migration-toolkit` に置き換えます。一方 `uv run` は `dsql-migration-toolkit` を以前のディストリビューションの隣にインストールするため、次の `uv sync` が以前のディストリビューションを削除するときに `mysql-dsql-migrator` コマンドも削除します。`uv sync --reinstall-package dsql-migration-toolkit` を実行すると、このコマンドは戻ります。**独自の仮想環境** (`uv sync` はこれに手を付けません): プロジェクトをその仮想環境にインストールし直してください。`pip uninstall mysql-dsql-migrator` のあとに `pip install -e .` を実行するか、`uv sync --active` を実行します (`uv.lock` にないパッケージも削除します)。それまでは、このリリースより前にインストールした仮想環境には `mysql-dsql-migrator` コマンドしかなく、インストールした時点のバージョンを表示します。名前の変更は、`dsql_migrator` を import するプログラムに影響しません。
-- **移行すべきものはなく、v0.1.589 に戻しても安全です。** このバージョンは v0.1.589 と同じ Full Load の記録、保存済みのセッション、バケットを読み書きし、同じ設定を受け付けます。v0.1.589 は、以前のタイトルと拒否メッセージを再び表示します。
+- **アプリスタック (ECS Fargate): イメージのみの更新で十分です。`ContainerImageUri` を 0.1.590 のイメージに設定してください。IAM の変更はありません。** 実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
+- **単一 EC2 ホスト: 何もする必要はありません。** systemd ユニットは、このリリースが残す `mysql-dsql-migrator ui` を引き続き実行します。
+- **CDC インフラストラクチャ: 再デプロイは不要です。** sink プラグインは引き続き v57 です。
+- **ローカル実行 (リポジトリの `.venv`): `uv run` だけでなく、`uv sync` を一度実行してください。** `uv run` だけを実行したあとは、次の `uv sync` が `mysql-dsql-migrator` コマンドを削除します (`uv sync --reinstall-package dsql-migration-toolkit` を実行すると戻ります)。独自の仮想環境では、`pip uninstall mysql-dsql-migrator` のあとに `pip install -e .` を実行してください。
+- **移行すべきものはなく、v0.1.589 に戻しても安全です。**
 
 ## v0.1.589
 
-管理 S3 バケットの強化を伴う、CDC の機能リリースです。このバージョンがデプロイした CDC インフラ (sink プラグイン v57) は、テーブル名に `.` を含むテーブルをストリーミングし、その sink は Debezium のトゥームストーンを適用しなくなりました。Evaluation は、Kafka のトピック名のために CDC がストリーミングできないテーブルを示すようになりました。まだ管理バケットのないアカウントとリージョンでは、ツールは管理バケットを、あなたのアカウントの S3 アカウントリージョナル名前空間に、ほかのどのアカウントも作成できない `mysql-dsql-migrator-plugins-<account>-<region>-an` として作成するようになりました (me-south-1 と me-central-1 は以前の名前のままです)。以前の名前のバケットがすでにあるアカウントとリージョンは、引き続きそのバケットを使います。ECS Fargate のアプリスタックを、このリリースのテンプレート (その IAM ロールが新しい名前を許可します) と 0.1.589 のイメージで更新してください。CDC インフラに Delete CDC infrastructure と新しいデプロイが必要なのは、そのようなテーブルをストリーミングする場合か、新しい sink とオフセットシーダーを使う場合だけです。残りは、CDC モニター、Start CDC、Validation の修正、2 つの見た目の変更、ドキュメント、そして内部リファクタリングです。
+新しい CDC インフラはテーブル名に `.` を含むテーブルをストリーミングし、Evaluation は CDC がストリーミングできないテーブルを示し、新しい管理バケットはほかのアカウントが取得できない名前になります。
 
 ### セキュリティ
 
-- **新しい管理バケットは `mysql-dsql-migrator-plugins-<account>-<region>-an` になり、あなたのアカウントだけがその名前のバケットを作成できる、あなたのアカウントの S3 アカウントリージョナル名前空間に置かれます。** v0.1.587 と v0.1.588 は、別の AWS アカウントが所有する以前の名前 `mysql-dsql-migrator-plugins-<account>-<region>` のバケットを拒否しますが、あなたのアカウント ID を知っている人なら誰でもその名前を先に作成して、ツールが使えるバケットをなくすことができます (v0.1.587 の既知の問題)。ツールは、`-an` バケットがあればそれを使うようになりました。なければ、以前の名前のバケットが存在し、あなたのアカウントが所有している間は、そのバケットとその中の状態を引き続き使う (何もコピーも移動もしません) ため、既存のデプロイは自分のバケットを使い続けます。それもなければ `-an` バケットを作成し、これは別のアカウントが以前の名前を持っている場合も同じです。この ID が `-an` バケットを作成できず (このバージョンより古いアプリスタックのテンプレート、またはそれを禁止する SCP やアクセス許可の境界)、以前の名前のバケットも存在しない場合にだけ、以前のバージョンと同じく以前の名前でバケットを作成し、アクティビティログに警告を記録します。アカウントリージョナル名前空間のない me-south-1 と me-central-1 は、以前の名前のままです。Deploy CDC infrastructure、Start CDC、Retry CDC、そして ECS Fargate では、ジョブとセッションの状態と、列の除外が削除する DEFAULT の記録も、すべて同じバケットを使い、アクティビティログの *S3 bucket in use* エントリがそのバケットとその理由を示します。アプリが動作するアカウントとリージョンの以前の名前に設定した `DSQL_MIGRATOR_JOB_STATE_BUCKET` または `DSQL_MIGRATOR_SESSION_STATE_BUCKET` は (ECS Fargate のテンプレートはそう設定します)、管理バケットを意味します。それ以外の値は指定どおりに使われます。バケットへのリクエストは、作成を除いてすべて、引き続きあなたのアカウントをバケットの想定所有者として指定します。ツールのバケットのコードのプローブ (デプロイのないリージョンで、us-east-1 も含めて、アカウントリージョナル名前空間に `-an` バケットを作成し、別のアカウントを想定所有者として指定したリクエストは拒否されました) と、名前空間の条件の IAM ポリシーシミュレーションで、ライブでテストしました。ECS Fargate 上で v0.1.588 のテンプレートのまま (イメージだけを更新した場合と同じく) 実行した MySQL と PostgreSQL の CDC は、既存の以前の名前のバケットを使い続けました。このリリースのテンプレートとイメージに更新したあとも、ECS Fargate のアプリは既存の以前の名前のバケットを使い続け (*S3 bucket in use* のエントリにそう記録されます)、`-an` バケットは作成しませんでした。
-- **アプリのテンプレートの IAM ロールは、管理バケットの両方の名前を許可するようになり、`-an` の名前を作成できるのは、あなたのアカウントの S3 アカウントリージョナル名前空間の中だけです。** `deploy/cloudformation.yaml` (タスクロール、CDC デプロイロール) と `deploy/cloudformation-ec2.yaml` (ホストロール、CDC デプロイロール) では、`s3:CreateBucket` 以外のバケットに対するすべての許可が `-an` の名前と以前の名前を示し、どちらにも引き続き `s3:ResourceAccount` = あなたのアカウント ID の条件が付きます (v0.1.588)。`-an` の名前に対する `s3:CreateBucket` には `s3:x-amz-bucket-namespace` = `account-regional` が必要です。以前の名前に対する `s3:CreateBucket` は、古いバージョンのアプリ、me-south-1 と me-central-1、そしてどちらのバケットもまだない場所で `-an` の名前を作成できない ID のために、その条件なしで残ります。ECS Fargate のテンプレートのジョブとセッションの状態の設定は以前の名前のままで、このバージョンはそれを管理バケットとして読み、古いイメージは以前どおりに使います。CDC スタックのテンプレート (`deploy/cdc-stack/cdc-stack.yaml`) はコメントだけの変更です。
+- **新しい管理バケットは、あなたのアカウントの S3 アカウントリージョナル名前空間にある `mysql-dsql-migrator-plugins-<account>-<region>-an` になり、別のアカウントがその名前を取得することはできなくなりました (v0.1.587 の既知の問題)。** あなたのアカウントが所有する既存の以前の名前のバケットは引き続き使われ、me-south-1 と me-central-1 では以前の名前のままです。
+- **アプリのテンプレートの IAM ロールは両方のバケット名を許可し、`-an` の名前の作成は、あなたのアカウントの名前空間の中だけに限ります。**
 
 ### 追加
 
-- **このバージョンがデプロイした CDC インフラ (sink プラグイン v57) では、MySQL の `shop`.`orders.v2` や PostgreSQL の `app."orders.v2"` のように、テーブル名に `.` を含むテーブルを CDC がストリーミングするようになりました。** Start CDC はそのようなテーブルのキャプチャのエントリを、各 `.` をエスケープして書くため、`shop.orders_v2` や `shop.ordersXv2` のような、選択していない似た名前のテーブルはキャプチャされません (MySQL では、名前に `.` を含むデータベースのテーブルは引き続きキャプチャされることがあります: 既知の問題を参照)。sink は、ほかのすべてのステップと同じく修飾された名前を最初の `.` で区切って読み、データベース (MySQL) またはスキーマ (PostgreSQL) の名前に `.` を含む変更や、ソースのテーブルを示さない変更は、分割した名前から読んだテーブルに書き込む代わりにデッドレターにします。そのようなテーブルのデッドレター、Stream lag、適用された操作、値変換の失敗は、そのテーブル自身の名前で表示されます。以前のバージョンがデプロイした CDC インフラでは、インフラを削除して再デプロイするまで (アップグレードの注意を参照)、Start CDC と Retry CDC は何かを変更する前にそのようなテーブルを拒否し (*Table names CDC cannot stream*。そのインフラの sink プラグインを示します)、Full load + CDC では Full Load ステップがロードの前に警告します。どの CDC インフラでも引き続き拒否されるのは、`shop.orders.v2` と `shop.orders_v2` のように名前が `.` と `_` の違いだけの 2 つのテーブル (どちらか一方をキャプチャしてください)、Kafka がトピック名に許さない文字、そして、どのステップもサポートしない、名前に `.` を含むデータベースまたはスキーマのテーブル (Evaluation はそれを Unsupported、`DOTTED_SCHEMA_NAME` として報告します) と、修飾された名前がそのいずれかのテーブルと同じになる別の場所のテーブル (データベース `shop` のテーブル `orders.v2` とデータベース `shop.orders` のテーブル `v2` はどちらも `shop.orders.v2` です) です。最後の 2 つは、Data Migration が Evaluation のレポートから取得します。レポートがない場合は sink が最後の防御となり、そのような変更をデッドレターにします。ECS Fargate 上の MySQL と PostgreSQL のソースで、ライブでテストしました (insert、update、主キーの変更、delete と再 insert。選択していない似た名前のテーブルはキャプチャされず、CHECKSUM の Validation は一致しました)。
-- **Evaluation は、Kafka のトピック名のために CDC がストリーミングできない各テーブルに `CDC_TOPIC_NAME` (Recommended、助言のみ) を報告するようになりました:** その名前に ASCII の英字、数字、`.`、`_`、`-` 以外の文字を含むか、別のテーブルの名前と `.` と `_` の違いだけである場合です (CDC はその 2 つのどちらか一方だけをストリーミングできます)。以前は Evaluation は何も示さず、そのようなテーブルを示したのは Data Migration ステップだけでした: Full Load ステップの警告と、Deploy CDC infrastructure、Start CDC、Retry CDC での拒否です。この検出結果は工数を加えず、テーブルの分類も変えません。Full load only の移行には影響しません。Evaluation はこのバージョンがデプロイした CDC インフラと同じように名前を判定するため、テーブル名の中の `.` には検出結果が付きませんが、以前のバージョンがデプロイした CDC インフラはそのようなテーブルを拒否します。名前に `.` を含むデータベースまたはスキーマのテーブルには `DOTTED_SCHEMA_NAME` の検出結果だけが付き、ほかのどのテーブルとも、`.` と `_` の違いだけの対としては数えられません。MySQL と PostgreSQL のソースが対象です。
+- **このバージョンがデプロイした CDC インフラ (sink プラグイン v57) は、テーブル名に `.` を含むテーブルをストリーミングします。** 以前のインフラでは、Start CDC と Retry CDC がそのようなテーブルを拒否します (*Table names CDC cannot stream*)。
+- **Evaluation は、Kafka のトピック名のために CDC がストリーミングできない各テーブルに `CDC_TOPIC_NAME` (Recommended、助言のみ) を報告します。**
 
 ### 変更
 
-- **このバージョンがデプロイした CDC インフラでは、sink は削除の後に続く Debezium のトゥームストーンを適用しなくなりました: その前の削除イベント (op=d) が削除そのものです。** 各ソースの削除は、Aurora DSQL で `DELETE` を 1 回実行するようになりました。リキーされていないテーブルでは、以前は何も変えない 2 回目の `DELETE` を実行していました。`DeletesApplied` の数え方は同じで、`d (tombstone)` と示すデッドレターはなくなります。トゥームストーンは、sink がテーブルを Kafka のトピック名から取得する唯一のレコードで、テーブル名の中の `.` はそれを曖昧にします。失われるものはありません: どちらのソースコネクタもすべての削除イベントを出力し、データのトピックはコンパクションされません。MySQL と PostgreSQL のソースでライブでテストしました (`DeletesApplied` はソースの削除数と一致しました)。以前のバージョンがデプロイした CDC インフラは、削除して再デプロイするまで以前の sink のままです。
-- **Schema Conversion の REPLACE の確認は、削除するものを、*This cannot be undone* という見出しの警告の通知で示すようになりました。** 以前は装飾のない赤い文字でした。タイトル、文言、赤い確認ボタンは変わりません。サイドバーの現在の項目のハイライトはアプリ標準の薄い青になり、CDC ステップのカタログドリフトの通知とスキーマドリフトのバナーは標準の通知の余白になりました。変わるのは見た目だけです。
-- **動作を変えない内部リファクタリング:** 大きなモジュールの分割 (変換器、アセッサー、AI DBA のプロンプト、CDC のデプロイヤー、PostgreSQL のスロットのコード、スキーマアプライヤー、Schema Conversion の適用のコード、Data Migration の画面など)、重複したルールの統合、そして CDC の sink のリトライのコードの集約 (引き続き sink プラグイン v57)。移動した名前は以前のモジュールから引き続きインポートできますが、列の除外のオーバーレイと Cut over の DEFAULT の復元は例外で、これらは `dsql_migrator.core.schema_applier` から `dsql_migrator.core.exclusion_overlay` に移り、そこからだけインポートできます: `apply_exclusion_overlay`、`build_overlay_statements`、`ddl_column_facts`、`OverlayStatement`、`OverlayOutcome`、`OverlayRefusedError` と `OverlayVerifyError` (引き続き `SchemaApplyError` のサブクラス)、`restore_column_default`、`restore_default_statement`、`RestoreOutcome`、`is_single_sql_expression` です。
-- **管理バケットのため、`dsql_migrator.core.s3_provision.plugin_bucket_name` は削除されました:** `earlier_plugin_bucket_name(account_id, region)` はそれが返していた名前を、`regional_plugin_bucket_name(account_id, region)` は `-an` の名前を、`managed_bucket_name(s3_client, account_id, region)` はツールが使うバケット (なければ作成します) を返します。`ensure_plugin_bucket` と `ensure_and_upload_plugins` のシグネチャは変わらず、そのバケットを使うようになったため、`-an` のバケットを返すことがあります。
-- **省略可能なキーワード専用引数が加わりました:** `dsql_migrator.core.cdc.topic_name_refusal` と `topic_name_refused_tables` は `sink_plugin` と `dotted_schema_tables` を取り (既定の `None` は最も古い sink プラグインとして判定するため、テーブル名の中の `.` は新しい文言で引き続き拒否されます)、`dsql_migrator.core.cdc_value_conversion.parse_value_conversion_failure` と `MskConnectController.value_conversion_failures` は `tables` を取ります。
+- **このバージョンの CDC インフラの sink は、Debezium のトゥームストーンを適用しなくなりました: 削除イベントが削除そのものです。** 失われるものはありません。
+- **Schema Conversion の REPLACE の確認は、削除するものを *This cannot be undone* という見出しの警告の通知で示すようになりました。**
 
 ### 修正
 
-- **Deploy CDC infrastructure の後に管理バケットが削除されていても、Start CDC と Retry CDC は止まらなくなりました:** cdc-stack テンプレートをステージングする前に、Deploy CDC infrastructure と同じくアプリ自身の ID で管理バケットを選び、なければ作成します (me-south-1 と me-central-1 以外では、削除されたバケットが以前の名前だった場合も `-an` バケットです)。以前のバージョンは止まって、CDC インフラを削除して再デプロイするよう示していましたが、そうするとストリームが到達した位置が失われます。
-- **CDC モニターは、まだ sink のメトリクスを公開していないテーブルに、別のデータベースまたはスキーマにある同じ名前のテーブルの Stream lag と適用された操作を表示しなくなりました** (`orders` という名前で公開されているテーブルが `b.orders` だけのとき、`a.orders` に `b.orders` のものを表示していました)。そのようなテーブルは、自身のメトリクスが届くまで行数の値を表示します。
-- **Validation の孤立チェック (Full Load や Cut over が外部キーを追加する前にも実行されます) と、単一列のキーでのターゲットの正確な行数のカウントは、Aurora DSQL が読み取りのカーソルと異なる方法でキーを比較するときに、同じページを延々と読み続けなくなりました:** ほかのページ単位の読み取りがすでにそうしていたように、エラー (*A keyset page of the target did not move past the key it was read after*) で止まるため、そのテーブルは比較されず、その外部キーは追加されません。
-- **このバージョンがデプロイした CDC インフラでは、Kafka がトピックを拒否したためにロールバックされた Start CDC は、そのトピックと対処方法をアクティビティログに示すようになりました** (*Kafka refused to create the CDC topic …*。CDC インフラを削除して再デプロイしてください)。Kafka は、許さない名前と、以前の Start CDC がクラスターに残したトピックと `.` と `_` の違いだけの名前を拒否します。以前は、スタックのイベントが CloudWatch のログストリームを見るよう示すだけでした。これは Lambda の経路 (ECS Fargate またはローカルで実行する MySQL) の話で、External の経路 (PostgreSQL ソース、または単一 EC2 ホストの MySQL) はすでにトピックを示していました。
+- **Deploy CDC infrastructure の後に管理バケットが削除されていても、Start CDC と Retry CDC は止まらず、バケットを作成するようになりました。**
+- **CDC モニターは、まだ sink のメトリクスを公開していないテーブルに、別のデータベースまたはスキーマにある同じ名前のテーブルの値を表示しなくなりました。**
+- **Aurora DSQL がキーを異なる方法で比較するとき、Validation の孤立チェックと、単一列のキーでの正確な行数のカウントは、同じページを延々と読み続ける代わりにエラーで止まるようになりました。** そのテーブルは比較されず、その外部キーも追加されません。
+- **Kafka がトピックを拒否したためにロールバックされた Start CDC は、そのトピックをアクティビティログに示すようになりました** (ECS Fargate またはローカルで実行する MySQL、このバージョンの CDC インフラ)。
 
 ### 既知の問題
 
-- **S3 アカウントリージョナル名前空間のない me-south-1 と me-central-1 では、v0.1.587 の既知の問題が残ります:** 別のアカウントが以前の名前のバケットを持っている間、ツールはそこで使えるバケットがありません。そのバケットが自分の別のアカウントにあるものなら、そのアカウントで空にしてから削除してください。そうでなければ、AWS サポートに問い合わせてください。ほかのリージョンでも、別のアカウントが以前の名前を持っている間に、SCP やアクセス許可の境界が `-an` バケットの作成を禁止している場合は同じです。エラーは両方のバケットと、許可すべき権限を示します。
-- **MySQL では、このバージョンがデプロイした CDC インフラで、テーブル名に `.` を含むテーブルは、名前に `.` を含むデータベースのテーブルと同じテーブル ID を持ち (`shop` のテーブル `orders.v2` と `shop.orders` のテーブル `v2`)、両方が存在するとソースコネクタは両方をキャプチャします。** Evaluation がそのデータベースを見つけた場合、Deploy CDC infrastructure、Start CDC、Retry CDC はそのキャプチャを拒否します。Evaluation がそれを読まなかった場合 (Connect 画面でデータベースを設定すると、そのデータベースだけを読みます)、sink はもう一方のテーブルの変更をデッドレターにし、それらはキャプチャしたテーブルのデッドレターとして表示されます。それらがテーブルに書き込まれることはありません。
+- **me-south-1 と me-central-1 では、また SCP やアクセス許可の境界が `-an` バケットの作成を禁止している場所では、別のアカウントが以前の名前を持っている間、ツールが使えるバケットはありません。** エラーが示す権限を許可してください。この 2 つのリージョンでは、そのバケットが自分のものなら空にしてから削除し、そうでなければ AWS サポートに問い合わせてください。
+- **MySQL では、このバージョンの CDC インフラで、名前に `.` を含むテーブルと、名前に `.` を含むデータベースのテーブルが同じテーブル ID を持つことがあり (`shop`.`orders.v2` と `shop.orders`.`v2`)、その場合 CDC は両方をキャプチャします。** Evaluation がそのデータベースを読んだ場合は Start CDC がこれを拒否し (Connect 画面でデータベースを設定すると、そのデータベースだけを読みます)、そうでない場合は sink がもう一方のテーブルの変更をデッドレターにします。
 
 ### ドキュメント
 
-- **マニュアルが、テーブル名に `.` を含むテーブルのストリーミングを説明するようになりました:** [§6.2](docs/manual/ja/06-limitations.md#62-移行プロセスの制限) は、どの CDC インフラがそれをストリーミングするか、何が引き続き拒否されるか、そして Lambda の経路でロールバックされた Start が拒否されたトピックを示すことを説明し、[§2.4](docs/manual/ja/02-evaluation-and-schema-conversion.md#24-検出結果リファレンス) は `CDC_TOPIC_NAME` を一覧し、第 13 章の CDC がストリーミングできない名前の行も同じ範囲に合わせ、第 4 章の sink の表はトゥームストーンを挙げなくなりました。英語・韓国語・日本語のいずれも同様です。sink コネクタの README は、トゥームストーンを適用するとは書かなくなりました。
-- **デプロイガイドの [セキュリティに関する注記](deploy/DEPLOYMENT.ja.md#セキュリティに関する注記) が `-an` バケットを示すようになりました:** *管理バケットの所有権* は、デプロイがどのバケットを使うかを示し、v0.1.587 の既知の問題の文言を削除しました。*このアカウントで以前のバージョンを実行した場合は?* は以前の名前だけに当てはまります。両方の teardown (ECS Fargate と単一 EC2 ホスト) は名前ごとに所有者を確認した削除を 1 回ずつ実行し、ロールバックの注記は、古いイメージには `-an` バケットが見えないことを示します。マニュアルの [Q31](docs/manual/ja/11-customer-faq.md) と README の状態バケットの設定は、両方の名前を示します。英語・韓国語・日本語のいずれも同様です。cdc-stack の README の手動デプロイは、アプリが使うバケットにテンプレートをステージングします。
-- **README、マニュアル、scripts の README、コネクタの README のすべてのシェルのコードブロックが、対話型の zsh (macOS の既定のシェル) に貼り付けても、bash に貼り付けた場合と同じように動作するようになりました。** v0.1.587 がデプロイガイドで行ったのと同じです。対話型の zsh では、行末の `#` コメントが引数としてコマンドに渡っていました: `deploy/build_in_codebuild.sh` は `#` をイメージタグとして受け取り、マニュアルのセットアップのブロックは、コメント行の中のバッククォートで囲んだ `aws cloudformation deploy` をコマンドとして実行していました。
+- マニュアル、デプロイガイド、README はこれらの変更に合わせて更新され (英語・韓国語・日本語)、そのシェルのコードブロックは zsh でも bash と同じように動作するようになりました。
 
 ### アップグレードの注意
 
-- **アプリスタック (ECS Fargate): このリリースの `deploy/cloudformation.yaml` でスタックを更新し、`ContainerImageUri` を 0.1.589 のイメージに設定してください** (公開イメージ、このテンプレートの新しいデフォルト、または独自ビルド)。`aws cloudformation deploy` は渡さなかったパラメータをすべて維持するため、設定するまでスタックは以前のイメージのままです。v0.1.588 のテンプレートからの更新で変わるのは、タスクロール、CDC デプロイロール、タスク定義だけです。実行中のジョブは先に完了させるか停止してください: タスクが置き換わるとジョブは終了します。以前のバージョンが開始したデプロイは以前の名前のバケットを持ち、保存済みのセッションと Full Load の記録とともに、そのバケットを使い続けます。別のアカウントが以前の名前を持っているために v0.1.587 や v0.1.588 でバケットのなかったデプロイは、`-an` バケットを得ます。イメージだけを更新すると、以前の名前だけを許可する以前の IAM ポリシーが残ります: その場合アプリは、既存の以前の名前のバケットは使い続けますが、ないバケットは以前の名前で作成し (アクティビティログに警告が記録されます)、別のアカウントがその名前を持っている間はバケットがありません。
-- **単一 EC2 ホスト: このリリースの `deploy/cloudformation-ec2.yaml` へのスタック更新で変わるのは IAM だけで、ホストロールと CDC デプロイロールに `-an` の名前を許可します。** ホストは再起動されません。ただし、より新しい Amazon Linux 2023 イメージによって更新がホストを置き換える場合は別です (その結果は v0.1.587 の注意にあります)。実際のホストではテストしていません。ホストは最初の起動時に取得したコードを使い続けるため、このリリースが動くのは、ガイドの [単一 EC2 ホストの注記](deploy/DEPLOYMENT.ja.md#3-デプロイ) にあるとおり、このリリースで起動したホストだけです。そのようなホストは、このアカウントとリージョンに以前の名前のバケットがすでにあれば、それを使います。
-- **CDC インフラ: テーブル名に `.` を含むテーブルをストリーミングしたい場合を除き、再デプロイは不要です。** 以前のバージョンがデプロイした CDC インフラは、その sink プラグインとオフセットシーダーのままで (Start CDC が新しいものを登録することはありません)、Start CDC と Retry CDC は、ほかのすべてのテーブルについて v0.1.588 と同じパラメータを送るため、実行中のパイプラインは変わりません。そのようなテーブルをストリーミングし、トゥームストーンのスキップと、シーダーによるトピック名の表示を得るには、**Delete CDC infrastructure** を実行し、このバージョンでもう一度デプロイしてください。これによりストリームの位置は失われます: MySQL では、その後 Automatic の Start CDC は Full Load の開始位置 (その binlog がまだ存在している必要があります) または Manual で指定した開始位置から再び開始し、CDC only ではソースの現在位置から開始するため、Aurora DSQL が最後に適用した変更より後の変更は複製されません。PostgreSQL では、teardown がレプリケーションスロットとパブリケーションを削除し、次の Start CDC がそれらを再び作成します。その Start に何が必要かは Delete の確認が示します (マニュアルの第 13 章、*削除後に再び CDC を開始する* と *CDC only のスタックを削除する代償*)。Debezium のプラグインは変わりません。
-- **移行作業はありません。ECS Fargate で v0.1.588 に戻すには、`ContainerImageUri` だけを変更し、このリリースのテンプレートはそのまま使ってください。このテンプレートは v0.1.588 が必要とするものを許可します。** 古いイメージは以前のバケット名しか知りません: 管理バケットが `-an` のデプロイ (アクティビティログの *S3 bucket in use* エントリが示します) では、以前の名前のバケットを作成して使うため、再接続するすべてのブラウザが新しく開始し、中断された Full Load は再開できず、古いイメージが保存したものは、再びロールフォワードした後には見えません。単一 EC2 ホストやローカルでの実行では、古いバージョンの Start CDC は以前のバケットが存在しないために止まり、CDC インフラを削除するよう案内します: そうしないでください。ストリームの位置が失われます。代わりにこのバージョンを実行してください。テーブル名に `.` を含むテーブルをストリーミングしている間は戻さないでください: v0.1.588 はそのテーブルの Start CDC と Retry CDC を拒否し、そのデッドレターを別の名前で表示します (Stop CDC は引き続き動作します)。v0.1.586 以前には戻さないでください (理由は v0.1.587 の注意にあります)。
+- **アプリスタック (ECS Fargate): このリリースの `deploy/cloudformation.yaml` (IAM の変更) で更新し、`ContainerImageUri` を 0.1.589 のイメージに設定してください。** 実行中のジョブは先に完了させるか停止してください。イメージだけを更新すると `-an` の名前を含まない IAM が残るため、存在しないバケットは以前の名前で作成されます。
+- **単一 EC2 ホスト: このリリースの `deploy/cloudformation-ec2.yaml` へのスタック更新で変わるのは IAM だけです** (より新しい Amazon Linux 2023 イメージによってホストが置き換えられる場合は別です)。ホストがこのリリースを実行するのは、このリリースで起動した場合だけです。
+- **CDC インフラ: 再デプロイが必要なのは、テーブル名に `.` を含むテーブルをストリーミングする場合だけです。** **Delete CDC infrastructure** を実行して再デプロイすると、ストリームの位置は失われます (マニュアルの第 13 章)。
+- **ECS Fargate で v0.1.588 に戻すには、`ContainerImageUri` だけを変更してください。** v0.1.588 には `-an` バケットに保存された状態が見えません。名前に `.` を含むテーブルをストリーミングしている間や、v0.1.586 以前には決して戻さないでください。古いバージョンの Start CDC が CDC インフラの削除を案内しても削除せず、このバージョンを実行してください。
+- **Python API:** `dsql_migrator.core.s3_provision.plugin_bucket_name` は削除されました (`earlier_plugin_bucket_name` を使ってください)。`apply_exclusion_overlay`、`build_overlay_statements`、`ddl_column_facts`、`OverlayStatement`、`OverlayOutcome`、`OverlayRefusedError`、`OverlayVerifyError`、`restore_column_default`、`restore_default_statement`、`RestoreOutcome`、`is_single_sql_expression` は `dsql_migrator.core.schema_applier` から `dsql_migrator.core.exclusion_overlay` に移りました。
 
 ## v0.1.588
 
@@ -311,46 +248,41 @@ Schema Conversion の機能リリースです。**Generate DDL for selected** �
 
 ## v0.1.587
 
-セキュリティリリースです。アプリは、自身が管理する S3 バケット `mysql-dsql-migrator-plugins-<account>-<region>` を、あなたのアカウントが所有している場合にだけ使うようになりました。以前のバージョンは、別の AWS アカウントが所有するその名前のバケットを使うことがありました。また、デプロイガイドのテンプレートバケットには、ランダムなサフィックスと所有者の確認が加わりました。アップグレードの注意にある確認を行ってから、すべてのデプロイとローカルのチェックアウトを更新してください: ECS Fargate のアプリスタックはイメージのみの更新で修正され、単一の EC2 ホストに修正が届くのは、このリリースで起動した場合だけです。残りは、`.env` の引用符の扱いの修正、`DB_PORT` による起動時の停止の修正、AI Assist の文言の修正、そして内部リファクタリングです。
+セキュリティリリースです: アプリとデプロイガイドは、あなたのアカウントが所有する S3 バケットだけを使うようになりました。
 
 ### セキュリティ
 
-- **アプリは、管理バケットと同じ名前のバケットを、別の AWS アカウントが所有している場合には使わなくなりました。** この名前はアカウント ID とリージョンから決まるため、あなたのアカウント ID を知っている人なら誰でも、あなたのアカウントにその名前のバケットがない間 (ツールが最初に作成する前、またはあなたが削除した後) に、その人自身のアカウントにその名前のバケットを作成し、バケットポリシーであなたの IAM アイデンティティにアクセスを許可できました。以前のバージョンはそのバケットを、CDC のコネクタプラグイン、オフセットシーダー Lambda、cdc-stack テンプレートに使い、ECS Fargate では、ジョブとセッションの状態と、列の除外が削除する DEFAULT の記録にも使っていました (ECS Fargate のアプリスタックはどれもこのバケットを使っていました。ローカルでの実行や単一の EC2 ホストは、状態バケットの設定がこのバケットを指定していない限り、CDC のデプロイと開始にだけ使っていました)。バケットの所有者はこれらを読むことができ (保存された状態にパスワードは含まれません)、使われる前に書き換えることもできました: コネクタは、ソースのシークレットを読み、Aurora DSQL クラスターに `admin` として接続できるロールで動作します。テンプレートはデプロイする側の権限 (IAM ロールと Lambda 関数を作成できるアプリスタックの CDC デプロイロール、またはローカルで実行した場合はあなた自身の権限) でデプロイされるため、書き換えられたテンプレートは、あなたのアカウントへのさらなるアクセス権を持つロールや関数を作成できました。そして、復元された状態が、Full Load が適用する DDL と Cut over が復元する DEFAULT の元になります。
-- **アプリがバケットに送るリクエストは、バケットの作成を除いてすべて、あなたのアカウントをバケットの想定所有者として指定するようになりました。別のアカウントが所有するバケットに対しては、S3 がそのリクエストを拒否します。** その場合、Deploy CDC infrastructure は何かをアップロードしたりスタックを作成したりする前に止まり、Start CDC は何かを変更する前に止まって、それぞれバケット名と対処方法を示すエラーを表示します。ジョブとセッションの状態ストアは、そのバケットに何も保存せず、そこから何も復元しません。そのことは、すべての画面の上に表示されるエラー通知とアクティビティログが示します。また ECS Fargate では、除外した列を持つテーブルを含む Full Load は開始されません。`DSQL_MIGRATOR_JOB_STATE_BUCKET` または `DSQL_MIGRATOR_SESSION_STATE_BUCKET` で指定したバケットも、あなたのバケットが削除された後、アプリの実行中に別のアカウントが作成したバケットも同様です。
-- **デプロイガイドのテンプレートバケットの名前にランダムなサフィックスが付き、そのバケットからのデプロイはすべて、同じコマンドの中で所有者を確認した後にだけ実行されるようになりました** (`aws s3api head-bucket --expected-bucket-owner … && …`)。英語・韓国語・日本語のいずれも同様です。ガイドはこれまでこのバケットを `mysql-dsql-migrator-templates-<account>-<region>` と名付け、`aws s3 mb` が失敗してもそれを隠していたため、あなたにアクセスを許可するバケットポリシーがあれば、別のアカウントがその名前のバケットに置いたテンプレートが、あなたの認証情報と、ガイドのデプロイが付与する IAM の機能 (capabilities) でデプロイされることがありました。ガイドにあるプラグインバケットの teardown も、同じように所有者を確認します。
-- **`SourceMode=s3` の単一の EC2 ホストでは、起動スクリプトがソースの tarball を、あなたのアカウントが所有するバケットからだけダウンロードするようになりました** (所有者を確認できない `aws s3 cp` ではなく、`aws s3api get-object --expected-bucket-owner` を使います)。ホストロールには、そのオブジェクト 1 つに対する `s3:GetObject` が付与されるようになり (ガイドの例ではこの許可が必要です)、`SourceS3Uri` は `s3://bucket/key` 形式の URI である必要があります。
+- **アプリは、別の AWS アカウントが所有する `mysql-dsql-migrator-plugins-<account>-<region>` という名前のバケットを使わなくなりました (バケット名の先取り、bucket-name squatting)。** そのアカウントは、CDC のコネクタプラグイン、cdc-stack テンプレート、そして ECS Fargate では保存された状態を、読むことも書き換えることもできました。
+- **そのようなバケットに対しては、Deploy CDC infrastructure、Start CDC、状態の保存と復元がエラーで失敗するようになりました。** 別のアカウントにある `DSQL_MIGRATOR_JOB_STATE_BUCKET` や `DSQL_MIGRATOR_SESSION_STATE_BUCKET` のバケットは、自分が管理するものであっても使われなくなったため、アプリが動作するアカウントのバケットを指定してください。
+- **デプロイガイドのテンプレートバケットの名前にランダムなサフィックスが付き、そのバケットからのデプロイの前には毎回所有者を確認するようになりました。**
+- **`SourceMode=s3` の単一の EC2 ホストは、ソースの tarball を、あなたのアカウントが所有するバケットからだけダウンロードするようになりました。** `SourceS3Uri` は `s3://bucket/key` 形式の URI である必要があります。
 
 ### 修正
 
-- **ローカルの `.env` にある引用符で囲んだ値は、引用符を除いて読まれるようになりました:** 引用符で囲んだ `DB_PASSWORD` は引用符を含んだまま試されて拒否され、引用符で囲んだ `DB_PORT` は無視されていました。値の前後を囲む、同じ種類の一重引用符または二重引用符の 1 組が取り除かれ (実際に同じ引用符で始まり、同じ引用符で終わる値には、もう 1 組の引用符が必要です)、`KEY=""` は未設定とみなされます。環境変数は以前どおりに読まれます。
-- **`.env` または環境変数の `DB_PORT` が `²` のような値でも、アプリは起動時に停止しなくなりました:** ポートとみなすのは ASCII の数字だけになったため、v0.1.586 が 3307 と読んでいた `３３０７` のような全角数字は、今は無視されます。
-- **Connect 画面の AI Assist の説明は、GO/HOLD の判定付きのカットオーバーの repoint レシピを約束しなくなりました。** これは、v0.1.479 で削除された *Ask AI DBA about cut over* のチャットが提供していたものです。変わったのは文言だけです。
+- **ローカルの `.env` にある引用符で囲んだ値は引用符を除いて読まれるようになり、`KEY=""` は未設定とみなされます。** 値そのものの引用符を残すには引用符をもう 1 組加える必要があり、加えないと、引用符で囲んだ `DSQL_MIGRATOR_STORAGE_SECRET` では以前に保存したセッションが復元されません。
+- **`DB_PORT` が `²` のような値でも、アプリは起動時に停止しなくなりました。ポートとみなすのは ASCII の数字だけです。**
+- **Connect の AI Assist の説明は、GO/HOLD の判定付きのカットオーバーのレシピを約束しなくなりました。**
 
 ### 変更
 
-- **動作を変えない内部リファクタリング:** 不要なコードの削除 (一度も呼ばれなかった AI レポートのコードと、削除された *Ask AI DBA about cut over* のチャットのプロンプトを含む)。`dsql_migrator.core` をインポートするプログラムでは、次のものが使えなくなりました: `AiAssessment*` クラス、`AssessmentStrategist` の `generate`・`try_generate`・`*_object_guidance` メソッド、`build_assessment_prompt`、`build_object_guidance_prompt`、`build_cutover_chat_system`、`load_ai_assist_config`、`MAX_SUGGESTION_CHARS`、`ENV_BEDROCK_*` 定数、そして `render_html_report` の `ai_report` 引数です (`BEDROCK_MODEL_ID` と `BEDROCK_REGION` の設定は引き続き機能します)。
-- **バケットの所有者の確認のため、`dsql_migrator.core.s3_provision.upload_plugin` は必須のキーワード専用引数 `expected_owner` を取るようになりました** (呼び出し元自身の AWS アカウント ID)。これを渡さない呼び出しは `TypeError` を送出します。
+- **動作を変えない内部リファクタリング:** 削除された公開名は、アップグレードの注意に挙げています。
 
 ### 既知の問題
 
-- **別のアカウントが管理バケットと同じ名前のバケットを持っている間、ツールはあなたのアカウントとリージョンでその名前を使えず、別の名前にする設定もありません。** そのバケットが自分の別のアカウントにあるものなら、そのアカウントで空にしてから削除してください。そうでなければ、AWS サポートに問い合わせてください。
+- **別のアカウントが管理バケットの名前を持っている間、ツールはその名前を使えません。** そのアカウントが自分のものなら、そこでバケットを空にしてから削除し、そうでなければ AWS サポートに問い合わせてください。
 
 ### ドキュメント
 
-- **デプロイガイドの [セキュリティに関する注記](deploy/DEPLOYMENT.ja.md#セキュリティに関する注記) に、*管理バケットの所有権* と *このアカウントで以前のバージョンを実行した場合は?* が加わりました。** 英語・韓国語・日本語のいずれも同様です。
-- **デプロイガイド (英語・韓国語・日本語) と cdc-stack の README のすべてのシェルのコードブロックが、対話型の zsh (macOS の既定のシェル) に貼り付けても、bash に貼り付けた場合と同じように動作するようになりました。** 対話型の zsh では、既定で `#` 以降がコメントとして扱われないため、AWS CLI のデプロイの環境を設定するブロックは、コメントアウトされた行から `deploy/create_test_cert.sh` (自己署名証明書を ACM にインポートします) を実行していました。そのブロックを zsh に貼り付けたことがある場合は、その証明書を何も使っていなければ削除してください。
-- **cdc-stack の README の手動デプロイが、所有者の確認を経て、テンプレートをプラグインバケットにステージングするようになりました** (以前の記載のままでは、テンプレートが CloudFormation のインラインの上限である 51,200 バイトを超えていました)。
-- **マニュアルの [§9.5](docs/manual/ja/09-query-validation.md#95-ai-dba--アプリ全体のアシスタント) は Cut over の GO / HOLD のディープリンクを挙げなくなり、README の Evaluation の行は、アプリが一度も作成しなかったレポートである *AI 戦略提案* ではなく、*項目ごとの AI DBA の助言* と示すようになりました。** 英語・韓国語・日本語のいずれも同様です。
+- ドキュメントは、英語・韓国語・日本語のいずれも、これらの変更に合わせて更新しました。
+- **ガイドのシェルのコードブロックが、zsh でも bash と同じように動作するようになりました。** その環境を設定するブロックを zsh に貼り付けたことがある場合は、そのブロックが ACM にインポートした自己署名証明書を、何も使っていなければ削除してください。
 
 ### アップグレードの注意
 
-- **更新する前に、以前のバージョンが別のアカウントの所有するバケットを使っていなかったかを確認してください** (ECS Fargate では、更新したアプリが最初の起動時に、プラグインバケットがなければ作成するため、確認の結果が変わります)。確認は、ガイドの [セキュリティに関する注記](deploy/DEPLOYMENT.ja.md#セキュリティに関する注記) にある *このアカウントで以前のバージョンを実行した場合は?* に従って行ってください。管理者として、ツールを使ったリージョンごとに、`mysql-dsql-migrator-plugins-<account>-<region>` と、ガイドの以前の版の AWS CLI のデプロイ (ECS Fargate と単一の EC2 ホスト) が作成したテンプレートバケット `mysql-dsql-migrator-templates-<account>-<region>` について、`aws s3api head-bucket --bucket <name> --expected-bucket-owner <account>` を実行してください。403 は、別のアカウントがそのバケットを所有していることを意味します。200 や 404 だけでは、その名前が安全だとは言えません: 別のアカウントがその名前を持っていて、その後削除した可能性があります (200 や 404 で安全と言えるのはどういう場合かは、ガイドが示します)。安全だと確認できない名前については、そこから来たものを信頼せず、ガイドに従ってください: CDC インフラを削除し、スタックのリソース (とりわけ IAM ロールと Lambda 関数) と CloudTrail の履歴を確認し、ソースデータベースの認証情報をローテーションし、ターゲットを確認し (スキーマと DEFAULT は Schema Conversion の出力と照合し、データは CHECKSUM の Validation で確認します)、自分のアカウントが所有するバケットから、このバージョンでもう一度デプロイしてください。
-- **アプリスタック (ECS Fargate): イメージのみの更新で修正が適用されます。`ContainerImageUri` を 0.1.587 のイメージに設定してください** (このテンプレートの新しい既定値である公開イメージ、または自分でビルドしたイメージ)。`aws cloudformation deploy` は渡さなかったパラメータをすべてそのまま保つため、このリリースのテンプレートを使っても、イメージを設定するまでスタックは古いイメージのままです。`deploy/cloudformation.yaml` はその既定値以外は変わらず、IAM の変更もありません: アプリはアカウント ID を `sts:GetCallerIdentity` で取得し、これには権限が要りません。アプリはジョブとセッションの状態のために起動時にもこれを行うようになったため、VPC エンドポイント経由でしか AWS に到達しないタスクには `sts` のエンドポイントが必要です (ガイドのトラブルシューティングの一覧にも挙がっています)。ガイドの AWS CLI での更新で、`$TEMPLATE_BUCKET` を自分のアカウントが所有していないとわかった場合は、ガイドに示すとおり新しいバケットからデプロイし、古いバケットからデプロイしたスタックは最初の項目のとおりに扱ってください。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
-- **単一の EC2 ホスト: ホストはコードを初回起動時に取り込むため、修正が届くのはこのリリースで起動したホストだけです。** まず上の確認を行い、その後、ガイドの [単一 EC2 ホストの注記](deploy/DEPLOYMENT.ja.md#3-デプロイ) のとおり、このリリースで新しいスタックをデプロイしてください (新しいスタックは、新しい空の状態ボリュームで始まります)。変更された `deploy/cloudformation-ec2.yaml` へのスタック更新は、ホストを停止して起動し直し、進行中の Full Load や Validation を終了させ、ホストを古いコードのままにします。ただし、より新しい Amazon Linux 2023 イメージによって更新がホストを置き換える場合は別です (ホストの起動から数週間経っていればその可能性が高く、テストはしていません): 新しいホストは `SourceRepoRef` (既定は `main`) または `SourceS3Uri` からコードを取得し直し、状態ボリュームを引き継ぎます。どの更新の前にも、v0.1.579 より前のバージョンで起動したホストでは、状態ボリュームを UUID で指定してください (その節の警告を参照)。また、スタックの `SourceS3Uri` が空か、バケット名が小文字の `s3://bucket/key` 形式の URI でない限り、`SourceMode=git` でも更新は失敗します (`SourceMode=s3` ではそのような URI が必須です)。上の確認で安全と言えないバケットから `SourceMode=s3` で起動したホストは、その tarball を root として実行しました: そのホストは信頼しないでください。
-- **CDC インフラストラクチャ: このリリースのための再デプロイは不要です。** sink プラグインは引き続き v56 で、CDC スタックのテンプレートは変わりません。再デプロイは、上の確認で安全と言えない CDC インフラだけにしてください。
-- **別のアカウントにあるバケットを指す `DSQL_MIGRATOR_JOB_STATE_BUCKET` や `DSQL_MIGRATOR_SESSION_STATE_BUCKET` は、自分が管理するバケットであっても、使われなくなりました:** アプリが動作するアカウントにあるバケットを指定してください。
-- **ローカルの `.env` で引用符で囲んだ `DSQL_MIGRATOR_STORAGE_SECRET` は引用符が外れて読まれるようになったため、アップグレード後の最初の起動ではセッションが復元されません。** セッションを保つには、引用符をもう 1 組加えてください (`'"…"'` は、v0.1.586 が使っていた `"…"` として読まれます)。`DSQL_MIGRATOR_STORAGE_SECRET=""` は未設定とみなされるようになりました: 値を設定するまで、セッションは復元されません。
-- **移行すべきものはありません。v0.1.586 以前には戻さないでください:** それらのバージョンは、管理バケットと同じ名前のバケットを、誰が所有しているかを確認せずに使うため、戻すとこの問題が再び生じます。(v0.1.586 は同じ Full Load の記録と保存済みのセッションを読み書きしますが、ローカルの `.env` の引用符で囲んだ値は引用符を含めたまま読みます。)
+- **更新する前に、ツールを使ったリージョンごとに、管理バケットと `mysql-dsql-migrator-templates-<account>-<region>` について `aws s3api head-bucket --bucket <name> --expected-bucket-owner <account>` を実行してください。** 403 は別のアカウントがそのバケットを所有していることを意味し、200 や 404 だけでは安全と言えないことがあるため、安全と確認できないバケットから来たものは信頼せず、[*このアカウントで以前のバージョンを実行した場合は?*](deploy/DEPLOYMENT.ja.md#セキュリティに関する注記) に従ってください。
+- **アプリスタック (ECS Fargate): 0.1.587 のイメージへのイメージのみの更新で (`ContainerImageUri` を設定)、IAM の変更はありません。** VPC エンドポイント経由でしか AWS に到達しないタスクには `sts` のエンドポイントが必要になり、実行中のジョブは先に終えるか止めてください。
+- **単一の EC2 ホスト: 修正が届くのは、このリリースで起動したホストだけです。** ガイドの [単一 EC2 ホストの注記](deploy/DEPLOYMENT.ja.md#3-デプロイ) のとおり新しいスタック (空の状態ボリュームで始まります) をデプロイし、上の確認で安全と言えないバケットから `SourceMode=s3` で起動したホストは信頼しないでください。
+- **CDC インフラストラクチャ: 再デプロイは不要です (sink プラグインは引き続き v56)。** ただし、上の確認で安全と言えないものは再デプロイし、戻すとこの問題が再び生じるため v0.1.586 以前には戻さないでください。
+- **`dsql_migrator.core` から削除されたもの:** `AiAssessment*` クラス、`AssessmentStrategist` の `generate`・`try_generate`・`*_object_guidance`、`build_assessment_prompt`、`build_object_guidance_prompt`、`build_cutover_chat_system`、`load_ai_assist_config`、`MAX_SUGGESTION_CHARS`、`ENV_BEDROCK_*`、`render_html_report` の `ai_report`。`s3_provision.upload_plugin` は `expected_owner` が必須になりました。
 
 ## v0.1.586
 
@@ -403,27 +335,25 @@ Schema Conversion の機能リリースです。**Generate DDL for selected** �
 
 ## v0.1.584
 
-CDC は、Aurora DSQL が保存できる 1 MiB を超える `text` の値をデッドレターにしなくなりました: sink プラグイン v56 が 1 MiB を超える値を書き込む前に拒否するのは `bytea` の場合だけになり、`text` と JSON の値は、Full Load がすでにそうしていたように Aurora DSQL に送ります。Aurora DSQL はそれらを圧縮後のサイズで制限します。Aurora DSQL 自身がその上限を超える値を拒否したときのデッドレターには、v28 (v0.1.313) 以降のすべての sink プラグインで特大サイズの値の対処 (**Exclude column…**) が示されるようになり、v56 では、どの列かが行からわかるときにその列名を示します。既存の CDC スタックが v56 を得るには Delete CDC infrastructure の後に Deploy CDC infrastructure するしかなく、このリリースは、1 MiB を超えるテキストの値を持つテーブルがある移行にはそれを推奨します: それまでは、スタックの sink は 1 MiB を超える `text` の値をすべてデッドレターにし続けるため、CDC はそのような行の変更を失います。マニュアルは、Aurora DSQL が各型をどのように制限するかを示すようになりました。
+CDC は、Aurora DSQL が保存できる 1 MiB を超える `text` の値を適用するようになり (sink プラグイン v56)、Aurora DSQL 自身が特大サイズの値を拒否したときのデッドレターにも **Exclude column…** が示されるようになりました。
 
 ### 修正
 
-- **CDC は、Aurora DSQL が保存する 1 MiB を超える `text` の値を適用するようになりました。以前は sink がそれをデッドレターにしていました** (sink プラグイン v56)。Aurora DSQL は `text` の値を、`json` や `jsonb` の値と同じく、圧縮後の保存サイズで制限するため、それより大きくても圧縮して 1 MiB 未満になる値は保存されます。v55 までの sink (v0.1.583 とそれ以前のリリース) は、UTF-8 で 1 MiB を超える `text` の値を書き込む前にすべて拒否し、特大サイズの値としてデッドレターにしていました。そのような値をそのまま送って Aurora DSQL に判断させる Full Load はそれを保存していましたが、CDC ではその変更が失われていました: 行は Aurora DSQL 上で変更前のまま (insert の場合は存在しないまま) になり、そのためテーブルは CHECKSUM でソースと一致しなくなり、そのデッドレターは行をそのままでは保存できないと示し、CDC ステップは列の除外を提示していました。MySQL の `MEDIUMTEXT` や `LONGTEXT` の列、または PostgreSQL の `text` の列は、そのような値を保持できます。sink は、1 MiB を超える値を書き込む前に拒否するのを `bytea` の場合だけにし (Aurora DSQL は `bytea` を元のサイズで制限するためです)、`text`、`json`、`jsonb` の値は Full Load と同じように送るようになりました。Aurora DSQL はそれを保存するか拒否します (`54000 datatype limit greater than 1048576 bytes not supported for <type>`)。拒否された値はその変更バッチを失敗させ、バッチはロールバックされて 1 トランザクションに 1 行ずつ再生されます (拒否された JSON の値のバッチもすでにそうなっていました)。そしてその値自身の行だけが、特大サイズの値としてデッドレターになります。Aurora DSQL のテストクラスターでの実測: JSON 形式の 1.5 MiB のテキストは保存され (圧縮後は約 0.77 MiB)、ランダムな文字の 1.05 MiB は拒否され、`bytea` としての 1.5 MiB のゼロバイトも拒否されました。`INSERT … ON CONFLICT DO UPDATE` でも通常の `UPDATE` でも同じです。Aurora DSQL の[サポートされるデータ型](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-postgresql-compatibility-supported-data-types.html)のページは、圧縮後のサイズの規則を `json` と `jsonb` についてだけ記載しており、`text` については実測です。ECS Fargate 上で、Full load + CDC の Aurora MySQL から、v56 を実行する新しい CDC スタックで検証しました: 1,572,870 バイトの JSON 形式の `text` の値への update は適用され (その MD5 はソースのものと一致しました)、1,101,004 バイトのランダムな `text` の値への update は列名を示す特大サイズの値としてデッドレターになり、その行の次の変更は適用されました。
-- **Aurora DSQL 自身が値ごとの 1 MiB 上限を超える値を拒否したときのデッドレターに、v28 (v0.1.313) 以降のすべての sink プラグインで、特大サイズの値の対処が示されるようになりました。** Aurora DSQL はそのような値を `SQLSTATE 54000` と *datatype limit greater than 1048576 bytes not supported for <type>* で拒否し、v28 以降の sink プラグインは `json` や `jsonb` の値について (v56 では `text` の値についても) それをその SQLSTATE とともにデッドレターにしますが、アプリはそのレコードをほかの `54000` と同じように扱っていました: CDC ステップの dead-letter queue カードはそれに **Exclude column…** を提示せず、Cut over の *CDC dead-letter check* はテーブルを保留しながら、それを *a value over Aurora DSQL's per-value limit* として挙げず、そのような値は決して保存できないこと (再ロードする前に、その列を除外するかソースの値を縮めること) を手順の中で示していませんでした。今はカードが **Exclude column…** を提示し、チェックがその値と対処を示します。sink 自身が書き込む前に拒否した場合にすでにそうしていたのと同じです。また、CDC の AI DBA チャットはそのレコードを特大サイズの値として数えます。そのようなレコードについて、レコード一覧の SQLSTATE 列とダウンロードの `error_code` は、sink 自身の拒否と同じく `OVERSIZED_VALUE` と示すようになりました。その理由には `sqlstate=54000` と Aurora DSQL のメッセージが残り、それ以外の `54000` (トランザクション、行、キーのサイズ、`varchar` の 65,535 バイトの上限) は以前どおり扱われます。アプリはこれをデッドレターから読み取るため、再デプロイは不要で、古い sink を実行しているスタックにも v28 以降であれば適用されます (それより古い sink のデッドレターには `sqlstate=` タグがありません)。
-- **Aurora DSQL の拒否によるデッドレターは、行の値のうち該当しうるものがちょうど 1 つのとき、その列名を示すようになりました** (sink プラグイン v56)。そのため **Exclude column…** は、sink 自身の拒否の場合と同じく、その列のルールを記録します。Aurora DSQL のメッセージは型だけを示します。sink は、行の値のうちその型を持ち (`json` や `jsonb` の場合は任意の JSON の値) 1 MiB を超えるものがちょうど 1 つのときに *Value for column '<name>' (<type>, <n> bytes sent) exceeds DSQL's 1048576-byte limit as stored* を加え、それ以外の場合は列名を示しません。テーブルのデッドレターの一部が列名を示し、ほかが示さない場合 (古い sink のもの、またはそのような値を複数持つ行)、dead-letter queue カードは *Dropped over DSQL's 1 MiB per-value limit — column <name>; for <n> row(s) the column could not be determined. This row cannot be stored as-is and is never retried.* と示し、**Exclude column…** は名前の示された各列のルールを記録し、ルールを変更できるときは、*Oversized-LOB candidates* セクションをそのテーブルに絞り込んだ状態で Exclude tables & columns を開くため、残りを選べます。テーブルのどのデッドレターも列名を示さない場合は、同じようにそのセクションを開き、ルールは記録しません。
+- **CDC は、1 MiB を超える `text` の値を、Full Load がすでにそうしていたように Aurora DSQL に送るようになり、Aurora DSQL は圧縮して 1 MiB 未満になる値を保存します (sink プラグイン v56)。** v55 までの sink はそのような値をすべてデッドレターにしていたため CDC はその行の変更を失っていましたが、今は書き込む前に拒否されるのは 1 MiB を超える `bytea` の値だけです。
+- **Aurora DSQL 自身が 1 MiB の上限を超える値を拒否したときのデッドレターは、v28 (v0.1.313) 以降のすべての sink プラグインで、特大サイズの値として扱われるようになりました。** dead-letter queue カードは **Exclude column…** を提示し、Cut over の *CDC dead-letter check* はその値と対処を示し、レコード一覧とダウンロードには `OVERSIZED_VALUE` と表示され、再デプロイは不要です。
+- **sink プラグイン v56 では、行の値のうち該当しうるものがちょうど 1 つのとき、そのようなデッドレターが列名を示します。** そのとき **Exclude column…** はその列のルールを記録し、列名を示さないデッドレターについては、*Oversized-LOB candidates* セクションをそのテーブルに絞り込んだ状態で Exclude tables & columns を開くため、自分で選べます。
 
 ### ドキュメント
 
-- **マニュアルの [§4.5](docs/manual/ja/04-cdc-and-dsql-constraints.md#45-値ごとの-1-mib-上限および-dlq) と [§6.1](docs/manual/ja/06-limitations.md#61-aurora-dsql-の機能制限スキーマがこれらに適合している必要があります) は、Aurora DSQL が各型をどのように制限するかと、CDC の sink が 1 MiB を超える値を書き込む前に拒否するのは `bytea` の場合だけであることを示すようになりました**: `bytea` の値は元のサイズで、`text`、`json`、`jsonb` の値は Aurora DSQL による圧縮後のサイズで制限されるため、それより大きくても圧縮して 1 MiB 未満になる値は保存されます (`text` については実測で、§6.1 がその測定を示します: JSON 形式の 1.5 MiB の `text` 値は保存され、ランダムな文字の 1.05 MiB は保存されません)。§4.5 の 1 MiB – 8 MiB の行は、`text` や JSON の値は Full Load と同じく Aurora DSQL に送られ、Aurora DSQL が拒否したものは特大サイズの値としてデッドレターになり、列を特定できればその列名も示されることを示すようになりました。また、値がまだ特大サイズのままの `UPDATE` の行は、sink が `bytea` の値を書き込む前に拒否し、Aurora DSQL が `text` や JSON の値を拒否すると示すようになりました。§6.1 の 1 MiB の行は、拒否された値に対して Aurora DSQL が返すメッセージ `54000 datatype limit greater than 1048576 bytes not supported for <type>` も引用するようになりました。このメッセージは列ではなく型を示します。どちらのセクションも、英語・韓国語・日本語のすべてで変わります。
+- マニュアルの [§4.5](docs/manual/ja/04-cdc-and-dsql-constraints.md#45-値ごとの-1-mib-上限および-dlq) と [§6.1](docs/manual/ja/06-limitations.md#61-aurora-dsql-の機能制限スキーマがこれらに適合している必要があります) は、Aurora DSQL が各型をどのように制限するか (`bytea` は元のサイズで、`text`、`json`、`jsonb` は圧縮後のサイズで) を示すようになりました。英語・韓国語・日本語のいずれも同様です。
 
 ### アップグレードの注意
 
-- **アプリスタック: イメージのみの更新で十分です。** `deploy/cloudformation.yaml` は既定のイメージ以外は変わらず、IAM の変更もなく、CDC スタックのテンプレートも変わりません。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
-- **CDC インフラ: sink プラグイン v56 には、Delete CDC infrastructure の後に Deploy CDC infrastructure が必要で、1 MiB を超えるテキストの値を持つテーブルがある移行 (たとえば MySQL の `MEDIUMTEXT` や `LONGTEXT` の列、または PostgreSQL の `text` の列にある場合) にはこれを推奨します。** スタックをもう一度デプロイするまで、その sink は 1 MiB を超える `text` の値を、Aurora DSQL が保存できるかどうかにかかわらず書き込む前にすべて拒否し続けるため、CDC はそれらの行の変更を失い続けます。Start CDC はプラグインを登録し直さないため、0.1.583 でデプロイした CDC スタックは v55 の sink のまま (それより古いスタックはそれぞれの sink のまま) で、CDC ステップはそのスタックに、ほかの古いスタックと同じく、そのプラグインと v56 を示す警告 *This CDC infrastructure runs an older sink plugin* を表示するようになりました。この警告は何もブロックせず、スタックをもう一度デプロイするまで表示され続けます。
-- **CDC インフラを削除すると失われるもの。** 削除するとスタックのストリーム位置と CDC トピックが失われ、PostgreSQL ではレプリケーションスロットと publication も失われるため、新しいスタックの CDC には再び開始点が必要です (経路は v0.1.568 のアップグレードの注意にあり、[§13.7](docs/manual/ja/13-excluding-tables-and-columns.md#137-後から除外設定を変更する) の「削除後に再び CDC を開始する」が詳細を補います)。
-- **そのような値のないパイプラインでは、v56 を急ぐ必要はなく**、Cut over までスタックをそのままにしておけます: v55 は v56 と同じ行をデッドレターにし、違いは、拒否された JSON の値のデッドレターに列名がないことだけです。また、上で述べた Aurora DSQL 自身の拒否の扱いは再デプロイ不要です。別の理由でスタックを削除するときに再デプロイしてください。このリリースのほかの変更は再デプロイ不要です。
-- **再デプロイするまで、`text` の変更がデッドレターになった行はひとりでには修復されません。** MySQL では、その行の以降の update はすべてその値を運ぶため、値が 1 MiB を超えている間はそれらもデッドレターになります。PostgreSQL では、その値に触れない以降の update は、その値なしで適用されることがあります。値を 1 MiB 未満にする update は行を修復し、テーブルの再ロードでも修復されます。デッドレターは列名を示し (*Value for column '<name>' exceeds DSQL's 1048576-byte limit…*)、CDC ステップはそれに **Exclude column…** を提示します。`text` の列では、そのようなデッドレターに **Exclude column…** を使う前に v56 で再デプロイしてください: Aurora DSQL は圧縮して 1 MiB 未満になる値を保存し、列の除外やソースの値の縮小がまだ必要なのは、Aurora DSQL が拒否する値だけです。
-- **`text` の変更がデッドレターになったテーブルを再確認してください。** CDC ステップの dead-letter queue カードがそれらを一覧します (*Dropped over DSQL's 1 MiB per-value limit — column <name>.*)。スタックを削除するとそのデッドレターのログも失われるため、削除する前に確認してください。名前の示された列が `text` の列であるテーブルは、それらの行の変更が欠けています。`bytea` の列のデッドレターはそのままです: v56 もその値を拒否します。CDC が v56 で動作するようになったら、そのような各テーブルを CHECKSUM モード (Fast sweep はオフ) で検証し、一致しないものは再ロード (**Drop & reload**) してください: Full Load は Aurora DSQL に判断させるため、圧縮して 1 MiB 未満になる値を保存します。Cut over の *CDC dead-letter check* は、最後のデッドレターより後に開始した CHECKSUM が一致するまでこれらのテーブルを保留し、その手順は列を除外するかソースの値を縮めるよう示します: `text` の列ではまず再ロードし、Aurora DSQL がそれでも値を拒否する列だけを除外してください。
-- **移行すべきものはなく、v0.1.583 に戻しても安全です。** このバージョンは v0.1.583 と同じ Full Load の記録と保存済みのセッションを読み書きし、同じ設定を受け付けるため、どちらのバージョンも、もう一方が書き込んだものを読めます。v56 でデプロイした CDC スタックは v0.1.583 でも v56 の sink のままで、v0.1.583 はほかのスタックと同じようにそれを開始、停止、削除し、そのスタックにはプラグインの警告を表示しません (その警告は、v0.1.583 自身の v55 より古いプラグインに対してだけ表示されます)。v0.1.583 は、Aurora DSQL 自身の拒否によるデッドレターを再び通常の `SQLSTATE 54000` のレコードとして表示し、v56 が列名を示していても dead-letter queue カードに **Exclude column…** はありません。また、ほかのデッドレターと同じく、そのレコードは引き続き Cut over を保留します。
+- **アプリスタック: イメージのみの更新で、IAM の変更はなく、CDC スタックのテンプレートも変わりません。** 実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
+- **CDC インフラ: sink プラグイン v56 には Delete CDC infrastructure の後に Deploy CDC infrastructure が必要で、1 MiB を超える `text` の値を持つテーブルがある場合はこれを推奨します** (MySQL の `MEDIUMTEXT` や `LONGTEXT`、PostgreSQL の `text`)。それまでは sink はそのような値をデッドレターにし続け、CDC ステップは *This CDC infrastructure runs an older sink plugin* を表示し (何もブロックしません)、そのような値のないパイプラインは Cut over までスタックをそのままにしておけます。
+- **CDC インフラを削除するとスタックのストリーム位置と CDC トピック (PostgreSQL ではレプリケーションスロットと publication も) が失われるため、CDC には再び開始点が必要です:** [§13.7](docs/manual/ja/13-excluding-tables-and-columns.md#137-後から除外設定を変更する) の「削除後に再び CDC を開始する」を参照してください。
+- **`text` の変更がデッドレターになったテーブルを再確認してください: スタックを削除するとデッドレターのログも失われるため、削除する前に dead-letter queue カードでそれらを控えてください。** CDC が v56 で動作するようになったら、各テーブルを CHECKSUM モード (Fast sweep はオフ) で検証し、一致しないものは再ロード (**Drop & reload**) し、`text` の列は Aurora DSQL がそれでも値を拒否する場合だけ除外してください。Cut over は、最後のデッドレターより後に開始した CHECKSUM が一致するまでこれらのテーブルを保留します。
+- **移行すべきものはなく、v0.1.583 に戻しても安全です:** v0.1.583 は v56 のスタックをほかのスタックと同じように扱いますが、Aurora DSQL 自身の拒否によるデッドレターを再び通常のレコードとして表示し、**Exclude column…** はありません。
 
 ## v0.1.583
 
@@ -446,34 +376,27 @@ Aurora DSQL が生成列への値を含むことを理由にテーブルの変�
 
 ## v0.1.582
 
-ソースの接続テストは、ドライバーのエラーがソースのパスワードを繰り返すと、そのパスワードをマスクするようになりました。Start over と CDC の撤去バナーの Retry cleanup は、Stop CDC や Delete CDC infrastructure と同じように CDC を撤去するようになりました: PostgreSQL では、セッション自身の認証情報でレプリケーションスロットと publication を削除し、その認証情報はセッション自身のスタックとソースにだけ渡され、アクティビティログは各撤去がどう終わったかを記録します。v0.1.413 以前が保存したスナップショットから復元した PostgreSQL のセッションは、Cut over、外部キーのカード、Query Converter で MySQL として変換、カウント、表現されなくなり、サーバーが Aurora DSQL のセッションを終了させた Full Load のバッチは、分割されずに再試行されるようになりました (分割では正常な行が隔離されることがありました)。
+このリリースでは、Connect のエラーでソースのパスワードをマスクし、Start over と Retry cleanup による CDC の撤去を修正し、古いスナップショットから復元した PostgreSQL のセッションを MySQL として扱わなくなりました。
 
 ### セキュリティ
 
-- **Connect でソースの接続テストが失敗したとき、データベースドライバーのエラーがソースのパスワードを繰り返していれば、Connect が示す理由とアクティビティログが記録する理由の中で、そのパスワードは `***` に置き換えられるようになりました。** マスク処理は、ツールが一度も値を入れない接続設定を通じてパスワードを探していたため、Connect が実行する経路では、パスワードを入力した場合も Secrets Manager から読んだ場合も、何もマスクしていませんでした。パスワードを繰り返すドライバーのエラーはこれまで確認されていません。そのようなエラーにパスワードが表示されたことがあれば、アクティビティログにも残っている可能性があるため、そのパスワードを変更してください。
+- **Connect でソースの接続テストが失敗したとき、ドライバーのエラーがソースのパスワードを繰り返していれば、Connect とアクティビティログでそのパスワードは `***` に置き換えられるようになりました。** そのようなエラーは確認されていませんが、パスワードが表示されたことがあれば、アクティビティログにも残っている可能性があるため、そのパスワードを変更してください。
 
 ### 修正
 
-- **Start over と CDC の撤去バナーの Retry cleanup は、CDC ステップの Stop CDC や Delete CDC infrastructure と同じように CDC を撤去するようになりました。** PostgreSQL のソースでは、Start over の **Delete all CDC infrastructure** と、失敗した削除 (Start over によるもの、または CDC ステップの Delete CDC infrastructure によるもの) に対するバナーの Retry cleanup が、Delete CDC infrastructure 自体がすでにそうしていたように、セッションが保持するソースのユーザー名とパスワードでレプリケーションスロットと publication を削除するようになりました。Start over はセッションを消去する前にそれらを読み、それらは撤去が終わるまでメモリ内にだけ保持されます。以前は Start over と Retry cleanup は認証情報を渡さなかったため、削除は保存されたシークレットを読めるかどうかに依存し、ソースの WAL を保持し続けるスロットを削除できなかったときも、そのことを永続的に示すものは何もありませんでした。アクティビティログは、各撤去がどう終わったか (完了、失敗、または完了したものの *LEFT BEHIND on the source* で、その後にソースに残っているものが続きます) を **Remove connectors, keep infrastructure** についても記録し、削除によるソース書き込み (スロットと publication の削除) も記録するようになりました。認証情報が渡されるのは、セッション自身の CDC スタック (名前を変更したものを含みます) とそのソースだけです: Start over が撤去するそれ以外の CDC スタックは、以前どおりそれぞれ自身のシークレットを読み、Retry cleanup は、撤去を開始したときのソース (同じホスト、ポート、データベース) にセッションが接続している間だけ認証情報を渡します。そのため、Start over の後の Retry は、そのソースに再接続すると認証情報を使い、別のソースに接続した後の Retry はスタック自身のシークレットを読みます。ECS Fargate 上で、CDC only の Aurora PostgreSQL から、Start over が実行するのと同じ方法 (認証情報を読み、その後セッションをリセット) で撤去して検証しました: レプリケーションスロットと publication は削除され、アクティビティログはその結果とソース書き込みを記録しました。
-- **サーバーが Aurora DSQL のセッションを終了させた Full Load のバッチ (SQLSTATE `57P01`、`57P02`、`57P03`。サーバーのシャットダウン中や、まだ接続を受け付けていないときなど) は、分割されずに新しい接続で再試行されるようになり、正常な行を隔離しなくなりました。** このようなエラーは不正な行によるものとみなされていました: バッチはその行を特定するために半分ずつに分割され、1 行だけの半分がもう一度このエラーに遭遇すると (再起動がまだ続いている場合)、その正常な行は隔離され、ロードされませんでした。今はバッチは、切断された接続の後と同じように、バッチごとの再試行予算 (`DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS`、既定は 20) の範囲で再試行します。予算を超えても続く場合は、行ではなくバッチが失敗して Retry unfinished tables の対象になり、キャンセルされたステートメント (`57014`) は引き続き再試行しません。ロード後のインデックスの処理も、このようなインデックスの作成を再試行するようになり (以前はそのインデックスをすぐに失敗にしていました)、再試行が失敗したインデックスは、それでも作成されている可能性があると示します。PostgreSQL のソースでは、以前の切断で接続が使えない状態になっていたために失敗した読み取りは、MySQL と同じように接続の切断として扱われるようになりました: `DSQL_MIGRATOR_FULL_LOAD_SOURCE_RETRY_ATTEMPTS` の範囲で読み直され、切断された接続として説明されます (以前はテーブルをすぐに失敗にしていました)。どちらの場合もコードから読み取ったもので、ライブでは確認していません。
-- **CDC ステップの *Connector configuration (hand to cdc-stack)* にある *cdc-stack parameter file (JSON)* が、再キー化したテーブルのレコードキーを `MessageKeyColumns` に入れるようになりました。** このファイルは、キーを一度も渡さない、Start CDC の構築処理の 2 つ目のコピーで作られていたため、Schema Conversion で再キー化したテーブル (**Composite key**、編集したキー) では `MessageKeyColumns` と `SinkKeyColumns` をどちらも空のままにし、このファイルから手作業でデプロイした cdc-stack は、そのテーブルの変更レコードをソースの主キーだけでキー付けしていました。Start CDC は影響を受けていません。ファイルと Start CDC は、パラメータを 1 か所で構築するようになりました: ファイルはキーを、すべてのシンクプラグインが適用するルーティングである `MessageKeyColumns` に入れ、Start CDC は、そのパラメータを読むシンクプラグインのスタック (v51 以降。同梱のプラグインは v54) では、引き続きキーを `SinkKeyColumns` に移せます。
-- **PostgreSQL の CDC で、Start over をクリックしたときにまだソースを読んでいた REPLICA IDENTITY の再チェックが、新しい移行で検出結果を開かなくなりました。** その結果は新しい移行に入り、そこでは弱い REPLICA IDENTITY の検出結果が、もう一度 Start over するまで Cut over を保留していました。また、古い読み取りが終わると、新しい移行の再チェックが同時に 2 回実行されることがありました。バックグラウンドの読み取りを開始できない再チェックが、タイムアウトするまで次の再チェックを待たせることもなくなりました。
-- **Connect でソースまたはターゲットのユーザー名だけを変えた場合もその変更が保存されるようになり、CDC ステップが追跡する CDC コネクタの名前も保存されるようになりました。** セッションは、追跡している何かが変わったときに保存されますが、この 3 つは追跡されていなかったため、ほかに何も一緒に変わらなかった場合、再接続やタスクの置き換えで以前の値に戻っていました: Connect は古いユーザー名を事前入力し、CDC ステップは古いコネクタ名でパイプラインを判断していました。
-- **PostgreSQL のソースを記録しているもののそのアドレスを記録していないスナップショット (v0.1.413 以前が保存したもの) から復元したセッションは、ソースにもう一度接続する前でも MySQL として変換されなくなり、保存や再起動をまたいで PostgreSQL のままになりました。** 以前は、再接続するまで:
-  - Cut over は、外部キーの処理と、identity と外部キーの入力のために、MySQL のルールでスキーマを変換し (PostgreSQL の `timestamp` は `timestamptz` になりました)、Finish は、MySQL の CDC ストリームが壊しうる外部キーを Aurora DSQL が検証するのを待っていました。
-  - Data Migration の外部キーのカードは外部キーを 0 個と数え、まだ適用すべきすべてのキーを隠していました。
-  - Query Converter は、貼り付けた SQL を MySQL の方言で変換していました。
-  - CDC ステップのコネクタ構成とその cdc-stack パラメータファイルは、MySQL のソースを記述していました。
-
-  また、そのような復元の後の最初の保存でスナップショットからエンジンが失われていたため、その後の再起動ではセッションがどこでも MySQL として戻っていました。以前のバージョンですでに開き直したスナップショットは、そのバージョンの最初の保存でエンジンを失っており、復元されません: Connect でもう一度 PostgreSQL を選んでください。
-- **同じ復元したセッションは、説明や対話の中でも MySQL ではなく PostgreSQL として扱われるようになりました:** すべてのページのジャーニーの図、Cut over のランブック、Full load only の次のステップ (Full Load のウォーターマークから CDC をストリーミングするという MySQL の経路を提示していました)、CDC ステップの start-point カード、Start CDC のそばの通知と最小権限ユーザーの注記、What's next?、そして *Paste a PostgreSQL statement* と示すようになった Query Converter です。アプリ全体の AI DBA チャットと、Schema Conversion、Full Load、CDC、Query Converter の AI DBA チャットは、PostgreSQL を前提に推論します。Evaluation のレポートのオブジェクトや検出結果についての AI DBA チャットは、そのレポートのエンジンで推論するようになり、レポートが接続中のソースとは別のソースを記述している場合も同様です。
-- **アプリがジョブの記録を失った Schema Conversion の apply や Evaluation は、セッションの残りの間ずっと回り続けるのではなく、決着するようになりました。** そのステップは操作がロックされたまま進行中のままでした (Schema Conversion では再起動まで)。Schema Conversion はいま、その apply を失敗として表示します: *The apply job record was lost, so this screen cannot tell whether the apply finished. Objects it created are already on the target. Re-run the apply to finish the rest; with "Skip if exists" it leaves existing objects untouched.* Evaluation は、再起動後に表示するのと同じ状態に戻ります: レポートがあればそのレポート、なければ未開始の状態です。
-- **Refresh source/target counts と、Full Load の前に行った CDC のデプロイのパーティションのサイジングは、読み取りが終わるとソースの接続を閉じるようになりました**。成功しても失敗しても同様です。以前はどちらも、プールされたソースへの接続をガベージコレクションまで開いたままにしていました。
+- **Start over と CDC の撤去バナーの Retry cleanup は、Delete CDC infrastructure と同じように CDC を撤去するようになりました: PostgreSQL のソースでは、セッション自身の認証情報でレプリケーションスロットと publication を削除し、その認証情報はセッション自身のスタックとソースにだけ渡されます。** 以前はソースの WAL を保持したまま残ったスロットが記録されませんでしたが、今はアクティビティログが *LEFT BEHIND on the source* を含めて各撤去の結果を記録します。
+- **サーバーが Aurora DSQL のセッションを終了させた Full Load のバッチは、分割されずに新しい接続で再試行されるようになり、正常な行を隔離しなくなりました。** ロード後のインデックスの作成もこのようなエラーを再試行し、以前の切断が原因で失敗した PostgreSQL のソースの読み取りも読み直されます。
+- **CDC ステップの *cdc-stack parameter file (JSON)* が、再キー化したテーブルのレコードキーを `MessageKeyColumns` に入れるようになりました。** このファイルから手作業でデプロイした cdc-stack は、そのテーブルをソースの主キーだけでキー付けしていました (Start CDC は影響を受けていません)。
+- **PostgreSQL の CDC で、Start over のときにまだ実行中だった REPLICA IDENTITY の再チェックが、新しい移行で検出結果を開かなくなりました。** その検出結果は、もう一度 Start over するまで Cut over を保留していました。
+- **Connect でソースまたはターゲットのユーザー名だけを変えた場合もその変更が保存されるようになり、CDC ステップが追跡する CDC コネクタの名前も保存されるようになりました。** 以前は、再接続やタスクの置き換えで以前の値に戻ることがありました。
+- **v0.1.413 以前が保存したスナップショットから復元した PostgreSQL のセッションは、ソースにもう一度接続する前でも MySQL として変換、カウント、表現されなくなり、保存や再起動をまたいで PostgreSQL のままになりました。** 以前のバージョンですでに開き直したスナップショットはエンジンを失っているため、Connect でもう一度 PostgreSQL を選んでください。
+- **アプリがジョブの記録を失った Schema Conversion の apply や Evaluation は、セッションの残りの間ずっと回り続けるのではなく、決着するようになりました。** Schema Conversion はその apply を失敗として表示するため、apply を再実行して残りを終えてください ("Skip if exists" は既存のオブジェクトに手を付けません)。
+- **Refresh source/target counts と、Full Load の前に行った CDC のデプロイのパーティションのサイジングは、読み取りが終わるとソースの接続を閉じるようになりました。**
 
 ### アップグレードの注意
 
-- **アプリスタック: イメージのみの更新で十分です。** `deploy/cloudformation.yaml` は既定のイメージ以外は変わらず、IAM の変更もありません。シンクプラグインも変わらない (v54) ため、CDC インフラの再デプロイは不要です。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
-- **移行すべきものはなく、v0.1.581 に戻しても安全です。ただし、ソースのアドレスがないスナップショットから復元した PostgreSQL のセッションは例外です。** このバージョンは v0.1.581 と同じ Full Load の記録と保存済みのセッションを読み書きし、同じ設定を受け付けるため、どちらのバージョンも、もう一方が書き込んだものを読めます。v0.1.581 は、そのようなセッションを最初に保存するときに PostgreSQL のエンジンを失わせるため、再起動後はセッションが MySQL として戻ります: もう一度このバージョンに上げた後は、Connect でもう一度 PostgreSQL を選んでください。
+- **アプリスタック: イメージのみの更新で十分です。** IAM の変更も CDC インフラの再デプロイも不要で (シンクプラグインは v54 のまま)、実行中のジョブはタスクの置き換えで終了するため、先に終えるか止めてください。
+- **移行すべきものはなく、v0.1.581 に戻しても安全ですが、v0.1.581 はソースのアドレスがないスナップショットから復元した PostgreSQL のセッションを最初に保存するときに、そのエンジンを失わせます。** もう一度このバージョンに上げた後は、Connect でもう一度 PostgreSQL を選んでください。
 
 ## v0.1.581
 
@@ -513,137 +436,116 @@ Fargate の性能測定スクリプトはソースのパスワードをタスク
 
 ## v0.1.579
 
-単一の EC2 ホストでは、起動スクリプトが UI のクッキー署名シークレットを、ローカルユーザーなら誰でも読めたログに書き込まなくなり、状態ボリュームを、起動時のデバイス名の変更で壊れることのないファイルシステムの UUID で指定するようになりました。以前のテンプレートで起動したホストでは、デプロイガイドの新しい手順を手作業で行う必要があります。CDC はストリーミングできないテーブル名を事前に拒否するようになり (v0.1.578 の既知の問題)、Evaluation は名前に `.` を含むデータベースまたはスキーマのテーブルとビューを報告し、ECS Fargate のアプリスタックは 32 vCPU のタスクを受け付けるようになりました。
+単一の EC2 ホストではクッキー署名シークレットがローカルのログに漏れなくなり、CDC はストリーミングできない名前を拒否し、Evaluation は `.` を含むデータベース名とスキーマ名を検出し、ECS Fargate は 32 vCPU を受け付けるようになりました。
 
 ### セキュリティ
 
-- **単一の EC2 ホストで、起動スクリプトが UI のクッキー署名シークレット (`DSQL_MIGRATOR_STORAGE_SECRET`) を `/var/log/dsql-migrator-userdata.log` に書き込まなくなりました。** スクリプトは実行する各コマンドをこのログにトレースする (`set -x`) ため、Secrets Manager からシークレットを読んだ行がその値とともにログに書き込まれ、このログはホストのローカルユーザーなら誰でも読めました。デプロイガイドは、初回起動の進捗を見る場所としてこのログを案内しています。単一 EC2 ホストのテンプレートは、以前のどのリビジョンでもこうなっていました。シークレットはトレースを止めて読むようになり、ログと、同じくシークレットを保持する `/etc/dsql-migrator.env` は、root だけが読める状態で作成されるようになりました (このファイルは以前、書き込まれた後にはじめて root だけが読めるようにしていました)。この修正は、シークレットをログとそのコピーに残さないためのものです: ホスト上のプロセスは、起動スクリプトと同じく、インスタンスのロールを通じて引き続きシークレットを読めます。ECS Fargate のアプリスタックは影響を受けません: ECS がシークレットをコンテナに注入します。
-- **修正が届くのは、このテンプレートで起動したホストだけです。** 起動スクリプトはインスタンスが最初に起動したときにしか実行されず、ホストをそのまま残すスタック更新は、スクリプトを再び実行せずにホストを停止して起動し直します。以前に起動したホストでは `sudo grep -c STORAGE_SECRET= /var/log/dsql-migrator-userdata.log` が `1` を出力します: デプロイガイドの [単一 EC2 ホストのデプロイの節](deploy/DEPLOYMENT.ja.md#3-デプロイ) (英語・韓国語・日本語) にある新しい手順に従ってください。その行を削除してログを root だけが読めるようにし (何も再起動しません)、その後、進行中の移行がないとき (移行を始める前か、Cut over の後) に、自分のマシンか AWS CloudShell からシークレットに新しい値を設定し (`aws secretsmanager put-secret-value`。ホストのロールはシークレットを読むことしかできません)、ホストでその値を `/etc/dsql-migrator.env` に書き込んでアプリを再起動します。いずれもガイドにあるコマンドで行い、どのコマンドも値を表示しません。
-- **シークレットのローテーションに伴う影響。** このシークレットは UI のセッションクッキーに署名するだけですが (データベースや AWS の認証情報ではありません)、ログやそのコピーを読んだ人は、シークレットが変わるまでそのクッキーを偽造できます。新しい値にすると、すべてのブラウザが新しいセッションで始まり、アプリが古いセッションに保存した進捗は復元されません: Evaluation のレポート、Schema Conversion の選択と DDL の編集、Data Migration の選択 (そのため、中断した Full Load は再開できません)、そして CDC と Cut over が記録した内容です。再起動すると、進行中の Full Load や Validation は停止します。移行済みのデータ、Aurora DSQL、デプロイ済みの CDC パイプラインには影響しません。
+- **単一の EC2 ホスト (ECS Fargate は対象外) で、起動スクリプトが UI のクッキー署名シークレットを、ローカルユーザーなら誰でも読めたログに書き込まなくなりました。** そのログを読んだ人は、シークレットが変わるまで UI のセッションクッキーを偽造できます。
+- **以前に起動したホストには漏えいが残ります: ガイドの [単一 EC2 ホストのデプロイの節](deploy/DEPLOYMENT.ja.md#3-デプロイ) に従ってログからシークレットを削除し、進行中の移行がないときにシークレットをローテーションしてください。** ローテーションすると、すべての UI セッションに保存された進捗が失われます (中断した Full Load は再開できません)。
 
 ### 変更
 
-- **ECS Fargate のアプリスタックが 32 vCPU のタスクを受け付けるようになりました:** `ContainerCpu` `32768` に `ContainerMemory` `61440`、`122880`、または `249856` MiB (60、120、または 244 GB) を組み合わせ、Linux プラットフォームバージョン 1.4.0 以降で動作します (サービスはすでにこれを使っています)。*Tables in parallel* の上限は引き続き 16 なので、16 vCPU を超えても、Full Load が同時にロードするテーブルや部分は増えません (32 vCPU のタスクはまだデプロイも測定もしていません)。既定は `512` / `1024` のままで、デプロイガイドの [タスクのサイジング](deploy/DEPLOYMENT.ja.md#タスクのサイジング--containercpu--containermemory) の表に新しいサイズを載せました。
+- **ECS Fargate のアプリスタックが 32 vCPU のタスク (`ContainerCpu` `32768`) を受け付けるようになりました。** *Tables in parallel* の上限は引き続き 16 なので、16 vCPU を超えても、Full Load が同時にロードする量は増えません。
 
 ### 修正
 
-- **Deploy CDC infrastructure、Start CDC、Retry CDC は、何かをアップロードまたは作成する前に、CDC がストリーミングできない名前のキャプチャ対象テーブルを拒否するようになりました** (*Table names CDC cannot stream*。テーブルを示します)。これにより、v0.1.578 の既知の問題は事前の拒否に変わります。Full load + CDC では、Full Load ステップがロードの前に警告しますが、ロードは止めません。また、拒否は Start を送信する前に行われるため、テーブル集合が固定されることはありません。そのようなテーブルは CDC パイプラインから外し (そのまま Aurora DSQL に残り、CDC と Validation はスキップします)、書き込みが止まってから Full load only の移行でコピーするか、移行する前にソースで名前を変更してください。Full load + CDC では、そのテーブルをロードしてから、CDC を開始する前に選択を外すこともできます ([第 13 章](docs/manual/ja/13-excluding-tables-and-columns.md#full-load-後にテーブル集合を変更する-full-load--cdc))。ただし、名前に `.` を含むデータベースまたはスキーマのテーブルは除きます (既知の問題を参照)。拒否される名前は次の 3 種類です ([§6.2](docs/manual/ja/06-limitations.md#62-移行プロセスの制限)):
-  - ASCII の英字、数字、`.`、`_`、`-` 以外の文字 (`$`、空白、`%`、`:`、カンマ、日本語などの非 ASCII 文字) を含む、データベース (MySQL)、スキーマ (PostgreSQL)、またはテーブルの名前。Kafka はテーブルのトピック名にそのような文字を許しません。以前は、インフラをデプロイした後に Start CDC が失敗し (Lambda のシード経路では Start がロールバックされ、External の経路では約 2 分のリトライの後に、原因を VPC、セキュリティグループ、または IAM とするエラーになりました)、カンマを含む名前や、末尾に空白文字がある PostgreSQL のテーブル名では失敗せず、CDC は開始したものの、そのテーブルを一度もストリーミングしませんでした (コードから読み取ったもので、ライブではテストしていません)。
-  - それらの名前の中の `.`。v0.1.578 の既知の問題は、これを CDC が受け付ける文字に数えていました: Kafka はそのトピックを受け付けますが、CDC のシンクは修飾された名前のすべての `.` を、データベースまたはスキーマとテーブルの間の `.` として読むため、そのようなテーブルへの変更はそれぞれ失敗するか別のテーブルに書き込まれ、削除が別のテーブルの同じキーの行を削除することがありました (`public."public.orders"` での削除が、`public.orders` から同じキーの行を削除しました。シンクのコードから読み取ったもので、ライブではテストしていません)。
-  - `app.v2_users` と `app_v2.users` のように、名前が `.` と `_` の違いだけのキャプチャ対象テーブル 2 つ: Kafka は 2 つ目のトピックを拒否するため、インフラをデプロイした後に Start CDC が失敗していました。どちらか一方だけをキャプチャしてください。
-- **拒否のメッセージは、表示されない文字をコードポイントで書くようになりました**。たとえば空白は `<U+0020>`、ゼロ幅スペースは `<U+200B>` と書きます (空白類の文字、制御文字または書式文字、未割り当てまたは私用のコードポイント)。そのため、名前の末尾にある空白や、名前に含まれるタブが見えるようになります。
-- **単一の EC2 ホストで、`/etc/fstab` が状態ボリュームを NVMe のデバイス名ではなくファイルシステムの UUID で指定し、アプリのサービスがそのマウントを必須とするようになりました** (`RequiresMountsFor`)。NVMe のデバイス名は起動時にデバイスが応答した順に付くため、インスタンスを起動するたびに変わることがあります: そのような起動の後、その行は別のデバイスを指してボリュームがマウントされず (`nofail` によってホストは起動しました)、アプリは状態を開けずに 5 秒ごとに再起動していました (テンプレートとコードから読み取ったもので、ライブでは確認していません)。今はホストは引き続き起動しますが、アプリはボリュームなしでは起動しません。これが届くのはこのテンプレートで起動したホストだけです: アップグレードの注意を参照してください。
-- **Evaluation は、名前に `.` を含む MySQL のデータベースまたは PostgreSQL のスキーマにあるテーブルとビューを、それぞれ Unsupported (`DOTTED_SCHEMA_NAME`) として報告するようになりました**。以前は、ほかの検出結果が当てはまらない限り Automatic と判定していました ([§2.4](docs/manual/ja/02-evaluation-and-schema-conversion.md#24-検出結果リファレンス))。すべてのステップが修飾された名前の最初の `.` を区切りとみなすため、データベース `my.db` のテーブル `orders` はデータベース `my` のテーブル `db.orders` とみなされ、移行できません。検出結果は、MySQL ではデータベースの名前を変更する方法 (新しいデータベースを作成し、各テーブルのトリガーを先に削除してから `RENAME TABLE` でテーブルをそこに移し、そのビューとトリガーをそこで作り直します) を、PostgreSQL ではスキーマの名前を変更する方法 (`ALTER SCHEMA … RENAME TO …`) を示し、あるいはそのテーブルとビューを対象から外すよう伝えます。テーブル名だけに含まれる `.` はフラグ付けされません: Full Load はそのようなテーブルをロードし、CDC はそれを拒否します (上記)。この検出結果は Step 1 のカタログの読み取りから得られるため、復元したセッションや同じソースの再読み取りでは、Step 1 がフラグ付けしたテーブルとビューに残り、その後に追加したテーブルは Step 1 を再実行したときにフラグ付けされます。
-- **External のシード経路 (PostgreSQL のすべての Start CDC と、単一の EC2 ホストの MySQL) では、Kafka が CDC のトピックの作成を拒否すると、Start CDC と Retry CDC がすぐに失敗するようになりました**。エラーはトピックと対処を示します: *Delete CDC infrastructure and deploy it again (its new cluster has no old topics)*。上記の名前は事前に拒否されるため、残るのは、以前の Start CDC がクラスターに残したトピックとの違いが `.` と `_` だけのトピックです。たとえば Start over の前に使っていたテーブル集合のトピックで、Start over は既定で CDC インフラを残します。以前は約 2 分のリトライの後にエラーになり、その原因を VPC、セキュリティグループ、または IAM としていました。`cdc-external` extra がない場合もすぐに失敗し、どちらの場合もコネクタは作成されません。Lambda のシード経路 (ECS Fargate またはローカルで実行する MySQL) では、そのような Start は引き続きロールバックされ、CloudWatch のログを指す案内だけが示されます。
-- **Settings → Activity log のミラーの名前が、アプリの stdout の行き先を示すようになりました:** 単一の EC2 ホストでは *Mirror to the system journal* (journald、`journalctl -u dsql-migrator`)、ローカルでの実行では *Mirror to the console*、ECS では以前どおり *Mirror to CloudWatch Logs* です。以前は EC2 ホストでも *Mirror to CloudWatch Logs* と表示され、その通知、*Log level* の説明、*Download* のツールチップは CloudWatch Logs と ECS のタスクストレージを示していましたが、EC2 ホストでは systemd がサービスの stdout を journald に渡します。ECS 以外では、ミラーを無効にしたことを WARNING ではなく INFO で記録するようになりました。ログファイルはその場所に残るためです。ホストは初回起動時のコードで動くため、以前に起動したホストは古い表示のままです。
-- **Full Load が部分に分けて読んだテーブルを 2 つ以上示す拒否のメッセージは、*so they cannot be deselected* と書くようになりました** (以前は *so them cannot be deselected*)。
+- **Deploy CDC infrastructure、Start CDC、Retry CDC は、CDC がストリーミングできない名前のキャプチャ対象テーブルを事前に拒否するようになりました (*Table names CDC cannot stream*):** データベース、スキーマ、またはテーブルの名前に `.` か、ASCII の英字、数字、`_`、`-` 以外のほかの文字がある場合と、2 つの名前が `.` と `_` の違いだけの場合です。そのようなテーブルは CDC の対象から外すか、ソースで名前を変更してください ([§6.2](docs/manual/ja/06-limitations.md#62-移行プロセスの制限))。以前は、CDC が後になって失敗するか、そのテーブルを一度もストリーミングしないか、その変更を別のテーブルに適用していました。
+- **単一の EC2 ホストで状態ボリュームをファイルシステムの UUID でマウントするため、起動時にデバイス名が変わっても、アプリが 5 秒ごとに再起動し続けることはなくなりました。**
+- **Evaluation は、名前に `.` を含む MySQL のデータベースまたは PostgreSQL のスキーマにあるテーブルとビューを、それぞれ Unsupported (`DOTTED_SCHEMA_NAME`) として報告し、名前の変更方法を示すようになりました ([§2.4](docs/manual/ja/02-evaluation-and-schema-conversion.md#24-検出結果リファレンス))。**
+- **External のシード経路 (PostgreSQL のすべての Start CDC と、単一の EC2 ホストの MySQL) では、Kafka が CDC のトピックを拒否すると、Start CDC と Retry CDC がトピックと対処を示してすぐに失敗するようになりました。**
+- **Settings → Activity log のミラーの名前が stdout の行き先を示すようになりました:** 単一の EC2 ホストでは *Mirror to the system journal*、ローカルでの実行では *Mirror to the console* です。
 
 ### 既知の問題
 
-- **データベース (MySQL) またはスキーマ (PostgreSQL) の名前の中の `.` は、どのステップでもサポートされません。** ツールは修飾された名前の最初の `.` を区切りとみなすため、Schema Conversion、Full Load、Validation は、そのテーブルとビューの名前を誤った位置で分割し (CDC はそれらを拒否します)、データベースの数など、Evaluation のデータベース単位の注記は `my.db` を `my` とみなします。Evaluation はそれらのテーブルとビューをそれぞれ報告するようになりました (`DOTTED_SCHEMA_NAME`): ソースでデータベースまたはスキーマの名前を変更するか、それらを移行の対象から外してください。Full load + CDC のロードの前に表示される *Table names CDC cannot stream* の警告は、Full Load がそのようなテーブルをロードできると引き続き示していますが、実際にはロードできません。
+- **データベース (MySQL) またはスキーマ (PostgreSQL) の名前の中の `.` は、どのステップでもサポートされません: ソースで名前を変更するか、そのテーブルとビューを移行の対象から外してください。** Full load + CDC の *Table names CDC cannot stream* の警告は、Full Load がそのようなテーブルをロードできると、引き続き誤って示します。
 
 ### ドキュメント
 
-- **デプロイガイドの [単一 EC2 ホストのデプロイの節](deploy/DEPLOYMENT.ja.md#3-デプロイ) が、ホストは設定とコードを初回起動時にしか取り込まないことを説明するようになりました。** `AppPort`、`EnableActivityLogCloudWatch`、`BedrockModelId`、`BedrockRegion`、`SourceSecretArn`、`DsqlClusterArn` を変えるスタック更新は、その変更を適用しないままホストを再起動します: ガイドにあるコマンドで、ファイルを開かずに `/etc/dsql-migrator.env` のそのパラメータの行を置き換えてから (このファイルにはクッキー署名シークレットも入っているため、エディタや `cat` で開くとシークレットが画面に表示され、Session Manager がセッションログを残していればログにも残ります)、サービスを再起動してください。`SourceMode`、`SourceS3Uri`、`SourceRepoUrl`、`SourceRepoRef` は初回起動の後に変えても何も変わらず、`StateVolumeSizeGiB` を大きくした場合は `sudo xfs_growfs /var/lib/dsql-migrator` が必要です。また、AWS が新しい Amazon Linux 2023 イメージを公開すると、それ以降のどの更新でもインスタンスが置き換えられますが、これはテストしていません: 先に変更セットを確認してください。ガイドの単一 EC2 ホストのパラメータの表は `EnableActivityLogCloudWatch` を説明するようになり (そのミラーの出力先は、このホストでは CloudWatch ではなく journald です)、韓国語と日本語のガイドにあるこのホストのスタック名の警告と AI プロンプトは、英語のガイドと同じく `dsql-cdc-` と `mysql-dsql-cdc-` の両方を示すようになりました。
-- **README とマニュアルの第 3 章、第 7 章、第 11 章、第 12 章が、*Tables in parallel* をタスクの vCPU 数 (上限の 16 まで) に設定するよう説明するようになりました** (16 を超える `DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM` は拒否され、アプリは起動しません)。また第 3 章は、Full Load がタスクのすべての vCPU ではなく、最大 16 個の vCPU を使えると説明します。[パフォーマンスの付録](docs/manual/ja/12-performance-test-results.md) はその実行を、最大のタスクとは呼ばずに *16 vCPU での実行* と呼ぶようになり、デプロイガイドの `ContainerCpu` の行とサイジングの推奨も同じ上限を示します。CloudFormation の `ContainerMemory` の説明は、ガイドと同じく、Fargate が `ContainerCpu` `256` (512 MiB、1 GB、2 GB) と `32768` に組み合わせるメモリも示すようになりました。
-- **マニュアルの [§6.2](docs/manual/ja/06-limitations.md#62-移行プロセスの制限) と [§13.7](docs/manual/ja/13-excluding-tables-and-columns.md#137-後から除外設定を変更する) が、CDC が拒否するテーブル名とその対処を説明し、[§2.4](docs/manual/ja/02-evaluation-and-schema-conversion.md#24-検出結果リファレンス) が `DOTTED_SCHEMA_NAME` を一覧するようになりました。** README の `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT` の行とマニュアルの第 7 章は、ECS と EC2 ホストそれぞれのミラーの切り替えの名前を示し、README は環境変数の表を、完全なリファレンスではなく主な環境変数と呼ぶようになりました。英語・韓国語・日本語のいずれも同様です。
+- デプロイガイドが、単一の EC2 ホストは設定とコードを初回起動時にしか取り込まないことを説明し、マニュアルもこれらの変更に合わせました (英語・韓国語・日本語)。
 
 ### アップグレードの注意
 
-- **アプリスタック (ECS Fargate): イメージのみの更新で十分です。** `deploy/cloudformation.yaml` は `ContainerCpu` パラメータの許可値と、`ContainerCpu` と `ContainerMemory` の説明 (と既定のイメージ) だけが変わり、IAM の変更はありません。シンクプラグインも変わらない (v54) ため、CDC インフラの再デプロイは不要です。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
-- **32 vCPU のタスクには、このテンプレートでのスタック更新が必要です。** `ContainerCpu` を `32768` に、`ContainerMemory` を `61440`、`122880`、`249856` のいずれかに、同じ更新で設定してください: 以前のテンプレートは `32768` を拒否し、Fargate が実行しない組み合わせでは、タスク定義の登録時に更新が失敗します。
-- **単一の EC2 ホスト: スタック更新ではこのリリースの修正は適用されないため、以前に起動したホストではガイドのコマンドを実行してください。** スタックをこのテンプレートに更新すると、ホストは (起動スクリプトが変わったため) 停止して起動し直しますが、スクリプトは再び実行されないため、ホストは初回起動時の設定とコードのままです: シークレットの修正もボリュームの修正もそのホストには届かず、このリリースのアプリの変更が届くのも、このリリースで起動したホストだけです。AWS が新しい Amazon Linux 2023 イメージを公開した後は、更新は代わりにホストを置き換えますが、これはテストしていません。以前に起動したホストでは、ホストが次に停止して起動する前に (更新でそうなります) 状態ボリュームを UUID で指定し、その後、起動ログからシークレットを削除して、進行中の移行がないときにシークレットをローテーションしてください ([単一 EC2 ホストのデプロイの節](deploy/DEPLOYMENT.ja.md#3-デプロイ))。
-- **CDC が今回から拒否する名前をキャプチャしている CDC パイプラインは、次の Start CDC または Retry CDC で拒否されます。** 以前のバージョンが開始したパイプラインは動き続けます (何もそれを止めません) が、テーブル集合は固定されているため、対処は Start over です (CDC only では、Delete CDC infrastructure し、そのテーブルの選択を外して、もう一度デプロイします)。これには、CDC が一度もストリーミングしなかった、カンマを含むキャプチャ対象の名前と末尾に空白文字がある PostgreSQL のテーブル名、そして中に `.` を含む名前が当てはまります。中に `.` を含む名前では、Start over するまで、削除によって、名前の最後の 2 つの部分が指すテーブル (`public."public.orders"` なら `public.orders`) の同じキーの行が削除されることがあり、デッドレターが誤ったテーブルを示すことがあります: そのテーブルを Validation で比較してください。最初の Start CDC がそのような名前で失敗した Full load + CDC の移行も、テーブル集合は固定されたままです: Start over してください。
-- **`DOTTED_SCHEMA_NAME` を得るには Evaluation を再実行してください。** この検出結果は Step 1 のカタログの読み取りから得られるため、以前のバージョンが保存したセッションは、Evaluation を再実行するまで、そのようなデータベースまたはスキーマのテーブルとビューを以前と同じように判定します。
-- **移行が必要なものはなく、その検出結果を除けば、v0.1.578 に戻しても安全です。** このバージョンは v0.1.578 と同じ Full Load の記録と保存済みのセッションを読み書きし、同じ設定を受け付けるため、どちらのバージョンも、もう一方が書き込んだものを読めます。v0.1.578 は復元した Evaluation のレポートを `DOTTED_SCHEMA_NAME` なしで判定し直すため、そこでは、この検出結果が付いていたテーブルとビューは、ほかの検出結果が当てはまらない限り再び Automatic になり、次に保存したときにこの検出結果は失われます: もう一度このバージョンに上げた後は、Evaluation を再実行してください。v0.1.577 以前から上げる場合は、v0.1.578 のアップグレードの注意も当てはまります。
+- **アプリスタック (ECS Fargate): イメージのみの更新で十分で、IAM の変更も CDC インフラの再デプロイも不要です (シンクプラグインは v54 のまま)。** 実行中のジョブは先に終えるか止めてください。32 vCPU のタスクには、このテンプレートで `ContainerCpu` と `ContainerMemory` を同時に設定するスタック更新が必要です。
+- **単一の EC2 ホスト: スタック更新ではこのリリースの変更はどれも適用されないため、以前に起動したホストではガイドのコマンドを実行し、ホストが次に停止して起動する前に (更新でそうなります) 状態ボリュームを UUID で指定してください。** AWS が新しい Amazon Linux 2023 イメージを公開した後は、更新でホストが置き換えられるため (テストしていません)、先に変更セットを確認してください。
+- **今回から拒否される名前をキャプチャしている CDC パイプライン、または Start CDC が失敗した Full load + CDC の移行は、次の Start CDC または Retry CDC で拒否されます: Start over してください** (CDC only では、Delete CDC infrastructure し、そのテーブルの選択を外して、もう一度デプロイします)。それまでは、名前に `.` を含むテーブルでの削除が、その名前の最後の 2 つの部分が指すテーブルの同じキーの行を削除することがあります: そのテーブルを Validation で比較してください。
+- **`DOTTED_SCHEMA_NAME` を得るには Evaluation を再実行してください。** v0.1.578 に戻しても安全ですが、この検出結果は失われます。v0.1.577 以前から上げる場合は、v0.1.578 のアップグレードの注意も当てはまります。
 
 ## v0.1.578
 
-Full Load はキー範囲あたりの進行中のバッチを減らし、これによって 80M 行のテーブルを同じ rows/s のまま、Aurora DSQL のコミットレイテンシとコンピュートコストを約半分にしてロードしました。また、MySQL のリーダーが行あたりに使う CPU は約 3 分の 1 減りました。Validation は `%` を含む名前を扱えるようになり (v0.1.577 の既知の問題)、`:` を含む名前は書かれたとおりにソースに届くようになり、MySQL 8.0 以降では推定行数を、既定で 1 日保持されるキャッシュではなく InnoDB から読むようになりました。
+Full Load は同じ速度のまま進行中のバッチを減らして MySQL を少ない CPU で読み、`%` や `:` を含む名前は書かれたとおりにデータベースに届き、MySQL 8.0 以降では推定行数をキャッシュではなく InnoDB から読むようになりました。
 
 ### 変更
 
-- **進行中のバッチ数を、キー範囲あたり 4 ではなく 2 に制限し、*Batches per table* のほうが小さくない限り、テーブルまたは部分あたり最低 4 を保つようになりました**。上限は引き続き、テーブルまたは部分ごとに *Batches per table*、実行あたり 128 です。k ≥ 2 個のキー範囲で読むテーブルまたは部分の進行中のバッチは 4k ではなく最大 2k になり、1 つのキー範囲で読むものは以前どおり最大 4 です: 既定の *Batches per table* 8 では、キー範囲が 2 つまたは 3 つなら 8 ではなく 4 または 6 になり、1 つ、または 4 つ以上なら、それぞれ 4 または 8 のままです。*Batches per table* 32 で *Tables in parallel* が既定の 4 なら、キー範囲 4 つでは 16 ではなく 8、8 つでは 32 ではなく 16 になります。*Batches per table* が 1–3 なら以前どおりその数を保ち、進行中のバッチが減るところでは、実行が保持する Aurora DSQL の接続も減ります。16 vCPU / 120 GB の ECS Fargate タスク 1 つで、ソースが `db.r8g.16xlarge` の Aurora PostgreSQL 17、*Tables in parallel* が 16、*Batches per table* が 8 のときの実測では、31–32 個のキー範囲に分けてプロセスごとに 2 つずつ読んだ 80M 行のテーブルは、キー範囲あたり 2 のとき (2 回の実行で 150,400 と 152,700) も 4 のとき (150,000) と同じ約 150,000 rows/s でロードされ、2 のときは Aurora DSQL の平均コミットレイテンシ (1.4–1.6 秒対 2.8 秒) と `ComputeDPU` が約半分、行あたりの `TotalDPU` が約 5% 低く、どの実行でも OCC の競合はありませんでした ([§7.5](docs/manual/ja/07-performance-and-tuning.md#75-ライブインフラでの実測--71-と-72-の裏付け))。Settings → Full Load の通知は *Batches in flight are capped at 2 per key range (never fewer than 4 per table or part unless Batches per table is lower) and 128 per run* になり (以前は *Batches in flight are capped at 4 per key range and 128 per run*)、*Batches per table* の説明は *Row batches in flight: at most this many per table or part (within that, up to 2 per key range it is read in, never fewer than 4 unless this setting is lower), each on its own Aurora DSQL connection.* になりました。
-- **一般的なテーブルで、MySQL の Full Load のリーダーが行あたりに使う CPU が約 3 分の 1 減りました**。リーダーは各ページの行を位置で変換し、よく使われる値の型には直接の経路を使います。ローカルで読み取り経路の CPU だけを測ったベンチマーク (PyMySQL がデコードした 11 列のテーブルの 100,000 行、7 回の中央値) では、1 行にかかる時間が 16.5 マイクロ秒から 10.9 マイクロ秒になりました。MySQL の Full Load は同時にロードするテーブルごとに約 1 コアを使い続けるため、CPU バウンドのロードは読み取りが速くなりますが、ドライバー自身のデコードと書き込みは変わらないため、開始から終了までで見た差はそれより小さくなります。書き込む行は変わりません。PostgreSQL ソースの行も同じ位置による経路を通ります (マイクロベンチマークでは、ツール自身の行あたりのコストが 2.1 マイクロ秒から 0.8 マイクロ秒に下がりました) が、PostgreSQL の Full Load はタスクの CPU ではなく Aurora DSQL に律速されます。
+- **進行中のバッチ数を、キー範囲あたり 4 ではなく 2 に制限し、*Batches per table* のほうが小さくない限り、テーブルまたは部分あたり最低 4 を保つようになりました。** 実測では、80M 行のテーブルは以前と同じ約 150,000 rows/s でロードされ、Aurora DSQL のコミットレイテンシとコンピュートコストは約半分でした ([§7.5](docs/manual/ja/07-performance-and-tuning.md#75-ライブインフラでの実測--71-と-72-の裏付け))。
+- **一般的なテーブルで、MySQL の Full Load のリーダーが行あたりに使う CPU が約 3 分の 1 減り、CPU バウンドのロードは読み取りが速くなりました。** 書き込む行は変わりません。
 
 ### 修正
 
-- **MySQL 8.0 以降 (Aurora MySQL 3) では、ツールが読む推定行数を、MySQL がキャッシュするコピー (既定で 1 日、`information_schema_stats_expiry`) ではなく、InnoDB の統計から読むようになりました:** 対象は、Full Load の開始位置でのテーブルごとの行数、明示的な *Reader shards per large table* の値が `DSQL_MIGRATOR_FULL_LOAD_SHARD_MIN_ROWS` と比べる推定値、**Refresh source/target counts** (CDC モニターの *Source rows (est.)*)、そして Full Load の前に CDC インフラをデプロイした場合に、CDC のデプロイがトピックのパーティション数を決めるために読むテーブルごとのサイズです。以前は、そのコピーが取られた後に大きくなったテーブルは古い推定値のままでした: 自動の Reader shards では、今は 5,000,000 行を超えるテーブルを 1 つの区間で読み、その開始が遅れることがあり、明示的な値ではテーブルが分割されないままになることがあり、CDC のデプロイではそのテーブルにパーティションが 1 つだけ割り当てられ、1 つのシンクタスクでストリーミングされることがありました。その後に行を削除 (purge) したテーブルは、Refresh の後に *rows missing* と表示されることがありました。*Source rows (est.)* の列ヘッダーのツールチップも、そのことを説明しています。ツールは、それらの短いセッションのそれぞれで `SET SESSION information_schema_stats_expiry = 0` を 1 回送ります。権限は不要で、サーバーの設定には触れず、行は読みません。MySQL 5.7 (Aurora MySQL 2) と PostgreSQL には何も送らず、サーバーがその SET を拒否した場合は、以前どおりキャッシュされた推定値を使います ([§3.8](docs/manual/ja/03-full-load.md#38-並列ロード)、[§7.2](docs/manual/ja/07-performance-and-tuning.md#72-並列度のチューニング))。
-- **名前に `%` を含むテーブル、列、キーを、Validation が扱えるようになりました**。これで v0.1.577 の既知の問題が解消されます。Aurora DSQL では、最初のページより後のすべてのページ (行数と reconcile のページ、CHECKSUM のページ、外部キーの孤立行のカウント。Validation でも Cut over でも) が、そのような名前の `%` をプレースホルダーとして読んでいました: `pct%off` と `a%sb` ではテーブルが失敗し、`x%%y` は `x%y` として送られていました。PostgreSQL ソースでは、最初のページも含めてすべての読み取りがそうでした。そのような名前は書かれたとおりにデータベースに届くようになり、それ以外のすべての名前のステートメントは変わりません。
-- **名前の中の空白、記号、バックスラッシュの後、または名前の先頭に `:` があるテーブル、列、キー (`a :b`、`:b`、`a\:b`) が、書かれたとおりにソースに届くようになりました。** そのような名前を含む、ツールのすべてのステートメントが、その `:` をパラメータとして読んでいました: ステートメントが失敗するか (*A value is required for bind parameter 'b'*)、別のものを指していました (`:last` には読み取りのカーソルの値が入り、`a\:b` は `a:b` として送られていました)。そのため、そのようなテーブルの MySQL や PostgreSQL からの Full Load は失敗し、MySQL ソースでのその Validation と、そのテーブルに対する PostgreSQL の CDC のソース側の準備 (Full load + CDC の実行が作成するパブリケーション、後からテーブルをそこに追加すること、`REPLICA IDENTITY FULL`) も失敗していました。CDC モニターではそのテーブルのソースの high-water キーが空のままで、前提条件 *No value exceeds the Aurora DSQL per-value limit for its type* は未確定になっていました。Evaluation は、そのような名前の PostgreSQL のシーケンスのうち、作成またはリセットされてから一度も値を取り出していないものの次の値を読めず (その `CREATE SEQUENCE` にはプレースホルダーが残っていました)、そのような名前の有効な MySQL のロールがあると、ユーザーが一覧できないトリガー・イベント・ルーチンについて項目を出していませんでした。この前提条件は、名前にバッククォート (MySQL) や二重引用符 (PostgreSQL) を含むテーブルや列も計測するようになりました。以前はそれらを未確定のままにしていました。それ以外のすべての名前のステートメントは変わりません。
+- **MySQL 8.0 以降 (Aurora MySQL 3) では、Reader shards、CDC のパーティション数の決定、Refresh source/target counts が使う推定行数を、MySQL がキャッシュするコピー (既定で 1 日) ではなく InnoDB の統計から読むようになりました。** 以前は、その後に大きくなったテーブルが分割されないままになるか、CDC のパーティションが 1 つだけになることがありました (この読み取りに権限は不要で、サーバーの設定には触れません)。
+- **名前に `%` を含むテーブル、列、キーを Validation が扱えるようになり、v0.1.577 の既知の問題が解消されました。** 以前は、そのような名前でテーブルが失敗するか、名前が変わって送られることがありました。
+- **名前の中の空白、記号、バックスラッシュの後、または名前の先頭に `:` があるテーブル、列、キー (`a :b` など) が、書かれたとおりにソースに届くようになりました。** 以前は、そのようなテーブルの Full Load、MySQL ソースでのその Validation、そのテーブルに対する PostgreSQL の CDC のソース側の準備が失敗していました。
+- **前提条件 *No value exceeds the Aurora DSQL per-value limit for its type* が、それらの名前と、バッククォート (MySQL) や二重引用符 (PostgreSQL) を含む名前についても判定されるようになりました。**
 
 ### 既知の問題
 
-- **データベース (MySQL)、スキーマ (PostgreSQL)、またはテーブルの名前に ASCII の英字、数字、`.`、`_`、`-` 以外の文字 (`$`、空白、`%`、`:`、日本語などの非 ASCII 文字など) を含むテーブルは、CDC でストリーミングできません**。ツールはテーブルの Kafka トピックの名前をその名前から作りますが、Kafka はその名前を拒否するため、Start CDC が失敗します。そのようなテーブルは Start CDC の前に選択を外し (ロードされたまま Aurora DSQL に残り、CDC と Validation はスキップします)、書き込みが止まってから Full load only の移行でもう一度コピーするか、移行の前にソースで名前を変更してください。
+- **データベース (MySQL)、スキーマ (PostgreSQL)、またはテーブルの名前に ASCII の英字、数字、`.`、`_`、`-` 以外の文字を含むテーブルは、CDC でストリーミングできません: Kafka がそのトピック名を拒否し、Start CDC が失敗します。** そのようなテーブルは Start CDC の前に選択を外し、書き込みが止まってから Full load only の移行でコピーするか、先にソースで名前を変更してください。
 
 ### スクリプト
 
-- **`scripts/measure_performance.py full-load --range-in-flight N` は、キー範囲あたりの上限だけを置き換えるようになりました** (このオプションが設定する `DSQL_MIGRATOR_FULL_LOAD_RANGE_IN_FLIGHT` 変数も同様です): `--batch-parallelism` のほうが小さくない限り、テーブルまたは部分は引き続き進行中のバッチを最低 4 に保つため、`--range-in-flight 1` では、1 つのキー範囲で読むテーブルの進行中のバッチが、以前の 1 ではなく 4 になります。指定しない場合はローダーの 2 です (使い方の説明にある A/B の例は `4` を設定するようになりました)。実行のログの行は適用された下限を示し、レポートの `in_flight` には `unit_floor` が加わりました。
+- **`scripts/measure_performance.py full-load --range-in-flight N` と `DSQL_MIGRATOR_FULL_LOAD_RANGE_IN_FLIGHT` 変数は、キー範囲あたりの上限だけを置き換えるようになったため、`--batch-parallelism` のほうが小さくない限り、テーブルまたは部分は進行中のバッチを最低 4 に保ちます。** 指定しない場合はローダーの 2 です。
 
 ### ドキュメント
 
-- **README の `DSQL_MIGRATOR_FULL_LOAD_BATCH_PARALLELISM` の行、マニュアルの第 7 章、FAQ Q10 が、新しい進行中のバッチの上限を示すようになりました**。80M 行での実測は [§7.5](docs/manual/ja/07-performance-and-tuning.md#75-ライブインフラでの実測--71-と-72-の裏付け) にあります。[FAQ Q10](docs/manual/ja/11-customer-faq.md#b-full-load一括コピー) は、範囲外の値や整数でない値は無視されずに拒否されること、変更した環境変数は再起動 (Fargate では再デプロイ) の後にはじめて反映されること、Settings → Full Load での変更は再起動なしで次の実行に反映されることを説明するようになりました。マニュアルの §3.8 と §7.2 は、MySQL 8.0 以降ではキー範囲の分割と CDC のパーティションのサイジングに使う推定値を InnoDB から読むことを説明します。英語・韓国語・日本語のいずれも同様です。
-- **デプロイ:** CloudFormation の `ContainerMemory` の説明に、`ContainerCpu` 8192 (4 GB 刻みで 16–60 GB) と 16384 (8 GB 刻みで 32–120 GB) で Fargate が許可するメモリも記載しました。デプロイガイドの [パラメータリファレンス](deploy/DEPLOYMENT.ja.md#パラメータリファレンス) (英語・韓国語・日本語) が `EnableActivityLogCloudWatch` を説明するようになり、その `ContainerMemory` の行は、テンプレートやサイジングの推奨と同じく、大きな `TEXT`/`BLOB` の値や並列度を上げる場合に 8192 MiB 以上を推奨します (以前は 4096)。
-- **README の環境変数リファレンスが、そこに載っている変数のうち、Settings で実行時に調整できる 5 つを名前で示すようになりました** (以前は 4 つと書いていました)。英語・韓国語・日本語のいずれも同様です。また、`docs/README.md` は、クローンに含まれない開発者向けのフォルダーにリンクしなくなりました。
+- マニュアル、README、デプロイガイドがこれらの変更に合わせて更新されました (英語・韓国語・日本語)。ガイドの [パラメータリファレンス](deploy/DEPLOYMENT.ja.md#パラメータリファレンス) は、大きな `TEXT`/`BLOB` の値や並列度を上げる場合に `ContainerMemory` を 8192 MiB 以上にするよう推奨するようになりました。
 
 ### アップグレードの注意
 
-- **アプリスタック: イメージのみの更新で十分です。** `deploy/cloudformation.yaml` は `ContainerMemory` パラメータの説明 (と既定のイメージ) だけが変わり、IAM の変更はありません。シンクプラグインも変わらない (v54) ため、CDC インフラの再デプロイは不要です。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
-- **移行が必要なものはなく、v0.1.577 に戻しても安全です。** このバージョンは v0.1.577 と同じ Full Load の記録と保存済みのセッションを読み書きし、同じ設定を受け付けるため、どちらのバージョンも、もう一方が書き込んだものを読めます。v0.1.576 以前から上げる場合は、v0.1.577 のアップグレードの注意も当てはまります。
+- **アプリスタック: イメージのみの更新で十分で、IAM の変更はなく、シンクプラグインは引き続き v54 のため CDC インフラの再デプロイは不要です。** 実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
+- **移行が必要なものはなく、v0.1.577 に戻しても安全です。** v0.1.576 以前から上げる場合は、v0.1.577 のアップグレードの注意も当てはまります。
 
 ## v0.1.577
 
-Full Load は、既定で大きなテーブルを主キーの区間に分けて読み書きし、進行中のバッチ数をそれ以上増やしても Aurora DSQL が速くならないところで制限し、Drop & reload するテーブルの二次インデックスを行より先に作成するようになりました。16 vCPU / 120 GB の ECS Fargate タスク 1 つで、ソースが `db.r8g.16xlarge` の Aurora MySQL と Aurora PostgreSQL、*Tables in parallel* が 16 (それ以外の設定はすべて既定) のとき、20M 行のテーブル 16 個は PostgreSQL から全体で約 336,000 rows/s、MySQL から約 193,000 rows/s (MySQL ではタスクの 16 vCPU が上限でした) でロードされ、150M 行の PostgreSQL テーブル 1 つは約 205,000 rows/s でロードされました。これは Aurora DSQL が 1 つのキー範囲で受け付ける約 20,000 rows/s の約 10 倍です ([§7.5](docs/manual/ja/07-performance-and-tuning.md#75-ライブインフラでの実測--71-と-72-の裏付け))。新しい既定によって再実行の動作が変わり、このバージョンが書き込む Full Load の記録の一部は以前のバージョンでは読めません: アップグレードの注意を読んでください。
+Full Load は、既定で大きなテーブルを主キーの区間に分け、進行中のバッチ数を制限し、Drop & reload するテーブルの二次インデックスを行より先に作成するようになりました (実測は [§7.5](docs/manual/ja/07-performance-and-tuning.md#75-ライブインフラでの実測--71-と-72-の裏付け)): アップグレードの注意を読んでください。
 
 ### 変更
 
-- **大きなテーブルを、既定で主キーの区間に分けて読み書きするようになりました。** *Reader shards per large table* (Settings → Full Load、`DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS`) の既定は `0` (自動) になりました (以前は `1` で無効)。*Tables in parallel* が 1 より大きいとき、推定 5,000,000 行以上 (シャードの最小行数のほうが大きければその行数以上) で先頭の主キー列が整数のテーブルは、2,500,000 行ごとに 1 区間、最大 32 区間に分割されます (10M 行なら 4 区間)。区間の数は開始位置でのスキャン不要の推定値から決まり、分割のためにソースを追加で読むのはその列の `MIN` と `MAX` だけです。`1` は分割を無効にし、`2`–`32` (上限は 8 でした) はちょうどその数の区間になり、その値がそのまま使われるようになりました: 32 ÷ *Tables in parallel* という上限はなくなりました ([§3.8](docs/manual/ja/03-full-load.md#38-並列ロード))。
-- **MySQL: 区間に分けたテーブルは、1 つのリーダーセッションが 1 つのスナップショットから読みます**。Full load only でも Full load + CDC でも、各区間を 1 ページずつ順番に読みます。ソース接続とワーカープロセスはテーブルごとに 1 つで、接続が切れると新しいスナップショットからテーブル全体を読み直し、部分に分けて読んだという印も付かないため、そのテーブルのチェックを外すことも、Full load only に切り替えることも、より後の CDC の開始位置から開始することも引き続きできます。2 以上を明示的に指定したときも、別々のスナップショットを使えないところでは同じように読みます。たとえば Full load only、binlog のファイルと位置のない開始位置、先頭のキー列を含まない一意キーを持つテーブルで、以前はそのようなテーブルをリーダー 1 つでキー範囲全体にわたって読んでいました。binlog の開始位置からの Full load + CDC での、別々のスナップショットで読む部分は変わりません。150M 行のテーブルでの実測では、1 セッションで定常約 55,500 rows/s (1 コアを使い切りました)、別々のスナップショットで読む 16 部分で全体約 164,000 rows/s でした。
-- **PostgreSQL: 区間に分けたテーブルは、実行全体の推定行数に占めるそのテーブルの割合に応じた数のワーカープロセスが読みます** (区間の数と *Tables in parallel* が上限です)。各プロセスは 1 つの共有スナップショットから連続する区間のひとまとまりを読むため、複数の大きなテーブルが並行してロードされます (以前は明示的な値で区間ごとに 1 プロセスを使っていたため、1 つのテーブルがプール全体を占めることがありました)。プロセスが 1 つだけ割り当てられたテーブルは、自身のスナップショットから 1 つのセッションで区間を読みます。共有スナップショットを保持するセッションには、ソースの `idle_in_transaction_session_timeout` の 3 分の 1 ごと (5–60 秒。0 か読み取れない場合は 60 秒) に ping を送るため、1 分未満の上限でも ping の間にスナップショットが終わることはなくなりました。また、このセッションは実行の終わりではなく、そのスナップショットを読む最後のプロセスが戻った時点で閉じます。
-- **進行中のバッチ数を、キー範囲あたり 4、実行あたり 128 に制限するようになりました** (加えて、テーブルまたは部分ごとに *Batches per table* までです)。10M 行のテーブルでの実測では、主キー順の流れ 1 つは進行中のバッチが 8 でも 32 でも約 20,000 rows/s で、進行中のバッチを増やしても、同じ rows/s のまま Aurora DSQL のコミットレイテンシ (8 で 0.7 秒、32 で 3 秒) とコンピュートコスト (`ComputeDPU`、約 4 倍) が上がるだけでした。そのため、1 つのキー範囲で読むテーブルの進行中のバッチは 8 ではなく 4 になり (そのようなテーブルでは、4 より大きい *Batches per table* は何も変えません)、実行が使う Aurora DSQL の接続は、多くても進行中のバッチ数に、実行中のテーブルまたは部分ごとに 1 つを足した数になります。Settings → Full Load の通知は *Batches in flight are capped at 4 per key range and 128 per run* になり (以前は *Connections ≈ tables in parallel × batches per table*)、*Tables in parallel*、*Batches per table*、*Reader shards per large table* の説明も同じ内容になりました。競合のリトライを使い切った後のヒントは、下げる設定の名前を示します (*Lower Tables in parallel or Batches per table and re-run*)。
-- **読む行数の多いテーブル (またはテーブルの部分) から先に開始するようになりました** (*Tables in parallel* が 1 より大きい場合)。順序は開始位置でのスキャン不要の推定値で決まり、推定値のないテーブルが最初になり、区間に分けたテーブルはその部分あたりの行数で並びます。大きなテーブルが遅れて始まることはなくなりました (以前は、遅れて始まった大きなテーブルが最後に 1 つだけでロードされ、その間ほかのスロットは空いていました)。一度も ANALYZE されていない PostgreSQL のテーブル (ソースへのバルクロードの直後によくあります) は、そのファイルからサイズを求めます。これはカタログを 1 回読むだけで、テーブルへの権限は必要なく、ロックを待つのは最大 5 秒です。
-- **テーブルのワーカーが使う CPU とメモリが大きく減りました。** 各バルク INSERT はバッチの形ごとに 1 回だけレンダリングされ、以前と同じバイトと値で送られます (マイクロベンチマークでは、2,000–3,000 行のバッチのレンダリングに使う CPU が 22–29 分の 1 になりました)。また、ローダーの接続は以前のステートメントのコピーを保持しなくなりました (100 バッチ後には接続あたり約 27 MiB になっていました)。
-- **競合のリトライと、拒否された行を取り分ける分割は、同じ Aurora DSQL の接続で行うようになりました。** OCC の競合 (`40001`) やデータ・制約のエラーに当たったバッチは、新しい接続ではなく同じ接続でリトライまたは分割されます。新しい接続はそれぞれ TLS ハンドシェイクと認証を伴います (2,000 行のバッチに拒否される行が 1 つあると、新しい接続を 11–12 個開いていました)。切断された接続、期限切れのトークン、`XX000`、セッションを終わらせた可能性のあるエラーでは引き続き新しい接続を使い、どのエラーを何回リトライするかは変わりません。
-- **ツールの Aurora DSQL の接続は、各プロセスで、アイデンティティとクラスターの組ごとに 1 つの IAM トークンを共有するようになりました**。トークンは接続ごとではなく 1 回だけ発行されます (同時に 32 回接続すると 32 個のトークンを発行していました)。トークンは、15 分の有効期限の 1 分前 (ホストがスリープした後に備えて壁時計でも判定します) か、Aurora DSQL が拒否した時点で置き換えられるため、認証情報を直した後の接続には新しい認証情報が使われます。
-- **Drop & reload は、ロードの前にすべてのテーブルを 1 つの Aurora DSQL の接続で作り直すようになりました** (*Tables in parallel* が 1 より大きい場合。以前はテーブルごとに接続を 2 つ開き、それぞれが自身のトークンを使っていました)。テーブルまたは部分が *Tables in parallel* より多い場合、残りは 0.15 秒間隔ではなく一度にキューに入るため (1,000 個では 150 秒かかっていました)、最初の結果が早く表示されます。
-- **MySQL: Full Load のリーダーセッションが `net_write_timeout = 600` を設定するようになりました**。CDC のカタログの読み取りも同様です。そのため、Aurora DSQL が遅い間にページの途中で止まったリーダーを、ソースは 60 秒で切断せずに最大 10 分待ちます。以前は切断の後、そのテーブルを先頭から読み直していました (部分に分けて読んだテーブルは失敗していました)。DBA にはそれらのセッションでこの値が見え、パラメータグループの値がそれより大きい場合も、それらのセッションでは 600 に下がります。
-- **アクティビティログが、区間に分けた各テーブルの読み方を示すようになりました:** *read in K primary-key ranges by one reader session (one snapshot)*、*… sharing one snapshot*、*… by G readers sharing one snapshot* のいずれかです。また、G 個のプロセスが読む PostgreSQL のテーブルには、テーブル一覧でテーブル名の下に *read in G parts* と表示されます。実行単位の *every MySQL table is read with one reader* の行はなくなりました。
-- **Drop & reload は、テーブルの二次インデックスを、どの行をロードするよりも前に、作り直した空のテーブルに作成するようになりました**。そして Aurora DSQL がそれらを構築するのを最大 10 分待ちます (*Waiting for Aurora DSQL to build the secondary indexes of N recreated table(s) before loading*)。その時点でまだ続いている構築は、ロードと並行して進みます。8.5M 行の MySQL に対する 25 個の二次インデックスでの実測では、再ロードとその構築は 512 秒で終わり、構築をロードの後に行った場合は 873 秒でした: インデックスのあるテーブルへの行のロードは遅くなりました (485 秒対 262 秒) が、構築は空のテーブルで 13–41 秒、ロードの後では 10–11 分かかりました ([§3.4](docs/manual/ja/03-full-load.md#34-バッチ化冪等並列数を制限したロード))。
-- **ほかのテーブルのロード中に、インデックスのステートメントを実行しなくなりました。** 実行が行より先に手を付けられなかったインデックス (たとえば実行の途中で作り直すテーブルのもの) は、すべてのテーブルのデータがロードされた後に、1 テーブルずつ発行されます。以前は各テーブルのインデックスをそのテーブルの行の直後に発行しており、ほかのテーブルのバッチの実行中にスキーマを変えてしまうため、それらのバッチが `OC001` でリトライしていました。それより先に実行が終わった場合 (その段階での Stop、アプリの再起動、Aurora DSQL やその認証情報が応答しない場合)、データの欠落はありませんが、ステップは *Secondary indexes not created yet (N table(s))* とともに Failed のままになり、**Retry unfinished tables** はデータをロードし直さずに、足りないインデックスだけを発行します。
-- **Data Migration ステップに、Aurora DSQL による二次インデックスの構築の状況が表示されるようになりました**。構築は次のステップに進んでもバックグラウンドで続きます (実行が構築を待つのは Drop & reload が行をロードする前だけなので、実行が完了を報告した時点でまだ構築が続いていることがあります): *Aurora DSQL is building secondary indexes: n of m built* と表示し、その後、最後の構築が終わった時刻とともに *Secondary indexes built: all m* を、または失敗した構築を表示します。失敗した `UNIQUE` の構築は制約の欠落として表示され (*UNIQUE index build failed: a constraint is missing*)、カットオーバーの前に行う対処が示されます。手作業で作成し直したインデックスは、有効になった時点で構築済みと表示されます。
-- **主キー以外の `UNIQUE` インデックスが拒否した行は隔離されるようになりました**。PostgreSQL の `NULLS NOT DISTINCT` インデックスが繰り返しを許さない NULL も含みます。理由にはインデックスの名前を記録し (値は決して記録しません)、テーブルの残りはロードされます。以前の Drop & reload ではそのような行がロードされ、ロードの後にインデックスの構築が失敗していました。また、すでにそのインデックスがあるテーブルへのロードでは、リトライの後にテーブルが失敗していました (*exhausted N attempts due to concurrent unique violations*)。主キーがすでにターゲットにある行は、以前どおりスキップされます。
-- **Evaluation の `TOO_MANY_INDEXES` と `TOO_MANY_KEY_COLUMNS` の項目、そして Schema Conversion のキー列、キーのサイズ、hash インデックスについての注記が、この順序を説明するようになりました:** インデックスは通常、行より先に空のテーブルにあり、インデックスには長すぎる値はその行の INSERT を失敗させます (隔離されるか、CDC ではデッドレターになります)。以前は、インデックスは Full Load がすべての行を書き込んだ後にしか作られないと説明していました。作成できなかったインデックスについてのコンテナのログの行は *Index creation failed (data is unaffected)* になりました (以前は *Post-load index creation failed*)。
+- **先頭の主キー列が整数の大きなテーブルを、既定で主キーの区間に分けるようになりました。** *Reader shards per large table* の既定は `0` (自動) になり (以前は `1` で無効)、`2`–`32` (上限は 8 でした) の値はそのまま使われます ([§3.8](docs/manual/ja/03-full-load.md#38-並列ロード))。
+- **MySQL は自動で区間に分けたテーブルを 1 つのセッションで 1 つのスナップショットから読み、PostgreSQL は区間に分けたテーブルを、1 つのスナップショットを共有する最大 *Tables in parallel* 個のプロセスで読みます。**
+- **進行中のバッチ数を、キー範囲あたり 4、実行あたり 128 に制限するようになりました** (1 つのキー範囲で読むテーブルは 8 ではなく 4 になります)。
+- **最も大きなテーブル (またはテーブルの部分) から先に開始するようになりました** (*Tables in parallel* が 1 より大きい場合)。
+- **Full Load が使う CPU とメモリが大きく減り、開く Aurora DSQL の接続も減りました。**
+- **MySQL: Full Load のリーダーセッションと CDC のカタログの読み取りが `net_write_timeout = 600` を設定するようになりました** (パラメータグループの値より優先されます)。そのため、Aurora DSQL が遅い間に止まったリーダーが 60 秒で切断されることはなくなりました。
+- **Drop & reload は、二次インデックスを行より先に空のテーブルに作成し**、その構築を最大 10 分待ちます。
+- **ほかのテーブルのロード中に、インデックスのステートメントを実行しなくなりました。** 残りのインデックスを発行する前に実行が終わった場合、ステップは *Secondary indexes not created yet (N table(s))* とともに Failed のままになり (データの欠落はありません)、**Retry unfinished tables** はそれらのインデックスだけを発行します。
+- **Data Migration ステップに、Aurora DSQL による二次インデックスの構築が表示されるようになりました**。失敗した `UNIQUE` の構築は、カットオーバーの前に直すべき制約の欠落として表示されます。
+- **二次 `UNIQUE` インデックスが拒否した行は隔離され、テーブルの残りはロードされるようになりました。** そのような重複はソースで取り除くか、隔離された行を受け入れてください。
+- **Evaluation の `TOO_MANY_INDEXES` と `TOO_MANY_KEY_COLUMNS` の項目が、この順序を説明するようになりました:** インデックスには長すぎる値は、その行の INSERT を失敗させます (隔離されるか、CDC ではデッドレターになります)。
 
 ### 修正
 
-- **名前に `%` を含むテーブルと列を、Full Load がロードするようになりました。** 以前はそのような名前でロードが失敗するか (`pct%off`)、`%` が 1 つ少ない名前で Aurora DSQL に届き (`x%%y` が `x%y` として)、その行が未定義の列 (`42703`) として隔離されていました。Validation はまだそのような名前に対応していません (既知の問題を参照)。
-- **MySQL 8.0 以降の `GEOMETRYCOLLECTION` 列を、ほかの空間型と同じように評価し、変換するようになりました。** MySQL 8.0 以降はこの型を `geomcollection` として報告しますが、どちらのステップもそれを認識していませんでした: Evaluation はその列について何の項目も出さない一方で、Schema Conversion はそのテーブルを変換できませんでした (UNSUPPORTED)。今は、ジオメトリの WKB を保持する `bytea` になり (`SPATIAL_TYPE`、MANUAL)、Full Load は CDC が届けるのと同じ形でそれを書き込みます。
+- **名前に `%` を含むテーブルと列を、Full Load がロードするようになりました。** Validation はまだそのような名前に対応していません (既知の問題を参照)。
+- **MySQL 8.0 以降の `GEOMETRYCOLLECTION` 列を、ほかの空間型と同じように評価し、変換するようになりました** (`SPATIAL_TYPE`、MANUAL)。以前はそのテーブルが UNSUPPORTED でした。
 
 ### 既知の問題
 
-- **名前、または列の名前に `%` を含むテーブルでは、Validation が失敗することがあります**。Full Load はそのようなテーブルをロードするようになりましたが、Validation のページ単位のステートメントは引き続き `%` をプレースホルダーとして読みます。そのようなテーブルは、カットオーバーの前に自分で比較してください。
+- **名前、または列の名前に `%` を含むテーブルでは、Validation が失敗することがあります。** そのようなテーブルは、カットオーバーの前に自分で比較してください。
 
 ### スクリプト
 
-- **`scripts/measure_performance.py full-load` が、テーブルのワーカー自身の書き込み経路を数えるようになりました。** OCC のリトライ (`OC000` と `OC001` を分けて数えるようになりました) と `write_rtt_ms` (各 INSERT の実行時間) は、ワーカーから得た値です: 以前のバージョンのレポートは、どちらも測っていなかったため *OCC 0* と表示し、`write_rtt_ms` もありませんでした。それらの数値をこのバージョンのものと比べないでください。レポートには、分の境界にそろえた時間ウィンドウ、SQLSTATE ごとのリトライ、バッチと INSERT のレイテンシ、開いた接続・再接続・エラーの後も保持した接続の数、フェーズごとの時間、開始の順序、進行中のバッチの上限、各テーブルの区間と実行単位、インデックスの構築時間と開始から終了までの時間が加わりました。また、コマンドは実行の後、Aurora DSQL のインデックスの構築を最大 30 分待ちます (`--wait-index-builds 0` で待ちません)。
-- **新しいオプション:** `--wait-sys-jobs` は実行の前に Aurora DSQL のバックグラウンドジョブ (たとえば以前のコピーの DROP) を待ち、`--cdc-mode` は CDC スタックなしで Full load + CDC の実行と同じようにロードし (開始位置を記録し、MySQL のテーブルを別々のスナップショットで読む部分に分けることがあります)、`--inventory-order`、`--range-in-flight`、`--in-flight-budget`、`--indexes-after-load` は 1 つのイメージで A/B 比較の各条件を設定します。`--reader-shards` を指定しない場合はローダーの既定 (自動) を意味するようになり、`--cdc-mode` なしでは MySQL のテーブルの区間を 1 つのセッションで読みます。`deploy/run_measure_on_fargate.sh` では、`off`、`on`、`keep`、`composite` のバリアントが `--reader-shards 1` を、`shardN` が `N` を、新しい `auto` のバリアントが `0` を渡し、使い方の説明に、スクリプトが必要とする `TARGET_ENDPOINT` を記載しました。
-- **`scripts/release_gate.py --roundtrip` がバルクローダーでも行をロードするようになりました**: NULL、マルチバイトのテキスト、`pct%off` 列を含む 5 行をロードして値ごとに読み戻し、1 つでも一致しなければ失敗します。
+- **`scripts/measure_performance.py full-load` が、テーブルのワーカー自身の OCC のリトライと書き込みのレイテンシを測るようになりました**。以前のバージョンの *OCC 0* をこのバージョンの数値と比べないでください (`--reader-shards` を指定しない場合は自動を意味するようになりました)。
+- **`scripts/release_gate.py --roundtrip` がバルクローダーでも行をロードするようになりました。**
 
 ### ドキュメント
 
-- **マニュアルが、何をすべきかから始まるようになりました。** 英語・韓国語・日本語のいずれでも、各章は結論で始まり、表か短い箇条書きが続き、ユーザーに不要な実装の詳細は削除しました。CDC のためのソースの前提条件には専用の節ができ ([§1.6](docs/manual/ja/01-setup.md#16-cdc-のためのソース準備))、13.10 *0.1.561 からのアップグレード* は削除しました (v0.1.562 のアップグレードの注意には、その本文が残っています)。
-- **Full Load のパフォーマンスとチューニングの記述が、新しい既定と上記の実測に従うようになりました:** 第 3 章と第 7 章、[パフォーマンスの付録](docs/manual/ja/12-performance-test-results.md) (16 vCPU での実行が以前の表を置き換えました。以前の表の *OCC 0* は何も測っていませんでした)、README の設定の行、デプロイガイドのタスクのサイジングです。
-- **README、デプロイガイド、マニュアルが、Settings → *Activity log* (*Log level*、*Mirror to CloudWatch Logs*) と `EnableActivityLogCloudWatch` パラメータを示すようになりました。** また、有効な Fargate の CPU / メモリの組み合わせを示し (4096 MiB は `ContainerCpu` 512、1024、2048 で使え、4096 CPU にはメモリ 8 GB 以上が必要です)、同梱されない `.env.example` の代わりに、リポジトリのルートにある git 管理外の `.env` を説明します。
+- マニュアル、README、デプロイガイドは英語・韓国語・日本語のいずれでもこれらの変更に従い、13.10 *0.1.561 からのアップグレード* は削除しました。
 
 ### アップグレードの注意
 
-- **アプリスタック: イメージのみの更新で十分です。** `deploy/cloudformation.yaml` は既定のイメージだけが変わり、IAM の変更はありません。シンクプラグインも変わらない (v54) ため、CDC インフラの再デプロイは不要です。実行中のジョブは先に終えるか止めてください: タスクの置き換えでジョブは終了します。
-- **再実行は新しい既定を使います。** 次の Full Load の実行やリトライでは、推定 5,000,000 行以上で先頭のキー列が整数のテーブルを主キーの区間に分けて読み (*Tables in parallel* が 1 より大きい場合)、進行中のバッチを区間あたり最大 4 に保ちます。以前のようにすべてのテーブルをリーダー 1 つで読むには、*Reader shards per large table* を `1` (または `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS=1`) に設定してください。自分で設定した値はそのまま使われるようになり (*Tables in parallel* 16 での `8` は 2 区間で読んでいましたが、今は 8 区間で読みます)、MySQL ソースの Full load only では、以前はテーブル全体をリーダー 1 つで読んでいたところを、今はテーブルの区間を 1 つのセッションで読みます。
-- **実測した速度を得るには、より大きなタスクが必要です。** 既定のタスク (`ContainerCpu` 512) は評価用です。大規模な実行では、有効な `ContainerMemory` とともに 4–16 vCPU を割り当て、*Tables in parallel* をその vCPU 数に設定してください。本番トラフィックを処理しているソースでは 2〜4 から始めてください ([§7.2](docs/manual/ja/07-performance-and-tuning.md#72-並列度のチューニング))。
-- **PostgreSQL: 既定で、大きなテーブルが複数のプロセスで同時に読まれることがあります。** それらのプロセスはエクスポートした 1 つのスナップショットを共有し、そのスナップショットは最後のプロセスが終わるまで保持されます。そのテーブルに対するソースの読み取り速度は最大で *Tables in parallel* 倍になります (リーダーは全体で引き続き最大 *Tables in parallel* 個で、これにスナップショットを保持するセッションが加わります)。本番トラフィックを処理しているソースでは、*Tables in parallel* を 2〜4 に保ち、ソースを観察してください ([§7.3](docs/manual/ja/07-performance-and-tuning.md#73-ソースへの負荷を最小化する))。
-- **Drop & reload は、二次 `UNIQUE` インデックスに違反する行を隔離するようになりました**。そのため、ソースにそのような重複があるテーブルは、隔離された行を残して終わります (ソースで取り除くか、隔離を受け入れてください)。以前はそれらの行をロードし、インデックスは構築されないままでした。また、最初の行の前に、インデックスの構築を最大 10 分待ちます。
-- **`GEOMETRYCOLLECTION` 列を持つ MySQL 8.0 以降のテーブルは、復元したセッションでも変換されるようになりました:** 以前のバージョンでターゲットに作成されなかった場合は、Schema Conversion で適用してからロードしてください ([§3.7](docs/manual/ja/03-full-load.md#37-再開可能性))。手で書いたそのテーブルのターゲット DDL はそのまま残ります。
-- **v0.1.576 以前に戻すと、二次インデックスを持つテーブルを作り直した Full Load (たとえば Drop & reload) や、インデックスを作成し終えていないテーブルを残した Full Load は失われます。** その記録は今、それらの構築、またはまだ作成していないインデックスを保持しており、古いバージョンはそれを読めません: Fargate のアプリはその記録をスキップし (コンテナのログに *Ignoring unreadable job snapshot* と記録されます)、それとともにその Full Load の進捗、**Retry unfinished tables**、Start CDC に必要な開始位置も失われます。一方、ジョブをローカルの SQLite ファイルに保存するアプリ (単一の EC2 ホスト、またはローカルでの実行) は、そのファイルを別の場所に移すまで起動しません。古いバージョンは、`DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS` が `0` または `8` より大きい場合も起動しません。保存済みのセッションには影響がなく、以前のバージョンの記録はこれまでどおりこのバージョンで読み込め、もう一度このバージョンに上げると (そのファイルを元の場所に戻した状態で)、記録は元のまま見つかります。
+- **アプリスタック: イメージのみの更新で、IAM の変更はなく、シンクプラグインも変わらない (v54) ため、CDC インフラの再デプロイは不要です。** 実行中のジョブは先に終えるか止めてください。
+- **再実行は新しい既定を使います:** 以前のようにすべてのテーブルをリーダー 1 つで読むには、*Reader shards per large table* を `1` (`DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS=1`) に設定してください。
+- **大規模な実行では、タスクに 4–16 vCPU を割り当て、*Tables in parallel* をその vCPU 数に設定してください。** 本番のソースでは 2〜4 から始めて、ソースを観察してください ([§7.3](docs/manual/ja/07-performance-and-tuning.md#73-ソースへの負荷を最小化する))。
+- **`GEOMETRYCOLLECTION` 列を持つ MySQL 8.0 以降のテーブルが以前のバージョンでターゲットに作成されなかった場合は**、Schema Conversion で適用してからロードしてください。
+- **v0.1.576 以前に戻すと、二次インデックスを持つテーブルを作り直した Full Load や、インデックスをまだ作成していない Full Load は、その CDC の開始位置とともに失われます** (単一の EC2 ホストまたはローカルでの実行では、SQLite のジョブファイルを別の場所に移すまでアプリが起動しません)。また、古いバージョンは `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS` が `0` または `8` より大きい場合は起動しません。
 
 ## v0.1.576
 
@@ -657,45 +559,37 @@ Full Load は、既定で大きなテーブルを主キーの区間に分けて�
 
 ### 追加
 
-- **Evaluation がソースのサーバー設定を読み取り、Evaluation 画面の *Source server settings* に一覧するようになりました。** MySQL: `sql_mode`、`time_zone`、`explicit_defaults_for_timestamp`、`auto_increment_increment` を含む 12 個の GLOBAL 値と、パラメータグループの `init_connect` がアプリケーションのセッションに設定する `time_zone` と `sql_mode` です (`init_connect` の文そのものは保存しません)。PostgreSQL: 新しいセッションが受け取る `TimeZone` と、`ALTER DATABASE` / `ALTER ROLE` による各 `TimeZone` の既定値です。移行ユーザー自身の既定値はそれと分かるように示し、ソースの既定値とはみなしません。新しい権限は不要で、テーブルは読みません。PostgreSQL ソースでは、カタログを読むたびに (Evaluation と、Schema Conversion でのソースの再読み取り) 短い接続が 1 つ増えます。ダウンロードするレポートにはこの一覧は含まれません: 各項目が、判定する値を引用します。
-- **MySQL の新しい項目 (MANUAL): `SQL_MODE`、`EXPLICIT_DEFAULTS_FOR_TIMESTAMP`、`AUTO_INCREMENT_STEP`。** `SQL_MODE` は、`ONLY_FULL_GROUP_BY` のないモード (ビューやクエリが、グループ化も集約もしない列を選択でき、Aurora DSQL はこれを `42803` で拒否します) と、`ANSI_QUOTES` / `PIPES_AS_CONCAT` (アプリケーションの SQL が Query Converter にとっては別の意味になります) をフラグ付けします。`init_connect` がアプリケーションのモードを設定している場合はそのモードを判定し、`REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', '')` のように計算するモードも対象です。ツールが評価できないモードは、アプリケーションのユーザーで `SELECT @@SESSION.sql_mode` を実行して確認できるよう、項目に示されます。`EXPLICIT_DEFAULTS_FOR_TIMESTAMP` (`OFF`) は、MySQL が NULL の書き込みを現在時刻に変え、Aurora DSQL がそれを拒否する (`23502`) `TIMESTAMP NOT NULL` 列を一覧します。`AUTO_INCREMENT_STEP` は、`AUTO_INCREMENT` キーを持つソースで 1 より大きい `auto_increment_increment` をフラグ付けします。Aurora DSQL ではそれらの identity 列は 1 ずつ増えます。
-- **Aurora DSQL で通常のキーとして作成されるキーに対する、PostgreSQL の新しい項目 (MANUAL): `PG_DEFERRABLE_KEY` と `PG_TEMPORAL_KEY`。** `DEFERRABLE` の主キーや一意キーは Aurora DSQL では即時に検査されるため、キーの値を入れ替えたり番号を振り直したりするトランザクションや複数行の UPDATE は、Aurora DSQL では失敗することがあります。この項目は CDC についても警告します: `REPLICA IDENTITY DEFAULT` のままのテーブルの `DEFERRABLE` の主キーは、キーを `NOT DEFERRABLE` で作り直すかテーブルを `REPLICA IDENTITY FULL` に設定する (生成列を持つ PostgreSQL 18 では不可) まで、CDC の前提条件チェックで失敗と判定されます (Full load + CDC では Full Load の前に)。PostgreSQL 18 の `WITHOUT OVERLAPS` キーは、重なりを禁じる規則なしで同じ列に作成されます。そのような主キーについては、大きなテーブルをロードする前にソースでそのキーの列に btree インデックスを作るよう注記が勧め (ないと、Full Load と Validation の各ページがテーブルの残りをスキャンしてソートします)、インデックスができた後は、Schema Conversion がターゲット用に書き込むその重複を示して、テーブルのターゲットスクリプトから削除するよう伝えます。
-- **Schema Conversion のソース DDL のペインが、このリリースで読み取るようになった PostgreSQL の句を、ソースが宣言するとおりに表示します:** `EXCLUDE`、`WITHOUT OVERLAPS`、`NULLS NOT DISTINCT`、`DEFERRABLE`、`MATCH FULL`、`NOT ENFORCED`、`PERIOD`、`NOT NULL ... NOT VALID` です。AI アシスタントもそれらを参照するため、アシスタントが書くターゲットのステートメントは、変換が保持するものを同じように保持します。
+- **Evaluation がソースのサーバー設定を *Source server settings* に一覧します (新しい権限は不要です)。**
+- **新しい項目 (MANUAL): MySQL の `SQL_MODE`、`EXPLICIT_DEFAULTS_FOR_TIMESTAMP`、`AUTO_INCREMENT_STEP` と、PostgreSQL の `PG_DEFERRABLE_KEY`、`PG_TEMPORAL_KEY`。** CDC では、前提条件チェックで失敗と判定されないよう、`DEFERRABLE` の主キーを `NOT DEFERRABLE` で作り直すか、テーブルを `REPLICA IDENTITY FULL` に設定してください (生成列を持つ PostgreSQL 18 では不可)。
+- **このリリースで読み取る PostgreSQL の句が、Schema Conversion のソース DDL のペインと AI アシスタントのコンテキストに含まれるようになりました。**
 
 ### 変更
 
-- **時計のデフォルトがソースのタイムゾーンで計算されるようになり、Evaluation は UTC でないソースを判定します (`SOURCE_TIME_ZONE`、MANUAL)。** Full Load と CDC は MySQL の `DATETIME` や PostgreSQL の `timestamp` の壁時計をそのままコピーします (マニュアルには `DATETIME` を UTC として扱うと書かれていましたが、実際にそう扱われたことはありません)。しかし Aurora DSQL のセッションは別のタイムゾーンを設定しない限り UTC で動作するため、変換した時計のデフォルトでは、Asia/Seoul のソースで新しい行の時刻が移行した行より 9 時間遅れていました。ソースのタイムゾーン (MySQL の `time_zone` または `init_connect` が設定するもの、PostgreSQL の `TimeZone`) が UTC 以外の場合、MySQL の `DATETIME` / `DATE` / `TIME` 列と PostgreSQL の `timestamp` / `date` / `time` 列の時計のデフォルトは、そのタイムゾーンで書き込まれるようになりました (`now() AT TIME ZONE 'Asia/Seoul'`、固定オフセットなら `(now() AT TIME ZONE 'UTC') + INTERVAL '+09:00'`)。MySQL の `TIMESTAMP DEFAULT (CURDATE())` は、MySQL と同じく、そのタイムゾーンでその日が始まる時点を保存します。その他の `TIMESTAMP` / `timestamptz` のデフォルトと `UTC_TIMESTAMP()` は変わりません。`SOURCE_TIME_ZONE` は、そのタイムゾーンで書き込んだ列とビュー、書かれたまま引き継ぐ PostgreSQL の時計のデフォルトとビュー (時計の演算など)、そしてアプリケーション向けの `SET TIME ZONE` 文を示します。タイムゾーンを判別できない場合と、UTC の PostgreSQL ソースに独自のタイムゾーンが異なるロールがある場合は、アドバイザリー項目になります。
-- **ソースのタイムゾーンが UTC 以外の場合、MySQL のビューは、Aurora DSQL のセッションがどのタイムゾーンで動作していても MySQL と同じ行を返すようになりました。** `NOW()`、`CURDATE()`、`CURTIME()`、`SYSDATE()` (翻訳されるようになりました) はそのタイムゾーンの時計を読み、`TIMESTAMP` 列とは、そのタイムゾーンで指す時点として比較されます。`FROM_UNIXTIME()` と、`TIMESTAMP` の日付・時刻・テキスト (`DATE()`、`HOUR()`、`DATE_FORMAT()` ...) も、別のビューを通した場合も含めて、そのタイムゾーンで読まれます。`TIMESTAMP` を `DATETIME` 列や日付文字列と比較する場合は、引き続きセッションのタイムゾーンに従います。PostgreSQL のビューは書かれたまま引き継ぎます。
-- **tzdata がリンクとして定義する名前で指定されたソースのタイムゾーンは、リンク先のタイムゾーンとして書き込まれるようになりました** (`US/Eastern` は `America/New_York`、`Asia/Calcutta` は `Asia/Kolkata`、`Japan` は `Asia/Tokyo` として)。対象は時計のデフォルト、MySQL のビュー、`SET TIME ZONE` の助言で、MySQL のビューや Query Converter のステートメントの `CONVERT_TZ()` にリテラルで書かれたリンクの名前も同様です。そのため、変換した SQL は、ターゲットが古い名前を知っているかどうかに左右されません。`SOURCE_TIME_ZONE` はソース自身の名前を引用します。`CONVERT_TZ(..., 'CET')`、および `MET`、`EET`、`WET` は、そのタイムゾーンの夏時間を保つようになりました。以前は Aurora DSQL がこれらの名前を固定の略称として読んでいました (`CET` は 1 年中 +01:00)。
-- **Full Load は、MySQL のゼロの日付や不正な日付を、行を隔離する代わりに同梱の CDC コネクタと同じ値で書き込むようになり、Validation もソースを同じように扱って比較します。** ゼロの日付 (`'0000-00-00'`、または年・月・日のいずれかがゼロ) は、列が NULL を許せば NULL、そうでなければ列のリテラルの DEFAULT か `1970-01-01` になります。その月にない日 (`ALLOW_INVALID_DATES` で保存された `'2020-02-31'`) は `1970-01-01` に、ゼロの `TIMESTAMP` は `1970-01-01 00:00:00` UTC になります。そうした値があった各テーブルには、列ごとの件数を記した WARNING 行がアクティビティログに 1 行残り、そうした値だけがソースと異なるテーブルは一致と判定されます。主キーや一意インデックスの列にあるそうした値は保存されたままになる (置き換えると、別々の行が 1 つのキーに重なるため) ので、その行は引き続き隔離され (`22008`)、Validation がそれを報告します: Full Load の前に、ソースでそれらの行を修正してください。新しい `ZERO_DATES` 項目 (MANUAL) は、`sql_mode` やゼロの DEFAULT によってそうした日付が入りうるソースをフラグ付けし、日付列、キーと一意キーの列、テーブルごとの件数を数えるクエリ、変更すべきアプリケーションの SQL (`deleted_at = '0000-00-00 00:00:00'`、`deleted_at = 0`) を示します。
-- **CDC が運べない型の列を主キーに持つ PostgreSQL のテーブルは、CDC の前提条件チェック "Every column's type can be carried by CDC" で止められるようになりました** (`isn` の型、pgvector の `vector`、`tsvector` ...)。Full load + CDC ではその Full Load の前に止められ、Evaluation の `CDC_UNCARRYABLE_COLUMN` がその理由を伝えます。CDC はその列を各変更のキーから外していました: 複合キーでは、すべての DELETE が他のキー列を共有するターゲットの行をすべて削除し、何もデッドレターにならず、挿入と更新はデッドレターになっていました。そのようなテーブルは移行から外して別の Full load only の移行で移すか、ソースでその列の型を変えてください。Schema Conversion で主キーをその列を含まないものに変えたテーブルは止められません。
-- **より新しいバージョンが保存したセッションは、破棄されずに、このバージョンが知らないフィールドを除いて復元されるようになりました** (たとえばイメージのロールバックの後)。ログには除いたフィールドの名前が記録され、その値は記録されません。v0.1.574 以前は、引き続きそのようなセッションを破棄します (アップグレードの注意を参照)。
+- **UTC でないソースでは、タイムゾーンを持たない日付・時刻の列の時計のデフォルトをそのタイムゾーンで書き込み、MySQL のビューは MySQL と同じ行を返します (`SOURCE_TIME_ZONE`、MANUAL)。** アプリケーションがすべての接続で、この項目が示す `SET TIME ZONE` を実行するようにしてください。
+- **tzdata のリンクの名前 (`US/Eastern`) はリンク先のタイムゾーンとして書き込まれ、`CET`、`MET`、`EET`、`WET` を指定する `CONVERT_TZ()` は夏時間を保ちます。**
+- **Full Load は、MySQL のゼロの日付や不正な日付を持つ行を隔離せず、CDC と同じ値で書き込み、Validation も同じように扱って比較します (`ZERO_DATES`、MANUAL)。** キーや一意の列にあるそうした日付では引き続き行が隔離されるため、先にソースで修正してください。
+- **CDC が運べない型を主キーに持つ PostgreSQL のテーブルは、CDC の前提条件チェックで止められます (その DELETE が、何も表示せずに他の行まで削除することがありました)。** そのようなテーブルは別の Full load only の移行で移してください。
+- **より新しいバージョンが保存したセッションは、破棄されずに、このバージョンが知らないフィールドを除いて復元されます。**
 
 ### 修正
 
-- **`sql_mode` に `ANSI_QUOTES` を含む MySQL ソースで、ビューが文字列定数に変換されなくなりました。** ツールの MySQL ソースのセッションはソースの GLOBAL の `sql_mode` を引き継いでいたため、`ANSI_QUOTES` ではビュー本体が二重引用符で囲んだ名前で読み取られ、変換はそれを文字列とみなしていました (`"orders"."id"` が `'orders'.'id'` になり、警告なしに AUTO と判定されていました)。また `SHOW GRANTS` を誤って読み (`SOURCE_VISIBILITY` が存在しないギャップを報告することがありました)、`PAD_CHAR_TO_FULL_LENGTH` によって Full Load と Validation のチェックサムで `CHAR` の値が空白で埋められていました。すべての MySQL ソースのセッションが `SET time_zone = '+00:00', sql_mode = 'ALLOW_INVALID_DATES'` を実行するようになりました (セッションの設定で、ソースには何も書き込みません)。`ALLOW_INVALID_DATES` により、その月にない日をキーに持つテーブルも読み取れます。
-- **テーブルの `CREATE TABLE` を失敗させていた MySQL の時計のデフォルトが変換されるようになりました:** `DATETIME`、`TIMESTAMP`、`DATE`、`TIME`、`CHAR`、`VARCHAR`、`TEXT` 列の `DEFAULT (CURTIME())` と、`TIMESTAMP(n)`、`DATE`、`TIME` 列の `NOW(n)` / `CURRENT_TIMESTAMP(n)` です (`+ INTERVAL` の前にある場合も含みます)。`CHAR`、`VARCHAR`、`TEXT` 列の時計のデフォルトは、MySQL が保存するテキストを、MySQL の形式とソースのタイムゾーンで保存するようになりました。以前は時計を PostgreSQL のテキストとして UTC で保存しており、`VARCHAR(20)` には長すぎました。`DATETIME DEFAULT (CURRENT_TIMESTAMP + INTERVAL 30 DAY)` は、何の表示もなく失っていた interval を保つようになり、複合単位 (`HOUR_MINUTE`) や小数の量を使う時計の演算は、`CREATE TABLE` を失敗させたり別の意味で書き込まれたりする代わりに、注記とともに破棄されます。
-- **日付をゼロの日付やその月にない日と比較する MySQL のビューや Query Converter のステートメントは、MANUAL になりました** (ビューでは `VIEW_NOT_CONVERTED`)。注記がそのリテラルを示します。以前は、Aurora DSQL が拒否する SQL のまま AUTO と判定していました (ビューの `CREATE VIEW` は適用時に `22008`、`deleted_at = 0` では `42883`)。対象は `=`、`<>`、`<`、`>`、`IN`、`BETWEEN`、`CASE`、`NULLIF`、`GREATEST` / `LEAST`、`DATE '...'` / `TIMESTAMP '...'` のリテラル、そして数値の 0 で、注記は `IS NULL` か、Full Load が書き込んだ値を使うよう勧めます。
-- **別のビューを読む MySQL のビューが、そのビューの列の型で変換されるようになりました**。テーブルを読むビューと同じです: そのビューを通したバイナリ列の `LENGTH()`、`CHAR` 列の空白埋め、バイナリの `LIKE` はテーブルを読む場合と同じように変換され、Evaluation と Schema Conversion の MANUAL の注記が減ります。
-- **1 列の `DATE` または `DATETIME` の主キーにその月にない日を持つ MySQL のテーブルを、Validation がページ単位で読み進めるようになりました。** 以前は最初のページからテーブルを読み直した後、WARNING とともにテーブル全体を 1 つのステートメントでチェックサムしていたため、大きなテーブルではジョブの無進捗の上限を超えることがありました。
-- **主キーが整数でも UUID でもないテーブルや、主キーのないテーブルで、Full Load が隔離したすべての行を数えるようになりました。** そのようなテーブルの隔離行は、テーブルの件数でもエラーログとアクティビティログでも、すべて 1 行として数えられていたため、系統的なデータエラーのあるテーブルを止める隔離の上限 (1,000 行) が、そのようなテーブルを止めることはありませんでした。今は止めます。
-- **PostgreSQL の外部キーが、`MATCH FULL`、`DEFERRABLE` / `INITIALLY DEFERRED`、遅延可能なキーの `RESTRICT`、そして `ON DELETE SET NULL (col, ...)` / `SET DEFAULT (col, ...)` の列リストを保持するようになりました。** 以前は `NOT DEFERRABLE MATCH SIMPLE` として、列リストなしで (v0.1.432 以降。それより前のバージョンは `NO ACTION` と書いていました) 作り直していたため、カットオーバー後は、親より先に子を書き込むトランザクションが拒否され、ソースが拒否する一部だけ NULL のキーが受け付けられ、親行を削除すると、ソースではリストにある列だけを設定するところ、すべてのキー列が設定されていました。孤立行のカウントは `MATCH FULL` のキーが一部だけ NULL の行を孤立行として扱うようになり、`FK_PRESERVED` と Schema Conversion の注記は保持した句を示し、複合の `MATCH FULL` キーの列を 1 つ除外すると、そのキーの検証が失敗し、その後の書き込みが拒否される (`23503`) と警告します。MySQL のキーは変わりません。
-- **PostgreSQL 18 の `NOT ENFORCED` の外部キーは作成されなくなり、`FOREIGN KEY ... PERIOD` を持つデータベースを評価できるようになりました。** `NOT ENFORCED` のキーは Aurora DSQL で作成されてそこで強制され、ソースが受け付ける書き込みを拒否していました。今は `PG_FK_NOT_ENFORCED` に一覧され、対応は不要です。`PERIOD` のキーはデータベース全体の Evaluation を失敗させていました。Aurora DSQL には `PERIOD` がないため、そのようなキーは作成されず、強制されるキーは `PG_FK_PERIOD` (MANUAL) と判定されます: アプリケーションで強制してください。
-- **パーティションテーブルを参照する PostgreSQL の外部キーは、親に対して 1 回だけ一覧され、作成されるようになりました。** PostgreSQL がパーティションごとに保持するコピーも `FK_PRESERVED` に一覧されて追加されていましたが、Aurora DSQL には作られることのないパーティションを対象としていたため、外部キーの適用でそれぞれ失敗していました。
-- **PostgreSQL の `UNIQUE ... NULLS NOT DISTINCT` が保持され、`EXCLUDE` 制約のインデックスが、何も強制しない通常のインデックスとして作成されることはなくなりました。** `NULLS NOT DISTINCT` (PostgreSQL 15+) がなかったため、ターゲットは、ソースが拒否する NULL のキーを持つ行をいくつでも受け付けていました。そのようなインデックスの列を除外すると、NULL どうしが衝突する (`23505`) と警告するようになりました。Aurora DSQL が拒否する `EXCLUDE` 制約は `PG_EXCLUSION_CONSTRAINT` (MANUAL) と判定され、アプリケーションで強制するよう助言が付きます。そのインデックスがテーブルのインデックス上限に数えられることもなくなりました。
-- **`NOT NULL` が `NOT VALID` で追加された PostgreSQL 18 の列は `NOT NULL` なしで作成されるため、その NULL の行は、Full Load のたびに隔離される代わりにロードされます** (`PG_NOT_NULL_NOT_VALID`、MANUAL)。Aurora DSQL は後から `NOT NULL` を追加できません: 規則を保つには、Schema Conversion がそのテーブルを適用する前に、ソースでそれらの行に値を入れて制約を `VALIDATE` し、Evaluation を再実行してください。
-- **Evaluation の `CDC_UNCARRYABLE_COLUMN` と CDC の前提条件チェック "Every column's type can be carried by CDC" が、同梱の CDC コネクタが変更イベントから除く PostgreSQL の型を示すようになりました**。以前はそれらを運べるものとみなしていました (Evaluation では MANUAL の項目、チェックでは警告で、キー列は上記のとおりです)。対象は、`citext`、`hstore`、`ltree`、`isbn`、`geometry`、`geography` 以外の拡張機能の型 (pgvector の `vector` / `halfvec` / `sparsevec`、`cube`、`seg`、その他の `isn` の型、`lquery` / `ltxtquery`)、`pg_lsn`、`jsonpath`、`xid` / `xid8`、`reg*` 型、`txid_snapshot` / `pg_snapshot`、`cid` / `tid` / `aclitem`、multirange 型、独自に作成した composite 型と range 型、そしてこれらの配列とこれらに対するドメインです (チェックはこれらをカタログから読み取ります。Evaluation は、独自の composite 型の配列など、いくつかを見逃します)。CDC では、そのような列は CDC が挿入した各行で NULL (またはその DEFAULT) になり、更新では古い値のまま残り、何もデッドレターになりませんでした (DEFAULT のない `NOT NULL` の列では、すべての挿入と更新が `23502` で拒否されていました)。`PG_UNSUPPORTED_TYPE` は、Aurora DSQL での型にかかわらず、CDC がそのような列を運べないことを伝えるようになりました。
-- **`jsonb` にリモデリングした pgvector の `vector` / `halfvec` 列が Validation を通るようになりました。** Validation はそのテキストを比較しており、ソースでは `[1,2,3]`、ターゲットでは `[1, 2, 3]` となるため、NULL でないすべての行が不一致になり、CHECKSUM が Cut over を保留していました。`PG_UNSUPPORTED_TYPE` は、`vector` / `halfvec` (`jsonb` または `text`) と `sparsevec` (`text`) を名前で示して助言するようになりました。pgvector が検索パスにないスキーマにある場合も同様で、以前はその場合にユーザー定義型向けの助言を出していました。
+- **MySQL ソースのセッションがソースの GLOBAL の `sql_mode` を引き継がなくなり、`ANSI_QUOTES` でビューが文字列定数に変換されることはなくなりました。**
+- **`CREATE TABLE` を失敗させていた MySQL の時計のデフォルトが変換されるようになり、テキスト列のものは MySQL が保存するテキストを保存し、`+ INTERVAL` が何の表示もなく失われることはなくなりました。**
+- **日付をゼロの日付やその月にない日と比較する MySQL のビューと Query Converter のステートメントは、誤った AUTO ではなく MANUAL (ビューでは `VIEW_NOT_CONVERTED`) になり、別のビューを読むビューはそのビューの列の型で変換されます。**
+- **Validation は、日付のキーにその月にない日を持つ MySQL のテーブルをページ単位で読み進め、整数や UUID のキーがないテーブルも隔離の上限 (1,000 行) で止まります。**
+- **PostgreSQL の外部キーは `MATCH FULL`、`DEFERRABLE`、`SET NULL (col, ...)` の列リストを保持し、パーティションテーブルを参照するキーは 1 回だけ作成され、PostgreSQL 18 の `NOT ENFORCED` のキーは作成されず (`PG_FK_NOT_ENFORCED`)、`PERIOD` のキーは作成されず、Evaluation を失敗させることもなくなりました (`PG_FK_PERIOD`、MANUAL)。**
+- **PostgreSQL の `UNIQUE ... NULLS NOT DISTINCT` が保持され、`EXCLUDE` 制約は通常のインデックスとして作成されず、`PG_EXCLUSION_CONSTRAINT` (MANUAL) と判定されます。**
+- **`NOT VALID` で追加された PostgreSQL 18 の `NOT NULL` は付けずに作成されるため、その NULL の行がロードされます (`PG_NOT_NULL_NOT_VALID`、MANUAL)。** 規則を保つには、それらの行に値を入れ、ソースで制約を `VALIDATE` してから Evaluation を再実行してください。
+- **`CDC_UNCARRYABLE_COLUMN`、`PG_UNSUPPORTED_TYPE`、CDC の前提条件チェックが、CDC が変更イベントから除く PostgreSQL の型を示すようになりました。**
+- **`jsonb` にリモデリングした `vector` / `halfvec` 列は、NULL でないすべての行が不一致になることなく Validation を通るようになりました。**
 
 ### アップグレードの注意
 
-- **Evaluation を再実行してから、Schema Conversion を再実行してください。** 保存済みのセッションには、Evaluation を再実行するまで新しい設定も新しい項目も表示されません (`SQL_MODE`、`ZERO_DATES`、`EXPLICIT_DEFAULTS_FOR_TIMESTAMP`、`AUTO_INCREMENT_STEP`、`SOURCE_TIME_ZONE`。PostgreSQL ではさらに `PG_EXCLUSION_CONSTRAINT`、`PG_TEMPORAL_KEY`、`PG_DEFERRABLE_KEY`、`PG_FK_NOT_ENFORCED`、`PG_FK_PERIOD`、`PG_NOT_NULL_NOT_VALID` と、対象が広がった `CDC_UNCARRYABLE_COLUMN`)。それらが当てはまる場合は準備度スコアが下がることがあり、CDC の前提条件チェックが、以前は合格した PostgreSQL のテーブルを止めることがあります。`sql_mode` に `ANSI_QUOTES` を含む MySQL ソースは、保存されたビュー本体が二重引用符で囲んだ名前で読み取られているため、両方を再実行する必要があります。編集したターゲットスクリプトは、時計のデフォルトや外部キーも含めて、編集したテキストのまま残ります。
-- **以前のバージョンが適用したターゲットには、そのとき作成したものがそのまま残ります。当てはまるものは手作業で修正してください。** `EXCLUDE` 制約の通常のインデックスを削除してください (テーブルのインデックス上限に引き続き数えられます)。ソースが `NULLS NOT DISTINCT` と宣言する一意インデックスについて、同じ NULL のキーを繰り返す行がターゲットにないかを確認し (そうした行があるとインデックスの作成が失敗します)、その後インデックスを作り直してください。`MATCH FULL` や `DEFERRABLE` の句、または `SET NULL (col)` / `SET DEFAULT (col)` の列リストが欠けている外部キーは削除してから、Data Migration ステップで *Apply foreign keys* をクリックしてください (CDC マイグレーションではカットオーバー時): 名前がすでに存在するキーは適用済みとみなされます。PostgreSQL 18 の `NOT ENFORCED` のキーは削除してください。Aurora DSQL はそのキーを強制し、ツールはもう自身のキーとして数えません。Schema Conversion が今は異なる形で書き込む時計のデフォルトはそれぞれ `ALTER TABLE ... ALTER COLUMN ... SET DEFAULT` で設定し直し、異なる形で書き込むようになったビューはそれぞれ適用し直してください: UTC でないソースでは、`SOURCE_TIME_ZONE` がそのタイムゾーンで書き込むと一覧する時計のデフォルトと、時計や `TIMESTAMP` を読む MySQL のビューが対象で、どのソースでも、`CHAR`、`VARCHAR`、`TEXT` 列や `+ INTERVAL` を伴う `DATETIME` 列の時計のデフォルトと、`CONVERT_TZ()` が `CET`、`MET`、`EET`、`WET` を指定するビューも対象です。
-- **以前のバージョンがゼロの日付や不正な日付のために行を隔離した MySQL のテーブルは、再ロードしてください: アップグレードしても、それらの行はロードされません。** 主キーや一意インデックスの列にそうした日付を持つ行は、再び隔離されます。
-- **UTC でないソースでは、アプリケーションが Aurora DSQL へのすべての接続で `SET TIME ZONE` を実行するか、SQL にタイムゾーンを明示するようにしてください。** `SOURCE_TIME_ZONE` がその文を示します (`SET TIME ZONE 'America/New_York'`、固定オフセットなら `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE`)。Aurora DSQL のセッションは UTC で動作するため、これがないと、アプリケーション自身の `NOW()` と `CURRENT_DATE`、そして変換したビューで `DATETIME` と比較される `TIMESTAMP` が UTC に従います。
-- **その月にない日を持つ MySQL の行は、移行するかどうかにかかわらずどのテーブルでも、その行への最初の変更で CDC を停止させます。その行を修正することも、そのような変更です。** CDC の開始位置が記録される前 (Full load + CDC では Full Load の前、CDC only では Start CDC の前) に、それらの行を修正してください。後で修正した場合は、Start CDC の前に Drop & reload を選んで Re-run Full Load してください。すでにそこで停止した CDC には、より新しい開始位置が必要です。
-- **イメージを v0.1.574 以前にロールバックすると、このバージョンで Evaluation を実行した後に保存したセッションは破棄されます。** 対象は MySQL のすべてのセッションと、ソースの `TimeZone` または新しいキー・インデックス・列のフラグのいずれかを記録した PostgreSQL のセッションです。古いバージョンはそのセッションを新しく開始するため、その Evaluation、編集したターゲットスクリプト、除外ルール、Full Load のジョブや CDC スタックとの関連付けは失われ、次の保存で保存済みのセッションが上書きされます: そこで Evaluation と Schema Conversion を再実行してください。
-- **アプリスタック: イメージのみの更新で十分です。** テンプレートは既定のイメージだけが変わり、IAM の変更はありません。シンクプラグインも変わらない (v54) ため、CDC インフラの再デプロイは不要です。実行中のジョブは先に終えるか止めてください。タスクの置き換えでジョブは終了します。
+- **アプリスタック: イメージのみの更新で十分で、IAM の変更はなく、CDC インフラの再デプロイも不要です (シンクプラグイン v54)。** 実行中のジョブは先に終えるか止めてください。
+- **Evaluation を再実行してから、Schema Conversion を再実行してください (`ANSI_QUOTES` を含む MySQL ソースでは必須です)。**
+- **以前のバージョンが適用したターゲットには、そのとき作成したものがそのまま残ります:** `EXCLUDE` 制約の通常のインデックス、`NOT ENFORCED` のキー、`NULLS NOT DISTINCT` のインデックス、異なる形で書き込むようになった時計のデフォルトとビュー、新しい句が欠けている外部キー (削除してから *Apply foreign keys* をクリック。CDC マイグレーションではカットオーバー時) は、手作業で修正してください。
+- **MySQL: ゼロの日付や不正な日付のために行が隔離されたテーブルは再ロードし、その月にない日は、どのテーブルにあっても CDC の開始位置が記録される前に修正してください** (その行への最初の変更で CDC が停止します。後で修正した場合は、Start CDC の前に Drop & reload で再ロードしてください)。
+- **イメージを v0.1.574 以前にロールバックすると、このバージョンで Evaluation を実行した後に保存したセッションは破棄されます:** そこで Evaluation と Schema Conversion を再実行してください。
 
 ## v0.1.574
 
@@ -752,156 +646,61 @@ Full Load は、既定で大きなテーブルを主キーの区間に分けて�
 
 ## v0.1.571
 
-MySQL の `AUTO_INCREMENT` キーが既定で identity 列になり、Cut over は外部キーを数秒で追加して Aurora DSQL に検証させるようになり、sink プラグイン v54 は以前の sink が誤って (その多くは何の表示もなく) 書き込んでいた CDC の値を修正します。すでに進行中の移行では、このエントリの最後にあるアップグレードの注意の手順が必要です。
+MySQL の `AUTO_INCREMENT` キーが既定で identity 列になり、Cut over が追加する外部キーを Aurora DSQL が検証するようになり、sink プラグイン v54 は誤って書き込まれていた CDC の値を修正します。
 
 ### Evaluation と Schema Conversion
 
-- **準備度スコアが、ブロッカーを平均して覆い隠さなくなりました。** テーブルが 1,001 個あると最後の CREATE TABLE が適用時に失敗するのに、スコアは 100 (*Ready*) でした。データベース単位の制限 (テーブル 1,000 個、`public` を数えないスキーマ 10 個、またはビュー 5,000 個を超える場合。ターゲットにすでにあるものも数えます) は **Blocked** と表示して制限を明示するようになり、UNSUPPORTED のオブジェクトがあると成功を示すバンドは *Unsupported objects* になり、作業が必要なオブジェクトがある間はスコアが 99 以下にとどまります。
-- **Evaluation が、Schema Conversion と Schema Apply が拒否または変更するものを報告するようになりました。** Schema Conversion 自身のチェックを使うため、2 つのステップの判断が食い違わなくなります: バイナリまたは `bytea` の主キー (`BYTEA_KEY`)、63 バイトを超える名前や切り詰めると衝突する名前 (`IDENTIFIER_LENGTH`、`NAME_COLLISION`)、制約のない PostgreSQL の `numeric` (`numeric(18,6)` として格納)、式インデックス、PostgreSQL の部分インデックスと btree 以外のインデックス (hash や BRIN のインデックスを btree にするものは助言にとどまります) と既定以外の照合順序、Aurora DSQL がインデックスにできない型に対するインデックス、変換が削除する DEFAULT (`DEFAULT_DROPPED`。MySQL のゼロ日付を含む)、MySQL の `TIME` 列 (`TIME_TYPE`)、そして大文字小文字が混在した名前を引用符なしのアプリケーション SQL が見つけられなくなる MySQL データベース (`MIXED_CASE_IDENTIFIERS`: 名前を引用符で囲むか、Schema Conversion の前にソースで名前を変えてください。ターゲットでは決して変えないでください)。
-- **Aurora DSQL 上で別の種類のオブジェクトが占めている名前を、適用の前に報告します。** Aurora DSQL は 1 つのスキーマのテーブル・ビュー・インデックスを 1 つの名前空間に置くため、別の種類のオブジェクトがその名前を占めている間は、どちらの適用モードでもテーブルやビューを作成できません (以前の適用が残したものかもしれません)。Evaluation (*Names held on the target by another object*。エクスポートにも含まれます) と Schema Conversion (*Name held on the target by another object*) がそのオブジェクトを示し、解消の方法を伝えるようになりました。以前の Schema Conversion は、うまくいくはずのない Skip や Replace を提示していました。
-- **ビューを、その変換が実際に行うことで判定するようになりました。** MySQL のビューには、8 つの関数名の一覧ではなく変換自身の注記 (`VIEW_NOT_CONVERTED`) が付きます。この一覧は、変換が翻訳する呼び出しをフラグ付けし、書かれたまま残す呼び出しを見逃していました。変換が型を変える列を読む PostgreSQL のビューは MANUAL (`VIEW_REMODELLED_COLUMN`) となり、変更前と変更後の型を示します。
-- **PostgreSQL の行レベルセキュリティと独立したシーケンスを読み取るようになりました。** 行レベルセキュリティを持つテーブルは UNSUPPORTED (`PG_ROW_LEVEL_SECURITY`) です: Aurora DSQL にはこの機能がないため、指摘はアプリケーションで強制すべきポリシーを示し、ソースのユーザーがすべての行を読めるかどうかも伝えます。どの列にも所有されていないシーケンスは MANUAL の項目 (`PG_STANDALONE_SEQUENCE`) となり、それを引き継ぐ Aurora DSQL の `CREATE SEQUENCE` が付きます (次の値はシーケンス自体から読み、`RESTART` の後も同様です)。複数のテーブルが共有するシーケンスは、その呼び出し元を示します。失敗したカタログの読み取りは報告され (`PG_CATALOG_UNREAD`)、「なし」として読まれることはありません。
-- **Evaluation は、CDC が失う、または拒否するものをフラグ付けします:** CDC が運べない PostgreSQL の列 (`CDC_UNCARRYABLE_COLUMN`。CDC ステップと同じ文言)、CDC が外す DEFAULT のない `NOT NULL` 列 (その場合、そのテーブルへの CDC のすべての insert と update が `23502` で拒否されます)、パーティションテーブルのパーティション保守 (パーティションの削除、TRUNCATE、切り離し、アタッチは変更イベントなしに行を変えるため、cut over まで止めてください)、そして期間を表す MySQL の `TIME` です。
-- **指摘が、変換の実際の動作に従うようになりました。** Schema Conversion が型を変える PostgreSQL の enum・配列・`inet`・`money`・`xml`・範囲型・幾何型の列は、UNSUPPORTED ではなく MANUAL (元の型 → 新しい型) になり、`money` はすべての金額を保持できる `numeric(23,4)` になりました (`numeric(18,6)` は 10^12 以上の金額を拒否していました)。代わりになる型がない型は UNSUPPORTED のままです。FULLTEXT や SPATIAL のインデックスがあってもテーブルは UNSUPPORTED になりません: インデックスは出力されず (FULLTEXT のインデックスは、どの `MATCH … AGAINST` にも使われない btree になっていました)、失われる検索は MANUAL のギャップになります。何も値を生成しないキー (`BIGINT UNSIGNED`、複合キー) は、作業量に数えられるギャップです。`NO_PRIMARY_KEY` は、主キーを必要とするのは Aurora DSQL ではなくツールであることを伝え、昇格させる一意インデックスを示します。`OVERSIZED_LOB` は、大きな列が複数あるテーブルに対して Aurora DSQL の 2 MiB の行上限を示します。複数のデータベースにまたがる MySQL ソースは、MANUAL の作業ではなく助言です: Schema Conversion は各データベースをそれぞれのスキーマとして作成し (`db.table` は `schema.table` になります)、スキーマが 10 個を超える場合は代わりに *Blocked* の制限になります。
-- **実行を取り消せるようになり、ソースの読み取りが軽くなりました。** **Cancel evaluation** は次のテーブルで読み取りを止め (Start over でも実行中のものが取り消されます)、実行中は 2 回目の Run を拒否し、失敗または取り消された再実行は前回のレポートを残します。進捗をテーブルごとに表示するため (*Reading the source catalog: n of N tables*)、大きなスキーマの読み取りが 15 分の無進捗上限で打ち切られなくなりました (以前は何も表示しない 1 つのステップでした)。ソースは autocommit で読み取り、ロック待ちは最大 5 秒に制限するため、PostgreSQL ソースが読み取りの間ずっと、ビューが読むすべてのテーブルに共有ロックを保持することはなくなり (MySQL ソースのメタデータロックも同様です)、タイムアウトした待機は明確なメッセージとともに実行を失敗させます。読み取り中に削除されて作り直されたテーブルやビューは、読み直すか報告し (`CATALOG_CHANGED_DURING_READ`)、何も言わずに抜け落ちることはありません。
-- **不足している権限を報告します。** ソースが定義を返さなかったビューは MANUAL (`VIEW_DEFINITION_UNREADABLE`) となり、ユーザーが一覧できない MySQL のトリガー・イベント・ルーチンは `SOURCE_VISIBILITY` の項目になります。判定は、MySQL が適用するとおりの権限 (有効なロール、部分的な取り消し (partial revokes)、最も具体的なデータベース権限) で行います。
-- **Evaluation は、このセッションでテストした接続でのみ実行されます。** 再起動の後はソースのパスワードが失われているため、実行は数分経ってからドライバのエラーで失敗していました。今は Connect で接続のテストが通るまで、Run は通知とともに無効になります。
-- **オブジェクトが数千個あっても、オブジェクト一覧が速いままになりました。** 行の指摘は最初に開いたときに組み立て、各セクションは 1 ページに 50 オブジェクトを表示します (5,000 オブジェクトのレポートは描画に 25 秒かかっていましたが、今は 0.1 秒未満です)。名前の検索はルール ID にも一致し (`BYTEA_KEY` と入力すると、1 つの修正が当てはまるすべてのテーブルが一覧されます)、エクスポートには引き続きすべてのオブジェクトが載ります。
-- **ステップが完了すると、各ステップのヘッダーに次のステップ名を示す Next ボタンが表示されるようになりました**。Re-run の隣にあり、ページの上部からそのステップを開けます。内容の下にある Next ボタンもそのまま残ります。
-- **レポートが、何を対象にしたものかを示すようになりました。** すべてのエクスポートは、ソース (エンジンとアドレス。認証情報は含みません)、ターゲット、評価とエクスポートの日時、ツールのバージョン、準備度のバンドで始まります。ファイル名にはデータベースとエクスポートの日時が入り、テキストと HTML のエクスポートはオブジェクトを画面と同じ順序で一覧します。Connect が評価したものとは別のソースまたは Aurora DSQL クラスターを指しているときは、スコアがそのことを示します (*This report describes another source*、または *Readiness was assessed against another cluster*。後者では、データベース制限はそのクラスターのオブジェクトで数えられています)。更新はレポートに読み取ったソースを記録し直し、その実行中に完了した Evaluation を上書きすることはありません。
-- **名前にドットを含む PostgreSQL のテーブル** (`orders.v2`、あるいは `public` 内の `public.orders`) を、そのテーブル自身の列の型、identity、外部キーで読み取るようになりました (以前は `timestamptz` を `timestamp` として扱い、identity も失っていました)。
-- **MySQL の生成列は、指摘とソース DDL にその式を表示します** (以前の指摘は `SHOW CREATE TABLE` を見るよう案内していました)。ターゲットの列は PostgreSQL の式を追加するまで通常の列のままで、式を追加すると、どの移行タイプでも Full Load と CDC はその列を Aurora DSQL に任せます。
-- **MySQL の `AUTO_INCREMENT` キーは、既定で値の生成を続けるようになりました**。PostgreSQL の serial や identity のキーはすでにそうなっていました。Full Load と CDC はソース自身の id を書き込み、identity の同期がシーケンスをそれらの先へ進めます。`AUTO_INCREMENT` と異なる点が 3 つあり、変換の注記がそれを伝えます: キーへの明示的な `NULL` または `0` (列を省くか `DEFAULT` と書いてください)、`LAST_INSERT_ID()` (`RETURNING` を使ってください)、そしてアプリケーションが指定する id で、これはカウンターを進めません。`TINYINT(1)` のキーは `boolean` ではなく `bigint` の identity になります。`BIGINT UNSIGNED`、整数以外、または複合のキーと、**Composite key** に切り替えたテーブルは値の生成を持たず、ギャップとして判定されます。**Keep source PK** はテーブルごとに保存されます。
-- **PostgreSQL の生成されるキー:** `serial` のどの書き方 (`nextval` を囲むキャスト、遅延バインディングの形) でも identity を保ちます。シーケンスから値を得る `numeric` のキー (Oracle から移植したスキーマ) は、値の生成を失う代わりに `bigint` の identity になり、値が収まりえない場合にだけ損失と判定されます。書式化した `nextval` から値を得るテキストのキーは型を保ち、DEFAULT は削除されて注記に示されます (以前は Aurora DSQL が拒否するテキストの identity になっていました)。
-- **Aurora DSQL 上の名前。** ビューは引用符付きの名前で作成し、衝突するインデックス名は `<table>_<index>` になります (アップグレードの注意を参照)。名前を変えたインデックスは、Schema Conversion、Full Load、主キーのピッカーで同じです。最初の 63 バイトが一致する名前のテーブルとビューは、作成もロードもされないプレースホルダーになります。スキーマ 10 個の制限では既存のスキーマを作成済みとして数え、**Replace** の確認は削除するすべてのテーブルを示します (以前は 63 バイトを超える名前が抜けていました)。
-- **PostgreSQL のビュー、列の DEFAULT、生成式は、PostgreSQL が書いたとおりに Aurora DSQL へ届くようになりました。** SQL パーサーを通して書き直していたため、一部が黙って変わったり壊れたりしていました (`jsonb` のキーのキャストが式全体に移り、`date_part` と `CURRENT_TIME` は構文エラーになり、3 引数の `date_trunc` はタイムゾーンを失いました)。しかも、すべて *Automatic* と判定されていました。ビューに残る書き換えは変換された enum 型へのキャストだけで、これは text へのキャストになります (DEFAULT は、呼び出すものが Aurora DSQL にない場合は引き続き変更されます: 下の DEFAULT を参照)。ソースのペインには本来のテキストが表示されます。
-- **ビューは、そのビューが読むビューの後に作成されるようになり**、**Replace** は読む側のビューを先に削除します (名前の順で後ろにあるビューを読むビューは、2 回目の適用まで失敗していました)。
-- **インデックス:** PostgreSQL の部分インデックスは述語を保ちます (以前は述語が削除されたため、部分 UNIQUE インデックスがすべての行に対して一意性を強制していました)。Aurora DSQL がインデックスにできない型 (`json`、`jsonb`、`interval`、`timetz`) に対するインデックスは出力しなくなり、そのような型を含む主キーは UNSUPPORTED です (その CREATE TABLE は拒否されていました)。PostgreSQL の enum 列のインデックスは、UNIQUE のものも含めて抜け落ちなくなりました。
-- **DEFAULT:** `uuid_generate_v4()` と、pgcrypto のスキーマ修飾付きの `gen_random_uuid()` は、同じバージョン 4 の UUID を返す組み込みの `gen_random_uuid()` になります (以前は CREATE TABLE が失敗していました)。ほかの `uuid-ossp` の生成関数と `pg_catalog` 以外の関数は、復元方法の注記とともに削除されます。`jsonb` になる列の配列の DEFAULT は、空なら `'[]'::jsonb` になり、それ以外は削除されます (以前は CREATE TABLE が失敗していました)。キャストの DEFAULT は型名全体で判定します (以前は `0::double precision` が削除されていました)。
-- **MySQL のビューの関数を、MySQL が計算するとおりの形に書き換えるようになりました**。各形は MySQL 8.4 と PostgreSQL 17 で同じ行を使って確認しています: `YEAR()`、`HOUR()` などの日付部分は `EXTRACT`、`STDDEV` / `VARIANCE` は母集団の形 (以前は標本の形で書いていました)、`CAST(x AS CHAR)` は `text` (以前は `char(1)` でした)、`CAST(x AS UNSIGNED)` は `numeric(20)`、`CONCAT_WS` は NULL を飛ばす形、`GREATEST` / `LEAST` は NULL の引数に対して NULL を返す形、`LENGTH` はバイト数、`JSON_ARRAY` / `JSON_ARRAYAGG` は `JSON_BUILD_ARRAY` / `JSON_AGG`、`'+hh:mm'` オフセットの `CONVERT_TZ` はそのオフセットによる変換 (PostgreSQL は `'+09:00'` を 9 時間西の POSIX タイムゾーンとして読むため、`CONVERT_TZ(d, '+00:00', '+09:00')` は 18 時間ずれていました)、`DATE_FORMAT`、`STR_TO_DATE`、`FROM_UNIXTIME` の書式は指定子ごとの翻訳 (`TO_CHAR` / `TO_DATE`)、`NOW()`、`CURRENT_TIMESTAMP`、`CURTIME()` は MySQL と同じくセッションの時計をその精度に切り詰めたもの (`DATE_TRUNC('second', LOCALTIMESTAMP)`)、そしてリテラルのパスに対する `->>` です。ビューに保存された `SELECT` の修飾子 (`STRAIGHT_JOIN`、`HIGH_PRIORITY`、…) は省きます (以前はその CREATE VIEW が失敗していました)。全体の一覧は[第 2 章](docs/manual/ja/02-evaluation-and-schema-conversion.md)にあります。
-- **忠実な形がないものは、Automatic と判定せずに報告します:** 翻訳されずに残る呼び出し (`FIND_IN_SET`、`SUBSTRING_INDEX`、`JSON_SET`、ストアド関数)、Aurora DSQL のパターンがない書式指定子 (`%U`、`%V`、…)、Aurora DSQL がたどれない JSON パス、比較や並べ替えに使う JSON 値、`FLOAT` の `MOD`、列に対する `STR_TO_DATE` (MySQL が NULL を返すところで Aurora DSQL はエラーを発生させます)。
-- **MySQL のビューの数値は、MySQL が計算するとおりになります。** `/` は `numeric` による MySQL の正確な除算となり、MySQL が保つ小数桁 (切り捨て) を持ち、除数がゼロなら NULL になります。`%`、`MOD`、`DIV` も同様です。正確な値の `AVG` は、その `SUM` を `COUNT` で割る同じ除算です。`FLOAT` は倍精度で合計・乗算します。MySQL がそれを読むクエリにマージするビューは、そのクエリにすべての桁を渡し、MySQL が実体化するビュー (`ALGORITHM=TEMPTABLE`、またはグループ化・集約を行うか `DISTINCT` のビュー) だけが、出力を MySQL が表示するスケールで格納します。`TINYINT(1)` (Aurora DSQL では `boolean`) と比較は、算術と集約の中では数値になり (`SUM(qty > 2)` は行を数えます)、`TINYINT(1)` に書き込む数値 (`SET paid = 1`、`INSERT`) は対応する boolean になります。
-- **MySQL のビューの文字列と日付は、MySQL が読むとおりになります。** MySQL が文字列にする `COALESCE`、`IFNULL`、`CASE`、`IF` は、置かれた場所に応じて読みます (算術では数値、日付関数では日付、表示される場所では MySQL のテキスト)。そのため `IFNULL(d, '')` が CREATE VIEW で失敗しなくなりました。`STR_TO_DATE` は書式に応じて `TIME`、`DATE`、`DATETIME` のいずれかになり、セッションのタイムゾーンで解析されます。型を判別できない列 (別のビューの列) は、文字列関数の中 (`x || ''`) と `LIKE` / `REGEXP` の下 (`CAST(x AS TEXT)`) ではテキストとして読みます。1 つの MySQL データベースから読み取ったビュー (Connect で **Database** を設定した MySQL ソース) は、Aurora DSQL 上でそのデータベースのテーブルを読みます: MySQL はビューが読むテーブルをデータベース名なしで保存するため、以前のビューは検索パスで見つかったテーブルを何でも読んでいました。
-- **編集したターゲット DDL が、書いたとおりに適用されるようになりました。** ステートメントの上のコメントによって、そのステートメントが Schema Apply の拒否するものになることはなくなりました (以前はその後 Full Load が、編集で加えたインデックスのない生成 DDL にフォールバックしていました)。末尾の `--` コメントが外部キーのセクションが加える `;` を飲み込むことはなくなり、ステートメントは本当のセミコロンでだけ分割されます (リテラル、ドル引用符の本体、コメントの中では分割しません)。
-- **主キーのピッカー**は、各テーブルの保存済み CREATE TABLE が使う方式の注記を表示し (以前は既定の方式の注記を表示し、identity の隣に *kept as a plain integer* などと出ていました)、**Composite key** の先頭列は、Aurora DSQL がインデックスにできる型で 1 KiB のキーに収まる場合にだけ提示します (長すぎる先頭列では、拒否のコメントがテーブル唯一の DDL として保存されていましたが、それは復元時に破棄されるようになりました)。
+- **準備度スコアが、ブロッカーを平均して覆い隠さなくなりました:** データベースの制限は **Blocked**、UNSUPPORTED のオブジェクトがあれば *Unsupported objects* となり、作業が残る間はスコアが 99 以下にとどまります。
+- **Evaluation が、変換・適用・CDC が拒否または変更するものをフラグ付けするようになりました** (`BYTEA_KEY`、`IDENTIFIER_LENGTH`、`NAME_COLLISION`、`DEFAULT_DROPPED`、`TIME_TYPE`、`MIXED_CASE_IDENTIFIERS`、`CDC_UNCARRYABLE_COLUMN`、`PG_ROW_LEVEL_SECURITY`、`PG_STANDALONE_SEQUENCE`、`VIEW_NOT_CONVERTED`、`VIEW_REMODELLED_COLUMN`)。大文字小文字が混在した名前は引用符で囲んでください (変えるならソースで変え、ターゲットでは決して変えないでください)。
+- **`bigint` に収まる単一列の MySQL `AUTO_INCREMENT` キーは既定で identity 列になり、PostgreSQL の `money` は `numeric(23,4)` になります。**
+- **ビューは引用符付きの名前で作成し、衝突するインデックス名は `<table>_<index>` になります。**
 
 ### Query Converter
 
-- **ステートメントにも、ビューと同じ MySQL の式の書き換えを適用するようになりました**。Evaluation が読んだ列の型を使うため、両者が式について食い違うことはなくなります。翻訳できない呼び出し、Aurora DSQL のパターンがない日付の指定子、結果が異なることになる構文は MANUAL です (`UNTRANSLATED_CALL`、`UNMAPPED_DATE_FORMAT`、`MYSQL_SEMANTICS`)。
-- **Aurora DSQL が別の形に畳み込む、または別の対象に結び付ける名前を、それぞれのスコープで読んだうえでフラグ付けします。** 新しい MANUAL の注記: 引用符なしで大文字小文字が混在したテーブル名や列名 (`MIXED_CASE_NAME`)、または同様の結果ラベル (畳み込まれて返ります。`MIXED_CASE_LABEL`)、大文字小文字だけが異なる別名 (`CASE_ONLY_ALIASES`)、使う場所では引用符で囲み、定義する場所では囲んでいない名前 (`QUOTE_MISMATCH`)、MySQL はその先まで読むのに Aurora DSQL がそこで止まる内側の別名 (`SHADOWED_ALIAS`)、そして列が大文字小文字の違いだけで一致しうる `NATURAL JOIN` (`NATURAL_JOIN_CASE`)。テーブルの別名、CTE の名前、選択リストの別名は、それを定義するスコープで解決するため、それ自体はフラグ付けされません。
-- **MySQL 専用のステートメントは MANUAL とし、注記に Aurora DSQL の形を示します。** 対象は次のとおりです: 複数テーブルの `UPDATE … JOIN` や `DELETE t FROM … JOIN` (`MULTI_TABLE_DML`)、`DELETE` / `UPDATE … ORDER BY` / `LIMIT`、`INSERT IGNORE`、`REPLACE`、`PARTITION (p)` の指定 (`MYSQL_ONLY_DML`、`MYSQL_ONLY_SELECT`。パーティションの指定を省くとすべての行に触れることになります)、前の代入が変えた列を `SET` が読む `UPDATE` (MySQL は左から右へ代入します)、`GROUP BY … WITH ROLLUP` (`GROUP BY ROLLUP (…)` と書くので **Test on target** で確認してください。`WITH_ROLLUP`)、`@rn := @rn + 1` のようなユーザー変数 (`USER_VARIABLE`)、`EXPLAIN` / `DESCRIBE`、そして `SET_VAR`。一意キーをずらす `UPDATE … ORDER BY` には注記に 2 段階の書き換えが付き、`INSERT INTO t () VALUES ()` は `INSERT INTO t DEFAULT VALUES` になります。
-- **MySQL だけを制御する修飾子とヒントは省きます:** `HIGH_PRIORITY`、`STRAIGHT_JOIN`、`SQL_SMALL_RESULT` / `SQL_BIG_RESULT` / `SQL_BUFFER_RESULT`、`SQL_NO_CACHE`、`LOW_PRIORITY`、`QUICK`、`DELAYED`、オプティマイザヒント (以前は列の別名として読まれるか、解析に失敗していました)。`SQL_CALC_FOUND_ROWS` は MANUAL です (`FOUND_ROWS()` には Aurora DSQL の形がありません)。`SQL_CACHE` は、MySQL 8 が列名として読む場所では書かれたまま残し、それ以外の場所では MySQL 5.7 の修飾子として報告します。
-- **`HAVING` と `GROUP BY` を MySQL と同じように読むようになりました** (ビューでも同様です): `HAVING` の中の別名はその式に置き換えて書き、修飾のない `GROUP BY` の名前はまず `FROM` の列として扱い、`GROUP BY` も集約もない `HAVING` は MySQL と同じく行のフィルター (`WHERE`) とし、何もグループ化しない場所の `ANY_VALUE(x)` は `x` とします。MySQL が名前をどちらにも読みうる場合、そのステートメントは MANUAL となり、注記が両方の読み方を示します。
-- **`SELECT … FROM DUAL` は `FROM` を外します** (Aurora DSQL には `dual` テーブルがありません)。一方、バッククォートで囲んだ `` `dual` `` は実在のテーブルなので `FROM` を残します。
-- **コンバーターが入力によって失敗しなくなりました。** 予期しないエラーは MANUAL の結果になり、閉じていない文字列やバッククォートは解析エラーになります。以前はどちらも、Convert ボタンの処理から例外として漏れていました。
+- **ステートメントにも、ビューと同じ MySQL の書き換えと新しい MANUAL の注記が適用されます** (`UNTRANSLATED_CALL`、`UNMAPPED_DATE_FORMAT`、`MYSQL_SEMANTICS`、`MIXED_CASE_NAME`、`MIXED_CASE_LABEL`、`CASE_ONLY_ALIASES`、`QUOTE_MISMATCH`、`SHADOWED_ALIAS`、`NATURAL_JOIN_CASE`、`MULTI_TABLE_DML`、`MYSQL_ONLY_DML`、`MYSQL_ONLY_SELECT`、`WITH_ROLLUP`、`USER_VARIABLE`)。
 
 ### Full Load
 
-- **MySQL の `ENUM` や `SET` の主キー列を、MySQL がソートする順序でページ送りするようになりました。** MySQL は `ENUM` をメンバー番号で、`SET` をビットマスクで並べますが、カーソルはラベルをテキストとして比較していたため、ページ境界で行がエラーなしにスキップされていました。今は、`ENUM` で始まるキーはメンバーを 1 つずつ読み、後ろの位置の `ENUM` はカーソルのメンバーより後のメンバーで、`SET` は `CAST(col AS UNSIGNED)` で読みます。メンバーは各テーブルの開始時にライブのカタログから読み、正確に読めないメンバー一覧、一覧にない値、照合順序が等しいとみなす 2 つのメンバーがあると、行が欠けたままロードする代わりにテーブルを停止します ([§3.2](docs/manual/ja/03-full-load.md#32-ストリーミングエクスポート--テーブルサイズによらず一定のメモリ))。
-- **PostgreSQL の複合キーは、主キーのインデックスで処理できる行値比較でページを進めるようになり**、ページがキーを先頭から読み直すことはなくなりました (2M 行に 32.8 秒かかり、250k 行ごとに前より遅くなっていましたが、今は 5.2 秒です)。
-- **すべての MySQL ソースセッションが `REPEATABLE READ` で読み取るようになりました。** MySQL はそれより低い分離レベルでは `START TRANSACTION WITH CONSISTENT SNAPSHOT` を無視するため、`READ-COMMITTED` のソースでは、各テーブルの読み取り、開始点、Validation のテーブルごとの読み取りが 1 つの一貫したスナップショットになっていませんでした: 読み取り中にキーが変わった行は、行数が等しいまま 2 回コピーされるか、まったくコピーされませんでした。今はソースの設定にかかわらず、それぞれが 1 つのスナップショットになります (`READ-COMMITTED` のソースにとってのコストはアップグレードの注意に記載しています)。
-- **MySQL の `FLOAT`、`TIME`、`BIT` のキー列。** 後ろに別のキー列が続く単精度の `FLOAT` キー列は、1 ページを超えるテーブルを、対処法 (ソースで `DOUBLE` または `DECIMAL` にするか、別の主キーにする) を示して停止するようになりました: MySQL はその値を有効数字 6 桁に丸めて返すため、カーソルはその値の残りの行を読み飛ばしていました (`(f FLOAT, n INT)` で 20 行中 10 行しか読みませんでした)。最後の (または唯一の) キー列である `FLOAT` は以前どおりロードされます: ページがカーソルと同じ値として読み取られる行から始まると、それらの行 (ロード済みの行か、Aurora DSQL が同じキーとして保持する行) は飛ばします。PostgreSQL の `real` キー列のカーソルはテキストとしてバインドし、PostgreSQL はそれを格納された値として読み取るため、そのようなキーも正確にページを進めます。後ろに別のキー列が続く `real` は、エラーなしにある値の残りの行を読み飛ばすことがありました。`TIME` キー (負の値を含む) と `BIT` キーは、MySQL が正確に比較する期間のテキストと整数としてバインドします。以前は負の `TIME` が 1 時間早い値で、`BIT` が文字列として送られていたため、そのようなテーブルが終わりなくループすることがありました。
-- **稼働中の CDC ストリームと並行してロードを実行しなくなりました。** CDC のストリーミング中は、**Retry unfinished tables**、**Reload specific tables**、テーブルの **Reload** とその確認ダイアログが *Stop CDC first (CDC step → Stop CDC), reload, then Start CDC again* と示し、ダイアログは *Re-run anyway (CDC is live)* を提示しなくなりました。Start CDC、Stop CDC、Delete CDC infrastructure の実行中は、**Re-run all tables** と Start / Re-run Full Load を含むすべての Full Load の操作がその完了を待ち、Full Load の実行中は Start CDC が待ちます。sink と並行したロードはターゲットに欠けている行だけを挿入するため、コピー中にソースが削除した行が、CDC が削除を適用した後に戻ってくることがありました。これは COUNT か CHECKSUM でしか分からない余分な行です。
-- **Full load + CDC で、大きな MySQL テーブルを並列の範囲に分けて読めるようになりました。** *Reader shards per large table* と *Tables in parallel* がどちらも 1 より大きいとき、実行に binlog の開始点があれば、先頭のキー列が整数の大きなテーブルは主キーの範囲に分割され、各範囲がそれぞれのスナップショットから読まれます: どの読み取りよりも前に取ったその開始点からの CDC がすべての変更を再生し、スナップショットの間に変わった行を正します。先頭列を含まない一意キー (`UNIQUE (email)` など) を持つテーブルはリーダー 1 つのままで、ソース接続が切れた範囲は読み直さずに失敗し (**Retry unfinished tables** がテーブルをもう一度ロードします)、アクティビティログとテーブル一覧がどのテーブルを分割して読んだかを示します。そのようなテーブルを CDC の再生から外すことになる経路は、リーダー 1 つでロードし直すまですべて拒否されます。また、そのテーブルをリーダー 1 つで読む Retry や Reload は、すべての **Re-run Full Load** や **Re-run all tables** と同様に、そのテーブルを削除してロードし直す (Append は提示しません) ため、分割して読んだ行が CDC の再生なしに残ることはありません ([§3.8](docs/manual/ja/03-full-load.md#38-並列ロード))。
-- **Drop & reload は、再ロードしたテーブルの上のビューを保つようになりました。** そのテーブルを読むビューと、それらのビューを読むビューを、読む側から先に削除し、Schema Apply が実行したとおりに依存関係の順で作り直し (編集したビューとその補助ビューを含む)、作り直せなかったビューはログに記録します。再ロードが、同じ名前のテーブルを読む別のスキーマのビューを削除して作り直すことはなくなりました。
-- **`interval` または `text` にリマップした MySQL の `TIME` を、CDC の sink と同じ形で書き込むようになりました** (`[-]HH:MM:SS[.f]`、時間は打ち切りません)。そのため、ツールが期間値に勧めるリマップが Validation を通り、ちょうど `24:00:00` の値はテーブルを失敗させずに `time` 列へ書き込まれます。
-- **Full Load の記録が、ほかの実行に押し出されなくなりました。** すべての Evaluation と Validation の実行がロードと同じように保存され、アプリが再起動後も保持する完了済みジョブ 100 件に数えられていたため、それらが多くなると Full Load の記録と、Start CDC に必要な開始点が押し出されていました。今はそれらを保存しません。
-- **Data Migration ステップが、更新のたびにスキーマ全体を変換しなくなりました。** その外部キーのカードは、1.5 秒ごとの Full Load のポーリングのたびにすべてのテーブルを変換してキーを数えていました (1,000 テーブルで約 2.9 秒)。今はスキーマ、選択、外部キーの選択肢、編集のいずれかが変わるまで、その数を保持します。
+- **MySQL の `ENUM`・`SET`・`TIME`・`BIT` のキーと PostgreSQL の `real` のキーを、正確にページ送りするようになりました。** 正確にページを進められないキーは、対処法とともにそのテーブルを停止します。
+- **MySQL ソースのセッションは `REPEATABLE READ` で読み取るため**、書き込みの多い `READ-COMMITTED` のソースでは、大きなテーブルを読む間 History List Length が増えます。
+- **稼働中の CDC ストリームと並行してロードを実行しなくなりました:** Stop CDC してから再ロードし、その後 Start CDC をもう一度実行してください。
+- **Full load + CDC で、大きな MySQL テーブルを並列の範囲に分けて読めるようになりました** (*Reader shards per large table* と *Tables in parallel* がどちらも 1 より大きい場合)。そのようなテーブルは、リーダー 1 つでロードし直すまで CDC から外せません (既知の問題を参照)。
 
 ### CDC
 
-- **Sink プラグイン v54** (入手するには Delete CDC infrastructure の後に Deploy CDC infrastructure します。アップグレードの注意を参照)。0.1.568–0.1.570 の sink (v53) は、次のように動作していました:
-  - 最初の PostgreSQL の `timestamptz` の `infinity` でタスクを停止していたため、そのタスクが担当するすべてのテーブルが止まり、`timestamp` の `+infinity` を 294247 年として保存し、`-infinity` と `date` の infinity をデッドレターにしていました。今はこれらを、Full Load と同じく Aurora DSQL 自身の `infinity` / `-infinity` として、ストリーミングの行でもスナップショットの行でも同じように書き込みます。sink が変換できない値は、タスクを停止する代わりに、列名を示してその行だけをデッドレターにします。
-  - 1582-10-15 より前の MySQL の `DATETIME` や PostgreSQL の `timestamp` / `timestamptz` を数日ずらして書き込み、1582-10-05 から 1582-10-14 までの日付を 10 日後の日付として書き込んでいましたが、デッドレターにはなりませんでした (キー列では update が 2 つ目の行を追加していました)。今はワーカーのタイムゾーンにかかわらず、タイムスタンプを UTC の先発グレゴリオ暦で、日付を日付としてバインドするため、正確な値で書き込まれます。
-  - Schema Conversion で `text` や `varchar` にリマップした MySQL の `DATE` や PostgreSQL の `date` を、すべてタイムゾーンの接尾辞付き (`2024-01-01 +00`) で書き込んでいました。今は Full Load と同じく `2024-01-01` と書き込み、`text` にリマップした `DATE` キーの delete は、何にも一致しないままにする代わりにデッドレターになります (`42883`)。
-  - 大きな JSON の値でコミットが止まることがありました: JSON の値 (MySQL の `JSON`、PostgreSQL の `json` / `jsonb`、`jsonb` として書き込む配列) を数バイトとして数えていたため、100 KiB の文書約 140 個の取得が Aurora DSQL の 10 MiB のメッセージ上限を超える 1 つのステートメントになり、際限なく再試行されてデッドレターにもならず、もっと小さな文書でも 3,000 行のチャンクが 10 MiB のトランザクション上限 (`54000`) を超えることがあり、その場合は 1 トランザクションに 1 行ずつ再生していました。今は JSON の値をそのサイズで、sink のトランザクションあたり 8 MiB のバイト予算に数えます。
-  - Aurora DSQL が接続を開くことを拒否している間 (`28xxx`、`53300`、`53400`: IAM トークン、接続数の超過、接続レート)、すべての行をデッドレターにし、IAM トークンに署名できないとき (`08001`) はタスクを停止していました。今はどちらも新しく署名したトークンで再試行し、CDC ステップの stall の通知が最初の 3 つを示します。
-  - PostgreSQL の `point` を `(x,y)` のテキストではなくバイト列として書き込み、2 のべき乗の float 配列要素を Full Load とは異なる桁で書き込んでいました。1 日の範囲外の MySQL の `TIME` を、列の型が変わったかのようにデッドレターにしていました。また、このバージョンの Schema Conversion が `bigint` の identity にする `numeric` キーの delete のたびに、テーブル全体をスキャンしていました。今は `point` とそのような要素を Full Load と同じように書き込み、1 日の範囲外の `TIME` は interval としてバインドし (`interval` にリマップした列には格納され、`time` 列では理由を明示して拒否されます)、そのようなキーは整数としてバインドするため、delete は主キーで処理されます。
-- **MySQL の 0–99 年がそのまま保たれるようになりました** (CDC スタックのテンプレートが `enable.time.adjuster` を `false` に設定します。次の Start CDC で適用されます)。
-- **文書化: PostgreSQL のスナップショットは、どの sink プラグインでも一部の古い日付をずらします。** Debezium のスナップショットがコピーする行 (すべての CDC only の Start、再スナップショット、Manual の開始点) は JDBC で読み取られるため、1582-10-05 から 1582-10-14 までの `date` や `timestamp` は 10 日後の値になり、BC の値は紀元前の表示を失い、1582-10-15 より前の `timestamptz` は数日ずれます。そのようなテーブルは Full load + CDC で移行し (そのスロットの引き継ぎはスナップショットを取りません)、CHECKSUM で検証してください。
-- **文書化: CDC は PostgreSQL 17 以降の `interval` の `infinity` をゼロの interval として運びます** (`00:00:00`)。デッドレターにはならず (Full Load はその行を隔離します)、CHECKSUM でしか分かりません (マニュアルは、そのような値が変更されることはないと述べていました)。CDC を開始する前に、無限の interval を (たとえば有限のセンチネル値に) リモデリングしてください。
-- **CloudFormation には長すぎるテーブル一覧を、最初に検出するようになりました。** **Deploy CDC infrastructure** と **Start CDC** は、テーブルごとの一覧が 4,096 バイトのパラメータ 1 つに収まらないキャプチャを、アップロードやスタックの呼び出しの前に拒否します (以前は遅れて素の `ValidationError` で失敗し、Full load + CDC ではロード全体の後になることもありました)。Deploy は、Full Load が記録した推定行数、それがなければクリックの時点で AWS の呼び出しより前に読み取るソース自身の推定値で、パーティションの計画を判定します。それまではフォームが *Possibly too many tables for one CDC pipeline* と警告します。Start CDC は自身が送る 2 つの一覧を判定し、Full load + CDC のロードの前には Full Load ステップが警告して、ロードしてからチェックを外す経路を示します ([第 6 章 §6.2](docs/manual/ja/06-limitations.md#62-移行プロセスの制限))。
-- **生成列:** CDC は、適用 DDL が `GENERATED` にするすべての列を、キャプチャ、除外のプレビュー、デプロイ済みスタックのチェックで共通の 1 つのルールにより外し (以前は Schema Conversion で `GENERATED` にした列もキャプチャしていたため、そのテーブルのすべての変更が `428C9` でデッドレターになっていました)、編集で通常の列に戻した列はキャプチャします。それらの列が Aurora DSQL のテーブルが計算する列と異なる場合、Start CDC は列名を示して拒否します。生成列への書き込みが拒否された場合 (`428C9`) は独自のドリフト種別となり、`ALTER COLUMN … DROP EXPRESSION` による修復が示されます。
-- **CDC が運べない PostgreSQL の列:** `box`、`circle`、`line`、`lseg`、`path`、`polygon`、`tsquery` (スカラーと配列) も NULL で届くため、示されるようになりました。CDC が外す DEFAULT のない `NOT NULL` 列は、拒否されるもの (すべての insert と update で `23502`) として報告され、適用前にその `NOT NULL` を外すことが対処法として示されます。キャプチャするすべてのテーブルについてソースコネクタを停止させる `NOT NULL` の `bit(n)[]` 列 (またはそれに対するドメイン) は、必須のチェック *Every column's type can be carried by CDC* の失敗になります。
-- **MySQL: `binlog_row_value_options=PARTIAL_JSON` は *Binary log uses ROW format with full row image* を失敗させるようになりました。** その設定では MySQL が JSON の更新を CDC が適用できない差分として記録するため、それらの更新が失われていました (そして Validation は JSON をチェックサムから外します)。設定を空にしてから、ソースを再起動するか、アプリケーションのコネクションプールを入れ替えてください: 変更の前に開いた接続は部分的な更新を記録し続けます。
-- **CDC モニターが、MySQL の `BIGINT UNSIGNED` をキーとするテーブル (Aurora DSQL では `numeric(20,0)`) の high-water マークを表示するようになりました**。以前は「–」と表示していました。
+- **Sink プラグイン v54 は、v53 の sink が誤って扱っていた値を修正します。** PostgreSQL の `infinity`、1582-10-15 より前のタイムスタンプ、大きな JSON の値などです。
+- **Deploy CDC infrastructure と Start CDC は、CloudFormation には大きすぎるキャプチャを拒否します** (約 80–160 テーブル。不要なテーブルのチェックを外してください)。Start CDC は、一致しない生成列も拒否します。
+- **必須の前提条件が、MySQL の `binlog_row_value_options=PARTIAL_JSON` と PostgreSQL の `NOT NULL` の `bit(n)[]` 列でも失敗するようになりました。** `PARTIAL_JSON` は設定を空にしてから、ソースを再起動するか、アプリケーションのコネクションプールを入れ替えてください。
+- **文書化:** PostgreSQL のスナップショットは 1582-10-15 より前の一部の値をずらし (Full load + CDC を使ってください)、CDC は PostgreSQL 17 以降の `interval` の `infinity` をゼロにします (CDC の前にリモデリングしてください)。
 
 ### Validation
 
-- **複合主キーのテーブルを、ページ単位で数えてチェックサムするようになりました。** 以前は各側をテーブル全体の 1 つのステートメントで読んでいたため、大きなテーブルでは Aurora DSQL の 300 秒のトランザクション上限を超え、比較することができませんでした。今は各側が自分の行を自分のキー順に読み (Aurora DSQL では 1 ステートメントあたり最大 5,000 行)、合計を比較します。Aurora DSQL は行値比較をキーの最初の行から読むフィルターとしてしか処理しないため、Aurora DSQL では各ページがキーのプレフィックスごとに主キーの範囲を 1 つずつ読みます (`k0 = … AND k1 > …`、続いて `k0 > …`)。CHECKSUM モードでは、1 回のページ単位の読み取りで行数とチェックサムの両方が得られます ([§5.1](docs/manual/ja/05-validation.md#51-比較する対象))。
-- **Aurora DSQL は、そこにある主キー (テーブルごとに読み取ります) でページを進めるようになりました**。そのため Schema Conversion で再キー化したテーブルは新しいキーで数えられます。ターゲットが一意に保たないキーでページを進めると、ページ境界で重複行を飛ばし、誤った MATCH を報告することがありました。
-- **誤ってページを進めていたキーを、正確にページ送りするようになりました:** 単一列の MySQL の `ENUM` や `SET` のキー (チェックサムがテーブルの一部しか読んでいませんでした)、単一列の `FLOAT` / `real` のキー (各ページの最後のキーが丸められて返り、次のページがその行をもう一度読んでいたため、同一のデータで誤った MISMATCH になるか、同じ数の行が欠けているときに誤った ROW_COUNT の MATCH になりました)、そして MySQL の `TIME` と `BIT` のキー (単一列の `TIME` キーのチェックサムは終わらず、単一列の `BIT` キーは誤った MISMATCH を出していました)。Aurora DSQL と PostgreSQL ソースでは、ページの最後のキーをテキストで受け取り、列自身の型で読み戻すようになり、MySQL のカーソルは MySQL が比較するとおりにバインドします。
-- **ページは、限られた時間のうちに安全側で失敗する (fail closed) ようになりました。** ソースの `COUNT(*)` をページより先に読み、それより多くの行を読んだページ、別の行数で終わるページ、カーソルの先へ進まないページはただちに止まります: その場合、PostgreSQL ソースのテーブルはエラーとなって一致にはならず、MySQL ソースのチェックサムは正確な 1 つのステートメントにフォールバックします (理由はログに残ります)。単精度の `FLOAT`、降順、プレフィックスの部分を持つ MySQL のキーは 1 つのステートメントでチェックサムし、そのステートメントは実行中に進捗を報告しません。
-- **孤立チェックを外部キーごとに実行するようになりました。** 親テーブルが Aurora DSQL 上にないキーは未チェックとして報告され、判定を変えません。それ以外の失敗はそのテーブルだけを不一致とし、失敗したすべてのキーを示して、実行は続きます (以前は最初の失敗でレポートなしに実行全体が終わっていました)。比較は一致したが孤立チェックを実行できなかったテーブルは *orphan check could not run* と表示され、How to recover はそのテーブルに埋め戻すものを提示しません。
-- **停止と切断されたセッション:** Stop は 1 ページ以内に効くようになりました (以前はテーブルが終わるのを待っていました)。サーバーが終了させたセッション (`57P01`–`57P03`) は再接続してステートメントを再実行します。Aurora DSQL のステートメントの上限 (`54000`、`53200`) は、スキャンをもう一度実行する (300 秒の待ちが 2 回) 代わりにすぐ報告します。主キーのないテーブルが 300 秒の上限に達すると、ヒントが表示されます。
-- **MySQL の `TIME` を正確に比較するようになりました。** `TIME` は `TIME_FORMAT` でレンダリングし (`DATE_FORMAT` は `24:00:00` を翌日の `00:00:00` にしていました)、`interval` や `text` にリマップした `TIME` は、両側で符号付きのマイクロ秒として比較します。
-- **PostgreSQL: 1 つのテーブルの読み取りの失敗が、その後のテーブルを失敗させなくなりました。** 各テーブルはそれぞれのセーブポイントの中で読み (以前はその後のすべてのテーブルが `25P02` で失敗していました)、接続が切れた場合は残りの各テーブルがそれぞれのエラーで失敗します。
+- **複合主キーのテーブルをページ単位で比較し、`ENUM`・`SET`・`FLOAT`・`real`・`TIME`・`BIT` のキーを正確にページ送りするようになりました。**
 
 ### Cut over
 
-- **外部キーを先に追加し、後で検証するようになりました。** 以前の処理は、各 `ADD CONSTRAINT … NOT VALID` の前にすべての子テーブルの孤立行を数えており、書き込み凍結の中ですべての子テーブルをスキャンしていました (15.5M 行の子テーブルに対するキー 15 個で 8〜28 分かかっていました)。今の **Apply foreign keys** は、親の一意インデックスが有効になった時点で、行を 1 行も読まずに各キーを `NOT VALID` で追加するため、キーは数秒で配置され、キーを破る新しい書き込みをすべて拒否します。その後、キーごとに `ALTER TABLE ASYNC … VALIDATE CONSTRAINT` を送信します。判定は Aurora DSQL のもの (`sys.jobs` のジョブと `pg_constraint.convalidated`) で、セッションとともに保持され、バックグラウンドで読み直されるため、再描画、Validation の再実行、アプリの再起動の後も残ります ([§10.3](docs/manual/ja/10-conclusion.md#103-カットオーバー-アプリケーションを-dsql-へ切り替える))。
-- **検証に失敗したキーは `NOT VALID` のまま残り、** 画面に Aurora DSQL の詳細 (そこに引用されるキーの値は除きます)、キーを破る行の数、それらを一覧するクエリが表示されます。Aurora DSQL 上でトランザクションあたり最大 3,000 行ずつ修正してから、**Validate again** をクリックしてください。設計上、親の側が Aurora DSQL に完全にはないキー (除外した参照先の列、移行に含まれない親や子) は、引き続き追加の前に数えられ、キーを破る行があれば注記とともにスキップされます。Full load only では、Data Migration ステップの **Apply foreign keys** も同じように動作します。
-- **I've cut over to DSQL が待つもの。** **Apply foreign keys** が追加するキーだけを対象に、それらが配置されるまで待ち、CDC を使う MySQL ソースでは、CDC が孤立行を残しうるキーが検証されるまで待ちます: `ON DELETE` または `ON UPDATE` が `CASCADE`、`SET NULL`、`SET DEFAULT` のキー (InnoDB はこれらを binlog に書き込まずに適用します)、または MySQL がより緩く一致させるテキスト列のキー (大文字小文字を区別しない照合順序、または `VARCHAR` の `utf8mb4_bin` のような PAD SPACE の照合順序) です。2 つの保留にはそれぞれ専用の選択肢 **Cut over without enforced foreign keys** と **Cut over without this check** があり、一方を解除してももう一方は解除されません。最新の Validation の後に読んだキーの状態だけを信頼し、CDC の開始、再ロード、Start CDC の **Remove foreign keys** は最後の適用結果を消去するため、最後のドレインの後にもう一度キーを適用してください。
-- **キーを、Aurora DSQL が保存するとおりの名前で扱うようになりました。** 引用符なしの制約名は小文字で読み (`FK_Orders_Cust` は `fk_orders_cust`)、名前なしで追加したキーには PostgreSQL が付ける名前 (`orders_cid_fkey`) を使うため、もう一度適用すると、2 つ目のコピーを追加する代わりにそのキーを見つけます。
-- **孤立行のカウントが、ページ単位で再開するようになりました。** このカウントは今、追加前に数えるキーの場合と、失敗した検証を説明する場合に実行され、切断された接続、競合 (`40001`)、終了したセッション、Aurora DSQL の 60 分の接続上限で中断したページだけを再実行します。以前は大きな子テーブル (約 25–33M 行を超えるもの) で数時間後に失敗していました。複合キーの子テーブルもページ単位で数えます。cut over では、キーごとのログ行は Validation の下に記録されます。
-- **identity の同期が、移行したすべての identity テーブルに届くようになりました。** **Sync identity sequences** と最終の Validation は、最後の Validation が比較したテーブルだけを進めていたため、その実行から外したテーブル (**Objects to validate** でチップをオフにしたもの) は CDC が届けた id より小さいシーケンスのままで、アプリケーションの最初の insert が `23505` で失敗していました。同期が届かなかった移行済みの identity テーブルは *Identity sequences not synced — do not cut over yet* に名前が示され、完了とは表示されません。また、同期した各テーブルを進捗として数えるため、多数のテーブルの同期が 15 分の無進捗上限で打ち切られなくなりました。
-- **identity シーケンスが後退したり、ソースのカウンターより下になったりすることはなくなりました。** すべての同期 (ロード後、Validation 中、cut over 時) は、ロード済みの行とソース自身の次の値 (MySQL の `AUTO_INCREMENT`、PostgreSQL のキーのシーケンス) の両方より先から再開し、identity がすでにある位置以下で再開することはありません。そのため、ソースまたは Aurora DSQL がすでに発行した id は、その後削除された行に発行したものも含めて、再び発行されません。ターゲットで identity でないキーには専用の通知 (*No identity on the target*) が表示され、アクティビティログの監査行は失敗と identity のないキーの数を記録します。
-- **PostgreSQL の独立したシーケンスがランブックに入りました。** アプリケーションを再ポイントする前に、Cut over ステップがどの列にも所有されていない各シーケンスを *Before you repoint: move standalone sequences past the source* の下に、ソースで実行する読み取りと Aurora DSQL で実行する `setval` のステートメントとともに一覧します。承認行には、あなたに任されたシーケンスの数が記録されます。
+- **外部キーを数秒で `NOT VALID` として追加し、Aurora DSQL が検証します。** 検証に失敗したキーの行を修正してから (トランザクションあたり最大 3,000 行)、**Validate again** をクリックしてください。
+- **I've cut over to DSQL は、キーが配置されるまで待ち**、MySQL の CDC では孤立行を残しうるキー (`CASCADE` など) が検証されるまで待ちます。最後のドレインの後にもう一度キーを適用してください。
 
 ### AI アシスタント
 
-- **応答は、予告しただけのルックアップではなく回答で終わるようになりました。** Bedrock では、ターンの各ステップがルックアップか、回答ツールで届ける回答そのもののどちらかになったため、ターンがプレーンテキストの「let me check …」で止まり、その後に何も続かないということがなくなりました。そのような応答を言い回しから推測して聞き直し、ときには完全な回答まで捨てていた処理はなくなりました。ツールの選択を無視するモデルやプロキシの応答は、従来どおりプレーンテキストとして表示されます。
-- **長い応答と中断された応答:**
-  - 1 ターンに収まらない長さの応答は、もう一度短く求め直すか、ターンが *The reply was longer than the assistant can write in one turn. Ask for one part at a time.* と表示します。
-  - ルックアップと並べて書かれた回答は、その後のルックアップが失敗しても、注記とともに残して表示します。
-  - 最後のルックアップの結果とともに、手元の情報から回答するよう (残りについては Evaluation のエクスポートを案内するよう) モデルに伝えます。
-  - 最後のコードブロックの途中で切れた応答には、**Use as target DDL** も **Test rewrite on target** も表示しません。以前はその前のブロック (多くの場合は現在の DDL か、書き換え前のクエリ) を使っていました。
-- **応答は、質問したチャットにとどまるようになりました。** 応答のストリーミング中に別のオブジェクトのチャットを開いても、回答がそちらに移ることはなくなりました。その間にした質問 (チャットの最初の質問、または **What's next?**) はキューに入って 1 回だけ送られ、ブラウザのタブごとに専用の会話ウィンドウを保ち、Query Converter の各クエリと Schema Conversion の各注記はそれぞれ専用のチャットを開きます。
-- **アシスタントに渡す情報は最新で、行の値を含みません。** Aurora DSQL についての事実を修正しました (主キーなしでもテーブルは作成できますが、ツールには主キーが必要です。生成されるキーは既定でキャッシュ付きの identity になります。部分インデックスと式インデックスは使えます。`json`、`jsonb`、`interval`、`timetz`、`bytea` はインデックスにできません。`numeric` の精度は 1000 までです)。デッドレターのサンプルと Bedrock に送るメッセージからは、キー、ステートメント、PostgreSQL が値をエコーした部分を取り除きます。ツールの結果は最大 12,000 文字までで、切り詰めたときは TRUNCATED と示します (以前は JSON の途中でも 4,000 文字で切っていました)。オブジェクトの一覧は正確な件数付きでページ送りし、アシスタントが読む変換済み DDL は、新たに既定で変換したものではなく、Schema Conversion が適用するもの (あなたの編集、インデックス名の変更、外部キーの選択) です。
-- **Use as target DDL は、応答にあるこのオブジェクトの DDL を採用し、現在のターゲット DDL にマージするようになりました。** 以前はクエリしか探さなかったため、DDL を含む応答にはボタンが出ず、確認用の `SELECT` がテーブルの DDL として保存されることがありました。今はこのテーブルまたはビューを作成する最後の SQL ブロックを取り、その中からこのオブジェクトのステートメント (その CREATE、インデックス、外部キー) だけを取り出して、あなたの編集または生成されたスクリプトの対応するステートメントと置き換えます。それ以外は残り (修正した CREATE TABLE だけの応答でインデックスと外部キーが消えることはなくなりました)、通知が何を残し、何を取り込まなかったかを示します。ボタンは、クリックが成功しうる場合で、かつ適用の経路が作成するオブジェクトに対してだけ表示され、CREATE は PostgreSQL が解決するとおりにそのオブジェクトを指している必要があり、同じ応答を 2 回採用しても何も変わりません。
-- **復旧の助言が、Full Load ステップで許される操作に従うようになりました:** CDC のストリーミング中や CDC の操作の実行中は、再試行や再ロードを提示しません (Stop CDC してから再試行または再ロードし、その後 Start CDC をもう一度実行します)。
-- **無効になった AI アイコンが理由を示すようになりました:** AI Assist がオフになっているか、Bedrock がアクセスを拒否したかです (以前は AI Assist がオンのときでも *Enable AI Assist* と表示していました)。
+- **アシスタントに行の値を送らなくなりました。**
 
 ### デプロイとドキュメント
 
-- **アプリスタックのテンプレートのラベルとコメント:** `BedrockModelArns` と `BedrockModelId` のコンソールのラベルは、`BedrockModelArns` で絞り込まない限り IAM のスコープがすべての Anthropic のモデルであることを示すようになり (以前はモデル ID から導かれると述べていました)、コメントは、タスクの置き換えで未完了の主キー範囲が再実行されるとは述べなくなりました。
-- **デプロイガイドの *Update to a new image version* のコマンドが、テンプレートに必要な `CAPABILITY_NAMED_IAM` を渡すようになりました** (記載されていたコマンドは失敗していました)。ガイド、FAQ、マニュアルは、タスクの置き換えで保たれるもの (管理対象の S3 バケットにあるセッションの状態と Full Load の記録) と保たれないもの (認証情報と実行中のジョブ) を説明します。AI Assist は、すべての `anthropic.` のモデルに対する `bedrock:InvokeModel` と `bedrock:InvokeModelWithResponseStream` を付与するものとして文書化しました。
-- **デプロイしたアプリで、セッションの保存がページを止めなくなりました。** S3 のセッションストアは、ページ移動と AI のターンのたびに UI のイベントループ上で保存し、アップロードのたびに待っていました。今は保存を 1 つのバックグラウンドの書き込み処理に渡し (セッションごとに最新のものが優先されます)、アプリの停止時にフラッシュします。タイムアウトしたフラッシュは、書き込めなかったセッションを示します。
-- **マニュアルの訂正:** `numeric` の精度は 1000 までです (38 と記載していました)。Aurora DSQL に相当する型がない PostgreSQL の型には、警告付きで代わりの型が使われます (使われないと記載していました)。パーティションテーブルは Schema Conversion が処理する推奨事項です (MANUAL と記載していました)。Full Load の再開の単位はテーブルであり、中断したテーブルは先頭から再ロードされます。
+- **デプロイガイドのイメージ更新のコマンドが、`CAPABILITY_NAMED_IAM` を渡すようになりました。**
 
 ### 既知の問題
 
-- **分割して読んだ MySQL テーブルが CHECKSUM の対象外の列でまだ異なっていても、CHECKSUM の一致でそのテーブルの拒否が終わることがあります** (`FLOAT`、`DOUBLE`、`JSON` の列)。そのようなテーブルは、CDC の再生から外す前 (Full load only、またはより後の開始点) に、リーダー 1 つでロードし直してください。
+- **分割して読んだ MySQL テーブルが `FLOAT`・`DOUBLE`・`JSON` の列でまだ異なっていても、CHECKSUM の一致でそのテーブルの拒否が終わることがあります。** そのようなテーブルは、CDC から外す前にリーダー 1 つでロードし直してください。
 
 ### アップグレードの注意
 
-- **アプリスタック: イメージのみの更新で十分です。** `deploy/cloudformation.yaml` は 0.1.570 以降、コンソールのラベルとコメントしか変わっていないため、スタックの `ContainerImageUri` を更新し、テンプレートはそのままにしてください。IAM の変更はありません。実行中のジョブは先に完了させるか停止してください: タスクの置き換えでそれらは終了し (その後 **Retry unfinished tables** が中断したテーブルを先頭から再ロードします)、ソースとターゲットの接続を Connect でもう一度テストする必要があります。Evaluation も今はそれを待ちます。
-- **CDC インフラ: sink プラグイン v54 には、Delete CDC infrastructure の後に Deploy CDC infrastructure が必要です。** Start CDC はプラグインを登録し直さないため、0.1.568–0.1.570 でデプロイした CDC スタックは v53 の sink のまま (それより古いスタックはそれぞれの sink のまま) で、CDC ステップがそのことを表示するようになりました (*This CDC infrastructure runs an older sink plugin*)。スタックを再デプロイするまで、その sink には上の CDC の v54 の一覧にある欠陥がすべて残ります: たとえば、PostgreSQL の `timestamptz` の `infinity` でタスクを停止し、1582-10-15 より前のタイムスタンプ、グレゴリオ暦への改暦で飛ばされた 10 日間の日付、リマップした `DATE` をデッドレターなしに誤って書き込み、大きな JSON の値でコミットが止まったまま戻らなくなることがあり、Aurora DSQL が接続を拒否している間はすべての行をデッドレターにします。
-- **CDC スタックのテンプレートも変わりましたが、再デプロイは不要です:** MySQL ソースのコネクタは `DATETIME` や `DATE` の 0–99 年をそのまま保つようになりました (Debezium はこれを 2000–2069 年または 1970–1999 年として読んでいたため、`0001-01-01` が `2001-01-01` として届いていました)。Start CDC はバンドルされたテンプレートを送るため、次の Start CDC で適用されます。ストリーミング中のスタックは、停止して再び開始するまで以前の設定のままです。
-- **CDC インフラを削除することの代償。** 削除するとストリーム位置と CDC トピックが失われ、PostgreSQL ではレプリケーションスロットと publication も失われるため、新しいスタックの CDC には再び開始点が必要です: **Drop & reload** を選んで Re-run Full Load し、次に Start CDC してください。MySQL では代わりに、ソースが binlog をまだ保持している間なら、新しいスタックでの Start CDC が Full Load の開始点から binlog を読み直せます (それ以降のすべての変更が再生されます。両方の経路の詳細は v0.1.568 のアップグレードの注意にあります)。
-- **以前のバージョンがロード、ストリーミング、または検証したテーブルを再確認してください。** 次の各テーブルを CHECKSUM モード (Fast sweep はオフ) でもう一度検証し、一致しないものは再ロード (**Drop & reload**) してください:
-  - 上の CDC の v54 の一覧にある値を以前の sink が書き込んだテーブル、または CDC が 0–99 年の MySQL の `DATETIME` や `DATE` を書き込んだテーブル (そのようなテーブルでも ROW_COUNT は一致します): CDC が v54 の sink と新しいテンプレートで動作するようになってから確認してください。
-  - MySQL の `ENUM` や `SET` の主キー列を持つテーブル: Full Load はページ境界でエラーなしに行をスキップしていました (`(status ENUM, id)` で 30,000 行中 10,000 行しか読みませんでした)。再試行でも再ロードでも同じでした。
-  - ポリシーが行を絞り込むユーザーでロードした、行レベルセキュリティを持つ PostgreSQL のテーブル: そのユーザーが見えた行しか持たず、Validation も同じ部分集合を比較していました (下に記載のとおり、ポリシーが適用されないユーザーで検証してください)。
-  - 単一列の MySQL の `FLOAT` (または PostgreSQL の `real`) をキーとするテーブル: 誤った ROW_COUNT の MATCH になることがありました。
-  - 主キーに、後ろに別のキー列が続く `real` 列を持つ PostgreSQL テーブル: Full Load がエラーなしにページ境界で行を読み飛ばしていた可能性があります。
-  - Schema Conversion で再キー化したテーブル (**Composite key**、編集したキー): ターゲットに重複行があっても、以前の Validation は一致と判定することがありました。
-  - Full load only が、書き込み中の `READ-COMMITTED` の MySQL ソースからロードしたテーブル: キーが変わった行が、行数は等しいまま 2 回コピーされたか、まったくコピーされなかった可能性があります。
-- **注意が必要な動作の変更:**
-  - **MySQL の `AUTO_INCREMENT` キーは、既定で identity 列になります。** `bigint` に収まる単一列の整数キーは `bigint GENERATED BY DEFAULT AS IDENTITY (CACHE 65536)` (**Server-generated (IDENTITY)**) として作成されるため、キーを省いた insert も cut over の後にそのまま動きます。以前は、何も値を埋めない通常の整数のままでした。以前の形を保つには、そのテーブルで **Keep source PK** を選んでください (`AUTO_INCREMENT` と異なる点は上の Schema Conversion に記載しています)。以前のバージョンが通常の整数として適用したテーブルは、作り直すまでそのままで、Validation と Cut over がそれらを示します (*No identity on the target*)。Schema Conversion は今それらを identity 付きで表示するため、**Replace** や Full Load の **Drop & reload** はそれらを identity として作成します: アプリケーションが id を指定する場合は、先にそのようなテーブルで **Keep source PK** を選んでください。
-  - **サーバーの `transaction_isolation` にかかわらず、すべての MySQL ソースセッションは `REPEATABLE READ` で読み取ります** (理由は上の Full Load に記載しています)。`READ-COMMITTED` のソースでは、Full Load が読む、または Validation が比較する各テーブルが、`REPEATABLE READ` のソースと同じく、終わるまで InnoDB の read view を 1 つ保持するようになったため、書き込みの多いソースでは大きなテーブルを読む間 History List Length が増えます。この設定はセッション単位で、権限は不要です。
-  - **Cut over は外部キーを先に追加し、Aurora DSQL に検証させます** (上の Cut over を参照)。**Apply foreign keys** は、先にすべての子テーブルの孤立行を数える代わりに、各キーを数秒で `NOT VALID` として追加し、その後ロード済みの行を Aurora DSQL に検証させます。検証に失敗したキーはそのまま残ります。**I've cut over to DSQL** はキーの検証ではなく配置を待ちますが、MySQL の CDC ストリームが孤立行を残しうるキーは例外で、検証されるまで (または **Cut over without this check** を選ぶまで) 待ちます。以前のバージョンが追加したキーは Aurora DSQL のカタログから読み取ります: 検証済みのキーは検証済みと表示され、それ以外のキーには **Validate again** が表示されます。
-  - **稼働中の CDC ストリームと並行してロードは実行されません。** CDC のストリーミング中は **Retry unfinished tables**、**Reload specific tables**、テーブルの **Reload** が無効になり (Stop CDC してから再ロードし、その後 Start CDC をもう一度実行します)、Start CDC、Stop CDC、Delete CDC infrastructure の実行中はすべての Full Load の操作が待ち、Full Load の実行中は Start CDC が待ちます (上の Full Load を参照)。
-  - **CDC は、CloudFormation には大きすぎるキャプチャを、何かをアップロードする前に拒否します。** CDC スタックが受け取るテーブルごとの一覧はそれぞれ最大 4,096 バイトのパラメータ 1 つで、一般的な名前のテーブルで約 80–160 個にあたり、**Deploy CDC infrastructure** と **Start CDC** はそれより大きいキャプチャを拒否します (上の CDC を参照)。Full Load は保留されません: ステップが警告し、すべてのテーブルをロードしてから、CDC の開始前に CDC が必要としないテーブルのチェックを外せます。
-  - **ビューは、テーブルと同じく名前を引用符で囲んで作成されるようになりました**。そのため大文字小文字が混在したビュー名は Aurora DSQL でもその大文字小文字を保ち (`V_Orders` は `v_orders` に畳み込まれていました)、アプリケーションの SQL ではその名前を引用符で囲む必要があります。同じスキーマの別のリレーションが名前を占めているインデックス (たとえば複数のテーブルにある `user_id` という名前のインデックス) は `<table>_<index>` として作成されます。以前のバージョンが古い名前で作成したものは、そのオブジェクトを作り直すまで残り、以前のバージョンがビューに書き込んだ本体も同様です: Skip の適用は古い名前を注記し、**Replace**、またはビューが読むテーブルの Full Load の **Drop & reload** は、古いコピーを削除して、このバージョンの変換で (ビューは引用符付きで) オブジェクトを作成します。置き換えや再ロードの前に、アプリケーションの SQL で大文字小文字が混在したビュー名を引用符で囲んでください。
-  - **PostgreSQL: 行レベルセキュリティがツールの読み取りを絞り込まなくなりました。** すべてのソースセッションが `row_security = off` を設定するため、ポリシーがソースのユーザーから行を隠すテーブルは、見える行だけをコピーして検証する代わりに、Full Load と Validation で失敗するようになりました (`42501`、ヒント付き)。新しい必須の前提条件 *Source user reads every row (row-level security)* がそれを先に示します。ポリシーが適用されないユーザー (`BYPASSRLS`、スーパーユーザー、または行レベルセキュリティを強制しないテーブルの所有者) を使ってください。
-  - **MySQL で *Reader shards per large table* (既定は 1 でオフ) と *Tables in parallel* がどちらも 1 より大きい場合:** Full load + CDC の実行は、大きなテーブルを並列の主キー範囲で、それぞれ専用のスナップショットから読み、その間に変わった行を Full Load の開始点からの CDC が正すことを前提とするようになりました (上の Full Load を参照)。そのようなテーブルをリーダー 1 つでロードし直すまで、そのテーブルのチェックを外すこと、Full load only への切り替え、より後の開始点からの CDC の開始は拒否されます (後の 2 つは、Fast sweep をオフにした CHECKSUM の Validation でそのテーブルが一致した時点でも解除されます。既知の問題を参照)。Full load only は引き続きすべての MySQL テーブルをリーダー 1 つで読みます。
-- **より厳しい判定と新しい保留が生じます:**
-  - Evaluation のスコアはブロッカーを平均して覆い隠さなくなり (データベースの制限では *Blocked*、作業が必要なものがある間は最大 99)、復元したレポートも採点し直されます。
-  - 必須の前提条件は、MySQL の `binlog_row_value_options=PARTIAL_JSON` と PostgreSQL の `NOT NULL` の `bit(n)[]` 列でも失敗するようになりました。
-  - Schema Conversion がキャプチャから外す生成列が、Aurora DSQL のテーブルが計算する列と異なる場合、Start CDC は拒否します。
-  - Full Load は、正確にページを進められないテーブルを、行が欠けたままロードする代わりに対処法とともに停止します。
-- **保存済みのセッション。** 新しく保存するフィールドは空の間は省くため、それらを使わないセッション (または Full Load の記録) は 0.1.570 でも引き続き読み込めます。それらを使うセッションは 0.1.570 では読み込めず、新しいセッションとして始まります: 生成列を持つ MySQL ソースのセッション、接続中のものとは別のソースの Evaluation レポートを持つセッション、このバージョンの **Apply foreign keys** で配置した外部キーを持つセッション、孤立チェックを実行できなかったか未チェックのキーを残した Validation を持つセッションです。0.1.570 は、分割して読んだテーブルを含む Full Load の記録もスキップするため、Start CDC に必要な開始点も失われます。そのような移行の途中でイメージをロールバックしないでください。
+- **アプリスタック: イメージのみの更新で十分で、IAM の変更はありません。** 実行中のジョブは先に完了させるか停止し、Connect で接続をもう一度テストしてください。
+- **CDC: sink プラグイン v54 を入手するには、Delete CDC infrastructure の後に Deploy CDC infrastructure し、** 次に **Drop & reload** で Re-run Full Load してから Start CDC してください (MySQL の別の経路は v0.1.568 のアップグレードの注意にあります)。
+- **CHECKSUM モード (Fast sweep はオフ) でもう一度検証し、一致しないものは再ロード (Drop & reload) してください:** 以前の sink がストリーミングしたテーブル、`ENUM`・`SET`・`FLOAT`・`real` のキーを持つテーブル、再キー化したテーブル、行レベルセキュリティを持つ PostgreSQL のテーブル、書き込み中の `READ-COMMITTED` の MySQL ソースからロードしたテーブル。
+- **Replace や Drop & reload の前に、** アプリケーションが id を指定するテーブルでは **Keep source PK** を選び、アプリケーションの SQL で大文字小文字が混在したビュー名を引用符で囲んでください。行レベルセキュリティが行を絞り込む PostgreSQL のソースユーザーは、Full Load と Validation で失敗するようになりました (`BYPASSRLS` を持つユーザーを使ってください)。
+- **移行の途中で 0.1.570 にロールバックしないでください:** このバージョンの新しい状態を持つセッションは、0.1.570 では読み込めないことがあります。
 
 ## v0.1.570
 
@@ -944,27 +743,22 @@ MySQL の `AUTO_INCREMENT` キーが既定で identity 列になり、Cut over �
 
 ### 修正
 
-- **主キー以外に一意インデックスがあるテーブルで主キーを変更すると、その行を失う代わりに、値を空ける変更を待つようになりました** (sink プラグイン v53)。Debezium はその UPDATE を古いキーの delete と新しいキーの insert として複製し、両者は別々のパーティションを通ることがあります: insert が先に届くと Aurora DSQL がもう一方の一意インデックスで拒否し (`SQLSTATE 23505`)、sink がその変更をデッドレターにし、その後 delete が行を削除していました。ある行から別の行へ渡される一意の値 (別のアカウントに移したメールアドレス) も同じ拒否に当たることがあり、同じように扱います。今は sink がその変更とそのパーティションの以降の変更を、値を空ける変更が適用されるまで最大 5 分間保留し、その間ほかのパーティションは流れ続け、そのテーブルの Stream lag が待機を示します。待機より長く続く競合は従来どおり、インデックス名付きでデッドレターになり、その行はテーブルを再ロードするまで欠けたままか古いままになることがあります (Cut over はそのテーブルが CHECKSUM で一致するまで保留します。[第 4 章 §4.4](docs/manual/ja/04-cdc-and-dsql-constraints.md#44-sink-がデータパスで-dsql-の制約を処理する方法))。
-- **ストリーミングしたことのある CDC スタックには、新しい開始点を与えなくなりました。** Stop CDC は sink をドレインせずに削除するため、Re-run Full Load (または MySQL でより新しい Manual の開始点) の後、そのスタックの sink は何の表示もなく古い変更をより新しい行の上に適用し、ソースはその間の変更をスキップしていました。今は CDC スタックがストリーミングしたか、CloudFormation がその Start をロールバックした場合、Full Load ステップ (Full load + CDC) は Delete CDC infrastructure して再デプロイするまで Re-run Full Load と Re-run all tables を拒否し (その後 Drop & reload を選んで Re-run Full Load、次に Start CDC)、MySQL では Start CDC がスタックが最後に開始した位置より新しい開始点を拒否します。MySQL では、CloudFormation がロールバックした Start もその Start 自身の開始点からなら再試行できますが、その Start がどの開始点から始めたかをツールが判別できない場合 (たとえばアプリの再起動後、スタックのイベントにそれが示されていないとき)、Start CDC は Delete CDC infrastructure して再デプロイするまで、そのスタックでのすべての開始点を拒否します。そのようなスタックでの PostgreSQL の拒否も、再スナップショット (そこでは Debezium がスキップします) ではなく同じ経路を案内し、Retry unfinished tables と Reload specific tables は元の開始点を維持するため影響を受けません ([第 6 章](docs/manual/ja/06-limitations.md#62-移行プロセスの制限))。
-- **Validation の How to recover カードが、ストリーミングしたことのある CDC スタックで Full Load を再実行するよう案内しなくなりました。** 縮まらない差分に対して、カードは Stop CDC してから Full Load を再実行し (既定は Append)、CDC を再び開始するよう示し、それをギャップレスと呼んでいました。今は移行タイプと CDC スタックの状態に合った手順を示します: ストリーミングしたことのある (または状態をまだ読み取っていない) スタックでは、先に Delete CDC infrastructure して再デプロイし、CDC が続く場合、再実行では Drop & reload を選びます。
-- **CDC は、保証できないギャップレスな開始や再開を約束しなくなりました。** Full Load のウォーターマークから始まる CDC はその後の変更しか運ばないため、Append の実行が残した行はそのままです: ターゲットにすでに行があった Full Load の後は、開始点のカード、Start CDC のダイアログ、Start のアクティビティログの行が *Gapless only if this Full Load did not append* と示し、Drop & reload での再実行を案内します。Full Load の確認ダイアログは、CDC に新しい開始点を与える実行では Append を推奨 (recommended) と呼ばなくなりました (既定は Append のままです)。Stop CDC の後の再開は、Stop が sink をドレインしないため、sink が適用していなかった変更を CDC トピックがまだ保持している間 (MSK での保持期間) だけギャップレスと案内します。
-- **PostgreSQL 18: 生成列を持つテーブルを REPLICA IDENTITY FULL のまま公開しなくなりました。** そのようなテーブルが publication に入ると、PostgreSQL 18 はソースでそのテーブルのすべての UPDATE と DELETE を失敗させますが、ツールはそこでも FULL を使えると判定していました。今はそのようなテーブルを公開する前に拒否し、そこで有効な対処法 (DEFERRABLE でなく生成列を含まない主キーと REPLICA IDENTITY DEFAULT) を示します。すべての PostgreSQL のバージョンで、DEFERRABLE な主キーは使える identity がない理由として明示するようになりました (以前は主キーがないという拒否のように読めました)。
-- **PostgreSQL: Full Load は、何かを書き込む前に、別のパイプラインがストリーミングしているか別のデータベースに属している同名のレプリケーションスロットを拒否します。** スロット名は CDC スタック名から決まるため、1 つのソースクラスタの 2 つの移行が同じ CDC スタック名を使うと、スロットを共有します。以前のバージョンはそのようなスロットを削除しようとしましたが、今は拒否のメッセージが対処法を示します。このデータベースで使用中でない同名のスロットは、引き続きこのスタックの以前のスロットとして置き換えるため、1 つのソースクラスタの移行ごとに別々の CDC スタック名を付けてください。最初の Start CDC は Full Load の開始点にもうないスロットを拒否します (そのまま開始すると、その間の変更をスキップしていました)。再利用する publication は、スロットを作成する前にパーティションテーブルをルートテーブルとして公開するよう設定するようになりました (以前は後から設定していたため、その間のパーティションテーブルの変更が複製されませんでした)。
-- **PostgreSQL: 継承 (INHERITS) の子テーブルを持つテーブルは自身の行だけを移行し、CDC はその子テーブルを公開しなくなりました。** Full Load は子テーブルの行もそのテーブルにコピーしており、CDC はそれらの行を更新も削除もしませんでした。また CDC の publication はそのテーブルを ONLY なしで列挙していたため子テーブルも公開し、使える REPLICA IDENTITY のない子テーブル (PostgreSQL は親の主キーを継承させません) の UPDATE や DELETE がソースで失敗していました。今はすべての移行タイプで Full Load、CDC、Validation がそのテーブル自身の行だけを読み、publication はそのテーブルを ONLY で列挙します。各子テーブルは選択すると独立したテーブルとして移行され (前提条件チェックの警告が示します。すべての行が子テーブルにある親は 1 行もロードしません)、そのようなテーブルをスナップショットする Start CDC は拒否されます。
-- **ソースのスキーマ変更ではないデッドレターを、スキーマ変更として報告しなくなりました。** 一意制約の競合 (`23505`)、存在しないターゲットテーブル (`42P01`)、sink がバインドできない値 (`07006`) の案内は "CDC does not replicate DDL. Apply the matching change to the target schema" で始まらなくなり、一意制約の競合の説明は考えられる原因とインデックス名を示します。テーブルの最後のデッドレターの後に開始した CHECKSUM 比較が一致すると、CDC ステップはそれらのデッドレター (ソースの TRUNCATE のものも) を未解決のエラーではなく *Verified by CHECKSUM* と表示します。
-- **Deploy CDC infrastructure は、アップロードしたとおりのプラグインファイルを登録します。** ファイルは、同じアカウントとリージョンでデプロイするすべてのツールのバージョンが共有する固定の名前で保存されていたため、スタックが登録する前に別のデプロイがファイルを置き換えることがありました。今は各ファイルを内容から決まる名前で保存し、1 回のリクエストでアップロードするため、中断したアップロードが見えないまま課金されるパーツをバケットに残さなくなりました。
-- **Deploy・Delete CDC infrastructure:** Deploy の直前に入力したスタック名のサフィックスを先に保存します (確認ダイアログが以前のスタック名を示すことがありました)。削除後に Redeploy CDC infrastructure を押すと CDC のサブステップが開いたままになり (以前は Full Load が開いていました)、*CDC infrastructure deleted* (または *CDC connectors removed*) の通知は、そのスタックを再デプロイまたは Start したときと Start over で消えます。PostgreSQL では、Delete のダイアログが、teardown がソースでそのスタックのレプリケーションスロットと publication も削除することを示します。
-- **Full Load:** Reload specific tables や Retry unfinished tables では、確認ダイアログの要約とデータのあるテーブルの数がチェックしたテーブルに従い、PostgreSQL の Full load + CDC の実行では "the source is accessed read only" の代わりに、実行がソースに書き込むもの (CDC の publication、レプリケーションスロットなど) を示します。作成中に接続が切れたインデックスは、`XX000` のときと同様に、失敗ではなく未確認 (テーブルを確認) と表示します。
-- **Connect:** デプロイが Aurora DSQL のエンドポイントを事前入力すると、ターゲットのリージョンもそのエンドポイントから入力します (リージョンを入力するまで Test target connection が失敗していました)。
-- **Start CDC:** 拒否された Start は、原因と対処法の全体を CDC ステップとアクティビティログに残します (ジョブのエラーは最初の行しか示しません)。
-- **Validation (PostgreSQL):** ソースの変更の行は、比較に失敗したように見える代わりに、PostgreSQL ソースではスナップショット以降の変更を判定しないことを示すようになりました (誰も書き込まなくても WAL の位置が進むためです)。
+- **主キー以外に一意インデックスがあるテーブルで主キーを変更しても、その行を失わなくなりました (sink プラグイン v53)。** sink は値を空ける変更を最大 5 分間待ち、それより長く続く競合はデッドレターにし、Cut over はそのテーブルが CHECKSUM で一致するまで保留します ([第 4 章 §4.4](docs/manual/ja/04-cdc-and-dsql-constraints.md#44-sink-がデータパスで-dsql-の制約を処理する方法))。
+- **ストリーミングしたことのある CDC スタックには、新しい開始点を与えなくなりました (その sink が古い変更をより新しい行の上に適用していました)。** Re-run Full Load (Drop & reload を選択) を行う前、または MySQL でより新しい開始点から Start CDC する前に、Delete CDC infrastructure して再デプロイしてください。
+- **CDC は、保証できないギャップレスな開始や再開を約束しなくなりました。** ターゲットにすでに行があった Full Load の後は Start CDC が *Gapless only if this Full Load did not append* と示します。
+- **PostgreSQL 18: 生成列を持つテーブルを、ソースでそのテーブルのすべての UPDATE と DELETE を失敗させる REPLICA IDENTITY FULL のまま公開しなくなりました。** DEFERRABLE でなく生成列を含まない主キーと REPLICA IDENTITY DEFAULT を使ってください。
+- **PostgreSQL: Full Load は、別のパイプラインが使っているか別のデータベースに属している同名のレプリケーションスロットを、削除しようとする代わりに拒否します。** 1 つのソースクラスタの移行ごとに別々の CDC スタック名を付けてください。
+- **PostgreSQL: 継承 (INHERITS) の子テーブルを持つテーブルは自身の行だけを移行し、CDC はその子テーブルを公開しなくなりました。** 各子テーブルは選択すると独立したテーブルとして移行されます。
+- **ソースのスキーマ変更ではないデッドレターをスキーマ変更として報告しなくなり、その後の CHECKSUM 比較が一致すると、それらのデッドレターを *Verified by CHECKSUM* と表示します。**
+- **Deploy CDC infrastructure は、アップロードしたとおりのプラグインファイルを登録します** (別のデプロイが先にファイルを置き換えることがありました)。
+- **その他の修正:** Full Load の確認ダイアログがチェックしたテーブルに従い、Connect が事前入力されたエンドポイントからターゲットのリージョンを入力し、拒否された Start CDC は原因と対処法の全体を残します。
 
 ### アップグレードの注意
 
-- **Sink プラグイン v53。** 以前のバージョンでデプロイした CDC スタックは、**Delete CDC infrastructure** してから再デプロイするまで、そのような主キーの変更をすぐにデッドレターにする以前の sink を使います (Start CDC はプラグインを置き換えません。このリリースのほかの変更は再デプロイ不要です)。スタックを削除するとストリーム位置と CDC トピックが失われ、PostgreSQL ではレプリケーションスロットも失われるため、Full load + CDC では CDC に新しい開始点を与えてください: Drop & reload を選んで Re-run Full Load し、次に新しいスタックで Start CDC してください。MySQL では代わりに、ソースが binlog をまだ保持している間なら、Start CDC が Full Load のウォーターマークまたは Manual の開始点から binlog を読み直せます (もう保持していなければ Start CDC が警告します)。その場合はそれ以降のすべての変更が再生され、ほかに一意インデックスがあるテーブルでは再生された変更がデッドレターになることがあり、Cut over はそのテーブルが CHECKSUM で一致するまで保留します。CDC only では、新しいスタックの Start CDC は、MySQL では Manual の開始点を与えない限りソースの現在の位置から始まるため、Aurora DSQL が最後に適用した変更より後の変更は複製されず、PostgreSQL ではすべてのテーブルを再びスナップショットするため、その間にソースで削除された行は Aurora DSQL に残ります ([第 6 章](docs/manual/ja/06-limitations.md#62-移行プロセスの制限))。
-- **プラグインファイル**は内容 (ハッシュ) で決まるキー (`cdc-plugins/<hash>/<file>`) に保存されるようになったため、次の Deploy CDC infrastructure でもう一度アップロードされます。どのスタックも所有しないプラグインバケットは、デプロイがアップロードしたすべてのバージョンを保持し、デプロイガイドの teardown の順序がこのバケットも扱うようになりました。
-- **PostgreSQL:** 以前のバージョンがロードした、継承の子テーブルを持つテーブルは Aurora DSQL に子テーブルの行も持っているため、Validation がそれらを EXTRA の行として報告するようになります: そのテーブルを Reload specific tables で Drop & reload して再ロードしてください。以前のバージョンがそのようなテーブルに作成した publication は、Delete CDC infrastructure で削除されるまで子テーブルを公開し続けます。
-- このバージョンでは、アプリスタックのテンプレートや IAM の変更は不要です (CDC スタックのテンプレートも変わりません)。このバージョンで保存したセッションは、0.1.567 でも読み込めます。
+- **アプリスタック: イメージのみの更新で、IAM の変更はありません。** このバージョンで保存したセッションは、0.1.567 でも読み込めます。
+- **CDC: sink プラグイン v53 にするには、Delete CDC infrastructure して再デプロイしてください (Start CDC はプラグインを置き換えません)。** するとストリーム位置が失われるため、Full load + CDC では Drop & reload を選んで Re-run Full Load し、次に Start CDC してください (MySQL では代わりに、ソースが binlog をまだ保持している間なら、Start CDC がウォーターマークから binlog を読み直せます)。CDC only では、MySQL は Manual の開始点を与えない限りソースの現在の位置から始まり、PostgreSQL はすべてのテーブルを再びスナップショットするため、その間にソースで削除された行は Aurora DSQL に残ります ([第 6 章](docs/manual/ja/06-limitations.md#62-移行プロセスの制限))。
+- **プラグインファイルは内容 (ハッシュ) で決まるキーに移るため、次の Deploy CDC infrastructure でもう一度アップロードされます。**
+- **PostgreSQL: 以前のバージョンがロードした継承の親テーブルについて、Validation が EXTRA の行を報告します。** そのテーブルを Reload specific tables で Drop & reload して再ロードしてください。以前のバージョンが作成した publication は、Delete CDC infrastructure で削除されるまで子テーブルを公開し続けます。
 
 ## v0.1.567
 
@@ -1149,50 +943,50 @@ v0.1.558 で入れた修正がライブ再検証では効いていないこと�
 
 ## v0.1.558
 
-同じ稼働中の PostgreSQL 17.7 → MSK → Aurora DSQL パイプラインから得た 5 件です。2 件は静かな CDC データ破損、1 件はテーブルを恒久的に検証不能にする問題、2 件は測定値と反対の内容を運用者に示していた画面です。
+同じ稼働中の PostgreSQL 17.7 → MSK → Aurora DSQL パイプラインから得た修正で、静かな CDC データ破損、検証できなかったテーブル、そして測定値と矛盾していた画面と事前チェックを直します。
 
 ### 修正 — 静かな CDC データ破損（プラグイン v47 → v48）
 
-- **シンクがソースが NULL を保持している位置に列の DEFAULT を書き込んでいました — 両方のソースエンジンで。** `Struct.get(Field)` は null スロットをスキーマの既定値に**置き換え**（connect-api 3.7.0 のバイトコードで確認）、Debezium の `TableSchemaBuilder` はその既定値を**ソース列自身の `DEFAULT` 句**から設定します。そのため DEFAULT を持つ nullable 列への CDC 書き込み NULL はすべて既定値として着地していました — 実機で再現: 列が `IS NULL` の行が既定値を保持して Aurora DSQL に到着し、エラーもデッドレターもログも一切なく、対照は正常でした（明示値は伝わり、省略時はソース自身の既定値）。Validation の CHECKSUM だけが捕捉し得ました。フィールド値は今後**そのまま**（`getWithoutDefault`）読まれます。Debezium シンクにとって正しい読み方である理由: レコードとスキーマは常に同じスキーマバージョン由来なので、null スロットはソース値が本当に NULL だという意味であり、しかも Debezium は値が既定値と**等しくても**実値を入れるため、動いていたものが壊れません。**PostgreSQL 限定の修正ではありません: MySQL も同様に誤っており、その挙動も変わります。**
-- **同じ置換が、キーを付け替えたテーブルで null キーの DELETE ガードを発火不能にしていました。** 付け替えたテーブルの**キースキーマにも**ソース既定値が載り、ソースコネクタは null キー要素で中断しません（`Failed to properly convert key value` を記録して継続）— そのため `Struct.get` が before-image に無かったキー要素を**捏造**しました。`requireNoNullKeyComponent` は**決して発火できず**、DELETE は架空のキーで送られ **0 行**に適用されて確認応答されました — ソース行は消え、ターゲットの複製は永久に残ります。スロットをそのまま読めば NULL が復元され、**既存の**ガードが実行可能な対処（`run ALTER TABLE <t> REPLICA IDENTITY FULL`）と共に発火します。新しいガードは追加していません — それが小さい変更で、易しい問いでした。
+- **CDC シンクは、両方のソースエンジンで、ソースが NULL を保持している位置に列の `DEFAULT` ではなく NULL を書き込むようになりました（MySQL の挙動も変わります）。** 以前は DEFAULT を持つ nullable 列への CDC 書き込み NULL がすべて、エラーもデッドレターもなく既定値として着地していました。
+- **キーを付け替えたテーブルで、キー要素が NULL の DELETE は対処（`run ALTER TABLE <t> REPLICA IDENTITY FULL`）を示す既存の null キーガードに掛かるようになりました。** 以前は DELETE が 0 行に適用され、ソース行は消えてターゲットの複製が残っていました。
 - 既存の cdc-stack には **Delete + Deploy CDC infrastructure** が必要です — `Start CDC` はプラグインを再登録しません。
 
 ### 修正 — そもそも検証できなかったテーブル
 
-- **PostgreSQL の `point`・`polygon`・`money` 列 1 つがテーブル全体のチェックサムを恒久的に失敗させていました。** `_checksum_kind` が PostgreSQL の列を **MySQL の空間型名の集合**で分類しており、MySQL の集合には `point` と `polygon` が含まれます — PostgreSQL も全く別の型に同じ名前を使います。その結果 PG の `point` が `binary` 種別に落ちて `encode(col, 'hex')` を描画し、これはソースの `point` にも text のターゲットにも存在しません: 実際の `run_validation` で `csum=None, ERROR=UndefinedFunction` として測定されました。`money` は同型で描画が違うだけ — ターゲットは numeric なので分岐は正しいものの、`round(money, integer)` も存在しません。Full Load は両方正しく移行するので**データはあるのに検証だけ不能**であり、カットオーバーのゲートは errored なテーブルで（正しく）ブロックするため、**恒久的な行き止まり**となって運用者を Fast sweep や ROW_COUNT へ押しやりました — 比較していない列について clean を報告できる唯一の経路です。空間型の分岐は MySQL 専用になり、解決できなかった PG のターゲット型は MySQL の型表ではなく Schema Conversion 自身の置換から導出され、numeric の分岐は `(col)::numeric` へキャストします（本物の numeric には no-op）。稼働中の PostgreSQL 17.11 と稼働中の DSQL で測定: ソース `('(1,2)'::point)::text` → `(1,2)`、ターゲット `('(1,2)'::text)::text` → 同一バイト、`money` は両方 `12.340000`。**MySQL ソースの移行で描画される SQL はバイト同一です** — キャストは PG ソースのフラグで制御しています。「等価」より「不変」のほうが守るのが安い性質だからです。
+- **PostgreSQL の `point`・`polygon`・`money` 列がテーブル全体のチェックサムを失敗させなくなりました。** Full Load はデータを移行していましたが、テーブルを検証できず、カットオーバーのゲートがそのテーブルでブロックしていました。なお MySQL ソースの移行のチェックサム SQL は変わりません。
 
 ### 修正 — 自らの測定値と矛盾していた画面
 
-- **CDC モニタが、生きた変更ストリームの上にも、完全に停止したシンクの上にも、最強の全クリアを描画していました。** idle の判定と停止検出はどちらも**同じ 0.1 rec/s のしきい値**に依存し同じ帯域で盲目になり、しかも配備済みの 5 分ハートビートがそこでソースレートの実際の床になるため、しきい値を下げることもできません。実機測定: 72 秒で変更 6 件 → ソース 0.06 rec/s のとき、UI は緑の *"No changes flowing — pipeline idle"* と *"Caught up — no replication lag"* を、**そのレートを表示する自分のゲージの真上に**描画しました。さらに悪いことに、ソースは生成し続けているのにシンクが**何も**適用していない全面的な複製停止も同じ帯域に入り、同一の緑を描画しました。カットオーバーの時期を判断するときに読むまさにその表示です。各行は今後**測定値と排除できないこと**を述べ（*"At or below the idle floor (0.06 rec/s in, 0.00 rec/s out) — up to ~6 changes/min is indistinguishable from drained"*）、ラグのカードは *"Caught up"* ではなく *"No replication-lag datapoint in the recent window — the sink reports lag only while it is applying"*、トーンは緑ではなく中立、ツールチップも idle を排出の証拠として提示しません。0.03 rec/s（= 実際の変更ストリーム）に *"pipeline idle"* を断定していたテストがそれ自体欠陥であり、今は正直な文言と**停止したシンク**のケースを固定します。
-- **Stop CDC は *"You can stop and restart as often as you like"* と述べていましたが、PostgreSQL では保持されたレプリケーションスロットが停止中ずっとソースの WAL を固定します。** コネクタ設定は意図的に `slot.drop.on.stop=false` です — それが位置が生き残る**理由**です — しかし非アクティブなスロットも `restart_lsn` 以降のすべての WAL セグメントを保持し、PostgreSQL の既定 `max_slot_wal_keep_size = -1`（稼働ソースで測定）ではサーバ側の回収が**まったくありません**。スロットの健全性を警告していた唯一の場所は、まさにこの状態で到達不能でした — CDC が**ストリーミング中のみ**描画されるためです。ダイアログは今後、PG 限定の段落でスロット・無制限の保持・それを解放する唯一の操作（Delete CDC infrastructure）を明示し、誘い文句は *"Restart as often as you like — but do not LEAVE it stopped."* に限定されます。MySQL の文言はバイト同一です: binlog の保持はソース自身の方針であり、このツールが握るスロットではありません。スロットの読み取りは**固定している WAL のバイト数**も報告します — すでに `restart_lsn` を読んで使っていなかった**既存の `SELECT` 1 回**の中で計算し、**恣意的なしきい値なしに**事実としてのみ提示します。ストリームが生きている間に保持バイトが増えるのは正常で、絶対的な警報線は推測を上限のように提示することになります。
+- **CDC モニタは、低い変更レートや停止したシンクの上に緑の *"pipeline idle"* と *"Caught up"* を表示しなくなりました。** 今後は測定したレートと、それでは排除できないことを中立のトーンで述べます。
+- **PostgreSQL では、Stop CDC のダイアログが、保持されたレプリケーションスロットが CDC の停止中ずっとソースの WAL を保持し続けることを警告するようになりました。** 再開は何度でも構いませんが、停止したまま放置しないでください: スロットを解放するのは Delete CDC infrastructure だけです。
 
 ### 修正 — データ損失を「問題なし」と述べていた事前チェック
 
-- **CDC の列チェックが `bit`/`bit varying` の 3 つの宣言形を "carries fine" と述べていましたが、事実ではありません。** `bit`/`varbit` を**配列要素の場合のみ**問題とみなし、コメントはスカラーの bit/varbit が「正常に複製される」と断言していました。配布済みシンクに対する実機測定の結果、**4 つの幅の帯域のうち 3 つでデータが失われます**: **長さ未指定**（`atttypmod = -1`、Debezium は 2147483647 ビットと報告）または **65535 超**は、ターゲットが格納できない幅なのでシンクが拒否し**行全体がデッドレター**。**幅 ≤ 1**（素の `bit`、`bit(1)`、`bit varying(1)`）は Debezium が 1 ビット列を Connect の BOOLEAN にマッピングするため、ソースと Full Load が `1`/`0` を描画する位置に `true`/`false` として到着。**`bit varying(n)` の 2..65535** は Bits ペイロードに値ごとの長さが無いため、`n` より短い値が先頭にゼロを得ます。正確なのは n ≥ 2 の `bit(n)` だけです。**いずれもシンク側ではどのプラグインバージョンでも修正できません** — ワイヤは本物の PostgreSQL `boolean` と区別できない素のブール値を運び、バイト列には長さがありません — だからこそ事前チェックである必要があります。上限は Java ソースを読むテストでシンクの `MAX_STORABLE_BIT_LENGTH` に固定し、両者がずれないようにしました。旧挙動を**固定していたテスト**は削除しました。
-- **同じチェックがテーブル全損を過大に主張していました。** *"EVERY insert, update and delete on this table dead-letters … nothing reaches the target"* と述べていましたが、実機では問題の列を NULL のままにする行は**正常に着地**します — シンクの変換器は非 NULL 値にしか到達しません。今後は *"every insert, update and delete that POPULATES this column"* と述べ、必ずしもテーブル全体ではないことを明示するので、過大な阻害文言を根拠にテーブルをキャプチャ対象から丸ごと外す事態を防げます。（*"for the jsonb target column"* も、ターゲットが text であるスカラーには誤りでした。）
+- **CDC の列チェックは、CDC が正確に運べない `bit` / `bit varying` 列を指摘するようになりました — 正確なのは n が 2 から 65535 の `bit(n)` だけです。** それ以外は行がデッドレターになるか値が変わって到着し、どのシンクプラグインバージョンでも修正できません。
+- **同じチェックは、そのようなテーブルへの変更がすべてデッドレターになるとは述べなくなりました:** その列を NULL のままにする行は正常に着地するため、今後は *"every insert, update and delete that POPULATES this column"* と述べます。
 
 ## v0.1.557
 
-稼働中の PostgreSQL 17.7 -> MSK -> Aurora DSQL パイプラインを実際に動かし、各発見を敵対的に検証して見つけた 8 件です。うち 5 件は **false MATCH** の経路 — データが違うのに Validation が同一と報告する — であり、カットオーバーのゲートはその判定を読みます。
+稼働中の PostgreSQL 17.7 -> MSK -> Aurora DSQL パイプラインで見つけた 8 件の修正で、うち 5 件は Validation が異なるデータを MATCH と報告していたケースであり、カットオーバーのゲートはその判定を読みます。
 
 ### 修正 — Validation が異なるデータを MATCH と報告し得ました
 
-- **Validation が両端を Step-1 Evaluation の列リストで描画していたため、Step-1 以降にソースへ追加された列をどちらの端も比較していませんでした。** ツール自身の `run_validation` と実際のカットオーバーゲートで測定: ソースの `b` 列がインベントリに無いと、ソースとターゲットのチェックサムがともに `987905485956210544` → `matched=True`、`release=clean` となり、ターゲットの `b` は全て NULL でした。CDC 中はツール自身のドリフト復旧案内を辿ると到達し、**Full Load のみ**の実行ではデッドレターもバナーも一切ありません。Validation は今後ソースの現在の列集合を読み、比較が一度も見ていない列があればその名前を示してテーブルを **`unverified`** と判定します — 決して `matched` にはしません。この読み取りに**追加コストはありません**: numeric スケールのゲートが既にテーブルごとに発行していたカタログ読み取り 1 回が両方の検査を担います（読み取り回数を数えるテストで固定）。逆方向（カタログが返さないインベントリ列）は**意図的に報告しません**: 権限でフィルタされた MySQL の `information_schema` は部分集合を返し、ソースの `DROP COLUMN` と区別できないため、報告すると誤警報になります。その方向は既に自力で fail-closed です。
-- **チェックサムの numeric `to_char` マスクが `10^65` でオーバーフローして `####` になり、同符号の大きな値がすべて同一にハッシュされていました。** 等しい値が**一つも無い**2 つのテーブルがともに `1731913885547001690` でした。コンバータが `numeric(80,0)`/`numeric(100,10)` をそのまま通し（クランプは精度 1000 超でのみ発動）、Aurora DSQL がその桁を正確に格納するため到達します。マスクは撤去し、`round(col, s)::text` がスケールを固定して `numeric_out` がどの精度でも正確な桁を出します。114 組のスイープ（`NaN`、±`18446744073709551615`、`10^63..10^66`、64/65/66 ナイン × スケール 0/2/4/6/30/**-2**）で旧描画と 31 組が異なり、**そのすべてが `|round(v,s)| >= 10^65`** — 変わったのは false MATCH の帯だけです。末尾ゼロのパディングは保たれ（`round(0.5,6)::text` → `0.500000`、両エンジンで同一）、追加スキャンなしで約 4〜6 倍高速です。MySQL ソースはもとより影響を受けません（`DECIMAL` は 65 で上限）。
-- **チェックサムが両端を Step-1 の宣言スケールに丸めていたため、ソース列のスケールが増えると必ず等しくなりました。** ソース `numeric(12,4)` の 1.2345 に対しターゲット `numeric(12,2)` の 1.23 が両端とも `2173333018188135561` — 3 行中 2 行が異なるのに MATCH、エラーもデッドレターもなく、CDC 無しの Full Load 経路だけで到達します。描画スケールは今後ソース型の新鮮な読み取りから取ります。意図的な丸めはそのままなので、ツール自身がクランプしたターゲットスケールは引き続き等しく比較されます。
-- **`extra_float_digits` だけが PostgreSQL ソースセッションで固定されておらず、チェックサムがローダ自身の劣化した式を再利用していたため、その損失が MATCH と報告されました。** float 配列は `CAST(to_jsonb(col) AS text)` で読みます。ソースが下げられた値を継承すると（RDS/Aurora は -15..3 を許容、パラメータグループで設定可能）流入時に切り捨てられます。`-5` で測定: `12345.6789012345` → `12345.6789`。今後は `3` に固定します。正の値はすべて PostgreSQL の最短往復出力を選ぶので、ターゲット側の設定に関わらず一致します。
-- **float 列が CHECKSUM から完全に除外されていた**ため、float の相違が見えませんでした。今後は PostgreSQL ソースについて、両エンジンで同一であることを測定した描画で比較します。これが `NaN`/`±Infinity` の破損を**検出可能**にします: Kafka Connect 自身の `JsonConverter` が正しいワイヤ文字列 `"NaN"` をシンクが見る前に `0.0` に変えるため、いかなるシンクの変更でも復元できません — 誠実な対処は復元できる振りではなく fail closed です。`-0.0` は依然検出不能で、そのように文書化しました: `to_jsonb` が両エンジンで符号付きゼロをともに `0` と描画し、Aurora DSQL は格納された `-0.0` を `0` に正規化するため、ここで不一致を出せば恒久的な誤りになります。
+- **Evaluation 以降にソースへ追加された列があると、その名前を示してテーブルを `unverified` と判定するようになり、決して `matched` にはしません。** 以前はどちらの端もその列を比較せず、その列が全て NULL のターゲットが Validation とカットオーバーのゲートを通過し、Full Load のみの実行でも同じでした。
+- **チェックサムは、大きさが `10^65` 以上の PostgreSQL `numeric` 値を、桁どおりに、より高速に比較するようになりました。** 以前はそれほど大きな同符号の値がすべて同じチェックサムになり、等しい値が一つも無い 2 つのテーブルが一致していました。MySQL ソースはもとより影響を受けません。
+- **チェックサムは、Evaluation で読んだスケールではなく、ソース列の現在のスケールに丸めるようになりました。** 以前はその後スケールが増えたソース列が、ターゲットの小数桁が少なくても等しく比較されていました。ツール自身がクランプしたターゲットスケールは引き続き等しく比較されます。
+- **PostgreSQL ソースセッションで `extra_float_digits` を 3 に固定するようになりました。** 以前はこの値を下げたソース（パラメータグループで設定可能）で float 配列が読み取り時に切り捨てられ、Validation はその損失を MATCH と報告していました。
+- **PostgreSQL ソースの float 列が CHECKSUM に含まれるようになり、CDC が防げない `NaN` / `±Infinity` の破損を検出します。** `0` として格納された `-0.0` は依然検出できません。
 
 ### 修正 — 静かな CDC 障害
 
-- **キャプチャ対象テーブルへのソース `TRUNCATE` がどこにも複製されず、どこにも現れませんでした。** Debezium の `skipped.operations` は既定が `t` で（配布 jar のフィールド説明から直接確認）、cdc-stack はそのキーを設定したことがありません。前後に対照 INSERT を置いて測定: 対照は両方ターゲットに到達し、TRUNCATE は**レコードを一切生成せず**（当該分の poll/write レート 0、ログ 0 行）、テーブルはソース 1 行対ターゲット 10 行で終わりました。テンプレートは今後 PostgreSQL ソースで truncate を発行し、シンクは TRUNCATE を**名指し**してデッドレターにします: Aurora DSQL に `TRUNCATE` は無く正しい適用が存在せず、ターゲットは切り捨てられた行を保持し続け、復旧は **Drop & reload** です（upsert のみの reload はソースに無い行を除去できません）。シンクの分岐が無いとイベントは delete 経路に落ち *"Cannot build DELETE ... no primary key"* としてデッドレターになっていました — 見当違いのことで大声を上げる形です。**MySQL は変更しておらず、これは不在ではなく既知のギャップです**: MySQL プラグインは `debezium-connector-binlog-2.7.4.Final.jar` を同梱し、そのバイトコードが同じ既定値で truncate 発行をゲートするため、MySQL ソースも同じように盲目です。その経路は稼働中の MySQL ソースで未検証のため、ブロックはバイト同一のまま残しテストで柵を設けました。
-- **ソースコネクタの列単位の値変換失敗が、その列を静かに NULL として届けていました。** `NaN` を保持する `numeric` と `bit(n)[]` 列がそれぞれ列名を含む ERROR を記録し、空で到着しました。行は**到着し**、デッドレターは無く、CHECKSUM だけが見られました。モニタは今後それらの行を読み、テーブル・列・型を名指しします。意図的に**デッドレターではなく**、**スキーマドリフトの種類でもありません**: これらの行はターゲット上にあり、隔離として数えるとカットオーバー判断が依拠する数値が膨らむからです。実際に採取したログ 33,812 件で検証 — ERROR 18 行が 6 つの異なる列に解析され、2 つのパーサは証明可能に排他で、2 つの読み取りは各自の位置を保つため互いの未確認行を飛ばせず、レコードは (テーブル, 列, 型) のみを保持するのでいかなる値も UI や永続ログに届きません。
-- **ADD COLUMN ドリフトに対してツールが推奨していた復旧はそれを修復できず、その replace 変種は治した列を破壊しました。** テーブル単位の Reload はドリフト前の列しかコピーせず、`SKIP_EXISTING` は既存行を書き直さないため、デッドレターになった UPDATE は Reload では**到達不能**でした。案内は今後、何が何を実際に修復するのかを正確に述べ、replace は変換に無い列をターゲットが保持している場合、運用者が手で追加した列を静かに落とす代わりに**拒否**します。**意図的に追加しなかったもの**: オプトインの上書き reload モード — Aurora DSQL の複数行 `INSERT ... ON CONFLICT`（衝突しない行を静かにスキップする）をホットパスに載せ、より小さな欠陥を直すために最悪の欠陥クラスを賭けることになり、`Drop & reload` が既にデッドレターの UPDATE を修復します。Full Load のローダはバイト同一です: 再開は依然未完了の PK レンジのみを再実行し、実際の読み込み中キャンセルで稼働検証しました。
+- **PostgreSQL ソースのキャプチャ対象テーブルへの `TRUNCATE` は、消えずに TRUNCATE と名指ししてデッドレターになるようになりました。** Aurora DSQL に `TRUNCATE` は無くターゲットにその行が残るため、**Drop & reload** で復旧してください。MySQL ソースの `TRUNCATE` は依然として複製も報告もされません（既知のギャップ）。
+- **ソースコネクタが列の値の変換に失敗してその値を NULL として届けると、CDC モニタがテーブル・列・型を名指しするようになりました。** 以前は行がその列だけ空のまま到着し、CHECKSUM だけが見られました。そうした行はデッドレターにもスキーマドリフトにも数えません。
+- **ADD COLUMN ドリフトの復旧案内が、何が実際に修復するのかを述べるようになり、replace は変換に無い列をターゲットが保持している場合に拒否します。** 以前は案内されたテーブル単位の Reload ではデッドレターになった UPDATE を修復できず、replace は手で追加した列を静かに落としていました。**Drop & reload** がこれらを修復します。
 
 ### 追加
 
-- **CDC が運べない列を名指しする事前チェック** — 課金されるインフラが作られる前に。PostgreSQL ソースでは `interval[]`、`varbit[]`、`money[]`、`xml[]`、`point[]`、`name[]`、`tsvector` はすべての変更イベントから落ち、`bit(n)[]` は変換が失敗し、`timetz[]`・精度指定のない `numeric[]`・`bytea[]` は行全体をデッドレターにします。いずれも Full Load は正しく投入するので、相違は CDC で到着した行にのみ存在します。意図的に非ブロッキングの WARN です: FAIL にすると、それらの列を正しく運ぶ Full Load まで止め、UI には解消手段がありません。多次元配列はチェックせず文書化しました — `attndims` は*宣言上*の次元数に過ぎず PostgreSQL は双方向とも強制しないため、実際の 2-D 値を見逃しつつ 1-D のみの列で誤発火します。
-- シンクプラグイン **v46 → v47**。既存の cdc-stack には **Delete + Deploy CDC infrastructure** が必要です: `Start CDC` はプラグインを再登録せず、`skipped.operations` の変更がいずれにせよソースコネクタを置き換えるため、両者は同じ 1 回の再配備です。
+- **非ブロッキングの CDC 事前チェック（WARN）が、CDC が運べない PostgreSQL の列を、課金される CDC インフラが作られる前に名指しします。** 一部の配列型と `tsvector` は、CDC で到着すると欠落するか、変換に失敗するか、行全体がデッドレターになりますが、Full Load は正しく投入します。多次元配列はチェックしません。
+- **シンクプラグイン v46 → v47: 既存の CDC スタックには Delete + Deploy CDC infrastructure が必要です。** `Start CDC` はプラグインを再登録しません。
 
 ## v0.1.556
 
@@ -1320,30 +1114,32 @@ v0.1.558 で入れた修正がライブ再検証では効いていないこと�
 
 ### 修正
 
-- **needle のない connector 障害は、課金される待ち時間をすべて費やした後に状態だけを報告していました。** `_connector_failure_message` は worker ログの tail を取得して既知シグネチャ表と照合し、**何も一致しなければ tail を破棄して** `<connector> entered FAILED state.` だけを返していました — connector 作成の待ち(connector ごとに `connector_timeout_seconds` = 45 分)を耐え抜いた利用者が、何かを知るために MSK Connect のロググループを自分で開く必要がありました。現在は最後のログ行をそのまま繰り返します。これはどの needle よりも一般的です: 誤った原因を断定できず、まだ needle のないすべての障害モードを覆います。TIMEOUT の経路でも維持されます — 唯一のタスクが起動中に死んだ connector は予算が尽きるまで `CREATING` に留まり状態自体が何も語らないため、まさにその経路で最も重要です。抜粋は長さが制限され(Java のスタックトレースは無限です)、通知とダウンロード可能なアクティビティログに届く前に資格情報のマスキングを通ります(Property 7)。connector のパスワードは Kafka Connect がマスクする別個の `database.password` 設定なので、既知の漏洩ではなく多層防御です。
-- **ツールが代わりに追加できない唯一のファイアウォールルールについて、誰も触れていませんでした。** cdc-stack は**自身の** connector セキュリティグループにしかルールを追加できません — ソース向きのルールは EGRESS であり、テンプレート自身のコメントも「ルートテーブル + ソース SG のインバウンドルールが実際の到達可能性を決める」と認めています。利用者のデータベース側の逆方向 INBOUND ルールは利用者の担当であり、それが無いと両方の connector が作成され、課金され、そして単に RUNNING に到達しません — セキュリティグループについて学ぶ最も高価な方法です。現在 Deploy ダイアログは、ソース**自身の**セキュリティグループ id とポートを埋めてそのルールを明示します。ダイアログが既に行っている `DescribeDBInstances` のレスポンスから取るので、追加の API 呼び出しも追加の IAM もありません(そのレスポンスを取得して VPC id 以外を捨てていました)。`info` のトーンで Deploy を**ブロックしません**: そのルールは VPC 全体のルールで既に満たされていることが多く、ツールは顧客リソースを読まずには証明できず、誤ったブロックの方が悪い欠陥です。
-- **「consistent」バッジが同じ行の「12m behind」の隣に並びえました。** `replication_lag_ms` は自らを「MAX(pk) の先端フォールバックより**優先される**正確な Stream lag シグナル」と文書化し、`consistency` の docstring も既に「ストリームの high-water (PK) / 時間ベースの lag シグナルを組み合わせる」と主張していましたが、`stream_caught_up` は `pk_gap` だけを読んでいました。そのため測定された 12 分の遅延が緑で表示され、単一の整数 PK を持たないテーブルには先端シグナルがまったくありませんでした。現在は時間ベースの lag を先に読み、PK ギャップはフォールバックとしてのみ使います。閾値は 30 秒です(ライブストリームは常にわずかに遅れており、connector チップが既に使う `lag_warn_seconds` と揃えて、テーブル単位の判定とパイプラインチップが矛盾しないようにしました)。等しい行数ももはやこれを上書きしません: UPDATE のみのワークロードは件数を変えず、insert/delete のペアは 0 に相殺されるため、ターゲットはサイズが同じで内容が古い状態になりえます — カットオーバーの判断が決して緑と読んではならない、まさにその状態です。lag が `None` の場合は依然としてアイドル/追いついた状態であり、決して「遅れている」ではありません。
-- **モニタリングの凡例がライブメトリクスを go/no-go に変えていました。** 「Stream lag」が `「caught up」= ターゲットは最新(カットオーバーして安全)` と説明しており — ツールがそうした唯一の箇所です — これは到達可能な 1 つの状態で誤りです: 初期スナップショットがまだ**到達していない**テーブルには lag のデータポイントが無いため「caught up」と読めますが、その変更は 1 つも届いていません。Consistency の凡例にも対になる欠落がありました — 緑でなければ調査せよとだけ説明し、緑がスナップショットの到達を証明しないことは書かれていませんでした。現在は両方がその点を述べ、実際にカットオーバーをゲートする権威(Validation の厳密な比較)を指します。レンダリング全体を駆動せずに安全性の主張をテストで固定できるよう、モジュール定数として保持します。
-- **Validation がターゲットの余剰行の原因を 1 つに断定し、再スナップショットする開始ではそれが誤った原因でした。** 通知のヘッダーは「適用されなかった delete」と述べ、本文は `REPLICA IDENTITY` と DLQ へ誘導していました。その原因は実在しますが、同じ兆候にはここでより起こりやすい無害な原因があります: 再開すべきレプリケーションスロットを持たない CDC 開始は再スナップショットし、新しいスナップショットはまだ存在する行のみを報告するため — Full Load と CDC 開始の間にソースで削除された行は delete としてストリーミングされたことがありません。v0.1.544 が開始時点でこれを開示し、Step 4 で現れるのですが、この通知だけを読んだ利用者は存在しない `REPLICA IDENTITY` のバグを探し回ることになります。現在は両方の原因を挙げ、どちらかを見分ける手段としてアクティビティログを案内します。対処法は変わらず、両方の原因に有効です。
+- **失敗またはタイムアウトした connector のログが既知の原因に一致しない場合、状態だけでなく worker ログの最後の行を、長さを制限し資格情報をマスクしたうえで報告するようになりました。** 以前は connector ごとに最大 45 分の待ちの後に FAILED 状態に入ったことだけを伝え、MSK Connect のロググループを自分で開く必要がありました。
+- **Deploy ダイアログは、ソースデータベースのセキュリティグループに追加すべきインバウンドルールを、ソース自身のセキュリティグループ id とポートを埋めて明示するようになりました。** ツールはこのルールを代わりに追加できず、ルールが無いと両方の connector が作成され課金されても RUNNING に到達せず、この通知は `info` のトーンで Deploy をブロックせず、新しい IAM 権限も不要です。
+- **テーブルの「consistent」判定は、時間ベースのストリーム lag を先に読み(閾値 30 秒)、等しい行数がそれを上書きしなくなりました。** 以前は 12 分遅れと測定されたテーブルも、UPDATE のみのワークロード後の古いターゲットも緑で表示されることがありました。
+- **Stream lag の凡例は「caught up」をカットオーバーして安全という意味で説明しなくなり、Consistency の凡例は緑がスナップショットの到達を証明しないと述べるようになりました。** 初期スナップショットがまだ到達していないテーブルは、変更が 1 つも届く前に「caught up」と読めることがあり、現在は両方の凡例がカットオーバーをゲートする Validation の厳密な比較を指します。
+- **ターゲットの余剰行に関する Validation の通知は、両方の原因を挙げるようになりました: 適用されなかった delete、または再開すべきレプリケーションスロットが無く再スナップショットした CDC 開始です。** 再スナップショットは Full Load と CDC 開始の間にソースで削除された行を delete としてストリーミングせず、どちらの原因かはアクティビティログで分かり、対処法は変わりません。
 
 ### 変更しなかったもの(調査のうえ意図的にそのままにした)
 
-- **Kafka のトピック retention は MSK Serverless の既定値のままです。** レビューで、設定されていない `retention.ms`/`retention.bytes` が大規模な再スナップショットで行を静かに失いうると指摘されました。MSK のドキュメントで検証し、主張どおりとしては却下しました: `retention.bytes` はパーティションごとに**最も古い**バイトを切り詰めるため、容量だけでは何も失われず、文書化されたパーティションごとの上限(ingress 5 MBps 対 egress 10 MBps)から sink が構造的に追い越されることはありません — 損失には sink が 7 日またはパーティションあたり 250 GiB 以上遅れる必要があり、その結果は Validation の厳密な比較とカットオーバーのゲートが既にリリースを阻止します。`retention.ms=-1` の固定は設計したうえで破棄しました。その修正自身の失敗モードの方が悪いからです: MSK Serverless はその値を `--alter` の例でしか文書化しておらず `CreateTopics` 時点での受理は推論であり、拒否されればトピック作成のカスタムリソースが失敗して**すべての利用者の Start CDC をハードブロック**します(v0.1.438 の `lc_numeric` リグレッションと同じ形)。さらに `PLUGIN_VERSION` の更新が必要で、既存の cdc-stack はすべて Delete + Deploy が必要になり、ライブの MSK 実行でゲートする必要があります。推論のまま出荷する代わりに、分析が繰り返されないようここに記録します。
+- **Kafka のトピック retention は MSK Serverless の既定値のままです。** レビューはこれにより大規模な再スナップショットで行を静かに失いうると指摘しましたが、MSK のドキュメント上、損失には sink が 7 日またはパーティションあたり 250 GiB 以上遅れる必要があり、そうなった場合は Validation の厳密な比較とカットオーバーのゲートが既にカットオーバーを阻止します。
 
 ## v0.1.544
 
+CDC へ進む PostgreSQL の `Full Load のみ` の実行は、デプロイ前に CDC がソースを再読み込みすることを知らされるようになり、その引き継ぎを「ギャップなし」としていた画面も修正しました。
+
 ### 修正
 
-- **`Full Load のみ`を実行した後に CDC へ進む PostgreSQL の利用者に、ツールがソース全体を再読み込みしようとしていることが一切伝わっていませんでした。** `Full Load のみ`はレプリケーションスロットを記録せず、PostgreSQL の論理スロットは過去の位置に作成できません — そのため後から CDC を開始すると `snapshot.mode=initial` + `publication.autocreate.mode=filtered` で動作します: connector が自前の publication とスロットを作成し、選択したすべてのテーブルを再スナップショットしてからストリーミングを開始します。無損失で正当な経路ですが、ソースをもう一度読み込み、すべての行が再び MSK を通って DSQL に入り、ロード後にソースで削除された行はターゲットに残ります。ツールには既に良い説明があったのですが、たった 1 つの再評価がその説明すべてを同時に無効化していました。`cdc_start_resnapshots` は(選択ではなく)導出される値なので、有効なボタンの横に赤い FAIL が並ばないよう publication の不在を `INFO, required=False` に再評価したところ — その同じ再評価が remediation 文字列を空にし、`resnapshot_resolvable_failures` を `[]` にし(「どちらの道もソーステーブルを再読み込みします」の分岐がまったくレンダリングされない)、Start ダイアログの「ソーステーブルを再度読み込むコスト」の分岐も通らなくなりました。残ったのは緑のバッジの下に折りたたまれた INFO 1 行、しかも利用者がそれを選んだかのような文面だけでした。現在は: その前提条件の行は **WARN** になり(依然 `required=False` なので `can_proceed` は true、何もブロックしません — WARN であることでセクションが自動展開され、実際に読まれます)、コストと対処の両方を含みます。同じ開示が **Deploy CDC infrastructure ダイアログの時間あたりコスト見積りの直下**、つまりキャンセルがまだ安価な最後の地点に表示されます。そして Start ダイアログの「Ready to start CDC」通知は、先に走るスナップショット段階に触れずに connector が「数分で」ストリーミングを開始するとは言わなくなりました。これらすべてが `pg_snapshot_mode` 自体に固定された 1 つの述語から導出されるため、開示が説明対象の connector 設定とずれることはありません。
-- **再スナップショットするその経路で、4 か所が「ギャップなし」と断言していました。** start-point カードのホバーヘルプは無条件に「Automatic は Full Load スナップショットが終わった場所から正確に再開します(ギャップなし、重複なし)」と述べていました — カード上で Automatic に付いた唯一の説明文なので、利用者がモデルを形成するまさにその瞬間に誤ったモデルを教えていました。テーブルセットのグリフはそのセットが「引き継ぎをギャップなしにするもの」と述べ、エンジン判定なしに `full_load_ran` だけでゲートされていました。恒久的なアクティビティログの記録は、ウォーターマークがあれば常に「(gapless from the Full Load watermark)」を付け、`slot_name` を参照しませんでした — 沈黙より悪いことです。Step 4 でソースにもう存在しない行が見えるはずで、それを説明できる唯一の永続的な記録がその行だからです(現在は削除行の残留を記録します)。さらに、この経路の PostgreSQL 利用者が*必ず*最初に出会う no-report の Deploy ブロックは、MySQL の仕組みである「ソースのバイナリログ」を確認せよと告げていました — 次の分岐がすでにエンジン別に分かれている同じ関数の中で。
-- **start-point カードがその下のボタンと矛盾していました。** スロットのない PostgreSQL Automatic では、カードは有効な青い「Start CDC」の真上に琥珀色の「Action needed」バッジを表示し(ボタン自身の準備判定は WAL LSN で通ります)、**あらかじめ選択された**既定値を "Automatic — needs a Full Load slot (unavailable)" と表示し、再スナップショットを *Manual* の動作として提示していました — そのため既定値をそのままにすることが「私はそれを選んでいない」と読めましたが、それこそが Automatic の動作です。カードのコードコメントには既に「スロットなしで Automatic を選ぶのは行き止まりではない」と書かれていました。現在その開始点は**解決済み**として扱われ、ラベルは Automatic が何をするかを明示し、通知は原因別の対処とともにコストを伝えます。connector 設定プレビュー — その中の params ファイルは `PgSnapshotMode: initial` / `PgPublicationAutocreateMode: filtered`、つまりツール自身の機械可読な言葉で再スナップショットを出力します — も、この経路で early-return により消えることはなくなりました。MySQL では常に表示されていたので、PostgreSQL の経路が別のアプリのように見えていた箇所も 1 つ閉じられました。
-- **1 つのメッセージが 3 つの異なる原因をすべて「スロットなし」に帰し、そのうち 2 つは対処まで誤っていました。** `_cdc_watermark` は `DONE` に達しなかったロードの `slot_name` を意図的に取り除くため、取り除かれたウォーターマークでは「そもそも作成していない」と「まだ採用していない」を区別できません — その結果、単に失敗しただけのロードの利用者は「スロットが記録されていない」と告げられ、ロード全体をやり直すよう案内されました。失敗したテーブルを再試行すれば十分なのに(ジョブが `DONE` になればスロットは自動的に回復します)。利用可能なスロットがあるのに Manual を選んだ利用者も、スロットがないと告げられていました。現在、原因は**生の job** から読み取られ、ケースごとに固有の対処を持ちます: `no_slot` → 「Full load + CDC」でやり直す、`unfinished_load` → 失敗したテーブルを再試行する、`manual` → Automatic に戻す、`no_watermark` → ここでは何も読み込んでいないので「再度」読むという主張自体をしない。どの文面も Full Load との所要時間の等価性を述べません — 再スナップショットはバルクローダーではなくストリーミングパイプラインを通り、本リポジトリ自身の計測がその 2 つを 1 桁の差に置いています。
-- **ターゲットの外部キー前提条件が、MSK の支出が承認された*後*にしか確認されていませんでした。** `Full Load のみ`の実行は設計上、外部キーを適用して検証します。それこそが、後から CDC に切り替えたセッションが強制された FK をターゲットに持ったまま到達する経路です — ところがそのゲートは Start CDC ダイアログとワーカーのバックストップにしかありませんでした。そのため利用者は MSK Serverless クラスターの費用を支払った後に "Remove the target's foreign keys before streaming" で拒否され、クラスターはアイドル状態で課金され続けました。現在は同じプローブが Deploy ダイアログでも**順序に関する警告**として実行されます(Deploy は有効のまま — 行き止まりではないからです: このマイグレーションが作成した FK には Start ダイアログにワンクリックの削除があり、カットオーバーが再作成します)。
-- **AI アシスタントの CDC 診断が、すべてのセッションで、毎回の呼び出しで死んでいました。** `get_cdc_pipeline_diagnostics` がペイロードを `_dm.cdc_start_mode()` ではなく `_dm.cdc_start_mode` で構築していたため、`json.dumps` が `Object of type method is not JSON serializable` を投げ、このツールの catch-all がそれを `{"status": "error", "message": "tool lookup failed"}` に変えていました。テストダブルがすべて属性バッグで、存在しない名前が `None` に解決されるため誰も気づきませんでした。回帰テストは**実際の** `DataMigrationState` で駆動し、ツールが `ok` を返すことを確認するので、今後シリアライズできないフィールドが追加された場合はツールが静かに死ぬ代わりにビルドが失敗します。
+- **CDC へ進む PostgreSQL の `Full Load のみ` の実行で、CDC がストリーミング前に選択したすべてのソーステーブルを再スナップショットすることを警告するようになりました。** 前提条件の行は何もブロックしない **WARN** で、Deploy CDC infrastructure ダイアログが時間あたりコスト見積りの下に同じ内容を表示し、「Ready to start CDC」通知はスナップショット段階に触れます。
+- **その経路で、start-point のヘルプ、テーブルセットの案内、アクティビティログが引き継ぎを「ギャップなし」と呼ばなくなり、Deploy のブロックも PostgreSQL の利用者に MySQL のバイナリログの確認を求めなくなりました。** アクティビティログは現在、ロード後にソースで削除された行がターゲットに残りうることを記録します。
+- **スロットのない PostgreSQL Automatic で、start-point カードが有効な Start CDC の上に琥珀色の「Action needed」バッジを表示しなくなりました。** あらかじめ選択された Automatic は何をするかを明示し、connector 設定プレビューも MySQL と同じくこの経路で表示されます。
+- **スロットなしのメッセージが、実際の原因に合った対処を示すようになりました。** 以前は単に失敗しただけのロードも「スロットが記録されていない」と告げられてロード全体のやり直しを案内されていましたが、失敗したテーブルを再試行すれば十分です。
+- **Deploy CDC infrastructure ダイアログが、MSK Serverless クラスターの費用が発生する前に、ターゲットに強制された外部キーがあれば警告するようになりました。** Deploy は有効のままで、このマイグレーションの外部キーは Start CDC ダイアログでワンクリックで削除でき、カットオーバーが再作成します。
+- **AI アシスタントの CDC パイプライン診断が、毎回の呼び出しで「tool lookup failed」で失敗せずに応答するようになりました。**
 
 ### ドキュメント
 
-- マニュアル §4.3 の引き継ぎ解説(「Debezium はスナップショット後の最初の変更からストリーミングを開始します — 「今」からでもなく、データを再読み込みするのでもありません」)は `Full load + CDC` の実行にのみ当てはまります。現在はその範囲を明示し、`Full Load のみ` → CDC の挙動を指し示します。§10.1 のエンジンを区別しない「CDC only … 新規の Full Load なし」の行に PostgreSQL の注意を追加しました。`README.ko.md` と `README.ja.md` には `README.md` が持つエンジン別の段落が欠けていたため、韓国語・日本語の「概要」はウォーターマークが両経路をギャップなく繋ぐとだけ主張していました。3 言語すべてを更新しました。
+- 英語・韓国語・日本語のマニュアルが、「ギャップなし」の引き継ぎの解説は `Full load + CDC` の実行に当てはまると明記して PostgreSQL の注意を加え、韓国語・日本語の README に英語 README のエンジン別の段落を追加しました。
 
 ## v0.1.543
 
@@ -1793,62 +1589,54 @@ v0.1.499 の監査で判定が保留だった 6 件を、実際の PostgreSQL 16
 
 ## v0.1.499
 
-Full Load の監査 — 読むのではなく、実際の PostgreSQL 16 で実行して確認しました。データを失う・壊す・誤って報告する不具合 8 件、報告の不具合 4 件、そして誤ったデータベースの罠 1 件。すべての修正はミューテーション検証済みです(不具合を再導入して新しいテストが失敗することを確認)。
+実際の PostgreSQL 16 で実行した Full Load の監査により、データを失う・壊す・誤って報告する不具合 8 件、報告の不具合 4 件、誤ったデータベースの罠 1 件を修正しました。
 
 ### 修正
 
-- **ソース接続断のリトライが、書いていない行をスキップしたうえで成功と報告していました。** 再開の単位がバッチの**序数**でした: `index <= high-water` が「この PK 範囲はコミット済み」を意味するのはバッチ *i* が同じ行を指すときだけで、リトライは**意図的に新しいスナップショット**を開きます(死んだスナップショットを引き継ぐと 2 つの時点を継ぎ合わせることになると docstring 自身が説明し、冪等なロードが既に書いた行をスキップするのでコストは再読み込み I/O だけだと約束しています)。序数スキップがその約束を破りました — 書き直さず、**件数で**スキップします。再現: バッチ 0–2(ids 1–6)がコミットされた後にアプリケーションが id=1 を削除すると、再読み込みのバッチ 3 が `[8, 9]` になり **7 番の行が永久に未ロード**のまま `failures=0`/DONE と報告されます。`_iter_batches` はペイロードのバイト予算でも境界を決めるため、**既にロード済みの 1 行のサイズを変えるだけの UPDATE でも**十分です(挿入も削除も不要)。現在は再読み込みの前にウォーターマークを破棄し、**共有 PostgreSQL スナップショットを再オープンするシャード**のみ例外として保持します(そこでは行の順序が実際に安定するため)。
-- **`Exclude column & reload` がシャード化されたテーブルでは何もしていませんでした。** シャードワーカーは `migrate_table` を経由しないため、オペレーターの LOB 除外を適用していませんでした: 列はそのまま読み書きされ、1 MiB を超える値は拒否されて**行全体が再び隔離**されます — 行を残して列を落とすという意図の正反対で、隔離の上限を超えるとロードが中断します。つまりシャード化されるほど大きいテーブルでのみ、復旧手段が無効でした。
-- **PostgreSQL の DOMAIN が忠実な読み取りを回避していました。** `format_type` はドメインをその**名前**で報告するためテキストキャスト規則(json/jsonb/interval)に一致せず、しかし PostgreSQL は結果を**基底型の OID** で記述するので psycopg が基底型のローダーを適用し、このキャストが防ぐはずの損失がそのまま起きました。ライブ確認: jsonb のドメインは JSON リテラル `null` を SQL NULL に、interval のドメインは `2 years 3 mons` を `820 days` に変え、いずれも無言で、テーブルは DONE と報告されました。
-- **ツール自身のリモデル助言が、データ経路上で実装されていませんでした。** DSQL 非対応の PG 型を何に変えるべきか正確に案内し、ローダーは適用済み DDL の型まで解析するのに、`PostgresValueConverter` がそれを破棄していたため、すべての値が**ソースの型で**到着していました。ライブ確認: `money` -> numeric は 22P02 で拒否(psycopg が `'$12.34'` を返す)、`text[]` -> jsonb は 22P02 で拒否、そして **`bit` -> bytea は `'10101010'` の ASCII バイトを無言で保存**(`0xAA` ではなく)。現在は読み取りが適用済みのターゲット型に従い(テキスト系ターゲットは正規のソーステキスト、money は numeric へキャスト、配列は `to_jsonb`)、**bit -> bytea の助言は撤回**しました(ローダーが忠実に生成できないため)。
-- **PostgreSQL が問題なく保存する日付/時刻の値が、ワーカー全体を落とし得ました。** `infinity`、9999 年超、BC の日付は `datetime` へロードしようとすると `psycopg.DataError` を出します — それも**ストリーミングカーソルの外**へ出るため行単位の隔離ではなく、ワーカーが死んでテーブルが失敗し、ドライバのメッセージ("timestamp too large (after year 10K)")は列を示しません。現在これらの列はテキストとして読み、PostgreSQL 16 で 3 例すべてが忠実に処理されました。
-- **identity シーケンスの同期が、接続断時に自らの結果まで破棄していました。** 全テーブルにわたり接続を 1 本、再接続なしで保持していました(post-load パスの中で唯一)。このパスは数時間かかり得るロードの**最後**に走るので、短命な DSQL IAM トークンが最も死んでいやすい時点です。実際のバックエンド終了で計測: 関数が **raise** し、6 テーブルのうち 5 つが `nextval=1`/`max(id)=11` のまま残り、既に記録済みの成功まで捨てられました。現在はテーブルごとに再接続し、得た結果を保持します。別途、失敗した `SELECT MAX` を無言の no-op として飲み込んでおり(同じログが「カットオーバー後の最初の INSERT は衝突し得ない」と約束する間、そのテーブルはログから消えていました)、`sql.Identifier(*name.split("."))` が**すべての**ドットで分割していたため、名前にドットを含むテーブルは存在しないリレーションを指していました。
-- **1 つの例外が、Stop と liveness を運ぶスレッドを殺していました。** Full Load の進捗ドレインのループ本体が無防備で、`handle.update()` はメッセージごとにジョブストアへ書き込みます。死んだ後はユーザーの Stop がワーカーに届かず(`cancel_event` はそこだけで設定される)、健全な実行が 900 秒のストール監視に「応答しない接続」の名目で回収されました — `drain.join(timeout=5)` は何も気づかないまま。
-- **送った行より少なく保存した plain INSERT を「skipped」と数えていました。** NONE モードには `ON CONFLICT` 句がないので、衝突する相手そのものが存在しません: 不足分は失われた行であり、それこそがこのモードが排除するための事象です。現在はバッチを明確に失敗させます。
-- **隔離された行が再開時に消え、失敗したシャードが兄弟シャードの記録を破棄していました。** `import_rows` が呼び出しごとに隔離シンクを消去していたため、既にコミット済みのバッチをスキップした試行は `quarantined=0` を報告しました — テーブルは SUCCESS として記録され、どの主キーもエラーログに届かず、Validation のゲートが発動しませんでした。現在は再開した試行に記録を引き継ぎ、主キーで重複排除します。別途、行単位の証拠の記録が「全シャード正常」分岐にあったため、1 つの FAILED シャードが他のすべてのシャードの隔離記録とインデックス失敗を捨てていました。
-- **`Accept quarantined rows` が範囲のない sticky フラグでした。** 3 行のギャップに同意すると、以降すべての実行のギャップを大きさもテーブルも問わず自動承諾していました — 数千行を落としたロードが、誰も同意していない成功として完了し、バナーは依然「そのギャップを承諾した」と言っていました。承諾した行数を記録し、より大きいギャップは再同意を求めます。
-- **不明な行数見積もりを 0 として報告しなくなりました。** PostgreSQL 14+ は ANALYZE されていないテーブルに `reltuples = -1` を報告し、`autovacuum_analyze_threshold` の既定値は 50 なので、ロード直後のテーブルだけでなく**すべての PostgreSQL 小規模テーブル**が該当します。ダイアレクトは意図的に `None` を返すのに `or 0` がその区別を捨て、パネルが「5 / 0」— ソースより先に進んだターゲット — と読めていました。
-- **隔離の案内が、機能し得ない復旧策だけを示していました。** 3 つの面すべてが「ソースの値を直す」でしたが、読み取り専用ソースでは不可能で、値が正当に 1 MiB を超える場合(よくある原因)は原理的に不可能です。現在はツール自身の答えである `Exclude column & reload` も併記します。シャード経路のテーブル単位ログは FAILURE の原因である隔離に触れない裸の行("12 rows newly loaded")で、現在は単一経路と同じ文言を共有します。
-- **テーブル 0 件の評価は、空のスキーマに点数を付ける代わりに警告します。** 移行対象テーブルが 0 件であることは、ほぼ常に発見ではなく**誤ったデータベース**です。PostgreSQL で最も起きやすく(接続ごとに 1 データベース、しかも Aurora は常に空の `postgres` を実データベースの隣に用意します)、データベースとスキーマの名前が同じときが最悪です。現在は DATABASE/スキーマの混同を指摘し、サーバー上の他のデータベースを列挙します。
+- **ソース接続断の後の Full Load リトライが、行をスキップしなくなりました。** 以前は、ロード済みのソース行がリトライ前に削除されたりサイズが変わったりすると、後続の行が書かれないままテーブルが DONE と報告されることがありました。
+- **`Exclude column & reload` がシャード化されたテーブルでも機能するようになりました。** 以前は除外した列がそのままロードされ、行が再び隔離されてロードが中断することがありました。
+- **jsonb や interval の上の PostgreSQL DOMAIN を忠実に読み取ります。** 以前は JSON の `null` が無言で SQL NULL になり、`2 years 3 mons` が `820 days` になっていました。
+- **Full Load は各値を、リモデル先のターゲット型として読み取ります。** 以前は値が依然ソースの型で到着して拒否されるか誤って保存されており、`bit` -> bytea の助言は撤回しました。
+- **`infinity`、9999 年超、BC の PostgreSQL 日付・タイムスタンプでテーブルが失敗しなくなりました。** 現在はテキストとして読み、以前はワーカーが列を示さないメッセージとともに死んでいました。
+- **identity シーケンスの同期が、長いロードの最後の接続断にも耐えます。** 以前は接続断でテーブルが `nextval=1` のまま残り、失敗した同期はログから消え、名前にドットを含むテーブルは見つかりませんでした。
+- **進捗の記録中にエラーが起きても、Stop と liveness が機能し続けます。** 以前は 1 つのエラーで Stop がワーカーに届かなくなり、健全な実行が 900 秒のストール監視に回収されていました。
+- **NONE の競合モードで、送った行より少なく保存した INSERT はバッチを失敗させるようになりました。** 以前は失われた行を「skipped」と数えていました。
+- **隔離された行が、再開後もシャード間でも保持されます。** 以前は再開したロードが隔離行を欠いたまま SUCCESS として記録されて Validation のゲートが発動しないことがあり、1 つの失敗したシャードが他のシャードの隔離記録とインデックス失敗を捨てていました。
+- **`Accept quarantined rows` は同意したギャップにのみ適用され、より大きいギャップは再同意を求めます。** 以前は 1 回の同意で、以降すべての実行のギャップを大きさもテーブルも問わず自動承諾していました。
+- **不明な行数見積もりを 0 として報告しなくなりました。** 以前は ANALYZE されていない PostgreSQL 小規模テーブルが、パネルで「5 / 0」のように — ソースより先に進んだターゲットとして — 読めていました。
+- **隔離の案内が `Exclude column & reload` を示し、シャード経路のログも隔離に触れるようになりました。** 以前は読み取り専用ソースでは不可能な「ソースの値を直す」だけを示していました。
+- **テーブル 0 件の評価は、空のスキーマに点数を付ける代わりに誤ったデータベースを警告します。** 通知はデータベース/スキーマの混同を指摘し、サーバー上の他のデータベースを列挙します。
 
 ### 内部
 
-- 有界メモリを**実測**し、長らくの O(rows) 疑惑を反証しました: 保持メモリは 4k/20k/40k 行で平坦(約 0.05 bytes/row、10M 行換算で約 0.5 MB)、トレースのピークは行数ではなく 1 ページ × プリフェッチ深さに追従し、`SKIP_EXISTING` のキー集合はバッチごとに再構築されます。OCC リトライ、待機のタイムアウト、ロック順序も点検し、健全であることを確認しました。
-- 本リリースで**私が新しく書いたアサート 3 件が当初は無意味(vacuous)**で、ミューテーション検証で捕まえました: モジュール全体の文字列カウントがパラメータの既定値まで数えており、関数全体の検索が隣接する呼び出しに一致し、`inspect.getsource` の grep が出力ではなく**説明コメント**に一致していました。3 件とも、実際のコードを動かしてその出力をアサートするテストに置き換えました。
+- Full Load のメモリが行数が増えても平坦であることを実測し、OCC リトライ、待機のタイムアウト、ロック順序も点検して健全であることを確認しました。
 
 ## v0.1.498
 
-ひとつの形を共有する 5 件の不具合です — **一度、早すぎるタイミングで**読んだ値を、その後も現在値であるかのように使い続けるパターン。最初の 1 件が判明した後に同じパターンで洗い出して 4 件を追加で発見し、5 件目は v0.1.491 で片方だけ修正して双子を見落としていたバグの鏡像です。
+早すぎるタイミングで読んだ値をまだ現在値であるかのように使い続けていた 5 件の不具合(PostgreSQL ソースを MySQL の方言で変換していた問題を含む)と、PostgreSQL CDC 事前チェックゲートの 10 件の不具合を修正しました。
 
 ### 修正
 
-- **Schema Conversion が PostgreSQL ソースを MySQL の方言で変換し、そのまま適用していました。** 画面がソースエンジンをページビルダー内で一度だけ読むのですが、`build_page` は**接続前**のページロード時に全画面を構築し、その後そのビルダーへ再入しません(サイドバーは返された content コーラブルのみ再呼び出し)。そのため通常の初回セッションの流れで PostgreSQL ユーザーには、`Source (MySQL)` パネル、バッククォートの `AUTO_INCREMENT` ソース DDL、自分の DB に存在しないキー機構を告げる主キータイル、そして — ツールの外へ出る部分 — **Apply が DSQL へ書き込む MySQL コンバーターの対象 DDL** が渡っていました。復旧手段はブラウザのハードリフレッシュのみで、それを促すものは何もありませんでした。
-  - 実際の PostgreSQL 16 で確認: PG の式デフォルトが文字列リテラルとして再引用され、`DEFAULT 'pending'::text` はリテラル 15 文字のテキストになり、`DEFAULT now()` は `DEFAULT 'now()'` になります — これは PostgreSQL が **`CREATE TABLE` 時点の定数に凍結**するため、カットオーバー後に挿入される全行が移行時刻を持ちます。どちらも黙って通ります: エラーも警告もなく、Validation も捕捉できません(移行済みの行を比較し、将来のデフォルトは見ないため)。PG 固有の警告 3 種(配列/`inet` 非対応、1 MiB の値上限)も同時に消えていました。
-  - エンジンとコンバーターをレンダー/アクション時点で解決し、エンジンが実際に変わったときのみコンバーターを再構築し、変換メモもコンバーターでキーイングします — 最後のキーがないとラベルだけが正しくなり、Apply は MySQL 方言の DDL を書き続けます(気づきにくい方の半分)。注入されたコンバーター(テスト)は依然として優先され、再構築されません。v0.1.491 でこのバグ種をすでに修正済みの `query_playground` のクリック時解決と同じ形です — 対象へ書き込**まない**画面でだけ修正されていました。
-- **AI DBA の一般チャットが、パネルを最初に開いた時点の事実で回答していました。** パネルがスコープ全体にわたり streamer をキャッシュするため、Connect 画面で開くとエンジン名・現在のステップ・移行ファクト要約・Bedrock 設定がセッション終了まで凍結されます: PostgreSQL 移行に MySQL 向けの助言(binlog、`AUTO_INCREMENT`)、上のチップが例えば `Validation` なのに「Current step: Connect」でファクトなし、モデルを切り替えても以前のモデルが回答。グラウンディングを**送信時**に解決するようにしました。`_refresh_model_line` はまさに同じ理由で開くたびにモデルを読み直して**表示**していましたが、**回答**も同じになりました。
-- **Start over が CDC ソースシークレットの CMK を黙って破棄していました。** デプロイ設定なので画面ビルド時に state へ一度だけ載ります — ところが `reset_in_place` は(ビルダーが捕捉したクロージャを生かすため意図的に)**同一**オブジェクトに対して `__init__` を再実行するので、値は消え、再供給するビルダーは残っていません。以降の CDC デプロイは運用者の CMK ではなくアカウント既定の `aws/secretsmanager` キーでシークレットを作成し、UI の通知はありません — シークレットの暗号化キーを監査するまで見えません。隣の行の `cdc_deploy_role_arn` はすでに保持されていましたが、その双子は漏れていました。
-- **Start over の後、CDC がアクティビティイベントを一切投稿しなくなっていました。** 重複排除マーカーがモジュールレベルの dict 内で `id(migration_state)` によりキーイングされ、「Start over は migration state を再作成する」という前提が付いていました — 再作成はせず、同じオブジェクトをその場でリセットするため id は変わらず、古いマーカーが生き残りました。そのため新しい CDC 実行は「CDC streaming started」もスキーマドリフトも DLQ の増加も通知せず、アシスタントもアクティビティフィードもストリームの開始やレコードの dead-letter を知ることができませんでした。マーカーを **state 上**へ移し、`__init__` が自動的にクリアするようにしました(セッション・ストリームごとに 1 エントリ漏れていたモジュール dict も併せて削除)。
-- **Full-load-only の事前チェックが PostgreSQL ソースに別エンジンのチェックを並べていました。** Full Load 分岐がエンジン分岐なしに MySQL の `BINLOG_ROW_FORMAT`/`BINLOG_RETENTION`/`GTID_MODE` を追加していたため、PG のレポートが MySQL のものと完全に同一でした。CDC チェックを SKIP として残す目的は、CDC へ切り替える際に追加で何が必要かを先に示すことです — つまりこれは*別のエンジンの*要件を先に示し、運用者自身の 6 項目(`wal_level`、レプリケーションロール、スロット余裕、WAL 保持、writer、REPLICA IDENTITY)を隠していました(その 6 項目は CDC モードでのみ生成)。今はその 6 項目が先に表示され、MySQL の行は "for this mode" ではなく **"Not applicable for this source engine"** と表示します("this mode" は「CDC に切り替えれば適用される」と読めますが、PostgreSQL にはどのモードでもバイナリログがありません)。CDC モードの文言も併せて修正しました。v0.1.491 の D-1 修正の鏡像です — あのときは 2 つの*モード*を揃えましたが、エンジン適合性には手を付けていませんでした。
+- **Schema Conversion が最初のセッションでも PostgreSQL ソースを PostgreSQL の方言で変換します。** 以前はブラウザのハードリフレッシュまで MySQL のソース DDL を表示し、Apply が MySQL コンバーターの DDL を DSQL へ書き込んでいたため、`DEFAULT now()` が黙って移行時刻の定数になっていました。
+- **AI DBA の一般チャットが送信のたびに現在のエンジン・ステップ・移行ファクト・モデルを読みます。** 以前は Connect 画面でパネルを開くとそれらがセッション終了まで凍結され、PostgreSQL 移行に MySQL 向けの助言をし、モデルを切り替えても反映されませんでした。
+- **Start over が CDC ソースシークレットの CMK を保持します。** 以前は次の CDC デプロイが、運用者の CMK ではなくアカウント既定の `aws/secretsmanager` キーでツール管理のシークレットを黙って作成していました。
+- **Start over の後も CDC がアクティビティイベントを再び投稿します。** 以前は新しい CDC 実行が「CDC streaming started」もスキーマドリフトも DLQ の増加も、アクティビティフィードやアシスタントへ通知しませんでした。
+- **PostgreSQL ソースの Full-load-only の事前チェックが PostgreSQL の CDC チェックを先に表示し、MySQL の行は両モードで "Not applicable for this source engine" と表示します。** 以前は MySQL のチェックを表示し、PostgreSQL のチェックを隠していました。
 
-さらに、PostgreSQL ソースの **CDC** 事前チェックゲートのレビューで見つかった 10 件 — いずれも実際の PostgreSQL 16 で再現してから修正しました:
+PostgreSQL CDC 事前チェックゲート:
 
-- **カタログを 1 つ読めないだけで以降のチェックが黙って無効化され、レポートは「続行可能」と言っていました。** プローブの約 13 文が 1 つのコネクション、すなわち 1 つのトランザクションを共有します: 失敗を rollback せずに飲み込むとトランザクションが abort 状態で残り、**以降**のすべての文が `25P02` で失敗して同様に `None` になります。返却オブジェクトは依然 `PostgresCdcFacts`(None ではない)なので、ブロッキングの "readiness could not be verified" FAIL は作動できず、各チェックは自ら非ブロッキングの INFO へ下がります。`pg_class` の権限を剥奪して計測: **修正前は 9 個中 3 個、修正後は 9 個中 9 個**が残りました。REPLICA IDENTITY が `nothing` で正しくブロックされていたレポートが、何も検証されないまま続行可能へ反転していました。現在は各文を分離し、CDC 上の重要な事実を**1 つも**読めなかった facts はプローブが何も返さなかった場合と同様にブロッキング FAIL へ回します。
-- **パーティションテーブルがゲートを通過した後、ソースの書き込みを壊していました。** 移行はパーティションの親を選択しますが(子はインベントリから除外)、親に対する publication は**リーフへ展開**され、PostgreSQL は*リーフの* identity を強制・記録します。ライブ確認: 親が `REPLICA IDENTITY FULL` でリーフの 1 つが `NOTHING` の場合、親経由の `UPDATE` は依然失敗し — リーフ名を示して — 親への `ALTER TABLE` は伝播しません。現在はパーティションを基準に判定し、該当パーティションを名指しします。
-- **インデックスが DROP された `REPLICA IDENTITY USING INDEX` が利用可能として読まれていました。** PostgreSQL はそのインデックスが消えても `relreplident` を戻しません: テーブルは `'i'` を報告し続けながら厳密に `NOTHING` と同じ挙動になるため、publish された時点から全ての `UPDATE`/`DELETE` が拒否されます。現在は `pg_index.indisreplident` を参照します。主キーでない identity インデックスは新規の WARN です — before-image がそのインデックスの列のみを運ぶため、ターゲットが upsert するキーが NULL で届きます。
-- **UNLOGGED テーブルが publication 全体を中断**させ、生のドライバエラーになっていました。現在はテーブル単位で検出し、名前を示します(`TABLE_REPLICABLE`)。
-- **ソースユーザーが publication を CREATE できるかを誰も確認していませんでした。** データベースの CREATE 権限と公開対象テーブル全ての所有権が必要で、どちらもゲートが既に確認している REPLICATION 権限ではありません。そのため正しく権限付与された最小権限ユーザーが通過し、Full Load 完了後に CDC の第一段階で失敗していました(`PUBLICATION_PRIVILEGE`)。
-- **不明な事実を確信のある緑として表示しなくなりました。** `is_in_recovery` と 2 つの権限フラグが `False` を既定値としていたため、読み取りに失敗したソースが*必須*チェックで "Source accepts writes (pg_is_in_recovery=false)" を出していました — スロットが存在し得るかを決める唯一の事実での fail-open です。現在は三状態です。
-- **`max_replication_slots`/`max_wal_senders` が 0 の場合はブロックします。** 設定された 0 はプールが満杯なのとは異なります: 解放できるものが無いので従来の WARN の「未使用スロットを削除」は成立せず、Full Load も同じスロットでスナップショットを取るため実行自体が開始できません。
-- **walsender 枯渇の警告が、ツールが推奨する構成では機能していませんでした。** `pg_monitor` の外では `pg_stat_activity` が他バックエンドの `backend_type` を隠すため、カウントが 0 で返り WARN が決して発火しませんでした。見えない場合は不明として報告します。
-- **CDC のみの開始時に、publication とスロットが既に存在する必要があることを警告します** — 作成は Full Load が行い、コネクタは `publication.autocreate.mode=disabled` で動作します。
-- **パネルが計測値を捨てなくなりました。** `remediation or detail` でレンダーしていたため、すべての FAIL/WARN 行が観測値を失い — WAL 保持の行は現在値を示さずに上限を上げるよう指示していました。`SLOT_WAL_RETENTION` も CDC 専用の集合から漏れており、CDC ハンドオフのチェックが "Full load + CDC" と表示されていました。
+- **読めなかったソースの事実を合格として表示しなくなり、CDC 上の重要な事実を 1 つも読めなければゲートが "readiness could not be verified" でブロックします。** 以前はカタログの読み取りが 1 つ失敗するだけで以降のチェックが黙って無効化され、レポートは「続行可能」と言っていました。
+- **パーティションテーブルをパーティションごとの REPLICA IDENTITY で判定し、該当パーティションを名指しします。** 以前は親が通過しても、リーフの identity のためにソースでの `UPDATE` が失敗していました。
+- **インデックスが DROP された `REPLICA IDENTITY USING INDEX` を利用可能として読まなくなり、主キーでない identity インデックスは新規の WARN です。** 以前はそのようなテーブルが publish された時点から全ての `UPDATE`/`DELETE` を拒否していました。
+- **UNLOGGED テーブルが生のドライバエラーで publication 全体を中断させることはなくなり、検出されて `TABLE_REPLICABLE` で名前が示されます。**
+- **新しい `PUBLICATION_PRIVILEGE` チェックが、ソースユーザーが publication を CREATE できるかを確認します。** 以前はデータベースの CREATE 権限と公開対象テーブル全ての所有権を持たない最小権限ユーザーが通過し、Full Load 完了後に CDC の第一段階で失敗していました。
+- **`max_replication_slots` または `max_wal_senders` が 0 の場合はブロックし、walsender 枯渇の警告は他バックエンドが見えない場合に不明として報告します。** 以前は 0 が WARN にとどまり、`pg_monitor` の外では枯渇の警告が決して発火しませんでした。
+- **CDC のみの開始時に、publication とスロットが既に存在する必要があることを警告します** — 作成は Full Load が行います。
+- **FAIL/WARN の行が計測値を表示し、`SLOT_WAL_RETENTION` は "Full load + CDC" と表示されなくなりました。**
 
 ### 内部
 
-- Schema Conversion の不具合の回帰テストは**実際の画面を構築してレンダーします**。そのビルダーへの既存参照 10 件はすべて `inspect.getsource` の文字列アサートで、だからこそ PostgreSQL 経路を狙ったリリースが続く間、その経路が到達不能なまま CI は green でいられました — バグのある行も正しいヘルパーを*言及*しており、読む**タイミング**だけが誤っていたためです。
-- 事前チェックのスイートがモード対称性のルールを**エンジンごとに**ひとつのテストで固定するので、この種のバグが新しい分岐から 3 度目に再発することはありません。
-- 検証中にテストのバグ 2 件を発見・修正: 重複排除の分離行がキーがタプルの dict から素の job id を pop していて何にもマッチしておらず、v0.1.491 の D-1 テストはあるチェック id が Full Load に*存在しない*ことを主張し、2 行上で自ら主張したルールと矛盾していました。
-- PostgreSQL CDC プローブとその本番呼び出し元には**テストが 1 つもありませんでした** — プローブを `return None` に置き換えても全スイートが通り、`REPLICA_IDENTITY`/`SOURCE_IS_WRITER` を非ブロッキングに変えても、プローブに渡すテーブル名を削っても同様でした。すべてのチェックの正しさが、誰も検証していない事実の上に載っていました。3 つとも固定し、新しいアサートはすべてミューテーション検証しています — 不具合を再導入してテストが失敗することを確認しました。
+- 回帰テストが実際の Schema Conversion 画面をレンダーし、テストのなかった PostgreSQL CDC プローブもカバーします。
 
 ## v0.1.497
 
@@ -1961,95 +1749,31 @@ Full Load の監査 — 読むのではなく、実際の PostgreSQL 16 で実�
 
 ## v0.1.495
 
-v0.1.491〜493 の検証で、受理 26 件のうち 20 件の解決が確認され、**修正自体が生んだ欠陥 14 件**が
-見つかりました。すべてここで修正しています。2 件は出荷済み挙動の自己誘発リグレッションで、1 件は
-v0.1.493 の変更を正当化するために私が使った論理が**同じ変更の別の部分を自ら反駁する**ケースです。
+v0.1.491〜493 を検証し、それらのリリースの修正自体が生んだ欠陥 14 件を修正しました。
 
 ### 修正
 
-- **拡張が作成したスキーマが、利用者のオブジェクトを一緒に持ち去らなくなりました。** v0.1.493 は
-  オブジェクト単位フィルタの上に「belt-and-braces」としてスキーマ単位の除外を加えましたが、それは
-  オブジェクト単位より**厳密に粗い**ものです: スキーマはコンテナなので、PostGIS の `tiger_data` や
-  pg_cron の `cron` を除外すると利用者がその中に置いたものまで除外されます — そして実際に置きます
-  (TIGER ローダーのテーブルがそこに住みます)。そのテーブルは Evaluation から消え、Full Load の一覧にも
-  載らず、Validation はそれを静かに除いた集合について MATCH を報告し、そのいずれも説明されませんでした。
-  削除しました。オブジェクト単位の `deptype='e'` フィルタが、すでにそのスキーマから拡張の**自分の**
-  オブジェクトだけを空にし、利用者のものは残します。
-  - 同じコミットは `classid` が必須である根拠として**「欠落は過剰報告より厳密に悪い」**を挙げました。
-    その論理がこのレイヤーを反駁するので、現在は `list_schemas` がフィルタし**ない**ことをテストが断言します。
-- **PostgreSQL のルーチン本文が常に空ではなくなりました。** ルーチン名に識別引数を入れた(オーバーロード
-  区別のため)ことで定義照会が壊れました — 依然 `proname = :name` で照合するため `order_count()` が
-  `order_count` と等しくなりえません。すべての PG 関数・プロシージャが AI オブジェクト詳細ツールで空の
-  本文を返し、**偽の理由**(オブジェクトが削除された/権限がない)を併記していました。`.` 分解は 2 つ目
-  の理由でも誤りです: スキーマ修飾された引数型(`app.f(a app.hstore)`)は 3 片です。現在は名前が到着しうる
-  4 通りの表現すべてに照合するので、シグネチャで指定したオーバーロードは自分の本文を返します。
-- **AI オブジェクト詳細ツールで自然な名前が再び動きます。** 同じ根本原因です: 完全名か最後のドット片しか
-  照合せず、`order_count` — 運用者やモデルが実際に言う形 — が、Evaluation が今まさに列挙した
-  オブジェクトについて `not_found` を返していました。シグネチャを与えれば厳密に照合されるので、あるオーバー
-  ロードが別のものに解決されることはありません。
-- **Validation の再チェックが stall として回収されなくなりました。** v0.1.491 の liveness 修正は
-  チェックサムのヘルパは覆いましたが、この兄弟経路は覆っていませんでした: 再チェックが `on_page` を渡さない
-  ため Validator の page フックが無効になり、ウォッチドッグが 900 秒でジョブを失敗させていました —
-  読み取り専用の比較を **Full Load の文言**(「the load appears to have stalled」)で報告し、比較自体は
-  完了していました。大きな不一致テーブル 1 つを再チェックすることが、まさにこのボタンの用途です。
-  **エンジン非依存: MySQL ソースも影響を受けていました。**
-- **主キーでない `GENERATED AS IDENTITY` 列が、値生成を静かに失わなくなりました。** v0.1.492 の修正は
-  `nextval(` の DEFAULT を鍵にしていましたが、PG の identity 列には**`pg_attrdef` の DEFAULT が
-  そもそもありません** — そのため旧来の `serial` 綴りだけが覆われ、PG10+ の**推奨**綴りは沈黙したままでした。
-  現在は `attidentity` を鍵列だけでなく全列について記録します(新しい `ColumnDef.identity`)。
-- **`OVERSIZED_LOB` はテーブルごとの手作業ではなく助言です。** `text` を PG の集合に加えた結果、ルールが
-  ほぼすべての実スキーマで発火しました — `text` が PostgreSQL の慣用的な文字列型だからです。どの値も
-  1 MiB に近いという証拠なしに、列に長さ制限がないという事実だけで普通のスキーマが「Moderate effort」と
-  読まれていました。兄弟ルールと同じ `RECOMMENDATION` に再調整しました。これは v0.1.493 が拡張オブジェクトに
-  対して直した「使えない信号」を、1 リリース後に別の場所で再現したものです。
-- **貼り付け用の `ALTER TABLE … ADD CONSTRAINT … CHECK` が識別子を引用します。** それが破棄された CHECK を
-  復活させる唯一のツール内経路なので、大文字小文字や空白を含む名前では**救済策そのものが構文エラー**でした —
-  隣の `CREATE TABLE` は正しく引用しているのに。
-- **Schema Conversion の主キーピッカーがソースの言葉で話します。** v0.1.491 はコンバータの警告と Evaluation
-  は直しましたが、実際に決定が行われるピッカーは直していませんでした: PostgreSQL の運用者に AUTO_INCREMENT を
-  案内し、「代替なし」のヒントも MySQL の用語で不在を説明していました。
-- **ドリフトの詳細文がエンジンに合っています。** 要約行は v0.1.491 でエンジン中立にしましたが、PG の運用者が
-  サインオフレポートで読む詳細はそうではなく、そのデータベースに存在しない 2 つの座標で判定を説明していました。
-  現在は WAL LSN からドリフトを**意図的に**計算しない理由を述べます。
-- **特大 LOB の事前チェックが提示と食い違えません。** 逆方向マップが PG 型知識の 2 つ目の手作りコピーで、
-  すでに `bpchar`・裸の `varchar` を欠き、長さ修飾子を落としていました — そのため上限付きの
-  `character varying(50)` が `text` バケットに入り、確定すると全行でその列を NULL にするダイアログで
-  事前チェックされうる状態でした。現在は両方が `is_pg_oversized_lob_type` 1 つでゲートされます。
-- **復元されたセッションがエンジンを保ちます。** 新しい PG 対応の呼び出し元が `source_config` だけを読んで
-  いましたが、座標のないスナップショットはそれを `None` のままにします — そのため復元直後、ロード前の LOB
-  パネルが text/bytea だらけのスキーマに「特大 LOB 列なし」と主張し、事前チェックが空になり、ウォーターマーク
-  パネルが MySQL の行を付けていました。現在は `session_source_type` ヘルパ 1 つが復元ヒントを参照します —
-  `ui/connect.py` がすでにしていたように。
+- **拡張が作成したスキーマ (PostGIS の `tiger_data` など) が、その中にある利用者のテーブルを隠さなくなりました。** 以前はそのようなテーブルが Evaluation と Full Load から消え、Validation はそれを除いたまま MATCH を報告していました。
+- **AI オブジェクト詳細ツールが PostgreSQL のルーチン本文を、自然な名前でもシグネチャでも返します。** 以前はすべての PostgreSQL 関数・プロシージャが偽の理由とともに空の本文を返し、`order_count` のような自然な名前は `not_found` を返していました。
+- **Validation の再チェックが、MySQL・PostgreSQL のどちらのソースでも 900 秒で stall として失敗しなくなりました。** 以前は大きな不一致テーブルを再チェックすると、Full Load の文言「the load appears to have stalled」で終わっていました。
+- **PostgreSQL の主キーでない `GENERATED AS IDENTITY` 列が、値生成を静かに失わなくなりました。** 以前は旧来の `serial` 綴りだけが覆われていました。
+- **`OVERSIZED_LOB` はテーブルごとの手作業ではなく `RECOMMENDATION` になりました。** 以前は普通の PostgreSQL スキーマが、`text` 列があるというだけで「Moderate effort」と読まれていました。
+- **破棄された CHECK を復活させる貼り付け用の `ALTER TABLE … ADD CONSTRAINT … CHECK` が識別子を引用します。** 以前は大文字小文字や空白を含む名前で構文エラーでした。
+- **Schema Conversion の主キーピッカーとサインオフレポートのドリフトの詳細文が、PostgreSQL ソースには PostgreSQL の言葉で話します。** 以前はピッカーが AUTO_INCREMENT を案内し、ドリフトの詳細は PostgreSQL のデータベースに存在しない座標で説明していました。
+- **特大 LOB の事前チェックが提示と一致するので、上限付きの `character varying(50)` が事前チェックされなくなりました。** 以前は、確定すると全行でその列を NULL にするダイアログで事前チェックされうる状態でした。
+- **復元された PostgreSQL セッションがエンジンを保ちます。** 以前は復元直後、ロード前の LOB パネルが「特大 LOB 列なし」と報告し、事前チェックが空になり、ウォーターマークパネルが MySQL のラベルを付けていました。
 
 ### 追加
 
-- **Aurora DSQL と異なるソースデータベースの照合順序に findings 1 件**(`PG_DATABASE_COLLATION`)。
-  v0.1.491 の列単位の取得は `default` という名前の照合順序を意図的に無視します — それは照合順序ではなく
-  「このデータベースの既定」です — そのため**最も普通のケース**が隠れていました: ストックの RDS/Aurora
-  PostgreSQL ではすべての text 列が `en_US.utf8` を継承するのに、DSQL は `C` で動きます。ライブクラスタで
-  実測: DSQL は `datcollate = 'C'` なので `'Bob' < 'alice'` が TRUE、`ORDER BY` は `A, B, a, b` を返し、
-  同じクエリが `en_US.utf8` では FALSE と `a, A, b, B` になります。行数とチェックサムはすべて一致したまま、
-  並び順と範囲述語がカットオーバー後に変わります。過大に言わない文言にしています: 等価性と UNIQUE の強制は
-  変わりません。
+- **ソースデータベースの照合順序 (例: `en_US.utf8`) が Aurora DSQL の `C` と異なると、新しい findings `PG_DATABASE_COLLATION` を出します。** 行数とチェックサムはすべて一致したまま並び順と範囲述語がカットオーバー後に変わり、等価性と UNIQUE の強制は変わりません。
 
 ### テスト
 
-- **隔離復旧ボタンを支えるあの 1 行に、ようやく本物のテストがあります。** 唯一のガードが `source_type`
-  キーワードが**現れるか**だけを見る AST 断言で(ハードコードされた `SourceType.MYSQL` でも通る)、しかも
-  リグレッションしうる呼び出し元とは別の場所を守っていました。私はそのヘルパがクロージャなので振る舞い
-  テストは不可能だと記録しましたが、誠実な解決はクロージャであることをやめることでした。現在はモジュール
-  レベルの `make_lob_candidates_for(inventory, session)` ファクトリで、テストは出荷される本文を駆動します。
-  配線がリグレッションしうる 3 通りすべてで失敗します。
-- 共有の PostgreSQL テストダブルに `.first()` を追加しました。これがないと単一値のカタログプローブが自分の
-  best-effort `except` に落ちて `None` を返すため、プローブのテストが**誤った理由で**通っていたはずです。
+- 隔離復旧ボタンのソースエンジンの配線に、振る舞いテストができました。
 
 ### 変更なし (報告されたが現状が正しい)
 
-- CDC スロット状態修正の「このランにスロットなし」分岐が実行中のアプリでは到達不能という指摘 — その
-  docstring がすでに防御的専用と明記しているので、直すものはありません。
-- `is_pg_oversized_lob_type` が裸の `character`/`char` を無制限として扱うという指摘は到達不能です:
-  PostgreSQL の `format_type` は修飾子のない char を常に `character(1)` と描画します。この 2 つの綴りは
-  死文なので削除し、理由を記録しました。
+- 報告された 2 項目は到達不能と確認されました: CDC スロット状態の「このランにスロットなし」分岐と、特大 LOB 型判定の裸の `character`/`char` です。
 
 ## v0.1.494
 
@@ -2138,200 +1862,45 @@ PostgreSQL の照会が拡張(extension)の関数をユーザーのオブジェ�
 
 ## v0.1.492
 
-PostgreSQL ソースで 1 MiB を超える `text`/`bytea` が三つのゲートすべてで沈黙し、隔離後の復旧ボタンが
-消えるという修正要求を検証しました。すべて確認され、同じ根本原因の事例をもう 1 件見つけました。
-**ノート自身の結論の 1 つは逆で、ここで訂正しています。**
+修正要求ノートの報告どおり、PostgreSQL ソースの特大の `text`/`bytea` の値が示されず、隔離後の復旧ボタンが消えていた問題を両方とも修正し、ノートの結論の 1 つを訂正しました。
 
 ### 修正
 
-- **PostgreSQL のマイグレーションが隔離後の復旧ボタンを取り戻しました。** 「Exclude column & reload」の
-  候補リストが `lob_exclusion_candidates(inventory)` を `source_type` なしで呼び、MySQL の既定値に落ちて
-  `mediumtext`/`longblob` を PostgreSQL インベントリの `text`/`bytea` に照合していました — 何も一致せず、
-  レンダラの「候補なし → 死んだボタンは出さない」early return が、すべての PostgreSQL ソースでツール内の
-  唯一の前進経路を隠していました。この関数の他の 2 つの呼び出し元はエンジンを渡しており、あとから追加された
-  この呼び出し元だけが受け取っていませんでした。
-  - **失われたのはデータではなく復旧経路です。** 超過値自体はどちらにせよ大きく報告されます(行単位の隔離、
-    アンバーの完全性バナー、Validation の不足分)。PostgreSQL の利用者に無かったのは**解決手段**です:
-    ロード後は事前除外パネルがロックされ、その文言が *Start over* を指しますが、それは Evaluation と
-    Schema Conversion(手動/AI で編集した DDL を含む)と CDC の入力を破棄します。さらにテーブル単位のバナーは
-    「ソースの値を直して再ロードせよ」と案内しますが、読み取り専用のソースでは不可能です。
-  - PostgreSQL は MySQL より**この危険にさらされています**: `text`/`bytea` は**既定で無制限**で、MySQL の
-    利用者は `mediumtext`/`longblob` を意図的に選ぶ必要があります。
-  - 呼び出し元に対する AST アサーションで固定しました。振る舞いテストでは到達できません — そのヘルパは
-    画面ビルダ内のクロージャで、このボタンを扱う既存テストはすべてそれをラムダで注入します。欠陥が生き残った
-    理由はまさにそれです(うち 1 つは、この欠陥が突く「空 → ボタンなし」分岐まで固定しています)。
-- **Evaluation と Schema Conversion が PostgreSQL の特大列について沈黙しなくなりました。** マニュアルはこの
-  処理のシグナルとして Evaluation の `OVERSIZED_LOB` フラグを明示し PostgreSQL にも言及していますが、
-  ルールは発火できませんでした: PostgreSQL のルールセットから除外されており、単に登録しても常に 0 件です —
-  ルールは MySQL の型**名**を照合しますが、PostgreSQL のインベントリは `format_type` の綴りを保持するためです。
-  Schema Conversion も対応物を抑制していました — そのエンジン分岐タプルで `_pg_*` の対が無い唯一の項目が
-  oversized-LOB でした。`PgOversizedLobRule` と `_pg_oversized_lob_warning` を追加し、両方が `core.assessor`
-  に置いた 1 つの述語を読むようにしたので、Evaluation・Schema Conversion・UI の除外提案がリスク列について
-  食い違うことはありません。
-  - これは DSQL の制限のうち**再ロードでは取り消せない**唯一のものです — 値が入りません。だから go/no-go の
-    段階での沈黙が問題でした。
-- **`json` / `jsonb` が対象に入り、無制限の `varchar` も併せて入りました。** 下記参照: これらを除外していた
-  根拠が誤りでした。
-- **除外ダイアログが PostgreSQL ソースで正しい列を事前チェックします。** 隔離理由は DSQL の*型*を述べ、
-  PostgreSQL → DSQL はこれらの型について恒等なので、MySQL のマップ(`mediumblob`→`bytea`)は何も当てられず、
-  ダイアログは何も選択されない状態で開いていました。MySQL のマップに統合せず PostgreSQL のマップを別に
-  持たせています: MySQL にも独自の `text` 型があり、今日このヘルパには到達できないものの、統合するとその
-  除外が**正しさの前提**になってしまうためです。`jsonb` の理由が `json` の項目にも一致していた点も直しました。
-- **マニュアルが「キャプチャ時の除外は Evaluation の `OVERSIZED_LOB` フラグが駆動する」と述べなくなりました。**
-  `column.exclude.list` を追跡すると、**どちらのエンジンでも**そのような依存はありません: 除外は同じ型集合を
-  読む Data Migration / CDC ステップのオプトインカードです。3 言語すべてで直しました(`DsqlSinkTask` の
-  Javadoc に同じ文がありますが意図的に残しています — コメント 1 つのためにコネクタのソースを変えると
-  `PLUGIN_VERSION` のバンプと稼働中 CDC スタックの Delete + Deploy サイクルが必要になります)。
-- **復元・再取得された PostgreSQL セッションが「MySQL to Aurora DSQL」という題のレポートを出力しなくなりました。**
-  ノートの根本原因(呼び出し元が渡さないエンジン既定値)を全数スイープして見つけました: `EvaluationResult` を
-  組み直す 4 箇所が `source_type` を落としていたため、Schema Conversion で Generate を押す、いずれかの
-  Refresh ボタンを押す、アプリを再起動してセッションを復元する — いずれでも Step-1 の成果物の題が誤りでした。
-  その場で組み直す 3 箇所は `dataclasses.replace` を使うようにしたので、次にフィールドが追加されても同じことは
-  起きません。
+- **PostgreSQL のマイグレーションが隔離後の「Exclude column & reload」ボタンを取り戻し、ダイアログが正しい列を事前チェックします。** 以前はボタンが表示されず、ツール内で前に進む道は *Start over* だけで、それは Evaluation、Schema Conversion、CDC の入力を破棄します。
+- **Evaluation の `OVERSIZED_LOB` フラグと対応する Schema Conversion の警告が、PostgreSQL ソースでも発火するようになりました。** 以前はどちらも、再ロードでは取り消せない唯一の DSQL の制限について沈黙していました。
+- **マニュアルが、キャプチャ時の列除外を Evaluation の `OVERSIZED_LOB` フラグが駆動するとは述べなくなりました。** どちらのエンジンでも、それは Data Migration / CDC ステップのオプトインカードです。
+- **復元・再取得された PostgreSQL セッションが「MySQL to Aurora DSQL」という題の Evaluation レポートを出力しなくなりました。** 以前は Schema Conversion の Generate、いずれかの Refresh ボタン、アプリの再起動の後に題が誤っていました。
 
 ### 訂正 (ノートの結論が逆でした)
 
-- **`json`/`jsonb` は 1 MiB の上限を免れません。** ノートはコードがこれらを除外したのが正しく、マニュアルの方が
-  緩い記述だとし、根拠は測定値でした: 1,117,396 文字の text 値の `pg_column_size` が 4400、つまり圧縮された、と。
-  その観測は事実ですが何も決めません:
-  - DSQL は `json`/`jsonb` **だけでなく** `text`/`varchar`/`bpchar` も自動圧縮します。したがって圧縮は判別基準に
-    なりません。圧縮が `json` を外す根拠なら `text` も同様に外すことになり、集合は空になります。
-  - ドキュメントは 1 MiB の上限を `bytea`・`text`・`json`・`jsonb` に置き、`json`/`jsonb` についてはその上限が
-    **圧縮後**のサイズに適用されると明記しています — 上限を取り除いたのではなく移したのです。
-  - これは v0.1.468 が 1 リリースを費やして戻したのと同じ誤りです: 圧縮のプローブは文書化されたクォータに
-    勝てません。ノートのとおりにすれば 3 言語の顧客向けドキュメントを緩めていたでしょう。
-  つまりコードのコメントが誤りで、マニュアルが正しかったのです。集合は現在 `{text, bytea, json, jsonb}` に
-  無制限の `character varying`(長さを見るので `varchar(50)` は対象外)を加えたもので、訂正した根拠をその隣に
-  記録しました。
+- **`json` と `jsonb` は 1 MiB の上限を免れません: リスク集合は現在 `text`、`bytea`、`json`、`jsonb` と無制限の `varchar` です。** ノートはこれらの圧縮を免除とみなしましたが、文書化された上限は引き続き適用され、圧縮後のサイズが基準です。
 
 ### 把握しているが変更しないこと
 
-- CDC シンクの書き込み前 1 MiB ガードは **raw** のバイト長を測りますが、`json`/`jsonb` と `text` の文書化された
-  上限は**圧縮後**のサイズ基準です。その間にある圧縮しやすいドキュメントは、DSQL なら受け付けたはずでも
-  dead-letter されます。静かではありません(DLQ の深さ、Validation の欠落数)。閉じるには DSQL に裁定させる —
-  書き込んでみて `54000` で dead-letter する — 必要があり、これは `PLUGIN_VERSION` のバンプと Delete + Deploy の
-  インフラサイクルを要する意図的なコネクタ設計変更なので、ここに折り込まず独立した判断として残します。
+- **CDC シンクは、raw のサイズが 1 MiB を超える `json`/`jsonb` や `text` の値を、圧縮後のサイズなら収まる場合でも dead-letter します。** 静かではなく DLQ の深さと Validation の欠落数に現れます。変更するのはコネクタ設計の別の判断です。
 
 ## v0.1.491
 
-PostgreSQL ソース経路の監査で 17 件が報告されました。17 件すべてをコードに対して再検証したうえで、
-各件を独立した懐疑者 3 名が攻撃しました(読み取りは正しいか / 実際に再現するか / 提案された修正は妥当か)。
-**16 件が成立し以下で修正、1 件は反証されたため現在の挙動を固定しました。** 監査自身の結論 3 件は
-誤りだったため、そのまま実装せずここで訂正しています。
+PostgreSQL ソース経路の監査で 17 件が報告されました: 16 件は以下で修正、1 件は反証され、監査自身の結論 3 件はそのまま実装せず訂正しました。
 
 ### 修正
 
-- **マイグレーションから除外した列が Validation レポートから抜け落ちなくなりました。** `run_validation` は
-  Validator が走る**前に**除外列を各 `TableDef` から取り除きます — 対象にデータがない列は全行で不一致に
-  なるため、比較を正しくしているのはまさにこの除去です。しかし `checksum_excluded_columns` はその
-  **すでに切り落とされた**リストから計算されるため、除外した列は比較にも「比較しなかった列」の開示にも
-  現れませんでした: レポートは対象にその列のデータが一切ないという痕跡もなく
-  `Data identical: yes (N/N tables matched)` とだけ出力していました。現在は除外情報が完了済みレポートに
-  記録され(`TableValidationResult.migration_excluded_columns`)、テキスト/JSON レポートと準備状況パネルに
-  明記されます。
-  - **エンジン非依存 — MySQL も同様に影響を受けていました。** `_apply_column_exclusions` にエンジン分岐は
-    ありません。
-  - 判定は意図的に変えません: 列をスキップするのは正しく、沈黙だけが誤りでした。すべてのモードで報告し、
-    理由と対処が FLOAT/JSON のケースと異なるため「比較しなかった」ではなく「対象にデータがない」と表現します。
-- **長い CHECKSUM 検証が正常でも回収されなくなりました。** `_target_checksum` は `on_page` liveness フックを
-  受け取りながら keyset ループへ渡しておらず、`_source_checksum_for` には引数自体がありませんでした — そのため
-  単一列 PK のテーブル(大半)ではスキャン中**どちら側も**ウォッチドッグを叩きませんでした。その区間は他の文が
-  一切挟まらないランの最長区間であり、`set_page_hook` が防ぐために存在する状況そのものです。
-  - この件の素直なテストは無意味です: 隣の行数ヘルパーはすでにフックを渡しているため、「validate() 中に
-    フックが鳴ったか」は欠陥がそのままでも通ります(修正を戻して確認 — それでも通過)。回帰テストは 2 つの
-    チェックサムヘルパーを直接駆動します。
-- **Schema Conversion は警告するのに Evaluation が黙っていた PostgreSQL の 3 条件を解消しました。** v1 の
-  ルールセットが「MySQL 固有」として除外していましたが、ここで重要な区別はルールが MySQL の**型文字列**を
-  読むか**構造フィールド**を読むかです:
-  - `numeric(40,10)` が Evaluation で AUTO と読まれていました — Schema Conversion の `clamp_pg_numeric` が
-    黙って丸めるにもかかわらず。`_DECIMAL_BASES` にはすでに `numeric` があり、共有ルールは元から PostgreSQL でも
-    正しかったので、単に登録します。
-  - PostgreSQL の**生成列**が Evaluation で「互換」と読まれていました — コンバータはそれが通常列になり最初の
-    書き込みからドリフトすると警告するにもかかわらず。除外リストの docstring にも載っていませんでした。
-  - **serial / identity** キーは Schema Conversion ではホットパーティションの推奨を受けますが Evaluation では
-    受けていませんでした。
-  - 後者 2 件は共有の MySQL クラスではなく PG 文言のルールにしました — そのテキストは「MySQL generated
-    columns」「AUTO_INCREMENT」と言うので、リストに足すだけの修正では PostgreSQL の利用者の前に MySQL の機能を
-    出すことになります。
-- **主キーでない `serial` / identity 列がシーケンス DEFAULT を黙って失わなくなりました。**
-  `pg_column_default_sql` は「主キー戦略が管理する」という前提であらゆる `nextval(...)` を警告なく捨てて
-  いました — その前提はキー列にしか当てはまりません。PG のエンリッチが `auto_increment_column` を**主キーにのみ**
-  設定するからです。それ以外のシーケンス列は identity も DEFAULT もなく対象に着地し、何も告げられないため、
-  その列を省いた最初の INSERT は次の番号ではなく NULL を書きます。`auto_increment_column` ではなく**主キー基準**で
-  判定するので、エンリッチされていないインベントリが自分のキー列について誤った文言の警告を出すことはありません。
-- **CHECK 破棄の注意書きが式と再追加用の文を示すようになりました。** 従来の文面は式が「Evaluation に表示される」と
-  していましたが事実ではなく(Evaluation は制約**名**のみ列挙します)、PostgreSQL の利用者に「MySQL の CHECK 式」の
-  話をしていました。式は最初から取得済み(`CheckConstraintDef.expression`)で、どこにも表示されていなかっただけです。
-  現在は各制約を式とともに出力し、そのまま実行できる
-  `ALTER TABLE … ADD CONSTRAINT … CHECK (…) NOT VALID` を添えます。
-  - CHECK を自動的に再出力することは**意図的に行いません**: DSQL は CHECK をサポートしますが、ソースの式が DSQL が
-    受け付けない関数を使う可能性があり、制約の移送は(外部キーと同様に)独自の設計とライブ検証を要するロード後
-    パイプラインです — 文言修正の副作用として入れるものではありません。
-- **PostgreSQL CDC が WAL 保持を確認します — MySQL の binlog 保持チェックの対応物です。** CDC は Full Load の
-  スナップショット時点に作成したスロットから再開し、有限の `max_slot_wal_keep_size` はソースがその WAL を破棄して
-  スロットを無効化することを許します — MySQL のチェックが捕まえようとするものと**同じ**静かな Full Load→CDC の
-  空白でありながら、まったく確認されていませんでした。同じ較正で WARN のみです(`-1` = 無制限 = PASS、不明 =
-  INFO)。単位付き文字列を返す `SHOW` ではなく `pg_settings` から読みます。
-  - `BINLOG_RETENTION` も PostgreSQL CDC モードに SKIP として戻ります: **弱い** Full Load レポートには SKIP として
-    ありながら、強い方には無かったためです。
-- **レプリケーションスロットの状態パネルがスタック名のドリフトで消えなくなりました。** モニタは可変のスタック名から
-  スロット名を再導出していましたが、他のすべての PostgreSQL 経路(`dispatch_source_config`、
-  `_drop_pg_source_replication`)は記録済み/デプロイ済みの名前を優先します — その理由はコメントにあります。
-  導出名にはスタック名のハッシュが入るため、attach/rename/restore の後は存在しないスロットを読み、生きている正常な
-  スロットについて WAL 圧力パネル全体が静かに消えていました。現在は phase プローブがすでに行っている同じ describe から
-  デプロイ済みの `PgSlotName` を読みます。
-- **Query Playground がソースエンジンの方言で解析します。** MySQL パーサをハードコードしていました。PostgreSQL の
-  マイグレーションではこれは見た目の問題ではありません: `"user_name" || '@' || domain` は MySQL として解析すると
-  `'user_name' OR '@' OR domain`、つまり**別のクエリ**になるのに AUTO(「レビュー不要」)と表示され、Test ボタンは
-  それを実際の対象で実行します。PostgreSQL 専用構文(`@>`、`::jsonb`)は逆に解析に失敗して `OTHER` に落ち、
-  テストすらできませんでした。MySQL 専用の書き換え(`ON DUPLICATE KEY UPDATE`、`JSON_UNQUOTE`)は PostgreSQL
-  ソースではスキップし、解析エラーは正しいエンジン名を告げます。
-- **PostgreSQL の事前チェック 4 件が正しい見出しに入ります。** `_PREREQ_CATEGORY_BY_CHECK` が(当時)18 個の
-  チェック id のうち 12 個しかマップせず、参照は「Schema & Tables」にフォールバックするため、`wal_level`・
-  レプリケーションロール・スロットの余裕・writer チェック — いずれもサーバ設定/権限 — がテーブル単位の準備状況として
-  分類され、PostgreSQL CDC のランでは「Source Configuration」がほぼ空でした。ゲーティングはカテゴリに依存しないため
-  機能上の問題はありませんでした。現在はマップが enum を網羅しているかをテストが断言します — チェック 5 件が静かに
-  漏れた経路がそれです。
-- **主キー戦略の案内が PostgreSQL の利用者に AUTO_INCREMENT の話をしません。** 共有の DSQL 制約フェーズは
-  PostgreSQL ソースでも走り(エンリッチが serial/identity キーに `auto_increment_column` を設定)、そのため 3 つの
-  戦略メッセージすべてがそのデータベースに存在しない MySQL の機能に言及していました。MySQL の文字列はバイト単位で
-  同一に保たれます — コミット済みの変換スナップショットが固定しています。
-- **ウォーターマークパネルが推測せず、判明しているエンジンを信頼します。** `bool(watermark.wal_lsn)` でエンジンを
-  推論していましたが、PostgreSQL の Full-Load-only での LSN 読み取りは best-effort(権限がなければ `None`)なので、
-  LSN が空で返った PostgreSQL のランは MySQL の binlog/GTID/server-UUID 行を描画し、binlog が存在しないソースに
-  ついて「unavailable binlog coordinate」と報告していました。
-- **PostgreSQL 列の非デフォルト COLLATE を取得して開示します。** `_reflect_tables` が `collation=None` を
-  ハードコードし(SQLAlchemy が提供しません)MySQL のエンリッチャだけが埋めていたため、PostgreSQL ソースでは
-  collation 警告が発火しえませんでした。大文字小文字/アクセントを無視する collation の列が DSQL の既定 collation の
-  下に置かれ、`=`、`LIKE`、`ORDER BY`、UNIQUE の意味が変わるのに行数とチェックサムはすべて一致します。MySQL の
-  `_ci` 接尾辞と違い PostgreSQL の `collname` は任意の名前で文字列から感度を読み取れないため、非デフォルトの
-  collation はすべて報告します。
-- **テキストレポートが比較対象がないのに「Drifted: no」と言わなくなりました。** 比較可能な座標がないとき
-  `drifted` の既定値は `False` で、レポートはそれをカットオーバー前の書き込み凍結が保たれたか確認するたった 1 行に
-  無条件の全面合格として出力していました — そしてそれが**すべての** PostgreSQL のランの状態です(共有スナップショットを
-  守るため MySQL のプローブを意図的にスキップします)。現在は UI がすでにそうしているのと同じく `basis` から判定可能性を
-  導出し、判定不能のメッセージはエンジン中立です。
-  - 監査が提案した修正 — WAL LSN を読み前進をドリフトとみなす — は**実装しておらず**、すべきでもありません:
-    アイドルな PostgreSQL ソースは自ら LSN を前進させるため(autovacuum、checkpoint、`wal_level=logical` の記録)、
-    誰も書いていないソースにドリフトを報告します。既存のレポートを正直にすることが正しい修正であり、真の
-    PostgreSQL ドリフト信号には静止状態で安全な座標が必要です。
-- **適用後の対象型が分からないときも `timetz` がオフセット非依存のまま保たれます。** `timetz` の分岐が
-  `if applied:` の内側にあったため、適用型を解決できなかったテーブルは両側とも生の `::text` レンダリングに
-  落ちていました。CDC シンクは `timetz` を UTC 正規化して保存し(Debezium `ZonedTime`)Full Load はソースの
-  オフセットを保持するため、CDC が書いた行すべてが誤 MISMATCH になりました — 正しいデータに対する阻害的な
-  カットオーバー判定です。適用型は依然として優先されるので、`timetz` から意図的に remap した場合は尊重されます。
-  - 監査が述べた原因(再接続が `target_type` を空にする)は誤りで、そうならないことを確認しました: Validation が
-    読む時点で変換状態オブジェクトは必ず存在し、セッション復元はそれを再水和します。到達しうる経路は DDL 節が
-    解析できない PK 戦略です。
+- **マイグレーションから除外した列が、Validation レポートと準備状況パネルに「対象にデータがない」と明記されるようになりました。** 以前はレポートがその痕跡もなく `Data identical: yes` とだけ出力していました。MySQL ソースも影響を受けており、判定は変わりません。
+- **長い CHECKSUM 検証が正常なのに停滞として回収されなくなりました。** 以前は単一列 PK のテーブルでスキャンの途中に止められることがありました。
+- **Schema Conversion がすでに警告していた PostgreSQL の 3 条件を Evaluation も示すようになりました: 丸められる `numeric`、生成列、serial / identity キーに対するホットパーティションの推奨です。**
+- **主キーでない `serial` / identity 列がシーケンス DEFAULT を黙って失わなくなりました。** その列を省いた INSERT は次の番号ではなく NULL を書くため、ツールが警告するようになりました。
+- **CHECK 破棄の注意書きが、各式と再追加用にそのまま実行できる `ALTER TABLE … ADD CONSTRAINT … CHECK (…) NOT VALID` を示すようになりました。** ソースの式が DSQL の受け付けない関数を使う可能性があるため、CHECK を自動では再作成しません。
+- **PostgreSQL CDC が WAL 保持(`max_slot_wal_keep_size`)を確認するようになりました — MySQL CDC の binlog 保持チェックと同じです。** 有限の設定はスロットを無効化し、静かな Full Load→CDC の空白を残しえます。このチェックは警告のみです。
+- **レプリケーションスロットの状態パネルが、attach/rename/restore でスタック名が変わっても消えなくなりました。** 以前は存在しないスロット名を読んでいました。
+- **Query Playground がソースエンジンの方言で解析します。** 以前は PostgreSQL の `||` が MySQL の `OR` として解析され、別のクエリになっても AUTO と表示され、Test ボタンはそれを対象で実行するところでした。
+- **PostgreSQL のランで MySQL の文言や誤分類されたチェックが表示されなくなりました。** 事前チェック 4 件(`wal_level` など)が「Source Configuration」に入り、主キー戦略の案内は AUTO_INCREMENT に言及せず、ウォーターマークパネルは binlog/GTID の行を表示しません。
+- **PostgreSQL 列の非デフォルト COLLATE を取得して報告するようになりました。** 以前は大文字小文字/アクセントを無視する collation の列が DSQL で `=`、`LIKE`、`ORDER BY`、UNIQUE の挙動を黙って変えるのに、行数とチェックサムはすべて一致していました。
+- **テキストレポートが、比較できるものがないときに「Drifted: no」と出力しなくなりました — すべての PostgreSQL のランがその状態でした。** 監査が提案した WAL LSN の比較は実装していません。アイドルな PostgreSQL ソースも自ら LSN を前進させるためです。
+- **適用後の対象型が分からないときも、CDC が `timetz` 列に書いた行が誤 MISMATCH にならなくなりました。** 以前は正しいデータに対して阻害的なカットオーバー判定が出ていました。
 
 ### 変更なし (報告されたが現在の挙動が正しい)
 
-- **`jsonb` はチェックサムに残ります。** 監査は `jsonb` を `json` とともに除外するよう求めました。そうしては
-  いけません: PostgreSQL は `jsonb` を分解して保存し読み取り時に `jsonb_out` で再直列化するため、誰がその行を
-  書いたかに関わらず — CDC シンクの compact 形式を含め — 両端が同じ正規テキストを出します。`json` はバイトを
-  そのまま保持するので、エンジン間でバイト同一の形式がありません。チェックを広げれば、顧客が実際に使う型を
-  唯一の値レベル検証から外すことになります。この区別はすでにテストが固定しており、再び「修正」されないよう根拠を
-  その隣に記録しました。
+- **`jsonb` はチェックサムに残ります。** 監査は `json` とともに除外するよう求めましたが、PostgreSQL は誰がその行を書いたかに関わらず `jsonb` を両端で同じ正規テキストに再直列化します。
 
 ## v0.1.490
 
@@ -2554,78 +2123,21 @@ PostgreSQL ソース経路の監査で 17 件が報告されました。17 件�
 
 ## v0.1.482
 
+このリリースでは、CDC の撤去とデプロイの通知と制御、固まっていた進捗カード、リークしていた AI パネルのタイマーを修正します。
+
 ### 修正
 
-- **Start over が直前に書き込んだマルチスタック CDC 撤去キューを消してしまい、複数スタックの撤去でも
-  1 つ目が終わった時点で課金停止を宣言していました。** キューを書く唯一のコードがセッションリセットと
-  **同じ同期ハンドラ**で実行されます(ダイアログが CDC 撤去を呼び、続けてリセット)。そのため 1 つの
-  イベント内で書かれて消されていました — 毎回です。結果として
-  `teardown_queue_progress`・`next_unfinished_teardown`・`advance_cdc_teardown` は本番では
-  デッドコードで、キューを手で設定するテストからのみ到達可能でした。バナーは「1 of 3」を言ったことがなく、
-  次のスタックへ進むこともなく、完了通知は追跡中のスタック 1 つだけを挙げていました — 残りはまだ削除中で
-  MSK / NAT の課金も続いている間に。現在はキューと完了記録がリセットを越えて保持されます。両フィールドの
-  docstring は元々「保持される」と主張していました。
-- **CDC 撤去が事前チェックを、ひいては Full Load をブロックしなくなりました。** ゲートが
-  `DELETE_IN_PROGRESS` をライブなコネクタ操作と一緒に扱い、「A migration operation is in progress」と
-  説明していました。事前チェックのレポートが無いと `full_load_run_guard_reason` がロード開始を拒否するため、
-  ~15〜45 分の撤去が**誤った理由**の裏で静かにメインフローを止め、スタックが消えると何の説明もなく解除されて
-  いました。現在はインフラ作成が既に除外されていたのと**まったく同じ理由**で撤去も除外します: 何もストリーム
-  しておらず、コネクタも存在せず、ロードも走っていないので、その時間はまさにチェックを再実行するための時間
-  です。ゲートの両側に修正が必要でした — status と、`kind="delete"` のために
-  `cdc_streaming_started` が True を返すセッション内 delete ジョブです。**Stop CDC
-  (`UPDATE_IN_PROGRESS`)は引き続きブロックします**: MSK・トピック・不変のパーティション計画をそのまま
-  残すため、実際にライブなパイプライン操作です。
-- **Prerequisites が削除中・失敗した cdc-stack を緑で塗らなくなりました。** この画面の "ready" 状態は
-  **すべての**非安定 CloudFormation status を 1 つに畳み込みます(安定は `CREATE_COMPLETE` /
-  `UPDATE_COMPLETE` / `UPDATE_ROLLBACK_COMPLETE` / `IMPORT_COMPLETE` のみ)。そのため撤去中のスタックや
-  `ROLLBACK_COMPLETE` / `CREATE_FAILED` / `DELETE_FAILED` で止まったスタックが、緑の success ボックスと
-  positive な "Ready" バッジで「already deployed, so there is nothing to provision here」と案内されて
-  いました — 1 つ下のサブステップの CDC カードは同じ状態を読んで「CDC infrastructure is being deleted」と
-  正しく言っているのに。1 つの画面が自分自身と矛盾していたわけです。現在はバッジ・トーン・文言を CDC カードが
-  使うのと**同じ純粋ヘルパー**で raw status から作り、status が自力で変わりうる間は再ポーリングします。
-  畳み込み自体は変えていないのでデプロイフォームも隠したままです(同名の削除中スタックへの `CreateStack` は
-  どうせ拒否されます)。Delete ボタンは追加していません — 1 つ下のサブステップに既にあります。
-- **正常に進行中の削除を失敗と診断しなくなりました。** 「leftover infrastructure needs cleanup」パネル
-  2 か所とアプリ全体の撤去バナーが、in-flight な status(`DELETE_IN_PROGRESS`、
-  `ROLLBACK_IN_PROGRESS`、`UPDATE_ROLLBACK_IN_PROGRESS`)を失敗として扱っていました — 本当に詰まって
-  いるものと同じ「アタッチ不可」バケットを共有しているためです。パネルは「a previous teardown did not
-  finish」と述べ、CloudFormation コンソールでの `Retain resources` を勧めていましたが、それは削除が
-  まさにきれいに取り除こうとしている MSK / NAT リソースを放置せよという意味で、コストを止めるという目的と
-  正反対です。バナーは単に動作中の撤去を「CDC teardown failed — action needed」と言っていました。現在は
-  2 つのケースを分け、進行中のものは error ではなく warning の重大度で「進行中」と説明します。
-- **撤去失敗バナーが `DELETE_FAILED` を断定せず、観測した status を報告します。** すべての失敗撤去に対して
-  その status を明示しており、ジョブがタイムアウトした場合や再起動後にスタックが `ROLLBACK_COMPLETE` の
-  状態で整合された場合まで含まれていました — コンソールに出たことのない status を探させていたわけです。
-  現在は観測した status をそのまま出し、読めていない場合は「最後に報告された状態は完了した削除ではない」と
-  だけ述べます。
-- **CDC デプロイ失敗時に、既に手元にあった CloudFormation の理由を報告します。** 通知は `job_error` を
-  「再起動で中断されたジョブか」を判定するためだけに読み、2 回目の Delete を勧める汎用文で置き換えて
-  いました — そのためクォータ、egress の無いサブネット、IAM の不足といった**名前を挙げられる**理由で失敗した
-  スタックにも定型文が表示されていました。現在は実際の原因を付け加えます。
-- **ジョブ記録が失われても poll が永久に止まりません。** Full Load と Validation の poller は再描画時にのみ
-  再武装する one-shot チェーンなので、`except JobNotFoundError: return` がセッションの残り全体でチェーンを
-  殺していました: ロードカードはスピナー付きで「In progress」のまま、外部キーカードはカウンタで固まり、
-  Validation は解消しえない Cancel ボタンとともに IN_PROGRESS に座っていました — `session_persistence` の
-  整合は再起動時にしか走りません。現在は(外部キーのパスが動作中なら)再武装するか、終端として整合して
-  フル refresh を 1 回行います。CDC デプロイ poller の「ジョブ喪失」経路も、空になる領域だけを refresh
-  するのではなくカード全体を refresh してスタックを再プローブします。AST テストがこのクラス全体を固定
-  します: one-shot poller の `JobNotFoundError` ハンドラは bare return できません。
-- **AI パネルのチャット tick を deactivate ではなく cancel します。** nicegui のタイマーループは `active` を
-  コールバックを呼ぶかの判断にしか使わず、ループ自体は `cancel()` が実行されるまで起き続けます。3 つの終了
-  経路すべてが deactivate のみだったため、チャットターンごとに 8.33 Hz の asyncio タスクが 1 つ蓄積し、
-  それぞれがクロージャで返答全体を保持していました — UI を提供するまさにその イベントループ上で、会話が
-  生きている限り。
+- **Start over がマルチスタック CDC 撤去キューを保持するようになり、バナーがスタックを数えて(「1 of 3」)次のスタックへ進みます。** 複数スタックの撤去では 1 つ目が終わった時点で課金停止を宣言していましたが、残りはまだ削除中で MSK / NAT の課金も続いていました。
+- **CDC 撤去が事前チェックと Full Load をブロックしなくなりました(Stop CDC は MSK とトピックをそのまま残すため、引き続きブロックします)。** 約 15〜45 分の撤去が「A migration operation is in progress」という誤った理由でフローを止めていました。
+- **Prerequisites が削除中・失敗した cdc-stack を緑の "Ready" で表示しなくなりました。** 現在は下の CDC カードと同じ状態を表示し、その状態がまだ変わりうる間は再確認します。
+- **正常に進行中の削除を、失敗ではなく進行中として、error ではなく warning で伝えます。** 「leftover infrastructure needs cleanup」パネルと撤去バナーはこれを失敗として扱い、パネルは `Retain resources` を勧めていましたが、それは削除がまさに取り除こうとしている MSK / NAT リソースを放置することでした。
+- **失敗の通知が実際に起きたことを伝えます。** 撤去失敗バナーは常に `DELETE_FAILED` と断定せず観測した status を表示し、失敗した CDC デプロイの通知は汎用文に CloudFormation の理由を付け加えます。
+- **ジョブ記録が失われても Full Load と Validation はポーリングを続けるか終端状態に整合し、CDC デプロイカードはカード全体を refresh します。** 以前は再起動するまで Full Load カードがスピナー付きで「In progress」のままで、Validation には解消しえない Cancel ボタンが残っていました。
+- **AI パネルがチャットターンごとにバックグラウンドのタイマーをリークしなくなりました。** リークしたタイマーはそれぞれ返答全体を保持したまま、会話が生きている限り UI を提供するイベントループ上で起き続けていました。
 
 ### 備考
 
-- 「bare repeating `ui.timer` のクラッシュ」という報告は**調査の結果、反証**されたため何も変更していません。
-  前提(nicegui の `Timer._run_in_loop` がループ外でスロットコンテキストを取得する)は `nicegui/timer.py`
-  については事実ですが、`ui.timer` が実際に生成するのは **element サブクラス**で、こちらは
-  `_handle_delete()` で cancel し、`_should_stop()` に `is_deleted` を含みます。アンカーが破棄されると
-  タイマーはキャンセルされるので次の tick も例外もありません(固定された nicegui 版で実ブラウザにより
-  約 58,000 回の create/destroy サイクルを回して確認)。調査ではむしろ逆の危険が判明しました —
-  `_run_in_loop` は例外を捕まえてポーリングを続けるが one-shot チェーンはそうではない — それが上記の
-  「ジョブ喪失」修正です。
+- **「bare repeating `ui.timer` のクラッシュ」という報告は調査の結果、反証された**ため、これについては何も変更していません。
 
 ## v0.1.481
 
@@ -5671,89 +5183,19 @@ _コンバーターの出力を実際の Aurora DSQL クラスターに、包括
 
 ## v0.1.334
 
-_複数の CDC レビュー修正を 1 つのパッチにまとめています（ECR Public イメージはこのバッチに対して一度再公開）。_
+_複数の CDC 修正を 1 つのパッチにまとめています（ECR Public イメージはこのバッチに対して一度再公開）。_
 
 ### 修正 (Fixed)
 
-- **通常の CDC ポイズン行が誤って「source schema change detected」バナーを表示していました。**
-  `classify_schema_drift` はすべての class-22 SQLSTATE（`22001` 文字列超過、`22003` 数値範囲外、`22007` 不正な
-  datetime、`22P02` 不正なテキスト）を `TYPE_CHANGE` ドリフトにマッピングしていましたが、これらはソース DDL 変更なしに
-  通常の不正データが発生させる値単位（per-value）の拒否です。そのため 1 つの超過/範囲外の隔離行が「ソースが列の型を変更
-  した」と報告され、実際の問題ではないスキーマ調整へオペレーターを誘導していました。ドリフト分類は 3 つの構造的
-  （structural）SQLSTATE（行の列セット / 列の宣言型で決まり、ソース DDL 変更が生じさせる）に限定されました:
-  `42703` → ADD COLUMN、`23502` → DROP COLUMN、`42804`（datatype_mismatch）→ TYPE CHANGE。class-22 の値エラーは
-  通常の隔離のままです（DLQ 深さには引き続き計上、ドリフトとしては表示しない）。
-
-- **すべての CDC ステータスポーリングが CloudWatch メトリックのディメンションを約 5 回再探索し、約 5 秒ごとに `ListMetrics` を再ページングしていました。**
-  `applied_ops_by_table`（op メトリック 3 つ）と `replication_lag_by_table`/`replication_lag_series`（同じ
-  `ReplicationLagMs` メトリックを 2 回）が、ポーリングごとにそれぞれ bounded な `ListMetrics` ページネーションを
-  実行していました — 新しいテーブルが放出を開始したときだけ変わるデータに対して tick あたり 5 回の探索で、CloudWatch の
-  コスト/レイテンシがポーリング速度に比例して増加し、スロットリング（モニターの空白化）のリスクがありました。
-  `_list_metric_dimensions` は `(stack, metric)` ごとに短い TTL でメモ化されるようになり、ポーリング内のパスと
-  ポーリング間の再探索をウィンドウあたりメトリックごとに 1 回のページネーションに削減します。ライブの `GetMetricData`
-  データ読み取りはキャッシュされないため、数値は最新のままです。
-
-- **遅延/ヘッドレス attach 時に DLQ ビューが既存の隔離を取りこぼしていました。** 最初の CloudWatch DLQ 読み取りが
-  直近 1 時間しか遡らなかったため、オペレーターが UI を開く前にそれより長く dead-letter し続けていた CDC 実行
-  （例: ヘッドレスの `run_e2e_migration.py` ストリーム）は、以前の隔離を静かに省略し — カーソルが前進すると二度と
-  取得できませんでした。最初の読み取りの遡り期間を広げ（`_DLQ_INITIAL_LOOKBACK_SECONDS`）、現実的な late-attach の
-  バックログを捕捉するようにしました。以降のポーリングは引き続きカーソルから増分読み取りします（各読み取りは `limit`
-  で上限があるため、毎ポーリングで履歴を再スキャンしません）。
-
-- **「Start CDC」クリックが UI イベントループ上でブロッキングな AWS/ファイル処理を実行し、Fargate の全ブラウザセッションをフリーズさせていました。**
-  Start-CDC の確認ハンドラが、デプロイロールの `AssumeRole`（deployer ビルド）、STS `GetCallerIdentity`、約 50 KiB の
-  テンプレート読み取り、config ロードを、全セッションを担う単一の asyncio ループ上で同期的に実行していたため、クリックが
-  ラウンドトリップの間すべてのセッションを停止させていました（STS スロットリング時はさらに長く）。これらの設定はすべて
-  投入されたバックグラウンドジョブ本体（ワーカースレッド）で実行されるようになり、兄弟のインフラデプロイ経路と同じに
-  なりました。イベントループは純粋な params の構築とジョブ投入のみを行います。
-
-- **CDC モニターが約 5 秒のポーリングごとに（上限のない）DLQ エラーログ全体を 4〜5 回再スキャンしていました。**
-  深さバッジ、テーブル別チップ、ドリフトバナー、レコード一覧がそれぞれ `cdc_dlq_records` を呼び出し、append-only の
-  エラーログ全体をコピーしたうえでレコードごとの CDC/Full-Load 判定を再実行していました — tick あたり 4〜5 回繰り返される
-  O(records) の処理で、ログが最も大きくなるドリフト多発時に無制限に増加していました（プロジェクトの bounded-work 方針の
-  正反対）。`cdc_dlq_records` はログの append-only レコード数（新しい O(1) の `ErrorLogStore.count`）でメモ化される
-  ようになり、新しいレコードが実際に到着したときだけコピー+フィルタを実行します。数が変わらなければキャッシュされた
-  ビューを返し、リセットは数を 0 に落としてキャッシュを無効化します。
-
-- **コネクタ CREATE_FAILED のロールバックが、診断された原因ではなく不透明なメッセージを表面化していました。**
-  コネクタ失敗時にスタックがロールバックし、コネクタパスの待機が（実名で診断する）コネクタ別 RUNNING 待機に到達する前に
-  例外を送出します — したがってその待機自体のロールバック診断が原因を表面化する唯一の機会です。ところが合成された
-  `"<src> + <sink>"` という擬似名が渡され、どの CloudWatch ログストリームにもマッチせず（`connector_log_tail` は
-  ストリームを部分一致で照合）、worker-log 診断がこの主要な失敗経路で常に死んでいたため、オペレーターは不透明な
-  「Stack operation ended in 'UPDATE_ROLLBACK_COMPLETE'」だけを受け取っていました。待機は実際のコネクタ名のリストを
-  受け取り、それぞれの worker log をスキャンするようになったので、既知の失敗（ソース到達不可、アクセス拒否、
-  パーティションクォータ枯渇、プラグインのパッケージング不具合）が実行可能なガイダンスとして表面化します。
-
-- **CDC が MySQL `TIME(1–6)` 値のサブ秒精度を失っていました（Full Load ↔ CDC の不一致）。**
-  シンクの `DebeziumTypeConverter.microsToTime` は値を `java.sql.Time.valueOf(LocalTime)` で構築していましたが、
-  `java.sql.Time` は時/分/秒しか保持しません — JDK の契約上サブ秒フィールドを破棄します — そのため CDC で適用された
-  小数 `TIME` は切り捨てられて格納され（ソース `12:34:56.789012` → `12:34:56`）、一方 Full Load 経路（Python
-  `datetime.time(microsecond=…)`）はマイクロ秒を保持していました。2 つの書き込み経路が食い違い、小数 `TIME` の行ごとに
-  Validation が不一致を検出していました。コンバータは `java.time.LocalTime` を返すようになり、pgjdbc がそれを
-  `time`/`time(n)` カラムに完全なマイクロ秒精度でバインドします（タイムゾーン非依存）。DSQL シンク jar を再ビルドし、
-  コネクタプラグインの `PLUGIN_VERSION` を `v31` に更新します（`PLUGIN_VERSION` の更新は CDC インフラの
-  Delete + Deploy で反映されます）。
-
-- **CDC のコスト見積もりが MSK Connect を約 3 倍過小評価していました。** `estimate_cdc_hourly_cost` が
-  「コネクタ 2 個 × 1 MCU」（$0.22/hr）の固定値を仮定していましたが、デフォルトは 2（ソース）+ 4（シンク）= 6 MCU を
-  デプロイするため、MSK Connect を約 3 倍、時間あたり全体を約 30〜40% 過小評価していました — ツールのコスト意識原則の
-  正反対です。MSK Connect の構成要素は実際のソース + シンクの MCU 数 × MCU あたり単価から算出されるようになり、実際の
-  デプロイ（およびシンクのリサイズ）を反映します。
-
-- **CDC のデッドレター注記がデザインシステムの notice ではなく loose red text で描画されていました。** 「シンクが
-  停止している間は 0 件が想定される」（停止したシンクは隔離すべきレコードに到達しないため、0 の深さは何も失われていない
-  証拠ではない）という注記が素の `text-red-700` ラベルでしたが、`render_notice(tone="warning", …)` を使うようになり、
-  ボックス + 琥珀色の枠 + 先頭アイコンが重大度を伝えます（デザインシステム準拠）。
-
-- **CDC デプロイロールのセッションが認証情報を自動更新するようになり、長時間のデプロイが途中で期限切れにならなくなりました（H5 の根本予防）。**
-  `build_assumed_role_session` は静的な 1 時間の `sts:AssumeRole` 認証情報を返していましたが、デプロイヤは 1 時間を
-  超えうる操作全体（コネクタの RUNNING 待ちは各最大 45 分、AZ リトライの delete + recreate は 1 時間超）に対して単一の
-  セッションを再利用するため、認証情報が途中で期限切れになり、すべての CloudFormation 読み取りが `ExpiredToken` を
-  送出していました（v0.1.333 の fail-fast が表面化するケース）。本番経路は期限前に `AssumeRole` を再実行する botocore
-  `RefreshableCredentials`（ベース ID からチェーン）を構築し、長時間の操作に有効な認証情報を供給し続けます。注入された
-  `session_factory` のテスト経路は静的（botocore 非依存）のままで、ユニットテストの契約を保持します。この更新経路は
-  botocore の内部を使うためオフラインでの end-to-end 検証ができません — 依存する前にライブの 1 時間超のデプロイで
-  検証してください。デプロイヤの fail-fast は、いかなる期限切れも引き続きクリーンに表面化します。
+- **通常の CDC ポイズン行が「source schema change detected」バナーを表示しなくなりました。** 列の追加・削除・型変更だけをドリフトとして報告するようになり、拒否された 1 つの値は通常の隔離のままで、DLQ 深さには引き続き計上されます。
+- **CDC モニターが約 5 秒のポーリングごとに、CloudWatch メトリックの探索を約 5 回繰り返したり、デッドレターログ全体を 4〜5 回読み直したりしなくなりました。** メトリック探索の繰り返しは CloudWatch のコストを増やし、モニターを空白にするスロットリングのリスクを生み、ログの読み直しはドリフト多発時に無制限に増えていました。
+- **DLQ ビューの最初の読み取りが直近 1 時間より前まで遡るようになり、UI を遅れて開いても実行の以前の隔離を表示します。** 以前は直近 1 時間しか遡らず、それより古いレコードは表示されないままでした。
+- **「Start CDC」のクリックで Fargate の全ブラウザセッションがフリーズしなくなりました。**
+- **CREATE_FAILED で終わったコネクタが、「Stack operation ended in 'UPDATE_ROLLBACK_COMPLETE'」ではなく診断された原因を表示するようになりました。** ソース到達不可のような既知の失敗には、実行可能なガイダンスが付くようになりました。
+- **CDC が MySQL `TIME(1–6)` 値のサブ秒を Full Load と同じく保持するようになり、Validation がそれらの行を不一致として検出しなくなりました。** 修正を反映するには CDC インフラを Delete + Deploy してください（コネクタプラグイン `v31`）。
+- **CDC のコスト見積もりが、スタックが実際にデプロイする MSK Connect の容量を数えるようになりました。** 以前はデフォルトが 6 MCU をデプロイするのに 2 MCU と仮定し、MSK Connect を約 3 倍、時間あたり全体を約 30〜40% 過小評価していました。
+- **シンクが停止している間はデッドレターが 0 件でも想定どおりだという CDC 注記が、loose red text ではなく warning notice で表示されるようになりました。**
+- **CDC デプロイロールの認証情報が自動更新されるようになり、1 時間を超えるデプロイの途中で期限切れにならなくなりました。** この経路はオフラインで end-to-end 検証できないため、依存する前に 1 時間超のライブデプロイで検証してください。
 
 ## v0.1.333
 
@@ -9528,90 +8970,25 @@ _複数の CDC レビュー修正を 1 つのパッチにまとめています�
 
 ## v0.1.150
 
+このリリースでは、半分削除された CDC スタックを Attach の対象として提示しなくなり、スキーマ適用中はオブジェクトブラウザをロックし、変換上の推奨事項を実際の変換警告と分けて表示します。
+
 ### Fixed
 
-- **半分削除された CDC スタックが「Attach」の対象として提示されなくなり、静かに消えることも
-  なくなりました。** teardown が `DELETE_FAILED` で終わった後、Data Migration ステップは
-  **「Attach to &lt;stack&gt; (DELETE_FAILED)」** ボタンを魅力的に表示していました。そのような
-  スタックへの attach は機能しません(リソースが一部消えているためストリーミング不可)。さらに
-  そのボタンは本当に重要な事実を隠していました — 残存する **Amazon MSK / NAT が課金され続けて
-  いる**のに、それを追跡するセッションが無いという点です。今後は検出したスタックを状態で分類します:
-  失敗/ロールバック/削除中のスタックは課金リスクを明示して削除の完了を促す **error** 通知として
-  表示され、attach ボタンは **ありません**。正常なスタックのみが attach 対象です。
-  - 画面横断の teardown バナーが、*スタック*が壊れたままなのに *ジョブ*が終わったからといって
-    自ら消えることはなくなりました。`DELETE_FAILED` の結果や、アプリ再起動で失われたジョブ記録は、
-    従来はマーカーを消してバナーを完全に隠していました。今後は最後に確認したスタックの状態も参照
-    するため、残存する課金対象のインフラは見え続け、対処できます。
-
-- **ビューの source DDL が 1 行に続かず、整形して表示されるようになりました。** MySQL の
-  `SHOW CREATE VIEW` は定義全体を 1 行で返し、先頭にサーバーのメタデータ(`ALGORITHM=`、
-  `DEFINER=`、`SQL SECURITY`)が付きますが、それをそのまま表示していました — 読めないテキストの
-  塊であり、ターゲット側は pretty-print されるため左右の差分で揃うことがありませんでした。今後は
-  ソースを sqlglot の MySQL ダイアレクトで再レンダリングし、サーバーメタデータを除去します
-  (変換には無関係で、`DEFINER=\`user\`@\`host\`` を往復させると backtick が double quote に
-  変わり、無効な MySQL がユーザーに表示されます)。解析できない定義はそのまま表示します — まさに
-  原文を見る必要がある場合です。
-- **スキーマ適用の実行中はオブジェクトブラウザがロックされます。** 適用ワーカーは開始時に固定の
-  オブジェクト一覧を受け取るため、実行中に選択し直しても実際に書き込まれる内容は変わらず、画面が
-  ターゲットとずれるだけでした。さらに悪いことに、実行中に「Generate DDL」や「Reset all」を押すと、
-  進行中の適用が実行している DDL が差し替えられたり破棄されたりします。今後は適用中、ツリー、
-  一括選択ボタン、フィルター、ソースの再取得、Generate、Reset のすべてが説明付きで無効化されます。
+- **半分削除された CDC スタックが「Attach」の対象として提示されなくなり、スタックが壊れたままの間は teardown バナーが表示され続けます。** 残存する Amazon MSK / NAT が課金され続ける、失敗(`DELETE_FAILED` など)・ロールバック・削除中のスタックは、課金リスクを明示して削除の完了を促す error 通知として表示されるようになりました。
+- **ビューの source DDL が、読めない 1 行ではなく、MySQL の `ALGORITHM=` / `DEFINER=` / `SQL SECURITY` の接頭部を除いて整形表示されるようになりました。** 解析できない定義は引き続きそのまま表示します。
+- **スキーマ適用の実行中はオブジェクトブラウザがロックされます。** 実行中に選択を変えても適用が書き込む内容は変わらず、「Generate DDL」や「Reset all」は実行中の DDL を差し替えたり破棄したりするおそれがありました。
 
 ### Changed
 
-- **オブジェクトブラウザの左右パネルが同じ位置から始まるようになりました。**「Select all」/
-  「Unselect all」を **Source (MySQL)** のヘッダー行(再取得ボタンの隣)へ移し、primary key の凡例を
-  ツリーの下へ移動しました。どちらもソースツリーの上にあったためソースツリーが下に押し下げられ、
-  ターゲットツリーはフィルターの直後から始まっていたので、左右の比較が明らかにずれて見えていました。
-
-- **「drop & replace」の失敗時に、データベースの危険なヒントを繰り返す代わりに解決方法を示します。**
-  ビューが参照しているテーブルを置き換えようとすると、ドライバの生のエラー(`cannot drop table …
-  because other objects depend on it … HINT: Use DROP ... CASCADE`)がそのまま表示されていました。
-  このヒントはここでは誤った助言です — CASCADE は、本ツールが再作成できないかもしれないビューを
-  黙って削除します。適用処理はテーブルを再作成する前に **選択範囲内の** ビューを事前に DROP する
-  ため、妨げているビューは単に選択されていなかっただけです(通常は以前の適用で作成されたもの)。
-  今後は失敗メッセージが妨げているビューの名前を示し、オブジェクトブラウザでそのビューも選択して
-  再実行するよう案内し(そうすれば事前パスが先に DROP し、そのビュー自身の適用単位が再作成します)、
-  `DROP ... CASCADE` は避けるよう明示します。依存関係の失敗は OCC リトライも行いません — 依存関係は
-  一時的な競合ではなく確定した状態です。
+- **オブジェクトブラウザの左右パネルが同じ位置から始まります:「Select all」/「Unselect all」は Source (MySQL) のヘッダー行に、primary key の凡例はツリーの下にあります。**
+- **ビューが原因で失敗した「drop & replace」は、そのビューの名前を示し、オブジェクトブラウザでそのビューを選択して再実行するよう案内し、`DROP ... CASCADE` は避けるよう明示するようになりました。** 従来はデータベースの生のエラーと `DROP ... CASCADE` のヒントをそのまま表示していましたが、CASCADE は本ツールが再作成できないかもしれないビューを黙って削除します。
 
 ### Changed
 
-- **Schema Conversion が推奨事項と実際の変換上の欠落を分けて表示するようになりました。**
-  従来はすべてが **「Conversion warnings」** の下に同じ黄色の `MANUAL` バッジで並び、性能上の
-  推奨が欠陥のように見えていました: 維持された `AUTO_INCREMENT` キーは完全に変換され正しく動作し、
-  UUID/ランダムキーやキャッシュされた identity への変更は DSQL のパーティショニングに向けた
-  *性能* の提案であって、修正すべき問題ではありません。それが「外部キー制約が DDL から削除されま
-  した」(実際に何かを失った項目)のすぐ隣に並んでいました。今後、変換ノートは `kind`
-  (`LOSS` / `RECOMMENDATION`)を持ち、UI は 2 つのセクションに分けます:
-  **Conversion warnings**(引き継げなかった、または意味が変わったもの — MANUAL/UNSUPPORTED の
-  重大度を維持)と **Recommendations**(落ち着いた info ブルーの `RECOMMENDED` バッジと、変換は
-  完了しているという説明文)。オブジェクトのヘッダーでも別々に数えるため、推奨だけのテーブルが
-  「Review needed · 1 warning」と読めてしまうことはありません。
-  - ノートの既定値は `LOSS`(これまでのすべてのノートの意味)なので、AUTO_INCREMENT キーの
-    ノートのみが `RECOMMENDATION` を明示します。composite key のノートは `LOSS` のままです —
-    アプリケーションがキーとするものが実際に変わるためです。
-  - AUTO_INCREMENT の文言を「hot partitions を引き起こす」から始めるのではなく、何が起きたか
-    (「整数キーは維持され、きれいに変換された」)から始めるよう書き直しました。リスクを失敗の
-    ように記述していたためです。
-- **Primary key の選択 UI が segmented control から AWS スタイルのタイルになりました。**
-  Keep source PK と Composite key は継続的な影響を持つ設計上の決定であるため(composite key は
-  すべてのクエリ・結合・upsert を変え、DSQL のキーは作成後に変更できません)、各選択肢が
-  トレードオフを説明する Cloudscape「Tiles」カードを持ちます — AWS が結果を伴う選択に用いる
-  パターンであり、segmented control はビューの切り替え用です。このスタイルの単一の情報源として
-  `ui/design.py` に `radio_tiles` を追加しました。
-- **source/target の DDL 差分が AWS Console のコードサーフェス方式になりました。** 従来は変更された
-  すべての行を濃い赤/緑で塗りつぶしていましたが、MySQL→DSQL の異種変換はほぼ全行を書き換えるため、
-  パネル全体が塗られていました。レビュー面ではなくエラーレポートのように読め、濃い背景が
-  monospace のテキストと競合していました。今後コード領域は **ニュートラル**(白い面、控えめな
-  ヘッダー)で、変更は狭い **`+` / `−` ステータスガター**とごくわずかな行の陰影(`-50` 系の
-  40% アルファ)が伝えます。色が唯一の signal ではなくなったため、モノクロのスクリーンショットでも、
-  色覚特性のある読者にも差分が読めます。実際に変わった側だけを示すので、書き換えられた行は 2 つの
-  派手なブロックではなく 1 つの before/after のペアになります。関連トークンは単一の情報源として
-  `ui/design.py`(`CODE_*` / `DIFF_*`)へ移しました。
-- **「Recommendations」の説明が固定テキストからツールチップになりました。**「修正すべき問題では
-  なく任意のチューニング提案」という文言は、見出し横のヘルプグリフに移りました — `RECOMMENDED`
-  バッジと見出しが既にその意味を伝えており、このブロックはオブジェクトごとに繰り返されるためです。
+- **Schema Conversion が性能上の推奨を、info ブルーの `RECOMMENDED` バッジ付きの別の Recommendations セクションに並べ、引き継げなかった、または意味が変わったものを扱う Conversion warnings(`MANUAL` / `UNSUPPORTED`)と分けて表示します。** 維持された `AUTO_INCREMENT` キーは変換され正しく動作するのに黄色の `MANUAL` 警告として表示され、その推奨だけのテーブルは「Review needed · 1 warning」と読めていました。
+- **Primary key の選択(Keep source PK / Composite key)が、segmented control に代わり、それぞれトレードオフを説明する AWS スタイルのタイル 2 つになりました。** composite key はすべてのクエリ・結合・upsert を変え、Aurora DSQL のキーは作成後に変更できません。
+- **source/target の DDL 差分は、濃い赤/緑の塗りつぶしに代わり、ニュートラルなコードサーフェスに `+` / `−` のガターと淡い行の陰影を使い、実際に変わった側だけを示します。** MySQL→DSQL の変換はほぼ全行を書き換えるため、従来の差分はパネル全体を塗りつぶし、エラーレポートのように読めていました。
+- **「Recommendations」の説明が、オブジェクトごとに繰り返されるテキストから見出し横のツールチップになりました。**
 
 ## v0.1.149
 

@@ -4,12 +4,13 @@
 """The v0.1.593 changelog entries (en, ko, ja) say what the code does (v0.1.593 release
 follow-up).
 
-* The ``ROW_LOCK_REWRITTEN`` bullet gave the ``FOR SHARE`` note's content for
-  ``FOR NO KEY UPDATE`` too, including the advice to write ``FOR KEY SHARE``, which the
-  ``FOR NO KEY UPDATE`` note deliberately does not give (that would weaken the protection of a
-  row the transaction means to update). It now says what each note says.
-* The SAVEPOINT bullet said ``SAVEPOINT AS sp1`` was graded Automatic; for a MySQL source with
-  the keyword in upper case it was Review needed with a false ``MIXED_CASE_NAME`` note.
+* The row-lock bullet names the four codes (``ROW_LOCK_OCC``, ``ROW_LOCK_REWRITTEN``,
+  ``SKIP_LOCKED``, ``ROW_LOCK_REFUSED``) and that ``FOR NO KEY UPDATE`` becomes ``FOR UPDATE``,
+  and does not advise ``FOR KEY SHARE`` for it: the ``FOR NO KEY UPDATE`` note deliberately
+  does not give that advice (it would weaken the protection of a row the transaction means to
+  update).
+* The SAVEPOINT bullet says ``SAVEPOINT`` and ``RELEASE SAVEPOINT`` now pass through,
+  Automatic, not as ``SAVEPOINT AS sp1`` (it no longer states the grade the old form got).
 * Known issues now lists a PostgreSQL view whose definition holds ``FOR SHARE`` or
   ``FOR NO KEY UPDATE``: it is still converted as written and graded Automatic, and every
   ``SELECT`` from it fails on Aurora DSQL.
@@ -78,19 +79,7 @@ def test_only_the_for_share_note_suggests_for_key_share() -> None:
     assert "foreign key that references the row" in qc._ROW_LOCK_NO_KEY_UPDATE
 
 
-# Each language's sentence on FOR NO KEY UPDATE, which must come after the FOR KEY SHARE
-# advice (so the advice is read as the FOR SHARE note's only).
-_NO_KEY_UPDATE_SENTENCE = {
-    "en": "With `FOR NO KEY UPDATE`, the lock now also conflicts with another transaction's "
-    "`FOR KEY SHARE` of the row, including the check Aurora DSQL makes at commit when a row "
-    "that references it through a foreign key is inserted or updated.",
-    "ko": "`FOR NO KEY UPDATE`라면 이제 다른 트랜잭션이 그 행에 건 `FOR KEY SHARE`와도 "
-    "충돌하며, 그 행을 외래 키로 참조하는 행을 삽입하거나 갱신할 때 Aurora DSQL이 커밋 시점에 "
-    "하는 검사도 여기에 포함됩니다.",
-    "ja": "`FOR NO KEY UPDATE` では、別のトランザクションがその行に対して行う `FOR KEY SHARE` "
-    "とも競合するようになり、その行を外部キーで参照する行を挿入または更新するときに Aurora DSQL "
-    "がコミット時に行う確認もこれに含まれます。",
-}
+# The FOR SHARE note's advice, which the bullet must not give for FOR NO KEY UPDATE.
 _KEY_SHARE_ADVICE = {
     "en": "write `FOR KEY SHARE` instead",
     "ko": "대신 `FOR KEY SHARE`를 쓰세요",
@@ -99,28 +88,27 @@ _KEY_SHARE_ADVICE = {
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_rewritten_lock_bullet_splits_for_share_and_no_key_update(language: str) -> None:
+def test_the_row_lock_bullet_names_the_four_codes(language: str) -> None:
     # FAILS WITHOUT THE FIX: the bullet gave the FOR SHARE content, and the FOR KEY SHARE
     # advice, for all three locks.
     changed = _section(language, _HEADINGS[language][0])
-    bullet = _bullet(changed, "(`ROW_LOCK_REWRITTEN`)")
-    sentence = _NO_KEY_UPDATE_SENTENCE[language]
-    assert sentence in bullet, language
-    advice = bullet.index(_KEY_SHARE_ADVICE[language])
-    assert advice < bullet.index(sentence), language
-    assert bullet.count(_KEY_SHARE_ADVICE[language]) == 1, language
+    bullet = _bullet(changed, "`ROW_LOCK_REWRITTEN`")
+    for code in ("`ROW_LOCK_OCC`", "`ROW_LOCK_REWRITTEN`", "`SKIP_LOCKED`", "`ROW_LOCK_REFUSED`"):
+        assert code in bullet, (language, code)
+    assert "`FOR NO KEY UPDATE`" in bullet and "`FOR UPDATE`" in bullet, language
+    assert _KEY_SHARE_ADVICE[language] not in bullet, language
 
 
-# -- 2. SAVEPOINT: the grade v0.1.592 gave -------------------------------------------------
+# -- 2. SAVEPOINT: passed through, Automatic -----------------------------------------------
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_savepoint_bullet_gives_the_false_mixed_case_name_grade(language: str) -> None:
-    # FAILS WITHOUT THE FIX: the bullet said only "graded Automatic".
+def test_the_savepoint_bullet_says_it_now_passes_through(language: str) -> None:
+    # The bullet no longer states the old form's grade (it said only "graded Automatic",
+    # though a MySQL source's upper-case keyword got a false MIXED_CASE_NAME note).
     fixed = _section(language, _HEADINGS[language][1])
     bullet = _bullet(fixed, "`SAVEPOINT AS sp1`")
-    assert "`MIXED_CASE_NAME`" in bullet, language
-    assert "Review needed" in bullet, language
+    assert "`RELEASE SAVEPOINT`" in bullet and "Automatic" in bullet, language
 
 
 # -- 3. Known issues: a PostgreSQL view with FOR SHARE / FOR NO KEY UPDATE -----------------
@@ -146,11 +134,11 @@ def test_a_postgresql_view_lock_is_now_rewritten() -> None:
 
 _KNOWN_ISSUE = {
     "en": ("A PostgreSQL view whose definition holds `FOR SHARE` or `FOR NO KEY UPDATE`",
-           "every `SELECT` from it fails (0A000)"),
+           "every `SELECT` from it fails"),
     "ko": ("`FOR SHARE`나 `FOR NO KEY UPDATE`가 있는 PostgreSQL 뷰",
-           "그 뷰에서 하는 모든 `SELECT`가 실패하므로(0A000)"),
+           "그 뷰에서 하는 모든 `SELECT`가 실패합니다"),
     "ja": ("`FOR SHARE` や `FOR NO KEY UPDATE` がある PostgreSQL のビュー",
-           "そのビューからの `SELECT` はすべて失敗するため (0A000)"),
+           "そのビューからの `SELECT` はすべて失敗します"),
 }
 
 
@@ -195,7 +183,8 @@ def test_the_rerun_note_names_the_mysql_view_to_reapply(language: str) -> None:
 
 # The claims a real MySQL source cannot reach: the summary's "in a MySQL view too", the
 # Changed bullet on a MySQL view's LOCK IN SHARE MODE, and the Documentation bullet's
-# section 2.4 row for it.
+# section 2.4 row for it. (That MySQL stores a view without its row lock is pinned in the
+# manual, below; the entry's Documentation bullet no longer gives the detail.)
 _GONE = {
     "en": ("in a MySQL view too", "A MySQL view's `LOCK IN SHARE MODE` is written `FOR UPDATE`",
            "a row for a row lock in a MySQL view"),
@@ -204,20 +193,12 @@ _GONE = {
     "ja": ("MySQL のビューの中でも", "MySQL のビューの `LOCK IN SHARE MODE` は Schema Conversion で",
            "MySQL のビューの行ロック ("),
 }
-# The Documentation bullet's clause on the manual's new sentence.
-_STORED_WITHOUT_LOCK = {
-    "en": "that MySQL stores a view without its row lock, so none reaches Aurora DSQL",
-    "ko": "MySQL은 뷰를 저장할 때 행 잠금을 빼므로 Aurora DSQL에는 행 잠금이 전해지지 않는다는 것",
-    "ja": "MySQL はビューを保存するときに行ロックを外すため、Aurora DSQL には行ロックが届かないこと",
-}
-
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_entry_no_longer_claims_a_mysql_view_lock_is_rewritten(language: str) -> None:
     entry = _entry(language)
     for gone in _GONE[language]:
         assert gone not in entry, (language, gone)
-    assert _STORED_WITHOUT_LOCK[language] in entry, language
 
 
 _MANUAL_CH2 = "docs/manual/{}/02-evaluation-and-schema-conversion.md"

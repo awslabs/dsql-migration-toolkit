@@ -7,288 +7,225 @@ All notable changes to this project are recorded here. This project follows
 
 ## v0.1.594
 
-A release that keeps more of a query's meaning through the Query Converter and corrects how views, PostgreSQL domains, routines and triggers are converted and graded. An image-only update of the ECS Fargate app stack applies it; CDC infrastructure has nothing to redeploy. Tested live from MySQL and PostgreSQL sources on Aurora DSQL and on ECS Fargate with this image.
+This release fixes the Query Converter and how views, PostgreSQL domains, routines and triggers are converted and graded.
 
 ### Changed
 
-- **A PostgreSQL `character varying` with no length is created as `text`.** Aurora DSQL caps such a `varchar` at 65,535 bytes but a `text` at 1 MiB, so a value in between was quarantined by Full Load and dead-lettered by CDC. Schema Conversion now creates such a column (not an array of one) as `text`, with one note per table (the grade does not change), Fix target schema adds it as `text` too, and `OVERSIZED_LOB` gives it the 1 MiB limit. A tool that reads the type back reports `text`, and a PL/pgSQL function that returns the column as `character varying` with `RETURN QUERY` needs a `::varchar` cast.
-- **New public names, for a program that imports `dsql_migrator`** (existing signatures keep working; removed names are under Upgrade notes): `dsql_migrator.core.query_converter`: `CODE_TIME_ZONE` and `QueryConverter`'s keyword `server_settings`; `dsql_migrator.core.source_time_zone`: `SourceZone.set_statement()` and `SourceZone.set_clause()`; `dsql_migrator.core.pg_names`: `PG_RESERVED_WORDS` and `pg_quote_if_needed()`; `dsql_migrator.core.converter`: `pg_view_lock_rewrite()` and `pg_view_lock_note()`; `dsql_migrator.core.assessor_postgres`: `PgViewRowLockRule`; `dsql_migrator.core.models`: `ColumnDef.inner_domains` and `ColumnDef.domain_not_null`; `dsql_migrator.core.converter_postgres`: `pg_value_limit_type()` and `pg_is_unbounded_varchar()`; `dsql_migrator.core.prerequisites`: `value_limit_type()`; `dsql_migrator.core.assessor`: `pg_not_null_domain_sentence()`, `trigger_finding_parts()` and `truncate_trigger_finding_texts()`; `dsql_migrator.core.column_exclusion`: `B5`, `not_null_domain_blocks()` and `ExclusionContext.applied_types`; `dsql_migrator.ui.data_migration`: `lob_exclusion_candidates`'s keyword-only `offerable` and `applied`; `dsql_migrator.core.cdc_schema_evolve`: `AddColumnStep.informational`; and the AI DBA tools' `triggers_without_dsql_form` (`list_unsupported_objects`) and `unsupported_kind` (`get_source_object_detail`).
+- **A PostgreSQL `varchar` with no length (not an array) is created as `text` (1 MiB, not 65,535 bytes).** A PL/pgSQL `RETURN QUERY` of it as `character varying` needs a `::varchar` cast.
 
 ### Fixed
 
-- **A savepoint named `savepoint` keeps its `RELEASE` and `ROLLBACK TO`.** `ROLLBACK TO savepoint` became a plain `ROLLBACK`, which rolls back the whole transaction, and `RELEASE savepoint` a syntax error on Aurora DSQL, both graded Automatic. They are now `ROLLBACK TO savepoint` and `RELEASE SAVEPOINT savepoint` (quoted forms too), Automatic.
-- **A PostgreSQL escape string no longer changes value in the Query Converter.** `E'a\\b'` (the three characters `a\b`) was written `e'a\b'` (`a` and a backspace), graded Automatic, so a path, regex or `LIKE` pattern matched other rows and an `INSERT` wrote other data. An `E'...'` string and a Unicode escape string (`U&'d\0061t'`, which failed on Aurora DSQL) are now kept exactly as written, and a Unicode escape identifier (`U&"d\0061t"`) is Review needed: write the name with its characters.
-- **The Query Converter quotes a MySQL name that PostgreSQL reserves (`user`, `end`, `offset`, …).** Such a name converted unchanged and Automatic, and Aurora DSQL refused it or, for `user`, read it as the SQL function: `SELECT user FROM accounts` returned the role's name. It is now quoted in lower case (`"user"`) or, once Evaluation has run, as the source spells the column, with a result column keeping the query's name (`SELECT "User" AS user`). A MySQL 5.7 `intersect`, `except` or `lateral` in a select list, which was converted as another query, is now Review needed (write it in backquotes).
-- **MySQL's `SET time_zone` is written as Aurora DSQL's `SET TIME ZONE`.** `SET time_zone = '+09:00'` converted unchanged and Automatic, and failed on Aurora DSQL, which has no `time_zone` parameter. A fixed offset is now written `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE` (PostgreSQL reads `SET TIME ZONE '+09:00'` as UTC-09:00), a zone name `SET TIME ZONE 'Asia/Seoul'` and, once Evaluation has read the source's server settings, `SYSTEM` (when the server's zone is UTC) or `DEFAULT` as the zone it names, all Automatic; what cannot be written safely, such as `SET GLOBAL` (Aurora DSQL has no server-wide setting), is left as written, Review needed with the new code `TIME_ZONE` and the statement to write. Inside a pasted block's transaction it also gets a Review needed note (Aurora DSQL undoes the `SET` if the transaction does not commit): set the zone outside a transaction, on every new connection.
-- **The Query Converter no longer calls a MySQL row lock refused when a `WHERE` condition that goes through arithmetic or a common function makes the outer join inner** (v0.1.593's known issue). A condition on the nullable side such as `b.x + 1 = 2`, `LOWER(b.s) = 'a'` or `b.x DIV 2 = 1` is never true for the NULL row, so Aurora DSQL plans the join as inner and runs the lock: such a query now gets `ROW_LOCK_OCC`, not `ROW_LOCK_REFUSED`. `COALESCE`, `CASE`, `IS NULL` and the like still leave the join outer and the lock refused; the converted SQL is unchanged.
-  - **Some locks on the nullable side were called runnable though Aurora DSQL refuses them; they now get `ROW_LOCK_REFUSED` with the rewrite:** a comparison with `= ALL (SELECT …)`, one written before `IS NULL` without parentheses (`b.x = 1 IS NULL`), and a comparison with `NULL` or a division by zero (`b.x = NULL`, `b.x IN (NULL)`, `b.x = 10 / 0`).
-- **A MySQL view is no longer flagged for a row lock it cannot have.** Text that reads like a lock clause (`select 'wait for update'`) made the view Review needed (`VIEW_UNSUPPORTED_SQL`). MySQL stores a view without its row lock, so Evaluation no longer looks for one in a MySQL view (its other findings are unchanged).
-- **A MySQL view's column list is kept.** `CREATE VIEW v (a, b) AS SELECT id, x FROM t` became a view with the columns `id` and `x`, graded Automatic, so a query by the declared names failed, and so did the Apply of a view that reads it by them. The list is now written as MySQL declares it; two names that agree in their first 63 bytes make the view Review needed (`VIEW_NOT_CONVERTED`): rename them in its target DDL.
-- **A PostgreSQL view whose definition holds `FOR SHARE` or `FOR NO KEY UPDATE` is converted with `FOR UPDATE` and graded Review needed** (`VIEW_ROW_LOCK_REWRITTEN`; v0.1.593's known issue). It was copied as written and graded Automatic, though every `SELECT` from such a view fails on Aurora DSQL. The note says what `FOR UPDATE` changes: for `FOR SHARE`, two transactions that read the same row through the view now conflict (where only the row's existence with the same key matters, write `FOR KEY SHARE` in the view's target DDL instead).
-- **A PostgreSQL domain column is checked by its base type for Aurora DSQL's 1 MiB value limit.** A domain over `text`, `bytea`, `json` or `jsonb` had no `OVERSIZED_LOB` finding, note, exclusion offer or size check, so an oversized value surfaced only as a quarantined or dead-lettered row; it now gets all four. Schema Conversion's note now labels each column with its limit, as the finding does; it said 1 MiB for every column, also for a bare `bpchar`, which holds 4,096 bytes. A column whose domain, or a domain it is built on, is `NOT NULL` is measured but not offered for exclusion, and an exclusion of it, which would make every row fail (23502), is refused (*NOT NULL domain*): a saved one stops the load before any data moves. Giving the column its domain's base type in Schema Conversion's target DDL makes it excludable: the offer, the refusal and the size check's advice follow the applied DDL.
-- **A PostgreSQL domain over another domain is Review needed, not Unsupported, when the type it is finally built on is one Aurora DSQL supports.** Evaluation read only one level, so such a column was Unsupported, Schema Conversion left out its indexes, and Full Load turned a JSON `null` into SQL NULL and months into days in a chain over `jsonb` or `interval`. Evaluation now reads the whole chain (up to 16 levels) and gives the `CREATE DOMAIN` statements inner first, and keys, indexes and Full Load go by the final type. A chain over a type Aurora DSQL lacks (such as `money`), over an enum or deeper than 16 levels is still Unsupported: change the column's type.
-- **Validation reconciles the keys of a table whose primary key is a PostgreSQL domain over an integer type,** so a mismatch lists the missing and extra keys; such a table was reported not eligible.
-- **A PostgreSQL function or procedure written in a language other than SQL or PL/pgSQL is Unsupported (`PROC_PLPGSQL`, effort Significant), naming its language.** A PL/Perl, PL/Python, C or `internal` routine was graded Review needed (effort Medium), though Aurora DSQL creates routines only in `LANGUAGE sql` and `LANGUAGE plpgsql`. The finding says to rewrite it in PL/pgSQL (`LANGUAGE sql` for a single query) and move logic that needs the language itself to the application.
-- **A PostgreSQL trigger that fires on `TRUNCATE` is told how to replace it (`TRIGGER_UNSUPPORTED`, Review needed, effort Medium).** It was graded like any other trigger (effort Simple), though Aurora DSQL refuses it. A trigger that only refuses `TRUNCATE` needs no replacement. Otherwise the finding says to put its logic in a statement-level `DELETE` trigger with the same timing (one that also fires on other events is re-created for them without `OR TRUNCATE`): the application removes rows with `DELETE` in transactions of at most 3,000 rows, so that trigger fires once per batch and on every other `DELETE` too, and its logic should act only on the deletes that empty the table or run from the application.
-- **The other PostgreSQL triggers' advice names their trigger function.** It said a trigger whose function is not PL/pgSQL has no Aurora DSQL form. It now says to rewrite the trigger function in PL/pgSQL first if Evaluation grades it Unsupported, that PostgreSQL's built-in trigger functions (such as `suppress_redundant_updates_trigger()`) exist on Aurora DSQL, and that any other function not listed does not: create it in PL/pgSQL first, or move that logic to the application.
-- **Schema Conversion's notes, the conversion report, the *Some source objects are not migrated* banner and the AI DBA grade and word these routines and triggers as Evaluation does,** and the banner says what to do with *TRUNCATE trigger(s)* and *routine(s) with no Aurora DSQL form*.
+- **The Query Converter keeps `ROLLBACK TO` and `RELEASE` of a savepoint named `savepoint` and an `E'...'` string's value, and quotes a MySQL name PostgreSQL reserves, such as `user`.**
+- **MySQL's `SET time_zone` is written as `SET TIME ZONE`, or graded Review needed (`TIME_ZONE`) where unsafe (such as `SET GLOBAL`).**
+- **MySQL outer-join row locks are graded more accurately:** where arithmetic or a common function in `WHERE` makes the join inner, the lock gets `ROW_LOCK_OCC`, not `ROW_LOCK_REFUSED` (v0.1.593's known issue). A lock it called runnable though Aurora DSQL refuses it, such as with `WHERE b.x = NULL`, now gets `ROW_LOCK_REFUSED`.
+- **A MySQL view keeps its column list and is no longer flagged `VIEW_UNSUPPORTED_SQL` for lock-like text.**
+- **A PostgreSQL view with `FOR SHARE` or `FOR NO KEY UPDATE` is written with `FOR UPDATE` and graded Review needed (`VIEW_ROW_LOCK_REWRITTEN`; v0.1.593's known issue).**
+- **A PostgreSQL domain over `text`, `bytea`, `json` or `jsonb` gets the 1 MiB `OVERSIZED_LOB` checks.** A column whose domain is `NOT NULL` cannot be excluded (*NOT NULL domain*) unless its target DDL uses the base type, and a saved exclusion stops the load.
+- **A PostgreSQL domain over another domain is Review needed, not Unsupported, when its final base type is supported.** Before, Full Load changed some `jsonb` and `interval` values in such a chain.
+- **A PostgreSQL routine in a language other than SQL or PL/pgSQL is Unsupported (`PROC_PLPGSQL`, effort Significant):** rewrite it in PL/pgSQL.
+- **A PostgreSQL `TRUNCATE` trigger is Review needed (`TRIGGER_UNSUPPORTED`, effort Medium):** move its logic to a statement-level `DELETE` trigger.
+- **Other PostgreSQL triggers' advice says PostgreSQL's built-in trigger functions (such as `suppress_redundant_updates_trigger()`) exist on Aurora DSQL.**
 
 ### Known issues
 
-- **Still from earlier versions: a PostgreSQL `inet` primary key held as `text` on Aurora DSQL does not work with CDC** (v0.1.592's known issue). The tool warns about it with Full load + CDC but does not change such a key: keep it `inet`, and recreate a table an earlier version created with it as `text` (**Drop & reload** uses this version's DDL), on CDC infrastructure deployed by version 0.1.592 or later if CDC streams it.
-- **The Query Converter can still call a MySQL row lock on an outer join refused although Aurora DSQL runs it,** when the condition that makes the join inner goes through a function the tool does not count, such as `TRIM(b.s) = 'a'`, or a correlated `EXISTS`. The query gets `ROW_LOCK_REFUSED` but its SQL is left as written: where the condition can be true only for a non-NULL value, ignore the note.
-- **Before Evaluation has run (or for a table it does not list, or where the name can mean more than one column), a reserved word the source spells with upper-case letters is written in lower case,** so `SELECT user` over a column `User` becomes `SELECT "user"`, which Aurora DSQL refuses. Run Evaluation first, or quote the name as the schema spells it.
-- **The Query Converter still writes MySQL's `x = y IS NOT NULL` (or `IS NOT TRUE`, `IS NOT FALSE`) as `x = NOT y IS NULL`, graded Automatic,** which Aurora DSQL reads as `x = (NOT (y IS NULL))`. Put the comparison in parentheses: `(x = y) IS NOT NULL`.
-- **`ROLLBACK AND CHAIN` is still written `ROLLBACK`, graded Automatic,** so no new transaction starts after it: write the `BEGIN` that follows yourself.
-- **Other MySQL session `SET`s (`sql_mode`, `NAMES`, `autocommit`, `foreign_key_checks`) still convert unchanged and Automatic** (an upper-case form also gets a false `MIXED_CASE_NAME` note), though Aurora DSQL has no `sql_mode`, `autocommit` or `foreign_key_checks` setting and does not know MySQL's character set names. Leave them out of the application's connection setup.
-- **A PostgreSQL domain over a bare `varchar` keeps `varchar`'s 65,535-byte limit on Aurora DSQL,** because the domain is created as on the source. Where its values can be longer, create the domain over `text` on Aurora DSQL.
-- **The PostgreSQL CDC prerequisite check on the Data Migration step reads one domain level deep,** so it does not flag a domain chain that ends in a type CDC cannot carry. Evaluation's CDC check, which reads the whole chain, does.
-- **A PostgreSQL `LIKE … ESCAPE E'\\'`, and an `E'...'` string continued on the next line, still cannot be read by the Query Converter** (Review needed, as before).
+- **Still: a PostgreSQL `inet` primary key held as `text` does not work with CDC:** keep it `inet`; recreate such a table (**Drop & reload**) on CDC infrastructure from 0.1.592 or later.
+- **A MySQL outer-join row lock can still get a false `ROW_LOCK_REFUSED` through a function the tool does not count (such as `TRIM`) or a correlated `EXISTS`:** ignore it if the condition needs a non-NULL value.
+- **Before Evaluation has run, or where the tool cannot tell the column, a reserved word spelled with upper-case letters on the source is quoted in lower case, which Aurora DSQL refuses:** run Evaluation first or quote it as the schema does.
+- **Still graded Automatic by the Query Converter:** `x = y IS NOT NULL` (parenthesize `x = y`), `ROLLBACK AND CHAIN` (add the next `BEGIN`) and other MySQL session `SET`s such as `sql_mode` (leave them out of the connection setup).
+- **A PostgreSQL domain over a bare `varchar` keeps its 65,535-byte limit:** create it over `text` for longer values.
+- **The Data Migration step's PostgreSQL CDC check reads only one domain level;** Evaluation's reads the whole chain.
+- **The Query Converter still cannot read `LIKE … ESCAPE E'\\'` or a multi-line `E'...'` string** (Review needed).
 
 ### Documentation
 
-- **The manual follows these changes:** [§9.1](docs/manual/en/09-query-validation.md#91-convert-a-query) (the Query Converter), chapter 2 with [§2.3](docs/manual/en/02-evaluation-and-schema-conversion.md#23-type-mapping-reference) and [§2.4](docs/manual/en/02-evaluation-and-schema-conversion.md#24-findings-reference) (views, domains, `varchar`, routines, triggers) and *Source time zone and server settings* (the `INTERVAL` form), chapter 5 (domain keys), [§6.1](docs/manual/en/06-limitations.md#61-aurora-dsql-feature-limits-your-schema-must-fit-these), §13.4 and [§13.5](docs/manual/en/13-excluding-tables-and-columns.md#135-oversized-lob-candidates-and-check-sizes) (domain columns), §4.5, and FAQ Q19, Q20 and Q24.
-- All in English, Korean and Japanese.
+- The manual follows these changes, in English, Korean and Japanese.
 
 ### Upgrade notes
 
-- **App stack (ECS Fargate): an image-only update is enough: set `ContainerImageUri` to the 0.1.594 image.** `deploy/cloudformation.yaml` is unchanged apart from its default image, and there is no IAM change. Finish or stop running jobs first: the task replacement ends them.
-- **Single EC2 host: nothing to do.** `deploy/cloudformation-ec2.yaml` is unchanged. The host keeps the code it fetched at first boot, so it runs this release only when launched from it.
-- **CDC infrastructure: nothing to redeploy.** The sink plugin is still v58, and the CDC stack template is unchanged.
-- **Run Evaluation and Schema Conversion again.** A restored session is graded again at once, but a routine's language, a trigger's `TRUNCATE` event, a domain chain and a `NOT NULL` domain are read from the source, so they appear only after Evaluation runs again (until then a domain over a domain stays Unsupported and a column whose domain is `NOT NULL` is still offered for exclusion); a MySQL view's column list and a `varchar` with no length as `text` appear when Schema Conversion runs again.
-- **Re-apply what an earlier version applied where this release changes its DDL.** Apply leaves an existing object as it is unless you choose **Replace existing objects**: use it for a MySQL view with a column list (with the views that read it) and for a PostgreSQL view with `FOR SHARE` or `FOR NO KEY UPDATE`. A table an earlier version created with a `varchar` with no length keeps it until recreated (**Drop & reload**, or an Apply with **Replace existing objects**); until then, once Schema Conversion has run again, the size check and the exclusion popup treat such a column as `text` (1 MiB) while the table on Aurora DSQL still holds `varchar` (65,535 bytes), so recreate it before you rely on the check.
-- **For a program that imports `dsql_migrator`:**
-  - v0.1.593's `VIEW_LOCK_REWRITTEN_NOTE` and `view_lock_refused_note` are removed from `dsql_migrator.core.mysql_view_sql` and `dsql_migrator.core.converter`; `rewrite_unsupported_lock_strength` and `row_lock_refusal` remain.
-  - The Query Converter's output and codes change as described under Fixed (`E'it\'s'` is no longer rewritten as `e'it''s'`), and a MySQL query with an unquoted `intersect`, `except` or `lateral` in its select list is a parse error.
-- **Nothing to migrate, and going back to v0.1.593 is possible.** v0.1.593 reads the same Full Load records, saved sessions and buckets. It restores a session this version saved without `inner_domains` and `domain_not_null`, so it grades a domain over a domain Review needed with the `CREATE DOMAIN` statement for the column's own domain only, until Evaluation runs again there and grades it Unsupported; it gives a routine in another language the aggregate wording, grades a `TRUNCATE` trigger like any other, creates a `varchar` with no length as `varchar`, and gives none of the new notes or refusals.
+- **App stack (ECS Fargate): an image-only update to 0.1.594, no IAM change;** finish or stop running jobs first. A single EC2 host runs it only when launched from it.
+- **CDC infrastructure: nothing to redeploy** (sink plugin still v58).
+- **Run Evaluation and Schema Conversion again,** re-apply the views fixed above with **Replace existing objects**, and recreate (**Drop & reload**) an older table with a no-length `varchar` before relying on the size check.
+- **For a program that imports `dsql_migrator`:** v0.1.593's `VIEW_LOCK_REWRITTEN_NOTE` and `view_lock_refused_note` are removed, and an unquoted `intersect`, `except` or `lateral` in a MySQL select list is now a parse error.
+- **Nothing to migrate, and going back to v0.1.593 is possible;** run Evaluation again there: until then it grades a domain over a domain Review needed with only its own domain's `CREATE DOMAIN`.
 
 ## v0.1.593
 
-A release that brings the tool's SQL for row locks, savepoints, PostgreSQL domains and MySQL views in line with what Aurora DSQL runs today, and that warns about a PostgreSQL `inet` primary key held as `text`. Tested live on Aurora DSQL from MySQL 8.0 and PostgreSQL 16 sources.
+The tool's SQL for row locks, savepoints, PostgreSQL domains and MySQL views now matches Aurora DSQL.
 
 ### Changed
 
-- **The Query Converter's row-lock notes follow Aurora DSQL's optimistic concurrency.** They used a `FOR UPDATE` rule Aurora DSQL no longer has, and passed `FOR SHARE` as Automatic though Aurora DSQL refuses it. Each lock clause now gets one Review needed note:
-  - `FOR UPDATE` and `FOR KEY SHARE` are kept (`ROW_LOCK_OCC`): nothing waits, and the transaction fails at commit with 40001, to be retried whole, if a conflicting change to its selected rows committed first (for `FOR KEY SHARE`, only a delete, a key change or a `FOR UPDATE`). For a MySQL source the note adds that, without gap locks, a check-then-insert needs a unique key (or a row both transactions select `FOR UPDATE`).
-  - `FOR SHARE`, `LOCK IN SHARE MODE` and `FOR NO KEY UPDATE` are written `FOR UPDATE` (`ROW_LOCK_REWRITTEN`). With `FOR SHARE` and `LOCK IN SHARE MODE`, two transactions that select the same row now conflict, and so does an insert or update of a row whose foreign key references it; where only the row's existence with the same key matters, write `FOR KEY SHARE` instead. With `FOR NO KEY UPDATE`, the lock now also conflicts with another transaction's `FOR KEY SHARE` of the row, including the check Aurora DSQL makes at commit when a row that references it through a foreign key is inserted or updated.
-  - `SKIP LOCKED` (`SKIP_LOCKED`) and `NOWAIT` are kept but change nothing, as nothing is locked before commit: every queue worker gets the same rows, and with `FOR UPDATE` all but the first to commit fail with 40001 (give each worker its own keys).
-  - For a MySQL source, a lock Aurora DSQL refuses as written (for example with `GROUP BY`, or on the nullable side of an outer join that no `WHERE` condition makes inner) is left as it is and flagged with the rewrite to use (`ROW_LOCK_REFUSED`).
-- **The AI DBA is told the same rules,** and that savepoints are supported but `ROLLBACK TO SAVEPOINT` does not clear a 40001, so the whole transaction is retried.
-- **A PostgreSQL domain column is Review needed (`PG_UNSUPPORTED_TYPE`, `MANUAL`), not Unsupported, when Aurora DSQL supports the domain's base type:** the tool does not create the domain, so create it first (see Upgrade notes), or give the column the base type and the domain's CHECK. Its keys and indexes follow the base type and its length: an index over a domain over `text` is now created, one over `jsonb` or `bytea` still is not, nor can it be in the primary key (`PG_UNINDEXABLE_COLUMN`, `BYTEA_KEY`), a key on a domain over `varchar(20)` gets no false key-size note, and a large table keyed on a domain over `bigint` is read in key ranges. Still **Unsupported**, with the reason: a domain over a type Aurora DSQL lacks (such as `money`), over a `varchar(n)` longer than 65535 or a `char(n)` longer than 4096, or over another domain (create both on Aurora DSQL if the inner one is over a supported type).
-- **New public names, for a program that imports `dsql_migrator`** (existing signatures keep working; removed codes are under Upgrade notes): `dsql_migrator.core.mysql_view_sql` (also importable from `dsql_migrator.core.converter`): `rewrite_unsupported_lock_strength`, `VIEW_LOCK_REWRITTEN_NOTE`, `view_check_option_note`, `mysql_view_index`, `row_lock_refusal`, `view_lock_refused_note`; `dsql_migrator.core.converter`: the optional keyword-only arguments `SchemaConverter.convert_view(read_only_views=)` and `pg_view_ddl(options=)`; `dsql_migrator.core.models.ViewDef.options`; `dsql_migrator.core.converter_postgres`: `pg_domain_verdict`, `pg_storage_type`, `pg_domain_base_clause`, `pg_domain_reason`; `dsql_migrator.core.cdc`: `CDC_INET_TEXT_KEY_HEADER`, `inet_text_key_warning`, `network_type_reload_sentence`; `dsql_migrator.core.target_introspector.target_column_types`; `dsql_migrator.ui.data_migration`: `pre_load_inet_text_key_warning`, `cdc_pre_load_inet_text_key_warning`, `cdc_inet_text_key_tables` and `cdc_pre_load_network_type_warning`'s optional keyword-only `inventory`; `dsql_migrator.core.query_converter`: `CODE_TABLE_LOCK`, `CODE_ADVISORY_LOCK`, `CODE_DECLARE_CURSOR`.
+- **The Query Converter's row-lock notes follow Aurora DSQL's optimistic concurrency** (Review needed: `ROW_LOCK_OCC`, `ROW_LOCK_REWRITTEN`, `SKIP_LOCKED`, `ROW_LOCK_REFUSED`); `FOR SHARE`, `LOCK IN SHARE MODE` and `FOR NO KEY UPDATE` become `FOR UPDATE`.
+- **A PostgreSQL domain column is Review needed (`PG_UNSUPPORTED_TYPE`), not Unsupported, when Aurora DSQL supports its base type, and its keys and indexes follow that type.**
 
 ### Fixed
 
-- **A MySQL view `WITH CASCADED CHECK OPTION` or `WITH LOCAL CHECK OPTION` no longer becomes DDL that fails to apply while graded Automatic.** Its check option is kept as `WITH (check_option=cascaded)` (or `local`) on a view Aurora DSQL can write through (one table, no join or aggregate), and otherwise left out with a Review needed note (`VIEW_NOT_CONVERTED`): write to the tables and check the rule in the application. A view the tool cannot read as a query (such as `TABLE t`) gets the not-converted placeholder.
-- **A view's `SQL SECURITY INVOKER`, and a PostgreSQL view's options, are kept.** A MySQL `SQL SECURITY INVOKER` was dropped, so the view read its tables with its owner's privileges; it is now `security_invoker=TRUE`. A PostgreSQL view's `check_option`, `security_invoker` and `security_barrier` were lost; Evaluation now reads them from the source and Schema Conversion writes them as `WITH (…)`.
-- **`SAVEPOINT` and `RELEASE [SAVEPOINT]` pass through the Query Converter, as `SAVEPOINT sp1` and `RELEASE SAVEPOINT sp1`, Automatic.** They became `SAVEPOINT AS sp1` and `RELEASE AS sp1`, graded Automatic (for a MySQL source with the keyword in upper case, Review needed with a false `MIXED_CASE_NAME` note), and `RELEASE SAVEPOINT sp1` could not be read.
-- **The Query Converter flags the locks Aurora DSQL does not have, and keeps them as written.** MySQL's `LOCK TABLES`, a PostgreSQL `DECLARE ... CURSOR` and advisory locks such as `pg_advisory_lock()` converted Automatic; each now gets a Review needed note with the alternative: `TABLE_LOCK` (leave it out and select the rows relied on `FOR UPDATE`), `DECLARE_CURSOR` (run the query on its own, paging by key) or `ADVISORY_LOCK` (select a guard row `FOR UPDATE`).
-- **With a PostgreSQL source, Full load + CDC warns when an `inet` primary key is `text` on Aurora DSQL** (*An inet primary key is stored as text on Aurora DSQL*). Full Load writes such a key as `1.2.3.4/32` and CDC as `1.2.3.4`, so CDC does not find the rows Full Load wrote (an update inserts a second copy, a delete leaves the row). The Full Load step warns before the load and Start CDC after it: keep the key `inet` in Schema Conversion's DDL and load with **Drop & reload** on CDC infrastructure deployed by version 0.1.592 or later. It blocks nothing, and skips a CDC-only migration.
-- **Two gaps in the network-address checks on CDC infrastructure older than sink plugin v58 (or of an unknown plugin version):**
-  - Before a Full load + CDC load, a table an earlier version created with a network-address column (such as `macaddr`) as `text` was not mentioned, though a Full Load **Drop & reload**, or an Apply with **Replace existing objects**, re-creates it with a type Start CDC then refuses on that stack. The warning now names it and says to load it without re-creating it, unless its `inet` primary key is `text` (then **Drop & reload**, on CDC infrastructure deployed again first).
-  - Fix target schema's note on a column that *looks renamed* on the source now gives `ALTER TABLE … ADD COLUMN … text`, not the network-address type.
-- **The key-column finding (`TOO_MANY_KEY_COLUMNS`) quotes Aurora DSQL's error 54011 as it is documented: *more than 8 column keys in an index are not supported*** (it said *… column keys are not allowed*).
-- **Cut over's *Keep the source as your rollback anchor* notice now says to turn on point-in-time recovery for the Aurora DSQL cluster before you repoint** (off by default; its window starts when you turn it on) or to back the cluster up with AWS Backup. A restore (a new cluster with a new endpoint) undoes a bad change on Aurora DSQL but does not take you back to the source.
+- **A MySQL view's check option is kept where Aurora DSQL can write through it, else left out with a Review needed note (`VIEW_NOT_CONVERTED`):** enforce it in the application.
+- **A PostgreSQL view's options and a MySQL view's `SQL SECURITY INVOKER` are kept;** before, such a view read its tables with its owner's privileges.
+- **`SAVEPOINT` and `RELEASE SAVEPOINT` pass through the Query Converter, Automatic,** not as `SAVEPOINT AS sp1`; MySQL savepoint names are lower-cased.
+- **`LOCK TABLES`, `DECLARE ... CURSOR` and advisory locks get a Review needed note with the alternative (`TABLE_LOCK`, `DECLARE_CURSOR`, `ADVISORY_LOCK`),** not Automatic.
+- **Full load + CDC warns about a PostgreSQL `inet` primary key held as `text`** (see Known issues).
+- **On CDC infrastructure before sink plugin v58, the pre-load warning names tables an earlier version created with a network-address column as `text`:** a Full Load **Drop & reload** or an Apply with **Replace existing objects** gives them a type Start CDC refuses, so load them without re-creating them.
+- **Cut over's rollback-anchor notice says to turn on the Aurora DSQL cluster's point-in-time recovery (off by default), or use AWS Backup, before you repoint.**
 
 ### Known issues
 
-- **Still from earlier versions: a PostgreSQL `inet` primary key held as `text` on Aurora DSQL does not work with CDC** (v0.1.592's known issue). The tool now warns about it but does not change such a key: keep it `inet`, and recreate a table that has it as `text` with **Drop & reload** (if CDC streams it, on CDC infrastructure deployed by version 0.1.592 or later).
-- **A PostgreSQL view whose definition holds `FOR SHARE` or `FOR NO KEY UPDATE` is still converted as written and graded Automatic.** Aurora DSQL creates the view, but every `SELECT` from it fails (0A000), so change the lock to `FOR UPDATE` in the view's target DDL before you apply it (or to `FOR KEY SHARE`, where only the row's existence with the same key matters).
-- **The Query Converter can call a MySQL row lock on an outer join refused although Aurora DSQL runs it.** A query whose `WHERE` condition on the nullable side makes the join inner through arithmetic or a function (`WHERE b.x + 1 = 2`), not on the column itself (`WHERE b.x = 1`), still gets a `ROW_LOCK_REFUSED` note. The SQL is left as written, so ignore the note where that condition can be true only for a non-NULL value.
+- **A PostgreSQL `inet` primary key held as `text` still breaks CDC:** keep it `inet` and recreate the table with **Drop & reload** (CDC infrastructure from 0.1.592 or later).
+- **A PostgreSQL view whose definition holds `FOR SHARE` or `FOR NO KEY UPDATE` is still graded Automatic, but every `SELECT` from it fails:** write `FOR UPDATE` in its target DDL (`FOR KEY SHARE` if only the key matters).
+- **`ROW_LOCK_REFUSED` can wrongly flag a MySQL row lock on an outer join that a `WHERE` condition makes inner through arithmetic or a function** (`WHERE b.x + 1 = 2`, not `WHERE b.x = 1`); ignore it there.
 
 ### Documentation
 
-- **The manual follows these changes:** [§9.1](docs/manual/en/09-query-validation.md#91-convert-a-query) describes the new lock notes; [§2.4](docs/manual/en/02-evaluation-and-schema-conversion.md#24-findings-reference) and the type map ([§2.3](docs/manual/en/02-evaluation-and-schema-conversion.md#23-type-mapping-reference)) have the domain rows; chapter 2's Views bullet covers check options, `SQL SECURITY INVOKER` and PostgreSQL view options, and says that MySQL stores a view without its row lock, so none reaches Aurora DSQL; and chapter 6's [PostgreSQL specifics](docs/manual/en/06-limitations.md#postgresql-specifics) name the `inet` key warning.
-- **Cut over and setup:** [§10.3](docs/manual/en/10-conclusion.md#103-the-cut-over-switching-your-application-to-dsql)'s rollback anchor and FAQ Q28 say to turn on point-in-time recovery, and both runbooks add the functions and procedures the application calls, which the tool does not migrate (each before what calls it). [§1.1](docs/manual/en/01-setup.md#11-prerequisites) says to use Aurora DSQL's generally available version (PostgreSQL 16, `MVR.2025.1`), not the PostgreSQL 18 preview (`MVR.2026.1`), which runs only on an ephemeral cluster (no backups, deleted within 7 days).
-- **The ~20,000 rows/s that Aurora DSQL writes into one key range of a table is dated wherever it is given:** it was measured in October 2026, before Aurora DSQL's November 2026 storage upgrade, which AWS says raises write throughput.
-- **v0.1.592's upgrade note on tables created with a network-address column as `text` now excepts an `inet` primary key** (see Known issues).
-- All in English, Korean and Japanese.
+- The manual follows these changes, in English, Korean and Japanese.
 
 ### Upgrade notes
 
-- **App stack (ECS Fargate): an image-only update is enough: set `ContainerImageUri` to the 0.1.593 image.** No other template or IAM change. Finish or stop running jobs first: the task replacement ends them.
-- **Single EC2 host: nothing to do.** `deploy/cloudformation-ec2.yaml` is unchanged; a host runs this release only when launched from it.
-- **CDC infrastructure: nothing to redeploy.** The sink plugin is still v58, and the CDC stack template is unchanged.
-- **Run Evaluation and Schema Conversion again.** A restored session is graded again at once, but PostgreSQL view options and domain base-type lengths, read from the source, appear only after Evaluation runs again. Apply keeps an object already on Aurora DSQL as it was unless you choose **Replace existing objects** (a PostgreSQL view without its options, a table without the new domain-column indexes); re-apply an earlier version's MySQL view with `SQL SECURITY INVOKER` on its own with **Replace existing objects**: it reads its tables with its owner's privileges.
-- **Create each PostgreSQL domain a column uses on Aurora DSQL before you apply its table** (copy its definition from the source; psql's `\dD+` shows it), after `CREATE SCHEMA IF NOT EXISTS` if Aurora DSQL does not have its schema yet: until then, the table's `CREATE TABLE` fails.
-- **For a program that imports `dsql_migrator`: the Query Converter's codes `FOR_UPDATE_MULTI_TABLE`, `FOR_UPDATE_NO_EQUALITY_PREDICATE` and `FOR_UPDATE_VERIFY_PK` are removed, with their constants (`CODE_FOR_UPDATE_MULTI_TABLE`, `CODE_FOR_UPDATE_NO_EQUALITY`, `CODE_FOR_UPDATE_VERIFY_PK`).** `ROW_LOCK_OCC`, `ROW_LOCK_REWRITTEN`, `SKIP_LOCKED` and `ROW_LOCK_REFUSED` replace them (`CODE_ROW_LOCK_OCC`, `CODE_ROW_LOCK_REWRITTEN`, `CODE_SKIP_LOCKED`, `CODE_ROW_LOCK_REFUSED` in `dsql_migrator.core.query_converter`).
-- **The Query Converter writes a MySQL savepoint name in lower case,** quoted where it was quoted or where PostgreSQL reserves it: ``SAVEPOINT `Sp1` `` becomes `SAVEPOINT "sp1"`, the same savepoint on Aurora DSQL as an unquoted `sp1` or `Sp1`.
-- **Nothing to migrate, and going back to v0.1.592 is possible.** v0.1.592 reads the same Full Load records, saved sessions and buckets (dropping a PostgreSQL view's options; the app's log names the field), and grades and converts as before, without the new warnings.
+- **App stack: image-only update, no IAM change** (finish or stop running jobs first); a single EC2 host runs it only when launched from it. **CDC infrastructure: nothing to do** (sink plugin still v58).
+- **Run Evaluation and Schema Conversion again,** and re-apply an earlier version's MySQL view with `SQL SECURITY INVOKER` using **Replace existing objects**.
+- **Create each PostgreSQL domain a column uses on Aurora DSQL before you apply its table** (copy its definition from the source; psql's `\dD+` shows it).
+- **Removed:** Query Converter codes `FOR_UPDATE_MULTI_TABLE`, `FOR_UPDATE_NO_EQUALITY_PREDICATE`, `FOR_UPDATE_VERIFY_PK` and constants `CODE_FOR_UPDATE_MULTI_TABLE`, `CODE_FOR_UPDATE_NO_EQUALITY`, `CODE_FOR_UPDATE_VERIFY_PK`.
+- **Going back to v0.1.592 is possible;** it drops PostgreSQL view options.
 
 ## v0.1.592
 
-This release follows what Aurora DSQL now supports: triggers and routines are graded **Review needed** instead of **Unsupported** (re-create a trigger by hand only after the data load, at cut over for CDC), PostgreSQL network-address columns keep their type, and the schema limit is 1,000 per database (it was 10). Tested live on ECS Fargate with a PostgreSQL source (grading, Full Load, CDC and CHECKSUM Validation).
+Triggers and routines are now graded **Review needed** (re-create a trigger only after the data load, at cut over for CDC), PostgreSQL network-address columns keep their type, and a database may have 1,000 schemas.
 
 ### Changed
 
-- **Triggers (`TRIGGER_UNSUPPORTED`) and functions and stored procedures (`PROC_PLPGSQL`) are now Review needed (`MANUAL`), not Unsupported. The rule ids are unchanged.** The tool still does not migrate them, so each finding says what to do:
-  - rewrite a MySQL trigger or routine in PL/pgSQL (for example, `SIGNAL` becomes `RAISE EXCEPTION`); re-create a PostgreSQL one from its definition (`pg_get_triggerdef()`, `pg_get_functiondef()`);
-  - Aurora DSQL's PL/pgSQL lacks some features, such as `EXCEPTION` blocks, so logic that needs them moves to the application. A procedure that writes more than 3,000 rows must `COMMIT` in batches, which it can do only when it is `CALL`ed at the top level, not inside an explicit transaction block. Create a routine before anything calls it;
-  - create a trigger on the target only after the data load, and for a CDC migration at cut over, after the final drain: the copied rows already hold what the source trigger did, so one created earlier does it again. A Drop & reload, or Replace in Schema Conversion, drops a table's triggers: re-create them afterwards.
-
-  The effort grades are now:
-
-  | Object | MySQL source | PostgreSQL source |
-  |---|---|---|
-  | Trigger | Medium | Simple (its trigger function is graded separately) |
-  | Function or stored procedure | Significant | Medium |
-
-  Readiness scores rise, and these objects no longer cap the band at **Unsupported objects** (50 clean tables with 5 MySQL triggers scored 91 and now score 96, *Ready*). Still **Unsupported**: a MySQL scheduled event (`EVENT_UNSUPPORTED`; its advice now offers a Lambda function that `CALL`s a PL/pgSQL procedure) and a PostgreSQL user-defined aggregate or window function (`PROC_PLPGSQL`).
-- **Schema Conversion, the AI DBA and the application-code scan (`TRIGGER_OR_ROUTINE_USAGE`) say the same.** The DDL banner reads *Some source objects are not migrated* (button **Ask AI DBA how to re-create these**), the conversion report's *Objects not migrated* table fills *What to do*, and the report's JSON gives each such object a `classification` (`MANUAL` or `UNSUPPORTED`; `format_version` stays 1).
-- **The `ON_UPDATE_TIMESTAMP` advice (MySQL's `ON UPDATE CURRENT_TIMESTAMP`) now offers a `BEFORE UPDATE` trigger,** created after the load (at cut over for CDC), since one created earlier re-stamps the copied value on every update CDC applies.
-- **PostgreSQL `inet`, `cidr`, `macaddr` and `macaddr8` columns keep their type on Aurora DSQL and are graded Automatic,** instead of becoming `text` with a `PG_UNSUPPORTED_TYPE` finding. Their operators, functions, indexes, keys and DEFAULTs work on the target, and Fix target schema gives a column the source adds during CDC its own type; an array of one is still `jsonb`.
-- **CDC infrastructure deployed by this version has sink plugin v58, which streams these columns.** v57 sent them as `varchar`, which Aurora DSQL refuses, dead-lettering every change to them. On CDC infrastructure deployed by an earlier version:
-  - Start CDC and Retry CDC refuse a table with such a column before anything changes (*This CDC infrastructure cannot stream network-address columns*). Only columns that have such a type on Aurora DSQL (read just before Start CDC starts) and that CDC sends count. If that read fails, Start CDC may stop, changing nothing (*Could not check network-address columns on Aurora DSQL*): run it again once Aurora DSQL can be read;
-  - with Full load + CDC, the Full Load step warns before the load but does not hold it;
-  - Fix target schema holds such a column the source adds and offers a statement that adds it as `text` instead.
-- **New public helpers, for a program that imports `dsql_migrator`** (existing signatures keep working): `dsql_migrator.core.dsql_limits.DSQL_MAX_SCHEMAS_PER_DATABASE`; in `dsql_migrator.core.assessor`, `trigger_finding_texts`, `routine_finding_texts`, `routine_finding_parts`, `unsupported_routine_finding_texts`, `event_finding_texts`, `routine_noun`, `TRIGGER_TIMING`, `ON_UPDATE_TRIGGER_ADVICE` and `TriggerRule`'s and `ProcedureRule`'s keyword-only `is_postgres`; `dsql_migrator.core.models.ObjectRef.unsupported_kind`; `dsql_migrator.core.conversion_report.NotMigratedRecord.classification`; in `dsql_migrator.core.cdc`, `NETWORK_TYPE_MIN_PLUGIN_VERSION`, `NETWORK_COLUMN_TYPES`, `is_network_column_type`, `plugin_streams_network_types`, `network_type_plugin_refusal`, `network_type_unconfirmed_notice`, `network_type_unread_refusal`, `deployed_sink_plugin_sentence`, `CDC_NETWORK_TYPE_REDEPLOY` and `CDC_NETWORK_TYPE_REMEDY`; in `dsql_migrator.core.cdc_schema_evolve`, `HELD_NETWORK_PLUGIN` and `plan_target_fix`'s keyword-only `hold_network_types`; `dsql_migrator.core.target_introspector.target_network_columns`; in `dsql_migrator.ui.data_migration`, `live_target_column_types_of`, `ExclusionInputs.live_column_types`, `DataMigrationState.live_target_column_types`, `pre_load_network_type_warning` and `cdc_pre_load_network_type_warning`; in `dsql_migrator.ui.schema_conversion`, `not_migrated_notice`, `not_migrated_seed_question` and `generate_ddl_event_data`'s `unsupported_routines` (no longer counted in its `routines`); `dsql_migrator.ui.ai_tools.unsupported_objects_note`; and `routines_without_dsql_form` in the AI DBA's `list_unsupported_objects`.
+- **Triggers (`TRIGGER_UNSUPPORTED`), functions and stored procedures (`PROC_PLPGSQL`) are now Review needed (`MANUAL`), not Unsupported.** Re-create each by hand: a routine before its callers, a trigger only after the data load, at cut over for a CDC migration, and again after a Drop & reload or Replace.
+- **Readiness scores rise: these objects no longer cap the band at Unsupported objects.** Still **Unsupported**: a MySQL scheduled event (`EVENT_UNSUPPORTED`) and a PostgreSQL user-defined aggregate or window function (`PROC_PLPGSQL`).
+- **Schema Conversion, the AI DBA and the application-code scan (`TRIGGER_OR_ROUTINE_USAGE`) give the same advice.**
+- **The `ON_UPDATE_TIMESTAMP` advice now offers a `BEFORE UPDATE` trigger, created only after the load (at cut over for CDC).**
+- **PostgreSQL `inet`, `cidr`, `macaddr` and `macaddr8` columns keep their type and are graded Automatic** (no longer `text` with `PG_UNSUPPORTED_TYPE`).
+- **CDC infrastructure deployed by this version (sink plugin v58) streams these columns.** On older CDC infrastructure, Start CDC and Retry CDC refuse such a table and Full Load warns.
 
 ### Fixed
 
-- **Aurora DSQL now allows 1,000 schemas per database, and Evaluation and Apply use that limit (it was 10).** A MySQL source of 11 to 1,000 databases is no longer **Blocked** by `SCHEMA_COUNT_LIMIT` (which also counts schemas already on the target cluster) and gets only its `MULTIPLE_DATABASES` note, and Apply recognizes the service's new limit message (*creating more than 1000 schemas is not allowed*).
-- **Validation no longer reports a CHECKSUM mismatch for a PostgreSQL `inet` host address that CDC wrote into a `text` column.** Full Load writes such a value as `1.2.3.4/32` and CDC as `1.2.3.4`; Validation now reads both ends as `inet`.
-- **The AI DBA no longer says that CDC does not replicate what a source trigger did.** It does, so a trigger created on the target before the load does it a second time.
-- **The Data Migration table picker's tooltip no longer says that Schema Conversion creates triggers and routines.** It creates views; triggers and routines are re-created by hand, a trigger only after the load (at cut over for a CDC migration).
+- **Evaluation and Apply use the 1,000-schema limit per database (it was 10).** A MySQL source of 11 to 1,000 databases is no longer **Blocked** by `SCHEMA_COUNT_LIMIT`.
+- **Validation no longer reports a false CHECKSUM mismatch for an `inet` host address CDC wrote into `text`.**
+- **The AI DBA and the table picker's tooltip no longer misstate triggers and routines.** Re-create them by hand, a trigger only after the load (at cut over for a CDC migration).
 
 ### Known issues
 
-- **From earlier versions: a PostgreSQL `inet` primary key held as `text` on Aurora DSQL does not work with CDC.** Full Load writes a host address as `1.2.3.4/32` but CDC as `1.2.3.4`, so a CDC update duplicates the row and a delete leaves it. Keep such a key as `inet`: earlier versions created every `inet` column as `text`, so recreate such a table with a **Drop & reload**, on CDC infrastructure deployed by this version if CDC streams it.
+- **From earlier versions: CDC duplicates updated rows and keeps deleted ones when a PostgreSQL `inet` primary key is `text` on Aurora DSQL.** Keep the key `inet` and recreate the table with **Drop & reload** (on this version's CDC infrastructure if CDC streams it).
 
 ### Documentation
 
-- **The manual says what the tool still does not migrate:** re-create a routine before its callers and a trigger only after the data load, at cut over for a CDC migration ([§2.4](docs/manual/en/02-evaluation-and-schema-conversion.md#24-findings-reference), [§4.4](docs/manual/en/04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path), [§10.3](docs/manual/en/10-conclusion.md#103-the-cut-over-switching-your-application-to-dsql)), and the FAQ says Evaluation does not flag the jobs a PostgreSQL scheduler such as `pg_cron` runs. The type map ([§2.3](docs/manual/en/02-evaluation-and-schema-conversion.md#23-type-mapping-reference)), [PostgreSQL specifics](docs/manual/en/06-limitations.md#postgresql-specifics) and [chapter 13](docs/manual/en/13-excluding-tables-and-columns.md) cover the network-address types and the CDC refusal.
+- The manual follows these changes, in English, Korean and Japanese.
 
 ### Upgrade notes
 
-- **App stack (ECS Fargate): an image-only update is enough: set `ContainerImageUri` to the 0.1.592 image.** There is no IAM change. Finish or stop running jobs first: the task replacement ends them.
-- **Single EC2 host: nothing to do.** `deploy/cloudformation-ec2.yaml` is unchanged; a host runs this release only when launched from this release.
-- **CDC infrastructure: nothing to redeploy unless a PostgreSQL source streams a native `inet`, `cidr`, `macaddr` or `macaddr8` column.** To stream such a column, **Delete CDC infrastructure** and redeploy with this version (sink plugin v58); with Full load + CDC, doing it before the load costs no stream position. Once the Full Load has created its replication slot, the teardown drops it: then choose *Re-snapshot every table instead* in the Start CDC dialog or re-run the Full Load with Drop & reload (manual chapter 13).
-- **Tables an earlier version created with such a column as `text` keep working, except an `inet` primary key (see Known issues).** Apply keeps them unless you choose **Replace existing objects**; a Replace or a Drop & reload re-creates one with the native type, which older CDC infrastructure then refuses, so redeploy first or keep the column `text` in Schema Conversion (not for a key).
-- **Saved sessions are graded again on restore with this version's rules;** a PostgreSQL aggregate or window function saved by an earlier version reads as a function (Review needed) until you run Evaluation again.
-- **Nothing to migrate, and going back to v0.1.591 is possible.** v0.1.591 reads the same Full Load records, saved sessions (dropping a routine's `unsupported_kind`) and buckets. It grades triggers and routines Unsupported and converts network-address columns to `text` again, and on older CDC infrastructure does not refuse such a table, whose changes the sink dead-letters.
+- **App stack (ECS Fargate): image-only update to 0.1.592, no IAM change;** finish or stop running jobs first. A single EC2 host runs it only when launched from it.
+- **CDC infrastructure: redeploy only to stream a native network-address column** (**Delete CDC infrastructure**, then deploy with sink plugin v58), ideally before the Full Load: afterwards the teardown drops the replication slot, so choose *Re-snapshot every table instead* in Start CDC or re-run the Full Load with Drop & reload.
+- **Tables created earlier with such a column as `text` keep working, except an `inet` primary key.** Replace or Drop & reload makes it native: redeploy CDC infrastructure first, or keep it `text` in Schema Conversion (not for a key).
+- **Saved sessions are re-graded on restore; re-run Evaluation for a saved PostgreSQL aggregate or window function.**
+- **Going back to v0.1.591 is possible;** it grades triggers and routines Unsupported again, and older CDC infrastructure dead-letters network-address changes.
 
 ## v0.1.591
 
-A Schema Conversion feature release. After **Generate DDL for selected**, **Export report: HTML / JSON** downloads a conversion report: what the conversion does with each generated table and view, read from the DDL the tool applies. Also fixed: the display-only read of a column DEFAULT in DDL you edited, the wording of one download error, and the converted DDL the AI DBA reads for a restored PostgreSQL session. An image-only update of the ECS Fargate app stack applies it; CDC infrastructure has nothing to redeploy.
+Schema Conversion can now download a conversion report of the generated tables and views (**Export report: HTML / JSON**), and three small fixes ship with it.
 
 ### Added
 
-- **Schema Conversion now downloads a conversion report of the generated tables and views, with *Export report: HTML / JSON* in the *Generated DDL* row next to *Expand all*, after *Generate DDL for selected*.** The report is read from the DDL Apply runs and Full Load loads into, so it follows your edited DDL and the primary-key strategy you chose. For each table it gives:
-  - its source and target names, and why it is not created when it is not;
-  - its primary key, how the key's values are generated, and whether you chose that strategy;
-  - each column's type, nullability and default on the source and on Aurora DSQL, why a default was dropped, a generated column that becomes an ordinary one, MySQL's `ON UPDATE CURRENT_TIMESTAMP` (not carried), a collation that changes how text compares, and the column exclusions chosen in Data Migration as they stand at the export;
-  - each index and why one is not created; each foreign key, its actions, and whether it is added after the load, stripped or not created; its CHECK and other constraints;
-  - its notes, split into the screen's **Conversion warnings** and **Recommendations** and graded as the screen grades them, and its DDL.
-
-  Then come the views and the objects not migrated, over the whole source: triggers, routines and events, and on PostgreSQL also extensions, standalone sequences, row-level security and the database collation. The header says how far Apply has gone: not applied yet; applied in this session, with each object's result (created, skipped or failed) and whether its DDL changed since; applied before the app restarted (per-object results are not kept); or Schema Conversion skipped. The HTML is one standalone file, with at-a-glance counts, a *Needs attention* list, a search and filter bar and one collapsed section per table. The JSON (`format` `dsql-migration-toolkit/schema-conversion-report`, `format_version` 1) holds the same facts for tools: a key that is absent means null, false or empty, and `exists_on_target` is absent only when the tool does not know. The file is `schema_conversion_report_<database or host>_<YYYYMMDD-HHMMSS>.html` (or `.json`). The report is built in the background behind a progress notification; it makes no database call, changes nothing on the source or target, and holds no AI output, credentials or row data. The buttons are unavailable while an apply runs, so the report includes its results. The file reaches the browser over the page's existing connection, so there is no new route, port or setting. For MySQL and PostgreSQL sources.
-- **New public helpers, for a program that imports `dsql_migrator`** (existing signatures keep working):
-  - New modules: `dsql_migrator.core.conversion_report`, with the report's records, `table_record`, `view_record`, `foreign_key_statement_facts`, and `render_report_json` / `render_report_html`, which take the records as iterables and render them one at a time; and `dsql_migrator.ui.schema_conversion_report` (it does not import NiceGUI), with `ConversionReportInputs` and `conversion_report_download(inputs, fmt)`, which returns a `ReportDownload` (`fmt` is `html` or `json`).
-  - In `dsql_migrator.core.converter`: `parse_target_column_texts(create_ddl)` reads each column of a CREATE TABLE as written, with its type, NOT NULL, inline key, default, identity clause, generated expression, collation and CHECKs, and the table's CHECKs (`TargetTableText`, `TargetColumnText`, `TargetCheckText`; `None` when the DDL cannot be read). `secondary_index_plan(table, *, is_postgres=False, reserved_secondary=0, index_names=None)` gives each source index an `IndexPlan`, with its `CREATE INDEX ASYNC` statement or the `IndexSkip` reason it has none (`EXPRESSION_INDEX`, `FULLTEXT_OR_SPATIAL`, `MORE_THAN_8_COLUMNS`, `UNINDEXABLE_COLUMN`, `UNCARRIABLE_UNIQUE_PREDICATE`, `OVER_INDEX_LIMIT`). `loss_severity(notes)` grades a table by its loss notes only, as the screen's caption does. `collation_changes_behaviour(column, *, is_postgres)` is the rule both collation notes use. `split_conversion_notes` moved here from `dsql_migrator.ui.schema_conversion`, which still re-exports it.
-  - In `dsql_migrator.core.ddl_text`: `primary_key_strategy_from_ddl(table, target_ddl)`, the primary-key strategy a DDL encodes (`None` when none applies, including a generated key your edited DDL declares in a form no strategy produces, such as a `uuid` key or one with a `DEFAULT`; never `CONVERT_TO_UUID`), and `PRIMARY_KEY_STRATEGY_LABELS`, the picker's tile titles. Both are also importable from `dsql_migrator.ui.schema_conversion_apply`.
-  - In `dsql_migrator.ui.schema_conversion_apply`: `ObjectApplyResult.ddl_digest`, the digest of the DDL an object was applied with (default `""`, and not part of the result's equality or hash), and `apply_unit_digest(ddls)`, which computes it.
-  - In `dsql_migrator.ui.evaluation`: `report_filename_stem` takes an optional keyword-only `prefix` (default `compatibility_assessment`, so Evaluation's file names do not change), and `report_identity_lines(result, *, exported_at)` gives the Source, Target, Assessed, Exported and Tool version lines both exported reports open with.
-  - In `dsql_migrator.ui.schema_conversion`: `effective_table_notes`, a table's notes after the screen's swap for a stored script's primary-key strategy; and `build_schema_conversion_screen` takes an optional keyword-only `data_migration_state`.
-  - `dsql_migrator.core.assessor.PG_EXTENSION_UNSUPPORTED_RULE_ID` and `PG_DATABASE_COLLATION_RULE_ID`, and `dsql_migrator.core.assessment_report.REPORT_BASE_CSS`, the stylesheet of Evaluation's HTML report (which is unchanged), which the conversion report shares.
+- **Schema Conversion downloads a conversion report: *Export report: HTML / JSON* in the *Generated DDL* row, after *Generate DDL for selected*.** It is read from the DDL Apply runs, so it follows your edited DDL and the primary-key strategy you chose, for MySQL and PostgreSQL sources.
+- **For each table it shows the source and target names, primary key, columns, indexes, foreign keys, constraints, notes (graded as on the screen) and DDL, with the reason a table, column default or index is not carried over.** Then come the views and the objects not migrated, such as triggers, routines and events.
+- **The header says how far Apply has gone, with each object's result when it was applied in this session; the HTML is one standalone file, and the JSON holds the same facts for tools.**
+- **The report makes no database call, changes nothing on the source or target, and holds no AI output, credentials or row data.** It adds no route, port or setting.
 
 ### Changed
 
-- **Internal, with no behaviour change:** the secondary-index DDL and the per-table index budget now come from one index plan (`secondary_index_plan`); both collation notes from `collation_changes_behaviour`; and the Schema Conversion screen's note swap, its caption's grading and its primary-key strategy tiles from the shared helpers above. The generated DDL, the notes and Evaluation's report are unchanged, pinned against v0.1.590's output over the test corpora.
+- **Internal only: the generated DDL, the notes and Evaluation's report are unchanged.**
 
 ### Fixed
 
-- **A column's DEFAULT, read as the DDL you edited writes it, no longer takes in the clause after it.** Data Migration's notes on excluding a column quote that text (*DEFAULT … is dropped for the migration and restored at Cut over*, and an omit-only entry's *Aurora DSQL fills its DEFAULT …*). `id INT DEFAULT 0 PRIMARY KEY` read as the default `0 PRIMARY KEY`, a comma inside `ARRAY[1, 2]` cut the default to `ARRAY[1`, and the `SET DEFAULT` of an inline foreign key's `ON DELETE SET DEFAULT ON UPDATE CASCADE` was read as the column's DEFAULT (`ON UPDATE CASCADE`). Display only: Apply, the exclusion overlay and Cut over never used this text. The DDL the tool generates has none of these forms, so only a table whose DDL you edited was affected.
-- **The format check of Evaluation's report download (`dsql_migrator.ui.evaluation`) now names all three formats, `(use 'json', 'text', or 'html')`,** where it said `(use 'json' or 'text')` long after the HTML export was added. The words are the assessment renderer's, which refuses an unknown format before this check runs, so neither the screen nor `assessment_download` showed the old text.
-- **The AI DBA's lookup of a table's or view's converted DDL now uses the PostgreSQL rules for a restored PostgreSQL session, as Schema Conversion does.** For a session restored from a snapshot that records a PostgreSQL source but not its address (one saved by v0.1.413 or earlier), the lookup took the source for MySQL until you connected the source again, so the AI DBA reasoned over DDL that Apply does not run: a `text[]` column stayed `TEXT[]` where Apply writes `JSONB`, an `int4range` column stayed `INT4RANGE` where Apply writes `TEXT`, and the source DDL came in MySQL's backtick form. Only the AI DBA's answers were affected: the screen, Apply and Full Load already read the session's engine.
+- **Data Migration's column-exclusion notes now quote a column's DEFAULT correctly from DDL you edited.** It could take in the clause after it (`id INT DEFAULT 0 PRIMARY KEY` showed `0 PRIMARY KEY`); display only, as Apply and Cut over never used this text.
+- **Evaluation's report download error now names all three formats (`json`, `text`, `html`).** The screen never showed the old wording.
+- **For a restored PostgreSQL session, the AI DBA now reads the converted DDL by PostgreSQL rules, as Schema Conversion does.** A session saved by v0.1.413 or earlier got MySQL rules until you reconnected the source; the screen, Apply and Full Load were not affected.
 
 ### Documentation
 
-- **Manual chapter 2 describes the conversion report:** a new subsection, [Download the conversion report](docs/manual/en/02-evaluation-and-schema-conversion.md#download-the-conversion-report), says what the report records, what its header's apply states mean, the JSON's top-level keys and what the file is called; *Review, edit and apply* lists the buttons, and §2.1's export bullet points to it. All in English, Korean and Japanese.
+- Manual chapter 2 now describes the [conversion report](docs/manual/en/02-evaluation-and-schema-conversion.md#download-the-conversion-report), in English, Korean and Japanese.
 
 ### Upgrade notes
 
-- **App stack (ECS Fargate): an image-only update is enough: set `ContainerImageUri` to the 0.1.591 image.** `deploy/cloudformation.yaml` is unchanged apart from its default image, and there is no IAM change. Finish or stop running jobs first: the task replacement ends them.
-- **Single EC2 host: nothing to do.** `deploy/cloudformation-ec2.yaml` is unchanged. The host keeps the code it fetched at first boot, so it has the conversion report only when launched from this release.
-- **CDC infrastructure: nothing to redeploy.** The sink plugin is still v57, and the CDC stack template is unchanged.
-- **Nothing to migrate, and going back to v0.1.590 is safe.** This version reads and writes the same Full Load records, saved sessions and buckets as v0.1.590 and accepts the same settings; nothing it adds is saved. v0.1.590 has no *Export report* buttons on Schema Conversion.
+- **App stack (ECS Fargate): an image-only update is enough: set `ContainerImageUri` to the 0.1.591 image; no IAM change.** Finish or stop running jobs first: the task replacement ends them.
+- **Single EC2 host: nothing to do;** a host has the report only when launched from this release.
+- **CDC infrastructure: nothing to redeploy;** the sink plugin is still v57.
+- **Nothing to migrate, and going back to v0.1.590 is safe;** it has no *Export report* buttons.
 
 ## v0.1.590
 
-A naming release with clearer S3 bucket refusals. The distribution and its command are now `dsql-migration-toolkit`, and the app's title is *Aurora DSQL Migration Toolkit*; the command `mysql-dsql-migrator` keeps working, and no AWS resource name changes, so existing stacks, saved sessions and CDC pipelines have nothing to do. Each refusal of the managed or a state S3 bucket now gives the remedy for its own case. An image-only update of the ECS Fargate app stack applies it; CDC infrastructure has nothing to redeploy.
+The tool is renamed `dsql-migration-toolkit` (*Aurora DSQL Migration Toolkit*), with the old command kept and no AWS resource renamed, and S3 bucket refusals now give a remedy per case.
 
 ### Changed
 
-- **The distribution and the command are now `dsql-migration-toolkit` (were `mysql-dsql-migrator`): run the app with `uv run dsql-migration-toolkit ui`.** The command `mysql-dsql-migrator` stays for good as a second name for the same program, so a script, a shell alias or the single EC2 host's systemd unit (which still runs `mysql-dsql-migrator ui`) needs no change. Under either name, `--version` and `--help` now print `dsql-migration-toolkit`. The container image's ENTRYPOINT is now `dsql-migration-toolkit`; an ECS task that overrides only the command (such as `ui`) runs as before. The Python package stays `dsql_migrator`, so the rename does not affect a program that imports it.
-- **The app's header and its browser tab title now read *Aurora DSQL Migration Toolkit*** (were *Aurora DSQL Migration Tool* and *DSQL Migration Tool*), as do the READMEs, the manual, the deployment guide, `NOTICE` and `THIRD-PARTY-NOTICES.md`.
-- **What does not change: every AWS resource name.** The container image repository (`public.ecr.aws/z0q0i9j0/mysql-dsql-migrator`), the managed bucket (`mysql-dsql-migrator-plugins-<account>-<region>`, with `-an` for a new one), the CDC source secrets (`mysql-dsql-migrator/cdc/<stack>/source`), the CDC metric namespace `MysqlDsqlMigrator/CDC`, the app's log group (`/ecs/<stack>-mysql-dsql-migrator`), the deployment guide's example stack names and the `DSQL_MIGRATOR_` settings keep their names.
-- **Internal, with no behaviour change: the offset seeder's build is pinned by `deploy/cdc-stack/lambda/requirements.lock`,** the exact versions of the 10 distributions `connectors/plugins/offset-seeder-lambda.zip` vendors (kafka-python 3.0.10 and aws-msk-iam-sasl-signer-python 1.0.2, with the signer's dependencies), and the tests check the committed zip and `THIRD-PARTY-NOTICES.md` against it on every clone. The zip is unchanged.
-- **`dsql_migrator.core.s3_provision.state_bucket` takes a required keyword-only `setting`:** the setting that names the bucket (such as `DSQL_MIGRATOR_JOB_STATE_BUCKET`), which a refusal of the bucket tells the operator to change. A call without it raises `TypeError`. New for the refusals' remedies: in `dsql_migrator.core.s3_ownership`, `Remedy` (what a refusal tells the operator to do) and `DELETE_OR_SUPPORT` (the one remedy earlier versions gave, still the default); `OwnedBucket`, `not_owned_message` and `already_exists_message` take an optional keyword-only `remedy`, and `OwnedBucket` has a `remedy` property. In `dsql_migrator.core.s3_provision`, `managed_bucket_remedy(name, owner, region)` returns the remedy for a refusal of the managed bucket's earlier name (`None` for any other name).
+- **The distribution and the command are now `dsql-migration-toolkit` (were `mysql-dsql-migrator`): run the app with `uv run dsql-migration-toolkit ui`.** The command `mysql-dsql-migrator` stays for good, so scripts, aliases and the single EC2 host's systemd unit need no change.
+- **`--version`, `--help` and the container image's ENTRYPOINT now use `dsql-migration-toolkit`.** An ECS task that overrides only the command (such as `ui`) runs as before.
+- **The app's header and browser tab title now read *Aurora DSQL Migration Toolkit*** (were *Aurora DSQL Migration Tool* and *DSQL Migration Tool*), as do the docs.
+- **No AWS resource is renamed (image repository, managed bucket, CDC secrets and metrics, log group), nor any `DSQL_MIGRATOR_` setting.** Existing stacks, saved sessions and CDC pipelines have nothing to do.
+- **The Python package stays `dsql_migrator`; a program that calls `dsql_migrator.core.s3_provision.state_bucket` must now pass the keyword-only `setting`** (the setting that names the bucket), or get a `TypeError`.
 
 ### Fixed
 
-- **A refusal of the managed bucket or a state bucket now says what to do in its own case.** v0.1.587 to v0.1.589 gave a refused bucket one remedy, "If the bucket is yours in another AWS account, empty and delete it there (S3 cannot rename a bucket), then retry; otherwise, contact AWS Support", which since v0.1.589's `-an` bucket fits only where the tool has no other name. Now:
-  - **In me-south-1 and me-central-1,** a bucket by the managed bucket's name that another account owns: the refusal first says that the Region has no S3 account regional namespace, so the tool has no other name for the bucket there, then gives that remedy.
-  - **A `DSQL_MIGRATOR_JOB_STATE_BUCKET` or `DSQL_MIGRATOR_SESSION_STATE_BUCKET` set to a bucket name of your own** that another account owns: point the setting at a bucket your account owns, or set it to `mysql-dsql-migrator-plugins-<account>-<region>`, which the tool reads as its managed bucket (the value the ECS Fargate template sets), then restart the app. It no longer says that the tool derived the name or that CDC may have run from the bucket.
-  - **No usable managed bucket** (this identity may not create the `-an` bucket, because of an app stack template older than v0.1.589, an SCP or a permissions boundary, while the earlier name is another account's or cannot be created either): the only remedy is to allow this identity `s3:CreateBucket` on the `-an` name for a request whose `s3:x-amz-bucket-namespace` is `account-regional`, and `s3:ListBucket` on it, which the app stack template of this version grants. The earlier name's own refusal inside it no longer adds the remedy above, or to create the earlier-named bucket yourself, a name another account can take.
-  - **A bucket by the earlier name that an existing deployment kept, refused while the app runs** (its owner deleted it and another account created the name): retry (the job and session state retry at their next save), and the tool moves to the `-an` bucket; nothing in the refused bucket is copied there. When this identity may not use the `-an` name (an app stack updated image-only keeps an older template, which grants only the earlier name), the refusal says so, with S3's answer, and to allow it first, since a retry alone would refuse both names.
+- **A refusal of the managed bucket or a state bucket now says what to do in its own case.** v0.1.587 to v0.1.589 gave every case one remedy: empty and delete the bucket, or contact AWS Support.
+- **In me-south-1 and me-central-1, a managed bucket another account owns:** the refusal first says the Region has no S3 account regional namespace, then gives that remedy.
+- **A `DSQL_MIGRATOR_JOB_STATE_BUCKET` or `DSQL_MIGRATOR_SESSION_STATE_BUCKET` bucket that another account owns:** point the setting at a bucket your account owns, or at `mysql-dsql-migrator-plugins-<account>-<region>` (the managed bucket), then restart the app.
+- **No usable managed bucket:** allow this identity `s3:CreateBucket` on the `-an` name (when `s3:x-amz-bucket-namespace` is `account-regional`) and `s3:ListBucket` on it, which this version's app stack template grants.
+- **An earlier-named bucket refused while the app runs (another account took the name):** retry, and the tool moves to the `-an` bucket, copying nothing from the refused one; if this identity may not use the `-an` name, the refusal says to allow it first.
 
 ### Documentation
 
-- **The READMEs, the manual and the deployment guide run the app with `uv run dsql-migration-toolkit ui`,** and the READMEs and the manual's [§1.2](docs/manual/en/01-setup.md#12-run-the-tool-locally) say that the old command still works, in English, Korean and Japanese. Sentences that name an AWS resource (the managed bucket, the CDC secrets, the log group, the image repository, stack names) keep its real name.
+- The READMEs, manual and deployment guide use `uv run dsql-migration-toolkit ui`, and the manual's [§1.2](docs/manual/en/01-setup.md#12-run-the-tool-locally) says the old command still works, in English, Korean and Japanese.
 
 ### Upgrade notes
 
-- **App stack (ECS Fargate): an image-only update is enough: set `ContainerImageUri` to the 0.1.590 image.** `deploy/cloudformation.yaml` is unchanged apart from its default image; there is no IAM change, and the image keeps its repository. Finish or stop running jobs first: the task replacement ends them.
-- **Single EC2 host: nothing to do.** `deploy/cloudformation-ec2.yaml` changes only in a comment, and the host's user data does not change. A host launched from this release, or one that a stack update replaces (which clones the repository again), installs `dsql-migration-toolkit`, and its systemd unit still runs `mysql-dsql-migrator ui`, which this release keeps. The host keeps the code it fetched at first boot. Not tested on a live host.
-- **CDC infrastructure: nothing to redeploy.** The sink plugin is still v57, and the CDC stack template is unchanged.
-- **A local run (the repository's `.venv`): run `uv sync` once, not just `uv run`.** `uv sync` replaces the installed `mysql-dsql-migrator` distribution with `dsql-migration-toolkit`. `uv run` instead installs `dsql-migration-toolkit` next to the old distribution, and the next `uv sync`, which removes the old distribution, then removes the `mysql-dsql-migrator` command with it; `uv sync --reinstall-package dsql-migration-toolkit` brings the command back. **A virtualenv of your own** (which `uv sync` leaves as it is): install the project into it again, with `pip uninstall mysql-dsql-migrator` and then `pip install -e .`, or with `uv sync --active`, which also removes any package `uv.lock` does not list. Until then, a virtualenv installed before this release has only the `mysql-dsql-migrator` command and shows the version it was installed at. The rename does not affect a program that imports `dsql_migrator`.
-- **Nothing to migrate, and going back to v0.1.589 is safe.** This version reads and writes the same Full Load records, saved sessions and buckets as v0.1.589 and accepts the same settings. v0.1.589 shows the earlier title and refusal texts again.
+- **App stack (ECS Fargate): an image-only update is enough: set `ContainerImageUri` to the 0.1.590 image; no IAM change.** Finish or stop running jobs first: the task replacement ends them.
+- **Single EC2 host: nothing to do;** its systemd unit still runs `mysql-dsql-migrator ui`, which this release keeps.
+- **CDC infrastructure: nothing to redeploy;** the sink plugin is still v57.
+- **Local run (the repository's `.venv`): run `uv sync` once, not just `uv run`;** after `uv run` alone, the next `uv sync` removes the `mysql-dsql-migrator` command (`uv sync --reinstall-package dsql-migration-toolkit` brings it back). In your own virtualenv, run `pip uninstall mysql-dsql-migrator`, then `pip install -e .`.
+- **Nothing to migrate, and going back to v0.1.589 is safe.**
 
 ## v0.1.589
 
-A CDC feature release with a hardening of the managed S3 bucket. CDC infrastructure deployed by this version (sink plugin v57) streams a table whose table name holds a `.`, and its sink no longer applies Debezium tombstones; Evaluation now flags the tables CDC cannot stream because of their Kafka topic name. In an account and Region that has no managed bucket yet, the tool now creates it as `mysql-dsql-migrator-plugins-<account>-<region>-an`, in your account's S3 account regional namespace, which no other account can create (me-south-1 and me-central-1 keep the earlier name); an account and Region that already has the earlier-named bucket keeps using it. Update the ECS Fargate app stack with this release's template (its IAM roles grant the new name) and the 0.1.589 image; CDC infrastructure needs Delete CDC infrastructure and a new deploy only to stream such a table or to get the new sink and offset seeder. The rest is fixes to the CDC monitor, Start CDC and Validation, two look changes, documentation and internal refactoring.
+New CDC infrastructure streams a table whose table name holds a `.`, Evaluation flags tables CDC cannot stream, and a new managed bucket gets a name no other account can take.
 
 ### Security
 
-- **A new managed bucket is now `mysql-dsql-migrator-plugins-<account>-<region>-an`, in your account's S3 account regional namespace, where only your account can create a bucket by that name.** v0.1.587 and v0.1.588 refuse a bucket by the earlier name, `mysql-dsql-migrator-plugins-<account>-<region>`, that another AWS account owns, but anyone who knows your account ID can create that name first and leave the tool without a bucket (v0.1.587's known issue). The tool now uses the `-an` bucket when it exists; otherwise it keeps using a bucket by the earlier name, and the state in it, while that bucket exists and your account owns it (nothing is copied or moved), so an existing deployment keeps its bucket; otherwise it creates the `-an` bucket, also while another account holds the earlier name. Only when this identity may not create the `-an` bucket (an app stack template older than this version, or an SCP or a permissions boundary that forbids it) and no bucket by the earlier name exists does it create the earlier name instead, as earlier versions did, with a warning in the activity log. me-south-1 and me-central-1, which have no account regional namespace, keep the earlier name. Deploy CDC infrastructure, Start CDC, Retry CDC and, on ECS Fargate, the job and session state and the record of the DEFAULTs that column exclusions drop all use the same bucket, and the activity log's *S3 bucket in use* entry names it and why. A `DSQL_MIGRATOR_JOB_STATE_BUCKET` or `DSQL_MIGRATOR_SESSION_STATE_BUCKET` set to the earlier name for the account and Region the app runs in, as the ECS Fargate template sets them, means the managed bucket; any other value is used as given. Every request to the bucket, other than creating it, still names your account as its expected owner. Tested live with a probe of the tool's bucket code (in a Region with no deployment it created the `-an` bucket in the account regional namespace, also in us-east-1, and a request naming another account as the expected owner was refused) and with an IAM policy simulation of the namespace condition; on ECS Fargate under v0.1.588's template (as after an image-only update), MySQL and PostgreSQL CDC runs kept the existing earlier-named bucket. After an update to this release's template and image, the ECS Fargate app kept its existing earlier-named bucket (its *S3 bucket in use* entry says so) and created no `-an` bucket.
-- **The app templates' IAM roles now grant both names of the managed bucket, and can create the `-an` name only in your account's S3 account regional namespace.** In `deploy/cloudformation.yaml` (task role, CDC deploy role) and `deploy/cloudformation-ec2.yaml` (host role, CDC deploy role), every grant on the bucket other than `s3:CreateBucket` names the `-an` and the earlier name, each still with the condition `s3:ResourceAccount` = your account ID (v0.1.588). `s3:CreateBucket` on the `-an` name requires `s3:x-amz-bucket-namespace` = `account-regional`; `s3:CreateBucket` on the earlier name stays, without that condition, for an older app version, me-south-1 and me-central-1, and an identity that may not create the `-an` name where neither bucket exists yet. The ECS Fargate template's job and session state settings keep the earlier name, which this version reads as the managed bucket and an older image uses as before. The CDC stack template (`deploy/cdc-stack/cdc-stack.yaml`) changes only in comments.
+- **A new managed bucket is `mysql-dsql-migrator-plugins-<account>-<region>-an`, in your account's S3 account regional namespace, so another account can no longer take its name (v0.1.587's known issue).** An existing earlier-named bucket you own stays in use, and me-south-1 and me-central-1 keep the earlier name.
+- **The app templates' IAM roles grant both bucket names and allow creating the `-an` name only in your account's namespace.**
 
 ### Added
 
-- **CDC now streams a table whose table name holds a `.`, such as MySQL `shop`.`orders.v2` or PostgreSQL `app."orders.v2"`, on CDC infrastructure deployed by this version (sink plugin v57).** Start CDC writes such a table's capture entry with each `.` escaped, so a look-alike you did not select, such as `shop.orders_v2` or `shop.ordersXv2`, is not captured (on MySQL, a table of a database whose name holds a `.` can still be: see the known issues). The sink reads a qualified name at its first `.`, as every other step does, and dead-letters a change whose database (MySQL) or schema (PostgreSQL) name holds a `.`, or that names no source table, instead of writing it to a table read from a split name. Dead letters, stream lag, applied operations and value-conversion failures of such a table show under its own name. On CDC infrastructure deployed by an earlier version, Start CDC and Retry CDC refuse such a table before anything changes (*Table names CDC cannot stream*, naming that infrastructure's sink plugin), and with Full load + CDC the Full Load step warns before the load, until you delete the infrastructure and deploy it again (see the upgrade notes). Still refused on any CDC infrastructure: two tables whose names differ only in a `.` against a `_`, such as `shop.orders.v2` and `shop.orders_v2` (capture one of them); a character Kafka does not allow in a topic name; and a table of a database or schema whose name holds a `.`, which no step supports (Evaluation reports it Unsupported, `DOTTED_SCHEMA_NAME`), together with a table elsewhere whose qualified name equals one of its tables' (table `orders.v2` of database `shop` and table `v2` of database `shop.orders` are both `shop.orders.v2`). Data Migration takes those last two from the Evaluation report; without one, the sink is the backstop and dead-letters such a change. Tested live with MySQL and PostgreSQL sources on ECS Fargate (inserts, updates, primary-key changes, deletes and re-inserts; unselected look-alikes not captured; a clean CHECKSUM Validation).
-- **Evaluation now reports `CDC_TOPIC_NAME` (Recommended, advice only) on each table CDC cannot stream because of its Kafka topic name:** its name holds a character other than an ASCII letter, a digit, `.`, `_` or `-`, or it differs from another table's name only in a `.` against a `_` (CDC can stream only one of them). Earlier, Evaluation said nothing, and only the Data Migration step flagged such a table: the Full Load step's warning and the refusal at Deploy CDC infrastructure, Start CDC and Retry CDC. The finding adds no effort and does not change the table's classification, and a Full load only migration is not affected. Evaluation judges names as CDC infrastructure deployed by this version does, so a `.` inside a table name gets no finding, though CDC infrastructure deployed by an earlier version refuses such a table. A table of a database or schema whose name holds a `.` gets only its `DOTTED_SCHEMA_NAME` finding and counts as no other table's twin. For MySQL and PostgreSQL sources.
+- **CDC infrastructure deployed by this version (sink plugin v57) streams a table whose table name holds a `.`;** on older infrastructure, Start CDC and Retry CDC refuse it (*Table names CDC cannot stream*).
+- **Evaluation reports `CDC_TOPIC_NAME` (Recommended, advice only) on each table CDC cannot stream because of its Kafka topic name.**
 
 ### Changed
 
-- **On CDC infrastructure deployed by this version, the sink no longer applies the Debezium tombstone that follows a delete: the delete event before it (op=d) is the delete.** Each source delete now runs one `DELETE` on Aurora DSQL, where a table that is not re-keyed ran a second one that changed nothing; `DeletesApplied` counts the same, and no dead letter reads `d (tombstone)` any more. A tombstone was the only record whose table the sink took from its Kafka topic name, which a `.` inside a table name makes ambiguous. Nothing is lost: both source connectors emit every delete event, and the data topics are not compacted. Tested live with MySQL and PostgreSQL sources (`DeletesApplied` equalled the source's deletes). CDC infrastructure deployed by an earlier version keeps its sink until you delete and deploy it again.
-- **Schema Conversion's REPLACE confirmation now shows what it drops in a warning notice headed *This cannot be undone*,** where it was loose red text; its title, text and red confirm button are unchanged. The sidebar's highlight of the current item uses the app's standard light blue, and the CDC step's catalog-drift notice and schema-drift banner the standard notice spacing. Only the look changes.
-- **Internal refactoring, with no behaviour change:** large modules split (among them the converter, the assessor, the AI DBA's prompts, the CDC deployer, the PostgreSQL slot code, the schema applier, the Schema Conversion apply code and the Data Migration screen), duplicated rules merged, and the CDC sink's retry code consolidated (still sink plugin v57). Moved names stay importable from their old modules, except the column-exclusion overlay and the cut-over DEFAULT restore, which moved from `dsql_migrator.core.schema_applier` to `dsql_migrator.core.exclusion_overlay` and are importable only from there: `apply_exclusion_overlay`, `build_overlay_statements`, `ddl_column_facts`, `OverlayStatement`, `OverlayOutcome`, `OverlayRefusedError` and `OverlayVerifyError` (still `SchemaApplyError` subclasses), `restore_column_default`, `restore_default_statement`, `RestoreOutcome` and `is_single_sql_expression`.
-- **For the managed bucket, `dsql_migrator.core.s3_provision.plugin_bucket_name` is removed:** `earlier_plugin_bucket_name(account_id, region)` returns the name it returned, `regional_plugin_bucket_name(account_id, region)` the `-an` name, and `managed_bucket_name(s3_client, account_id, region)` the bucket the tool uses, created when missing. `ensure_plugin_bucket` and `ensure_and_upload_plugins` keep their signatures and now use that bucket, so they can return the `-an` one.
-- **New optional keyword-only parameters:** `dsql_migrator.core.cdc.topic_name_refusal` and `topic_name_refused_tables` take `sink_plugin` and `dotted_schema_tables` (the default, `None`, judges for the oldest sink plugin, so a `.` inside a table name is still refused, with the new text), and `dsql_migrator.core.cdc_value_conversion.parse_value_conversion_failure` and `MskConnectController.value_conversion_failures` take `tables`.
+- **The sink of this version's CDC infrastructure no longer applies Debezium tombstones: the delete event is the delete.** Nothing is lost.
+- **Schema Conversion's REPLACE confirmation shows what it drops in a warning notice headed *This cannot be undone*.**
 
 ### Fixed
 
-- **Start CDC and Retry CDC no longer stop when the managed bucket was deleted after Deploy CDC infrastructure:** before they stage the cdc-stack template, they choose the managed bucket with the app's own identity, as Deploy CDC infrastructure does, and create one when it is missing (the `-an` bucket outside me-south-1 and me-central-1, also when the deleted one had the earlier name). Earlier versions stopped and said to delete the CDC infrastructure and deploy it again, which loses the position the stream has reached.
-- **The CDC monitor no longer shows a table that has not published sink metrics yet with the stream lag and applied operations of a same-named table in another database or schema** (`a.orders` with those of `b.orders`, when that was the only published table named `orders`). Such a table shows the row-count figure until its own metrics arrive.
-- **Validation's orphan check, which also runs before a Full Load or Cut over adds foreign keys, and its exact target row count on a single-column key no longer read the same page forever** when Aurora DSQL compares the key differently from the read's cursor: they stop with an error (*A keyset page of the target did not move past the key it was read after*), as the other paged reads already did, so the table is not compared and that foreign key is not added.
-- **On CDC infrastructure deployed by this version, a Start CDC rolled back because Kafka refused a topic now names that topic and what to do in its activity log** (*Kafka refused to create the CDC topic …*; delete the CDC infrastructure and deploy it again). Kafka refuses a name it does not allow, and one that differs from a topic an earlier Start CDC left on the cluster only in a `.` against a `_`. The stack event said only to see the CloudWatch log stream. This is the Lambda path (MySQL on ECS Fargate or run locally); the External path (a PostgreSQL source, or MySQL on the single EC2 host) already named the topic.
+- **Start CDC and Retry CDC no longer stop when the managed bucket was deleted after Deploy CDC infrastructure: they create one.**
+- **The CDC monitor no longer shows a table without sink metrics yet with a same-named table's figures from another database or schema.**
+- **Validation's orphan check and exact row count on a single-column key stop with an error, instead of reading one page forever, when Aurora DSQL compares the key differently;** that table is not compared, nor its foreign key added.
+- **A Start CDC rolled back because Kafka refused a topic names that topic in the activity log** (MySQL on ECS Fargate or run locally, on this version's CDC infrastructure).
 
 ### Known issues
 
-- **In me-south-1 and me-central-1, which have no S3 account regional namespace, v0.1.587's known issue remains:** while another account holds a bucket by the earlier name, the tool has no bucket it can use there. If that bucket is yours in another account, empty and delete it there; otherwise, contact AWS Support. The same holds in other Regions when an SCP or a permissions boundary forbids creating the `-an` bucket while another account holds the earlier name; the error names both buckets and the permissions to allow.
-- **On MySQL, with CDC infrastructure deployed by this version, a table whose table name holds a `.` has the same table id as a table of a database whose name holds a `.` (table `orders.v2` of `shop` and table `v2` of `shop.orders`), and when both exist the source connector captures both.** Deploy CDC infrastructure, Start CDC and Retry CDC refuse the capture when Evaluation found that database. When Evaluation did not read it (with a database set on the Connect step, it reads only that one), the sink dead-letters the other table's changes, which show as dead letters of the captured table; it never writes them to a table.
+- **In me-south-1 and me-central-1, or where an SCP or a permissions boundary forbids creating the `-an` bucket, the tool has no bucket while another account holds the earlier name.** Allow the permissions the error names; in those two Regions, empty and delete that bucket if it is yours, otherwise contact AWS Support.
+- **On MySQL, with this version's CDC infrastructure, a table whose name holds a `.` and a table of a database whose name holds a `.` can share a table id (`shop`.`orders.v2` and `shop.orders`.`v2`), and CDC then captures both.** Start CDC refuses this when Evaluation read that database (a Connect-step database limits it to that one); otherwise the sink dead-letters the other table's changes.
 
 ### Documentation
 
-- **The manual describes streaming a table whose table name holds a `.`:** [§6.2](docs/manual/en/06-limitations.md#62-migration-process-limits) says which CDC infrastructure streams it, what is still refused, and that a rolled-back Start on the Lambda path names the refused topic; [§2.4](docs/manual/en/02-evaluation-and-schema-conversion.md#24-findings-reference) lists `CDC_TOPIC_NAME`; chapter 13's row on names CDC cannot stream is scoped the same way; and chapter 4's sink table no longer lists tombstones, in English, Korean and Japanese. The sink connector's README no longer says a tombstone is applied.
-- **The deployment guide's [security notes](deploy/DEPLOYMENT.md#security-notes) name the `-an` bucket:** *Managed bucket ownership* says which bucket a deployment uses and drops v0.1.587's known-issue text, and *Ran an earlier version in this account?* applies to the earlier name only. Both teardowns (ECS Fargate and single EC2 host) run one owner-checked delete per name, and the rollback note says that an older image does not see the `-an` bucket. Manual [Q31](docs/manual/en/11-customer-faq.md) and the README's state bucket settings name both names. All in English, Korean and Japanese. The cdc-stack README's manual deploy stages its template in the bucket the app uses.
-- **Every shell block of the READMEs, the manual, the scripts README and the connector READMEs now runs the same pasted into an interactive zsh (macOS's default shell) as into bash,** as v0.1.587 did for the deployment guide. There a trailing `#` comment reached the command as arguments: `deploy/build_in_codebuild.sh` took `#` as its image tag, and the manual's setup block ran a backquoted `aws cloudformation deploy` in a comment line as a command.
+- The manual, deployment guide and READMEs follow these changes, in English, Korean and Japanese; their shell blocks now run the same in zsh as in bash.
 
 ### Upgrade notes
 
-- **App stack (ECS Fargate): update the stack with this release's `deploy/cloudformation.yaml` and set `ContainerImageUri` to the 0.1.589 image** (the published one, this template's new default, or your own build). `aws cloudformation deploy` keeps every parameter you do not pass, so the stack keeps its old image until you set it. From v0.1.588's template, the update changes only the task role, the CDC deploy role and the task definition; finish or stop running jobs first: the task replacement ends them. A deployment an earlier version started has the earlier-named bucket and keeps using it, with its saved sessions and Full Load records; one that v0.1.587 or v0.1.588 left without a bucket, because another account holds the earlier name, gets the `-an` bucket. An image-only update leaves the old IAM policies, which grant only the earlier name: the app then keeps an existing earlier-named bucket, but creates a missing one under the earlier name (a warning in the activity log) and has no bucket while another account holds that name.
-- **Single EC2 host: a stack update to this release's `deploy/cloudformation-ec2.yaml` changes only IAM, granting the host role and the CDC deploy role the `-an` name,** without restarting the host, unless a newer Amazon Linux 2023 image makes the update replace it (v0.1.587's notes say what that does). Not tested on a live host. The host keeps the code it fetched at first boot, so it runs this release only when launched from it, as the guide's [single-EC2-host note](deploy/DEPLOYMENT.md#3-deploy) says; such a host uses the earlier-named bucket when this account and Region already have one.
-- **CDC infrastructure: nothing to redeploy unless you want to stream a table whose table name holds a `.`.** CDC infrastructure deployed by an earlier version keeps its sink plugin and offset seeder (Start CDC never registers new ones), and Start CDC and Retry CDC send it the same parameters as v0.1.588 for every other table, so a running pipeline does not change. To stream such a table, and to get the tombstone skip and the seeder's topic name, **Delete CDC infrastructure** and deploy it again with this version. That drops the stream position: on MySQL, Start CDC on Automatic then starts again from the Full Load's start point, whose binlog must still exist, or from your Manual start point, and with CDC only it starts at the source's current position, so changes made since the last one Aurora DSQL applied are not replicated; on PostgreSQL, the teardown drops the replication slot and the publication, the next Start CDC creates them again, and the Delete confirmation says what that Start needs (manual chapter 13, *Starting CDC again after a delete* and *The cost of deleting a CDC-only stack*). The Debezium plugins are unchanged.
-- **Nothing to migrate. To go back to v0.1.588 on ECS Fargate, change only `ContainerImageUri` and keep this release's template, which grants what v0.1.588 needs.** An older image knows only the earlier bucket name: on a deployment whose managed bucket is the `-an` one (the activity log's *S3 bucket in use* entry names it), it creates and uses the earlier-named bucket, so every reconnecting browser starts fresh, an interrupted Full Load cannot be resumed, and what it saves is not seen after you roll forward again. On the single EC2 host or in a local run, an older version's Start CDC then stops because the earlier bucket does not exist and tells you to delete the CDC infrastructure: do not, as that loses the stream position; run this version instead. Do not go back while a table whose table name holds a `.` streams: v0.1.588 refuses Start CDC and Retry CDC for it and files its dead letters under another name (Stop CDC still works). Do not go back to v0.1.586 or earlier (v0.1.587's notes say why).
+- **App stack (ECS Fargate): update to this release's `deploy/cloudformation.yaml` (IAM change) with `ContainerImageUri` set to the 0.1.589 image;** finish or stop running jobs first. An image-only update keeps IAM without the `-an` name, so a missing bucket gets the earlier name.
+- **Single EC2 host: a stack update to this release's `deploy/cloudformation-ec2.yaml` changes only IAM** (unless a newer Amazon Linux 2023 image replaces the host); a host runs this release only when launched from it.
+- **CDC infrastructure: redeploy only to stream a table whose table name holds a `.`:** **Delete CDC infrastructure** and deploy it again, which drops the stream position (manual chapter 13).
+- **Going back to v0.1.588 on ECS Fargate: change only `ContainerImageUri`;** it does not see the `-an` bucket's saved state. Never go back while a table whose name holds a `.` streams, or to v0.1.586 or earlier; if an older Start CDC asks you to delete the CDC infrastructure, do not: run this version.
+- **Python API:** `dsql_migrator.core.s3_provision.plugin_bucket_name` is removed (use `earlier_plugin_bucket_name`); `apply_exclusion_overlay`, `build_overlay_statements`, `ddl_column_facts`, `OverlayStatement`, `OverlayOutcome`, `OverlayRefusedError`, `OverlayVerifyError`, `restore_column_default`, `restore_default_statement`, `RestoreOutcome` and `is_single_sql_expression` moved from `dsql_migrator.core.schema_applier` to `dsql_migrator.core.exclusion_overlay`.
 
 ## v0.1.588
 
@@ -311,46 +248,41 @@ A security hardening release, defense in depth for v0.1.587's bucket owner check
 
 ## v0.1.587
 
-A security release. The app now uses its managed S3 bucket, `mysql-dsql-migrator-plugins-<account>-<region>`, only if your account owns it, where earlier versions could use one that another AWS account owned; the deployment guide's template bucket gets a random suffix and an owner check. Run the check in the upgrade notes, then update every deployment and local checkout: an image-only update fixes the ECS Fargate app stack, and a single EC2 host gets the fix only when launched from this release. The rest is a `.env` quoting fix, a `DB_PORT` startup fix, AI Assist text fixes and internal refactoring.
+A security release: the app and the deployment guide now use an S3 bucket only if your account owns it.
 
 ### Security
 
-- **The app no longer uses a bucket by its managed bucket's name that another AWS account owns.** The name follows from the account ID and Region, so anyone who knew your account ID could create a bucket by that name in their own account while yours had none (before the tool first created it, or after you deleted it) and let your identities in with a bucket policy. Earlier versions then used it for the CDC connector plugins, the offset-seeder Lambda and the cdc-stack template, and on ECS Fargate for the job and session state and the record of the DEFAULTs that column exclusions drop (every ECS Fargate app stack used it; a local run or a single EC2 host used it only to deploy and start CDC, unless a state bucket setting named it). The bucket's owner could read these (saved state holds no password) and change them before they were used: the connectors run with a role that can read the source secret and connect to the Aurora DSQL cluster as `admin`; the template is deployed with the deployer's permissions (the app stack's CDC deploy role, which can create IAM roles and Lambda functions, or yours when run locally), so a changed one could create roles and functions with further access to your account; and restored state supplies the DDL a Full Load applies and the DEFAULTs Cut over restores.
-- **Every request the app sends to the bucket, other than creating it, now names your account as its expected owner, which S3 refuses for a bucket another account owns.** Deploy CDC infrastructure then stops before it uploads anything or creates the stack, and Start CDC before it changes anything, each with an error that names the bucket and what to do. The job and session state stores save nothing to the bucket and restore nothing from it, as an error notice above every screen and the activity log say, and on ECS Fargate a Full Load that includes a table with excluded columns does not start. The same holds for a bucket set with `DSQL_MIGRATOR_JOB_STATE_BUCKET` or `DSQL_MIGRATOR_SESSION_STATE_BUCKET`, and for one another account creates while the app runs, after yours was deleted.
-- **The deployment guide's template bucket now has a random suffix, and every deploy from it runs only after an owner check in the same command** (`aws s3api head-bucket --expected-bucket-owner … && …`), in English, Korean and Japanese. The guide named it `mysql-dsql-migrator-templates-<account>-<region>` and hid a failed `aws s3 mb`, so a template that another account placed in a bucket by that name could be deployed with your credentials and the IAM capabilities the guide's deploy grants, given a bucket policy that let you in. The guide's teardown of the plugin bucket is checked the same way.
-- **On the single EC2 host with `SourceMode=s3`, the startup script now downloads the source tarball only from a bucket your account owns** (`aws s3api get-object --expected-bucket-owner` instead of `aws s3 cp`, which cannot check the owner). The host role is now granted `s3:GetObject` on that one object, which the guide's example needs, and `SourceS3Uri` must be an `s3://bucket/key` URI.
+- **The app no longer uses a bucket named `mysql-dsql-migrator-plugins-<account>-<region>` that another AWS account owns (bucket-name squatting).** That account could read and change the CDC connector plugins, the cdc-stack template and, on ECS Fargate, saved state.
+- **For such a bucket, Deploy CDC infrastructure, Start CDC and saving or restoring state now fail with an error.** A `DSQL_MIGRATOR_JOB_STATE_BUCKET` or `DSQL_MIGRATOR_SESSION_STATE_BUCKET` in another account, even one you control, is no longer used: point it at one in the app's own account.
+- **The deployment guide's template bucket now has a random suffix and an owner check before every deploy from it.**
+- **A single EC2 host with `SourceMode=s3` now downloads its source tarball only from a bucket your account owns.** `SourceS3Uri` must be an `s3://bucket/key` URI.
 
 ### Fixed
 
-- **A quoted value in the local `.env` is now read without its quotes:** a quoted `DB_PASSWORD` was tried with them and refused, and a quoted `DB_PORT` ignored. One matching pair of single or double quotes around a value is removed (a value that really starts and ends with the same quote needs another pair), and `KEY=""` counts as unset. Environment variables are read as before.
-- **A `DB_PORT` such as `²`, in the `.env` or the environment, no longer stops the app at startup:** only ASCII digits count as a port, so full-width digits such as `３３０７`, which v0.1.586 read as 3307, are now ignored.
-- **The Connect screen's AI Assist description no longer promises a cut-over repoint recipe with a GO/HOLD verdict,** which came from the *Ask AI DBA about cut over* chat that v0.1.479 removed. Only the text changes.
+- **A quoted value in the local `.env` is now read without its quotes; `KEY=""` counts as unset.** Add one more pair to keep a value's own quotes; without it, a quoted `DSQL_MIGRATOR_STORAGE_SECRET` does not restore the session saved before.
+- **A `DB_PORT` such as `²` no longer stops the app at startup; only ASCII digits count.**
+- **Connect's AI Assist description no longer promises a cut-over GO/HOLD recipe.**
 
 ### Changed
 
-- **Internal refactoring, with no behaviour change:** dead code removed, among it never-called AI report code and the prompt of the removed *Ask AI DBA about cut over* chat. For a program that imports `dsql_migrator.core`, these are gone: the `AiAssessment*` classes, `AssessmentStrategist`'s `generate`, `try_generate` and `*_object_guidance` methods, `build_assessment_prompt`, `build_object_guidance_prompt`, `build_cutover_chat_system`, `load_ai_assist_config`, `MAX_SUGGESTION_CHARS`, the `ENV_BEDROCK_*` constants and `render_html_report`'s `ai_report` argument (the `BEDROCK_MODEL_ID` and `BEDROCK_REGION` settings still work).
-- **For the bucket owner check, `dsql_migrator.core.s3_provision.upload_plugin` takes a required keyword-only `expected_owner`** (the caller's own AWS account ID); a call without it raises `TypeError`.
+- **Internal refactoring, no behaviour change;** removed public names are in the upgrade notes.
 
 ### Known issues
 
-- **While another account holds a bucket by the managed bucket's name, the tool cannot use the name in your account and Region and has no setting for another.** If the bucket is yours in another account, empty and delete it there; otherwise, contact AWS Support.
+- **The tool cannot use the managed bucket's name while another account holds it.** If that account is yours, empty and delete the bucket there; otherwise, contact AWS Support.
 
 ### Documentation
 
-- **The deployment guide's [security notes](deploy/DEPLOYMENT.md#security-notes) add *Managed bucket ownership* and *Ran an earlier version in this account?*,** in English, Korean and Japanese.
-- **Every shell block of the deployment guide (English, Korean and Japanese) and of the cdc-stack README now runs the same pasted into an interactive zsh (macOS's default shell) as into bash.** There `#` starts no comment by default, so the AWS CLI deploy's environment block ran `deploy/create_test_cert.sh`, which imports a self-signed certificate into ACM, from a commented-out line; if you pasted it into zsh, delete that certificate unless something uses it.
-- **The cdc-stack README's manual deploy now stages its template in the plugin bucket, behind an owner check** (as written, it exceeded CloudFormation's 51,200-byte inline limit).
-- **Manual [§9.5](docs/manual/en/09-query-validation.md#95-the-ai-dba--your-app-wide-assistant) no longer lists a GO / HOLD deep link on Cut over, and the README's Evaluation row says *per-finding AI DBA guidance* instead of *AI strategy*, a report the app never produced,** in English, Korean and Japanese.
+- The documentation follows these changes, in English, Korean and Japanese.
+- **The guide's shell blocks now run the same in zsh as in bash.** If you pasted its environment block into zsh, delete the self-signed ACM certificate it imported unless something uses it.
 
 ### Upgrade notes
 
-- **Before you update, check whether an earlier version used a bucket another account owns** (on ECS Fargate the updated app creates a missing plugin bucket at its first start, which changes what the check shows), following *Ran an earlier version in this account?* in the guide's [security notes](deploy/DEPLOYMENT.md#security-notes). As an administrator, run `aws s3api head-bucket --bucket <name> --expected-bucket-owner <account>` for `mysql-dsql-migrator-plugins-<account>-<region>` and `mysql-dsql-migrator-templates-<account>-<region>`, the template bucket that earlier versions of the guide's AWS CLI deploys (ECS Fargate and single EC2 host) created, in each Region you used the tool in. A 403 means another account owns the bucket; a 200 or a 404 alone does not clear a name another account may have held and deleted since (the guide says when one does). For a name you cannot clear, treat what came from it as untrusted and follow the guide: delete the CDC infrastructure, review the stacks' resources (above all their IAM roles and Lambda functions) and CloudTrail history, rotate the source database credentials, check the target (schema and DEFAULTs against the Schema Conversion output, data with a CHECKSUM Validation), and deploy again with this version from a bucket your account owns.
-- **App stack (ECS Fargate): an image-only update applies the fix; set `ContainerImageUri` to the 0.1.587 image** (the published one, this template's new default, or your own build). `aws cloudformation deploy` keeps every parameter you do not pass, so even with this release's template the stack keeps its old image until you set it. `deploy/cloudformation.yaml` is unchanged apart from that default, and there is no IAM change: the app reads its account ID with `sts:GetCallerIdentity`, which needs no permission. It now does so at startup too, for the job and session state, so a task that reaches AWS only through VPC endpoints needs the `sts` one (the guide's troubleshooting list includes it). If the guide's AWS CLI update finds that your account does not own `$TEMPLATE_BUCKET`, deploy from a new bucket as the guide shows, and treat the stack deployed from the old one as the first bullet says. Finish or stop running jobs first: the task replacement ends them.
-- **Single EC2 host: only a host launched from this release gets the fix, as a host takes its code at first boot.** Run the check above first, then deploy a new stack with this release, as the guide's [single-EC2-host note](deploy/DEPLOYMENT.md#3-deploy) says (it starts with a new, empty state volume). A stack update to the changed `deploy/cloudformation-ec2.yaml` stops and starts the host, ending a Full Load or Validation in progress, and leaves it on its old code, unless a newer Amazon Linux 2023 image makes the update replace the host (likely once it is a few weeks old; not tested): the new host fetches its code again from `SourceRepoRef` (`main` by default) or `SourceS3Uri` and keeps the state volume. Before any update, name a pre-v0.1.579 host's state volume by its UUID (that section's warning); the update also fails unless the stack's `SourceS3Uri` is empty or an `s3://bucket/key` URI with a lower-case bucket name, even with `SourceMode=git` (`SourceMode=s3` requires one). A host that started with `SourceMode=s3` from a bucket the check does not clear ran that tarball as root: treat it as untrusted.
-- **CDC infrastructure: nothing to redeploy for this release.** The sink plugin is still v56, and the CDC stack template is unchanged; redeploy only CDC infrastructure that the check above does not clear.
-- **A `DSQL_MIGRATOR_JOB_STATE_BUCKET` or `DSQL_MIGRATOR_SESSION_STATE_BUCKET` set to a bucket in another account, even one you control, is no longer used:** point it at a bucket in the account the app runs as.
-- **A quoted `DSQL_MIGRATOR_STORAGE_SECRET` in the local `.env` now loses its quotes, so the first start after the upgrade does not restore your session;** to keep it, add one more pair (`'"…"'` is read as the `"…"` v0.1.586 used). `DSQL_MIGRATOR_STORAGE_SECRET=""` now counts as unset: no session is restored until it has a value.
-- **Nothing to migrate. Do not go back to v0.1.586 or earlier:** those versions use a bucket by the managed bucket's name without checking who owns it, so going back brings the issue back. (v0.1.586 reads and writes the same Full Load records and saved sessions, but reads a quoted value in the local `.env` with its quotes.)
+- **Before you update, run `aws s3api head-bucket --bucket <name> --expected-bucket-owner <account>` for the managed bucket and `mysql-dsql-migrator-templates-<account>-<region>` in each Region you used.** A 403 means another account owns it and a 200 or 404 alone may not clear it; treat what came from an uncleared bucket as untrusted and follow [*Ran an earlier version in this account?*](deploy/DEPLOYMENT.md#security-notes).
+- **App stack (ECS Fargate): image-only update to the 0.1.587 image (set `ContainerImageUri`), no IAM change.** VPC-endpoint-only tasks now need the `sts` endpoint; finish or stop running jobs first.
+- **Single EC2 host: only a host launched from this release gets the fix;** deploy a new stack (with an empty state volume) per the [single-EC2-host note](deploy/DEPLOYMENT.md#3-deploy), and treat a `SourceMode=s3` host started from an uncleared bucket as untrusted.
+- **CDC infrastructure: nothing to redeploy (sink plugin still v56)** unless the check does not clear it; do not go back to v0.1.586 or earlier, which bring the issue back.
+- **Removed from `dsql_migrator.core`:** the `AiAssessment*` classes, `AssessmentStrategist`'s `generate`, `try_generate` and `*_object_guidance`, `build_assessment_prompt`, `build_object_guidance_prompt`, `build_cutover_chat_system`, `load_ai_assist_config`, `MAX_SUGGESTION_CHARS`, `ENV_BEDROCK_*` and `render_html_report`'s `ai_report`; `s3_provision.upload_plugin` now requires `expected_owner`.
 
 ## v0.1.586
 
@@ -403,27 +335,25 @@ A maintenance release with no new features. A Full Load no longer logs a false w
 
 ## v0.1.584
 
-CDC no longer dead-letters a `text` value over 1 MiB that Aurora DSQL can store: sink plugin v56 refuses a value over 1 MiB before it writes only when it is `bytea`, and sends `text` and JSON values to Aurora DSQL, which limits them by their size after its compression, as the Full Load already did. A dead letter of Aurora DSQL's own refusal of a value over that limit now gets the oversized-value remedy (**Exclude column…**) with every sink plugin from v28 (v0.1.313) on, and with v56 it names the column when the row shows which one it is. An existing CDC stack gets v56 only through Delete CDC infrastructure, then Deploy CDC infrastructure, which this release recommends for a migration whose tables hold text values over 1 MiB: until then, the stack's sink keeps dead-lettering every `text` value over 1 MiB, so CDC loses such a row's change. The manual now says how Aurora DSQL limits each type.
+CDC now applies a `text` value over 1 MiB that Aurora DSQL can store (sink plugin v56), and a dead letter of Aurora DSQL's own refusal of an oversized value now gets **Exclude column…**.
 
 ### Fixed
 
-- **CDC now applies a `text` value over 1 MiB that Aurora DSQL stores, where the sink dead-lettered it before** (sink plugin v56). Aurora DSQL limits a `text` value, like a `json` or `jsonb` one, by its stored size after its compression, so a larger value that compresses below 1 MiB is stored. The sink up to v55 (v0.1.583 and earlier releases) refused any `text` value over 1 MiB of UTF-8 before it wrote, and dead-lettered it as an oversized value. The Full Load, which sends such a value as it is and lets Aurora DSQL decide, stored it, but on CDC the change was lost: the row stayed on Aurora DSQL as it was before the change (missing, for an insert), so the table no longer matched the source by CHECKSUM, its dead letter said the row could not be stored as-is, and the CDC step offered to exclude the column. A MySQL `MEDIUMTEXT` or `LONGTEXT` column, or a PostgreSQL `text` column, can hold such values. The sink now refuses a value over 1 MiB before it writes only when it is `bytea`, because Aurora DSQL limits `bytea` by its raw size, and sends a `text`, `json` or `jsonb` value as the Full Load does. Aurora DSQL stores it or refuses it (`54000 datatype limit greater than 1048576 bytes not supported for <type>`); a refused value fails its change batch, which is rolled back and replayed one row per transaction, as a refused JSON value's batch already was, and only its own row is dead-lettered, as an oversized value. Measured on an Aurora DSQL test cluster: 1.5 MiB of JSON-shaped text is stored (about 0.77 MiB after compression), 1.05 MiB of random characters is refused, and so is 1.5 MiB of zero bytes as `bytea`, the same on an `INSERT … ON CONFLICT DO UPDATE` and on a plain `UPDATE`. Aurora DSQL's [supported data types](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-postgresql-compatibility-supported-data-types.html) page documents the compressed-size rule for `json` and `jsonb` only; for `text` it is measured. Verified on ECS Fargate from Aurora MySQL with Full load + CDC, on a new CDC stack running v56: an update to a 1,572,870-byte JSON-shaped `text` value was applied (its MD5 matched the source's), an update to a 1,101,004-byte random `text` value was dead-lettered as an oversized value naming its column, and the row's next change was applied.
-- **A dead letter of Aurora DSQL's own refusal of a value over its 1 MiB per-value limit now gets the oversized-value remedy, with every sink plugin from v28 (v0.1.313) on.** Aurora DSQL refuses such a value with `SQLSTATE 54000` and *datatype limit greater than 1048576 bytes not supported for <type>*, which a sink plugin from v28 on dead-letters with that SQLSTATE for a `json` or `jsonb` value, and v56 also for a `text` value, and the app handled that record like any other `54000`: the CDC step's dead-letter queue card did not offer **Exclude column…** for it, and Cut over's *CDC dead-letter check* held the table without listing it as *a value over Aurora DSQL's per-value limit* or saying in its steps that such a value can never be stored (exclude that column or shrink the source value before you reload). Now the card offers **Exclude column…** and the check names the value and its remedy, as they already did for the sink's own refusal before writing, and the AI DBA chat on CDC counts the record as an oversized value. The record list's SQLSTATE column, and the `error_code` in the download, now read `OVERSIZED_VALUE` for such a record, as for the sink's own refusal; its reason keeps `sqlstate=54000` and Aurora DSQL's message, and any other `54000` (a transaction, row or key size, `varchar`'s 65,535-byte limit) is handled as before. The app reads this from the dead letter, so it needs no redeploy and applies to a stack running an older sink too, from v28 (an older sink's dead letter has no `sqlstate=` tag).
-- **A dead letter of Aurora DSQL's refusal now names the column when exactly one value of the row can be it** (sink plugin v56), so **Exclude column…** records the rule for that column, as for the sink's own refusal. Aurora DSQL's message names only the type; the sink adds *Value for column '<name>' (<type>, <n> bytes sent) exceeds DSQL's 1048576-byte limit as stored* when exactly one value of the row has that type (any JSON value, for `json` or `jsonb`) and is over 1 MiB, and names no column otherwise. When some of a table's dead letters name a column and others do not (an older sink's, or a row with several such values), the dead-letter queue card reads *Dropped over DSQL's 1 MiB per-value limit — column <name>; for <n> row(s) the column could not be determined. This row cannot be stored as-is and is never retried.*, and **Exclude column…** records the rule for each named column and, when the rules can change, opens Exclude tables & columns with its *Oversized-LOB candidates* section filtered to the table, so you choose the rest. When none of a table's dead letters names a column, it opens that section the same way and records no rule.
+- **CDC now sends a `text` value over 1 MiB to Aurora DSQL, which stores it when it compresses below 1 MiB, as the Full Load already did (sink plugin v56).** Up to v55 the sink dead-lettered every such value, so CDC lost the row's change; only a `bytea` value over 1 MiB is still refused before it is written.
+- **A dead letter of Aurora DSQL's own refusal of a value over its 1 MiB limit is now handled as an oversized value, with every sink plugin from v28 (v0.1.313) on.** The dead-letter queue card offers **Exclude column…**, Cut over's *CDC dead-letter check* names the value and its remedy, and the record list and download show `OVERSIZED_VALUE`; this needs no redeploy.
+- **With sink plugin v56, such a dead letter names the column when exactly one value of the row can be it.** **Exclude column…** then records the rule for that column; for dead letters that name no column, it opens Exclude tables & columns with its *Oversized-LOB candidates* section filtered to the table, so you choose.
 
 ### Documentation
 
-- **Manual [§4.5](docs/manual/en/04-cdc-and-dsql-constraints.md#45-the-1-mib-per-value-limit-and-the-dlq) and [§6.1](docs/manual/en/06-limitations.md#61-aurora-dsql-feature-limits-your-schema-must-fit-these) now say how Aurora DSQL limits each type, and that the CDC sink refuses a value over 1 MiB before it writes only when it is `bytea`**: a `bytea` value is limited by its raw size, and a `text`, `json` or `jsonb` value by its size after Aurora DSQL's compression, so a larger value that compresses below 1 MiB is stored (for `text` this is measured, and §6.1 gives the measurement: a 1.5 MiB JSON-shaped `text` value is stored, 1.05 MiB of random characters is not). §4.5's 1–8 MiB band now says that a `text` or JSON value goes to Aurora DSQL, as in Full Load, and that one Aurora DSQL refuses is dead-lettered as an oversized value, with the column named when it can be determined, and its row for an `UPDATE` whose value is still oversized says the sink refuses a `bytea` value before writing and Aurora DSQL refuses a `text` or JSON one. §6.1's 1 MiB row also quotes the message Aurora DSQL returns for a refused value, `54000 datatype limit greater than 1048576 bytes not supported for <type>`, which names the type, not the column. Both sections change in English, Korean and Japanese.
+- The manual's [§4.5](docs/manual/en/04-cdc-and-dsql-constraints.md#45-the-1-mib-per-value-limit-and-the-dlq) and [§6.1](docs/manual/en/06-limitations.md#61-aurora-dsql-feature-limits-your-schema-must-fit-these) now say how Aurora DSQL limits each type (`bytea` by its raw size; `text`, `json` and `jsonb` by their size after compression), in English, Korean and Japanese.
 
 ### Upgrade notes
 
-- **App stack: an image-only update is enough.** `deploy/cloudformation.yaml` is unchanged apart from its default image; there is no IAM change, and the CDC stack template is unchanged. Finish or stop running jobs first: the task replacement ends them.
-- **CDC infrastructure: sink plugin v56 needs Delete CDC infrastructure, then Deploy CDC infrastructure, and this is recommended for a migration whose tables hold text values over 1 MiB** (in a MySQL `MEDIUMTEXT` or `LONGTEXT` column or a PostgreSQL `text` column, for example). Until the stack is deployed again, its sink keeps refusing every `text` value over 1 MiB before it writes, whether or not Aurora DSQL could store it, so CDC keeps losing those rows' changes. Start CDC never re-registers a plugin, so a CDC stack deployed by 0.1.583 keeps the v55 sink (an older stack keeps its own), and the CDC step now shows the warning *This CDC infrastructure runs an older sink plugin* on it, as on any older stack, naming its plugin and v56; the warning blocks nothing and stays until the stack is deployed again.
-- **What deleting the CDC infrastructure costs.** It discards the stack's stream position and CDC topics, and on PostgreSQL its replication slot and publication, so CDC on the new stack needs a start point again (v0.1.568's upgrade notes give the routes, and "Starting CDC again after a delete" in [§13.7](docs/manual/en/13-excluding-tables-and-columns.md#137-changing-exclusions-later) adds the details).
-- **A pipeline without such values gains nothing urgent from v56** and can keep its stack through cut over: v55 dead-letters the same rows as v56, only without the column name on a refused JSON value's dead letter, and the handling of Aurora DSQL's own refusals above needs no redeploy. Redeploy when you delete the stack for another reason. Nothing else in this release needs a redeploy.
-- **Until the redeploy, a row whose `text` change was dead-lettered does not heal by itself.** On MySQL every later update of the row carries the value, so it is dead-lettered too while the value stays over 1 MiB; on PostgreSQL a later update that leaves the value alone can be applied without it. An update that brings the value below 1 MiB repairs the row, and so does reloading the table. The dead letter names the column (*Value for column '<name>' exceeds DSQL's 1048576-byte limit…*), and the CDC step offers **Exclude column…** for it. For a `text` column, redeploy with v56 before you use **Exclude column…** on such a dead letter: Aurora DSQL stores a value that compresses below 1 MiB, and only a value it refuses still needs the column excluded or the source value shrunk.
-- **Re-check the tables whose `text` change was dead-lettered.** The CDC step's dead-letter queue card lists them (*Dropped over DSQL's 1 MiB per-value limit — column <name>.*); check it before you delete the stack, whose dead-letter log goes with it. A table whose named column is a `text` one is missing those rows' changes; a `bytea` column's dead letter stands, as v56 refuses that value too. Once CDC runs v56, validate each such table in CHECKSUM mode (Fast sweep off), and reload (**Drop & reload**) any that does not match: the Full Load lets Aurora DSQL decide, so it stores a value that compresses below 1 MiB. Cut over's *CDC dead-letter check* holds these tables until a CHECKSUM started after their last dead letter matches, and its steps say to exclude the column or shrink the source value: for a `text` column, reload first, and exclude only a column whose value Aurora DSQL still refuses.
-- **Nothing to migrate, and going back to v0.1.583 is safe.** This version reads and writes the same Full Load records and saved sessions as v0.1.583 and accepts the same settings, so either version reads what the other wrote. A CDC stack deployed with v56 keeps its v56 sink under v0.1.583, which starts, stops and deletes it like any other stack and shows no plugin warning for it (that warning is only for a plugin older than its own v55). v0.1.583 shows a dead letter of Aurora DSQL's own refusal as a plain `SQLSTATE 54000` record again, with no **Exclude column…** on the dead-letter queue card even when v56 named the column, and like any dead letter it still holds Cut over.
+- **App stack: image-only update, no IAM change; the CDC stack template is unchanged.** Finish or stop running jobs first: the task replacement ends them.
+- **CDC infrastructure: sink plugin v56 needs Delete CDC infrastructure, then Deploy CDC infrastructure, recommended when tables hold `text` values over 1 MiB** (MySQL `MEDIUMTEXT` or `LONGTEXT`, PostgreSQL `text`). Until then the sink keeps dead-lettering those values and the CDC step shows *This CDC infrastructure runs an older sink plugin* (it blocks nothing); a pipeline without such values can keep its stack through cut over.
+- **Deleting the CDC infrastructure discards its stream position and CDC topics (on PostgreSQL also its replication slot and publication), so CDC needs a start point again:** see "Starting CDC again after a delete" in [§13.7](docs/manual/en/13-excluding-tables-and-columns.md#137-changing-exclusions-later).
+- **Re-check the tables whose `text` change was dead-lettered: note them from the dead-letter queue card before you delete the stack, whose dead-letter log goes with it.** Once CDC runs v56, validate each in CHECKSUM mode (Fast sweep off), **Drop & reload** any that does not match, and exclude a `text` column only if Aurora DSQL still refuses its value; Cut over holds these tables until a CHECKSUM started after their last dead letter matches.
+- **Nothing to migrate, and going back to v0.1.583 is safe:** it runs a v56 stack like any other, but shows a dead letter of Aurora DSQL's own refusal as an ordinary record again, without **Exclude column…**.
 
 ## v0.1.583
 
@@ -446,34 +376,27 @@ When Aurora DSQL rejects a table's changes for carrying a value for a generated 
 
 ## v0.1.582
 
-The source connection test masks the source password when a driver error repeats it. Start over and the CDC teardown banner's Retry cleanup now tear CDC down the way Stop CDC and Delete CDC infrastructure do: on PostgreSQL they drop the replication slot and publication with the session's own credentials, which go only to the session's own stack and source, and the activity log records how each teardown ended. A PostgreSQL session restored from a snapshot saved by v0.1.413 or earlier is no longer converted, counted or worded as MySQL at Cut over, on the foreign-key card and in the Query Converter, and a Full Load batch whose Aurora DSQL session the server ended is retried instead of split (which could quarantine a healthy row).
+This release masks the source password in Connect's errors, fixes CDC teardown from Start over and Retry cleanup, and stops treating PostgreSQL sessions restored from old snapshots as MySQL.
 
 ### Security
 
-- **When the source connection test on Connect fails, the source password is now replaced with `***` wherever the database driver's error repeats it, in the reason Connect shows and the activity log records.** The masking looked the password up through a connection setting the tool never fills, so on the path Connect runs it masked nothing, whether the password was typed or read from Secrets Manager. No driver error that repeats the password has been seen; if one ever showed yours, change that password, as the activity log may hold it too.
+- **A failed source connection test on Connect now replaces the source password with `***` wherever the driver's error repeats it, in Connect and the activity log.** No such error has been seen; if one ever showed your password, change it, as the activity log may hold it too.
 
 ### Fixed
 
-- **Start over and the CDC teardown banner's Retry cleanup now tear CDC down the way Stop CDC and Delete CDC infrastructure on the CDC step do.** With a PostgreSQL source, Start over's **Delete all CDC infrastructure**, and the banner's Retry cleanup of a failed delete (Start over's, or one made with Delete CDC infrastructure on the CDC step), now drop the replication slot and the publication with the source username and password the session holds, as Delete CDC infrastructure itself already did; Start over reads them before it clears the session, and they are kept in memory only until the teardown ends. Before, Start over and Retry cleanup passed no credentials, so the drop depended on reading a stored secret, and when it could not drop the slot, which keeps holding source WAL, nothing durable said so. The activity log now records how each teardown ended (completed, failed, or completed but *LEFT BEHIND on the source*, followed by what is left there), for **Remove connectors, keep infrastructure** too, and a delete's source writes (the slot and publication drop). The credentials go only to the session's own CDC stack, a renamed one included, and its own source: any other CDC stack a Start over tears down reads its own secret, as before, and Retry cleanup hands them over only while the session is connected to the source the teardown was started for (the same host, port and database). So after Start over a Retry uses them once you reconnect to that source, and a Retry after you connect a different source reads the stack's own secret. Verified on ECS Fargate from Aurora PostgreSQL with CDC only, torn down the way Start over runs it (the credentials read, then the session reset): the replication slot and the publication were dropped, and the activity log recorded the outcome and the source writes.
-- **A Full Load batch whose Aurora DSQL session the server ended (SQLSTATE `57P01`, `57P02` or `57P03`, as when the server shuts down or is not yet accepting connections) is retried on a new connection instead of split, so it no longer quarantines a healthy row.** Such an error was taken for a bad row's: the batch was split in halves to isolate it, and when a one-row half met another one (a restart still under way), that healthy row was quarantined and never loaded. The batch now retries within its per-batch retry budget (`DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS`, 20 by default), as after a dropped connection; one that outlasts the budget fails the batch, for Retry unfinished tables, never a row, and a cancelled statement (`57014`) is still not retried. The post-load index pass retries such an index build too, where it failed the index at once, and an index whose retry then fails says it may have been created anyway. On a PostgreSQL source, a read that fails because an earlier dropped connection left the connection unusable is now treated as a lost connection, as on MySQL: it is re-read within `DSQL_MIGRATOR_FULL_LOAD_SOURCE_RETRY_ATTEMPTS` and explained as a dropped connection, where it failed the table at once. Both cases are read from the code, not seen live.
-- **The *cdc-stack parameter file (JSON)* under *Connector configuration (hand to cdc-stack)* on the CDC step now puts a re-keyed table's record key in `MessageKeyColumns`.** The file was built by a second copy of Start CDC's build that never passed the key, so for a table re-keyed in Schema Conversion (**Composite key**, an edited key) it left both `MessageKeyColumns` and `SinkKeyColumns` empty, and a cdc-stack deployed from the file by hand keyed that table's change records on the source primary key alone. Start CDC was not affected. The file and Start CDC now build their parameters in one place: the file keeps the key in `MessageKeyColumns`, the routing every sink plugin applies, and Start CDC can still move it to `SinkKeyColumns` on a stack whose sink plugin reads that parameter (v51 and later; the bundled plugin is v54).
-- **On PostgreSQL CDC, a REPLICA IDENTITY re-check that was still reading the source when you clicked Start over no longer opens a finding in the new migration.** Its result landed in the new migration, where a weak REPLICA IDENTITY finding held Cut over until another Start over, and when the old read finished it could let the new migration's re-check run twice at once. A re-check whose background read cannot be started no longer holds off the next one until it times out.
-- **A change of only the source or the target username on Connect is now saved, and so are the CDC connector names the CDC step tracks.** The session is saved when something it tracks changes, and these three were not tracked, so when nothing else changed with them a reconnect or task replacement brought back the earlier value: Connect pre-filled the old username, and the CDC step judged the pipeline by the old connector names.
-- **A session restored from a snapshot that records a PostgreSQL source but not its address (one saved by v0.1.413 or earlier) is no longer converted as MySQL before you connect the source again, and it keeps PostgreSQL across saves and restarts.** Before, until you reconnected:
-  - Cut over converted the schema with the MySQL rules for its foreign-key pass and its identity and foreign-key inputs (a PostgreSQL `timestamp` became `timestamptz`), and Finish waited for Aurora DSQL to validate the foreign keys a MySQL CDC stream can break;
-  - the Data Migration foreign-key card counted 0 foreign keys, hiding every key still to apply;
-  - the Query Converter converted pasted SQL with the MySQL dialect;
-  - the CDC step's connector configuration and its cdc-stack parameter file described a MySQL source.
-
-  The first save after such a restore also dropped the engine from the snapshot, so the restart after it brought the session back as MySQL everywhere. A snapshot an earlier version has already reopened lost its engine at that version's first save and is not recovered: pick PostgreSQL again on Connect.
-- **The same restored session is also described and discussed as PostgreSQL, not MySQL:** the journey diagram on every page, the Cut over runbook, the Full load only next step (which offered MySQL's route of streaming CDC from the Full Load's watermark), the CDC step's start-point card, its notices by Start CDC and its least-privilege user note, What's next?, and the Query Converter, which now says *Paste a PostgreSQL statement*; the app-wide AI DBA chat and the AI DBA chats on Schema Conversion, Full Load, CDC and the Query Converter reason about PostgreSQL. The AI DBA chat about an Evaluation report's object or finding now reasons in that report's engine, also while the report describes another source than the connected one.
-- **A Schema Conversion apply or an Evaluation whose job record the app has lost now settles instead of spinning for the rest of the session.** The step stayed in progress with its controls locked (on Schema Conversion, until a restart). Schema Conversion now shows the apply as failed: *The apply job record was lost, so this screen cannot tell whether the apply finished. Objects it created are already on the target. Re-run the apply to finish the rest; with "Skip if exists" it leaves existing objects untouched.* Evaluation returns to the state it shows after a restart: the report if there is one, else not started.
-- **Refresh source/target counts, and the partition sizing of a CDC deploy made before any Full Load, now close their source connection when the read ends**, whether it succeeds or fails; each left a pooled connection to the source open until garbage collection.
+- **Start over and the CDC teardown banner's Retry cleanup now tear CDC down like Delete CDC infrastructure: with a PostgreSQL source they drop the replication slot and publication with the session's own credentials, used only for its own stack and source.** Before, a slot left holding source WAL went unrecorded; the activity log now records each teardown's outcome, including *LEFT BEHIND on the source*.
+- **A Full Load batch whose Aurora DSQL session the server ended is now retried on a new connection instead of split, so it no longer quarantines a healthy row.** Post-load index builds retry such an error too, as do PostgreSQL source reads broken by an earlier dropped connection.
+- **The CDC step's *cdc-stack parameter file (JSON)* now puts a re-keyed table's record key in `MessageKeyColumns`.** A cdc-stack deployed by hand from it keyed that table on the source primary key alone; Start CDC was not affected.
+- **On PostgreSQL CDC, a REPLICA IDENTITY re-check still running at Start over no longer opens a finding in the new migration,** where it held Cut over until another Start over.
+- **A change of only the source or target username on Connect is now saved, and so are the CDC connector names the CDC step tracks.** Before, a reconnect or task replacement could bring back the old value.
+- **A PostgreSQL session restored from a snapshot saved by v0.1.413 or earlier is no longer converted, counted or described as MySQL before you reconnect the source, and keeps PostgreSQL across saves and restarts.** A snapshot an earlier version already reopened has lost its engine: pick PostgreSQL again on Connect.
+- **A Schema Conversion apply or an Evaluation whose job record the app lost now settles instead of spinning for the rest of the session.** Schema Conversion shows the apply as failed: re-run it to finish the rest ("Skip if exists" leaves existing objects untouched).
+- **Refresh source/target counts, and the partition sizing of a CDC deploy made before any Full Load, now close their source connection when the read ends.**
 
 ### Upgrade notes
 
-- **App stack: an image-only update is enough.** `deploy/cloudformation.yaml` is unchanged apart from its default image; there is no IAM change, and the sink plugin is unchanged (v54), so no CDC infrastructure redeploy is needed. Finish or stop running jobs first: the task replacement ends them.
-- **Nothing to migrate, and going back to v0.1.581 is safe, apart from a PostgreSQL session restored from a snapshot without its source address.** This version reads and writes the same Full Load records and saved sessions as v0.1.581 and accepts the same settings, so either version reads what the other wrote. v0.1.581's first save of such a session drops its PostgreSQL engine, so after a restart it comes back as MySQL: after rolling forward, pick PostgreSQL again on Connect.
+- **App stack: an image-only update is enough.** No IAM change and no CDC infrastructure redeploy (the sink plugin stays v54); finish or stop running jobs first, as the task replacement ends them.
+- **Nothing to migrate; going back to v0.1.581 is safe, but its first save drops the engine of a PostgreSQL session restored from a snapshot without its source address.** After rolling forward, pick PostgreSQL again on Connect.
 
 ## v0.1.581
 
@@ -513,137 +436,116 @@ The Fargate performance-measurement script no longer sends the source password t
 
 ## v0.1.579
 
-On the single EC2 host, the startup script no longer writes the UI's cookie-signing secret to a log every local user could read, and the state volume is named by its file-system UUID, which a device rename at boot cannot break; a host launched from an earlier template needs the deployment guide's new steps by hand. CDC refuses up front the table names it cannot stream (v0.1.578's Known issue), Evaluation reports the tables and views of a database or schema whose name holds a `.`, and the ECS Fargate app stack accepts a 32 vCPU task.
+On the single EC2 host the cookie-signing secret no longer leaks to a local log, CDC refuses names it cannot stream, Evaluation flags dotted database and schema names, and ECS Fargate accepts 32 vCPU.
 
 ### Security
 
-- **On the single EC2 host, the startup script no longer writes the UI's cookie-signing secret (`DSQL_MIGRATOR_STORAGE_SECRET`) to `/var/log/dsql-migrator-userdata.log`.** The script traces each command it runs into that log (`set -x`), so the line that read the secret from Secrets Manager was written there with its value, and the log was readable by every local user of the host; the deployment guide sends you there for first-boot progress. Every earlier revision of the single-EC2-host template did this. The secret is now read with tracing off, and the log and `/etc/dsql-migrator.env`, which holds the secret too, are created readable by root only (the file was made so only after it was written). The fix keeps the secret out of the log and its copies; a process on the host can still read it through the instance's role, as the startup script does. The ECS Fargate app stack is not affected: ECS injects the secret into the container.
-- **Only a host launched from this template gets the fix.** The startup script runs only when an instance first launches, and a stack update that keeps the host stops and starts it without running the script again. On a host launched earlier, `sudo grep -c STORAGE_SECRET= /var/log/dsql-migrator-userdata.log` prints `1`: follow the new steps in the deployment guide's [single-EC2-host deploy section](deploy/DEPLOYMENT.md#3-deploy) (English, Korean and Japanese). Delete that line and make the log readable by root only (nothing restarts); then, when no migration is in progress (before one starts, or after Cut over), give the secret a new value from your own machine or AWS CloudShell (`aws secretsmanager put-secret-value`; the host's role can only read it), and on the host write that value into `/etc/dsql-migrator.env` and restart the app, with the commands the guide gives, which never print it.
-- **What rotating the secret costs.** It signs only the UI's session cookie (it is no database or AWS credential), but whoever has read the log, or a copy of it, can forge that cookie until the secret changes. A new value starts every browser on a new session, and the progress the app saved for the old sessions is not restored: the Evaluation report, Schema Conversion choices and DDL edits, the Data Migration selection (so an interrupted Full Load cannot be resumed), and what CDC and Cut over recorded. The restart stops a Full Load or Validation in progress; the migrated data, Aurora DSQL and a deployed CDC pipeline are not touched.
+- **On the single EC2 host (not ECS Fargate), the startup script no longer writes the UI's cookie-signing secret to a log every local user could read.** Whoever read it can forge a UI session cookie until the secret changes.
+- **A host launched earlier keeps the leak: follow the guide's [single-EC2-host deploy section](deploy/DEPLOYMENT.md#3-deploy) to remove the secret from the log and, when no migration is in progress, rotate it.** Rotating discards every UI session's saved progress (an interrupted Full Load cannot resume).
 
 ### Changed
 
-- **The ECS Fargate app stack accepts a 32 vCPU task:** `ContainerCpu` `32768`, with `ContainerMemory` `61440`, `122880` or `249856` MiB (60, 120 or 244 GB), on Linux platform 1.4.0 or later, which the service already uses. *Tables in parallel* still stops at 16, so above 16 vCPU a Full Load loads no more tables or parts at once (no 32 vCPU task has been deployed or measured yet). The defaults stay `512` / `1024`, and the deployment guide's [task sizing](deploy/DEPLOYMENT.md#task-sizing--containercpu--containermemory) table lists the new size.
+- **The ECS Fargate app stack accepts a 32 vCPU task (`ContainerCpu` `32768`).** *Tables in parallel* still stops at 16, so a Full Load loads no more at once above 16 vCPU.
 
 ### Fixed
 
-- **Deploy CDC infrastructure, Start CDC and Retry CDC now refuse, before anything is uploaded or created, a captured table whose name CDC cannot stream** (*Table names CDC cannot stream*, naming the tables), which turns v0.1.578's Known issue into an up-front refusal. With Full load + CDC the Full Load step warns before the load but is not held, and the refusal comes before a Start is submitted, so it does not fix the table set. Leave such a table out of the CDC pipeline (it stays on Aurora DSQL as it is, and CDC and Validation skip it) and copy it in a Full load only migration once its writes stop, or rename it at the source before migrating it; with Full load + CDC you can also load it and untick it before CDC starts ([Chapter 13](docs/manual/en/13-excluding-tables-and-columns.md#changing-the-table-set-after-a-full-load-full-load--cdc)), except a table of a database or schema whose name holds a `.` (see Known issues). Three kinds of name are refused ([§6.2](docs/manual/en/06-limitations.md#62-migration-process-limits)):
-  - a database (MySQL), schema (PostgreSQL) or table name with a character other than an ASCII letter, a digit, `.`, `_` or `-` (`$`, a space, `%`, `:`, a comma, a non-ASCII letter), which Kafka does not allow in the table's topic name. Before, Start CDC failed after the infrastructure was deployed (a rolled-back Start on the Lambda seed path; on the External one, after about 2 minutes of retries, an error that blamed the VPC, the security group or IAM), and a name with a comma, or a PostgreSQL table name ending in whitespace, did not fail: CDC started and never streamed that table (read from the code, not tested live);
-  - a `.` inside one of those names, which v0.1.578's Known issue counted among the characters CDC accepts: Kafka takes the topic, but the CDC sink reads every `.` in a qualified name as the one between the database or schema and the table, so each change to such a table failed or landed in another table, and a delete could remove the same-keyed row of another table (a delete on `public."public.orders"` removed the row with the same key from `public.orders`; read from the sink's code, not tested live);
-  - two captured tables whose names differ only in a `.` against a `_`, such as `app.v2_users` and `app_v2.users`: Kafka refuses the second topic, so Start CDC failed after the infrastructure was deployed. Capture one of them.
-- **The refusal writes a character that does not show as its code point**, such as `<U+0020>` for a space or `<U+200B>` for a zero-width space (whitespace, a control or format character, or an unassigned or private-use code point), so a trailing space or a tab in a name can be seen.
-- **On the single EC2 host, `/etc/fstab` names the state volume by its file-system UUID instead of its NVMe device name, and the app's service requires that mount** (`RequiresMountsFor`). NVMe device names follow the order the devices answer at boot and can change from one instance start to the next: after such a start the line named another device, the volume was not mounted (`nofail` let the host boot), and the app restarted every 5 seconds unable to open its state (read from the template and the code, not seen live). Now the host still boots, but the app does not start without its volume. Only a host launched from this template gets it: see the upgrade notes.
-- **Evaluation reports each table and view of a MySQL database or PostgreSQL schema whose name holds a `.` as Unsupported (`DOTTED_SCHEMA_NAME`)**, where it graded them Automatic unless another finding applied ([§2.4](docs/manual/en/02-evaluation-and-schema-conversion.md#24-findings-reference)). Every step reads the first `.` of a qualified name as the separator, so database `my.db`'s table `orders` is taken for table `db.orders` of database `my` and cannot be migrated. The finding says how to rename the database on MySQL (create a new one, move each table into it with `RENAME TABLE`, dropping its triggers first, and re-create its views and triggers there) or the schema on PostgreSQL (`ALTER SCHEMA … RENAME TO …`), or to leave its tables and views out. A `.` inside a table name alone is not flagged: the Full Load loads such a table, and CDC refuses it (above). The finding comes from Step 1's catalog read, so a restored session, or a refresh of the same source, keeps it for the tables and views Step 1 flagged, and a table added since is flagged when Step 1 runs again.
-- **On the External seed path (every PostgreSQL Start CDC, and MySQL on the single EC2 host), Start CDC and Retry CDC fail at once when Kafka refuses to create a CDC topic**, and the error names the topic and the remedy: *Delete CDC infrastructure and deploy it again (its new cluster has no old topics)*. With the names above refused up front, what is left is a topic that differs only in a `.` against a `_` from one an earlier Start CDC left on the cluster, for example of a table set used before a Start over, which keeps the CDC infrastructure by default. Before, the error came after about 2 minutes of retries and blamed the VPC, the security group or IAM. A missing `cdc-external` extra fails at once too, and no connectors are created in either case. On the Lambda seed path (MySQL on ECS Fargate or run locally) such a Start still rolls back, with only a CloudWatch log pointer.
-- **Settings → Activity log names the mirror for where the app's stdout goes:** *Mirror to the system journal* on the single EC2 host (journald, `journalctl -u dsql-migrator`), *Mirror to the console* when run locally, and *Mirror to CloudWatch Logs* on ECS, as before. On the EC2 host it read *Mirror to CloudWatch Logs*, and its notices, the *Log level* description and the *Download* tooltip pointed to CloudWatch Logs and ECS task storage, though systemd hands the service's stdout to journald there. Off ECS, turning the mirror off is now logged at INFO instead of WARNING, as the log file stays where it is. A host runs the code it first booted with, so a host launched earlier keeps the old texts.
-- **A refusal that names two or more tables the Full Load read in parts says *so they cannot be deselected*** (it said *so them cannot be deselected*).
+- **Deploy CDC infrastructure, Start CDC and Retry CDC refuse up front a captured table whose name CDC cannot stream (*Table names CDC cannot stream*):** a database, schema or table name holding a `.` or any other character but an ASCII letter, a digit, `_` or `-`, or two names that differ only in a `.` against a `_`. Leave such a table out of CDC or rename it at the source ([§6.2](docs/manual/en/06-limitations.md#62-migration-process-limits)); before, CDC failed late, never streamed it, or applied its changes to another table.
+- **On the single EC2 host, the state volume is mounted by its file-system UUID, so a device rename at boot no longer leaves the app restarting every 5 seconds.**
+- **Evaluation reports each table and view of a MySQL database or PostgreSQL schema whose name holds a `.` as Unsupported (`DOTTED_SCHEMA_NAME`), with how to rename it ([§2.4](docs/manual/en/02-evaluation-and-schema-conversion.md#24-findings-reference)).**
+- **On the External seed path (every PostgreSQL Start CDC, and MySQL on the single EC2 host), Start CDC and Retry CDC fail at once when Kafka refuses a CDC topic, naming it and the remedy.**
+- **Settings → Activity log names the mirror by where stdout goes:** *Mirror to the system journal* on the single EC2 host and *Mirror to the console* when run locally.
 
 ### Known issues
 
-- **A `.` inside a database (MySQL) or schema (PostgreSQL) name is not supported at any step.** The tool reads the first `.` of a qualified name as the separator, so Schema Conversion, the Full Load and Validation split the names of its tables and views in the wrong place (CDC refuses them), and Evaluation's database-level notes, such as the database count, take `my.db` for `my`. Evaluation now reports each of those tables and views (`DOTTED_SCHEMA_NAME`): rename the database or schema at the source, or leave them out of the migration. Before a Full load + CDC load, the *Table names CDC cannot stream* warning still says the Full Load can load such a table, which it cannot.
+- **A `.` inside a database (MySQL) or schema (PostgreSQL) name is not supported at any step: rename it at the source, or leave its tables and views out.** The Full load + CDC warning *Table names CDC cannot stream* still wrongly says the Full Load can load such a table.
 
 ### Documentation
 
-- **The deployment guide's [single-EC2-host deploy section](deploy/DEPLOYMENT.md#3-deploy) says the host takes its settings and its code at first boot only.** A stack update that changes `AppPort`, `EnableActivityLogCloudWatch`, `BedrockModelId`, `BedrockRegion`, `SourceSecretArn` or `DsqlClusterArn` restarts the host without applying it: replace that parameter's line of `/etc/dsql-migrator.env` without opening the file, which holds the cookie-signing secret too (an editor or `cat` would show it on screen, and so in a Session Manager session log if one is kept), with the commands the guide gives, then restart the service. `SourceMode`, `SourceS3Uri`, `SourceRepoUrl` and `SourceRepoRef` change nothing after first boot, a larger `StateVolumeSizeGiB` needs `sudo xfs_growfs /var/lib/dsql-migrator`, and once AWS publishes a newer Amazon Linux 2023 image every update also replaces the instance, which has not been tested: check the change set first. The guide's single-EC2-host parameter table documents `EnableActivityLogCloudWatch`, whose mirror goes to journald on the host, not CloudWatch, and the host's stack-name warning and AI prompt in Korean and Japanese name both `dsql-cdc-` and `mysql-dsql-cdc-`, as the English guide does.
-- **The README and manual chapters 3, 7, 11 and 12 say to set *Tables in parallel* to the task's vCPU count up to 16**, its maximum (a `DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM` above 16 is refused, and the app does not start), and chapter 3 says a Full Load can use up to 16 vCPUs rather than every vCPU of its task. The [performance appendix](docs/manual/en/12-performance-test-results.md) calls its runs *The 16 vCPU runs*, no longer the largest task, and the deployment guide's `ContainerCpu` row and sizing advice give the same bound. The CloudFormation `ContainerMemory` description, like the guide, gives the memory Fargate pairs with `ContainerCpu` `256` (512 MiB, 1 GB or 2 GB) and `32768`.
-- **Manual [§6.2](docs/manual/en/06-limitations.md#62-migration-process-limits) and [§13.7](docs/manual/en/13-excluding-tables-and-columns.md#137-changing-exclusions-later) describe the table names CDC refuses and what to do with them, and [§2.4](docs/manual/en/02-evaluation-and-schema-conversion.md#24-findings-reference) lists `DOTTED_SCHEMA_NAME`.** The README's `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT` row and manual chapter 7 name the mirror switch of ECS and of the EC2 host, and the README calls its environment-variable table the main variables rather than the full reference. All in English, Korean and Japanese.
+- The deployment guide says a single EC2 host takes its settings and code at first boot only; the manual follows these changes, in English, Korean and Japanese.
 
 ### Upgrade notes
 
-- **App stack (ECS Fargate): an image-only update is enough.** `deploy/cloudformation.yaml` changed only the `ContainerCpu` parameter's allowed values and the `ContainerCpu` and `ContainerMemory` descriptions (and its default image); there is no IAM change, and the sink plugin is unchanged (v54), so no CDC infrastructure redeploy is needed. Finish or stop running jobs first: the task replacement ends them.
-- **A 32 vCPU task needs a stack update with this template** that sets `ContainerCpu` to `32768` and `ContainerMemory` to `61440`, `122880` or `249856` in the same update: an earlier template refuses `32768`, and a pair Fargate does not run fails the update when the task definition is registered.
-- **Single EC2 host: a stack update does not apply this release's fixes, so run the guide's commands on a host launched earlier.** Updating the stack to this template stops and starts the host (its startup script changed) without running the script again, so the host keeps the settings and the code it first booted with: neither the secret fix nor the volume fix reaches it, and this release's app changes reach only a host launched from this release. Once AWS has published a newer Amazon Linux 2023 image, the update replaces the host instead, which has not been tested. On a host launched earlier, name the state volume by its UUID before the host next stops and starts (an update does), then remove the secret from the startup log and rotate it when no migration is in progress ([single-EC2-host deploy section](deploy/DEPLOYMENT.md#3-deploy)).
-- **A CDC pipeline that captures a name CDC now refuses is refused at its next Start CDC or Retry CDC.** One an earlier version started keeps running (nothing stops it), but its table set is fixed, so the route is Start over (with CDC only: Delete CDC infrastructure, untick the table, deploy again). That covers a captured name with a comma, or a PostgreSQL table name ending in whitespace, which CDC never streamed, and a name with a `.` inside it, whose deletes, until the Start over, may remove the same-keyed rows of the table its last two parts name (`public.orders` for `public."public.orders"`), and whose dead letters may name the wrong table: compare that table in Validation. A Full load + CDC migration whose first Start CDC failed on such a name keeps its table set fixed too: Start over.
-- **Re-run Evaluation to get `DOTTED_SCHEMA_NAME`.** It comes from Step 1's catalog read, so a session saved by an earlier version grades the tables and views of such a database or schema as before until Evaluation runs again.
-- **Nothing to migrate, and going back to v0.1.578 is safe, apart from that finding.** This version reads and writes the same Full Load records and saved sessions as v0.1.578 and accepts the same settings, so either version reads what the other wrote. v0.1.578 grades a restored Evaluation report again without `DOTTED_SCHEMA_NAME`, so there the tables and views it flagged read Automatic again (unless another finding applies) and its next save drops the finding: after rolling forward, re-run Evaluation. Coming from v0.1.577 or earlier, v0.1.578's upgrade notes apply too.
+- **App stack (ECS Fargate): image-only update, no IAM change, no CDC infrastructure redeploy (sink plugin still v54);** finish or stop running jobs first. A 32 vCPU task needs a stack update with this template setting `ContainerCpu` and `ContainerMemory` together.
+- **Single EC2 host: a stack update applies none of this release's changes; on a host launched earlier, run the guide's commands, naming the volume by UUID before the host next stops and starts (an update does).** Once a newer Amazon Linux 2023 image is out, an update replaces the host (untested): check the change set first.
+- **A CDC pipeline, or a Full load + CDC migration whose Start CDC failed, that captures a now-refused name is refused at its next Start CDC or Retry CDC: Start over** (with CDC only: Delete CDC infrastructure, untick the table, deploy again). Until then, a delete on a table whose name holds a `.` may remove the same-keyed row of the table its last two parts name: compare that table in Validation.
+- **Re-run Evaluation to get `DOTTED_SCHEMA_NAME`;** going back to v0.1.578 is safe but drops it. From v0.1.577 or earlier, v0.1.578's upgrade notes apply too.
 
 ## v0.1.578
 
-Full Load keeps fewer batches in flight per key range, which loaded an 80M-row table at the same rows/s with about half Aurora DSQL's commit latency and compute cost, and the MySQL reader spends about a third less CPU per row. Validation now handles names that contain `%` (v0.1.577's Known issue), names that contain `:` reach the source as written, and on MySQL 8.0 and later the row estimates come from InnoDB instead of a cache kept for a day by default.
+Full Load keeps fewer batches in flight at the same speed and reads MySQL with less CPU, names with `%` or `:` reach the database as written, and on MySQL 8.0 and later row estimates come from InnoDB instead of a cache.
 
 ### Changed
 
-- **Batches in flight are capped at 2 per key range instead of 4, never fewer than 4 per table or part unless *Batches per table* is lower**, and still at most *Batches per table* per table or part and 128 per run. A table or part read in k ≥ 2 key ranges keeps at most 2k batches in flight instead of 4k, and one read in a single key range at most 4, as before: at the default *Batches per table* 8, 2 or 3 key ranges now keep 4 or 6 instead of 8, while 1, or 4 and more, keep 4 or 8; at *Batches per table* 32 with the default *Tables in parallel* 4, 4 ranges keep 8 instead of 16 and 8 ranges 16 instead of 32. A *Batches per table* of 1–3 keeps that many, as before, and a run holds fewer Aurora DSQL connections where its batches in flight fall. Measured on one ECS Fargate task of 16 vCPU / 120 GB with an Aurora PostgreSQL 17 source on `db.r8g.16xlarge`, *Tables in parallel* 16 and *Batches per table* 8, an 80M-row table read in 31–32 key ranges, two per process, loaded at the same ~150,000 rows/s with 2 per key range (150,400 and 152,700 in two runs) as with 4 (150,000), at about half Aurora DSQL's average commit latency (1.4–1.6 s against 2.8 s) and half its `ComputeDPU`, with `TotalDPU` per row about 5% lower and no OCC conflict in any run ([§7.5](docs/manual/en/07-performance-and-tuning.md#75-measured-on-live-infrastructure--what-backs-71-and-72)). The Settings → Full Load notice reads *Batches in flight are capped at 2 per key range (never fewer than 4 per table or part unless Batches per table is lower) and 128 per run* (it was *Batches in flight are capped at 4 per key range and 128 per run*), and the *Batches per table* description reads *Row batches in flight: at most this many per table or part (within that, up to 2 per key range it is read in, never fewer than 4 unless this setting is lower), each on its own Aurora DSQL connection.*
-- **The MySQL Full Load reader spends about a third less CPU per row** on a typical table: it converts each page's rows by position and takes direct paths for the common value types. In a local CPU-only benchmark of the read path (100,000 rows of an 11-column table decoded by PyMySQL, median of 7 rounds), a row took 10.9 microseconds instead of 16.5. A MySQL Full Load keeps about one core busy per table loading at once, so a CPU-bound load reads faster, by less than that end to end, since the driver's own decoding and the writes are unchanged. The rows written are unchanged. A PostgreSQL source's rows take the same positional path (the tool's own cost per row fell from 2.1 to 0.8 microseconds in a micro-benchmark), though a PostgreSQL Full Load is bound by Aurora DSQL rather than by the task's CPU.
+- **Batches in flight are capped at 2 per key range instead of 4, never fewer than 4 per table or part unless *Batches per table* is lower.** A measured 80M-row table loaded at the same ~150,000 rows/s with about half Aurora DSQL's commit latency and compute cost ([§7.5](docs/manual/en/07-performance-and-tuning.md#75-measured-on-live-infrastructure--what-backs-71-and-72)).
+- **The MySQL Full Load reader spends about a third less CPU per row on a typical table, so a CPU-bound load reads faster.** The rows written are unchanged.
 
 ### Fixed
 
-- **On MySQL 8.0 and later (Aurora MySQL 3), the row estimates the tool reads come from InnoDB's statistics, not from the copy MySQL caches for `information_schema_stats_expiry` (a day by default):** the Full Load start point's per-table counts, the estimate an explicit *Reader shards per large table* value checks against `DSQL_MIGRATOR_FULL_LOAD_SHARD_MIN_ROWS`, **Refresh source/target counts** (the CDC monitor's *Source rows (est.)*), and the per-table sizes a CDC deploy reads to size its topic partitions when CDC infrastructure is deployed before the Full Load. Before, a table that had grown since that copy was taken kept its old estimate: automatic Reader shards could read a table now over 5,000,000 rows in one range and start it late, an explicit value could leave it unsplit, and a CDC deploy could give it one partition, streamed by one sink task; a table purged since could read *rows missing* after a refresh. The *Source rows (est.)* header tooltip says so. The tool sends one `SET SESSION information_schema_stats_expiry = 0` on each of those short sessions; it needs no privilege, leaves the server's setting alone and reads no rows. MySQL 5.7 (Aurora MySQL 2) and PostgreSQL get nothing, and if the server refuses the SET, the cached estimates are used as before ([§3.8](docs/manual/en/03-full-load.md#38-parallel-loading), [§7.2](docs/manual/en/07-performance-and-tuning.md#72-tuning-parallelism)).
-- **Validation handles tables, columns and keys whose names contain `%`**, which fixes v0.1.577's Known issue. On Aurora DSQL every page after the first (the row count and reconciliation pages, the CHECKSUM pages and the foreign-key orphan count, in Validation and at Cut over) read a `%` in such a name as a placeholder: `pct%off` and `a%sb` failed the table, and `x%%y` was sent as `x%y`. On a PostgreSQL source every read did, first pages included. Such names now reach the database as written, and the statements for every other name are unchanged.
-- **Tables, columns and keys whose names contain a `:` after a space, a punctuation mark or a backslash, or at the start (`a :b`, `:b`, `a\:b`), now reach the source as written.** Every statement the tool ran with such a name read the `:` as a parameter: the statement failed (*A value is required for bind parameter 'b'*) or named something else (`:last` took the read's cursor value, `a\:b` was sent as `a:b`). So the Full Load of such a table from MySQL or PostgreSQL failed, as did its Validation on a MySQL source and PostgreSQL CDC's source setup for it (the publication a Full load + CDC run creates, adding the table to it later, `REPLICA IDENTITY FULL`); the CDC monitor's source high-water key stayed blank for it, and the prerequisite *No value exceeds the Aurora DSQL per-value limit for its type* was not determined; Evaluation could not read the next value of a PostgreSQL sequence so named that was created or reset and not drawn from since (its `CREATE SEQUENCE` kept a placeholder), and with an active MySQL role so named it raised no item for the triggers, events and routines the user cannot list. That prerequisite also now measures a table or column whose name contains a backtick (MySQL) or a double quote (PostgreSQL), which it left not determined. Statements for every other name are unchanged.
+- **On MySQL 8.0 and later (Aurora MySQL 3), the row estimates behind Reader shards, CDC partition sizing and Refresh source/target counts come from InnoDB's statistics, not from the copy MySQL caches (a day by default).** Before, a table that had grown since could stay unsplit or get one CDC partition; this needs no privilege and leaves the server's setting alone.
+- **Validation handles tables, columns and keys whose names contain `%`, which fixes v0.1.577's Known issue.** Before, such a name could fail the table or be sent altered.
+- **Tables, columns and keys whose names contain a `:` after a space, a punctuation mark or a backslash, or at the start (such as `a :b`), now reach the source as written.** Before, such a table's Full Load, its Validation on MySQL and PostgreSQL CDC's source setup for it failed.
+- **The prerequisite *No value exceeds the Aurora DSQL per-value limit for its type* is now determined for those names and for names containing a backtick (MySQL) or a double quote (PostgreSQL).**
 
 ### Known issues
 
-- **CDC cannot stream a table whose database (MySQL), schema (PostgreSQL) or table name contains a character other than an ASCII letter, a digit, `.`, `_` or `-`**, such as `$`, a space, `%`, `:` or a non-ASCII letter: the tool names the table's Kafka topic after it, Kafka refuses that name, and Start CDC fails. Untick such a table before Start CDC (it stays on Aurora DSQL as loaded, and CDC and Validation skip it) and copy it again in a Full load only migration once its writes have stopped, or rename it at the source before migrating.
+- **CDC cannot stream a table whose database (MySQL), schema (PostgreSQL) or table name contains a character other than an ASCII letter, a digit, `.`, `_` or `-`: Kafka refuses its topic name and Start CDC fails.** Untick such a table before Start CDC and copy it in a Full load only migration once its writes stop, or rename it at the source first.
 
 ### Scripts
 
-- **`scripts/measure_performance.py full-load --range-in-flight N` replaces only the per-key-range cap** (as does the `DSQL_MIGRATOR_FULL_LOAD_RANGE_IN_FLIGHT` variable it sets): a table or part still keeps at least 4 in flight unless `--batch-parallelism` is lower, so `--range-in-flight 1` now gives a table read in one key range 4, where it gave 1. Left unset, it is the loader's 2 (the usage's A/B example now sets `4`); the run's log lines name the floor that applied, and the report's `in_flight` adds `unit_floor`.
+- **`scripts/measure_performance.py full-load --range-in-flight N` (and `DSQL_MIGRATOR_FULL_LOAD_RANGE_IN_FLIGHT`) now replaces only the per-key-range cap, so a table or part keeps at least 4 in flight unless `--batch-parallelism` is lower.** Left unset, it is the loader's 2.
 
 ### Documentation
 
-- **The README's `DSQL_MIGRATOR_FULL_LOAD_BATCH_PARALLELISM` row, manual chapter 7 and FAQ Q10 state the new in-flight caps**, with the 80M-row measurement in [§7.5](docs/manual/en/07-performance-and-tuning.md#75-measured-on-live-infrastructure--what-backs-71-and-72), and [FAQ Q10](docs/manual/en/11-customer-faq.md#b-full-load-the-bulk-copy) now says that an out-of-bounds or non-integer value is refused, not ignored, that a changed environment variable takes effect only after a restart (on Fargate, a redeploy), and that a change made in Settings → Full Load applies to the next run without one. Manual §3.8 and §7.2 say that on MySQL 8.0 and later the estimates for the key-range split and for CDC's partition sizing come from InnoDB. All in English, Korean and Japanese.
-- **Deployment:** the CloudFormation `ContainerMemory` description also gives the memory Fargate allows with `ContainerCpu` 8192 (16–60 GB in 4 GB steps) and 16384 (32–120 GB in 8 GB steps). The deployment guide's [parameter reference](deploy/DEPLOYMENT.md#parameter-reference) (English, Korean and Japanese) documents `EnableActivityLogCloudWatch`, and its `ContainerMemory` row recommends 8192 MiB or more for large `TEXT`/`BLOB` values or raised parallelism (it said 4096), as the template and the sizing recommendations do.
-- **The README's environment-variable reference names the five of its variables that Settings retunes at runtime** (it said four), in English, Korean and Japanese, and `docs/README.md` no longer links to a developer folder a clone does not contain.
+- The manual, the README and the deployment guide follow these changes, in English, Korean and Japanese; the guide's [parameter reference](deploy/DEPLOYMENT.md#parameter-reference) now recommends a `ContainerMemory` of 8192 MiB or more for large `TEXT`/`BLOB` values or raised parallelism.
 
 ### Upgrade notes
 
-- **App stack: an image-only update is enough.** `deploy/cloudformation.yaml` changed only the `ContainerMemory` parameter's description (and its default image); there is no IAM change, and the sink plugin is unchanged (v54), so no CDC infrastructure redeploy is needed. Finish or stop running jobs first: the task replacement ends them.
-- **Nothing to migrate, and going back to v0.1.577 is safe.** This version reads and writes the same Full Load records and saved sessions as v0.1.577 and accepts the same settings, so either version reads what the other wrote. Coming from v0.1.576 or earlier, v0.1.577's upgrade notes apply too.
+- **App stack: an image-only update is enough, with no IAM change; the sink plugin is still v54, so no CDC infrastructure redeploy.** Finish or stop running jobs first: the task replacement ends them.
+- **Nothing to migrate, and going back to v0.1.577 is safe.** Coming from v0.1.576 or earlier, v0.1.577's upgrade notes apply too.
 
 ## v0.1.577
 
-Full Load now reads and writes a large table in primary-key ranges by default, caps the batches in flight where Aurora DSQL stops gaining from more, and creates a Drop & reload table's secondary indexes before its rows. On one ECS Fargate task of 16 vCPU / 120 GB, with Aurora MySQL and Aurora PostgreSQL sources on `db.r8g.16xlarge` and *Tables in parallel* 16 (every other setting at its default), 16 tables of 20M rows loaded at about 336,000 rows/s overall from PostgreSQL and 193,000 from MySQL (where the task's 16 vCPU were the limit), and one 150M-row PostgreSQL table at about 205,000, about 10× the ~20,000 rows/s Aurora DSQL takes in one key range ([§7.5](docs/manual/en/07-performance-and-tuning.md#75-measured-on-live-infrastructure--what-backs-71-and-72)). The new defaults change what a re-run does, and an older version cannot read some of the Full Load records this one writes: read the upgrade notes.
+Full Load now splits a large table into primary-key ranges by default, caps the batches in flight and creates a Drop & reload table's secondary indexes before its rows (measured in [§7.5](docs/manual/en/07-performance-and-tuning.md#75-measured-on-live-infrastructure--what-backs-71-and-72)); read the upgrade notes.
 
 ### Changed
 
-- **A large table is read and written in primary-key ranges by default.** *Reader shards per large table* (Settings → Full Load, `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS`) now defaults to `0`, automatic (it was `1`, off): with *Tables in parallel* above 1, a table of at least 5,000,000 estimated rows (or the shard minimum, if higher) whose leading primary-key column is an integer is split into one range per 2,500,000 of them, at most 32 (10M rows: 4 ranges), sized from the start point's scan-free estimates, and the split's only extra read of the source is that column's `MIN` and `MAX`. `1` turns it off, and `2`–`32` (the bound was 8) gives exactly that many ranges, now used as given: the cap of 32 ÷ *Tables in parallel* is gone ([§3.8](docs/manual/en/03-full-load.md#38-parallel-loading)).
-- **MySQL: a split table is read by one reader session from one snapshot**, a page of each range in turn, in Full load only and in Full load + CDC: one source connection and one worker process per table, a lost connection re-reads it whole from a fresh snapshot, and it is not marked as read in parts, so it can still be unticked, taken to Full load only or started from a later CDC start point. An explicit value of 2 or more is read the same way wherever separate snapshots are ruled out, such as in Full load only, from a start point without a binlog file and position, or for a table with a unique key that does not include the leading column, where such a table used to be read by one reader over its whole key range; separate-snapshot parts, in Full load + CDC from a binlog start point, are unchanged. Measured on a 150M-row table, one session loaded about 55,500 rows/s steady, keeping one core busy, and 16 separate-snapshot parts about 164,000 rows/s overall.
-- **PostgreSQL: a split table is read by as many worker processes as its share of the run's estimated rows**, at most its ranges and *Tables in parallel*, each reading a contiguous block of its ranges from one shared snapshot, so several large tables load side by side (an explicit value took one process per range, so one table could hold the whole pool); a table given one process reads its ranges in one session from its own snapshot. The session that holds the shared snapshot is pinged every third of the source's `idle_in_transaction_session_timeout` (5–60 s; 60 s when it is 0 or unreadable), so a limit under a minute no longer ends the snapshot between pings, and it is closed as soon as the last process reading that snapshot returns instead of at the run's end.
-- **Batches in flight are capped at 4 per key range and 128 per run**, as well as at *Batches per table* per table or part. Measured on a 10M-row table, one primary-key-ordered stream took about 20,000 rows/s with 8 or 32 batches in flight alike, and more in flight only raised Aurora DSQL's commit latency (0.7 s at 8, 3 s at 32) and its compute cost (`ComputeDPU`, about 4×) at the same rows/s; so a table read in one key range now keeps 4 in flight instead of 8 (a *Batches per table* above 4 changes nothing for it), and a run's Aurora DSQL connections are at most its batches in flight plus one per running table or part. The Settings → Full Load notice reads *Batches in flight are capped at 4 per key range and 128 per run* (it was *Connections ≈ tables in parallel × batches per table*), the descriptions of *Tables in parallel*, *Batches per table* and *Reader shards per large table* say the same, and the hint after exhausted conflict retries names the settings to lower (*Lower Tables in parallel or Batches per table and re-run*).
-- **The tables, or parts of a table, that read the most rows start first** (with *Tables in parallel* above 1), by the start point's scan-free estimates: a table without one first, a split table by its share per part. A large table no longer starts late, which left it loading alone at the end while the other slots sat idle, and a PostgreSQL table that was never analysed (usual right after a bulk load into the source) is sized from its files in one catalog read that needs no privilege on the tables and waits at most 5 s for a lock.
-- **Table workers spend far less CPU and memory.** Each bulk INSERT is rendered once per batch shape and sent with the same bytes and values as before (rendering a 2,000–3,000-row batch took 22–29× less CPU in a micro-benchmark), and the loader's connections no longer keep copies of earlier statements (about 27 MiB per connection after 100 batches).
-- **A conflict retry, or the split that sets a rejected row aside, stays on its Aurora DSQL connection.** A batch that meets an OCC conflict (`40001`) or a data or constraint error is retried, or split, on the same connection instead of a new one, each a TLS handshake and an authentication (one rejected row in a 2,000-row batch took 11–12 new connections). A dropped connection, an expired token, `XX000` or an error that may have ended the session still gets a new connection, and which errors are retried, and how often, is unchanged.
-- **The tool's Aurora DSQL connections share one IAM token per identity and cluster in each process**, minted once instead of once per connection (32 connects at once minted 32 tokens). It is replaced a minute before its 15-minute expiry, judged by the wall clock too (after the host slept), or as soon as Aurora DSQL refuses it, so a connect after you fix the credentials uses the new ones.
-- **Drop & reload recreates all its tables on one Aurora DSQL connection before the load** (with *Tables in parallel* above 1; it opened two per table, each with its own token). With more tables or parts than *Tables in parallel*, the rest are now queued at once instead of 0.15 s apart (150 s for 1,000), so the first results show sooner.
-- **MySQL: the Full Load's reader sessions set `net_write_timeout = 600`**, and so do the CDC catalog reads, so the source waits up to 10 minutes for a reader paused mid-page while Aurora DSQL is slow instead of dropping it after 60 s, after which the table was read again from its start (and a table read in parts failed). A DBA sees the value in those sessions, where it also lowers a larger parameter-group value to 600.
-- **The activity log says how each split table is read:** *read in K primary-key ranges by one reader session (one snapshot)*, *… sharing one snapshot* or *… by G readers sharing one snapshot*, and the table list shows *read in G parts* under a PostgreSQL table read by G processes. The run-level *every MySQL table is read with one reader* lines are gone.
-- **Drop & reload creates a table's secondary indexes on the empty recreated table, before any row loads**, and waits up to 10 minutes for Aurora DSQL to build them (*Waiting for Aurora DSQL to build the secondary indexes of N recreated table(s) before loading*); a build still running then goes on beside the load. Measured with 25 secondary indexes over 8.5M MySQL rows, the reload and its builds ended in 512 s against 873 s with the builds after the load: the rows loaded more slowly into the indexed tables (485 s against 262 s), but the builds took 13–41 s on the empty tables against 10–11 minutes after a load ([§3.4](docs/manual/en/03-full-load.md#34-batched-idempotent-bounded-parallel-load)).
-- **No index statement runs while another table loads.** An index the run did not get to before the rows (on a table it recreates partway through, for example) is submitted after every table's data has loaded, one table at a time; each table's indexes used to go in right after its own rows, changing the schema under the other tables' batches, which then retried with `OC001`. If the run ends first (a Stop during that step, an app restart, Aurora DSQL or its credentials not answering), the step stays Failed with *Secondary indexes not created yet (N table(s))*, though no data is missing, and **Retry unfinished tables** submits only the missing indexes, without reloading any data.
-- **The Data Migration step shows Aurora DSQL building the secondary indexes**, which go on in the background while you move on (a run waits for them only before a Drop & reload loads its rows, so a build can still be running when it reports done): *Aurora DSQL is building secondary indexes: n of m built*, then *Secondary indexes built: all m* with when the last one finished, or the builds that failed. A failed `UNIQUE` build is shown as a missing constraint (*UNIQUE index build failed: a constraint is missing*), with its remedy to apply before cutting over, and an index you create again by hand reads as built once it is valid.
-- **A row that a `UNIQUE` index other than the primary key rejects is quarantined**, a NULL that a PostgreSQL `NULLS NOT DISTINCT` index refuses to repeat included, with the index's name as its reason (never the values), and the rest of the table loads. On a Drop & reload such rows used to load and leave the index to fail its build after the load, and a load into tables that already had the index failed the table after its retries (*exhausted N attempts due to concurrent unique violations*). A row whose primary key is already on the target is still skipped, as before.
-- **Evaluation's `TOO_MANY_INDEXES` and `TOO_MANY_KEY_COLUMNS` findings and Schema Conversion's key-column, key-size and hash-index notes describe this order:** the indexes are normally on the empty table before its rows, and a value too long for an index fails that row's INSERT (quarantined, or dead-lettered in CDC), where they said the indexes came only after the Full Load had written every row. The container log line for an index that could not be created reads *Index creation failed (data is unaffected)* (it was *Post-load index creation failed*).
+- **A large table whose leading primary-key column is an integer is split into primary-key ranges by default.** *Reader shards per large table* now defaults to `0`, automatic (it was `1`, off), and `2`–`32` (the bound was 8) is used as given ([§3.8](docs/manual/en/03-full-load.md#38-parallel-loading)).
+- **MySQL reads an automatically split table in one session from one snapshot; PostgreSQL reads a split table with up to *Tables in parallel* processes sharing one snapshot.**
+- **Batches in flight are capped at 4 per key range and 128 per run** (a table read in one range keeps 4, not 8).
+- **The largest tables, or parts of a table, start first** (with *Tables in parallel* above 1).
+- **Full Load spends far less CPU and memory and opens fewer Aurora DSQL connections.**
+- **MySQL: Full Load reader sessions and CDC catalog reads set `net_write_timeout = 600`** (overriding the parameter group), so a reader paused while Aurora DSQL is slow is no longer dropped after 60 s.
+- **Drop & reload creates secondary indexes on the empty table before its rows**, waiting up to 10 minutes for their builds.
+- **No index statement runs while another table loads.** If the run ends before submitting the remaining indexes, the step stays Failed with *Secondary indexes not created yet (N table(s))* (no data is missing), and **Retry unfinished tables** submits only those indexes.
+- **The Data Migration step shows Aurora DSQL's secondary index builds**, and a failed `UNIQUE` build as a missing constraint to fix before cutting over.
+- **A row that a secondary `UNIQUE` index rejects is quarantined, and the rest of the table loads.** Remove such duplicates at the source, or accept the quarantined rows.
+- **Evaluation's `TOO_MANY_INDEXES` and `TOO_MANY_KEY_COLUMNS` findings describe this order:** a value too long for an index fails that row's INSERT (quarantined, or dead-lettered in CDC).
 
 ### Fixed
 
-- **Full Load loads tables and columns whose names contain `%`.** Such a name failed the load (`pct%off`), or reached Aurora DSQL with one `%` too few (`x%%y` as `x%y`), so its rows were quarantined as an undefined column (`42703`). Validation does not handle such names yet (see Known issues).
-- **A MySQL 8.0+ `GEOMETRYCOLLECTION` column is evaluated and converted like the other spatial types.** MySQL 8.0 and later report it as `geomcollection`, which neither step recognised: Evaluation raised no finding for it, while Schema Conversion could not convert its table (UNSUPPORTED). It now becomes `bytea` holding the geometry's WKB (`SPATIAL_TYPE`, MANUAL), which Full Load writes as CDC delivers it.
+- **Full Load loads tables and columns whose names contain `%`.** Validation does not handle them yet (see Known issues).
+- **A MySQL 8.0+ `GEOMETRYCOLLECTION` column is evaluated and converted like the other spatial types** (`SPATIAL_TYPE`, MANUAL); its table used to be UNSUPPORTED.
 
 ### Known issues
 
-- **Validation can fail on a table whose name, or a column's name, contains `%`**, which Full Load now loads: its paged statements still read the `%` as a placeholder. Compare such a table yourself before cutting over.
+- **Validation can fail on a table whose name, or a column's name, contains `%`.** Compare such a table yourself before cutting over.
 
 ### Scripts
 
-- **`scripts/measure_performance.py full-load` counts the table workers' own write path.** Its OCC retries (now with `OC000` and `OC001` apart) and `write_rtt_ms` (each INSERT's execute time) come from the workers: a report from an earlier version showed *OCC 0* and no `write_rtt_ms` because it measured neither, so do not compare those figures with this version's. Reports add minute-aligned windows, retries by SQLSTATE, batch and INSERT latencies, connections opened, reconnected and kept after an error, phase times, the start order, the in-flight caps, each table's ranges and units, and the index-build and end-to-end times, and the command waits up to 30 minutes after the run for Aurora DSQL's index builds (`--wait-index-builds 0` skips it).
-- **New options:** `--wait-sys-jobs` waits for Aurora DSQL's background jobs (an earlier copy's DROP, for one) before the run, `--cdc-mode` loads as a Full load + CDC run does (it records a start point, and a MySQL table can be read in separate-snapshot parts) without a CDC stack, and `--inventory-order`, `--range-in-flight`, `--in-flight-budget` and `--indexes-after-load` set up A/B arms on one image. `--reader-shards` left unset now means the loader's default (automatic), and without `--cdc-mode` a MySQL table is read in its ranges by one session; in `deploy/run_measure_on_fargate.sh` the `off`, `on`, `keep` and `composite` variants pass `--reader-shards 1`, `shardN` passes `N`, a new `auto` variant passes `0`, and the usage names `TARGET_ENDPOINT`, which the script needs.
-- **`scripts/release_gate.py --roundtrip` also loads rows through the bulk loader**: 5 rows with NULLs, multi-byte text and a `pct%off` column, read back value by value, failing on any mismatch.
+- **`scripts/measure_performance.py full-load` measures the table workers' own OCC retries and write latency**, so do not compare earlier *OCC 0* figures with this version's; `--reader-shards` left unset now means automatic.
+- **`scripts/release_gate.py --roundtrip` also loads rows through the bulk loader.**
 
 ### Documentation
 
-- **The manual leads with what to do.** Every chapter opens with its conclusion, then a table or short bullets, and implementation detail a user does not need is removed, in English, Korean and Japanese alike; the CDC source prerequisites have their own section ([§1.6](docs/manual/en/01-setup.md#16-prepare-the-source-for-cdc)), and 13.10 *Upgrading from 0.1.561* is removed (the v0.1.562 upgrade notes keep their text).
-- **Full Load performance and tuning follow the new defaults and the measurements above:** chapters 3 and 7, the [performance appendix](docs/manual/en/12-performance-test-results.md) (its 16 vCPU runs replace the earlier tables, whose *OCC 0* measured nothing), the README's configuration rows and the deployment guide's task sizing.
-- **README, the deployment guide and the manual name Settings → *Activity log*** (*Log level*, *Mirror to CloudWatch Logs*) and the `EnableActivityLogCloudWatch` parameter, give the Fargate CPU / memory pairs that are valid (4096 MiB works with `ContainerCpu` 512, 1024 or 2048, and 4096 CPU needs at least 8 GB), and describe a git-ignored `.env` in the repo root instead of `.env.example`, which is not shipped.
+- The manual, README and deployment guide follow these changes, in English, Korean and Japanese; 13.10 *Upgrading from 0.1.561* is removed.
 
 ### Upgrade notes
 
-- **App stack: an image-only update is enough.** `deploy/cloudformation.yaml` is unchanged apart from its default image; there is no IAM change, and the sink plugin is unchanged (v54), so no CDC infrastructure redeploy is needed. Finish or stop running jobs first: the task replacement ends them.
-- **A re-run uses the new defaults.** The next Full Load run or retry reads a table of 5,000,000 or more estimated rows with an integer leading key column in key ranges (with *Tables in parallel* above 1) and keeps at most 4 batches in flight per range; set *Reader shards per large table* to `1` (or `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS=1`) to read every table with one reader, as before. A value you set yourself is now used as given (`8` at *Tables in parallel* 16 read 2 ranges and now reads 8), and on a MySQL source in Full load only it now reads the table's ranges in one session where it read the whole table with one reader.
-- **The measured rates need a larger task.** The default task (`ContainerCpu` 512) is for evaluation; for a large run give it 4–16 vCPU with a valid `ContainerMemory` and set *Tables in parallel* to its vCPU count, or start at 2–4 on a source that serves production traffic ([§7.2](docs/manual/en/07-performance-and-tuning.md#72-tuning-parallelism)).
-- **PostgreSQL: a large table can now be read by several processes at once by default.** They share one exported snapshot, held until the last of them finishes, and the source's read rate on that table rises up to *Tables in parallel*-fold (still at most *Tables in parallel* readers in all, plus the session holding the snapshot). On a source that serves production traffic, keep *Tables in parallel* at 2–4 and watch the source ([§7.3](docs/manual/en/07-performance-and-tuning.md#73-minimizing-impact-on-the-source)).
-- **A Drop & reload now quarantines the rows that break a secondary `UNIQUE` index**, so a table whose source holds such duplicates ends with quarantined rows (remove them at the source, or accept them) where it used to load them and leave the index unbuilt, and it waits up to 10 minutes for the index builds before its first row.
-- **A MySQL 8.0+ table with a `GEOMETRYCOLLECTION` column converts now, in a restored session too:** if an earlier version left it off the target, apply it in Schema Conversion, then load it ([§3.7](docs/manual/en/03-full-load.md#37-resumability)); a target DDL you wrote for it by hand is kept.
-- **Going back to v0.1.576 or earlier loses a Full Load that recreated a table with secondary indexes** (a Drop & reload, for example) or left a table owing them. Its record now keeps those builds, or the indexes still owed, which the older version cannot read: the Fargate app skips the record (*Ignoring unreadable job snapshot* in the container log) and with it that Full Load's progress, **Retry unfinished tables** and the start point Start CDC needs, while an app that keeps its jobs in a local SQLite file (the single EC2 host, or a local run) does not start until that file is moved away. An older version also does not start with a `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS` of `0` or above `8`; saved sessions are unchanged, records from earlier versions load here as before, and rolling forward again (with that file back in place) finds the record as it was.
+- **App stack: image-only update, no IAM change; the sink plugin is still v54, so no CDC infrastructure redeploy.** Finish or stop running jobs first.
+- **A re-run uses the new defaults:** set *Reader shards per large table* to `1` (`DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS=1`) to read every table with one reader, as before.
+- **For a large run, give the task 4–16 vCPU and set *Tables in parallel* to its vCPU count;** on a production source, start at 2–4 and watch it ([§7.3](docs/manual/en/07-performance-and-tuning.md#73-minimizing-impact-on-the-source)).
+- **If an earlier version left a MySQL 8.0+ table with a `GEOMETRYCOLLECTION` column off the target**, apply it in Schema Conversion, then load it.
+- **Going back to v0.1.576 or earlier loses a Full Load that recreated a table with secondary indexes or still owes them, with its CDC start point** (a single EC2 host or local run does not start until its SQLite job file is moved away), and an older version does not start with `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS` at `0` or above `8`.
 
 ## v0.1.576
 
@@ -657,45 +559,37 @@ Full Load now reads and writes a large table in primary-key ranges by default, c
 
 ### Added
 
-- **Evaluation now reads the source's server settings and lists them under *Source server settings* on the Evaluation screen.** MySQL: 12 GLOBAL values, among them `sql_mode`, `time_zone`, `explicit_defaults_for_timestamp` and `auto_increment_increment`, and the `time_zone` and `sql_mode` that the parameter group's `init_connect` sets for the application's sessions (its text is never stored). PostgreSQL: the `TimeZone` a new session gets and each `ALTER DATABASE` / `ALTER ROLE` `TimeZone` default; the migration user's own default is marked and never taken for the source's. No new privilege is needed and no table is read; a PostgreSQL source sees one extra short connection each time its catalog is read (Evaluation, and Schema Conversion's source refresh). The downloaded reports leave the list out: each finding quotes the value it grades.
-- **New MySQL findings (MANUAL): `SQL_MODE`, `EXPLICIT_DEFAULTS_FOR_TIMESTAMP` and `AUTO_INCREMENT_STEP`.** `SQL_MODE` flags a mode without `ONLY_FULL_GROUP_BY`, under which a view or query can select a column it neither groups nor aggregates, which Aurora DSQL rejects (`42803`), and `ANSI_QUOTES` / `PIPES_AS_CONCAT`, under which application SQL means something else to the Query Converter. Where `init_connect` sets the application's mode, that mode is graded, a computed one such as `REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', '')` included, and one the tool cannot evaluate is named for you to check with `SELECT @@SESSION.sql_mode` as the application's user. `EXPLICIT_DEFAULTS_FOR_TIMESTAMP` (`OFF`) lists the `TIMESTAMP NOT NULL` columns where MySQL turns a NULL write into the current time and Aurora DSQL refuses it (`23502`). `AUTO_INCREMENT_STEP` flags an `auto_increment_increment` above 1 on a source with `AUTO_INCREMENT` keys, whose identity columns on Aurora DSQL step by 1.
-- **New PostgreSQL findings (MANUAL) for keys created as ordinary keys on Aurora DSQL: `PG_DEFERRABLE_KEY` and `PG_TEMPORAL_KEY`.** A `DEFERRABLE` primary or unique key is checked at once on Aurora DSQL, so a transaction or multi-row UPDATE that swaps or renumbers key values can fail there. The finding also warns that, with CDC, a `DEFERRABLE` primary key on a table left at `REPLICA IDENTITY DEFAULT` fails the CDC prerequisite check (in Full load + CDC, before the Full Load) until the key is re-created `NOT DEFERRABLE` or the table is set `REPLICA IDENTITY FULL` (not on PostgreSQL 18 with a generated column). A PostgreSQL 18 `WITHOUT OVERLAPS` key is created on the same columns without its no-overlap rule; for such a primary key the note advises a btree index on its columns on the source before a large table is loaded (without one, each Full Load and Validation page scans and sorts the rest of the table), and once it exists, names the duplicate of it that Schema Conversion writes for the target, to remove from the table's target script.
-- **Schema Conversion's source DDL panel shows the PostgreSQL clauses this release reads, as the source declares them:** `EXCLUDE`, `WITHOUT OVERLAPS`, `NULLS NOT DISTINCT`, `DEFERRABLE`, `MATCH FULL`, `NOT ENFORCED`, `PERIOD` and `NOT NULL ... NOT VALID`. The AI assistant sees them too, so a target statement it writes keeps what the conversion keeps.
+- **Evaluation lists the source's server settings under *Source server settings*, with no new privilege needed.**
+- **New findings (MANUAL): MySQL `SQL_MODE`, `EXPLICIT_DEFAULTS_FOR_TIMESTAMP` and `AUTO_INCREMENT_STEP`; PostgreSQL `PG_DEFERRABLE_KEY` and `PG_TEMPORAL_KEY`.** For CDC, re-create a `DEFERRABLE` primary key `NOT DEFERRABLE` or set its table `REPLICA IDENTITY FULL` (not on PostgreSQL 18 with a generated column), or the prerequisite check fails it.
+- **Schema Conversion's source DDL panel and the AI assistant's context include the PostgreSQL clauses this release reads.**
 
 ### Changed
 
-- **Clock defaults now compute in the source's time zone, and Evaluation grades a source that is not in UTC (`SOURCE_TIME_ZONE`, MANUAL).** Full Load and CDC copy a MySQL `DATETIME` or PostgreSQL `timestamp` wall clock unchanged (the manual had said `DATETIME` was treated as UTC; it never was), but an Aurora DSQL session runs in UTC unless it sets another zone, so a converted clock default gave a source in Asia/Seoul new rows nine hours behind the migrated ones. For a source zone other than UTC (MySQL's `time_zone` or the one `init_connect` sets, PostgreSQL's `TimeZone`), clock defaults on MySQL `DATETIME` / `DATE` / `TIME` and PostgreSQL `timestamp` / `date` / `time` columns are now written in that zone, as `now() AT TIME ZONE 'Asia/Seoul'` or, for a fixed offset, `(now() AT TIME ZONE 'UTC') + INTERVAL '+09:00'`, and a MySQL `TIMESTAMP DEFAULT (CURDATE())` stores the instant the zone's day begins, as MySQL does; other `TIMESTAMP` / `timestamptz` defaults and `UTC_TIMESTAMP()` are unchanged. `SOURCE_TIME_ZONE` names the columns and views written in the zone, the PostgreSQL clock defaults and views carried as written (clock arithmetic, for one), and the `SET TIME ZONE` statement for the application; it is advisory when the zone cannot be told, or for a PostgreSQL source in UTC with a role whose own zone differs.
-- **MySQL views under a source zone other than UTC return MySQL's rows whatever zone the Aurora DSQL session runs in.** `NOW()`, `CURDATE()`, `CURTIME()` and `SYSDATE()` (now translated) read the zone's clock, compared with a `TIMESTAMP` column as the instant they name there, and `FROM_UNIXTIME()` and a `TIMESTAMP`'s date, time and text (`DATE()`, `HOUR()`, `DATE_FORMAT()` ...) are read in the zone, also through another view. A `TIMESTAMP` compared with a `DATETIME` column or a date string still follows the session's zone. PostgreSQL views are carried as written.
-- **A source time zone named by a tzdata link is written as the zone it links to** — `US/Eastern` as `America/New_York`, `Asia/Calcutta` as `Asia/Kolkata`, `Japan` as `Asia/Tokyo` — in clock defaults, MySQL views and the `SET TIME ZONE` advice, and so is a literal link in a MySQL view's or Query Converter statement's `CONVERT_TZ()`, so the converted SQL does not depend on the target knowing the old names; `SOURCE_TIME_ZONE` quotes the source's own name. `CONVERT_TZ(..., 'CET')`, and `MET`, `EET` or `WET`, now keeps the zone's daylight saving, where Aurora DSQL read the name as a fixed abbreviation (`CET` +01:00 all year).
-- **Full Load now writes a zero or invalid MySQL date as the bundled CDC connector writes it instead of quarantining the row, and Validation compares the source the same way.** A zero date (`'0000-00-00'`, or a zero year, month or day) becomes NULL where the column allows NULL, otherwise the column's literal DEFAULT or `1970-01-01`; a day the month does not have (`'2020-02-31'`, stored under `ALLOW_INVALID_DATES`) becomes `1970-01-01`, and the zero `TIMESTAMP` `1970-01-01 00:00:00` UTC. Each table that held any gets one WARNING line in the activity log with the counts per column, and a table that differs from the source only in such values validates as a match. Such a value in a primary-key or unique-index column is left as stored (mapped, different rows would fall onto one key), so its row is still quarantined (`22008`) and Validation reports it: correct those rows on the source before the Full Load. The new `ZERO_DATES` finding (MANUAL) flags a source whose `sql_mode` or a zero DEFAULT lets such dates in, and lists the date columns, the key and unique columns, a count query per table and the application SQL to change (`deleted_at = '0000-00-00 00:00:00'`, `deleted_at = 0`).
-- **A PostgreSQL table whose primary key has a column of a type CDC cannot carry is now held by the CDC prerequisite check "Every column's type can be carried by CDC"** (an `isn` type, pgvector's `vector`, `tsvector` ...), in Full load + CDC before its Full Load, and Evaluation's `CDC_UNCARRYABLE_COLUMN` says why. CDC left that column out of each change's key: with a composite key every DELETE removed all the target rows that shared the other key columns, with nothing dead-lettered, and inserts and updates were dead-lettered. Leave such a table out and migrate it in a separate Full load only migration, or change the column's type on the source; a table whose primary key you change in Schema Conversion to one without that column is not held.
-- **A session saved by a later version is now restored without the fields this version does not know, instead of being discarded** (after an image rollback, for example); the log names the fields left out, never their values. v0.1.574 and earlier still discard such a session (see the upgrade notes).
+- **For a source not in UTC, clock defaults on date and time columns without a time zone are written in its zone, and MySQL views return MySQL's rows (`SOURCE_TIME_ZONE`, MANUAL).** Have the application run the `SET TIME ZONE` it gives on every connection.
+- **tzdata link names (`US/Eastern`) are written as the zone they link to, and `CONVERT_TZ()` naming `CET`, `MET`, `EET` or `WET` keeps daylight saving.**
+- **Full Load writes a zero or invalid MySQL date as CDC does instead of quarantining the row, and Validation compares it the same way (`ZERO_DATES`, MANUAL).** One in a key or unique column still quarantines its row: correct it on the source first.
+- **The CDC prerequisite check holds a PostgreSQL table whose primary key has a type CDC cannot carry (its deletes could silently remove other rows);** migrate it in a separate Full load only migration.
+- **A session saved by a later version is restored without its unknown fields instead of being discarded.**
 
 ### Fixed
 
-- **A MySQL source whose `sql_mode` has `ANSI_QUOTES` no longer has its views converted into string constants.** The tool's MySQL source sessions inherited the source's GLOBAL `sql_mode`, so under `ANSI_QUOTES` a view body was read with double-quoted names, which the conversion took for strings (`"orders"."id"` became `'orders'.'id'`, graded AUTO with no warning), `SHOW GRANTS` was misread (`SOURCE_VISIBILITY` could report gaps that do not exist), and `PAD_CHAR_TO_FULL_LENGTH` padded `CHAR` values in Full Load and in Validation's checksums. Every MySQL source session now runs `SET time_zone = '+00:00', sql_mode = 'ALLOW_INVALID_DATES'` (a session setting; nothing is written to the source); `ALLOW_INVALID_DATES` keeps a table whose key holds a day the month does not have readable.
-- **MySQL clock defaults that failed the table's `CREATE TABLE` now convert:** `DEFAULT (CURTIME())` on a `DATETIME`, `TIMESTAMP`, `DATE`, `TIME`, `CHAR`, `VARCHAR` or `TEXT` column, and `NOW(n)` / `CURRENT_TIMESTAMP(n)` on a `TIMESTAMP(n)`, `DATE` or `TIME` column, also before `+ INTERVAL`. A clock default on a `CHAR`, `VARCHAR` or `TEXT` column now stores the text MySQL stores, in its format and the source's zone, where it stored PostgreSQL's text of the clock in UTC, too long for a `VARCHAR(20)`. `DATETIME DEFAULT (CURRENT_TIMESTAMP + INTERVAL 30 DAY)` keeps the interval it silently lost, and clock arithmetic in a composite unit (`HOUR_MINUTE`) or with a fractional amount is dropped with a note instead of failing the `CREATE TABLE` or being written with another meaning.
-- **A MySQL view or Query Converter statement that compares a date with the zero date or a day the month does not have is now MANUAL** (`VIEW_NOT_CONVERTED` for a view), with a note naming the literal, instead of AUTO with SQL that Aurora DSQL rejects (a view's `CREATE VIEW` at apply: `22008`, or `42883` for `deleted_at = 0`). It covers `=`, `<>`, `<`, `>`, `IN`, `BETWEEN`, `CASE`, `NULLIF`, `GREATEST` / `LEAST`, `DATE '...'` / `TIMESTAMP '...'` literals and the number 0; the note suggests `IS NULL` or the value Full Load wrote.
-- **A MySQL view that reads another view now converts with that view's column types**, as one over a table does: `LENGTH()` of a binary column, a `CHAR` column's padding and a binary `LIKE` through it convert as they do over the table, with fewer MANUAL notes in Evaluation and Schema Conversion.
-- **Validation now pages through a MySQL table whose one-column `DATE` or `DATETIME` primary key holds a day the month does not have.** It re-read the table from the first page, then checksummed it in one whole-table statement with a WARNING, which on a large table could outlast the stall window.
-- **Full Load counts every quarantined row of a table whose primary key is not an integer or a UUID, or that has none.** All of such a table's quarantined rows were counted as one, in its count and in the error and activity logs, so the quarantine cap (1,000 rows), which stops a table with a systematic data error, never stopped such a table; it now does.
-- **PostgreSQL foreign keys keep `MATCH FULL`, `DEFERRABLE` / `INITIALLY DEFERRED`, a deferrable key's `RESTRICT`, and the column list of `ON DELETE SET NULL (col, ...)` / `SET DEFAULT (col, ...)`.** They were re-created `NOT DEFERRABLE MATCH SIMPLE`, and without the list (since v0.1.432; earlier versions wrote `NO ACTION`), so after cut over a transaction that wrote a child before its parent was refused, a partly NULL key the source refuses was accepted, and deleting a parent row set every key column where the source sets only the listed ones. Orphan counts now treat a partly NULL `MATCH FULL` key as an orphan, `FK_PRESERVED` and the Schema Conversion note name the clauses kept, and excluding one column of a composite `MATCH FULL` key warns that its validation fails and later writes are refused (`23503`). MySQL keys are unchanged.
-- **A PostgreSQL 18 `NOT ENFORCED` foreign key is no longer created, and a database with a `FOREIGN KEY ... PERIOD` can be evaluated.** A `NOT ENFORCED` key was created on Aurora DSQL and enforced there, refusing writes the source accepts; it is now listed under `PG_FK_NOT_ENFORCED`, which needs no action. A `PERIOD` key made Evaluation fail for the whole database; Aurora DSQL has no `PERIOD`, so such a key is not created, and an enforced one is graded `PG_FK_PERIOD` (MANUAL): enforce it in the application.
-- **A PostgreSQL foreign key that references a partitioned table is listed and created once, against the parent.** The copies PostgreSQL keeps for each partition were listed in `FK_PRESERVED` and added too, against partitions Aurora DSQL never gets, and each failed in the foreign-key pass.
-- **PostgreSQL `UNIQUE ... NULLS NOT DISTINCT` is kept, and an `EXCLUDE` constraint's index is no longer created as a plain index that enforces nothing.** Without `NULLS NOT DISTINCT` (PostgreSQL 15+) the target accepted any number of rows with a NULL key that the source refuses; excluding a column of such an index now warns that the NULLs collide (`23505`). An `EXCLUDE` constraint, which Aurora DSQL rejects, is now graded `PG_EXCLUSION_CONSTRAINT` (MANUAL), with advice to enforce it in the application, and its index no longer takes one of the table's index slots.
-- **A PostgreSQL 18 column whose `NOT NULL` was added `NOT VALID` is created without `NOT NULL`, so its NULL rows load instead of being quarantined on every Full Load** (`PG_NOT_NULL_NOT_VALID`, MANUAL). Aurora DSQL cannot add the `NOT NULL` later: to keep the rule, give those rows a value, `VALIDATE` the constraint on the source and re-run Evaluation before Schema Conversion applies the table.
-- **Evaluation's `CDC_UNCARRYABLE_COLUMN` and the CDC prerequisite check "Every column's type can be carried by CDC" now name the PostgreSQL types the bundled CDC connector leaves out of the change event**, which they took for carried (a MANUAL finding in Evaluation; in the check a warning, except for a key column, above): extension types other than `citext`, `hstore`, `ltree`, `isbn`, `geometry` and `geography` (pgvector's `vector` / `halfvec` / `sparsevec`, `cube`, `seg`, the other `isn` types, `lquery` / `ltxtquery`), `pg_lsn`, `jsonpath`, `xid` / `xid8`, the `reg*` types, `txid_snapshot` / `pg_snapshot`, `cid` / `tid` / `aclitem`, multiranges, your own composite and range types, arrays of these and domains over them (the check reads them from the catalog; Evaluation misses a few, such as an array of your own composite type). Under CDC such a column got NULL, or its DEFAULT, in each row CDC inserted and stayed stale on update, with nothing dead-lettered (a `NOT NULL` one with no DEFAULT had every insert and update refused, `23502`). `PG_UNSUPPORTED_TYPE` now says CDC cannot carry such a column, whatever its type on Aurora DSQL.
-- **A pgvector `vector` / `halfvec` column remodelled to `jsonb` now validates.** Validation compared its text, `[1,2,3]` on the source and `[1, 2, 3]` on the target, so every non-NULL row mismatched and the CHECKSUM held cut over. `PG_UNSUPPORTED_TYPE` now advises `vector` / `halfvec` (`jsonb` or `text`) and `sparsevec` (`text`) by name, also when pgvector sits in a schema off the search path, where it gave the advice for a user-defined type.
+- **MySQL source sessions no longer inherit the source's GLOBAL `sql_mode`, which under `ANSI_QUOTES` turned views into string constants.**
+- **MySQL clock defaults that failed `CREATE TABLE` now convert, one on a text column stores MySQL's text, and `+ INTERVAL` is no longer silently lost.**
+- **MySQL views and Query Converter statements comparing a date with a zero or invalid date are MANUAL (`VIEW_NOT_CONVERTED` for a view), not broken AUTO; a view over a view uses that view's column types.**
+- **Validation pages through a MySQL table whose date key holds an invalid day, and the 1,000-row quarantine cap stops a table without an integer or UUID key.**
+- **PostgreSQL foreign keys keep `MATCH FULL`, `DEFERRABLE` and the column list of `SET NULL (col, ...)`, one to a partitioned table is created once, a PostgreSQL 18 `NOT ENFORCED` one is no longer created (`PG_FK_NOT_ENFORCED`), and a `PERIOD` one is not created and no longer fails Evaluation (`PG_FK_PERIOD`, MANUAL).**
+- **PostgreSQL `UNIQUE ... NULLS NOT DISTINCT` is kept, and an `EXCLUDE` constraint is graded `PG_EXCLUSION_CONSTRAINT` (MANUAL) instead of becoming a plain index.**
+- **A PostgreSQL 18 `NOT NULL` added `NOT VALID` is left off so its NULL rows load (`PG_NOT_NULL_NOT_VALID`, MANUAL);** to keep it, fill those rows, `VALIDATE` it on the source and re-run Evaluation.
+- **`CDC_UNCARRYABLE_COLUMN`, `PG_UNSUPPORTED_TYPE` and the CDC prerequisite check flag the PostgreSQL types CDC leaves out of change events.**
+- **A `vector` / `halfvec` column remodelled to `jsonb` validates instead of mismatching every non-NULL row.**
 
 ### Upgrade notes
 
-- **Re-run Evaluation, then Schema Conversion.** A saved session shows none of the new settings or findings (`SQL_MODE`, `ZERO_DATES`, `EXPLICIT_DEFAULTS_FOR_TIMESTAMP`, `AUTO_INCREMENT_STEP`, `SOURCE_TIME_ZONE`; for PostgreSQL also `PG_EXCLUSION_CONSTRAINT`, `PG_TEMPORAL_KEY`, `PG_DEFERRABLE_KEY`, `PG_FK_NOT_ENFORCED`, `PG_FK_PERIOD`, `PG_NOT_NULL_NOT_VALID` and the wider `CDC_UNCARRYABLE_COLUMN`) until Evaluation is re-run; readiness scores can drop where they apply, and the CDC prerequisite check can hold a PostgreSQL table it passed before. A MySQL source whose `sql_mode` has `ANSI_QUOTES` must re-run both, as its stored view bodies were read with double-quoted names. A target script you edited keeps its own text, clock defaults and foreign keys included.
-- **A target that an earlier version applied keeps what it created; fix by hand what applies to you.** Drop an `EXCLUDE` constraint's plain index (it still counts toward the table's index limit). Check the target for rows that repeat a NULL key of a unique index the source declares `NULLS NOT DISTINCT` (they fail the build), then recreate the index. Drop a foreign key that lacks its `MATCH FULL` or `DEFERRABLE` clause or its `SET NULL (col)` / `SET DEFAULT (col)` list, then click *Apply foreign keys* on the Data Migration step (at cut over for a CDC migration): a key whose name already exists counts as applied. Drop a PostgreSQL 18 `NOT ENFORCED` key, which Aurora DSQL enforces and the tool no longer counts as its own. Set each clock default Schema Conversion now writes differently with `ALTER TABLE ... ALTER COLUMN ... SET DEFAULT`, and re-apply each view it now writes differently: for a source not in UTC, the clock defaults `SOURCE_TIME_ZONE` lists as written in the zone and the MySQL views that read the clock or a `TIMESTAMP`; for any source, also a clock default on a `CHAR`, `VARCHAR` or `TEXT` column or a `DATETIME` one with `+ INTERVAL`, and a view whose `CONVERT_TZ()` names `CET`, `MET`, `EET` or `WET`.
-- **Reload a MySQL table whose rows an earlier version quarantined for a zero or invalid date: the upgrade does not load them.** A row whose primary-key or unique-index column holds such a date is quarantined again.
-- **For a source not in UTC, have the application run `SET TIME ZONE` on every Aurora DSQL connection, or write the zone explicitly.** `SOURCE_TIME_ZONE` gives the statement (`SET TIME ZONE 'America/New_York'`, or `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE` for a fixed offset). An Aurora DSQL session runs in UTC, so without it the application's own `NOW()` and `CURRENT_DATE`, and a `TIMESTAMP` compared with a `DATETIME` in a converted view, follow UTC.
-- **A MySQL row holding a day the month does not have stops CDC at the first change to it, in any table, migrated or not, and correcting it is such a change.** Correct those rows before CDC's start point is recorded (before the Full Load in Full load + CDC, before Start CDC in CDC only); if you correct them later, Re-run Full Load choosing Drop & reload before Start CDC. A CDC that already stopped there needs a newer start point.
-- **Rolling the image back to v0.1.574 or earlier discards a session saved after Evaluation ran on this version** — every MySQL session, and a PostgreSQL one that recorded the source's `TimeZone` or any of the new key, index or column flags. The older version starts it fresh, without its Evaluation, edited target scripts, exclusion rules or links to the Full Load job and the CDC stack, and its next save overwrites the saved one: re-run Evaluation and Schema Conversion there.
-- **App stack: an image-only update is enough.** The template changed only its default image; there is no IAM change, and the sink plugin is unchanged (v54), so no CDC infrastructure redeploy is needed. Finish or stop running jobs first: the task replacement ends them.
+- **App stack: image-only update, no IAM change; no CDC infrastructure redeploy (sink plugin v54).** Finish or stop running jobs first.
+- **Re-run Evaluation, then Schema Conversion (a must for a MySQL source with `ANSI_QUOTES`).**
+- **A target an earlier version applied keeps what it created:** fix by hand `EXCLUDE` plain indexes, `NOT ENFORCED` keys, `NULLS NOT DISTINCT` indexes, clock defaults and views now written differently, and foreign keys missing their new clauses (drop them, then click *Apply foreign keys*, at cut over for CDC).
+- **MySQL: reload tables whose rows were quarantined for a zero or invalid date, and correct every invalid day, in any table, before CDC's start point is recorded** (its first change stops CDC; if corrected later, Drop & reload before Start CDC).
+- **Rolling back to v0.1.574 or earlier discards a session saved after Evaluation ran on this version:** re-run Evaluation and Schema Conversion there.
 
 ## v0.1.574
 
@@ -754,156 +648,61 @@ Full Load now reads and writes a large table in primary-key ranges by default, c
 
 ## v0.1.571
 
-MySQL `AUTO_INCREMENT` keys now become identity columns by default, Cut over adds foreign keys in seconds and lets Aurora DSQL validate them, and sink plugin v54 fixes CDC values that an earlier sink wrote wrong, many of them silently. A migration already under way needs the steps in the upgrade notes at the end of this entry.
+MySQL `AUTO_INCREMENT` keys become identity columns by default, Aurora DSQL validates the foreign keys Cut over adds, and sink plugin v54 fixes wrongly written CDC values.
 
 ### Evaluation and Schema Conversion
 
-- **The readiness score no longer averages blockers away.** 1,001 tables, whose last CREATE TABLE fails at apply, scored 100 (*Ready*). A database-level limit (more than 1,000 tables, 10 schemas with `public` not counted, or 5,000 views, counting what the target already holds) now shows **Blocked** and names the limit, an unsupported object turns a success band into *Unsupported objects*, and the score stays at 99 or below while any object needs work.
-- **Evaluation reports what Schema Conversion and Schema Apply would reject or change**, through Schema Conversion's own checks, so the two steps no longer disagree: a binary or `bytea` primary key (`BYTEA_KEY`), names over 63 bytes or that collide once cut (`IDENTIFIER_LENGTH`, `NAME_COLLISION`), an unconstrained PostgreSQL `numeric` (stored as `numeric(18,6)`), expression indexes, PostgreSQL partial and non-btree indexes (a hash or BRIN index made btree is only advice) and non-default collations, indexes over a type Aurora DSQL cannot index, a DEFAULT the conversion drops (`DEFAULT_DROPPED`, a MySQL zero date included), MySQL `TIME` columns (`TIME_TYPE`), and a MySQL database whose mixed-case names unquoted application SQL would no longer find (`MIXED_CASE_IDENTIFIERS`: quote them, or rename them on the source before Schema Conversion, never on the target).
-- **A name another kind of object holds on Aurora DSQL is reported before apply.** Aurora DSQL keeps a schema's tables, views and indexes in one namespace, so a table or view cannot be created in either apply mode while an object of another kind holds its name there (an earlier apply may have left one). Evaluation (*Names held on the target by another object*, in the exports too) and Schema Conversion (*Name held on the target by another object*) now name it and say how to clear it, where Schema Conversion offered a Skip or Replace that could not work.
-- **Views are graded by what their conversion does.** A MySQL view carries the conversion's own notes (`VIEW_NOT_CONVERTED`) instead of a list of eight function names, which flagged calls the conversion translates and missed the ones it leaves as written; a PostgreSQL view over a column the conversion re-types is MANUAL (`VIEW_REMODELLED_COLUMN`), naming the old and new type.
-- **PostgreSQL row-level security and standalone sequences are read.** A table with row-level security is UNSUPPORTED (`PG_ROW_LEVEL_SECURITY`): Aurora DSQL has none, so the finding shows the policies to enforce in the application and says whether the source user reads every row. A sequence no column owns is a MANUAL item (`PG_STANDALONE_SEQUENCE`) with the Aurora DSQL `CREATE SEQUENCE` that continues it (its next value read from the sequence itself, after a `RESTART` too), and a sequence several tables share names its callers. A catalog read that fails is reported (`PG_CATALOG_UNREAD`), never read as "none".
-- **Evaluation flags what CDC would lose or refuse:** PostgreSQL columns CDC cannot carry (`CDC_UNCARRYABLE_COLUMN`, in the CDC step's words), a `NOT NULL` column with no DEFAULT that CDC leaves out (every CDC insert and update of the table is then refused, `23502`), partition maintenance on a partitioned table (dropping, truncating, detaching or attaching a partition changes rows with no change event, so pause it until cut over), and MySQL `TIME` durations.
-- **Findings follow what the conversion does.** PostgreSQL enum, array, `inet`, `money`, `xml`, range and geometric columns, which Schema Conversion re-types, are MANUAL (old type → new type) instead of UNSUPPORTED, and `money` now becomes `numeric(23,4)`, which holds every amount (`numeric(18,6)` refused amounts from 10^12 up); a type with no stand-in stays UNSUPPORTED. A FULLTEXT or SPATIAL index no longer makes its table UNSUPPORTED: the index is not emitted (a FULLTEXT one became a btree that serves no `MATCH … AGAINST`), and the lost search is a MANUAL gap. A key nothing will generate (`BIGINT UNSIGNED`, composite) is a gap that counts toward effort. `NO_PRIMARY_KEY` says the tool, not Aurora DSQL, needs a primary key and names a unique index to promote; `OVERSIZED_LOB` names Aurora DSQL's 2 MiB row limit for a table with several large columns. A MySQL source that spans several databases is advice, not MANUAL work: Schema Conversion creates each database as its own schema (`db.table` becomes `schema.table`), and above 10 schemas it is the *Blocked* limit instead.
-- **A run can be cancelled and reads the source lightly.** **Cancel evaluation** stops the read at the next table (Start over cancels a running one too), a second Run is refused while one runs, and a failed or cancelled re-run keeps the previous report. Progress is shown per table (*Reading the source catalog: n of N tables*), so a large schema's read is no longer ended by the 15-minute no-progress limit (it was one silent step). The source is read in autocommit with lock waits capped at 5 seconds, so a PostgreSQL source no longer holds a share lock on every table a view reads (nor a MySQL source its metadata locks) for the whole read, and a wait that times out fails the run with a clear message. A table or view dropped and re-created during the read is read again or reported (`CATALOG_CHANGED_DURING_READ`), never left out without a word.
-- **Missing privileges are reported.** A view whose definition the source did not return is MANUAL (`VIEW_DEFINITION_UNREADABLE`), and MySQL triggers, events and routines the user cannot list are a `SOURCE_VISIBILITY` item, judged by the grants as MySQL applies them (active roles, partial revokes, the most specific database grant).
-- **Evaluation runs only on connections tested in this session.** After a restart the source password is gone, and a run failed minutes in with a driver error; Run is now disabled, with a notice, until the connections pass on Connect.
-- **The object list stays fast with thousands of objects.** A row's findings are built when it is first opened and each section shows 50 objects per page (a 5,000-object report took 25 s to draw; now under 0.1 s); the name search also matches rule ids (type `BYTEA_KEY` to list every table one fix applies to), and the exports still list every object.
-- **Every step's header shows a Next button naming the following step once the step is done**, beside Re-run, so that step opens from the top of the page; the Next button below the content stays.
-- **A report says what it describes.** Every export opens with the source (engine and address, never a credential), the target, when it was assessed and exported, the tool version and the readiness band; the file name carries the database and the export time, and the text and HTML exports list objects in the screen's order. When Connect points at another source or Aurora DSQL cluster than the one assessed, the score says so (*This report describes another source*, or *Readiness was assessed against another cluster*, whose database limits counted that cluster's objects). A refresh re-stamps the report with the source it read, and never overwrites an Evaluation that finished while it ran.
-- **A PostgreSQL table whose name contains a dot** (`orders.v2`, or even `public.orders` in `public`) is read with its own column types, identity and foreign keys (it kept `timestamptz` as `timestamp` and lost its identity).
-- **A MySQL generated column shows its expression** in the finding and the source DDL (the finding sent you to `SHOW CREATE TABLE`); the target column stays ordinary until you add the PostgreSQL expression, which Full Load and CDC then leave to Aurora DSQL in every migration type.
-- **MySQL `AUTO_INCREMENT` keys keep generating by default**, as a PostgreSQL serial or identity key already did. Full Load and CDC write the source's own ids, and the identity sync moves the sequence past them. Three things differ from `AUTO_INCREMENT`, and the conversion note says so: an explicit `NULL` or `0` for the key (leave the column out or write `DEFAULT`), `LAST_INSERT_ID()` (use `RETURNING`), and an id the application supplies, which does not advance the counter. A `TINYINT(1)` key becomes a `bigint` identity rather than a `boolean`. A `BIGINT UNSIGNED`, non-integer or composite key, and a table you switch to **Composite key**, keep no generator and are graded a gap; **Keep source PK** is stored per table.
-- **PostgreSQL generated keys:** every `serial` spelling (a cast around `nextval`, the late-binding form) keeps its identity; a `numeric` key fed by a sequence (a schema ported from Oracle) becomes a `bigint` identity instead of losing its generator, graded a loss only when its values could not fit; and a text key fed by a formatted `nextval` keeps its type, with the DEFAULT dropped and noted (it became a text identity, which Aurora DSQL rejects).
-- **Names on Aurora DSQL.** Views are created quoted and colliding index names become `<table>_<index>` (see the upgrade notes); the renamed index is the same in Schema Conversion, Full Load and the primary-key picker. Tables and views whose names agree in their first 63 bytes become placeholders that nothing creates or loads. At the 10-schema limit an existing schema counts as created, and the **Replace** confirmation names every table it drops (a name over 63 bytes was left out).
-- **PostgreSQL views, column DEFAULTs and generated expressions reach Aurora DSQL as PostgreSQL wrote them.** Re-rendering them through a SQL parser silently changed or broke some of them (a `jsonb` key cast moved onto the whole expression, `date_part` and `CURRENT_TIME` became syntax errors, a 3-argument `date_trunc` lost its time zone), all graded *Automatic*. In a view the one rewrite left is a cast to a converted enum type, which becomes a cast to text (a DEFAULT is still changed where Aurora DSQL lacks what it calls: see DEFAULTs below), and the source pane shows the true text.
-- **Views are created after the views they read**, and **Replace** drops the readers first (a view over a later-named view failed until a second apply).
-- **Indexes:** a PostgreSQL partial index keeps its predicate (it was dropped, so a partial UNIQUE index enforced over every row); an index over a type Aurora DSQL cannot index (`json`, `jsonb`, `interval`, `timetz`) is no longer emitted, and a primary key over one is UNSUPPORTED (its CREATE TABLE was rejected); a PostgreSQL enum column's indexes, a UNIQUE one included, are no longer left out.
-- **DEFAULTs:** `uuid_generate_v4()` and pgcrypto's schema-qualified `gen_random_uuid()` become the built-in `gen_random_uuid()`, the same version-4 UUID (the CREATE TABLE failed); other `uuid-ossp` generators and functions outside `pg_catalog` are dropped with a note on how to restore them; an array default on a column that becomes `jsonb` becomes `'[]'::jsonb` when empty and is dropped otherwise (the CREATE TABLE failed); a cast DEFAULT is judged by its whole type name (`0::double precision` was dropped).
-- **MySQL view functions are rewritten to what MySQL computes**, each form checked on MySQL 8.4 and PostgreSQL 17 over the same rows: `YEAR()`, `HOUR()` and the other date parts as `EXTRACT`; `STDDEV` / `VARIANCE` as the population forms (they were written as the sample ones); `CAST(x AS CHAR)` as `text` (it was `char(1)`) and `CAST(x AS UNSIGNED)` as `numeric(20)`; `CONCAT_WS` skipping NULLs and `GREATEST` / `LEAST` returning NULL for a NULL argument; `LENGTH` as bytes; `JSON_ARRAY` / `JSON_ARRAYAGG` as `JSON_BUILD_ARRAY` / `JSON_AGG`; `CONVERT_TZ` with a `'+hh:mm'` offset by that offset (PostgreSQL reads `'+09:00'` as a POSIX zone nine hours west, so `CONVERT_TZ(d, '+00:00', '+09:00')` came out 18 hours off); `DATE_FORMAT`, `STR_TO_DATE` and `FROM_UNIXTIME` formats translated specifier by specifier (`TO_CHAR` / `TO_DATE`); `NOW()`, `CURRENT_TIMESTAMP` and `CURTIME()` as the session's clock truncated to its precision, as MySQL's is (`DATE_TRUNC('second', LOCALTIMESTAMP)`); and `->>` over a literal path. A view's stored `SELECT` modifiers (`STRAIGHT_JOIN`, `HIGH_PRIORITY`, …) are left out (its CREATE VIEW failed). [Chapter 2](docs/manual/en/02-evaluation-and-schema-conversion.md) has the full list.
-- **What has no faithful form is reported, not graded Automatic:** a call left untranslated (`FIND_IN_SET`, `SUBSTRING_INDEX`, `JSON_SET`, a stored function), a format specifier with no Aurora DSQL pattern (`%U`, `%V`, …), a JSON path Aurora DSQL cannot follow, a JSON value compared or ordered, `MOD` of a `FLOAT`, and `STR_TO_DATE` over a column (Aurora DSQL raises an error where MySQL returns NULL).
-- **Numbers in a MySQL view come out as MySQL computes them.** `/` is MySQL's exact division in `numeric`, with the fraction digits MySQL keeps (truncated) and NULL for a zero divisor, as `%`, `MOD` and `DIV` are, and `AVG` of an exact value is the same division of its `SUM` by its `COUNT`; a `FLOAT` is summed and multiplied in double precision. A view MySQL merges into the query that reads it hands that query every digit; only a view MySQL materializes (`ALGORITHM=TEMPTABLE`, or one that groups, aggregates or is `DISTINCT`) stores its outputs at the scale MySQL shows. A `TINYINT(1)` (a `boolean` on Aurora DSQL) and a comparison are numbers in arithmetic and aggregates (`SUM(qty > 2)` counts rows), and a number written into a `TINYINT(1)` (`SET paid = 1`, an `INSERT`) is the boolean.
-- **Strings and dates in a MySQL view come out as MySQL reads them.** A `COALESCE`, `IFNULL`, `CASE` or `IF` MySQL makes a string is read where it stands (a number in arithmetic, a date in a date function, MySQL's text where it is shown), so `IFNULL(d, '')` no longer fails at CREATE VIEW. `STR_TO_DATE` is a `TIME`, `DATE` or `DATETIME` by its format, parsed in the session's time zone. A column whose type cannot be told (another view's) is read as text in a string function (`x || ''`) and under `LIKE` / `REGEXP` (`CAST(x AS TEXT)`). A view read from a single MySQL database (a MySQL source with **Database** set on Connect) reads that database's tables on Aurora DSQL: MySQL stores them without their database, so the view read whatever the search path found.
-- **Edited target DDL applies as written.** A comment above a statement no longer turns it into one Schema Apply refuses (and Full Load then fell back to the generated DDL without the edit's indexes), a trailing `--` comment no longer swallows the `;` the foreign-key section adds, and statements split only at real semicolons (never inside a literal, a dollar-quoted body or a comment).
-- **The primary-key picker** shows the notes of the strategy each table's stored CREATE TABLE uses (it showed the default's, such as *kept as a plain integer* beside an identity) and offers a **Composite key** leader only when it is a type Aurora DSQL can index and fits its 1 KiB key (a too-long leader stored the refusal comment as the table's only DDL, which is now dropped on restore).
+- **The readiness score no longer averages blockers away:** a database limit is **Blocked**, an unsupported object yields *Unsupported objects*, and work left caps it at 99.
+- **Evaluation flags what conversion, apply and CDC would reject or change** (`BYTEA_KEY`, `IDENTIFIER_LENGTH`, `NAME_COLLISION`, `DEFAULT_DROPPED`, `TIME_TYPE`, `MIXED_CASE_IDENTIFIERS`, `CDC_UNCARRYABLE_COLUMN`, `PG_ROW_LEVEL_SECURITY`, `PG_STANDALONE_SEQUENCE`, `VIEW_NOT_CONVERTED`, `VIEW_REMODELLED_COLUMN`). Quote mixed-case names (or rename them on the source, never the target).
+- **Single-column MySQL `AUTO_INCREMENT` keys that fit `bigint` become identity columns by default; PostgreSQL `money` becomes `numeric(23,4)`.**
+- **Views are created with quoted names, and a colliding index name becomes `<table>_<index>`.**
 
 ### Query Converter
 
-- **Statements get the same MySQL expression rewrite as views**, using the column types Evaluation read, so the two no longer disagree on an expression; a call it cannot translate, a date specifier with no Aurora DSQL pattern and a construct whose result would differ are MANUAL (`UNTRANSLATED_CALL`, `UNMAPPED_DATE_FORMAT`, `MYSQL_SEMANTICS`).
-- **Names Aurora DSQL would fold or bind differently are flagged, each read in its own scope.** New MANUAL notes: an unquoted mixed-case table or column name (`MIXED_CASE_NAME`) or result label, which comes back folded (`MIXED_CASE_LABEL`); aliases that differ only by case (`CASE_ONLY_ALIASES`); a name quoted where it is used but not where it is defined (`QUOTE_MISMATCH`); an inner alias Aurora DSQL stops at where MySQL reads past it (`SHADOWED_ALIAS`); and a `NATURAL JOIN` whose columns may match only by case (`NATURAL_JOIN_CASE`). Table aliases, CTE names and select-list aliases are resolved in the scope that defines them, so they are not flagged themselves.
-- **MySQL-only statements are MANUAL, with the Aurora DSQL form in the note.** These are a multi-table `UPDATE … JOIN` or `DELETE t FROM … JOIN` (`MULTI_TABLE_DML`); `DELETE` / `UPDATE … ORDER BY` / `LIMIT`, `INSERT IGNORE`, `REPLACE` and a `PARTITION (p)` selection (`MYSQL_ONLY_DML`, `MYSQL_ONLY_SELECT`; leaving the partition out would touch every row); an `UPDATE` whose `SET` reads a column an earlier assignment changed (MySQL assigns left to right); `GROUP BY … WITH ROLLUP`, written `GROUP BY ROLLUP (…)` for you to confirm with **Test on target** (`WITH_ROLLUP`); user variables such as `@rn := @rn + 1` (`USER_VARIABLE`); `EXPLAIN` / `DESCRIBE`; and `SET_VAR`. An `UPDATE … ORDER BY` that shifts a unique key gets the two-step rewrite in its note, and `INSERT INTO t () VALUES ()` becomes `INSERT INTO t DEFAULT VALUES`.
-- **Modifiers and hints that steer only MySQL are left out:** `HIGH_PRIORITY`, `STRAIGHT_JOIN`, `SQL_SMALL_RESULT` / `SQL_BIG_RESULT` / `SQL_BUFFER_RESULT`, `SQL_NO_CACHE`, `LOW_PRIORITY`, `QUICK`, `DELAYED` and optimizer hints (they were read as a column alias, or failed to parse). `SQL_CALC_FOUND_ROWS` is MANUAL (`FOUND_ROWS()` has no Aurora DSQL form), and `SQL_CACHE` is left as written where MySQL 8 reads it as a column name and reported as MySQL 5.7's modifier elsewhere.
-- **`HAVING` and `GROUP BY` are read as MySQL reads them**, in views too: an alias in `HAVING` is written in as its expression, a bare `GROUP BY` name is a `FROM` column first, a `HAVING` with no `GROUP BY` and no aggregate is the row filter it is in MySQL (a `WHERE`), and `ANY_VALUE(x)` where nothing groups is `x`. Where MySQL could read a name either way, the statement is MANUAL and the note names both readings.
-- **`SELECT … FROM DUAL` loses its `FROM`** (Aurora DSQL has no `dual` table), while a backquoted `` `dual` `` is a real table and keeps it.
-- **The converter no longer fails on its input.** An unexpected error is a MANUAL result, and an unterminated string or backquote is a parse error; both escaped the Convert button.
+- **Statements get the views' MySQL rewrite and new MANUAL notes** (`UNTRANSLATED_CALL`, `UNMAPPED_DATE_FORMAT`, `MYSQL_SEMANTICS`, `MIXED_CASE_NAME`, `MIXED_CASE_LABEL`, `CASE_ONLY_ALIASES`, `QUOTE_MISMATCH`, `SHADOWED_ALIAS`, `NATURAL_JOIN_CASE`, `MULTI_TABLE_DML`, `MYSQL_ONLY_DML`, `MYSQL_ONLY_SELECT`, `WITH_ROLLUP`, `USER_VARIABLE`).
 
 ### Full Load
 
-- **A MySQL `ENUM` or `SET` primary-key column is paged in the order MySQL sorts it.** MySQL orders an `ENUM` by member number and a `SET` by its bitmask, but the cursor compared labels as text, so rows were skipped at page boundaries with no error. A key led by an `ENUM` is now read one member at a time, a later `ENUM` by the members after the cursor's, and a `SET` by `CAST(col AS UNSIGNED)`; the members are read from the live catalog when each table starts, and a member list that cannot be read exactly, a value outside it or two members the collation calls equal stop the table instead of loading it with rows missing ([§3.2](docs/manual/en/03-full-load.md#32-streaming-export--bounded-memory-at-any-table-size)).
-- **A PostgreSQL composite key is paged by a row-value comparison its primary key serves**, so a page no longer re-reads the key from its start (2M rows took 32.8 s, each 250k rows slower than the last; now 5.2 s).
-- **Every MySQL source session reads at `REPEATABLE READ`.** MySQL ignores `START TRANSACTION WITH CONSISTENT SNAPSHOT` below that level, so on a `READ-COMMITTED` source each table's read, the start point and Validation's per-table reads were not one consistent snapshot: a row whose key changed during the read was copied twice or not at all, with equal row counts. Each is now one snapshot whatever the source's setting (the upgrade notes say what that costs a `READ-COMMITTED` source).
-- **MySQL `FLOAT`, `TIME` and `BIT` key columns.** A single-precision `FLOAT` key column followed by another key column now stops a table that needs more than one page, with the remedy (`DOUBLE` or `DECIMAL` on the source, or another primary key): MySQL returns the value rounded to 6 significant digits, so the cursor passed the rest of that value's rows by (`(f FLOAT, n INT)` read 10 of 20 rows). As the last or only key column, a `FLOAT` loads as before: the rows a page starts with that read back as its cursor are skipped (they are loaded already, or Aurora DSQL would hold them as the same key). A PostgreSQL `real` key column's cursor is bound as text, which PostgreSQL reads as the stored value, so such a key is paged exactly too: a `real` followed by another key column could pass the rest of a value's rows by with no error. A `TIME` key (negative values included) and a `BIT` key are bound as the duration text and the integer MySQL compares exactly; a negative `TIME` was sent an hour early and a `BIT` as a string, so such a table could loop without end.
-- **No load runs beside a live CDC stream.** While CDC streams, **Retry unfinished tables**, **Reload specific tables**, a table's **Reload** and their confirm dialog say *Stop CDC first (CDC step → Stop CDC), reload, then Start CDC again*, and the dialog no longer offers *Re-run anyway (CDC is live)*. While a Start CDC, Stop CDC or Delete CDC infrastructure runs, every Full Load action waits for it, **Re-run all tables** and Start / Re-run Full Load included, and Start CDC waits while a Full Load runs. A load beside the sink inserts only the rows missing on the target, so a row the source deleted during the copy could come back after CDC applied the delete, an extra row that only a COUNT or CHECKSUM shows.
-- **A large MySQL table can be read in parallel ranges on Full load + CDC.** With *Reader shards per large table* and *Tables in parallel* above 1, a large table with an integer leading key column is split into primary-key ranges, each read from its own snapshot, when the run has a binlog start point: CDC from that point, taken before any read, replays every change and corrects the rows that changed between the snapshots. A table with a unique key that does not include the leading column (a `UNIQUE (email)`) keeps one reader, a lost source connection fails the range instead of re-reading it (**Retry unfinished tables** loads the table again), and the activity log and the table list say which tables were read in parts. Every route that would take such a table out of CDC's replay is refused until it is reloaded with one reader, and a Retry or Reload that reads it with one reader, like every **Re-run Full Load** or **Re-run all tables**, drops and reloads it (no Append is offered), so rows read in parts never stay without CDC's replay ([§3.8](docs/manual/en/03-full-load.md#38-parallel-loading)).
-- **Drop & reload keeps the views over a reloaded table.** It drops the views that read the table, and the views over those, readers first, re-creates them in dependency order as Schema Apply ran them (an edited view and its helper views included), and logs a view it could not re-create; a reload no longer drops and re-creates another schema's view that reads a table of the same name.
-- **A MySQL `TIME` remapped to `interval` or `text` is written as the CDC sink writes it** (`[-]HH:MM:SS[.f]`, hours not capped), so the remap the tool recommends for durations passes Validation, and exactly `24:00:00` is written into a `time` column instead of failing the table.
-- **The Full Load record is no longer pushed out by other runs.** Every Evaluation and Validation run was saved like a load and counted toward the 100 finished jobs the app keeps after a restart, so enough of them pushed out the Full Load record and the start point Start CDC needs; they are no longer saved.
-- **The Data Migration step no longer converts the whole schema on every refresh.** Its foreign-key card counted the keys by converting every table on each 1.5-second Full Load poll (about 2.9 s at 1,000 tables); the count is now kept until the schema, the selection, the foreign-key choice or an edit changes.
+- **MySQL `ENUM`, `SET`, `TIME`, `BIT` and PostgreSQL `real` keys are paged exactly**; a key that cannot be paged exactly stops its table, with the remedy.
+- **MySQL source sessions read at `REPEATABLE READ`**, which grows History List Length on a write-heavy `READ-COMMITTED` source during large reads.
+- **No load runs beside a live CDC stream:** Stop CDC, reload, then Start CDC again.
+- **Full load + CDC can read a large MySQL table in parallel ranges** (*Reader shards per large table* and *Tables in parallel* above 1); it cannot leave CDC until reloaded with one reader (see Known issues).
 
 ### CDC
 
-- **Sink plugin v54** (Delete CDC infrastructure, then Deploy CDC infrastructure, to get it; see the upgrade notes). The sink of 0.1.568–0.1.570 (v53):
-  - stopped its task at the first PostgreSQL `timestamptz` `infinity`, so every table that task served stopped, stored a `timestamp` `+infinity` as the year 294247, and dead-lettered `-infinity` and a `date` infinity. These are now written as Aurora DSQL's own `infinity` / `-infinity`, as Full Load writes them, from streamed and snapshot rows alike, and a value the sink cannot convert dead-letters only its own row, naming the column, instead of stopping the task;
-  - wrote a MySQL `DATETIME` or a PostgreSQL `timestamp` / `timestamptz` before 1582-10-15 some days off, and a date from 1582-10-05 to 1582-10-14 ten days later, with no dead letter (on a key column the update added a second row). Timestamps are now bound in the proleptic calendar at UTC and dates as dates, whatever the worker's time zone, so they land exactly;
-  - wrote every MySQL `DATE` or PostgreSQL `date` remapped to `text` or `varchar` in Schema Conversion with a time-zone suffix (`2024-01-01 +00`). It is now written `2024-01-01`, as Full Load writes it, and a `DATE` key remapped to `text` dead-letters its delete (`42883`) instead of matching nothing;
-  - could stop committing on large JSON values: it counted a JSON value (MySQL `JSON`, PostgreSQL `json` / `jsonb`, an array written as `jsonb`) as a few bytes, so a fetch of about 140 documents of 100 KiB each became one statement over Aurora DSQL's 10 MiB message limit, retried forever and never dead-lettered, and smaller documents could push a 3,000-row chunk over the 10 MiB transaction limit (`54000`), which it then replayed one row per transaction. A JSON value now counts at its size against the sink's 8 MiB byte budget per transaction;
-  - dead-lettered every row while Aurora DSQL refused to open a connection (`28xxx`, `53300`, `53400`: its IAM token, too many connections, the connection rate), and stopped its task when it could not sign an IAM token (`08001`). Both are now retried, with a newly signed token, and the CDC step's stall notice names the first three;
-  - wrote a PostgreSQL `point` as bytes instead of its `(x,y)` text, and a float array element at a power of two with other digits than Full Load's; dead-lettered a MySQL `TIME` outside one day as if the column type had changed; and scanned the whole table for each delete of a `numeric` key that this version's Schema Conversion makes a `bigint` identity. Now a `point` and such an element are written as Full Load writes them, a `TIME` outside one day is bound as an interval (a column remapped to `interval` stores it, a `time` column refuses it by name), and such a key is bound as an integer, so a delete is served by the primary key.
-- **MySQL years 0–99 are kept** (the CDC stack template sets `enable.time.adjuster` to `false`; the next Start CDC applies it).
-- **Documented: a PostgreSQL snapshot shifts some old dates, with any sink plugin.** The rows a Debezium snapshot copies (every CDC only Start, a re-snapshot, a Manual start point) are read through JDBC, so a `date` or `timestamp` from 1582-10-05 to 1582-10-14 lands ten days later, a BC value loses its era and a `timestamptz` before 1582-10-15 lands days off. Migrate such tables with Full load + CDC (its slot hand-off takes no snapshot) and validate them with CHECKSUM.
-- **Documented: CDC carries a PostgreSQL 17+ `interval` `infinity` as a zero interval** (`00:00:00`), with no dead letter, while Full Load quarantines the row; only a CHECKSUM shows it (the manual said such a value was never changed). Remodel infinite intervals, to a finite sentinel for example, before CDC starts.
-- **A table list too long for CloudFormation is caught first.** **Deploy CDC infrastructure** and **Start CDC** refuse a capture whose per-table list does not fit one 4,096-byte parameter before any upload or stack call (it failed late with a bare `ValidationError`, on Full load + CDC possibly after the whole load). Deploy judges its partition plan on the row estimates the Full Load recorded or, without them, on the source's own estimates, read at the click before any AWS call; until then the form warns *Possibly too many tables for one CDC pipeline*. Start CDC judges the two lists it sends, and before a Full load + CDC load the Full Load step warns and names the load-then-untick route ([Chapter 6 §6.2](docs/manual/en/06-limitations.md#62-migration-process-limits)).
-- **Generated columns:** CDC leaves out every column the applied DDL makes `GENERATED`, by one rule for the capture, the exclusion preview and the deployed-stack check (a column made `GENERATED` in Schema Conversion was captured, so every change of its table was dead-lettered with `428C9`), and captures a column edited back to ordinary. Start CDC refuses, naming the columns, when those differ from the ones the Aurora DSQL table computes, and a rejected write of a generated column (`428C9`) is a drift kind of its own with the `ALTER COLUMN … DROP EXPRESSION` repair.
-- **PostgreSQL columns CDC cannot carry:** `box`, `circle`, `line`, `lseg`, `path`, `polygon` and `tsquery` (scalars and arrays) are named too, as they arrive NULL; a `NOT NULL` column with no DEFAULT that CDC leaves out is reported as refused (`23502` on every insert and update), with dropping its `NOT NULL` before applying as the remedy; and a `NOT NULL` `bit(n)[]` column, or a domain over one, which stops the source connector for every captured table, is a required failure of *Every column's type can be carried by CDC*.
-- **MySQL: `binlog_row_value_options=PARTIAL_JSON` fails *Binary log uses ROW format with full row image*.** MySQL then logs a JSON update as a diff CDC cannot apply, so those updates were lost (and Validation leaves JSON out of its checksum). Clear it, then reboot the source or recycle the application's connection pools: connections opened before the change keep logging partial updates.
-- **The CDC monitor shows the high-water mark of a table keyed by a MySQL `BIGINT UNSIGNED`** (`numeric(20,0)` on Aurora DSQL); it showed "–".
+- **Sink plugin v54 fixes values the v53 sink mishandled**, such as PostgreSQL `infinity`, timestamps before 1582-10-15 and large JSON.
+- **Deploy CDC infrastructure and Start CDC refuse a capture too large for CloudFormation** (about 80–160 tables; untick unneeded ones), and Start CDC refuses mismatched generated columns.
+- **Required prerequisites now fail on MySQL `binlog_row_value_options=PARTIAL_JSON`** (clear it, then reboot the source or recycle connection pools) **and on a PostgreSQL `NOT NULL` `bit(n)[]` column.**
+- **Documented:** a PostgreSQL snapshot shifts some values before 1582-10-15 (use Full load + CDC), and CDC turns a PostgreSQL 17+ `interval` `infinity` into zero (remodel it first).
 
 ### Validation
 
-- **A table with a composite primary key is counted and checksummed in pages.** It was read in one whole-table statement per side, which on a large table runs past Aurora DSQL's 300-second transaction limit, so it could never be compared. Each side now reads its own rows in its own key order, at most 5,000 rows per statement on Aurora DSQL, and the totals are compared; on Aurora DSQL each page reads one range of the primary key per key prefix (`k0 = … AND k1 > …`, then `k0 > …`), since it serves a row-value comparison only as a filter from the key's first row, and in CHECKSUM mode one paged read gives both the count and the checksum ([§5.1](docs/manual/en/05-validation.md#51-what-it-compares)).
-- **Aurora DSQL is paged by the primary key it holds**, read for each table, so a table re-keyed in Schema Conversion is counted by its new key; paging by a key the target does not keep unique could skip a duplicate at a page boundary and report a false MATCH.
-- **Keys that were paged wrong are paged exactly:** a one-column MySQL `ENUM` or `SET` key (its checksum read part of the table), a one-column `FLOAT` / `real` key (each page's last key came back rounded and the next page read that row again: a false MISMATCH on identical data, or a false ROW_COUNT MATCH when as many rows were missing), and MySQL `TIME` and `BIT` keys (a one-column `TIME` key's checksum never ended, and a one-column `BIT` key gave a false MISMATCH). On Aurora DSQL and a PostgreSQL source a page's last key now comes back as text, read back in the column's own type, and a MySQL cursor is bound as MySQL compares it.
-- **Pages fail closed in bounded time.** The source's `COUNT(*)` is read before its pages, and pages that read more rows, end on another count or do not move past their cursor stop at once: a PostgreSQL source's table is then an error, never a match, and a MySQL source's checksum falls back to one exact statement (the log says why). A MySQL key with a single-precision `FLOAT`, descending or prefix part is checksummed in one statement, which reports no progress while it runs.
-- **The orphan check runs per foreign key.** A key whose parent table is not on Aurora DSQL is reported as not checked and changes no verdict; any other failure marks only that table not matched, names every failed key, and the run goes on (the first failure ended the whole run with no report). A table whose comparison matched but whose orphan check could not run reads *orphan check could not run*, and How to recover offers nothing to backfill for it.
-- **Stops and dropped sessions:** a Stop takes effect within one page (it waited for the table to finish); a session the server ends (`57P01`–`57P03`) is reconnected and the statement re-run; an Aurora DSQL statement limit (`54000`, `53200`) is reported at once instead of the scan being run a second time (two 300-second waits); and a table with no primary key that reaches the 300-second limit gets a hint.
-- **MySQL `TIME` compares exactly.** A `TIME` is rendered with `TIME_FORMAT` (`DATE_FORMAT` turned `24:00:00` into the next day's `00:00:00`), and a `TIME` remapped to `interval` or `text` is compared as signed microseconds on both ends.
-- **PostgreSQL: one table's failed read no longer fails the tables after it.** Each table is read in its own savepoint (every later table failed with `25P02`), and a dropped connection fails each remaining table with its own error.
+- **Composite-key tables are compared in pages, and `ENUM`, `SET`, `FLOAT`, `real`, `TIME` and `BIT` keys are paged exactly.**
 
 ### Cut over
 
-- **Foreign keys are added first and validated after.** The pass counted every child table's orphans before each `ADD CONSTRAINT … NOT VALID`, a scan of every child inside the write freeze (15 keys over 15.5M child rows took 8 to 28 minutes). **Apply foreign keys** now adds each key `NOT VALID` once its parent's unique index is valid, reading no row, so the keys are in place within seconds and refuse every new write that would break them; it then submits `ALTER TABLE ASYNC … VALIDATE CONSTRAINT` per key. The verdict is Aurora DSQL's (the job in `sys.jobs`, and `pg_constraint.convalidated`), kept with the session and read back in the background, so a re-render, a Validation re-run or an app restart keeps it ([§10.3](docs/manual/en/10-conclusion.md#103-the-cut-over-switching-your-application-to-dsql)).
-- **A key that fails validation stays in place, `NOT VALID`,** and the screen shows Aurora DSQL's details (without the key values they quote), how many rows break it and a query that lists them; fix them on Aurora DSQL in batches of at most 3,000 rows per transaction, then click **Validate again**. A key whose parent side is not fully on Aurora DSQL by design (an excluded referenced column, a parent or child outside the migration) is still counted before it is added and skipped with a note when rows break it. On Full load only, **Apply foreign keys** on the Data Migration step works the same way.
-- **What I've cut over to DSQL waits for.** It waits for exactly the keys **Apply foreign keys** adds to be in place, and, for a MySQL source with CDC, for the keys CDC can leave orphans behind for to validate: a key whose `ON DELETE` or `ON UPDATE` is `CASCADE`, `SET NULL` or `SET DEFAULT` (InnoDB applies those without writing them to the binary log), or a key on a text column MySQL matches more loosely (a case-insensitive collation, or a PAD SPACE one such as `utf8mb4_bin` on a `VARCHAR`). The two holds have their own choices, **Cut over without enforced foreign keys** and **Cut over without this check**, and lifting one does not lift the other. It trusts only a read of the keys taken after the latest Validation, and a CDC start, a reload or Start CDC's **Remove foreign keys** clears the last apply, so apply the keys again after the final drain.
-- **Keys are named as Aurora DSQL stores them.** An unquoted constraint name is read in lower case (`FK_Orders_Cust` is `fk_orders_cust`), and a key added without a name gets the name PostgreSQL gives it (`orders_cid_fkey`), so applying it again finds it instead of adding a second copy.
-- **The orphan count resumes page by page.** Run now for a key counted before it is added, or to explain a failed validation, it re-runs only the page a dropped connection, a conflict (`40001`), an ended session or Aurora DSQL's 60-minute connection limit interrupted; a large child table (above about 25–33M rows) failed it after hours, and a composite-key child is paged too. At cut over the per-key lines are filed under Validation.
-- **The identity sync reaches every migrated identity table.** **Sync identity sequences** and the final Validation advanced only the tables the last Validation compared, so a table left out of that run (its chip off under **Objects to validate**) kept a sequence below the ids CDC delivered, and the application's first insert failed with `23505`. A migrated identity table the sync did not reach is named in *Identity sequences not synced — do not cut over yet*, never shown as done, and each table synced counts as progress, so a sync of many tables is no longer ended by the 15-minute no-progress limit.
-- **An identity sequence never moves backwards or below the source's counter.** Every sync (after the load, during Validation, at cut over) restarts past both the loaded rows and the source's own next value (MySQL's `AUTO_INCREMENT`, the PostgreSQL key's sequence), and never at or below where the identity already is, so an id the source or Aurora DSQL already issued, to a row deleted since too, is not issued again. A key that is not an identity on the target gets its own notice (*No identity on the target*), and the activity log's audit line counts failures and keys with no identity.
-- **Standalone PostgreSQL sequences are in the runbook.** Before you repoint, the Cut over step lists each sequence no column owns under *Before you repoint: move standalone sequences past the source*, with the read to run on the source and the `setval` statement to run on Aurora DSQL; the acknowledgement line counts the ones left to you.
+- **Foreign keys are added `NOT VALID` in seconds and validated by Aurora DSQL;** fix a failing key's rows (at most 3,000 per transaction), then **Validate again**.
+- **I've cut over to DSQL waits for the keys to be in place**, and with MySQL CDC for orphan-prone keys (such as `CASCADE`) to validate; re-apply the keys after the final drain.
 
 ### AI assistant
 
-- **A reply ends with an answer, not with an announced look-up.** On Bedrock each step of a turn is now a look-up or the answer itself, delivered through an answer tool, so a turn can no longer stop at a plain-text "let me check …" with nothing after it; the wording-based guess that re-asked such replies, and sometimes discarded a complete answer, is gone. A model or proxy that ignores the tool choice is shown as plain text, as before.
-- **Long and interrupted replies:**
-  - a reply too long for one turn is asked for once more, shorter, or the turn says *The reply was longer than the assistant can write in one turn. Ask for one part at a time.*;
-  - an answer written beside look-ups is kept and shown, with a note, if the look-ups after it fail;
-  - with its last look-up result the model is told to answer from what it has (and to point to the Evaluation export for the rest);
-  - a reply cut inside its last code block offers neither **Use as target DDL** nor **Test rewrite on target**, which took the block before it (often the current DDL, or the query before the rewrite).
-- **Replies stay in the chat they were asked in.** Opening another object's chat while a reply streams no longer moves the answer there, a question asked meanwhile (a chat's first question, or **What's next?**) is queued and asked once, each browser tab keeps its own conversation window, and each Query Converter query and each Schema Conversion note opens its own chat.
-- **What the assistant is given is current and holds no row values.** Its Aurora DSQL facts are corrected (a table can be created without a primary key, though the tool needs one; a generated key becomes a cached identity by default; partial and expression indexes work; `json`, `jsonb`, `interval`, `timetz` and `bytea` cannot be indexed; `numeric` precision goes to 1000). Dead-letter samples and messages sent to Bedrock lose the key, the statement and PostgreSQL's echo of a value. Tool results go up to 12,000 characters and say TRUNCATED when cut (they were cut at 4,000 mid-JSON), object listings page with exact counts, and the converted DDL it reads is what Schema Conversion applies (your edits, index renames, the foreign-key choice), not a fresh default conversion.
-- **Use as target DDL adopts the reply's DDL for this object and merges it into the current target DDL.** It looked only for a query, so a reply with DDL got no button and a verification `SELECT` could be stored as the table's DDL. It now takes the last SQL block that creates this table or view and, from it, only this object's statements (its CREATE, its indexes, its foreign keys), which replace their counterparts in your edit or the generated script; the rest is kept (a reply with only the fixed CREATE TABLE no longer drops the indexes and foreign keys), and the notice says what was kept and what was not taken. The button is offered only when the click can succeed and for an object an apply path creates, the CREATE must name the object as PostgreSQL resolves it, and adopting the same reply twice changes nothing.
-- **Recovery advice follows what the Full Load step allows:** no retry or reload is offered while CDC streams or a CDC operation runs (Stop CDC, retry or reload, then Start CDC again).
-- **The disabled AI icon says why:** AI Assist is off, or Bedrock denied access (it said *Enable AI Assist* even when AI Assist was on).
+- **The assistant is no longer sent row values.**
 
 ### Deployment and docs
 
-- **App-stack template labels and comments:** the console labels of `BedrockModelArns` and `BedrockModelId` say the IAM scope is any Anthropic model unless `BedrockModelArns` narrows it (they said it was derived from the model id), and the comments no longer say a task replacement re-runs unfinished primary-key ranges.
-- **The deployment guide's *Update to a new image version* command passes `CAPABILITY_NAMED_IAM`**, which the template needs (the documented command failed), and the guide, the FAQ and the manual say what a task replacement keeps (the session state and the Full Load record in the managed S3 bucket) and what it does not (the credentials, and a running job). AI assist is documented as granting `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on any `anthropic.` model.
-- **On the deployed app, saving a session no longer stalls the pages.** The S3 session store saved on the UI's event loop on every navigation and AI turn, waiting for each upload; saves now go to one background writer (the newest per session wins) and are flushed when the app stops, and a flush that times out names the sessions it could not write.
-- **Manual corrections:** `numeric` precision goes to 1000 (it said 38); PostgreSQL types with no Aurora DSQL equivalent get a stand-in with a warning (it said never); a partitioned table is a recommendation that Schema Conversion handles (it said MANUAL); and the resume unit of a Full Load is a table, so an interrupted table reloads from its start.
+- **The deployment guide's image-update command now passes `CAPABILITY_NAMED_IAM`.**
 
 ### Known issues
 
-- **A CHECKSUM match can end the refusals for a MySQL table read in parts while it still differs in a column the CHECKSUM leaves out** (a `FLOAT`, `DOUBLE` or `JSON` column). Reload such a table with one reader before you take it out of CDC's replay (Full load only, or a later start point).
+- **A CHECKSUM match can lift the refusals for a MySQL table read in parts while a `FLOAT`, `DOUBLE` or `JSON` column still differs:** reload it with one reader before it leaves CDC.
 
 ### Upgrade notes
 
-- **App stack: an image-only update is enough.** `deploy/cloudformation.yaml` changed only console labels and comments since 0.1.570, so update the stack's `ContainerImageUri` and keep its template; there is no IAM change. Finish or stop running jobs first: the task replacement ends them (**Retry unfinished tables** then reloads an interrupted table from its start), and the source and target connections must be tested again on Connect, which Evaluation now waits for too.
-- **CDC infrastructure: sink plugin v54 needs Delete CDC infrastructure, then Deploy CDC infrastructure.** Start CDC never re-registers a plugin, so a CDC stack deployed by 0.1.568–0.1.570 keeps the v53 sink (an older stack keeps its own), and the CDC step now says so (*This CDC infrastructure runs an older sink plugin*). Until the stack is deployed again, its sink keeps every defect the v54 list under CDC above names: among them, it stops its task at a PostgreSQL `timestamptz` `infinity`, writes a timestamp before 1582-10-15, a date in the ten days the Gregorian reform skipped and a remapped `DATE` wrong with no dead letter, can stop committing for good on large JSON values, and dead-letters every row while Aurora DSQL refuses connections.
-- **The CDC stack template changed too, and needs no redeploy:** the MySQL source connector now keeps a `DATETIME` or `DATE` year 0–99 as it is (Debezium read it as 2000–2069 or 1970–1999, so `0001-01-01` arrived as `2001-01-01`). Start CDC sends the bundled template, so the next Start CDC applies it; a stack that is streaming keeps the old setting until it is stopped and started again.
-- **What deleting the CDC infrastructure costs.** It discards the stream position and the CDC topics, and on PostgreSQL the replication slot and the publication, so CDC on the new stack needs a start point again: Re-run Full Load choosing **Drop & reload**, then Start CDC; on MySQL, Start CDC on the new stack can instead re-read the binary log from the Full Load's start point while the source still holds it (it replays every change since then; v0.1.568's upgrade notes give both routes in full).
-- **Re-check tables an earlier version loaded, streamed or validated.** Validate each of these again in CHECKSUM mode (Fast sweep off), and reload (**Drop & reload**) any that does not match:
-  - a table into which an earlier sink wrote a value the v54 list under CDC names, or into which CDC wrote a MySQL `DATETIME` or `DATE` with a year 0–99 (ROW_COUNT still matches such a table): check it once CDC runs the v54 sink and the new template;
-  - a table with a MySQL `ENUM` or `SET` primary-key column: the Full Load skipped rows at page boundaries without an error (`(status ENUM, id)` read 10,000 of 30,000 rows), on every retry and reload alike;
-  - a PostgreSQL table with row-level security, loaded through a user its policies filter: it holds only the rows that user could see, and Validation compared the same subset (validate it through a user the policies do not apply to, as below);
-  - a table with a one-column MySQL `FLOAT` (or PostgreSQL `real`) key, which could get a false ROW_COUNT MATCH;
-  - a PostgreSQL table whose primary key has a `real` column followed by another key column: the Full Load could skip rows at page boundaries without an error;
-  - a table re-keyed in Schema Conversion (**Composite key**, an edited key), which an earlier Validation could match while the target held a duplicate row;
-  - a table that Full load only loaded from a `READ-COMMITTED` MySQL source while it was being written: a row whose key changed could be copied twice or not at all, with equal row counts.
-- **Behaviour changes that need attention:**
-  - **MySQL `AUTO_INCREMENT` keys become identity columns by default.** A single-column integer key that `bigint` holds is created `bigint GENERATED BY DEFAULT AS IDENTITY (CACHE 65536)` (**Server-generated (IDENTITY)**), so inserts that leave the key out keep working after cut over; it used to stay a plain integer that nothing filled. Choose **Keep source PK** for a table to keep the old form (Schema Conversion above lists what differs from `AUTO_INCREMENT`). Tables an earlier version applied as plain integers stay so until they are created again, and Validation and Cut over name them (*No identity on the target*). Schema Conversion now shows them with an identity, so a **Replace** or a Full Load **Drop & reload** creates them as identities: choose **Keep source PK** for such a table first if the application supplies the ids.
-  - **Every MySQL source session reads at `REPEATABLE READ`**, whatever the server's `transaction_isolation` (Full Load above says why). On a `READ-COMMITTED` source each table the Full Load reads, or Validation compares, now holds one InnoDB read view until it ends, as on a `REPEATABLE READ` source, so History List Length grows on a write-heavy source while a large table is read. The setting is per session and needs no privilege.
-  - **Cut over adds foreign keys first and lets Aurora DSQL validate them** (Cut over above). **Apply foreign keys** adds each key `NOT VALID` within seconds instead of counting every child table's orphans first, then has Aurora DSQL validate the loaded rows; a key that fails validation stays in place. **I've cut over to DSQL** waits for the keys to be in place, not for their validation, except for the keys a MySQL CDC stream can leave orphans behind for, which it waits for until they validate (or **Cut over without this check**). Keys an earlier version added are read from Aurora DSQL's catalog: a validated one reads as validated, and any other offers **Validate again**.
-  - **No load runs beside a live CDC stream.** **Retry unfinished tables**, **Reload specific tables** and a table's **Reload** are disabled while CDC streams (Stop CDC, reload, then Start CDC again), every Full Load action waits while a Start CDC, Stop CDC or Delete CDC infrastructure runs, and Start CDC waits while a Full Load runs (Full Load above).
-  - **CDC refuses a capture too large for CloudFormation before anything is uploaded.** Each per-table list the CDC stack takes is one parameter of at most 4,096 bytes, about 80–160 tables with typical names, and **Deploy CDC infrastructure** and **Start CDC** refuse a larger capture (CDC above). The Full Load is not held: the step warns, and you can load every table, then untick the ones CDC does not need before it starts.
-  - **Views are created with their names quoted**, as tables already were, so a mixed-case view name keeps its case on Aurora DSQL (`V_Orders` was folded to `v_orders`) and application SQL must quote it. An index whose name another relation of its schema holds (an index named `user_id` on several tables, for example) is created as `<table>_<index>`. What an earlier version created under the old name stays until the object is created again, and so does the body it wrote for a view: a Skip apply notes an old name, while **Replace**, or a Full Load **Drop & reload** of a table the view reads, drops the old copy and creates the object with this version's conversion (a view quoted). Quote mixed-case view names in application SQL before you replace or reload.
-  - **PostgreSQL: row-level security no longer filters the tool's reads.** Every source session sets `row_security = off`, so a table whose policies would hide rows from the source user now fails the Full Load and Validation (`42501`, with a hint) instead of copying and validating only the rows it could see, and the new required prerequisite *Source user reads every row (row-level security)* names it first. Use a user the policies do not apply to (`BYPASSRLS`, a superuser, or the owner of a table that does not force row-level security).
-  - **MySQL with *Reader shards per large table* (1, off, by default) and *Tables in parallel* both above 1:** a Full load + CDC run now reads a large table in parallel primary-key ranges, each from its own snapshot, and relies on CDC from the Full Load's start point to correct the rows that changed between them (Full Load above). Until such a table is reloaded with one reader, unticking it, switching to Full load only and starting CDC from a later start point are refused (the last two also end once a CHECKSUM Validation with Fast sweep off matches it; see Known issues). Full load only still reads every MySQL table with one reader.
-- **Expect stricter verdicts and new holds:**
-  - Evaluation's score no longer averages blockers away (*Blocked* for a database limit; at most 99 while anything needs work), and a restored report is graded again;
-  - required prerequisites now also fail on MySQL `binlog_row_value_options=PARTIAL_JSON` and on a PostgreSQL `NOT NULL` `bit(n)[]` column;
-  - Start CDC refuses when the generated columns Schema Conversion leaves out of the capture differ from those the Aurora DSQL table computes;
-  - Full Load stops, with the remedy, a table it cannot page exactly instead of loading it with rows missing.
-- **Saved sessions.** New saved fields are left out while empty, so 0.1.570 still loads a session (or a Full Load record) that does not use them. A session that uses them does not load on 0.1.570, which starts it fresh: one with a MySQL source that has a generated column, an Evaluation report of another source than the connected one, foreign keys put in place by **Apply foreign keys** on this version, or a Validation whose orphan check could not run or left a key unchecked. 0.1.570 also skips a Full Load record with a table read in parts, and with it the start point Start CDC needs. Do not roll the image back in the middle of such a migration.
+- **App stack: image-only update, no IAM change;** finish or stop running jobs first; re-test the connections on Connect.
+- **CDC: Delete, then Deploy CDC infrastructure for sink plugin v54,** then Re-run Full Load with **Drop & reload** and Start CDC (MySQL alternative: v0.1.568's upgrade notes).
+- **Re-validate with CHECKSUM (Fast sweep off), reloading mismatches:** tables an earlier sink streamed, tables keyed by `ENUM`, `SET`, `FLOAT` or `real`, re-keyed tables, PostgreSQL row-level-security tables and tables from a busy `READ-COMMITTED` MySQL source.
+- **Before a Replace or Drop & reload,** choose **Keep source PK** where the application supplies ids and quote mixed-case view names in application SQL. A PostgreSQL source user that row-level security filters now fails Full Load and Validation (use one with `BYPASSRLS`).
+- **Do not roll back to 0.1.570 mid-migration:** sessions with this version's new state may not load there.
 
 ## v0.1.570
 
@@ -949,27 +748,22 @@ MySQL `AUTO_INCREMENT` keys now become identity columns by default, Cut over add
 
 ### Fixed
 
-- **A primary-key change on a table with another unique index now waits for the change that frees the value instead of losing its row** (sink plugin v53). Debezium replicates the UPDATE as a delete of the old key and an insert of the new key, which can travel on different partitions: when the insert came first, Aurora DSQL refused it on the other unique index (`SQLSTATE 23505`), the sink dead-lettered it, and the delete then removed the row. A unique value passed from one row to another (an email address moved to another account) could meet the same refusal and is handled the same way. The sink now holds such a change, and the later changes on its partition, for up to 5 minutes until the change that frees the value has applied, while other partitions keep flowing and the table's Stream lag shows the wait; a conflict that outlasts the wait is dead-lettered as before, with the index name, and its row can be missing or stale until the table is reloaded (Cut over holds the table until it matches by CHECKSUM; [Chapter 4 §4.4](docs/manual/en/04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path)).
-- **A CDC stack that has streamed is no longer given a new start point.** Stop CDC removes the sink without draining it, so after a Re-run Full Load (or, on MySQL, a newer Manual start point) the stack's sink silently applied older changes over newer rows while the source skipped the changes in between. Once the CDC stack has streamed, or CloudFormation rolled back its Start, the Full Load step (Full load + CDC) refuses Re-run Full Load and Re-run all tables until you Delete CDC infrastructure and deploy it again (then Re-run Full Load choosing Drop & reload, then Start CDC), and on MySQL Start CDC refuses a start point newer than the one the stack last started from. On MySQL, a Start that CloudFormation rolled back can still be retried from its own start point, but when the tool cannot tell which start point that Start started from (for example after an app restart, if the stack's events do not show it), Start CDC refuses every start point on that stack until you Delete CDC infrastructure and deploy it again. PostgreSQL refusals on such a stack name the same route instead of a re-snapshot, which Debezium would skip there; Retry unfinished tables and Reload specific tables keep the original start point and are not affected ([Chapter 6](docs/manual/en/06-limitations.md#62-migration-process-limits)).
-- **Validation's How to recover card no longer has you re-run the Full Load on a CDC stack that has streamed.** For a gap that does not shrink, it said to Stop CDC, re-run the Full Load (Append by default) and start CDC again, which it called gapless. It now gives the steps for the migration type and the CDC stack's state: on a stack that has streamed (or whose state is not read yet), Delete CDC infrastructure and deploy it again first, and when CDC follows, the re-run chooses Drop & reload.
-- **CDC no longer promises a gapless start or resume it cannot guarantee.** CDC from a Full Load's watermark carries only the changes made after it, so rows an Append run kept stay as they were: after a Full Load that found rows already on the target, the start-point card, the Start CDC dialog and the Start's activity line now say *Gapless only if this Full Load did not append* and name the Drop & reload re-run. In the Full Load confirm dialog, a run that gives CDC a new start point no longer calls Append recommended (it stays the default). A resume after Stop CDC is now called gapless only while the CDC topics still retain the changes the sink had not applied (their retention period on MSK), since Stop does not drain the sink.
-- **PostgreSQL 18: a table with a generated column is no longer published under REPLICA IDENTITY FULL.** Once such a table is in a publication, PostgreSQL 18 fails every UPDATE and DELETE of it on the source, and the tool counted FULL as usable there. It is now refused before it is published, with a fix that works there (a primary key that is not DEFERRABLE and has no generated column, with REPLICA IDENTITY DEFAULT). On every PostgreSQL version, a DEFERRABLE primary key is now named as the reason a table has no usable identity (the refusal read as a missing primary key).
-- **PostgreSQL: the Full Load refuses, before any write, a same-named replication slot that another pipeline streams from or that belongs to another database.** The slot is named after the CDC stack, so two migrations of one source cluster that use the same CDC stack name share it. An earlier version tried to drop such a slot; the refusal now names the fix. A same-named slot that nothing uses in this database is still replaced as this stack's earlier slot, so give each migration of a source cluster its own CDC stack name. The first Start CDC refuses a slot that is no longer at the Full Load's start point (starting would have skipped the changes in between). A reused publication is now set to publish partitioned tables under their root table before the slot is created (it was set only later, so a partitioned table's changes in between were not replicated).
-- **PostgreSQL: a table with inheritance (INHERITS) child tables now migrates only its own rows, and CDC no longer publishes its child tables.** The Full Load also copied its child tables' rows into it, where CDC never updated or deleted them. CDC's publication also listed the table without ONLY, which publishes its child tables too, so an UPDATE or DELETE of a child table with no usable REPLICA IDENTITY (PostgreSQL does not give it the parent's primary key) failed on the source. In every migration type the Full Load, CDC and Validation now read only the table's own rows, and the publication lists the table ONLY. Each child table migrates as a table of its own when it is selected (a prerequisite warning says so; a parent whose rows all live in its child tables loads none), and a Start CDC that would snapshot such a table is refused.
-- **Dead letters that are not a source schema change are no longer reported as one.** A unique conflict (`23505`), a missing target table (`42P01`) or a value the sink cannot bind (`07006`) no longer opens with "CDC does not replicate DDL. Apply the matching change to the target schema", and the unique-conflict text names its likely causes and the index. Once a CHECKSUM comparison started after a table's last dead letter matches, the CDC step shows such dead letters, and a source TRUNCATE's, as *Verified by CHECKSUM* instead of an open error.
-- **Deploy CDC infrastructure registers exactly the plugin files it uploaded.** The files were stored under fixed names that every version of the tool deploying in the same account and Region shared, so another deploy could replace them before the stack registered them. Each file is now stored under a name derived from its content and uploaded in a single request, so an interrupted upload no longer leaves hidden, billed parts in the bucket.
-- **Deploy and Delete CDC infrastructure:** a stack-name suffix typed just before Deploy is now saved first (the confirm dialog could name the previous stack); after a delete, Redeploy CDC infrastructure keeps the CDC sub-step open (it opened Full Load); the *CDC infrastructure deleted* (or *CDC connectors removed*) notice now clears when that stack is deployed or started again, and on Start over; and on PostgreSQL the Delete dialog says that the teardown also drops the stack's replication slot and publication on the source.
-- **Full Load:** with Reload specific tables or Retry unfinished tables, the confirm dialog's summary and its count of tables holding data follow your ticks, and on a PostgreSQL Full load + CDC run it says what the run writes on the source (such as the CDC publication and the replication slot) instead of "the source is accessed read only". An index whose creation lost its connection is now shown as not confirmed (check the table), as after an `XX000`, instead of as failed.
-- **Connect:** when the deployment prefills the Aurora DSQL endpoint, the target Region is now filled in from it (Test target connection failed until you typed the Region).
-- **Start CDC:** a refused Start keeps its whole cause and fix on the CDC step and in the activity log (the job error shows only its first line).
-- **Validation (PostgreSQL):** the source-changes line now says that changes since the snapshot are not determined on a PostgreSQL source (its WAL position advances even when nobody writes), instead of reading like a failed comparison.
+- **A primary-key change on a table with another unique index no longer loses its row (sink plugin v53).** The sink waits up to 5 minutes for the change that frees the value; a longer conflict is dead-lettered and Cut over holds that table until it matches by CHECKSUM ([Chapter 4 §4.4](docs/manual/en/04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path)).
+- **A CDC stack that has streamed no longer takes a new start point (its sink applied older changes over newer rows).** Delete CDC infrastructure and deploy it again before you Re-run Full Load (choose Drop & reload) or, on MySQL, Start CDC from a newer start point.
+- **CDC no longer promises a gapless start or resume it cannot guarantee.** After a Full Load that found rows on the target, Start CDC says *Gapless only if this Full Load did not append*.
+- **PostgreSQL 18: a table with a generated column is no longer published under REPLICA IDENTITY FULL, which fails every UPDATE and DELETE of it on the source.** Give it a primary key that is not DEFERRABLE and has no generated column, with REPLICA IDENTITY DEFAULT.
+- **PostgreSQL: the Full Load refuses a same-named replication slot that another pipeline uses or another database owns, instead of trying to drop it.** Give each migration of a source cluster its own CDC stack name.
+- **PostgreSQL: a table with inheritance (INHERITS) child tables migrates only its own rows, and CDC no longer publishes its child tables.** Select a child table to migrate it as a table of its own.
+- **Dead letters that are not a source schema change are no longer reported as one, and once a later CHECKSUM matches they show as *Verified by CHECKSUM*.**
+- **Deploy CDC infrastructure registers exactly the plugin files it uploaded** (another deploy could replace them first).
+- **Smaller fixes:** the Full Load confirm dialog follows your ticks, Connect fills the target Region from a prefilled endpoint, and a refused Start CDC keeps its whole cause and fix.
 
 ### Upgrade notes
 
-- **Sink plugin v53.** A CDC stack deployed by an earlier version keeps its earlier sink, which dead-letters such a primary-key change at once, until you **Delete CDC infrastructure** and deploy it again (Start CDC does not replace the plugin; nothing else in this release needs a redeploy). Deleting the stack discards its stream position and CDC topics, and on PostgreSQL also its replication slot, so with Full load + CDC give CDC a new start point: Re-run Full Load choosing Drop & reload, then Start CDC on the new stack. On MySQL, Start CDC can instead re-read the binary log from the Full Load watermark or your Manual start point while the source still holds it (Start CDC warns when it no longer does); that replays every change made since then, a replayed change can be dead-lettered on a table with another unique index, and Cut over then holds that table until it matches by CHECKSUM. With CDC only, Start CDC on the new stack begins, on MySQL, at the source's current position unless you give a Manual start point, so changes made after the last one Aurora DSQL applied are not replicated; on PostgreSQL it snapshots every table again, and a row the source deleted in the meantime stays on Aurora DSQL ([Chapter 6](docs/manual/en/06-limitations.md#62-migration-process-limits)).
-- **Plugin files** are now stored under content-addressed keys (`cdc-plugins/<hash>/<file>`), so the next Deploy CDC infrastructure uploads them again. The plugin bucket, which no stack owns, keeps every version a deploy uploads; the deployment guide's teardown order now covers it.
-- **PostgreSQL:** a table with inheritance child tables that an earlier version loaded also holds their rows on Aurora DSQL, so Validation now reports them as EXTRA rows: reload that table with Reload specific tables and Drop & reload. A publication an earlier version created for such a table keeps publishing its child tables until Delete CDC infrastructure drops it.
-- No app-stack template or IAM change is needed for this version (the CDC stack template is unchanged too). A session saved by this version still loads on 0.1.567.
+- **App stack: image-only update, no IAM change.** A session saved by this version still loads on 0.1.567.
+- **CDC: Delete CDC infrastructure and deploy it again to get sink plugin v53 (Start CDC does not replace it).** This discards the stream position: with Full load + CDC, Re-run Full Load with Drop & reload, then Start CDC (on MySQL, Start CDC can instead re-read the binlog from the watermark while the source still holds it); with CDC only, MySQL starts at the current position unless you give a Manual start point, and PostgreSQL snapshots every table again, so rows the source deleted meanwhile stay on Aurora DSQL ([Chapter 6](docs/manual/en/06-limitations.md#62-migration-process-limits)).
+- **Plugin files move to content-addressed keys, so the next Deploy CDC infrastructure uploads them again.**
+- **PostgreSQL: Validation reports EXTRA rows on an inheritance parent an earlier version loaded;** reload it with Reload specific tables and Drop & reload. Its earlier publication keeps publishing the child tables until Delete CDC infrastructure drops it.
 
 ## v0.1.567
 
@@ -1154,50 +948,50 @@ A live re-check of v0.1.558's own fix found it inert, and the real cause two lay
 
 ## v0.1.558
 
-Five more fixes from the same live PostgreSQL 17.7 → MSK → Aurora DSQL pipeline. Two were silent CDC data corruption, one was a table that could never be validated at all, and two were screens telling the operator the opposite of what was measured.
+Fixes from the same live PostgreSQL 17.7 → MSK → Aurora DSQL pipeline: silent CDC data corruption, a table that could never be validated, and screens and a prerequisite check that contradicted what was measured.
 
 ### Fixed — silent CDC data corruption (plugin v47 → v48)
 
-- **The sink wrote a column's DEFAULT where the source held NULL, on BOTH source engines.** `Struct.get(Field)` SUBSTITUTES the schema's default value for a null slot (verified in connect-api 3.7.0's bytecode), and Debezium's `TableSchemaBuilder` sets that default from the SOURCE COLUMN's own `DEFAULT` clause. So every CDC-written NULL in a nullable defaulted column landed as the default instead — live-reproduced: a row whose column `IS NULL` arrived on Aurora DSQL holding the default, with no error, no dead letter and no log line, while the controls behaved (an explicit value carried; an omitted column took the source's own default). Only Validation's CHECKSUM could ever have caught it. Field values are now read VERBATIM (`getWithoutDefault`), which is the correct reading for a Debezium sink: a record and its schema always come from the same schema version, so a null slot means the source value genuinely IS NULL — and Debezium puts the real value even when it EQUALS the default, so nothing that worked starts failing. **This is not a PostgreSQL-only fix: MySQL was equally wrong and its behaviour changes too.**
-- **The same substitution made the null-key DELETE guard unfireable on a re-keyed table.** A re-keyed table's KEY schema carries the source default as well, and the source connector does not abort on a null key component (it logs `Failed to properly convert key value` and continues) — so `Struct.get` fabricated a key component the before-image never had. `requireNoNullKeyComponent` could therefore NEVER fire: the DELETE went out with an invented key, applied to **0 rows**, and was acknowledged — the source row gone and the target's copy kept forever. Reading the slot verbatim restores the NULL, so the EXISTING guard fires with its already-actionable remedy (`run ALTER TABLE <t> REPLICA IDENTITY FULL`). No new guard was added: that was the smaller change and the easier question.
+- **The CDC sink now writes NULL where the source holds NULL, instead of the column's `DEFAULT`, on both source engines (MySQL's behaviour changes too).** Before, every CDC-written NULL in a nullable column with a default landed as the default, with no error or dead letter.
+- **On a re-keyed table, a DELETE with a NULL key component now trips the existing null-key guard, which names the remedy (`run ALTER TABLE <t> REPLICA IDENTITY FULL`).** Before, the DELETE applied to 0 rows: the row was gone from the source and kept on the target.
 - An existing cdc-stack needs **Delete + Deploy CDC infrastructure** — `Start CDC` does not re-register the plugin.
 
 ### Fixed — a table that could not be validated at all
 
-- **A PostgreSQL `point`, `polygon` or `money` column made the WHOLE table's checksum fail, permanently.** `_checksum_kind` classified a PostgreSQL column through **MySQL's spatial name set**, and MySQL's set contains `point` and `polygon` — two names PostgreSQL also uses for entirely different types. So a PG `point` landed in the `binary` kind and rendered `encode(col, 'hex')`, which exists for neither the source `point` nor the text target: measured through the real `run_validation` as `csum=None, ERROR=UndefinedFunction`. `money` was the same shape with a different render — its target IS numeric, so the arm was right, but `round(money, integer)` does not exist either. Full Load migrates both correctly, so the data was there and simply could not be verified; and because the cut-over gate blocks on an errored table (correctly), this was a permanent dead end that pushed the operator toward Fast sweep or ROW_COUNT — the one path that can report clean over a column it never compared. The spatial arm is now MySQL-only, an unresolved PG target type is derived from Schema Conversion's own substitution instead of MySQL's type map, and the numeric arm casts `(col)::numeric` (a no-op for a real numeric). Measured on a live PostgreSQL 17.11 and the live Aurora DSQL target: `('(1,2)'::point)::text` → `(1,2)` on the source and `('(1,2)'::text)::text` → the same bytes on the target; `money` → `12.340000` on both. **A MySQL-source migration's rendered SQL is byte-identical** — the cast is gated on the PG-source flag, because "unchanged" is a cheaper property to defend than "equivalent".
+- **A PostgreSQL `point`, `polygon` or `money` column no longer makes its whole table's checksum fail.** Full Load migrated the data, but the table could never be verified and the cut-over gate blocked on it; a MySQL-source migration's checksum SQL is unchanged.
 
 ### Fixed — screens that contradicted their own measurements
 
-- **The CDC monitor rendered the strongest possible all-clear over a live change stream, and over a totally stalled sink.** The idle verdict and the stall detector are both gated on the same 0.1 rec/s threshold, so both are blind in the same band — and the shipped 5-minute heartbeat genuinely floors the source rate there, so the threshold cannot simply be lowered. Measured live: 6 change events in 72 seconds gave source 0.06 rec/s, and the UI rendered green *"No changes flowing — pipeline idle"* plus *"Caught up — no replication lag"* **directly above its own gauge showing that rate**. Worse, a source still producing while the sink applied NOTHING — a total replication outage — fell in the same band and rendered the identical green. This is the reading an operator uses to time cut-over. The lines now state what was MEASURED and what it cannot rule out (*"At or below the idle floor (0.06 rec/s in, 0.00 rec/s out) — up to ~6 changes/min is indistinguishable from drained"*), the lag card says *"No replication-lag datapoint in the recent window — the sink reports lag only while it is applying"* instead of *"Caught up"*, the tone is neutral rather than green, and the tooltip no longer offers idle as proof of drain. The test that asserted *"pipeline idle"* for a 0.03 rec/s rate — a real change stream — was itself the defect, and now pins the honest copy plus the stalled-sink case.
-- **Stop CDC said *"You can stop and restart as often as you like"* while, on PostgreSQL, the kept replication slot pins source WAL for as long as you stay stopped.** The connector config sets `slot.drop.on.stop=false` on purpose — that is WHY the position survives — but an inactive slot still retains every WAL segment from its `restart_lsn` forward, and at PostgreSQL's default `max_slot_wal_keep_size = -1` (measured on the live source) there is no server-side reclaim at all. The one place the tool warned about slot health was unreachable in exactly this state: it renders only while CDC is STREAMING. The dialog now carries a PG-gated paragraph naming the slot, the unbounded retention and the only action that releases it (Delete CDC infrastructure), and the invitation is bounded to *"Restart as often as you like — but do not LEAVE it stopped."* MySQL wording is byte-identical: binlog retention is the source's own policy, not a slot this tool holds. The slot read also now reports the bytes of WAL being pinned — computed inside the ONE existing `SELECT`, which already read `restart_lsn` and then never used it — stated as a fact with **no invented threshold**, because retained bytes growing while the stream is live is normal and an absolute alarm level would be a guess presented as a limit.
+- **The CDC monitor no longer shows a green *"pipeline idle"* and *"Caught up"* at a low change rate or over a stalled sink.** It now states the measured rates and what they cannot rule out, in a neutral tone.
+- **On PostgreSQL, the Stop CDC dialog now warns that the kept replication slot holds source WAL for as long as CDC stays stopped.** Restart as often as you like, but do not leave it stopped: only Delete CDC infrastructure releases the slot.
 
 ### Fixed — a prerequisite that called data loss "fine"
 
-- **The CDC column check told the operator that three `bit` / `bit varying` declaration shapes "carry fine" when they do not.** It treated `bit`/`varbit` as a problem only as an ARRAY element, and its comment asserted scalar bit/varbit "replicate fine". Live-measured against the shipped sink, three of the four width bands lose data: **unbounded** (`atttypmod = -1`, which Debezium reports as 2147483647 bits) or **wider than 65535** dead-letters the whole row, because the sink refuses a width the target cannot store; **width ≤ 1** (bare `bit`, `bit(1)`, `bit varying(1)`) arrives as the boolean word `true`/`false` where the source and Full Load render `1`/`0`, because Debezium maps a 1-bit column to a Connect BOOLEAN; and **`bit varying(n)`, 2..65535** gains leading zeros for any value shorter than `n`, because the Bits payload carries no per-value length. Only `bit(n)` for n ≥ 2 is exact. **None of this is fixable in the sink at any plugin version** — the wire carries a bare boolean indistinguishable from a real PostgreSQL `boolean`, and the bytes carry no length — so it has to be a prerequisite. The bound is pinned to the sink's own `MAX_STORABLE_BIT_LENGTH` by a test that reads the Java source, so the two cannot drift. A test that PINNED the old behaviour was removed.
-- **That check also over-claimed total table loss.** It said *"EVERY insert, update and delete on this table dead-letters … nothing reaches the target"*, but live a row that leaves the uncarryable column NULL LANDS — the sink's converter is only reached for a non-NULL value. It now says *"every insert, update and delete that POPULATES this column"* and states that this is not necessarily the whole table, so nobody drops a table from the capture set on the strength of an overstated blocker. (*"for the jsonb target column"* was also wrong for a scalar, whose target is text.)
+- **The CDC column check now flags the `bit` / `bit varying` columns that CDC does not carry exactly; only `bit(n)` with n from 2 to 65535 is exact.** The others dead-letter their rows or arrive changed, and no sink plugin version can fix that.
+- **The same check no longer says every change to such a table dead-letters:** a row that leaves the column NULL still lands, so it now says *"every insert, update and delete that POPULATES this column"*.
 
 ## v0.1.557
 
-Eight fixes found by running a live PostgreSQL 17.7 -> MSK -> Aurora DSQL pipeline and then adversarially verifying each finding. Five of them were **false MATCH** paths — Validation reporting data identical when it was not — and the cut-over gate reads that verdict.
+Eight fixes found on a live PostgreSQL 17.7 -> MSK -> Aurora DSQL pipeline, five of them cases where Validation, whose verdict the cut-over gate reads, reported MATCH on data that differed.
 
 ### Fixed — Validation could report MATCH on data that differs
 
-- **Validation rendered BOTH ends from the Step-1 Evaluation column list, so a column added on the source after Step 1 was compared by NEITHER end.** Measured with the tool's own `run_validation` and the real cut-over gate: with the source's `b` column missing from the inventory, the source and target checksums were both `987905485956210544` -> `matched=True`, `release=clean`, while the target's `b` was entirely NULL. Reachable during CDC by following the tool's own drift-recovery advice, and on a **Full-Load-only** run with no dead letter and no banner at all. Validation now reads the source's current column set and grades the table **unverified** — never `matched` — when it holds a column the comparison never saw, naming the column. The read costs **nothing extra**: it is the same one catalog read per table the numeric-scale gate already issued, now serving both checks (pinned by a test that counts the reads). Deliberately NOT reported in reverse (an inventory column the catalog does not return): a privilege-filtered MySQL `information_schema` returns a subset, which is indistinguishable from a source `DROP COLUMN`, so reporting it would false-alarm — and that direction already fails closed on its own.
-- **The checksum's numeric `to_char` mask overflowed to `####` at `10^65`, so every same-sign wide value hashed identically.** Two tables sharing ZERO equal values both checksummed `1731913885547001690`. Reachable because the converter passes `numeric(80,0)`/`numeric(100,10)` through unchanged (its clamp only fires above precision 1000) and Aurora DSQL stores those digits exactly. The mask is now gone: `round(col, s)::text` pins the scale and `numeric_out` emits the exact digits at any precision. A 114-pair sweep (values incl. `NaN`, ±`18446744073709551615`, `10^63..10^66` and 64/65/66-nine runs x scales 0/2/4/6/30/**-2**) differs from the old rendering in 31 pairs and **every one is `|round(v,s)| >= 10^65`** — the only behaviour changed is the false-MATCH band. Trailing-zero padding is preserved (`round(0.5,6)::text` -> `0.500000` on both engines), and it is ~4-6x faster with no extra scan. MySQL sources were never affected (`DECIMAL` caps at 65).
-- **The checksum rounded both ends to the Step-1 declared scale, so a source column that GAINED scale was guaranteed to compare equal.** Source `numeric(12,4)` 1.2345 against a target `numeric(12,2)` 1.23 gave `2173333018188135561` on both ends — MATCH on data differing in 2 of 3 rows, with no error and no dead letter, reachable on the Full Load path with no CDC at all. The render scale now comes from a fresh read of the source type. The deliberate rounding is untouched, so a target scale the tool itself clamped still compares equal.
-- **`extra_float_digits` was the one output GUC the PostgreSQL source session did not pin, and the checksum reused the loader's own lossy expression — so the loss reported as MATCH.** A float array is read as `CAST(to_jsonb(col) AS text)`; a source inheriting a lowered value (RDS/Aurora accept -15..3, settable per parameter group) truncates on the way in. Measured at `-5`: `12345.6789012345` -> `12345.6789`. Now pinned to `3`. Any positive value selects PostgreSQL's shortest-round-trip output, so this agrees with the target regardless of its own setting.
-- **Float columns were excluded from the CHECKSUM entirely**, so a float divergence was invisible. They are now compared for a PostgreSQL source on a rendering measured identical on both engines. This is what makes `NaN`/`±Infinity` corruption **detected**: Kafka Connect's own `JsonConverter` turns the correct wire string `"NaN"` into `0.0` before the sink ever sees the value, so no sink change can recover it — the honest fix is to make it fail closed, not to pretend it can be repaired. `-0.0` remains undetectable and is documented as such: `to_jsonb` renders both signed zeros as `0` on both engines, and Aurora DSQL normalizes a stored `-0.0` to `0`, so a mismatch there would be permanent and false.
+- **A column added on the source after Evaluation now grades the table `unverified`, naming the column, never `matched`.** Before, neither end compared that column, so a target holding it entirely NULL passed Validation and the cut-over gate, on a Full-Load-only run too.
+- **The checksum now compares PostgreSQL `numeric` values of magnitude `10^65` or more digit for digit, and faster.** Before, every same-sign value that wide checksummed identically, so two tables sharing no equal value matched; MySQL sources were never affected.
+- **The checksum now rounds to the source column's current scale, not the scale read at Evaluation.** Before, a source column whose scale grew afterwards compared equal even where the target held fewer decimal places; a target scale the tool itself clamped still compares equal.
+- **The PostgreSQL source session now pins `extra_float_digits` to 3.** Before, a source with a lowered value (settable per parameter group) truncated float arrays as they were read, and Validation reported the loss as MATCH.
+- **Float columns of a PostgreSQL source are now part of the CHECKSUM, so the `NaN` / `±Infinity` corruption that CDC cannot prevent is detected.** A `-0.0` stored as `0` stays undetectable.
 
 ### Fixed — silent CDC failures
 
-- **A source `TRUNCATE` on a captured table replicated nowhere and surfaced nowhere.** Debezium's `skipped.operations` DEFAULTS to `t` — read from the shipped jar's own field description — and the cdc-stack never set the key. Measured with a control INSERT on either side: both controls reached the target, the TRUNCATE produced **no record at all** (zero poll/write rate for that minute, zero log lines), and the table ended at source 1 row vs target 10. The template now emits truncates on the PostgreSQL source, and the sink dead-letters them with the TRUNCATE **named**: Aurora DSQL has no `TRUNCATE`, so there is no correct apply, the target still holds the truncated rows, and the recovery is a **Drop & reload** (an upsert-only reload cannot remove rows the source no longer has). Without the sink branch the event fell through to the delete path and dead-lettered as *"Cannot build DELETE ... no primary key"* — loud about the wrong thing. **MySQL is unchanged and that is a known gap, not an absence**: the MySQL plugin ships `debezium-connector-binlog-2.7.4.Final.jar`, whose bytecode gates truncate emission on the same default, so a MySQL source is blind the same way; that path is unverified against a live MySQL source, so its block stays byte-identical and a test fences it.
-- **A per-column value-conversion failure in the source connector silently delivered that column as NULL.** A `numeric` holding `NaN` and a `bit(n)[]` column each logged an ERROR naming the column and then arrived empty; the row LANDED, nothing was dead-lettered, and only a CHECKSUM could see it. The monitor now reads those lines and names the table, column and type. It is deliberately **not** a dead letter and **not** a schema-drift kind: those rows are on the target, and counting them as quarantined would inflate the one number a cut-over decision turns on. Verified against 33,812 real captured log events — 18 ERROR lines parse to 6 distinct columns, the two parsers are provably disjoint, the two reads keep separate positions so neither can advance past the other's unseen lines, and the record carries only (table, column, type) so no value can reach the UI or the durable log.
-- **The recovery the tool recommended for an ADD COLUMN drift could not repair it, and its replace variant destroyed the healed column.** A per-table Reload copies only pre-drift columns, and `SKIP_EXISTING` never rewrites an existing row, so dead-lettered UPDATEs were unreachable by Reload at all. The advice is now correct about what actually repairs what, and a replace now **refuses** when the target holds a column the conversion lacks instead of silently dropping the column the operator added by hand. Deliberately NOT added: an opt-in overwrite reload mode — it would put Aurora DSQL's multi-row `INSERT ... ON CONFLICT` (which silently skips non-conflicting rows) onto the hot path, risking the worst defect class to fix a lesser one, and `Drop & reload` already repairs a dead-lettered UPDATE. The Full Load loader is byte-identical: resume still re-runs only unfinished PK ranges, verified live against a genuine mid-load cancel.
+- **A `TRUNCATE` on a captured table of a PostgreSQL source now dead-letters, named as a TRUNCATE, instead of vanishing.** Aurora DSQL has no `TRUNCATE` and the target keeps the rows, so recover with **Drop & reload**; on a MySQL source a `TRUNCATE` is still neither replicated nor reported (a known gap).
+- **The CDC monitor now names the table, column and type when the source connector fails to convert a column value and delivers it as NULL.** Before, the row landed with that column empty and only a CHECKSUM could see it; such rows are not counted as dead letters or schema drift.
+- **The recovery advice for an ADD COLUMN drift now says what actually repairs it, and a replace refuses when the target holds a column the conversion lacks.** Before, the advised per-table Reload could not repair dead-lettered UPDATEs, and replace silently dropped a column added by hand; **Drop & reload** repairs them.
 
 ### Added
 
-- **A CDC prerequisite that names the columns CDC cannot carry**, before the billable infrastructure exists. For a PostgreSQL source, `interval[]`, `varbit[]`, `money[]`, `xml[]`, `point[]`, `name[]` and `tsvector` are dropped from every change event; `bit(n)[]` fails conversion; `timetz[]`, unconstrained `numeric[]` and `bytea[]` dead-letter the whole row. All are loaded correctly by Full Load, so the divergence exists only on rows that arrive via CDC. Graded a non-blocking WARN on purpose: a FAIL would block the Full Load that carries these columns correctly, and nothing in the UI can clear it. Multi-dimensional arrays are documented rather than checked — `attndims` is only the DECLARED dimensionality and PostgreSQL enforces it in neither direction, so a check would both miss real 2-D values and fire on columns holding only 1-D ones.
-- Sink plugin **v46 -> v47**. An existing cdc-stack needs **Delete + Deploy CDC infrastructure**: `Start CDC` does not re-register the plugin, and the `skipped.operations` change replaces the source connector anyway, so both are the same single redeploy.
+- **A non-blocking CDC prerequisite (WARN) names the PostgreSQL columns CDC cannot carry, before the billable CDC infrastructure exists.** Some array types and `tsvector` are dropped, fail conversion or dead-letter the whole row when they arrive via CDC, though Full Load copies them correctly; multi-dimensional arrays are not checked.
+- **Sink plugin v46 -> v47: an existing CDC stack needs Delete + Deploy CDC infrastructure.** `Start CDC` does not re-register the plugin.
 
 ## v0.1.556
 
@@ -1325,30 +1119,32 @@ These were confirmed against a live PostgreSQL 17.7 → MSK → Aurora DSQL pipe
 
 ### Fixed
 
-- **A connector failure nobody had written a needle for reported only its state, after the whole billable wait.** `_connector_failure_message` fetched the worker-log tail, matched it against the known-signature table, and when nothing matched **discarded the tail** and returned the bare `<connector> entered FAILED state.` — so an operator who had just waited out a connector create (bounded by `connector_timeout_seconds`, 45 min per connector) still had to open the MSK Connect log group to learn anything at all. The last log line is now repeated verbatim instead, which is strictly more general than any needle: it cannot assert a wrong cause, and it covers every failure mode that has no needle yet. It also survives the TIMEOUT path, which is where it matters most — a connector whose only task dies at startup sits in `CREATING` until the budget expires, so the state itself says nothing. The excerpt is length-bounded (a Java stack trace is not) and passed through a credential scrub before it reaches a notice or the downloadable activity log (Property 7); the connector's password is a separate `database.password` config that Kafka Connect masks, so this is defence in depth rather than a known leak.
-- **Nothing ever mentioned the one firewall rule the tool cannot add for you.** The cdc-stack can only add rules to its **own** connector security group — its source-facing rule is EGRESS, and the template's own comment concedes that "the route table + the source SG inbound rules still gate what is actually reachable". The reciprocal INBOUND rule on the operator's database is theirs to set, and when it is missing both connectors are created, billed, and then simply never reach RUNNING: the most expensive possible way to learn about a security group. The Deploy dialog now states the rule with the source's **own** security-group ids and port filled in, taken from the `DescribeDBInstances` response the dialog already makes (no extra API call, no extra IAM — that response was fetched and everything but the VPC id thrown away). It is `info` and does **not** gate Deploy: the rule is frequently already satisfied by a VPC-wide rule, the tool cannot prove otherwise without reading a customer resource, and a false block is the worse defect.
-- **A "consistent" badge could sit in the same row as "12m behind".** `replication_lag_ms` documents itself as "the accurate Stream lag signal, **preferred over** the MAX(pk) leading-edge fallback", and `consistency`'s docstring already claimed to combine "the stream high-water (PK) / time-based lag signals" — but `stream_caught_up` read `pk_gap` alone. So a measured twelve-minute lag rendered green, and a table with no single integer PK had no leading-edge signal at all. The verdict now reads the time-based lag first and the PK gap only as a fallback, with a 30s threshold (a live stream is always slightly behind; this matches the `lag_warn_seconds` the connector chip already uses, so the per-table verdict and the pipeline chip agree). Equal row counts no longer override it either: an UPDATE-only workload changes no count and an insert/delete pair nets to zero, so the target can be equal in size and stale in content — precisely the state a cut-over decision must not read as green. `None` lag still means idle/caught-up, never "behind".
-- **The monitoring legend turned a live metric into a go/no-go.** "Stream lag" explained `“caught up” = the target is current (safe to cut over)` — the only place the tool did that — and it is wrong in one reachable state: a table an initial snapshot has not **reached** yet has no lag datapoint, so it reads "caught up" while none of its changes have arrived. The Consistency legend had the matching gap, explaining only that non-green means investigate and never that green does not prove the snapshot got here. Both now say so and point at the authority that actually gates cut over (Validation's exact comparison). Held as module constants so a test pins the safety claim without driving the whole render.
-- **Validation asserted a single cause for extra target rows, and it was the wrong one on a re-snapshotting start.** The notice's header said "a delete did not apply" and its body sent the operator to `REPLICA IDENTITY` and the dead-letter queue. That cause is real, but the same signature has a benign one that is likelier here: a CDC start with no replication slot to resume from re-snapshots, and a fresh snapshot only reports rows that still exist — so rows deleted on the source between the Full Load and the CDC start were never streamed as deletes. v0.1.544 discloses that at start time; Step 4 is where it surfaces, and an operator reading only this notice would hunt a `REPLICA IDENTITY` bug that was not there. Both causes are now named, with the activity log as the way to tell which applies. The remedy is unchanged and correct for both.
+- **A failed or timed-out connector whose log matches no known cause now reports the last line of its worker log, length-bounded and scrubbed of credentials, not just its state.** Before, it said only that the connector entered the FAILED state, after a wait of up to 45 minutes per connector, so you had to open the MSK Connect log group.
+- **The Deploy dialog now states the inbound rule you must add to the source database's security group, with the source's own security-group ids and port filled in.** The tool cannot add that rule itself, and without it both connectors are created and billed but never reach RUNNING; the notice is `info`, does not block Deploy and needs no new IAM permission.
+- **A table's "consistent" verdict now reads the time-based stream lag first (30-second threshold), and equal row counts no longer override it.** Before, a table measured 12 minutes behind could show green, and so could a stale target after an UPDATE-only workload.
+- **The Stream lag legend no longer says "caught up" means safe to cut over, and the Consistency legend now says green does not prove the snapshot reached the table.** A table the initial snapshot has not reached yet can read "caught up" before any of its changes arrive; both legends now point to Validation's exact comparison, which gates cut over.
+- **Validation's notice about extra target rows now names both causes: a delete that did not apply, or a CDC start that re-snapshotted because there was no replication slot to resume from.** A re-snapshot never streams the deletes of rows removed on the source between the Full Load and the CDC start; the activity log shows which cause applies, and the remedy is unchanged.
 
 ### Not changed (investigated and deliberately left alone)
 
-- **Kafka topic retention stays at the MSK Serverless defaults.** A review claimed the tool's unset `retention.ms`/`retention.bytes` could silently lose rows on a large re-snapshot. Verified against the MSK docs and rejected as stated: `retention.bytes` trims the **oldest** bytes per partition, so volume alone loses nothing, and the documented per-partition caps (5 MBps ingress vs 10 MBps egress) mean the sink is not structurally outrun — loss would need the sink to fall more than seven days or 250 GiB/partition behind, and Validation's exact comparison plus the cut-over gate already block a release on the result. Pinning `retention.ms=-1` was designed and then dropped because its own failure mode is worse: MSK Serverless documents that value only in an `--alter` example, so acceptance at `CreateTopics` is inferred, and a rejection would make the topic-seeding custom resource fail and hard-block Start CDC for everyone (the shape of v0.1.438's `lc_numeric` regression). It would also need a `PLUGIN_VERSION` bump, so every existing cdc-stack would need Delete + Deploy, and a live MSK run to gate it. Recorded here so the analysis is not repeated rather than shipped on inference.
+- **Kafka topic retention stays at the MSK Serverless defaults.** A review claimed this could silently lose rows on a large re-snapshot; per the MSK docs, loss would need the sink more than seven days or 250 GiB per partition behind, and Validation's exact comparison and the cut-over gate already block cut over on that result.
 
 ## v0.1.544
 
+A PostgreSQL `Full load only` run continued into CDC is now told, before deploying, that CDC re-reads the source, and the screens that called that handoff gapless are corrected.
+
 ### Fixed
 
-- **A PostgreSQL operator continuing a `Full load only` run into CDC was never told the tool is about to re-read the entire source.** `Full load only` records no replication slot, and a PostgreSQL logical slot cannot be created at a past position — so a later CDC start runs `snapshot.mode=initial` + `publication.autocreate.mode=filtered`: the connector creates its own publication and slot and re-snapshots every selected table before streaming. That is lossless and legitimate, but the source is read a second time, every row crosses MSK into DSQL again, and rows deleted on the source since the load stay on the target. The tool HAD a good explanation of this; one re-grade switched off every copy of it at once. Because `cdc_start_resnapshots` is derived (not chosen), an absent publication was re-graded to `INFO, required=False` so a red FAIL would not sit beside an enabled button — and that same re-grade emptied the remediation string, made `resnapshot_resolvable_failures` return `[]` (so the "Both ways forward re-read the source tables" fork never rendered), and left the Start dialog's "The cost is reading the source tables again" branch untaken. What survived was one INFO row, collapsed under a green badge, worded as if the operator had chosen the re-snapshot. Now: that prerequisite row is a **WARN** (still `required=False`, so `can_proceed` stays true and nothing is blocked — WARN is also what auto-expands the section so the row is read) carrying the full cost and the remedy; the same disclosure appears in the **Deploy CDC infrastructure dialog directly under the hourly cost estimate**, which is the last point at which cancelling is still cheap; and the Start dialog's "Ready to start CDC" notice no longer says the connectors "begin streaming" in "a few minutes" without mentioning the snapshot phase that precedes it. All of it is derived from one predicate pinned against `pg_snapshot_mode` itself, so the disclosure cannot drift from the connector config it describes.
-- **Four surfaces asserted a gapless handoff on the one route that re-snapshots.** The start-point card's hover help said "Automatic resumes exactly where the Full Load snapshot ended (no gap, no overlap)" unconditionally — the only explanatory text attached to Automatic anywhere on the card, so it taught the wrong model at the moment the operator was forming one. The table-set glyph said the set "is what makes the handoff gapless", gated on `full_load_ran` with no engine test. The permanent activity-log record appended "(gapless from the Full Load watermark)" whenever a watermark existed, never consulting `slot_name` — worse than silence, because Step 4 will show rows the source no longer has and that line is the only durable artifact explaining them (it now records the deleted-row residue instead). And the no-report Deploy block that a PostgreSQL operator on this route is *guaranteed* to hit first told them to verify "the source binary log", MySQL's mechanism, in the same function whose next branch was already engine-split.
-- **The start-point card contradicted the button beneath it.** For PostgreSQL Automatic with no slot the card showed an amber "Action needed" badge directly above an ENABLED blue "Start CDC" (the button's own readiness test passes on the WAL LSN), labelled the PRE-SELECTED default "Automatic — needs a Full Load slot (unavailable)", and offered the re-snapshot as what *Manual* would do — so leaving the default alone read as "I did not choose this" when it is exactly what Automatic does. The card's own code comment already said "picking Automatic without a provisioned slot is not a dead end". That start point is now treated as RESOLVED, the label names what Automatic will do, and the notice states the cost with a cause-specific remedy. The connector-config preview — whose params file prints `PgSnapshotMode: initial` / `PgPublicationAutocreateMode: filtered`, the re-snapshot in the tool's own machine-readable words — no longer early-returns on this route; MySQL always showed it, so this also closes a place where the PostgreSQL path looked like a different app.
-- **One message blamed a missing slot for three different causes, and two of its remedies were wrong.** `_cdc_watermark` deliberately suppresses `slot_name` for a load that did not reach `DONE`, so a stripped watermark cannot distinguish "never provisioned" from "not honoured yet" — and the operator whose load merely FAILED was told no slot was recorded and sent to re-run the whole load, when retrying the failed tables is enough (the slot self-heals once the job is `DONE`). An operator who chose Manual over an available slot was likewise told a slot was missing. The cause is now read off the RAW job and carries its own remedy per case: `no_slot` → start over as "Full load + CDC"; `unfinished_load` → retry the failed tables; `manual` → switch back to Automatic; `no_watermark` → no claim that anything is read "again", because nothing was read here. No wording gives a wall-clock equivalence to the Full Load either — the re-snapshot runs through the streaming pipeline, not the bulk loader, and this repo's own measurements put those an order of magnitude apart.
-- **The target-foreign-key precondition was checked only AFTER the MSK spend was authorised.** A `Full load only` run applies and validates the foreign keys by design, which is exactly how a session that later switches to CDC arrives with enforced FKs on the target — and the gate for that lived solely in the Start CDC dialog and a worker backstop. So the operator paid for the MSK Serverless cluster, then Start refused with "Remove the target's foreign keys before streaming", leaving the cluster billing while idle. The same probe now also runs in the Deploy dialog as a sequencing **warning** (Deploy stays enabled — it is never a dead end: this migration's own FKs have a one-click Remove in the Start dialog and cut over re-creates them).
-- **The AI assistant's CDC diagnostic was dead for every session, on every invocation.** `get_cdc_pipeline_diagnostics` built its payload with `_dm.cdc_start_mode` instead of `_dm.cdc_start_mode()`, so `json.dumps` raised `Object of type method is not JSON serializable` and the tool's catch-all turned it into `{"status": "error", "message": "tool lookup failed"}`. Nothing caught it because every test double is an attribute bag on which the missing name resolves to `None`; the regression test now drives the REAL `DataMigrationState` and asserts the tool answers `ok`, so any future unserialisable field fails the build instead of silently disabling the tool.
+- **A PostgreSQL `Full load only` run continued into CDC now warns that CDC re-snapshots every selected source table before streaming.** The prerequisite row is a **WARN** that blocks nothing, the Deploy CDC infrastructure dialog repeats it under the hourly cost estimate, and the "Ready to start CDC" notice mentions the snapshot phase.
+- **On that route, the start-point help, the table-set hint and the activity log no longer call the handoff gapless, and the Deploy block no longer asks a PostgreSQL user to check MySQL's binary log.** The activity log now records that rows deleted on the source since the load can remain on the target.
+- **The start-point card no longer shows an amber "Action needed" badge above an enabled Start CDC for PostgreSQL Automatic with no slot.** The pre-selected Automatic now names what it will do, and the connector-config preview is shown on this route as it is for MySQL.
+- **The missing-slot message now gives the remedy for its real cause.** Before, a load that only failed was told no slot was recorded and sent to re-run the whole load, when retrying the failed tables is enough.
+- **The Deploy CDC infrastructure dialog now warns when the target has enforced foreign keys, before the MSK Serverless cluster is paid for.** Deploy stays enabled: the Start CDC dialog removes this migration's foreign keys in one click, and cut over re-creates them.
+- **The AI assistant's CDC pipeline diagnostic now answers instead of failing on every call with "tool lookup failed".**
 
 ### Documentation
 
-- The manual's §4.3 handoff walkthrough ("Debezium begins streaming the first change after the snapshot — not from 'now,' and not by re-reading the data") is true only of a `Full load + CDC` run; it now says so and points at the `Full load only` → CDC behaviour. §10.1's engine-blind "CDC only … with no fresh Full Load" row gains the PostgreSQL caveat. `README.ko.md` and `README.ja.md` were missing the engine-split paragraph `README.md` carries, so the Korean and Japanese "At a glance" claimed only that a watermark bridges the paths gaplessly. All three languages updated.
+- In English, Korean and Japanese, the manual now says its gapless-handoff walkthrough applies to a `Full load + CDC` run and adds the PostgreSQL caveat; the Korean and Japanese READMEs gain the English README's engine-split paragraph.
 
 ## v0.1.543
 
@@ -2455,241 +2251,54 @@ PostgreSQL 16 and fixed. Every fix mutation-checked.
 
 ## v0.1.499
 
-A Full Load audit, executed against a real PostgreSQL 16 rather than read. Eight defects that
-lose, corrupt or misreport data, plus four reporting defects and a wrong-database trap. Every
-fix was mutation-checked: the defect was re-introduced and the new test confirmed to fail.
+A Full Load audit run against a real PostgreSQL 16 fixes eight defects that lose, corrupt or misreport data, four reporting defects and a wrong-database trap.
 
 ### Fixed
 
-- **A source-drop retry could skip rows it never wrote, and still report success.** The
-  resumable unit was the batch ORDINAL: `index <= high-water` means "this PK range is
-  committed" only while batch *i* denotes the same rows -- and the retry deliberately opens a
-  NEW snapshot (its own docstring explains that resuming the dead one would splice two points
-  in time, and promises the cost is only re-read I/O because `ON CONFLICT` skips what is
-  already written). The ordinal skip broke that promise: it does not re-write, it skips by
-  count. Reproduced -- with batches 0-2 committed (ids 1..6) and the application deleting
-  id=1 before the retry, the re-read's batch 3 became `[8, 9]` and **row 7 was never
-  written**, with `failures=0` and the table DONE. Because `_iter_batches` also cuts on a
-  payload-byte budget, a plain UPDATE that changes one already-loaded row's SIZE is enough --
-  no insert or delete needed. The watermark is now discarded before every re-read; a shard
-  reopening one SHARED PostgreSQL snapshot keeps it, because there the row sequence really is
-  stable.
-- **"Exclude column & reload" did nothing on a sharded table.** The shard worker does not go
-  through `migrate_table`, so it never applied the operator's oversized-LOB exclusions: the
-  column was read and written anyway, every >1 MiB value was rejected and the whole ROW
-  quarantined again -- the opposite of the intent, which is to keep the row and drop the
-  column -- and past the quarantine cap the load aborted. The recovery was therefore a no-op
-  on exactly the tables large enough to be sharded.
-- **A PostgreSQL DOMAIN bypassed the faithful read.** `format_type` reports a domain as the
-  DOMAIN's name, so the text-cast rule (json/jsonb/interval) matched nothing -- while
-  PostgreSQL still describes the result with the BASE type's OID, so psycopg applied the base
-  loader and produced the exact loss the cast prevents. Live-confirmed: a domain over jsonb
-  turned the JSON literal `null` into SQL NULL, and a domain over interval turned
-  `2 years 3 mons` into `820 days`, silently, with the table reported DONE.
-- **The tool's own remodel advice was unimplementable on the data path.** It tells the
-  operator exactly what to remodel a DSQL-unsupported PostgreSQL type to, and the loader even
-  parses the applied DDL's types -- but `PostgresValueConverter` discarded them, so every
-  value still arrived in the SOURCE type. Live-confirmed: `money` -> numeric was rejected
-  22P02 (psycopg returns `'$12.34'`), `text[]` -> jsonb was rejected 22P02, and **`bit` ->
-  bytea silently stored the ASCII digits of `'10101010'`** instead of the byte `0xAA`. The
-  read now follows the applied target type (textual targets take the canonical source text,
-  money casts to numeric, an array reads `to_jsonb`), and the bit -> bytea advice is withdrawn
-  because the loader cannot produce it faithfully.
-- **A date/time value PostgreSQL stores happily could kill the whole worker.** `infinity`, a
-  year past 9999 and a BC date load into `datetime` only by raising `psycopg.DataError` --
-  out of the streaming cursor, so not a per-row quarantine: the worker dies and the table
-  fails with a driver message ("timestamp too large (after year 10K)") naming no column.
-  These columns are now read as text, which handled all three faithfully on PostgreSQL 16.
-- **The identity-sequence sync discarded its own results when its connection dropped.** It
-  held ONE connection across every table with no reconnect -- the only post-load pass without
-  one -- and this pass runs at the END of a load that can take hours, when a short-lived DSQL
-  IAM token is most likely dead. Measured on a real backend kill: the function RAISED, 5 of 6
-  tables were left at `nextval=1` with `max(id)=11`, and even the recorded success was thrown
-  away. It now reconnects per table and keeps what it has. Separately, a failed `SELECT MAX`
-  was swallowed as a silent no-op (so the table vanished from the log while the same entry
-  promised "the first insert after cut-over cannot collide"), and `sql.Identifier(*name.split("."))`
-  split on EVERY dot, so a table whose bare name contains one addressed a relation that does
-  not exist.
-- **One exception killed the thread that carries Stop and liveness.** The Full Load progress
-  drain's loop body was unguarded, and `handle.update()` writes the job store on every
-  message. After it died, a user Stop never reached the workers (`cancel_event` is set only
-  there) and a healthy run was reaped by the 900s stall watchdog blaming an unresponsive
-  connection -- while `drain.join(timeout=5)` noticed nothing.
-- **A plain INSERT that stored fewer rows than it was sent counted them as "skipped".** Under
-  the NONE mode there is no `ON CONFLICT` clause, so there is nothing to conflict with: a
-  shortfall is lost rows, which is precisely what that mode exists to rule out. It now fails
-  the batch loudly.
-- **Quarantined rows could disappear on a resume, and a failed shard discarded its siblings'.**
-  `import_rows` cleared its quarantine sink on every call, so an attempt that skipped the
-  already-committed batches reported `quarantined=0` -- the table logged SUCCESS, no primary
-  key reached the error log, and the Validation gate never fired. Records now carry across a
-  resumed attempt, deduped by primary key. Separately, the per-row evidence loops sat in the
-  all-shards-clean branch, so one FAILED shard threw away every other shard's quarantine
-  records and index failures.
-- **"Accept quarantined rows" was a sticky, unscoped flag.** Consenting to a 3-row gap
-  auto-accepted every later run's gap, of any size, in any table -- so a load that dropped
-  thousands completed as a success nobody had agreed to, with the banner still saying "you
-  accepted that gap". The accepted row count is recorded, and a larger gap re-asks.
-- **An unknown row estimate is no longer reported as 0.** PostgreSQL 14+ reports
-  `reltuples = -1` for a never-analyzed table and `autovacuum_analyze_threshold` defaults to
-  50, so EVERY small PostgreSQL table is affected, not just freshly-loaded ones. The dialect
-  maps that to `None` on purpose; `or 0` threw the distinction away and the panel read
-  "5 / 0" -- a target apparently ahead of its source.
-- **Quarantine advice named only the one recovery that cannot work.** All three surfaces said
-  "fix the source value", impossible on a read-only source and impossible in principle when
-  the value is legitimately over 1 MiB -- the usual cause. They now also name
-  "Exclude column & reload", the tool's own answer. The sharded path's per-table log line was
-  bare ("12 rows newly loaded") with no mention of the quarantine that caused its FAILURE, and
-  now shares the single-path wording.
-- **An evaluation over ZERO tables warns instead of scoring an empty schema.** Zero migratable
-  tables is almost never a finding -- it is the wrong database, easiest to hit on PostgreSQL
-  (one database per connection, and Aurora always provides an empty `postgres` beside the real
-  one) and worst when the database and the schema share a name. The notice names the
-  DATABASE/schema confusion and lists the other databases on the server.
+- **A Full Load retry after a source connection drop no longer skips rows.** Before, if an already-loaded source row was deleted or changed size before the retry, later rows could be left unwritten while the table reported DONE.
+- **"Exclude column & reload" now works on sharded tables.** Before, the excluded column was still loaded, so the rows were quarantined again and the load could abort.
+- **A PostgreSQL DOMAIN over jsonb or interval is read faithfully.** Before, a JSON `null` silently became SQL NULL and `2 years 3 mons` became `820 days`.
+- **Full Load reads each value as the target type you remodelled it to.** Before, values still arrived in the source type and were rejected or stored wrongly; the `bit` -> bytea advice is withdrawn.
+- **PostgreSQL dates and timestamps that are `infinity`, after year 9999 or BC no longer fail the table.** They are now read as text; before, the worker died with a message naming no column.
+- **The identity-sequence sync survives a connection drop at the end of a long load.** Before, a drop left tables at `nextval=1`, a failed sync vanished from the log, and a table name containing a dot was not found.
+- **Stop and liveness keep working after an error while recording progress.** Before, one error meant Stop never reached the workers and a healthy run was killed by the 900 s stall watchdog.
+- **With the NONE conflict mode, an INSERT that stores fewer rows than it was sent now fails the batch.** Before, the lost rows were counted as "skipped".
+- **Quarantined rows are kept across a resume and across shards.** Before, a resumed load could log SUCCESS without its quarantined rows, so the Validation gate never fired, and one failed shard discarded the other shards' quarantine records and index failures.
+- **"Accept quarantined rows" covers only the gap you accepted; a larger gap asks again.** Before, one consent auto-accepted every later gap, of any size, in any table.
+- **An unknown row estimate is no longer reported as 0.** Before, a small, never-analyzed PostgreSQL table read like "5 / 0" in the panel, a target apparently ahead of its source.
+- **Quarantine advice now names "Exclude column & reload", and the sharded path's log line mentions the quarantine.** Before, the advice said only "fix the source value", which a read-only source cannot do.
+- **An Evaluation over zero tables warns of a wrong database instead of scoring an empty schema.** The notice names the database/schema mix-up and lists the other databases on the server.
 
 ### Internal
 
-- Bounded memory was MEASURED and the standing O(rows) suspicion refuted: retained memory is
-  flat across 4k / 20k / 40k rows (~0.05 bytes/row, ~0.5 MB extrapolated to 10M), peak traced
-  memory tracks one page x prefetch depth rather than row count, and `SKIP_EXISTING`'s key set
-  is rebuilt per batch. OCC retry, wait timeouts and lock ordering were checked and are sound.
-- Three of this release's own new assertions were VACUOUS on first write and were caught by
-  mutation-checking them: a whole-module string count also matched the parameter's own default;
-  a function-wide search also matched an adjacent call; and an `inspect.getsource` grep matched
-  the explanatory COMMENT rather than the emitted message. Each was replaced with a test that
-  drives the real code and asserts on its output.
+- Full Load memory was measured flat as the row count grows; OCC retry, wait timeouts and lock ordering were checked and are sound.
 
 ## v0.1.498
 
-Five defects that share one shape: a value read **once, too early**, then reused as if it were
-still current. Four were found by sweeping for that pattern after the first one turned up; the
-fifth is the mirror image of a bug fixed in v0.1.491 in one place but not its twin.
+Fixes five bugs where a value read too early was reused as if still current, including a PostgreSQL source converted with the MySQL dialect, plus ten defects in the PostgreSQL CDC prerequisite gate.
 
 ### Fixed
 
-- **Schema Conversion converted a PostgreSQL source with the MySQL dialect, and applied it.**
-  The screen read the source engine once, in the page builder — but `build_page` runs every
-  screen at page load, *before* the user has connected anything, and nothing re-enters that
-  builder afterwards (the sidebar re-invokes only the returned content callable). So on the
-  normal first-session flow a PostgreSQL user got: a `Source (MySQL)` pane, backticked
-  `AUTO_INCREMENT` source DDL, a primary-key tile naming a mechanism their database does not
-  have, and — the part that leaves the tool — **MySQL-converter target DDL written to DSQL by
-  Apply**. Only a browser hard refresh recovered, and nothing said so.
-  - Verified against real PostgreSQL 16: a PG expression default is re-quoted as a string
-    literal, so `DEFAULT 'pending'::text` became the literal 15-character text and
-    `DEFAULT now()` became `DEFAULT 'now()'` — which PostgreSQL **freezes to a constant at
-    `CREATE TABLE` time**, so every row inserted after cut over gets the same migration-time
-    timestamp. Both are accepted silently: no error, no warning, and Validation cannot catch
-    it (it compares migrated rows, not future defaults). Three PG-only warnings
-    (array/`inet` unsupported, the 1 MiB per-value cap) disappeared as well.
-  - The engine and the converter are now resolved per render/action, the converter rebuilt only
-    when the engine actually changes, and the conversion memo keyed on the converter too —
-    without that last key the labels correct themselves while Apply keeps writing the
-    MySQL-dialect DDL, which is the harder half to notice. An injected converter (tests) still
-    wins and is never rebuilt. Same shape as `query_playground`'s click-time resolver, where
-    this exact bug class was already fixed in v0.1.491 — in the screen that does *not* write
-    to the target.
-- **The AI DBA's general chat answered from whatever was true when the panel first opened.**
-  The panel caches the streamer for the whole scope, so opening it on the Connect screen froze
-  the engine word, the current step, the migration fact summary, and the Bedrock config for
-  the rest of the session: MySQL advice (binlog, `AUTO_INCREMENT`) for a PostgreSQL migration,
-  "Current step: Connect" with no facts while the chip above read e.g. `Validation`, and
-  replies still coming from the previously selected model. The grounding is now resolved per
-  **send**; `_refresh_model_line` already re-read the model for display on open, and the
-  answer now does the same.
-- **Start over silently dropped the CDC source-secret CMK.** It is deployment config, threaded
-  onto the state once at screen-build time — and `reset_in_place` re-runs `__init__` on the
-  *same* object (deliberately, so the builders' captured closures stay valid), so the value was
-  wiped with no builder left to re-supply it. The next CDC deploy then created the tool-managed
-  secret under the account's default `aws/secretsmanager` key instead of the operator's CMK,
-  with no UI signal — invisible until someone audited the secret's encryption key.
-  `cdc_deploy_role_arn`, set on the adjacent line, was already preserved; its twin was not.
-- **After Start over, CDC posted no activity events at all.** The dedupe markers were keyed on
-  `id(migration_state)` in a module-level dict, on the stated assumption that "Start over
-  rebuilds the migration state" — it does not, it resets that same object in place, so the id
-  never changed and the stale markers survived. A fresh CDC run therefore announced no
-  "CDC streaming started", no schema drift and no DLQ growth, so neither the assistant nor the
-  activity feed ever learned the stream had started or that records were being dead-lettered.
-  The markers now live **on the state**, which `__init__` clears for free (and this drops a
-  module dict that leaked an entry per stream per session).
-- **Full-load-only prerequisites listed the wrong engine's checks for a PostgreSQL source.**
-  The Full-Load branch appended MySQL's `BINLOG_ROW_FORMAT` / `BINLOG_RETENTION` / `GTID_MODE`
-  with no engine split, so a PG report was byte-identical to a MySQL one. The point of leaving
-  the CDC checks visible as SKIP is to preview what switching to CDC will additionally require
-  — so this previewed *another engine's* requirements while hiding the operator's own six
-  (`wal_level`, replication role, slot headroom, WAL retention, writer, REPLICA IDENTITY),
-  which were generated only under CDC. Those six are now previewed, and the MySQL rows say
-  **"Not applicable for this source engine"** instead of "for this mode" (which reads as
-  "these will apply once you switch to CDC" — PostgreSQL has no binary log in any mode). The
-  wording is corrected in CDC mode too. This is the mirror of v0.1.491's D-1 fix, which
-  aligned the two *modes* but left engine fitness untouched.
+- **Schema Conversion now converts a PostgreSQL source with the PostgreSQL dialect in the first session.** Before, until a browser hard refresh, it showed MySQL source DDL and Apply wrote MySQL-converted DDL to DSQL, silently turning `DEFAULT now()` into a constant migration-time timestamp.
+- **The AI DBA's general chat now reads the current engine, step, migration facts and model on every send.** Before, opening the panel on the Connect screen froze them for the session, so a PostgreSQL migration got MySQL advice and a model change was ignored.
+- **Start over keeps the CDC source-secret CMK.** Before, the next CDC deploy silently created the tool-managed secret under the account's default `aws/secretsmanager` key instead of your CMK.
+- **CDC posts activity events again after Start over.** Before, a fresh CDC run announced no "CDC streaming started", schema drift or DLQ growth to the activity feed or the assistant.
+- **Full-load-only prerequisites for a PostgreSQL source now preview PostgreSQL's CDC checks, and MySQL rows read "Not applicable for this source engine" in both modes.** Before, they showed MySQL's checks and hid PostgreSQL's.
 
-Also, from a review of the PostgreSQL-source **CDC** prerequisite gate — ten defects, each
-reproduced against a real PostgreSQL 16 before being fixed:
+In the PostgreSQL CDC prerequisite gate:
 
-- **One unreadable catalog silently disarmed every later check, and the report then said
-  "can proceed".** The probe's ~13 statements share one connection, so one transaction:
-  swallowing a failure without a rollback left it aborted, so every *subsequent* statement
-  failed with `25P02` and became `None` too. Because the object returned is still a
-  `PostgresCdcFacts` (not `None`), the blocking "readiness could not be verified" FAIL could
-  not engage — each check degraded itself to a non-blocking INFO. Measured with `pg_class`
-  revoked: **3 of 9 facts survived before the fix, 9 of 9 after.** A report that had
-  correctly blocked on a REPLICA IDENTITY of `nothing` flipped to proceeding with nothing
-  verified. Each statement is now isolated, and facts with *no* CDC-critical value read are
-  routed to the blocking FAIL like a probe that returned nothing at all.
-- **Partitioned tables passed the gate, then broke writes on the source.** The migration
-  selects the partitioned parent (the children are dropped from the inventory), but a
-  publication on a parent expands to the **leaves** and PostgreSQL enforces and logs the
-  *leaf's* identity. Live-verified: with the parent at `REPLICA IDENTITY FULL` and one leaf
-  at `NOTHING`, `UPDATE` through the parent still fails — naming the leaf — and `ALTER TABLE`
-  on the parent does not propagate. The check now grades the partitions and names the
-  offending one.
-- **`REPLICA IDENTITY USING INDEX` whose index was dropped read as usable.** PostgreSQL does
-  not reset `relreplident` when that index goes away: the table keeps reporting `'i'` while
-  behaving exactly like `NOTHING`, so every `UPDATE`/`DELETE` is refused once it is published.
-  `pg_index.indisreplident` is now consulted. A non-PK identity index is a new WARN — its
-  before-image carries only that index's columns, so the key the target upserts on arrives
-  NULL.
-- **An UNLOGGED table aborted the whole publication** with a raw driver error; it is now
-  caught per-table and named (`TABLE_REPLICABLE`).
-- **Nothing checked that the source user can CREATE the publication.** That needs CREATE on
-  the database plus ownership of every published table — neither is the REPLICATION right the
-  gate already checks, so a correctly-granted least-privilege user passed and then failed at
-  the first step of CDC, after the Full Load had run (`PUBLICATION_PRIVILEGE`).
-- **Unknown facts no longer render as confident green.** `is_in_recovery` and the two
-  privilege flags defaulted to `False`, so an unreadable source produced
-  "Source accepts writes (pg_is_in_recovery=false)" on a *required* check — failing open on
-  the one fact that decides whether a slot can exist. They are tri-state now.
-- **`max_replication_slots`/`max_wal_senders` of 0 now blocks.** A configured zero is not a
-  full pool: nothing can be freed, so the old WARN's "drop an unused slot" could not work,
-  and since Full Load takes its snapshot through the same slot the run cannot even begin.
-- **The walsender-exhaustion warning was dead in the setup the tool recommends.** Outside
-  `pg_monitor`, `pg_stat_activity` masks `backend_type` for other backends, so the count came
-  back 0 and the WARN could never fire. It reports unknown when it cannot see.
-- **A CDC-only start is warned that its publication and slot must already exist** — Full Load
-  creates them, and the connector runs with `publication.autocreate.mode=disabled`.
-- **The panel no longer drops the measurement.** It rendered `remediation or detail`, so every
-  FAIL/WARN row lost the observed value — the WAL-retention row told the operator to raise a
-  cap whose current value it never showed. `SLOT_WAL_RETENTION` was also missing from the
-  CDC-only set, so a CDC-handoff check was tagged "Full load + CDC".
+- **An unreadable source fact no longer shows as a pass, and the gate blocks with "readiness could not be verified" when no CDC-critical fact can be read.** Before, one failed catalog read silently disarmed every later check and the report said "can proceed".
+- **Partitioned tables are graded by each partition's REPLICA IDENTITY, naming the offending one.** Before, a parent passed while a leaf's identity broke `UPDATE`s on the source.
+- **A `REPLICA IDENTITY USING INDEX` whose index was dropped is no longer read as usable, and a non-primary-key identity index is a new WARN.** Before, such a table refused every `UPDATE`/`DELETE` once published.
+- **An UNLOGGED table is now caught and named under `TABLE_REPLICABLE` instead of aborting the whole publication with a raw driver error.**
+- **A new `PUBLICATION_PRIVILEGE` check verifies that the source user can create the publication.** Before, a least-privilege user without CREATE on the database and ownership of every published table passed, then failed at the first CDC step after the Full Load.
+- **A `max_replication_slots` or `max_wal_senders` of 0 now blocks, and the walsender-exhaustion warning reports unknown when it cannot see other backends.** Before, zero was only a WARN, and without `pg_monitor` the exhaustion warning never fired.
+- **A CDC-only start warns that its publication and slot must already exist**, since Full Load creates them.
+- **FAIL and WARN rows now show the measured value, and `SLOT_WAL_RETENTION` is no longer tagged "Full load + CDC".**
 
 ### Internal
 
-- The regression tests for the Schema Conversion defect **build the real screen and render it**.
-  All ten prior references to that builder were `inspect.getsource` string assertions, which is
-  why a run of releases aimed at the PostgreSQL path could ship with the path unreachable and CI
-  green — the buggy line still *mentioned* the right helper, it just read it at the wrong time.
-- The prerequisite suite now pins the mode-symmetry rule **per engine** in one test, so this
-  class of bug cannot recur a third time from a new branch.
-- Two test bugs found and fixed while verifying: a dedupe-isolation line popped a bare job id
-  from a dict whose keys were tuples (so it never matched anything), and the v0.1.491 D-1 test
-  asserted a check id must be *absent* from Full Load, contradicting the rule it asserted two
-  lines above.
-- The PostgreSQL CDC probe and its production caller had **no tests at all** — replacing the
-  probe with `return None` passed the entire suite, as did flipping `REPLICA_IDENTITY` and
-  `SOURCE_IS_WRITER` to non-blocking, and dropping the table names the probe is given. Every
-  check's correctness rested on facts nobody verified. All three are pinned now, and each new
-  assertion was mutation-checked: the defect was re-introduced and the test confirmed to fail.
+- Regression tests now render the real Schema Conversion screen and cover the previously untested PostgreSQL CDC probe.
 
 ## v0.1.497
 
@@ -2818,107 +2427,31 @@ Two inaccuracies a workshop Evaluation surfaced on a real PostgreSQL schema.
 
 ## v0.1.495
 
-A verification pass over v0.1.491-493 confirmed 20 of 26 filed items resolved, and found
-**14 defects the fixes themselves introduced**. All are fixed here. Two were self-inflicted
-regressions in shipped behaviour; one is a case where the reasoning I used to justify a
-v0.1.493 change condemns another part of the same change.
+A verification pass over v0.1.491-493 found 14 defects that those releases' own fixes introduced, all fixed here.
 
 ### Fixed
 
-- **An extension-created schema no longer takes the user's objects with it.** v0.1.493 added
-  a SCHEMA-level exclusion to `list_schemas` as "belt-and-braces" over the per-object
-  filters. It is strictly COARSER than them: a schema is a container, so excluding PostGIS's
-  `tiger_data` or pg_cron's `cron` also excluded whatever the user put inside — and people do
-  (the TIGER loader's own tables live there). That table vanished from Evaluation, could not
-  be listed for Full Load, and Validation reported MATCH over a set that silently excluded
-  it, with nothing to explain any of it. Removed; the per-object `deptype='e'` filters
-  already empty such a schema of the extension's own objects while keeping the user's.
-  - The same commit justified requiring `classid` on the ground that **a missing finding is
-    strictly worse than an over-reported one**. That argument applies against this layer, and
-    a test now asserts `list_schemas` does *not* filter.
-- **PostgreSQL routine bodies are no longer always empty.** Putting the identity arguments
-  into a routine's name (so overloads are distinguishable) broke the definition lookup, which
-  still matched `proname = :name` — `order_count()` can never equal `order_count`. Every
-  PostgreSQL function and procedure returned an empty body through the AI object-detail tool,
-  with a *false* reason blaming a dropped object or a missing privilege. Dot-splitting was
-  wrong for a second reason too: a schema-qualified argument type (`app.f(a app.hstore)`) has
-  three parts. Now matched against all four renderings a name can arrive in, so an overload
-  asked for by signature returns its own body.
-- **The friendly name works again in the AI object-detail tool.** Same root cause: only the
-  full name or the last dot-segment matched, so `order_count` — what an operator or the model
-  actually says — returned `not_found` for an object Evaluation had just listed. A supplied
-  signature still matches exactly, so one overload never resolves to another.
-- **A validation RE-CHECK is no longer reaped as stalled.** The v0.1.491 liveness fix covered
-  the checksum helpers but not this sibling call path: the re-check passed no `on_page`, so
-  the Validator's page hook was inert and the watchdog failed the job at 900 s — reporting a
-  read-only comparison with the *Full Load* wording "the load appears to have stalled", while
-  the comparison itself completed. Re-checking one large mismatched table is exactly what the
-  button is for. **Engine-independent: MySQL sources were affected too.**
-- **A non-primary-key `GENERATED AS IDENTITY` column no longer loses its value generation
-  silently.** The v0.1.492 fix keyed on a `nextval(` default, but a PostgreSQL identity column
-  has **no `pg_attrdef` default at all** — so only the legacy `serial` spelling was covered and
-  the PG10+ *recommended* one stayed silent. `attidentity` is now recorded for every column,
-  not only the key, via a new `ColumnDef.identity`.
-- **`OVERSIZED_LOB` is advice, not per-table manual work.** Adding `text` to the PostgreSQL
-  set made the rule fire on nearly every real schema, because `text` is PostgreSQL's idiomatic
-  string type — a plain schema read "Moderate effort" purely because a column has no length
-  limit, with no evidence any value approaches 1 MiB. Re-rated to `RECOMMENDATION`, matching
-  its sibling rule. That is the same unusable-signal shape v0.1.493 fixed for extension
-  objects, reintroduced one release later in a different place.
-- **The paste-ready `ALTER TABLE … ADD CONSTRAINT … CHECK` now quotes identifiers.** It is the
-  only in-tool route to re-creating a dropped CHECK, so for a mixed-case or spaced name the
-  remedy itself was a syntax error — while the `CREATE TABLE` beside it quoted correctly.
-- **The Schema Conversion primary-key picker speaks the source's language.** v0.1.491 fixed
-  the converter warnings and Evaluation but not the picker, where the decision is actually
-  made: a PostgreSQL operator was told about AUTO_INCREMENT, and the "no alternative applies"
-  hint explained the absence in MySQL terms.
-- **The drift DETAIL text is engine-correct.** The summary line was made source-neutral in
-  v0.1.491; the detail a PostgreSQL operator reads on the sign-off report was not, so it
-  explained the verdict with two coordinates their database does not have. It now says why
-  drift is deliberately not computed from a WAL LSN.
-- **The oversized-LOB pre-tick can no longer disagree with the offer.** The reverse map was a
-  second, hand-kept copy of PostgreSQL type knowledge, already missing `bpchar`/bare `varchar`,
-  and it stripped the length modifier — so a bounded `character varying(50)` fell into the
-  `text` bucket and could be pre-ticked in a dialog whose confirm NULLs the column for every
-  row. Both halves are now gated on the single `is_pg_oversized_lob_type` predicate.
-- **A restored session keeps its engine.** The new PostgreSQL-aware call sites read only
-  `source_config`, which a snapshot without connection coordinates leaves `None` — so right
-  after a restore the pre-load LOB panel claimed "no oversized LOB columns" for a schema full
-  of `text`/`bytea`, the pre-tick was empty, and the watermark panel labelled MySQL rows. One
-  `session_source_type` helper now consults the restored hint, as `ui/connect.py` already did.
+- **A schema created by an extension (such as PostGIS's `tiger_data`) no longer hides the user's own tables inside it.** Before, such a table vanished from Evaluation and Full Load, and Validation reported MATCH without it.
+- **The AI object-detail tool returns PostgreSQL routine bodies, asked for by plain name or by signature.** Before, every PostgreSQL function and procedure came back empty with a false reason, and a plain name such as `order_count` returned `not_found`.
+- **A Validation re-check is no longer failed as stalled at 900 s, on MySQL and PostgreSQL sources alike.** Before, re-checking a large mismatched table ended with the Full Load message "the load appears to have stalled".
+- **A PostgreSQL non-primary-key `GENERATED AS IDENTITY` column no longer loses its value generation silently.** Before, only the legacy `serial` spelling was covered.
+- **`OVERSIZED_LOB` is now a `RECOMMENDATION`, not per-table manual work.** Before, a plain PostgreSQL schema read "Moderate effort" just because a column is `text`.
+- **The paste-ready `ALTER TABLE … ADD CONSTRAINT … CHECK` that re-creates a dropped CHECK now quotes identifiers.** Before, it was a syntax error for a mixed-case or spaced name.
+- **The Schema Conversion primary-key picker and the drift detail on the sign-off report speak PostgreSQL to a PostgreSQL source.** Before, the picker talked about AUTO_INCREMENT and the drift detail cited coordinates a PostgreSQL database does not have.
+- **The oversized-LOB pre-tick matches the offer, so a bounded `character varying(50)` is no longer pre-ticked.** Before, it could be pre-ticked in a dialog whose confirm sets the column to NULL in every row.
+- **A restored PostgreSQL session keeps its engine.** Before, right after a restore the pre-load LOB panel reported no oversized LOB columns, the pre-tick was empty and the watermark panel used MySQL labels.
 
 ### Added
 
-- **One finding for a source database collation Aurora DSQL does not match**
-  (`PG_DATABASE_COLLATION`). The v0.1.491 per-column capture deliberately ignores the
-  collation named `default` — that is not a collation, it is "this database's default" — which
-  hid the ORDINARY case: on a stock RDS/Aurora PostgreSQL every text column inherits
-  `en_US.utf8` while DSQL runs `C`. Measured on the live cluster: DSQL reports
-  `datcollate = 'C'`, so `'Bob' < 'alice'` is TRUE and `ORDER BY` yields `A, B, a, b`; the same
-  queries on `en_US.utf8` give FALSE and `a, A, b, B`. Ordering and range predicates change
-  after cut over while every row count and checksum still matches. Worded not to overstate it:
-  equality and UNIQUE enforcement are unchanged.
+- **A new finding, `PG_DATABASE_COLLATION`, when the source database's collation (for example `en_US.utf8`) differs from Aurora DSQL's `C`.** Ordering and range predicates change after cut over while row counts and checksums still match; equality and UNIQUE enforcement are unchanged.
 
 ### Testing
 
-- **The load-bearing line behind the quarantine-recovery button now has a real test.** Its
-  only guard was an AST assertion that the `source_type` keyword *appears* — which a
-  hard-coded `SourceType.MYSQL` would also satisfy — and it guarded a different call site than
-  the one that can regress. I had recorded that a behavioural test was impossible because the
-  helper was a closure; the honest fix was to stop making it a closure. It is now the
-  module-level `make_lob_candidates_for(inventory, session)` factory, and the test drives the
-  shipped body. It fails under all three ways the wiring can regress.
-- The shared PostgreSQL test double gained `.first()`, without which the single-value catalog
-  probes hit their own best-effort `except` and returned `None` — a probe test would have
-  passed for the wrong reason.
+- The quarantine-recovery button's source-engine wiring now has a behavioural test.
 
 ### Unchanged (reported, and correct as shipped)
 
-- The "no slot in this run" branch of the CDC slot-health fix is unreachable in the running
-  app — which its own docstring already states as defensive-only, so there is nothing to fix.
-- `is_pg_oversized_lob_type` treating a bare `character`/`char` as unbounded is unreachable:
-  PostgreSQL's `format_type` always renders a modifier-less char as `character(1)`. Those two
-  spellings are dropped as dead weight, with the reason recorded.
+- Two reported items were confirmed unreachable: the CDC slot-health "no slot in this run" branch, and a bare `character`/`char` in the oversized-LOB type check.
 
 ## v0.1.494
 
@@ -3021,242 +2554,45 @@ proposed fix for triggers is also inert and is replaced.
 
 ## v0.1.492
 
-A fix-request note reported that a PostgreSQL source's oversized `text`/`bytea` values pass
-all three gates in silence and that the post-quarantine recovery button disappears. All of
-it is confirmed, plus one more instance of the same root cause. **One of the note's own
-conclusions was backwards and is corrected here.**
+A fix-request note reported that a PostgreSQL source's oversized `text`/`bytea` values went unflagged and that the post-quarantine recovery button disappeared; both are fixed, and one of the note's conclusions is corrected.
 
 ### Fixed
 
-- **A PostgreSQL migration gets its post-quarantine recovery button back.** The
-  "Exclude column & reload" action's candidate list came from
-  `lob_exclusion_candidates(inventory)` with no `source_type`, so it fell back to the MySQL
-  default and matched `mediumtext`/`longblob` against a PostgreSQL inventory's `text`/`bytea`
-  — nothing matched, and the renderer's "no candidates → do not offer a dead button" early
-  return then hid the only in-tool route forward for every PostgreSQL source. The other two
-  callers of that function pass the engine; this one, added later, never picked it up.
-  - **The loss is the RECOVERY ROUTE, not the data.** The oversized value is loudly
-    reported either way (per-row quarantine, the amber completeness banner, the Validation
-    deficit). What a PostgreSQL operator lacked was the fix: the pre-load exclusion panel is
-    locked once a load has committed and its own text points at *Start over*, which discards
-    Evaluation, Schema Conversion (including hand/AI-edited DDL) and the CDC inputs. The
-    per-table banner meanwhile advises "fix the source value and reload", impossible on a
-    read-only source.
-  - PostgreSQL is strictly more exposed to this than MySQL: `text`/`bytea` are **unbounded
-    by default**, whereas a MySQL user has to choose `mediumtext`/`longblob` deliberately.
-  - Pinned by an AST assertion on the call site. A behavioural test cannot reach it — the
-    helper is a closure inside the screen builder, and every existing test of this button
-    injects it as a lambda, which is exactly why the defect survived (one of them even pins
-    the "empty → no button" branch it exploits).
-- **Evaluation and Schema Conversion no longer stay silent about oversized PostgreSQL
-  columns.** The manual documents the Evaluation `OVERSIZED_LOB` flag as the signal for
-  this and names PostgreSQL explicitly, yet the rule could not fire: it was excluded from
-  the PostgreSQL rule set, and merely registering it would have found nothing forever
-  because it matches MySQL type NAMES while a PostgreSQL inventory holds `format_type`
-  spellings. Schema Conversion suppressed its counterpart too — oversized-LOB was the only
-  entry in that engine-branched tuple with no `_pg_*` pair. Added `PgOversizedLobRule` and
-  `_pg_oversized_lob_warning`, both reading one shared predicate now in `core.assessor`, so
-  Evaluation, Schema Conversion and the UI's exclusion offer cannot disagree about which
-  columns are at risk.
-  - This is the one DSQL limit whose breach **cannot be undone by reloading** — the value
-    does not fit — which is why silence at the go/no-go step mattered.
-- **`json` / `jsonb` are now covered, and an unbounded `varchar` with them.** See below: the
-  reasoning that excluded them was wrong.
-- **The exclude dialog pre-ticks the right column for a PostgreSQL source.** The quarantine
-  reason names the DSQL *type*, and PostgreSQL → DSQL is the identity for these types, so
-  the MySQL map (`mediumblob`→`bytea`) matched nothing and the dialog opened with nothing
-  selected. Kept as a separate PostgreSQL map rather than merged into the MySQL one: MySQL
-  has its own `text` type, and although it cannot reach this helper today, merging would
-  make that exclusion load-bearing for correctness. A `jsonb` reason no longer also matches
-  the `json` entry.
-- **The manual no longer claims the capture-stage exclusion is "driven by the Evaluation
-  `OVERSIZED_LOB` flag".** Tracing `column.exclude.list` shows no such dependency for
-  *either* engine: the exclusion is an opt-in card on the Data Migration / CDC step reading
-  the same type set. Reworded in all three languages (the `DsqlSinkTask` Javadoc carries the
-  same sentence and is deliberately left alone — editing connector source would require a
-  `PLUGIN_VERSION` bump and a Delete + Deploy cycle on live CDC stacks for a comment).
-- **A restored or refreshed PostgreSQL session no longer exports a report titled "MySQL to
-  Aurora DSQL".** Found by sweeping for the note's root cause (an engine default the caller
-  does not pass): four sites rebuild `EvaluationResult` and dropped `source_type`, so after
-  clicking Generate in Schema Conversion, either Refresh-browser button, or any app restart,
-  the Step-1 deliverable was mislabelled. The three in-place rebuilds now use
-  `dataclasses.replace`, so the next field added cannot repeat this.
+- **A PostgreSQL migration gets its "Exclude column & reload" button back after a quarantine, and the dialog pre-ticks the right column.** Before, the button never appeared, so the only in-tool way forward was *Start over*, which discards Evaluation, Schema Conversion and the CDC inputs.
+- **Evaluation's `OVERSIZED_LOB` flag and its Schema Conversion counterpart now fire for a PostgreSQL source.** Before, both stayed silent about the one DSQL limit a reload cannot undo.
+- **The manual no longer says the capture-stage column exclusion is driven by the Evaluation `OVERSIZED_LOB` flag.** For both engines it is an opt-in card on the Data Migration / CDC step.
+- **A restored or refreshed PostgreSQL session no longer exports its Evaluation report titled "MySQL to Aurora DSQL".** Before, Generate in Schema Conversion, either Refresh-browser button or an app restart mislabelled it.
 
 ### Corrected (the note's conclusion was backwards)
 
-- **`json`/`jsonb` are NOT exempt from the 1 MiB cap.** The note argued the code was right
-  to exclude them and the manual was the looser statement, citing a measurement: a
-  1,117,396-character text value reported `pg_column_size` 4400, i.e. it compressed. That
-  observation is true and settles nothing:
-  - DSQL auto-compresses `text`/`varchar`/`bpchar` **as well as** `json`/`jsonb`, so
-    compression cannot discriminate between them. If it justified dropping `json` it would
-    equally justify dropping `text`, leaving the set empty.
-  - The documentation puts the 1 MiB limit on `bytea`, `text`, `json` and `jsonb`, and for
-    `json`/`jsonb` states it applies to the **compressed** size — which relocates the cap,
-    it does not remove it.
-  - This is the same mistake v0.1.468 spent a release reverting: a compression probe does
-    not overrule a documented quota. Acting on the note as written would have loosened
-    customer-facing docs in three languages.
-  So the code comment was wrong and the manual was right. The set is now
-  `{text, bytea, json, jsonb}` plus an unbounded `character varying` (length-aware, so
-  `varchar(50)` is untouched), and the corrected reasoning is recorded beside it.
+- **`json` and `jsonb` are not exempt from the 1 MiB limit: the at-risk set is now `text`, `bytea`, `json`, `jsonb` and an unbounded `varchar`.** The note took their compression as an exemption, but the documented limit still applies, to the compressed size.
 
 ### Known and deliberately not changed
 
-- The CDC sink's pre-write 1 MiB guard measures the **raw** byte length, while the
-  documented cap for `json`/`jsonb` and `text` is on the **compressed** size. A highly
-  compressible document between those two points is dead-lettered although DSQL would have
-  accepted it. It is visible (DLQ depth, Validation's missing count), not silent. Closing it
-  means letting DSQL arbitrate — attempt the write and dead-letter on `54000` — which is a
-  deliberate connector design change requiring a `PLUGIN_VERSION` bump and a Delete + Deploy
-  infrastructure cycle, so it belongs in its own decision rather than folded in here.
+- **The CDC sink dead-letters a `json`/`jsonb` or `text` value over 1 MiB raw even when its compressed size would fit.** It shows in the DLQ depth and Validation's missing count, not silently; changing it is a separate connector design decision.
 
 ## v0.1.491
 
-A PostgreSQL-source path audit reported 17 findings. All 17 were re-verified against the
-code and then attacked by three independent skeptics each (is the reading right, does it
-reproduce, is the proposed fix right). **16 stand and are fixed below; one was refuted and
-the current behaviour pinned instead.** Three of the audit's own conclusions were wrong and
-are corrected here rather than implemented as written.
+A PostgreSQL-source path audit reported 17 findings: 16 are fixed below, one was refuted, and three of the audit's own conclusions are corrected rather than implemented as written.
 
 ### Fixed
 
-- **A column excluded from the migration is no longer missing from the Validation report.**
-  `run_validation` strips the operator's excluded columns from each `TableDef` *before* the
-  Validator runs — which is what makes the comparison correct, since a column with no target
-  data would otherwise mismatch on every row. But `checksum_excluded_columns` is then
-  computed from that already-stripped list, so the column appeared in neither the comparison
-  nor the "columns not compared" disclosure: the report printed
-  `Data identical: yes (N/N tables matched)` with no trace that a column holds no data on
-  the target at all. The exclusion is now stamped onto the finished report
-  (`TableValidationResult.migration_excluded_columns`) and stated in the text/JSON report and
-  the readiness panel.
-  - **Engine-independent — MySQL was affected identically.** `_apply_column_exclusions` has
-    no engine branch.
-  - The verdict is deliberately untouched: skipping the column is right, only the silence
-    was wrong. Reported in every mode, and worded as "holds no data on the target" rather
-    than "not compared", because the reason and the remedy differ from the FLOAT/JSON case.
-- **A long CHECKSUM validation can no longer be reaped while healthy.** `_target_checksum`
-  accepted an `on_page` liveness hook but did not forward it to the keyset loop, and
-  `_source_checksum_for` had no such parameter — so for a single-column-PK table (the common
-  case) *neither* side beat the watchdog for the whole scan, which is the longest stretch of
-  a run with no other statement in between. This is exactly what `set_page_hook` exists to
-  prevent.
-  - The obvious test for this is vacuous: the row-count helpers beside these already
-    forwarded the hook, so "did the hook fire during validate()?" passes with the defect
-    fully present (confirmed by reverting the fix — it still passed). The regression test
-    drives the two checksum helpers directly.
-- **Evaluation no longer stays silent about three PostgreSQL conditions Schema Conversion
-  warns about.** The v1 rule set excluded them as "MySQL-specific", but the distinction that
-  matters is whether a rule reads a MySQL *type string* or a *structural field*:
-  - `numeric(40,10)` read AUTO at Evaluation even though `clamp_pg_numeric` will silently
-    clamp it at Schema Conversion — `_DECIMAL_BASES` already contains `numeric`, so the
-    shared rule was correct for PostgreSQL all along and is simply registered now.
-  - A PostgreSQL **generated column** read "compatible" at Evaluation while the converter
-    warns it becomes an ordinary column that drifts on the first write. It was not even
-    listed in the exclusion docstring.
-  - A **serial / identity** key got the hot-partition recommendation at Schema Conversion but
-    not at Evaluation.
-  - The latter two get PG-worded rules rather than the shared MySQL classes, whose text says
-    "MySQL generated columns" and "AUTO_INCREMENT" — a list-only fix would have put a MySQL
-    feature in front of a PostgreSQL operator.
-- **A non-primary-key `serial` / identity column no longer loses its sequence default
-  silently.** `pg_column_default_sql` discarded every `nextval(...)` with no warning on the
-  premise that "the primary-key strategy governs it" — true only for the key column, since PG
-  enrichment sets `auto_increment_column` for a primary key only. Any other sequence column
-  reached the target with neither identity nor default and nothing said so, so the first
-  INSERT that omits it writes NULL instead of the next number. Keyed on the primary key, not
-  on `auto_increment_column`, so an un-enriched inventory cannot produce a wrongly-worded
-  note about its own key column.
-- **The dropped-CHECK note now shows the expression and the statement to re-add it.** It
-  said the expression "is shown in Evaluation" — untrue, Evaluation lists constraint *names*
-  — and told a PostgreSQL operator about "a MySQL CHECK expression". The expression was
-  captured all along (`CheckConstraintDef.expression`) and simply never displayed. The note
-  now prints each constraint with its expression plus a ready-to-run
-  `ALTER TABLE … ADD CONSTRAINT … CHECK (…) NOT VALID`.
-  - Automatically re-emitting the CHECK is deliberately **not** done: DSQL supports CHECK,
-    but a source expression can use functions DSQL does not accept, and carrying constraints
-    over is a post-load pipeline (as foreign keys are) that needs its own design and live
-    verification — not a side effect of a wording fix.
-- **PostgreSQL CDC now checks WAL retention, the analog of the MySQL binlog-retention
-  check.** CDC resumes from the slot created at the Full Load snapshot point, and a finite
-  `max_slot_wal_keep_size` lets the source discard that WAL and invalidate the slot — the same
-  silent Full-Load-to-CDC gap the MySQL check exists to catch, and it was not checked at all.
-  WARN-only with the same calibration (`-1` = unlimited = PASS; unknown = INFO). Read from
-  `pg_settings`, not `SHOW`, which renders a unit-suffixed string.
-  - `BINLOG_RETENTION` also reappears as a SKIP in PostgreSQL CDC mode: it was present as a
-    SKIP in the *weaker* Full Load report and absent from the stronger one.
-- **The replication-slot health panel no longer vanishes when the stack name drifts.** It
-  re-derived the slot name from the mutable stack name, while every other PostgreSQL path
-  (`dispatch_source_config`, `_drop_pg_source_replication`) prefers the recorded/deployed
-  name — their comments say why. Since the derived name embeds a hash of the stack name, an
-  attach/rename/restore pointed the health read at a slot that never existed, so the whole
-  WAL-pressure panel silently disappeared for a live, healthy slot. The deployed `PgSlotName`
-  is now read from the same describe the phase probe already performs.
-- **The Query Playground reads the source engine's dialect.** It hard-coded the MySQL
-  parser. For a PostgreSQL migration that is not cosmetic: `"user_name" || '@' || domain`
-  parses as MySQL into `'user_name' OR '@' OR domain` — a **different query**, still labelled
-  AUTO ("no review needed"), which the Test button would then run against the real target.
-  PostgreSQL-only syntax (`@>`, `::jsonb`) instead failed to parse, fell to `OTHER`, and so
-  could not be tested at all. The MySQL-only rewrites (`ON DUPLICATE KEY UPDATE`,
-  `JSON_UNQUOTE`) are skipped for a PostgreSQL source, and a parse error names the right
-  engine.
-- **Four PostgreSQL prerequisite checks are filed under the right heading.**
-  `_PREREQ_CATEGORY_BY_CHECK` mapped 12 of the (then) 18 check ids and the lookup falls back
-  to "Schema & Tables", so `wal_level`, the replication role, slot headroom and the
-  writer check — all server settings/privileges — were filed as per-table readiness, leaving
-  "Source Configuration" nearly empty on a PostgreSQL CDC run. Gating never depended on the
-  category, so nothing functional was wrong. A test now asserts the map covers the enum,
-  which is how five checks slipped in unnoticed.
-- **The primary-key strategy notes no longer advise a PostgreSQL operator about
-  AUTO_INCREMENT.** The shared DSQL-constraint phase runs for a PostgreSQL source too
-  (enrichment sets `auto_increment_column` for a serial/identity key), so all three strategy
-  messages named a MySQL feature the database does not have. The MySQL strings stay
-  byte-identical — a committed conversion snapshot pins them.
-- **The watermark panel trusts the engine it knows instead of guessing.** It inferred the
-  engine from `bool(watermark.wal_lsn)`, but a PostgreSQL Full-Load-only LSN read is
-  best-effort (`None` without the privilege), so a PostgreSQL run whose LSN came back empty
-  rendered MySQL binlog/GTID/server-UUID rows and reported an "unavailable binlog coordinate"
-  for a source that has no binlog.
-- **A non-default PostgreSQL column collation is now captured and disclosed.**
-  `_reflect_tables` hard-codes `collation=None` (SQLAlchemy does not supply it) and only the
-  MySQL enricher filled it, so the collation warning could never fire for a PostgreSQL
-  source. A column collated case-/accent-insensitively landed under DSQL's default
-  collation, changing `=`, `LIKE`, `ORDER BY` and UNIQUE semantics while every row count and
-  checksum still matched. Any non-default collation is reported, because a PostgreSQL
-  `collname` is an arbitrary name whose sensitivity cannot be read off the string the way
-  MySQL's `_ci` suffix can.
-- **The text report no longer claims "Drifted: no" with nothing to compare.** `drifted`
-  defaults to `False` when no coordinate was comparable, which the report printed as a flat
-  all-clear on the one line an operator reads to confirm a pre-cut-over write freeze held —
-  and that is the state of *every* PostgreSQL run, whose MySQL probes are deliberately
-  skipped to keep the shared snapshot intact. Determinability is now derived from `basis`,
-  exactly as the UI already does, and the undetermined message is source-neutral.
-  - The audit's proposed fix — read the WAL LSN and treat an advance as drift — is **not**
-    implemented, and should not be: an idle PostgreSQL source advances its LSN on its own
-    (autovacuum, checkpoints, `wal_level=logical` bookkeeping), so that comparison would
-    report drift on a source nobody wrote to. Making the existing report honest is the
-    correct fix; a real PostgreSQL drift signal needs a quiescence-safe coordinate.
-- **`timetz` stays offset-agnostic when the applied target types are unavailable.** The
-  `timetz` arm sat inside `if applied:`, so a table whose applied types could not be resolved
-  fell back to a raw `::text` render on both sides. The CDC sink stores `timetz`
-  UTC-normalized (Debezium `ZonedTime`) while Full Load keeps the source offset, so every
-  CDC-written row false-MISMATCHed — a blocking cut-over verdict on correct data. An applied
-  type still wins, so a deliberate remap away from `timetz` is honoured.
-  - The audit's stated trigger (a reconnect empties `target_type`) is wrong and was verified
-    not to happen: the conversion state object always exists by the time Validation reads it,
-    and a session restore rehydrates it. The reachable route is a PK strategy whose DDL
-    clause does not parse.
+- **A column excluded from the migration is now named in the Validation report and the readiness panel as holding no data on the target.** Before, the report said `Data identical: yes` with no trace of it; MySQL sources were affected too, and the verdict is unchanged.
+- **A long CHECKSUM validation is no longer reaped as stalled while it is healthy.** Before, a table with a single-column primary key could be stopped mid-scan.
+- **Evaluation now flags three PostgreSQL conditions Schema Conversion already warned about: a `numeric` that will be clamped, a generated column, and the hot-partition recommendation for a serial / identity key.**
+- **A non-primary-key `serial` / identity column no longer loses its sequence default silently.** The tool now warns, because an INSERT that omits the column writes NULL instead of the next number.
+- **The dropped-CHECK note now shows each expression and a ready-to-run `ALTER TABLE … ADD CONSTRAINT … CHECK (…) NOT VALID` to re-add it.** The CHECK is still not re-created automatically, because a source expression can use functions DSQL does not accept.
+- **PostgreSQL CDC now checks WAL retention (`max_slot_wal_keep_size`), as MySQL CDC checks binlog retention.** A finite setting can invalidate the slot and leave a silent Full Load-to-CDC gap; the check only warns.
+- **The replication-slot health panel no longer disappears when an attach, rename or restore changes the stack name.** Before, it read a slot name that never existed.
+- **The Query Playground parses with the source engine's dialect.** Before, PostgreSQL `||` was parsed as MySQL `OR`, a different query still labelled AUTO that the Test button would run against the target.
+- **PostgreSQL runs no longer show MySQL wording or misfiled checks.** Four prerequisite checks (such as `wal_level`) now sit under "Source Configuration", the primary-key strategy notes no longer mention AUTO_INCREMENT, and the watermark panel no longer shows binlog/GTID rows.
+- **A non-default PostgreSQL column collation is now captured and reported.** Before, a case- or accent-insensitive column silently changed `=`, `LIKE`, `ORDER BY` and UNIQUE behaviour on DSQL while row counts and checksums still matched.
+- **The text report no longer prints "Drifted: no" when nothing could be compared, which was every PostgreSQL run.** The audit's proposed WAL-LSN comparison is not implemented, because an idle PostgreSQL source advances its LSN on its own.
+- **Rows written by CDC to a `timetz` column no longer false-MISMATCH when the applied target types are unavailable.** Before, this gave a blocking cut-over verdict on correct data.
 
 ### Unchanged (reported, and the current behaviour is correct)
 
-- **`jsonb` stays in the checksum.** The audit asked for `jsonb` to be excluded alongside
-  `json`. It must not be: PostgreSQL stores `jsonb` decomposed and re-serializes it through
-  `jsonb_out` on read, so both ends emit the same canonical text whatever wrote the row —
-  the CDC sink's compact form included. `json` keeps its bytes verbatim, which is why it has
-  no byte-identical cross-engine form. Broadening the check would have dropped the type
-  customers actually use out of the only value-level verification there is. A test already
-  pinned the distinction; the reasoning is now recorded beside it so it is not "fixed" again.
+- **`jsonb` stays in the checksum.** The audit asked to exclude it with `json`, but PostgreSQL re-serializes `jsonb` to the same canonical text on both ends, whatever wrote the row.
 
 ## v0.1.490
 
@@ -3495,83 +2831,21 @@ are corrected here rather than implemented as written.
 
 ## v0.1.482
 
+This release fixes how CDC teardowns and deploys are reported and gated, progress cards that froze, and an AI panel timer that leaked.
+
 ### Fixed
 
-- **A Start over wiped the multi-stack CDC teardown queue it had just written, so a teardown of
-  several stacks announced that billing had stopped after only the first one.** The queue's only
-  writer runs in the SAME synchronous handler as the session reset (the dialog calls the CDC
-  teardown, then the reset), so it was written and wiped in one event — every time. That made
-  `teardown_queue_progress`, `next_unfinished_teardown` and `advance_cdc_teardown` dead code in
-  production, reachable only from tests that seeded the queue by hand: the banner never said
-  "1 of 3", never advanced to the next stack, and the completion notice named only the tracked
-  one — while the rest were still deleting and still billing for MSK / NAT. The queue and the
-  finished-teardown record now survive the reset. Both fields' docstrings had claimed they did.
-- **A CDC teardown no longer blocks the prerequisite checks — and through them, Full Load.** The
-  gate lumped `DELETE_IN_PROGRESS` in with a live connector operation and explained it as "A
-  migration operation is in progress". With no prerequisite report,
-  `full_load_run_guard_reason` then refuses to start a load, so a ~15–45 minute teardown silently
-  gated the main flow behind a reason that was false — and it cleared with no explanation when the
-  stack finally vanished. A teardown is now excluded for exactly the reason the infrastructure
-  create already was: nothing streams, no connector exists and no load is running, so re-running
-  the checks is what that time is for. Both halves of the gate needed it — the status, and the
-  in-session delete job, whose `kind="delete"` makes `cdc_streaming_started` answer True.
-  **Stop CDC (`UPDATE_IN_PROGRESS`) keeps blocking**: it leaves MSK, the topics and the immutable
-  partition plan in place, so it really is a live pipeline operation.
-- **Prerequisites no longer paints a deleting or failed cdc-stack green.** Its "ready" state folds
-  EVERY non-stable CloudFormation status (only `CREATE_COMPLETE` / `UPDATE_COMPLETE` /
-  `UPDATE_ROLLBACK_COMPLETE` / `IMPORT_COMPLETE` are stable), so a stack being torn down — or stuck
-  in `ROLLBACK_COMPLETE` / `CREATE_FAILED` / `DELETE_FAILED` — was announced in a green success box
-  with a positive "Ready" badge as "already deployed, so there is nothing to provision here", while
-  the CDC card one sub-step below, reading the same state, correctly said "CDC infrastructure is
-  being deleted". One screen contradicting itself. The badge, tone and copy now come from the raw
-  status through the same pure helper the CDC card uses, and the section re-polls while the status
-  can still change on its own. The fold itself is unchanged and still hides the deploy form — a
-  `CreateStack` against a same-named deleting stack is rejected anyway — and no new action is added
-  here, because Delete already lives one sub-step below.
-- **A delete that is progressing normally is no longer diagnosed as a failed one.** Both the
-  "leftover infrastructure needs cleanup" panels and the app-wide teardown banner treated the
-  in-flight statuses (`DELETE_IN_PROGRESS`, `ROLLBACK_IN_PROGRESS`, `UPDATE_ROLLBACK_IN_PROGRESS`)
-  as failures, because they share the un-attachable bucket with the genuinely stuck ones. The
-  panels said "a previous teardown did not finish" and recommended `Retain resources` in the
-  CloudFormation console — which would abandon the very MSK / NAT resources the delete was about to
-  remove cleanly, the opposite of the stated goal of stopping the cost. The banner said "CDC
-  teardown failed — action needed" for a teardown that was simply still working. Both now split the
-  two cases and describe the in-flight one as in progress, at warning rather than error severity.
-- **The teardown failure banner reports the status it observed instead of asserting
-  `DELETE_FAILED`.** It named that status for every failed teardown, including a job that timed out
-  or was reconciled after a restart with the stack in `ROLLBACK_COMPLETE` — sending the operator to
-  hunt a status the console never showed. It now echoes the observed status, or says plainly that
-  the last reported state is not a completed delete when none was read.
-- **A failed CDC deploy now reports the CloudFormation reason it already had.** The notification
-  read `job_error` only to ask whether a restart had interrupted the job, then discarded it in
-  favour of a generic per-kind sentence recommending a second Delete — so a stack that failed for a
-  nameable reason (a quota, a subnet with no egress, an IAM gap) showed boilerplate. The real cause
-  is now appended.
-- **A lost job record no longer freezes a poll forever.** The Full Load and Validation pollers are
-  one-shot chains that re-arm only by rendering again, so `except JobNotFoundError: return` killed
-  the chain for the rest of the session: the load card stayed "In progress" with a spinner, the
-  foreign-key card froze on its counter, and Validation sat at IN_PROGRESS with a Cancel button that
-  could never resolve — only a restart triggers the reconcile in `session_persistence`. Both now
-  either re-arm (when the foreign-key pass is still running) or do a terminal reconcile and one
-  full refresh. The CDC deploy poller's lost-job path likewise now refreshes the whole card, which
-  re-probes the stack, instead of refreshing a region that early-returns to empty. An AST test
-  guards the whole class: no one-shot poller's `JobNotFoundError` handler may bare-return.
-- **The AI panel's chat tick is cancelled, not just deactivated.** nicegui's timer loop reads
-  `active` only to decide whether to invoke the callback — the loop keeps waking on the interval
-  until `cancel()` runs. All three exit paths only deactivated, leaking one 8.33 Hz asyncio task per
-  chat turn, each retaining the full reply through its closure, on the same event loop that serves
-  the UI, for as long as the conversation lived.
+- **Start over keeps a multi-stack CDC teardown queue, so the banner counts the stacks ("1 of 3") and moves on to the next one.** A teardown of several stacks announced that billing had stopped after the first one, while the others were still deleting and billing for MSK / NAT.
+- **A CDC teardown no longer blocks the prerequisite checks or Full Load (Stop CDC still does, because MSK and the topics stay in place).** A teardown of about 15–45 minutes held the flow behind a false "A migration operation is in progress".
+- **Prerequisites no longer shows a deleting or failed cdc-stack as a green "Ready".** It now gives the same status as the CDC card below it and re-checks while that status can still change.
+- **A delete that is still progressing is reported as in progress, as a warning rather than a failure.** The "leftover infrastructure needs cleanup" panels and the teardown banner called it a failure, and the panels recommended `Retain resources`, which would abandon the MSK / NAT resources the delete was about to remove.
+- **Failure notices say what actually happened.** The teardown failure banner shows the status it observed instead of always `DELETE_FAILED`, and a failed CDC deploy now adds the CloudFormation reason to its otherwise generic notice.
+- **When their job record is lost, Full Load and Validation keep polling or settle to their final state, and the CDC deploy card refreshes in full.** Until a restart, the Full Load card stayed "In progress" with its spinner, Validation with a Cancel button that never resolved.
+- **The AI panel no longer leaks a background timer on every chat turn.** Each one held the full reply and kept waking on the event loop that serves the UI for as long as the conversation lived.
 
 ### Note
 
-- A reported crash from "bare repeating `ui.timer`" was **investigated and refuted**, so nothing
-  changed for it. The premise — that nicegui's `Timer._run_in_loop` captures the slot context
-  outside the loop — is true of `nicegui/timer.py`, but `ui.timer` instantiates the ELEMENT
-  subclass, which overrides `_handle_delete()` to cancel and `_should_stop()` to include
-  `is_deleted`: tearing down the anchor cancels the timer, so there is no next tick and no
-  exception (confirmed on the pinned nicegui with a live browser probe over ~58,000 create/destroy
-  cycles). The investigation found the opposite hazard instead — `_run_in_loop` catches a raising
-  tick and keeps polling while a one-shot chain does not — which is the lost-job fix above.
+- **A reported crash from a bare repeating `ui.timer` was investigated and refuted**, so nothing changed for it.
 
 ## v0.1.481
 
@@ -7169,103 +6443,19 @@ generated columns, expression indexes, comments, partitioning, collations)._
 
 ## v0.1.334
 
-_Batches several CDC-review fixes under one patch (the ECR Public image is republished
-once for the batch)._
+_Several CDC fixes in one patch (the ECR Public image is republished once for the batch)._
 
 ### Fixed
 
-- **Ordinary CDC poison rows falsely raised a "source schema change detected" banner.**
-  `classify_schema_drift` mapped any class-22 SQLSTATE (`22001` string-too-long, `22003` numeric
-  out-of-range, `22007` bad datetime, `22P02` bad text) to a `TYPE_CHANGE` drift — but those are
-  per-**value** rejections that ordinary bad data raises with no source DDL change at all, so a
-  single oversized/out-of-range quarantined row was reported as "the source changed a column's
-  type," steering the operator toward a schema reconciliation that was not the real problem. Drift
-  classification is now restricted to the three **structural** SQLSTATEs (determined by the row's
-  column set / a column's declared type, which a source DDL change produces): `42703` → ADD
-  COLUMN, `23502` → DROP COLUMN, `42804` (datatype_mismatch) → TYPE CHANGE. A class-22 value error
-  stays an ordinary quarantine (still counted in DLQ depth, not surfaced as drift).
-
-- **Every CDC status poll re-discovered the CloudWatch metric dimensions ~5× and re-paged
-  `ListMetrics` every ~5 s.** `applied_ops_by_table` (3 op metrics) plus `replication_lag_by_table`
-  and `replication_lag_series` (the same `ReplicationLagMs` metric, twice) each ran the bounded
-  `ListMetrics` pagination on every poll — 5 discovery passes per tick for data that changes only
-  when a new table starts emitting, inflating CloudWatch cost/latency with the poll rate and
-  risking throttling (which blanks the monitor). `_list_metric_dimensions` is now memoized per
-  `(stack, metric)` for a short TTL, collapsing the passes within a poll and the re-discovery
-  across polls to one pagination per metric per window; the live `GetMetricData` data reads stay
-  uncached so the numbers remain current.
-
-- **The DLQ view missed pre-existing quarantines on a late/headless attach.** The first CloudWatch
-  DLQ read looked back only the trailing hour, so a CDC run that had been dead-lettering for longer
-  than that before the operator opened the UI (e.g. a headless `run_e2e_migration.py` stream)
-  silently omitted the earlier quarantines — and once the read cursor advanced forward they could
-  never be picked up. The first-read look-back is now widened (`_DLQ_INITIAL_LOOKBACK_SECONDS`) to
-  capture a realistic late-attach backlog; subsequent polls still read incrementally from the
-  cursor (each read is `limit`-bounded, so history is not re-scanned every poll).
-
-- **Clicking "Start CDC" ran blocking AWS/file work on the UI event loop, freezing every
-  browser session on Fargate.** The Start-CDC confirm handler performed a deploy-role
-  `AssumeRole` (deployer build), an STS `GetCallerIdentity`, a ~50 KiB template read, and a config
-  load synchronously on the single asyncio loop that serves all sessions — so the click stalled
-  every session for the round-trip (longer under STS throttling). All of that setup now runs inside
-  the submitted background job body (worker thread), matching the sibling infra-deploy path; the
-  event loop only builds the pure params and submits the job.
-
-- **The CDC monitor re-scanned the entire (uncapped) DLQ error log 4–5× on every ~5 s poll.**
-  The depth badge, per-table chips, drift banner, and record list each called `cdc_dlq_records`,
-  which copied the whole append-only error log and re-ran the per-record CDC/Full-Load predicate —
-  O(records) work repeated 4–5× per tick and growing unbounded exactly during a drift storm when
-  the log is largest (the opposite of the project's bounded-work stance). `cdc_dlq_records` is now
-  memoized on the log's append-only record count (via a new O(1) `ErrorLogStore.count`), so the
-  copy + filter runs only when a new record actually arrives; an unchanged count hands back the
-  cached view, and a reset drops the count to 0 and invalidates it.
-
-- **A connector CREATE_FAILED rollback surfaced an opaque message instead of the diagnosed
-  cause.** On a connector failure the stack rolls back and the connectors-pass wait raises before
-  the per-connector RUNNING-waits (which diagnose on real names) are reached — so its own rollback
-  diagnosis is the only chance to surface the cause. But it was handed a synthetic
-  `"<src> + <sink>"` pseudo-name that matched no CloudWatch log stream (`connector_log_tail`
-  matches a stream by substring), so the worker-log diagnosis was always dead on this primary
-  failure path and the operator got the opaque "Stack operation ended in
-  'UPDATE_ROLLBACK_COMPLETE'". The wait now takes the list of REAL connector names and scans each
-  one's worker log, so a known failure (source unreachable, access denied, partition-quota
-  exhaustion, a plugin-packaging defect) surfaces as actionable guidance.
-
-- **CDC dropped the sub-second precision of a MySQL `TIME(1–6)` value (Full Load ↔ CDC
-  divergence).** The sink's `DebeziumTypeConverter.microsToTime` built the value with
-  `java.sql.Time.valueOf(LocalTime)`, and `java.sql.Time` holds only hour/minute/second — the
-  JDK contract discards the sub-second field — so a CDC-applied fractional `TIME` landed
-  truncated (`12:34:56` for a source `12:34:56.789012`), while the Full Load path (Python
-  `datetime.time(microsecond=…)`) kept the microseconds. The two write paths therefore disagreed
-  and Validation flagged a mismatch on every fractional-`TIME` row. The converter now returns a
-  `java.time.LocalTime`, which pgjdbc binds to a `time`/`time(n)` column with full microsecond
-  precision (and is timezone-independent). Rebuilds the DSQL sink jar; connector plugin
-  `PLUGIN_VERSION` → `v31` (a `PLUGIN_VERSION` bump requires Delete + Deploy of the CDC infra to
-  take effect).
-
-- **The CDC cost estimate understated MSK Connect ~3×.** `estimate_cdc_hourly_cost` assumed a flat
-  "two connectors at 1 MCU each" ($0.22/hr), but the defaults deploy 2 (source) + 4 (sink) = 6 MCU,
-  so it understated MSK Connect ~3× and the whole hourly figure ~30–40% — the opposite of the tool's
-  cost-awareness principle. The MSK Connect component now derives from the actual source + sink MCU
-  counts × the per-MCU rate, so the estimate tracks the real deploy (and a sink resize).
-
-- **A CDC dead-letter caveat rendered as loose red text instead of a design-system notice.** The "a
-  zero count is expected while the sink is stalled" caveat (a stalled sink never reaches a record to
-  quarantine, so a zero depth is not evidence nothing was lost) was a bare `text-red-700` label; it
-  now uses `render_notice(tone="warning", …)` so the box + amber border + leading icon carry the
-  severity, per the design system.
-
-- **The CDC deploy-role session now auto-refreshes its credentials, so a long deploy no longer
-  expires mid-flight (H5 root-cause prevention).** `build_assumed_role_session` returned static
-  1-hour `sts:AssumeRole` credentials, but the deployer reuses one session for a whole operation
-  that can exceed an hour (each connector RUNNING-wait ≤45 min; an AZ-retry delete + recreate passes
-  an hour) — so the credentials expired mid-flight and every CloudFormation read threw
-  `ExpiredToken` (the case v0.1.333's fail-fast surfaces). The production path now builds botocore
-  `RefreshableCredentials` that re-run `AssumeRole` before expiry (chaining off the base identity),
-  keeping the long op supplied with valid credentials; the injected-`session_factory` test path
-  stays static (botocore-free), preserving the unit-test contract. The refreshable path uses
-  botocore internals and can't be exercised end-to-end offline — validate it against a live >1 h
-  deploy before relying on it; the deployer's fail-fast still surfaces any expiry cleanly regardless.
+- **An ordinary CDC poison row no longer raises the "source schema change detected" banner.** Only an added, dropped or retyped column is reported as drift now; a single rejected value stays an ordinary quarantine, still counted in the DLQ depth.
+- **The CDC monitor no longer repeats its CloudWatch metric discovery about five times, or re-reads the whole dead-letter log four to five times, on every ~5 s poll.** The metric repeats added CloudWatch cost and risked throttling that blanks the monitor, and the log re-reads grew without bound during a burst of drift.
+- **The DLQ view's first read now looks back further than the last hour, so it also shows a run's earlier quarantines when you open the UI late.** Before, it looked back only one hour, so older records never appeared.
+- **Clicking "Start CDC" no longer freezes every browser session on Fargate.**
+- **A connector that ends in CREATE_FAILED now shows its diagnosed cause instead of "Stack operation ended in 'UPDATE_ROLLBACK_COMPLETE'".** A known failure, such as an unreachable source, now comes with actionable guidance.
+- **CDC now keeps the fractional seconds of a MySQL `TIME(1–6)` value as Full Load does, so Validation no longer flags those rows as mismatched.** Delete and Deploy the CDC infrastructure to pick up the fix (connector plugin `v31`).
+- **The CDC cost estimate now counts the MSK Connect capacity the stack actually deploys.** Before, it assumed 2 MCU where the defaults deploy 6, understating MSK Connect about 3× and the hourly total by 30–40%.
+- **The CDC note that a zero dead-letter count is expected while the sink is stalled is now a warning notice, not loose red text.**
+- **The CDC deploy role's credentials now refresh themselves, so they no longer expire in the middle of a deploy that runs past an hour.** This could not be tested end to end offline; validate it on a live deploy of over an hour before relying on it.
 
 ## v0.1.333
 
@@ -11444,101 +10634,25 @@ once for the batch)._
 
 ## v0.1.150
 
+This release stops offering a half-deleted CDC stack for Attach, locks the object browser during a schema apply, and separates conversion recommendations from real conversion warnings.
+
 ### Fixed
 
-- **A half-deleted CDC stack is no longer offered for "Attach", and no longer goes
-  silent.** After a teardown that ended in `DELETE_FAILED`, the Data Migration step
-  showed an inviting **"Attach to &lt;stack&gt; (DELETE_FAILED)"** button. Attaching to
-  such a stack cannot work — its resources are partly gone, so nothing can stream — and
-  the button buried the fact that actually mattered: the leftover **Amazon MSK / NAT was
-  still billing** with no session tracking it. Discovered stacks are now split by
-  status: failed / rolled-back / deleting ones get an **error** notice naming the
-  billing risk and telling the user to finish the delete, with **no** attach button;
-  only healthy stacks are attachable.
-  - The cross-view teardown banner no longer clears itself on a *job* that finished
-    while the *stack* is still broken. A `DELETE_FAILED` outcome — or a job record lost
-    to an app restart — used to clear the marker and hide the banner entirely. It now
-    also consults the last probed stack status, so leftover billable infrastructure
-    stays visible and actionable.
-
-- **A view's source DDL is now formatted instead of one endless line.** MySQL's
-  `SHOW CREATE VIEW` returns the whole definition on a single line prefixed with server
-  bookkeeping (`ALGORITHM=`, `DEFINER=`, `SQL SECURITY`), and it was shown raw — an
-  unreadable wall of text, and unusable in the side-by-side diff, where the target side
-  *is* pretty-printed so the two could never line up. The source is now re-rendered with
-  sqlglot in MySQL dialect and the server metadata is stripped (it has no bearing on the
-  conversion, and round-tripping `DEFINER=\`user\`@\`host\`` turned its backticks into
-  double quotes — invalid MySQL shown to the user). An unparseable definition is still
-  shown verbatim, which is exactly when the operator needs to see it as-is.
-- **The object browser is locked while a schema apply runs.** The apply worker is handed
-  a fixed object list when it starts, so re-ticking mid-run could not change what it
-  writes — it only desynchronized the screen from the target. Worse, "Generate DDL" or
-  "Reset all" during a run would swap or discard the DDL the in-flight apply is
-  executing. The tree, the bulk buttons, the filter, the source refresh, Generate and
-  Reset are all disabled with an explanation while the apply is in progress.
+- **A half-deleted CDC stack is no longer offered for "Attach", and the teardown banner stays visible while the stack is still broken.** A failed (such as `DELETE_FAILED`), rolled-back or deleting stack, whose leftover Amazon MSK / NAT still bills, now gets an error notice that names the billing risk and tells you to finish the delete.
+- **A view's source DDL is now shown formatted, without MySQL's `ALGORITHM=` / `DEFINER=` / `SQL SECURITY` prefix, instead of one unreadable line.** A definition that cannot be parsed is still shown as-is.
+- **The object browser is locked while a schema apply runs.** Changing the selection mid-run did not change what the apply wrote, and "Generate DDL" or "Reset all" could swap or discard the DDL it was running.
 
 ### Changed
 
-- **The object browser's two panels now line up.** "Select all" / "Unselect all" moved
-  onto the **Source (MySQL)** header row (beside the refresh) and the primary-key legend
-  moved below the tree. Both used to sit above the source tree, pushing it down while
-  the target tree started right after its filter — so the side-by-side comparison read
-  as visibly misaligned.
-
-- **A failed "drop & replace" now says how to fix it, instead of repeating the
-  database's dangerous hint.** Replacing a table that a view still selects from failed
-  with the raw driver error — `cannot drop table … because other objects depend on it
-  … HINT: Use DROP ... CASCADE`. That hint is the wrong advice here: cascading would
-  silently delete a view this tool may not be able to recreate. The apply already
-  pre-drops every view **in the selection** before recreating tables, so a blocking
-  view simply was not selected (typically created by an earlier apply). The failure now
-  names the blocking view and says to select it in the object browser and re-run — the
-  pre-pass then drops it first and its own apply unit recreates it — while explicitly
-  steering away from `DROP ... CASCADE`. Dependency failures are no longer OCC-retried
-  either: a dependency is hard state, not a transient conflict.
+- **The object browser's two panels now line up: "Select all" / "Unselect all" sit on the Source (MySQL) header row and the primary-key legend below the tree.**
+- **A "drop & replace" blocked by a view now names that view and tells you to select it in the object browser and re-run, and warns against `DROP ... CASCADE`.** Before, it showed the database's raw error with a `DROP ... CASCADE` hint, which would silently delete a view the tool may not be able to recreate.
 
 ### Changed
 
-- **Schema Conversion now separates recommendations from real conversion gaps.**
-  Everything was listed under **"Conversion warnings"** with the same amber `MANUAL`
-  badge, so throughput advice looked like a defect: a kept `AUTO_INCREMENT` key
-  converts perfectly and works — moving to a UUID/random or cached-identity key is a
-  *performance* suggestion for DSQL's partitioning, not a problem to fix. It sat right
-  next to "foreign key constraints were removed from the DDL", which genuinely dropped
-  something. Conversion notes now carry a `kind` (`LOSS` / `RECOMMENDATION`) and the UI
-  renders two sections: **Conversion warnings** (something could not be carried over or
-  changed meaning — keeps the MANUAL/UNSUPPORTED severity) and **Recommendations**
-  (calm info-blue `RECOMMENDED` badge, with a line clarifying the conversion is
-  complete). The per-object header counts them separately too, so a table whose only
-  note is advice no longer reads as "Review needed · 1 warning".
-  - Notes default to `LOSS` — what every note historically meant — so only the
-    AUTO_INCREMENT key notes opt into `RECOMMENDATION`. The composite-key note stays a
-    `LOSS`: it really does change what the application must key on.
-  - The AUTO_INCREMENT messages were reworded to lead with what happened ("the integer
-    key was kept and converts cleanly") instead of with "causes hot partitions", which
-    described a risk as though it were a failure.
-- **The primary-key picker uses AWS-style tiles instead of a segmented control.**
-  Keep source PK vs Composite key is a design decision with lasting consequences (a
-  composite key changes every query, join and upsert, and DSQL keys are immutable once
-  created), so each option now gets a Cloudscape "Tiles" card explaining the trade-off
-  — the pattern AWS uses for consequential choices, where a segmented control is for
-  switching views. Added `radio_tiles` to `ui/design.py` as the single source of truth
-  for that look.
-- **The source/target DDL diff now uses the AWS Console code-surface treatment.** Every
-  changed line was filled with a solid red or green wash — and because a heterogeneous
-  MySQL→DSQL conversion rewrites nearly every line, that painted the whole panel. It
-  read as an error report rather than a review surface, and the saturated fill competed
-  with the monospace text. The code area is now **neutral** (white surface, quiet
-  header) and the change is carried by a narrow **`+` / `−` status gutter** plus a
-  barely-there row wash (a `-50` shade at 40% alpha). Color is no longer the only
-  signal, so the diff stays legible in a monochrome screenshot and for a colorblind
-  reader. Only the side that actually changed is marked, so a rewritten line is one
-  before/after pair instead of two loud blocks. The tokens moved into `ui/design.py`
-  (`CODE_*` / `DIFF_*`) as the single source of truth.
-- **The "Recommendations" explanation is a tooltip, not standing text.** The
-  "optional tuning suggestions, not problems to fix" line is now on a help glyph beside
-  the heading — the `RECOMMENDED` badge and the heading already carry the message, and
-  this block repeats for every object.
+- **Schema Conversion now lists performance advice under a separate Recommendations section with an info-blue `RECOMMENDED` badge, apart from the Conversion warnings (`MANUAL` / `UNSUPPORTED`) for what could not be carried over or changed meaning.** A kept `AUTO_INCREMENT` key, which converts and works, used to show as an amber `MANUAL` warning, and a table whose only note was that advice read "Review needed · 1 warning".
+- **The primary-key choice (Keep source PK / Composite key) is now a pair of AWS-style tiles that each explain the trade-off, instead of a segmented control.** A composite key changes every query, join and upsert, and Aurora DSQL keys cannot be changed once created.
+- **The source/target DDL diff now uses a neutral code surface with a `+` / `−` gutter and a faint row tint, marking only the side that changed, instead of solid red and green fills.** A MySQL-to-DSQL conversion rewrites nearly every line, so the old diff painted the whole panel and read as an error report.
+- **The "Recommendations" explanation is now a tooltip beside the heading instead of text repeated for every object.**
 
 ## v0.1.149
 

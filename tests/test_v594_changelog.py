@@ -8,25 +8,28 @@ the code fails here rather than leaving the entry wrong.
 
 * The Fixed bullet on a MySQL row lock over an outer join that arithmetic or a common
   function makes inner says it was v0.1.593's known issue and that such a query now gets
-  ``ROW_LOCK_OCC``; the Known-issue bullet that replaces v0.1.593's is narrowed to the
-  functions the tool does not count (``TRIM``, ...).
+  ``ROW_LOCK_OCC``, and that a lock v0.1.593 called runnable though Aurora DSQL refuses it
+  (``WHERE b.x = NULL``) now gets ``ROW_LOCK_REFUSED``; the Known-issue bullet that replaces
+  v0.1.593's is narrowed to the functions the tool does not count (``TRIM``, ...).
 * The Fixed bullet on a PostgreSQL view's ``FOR SHARE`` / ``FOR NO KEY UPDATE`` names
   ``VIEW_ROW_LOCK_REWRITTEN`` and says it was v0.1.593's known issue.
 * The Upgrade notes name v0.1.593's ``VIEW_LOCK_REWRITTEN_NOTE`` and
-  ``view_lock_refused_note`` as removed, and the two names that remain.
+  ``view_lock_refused_note`` as removed.
 * The Known issues no longer carry v0.1.593's PostgreSQL view lock bullet or its arithmetic
   outer-join bullet, and have no bullet on excluding a NOT NULL-domain column (the exclusion
-  is refused, so there is nothing left to warn about); the entry has no numeric(18,6) domain
-  text (that item was not shipped).
-* A trigger that fires on TRUNCATE is Review needed at effort Medium, not Unsupported; a
-  routine in another language is Unsupported at effort Significant. The other PostgreSQL
-  triggers' bullet says PostgreSQL's built-in trigger functions exist on Aurora DSQL.
-* The bare-varchar Upgrade note says the size check treats such a column as text while the
-  table an earlier version created still holds varchar; the downgrade note names the two
-  ColumnDef fields v0.1.593 drops on restore.
-* The domain size-check bullet says Schema Conversion's oversized-LOB note gives each column
-  its own limit (it said 1 MiB for every column, a bare ``bpchar`` included), and that the
-  NOT NULL-domain refusal, the offer and the advice follow the applied DDL.
+  is refused, so there is nothing left to warn about, and the Fixed bullet says so); the entry
+  has no numeric(18,6) domain text (that item was not shipped).
+* A trigger that fires on TRUNCATE is Review needed at effort Medium, not Unsupported, and
+  its logic moves to a statement-level DELETE trigger; a routine in another language is
+  Unsupported at effort Significant. The other PostgreSQL triggers' bullet says PostgreSQL's
+  built-in trigger functions exist on Aurora DSQL.
+* The bare-varchar Upgrade note says to recreate a table an earlier version created with a
+  no-length varchar before relying on the size check; the downgrade note says going back to
+  v0.1.593 is possible and to run Evaluation again there (until then it grades a domain over
+  a domain Review needed with only its own domain's ``CREATE DOMAIN``).
+* The domain size-check bullet says a NOT NULL-domain column cannot be excluded unless its
+  target DDL uses the base type (the refusal follows the applied DDL). Schema Conversion's
+  oversized-LOB note giving each column its own limit is pinned by a code test only.
 """
 
 from __future__ import annotations
@@ -110,21 +113,18 @@ def test_the_outer_join_lock_verdicts_the_bullets_state() -> None:
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_outer_join_bullet_names_the_known_issue_and_row_lock_occ(language: str) -> None:
-    bullet = _bullet(_section(language, _FIXED), "`b.x + 1 = 2`")
+    bullet = _bullet(_section(language, _FIXED), "`ROW_LOCK_OCC`")
     assert f"({_V593_KNOWN_ISSUE[language]})" in bullet, language
     assert "`ROW_LOCK_OCC`" in bullet and "`ROW_LOCK_REFUSED`" in bullet, language
-    refused = _bullet(_section(language, _FIXED), "`b.x = 1 IS NULL`")
-    assert refused.startswith("  - **") and "`ROW_LOCK_REFUSED`" in refused, language
-    # The examples test_the_outer_join_lock_verdicts_the_bullets_state checks.
-    assert "`b.x DIV 2 = 1`" in bullet, language
-    for example in ("`b.x = NULL`", "`b.x IN (NULL)`", "`b.x = 10 / 0`"):
-        assert example in refused, (language, example)
+    # A lock v0.1.593 called runnable is now refused: the example
+    # test_the_outer_join_lock_verdicts_the_bullets_state checks.
+    assert "`WHERE b.x = NULL`" in bullet, language
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_narrowed_known_issue_names_trim(language: str) -> None:
     known = _section(language, _KNOWN)
-    bullet = _bullet(known, "`TRIM(b.s) = 'a'`")
+    bullet = _bullet(known, "`TRIM`")
     assert "`ROW_LOCK_REFUSED`" in bullet and "`EXISTS`" in bullet, language
     # v0.1.593's bullet (arithmetic, `WHERE b.x + 1 = 2`) is gone: that case is fixed.
     assert "b.x + 1" not in known, language
@@ -178,8 +178,6 @@ def test_the_upgrade_notes_name_the_removed_view_lock_names(language: str) -> No
     bullet = _bullet(_section(language, _UPGRADE), "`VIEW_LOCK_REWRITTEN_NOTE`")
     assert "`view_lock_refused_note`" in bullet, language
     assert _REMOVED[language] in bullet, language
-    assert "`rewrite_unsupported_lock_strength`" in bullet, language
-    assert "`row_lock_refusal`" in bullet, language
 
 
 # -- 4. What the Known issues no longer carry ---------------------------------------------
@@ -214,15 +212,16 @@ def test_known_issues_drop_what_this_release_fixes(language: str) -> None:
     assert "`VIEW_ROW_LOCK_REWRITTEN`" not in known, language
     assert _NOT_NULL_DOMAIN[language] not in known and "23502" not in known, language
     # The refusal is described where it was fixed.
-    assert "(23502)" in _bullet(_section(language, _FIXED), "(*NOT NULL domain*)"), language
+    fixed = _bullet(_section(language, _FIXED), "(*NOT NULL domain*)")
+    assert _NOT_NULL_DOMAIN[language] in fixed, language
     # The item that was not shipped (a domain over bare numeric) has no text.
     assert "numeric(18,6)" not in _entry(language), language
 
 
 _FOLLOWS_THE_APPLIED_DDL = {
-    "en": "the offer, the refusal and the size check's advice follow the applied DDL",
-    "ko": "제외 제안, 거부, 크기 검사의 안내는 적용된 DDL을 따릅니다",
-    "ja": "除外の候補、拒否、サイズの確認の助言は適用済みの DDL に従います",
+    "en": "unless its target DDL uses the base type",
+    "ko": "타깃 DDL이 기본 타입을 쓰지 않는 한 제외할 수 없으며",
+    "ja": "ターゲット DDL が基本型を使わない限り除外できず",
 }
 
 
@@ -255,8 +254,6 @@ def test_a_not_null_domain_column_given_its_base_type_can_be_excluded() -> None:
 def test_the_domain_bullet_says_the_refusal_follows_the_applied_ddl(language: str) -> None:
     bullet = _bullet(_section(language, _FIXED), "(*NOT NULL domain*)")
     assert _FOLLOWS_THE_APPLIED_DDL[language] in bullet, language
-    changed = _bullet(_section(language, _CHANGED), "`not_null_domain_blocks(")
-    assert "`ExclusionContext.applied_types`" in changed and "`applied`" in changed, language
 
 
 # -- 5. TRUNCATE triggers and routines in other languages ---------------------------------
@@ -296,7 +293,7 @@ def test_the_truncate_trigger_is_review_needed_and_the_routine_unsupported(
     trigger = _bullet(fixed, "`TRIGGER_UNSUPPORTED`")
     assert "Review needed" in trigger and medium in trigger, language
     assert "Unsupported" not in trigger, language
-    assert "`DELETE`" in trigger and "3,000" in trigger, language
+    assert "`DELETE`" in trigger, language
     routine = _bullet(fixed, "`PROC_PLPGSQL`")
     assert "Unsupported" in routine and significant in routine, language
 
@@ -304,10 +301,10 @@ def test_the_truncate_trigger_is_review_needed_and_the_routine_unsupported(
 _BUILT_IN_TRIGGER_FUNCTIONS = {
     "en": "PostgreSQL's built-in trigger functions (such as "
           "`suppress_redundant_updates_trigger()`) exist on Aurora DSQL",
-    "ko": "PostgreSQL의 기본 제공 트리거 함수(`suppress_redundant_updates_trigger()` 등)는 "
-          "Aurora DSQL에 있지만",
-    "ja": "PostgreSQL の組み込みのトリガー関数 (`suppress_redundant_updates_trigger()` など) は "
-          "Aurora DSQL にあるものの",
+    "ko": "PostgreSQL의 기본 제공 트리거 함수(`suppress_redundant_updates_trigger()` 등)가 "
+          "Aurora DSQL에 있다고",
+    "ja": "PostgreSQL の組み込みのトリガー関数 (`suppress_redundant_updates_trigger()` など) が "
+          "Aurora DSQL にあると",
 }
 
 
@@ -345,17 +342,14 @@ def test_a_bare_varchar_is_measured_as_text_once_the_ddl_says_text() -> None:
 
 
 _VARCHAR_UNTIL_RECREATED = {
-    "en": "treat such a column as `text` (1 MiB) while the table on Aurora DSQL still holds "
-          "`varchar` (65,535 bytes)",
-    "ko": "그런 컬럼을 `text`(1 MiB)로 다루지만 Aurora DSQL의 테이블은 여전히 "
-          "`varchar`(65,535바이트)이므로",
-    "ja": "そうした列を `text` (1 MiB) として扱いますが、Aurora DSQL のテーブルは引き続き "
-          "`varchar` (65,535 バイト) なので",
+    "en": "a no-length `varchar` before relying on the size check",
+    "ko": "길이 없는 `varchar`로 만든 테이블은 크기 검사에 의지하기 전에 다시 만드세요",
+    "ja": "長さのない `varchar` で作成したテーブルは、サイズの確認に頼る前に作り直してください",
 }
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_reapply_note_says_the_old_table_still_holds_varchar(language: str) -> None:
+def test_the_reapply_note_says_to_recreate_a_varchar_table(language: str) -> None:
     bullet = _bullet(_section(language, _UPGRADE), "**Drop & reload**")
     assert _VARCHAR_UNTIL_RECREATED[language] in bullet, language
     assert "**Replace existing objects**" in bullet, language
@@ -378,26 +372,24 @@ def test_the_new_column_fields_are_left_out_of_a_payload_while_empty() -> None:
     assert dumped["base_type"] == "text"
 
 
+_GOING_BACK = {
+    "en": ("going back to v0.1.593 is possible", "run Evaluation again there"),
+    "ko": ("v0.1.593으로 되돌릴 수 있습니다", "그곳에서 Evaluation을 다시 실행하세요"),
+    "ja": ("v0.1.593 に戻すこともできます", "戻したら Evaluation をもう一度実行してください"),
+}
+
+
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_downgrade_note_names_the_dropped_fields(language: str) -> None:
-    bullet = _bullet(_section(language, _UPGRADE), "`inner_domains`")
-    assert "`domain_not_null`" in bullet and "v0.1.593" in bullet, language
-    assert "`CREATE DOMAIN`" in bullet and "Unsupported" in bullet, language
+def test_the_downgrade_note_says_to_run_evaluation_again(language: str) -> None:
+    # v0.1.593 restores a session this version saved without inner_domains and
+    # domain_not_null (test_the_new_column_fields_are_left_out_of_a_payload_while_empty).
+    going_back, rerun = _GOING_BACK[language]
+    bullet = _bullet(_section(language, _UPGRADE), going_back)
+    assert rerun in bullet, language
+    assert "`CREATE DOMAIN`" in bullet and "Review needed" in bullet, language
 
 
 # -- 6. Schema Conversion's oversized-LOB note gives each column its limit -----------------
-
-_NOTE_LIMIT_SENTENCE = {
-    "en": "Schema Conversion's note now labels each column with its limit, as the finding "
-          "does; it said 1 MiB for every column, also for a bare `bpchar`, which holds 4,096 "
-          "bytes.",
-    "ko": "이제 Schema Conversion 노트도 `OVERSIZED_LOB` 항목처럼 각 컬럼을 그 한도와 함께 "
-          "표시합니다. 예전에는 모든 컬럼에 1 MiB라고 했으며, 4,096바이트까지만 담는 길이 없는 "
-          "`bpchar`도 그랬습니다.",
-    "ja": "Schema Conversion の注記も、`OVERSIZED_LOB` の検出結果と同じく、各列をその上限と"
-          "ともに示すようになりました。以前はすべての列を 1 MiB としており、4,096 バイトまで"
-          "しか入らない長さのない `bpchar` も同じでした。",
-}
 
 
 def test_the_schema_conversion_lob_note_gives_each_column_its_limit() -> None:
@@ -420,9 +412,3 @@ def test_the_schema_conversion_lob_note_gives_each_column_its_limit() -> None:
     assert "note (app.note, a domain over character varying, limit 65,535 bytes)" \
         in warning.message, warning.message
     assert "1 MiB" not in warning.message.split(" (For json/jsonb", 1)[0], warning.message
-
-
-@pytest.mark.parametrize("language", LANGUAGES)
-def test_the_domain_bullet_says_the_note_gives_each_column_its_limit(language: str) -> None:
-    bullet = _bullet(_section(language, _FIXED), "(*NOT NULL domain*)")
-    assert _NOTE_LIMIT_SENTENCE[language] in bullet, language

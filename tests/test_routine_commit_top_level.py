@@ -8,7 +8,8 @@ An Aurora DSQL procedure can COMMIT (or ROLLBACK) only when it is CALLed at the 
 CALL inside an explicit transaction block (BEGIN ... CALL ... COMMIT) cannot, so the batching
 advice holds only for a top-level CALL. Every place that gives the advice says so: the
 Evaluation / Schema Conversion routine finding (MySQL and PostgreSQL source) and the AI DBA's
-re-create chat prompt, and the v0.1.592 CHANGELOG entry in all three languages.
+re-create chat prompt. The v0.1.592 CHANGELOG entry (all three languages) leaves the advice
+to the finding, so it must not give it without the qualifier.
 
 Pure text: no source, no Aurora DSQL, no AI service.
 """
@@ -46,20 +47,11 @@ def test_the_reimplementation_prompt_says_batched_commits_need_a_top_level_call(
     assert f"must COMMIT in batches, which it can do only when it is {_TOP_LEVEL}" in system
 
 
-@pytest.mark.parametrize(
-    ("name", "said"),
-    [
-        ("CHANGELOG.md", "which it can do only when it is `CALL`ed at the top level, not "
-                         "inside an explicit transaction block."),
-        ("CHANGELOG.ko.md", "명시적 트랜잭션 블록 안이 아니라 최상위에서 `CALL`했을 때만 할 수 "
-                            "있습니다."),
-        ("CHANGELOG.ja.md", "明示的なトランザクションブロックの中ではなく、トップレベルで `CALL` "
-                            "したときだけです。"),
-    ],
-)
-def test_the_changelog_entry_says_it_too(name, said) -> None:
-    # FAILS WITHOUT THE FIX: each language stopped at the batching sentence.
+@pytest.mark.parametrize("name", ["CHANGELOG.md", "CHANGELOG.ko.md", "CHANGELOG.ja.md"])
+def test_the_changelog_entry_does_not_give_the_advice_without_the_qualifier(name) -> None:
+    # The entry once stopped at the batching sentence; it now leaves the advice to the
+    # finding (pinned above), so it must not mention COMMIT at all.
     # The v0.1.592 entry by its heading, not by position: a later release sits above it.
     text = (_ROOT / name).read_text(encoding="utf-8")
     entry = text.split("\n## v0.1.592\n", 1)[1].split("\n## v0.1.591\n", 1)[0]
-    assert said in entry
+    assert "COMMIT" not in entry
