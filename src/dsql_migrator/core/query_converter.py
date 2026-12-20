@@ -30,6 +30,9 @@ What it does:
   write -- ``SET GLOBAL``, a variable, a ``SYSTEM`` the Evaluation inventory does not tell --
   is left as written and flagged, and one inside a transaction is flagged too: Aurora DSQL
   undoes it if the transaction does not commit (see :func:`_rewrite_time_zone`).
+- **Chained transactions:** a chained ``COMMIT`` / ``ROLLBACK`` (``AND CHAIN``), which Aurora
+  DSQL refuses, is written as two statements, ``COMMIT; BEGIN`` / ``ROLLBACK; BEGIN`` (see
+  :func:`_rewrite_transaction_chains`).
 - **Row locks** (Requirement 4.2): Aurora DSQL runs ``SELECT ... FOR UPDATE`` (with
   any WHERE clause, across joins) and ``FOR KEY SHARE`` but takes no locks: it checks
   the selected rows at COMMIT and fails the transaction with SQLSTATE 40001 on a
@@ -242,6 +245,9 @@ CODE_EXPLAIN_STATEMENT = "EXPLAIN_STATEMENT"
 # A MySQL SET time_zone the conversion cannot write as Aurora DSQL's SET TIME ZONE (SYSTEM,
 # a variable, SET GLOBAL, ...): Aurora DSQL has no time_zone parameter.
 CODE_TIME_ZONE = "TIME_ZONE"
+# A MySQL session behaviour Aurora DSQL has no form for: COMMIT / ROLLBACK ... RELEASE,
+# written without its RELEASE (the application closes the connection).
+CODE_SESSION_SETTING = "SESSION_SETTING"
 # A MySQL call the conversion leaves as written (a MySQL-only or user function): it fails
 # on Aurora DSQL unless the function exists there.
 CODE_UNTRANSLATED_CALL = "UNTRANSLATED_CALL"
@@ -2461,6 +2467,62 @@ def _time_zone_note(
     )
 
 
+# node.meta keys the parser sets on a COMMIT / ROLLBACK (see _SavepointStatements): its AND
+# [NO] CHAIN (True for a chain), and MySQL's RELEASE.
+_CHAIN = "dsql_migrator.chain"
+_RELEASE = "dsql_migrator.release"
+
+_RELEASE_NOTE = (
+    "MySQL's RELEASE also closes the connection after the COMMIT (or ROLLBACK). Aurora DSQL "
+    "has no such option, so the statement is written without it: where the application "
+    "relied on the server closing the connection, close it in the application."
+)
+
+
+def _rewrite_transaction_chains(
+    tree: exp.Expression,
+) -> "tuple[exp.Expression, list[QueryWarning], list[int]]":
+    """A chained COMMIT / ROLLBACK (``AND CHAIN``), which Aurora DSQL refuses (0A000), written
+    as the two statements it is -- ``COMMIT; BEGIN`` / ``ROLLBACK; BEGIN``: MySQL and
+    PostgreSQL end the transaction and start a new one. ``AND NO CHAIN`` and MySQL's ``NO
+    RELEASE`` change nothing and are left out; MySQL's ``RELEASE``, which also closes the
+    connection, is left out with a MANUAL note (CODE_SESSION_SETTING). A ``ROLLBACK TO`` a
+    savepoint is never chained.
+
+    Returns the tree (a single statement that becomes two is a block), the notes, and the
+    place (as :func:`_statements` counts it in the input) of each statement a BEGIN now
+    follows, so a later statement's place can be moved past it. Before the time zone's
+    rewrite, so a SET after the new BEGIN is read as inside its transaction."""
+    statements = list(tree.expressions) if isinstance(tree, exp.Block) else [tree]
+    written: list[exp.Expression] = []
+    chained: list[int] = []
+    notes: list[str] = []
+    place = 0
+    for statement in statements:
+        written.append(statement)
+        if isinstance(statement, (exp.Commit, exp.Rollback)) and not statement.args.get(
+            "savepoint"
+        ):
+            statement.set("chain", None)
+            if statement.meta.pop(_RELEASE, False):
+                notes.append(_RELEASE_NOTE)
+            if statement.meta.pop(_CHAIN, False):
+                written.append(exp.Transaction())
+                chained.append(place)
+        if not isinstance(statement, exp.Semicolon):  # a comment between two ';', no statement
+            place += 1
+    warnings = [
+        QueryWarning(code=CODE_SESSION_SETTING, classification=Classification.MANUAL, message=note)
+        for note in dict.fromkeys(notes)
+    ]
+    if chained:
+        if isinstance(tree, exp.Block):
+            tree.set("expressions", written)
+        else:
+            tree = exp.Block(expressions=written)
+    return tree, warnings, chained
+
+
 def _in_transaction(tree: exp.Expression) -> "set[int]":
     """The ids of a block's statements that run in a transaction the block opens: after a
     ``BEGIN`` / ``START TRANSACTION``, before the ``COMMIT`` or ``ROLLBACK`` that ends it (a
@@ -2846,16 +2908,66 @@ class _SavepointStatements:
 
     A savepoint may be named ``savepoint``: the word is the optional keyword only when a name
     follows it, so ``RELEASE savepoint`` is ``RELEASE SAVEPOINT savepoint`` and ``ROLLBACK TO
-    savepoint`` keeps its name (:meth:`_parse_commit_or_rollback`)."""
+    savepoint`` keeps its name (:meth:`_commit_or_rollback`).
+
+    A COMMIT or ROLLBACK's ``AND [NO] CHAIN`` is kept in the statement's ``meta`` (``_CHAIN``)
+    for :func:`_rewrite_transaction_chains`: sqlglot drops a ROLLBACK's.
+    ``COMMIT_RELEASE_OPTION``: the source's COMMIT / ROLLBACK may end with ``[NO] RELEASE``
+    (MySQL), kept as ``_RELEASE``.
+    ``ABORT_IS_ROLLBACK``: ``ABORT [WORK | TRANSACTION] [AND [NO] CHAIN]`` is a ROLLBACK
+    (PostgreSQL); sqlglot reads ``ABORT WORK`` as the column ``ABORT`` aliased ``WORK``."""
 
     FOLD_SAVEPOINT_NAMES = False
+    COMMIT_RELEASE_OPTION = False
+    ABORT_IS_ROLLBACK = False
 
     def _name_follows(self) -> bool:
         """Whether a token other than the statement's end follows the current one (sqlglot's
         end-of-input token is falsy, not None)."""
         return bool(self._next) and self._next.token_type != TokenType.SEMICOLON
 
+    def _at_statement_end(self) -> bool:
+        """Whether the statement ends here (a ``;``, or the input's end)."""
+        return not self._curr or self._curr.token_type == TokenType.SEMICOLON
+
+    def _read_chain(self, statement: exp.Expression, start: int) -> None:
+        """Keep the ``AND [NO] CHAIN`` among the tokens read from ``start`` in ``statement``'s
+        meta: ``True`` for a chain. An AND with no CHAIN after it (``COMMIT AND``), which
+        sqlglot reads as a chain, is refused."""
+        read = self._tokens[start : self._index]
+        if not any(token.token_type == TokenType.AND for token in read):
+            return
+        words = [token.text.upper() for token in read]
+        if words[-1] != "CHAIN":
+            self.raise_error("Expected AND CHAIN or AND NO CHAIN")
+        statement.meta[_CHAIN] = words[-2] != "NO"
+
     def _parse_commit_or_rollback(self) -> "exp.Commit | exp.Rollback":
+        """A COMMIT / ROLLBACK, its chain kept (:meth:`_read_chain`), and MySQL's ``[NO]
+        RELEASE`` read (``COMMIT_RELEASE_OPTION``): ``RELEASE`` kept in the meta, ``NO
+        RELEASE`` -- MySQL's default -- left out. MySQL refuses ``AND CHAIN RELEASE``, and so
+        does this. A ``ROLLBACK TO`` a savepoint is read as before."""
+        start = self._index
+        statement = self._commit_or_rollback()
+        if statement.args.get("savepoint") is not None:
+            return statement
+        self._read_chain(statement, start)
+        if self.COMMIT_RELEASE_OPTION:
+            before = self._index
+            release = self._match_text_seq("RELEASE")
+            if not (release or self._match_text_seq("NO", "RELEASE")):
+                return statement
+            if not self._at_statement_end():
+                self._retreat(before)  # not the option: the rest is refused as before
+            elif release:
+                if statement.meta.get(_CHAIN):
+                    self.raise_error(
+                        "MySQL has no COMMIT / ROLLBACK with both AND CHAIN and RELEASE"
+                    )
+                statement.meta[_RELEASE] = True
+        return statement
+
+    def _commit_or_rollback(self) -> "exp.Commit | exp.Rollback":
         """``ROLLBACK [WORK | TRANSACTION] TO savepoint`` as the rollback to the savepoint
         named ``savepoint``. sqlglot reads the word as the optional SAVEPOINT keyword whether
         or not a name follows (quoted, too), finds no name, and writes a plain ``ROLLBACK``,
@@ -2920,6 +3032,21 @@ class _SavepointStatements:
         if self._lock_statement_start():
             return self._statement_as_written(start)
         word = self._curr.text.upper() if self._curr.token_type == TokenType.VAR else ""
+        if word == "ABORT" and self.ABORT_IS_ROLLBACK:
+            self._advance()
+            self._match_texts(("TRANSACTION", "WORK"))
+            if self._match(TokenType.AND):
+                self._match_text_seq("NO")
+                self._match_text_seq("CHAIN")
+            if self._at_statement_end():
+                rollback = exp.Rollback()
+                self._read_chain(rollback, start + 1)
+                read = self._tokens[start : self._index]
+                rollback.add_comments(
+                    [comment for token in read for comment in token.comments or ()]
+                )
+                return rollback
+            self._retreat(start)
         if word in ("SAVEPOINT", "RELEASE"):
             self._advance()
             following = self._curr.text.upper() if self._curr.token_type == TokenType.VAR else ""
@@ -2955,6 +3082,7 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
 
     class Parser(_SavepointStatements, MYSQL_EXPRESSION_DIALECT.Parser):
         FOLD_SAVEPOINT_NAMES = True
+        COMMIT_RELEASE_OPTION = True
 
         def _parse_select(self, *args: Any, **kwargs: Any) -> "Optional[exp.Expression]":
             """No query that starts with FROM, which MySQL has none of (sqlglot reads DuckDB's
@@ -3026,6 +3154,8 @@ class _PostgresQueryDialect(Postgres):
             return tokens
 
     class Parser(_SavepointStatements, Postgres.Parser):
+        ABORT_IS_ROLLBACK = True
+
         def _as_written(self, parse: Callable, token: "sqlglot.tokens.Token") -> exp.Expression:
             """The literal ``parse`` reads from ``token``, with its source text (through a
             ``UESCAPE '<c>'``) kept for the render."""
@@ -3190,6 +3320,11 @@ class QueryConverter:
         # the source statement (the rewrite does not change the verb anyway).
         statement_kind = classify_statement(tree)
         warnings: list[QueryWarning] = []
+        # Both sources; before the time zone's rewrite reads which statements a transaction
+        # holds. A statement after a new BEGIN is one place further on in the converted SQL.
+        tree, chain_notes, chained = _rewrite_transaction_chains(tree)
+        warnings.extend(chain_notes)
+        ignored = [place + sum(1 for c in chained if c < place) for place in ignored]
 
         if not self._is_postgres:
             # First: SET time_zone becomes a statement no later check reads as names.
@@ -3336,6 +3471,7 @@ __all__ = [
     "CODE_USER_VARIABLE",
     "CODE_EXPLAIN_STATEMENT",
     "CODE_TIME_ZONE",
+    "CODE_SESSION_SETTING",
     "CODE_UNTRANSLATED_CALL",
     "CODE_UNMAPPED_DATE_FORMAT",
     "CODE_MYSQL_SEMANTICS",
