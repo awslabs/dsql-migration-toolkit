@@ -414,7 +414,7 @@ recreate: **Replace** here, then **Drop & reload** (see
 ### Check your application's queries
 
 Schema Conversion converts the schema, not the SQL your application sends. To convert a
-MySQL query, test a query read-only on the target and, with AI assist on, tune it, use the
+query from your source, test a query read-only on the target and, with AI assist on, tune it, use the
 **Query Converter**, an optional tool in the sidebar
 ([Chapter 9](09-query-validation.md)). On either engine, check `SELECT … FOR UPDATE`,
 which behaves differently under Aurora DSQL's optimistic concurrency.

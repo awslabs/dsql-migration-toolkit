@@ -10,6 +10,7 @@
   with the real QueryConverter, and appears in every language.
 - A TINYINT(1) column changed to smallint still reads as a boolean to the Query Converter
   (it goes by Evaluation's source type), so the 2.3 row says a condition needs flag <> 0.
+- No manual page (the index, 2.3, 7.4) says the Query Converter converts a MySQL query.
 
 Fact pins over the flattened text (ja's has no spaces), so a re-wrap does not break them.
 """
@@ -158,3 +159,39 @@ def test_the_2_3_tinyint_row_says_a_smallint_condition_needs_flag_not_zero(lang:
     # TINYINT(1) column is still a boolean to it after its target type is changed.
     result = _convert(MYSQL, "SELECT id FROM t WHERE flag")
     assert (result.converted_sql, result.classification) == ("SELECT id FROM t WHERE flag", AUTO)
+
+
+# The manual's index row for chapter 9, 2.3's "Check your application's queries" and 7.4 said
+# the Query Converter converts a MySQL query, as chapter 9 itself did before: it converts a
+# query from the source, MySQL or PostgreSQL (step 11 review).
+_MYSQL_ONLY = {"en": ["MySQL query"], "ko": ["MySQL 쿼리"], "ja": ["MySQL クエリ", "MySQL のクエリ"]}
+_FROM_THE_SOURCE = {
+    "en": {
+        "README.md": "convert a single query from your source to Aurora DSQL",
+        "02-evaluation-and-schema-conversion.md": "To convert a query from your source,",
+        "07-performance-and-tuning.md": "converts a query from your source,",
+    },
+    "ko": {
+        "README.md": "소스의 쿼리 하나를 Aurora DSQL로 변환하고",
+        "02-evaluation-and-schema-conversion.md": "소스의 쿼리를 변환하고,",
+        "07-performance-and-tuning.md": "**Query Converter**는 소스의 쿼리를 변환하고",
+    },
+    "ja": {
+        "README.md": "ソースのクエリ 1 つを Aurora DSQL へ変換し",
+        "02-evaluation-and-schema-conversion.md": "ソースのクエリの変換、",
+        "07-performance-and-tuning.md": "**Query Converter** はソースのクエリを変換し",
+    },
+}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_no_manual_page_says_the_query_converter_converts_a_mysql_query(lang: str) -> None:
+    for page, phrase in _FROM_THE_SOURCE[lang].items():
+        assert _has(lang, _page(lang, page), phrase), (lang, page)
+    stale = [
+        (md.name, phrase)
+        for md in sorted((MANUAL_DIR / lang).glob("*.md"))
+        for phrase in _MYSQL_ONLY[lang]
+        if _has(lang, _flat(lang, md.read_text(encoding="utf-8")), phrase)
+    ]
+    assert stale == [], lang

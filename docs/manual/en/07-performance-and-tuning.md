@@ -391,7 +391,7 @@ unretained, so a replica-sourced watermark can silently produce a **CDC data gap
 Beyond the parallelism knobs above, you can tune an individual query against Aurora DSQL's
 distributed execution model — where the primary key *is* the table, filter pushdown drives
 cost, and **DPU** (not PostgreSQL's `cost=`) is the unit. The optional **Query Converter**
-converts a MySQL query, probes it read-only with `EXPLAIN` / `EXPLAIN ANALYZE`, and — with
+converts a query from your source, probes it read-only with `EXPLAIN` / `EXPLAIN ANALYZE`, and — with
 AI assist on — an **AI DBA** rewrites it for DSQL efficiency and re-tests the rewrite to
 prove the DPU improvement.
 

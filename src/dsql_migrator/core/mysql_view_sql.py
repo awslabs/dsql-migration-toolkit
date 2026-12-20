@@ -978,17 +978,41 @@ def table_type_index(tables: "Iterable[TableDef]") -> "dict[str, tuple]":
     on Linux keeps `Docs` and `docs` apart, and so does Aurora DSQL (the names are quoted),
     and a stored view names each table in the case MySQL keeps it -- `docs` is never `Docs`
     left out of the inventory. Only a Query Converter statement is read in another case
-    (:func:`_column_type_resolver`)."""
+    (:func:`_column_type_resolver`). A TINYINT(1) AUTO_INCREMENT key the default conversion
+    makes a bigint identity is typed ``bigint``: an integer there, not a boolean
+    (:func:`_identity_key_type`)."""
     return dict(
         (
             table.name,
             (
                 table.name,
-                tuple((column.name.lower(), (column.mysql_type or "").lower()) for column in table.columns),
+                tuple(
+                    (column.name.lower(), _identity_key_type(table, column) or (column.mysql_type or "").lower())
+                    for column in table.columns
+                ),
             ),
         )
         for table in tables or ()
     )
+
+
+def _identity_key_type(table: "TableDef", column: object) -> Optional[str]:
+    """``"bigint"`` for a TINYINT(1) -- a boolean on Aurora DSQL -- that is ``table``'s
+    AUTO_INCREMENT key when the default conversion makes it a bigint identity (as the
+    assessor's TINYINT_BOOLEAN rule tells it apart); else ``None``. A condition on it is
+    then written ``id <> 0`` and a number written to it stays a number, instead of reading
+    it as the boolean Aurora DSQL would refuse (42804) in a bigint column."""
+    name = getattr(column, "name", None)
+    if name is None or name != getattr(table, "auto_increment_column", None):
+        return None
+    if _mysql_kind(getattr(column, "mysql_type", None)) != "boolean":
+        return None
+    # Imported here: the converter imports this module back (tests/test_mysql_view_sql.py).
+    from dsql_migrator.core.converter import PrimaryKeyStrategy, default_primary_key_strategy
+
+    if default_primary_key_strategy(table) is not PrimaryKeyStrategy.IDENTITY_WITH_CACHE:
+        return None
+    return "bigint"
 
 
 _MYSQL_QUALIFIED_NAME = re.compile(r"`((?:[^`]|``)+)`\s*\.\s*`((?:[^`]|``)+)`")

@@ -373,7 +373,7 @@ Schema Conversion 후에는 **Aurora DSQL 타깃 스키마가 고정**됩니다:
 
 ### 애플리케이션 쿼리 확인
 
-Schema Conversion은 스키마를 변환할 뿐, 애플리케이션이 보내는 SQL은 변환하지 않습니다. MySQL 쿼리를
+Schema Conversion은 스키마를 변환할 뿐, 애플리케이션이 보내는 SQL은 변환하지 않습니다. 소스의 쿼리를
 변환하고, 타깃에서 쿼리를 읽기 전용으로 테스트하고, AI 어시스트를 켰다면 튜닝까지 하려면 사이드바의
 선택 도구인 **Query Converter**를 쓰세요([9장](09-query-validation.md)). 어느 엔진이든
 `SELECT … FOR UPDATE`는 확인하세요: Aurora DSQL의 낙관적 동시성에서는 다르게 동작합니다.

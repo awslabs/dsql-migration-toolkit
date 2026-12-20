@@ -1422,3 +1422,37 @@ def test_a_stored_conversion_keeps_the_engine_it_was_converted_as(monkeypatch) -
     assert state.result_source_word == "PostgreSQL"
     state.clear()
     assert state.result is None and state.result_source_word is None
+
+
+@pytest.mark.parametrize(
+    ("source_type", "label"),
+    [(None, "MySQL SQL"), ("MYSQL", "MySQL SQL"), ("POSTGRES", "PostgreSQL SQL")],
+)
+def test_the_sql_editor_is_labelled_with_the_sessions_source(
+    monkeypatch, source_type: Optional[str], label: str
+) -> None:
+    # v0.1.595 step 11 review: the editor read "MySQL SQL" for a PostgreSQL source too, under
+    # an intro saying "Paste a PostgreSQL statement", while Convert reads the statement in the
+    # source's dialect. It names the engine the statement is read as, as the intro does.
+    import sys
+    import types
+
+    from dsql_migrator.core.models import SourceType
+    from dsql_migrator.ui import query_playground as qp
+    from dsql_migrator.ui.session import SessionStore
+    from tests.test_ui_connect_ai_status import _io_bound, _Ui
+
+    store = SessionStore()
+    if source_type is not None:
+        store.get_or_create("s").set_restored_source_type(SourceType[source_type])
+    ui = _Ui()
+    fake = types.ModuleType("nicegui")
+    fake.ui = ui  # type: ignore[attr-defined]
+    fake.run = types.SimpleNamespace(io_bound=_io_bound, cpu_bound=_io_bound)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "nicegui", fake)
+    content = qp.build_query_playground_screen(store, "s", playground_store=PlaygroundStore())
+    content(lambda: None)
+    editors = [el for el in ui.els if el.kind == "textarea"]
+    assert [el.label for el in editors] == [label]
+    word = label.removesuffix(" SQL")
+    assert any(el.text.startswith(f"Paste a {word} statement") for el in ui.els)

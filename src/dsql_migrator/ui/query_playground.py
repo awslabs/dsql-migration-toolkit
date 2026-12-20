@@ -735,7 +735,8 @@ def build_query_playground_screen(
             # app-wide AI panel; the openers below no-op when it is not wired or AI is
             # off, and the buttons show a disabled/hint state.
             sql_input = ui.textarea(
-                label="MySQL SQL",
+                # Named for the engine the statement is read as, as the intro above is.
+                label=f"{_engine_word()} SQL",
                 placeholder=_PLACEHOLDER_SQL,
                 value=state.sql,
                 on_change=lambda e: setattr(state, "sql", e.value or ""),

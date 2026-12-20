@@ -25,12 +25,17 @@ Design notes grounded in the app's behavior:
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from playwright.sync_api import Page, expect
 
 # Live network round-trips (IAM token, TLS, Bedrock streaming) — be generous.
 _PROBE_TIMEOUT_MS = 60_000
 _AI_TIMEOUT_MS = 90_000
+# The SQL editor is labelled for the source engine .env connects ("MySQL SQL" /
+# "PostgreSQL SQL").
+_SQL_EDITOR = re.compile(r"(?:MySQL|PostgreSQL) SQL")
 
 
 def _verify_connections(page: Page, *, enable_ai: bool = False) -> None:
@@ -54,14 +59,14 @@ def _verify_connections(page: Page, *, enable_ai: bool = False) -> None:
 
 def _open_query_validation(page: Page) -> None:
     page.get_by_text("Query Converter", exact=False).first.click()
-    expect(page.get_by_label("MySQL SQL", exact=False).first).to_be_visible(
+    expect(page.get_by_label(_SQL_EDITOR).first).to_be_visible(
         timeout=15_000
     )
 
 
 def _convert_and_test(page: Page, sql: str, *, analyze: bool = True) -> None:
     """Convert ``sql`` and run Test on target (with EXPLAIN ANALYZE for a DPU)."""
-    page.get_by_label("MySQL SQL", exact=False).first.fill(sql)
+    page.get_by_label(_SQL_EDITOR).first.fill(sql)
     page.get_by_role("button", name="Convert").click()
     expect(page.get_by_role("button", name="Test on target")).to_be_visible(
         timeout=10_000
