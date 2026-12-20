@@ -5,6 +5,54 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 이 프로젝트의 주요 변경 사항을 기록합니다. [유의적 버전(semver)](https://semver.org/)을
 따르며, 버그 수정은 패치 릴리스로 올립니다.
 
+## v0.1.595
+
+Query Converter가 `AND CHAIN` 트랜잭션, MySQL 세션 `SET`, 다음 줄로 이어지는 문자열, `IS` 앞의 비교, 조건으로 쓴 숫자를 쓰는 방식을 바로잡고, PostgreSQL CDC 점검이 다른 domain을 기반으로 한 domain을 따라가도록 한 릴리스입니다.
+
+### 변경
+
+- **`deploy/teardown.sh`에는 스택 이름이 필요하며, 리전에 그 이름의 스택이 없으면 아무것도 삭제하지 않고 0이 아닌 코드로 끝납니다.** `DELETE_ECR=true`이고 CloudFormation이 그 스택을 삭제된 스택으로 보여 주면, ECR 리포지토리는 여전히 삭제합니다.
+- **transitive 의존성인 `lxml-html-clean`(NiceGUI가 가져옴)을 0.4.8로 올려, Dependabot의 `GHSA-5gvf-7wqf-r4cv`와 `GHSA-vfhw-gfwp-vxfj`(medium)를 닫았습니다.** 이 도구는 해당 HTML cleaner를 쓰지 않습니다.
+
+### 수정
+
+- **Aurora DSQL이 거부하는 `COMMIT AND CHAIN`과 `ROLLBACK AND CHAIN`을 PostgreSQL 소스에서도 `COMMIT; BEGIN`과 `ROLLBACK; BEGIN`으로 씁니다(v0.1.594의 알려진 문제).** PostgreSQL의 `ABORT WORK`와 `START TRANSACTION`은 `ROLLBACK`과 `BEGIN`으로 쓰고, 예전에 파싱 오류였던 MySQL의 `COMMIT RELEASE`는 `COMMIT`으로 쓰며 Review needed(`CONNECTION_RELEASE`)입니다. 연결은 애플리케이션에서 닫으세요.
+- **MySQL의 세션 `SET`을 변환하거나 표시합니다(v0.1.594의 알려진 문제):** `SET NAMES utf8mb4`는 `SET client_encoding = 'UTF8'`이 되고, `sql_mode`처럼 Aurora DSQL에 대응하는 것이 없는 설정은 할 일을 알려 주는 Review needed(`SESSION_SETTING`)입니다.
+- **Query Converter가 PostgreSQL의 `LIKE … ESCAPE E'\\'`와 다음 줄로 이어지는 문자열을 읽습니다(v0.1.594의 알려진 문제):** 이어지는 일반 문자열과 MySQL 소스에서 나란히 쓴 문자열(`'2024-01-' '01'`)은 하나의 문자열이 됩니다. 예전에는 `text` 연결로 써서, `date`와 비교하면 Aurora DSQL이 거부했습니다.
+- **`IS` 앞의 비교를 소스가 읽는 대로 묶어 씁니다(v0.1.594의 알려진 문제):** `x = y IS NOT NULL`은 `NOT (x = y) IS NULL`로 쓰며, Aurora DSQL이 거부하거나 다른 행을 돌려주던 형태로 쓰지 않습니다. 이것이 있는 외부 조인의 행 잠금은 `ROW_LOCK_REFUSED`가 아니라 `ROW_LOCK_OCC`를 받습니다.
+- **조건으로 검사한 MySQL 숫자(`WHERE qty`)는 숫자임을 알 수 있으면 쿼리와 MySQL 뷰에서 `qty <> 0`으로 씁니다.** 예전에는 Automatic이었지만 Aurora DSQL이 거부했습니다(42804). `TINYINT(1)`은 그대로 두고, 타입을 알 수 없는 컬럼이나 숫자가 아닌 값은 Query Converter가 적용할 재작성과 함께 Review needed(`MYSQL_SEMANTICS`)로 평가합니다.
+- **`TINYINT(1) AUTO_INCREMENT` 키는 Schema Conversion이 만드는 `bigint`로 읽습니다:** `INSERT … VALUES (5)`를 더 이상 `VALUES (TRUE)`로 쓰지 않습니다.
+- **Query Converter의 안내에 내용을 말하는 제목이 붙습니다**(*Row Lock Occ*가 아니라 *Row lock checked at commit*). PostgreSQL 소스의 SQL에는 MySQL이 아니라 PostgreSQL이라고 표시합니다.
+- **Data Migration 단계의 PostgreSQL CDC 점검이 Evaluation처럼 다른 domain을 기반으로 한 domain을 기본 타입까지 따라갑니다(v0.1.594의 알려진 문제):** 두 domain 뒤에 있는 `tsvector`는 CDC가 모든 변경 이벤트에서 빼는데도 *Every column's type can be carried by CDC*를 통과했습니다.
+
+### 알려진 문제
+
+- **여전히: `text`로 저장한 PostgreSQL `inet` 기본 키는 CDC와 함께 쓸 수 없습니다:** 키는 `inet`으로 두세요(0.1.592 이상 버전의 CDC 인프라에서 **Drop & reload**).
+- **도구가 세지 않는 함수(`TRIM`)나 상관 `EXISTS`를 거치면, 외부 조인의 MySQL 행 잠금이 여전히 잘못된 `ROW_LOCK_REFUSED`를 받을 수 있습니다.**
+- **Evaluation 전에는 소스가 대문자를 섞어 쓰는 예약어가 소문자로 따옴표에 감싸지고, Aurora DSQL은 이를 거부합니다:** Evaluation을 먼저 실행하세요.
+- **길이 없는 `varchar`를 기반으로 한 PostgreSQL domain은 65,535바이트 한도를 유지합니다:** 값이 더 길 수 있다면 `text`를 기반으로 만드세요.
+- **PostgreSQL 소스에서 Aurora DSQL이 거부하는 `SET`(`session_replication_role` 등)은 여전히 Automatic입니다:** 빼세요.
+- **여러 설정을 한 번에 하는 MySQL `SET`은 나누지 않고 Review needed로 표시합니다.**
+- **MySQL의 `!y IS NULL`과 `x <=> y = z`는 Aurora DSQL의 우선순위대로 쓰이며 Automatic입니다:** MySQL이 읽는 대로 괄호를 넣으세요.
+- **Schema Conversion에서 `smallint`로 바꾼 `TINYINT(1)` 컬럼은 여전히 boolean으로 취급됩니다:** `flag <> 0`으로 쓰세요.
+- **MySQL 5.7 소스에서는 0.5 미만의 decimal이나 0.5 이하의 double을 그대로 `WHERE`에 쓰면 거짓이지만, `v <> 0`은 참입니다.**
+- **여전히 파싱 오류(Review needed)인 것:** JSON 경로 바로 뒤의 MySQL 문자열 별칭(`AS`를 쓰세요), 다음 줄로 이어지는 PostgreSQL의 `B'...'`, `X'...'`, `N'...'` 문자열, 그리고 `--` 주석 뒤로 이어지거나 `\'`가 있는 `E'...'`·`U&'...'` 문자열.
+- **PostgreSQL CDC 점검은 여전히 다른 domain을 기반으로 한 domain의 배열과, 안쪽 domain에만 있는 `NOT NULL`을 놓칩니다.**
+- **`DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID`는 실제 배포에서 테스트하지 않았습니다.**
+
+### 문서
+
+- **배포 가이드는 새 앱 스택의 이름을 `dsql-migration-toolkit`(단일 EC2 호스트는 `dsql-migration-toolkit-ec2`)으로 합니다.** 앞서 만든 스택은 이름을 유지합니다.
+- **매뉴얼이 이 변경 사항을 따르며, 기본 키는 Aurora DSQL이 아니라 이 도구의 요구 사항이라고 설명하고, 성능 수치의 측정 시기(Aurora DSQL의 2026년 11월 스토리지 업그레이드 전)를 밝히고, `DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS`와 `DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID`를 설명합니다.** 한국어·일본어 조사 앞의 굵은 글씨가 다시 제대로 표시됩니다. 영어·한국어·일본어 모두 반영했습니다.
+
+### 업그레이드 참고
+
+- **앱 스택(ECS Fargate): 0.1.595로 이미지만 업데이트하면 되고, IAM 변경은 없습니다.** 실행 중인 작업은 먼저 끝내거나 멈추세요. 단일 EC2 호스트는 이 릴리스로 시작했을 때만 이 릴리스를 실행하며, CDC 인프라는 다시 배포할 것이 없습니다(싱크 플러그인은 여전히 v58).
+- **`deploy/teardown.sh`에는 스택 이름이 필요합니다:** 이전 가이드로 만든 앱 스택의 이름은 `mysql-dsql-migrator`입니다.
+- **쿼리를 변환하기 전에 Evaluation을 실행하고**(실행하지 않으면 컬럼만 쓴 조건은 Review needed입니다), PostgreSQL 소스에서는 Start CDC 전에 Data Migration 점검을 다시 실행하며, 42804로 실패한 MySQL 뷰(`IF()`나 `CASE WHEN`에서, MySQL 5.7에서는 어떤 조건에서든 숫자를 검사하는 뷰)는 Schema Conversion을 다시 실행해 적용하세요.
+- **`dsql_migrator`를 import하는 프로그램:** `ui.schema_conversion_apply.ApplyMode`는 이제 `core.models.ApplyMode`이고, `AND CHAIN`이 붙은 `COMMIT`이나 `ROLLBACK`의 `converted_sql`은 두 문장입니다.
+- **따로 옮길 것이 없고, v0.1.594로 되돌릴 수 있습니다.**
+
 ## v0.1.594
 
 Query Converter와, 뷰, PostgreSQL domain, 루틴, 트리거의 변환과 평가를 바로잡은 릴리스입니다.
