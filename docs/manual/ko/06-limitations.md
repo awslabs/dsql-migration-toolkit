@@ -25,7 +25,7 @@ finding), 어떻게 대처할지는 [§2.4](02-evaluation-and-schema-conversion.
 
 | Aurora DSQL | 어떻게 되나, 무엇을 하나 |
 |---|---|
-| 기본 키가 필요합니다(`NO_PRIMARY_KEY`) | 기본 키가 없는 테이블은 마이그레이션할 수 없습니다. Full Load는 기본 키로 페이지를 나눠 읽고 CDC는 키 기준으로 변경을 적용하기 때문입니다. |
+| 기본 키: 이 도구의 요구 사항이며, Aurora DSQL은 기본 키 없는 테이블도 만들 수 있습니다(`NO_PRIMARY_KEY`) | 기본 키가 없는 테이블은 마이그레이션할 수 없습니다. Full Load는 기본 키로 페이지를 나눠 읽고 CDC는 키 기준으로 변경을 적용하기 때문입니다. |
 | 스케줄 이벤트와 사용자 정의 집계 함수·윈도 함수가 없습니다. SQL이나 PL/pgSQL이 아닌 언어로는 함수·프로시저를 만들 수 없습니다(`EVENT_UNSUPPORTED`, PostgreSQL 소스는 `PROC_PLPGSQL`) | 옮겨지지 않습니다. 이벤트의 스케줄은 데이터베이스 밖에서 실행하고(EventBridge Scheduler/Lambda), 집계·윈도 함수는 기본 제공 함수를 쓰는 쿼리나 애플리케이션에서 계산하고, 다른 언어(C, PL/Perl, PL/Python 등)로 작성한 루틴은 PL/pgSQL로 다시 작성하거나 그 로직을 애플리케이션으로 옮기세요. |
 | 행 수준 보안이 없습니다(PostgreSQL 소스, `PG_ROW_LEVEL_SECURITY`) | 컷오버 후에는 테이블을 읽거나 쓸 수 있는 모든 역할이 모든 행에 접근하므로 각 정책의 조건을 애플리케이션에서 강제하세요. 마이그레이션 사용자는 정책을 우회할 수 있어야 하며(슈퍼유저, `BYPASSRLS`, 또는 테이블 소유자 — `FORCE ROW LEVEL SECURITY`일 때는 제외), 그렇지 않으면 일부 행만 복사하는 대신 해당 테이블이 거부됩니다(사전 점검 `ROW_SECURITY`). |
 | 테이블당 최대 255컬럼, 데이터베이스당 테이블 1,000개·스키마 1,000개·뷰 5,000개(`TOO_MANY_COLUMNS`, `TABLE_COUNT_LIMIT`, `SCHEMA_COUNT_LIMIT`, `VIEW_COUNT_LIMIT`) | 초과 시 `CREATE`가 실패합니다(컬럼은 `54011`, 데이터베이스 한도는 `54000`). 데이터베이스 단위 개수는 타깃 클러스터에 이미 있는 것을 포함하며, 하나라도 넘으면 준비도 점수가 **Blocked**가 됩니다. |

@@ -847,9 +847,9 @@ def target_unique_keys(
     (an index added by hand, an edit applied since). The primary key's index is one of
     them; a partial, an invalid or a still-building unique index counts too -- each checks
     new writes. ``None`` (UNKNOWN, which the caller treats as a refusal) when the catalog
-    cannot be read, the table has no unique index (it is missing: Aurora DSQL requires a
-    primary key) or an index holds an expression (fewer named key columns than
-    ``indnkeyatts``).
+    cannot be read, the table has no unique index (it is missing, or has no primary key,
+    which the tool requires: Full Load pages by it, CDC applies by it) or an index holds
+    an expression (fewer named key columns than ``indnkeyatts``).
     """
     parts = table_name.split(".", 1)
     if len(parts) == 2:

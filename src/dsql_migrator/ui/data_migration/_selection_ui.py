@@ -228,8 +228,9 @@ def build_migration_table_tree(
 
     Each table leaf also carries ``has_pk`` (whether the table has a primary key)
     and ``header: "table"`` so the renderer's ``header-table`` Quasar slot can
-    show a small PK indicator beside the leaf label -- Aurora DSQL requires a
-    primary key, so a missing one is worth flagging in the picker.
+    show a small PK indicator beside the leaf label -- the tool requires a primary
+    key (Full Load pages by it, CDC applies by it), so a missing one is worth flagging
+    in the picker.
 
     ``add_locked`` (``{table: code}``, Full load + CDC after its Full Load, G16 --
     :meth:`TableSetAddLock.node_flags`) marks the leaves whose checkbox cannot change now
@@ -468,9 +469,9 @@ def _render_table_selection(
     # Object-browser tree (schema -> Tables -> leaf, leaf checkboxes), styled to
     # match the app's AWS/Cloudscape look: a live name filter + selection counter
     # above a white, bordered scroll panel. Each leaf shows a small PK indicator
-    # via the "header-table" Quasar slot (Aurora DSQL requires a primary key, so a
-    # missing one is worth flagging). The slot is a client-side Vue template, so
-    # it adds no per-node Python work.
+    # via the "header-table" Quasar slot (the tool requires a primary key -- Full
+    # Load pages by it, CDC applies by it -- so a missing one is worth flagging). The
+    # slot is a client-side Vue template, so it adds no per-node Python work.
     nodes = build_migration_table_tree(
         inventory,
         migratable_order,

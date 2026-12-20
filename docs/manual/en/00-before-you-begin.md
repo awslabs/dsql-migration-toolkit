@@ -51,10 +51,11 @@ full, enforced limits are in [Chapter 6 — Limitations](06-limitations.md).
 
 **Your schema**
 
-- [ ] **Every table you migrate needs a primary key.** DSQL distributes data by primary
-      key and Full Load reads in PK order, so a table with no PK can't be migrated:
-      Evaluation flags it `UNSUPPORTED` and Full Load refuses it. Add one before loading
-      (single-column and composite PKs both work).
+- [ ] **Every table you migrate needs a primary key.** Full Load reads each table in PK
+      order and CDC applies changes by key (Aurora DSQL itself can create a table without
+      one), so a table with no PK can't be migrated: Evaluation flags it `UNSUPPORTED` and
+      Full Load refuses it. Add one before loading (single-column and composite PKs both
+      work).
       → [§6.1](06-limitations.md#61-aurora-dsql-feature-limits-your-schema-must-fit-these)
 
 - [ ] **DSQL omits some features your source may have:** no **event scheduler**, a

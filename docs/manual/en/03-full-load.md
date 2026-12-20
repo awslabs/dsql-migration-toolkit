@@ -86,8 +86,9 @@ consistent snapshot. Each table read therefore holds one InnoDB read view until 
 on a write-heavy source the History List Length grows while a large table is read
 ([§7.3](07-performance-and-tuning.md#large-tables-on-a-write-heavy-source)).
 
-**A primary key is required.** A table with no PK cannot be paged and is rejected (it's
-also flagged `UNSUPPORTED` back in Evaluation, because DSQL requires a PK too).
+**A primary key is required.** Full Load pages each table by its primary key and CDC
+applies changes by key, so a table with no PK is rejected here (and flagged `UNSUPPORTED`
+back in Evaluation). Aurora DSQL can create a table without one, but this tool needs it.
 Single-column and composite PKs are both supported — and a composite key is not just
 tolerated but is the tool's recommended fix for a write hot partition on a monotonic key
 (see

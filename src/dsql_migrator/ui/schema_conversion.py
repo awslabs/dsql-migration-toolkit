@@ -297,8 +297,9 @@ def build_object_tree(
         )
         # Carry a primary-key flag + a "header": "table" hook so the source
         # browser's "header-table" Quasar slot can show a small PK indicator
-        # beside each table leaf (Aurora DSQL requires a primary key). Only table
-        # leaves get this; views/triggers/routines have no PK concept.
+        # beside each table leaf (the tool requires a primary key: Full Load pages by
+        # it, CDC applies by it). Only table leaves get this; views/triggers/routines
+        # have no PK concept.
         table_node["has_pk"] = bool(table.primary_key)
         table_node["header"] = "table"
         bucket(schema)["tables"].append(table_node)

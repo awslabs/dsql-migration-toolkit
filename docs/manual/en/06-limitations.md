@@ -27,7 +27,7 @@ it.
 
 | Aurora DSQL | What happens, and what to do |
 |---|---|
-| A primary key is required (`NO_PRIMARY_KEY`) | A table without one can't be migrated: Full Load pages by primary key and CDC applies changes by key. |
+| A primary key: this tool's requirement; Aurora DSQL can create a table without one (`NO_PRIMARY_KEY`) | A table without one can't be migrated: Full Load pages by primary key and CDC applies changes by key. |
 | No scheduled events, user-defined aggregates or window functions, or functions and procedures in a language other than SQL or PL/pgSQL (`EVENT_UNSUPPORTED`; on a PostgreSQL source, `PROC_PLPGSQL`) | They don't move: run an event's schedule outside the database (EventBridge Scheduler/Lambda), compute an aggregate or window function in a query, with the built-in ones, or in the application, and rewrite a routine in another language (C, PL/Perl, PL/Python…) in PL/pgSQL, or move its logic to the application. |
 | No row-level security (PostgreSQL source; `PG_ROW_LEVEL_SECURITY`) | After cut over every role that can read or write the table reaches every row, so enforce each policy's condition in the application. The migration user must bypass the policies (a superuser, `BYPASSRLS`, or the table's owner, except under `FORCE ROW LEVEL SECURITY`), or the table is refused rather than copied as a subset (prerequisite check `ROW_SECURITY`). |
 | At most 255 columns per table, and 1,000 tables, 1,000 schemas and 5,000 views per database (`TOO_MANY_COLUMNS`, `TABLE_COUNT_LIMIT`, `SCHEMA_COUNT_LIMIT`, `VIEW_COUNT_LIMIT`) | Beyond these the `CREATE` fails (`54011` for columns, `54000` for the database limits). The database counts include what the target cluster already holds, and any of them makes the readiness score read **Blocked**. |

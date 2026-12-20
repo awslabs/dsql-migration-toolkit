@@ -172,8 +172,9 @@ _MAX_COLUMNS_PER_TABLE = 255
 # per table are not allowed" (MySQL allows 64). The PRIMARY KEY index COUNTS toward
 # this budget: verified against a live cluster, where the 24th CREATE INDEX on a table
 # that already had a PK failed and pg_indexes then showed 24 rows including the PK. So
-# a migrated table (DSQL always requires a PK) can carry at most 23 SECONDARY indexes,
-# which is what the source's reflected index list is compared against.
+# a migrated table (it has a primary key: the tool requires one, since Full Load pages by
+# it and CDC applies by it) can carry at most 23 SECONDARY indexes, which is what the
+# source's reflected index list is compared against.
 _MAX_INDEXES_PER_TABLE = 24
 _MAX_SECONDARY_INDEXES_PER_TABLE = _MAX_INDEXES_PER_TABLE - 1
 
@@ -1574,9 +1575,10 @@ class TooManyIndexesRule(Rule):
     did not get to before the rows (e.g. on a table it recreates partway through). No
     re-run changes that (the limit is not transient).
 
-    The budget is compared against SECONDARY indexes only: DSQL always requires a
-    primary key and its index counts toward the 24, leaving 23 for the source's
-    reflected indexes (which exclude the PK).
+    The budget is compared against SECONDARY indexes only: every table the tool migrates
+    has a primary key (the tool requires one: Full Load pages by it, CDC applies by it)
+    and its index counts toward the 24, leaving 23 for the source's reflected indexes
+    (which exclude the PK).
     """
 
     rule_id = "TOO_MANY_INDEXES"
