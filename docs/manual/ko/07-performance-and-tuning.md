@@ -81,7 +81,7 @@ CPU)에 묶여 있다면 복합 키는 아무것도 바꾸지 않으니, 먼저 
   이내)만 표시됩니다.
 - **Full Load와 CDC 모두 처리합니다**(두 엔진 모두). CDC에는 이 버전이 배포한 인프라가
   필요합니다([6장](06-limitations.md)). **PostgreSQL** 소스에서는 **실행 내내 테이블과 모든 파티션에
-  `REPLICA IDENTITY FULL`**도 필요합니다. 그렇지 않으면 `DELETE`가 추가된 키 컬럼을 싣지 못하기
+  `REPLICA IDENTITY FULL`도** 필요합니다. 그렇지 않으면 `DELETE`가 추가된 키 컬럼을 싣지 못하기
   때문입니다. 이것이 없으면 사전 점검이 Start를 차단하고, CDC가 실행되는 동안 CDC 모니터가 다시
   확인합니다([§5.6](05-validation.md#56-재키잉된-postgresql-테이블과-컷오버)).
 

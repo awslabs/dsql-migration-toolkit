@@ -221,7 +221,7 @@ Full Load를 시작하기 전에 갖춰져 있어야 합니다.
   보존**합니다. CDC는 Full Load 중 캡처한 **워터마크**부터 재개하므로, 그 위치의 binlog가 **CDC 시작
   시점에 여전히 존재해야** 하고, CDC 스택(MSK + MSK Connect) 배포에만 **약 15~20분**이 걸린 뒤에야
   스트리밍이 시작됩니다. Full Load와 CDC 시작 사이의 간격 + 따라잡기 시간을 덮는 기간을 고르세요.
-  게이트는 보존이 미설정이거나 24시간 미만이면 **경고(WARN)**만 하고 차단하지는 않습니다. Full Load가
+  게이트는 보존이 미설정이거나 24시간 미만이면 **경고(WARN)만** 하고 차단하지는 않습니다. Full Load가
   얼마나 걸릴지는 사용자만 알기 때문입니다.
 - **GTID.** `gtid_mode=ON`이면 CDC가 GTID로 위치를 잡아, 바이너리 로그 파일이 다른 복제본으로 장애
   조치(failover)한 뒤에도 이어집니다. `OFF`, `OFF_PERMISSIVE`, `ON_PERMISSIVE`이면 binlog
@@ -238,14 +238,14 @@ Full Load를 시작하기 전에 갖춰져 있어야 합니다.
 
 | 설정 | 값 | 설정 방법 |
 |---|---|---|
-| 논리 디코딩(`wal_level`) | `logical` — **필수 요건**(충족 안 되면 게이트가 CDC를 실패 처리) | **RDS for PostgreSQL / Aurora PostgreSQL**에서는 커스텀 DB(클러스터) 파라미터 그룹에서 정적 파라미터 **`rds.logical_replication=1`**을 설정한 뒤 **재부팅**하세요(Aurora: 라이터를 재부팅). |
+| 논리 디코딩(`wal_level`) | `logical` — **필수 요건**(충족 안 되면 게이트가 CDC를 실패 처리) | **RDS for PostgreSQL / Aurora PostgreSQL**에서는 커스텀 DB(클러스터) 파라미터 그룹에서 정적 파라미터 **`rds.logical_replication=1`을** 설정한 뒤 **재부팅**하세요(Aurora: 라이터를 재부팅). |
 | 엔드포인트 | 스탠바이가 아니라 클러스터 **라이터**(`pg_is_in_recovery()`가 false여야 함) | 스탠바이는 복제 슬롯을 호스팅할 수 없습니다. |
 | 복제 사용자 | 논리 복제 슬롯을 생성·읽을 수 있어야 함 — **superuser**이거나, **REPLICATION 역할 속성**(`pg_roles.rolreplication`)을 갖거나, **`rds_replication`** 멤버 — 그리고 스냅샷을 위해 마이그레이션 대상 테이블에 대한 **SELECT** | admin 계정이 아니라 전용 최소 권한 사용자를 쓰세요. RDS/Aurora에서는 REPLICATION 속성을 직접 부여할 수 없습니다. (이는 community의 `REPLICATION` 객체 권한이 아닙니다.) |
 | 복제되는 모든 테이블의 `REPLICA IDENTITY`(파티션된 테이블은 모든 파티션) | `DEFAULT`는 `DEFERRABLE`이 아닌 유효한 기본 키, `USING INDEX`는 유효한 고유 인덱스, `FULL`(`ALTER TABLE … REPLICA IDENTITY FULL`)은 어떤 테이블에도 동작하지만 PostgreSQL 18에서 생성 컬럼이 있는 테이블은 예외 | 없으면 테이블이 publication에 들어간 뒤 그 테이블의 모든 UPDATE/DELETE가 소스에서 실패하므로, 사전 요구사항 검사가 실패로 판정하고 Full Load는 소스에서 아무것도 바꾸기 전에 멈춥니다. |
 | 복제 슬롯 / `max_wal_senders` 여유 | 빈 슬롯과 walsender | 비차단 **경고(WARN)**: 슬롯 항목이 남아 있어도 walsender 풀이 가득 차면 새 슬롯이 막힙니다. |
 
 - **바꿔야 할 보존 설정이 없습니다.** 도구가 Full Load 일관성 지점에서 생성하는
-  **논리 복제 슬롯**이 해당 LSN부터 필요한 WAL을 **고정(pin)**하므로 약 15~20분의 CDC 스택
+  **논리 복제 슬롯**이 해당 LSN부터 필요한 WAL을 **고정(pin)하므로** 약 15~20분의 CDC 스택
   프로비저닝도 안전합니다. 위험은 반대 방향에 있습니다: **비활성/미소비 슬롯이 계속 WAL을 고정해 소스
   디스크를 가득 채울 수 있으므로** WAL/슬롯 상태를 모니터링하세요. 도구가 `wal_status`를 노출하며,
   `wal_status='lost'`는 슬롯이 무효화됐다는 뜻으로 → gapless 재개가 깨졌으니 → Start CDC가 차단하며 해결

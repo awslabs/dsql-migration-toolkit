@@ -22,7 +22,7 @@ CDC가 필요한 경우는 **대규모 또는 지속적** 마이그레이션뿐�
 소스 변경 로그는 세 단계를 거칩니다. 두 커넥터 모두 **관리형 MSK Connect**에서 실행되며, 도구는
 **자체 싱크 컴퓨트를 돌리지 않고** 컨트롤 플레인 역할만 합니다(구성 작성, 재개 지점 확립, 모니터링).
 
-- **Debezium 소스 커넥터(MySQL 또는 PostgreSQL)**가 소스 변경 로그 — MySQL은 바이너리 로그,
+- **Debezium 소스 커넥터(MySQL 또는 PostgreSQL)가** 소스 변경 로그 — MySQL은 바이너리 로그,
   PostgreSQL은 논리 복제 슬롯을 통한 WAL(write-ahead log) — 를 읽습니다. 소스는 읽기 전용으로
   유지되며, 허용된 예외는 두 가지입니다: PostgreSQL 소스에서는 도구가 마이그레이션 대상 테이블에만
   한정된 논리 슬롯과 publication을 생성(하고 해체 시 삭제)하고, `gtid_mode=ON`이 아닌 MySQL
@@ -48,7 +48,7 @@ CDC는 **행 수준 데이터 변경**(insert/update/delete)을 복제하며, SQ
 Conversion**이 만든 그대로 유지됩니다.
 
 **CDC 중 소스 스키마를 바꾸면**, Aurora DSQL에 대응하는 변경을 직접 하되(추가되거나 이름이 바뀐
-컬럼은 드리프트 배너의 **Fix target schema…**가 해 줍니다) Schema Conversion으로는 하지 마세요:
+컬럼은 드리프트 배너의 **Fix target schema…가** 해 줍니다) Schema Conversion으로는 하지 마세요:
 CDC가 스트리밍하는 동안에는 그 Apply가 **Replace**를 포함해 차단됩니다(Replace는 테이블과 이미
 로드된 행을 함께 삭제하며, 그 행은 **Drop & reload**로만 되살릴 수 있습니다). 소스보다 먼저 Aurora
 DSQL에 NULL을 허용하는 컬럼을 추가하는 것은 안전합니다.
@@ -193,7 +193,7 @@ letter도 배너도 나타나지 않습니다:
 데이터는 읽지 않음, CDC 모니터·Validation·Cut over가 열려 있는 동안 최대 5분에 한 번) 마이그레이션의
 기준인 Step 1(Evaluation) 인벤토리와 비교합니다: 각 테이블이 아직 있는지, 컬럼 이름(대소문자까지
 정확히), 타입, NULL 규칙, 기본 키. 제외한 컬럼, CDC가 캡처하지 않는 생성 컬럼,
-기본값·주석·콜레이션·인덱스는 비교하지 않으며, **Fix target schema…**로 추가한 컬럼은 정의의 일부로
+기본값·주석·콜레이션·인덱스는 비교하지 않으며, **Fix target schema…로** 추가한 컬럼은 정의의 일부로
 봅니다(이름을 바꾼 컬럼은 그렇지 않습니다: Step 1을 다시 실행할 때까지 재확인이 이름 변경을 계속
 보고하고 Cut over를 보류합니다). 차이는 CDC 단계에 표시되고([§4.6](#소스-스키마-재확인)), 소스가
 다시 Step 1 인벤토리와 일치하고 그 뒤 테이블이 CHECKSUM으로 일치할 때까지 그 테이블의 Cut over를
@@ -291,7 +291,7 @@ Start CDC는 커넥터를 만들기 전에 publication, 복제 슬롯과 그 위
   스냅샷 지점에 다시 만들고, 그다음 Start CDC 합니다(Full Load 단계가 없는 CDC only에서는 먼저
   마이그레이션 유형을 Full load + CDC로 바꿈). 또는 **Re-snapshot every table instead** — Start CDC
   대화 상자는 재스냅샷하는 Start가 스스로 점검을 통과할 때만 이를 제시하며(그렇지 않으면
-  *Re-snapshot every table is not offered here: a Start that re-snapshots is refused too.*라고 하고
+  *Re-snapshot every table is not offered here: a Start that re-snapshots is refused too.라고* 하고
   통하는 경로를 알려 줍니다).
 - 커넥터를 **전에 시작한** 스택(그 뒤 멈췄거나 마지막 Start가 롤백된 경우): CDC 토픽에 어떤 싱크도
   적용하지 않은 변경이 남아 있을 수 있고 Debezium은 이후 Start에서 스냅샷을 건너뛰므로 재스냅샷은
@@ -382,7 +382,7 @@ Full Load가 어떤 행을 격리했다면(초대형 값을 쓸 수 없었으므
 
 Full Load 이후의 격리 갭은 스스로 알려 주지 않습니다: 소스가 그 행을 다시 건드리지 않으면 CDC가
 복제할 것이 없고, 0행 delete는 정상적인 재처리와 구분할 수 없습니다. 이를 보고하는 것은
-**Validation(4단계)**이며, 그래서 Full Load 완전성 판정이 그쪽을 가리킵니다. 실무 지침은 동일합니다:
+**Validation(4단계)이며**, 그래서 Full Load 완전성 판정이 그쪽을 가리킵니다. 실무 지침은 동일합니다:
 컷오버 전에 초대형 소스 값을 고쳐 CDC를 멈춘 상태에서 해당 테이블을 **Reload**하거나(Stop CDC,
 Reload, 그다음 Start CDC 다시: CDC가 스트리밍하는 동안 Full Load 단계는 다시 적재를 실행하지
 않습니다, [3장 §3.5](03-full-load.md#35-워터마크--cdc로의-다리)), 초대형 LOB 컬럼을 캡처 단계에서
@@ -442,7 +442,7 @@ per-table 표 위에 **파이프라인 헬스 카드**가 각 커넥터 상태�
 실패 — Debezium이 파싱하지 못하는 MySQL DDL 문, 스키마 히스토리 문제, 만들 수 없는 PostgreSQL
 publication, 연결할 수 없는 소스 등 — 가 보이면 행에 *Stopped —* 뒤에 원인이 표시되고, 커넥터 아래의
 오류 알림이 무엇을 해야 하는지 알려 줍니다. 그렇지 않으면 행에 *Stopped — a task is not running.
-Restart required.*가 표시되고, 자세한 내용은 로그 그룹 `/msk-connect/<stack>-cdc`에 있습니다. 그러면
+Restart required.가* 표시되고, 자세한 내용은 로그 그룹 `/msk-connect/<stack>-cdc`에 있습니다. 그러면
 라이프사이클 카드는 CDC가 스트리밍 중이 아니라고 알리고 **Stop CDC**를 제공합니다: Retry CDC는 이미
 있는 커넥터를 그대로 두므로 멈춘 커넥터를 다시 시작할 수 없습니다. Stop CDC 후에도 원인은 다음
 Start까지 Start CDC 카드에 남습니다.
@@ -451,7 +451,7 @@ Start까지 Start CDC 카드에 남습니다.
 
 **DLQ 인스펙터**가 데드레터 레코드를 **Time / Table / SQLSTATE / Reason**으로 나열합니다 —
 페이지·필터 지원, 테이블별 분해와 depth 배지 포함 — UI를 벗어나지 않고 poison 행을 트리아지할 수
-있습니다. **"Download CDC error log"**로 NDJSON 내보내기. (Reason에는 SQL 템플릿이 담기고 행 값은
+있습니다. **"Download CDC error log"로** NDJSON 내보내기. (Reason에는 SQL 템플릿이 담기고 행 값은
 없습니다 — §4.5 참고.) 레코드 목록은 메모리에만 있어 앱 재시작 후에는 남지 않습니다. 테이블별 건수,
 최신 시각, 드리프트 종류는 남으며, Cut over가 확인하는 것이 바로
 이것입니다([§5.5](05-validation.md#55-cdc-dead-letter와-컷오버)).

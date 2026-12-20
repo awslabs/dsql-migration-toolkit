@@ -17,7 +17,7 @@ UI이며 **어디서 실행하느냐**만 다릅니다. 선택적 스트리밍 *
   시도하세요.**
 - **[ECS Fargate에 배포](#ecs-fargate에-배포)** — **실제·대규모 마이그레이션에 권장.** 내 VPC 안의
   단일 태스크 **ECS Fargate** 서비스가 **HTTPS ALB** 뒤에서 돌고 이미지는 **ECR**에서 가져오므로,
-  데이터 경로가 내 노트북이 아니라 AWS 안에 머뭅니다. ALB는 기본 **`internal`**이며 **Cognito**(OIDC)
+  데이터 경로가 내 노트북이 아니라 AWS 안에 머뭅니다. ALB는 기본 **`internal`이며** **Cognito**(OIDC)
   로그인은 공개 노출 시에만 쓰는 opt-in 추가 기능입니다.
 - **[단일 EC2 호스트에서 실행](#단일-ec2-호스트에서-실행-소스에서-lambda-free)** — 앱을
   **소스에서**(`git` + `uv` + **systemd** 서비스) 실행하고 **SSM 포트포워드**로 접속합니다(ALB·공인
@@ -91,7 +91,7 @@ UI가 내 머신에서 돌고(브라우저 → `127.0.0.1:8080`), **마이그레
 따라서 **내 데스크톱이 소스(MySQL 또는 PostgreSQL)와 타깃 Aurora DSQL _양쪽_ 모두에 도달**할 수 있어야 합니다 —
 프라이빗 소스는 SSM 포트 포워딩 / VPN이 필요하고, 내 머신은 DSQL 리전으로의 아웃바운드 HTTPS +
 AWS 자격증명이 있어야 합니다. 인프라 없음 — 평가 / 소규모 마이그레이션 / 개발에 적합. 호스팅
-아키텍처는 아니며, 실제 마이그레이션은 **[ECS Fargate](#ecs-fargate에-배포)**를 쓰세요.
+아키텍처는 아니며, 실제 마이그레이션은 **[ECS Fargate](#ecs-fargate에-배포)를** 쓰세요.
 
 > [!TIP]
 > **재시작에도 세션(과 편집)을 유지하세요.** 브라우저 세션 id(저장된 워크벤치가 보관되는 키)가
@@ -354,7 +354,7 @@ MSK **9098** 포트로 시드하고, 그 주소는 CDC VPC *내부*로 해석되
 
 > [!IMPORTANT]
 > 위에서 **A**(Cognito)를 선택했다면 3단계 폼에서 `EnableCognitoAuth=true`, `CognitoDomainPrefix`,
-> **그리고 `CognitoAdminEmail`**을 함께 설정하세요(이후 4~5단계는 그대로 진행). 그다음
+> **그리고 `CognitoAdminEmail`을** 함께 설정하세요(이후 4~5단계는 그대로 진행). 그다음
 > [DNS를 ALB로 지정](#dns를-alb로-지정--optional-커스텀-도메인만)(커스텀 도메인일 때만)과
 > [운영자 사용자 만들기](#운영자-사용자-만들기-cognito--cognito를-켰을-때만)(로그인 및
 > 추가 사용자 생성)을 참고하세요. `CognitoAdminEmail`은 선택이 아닙니다 — 유저풀에 self
@@ -367,7 +367,7 @@ MSK **9098** 포트로 시드하고, 그 주소는 CDC VPC *내부*로 해석되
    create IAM resources with custom names"**(`CAPABILITY_NAMED_IAM`) 체크 → **Submit**.
 
 **6. 대기 + URL 확인.** 스택이 `CREATE_IN_PROGRESS` → `CREATE_COMPLETE`로 진행됩니다(몇 분,
-   **Events** 탭에서 관찰). 그다음 **Outputs** 탭에서 **`AppUrl`**을 복사 — 이것이 도구 URL입니다
+   **Events** 탭에서 관찰). 그다음 **Outputs** 탭에서 **`AppUrl`을** 복사 — 이것이 도구 URL입니다
    (VPC 안에서 접속; 위 "UI 접근" 참고).
 
 **7. 열기 — 도구가 보여야 함.** 브라우저에서 `AppUrl`로 접속(VPC 내부에서)하면
@@ -518,7 +518,7 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 주요 출력: `LoadBalancerDns`, `AppUrl`, `ClusterName`, `ServiceName`,
 `TaskRoleArn`, `CognitoHostedUiDomain`.
 
-브라우저에서 **`AppUrl`**로 접속(VPC 내부에서)하면 **Aurora DSQL Migration Toolkit**
+브라우저에서 **`AppUrl`로** 접속(VPC 내부에서)하면 **Aurora DSQL Migration Toolkit**
 UI가 뜹니다 — **Connect**로 시작하는 안내형 워크플로(Connect → Evaluation →
 Schema Conversion → Data Migration → Validation → Cut over). UI가 보이면 배포 성공이며,
 **Connect**에서 소스 DB 자격증명을 입력해 시작합니다.
@@ -719,7 +719,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 확인이 실패하면 그 버킷으로 배포하지 마세요: 위 AWS CLI 배포 섹션처럼 새 버킷을 만들어 거기서
 배포하세요. 이 가이드의 이전 버전은 버킷 이름을 `mysql-dsql-migrator-templates-<account>-<region>`으로
 정했는데, 이 이름은 다른 AWS 계정이 먼저 만들 수 있습니다. 배포에 쓴 버킷을 다른 계정이 소유하고 있다면
-아래 보안 노트의 *이 계정에서 이전 버전을 실행했다면?*을 보세요.
+아래 보안 노트의 *이 계정에서 이전 버전을 실행했다면?을* 보세요.
 
 > [!IMPORTANT]
 > **PostgreSQL 소스에서 v0.1.503 이상으로 올릴 때는 전체 템플릿**(위처럼
@@ -877,7 +877,7 @@ DELETE_ECR=true deploy/teardown.sh dsql-migration-toolkit
 
 직접 만든 Route 53 레코드는 수동으로 제거해야 합니다.
 
-**Option B (CodeBuild)**를 썼다면 빌드 스택도 삭제(그 ECR repo는 `EmptyOnDelete`라 이미지가 함께
+**Option B (CodeBuild)를** 썼다면 빌드 스택도 삭제(그 ECR repo는 `EmptyOnDelete`라 이미지가 함께
 제거됨):
 
 ```bash
@@ -1020,7 +1020,7 @@ ALB도 없습니다. UI에는 **SSM 포트포워드**로 접속합니다(호스�
 - ✅ 계정/정책이 **컨테이너 실행이나 ECR pull을 금지**하거나 **AWS Lambda를 금지**할 때.
 - ✅ 그래도 Fargate처럼 **VPC 안의 프라이빗 데이터 경로**(소스 → 호스트 → DSQL)를 원하고, 데이터를
   노트북으로 우회시키고 싶지 않을 때.
-- ❌ 그 외에는 **[ECS Fargate](#ecs-fargate에-배포)**가 낫습니다 — 관리형·로드밸런싱 경로이며
+- ❌ 그 외에는 **[ECS Fargate](#ecs-fargate에-배포)가** 낫습니다 — 관리형·로드밸런싱 경로이며
   패치할 호스트가 없습니다.
 
 > [!WARNING]
@@ -1222,7 +1222,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 >   바꿔도 호스트에서는 아무것도 바뀌지 않습니다.
 > - 그래서 호스트는 첫 부팅 때의 버전으로 실행됩니다. 더 새 버전(예: S3 버킷 소유자 확인이 들어간 버전)을
 >   실행하려면 그 버전으로 새 스택을 배포하세요(또는 인스턴스를 교체). 호스트가 CDC 인프라를 배포했다면
->   먼저 ECS Fargate 보안 노트의 *이 계정에서 이전 버전을 실행했다면?*을 따르세요: 그 확인은 호스트에도 해당합니다.
+>   먼저 ECS Fargate 보안 노트의 *이 계정에서 이전 버전을 실행했다면?을* 따르세요: 그 확인은 호스트에도 해당합니다.
 >
 > `EnableAiAssist`, `BedrockModelArns`, `SourceDbSecurityGroupId`, `SourceDbCidr`,
 > `SourceDbPort`, `HttpsEgressCidr`, `MskEgressCidr`는 업데이트 때 적용되고(IAM 정책과 보안 그룹
@@ -1356,7 +1356,7 @@ aws cloudformation wait stack-delete-complete --stack-name dsql-migration-toolki
 ```
 
 > [!WARNING]
-> 상태 EBS 볼륨은 설계상 **`DeletionPolicy: Retain`**이라 **스택 삭제 후에도 남습니다** — 보관을
+> 상태 EBS 볼륨은 설계상 **`DeletionPolicy: Retain`이라** **스택 삭제 후에도 남습니다** — 보관을
 > 원치 않으면 수동으로 삭제하세요(`aws:cloudformation:stack-name` 태그로 찾음).
 
 CDC를 배포했다면 앱이 플러그인 버킷도 만들었습니다: `mysql-dsql-migrator-plugins-<account>-<region>-an`,

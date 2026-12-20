@@ -436,7 +436,7 @@ CDC는 제외 컬럼을 절대 쓰지 않으므로, **CDC 시작 전에 이미 A
 ### 오버레이 원장
 
 제거된 DEFAULT는 타깃에서 다시 읽을 수 없으므로, 도구는 ALTER 전에 이를 NOT NULL 제거 여부, 복원
-상태와 함께 **오버레이 원장(overlay ledger)**에 기록합니다. 원장의 키는 세션이 아니라
+상태와 함께 **오버레이 원장(overlay ledger)에** 기록합니다. 원장의 키는 세션이 아니라
 **타깃**(클러스터 엔드포인트 + 데이터베이스)입니다. 따라서 복원된 세션이나 Start over 후의 새 세션도
 이전 세션이 바꾼 것을 여전히 봅니다. **읽을 수 없는 원장은 절대 "기록 없음"으로 취급하지 않습니다:**
 Start 다이얼로그가 Start를 비활성화하고 **Retry**를 제공하며, 실행은 무엇이든 drop하거나 쓰기 전에
@@ -484,7 +484,7 @@ Start 다이얼로그가 Start를 비활성화하고 **Retry**를 제공하며, 
   CDC용으로 만든 소스 자격증명 시크릿(비밀번호 인증일 때)을 삭제 예약하지 않고 남겨 둡니다: 그
   시크릿에 슬롯을 drop하는 데 필요한 자격증명이 있기 때문이며, 다이얼로그도 알려 주듯 슬롯이 없어진
   뒤 직접 삭제하세요. drop하는 슬롯이 Full Load의 슬롯이면 Start CDC는 더 이상 그 슬롯에서 재개할 수
-  없으므로, Start CDC 다이얼로그에서 **"Re-snapshot every table instead"**를 선택하세요. 이 방법은
+  없으므로, Start CDC 다이얼로그에서 **"Re-snapshot every table instead"를** 선택하세요. 이 방법은
   그것이 풀어 줄 Start가 자체 검사를 통과할 때만 제시되며, 그렇지 않으면 다이얼로그가 그 Start의
   거부를 보여 줍니다(예컨대 상속 자식 테이블이 있는 캡처 대상 테이블.
   [§4.3](04-cdc-and-dsql-constraints.md) 참고). 그 뒤에는 그곳에서 통하는 경로를 알려 줍니다: 상속
@@ -683,7 +683,7 @@ cdc-stack의 `ColumnExcludeList` 파라미터로 보냅니다. 이 목록은 CDC
 **규칙을 저장한 뒤 소스가 추가하거나 이름을 바꾼 컬럼.** 목록은 규칙을 저장할 때 정해진 구체적인
 컬럼 이름을 담습니다. 그래서 와일드카드나 `type:` 규칙에 맞는 새 컬럼, 또는 소스가 이름을 바꾼 제외
 컬럼은 캡처되며, 그 컬럼을 담은 그 테이블의 모든 insert와 update가 데드레터로 갑니다(SQLSTATE
-42703). **Fix target schema…**는 그 컬럼을 추가하지 않습니다: 규칙이 막는 데이터를 복사하게 되기
+42703). **Fix target schema…는** 그 컬럼을 추가하지 않습니다: 규칙이 막는 데이터를 복사하게 되기
 때문입니다. 계속 빼 두려면: Stop CDC, **Delete CDC infrastructure**, 그런 다음 규칙이 그 컬럼을
 보도록 Step 1(Evaluation)을 다시 실행하세요. 이름이 바뀐 컬럼이라면 그 컬럼을 제외하던 규칙이 새
 이름에 맞도록 바꾸세요: 이전 컬럼 이름을 적은 규칙은 이제 `No column "…"`을 보고하고 이름이 비슷하면
@@ -729,7 +729,7 @@ Full Load가 거부하며 두 집합을 모두 명시합니다.
 
 | 마이그레이션 | 제외 컬럼에 있는 값 |
 |---|---|
-| Full load only, Full load + CDC, 또는 Full Load가 실행된 CDC only | 그 테이블은 **불일치(not matched)**이며, 컷오버가 차단됩니다: "Excluded columns hold values: reload those tables with Drop & reload". 이 값들은 보통 테이블에 이미 있던 데이터 위로 행이 append되었다는 뜻입니다. append는 저장된 값을 유지하므로 Full Load를 다시 실행해도 지워지지 않습니다. 조치는 상태에 따라 다릅니다: 스트리밍 중이면 먼저 Stop CDC, CDC only라면 유형 전환, job 기록이 사라졌으면 Start over. |
+| Full load only, Full load + CDC, 또는 Full Load가 실행된 CDC only | 그 테이블은 **불일치(not matched)이며**, 컷오버가 차단됩니다: "Excluded columns hold values: reload those tables with Drop & reload". 이 값들은 보통 테이블에 이미 있던 데이터 위로 행이 append되었다는 뜻입니다. append는 저장된 값을 유지하므로 Full Load를 다시 실행해도 지워지지 않습니다. 조치는 상태에 따라 다릅니다: 스트리밍 중이면 먼저 Stop CDC, CDC only라면 유형 전환, job 기록이 사라졌으면 Start over. |
 | 이미 행이 있던 타깃으로의 CDC only | 경고만: "Excluded columns hold values from before CDC started". |
 
 NULL 점검 자체가 실패하면 판정 불가(not determined)로 보고됩니다. 테이블의 행 수와 판정은 영향을

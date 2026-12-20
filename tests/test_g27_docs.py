@@ -491,7 +491,7 @@ _PG_DELETE = {  # 2026-10-26 (answer-first 13.7): the facts a user acts on; how 
             "en": "When the slot it drops is the Full Load's, Start CDC can no longer resume from "
             "it, so choose **\"Re-snapshot every table instead\"** in the Start CDC dialog.",
             "ko": "drop하는 슬롯이 Full Load의 슬롯이면 Start CDC는 더 이상 그 슬롯에서 재개할 수 "
-            "없으므로, Start CDC 다이얼로그에서 **\"Re-snapshot every table instead\"**를 선택하세요.",
+            "없으므로, Start CDC 다이얼로그에서 **\"Re-snapshot every table instead\"를** 선택하세요.",
             "ja": "削除されるスロットが Full Load のスロットであれば、Start CDC はもうその"
             "スロットから再開できないため、Start CDC ダイアログで **「Re-snapshot every table "
             "instead」** を選んでください。",

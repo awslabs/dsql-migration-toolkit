@@ -3266,7 +3266,7 @@ def test_manual_06_says_what_redeploying_older_cdc_infrastructure_costs() -> Non
                '**"Re-snapshot every table instead"**',
                "(13-excluding-tables-and-columns.md#why-the-set-locks)"),
         "ko": ("스트림 위치도 삭제", "Full Load 워터마크", "CDC only",
-               '**"Re-snapshot every table instead"**',
+               '**"Re-snapshot every table instead"를**',
                "(13-excluding-tables-and-columns.md#집합이-잠기는-이유)"),
         "ja": ("ストリームの位置も削除", "Full Load のウォーターマーク", "CDC only",
                "**「Re-snapshot every table instead」**",

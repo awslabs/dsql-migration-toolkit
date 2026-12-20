@@ -248,7 +248,7 @@ _OFFERED_WHEN = {
         "offered only when the Start it unlocks passes its own checks; otherwise the dialog "
         "shows that Start's refusal (for example for a captured table with inheritance child "
         "tables; see [§4.3](04-cdc-and-dsql-constraints.md))",
-        "ko": "**\"Re-snapshot every table instead\"**를 선택하세요. 이 방법은 그것이 풀어 줄 Start가 "
+        "ko": "**\"Re-snapshot every table instead\"를** 선택하세요. 이 방법은 그것이 풀어 줄 Start가 "
         "자체 검사를 통과할 때만 제시되며, 그렇지 않으면 다이얼로그가 그 Start의 거부를 보여 줍니다(예컨대 "
         "상속 자식 테이블이 있는 캡처 대상 테이블. [§4.3](04-cdc-and-dsql-constraints.md) 참고)",
         "ja": "**「Re-snapshot every table instead」** を選んでください。この方法は、それが解除する "
@@ -260,7 +260,7 @@ _OFFERED_WHEN = {
         "en": "(Full load + CDC: choose **\"Re-snapshot every table instead\"** when the Start CDC "
         "dialog offers it)",
         "ko": "(Full load + CDC: Start CDC 대화 상자가 제시하면 **\"Re-snapshot every table "
-        "instead\"**를 선택)",
+        "instead\"를** 선택)",
         "ja": "(Full load + CDC: Start CDC のダイアログが提示すれば **「Re-snapshot every table "
         "instead」** を選択)",
     },
@@ -315,7 +315,8 @@ def test_the_re_snapshot_remedy_is_offered_only_when_its_own_start_passes(
     never_started = _route_halves(lang)[0]
     assert _has(lang, never_started, "**Re-snapshot every table instead**"), lang
     assert _fact(lang, never_started, "offered-only-when"), lang
-    assert _has(lang, never_started, f"*{lead}*"), lang
+    # (in Korean the particle sits inside the italic: a ".*라고" would not close it)
+    assert _has(lang, never_started, f"*{lead}라고*" if lang == "ko" else f"*{lead}*"), lang
     for chapter, phrases in _OFFERED_WHEN.items():
         assert _has(lang, _page(lang, _PAGE[chapter]), phrases[lang]), (lang, chapter)
     assert not _stale(lang, (_STALE_OFFERED[lang], _STALE_RESNAPSHOT[lang])), lang

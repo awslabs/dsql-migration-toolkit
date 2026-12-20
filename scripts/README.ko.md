@@ -130,7 +130,7 @@ set -a; source .env; set +a
 
 테이블별로 `source_count` / `target_count`, **`missing_on_target`**(도착하지 않은 행)과
 **`extra_on_target`**(아직 복제 안 된 소스 삭제)을 샘플 PK와 함께 리포트합니다. 판정이
-**`ZERO DATA LOSS`**가 되는 것은 모든 테이블에서 `missing == 0` 이고 `extra == 0` 일 때뿐입니다.
+**`ZERO DATA LOSS`가** 되는 것은 모든 테이블에서 `missing == 0` 이고 `extra == 0` 일 때뿐입니다.
 
 **언제 쓰나:** 소스 변경이 멈추고 CDC가 드레인된 뒤 — 컷오버 전, 아무것도 손실되지 않았다는 증거.
 

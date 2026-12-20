@@ -594,7 +594,9 @@ def test_the_other_g25_ui_changes_are_described_where_the_manual_covers_them(lan
     cdc = _page(lang, "04-cdc-and-dsql-constraints.md")
     assert _has(lang, cdc, _STALL[lang]), lang
     assert _has(lang, cdc, "*Stop CDC and repair these tables*"), lang
-    assert _has(lang, _page(lang, "06-limitations.md"), "*Start CDC blocked: …*"), lang
+    # (in Korean the particle sits inside the italic: a "…*로" would not close it)
+    blocked = "*Start CDC blocked: …로*" if lang == "ko" else "*Start CDC blocked: …*"
+    assert _has(lang, _page(lang, "06-limitations.md"), blocked), lang
     # (chapter 8 no longer cites the sink's Java test classes: a user guide does not name tests)
 
 

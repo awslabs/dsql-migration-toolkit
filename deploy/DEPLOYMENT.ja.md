@@ -2,7 +2,7 @@
 
 _言語: [English](DEPLOYMENT.md) | [한국어](DEPLOYMENT.ko.md) | **日本語**_
 
-本ツールは**お客様自身の AWS アカウント内（シングルテナント）**にデプロイします — どこでも
+本ツールは**お客様自身の AWS アカウント内（シングルテナント）に**デプロイします — どこでも
 同じツール・同じ UI で、**どこで実行するか**だけが異なります。オプションのストリーミング
 **CDC パイプライン**（MSK + Debezium + シンク）は別の `cdc-stack` であり、本書では扱いません。
 
@@ -946,7 +946,7 @@ DELETE_ECR=true deploy/teardown.sh dsql-migration-toolkit
 
 手動で作成した Route 53 レコードは手動で削除する必要があります。
 
-**Option B（CodeBuild）**を使用した場合は、ビルドスタックも削除します（その ECR
+**Option B（CodeBuild）を**使用した場合は、ビルドスタックも削除します（その ECR
 リポジトリは `EmptyOnDelete` なので、イメージはそれと一緒に削除されます）:
 
 ```bash

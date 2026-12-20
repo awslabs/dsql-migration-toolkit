@@ -49,7 +49,7 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
 
 | Aurora DSQL | 어떻게 되나, 무엇을 하나 |
 |---|---|
-| 값은 열당 1 MiB, 행은 2 MiB, 쓰기 트랜잭션은 10 MiB(`OVERSIZED_LOB`) | 열 하나의 값이 **1 MiB**를 넘으면 저장할 수 없습니다: `54000 ERROR: maximum column size exceeded`(쿼터 페이지의 표현이며, 거부된 값은 `54000 datatype limit greater than 1048576 bytes not supported for <type>`으로 보고됩니다. 컬럼이 아니라 타입을 밝힙니다)(`json`과 `jsonb`는 Aurora DSQL이 압축한 뒤의 크기에 한도가 적용되므로, 압축해서 1 MiB 아래가 되는 더 큰 문서는 저장됩니다. [지원 데이터 타입](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-postgresql-compatibility-supported-data-types.html). `text`도 같은 방식으로 제한되고(실측: JSON 형태의 1.5 MiB `text` 값은 저장되고, 무작위 문자 1.05 MiB는 저장되지 않음), `bytea`는 원래 크기로 제한됩니다). 행이 **2 MiB**를 넘어도 저장할 수 없습니다(`maximum row size exceeded`; [Aurora DSQL 쿼터](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html)). 한도를 넘는 값은 행 단위로 **격리(quarantine)**되고(Full Load는 에러 로그, CDC는 **DLQ**), Kafka 메시지 상한을 넘길 수 있는 컬럼은 **캡처 단계에서 제외**해야 합니다. 바이너리/문서 컬럼(MySQL `MEDIUMBLOB`/`LONGBLOB`/`MEDIUMTEXT`/`LONGTEXT`/`JSON`, PostgreSQL `bytea`/`json`/`jsonb`)은 `OVERSIZED_LOB`로 LOSS, 길이 제한 없는 PostgreSQL `text`/`varchar`는 RECOMMENDATION으로 표시됩니다. |
+| 값은 열당 1 MiB, 행은 2 MiB, 쓰기 트랜잭션은 10 MiB(`OVERSIZED_LOB`) | 열 하나의 값이 **1 MiB**를 넘으면 저장할 수 없습니다: `54000 ERROR: maximum column size exceeded`(쿼터 페이지의 표현이며, 거부된 값은 `54000 datatype limit greater than 1048576 bytes not supported for <type>`으로 보고됩니다. 컬럼이 아니라 타입을 밝힙니다)(`json`과 `jsonb`는 Aurora DSQL이 압축한 뒤의 크기에 한도가 적용되므로, 압축해서 1 MiB 아래가 되는 더 큰 문서는 저장됩니다. [지원 데이터 타입](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-postgresql-compatibility-supported-data-types.html). `text`도 같은 방식으로 제한되고(실측: JSON 형태의 1.5 MiB `text` 값은 저장되고, 무작위 문자 1.05 MiB는 저장되지 않음), `bytea`는 원래 크기로 제한됩니다). 행이 **2 MiB**를 넘어도 저장할 수 없습니다(`maximum row size exceeded`; [Aurora DSQL 쿼터](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html)). 한도를 넘는 값은 행 단위로 **격리(quarantine)되고**(Full Load는 에러 로그, CDC는 **DLQ**), Kafka 메시지 상한을 넘길 수 있는 컬럼은 **캡처 단계에서 제외**해야 합니다. 바이너리/문서 컬럼(MySQL `MEDIUMBLOB`/`LONGBLOB`/`MEDIUMTEXT`/`LONGTEXT`/`JSON`, PostgreSQL `bytea`/`json`/`jsonb`)은 `OVERSIZED_LOB`로 LOSS, 길이 제한 없는 PostgreSQL `text`/`varchar`는 RECOMMENDATION으로 표시됩니다. |
 | 테이블당 인덱스 최대 24개: PK가 포함되므로 보조 인덱스는 23개(MySQL 소스는 64개; `TOO_MANY_INDEXES`) | Schema Conversion은 23개를 유지하고 나머지는 빼며 노트에 그 이름을 적습니다. 그래서 테이블은 그 인덱스 없이 적재되고, 그중 하나에 의존하던 쿼리는 스캔으로 대체됩니다. 계획 단계에서 **Review needed**로 표시됩니다: 적용하기 전에 유지할 인덱스를 고르세요. |
 | 키 합산 크기 최대 1 KiB(기본 키마다, 인덱스마다) | DDL이 아니라 **`INSERT`/`UPDATE` 시점의 값**에 대해 검사되므로 실제 키가 너무 긴 행만 실패합니다(error `54000` `key size too large`). *선언된* 폭이 이를 넘을 수 있으면 변환이 경고하며(`utf8mb4`는 문자당 4바이트로 계산) 해당 키와 최악의 크기를 명시하지만, 차단하지는 않습니다. |
 
@@ -163,7 +163,7 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
 
 - **PostgreSQL 소스, 재키잉(re-keyed) 테이블:** CDC가 재키잉하는 테이블 — Schema Conversion의
   **Composite key**, 또는 소스 기본 키 밖의 컬럼을 더하도록 편집한 타깃 키 — 은 Start 시점만이
-  아니라 **CDC 실행 내내 테이블과 모든 파티션에 `REPLICA IDENTITY FULL`**이 필요합니다(나중에 만든
+  아니라 **CDC 실행 내내 테이블과 모든 파티션에 `REPLICA IDENTITY FULL`이** 필요합니다(나중에 만든
   파티션은 `DEFAULT`로 시작). FULL 미만이면 그 테이블의 `DELETE`가 오류도 dead letter도 없이 Aurora
   DSQL에 행을 남길 수 있고, 추가된 키 컬럼을 바꾸는 `UPDATE`는 dead letter로 격리되고 이전 행이
   남습니다. 사전 점검이 Start를 차단합니다. PostgreSQL 18에서 생성 컬럼이 있는 재키잉 테이블은
@@ -215,7 +215,7 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
   삭제합니다: MySQL에서는 Start CDC가 Full Load 워터마크부터 binlog를 다시 읽고(CDC only: 소스의
   현재 위치에서 시작하므로 Aurora DSQL이 마지막으로 적용한 변경 이후의 변경은 복제되지 않음),
   PostgreSQL에서는 복제 슬롯이 drop되므로 다음 Start가 모든 테이블을 다시 읽으며(Full load + CDC:
-  Start CDC 대화 상자가 제시하면 **"Re-snapshot every table instead"**를 선택) 그 사이 소스에서
+  Start CDC 대화 상자가 제시하면 **"Re-snapshot every table instead"를** 선택) 그 사이 소스에서
   삭제된 행은 Aurora DSQL에 남습니다.
   [13장](13-excluding-tables-and-columns.md#집합이-잠기는-이유)의 "삭제 후 다시 CDC 시작"과 "CDC
   only 스택을 삭제하는 대가"를 참고하세요.
@@ -323,7 +323,7 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
   없는 모든 트랜잭션을 스트리밍하고, 시작 지점의 binlog `file:position`은 무시합니다(`OFF`,
   `OFF_PERMISSIVE`, `ON_PERMISSIVE`이면 `file:position`을 씁니다). 그래서 `ON`인 소스에서는 GTID
   셋이 곧 시작 지점이며, Start CDC는 먼저 `gtid_mode`를 읽고 — Start 대화 상자에서, 그리고 무엇이든
-  바꾸기 전에 다시(여기서 거부하면 Start가 *Start CDC blocked: …*로 실패하고, CDC 단계가 실패한
+  바꾸기 전에 다시(여기서 거부하면 Start가 *Start CDC blocked: …로* 실패하고, CDC 단계가 실패한
   Start 아래에 해결 방법을 포함한 알림 전체를 보여 줌) — 쓸 수 없는 시작 지점은 거부합니다:
 
   | 시작 지점 | 할 일 |
@@ -602,7 +602,7 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
 - **PostgreSQL 17/18 소스 — 버전별 엣지 4가지(어느 것도 마이그레이션을 막지 않음).** PG 13–18을
   지원하며, 17·18에서 유의할 점이 4가지 있습니다:
   - **`interval`의 `infinity`/`-infinity`**(PG17 신규): Aurora DSQL의 `interval` 입력은 이 값을
-    거부합니다. 따라서 *무한* `interval`을 담은 행은 Full Load 중 **격리(quarantine)**되어(격리
+    거부합니다. 따라서 *무한* `interval`을 담은 행은 Full Load 중 **격리(quarantine)되어**(격리
     카운트에 표시됨) Validation에서 count/checksum 불일치로 드러납니다. 하지만 CDC는 이 값을 조용히
     **0** interval(`00:00:00`)로 옮기며, CHECKSUM 검증에서만 드러납니다. 유한 interval은 영향받지
     않고, `date`/`timestamp`/`timestamptz`의 `infinity`/`-infinity`도 마찬가지입니다: Full Load와

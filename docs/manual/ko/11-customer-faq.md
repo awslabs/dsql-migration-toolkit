@@ -211,7 +211,7 @@ DDL 뒤에는 CHECKSUM으로 검증하세요.
 **Q15. 왜 표준 JDBC 싱크가 아니라 커스텀 DSQL 싱크 커넥터인가요?**
 
 표준 싱크가 처리하지 못하는 DSQL 고유의 사유가 3가지 있습니다. (1) 쓰기 충돌(`40001`)이 나면 **배치
-트랜잭션 전체**(멱등적이고 PK 기준인 upsert/delete)를 **지수 백오프 + 풀 지터(full jitter)**와 함께
+트랜잭션 전체**(멱등적이고 PK 기준인 upsert/delete)를 **지수 백오프 + 풀 지터(full jitter)와** 함께
 다시 실행해야 합니다. (2) 짧은 수명의 **IAM 토큰을 발급·갱신**해 수 시간짜리 스트림이 인증 만료
 때문에 멈추지 않게 해야 합니다. (3) DSQL의 3000행 / 1 MiB 한도를 지키고 처리 불가한(poison) 행은
 DLQ로 보내야 합니다. 자세한 내용은 [4장 §4.1](04-cdc-and-dsql-constraints.md#41-파이프라인)을
@@ -325,7 +325,7 @@ SQL이나 PL/pgSQL로), 도구는 이를 마이그레이션하지 않습니다: 
 MySQL의 것은 PL/pgSQL로 다시 작성하고, PostgreSQL의 것은 대개 그 정의로 그대로 다시 만들 수 있습니다.
 트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 최종
 드레인 후 cut over 시점에) 만드세요: 복사된 행에는 소스 트리거가 한 일이 이미 담겨 있으므로, 도구가
-행을 쓰는 동안 트리거가 있으면 같은 일을 한 번 더 합니다. **예약 작업(scheduled job)**은 Aurora
+행을 쓰는 동안 트리거가 있으면 같은 일을 한 번 더 합니다. **예약 작업(scheduled job)은** Aurora
 DSQL에 대응하는 기능이 없습니다: Evaluation은 MySQL Event Scheduler의 이벤트를 각각 UNSUPPORTED로
 표시하지만, `pg_cron` 같은 PostgreSQL 스케줄러가 실행하는 작업은 표시하지 않습니다. `pg_cron` 자체는
 마이그레이션하는 데이터베이스에 설치되어 있을 때 설치된 확장(`PG_EXTENSION_UNSUPPORTED`)으로만
@@ -375,7 +375,7 @@ Validation(4단계)이 소스와 타깃을 **점점 더 엄격한 3단계**로 �
 **Q23. 마이그레이션 중 소스가 계속 바뀌면 검증이 틀리지 않나요?**
 
 아니요, 그 차이를 **원인별로 구분해** 알려 주므로 괜찮습니다. Validation은 현재 소스 위치를 Full
-Load 워터마크와 대조해 **drift(변경 누적)**를 보고합니다(MySQL은 **GTID**, GTID를 못 켠 경우 binlog
+Load 워터마크와 대조해 **drift(변경 누적)를** 보고합니다(MySQL은 **GTID**, GTID를 못 켠 경우 binlog
 **file:position**으로, PostgreSQL은 현재 **WAL LSN**을 Full Load LSN과 대조). 그래서 행 수 차이가
 **새로 생긴 소스 변경 때문인지**, 아니면 **실제 문제 때문인지**를 구분할 수 있습니다. PostgreSQL
 소스에서는 도구가 LSN 기반 drift 수치를 다시 계산하지는 않으니, 대신 CDC 수렴을 지켜보세요. 컷오버
@@ -385,7 +385,7 @@ Load 워터마크와 대조해 **drift(변경 누적)**를 보고합니다(MySQL
 **Q24. DSQL이 저장할 수 없는 행(예: 1 MiB 초과 값)은 어떻게 되나요?**
 
 **절대 조용히 버려지지 않습니다.** Full Load에서는 값당 ~1 MiB 한도를 넘는 값이 **행 단위로
-격리(quarantine)**되고(기본 키와 사유를 **에러 로그(error log)**에 기록) 나머지 테이블은 정상
+격리(quarantine)되고**(기본 키와 사유를 **에러 로그(error log)에** 기록) 나머지 테이블은 정상
 적재됩니다. CDC에서는 그런 행이 **DLQ**로 보내집니다. 파이프라인을 통과조차 못 하는 값(> ~8 MiB)은
 **캡처 단계에서 제외**됩니다 — Data Migration 단계의 **Exclude tables & columns**에서 규칙을
 추가하거나, 그 안의 *Oversized-LOB candidates* 섹션에서 **+ add rule**을 누르세요. 이 섹션은

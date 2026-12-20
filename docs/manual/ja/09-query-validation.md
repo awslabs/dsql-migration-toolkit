@@ -76,7 +76,7 @@ Aurora DSQL はワイヤプロトコル上は PostgreSQL 互換ですが、*分�
 - **3 つのフィルター層（良い順）:** (1) *Index Condition* — インデックスキー列に対する等価/範囲述語。(2) *Storage Filter* — 非キー列をインデックスの `INCLUDE` 句に追加し、ストレージが転送前にフィルターする。(3) *Query Processor Filter* — トップレベルの `Filter:` 行として表示され、フィルターされていないすべてのデータが既にネットワークを越えている状態（最悪）。述語を 3 → 2 → 1 の方向へ移動させてください。
 - **スキャンタイプ（安い順で最後が最良）:** **Full Scan**（PK またはインデックスを追加）→ **Index Scan**（`Storage Lookup` ノードはカバリングインデックスが不完全であることを意味します — 不足している列を `INCLUDE` に追加）→ **Index Only Scan**（理想的）。
 
-AI DBA が提案する DSQL に適した一般的な書き換え: `SELECT *` の代わりに必要な列だけを射影する。先頭ワイルドカードの `LIKE '%x%'` を避ける（インデックスを使えません）。オプティマイザーが結合をまたいで推論できない**冗長な結合述語（redundant join predicate）**を追加する。 `ORDER BY … LIMIT` には **CTE の遅延マテリアライゼーション（late materialization）**を使う。インデックスをカバリングにするために `INCLUDE` 列を追加する。そして、ホットパーティションを生み出す単調増加キー（auto-increment、serial / `IDENTITY` / シーケンスの `nextval`、タイムスタンプ）よりも、ランダムに分布するキー（UUID）を優先する。
+AI DBA が提案する DSQL に適した一般的な書き換え: `SELECT *` の代わりに必要な列だけを射影する。先頭ワイルドカードの `LIKE '%x%'` を避ける（インデックスを使えません）。オプティマイザーが結合をまたいで推論できない**冗長な結合述語（redundant join predicate）を**追加する。 `ORDER BY … LIMIT` には **CTE の遅延マテリアライゼーション（late materialization）を**使う。インデックスをカバリングにするために `INCLUDE` 列を追加する。そして、ホットパーティションを生み出す単調増加キー（auto-increment、serial / `IDENTITY` / シーケンスの `nextval`、タイムスタンプ）よりも、ランダムに分布するキー（UUID）を優先する。
 
 ---
 

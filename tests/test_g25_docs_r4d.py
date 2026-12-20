@@ -534,7 +534,9 @@ def test_a_withheld_re_snapshot_names_the_full_load_rerun(lang: str) -> None:
     assert "and _pg_stack_started(" in dialog
 
     section = _section_43(lang)
-    assert _has(lang, section, f"*{lead}*"), lang
+    # (in Korean the particle sits inside the italic: a ".*라고" would not close it)
+    quoted = f"*{lead}라고*" if lang == "ko" else f"*{lead}*"
+    assert _has(lang, section, quoted), lang
     assert _fact(lang, section, "inheritance-rerun") and _fact(lang, section, "cdc-only-switch"), lang
     assert _has(lang, _page(lang, _PAGE["13"]), _WITHHELD["13"][lang]), lang
     assert not _stale(lang, _STALE_WITHHELD[lang]), lang
