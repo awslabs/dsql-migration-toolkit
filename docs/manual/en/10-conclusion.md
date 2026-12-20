@@ -200,7 +200,8 @@ on Aurora DSQL, but it does not take you back to the source.
   only what CDC needs ([§1.1](01-setup.md#11-prerequisites)): on MySQL, the
   `FLUSH BINARY LOGS` a Full load + CDC run issues when the source does not run
   `gtid_mode=ON`; on PostgreSQL, the replication slot and publication it creates for CDC
-  and drops at teardown, and `REPLICA IDENTITY FULL` on a table whose CDC key changed.
+  and drops at teardown (adding a table selected after the Full Load to that
+  publication), and `REPLICA IDENTITY FULL` on a table whose CDC key changed.
 - **Loud over silent.** It refuses to corrupt data quietly — a value it can't represent
   stops the table visibly; an incomplete load is never reported as success.
 - **Idempotent and resumable.** Re-running a Full Load batch or replaying CDC never

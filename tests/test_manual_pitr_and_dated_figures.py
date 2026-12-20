@@ -121,10 +121,13 @@ _SETUP_ANCHOR = {"en": "(01-setup.md#11-prerequisites)", "ko": "(01-setup.md#11-
                  "ja": "(01-setup.md#11-前提条件)"}
 _PG_SOURCE_WRITES = {
     "en": ("on PostgreSQL, the replication slot and publication", "drops at teardown",
+           "adding a table selected after the Full Load to that publication",
            "`REPLICA IDENTITY FULL` on a table whose CDC key changed"),
     "ko": ("PostgreSQL에서는", "복제 슬롯과 publication", "teardown 시 삭제",
+           "Full Load 이후 선택한 테이블을 그 publication에 추가",
            "CDC 키가 바뀐 테이블에 설정하는 `REPLICA IDENTITY FULL`"),
     "ja": ("PostgreSQL では", "レプリケーションスロットと publication", "teardown 時に削除",
+           "Full Load の後に選択したテーブルをその publication に追加",
            "CDC キーが変わったテーブルに設定する `REPLICA IDENTITY FULL`"),
 }
 
@@ -133,7 +136,9 @@ _PG_SOURCE_WRITES = {
 def test_the_read_only_principle_names_what_cdc_runs_on_either_source(lang) -> None:
     # FAILS WITHOUT THE FIX: 10.4 said the tool never writes "your MySQL source's data" and
     # that its one statement beyond reads is MySQL's FLUSH BINARY LOGS, leaving out the
-    # replication slot and publication PostgreSQL CDC creates on the source.
+    # replication slot and publication PostgreSQL CDC creates on the source. The step 13
+    # review follow-up adds the ADD TABLE of a table selected after the Full Load (1.1 and
+    # chapter 0 list it; the first D3 version of 10.4 left it out).
     raw = (MANUAL / lang / "10-conclusion.md").read_text(encoding="utf-8")
     bullet = _flat(lang, raw.split(_READ_ONLY[lang], 1)[1].split("\n- ", 1)[0])
     assert not _has(lang, bullet, _STALE_READ_ONLY[lang]), lang

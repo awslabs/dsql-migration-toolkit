@@ -182,8 +182,8 @@ over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 �
 - **소스는 읽기 전용.** 도구는 소스에 데이터를 절대 쓰지 않으며, 읽기 외에는 CDC에 필요한 것만
   실행합니다([§1.1](01-setup.md#11-사전-요구사항)): MySQL에서는 소스가 `gtid_mode=ON`이 아닐
   때 Full load + CDC 실행이 내리는 `FLUSH BINARY LOGS`, PostgreSQL에서는 CDC를 위해 만들고
-  teardown 시 삭제하는 복제 슬롯과 publication, 그리고 CDC 키가 바뀐 테이블에 설정하는
-  `REPLICA IDENTITY FULL`입니다.
+  teardown 시 삭제하는 복제 슬롯과 publication(Full Load 이후 선택한 테이블을 그 publication에
+  추가하는 것 포함), 그리고 CDC 키가 바뀐 테이블에 설정하는 `REPLICA IDENTITY FULL`입니다.
 - **조용함보다 시끄러움.** 데이터를 조용히 손상시키기를 거부합니다 — 표현할 수 없는 값은 눈에 띄게
   테이블을 멈추고, 완료되지 않은 적재는 절대 성공으로 보고되지 않습니다.
 - **멱등적이고 재개 가능.** Full Load 배치 재실행이나 CDC 재적용은 중복을 만들지 않으며, 중단된
