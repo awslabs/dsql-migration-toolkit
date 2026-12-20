@@ -541,8 +541,14 @@ def test_repeatable_read_is_written_session_characteristics(sql) -> None:
             ("no collation_connection setting", "client_encoding = 'UTF8'", "C collation"),
         ),
         ("SET NAMES latin1", None, ("SET NAMES latin1 is left as written", "client_encoding")),
-        ("SET NAMES DEFAULT", None, ("client_encoding",)),
+        (
+            "SET NAMES DEFAULT",
+            None,
+            ("Aurora DSQL runs it", "the value the session started with", "character_set_server"),
+        ),
         ("SET CHARACTER SET latin1", None, ("client_encoding",)),
+        # Aurora DSQL refuses it (42601), unlike SET NAMES DEFAULT (live).
+        ("SET CHARACTER SET DEFAULT", None, ("it does not run on Aurora DSQL as on MySQL",)),
         (
             "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
             "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",

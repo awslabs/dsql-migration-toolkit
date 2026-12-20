@@ -2921,6 +2921,21 @@ def _rewrite_session_settings(
             if kind in ("NAMES", "CHARACTER SET"):
                 charset, collate = item.this, item.args.get("collate")
                 # A word, a string or a backquoted name (SET NAMES `utf8mb4`): one to MySQL.
+                if (
+                    kind == "NAMES"
+                    and isinstance(charset, exp.Var)
+                    and charset.name.upper() == "DEFAULT"
+                    and collate is None
+                ):
+                    # Aurora DSQL runs it (live): PostgreSQL's SET ... TO DEFAULT resets
+                    # client_encoding to the session's starting value.
+                    note(
+                        f"{written} is left as written: Aurora DSQL runs it, but there it resets "
+                        "client_encoding to the value the session started with, not to the "
+                        "server's character_set_server as MySQL does. "
+                        f"{_SESSION_SETTING_ADVICE['NAMES']}"
+                    )
+                    continue
                 if not (
                     isinstance(charset, (exp.Var, exp.Literal, exp.Identifier))
                     and charset.name.lower() in _MYSQL_UTF8
