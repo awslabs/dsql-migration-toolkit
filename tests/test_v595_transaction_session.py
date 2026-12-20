@@ -24,12 +24,19 @@
   ``foreign_key_checks``, another level, ``SET GLOBAL``, any other system variable ... are left
   as written, Review needed (``SESSION_SETTING``), with what to do instead. An upper-case name
   (``SET SQL_MODE``) no longer gets a false ``MIXED_CASE_NAME`` note.
+* Automatic only where Aurora DSQL runs it: a parameter it takes, set to an expression, and a
+  client_encoding other than UTF-8 are flagged (MySQL's utf8mb4 is written 'UTF8'); a
+  PostgreSQL parameter it refuses (0A000) says so; SET PASSWORD FOR / SET ROLE / SET RESOURCE
+  GROUP, which sqlglot keeps as commands, are flagged. A routine's own variable gets no
+  system-variable note, and the COLLATE note (``COLLATION_LEFT_OUT``, for information) names
+  the statement that has no COLLATE.
 """
 
 import pytest
 
 from dsql_migrator.core.models import Classification, SourceType
 from dsql_migrator.core.query_converter import (
+    CODE_COLLATION_LEFT_OUT,
     CODE_MIXED_CASE_NAME,
     CODE_MYSQL_ONLY_DML,
     CODE_PARSE_ERROR,
@@ -392,16 +399,45 @@ def test_set_names_utf8_is_written_client_encoding(sql) -> None:
     ],
 )
 def test_set_names_with_another_collation_says_it_is_left_out(sql, collation) -> None:
-    # Still Automatic, but the comparisons the collation made case-insensitive are not.
+    # Still Automatic, but the comparisons the collation made case-insensitive are not. The
+    # note has its own code: it is for information, not a session setting to review.
     result = _convert("mysql", sql)
     assert result.converted_sql == _CLIENT_ENCODING
     assert result.classification is Classification.AUTO
     assert [(w.code, w.classification) for w in result.warnings] == [
-        (CODE_SESSION_SETTING, Classification.AUTO)
+        (CODE_COLLATION_LEFT_OUT, Classification.AUTO)
     ]
     message = result.warnings[0].message
-    assert message.startswith(f"COLLATE {collation} is left out: ")
+    assert message.startswith(f"{_CLIENT_ENCODING} has no COLLATE {collation}: ")
+    assert f"strings {collation} finds equal" in message
     assert "C collation" in message and "CI_COLLATION" in message
+
+
+def test_collate_default_is_the_character_sets_default_collation() -> None:
+    # It named a collation called DEFAULT ("strings DEFAULT finds equal").
+    result = _convert("mysql", "SET NAMES utf8mb4 COLLATE DEFAULT")
+    assert result.converted_sql == _CLIENT_ENCODING
+    (message,) = [w.message for w in result.warnings if w.code == CODE_COLLATION_LEFT_OUT]
+    assert "strings utf8mb4's default collation finds equal" in message
+    assert "strings DEFAULT" not in message
+
+
+def test_a_collate_in_a_set_of_several_is_not_said_to_be_left_out() -> None:
+    # The statement is left as written, COLLATE and all: the note is about the statement it
+    # tells to run, and comes after that note.
+    result = _convert("mysql", "SET NAMES utf8mb4 COLLATE 'utf8mb4_general_ci', sql_mode=''")
+    assert result.converted_sql == "SET NAMES utf8mb4 COLLATE 'utf8mb4_general_ci', sql_mode = ''"
+    assert result.classification is Classification.MANUAL
+    assert _codes(result) == [
+        CODE_SESSION_SETTING,
+        CODE_SESSION_SETTING,
+        CODE_COLLATION_LEFT_OUT,
+    ]
+    assert f"run {_CLIENT_ENCODING} as a statement of its own" in result.warnings[1].message
+    collation = result.warnings[2]
+    assert collation.classification is Classification.AUTO
+    assert collation.message.startswith(f"{_CLIENT_ENCODING} has no COLLATE utf8mb4_general_ci: ")
+    assert all("is left out" not in w.message for w in result.warnings)
 
 
 @pytest.mark.parametrize(
@@ -459,7 +495,12 @@ def test_repeatable_read_is_written_session_characteristics(sql) -> None:
         ("SET TRANSACTION READ WRITE", None, ("only refuses writes",)),
         ("SET transaction_isolation = 'READ-COMMITTED'", None, ("REPEATABLE READ", "40001")),
         ("SET transaction_read_only = 1", None, ("only refuses writes",)),
-        ("SET innodb_lock_wait_timeout = 5", None, ("is a MySQL system variable", "(42704)")),
+        (
+            "SET innodb_lock_wait_timeout = 5",
+            None,
+            ("is not an Aurora DSQL parameter", "(42704)", "If it is a MySQL system variable"),
+        ),
+        ("SET client_encoding = 'latin1'", None, ("client_encoding = 'UTF8'", "send UTF-8")),
     ],
 )
 def test_a_setting_aurora_dsql_refuses_is_left_as_written_for_review(
@@ -496,8 +537,7 @@ def test_a_single_plain_setting_names_42704_and_a_syntax_error_does_not() -> Non
         assert "so the statement fails there. " in note, sql
 
 
-# Every MySQL statement Aurora DSQL refused in the probes (as MySQL writes it). Not SET ROLE
-# ALL (42601): sqlglot keeps it as a command, which is left as before (see below).
+# Every MySQL statement Aurora DSQL refused in the probes (as MySQL writes it).
 _REFUSED_ON_DSQL = [
     "SET sql_mode = 'STRICT_TRANS_TABLES'",
     "SET autocommit = 1",
@@ -522,6 +562,10 @@ _REFUSED_ON_DSQL = [
     "SET session_replication_role = replica",
     "SET default_transaction_isolation = 'read committed'",
     "SET statement_timeout = 1000",
+    # 22023: MySQL's name, the likely hand translation of SET NAMES utf8mb4.
+    "SET client_encoding = 'utf8mb4'",
+    # 42601: sqlglot keeps it as a command.
+    "SET ROLE ALL",
 ]
 
 
@@ -584,9 +628,18 @@ def test_several_settings_in_one_set() -> None:
 
     result = _convert("mysql", "SET innodb_lock_wait_timeout = 5, max_execution_time = 10")
     assert _session_notes(result) == [
-        "innodb_lock_wait_timeout, max_execution_time are MySQL system variables Aurora DSQL "
-        "has no parameter for: the SET is left as written and fails there. Leave them out, or "
-        "set the Aurora DSQL parameters that do the same, if there are any."
+        "innodb_lock_wait_timeout, max_execution_time are not Aurora DSQL parameters: the SET is "
+        "left as written and fails there. If they are MySQL system variables, leave them out, or "
+        "set the Aurora DSQL parameters that do the same, if there are any; if they are "
+        "variables a stored routine DECLAREs, assign them in the routine's PL/pgSQL body "
+        "instead (name := ...)."
+    ]
+    # @@x is a MySQL system variable, never a routine's.
+    result = _convert("mysql", "SET @@innodb_lock_wait_timeout = 5, @@max_execution_time = 10")
+    assert _session_notes(result) == [
+        "@@innodb_lock_wait_timeout, @@max_execution_time are MySQL system variables Aurora "
+        "DSQL has no parameter for: the SET is left as written and fails there. Leave them out, "
+        "or set the Aurora DSQL parameters that do the same, if there are any."
     ]
 
     result = _convert("mysql", "SET transaction_isolation = 'REPEATABLE-READ', autocommit = 1")
@@ -687,6 +740,137 @@ def test_the_parameters_written_as_they_are_are_the_verified_ones() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "sql, converted",
+    [
+        ("SET client_encoding = 'utf8mb4'", _CLIENT_ENCODING),
+        ("SET client_encoding = utf8mb3", _CLIENT_ENCODING),
+        ("SET client_encoding = 'utf8'", _CLIENT_ENCODING),
+        ("SET LOCAL client_encoding = 'UTF8MB4'", _CLIENT_ENCODING),
+    ],
+)
+def test_client_encoding_with_mysqls_utf8_name_is_written_utf8(sql, converted) -> None:
+    # Aurora DSQL refuses 'utf8mb4' (22023, live); it was written unchanged, Automatic.
+    _assert_auto(_convert("mysql", sql), converted)
+
+
+def test_client_encoding_in_a_set_of_several_is_run_as_utf8() -> None:
+    result = _convert("mysql", "SET client_encoding = 'utf8mb4', sql_mode = ''")
+    assert result.converted_sql == "SET client_encoding = 'utf8mb4', sql_mode = ''"
+    assert f"run {_CLIENT_ENCODING} as a statement of its own." in _session_notes(result)[-1]
+
+
+@pytest.mark.parametrize(
+    "sql, converted, shown",
+    [
+        (
+            "SET application_name = CONCAT('a', 'b')",
+            "SET application_name = 'a' || 'b'",
+            "application_name",
+        ),
+        ("SET search_path = LOWER('PUBLIC')", "SET search_path = LOWER('PUBLIC')", "search_path"),
+        ("SET extra_float_digits = 1 + 1", "SET extra_float_digits = 1 + 1", "extra_float_digits"),
+    ],
+)
+def test_a_parameter_set_to_an_expression_is_flagged(sql, converted, shown) -> None:
+    # PostgreSQL's SET takes a plain value: Automatic before, and a syntax error there.
+    result = _convert("mysql", sql)
+    assert result.converted_sql == converted
+    assert result.classification is Classification.MANUAL
+    assert _session_notes(result) == [
+        f"{shown} is left as written, and fails on Aurora DSQL. Aurora DSQL's SET takes a plain "
+        "value (a string, a number or a word), not an expression or a variable: write the value "
+        "itself."
+    ]
+
+
+def test_a_parameter_set_to_a_user_variable_is_flagged() -> None:
+    result = _convert("mysql", "SET application_name = @app")
+    assert result.classification is Classification.MANUAL
+    assert CODE_USER_VARIABLE in _codes(result)
+    (note,) = _session_notes(result)
+    assert "not an expression or a variable" in note
+
+
+@pytest.mark.parametrize(
+    "sql, name, advice",
+    [
+        ("SET statement_timeout = 1000", "statement_timeout", "Leave it out."),
+        (
+            "SET default_transaction_isolation = 'read committed'",
+            "default_transaction_isolation",
+            "refuses any other level",
+        ),
+        (
+            "SET default_transaction_isolation = 'repeatable read'",
+            "default_transaction_isolation",
+            "every Aurora DSQL transaction is REPEATABLE READ",
+        ),
+        ("SET session_replication_role = replica", "session_replication_role", "DISABLE TRIGGER"),
+    ],
+)
+def test_a_postgresql_parameter_aurora_dsql_refuses_says_so(sql, name, advice) -> None:
+    # Aurora DSQL refuses each for any value (0A000, live). The note called them MySQL system
+    # variables it has no parameter for (42704).
+    result = _convert("mysql", sql)
+    assert result.converted_sql == sql
+    assert result.classification is Classification.MANUAL
+    (note,) = _session_notes(result)
+    assert note.startswith(
+        f"{name} is left as written: Aurora DSQL does not let a session set {name} (0A000). "
+    )
+    assert advice in note
+    assert "42704" not in note and "MySQL system variable" not in note
+
+
+def test_a_refused_parameter_names_0a000_only_where_postgresql_reads_the_set() -> None:
+    (note,) = _session_notes(_convert("mysql", "SET @@statement_timeout = 1000"))
+    assert note.startswith(
+        "@@statement_timeout is left as written: Aurora DSQL does not let a session set "
+        "statement_timeout. "
+    )
+    (note,) = _session_notes(_convert("mysql", "SET GLOBAL statement_timeout = 1000"))
+    assert note.startswith("SET GLOBAL (or PERSIST) sets the MySQL server's default")
+    assert "does not let a session set statement_timeout. " in note
+
+
+@pytest.mark.parametrize(
+    "sql, note",
+    [
+        (
+            "SET GLOBAL search_path = public",
+            "SET GLOBAL (or PERSIST) sets the MySQL server's default for new sessions; Aurora "
+            "DSQL has no server-wide settings. Set search_path in each session instead, with "
+            "SET search_path = public.",
+        ),
+        (
+            "SET @@global.client_encoding = 'utf8mb4'",
+            "SET GLOBAL (or PERSIST) sets the MySQL server's default for new sessions; Aurora "
+            "DSQL has no server-wide settings. Set client_encoding in each session instead, "
+            "with SET client_encoding = 'UTF8'.",
+        ),
+        (
+            "SET @@search_path = public",
+            "@@search_path is left as written, and fails on Aurora DSQL: its SET names the "
+            "parameter alone, without MySQL's @@. Run SET search_path = public instead.",
+        ),
+        (
+            "SET @@session.application_name = 'x'",
+            "@@session.application_name is left as written, and fails on Aurora DSQL: its SET "
+            "names the parameter alone, without MySQL's @@. Run SET application_name = 'x' "
+            "instead.",
+        ),
+    ],
+)
+def test_a_parameter_aurora_dsql_takes_set_server_wide_or_as_at_at(sql, note) -> None:
+    # The scope or the spelling is the problem, not the parameter: the note said Aurora DSQL
+    # has no search_path parameter.
+    result = _convert("mysql", sql)
+    assert result.converted_sql == sql
+    assert result.classification is Classification.MANUAL
+    assert _session_notes(result) == [note]
+
+
 def test_set_password_is_flagged() -> None:
     # sqlglot reads it as a variable: it got a false MIXED_CASE_NAME note, and Aurora DSQL
     # has no passwords (IAM authentication tokens; 42704 live).
@@ -697,8 +881,38 @@ def test_set_password_is_flagged() -> None:
     assert "IAM authentication token" in result.warnings[0].message
 
 
-@pytest.mark.parametrize("sql", ["SET ROLE ALL", "SET RESOURCE GROUP g", "SET DEFAULT ROLE ALL TO u"])
-def test_a_set_sqlglot_keeps_as_a_command_is_left_as_before(sql) -> None:
+@pytest.mark.parametrize(
+    "sql, head, advice",
+    [
+        (
+            "SET PASSWORD FOR 'app'@'%' = 'secret'",
+            "SET PASSWORD is left as written, and fails on Aurora DSQL. ",
+            "IAM authentication token",
+        ),
+        ("SET ROLE ALL", "SET ROLE is left as written. ", "none of MySQL's accounts or roles"),
+        ("set role 'r1'", "SET ROLE is left as written. ", "none of MySQL's accounts or roles"),
+        (
+            "SET DEFAULT ROLE ALL TO u",
+            "SET DEFAULT ROLE is left as written. ",
+            "none of MySQL's accounts or roles",
+        ),
+        ("SET RESOURCE GROUP g", "SET RESOURCE GROUP is left as written. ", "resource group"),
+    ],
+)
+def test_a_set_sqlglot_keeps_as_a_command_is_flagged(sql, head, advice) -> None:
+    # Automatic before; Aurora DSQL refuses SET ROLE ALL (42601, live) and PostgreSQL's
+    # grammar has no SET PASSWORD FOR. The note never repeats the password.
+    result = _convert("mysql", sql)
+    assert result.converted_sql == sql
+    assert result.classification is Classification.MANUAL
+    (note,) = _session_notes(result)
+    assert note.startswith(head) and advice in note
+    assert "secret" not in note
+
+
+def test_another_set_sqlglot_keeps_as_a_command_is_left_as_before() -> None:
+    # A list of schemas: PostgreSQL's SET takes it.
+    sql = "SET search_path = public, app"
     _assert_auto(_convert("mysql", sql), sql)
 
 
@@ -707,6 +921,30 @@ def test_a_qualified_name_is_no_system_variable() -> None:
     result = _convert("mysql", "SET NEW.a = 1")
     assert result.converted_sql == "SET NEW.a = 1"
     assert CODE_SESSION_SETTING not in _codes(result)
+
+
+def test_a_variable_a_routine_body_sets_gets_no_system_variable_note() -> None:
+    # Most likely the routine's DECLAREd variable: "Leave it out" would delete its logic.
+    for sql in (
+        "CREATE PROCEDURE p() BEGIN DECLARE v INT; SET v = 1; END",
+        "CREATE PROCEDURE p() BEGIN SET v_count = v_count + 1; END",
+    ):
+        assert CODE_SESSION_SETTING not in _codes(_convert("mysql", sql)), sql
+    # A MySQL setting in a routine body is still flagged.
+    result = _convert("mysql", "CREATE PROCEDURE p() BEGIN SET autocommit = 0; END")
+    assert CODE_SESSION_SETTING in _codes(result)
+
+
+def test_an_unknown_name_set_alone_may_be_a_routines_variable() -> None:
+    # Pasted from a routine's body: the note says what to do for either.
+    result = _convert("mysql", "SET v_count = v_count + 1")
+    assert result.converted_sql == "SET v_count = v_count + 1"
+    assert _session_notes(result) == [
+        "v_count is not an Aurora DSQL parameter: the SET is left as written and fails there. "
+        "If it is a MySQL system variable, leave it out, or set the Aurora DSQL parameter that "
+        "does the same, if there is one; if it is a variable a stored routine DECLAREs, assign "
+        "it in the routine's PL/pgSQL body instead (v_count := ...)."
+    ]
 
 
 @pytest.mark.parametrize(

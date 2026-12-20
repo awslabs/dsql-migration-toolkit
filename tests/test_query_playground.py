@@ -1154,11 +1154,13 @@ def test_an_automatic_note_is_shown_for_information(monkeypatch) -> None:
     result = QueryConverter().convert("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci")
     assert result.classification is Classification.AUTO and len(result.warnings) == 1
     qp._render_conversion(_Ui(), result)
-    (verdict_tone, verdict_header, verdict_body), (note_tone, _header, note_body) = notices
+    (verdict_tone, verdict_header, verdict_body), (note_tone, note_header, note_body) = notices
     assert (verdict_tone, verdict_header) == ("success", "Converted cleanly")
     assert verdict_body.endswith("The note below says what the conversion left out.")
     assert note_tone == "info"
-    assert note_body.startswith("COLLATE utf8mb4_0900_ai_ci is left out")
+    # Its own code: not titled as a session setting to review.
+    assert note_header == "Collation Left Out"
+    assert note_body.startswith("SET client_encoding = 'UTF8' has no COLLATE utf8mb4_0900_ai_ci: ")
 
     # A clean conversion reads as before.
     notices.clear()

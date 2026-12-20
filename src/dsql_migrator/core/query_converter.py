@@ -255,6 +255,9 @@ CODE_TIME_ZONE = "TIME_ZONE"
 # written without its RELEASE (the application closes the connection), and a session SET
 # (sql_mode, autocommit, foreign_key_checks, another isolation level, ...) left as written.
 CODE_SESSION_SETTING = "SESSION_SETTING"
+# MySQL's SET NAMES utf8mb4 COLLATE x, written SET client_encoding = 'UTF8', has no COLLATE:
+# Aurora DSQL compares text by its C collation. For information (Automatic), no action needed.
+CODE_COLLATION_LEFT_OUT = "COLLATION_LEFT_OUT"
 # A MySQL call the conversion leaves as written (a MySQL-only or user function): it fails
 # on Aurora DSQL unless the function exists there.
 CODE_UNTRANSLATED_CALL = "UNTRANSLATED_CALL"
@@ -2644,8 +2647,9 @@ def _rewrite_time_zone(
 
 
 # The PostgreSQL parameters Aurora DSQL takes a session SET of (live-verified): a MySQL
-# source's SET of one is written as it is, with no note. Not statement_timeout, which Aurora
-# DSQL refuses (0A000).
+# source's SET of one to a plain value is written as it is, with no note (client_encoding
+# only to UTF-8, see :func:`_parameter_set`). Not statement_timeout, which Aurora DSQL
+# refuses (0A000).
 _DSQL_SESSION_PARAMETERS = frozenset(
     {
         "search_path",
@@ -2748,6 +2752,33 @@ _SESSION_SETTING_ADVICE: dict[str, str] = {
         "Leave it out: a read-only transaction only refuses writes, so the statements run the "
         "same without it."
     ),
+    # SET ROLE / SET DEFAULT ROLE (a statement sqlglot keeps as a command)
+    "ROLE": (
+        "It turns on a MySQL account's roles, and Aurora DSQL has none of MySQL's accounts or "
+        "roles: a connection's database role is the one its IAM authentication token is for. "
+        "Leave it out, and grant that role what the statements need."
+    ),
+    "RESOURCE GROUP": (
+        "It runs the session's threads in a MySQL resource group, and Aurora DSQL has none: it "
+        "sizes its own compute. Leave it out."
+    ),
+    # A parameter Aurora DSQL takes, set to an expression or a variable
+    "EXPRESSION": (
+        "Aurora DSQL's SET takes a plain value (a string, a number or a word), not an "
+        "expression or a variable: write the value itself."
+    ),
+}
+# PostgreSQL parameters Aurora DSQL does not let a session set (0A000, live), and what to do
+# instead (default_transaction_isolation's by the level, see :func:`_isolation_advice`).
+_DSQL_REFUSED_PARAMETERS: dict[str, str] = {
+    "statement_timeout": "Leave it out.",
+    "default_transaction_isolation": "",
+    "session_replication_role": (
+        "Leave it out: Aurora DSQL checks every foreign key and fires every enabled trigger on "
+        "each write, whatever the session sets. Write parent rows before their children, and "
+        "turn off a trigger that must not fire with ALTER TABLE ... DISABLE TRIGGER, which "
+        "holds for every session."
+    ),
 }
 
 
@@ -2775,15 +2806,53 @@ def _plain_set_value(value: Optional[exp.Expression]) -> bool:
     return isinstance(value, (exp.Literal, exp.Var, exp.Boolean))
 
 
-def _collate_note(collation: str) -> str:
-    """Why ``SET NAMES utf8mb4 COLLATE collation``, written ``SET client_encoding = 'UTF8'``,
-    has no COLLATE: Aurora DSQL has one collation."""
-    return (
-        f"COLLATE {collation} is left out: Aurora DSQL compares and sorts text by its C "
-        f"collation, by code point, so strings {collation} finds equal (as a case-insensitive "
-        "collation finds 'a' and 'A') may differ there. Evaluation's CI_COLLATION finding lists "
-        "the columns this changes."
+def _parameter_set(variable: exp.Expression, value: Optional[exp.Expression]) -> Optional[str]:
+    """The SET of the Aurora DSQL parameter ``variable`` names (one of
+    ``_DSQL_SESSION_PARAMETERS``) to ``value`` that Aurora DSQL runs for the session, or None:
+    a value its SET does not read (an expression, a variable), or a client_encoding other than
+    UTF-8 -- MySQL's UTF-8 names (utf8mb4, ...) written 'UTF8', as SET NAMES is, since Aurora
+    DSQL refuses them (22023)."""
+    if not _plain_set_value(value):
+        return None
+    if variable.name.lower() == "client_encoding":
+        if value.name.lower() in _MYSQL_UTF8:
+            return " ".join(_CLIENT_ENCODING_UTF8)
+        return None
+    return f"SET {variable.name} = {value.sql(dialect=_POSTGRES)}"
+
+
+def _collate_note(collation: str, charset: str) -> str:
+    """Why ``SET NAMES charset COLLATE collation``, written ``SET client_encoding = 'UTF8'``
+    (or the statement a SET of several is told to run), has no COLLATE: Aurora DSQL has one
+    collation. ``COLLATE DEFAULT`` is the character set's default collation."""
+    named = (
+        f"{charset.lower()}'s default collation" if collation.upper() == "DEFAULT" else collation
     )
+    return (
+        f"{' '.join(_CLIENT_ENCODING_UTF8)} has no COLLATE {collation}: Aurora DSQL compares and "
+        f"sorts text by its C collation, by code point, so strings {named} finds equal (as a "
+        "case-insensitive collation finds 'a' and 'A') may differ there. Evaluation's "
+        "CI_COLLATION finding lists the columns this changes."
+    )
+
+
+def _command_setting_note(command: exp.Command) -> Optional[str]:
+    """The note for a MySQL SET sqlglot keeps as a command that Aurora DSQL has no form for --
+    ``SET PASSWORD FOR``, ``SET ROLE``, ``SET DEFAULT ROLE``, ``SET RESOURCE GROUP`` -- or
+    None. The note never repeats the statement: a password is in it."""
+    if command.name.upper() != "SET":
+        return None
+    words = command.text("expression").upper().split()
+    if words[:1] == ["PASSWORD"]:
+        return (
+            "SET PASSWORD is left as written, and fails on Aurora DSQL. "
+            + _SESSION_SETTING_ADVICE["password"]
+        )
+    for family in ("ROLE", "DEFAULT ROLE", "RESOURCE GROUP"):
+        if words[: len(family.split())] == family.split():
+            advice = _SESSION_SETTING_ADVICE[family if family == "RESOURCE GROUP" else "ROLE"]
+            return f"SET {family} is left as written. {advice}"
+    return None
 
 
 def _rewrite_session_settings(
@@ -2796,32 +2865,49 @@ def _rewrite_session_settings(
     (``transaction_isolation = 'REPEATABLE-READ'``) ``SET SESSION CHARACTERISTICS AS
     TRANSACTION ISOLATION LEVEL REPEATABLE READ``: Aurora DSQL refuses every SET TRANSACTION
     (0A000) and runs every transaction at REPEATABLE READ. A PostgreSQL parameter Aurora DSQL
-    takes (search_path, application_name, ...) is written as it is.
+    takes (search_path, application_name, ...) set to a plain value is written as it is
+    (client_encoding to MySQL's UTF-8 'UTF8', see :func:`_parameter_set`); the COLLATE note
+    is CODE_COLLATION_LEFT_OUT's.
 
     Every other system variable -- sql_mode, autocommit, foreign_key_checks, another character
-    set or isolation level, an access mode, SET GLOBAL / PERSIST, one Aurora DSQL has no
-    parameter for -- is left as written with a MANUAL note (CODE_SESSION_SETTING) on what to do
-    instead: the statement is never dropped. So is a SET of several (Aurora DSQL's SET takes
-    one), with the statement to run for each it runs. A user variable (@x) is USER_VARIABLE's,
-    a time_zone :func:`_rewrite_time_zone`'s (which runs first, and leaves a variable), and a
-    qualified name (a trigger body's NEW.a) no system variable; a SET sqlglot keeps as a
-    command (SET ROLE, SET PASSWORD FOR) is left as before. Each system variable is made a
-    variable (:func:`_as_variable`), so no later check reads it as a column."""
-    notes: list[tuple[str, Classification]] = []
-    # Variables Aurora DSQL has no parameter for, by whether they are set server-wide: what
-    # each is shown as, and whether Aurora DSQL refuses the SET for the name (42704) rather
-    # than as a syntax error.
-    unknown: dict[bool, list[tuple[str, bool]]] = {False: [], True: []}
+    set or isolation level, an access mode, SET GLOBAL / PERSIST, a parameter Aurora DSQL
+    refuses or set to an expression, one Aurora DSQL has no parameter for -- is left as written
+    with a MANUAL note (CODE_SESSION_SETTING) on what to do instead: the statement is never
+    dropped. So is a SET of several (Aurora DSQL's SET takes one), with the statement to run
+    for each it runs, and a SET sqlglot keeps as a command that Aurora DSQL has no form for
+    (SET PASSWORD FOR, SET ROLE, SET RESOURCE GROUP). A user variable (@x) is USER_VARIABLE's,
+    a time_zone :func:`_rewrite_time_zone`'s (which runs first, and leaves a variable), a
+    qualified name (a trigger body's NEW.a) no system variable, and an unknown name a routine
+    body sets most likely the routine's variable: each left as before. Each system variable is
+    made a variable (:func:`_as_variable`), so no later check reads it as a column."""
+    notes: list[tuple[str, Classification, str]] = []
+    # Names Aurora DSQL has no parameter for, by whether they are set server-wide: what each
+    # is shown as, whether Aurora DSQL refuses the SET for the name (42704) rather than as a
+    # syntax error, and whether it is unqualified -- a routine's variable, maybe -- not @@x.
+    unknown: dict[bool, list[tuple[str, bool, bool]]] = {False: [], True: []}
 
-    def note(text: str, classification: Classification = Classification.MANUAL) -> None:
-        notes.append((text, classification))
+    def note(
+        text: str,
+        classification: Classification = Classification.MANUAL,
+        code: str = CODE_SESSION_SETTING,
+    ) -> None:
+        notes.append((text, classification, code))
+
+    for command in tree.find_all(exp.Command):
+        command_note = _command_setting_note(command)
+        if command_note is not None:
+            note(command_note)
 
     for statement in list(tree.find_all(exp.Set)):
         single = len(statement.expressions) == 1
+        # In a routine's body (CREATE PROCEDURE ... BEGIN ... END).
+        routine = statement.find_ancestor(exp.Create) is not None
         shown = {id(item): _set_item_name(item) for item in statement.expressions}
         # The items Aurora DSQL runs: the statement to run for each, and the command a SET of
         # it alone is written as (None: as it is).
         runs: list[tuple[exp.SetItem, str, Optional[tuple[str, str]]]] = []
+        # After the statement's own notes: the statement to run has no COLLATE.
+        collations: list[str] = []
         for item, server in _set_items_with_scope(statement):
             prefix = _SERVER_SETTING if server else ""
             kind = item.text("kind").upper()
@@ -2840,7 +2926,7 @@ def _rewrite_session_settings(
                     continue
                 runs.append((item, " ".join(_CLIENT_ENCODING_UTF8), _CLIENT_ENCODING_UTF8))
                 if collate is not None and not collate.name.lower().endswith("_bin"):
-                    note(_collate_note(collate.name), Classification.AUTO)
+                    collations.append(_collate_note(collate.name, charset.name))
                 continue
             if kind == "TRANSACTION":
                 characteristics = [part.name.upper() for part in item.expressions]
@@ -2872,6 +2958,17 @@ def _rewrite_session_settings(
                 continue
             name = variable.name.lower()
             plain = isinstance(variable, exp.Column)
+            known = (
+                name in _DSQL_SESSION_PARAMETERS
+                or name in _DSQL_REFUSED_PARAMETERS
+                or name in _ISOLATION_VARIABLES
+                or name in _ACCESS_MODE_VARIABLES
+                or name in _SESSION_SETTING_ADVICE
+                or name.startswith(("character_set_", "collation_"))
+            )
+            if routine and plain and not server and not known:
+                # Most likely a variable the routine DECLAREs: left as before.
+                continue
             # PostgreSQL's grammar reads it as SET name = value, so Aurora DSQL refuses it for
             # the name (42704); @@x, SET GLOBAL x, a list or an expression is a syntax error.
             exact = (
@@ -2881,16 +2978,47 @@ def _rewrite_session_settings(
                 and _plain_set_value(assignment.expression)
             )
             _as_variable(item)
-            if plain and not server and name in _DSQL_SESSION_PARAMETERS:
-                run = item.copy()
-                if kind == "LOCAL":
-                    # MySQL's LOCAL is the session's; PostgreSQL's lasts for the transaction.
-                    run.set("kind", "SESSION")
-                    if single:
-                        item.set("kind", "SESSION")
-                runs.append((item, f"SET {run.sql(dialect=_POSTGRES)}", None))
-                continue
             variable_shown = shown[id(item)]
+            if name in _DSQL_SESSION_PARAMETERS:
+                value = assignment.expression
+                to_run = _parameter_set(variable, value)
+                if plain and not server and to_run is not None:
+                    if name == "client_encoding":
+                        runs.append((item, to_run, _CLIENT_ENCODING_UTF8))
+                        continue
+                    run = item.copy()
+                    if kind == "LOCAL":
+                        # MySQL's LOCAL is the session's; PostgreSQL's lasts for the transaction.
+                        run.set("kind", "SESSION")
+                        if single:
+                            item.set("kind", "SESSION")
+                    runs.append((item, f"SET {run.sql(dialect=_POSTGRES)}", None))
+                    continue
+                # Why Aurora DSQL does not run the value as written.
+                problem = (
+                    _SESSION_SETTING_ADVICE["EXPRESSION"]
+                    if not _plain_set_value(value)
+                    else _SESSION_SETTING_ADVICE["NAMES"]
+                )
+                if server:
+                    # The parameter is Aurora DSQL's; the server-wide scope is the problem.
+                    note(
+                        f"{_SERVER_SETTING}Set {name} in each session instead"
+                        + (f", with {to_run}." if to_run else f". {problem}")
+                    )
+                elif not plain:
+                    note(
+                        f"{variable_shown} is left as written, and fails on Aurora DSQL: its SET "
+                        "names the parameter alone, without MySQL's @@. "
+                        + (f"Run {to_run} instead." if to_run else problem)
+                    )
+                elif not _plain_set_value(value):
+                    note(
+                        f"{variable_shown} is left as written, and fails on Aurora DSQL. {problem}"
+                    )
+                else:
+                    note(f"{written} is left as written. {problem}")
+                continue
             if name in _ISOLATION_VARIABLES or name in _ACCESS_MODE_VARIABLES:
                 level = _isolation_level(assignment.expression)
                 if name in _ISOLATION_VARIABLES and level == "REPEATABLE READ" and not server:
@@ -2907,11 +3035,22 @@ def _rewrite_session_settings(
                     )
                 )
                 continue
+            if name in _DSQL_REFUSED_PARAMETERS:
+                # A PostgreSQL parameter: Aurora DSQL refuses it for any value.
+                note(
+                    f"{prefix}{variable_shown} is left as written: Aurora DSQL does not let a "
+                    f"session set {name}{' (0A000)' if exact else ''}. "
+                    + (
+                        _DSQL_REFUSED_PARAMETERS[name]
+                        or _isolation_advice(_isolation_level(assignment.expression))
+                    )
+                )
+                continue
             advice = _SESSION_SETTING_ADVICE.get(
                 "CHARSET" if name.startswith(("character_set_", "collation_")) else name
             )
             if advice is None:
-                unknown[server].append((variable_shown, exact))
+                unknown[server].append((variable_shown, exact, plain))
                 continue
             note(
                 f"{prefix}{variable_shown} is left as written: Aurora DSQL has no {name} setting, "
@@ -2935,30 +3074,56 @@ def _rewrite_session_settings(
                     f"statement: run {statement_to_run} as a statement of its own. The "
                     "statement is left as written."
                 )
+        for collation in collations:
+            note(collation, Classification.AUTO, CODE_COLLATION_LEFT_OUT)
     for server, entries in unknown.items():
-        if not entries:
-            continue
-        names = list(dict.fromkeys(variable_shown for variable_shown, _exact in entries))
-        one = len(names) == 1
-        note(
-            (_SERVER_SETTING if server else "")
-            + f"{', '.join(names[:5])}{' ...' if len(names) > 5 else ''} "
-            + ("is a MySQL system variable" if one else "are MySQL system variables")
-            + " Aurora DSQL has no parameter for: the SET is left as written and fails there"
-            + (" (42704). " if all(exact for _shown, exact in entries) else ". ")
-            + (
-                "Leave it out, or set the Aurora DSQL parameter that does the same, if there is "
-                "one."
-                if one
-                else "Leave them out, or set the Aurora DSQL parameters that do the same, if "
-                "there are any."
-            )
-        )
+        if entries:
+            note(_unknown_variables_note(entries, server))
     warnings = [
-        QueryWarning(code=CODE_SESSION_SETTING, classification=classification, message=message)
-        for message, classification in dict.fromkeys(notes)
+        QueryWarning(code=code, classification=classification, message=message)
+        for message, classification, code in dict.fromkeys(notes)
     ]
     return tree, warnings
+
+
+def _unknown_variables_note(entries: "list[tuple[str, bool, bool]]", server: bool) -> str:
+    """The one note for the names a statement sets that Aurora DSQL has no parameter for --
+    ``entries`` as :func:`_rewrite_session_settings` gathers them -- set server-wide or not. An
+    unqualified one set for the session may be a stored routine's variable (SET v = v + 1,
+    pasted from a routine's body), so the note says what to do for either."""
+    names = list(dict.fromkeys(entry_shown for entry_shown, _exact, _plain in entries))
+    listed = f"{', '.join(names[:5])}{' ...' if len(names) > 5 else ''}"
+    one = len(names) == 1
+    fails = "fails there" + (" (42704). " if all(exact for _s, exact, _p in entries) else ". ")
+    leave = (
+        "leave it out, or set the Aurora DSQL parameter that does the same, if there is one"
+        if one
+        else "leave them out, or set the Aurora DSQL parameters that do the same, if there are "
+        "any"
+    )
+    if server or not any(plain for _s, _e, plain in entries):
+        # SET GLOBAL x, @@x: MySQL system variables.
+        return (
+            (_SERVER_SETTING if server else "")
+            + f"{listed} "
+            + ("is a MySQL system variable" if one else "are MySQL system variables")
+            + f" Aurora DSQL has no parameter for: the SET is left as written and {fails}"
+            + leave[0].upper()
+            + leave[1:]
+            + "."
+        )
+    return (
+        f"{listed} "
+        + ("is not an Aurora DSQL parameter" if one else "are not Aurora DSQL parameters")
+        + f": the SET is left as written and {fails}"
+        + (
+            f"If it is a MySQL system variable, {leave}; if it is a variable a stored routine "
+            f"DECLAREs, assign it in the routine's PL/pgSQL body instead ({names[0]} := ...)."
+            if one
+            else f"If they are MySQL system variables, {leave}; if they are variables a stored "
+            "routine DECLAREs, assign them in the routine's PL/pgSQL body instead (name := ...)."
+        )
+    )
 
 
 def _user_variable_warning(tree: exp.Expression) -> "Optional[QueryWarning]":
@@ -3860,6 +4025,7 @@ __all__ = [
     "CODE_EXPLAIN_STATEMENT",
     "CODE_TIME_ZONE",
     "CODE_SESSION_SETTING",
+    "CODE_COLLATION_LEFT_OUT",
     "CODE_UNTRANSLATED_CALL",
     "CODE_UNMAPPED_DATE_FORMAT",
     "CODE_MYSQL_SEMANTICS",
