@@ -1167,8 +1167,9 @@ def test_an_automatic_note_is_shown_for_information(monkeypatch) -> None:
     assert (verdict_tone, verdict_header) == ("success", "Converted cleanly")
     assert verdict_body.endswith("The note below says what the conversion left out.")
     assert note_tone == "info"
-    # Its own code: not titled as a session setting to review.
-    assert note_header == "Collation Left Out"
+    # Its own code: not titled as a session setting to review (v0.1.595 C2: a short title of
+    # what the note says, not the code in title case, "Collation Left Out").
+    assert note_header == "COLLATE left out"
     assert note_body.startswith("SET client_encoding = 'UTF8' has no COLLATE utf8mb4_0900_ai_ci: ")
 
     # A clean conversion reads as before.
@@ -1177,3 +1178,149 @@ def test_an_automatic_note_is_shown_for_information(monkeypatch) -> None:
     assert notices == [
         ("success", "Converted cleanly", "No conversion issues were found for this statement.")
     ]
+
+
+# ---------------------------------------------------------------------------
+# v0.1.595 C2: each note's header says what the note says, and the original
+# statement's card names the source engine
+# ---------------------------------------------------------------------------
+
+
+def _converter_codes() -> set[str]:
+    """Every warning code the Query Converter exports (its CODE_* names)."""
+    from dsql_migrator.core import query_converter
+
+    return {
+        getattr(query_converter, name)
+        for name in query_converter.__all__
+        if name.startswith("CODE_")
+    }
+
+
+def _recorded_headers(monkeypatch, result: QueryConversionResult, **kwargs: Any) -> list[str]:
+    """The notice headers ``_render_conversion`` shows for ``result`` (verdict first)."""
+    import dsql_migrator.ui.query_playground as qp
+    from tests.test_ui_connect_ai_status import _Ui
+
+    headers: list[str] = []
+    monkeypatch.setattr(
+        qp, "render_notice", lambda _ui, *, header, **_k: headers.append(header)
+    )
+    qp._render_conversion(_Ui(), result, **kwargs)
+    return headers
+
+
+def test_every_query_converter_code_has_a_header() -> None:
+    # Each note was titled with its code in title case ("Row Lock Occ", "Mysql Only Dml").
+    # Every code the converter can emit, the v0.1.595 ones included, has a header, and the
+    # map holds no code the converter no longer has.
+    from dsql_migrator.ui.query_playground import _WARNING_HEADERS, warning_header
+
+    codes = _converter_codes()
+    assert {"SESSION_SETTING", "COLLATION_LEFT_OUT", "MYSQL_SEMANTICS"} <= codes
+    assert sorted(codes - set(_WARNING_HEADERS)) == []
+    assert sorted(set(_WARNING_HEADERS) - codes) == []
+    for code in codes:
+        assert warning_header(code) == _WARNING_HEADERS[code]
+        assert warning_header(code) != code.replace("_", " ").title(), code
+    assert warning_header("SESSION_SETTING") == "Session setting to review"
+    assert warning_header("MYSQL_SEMANTICS") == "MySQL behaviour that differs on Aurora DSQL"
+
+
+def test_an_unknown_code_falls_back_to_title_case() -> None:
+    from dsql_migrator.ui.query_playground import warning_header
+
+    assert warning_header("FOO_BAR") == "Foo Bar"
+
+
+def test_headers_use_no_literal_glyphs() -> None:
+    # Some fonts render these as tofu boxes (design rule): the headers are plain words, short,
+    # and with no closing full stop, as the other notice headers are.
+    from dsql_migrator.ui.query_playground import _WARNING_HEADERS
+
+    for code, header in _WARNING_HEADERS.items():
+        assert not any(glyph in header for glyph in "\u2713\u26a0\u2139\u2026\u2014"), code
+        assert header == header.strip() and not header.endswith("."), code
+        assert header[0].isupper() and len(header) <= 50, code
+
+
+def test_the_conversion_notices_use_the_mapped_header(monkeypatch) -> None:
+    from dsql_migrator.core.models import SourceType
+
+    locked = QueryConverter().convert("SELECT * FROM t WHERE id = 1 FOR UPDATE")
+    assert [w.code for w in locked.warnings] == ["ROW_LOCK_OCC"]
+    headers = _recorded_headers(monkeypatch, locked)
+    assert headers == ["Manual review", "Row lock checked at commit"]
+    assert "Row Lock Occ" not in headers
+
+    # A PostgreSQL source's note too.
+    pg_locked = QueryConverter(source_type=SourceType.POSTGRES).convert(
+        "SELECT * FROM t WHERE id = 1 FOR UPDATE"
+    )
+    assert [w.code for w in pg_locked.warnings] == ["ROW_LOCK_OCC"]
+    assert _recorded_headers(monkeypatch, pg_locked)[1:] == ["Row lock checked at commit"]
+
+    # The v0.1.595 session settings: titled "Session setting to review", not "Session Setting".
+    setting = QueryConverter().convert("SET sql_mode = ''")
+    assert [w.code for w in setting.warnings] == ["SESSION_SETTING"]
+    assert _recorded_headers(monkeypatch, setting)[1:] == ["Session setting to review"]
+
+
+def test_a_postgresql_statement_is_labelled_original_postgresql(monkeypatch) -> None:
+    # The original statement's card read "Original (MySQL)" for a PostgreSQL source too.
+    import dsql_migrator.ui.query_playground as qp
+    from tests.test_ui_connect_ai_status import _Ui
+
+    monkeypatch.setattr(qp, "render_notice", lambda *_a, **_k: None)
+    result = QueryConverter().convert("SELECT 1")
+
+    def labels(**kwargs: Any) -> list[str]:
+        ui = _Ui()
+        qp._render_conversion(ui, result, **kwargs)
+        return [el.text for el in ui.els if el.kind == "label" and el.text.startswith("Original")]
+
+    assert labels(source_word="PostgreSQL") == ["Original (PostgreSQL)"]
+    assert labels() == ["Original (MySQL)"]
+
+
+@pytest.mark.parametrize(
+    ("source_type", "label"),
+    [(None, "Original (MySQL)"), ("POSTGRES", "Original (PostgreSQL)")],
+)
+def test_the_screen_labels_the_original_with_the_sessions_source(
+    source_type: Optional[str], label: str
+) -> None:
+    # The screen passes the session's source engine to the card: a PostgreSQL session's
+    # statement is "Original (PostgreSQL)", a MySQL one's (the default) "Original (MySQL)".
+    import sys
+    import types
+
+    from dsql_migrator.core.models import SourceType
+    from dsql_migrator.ui import query_playground as qp
+    from dsql_migrator.ui.session import SessionStore
+    from tests.test_ui_connect_ai_status import _io_bound, _Ui
+
+    store = SessionStore()
+    if source_type is not None:
+        store.get_or_create("s").set_restored_source_type(SourceType[source_type])
+    playground = PlaygroundStore()
+    state = playground.get_or_create("s")
+    state.sql = "SELECT id FROM t"
+    ui = _Ui()
+    fake = types.ModuleType("nicegui")
+    fake.ui = ui  # type: ignore[attr-defined]
+    fake.run = types.SimpleNamespace(io_bound=_io_bound, cpu_bound=_io_bound)  # type: ignore[attr-defined]
+    saved = sys.modules.get("nicegui")
+    sys.modules["nicegui"] = fake
+    try:
+        content = qp.build_query_playground_screen(store, "s", playground_store=playground)
+        content(lambda: None)
+        ui.find_button("Convert").click()
+    finally:
+        if saved is None:
+            sys.modules.pop("nicegui", None)
+        else:
+            sys.modules["nicegui"] = saved
+    assert state.result is not None
+    shown = [el.text for el in ui.els if el.kind == "label" and el.text.startswith("Original")]
+    assert shown and set(shown) == {label}

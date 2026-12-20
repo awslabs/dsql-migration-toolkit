@@ -104,6 +104,49 @@ _KIND_META: dict[StatementKind, tuple[str, str, str]] = {
     ),
 }
 
+# Query Converter warning code -> its notice's header: a short, sentence-case title of what
+# the note says. The code itself in title case read *Row Lock Occ*, *Mysql Only Dml*. Every
+# code the converter exports has an entry (pinned by a test); an unknown one falls back to
+# that title case (:func:`warning_header`).
+_WARNING_HEADERS: dict[str, str] = {
+    "PARSE_ERROR": "Could not read the statement",
+    "RENDER_ERROR": "Could not write the converted statement",
+    "ON_DUPLICATE_KEY_UPDATE": "ON DUPLICATE KEY UPDATE written as ON CONFLICT",
+    "ROW_LOCK_OCC": "Row lock checked at commit",
+    "ROW_LOCK_REWRITTEN": "Row lock written as FOR UPDATE",
+    "SKIP_LOCKED": "SKIP LOCKED skips nothing",
+    "ROW_LOCK_REFUSED": "Row lock refused as written",
+    "TABLE_LOCK": "No table locks on Aurora DSQL",
+    "ADVISORY_LOCK": "No advisory locks on Aurora DSQL",
+    "DECLARE_CURSOR": "No server-side cursors on Aurora DSQL",
+    "JSON_UNQUOTE_UNSUPPORTED": "JSON_UNQUOTE left as written",
+    "MIXED_CASE_NAME": "Unquoted name with upper-case letters",
+    "MIXED_CASE_LABEL": "Result column name changes case",
+    "QUOTE_MISMATCH": "Name quoted in one place only",
+    "CASE_ONLY_ALIASES": "Aliases that differ only by case",
+    "SHADOWED_ALIAS": "Column read from an outer alias",
+    "NATURAL_JOIN_CASE": "NATURAL JOIN may join other columns",
+    "MULTI_TABLE_DML": "Multi-table UPDATE or DELETE",
+    "MYSQL_ONLY_DML": "MySQL-only UPDATE / DELETE / INSERT clause",
+    "MYSQL_ONLY_SELECT": "MySQL-only SELECT clause",
+    "OPTIMIZER_HINT": "Optimizer hint left out",
+    "WITH_ROLLUP": "WITH ROLLUP written as ROLLUP",
+    "USER_VARIABLE": "MySQL user variable",
+    "EXPLAIN_STATEMENT": "MySQL EXPLAIN / DESCRIBE",
+    "TIME_ZONE": "Time zone setting to review",
+    "SESSION_SETTING": "Session setting to review",
+    "COLLATION_LEFT_OUT": "COLLATE left out",
+    "UNTRANSLATED_CALL": "Function call left as written",
+    "UNMAPPED_DATE_FORMAT": "Date format with no Aurora DSQL pattern",
+    "MYSQL_SEMANTICS": "MySQL behaviour that differs on Aurora DSQL",
+}
+
+
+def warning_header(code: str) -> str:
+    """The notice header for a Query Converter warning ``code``: its entry in
+    ``_WARNING_HEADERS``, else the code in title case (``FOO_BAR`` -> ``Foo Bar``)."""
+    return _WARNING_HEADERS.get(code) or code.replace("_", " ").title()
+
 
 def classification_tone(classification: Classification) -> tuple[str, str]:
     """Return the ``(tone, label)`` notice styling for a conversion classification."""
@@ -739,7 +782,7 @@ def build_query_playground_screen(
                 ):
                     ui.timer(0.01, _load_test_schemas, once=True)
                 with ui.column().classes("w-full gap-3") as results_box:
-                    _render_conversion(ui, result)
+                    _render_conversion(ui, result, source_word=_engine_word())
                     _render_test_panel(result, on_test, render_results.refresh)
                     _render_ai_panel(result, on_ask_ai, on_optimize_ai)
                 if scroll_after_convert["pending"]:
@@ -1389,8 +1432,13 @@ def _render_safety_banner(ui: object) -> None:
                         )
 
 
-def _render_conversion(ui: object, result: QueryConversionResult) -> None:
-    """Render the conversion verdict, kind banner, side-by-side SQL, and warnings."""
+def _render_conversion(
+    ui: object, result: QueryConversionResult, *, source_word: str = "MySQL"
+) -> None:
+    """Render the conversion verdict, kind banner, side-by-side SQL, and warnings.
+
+    ``source_word`` names the source engine on the original statement's card ("MySQL",
+    "PostgreSQL": :func:`source_engine_word`)."""
     tone, label = classification_tone(result.classification)
     badge_tone, kind_label, kind_help = kind_meta(result.statement_kind)
 
@@ -1418,9 +1466,9 @@ def _render_conversion(ui: object, result: QueryConversionResult) -> None:
             ),
         )
 
-    # Side-by-side original (MySQL) vs converted (DSQL).
+    # Side-by-side original (the source's) vs converted (DSQL).
     with ui.row().classes("w-full gap-3 no-wrap items-stretch"):  # type: ignore[attr-defined]
-        _render_sql_card(ui, "Original (MySQL)", result.original_sql)
+        _render_sql_card(ui, f"Original ({source_word})", result.original_sql)
         _render_sql_card(
             ui,
             "Converted (Aurora DSQL)",
@@ -1455,7 +1503,7 @@ def _render_conversion(ui: object, result: QueryConversionResult) -> None:
         render_notice(
             ui,
             tone=w_tone,
-            header=warning.code.replace("_", " ").title(),
+            header=warning_header(warning.code),
             body=warning.message,
         )
 
