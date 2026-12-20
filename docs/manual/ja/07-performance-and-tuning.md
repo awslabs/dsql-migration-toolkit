@@ -199,7 +199,7 @@ Full Load を **RDS リードレプリカ / Aurora リーダーエンドポイ�
 
 これらの実行は、上記の設計が実際に表れることを確かめたものです。**パフォーマンスの仕様や保証ではなく、手法を示す例** として読んでください: ソース、タスクのホスト、Aurora DSQL の状態がいずれも数値を動かします。`scripts/measure_performance.py` を使えば自分の環境で再現できます (下記)。
 
-> [!note] この数値が得られた条件 ソウル (`ap-northeast-2`)、16 vCPU / 120 GB の ECS Fargate タスク 1 つで動くツール、`db.r8g.16xlarge` の Aurora MySQL と Aurora PostgreSQL のソース、そして *Tables in parallel* 16 以外はすべてデフォルトの設定 (Reader shards は行に別の記載がない限り自動、Batches per table は 8)。
+> [!note] この数値が得られた条件 ソウル (`ap-northeast-2`)、16 vCPU / 120 GB の ECS Fargate タスク 1 つで動くツール、`db.r8g.16xlarge` の Aurora MySQL と Aurora PostgreSQL のソース、そして *Tables in parallel* 16 以外はすべてデフォルトの設定 (Reader shards は行に別の記載がない限り自動、Batches per table は 8)。これらの数値は 2026 年 10 月、Aurora DSQL の 2026 年 11 月のストレージアップグレードより前に測定したものです (AWS によると、このアップグレードで書き込みスループットが上がります)。現在実行すると異なる数値になることがあります。
 
 | ロード | 結果 |
 |---|---|

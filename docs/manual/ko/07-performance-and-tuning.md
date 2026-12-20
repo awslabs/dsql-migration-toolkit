@@ -372,6 +372,8 @@ Aurora DSQL의 상태가 모두 수치를 움직이며, `scripts/measure_perform
 > [!note] 이 수치가 나온 조건 서울(`ap-northeast-2`), 16 vCPU / 120 GB ECS Fargate 태스크 하나에서
 > 실행한 도구, `db.r8g.16xlarge`의 Aurora MySQL·Aurora PostgreSQL 소스, 그리고 *Tables in parallel*
 > 16을 뺀 모든 설정이 기본값(Reader shards는 행에 따로 적지 않으면 자동, Batches per table 8).
+> 이 수치는 2026년 10월, Aurora DSQL의 2026년 11월 스토리지 업그레이드 이전에 측정한 값입니다(AWS에
+> 따르면 이 업그레이드는 쓰기 처리량을 높입니다). 지금 실행하면 다른 수치가 나올 수 있습니다.
 
 | 적재 | 결과 |
 |---|---|

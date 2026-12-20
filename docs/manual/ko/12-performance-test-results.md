@@ -7,8 +7,10 @@ _언어: [English](../en/12-performance-test-results.md) | **한국어** | [日�
 이 부록은 두 데이터 경로 — **Full Load**(도구의 벌크 로더)와 **CDC**(Debezium → MSK → 커스텀 DSQL
 싱크) — 의 처리량 측정을 기록합니다. 숫자는 처리량을 좌우하는 요인과 기대치를 보여 주는 예시로
 읽으세요. **성능 보증이 아닙니다**: 하드웨어, 스키마, 소스, Aurora DSQL의 워밍업 상태에 따라
-달라집니다. 측정은 소스 및 Aurora DSQL과 동일 VPC 내 **ECS Fargate**(CDC는 관리형 **MSK
-Connect**)에서 수행했습니다(1ms 미만 네트워크 RTT).
+달라집니다. Full Load 실행은 2026년 10월에, CDC 실행은 2026년 7월에 당시의 싱크 플러그인으로
+측정했으며, 둘 다 Aurora DSQL의 2026년 11월 스토리지 업그레이드 이전입니다. 측정은 소스 및 Aurora
+DSQL과 동일 VPC 내 **ECS Fargate**(CDC는 관리형 **MSK Connect**)에서 수행했습니다(1ms 미만
+네트워크 RTT).
 
 ---
 

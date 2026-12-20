@@ -410,7 +410,9 @@ your own environment with `scripts/measure_performance.py` (below).
 > [!note] The conditions these numbers came from Seoul (`ap-northeast-2`), the tool on one
 > ECS Fargate task of 16 vCPU / 120 GB, Aurora MySQL and Aurora PostgreSQL sources on
 > `db.r8g.16xlarge`, and every setting at its default except *Tables in parallel* 16
-> (Reader shards automatic unless a row says otherwise, Batches per table 8).
+> (Reader shards automatic unless a row says otherwise, Batches per table 8). They were
+> measured in October 2026, before Aurora DSQL's November 2026 storage upgrade, which AWS
+> says raises write throughput, so a run today can give other numbers.
 
 | Load | Result |
 |---|---|

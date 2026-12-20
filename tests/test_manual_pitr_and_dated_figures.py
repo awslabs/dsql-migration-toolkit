@@ -19,6 +19,10 @@ v0.1.595 D3: chapter 10's cut-over runbooks and rollback anchor say "the source"
 PostgreSQL source follows the same steps (only the foreign-key bullet is MySQL-only), and
 10.4's read-only principle names what CDC runs on a PostgreSQL source too.
 
+v0.1.595 D4: 7.5's conditions box and chapter 12's intro say when their figures were
+measured: Full Load in October 2026 and CDC in July 2026, both before the November 2026
+storage upgrade.
+
 Fact pins over the flattened text (ja's has no spaces), so a re-wrap does not break them.
 """
 
@@ -188,3 +192,34 @@ def test_the_readme_dates_the_one_key_range_figure(lang) -> None:
                for line in lines), lang
     for line in lines:
         assert _has(lang, _flat(lang, line), _UPGRADE[lang]), (lang, line[:80])
+
+
+_OCTOBER = {"en": "October 2026", "ko": "2026년 10월", "ja": "2026 年 10 月"}
+# Chapter 12 dates each data path: its Full Load runs are from October 2026, its CDC runs
+# (the ~21,000 / ~26,000 rows/s of the sink) from July 2026.
+_PATH_DATES = {
+    "en": ("The Full Load runs were measured in October 2026", "the CDC runs in July 2026"),
+    "ko": ("Full Load 실행은 2026년 10월", "CDC 실행은 2026년 7월"),
+    "ja": ("Full Load の実行は 2026 年 10 月", "CDC の実行は 2026 年 7 月"),
+}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_measured_conditions_of_7_5_are_dated(lang) -> None:
+    # FAILS WITHOUT THE FIX: 7.5's conditions box gave the setup of its table but not when
+    # it was measured, so its figures read as what a run gives today.
+    raw = (MANUAL / lang / "07-performance-and-tuning.md").read_text(encoding="utf-8")
+    lead = raw.split("\n## 7.5", 1)[1].split("\n|", 1)[0]  # up to the section's first table
+    (box,) = [_flat(lang, para) for para in lead.split("\n\n") if para.startswith("> [!note]")]
+    assert _has(lang, box, _UPGRADE[lang]) and _has(lang, box, _OCTOBER[lang]), lang
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_performance_appendix_dates_each_data_path(lang) -> None:
+    # FAILS WITHOUT THE FIX: chapter 12's intro dated neither path, and its CDC figures are
+    # three months older than its Full Load ones.
+    raw = (MANUAL / lang / "12-performance-test-results.md").read_text(encoding="utf-8")
+    intro = _flat(lang, raw.split("\n## ", 1)[0])
+    assert _has(lang, intro, _UPGRADE[lang]), lang
+    for fact in _PATH_DATES[lang]:
+        assert _has(lang, intro, fact), (lang, fact)

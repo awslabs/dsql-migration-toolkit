@@ -7,9 +7,11 @@ _Language: **English** | [한국어](../ko/12-performance-test-results.md) | [�
 This appendix records throughput measurements of both data paths — **Full Load** (the
 tool's bulk loader) and **CDC** (Debezium → MSK → the custom DSQL sink). Read the numbers
 as an illustration of what drives throughput and what to expect, **not as a guarantee**:
-your hardware, schema, source and Aurora DSQL's warm state will differ. The runs used
-**ECS Fargate** (and, for CDC, managed **MSK Connect**) in the same VPC as the source and
-Aurora DSQL (sub-millisecond network RTT).
+your hardware, schema, source and Aurora DSQL's warm state will differ. The Full Load runs
+were measured in October 2026 and the CDC runs in July 2026, with the sink plugin of that
+time, both before Aurora DSQL's November 2026 storage upgrade. The runs used **ECS
+Fargate** (and, for CDC, managed **MSK Connect**) in the same VPC as the source and Aurora
+DSQL (sub-millisecond network RTT).
 
 ---
 
