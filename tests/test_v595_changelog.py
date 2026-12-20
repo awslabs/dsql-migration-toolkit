@@ -16,8 +16,13 @@ the code fails here rather than leaving the entry wrong.
   code or form the converter now gives, and so do the RELEASE and number-as-condition
   bullets.
 * Known issues: v0.1.594's bullets this release fixes are gone; the ones it keeps are still
-  there; the new ones (a PostgreSQL-source SET, MySQL's ``!`` precedence, a continued
-  ``B'...'`` string) still hold in the code.
+  there; the new ones (a PostgreSQL-source SET or BEGIN isolation level, MySQL's ``!`` and
+  an untyped ``<=>`` precedence, a decimal on MySQL 5.7, a string alias after a JSON path,
+  a continued ``B'...'`` string) still hold in the code, and each says only what holds: the
+  ``<=>`` line is limited to columns of unknown type, and the JSON-path alias is not a
+  parse error.
+* Documentation: the manual bullet names what PostgreSQL CDC changes on the source, which
+  10.4 lists.
 """
 
 from __future__ import annotations
@@ -259,3 +264,117 @@ def test_the_new_known_issues_are_listed(language: str) -> None:
     for marker in ("`session_replication_role`", "`!y IS NULL`", "`B'...'`",
                    "`smallint`", "MySQL 5.7", "`DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID`"):
         assert marker in known, (language, marker)
+
+
+def test_a_postgresql_begin_isolation_level_is_still_automatic() -> None:
+    # Aurora DSQL runs every transaction at REPEATABLE READ and refuses another level.
+    for sql in ("BEGIN ISOLATION LEVEL READ COMMITTED",
+                "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED"):
+        result = _convert(sql, SourceType.POSTGRES)
+        assert result.converted_sql == "BEGIN ISOLATION LEVEL READ COMMITTED", sql
+        assert result.classification is Classification.AUTO, sql
+        assert result.warnings == [], sql
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_postgresql_set_line_names_begin_too(language: str) -> None:
+    line = _bullet(_section(language, _KNOWN), "`session_replication_role`")
+    assert "`SET`" in line and "`BEGIN`" in line and "`READ COMMITTED`" in line, language
+
+
+def _typed(*columns: tuple[str, str]) -> tuple:
+    from dsql_migrator.core.converter import table_type_index
+
+    table = TableDef(
+        name="shop.t",
+        columns=[ColumnDef(name="id", mysql_type="int")]
+        + [ColumnDef(name=name, mysql_type=kind) for name, kind in columns],
+        primary_key=["id"],
+    )
+    return tuple(table_type_index([table]).values())
+
+
+def test_null_safe_equal_before_a_comparison_keeps_its_reading_once_typed() -> None:
+    # Untyped (before Evaluation): written with Aurora DSQL's precedence, Automatic.
+    untyped = _convert("SELECT x <=> y = z FROM t")
+    assert untyped.converted_sql == "SELECT x IS NOT DISTINCT FROM y = z FROM t"
+    assert untyped.classification is Classification.AUTO
+    # Typed: MySQL's (x <=> y) = z, so the known issue covers only the untyped case.
+    typed = _convert(
+        "SELECT x <=> y = z FROM t", column_types=_typed(("x", "int"), ("y", "int"), ("z", "int"))
+    )
+    assert typed.converted_sql == "SELECT CAST(x IS NOT DISTINCT FROM y AS INT) = z FROM t"
+    assert typed.classification is Classification.AUTO
+    # MySQL's ! keeps NOT's precedence typed or not.
+    assert _convert(
+        "SELECT !y IS NULL FROM t", column_types=_typed(("y", "int"))
+    ).converted_sql == "SELECT NOT y IS NULL FROM t"
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_precedence_line_limits_null_safe_equal_to_before_evaluation(language: str) -> None:
+    line = _bullet(_section(language, _KNOWN), "`!y IS NULL`")
+    assert "`x <=> y = z`" in line and "Evaluation" in line, language
+
+
+def test_a_decimal_or_double_condition_is_written_v_not_equal_zero() -> None:
+    # MySQL 8.0 reads it so; MySQL 5.7's bare WHERE rounds a value within 0.5 to 0 first.
+    types = _typed(("d", "decimal(5,2)"), ("r", "double"))
+    for column in ("d", "r"):
+        result = _convert(f"SELECT id FROM t WHERE {column}", column_types=types)
+        assert result.converted_sql == f"SELECT id FROM t WHERE {column} <> 0"
+        assert result.classification is Classification.AUTO
+
+
+# How each language says "nonzero" in the MySQL 5.7 line.
+_NONZERO = {"en": "nonzero", "ko": "0이 아닌", "ja": "0 でない"}
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_mysql_57_line_names_the_nonzero_range(language: str) -> None:
+    # A bare WHERE on 5.7 differs only for a nonzero value within 0.5 (0 is false either
+    # way, -1 true); WHERE NOT d agrees on both versions, so the line names only WHERE.
+    line = _bullet(_section(language, _KNOWN), "MySQL 5.7")
+    assert _NONZERO[language] in line and "-0.5" in line and "±0.5" in line, language
+    assert "`WHERE`" in line and "`v <> 0`" in line and "NOT" not in line, language
+
+
+def test_a_string_alias_after_a_json_path_is_written_into_the_path() -> None:
+    # Not a parse error: the alias joins the path ('$.aa'), graded Review needed through the
+    # JSON-path note (a path computed at run time). The same with Evaluation's types.
+    for kwargs in ({}, {"column_types": _typed(("attrs", "json"))}):
+        result = _convert("SELECT id, attrs->>'$.a' 'a' FROM t", **kwargs)
+        assert "'$.a' || 'a'" in result.converted_sql
+        assert result.classification is Classification.MANUAL
+        assert [w.code for w in result.warnings] == ["MYSQL_SEMANTICS"]
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_json_path_alias_is_its_own_line_not_a_parse_error(language: str) -> None:
+    known = _section(language, _KNOWN)
+    line = _bullet(known, "`attrs->>'$.a' 'a'`")
+    assert "Review needed" in line and "`AS`" in line, language
+    assert "JSON" not in _bullet(known, "`B'...'`"), language
+
+
+# -- 4. Documentation -------------------------------------------------------------------------
+
+# How each language says "what PostgreSQL CDC changes on the source".
+_SOURCE_WRITES = {
+    "en": "names what PostgreSQL CDC changes on the source",
+    "ko": "PostgreSQL CDC가 소스에서 바꾸는 것을 밝히고",
+    "ja": "PostgreSQL の CDC がソースで変更するものを示し",
+}
+
+
+def test_the_manual_names_what_postgresql_cdc_changes_on_the_source() -> None:
+    chapter = (_ROOT / "docs" / "manual" / "en" / "10-conclusion.md").read_text(encoding="utf-8")
+    principle = chapter.split("- **Source is read-only.**", 1)[1].split("\n- **", 1)[0]
+    for change in ("replication slot", "publication", "`REPLICA IDENTITY FULL`"):
+        assert change in principle, change
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_manual_bullet_names_the_source_changes(language: str) -> None:
+    docs = _section(language, _DOCS)
+    assert _SOURCE_WRITES[language] in docs, language

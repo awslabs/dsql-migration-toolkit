@@ -7,51 +7,52 @@ All notable changes to this project are recorded here. This project follows
 
 ## v0.1.595
 
-This release fixes how the Query Converter writes chained transactions, MySQL session `SET`s, continued strings, a comparison before `IS` and a number tested as a condition, and the PostgreSQL CDC check now follows a domain over a domain.
+This release fixes how the Query Converter writes transactions, session settings, strings and conditions, and the PostgreSQL CDC check's domain chains.
 
 ### Changed
 
-- **`deploy/teardown.sh` needs the stack's name, and for a name no stack has in the Region it deletes nothing and exits non-zero;** with `DELETE_ECR=true` it still removes the ECR repository when CloudFormation lists that stack as deleted.
-- **The transitive `lxml-html-clean` (from NiceGUI) is upgraded to 0.4.8, closing Dependabot's `GHSA-5gvf-7wqf-r4cv` and `GHSA-vfhw-gfwp-vxfj` (medium);** the tool does not use the affected HTML cleaner.
+- **`deploy/teardown.sh` needs a stack name and deletes nothing for a missing stack** (`DELETE_ECR=true` still removes a deleted stack's ECR repository).
+- **`lxml-html-clean` (from NiceGUI) is 0.4.8, closing `GHSA-5gvf-7wqf-r4cv` and `GHSA-vfhw-gfwp-vxfj` (medium; unused by the tool).**
 
 ### Fixed
 
-- **`COMMIT AND CHAIN` and `ROLLBACK AND CHAIN`, which Aurora DSQL refuses, are written `COMMIT; BEGIN` and `ROLLBACK; BEGIN`, from a PostgreSQL source too (v0.1.594's known issue).** PostgreSQL's `ABORT WORK` and `START TRANSACTION` are written `ROLLBACK` and `BEGIN`, and MySQL's `COMMIT RELEASE`, a parse error before, `COMMIT`, Review needed (`CONNECTION_RELEASE`): close the connection in the application.
-- **MySQL's session `SET`s are converted or flagged (v0.1.594's known issue):** `SET NAMES utf8mb4` becomes `SET client_encoding = 'UTF8'`, and any setting Aurora DSQL has no equivalent for, such as `sql_mode`, is Review needed (`SESSION_SETTING`) with what to do.
-- **The Query Converter reads a PostgreSQL `LIKE … ESCAPE E'\\'` and a string continued on the next line (v0.1.594's known issue):** a continued plain string, and a MySQL source's adjacent strings (`'2024-01-' '01'`), become one string, not a `text` concatenation that Aurora DSQL refused against a `date`.
-- **A comparison before `IS` stays grouped as the source reads it (v0.1.594's known issue):** `x = y IS NOT NULL` is written `NOT (x = y) IS NULL`, not a form Aurora DSQL refused or one that returned other rows, and an outer-join row lock with it gets `ROW_LOCK_OCC`, not `ROW_LOCK_REFUSED`.
-- **A MySQL number tested as a condition (`WHERE qty`), graded Automatic but refused by Aurora DSQL (42804), is written `qty <> 0` in queries and MySQL views where it is known to be a number:** a `TINYINT(1)` stays as it is, and the Query Converter grades a column of unknown type or a non-number Review needed (`MYSQL_SEMANTICS`) with the rewrite to apply.
-- **A `TINYINT(1) AUTO_INCREMENT` key is read as the `bigint` Schema Conversion makes it:** `INSERT … VALUES (5)` is no longer written `VALUES (TRUE)`.
-- **The Query Converter's notes are titled by what they say** (*Row lock checked at commit*, not *Row Lock Occ*), and a PostgreSQL source's SQL is labelled PostgreSQL, not MySQL.
-- **The Data Migration step's PostgreSQL CDC check follows a domain over a domain to its base type, as Evaluation does (v0.1.594's known issue):** a `tsvector` behind two domains, which CDC leaves out of every change event, passed *Every column's type can be carried by CDC*.
+- **`COMMIT AND CHAIN` and `ROLLBACK AND CHAIN` become `COMMIT; BEGIN` and `ROLLBACK; BEGIN` (v0.1.594's known issue);** MySQL's `COMMIT RELEASE` becomes `COMMIT`, Review needed (`CONNECTION_RELEASE`).
+- **MySQL session `SET`s are converted or flagged (v0.1.594's known issue):** `SET NAMES utf8mb4` becomes `SET client_encoding = 'UTF8'`, `sql_mode` Review needed (`SESSION_SETTING`).
+- **PostgreSQL's `LIKE … ESCAPE E'\\'` and continued strings are converted (v0.1.594's known issue);** a string continued on the next line, or MySQL's `'2024-01-' '01'`, becomes one string.
+- **A comparison before `IS` stays grouped (v0.1.594's known issue):** `x = y IS NOT NULL` becomes `NOT (x = y) IS NULL`, and its outer-join row lock `ROW_LOCK_OCC`, not `ROW_LOCK_REFUSED`.
+- **A MySQL value tested as a condition (`WHERE qty`), refused by Aurora DSQL (42804), becomes `qty <> 0` when known to be a number,** else Review needed (`MYSQL_SEMANTICS`).
+- **A `TINYINT(1) AUTO_INCREMENT` key is read as `bigint`, not a boolean.**
+- **Query Converter notes have descriptive titles, and PostgreSQL SQL is labelled PostgreSQL.**
+- **Data Migration's PostgreSQL CDC check follows domain chains (v0.1.594's known issue):** a `tsvector` two domains deep, which CDC drops, passed *Every column's type can be carried by CDC*.
 
 ### Known issues
 
-- **Still: a PostgreSQL `inet` primary key held as `text` does not work with CDC:** keep it `inet` (**Drop & reload** on CDC infrastructure from 0.1.592 or later).
-- **A MySQL outer-join row lock can still get a false `ROW_LOCK_REFUSED` through a function the tool does not count (`TRIM`) or a correlated `EXISTS`.**
-- **Before Evaluation, a reserved word the source spells with upper-case letters is quoted in lower case, which Aurora DSQL refuses:** run Evaluation first.
-- **A PostgreSQL domain over a bare `varchar` keeps its 65,535-byte limit:** base it on `text` for longer values.
-- **From a PostgreSQL source, a `SET` Aurora DSQL refuses, such as `session_replication_role`, is still Automatic:** leave it out.
-- **A MySQL `SET` of several settings is flagged (Review needed), not split.**
-- **MySQL's `!y IS NULL` and `x <=> y = z` are written with Aurora DSQL's precedence, Automatic:** parenthesize them as MySQL reads them.
-- **A `TINYINT(1)` column changed to `smallint` in Schema Conversion is still taken as a boolean:** write `flag <> 0`.
-- **On a MySQL 5.7 source, a bare `WHERE` on a decimal below 0.5 or a double up to 0.5 is false, but `v <> 0` is true.**
-- **Still a parse error (Review needed):** a MySQL string alias right after a JSON path (write `AS`), and a PostgreSQL `B'...'`, `X'...'` or `N'...'` string continued on the next line, or an `E'...'` or `U&'...'` one continued after a `--` comment or with `\'`.
-- **The PostgreSQL CDC check still misses an array of a domain over a domain, and a `NOT NULL` set only on an inner domain.**
-- **`DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID` has not been tested on a live deployment.**
+- **Still: a PostgreSQL `inet` primary key held as `text` breaks CDC:** keep it `inet`.
+- **A MySQL outer-join row lock can get a false `ROW_LOCK_REFUSED` via `TRIM` or a correlated `EXISTS`.**
+- **Before Evaluation, an upper-case reserved word is wrongly quoted in lower case:** run Evaluation first.
+- **A PostgreSQL domain over a bare `varchar` keeps its 65,535-byte limit.**
+- **From PostgreSQL, a `SET` or `BEGIN` Aurora DSQL refuses (`session_replication_role`, `READ COMMITTED`) stays Automatic:** drop the setting.
+- **A MySQL `SET` of several settings is flagged, not split.**
+- **MySQL's `!y IS NULL`, and `x <=> y = z` before Evaluation, keep Aurora DSQL's precedence:** parenthesize them.
+- **A `TINYINT(1)` changed to `smallint` still reads as a boolean:** write `flag <> 0`.
+- **On MySQL 5.7, a bare `WHERE` reads a nonzero decimal between -0.5 and 0.5 (a double up to ±0.5) as false, `v <> 0` as true.**
+- **A MySQL string alias after a JSON path (`attrs->>'$.a' 'a'`) joins the path (Review needed):** write `AS`.
+- **Still a parse error: a continued PostgreSQL `B'...'`, `X'...'` or `N'...'` string, or an `E'...'`/`U&'...'` one continued after `--` or with `\'`.**
+- **The PostgreSQL CDC check still misses an array of a domain chain and an inner domain's `NOT NULL`.**
+- **`DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID` is untested live.**
 
 ### Documentation
 
-- **The deployment guide names a new app stack `dsql-migration-toolkit` (`dsql-migration-toolkit-ec2` on a single EC2 host);** a stack created earlier keeps its name.
-- **The manual follows these changes, says the primary key is this tool's requirement rather than Aurora DSQL's, dates its performance figures (before Aurora DSQL's November 2026 storage upgrade) and documents `DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS` and `DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID`;** bold text before a Korean or Japanese particle displays correctly again. All in English, Korean and Japanese.
+- **The deployment guide names a new app stack `dsql-migration-toolkit`;** existing stacks keep their names.
+- **The manual follows these changes, names what PostgreSQL CDC changes on the source and dates its performance figures;** Korean and Japanese bold displays correctly again.
 
 ### Upgrade notes
 
-- **App stack (ECS Fargate): an image-only update to 0.1.595, no IAM change;** finish or stop running jobs first. A single EC2 host runs it only when launched from it; CDC infrastructure has nothing to redeploy (sink plugin still v58).
-- **`deploy/teardown.sh` needs the stack's name:** an app stack created from an earlier guide is `mysql-dsql-migrator`.
-- **Run Evaluation before converting queries** (without it, a condition on a bare column is Review needed), run the Data Migration checks again before Start CDC from a PostgreSQL source, and run Schema Conversion again to apply a MySQL view that failed with 42804 (a number tested in `IF()` or `CASE WHEN`, or any condition on MySQL 5.7).
-- **For a program that imports `dsql_migrator`:** `ui.schema_conversion_apply.ApplyMode` is now `core.models.ApplyMode`, and a chained `COMMIT` or `ROLLBACK` gives a `converted_sql` of two statements.
-- **Nothing to migrate, and going back to v0.1.594 is possible.**
+- **App stack: image-only update, no IAM change** (finish or stop running jobs first); a single EC2 host runs it only when launched from it. **CDC: nothing to redeploy.**
+- **`deploy/teardown.sh` needs the stack's name;** an older app stack is `mysql-dsql-migrator`.
+- **Run Evaluation before converting queries, the Data Migration checks again before Start CDC from PostgreSQL, and Schema Conversion again for a MySQL view that failed (42804).**
+- **Programs importing `dsql_migrator`:** `ui.schema_conversion_apply.ApplyMode` is now `core.models.ApplyMode`; a chained `COMMIT` or `ROLLBACK` converts to two statements.
+- **Nothing to migrate; going back to v0.1.594 is possible.**
 
 ## v0.1.594
 

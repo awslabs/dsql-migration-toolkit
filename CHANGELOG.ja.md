@@ -7,50 +7,51 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 ## v0.1.595
 
-Query Converter による `AND CHAIN` のトランザクション、MySQL のセッションの `SET`、次の行に続く文字列、`IS` の前の比較、条件として使う数値の書き方を正し、PostgreSQL の CDC のチェックが別の domain を基にした domain をたどるようにしたリリースです。
+Query Converter によるトランザクション、セッションの設定、文字列、条件の書き方と、PostgreSQL の CDC のチェックによる domain のチェーンの扱いを正したリリースです。
 
 ### 変更
 
-- **`deploy/teardown.sh` にはスタック名が必要になり、リージョンにその名前のスタックがなければ何も削除せず、0 以外で終了します。** `DELETE_ECR=true` のときは、CloudFormation がそのスタックを削除済みとして示していれば、ECR リポジトリは引き続き削除します。
-- **推移的依存関係の `lxml-html-clean` (NiceGUI が使うもの) を 0.4.8 に上げ、Dependabot の `GHSA-5gvf-7wqf-r4cv` と `GHSA-vfhw-gfwp-vxfj` (medium) を解消しました。** このツールは、影響を受ける HTML クリーナーを使っていません。
+- **`deploy/teardown.sh` にはスタック名が必要になり、存在しないスタックに対しては何も削除しません** (`DELETE_ECR=true` なら、削除済みのスタックの ECR リポジトリは引き続き削除します)。
+- **NiceGUI 経由の `lxml-html-clean` を 0.4.8 に上げ、`GHSA-5gvf-7wqf-r4cv` と `GHSA-vfhw-gfwp-vxfj` (medium、このツールは使っていません) を解消しました。**
 
 ### 修正
 
-- **Aurora DSQL が拒否する `COMMIT AND CHAIN` と `ROLLBACK AND CHAIN` を、PostgreSQL のソースでも `COMMIT; BEGIN` と `ROLLBACK; BEGIN` と書くようになりました (v0.1.594 の既知の問題)。** PostgreSQL の `ABORT WORK` と `START TRANSACTION` は `ROLLBACK` と `BEGIN` と書き、以前はパースエラーだった MySQL の `COMMIT RELEASE` は `COMMIT` と書いて Review needed (`CONNECTION_RELEASE`) とします。接続はアプリケーションで閉じてください。
-- **MySQL のセッションの `SET` を変換するか、フラグするようになりました (v0.1.594 の既知の問題):** `SET NAMES utf8mb4` は `SET client_encoding = 'UTF8'` になり、`sql_mode` のように Aurora DSQL に相当するものがない設定は、すべきことを示す Review needed (`SESSION_SETTING`) になります。
-- **Query Converter は、PostgreSQL の `LIKE … ESCAPE E'\\'` と次の行に続く文字列を読めるようになりました (v0.1.594 の既知の問題):** 次の行に続く通常の文字列と、MySQL のソースで隣り合う文字列 (`'2024-01-' '01'`) は 1 つの文字列になります。以前は `text` の連結として書かれ、`date` と比べると Aurora DSQL に拒否されました。
-- **`IS` の前の比較を、ソースが読むとおりにまとめて書くようになりました (v0.1.594 の既知の問題):** `x = y IS NOT NULL` は `NOT (x = y) IS NULL` と書き、Aurora DSQL が拒否する形や別の行を返す形にはしません。これを含む外部結合の行ロックは、`ROW_LOCK_REFUSED` ではなく `ROW_LOCK_OCC` を受けます。
-- **条件として調べる MySQL の数値 (`WHERE qty`) は、数値だとわかれば、クエリでも MySQL のビューでも `qty <> 0` と書くようになりました。** 以前は Automatic でしたが、Aurora DSQL に拒否されました (42804)。`TINYINT(1)` はそのまま残し、型がわからない列や数値でない値は、Query Converter が適用する書き換えを添えて Review needed (`MYSQL_SEMANTICS`) と判定します。
-- **`TINYINT(1) AUTO_INCREMENT` のキーは、Schema Conversion が作る `bigint` として読むようになりました:** `INSERT … VALUES (5)` を `VALUES (TRUE)` と書くことはなくなりました。
-- **Query Converter の注意には、内容を表すタイトルが付くようになりました** (*Row Lock Occ* ではなく *Row lock checked at commit*)。PostgreSQL のソースの SQL には、MySQL ではなく PostgreSQL と表示します。
-- **Data Migration ステップの PostgreSQL の CDC のチェックは、Evaluation と同じく、別の domain を基にした domain を基本型までたどるようになりました (v0.1.594 の既知の問題):** 2 つの domain の奥にある `tsvector` は、CDC がすべての変更イベントから外すのに、*Every column's type can be carried by CDC* を通っていました。
+- **`COMMIT AND CHAIN` と `ROLLBACK AND CHAIN` は `COMMIT; BEGIN` と `ROLLBACK; BEGIN` になります (v0.1.594 の既知の問題)。** MySQL の `COMMIT RELEASE` は `COMMIT` になり、Review needed (`CONNECTION_RELEASE`) です。
+- **MySQL のセッションの `SET` を変換するか、フラグするようになりました (v0.1.594 の既知の問題):** `SET NAMES utf8mb4` は `SET client_encoding = 'UTF8'` になり、`sql_mode` は Review needed (`SESSION_SETTING`) です。
+- **PostgreSQL の `LIKE … ESCAPE E'\\'` と次の行に続く文字列を変換するようになりました (v0.1.594 の既知の問題)。** 次の行に続く文字列や MySQL の `'2024-01-' '01'` は 1 つの文字列になります。
+- **`IS` の前の比較をまとめたまま書くようになりました (v0.1.594 の既知の問題):** `x = y IS NOT NULL` は `NOT (x = y) IS NULL` になり、これを含む外部結合の行ロックは `ROW_LOCK_REFUSED` ではなく `ROW_LOCK_OCC` です。
+- **条件として調べる MySQL の値 (`WHERE qty`) は Aurora DSQL に拒否されていましたが (42804)、数値だとわかれば `qty <> 0` になり、** そうでなければ Review needed (`MYSQL_SEMANTICS`) です。
+- **`TINYINT(1) AUTO_INCREMENT` のキーは、boolean ではなく `bigint` として読むようになりました。**
+- **Query Converter の注意に内容を表すタイトルが付き、PostgreSQL の SQL には PostgreSQL と表示します。**
+- **Data Migration の PostgreSQL の CDC のチェックが domain のチェーンをたどるようになりました (v0.1.594 の既知の問題):** 以前は、CDC が外す、2 つの domain の奥にある `tsvector` が *Every column's type can be carried by CDC* を通っていました。
 
 ### 既知の問題
 
-- **引き続き: `text` として保存した PostgreSQL の `inet` の主キーは、CDC と組み合わせて使えません:** キーは `inet` のままにしてください (バージョン 0.1.592 以降の CDC インフラで **Drop & reload**)。
-- **ツールが数えない関数 (`TRIM`) や相関のある `EXISTS` を通ると、外部結合の MySQL の行ロックが引き続き誤って `ROW_LOCK_REFUSED` を受けることがあります。**
-- **Evaluation の前は、ソースが大文字を含めて綴る予約語が小文字で引用符で囲まれ、Aurora DSQL はそれを拒否します:** 先に Evaluation を実行してください。
-- **長さのない `varchar` を基にした PostgreSQL の domain は、65,535 バイトの上限を保ちます:** 値がそれより長くなりうるなら、`text` を基にしてください。
-- **PostgreSQL のソースで Aurora DSQL が拒否する `SET` (`session_replication_role` など) は、引き続き Automatic です:** 外してください。
-- **複数の設定をまとめた MySQL の `SET` は、分割せずに Review needed とします。**
-- **MySQL の `!y IS NULL` と `x <=> y = z` は Aurora DSQL の優先順位のまま書かれ、Automatic です:** MySQL が読むとおりに括弧を付けてください。
-- **Schema Conversion で `smallint` に変えた `TINYINT(1)` の列は、引き続き boolean とみなされます:** `flag <> 0` と書いてください。
-- **MySQL 5.7 のソースでは、0.5 未満の decimal や 0.5 以下の double をそのまま `WHERE` に書くと偽ですが、`v <> 0` は真です。**
-- **引き続きパースエラー (Review needed) になるもの:** JSON パスの直後にある MySQL の文字列の別名 (`AS` を使ってください)、次の行に続く PostgreSQL の `B'...'`、`X'...'`、`N'...'` の文字列、`--` コメントの後に続くか `\'` を含む `E'...'`・`U&'...'` の文字列。
-- **PostgreSQL の CDC のチェックは、別の domain を基にした domain の配列と、内側の domain にだけある `NOT NULL` を、引き続き見落とします。**
+- **引き続き: `text` として保存した PostgreSQL の `inet` の主キーは、CDC と組み合わせて使えません:** キーは `inet` のままにしてください。
+- **外部結合の MySQL の行ロックは、`TRIM` や相関のある `EXISTS` を通ると、誤って `ROW_LOCK_REFUSED` を受けることがあります。**
+- **Evaluation の前は、大文字で書いた予約語を誤って小文字で引用符で囲みます:** 先に Evaluation を実行してください。
+- **長さのない `varchar` を基にした PostgreSQL の domain は、65,535 バイトの上限を保ちます。**
+- **PostgreSQL のソースで Aurora DSQL が拒否する `SET` や `BEGIN` (`session_replication_role`、`READ COMMITTED`) は、引き続き Automatic です:** その設定は外してください。
+- **複数の設定をまとめた MySQL の `SET` は、分割せずにフラグします。**
+- **MySQL の `!y IS NULL` と、Evaluation の前の `x <=> y = z` は、Aurora DSQL の優先順位のまま書かれます:** 括弧を付けてください。
+- **`smallint` に変えた `TINYINT(1)` は、引き続き boolean とみなされます:** `flag <> 0` と書いてください。
+- **MySQL 5.7 では、値だけを書いた `WHERE` は -0.5 と 0.5 の間の 0 でない decimal (double は ±0.5 まで) を偽と読みますが、`v <> 0` は真です。**
+- **JSON パスの直後にある MySQL の文字列の別名 (`attrs->>'$.a' 'a'`) はパスに結合されます (Review needed):** `AS` を使ってください。
+- **引き続きパースエラーになるもの: 次の行に続く PostgreSQL の `B'...'`、`X'...'`、`N'...'` の文字列と、`--` の後に続くか `\'` を含む `E'...'`・`U&'...'` の文字列。**
+- **PostgreSQL の CDC のチェックは、domain のチェーンの配列と、内側の domain にだけある `NOT NULL` を、引き続き見落とします。**
 - **`DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID` は、実際のデプロイではテストしていません。**
 
 ### ドキュメント
 
-- **デプロイガイドは、新しいアプリスタックを `dsql-migration-toolkit` (単一 EC2 ホストでは `dsql-migration-toolkit-ec2`) と名付けます。** 以前に作成したスタックは名前を保ちます。
-- **マニュアルはこれらの変更に合わせて更新され、主キーは Aurora DSQL ではなくこのツールの要件だと説明し、性能の数値を測定した時期 (Aurora DSQL の 2026 年 11 月のストレージのアップグレードより前) を示し、`DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS` と `DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID` を説明します。** 韓国語と日本語の助詞の前の太字が、再び正しく表示されます。英語・韓国語・日本語のいずれも同様です。
+- **デプロイガイドは、新しいアプリスタックを `dsql-migration-toolkit` と名付けます。** 既存のスタックは名前を保ちます。
+- **マニュアルはこれらの変更に合わせて更新され、PostgreSQL の CDC がソースで変更するものを示し、性能の数値を測定した時期を記しました。** 韓国語と日本語の助詞の前の太字が、再び正しく表示されます。
 
 ### アップグレードの注意
 
-- **アプリスタック (ECS Fargate): 0.1.595 へのイメージのみの更新で十分で、IAM の変更はありません。** 実行中のジョブは先に終えるか止めてください。単一 EC2 ホストでこのリリースが動くのは、このリリースで起動したときだけです。CDC インフラは再デプロイ不要です (sink プラグインは引き続き v58)。
-- **`deploy/teardown.sh` にはスタック名が必要です:** 以前のガイドで作成したアプリスタックの名前は `mysql-dsql-migrator` です。
-- **クエリを変換する前に Evaluation を実行し** (実行しないと、列だけを書いた条件は Review needed になります)、PostgreSQL のソースでは Start CDC の前に Data Migration のチェックをもう一度実行し、42804 で失敗した MySQL のビュー (`IF()` や `CASE WHEN` で、MySQL 5.7 ではどの条件でも数値を調べるビュー) は、Schema Conversion をもう一度実行して適用してください。
-- **`dsql_migrator` を import するプログラム:** `ui.schema_conversion_apply.ApplyMode` は `core.models.ApplyMode` になり、`AND CHAIN` 付きの `COMMIT` や `ROLLBACK` の `converted_sql` は 2 つの文になります。
+- **アプリスタック: イメージのみの更新で、IAM の変更はありません** (実行中のジョブは先に終えるか止めてください)。単一 EC2 ホストでこのリリースが動くのは、このリリースで起動したときだけです。**CDC: 再デプロイ不要です。**
+- **`deploy/teardown.sh` にはスタック名が必要です:** 以前のアプリスタックの名前は `mysql-dsql-migrator` です。
+- **クエリを変換する前に Evaluation を実行し、PostgreSQL のソースでは Start CDC の前に Data Migration のチェックを、42804 で失敗した MySQL のビューには Schema Conversion を、もう一度実行してください。**
+- **`dsql_migrator` を import するプログラム:** `ui.schema_conversion_apply.ApplyMode` は `core.models.ApplyMode` になり、`AND CHAIN` 付きの `COMMIT` や `ROLLBACK` は 2 つの文に変換されます。
 - **移行すべきものはなく、v0.1.594 に戻すこともできます。**
 
 ## v0.1.594
