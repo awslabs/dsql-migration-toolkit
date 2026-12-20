@@ -155,6 +155,9 @@ _ZERO_STEPS = "mysql_zero_steps"
 # The meta key holding ``(shown scale, digits kept)`` of a quotient (an AVG) written as
 # MySQL's exact division.
 _QUOTIENT_SCALE = "mysql_scale"
+# The meta key marking the date subtraction written for DATEDIFF / TO_DAYS: a number of
+# days, an integer on Aurora DSQL (date - date) as MySQL's is.
+_DAY_COUNT = "mysql_day_count"
 # The meta key holding how many GREATEST / LEAST nests a NULL test of the rewrite holds,
 # each inside the one before.
 _NEST_COPIES = "mysql_nest_copies"
@@ -659,6 +662,12 @@ _NUMERIC_OPERATIONS = (
 # MySQL's &, | and ^ -- over integers an integer on Aurora DSQL too, 0 exactly where MySQL's
 # is (the same bits; a shift past the type's width differs).
 _BITWISE = (exp.BitwiseAnd, exp.BitwiseOr, exp.BitwiseXor)
+# The values Aurora DSQL never computes as a boolean, each 0 where MySQL's is: arithmetic,
+# &, | and ^, the numeric functions and aggregates (MIN / MAX of a number). Not a shift: past
+# the type's width its result differs.
+_NUMBER_OPERATIONS = tuple(
+    cls for cls in _NUMERIC_OPERATIONS if cls not in (exp.BitwiseLeftShift, exp.BitwiseRightShift)
+)
 # What a left-deep chain of thousands of operators (a + b + c is ((a + b) + c)) is made of:
 # the typing reads walk one in a loop, not a Python frame per operator.
 _CHAINED = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)
@@ -2246,6 +2255,7 @@ def _rewrite_mysql_calls(
     materialized: bool = False,
     zone: "Optional[SourceZone]" = None,
     on_typed: "Optional[Callable[[], None]]" = None,
+    inline_having: "Optional[Callable[[], None]]" = None,
 ) -> "tuple[list[str], list[str], list[str]]":
     """Rewrite in place the MySQL calls sqlglot writes wrongly for PostgreSQL, and return
     ``(untranslated, misformatted, issues)`` -- the calls left that fail on Aurora DSQL,
@@ -2262,7 +2272,10 @@ def _rewrite_mysql_calls(
     text), and that zone's wall clock where it meets a TIMESTAMP (compared as the instant it
     names there). A Query Converter statement gets none: the application's own session runs
     it. ``on_typed`` is called once the statement's columns can be typed and before anything
-    is rewritten (a view's own column types are read there, G188).
+    is rewritten (a view's own column types are read there, G188); ``inline_having`` once
+    every value is rewritten and before the conditions are read -- it writes a HAVING's
+    output names in (:func:`inline_having_aliases`), so a HAVING name is tested as what
+    Aurora DSQL reads there (HAVING c over COUNT(*) AS c as COUNT(*) <> 0).
 
     A rewrite that depends on what a value holds reads it from the value's static kind
     (:func:`_mysql_kind`): a column's type where ``column_type`` knows it (a view over the
@@ -2302,9 +2315,10 @@ def _rewrite_mysql_calls(
       integer the integer; a TINYINT(1) or a comparison read as a number as its integer, a
       number assigned to a TINYINT(1) as a boolean, a number tested as a condition (WHERE
       n, NOT n, n AND ..., IF(n, ...), CASE WHEN n, n IS TRUE, HAVING an output name)
-      as (n <> 0) -- TRUE / FALSE for an integer literal -- a string, a date, JSON or bytes
-      there reported (a Query Converter statement's column of unknown type too); INTERVAL
-      x unit + d as d + INTERVAL x unit;
+      as (n <> 0) -- TRUE / FALSE for an integer literal; arithmetic, a numeric function
+      or aggregate of a value of unknown type too -- a string, a date, JSON or bytes there
+      reported (a Query Converter statement's column of unknown type too); INTERVAL x unit
+      + d as d + INTERVAL x unit;
     * GROUP_CONCAT(x) -> STRING_AGG over text (a TINYINT(1) or a comparison as its digit),
       and with DISTINCT x ORDER BY x ->
       ARRAY_TO_STRING(ARRAY_AGG(DISTINCT x ORDER BY x) FILTER (WHERE x IS NOT NULL));
@@ -2428,13 +2442,18 @@ def _rewrite_mysql_calls(
     def chain(node: exp.Expression, types: "tuple[type, ...]") -> "tuple[list[exp.Expression], exp.Expression]":
         """The operators of ``types`` down the left of a chain from ``node`` (a + b + c is
         ((a + b) + c)), outermost first, and the operand it starts from -- a chain of
-        thousands of operators is read in a loop. A quotient already written and date
-        arithmetic end it."""
+        thousands of operators is read in a loop. A quotient or a day count already written
+        and date arithmetic end it."""
         operators: list = []
         while True:
             while isinstance(node, exp.Paren):
                 node = node.this
-            if not isinstance(node, types) or _QUOTIENT_SCALE in node.meta or interval_of(node) is not None:
+            if (
+                not isinstance(node, types)
+                or _QUOTIENT_SCALE in node.meta
+                or _DAY_COUNT in node.meta
+                or interval_of(node) is not None
+            ):
                 return operators, node
             operators.append(node)
             node = node.this
@@ -2453,6 +2472,8 @@ def _rewrite_mysql_calls(
             return known[1]
         if _QUOTIENT_SCALE in node.meta:
             return "decimal"  # MySQL's exact division, or an AVG, as written below
+        if _DAY_COUNT in node.meta:
+            return "integer"  # DATEDIFF / TO_DAYS, as written below
         if isinstance(node, exp.Paren):
             return kind_of(node.this)
         if isinstance(node, exp.Column):
@@ -2493,7 +2514,8 @@ def _rewrite_mysql_calls(
                 "TO_CHAR": "text", "CONVERT_FROM": "text", "ARRAY_TO_STRING": "text",
                 "CONVERT_TO": "binary", "JSON_BUILD_ARRAY": "json", "JSON_AGG": "json",
                 "JSON_ARRAY": "json", "JSON_ARRAYAGG": "json", "LOCALTIMESTAMP": "datetime",
-                "TO_DAYS": "integer", "OCTET_LENGTH": "integer", "ORD": "integer", "CRC32": "integer",
+                "TO_DAYS": "integer", "LENGTH": "integer", "OCTET_LENGTH": "integer", "ORD": "integer",
+                "CRC32": "integer",
             }.get(name)
         if isinstance(node, (exp.JSONExtract, exp.JSONObject)):
             return "json"
@@ -2644,6 +2666,8 @@ def _rewrite_mysql_calls(
             return None
         if _QUOTIENT_SCALE in node.meta:
             return node.meta[_QUOTIENT_SCALE]
+        if _DAY_COUNT in node.meta:
+            return 0, 0  # DATEDIFF / TO_DAYS, an integer
         if isinstance(node, exp.Column):
             scale = _mysql_decimal_scale(column_type(node)) if column_type is not None else None
             return None if scale is None else (scale, scale)
@@ -2729,6 +2753,8 @@ def _rewrite_mysql_calls(
             return False
         if _QUOTIENT_SCALE in node.meta or isinstance(node, (exp.Div, exp.Avg)):
             return True
+        if _DAY_COUNT in node.meta:
+            return False  # DATEDIFF / TO_DAYS, an integer
         if isinstance(node, exp.Column):
             # An unqualified one is the one source of its query that has it, as the resolver
             # bound it: a _QuotientType is only ever a derived table's or a CTE's column.
@@ -3186,7 +3212,8 @@ def _rewrite_mysql_calls(
     def as_flag(value: exp.Expression) -> exp.Expression:
         """A number stored in a TINYINT(1) -- a boolean on Aurora DSQL, which has no cast from
         an integer to one -- or tested as a condition, written where it stands: TRUE / FALSE
-        for an integer literal, else (v <> 0). Returns what it wrote."""
+        for an integer literal, else (v <> 0), an operator in parentheses (POWER(n, 2) is a
+        call). Returns what it wrote."""
         literal = _integer_literal(value)
         if literal is not None:
             flag: exp.Expression = exp.Boolean(this=literal != 0)
@@ -3194,7 +3221,8 @@ def _rewrite_mysql_calls(
             return flag
         flag = exp.NEQ(this=exp.Null(), expression=exp.Literal.number(0))
         value.replace(flag)
-        flag.set("this", exp.Paren(this=value) if isinstance(value, exp.Binary) else value)
+        operator = isinstance(value, exp.Binary) and not isinstance(value, exp.Pow)
+        flag.set("this", exp.Paren(this=value) if operator else value)
         return flag
 
     for node in [n for n in walked if assigned(n)]:
@@ -3475,7 +3503,7 @@ def _rewrite_mysql_calls(
     for node in nodes(exp.Anonymous):
         if (node.name or "").upper() == "TO_DAYS" and len(node.expressions) == 1:
             # Days since MySQL's year 0, of which 0001-01-01 is day 366.
-            node.replace(exp.Paren(this=exp.Add(
+            days = exp.Add(
                 this=exp.Sub(
                     this=exp.Cast(this=as_temporal(node.expressions[0]), to=exp.DataType.build("DATE")),
                     expression=exp.Cast(
@@ -3483,7 +3511,9 @@ def _rewrite_mysql_calls(
                     ),
                 ),
                 expression=exp.Literal.number(366),
-            )))
+            )
+            days.meta[_DAY_COUNT] = True
+            node.replace(exp.Paren(this=days))
     for node in nodes(*_EXTRACT_FIELDS):
         node.replace(
             _as_integer(exp.Extract(this=exp.var(_EXTRACT_FIELDS[type(node)]), expression=node.this))
@@ -3507,10 +3537,12 @@ def _rewrite_mysql_calls(
         )
     for node in nodes(exp.DateDiff):
         if node.args.get("unit") is None and node.expression is not None:
-            node.replace(exp.Paren(this=exp.Sub(
+            days = exp.Sub(
                 this=exp.Cast(this=node.this, to=exp.DataType.build("DATE")),
                 expression=exp.Cast(this=node.expression, to=exp.DataType.build("DATE")),
-            )))
+            )
+            days.meta[_DAY_COUNT] = True
+            node.replace(exp.Paren(this=days))
     for node in nodes(exp.Time):
         node.replace(exp.Cast(this=node.this, to=exp.DataType.build("TIME")))
     for node in nodes(exp.Timestamp):
@@ -5042,13 +5074,15 @@ def _rewrite_mysql_calls(
 
     # MySQL tests a number as a condition -- WHERE qty, NOT qty, qty AND ..., HAVING COUNT(*),
     # IF(qty, ...), CASE WHEN qty, qty IS TRUE -- true where it is not 0; Aurora DSQL needs a
-    # boolean there (42804). Last, over the values the passes above wrote: a number is written
-    # (v <> 0) -- TRUE / FALSE for an integer literal -- true, false and NULL exactly where
-    # MySQL's test is; a boolean (a TINYINT(1), a predicate) is one already. A string, a date,
-    # JSON or bytes, which MySQL reads as a number there, is reported, and so is a Query
-    # Converter statement's column of unknown type (before Evaluation, or of a table it does
-    # not list); a view's (another view's column) is left as written. A simple CASE's WHEN
-    # values are compared with its operand, no condition.
+    # boolean there (42804). Last, over the values the passes above wrote, and over a HAVING
+    # with its output names written in: a number is written (v <> 0) -- TRUE / FALSE for an
+    # integer literal -- true, false and NULL exactly where MySQL's test is; a boolean (a
+    # TINYINT(1), a predicate) is one already. So is arithmetic, a numeric function or
+    # aggregate of a value of unknown type (unknown_number). A string, a date, JSON or bytes,
+    # which MySQL reads as a number there, is reported, and so is a Query Converter
+    # statement's column of unknown type (before Evaluation, or of a table it does not list);
+    # a view's (another view's column) is left as written. A simple CASE's WHEN values are
+    # compared with its operand, no condition.
     def conditions(slot: exp.Expression) -> "list[Optional[exp.Expression]]":
         if isinstance(slot, exp.Join):
             return [slot.args.get("on")]
@@ -5060,31 +5094,38 @@ def _rewrite_mysql_calls(
             return [] if slot.parent.this is not None else [slot.this]
         return [slot.this]  # WHERE, HAVING, NOT, MySQL's IF()
 
-    # The bare HAVING names (outside an aggregate) MySQL reads as an output -- its documented
-    # preference: a GROUP BY column of the name, else the output -- by the output they name:
-    # each is typed and reported as that output, which inline_having_aliases writes in its
-    # place after this rewrite (HAVING c, written c <> 0, becomes COUNT(*) <> 0).
-    outputs_named: dict = {}
-    for having in nodes(exp.Having):
-        query = having.parent
-        if not isinstance(query, exp.Select) or having.this is None:
-            continue
-        outputs = {
-            item.alias.translate(_ASCII_FOLD_TABLE): item.this
-            for item in reversed(query.expressions) if isinstance(item, exp.Alias)
-        }
-        group = query.args.get("group")
-        for item in group.expressions if group is not None else ():
-            if isinstance(item, exp.Literal) and item.is_int and 0 < int(item.name) <= len(query.expressions):
-                item = query.expressions[int(item.name) - 1].unalias()  # GROUP BY 1
-            if isinstance(item, exp.Column):
-                outputs.pop(item.name.translate(_ASCII_FOLD_TABLE), None)
-        for node in having.this.walk(prune=lambda n: isinstance(n, (exp.Query, exp.AggFunc))):
-            if isinstance(node, exp.Column) and not node.table:
-                output = outputs.get(node.name.translate(_ASCII_FOLD_TABLE))
-                if output is not None:
-                    outputs_named[id(node)] = (node, output)
+    def unknown_number(value: exp.Expression) -> bool:
+        """Whether ``value`` -- of no kind :func:`kind_of` can tell -- is arithmetic, &, | or
+        ^, a numeric function or aggregate (:data:`_NUMBER_OPERATIONS`), of operands none of
+        which is known to be anything but a number (&, | and ^: an integer): never a boolean
+        on Aurora DSQL, where (v <> 0) is MySQL's test wherever it computes the value -- a
+        column of unknown type as a number -- and only a boolean runs as written. Not date
+        arithmetic (MySQL's dt - 1 is a number, Aurora DSQL's a date)."""
+        pending = [value]
+        while pending:
+            node = pending.pop()
+            if not isinstance(node, _NUMBER_OPERATIONS) or interval_of(node) is not None:
+                return False
+            if isinstance(node, _CHAINED):
+                operators, start = chain(node, _CHAINED)
+                operands = [start, *(operator.expression for operator in operators)]
+            else:
+                operands = list(node.iter_expressions())
+            allowed = {"integer"} if isinstance(node, _BITWISE) else _NUMERIC_KINDS
+            for operand in operands:
+                while isinstance(operand, exp.Paren):
+                    operand = operand.this
+                kind = kind_of(operand)
+                if kind is None and isinstance(operand, _NUMBER_OPERATIONS):
+                    pending.append(operand)
+                elif kind is not None and kind not in allowed:
+                    return False
+        return True
 
+    if inline_having is not None:
+        # HAVING c over COUNT(*) AS c is read as the COUNT(*) -- or as the GROUP BY column of
+        # the name, which MySQL prefers -- as Aurora DSQL will read it.
+        inline_having()
     untyped: list[str] = []
     for slot in nodes(exp.Where, exp.Having, exp.Join, exp.Connector, exp.Not, exp.If, exp.Is):
         for value in conditions(slot):
@@ -5092,13 +5133,12 @@ def _rewrite_mysql_calls(
                 value = value.this
             if value is None or isinstance(value, (exp.Boolean, exp.Null, exp.Placeholder)):
                 continue
-            named = outputs_named.get(id(value))
-            read = named[1] if named is not None and named[0] is value else value
-            kind = kind_of(read)
-            if kind is None and isinstance(read, _BITWISE):  # WHERE flags & 4
-                kind = "integer" if kind_of(read.this) == kind_of(read.expression) == "integer" else None
-            if kind in _NUMERIC_KINDS:
-                flag = as_flag(value)
+            kind = kind_of(value)
+            if kind in _NUMERIC_KINDS or kind is None and unknown_number(value):
+                # An operator in parentheses already (WHERE (n + 1), DATEDIFF's day count) is
+                # tested with them: (n + 1) <> 0.
+                inside = isinstance(value, exp.Binary) and isinstance(value.parent, exp.Paren)
+                flag = as_flag(value.parent if inside else value)
                 if isinstance(flag, exp.NEQ) and flag.parent is slot and isinstance(
                     slot, (exp.Not, exp.Connector, exp.Is)
                 ):
@@ -5106,10 +5146,10 @@ def _rewrite_mysql_calls(
                     flag.replace(paren)
                     paren.set("this", flag)
             elif kind is not None and kind != "boolean":
-                declared = column_type(read) if column_type is not None and isinstance(read, exp.Column) else None
-                issue(_condition_value_note(_shown_value(read), kind, declared))
-            elif kind is None and isinstance(read, exp.Column) and not view:
-                name = _shown_value(read)
+                declared = column_type(value) if column_type is not None and isinstance(value, exp.Column) else None
+                issue(_condition_value_note(_shown_value(value), kind, declared))
+            elif kind is None and isinstance(value, exp.Column) and not view:
+                name = _shown_value(value)
                 if name not in untyped:
                     untyped.append(name)
     if untyped:
@@ -5321,12 +5361,17 @@ def _four_digit_year(node: exp.Literal) -> exp.Literal:
 def rewrite_mysql_expressions(
     tree: exp.Expression,
     column_types: "Sequence[tuple[str, Sequence[tuple[str, str]]]]" = (),
+    *,
+    inline_having: "Optional[Callable[[], None]]" = None,
 ) -> "tuple[list[str], list[str], list[str]]":
     """:func:`_rewrite_mysql_calls` over a statement the Query Converter read (with
     :data:`MYSQL_EXPRESSION_DIALECT`): the same MySQL semantics a view gets, with
     ``column_types`` (:func:`table_type_index` entries of the Evaluation inventory) typing
-    its columns -- a table it writes without a schema by its name alone."""
-    return _rewrite_mysql_calls(tree, _column_type_resolver(column_types, bare_names=True))
+    its columns -- a table it writes without a schema by its name alone. ``inline_having``
+    writes the HAVING's output names in, before the conditions are read."""
+    return _rewrite_mysql_calls(
+        tree, _column_type_resolver(column_types, bare_names=True), inline_having=inline_having
+    )
 
 
 MYSQL_EXPRESSION_DIALECT = _MySqlViewDialect
@@ -6161,6 +6206,9 @@ def _mysql_view_conversion(
             except Exception:  # noqa: BLE001 - the view is then read untyped, not unconverted
                 outputs.append(None)
 
+        # MySQL stores a HAVING name by its alias (having (`total` > 1000)), which Aurora
+        # DSQL never resolves there: written in before the rewrite reads the conditions.
+        having_notes: list[str] = []
         untranslated, misformatted, issues = _rewrite_mysql_calls(
             select,
             resolver,
@@ -6168,14 +6216,12 @@ def _mysql_view_conversion(
             materialized=temptable,
             zone=zone,
             on_typed=read_outputs,
+            inline_having=lambda: having_notes.extend(inline_having_aliases(select)),
         )
         issues = [*issues, *_mysql_select_options(select)]
         # No row lock to convert: MySQL 5.7, 8.0 and 8.4 store a view without its locking
         # clause, at any depth (a derived table, a subquery, a WITH query; live).
-
-        # MySQL stores a HAVING name by its alias (having (`total` > 1000)), which Aurora
-        # DSQL never resolves there.
-        issues.extend(inline_having_aliases(select))
+        issues.extend(having_notes)
         # Both as Aurora DSQL's view options (WITH (security_invoker=TRUE,
         # check_option=cascaded), live-probed). The check option only where Aurora DSQL can
         # write through the converted view; elsewhere it refuses the CREATE VIEW -- or, over

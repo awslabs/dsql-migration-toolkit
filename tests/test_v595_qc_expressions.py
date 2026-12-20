@@ -29,7 +29,9 @@ MySQL tests a number as a condition (``WHERE n``, ``NOT n``, ``HAVING COUNT(*)``
 each was left as written, Automatic. A value known to be a number is now written ``(n <> 0)``,
 in the Query Converter and in a MySQL view's conversion alike; a TINYINT(1) is a boolean on
 Aurora DSQL and is left as it is. A Query Converter column of unknown type, and a string, a
-date, JSON, an ENUM or a SET, are left as written and graded Review needed.
+date, JSON, an ENUM or a SET, are left as written and graded Review needed. Arithmetic, a
+numeric function or aggregate of a column of unknown type is written ``(v <> 0)``: it is never
+a boolean on Aurora DSQL.
 """
 
 import re
@@ -325,7 +327,10 @@ def test_a_lock_is_judged_on_the_is_test_over_the_comparison(typed, where, fragm
 # refused each (42804), graded Automatic. A value known to be a number is written (n <> 0)
 # (TRUE / FALSE for an integer literal), which returns MySQL 8.0's rows, NULL included (live);
 # a TINYINT(1), a boolean on Aurora DSQL, is left as it is. A column of unknown type and a
-# string, date, ENUM or SET are left as written, Review needed, with what to write.
+# string, date, ENUM or SET are left as written, Review needed, with what to write. Arithmetic,
+# a numeric function or aggregate is never a boolean on Aurora DSQL: of a column of unknown
+# type too, it is written (v <> 0). A HAVING name is read once the HAVING is written in, as the
+# output it names or the GROUP BY column MySQL prefers.
 
 _Q6_TABLES = [
     TableDef(
@@ -399,6 +404,24 @@ _NUMBER_CONDITIONS = [
         "SELECT n AS n, COUNT(*) AS c FROM t GROUP BY n HAVING (COUNT(*) <> 0) AND (n <> 0)",
     ),
     ("SELECT n AS a FROM t HAVING a", "SELECT n AS a FROM t WHERE n <> 0"),
+    # GROUP BY the alias (no column of t has its name): the group, and the HAVING name, are
+    # what it names -- read after the HAVING is written in.
+    (
+        "SELECT n AS k, COUNT(*) AS c FROM t GROUP BY k HAVING k",
+        "SELECT n AS k, COUNT(*) AS c FROM t GROUP BY k HAVING n <> 0",
+    ),
+    # GROUP BY a column of t that an alias names too: MySQL reads the column.
+    ("SELECT x AS n FROM t GROUP BY n HAVING n", "SELECT x AS n FROM t GROUP BY n HAVING n <> 0"),
+    # A number the conversion writes as another call or as date arithmetic is still one.
+    ("SELECT id FROM t WHERE CHAR_LENGTH(s)", "SELECT id FROM t WHERE LENGTH(s) <> 0"),
+    ("SELECT id FROM t WHERE LENGTH(s)", "SELECT id FROM t WHERE OCTET_LENGTH(s) <> 0"),
+    ("SELECT id FROM t WHERE DATEDIFF(dt, dt)", "SELECT id FROM t WHERE (CAST(dt AS DATE) - CAST(dt AS DATE)) <> 0"),
+    (
+        "SELECT id FROM t WHERE NOT TO_DAYS(dt)",
+        "SELECT id FROM t WHERE NOT ((CAST(dt AS DATE) - CAST('0001-01-01' AS DATE) + 366) <> 0)",
+    ),
+    ("SELECT id FROM t WHERE POW(n, 2)", "SELECT id FROM t WHERE POWER(n, 2) <> 0"),
+    ("SELECT id FROM t WHERE (n + 1)", "SELECT id FROM t WHERE (n + 1) <> 0"),
 ]
 
 
@@ -439,6 +462,52 @@ def test_a_having_count_alias_needs_no_column_types() -> None:
     _assert_auto(
         _q6("SELECT n, COUNT(*) AS c FROM t GROUP BY n HAVING c", typed=False),
         "SELECT n, COUNT(*) AS c FROM t GROUP BY n HAVING COUNT(*) <> 0",
+    )
+
+
+# Arithmetic, &, | and ^, a numeric function or aggregate is never a boolean on Aurora DSQL:
+# of a column of unknown type too, (v <> 0) is MySQL's test wherever Aurora DSQL computes it.
+@pytest.mark.parametrize(
+    "sql, converted",
+    [
+        ("SELECT id FROM t WHERE flags & 4", "SELECT id FROM t WHERE (flags & 4) <> 0"),
+        ("SELECT id FROM t WHERE qty - 1", "SELECT id FROM t WHERE (qty - 1) <> 0"),
+        ("SELECT id FROM t WHERE NOT (qty * 2)", "SELECT id FROM t WHERE NOT ((qty * 2) <> 0)"),
+        ("SELECT id FROM t WHERE -qty", "SELECT id FROM t WHERE -qty <> 0"),
+        ("SELECT id FROM t GROUP BY id HAVING SUM(qty)", "SELECT id FROM t GROUP BY id HAVING SUM(qty) <> 0"),
+        (
+            "SELECT id FROM t GROUP BY id HAVING AVG(qty) AND MAX(qty)",
+            "SELECT id FROM t GROUP BY id HAVING (AVG(qty) <> 0) AND (MAX(qty) <> 0)",
+        ),
+    ],
+)
+def test_arithmetic_of_a_column_of_unknown_type_is_written_as_a_test(sql, converted) -> None:
+    # FAILS WITHOUT THE FIX: left as written, Automatic (42804 on Aurora DSQL).
+    _assert_auto(_q6(sql, typed=False), converted)
+
+
+def test_a_group_by_alias_tested_in_having_is_read_as_what_it_names() -> None:
+    # FAILS WITHOUT THE FIX: the HAVING name was taken for a column of unknown type (the
+    # note named k, Review needed) or a number, though HAVING k is the alias's s, a string.
+    result = _q6("SELECT s AS k FROM t GROUP BY k HAVING k")
+    assert result.converted_sql == "SELECT s AS k FROM t GROUP BY k HAVING s"
+    (note,) = _semantics(result)
+    assert note.startswith("s (a string) is tested as a condition."), note
+    # Before Evaluation, the column it names is the one of unknown type.
+    result = _q6("SELECT n AS k, COUNT(*) AS c FROM t GROUP BY k HAVING k", typed=False)
+    assert result.converted_sql == "SELECT n AS k, COUNT(*) AS c FROM t GROUP BY k HAVING n"
+    (note,) = _semantics(result)
+    assert note.startswith("n is tested as a condition"), note
+
+
+def test_a_day_count_is_an_integer_to_every_pass() -> None:
+    # DATEDIFF / TO_DAYS, written as date arithmetic, are integers to every pass after: an
+    # output as it was (no 'nested too deep' note), and made text as an integer is (the same
+    # text as the bare day count's).
+    _assert_auto(
+        _q6("SELECT DATEDIFF(dt, dt) AS a, TO_DAYS(dt) + 1 AS b, CONCAT(DATEDIFF(dt, dt), 'd') AS c FROM t"),
+        "SELECT (CAST(dt AS DATE) - CAST(dt AS DATE)) AS a, (CAST(dt AS DATE) - CAST('0001-01-01' AS DATE) "
+        "+ 366) + 1 AS b, CAST((CAST(dt AS DATE) - CAST(dt AS DATE)) AS TEXT) || 'd' AS c FROM t",
     )
 
 
@@ -538,6 +607,23 @@ _VIEW_CONDITIONS = [
         "select `t`.`n` AS `n`,count(0) AS `c` from `shop`.`t` `t` group by `t`.`n` having `c`",
         "HAVING COUNT(0) <> 0",
     ),
+    # MySQL 5.7 stores a GROUP BY alias bare: the group and the HAVING name are the alias's.
+    (
+        "select `t`.`n` AS `k`,count(0) AS `c` from `shop`.`t` `t` group by `k` having `k`",
+        'GROUP BY "k" HAVING "t"."n" <> 0',
+    ),
+    (
+        "select `t`.`n` AS `n`,(select count(0) from `shop`.`u` `u`) AS `pc` from `shop`.`t` `t` "
+        "group by `pc` having `pc`",
+        'HAVING (SELECT COUNT(0) FROM "shop"."u" AS "u") <> 0',
+    ),
+    # A number the conversion writes as another call or as date arithmetic.
+    (
+        "select if(datediff(now(),`t`.`dt`),1,0) AS `x` from `shop`.`t` `t`",
+        "CASE WHEN (CAST(DATE_TRUNC('second', LOCALTIMESTAMP) AS DATE) - CAST(\"t\".\"dt\" AS DATE)) <> 0 THEN 1",
+    ),
+    ("select `t`.`id` AS `id` from `shop`.`t` `t` where char_length(`t`.`s`)", 'WHERE LENGTH("t"."s") <> 0'),
+    ("select `t`.`id` AS `id` from `shop`.`t` `t` where pow(`t`.`n`,2)", 'WHERE POWER("t"."n", 2) <> 0'),
 ]
 
 

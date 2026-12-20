@@ -3981,6 +3981,7 @@ class QueryConverter:
         # the source statement (the rewrite does not change the verb anyway).
         statement_kind = classify_statement(tree)
         warnings: list[QueryWarning] = []
+        having_warnings: list[QueryWarning] = []
         # Both sources; before the time zone's rewrite reads which statements a transaction
         # holds. A statement after a new BEGIN is one place further on in the converted SQL.
         tree, chain_notes, chained = _rewrite_transaction_chains(tree)
@@ -4028,22 +4029,32 @@ class QueryConverter:
             if on_duplicate_warning is not None:
                 warnings.append(on_duplicate_warning)
             warnings.extend(_rewrite_json_unquote(tree))
+
+            def inline_having() -> None:
+                # MySQL-only: PostgreSQL's HAVING never names an output alias, so on a
+                # PostgreSQL source a HAVING name matching one is a real column. Called by the
+                # rewrite before it reads the conditions (HAVING c over COUNT(*) AS c is tested
+                # as the COUNT(*)), on the statement without its FROM DUAL, whose sources the
+                # inlining reads.
+                _drop_from_dual(tree)
+                having_warnings.extend(_inline_having_aliases(tree, self._column_types))
+
             # The MySQL expression semantics a view gets (Schema Conversion), so the two
             # steps never disagree on one: VARIANCE is the population one, CAST AS CHAR is
             # text, GREATEST is NULL for a NULL argument, NOW() whole seconds, ...
-            untranslated, misformatted, issues = rewrite_mysql_expressions(tree, self._column_types)
+            untranslated, misformatted, issues = rewrite_mysql_expressions(
+                tree, self._column_types, inline_having=inline_having
+            )
             # JSON_UNQUOTE that is not over JSON_EXTRACT is reported by its own code above.
             untranslated = [name for name in untranslated if name.upper() != "JSON_UNQUOTE"]
             warnings.extend(_mysql_expression_warnings(untranslated, misformatted, issues))
-            _drop_from_dual(tree)
             if mixed_case is not None:
                 warnings.append(mixed_case)
             if mixed_label is not None:
                 warnings.append(mixed_label)
         if not self._is_postgres:
-            # MySQL-only: PostgreSQL's HAVING never names an output alias, so on a
-            # PostgreSQL source a HAVING name matching one is a real column.
-            warnings.extend(_inline_having_aliases(tree, self._column_types))
+            # The HAVING inlined above, its notes in their place.
+            warnings.extend(having_warnings)
             # After the HAVING is inlined: it reads the GROUP BY's own columns, and may copy
             # a user variable's assignment.
             for found in (_rewrite_with_rollup(tree), _user_variable_warning(tree)):
