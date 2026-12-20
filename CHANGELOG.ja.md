@@ -24,6 +24,7 @@ Query Converter によるトランザクション、セッションの設定、�
 - **`TINYINT(1) AUTO_INCREMENT` のキーは、boolean ではなく `bigint` として読むようになりました。**
 - **Query Converter の注意に内容を表すタイトルが付き、PostgreSQL の SQL には PostgreSQL と表示します。**
 - **Data Migration の PostgreSQL の CDC のチェックが domain のチェーンをたどるようになりました (v0.1.594 の既知の問題):** 以前は、CDC が外す、2 つの domain の奥にある `tsvector` が *Every column's type can be carried by CDC* を通っていました。
+- **実環境でのテスト:** Aurora DSQL で、変換した文は、MySQL 8.0 と PostgreSQL 16 が元の文で返すものと同じ結果を返し、CDC のチェックは PostgreSQL 13、16、18 で実行しました。ECS Fargate では、Aurora MySQL 3 と Aurora PostgreSQL 17 をソースに、Schema Conversion、Full Load、CDC のチェック、CHECKSUM の Validation まで実行しました。
 
 ### 既知の問題
 

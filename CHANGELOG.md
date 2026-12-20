@@ -24,6 +24,7 @@ This release fixes how the Query Converter writes transactions, session settings
 - **A `TINYINT(1) AUTO_INCREMENT` key is read as `bigint`, not a boolean.**
 - **Query Converter notes have descriptive titles, and PostgreSQL SQL is labelled PostgreSQL.**
 - **Data Migration's PostgreSQL CDC check follows domain chains (v0.1.594's known issue):** a `tsvector` two domains deep, which CDC drops, passed *Every column's type can be carried by CDC*.
+- **Tested live:** on Aurora DSQL, the converted statements return what MySQL 8.0 and PostgreSQL 16 return for the originals, and the CDC check ran on PostgreSQL 13, 16 and 18; on ECS Fargate, from Aurora MySQL 3 and Aurora PostgreSQL 17, through Schema Conversion, Full Load, the CDC checks and a CHECKSUM Validation.
 
 ### Known issues
 
