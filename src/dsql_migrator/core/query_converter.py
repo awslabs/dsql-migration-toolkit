@@ -84,7 +84,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.postgres import Postgres
-from sqlglot.tokens import TokenType
+from sqlglot.tokens import Token, TokenType
 from pydantic import BaseModel, ConfigDict, Field
 
 from dsql_migrator.core.models import Classification, SourceType
@@ -3611,15 +3611,52 @@ class _SavepointStatements:
         return statement
 
 
+# MySQL's typed temporal literals (DATE '...', TIME '...', TIMESTAMP '...') take one quoted
+# string: a string after it is the column's alias (SELECT DATE '2024-01-01' 'd').
+_TEMPORAL_LITERAL_TOKENS = (
+    TokenType.DATE, TokenType.TIME, TokenType.TIMESTAMP, TokenType.TIMESTAMPTZ,
+)
+
+
+def _joined_adjacent_strings(tokens: list) -> list:
+    """``tokens`` with each run of quoted strings next to each other made one string, as
+    MySQL reads them -- with spaces, a line break or a comment between them or not:
+    ``'2024-01-' '01'`` is ``'2024-01-01'``. sqlglot read them as a CONCAT, written
+    ``'2024-01-' || '01'``: text, so a comparison with a ``date`` column failed on Aurora
+    DSQL (42883). A string after a typed temporal literal is left alone (an alias there)."""
+    out: list = []
+    for token in tokens:
+        prev = out[-1] if out else None
+        if (
+            prev is not None
+            and prev.token_type is TokenType.STRING
+            and token.token_type is TokenType.STRING
+            and not (len(out) > 1 and out[-2].token_type in _TEMPORAL_LITERAL_TOKENS)
+        ):
+            out[-1] = Token(
+                TokenType.STRING, prev.text + token.text, prev.line, prev.col,
+                prev.start, token.end, prev.comments + token.comments,
+            )
+            continue
+        out.append(token)
+    return out
+
+
 class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
     """MySQL as the Query Converter reads it: :data:`MYSQL_EXPRESSION_DIALECT` (a view's
-    semantics) plus the savepoint statements, their names folded to lower case.
+    semantics) plus the savepoint statements, their names folded to lower case, and quoted
+    strings next to each other read as the one string MySQL reads (see
+    :func:`_joined_adjacent_strings`; a view's stored text has them joined already).
 
-    The tokenizer is the base dialect's own: a dialect that declares none gets a new
-    subclass of it, whose ``BYTE_STRING_ESCAPES`` sqlglot resets to its ``STRING_ESCAPES``
+    The tokenizer's settings are the base dialect's own. ``BYTE_STRING_ESCAPES`` is
+    declared: sqlglot resets an undeclared tokenizer subclass's to its ``STRING_ESCAPES``
     (see :class:`_PostgresQueryDialect`)."""
 
-    Tokenizer = MYSQL_EXPRESSION_DIALECT.tokenizer_class
+    class Tokenizer(MYSQL_EXPRESSION_DIALECT.tokenizer_class):
+        BYTE_STRING_ESCAPES = MYSQL_EXPRESSION_DIALECT.tokenizer_class.BYTE_STRING_ESCAPES
+
+        def tokenize(self, sql: str) -> list:
+            return _joined_adjacent_strings(super().tokenize(sql))
 
     class Parser(_SavepointStatements, MYSQL_EXPRESSION_DIALECT.Parser):
         FOLD_SAVEPOINT_NAMES = True
@@ -3656,13 +3693,60 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
 _BYTE_STRING = Postgres.Parser.PRIMARY_PARSERS[TokenType.BYTE_STRING]
 _UNICODE_STRING = Postgres.Parser.PRIMARY_PARSERS[TokenType.UNICODE_STRING]
 _WRITTEN = "dsql_migrator.written"  # node.meta key: a literal's text as the source wrote it
+# PostgreSQL's string continuation (scan.l quotecontinue): between a closing quote and the
+# next opening quote, only whitespace holding a line break, and -- comments.
+_STRING_CONTINUATION_GAP = re.compile(
+    r"(?:[ \t\f]|--[^\n\r]*)*[\n\r](?:[ \t\n\r\f\v]+|--[^\n\r]*[\n\r])*"
+)
+_CONTINUED_KINDS = (TokenType.STRING, TokenType.BYTE_STRING, TokenType.UNICODE_STRING)
+
+
+def _joined_string_continuations(sql: str, tokens: list) -> list:
+    """``tokens`` with each string continued on the next line made one token, as PostgreSQL
+    reads it: a ``'...'`` after a ``'...'``, ``E'...'`` or ``U&'...'`` with only spaces holding
+    a line break (and ``--`` comments) between them. sqlglot read two plain strings as a
+    CONCAT -- ``text``, so a comparison with a ``date`` column failed on Aurora DSQL (42883)
+    -- and refused one after an ``E'...'`` / ``U&'...'``.
+
+    A plain run is one string token. An ``E'...'`` / ``U&'...'`` run keeps its kind and spans
+    the whole run, so its literal is kept as written, line break included (the continued
+    parts are read as part of the same escape string: ``E'\\x4'`` then ``'1'`` is two
+    characters, ``E'\\x41'`` one); its token text, the parts' texts joined, is approximate,
+    and nothing reads it. Not joined, so refused as before: such a run with a ``--`` comment
+    in it, or with a ``\\'`` in a continued part (sqlglot ends that part where PostgreSQL
+    does not); and every other kind of string (``N'...'``, ``B'...'``, ``X'...'``,
+    ``$$...$$``) or an ``E'...'`` continuing a plain one."""
+    out: list = []
+    for token in tokens:
+        prev = out[-1] if out else None
+        if (
+            prev is not None
+            and prev.token_type in _CONTINUED_KINDS
+            and token.token_type is TokenType.STRING
+            and sql[token.start] == "'"
+            and (prev.token_type is not TokenType.STRING or sql[prev.start] == "'")
+        ):
+            gap = sql[prev.end + 1 : token.start]
+            kept = prev.token_type is not TokenType.STRING  # rendered as written
+            if _STRING_CONTINUATION_GAP.fullmatch(gap) and not (
+                kept and ("--" in gap or "\\'" in sql[token.start + 1 : token.end + 1])
+            ):
+                out[-1] = Token(
+                    prev.token_type, prev.text + token.text, prev.line, prev.col,
+                    prev.start, token.end, prev.comments + token.comments,
+                )
+                continue
+        out.append(token)
+    return out
 
 
 class _PostgresQueryDialect(Postgres):
     """PostgreSQL as the Query Converter reads and writes it: the savepoint statements, their
     names kept as PostgreSQL reads them, and an escape string (``E'...'``) or a Unicode
     escape string (``U&'...'``, with or without ``UESCAPE``) written exactly as the source
-    wrote it.
+    wrote it -- also as the escape character after ``ESCAPE`` and when continued on the next
+    line. A string continued on the next line is read as PostgreSQL reads it (see
+    :func:`_joined_string_continuations`).
 
     A literal is kept as written because its decoded text is ambiguous: sqlglot decodes
     ``\\\\`` to ``\\`` and ``\\b`` / ``\\f`` / ``\\n`` ... to the characters, but keeps ``\\x41``
@@ -3701,7 +3785,7 @@ class _PostgresQueryDialect(Postgres):
                         "the converter cannot read; write the name with its characters "
                         "instead."
                     )
-            return tokens
+            return _joined_string_continuations(sql, tokens)
 
     class Parser(_SavepointStatements, Postgres.Parser):
         ABORT_IS_ROLLBACK = True
@@ -3712,6 +3796,22 @@ class _PostgresQueryDialect(Postgres):
             node = parse(self, token)
             node.meta[_WRITTEN] = self._find_sql(token, self._prev)
             return node
+
+        def _parse_escape(self, this: Optional[exp.Expression]) -> Optional[exp.Expression]:
+            """LIKE / ILIKE / SIMILAR TO ... ESCAPE E'\\': sqlglot reads the escape character
+            with ``_parse_string``, which takes no ``E'...'`` (a BYTE_STRING), so the query
+            was refused. Kept as written, like any ``E'...'``."""
+            if (
+                self._curr is not None
+                and self._curr.token_type is TokenType.ESCAPE
+                and self._next is not None
+                and self._next.token_type is TokenType.BYTE_STRING
+            ):
+                self._advance(2)
+                return self.expression(
+                    exp.Escape(this=this, expression=self._as_written(_BYTE_STRING, self._prev))
+                )
+            return super()._parse_escape(this)
 
         # sqlglot looks a literal's token up in three maps (BYTE_STRING in the numeric and
         # primary ones, UNICODE_STRING in the string and primary ones), each a copy made
@@ -3817,7 +3917,8 @@ class QueryConverter:
         Parses ``sql`` in the source dialect, rewrites ``ON DUPLICATE KEY UPDATE``,
         notes each row-locking clause (``FOR SHARE`` / ``FOR NO KEY UPDATE`` written ``FOR
         UPDATE``), and renders the result in the ``postgres`` dialect (a PostgreSQL source's
-        ``E'...'`` / ``U&'...'`` strings as written, see :class:`_PostgresQueryDialect`).
+        ``E'...'`` / ``U&'...'`` strings as written, also as an ESCAPE character and when
+        continued on the next line, see :class:`_PostgresQueryDialect`).
         ``pretty`` renders
         the converted SQL multi-line and indented (sqlglot pretty-print) so a long
         statement is readable in the UI;

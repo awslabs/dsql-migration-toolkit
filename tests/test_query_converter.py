@@ -1519,6 +1519,174 @@ def test_pg_dollar_quoted_and_plain_strings_still_convert() -> None:
     assert _convert_as("postgres", "SELECT B'101', X'1F'").converted_sql == "SELECT b'101', x'1F'"
 
 
+# PostgreSQL LIKE / ILIKE / SIMILAR TO ... ESCAPE E'...' and a string continued on the next
+# line (its lexer joins '...'<spaces holding a line break>'...'): both were refused (MANUAL,
+# PARSE_ERROR) after an E'...' / U&'...', and two plain parts were written CONCAT(...) --
+# text, so 42883 against a date column on Aurora DSQL, graded Automatic.
+
+
+@pytest.mark.parametrize(
+    "operator", ["LIKE", "ILIKE", "NOT LIKE", "NOT ILIKE", "SIMILAR TO", "NOT SIMILAR TO"]
+)
+@pytest.mark.parametrize("escape", [r"E'\\'", "e'#'"])
+@pytest.mark.parametrize("pattern", [r"E'a\\_b'", "'a#_b'"])
+def test_pg_like_escape_e_string_is_kept(operator: str, escape: str, pattern: str) -> None:
+    sql = f"SELECT * FROM t WHERE a {operator} {pattern} ESCAPE {escape}"
+    result = _convert_as("postgres", sql)
+    # sqlglot writes NOT a SIMILAR TO ... (the same reading), as for any NOT SIMILAR TO.
+    expected = (
+        f"SELECT * FROM t WHERE NOT a SIMILAR TO {pattern} ESCAPE {escape}"
+        if operator == "NOT SIMILAR TO"
+        else sql
+    )
+    assert result.converted_sql == expected
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+def test_pg_like_escape_e_string_through_rewrites() -> None:
+    from dsql_migrator.core.models import SourceType
+
+    locked = _convert_as(
+        "postgres", r"SELECT * FROM t WHERE a LIKE E'a\\_b' ESCAPE E'\\' FOR SHARE"
+    )
+    assert locked.converted_sql == r"SELECT * FROM t WHERE a LIKE E'a\\_b' ESCAPE E'\\' FOR UPDATE"
+    assert [w.code for w in locked.warnings] == ["ROW_LOCK_REWRITTEN"]
+    pretty = QueryConverter(source_type=SourceType.POSTGRES).convert(
+        r"SELECT id FROM t WHERE a ILIKE E'a\\_b' ESCAPE E'\\'", pretty=True
+    )
+    assert "\n" in pretty.converted_sql
+    assert r"ILIKE E'a\\_b' ESCAPE E'\\'" in pretty.converted_sql
+    assert pretty.classification is Classification.AUTO
+
+
+@pytest.mark.parametrize(
+    "literal",
+    [
+        "E'a'\n'b'",
+        "E'x\\ty'\n'\\t'",
+        "E'a'\r\n'b'",
+        "E'a'\n\n   'b'\n'c'",
+        "U&'d\\0061t'\n'\\0061'",
+        "U&'d!0061t'\n'!0061' UESCAPE '!'",
+    ],
+)
+@pytest.mark.parametrize(
+    "template",
+    ["SELECT {}", "INSERT INTO t (a) VALUES ({})", "SELECT * FROM t WHERE s = {} AND x = 1"],
+)
+def test_pg_continued_escape_string_is_kept_with_its_line_break(
+    template: str, literal: str
+) -> None:
+    from dsql_migrator.core.models import SourceType
+
+    sql = template.format(literal)
+    result = _convert_as("postgres", sql)
+    assert result.converted_sql == sql
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+    # Pretty mode indents nested lines; the run's own lines keep their text.
+    pretty = QueryConverter(source_type=SourceType.POSTGRES).convert(sql, pretty=True)
+    assert literal in pretty.converted_sql
+    assert pretty.classification is Classification.AUTO
+
+
+def test_pg_continued_escape_string_parts_are_not_joined() -> None:
+    # PostgreSQL reads E'\x4' then '1' as chr(4) and '1' (two characters); joined, E'\x41'
+    # is the one character A.
+    result = _convert_as("postgres", "SELECT E'\\x4'\n'1'")
+    assert result.converted_sql == "SELECT E'\\x4'\n'1'"
+    assert "E'\\x41'" not in result.converted_sql
+    assert result.classification is Classification.AUTO
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT * FROM t WHERE d > '2024-01-'\n'01'", "SELECT * FROM t WHERE d > '2024-01-01'"),
+        ("INSERT INTO t (d) VALUES ('2024-01-'\n'01')", "INSERT INTO t (d) VALUES ('2024-01-01')"),
+        ("SELECT '{\"a\":'\n'1}'::jsonb", "SELECT CAST('{\"a\":1}' AS JSONB)"),
+        ("SELECT 'it''s'\n'ok'", "SELECT 'it''sok'"),
+        ("SELECT 'a'\n  'b'\n\t'c' FROM t", "SELECT 'abc' FROM t"),
+        ("SELECT 'a' -- c\n'b' AS x", "SELECT 'ab' AS x /* c */"),
+    ],
+)
+def test_pg_continued_plain_string_is_one_literal(sql: str, expected: str) -> None:
+    result = _convert_as("postgres", sql)
+    assert result.converted_sql == expected
+    assert "CONCAT" not in result.converted_sql
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT E'a' 'b'",  # one line: 42601 on PostgreSQL too
+        "SELECT 'a'\nE'b'",
+        "SELECT $$a$$\n'b'",
+        "SELECT E'a' -- c\n'b'",
+        "SELECT E'a'\n'x\\' , 'y'",  # PostgreSQL reads \' in the continued part as a quote
+        "SELECT N'a'\n'b'",
+        "SELECT B'1'\n'0'",
+        "SELECT X'1'\n'F'",
+    ],
+)
+def test_pg_strings_that_postgresql_does_not_continue_are_not_joined(sql: str) -> None:
+    result = _convert_as("postgres", sql)
+    assert result.converted_sql is None
+    assert result.classification is Classification.MANUAL
+    assert [w.code for w in result.warnings] == ["PARSE_ERROR"]
+
+
+def test_pg_same_line_and_block_comment_plain_strings_are_not_joined() -> None:
+    # Not a continuation in PostgreSQL (42601 there): never made the one string 'ab'.
+    for sql in ("SELECT 'a' 'b'", "SELECT 'a' /* c */\n'b'"):
+        result = _convert_as("postgres", sql)
+        assert result.converted_sql is not None and "'ab'" not in result.converted_sql
+
+
+# MySQL reads quoted strings next to each other as one string, with or without a line break
+# or a comment between them: they were written '2024-01-' || '01', text, so 42883 against a
+# date column on Aurora DSQL, graded Automatic.
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT 'a'\n'b'", "SELECT 'ab'"),
+        ("SELECT 'a' 'b' 'c'", "SELECT 'abc'"),
+        ("SELECT * FROM t WHERE d > '2024-01-' '01'", "SELECT * FROM t WHERE d > '2024-01-01'"),
+        ("INSERT INTO t (d) VALUES ('2024-01-'\n'01')", "INSERT INTO t (d) VALUES ('2024-01-01')"),
+        ("SELECT 'it''s' 'ok'", "SELECT 'it''sok'"),
+        ("SELECT 'it\\'s' \"ok\"", "SELECT 'it''sok'"),
+        ("SELECT 'a' /* c */ 'b' AS x", "SELECT 'ab' AS x /* c */"),
+        ("SELECT 'a' # c\n'b' AS x", "SELECT 'ab' AS x /* c */"),
+        ("SELECT DATE('2024-01-' '01')", "SELECT CAST('2024-01-01' AS DATE)"),
+    ],
+)
+def test_mysql_adjacent_strings_are_one_literal(sql: str, expected: str) -> None:
+    result = _convert_as("mysql", sql)
+    assert result.converted_sql == expected
+    assert "||" not in result.converted_sql
+    assert result.classification is Classification.AUTO
+    assert result.warnings == []
+
+
+def test_mysql_string_after_a_temporal_literal_and_escape_unchanged() -> None:
+    # DATE '...' takes one string: the next is an alias in MySQL, refused as before (not
+    # joined into DATE '2024-01-01d').
+    for sql in ("SELECT DATE '2024-01-01' 'd'", "SELECT TIMESTAMP '2024-01-01 10:00:00' 'd'"):
+        result = _convert_as("mysql", sql)
+        assert result.converted_sql is None
+        assert [w.code for w in result.warnings] == ["PARSE_ERROR"]
+    # A CONCAT call and an ESCAPE are not adjacent strings.
+    assert _convert_as("mysql", "SELECT CONCAT('a', 'b')").converted_sql == "SELECT 'a' || 'b'"
+    escaped = _convert_as("mysql", "SELECT * FROM t WHERE a LIKE 'a|_b' ESCAPE '|'")
+    assert escaped.converted_sql == "SELECT * FROM t WHERE CAST(a AS TEXT) LIKE 'a|_b' ESCAPE '|'"
+    assert escaped.classification is Classification.AUTO
+
+
 def test_mysql_backslash_string_is_not_written_as_an_e_string() -> None:
     result = _convert_as("mysql", r"SELECT 'a\\b'")
     assert result.converted_sql == r"SELECT 'a\b'"
@@ -1534,8 +1702,10 @@ def test_query_dialects_tokenize_as_their_base_dialects() -> None:
     def settings(klass: type) -> dict:
         return {name: getattr(klass, name) for name in dir(klass) if name.isupper()}
 
-    # MySQL's is the base tokenizer itself.
-    assert _MySqlQueryDialect.tokenizer_class is MYSQL_EXPRESSION_DIALECT.tokenizer_class
+    # MySQL's subclasses the base tokenizer (to join adjacent strings) with its settings.
+    mysql_tokenizer = _MySqlQueryDialect.tokenizer_class
+    assert issubclass(mysql_tokenizer, MYSQL_EXPRESSION_DIALECT.tokenizer_class)
+    assert settings(mysql_tokenizer) == settings(MYSQL_EXPRESSION_DIALECT.tokenizer_class)
     assert settings(_MySqlQueryDialect) == settings(MYSQL_EXPRESSION_DIALECT)
     # PostgreSQL's adds the U&'...' string: it keeps the base's byte-string escapes (an
     # undeclared subclass's would be reset to the plain-string ones), and the dialect

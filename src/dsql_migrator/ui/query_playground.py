@@ -284,8 +284,9 @@ def _pretty_sql(sql: str) -> str:
     The re-test turn is shown verbatim in the chat drawer, so a one-line rewritten
     query reads much better multi-lined. Uses ``sqlglot`` (already a dependency)
     with the Query Converter's PostgreSQL dialect (DSQL is PG-wire), which keeps an
-    escape string (``E'...'``) or a Unicode escape string (``U&'...'``) as written, so
-    the turn shows the query as it ran. Falls back to the original text
+    escape string (``E'...'``) or a Unicode escape string (``U&'...'``) as written (also
+    after ``ESCAPE`` and when continued on the next line), so the turn shows the query as
+    it ran. Falls back to the original text
     if parsing fails — never raises, since this is display polish, not correctness.
     """
     text = (sql or "").strip().rstrip(";")

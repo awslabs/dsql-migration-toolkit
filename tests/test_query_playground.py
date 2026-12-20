@@ -674,6 +674,15 @@ def test_pretty_sql_keeps_e_string() -> None:
     assert r"E'a\\b'" in turn
 
 
+def test_pretty_sql_reads_pg_escape_and_continuation() -> None:
+    # Refused by the parser, both were shown on one line as written: not pretty-printed.
+    from dsql_migrator.ui.query_playground import _pretty_sql
+
+    escaped = _pretty_sql(r"SELECT * FROM t WHERE a LIKE E'a\\_b' ESCAPE E'\\'")
+    assert "\n" in escaped and r"ESCAPE E'\\'" in escaped
+    assert _pretty_sql("SELECT E'a'\n'b' FROM t") == "SELECT\n  E'a'\n'b'\nFROM t"
+
+
 def test_retest_turn_includes_pretty_tested_query() -> None:
     # The turn should show the exact query it ran, pretty-printed in a ```sql block.
     turn = _build_retest_turn(
