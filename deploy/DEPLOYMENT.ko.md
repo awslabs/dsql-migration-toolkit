@@ -259,7 +259,7 @@ deploy/DEPLOYMENT.md("Deploy on ECS Fargate")를 따라 이 저장소의 ECS Far
 에이전트가 진짜 결정 몇 가지(internal vs 공개/Cognito, AI 보조 활성화 여부, 비용 승인)를
 제시하고 나머지는 모두 채웁니다. **승인하기 전에 에이전트가 해석한 파라미터 세트를 검토하세요** —
 에이전트가 내 자격증명으로 실행하는 AWS 작업의 책임은 나에게 있습니다. 나중에 정리하려면
-에이전트에게 *"`mysql-dsql-migrator` 스택을 삭제해줘"* 라고 말하면 [Teardown](#teardown) 절차를
+에이전트에게 *"`dsql-migration-toolkit` 스택을 삭제해줘"* 라고 말하면 [Teardown](#teardown) 절차를
 따릅니다.
 
 > 이것은 아래 두 수동 경로와 같은 `deploy/cloudformation.yaml`을 사용합니다 — 에이전트는
@@ -283,7 +283,7 @@ deploy/DEPLOYMENT.md("Deploy on ECS Fargate")를 따라 이 저장소의 ECS Far
 template**에서 **Upload a template file** → **Choose file** → 이 저장소의
 `deploy/cloudformation.yaml` 선택 → **Next**.
 
-**3. Specify stack details.** **Stack name**을 `mysql-dsql-migrator`로 지정한 뒤
+**3. Specify stack details.** **Stack name**을 `dsql-migration-toolkit`으로 지정한 뒤
 파라미터를 채웁니다. 폼은 네이티브 선택기라 ID를 타이핑하지 않고 **계정에서 골라**
 입력합니다.
 
@@ -422,6 +422,10 @@ export CERTIFICATE_ARN=$(deploy/create_test_cert.sh | sed -n 's/^CertificateArn=
 > `redirect_uri`의 호스트를 소문자로 변환해 보내는데 Cognito는 두 문자열을 정확히
 > 비교하기 때문입니다.
 
+이 가이드의 이전 버전으로 만든 앱 스택의 이름은 `mysql-dsql-migrator`(단일 EC2 호스트는
+`mysql-dsql-migrator-ec2`)이며 그대로 유지됩니다: CloudFormation은 스택 이름을 바꿀 수 없습니다.
+업데이트와 정리(teardown) 명령에는 내 스택의 이름을 쓰세요.
+
 이 템플릿은 CloudFormation의 인라인 업로드 한도(51,200바이트)를 초과해서, CLI가 이를 스테이징할
 S3 버킷이 필요합니다(콘솔은 이 문제를 자동으로 처리하므로 권장 경로인 이유이기도 합니다). 한 번만
 만들거나, 이 계정/리전에 이미 있는 버킷을 재사용하세요. 새 버킷에는 무작위 접미사를 붙이세요: 계정 ID와
@@ -445,7 +449,7 @@ echo "$TEMPLATE_BUCKET"  # 이름을 보관하세요: 이후 업데이트도 같
 aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCOUNT" \
   && aws cloudformation deploy \
   --template-file deploy/cloudformation.yaml \
-  --stack-name mysql-dsql-migrator \
+  --stack-name dsql-migration-toolkit \
   --region "$AWS_REGION" \
   --s3-bucket "$TEMPLATE_BUCKET" \
   --s3-prefix cfn-templates \
@@ -507,7 +511,7 @@ Cognito 필드 3개는 항상 함께 필요합니다 — 템플릿이 강제합�
 완료 후 출력 읽기:
 
 ```bash
-aws cloudformation describe-stacks --stack-name mysql-dsql-migrator \
+aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
   --region "$AWS_REGION" --query 'Stacks[0].Outputs' --output table
 ```
 
@@ -612,7 +616,7 @@ Fargate는 CPU와 메모리를 **독립적으로 못 고릅니다**: CPU 값마�
 ```bash
 aws elbv2 describe-load-balancers \
   --names "$(aws cloudformation describe-stack-resource \
-    --stack-name mysql-dsql-migrator --logical-resource-id LoadBalancer \
+    --stack-name dsql-migration-toolkit --logical-resource-id LoadBalancer \
     --query 'StackResourceDetail.PhysicalResourceId' --output text)" \
   --query 'LoadBalancers[0].[DNSName,CanonicalHostedZoneId]' --output text
 ```
@@ -631,7 +635,7 @@ Cognito를 켰을 때만(`EnableCognitoAuth=true`). 기본 `internal` ALB + Cogn
 **추가** 사용자를 만들려면 스택 출력 `CognitoUserPoolId`를 사용합니다:
 
 ```bash
-POOL_ID=$(aws cloudformation describe-stacks --stack-name mysql-dsql-migrator \
+POOL_ID=$(aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
   --query "Stacks[0].Outputs[?OutputKey=='CognitoUserPoolId'].OutputValue | [0]" \
   --output text)
 
@@ -660,7 +664,7 @@ aws ecs describe-services --cluster "$(... ClusterName ...)" \
   --query 'services[0].[status,desiredCount,runningCount]' --output text
 
 # 애플리케이션 로그 tail.
-aws logs tail /ecs/mysql-dsql-migrator-mysql-dsql-migrator --follow --region "$AWS_REGION"
+aws logs tail /ecs/dsql-migration-toolkit-mysql-dsql-migrator --follow --region "$AWS_REGION"
 ```
 
 그다음 허용 네트워크(`AllowedIngressCidr`) 안의 호스트에서 `https://AppDomainName/`을 엽니다.
@@ -686,6 +690,10 @@ Evaluation → Schema Conversion → Data Migration → Validation → Cut over)
 
 ### 새 이미지 버전으로 업데이트
 
+이 가이드의 이전 버전으로 만든 앱 스택의 이름은 `mysql-dsql-migrator`(단일 EC2 호스트는
+`mysql-dsql-migrator-ec2`)이며 그대로 유지됩니다: CloudFormation은 스택 이름을 바꿀 수 없습니다.
+업데이트와 정리(teardown) 명령에는 내 스택의 이름을 쓰세요.
+
 새 태그를 빌드·푸시한 뒤 새 `ContainerImageUri`로 재배포합니다. ECS가 태스크를 롤링 교체합니다.
 `$TEMPLATE_BUCKET`은 위 AWS CLI 배포 섹션에서 만든 스테이징 버킷이고(이 템플릿은 CloudFormation 인라인
 업로드 한도 51,200바이트를 초과합니다), 배포는 `head-bucket` 확인으로 이 계정이 그 버킷을 소유함이
@@ -701,7 +709,7 @@ docker push "$IMAGE_URI"
 aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCOUNT" \
   && aws cloudformation deploy \
   --template-file deploy/cloudformation.yaml \
-  --stack-name mysql-dsql-migrator --region "$AWS_REGION" \
+  --stack-name dsql-migration-toolkit --region "$AWS_REGION" \
   --s3-bucket "$TEMPLATE_BUCKET" \
   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
   --parameter-overrides ContainerImageUri=$IMAGE_URI
@@ -847,18 +855,24 @@ UI에서 AI를 켜고 **Verify AI access**를 실행하세요. 모델이 지금 
 >    실패(404 또는 403)하고 아무것도 삭제되지 않습니다:
 >    - `aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>-an" --expected-bucket-owner "<account>" && aws s3 rb "s3://mysql-dsql-migrator-plugins-<account>-<region>-an" --force --region "$AWS_REGION"`
 >    - `aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>" --expected-bucket-owner "<account>" && aws s3 rb "s3://mysql-dsql-migrator-plugins-<account>-<region>" --force --region "$AWS_REGION"`
-> 5. **잔여 확인** — `mysql-dsql-*` 또는 `dsql-cdc-*` CloudFormation 스택이 남지 않았는지
->    (`aws cloudformation list-stacks --query "StackSummaries[?(starts_with(StackName,\`mysql-dsql\`) || starts_with(StackName,\`dsql-cdc-\`)) && StackStatus!=\`DELETE_COMPLETE\`].StackName"`),
+> 5. **잔여 확인** — `mysql-dsql-*`, `dsql-migration-toolkit*` 또는 `dsql-cdc-*` CloudFormation 스택이 남지 않았는지
+>    (`aws cloudformation list-stacks --query "StackSummaries[?(starts_with(StackName,\`mysql-dsql\`) || starts_with(StackName,\`dsql-migration-toolkit\`) || starts_with(StackName,\`dsql-cdc-\`)) && StackStatus!=\`DELETE_COMPLETE\`].StackName"`),
 >    그리고 직접 만든 **Route 53** 레코드와 **CodeBuild 소스 S3 버킷**.
 
-헬퍼 스크립트 사용(스택을 삭제하고 대기; 기본적으로 ECR repo 유지):
+이 가이드의 이전 버전으로 만든 앱 스택의 이름은 `mysql-dsql-migrator`(단일 EC2 호스트는
+`mysql-dsql-migrator-ec2`)이며 그대로 유지됩니다: CloudFormation은 스택 이름을 바꿀 수 없습니다.
+업데이트와 정리(teardown) 명령에는 내 스택의 이름을 쓰세요.
+
+헬퍼 스크립트 사용(스택을 삭제하고 대기; 기본적으로 ECR repo 유지). 스택 이름을 지정해야 하며,
+리전에 그 이름의 스택이 없으면 스택을 삭제하지 않고 그렇다고 알립니다. 이때도 `DELETE_ECR=true`를
+주면 ECR repo는 삭제합니다:
 
 ```bash
 export AWS_REGION=us-east-1
 # 스택만 삭제:
-deploy/teardown.sh mysql-dsql-migrator
+deploy/teardown.sh dsql-migration-toolkit
 # ECR repo + 이미지도 제거:
-DELETE_ECR=true deploy/teardown.sh mysql-dsql-migrator
+DELETE_ECR=true deploy/teardown.sh dsql-migration-toolkit
 ```
 
 직접 만든 Route 53 레코드는 수동으로 제거해야 합니다.
@@ -1058,7 +1072,7 @@ ALB도 없습니다. UI에는 **SSM 포트포워드**로 접속합니다(호스�
 > [!WARNING]
 > 스택 이름은 **`dsql-cdc-` 또는 `mysql-dsql-cdc-`로 시작하면 안 됩니다**(두 접두사 모두 CDC 배포
 > 역할 범위에 들어감 — `dsql-cdc-*`는 기본 cdc-stack 계열, `mysql-dsql-cdc-*`는 아직 허용되는 레거시 계열).
-> `mysql-dsql-migrator-ec2`가 적절합니다.
+> `dsql-migration-toolkit-ec2`가 적절합니다.
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
@@ -1105,7 +1119,7 @@ deploy/DEPLOYMENT.md("Run on a single EC2 host")를 따라 이 저장소의 단�
    인라인 한도를 초과함), 그 버킷은 이름 끝에 무작위 접미사를 붙이고 `aws s3api head-bucket
    --expected-bucket-owner`로 이 계정 소유임을 먼저 확인해(아니면 멈춰);
    --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM를 사용해; 스택
-   이름은 mysql-dsql-migrator-ec2로(dsql-cdc- 또는 mysql-dsql-cdc-로 시작하면 안 됨).
+   이름은 dsql-migration-toolkit-ec2로(dsql-cdc- 또는 mysql-dsql-cdc-로 시작하면 안 됨).
    CREATE_COMPLETE를 기다린 뒤, UI에 SSM 포트포워드로 접속하는 방법을 알려줘.
 
 가드레일: 오직 단일 리전(DSQL 클러스터의 리전); 만들기 전에 read/describe; 기존 리소스를 절대
@@ -1113,7 +1127,7 @@ deploy/DEPLOYMENT.md("Run on a single EC2 host")를 따라 이 저장소의 단�
 ```
 
 **승인하기 전에 해석된 파라미터를 검토하세요** — 에이전트가 내 자격증명으로 실행하는 AWS 작업의
-책임은 나에게 있습니다. 나중에 정리하려면 에이전트에게 *"`mysql-dsql-migrator-ec2` 스택을
+책임은 나에게 있습니다. 나중에 정리하려면 에이전트에게 *"`dsql-migration-toolkit-ec2` 스택을
 삭제해줘"* 라고 말하면 [Teardown](#6-teardown) 절차를 따릅니다.
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
@@ -1123,7 +1137,7 @@ deploy/DEPLOYMENT.md("Run on a single EC2 host")를 따라 이 저장소의 단�
 템플릿을 업로드하고 안내형 폼을 채웁니다(`VpcId` / `HostSubnetId`는 네이티브 선택기; Console이
 템플릿을 대신 스테이징하므로 S3 버킷 불필요). 절차는 [옵션 B — AWS Console](#2-app-stack-배포)와
 동일합니다 — 이 템플릿을 고르고, 위의 EC2 파라미터를 입력하고, 스택 이름을
-`mysql-dsql-migrator-ec2`로 지정하면 됩니다.
+`dsql-migration-toolkit-ec2`로 지정하면 됩니다.
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
@@ -1163,7 +1177,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCOUNT" \
   && aws cloudformation deploy \
   --template-file deploy/cloudformation-ec2.yaml \
-  --stack-name mysql-dsql-migrator-ec2 \
+  --stack-name dsql-migration-toolkit-ec2 \
   --region "$AWS_REGION" \
   --s3-bucket "$TEMPLATE_BUCKET" \
   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
@@ -1269,7 +1283,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > 실행되는 동안 그 컴퓨터의 다른 프로그램도 읽을 수 있음):
 >
 > ```bash
-> SECRET_ARN=$(aws cloudformation describe-stack-resource --stack-name mysql-dsql-migrator-ec2 \
+> SECRET_ARN=$(aws cloudformation describe-stack-resource --stack-name dsql-migration-toolkit-ec2 \
 >   --logical-resource-id StorageSecret --region "$AWS_REGION" \
 >   --query StackResourceDetail.PhysicalResourceId --output text)
 > aws secretsmanager get-random-password --password-length 64 --exclude-punctuation \
@@ -1299,7 +1313,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 스택은 `HostInstanceId`와 바로 실행 가능한 `SsmPortForwardCommand`를 출력합니다:
 
 ```bash
-INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name mysql-dsql-migrator-ec2 \
+INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name dsql-migration-toolkit-ec2 \
   --region "$AWS_REGION" --query "Stacks[0].Outputs[?OutputKey=='HostInstanceId'].OutputValue" --output text)
 
 aws ssm start-session --target "$INSTANCE_ID" \
@@ -1327,14 +1341,18 @@ CDC가 커넥터를 만들기 전에 명확히 실패**(`CdcDeployError`)합니�
 
 ### 6. Teardown
 
+이 가이드의 이전 버전으로 만든 앱 스택의 이름은 `mysql-dsql-migrator`(단일 EC2 호스트는
+`mysql-dsql-migrator-ec2`)이며 그대로 유지됩니다: CloudFormation은 스택 이름을 바꿀 수 없습니다.
+업데이트와 정리(teardown) 명령에는 내 스택의 이름을 쓰세요.
+
 CDC를 배포했다면 **호스트가 살아 있는 동안 먼저** 제거하세요 — **Data Migration** 단계에서
 **Delete all CDC infrastructure**를 사용합니다. 이 삭제는 호스트의 앱에서 실행되므로, 호스트를 먼저
 지우면 cdc-stack을 손으로(`aws cloudformation delete-stack`) 지워야 합니다. 그다음 EC2 호스트를
 정리하세요:
 
 ```bash
-aws cloudformation delete-stack --stack-name mysql-dsql-migrator-ec2 --region "$AWS_REGION"
-aws cloudformation wait stack-delete-complete --stack-name mysql-dsql-migrator-ec2 --region "$AWS_REGION"
+aws cloudformation delete-stack --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
+aws cloudformation wait stack-delete-complete --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
 ```
 
 > [!WARNING]

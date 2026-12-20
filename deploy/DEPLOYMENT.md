@@ -272,7 +272,7 @@ if anything is ambiguous or a step fails.
 The agent surfaces the handful of real decisions (internal vs public/Cognito, whether
 to enable AI assist, cost acknowledgement) and fills in everything else. **Review the
 parameter set it resolves before you approve** — you own the AWS actions it runs on your
-credentials. To tear it down later, tell the agent *"delete the `mysql-dsql-migrator`
+credentials. To tear it down later, tell the agent *"delete the `dsql-migration-toolkit`
 stack"* and it follows [Teardown](#teardown).
 
 > This uses the same `deploy/cloudformation.yaml` as the two manual paths below — the
@@ -297,7 +297,7 @@ region as your Aurora DSQL cluster), then:
 **Specify template** choose **Upload a template file** → **Choose file** →
 select `deploy/cloudformation.yaml` from this repo → **Next**.
 
-**3. Specify stack details.** Set the **Stack name** to `mysql-dsql-migrator`,
+**3. Specify stack details.** Set the **Stack name** to `dsql-migration-toolkit`,
 then fill the parameters. The form uses native pickers, so you **select from
 your account** instead of typing ids.
 
@@ -450,6 +450,10 @@ export CERTIFICATE_ARN=$(deploy/create_test_cert.sh | sed -n 's/^CertificateArn=
 > it) only works when that DNS name is lower case, because the ALB sends the OAuth
 > `redirect_uri` with the host lower-cased and Cognito compares the two exactly.
 
+An app stack created from an earlier version of this guide is named `mysql-dsql-migrator`
+(`mysql-dsql-migrator-ec2` on a single EC2 host) and keeps that name: CloudFormation cannot
+rename a stack. Use your stack's name in the update and teardown commands.
+
 This template exceeds CloudFormation's 51,200-byte inline-upload limit, so the CLI
 needs an S3 bucket to stage it (the Console handles this invisibly — one reason
 it's the recommended path). Create one once, or reuse a bucket you already have
@@ -475,7 +479,7 @@ echo "$TEMPLATE_BUCKET"  # keep the name: a later update deploys from the same b
 aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCOUNT" \
   && aws cloudformation deploy \
   --template-file deploy/cloudformation.yaml \
-  --stack-name mysql-dsql-migrator \
+  --stack-name dsql-migration-toolkit \
   --region "$AWS_REGION" \
   --s3-bucket "$TEMPLATE_BUCKET" \
   --s3-prefix cfn-templates \
@@ -541,7 +545,7 @@ All three Cognito fields are required together — the template enforces it.
 Read the outputs after it completes:
 
 ```bash
-aws cloudformation describe-stacks --stack-name mysql-dsql-migrator \
+aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
   --region "$AWS_REGION" --query 'Stacks[0].Outputs' --output table
 ```
 
@@ -652,7 +656,7 @@ Create a Route 53 **alias A record** for `AppDomainName` targeting the ALB
 ```bash
 aws elbv2 describe-load-balancers \
   --names "$(aws cloudformation describe-stack-resource \
-    --stack-name mysql-dsql-migrator --logical-resource-id LoadBalancer \
+    --stack-name dsql-migration-toolkit --logical-resource-id LoadBalancer \
     --query 'StackResourceDetail.PhysicalResourceId' --output text)" \
   --query 'LoadBalancers[0].[DNSName,CanonicalHostedZoneId]' --output text
 ```
@@ -673,7 +677,7 @@ email + the temporary password, and set a new password when prompted.
 To add **more** users, use the `CognitoUserPoolId` stack output:
 
 ```bash
-POOL_ID=$(aws cloudformation describe-stacks --stack-name mysql-dsql-migrator \
+POOL_ID=$(aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
   --query "Stacks[0].Outputs[?OutputKey=='CognitoUserPoolId'].OutputValue | [0]" \
   --output text)
 
@@ -702,7 +706,7 @@ aws ecs describe-services --cluster "$(... ClusterName ...)" \
   --query 'services[0].[status,desiredCount,runningCount]' --output text
 
 # Tail application logs.
-aws logs tail /ecs/mysql-dsql-migrator-mysql-dsql-migrator --follow --region "$AWS_REGION"
+aws logs tail /ecs/dsql-migration-toolkit-mysql-dsql-migrator --follow --region "$AWS_REGION"
 ```
 
 Then open `https://AppDomainName/` from a host inside the allowed network
@@ -734,6 +738,10 @@ variables, but the Settings dialog is the intended path.
 
 ### Update to a new image version
 
+An app stack created from an earlier version of this guide is named `mysql-dsql-migrator`
+(`mysql-dsql-migrator-ec2` on a single EC2 host) and keeps that name: CloudFormation cannot
+rename a stack. Use your stack's name in the update and teardown commands.
+
 Build and push a new tag, then redeploy with the new `ContainerImageUri`. ECS
 performs a rolling replacement of the task. `$TEMPLATE_BUCKET` is the staging bucket from
 the AWS CLI deploy section above (the template exceeds the 51,200-byte CloudFormation
@@ -750,7 +758,7 @@ docker push "$IMAGE_URI"
 aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCOUNT" \
   && aws cloudformation deploy \
   --template-file deploy/cloudformation.yaml \
-  --stack-name mysql-dsql-migrator --region "$AWS_REGION" \
+  --stack-name dsql-migration-toolkit --region "$AWS_REGION" \
   --s3-bucket "$TEMPLATE_BUCKET" \
   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
   --parameter-overrides ContainerImageUri=$IMAGE_URI
@@ -916,19 +924,24 @@ account yet*, accept the agreement as above and verify again.
 >    deleted:
 >    - `aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>-an" --expected-bucket-owner "<account>" && aws s3 rb "s3://mysql-dsql-migrator-plugins-<account>-<region>-an" --force --region "$AWS_REGION"`
 >    - `aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>" --expected-bucket-owner "<account>" && aws s3 rb "s3://mysql-dsql-migrator-plugins-<account>-<region>" --force --region "$AWS_REGION"`
-> 5. **Verify nothing is left** — no `mysql-dsql-*` or `dsql-cdc-*` CloudFormation stacks remain
->    (`aws cloudformation list-stacks --query "StackSummaries[?(starts_with(StackName,\`mysql-dsql\`) || starts_with(StackName,\`dsql-cdc-\`)) && StackStatus!=\`DELETE_COMPLETE\`].StackName"`),
+> 5. **Verify nothing is left** — no `mysql-dsql-*`, `dsql-migration-toolkit*` or `dsql-cdc-*` CloudFormation stacks remain
+>    (`aws cloudformation list-stacks --query "StackSummaries[?(starts_with(StackName,\`mysql-dsql\`) || starts_with(StackName,\`dsql-migration-toolkit\`) || starts_with(StackName,\`dsql-cdc-\`)) && StackStatus!=\`DELETE_COMPLETE\`].StackName"`),
 >    plus any **Route 53** records and the **CodeBuild source S3 bucket** you created.
 
+An app stack created from an earlier version of this guide is named `mysql-dsql-migrator`
+(`mysql-dsql-migrator-ec2` on a single EC2 host) and keeps that name: CloudFormation cannot
+rename a stack. Use your stack's name in the update and teardown commands.
+
 Use the helper script (deletes the stack and waits; keeps the ECR repo by
-default):
+default). It needs the stack's name, and when no stack in the Region has that name it
+deletes no stack and says so; even then, `DELETE_ECR=true` still removes the ECR repo:
 
 ```bash
 export AWS_REGION=us-east-1
 # Delete the stack only:
-deploy/teardown.sh mysql-dsql-migrator
+deploy/teardown.sh dsql-migration-toolkit
 # Also remove the ECR repo + images:
-DELETE_ECR=true deploy/teardown.sh mysql-dsql-migrator
+DELETE_ECR=true deploy/teardown.sh dsql-migration-toolkit
 ```
 
 Route 53 records you created manually must be removed manually.
@@ -1171,7 +1184,7 @@ Template: **`deploy/cloudformation-ec2.yaml`**.
 > The stack name **must not start with `dsql-cdc-` or `mysql-dsql-cdc-`** (either
 > prefix falls inside the CDC deploy role's scope — `dsql-cdc-*` is the canonical
 > cdc-stack family and `mysql-dsql-cdc-*` is the still-accepted legacy family).
-> `mysql-dsql-migrator-ec2` is a good choice.
+> `dsql-migration-toolkit-ec2` is a good choice.
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
@@ -1220,7 +1233,7 @@ Steps:
    51,200-byte inline limit) in a bucket whose name ends in a random suffix, after
    `aws s3api head-bucket --expected-bucket-owner` confirms this account owns it (stop if
    it does not); use --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM;
-   name the stack mysql-dsql-migrator-ec2 (it must NOT start with dsql-cdc- or
+   name the stack dsql-migration-toolkit-ec2 (it must NOT start with dsql-cdc- or
    mysql-dsql-cdc-). Wait
    for CREATE_COMPLETE, then tell me how to reach the UI over an SSM port-forward.
 
@@ -1231,7 +1244,7 @@ if anything is ambiguous or a step fails.
 
 **Review the resolved parameters before you approve** — you own the AWS actions it runs
 on your credentials. To tear it down later, tell the agent *"delete the
-`mysql-dsql-migrator-ec2` stack"* and it follows [Teardown](#6-teardown).
+`dsql-migration-toolkit-ec2` stack"* and it follows [Teardown](#6-teardown).
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
@@ -1240,7 +1253,7 @@ on your credentials. To tear it down later, tell the agent *"delete the
 Upload the template and fill the guided form (native pickers for `VpcId` /
 `HostSubnetId`; the Console stages the template for you, so no S3 bucket is needed). The
 steps match [Option B — AWS Console](#2-deploy-the-app-stack) above — just pick this
-template, enter the EC2 parameters above, and name the stack `mysql-dsql-migrator-ec2`.
+template, enter the EC2 parameters above, and name the stack `dsql-migration-toolkit-ec2`.
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
@@ -1280,7 +1293,7 @@ The deploy repeats the `head-bucket` check and runs only if it succeeds:
 aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCOUNT" \
   && aws cloudformation deploy \
   --template-file deploy/cloudformation-ec2.yaml \
-  --stack-name mysql-dsql-migrator-ec2 \
+  --stack-name dsql-migration-toolkit-ec2 \
   --region "$AWS_REGION" \
   --s3-bucket "$TEMPLATE_BUCKET" \
   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
@@ -1394,7 +1407,7 @@ the in-process seed), then starts the service. Progress is in
 > machine can read while the command runs):
 >
 > ```bash
-> SECRET_ARN=$(aws cloudformation describe-stack-resource --stack-name mysql-dsql-migrator-ec2 \
+> SECRET_ARN=$(aws cloudformation describe-stack-resource --stack-name dsql-migration-toolkit-ec2 \
 >   --logical-resource-id StorageSecret --region "$AWS_REGION" \
 >   --query StackResourceDetail.PhysicalResourceId --output text)
 > aws secretsmanager get-random-password --password-length 64 --exclude-punctuation \
@@ -1425,7 +1438,7 @@ the in-process seed), then starts the service. Progress is in
 The stack outputs `HostInstanceId` and a ready-to-run `SsmPortForwardCommand`:
 
 ```bash
-INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name mysql-dsql-migrator-ec2 \
+INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name dsql-migration-toolkit-ec2 \
   --region "$AWS_REGION" --query "Stacks[0].Outputs[?OutputKey=='HostInstanceId'].OutputValue" --output text)
 
 aws ssm start-session --target "$INSTANCE_ID" \
@@ -1454,14 +1467,18 @@ before creating any connector** (`CdcDeployError`) — never a silent gap.
 
 ### 6. Teardown
 
+An app stack created from an earlier version of this guide is named `mysql-dsql-migrator`
+(`mysql-dsql-migrator-ec2` on a single EC2 host) and keeps that name: CloudFormation cannot
+rename a stack. Use your stack's name in the update and teardown commands.
+
 If you deployed CDC, remove it **first, while the host is still running** — on the
 **Data Migration** step, use **Delete all CDC infrastructure**. That teardown runs from
 the app on the host, so deleting the host first leaves you to remove the cdc-stack by
 hand (`aws cloudformation delete-stack`). Then tear down the EC2 host:
 
 ```bash
-aws cloudformation delete-stack --stack-name mysql-dsql-migrator-ec2 --region "$AWS_REGION"
-aws cloudformation wait stack-delete-complete --stack-name mysql-dsql-migrator-ec2 --region "$AWS_REGION"
+aws cloudformation delete-stack --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
+aws cloudformation wait stack-delete-complete --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
 ```
 
 > [!WARNING]

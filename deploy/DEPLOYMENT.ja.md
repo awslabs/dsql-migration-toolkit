@@ -271,7 +271,7 @@ app-stack（deploy/cloudformation.yaml）を私の AWS アカウントにデプ�
 エージェントは数点の本当の判断（internal か 公開/Cognito か、AI assist を有効にするか、
 コストの承認）を提示し、それ以外はすべて埋めます。**承認する前に、エージェントが解決した
 パラメータセットを確認してください** — エージェントがあなたの認証情報で実行する AWS の
-操作は、あなたの責任です。後で解体するには、エージェントに *「`mysql-dsql-migrator`
+操作は、あなたの責任です。後で解体するには、エージェントに *「`dsql-migration-toolkit`
 スタックを削除して」* と伝えれば、[Teardown](#teardown) に従います。
 
 > これは下の 2 つの手動経路と同じ `deploy/cloudformation.yaml` を使います — エージェントは
@@ -296,7 +296,7 @@ app-stack（deploy/cloudformation.yaml）を私の AWS アカウントにデプ�
 **Specify template** の下で **Upload a template file** → **Choose file** →
 このリポジトリの `deploy/cloudformation.yaml` を選択 → **Next**。
 
-**3. Specify stack details。** **Stack name** を `mysql-dsql-migrator` に設定し、
+**3. Specify stack details。** **Stack name** を `dsql-migration-toolkit` に設定し、
 続いてパラメータを入力します。フォームはネイティブのピッカーを備えているため、
 id を入力する代わりに**ご自身のアカウントから選択**します。
 
@@ -448,6 +448,10 @@ export CERTIFICATE_ARN=$(deploy/create_test_cert.sh | sed -n 's/^CertificateArn=
 > この DNS 名が小文字のときのみ動作します。ALB が OAuth `redirect_uri` のホストを
 > 小文字に変換して送信する一方、Cognito は 2 つの文字列を厳密に比較するためです。
 
+このガイドの以前のバージョンで作成したアプリスタックの名前は `mysql-dsql-migrator`(シングル EC2
+ホストでは `mysql-dsql-migrator-ec2`)のままです: CloudFormation はスタック名を変更できません。
+更新と解体のコマンドでは、ご自身のスタック名を使ってください。
+
 このテンプレートは CloudFormation のインライン アップロード上限(51,200 バイト)を超えて
 いるため、CLI がステージング用の S3 バケットを必要とします(Console はこれを裏側で
 自動的に処理するため、推奨パスになっています)。一度だけ作成するか、この
@@ -473,7 +477,7 @@ echo "$TEMPLATE_BUCKET"  # 名前を控えてください: 後の更新も同じ
 aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCOUNT" \
   && aws cloudformation deploy \
   --template-file deploy/cloudformation.yaml \
-  --stack-name mysql-dsql-migrator \
+  --stack-name dsql-migration-toolkit \
   --region "$AWS_REGION" \
   --s3-bucket "$TEMPLATE_BUCKET" \
   --s3-prefix cfn-templates \
@@ -540,7 +544,7 @@ Cognito の 3 つのフィールドは常にセットで必要です — テン�
 完了後、出力を読み取ります:
 
 ```bash
-aws cloudformation describe-stacks --stack-name mysql-dsql-migrator \
+aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
   --region "$AWS_REGION" --query 'Stacks[0].Outputs' --output table
 ```
 
@@ -650,7 +654,7 @@ Fargate では CPU とメモリを**独立に選べません**: CPU 値ごとに
 ```bash
 aws elbv2 describe-load-balancers \
   --names "$(aws cloudformation describe-stack-resource \
-    --stack-name mysql-dsql-migrator --logical-resource-id LoadBalancer \
+    --stack-name dsql-migration-toolkit --logical-resource-id LoadBalancer \
     --query 'StackResourceDetail.PhysicalResourceId' --output text)" \
   --query 'LoadBalancers[0].[DNSName,CanonicalHostedZoneId]' --output text
 ```
@@ -671,7 +675,7 @@ Cognito を使わない場合はスキップします。
 **追加**のユーザーを作成するには、スタック出力 `CognitoUserPoolId` を使います:
 
 ```bash
-POOL_ID=$(aws cloudformation describe-stacks --stack-name mysql-dsql-migrator \
+POOL_ID=$(aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
   --query "Stacks[0].Outputs[?OutputKey=='CognitoUserPoolId'].OutputValue | [0]" \
   --output text)
 
@@ -700,7 +704,7 @@ aws ecs describe-services --cluster "$(... ClusterName ...)" \
   --query 'services[0].[status,desiredCount,runningCount]' --output text
 
 # アプリケーションログを tail します。
-aws logs tail /ecs/mysql-dsql-migrator-mysql-dsql-migrator --follow --region "$AWS_REGION"
+aws logs tail /ecs/dsql-migration-toolkit-mysql-dsql-migrator --follow --region "$AWS_REGION"
 ```
 
 次に、許可されたネットワーク（`AllowedIngressCidr`）内のホストから
@@ -732,6 +736,10 @@ Schema Conversion → Data Migration → Validation → Cut over）に移動す�
 
 ### 新しいイメージバージョンへの更新
 
+このガイドの以前のバージョンで作成したアプリスタックの名前は `mysql-dsql-migrator`(シングル EC2
+ホストでは `mysql-dsql-migrator-ec2`)のままです: CloudFormation はスタック名を変更できません。
+更新と解体のコマンドでは、ご自身のスタック名を使ってください。
+
 新しいタグをビルドしてプッシュし、新しい `ContainerImageUri` で再デプロイします。
 ECS はタスクのローリング置き換えを実行します。`$TEMPLATE_BUCKET` は上の AWS CLI デプロイのセクションで
 作成したステージング用バケットで（このテンプレートは CloudFormation のインラインアップロード上限
@@ -748,7 +756,7 @@ docker push "$IMAGE_URI"
 aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCOUNT" \
   && aws cloudformation deploy \
   --template-file deploy/cloudformation.yaml \
-  --stack-name mysql-dsql-migrator --region "$AWS_REGION" \
+  --stack-name dsql-migration-toolkit --region "$AWS_REGION" \
   --s3-bucket "$TEMPLATE_BUCKET" \
   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
   --parameter-overrides ContainerImageUri=$IMAGE_URI
@@ -914,20 +922,25 @@ yet* で拒否された場合は、上記のとおり契約を承諾してから
 >    403）、何も削除されません:
 >    - `aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>-an" --expected-bucket-owner "<account>" && aws s3 rb "s3://mysql-dsql-migrator-plugins-<account>-<region>-an" --force --region "$AWS_REGION"`
 >    - `aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>" --expected-bucket-owner "<account>" && aws s3 rb "s3://mysql-dsql-migrator-plugins-<account>-<region>" --force --region "$AWS_REGION"`
-> 5. **何も残っていないことを確認** — `mysql-dsql-*` または `dsql-cdc-*` の CloudFormation
+> 5. **何も残っていないことを確認** — `mysql-dsql-*`、`dsql-migration-toolkit*` または `dsql-cdc-*` の CloudFormation
 >    スタックが残っていないこと
->    （`aws cloudformation list-stacks --query "StackSummaries[?(starts_with(StackName,\`mysql-dsql\`) || starts_with(StackName,\`dsql-cdc-\`)) && StackStatus!=\`DELETE_COMPLETE\`].StackName"`）、
+>    （`aws cloudformation list-stacks --query "StackSummaries[?(starts_with(StackName,\`mysql-dsql\`) || starts_with(StackName,\`dsql-migration-toolkit\`) || starts_with(StackName,\`dsql-cdc-\`)) && StackStatus!=\`DELETE_COMPLETE\`].StackName"`）、
 >    加えて、作成したすべての **Route 53** レコードと **CodeBuild ソース S3 バケット**。
 
+このガイドの以前のバージョンで作成したアプリスタックの名前は `mysql-dsql-migrator`(シングル EC2
+ホストでは `mysql-dsql-migrator-ec2`)のままです: CloudFormation はスタック名を変更できません。
+更新と解体のコマンドでは、ご自身のスタック名を使ってください。
+
 ヘルパースクリプトを使用します（スタックを削除して待機します。デフォルトでは ECR
-リポジトリを保持します）:
+リポジトリを保持します）。スタック名の指定が必要で、リージョンにその名前のスタックがなければ
+スタックを削除せずにそう表示します。その場合も、`DELETE_ECR=true` を付ければ ECR リポジトリは削除します:
 
 ```bash
 export AWS_REGION=us-east-1
 # スタックのみ削除:
-deploy/teardown.sh mysql-dsql-migrator
+deploy/teardown.sh dsql-migration-toolkit
 # ECR リポジトリ + イメージも削除:
-DELETE_ECR=true deploy/teardown.sh mysql-dsql-migrator
+DELETE_ECR=true deploy/teardown.sh dsql-migration-toolkit
 ```
 
 手動で作成した Route 53 レコードは手動で削除する必要があります。
@@ -1156,7 +1169,7 @@ ECR も ALB もありません。UI には **SSM ポートフォワード**で�
 > [!WARNING]
 > スタック名は **`dsql-cdc-` または `mysql-dsql-cdc-` で始めてはいけません**（どちらの接頭辞も CDC
 > デプロイロールのスコープに入ります — `dsql-cdc-*` は標準の cdc-stack 系列、`mysql-dsql-cdc-*`
-> は引き続き受け付けられるレガシー系列です）。`mysql-dsql-migrator-ec2` が適切です。
+> は引き続き受け付けられるレガシー系列です）。`dsql-migration-toolkit-ec2` が適切です。
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
@@ -1203,7 +1216,7 @@ app-stack（deploy/cloudformation-ec2.yaml）を私の AWS アカウントにデ
    51,200 バイトのインライン上限を超えるため）。そのバケットは名前の末尾にランダムなサフィックスを
    付け、先に `aws s3api head-bucket --expected-bucket-owner` でこのアカウントの所有であることを
    確認する（違えば止まる）; --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM を
-   使う; スタック名は mysql-dsql-migrator-ec2 にする（dsql-cdc- または mysql-dsql-cdc- で始めてはいけない）。
+   使う; スタック名は dsql-migration-toolkit-ec2 にする（dsql-cdc- または mysql-dsql-cdc- で始めてはいけない）。
    CREATE_COMPLETE を待ってから、SSM ポートフォワードで UI に到達する方法を私に伝える。
 
 ガードレール: リージョンは 1 つだけ（DSQL クラスターのもの）; 作成する前に read/describe する;
@@ -1212,7 +1225,7 @@ app-stack（deploy/cloudformation-ec2.yaml）を私の AWS アカウントにデ
 ```
 
 **承認する前に、解決されたパラメータを確認してください** — エージェントがあなたの認証情報で実行
-する AWS の操作は、あなたの責任です。後で解体するには、エージェントに *「`mysql-dsql-migrator-ec2`
+する AWS の操作は、あなたの責任です。後で解体するには、エージェントに *「`dsql-migration-toolkit-ec2`
 スタックを削除して」* と伝えれば、[Teardown](#6-teardown) に従います。
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
@@ -1222,7 +1235,7 @@ app-stack（deploy/cloudformation-ec2.yaml）を私の AWS アカウントにデ
 テンプレートをアップロードしてガイド付きフォームを入力します（`VpcId` / `HostSubnetId` は
 ネイティブピッカー。Console がテンプレートをステージングするため、S3 バケットは不要）。手順は
 [オプション B — AWS Console](#2-app-stack-のデプロイ) と同じです — このテンプレートを選び、上記の
-EC2 パラメータを入力し、スタック名を `mysql-dsql-migrator-ec2` にするだけです。
+EC2 パラメータを入力し、スタック名を `dsql-migration-toolkit-ec2` にするだけです。
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
@@ -1262,7 +1275,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCOUNT" \
   && aws cloudformation deploy \
   --template-file deploy/cloudformation-ec2.yaml \
-  --stack-name mysql-dsql-migrator-ec2 \
+  --stack-name dsql-migration-toolkit-ec2 \
   --region "$AWS_REGION" \
   --s3-bucket "$TEMPLATE_BUCKET" \
   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
@@ -1373,7 +1386,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > コマンドの実行中、そのマシンの他のプログラムからも読めます）:
 >
 > ```bash
-> SECRET_ARN=$(aws cloudformation describe-stack-resource --stack-name mysql-dsql-migrator-ec2 \
+> SECRET_ARN=$(aws cloudformation describe-stack-resource --stack-name dsql-migration-toolkit-ec2 \
 >   --logical-resource-id StorageSecret --region "$AWS_REGION" \
 >   --query StackResourceDetail.PhysicalResourceId --output text)
 > aws secretsmanager get-random-password --password-length 64 --exclude-punctuation \
@@ -1403,7 +1416,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 スタックは `HostInstanceId` とすぐ実行できる `SsmPortForwardCommand` を出力します:
 
 ```bash
-INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name mysql-dsql-migrator-ec2 \
+INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name dsql-migration-toolkit-ec2 \
   --region "$AWS_REGION" --query "Stacks[0].Outputs[?OutputKey=='HostInstanceId'].OutputValue" --output text)
 
 aws ssm start-session --target "$INSTANCE_ID" \
@@ -1432,14 +1445,18 @@ CDC ではホストが Kafka をインプロセスでシードするため、MSK
 
 ### 6. Teardown
 
+このガイドの以前のバージョンで作成したアプリスタックの名前は `mysql-dsql-migrator`(シングル EC2
+ホストでは `mysql-dsql-migrator-ec2`)のままです: CloudFormation はスタック名を変更できません。
+更新と解体のコマンドでは、ご自身のスタック名を使ってください。
+
 CDC をデプロイした場合は、**ホストが稼働しているうちに先に**削除してください — **Data Migration**
 ステップで **Delete all CDC infrastructure** を使います。この削除はホスト上のアプリから実行される
 ため、先にホストを削除すると cdc-stack を手動（`aws cloudformation delete-stack`）で削除することに
 なります。その後、EC2 ホストを解体します:
 
 ```bash
-aws cloudformation delete-stack --stack-name mysql-dsql-migrator-ec2 --region "$AWS_REGION"
-aws cloudformation wait stack-delete-complete --stack-name mysql-dsql-migrator-ec2 --region "$AWS_REGION"
+aws cloudformation delete-stack --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
+aws cloudformation wait stack-delete-complete --stack-name dsql-migration-toolkit-ec2 --region "$AWS_REGION"
 ```
 
 > [!WARNING]

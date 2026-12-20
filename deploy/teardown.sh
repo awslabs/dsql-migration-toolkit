@@ -3,22 +3,35 @@
 # Tear down the app-stack and (optionally) the ECR repository.
 #
 # Usage:
-#   AWS_REGION=us-east-1 deploy/teardown.sh [STACK_NAME]
+#   AWS_REGION=us-east-1 deploy/teardown.sh <STACK_NAME>
 #
 # Environment variables:
 #   AWS_REGION   AWS region (required; or configure a default region).
-#   STACK_NAME   CloudFormation stack name (default: arg $1, else mysql-dsql-migrator).
+#   STACK_NAME   CloudFormation stack name, when no argument names it. Required: an app
+#                stack from an earlier version of the deployment guide is named
+#                mysql-dsql-migrator, a new one dsql-migration-toolkit.
 #   ECR_REPO     ECR repository name (default: mysql-dsql-migrator).
 #   DELETE_ECR   When 'true', also delete the ECR repository and its images.
 #                Default 'false' (images are kept; the repo is not in the stack).
+#
+# A stack that does not exist in the region is not deleted (CloudFormation's delete and
+# its waiter both succeed for a name no stack has): the script says so and exits non-zero,
+# or, with DELETE_ECR=true, goes on to delete the ECR repository.
 #
 # Route 53 records created manually are NOT removed by this script.
 
 set -euo pipefail
 
-STACK_NAME="${1:-${STACK_NAME:-mysql-dsql-migrator}}"
+STACK_NAME="${1:-${STACK_NAME:-}}"
 : "${ECR_REPO:=mysql-dsql-migrator}"
 : "${DELETE_ECR:=false}"
+
+if [ -z "${STACK_NAME}" ]; then
+  echo "usage: AWS_REGION=<region> deploy/teardown.sh <stack-name>" >&2
+  echo "error: name the app stack to delete. An app stack from an earlier version of the" >&2
+  echo "       deployment guide is named mysql-dsql-migrator; nothing was deleted." >&2
+  exit 2
+fi
 
 REGION="${AWS_REGION:-$(aws configure get region || true)}"
 if [ -z "${REGION}" ]; then
@@ -26,11 +39,33 @@ if [ -z "${REGION}" ]; then
   exit 1
 fi
 
-echo "==> Deleting stack ${STACK_NAME} in ${REGION}"
-aws cloudformation delete-stack --stack-name "${STACK_NAME}" --region "${REGION}"
-echo "==> Waiting for stack deletion to complete"
-aws cloudformation wait stack-delete-complete --stack-name "${STACK_NAME}" --region "${REGION}"
-echo "==> Stack deleted."
+STACK_FOUND=true
+if ! DESCRIBE_ERROR=$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" \
+    --region "${REGION}" --query 'Stacks[0].StackName' --output text 2>&1 >/dev/null); then
+  case "${DESCRIBE_ERROR}" in
+    *"does not exist"*)
+      STACK_FOUND=false ;;
+    *)
+      echo "${DESCRIBE_ERROR}" >&2
+      echo "error: could not read stack ${STACK_NAME} in ${REGION}: nothing deleted." >&2
+      exit 1 ;;
+  esac
+fi
+
+if [ "${STACK_FOUND}" = "true" ]; then
+  echo "==> Deleting stack ${STACK_NAME} in ${REGION}"
+  aws cloudformation delete-stack --stack-name "${STACK_NAME}" --region "${REGION}"
+  echo "==> Waiting for stack deletion to complete"
+  aws cloudformation wait stack-delete-complete --stack-name "${STACK_NAME}" --region "${REGION}"
+  echo "==> Stack deleted."
+elif [ "${DELETE_ECR}" = "true" ]; then
+  echo "==> Stack ${STACK_NAME} not found in ${REGION}: no stack deleted."
+else
+  echo "error: stack ${STACK_NAME} not found in ${REGION}: nothing deleted." >&2
+  echo "       Check the stack name and AWS_REGION. An app stack from an earlier version of" >&2
+  echo "       the deployment guide is named mysql-dsql-migrator." >&2
+  exit 1
+fi
 
 if [ "${DELETE_ECR}" = "true" ]; then
   echo "==> Deleting ECR repository ${ECR_REPO} (and all images)"
