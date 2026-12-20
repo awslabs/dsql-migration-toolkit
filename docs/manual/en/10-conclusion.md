@@ -81,12 +81,12 @@ Full Load alone is simpler and cheaper.
 
 ## 10.3 The cut-over: switching your application to DSQL
 
-"Cut over" is the final workflow step and the moment your application stops using MySQL
-and starts using Aurora DSQL. It is the one step the tool does **not** do for you — it
-proves the target is correct and gives you a gapless replication stream, but *when* and
-*how* you repoint your application is an operational decision only you can make. The UI
-shows the matching runbook on the **Cut over** step once Validation is a clean MATCH (and,
-for CDC, the dead-letter check in
+"Cut over" is the final workflow step and the moment your application stops using the
+source database and starts using Aurora DSQL. It is the one step the tool does **not** do
+for you — it proves the target is correct and gives you a gapless replication stream, but
+*when* and *how* you repoint your application is an operational decision only you can
+make. The UI shows the matching runbook on the **Cut over** step once Validation is a
+clean MATCH (and, for CDC, the dead-letter check in
 [§5.5](05-validation.md#55-cdc-dead-letters-and-cut-over) and the source schema re-check
 in [§5.7](05-validation.md#57-source-schema-changes-and-cut-over) clear); below is the
 same guidance for each path, plus one task the screen does not list: re-creating the
@@ -98,7 +98,7 @@ Use this when a brief write-freeze is acceptable. There is no streaming, so the 
 lasts the length of the load + validation.
 
 1. **Freeze writes on the source** — put the application in maintenance / read-only mode
-   so no new rows are written to MySQL. (The tool keeps the source read-only; *your
+   so no new rows are written to the source. (The tool keeps the source read-only; *your
    application* is what must stop writing.)
 2. **Re-run Full Load choosing "Drop & reload"** if the source took writes since the
    snapshot (the default *Append* only adds missing rows and applies no update or delete
@@ -125,15 +125,15 @@ lasts the length of the load + validation.
 
 ### Full Load + CDC (near-zero-downtime)
 
-CDC keeps DSQL converging while the application keeps writing to MySQL, so the freeze
-shrinks to just the final drain + smoke test.
+CDC keeps DSQL converging while the application keeps writing to the source, so the
+freeze shrinks to just the final drain + smoke test.
 
 1. **Let CDC catch up** until replication lag is at/near zero.
 2. **Freeze writes on the source** (brief read-only / maintenance mode).
 3. **Wait for the final drain** — let CDC apply the last in-flight changes until lag is
    zero again, and at least 5 minutes after the last source write: a change waiting on a
    unique index is held that long before it is applied or dead-lettered, and its lag can
-   take a minute or two to show. MySQL and DSQL now hold the same rows.
+   take a minute or two to show. The source and DSQL now hold the same rows.
 4. **Re-run Validation** for the final go/no-go; cut over only on a clean MATCH. Tables
    with dead-lettered CDC changes are compared by CHECKSUM automatically, and before it
    opens Cut over re-reads the dead-letter queue
@@ -183,9 +183,9 @@ shrinks to just the final drain + smoke test.
 ### Rollback anchor
 
 Decide your rollback rule *before* you cut over. Until you've signed off on DSQL, keep the
-MySQL source **frozen (read-only), not dropped**. Before you repoint, rollback is trivial
-— the source is untouched and still authoritative. After the application writes to DSQL,
-those new rows live **only** on DSQL (this tool replicates MySQL → DSQL, **not** the
+source **frozen (read-only), not dropped**. Before you repoint, rollback is trivial — the
+source is untouched and still authoritative. After the application writes to DSQL, those
+new rows live **only** on DSQL (this tool replicates the source → DSQL, **not** the
 reverse), so rolling back then means reconciling them yourself first. Turn on
 point-in-time recovery for the Aurora DSQL cluster before you repoint (it is off by
 default, and its recovery window starts when you turn it on), or back the cluster up with
@@ -196,9 +196,11 @@ on Aurora DSQL, but it does not take you back to the source.
 
 ## 10.4 Principles the tool follows (so you can trust the verdicts)
 
-- **Source is read-only.** The tool never writes your MySQL source's data; its one
-  statement beyond reads is the `FLUSH BINARY LOGS` a Full load + CDC run issues when the
-  source does not run `gtid_mode=ON` (Chapter 3 §3.5).
+- **Source is read-only.** The tool never writes your source's data; beyond reads it runs
+  only what CDC needs ([§1.1](01-setup.md#11-prerequisites)): on MySQL, the
+  `FLUSH BINARY LOGS` a Full load + CDC run issues when the source does not run
+  `gtid_mode=ON`; on PostgreSQL, the replication slot and publication it creates for CDC
+  and drops at teardown, and `REPLICA IDENTITY FULL` on a table whose CDC key changed.
 - **Loud over silent.** It refuses to corrupt data quietly — a value it can't represent
   stops the table visibly; an incomplete load is never reported as success.
 - **Idempotent and resumable.** Re-running a Full Load batch or replaying CDC never

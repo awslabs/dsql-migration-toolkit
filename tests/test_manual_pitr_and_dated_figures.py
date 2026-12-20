@@ -15,6 +15,10 @@
   and 7.5) says so, and so does every README line that gives it (the Settings and config
   texts are pinned in tests/test_p3_in_flight_caps.py).
 
+v0.1.595 D3: chapter 10's cut-over runbooks and rollback anchor say "the source", since a
+PostgreSQL source follows the same steps (only the foreign-key bullet is MySQL-only), and
+10.4's read-only principle names what CDC runs on a PostgreSQL source too.
+
 Fact pins over the flattened text (ja's has no spaces), so a re-wrap does not break them.
 """
 
@@ -74,6 +78,69 @@ def test_the_rollback_anchor_and_faq_q28_say_to_turn_on_point_in_time_recovery(l
     for where, text in (("10.3", _rollback_anchor(lang)), ("Q28", _faq_q28(lang))):
         for fact in _PITR[lang]:
             assert _has(lang, text, fact), (lang, where, fact)
+
+
+# 10.3's one bullet that is about a MySQL source only, in every language.
+_MYSQL_ONLY_BULLET = "- **I've cut over**"
+_ONE_WAY = {"en": "this tool replicates the source → DSQL", "ko": "이 도구는 소스 → DSQL 단방향 복제",
+            "ja": "このツールはソース → DSQL のレプリケーション"}
+
+
+def _section_10_3_lines(lang: str) -> list:
+    text = (MANUAL / lang / "10-conclusion.md").read_text(encoding="utf-8")
+    return text.split("\n## 10.3", 1)[1].split("\n## 10.4", 1)[0].splitlines()
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_cut_over_runbooks_say_the_source_for_either_engine(lang) -> None:
+    # FAILS WITHOUT THE FIX: 10.3's intro, both runbooks and the rollback anchor said
+    # "MySQL" for the source, though a PostgreSQL source follows the same steps.
+    lines = _section_10_3_lines(lang)
+    (start,) = [i for i, line in enumerate(lines) if line.lstrip().startswith(_MYSQL_ONLY_BULLET)]
+    end = start + 1
+    while end < len(lines) and lines[end].strip() and not re.match(r"\s*(- |\d+\. )", lines[end]):
+        end += 1
+    assert "MySQL" in " ".join(lines[start:end]), lang
+    rest = lines[:start] + lines[end:]
+    assert [line for line in rest if "MySQL" in line] == [], lang
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_rollback_anchor_names_no_engine(lang) -> None:
+    # FAILS WITHOUT THE FIX: "keep the MySQL source frozen" and "replicates MySQL → DSQL".
+    # (Its point-in-time recovery facts are pinned above.)
+    anchor = _rollback_anchor(lang)
+    assert "MySQL" not in anchor, lang
+    assert _has(lang, anchor, _ONE_WAY[lang]), lang
+
+
+_READ_ONLY = {"en": "**Source is read-only.**", "ko": "**소스는 읽기 전용.**",
+              "ja": "**ソースは読み取り専用。**"}
+_STALE_READ_ONLY = {"en": "your MySQL source", "ko": "MySQL 소스", "ja": "MySQL ソース"}
+_SETUP_ANCHOR = {"en": "(01-setup.md#11-prerequisites)", "ko": "(01-setup.md#11-사전-요구사항)",
+                 "ja": "(01-setup.md#11-前提条件)"}
+_PG_SOURCE_WRITES = {
+    "en": ("on PostgreSQL, the replication slot and publication", "drops at teardown",
+           "`REPLICA IDENTITY FULL` on a table whose CDC key changed"),
+    "ko": ("PostgreSQL에서는", "복제 슬롯과 publication", "teardown 시 삭제",
+           "CDC 키가 바뀐 테이블에 설정하는 `REPLICA IDENTITY FULL`"),
+    "ja": ("PostgreSQL では", "レプリケーションスロットと publication", "teardown 時に削除",
+           "CDC キーが変わったテーブルに設定する `REPLICA IDENTITY FULL`"),
+}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_the_read_only_principle_names_what_cdc_runs_on_either_source(lang) -> None:
+    # FAILS WITHOUT THE FIX: 10.4 said the tool never writes "your MySQL source's data" and
+    # that its one statement beyond reads is MySQL's FLUSH BINARY LOGS, leaving out the
+    # replication slot and publication PostgreSQL CDC creates on the source.
+    raw = (MANUAL / lang / "10-conclusion.md").read_text(encoding="utf-8")
+    bullet = _flat(lang, raw.split(_READ_ONLY[lang], 1)[1].split("\n- ", 1)[0])
+    assert not _has(lang, bullet, _STALE_READ_ONLY[lang]), lang
+    assert _has(lang, bullet, "`FLUSH BINARY LOGS`") and "`gtid_mode=ON`" in bullet, lang
+    assert _SETUP_ANCHOR[lang] in bullet, lang
+    for fact in _PG_SOURCE_WRITES[lang]:
+        assert _has(lang, bullet, fact), (lang, fact)
 
 
 @pytest.mark.parametrize("lang", LANGS)
