@@ -2509,7 +2509,9 @@ def _rewrite_transaction_chains(
             if statement.meta.pop(_CHAIN, False):
                 written.append(exp.Transaction())
                 chained.append(place)
-        if not isinstance(statement, exp.Semicolon):  # a comment between two ';', no statement
+        # Not an empty statement (``;;``, None in the block) or a comment between two ';'
+        # (a Semicolon): _statements counts neither.
+        if statement is not None and not isinstance(statement, exp.Semicolon):
             place += 1
     warnings = [
         QueryWarning(code=CODE_SESSION_SETTING, classification=Classification.MANUAL, message=note)
@@ -2915,7 +2917,11 @@ class _SavepointStatements:
     ``COMMIT_RELEASE_OPTION``: the source's COMMIT / ROLLBACK may end with ``[NO] RELEASE``
     (MySQL), kept as ``_RELEASE``.
     ``ABORT_IS_ROLLBACK``: ``ABORT [WORK | TRANSACTION] [AND [NO] CHAIN]`` is a ROLLBACK
-    (PostgreSQL); sqlglot reads ``ABORT WORK`` as the column ``ABORT`` aliased ``WORK``."""
+    (PostgreSQL); sqlglot reads ``ABORT WORK`` as the column ``ABORT`` aliased ``WORK``.
+    PostgreSQL's ``START TRANSACTION`` is a ``BEGIN``: sqlglot reads it as the column
+    ``START`` aliased ``TRANSACTION`` (MySQL's tokenizer reads START as BEGIN, so a MySQL
+    statement never gets here). One with a transaction mode is read as before, a parse
+    error."""
 
     FOLD_SAVEPOINT_NAMES = False
     COMMIT_RELEASE_OPTION = False
@@ -2945,8 +2951,9 @@ class _SavepointStatements:
     def _parse_commit_or_rollback(self) -> "exp.Commit | exp.Rollback":
         """A COMMIT / ROLLBACK, its chain kept (:meth:`_read_chain`), and MySQL's ``[NO]
         RELEASE`` read (``COMMIT_RELEASE_OPTION``): ``RELEASE`` kept in the meta, ``NO
-        RELEASE`` -- MySQL's default -- left out. MySQL refuses ``AND CHAIN RELEASE``, and so
-        does this. A ``ROLLBACK TO`` a savepoint is read as before."""
+        RELEASE`` -- MySQL's default -- left out, either one's comments kept on the statement.
+        MySQL refuses ``AND CHAIN RELEASE``, and so does this. A ``ROLLBACK TO`` a savepoint
+        is read as before."""
         start = self._index
         statement = self._commit_or_rollback()
         if statement.args.get("savepoint") is not None:
@@ -2959,12 +2966,16 @@ class _SavepointStatements:
                 return statement
             if not self._at_statement_end():
                 self._retreat(before)  # not the option: the rest is refused as before
-            elif release:
+                return statement
+            if release:
                 if statement.meta.get(_CHAIN):
                     self.raise_error(
                         "MySQL has no COMMIT / ROLLBACK with both AND CHAIN and RELEASE"
                     )
                 statement.meta[_RELEASE] = True
+            # The option's tokens are read after the statement was built: their comments too.
+            read = self._tokens[before : self._index]
+            statement.add_comments([comment for token in read for comment in token.comments or ()])
         return statement
 
     def _commit_or_rollback(self) -> "exp.Commit | exp.Rollback":
@@ -3046,6 +3057,21 @@ class _SavepointStatements:
                     [comment for token in read for comment in token.comments or ()]
                 )
                 return rollback
+            self._retreat(start)
+        if (
+            word == "START"
+            and self._next
+            and self._next.token_type == TokenType.VAR
+            and self._next.text.upper() == "TRANSACTION"
+        ):
+            self._advance(2)
+            if self._at_statement_end():
+                transaction = exp.Transaction()
+                read = self._tokens[start : self._index]
+                transaction.add_comments(
+                    [comment for token in read for comment in token.comments or ()]
+                )
+                return transaction
             self._retreat(start)
         if word in ("SAVEPOINT", "RELEASE"):
             self._advance()

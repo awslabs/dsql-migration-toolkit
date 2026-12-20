@@ -9,12 +9,14 @@
   Automatic, so the statements after it ran outside a transaction. Each is now written as
   the two statements it is, ``COMMIT; BEGIN`` / ``ROLLBACK; BEGIN``, Automatic, for both
   sources; PostgreSQL's ``END ... AND CHAIN`` and ``ABORT ...`` too (``ABORT WORK`` was
-  written ``ABORT AS WORK``).
-* ``AND NO CHAIN`` and MySQL's ``NO RELEASE`` are left out. MySQL's ``RELEASE`` (close the
-  connection after it), a parse error before, is left out with a Review needed note
-  (``SESSION_SETTING``).
+  written ``ABORT AS WORK``), and PostgreSQL's ``START TRANSACTION`` is written ``BEGIN``
+  (it was ``START AS TRANSACTION``).
+* ``AND NO CHAIN`` and MySQL's ``NO RELEASE`` are left out, their comments kept. MySQL's
+  ``RELEASE`` (close the connection after it), a parse error before, is left out with a
+  Review needed note (``SESSION_SETTING``).
 * The new BEGIN is seen by the checks after it (a ``SET time_zone`` in the chained
-  transaction gets its note) and moves a later statement's IGNORE with it.
+  transaction gets its note) and moves a later statement's IGNORE with it, counted as the
+  IGNORE's place is: without empty statements (``;;``) or a comment between two ``;``.
 """
 
 import pytest
@@ -248,3 +250,90 @@ def test_ignore_after_two_chains_and_a_comment_between_statements() -> None:
         "UPDATE IGNORE b SET y = 1; ROLLBACK; BEGIN; DELETE FROM c; DELETE IGNORE FROM d"
     )
     assert converted.count("IGNORE") == 2
+
+
+@pytest.mark.parametrize(
+    "sql, converted",
+    [
+        # An empty statement (;;) is not a statement of the count IGNORE is put back by.
+        (
+            "DELETE FROM a;; COMMIT AND CHAIN; UPDATE IGNORE b SET x = 1",
+            "DELETE FROM a; COMMIT; BEGIN; UPDATE IGNORE b SET x = 1",
+        ),
+        (
+            "DELETE FROM a;;; COMMIT AND CHAIN;; UPDATE IGNORE b SET x = 1",
+            "DELETE FROM a; COMMIT; BEGIN; UPDATE IGNORE b SET x = 1",
+        ),
+        # Nor is a comment between two ';' before the chain.
+        (
+            "DELETE FROM a; /* c */ COMMIT AND CHAIN; UPDATE IGNORE b SET x = 1",
+            "DELETE FROM a;  /* c */; COMMIT; BEGIN; UPDATE IGNORE b SET x = 1",
+        ),
+        (
+            "DELETE FROM a; /* c */; COMMIT AND CHAIN; UPDATE IGNORE b SET x = 1",
+            "DELETE FROM a;  /* c */; COMMIT; BEGIN; UPDATE IGNORE b SET x = 1",
+        ),
+    ],
+)
+def test_ignore_place_skips_empty_statements_and_comments_before_a_chain(sql, converted) -> None:
+    # The ;; cases were DELETE FROM a; COMMIT; BEGIN IGNORE; UPDATE b SET x = 1: the IGNORE
+    # on the new BEGIN (a syntax error on Aurora DSQL) and the UPDATE without it.
+    for pretty in (False, True):
+        result = _convert("mysql", sql, pretty=pretty)
+        assert result.converted_sql == converted
+        assert [warning.code for warning in result.warnings] == [CODE_MYSQL_ONLY_DML]
+
+
+def test_ignore_place_in_a_pretty_block_with_an_empty_statement() -> None:
+    sql = (
+        "START TRANSACTION;\nUPDATE t SET a = 1 WHERE id = 1;;\nCOMMIT AND CHAIN;\n"
+        "DELETE IGNORE FROM a WHERE id = 1;\nCOMMIT;"
+    )
+    converted = _convert("mysql", sql, pretty=True).converted_sql
+    assert "; COMMIT; BEGIN; DELETE IGNORE FROM a\n" in converted
+    assert converted.count("IGNORE") == 1
+
+
+@pytest.mark.parametrize(
+    "sql, converted",
+    [
+        ("COMMIT RELEASE /* close here */", "COMMIT /* close here */"),
+        ("COMMIT\n-- close here\nRELEASE", "COMMIT /* close here */"),
+        ("COMMIT NO RELEASE -- keep", "COMMIT /* keep */"),
+        ("ROLLBACK AND CHAIN NO RELEASE /* x */", "ROLLBACK /* x */; BEGIN"),
+        ("ROLLBACK WORK AND NO CHAIN RELEASE /* z */; SELECT 1", "ROLLBACK /* z */; SELECT 1"),
+    ],
+)
+def test_a_comment_on_release_or_no_release_stays(sql, converted) -> None:
+    # Was dropped: the option is read after the statement is built.
+    assert _convert("mysql", sql).converted_sql == converted
+
+
+@pytest.mark.parametrize(
+    "sql, converted",
+    [
+        ("START TRANSACTION", "BEGIN"),
+        ("start transaction;", "BEGIN"),
+        ("/* app */ START TRANSACTION", "BEGIN /* app */"),
+        ("START TRANSACTION; COMMIT AND CHAIN; COMMIT", "BEGIN; COMMIT; BEGIN; COMMIT"),
+    ],
+)
+def test_postgres_start_transaction_is_begin(sql, converted) -> None:
+    # Was START AS TRANSACTION (the column START aliased TRANSACTION), Automatic: a syntax
+    # error on Aurora DSQL.
+    _assert_auto(_convert("postgres", sql), converted)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["START TRANSACTION READ ONLY", "START TRANSACTION ISOLATION LEVEL SERIALIZABLE"],
+)
+def test_postgres_start_transaction_with_a_mode_stays_a_parse_error(sql) -> None:
+    result = _convert("postgres", sql)
+    assert result.converted_sql is None
+    assert [warning.code for warning in result.warnings] == [CODE_PARSE_ERROR]
+
+
+def test_postgres_start_transaction_in_a_select_is_still_a_column() -> None:
+    result = _convert("postgres", "SELECT start transaction FROM t")
+    assert result.converted_sql == "SELECT start AS transaction FROM t"
