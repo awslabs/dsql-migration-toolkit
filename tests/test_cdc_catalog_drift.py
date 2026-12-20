@@ -121,6 +121,13 @@ def test_the_postgres_null_rule_folds_in_the_columns_own_not_null_domain() -> No
     opened a permanent, false "NULL rule changed" finding that held Cut over for good."""
     assert "JOIN pg_catalog.pg_type t ON t.oid = a.atttypid" in PG_CATALOG_SQL
     assert "(a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS attnotnull" in PG_CATALOG_SQL
+    # v0.1.595: the CDC prerequisite probe and Evaluation read a domain over a domain to its
+    # base (_PG_DOMAIN_CHAIN_LATERAL), but this read deliberately does NOT. It compares the
+    # column's own format_type and folds the NOT NULL of its own domain only, as the
+    # inventory's reflection does; folding an inner domain's NOT NULL here would make such a
+    # column a permanent, false "NULL rule changed" finding that holds Cut over.
+    assert "WITH RECURSIVE" not in PG_CATALOG_SQL
+    assert "LATERAL" not in PG_CATALOG_SQL
 
 
 def _reflected_nullable(format_type: str, domains: dict) -> bool:
@@ -139,20 +146,32 @@ def _reflected_nullable(format_type: str, domains: dict) -> bool:
     return {c["name"]: c for c in cols}["c"]["nullable"]
 
 
+def _domain(name: str, base: str, not_null: bool) -> dict:
+    return {"name": name, "schema": "public", "visible": True, "type": base,
+            "nullable": not not_null, "default": None, "constraints": [], "collation": None}
+
+
 @pytest.mark.parametrize(
-    "format_type,domain_not_null,expected",
+    "format_type,domain_not_null,inner_not_null,expected",
     [
-        ("email_dom", True, False),  # NOT NULL domain: folded in by reflection and the read
-        ("email_dom", False, True),  # nullable domain: nothing to fold
-        ("email_dom[]", True, True),  # array of a domain (typtype 'b'): never folded
+        ("email_dom", True, None, False),  # NOT NULL domain: folded in by reflection and the read
+        ("email_dom", False, None, True),  # nullable domain: nothing to fold
+        ("email_dom[]", True, None, True),  # array of a domain (typtype 'b'): never folded
+        # A nullable domain over a NOT NULL domain: reflection folds the column's OWN domain
+        # only (SQLAlchemy 2.0.50: ``nullable and not coltype.not_null``), so it is nullable
+        # in the inventory, and the read must say so too. It stays one level in v0.1.595,
+        # when the CDC prerequisite probe started reading the whole chain.
+        ("work_dom", False, True, True),
     ],
 )
 def test_a_domain_column_matches_its_inventory_null_rule(format_type, domain_not_null,
-                                                         expected) -> None:
-    domains = {("email_dom",): {
-        "name": "email_dom", "schema": "public", "visible": True, "type": "text",
-        "nullable": not domain_not_null, "default": None, "constraints": [], "collation": None,
-    }}
+                                                         inner_not_null, expected) -> None:
+    own = format_type.removesuffix("[]")
+    if inner_not_null is None:
+        domains = {(own,): _domain(own, "text", domain_not_null)}
+    else:
+        domains = {(own,): _domain(own, "email_dom", domain_not_null),
+                   ("email_dom",): _domain("email_dom", "text", inner_not_null)}
     nullable = _reflected_nullable(format_type, domains)
     assert nullable is expected
     table = TableDef(

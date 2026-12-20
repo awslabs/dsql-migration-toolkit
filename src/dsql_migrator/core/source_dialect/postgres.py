@@ -378,6 +378,49 @@ _PG_TYPE_KINDS = {
 }
 
 
+# How many domain levels the chain reader below follows. A deeper chain keeps the deepest
+# domain reached as its base, which no check then recognises: a miss, never a false alarm.
+_PG_DOMAIN_CHAIN_DEPTH = 16
+
+# A domain column's chain, through a domain over a domain down to the type it is finally
+# built on. ONE reader for Evaluation's inventory (_pg_enrich_columns) and the Data
+# Migration step's CDC prerequisite probe (_PG_CDC_UNCARRYABLE_COLUMNS_SQL), so the two
+# cannot judge a chain differently: read one level deep, the probe resolved a domain over a
+# domain to the inner DOMAIN, a user-schema type every branch skipped, so a chain over
+# tsvector, numeric[] or bit varying(n) passed while Evaluation flagged it.
+#
+# Joined right after the attribute's type ``t``. For a column that is not a domain the
+# anchor's ``t.typtype = 'd'`` is false (a One-Time Filter: the recursion never starts) and
+# ``dom`` is all NULL. Each row carries the type below a domain with that domain's own
+# modifier, as information_schema's _pg_truetypmod reads it (a domain-typed column's
+# atttypmod is always -1, so a domain over varchar(20) read as an unbounded "character
+# varying"); the deepest row pairs the innermost domain's modifier with its base. Columns:
+#   base_oid, typmod -- the type the chain is built on and the innermost domain's modifier
+#   base_typ         -- format_type of the two
+#   inner_domains    -- the domains below the column's own, outermost first
+#   domain_not_null  -- whether any domain of the chain is NOT NULL (the column's
+#                       attnotnull does not say so)
+# Cost, measured on PostgreSQL 13.23, 16.15 and 18.7 with the probe's statement over 500
+# tables of 40 columns (three chain columns each): 0.25 s on 13, which re-runs the LATERAL
+# for every attribute (about 12 us each; 0.02 s without it), and 0.02 s on 16 and 18, which
+# memoize it per type.
+_PG_DOMAIN_CHAIN_LATERAL = (
+    "LEFT JOIN LATERAL ("
+    "  WITH RECURSIVE chain(base_oid, typmod, depth, names, not_null) AS ("
+    "    SELECT t.typbasetype, t.typtypmod, 1, ARRAY[]::text[], t.typnotnull "
+    "    WHERE t.typtype = 'd' "
+    "    UNION ALL "
+    "    SELECT d.typbasetype, d.typtypmod, chain.depth + 1, "
+    "           chain.names || pg_catalog.format_type(d.oid, NULL), "
+    "           chain.not_null OR d.typnotnull "
+    "    FROM chain JOIN pg_catalog.pg_type d ON d.oid = chain.base_oid "
+    f"    WHERE d.typtype = 'd' AND chain.depth < {_PG_DOMAIN_CHAIN_DEPTH}) "
+    "  SELECT base_oid, typmod, pg_catalog.format_type(base_oid, typmod) AS base_typ, "
+    "         names AS inner_domains, not_null AS domain_not_null "
+    "  FROM chain ORDER BY depth DESC LIMIT 1) dom ON true "
+)
+
+
 # The columns PostgreSQL CDC cannot carry, for the selected tables -- ONE round trip,
 # catalog-only (pg_attribute / pg_class / pg_namespace / pg_type): no table scan, no lock,
 # so it keeps the source read-only. Read by ``probe_cdc_prerequisites`` and graded by
@@ -388,18 +431,21 @@ _PG_TYPE_KINDS = {
 # the inventory carries, and it is search_path-dependent (``money[]`` may be pg_catalog's or
 # a user enum's) while for a DOMAIN it is just the domain's NAME. The joins resolve both, by
 # OID:
-#   bt  -- a DOMAIN column resolved to its base type, one level deep, so a domain over
-#          an array becomes the array.
+#   dom -- a DOMAIN column's chain (_PG_DOMAIN_CHAIN_LATERAL, shared with Evaluation),
+#          followed through a domain over a domain to the type it is finally built on,
+#          with the innermost domain's modifier.
+#   bt  -- that type (the column's own for any other column), so a domain over an
+#          array, or over a domain over one, becomes the array.
 #   et  -- the ELEMENT of a TRUE array type. ``typcategory = 'A'`` alone is wrong in BOTH
 #          directions, hence the pairing with ``typelem <> 0``: point/box/lseg/line/name all
 #          carry a non-zero typelem while being category G/S, and a DOMAIN over an array is
 #          category 'A' with typelem = 0. (Verified on PostgreSQL 17.11.)
 #   ebt -- an array OF a domain resolved to the domain's base element type, so
 #          ``ttz_dom[]`` classifies as ``timetz[]``.
-# Known limit: ONE level of domain resolution (_pg_enrich_columns reads the whole chain,
-# so Evaluation judges a domain over a domain by the type it is finally built on). Here a
+# Known limit: an array OF a domain is still resolved one level (``ebt``). An array of a
 # domain over a domain resolves to a user-schema type, fails the pg_catalog filter and is
-# simply not flagged -- a miss, never a false alarm.
+# simply not flagged -- a miss, never a false alarm. So is a chain deeper than
+# _PG_DOMAIN_CHAIN_DEPTH levels.
 #
 # A type defined OUTSIDE pg_catalog -- an extension's, such as pgvector's ``vector`` -- is
 # returned by a third branch with no candidate list (G153): every BASE type
@@ -407,8 +453,9 @@ _PG_TYPE_KINDS = {
 # name the bundled connector does not know (``:carried_extension_types``, see
 # ``prerequisites_postgres._CDC_CARRIED_EXTENSION_TYPES``), flagged ``outside_catalog``, and
 # every COMPOSITE, RANGE or MULTIRANGE type outside pg_catalog (G171: the connector leaves
-# them out too, verified with its own schema builder). An enum is carried and a domain over
-# a domain is not resolved, so neither is returned. Verified on PostgreSQL 17.11 (pgvector
+# them out too, verified with its own schema builder). An enum is carried, so it is not
+# returned; a domain over a domain is judged by the type its chain is built on, as any
+# domain is by its base. Verified on PostgreSQL 17.11 (pgvector
 # 0.8.7) and 13.23: vector, halfvec, sparsevec, vector[], cube, seg, ean13, lquery, earth (a
 # domain over cube) and a domain over vector are returned; citext, hstore, ltree, isbn (and
 # their arrays), a base type named geometry, an enum and an enum[] are not (G153); and on
@@ -427,10 +474,11 @@ _PG_CDC_UNCARRYABLE_COLUMNS_SQL = (
     "pg_catalog.format_type(a.atttypid, a.atttypmod) AS declared_type, "
     "(ebt.oid IS NOT NULL) AS is_array, "
     "COALESCE(ebt.typname, bt.typname) AS base_name, "
-    # The element's modifier: on the ATTRIBUTE for a plain column, on the DOMAIN for a
-    # domain column. numeric(p,s)[] vs numeric[] is the only place it decides anything.
+    # The element's modifier: on the ATTRIBUTE for a plain column, on the innermost DOMAIN
+    # of a domain column's chain (the one that declares it: an outer domain over a domain
+    # cannot carry one). numeric(p,s)[] vs numeric[] is the only place it decides anything.
     "CASE WHEN a.atttypmod <> -1 THEN a.atttypmod "
-    "     WHEN t.typtype = 'd' THEN t.typtypmod ELSE -1 END AS element_typmod, "
+    "     WHEN t.typtype = 'd' THEN dom.typmod ELSE -1 END AS element_typmod, "
     # NOT NULL: a column left out of the event then has every write refused (23502). A
     # domain's own NOT NULL counts too, one level deep, as pgjdbc's getColumns (which
     # Debezium marks the field optional or required by) and cdc_catalog_drift read it.
@@ -441,8 +489,9 @@ _PG_CDC_UNCARRYABLE_COLUMNS_SQL = (
     "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
     "JOIN pg_catalog.pg_type t ON t.oid = a.atttypid "
-    "JOIN pg_catalog.pg_type bt "
-    "  ON bt.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END "
+    + _PG_DOMAIN_CHAIN_LATERAL
+    + "JOIN pg_catalog.pg_type bt "
+    "  ON bt.oid = CASE WHEN t.typtype = 'd' THEN dom.base_oid ELSE t.oid END "
     "LEFT JOIN pg_catalog.pg_type et "
     "  ON bt.typcategory = 'A' AND bt.typelem <> 0 AND et.oid = bt.typelem "
     "LEFT JOIN pg_catalog.pg_type ebt "
@@ -603,32 +652,13 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                 "JOIN pg_class c ON c.oid = a.attrelid "
                 "JOIN pg_namespace n ON n.oid = c.relnamespace "
                 # A domain's base type, through a domain over a domain down to the type it
-                # is finally built on. Read one level deep, a domain over app.email carried
-                # the NAME app.email as its base, so Evaluation called it a type it did not
-                # read (Unsupported), and Full Load read a chain over jsonb or interval
-                # natively (a JSON null became SQL NULL, months became days). Bounded at 16
-                # levels: a deeper chain keeps the deepest domain reached as its base. Each
-                # row carries the type below a domain with that domain's own modifier, as
-                # information_schema's _pg_truetypmod reads it (a domain-typed column's
-                # atttypmod is always -1, so a domain over varchar(20) read as an unbounded
-                # "character varying"); the deepest row pairs the innermost domain's
-                # modifier with its base. inner_domains names the domains below the
-                # column's own, outermost first; domain_not_null is whether any domain of
-                # the chain is NOT NULL (the column's attnotnull does not say so).
-                "LEFT JOIN LATERAL ("
-                "  WITH RECURSIVE chain(base_oid, typmod, depth, names, not_null) AS ("
-                "    SELECT t.typbasetype, t.typtypmod, 1, ARRAY[]::text[], t.typnotnull "
-                "    WHERE t.typtype = 'd' "
-                "    UNION ALL "
-                "    SELECT d.typbasetype, d.typtypmod, chain.depth + 1, "
-                "           chain.names || format_type(d.oid, NULL), "
-                "           chain.not_null OR d.typnotnull "
-                "    FROM chain JOIN pg_type d ON d.oid = chain.base_oid "
-                "    WHERE d.typtype = 'd' AND chain.depth < 16) "
-                "  SELECT format_type(base_oid, typmod) AS base_typ, names AS inner_domains, "
-                "         not_null AS domain_not_null "
-                "  FROM chain ORDER BY depth DESC LIMIT 1) dom ON true "
-                "LEFT JOIN pg_attrdef ad "
+                # is finally built on (_PG_DOMAIN_CHAIN_LATERAL, the reader the CDC
+                # prerequisite probe shares). Read one level deep, a domain over app.email
+                # carried the NAME app.email as its base, so Evaluation called it a type it
+                # did not read (Unsupported), and Full Load read a chain over jsonb or
+                # interval natively (a JSON null became SQL NULL, months became days).
+                + _PG_DOMAIN_CHAIN_LATERAL
+                + "LEFT JOIN pg_attrdef ad "
                 "  ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum "
                 "WHERE c.relname = :rel AND a.attnum > 0 "
                 f"AND NOT a.attisdropped {schema_filter}"
