@@ -699,6 +699,8 @@ def build_page(
         session_id,
         playground_store=PLAYGROUND_STORE,
         eval_store=EVALUATION_STORE,
+        # A TINYINT(1) changed to another type in Schema Conversion is read as that type.
+        conversion_store=SCHEMA_CONVERSION_STORE,
         open_ai_scope=_open_ai_scope,
         ai_post_event=_ai_post_event,
         # The query chat can check its statement against the real converted/target

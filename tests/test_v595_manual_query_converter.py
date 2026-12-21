@@ -8,8 +8,9 @@
 - Each example 9.1 quotes (a chained COMMIT / ROLLBACK, MySQL's session SETs, a number tested
   as a condition, a PostgreSQL ESCAPE E'...' and a continued string) converts as it says,
   with the real QueryConverter, and appears in every language.
-- A TINYINT(1) column changed to smallint still reads as a boolean to the Query Converter
-  (it goes by Evaluation's source type), so the 2.3 row says a condition needs flag <> 0.
+- A TINYINT(1) column changed to smallint needs flag <> 0 in a condition, and the 2.3 row
+  says the Query Converter writes it (v0.1.597: it reads Schema Conversion's edited type; up
+  to v0.1.596 it read Evaluation's source type and the row said a condition needed it).
 - No manual page (the index, 2.3, 7.4) says the Query Converter converts a MySQL query.
 
 Fact pins over the flattened text (ja's has no spaces), so a re-wrap does not break them.
@@ -151,12 +152,34 @@ def _tinyint_row(lang: str) -> str:
     return _flat(lang, row)
 
 
+# The 2.3 row's sentence: a condition on a TINYINT(1) changed to smallint needs flag <> 0, and
+# the Query Converter writes it (v0.1.597); up to v0.1.596 it still took the column as a boolean.
+_WRITES_IT = {
+    "en": "needs `flag <> 0`, which the Query Converter writes for you.",
+    "ko": "`flag <> 0`이 필요하며, Query Converter가 그렇게 바꿔 씁니다.",
+    "ja": "`flag <> 0` が必要で、Query Converter がそのように書き換えます。",
+}
+_STILL_BOOLEAN = {
+    "en": "the Query Converter still takes it as a boolean",
+    "ko": "Query Converter는 여전히 boolean으로 봅니다",
+    "ja": "Query Converter は引き続き boolean とみなします",
+}
+
+
 @pytest.mark.parametrize("lang", LANGS)
 def test_the_2_3_tinyint_row_says_a_smallint_condition_needs_flag_not_zero(lang: str) -> None:
     row = _tinyint_row(lang)
-    assert _has(lang, row, "`WHERE flag`") and _has(lang, row, "`flag <> 0`"), lang
-    # The claim behind it: the Query Converter reads Evaluation's source type, so a
-    # TINYINT(1) column is still a boolean to it after its target type is changed.
+    assert _has(lang, row, "`WHERE flag`") and _has(lang, row, _WRITES_IT[lang]), lang
+    assert not _has(lang, row, _STILL_BOOLEAN[lang]), lang
+    # The claim behind it: with Schema Conversion's edit making flag a smallint, the Query
+    # Converter writes WHERE flag as flag <> 0 (without the edit it is a boolean, left as is).
+    from dsql_migrator.ui.query_playground import query_column_types
+
+    edit = "CREATE TABLE shop.t (id integer NOT NULL, flag smallint, PRIMARY KEY (id));"
+    edited = QueryConverter(
+        source_type=MYSQL, column_types=query_column_types(_TABLES, {"shop.t": edit})
+    ).convert("SELECT id FROM t WHERE flag")
+    assert (edited.converted_sql, edited.classification) == ("SELECT id FROM t WHERE flag <> 0", AUTO)
     result = _convert(MYSQL, "SELECT id FROM t WHERE flag")
     assert (result.converted_sql, result.classification) == ("SELECT id FROM t WHERE flag", AUTO)
 

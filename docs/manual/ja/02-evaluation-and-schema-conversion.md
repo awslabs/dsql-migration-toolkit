@@ -426,7 +426,7 @@ Schema Conversion は各列を下の Aurora DSQL の型で書き、Full Load と
 | MySQL 型 | Aurora DSQL 型 | 分類 | 知っておくべきこと |
 |---|---|---|---|
 | `TINYINT`, `TINYINT UNSIGNED` | `smallint` | AUTO | PostgreSQL には 1 バイトの整数がありません。 |
-| `TINYINT(1)` (`BOOL`, `BOOLEAN`) | `boolean` | MANUAL `TINYINT_BOOLEAN` | MySQL の boolean の慣例です: `0` と `1` は `false` と `true` になります。それ以外の値は拒否されます。列にほかの数値がある場合は、適用する前に Schema Conversion で型を `smallint` に変更してください。`smallint` に変更した場合、条件として評価するクエリ（`WHERE flag`）には `flag <> 0` が必要です（Query Converter は引き続き boolean とみなします）。`TINYINT(1) UNSIGNED` は通常の `smallint` です。 |
+| `TINYINT(1)` (`BOOL`, `BOOLEAN`) | `boolean` | MANUAL `TINYINT_BOOLEAN` | MySQL の boolean の慣例です: `0` と `1` は `false` と `true` になります。それ以外の値は拒否されます。列にほかの数値がある場合は、適用する前に Schema Conversion で型を `smallint` に変更してください。`smallint` に変更した場合、条件として評価するクエリ（`WHERE flag`）には `flag <> 0` が必要で、Query Converter がそのように書き換えます。`TINYINT(1) UNSIGNED` は通常の `smallint` です。 |
 | `SMALLINT` | `smallint` | AUTO | |
 | `SMALLINT UNSIGNED`, `MEDIUMINT`, `MEDIUMINT UNSIGNED`, `INT` (`INTEGER`) | `integer` | AUTO | すべての値が収まるよう、必要に応じて拡幅されます。 |
 | `INT UNSIGNED`, `BIGINT` | `bigint` | AUTO | |

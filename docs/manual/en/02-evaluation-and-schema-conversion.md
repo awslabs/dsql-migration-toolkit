@@ -444,7 +444,7 @@ and CDC dead-letters the row, rather than write something else. MySQL's display 
 | MySQL type | Aurora DSQL type | Classification | What to know |
 |---|---|---|---|
 | `TINYINT`, `TINYINT UNSIGNED` | `smallint` | AUTO | PostgreSQL has no 1-byte integer. |
-| `TINYINT(1)` (`BOOL`, `BOOLEAN`) | `boolean` | MANUAL `TINYINT_BOOLEAN` | MySQL's boolean convention: `0` and `1` become `false` and `true`. Any other value is refused. If the column holds other numbers, change its type to `smallint` in Schema Conversion before applying. If you change it to `smallint`, a query that tests it as a condition (`WHERE flag`) needs `flag <> 0`: the Query Converter still takes it as a boolean. `TINYINT(1) UNSIGNED` is an ordinary `smallint`. |
+| `TINYINT(1)` (`BOOL`, `BOOLEAN`) | `boolean` | MANUAL `TINYINT_BOOLEAN` | MySQL's boolean convention: `0` and `1` become `false` and `true`. Any other value is refused. If the column holds other numbers, change its type to `smallint` in Schema Conversion before applying. If you change it to `smallint`, a query that tests it as a condition (`WHERE flag`) needs `flag <> 0`, which the Query Converter writes for you. `TINYINT(1) UNSIGNED` is an ordinary `smallint`. |
 | `SMALLINT` | `smallint` | AUTO | |
 | `SMALLINT UNSIGNED`, `MEDIUMINT`, `MEDIUMINT UNSIGNED`, `INT` (`INTEGER`) | `integer` | AUTO | Widened where needed, so every value fits. |
 | `INT UNSIGNED`, `BIGINT` | `bigint` | AUTO | |

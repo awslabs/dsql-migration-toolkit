@@ -563,6 +563,40 @@ class PlaygroundStore:
             state.__init__()  # type: ignore[misc]  # re-run init on the same object
 
 
+def query_column_types(
+    tables: "Sequence", edited_target_ddls: "Optional[Mapping[str, str]]" = None
+) -> "tuple[tuple[str, tuple[tuple[str, str], ...]], ...]":
+    """The column types the Query Converter writes a MySQL statement by: the Evaluation
+    inventory's (``table_type_index``), with a ``TINYINT(1)`` -- a boolean on Aurora DSQL --
+    that Schema Conversion's edit of its table (``edited_target_ddls``, by table name) gave
+    another type typed as that type. ``WHERE flag`` on one changed to ``smallint`` is then
+    written ``flag <> 0`` and a number written to it stays that number; read as a boolean,
+    both were Automatic statements Aurora DSQL refuses (42804). Every other column keeps its
+    MySQL type, which the other rewrites go by. An edit whose CREATE TABLE does not parse
+    changes nothing."""
+    from dsql_migrator.core.converter import parse_target_column_types, table_type_index
+    from dsql_migrator.core.ddl_text import _first_create_table
+    from dsql_migrator.core.mysql_view_sql import _mysql_kind
+
+    edits = edited_target_ddls or {}
+    typed = []
+    for name, columns in table_type_index(tables).values():
+        edit = edits.get(name)
+        # The edit is the table's whole script; its CREATE TABLE names the column as the
+        # source spells it (quoted when not lower case), and the inventory's are lower-cased.
+        applied = {
+            column.lower(): kind
+            for column, kind in parse_target_column_types(_first_create_table(edit)).items()
+        } if edit else {}
+        typed.append((name, tuple(
+            (column, applied[column])
+            if _mysql_kind(kind) == "boolean" and applied.get(column, "boolean") != "boolean"
+            else (column, kind)
+            for column, kind in columns
+        )))
+    return tuple(typed)
+
+
 # ---------------------------------------------------------------------------
 # NiceGUI screen
 # ---------------------------------------------------------------------------
@@ -595,6 +629,7 @@ def build_query_playground_screen(
     playground_store: PlaygroundStore,
     converter: Optional[QueryConverter] = None,
     eval_store: Optional[object] = None,
+    conversion_store: Optional[object] = None,
     target_connection_factory: Optional[
         Callable[[TargetConnectionConfig, Optional[str]], TargetConnectionFactory]
     ] = None,
@@ -660,18 +695,22 @@ def build_query_playground_screen(
         is then written by what its columns hold, as a view's is (a BLOB's LENGTH its own
         bytes, CONVERT(blob USING ...) its decoded text) -- its columns as the source
         spells them, which a NATURAL JOIN's labels are matched to -- and the server
-        settings it read, which tell the zone SET time_zone = SYSTEM / DEFAULT names."""
+        settings it read, which tell the zone SET time_zone = SYSTEM / DEFAULT names. A
+        TINYINT(1) Schema Conversion changed to another type is typed as that type
+        (:func:`query_column_types`)."""
         if eval_store is None:
             return (), (), {}
         try:
-            from dsql_migrator.core.converter import table_type_index
-
             result = eval_store.get_or_create(session_id).result  # type: ignore[attr-defined]
             inventory = getattr(result, "inventory", None) if result is not None else None
             tables = getattr(inventory, "tables", None) or ()
             settings = getattr(inventory, "server_settings", None)
+            conversion = (
+                conversion_store.get(session_id)  # type: ignore[attr-defined]
+                if conversion_store is not None else None
+            )
             return (
-                tuple(table_type_index(tables).values()),
+                query_column_types(tables, getattr(conversion, "edited_target_ddls", None)),
                 table_column_names(tables),
                 dict(settings) if isinstance(settings, dict) else {},
             )
