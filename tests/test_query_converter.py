@@ -1606,18 +1606,32 @@ def test_pg_continued_plain_string_is_one_literal(sql: str, expected: str) -> No
         "SELECT E'a' 'b'",  # one line: 42601 on PostgreSQL too
         "SELECT 'a'\nE'b'",
         "SELECT $$a$$\n'b'",
-        "SELECT E'a' -- c\n'b'",
         "SELECT E'a'\n'x\\' , 'y'",  # PostgreSQL reads \' in the continued part as a quote
-        "SELECT N'a'\n'b'",
-        "SELECT B'1'\n'0'",
-        "SELECT X'1'\n'F'",
     ],
 )
-def test_pg_strings_that_postgresql_does_not_continue_are_not_joined(sql: str) -> None:
+def test_pg_strings_the_converter_does_not_join_are_a_parse_error(sql: str) -> None:
     result = _convert_as("postgres", sql)
     assert result.converted_sql is None
     assert result.classification is Classification.MANUAL
     assert [w.code for w in result.warnings] == ["PARSE_ERROR"]
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected", "codes"),
+    [
+        # PostgreSQL 16 continues each (v0.1.597; tests/test_v597_continued_strings.py).
+        ("SELECT E'a' -- c\n'b'", "SELECT E'a' -- c\n'b'", []),
+        ("SELECT N'a'\n'b'", "SELECT N'ab'", []),
+        ("SELECT B'1'\n'0'", "SELECT b'10'", ["BIT_STRING"]),
+        ("SELECT X'1'\n'F'", "SELECT x'1F'", ["BIT_STRING"]),
+    ],
+)
+def test_pg_strings_postgresql_continues_are_joined(
+    sql: str, expected: str, codes: list[str]
+) -> None:
+    result = _convert_as("postgres", sql)
+    assert result.converted_sql == expected
+    assert [w.code for w in result.warnings] == codes
 
 
 def test_pg_same_line_and_block_comment_plain_strings_are_not_joined() -> None:

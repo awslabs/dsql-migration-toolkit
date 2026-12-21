@@ -272,6 +272,8 @@ CODE_UNMAPPED_DATE_FORMAT = "UNMAPPED_DATE_FORMAT"
 # A MySQL expression whose result Aurora DSQL computes differently (STR_TO_DATE on a value
 # that does not match, a format read at run time, ...).
 CODE_MYSQL_SEMANTICS = "MYSQL_SEMANTICS"
+# A PostgreSQL source's bit string (B'101', X'1F'): Aurora DSQL has no bit type.
+CODE_BIT_STRING = "BIT_STRING"
 
 # Severity ordering used to derive the overall result classification from its
 # warnings (higher value is more severe). Matches the assessor's convention.
@@ -673,6 +675,40 @@ def _lock_statement_warnings(tree: exp.Expression, *, is_postgres: bool) -> "lis
     return [
         QueryWarning(code=code, classification=Classification.MANUAL, message=message)
         for message, code in found.items()
+    ]
+
+
+def _bit_string_warnings(tree: exp.Expression) -> "list[QueryWarning]":
+    """The MANUAL note on a PostgreSQL source's bit strings (``B'101'``, ``X'1F'``, also
+    continued on the next line), left as written: Aurora DSQL has no bit type and refuses a
+    bit value (0A000, live). Schema Conversion makes a bit / bit varying column ``text``
+    holding its bits, so the note gives the first one's bits as that text, and its number
+    (up to 64 bits). One note for the statement."""
+    literals = list(tree.find_all(exp.BitString, exp.HexString))
+    if not literals:
+        return []
+    shown = list(dict.fromkeys(node.sql(dialect=_POSTGRES) for node in literals))
+    listed = f"{', '.join(shown[:3])}{' ...' if len(shown) > 3 else ''}"
+    first = literals[0]
+    try:
+        bits = (
+            first.name
+            if isinstance(first, exp.BitString)
+            else "".join(f"{int(digit, 16):04b}" for digit in first.name)
+        )
+        example = f" ('{bits}'), or as the number it is ({int(bits, 2)})" if len(bits) <= 64 else ""
+    except ValueError:  # no digit, or one PostgreSQL refuses too (a continued part's)
+        example = ""
+    example = example or ", or as the number it is"
+    one = len(shown) == 1
+    message = (
+        f"{listed} {'is a bit string' if one else 'are bit strings'}, left as written: Aurora "
+        "DSQL does not support the bit type and refuses a bit value (0A000). Schema "
+        "Conversion makes a bit or bit varying column text holding its bits: write the value "
+        f"as that text{example} where a number is meant."
+    )
+    return [
+        QueryWarning(code=CODE_BIT_STRING, classification=Classification.MANUAL, message=message)
     ]
 
 
@@ -3869,24 +3905,37 @@ _WRITTEN = "dsql_migrator.written"  # node.meta key: a literal's text as the sou
 _STRING_CONTINUATION_GAP = re.compile(
     r"(?:[ \t\f]|--[^\n\r]*)*[\n\r](?:[ \t\n\r\f\v]+|--[^\n\r]*[\n\r])*"
 )
-_CONTINUED_KINDS = (TokenType.STRING, TokenType.BYTE_STRING, TokenType.UNICODE_STRING)
+# The strings a '...' on the next line continues. An E'...' / U&'...' run is kept as written
+# (the parser keeps its source text); every other is rendered from its joined text.
+_KEPT_KINDS = (TokenType.BYTE_STRING, TokenType.UNICODE_STRING)
+_CONTINUED_KINDS = (
+    TokenType.STRING,
+    TokenType.NATIONAL_STRING,
+    TokenType.BIT_STRING,
+    TokenType.HEX_STRING,
+    *_KEPT_KINDS,
+)
+_LINE_COMMENT = re.compile(r"--[^\n\r]*")
 
 
 def _joined_string_continuations(sql: str, tokens: list) -> list:
     """``tokens`` with each string continued on the next line made one token, as PostgreSQL
-    reads it: a ``'...'`` after a ``'...'``, ``E'...'`` or ``U&'...'`` with only spaces holding
-    a line break (and ``--`` comments) between them. sqlglot read two plain strings as a
-    CONCAT -- ``text``, so a comparison with a ``date`` column failed on Aurora DSQL (42883)
-    -- and refused one after an ``E'...'`` / ``U&'...'``.
+    reads it: a ``'...'`` after a ``'...'``, ``N'...'``, ``B'...'``, ``X'...'``, ``E'...'`` or
+    ``U&'...'`` with only spaces holding a line break (and ``--`` comments) between them.
+    sqlglot read two plain strings as a CONCAT -- ``text``, so a comparison with a ``date``
+    column failed on Aurora DSQL (42883) -- and refused one after any other kind.
 
-    A plain run is one string token. An ``E'...'`` / ``U&'...'`` run keeps its kind and spans
-    the whole run, so its literal is kept as written, line break included (the continued
-    parts are read as part of the same escape string: ``E'\\x4'`` then ``'1'`` is two
-    characters, ``E'\\x41'`` one); its token text, the parts' texts joined, is approximate,
-    and nothing reads it. Not joined, so refused as before: such a run with a ``--`` comment
-    in it, or with a ``\\'`` in a continued part (sqlglot ends that part where PostgreSQL
-    does not); and every other kind of string (``N'...'``, ``B'...'``, ``X'...'``,
-    ``$$...$$``) or an ``E'...'`` continuing a plain one."""
+    A plain, ``N'...'``, ``B'...'`` or ``X'...'`` run is one token of its kind, rendered from
+    the parts' texts joined (``N'ab'`` then ``'cd'`` is ``N'abcd'``, PostgreSQL's
+    ``character``); a ``--`` comment between the parts is written after it, as any comment
+    is. An ``E'...'`` / ``U&'...'`` run keeps its kind and spans the whole run, so its literal
+    is kept as written, line break and ``--`` comments included (the continued parts are read
+    as part of the same escape string: ``E'\\x4'`` then ``'1'`` is two characters,
+    ``E'\\x41'`` one); those comments are taken off the token, so they are not written a
+    second time after it. Its token text, the parts' texts joined, is approximate, and nothing
+    reads it. Not joined, so refused as before: such a run with a ``\\'`` in a continued part
+    (sqlglot ends that part where PostgreSQL does not), a ``$$...$$`` string, and an
+    ``E'...'`` continuing a plain one."""
     out: list = []
     for token in tokens:
         prev = out[-1] if out else None
@@ -3898,13 +3947,23 @@ def _joined_string_continuations(sql: str, tokens: list) -> list:
             and (prev.token_type is not TokenType.STRING or sql[prev.start] == "'")
         ):
             gap = sql[prev.end + 1 : token.start]
-            kept = prev.token_type is not TokenType.STRING  # rendered as written
+            kept = prev.token_type in _KEPT_KINDS
             if _STRING_CONTINUATION_GAP.fullmatch(gap) and not (
-                kept and ("--" in gap or "\\'" in sql[token.start + 1 : token.end + 1])
+                kept and "\\'" in sql[token.start + 1 : token.end + 1]
             ):
+                comments = prev.comments + token.comments
+                if kept:
+                    # The gap's comments, in the literal's written text: sqlglot gave the one
+                    # on prev's line to prev (the last of its comments), the others to token.
+                    count = len(_LINE_COMMENT.findall(gap))
+                    same_line = 1 if gap.lstrip(" \t\f").startswith("--") else 0
+                    comments = (
+                        prev.comments[: len(prev.comments) - same_line]
+                        + token.comments[count - same_line :]
+                    )
                 out[-1] = Token(
                     prev.token_type, prev.text + token.text, prev.line, prev.col,
-                    prev.start, token.end, prev.comments + token.comments,
+                    prev.start, token.end, comments,
                 )
                 continue
         out.append(token)
@@ -4251,6 +4310,8 @@ class QueryConverter:
         # rewritten lock strength reaches the converted SQL.
         warnings.extend(_row_lock_warnings(tree, is_postgres=self._is_postgres))
         warnings.extend(_lock_statement_warnings(tree, is_postgres=self._is_postgres))
+        if self._is_postgres:
+            warnings.extend(_bit_string_warnings(tree))
 
         try:
             # A PostgreSQL source's own dialect writes its escape strings as it wrote them.
@@ -4336,4 +4397,5 @@ __all__ = [
     "CODE_UNTRANSLATED_CALL",
     "CODE_UNMAPPED_DATE_FORMAT",
     "CODE_MYSQL_SEMANTICS",
+    "CODE_BIT_STRING",
 ]

@@ -264,9 +264,10 @@ def test_the_new_known_issues_still_hold() -> None:
     pg_set = _convert("SET session_replication_role = replica", SourceType.POSTGRES)
     assert pg_set.classification is Classification.AUTO
     # (MySQL's ! keeping NOT's precedence is fixed in v0.1.597, pinned below.)
-    # A continued B'' string is still a parse error.
-    bits = _convert("SELECT B'1'\n'0'", SourceType.POSTGRES)
-    assert [w.code for w in bits.warnings] == ["PARSE_ERROR"]
+    # An E'' string continued with \' is still a parse error (the B'' continuation is
+    # fixed in v0.1.597: tests/test_v597_continued_strings.py).
+    escaped = _convert("SELECT E'a'\n'it\\'s'", SourceType.POSTGRES)
+    assert [w.code for w in escaped.warnings] == ["PARSE_ERROR"]
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
