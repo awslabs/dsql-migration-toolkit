@@ -577,6 +577,44 @@ def test_a_denial_that_is_not_about_kms_does_not_name_the_key_setting() -> None:
     assert "DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID" not in str(excinfo.value)
 
 
+def test_a_create_denial_for_a_role_named_kms_does_not_name_the_key_setting() -> None:
+    """The caller's ARN holds "KMS", but the gap is secretsmanager:CreateSecret."""
+    client = _FakeProvisionClient(exists=False)
+    client.create_secret = lambda **_kw: (_ for _ in ()).throw(  # type: ignore[assignment]
+        _client_error(
+            "AccessDeniedException",
+            "User: arn:aws:sts::123456789012:assumed-role/MigratorKMSRole/i-0abc is not "
+            "authorized to perform: secretsmanager:CreateSecret on resource: "
+            "mysql-dsql-migrator/cdc/mysql-dsql-cdc-stack/source because no "
+            "identity-based policy allows the secretsmanager:CreateSecret action",
+        )
+    )
+    with pytest.raises(SecretProvisionError) as excinfo:
+        _ensure(client, kms_key_id="alias/my-cmk")
+    assert "MigratorKMSRole" in str(excinfo.value)  # AWS's line is kept
+    assert "DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID" not in str(excinfo.value)
+    assert "kms:GenerateDataKey" not in str(excinfo.value)
+
+
+def test_an_encryption_failure_on_create_says_the_key_must_be_enabled() -> None:
+    """EncryptionFailure is a key that is disabled or pending deletion as often as a key
+    policy: the hint names both, not the key policy alone."""
+    client = _FakeProvisionClient(exists=False)
+    client.create_secret = lambda **_kw: (_ for _ in ()).throw(  # type: ignore[assignment]
+        _client_error(
+            "EncryptionFailure",
+            "Secrets Manager can't encrypt the protected secret text using the provided KMS "
+            "key. Check that the KMS key is available, enabled, and not in an invalid state.",
+        )
+    )
+    with pytest.raises(SecretProvisionError) as excinfo:
+        _ensure(client, kms_key_id="alias/my-cmk")
+    message = str(excinfo.value)
+    assert "DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID" in message and "'alias/my-cmk'" in message
+    assert "must be enabled" in message
+    assert "kms:GenerateDataKey" in message and "kms:Decrypt" in message
+
+
 def test_ensure_never_leaks_password_in_error() -> None:
     # An error on the upsert path must not echo the password we tried to store.
     client = _FakeProvisionClient(exists=True)

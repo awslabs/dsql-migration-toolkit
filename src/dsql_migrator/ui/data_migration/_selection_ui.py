@@ -39,6 +39,7 @@ from dsql_migrator.core.models import (
     TableSelection,
     TargetInventory,
 )
+from dsql_migrator.core.pg_names import pg_stored_name
 from dsql_migrator.ui.design import inline_hint, render_notice
 from dsql_migrator.ui.schema_conversion import TABLE_PREFIX, selected_object_names
 from dsql_migrator.ui.data_migration._models import keep_unlisted_covered
@@ -92,8 +93,11 @@ def target_existing_table_names(
     whose schema is absent from the target). An unqualified source table
     (single-database introspection, schema ``"source"``) falls back to matching
     by unqualified name. Comparison is case-insensitive (PostgreSQL identifier
-    folding); target views are ignored. Returns inventory order; empty when no
-    target inventory is available (Step 1 not run / no target catalog).
+    folding) and on each source name part in its stored form
+    (:func:`~dsql_migrator.core.pg_names.pg_stored_name`: the catalog holds a name over
+    63 bytes cut, as ``TargetIntrospector.object_exists`` matches it); target views are
+    ignored. Returns inventory order; empty when no target inventory is available
+    (Step 1 not run / no target catalog).
     """
     if target is None:
         return []
@@ -106,11 +110,11 @@ def target_existing_table_names(
     existing: list[str] = []
     for table in inventory.tables:
         schema, obj = _split_migration_schema(table.name)
-        obj_lower = obj.lower()
+        obj_key = pg_stored_name(obj).lower()  # cut first, then lower: the stored form
         if schema == "source":
-            if obj_lower in target_unqualified:
+            if obj_key in target_unqualified:
                 existing.append(table.name)
-        elif (schema.lower(), obj_lower) in target_qualified:
+        elif (pg_stored_name(schema).lower(), obj_key) in target_qualified:
             existing.append(table.name)
     return existing
 

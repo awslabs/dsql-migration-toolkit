@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 
 import json
 import os
+import re
 from typing import Callable, Optional
 
 from dsql_migrator.config import SecretValue
@@ -327,6 +328,17 @@ def extract_secret_name(secret_id: str) -> str:
     return tail
 
 
+def _is_kms_error(exc: Exception) -> bool:
+    """Whether a Secrets Manager error is about the KMS key: AWS's ``EncryptionFailure``
+    (a key that is disabled, pending deletion or not usable), or "KMS" in AWS's message
+    once the ARNs in it (the caller's role, the resource) are taken out."""
+    response = getattr(exc, "response", None)
+    error = (response.get("Error") or {}) if isinstance(response, dict) else {}
+    if error.get("Code") == "EncryptionFailure":
+        return True
+    return "KMS" in re.sub(r"arn:\S+", "", str(error.get("Message") or ""))
+
+
 def ensure_source_secret(
     *,
     stack_name: str,
@@ -397,13 +409,15 @@ def ensure_source_secret(
             first = msg.splitlines()[0]
             # A customer managed key the caller may not use is refused as "Access to KMS
             # is not allowed" (live, v0.1.597), which does not say the app's own setting
-            # chose that key, nor what its key policy must grant.
-            if kms_key_id and ("KMS" in msg or "EncryptionFailure" in msg):
+            # chose that key, nor what its key policy must grant. Judged on AWS's code and
+            # message with ARNs removed: a caller's role ARN may hold "KMS" on a denial
+            # that is not about the key.
+            if kms_key_id and _is_kms_error(exc):
                 first = (
                     f"{first.rstrip('.')}. DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID names the KMS "
-                    f"key '{kms_key_id}' to encrypt it with: its key policy must let the "
-                    "identity the app runs as use it through Secrets Manager "
-                    "(kms:GenerateDataKey and kms:Decrypt), or unset the setting and "
+                    f"key '{kms_key_id}' to encrypt it with: the key must be enabled, and its "
+                    "key policy must let the identity the app runs as use it through Secrets "
+                    "Manager (kms:GenerateDataKey and kms:Decrypt), or unset the setting and "
                     "restart the app to use the AWS managed key aws/secretsmanager."
                 )
             raise SecretProvisionError(

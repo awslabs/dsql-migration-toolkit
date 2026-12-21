@@ -249,6 +249,53 @@ def test_the_full_load_gate_lets_a_long_named_table_run() -> None:
     assert report.can_proceed is True
 
 
+# -- the Data Migration picker: a table already on the target ---------------------------------
+
+
+def test_the_picker_lists_a_long_named_table_already_on_the_target() -> None:
+    """With no Step 2 scope this session (the sidebar Run without "Generate DDL for
+    selected", a reset scope, a schema applied earlier), the picker lists the tables the
+    target already has; the browsed catalog holds the stored names, so a table whose
+    database or table name is over 63 bytes was left out without a word."""
+    from dsql_migrator.core.models import (
+        SourceInventory,
+        TargetInventory,
+        TargetObjectKind,
+        TargetRelation,
+        TargetSchemaNode,
+    )
+    from dsql_migrator.ui.data_migration import migratable_table_names
+
+    def table(name: str) -> TableDef:
+        return TableDef(
+            name=name,
+            columns=[ColumnDef(name="id", mysql_type="int", nullable=False)],
+            primary_key=["id"],
+        )
+
+    def schema(name: str, *tables: str) -> TargetSchemaNode:
+        stored = pg_stored_name(name)
+        return TargetSchemaNode(
+            name=stored,
+            tables=[
+                TargetRelation(
+                    schema_name=stored, name=pg_stored_name(t), kind=TargetObjectKind.TABLE
+                )
+                for t in tables
+            ],
+        )
+
+    names = [f"app.{LT}", f"app.{LK}", f"{LS}.orders", "app.short", f"app.{OTHER}"]
+    inventory = SourceInventory(tables=[table(n) for n in names])
+    target = TargetInventory(schemas=[schema("app", LT, LK, "short"), schema(LS, "orders")])
+    expected = [f"app.{LT}", f"app.{LK}", f"{LS}.orders", "app.short"]
+    assert migratable_table_names(inventory, None, target) == expected
+    assert migratable_table_names(inventory, [], target) == expected
+    # A bare name (single-database introspection) is matched the same way.
+    bare = SourceInventory(tables=[table(LT), table(OTHER)])
+    assert migratable_table_names(bare, None, target) == [LT]
+
+
 # -- Q2/R2: Start CDC's generated-column check -----------------------------------------------
 
 
