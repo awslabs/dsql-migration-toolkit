@@ -10,11 +10,14 @@ triggers did. Pinned here:
 
 - the block lists Evaluation's groups (functions and procedures first), each group's line,
   names (a code-surface list, capped) and advice (collapsed, word for word), with when to
-  create the triggers on each path; without such items the screen is unchanged and the
-  numbered steps stay 1-5 / 1-6;
+  create the triggers on each path; an aggregate or window function (no Aurora DSQL form)
+  is counted apart and never as something to create; without such items the screen is
+  unchanged and the numbered steps stay 1-5 / 1-6;
 - **Check Aurora DSQL** shows only with a target and a name to check (not for a list of only
   aggregates and window functions), reads nothing on a render, runs in the background as a
-  job kept out of the store, and says while it runs;
+  job kept out of the store, and says while it runs; the click reads the schemas of the
+  migrated tables (the recorded selection, else the inventory's) and lists only their
+  disabled triggers;
 - its result: each checked name's status, one check row (amber only for a name not found or
   a listed trigger disabled or replica-only), a plain ``ENABLE TRIGGER`` (never ``ENABLE
   REPLICA``) under the line saying when to run it, the other disabled triggers as an info
@@ -279,6 +282,78 @@ def test_without_a_trigger_the_text_gives_no_trigger_timing() -> None:
     intro = texts[texts.index(_HEADER) + 1]
     assert "Evaluation found 2 triggers," in intro
     assert "Create a trigger's function before its trigger." in intro
+
+
+_NO_FORM = (
+    "Aurora DSQL cannot create an aggregate or a window function: compute what it did in a "
+    "query or in the application instead."
+)
+
+
+def _intro(groups, cdc_in_use: bool) -> str:
+    texts = _section(groups, cdc_in_use=cdc_in_use).texts
+    return texts[texts.index(_HEADER) + 1]
+
+
+@pytest.mark.parametrize("cdc_in_use", [True, False])
+def test_an_aggregate_only_list_is_never_something_to_create(cdc_in_use: bool) -> None:
+    # FAILS WITHOUT THE FIX: the aggregate counted as a routine to create, so the text said
+    # "until you create them on Aurora DSQL" and "Create each function and procedure before
+    # anything calls it" over a list whose only advice is that Aurora DSQL cannot host it.
+    report = _report(
+        is_postgres=True,
+        tables=["app.orders"],
+        routines=[_routine("app.agg(integer)", unsupported_kind="aggregate")],
+    )
+    groups = cutover_source_objects(report, is_postgres=True)
+    assert [group.checked for group in groups] == [False]
+    assert _intro(groups, cdc_in_use) == (
+        "The tool does not migrate triggers, functions or procedures. Evaluation found 1 "
+        "routine with no Aurora DSQL form, listed below with what it advises for each. "
+        + _NO_FORM
+    )
+
+
+def test_a_trigger_and_an_aggregate_count_only_the_trigger_as_something_to_create() -> None:
+    # FAILS WITHOUT THE FIX: "Evaluation found 1 trigger and 1 routine ... Create each
+    # function and procedure before anything calls it" counted the aggregate as one.
+    report = _report(
+        is_postgres=True,
+        tables=["app.orders"],
+        triggers=[_trigger("app.orders.set_upd")],
+        routines=[_routine("app.agg(integer)", unsupported_kind="aggregate")],
+    )
+    groups = cutover_source_objects(report, is_postgres=True)
+    assert _intro(groups, True) == (
+        "The tool does not migrate triggers, functions or procedures, so until you create "
+        "them on Aurora DSQL nothing there does what they did. Evaluation found 1 trigger, "
+        "plus 1 routine with no Aurora DSQL form, listed below with what it advises for each. "
+        "Create a trigger's function before its trigger. Create the triggers now, after the "
+        "final drain and before you repoint: a trigger that exists while CDC writes does "
+        "again what the copied rows already hold. Enable any you created disabled. "
+        + _NO_FORM
+    )
+    intro = _intro(groups, False)
+    assert "Create each function and procedure" not in intro
+    assert "Evaluation found 1 trigger, plus 1 routine with no Aurora DSQL form," in intro
+    assert intro.endswith(
+        "a Drop & reload drops a table's triggers, so re-create them after one. " + _NO_FORM
+    )
+    # A function to create beside them keeps its order sentence; the no-form ones stay apart.
+    intro = _intro(_pg_groups(), True)
+    assert "Evaluation found 1 trigger and 1 routine, plus 1 routine with no Aurora DSQL " in (
+        intro
+    )
+    assert "Create each function and procedure before anything calls it, and a trigger's " in (
+        intro
+    )
+    assert intro.endswith(_NO_FORM)
+
+
+def test_without_an_aggregate_the_text_says_nothing_of_one() -> None:
+    for cdc in (True, False):
+        assert "no Aurora DSQL form" not in _intro(_mysql_groups(), cdc)
+        assert _NO_FORM not in _intro(_mysql_groups(), cdc)
 
 
 @pytest.mark.parametrize("cdc_in_use", [True, False])
@@ -761,6 +836,54 @@ def test_the_click_reads_aurora_dsql_with_the_sessions_profile_and_shows_the_res
     assert "On Aurora DSQL: 2 of 2 found" in texts
     assert "ALTER TABLE shop.orders ENABLE TRIGGER trg_orders_bi;" in texts
     assert state.cutover_objects_check is not None
+
+
+def _click_check_over_two_schemas(monkeypatch, *, tables, selection=None):
+    # Evaluation lists one trigger, in shop; a migrated table sits in sales, where the
+    # operator disabled its trigger for CDC, beside a table of sales with a disabled trigger.
+    catalog = _Catalog(
+        triggers=[_t("sales", "orders", "legacy", "D"), _t("sales", "other", "x", "D")]
+    )
+    render, _runner, _state = _screen(
+        monkeypatch,
+        catalog=catalog,
+        selection=selection,
+        groups_of=dict(is_postgres=False, tables=tables, triggers=[_trigger("shop.trg_orders_bi")]),
+    )
+    (button,) = render().buttons("Check Aurora DSQL")
+    button.kwargs["on_click"]()
+    return catalog, render().texts
+
+
+def test_the_screen_checks_the_migrated_tables_schemas_and_only_their_triggers(
+        monkeypatch) -> None:
+    # FAILS WITHOUT THE WIRING (the click passing the inventory's tables to the check): only
+    # shop would be read, so the trigger disabled on sales.orders would never be offered for
+    # re-enable, and a disabled trigger on a table not migrated would be listed.
+    catalog, texts = _click_check_over_two_schemas(
+        monkeypatch, tables=["shop.orders", "sales.orders"]
+    )
+    assert catalog.executed == [
+        (TARGET_TRIGGERS_QUERY, {"schemas": ["sales", "shop"]}),
+        (TARGET_ROUTINES_QUERY, {"schemas": ["sales", "shop"]}),
+    ]
+    assert "shop.trg_orders_bi — not found under this name" in texts
+    assert _ALSO_LINE in texts
+    assert "ALTER TABLE sales.orders ENABLE TRIGGER legacy;" in texts
+    assert not [text for text in texts if "sales.other" in text]
+
+
+def test_the_screen_checks_the_recorded_selection_not_every_table(monkeypatch) -> None:
+    # FAILS WITHOUT THE WIRING (the click passing the recorded selection to the check): the
+    # inventory's sales.other, not migrated, would have its disabled trigger listed.
+    catalog, texts = _click_check_over_two_schemas(
+        monkeypatch,
+        tables=["shop.orders", "sales.orders", "sales.other"],
+        selection=["shop.orders", "sales.orders"],
+    )
+    assert catalog.executed[0] == (TARGET_TRIGGERS_QUERY, {"schemas": ["sales", "shop"]})
+    assert "ALTER TABLE sales.orders ENABLE TRIGGER legacy;" in texts
+    assert not [text for text in texts if "sales.other" in text]
 
 
 def test_the_check_runs_as_a_job_kept_out_of_the_store_and_shows_it_runs(monkeypatch) -> None:

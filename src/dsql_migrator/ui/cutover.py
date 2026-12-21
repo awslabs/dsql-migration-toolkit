@@ -3524,13 +3524,24 @@ _ALSO_DISABLED_INTRO = (
     "Also disabled on Aurora DSQL, not on the source's list (enable one if you disabled it "
     "for the load or CDC):"
 )
+# The intro's word on the groups with no Aurora DSQL form (CutoverObjectGroup.checked is
+# False): their advice is to compute it elsewhere, so they are never counted as something to
+# create.
+_NO_FORM_SENTENCE = (
+    "Aurora DSQL cannot create an aggregate or a window function: compute what it did in a "
+    "query or in the application instead."
+)
 
 
 def _cutover_objects_intro(groups: "Sequence[CutoverObjectGroup]", *, cdc_in_use: bool) -> str:
-    """The block's explanation: why, what Evaluation found, the order, and when to create
-    the triggers on this path (only when there is a trigger). Pure."""
-    triggers = sum(len(g.names) for g in groups if g.kind == _TRIGGER_KIND)
-    routines = sum(len(g.names) for g in groups if g.kind != _TRIGGER_KIND)
+    """The block's explanation: why, what Evaluation found, the order, when to create the
+    triggers on this path (only when there is a trigger), and, apart, the aggregates and
+    window functions Aurora DSQL cannot create (only their count and what to do instead:
+    they are never "created" or ordered). Pure."""
+    checked = [group for group in groups if group.checked]
+    triggers = sum(len(g.names) for g in checked if g.kind == _TRIGGER_KIND)
+    routines = sum(len(g.names) for g in checked if g.kind != _TRIGGER_KIND)
+    no_form = sum(len(g.names) for g in groups if not g.checked)
     found = " and ".join(
         part
         for part in (
@@ -3539,10 +3550,21 @@ def _cutover_objects_intro(groups: "Sequence[CutoverObjectGroup]", *, cdc_in_use
         )
         if part
     )
+    if no_form:
+        apart = f"{_objects_noun(no_form, 'routine')} with no Aurora DSQL form"
+        found = f"{found}, plus {apart}" if found else apart
+    found_sentence = f"Evaluation found {found}, listed below with what it advises for each."
+    if not (triggers or routines):
+        # Only aggregates and window functions: nothing on the list is created on Aurora DSQL.
+        return " ".join((
+            "The tool does not migrate triggers, functions or procedures.",
+            found_sentence,
+            _NO_FORM_SENTENCE,
+        ))
     sentences = [
         "The tool does not migrate triggers, functions or procedures, so until you create "
         "them on Aurora DSQL nothing there does what they did.",
-        f"Evaluation found {found}, listed below with what it advises for each.",
+        found_sentence,
     ]
     if routines and triggers:
         sentences.append(
@@ -3564,6 +3586,8 @@ def _cutover_objects_intro(groups: "Sequence[CutoverObjectGroup]", *, cdc_in_use
             "Create the triggers now that the load is done, before you repoint: a Drop & "
             "reload drops a table's triggers, so re-create them after one."
         )
+    if no_form:
+        sentences.append(_NO_FORM_SENTENCE)
     return " ".join(sentences)
 
 
