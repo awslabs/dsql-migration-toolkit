@@ -72,7 +72,11 @@ from dsql_migrator.core.target_connection import (
     DsqlConnector,
     target_error_hint,
 )
-from dsql_migrator.core.target_introspector import target_triggers
+from dsql_migrator.core.target_introspector import (
+    tables_with_rows,
+    target_primary_keys,
+    target_triggers,
+)
 from dsql_migrator.core.converter import (
     SchemaConverter,
     SchemaConvertOptions,
@@ -187,7 +191,11 @@ from dsql_migrator.ui.data_migration._index_builds import (  # noqa: F401
     _stamp_data_loaded,
     _void_index_builds,
 )
-from dsql_migrator.ui.data_migration._models import is_quarantine_message, quarantine_message
+from dsql_migrator.ui.data_migration._models import (
+    is_quarantine_message,
+    quarantine_message,
+    schema_recreate_tables,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -6434,9 +6442,8 @@ def _log_full_load_triggers(
 
     Which tables are dropped (``replaces``) is read from the inputs the migrator is bound
     to, so a table the ledger step took out of ``replace_tables`` counts as appended to. A
-    table the load promotes to a recreate later, per table (an empty target whose key
-    differs from the applied DDL), is not known yet here: its trigger is named as one that
-    fires though the recreate drops it. One catalog read over one connection
+    table the table loop recreates for its key (:func:`_key_recreated_tables`) counts as
+    dropped, as the Start dialog shows it. One catalog read over one connection
     (:func:`target_triggers`), made before any table is dropped; none when the run has no
     target to read. Never refuses the run, and a read that fails logs nothing."""
     if inputs is None or getattr(inputs, "target_config", None) is None:
@@ -6446,16 +6453,18 @@ def _log_full_load_triggers(
         names = list(table_names)
         if not names:
             return
-        found = target_triggers(
-            names,
-            connection_factory=DsqlConnector(
-                inputs.target_config, aws_profile=inputs.aws_profile
-            ).connect,
+        connect = DsqlConnector(inputs.target_config, aws_profile=inputs.aws_profile).connect
+        found = target_triggers(names, connection_factory=connect)
+        recreated = _key_recreated_tables(
+            run_inputs,
+            [name for name in names if found.get(name) and not run_inputs.replaces(name)],
+            connect,
         )
         appended: list = []
         dropped: list = []
         for name in names:
-            (dropped if run_inputs.replaces(name) else appended).extend(found.get(name, ()))
+            drops = run_inputs.replaces(name) or name in recreated
+            (dropped if drops else appended).extend(found.get(name, ()))
         detail = trigger_log_detail(
             appended,
             writer="load",
@@ -6475,6 +6484,46 @@ def _log_full_load_triggers(
             status=ActivityStatus.WARNING,
             detail=detail,
         )
+
+
+def _key_recreated_tables(
+    inputs: "DataMigrationInputs",
+    names: "Sequence[str]",
+    connection_factory: "Callable[[], Any]",
+) -> frozenset:
+    """Which of the appended ``names`` the table loop drops and recreates for their key: an
+    applied key (Schema Conversion's DDL) that differs from the source key, on a target that
+    is empty and not already keyed the applied way (``_needs_empty_target_promotion``).
+
+    The Start dialog's rule (:func:`schema_recreate_tables`) over the dialog's own two reads
+    (rows, live key), made only for a table whose applied key differs, so a run with none
+    reads nothing more. None while CDC streams into the target (nothing is recreated then).
+    A read that fails keeps every table appended (the line is a warning only)."""
+    if not names or getattr(inputs, "cdc_coexisting", False):
+        return frozenset()
+
+    def _rule(tables, **facts):
+        return schema_recreate_tables(
+            tables,
+            table_conversions=getattr(inputs, "table_conversions", None),
+            inventory=getattr(inputs, "inventory", None),
+            **facts,
+        )
+
+    candidates = _rule(names, tables_with_data=())
+    if not candidates:
+        return frozenset()
+    try:
+        rows = tables_with_rows(candidates, connection_factory=connection_factory)
+        keys = target_primary_keys(candidates, connection_factory=connection_factory)
+    except Exception as exc:  # noqa: BLE001 - a warning only: name them as appended
+        _LOGGER.warning(
+            "Could not read the target's rows or keys (%s); the trigger warning names a table "
+            "it may recreate for its key as appended",
+            type(exc).__name__,
+        )
+        return frozenset()
+    return frozenset(_rule(candidates, tables_with_data=rows, target_keys=keys))
 
 
 def watermark_coordinate(

@@ -18,7 +18,8 @@ the code fails here rather than leaving the entry wrong.
   zone block writes a fixed offset as an INTERVAL, and for a zone Evaluation could not tell
   says what to run and, for MySQL, how to change a clock default written in UTC.
 * Known issues: each new one still holds (a view's trigger is never read for a Replace or a
-  Drop & reload, the job's line is decided before the load's lazy recreate, no check without a checked group,
+  Drop & reload, the job's line is decided before the load's lazy recreate -- fixed in
+  v0.1.597, where it names such a table's trigger as dropped --, no check without a checked group,
   name-only matching, the PostgreSQL collector reads no trigger state, Validation reads no
   trigger), and the carried ones are one line.
 * Documentation: each manual section the bullet names holds its change.
@@ -519,14 +520,37 @@ def test_the_view_trigger_line(language: str) -> None:
     assert "Replace" in line and "Drop & reload" in line, language
 
 
-def test_the_job_line_counts_as_appended_a_table_the_load_recreates_later(monkeypatch) -> None:
-    # Only replace_tables counts as dropped when the job reads; an empty table whose key
-    # differs is promoted to a recreate later, per table (_needs_empty_target_promotion).
+def test_the_job_line_counts_as_dropped_a_table_the_load_recreates_for_its_key(
+    monkeypatch,
+) -> None:
+    # The known issue below held until v0.1.597 step 4: an empty table whose applied key
+    # differs is still recreated later, per table (_needs_empty_target_promotion), but the
+    # job's line now reads its rows and live key first and names its trigger as dropped, as
+    # the Start dialog does (tests/test_v597_full_load_trigger_key_recreate.py).
+    import dataclasses
+
+    from dsql_migrator.core.converter import TableConversion
+    from dsql_migrator.core.models import ColumnDef, TableDef
+
+    from tests.test_v597_full_load_trigger_key_recreate import _fake_probes
+
     assert callable(engine_mod._needs_empty_target_promotion)
-    ((_action, logged),) = _full_load_line(monkeypatch, _inputs(), [_trigger()])
+    orders = TableDef(name="app.orders", primary_key=["id"], columns=[
+        ColumnDef(name="tenant_id", mysql_type="bigint"), ColumnDef(name="id", mysql_type="bigint"),
+    ])
+    inputs = dataclasses.replace(
+        _inputs(table_conversions={"app.orders": TableConversion(
+            table="app.orders",
+            target_ddl=("CREATE TABLE app.orders (tenant_id bigint NOT NULL, id bigint NOT "
+                        "NULL, PRIMARY KEY (tenant_id, id))"),
+        )}),
+        inventory=SourceInventory(tables=[orders]),
+    )
+    _fake_probes(monkeypatch)  # empty, and still keyed (id)
+    ((_action, logged),) = _full_load_line(monkeypatch, inputs, [_trigger()])
     assert logged["detail"].startswith(
-        "1 enabled trigger on a table this load writes fires as the load writes each row: "
-        "audit on app.orders."
+        "1 trigger on a table this load drops and recreates is dropped with it, and nothing "
+        "re-creates it: audit on app.orders."
     )
 
 
