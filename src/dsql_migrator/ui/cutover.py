@@ -11,12 +11,13 @@ acknowledgement, and runs the runbook's actions in the background: the identity-
 (:func:`_run_cutover_foreign_keys`), the restore of the DEFAULTs the column exclusions
 dropped (:func:`_run_cutover_default_restore`), and the read-only check of the triggers and
 routines Evaluation found, which the tool does not migrate (:func:`_run_cutover_objects_check`,
-listed by :func:`_render_cutover_objects_block`). The three CDC gates (dead-letter, REPLICA
-IDENTITY, source schema) hold the runbook until their check passes or is waived
-(:func:`_render_cdc_dlq_gate`, :func:`_render_probe_gate`); on a CDC migration, Finish also
-waits for the preserved foreign keys to be in place, and for Aurora DSQL to validate the ones
-a MySQL CDC stream can break, each hold with its own waiver (:func:`cutover_finish_fk_gate`,
-:func:`cutover_fk_held`).
+listed by :func:`_render_cutover_objects_block`). The runbook also gives the session time
+zone Evaluation reported (:func:`_render_session_time_zone_block`). The three CDC gates
+(dead-letter, REPLICA IDENTITY, source schema) hold the runbook until their check passes or
+is waived (:func:`_render_cdc_dlq_gate`, :func:`_render_probe_gate`); on a CDC migration,
+Finish also waits for the preserved foreign keys to be in place, and for Aurora DSQL to
+validate the ones a MySQL CDC stream can break, each hold with its own waiver
+(:func:`cutover_finish_fk_gate`, :func:`cutover_fk_held`).
 
 It was split out of :mod:`dsql_migrator.ui.validation`, which re-exports every name defined
 here (private ones too), so ``from dsql_migrator.ui.validation import ...`` of any of them
@@ -39,11 +40,12 @@ from dsql_migrator.core.activity_log import (
     ActivityStatus,
     log_activity,
 )
-from dsql_migrator.core.assessor import KIND_TRIGGER, kind_label
+from dsql_migrator.core.assessor import KIND_TRIGGER, SOURCE_TIME_ZONE_RULE_ID, kind_label
 from dsql_migrator.core.job_manager import JobManager
 # core's job_is_live under this module's name (ui.validation re-exports it)
 from dsql_migrator.core.job_manager import job_is_live as _job_live
 from dsql_migrator.core.models import (
+    AssessmentItem,
     CdcCatalogDriftWaiver,
     CdcDlqWaiver,
     CdcReplicaIdentityWaiver,
@@ -51,6 +53,7 @@ from dsql_migrator.core.models import (
     StepStatus,
     ValidationReport,
 )
+from dsql_migrator.core.source_time_zone import SourceZone, resolve_source_zone
 from dsql_migrator.ui.cdc_dlq_gate import (
     READ_FAILED,
     READ_INCOMPLETE,
@@ -1101,6 +1104,37 @@ def _cutover_source_objects(
         is_postgres=session_source_type(session) is SourceType.POSTGRES,
         selected_tables=_migrated_tables(migration_state),
     )
+
+
+def _cutover_session_time_zone(
+    eval_store: "Optional[EvaluationStore]", session_id: str, session: object
+) -> "Optional[tuple[AssessmentItem, Optional[SourceZone]]]":
+    """Evaluation's ``SOURCE_TIME_ZONE`` item, with the source's zone when it is one an
+    Aurora DSQL session can be set to (a zone name or a fixed offset: ``SourceZone.shifts``),
+    else ``None`` beside the item -- Evaluation could not tell the zone the application's
+    sessions get (``SYSTEM`` reported by an abbreviation, a POSIX rule, an unread zone, a
+    PostgreSQL source in UTC with a role of another zone).
+
+    ``None`` without the item: a source in UTC, no Evaluation report, or one from before
+    Evaluation read the source's time zone, even when its settings name a zone. The zone is
+    resolved from the settings Evaluation read, as its item was. Pure, no DB."""
+    if eval_store is None:
+        return None
+    result = eval_store.get_or_create(session_id).result
+    assessment = getattr(result, "assessment", None) if result is not None else None
+    item = next(
+        (
+            item
+            for item in getattr(assessment, "items", None) or ()
+            if item.rule_id == SOURCE_TIME_ZONE_RULE_ID
+        ),
+        None,
+    )
+    if item is None:
+        return None
+    settings = getattr(getattr(result, "inventory", None), "server_settings", None) or {}
+    zone = resolve_source_zone(settings, session_source_type(session))
+    return item, (zone if zone.shifts else None)
 
 
 def _objects_check_stamp(check: "CutoverObjectsCheck") -> str:
@@ -2480,6 +2514,8 @@ def build_cutover_screen(
                 and any(group.checked for group in _source_objects)
                 else None
             ),
+            # The session time zone Evaluation reported (SOURCE_TIME_ZONE): text only.
+            session_time_zone=_cutover_session_time_zone(eval_store, session_id, session),
         )
 
         done = get_status(session.workflow, WorkflowStep.CUT_OVER) is StepStatus.DONE
@@ -2976,6 +3012,7 @@ def _render_cutover_section(
     objects_check: "Optional[CutoverObjectsCheck]" = None,
     objects_checking: bool = False,
     on_check_objects: "Optional[Callable[[], None]]" = None,
+    session_time_zone: "Optional[tuple[AssessmentItem, Optional[SourceZone]]]" = None,
 ) -> None:
     """Render the go-path cut-over runbook as its OWN titled section card.
 
@@ -3009,6 +3046,12 @@ def _render_cutover_section(
     none of them. ``on_check_objects`` adds its read-only **Check Aurora DSQL**,
     ``objects_checking`` while it runs and ``objects_check`` what it found (see
     :func:`_render_cutover_objects_block`). With none the screen is unchanged.
+
+    ``session_time_zone`` (Evaluation's ``SOURCE_TIME_ZONE`` item, and the source's zone when
+    it can be set, :func:`_cutover_session_time_zone`) adds "Before you repoint: set the
+    session time zone" after that: the ``SET TIME ZONE`` the application runs on each Aurora
+    DSQL connection, or, when Evaluation could not tell the zone, its finding and what to
+    run (:func:`_render_session_time_zone_block`). ``None``: the screen is unchanged.
 
     The FK-apply block is shown whenever ``fk_pending_count > 0`` (regardless of CDC): a
     CDC migration applies the deferred FKs here, and a Full-Load-only migration re-offers
@@ -3432,6 +3475,11 @@ def _render_cutover_section(
                 checking=objects_checking, on_check=on_check_objects,
             )
 
+        if session_time_zone is not None:
+            _render_session_time_zone_block(
+                ui, session_time_zone, source_engine=source_engine
+            )
+
         # Rollback caveat: once the app writes to DSQL, those rows exist only there
         # (this tool does not replicate DSQL -> MySQL), so keep the source as a
         # read-only rollback anchor until sign-off. Point-in-time recovery is off by
@@ -3707,6 +3755,69 @@ def _render_cutover_objects_block(
                     ui.label(statement).classes(  # type: ignore[attr-defined]
                         "text-xs font-mono wrap-anywhere text-gray-800"
                     )
+
+
+# What to run at cut over when Evaluation could not tell the source's zone (the item's risk,
+# shown above it, says what it read). Not the item's recommendation: that says to edit the
+# clock defaults in Schema Conversion, and after the load an edited table is a Replace, which
+# drops the loaded rows (and a CDC migration refuses it).
+_TIME_ZONE_ADVISORY = (
+    "If the application's sessions run in a zone other than UTC, have the application run SET "
+    "TIME ZONE 'Area/City' (that zone) on every new Aurora DSQL connection, and test it before "
+    "you repoint."
+)
+
+
+def _render_session_time_zone_block(
+    ui: object,
+    session_time_zone: "tuple[AssessmentItem, Optional[SourceZone]]",
+    *,
+    source_engine: str,
+) -> None:
+    """The "Before you repoint: set the session time zone" block (no I/O, no state).
+
+    An Aurora DSQL session runs in UTC unless it sets another zone, so an application that
+    relies on the session's zone gets UTC after the repoint. ``session_time_zone`` is
+    Evaluation's ``SOURCE_TIME_ZONE`` item and the source's zone
+    (:func:`_cutover_session_time_zone`). A zone it can be set to gets the ``SET TIME ZONE``
+    for every new connection (a fixed offset as an INTERVAL: as a string, '+09:00' is read
+    as a POSIX zone, west of UTC). Without one, the item's finding word for word -- the zone
+    and the roles Evaluation read -- and what to run.
+    """
+    from dsql_migrator.ui.design import CODE_SURFACE_CLASSES
+
+    item, zone = session_time_zone
+    with ui.column().classes(  # type: ignore[attr-defined]
+        "w-full gap-1 mt-1 pt-2 border-t border-gray-100"
+    ):
+        ui.label(  # type: ignore[attr-defined]
+            "Before you repoint: set the session time zone"
+        ).classes("text-sm font-semibold text-gray-900")
+        if zone is None:
+            for text in (item.risk, _TIME_ZONE_ADVISORY):
+                if text:
+                    ui.label(text).classes(  # type: ignore[attr-defined]
+                        "text-xs text-gray-600 leading-snug"
+                    )
+            return
+        clock = (
+            "now() or CURRENT_DATE"
+            if source_engine == "PostgreSQL"
+            else "NOW(), CURRENT_TIMESTAMP or CURDATE()"
+        )
+        ui.label(  # type: ignore[attr-defined]
+            f"The source runs in time zone {zone.label} (Evaluation's SOURCE_TIME_ZONE), and an "
+            "Aurora DSQL session runs in UTC unless it sets another zone. If the application "
+            f"relies on the session's zone ({clock} written into a column without a time "
+            "zone, or compared with one), have it run this on every new Aurora DSQL "
+            "connection, and test it before you repoint:"
+        ).classes("text-xs text-gray-600 leading-snug")
+        with ui.column().classes(  # type: ignore[attr-defined]
+            f"w-full gap-0 p-2 {CODE_SURFACE_CLASSES}"
+        ):
+            ui.label(f"{zone.set_statement()};").classes(  # type: ignore[attr-defined]
+                "text-xs font-mono wrap-anywhere text-gray-800"
+            )
 
 
 def _restore_hint(
