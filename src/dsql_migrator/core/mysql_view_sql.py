@@ -2475,6 +2475,46 @@ def inline_having_aliases(
     return notes
 
 
+def _regexp_match_type(node: exp.RegexpLike) -> Optional[str]:
+    """MySQL's ``REGEXP_LIKE(s, pattern, match_type)`` written with its match type, in place,
+    and the note on what it cannot keep, or None: sqlglot keeps the match type but writes ``s
+    ~ pattern``, case-sensitive, without it. A literal made of ``c`` and ``i`` letters is its
+    last letter's (MySQL 8.0): ``i`` is ``s ~* pattern``, ``c`` ``s ~ pattern``; ``''`` is no
+    match type. Any other -- ``m``, ``n``, ``u``, a letter MySQL refuses, NULL, one read at
+    run time -- is written without it, and noted. A kept ``i`` is noted where the pattern is
+    not a string of ASCII characters: Aurora DSQL's ``~*`` folds the case of A-Z only (its C
+    collation: PostgreSQL 16, 'École' COLLATE "C" ~* '^é' is false), MySQL's every letter's
+    (8.0: REGEXP_LIKE('École', '^é', 'i') is 1)."""
+    flag = node.args.get("flag")
+    if flag is None:
+        return None
+    node.set("flag", None)  # the tree holds what is written, as the row locks read it
+    letters = flag.name if isinstance(flag, exp.Literal) and flag.is_string else None
+    match_type = flag.sql(dialect="mysql")
+    if letters is None or not set(letters) <= {"c", "i"}:
+        return (
+            f"REGEXP_LIKE() is given the match type {match_type}, which the conversion cannot "
+            "keep: it is written as ~ (case-sensitive) without it, so the match can find other "
+            "rows on Aurora DSQL. Only a literal match type of 'c' (case-sensitive, ~) or 'i' "
+            "(case-insensitive, ~*) is converted: rewrite this match."
+        )
+    if not letters.endswith("i"):
+        return None
+    pattern = node.expression
+    node.replace(exp.RegexpILike(this=node.this, expression=pattern))
+    if isinstance(pattern, exp.Literal) and pattern.is_string and pattern.name.isascii():
+        return None
+    shown = pattern.sql(dialect="mysql")
+    shown = shown if len(shown) <= 60 else shown[:57] + "..."
+    return (
+        f"REGEXP_LIKE() with the match type {match_type} is written as ~* (case-insensitive), "
+        "which on Aurora DSQL folds the case of A-Z only (its C collation): MySQL folds every "
+        f"letter's ('é' matches 'É'), so with the pattern {shown} -- letters outside A-Z, or "
+        "one read at run time -- the match can find other rows. Write both cases of such a "
+        "letter into the pattern ('[éÉ]')."
+    )
+
+
 _ASCII_FOLD_TABLE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
@@ -2584,6 +2624,8 @@ def _rewrite_mysql_calls(
       DATETIME read in the session's time zone), every format written by
       :func:`_mysql_format_to_pg`; a TIME operand of a date format on the current date and
       an integer yyyymmdd one as that date, as MySQL reads them;
+    * REGEXP_LIKE(s, p, match_type) -> s ~* p / s ~ p for a match type of 'i' / 'c' letters
+      (:func:`_regexp_match_type`);
     * a JOIN (or INNER JOIN) with no ON -> a CROSS JOIN, which binds as JOIN does (a comma
       stays one), CROSS JOIN ... ON and STRAIGHT_JOIN -> JOIN.
     The statistics are read right by :class:`_MySqlViewDialect` (VAR_SAMP, STDDEV ...)."""
@@ -5424,6 +5466,12 @@ def _rewrite_mysql_calls(
         issue(_untyped_condition_note(untyped))
     if untyped_extremes:
         issue(_untyped_extreme_note(untyped_extremes))
+    # REGEXP_LIKE's match type, after every pass above has read the REGEXP_LIKE as one of
+    # MySQL's predicates.
+    for node in nodes(exp.RegexpLike):
+        text = _regexp_match_type(node)
+        if text is not None:
+            issue(text)
 
     # A call sqlglot does not know stays an Anonymous function and is emitted as written:
     # a MySQL-only function (FIND_IN_SET, UNIX_TIMESTAMP) or a user one -- unless
@@ -6236,13 +6284,15 @@ def _exists_rels(node: exp.Exists) -> "set[str]":
     (subquery)`` needs non-NULL: those its WHERE is never true for the NULL row of, less the
     subquery's own (:func:`_strict_rels`). Only for a subquery PostgreSQL 16 pulls up
     (simplify_EXISTS_query, convert_EXISTS_sublink_to_join), narrowed to what is cheap to
-    tell: one SELECT over plain tables with a WHERE, and no WITH, aggregate, GROUP BY,
+    tell: one SELECT over named tables with a WHERE, and no WITH, aggregate, GROUP BY,
     DISTINCT, HAVING, window, OFFSET or row lock, a LIMIT only of a positive number, every
     column of a JOIN's ON qualified by the subquery's own tables, and nothing volatile (RAND,
     UUID) in its WHERE. Its select list and ORDER BY are dropped there, so an outer column in
-    them does not matter. Else no table (live, Aurora DSQL, 2026-12-22: three shapes PostgreSQL
-    also pulls up -- GROUP BY without an aggregate, DISTINCT, a derived table -- count for
-    none here, a needless rewrite only)."""
+    them does not matter. Not a table function (JSON_TABLE(b.j, ...), which sqlglot holds as a
+    table): one that reads the outer row outside the WHERE keeps the EXISTS where it is
+    (PostgreSQL 18, 0A000). Else no table (live, Aurora DSQL, 2026-12-22: three shapes
+    PostgreSQL also pulls up -- GROUP BY without an aggregate, DISTINCT, a derived table --
+    count for none here, a needless rewrite only)."""
     query = node.this
     if isinstance(query, exp.Subquery):
         query = query.this
@@ -6261,7 +6311,7 @@ def _exists_rels(node: exp.Exists) -> "set[str]":
     if source is None or where is None:
         return set()
     items = [source.this, *(join.this for join in joins)]
-    if not all(isinstance(item, exp.Table) for item in items):
+    if not all(isinstance(item, exp.Table) and isinstance(item.this, exp.Identifier) for item in items):
         return set()
     own = {(item.alias_or_name or "").lower() for item in items}
     for join in joins:

@@ -20,7 +20,9 @@ only.
 MySQL's ``REGEXP_LIKE(s, p, 'i')`` was written ``s ~ p``, which is case-sensitive: the match
 type was dropped and the statement graded Automatic. A literal match type of ``c`` / ``i``
 letters (the last one wins, MySQL 8.0) is ``~`` / ``~*`` now; any other (``m``, ``n``, ``u``,
-NULL, one read at run time) is Review needed.
+NULL, one read at run time) is Review needed. So in a Schema Conversion view too; and a kept
+``i`` over a pattern that is not ASCII text is Review needed, since Aurora DSQL's ``~*`` folds
+the case of A-Z only. A PostgreSQL source's ``regexp_like(s, p, flags)`` keeps its flags.
 """
 
 from __future__ import annotations
@@ -220,3 +222,109 @@ def test_regexp_like_without_a_match_type_is_unchanged() -> None:
         result = _convert(sql)
         assert result.converted_sql == "SELECT id FROM t WHERE CAST(s AS TEXT) ~ '^a'"
         assert result.classification is Classification.AUTO
+
+
+# -- 4. Review follow-up -------------------------------------------------------------------
+
+
+def test_an_exists_over_a_table_function_of_the_outer_row_leaves_the_join_outer() -> None:
+    # FAILS WITHOUT THE FIX: noted ROW_LOCK_OCC. sqlglot holds JSON_TABLE(...) as a table,
+    # but it reads b.j outside the subquery's WHERE, so PostgreSQL does not pull the EXISTS up
+    # and the join stays outer (PostgreSQL 18, the converted statement: 0A000).
+    sql = (
+        f"{_LJ} WHERE EXISTS (SELECT 1 FROM JSON_TABLE(b.j, '$[*]' COLUMNS (k INT PATH '$')) jt "
+        "WHERE jt.k = b.x) FOR UPDATE"
+    )
+    assert _lock_code(sql) == CODE_ROW_LOCK_REFUSED
+
+
+@pytest.mark.parametrize(
+    "pattern, match_type, shown",
+    [
+        # FAILS WITHOUT THE FIX: each graded Automatic with no note. Aurora DSQL's ~* folds
+        # the case of A-Z only (C collation: PostgreSQL 16, 'École' COLLATE "C" ~* '^é' is
+        # false), MySQL's every letter's (8.0: REGEXP_LIKE('École', '^é', 'i') is 1).
+        ("'^é'", "'i'", "'^é'"),
+        ("'^é'", "'ci'", "'^é'"),
+        ("?", "'i'", "?"),  # read at run time
+        ("t.p", "'i'", "t.p"),
+    ],
+)
+def test_a_case_insensitive_match_past_a_to_z_is_review_needed(pattern, match_type, shown) -> None:
+    result = _convert(f"SELECT id FROM t WHERE REGEXP_LIKE(s, {pattern}, {match_type})")
+    assert "CAST(s AS TEXT) ~* " in result.converted_sql
+    assert result.classification is Classification.MANUAL
+    (note,) = [w for w in result.warnings if w.code == CODE_MYSQL_SEMANTICS]
+    assert note.classification is Classification.MANUAL
+    assert f"match type {match_type}" in note.message, note.message
+    assert f"pattern {shown}" in note.message and "A-Z" in note.message, note.message
+
+
+def test_a_case_sensitive_match_past_a_to_z_needs_no_note() -> None:
+    result = _convert("SELECT id FROM t WHERE REGEXP_LIKE(s, '^é', 'c')")
+    assert result.converted_sql == "SELECT id FROM t WHERE CAST(s AS TEXT) ~ '^é'"
+    assert result.classification is Classification.AUTO and result.warnings == []
+
+
+def _view(where: str):
+    from dsql_migrator.core.converter import SchemaConverter
+    from dsql_migrator.core.models import ViewDef
+
+    return SchemaConverter().convert_view(
+        ViewDef(name="app.v1", definition=f"select `t`.`id` AS `id` from `app`.`t` where {where}")
+    )
+
+
+@pytest.mark.parametrize(
+    "match_type, operator",
+    [
+        ("'i'", "~*"),  # FAILS WITHOUT THE FIX: written ~ (case-sensitive), no note
+        ("'ic'", "~"),
+    ],
+)
+def test_a_view_keeps_the_match_type(match_type, operator) -> None:
+    result = _view(f"regexp_like(`t`.`s`,'^a',{match_type})")
+    assert f"CAST(\"t\".\"s\" AS TEXT) {operator} '^a'" in result.target_ddl, result.target_ddl
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    "pattern, match_type, written, phrase",
+    [
+        # FAILS WITHOUT THE FIX: written ~, no note.
+        ("'^a'", "'m'", "~ '^a'", "match type 'm'"),
+        ("'^é'", "'i'", "~* '^é'", "pattern '^é'"),
+    ],
+)
+def test_a_view_reports_a_match_type_it_cannot_keep(pattern, match_type, written, phrase) -> None:
+    result = _view(f"regexp_like(`t`.`s`,{pattern},{match_type})")
+    assert f"CAST(\"t\".\"s\" AS TEXT) {written}" in result.target_ddl, result.target_ddl
+    (note,) = result.warnings
+    assert note.classification is Classification.MANUAL
+    assert phrase in note.message, note.message
+
+
+@pytest.mark.parametrize(
+    "flags, written",
+    [
+        # FAILS WITHOUT THE FIX: each written s ~ '^a', its flags dropped.
+        ("'i'", "s ~* '^a'"),
+        ("'ci'", "s ~* '^a'"),
+        ("'n'", "REGEXP_LIKE(s, '^a', 'n')"),
+        ("'in'", "REGEXP_LIKE(s, '^a', 'in')"),
+        ("t.f", "REGEXP_LIKE(s, '^a', t.f)"),
+        # As before: the last of c / i wins in PostgreSQL too ('ic' is case-sensitive).
+        ("'c'", "s ~ '^a'"),
+        ("'ic'", "s ~ '^a'"),
+        ("''", "s ~ '^a'"),
+    ],
+)
+def test_a_postgresql_regexp_like_keeps_its_flags(flags, written) -> None:
+    result = _convert(f"SELECT id FROM t WHERE regexp_like(s, '^a', {flags})", SourceType.POSTGRES)
+    assert result.converted_sql == f"SELECT id FROM t WHERE {written}"
+    assert result.classification is Classification.AUTO, result.warnings
+
+
+def test_a_postgresql_regexp_like_without_flags_is_unchanged() -> None:
+    result = _convert("SELECT id FROM t WHERE regexp_like(s, '^a')", SourceType.POSTGRES)
+    assert result.converted_sql == "SELECT id FROM t WHERE s ~ '^a'"
