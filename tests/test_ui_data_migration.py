@@ -4024,6 +4024,7 @@ def _run_start_cdc_capture(
     selected=None,
     migration_type=None,
     gtid_state="OFF",
+    triggers_read=None,
 ):
     """Drive _start_cdc_deploy end to end (running the submitted job body) and capture it.
 
@@ -4045,6 +4046,9 @@ def _run_start_cdc_capture(
     keeps today's file:position start); a ``GtidSourceState`` is returned as is; ``None``
     leaves the real reader (no source password -> no-source-connection). The calls are in
     ``"gtid_reads"`` as ``(session, gtid_set)``.
+
+    v0.1.596 knob: ``triggers_read`` replaces the job's read of the target's triggers on the
+    captured tables (``_cdc_ui._read_target_triggers``; default: none there).
     """
     from types import SimpleNamespace
 
@@ -4106,6 +4110,12 @@ def _run_start_cdc_capture(
     # the gate itself is covered by test_cdc_start_*_foreign_key* below.
     monkeypatch.setattr(
         _cdcui, "_probe_cdc_blocking_foreign_keys", lambda *a, **k: None
+    )
+    # The job's read of the target's triggers on the captured tables (v0.1.596) would
+    # connect to this fake session's target: none there unless ``triggers_read`` says so
+    # (tests/test_v596_cdc_trigger_notice).
+    monkeypatch.setattr(
+        _cdcui, "_read_target_triggers", triggers_read or (lambda *a, **k: {})
     )
     # A host config with the given seed mode (patched so the test is env-independent).
     monkeypatch.setattr(
@@ -20138,6 +20148,8 @@ def test_start_cdc_job_proceeds_when_the_target_has_no_enforced_foreign_keys(
         "_probe_cdc_blocking_foreign_keys",
         lambda *a, **k: CdcBlockingForeignKeys(ours=[], foreign=[], unknown_tables=[]),
     )
+    # ...and no trigger on the captured tables (v0.1.596: the job reads them on the target).
+    monkeypatch.setattr(_cdcui, "_read_target_triggers", lambda *a, **k: {})
     monkeypatch.setattr(_dep, "build_cdc_stack_deployer", lambda *a, **k: _Deployer())
     monkeypatch.setattr(
         _dep, "run_cdc_start",

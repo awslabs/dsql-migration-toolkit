@@ -638,6 +638,8 @@ def _dialog(monkeypatch, state, found, *, session=None):
     fl_job = SimpleNamespace(job_id="job-1", watermark=watermark, status="DONE")
     monkeypatch.setattr(target_introspector, "target_column_types", _read)
     monkeypatch.setattr(_cdc_ui, "_cdc_fk_connection_factory", lambda _s: "connect")
+    # No trigger on the captured tables (the dialog reads them too, v0.1.596).
+    monkeypatch.setattr(_cdc_ui, "_read_target_triggers", lambda *_a, **_k: {})
     monkeypatch.setattr(_cdc_ui, "_render_notice", _notice)
     for name in ("cdc_deploy_connection_blocker", "_probe_binlog_resume_gap",
                  "_probe_cdc_blocking_foreign_keys", "_pg_objects_gate_block",

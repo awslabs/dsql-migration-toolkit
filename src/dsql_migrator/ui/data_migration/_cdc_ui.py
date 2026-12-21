@@ -213,6 +213,8 @@ from dsql_migrator.ui.design import (
     render_notice,
     section_header,
 )
+# The target-trigger warning texts (NiceGUI-free, imports only core: no cycle).
+from dsql_migrator.ui.trigger_notices import firing_notice, trigger_log_detail
 
 # This module imports NOTHING back from the package ``__init__`` at its top level
 # (dmshared-05): ``__init__`` imports THIS module for re-export, so such an import only
@@ -5143,6 +5145,70 @@ def _live_inet_text_key_notice(
     ))
 
 
+# The activity-log action of the Start CDC job's warning about the enabled target triggers on
+# the captured tables (_log_cdc_triggers): Retry CDC opens no dialog.
+CDC_TRIGGERS_ACTION = "enabled triggers on captured tables"
+
+
+def _read_target_triggers(session, names: "Sequence[str]") -> "Optional[dict]":
+    """``{table: (TargetTrigger, ...)}`` of the triggers on Aurora DSQL on the captured
+    ``names``, enabled or not, or ``None`` when the session has no target to read
+    (:func:`_cdc_fk_connection_factory`): nothing is read then. BLOCKING I/O, one catalog
+    query over one connection (``target_introspector.target_triggers``), none when ``names``
+    is empty: the Start CDC dialog runs it through ``run.io_bound``, the Start CDC job on its
+    worker thread. Raises when the target cannot be read (unknown is not "no trigger").
+
+    The one read both callers share (:func:`_live_trigger_notice`, :func:`_log_cdc_triggers`),
+    so a test fakes it here."""
+    from dsql_migrator.core.target_introspector import target_triggers
+
+    connect = _cdc_fk_connection_factory(session)
+    if connect is None:
+        return None
+    return target_triggers(names, connection_factory=connect)
+
+
+def _triggers_on(found: "Optional[Mapping]", names: "Sequence[str]") -> list:
+    """The triggers ``found`` (:func:`_read_target_triggers`) holds on the captured
+    ``names``."""
+    return [trigger for name in names for trigger in (found or {}).get(name, ())]
+
+
+def _live_trigger_notice(
+    session, names: "Sequence[str]"
+) -> "Optional[tuple[str, str, str]]":
+    """Start CDC's dialog's ``(header, body, statements)`` about the enabled ('O'/'A')
+    triggers on Aurora DSQL on the captured ``names``, which fire on every change the sink
+    applies (the changes already hold what the source's triggers did), with the
+    ``ALTER TABLE … DISABLE TRIGGER …`` of each; ``None`` when none fires or there is no
+    target. BLOCKING I/O (:func:`_read_target_triggers`); raises when the target cannot be
+    read. A warning only: it never holds Start."""
+    found = _read_target_triggers(session, names)
+    return firing_notice(_triggers_on(found, names), writer="cdc", cdc_migration=True)
+
+
+def _log_cdc_triggers(session, names: "Sequence[str]") -> None:
+    """One WARNING activity line naming the enabled triggers on Aurora DSQL on the captured
+    ``names`` (:func:`_read_target_triggers`): each fires on every change the sink applies.
+    Retry CDC starts the job with no dialog, so this line is its only warning; a Start
+    confirmed in the dialog logs it too, after the dialog showed it. Run by the Start CDC job
+    on its worker thread (BLOCKING I/O). Never refuses; nothing is logged when none fires,
+    when there is no target, or when the read fails."""
+    try:
+        found = _read_target_triggers(session, names)
+        detail = trigger_log_detail(
+            _triggers_on(found, names), writer="cdc", cdc_migration=True
+        )
+    except Exception as exc:  # noqa: BLE001 - a warning only: the Start goes on without it
+        _LOGGER.warning(
+            "Could not read the target's triggers (%s); no trigger warning logged",
+            type(exc).__name__,
+        )
+        return
+    if detail is not None:
+        _log_cdc_event(CDC_TRIGGERS_ACTION, status=ActivityStatus.WARNING, detail=detail)
+
+
 def _network_uncaptured(migration_state, inventory, tables) -> "dict[str, frozenset[str]]":
     """``{table: columns}`` CDC does not send for ``tables`` (the captured or selected
     tables): the column exclusions and STORED generated columns of their capture
@@ -7628,6 +7694,9 @@ async def _open_cdc_start_dialog(
     network_block: Optional[str] = None
     # ...and a captured PostgreSQL inet primary key that is text there (a warning).
     inet_key_notice: Optional[tuple] = None
+    # ...and the enabled triggers on the captured tables, which fire on every change the
+    # sink applies (a warning: header, body and the DISABLE statements).
+    trigger_notice: Optional[tuple] = None
     pg_objects_block: Optional[tuple] = None
     # The same gate for the Start the block's re-snapshot remedy would unlock (G25).
     pg_resnapshot_block: Optional[tuple] = None
@@ -7783,6 +7852,16 @@ async def _open_cdc_start_dialog(
                 )
             except Exception:  # noqa: BLE001 - advisory only; never block the dialog
                 inet_key_notice = None
+            # The enabled triggers on Aurora DSQL on the same captured tables: each fires on
+            # every change the sink applies, doing again what the streamed change already
+            # holds. A warning, never a hold; a read that fails says nothing (the job reads
+            # them again and logs them). Blocking DSQL I/O -> run.io_bound.
+            try:
+                trigger_notice = await run.io_bound(
+                    _live_trigger_notice, session, _network_names
+                )
+            except Exception:  # noqa: BLE001 - advisory only; never block the dialog
+                trigger_notice = None
             # MySQL: a recovery-mode start rebuilds Debezium's schema history from the
             # tables as they are NOW and reads OLDER binlog rows with it, so a captured
             # table changed since the start point breaks the stream -- loudly or SILENTLY.
@@ -8018,6 +8097,13 @@ async def _open_cdc_start_dialog(
             _render_notice(
                 ui, tone="warning", header=inet_key_notice[0], body=inet_key_notice[1]
             )
+        if trigger_notice:
+            from dsql_migrator.ui.data_migration._full_load_ui import _TRIGGER_CODE_CLASSES
+
+            _render_notice(
+                ui, tone="warning", header=trigger_notice[0], body=trigger_notice[1]
+            )
+            ui.code(trigger_notice[2], language="sql").classes(_TRIGGER_CODE_CLASSES)  # type: ignore[attr-defined]
         if pg_unread and not conn_blocker:
             # The publication/slot gate could not read the source (G25): Start stays enabled
             # -- a missing publication or slot stops the connector loudly -- but the checks
@@ -10083,6 +10169,11 @@ def _start_cdc_deploy(
                 ("error", "", CDC_NETWORK_TYPE_UNREAD_HEADER, _network_unread_stop),
                 getattr(handle, "job_id", None),
             )
+        # The enabled triggers on Aurora DSQL on the captured tables fire on every change the
+        # sink applies. Retry CDC comes here with no dialog, so the job names them in the
+        # activity log (a Start confirmed in the dialog logs them too). A warning only: never
+        # refuses, and a read that fails logs nothing.
+        _log_cdc_triggers(session, [t.name for t in tables_for_config])
         # BACKSTOP for the PostgreSQL publication/slot precondition, on the worker thread
         # right before anything is created. The Start dialog already blocks on this, but
         # "Retry CDC" (_render_cdc_partial_actions) calls this job with NO dialog, and a

@@ -244,6 +244,8 @@ def _target(monkeypatch, found):
 
     monkeypatch.setattr(target_introspector, "target_network_columns", _read)
     monkeypatch.setattr(_cdc_ui, "_cdc_fk_connection_factory", lambda _s: "connect")
+    # ...with no trigger on the captured tables (the Start CDC dialog reads them too, v0.1.596).
+    monkeypatch.setattr(_cdc_ui, "_read_target_triggers", lambda *_a, **_k: {})
     return reads
 
 
