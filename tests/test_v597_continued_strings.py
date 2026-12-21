@@ -211,3 +211,123 @@ def test_other_strings_stay_automatic(sql: str) -> None:
     result = _convert(sql)
     assert result.classification is AUTO
     assert result.warnings == []
+
+
+# -- Review follow-up: a MySQL source's bit-value and hexadecimal literals ---------------------
+
+
+@pytest.mark.parametrize(
+    ("sql", "converted", "number", "bytea"),
+    [
+        ("SELECT * FROM t WHERE active = b'1'", "SELECT * FROM t WHERE active = b'1'", "1",
+         "'\\x01'::bytea"),
+        ("SELECT 0x1F + 1", "SELECT x'1F' + 1", "31", "'\\x1F'::bytea"),
+        ("SELECT X'1F'", "SELECT x'1F'", "31", "'\\x1F'::bytea"),
+        ("SELECT 0b101", "SELECT b'101'", "5", "'\\x05'::bytea"),
+        ("SELECT 0x1", "SELECT x'1'", "1", "'\\x01'::bytea"),
+        ("UPDATE t SET flags = b'1010' WHERE id = 1", "UPDATE t SET flags = b'1010' WHERE id = 1",
+         "10", "'\\x0A'::bytea"),
+    ],
+)
+def test_a_mysql_bit_value_or_hexadecimal_literal_is_review_needed(
+    sql: str, converted: str, number: str, bytea: str
+) -> None:
+    # Written as a PostgreSQL bit string, which Aurora DSQL refuses (0A000, live): MySQL reads
+    # it as a number in a numeric context and as a binary string otherwise.
+    result = _convert(sql, SourceType.MYSQL)
+    assert result.converted_sql == converted
+    assert result.classification is MANUAL
+    (warning,) = [w for w in result.warnings if w.code == "BIT_STRING"]
+    assert warning.classification is MANUAL
+    assert "MySQL" in warning.message and "bit type" in warning.message
+    assert "0A000" in warning.message
+    assert f"({number})" in warning.message and f"({bytea})" in warning.message
+    assert "BIT column" in warning.message and "BINARY" in warning.message
+
+
+def test_a_mysql_binary_key_literal_gets_its_bytea_string() -> None:
+    # A 16-byte key (a binary UUID): over 64 bits, so no number, but its bytea string.
+    key = "0123456789ABCDEF0123456789ABCDEF"
+    result = _convert(f"SELECT * FROM t WHERE id = x'{key}'", SourceType.MYSQL)
+    (warning,) = result.warnings
+    assert warning.code == "BIT_STRING" and result.classification is MANUAL
+    assert f"('\\x{key}'::bytea)" in warning.message
+    assert "as the number" not in warning.message
+
+
+def test_one_note_names_every_mysql_bit_string() -> None:
+    result = _convert("SELECT b'1', 0x1F, b'1'", SourceType.MYSQL)
+    (warning,) = result.warnings
+    assert "b'1', x'1F' are" in warning.message and warning.message.count("b'1'") == 1
+
+
+@pytest.mark.parametrize("sql", ["SELECT b''", "SELECT X''"])
+def test_a_mysql_bit_string_with_no_digit_is_still_flagged(sql: str) -> None:
+    result = _convert(sql, SourceType.MYSQL)
+    (warning,) = result.warnings
+    assert warning.code == "BIT_STRING" and result.classification is MANUAL
+    assert "::bytea)" not in warning.message
+
+
+# -- Review follow-up: PostgreSQL 16's number forms --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sql", "text", "value", "read"),
+    [
+        ("SELECT 0o17", "0o17", "15", "0 followed by o17"),
+        ("SELECT 0O17 + 1", "0O17", "15", "0 followed by O17"),
+        ("SELECT 1_000", "1_000", "1000", "1 followed by _000"),
+        ("SELECT * FROM t WHERE qty > 1_000", "1_000", "1000", "1 followed by _000"),
+        ("SELECT 1_000_000 AS n", "1_000_000", "1000000", "1 followed by _000_000"),
+        ("SELECT 1.5_0", "1.5_0", "1.50", "1.5 followed by _0"),
+        ("SELECT 1_000.5", "1_000.5", "1000.5", "1 followed by _000.5"),
+        ("SELECT .5_5", ".5_5", ".55", ".5 followed by _5"),
+        ("SELECT 1_0e1_0", "1_0e1_0", "10e10", "1 followed by _0e1_0"),
+        ("SELECT 0x1F + 1", "0x1F", "31", "0 followed by x1F"),
+        ("SELECT 0X1f", "0X1f", "31", "0 followed by X1f"),
+        ("SELECT 0x_1F", "0x_1F", "31", "0 followed by x_1F"),
+        ("SELECT 0xFFFF_FFFF", "0xFFFF_FFFF", "4294967295", "0 followed by xFFFF_FFFF"),
+        ("SELECT 0b101", "0b101", "5", "0 followed by b101"),
+        ("SELECT 0B1_01", "0B1_01", "5", "0 followed by B1_01"),
+        ("SELECT 0x1F\n'2A'", "0x1F", "31", "0 followed by x1F"),
+    ],
+)
+def test_a_postgresql_16_number_form_is_review_needed(
+    sql: str, text: str, value: str, read: str
+) -> None:
+    # PostgreSQL 16 reads each as the number; 15 refuses it, and 14 and earlier read a number
+    # and then a name (SELECT 0o17 is SELECT 0 AS o17). It was converted so, Automatic -- the
+    # wrong value -- or, for 0x / 0b, written as a bit string Aurora DSQL refuses.
+    result = _convert(sql)
+    assert result.converted_sql is None
+    assert result.classification is MANUAL
+    (warning,) = result.warnings
+    assert warning.code == "PARSE_ERROR"
+    assert f"{text} is the number {value} in PostgreSQL 16" in warning.message
+    assert f"14 and earlier read it as {read}," in warning.message
+    assert f"write it as {value}." in warning.message
+
+
+@pytest.mark.parametrize(
+    ("sql", "converted"),
+    [
+        ("SELECT 1e5", "SELECT 1e5"),
+        ("SELECT 1.5, .5, 5.", "SELECT 1.5, 0.5, 5."),
+        ("SELECT 017", "SELECT 017"),
+        ("SELECT 1::int4", "SELECT CAST(1 AS INT)"),
+        ("SELECT 1 AS x, t.c1 FROM t", "SELECT 1 AS x, t.c1 FROM t"),
+        ("SELECT a[1:2] FROM t", "SELECT a[1:2] FROM t"),
+        ("SELECT 1+2", "SELECT 1 + 2"),
+        # A name right after a number, which PostgreSQL 15 and later refuse (trailing junk):
+        # 14's reading, a number and then an alias, as before.
+        ("SELECT 123abc", "SELECT 123 AS abc"),
+        ("SELECT 1as x", "SELECT 1 AS x"),
+        ("SELECT 0o19", "SELECT 0 AS o19"),
+        ("SELECT 1_000abc", "SELECT 1 AS _000abc"),
+    ],
+)
+def test_other_numbers_stay_automatic(sql: str, converted: str) -> None:
+    result = _convert(sql)
+    assert result.converted_sql == converted
+    assert result.classification is AUTO and result.warnings == []

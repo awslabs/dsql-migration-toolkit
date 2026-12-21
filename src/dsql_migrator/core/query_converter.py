@@ -678,12 +678,17 @@ def _lock_statement_warnings(tree: exp.Expression, *, is_postgres: bool) -> "lis
     ]
 
 
-def _bit_string_warnings(tree: exp.Expression) -> "list[QueryWarning]":
-    """The MANUAL note on a PostgreSQL source's bit strings (``B'101'``, ``X'1F'``, also
-    continued on the next line), left as written: Aurora DSQL has no bit type and refuses a
-    bit value (0A000, live). Schema Conversion makes a bit / bit varying column ``text``
-    holding its bits, so the note gives the first one's bits as that text, and its number
-    (up to 64 bits). One note for the statement."""
+def _bit_string_warnings(tree: exp.Expression, *, is_postgres: bool) -> "list[QueryWarning]":
+    """The MANUAL note on a statement's bit strings, left as written: Aurora DSQL has no bit
+    type and refuses a bit value (0A000, live). One note for the statement, its examples from
+    the first one (a number up to 64 bits).
+
+    A PostgreSQL source's (``B'101'``, ``X'1F'``, also continued on the next line): Schema
+    Conversion makes a bit / bit varying column ``text`` holding its bits, so the note gives
+    the bits as that text, and the number. A MySQL source's bit-value and hexadecimal literals
+    (``b'101'``, ``x'1F'``, ``0x1F``), which sqlglot writes as bit strings: MySQL reads one as
+    a number where a number is meant (Schema Conversion makes a BIT column a number) and as a
+    binary string elsewhere, so the note gives the number and the bytea string."""
     literals = list(tree.find_all(exp.BitString, exp.HexString))
     if not literals:
         return []
@@ -696,17 +701,41 @@ def _bit_string_warnings(tree: exp.Expression) -> "list[QueryWarning]":
             if isinstance(first, exp.BitString)
             else "".join(f"{int(digit, 16):04b}" for digit in first.name)
         )
-        example = f" ('{bits}'), or as the number it is ({int(bits, 2)})" if len(bits) <= 64 else ""
+        number: Optional[int] = int(bits, 2)
     except ValueError:  # no digit, or one PostgreSQL refuses too (a continued part's)
-        example = ""
-    example = example or ", or as the number it is"
+        bits, number = "", None
+    small = number is not None and len(bits) <= 64
     one = len(shown) == 1
-    message = (
-        f"{listed} {'is a bit string' if one else 'are bit strings'}, left as written: Aurora "
-        "DSQL does not support the bit type and refuses a bit value (0A000). Schema "
-        "Conversion makes a bit or bit varying column text holding its bits: write the value "
-        f"as that text{example} where a number is meant."
-    )
+    if is_postgres:
+        example = f" ('{bits}'), or as the number it is ({number})" if small else ""
+        message = (
+            f"{listed} {'is a bit string' if one else 'are bit strings'}, left as written: "
+            "Aurora DSQL does not support the bit type and refuses a bit value (0A000). Schema "
+            "Conversion makes a bit or bit varying column text holding its bits: write the "
+            f"value as that text{example or ', or as the number it is'} where a number is "
+            "meant."
+        )
+    else:
+        kind = " or ".join(sorted(
+            {"bit-value" if isinstance(n, exp.BitString) else "hexadecimal" for n in literals}
+        ))
+        as_number = (
+            f"as the number{f' ({number})' if small else ''} for a number (Schema Conversion "
+            "makes a BIT column a number), or "
+            if number is None or small
+            else ""
+        )
+        as_bytea = (
+            f" ('\\x{number:0{-(-len(bits) // 8) * 2}X}'::bytea)" if number is not None else ""
+        )
+        message = (
+            f"{listed} {f'is a MySQL {kind} literal' if one else f'are MySQL {kind} literals'}, "
+            f"written as {'a bit string' if one else 'bit strings'}: Aurora DSQL does not "
+            "support the bit type and refuses a bit value (0A000). MySQL reads such a literal "
+            "as a number where a number is meant and as a binary string elsewhere: write "
+            f"{'it' if one else 'each'} {as_number}as a bytea string{as_bytea} for a BINARY, "
+            "VARBINARY or BLOB value."
+        )
     return [
         QueryWarning(code=CODE_BIT_STRING, classification=Classification.MANUAL, message=message)
     ]
@@ -2910,9 +2939,10 @@ def _isolation_level(value: Optional[exp.Expression]) -> str:
 
 
 # The parameters Aurora DSQL lets a session SET (its documentation's list, live): it refuses
-# any other (0A000 "setting configuration parameter ... not supported"), with SET LOCAL and TO
-# DEFAULT too. It takes a custom dotted name (myapp.tenant), under dsql. only this one (any
-# other is 42602), and role only with SET LOCAL, in a transaction.
+# any other (0A000 "setting configuration parameter ... not supported"), with SET LOCAL and
+# set_config() too. SET <another> TO DEFAULT it ran for work_mem (nothing to change) and refused
+# for session_replication_role (42501). It takes a custom dotted name (myapp.tenant), under
+# dsql. only this one (any other is 42602), and role only with SET LOCAL, in a transaction.
 _DSQL_SETTABLE_PARAMETERS = _DSQL_SESSION_PARAMETERS | frozenset(
     {
         "enable_bitmapscan",
@@ -2932,14 +2962,17 @@ _DSQL_SETTABLE_LISTED = (
     "settings and a custom name of its own (myapp.x): leave it out."
 )
 _PG_ROLE_NOTE = (
-    "SET ROLE is left as written, and fails on Aurora DSQL, which takes a role only as SET LOCAL "
-    "ROLE inside a transaction (0A000): write SET LOCAL ROLE after each BEGIN, or connect as "
-    "that role with its IAM authentication token."
+    "{} is left as written, and fails on Aurora DSQL, which takes a role only as SET LOCAL ROLE "
+    "inside a transaction (0A000): write SET LOCAL ROLE after each BEGIN, or connect as that "
+    "role with its IAM authentication token."
 )
 _PG_AUTHORIZATION_NOTE = (
-    "SET SESSION AUTHORIZATION is left as written, and fails on Aurora DSQL (0A000): a session "
-    "cannot change its user there. Connect as that role with its IAM authentication token "
-    "instead."
+    "{} is left as written, and fails on Aurora DSQL (0A000): a session cannot change its user "
+    "there. Connect as that role with its IAM authentication token instead."
+)
+# A list value of a SET sqlglot keeps as a command (SET name = a, b / SET name TO a, b).
+_PG_LISTED_SET = re.compile(
+    r'\s*(?:(?:LOCAL|SESSION)\s+)?("[^"]+"|[A-Za-z_][\w$.]*)\s*(?:=|TO\s)', re.I
 )
 
 
@@ -2977,9 +3010,11 @@ def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
     DSQL refuses (live), each left as written, with what to do instead: a SET of a parameter
     outside ``_DSQL_SETTABLE_PARAMETERS`` (a custom dotted name is taken), every SET
     TRANSACTION, an isolation level other than REPEATABLE READ or [NOT] DEFERRABLE in BEGIN or
-    SET SESSION CHARACTERISTICS, SET ROLE but SET LOCAL ROLE, and SET SESSION AUTHORIZATION.
-    sqlglot keeps a SET whose value is a list (SET search_path TO a, b) as a command, read here
-    by its text. Aurora DSQL runs RESET, which is not flagged."""
+    SET SESSION CHARACTERISTICS, SET ROLE but SET LOCAL ROLE, and SET SESSION AUTHORIZATION;
+    and set_config() of such a parameter, named as a string. sqlglot keeps a SET whose value
+    is a list (SET search_path TO a, b) as a command, read here by its text when it is a
+    statement (another statement's SET clause, ALTER TABLE ... SET (...), is no session
+    setting). Aurora DSQL runs RESET, which is not flagged."""
     notes: list[str] = []
 
     def transaction(modes: "list[str]") -> None:
@@ -2996,13 +3031,19 @@ def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
             else:
                 notes.append(head + (_refused_mode_advice(mode) or "Leave it out."))
 
-    def parameter(name: str, scope: str, value: Optional[exp.Expression]) -> None:
+    def parameter(
+        name: str, scope: str, value: Optional[exp.Expression], call: bool = False
+    ) -> None:
+        # call: set_config(name, ...), which the note names.
+        statement = f"set_config('{name}', ...)" if call else f"SET {name}"
         if name == "role":
             if scope != "LOCAL":
-                notes.append(_PG_ROLE_NOTE)
+                notes.append(_PG_ROLE_NOTE.format(statement if call else "SET ROLE"))
             return
         if name == "session_authorization":
-            notes.append(_PG_AUTHORIZATION_NOTE)
+            notes.append(
+                _PG_AUTHORIZATION_NOTE.format(statement if call else "SET SESSION AUTHORIZATION")
+            )
             return
         if name in _DSQL_SETTABLE_PARAMETERS or ("." in name and not name.startswith("dsql.")):
             return
@@ -3012,12 +3053,19 @@ def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
             advice = _SESSION_SETTING_ADVICE["ACCESS MODE"]
         else:
             advice = _DSQL_REFUSED_PARAMETERS.get(name) or _DSQL_SETTABLE_LISTED
-        refused = (
-            f"Aurora DSQL has no {name} parameter (42602)"
-            if name.startswith("dsql.")
-            else f"Aurora DSQL does not let a session set {name} (0A000)"
-        )
-        notes.append(f"SET {name} is left as written: {refused}. {advice}")
+        default = isinstance(value, exp.Var) and value.name.upper() == "DEFAULT"
+        if name.startswith("dsql."):
+            why = f": Aurora DSQL has no {name} parameter (42602)"
+        elif default and name == "session_replication_role":
+            statement = f"SET {name} = DEFAULT"
+            why = ", and fails on Aurora DSQL (42501 permission denied)"
+        elif default:
+            # Live: SET work_mem TO DEFAULT ran, with nothing to change.
+            statement = f"SET {name} = DEFAULT"
+            why = f": Aurora DSQL does not let a session change {name}, so it is not needed"
+        else:
+            why = f": Aurora DSQL does not let a session set {name} (0A000)"
+        notes.append(f"{statement} is left as written{why}. {advice}")
 
     for statement in tree.find_all(exp.Set):
         for item in statement.expressions:
@@ -3031,8 +3079,19 @@ def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
             if isinstance(variable, exp.Column):
                 name = ".".join(part.name for part in variable.parts).lower()
                 parameter(name, item.text("kind").upper(), assignment.expression)
-    for command in tree.find_all(exp.Command):
-        if command.name.upper() != "SET":
+    for call in tree.find_all(exp.Anonymous):
+        # set_config(name, value, is_local), its name a string: as SET [LOCAL] name = value.
+        named, value, local = (call.expressions + [None, None, None])[:3]
+        if (
+            (call.name or "").lower() == "set_config"
+            and isinstance(named, exp.Literal)
+            and named.is_string
+        ):
+            scope = "LOCAL" if isinstance(local, exp.Boolean) and local.this else ""
+            parameter(named.name.lower(), scope, value, call=True)
+    statements = tree.expressions if isinstance(tree, exp.Block) else [tree]
+    for command in statements:
+        if not isinstance(command, exp.Command) or command.name.upper() != "SET":
             continue
         text = command.text("expression")
         words = text.upper().split()
@@ -3042,7 +3101,7 @@ def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
         ):
             scope, words = words[0], words[1:]
         if words[:2] == ["SESSION", "AUTHORIZATION"]:
-            notes.append(_PG_AUTHORIZATION_NOTE)
+            notes.append(_PG_AUTHORIZATION_NOTE.format("SET SESSION AUTHORIZATION"))
         elif words[:4] == ["SESSION", "CHARACTERISTICS", "AS", "TRANSACTION"]:
             modes = _transaction_modes(" ".join(words[4:]))
             head = (
@@ -3055,8 +3114,7 @@ def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
         elif words[:1] == ["ROLE"]:
             parameter("role", scope, None)
         else:
-            # A list value: SET name = a, b / SET name TO a, b.
-            named = re.match(r"\s*(?:(?:LOCAL|SESSION)\s+)?([^\s=]+)\s*(?:=|TO\s)", text, re.I)
+            named = _PG_LISTED_SET.match(text)
             if named is not None:
                 parameter(named.group(1).strip('"').lower(), scope, None)
     for begin in tree.find_all(exp.Transaction):
@@ -4087,6 +4145,46 @@ _CONTINUED_KINDS = (
     *_KEPT_KINDS,
 )
 _LINE_COMMENT = re.compile(r"--[^\n\r]*")
+# A number as PostgreSQL 16 reads one (scan.l): 0x / 0o / 0b digits, or a decimal one, with
+# a single _ between digits (and after the prefix).
+_PG16_NUMBER = re.compile(
+    r"0[xX](?:_?[0-9A-Fa-f])+|0[oO](?:_?[0-7])+|0[bB](?:_?[01])+"
+    r"|(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][-+]?\d(?:_?\d)*)?"
+)
+# The number PostgreSQL 14 and earlier read at the start of one.
+_PG14_NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def _is_name_char(char: str) -> bool:
+    """Whether ``char`` is one of a PostgreSQL name's (a letter, a digit, _, $ or a non-ASCII
+    character)."""
+    return bool(char) and (char.isalnum() or char in "_$" or ord(char) > 127)
+
+
+def _pg16_number_error(sql: str, start: int) -> Optional[str]:
+    """Why the number at ``start`` is not read, or None: one written with 0x / 0o / 0b or with
+    _ between digits is a number in PostgreSQL 16 only. PostgreSQL 15 refuses it and 14 and
+    earlier read a number and then a name (``SELECT 0o17`` is ``SELECT 0 AS o17``), as sqlglot
+    did, graded Automatic: the wrong value (0x / 0b it wrote as a bit string). With a name
+    right after it, PostgreSQL 15 and later refuse it: that keeps 14's reading, as before."""
+    if sql[start - 1 : start] == ".":  # sqlglot reads .5 as a dot and 5
+        start -= 1
+    number = _PG16_NUMBER.match(sql, start)
+    if number is None or _is_name_char(sql[number.end() : number.end() + 1]):
+        return None
+    text = number.group()
+    if text[:2].lower() in ("0x", "0o", "0b"):
+        value = str(int(text, 0))
+    elif "_" in text:
+        value = text.replace("_", "")
+    else:
+        return None
+    head = _PG14_NUMBER.match(text).group()
+    return (
+        f"{text} is the number {value} in PostgreSQL 16, but PostgreSQL 15 refuses it and 14 "
+        f"and earlier read it as {head} followed by {text[len(head):]}, so the converter does "
+        f"not read it: write it as {value}."
+    )
 
 
 def _joined_string_continuations(sql: str, tokens: list) -> list:
@@ -4176,7 +4274,8 @@ class _PostgresQueryDialect(Postgres):
 
     A Unicode escape identifier (``U&"d\\0061t"``) is refused (a parse error, so Manual):
     sqlglot reads it as the column ``u`` AND a quoted name, which on Aurora DSQL reads
-    another column, or fails."""
+    another column, or fails. So is a number in a form only PostgreSQL 16 reads (``0x1F``,
+    ``0o17``, ``0b101``, ``1_000``), its value named (see :func:`_pg16_number_error`)."""
 
     class Tokenizer(Postgres.Tokenizer):
         BYTE_STRING_ESCAPES = Postgres.Tokenizer.BYTE_STRING_ESCAPES
@@ -4200,6 +4299,19 @@ class _PostgresQueryDialect(Postgres):
                         "the converter cannot read; write the name with its characters "
                         "instead."
                     )
+            # PostgreSQL 16's number forms (0x1F, 0o17, 0b101, 1_000): sqlglot read 0x / 0b
+            # as a bit string, and the others as a number and then an alias.
+            for token in tokens:
+                if (
+                    token.token_type in (TokenType.HEX_STRING, TokenType.BIT_STRING)
+                    and sql[token.start] == "0"
+                ) or (
+                    token.token_type is TokenType.NUMBER
+                    and _is_name_char(sql[token.end + 1 : token.end + 2])
+                ):
+                    error = _pg16_number_error(sql, token.start)
+                    if error is not None:
+                        raise sqlglot.errors.TokenError(error)
             return _joined_string_continuations(sql, tokens)
 
     class Parser(_IsAfterComparison, _SavepointStatements, Postgres.Parser):
@@ -4484,8 +4596,7 @@ class QueryConverter:
         # rewritten lock strength reaches the converted SQL.
         warnings.extend(_row_lock_warnings(tree, is_postgres=self._is_postgres))
         warnings.extend(_lock_statement_warnings(tree, is_postgres=self._is_postgres))
-        if self._is_postgres:
-            warnings.extend(_bit_string_warnings(tree))
+        warnings.extend(_bit_string_warnings(tree, is_postgres=self._is_postgres))
 
         try:
             # A PostgreSQL source's own dialect writes its escape strings as it wrote them.

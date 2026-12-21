@@ -11,11 +11,13 @@ lists -- application_name, client_encoding, DateStyle, extra_float_digits, Inter
 TimeZone (and SET TIME ZONE), search_path, the enable_* planner settings and
 dsql.enable_batched_nestloop -- and a custom dotted name (myapp.tenant; under dsql. only that
 one), and refuses any other (0A000 'setting configuration parameter ... not supported', also
-with SET LOCAL and TO DEFAULT). It refuses every SET TRANSACTION, an isolation level other than
-REPEATABLE READ and [NOT] DEFERRABLE in BEGIN and SET SESSION CHARACTERISTICS, SET ROLE except
-SET LOCAL ROLE in a transaction, and SET SESSION AUTHORIZATION; it runs BEGIN READ WRITE,
-SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY / READ WRITE / ISOLATION LEVEL REPEATABLE
-READ, and RESET. Each refused statement is left as written, with a MANUAL SESSION_SETTING note.
+with SET LOCAL and set_config()); SET <another> TO DEFAULT it ran for work_mem (nothing to
+change) and refused for session_replication_role (42501). It refuses every SET TRANSACTION, an
+isolation level other than REPEATABLE READ and [NOT] DEFERRABLE in BEGIN and SET SESSION
+CHARACTERISTICS, SET ROLE except SET LOCAL ROLE in a transaction, and SET SESSION
+AUTHORIZATION; it runs BEGIN READ WRITE, SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY /
+READ WRITE / ISOLATION LEVEL REPEATABLE READ, and RESET. Each refused statement is left as
+written, with a MANUAL SESSION_SETTING note.
 """
 
 from __future__ import annotations
@@ -67,7 +69,6 @@ def _note(result: QueryConversionResult) -> str:
         ("SET lock_timeout = '5s'", None),
         ("SET LOCAL lock_timeout = '5s'", None),
         ("SET work_mem = '64MB'", None),
-        ("SET work_mem TO DEFAULT", "SET work_mem = DEFAULT"),
         ('SET "Work_Mem" = \'1MB\'', None),
         ("SET client_min_messages = warning", None),
         ("SET synchronous_commit = off", None),
@@ -286,3 +287,106 @@ def test_a_mysql_sources_sets_are_unchanged(sql: str, classification: Classifica
     result = _convert(sql, SourceType.MYSQL)
     assert result.classification is classification
     assert "Aurora DSQL lets a session set only" not in " ".join(w.message for w in result.warnings)
+
+
+# -- Review follow-up: set_config(), SET ... TO DEFAULT, a SET inside another statement --------
+
+
+@pytest.mark.parametrize(
+    ("sql", "name", "code", "advice"),
+    [
+        ("SELECT set_config('work_mem', '64MB', false)", "work_mem", "(0A000)",
+         "Aurora DSQL lets a session set only"),
+        ("SELECT set_config('statement_timeout', '5s', true)", "statement_timeout", "(0A000)",
+         "Leave it out."),
+        ("SELECT pg_catalog.set_config('lock_timeout', '1s', false)", "lock_timeout", "(0A000)",
+         "Aurora DSQL lets a session set only"),
+        ("SELECT set_config('Work_Mem', '1MB', false)", "work_mem", "(0A000)",
+         "Aurora DSQL lets a session set only"),
+        ("SELECT set_config('session_replication_role', 'replica', false)",
+         "session_replication_role", "(0A000)", "ALTER TABLE ... DISABLE TRIGGER"),
+        ("SELECT set_config('default_transaction_isolation', 'read committed', false)",
+         "default_transaction_isolation", "(0A000)", "REPEATABLE READ and refuses"),
+        ("SELECT set_config('dsql.no_such_param', '1', false)", "dsql.no_such_param", "(42602)",
+         "Aurora DSQL lets a session set only"),
+        ("SELECT id FROM t WHERE set_config('work_mem', '1MB', true) IS NOT NULL", "work_mem",
+         "(0A000)", "Aurora DSQL lets a session set only"),
+    ],
+)
+def test_a_set_config_of_a_parameter_aurora_dsql_refuses_is_review_needed(
+    sql: str, name: str, code: str, advice: str
+) -> None:
+    # Aurora DSQL refuses set_config('work_mem', ...) as it refuses SET work_mem (0A000, live).
+    note = _note(_convert(sql))
+    assert note.startswith(f"set_config('{name}', ...) is left as written")
+    assert code in note and advice in note
+
+
+def test_a_set_config_of_role_outside_a_local_one_is_review_needed() -> None:
+    note = _note(_convert("SELECT set_config('role', 'admin', false)"))
+    assert note.startswith("set_config('role', ...) is left as written")
+    assert "SET LOCAL ROLE" in note and "(0A000)" in note
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT set_config('search_path', 'app, public', false)",
+        "SELECT set_config('application_name', 'x', true)",
+        "SELECT set_config('TimeZone', 'UTC', false)",
+        "SELECT set_config('myapp.tenant', '1', false)",
+        "SELECT set_config('dsql.enable_batched_nestloop', 'off', false)",
+        "SELECT set_config('role', 'admin', true)",
+        "SELECT set_config(t.name, t.value, false) FROM t",
+        "SELECT current_setting('work_mem')",
+    ],
+)
+def test_a_set_config_aurora_dsql_runs_stays_automatic(sql: str) -> None:
+    result = _convert(sql)
+    assert result.classification is AUTO, sql
+    assert result.warnings == [], sql
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SET work_mem TO DEFAULT",
+        "SET work_mem = DEFAULT",
+        "SET LOCAL work_mem TO DEFAULT",
+        "SET statement_timeout TO DEFAULT",
+    ],
+)
+def test_set_to_default_of_a_parameter_a_session_cannot_change_is_not_needed(sql: str) -> None:
+    # Live: Aurora DSQL ran SET work_mem TO DEFAULT (a no-op): it is flagged as not needed,
+    # not as refused.
+    note = _note(_convert(sql))
+    name = sql.split()[-3]
+    assert note.startswith(f"SET {name} = DEFAULT is left as written")
+    assert f"does not let a session change {name}" in note and "not needed" in note
+    assert "0A000" not in note and "fails" not in note
+
+
+def test_set_session_replication_role_to_default_names_what_aurora_dsql_refuses_it_with() -> None:
+    # Live: 42501 permission denied, not 0A000.
+    note = _note(_convert("SET session_replication_role TO DEFAULT"))
+    assert note.startswith("SET session_replication_role = DEFAULT is left as written")
+    assert "(42501 permission denied)" in note and "0A000" not in note
+    assert "ALTER TABLE ... DISABLE TRIGGER" in note
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "ALTER TABLE t ALTER COLUMN c SET (n_distinct = 100)",
+        "ALTER TABLE t ALTER COLUMN c SET (n_distinct = 100, n_distinct_inherited = 10)",
+    ],
+)
+def test_a_set_inside_another_statement_gets_no_session_setting_note(sql: str) -> None:
+    result = _convert(sql)
+    assert all(w.code != CODE_SESSION_SETTING for w in result.warnings), result.warnings
+
+
+def test_a_list_valued_set_in_a_block_is_still_review_needed() -> None:
+    result = _convert("BEGIN; SET temp_tablespaces TO a, b; COMMIT")
+    assert result.classification is MANUAL
+    assert "SET temp_tablespaces is left as written" in _note(result)
