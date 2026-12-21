@@ -48,10 +48,15 @@ _VERDICT_SCOPED = {
     "cutover_catalog_drift_waiver",
 }
 
+# The Aurora DSQL triggers read on the tables whose CHECKSUM differs (v0.1.597): every
+# reset forgets them (a REPLACE drops the tables' triggers, a new verdict reads again).
+_CHECKSUM_TRIGGERS = {"_checksum_triggers"}
+
 _WRITES = {
-    "clear_cutover_outcomes": _FK_OUTCOMES,
+    "clear_cutover_outcomes": _FK_OUTCOMES | _CHECKSUM_TRIGGERS,
     "set_result": _FK_OUTCOMES
     | _VERDICT_SCOPED
+    | _CHECKSUM_TRIGGERS
     | {
         "_result",
         "_error",
@@ -64,6 +69,7 @@ _WRITES = {
     },
     "clear_outputs": _FK_OUTCOMES
     | _VERDICT_SCOPED
+    | _CHECKSUM_TRIGGERS
     | {
         "_result",
         "_error",
@@ -106,6 +112,7 @@ def test_each_reset_writes_exactly_its_cut_over_groups(method: str) -> None:
     assert state._cutover_defaults_generation == 1
     # The two groups land on a fresh state's values.
     fresh = vars(ValidationState())
-    for name in (_FK_OUTCOMES | (_VERDICT_SCOPED if method != "clear_cutover_outcomes" else set())):
+    for name in (_FK_OUTCOMES | _CHECKSUM_TRIGGERS
+                 | (_VERDICT_SCOPED if method != "clear_cutover_outcomes" else set())):
         if name != "_cutover_defaults_generation":
             assert after[name] == fresh[name], name

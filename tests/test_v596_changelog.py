@@ -21,7 +21,8 @@ the code fails here rather than leaving the entry wrong.
   Drop & reload, the job's line is decided before the load's lazy recreate -- fixed in
   v0.1.597, where it names such a table's trigger as dropped --, no check without a checked group,
   name-only matching, the PostgreSQL collector reads no trigger state, Validation reads no
-  trigger), and the carried ones are one line.
+  trigger -- fixed in v0.1.597, where it names the triggers on a table whose CHECKSUM
+  differs --), and the carried ones are one line.
 * Documentation: each manual section the bullet names holds its change.
 * Upgrade notes: a single EC2 host clones its code at first boot only, so it runs the
   release only when launched from it; an Evaluation saved without the time-zone item gives
@@ -654,18 +655,22 @@ def test_the_source_trigger_state_line(language: str) -> None:
     assert "PostgreSQL" in line, language
 
 
-def test_validation_reads_no_trigger() -> None:
-    sources = [
-        _ROOT / "src" / "dsql_migrator" / "ui" / "validation.py",
-        *sorted((_ROOT / "src" / "dsql_migrator" / "core").glob("valid*.py")),
-    ]
-    assert len(sources) >= 4
-    for path in sources:
+def test_validation_names_the_triggers_on_a_checksum_mismatch() -> None:
+    # The known issue below held until v0.1.597 step 5: Validation read no trigger. It now
+    # reads them once after a run or a re-check, over the tables whose CHECKSUM differs
+    # only, and names them in that table's block with what to do
+    # (tests/test_v597_validation_checksum_triggers.py). The comparison itself still reads
+    # none.
+    from dsql_migrator.ui import validation
+
+    source = inspect.getsource(validation.build_validation_screen)
+    assert "target_triggers(" in source and "checksum_match is False" in source
+    for path in sorted((_ROOT / "src" / "dsql_migrator" / "core").glob("valid*.py")):
         text = path.read_text(encoding="utf-8")
         for name in ("target_triggers", "target_user_triggers", "TARGET_TRIGGERS_QUERY",
                      "pg_trigger", "trigger_notices"):
             assert name not in text, (path.name, name)
-    # The manual's 5.4 says what to do instead.
+    # The manual's 5.4 says what to do.
     chapter = (_ROOT / "docs" / "manual" / "en" / "05-validation.md").read_text(encoding="utf-8")
     assert "A CHECKSUM difference on a table that has a trigger on Aurora DSQL" in (
         chapter.split("## 5.4", 1)[1].split("\n## ", 1)[0]

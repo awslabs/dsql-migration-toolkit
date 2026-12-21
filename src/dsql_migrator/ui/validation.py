@@ -83,6 +83,7 @@ from dsql_migrator.core.models import (
     drift_is_determinable,
 )
 from dsql_migrator.core.table_selection import TableSelectionError, TableSelector
+from dsql_migrator.core.target_introspector import TargetTrigger
 from dsql_migrator.core.validator import (
     ValidationCancelled,
     Validator,
@@ -129,6 +130,7 @@ from dsql_migrator.ui.connect import make_source_engine_factory
 from dsql_migrator.ui.data_migration import DataMigrationStore
 from dsql_migrator.ui.data_migration._foreign_keys import foreign_keys_in_scope
 from dsql_migrator.ui.data_migration._models import (
+    _CDC_MIGRATION_TYPES,
     effective_lob_exclusions,
     session_applied_conversions,
     session_source_type,
@@ -141,6 +143,7 @@ from dsql_migrator.ui.design import (
     render_notice,
     section_header,
 )
+from dsql_migrator.ui.trigger_notices import checksum_trigger_reason
 
 # Builds the AI strategist for on-demand validation-mismatch guidance (the AI
 # chat drawer). Shares the one global AWS profile / credential context; the
@@ -2311,6 +2314,11 @@ class ValidationState:
         # the live target).
         self._cutover_objects_check: "Optional[CutoverObjectsCheck]" = None
         self._cutover_objects_check_job_id: Optional[str] = None
+        # The triggers Aurora DSQL has on each table whose CHECKSUM differs in the current
+        # report ({table: (trigger, ...)}), read once after a run or a re-check that finds
+        # such a table. Session-only, never snapshotted (a claim about the live target): a
+        # new run, a restored report and a re-run's start name none until read again.
+        self._checksum_triggers: "dict[str, tuple[TargetTrigger, ...]]" = {}
 
     def clear_cutover_outcomes(self) -> None:
         """Forget every cut-over foreign-key outcome, under ONE lock acquisition.
@@ -2330,6 +2338,8 @@ class ValidationState:
             # DEFAULTs back (re-read). The running restore job id is kept, so the reverse
             # gate still sees it; the verdict's identity sync and waivers stay too.
             self._clear_cutover_fk_outcomes_locked()
+            # ...and the dropped tables took their triggers with them.
+            self._checksum_triggers = {}
 
     def _clear_cutover_fk_outcomes_locked(self) -> None:
         """Forget the cut-over foreign-key and DEFAULT-restore outcomes (lock held).
@@ -2713,6 +2723,7 @@ class ValidationState:
             self.cutover_dlq_waiver = cdc_dlq_waiver
             self.cutover_replica_identity_waiver = replica_identity_waiver
             self.cutover_catalog_drift_waiver = catalog_drift_waiver
+            self._checksum_triggers = {}
 
     @property
     def restored(self) -> bool:
@@ -2759,6 +2770,7 @@ class ValidationState:
             self._rechecked_at = None
             self._compared_run_start = self._run_started_wall
             self._compared_overrides = dict(compared_overrides or {})
+            self._checksum_triggers = {}
             # A new verdict supersedes any earlier cut-over outcome (the target may have
             # advanced since), so the runbook offers fresh runs and starts its outcomes
             # clean -- otherwise a stale red "identity sync failed" / an old FK-apply
@@ -2922,8 +2934,32 @@ class ValidationState:
             self._run_started_wall = None
             self._compared_run_start = None
             self._compared_overrides = {}
+            self._checksum_triggers = {}
             self._clear_verdict_scoped_cutover_locked()
             self._clear_cutover_fk_outcomes_locked()
+
+    def set_checksum_triggers(
+        self,
+        compared: "Iterable[str]",
+        found: "Optional[Mapping[str, Iterable[TargetTrigger]]]",
+    ) -> None:
+        """Record the trigger read after a run or a re-check: the entries of the
+        ``compared`` tables are replaced by what ``found`` names for them (``None``: no
+        read, or one that failed, names none); every other table keeps its own."""
+        compared = set(compared)
+        with self._lock:
+            for name in compared:
+                self._checksum_triggers.pop(name, None)
+            for name, triggers in (found or {}).items():
+                if name in compared and triggers:
+                    self._checksum_triggers[name] = tuple(triggers)
+
+    @property
+    def checksum_triggers(self) -> "dict[str, tuple[TargetTrigger, ...]]":
+        """``{table: (trigger, ...)}``: the triggers Aurora DSQL has on each table whose
+        CHECKSUM differs in the current report, as last read."""
+        with self._lock:
+            return dict(self._checksum_triggers)
 
 
 @dataclass
@@ -3036,6 +3072,7 @@ def build_validation_screen(
     ai_tools: "Optional[Sequence[Mapping[str, object]]]" = None,
     ai_tool_execute: "Optional[Callable[[str, Mapping[str, object]], str]]" = None,
     overlay_facts_reader: "Optional[Callable[..., Mapping[str, Any]]]" = None,
+    target_trigger_reader: "Optional[Callable[[Sequence[str]], Mapping[str, Any]]]" = None,
 ) -> tuple[Callable[[Callable[[], None]], None], Callable[[], None]]:
     """Build the Validation screen, returning ``(content_builder, runner)``.
 
@@ -3047,6 +3084,11 @@ def build_validation_screen(
     and submits the validation to ``job_manager`` (returning immediately so the
     UI never blocks). Both plug into
     :func:`~dsql_migrator.ui.workflow.build_workflow_sidebar`.
+
+    ``target_trigger_reader`` (``names -> {table: (TargetTrigger, ...)}``) replaces the
+    read of the Aurora DSQL triggers on the tables whose CHECKSUM differs
+    (:func:`~dsql_migrator.core.target_introspector.target_triggers` over the session's
+    target by default).
     """
     from nicegui import ui
 
@@ -3145,6 +3187,34 @@ def build_validation_screen(
             ).connect,
             probe_rows=False,
         )
+
+    def _read_target_triggers(names: "Sequence[str]") -> "Mapping[str, Any]":
+        if target_trigger_reader is not None:
+            return target_trigger_reader(names)
+        from dsql_migrator.core.target_connection import DsqlConnector
+        from dsql_migrator.core.target_introspector import target_triggers
+
+        return target_triggers(
+            names,
+            connection_factory=DsqlConnector(
+                session.target_config, aws_profile=session.aws_profile
+            ).connect,
+        )
+
+    def _note_checksum_triggers(items: "Sequence[TableValidationResult]") -> None:
+        """ONE read of the Aurora DSQL triggers on the tables among ``items`` whose
+        CHECKSUM differs (none without such a table or a target), on the job thread, kept
+        for their failing-table lines. A read that fails names none; never a verdict."""
+        differs = list(
+            dict.fromkeys(item.table for item in items if item.checksum_match is False)
+        )
+        found = None
+        if differs and session.target_config is not None:
+            try:
+                found = _read_target_triggers(differs)
+            except Exception:  # noqa: BLE001 - a likely cause only: the verdict stands
+                found = None
+        validation_state.set_checksum_triggers((item.table for item in items), found)
 
     def _with_live_proof(
         inputs: ValidationInputs, overlay_c, legacy_c, handle: object
@@ -3412,6 +3482,7 @@ def build_validation_screen(
                 validation_state.mark_run_finished()
                 validation_state.clear_progress()
             validation_state.set_result(result, compared_overrides=_overrides)
+            _note_checksum_triggers(result.items)
             # Record the verdict in the audit trail. Validation is the step that PROVES
             # source == target, so its outcome (match/mismatch, mode, how many tables
             # passed) is exactly what a reviewer attaches to a change ticket -- yet it
@@ -3771,6 +3842,7 @@ def build_validation_screen(
                 orphan_findings=(orphans if options.check_orphans else None),
                 orphan_unchecked=(unchecked if options.check_orphans else None),
             ):
+                _note_checksum_triggers(items)
                 # G137: as after a run, a CHECKSUM match ends a split table's wait.
                 clear_proven_split_tables(
                     migration_state, job_manager, validation_state, items
@@ -4195,8 +4267,17 @@ def build_validation_screen(
                     covered=full_load_covered_tables(migration_state, job_manager),
                 )
                 _dlq_gate, _ri_gate, _g4_gate = _validation_gates(result)
+                # The trigger line's remedy follows the migration type: for CDC, stop CDC
+                # first and re-create the trigger at cut over, after the final drain.
+                _cdc_migration = (
+                    getattr(session, "migration_type", None) in _CDC_MIGRATION_TYPES
+                )
                 _render_result(
                     ui, result,
+                    checksum_trigger_lines={
+                        table: checksum_trigger_reason(found, cdc_migration=_cdc_migration)
+                        for table, found in validation_state.checksum_triggers.items()
+                    },
                     scope_missing=_scope_missing,
                     scope_extra=_scope_extra,
                     cdc_gate=_dlq_gate,
@@ -5179,8 +5260,13 @@ def _render_result(
     cdc_state_unread: bool = False,
     migration_type: "Optional[object]" = None,
     full_load_record: bool = True,
+    checksum_trigger_lines: "Optional[Mapping[str, str]]" = None,
 ) -> None:
     """Render the cut-over readiness report: verdict, checks, then the details.
+
+    ``checksum_trigger_lines`` (``{table: line}``, :func:`~dsql_migrator.ui.
+    trigger_notices.checksum_trigger_reason`) names the Aurora DSQL triggers on a table
+    whose CHECKSUM differs, in its failing-table block.
 
     ``cdc_stack_streamed`` / ``cdc_state_unread`` (G25, :func:`_cdc_stack_streamed`,
     :func:`_cdc_state_unread`) and ``migration_type`` pick the recovery runbook: on a CDC
@@ -5413,6 +5499,7 @@ def _render_result(
         diagnose_provider=diagnose_provider,
         recheck_provider=recheck_provider,
         rechecking_tables=rechecking_tables,
+        checksum_trigger_lines=checksum_trigger_lines,
     )
     with _section(ui, icon="table_view", title="Per-table results"):
         _render_tables(
@@ -6583,6 +6670,7 @@ def _render_failing_tables(
     diagnose_provider=None,
     recheck_provider=None,
     rechecking_tables: "Sequence[str]" = (),
+    checksum_trigger_lines: "Optional[Mapping[str, str]]" = None,
 ) -> None:
     """Surface the failing tables (chips) + WHICH rows diverge (sample PKs).
 
@@ -6597,7 +6685,9 @@ def _render_failing_tables(
     plus a "Re-check all" for the whole failing set, so a fixed table can be
     re-confirmed without re-running the entire comparison. Tables named in
     ``rechecking_tables`` render as busy instead of offering the action.
+    ``checksum_trigger_lines`` adds the trigger line of a table whose CHECKSUM differs.
     """
+    trigger_lines = checksum_trigger_lines or {}
     failed = [
         item
         for item in report.items
@@ -6630,6 +6720,9 @@ def _render_failing_tables(
                 diagnose_provider=diagnose_provider,
                 recheck_provider=recheck_provider,
                 busy=item.table in busy,
+                trigger_line=(
+                    trigger_lines.get(item.table) if item.checksum_match is False else None
+                ),
             )
 
 
@@ -6640,11 +6733,14 @@ def _render_failing_table(
     diagnose_provider=None,
     recheck_provider=None,
     busy: bool = False,
+    trigger_line: Optional[str] = None,
 ) -> None:
     """Render one failing table: name + reason + example diverging PKs (+ actions).
 
     ``busy`` renders the inline "Re-checking…" state for a table whose re-check is
-    in flight (the action is not offered again while it runs).
+    in flight (the action is not offered again while it runs). ``trigger_line`` (the
+    Aurora DSQL triggers on a table whose CHECKSUM differs) follows the reasons, in
+    their style: a likely cause, not a verdict.
     """
     with ui.row().classes("items-start gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
         ui.icon("cancel", color="red-6").classes("text-base mt-0.5")  # type: ignore[attr-defined]
@@ -6690,7 +6786,7 @@ def _render_failing_table(
                             chip=f"Validation · {_it.table}",
                         ),
                     ).props("flat dense no-caps size=sm color=indigo-6")
-            for line in _failure_reasons(item):
+            for line in _failure_reasons(item) + ([trigger_line] if trigger_line else []):
                 ui.label(line).classes("text-xs text-gray-600")  # type: ignore[attr-defined]
             for label, pks, truncated in _sample_pk_lines(item):
                 if not pks:

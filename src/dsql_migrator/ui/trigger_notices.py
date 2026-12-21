@@ -6,9 +6,9 @@
 Aurora DSQL runs triggers, so a trigger on a target table fires on the rows Full Load writes
 and on the changes CDC applies (it does again what the copied rows already hold), and a
 ``DROP TABLE`` drops it with nothing to re-create it. The Full Load, Start CDC and Replace
-confirmations, the Full Load and CDC jobs' activity-log lines, and the Cut over check say so
-with the texts built here, from the triggers
-:func:`~dsql_migrator.core.target_introspector.target_triggers` read.
+confirmations, the Full Load and CDC jobs' activity-log lines, the Cut over check and
+Validation's line on a table whose CHECKSUM differs say so with the texts built here, from
+the triggers :func:`~dsql_migrator.core.target_introspector.target_triggers` read.
 
 Only an 'O' (enabled) or 'A' (always) trigger fires: an 'R' (replica only) one never does on
 Aurora DSQL (a session cannot leave the 'origin' replication role, verified live), and a 'D'
@@ -48,6 +48,12 @@ DISABLED_RECREATED_SENTENCE = (
     "A disabled or replica-only trigger is created enabled from its definition: disable it "
     "again only if it was off for a reason other than this migration."
 )
+
+
+def _recreate_when(cdc_migration: bool) -> str:
+    """When a trigger a load dropped (or one enabled again) is re-created: after the load,
+    or for a CDC migration at cut over, after CDC's final drain (CDC's writes fire it too)."""
+    return "at cut over, after CDC's final drain" if cdc_migration else "after the load"
 
 
 def _row_limit() -> str:
@@ -208,7 +214,7 @@ def dropped_notice(
         return None
     one = len(unique) == 1
     names = trigger_names_text(unique)
-    when = "at cut over, after CDC's final drain" if cdc_migration else "after the load"
+    when = _recreate_when(cdc_migration)
     if one:
         header = "1 trigger is dropped with its table"
         body = (
@@ -327,7 +333,7 @@ def trigger_log_detail(
     it, fires = ("it", "fires") if one else ("them", "fire")
     disable = f"Disable {it} (ALTER TABLE … DISABLE TRIGGER …, one statement at a time)"
     if writer == "load":
-        when = "at cut over, after CDC's final drain" if cdc_migration else "after the load"
+        when = _recreate_when(cdc_migration)
         sentences = []
         if firing:
             counted = (
@@ -354,9 +360,38 @@ def trigger_log_detail(
     )
 
 
+def checksum_trigger_reason(
+    triggers: Iterable[TargetTrigger], *, cdc_migration: bool
+) -> Optional[str]:
+    """What Validation adds to a table whose CHECKSUM differs when Aurora DSQL has triggers
+    on it (whatever their state): their names and what to do -- for a CDC migration
+    (``cdc_migration``: Full load + CDC or CDC only) stop CDC first, reload the table with
+    Drop & reload, re-run Validation, then re-create the triggers the reload drops
+    (:func:`_recreate_when`). A likely cause, not a verdict. None without a trigger."""
+    unique = _unique(triggers)
+    if not unique:
+        return None
+    one = len(unique) == 1
+    them, drops = ("the trigger", "it") if one else ("the triggers", "them")
+    writers = "the load or CDC" if cdc_migration else "the load"
+    reload = (
+        "reload this table on the Full Load step (Reload specific tables, choosing "
+        "Drop & reload)"
+    )
+    if cdc_migration:
+        reload = f"stop CDC first, {reload} and start CDC again"
+    return (
+        f"{'Trigger' if one else 'Triggers'} on Aurora DSQL: {trigger_names_text(unique)}. "
+        f"A trigger enabled while {writers} wrote may have changed the copied rows: "
+        f"{reload}, re-run Validation, then re-create {them} "
+        f"{_recreate_when(cdc_migration)} (the reload drops {drops})."
+    )
+
+
 __all__ = [
     "DISABLED_RECREATED_SENTENCE",
     "alter_trigger_statement",
+    "checksum_trigger_reason",
     "conflict_triggers_sentence",
     "definitions_text",
     "disable_statements",
