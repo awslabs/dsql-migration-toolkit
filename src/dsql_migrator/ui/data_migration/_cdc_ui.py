@@ -135,6 +135,7 @@ from dsql_migrator.ui.data_migration._models import (
     CDC_TABLE_LIST_HEADER,
     CDC_TABLE_LIST_WORST_CASE_HEADER,
     CDC_TOPIC_NAME_HEADER,
+    CDC_LONG_NAME_HEADER,
     CDC_NETWORK_TYPE_HEADER,
     CDC_NETWORK_TYPE_UNCONFIRMED_HEADER,
     CDC_NETWORK_TYPE_UNREAD_HEADER,
@@ -145,6 +146,8 @@ from dsql_migrator.ui.data_migration._models import (
     cdc_table_list_refusal,
     cdc_topic_name_refusal,
     cdc_topic_name_refused,
+    cdc_long_name_refusal,
+    cdc_long_names,
     cdc_network_type_refusal,
     cdc_network_type_tables,
     cdc_network_type_unconfirmed,
@@ -4166,6 +4169,11 @@ def _render_cdc_start_button(
         if _network_catalog_only
         else None
     )
+    # ...and a captured table whose database, table or a column CDC sends has a name over 63
+    # bytes: the CDC sink would write its values unchecked.
+    _long_name_refusal = _long_name_refused(
+        migration_state, job_manager, session, _captured_now, _capture
+    )
     # A source column the target certainly lacks: the sink would dead-letter every change
     # to it (42703). Checked HERE as well as at Deploy, because Attach (which moves no data)
     # does not check it and the DDL can change between Deploy and Start. Not tied to any
@@ -4175,7 +4183,7 @@ def _render_cdc_start_button(
     )
     if (
         _missing and not prereq_block and not _capture_error and not _tables_refusal
-        and not _topic_refusal and not _network_refusal
+        and not _topic_refusal and not _network_refusal and not _long_name_refusal
     ):
         render_notice(
             ui,
@@ -4196,6 +4204,8 @@ def _render_cdc_start_button(
         render_notice(ui, tone="error", header=CDC_TOPIC_NAME_HEADER, body=_topic_refusal)
     elif _network_refusal and not prereq_block:
         render_notice(ui, tone="error", header=CDC_NETWORK_TYPE_HEADER, body=_network_refusal)
+    elif _long_name_refusal and not prereq_block:
+        render_notice(ui, tone="error", header=CDC_LONG_NAME_HEADER, body=_long_name_refusal)
     if _network_unconfirmed and not prereq_block:
         render_notice(
             ui, tone="warning", header=CDC_NETWORK_TYPE_UNCONFIRMED_HEADER,
@@ -4254,6 +4264,9 @@ def _render_cdc_start_button(
     elif _network_refusal:
         start_btn.props("disable")
         start_btn.tooltip(_network_refusal)
+    elif _long_name_refusal:
+        start_btn.props("disable")
+        start_btn.tooltip(_long_name_refusal)
     elif _missing:
         start_btn.props("disable")
         start_btn.tooltip(_missing)
@@ -5364,6 +5377,28 @@ def _topic_name_hold_remedy(
     return topic_name_hold_remedy(
         refusal, lock, _split,
         split_route_view(migration_state, job_manager, job) if _split else job,
+        cdc_only=_split_cdc_only(migration_state),
+    )
+
+
+def _long_name_refused(migration_state, job_manager, session, tables, capture) -> "Optional[str]":
+    """Start CDC's and Retry CDC's refusal of a captured table whose database, table or a
+    column CDC sends (``capture``: :func:`cdc_capture_exclusions` of ``tables``) has a name
+    over 63 bytes (:func:`cdc_long_name_refusal`), with the table picker's remedy, or
+    ``None``. A refused table the Full Load read in parts that still waits for CDC's replay
+    is named as one that cannot be deselected yet, as a topic-name refusal names it
+    (:func:`topic_name_hold_remedy`). Pure apart from job reads."""
+    found = cdc_long_names(tables, cdc_uncaptured_columns(capture))
+    if not found:
+        return None
+    job = _current_job(job_manager, getattr(migration_state, "job_id", None))
+    refused = {name for name, _columns in found}
+    split = [t for t in _captured_split_tables(migration_state, job) if t in refused]
+    return topic_name_hold_remedy(
+        cdc_long_name_refusal(found),
+        _table_lock(migration_state, job_manager, session),
+        split,
+        split_route_view(migration_state, job_manager, job) if split else job,
         cdc_only=_split_cdc_only(migration_state),
     )
 
@@ -9660,6 +9695,14 @@ def _start_cdc_deploy(
                 catalog_only=_network_catalog_only,
             ),
         )
+        return
+    # ...and a captured table whose database, table or a column CDC sends has a name over 63
+    # bytes: the CDC sink would write its values unchecked.
+    _long_name_refusal = _long_name_refused(
+        migration_state, job_manager, session, tables_for_config, _capture
+    )
+    if _long_name_refusal:
+        render_notice(ui, tone="error", header=CDC_LONG_NAME_HEADER, body=_long_name_refusal)
         return
     _missing = missing_column_block_reason(
         migration_state, inventory, job_manager=job_manager

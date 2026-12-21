@@ -2715,6 +2715,63 @@ def cdc_topic_name_refused(
     )
 
 
+# The notice header of Start CDC's refusal of a captured table with a name over 63 bytes
+# (cdc_long_name_refusal).
+CDC_LONG_NAME_HEADER = "Names over 63 bytes CDC cannot stream"
+
+
+def cdc_long_names(
+    tables: "Sequence[object]",
+    uncaptured: "Optional[Mapping[str, Iterable[str]]]" = None,
+) -> "list[tuple[str, list[str]]]":
+    """``[(table, its long columns)]`` for each of ``tables`` (``TableDef``) whose database or
+    schema, table or a column CDC sends has a name over 63 bytes, in order. ``uncaptured``:
+    the columns CDC does not send, by table (``cdc_uncaptured_columns``). Pure.
+
+    Aurora DSQL stores such a name cut to 63 bytes. The CDC sink reads a table's column types
+    by the full names, finds none, and then writes a value the column cannot hold exactly
+    changed instead of dead-lettering it."""
+    from dsql_migrator.core.pg_names import pg_stored_name
+
+    def _long(name: str) -> bool:
+        return pg_stored_name(name) != name
+
+    found: list[tuple[str, list[str]]] = []
+    for table in tables:
+        name = getattr(table, "name", "")
+        left_out = set((uncaptured or {}).get(name, ()))
+        columns = [
+            c.name
+            for c in getattr(table, "columns", None) or ()
+            if c.name not in left_out and _long(c.name)
+        ]
+        if columns or any(_long(part) for part in name.split(".", 1)):
+            found.append((name, columns))
+    return found
+
+
+def cdc_long_name_refusal(found: "Sequence[tuple[str, Sequence[str]]]") -> "Optional[str]":
+    """Why CDC cannot stream the tables :func:`cdc_long_names` found, or ``None``. The caller
+    appends :func:`table_picker_remedy`. Pure."""
+    if not found:
+        return None
+    shown = [
+        table + (f" (column {', '.join(columns)})" if columns else "")
+        for table, columns in found
+    ]
+    listed = "; ".join(shown[:5]) + (f"; and {len(shown) - 5} more" if len(shown) > 5 else "")
+    one = len(found) == 1
+    return (
+        f"{listed}: a database, table or column name over 63 bytes. Aurora DSQL stores such a "
+        "name cut to 63 bytes, and the CDC sink cannot check the values it writes to "
+        f"{'this table' if one else 'these tables'}: a value its column cannot hold exactly "
+        "(a TINYINT(1) other than 0 or 1, digits beyond a DECIMAL's scale) would be stored "
+        "changed instead of dead-lettered. Shorten the name on the source to 63 bytes or "
+        f"fewer, or leave {'the table' if one else 'them'} out of this CDC pipeline and "
+        f"migrate {'it' if one else 'them'} with Full load only."
+    )
+
+
 def _is_network_type(spelled: object) -> bool:
     """Is ``spelled`` (a catalog ``data_type`` or an applied-DDL type) one of core.cdc
     ``NETWORK_COLUMN_TYPES``? A ``pg_catalog.`` qualifier and case do not count."""
