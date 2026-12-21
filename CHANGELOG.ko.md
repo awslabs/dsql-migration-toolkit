@@ -5,6 +5,37 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 이 프로젝트의 주요 변경 사항을 기록합니다. [유의적 버전(semver)](https://semver.org/)을
 따르며, 버그 수정은 패치 릴리스로 올립니다.
 
+## v0.1.596
+
+도구가 테이블에 쓰거나 테이블을 삭제하기 전에 타깃의 트리거를 알려 주고, Cut over가 다시 만들 트리거와 루틴, 설정할 세션 시간대를 나열하는 릴리스입니다.
+
+### 변경
+
+- **Full Load, Change & reload, Start CDC와 Schema Conversion의 Replace가 타깃의 트리거를 알려 줍니다:** 각 대화 상자는 그 쓰기가 실행시키는 활성 트리거마다 `ALTER TABLE … DISABLE TRIGGER …`를, Drop & reload나 Replace가 삭제하는 트리거마다 `CREATE TRIGGER`를 보여 줍니다.
+- **페이지 헤더의 Start migration / Re-run migration과 Retry CDC는 대화 상자를 열지 않을 때 경고를 활동 로그에 남깁니다.**
+- **Cut over가 Evaluation이 찾은 트리거, 함수, 프로시저를 애플리케이션을 전환하기 전에 다시 만들 것으로 나열합니다:** 읽기 전용인 **Check Aurora DSQL**은 같은 이름으로 있는 것을 알려 주고, 비활성화된 트리거마다 `ENABLE TRIGGER`를 보여 줍니다.
+- **Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 Cut over가 각 Aurora DSQL 연결에서 실행할 `SET TIME ZONE`을 보여 주며**(고정 오프셋은 `INTERVAL '+09:00' HOUR TO MINUTE`), 시간대를 알 수 없으면 무엇을 실행할지와 UTC로 쓰인 MySQL 시계 기본값을 바꾸는 방법을 알려 줍니다.
+
+### 알려진 문제
+
+- **Replace나 Drop & reload가 다시 만드는 뷰의 트리거는 나열되지 않은 채 삭제됩니다:** 그 뒤에 다시 만드세요.
+- **Full Load의 활동 로그 경고는 키가 바뀌어 적재가 다시 만드는 빈 테이블의 트리거를 실행되는 트리거로 알려 줄 수 있습니다:** 적재가 끝난 뒤 다시 만드세요.
+- **Check Aurora DSQL은 Evaluation이 트리거나, 집계 함수·윈도 함수가 아닌 루틴을 찾았을 때만 비활성화한 트리거를 나열합니다:** 그렇지 않으면 직접 활성화하세요(§10.3).
+- **확인은 이름으로만 대조합니다(MySQL 트리거는 테이블과 상관없이 스키마로):** 이름을 바꾼 객체는 "not found under this name"으로 표시됩니다.
+- **PostgreSQL 소스 트리거가 비활성화되었거나 replica 전용인 상태는 읽지 않습니다:** 그런 트리거는 소스의 상태 그대로 두세요.
+- **Validation은 CHECKSUM이 다른 테이블의 트리거를 밝히지 않습니다**(§5.4).
+- **여전히: v0.1.595에 나온 알려진 문제가 모두 남아 있으며,** 이 릴리스에서 고친 것은 없습니다.
+
+### 문서
+
+- **매뉴얼이 영어·한국어·일본어 모두 이 변경 사항을 따릅니다**(2장, §3.4, §3.5, §4.4, §5.4, §10.3, §13.6).
+
+### 업그레이드 참고
+
+- **앱 스택: 이미지만 업데이트하면 되고, IAM 변경은 없습니다**(실행 중인 작업은 먼저 끝내거나 멈추세요). **CDC: 다시 배포할 것이 없습니다.**
+- **도구가 소스의 시간대를 읽기 전에 저장한 Evaluation으로는 Cut over에 시간대 블록이 나오지 않습니다:** Evaluation을 다시 실행하세요.
+- **따로 옮길 것이 없고, v0.1.595로 되돌릴 수 있습니다.**
+
 ## v0.1.595
 
 Query Converter가 트랜잭션, 세션 설정, 문자열, 조건을 쓰는 방식과 PostgreSQL CDC 점검의 domain 체인 처리를 바로잡은 릴리스입니다.

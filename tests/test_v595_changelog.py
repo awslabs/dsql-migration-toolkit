@@ -6,8 +6,8 @@
 Each pin on the entry's text sits next to a test of the fact it states, so a later change to
 the code fails here rather than leaving the entry wrong.
 
-* The entry is the top one, its version is pyproject's, and it has v0.1.594's headings in
-  order.
+* The entry sits directly below v0.1.596's (it was the top one, and pyproject's version,
+  until v0.1.596 was released), and it has v0.1.594's headings in order.
 * Changed: ``deploy/teardown.sh`` has no default stack name (the Upgrade notes name the old
   one, ``mysql-dsql-migrator``), and the lockfile's ``lxml-html-clean`` is 0.4.7 or later
   (the bullet names both advisories).
@@ -84,19 +84,28 @@ def _convert(sql: str, source: SourceType = SourceType.MYSQL, **kwargs):
 # -- 0. The entry ---------------------------------------------------------------------------
 
 
+def _versions(language: str) -> "list[str]":
+    return re.findall(r"^## (v\d+\.\d+\.\d+)$", _text(language), re.MULTILINE)
+
+
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_entry_is_the_top_one_with_its_sections_in_order(language: str) -> None:
-    text = _text(language)
-    (first,) = re.findall(r"^## (v\d+\.\d+\.\d+)$", text, re.MULTILINE)[:1]
-    assert first == "v0.1.595", language
+def test_the_entry_sits_directly_below_v0_1_596_with_its_sections_in_order(
+    language: str,
+) -> None:
+    versions = _versions(language)
+    assert versions.index("v0.1.595") == versions.index("v0.1.596") + 1, language
     entry = _entry(language)
     positions = [entry.index(f"\n### {heading}\n") for heading in _HEADINGS[language]]
     assert positions == sorted(positions), language
 
 
-def test_the_entry_is_the_version_pyproject_ships() -> None:
+def test_the_entry_is_released_and_sits_directly_below_v0_1_596() -> None:
+    # pyproject has moved past it, and the entry above it is v0.1.596's.
     project = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert project["project"]["version"] == "0.1.595"
+    shipped = tuple(int(part) for part in project["project"]["version"].split("."))
+    assert shipped > (0, 1, 595)
+    versions = _versions("en")
+    assert versions[versions.index("v0.1.595") - 1] == "v0.1.596"
 
 
 # -- 1. Changed: teardown.sh and lxml-html-clean ------------------------------------------

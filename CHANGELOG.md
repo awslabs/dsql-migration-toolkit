@@ -5,6 +5,37 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.596
+
+This release names the target's triggers before the tool writes to or drops their tables, and Cut over lists the triggers and routines to re-create and the session time zone to set.
+
+### Changed
+
+- **Full Load, Change & reload, Start CDC and Schema Conversion's Replace name the target's triggers:** each dialog gives the `ALTER TABLE … DISABLE TRIGGER …` of each enabled trigger its writes fire and the `CREATE TRIGGER` of each one a Drop & reload or Replace drops.
+- **The page header's Start migration / Re-run migration and Retry CDC, when they open no dialog, write the warning to the activity log.**
+- **Cut over lists the triggers, functions and procedures Evaluation found, to re-create before you repoint:** the read-only **Check Aurora DSQL** says which exist under the same name and gives the `ENABLE TRIGGER` of each disabled one.
+- **Cut over gives the `SET TIME ZONE` to run on each Aurora DSQL connection when Evaluation reported `SOURCE_TIME_ZONE`** (`INTERVAL '+09:00' HOUR TO MINUTE` for a fixed offset), or, for an unknown zone, what to run and how to change a MySQL clock default written in UTC.
+
+### Known issues
+
+- **A trigger on a view that a Replace or a Drop & reload re-creates is dropped and not listed:** re-create it afterwards.
+- **Full Load's activity-log warning can name, as firing, a trigger on an empty table the load recreates for a changed key:** re-create it after the load.
+- **Check Aurora DSQL lists the triggers you disabled only when Evaluation found a trigger, or a routine other than an aggregate or window function:** otherwise enable them yourself (§10.3).
+- **The check matches by name only (a MySQL trigger by schema, whatever its table):** a renamed object reads "not found under this name".
+- **A PostgreSQL source trigger's disabled or replica-only state is not read:** leave such a trigger as the source has it.
+- **Validation does not name the triggers on a table whose CHECKSUM differs** (§5.4).
+- **Still: every known issue v0.1.595 lists;** none is fixed here.
+
+### Documentation
+
+- **The manual follows these changes** (chapter 2, §3.4, §3.5, §4.4, §5.4, §10.3 and §13.6) in English, Korean and Japanese.
+
+### Upgrade notes
+
+- **App stack: image-only update, no IAM change** (finish or stop running jobs first). **CDC: nothing to redeploy.**
+- **An Evaluation saved before the tool read the source's time zone gives Cut over no time-zone block:** run Evaluation again.
+- **Nothing to migrate; going back to v0.1.595 is possible.**
+
 ## v0.1.595
 
 This release fixes how the Query Converter writes transactions, session settings, strings and conditions, and the PostgreSQL CDC check's domain chains.
