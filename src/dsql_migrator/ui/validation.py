@@ -131,6 +131,7 @@ from dsql_migrator.ui.data_migration import DataMigrationStore
 from dsql_migrator.ui.data_migration._foreign_keys import foreign_keys_in_scope
 from dsql_migrator.ui.data_migration._models import (
     _CDC_MIGRATION_TYPES,
+    MigrationType,
     effective_lob_exclusions,
     session_applied_conversions,
     session_source_type,
@@ -3188,7 +3189,9 @@ def build_validation_screen(
             probe_rows=False,
         )
 
-    def _read_target_triggers(names: "Sequence[str]") -> "Mapping[str, Any]":
+    def _read_target_triggers(
+        names: "Sequence[str]", target_config: TargetConnectionConfig
+    ) -> "Mapping[str, Any]":
         if target_trigger_reader is not None:
             return target_trigger_reader(names)
         from dsql_migrator.core.target_connection import DsqlConnector
@@ -3197,21 +3200,32 @@ def build_validation_screen(
         return target_triggers(
             names,
             connection_factory=DsqlConnector(
-                session.target_config, aws_profile=session.aws_profile
+                target_config, aws_profile=session.aws_profile
             ).connect,
         )
 
-    def _note_checksum_triggers(items: "Sequence[TableValidationResult]") -> None:
-        """ONE read of the Aurora DSQL triggers on the tables among ``items`` whose
-        CHECKSUM differs (none without such a table or a target), on the job thread, kept
-        for their failing-table lines. A read that fails names none; never a verdict."""
+    def _note_checksum_triggers(
+        items: "Sequence[TableValidationResult]", target_config: TargetConnectionConfig
+    ) -> None:
+        """ONE read of the Aurora DSQL triggers on the tables among ``items`` whose row
+        counts match and whose CHECKSUM differs (the trigger signature: a CHECKSUM
+        comparison checksums a table whose counts differ too, and that table's count
+        reasons and recovery apply, e.g. rows a reload would only isolate again), on the job
+        thread, kept for their failing-table lines. Through ``target_config``, the target
+        the run or re-check compared (Connect may name another since); none without such a
+        table, or once the session has no target (Start over). A read that fails names
+        none; never a verdict."""
         differs = list(
-            dict.fromkeys(item.table for item in items if item.checksum_match is False)
+            dict.fromkeys(
+                item.table
+                for item in items
+                if item.checksum_match is False and item.row_count_match
+            )
         )
         found = None
         if differs and session.target_config is not None:
             try:
-                found = _read_target_triggers(differs)
+                found = _read_target_triggers(differs, target_config)
             except Exception:  # noqa: BLE001 - a likely cause only: the verdict stands
                 found = None
         validation_state.set_checksum_triggers((item.table for item in items), found)
@@ -3482,7 +3496,7 @@ def build_validation_screen(
                 validation_state.mark_run_finished()
                 validation_state.clear_progress()
             validation_state.set_result(result, compared_overrides=_overrides)
-            _note_checksum_triggers(result.items)
+            _note_checksum_triggers(result.items, inputs.target_config)
             # Record the verdict in the audit trail. Validation is the step that PROVES
             # source == target, so its outcome (match/mismatch, mode, how many tables
             # passed) is exactly what a reviewer attaches to a change ticket -- yet it
@@ -3842,7 +3856,7 @@ def build_validation_screen(
                 orphan_findings=(orphans if options.check_orphans else None),
                 orphan_unchecked=(unchecked if options.check_orphans else None),
             ):
-                _note_checksum_triggers(items)
+                _note_checksum_triggers(items, target_config)
                 # G137: as after a run, a CHECKSUM match ends a split table's wait.
                 clear_proven_split_tables(
                     migration_state, job_manager, validation_state, items
@@ -4267,15 +4281,21 @@ def build_validation_screen(
                     covered=full_load_covered_tables(migration_state, job_manager),
                 )
                 _dlq_gate, _ri_gate, _g4_gate = _validation_gates(result)
-                # The trigger line's remedy follows the migration type: for CDC, stop CDC
-                # first and re-create the trigger at cut over, after the final drain.
-                _cdc_migration = (
-                    getattr(session, "migration_type", None) in _CDC_MIGRATION_TYPES
-                )
+                # The trigger line's remedy follows the migration type, as How to recover
+                # does: for CDC, stop CDC first and re-create the trigger at cut over, after
+                # the final drain; CDC only switches the type first, or, with no Full Load
+                # record (no table to reload on its own), follows How to recover.
+                _mtype = getattr(session, "migration_type", None)
+                _full_load_record = _has_full_load_record(migration_state, job_manager)
                 _render_result(
                     ui, result,
                     checksum_trigger_lines={
-                        table: checksum_trigger_reason(found, cdc_migration=_cdc_migration)
+                        table: checksum_trigger_reason(
+                            found,
+                            cdc_migration=_mtype in _CDC_MIGRATION_TYPES,
+                            cdc_only=_mtype is MigrationType.CDC_ONLY,
+                            full_load_record=_full_load_record,
+                        )
                         for table, found in validation_state.checksum_triggers.items()
                     },
                     scope_missing=_scope_missing,
@@ -4294,8 +4314,8 @@ def build_validation_screen(
                     postgres_source=_source_engine_word(session) == "PostgreSQL",
                     cdc_stack_streamed=_cdc_stack_streamed(migration_state),
                     cdc_state_unread=_cdc_state_unread(migration_state),
-                    migration_type=getattr(session, "migration_type", None),
-                    full_load_record=_has_full_load_record(migration_state, job_manager),
+                    migration_type=_mtype,
+                    full_load_record=_full_load_record,
                     identity_sync=validation_state.identity_sync,
                     identity_sync_failed=validation_state.identity_sync_failed,
                     excluded_values_remedy=(
@@ -6721,7 +6741,9 @@ def _render_failing_tables(
                 recheck_provider=recheck_provider,
                 busy=item.table in busy,
                 trigger_line=(
-                    trigger_lines.get(item.table) if item.checksum_match is False else None
+                    trigger_lines.get(item.table)
+                    if item.checksum_match is False and item.row_count_match
+                    else None
                 ),
             )
 

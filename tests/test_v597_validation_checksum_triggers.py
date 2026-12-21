@@ -6,12 +6,15 @@ differs.
 
 A trigger enabled while the load or CDC wrote changes the copied rows, so the CHECKSUM of
 that table differs while its row counts match. After a run, and after a re-check, ONE
-catalog read over exactly the tables whose CHECKSUM differs (none without one) names the
-triggers in that table's "Tables needing attention" block, with what to do: for a CDC
-migration stop CDC first, reload the table with Drop & reload, re-run Validation, and
-re-create the trigger after the load (Full load only) or at cut over, after CDC's final
-drain (CDC). The read is kept in memory only, and one that fails names nothing and leaves
-the verdict as it is.
+catalog read over exactly the tables whose row counts match and whose CHECKSUM differs
+(none without one; a CHECKSUM comparison checksums a table whose counts differ too), through
+the target that run or re-check compared, names the triggers in that table's "Tables needing
+attention" block, with what to do: for a CDC migration stop CDC first, reload the table with
+Drop & reload, re-run Validation, and re-create the trigger after the load (Full load only)
+or at cut over, after CDC's final drain (CDC). CDC only switches the migration type to Full
+load + CDC first (it has no Full Load step), or, with no Full Load in the session to reload
+a table of, follows How to recover. The read is kept in memory only, and one that fails
+names nothing and leaves the verdict as it is.
 
 Everything here runs the real screen, job and render on doubles: the default read is
 driven through the real wiring with ``DsqlConnector`` and ``target_triggers`` replaced.
@@ -41,6 +44,7 @@ from dsql_migrator.core.models import (
 )
 from dsql_migrator.core.secrets import SecretValue
 from dsql_migrator.core.target_introspector import TargetTrigger
+from dsql_migrator.ui import validation
 from dsql_migrator.ui.data_migration import DataMigrationStore, MigrationType
 from dsql_migrator.ui.evaluation import EvaluationResult, EvaluationStore
 from dsql_migrator.ui.session import SessionStore
@@ -64,6 +68,21 @@ _CDC_LINE = (
     "Validation, then re-create the trigger at cut over, after CDC's final drain (the "
     "reload drops it)."
 )
+_CDC_ONLY_LINE = (
+    "Trigger on Aurora DSQL: audit on app.orders. A trigger enabled while the load or CDC "
+    "wrote may have changed the copied rows: stop CDC first, switch the migration type to "
+    "Full load + CDC (CDC only has no Full Load step), reload this table on the Full Load "
+    "step (Reload specific tables, choosing Drop & reload) and start CDC again, re-run "
+    "Validation, then re-create the trigger at cut over, after CDC's final drain (the "
+    "reload drops it)."
+)
+# CDC only with no Full Load in the session (the target was loaded outside the tool): no
+# table can be reloaded on its own, so the line follows How to recover's route.
+_CDC_ONLY_NO_RECORD_LINE = (
+    "Trigger on Aurora DSQL: audit on app.orders. A trigger enabled while the load or CDC "
+    "wrote may have changed the copied rows: follow How to recover above (its Drop & "
+    "reload drops it), then re-create the trigger at cut over, after CDC's final drain."
+)
 
 
 def _trigger(name: str, *, table: str = "orders", enabled: str = "O") -> TargetTrigger:
@@ -81,10 +100,13 @@ def _checksum_differs(name: str) -> TableValidationResult:
     )
 
 
-def _count_differs(name: str) -> TableValidationResult:
+def _count_differs(name: str, *, quarantined: int = 0) -> TableValidationResult:
+    # A CHECKSUM comparison checksums every table, so a table whose row counts differ
+    # differs in its checksum too.
     return TableValidationResult(
-        table=name, source_row_count=3, target_row_count=2, row_count_match=False,
-        matched=False,
+        table=name, source_row_count=3, target_row_count=3 - max(1, quarantined),
+        row_count_match=False, source_checksum="a", target_checksum="b",
+        checksum_match=False, matched=False, rows_quarantined=quarantined,
     )
 
 
@@ -118,10 +140,11 @@ def _inventory() -> SourceInventory:
 
 
 def _screen(monkeypatch, *, items, triggers=None, mtype=MigrationType.FULL_LOAD_ONLY,
-            read_error=None, reader=None):
+            read_error=None, reader=None, full_load_record=False):
     """The real Validation screen over doubles. Its default trigger read runs through the
     real wiring, with ``DsqlConnector`` and ``target_triggers`` replaced; ``reader`` is
-    given as the ``target_trigger_reader`` seam instead."""
+    given as the ``target_trigger_reader`` seam instead. ``full_load_record``: the session
+    holds a Full Load job record (``_has_full_load_record``, read from the job store)."""
     reads: list = []
 
     class _Connector:
@@ -139,6 +162,7 @@ def _screen(monkeypatch, *, items, triggers=None, mtype=MigrationType.FULL_LOAD_
 
     monkeypatch.setattr(target_connection, "DsqlConnector", _Connector)
     monkeypatch.setattr(target_introspector, "target_triggers", _target_triggers)
+    monkeypatch.setattr(validation, "_has_full_load_record", lambda *_a: full_load_record)
     ui = _ScreenUi()
     fake = types.ModuleType("nicegui")
     fake.ui = ui  # type: ignore[attr-defined]
@@ -179,13 +203,17 @@ def _screen(monkeypatch, *, items, triggers=None, mtype=MigrationType.FULL_LOAD_
         _recheck_closure(content)(tables)
         assert manager.wait(state.job_id, timeout=5.0) is True
 
-    def block(table):
-        """The texts of ``table``'s block under "Tables needing attention"."""
+    def screen():
+        """Every text the screen renders (its buttons' labels left out)."""
         ui.texts.clear()
         ui.clicks.clear()
         content(lambda: None)
         buttons = {label for label, _click in ui.clicks}
-        texts = [text for text in ui.texts if text not in buttons]
+        return [text for text in ui.texts if text not in buttons]
+
+    def block(table):
+        """The texts of ``table``'s block under "Tables needing attention"."""
+        texts = screen()
         (title,) = [i for i, t in enumerate(texts) if t.startswith("Tables needing attention")]
         start = texts.index(table, title)
         out = []
@@ -195,8 +223,8 @@ def _screen(monkeypatch, *, items, triggers=None, mtype=MigrationType.FULL_LOAD_
             out.append(text)
         return out
 
-    return SimpleNamespace(run=run, recheck=recheck, block=block, reads=reads, state=state,
-                           validator=validator, session=session, ui=ui)
+    return SimpleNamespace(run=run, recheck=recheck, block=block, screen=screen, reads=reads,
+                           state=state, validator=validator, session=session, ui=ui)
 
 
 _CHECKSUM_REASON = "Checksum differs (row counts equal, but data is not)."
@@ -219,13 +247,44 @@ def test_a_checksum_mismatch_names_the_triggers_and_their_state_full_load_only(m
     assert "at cut over" not in _FULL_LOAD_LINE and "stop CDC" not in _FULL_LOAD_LINE
 
 
-@pytest.mark.parametrize("mtype", [MigrationType.FULL_LOAD_AND_CDC, MigrationType.CDC_ONLY])
-def test_a_cdc_migration_says_stop_cdc_first_and_re_create_at_cut_over(monkeypatch, mtype):
+@pytest.mark.parametrize("record", [False, True])
+def test_full_load_and_cdc_says_stop_cdc_first_and_re_create_at_cut_over(monkeypatch, record):
     s = _screen(monkeypatch, items=[_checksum_differs(ORDERS), _match(ITEMS), _match(USERS)],
-                triggers={ORDERS: [_trigger("audit")]}, mtype=mtype)
+                triggers={ORDERS: [_trigger("audit")]}, mtype=MigrationType.FULL_LOAD_AND_CDC,
+                full_load_record=record)
     s.run()
     assert s.block(ORDERS) == [_CHECKSUM_REASON, _CDC_LINE]
     assert "after the load" not in _CDC_LINE
+
+
+_SWITCH_TYPE_STEP = (
+    "Set the migration type to Full load + CDC at the top of the Data Migration step: "
+    "CDC only has no Full Load step."
+)
+
+
+def test_cdc_only_switches_the_migration_type_before_the_reload(monkeypatch):
+    # CDC only has no Full Load step: the line switches the type first, as How to recover's
+    # steps do, then reloads the table the session's Full Load loaded.
+    s = _screen(monkeypatch, items=[_checksum_differs(ORDERS), _match(ITEMS), _match(USERS)],
+                triggers={ORDERS: [_trigger("audit")]}, mtype=MigrationType.CDC_ONLY,
+                full_load_record=True)
+    s.run()
+    assert s.block(ORDERS) == [_CHECKSUM_REASON, _CDC_ONLY_LINE]
+    assert _SWITCH_TYPE_STEP in s.screen()
+
+
+def test_cdc_only_without_a_full_load_follows_how_to_recover(monkeypatch):
+    # No Full Load in the session (the target was loaded outside the tool): there is no
+    # Reload specific tables, so the line names no reload of its own.
+    s = _screen(monkeypatch, items=[_checksum_differs(ORDERS), _match(ITEMS), _match(USERS)],
+                triggers={ORDERS: [_trigger("audit")]}, mtype=MigrationType.CDC_ONLY)
+    s.run()
+    assert s.block(ORDERS) == [_CHECKSUM_REASON, _CDC_ONLY_NO_RECORD_LINE]
+    texts = s.screen()
+    assert texts.index("How to recover") < texts.index(_CDC_ONLY_NO_RECORD_LINE)
+    assert _SWITCH_TYPE_STEP in texts
+    assert "Reload specific tables" not in _CDC_ONLY_NO_RECORD_LINE
 
 
 def test_one_read_over_the_checksum_mismatched_tables_through_the_session_target(monkeypatch):
@@ -234,7 +293,7 @@ def test_one_read_over_the_checksum_mismatched_tables_through_the_session_target
                 triggers={ORDERS: [_trigger("audit")]})
     s.run()
     ((names, connector),) = s.reads
-    assert names == [ORDERS, USERS]  # not the count-only mismatch, not a matched table
+    assert names == [ORDERS, USERS]  # not a count mismatch, not a matched table
     assert connector.config is s.session.target_config
     assert connector.aws_profile == "migration"
     # Kept in memory only, in the state, never on the report.
@@ -265,6 +324,38 @@ def test_a_recheck_reads_again_and_one_that_matches_drops_the_line(monkeypatch):
     assert [names for names, _c in s.reads][-1:] == [[ITEMS]]  # the match reads nothing
     assert ORDERS not in s.state.checksum_triggers
     assert any(t.startswith("Trigger on Aurora DSQL: items_audit") for t in s.block(ITEMS))
+
+
+def test_a_quarantine_explained_deficit_names_no_trigger(monkeypatch):
+    # The rows the load dropped explain the whole deficit: a reload only isolates them again,
+    # so no line sends the user to one (or to drop a trigger they re-created after the load).
+    s = _screen(monkeypatch, items=[_count_differs(ORDERS, quarantined=2), _match(ITEMS),
+                                    _match(USERS)],
+                triggers={ORDERS: [_trigger("audit")]})
+    s.run()
+    assert s.reads == []
+    block = s.block(ORDERS)
+    assert any(text.startswith("Fully explained: 2 rows") for text in block)
+    assert not any("Aurora DSQL" in text for text in block)
+
+
+def test_the_read_goes_to_the_target_the_comparison_compared(monkeypatch):
+    # Connect is changed to another cluster while the run (then the re-check) compares: the
+    # read names the triggers of the cluster the report compared, not of the new one.
+    s = _screen(monkeypatch, items=[_checksum_differs(ORDERS), _match(ITEMS), _match(USERS)],
+                triggers={ORDERS: [_trigger("audit")]})
+    compared = s.session.target_config
+    first = TargetConnectionConfig(cluster_endpoint="b.dsql.us-east-1.on.aws",
+                                   region="us-east-1")
+    s.validator.during = lambda: s.session.set_target(first)
+    s.run()
+    ((_names, connector),) = s.reads
+    assert connector.config is compared and connector.aws_profile == "migration"
+    second = TargetConnectionConfig(cluster_endpoint="d.dsql.us-east-1.on.aws",
+                                    region="us-east-1")
+    s.validator.during = lambda: s.session.set_target(second)
+    s.recheck([ORDERS])
+    assert s.reads[-1][1].config is first  # the re-check compared the cluster set before it
 
 
 def test_the_injected_reader_is_the_seam(monkeypatch):

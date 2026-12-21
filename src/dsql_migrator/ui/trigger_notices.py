@@ -361,30 +361,54 @@ def trigger_log_detail(
 
 
 def checksum_trigger_reason(
-    triggers: Iterable[TargetTrigger], *, cdc_migration: bool
+    triggers: Iterable[TargetTrigger],
+    *,
+    cdc_migration: bool,
+    cdc_only: bool = False,
+    full_load_record: bool = True,
 ) -> Optional[str]:
-    """What Validation adds to a table whose CHECKSUM differs when Aurora DSQL has triggers
-    on it (whatever their state): their names and what to do -- for a CDC migration
-    (``cdc_migration``: Full load + CDC or CDC only) stop CDC first, reload the table with
-    Drop & reload, re-run Validation, then re-create the triggers the reload drops
-    (:func:`_recreate_when`). A likely cause, not a verdict. None without a trigger."""
+    """What Validation adds to a table whose row counts match but CHECKSUM differs when
+    Aurora DSQL has triggers on it (whatever their state): their names and what to do -- for
+    a CDC migration (``cdc_migration``: Full load + CDC or CDC only) stop CDC first, reload
+    the table with Drop & reload, re-run Validation, then re-create the triggers the reload
+    drops (:func:`_recreate_when`). CDC only (``cdc_only``) has no Full Load step, so it
+    switches the migration type to Full load + CDC first; without a Full Load record
+    (``full_load_record``) it has no table to reload on its own (no Reload specific tables),
+    so it follows the How to recover card above instead. A likely cause, not a verdict.
+    None without a trigger."""
     unique = _unique(triggers)
     if not unique:
         return None
+    cdc_migration = cdc_migration or cdc_only
     one = len(unique) == 1
     them, drops = ("the trigger", "it") if one else ("the triggers", "them")
     writers = "the load or CDC" if cdc_migration else "the load"
-    reload = (
-        "reload this table on the Full Load step (Reload specific tables, choosing "
-        "Drop & reload)"
-    )
-    if cdc_migration:
-        reload = f"stop CDC first, {reload} and start CDC again"
+    when = _recreate_when(cdc_migration)
+    if cdc_only and not full_load_record:
+        remedy = (
+            f"follow How to recover above (its Drop & reload drops {drops}), then "
+            f"re-create {them} {when}"
+        )
+    else:
+        reload = (
+            "reload this table on the Full Load step (Reload specific tables, choosing "
+            "Drop & reload)"
+        )
+        if cdc_only:
+            reload = (
+                "switch the migration type to Full load + CDC (CDC only has no Full Load "
+                f"step), {reload}"
+            )
+        if cdc_migration:
+            reload = f"stop CDC first, {reload} and start CDC again"
+        remedy = (
+            f"{reload}, re-run Validation, then re-create {them} {when} "
+            f"(the reload drops {drops})"
+        )
     return (
         f"{'Trigger' if one else 'Triggers'} on Aurora DSQL: {trigger_names_text(unique)}. "
         f"A trigger enabled while {writers} wrote may have changed the copied rows: "
-        f"{reload}, re-run Validation, then re-create {them} "
-        f"{_recreate_when(cdc_migration)} (the reload drops {drops})."
+        f"{remedy}."
     )
 
 
