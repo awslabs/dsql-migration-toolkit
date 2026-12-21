@@ -13,7 +13,7 @@ element type's own JDBC type, which for a domain is DISTINCT, and has no schema 
 logs "No converter found for column ... The column will not be part of change events for that
 table" and leaves the column out of every change event, whatever the domain is built on.
 
-Checked locally (PRE-L3) with the committed PostgreSQL source plugin on Kafka Connect 3.7.0 and
+Checked locally with the committed PostgreSQL source plugin on Kafka Connect 3.7.0 and
 PostgreSQL 16.15, pgoutput, the stack's value settings: ``a app.tdom[]``, ``b app.idom[]``,
 ``c app.m2[]`` (over ``app.m1``, over money), ``d app.ttz[]``, ``e app.n2[]`` (over
 ``app.n1``, over numeric), ``f app.m1[]``, ``g app.n1[]`` and ``h app.t2[]`` (over
