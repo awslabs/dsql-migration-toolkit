@@ -263,8 +263,7 @@ def test_the_new_known_issues_still_hold() -> None:
     # A PostgreSQL-source SET Aurora DSQL refuses is still Automatic.
     pg_set = _convert("SET session_replication_role = replica", SourceType.POSTGRES)
     assert pg_set.classification is Classification.AUTO
-    # MySQL's ! keeps NOT's precedence.
-    assert _convert("SELECT !y IS NULL FROM t").converted_sql == "SELECT NOT y IS NULL FROM t"
+    # (MySQL's ! keeping NOT's precedence is fixed in v0.1.597, pinned below.)
     # A continued B'' string is still a parse error.
     bits = _convert("SELECT B'1'\n'0'", SourceType.POSTGRES)
     assert [w.code for w in bits.warnings] == ["PARSE_ERROR"]
@@ -306,21 +305,23 @@ def _typed(*columns: tuple[str, str]) -> tuple:
     return tuple(table_type_index([table]).values())
 
 
-def test_null_safe_equal_before_a_comparison_keeps_its_reading_once_typed() -> None:
-    # Untyped (before Evaluation): written with Aurora DSQL's precedence, Automatic.
+def test_null_safe_equal_before_a_comparison_keeps_its_reading_since_v0_1_597() -> None:
+    """The facts the known issue was pinned to, fixed in v0.1.597: MySQL's (x <=> y) = z is
+    written in parentheses before Evaluation too (it was x IS NOT DISTINCT FROM y = z, which
+    Aurora DSQL reads as x IS NOT DISTINCT FROM (y = z)), and !y IS NULL is (!y) IS NULL (it
+    was NOT y IS NULL). The v0.1.595 entry stays as released; its known-issue text is pinned
+    below."""
     untyped = _convert("SELECT x <=> y = z FROM t")
-    assert untyped.converted_sql == "SELECT x IS NOT DISTINCT FROM y = z FROM t"
+    assert untyped.converted_sql == "SELECT (x IS NOT DISTINCT FROM y) = z FROM t"
     assert untyped.classification is Classification.AUTO
-    # Typed: MySQL's (x <=> y) = z, so the known issue covers only the untyped case.
     typed = _convert(
         "SELECT x <=> y = z FROM t", column_types=_typed(("x", "int"), ("y", "int"), ("z", "int"))
     )
     assert typed.converted_sql == "SELECT CAST(x IS NOT DISTINCT FROM y AS INT) = z FROM t"
     assert typed.classification is Classification.AUTO
-    # MySQL's ! keeps NOT's precedence typed or not.
     assert _convert(
         "SELECT !y IS NULL FROM t", column_types=_typed(("y", "int"))
-    ).converted_sql == "SELECT NOT y IS NULL FROM t"
+    ).converted_sql == "SELECT (NOT (y <> 0)) IS NULL FROM t"
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -399,14 +400,17 @@ def test_the_manual_bullet_names_the_source_changes(language: str) -> None:
 # -- 5. Final review follow-up ---------------------------------------------------------------
 
 
-def test_mysql_not_before_any_comparison_keeps_its_precedence() -> None:
-    # MySQL reads !x = y as (!x) = y (live, P-5: !2 = 1 is 0, NOT 2 = 1 is 1); the converter
-    # writes NOT x = y, Automatic, typed or not -- so the known issue names the comparison too.
-    typed = _typed(("x", "int"), ("y", "int"))
-    for kwargs in ({}, {"column_types": typed}):
-        result = _convert("SELECT !x = y FROM t", **kwargs)
-        assert result.converted_sql == "SELECT NOT x = y FROM t"
-        assert result.classification is Classification.AUTO
+def test_mysql_not_before_a_comparison_is_read_first_since_v0_1_597() -> None:
+    """The fact the known issue was pinned to, fixed in v0.1.597: MySQL reads !x = y as (!x) =
+    y (live, P-5: !2 = 1 is 0, NOT 2 = 1 is 1), and the converter wrote NOT x = y, Automatic,
+    typed or not. Now (!x) = y: Review needed before Evaluation, written for a number
+    after."""
+    untyped = _convert("SELECT !x = y FROM t")
+    assert untyped.converted_sql == "SELECT (NOT x) = y FROM t"
+    assert untyped.classification is Classification.MANUAL
+    typed = _convert("SELECT !x = y FROM t", column_types=_typed(("x", "int"), ("y", "int")))
+    assert typed.converted_sql == "SELECT CAST(NOT (x <> 0) AS INT) = y FROM t"
+    assert typed.classification is Classification.AUTO
 
 
 @pytest.mark.parametrize("language", LANGUAGES)

@@ -95,6 +95,7 @@ from dsql_migrator.core.mysql_view_sql import (
     MYSQL_EXPRESSION_DIALECT,
     _IsAfterComparison,
     inline_having_aliases,
+    parenthesize_mysql_operators,
     rewrite_mysql_expressions,
     rewrite_unsupported_lock_strength,
     row_lock_refusal,
@@ -4229,6 +4230,9 @@ class QueryConverter:
             # After every check that reads whether a name is quoted (mixed case, a quote
             # mismatch, case-only aliases, the HAVING inlining).
             _quote_postgres_reserved_names(tree, spellings)
+            # After every rewrite: MySQL's !, its chained comparisons and its bit operators
+            # in parentheses where PostgreSQL would read them otherwise.
+            parenthesize_mysql_operators(tree)
         # Last, on the converted tree PostgreSQL will read, and before the render, so a
         # rewritten lock strength reaches the converted SQL.
         warnings.extend(_row_lock_warnings(tree, is_postgres=self._is_postgres))

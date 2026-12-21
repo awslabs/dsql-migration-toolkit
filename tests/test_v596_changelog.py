@@ -699,9 +699,9 @@ def _convert(sql: str, source: SourceType = SourceType.MYSQL):
 
 def test_v0_1_595_s_known_issues_still_hold() -> None:
     # A sample across them (tests/test_v595_changelog.py pins each one).
+    # (MySQL's ! keeping NOT's precedence is fixed in v0.1.597.)
     pg_set = _convert("SET session_replication_role = replica", SourceType.POSTGRES)
     assert pg_set.classification is Classification.AUTO
-    assert _convert("SELECT !y IS NULL FROM t").converted_sql == "SELECT NOT y IS NULL FROM t"
     bits = _convert("SELECT B'1'\n'0'", SourceType.POSTGRES)
     assert [w.code for w in bits.warnings] == ["PARSE_ERROR"]
 

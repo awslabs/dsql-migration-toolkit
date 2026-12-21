@@ -228,11 +228,22 @@ def _mysql_assignments(holder: exp.Expression) -> None:
 
 
 # The meta key marking the NOT that an IS NOT test is read as (y IS NOT NULL is NOT (y IS
-# NULL)), not one written before a value (NOT y IS NULL, MySQL's !y IS NULL).
+# NULL)), not one written before a value (NOT y IS NULL).
 _IS_NOT = "is_not_test"
+# The meta key marking the NOT that MySQL's ! is read as: !x is NOT x, of its own operand.
+_BANG = "mysql_bang"
 # The comparisons sqlglot's parser builds from its EQUALITY and COMPARISON maps (=, <>, <=>,
 # >, >=, <, <=), each of which MySQL and PostgreSQL bind more tightly than IS.
 _IS_COMPARISONS = (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)
+# Its COMPARISON map's, which sqlglot binds more tightly than its EQUALITY map's (=, <>, <=>).
+_ORDER_COMPARISONS = (exp.GT, exp.GTE, exp.LT, exp.LTE)
+# MySQL's bit operators by the level each binds on, | loosest, ~ as unary minus (above ^).
+# PostgreSQL reads them all on one level, below + and -; a run of one level is read left to
+# right on both.
+_BIT_LEVELS = (
+    (exp.BitwiseOr,), (exp.BitwiseAnd,), (exp.BitwiseLeftShift, exp.BitwiseRightShift),
+    (exp.BitwiseXor,), (exp.BitwiseNot,),
+)
 
 
 def _is_assignment(node: exp.Expression) -> bool:
@@ -254,7 +265,7 @@ def _regroup_is_tests(tree: exp.Expression) -> exp.Expression:
     the IS test, written ``NOT (x = y) IS NULL``; under the first one of a chain of them
     (``x = y IS NULL IS NULL`` is ``((x = y) IS NULL) IS NULL``). Innermost first, so ``x = y
     = z IS NULL`` is ``((x = y) = z) IS NULL``. Not an assignment (:func:`_is_assignment`),
-    and not through a NOT written before the value (``x = !y IS NULL``).
+    and not through a NOT written before the value (``x = NOT y IS NULL``).
 
     Then an IS NOT test that is another IS test's operand goes in parentheses: ``y IS NOT
     NULL IS NULL`` (``x = y IS NOT NULL IS NULL`` too) is ``(y IS NOT NULL) IS NULL``,
@@ -286,6 +297,87 @@ def _regroup_is_tests(tree: exp.Expression) -> exp.Expression:
             test.replace(paren)
             paren.set("this", test)
     return tree
+
+
+def _regroup_comparison_chains(tree: exp.Expression) -> exp.Expression:
+    """``tree`` with each chain of comparisons read as MySQL reads it, in place (the new top
+    node returned): MySQL's comparisons (=, <>, <=>, <, <=, >, >=) are one level, read left
+    to right, so ``x = y < z`` is ``(x = y) < z`` and ``x = y < z < 1`` ``((x = y) < z) <
+    1``. sqlglot binds < <= > >= more tightly than = <> <=> and read ``x = (y < z)``, which
+    Aurora DSQL computed as written (``x = CAST(y < z AS INT)`` once Evaluation has typed the
+    columns), other rows than MySQL's. Not an assignment's own ``=`` (:func:`_is_assignment`:
+    ``SET qty = a < 1`` assigns ``a < 1``), and not a comparison in parentheses."""
+    for node in list(tree.find_all(*_EQUALITIES)):
+        right = node.expression
+        if _is_assignment(node) or not isinstance(right, _ORDER_COMPARISONS):
+            continue
+        lowest = right  # the first comparison of the chain on the right
+        while isinstance(lowest.this, _ORDER_COMPARISONS):
+            lowest = lowest.this
+        if node is tree:
+            tree = right.pop()  # the new top node, held by nothing
+        else:
+            node.replace(right)
+        node.set("expression", lowest.this)
+        lowest.set("this", node)
+    return tree
+
+
+class _ComparisonChains:
+    """Parser mixin, MySQL's: a chain of comparisons read as MySQL reads it, ``(x = y) < z``
+    (:func:`_regroup_comparison_chains`). After the whole statement is read, as
+    :class:`_IsAfterComparison`, and before its IS tests are regrouped (it comes after that
+    mixin in a parser's bases): ``x = y < z IS TRUE`` is ``((x = y) < z) IS TRUE``, where
+    the IS regroup alone put ``y < z`` in parentheses first."""
+
+    def parse(self, raw_tokens: list, sql: str) -> list:
+        return [
+            None if tree is None else _regroup_comparison_chains(tree)
+            for tree in super().parse(raw_tokens, sql)  # type: ignore[misc]
+        ]
+
+
+def parenthesize_mysql_operators(tree: exp.Expression) -> None:
+    """``tree``, read with :data:`MYSQL_EXPRESSION_DIALECT`, with the operators PostgreSQL
+    binds otherwise in parentheses, in place, so the PostgreSQL text reads as MySQL does:
+
+    * a ``!`` (:data:`_BANG`) that is another operator's operand: ``(NOT y) IS NULL``, where
+      PostgreSQL reads ``NOT y IS NULL`` as ``NOT (y IS NULL)``;
+    * a comparison that is another comparison's operand, not an assignment's: PostgreSQL's
+      comparisons do not chain, and its IS NOT DISTINCT FROM (MySQL's ``<=>``) binds more
+      loosely than ``=``, so ``(x IS NOT DISTINCT FROM y) = z``;
+    * a bit operator (:data:`_BIT_LEVELS`) that is an operand of another level's, or of any
+      other operator: PostgreSQL reads ``4 | 1 & 2`` as ``(4 | 1) & 2`` and ``2 * 3 # 1`` as
+      ``(2 * 3) # 1``, MySQL ``4 | (1 & 2)`` and ``2 * (3 ^ 1)``.
+
+    Not under AND / OR / XOR, a function's argument or parentheses, where both read alike."""
+
+    def operator(node: Optional[exp.Expression]) -> bool:
+        return isinstance(node, (exp.Binary, exp.Unary, exp.Predicate)) and not isinstance(
+            node, (exp.Paren, exp.Connector, exp.Func)
+        )
+
+    def level(node: Optional[exp.Expression]) -> Optional[tuple]:
+        return next((kinds for kinds in _BIT_LEVELS if isinstance(node, kinds)), None)
+
+    bits = [kind for kinds in _BIT_LEVELS for kind in kinds]
+    wrapped = []
+    for node in tree.find_all(exp.Not, *_IS_COMPARISONS, *bits):
+        parent = node.parent
+        if not operator(parent) or _is_assignment(parent):
+            continue
+        if isinstance(node, exp.Not):
+            if node.meta.get(_BANG) and not isinstance(parent, exp.Not):
+                wrapped.append(node)
+        elif isinstance(node, _IS_COMPARISONS):
+            if isinstance(parent, _IS_COMPARISONS):
+                wrapped.append(node)
+        elif level(node) is not level(parent):
+            wrapped.append(node)
+    for node in wrapped:
+        paren = exp.Paren()
+        node.replace(paren)
+        paren.set("this", node)
 
 
 class _IsAfterComparison:
@@ -337,11 +429,28 @@ class _MySqlViewDialect(_SqlglotMySQL):
       ``NOT ((x = y) IS NULL)`` (:class:`_IsAfterComparison`). sqlglot binds IS more
       tightly, ``x = (NOT (y IS NULL))``. An IS NOT test followed by another IS test is
       written in parentheses, ``(NOT y IS NULL) IS NULL``.
-    Written back as MySQL (the Schema Conversion source pane), each reads as it did."""
+    * The comparisons are one level, left to right: ``x = y < z`` is ``(x = y) < z``
+      (:class:`_ComparisonChains`). sqlglot binds ``<`` / ``>`` more tightly than ``=``,
+      ``x = (y < z)``.
+    * ``!`` binds more tightly than any binary operator, ``!x = y`` is ``(!x) = y``, and is
+      marked (:data:`_BANG`): sqlglot read it as NOT, ``NOT (x = y)``.
+    * The bit operators bind as MySQL binds them: ``^`` more tightly than ``*`` and ``/``
+      (``2 * 3 ^ 1`` is ``2 * (3 ^ 1)``), and ``|``, ``&`` then ``<<`` / ``>>`` on three
+      levels below ``+`` and ``-`` (``4 | 1 & 2`` is ``4 | (1 & 2)``). sqlglot read the five
+      on one level, ``(2 * 3) ^ 1`` and ``(4 | 1) & 2``.
+    The Query Converter writes the last three in parentheses where PostgreSQL would read
+    them otherwise (:func:`parenthesize_mysql_operators`). Written back as MySQL (the Schema
+    Conversion source pane), each reads as it did -- ``!`` written as NOT, which a view's
+    stored text never holds (MySQL stores ``!x`` as ``(0 = x)``)."""
 
-    class Parser(_IsAfterComparison, _SqlglotMySQL.Parser):
+    class Parser(_IsAfterComparison, _ComparisonChains, _SqlglotMySQL.Parser):
         TERM = {token: node for token, node in _SqlglotMySQL.Parser.TERM.items() if token != TokenType.MOD}
         FACTOR = {**_SqlglotMySQL.Parser.FACTOR, TokenType.MOD: exp.Mod}
+        EXPONENT = {TokenType.CARET: exp.BitwiseXor}
+        UNARY_PARSERS = {
+            **_SqlglotMySQL.Parser.UNARY_PARSERS,
+            TokenType.NOT: lambda self: self._parse_not(),
+        }
         LAMBDAS = {
             token: build for token, build in _SqlglotMySQL.Parser.LAMBDAS.items() if token != TokenType.ARROW
         }
@@ -369,6 +478,39 @@ class _MySqlViewDialect(_SqlglotMySQL):
             # reads TO_DAYS as a difference from '0000-01-01', a date Aurora DSQL rejects.
             "TO_DAYS": _raw_mysql_call("TO_DAYS"),
         }
+
+        def _parse_not(self) -> Any:
+            # ! is a simple_expr's prefix, NOT a boolean expression's.
+            if self._prev.text == "!":
+                bang = self.expression(exp.Not(this=self._parse_unary()))
+                bang.meta[_BANG] = True
+                return bang
+            return self.expression(exp.Not(this=self._parse_equality()))
+
+        def _parse_bitwise(self) -> Any:
+            # | then & then << / >>, each read left to right (^ is EXPONENT's). MySQL has no
+            # ?? operator, and its || is OR.
+            this = self._parse_bitwise_and()
+            while self._match(TokenType.PIPE):
+                this = self.expression(exp.BitwiseOr(this=this, expression=self._parse_bitwise_and()))
+            return this
+
+        def _parse_bitwise_and(self) -> Any:
+            this = self._parse_shift()
+            while self._match(TokenType.AMP):
+                this = self.expression(exp.BitwiseAnd(this=this, expression=self._parse_shift()))
+            return this
+
+        def _parse_shift(self) -> Any:
+            this = self._parse_term()
+            while True:
+                if self._match_pair(TokenType.LT, TokenType.LT):
+                    shift = exp.BitwiseLeftShift
+                elif self._match_pair(TokenType.GT, TokenType.GT):
+                    shift = exp.BitwiseRightShift
+                else:
+                    return this
+                this = self.expression(shift(this=this, expression=self._parse_term()))
 
         def _parse_types(self, *args: Any, **kwargs: Any) -> Any:
             parsed = super()._parse_types(*args, **kwargs)

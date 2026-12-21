@@ -280,10 +280,13 @@ def test_the_parse_puts_an_is_not_test_under_the_next_is_test_in_parentheses(
 
 
 def test_a_not_before_the_value_is_not_an_is_not() -> None:
-    """MySQL's ``!y IS NULL`` is read NOT (y IS NULL), like ``y IS NOT NULL``: not regrouped
-    (its precedence is a known issue)."""
-    tree = sqlglot.parse_one("SELECT x = !y IS NULL", read=MYSQL_EXPRESSION_DIALECT)
+    """A NOT written before the value is not an IS NOT test: ``x = NOT y IS NULL`` is not
+    regrouped through it. MySQL's ``!`` binds more tightly than IS (v0.1.597): ``x = !y IS
+    NULL`` is ``(x = (!y)) IS NULL``, regrouped as ``x = y IS NULL`` is."""
+    tree = sqlglot.parse_one("SELECT x = NOT y IS NULL", read=MYSQL_EXPRESSION_DIALECT)
     assert isinstance(tree.expressions[0], exp.EQ)
+    tree = sqlglot.parse_one("SELECT x = !y IS NULL", read=MYSQL_EXPRESSION_DIALECT)
+    assert isinstance(tree.expressions[0], exp.Is)
 
 
 # -- 4. Row locks on an outer join ---------------------------------------------------------
