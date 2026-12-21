@@ -66,8 +66,9 @@ variable, runs every transaction at `REPEATABLE READ`, and has no server-wide (`
 settings.
 A number MySQL tests as a condition (`WHERE qty`, `NOT qty`, `qty AND …`, `qty IS TRUE`,
 `IF(qty, …)`) is written `qty <> 0` once Evaluation has read the column's type; a
-`TINYINT(1)` column, a boolean on Aurora DSQL, is left as it is, and a column of unknown type
-or a value that is not a number (a string, a date, JSON) is flagged with the test to write.
+`TINYINT(1)` column, a boolean on Aurora DSQL, is left as it is (unless Schema Conversion
+changed its type: it is then read as that type), and a column of unknown type or a value
+that is not a number (a string, a date, JSON) is flagged with the test to write.
 Every such finding is classified **MANUAL**. For the broader application-code anti-pattern
 scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupported functions) see
 [Chapter 2](02-evaluation-and-schema-conversion.md).

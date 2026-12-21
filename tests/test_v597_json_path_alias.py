@@ -99,3 +99,80 @@ def test_a_postgresql_source_is_untouched() -> None:
         "SELECT CAST('2024-01-01' AS DATE) AS d"
     )
     assert [w.code for w in pg.convert("SELECT DATE '2024-01-01' 'd'").warnings] == ["PARSE_ERROR"]
+
+
+# MySQL's typed literals are DATE '...', TIME '...' and TIMESTAMP '...' only. Any other type
+# word before a string, and one with parentheses (a call), is a column or a function and the
+# string its alias (MySQL 8.0: SELECT text 'note' FROM comments returns the column, CHAR(65)
+# 'c' returns 'A', DATE(created_at) 'day' the date). sqlglot read each as the string cast to
+# that type, graded Automatic: CAST('note' AS TEXT) returned the constant on every row, CAST('c'
+# AS VARCHAR(65)) 'c' for 'A', and CAST('day' AS DATE(CREATED_AT)) Aurora DSQL refuses.
+_TYPE_WORD_TABLES = (
+    ("comments", (("id", "int"), ("text", "text"))),
+    ("ev", (("id", "int"), ("datetime", "datetime"), ("year", "year"), ("json", "json"), ("bool", "tinyint(1)"))),
+    ("orders", (("id", "int"), ("created_at", "datetime"))),
+)
+_TYPE_WORD_ALIASED = [
+    ("SELECT text 'note' FROM comments", "SELECT text AS 'note' FROM comments"),
+    ("SELECT datetime 'dt' FROM ev", "SELECT datetime AS 'dt' FROM ev"),
+    ("SELECT year 'y' FROM ev", "SELECT year AS 'y' FROM ev"),
+    ("SELECT json 'j' FROM ev", "SELECT json AS 'j' FROM ev"),
+    ("SELECT bool 'b' FROM ev", "SELECT bool AS 'b' FROM ev"),
+    ("SELECT CHAR(65) 'c'", "SELECT CHAR(65) AS 'c'"),
+    ("SELECT DATE(created_at) 'day', COUNT(*) FROM orders GROUP BY DATE(created_at)",
+     "SELECT DATE(created_at) AS 'day', COUNT(*) FROM orders GROUP BY DATE(created_at)"),
+    ("SELECT TIME(created_at) 'tm' FROM orders", "SELECT TIME(created_at) AS 'tm' FROM orders"),
+    ("SELECT TIMESTAMP(created_at) 'ts' FROM orders", "SELECT TIMESTAMP(created_at) AS 'ts' FROM orders"),
+    ("SELECT YEAR(created_at) 'y' FROM orders", "SELECT YEAR(created_at) AS 'y' FROM orders"),
+]
+
+
+def _convert_typed_words(sql: str, *, typed: bool):
+    return QueryConverter(
+        source_type=SourceType.MYSQL, column_types=_TYPE_WORD_TABLES if typed else ()
+    ).convert(sql)
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["untyped", "typed"])
+@pytest.mark.parametrize(("sql", "with_as"), _TYPE_WORD_ALIASED, ids=[sql for sql, _ in _TYPE_WORD_ALIASED])
+def test_a_string_after_another_type_word_or_a_call_is_its_alias(sql: str, with_as: str, typed: bool) -> None:
+    result = _convert_typed_words(sql, typed=typed)
+    expected = _convert_typed_words(with_as, typed=typed)
+    assert expected.classification is AUTO and expected.warnings == []
+    assert result.converted_sql == expected.converted_sql
+    assert result.classification is AUTO
+    assert result.warnings == []
+
+
+def test_the_type_word_aliases_read_as_written() -> None:
+    assert _convert_typed_words("SELECT text 'x' FROM comments", typed=True).converted_sql == (
+        "SELECT text AS \"x\" FROM comments"
+    )
+    assert _convert_typed_words("SELECT CHAR(65) 'c'", typed=False).converted_sql == 'SELECT CHR(65) AS "c"'
+    assert _convert_typed_words("SELECT DATE(created_at) 'day' FROM orders", typed=True).converted_sql == (
+        "SELECT CAST(created_at AS DATE) AS \"day\" FROM orders"
+    )
+    assert _convert_typed_words("SELECT TIMESTAMP(created_at) 'ts' FROM orders", typed=True).converted_sql == (
+        "SELECT CAST(created_at AS TIMESTAMP) AS \"ts\" FROM orders"
+    )
+
+
+def test_what_mysql_reads_before_a_string_is_kept() -> None:
+    # Guards: a DATE / TIME / TIMESTAMP literal is still one; NULL, MySQL's BINARY operator and
+    # an INTERVAL before a string read as before; a call with no string after it is a call.
+    assert _convert_typed_words("SELECT DATE '2024-01-01'", typed=False).converted_sql == (
+        "SELECT CAST('2024-01-01' AS DATE)"
+    )
+    assert _convert_typed_words("SELECT TIME '10:00' 'x'", typed=False).converted_sql == (
+        "SELECT CAST('10:00' AS TIME) AS \"x\""
+    )
+    assert _convert_typed_words("SELECT NULL 'x'", typed=False).converted_sql == 'SELECT NULL AS "x"'
+    assert _convert_typed_words("SELECT BINARY 'a' 'x'", typed=False).converted_sql == (
+        "SELECT CONVERT_TO('ax', 'UTF8')"
+    )
+    assert _convert_typed_words(
+        "SELECT INTERVAL '1' DAY + created_at FROM orders", typed=True
+    ).converted_sql == "SELECT created_at + INTERVAL '1 DAY' FROM orders"
+    assert _convert_typed_words("SELECT DATE(created_at) FROM orders", typed=True).converted_sql == (
+        "SELECT CAST(created_at AS DATE) FROM orders"
+    )

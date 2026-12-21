@@ -3305,27 +3305,41 @@ def _rewrite_mysql_calls(
             as_flag(node.expression)
     # An INSERT's values the same way, by the columns it names -- else the table's own, in
     # the inventory's order; a table it cannot type is left as written: each VALUES row, and
-    # each output of its SELECT (of each UNION branch).
+    # each output of its SELECT (of each UNION branch). A boolean (TRUE, a comparison, a
+    # TINYINT(1)) stored in a number column is MySQL's 1 / 0, cast to an integer as an
+    # assignment's is (read_as_number): Aurora DSQL has no assignment cast from a boolean.
+    def boolean_valued(item: exp.Expression) -> bool:
+        """TRUE / FALSE, a condition, or a boolean (a TINYINT(1), an IF of them)."""
+        return isinstance(item.unnest(), (exp.Predicate, exp.Connector, exp.Not, exp.Boolean)) or (
+            kind_of(item) == "boolean"
+        )
+
     for insert in nodes(exp.Insert):
         target = insert.this
         table = target.this if isinstance(target, exp.Schema) else target
         columns = (resolver.base_columns(table) if resolver is not None else None) or {}
         names = [c.name.lower() for c in target.expressions] if isinstance(target, exp.Schema) else list(columns)
-        flags = [position for position, name in enumerate(names) if _mysql_kind(columns.get(name)) == "boolean"]
+        kinds = [_mysql_kind(columns.get(name)) for name in names]
         source = insert.expression
-        if not flags or not isinstance(source, exp.Expression):
+        if not ({"boolean", *_NUMERIC_KINDS} & set(kinds)) or not isinstance(source, exp.Expression):
             continue
         rows = (
             [row for row in source.expressions if isinstance(row, exp.Tuple)] if isinstance(source, exp.Values)
             else _output_queries(source)
         )
         for row in rows:
-            items = row.expressions
+            items = [item.unalias() for item in row.expressions]
             if len(items) != len(names):
                 continue
             # Each typed while all are still in the tree.
-            for item in [items[p].unalias() for p in flags if kind_of(items[p].unalias()) == "integer"]:
+            flagged = [item for item, kind in zip(items, kinds) if kind == "boolean" and kind_of(item) == "integer"]
+            counted = [item for item, kind in zip(items, kinds) if kind in _NUMERIC_KINDS and boolean_valued(item)]
+            for item in flagged:
                 as_flag(item)
+            for item in counted:
+                cast = _as_integer(exp.Null())
+                item.replace(cast)
+                cast.set("this", item)
 
     # MySQL computes a FLOAT in double precision: PostgreSQL computes real op real in real
     # (with any other operand in double precision) -- and its sum(real) adds in real, losing

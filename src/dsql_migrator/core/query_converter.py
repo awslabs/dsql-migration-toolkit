@@ -3650,10 +3650,9 @@ class _SavepointStatements:
 # (col->'$.a', col->>'$.a'), a collation name (COLLATE '...') and an alias (AS '...'). A
 # string after that one is the column's alias (SELECT attrs->>'$.color' 'color') or a syntax
 # error, never more of it. The first two are operands, which the parser reads alone too.
-_ONE_STRING_OPERANDS = (
-    TokenType.DATE, TokenType.TIME, TokenType.TIMESTAMP, TokenType.TIMESTAMPTZ,
-    TokenType.ARROW, TokenType.DARROW,
-)
+# The temporal keywords are MySQL's only typed literals (see _MySqlQueryDialect.Parser._parse_type).
+_TEMPORAL_LITERAL_TOKENS = (TokenType.DATE, TokenType.TIME, TokenType.TIMESTAMP, TokenType.TIMESTAMPTZ)
+_ONE_STRING_OPERANDS = (*_TEMPORAL_LITERAL_TOKENS, TokenType.ARROW, TokenType.DARROW)
 _ONE_STRING_TOKENS = (*_ONE_STRING_OPERANDS, TokenType.COLLATE, TokenType.ALIAS)
 
 
@@ -3730,6 +3729,52 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
                 self._advance()
                 return self.PRIMARY_PARSERS[TokenType.STRING](self, self._prev)
             return super()._parse_primary()
+
+        def _parse_type(
+            self, parse_interval: bool = True, fallback_to_identifier: bool = False
+        ) -> "Optional[exp.Expression]":
+            """A type word before a string read as MySQL reads it. MySQL's only typed literals
+            are ``DATE '...'``, ``TIME '...'`` and ``TIMESTAMP '...'``: any other type word
+            there is a column (``SELECT text 'note'``: the column ``text`` aliased ``note``),
+            and one with parentheses a call (``CHAR(65) 'c'``, ``DATE(created_at) 'day'``),
+            the string its alias. sqlglot read each as the string cast to the type, graded
+            Automatic: ``CAST('note' AS TEXT)``, the constant on every row, and ``CAST('day'
+            AS DATE(CREATED_AT))``, which Aurora DSQL refuses. NULL, MySQL's ``BINARY``
+            operator and an ``INTERVAL`` keep their own readings."""
+            if not fallback_to_identifier and self._is_typed_literal_mysql_has_none():
+                return self._parse_column()
+            return super()._parse_type(
+                parse_interval=parse_interval, fallback_to_identifier=fallback_to_identifier
+            )
+
+        def _is_typed_literal_mysql_has_none(self) -> bool:
+            """Whether the tokens ahead are a type word, with its parentheses if any, then a
+            string, other than a bare DATE / TIME / TIMESTAMP."""
+            token, tokens = self._curr, self._tokens
+            if (
+                token is None
+                or token.token_type not in self.TYPE_TOKENS
+                or token.token_type in self.PRIMARY_PARSERS
+                or token.token_type in (TokenType.BINARY, TokenType.INTERVAL)
+            ):
+                return False
+            end = self._index + 1
+            called = end < len(tokens) and tokens[end].token_type is TokenType.L_PAREN
+            if called:
+                depth = 0
+                for end in range(end, len(tokens)):
+                    kind = tokens[end].token_type
+                    depth += (kind is TokenType.L_PAREN) - (kind is TokenType.R_PAREN)
+                    if depth == 0:
+                        break
+                else:
+                    return False
+                end += 1
+            return (
+                end < len(tokens)
+                and tokens[end].token_type is TokenType.STRING
+                and (called or token.token_type not in _TEMPORAL_LITERAL_TOKENS)
+            )
 
         def _parse_select(self, *args: Any, **kwargs: Any) -> "Optional[exp.Expression]":
             """No query that starts with FROM, which MySQL has none of (sqlglot reads DuckDB's

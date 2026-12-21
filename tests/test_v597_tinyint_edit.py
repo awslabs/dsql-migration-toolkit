@@ -172,3 +172,50 @@ def test_the_app_gives_the_query_converter_the_schema_conversion_store() -> None
     source = inspect.getsource(app)
     (call,) = re.findall(r"build_query_playground_screen\((.*?)\n    \)", source, re.S)
     assert "conversion_store=SCHEMA_CONVERSION_STORE" in call
+
+
+# A boolean INSERTed into a column that is a number on Aurora DSQL -- the TINYINT(1) changed to
+# smallint, or any integer or decimal column -- is cast to an integer, as an UPDATE's SET
+# writes it: Aurora DSQL has no assignment cast from boolean (42804, "column flag is of type
+# smallint but expression is of type boolean"), and MySQL stores TRUE / a comparison as 1 / 0.
+_BOOLEAN_INTO_NUMBER = (
+    ("INSERT INTO t (id, flag) VALUES (1, TRUE)", "INSERT INTO t (id, flag) VALUES (1, CAST(TRUE AS INT))"),
+    ("INSERT INTO t (id, flag) VALUES (1, FALSE), (2, 2 > 3)",
+     "INSERT INTO t (id, flag) VALUES (1, CAST(FALSE AS INT)), (2, CAST(2 > 3 AS INT))"),
+    ("INSERT INTO t (id, flag) VALUES (1, 1 = 1)", "INSERT INTO t (id, flag) VALUES (1, CAST(1 = 1 AS INT))"),
+    ("INSERT INTO t (id, flag) SELECT 1, TRUE", "INSERT INTO t (id, flag) SELECT 1, CAST(TRUE AS INT)"),
+    ("INSERT INTO t (id, flag) SELECT id, b FROM t", "INSERT INTO t (id, flag) SELECT id, CAST(b AS INT) FROM t"),
+    # The table's own column order: id, flag (now smallint), b (still boolean).
+    ("INSERT INTO t VALUES (1, TRUE, TRUE)", "INSERT INTO t VALUES (1, CAST(TRUE AS INT), TRUE)"),
+)
+
+
+def test_a_boolean_inserted_into_the_changed_column_is_written_as_an_integer() -> None:
+    edits = {"shop.t": _SMALLINT_EDIT}
+    for sql, written in _BOOLEAN_INTO_NUMBER:
+        result = _convert(sql, edits)
+        assert (result.converted_sql, result.classification) == (written, AUTO), sql
+    # The UPDATE's SET wrote it so already.
+    assert _sql("UPDATE t SET flag = TRUE", edits) == "UPDATE t SET flag = CAST(TRUE AS INT)"
+    # Guard: without the edit the column is a boolean, and TRUE stays TRUE.
+    assert _sql("INSERT INTO t (id, flag) VALUES (1, TRUE)") == "INSERT INTO t (id, flag) VALUES (1, TRUE)"
+    assert _sql("INSERT INTO t (id, flag) SELECT id, b FROM t") == "INSERT INTO t (id, flag) SELECT id, b FROM t"
+
+
+def test_a_boolean_inserted_into_any_number_column_is_written_as_an_integer() -> None:
+    tables = [
+        TableDef(
+            name="shop.v",
+            columns=[ColumnDef(name="id", mysql_type="int"), ColumnDef(name="n", mysql_type="int"),
+                     ColumnDef(name="u", mysql_type="tinyint(1) unsigned"),
+                     ColumnDef(name="d", mysql_type="decimal(10,2)")],
+            primary_key=["id"],
+        )
+    ]
+    assert _convert("INSERT INTO v (id, n, u, d) VALUES (1, TRUE, FALSE, 2 > 1)", tables=tables).converted_sql == (
+        "INSERT INTO v (id, n, u, d) VALUES (1, CAST(TRUE AS INT), CAST(FALSE AS INT), CAST(2 > 1 AS INT))"
+    )
+    # Guard: a number into it is written as it is.
+    assert _convert("INSERT INTO v (id, n, d) VALUES (1, 5, 2.5)", tables=tables).converted_sql == (
+        "INSERT INTO v (id, n, d) VALUES (1, 5, 2.5)"
+    )

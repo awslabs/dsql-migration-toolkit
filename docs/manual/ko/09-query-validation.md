@@ -56,7 +56,7 @@ MySQL의 세션 `SET`은 Aurora DSQL에 같은 설정이 있으면 바꿔 씁니
 실행하며, 서버 전체(`SET GLOBAL`) 설정도 없습니다.
 MySQL이 조건으로 검사하는 숫자(`WHERE qty`, `NOT qty`, `qty AND …`, `qty IS TRUE`, `IF(qty, …)`)는
 Evaluation이 컬럼 타입을 읽은 뒤에는 `qty <> 0`으로 씁니다. Aurora DSQL에서 boolean인 `TINYINT(1)` 컬럼은
-그대로 두고, 타입을 모르는 컬럼이나 숫자가 아닌 값(문자열, 날짜, JSON)은 대신 쓸 조건과 함께 표시합니다.
+그대로 두고(Schema Conversion에서 타입을 바꿨다면 그 타입으로 읽습니다), 타입을 모르는 컬럼이나 숫자가 아닌 값(문자열, 날짜, JSON)은 대신 쓸 조건과 함께 표시합니다.
 이런 발견은 모두 **MANUAL**로 분류됩니다.
 애플리케이션 코드 전반의 안티패턴 스캔(단조 증가 키 — `AUTO_INCREMENT`,
 serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema-conversion.md)

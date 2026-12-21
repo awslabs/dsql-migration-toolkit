@@ -184,6 +184,20 @@ def test_the_2_3_tinyint_row_says_a_smallint_condition_needs_flag_not_zero(lang:
     assert (result.converted_sql, result.classification) == ("SELECT id FROM t WHERE flag", AUTO)
 
 
+# 9.1's sentence on a TINYINT(1) says it is left as it is unless Schema Conversion changed its
+# type, which the Query Converter reads (v0.1.597; the claim is checked by the 2.3 row's test).
+_UNLESS_CHANGED = {
+    "en": "is left as it is (unless Schema Conversion changed its type: it is then read as that type)",
+    "ko": "그대로 두고(Schema Conversion에서 타입을 바꿨다면 그 타입으로 읽습니다)",
+    "ja": "そのまま残し（Schema Conversion で型を変更した場合はその型として読みます）",
+}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_9_1_says_a_tinyint_changed_in_schema_conversion_is_read_as_its_new_type(lang: str) -> None:
+    assert _has(lang, _section_91(lang), _UNLESS_CHANGED[lang]), lang
+
+
 # The manual's index row for chapter 9, 2.3's "Check your application's queries" and 7.4 said
 # the Query Converter converts a MySQL query, as chapter 9 itself did before: it converts a
 # query from the source, MySQL or PostgreSQL (step 11 review).
