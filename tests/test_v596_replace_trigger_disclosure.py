@@ -8,10 +8,11 @@ Aurora DSQL drops a table's triggers with the table, and nothing re-creates them
 and Retry failed in REPLACE mode, an object's Replace (REPLACE mode or an edited object) and
 its Replace / Skip choice therefore read the target's triggers on the tables they drop,
 fresh, just before the dialog opens: only ``replace_table_names`` (no view, no "(the old
-copy of …)" label), only for an object that exists, off the event loop, signed with the
-session's AWS profile. The dialog opens through the client captured before the read (a
-client gone meanwhile gets no dialog, and nothing is applied), and a second Apply all click
-while the read runs is dropped.
+copy of …)" label), not for an object the target is known not to hold (an unknown existence
+is read), off the event loop, signed with the session's AWS profile. The dialog opens
+through the client captured before the read (a client gone meanwhile gets no dialog, and
+nothing is applied); while Apply all's read runs an ongoing notification says so and a
+second click is dropped, and its confirm applies exactly the objects the dialog named.
 
 Doubles only: no Aurora DSQL, no source, no AWS.
 """
@@ -180,11 +181,22 @@ class _Ui(_ScreenUi):
             self._ui.dialogs.append(self.at)
             return self
 
+    class _Note(_ScreenUi._El):
+        def dismiss(self, *_a, **_k):
+            self.dismissed = True
+
     def __init__(self):
         super().__init__()
         self.timers: list = []
         self.codes: list = []
         self.dialogs: list = []
+        self.notifications: list = []
+
+    def notification(self, message="", *_a, **kwargs):
+        note = self._Note(self)
+        note.message, note.kwargs, note.dismissed = str(message), kwargs, False
+        self.notifications.append(note)
+        return note
 
     def timer(self, interval, callback, *_a, once=False, **_k):
         self.timers.append((interval, callback, once))
@@ -248,16 +260,20 @@ _TABLES = ("shop.orders", "shop.items")
 _VIEW = "shop.v_orders"
 
 
+_INJECTED = object()
+
+
 def _screen(
     monkeypatch, *, triggers=None, exists=_TABLES, mode=ApplyMode.REPLACE, reader=True,
-    results=None, gone_on_read=False, old_copy=None,
+    results=None, gone_on_read=False, old_copy=None, checker=_INJECTED,
 ):
     """The real Schema Conversion screen over ``shop.orders``, ``shop.items`` and the view
     ``shop.v_orders``, all generated; ``exists`` exist on the target (``old_copy``: the
     view's lower-case copy an earlier version left), and ``results`` are the last apply's.
     Its trigger read is faked to answer ``triggers`` (an exception instance: it raises
-    that), and recorded; ``reader=False`` leaves the default reader, and ``gone_on_read``
-    has the client go away while the read runs."""
+    that; only the tables asked about are answered), and recorded; ``reader=False`` leaves the default reader, and ``gone_on_read``
+    has the client go away while the read runs. ``checker`` replaces the existence checker
+    built from ``exists``; ``None`` leaves none (no target snapshot either)."""
     client = _Client()
 
     class _Run:
@@ -279,7 +295,8 @@ def _screen(
             client.gone = True
         if isinstance(triggers, BaseException):
             raise triggers
-        return triggers or {}
+        # As the real read: only the tables asked about.
+        return {table: found for table, found in (triggers or {}).items() if table in names}
 
     store, eval_store, conv_store = SessionStore(), EvaluationStore(), sc.SchemaConversionStore()
     session = store.get_or_create("s1")
@@ -304,7 +321,8 @@ def _screen(
     inventory = SourceInventory(tables=tables, views=[view])
     eval_store.get_or_create("s1").set_result(EvaluationResult(
         inventory=inventory, assessment=AssessmentReport.from_items([]),
-        target_inventory=TargetInventory(schemas=[]), target_conflicts=[],
+        target_inventory=None if checker is None else TargetInventory(schemas=[]),
+        target_conflicts=[],
         source_label="MySQL 8.0.39 at a.example:3306/shop",
         target_endpoint="c.dsql.us-east-1.on.aws",
     ))
@@ -326,7 +344,7 @@ def _screen(
     content, runner = sc.build_schema_conversion_screen(
         store, "s1", job_manager=jobs, eval_store=eval_store, conv_store=conv_store,
         applier_factory=lambda _config: applier,
-        existence_checker=_Exists(exists, old_copy),
+        existence_checker=_Exists(exists, old_copy) if checker is _INJECTED else checker,
         **({"target_trigger_reader": _read} if reader else {}),
     )
     content(lambda: None)
@@ -419,6 +437,86 @@ def test_a_second_apply_all_click_while_the_read_runs_is_dropped(monkeypatch):
     assert len(s.ui.timers) == 1
 
 
+def test_apply_all_says_the_read_is_running_until_the_dialog_opens(monkeypatch):
+    # FAILS WITHOUT THE FIX: nothing on screen changed while the read ran, and a click
+    # meanwhile was dropped without a word.
+    s = _screen(monkeypatch, triggers={"shop.orders": (_trigger(),)})
+    s.runner()
+    (note,) = s.ui.notifications
+    assert note.message == (
+        "Checking the target for triggers on the tables this REPLACE drops; the "
+        "confirmation opens next"
+    )
+    assert note.kwargs["type"] == "ongoing" and note.kwargs["timeout"] is None
+    assert note.dismissed is False and s.ui.dialogs == []
+    s.runner()  # dropped: the notification already shows the read is running
+    assert len(s.ui.notifications) == 1
+    s.ui.run_timers()
+    assert note.dismissed is True and len(s.ui.dialogs) == 1
+
+
+def test_apply_all_of_views_only_reads_nothing_and_shows_no_notification(monkeypatch):
+    s = _screen(monkeypatch, exists=(_VIEW,))
+    s.conv_state.generated_node_ids = [f"{sc.VIEW_PREFIX}{_VIEW}"]
+    s.runner()
+    s.ui.run_timers()
+    assert s.reads == [] and s.ui.notifications == []
+    assert len(s.ui.dialogs) == 1
+
+
+def test_a_failed_read_dismisses_the_notification_too(monkeypatch):
+    s = _screen(monkeypatch, triggers=RuntimeError("connection refused"))
+    s.runner()
+    s.ui.run_timers()
+    (note,) = s.ui.notifications
+    assert note.dismissed is True and _detail(s.ui).endswith(_UNREAD)
+
+
+def test_confirm_applies_exactly_the_objects_the_dialog_named(monkeypatch):
+    # FAILS WITHOUT THE FIX: the confirm re-read the selection, so an object generated
+    # while the trigger read ran was dropped and recreated (rows and triggers) unnamed.
+    s = _screen(
+        monkeypatch,
+        triggers={
+            "shop.orders": (_trigger(),),
+            "shop.items": (_trigger("shop.items", "items_audit"),),
+        },
+    )
+    s.conv_state.generated_node_ids = [f"{sc.TABLE_PREFIX}shop.orders"]
+    s.runner()
+    # Re-generated with both tables (and the view) before the read lands.
+    s.conv_state.generated_node_ids = [f"{sc.TABLE_PREFIX}{name}" for name in _TABLES] + [
+        f"{sc.VIEW_PREFIX}{_VIEW}"
+    ]
+    s.ui.run_timers()
+    assert s.reads == [["shop.orders"]]
+    detail = _detail(s.ui)
+    assert "these existing target objects: shop.orders." in detail
+    assert "items_audit" not in detail
+    s.ui.click("Confirm REPLACE")
+    (work,) = s.jobs.works
+    work(types.SimpleNamespace(heartbeat=lambda: None))
+    assert s.applier.calls == [("shop.orders", ApplyMode.REPLACE)]
+
+
+def test_a_retry_confirm_applies_only_the_failed_objects_it_named(monkeypatch):
+    from dsql_migrator.ui.schema_conversion_apply import ObjectApplyResult, ObjectApplyStatus
+
+    s = _screen(
+        monkeypatch,
+        results=[
+            ObjectApplyResult(object_name="shop.items", status=ObjectApplyStatus.FAILED),
+            ObjectApplyResult(object_name="shop.orders", status=ObjectApplyStatus.CREATED),
+        ],
+    )
+    s.retry_failed()
+    s.ui.run_timers()
+    s.ui.click("Confirm REPLACE")
+    (work,) = s.jobs.works
+    work(types.SimpleNamespace(heartbeat=lambda: None))
+    assert s.applier.calls == [("shop.items", ApplyMode.REPLACE)]
+
+
 def test_a_client_gone_during_the_apply_all_read_gets_no_dialog_and_nothing_applies(monkeypatch):
     s = _screen(monkeypatch, triggers={"shop.orders": (_trigger(),)})
     s.runner()
@@ -488,6 +586,32 @@ def test_an_edited_objects_replace_reads_only_when_it_exists(monkeypatch, exists
     else:
         assert s.reads == []
         assert _detail(s.ui) == replace_confirmation_message([], [])
+
+
+class _RaisingExists:
+    def object_exists(self, name):
+        raise RuntimeError("the target snapshot could not be read")
+
+
+@pytest.mark.parametrize("checker", [None, _RaisingExists()], ids=["no-checker", "raising"])
+def test_an_objects_replace_reads_when_its_existence_is_unknown(monkeypatch, checker):
+    # FAILS WITHOUT THE FIX: an unknown existence counted as missing, so nothing was read
+    # and DROP TABLE IF EXISTS took the table's trigger unnamed (Apply all read it).
+    found = {"shop.orders": (_trigger(),)}
+    s = _screen(monkeypatch, triggers=found, checker=checker)
+    asyncio.run(s.apply_object("shop.orders"))
+    assert s.reads == [["shop.orders"]]
+    detail = _detail(s.ui)
+    assert detail == replace_confirmation_message([], [], triggers=found)
+    assert "orders_audit on shop.orders" in detail
+    assert s.ui.codes == [("sql", f"{_trigger().definition};")]
+
+
+def test_an_unknown_existence_with_an_unread_target_says_any_trigger_is_dropped(monkeypatch):
+    s = _screen(monkeypatch, triggers=RuntimeError("timeout"), checker=None)
+    asyncio.run(s.apply_object("shop.orders"))
+    assert _detail(s.ui) == replace_confirmation_message([], [], triggers=None)
+    assert _detail(s.ui).endswith(_UNREAD)
 
 
 def test_a_view_reads_nothing(monkeypatch):

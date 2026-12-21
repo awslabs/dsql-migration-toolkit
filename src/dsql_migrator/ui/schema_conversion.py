@@ -1606,6 +1606,14 @@ def _cdc_apply_is_blocked(cdc_active_check: Optional[Callable[[], bool]]) -> boo
         return False
 
 
+# Shown (an ongoing notification) while Apply all / Retry failed in REPLACE mode reads the
+# target's triggers before its confirmation opens: that read can take a few seconds.
+_REPLACE_TRIGGER_READ_NOTE = (
+    "Checking the target for triggers on the tables this REPLACE drops; the confirmation "
+    "opens next"
+)
+
+
 def _replaced_trigger_definitions(
     triggers: "Optional[Mapping[str, Sequence[TargetTrigger]]]",
 ) -> str:
@@ -2348,13 +2356,20 @@ def build_schema_conversion_screen(
             _build_dialog()
 
     def _run_bulk_apply(
-        only_names: Optional[set[str]] = None, *, merge: bool = False
+        only_names: Optional[set[str]] = None,
+        *,
+        merge: bool = False,
+        objects: Optional[Sequence[ApplyObject]] = None,
     ) -> None:
         """Submit the converted-scope apply (the deterministic conversion with edits).
 
         ``only_names`` restricts the apply to those object names (used by "Retry
         failed"); ``None`` applies the full scope. ``merge`` upserts the results
         into the existing table instead of replacing it (also used by retry).
+        ``objects`` -- the apply units a REPLACE confirmation disclosed, built at its
+        click -- are applied as they are instead of the scope as it stands now: the
+        selection can change while the dialog's trigger read runs, and a confirmed
+        REPLACE must drop only what its dialog named.
         """
         prepared = _prepare_apply()
         if prepared is None:
@@ -2362,12 +2377,13 @@ def build_schema_conversion_screen(
         # Applying converted DDL means the step is no longer "skipped".
         session.set_schema_conversion_skipped(False)
         applier, mode, confirmed = prepared
-        inventory = _inventory()
-        assert inventory is not None  # guaranteed by _prepare_apply()
-        objects = _all_apply_objects(inventory)
-        if only_names is not None:
-            objects = [obj for obj in objects if obj.object_name in only_names]
-        _submit_apply(objects, applier, mode, confirmed, merge=merge)
+        if objects is None:
+            inventory = _inventory()
+            assert inventory is not None  # guaranteed by _prepare_apply()
+            objects = _all_apply_objects(inventory)
+            if only_names is not None:
+                objects = [obj for obj in objects if obj.object_name in only_names]
+        _submit_apply(list(objects), applier, mode, confirmed, merge=merge)
 
     def _cdc_blocks_apply() -> bool:
         """True (and warn) when a live CDC pipeline must block applying schema.
@@ -2449,14 +2465,6 @@ def build_schema_conversion_screen(
                     if copy is not None:
                         existing.append(f"{copy} (the old copy of {view.name})")
 
-            def _confirmed() -> None:
-                conv_state.replace_confirmed = True
-                try:
-                    _run_bulk_apply(only_names, merge=merge)
-                finally:
-                    conv_state.replace_confirmed = False
-                _refresh_view()
-
             # The apply units in scope: what the REPLACE drops and recreates.
             scope = (
                 [
@@ -2467,16 +2475,31 @@ def build_schema_conversion_screen(
                 if inventory is not None
                 else []
             )
+
+            def _confirmed() -> None:
+                conv_state.replace_confirmed = True
+                try:
+                    # Exactly the units the dialog named, built at the click: the
+                    # selection may have changed while the trigger read ran, and an
+                    # object added meanwhile was never disclosed.
+                    _run_bulk_apply(only_names, merge=merge, objects=scope)
+                finally:
+                    conv_state.replace_confirmed = False
+                _refresh_view()
+
             # Name the foreign keys the pre-drop will remove. They live on tables the
             # operator did NOT select, so a dialog listing only the selection understated
             # what the confirmation authorises.
             _fk_pairs = _foreign_keys_to_predrop(scope)
+            progress = None
 
             async def _open() -> None:
                 try:
                     found = await _replaced_triggers(scope)
                 finally:
                     _replace_read_busy["value"] = False
+                    if progress is not None:
+                        _safe_post_await_ui(client, progress.dismiss)
                 # Through the client captured at the click: a client gone meanwhile gets
                 # no dialog, and nothing is applied without its confirm.
                 _safe_post_await_ui(
@@ -2491,9 +2514,18 @@ def build_schema_conversion_screen(
             # Name the triggers the DROP TABLEs take, read fresh first. The callers are sync
             # (the sidebar Run, Apply all, Retry failed), so the read runs on a one-shot
             # timer in the CLIENT, not the clicked slot: the workflow's refresh after Run
-            # cannot delete it.
+            # cannot delete it. While it runs, an ongoing notification says so (a click
+            # meanwhile is dropped), dismissed when the dialog opens.
             _replace_read_busy["value"] = True
             with client:  # type: ignore[attr-defined]
+                if replace_table_names(scope):
+                    progress = ui.notification(
+                        _REPLACE_TRIGGER_READ_NOTE,
+                        type="ongoing",
+                        position="top",
+                        spinner=True,
+                        timeout=None,
+                    )
                 ui.timer(0.05, _open, once=True)
             return
         _run_bulk_apply(only_names, merge=merge)
@@ -2760,6 +2792,9 @@ def build_schema_conversion_screen(
         # context even if the triggering slot is torn down during the slow apply.
         client = _ctx.client
         edited = conv_state.get_edited_target_ddl(object_name) is not None
+        # Whether the target's answer is known: no checker (no target snapshot, or one of
+        # another endpoint) or a failed check leaves it unknown, which is not "missing".
+        existence_known = existence_checker is not None
         try:
             exists = existence_checker is not None and existence_checker.object_exists(
                 object_name
@@ -2767,6 +2802,7 @@ def build_schema_conversion_screen(
         except Exception as exc:  # noqa: BLE001 - existence check must never break apply
             logger.debug("existence_checker failed for %s: %r", object_name, exc)
             exists = False
+            existence_known = False
 
         def _object_units() -> "list[ApplyObject]":
             # This object's apply units: what its REPLACE drops (and pre-drops for).
@@ -2798,8 +2834,10 @@ def build_schema_conversion_screen(
             _one = _object_units()
             # A REPLACE of a view also drops the lower-case copy an earlier version left.
             _copy = _check_old_copy(existence_checker, object_name)
-            # The triggers its DROP TABLE takes, read fresh: only for one that exists.
-            found = await _replaced_triggers(_one) if exists else {}
+            # The triggers its DROP TABLE takes, read fresh: not for one the target is
+            # known not to hold, but for one whose existence is unknown (DROP TABLE IF
+            # EXISTS takes it, and its triggers, if it is there).
+            found = await _replaced_triggers(_one) if exists or not existence_known else {}
             detail = replace_confirmation_message(
                 ([object_name] if exists else [])
                 + ([f"{_copy} (the old copy of {object_name})"] if _copy else []),
