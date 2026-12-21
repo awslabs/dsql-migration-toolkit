@@ -521,6 +521,62 @@ def test_ensure_wraps_create_error_as_provision_error() -> None:
     assert "mysql-dsql-migrator/cdc/mysql-dsql-cdc-stack/source" in str(excinfo.value)
 
 
+def _kms_denied_create(client: _FakeProvisionClient) -> None:
+    """CreateSecret refused as it was live under a customer managed key whose policy did
+    not let the caller use it (v0.1.597's check)."""
+    from botocore.exceptions import ClientError
+
+    def refuse(**_kw: Any) -> dict[str, Any]:
+        raise ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "Access to KMS is not allowed"}},
+            "CreateSecret",
+        )
+
+    client.create_secret = refuse  # type: ignore[assignment]
+
+
+def test_a_kms_denial_on_create_names_the_key_setting_and_the_permissions() -> None:
+    """AWS's message ("Access to KMS is not allowed") gives no hint that the app's own
+    setting chose the key, nor which permissions the key policy must grant."""
+    client = _FakeProvisionClient(exists=False)
+    _kms_denied_create(client)
+    with pytest.raises(SecretProvisionError) as excinfo:
+        _ensure(client, kms_key_id="alias/my-cmk", password="leaky-password")
+    message = str(excinfo.value)
+    assert message.startswith(
+        "Could not create the source secret 'mysql-dsql-migrator/cdc/mysql-dsql-cdc-stack/"
+        "source': An error occurred (AccessDeniedException) when calling the CreateSecret "
+        "operation: Access to KMS is not allowed."
+    )
+    assert "DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID" in message
+    assert "'alias/my-cmk'" in message
+    assert "kms:GenerateDataKey" in message and "kms:Decrypt" in message
+    assert "aws/secretsmanager" in message
+    assert "leaky-password" not in message
+    assert not client.put_calls  # no upsert attempted
+
+
+def test_a_kms_denial_without_the_key_setting_does_not_name_it() -> None:
+    client = _FakeProvisionClient(exists=False)
+    _kms_denied_create(client)
+    with pytest.raises(SecretProvisionError) as excinfo:
+        _ensure(client)
+    assert "DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID" not in str(excinfo.value)
+    assert "kms:GenerateDataKey" not in str(excinfo.value)
+
+
+def test_a_denial_that_is_not_about_kms_does_not_name_the_key_setting() -> None:
+    client = _FakeProvisionClient(exists=False)
+    client.create_secret = lambda **_kw: (_ for _ in ()).throw(  # type: ignore[assignment]
+        _client_error(
+            "AccessDeniedException", "not authorized to perform: secretsmanager:CreateSecret"
+        )
+    )
+    with pytest.raises(SecretProvisionError) as excinfo:
+        _ensure(client, kms_key_id="alias/my-cmk")
+    assert "DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID" not in str(excinfo.value)
+
+
 def test_ensure_never_leaks_password_in_error() -> None:
     # An error on the upsert path must not echo the password we tried to store.
     client = _FakeProvisionClient(exists=True)

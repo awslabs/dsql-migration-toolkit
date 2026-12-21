@@ -394,9 +394,20 @@ def ensure_source_secret(
             "scheduled for deletion" in msg or "marked for deletion" in msg
         )
         if "ResourceExistsException" not in msg and not scheduled_for_deletion:
+            first = msg.splitlines()[0]
+            # A customer managed key the caller may not use is refused as "Access to KMS
+            # is not allowed" (live, v0.1.597), which does not say the app's own setting
+            # chose that key, nor what its key policy must grant.
+            if kms_key_id and ("KMS" in msg or "EncryptionFailure" in msg):
+                first = (
+                    f"{first.rstrip('.')}. DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID names the KMS "
+                    f"key '{kms_key_id}' to encrypt it with: its key policy must let the "
+                    "identity the app runs as use it through Secrets Manager "
+                    "(kms:GenerateDataKey and kms:Decrypt), or unset the setting and "
+                    "restart the app to use the AWS managed key aws/secretsmanager."
+                )
             raise SecretProvisionError(
-                f"Could not create the source secret '{name}': "
-                f"{msg.splitlines()[0]}"
+                f"Could not create the source secret '{name}': {first}"
             ) from exc
         # Secret already exists -> upsert its value (idempotent re-deploy). Cancel a
         # pending deletion first so PutSecretValue is accepted; restore is a no-op
