@@ -441,12 +441,18 @@ _PG_DOMAIN_CHAIN_LATERAL = (
 #          directions, hence the pairing with ``typelem <> 0``: point/box/lseg/line/name all
 #          carry a non-zero typelem while being category G/S, and a DOMAIN over an array is
 #          category 'A' with typelem = 0. (Verified on PostgreSQL 17.11.)
-#   ebt -- an array OF a domain resolved to the domain's base element type, so
-#          ``ttz_dom[]`` classifies as ``timetz[]``.
-# Known limit: an array OF a domain is still resolved one level (``ebt``). An array of a
-# domain over a domain resolves to a user-schema type, fails the pg_catalog filter and is
-# simply not flagged -- a miss, never a false alarm. So is a chain deeper than
-# _PG_DOMAIN_CHAIN_DEPTH levels.
+#   ebt -- the element's type; an element that is a domain resolved one level to its base.
+# An array OF a domain (``et.typtype = 'd'``: a domain over any base or over another domain,
+# also as the element of a domain over an array) is returned by its own branch, flagged
+# ``element_domain``, and graded as arriving NULL whatever ``ebt`` names: the bundled
+# Debezium 2.7.4 connector builds an array's element schema from the element type's own JDBC
+# type, DISTINCT for a domain, for which it has no schema, so it logs "No converter found for
+# column" and leaves the column out of every change event. Checked with the committed plugin
+# on PostgreSQL 16.15: arrays of domains over text, int, money, timetz, numeric,
+# numeric(10,2) and bit(3) (a NOT NULL one too: the connector kept running), of a domain over
+# a domain, and a domain over an array of a domain were all absent; text[], int[], numeric[],
+# timetz[] and a scalar domain column were carried. A chain deeper than
+# _PG_DOMAIN_CHAIN_DEPTH levels is still a miss, never a false alarm.
 #
 # A type defined OUTSIDE pg_catalog -- an extension's, such as pgvector's ``vector`` -- is
 # returned by a third branch with no candidate list (G153): every BASE type
@@ -485,7 +491,8 @@ _PG_CDC_UNCARRYABLE_COLUMNS_SQL = (
     # Debezium marks the field optional or required by) and cdc_catalog_drift read it.
     "(a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS not_null, "
     "(COALESCE(ebt.typnamespace, bt.typnamespace) "
-    "   <> 'pg_catalog'::regnamespace) AS outside_catalog "
+    "   <> 'pg_catalog'::regnamespace) AS outside_catalog, "
+    "COALESCE(et.typtype = 'd', false) AS element_domain "
     "FROM pg_catalog.pg_attribute a "
     "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
@@ -513,7 +520,9 @@ _PG_CDC_UNCARRYABLE_COLUMNS_SQL = (
     "    OR (COALESCE(ebt.typtype, bt.typtype) IN ('b', 'c', 'r', 'm') "
     "        AND COALESCE(ebt.typnamespace, bt.typnamespace) "
     "            <> 'pg_catalog'::regnamespace "
-    "        AND COALESCE(ebt.typname, bt.typname) <> ALL(:carried_extension_types))) "
+    "        AND COALESCE(ebt.typname, bt.typname) <> ALL(:carried_extension_types)) "
+    # An array of a domain, whatever the domain is built on (see above).
+    "    OR et.typtype = 'd') "
     "ORDER BY qname, a.attnum"
 )
 
@@ -2662,11 +2671,14 @@ class PostgresSourceDialect(SourceDialect):
                     # A type defined outside pg_catalog (an extension's): the query's third
                     # branch, graded by name alone.
                     extension = bool(r[7]) if len(r) > 7 else False
+                    # An array of a domain: left out of the event whatever its base.
+                    element_domain = bool(r[8]) if len(r) > 8 else False
                     reason = classify_uncarryable_cdc_column(
                         is_array=bool(r[3]),
                         base_type_name=str(r[4]) if r[4] is not None else None,
                         element_typmod=int(r[5]),
                         extension=extension,
+                        element_domain=element_domain,
                     )
                     # None = a candidate type that carries fine after all, today only
                     # numeric(p,s)[]. Filtering server-side on the type NAME keeps the
@@ -2679,7 +2691,10 @@ class PostgresSourceDialect(SourceDialect):
                             declared_type=str(r[2]),
                             reason=reason,
                             nullable=(not bool(r[6])) if len(r) > 6 else None,
-                            in_event=bool(r[3]) and str(r[4]) == "bit" and not extension,
+                            in_event=(
+                                bool(r[3]) and str(r[4]) == "bit"
+                                and not extension and not element_domain
+                            ),
                         )
                     )
                 uncarryable = {k: tuple(v) for k, v in found.items()}

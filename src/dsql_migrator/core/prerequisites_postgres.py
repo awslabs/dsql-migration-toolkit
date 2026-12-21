@@ -225,6 +225,7 @@ def classify_uncarryable_cdc_column(
     base_type_name: Optional[str],
     element_typmod: int,
     extension: bool = False,
+    element_domain: bool = False,
 ) -> Optional[str]:
     """Why CDC cannot carry this column, or ``None`` when it can.
 
@@ -238,6 +239,10 @@ def classify_uncarryable_cdc_column(
     (:data:`_CDC_CARRIED_EXTENSION_TYPES`), scalar or array, whatever its modifier, and leaves
     any other out of every change event, so the column arrives NULL. The pg_catalog tables
     are not consulted for it: an extension's type that shares a built-in's name is not one.
+
+    ``element_domain`` says the column is an ARRAY whose element is a domain, at any depth
+    and over any base: the connector has no schema for such an element and leaves the column
+    out of every change event, so it arrives NULL, whatever the other discriminators say.
 
     ``numeric`` is the one type whose MODIFIER decides: ``numeric(p,s)[]`` carries fine
     (Debezium sends a fixed-scale Decimal), while an UNCONSTRAINED ``numeric[]`` becomes a
@@ -253,6 +258,8 @@ def classify_uncarryable_cdc_column(
     PostgreSQL enforces it in neither direction -- see
     ``_PG_CDC_UNCARRYABLE_COLUMNS_SQL``).
     """
+    if element_domain:
+        return UNCARRYABLE_COLUMN_ARRIVES_NULL
     if not base_type_name:
         return None
     if extension:
@@ -329,11 +336,11 @@ def uncarryable_columns_of(table: TableDef) -> "list[UncarryableCdcColumn]":
     types -- the same verdict the Step 3 probe reaches from the catalog, for Evaluation,
     which reads no catalog for it. A DOMAIN is judged by its base type (G171; for a domain
     over a domain, the type it is finally built on, as the probe judges it: both read the
-    chain with one reader, and an array OF a domain is still resolved one level by the
-    probe); a composite, a multirange and a range other than the built-in six
-    by their kind. An ARRAY of a composite or range type of the user's is not seen here (the
-    inventory records no element kind), nor an extension's type
-    :func:`cdc_drops_extension_type` does not name; the probe still sees both. Pure."""
+    chain with one reader); a composite, a multirange and a range other than the built-in six
+    by their kind. An ARRAY of a domain, or of a composite or range type of the user's, is
+    not seen here (the inventory records no element kind), nor an extension's type
+    :func:`cdc_drops_extension_type` does not name; the probe still sees each of them.
+    Pure."""
     found: list[UncarryableCdcColumn] = []
     for column in table.columns:
         declared, kind = _judged_type(column)
