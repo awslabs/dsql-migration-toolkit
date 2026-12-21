@@ -12,7 +12,7 @@ This release names the target's triggers before the tool writes to or drops thei
 ### Changed
 
 - **Full Load, Change & reload, Start CDC and Schema Conversion's Replace name the target's triggers:** each dialog gives the `ALTER TABLE … DISABLE TRIGGER …` of each enabled trigger its writes fire and the `CREATE TRIGGER` of each one a Drop & reload or Replace drops.
-- **The page header's Start migration / Re-run migration and Retry CDC, when they open no dialog, write the warning to the activity log.**
+- **The page header's Start migration / Re-run migration and Retry CDC, when they open no dialog, write the warning to the activity log, naming the triggers only.**
 - **Cut over lists the triggers, functions and procedures Evaluation found, to re-create before you repoint:** the read-only **Check Aurora DSQL** says which exist under the same name and gives the `ENABLE TRIGGER` of each disabled one.
 - **Cut over gives the `SET TIME ZONE` to run on each Aurora DSQL connection when Evaluation reported `SOURCE_TIME_ZONE`** (`INTERVAL '+09:00' HOUR TO MINUTE` for a fixed offset), or, for an unknown zone, what to run and how to change a MySQL clock default written in UTC.
 
@@ -32,7 +32,7 @@ This release names the target's triggers before the tool writes to or drops thei
 
 ### Upgrade notes
 
-- **App stack: image-only update, no IAM change** (finish or stop running jobs first). **CDC: nothing to redeploy.**
+- **App stack: image-only update, no IAM change** (finish or stop running jobs first); a single EC2 host runs it only when launched from it. **CDC: nothing to redeploy.**
 - **An Evaluation saved before the tool read the source's time zone gives Cut over no time-zone block:** run Evaluation again.
 - **Nothing to migrate; going back to v0.1.595 is possible.**
 

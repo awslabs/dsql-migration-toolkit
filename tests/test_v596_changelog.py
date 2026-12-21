@@ -10,18 +10,21 @@ the code fails here rather than leaving the entry wrong.
   order (no Fixed section).
 * Changed: the Full Load, Change & reload, Start CDC and Replace dialogs give the
   ``DISABLE TRIGGER`` of each enabled trigger the writes fire (the load only inserts; CDC
-  upserts and deletes) and the ``CREATE TRIGGER`` of each one a drop takes; the page
-  header's Start migration / Re-run migration (through the Full Load job) and Retry CDC (the
-  CDC job) log the warning; Cut over lists the triggers and routines, and its read-only
+  upserts and deletes) and the ``CREATE TRIGGER`` of each one a drop takes (the Full Load
+  dialog and Schema Conversion's screen are run for real); the page header's Start
+  migration / Re-run migration (through the Full Load job) and Retry CDC (the CDC job) log
+  the warning, naming the triggers only (no statement, no ``CREATE TRIGGER``); Cut over lists the triggers and routines, and its read-only
   Check Aurora DSQL gives the ``ENABLE TRIGGER`` of each disabled one; the session time
   zone block writes a fixed offset as an INTERVAL, and for a zone Evaluation could not tell
   says what to run and, for MySQL, how to change a clock default written in UTC.
-* Known issues: each new one still holds (a view's trigger is never read for a Replace, the
-  job's line is decided before the load's lazy recreate, no check without a checked group,
+* Known issues: each new one still holds (a view's trigger is never read for a Replace or a
+  Drop & reload, the job's line is decided before the load's lazy recreate, no check without a checked group,
   name-only matching, the PostgreSQL collector reads no trigger state, Validation reads no
   trigger), and the carried ones are one line.
 * Documentation: each manual section the bullet names holds its change.
-* Upgrade notes: an Evaluation saved without the time-zone item gives no block.
+* Upgrade notes: a single EC2 host clones its code at first boot only, so it runs the
+  release only when launched from it; an Evaluation saved without the time-zone item gives
+  no block.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from dsql_migrator.core.models import (
     Classification,
@@ -77,6 +81,8 @@ from dsql_migrator.ui.trigger_notices import (
 )
 from dsql_migrator.ui.workflow import WorkflowStep, step_run_label
 
+from tests import test_v596_full_load_trigger_notice as _load_dialog
+from tests import test_v596_replace_trigger_disclosure as _replace_dialog
 from tests.test_cutover_objects import _Catalog, _aggregate_group, _group, _routine, _t
 from tests.test_cutover_objects_ui import _NO_FORM_HEADER
 from tests.test_cutover_objects_ui import _screen as _cutover_screen
@@ -234,16 +240,33 @@ def test_change_and_reload_lists_the_triggers_its_drop_takes(monkeypatch) -> Non
     assert codes == [("sql", f"{_trigger().definition};")]
 
 
-def test_schema_conversion_s_replace_names_the_triggers_with_their_create_trigger() -> None:
-    from dsql_migrator.ui.schema_conversion import (
-        _replaced_trigger_definitions,
-        replace_confirmation_message,
-    )
+def test_full_load_s_dialog_warns_with_the_disable_and_lists_a_drop_s_create_trigger(
+    monkeypatch,
+) -> None:
+    # The real Start dialog, over a faked catalog read: an enabled trigger on a table the
+    # load appends to, then the same table under Drop & reload.
+    ctx = _load_dialog._open(monkeypatch, triggers=[_load_dialog._trigger()], rows=("app.a",))
+    assert _load_dialog._WARN_ONE in ctx.ui.visible()
+    assert ctx.ui.visible_codes() == [("sql", "ALTER TABLE app.a DISABLE TRIGGER audit;")]
+    (radio,) = ctx.ui.radios
+    radio.pick("drop")
+    assert _load_dialog._DROPPED_ONE in ctx.ui.visible()
+    assert ctx.ui.visible_codes() == [("sql", f"{_load_dialog._trigger().definition};")]
 
-    found = {"app.orders": (_trigger(),)}
-    message = replace_confirmation_message(["app.orders"], triggers=found)
-    assert "It also drops the triggers on these tables: audit on app.orders." in message
-    assert _replaced_trigger_definitions(found) == f"{_trigger().definition};"
+
+def test_schema_conversion_s_replace_names_the_triggers_with_their_create_trigger(
+    monkeypatch,
+) -> None:
+    # The real Schema Conversion screen: Apply all in REPLACE mode reads the target's
+    # triggers through its reader seam, then opens the confirmation.
+    audit = _replace_dialog._trigger()
+    s = _replace_dialog._screen(monkeypatch, triggers={"shop.orders": (audit,)})
+    s.runner()
+    s.ui.run_timers()
+    assert "It also drops the triggers on these tables: orders_audit on shop.orders." in (
+        _replace_dialog._detail(s.ui)
+    )
+    assert s.ui.codes == [("sql", f"{audit.definition};")]
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -274,18 +297,19 @@ def _inputs(**kw) -> DataMigrationInputs:
     )
 
 
-def _full_load_line(monkeypatch, inputs, found) -> list:
+def _full_load_line(monkeypatch, inputs, found, reads=None) -> list:
     """What the Full Load job logs (the header's run starts it with no dialog), over a faked
-    catalog read."""
+    catalog read (the names it is asked go to ``reads``)."""
     events: list = []
     monkeypatch.setattr(engine_mod, "log_activity",
                         lambda _category, action, **kw: events.append((action, kw)))
-    monkeypatch.setattr(
-        engine_mod, "target_triggers",
-        lambda names, *, connection_factory: {
-            t.qualified_table: (t,) for t in found if t.qualified_table in names
-        },
-    )
+
+    def _read(names, *, connection_factory):
+        if reads is not None:
+            reads.append(list(names))
+        return {t.qualified_table: (t,) for t in found if t.qualified_table in names}
+
+    monkeypatch.setattr(engine_mod, "target_triggers", _read)
     _log_full_load_triggers(inputs, SimpleNamespace(), ["app.orders", "app.items"])
     return events
 
@@ -307,8 +331,10 @@ def test_the_full_load_job_logs_the_warning(monkeypatch) -> None:
         "1 enabled trigger on a table this load writes fires as the load writes each row: "
         "audit on app.orders."
     )
-    # A dropped table's trigger is named, without its CREATE TRIGGER.
+    # Names only: a dropped table's trigger without its CREATE TRIGGER, and no statement
+    # for the firing one (the DISABLE is the generic form).
     assert "items_audit on app.items" in detail and "CREATE TRIGGER" not in detail
+    assert "ALTER TABLE … DISABLE TRIGGER …" in detail and "ALTER TABLE app." not in detail
 
 
 def test_the_cdc_job_logs_the_warning_for_retry_cdc(monkeypatch) -> None:
@@ -325,12 +351,19 @@ def test_the_cdc_job_logs_the_warning_for_retry_cdc(monkeypatch) -> None:
     assert action == _cdc_ui.CDC_TRIGGERS_ACTION
     assert logged["status"].name == "WARNING"
     assert "audit on app.orders" in logged["detail"]
+    # Names only, as the Full Load job's line.
+    assert "CREATE TRIGGER" not in logged["detail"]
+    assert "ALTER TABLE app." not in logged["detail"]
+
+
+_NAMES_ONLY = {"en": "naming the triggers only", "ko": "트리거는 이름만", "ja": "トリガーの名前だけ"}
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_activity_log_bullet(language: str) -> None:
     bullet = _bullet(_section(language, _CHANGED), "Retry CDC")
     assert "Start migration" in bullet and "Re-run migration" in bullet, language
+    assert _NAMES_ONLY[language] in bullet, language
 
 
 # -- 3. Changed: Cut over lists the triggers and routines; Check Aurora DSQL ----------------
@@ -414,7 +447,19 @@ _LOG_WARNING = {
 _REPLICA_ONLY = {"en": "replica-only", "ko": "replica 전용", "ja": "replica 専用"}
 
 
-def test_a_replace_reads_no_trigger_of_a_view() -> None:
+def _view_trigger(view: str) -> TargetTrigger:
+    """An INSTEAD OF INSERT row trigger on ``view`` (Aurora DSQL accepts one)."""
+    schema, _dot, relname = view.partition(".")
+    return TargetTrigger(
+        schema=schema, table=relname, name="view_ii", enabled="O", tgtype=1 | 4 | 64,
+        definition=(
+            f"CREATE TRIGGER view_ii INSTEAD OF INSERT ON {view} FOR EACH ROW "
+            "EXECUTE FUNCTION app.view_fn()"
+        ),
+    )
+
+
+def test_a_replace_reads_no_trigger_of_a_view(monkeypatch) -> None:
     from dsql_migrator.ui.schema_conversion_apply import ApplyObject, replace_table_names
 
     view = ApplyObject("app.v", ("CREATE VIEW app.v AS SELECT id FROM app.t",))
@@ -422,6 +467,50 @@ def test_a_replace_reads_no_trigger_of_a_view() -> None:
     # The tables whose triggers a REPLACE reads: never a view.
     assert replace_table_names([view]) == []
     assert replace_table_names([view, table]) == ["app.t"]
+    # The real screen: a REPLACE of the tables and their view reads the tables only, so
+    # the view's trigger, which the REPLACE drops with the view, is not named.
+    audit, on_view = _replace_dialog._trigger(), _view_trigger(_replace_dialog._VIEW)
+    s = _replace_dialog._screen(
+        monkeypatch, triggers={"shop.orders": (audit,), _replace_dialog._VIEW: (on_view,)},
+        exists=_replace_dialog._TABLES + (_replace_dialog._VIEW,),
+    )
+    s.runner()
+    s.ui.run_timers()
+    assert s.reads == [list(_replace_dialog._TABLES)]
+    assert "shop.v_orders" in _replace_dialog._detail(s.ui)  # the view is dropped
+    assert "view_ii" not in _replace_dialog._detail(s.ui)
+    assert s.ui.codes == [("sql", f"{audit.definition};")]
+
+
+def test_a_drop_and_reload_reads_no_trigger_of_a_view(monkeypatch) -> None:
+    # The Full Load dialog's probe reads the load tables only...
+    ctx = _load_dialog._open(
+        monkeypatch, triggers=[_load_dialog._trigger(), _view_trigger("app.v_a")],
+        rows=("app.a",),
+    )
+    (radio,) = ctx.ui.radios
+    radio.pick("drop")
+    assert [names for names, _factory in ctx.reads] == [["app.a"]]
+    assert "view_ii" not in ctx.ui.visible()
+    assert ctx.ui.visible_codes() == [("sql", f"{_load_dialog._trigger().definition};")]
+    # ... and so does the job's read (run_full_load passes the selected tables), though
+    # the run re-creates the dependent view.
+    assert "table_names = [table.name for table in tables]" in inspect.getsource(
+        engine_mod.run_full_load
+    )
+    reads: list = []
+    events = _full_load_line(
+        monkeypatch,
+        _inputs(
+            replace_tables=frozenset({"app.orders"}),
+            dependent_view_ddls={"app.v_orders": "CREATE VIEW app.v_orders AS SELECT 1"},
+        ),
+        [_trigger(), _view_trigger("app.v_orders")],
+        reads,
+    )
+    assert reads == [["app.orders", "app.items"]]
+    ((_action, logged),) = events
+    assert "audit on app.orders" in logged["detail"] and "view_ii" not in logged["detail"]
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -473,10 +562,22 @@ def test_no_check_without_a_group_it_can_look_up(monkeypatch) -> None:
     assert _NO_FORM_HEADER in ui.texts and not ui.buttons("Check Aurora DSQL")
 
 
+# "the triggers you disabled": the operator disabled them; the read-only check does not.
+_YOU_DISABLED = {
+    "en": "the triggers you disabled",
+    "ko": "직접 비활성화한 트리거",
+    "ja": "自分で無効にしたトリガー",
+}
+
+
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_no_check_line(language: str) -> None:
     line = _bullet(_section(language, _KNOWN), "Check Aurora DSQL")
-    assert "§10.3" in line, language
+    assert "§10.3" in line and _YOU_DISABLED[language] in line, language
+    # Check Aurora DSQL is the line's topic, not who disabled the triggers.
+    assert line.startswith({"en": "- **Check Aurora DSQL lists ",
+                            "ko": "- **Check Aurora DSQL은 ",
+                            "ja": "- **Check Aurora DSQL は、"}[language]), language
 
 
 def test_the_check_matches_by_name_only() -> None:
@@ -628,6 +729,35 @@ def test_the_manual_bullet_names_the_sections(language: str) -> None:
 
 
 # -- 7. Upgrade notes -------------------------------------------------------------------------
+
+_EC2_HOST = {
+    "en": "a single EC2 host runs it only when launched from it",
+    "ko": "단일 EC2 호스트는 이 릴리스로 시작했을 때만 이 릴리스를 실행합니다",
+    "ja": "単一 EC2 ホストでこのリリースが動くのは、このリリースで起動したときだけです",
+}
+
+
+def test_an_ec2_host_clones_its_code_at_first_boot_only() -> None:
+    # The clone is in the instance's user data, which runs at first boot only
+    # (tests/test_docs_links_and_deploy_reference.py pins the guide's callout).
+    template = yaml.safe_load(
+        (_ROOT / "deploy" / "cloudformation-ec2.yaml").read_text(encoding="utf-8")
+    )
+    host = template["Resources"]["AppHost"]["Properties"]
+    assert "git clone --depth 1 --branch ${SourceRepoRef}" in (
+        host["UserData"]["Fn::Base64"]["Fn::Sub"]
+    )
+    guide = (_ROOT / "deploy" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+    assert "So a host runs the version it first booted with." in guide
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_app_stack_note_says_an_ec2_host_runs_it_only_when_launched_from_it(
+    language: str,
+) -> None:
+    note = _bullet(_section(language, _UPGRADE), "IAM")
+    assert _EC2_HOST[language] in note and "CDC" in note, language
+
 
 _NO_BLOCK = {"en": "no time-zone block", "ko": "시간대 블록", "ja": "タイムゾーンのブロック"}
 

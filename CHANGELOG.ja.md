@@ -12,7 +12,7 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 ### 変更
 
 - **Full Load、Change & reload、Start CDC と Schema Conversion の Replace がターゲットのトリガーを示すようになりました:** 各ダイアログは、その書き込みが起動させる有効なトリガーごとに `ALTER TABLE … DISABLE TRIGGER …` を、Drop & reload や Replace が削除するトリガーごとに `CREATE TRIGGER` を示します。
-- **ページヘッダーの Start migration / Re-run migration と Retry CDC は、ダイアログを開かないときは警告をアクティビティログに書き込みます。**
+- **ページヘッダーの Start migration / Re-run migration と Retry CDC は、ダイアログを開かないときは、トリガーの名前だけを挙げた警告をアクティビティログに書き込みます。**
 - **Cut over は、Evaluation が見つけたトリガー、関数、プロシージャを、再ポイントする前に作り直すものとして一覧します:** 読み取り専用の **Check Aurora DSQL** は、同じ名前で存在するものを示し、無効になっているトリガーごとに `ENABLE TRIGGER` を示します。
 - **Evaluation が `SOURCE_TIME_ZONE` を報告した場合、Cut over は Aurora DSQL の各接続で実行する `SET TIME ZONE` を示し** (固定オフセットなら `INTERVAL '+09:00' HOUR TO MINUTE`)、タイムゾーンがわからない場合は、何を実行するかと、UTC で書かれた MySQL の時計のデフォルトを変更する方法を示します。
 
@@ -20,7 +20,7 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 - **Replace や Drop & reload が作り直すビューのトリガーは、一覧されないまま削除されます:** その後で作り直してください。
 - **Full Load のアクティビティログの警告は、キーが変わったためにロードが作り直す空のテーブルのトリガーを、起動するものとして示すことがあります:** ロードが終わってから作り直してください。
-- **Check Aurora DSQL が無効にしたトリガーを一覧するのは、Evaluation がトリガー、または集約関数・ウィンドウ関数以外のルーチンを見つけたときだけです:** それ以外の場合は自分で有効にしてください (§10.3)。
+- **Check Aurora DSQL は、Evaluation がトリガー、または集約関数・ウィンドウ関数以外のルーチンを見つけたときにだけ、自分で無効にしたトリガーを一覧します:** それ以外の場合は自分で有効にしてください (§10.3)。
 - **チェックは名前だけで照合します (MySQL のトリガーはテーブルに関係なくスキーマで):** 名前を変えたオブジェクトは "not found under this name" と表示されます。
 - **PostgreSQL のソースのトリガーが無効か replica 専用かは読み取りません:** そのようなトリガーはソースのままにしてください。
 - **Validation は、CHECKSUM が異なるテーブルのトリガーを示しません** (§5.4)。
@@ -32,7 +32,7 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 ### アップグレードの注意
 
-- **アプリスタック: イメージのみの更新で、IAM の変更はありません** (実行中のジョブは先に終えるか止めてください)。**CDC: 再デプロイ不要です。**
+- **アプリスタック: イメージのみの更新で、IAM の変更はありません** (実行中のジョブは先に終えるか止めてください)。単一 EC2 ホストでこのリリースが動くのは、このリリースで起動したときだけです。**CDC: 再デプロイ不要です。**
 - **ツールがソースのタイムゾーンを読み取る前に保存した Evaluation では、Cut over にタイムゾーンのブロックが表示されません:** Evaluation をもう一度実行してください。
 - **移行すべきものはなく、v0.1.595 に戻すこともできます。**
 
