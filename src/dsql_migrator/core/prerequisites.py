@@ -59,6 +59,7 @@ from dsql_migrator.core.models import (
     TableDef,
     apply_lob_exclusions,
 )
+from dsql_migrator.core.pg_names import pg_stored_name
 
 # Privileges required on the source MySQL user, by mode. Full Load needs read
 # access; CDC additionally needs the replication privileges Debezium uses.
@@ -505,8 +506,9 @@ def check_target_columns_loadable(
             detail="Target columns not checked (target schema not readable yet).",
             remediation="",
         )
-    source_columns = {column.name for column in table.columns}
-    nullable_by_overlay = set(overlay_nullable)
+    # The catalog names a column as it stores it (cut to 63 bytes), so the source's are too.
+    source_columns = {pg_stored_name(column.name) for column in table.columns}
+    nullable_by_overlay = {pg_stored_name(name) for name in overlay_nullable}
     unfillable = [
         name
         for name in target_required_without_default

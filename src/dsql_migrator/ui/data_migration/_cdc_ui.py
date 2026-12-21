@@ -9020,6 +9020,7 @@ def _probe_cdc_generated_mismatch(migration_state, session, inventory, watermark
     tool that computes some other column still dead-letters visibly, 428C9, which the
     dead-letter banner names with its fix."""
     from dsql_migrator.core.converter import parse_target_generated_columns
+    from dsql_migrator.core.pg_names import pg_stored_name
     from dsql_migrator.core.target_introspector import target_generated_columns_of
     from dsql_migrator.ui.data_migration._models import (
         applied_conversions_of,
@@ -9082,20 +9083,22 @@ def _probe_cdc_generated_mismatch(migration_state, session, inventory, watermark
         if table.name in read.missing:
             mismatched.append((table.name, sorted(expected), _TARGET_TABLE_MISSING))
             continue
-        exact = {c.name for c in table.columns}
+        # The catalog names a column as it stores it (cut to 63 bytes): each source column
+        # is matched in that form, and the live set holds the source names.
+        exact = {pg_stored_name(c.name): c.name for c in table.columns}
         folded: dict[str, list[str]] = {}
         for column in table.columns:
-            folded.setdefault(column.name.lower(), []).append(column.name)
+            folded.setdefault(pg_stored_name(column.name).lower(), []).append(column.name)
         on_target = read.names.get(table.name, set())
         live: set[str] = set()
         for name in read.columns[table.name]:
             if name in exact:
-                live.add(name)
+                live.add(exact[name])
             elif len(folded.get(name.lower(), ())) == 1:
                 source = folded[name.lower()][0]
                 # Not when the target has that exact name as a column of its own: a
                 # target-only "total" beside the source's "Total" is another column.
-                if source not in on_target:
+                if pg_stored_name(source) not in on_target:
                     live.add(source)
         live -= set(getattr(table, "primary_key", None) or ())
         if pg_streams_only:

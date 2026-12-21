@@ -314,8 +314,10 @@ class TargetIntrospector:
         ``name`` may be qualified (``schema.name``) or unqualified (``name``);
         an unqualified name matches a relation in any schema. Tables, views, and
         secondary indexes are all covered, so a ``CREATE INDEX`` whose index
-        already exists on the target is detected and can be skipped. Matching is
-        case-insensitive to mirror PostgreSQL identifier folding. This consults
+        already exists on the target is detected and can be skipped. Each name part
+        is matched in its stored form (:func:`pg_stored_name`: a name over 63 bytes is
+        stored cut, and every statement naming it reaches it that way), and matching
+        is case-insensitive to mirror PostgreSQL identifier folding. This consults
         the inventory cached by the most recent :meth:`browse` and issues no SQL,
         so the looked-up name never reaches the database. :meth:`browse` must be
         called first; otherwise a clear error is raised rather than returning a
@@ -324,10 +326,12 @@ class TargetIntrospector:
         if self._qualified_names is None or self._unqualified_names is None:
             raise RuntimeError("browse() must be called before object_exists().")
 
-        normalized = name.strip().lower()
-        if "." in normalized:
-            return normalized in self._qualified_names
-        return normalized in self._unqualified_names
+        # Cut first, then lower: the index holds each catalog name (stored) lowered.
+        schema, dot, rest = name.strip().partition(".")
+        if dot:
+            qualified = f"{pg_stored_name(schema)}.{pg_stored_name(rest)}".lower()
+            return qualified in self._qualified_names
+        return pg_stored_name(schema).lower() in self._unqualified_names
 
     def relation_holder(self, name: str) -> "Optional[tuple[str, Optional[str]]]":
         """What holds the schema-qualified ``name`` on the target, from the last browse.
@@ -1102,17 +1106,23 @@ def target_column_types(
     [column, ...]}``, a name split at its first '.') that Aurora DSQL holds, read now (read-
     only); a table or column it does not hold is absent, and a name without a schema is not
     read. ONE catalog query over one connection (none when nothing is asked for), bounded by
-    the columns so named.
+    the columns so named. Each name is matched in its stored form (:func:`pg_stored_name`)
+    and the answer is keyed by the names asked for.
 
     Start CDC's inet-key warning reads it (``_cdc_ui._live_inet_text_key_notice``): the
     catalog Evaluation read may predate a Drop & reload that re-created a table from Schema
     Conversion's DDL. Raises when the target cannot be read: an empty answer would read as
     "no such table"."""
-    wanted: dict[tuple[str, str], set[str]] = {}
+    # (stored schema, stored table) -> {stored column: [(asked table, asked column), ...]}
+    wanted: dict[tuple[str, str], dict[str, list[tuple[str, str]]]] = {}
     for name, names in columns.items():
         schema, dot, table = str(name).partition(".")
         if dot and names:
-            wanted.setdefault((schema, table), set()).update(str(c) for c in names)
+            stored = wanted.setdefault((pg_stored_name(schema), pg_stored_name(table)), {})
+            for column in map(str, names):
+                asked = stored.setdefault(pg_stored_name(column), [])
+                if (f"{schema}.{table}", column) not in asked:
+                    asked.append((f"{schema}.{table}", column))
     if not wanted:
         return {}
     connection = connection_factory()
@@ -1124,7 +1134,7 @@ def target_column_types(
                 {
                     "schemas": sorted({schema for schema, _table in wanted}),
                     "tables": sorted({table for _schema, table in wanted}),
-                    "columns": sorted(set().union(*wanted.values())),
+                    "columns": sorted({c for stored in wanted.values() for c in stored}),
                 },
             )
             rows = list(cursor.fetchall())
@@ -1134,8 +1144,10 @@ def target_column_types(
         _safe_close(connection)
     found: dict[str, dict[str, str]] = {}
     for schema, table, column, data_type in rows:
-        if str(column) in wanted.get((str(schema), str(table)), ()):
-            found.setdefault(f"{schema}.{table}", {})[str(column)] = str(data_type)
+        for asked_table, asked_column in wanted.get((str(schema), str(table)), {}).get(
+            str(column), ()
+        ):
+            found.setdefault(asked_table, {})[asked_column] = str(data_type)
     return found
 
 
