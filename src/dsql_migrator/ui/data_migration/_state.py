@@ -2687,13 +2687,16 @@ class DataMigrationState:
         return self.take_run_choice()[0]
 
     def take_run_choice(self) -> "tuple[frozenset[str], Optional[dict[str, frozenset[str]]]]":
-        """``(replace set, disclosed overlay)`` for the run being built; consumes the
-        Start dialog's forced set and pin, never the operator's own drop choice (a retry /
-        per-table Reload honours it). The forced set and the pin count only when the
-        dialog's confirm handed them over; otherwise the pin is ``None``."""
+        """``(replace set, disclosed overlay)`` for the run being built. The Start dialog's
+        Drop & reload choice, forced set and pin count only when its confirm handed them
+        over, and only for this run: a run no dialog confirmed (after a cancelled dialog, or
+        one lost without a close event) drops nothing on an earlier dialog's say-so, the
+        choice goes back to append, and its pin is ``None``."""
         with self._lock:
-            base = self._tables_with_data if self._reload_mode == "drop" else frozenset()
             confirmed = self._exclusion_forced_confirmed
+            if not confirmed:
+                self._reload_mode = "append"
+            base = self._tables_with_data if self._reload_mode == "drop" else frozenset()
             forced = frozenset(self._exclusion_forced_replace) if confirmed else frozenset()
             pinned = self._overlay_disclosed if confirmed else None
             self._exclusion_forced_replace = {}
@@ -2702,7 +2705,8 @@ class DataMigrationState:
             return frozenset(base) | forced, pinned
 
     def confirm_exclusion_forced_replace(self) -> None:
-        """The Start dialog's confirm: its forced set and disclosed overlay now count."""
+        """The Start dialog's confirm: its Drop & reload choice, forced set and disclosed
+        overlay now count, for the one run that takes them."""
         with self._lock:
             self._exclusion_forced_confirmed = True
 

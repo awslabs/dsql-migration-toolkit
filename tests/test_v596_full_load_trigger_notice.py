@@ -15,10 +15,12 @@ load drops and recreates loses its triggers with nothing to re-create them.
   & reload choice is (an empty table appends with no choice), follow the choice and the
   ticks, and are not drawn while CDC is live. The line under the choice is unchanged unless
   the read failed.
-* The page header's Run opens no dialog when no column exclusion is in play (and repeats a
-  Drop & reload the last dialog chose), so the Full Load job itself logs one WARNING naming
+* The page header's Run opened no dialog when no column exclusion was in play (and repeated
+  a Drop & reload the last dialog chose), so the Full Load job itself logs one WARNING naming
   the enabled triggers on the tables it appends to and the triggers on the tables it drops,
   after its gate and its pre-load steps, before any table loads (so before any DROP).
+  (v0.1.597: the header opens the Start dialog, and its Drop & reload counts only for the run
+  that dialog confirmed; the job still logs the line, for every run.)
 
 Doubles only: no Aurora DSQL, no source, no AWS.
 """
@@ -426,20 +428,22 @@ def test_a_dialog_with_no_target_reads_no_trigger(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 5. The Full Load job's activity-log warning (the page header's Run opens no dialog)
+# 5. The Full Load job's activity-log warning (every run logs it)
 # ---------------------------------------------------------------------------
 
 
 @pytest.fixture
 def header_run(monkeypatch):
-    """Run the page header's Run (no column exclusion, so no dialog) of a session over app.a
-    and app.b on the REAL engine and JobManager with a fake migrator, wait for the job, and
-    return what it logged and what the engine's trigger read (``target_triggers``) was
-    asked. ``read`` is what that read returns (or raises); ``mtype`` the migration type;
-    ``on_screen`` sees the screen before the Run."""
+    """Run the page header's Run of a session over app.a and app.b on the REAL engine and
+    JobManager with a fake migrator -- v0.1.597: the click opens the Full Load step's Start
+    dialog (``rows`` hold rows on the target, ``choose`` is picked on its Append / Drop &
+    reload choice) and its Confirm is the run -- wait for the job, and return what it logged
+    and what the engine's trigger read (``target_triggers``) was asked. ``read`` is what that
+    read returns (or raises); ``mtype`` the migration type; ``on_screen`` sees the screen
+    before the Run."""
     from dsql_migrator.core.job_manager import JobManager
 
-    from tests.test_g25_wire_r6b import _screen
+    from tests.test_g25_wire_r6b import _confirm_dialog, _open_header_dialog, _screen
     from tests.test_ui_data_migration import _FakeMigrator
     from tests.test_ui_validation import _no_identity_columns
 
@@ -448,7 +452,7 @@ def header_run(monkeypatch):
                         _no_identity_columns)
 
     def _run(*, read, manager=None, migrator=None, mtype=MigrationType.FULL_LOAD_ONLY,
-             on_screen=None):
+             on_screen=None, rows=(), choose=None):
         events: list = []
         monkeypatch.setattr(engine_mod, "log_activity",
                             lambda category, action, **kw: events.append((action, kw)))
@@ -469,8 +473,14 @@ def header_run(monkeypatch):
         if on_screen is not None:
             on_screen(s)
         s.header_run()
+        dialog = _open_header_dialog(monkeypatch, s, rows=rows)
+        assert dialog.opened == 1, dialog.notified
+        if choose is not None:
+            (radio,) = dialog.radios
+            radio.pick(choose)
+        _confirm_dialog(dialog)
         job_id = s.state.job_id
-        assert job_id is not None, s.ui.notified
+        assert job_id is not None, (s.ui.notified, dialog.notified)
         # A real JobManager: the job ends before the test does.
         assert manager.wait(job_id, timeout=10.0)
         return SimpleNamespace(events=events, reads=reads, job=manager.get_status(job_id),
@@ -536,16 +546,29 @@ def test_a_refused_run_reads_no_trigger(header_run, monkeypatch):
     assert run.reads == [] and run.migrator.migrated == []
 
 
-def test_a_header_run_that_repeats_a_drop_and_reload_names_the_triggers_it_drops(header_run):
-    # FAILS WITHOUT THE FIX: the header Run repeats the last dialog's Drop & reload of app.a
-    # (take_run_choice keeps the operator's own choice), so app.a and its trigger are
-    # dropped with no dialog, and the job's line read only the tables it appends to: the
-    # trigger was named nowhere.
+def test_a_header_run_after_an_earlier_drop_and_reload_appends(header_run):
+    # DELIBERATE v0.1.597 REWRITE (FAILS WITHOUT THE FIX): the header's direct Run repeated an
+    # earlier dialog's Drop & reload of app.a, and the job's line named its trigger as dropped.
+    # The click now opens the Start dialog, on Append, and an earlier dialog's choice does not
+    # carry over: the run appends, and the line names the trigger as one the load fires.
     def _last_dialog_chose_drop(s):
         s.state.set_tables_with_data(frozenset({A}))
         s.state.set_reload_mode("drop")
 
-    run = header_run(read=[_trigger(A)], on_screen=_last_dialog_chose_drop)
+    run = header_run(read=[_trigger(A)], on_screen=_last_dialog_chose_drop, rows=(A,))
+    assert run.job.status == "DONE" and run.migrator.migrated == [A, B]
+    assert run.s.state.reload_mode == "append"
+    (line,) = [kw for action, kw in run.events if action == FULL_LOAD_TRIGGERS_ACTION]
+    assert line["detail"] == trigger_log_detail([_trigger(A)], writer="load",
+                                                cdc_migration=False)
+
+
+def test_a_header_run_whose_dialog_confirmed_drop_and_reload_names_the_triggers_it_drops(
+    header_run,
+):
+    # The dialog's Drop & reload of app.a drops app.a and its trigger; the job's line (v0.1.596)
+    # reads every table before the table loop and names that trigger as dropped.
+    run = header_run(read=[_trigger(A)], rows=(A,), choose="drop")
     assert run.job.status == "DONE" and run.migrator.migrated == [A, B]
     # Read once, over every table, before the table loop drops app.a.
     assert [names for names, _f in run.reads] == [[A, B]]

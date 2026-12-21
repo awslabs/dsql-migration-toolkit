@@ -290,21 +290,35 @@ def test_the_scoped_retry_is_refused_with_the_wait(monkeypatch, engine, kind, ac
 def test_the_header_run_is_refused_with_the_wait(monkeypatch, engine, kind) -> None:
     from dsql_migrator.ui.data_migration._full_load_engine import new_start_point_block
 
-    from tests.test_g25_wire_r6b import _record_new_start_point_runs, _screen, _toasts
+    from tests.test_g25_wire_r6b import (
+        _confirm_dialog,
+        _open_header_dialog,
+        _record_new_start_point_runs,
+        _screen,
+        _toasts,
+    )
 
     s = _screen(monkeypatch, engine, stack=OPERATIONS[kind])
     s.jobs.jobs["cdc-1"] = _running()
     s.state.set_cdc_deploy_job_id("cdc-1", kind=kind)
     runs = _record_new_start_point_runs(monkeypatch)
     s.header_run()
-    assert runs == [] and s.built == [] and s.jobs.submitted == []
-    # A Stop or a Start on a stack that has streamed meets the G25 gate first (it holds a new
-    # start point there whatever CDC does, and names its route); a Delete of a stack that never
-    # streamed meets the wait (a first Start in flight: tests/test_g129_coexisting_reload.py).
+    assert runs == [] and s.built == [] and s.jobs.submitted == [] and _toasts(s.ui) == []
+    # DELIBERATE v0.1.597 UPDATE: the click opens the Full Load step's Start dialog. A Stop or
+    # a Start on a stack that has streamed meets the G25 gate first as the step opens it (it
+    # holds a new start point there whatever CDC does: a toast naming its route, no dialog); a
+    # Delete of a stack that never streamed opens it with the wait and its confirm disabled (a
+    # first Start in flight: tests/test_g129_coexisting_reload.py).
+    dialog = _open_header_dialog(monkeypatch, s)
     block = new_start_point_block(s.state, engine)
     assert (block is None) is (kind == "delete")
-    expected = fl._CDC_OP_WAIT_START["delete"] if block is None else block[2]
-    assert _toasts(s.ui) == [expected]
+    if block is None:
+        assert dialog.opened == 1 and fl._CDC_OP_WAIT_START["delete"] in dialog.texts
+        assert dialog.start().enabled is False and dialog.notified == []
+        _confirm_dialog(dialog)
+    else:
+        assert dialog.opened == 0 and dialog.notified == [block[2]]
+    assert runs == [] and s.jobs.submitted == []
 
 
 # ---------------------------------------------------------------------------

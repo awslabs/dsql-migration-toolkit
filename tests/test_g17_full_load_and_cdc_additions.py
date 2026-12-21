@@ -2214,9 +2214,15 @@ def test_the_runner_records_baselines_for_the_migratable_tables_it_does_not_load
 
     from tests.test_ui_data_migration import _ScreenUi
 
+    class _Run:  # the screen's render (CDC discovery) imports it; never awaited here
+        @staticmethod
+        async def io_bound(fn, *a, **k):
+            return fn(*a, **k)
+
     ui = _ScreenUi()
     fake = types.ModuleType("nicegui")
     fake.ui = ui
+    fake.run = _Run
     monkeypatch.setitem(sys.modules, "nicegui", fake)
     sessions = SessionStore()
     session = sessions.get_or_create("s1")
@@ -2244,11 +2250,15 @@ def test_the_runner_records_baselines_for_the_migratable_tables_it_does_not_load
         return SimpleNamespace()
 
     jobs = _Jobs({})
-    _content, runner = dm.build_data_migration_screen(
+    content, _header_runner = dm.build_data_migration_screen(
         sessions, "s1", job_manager=jobs, eval_store=evals, migration_store=migrations,
         conv_store=convs, migrator_factory=_factory)
     state.set_cdc_stack_phase("absent", status=None)  # the CDC state is read (G25 gate)
-    runner()
+    # DELIBERATE v0.1.597 UPDATE: the page header now opens the Start dialog, so the run is
+    # the screen's runner() as the dialog's Confirm starts it.
+    from tests.test_g25_wire_r6b import _step_callbacks
+
+    _step_callbacks(monkeypatch, SimpleNamespace(content=content))["start_full_load"]()
     assert seen == [() if pg else ("app.b", "app.c")]
     assert len(jobs.submitted) == 1
 

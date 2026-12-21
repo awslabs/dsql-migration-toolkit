@@ -283,17 +283,28 @@ def test_a_header_run_during_a_start_in_flight_is_refused(monkeypatch, engine) -
     # page header's Run submit a load with cdc_coexisting=True while the Start came up.
     from dsql_migrator.core.models import MigrationJob
 
-    from tests.test_g25_wire_r6b import _record_new_start_point_runs, _screen, _toasts
+    from tests.test_g25_wire_r6b import (
+        _confirm_dialog,
+        _open_header_dialog,
+        _record_new_start_point_runs,
+        _screen,
+        _toasts,
+    )
 
     s = _screen(monkeypatch, engine, stack=NEVER_STARTED)
     s.jobs.jobs["cdc-1"] = MigrationJob(job_id="cdc-1", status="RUNNING")
     s.state.set_cdc_deploy_job_id("cdc-1", kind="start")
     runs = _record_new_start_point_runs(monkeypatch)
     s.header_run()
-    assert runs == [] and s.built == [] and s.jobs.submitted == []
-    # DELIBERATE G132 UPDATE: the refusal says to wait for the Start, not "CDC is streaming --
-    # Stop CDC first" (tests/test_g132_cdc_operation_waits.py).
-    assert _toasts(s.ui) == [fl._CDC_OP_WAIT_START["start"]]
+    assert runs == [] and s.built == [] and s.jobs.submitted == [] and _toasts(s.ui) == []
+    # DELIBERATE v0.1.597 UPDATE: the click opens the Full Load step's Start dialog, which
+    # shows the wait for the Start (G132: not "CDC is streaming -- Stop CDC first") with its
+    # confirm disabled; a click on it starts nothing.
+    dialog = _open_header_dialog(monkeypatch, s)
+    assert dialog.opened == 1 and fl._CDC_OP_WAIT_START["start"] in dialog.texts
+    assert dialog.start().enabled is False
+    _confirm_dialog(dialog)
+    assert runs == [] and s.jobs.submitted == [] and dialog.notified == []
 
 
 # ---------------------------------------------------------------------------

@@ -427,17 +427,23 @@ def test_under_cdc_the_dialog_forces_nothing_and_describes_no_append(monkeypatch
 
 # ---------------------------------------------------------------------------
 # Decision 2: the page-header Run goes through the Start dialog when the overlay is in play
+# (v0.1.597: always, when the migration type has a Full Load step)
 # ---------------------------------------------------------------------------
 
 
-def test_the_header_run_asks_for_the_dialog_only_when_the_overlay_is_in_play():
+def test_the_header_run_asks_for_the_dialog_with_a_full_load_step_or_the_overlay_in_play():
     import inspect
 
     from dsql_migrator.core.models import SourceInventory
 
     src = " ".join(inspect.getsource(dm.build_data_migration_screen).split())
     assert "return content, header_runner" in src
-    assert "if overlay_in_play(migration_state, _inventory()): migration_state.set_active_substep(\"full_load\") " \
+    # DELIBERATE v0.1.597 UPDATE: a type with a Full Load step always opens the dialog, first
+    # run included (tests/test_v597_header_opens_start_dialog.py); CDC only still asks for it
+    # only while the overlay is in play (a direct run would apply it undisclosed).
+    assert "if \"full_load\" in substeps_for_type(migration_state.migration_type) or " \
+           "overlay_in_play( migration_state, _inventory() ): " \
+           "migration_state.set_active_substep(\"full_load\") " \
            "migration_state.pending_full_load_confirm = True return" in src
     assert "migration_state.clear_exclusion_forced_replace() runner() return content, header_runner" in src
     inventory = SourceInventory(tables=[TableDef(name=PAGES, primary_key=["id"], columns=[

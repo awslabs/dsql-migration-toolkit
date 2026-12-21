@@ -6435,10 +6435,10 @@ def _log_full_load_triggers(
     enabled ones on the tables it appends to, each of which fires again on every row the
     load copies (the rows already hold what the source's triggers did), and, by name, every
     one on the tables it drops and recreates, which the DROP TABLE takes with nothing to
-    re-create it. The page header's Run, with no column exclusion in play, starts the load
-    with no dialog -- and repeats a Drop & reload the last Full Load dialog chose -- so this
-    line is its only warning; a run confirmed in the Start dialog logs it too, after the
-    dialog showed it.
+    re-create it. Every run logs it, a run confirmed in the Start dialog after the dialog
+    showed them (the page header's Start migration / Re-run migration opens that dialog on a
+    type with a Full Load step); for a CDC only header run, which opens none, it is the only
+    warning.
 
     Which tables are dropped (``replaces``) is read from the inputs the migrator is bound
     to, so a table the ledger step took out of ``replace_tables`` counts as appended to. A
@@ -7020,8 +7020,8 @@ def run_full_load(
         )
         raise
     # Only a run that passed its gate and its pre-load steps writes rows, so only it names
-    # the enabled target triggers those rows fire and the ones its DROP TABLEs take (the page
-    # header's Run opens no dialog). Read here, before the table loop drops anything.
+    # the enabled target triggers those rows fire and the ones its DROP TABLEs take (a CDC
+    # only header run opens no dialog). Read here, before the table loop drops anything.
     _log_full_load_triggers(inputs, migrator, table_names)
     # The table loop can ALSO abort at run level, before any chunk leaves PENDING: its
     # run-level DROP+recreate pre-pass raises there (traced live -- run_full_load ->

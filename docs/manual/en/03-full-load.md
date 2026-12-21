@@ -213,13 +213,10 @@ tables you ticked:
   tables*) with the `CREATE TRIGGER` of each, to run after the load (for Full load + CDC,
   at cut over, after CDC's final drain).
 
-The page header's **Start migration** (**Re-run migration** after the first run) opens no
-dialog unless a column exclusion is in play (a column excluded now, or by an earlier run),
-and it repeats a **Drop & reload** you last chose in a Full Load dialog. It writes the
-warning to the activity log instead: the enabled triggers it fires and, by name only, the
-triggers on the tables it drops and recreates, to re-create after the load (for Full load +
-CDC, at cut over, after CDC's final drain). For their `CREATE TRIGGER`, start the run from
-the Full Load step: its dialog lists them before anything is dropped.
+The page header's **Start migration** (**Re-run migration** after the first run) opens the
+same dialog on the Full Load step, with these lists. A **Drop & reload** counts only for the
+run whose dialog you confirm it in: a cancelled dialog drops nothing, and the next dialog
+starts on **Append** again.
 
 ---
 
@@ -299,7 +296,7 @@ slot again at its own snapshot point), then **Start CDC**.
 
 What each Full Load action does depends on the CDC state:
 
-| CDC state | New start point: **Start Full Load**, **Re-run Full Load**, **Re-run all tables**, the header's **Start migration** / **Re-run migration** | Original start point: **Retry unfinished tables**, **Reload specific tables**, a per-table **Reload**, **Change & reload** |
+| CDC state | New start point: **Start Full Load**, **Re-run Full Load**, **Re-run all tables**, the header's **Start migration** / **Re-run migration** (it opens the same dialog) | Original start point: **Retry unfinished tables**, **Reload specific tables**, a per-table **Reload**, **Change & reload** |
 |---|---|---|
 | Not streamed yet | Allowed | Allowed |
 | **Live** (streaming) | Disabled: *Stop CDC first (CDC step → Stop CDC), then Delete CDC infrastructure and deploy it again before a new Full Load.* | Disabled: Stop CDC first, run it, then Start CDC again. CDC continues from where it stopped, gapless only while the CDC topics still retain what the sink had not applied (their retention period on MSK). |
@@ -526,9 +523,10 @@ The table stays marked until one of two things clears the mark: a load that recr
 (a **Drop & reload**), or a Validation whose **CHECKSUM** comparison matches it and
 started after the table's last load ended. So a Retry or Reload that reads with one reader
 drops and reloads such a table whatever the Append / Drop & reload choice says (the dialog
-says why). A re-run of every table (**Re-run Full Load**, or **Re-run all tables**) drops
-and reloads such a table too, whatever the choice and the Reader shards setting: it takes
-a new start point, and CDC from that point never replays the changes made before it.
+says why). A re-run of every table (**Re-run Full Load**, **Re-run all tables**, or the page
+header's **Re-run migration**) drops and reloads such a table too, whatever the choice and
+the Reader shards setting: it takes a new start point, and CDC from that point never
+replays the changes made before it.
 
 A Start CDC, even one that streamed, does not end the refusals: the tool cannot tell from
 it whether CDC replayed the table. After a Start that never streamed (the worker refused

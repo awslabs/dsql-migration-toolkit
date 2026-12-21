@@ -7,13 +7,12 @@
   the tables it loads without recreating them, with the ``ALTER TABLE … DISABLE TRIGGER …``
   of each and when to enable them again (after the load; for Full load + CDC at cut over,
   after CDC's final drain), and the triggers a recreated table loses, with their
-  ``CREATE TRIGGER``; and (final review) that the page header's **Start migration** /
-  **Re-run migration** -- the button's real labels -- opens no dialog unless a column
-  exclusion is in play (one excluded now or by an earlier run), repeats the Drop & reload
-  last chosen in a Full Load dialog, and writes the warning to the activity log instead:
-  the enabled triggers it fires and, by name only, the triggers on the tables it drops, so
-  the manual points to the Full Load step's dialog for their ``CREATE TRIGGER``. No page
-  calls that button **Run**.
+  ``CREATE TRIGGER``; and (final review) the page header's **Start migration** /
+  **Re-run migration** -- the button's real labels. No page calls that button **Run**.
+  (v0.1.597, deliberate update: the header opens the same dialog on the Full Load step, and
+  a Drop & reload counts only for the run whose dialog confirmed it -- a cancelled dialog
+  drops nothing and the next one starts on Append. It used to say the header opened no
+  dialog unless a column exclusion was in play and repeated the last Drop & reload.)
 * Section 4.4's Triggers row says Start CDC's dialog warns about an enabled trigger on a
   captured table, with its ``DISABLE TRIGGER``, and Retry CDC writes the warning to the
   activity log. It stays the one row of that table that names ``DISABLE TRIGGER``.
@@ -146,7 +145,7 @@ def test_the_header_run_and_retry_cdc_write_the_warning_to_the_activity_log() ->
 
 
 def test_the_header_runs_line_names_the_triggers_on_a_table_it_drops(monkeypatch) -> None:
-    # Section 3.4: the job line names the enabled triggers it fires on a table it appends to
+    # The job line names the enabled triggers it fires on a table it appends to
     # (app.items) and, by name only (no CREATE TRIGGER), the trigger on a table it drops
     # (app.orders), with when to re-create it; with every table dropped, only the second.
     from dsql_migrator.core.models import TargetConnectionConfig
@@ -188,25 +187,24 @@ def test_the_header_runs_line_names_the_triggers_on_a_table_it_drops(monkeypatch
 
 
 def test_the_header_button_the_manual_names_is_the_one_the_step_shows() -> None:
-    # Its labels, the dialog rule and the repeated Drop & reload section 3.4 states.
-    from dsql_migrator.core.models import SourceInventory
-    from dsql_migrator.ui.data_migration import DataMigrationState, overlay_in_play
+    # Its labels, and (v0.1.597, deliberate update) the dialog rule section 3.4 states: every
+    # click on a type with a Full Load step opens the dialog
+    # (tests/test_v597_header_opens_start_dialog.py), and a Drop & reload counts only for the
+    # run whose dialog confirmed it.
+    from dsql_migrator.ui.data_migration import DataMigrationState
     from dsql_migrator.ui.workflow import StepStatus, WorkflowStep, step_run_label
 
     assert step_run_label(WorkflowStep.DATA_MIGRATION, StepStatus.NOT_STARTED) == "Start migration"
     assert step_run_label(WorkflowStep.DATA_MIGRATION, StepStatus.DONE) == "Re-run migration"
-    # No column excluded now: no dialog, unless an earlier run used the exclusion record.
-    state = DataMigrationState()
-    assert overlay_in_play(state, SourceInventory()) is False
-    state.mark_overlay_ledger_in_use()
-    assert overlay_in_play(state, SourceInventory()) is True
-    # A Drop & reload chosen in a dialog stays the run's choice for the header's direct run.
     state = DataMigrationState()
     state.set_tables_with_data(frozenset({"app.orders"}))
     state.set_reload_mode("drop")
+    state.clear_exclusion_forced_replace()  # a cancelled dialog
+    assert state.take_run_choice()[0] == frozenset()
+    state.set_reload_mode("drop")
+    state.confirm_exclusion_forced_replace()
     assert state.take_run_choice()[0] == {"app.orders"}
-    state.clear_exclusion_forced_replace()
-    assert state.take_run_choice()[0] == {"app.orders"}
+    assert state.take_run_choice()[0] == frozenset() and state.reload_mode == "append"
 
 
 # A bold **Run** as the page header's button: the button never reads that.
@@ -248,13 +246,9 @@ _SECTION_3_4 = {
         "with the `CREATE TRIGGER` of each, to run after the load (for Full load + CDC, at cut "
         "over, after CDC's final drain).",
         "The page header's **Start migration** (**Re-run migration** after the first run) "
-        "opens no dialog unless a column exclusion is in play (a column excluded now, or by "
-        "an earlier run), and it repeats a **Drop & reload** you last chose in a Full Load "
-        "dialog. It writes the warning to the activity log instead: the enabled triggers it "
-        "fires and, by name only, the triggers on the tables it drops and recreates, to "
-        "re-create after the load (for Full load + CDC, at cut over, after CDC's final drain). "
-        "For their `CREATE TRIGGER`, start the run from the Full Load step: its dialog lists "
-        "them before anything is dropped.",
+        "opens the same dialog on the Full Load step, with these lists. A **Drop & reload** "
+        "counts only for the run whose dialog you confirm it in: a cancelled dialog drops "
+        "nothing, and the next dialog starts on **Append** again.",
     ),
     "ko": (
         "**타깃 테이블의 트리거.**",
@@ -267,13 +261,10 @@ _SECTION_3_4 = {
         "주는 테이블)은 트리거를 잃습니다",
         "각각의 `CREATE TRIGGER`를 보여 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 "
         "드레인 후 cut over 시점에) 실행하세요.",
-        "페이지 헤더의 **Start migration**(첫 실행 뒤에는 **Re-run migration**)은 컬럼 제외가 "
-        "관련되지 않으면(지금 제외한 컬럼도, 이전 실행이 제외한 컬럼도 없으면) 대화 상자를 열지 "
-        "않으며, Full Load 대화 상자에서 마지막으로 고른 **Drop & reload**를 그대로 반복합니다. "
-        "대신 활동 로그에 경고를 남깁니다: 실행시킬 활성 트리거를 알려 주고, 삭제하고 다시 만드는 "
-        "테이블의 트리거는 이름만 알려 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 드레인 "
-        "후 cut over 시점에) 그 트리거를 다시 만드세요. 그 `CREATE TRIGGER`가 필요하면 Full Load "
-        "단계에서 실행을 시작하세요. 그 대화 상자는 아무것도 삭제하기 전에 트리거를 나열합니다.",
+        "페이지 헤더의 **Start migration**(첫 실행 뒤에는 **Re-run migration**)은 Full Load "
+        "단계에서 같은 대화 상자를 열고, 이 목록도 똑같이 보여 줍니다. **Drop & reload**는 그것을 "
+        "골라 확인한 대화 상자의 실행에만 적용됩니다: 취소한 대화 상자는 아무것도 삭제하지 않으며, "
+        "다음 대화 상자는 다시 **Append**로 시작합니다.",
     ),
     "ja": (
         "**ターゲットのテーブルのトリガー。**",
@@ -286,14 +277,10 @@ _SECTION_3_4 = {
         "テーブル) はトリガーを失います",
         "それぞれの `CREATE TRIGGER` を示すので、ロードが終わってから (Full load + CDC なら CDC の"
         "最終ドレインの後、カットオーバー時に) 実行してください。",
-        "ページヘッダーの **Start migration** (最初の実行の後は **Re-run migration**) は、列の"
-        "除外が関わらない (いま除外している列も、以前の実行が除外した列もない) ときはダイアログを"
-        "開かず、Full Load のダイアログで最後に選んだ **Drop & reload** をそのまま繰り返します。"
-        "代わりに警告をアクティビティログに書き込みます: 起動させる有効なトリガーを示し、削除して"
-        "作り直すテーブルのトリガーは名前だけを示すので、ロードが終わってから (Full load + CDC "
-        "なら CDC の最終ドレインの後、カットオーバー時に) そのトリガーを作り直してください。その "
-        "`CREATE TRIGGER` が必要なら、Full Load ステップから実行を開始してください。そのダイアログ"
-        "は、何かを削除する前にトリガーを一覧します。",
+        "ページヘッダーの **Start migration** (最初の実行の後は **Re-run migration**) は、"
+        "Full Load ステップで同じダイアログを開き、これらの一覧も同じように示します。"
+        "**Drop & reload** は、それを選んで確認したダイアログの実行にだけ適用されます: "
+        "キャンセルしたダイアログは何も削除せず、次のダイアログはまた **Append** で始まります。",
     ),
 }
 

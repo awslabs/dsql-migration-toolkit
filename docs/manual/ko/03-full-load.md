@@ -191,13 +191,10 @@ Aurora DSQL은 인덱스를 각각 백그라운드에서 빌드합니다. Full L
   `CREATE TRIGGER`를 보여 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 드레인 후 cut over
   시점에) 실행하세요.
 
-페이지 헤더의 **Start migration**(첫 실행 뒤에는 **Re-run migration**)은 컬럼 제외가 관련되지
-않으면(지금 제외한 컬럼도, 이전 실행이 제외한 컬럼도 없으면) 대화 상자를 열지 않으며, Full Load 대화
-상자에서 마지막으로 고른 **Drop & reload**를 그대로 반복합니다. 대신 활동 로그에 경고를 남깁니다:
-실행시킬 활성 트리거를 알려 주고, 삭제하고 다시 만드는 테이블의 트리거는 이름만 알려 주니, 적재가
-끝난 뒤에(Full load + CDC라면 CDC의 최종 드레인 후 cut over 시점에) 그 트리거를 다시 만드세요. 그
-`CREATE TRIGGER`가 필요하면 Full Load 단계에서 실행을 시작하세요. 그 대화 상자는 아무것도 삭제하기
-전에 트리거를 나열합니다.
+페이지 헤더의 **Start migration**(첫 실행 뒤에는 **Re-run migration**)은 Full Load 단계에서 같은
+대화 상자를 열고, 이 목록도 똑같이 보여 줍니다. **Drop & reload**는 그것을 골라 확인한 대화 상자의
+실행에만 적용됩니다: 취소한 대화 상자는 아무것도 삭제하지 않으며, 다음 대화 상자는 다시
+**Append**로 시작합니다.
 
 ---
 
@@ -266,7 +263,7 @@ Start를 롤백한 스택 — 에서는 새 워터마크를 가져가는 모든 
 
 Full Load 작업이 어떻게 되는지는 CDC 상태에 따라 다릅니다:
 
-| CDC 상태 | 새 시작 지점: **Start Full Load**, **Re-run Full Load**, **Re-run all tables**, 헤더의 **Start migration** / **Re-run migration** | 원래 시작 지점: **Retry unfinished tables**, **Reload specific tables**, 테이블별 **Reload**, **Change & reload** |
+| CDC 상태 | 새 시작 지점: **Start Full Load**, **Re-run Full Load**, **Re-run all tables**, 헤더의 **Start migration** / **Re-run migration**(같은 대화 상자를 엶) | 원래 시작 지점: **Retry unfinished tables**, **Reload specific tables**, 테이블별 **Reload**, **Change & reload** |
 |---|---|---|
 | 아직 스트리밍한 적 없음 | 허용 | 허용 |
 | **살아 있음**(스트리밍 중) | 비활성: *Stop CDC first (CDC step → Stop CDC), then Delete CDC infrastructure and deploy it again before a new Full Load.* | 비활성: 먼저 Stop CDC를 하고 그 작업을 실행한 뒤 Start CDC를 다시 하세요. CDC는 멈춘 곳에서 이어 가며, 싱크가 적용하지 않은 변경을 CDC 토픽이 아직 보존하는 동안(MSK에서의 보존 기간)만 빈틈이 없습니다. |
@@ -466,8 +463,9 @@ UPDATE와 DELETE 없이 그대로 둡니다. Full load + CDC에서 로드 후에
 테이블의 표시는 두 가지 중 하나로 지워집니다: 그 테이블을 다시 만드는 적재(**Drop & reload**), 또는
 그 테이블의 마지막 적재가 끝난 뒤 시작된 Validation의 **CHECKSUM** 비교가 일치하는 경우입니다.
 그래서 리더 하나로 읽는 Retry나 Reload는 그런 테이블을, Append / Drop & reload 선택과 관계없이 삭제
-후 다시 적재합니다(대화 상자가 이유를 표시). 모든 테이블의 재실행(**Re-run Full Load** 또는 **Re-run
-all tables**)도 선택이나 Reader shards 설정과 관계없이 그런 테이블을 삭제 후 다시 적재합니다:
+후 다시 적재합니다(대화 상자가 이유를 표시). 모든 테이블의 재실행(**Re-run Full Load**, **Re-run all
+tables** 또는 페이지 헤더의 **Re-run migration**)도 선택이나 Reader shards 설정과 관계없이 그런
+테이블을 삭제 후 다시 적재합니다:
 재실행은 새 시작 지점을 잡고, 그 지점부터의 CDC는 그 전에 일어난 변경을 재생하지 않기 때문입니다.
 
 Start CDC는 스트리밍했더라도 거부를 끝내지 않습니다: 도구는 그것만으로 CDC가 테이블을 재생했는지 알

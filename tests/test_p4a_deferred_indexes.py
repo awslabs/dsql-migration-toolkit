@@ -1261,9 +1261,11 @@ def test_the_retry_route_passes_index_only_and_never_drops_those_tables(monkeypa
     job = _job("FAILED", [_c("app.a", "FAILED"), _c("app.b", indexes_pending=True)],
                counts={"app.a": 1, "app.b": 1})
     s, retry, calls = _retry_route(monkeypatch, job=job, selected=["app.a", "app.b"])
-    # The dialog's Drop & reload choice covers every table holding rows ...
+    # The dialog's Drop & reload choice covers every table holding rows ... (v0.1.597: and
+    # counts once its confirm hands it to the retry, as the dialog's Confirm does).
     s.state.set_tables_with_data(frozenset({"app.a", "app.b"}))
     s.state.set_reload_mode("drop")
+    s.state.confirm_exclusion_forced_replace()
     retry(["app.a", "app.b"], index_only=["app.b", "app.c"])
     ((_prior, tables, kw),) = calls
     assert tables == ["app.a", "app.b"]

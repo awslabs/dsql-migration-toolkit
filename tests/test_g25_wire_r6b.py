@@ -20,6 +20,11 @@ re-applied the old sink tail over the reload while the source skipped the change
 * Retry unfinished tables, Reload specific tables and the per-table Reload keep the original
   start point (the retry engine) and are not gated.
 
+v0.1.597 (deliberate rework): the page header's click no longer runs the load on a type with a
+Full Load step; it asks that step for its Start dialog (``pending_full_load_confirm``), whose
+open refuses before any probe, with the same toast, and whose Confirm is the run. The header
+cases below follow the click through that dialog.
+
 Each stack state comes from the REAL stack-phase probe over one describe of the cdc-stack.
 Doubles only: no AWS, no source, no Aurora DSQL.
 """
@@ -96,6 +101,8 @@ def _screen(monkeypatch, engine, *, job=None, status=StepStatus.NOT_STARTED, sta
     with target DDL), its cdc-stack probed into ``stack`` ("absent", or a fl-r6 stack)."""
     import sys
     import types
+
+    import nicegui.context  # noqa: F401 - the real one, before the swap below (the dialog's)
 
     from dsql_migrator.core.models import (
         AssessmentReport,
@@ -194,6 +201,62 @@ def _toasts(ui) -> "list[str]":
     return [text for text, _kw in ui.notified]
 
 
+def _open_header_dialog(monkeypatch, s, *, rows=()):
+    """After a page header click on screen ``s``: render its REAL Full Load step as its content
+    does (the same state, job manager, session and callbacks, so the dialog's Confirm runs the
+    screen's own ``start_full_load`` -> ``runner()``) on a dialog double, and run the Start
+    dialog the click asked for. ``rows`` hold rows on the target (every table exists with key
+    ``id``; no trigger). Returns the dialog double: its toasts are ``notified``, ``opened``
+    counts the dialogs it opened."""
+    import asyncio
+    import sys
+
+    from dsql_migrator.ui import data_migration as dm
+    from dsql_migrator.ui.data_migration import _full_load_ui as fl
+
+    from tests.test_g25_fl_r6 import _Ui
+    from tests.test_ui_data_migration import _StubConnector
+
+    captured: dict = {}
+    monkeypatch.setattr(dm, "_render_full_load_step",
+                        lambda *a, **kw: captured.update(args=a, kw=kw))
+    s.content(lambda: None)
+    assert captured, "the Full Load step was not rendered"
+
+    class _Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    # _screen swapped in a fake nicegui module: hand it the real context, whose client the
+    # dialog enters.
+    context = sys.modules["nicegui.context"].context
+    monkeypatch.setattr(sys.modules["nicegui"], "context", context, raising=False)
+    monkeypatch.setattr(type(context), "client", property(lambda _self: _Client()),
+                        raising=False)
+    monkeypatch.setattr(fl, "DsqlConnector", lambda *a, **k: _StubConnector())
+    monkeypatch.setattr(fl, "tables_with_rows",
+                        lambda names, **_k: [n for n in names if n in rows])
+    monkeypatch.setattr(fl, "target_primary_keys",
+                        lambda names, **_k: {n: ["id"] for n in names})
+    monkeypatch.setattr(fl, "tables_present", lambda names, **_k: list(names))
+    monkeypatch.setattr(fl, "target_triggers", lambda names, **_k: {})
+    ui = _Ui()
+    fl._render_full_load_step(ui, *captured["args"][1:], **captured["kw"])
+    for pending in ui.pending:
+        asyncio.run(pending)
+    return ui
+
+
+def _confirm_dialog(ui) -> None:
+    """Click the open Start dialog's confirm: the last button drawn, after its Cancel."""
+    (cancel, _close), (_label, confirm) = ui.handlers[-2:]
+    assert cancel == "Cancel", ui.handlers
+    confirm()
+
+
 # ---------------------------------------------------------------------------
 # 1. A stack that has streamed: refused before anything changes, from every entry point
 # ---------------------------------------------------------------------------
@@ -214,18 +277,27 @@ def test_a_new_start_point_on_a_streamed_stack_is_refused_before_any_chunk_or_ca
     s = _screen(monkeypatch, engine, job=job, status=status, stack=STREAMED[stack])
     runs = _record_new_start_point_runs(monkeypatch)
     if entry == "page header Run":
+        _step_callbacks(monkeypatch, s)  # the screen as it shows before the click
         before = get_status(s.session.workflow, WorkflowStep.FULL_LOAD)
+        # v0.1.597: the click asks for the Start dialog and starts nothing; the step's open of
+        # that dialog refuses, before any probe, with the toast its disabled action gets.
         s.header_run()
+        assert s.state.pending_full_load_confirm is True and _toasts(s.ui) == []
+        dialog = _open_header_dialog(monkeypatch, s)
+        assert dialog.opened == 0
+        toasts = list(dialog.notified)
     else:
         # A Confirm reached runner() although its own re-check passed (the CDC state can
         # change in between): runner() refuses on its own.
         callbacks = _step_callbacks(monkeypatch, s)
         before = get_status(s.session.workflow, WorkflowStep.FULL_LOAD)
         callbacks["start_full_load"]()
+        assert s.built == [] and s.ui.notified[0][1].get("type") == "warning"
+        toasts = _toasts(s.ui)
     line = new_start_point_block(s.state, engine)[2]
-    # Nothing submitted, no migrator built: no chunk seeded, no watermark captured, no slot.
-    assert s.jobs.submitted == [] and s.built == [] and runs == []
-    assert _toasts(s.ui) == [line] and s.ui.notified[0][1].get("type") == "warning"
+    # Nothing submitted, no run: no chunk seeded, no watermark captured, no slot.
+    assert s.jobs.submitted == [] and runs == []
+    assert toasts == [line]
     assert len(line) <= 300
     # Nothing changed: the record, the step, no red "Migration failed".
     assert s.state.job_id == ("job-1" if job is not None else None)
@@ -235,16 +307,21 @@ def test_a_new_start_point_on_a_streamed_stack_is_refused_before_any_chunk_or_ca
 
 @pytest.mark.parametrize("engine", [MY, PG])
 def test_a_header_run_on_an_unread_stack_waits_for_the_read(monkeypatch, engine) -> None:
-    # The step's own Start waits for the CDC state to be read (round 6); so does the header.
+    # The step's own Start waits for the CDC state to be read (round 6); so does the header
+    # (v0.1.597: when the step opens the dialog the click asked for).
     s = _screen(monkeypatch, engine, job=_loaded(), status=StepStatus.DONE, stack=None)
+    runs = _record_new_start_point_runs(monkeypatch)
     s.header_run()
-    assert s.jobs.submitted == [] and s.built == []
-    assert _toasts(s.ui) == [new_start_point_block(s.state, engine)[2]]
-    assert "Re-check CDC state" in _toasts(s.ui)[0]
+    assert s.state.pending_full_load_confirm is True and _toasts(s.ui) == []
+    dialog = _open_header_dialog(monkeypatch, s)
+    assert dialog.opened == 0 and s.jobs.submitted == [] and runs == []
+    assert dialog.notified == [new_start_point_block(s.state, engine)[2]]
+    assert "Re-check CDC state" in dialog.notified[0]
 
 
 # ---------------------------------------------------------------------------
-# 2. A stack that never streamed: the header Run runs, and hands the engine the gate
+# 2. A stack that never streamed: the header Run runs (through the Start dialog it opens,
+#    v0.1.597), and hands the engine the gate
 # ---------------------------------------------------------------------------
 
 
@@ -261,8 +338,12 @@ def test_a_header_run_on_a_stack_that_never_streamed_runs_with_the_gate(
                 jobs=_RunningJobs({"job-1": job} if job is not None else {}))
     runs = _record_new_start_point_runs(monkeypatch)
     s.header_run()
+    assert runs == [] and s.state.pending_full_load_confirm is True
+    dialog = _open_header_dialog(monkeypatch, s)
+    assert dialog.opened == 1
+    _confirm_dialog(dialog)
     ((tables, kwargs),) = runs
-    assert tables == NAMES and len(s.built) == 1 and _toasts(s.ui) == []
+    assert tables == NAMES and _toasts(s.ui) == [] and dialog.notified == []
     assert s.state.job_id == "job-2"
     assert get_status(s.session.workflow, WorkflowStep.FULL_LOAD) is StepStatus.IN_PROGRESS
     gate = kwargs["start_point_refusal"]
@@ -300,8 +381,11 @@ def test_the_engine_refuses_a_header_run_whose_stack_streamed_after_the_click(
     s = _screen(monkeypatch, engine, stack=NEVER_STARTED, jobs=manager, migrator=migrator)
     holder["state"] = s.state
     s.header_run()
+    # v0.1.597: the click opens the Start dialog; its Confirm submits the run.
+    dialog = _open_header_dialog(monkeypatch, s)
+    _confirm_dialog(dialog)
     job_id = s.state.job_id
-    assert job_id is not None and _toasts(s.ui) == []  # the click's check passed
+    assert job_id is not None and _toasts(s.ui) == [] and dialog.notified == []  # checks passed
     assert manager.wait(job_id, timeout=5.0)
     job = manager.get_status(job_id)
     assert job.status == "FAILED" and job.chunks == [] and job.watermark is None

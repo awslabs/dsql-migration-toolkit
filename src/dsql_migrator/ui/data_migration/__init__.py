@@ -767,8 +767,9 @@ def build_data_migration_screen(
         # streamed, or rolled back a Start, it waits for new CDC topics (and, while that
         # state is not read yet, for the read): refused here, before anything changes, with
         # the toast a click on the step's disabled action gets -- the page header's direct
-        # Run reaches this without that button or the Start dialog. The engine re-reads the
-        # gate on the job thread (start_point_refusal below).
+        # Run (CDC only; on a type with a Full Load step it opens the Start dialog) reaches
+        # this without that button or the dialog. The engine re-reads the gate on the job
+        # thread (start_point_refusal below).
         _engine = session_source_type(session)
         _start_point_block = new_start_point_block(migration_state, _engine)
         if _start_point_block is not None:
@@ -2181,9 +2182,10 @@ def build_data_migration_screen(
                 # Consume the Start dialog's confirmed forced set and pin whatever happens
                 # next (they are re-derived at every probe).
                 taken_replace, retry_disclosed = migration_state.take_run_choice()
-                # Carry the run-wide reload choice onto the retry: if the user chose
-                # "Drop & reload", a table being retried must be recreated on the
-                # RE-run too, not left to skip-existing over the stale rows --
+                # Carry the reload choice of the dialog that confirmed this retry onto it
+                # (an unconfirmed take appends): if the user chose "Drop & reload", a table
+                # being retried must be recreated on the RE-run too, not left to
+                # skip-existing over the stale rows --
                 # otherwise a retry reports "0 new + N already there" over data that
                 # was never refreshed (e.g. after a first-run DROP failed on a
                 # dependent view). ``replace_targets`` already encodes the choice
@@ -3393,12 +3395,18 @@ def build_data_migration_screen(
                     )
 
     def header_runner() -> None:
-        """The page header's Run. With exclusions or ledger records in play, the run goes
-        through the Start dialog -- it discloses the one-way DROP NOT NULL, the dropped
-        DEFAULTs and any forced Drop & reload before anything happens -- so this only asks
-        the Full Load step to open it. Otherwise it runs directly, as before."""
+        """The page header's Start migration / Re-run migration. When the migration type has
+        a Full Load step it only asks that step to open its Start dialog, first run included,
+        as the step's own Start Full Load does: the run gets the same Append / Drop & reload
+        choice, forced reloads (a table read in parts, the column-exclusion overlay's), new
+        CDC start point line and trigger lists, and the dialog discloses the one-way DROP NOT
+        NULL and the dropped DEFAULTs before anything happens. CDC only has no such step: it
+        runs directly, and asks for the dialog only while column exclusions or ledger records
+        are in play, as before (a direct run would apply that overlay undisclosed)."""
         classify_restored_exclusions(migration_state, job_manager)
-        if overlay_in_play(migration_state, _inventory()):
+        if "full_load" in substeps_for_type(migration_state.migration_type) or overlay_in_play(
+            migration_state, _inventory()
+        ):
             migration_state.set_active_substep("full_load")
             migration_state.pending_full_load_confirm = True
             return

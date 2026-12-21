@@ -258,9 +258,12 @@ def test_the_forced_set_joins_the_replace_set_and_is_consumed_alone():
     assert state.replace_targets == frozenset({"b"})  # append mode: only the forced one
     state.set_reload_mode("drop")
     assert state.replace_targets == frozenset({"a", "b"})
-    # Unconfirmed (a dialog lost to a reload or disconnect): the forced set is dropped.
-    assert state.take_replace_targets() == frozenset({"a"})
-    assert state.exclusion_forced_replace == {}
+    # Unconfirmed (a dialog lost to a reload or disconnect): the forced set is dropped, and
+    # (DELIBERATE v0.1.597 UPDATE) so is the Drop & reload choice: it counts only for the run
+    # its dialog confirmed, so the take appends and the choice goes back to append.
+    assert state.take_replace_targets() == frozenset()
+    assert state.exclusion_forced_replace == {} and state.reload_mode == "append"
+    state.set_reload_mode("drop")
     state.set_exclusion_forced_replace({"b": "needs Drop & reload"})
     state.confirm_exclusion_forced_replace()
     assert state.take_replace_targets() == frozenset({"a", "b"})
