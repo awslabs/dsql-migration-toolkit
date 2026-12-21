@@ -351,14 +351,18 @@ def test_the_mysql_57_line_names_the_nonzero_range(language: str) -> None:
     assert "`WHERE`" in line and "`v <> 0`" in line and "NOT" not in line, language
 
 
-def test_a_string_alias_after_a_json_path_is_written_into_the_path() -> None:
-    # Not a parse error: the alias joins the path ('$.aa'), graded Review needed through the
-    # JSON-path note (a path computed at run time). The same with Evaluation's types.
+def test_a_string_alias_after_a_json_path_is_an_alias_since_v0_1_597() -> None:
+    """The fact the known issue was pinned to, fixed in v0.1.597: the string after the path
+    is the alias, as with AS, Automatic (it joined the path, '$.a' || 'a', Review needed). The
+    same with Evaluation's types. The v0.1.595 entry stays as released (history); its
+    known-issue text is pinned below."""
     for kwargs in ({}, {"column_types": _typed(("attrs", "json"))}):
         result = _convert("SELECT id, attrs->>'$.a' 'a' FROM t", **kwargs)
-        assert "'$.a' || 'a'" in result.converted_sql
-        assert result.classification is Classification.MANUAL
-        assert [w.code for w in result.warnings] == ["MYSQL_SEMANTICS"]
+        with_as = _convert("SELECT id, attrs->>'$.a' AS 'a' FROM t", **kwargs)
+        assert "||" not in result.converted_sql
+        assert result.converted_sql == with_as.converted_sql
+        assert result.classification is Classification.AUTO
+        assert result.warnings == []
 
 
 @pytest.mark.parametrize("language", LANGUAGES)

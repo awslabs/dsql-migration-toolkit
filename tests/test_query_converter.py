@@ -1658,13 +1658,17 @@ def test_mysql_adjacent_strings_are_one_literal(sql: str, expected: str) -> None
     assert result.warnings == []
 
 
-def test_mysql_string_after_a_temporal_literal_and_escape_unchanged() -> None:
-    # DATE '...' takes one string: the next is an alias in MySQL, refused as before (not
-    # joined into DATE '2024-01-01d').
-    for sql in ("SELECT DATE '2024-01-01' 'd'", "SELECT TIMESTAMP '2024-01-01 10:00:00' 'd'"):
+def test_mysql_string_after_a_temporal_literal_is_its_alias_and_escape_unchanged() -> None:
+    # DATE '...' takes one string: the next is an alias in MySQL, read so (v0.1.597; it was a
+    # parse error), never joined into DATE '2024-01-01d'.
+    for sql, written in (
+        ("SELECT DATE '2024-01-01' 'd'", "SELECT CAST('2024-01-01' AS DATE) AS \"d\""),
+        ("SELECT TIMESTAMP '2024-01-01 10:00:00' 'd'",
+         "SELECT CAST('2024-01-01 10:00:00' AS TIMESTAMP) AS \"d\""),
+    ):
         result = _convert_as("mysql", sql)
-        assert result.converted_sql is None
-        assert [w.code for w in result.warnings] == ["PARSE_ERROR"]
+        assert result.converted_sql == written
+        assert result.classification is Classification.AUTO
     # A CONCAT call and an ESCAPE are not adjacent strings.
     assert _convert_as("mysql", "SELECT CONCAT('a', 'b')").converted_sql == "SELECT 'a' || 'b'"
     escaped = _convert_as("mysql", "SELECT * FROM t WHERE a LIKE 'a|_b' ESCAPE '|'")
@@ -1673,19 +1677,22 @@ def test_mysql_string_after_a_temporal_literal_and_escape_unchanged() -> None:
 
 
 @pytest.mark.parametrize(
-    ("sql", "joined"),
+    ("sql", "joined", "alias"),
     [
-        ("SELECT id, attrs->>'$.color' 'color' FROM products", "colorcolor"),
-        ("SELECT id, attrs->'$.size' \"size\" FROM products", "sizesize"),
+        ("SELECT id, attrs->>'$.color' 'color' FROM products", "colorcolor", ' AS "color"'),
+        ("SELECT id, attrs->'$.size' \"size\" FROM products", "sizesize", ' AS "size"'),
     ],
 )
-def test_mysql_string_after_a_json_path_is_not_joined_into_it(sql: str, joined: str) -> None:
+def test_mysql_string_after_a_json_path_is_not_joined_into_it(
+    sql: str, joined: str, alias: str
+) -> None:
     # MySQL's -> / ->> take one string: the next is the column's alias. Joined, the path was
     # '$.colorcolor' (NULL on every row), the alias lost, graded Automatic. Left unjoined it
-    # is Review needed, as before the join.
+    # was the path '$.color' || 'color' (Review needed); since v0.1.597 it is the alias.
     result = _convert_as("mysql", sql)
     assert joined not in (result.converted_sql or "")
-    assert result.classification is not Classification.AUTO
+    assert "||" not in result.converted_sql and result.converted_sql.endswith(f"{alias} FROM products")
+    assert result.classification is Classification.AUTO
 
 
 def test_mysql_string_after_collate_or_an_alias_is_not_joined_into_it() -> None:

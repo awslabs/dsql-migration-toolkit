@@ -3645,13 +3645,16 @@ class _SavepointStatements:
 
 
 # Where MySQL's grammar reads exactly one quoted string, not a run of them: a typed temporal
-# literal (DATE '...', TIME '...', TIMESTAMP '...'), a JSON path (col->'$.a', col->>'$.a'),
-# a collation name (COLLATE '...') and an alias (AS '...'). A string after that one is the
-# column's alias (SELECT attrs->>'$.color' 'color') or a syntax error, never more of it.
-_ONE_STRING_TOKENS = (
+# literal (DATE '...', TIME '...', TIMESTAMP '...' -- sqlglot's MySQL tokenizer gives
+# TIMESTAMP as TIMESTAMPTZ; DATETIME '...' is no literal in MySQL), a JSON path
+# (col->'$.a', col->>'$.a'), a collation name (COLLATE '...') and an alias (AS '...'). A
+# string after that one is the column's alias (SELECT attrs->>'$.color' 'color') or a syntax
+# error, never more of it. The first two are operands, which the parser reads alone too.
+_ONE_STRING_OPERANDS = (
     TokenType.DATE, TokenType.TIME, TokenType.TIMESTAMP, TokenType.TIMESTAMPTZ,
-    TokenType.ARROW, TokenType.DARROW, TokenType.COLLATE, TokenType.ALIAS,
+    TokenType.ARROW, TokenType.DARROW,
 )
+_ONE_STRING_TOKENS = (*_ONE_STRING_OPERANDS, TokenType.COLLATE, TokenType.ALIAS)
 
 
 def _joined_adjacent_strings(tokens: list) -> list:
@@ -3663,7 +3666,7 @@ def _joined_adjacent_strings(tokens: list) -> list:
     ``"01"``. A string after one MySQL reads alone (see :data:`_ONE_STRING_TOKENS`) is left
     alone too: MySQL reads ``attrs->>'$.color' 'color'`` as the path ``'$.color'`` and the
     alias ``color``. Joined, it was the path ``'$.colorcolor'``, graded Automatic; left alone,
-    sqlglot's CONCAT of the two is a path computed at run time, so Review needed."""
+    the parser reads the second as the alias (``_MySqlQueryDialect.Parser._parse_primary``)."""
     out: list = []
     for token in tokens:
         prev = out[-1] if out else None
@@ -3710,6 +3713,23 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
                 ("LEVEL", "READ", "UNCOMMITTED"),
             ),
         }
+
+        def _parse_primary(self) -> "Optional[exp.Expression]":
+            """The one string after a JSON path operator or a typed temporal literal's keyword
+            (:data:`_ONE_STRING_OPERANDS`), not a CONCAT of it and the string after it, which
+            MySQL reads as the column's alias (or refuses): ``attrs->>'$.color' 'color'`` is
+            the path ``'$.color'`` aliased ``color``, ``DATE '2024-01-01' 'd'`` the date
+            aliased ``d``. sqlglot joined the two: the path ``'$.color' || 'color'``, computed
+            at run time (Review needed, the alias lost), and the literal a parse error."""
+            if (
+                self._prev is not None
+                and self._prev.token_type in _ONE_STRING_OPERANDS
+                and self._curr is not None
+                and self._curr.token_type is TokenType.STRING
+            ):
+                self._advance()
+                return self.PRIMARY_PARSERS[TokenType.STRING](self, self._prev)
+            return super()._parse_primary()
 
         def _parse_select(self, *args: Any, **kwargs: Any) -> "Optional[exp.Expression]":
             """No query that starts with FROM, which MySQL has none of (sqlglot reads DuckDB's

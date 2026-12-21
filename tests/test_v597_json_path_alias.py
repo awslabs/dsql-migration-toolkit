@@ -1,0 +1,101 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""v0.1.597 step 12: a MySQL string alias after a JSON path or a DATE / TIME / TIMESTAMP literal
+is read as the alias.
+
+MySQL's ``->`` / ``->>`` and its typed temporal literals take exactly one quoted string; a
+string after it is the column's alias (MySQL 8.0 and 5.7: ``SELECT attrs->>'$.a' 'a'`` returns
+a column ``a``, and so do ``DATE '2024-01-01' 'd'``, ``TIME '10:00' 'x'`` and ``TIMESTAMP
+'2024-01-01 10:00:00' 't'``). sqlglot's parser joined the two strings into one CONCAT: the path
+``'$.a' || 'a'``, computed at run time, so Review needed with the alias lost; and for a typed
+literal a parse error. sqlglot's MySQL tokenizer gives TIMESTAMP as TIMESTAMPTZ. ``DATETIME
+'...'`` is no typed literal in MySQL (8.0 refuses it: 1054 alone, 1064 with an alias), so it
+is not read so here either.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from dsql_migrator.core.models import Classification, SourceType
+from dsql_migrator.core.query_converter import QueryConverter
+
+AUTO = Classification.AUTO
+
+_TYPED = (("t", (("id", "int"), ("attrs", "json"), ("name", "varchar(10)"))),)
+
+
+def _convert(sql: str, *, typed: bool):
+    return QueryConverter(
+        source_type=SourceType.MYSQL, column_types=_TYPED if typed else ()
+    ).convert(sql)
+
+
+# (the statement with a string alias, the same with AS)
+_ALIASED = [
+    ("SELECT id, attrs->>'$.a' 'a' FROM t", "SELECT id, attrs->>'$.a' AS 'a' FROM t"),
+    ("SELECT id, attrs->'$.a' 'a' FROM t", "SELECT id, attrs->'$.a' AS 'a' FROM t"),
+    ("SELECT id, attrs->'$.a' \"a\" FROM t", "SELECT id, attrs->'$.a' AS \"a\" FROM t"),
+    ("SELECT attrs->>'$.a' 'a', id FROM t", "SELECT attrs->>'$.a' AS 'a', id FROM t"),
+    ("SELECT DATE '2024-01-01' 'd'", "SELECT DATE '2024-01-01' AS 'd'"),
+    ("SELECT TIME '10:00' 'x'", "SELECT TIME '10:00' AS 'x'"),
+    ("SELECT TIMESTAMP '2024-01-01 10:00:00' 't'", "SELECT TIMESTAMP '2024-01-01 10:00:00' AS 't'"),
+]
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["untyped", "typed"])
+@pytest.mark.parametrize(("sql", "with_as"), _ALIASED, ids=[sql for sql, _ in _ALIASED])
+def test_a_string_after_a_json_path_or_a_temporal_literal_is_its_alias(
+    sql: str, with_as: str, typed: bool
+) -> None:
+    result = _convert(sql, typed=typed)
+    expected = _convert(with_as, typed=typed)
+    assert expected.classification is AUTO and expected.warnings == []
+    assert result.converted_sql == expected.converted_sql
+    assert result.classification is AUTO
+    assert result.warnings == []
+
+
+def test_the_aliased_forms_read_as_written() -> None:
+    assert _convert("SELECT id, attrs->'$.a' 'a' FROM t", typed=True).converted_sql == (
+        "SELECT id, JSON_EXTRACT_PATH(attrs, 'a') AS \"a\" FROM t"
+    )
+    assert _convert("SELECT DATE '2024-01-01' 'd'", typed=False).converted_sql == (
+        "SELECT CAST('2024-01-01' AS DATE) AS \"d\""
+    )
+    assert _convert("SELECT TIMESTAMP '2024-01-01 10:00:00' 't'", typed=False).converted_sql == (
+        "SELECT CAST('2024-01-01 10:00:00' AS TIMESTAMP) AS \"t\""
+    )
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["untyped", "typed"])
+def test_a_string_alias_where_mysql_refuses_one_is_refused(typed: bool) -> None:
+    # MySQL refuses a string after the path in a WHERE (1064): no alias there.
+    result = _convert("SELECT id FROM t WHERE attrs->>'$.a' 'a' = 'x'", typed=typed)
+    assert result.converted_sql is None
+    assert [w.code for w in result.warnings] == ["PARSE_ERROR"]
+
+
+def test_adjacent_strings_elsewhere_are_still_one_string() -> None:
+    # Guards: quoted strings next to each other anywhere else are the one string MySQL reads.
+    assert _convert("SELECT id FROM t WHERE name = 'a' 'b'", typed=True).converted_sql == (
+        "SELECT id FROM t WHERE name = 'ab'"
+    )
+    assert _convert(
+        "SELECT id FROM t WHERE DATE '2024-01-01' = '2024-01-' '01'", typed=True
+    ).converted_sql == "SELECT id FROM t WHERE CAST('2024-01-01' AS DATE) = '2024-01-01'"
+    # A path in parentheses was read with its alias already.
+    assert _convert("SELECT (attrs->'$.a') 'a' FROM t", typed=True).converted_sql == (
+        "SELECT (JSON_EXTRACT_PATH(attrs, 'a')) AS \"a\" FROM t"
+    )
+
+
+def test_a_postgresql_source_is_untouched() -> None:
+    # PostgreSQL's -> takes an expression; 'a' 'b' on one line is its syntax error, and a
+    # DATE '...' literal stays as it is.
+    pg = QueryConverter(source_type=SourceType.POSTGRES)
+    assert pg.convert("SELECT DATE '2024-01-01' AS d").converted_sql == (
+        "SELECT CAST('2024-01-01' AS DATE) AS d"
+    )
+    assert [w.code for w in pg.convert("SELECT DATE '2024-01-01' 'd'").warnings] == ["PARSE_ERROR"]
