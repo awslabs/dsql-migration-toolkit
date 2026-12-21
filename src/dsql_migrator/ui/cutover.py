@@ -8,8 +8,10 @@ source database to Aurora DSQL is the operator's act. :func:`build_cutover_scree
 runbook the last Validation verdict releases (or what holds it), records the operator's
 acknowledgement, and runs the runbook's actions in the background: the identity-sequence sync
 (:func:`_run_cutover_identity_sync`), the foreign-key pass a CDC migration defers to cut over
-(:func:`_run_cutover_foreign_keys`), and the restore of the DEFAULTs the column exclusions
-dropped (:func:`_run_cutover_default_restore`). The three CDC gates (dead-letter, REPLICA
+(:func:`_run_cutover_foreign_keys`), the restore of the DEFAULTs the column exclusions
+dropped (:func:`_run_cutover_default_restore`), and the read-only check of the triggers and
+routines Evaluation found, which the tool does not migrate (:func:`_run_cutover_objects_check`,
+listed by :func:`_render_cutover_objects_block`). The three CDC gates (dead-letter, REPLICA
 IDENTITY, source schema) hold the runbook until their check passes or is waived
 (:func:`_render_cdc_dlq_gate`, :func:`_render_probe_gate`); on a CDC migration, Finish also
 waits for the preserved foreign keys to be in place, and for Aurora DSQL to validate the ones
@@ -27,6 +29,7 @@ them back at its own end, after its definitions, so either module can be importe
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Sequence
@@ -36,6 +39,7 @@ from dsql_migrator.core.activity_log import (
     ActivityStatus,
     log_activity,
 )
+from dsql_migrator.core.assessor import KIND_TRIGGER, kind_label
 from dsql_migrator.core.job_manager import JobManager
 # core's job_is_live under this module's name (ui.validation re-exports it)
 from dsql_migrator.core.job_manager import job_is_live as _job_live
@@ -94,6 +98,17 @@ from dsql_migrator.ui.cutover_defaults import (
     CutoverDefaultsSnapshot,
     CutoverRestoreOutcome,
 )
+from dsql_migrator.ui.cutover_objects import (
+    STATUS_DISABLED,
+    STATUS_ENABLED,
+    STATUS_FOUND,
+    STATUS_MISSING,
+    STATUS_REPLICA,
+    CutoverObjectGroup,
+    CutoverObjectsCheck,
+    cutover_source_objects,
+    read_cutover_objects_check,
+)
 from dsql_migrator.ui.data_migration import DataMigrationStore
 from dsql_migrator.ui.data_migration._foreign_keys import (
     apply_preserved_foreign_keys,
@@ -111,7 +126,7 @@ from dsql_migrator.ui.design import (
     inline_hint,
     render_notice,
 )
-from dsql_migrator.ui.evaluation import EvaluationStore
+from dsql_migrator.ui.evaluation import EvaluationStore, classification_label
 from dsql_migrator.ui.session import SessionStore
 from dsql_migrator.ui.workflow import (
     WorkflowStep,
@@ -193,6 +208,12 @@ _FK_VALIDATION_REFRESH_SECONDS = 30.0
 # How often the Cut over screen comes back while its foreign-key pass runs, so the
 # "Adding foreign keys: X of N" count moves and the result shows (as the Full load card).
 _FK_APPLY_POLL_SECONDS = 1.5
+# How often the Cut over screen comes back while Check Aurora DSQL reads the triggers and
+# routines, so the result shows even when the check's own refresh is lost.
+_OBJECTS_CHECK_POLL_SECONDS = 1.5
+# The most names the triggers-and-routines block lists per group; Evaluation's report has
+# every one.
+_OBJECT_NAMES_SHOWN = 50
 
 
 def _cutover_summary_for_preview() -> "ValidationSummary":
@@ -1056,6 +1077,180 @@ def _cutover_standalone_sequences(
     )
 
 
+# A report item's kind (CutoverObjectGroup.kind) for a trigger; every other group kind is a
+# function, a procedure or a routine.
+_TRIGGER_KIND = KIND_TRIGGER.upper()
+
+
+def _cutover_source_objects(
+    eval_store: "Optional[EvaluationStore]",
+    session_id: str,
+    session: object,
+    migration_state: object,
+) -> "tuple[CutoverObjectGroup, ...]":
+    """Evaluation's triggers, functions, procedures and routines to re-create before the
+    repoint, grouped (:func:`~dsql_migrator.ui.cutover_objects.cutover_source_objects`);
+    ``()`` without an Evaluation report. A PostgreSQL trigger on a table outside the
+    recorded selection is left out. Pure, no DB."""
+    if eval_store is None:
+        return ()
+    result = eval_store.get_or_create(session_id).result
+    assessment = getattr(result, "assessment", None) if result is not None else None
+    return cutover_source_objects(
+        assessment,
+        is_postgres=session_source_type(session) is SourceType.POSTGRES,
+        selected_tables=_migrated_tables(migration_state),
+    )
+
+
+def _objects_check_stamp(check: "CutoverObjectsCheck") -> str:
+    stamp = check.checked_at
+    if stamp.tzinfo is not None:
+        stamp = stamp.astimezone(timezone.utc)
+    return stamp.strftime("%H:%M UTC")
+
+
+def _objects_noun(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def _cutover_objects_check_row(check: "CutoverObjectsCheck") -> "tuple[bool, str, str]":
+    """``(passed, label, detail)`` of the check row: passed only when every checked name is
+    on Aurora DSQL and no trigger of the list is disabled or replica-only (the triggers
+    disabled that are on no list do not count: they are an info line). Pure."""
+    values = list(check.status.values())
+    found = sum(1 for value in values if value != STATUS_MISSING)
+    disabled = values.count(STATUS_DISABLED)
+    replica = values.count(STATUS_REPLICA)
+    detail = f"checked {_objects_check_stamp(check)}"
+    if disabled:
+        detail += f"; {_objects_noun(disabled, 'trigger')} disabled"
+    if replica:
+        detail += f"; {_objects_noun(replica, 'trigger')} replica only"
+    passed = found == len(values) and not disabled and not replica
+    return passed, f"On Aurora DSQL: {found} of {len(values)} found", detail
+
+
+def _cutover_objects_ack_clause(
+    groups: "Sequence[CutoverObjectGroup]", check: "Optional[CutoverObjectsCheck]"
+) -> str:
+    """The acknowledgement line's clause on the triggers and routines left to the operator,
+    ``""`` when Evaluation listed none (the line is then unchanged). Counts only, so the
+    line stays short: what Evaluation listed, the ones with no Aurora DSQL form apart, and
+    what the last **Check Aurora DSQL** found (or that it was not run). Pure."""
+    if not groups:
+        return ""
+    checked = [group for group in groups if group.checked]
+    triggers = sum(len(g.names) for g in checked if g.kind == _TRIGGER_KIND)
+    routines = sum(len(g.names) for g in checked if g.kind != _TRIGGER_KIND)
+    no_form = sum(len(g.names) for g in groups if not g.checked)
+    counts = ", ".join(
+        part
+        for part in (
+            _objects_noun(triggers, "trigger") if triggers else "",
+            _objects_noun(routines, "routine") if routines else "",
+        )
+        if part
+    )
+    if no_form:
+        counts += (
+            f" +{no_form} with no Aurora DSQL form"
+            if counts
+            else f"{no_form} with no Aurora DSQL form"
+        )
+    clause = f"; triggers and routines left to the operator: {counts}"
+    if not checked:
+        return clause  # nothing on the list can be checked on Aurora DSQL
+    if check is None:
+        return clause + " (not checked on Aurora DSQL)"
+    stamp = _objects_check_stamp(check)
+    if check.error is not None:
+        return clause + f" (Aurora DSQL check {stamp}: the catalog could not be read)"
+    found = {"t": 0, "r": 0}
+    total = {"t": 0, "r": 0}
+    not_enabled = 0
+    for (kind, _name), value in check.status.items():
+        key = "t" if kind == _TRIGGER_KIND else "r"
+        total[key] += 1
+        found[key] += value != STATUS_MISSING
+        not_enabled += value in (STATUS_DISABLED, STATUS_REPLICA)
+    parts = []
+    if total["t"]:
+        parts.append(
+            f"{found['t']} of {total['t']} triggers found"
+            + (f" ({not_enabled} not enabled)" if not_enabled else "")
+        )
+    if total["r"]:
+        parts.append(f"{found['r']} of {total['r']} routines found")
+    if check.also_disabled:
+        parts.append(
+            f"{_objects_noun(len(check.also_disabled), 'other trigger')} disabled on the migrated "
+            "tables"
+        )
+    return clause + f" (Aurora DSQL check {stamp}: {'; '.join(parts)})"
+
+
+def _run_cutover_objects_check(
+    session: object,
+    validation_state: "ValidationState",
+    groups: "Sequence[CutoverObjectGroup]",
+    *,
+    selected_tables: "Optional[Sequence[str]]" = None,
+    inventory_tables: "Sequence[str]" = (),
+    job_manager: "Optional[JobManager]" = None,
+    refresh: "Optional[Callable[[], None]]" = None,
+) -> None:
+    """**Check Aurora DSQL** (operator action, read-only): read the target's triggers and
+    routines and say which of ``groups`` exist there under the same name
+    (:func:`~dsql_migrator.ui.cutover_objects.read_cutover_objects_check`, which never
+    raises), in the background like the identity sync, then refresh.
+
+    Run on the click only, never on a render. Nothing runs without a target, with no group
+    to check (only aggregates and window functions), or while a check already runs. The
+    result is stored only while this check is still the current one (a reset clears it).
+    """
+    target = getattr(session, "target_config", None)
+    groups = tuple(groups)
+    if target is None or not any(group.checked for group in groups):
+        return
+    if validation_state.cutover_objects_check is None and _job_live(
+        job_manager, validation_state.cutover_objects_check_job_id
+    ):
+        return  # a check runs (its button is disabled meanwhile)
+    aws_profile = getattr(session, "aws_profile", None)
+    is_postgres = session_source_type(session) is SourceType.POSTGRES
+    selected = list(selected_tables or ())
+    inventory = list(inventory_tables)
+    job_id = uuid.uuid4().hex
+
+    def _connect():
+        from dsql_migrator.core.target_connection import DsqlConnector
+
+        return DsqlConnector(target, aws_profile=aws_profile).connect()
+
+    def _work(_handle: object = None) -> None:
+        check = read_cutover_objects_check(
+            groups,
+            connection_factory=_connect,
+            is_postgres=is_postgres,
+            selected_tables=selected or None,
+            inventory_tables=inventory,
+        )
+        validation_state.finish_cutover_objects_check(check, job_id)
+        if refresh is not None:
+            refresh()
+
+    validation_state.begin_cutover_objects_check(job_id)
+    if job_manager is None:
+        _work()
+        return
+    # A read nothing resumes after a restart: kept out of the job store's retention cap.
+    job_manager.submit(_work, job_id=job_id, durable=False)
+    # Show it running at once (the click handler does not re-render).
+    if refresh is not None:
+        refresh()
+
+
 def _identity_sync_missed(
     validation_state: "ValidationState", identity_tables: "Sequence[str]"
 ) -> "list[str]":
@@ -1560,6 +1755,12 @@ def build_cutover_screen(
                     # covers the keys it holds on.
                     fk_view=_ack_fk.view,
                     fk_validation_waived=_ack_fk.held_waived,
+                )
+                # The triggers and routines the tool does not migrate, and what the last
+                # Check Aurora DSQL found of them (nothing when Evaluation listed none).
+                + _cutover_objects_ack_clause(
+                    _cutover_source_objects(eval_store, session_id, session, migration_state),
+                    validation_state.cutover_objects_check,
                 )
                 # The go-live line must carry the same disclosure as the verdict it
                 # signs off; an auditor who reads only the closing line would otherwise
@@ -2189,6 +2390,36 @@ def build_cutover_screen(
             # due): come back, so a watch starts again and the result shows when it lands.
             ui.timer(_FK_VALIDATION_REFRESH_SECONDS, refresh, once=True)  # type: ignore[attr-defined]
 
+        # The triggers and routines to re-create (Evaluation's report), and the last
+        # read-only Check Aurora DSQL of them: it runs on its button, never on a render.
+        _source_objects = _cutover_source_objects(
+            eval_store, session_id, session, migration_state
+        )
+        _objects_check = validation_state.cutover_objects_check
+        _objects_checking = _objects_check is None and _job_live(
+            job_manager, validation_state.cutover_objects_check_job_id
+        )
+        if _objects_checking and not _fk_apply_running:
+            # Come back while it reads, so the result shows even when the check's own
+            # refresh is lost (the foreign-key pass's poll above comes back as often).
+            ui.timer(_OBJECTS_CHECK_POLL_SECONDS, refresh, once=True)  # type: ignore[attr-defined]
+
+        def _objects_check_provider() -> None:
+            # The groups and the migrated tables at the click, not the render's.
+            _eval = (
+                eval_store.get_or_create(session_id).result if eval_store is not None else None
+            )
+            _inventory = getattr(_eval, "inventory", None)
+            _run_cutover_objects_check(
+                session, validation_state,
+                _cutover_source_objects(eval_store, session_id, session, migration_state),
+                selected_tables=_migrated_tables(migration_state),
+                inventory_tables=[
+                    table.name for table in getattr(_inventory, "tables", None) or ()
+                ],
+                job_manager=job_manager, refresh=refresh,
+            )
+
         # Go path: the verdict is clean — show the tailored runbook + an explicit
         # acknowledgement that marks the step (and the whole journey) Done. The runbook
         # includes an explicit "Sync identity sequences" action (an operator step, not a
@@ -2238,6 +2469,17 @@ def build_cutover_screen(
             restore_outcome=validation_state.cutover_default_restore_outcome,
             on_recheck_defaults=_recheck_defaults,
             drained_gated=_drained_gated,
+            source_objects=_source_objects,
+            objects_check=_objects_check,
+            objects_checking=_objects_checking,
+            # Only with a target to read and a name to look up (an aggregate or a window
+            # function has no Aurora DSQL form, so a list of only those has no check).
+            on_check_objects=(
+                _objects_check_provider
+                if getattr(session, "target_config", None) is not None
+                and any(group.checked for group in _source_objects)
+                else None
+            ),
         )
 
         done = get_status(session.workflow, WorkflowStep.CUT_OVER) is StepStatus.DONE
@@ -2730,6 +2972,10 @@ def _render_cutover_section(
     restore_outcome: "Optional[CutoverRestoreOutcome]" = None,
     on_recheck_defaults: "Optional[Callable[[], None]]" = None,
     drained_gated: "Optional[list]" = None,
+    source_objects: "Sequence[CutoverObjectGroup]" = (),
+    objects_check: "Optional[CutoverObjectsCheck]" = None,
+    objects_checking: bool = False,
+    on_check_objects: "Optional[Callable[[], None]]" = None,
 ) -> None:
     """Render the go-path cut-over runbook as its OWN titled section card.
 
@@ -2757,6 +3003,12 @@ def _render_cutover_section(
     ``standalone_sequences`` (Evaluation's ``PG_STANDALONE_SEQUENCE`` items) adds "Before
     you repoint: move standalone sequences past the source": no sync reaches a sequence no
     column owns, so each is named with the source read and the Aurora DSQL statement.
+
+    ``source_objects`` (Evaluation's triggers, functions, procedures and routines, grouped)
+    adds "Before you repoint: re-create triggers and routines" after it: the tool migrates
+    none of them. ``on_check_objects`` adds its read-only **Check Aurora DSQL**,
+    ``objects_checking`` while it runs and ``objects_check`` what it found (see
+    :func:`_render_cutover_objects_block`). With none the screen is unchanged.
 
     The FK-apply block is shown whenever ``fk_pending_count > 0`` (regardless of CDC): a
     CDC migration applies the deferred FKs here, and a Full-Load-only migration re-offers
@@ -3174,6 +3426,12 @@ def _render_cutover_section(
                 ui, standalone_sequences, source_engine=source_engine
             )
 
+        if source_objects:
+            _render_cutover_objects_block(
+                ui, source_objects, cdc_in_use=cdc_in_use, check=objects_check,
+                checking=objects_checking, on_check=on_check_objects,
+            )
+
         # Rollback caveat: once the app writes to DSQL, those rows exist only there
         # (this tool does not replicate DSQL -> MySQL), so keep the source as a
         # read-only rollback anchor until sign-off. Point-in-time recovery is off by
@@ -3244,6 +3502,184 @@ def _render_standalone_sequences_block(
                     f"SELECT last_value, is_called FROM {quoted};",
                     f"SELECT setval({literal}, <last_value>, <is_called>);",
                 ):
+                    ui.label(statement).classes(  # type: ignore[attr-defined]
+                        "text-xs font-mono wrap-anywhere text-gray-800"
+                    )
+
+
+# What Check Aurora DSQL found for a name, after it in the list.
+_OBJECT_STATUS_SUFFIX = {
+    STATUS_ENABLED: "enabled",
+    STATUS_DISABLED: "disabled",
+    STATUS_REPLICA: "replica only (never fires on Aurora DSQL)",
+    STATUS_FOUND: "found",
+    STATUS_MISSING: "not found under this name",
+}
+_ENABLE_INTRO = (
+    "Run the statement for each one you disabled for the load or CDC, one at a time outside "
+    "a transaction that writes rows; leave one that is disabled or replica-only on the "
+    "source as it is."
+)
+_ALSO_DISABLED_INTRO = (
+    "Also disabled on Aurora DSQL, not on the source's list (enable one if you disabled it "
+    "for the load or CDC):"
+)
+
+
+def _cutover_objects_intro(groups: "Sequence[CutoverObjectGroup]", *, cdc_in_use: bool) -> str:
+    """The block's explanation: why, what Evaluation found, the order, and when to create
+    the triggers on this path (only when there is a trigger). Pure."""
+    triggers = sum(len(g.names) for g in groups if g.kind == _TRIGGER_KIND)
+    routines = sum(len(g.names) for g in groups if g.kind != _TRIGGER_KIND)
+    found = " and ".join(
+        part
+        for part in (
+            _objects_noun(triggers, "trigger") if triggers else "",
+            _objects_noun(routines, "routine") if routines else "",
+        )
+        if part
+    )
+    sentences = [
+        "The tool does not migrate triggers, functions or procedures, so until you create "
+        "them on Aurora DSQL nothing there does what they did.",
+        f"Evaluation found {found}, listed below with what it advises for each.",
+    ]
+    if routines and triggers:
+        sentences.append(
+            "Create each function and procedure before anything calls it, and a trigger's "
+            "function before its trigger."
+        )
+    elif routines:
+        sentences.append("Create each function and procedure before anything calls it.")
+    else:
+        sentences.append("Create a trigger's function before its trigger.")
+    if triggers and cdc_in_use:
+        sentences.append(
+            "Create the triggers now, after the final drain and before you repoint: a "
+            "trigger that exists while CDC writes does again what the copied rows already "
+            "hold. Enable any you created disabled."
+        )
+    elif triggers:
+        sentences.append(
+            "Create the triggers now that the load is done, before you repoint: a Drop & "
+            "reload drops a table's triggers, so re-create them after one."
+        )
+    return " ".join(sentences)
+
+
+def _cutover_objects_group_line(group: "CutoverObjectGroup") -> str:
+    """``Stored procedures: Review needed, effort Significant (1)``. Pure."""
+    effort = f", effort {group.effort.value.title()}" if group.effort is not None else ""
+    return (
+        f"{kind_label(group.kind)}: {classification_label(group.classification.value)}"
+        f"{effort} ({len(group.names)})"
+    )
+
+
+def _render_cutover_objects_block(
+    ui: object,
+    groups: "Sequence[CutoverObjectGroup]",
+    *,
+    cdc_in_use: bool,
+    check: "Optional[CutoverObjectsCheck]" = None,
+    checking: bool = False,
+    on_check: "Optional[Callable[[], None]]" = None,
+) -> None:
+    """The "Before you repoint: re-create triggers and routines" block (no I/O).
+
+    The tool migrates no trigger, function or procedure, so each one Evaluation found is
+    listed, grouped by kind, grade, effort and advice (the advice word for word, collapsed),
+    functions and procedures first, with when to create the triggers on this path.
+
+    ``on_check`` (a target to read and a name to check) adds **Check Aurora DSQL**, which
+    reads Aurora DSQL's catalog and changes nothing. ``checking``: it runs (a spinner, the
+    button disabled). ``check``: what it found -- each checked name's status after it, one
+    check row (amber Heads-up only for a name not found, or a listed trigger disabled or
+    replica-only), the ``ENABLE TRIGGER`` of each listed trigger that does not fire, and,
+    as information, the other triggers disabled on the migrated tables. A failed read is a
+    warning line. It never holds **I've cut over**.
+    """
+    from dsql_migrator.ui.design import CODE_SURFACE_CLASSES, EXPANSION_PANEL_CLASSES
+
+    if not groups:
+        return
+    read = check is not None and check.error is None
+    status = check.status if read else {}
+    with ui.column().classes(  # type: ignore[attr-defined]
+        "w-full gap-1 mt-1 pt-2 border-t border-gray-100"
+    ):
+        ui.label(  # type: ignore[attr-defined]
+            "Before you repoint: re-create triggers and routines"
+        ).classes("text-sm font-semibold text-gray-900")
+        ui.label(  # type: ignore[attr-defined]
+            _cutover_objects_intro(groups, cdc_in_use=cdc_in_use)
+        ).classes("text-xs text-gray-600 leading-snug")
+        for group in groups:
+            ui.label(_cutover_objects_group_line(group)).classes(  # type: ignore[attr-defined]
+                "text-xs font-semibold text-gray-800 mt-1"
+            )
+            with ui.column().classes(  # type: ignore[attr-defined]
+                f"w-full gap-0 p-2 {CODE_SURFACE_CLASSES}"
+            ):
+                for name in group.names[:_OBJECT_NAMES_SHOWN]:
+                    found = status.get((group.kind, name)) if group.checked else None
+                    suffix = f" — {_OBJECT_STATUS_SUFFIX[found]}" if found else ""
+                    ui.label(f"{name}{suffix}").classes(  # type: ignore[attr-defined]
+                        "text-xs font-mono wrap-anywhere text-gray-800"
+                    )
+                more = len(group.names) - _OBJECT_NAMES_SHOWN
+                if more > 0:
+                    ui.label(  # type: ignore[attr-defined]
+                        f"(+{more} more: see Evaluation's report)"
+                    ).classes("text-xs font-mono text-gray-500")
+            with ui.expansion("What Evaluation advises").classes(  # type: ignore[attr-defined]
+                f"w-full {EXPANSION_PANEL_CLASSES}"
+            ):
+                ui.label(group.recommendation).classes(  # type: ignore[attr-defined]
+                    "text-xs text-gray-700 leading-snug"
+                )
+        if on_check is not None:
+            with ui.row().classes("items-center gap-3 mt-1"):  # type: ignore[attr-defined]
+                _button = ui.button(  # type: ignore[attr-defined]
+                    "Check again" if check is not None else "Check Aurora DSQL",
+                    icon="fact_check",
+                    on_click=lambda: on_check(),
+                ).props("color=primary outline no-caps")
+                if checking:
+                    _button.props("disable")
+                inline_hint(ui, "Reads Aurora DSQL's catalog only; changes nothing.", tone="info")
+        if checking:
+            with ui.row().classes("items-center gap-2 no-wrap"):  # type: ignore[attr-defined]
+                ui.spinner(size="sm")  # type: ignore[attr-defined]
+                ui.label("Checking Aurora DSQL").classes(  # type: ignore[attr-defined]
+                    "text-sm text-gray-700"
+                )
+            return
+        if check is None:
+            return
+        if check.error is not None:
+            inline_hint(
+                ui, f"Could not read Aurora DSQL's catalog: {check.error}", tone="warning"
+            )
+            return
+        passed, label, detail = _cutover_objects_check_row(check)
+        _render_check_row(ui, passed=passed, warn_on_fail=True, label=label, detail=detail)
+        if check.enable_statements or check.also_disabled:
+            ui.label(_ENABLE_INTRO).classes(  # type: ignore[attr-defined]
+                "text-xs text-gray-600 leading-snug"
+            )
+        for intro, statements in (
+            (None, check.enable_statements),
+            (_ALSO_DISABLED_INTRO, check.also_disabled),
+        ):
+            if not statements:
+                continue
+            if intro is not None:
+                inline_hint(ui, intro, tone="info")
+            with ui.column().classes(  # type: ignore[attr-defined]
+                f"w-full gap-0 p-2 {CODE_SURFACE_CLASSES}"
+            ):
+                for statement in statements:
                     ui.label(statement).classes(  # type: ignore[attr-defined]
                         "text-xs font-mono wrap-anywhere text-gray-800"
                     )

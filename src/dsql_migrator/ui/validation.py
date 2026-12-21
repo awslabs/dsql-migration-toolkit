@@ -124,6 +124,7 @@ from dsql_migrator.ui.cutover_defaults import (
     CutoverDefaultsSnapshot,
     CutoverRestoreOutcome,
 )
+from dsql_migrator.ui.cutover_objects import CutoverObjectsCheck
 from dsql_migrator.ui.connect import make_source_engine_factory
 from dsql_migrator.ui.data_migration import DataMigrationStore
 from dsql_migrator.ui.data_migration._foreign_keys import foreign_keys_in_scope
@@ -2303,6 +2304,13 @@ class ValidationState:
         self._cutover_defaults_fill_started: float = 0.0
         self._cutover_default_restore_job_id: Optional[str] = None
         self._cutover_default_restore_outcome: "Optional[CutoverRestoreOutcome]" = None
+        # What the runbook's read-only **Check Aurora DSQL** found for the triggers and
+        # routines to re-create (a ui.cutover_objects.CutoverObjectsCheck), and the job that
+        # reads it: a result is stored only while its job is still the current one, so a
+        # read a reset overtook is dropped. Session-only, never snapshotted (a claim about
+        # the live target).
+        self._cutover_objects_check: "Optional[CutoverObjectsCheck]" = None
+        self._cutover_objects_check_job_id: Optional[str] = None
 
     def clear_cutover_outcomes(self) -> None:
         """Forget every cut-over foreign-key outcome, under ONE lock acquisition.
@@ -2336,7 +2344,9 @@ class ValidationState:
         The drained attestation goes too: whatever the operator attested about a drained
         stream belongs to the target / source state before the reset. The DEFAULTs are
         re-read (a recreate brings them back). The running restore job id is KEPT, so the
-        reverse gate still sees it.
+        reverse gate still sees it. The **Check Aurora DSQL** result of the triggers and
+        routines goes with its job id, so a check still running stores nothing (a REPLACE
+        drops a table's triggers).
         """
         self._cutover_fk_apply = None
         self._cutover_fk_apply_job_id = None
@@ -2346,6 +2356,8 @@ class ValidationState:
         self.cutover_cdc_drained_confirmed = False
         self._cutover_default_restore_outcome = None
         self._invalidate_cutover_defaults_locked()
+        self._cutover_objects_check = None
+        self._cutover_objects_check_job_id = None
 
     def _clear_verdict_scoped_cutover_locked(self) -> None:
         """Forget what belongs to ONE verdict: the cut-over identity sync and the gate
@@ -2492,6 +2504,36 @@ class ValidationState:
         except JobNotFoundError:
             return False
         return status in ("PENDING", "RUNNING")
+
+    # -- cut-over Check Aurora DSQL (triggers and routines) ------------------------
+
+    def begin_cutover_objects_check(self, job_id: str) -> None:
+        """A **Check Aurora DSQL** of the triggers and routines starts as ``job_id``: the
+        previous result goes, so the screen reads it running until this one lands."""
+        with self._lock:
+            self._cutover_objects_check = None
+            self._cutover_objects_check_job_id = job_id
+
+    def finish_cutover_objects_check(
+        self, check: "CutoverObjectsCheck", job_id: str
+    ) -> bool:
+        """Store what ``job_id`` read, only while it is still the current check (a reset
+        since -- a REPLACE, a new verdict, a re-run -- or a newer check drops it)."""
+        with self._lock:
+            if job_id != self._cutover_objects_check_job_id:
+                return False
+            self._cutover_objects_check = check
+            return True
+
+    @property
+    def cutover_objects_check(self) -> "Optional[CutoverObjectsCheck]":
+        with self._lock:
+            return self._cutover_objects_check
+
+    @property
+    def cutover_objects_check_job_id(self) -> Optional[str]:
+        with self._lock:
+            return self._cutover_objects_check_job_id
 
     def set_cutover_fk_apply_job(self, job_id: Optional[str]) -> None:
         """Record the submitted cut-over foreign-key apply job (re-entrancy guard)."""
@@ -7390,16 +7432,27 @@ __all__ = [
 # shared helpers back at its own end, so either module can be imported first. Rebinding
 # ``validation.<name>`` does not change what Cut over calls, so tests patch ``cutover`` itself.
 from dsql_migrator.ui.cutover import (  # noqa: E402,F401
+    _ALSO_DISABLED_INTRO,
+    _ENABLE_INTRO,
     _FK_APPLY_POLL_SECONDS,
     _FK_VALIDATION_REFRESH_SECONDS,
+    _OBJECTS_CHECK_POLL_SECONDS,
+    _OBJECT_NAMES_SHOWN,
+    _OBJECT_STATUS_SUFFIX,
+    _TRIGGER_KIND,
     _cutover_fill_key,
     _cutover_fk_keys,
     _cutover_fk_targets,
     _cutover_foreign_keys_stripped,
     _cutover_gate_inputs_missing,
     _cutover_integrity_detail,
+    _cutover_objects_ack_clause,
+    _cutover_objects_check_row,
+    _cutover_objects_group_line,
+    _cutover_objects_intro,
     _cutover_orphans_hold_copy,
     _cutover_pending_foreign_keys,
+    _cutover_source_objects,
     _cutover_standalone_sequences,
     _cutover_summary_for_preview,
     _fill_cutover_defaults,
@@ -7408,9 +7461,12 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _identity_sync_missed,
     _job_live,
     _log_cutover_restore,
+    _objects_check_stamp,
+    _objects_noun,
     _render_catalog_drift_gate,
     _render_cdc_dlq_gate,
     _render_cutover_defaults_block,
+    _render_cutover_objects_block,
     _render_cutover_section,
     _render_probe_gate,
     _render_replica_identity_gate,
@@ -7419,6 +7475,7 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _run_cutover_default_restore,
     _run_cutover_foreign_keys,
     _run_cutover_identity_sync,
+    _run_cutover_objects_check,
     _safe_restore_error,
     build_cutover_screen,
     cutover_finish_fk_gate,

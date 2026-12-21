@@ -32,6 +32,10 @@ _FK_OUTCOMES = {
     # _invalidate_cutover_defaults_locked:
     "_cutover_defaults",
     "_cutover_defaults_generation",
+    # The Check Aurora DSQL of the triggers and routines to re-create (v0.1.596), and its
+    # job: a REPLACE drops a table's triggers, and a check still running stores nothing.
+    "_cutover_objects_check",
+    "_cutover_objects_check_job_id",
 }
 # What belongs to one verdict: the cut-over identity sync and the three gate waivers. A
 # schema REPLACE keeps them (and the restore job id), a new verdict or a re-run does not.
