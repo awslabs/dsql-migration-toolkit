@@ -114,6 +114,7 @@ from dsql_migrator.core.activity_log import (
     ActivityStatus,
     log_activity,
 )
+from dsql_migrator.core.target_introspector import TargetTrigger, target_triggers
 from dsql_migrator.ui.ai_assist import ai_is_usable
 from dsql_migrator.ui.design import (
     CODE_HEADER_CLASSES,
@@ -131,6 +132,7 @@ from dsql_migrator.ui.evaluation import (
     target_inventory_is_stale,
 )
 from dsql_migrator.ui.session import SessionStore
+from dsql_migrator.ui.trigger_notices import conflict_triggers_sentence, definitions_text
 from dsql_migrator.ui.workflow import (
     WorkflowStep,
     get_status,
@@ -160,6 +162,7 @@ from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
     TargetExistenceChecker,
     _FOREIGN_KEY_ROLE,
     _INDEX_KIND,
+    _NO_TRIGGERS,
     _TABLE_KIND,
     _VIEW_KIND,
     _apply_should_replace,
@@ -1603,6 +1606,28 @@ def _cdc_apply_is_blocked(cdc_active_check: Optional[Callable[[], bool]]) -> boo
         return False
 
 
+def _replaced_trigger_definitions(
+    triggers: "Optional[Mapping[str, Sequence[TargetTrigger]]]",
+) -> str:
+    """The ``CREATE TRIGGER`` of every trigger a REPLACE's ``DROP TABLE`` takes
+    (``{table: (TargetTrigger, ...)}``, as read just before its dialog), one per line;
+    ``""`` when there are none or they could not be read (None)."""
+    if not triggers:
+        return ""
+    return definitions_text(trigger for listed in triggers.values() for trigger in listed)
+
+
+def _render_trigger_definitions(ui, definitions: str) -> None:
+    """``definitions`` (:func:`_replaced_trigger_definitions`) in a REPLACE dialog, in the
+    Full Load dialog's SQL box; nothing when empty."""
+    if not definitions:
+        return
+    # Function-local: the data_migration package's __init__ imports this module at its top.
+    from dsql_migrator.ui.data_migration._full_load_ui import _TRIGGER_CODE_CLASSES
+
+    ui.code(definitions, language="sql").classes(_TRIGGER_CODE_CLASSES)  # type: ignore[attr-defined]
+
+
 def build_schema_conversion_screen(
     store: SessionStore,
     session_id: str,
@@ -1632,6 +1657,14 @@ def build_schema_conversion_screen(
     # called on the UI thread: the store's get_or_create is not lock-guarded. None leaves
     # the report's exclusions section out.
     data_migration_state: Optional[Callable[[], object]] = None,
+    # Reads the target's triggers on the tables a REPLACE drops (``{table: (TargetTrigger,
+    # ...)}``) just before its confirmation opens: DROP TABLE takes them with the table and
+    # nothing re-creates them, so the dialog names them. Blocking (run off the event loop);
+    # raises when the target cannot be read. None reads the session's target (with no target,
+    # nothing). Injected by tests.
+    target_trigger_reader: Optional[
+        Callable[[Sequence[str]], "Mapping[str, Sequence[TargetTrigger]]"]
+    ] = None,
 ) -> tuple[Callable[[Callable[[], None]], None], Callable[[], None]]:
     """Build the Schema Conversion screen, returning ``(content_builder, runner)``.
 
@@ -1654,6 +1687,10 @@ def build_schema_conversion_screen(
     of the generated objects (:mod:`dsql_migrator.ui.schema_conversion_report`), built in
     a worker from the DDL Schema Apply and Full Load use; ``data_migration_state`` gives
     it the column exclusions.
+
+    Every REPLACE confirmation (Apply all and Retry failed in REPLACE mode, an object's
+    Replace, its Replace / Skip choice) first reads the target's triggers on the tables it
+    drops (``target_trigger_reader``) and names them with their ``CREATE TRIGGER``.
     """
     from nicegui import ui
 
@@ -2148,7 +2185,52 @@ def build_schema_conversion_screen(
         if conv_state.refresh_view is not None:
             conv_state.refresh_view()
 
-    def _open_replace_dialog(detail: str, on_confirm: Callable[[], object]) -> None:
+    def _read_replaced_triggers(
+        names: Sequence[str],
+    ) -> "Mapping[str, Sequence[TargetTrigger]]":
+        """``{table: (TargetTrigger, ...)}`` of the target's triggers on the tables ``names``,
+        whatever their state. BLOCKING: ``target_trigger_reader`` when injected, else one
+        catalog read over one connection to the session's target, signed with its AWS
+        profile (:func:`target_triggers`); ``{}`` and no read without a target. Raises when
+        the target cannot be read."""
+        if target_trigger_reader is not None:
+            return target_trigger_reader(names)
+        target_config = session.target_config
+        if target_config is None:
+            return {}
+        # Function-local, as in _predrop_replace_blocking_foreign_keys.
+        from dsql_migrator.core.target_connection import DsqlConnector
+
+        return target_triggers(
+            names,
+            connection_factory=DsqlConnector(
+                target_config, aws_profile=getattr(session, "aws_profile", None)
+            ).connect,
+        )
+
+    async def _replaced_triggers(
+        objects: Sequence[ApplyObject],
+    ) -> "Optional[Mapping[str, Sequence[TargetTrigger]]]":
+        """The target's triggers on the tables a REPLACE of ``objects`` drops
+        (:func:`replace_table_names`; a view drops none, and nothing is read for it), read
+        now, off the event loop; None when they could not be read (unknown is not "no
+        trigger"). Fresh, not the browsed snapshot: a trigger is usually added after it."""
+        names = replace_table_names(objects)
+        if not names:
+            return {}
+        from nicegui import run as _run
+
+        try:
+            return await _run.io_bound(_read_replaced_triggers, names)
+        except Exception as exc:  # noqa: BLE001 - the dialog then says any trigger is dropped
+            logger.warning(
+                "Could not read the target's triggers for a REPLACE (%s)", type(exc).__name__
+            )
+            return None
+
+    def _open_replace_dialog(
+        detail: str, on_confirm: Callable[[], object], definitions: str = ""
+    ) -> None:
         """Open the action-time destructive-REPLACE confirmation dialog.
 
         Created in the click handler so the dialog attaches to the client layout
@@ -2157,6 +2239,8 @@ def build_schema_conversion_screen(
         may return an awaitable for the per-object path). This replaces the old
         sticky confirmation checkbox so a destructive apply is confirmed at the
         moment it runs, never left armed for an accidental later click.
+        ``definitions`` -- the ``CREATE TRIGGER`` of each trigger its ``DROP TABLE``
+        takes, which ``detail`` names -- are shown under the warning, to copy.
         """
         from nicegui import context as _ctx
 
@@ -2175,6 +2259,7 @@ def build_schema_conversion_screen(
                 # The irreversible impact, as a notice rather than loose red text; the
                 # confirm button below stays color=negative.
                 render_notice(ui, tone="warning", header="This cannot be undone", body=detail)
+                _render_trigger_definitions(ui, definitions)
                 with ui.row().classes("justify-end gap-2 w-full"):
                     ui.button("Cancel", on_click=dialog.close).props("flat")
 
@@ -2198,6 +2283,7 @@ def build_schema_conversion_screen(
         on_skip: Callable[[], object],
         *,
         old_copy: Optional[str] = None,
+        triggers: "Optional[Mapping[str, Sequence[TargetTrigger]]]" = _NO_TRIGGERS,
     ) -> None:
         """Open the action-time REPLACE/SKIP choice dialog for one existing object.
 
@@ -2208,6 +2294,8 @@ def build_schema_conversion_screen(
         does nothing. This makes "apply to an existing object" a clear, per-action
         choice rather than a silent SKIP whose reason is easy to miss. Built in the
         client's top-level context for the same reason as the REPLACE dialog.
+        ``triggers`` (the target's triggers on its table, None when they could not be
+        read) are named as dropped by Replace, with their ``CREATE TRIGGER`` to copy.
         """
         from nicegui import context as _ctx
 
@@ -2230,7 +2318,9 @@ def build_schema_conversion_screen(
                         else ""
                     )
                     + "; Skip leaves the existing object unchanged."
+                    + conflict_triggers_sentence(triggers)
                 ).classes("text-sm text-gray-600")
+                _render_trigger_definitions(ui, _replaced_trigger_definitions(triggers))
                 with ui.row().classes("justify-end gap-2 w-full"):
                     ui.button("Cancel", on_click=dialog.close).props("flat")
 
@@ -2305,6 +2395,11 @@ def build_schema_conversion_screen(
             )
         return active
 
+    # Re-entrancy guard for the REPLACE confirmation's trigger read (like the Full Load
+    # dialog's ``_confirm_busy``): a second Run / Apply all / Retry failed click while the
+    # read runs is dropped, so one click opens one dialog.
+    _replace_read_busy = {"value": False}
+
     def _bulk_apply(
         only_names: Optional[set[str]] = None, *, merge: bool = False
     ) -> None:
@@ -2313,13 +2408,19 @@ def build_schema_conversion_screen(
         Shared by the step's sidebar Run button, the in-card "Apply all" button,
         and "Retry failed" (scoped via ``only_names``/``merge``). In SKIP mode it
         submits immediately. In REPLACE mode it opens the action-time confirmation
-        dialog listing the existing target objects in scope that will be dropped;
-        only on confirm is the (one-shot) confirmation set and the apply
+        dialog listing the existing target objects in scope that will be dropped,
+        and the target's triggers their ``DROP TABLE`` takes (read first, off the
+        event loop); only on confirm is the (one-shot) confirmation set and the apply
         submitted, then the view is refreshed to show progress.
         """
         if _cdc_blocks_apply():
             return
         if conv_state.apply_mode is ApplyMode.REPLACE:
+            if _replace_read_busy["value"]:
+                return  # an earlier click's trigger read is running; its dialog opens
+            from nicegui import context as _ctx
+
+            client = _ctx.client
             inventory = _inventory()
             existing = (
                 _existing_object_names(inventory, existence_checker)
@@ -2356,10 +2457,8 @@ def build_schema_conversion_screen(
                     conv_state.replace_confirmed = False
                 _refresh_view()
 
-            # Name the foreign keys the pre-drop will remove. They live on tables the
-            # operator did NOT select, so a dialog listing only the selection understated
-            # what the confirmation authorises.
-            _fk_pairs = _foreign_keys_to_predrop(
+            # The apply units in scope: what the REPLACE drops and recreates.
+            scope = (
                 [
                     obj
                     for obj in _all_apply_objects(inventory)
@@ -2368,9 +2467,34 @@ def build_schema_conversion_screen(
                 if inventory is not None
                 else []
             )
-            _open_replace_dialog(
-                replace_confirmation_message(existing, _fk_pairs), _confirmed
-            )
+            # Name the foreign keys the pre-drop will remove. They live on tables the
+            # operator did NOT select, so a dialog listing only the selection understated
+            # what the confirmation authorises.
+            _fk_pairs = _foreign_keys_to_predrop(scope)
+
+            async def _open() -> None:
+                try:
+                    found = await _replaced_triggers(scope)
+                finally:
+                    _replace_read_busy["value"] = False
+                # Through the client captured at the click: a client gone meanwhile gets
+                # no dialog, and nothing is applied without its confirm.
+                _safe_post_await_ui(
+                    client,
+                    lambda: _open_replace_dialog(
+                        replace_confirmation_message(existing, _fk_pairs, triggers=found),
+                        _confirmed,
+                        _replaced_trigger_definitions(found),
+                    ),
+                )
+
+            # Name the triggers the DROP TABLEs take, read fresh first. The callers are sync
+            # (the sidebar Run, Apply all, Retry failed), so the read runs on a one-shot
+            # timer in the CLIENT, not the clicked slot: the workflow's refresh after Run
+            # cannot delete it.
+            _replace_read_busy["value"] = True
+            with client:  # type: ignore[attr-defined]
+                ui.timer(0.05, _open, once=True)
             return
         _run_bulk_apply(only_names, merge=merge)
         # SKIP submits immediately; refresh here so the in-progress panel and
@@ -2643,6 +2767,14 @@ def build_schema_conversion_screen(
         except Exception as exc:  # noqa: BLE001 - existence check must never break apply
             logger.debug("existence_checker failed for %s: %r", object_name, exc)
             exists = False
+
+        def _object_units() -> "list[ApplyObject]":
+            # This object's apply units: what its REPLACE drops (and pre-drops for).
+            _inv = _inventory()
+            if _inv is None:
+                return []
+            return [obj for obj in _all_apply_objects(_inv) if obj.object_name == object_name]
+
         # Applying an EDITED object that already exists requires REPLACE: SKIP would
         # skip it and silently drop the edit (the target keeps its old DDL). Route
         # such an apply through the REPLACE confirmation even when the global mode is
@@ -2663,27 +2795,26 @@ def build_schema_conversion_screen(
 
                 return _run()
 
-            # The per-object path pre-drops too (the seam lives inside run_schema_apply),
-            # so it must disclose the same set. Built from THIS object's apply units.
-            _inv = _inventory()
-            _one = (
-                [
-                    obj
-                    for obj in _all_apply_objects(_inv)
-                    if obj.object_name == object_name
-                ]
-                if _inv is not None
-                else []
-            )
+            _one = _object_units()
             # A REPLACE of a view also drops the lower-case copy an earlier version left.
             _copy = _check_old_copy(existence_checker, object_name)
-            _open_replace_dialog(
-                replace_confirmation_message(
-                    ([object_name] if exists else [])
-                    + ([f"{_copy} (the old copy of {object_name})"] if _copy else []),
-                    _foreign_keys_to_predrop(_one) if _one else (),
+            # The triggers its DROP TABLE takes, read fresh: only for one that exists.
+            found = await _replaced_triggers(_one) if exists else {}
+            detail = replace_confirmation_message(
+                ([object_name] if exists else [])
+                + ([f"{_copy} (the old copy of {object_name})"] if _copy else []),
+                # The per-object path pre-drops too (the seam lives inside
+                # run_schema_apply), so it must disclose the same set. Built from THIS
+                # object's apply units.
+                _foreign_keys_to_predrop(_one) if _one else (),
+                triggers=found,
+            )
+            # Through the client captured before the read: the clicked slot may be gone.
+            _safe_post_await_ui(
+                client,
+                lambda: _open_replace_dialog(
+                    detail, _confirmed, _replaced_trigger_definitions(found)
                 ),
-                _confirmed,
             )
             return
         # Global SKIP mode, unedited object that ALREADY EXISTS on the target: don't
@@ -2714,11 +2845,15 @@ def build_schema_conversion_screen(
 
                 return _run()
 
-            _open_conflict_dialog(
-                object_name,
-                _on_replace,
-                _on_skip,
-                old_copy=_check_old_copy(existence_checker, object_name),
+            # The triggers Replace's DROP TABLE takes, read fresh.
+            found = await _replaced_triggers(_object_units())
+            old_copy = _check_old_copy(existence_checker, object_name)
+            # Through the client captured before the read: the clicked slot may be gone.
+            _safe_post_await_ui(
+                client,
+                lambda: _open_conflict_dialog(
+                    object_name, _on_replace, _on_skip, old_copy=old_copy, triggers=found
+                ),
             )
             return
         # Object does not exist yet: a plain CREATE, no conflict to resolve.

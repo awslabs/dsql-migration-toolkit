@@ -254,6 +254,37 @@ def replace_triggers_sentence(
     return sentence
 
 
+def conflict_triggers_sentence(
+    triggers: "Optional[Mapping[str, Iterable[TargetTrigger]]]",
+) -> str:
+    """What Schema Conversion's Replace / Skip choice for one object that exists adds about
+    the triggers Replace's ``DROP TABLE`` takes: ``""`` when its table has none, the triggers
+    (whatever their state) when ``triggers`` (``{table: (trigger, ...)}``) names some, and a
+    generic sentence when the target's triggers could not be read (``None``). Starts with a
+    space."""
+    if triggers is None:
+        return " Any trigger on it is dropped with it (the target's triggers could not be read)."
+    unique = _unique(trigger for listed in triggers.values() for trigger in listed)
+    if not unique:
+        return ""
+    names = trigger_names_text(unique)
+    if len(unique) == 1:
+        sentence = (
+            f" Replace also drops its trigger {names} (its function is kept), and nothing "
+            "re-creates it: copy its definition below and run it after the data load (for a "
+            "CDC migration, at cut over, after the final drain)."
+        )
+    else:
+        sentence = (
+            f" Replace also drops its triggers {names} (their functions are kept), and "
+            "nothing re-creates them: copy their definitions below and run them after the "
+            "data load (for a CDC migration, at cut over, after the final drain)."
+        )
+    if any(not trigger.fires for trigger in unique):
+        sentence = f"{sentence} {DISABLED_RECREATED_SENTENCE}"
+    return sentence
+
+
 def trigger_log_detail(
     triggers: Iterable[TargetTrigger], *, writer: str, cdc_migration: bool
 ) -> Optional[str]:
@@ -294,6 +325,7 @@ def trigger_log_detail(
 __all__ = [
     "DISABLED_RECREATED_SENTENCE",
     "alter_trigger_statement",
+    "conflict_triggers_sentence",
     "definitions_text",
     "disable_statements",
     "dropped_notice",

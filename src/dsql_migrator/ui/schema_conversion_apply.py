@@ -11,7 +11,8 @@ adapter. Pure domain/apply logic
 with NO NiceGUI dependency (heavily unit-tested); the screen builder + render
 helpers stay in ``schema_conversion.py``, which re-exports these names so every
 consumer/test import resolves unchanged. One-directional: this module imports
-only stdlib + ``core.*`` (never back from ``schema_conversion``).
+only stdlib, ``core.*`` and the NiceGUI-free :mod:`dsql_migrator.ui.trigger_notices`
+(never back from ``schema_conversion``).
 
 The reading of the DDL TEXT itself -- splitting a script into statements, labelling one,
 saying whose object it is, merging an edit back in, and what a stored DDL says about the
@@ -25,6 +26,7 @@ import hashlib
 import logging
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from types import MappingProxyType
 from typing import Callable, Mapping, Optional, Protocol, Sequence
 
 from dsql_migrator.core.converter import (
@@ -54,6 +56,8 @@ from dsql_migrator.core.occ import (
     SleepFunc,
     with_occ_retry,
 )
+from dsql_migrator.core.target_introspector import TargetTrigger
+from dsql_migrator.ui.trigger_notices import replace_triggers_sentence
 # The DDL-text reading split out to ``core/ddl_text.py`` (AS-7), re-exported from here --
 # private names too -- so every ``from ...schema_conversion_apply import <name>`` (and
 # ``schema_conversion``'s own re-export of it) resolves unchanged. This module calls the
@@ -1189,9 +1193,16 @@ def apply_progress_text(done: int, total: int) -> str:
     return "Applying converted DDL to the target..."
 
 
+# No trigger to name: a REPLACE confirmation built without a trigger read says nothing about
+# triggers (read-only, so the default is shared safely).
+_NO_TRIGGERS: "Mapping[str, Sequence[TargetTrigger]]" = MappingProxyType({})
+
+
 def replace_confirmation_message(
     existing_names: Sequence[str],
     foreign_keys: "Sequence[tuple[str, str]]" = (),
+    *,
+    triggers: "Optional[Mapping[str, Sequence[TargetTrigger]]]" = _NO_TRIGGERS,
 ) -> str:
     """Build the body shown in the action-time REPLACE confirmation dialog.
 
@@ -1207,6 +1218,13 @@ def replace_confirmation_message(
     without naming them the dialog understates what the confirmation authorises -- and
     nothing re-creates them afterwards (that is the explicit "Apply foreign keys" action).
     Defaulted, so a caller with nothing to disclose is unchanged.
+
+    ``triggers`` (``{table: (TargetTrigger, ...)}``, the target's triggers on the tables the
+    REPLACE drops, read just before the dialog opens) are disclosed too: ``DROP TABLE``
+    takes them with the table and nothing re-creates them
+    (:func:`~dsql_migrator.ui.trigger_notices.replace_triggers_sentence`). ``None`` means
+    they could not be read, and the message then says any trigger on a replaced table is
+    dropped. Defaulted to none, so the message is unchanged without a read.
     """
     if existing_names:
         listed = ", ".join(sorted(existing_names))
@@ -1219,19 +1237,19 @@ def replace_confirmation_message(
             "REPLACE will DROP and recreate any target object that already exists. "
             "This is destructive and cannot be undone."
         )
-    if not foreign_keys:
-        return body
-    names = ", ".join(
-        sorted(f"{table}.{constraint}" for table, constraint in foreign_keys)
-    )
-    one = len(list(foreign_keys)) == 1
-    return (
-        f"{body} It will also DROP the foreign "
-        f"{'key' if one else 'keys'} {names} — on {'a table' if one else 'tables'} you "
-        f"did not select — because {'it' if one else 'they'} would otherwise refuse the "
-        f"recreate. Nothing re-creates {'it' if one else 'them'}: re-apply with "
-        '"Apply foreign keys" after the next load.'
-    )
+    if foreign_keys:
+        names = ", ".join(
+            sorted(f"{table}.{constraint}" for table, constraint in foreign_keys)
+        )
+        one = len(list(foreign_keys)) == 1
+        body = (
+            f"{body} It will also DROP the foreign "
+            f"{'key' if one else 'keys'} {names} — on {'a table' if one else 'tables'} you "
+            f"did not select — because {'it' if one else 'they'} would otherwise refuse the "
+            f"recreate. Nothing re-creates {'it' if one else 'them'}: re-apply with "
+            '"Apply foreign keys" after the next load.'
+        )
+    return body + replace_triggers_sentence(triggers)
 
 
 def job_status_to_step_status(job_status: str) -> Optional[StepStatus]:
