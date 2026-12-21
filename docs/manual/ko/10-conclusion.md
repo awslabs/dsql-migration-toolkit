@@ -120,7 +120,9 @@ over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 �
    - **세션 시간대를 설정하세요.** Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 *Before you
      repoint: set the session time zone*이 애플리케이션이 새 Aurora DSQL 연결마다 실행할
      구문(`SET TIME ZONE 'Asia/Seoul'`)을 보여 주고, Evaluation이 시간대를 판별하지 못했다면
-     애플리케이션 세션이 쓰는 시간대로 `SET TIME ZONE`을 실행하라고 알려 줍니다.
+     애플리케이션 세션이 쓰는 시간대로 `SET TIME ZONE`을 실행하라고 하고, 변환이 기본값을
+     `(now() AT TIME ZONE 'UTC')`로 썼다면 Aurora DSQL에서 그 기본값을 그 시간대로 바꾸는
+     방법(적재된 행을 그대로 두는 `ALTER TABLE … ALTER COLUMN … SET DEFAULT`)도 알려 줍니다.
 5. **동결 해제** — 애플리케이션이 DSQL에서 라이브.
 
 ### Full load + CDC (거의 무중단)
@@ -175,7 +177,9 @@ over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 �
    - **세션 시간대를 설정하세요.** Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 *Before you
      repoint: set the session time zone*이 애플리케이션이 새 Aurora DSQL 연결마다 실행할
      구문(`SET TIME ZONE 'Asia/Seoul'`)을 보여 주고, Evaluation이 시간대를 판별하지 못했다면
-     애플리케이션 세션이 쓰는 시간대로 `SET TIME ZONE`을 실행하라고 알려 줍니다.
+     애플리케이션 세션이 쓰는 시간대로 `SET TIME ZONE`을 실행하라고 하고, 변환이 기본값을
+     `(now() AT TIME ZONE 'UTC')`로 썼다면 Aurora DSQL에서 그 기본값을 그 시간대로 바꾸는
+     방법(적재된 행을 그대로 두는 `ALTER TABLE … ALTER COLUMN … SET DEFAULT`)도 알려 줍니다.
 6. **CDC 파이프라인은 맨 마지막에 제거** — **Start over(우상단)** → *Delete all CDC
    infrastructure*를 클릭합니다. 복제를 끝내고 MSK / MSK Connect / NAT 비용을 중단하며, 기존 스택을
    정리합니다(나중에 새 Full Load나 CDC를 배포하려면 먼저 제거되어 있어야 하기 때문입니다).

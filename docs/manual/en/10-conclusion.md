@@ -132,7 +132,9 @@ lasts the length of the load + validation.
      you repoint: set the session time zone* gives the statement
      (`SET TIME ZONE 'Asia/Seoul'`) the application runs on every new Aurora DSQL
      connection; when Evaluation could not tell the zone, it says to run `SET TIME ZONE`
-     with the zone the application's sessions use.
+     with the zone the application's sessions use and, where the conversion wrote a clock
+     default as `(now() AT TIME ZONE 'UTC')`, how to change it to that zone on Aurora DSQL
+     (`ALTER TABLE … ALTER COLUMN … SET DEFAULT`, which keeps the loaded rows).
 5. **Lift the freeze** — the application is now live on DSQL.
 
 ### Full Load + CDC (near-zero-downtime)
@@ -194,7 +196,9 @@ freeze shrinks to just the final drain + smoke test.
      you repoint: set the session time zone* gives the statement
      (`SET TIME ZONE 'Asia/Seoul'`) the application runs on every new Aurora DSQL
      connection; when Evaluation could not tell the zone, it says to run `SET TIME ZONE`
-     with the zone the application's sessions use.
+     with the zone the application's sessions use and, where the conversion wrote a clock
+     default as `(now() AT TIME ZONE 'UTC')`, how to change it to that zone on Aurora DSQL
+     (`ALTER TABLE … ALTER COLUMN … SET DEFAULT`, which keeps the loaded rows).
 6. **Tear the CDC pipeline down LAST** — click **Start over (top right)** → *Delete all
    CDC infrastructure*. It ends replication, stops MSK / MSK Connect / NAT cost, and
    clears the old stack (a future fresh Full Load or CDC needs it removed before it can

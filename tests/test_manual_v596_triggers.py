@@ -29,7 +29,10 @@
   and *Before you repoint: set the session time zone* with its ``SET TIME ZONE``. Chapter 2's
   time-zone paragraph says the Cut over step repeats the statement, and, for a zone
   Evaluation could not tell, what to run and how a MySQL source changes its clock defaults
-  on Aurora DSQL once the rows are loaded.
+  on Aurora DSQL once the rows are loaded. (Step 10 follow-up) 10.3 says so too, without
+  naming the engine: where the conversion wrote a clock default as ``(now() AT TIME ZONE
+  'UTC')``, the block gives the ``ALTER TABLE … ALTER COLUMN … SET DEFAULT`` that keeps the
+  loaded rows.
 
 Fact pins: the headers the manual quotes are built by ``trigger_notices`` (with "N" for the
 count), and the timing and statements it states are what those texts say. Phrases are
@@ -448,16 +451,23 @@ _10_3_TIME_ZONE = {
     "you repoint: set the session time zone* gives the statement (`SET TIME ZONE "
     "'Asia/Seoul'`) the application runs on every new Aurora DSQL connection; when Evaluation "
     "could not tell the zone, it says to run `SET TIME ZONE` with the zone the application's "
-    "sessions use.",
+    "sessions use and, where the conversion wrote a clock default as `(now() AT TIME ZONE "
+    "'UTC')`, how to change it to that zone on Aurora DSQL (`ALTER TABLE … ALTER COLUMN … SET "
+    "DEFAULT`, which keeps the loaded rows).",
     "ko": "**세션 시간대를 설정하세요.** Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 *Before you "
     "repoint: set the session time zone*이 애플리케이션이 새 Aurora DSQL 연결마다 실행할 "
     "구문(`SET TIME ZONE 'Asia/Seoul'`)을 보여 주고, Evaluation이 시간대를 판별하지 못했다면 "
-    "애플리케이션 세션이 쓰는 시간대로 `SET TIME ZONE`을 실행하라고 알려 줍니다.",
+    "애플리케이션 세션이 쓰는 시간대로 `SET TIME ZONE`을 실행하라고 하고, 변환이 기본값을 "
+    "`(now() AT TIME ZONE 'UTC')`로 썼다면 Aurora DSQL에서 그 기본값을 그 시간대로 바꾸는 "
+    "방법(적재된 행을 그대로 두는 `ALTER TABLE … ALTER COLUMN … SET DEFAULT`)도 알려 줍니다.",
     "ja": "**セッションのタイムゾーンを設定する。** Evaluation が `SOURCE_TIME_ZONE` を報告した"
     "場合、*Before you repoint: set the session time zone* が、アプリケーションが Aurora DSQL "
     "への新しい接続ごとに実行するステートメント (`SET TIME ZONE 'Asia/Seoul'`) を示します。"
     "Evaluation がタイムゾーンを判別できなかった場合は、アプリケーションのセッションが使う"
-    "タイムゾーンで `SET TIME ZONE` を実行するよう示します。",
+    "タイムゾーンで `SET TIME ZONE` を実行するよう示し、変換がデフォルトを "
+    "`(now() AT TIME ZONE 'UTC')` として書き込んだ場合は、Aurora DSQL でそのデフォルトをその"
+    "タイムゾーンに変更する方法 (ロード済みの行をそのまま保つ `ALTER TABLE … ALTER COLUMN … "
+    "SET DEFAULT`) も示します。",
 }
 _10_3_HEADINGS = {
     "en": ("### Full Load only (a short maintenance freeze)",
@@ -614,6 +624,35 @@ def test_the_advisory_block_says_what_to_run_and_how_mysql_changes_its_defaults(
         _time_zone_section(_resolved(_PG_POSIX_RULE, _PG), source_engine="PostgreSQL")
     )
     assert _ADVISORY in postgres and _MYSQL_DEFAULTS not in postgres
+
+
+def test_the_advisory_block_gives_the_set_default_where_a_default_was_written_in_utc() -> None:
+    """10.3's engine-neutral "where the conversion wrote a clock default as (now() AT TIME
+    ZONE 'UTC')": of the advisory blocks, exactly the ones whose finding says the conversion
+    wrote that default (a MySQL source's) give the ALTER COLUMN ... SET DEFAULT, and one that
+    says "in UTC" without it (a PostgreSQL source's, carried as written) does not."""
+    from tests.test_cutover_time_zone import (
+        _ADVISORY,
+        _ADVISORY_CASES,
+        _MYSQL_DEFAULTS,
+        _PG,
+        _block,
+        _resolved,
+    )
+    from tests.test_cutover_time_zone import _section as _time_zone_section
+
+    utc_default = "(now() AT TIME ZONE 'UTC')"
+    seen = set()
+    for source_type, settings in _ADVISORY_CASES:
+        engine = "PostgreSQL" if source_type is _PG else "MySQL"
+        block = _block(
+            _time_zone_section(_resolved(settings, source_type), source_engine=engine)
+        )
+        assert _ADVISORY in block, settings
+        says_utc_default = any(utc_default in text for text in block if text != _MYSQL_DEFAULTS)
+        assert (_MYSQL_DEFAULTS in block) == says_utc_default, settings
+        seen.add(says_utc_default)
+    assert seen == {True, False}
 
 
 @pytest.mark.parametrize("lang", LANGS)
