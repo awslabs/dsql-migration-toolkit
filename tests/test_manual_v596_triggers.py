@@ -8,7 +8,9 @@
   of each and when to enable them again (after the load; for Full load + CDC at cut over,
   after CDC's final drain), and the triggers a recreated table loses, with their
   ``CREATE TRIGGER``; and that the page header's Run, which opens no dialog when no column
-  is excluded, writes the same warning to the activity log.
+  is excluded, writes the warning about the enabled triggers it fires to the activity log
+  but names no trigger on a table it drops (its job line reads only the tables it appends
+  to), so the manual points to the Full Load step's dialog for those.
 * Section 4.4's Triggers row says Start CDC's dialog warns about an enabled trigger on a
   captured table, with its ``DISABLE TRIGGER``, and Retry CDC writes the warning to the
   activity log. It stays the one row of that table that names ``DISABLE TRIGGER``.
@@ -28,6 +30,7 @@ matched over the flattened text (ja's has no spaces), so a re-wrap does not brea
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -125,6 +128,43 @@ def test_the_header_run_and_retry_cdc_write_the_warning_to_the_activity_log() ->
         assert detail and "a_audit on app.orders" in detail, writer
 
 
+def test_the_header_runs_line_names_no_trigger_on_a_table_it_drops(monkeypatch) -> None:
+    # Section 3.4: the job line reads only the tables the run appends to, so a table it
+    # drops (here app.orders) is not read and its trigger is not named; with every table
+    # dropped there is no line at all.
+    from dsql_migrator.core.models import TargetConnectionConfig
+    from dsql_migrator.ui.data_migration import _full_load_engine as engine
+
+    events: list = []
+    reads: list = []
+    monkeypatch.setattr(engine, "log_activity", lambda _c, _a, **kw: events.append(kw))
+
+    def _read(asked, *, connection_factory):
+        reads.append(list(asked))
+        return {t.qualified_table: (t,) for t in _TWO if t.qualified_table in asked}
+
+    monkeypatch.setattr(engine, "target_triggers", _read)
+
+    def _inputs(replaced):
+        return SimpleNamespace(
+            target_config=TargetConnectionConfig(cluster_endpoint="c.dsql.example",
+                                                 region="us-east-1"),
+            aws_profile=None,
+            is_cdc_migration=False,
+            replaces=lambda name: name in replaced,
+        )
+
+    tables = ["app.orders", "app.items"]
+    engine._log_full_load_triggers(_inputs({"app.orders"}), SimpleNamespace(), tables)
+    assert reads == [["app.items"]]
+    (kw,) = events
+    assert "b_audit on app.items" in kw["detail"] and "a_audit" not in kw["detail"]
+    events.clear()
+    reads.clear()
+    engine._log_full_load_triggers(_inputs(set(tables)), SimpleNamespace(), tables)
+    assert reads == [] and events == []
+
+
 def test_the_replace_confirmations_give_the_timing_the_manual_gives() -> None:
     found = {"app.orders": (_TWO[0],)}
     timing = "after the data load (for a CDC migration, at cut over, after the final drain)"
@@ -148,7 +188,9 @@ _SECTION_3_4 = {
         "with the `CREATE TRIGGER` of each, to run after the load (for Full load + CDC, at cut "
         "over, after CDC's final drain).",
         "The page header's **Run**, which opens no dialog when no column is excluded, writes "
-        "the same warning to the activity log.",
+        "the warning about the enabled triggers it fires to the activity log. It names no "
+        "trigger on a table it drops: to see those, start the run from the Full Load step, "
+        "whose dialog lists them.",
     ),
     "ko": (
         "**타깃 테이블의 트리거.**",
@@ -161,8 +203,9 @@ _SECTION_3_4 = {
         "주는 테이블)은 트리거를 잃습니다",
         "각각의 `CREATE TRIGGER`를 보여 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 "
         "드레인 후 cut over 시점에) 실행하세요.",
-        "페이지 헤더의 **Run**은 컬럼 제외가 없으면 대화 상자를 열지 않지만, 같은 경고를 활동 로그에 "
-        "남깁니다.",
+        "페이지 헤더의 **Run**은 컬럼 제외가 없으면 대화 상자를 열지 않지만, 실행시킬 활성 트리거에 "
+        "대한 경고를 활동 로그에 남깁니다. 삭제하는 테이블의 트리거는 알려 주지 않으므로, 그 트리거를 "
+        "보려면 트리거를 나열하는 대화 상자가 열리는 Full Load 단계에서 실행을 시작하세요.",
     ),
     "ja": (
         "**ターゲットのテーブルのトリガー。**",
@@ -175,8 +218,10 @@ _SECTION_3_4 = {
         "テーブル) はトリガーを失います",
         "それぞれの `CREATE TRIGGER` を示すので、ロードが終わってから (Full load + CDC なら CDC の"
         "最終ドレインの後、カットオーバー時に) 実行してください。",
-        "ページヘッダーの **Run** は、列の除外がないときはダイアログを開きませんが、同じ警告を"
-        "アクティビティログに書き込みます。",
+        "ページヘッダーの **Run** は、列の除外がないときはダイアログを開きませんが、起動させる"
+        "有効なトリガーについての警告をアクティビティログに書き込みます。削除するテーブルの"
+        "トリガーは示さないため、それを確認するには、トリガーを一覧するダイアログが開く "
+        "Full Load ステップから実行を開始してください。",
     ),
 }
 

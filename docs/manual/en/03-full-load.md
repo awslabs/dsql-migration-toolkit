@@ -214,7 +214,9 @@ tables you ticked:
   at cut over, after CDC's final drain).
 
 The page header's **Run**, which opens no dialog when no column is excluded, writes the
-same warning to the activity log.
+warning about the enabled triggers it fires to the activity log. It names no trigger on a
+table it drops: to see those, start the run from the Full Load step, whose dialog lists
+them.
 
 ---
 
