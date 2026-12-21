@@ -752,7 +752,11 @@ Aurora DSQL のセッションは、別のタイムゾーンを設定しない�
 SQL にタイムゾーンを明示します。
 タイムゾーンを判別できない場合は、アドバイザリー項目がその旨を伝え、変換は UTC を前提とします:
 ソースが UTC でない場合は、Schema Conversion でそれらのデフォルトを編集し、
-アプリケーションでタイムゾーンを設定してください。読み取るタイムゾーンは、
+アプリケーションでタイムゾーンを設定してください。Cut over ステップは
+*Before you repoint: set the session time zone* の下にこのステートメントをもう一度示し、
+アドバイザリー項目なら何を実行するかを、MySQL ソースなら行をロードした後に Aurora DSQL で
+それらのデフォルトを変更する方法 (行をそのまま保つ `ALTER TABLE … ALTER COLUMN … SET DEFAULT`)
+も示します。読み取るタイムゾーンは、
 アプリケーションのセッションが既定で受け取るものです: MySQL では GLOBAL の `time_zone`
 (またはパラメータグループの `init_connect` が設定するもの)、PostgreSQL では既定の `TimeZone`
 で、`ALTER DATABASE` や `ALTER ROLE` の既定値を含みますが、移行ユーザー自身の既定値は含みません。

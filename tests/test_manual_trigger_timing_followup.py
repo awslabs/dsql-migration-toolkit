@@ -12,9 +12,10 @@ the tool does not have (v0.1.592 release follow-up).
 * Section 10.3's runbooks never mentioned triggers, though chapters 2, 4, 6 and 11 send the
   reader to re-create them at cut over. The Full Load only runbook now says a Drop & reload
   drops a table's triggers, and the Full Load + CDC one says to re-create them after the
-  final drain and before repointing (or ENABLE the ones created disabled), linking 4.4. The
-  Cut over screen has no such step (the tool migrates no trigger), so the runbook says the
-  screen does not list it instead of claiming to mirror it.
+  final drain and before repointing (or ENABLE the ones created disabled), linking 4.4.
+  (v0.1.596 step 10: the Cut over screen now lists Evaluation's triggers and routines under
+  "Before you repoint: re-create triggers and routines", so 10.3 says it does, and no longer
+  that the screen does not list them; this file's runbook pins follow.)
 * FAQ Q20 said a PostgreSQL scheduler like pg_cron is flagged UNSUPPORTED; the PostgreSQL
   collector returns no events and no rule reads pg_cron, so only a MySQL event is flagged.
   pg_cron itself is listed like any extension installed in the migrated database
@@ -170,51 +171,70 @@ _ANCHOR_4_4 = {
     "ko": "04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식",
     "ja": "04-cdc-and-dsql-constraints.md#44-sink-がデータパスで-dsql-の制約を処理する方法",
 }
-# What each part of 10.3 must now say.
+# What each part of 10.3 must now say (v0.1.596 step 10: the Cut over step lists the
+# triggers and routines, so the runbooks point to its block instead of saying it does not).
 _RUNBOOK = {
     "en": {
-        "intro": "plus one task the screen does not list: re-creating the triggers, functions "
-        "and procedures, which the tool does not migrate.",
-        "full-load-only": "A reload drops the table's triggers too, which the Cut over step "
-        "does not list (the tool migrates none): re-create them after the reload",
-        "full-load-only-repoint": "**Create the triggers before you repoint.** The Cut over "
-        "step does not list this: the tool migrates no trigger, so you create them on Aurora "
-        "DSQL yourself, now that the load is done",
+        "intro": "clear); below is the same guidance for each path.",
+        "full-load-only": "A reload drops the table's triggers too, and its dialog lists them "
+        "with their `CREATE TRIGGER`: re-create them after the reload.",
+        "full-load-only-repoint": "**Create the triggers before you repoint.** The tool "
+        "migrates no trigger or routine. The Cut over step lists each one Evaluation found under "
+        "*Before you repoint: re-create triggers and routines*, functions and procedures first, "
+        "with its grade and Evaluation's advice: create the triggers on Aurora DSQL now that the "
+        "load is done",
         "cdc": (
-            "**Re-create the triggers before you repoint.** The Cut over step does not list "
-            "this",
-            "after the final drain, or `ENABLE TRIGGER` the ones you created disabled",
+            "**Re-create the triggers before you repoint.** The tool migrates no trigger or "
+            "routine. Create the triggers the Cut over step lists under *Before you repoint: "
+            "re-create triggers and routines*",
+            "after the final drain, or `ENABLE TRIGGER` the ones you created disabled (and the "
+            "ones you disabled when the Full Load or Start CDC dialog warned)",
         ),
     },
     "ko": {
-        "intro": "화면에는 없는 작업 하나를 더한 것입니다: 도구가 마이그레이션하지 않는 트리거, "
-        "함수, 프로시저를 다시 만드는 일입니다.",
-        "full-load-only": "다시 적재하면 테이블의 트리거도 함께 사라집니다. Cut over 단계는 이를 "
-        "안내하지 않으니",
-        "full-load-only-repoint": "**애플리케이션을 전환하기 전에 트리거를 만드세요.** Cut over "
-        "단계는 이를 안내하지 않습니다: 도구는 트리거를 마이그레이션하지 않으므로, 적재가 끝난 지금 "
-        "Aurora DSQL에 직접 만드세요",
+        "intro": "UI의 **Cut over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 경로별 "
+        "안내입니다.",
+        "full-load-only": "다시 적재하면 테이블의 트리거도 함께 사라지며, 실행을 확인하는 대화 "
+        "상자가 사라지는 트리거를 `CREATE TRIGGER`와 함께 보여 줍니다: 다시 적재한 뒤 그 트리거를 "
+        "다시 만드세요.",
+        "full-load-only-repoint": "**애플리케이션을 전환하기 전에 트리거를 만드세요.** 도구는 "
+        "트리거도 루틴도 마이그레이션하지 않습니다. Cut over 단계가 Evaluation이 찾은 것을 하나하나 "
+        "*Before you repoint: re-create triggers and routines* 아래에 함수와 프로시저부터 등급과 "
+        "Evaluation의 권고와 함께 나열하니, 적재가 끝난 지금 Aurora DSQL에 트리거를 만드세요",
         "cdc": (
-            "**애플리케이션을 전환하기 전에 트리거를 다시 만드세요.** Cut over 단계는 이를 안내하지 "
-            "않습니다",
-            "최종 드레인 뒤에 Aurora DSQL에 직접 만들거나, 비활성화한 채 만들어 둔 트리거를 "
-            "활성화하세요(`ENABLE TRIGGER`",
+            "**애플리케이션을 전환하기 전에 트리거를 다시 만드세요.** 도구는 트리거도 루틴도 "
+            "마이그레이션하지 않습니다. Cut over 단계가 *Before you repoint: re-create triggers "
+            "and routines* 아래에 나열하는 트리거를",
+            "최종 드레인 뒤에 Aurora DSQL에 직접 만들거나, 비활성화한 채 만들어 둔 트리거와 Full "
+            "Load나 Start CDC 대화 상자의 경고를 보고 비활성화한 트리거를 활성화하세요(`ENABLE "
+            "TRIGGER`",
         ),
     },
     "ja": {
-        "intro": "画面には載っていない作業を 1 つ加えたものです: ツールが移行しないトリガー、"
-        "関数、プロシージャの作り直しです。",
-        "full-load-only": "再ロードするとテーブルのトリガーも一緒に消えますが、Cut over ステップは"
-        "これを示しません",
-        "full-load-only-repoint": "**再ポイントする前にトリガーを作成する。** Cut over ステップは"
-        "これを示しません: ツールはトリガーを移行しないため、ロードが終わったこの時点で Aurora DSQL "
-        "に自分で作成します",
+        "intro": "以下は、それと同じ各経路向けのガイダンスです。",
+        "full-load-only": "再ロードするとテーブルのトリガーも一緒に消え、実行を確認するダイアログ"
+        "が消えるトリガーを `CREATE TRIGGER` とともに示します: 再ロードの後にそれらを作り直して"
+        "ください。",
+        "full-load-only-repoint": "**再ポイントする前にトリガーを作成する。** ツールはトリガーも"
+        "ルーチンも移行しません。Cut over ステップは、Evaluation が見つけたそれぞれを *Before you "
+        "repoint: re-create triggers and routines* の下に、関数とプロシージャを先にして、等級と "
+        "Evaluation の助言とともに一覧するので、ロードが終わったこの時点で Aurora DSQL にトリガーを"
+        "作成します",
         "cdc": (
-            "**再ポイントする前にトリガーを作り直す。** Cut over ステップはこれを示しません",
-            "最終ドレインの後に Aurora DSQL で自分で作成するか、無効にして作成しておいたトリガーを"
-            "有効にします (`ENABLE TRIGGER`",
+            "**再ポイントする前にトリガーを作り直す。** ツールはトリガーもルーチンも移行しません。"
+            "Cut over ステップが *Before you repoint: re-create triggers and routines* の下に"
+            "一覧するトリガーを",
+            "最終ドレインの後に Aurora DSQL で自分で作成するか、無効にして作成しておいたトリガーと、"
+            "Full Load または Start CDC のダイアログの警告を見て無効にしたトリガーを有効にします "
+            "(`ENABLE TRIGGER`",
         ),
     },
+}
+# What 10.3 said while the Cut over screen listed no trigger: gone, since it now does.
+_SCREEN_DOES_NOT_LIST = {
+    "en": ("does not list", "plus one task"),
+    "ko": ("안내하지 않", "화면에는 없는 작업"),
+    "ja": ("示しません", "画面には載っていない作業"),
 }
 
 
@@ -230,30 +250,42 @@ _ROUTINES = {
 }
 
 
-def _cut_over_screen_text() -> str:
-    """Every step of both runbooks the Cut over screen shows."""
-    from tests.test_g25_fl_r8 import _cutover_steps
+# The Cut over block that lists Evaluation's triggers and routines (v0.1.596 step 7).
+_OBJECTS_BLOCK = "Before you repoint: re-create triggers and routines"
 
-    return " ".join(
-        text for cdc in (False, True) for text in _cutover_steps(cdc_in_use=cdc).values()
+
+@pytest.mark.parametrize("cdc_in_use", [False, True])
+def test_the_cut_over_screen_lists_the_inventorys_triggers(cdc_in_use: bool) -> None:
+    """The fact the manual is pinned to: on both paths the Cut over runbook lists the
+    triggers and routines Evaluation found, under its own block (not a numbered step), and
+    shows nothing of the kind when Evaluation found none."""
+    from dsql_migrator.ui.validation import _render_cutover_section
+
+    from tests.test_cutover_objects_ui import _mysql_groups, _Ui
+    from tests.test_ui_validation import _cutover_summary, _no_drift
+
+    ui = _Ui()
+    _render_cutover_section(
+        ui, _cutover_summary(), _no_drift(), cdc_in_use=cdc_in_use,
+        source_objects=_mysql_groups(),
     )
-
-
-def test_the_cut_over_screen_lists_no_trigger_step() -> None:
-    """The fact the manual is pinned to: the tool migrates no trigger and its Cut over runbook
-    has no trigger step, so the manual must not present one as mirrored from the screen."""
-    assert "trigger" not in _cut_over_screen_text().lower()
+    assert _OBJECTS_BLOCK in ui.texts
+    assert "shop.trg_orders_bi" in ui.texts
+    plain = _Ui()
+    _render_cutover_section(plain, _cutover_summary(), _no_drift(), cdc_in_use=cdc_in_use)
+    assert _OBJECTS_BLOCK not in plain.texts
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_runbooks_say_to_re_create_triggers_and_that_the_screen_does_not(
-    language: str,
-) -> None:
+def test_the_runbooks_say_to_re_create_triggers(language: str) -> None:
     # FAILS WITHOUT THE FIX: 10.3 never mentioned triggers, and said it was "the same
-    # guidance" as the screen's runbook.
-    assert "trigger" not in _cut_over_screen_text().lower()
+    # guidance" as the screen's runbook; then (v0.1.592..v0.1.595) it said the screen does
+    # not list them, which the Cut over block of v0.1.596 made untrue.
     chapter = _chapter(language, "10-conclusion.md")
     section = chapter.split(_flat(language, _SECTION_10_3[language]), 1)[1]
+    section = section.split(_flat(language, "## 10.4"), 1)[0]
+    for stale in _SCREEN_DOES_NOT_LIST[language]:
+        assert _flat(language, stale) not in section, (language, stale)
     intro, rest = section.split(_flat(language, _FULL_LOAD_ONLY[language]), 1)
     full_load_only, rest = rest.split(_flat(language, _WITH_CDC[language]), 1)
     with_cdc = rest.split(_flat(language, _ROLLBACK[language]), 1)[0]

@@ -21,6 +21,15 @@
   target-surplus bullet: recover the table as How to recover says (Reload specific tables,
   Drop & reload, CDC stopped), re-run Validation, then re-create the trigger (for CDC at
   cut over), in that order because for CDC Validation comes before Cut over.
+* (step 10) Section 10.3's runbooks point to the Cut over blocks: *Before you repoint:
+  re-create triggers and routines* (each trigger and routine Evaluation found) and its
+  **Check Aurora DSQL**, shown only when Evaluation found a trigger, or a routine other than
+  an aggregate or window function, which gives the ``ENABLE TRIGGER`` of each disabled
+  trigger, the ones disabled when a dialog warned included (otherwise enable them yourself);
+  and *Before you repoint: set the session time zone* with its ``SET TIME ZONE``. Chapter 2's
+  time-zone paragraph says the Cut over step repeats the statement, and, for a zone
+  Evaluation could not tell, what to run and how a MySQL source changes its clock defaults
+  on Aurora DSQL once the rows are loaded.
 
 Fact pins: the headers the manual quotes are built by ``trigger_notices`` (with "N" for the
 count), and the timing and statements it states are what those texts say. Phrases are
@@ -376,3 +385,241 @@ def test_5_4_says_how_to_recover_a_table_a_trigger_changed(lang: str) -> None:
     card = section.split(_flat(lang, "**How to recover**"), 2)[2]
     assert _has(lang, card, "**Reload specific tables**"), lang
     assert _has(lang, card, "**Drop & reload**"), lang
+
+
+# -- Section 10.3 (step 10) ------------------------------------------------------------------
+
+_OBJECTS_LABEL = "Before you repoint: re-create triggers and routines"
+_TIME_ZONE_LABEL = "Before you repoint: set the session time zone"
+_CHECK_BUTTON = "Check Aurora DSQL"
+_NOT_FOUND = "not found under this name"
+
+# Full Load only, step 4 (repoint): the triggers-and-routines block and its check.
+_10_3_CHECK = {
+    "en": (
+        "The Cut over step lists each one Evaluation found under *Before you repoint: re-create "
+        "triggers and routines*, functions and procedures first, with its grade and "
+        "Evaluation's advice",
+        "**Check Aurora DSQL**, shown when Evaluation found a trigger, or a routine other than "
+        "an aggregate or window function, on the source, reads Aurora DSQL's catalog and "
+        "changes nothing.",
+        "It says which of them exist there under the same name (one re-created under another "
+        "name reads *not found under this name*) and which triggers are disabled, with the "
+        "`ALTER TABLE … ENABLE TRIGGER …` of each, including the ones you disabled when the "
+        "Full Load dialog warned.",
+        "Run that statement for each one you disabled for the load, and leave one the source "
+        "has disabled as it is. When the Cut over step shows no check, enable the triggers you "
+        "disabled yourself.",
+    ),
+    "ko": (
+        "Cut over 단계가 Evaluation이 찾은 것을 하나하나 *Before you repoint: re-create triggers "
+        "and routines* 아래에 함수와 프로시저부터 등급과 Evaluation의 권고와 함께 나열하니",
+        "**Check Aurora DSQL**은 Evaluation이 소스에서 트리거나, 집계 함수·윈도 함수가 아닌 루틴을 "
+        "찾았을 때 표시되며, Aurora DSQL의 카탈로그를 읽기만 하고 아무것도 바꾸지 않습니다.",
+        "그중 어떤 것이 같은 이름으로 있는지(다른 이름으로 다시 만든 것은 *not found under this "
+        "name*으로 표시), 어떤 트리거가 비활성화되어 있는지를 각각의 `ALTER TABLE … ENABLE TRIGGER "
+        "…`와 함께 알려 주며, Full Load 대화 상자의 경고를 보고 비활성화한 트리거도 포함합니다.",
+        "적재를 위해 비활성화한 트리거마다 그 구문을 실행하고, 소스에서 비활성화된 트리거는 그대로 "
+        "두세요. Cut over 단계에 이 확인이 없으면 비활성화한 트리거를 직접 활성화하세요.",
+    ),
+    "ja": (
+        "Cut over ステップは、Evaluation が見つけたそれぞれを *Before you repoint: re-create "
+        "triggers and routines* の下に、関数とプロシージャを先にして、等級と Evaluation の助言"
+        "とともに一覧する",
+        "**Check Aurora DSQL** は、Evaluation がソースでトリガー、または集約関数・ウィンドウ関数"
+        "以外のルーチンを見つけたときに表示され、Aurora DSQL のカタログを読むだけで何も変更しません。",
+        "そのうちどれが同じ名前で存在するか (別の名前で作り直したものは *not found under this "
+        "name* と表示)、どのトリガーが無効になっているかを、それぞれの `ALTER TABLE … ENABLE "
+        "TRIGGER …` とともに示し、Full Load のダイアログの警告を見て無効にしたトリガーも含みます。",
+        "ロードのために無効にしたトリガーごとにそのステートメントを実行し、ソースで無効になっている"
+        "トリガーはそのままにします。Cut over ステップにこのチェックがない場合は、無効にしたトリガー"
+        "を自分で有効にします。",
+    ),
+}
+# Full Load + CDC, step 5: the same block, and the check as in Full Load only.
+_10_3_CDC_CHECK = {
+    "en": "**Check Aurora DSQL** works as in step 4 of Full Load only above.",
+    "ko": "**Check Aurora DSQL**은 위 Full Load only의 4단계와 같이 동작합니다.",
+    "ja": "**Check Aurora DSQL** は上の Full Load only のステップ 4 と同じように動作します。",
+}
+# Both runbooks: the session time zone.
+_10_3_TIME_ZONE = {
+    "en": "**Set the session time zone.** When Evaluation reported `SOURCE_TIME_ZONE`, *Before "
+    "you repoint: set the session time zone* gives the statement (`SET TIME ZONE "
+    "'Asia/Seoul'`) the application runs on every new Aurora DSQL connection; when Evaluation "
+    "could not tell the zone, it says to run `SET TIME ZONE` with the zone the application's "
+    "sessions use.",
+    "ko": "**세션 시간대를 설정하세요.** Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 *Before you "
+    "repoint: set the session time zone*이 애플리케이션이 새 Aurora DSQL 연결마다 실행할 "
+    "구문(`SET TIME ZONE 'Asia/Seoul'`)을 보여 주고, Evaluation이 시간대를 판별하지 못했다면 "
+    "애플리케이션 세션이 쓰는 시간대로 `SET TIME ZONE`을 실행하라고 알려 줍니다.",
+    "ja": "**セッションのタイムゾーンを設定する。** Evaluation が `SOURCE_TIME_ZONE` を報告した"
+    "場合、*Before you repoint: set the session time zone* が、アプリケーションが Aurora DSQL "
+    "への新しい接続ごとに実行するステートメント (`SET TIME ZONE 'Asia/Seoul'`) を示します。"
+    "Evaluation がタイムゾーンを判別できなかった場合は、アプリケーションのセッションが使う"
+    "タイムゾーンで `SET TIME ZONE` を実行するよう示します。",
+}
+_10_3_HEADINGS = {
+    "en": ("### Full Load only (a short maintenance freeze)",
+           "### Full Load + CDC (near-zero-downtime)", "### Rollback anchor"),
+    "ko": ("### Full load only (짧은 점검 동결)", "### Full load + CDC (거의 무중단)", "### 롤백 앵커"),
+    "ja": ("### Full Load のみ（短いメンテナンス凍結）", "### Full Load + CDC（ほぼ無停止）",
+           "### ロールバックのアンカー"),
+}
+
+
+def _step(lang: str, runbook: str, number: int) -> str:
+    """Step ``number`` of a flattened runbook, up to the next one."""
+    body = runbook.split(_flat(lang, f" {number}. **"), 1)[1]
+    return body.split(_flat(lang, f" {number + 1}. **"), 1)[0]
+
+
+def _10_3_runbooks(lang: str) -> "tuple[str, str]":
+    """Full Load only's step 4 and Full Load + CDC's step 5 (where each repoints)."""
+    section = _section(lang, "10-conclusion.md", "## 10.3", "## 10.4")
+    full_load_only, with_cdc, rollback = (_flat(lang, h) for h in _10_3_HEADINGS[lang])
+    rest = section.split(full_load_only, 1)[1]
+    full_load_only_runbook, rest = rest.split(with_cdc, 1)
+    cdc_runbook = rest.split(rollback, 1)[0]
+    return _step(lang, full_load_only_runbook, 4), _step(lang, cdc_runbook, 5)
+
+
+def test_the_cut_over_blocks_are_the_ones_the_manual_names() -> None:
+    """The labels, the button and the status 10.3 quotes are what the Cut over screen shows,
+    and its time-zone statement is the block's."""
+    from dsql_migrator.ui.validation import _render_cutover_section
+
+    from tests.test_cutover_objects_ui import _check, _mysql_groups, _Ui
+    from tests.test_cutover_time_zone import _resolved
+    from tests.test_ui_validation import _cutover_summary, _no_drift
+
+    groups = _mysql_groups()
+    for cdc_in_use in (False, True):
+        ui = _Ui()
+        _render_cutover_section(
+            ui, _cutover_summary(), _no_drift(), cdc_in_use=cdc_in_use, source_objects=groups,
+            on_check_objects=lambda: None,
+            session_time_zone=_resolved({"time_zone": "Asia/Seoul"}),
+        )
+        assert _OBJECTS_LABEL in ui.texts and _TIME_ZONE_LABEL in ui.texts, cdc_in_use
+        assert ui.buttons(_CHECK_BUTTON), cdc_in_use
+        assert "SET TIME ZONE 'Asia/Seoul';" in ui.texts, cdc_in_use
+    # A name the check does not find reads "not found under this name".
+    ui = _Ui()
+    _render_cutover_section(
+        ui, _cutover_summary(), _no_drift(), cdc_in_use=False, source_objects=groups,
+        objects_check=_check(groups), on_check_objects=lambda: None,
+    )
+    assert f"shop.trg_orders_bi — {_NOT_FOUND}" in ui.texts
+
+
+def test_the_check_lists_a_trigger_disabled_for_the_load_with_its_enable() -> None:
+    """10.3's "including the ones you disabled when the ... dialog warned": a disabled
+    trigger on a migrated table gets its ENABLE TRIGGER whether or not Evaluation listed it,
+    and the screen says to run it only for one disabled for the load or CDC."""
+    from tests.test_cutover_objects import _t
+    from tests.test_cutover_objects_ui import _check, _mysql_groups
+
+    groups = _mysql_groups()
+    check = _check(groups, [
+        _t("shop", "orders", "trg_orders_bi", "D"), _t("shop", "orders", "legacy_audit", "D"),
+    ])
+    assert check.enable_statements == ("ALTER TABLE shop.orders ENABLE TRIGGER trg_orders_bi;",)
+    assert check.also_disabled == ("ALTER TABLE shop.orders ENABLE TRIGGER legacy_audit;",)
+    from dsql_migrator.ui.cutover import _ENABLE_INTRO
+
+    assert "for each one you disabled for the load or CDC" in _ENABLE_INTRO
+    assert "leave one that is disabled or replica-only on the source as it is" in _ENABLE_INTRO
+
+
+def test_the_check_is_offered_for_a_trigger_or_a_routine_other_than_an_aggregate() -> None:
+    """10.3's "shown when Evaluation found a trigger, or a routine other than an aggregate or
+    window function": the screen offers the check only when a group is checked."""
+    from dsql_migrator.core.models import ObjectType
+    from dsql_migrator.ui.cutover_objects import cutover_source_objects
+
+    from tests.test_cutover_objects import _report, _routine, _trigger
+
+    def _checked(**found) -> bool:
+        report = _report(is_postgres=True, tables=["app.orders"], **found)
+        return any(group.checked for group in cutover_source_objects(report, is_postgres=True))
+
+    assert _checked(triggers=[_trigger("app.orders.set_upd")])
+    assert _checked(routines=[_routine("app.f()", unsupported_kind="LANGUAGE plpython3u function")])
+    assert _checked(routines=[_routine("app.p()", ObjectType.PROCEDURE)])
+    assert not _checked(routines=[
+        _routine("app.agg(integer)", unsupported_kind="aggregate"),
+        _routine("app.win(integer)", unsupported_kind="window function"),
+    ])
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_10_3_points_to_the_cut_over_blocks(lang: str) -> None:
+    # FAILS WITHOUT THE FIX: 10.3 said the Cut over step does not list the triggers and gave
+    # no session time zone at all.
+    full_load_only, with_cdc = _10_3_runbooks(lang)
+    for phrase in _10_3_CHECK[lang]:
+        assert _has(lang, full_load_only, phrase), (lang, phrase)
+    assert _has(lang, with_cdc, f"*{_OBJECTS_LABEL}*"), lang
+    assert _has(lang, with_cdc, _10_3_CDC_CHECK[lang]), lang
+    for step in (full_load_only, with_cdc):
+        assert _has(lang, step, _10_3_TIME_ZONE[lang]), lang
+        assert _has(lang, step, f"*{_TIME_ZONE_LABEL}*"), lang
+    assert _has(lang, full_load_only, f"*{_NOT_FOUND}*"), lang
+
+
+# -- Chapter 2's time-zone paragraph (step 10) -------------------------------------------------
+
+_TIME_ZONE_HEADING = {
+    "en": "### Source time zone and server settings",
+    "ko": "### 소스 시간대와 서버 설정",
+    "ja": "### ソースのタイムゾーンとサーバー設定",
+}
+_CHAPTER_2_CUT_OVER = {
+    "en": "The Cut over step repeats the statement under *Before you repoint: set the session "
+    "time zone*; for an advisory item it says what to run, and on a MySQL source how to change "
+    "those defaults on Aurora DSQL once the rows are loaded (`ALTER TABLE … ALTER COLUMN … SET "
+    "DEFAULT`, which keeps them).",
+    "ko": "Cut over 단계는 *Before you repoint: set the session time zone* 아래에 이 구문을 다시 "
+    "보여 주며, 권고 항목이라면 무엇을 실행할지를, MySQL 소스라면 행을 적재한 뒤 Aurora DSQL에서 "
+    "그 기본값들을 바꾸는 방법(행을 그대로 두는 `ALTER TABLE … ALTER COLUMN … SET DEFAULT`)도 "
+    "알려 줍니다.",
+    "ja": "Cut over ステップは *Before you repoint: set the session time zone* の下にこの"
+    "ステートメントをもう一度示し、アドバイザリー項目なら何を実行するかを、MySQL ソースなら行を"
+    "ロードした後に Aurora DSQL でそれらのデフォルトを変更する方法 (行をそのまま保つ "
+    "`ALTER TABLE … ALTER COLUMN … SET DEFAULT`) も示します。",
+}
+
+
+def test_the_advisory_block_says_what_to_run_and_how_mysql_changes_its_defaults() -> None:
+    """The facts chapter 2's sentence rests on: when Evaluation could not tell the zone, the
+    block says to run SET TIME ZONE with the sessions' zone, and, for a MySQL source only,
+    how to change the clock defaults with ALTER COLUMN ... SET DEFAULT."""
+    from tests.test_cutover_time_zone import (
+        _ADVISORY,
+        _MYSQL_DEFAULTS,
+        _MYSQL_SYSTEM,
+        _PG,
+        _PG_POSIX_RULE,
+        _block,
+        _resolved,
+    )
+    from tests.test_cutover_time_zone import _section as _time_zone_section
+
+    mysql = _block(_time_zone_section(_resolved(_MYSQL_SYSTEM)))
+    assert _ADVISORY in mysql and _MYSQL_DEFAULTS in mysql
+    assert "ALTER TABLE ... ALTER COLUMN ... SET DEFAULT" in _MYSQL_DEFAULTS
+    assert "keeps the loaded rows" in _MYSQL_DEFAULTS
+    postgres = _block(
+        _time_zone_section(_resolved(_PG_POSIX_RULE, _PG), source_engine="PostgreSQL")
+    )
+    assert _ADVISORY in postgres and _MYSQL_DEFAULTS not in postgres
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_chapter_2_says_the_cut_over_step_repeats_the_time_zone_statement(lang: str) -> None:
+    # FAILS WITHOUT THE FIX: chapter 2 gave the statement, and the Cut over step did not.
+    paragraph = _section(
+        lang, "02-evaluation-and-schema-conversion.md", _TIME_ZONE_HEADING[lang], "## 2.5"
+    )
+    assert _has(lang, paragraph, _CHAPTER_2_CUT_OVER[lang]), lang

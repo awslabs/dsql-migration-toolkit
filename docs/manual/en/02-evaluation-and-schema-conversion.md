@@ -772,7 +772,10 @@ a fixed offset, `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE`: written as `'+
 PostgreSQL reads the offset as west of UTC) on every new Aurora DSQL connection, or names
 the zone in its SQL. When the zone cannot be told, an advisory item says so and the
 conversion assumes UTC: if the source is not in UTC, edit those defaults in Schema
-Conversion and set the zone in the application. The
+Conversion and set the zone in the application. The Cut over step repeats the statement
+under *Before you repoint: set the session time zone*; for an advisory item it says what to
+run, and on a MySQL source how to change those defaults on Aurora DSQL once the rows are
+loaded (`ALTER TABLE … ALTER COLUMN … SET DEFAULT`, which keeps them). The
 zone read is the one an application session gets by default: on MySQL the GLOBAL
 `time_zone` (or the one the parameter group's `init_connect` sets), on PostgreSQL the
 default `TimeZone`, including an `ALTER DATABASE` or `ALTER ROLE` default but not the

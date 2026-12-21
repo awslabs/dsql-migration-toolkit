@@ -89,8 +89,7 @@ make. The UI shows the matching runbook on the **Cut over** step once Validation
 clean MATCH (and, for CDC, the dead-letter check in
 [§5.5](05-validation.md#55-cdc-dead-letters-and-cut-over) and the source schema re-check
 in [§5.7](05-validation.md#57-source-schema-changes-and-cut-over) clear); below is the
-same guidance for each path, plus one task the screen does not list: re-creating the
-triggers, functions and procedures, which the tool does not migrate.
+same guidance for each path.
 
 ### Full Load only (a short maintenance freeze)
 
@@ -105,9 +104,8 @@ lasts the length of the load + validation.
    made since), then validate with CHECKSUM. A reload drops a table's foreign keys with
    it: click **Apply foreign keys** again on the Data Migration step (or on Cut over) —
    each key is added at once and enforces every new write, and Aurora DSQL validates the
-   rows already loaded in the background. A reload drops the table's triggers too, which
-   the Cut over step does not list (the tool migrates none): re-create them after the
-   reload, with any you have not created yet, before you repoint.
+   rows already loaded in the background. A reload drops the table's triggers too, and its
+   dialog lists them with their `CREATE TRIGGER`: re-create them after the reload.
 3. **Validation** — confirm a clean **MATCH** (the go/no-go gate). On a PostgreSQL source,
    a sequence no column owns (Evaluation's `PG_STANDALONE_SEQUENCE`) is then yours to move
    past the source's final value: the Cut over step lists each one under *Before you
@@ -116,11 +114,25 @@ lasts the length of the load + validation.
    with the two values it returns (`SELECT setval('<seq>', <last_value>, <is_called>)`).
 4. **Repoint the application** to the DSQL endpoint (PostgreSQL wire, IAM-token auth — no
    password). Smoke-test the critical read/write paths.
-   - **Create the triggers before you repoint.** The Cut over step does not list this: the
-     tool migrates no trigger, so you create them on Aurora DSQL yourself, now that the load
-     is done (with any a reload in step 2 dropped). Also create the functions and
-     procedures the application calls (a routine any time before its callers, a trigger's
-     function before its trigger).
+   - **Create the triggers before you repoint.** The tool migrates no trigger or routine.
+     The Cut over step lists each one Evaluation found under *Before you repoint: re-create
+     triggers and routines*, functions and procedures first, with its grade and
+     Evaluation's advice: create the triggers on Aurora DSQL now that the load is done (with
+     any a reload in step 2 dropped). Also create the functions and procedures the
+     application calls (a routine any time before its callers, a trigger's function before
+     its trigger). **Check Aurora DSQL**, shown when Evaluation found a trigger, or a
+     routine other than an aggregate or window function, on the source, reads Aurora DSQL's
+     catalog and changes nothing. It says which of them exist there under the same name (one
+     re-created under another name reads *not found under this name*) and which triggers
+     are disabled, with the `ALTER TABLE … ENABLE TRIGGER …` of each, including the ones you
+     disabled when the Full Load dialog warned. Run that statement for each one you
+     disabled for the load, and leave one the source has disabled as it is. When the Cut
+     over step shows no check, enable the triggers you disabled yourself.
+   - **Set the session time zone.** When Evaluation reported `SOURCE_TIME_ZONE`, *Before
+     you repoint: set the session time zone* gives the statement
+     (`SET TIME ZONE 'Asia/Seoul'`) the application runs on every new Aurora DSQL
+     connection; when Evaluation could not tell the zone, it says to run `SET TIME ZONE`
+     with the zone the application's sessions use.
 5. **Lift the freeze** — the application is now live on DSQL.
 
 ### Full Load + CDC (near-zero-downtime)
@@ -168,13 +180,21 @@ freeze shrinks to just the final drain + smoke test.
      does Start CDC's **Remove foreign keys**, so apply the keys again after the final
      drain. Keys not in place and keys not validated are two separate holds, each with its
      own choice.
-   - **Re-create the triggers before you repoint.** The Cut over step does not list this:
-     the tool migrates no trigger, so you create them on Aurora DSQL yourself, after the
-     final drain, or `ENABLE TRIGGER` the ones you created disabled
+   - **Re-create the triggers before you repoint.** The tool migrates no trigger or
+     routine. Create the triggers the Cut over step lists under *Before you repoint:
+     re-create triggers and routines* (as in step 4 of Full Load only above) on Aurora DSQL
+     after the final drain, or `ENABLE TRIGGER` the ones you created disabled (and the ones
+     you disabled when the Full Load or Start CDC dialog warned)
      ([§4.4](04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path)).
      A trigger that exists while CDC writes does again what the copied rows already hold.
      Also create the functions and procedures the application calls (a routine any time
-     before its callers, a trigger's function before its trigger).
+     before its callers, a trigger's function before its trigger). **Check Aurora DSQL**
+     works as in step 4 of Full Load only above.
+   - **Set the session time zone.** When Evaluation reported `SOURCE_TIME_ZONE`, *Before
+     you repoint: set the session time zone* gives the statement
+     (`SET TIME ZONE 'Asia/Seoul'`) the application runs on every new Aurora DSQL
+     connection; when Evaluation could not tell the zone, it says to run `SET TIME ZONE`
+     with the zone the application's sessions use.
 6. **Tear the CDC pipeline down LAST** — click **Start over (top right)** → *Delete all
    CDC infrastructure*. It ends replication, stops MSK / MSK Connect / NAT cost, and
    clears the old stack (a future fresh Full Load or CDC needs it removed before it can

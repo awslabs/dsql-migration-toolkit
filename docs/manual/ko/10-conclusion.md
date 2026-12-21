@@ -81,8 +81,7 @@ DSQL을 쓰기 시작하는 순간입니다. 도구가 대신 수행해 주지 *
 사용자만 내릴 수 있는 운영상의 결정입니다. Validation이 깨끗한 MATCH가 되면(CDC이면
 [§5.5](05-validation.md#55-cdc-dead-letter와-컷오버)의 dead-letter 확인과
 [§5.7](05-validation.md#57-소스-스키마-변경과-컷오버)의 소스 스키마 재확인까지 해소되면) UI의 **Cut
-over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 안내에 화면에는 없는 작업 하나를 더한
-것입니다: 도구가 마이그레이션하지 않는 트리거, 함수, 프로시저를 다시 만드는 일입니다.
+over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 경로별 안내입니다.
 
 ### Full load only (짧은 점검 동결)
 
@@ -95,9 +94,9 @@ over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 �
    빠진 행만 채우고 그 뒤의 UPDATE/DELETE는 적용하지 않습니다 — 그다음 CHECKSUM으로 검증. 다시
    적재하면 테이블의 외래 키도 함께 사라지므로, Data Migration 단계(또는 Cut over)에서 **Apply
    foreign keys**를 다시 클릭하세요 — 각 키가 바로 추가되어 모든 신규 쓰기를 강제하고, 이미 적재된
-   행은 Aurora DSQL이 백그라운드에서 검증합니다. 다시 적재하면 테이블의 트리거도 함께 사라집니다.
-   Cut over 단계는 이를 안내하지 않으니(도구는 트리거를 마이그레이션하지 않습니다), 다시 적재한 뒤
-   애플리케이션을 전환하기 전에 그 트리거를 다시 만들고, 아직 만들지 않은 트리거도 함께 만드세요.
+   행은 Aurora DSQL이 백그라운드에서 검증합니다. 다시 적재하면 테이블의 트리거도 함께 사라지며,
+   실행을 확인하는 대화 상자가 사라지는 트리거를 `CREATE TRIGGER`와 함께 보여 줍니다: 다시 적재한
+   뒤 그 트리거를 다시 만드세요.
 3. **Validation** — 깨끗한 **MATCH** 확인(go/no-go 게이트). PostgreSQL 소스라면 어떤 컬럼도 소유하지
    않는 시퀀스(Evaluation의 `PG_STANDALONE_SEQUENCE`)는 이제 직접 소스의 최종 값 다음으로 옮겨야
    합니다: Cut over 단계가 *Before you repoint: move standalone sequences past the source* 아래에
@@ -106,10 +105,22 @@ over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 �
    나열합니다.
 4. **애플리케이션을 DSQL 엔드포인트로 전환**(PostgreSQL 와이어, IAM 토큰 인증 — 비밀번호 없음). 핵심
    읽기/쓰기 경로 스모크 테스트.
-   - **애플리케이션을 전환하기 전에 트리거를 만드세요.** Cut over 단계는 이를 안내하지 않습니다:
-     도구는 트리거를 마이그레이션하지 않으므로, 적재가 끝난 지금 Aurora DSQL에 직접 만드세요(2단계의
-     다시 적재로 사라진 트리거도 함께). 애플리케이션이 호출하는 함수와 프로시저도 만드세요(루틴은
-     그것을 호출하는 쪽보다 먼저라면 언제든, 트리거의 함수는 그 트리거보다 먼저).
+   - **애플리케이션을 전환하기 전에 트리거를 만드세요.** 도구는 트리거도 루틴도 마이그레이션하지
+     않습니다. Cut over 단계가 Evaluation이 찾은 것을 하나하나 *Before you repoint: re-create
+     triggers and routines* 아래에 함수와 프로시저부터 등급과 Evaluation의 권고와 함께 나열하니,
+     적재가 끝난 지금 Aurora DSQL에 트리거를 만드세요(2단계의 다시 적재로 사라진 트리거도 함께).
+     애플리케이션이 호출하는 함수와 프로시저도 만드세요(루틴은 그것을 호출하는 쪽보다 먼저라면
+     언제든, 트리거의 함수는 그 트리거보다 먼저). **Check Aurora DSQL**은 Evaluation이 소스에서
+     트리거나, 집계 함수·윈도 함수가 아닌 루틴을 찾았을 때 표시되며, Aurora DSQL의 카탈로그를 읽기만
+     하고 아무것도 바꾸지 않습니다. 그중 어떤 것이 같은 이름으로 있는지(다른 이름으로 다시 만든 것은
+     *not found under this name*으로 표시), 어떤 트리거가 비활성화되어 있는지를 각각의
+     `ALTER TABLE … ENABLE TRIGGER …`와 함께 알려 주며, Full Load 대화 상자의 경고를 보고 비활성화한
+     트리거도 포함합니다. 적재를 위해 비활성화한 트리거마다 그 구문을 실행하고, 소스에서 비활성화된
+     트리거는 그대로 두세요. Cut over 단계에 이 확인이 없으면 비활성화한 트리거를 직접 활성화하세요.
+   - **세션 시간대를 설정하세요.** Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 *Before you
+     repoint: set the session time zone*이 애플리케이션이 새 Aurora DSQL 연결마다 실행할
+     구문(`SET TIME ZONE 'Asia/Seoul'`)을 보여 주고, Evaluation이 시간대를 판별하지 못했다면
+     애플리케이션 세션이 쓰는 시간대로 `SET TIME ZONE`을 실행하라고 알려 줍니다.
 5. **동결 해제** — 애플리케이션이 DSQL에서 라이브.
 
 ### Full load + CDC (거의 무중단)
@@ -152,13 +163,19 @@ over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 �
    - CDC를 시작하거나 다시 시작하면 마지막 적용 결과가 지워지며(스트림에는 키가 없어야 함) Start
      CDC의 **Remove foreign keys**도 마찬가지이므로, 최종 드레인 뒤에 키를 다시 적용하세요. 자리를
      잡지 않은 키와 검증되지 않은 키는 서로 다른 두 보류이고 각각 따로 선택합니다.
-   - **애플리케이션을 전환하기 전에 트리거를 다시 만드세요.** Cut over 단계는 이를 안내하지
-     않습니다: 도구는 트리거를 마이그레이션하지 않으므로, 최종 드레인 뒤에 Aurora DSQL에 직접
-     만들거나, 비활성화한 채 만들어 둔 트리거를 활성화하세요(`ENABLE TRIGGER`,
+   - **애플리케이션을 전환하기 전에 트리거를 다시 만드세요.** 도구는 트리거도 루틴도
+     마이그레이션하지 않습니다. Cut over 단계가 *Before you repoint: re-create triggers and
+     routines* 아래에 나열하는 트리거를(위 Full Load only의 4단계와 같이) 최종 드레인 뒤에 Aurora
+     DSQL에 직접 만들거나, 비활성화한 채 만들어 둔 트리거와 Full Load나 Start CDC 대화 상자의
+     경고를 보고 비활성화한 트리거를 활성화하세요(`ENABLE TRIGGER`,
      [§4.4](04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식)).
      CDC가 쓰는 동안 트리거가 있으면 복사된 행에 이미 담긴 일을 한 번 더 합니다. 애플리케이션이
      호출하는 함수와 프로시저도 만드세요(루틴은 그것을 호출하는 쪽보다 먼저라면 언제든, 트리거의
-     함수는 그 트리거보다 먼저).
+     함수는 그 트리거보다 먼저). **Check Aurora DSQL**은 위 Full Load only의 4단계와 같이 동작합니다.
+   - **세션 시간대를 설정하세요.** Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 *Before you
+     repoint: set the session time zone*이 애플리케이션이 새 Aurora DSQL 연결마다 실행할
+     구문(`SET TIME ZONE 'Asia/Seoul'`)을 보여 주고, Evaluation이 시간대를 판별하지 못했다면
+     애플리케이션 세션이 쓰는 시간대로 `SET TIME ZONE`을 실행하라고 알려 줍니다.
 6. **CDC 파이프라인은 맨 마지막에 제거** — **Start over(우상단)** → *Delete all CDC
    infrastructure*를 클릭합니다. 복제를 끝내고 MSK / MSK Connect / NAT 비용을 중단하며, 기존 스택을
    정리합니다(나중에 새 Full Load나 CDC를 배포하려면 먼저 제거되어 있어야 하기 때문입니다).

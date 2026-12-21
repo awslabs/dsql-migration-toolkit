@@ -715,7 +715,10 @@ Aurora DSQL 세션은 다른 시간대를 설정하지 않는 한 UTC로 실행�
 `'+09:00'`로 쓰면 PostgreSQL은 그 오프셋을 UTC 서쪽으로 읽습니다)을 실행하거나 SQL에 시간대를
 직접 쓰게 하세요. 시간대를 판별할 수 없으면
 권고 항목이 그렇다고 알리며, 변환은 UTC를 가정합니다: 소스가 UTC가 아니라면 Schema Conversion에서 그
-기본값들을 편집하고 애플리케이션에서 시간대를 설정하세요. 읽는 시간대는 애플리케이션 세션이 기본으로
+기본값들을 편집하고 애플리케이션에서 시간대를 설정하세요. Cut over 단계는 *Before you repoint: set
+the session time zone* 아래에 이 구문을 다시 보여 주며, 권고 항목이라면 무엇을 실행할지를, MySQL
+소스라면 행을 적재한 뒤 Aurora DSQL에서 그 기본값들을 바꾸는 방법(행을 그대로 두는
+`ALTER TABLE … ALTER COLUMN … SET DEFAULT`)도 알려 줍니다. 읽는 시간대는 애플리케이션 세션이 기본으로
 받는 시간대입니다: MySQL에서는 GLOBAL `time_zone`(또는 파라미터 그룹의 `init_connect`가 설정하는
 값), PostgreSQL에서는 기본 `TimeZone`이며, `ALTER DATABASE`나 `ALTER ROLE` 기본값은 포함하지만
 마이그레이션 사용자 자신의 기본값은 포함하지 않습니다.
