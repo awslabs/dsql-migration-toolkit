@@ -35,7 +35,10 @@ native ``inet`` / ``cidr`` / ``macaddr`` columns -- their values sent as text, a
 unknown-typed literal Aurora DSQL parses into the column's type, exactly as Full Load binds a
 PostgreSQL network-address value it read as text -- and reads them back value for value
 (the network columns as their text output, as Validation compares them). Uses its own
-scratch schema (``release_gate_smoke``); never touches migration data.
+scratch schema (``release_gate_smoke``), dropped again even when a step fails; never touches
+migration data. Each of its own scratch statements retries an OCC conflict (SQLSTATE 40001),
+as the tool's own DDL and loads do; a PASS lists every retried step and a FAIL names the
+step and its SQLSTATE.
 
 Config comes from .env / the environment (TARGET_* for DSQL; DB_* / SOURCE_TYPE for the
 source), the same source of truth the other scripts/ helpers use.
@@ -49,6 +52,8 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
+from collections import Counter
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_ROOT, "src"))
@@ -81,6 +86,15 @@ def _profile():
 
 
 SCRATCH_SCHEMA = "release_gate_smoke"
+
+# The gate's own scratch statements retry an Aurora DSQL OCC conflict (SQLSTATE 40001: OC000 /
+# OC001), as the tool's own DDL and loads do: a 40001 is a concurrent change on the cluster
+# (e.g. an earlier run's async DROP), never the connection-option class this gate exists for,
+# which fails at connect, before any retry. Bounded (6 attempts, 1+2+4+8+16 = 31 s of
+# backoff) and reported: a PASS lists every retried step; a conflict that outlasts the
+# budget still FAILs, naming the step.
+GATE_OCC_ATTEMPTS = 6
+_sleep = time.sleep  # tests record the backoff instead
 
 
 def _target_config():
@@ -132,27 +146,74 @@ def check_dsql(roundtrip: bool) -> tuple[bool, str]:
             pass
 
 
+def _first_line(exc: BaseException) -> str:
+    return (str(exc).splitlines() or [""])[0]
+
+
+def _gate_execute(cur, step: str, statement: str, retries: list) -> None:
+    """Run one of the gate's own scratch statements, retrying an OCC conflict (40001) with
+    deterministic backoff; ``retries`` gets ``step`` once per conflict. Any failure is
+    re-raised as one line naming the step and its SQLSTATE."""
+    from dsql_migrator.core.occ import is_occ_conflict, with_occ_retry
+
+    def attempt() -> None:
+        try:
+            cur.execute(statement)
+        except Exception as exc:
+            if is_occ_conflict(exc):
+                retries.append(step)
+            raise
+
+    try:
+        with_occ_retry(max_attempts=GATE_OCC_ATTEMPTS, base_delay=1.0, max_delay=16.0,
+                       sleep=lambda seconds: _sleep(seconds), jitter=lambda: 1.0)(attempt)()
+    except Exception as exc:
+        state = getattr(exc, "sqlstate", None)
+        tried = f", {GATE_OCC_ATTEMPTS} attempts" if is_occ_conflict(exc) else ""
+        raise RuntimeError(
+            f"{step} (SQLSTATE {state or 'n/a'}{tried}): {_first_line(exc)}"
+        ) from exc
+
+
 def _dsql_roundtrip(cur, connect) -> str:
     """CREATE/INSERT/SELECT/DROP a scratch table with representative types on live DSQL,
     plus a multi-row load through Full Load's own write path (:func:`_importer_roundtrip`)
-    on connections from ``connect``."""
+    on connections from ``connect``. The scratch schema is dropped again whatever fails."""
     tbl = f'"{SCRATCH_SCHEMA}"."gate"'
-    cur.execute(f'DROP SCHEMA IF EXISTS "{SCRATCH_SCHEMA}" CASCADE')
-    cur.execute(f'CREATE SCHEMA "{SCRATCH_SCHEMA}"')
-    cur.execute(
-        f"CREATE TABLE {tbl} (id integer PRIMARY KEY, amount numeric(12,2), "
-        f"note text, ts timestamptz)"
-    )
-    cur.execute(
-        f"INSERT INTO {tbl} (id, amount, note, ts) VALUES "
-        f"(1, 3.14, 'gate', TIMESTAMP '2020-01-02 03:04:05+00')"
-    )
-    cur.execute(f"SELECT amount, note FROM {tbl} WHERE id = 1")
-    amount, note = cur.fetchone()
-    loaded = _importer_roundtrip(cur, connect)
-    cur.execute(f'DROP SCHEMA IF EXISTS "{SCRATCH_SCHEMA}" CASCADE')
+    drop = f'DROP SCHEMA IF EXISTS "{SCRATCH_SCHEMA}" CASCADE'
+    retries: list = []
+
+    def run(step: str, statement: str) -> None:
+        _gate_execute(cur, step, statement, retries)
+
+    run("DROP SCHEMA (before)", drop)
+    try:
+        run("CREATE SCHEMA", f'CREATE SCHEMA "{SCRATCH_SCHEMA}"')
+        run("CREATE TABLE gate",
+            f"CREATE TABLE {tbl} (id integer PRIMARY KEY, amount numeric(12,2), "
+            f"note text, ts timestamptz)")
+        run("INSERT gate",
+            f"INSERT INTO {tbl} (id, amount, note, ts) VALUES "
+            f"(1, 3.14, 'gate', TIMESTAMP '2020-01-02 03:04:05+00')")
+        run("SELECT gate", f"SELECT amount, note FROM {tbl} WHERE id = 1")
+        amount, note = cur.fetchone()
+        loaded = _importer_roundtrip(cur, connect, run)
+    except Exception as exc:
+        # Best-effort cleanup that never hides the first error.
+        try:
+            run("DROP SCHEMA (after)", drop)
+        except Exception as cleanup:
+            raise RuntimeError(
+                f"{_first_line(exc)} (cleanup DROP SCHEMA also failed: {_first_line(cleanup)})"
+            ) from exc
+        raise
+    run("DROP SCHEMA (after)", drop)
     if str(amount) != "3.14" or note != "gate":
         raise RuntimeError(f"round-trip mismatch: amount={amount!r} note={note!r}")
+    if retries:
+        listed = ", ".join(f"{step} x{n}" if n > 1 else step
+                           for step, n in Counter(retries).items())
+        loaded += f"; OCC retries: {listed}"
     return f"scratch round-trip ok (numeric/text/ts); {loaded}"
 
 
@@ -191,7 +252,7 @@ def _gate_rows() -> list:
     ]
 
 
-def _importer_roundtrip(cur, connect) -> str:
+def _importer_roundtrip(cur, connect, run) -> str:
     """Load rows through the tool's real ``BatchedImporter`` on live DSQL and read them back.
 
     The exact Full Load write path: each INSERT shape rendered once to ``$n`` text and sent
@@ -201,6 +262,8 @@ def _importer_roundtrip(cur, connect) -> str:
     ``%`` -- which psycopg's own placeholder scan used to reject -- and whose ``inet``,
     ``cidr`` and ``macaddr`` columns get their values as Python ``str`` (psycopg sends one as
     an unknown-typed literal, oid 0), so Aurora DSQL's own parsing of these types is checked.
+    Its own CREATE TABLE and read-back go through ``run(step, statement)`` (the round trip's
+    OCC-retrying runner); the importer retries its batches itself.
     """
     from dsql_migrator.core.batched_import import (
         BatchedImporter,
@@ -210,10 +273,9 @@ def _importer_roundtrip(cur, connect) -> str:
     from dsql_migrator.core.models import ColumnDef, TableDef
 
     network = ", ".join(f"{name} {kind}" for name, kind in GATE_NETWORK_COLUMNS.items())
-    cur.execute(
+    run("CREATE TABLE gate_rows",
         f'CREATE TABLE "{SCRATCH_SCHEMA}"."gate_rows" (id bigint PRIMARY KEY, '
-        f'amount numeric(12,2), note text, ts timestamptz, "pct%off" integer, {network})'
-    )
+        f'amount numeric(12,2), note text, ts timestamptz, "pct%off" integer, {network})')
     rows = _gate_rows()
     table = TableDef(
         name=f"{SCRATCH_SCHEMA}.gate_rows",
@@ -231,10 +293,9 @@ def _importer_roundtrip(cur, connect) -> str:
             f"{result.failures} batch(es) failed: {result.first_error}"
         )
     as_text = ", ".join(f"CAST({name} AS text)" for name in GATE_NETWORK_COLUMNS)
-    cur.execute(
+    run("SELECT gate_rows",
         f'SELECT id, amount, note, ts, "pct%off", {as_text} '
-        f'FROM "{SCRATCH_SCHEMA}"."gate_rows" ORDER BY id'
-    )
+        f'FROM "{SCRATCH_SCHEMA}"."gate_rows" ORDER BY id')
     back = [dict(zip(GATE_ROWS_COLUMNS, row)) for row in cur.fetchall()]
     if back != rows:
         sent = {row["id"]: row for row in rows}
