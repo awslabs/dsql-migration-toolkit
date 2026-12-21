@@ -37,8 +37,10 @@ from dsql_migrator.core.target_introspector import (
     target_primary_keys,
     tables_present,
     tables_with_rows,
+    target_triggers,
 )
 from dsql_migrator.ui.design import inline_hint, render_notice
+from dsql_migrator.ui.trigger_notices import dropped_notice, firing_notice
 from dsql_migrator.ui.workflow import WorkflowStep, with_status
 from dsql_migrator.ui.data_migration._full_load_engine import (
     NO_START_POINT_RETRY_REFUSAL,
@@ -648,6 +650,45 @@ def _render_overlay_blocks(
     on_refreshable(lambda mode: refreshable.refresh(mode))
 
 
+# Appended to the line under the Drop & reload choice only when the target's triggers could
+# not be read: the dropped-trigger notice names them whenever they were.
+_DROP_TRIGGERS_UNREAD = " A table it drops loses its triggers too, and nothing re-creates them."
+
+# The statements and definitions box under a trigger notice.
+_TRIGGER_CODE_CLASSES = "w-full text-xs max-h-48 overflow-auto"
+
+
+def _render_trigger_notices(
+    ui,
+    triggers: "Mapping[str, Sequence]",
+    *,
+    appended: "Sequence[str]",
+    dropped: "Sequence[str]",
+    cdc_migration: bool,
+) -> None:
+    """The Start dialog's target-trigger notices (only what applies is drawn), from
+    ``triggers`` (``{table: (TargetTrigger, ...)}``, the probe's read): the enabled triggers
+    on the ``appended`` tables, which fire again on every row the load copies, with the
+    ``ALTER TABLE … DISABLE TRIGGER …`` of each; then every trigger on the ``dropped``
+    tables, which their DROP takes with nothing to re-create it, with the ``CREATE TRIGGER``
+    of each. ``cdc_migration`` moves the re-enable and the re-create to cut over."""
+
+    def _on(names: "Sequence[str]") -> list:
+        return [trigger for name in names for trigger in triggers.get(name, ())]
+
+    firing = firing_notice(_on(appended), writer="load", cdc_migration=cdc_migration)
+    if firing is not None:
+        header, body, statements = firing
+        render_notice(ui, tone="warning", header=header, body=body)
+        ui.code(statements, language="sql").classes(_TRIGGER_CODE_CLASSES)  # type: ignore[attr-defined]
+    gone = dropped_notice(_on(dropped), cdc_migration=cdc_migration)
+    if gone is not None:
+        header, body, definitions = gone
+        render_notice(ui, tone="warning", header=header, body=body)
+        if definitions:
+            ui.code(definitions, language="sql").classes(_TRIGGER_CODE_CLASSES)  # type: ignore[attr-defined]
+
+
 # ---------------------------------------------------------------------------
 # The Full-Load confirm dialog (FL-8)
 # ---------------------------------------------------------------------------
@@ -666,7 +707,7 @@ def _open_confirm_dialog_now(
     preselect=True, checklist_hint=None, overlay=None, on_retry=None,
     addition_forced=None, cdc_additions=frozenset(), index_only=frozenset(),
     engine, pg_publication, schema_recreate_candidates,
-    refuse_new_start_point, refuse_cdc_live,
+    refuse_new_start_point, refuse_cdc_live, triggers,
 ) -> None:
     """Build + open the Full-Load confirm dialog in the TOP-LEVEL client.
 
@@ -722,6 +763,13 @@ def _open_confirm_dialog_now(
     ``schema_recreate_candidates`` the callable above, and ``refuse_new_start_point`` /
     ``refuse_cdc_live`` the two click-time refusals the confirm asks again (the CDC state
     can change while the dialog is open).
+
+    ``triggers`` (v0.1.596) is the probe's read of the target's triggers on the load tables
+    (``{table: (TargetTrigger, ...)}``), or None when it failed. The dialog warns about the
+    enabled ones on a table the run appends to and lists every one on a table it drops
+    (forced, recreated for its key, or the Drop & reload choice), following the choice
+    and the ticks; with None it draws no trigger notice and the line under the Drop &
+    reload choice says a dropped table loses its triggers.
     """
     from nicegui import context as _ctx
 
@@ -801,7 +849,8 @@ def _open_confirm_dialog_now(
     # A scoped reload starts EMPTY: its action set is every loaded table, so
     # pre-checking would arm a full re-load from a button that says "specific".
     checked: set = set(action_tables) if preselect else set()
-    # The overlay's changes section re-renders when the reload choice flips.
+    # The overlay's changes section ("refresh") and the trigger notices ("triggers")
+    # re-render when the reload choice flips or a tick changes.
     _changes: dict = {}
 
     # Set BEFORE close() on confirm, so the close handler below can tell a confirm
@@ -1032,12 +1081,41 @@ def _open_confirm_dialog_now(
                     # Reassure the user that a Drop & reload recreates the target
                     # from the APPLIED schema conversion -- including any edits
                     # they made in Schema Conversion -- not a stale/original DDL, and
-                    # (P4d) with its secondary indexes before its rows.
+                    # (P4d) with its secondary indexes before its rows. When the
+                    # target's triggers could not be read, it also says a dropped
+                    # table loses them (the notice below names them otherwise).
                     ui.label(
                         "Drop & reload recreates each table from your applied "
                         "Schema Conversion (including any edits you made there), "
                         "with its secondary indexes, before any of its rows load."
+                        + (_DROP_TRIGGERS_UNREAD if triggers is None else "")
                     ).classes("text-xs text-gray-500")
+
+            # v0.1.596: the target's triggers on the tables this run writes -- an enabled
+            # one on a table it appends to fires again on every copied row, and a table it
+            # drops loses its triggers with nothing to re-create them. Drawn whether or
+            # not the choice above is (an empty table appends with no choice to make),
+            # and re-rendered with the choice and the ticks (_sync_label). Nothing while
+            # CDC is live: nothing runs then (G129).
+            def _trigger_blocks(mode: str) -> None:
+                if triggers is None or cdc_live_now:
+                    return
+                ticked = _ticked(load_tables)
+                dropped = (
+                    set(forced) | set(recreate_now)
+                    | (set(radio_tables) if mode == "drop" else set())
+                )
+                _render_trigger_notices(
+                    ui,
+                    triggers,
+                    appended=[n for n in ticked if n not in dropped],
+                    dropped=[n for n in ticked if n in dropped],
+                    cdc_migration=_migration_type in _CDC_MIGRATION_TYPES,
+                )
+
+            _trigger_refreshable = ui.refreshable(_trigger_blocks)
+            _trigger_refreshable(migration_state.reload_mode)
+            _changes["triggers"] = lambda mode: _trigger_refreshable.refresh(mode)
 
             def _confirm() -> None:
                 if selectable and not checked:
@@ -1138,6 +1216,8 @@ def _open_confirm_dialog_now(
                     # The overlay blocks follow the reload choice AND the ticks.
                     if _changes.get("refresh") is not None:
                         _changes["refresh"](mode)
+                    # So do the trigger notices (v0.1.596).
+                    _changes["triggers"](mode)
 
                 _sync_label()
                 # Guard must MATCH the radio's creation condition above
@@ -1474,10 +1554,12 @@ def _render_full_load_step(
             )
             facts: Optional[dict] = {}
             probe_failed = False
+            # The target's triggers on the load tables; None when they could not be read.
+            triggers: Optional[dict] = {}
             if target_config is not None and load_tables:
                 from nicegui import run
 
-                def _probe() -> tuple[frozenset[str], dict, frozenset[str], dict]:
+                def _probe() -> "tuple[frozenset[str], dict, frozenset[str], dict, Optional[dict]]":
                     connector = DsqlConnector(
                         target_config, aws_profile=session.aws_profile
                     )
@@ -1521,10 +1603,19 @@ def _render_full_load_step(
                         if read_tables
                         else {}
                     )
-                    return found, keys, present, overlay_facts
+                    # v0.1.596: the target's triggers on these tables, for the dialog's
+                    # trigger notices. Its OWN try: a failed read (None) leaves the
+                    # probe's other results standing and draws no trigger notice.
+                    try:
+                        found_triggers: Optional[dict] = target_triggers(
+                            names, connection_factory=connector.connect
+                        )
+                    except Exception:  # noqa: BLE001 - unknown is not "no trigger"
+                        found_triggers = None
+                    return found, keys, present, overlay_facts, found_triggers
 
                 try:
-                    found, keys, present, facts = await run.io_bound(_probe)
+                    found, keys, present, facts, triggers = await run.io_bound(_probe)
                     migration_state.set_tables_with_data(found)
                     migration_state.set_target_primary_keys(keys)
                     migration_state.set_target_tables_present(present)
@@ -1536,7 +1627,7 @@ def _render_full_load_step(
                     # None (not empty): "could not read the target", so the dialog must
                     # NOT warn that every table is missing -- stay conservative.
                     migration_state.set_target_tables_present(None)
-                    facts, probe_failed = None, True
+                    facts, probe_failed, triggers = None, True, None
             overlay_info = None
             if view is not None:
                 # The overlay this dialog discloses; the run refuses to start with another.
@@ -1624,6 +1715,7 @@ def _render_full_load_step(
                 schema_recreate_candidates=schema_recreate_candidates,
                 refuse_new_start_point=_refuse_new_start_point,
                 refuse_cdc_live=_refuse_cdc_live,
+                triggers=triggers,
             )
         finally:
             _confirm_busy["value"] = False

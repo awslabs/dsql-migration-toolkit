@@ -72,6 +72,7 @@ from dsql_migrator.core.target_connection import (
     DsqlConnector,
     target_error_hint,
 )
+from dsql_migrator.core.target_introspector import target_triggers
 from dsql_migrator.core.converter import (
     SchemaConverter,
     SchemaConvertOptions,
@@ -124,6 +125,7 @@ from dsql_migrator.core.models import (
 from dsql_migrator.core.source_dialect import dialect_for
 from dsql_migrator.core.watermark import WatermarkCapturer, estimate_source_rows
 from dsql_migrator.ui.connect import make_source_engine_factory
+from dsql_migrator.ui.trigger_notices import trigger_log_detail
 
 # The foreign-key pass -- the post-load ADD CONSTRAINT ... NOT VALID, the VALIDATE after
 # it and the orphan pre-gate, with the key selection the Data Migration screen and Cut over
@@ -6411,6 +6413,63 @@ def _log_excluded_lob_columns(
             )
 
 
+# The activity-log action of the Full Load job's warning about the enabled target triggers
+# on the tables it appends to (_log_full_load_triggers).
+FULL_LOAD_TRIGGERS_ACTION = "enabled triggers on tables the load writes"
+
+
+def _log_full_load_triggers(
+    inputs: "Optional[DataMigrationInputs]",
+    migrator: "DataMigrator",
+    table_names: "Sequence[str]",
+) -> None:
+    """One WARNING activity line naming the enabled triggers on the target tables this run
+    appends to: each fires again on every row the load copies (the rows already hold what
+    the source's triggers did). The page header's Run, with no column exclusion in play,
+    starts the load with no dialog, so this line is its only warning; a run confirmed in
+    the Start dialog logs it too, after the dialog showed it.
+
+    A table the run drops and recreates (``replaces``, read from the inputs the migrator is
+    bound to, so a table the ledger step took out of ``replace_tables`` is appended to and
+    named) loses its triggers instead and is not read. A table the load promotes to a
+    recreate later, per table (an empty target whose key differs from the applied DDL), is
+    not known yet here: its trigger is named though the recreate drops it. One catalog read
+    over one connection (:func:`target_triggers`), none when every table is recreated or
+    the run has no target to read; never refuses the run, and a read that fails logs
+    nothing."""
+    if inputs is None or getattr(inputs, "target_config", None) is None:
+        return
+    try:
+        run_inputs = getattr(migrator, "_inputs", None) or inputs
+        appended = [name for name in table_names if not run_inputs.replaces(name)]
+        if not appended:
+            return
+        found = target_triggers(
+            appended,
+            connection_factory=DsqlConnector(
+                inputs.target_config, aws_profile=inputs.aws_profile
+            ).connect,
+        )
+        detail = trigger_log_detail(
+            [trigger for name in appended for trigger in found.get(name, ())],
+            writer="load",
+            cdc_migration=bool(getattr(inputs, "is_cdc_migration", False)),
+        )
+    except Exception as exc:  # noqa: BLE001 - a warning only: the run goes on without it
+        _LOGGER.warning(
+            "Could not read the target's triggers (%s); no trigger warning logged",
+            type(exc).__name__,
+        )
+        return
+    if detail is not None:
+        log_activity(
+            ActivityCategory.FULL_LOAD,
+            FULL_LOAD_TRIGGERS_ACTION,
+            status=ActivityStatus.WARNING,
+            detail=detail,
+        )
+
+
 def watermark_coordinate(
     watermark: "Optional[Watermark]",
     source_type: SourceType = SourceType.MYSQL,
@@ -6889,6 +6948,9 @@ def run_full_load(
             exc=exc,
         )
         raise
+    # Only a run that passed its gate and its pre-load steps writes rows, so only it names
+    # the enabled target triggers those rows fire (the page header's Run opens no dialog).
+    _log_full_load_triggers(inputs, migrator, table_names)
     # The table loop can ALSO abort at run level, before any chunk leaves PENDING: its
     # run-level DROP+recreate pre-pass raises there (traced live -- run_full_load ->
     # _migrate_tables_in_parallel -> recreate -> SchemaApplyError for a target foreign key

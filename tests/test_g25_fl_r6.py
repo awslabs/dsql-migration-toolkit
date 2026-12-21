@@ -272,6 +272,8 @@ def _render(monkeypatch, *, state, job, engine, status=None, cdc_live=None, rows
     monkeypatch.setattr(fl, "tables_with_rows", _rows)
     monkeypatch.setattr(fl, "target_primary_keys", lambda names, **k: {n: ["id"] for n in names})
     monkeypatch.setattr(fl, "tables_present", lambda names, **k: list(names))
+    # v0.1.596: the probe reads the target's triggers too; none here.
+    monkeypatch.setattr(fl, "target_triggers", lambda names, **k: {})
     if cdc_live is not None:
         monkeypatch.setattr(fl, "cdc_streaming_started", lambda *a, **k: cdc_live)
     if status is None:

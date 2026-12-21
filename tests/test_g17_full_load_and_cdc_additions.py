@@ -941,6 +941,8 @@ def _open_retry_dialog(monkeypatch, *, state, job, rows, tables, click="Retry un
                                                                        if n in rows])
     monkeypatch.setattr(fl, "target_primary_keys", lambda names, **k: {n: ["id"] for n in names})
     monkeypatch.setattr(fl, "tables_present", lambda names, **k: list(names))
+    # v0.1.596: the probe reads the target's triggers too; none here.
+    monkeypatch.setattr(fl, "target_triggers", lambda names, **k: {})
     monkeypatch.setattr(fl, "cdc_streaming_started", lambda *a, **k: False)
     ui = ui if ui is not None else _DialogUi()
     picked: list = []

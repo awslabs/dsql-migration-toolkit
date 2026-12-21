@@ -276,6 +276,8 @@ def _render_step(monkeypatch, *, state, job, session, tables, rows=(), cdc=False
                         lambda names, **_k: [n for n in names if n in rows])
     monkeypatch.setattr(fl, "target_primary_keys", lambda names, **k: {n: ["id"] for n in names})
     monkeypatch.setattr(fl, "tables_present", lambda names, **k: list(names))
+    # v0.1.596: the probe reads the target's triggers too; none here.
+    monkeypatch.setattr(fl, "target_triggers", lambda names, **k: {})
     monkeypatch.setattr(fl, "cdc_streaming_started", lambda *a, **k: cdc)
     monkeypatch.setattr(_ConfirmDialogUi._El, "set_text",
                         lambda self, text: self._ui.texts.append(f"SET:{text}"), raising=False)

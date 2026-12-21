@@ -1334,6 +1334,8 @@ class _ConfirmDialogUi:
         # per-table checklist starts ticked (retry) or empty (scoped reload).
         self.checkboxes: list[tuple[str, object]] = []
         self.checkbox_handlers: list[object] = []
+        # (text, language) per ui.code block.
+        self.codes: list[tuple[str, object]] = []
 
     class _El:
         def __init__(self, ui):
@@ -1382,6 +1384,13 @@ class _ConfirmDialogUi:
     def radio(self, options=None, *_a, **_k):
         if isinstance(options, dict):
             self.texts.extend(str(v) for v in options.values())
+        return self._El(self)
+
+    def code(self, content="", *_a, language=None, **_k):
+        # ui.code(text, language=...): recorded apart from the texts, with its language,
+        # so a test reads the statements a dialog shows (the __getattr__ fallback records
+        # nothing).
+        self.codes.append((str(content), language))
         return self._El(self)
 
     def refreshable(self, fn):
@@ -1554,6 +1563,8 @@ def test_confirm_dialog_warns_when_a_selected_target_table_is_missing(monkeypatc
     monkeypatch.setattr(fl, "target_primary_keys", lambda names, **k: {})
     # 'orders' exists on target; 'gone' does not (deleted / schema not applied).
     monkeypatch.setattr(fl, "tables_present", lambda names, **k: {"ecommerce.orders"})
+    # v0.1.596: the probe reads the target's triggers too; none here.
+    monkeypatch.setattr(fl, "target_triggers", lambda names, **k: {})
 
     state = DataMigrationState()
     ui = _open_full_load_confirm_dialog(
@@ -1577,6 +1588,8 @@ def test_confirm_dialog_no_missing_warning_when_targets_exist(monkeypatch) -> No
     monkeypatch.setattr(fl, "tables_with_rows", lambda names, **k: [])
     monkeypatch.setattr(fl, "target_primary_keys", lambda names, **k: {})
     monkeypatch.setattr(fl, "tables_present", lambda names, **k: set(names))  # all exist
+    # v0.1.596: the probe reads the target's triggers too; none here.
+    monkeypatch.setattr(fl, "target_triggers", lambda names, **k: {})
 
     ui = _open_full_load_confirm_dialog(
         monkeypatch,
@@ -1870,6 +1883,8 @@ def test_pre_dialog_probe_caches_each_targets_real_primary_key(monkeypatch) -> N
     # The probe now also reads which targets EXIST (tables_present); stub it too so the
     # probe does not fall into its exception path (which would blank the key cache).
     monkeypatch.setattr(fl, "tables_present", lambda names, **k: set(names))
+    # v0.1.596: the probe reads the target's triggers too; none here.
+    monkeypatch.setattr(fl, "target_triggers", lambda names, **k: {})
     real_keys = {
         "ecommerce.orders": ["customer_id", "id"],
         "ecommerce.other": ["id"],
@@ -21039,6 +21054,8 @@ def test_confirm_dialog_opens_when_cdc_is_live_and_the_target_holds_rows(
     )
     monkeypatch.setattr(fl, "target_primary_keys", lambda names, **k: {})
     monkeypatch.setattr(fl, "tables_present", lambda names, **k: {"ecommerce.orders"})
+    # v0.1.596: the probe reads the target's triggers too; none here.
+    monkeypatch.setattr(fl, "target_triggers", lambda names, **k: {})
     # ... while CDC is streaming, so no append/drop radio is rendered.
     monkeypatch.setattr(fl, "cdc_streaming_started", lambda *a, **k: True)
 

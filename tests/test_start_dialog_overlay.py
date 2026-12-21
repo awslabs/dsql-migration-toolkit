@@ -253,6 +253,8 @@ def _open(monkeypatch, *, state=None, view=None, ledger=None, facts=None, rows=(
     monkeypatch.setattr(fl, "target_primary_keys", lambda names, **k: {n: ["id"] for n in names})
     monkeypatch.setattr(fl, "tables_present",
                         lambda names, **k: [n for n in names if present is None or n in present])
+    # v0.1.596: the probe reads the target's triggers too; none here.
+    monkeypatch.setattr(fl, "target_triggers", lambda names, **k: {})
     facts_calls = []
 
     def _facts_read(names, cols, **_k):

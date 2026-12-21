@@ -66,6 +66,18 @@ def no_real_identity_sync(monkeypatch):
     assert built == [], f"{len(built)} real boto3 session(s) built"
 
 
+@pytest.fixture(autouse=True)
+def no_trigger_read(monkeypatch):
+    """v0.1.596: a run that passes its pre-load steps reads the target's triggers on the
+    tables it appends to, over a real ``DsqlConnector``. The rigs here run the real engine
+    with a target; the read is a no-op (tests/test_v596_full_load_trigger_notice.py covers
+    it)."""
+    monkeypatch.setattr(
+        "dsql_migrator.ui.data_migration._full_load_engine._log_full_load_triggers",
+        lambda *_a, **_k: None,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Job model
 # ---------------------------------------------------------------------------

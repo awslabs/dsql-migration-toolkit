@@ -262,6 +262,8 @@ def _open(monkeypatch, *, engine, mtype, action, reload_mode=None):
     monkeypatch.setattr(fl, "tables_with_rows", lambda names, **_k: list(names))
     monkeypatch.setattr(fl, "target_primary_keys", lambda names, **k: {n: ["id"] for n in names})
     monkeypatch.setattr(fl, "tables_present", lambda names, **k: list(names))
+    # v0.1.596: the probe reads the target's triggers too; none here.
+    monkeypatch.setattr(fl, "target_triggers", lambda names, **k: {})
     ui = _ChoiceUi()
     dm._render_full_load_step(
         ui, state, _Jobs({"job-1": job} if job is not None else {}),
