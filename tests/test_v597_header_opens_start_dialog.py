@@ -10,7 +10,10 @@ step's Start dialog, and a Drop & reload counts only for the run its dialog conf
   reload of a table the last Full Load read in parts, the "CDC from this run's new start point
   needs 'Drop & reload'" line, and the trigger lists. It used to run directly unless a column
   exclusion was in play, and so skipped all of them. In CDC only (no Full Load step) the click
-  runs directly as before and never asks for the dialog.
+  never asks for the dialog: it runs directly as before, but refuses with a toast naming the
+  route through Full load + CDC while a table the last Full Load read in parts awaits CDC's
+  replay or column exclusions are in play (it ran over the first and asked, in vain, for a
+  dialog CDC only never renders for the second).
 * The Drop & reload choice the dialog's radio records counts only when that dialog's confirm
   hands it over, and only for that run: a cancelled dialog, one lost without a close event (a
   tab reload or a disconnect), and a run no dialog confirmed append. It used to stay armed
@@ -133,6 +136,69 @@ def test_a_cdc_only_header_click_runs_directly_and_never_asks_for_the_dialog(
     assert s.state.pending_full_load_confirm is False
     assert [tables for tables, _kw in runs] == [NAMES]
     assert _replace_tables(runs) == frozenset()
+
+
+def _warning_toasts(ui) -> "list[str]":
+    assert all(kw.get("type") == "warning" for _text, kw in ui.notified), ui.notified
+    return _toasts(ui)
+
+
+def test_a_cdc_only_header_click_refuses_a_run_over_a_table_read_in_parts(monkeypatch) -> None:
+    # FAILS WITHOUT THE FIX: the click ran a Full Load of every table directly and appended to
+    # app.b, which the last MySQL Full Load read in parts, under a new start point. CDC from it
+    # never replays the changes before it, and the new record no longer marks app.b, so its rows
+    # from several snapshots stayed for good; only the Start dialog drops and reloads it.
+    from tests.test_g137_mysql_reader_shards import _split_record
+
+    s = _screen_of(monkeypatch, CDC, job=_split_record(NAMES, split=B), status=StepStatus.DONE)
+    runs = _record_new_start_point_runs(monkeypatch)
+    s.header_run()
+    assert runs == [] and s.built == [] and s.jobs.submitted == []
+    assert s.state.pending_full_load_confirm is False
+    (toast,) = _warning_toasts(s.ui)
+    assert "The Full Load read app.b in parts" in toast
+    assert "Switch the migration type to Full load + CDC and re-run the migration there." in toast
+    from dsql_migrator.ui.data_migration import cdc_only_header_split_refusal
+
+    assert toast == cdc_only_header_split_refusal([B])
+
+
+def test_a_cdc_only_header_click_with_column_exclusions_in_play_refuses(monkeypatch) -> None:
+    # FAILS WITHOUT THE FIX: the click asked for the Full Load step's Start dialog, which CDC only
+    # never renders: nothing happened, no word said why, and the request stayed armed, so a later
+    # switch to Full load + CDC opened the dialog unasked.
+    s = _screen_of(monkeypatch, CDC, job=_loaded(), status=StepStatus.DONE)
+    s.state.mark_overlay_ledger_in_use()  # an earlier run excluded a column
+    active = s.state.active_substep
+    runs = _record_new_start_point_runs(monkeypatch)
+    s.header_run()
+    assert runs == [] and s.built == [] and s.jobs.submitted == []
+    assert s.state.pending_full_load_confirm is False and s.state.active_substep == active
+    (toast,) = _warning_toasts(s.ui)
+    assert "Switch the migration type to Full load + CDC and start the run there." in toast
+    from dsql_migrator.ui.data_migration import CDC_ONLY_HEADER_OVERLAY_REFUSAL
+
+    assert toast == CDC_ONLY_HEADER_OVERLAY_REFUSAL
+    s.state.migration_type = FLC
+    assert _open_header_dialog(monkeypatch, s).opened == 0
+
+
+def test_a_cdc_only_header_click_while_cdc_holds_every_full_load_names_that_wait(
+    monkeypatch,
+) -> None:
+    # Guard: while a CDC Start runs (or CDC streams), every Full Load waits (G129, G132), and the
+    # click says so first, not the route through Full load + CDC that the CDC lock holds anyway.
+    from dsql_migrator.core.models import MigrationJob
+    from dsql_migrator.ui.data_migration import _full_load_ui as fl
+
+    s = _screen_of(monkeypatch, CDC, job=_loaded(), status=StepStatus.DONE)
+    s.state.mark_overlay_ledger_in_use()
+    s.jobs.jobs["cdc-1"] = MigrationJob(job_id="cdc-1", status="RUNNING")
+    s.state.set_cdc_deploy_job_id("cdc-1", kind="start")
+    runs = _record_new_start_point_runs(monkeypatch)
+    s.header_run()
+    assert runs == [] and s.state.pending_full_load_confirm is False
+    assert _warning_toasts(s.ui) == [fl._CDC_OP_WAIT_START["start"]]
 
 
 # ---------------------------------------------------------------------------

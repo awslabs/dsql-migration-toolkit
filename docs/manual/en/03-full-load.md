@@ -213,10 +213,16 @@ tables you ticked:
   tables*) with the `CREATE TRIGGER` of each, to run after the load (for Full load + CDC,
   at cut over, after CDC's final drain).
 
-The page header's **Start migration** (**Re-run migration** after the first run) opens the
-same dialog on the Full Load step, with these lists. A **Drop & reload** counts only for the
-run whose dialog you confirm it in: a cancelled dialog drops nothing, and the next dialog
-starts on **Append** again.
+On a migration type with a Full Load step (Full load only, Full load + CDC), the page
+header's **Start migration** (**Re-run migration** after the first run) opens the same
+dialog on the Full Load step, with these lists. A **Drop & reload** counts only for the run
+whose dialog you confirm it in: a cancelled dialog drops nothing, and the next dialog starts
+on **Append** again. CDC only has no Full Load step, so there the header runs the load with
+no dialog and writes the warning to the activity log instead: the enabled triggers it fires
+and, by name only, the triggers on any table it drops and recreates. While a column
+exclusion is in play, or a table the last Full Load read in parts still awaits CDC's replay
+([§3.8](#38-parallel-loading)), it refuses to run and says to switch the migration type to
+Full load + CDC and run the load there.
 
 ---
 
@@ -501,6 +507,9 @@ the refusal:
   columns* that unselects it: its checkbox is locked, with the reason on the lock icon.
 - **Switching the migration type to Full load only** after the load (from CDC only too:
   there the route goes through Full load + CDC, whose Full Load step reloads it).
+- **The page header's Start migration / Re-run migration in CDC only**: it would run a new
+  Full Load with no dialog to drop and reload the table. Switch the migration type to Full
+  load + CDC and re-run the migration there: its dialog drops and reloads the table.
 - **Start CDC from a later start point**: a Manual position later than the Full Load's
   watermark, typed or from *Fetch current position*. Automatic, or a Manual point at or
   before the watermark, replays every read and is never refused, nor is a Start that
@@ -523,10 +532,10 @@ The table stays marked until one of two things clears the mark: a load that recr
 (a **Drop & reload**), or a Validation whose **CHECKSUM** comparison matches it and
 started after the table's last load ended. So a Retry or Reload that reads with one reader
 drops and reloads such a table whatever the Append / Drop & reload choice says (the dialog
-says why). A re-run of every table (**Re-run Full Load**, **Re-run all tables**, or the page
-header's **Re-run migration**) drops and reloads such a table too, whatever the choice and
-the Reader shards setting: it takes a new start point, and CDC from that point never
-replays the changes made before it.
+says why). A re-run of every table (**Re-run Full Load**, **Re-run all tables**, or, on a
+type with a Full Load step, the page header's **Re-run migration**) drops and reloads such a
+table too, whatever the choice and the Reader shards setting: it takes a new start point,
+and CDC from that point never replays the changes made before it.
 
 A Start CDC, even one that streamed, does not end the refusals: the tool cannot tell from
 it whether CDC replayed the table. After a Start that never streamed (the worker refused

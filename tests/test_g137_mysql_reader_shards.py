@@ -2717,25 +2717,26 @@ def test_a_rerun_of_every_table_drops_and_reloads_a_split_table(monkeypatch) -> 
 _ROUND4 = {
     "en": ("Unticking the table has only the reload, before CDC starts: the replay needs CDC "
            "started, and from CDC's first Start the table set is fixed",
-           # v0.1.597: the page header's Re-run migration opens the same dialog, so it too.
-           "A re-run of every table (**Re-run Full Load**, **Re-run all tables**, or the page "
-           "header's **Re-run migration**) drops and reloads such a table too, whatever the "
-           "choice and the Reader shards setting",
+           # v0.1.597: the page header's Re-run migration opens the same dialog on a type with a
+           # Full Load step, so it too; in CDC only it refuses (a bullet of the refusals).
+           "A re-run of every table (**Re-run Full Load**, **Re-run all tables**, or, on a type "
+           "with a Full Load step, the page header's **Re-run migration**) drops and reloads such "
+           "a table too, whatever the choice and the Reader shards setting",
            "the CHECKSUM match ends the Full load only and later-start-point refusals",
            "is the exception: it cannot be unticked until it is reloaded with one reader (Drop & "
            "reload)."),
     "ko": ("테이블의 체크 해제에는 CDC를 시작하기 전에 다시 적재하는 방법만 있습니다: 재생에는 CDC가 "
            "시작되어야 하고, CDC의 첫 Start부터 테이블 집합이 고정되기 때문입니다",
-           "모든 테이블의 재실행(**Re-run Full Load**, **Re-run all tables** 또는 페이지 헤더의 "
-           "**Re-run migration**)도 선택이나 Reader shards 설정과 관계없이 그런 테이블을 삭제 후 "
-           "다시 적재합니다",
+           "모든 테이블의 재실행(**Re-run Full Load**, **Re-run all tables** 또는 Full Load 단계가 "
+           "있는 유형에서 페이지 헤더의 **Re-run migration**)도 선택이나 Reader shards 설정과 "
+           "관계없이 그런 테이블을 삭제 후 다시 적재합니다",
            "CHECKSUM 일치가 Full load only와 더 나중의 시작 지점에 대한 거부를 끝냅니다",
            "은 예외입니다: 리더 하나로 다시 적재하기(Drop & reload) 전에는 선택을 해제할 수 없습니다."),
     "ja": ("テーブルのチェックを外すには、CDC を開始する前にロードし直すしかありません: 再生には CDC の"
            "開始が必要で、CDC の最初の Start からテーブルの集合は固定されるからです",
-           "すべてのテーブルの再実行（**Re-run Full Load**、**Re-run all tables** またはページヘッダーの "
-           "**Re-run migration**）も、選択や Reader shards の設定にかかわらず、そのようなテーブルを"
-           "削除してロードし直します",
+           "すべてのテーブルの再実行（**Re-run Full Load**、**Re-run all tables** または Full Load "
+           "ステップのあるタイプでのページヘッダーの **Re-run migration**）も、選択や Reader shards の"
+           "設定にかかわらず、そのようなテーブルを削除してロードし直します",
            "CHECKSUM の一致が Full load only とより後の開始位置への拒否を終わらせます",
            "は例外です: リーダー 1 つでロードし直す(Drop & reload)まで選択を外せません。"),
 }

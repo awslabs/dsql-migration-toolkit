@@ -191,10 +191,15 @@ Aurora DSQL은 인덱스를 각각 백그라운드에서 빌드합니다. Full L
   `CREATE TRIGGER`를 보여 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 드레인 후 cut over
   시점에) 실행하세요.
 
-페이지 헤더의 **Start migration**(첫 실행 뒤에는 **Re-run migration**)은 Full Load 단계에서 같은
-대화 상자를 열고, 이 목록도 똑같이 보여 줍니다. **Drop & reload**는 그것을 골라 확인한 대화 상자의
-실행에만 적용됩니다: 취소한 대화 상자는 아무것도 삭제하지 않으며, 다음 대화 상자는 다시
-**Append**로 시작합니다.
+Full Load 단계가 있는 마이그레이션 유형(Full load only, Full load + CDC)에서는 페이지 헤더의
+**Start migration**(첫 실행 뒤에는 **Re-run migration**)이 Full Load 단계에서 같은 대화 상자를
+열고, 이 목록도 똑같이 보여 줍니다. **Drop & reload**는 그것을 골라 확인한 대화 상자의 실행에만
+적용됩니다: 취소한 대화 상자는 아무것도 삭제하지 않으며, 다음 대화 상자는 다시 **Append**로
+시작합니다. CDC only에는 Full Load 단계가 없으므로, 거기서는 헤더가 대화 상자 없이 적재를 실행하고
+대신 활동 로그에 경고를 남깁니다: 실행시킬 활성 트리거와, 삭제하고 다시 만드는 테이블의 트리거
+이름입니다. 컬럼 제외가 관련되어 있거나, 마지막 Full Load가 나누어 읽은 테이블이 아직 CDC의 재생을
+기다리는 동안([§3.8](#38-병렬-적재))에는 실행을 거부하고, 마이그레이션 유형을 Full load + CDC로
+바꿔 거기서 적재를 실행하라고 안내합니다.
 
 ---
 
@@ -445,6 +450,9 @@ UPDATE와 DELETE 없이 그대로 둡니다. Full load + CDC에서 로드 후에
   해제하기: 체크박스가 잠기며, 잠금 아이콘에 이유가 표시됩니다.
 - 적재 후 **마이그레이션 유형을 Full load only로 바꾸기**(CDC only에서도: 그때 경로는 Full Load
   단계가 테이블을 다시 적재하는 Full load + CDC를 거칩니다).
+- **CDC only에서 페이지 헤더의 Start migration / Re-run migration**: 테이블을 삭제 후 다시 적재할
+  대화 상자 없이 새 Full Load를 실행하게 됩니다. 마이그레이션 유형을 Full load + CDC로 바꾸고 거기서
+  마이그레이션을 다시 실행하세요: 그 대화 상자가 테이블을 삭제 후 다시 적재합니다.
 - **더 나중의 시작 지점에서 Start CDC**: Full Load 워터마크보다 나중인 Manual 위치(직접 입력하거나
   *Fetch current position*으로 채운 것). Automatic, 또는 워터마크와 같거나 그보다 이른 Manual 지점은
   모든 읽기를 재생하므로 거부되지 않으며, 멈춘 스트림을 재개하는 Start도 거부되지 않습니다.
@@ -464,8 +472,8 @@ UPDATE와 DELETE 없이 그대로 둡니다. Full load + CDC에서 로드 후에
 그 테이블의 마지막 적재가 끝난 뒤 시작된 Validation의 **CHECKSUM** 비교가 일치하는 경우입니다.
 그래서 리더 하나로 읽는 Retry나 Reload는 그런 테이블을, Append / Drop & reload 선택과 관계없이 삭제
 후 다시 적재합니다(대화 상자가 이유를 표시). 모든 테이블의 재실행(**Re-run Full Load**, **Re-run all
-tables** 또는 페이지 헤더의 **Re-run migration**)도 선택이나 Reader shards 설정과 관계없이 그런
-테이블을 삭제 후 다시 적재합니다:
+tables** 또는 Full Load 단계가 있는 유형에서 페이지 헤더의 **Re-run migration**)도 선택이나 Reader
+shards 설정과 관계없이 그런 테이블을 삭제 후 다시 적재합니다:
 재실행은 새 시작 지점을 잡고, 그 지점부터의 CDC는 그 전에 일어난 변경을 재생하지 않기 때문입니다.
 
 Start CDC는 스트리밍했더라도 거부를 끝내지 않습니다: 도구는 그것만으로 CDC가 테이블을 재생했는지 알

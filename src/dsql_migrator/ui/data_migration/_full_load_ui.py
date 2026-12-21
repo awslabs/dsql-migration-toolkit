@@ -1730,8 +1730,7 @@ def _render_full_load_step(
                     pass
 
     # The page header's Start migration / Re-run migration asked for the Start dialog (it
-    # does on every type with a Full Load step, and in CDC only while exclusions or ledger
-    # records are in play): open it once.
+    # does on every type with a Full Load step; CDC only never asks): open it once.
     if getattr(migration_state, "pending_full_load_confirm", False):
         migration_state.pending_full_load_confirm = False
         # Created in the CLIENT context, not this content slot: a refresh of the content

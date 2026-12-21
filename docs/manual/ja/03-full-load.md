@@ -102,7 +102,7 @@ Aurora DSQL は各インデックスをバックグラウンドで構築しま�
 - 作り直さずにロードするテーブルでは、ロードが起動させる有効なトリガーをそれぞれ一覧し (*N enabled triggers on tables this load writes*)、その `ALTER TABLE … DISABLE TRIGGER …` を示します。開始する前に、これらのステートメントを Aurora DSQL で 1 つずつ実行し、ロードが終わったらトリガーを有効に戻します (Full load + CDC なら CDC の最終ドレインの後、カットオーバー時に。CDC の書き込みもトリガーを起動するためです)。
 - ロードが削除して作り直すテーブル (**Drop & reload**、またはダイアログが作り直すと示すテーブル) はトリガーを失います: そのトリガーを一覧し (*N triggers are dropped with their tables*)、それぞれの `CREATE TRIGGER` を示すので、ロードが終わってから (Full load + CDC なら CDC の最終ドレインの後、カットオーバー時に) 実行してください。
 
-ページヘッダーの **Start migration** (最初の実行の後は **Re-run migration**) は、Full Load ステップで同じダイアログを開き、これらの一覧も同じように示します。**Drop & reload** は、それを選んで確認したダイアログの実行にだけ適用されます: キャンセルしたダイアログは何も削除せず、次のダイアログはまた **Append** で始まります。
+Full Load ステップのある移行タイプ (Full load only、Full load + CDC) では、ページヘッダーの **Start migration** (最初の実行の後は **Re-run migration**) は、Full Load ステップで同じダイアログを開き、これらの一覧も同じように示します。**Drop & reload** は、それを選んで確認したダイアログの実行にだけ適用されます: キャンセルしたダイアログは何も削除せず、次のダイアログはまた **Append** で始まります。CDC only には Full Load ステップがないので、そこではヘッダーはダイアログなしでロードを実行し、代わりに警告をアクティビティログに書き込みます: 起動させる有効なトリガーと、削除して作り直すテーブルのトリガーの名前です。列の除外が関わる間、または最後の Full Load が分割して読んだテーブルがまだ CDC の再生を待つ間 ([§3.8](#38-並列ロード)) は、実行を拒否し、移行タイプを Full load + CDC に切り替えてそこでロードを実行するよう示します。
 
 ---
 
@@ -221,12 +221,13 @@ Aurora DSQL の一時的な状態は拒否ではありません: 競合、切断
 
 - ロード後にテーブル一覧で**チェックを外す**、または *Exclude tables & columns* のテーブルルールで選択を外す: チェックボックスがロックされ、ロックアイコンに理由が表示されます。
 - ロード後に**移行タイプを Full load only に切り替える**（CDC only からも: そのときの経路は、Full Load ステップがテーブルをロードし直す Full load + CDC を経由します）。
+- **CDC only でのページヘッダーの Start migration / Re-run migration**: テーブルを削除してロードし直すダイアログなしで新しい Full Load を実行することになります。移行タイプを Full load + CDC に切り替え、そこで移行を再実行してください: そのダイアログがテーブルを削除してロードし直します。
 - **より後の開始位置から Start CDC**: Full Load のウォーターマークより後の Manual 位置（入力したもの、または *Fetch current position* で埋めたもの）。Automatic、またはウォーターマークと同じかそれより前の Manual 位置はすべての読み取りを再生するので拒否されず、停止したストリームを再開する Start も拒否されません。
 - テーブルを選択から外せないときの **Deploy CDC infrastructure、Start CDC、Retry CDC**: そのようなテーブルを選択を外せないテーブルとして示し、Full load only を示しません。
 
 **拒否を終わらせる方法。** Settings で *Reader shards per large table* を 0（自動）または 1（無効）にし、Full Load ステップがそのテーブルに示すコントロールでロードし直してから（リーダーセッション 1 つ、スナップショット 1 つ — テーブルが終わっていなければ **Retry unfinished tables**、すべてのテーブルがロードされた後は **Reload specific tables**）操作を行います。Full load only とより後の開始位置には 2 つ目の方法があります: CDC がテーブルを再生した後に *Fast sweep* をオフにして **CHECKSUM** モードで Validation を実行します: 一致すればコピーが証明され、拒否は終わります。テーブルのチェックを外すには、CDC を開始する前にロードし直すしかありません: 再生には CDC の開始が必要で、CDC の最初の Start からテーブルの集合は固定されるからです（変更できるのは Start over だけです、[§13.7](13-excluding-tables-and-columns.md)）。
 
-テーブルの印は、次の 2 つのどちらかで消えます: そのテーブルを作り直すロード（**Drop & reload**）、またはそのテーブルの最後のロードが終わった後に始まった Validation の **CHECKSUM** 比較が一致した場合です。そのため、リーダー 1 つで読む Retry や Reload は、そのようなテーブルを、Append / Drop & reload の選択にかかわらず削除してロードし直します（ダイアログが理由を示します）。すべてのテーブルの再実行（**Re-run Full Load**、**Re-run all tables** またはページヘッダーの **Re-run migration**）も、選択や Reader shards の設定にかかわらず、そのようなテーブルを削除してロードし直します: 再実行は新しい開始位置を取り、その位置からの CDC はそれより前の変更を再生しないからです。
+テーブルの印は、次の 2 つのどちらかで消えます: そのテーブルを作り直すロード（**Drop & reload**）、またはそのテーブルの最後のロードが終わった後に始まった Validation の **CHECKSUM** 比較が一致した場合です。そのため、リーダー 1 つで読む Retry や Reload は、そのようなテーブルを、Append / Drop & reload の選択にかかわらず削除してロードし直します（ダイアログが理由を示します）。すべてのテーブルの再実行（**Re-run Full Load**、**Re-run all tables** または Full Load ステップのあるタイプでのページヘッダーの **Re-run migration**）も、選択や Reader shards の設定にかかわらず、そのようなテーブルを削除してロードし直します: 再実行は新しい開始位置を取り、その位置からの CDC はそれより前の変更を再生しないからです。
 
 Start CDC は、ストリーミングした場合でも拒否を終わらせません: ツールはそれだけでは CDC がテーブルを再生したかどうかを判断できません。ストリーミングしなかった Start（ワーカーが拒否した、またはコネクターが失敗した場合）の後は、**Automatic**（または Full Load のウォーターマークと同じかそれより前の Manual 位置）から CDC をもう一度開始してください: それが再生であり、拒否されません。CDC が追いついた後は、CHECKSUM の一致が Full load only とより後の開始位置への拒否を終わらせます。
 

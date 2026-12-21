@@ -9,10 +9,13 @@
   after CDC's final drain), and the triggers a recreated table loses, with their
   ``CREATE TRIGGER``; and (final review) the page header's **Start migration** /
   **Re-run migration** -- the button's real labels. No page calls that button **Run**.
-  (v0.1.597, deliberate update: the header opens the same dialog on the Full Load step, and
-  a Drop & reload counts only for the run whose dialog confirmed it -- a cancelled dialog
-  drops nothing and the next one starts on Append. It used to say the header opened no
-  dialog unless a column exclusion was in play and repeated the last Drop & reload.)
+  (v0.1.597, deliberate update: on a type with a Full Load step the header opens the same
+  dialog on the Full Load step, and a Drop & reload counts only for the run whose dialog
+  confirmed it -- a cancelled dialog drops nothing and the next one starts on Append; in CDC
+  only the header runs with no dialog, writes the warning to the activity log, and refuses
+  while a column exclusion is in play or a table read in parts awaits CDC's replay. It used
+  to say the header opened no dialog unless a column exclusion was in play and repeated the
+  last Drop & reload.)
 * Section 4.4's Triggers row says Start CDC's dialog warns about an enabled trigger on a
   captured table, with its ``DISABLE TRIGGER``, and Retry CDC writes the warning to the
   activity log. It stays the one row of that table that names ``DISABLE TRIGGER``.
@@ -245,10 +248,17 @@ _SECTION_3_4 = {
         "says it recreates) loses its triggers",
         "with the `CREATE TRIGGER` of each, to run after the load (for Full load + CDC, at cut "
         "over, after CDC's final drain).",
-        "The page header's **Start migration** (**Re-run migration** after the first run) "
-        "opens the same dialog on the Full Load step, with these lists. A **Drop & reload** "
-        "counts only for the run whose dialog you confirm it in: a cancelled dialog drops "
-        "nothing, and the next dialog starts on **Append** again.",
+        "On a migration type with a Full Load step (Full load only, Full load + CDC), the page "
+        "header's **Start migration** (**Re-run migration** after the first run) opens the "
+        "same dialog on the Full Load step, with these lists. A **Drop & reload** counts only "
+        "for the run whose dialog you confirm it in: a cancelled dialog drops nothing, and the "
+        "next dialog starts on **Append** again.",
+        "CDC only has no Full Load step, so there the header runs the load with no dialog and "
+        "writes the warning to the activity log instead: the enabled triggers it fires and, by "
+        "name only, the triggers on any table it drops and recreates. While a column exclusion "
+        "is in play, or a table the last Full Load read in parts still awaits CDC's replay",
+        "it refuses to run and says to switch the migration type to Full load + CDC and run "
+        "the load there.",
     ),
     "ko": (
         "**타깃 테이블의 트리거.**",
@@ -261,10 +271,17 @@ _SECTION_3_4 = {
         "주는 테이블)은 트리거를 잃습니다",
         "각각의 `CREATE TRIGGER`를 보여 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 "
         "드레인 후 cut over 시점에) 실행하세요.",
-        "페이지 헤더의 **Start migration**(첫 실행 뒤에는 **Re-run migration**)은 Full Load "
-        "단계에서 같은 대화 상자를 열고, 이 목록도 똑같이 보여 줍니다. **Drop & reload**는 그것을 "
-        "골라 확인한 대화 상자의 실행에만 적용됩니다: 취소한 대화 상자는 아무것도 삭제하지 않으며, "
+        "Full Load 단계가 있는 마이그레이션 유형(Full load only, Full load + CDC)에서는 페이지 "
+        "헤더의 **Start migration**(첫 실행 뒤에는 **Re-run migration**)이 Full Load 단계에서 "
+        "같은 대화 상자를 열고, 이 목록도 똑같이 보여 줍니다. **Drop & reload**는 그것을 골라 "
+        "확인한 대화 상자의 실행에만 적용됩니다: 취소한 대화 상자는 아무것도 삭제하지 않으며, "
         "다음 대화 상자는 다시 **Append**로 시작합니다.",
+        "CDC only에는 Full Load 단계가 없으므로, 거기서는 헤더가 대화 상자 없이 적재를 실행하고 "
+        "대신 활동 로그에 경고를 남깁니다: 실행시킬 활성 트리거와, 삭제하고 다시 만드는 테이블의 "
+        "트리거 이름입니다. 컬럼 제외가 관련되어 있거나, 마지막 Full Load가 나누어 읽은 테이블이 "
+        "아직 CDC의 재생을 기다리는 동안",
+        "실행을 거부하고, 마이그레이션 유형을 Full load + CDC로 바꿔 거기서 적재를 실행하라고 "
+        "안내합니다.",
     ),
     "ja": (
         "**ターゲットのテーブルのトリガー。**",
@@ -277,10 +294,16 @@ _SECTION_3_4 = {
         "テーブル) はトリガーを失います",
         "それぞれの `CREATE TRIGGER` を示すので、ロードが終わってから (Full load + CDC なら CDC の"
         "最終ドレインの後、カットオーバー時に) 実行してください。",
-        "ページヘッダーの **Start migration** (最初の実行の後は **Re-run migration**) は、"
+        "Full Load ステップのある移行タイプ (Full load only、Full load + CDC) では、ページヘッダーの "
+        "**Start migration** (最初の実行の後は **Re-run migration**) は、"
         "Full Load ステップで同じダイアログを開き、これらの一覧も同じように示します。"
         "**Drop & reload** は、それを選んで確認したダイアログの実行にだけ適用されます: "
         "キャンセルしたダイアログは何も削除せず、次のダイアログはまた **Append** で始まります。",
+        "CDC only には Full Load ステップがないので、そこではヘッダーはダイアログなしでロードを実行し、"
+        "代わりに警告をアクティビティログに書き込みます: 起動させる有効なトリガーと、削除して作り直す"
+        "テーブルのトリガーの名前です。列の除外が関わる間、または最後の Full Load が分割して読んだ"
+        "テーブルがまだ CDC の再生を待つ間",
+        "は、実行を拒否し、移行タイプを Full load + CDC に切り替えてそこでロードを実行するよう示します。",
     ),
 }
 

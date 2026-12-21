@@ -217,6 +217,7 @@ from dsql_migrator.ui.data_migration._models import (
     recreated_unfinished,
     split_read_tables,
     split_read_refusal,
+    cdc_only_header_split_refusal,
     split_route_view,
     unsettled_table_names,
     index_pending_tables,
@@ -3400,15 +3401,24 @@ def build_data_migration_screen(
         as the step's own Start Full Load does: the run gets the same Append / Drop & reload
         choice, forced reloads (a table read in parts, the column-exclusion overlay's), new
         CDC start point line and trigger lists, and the dialog discloses the one-way DROP NOT
-        NULL and the dropped DEFAULTs before anything happens. CDC only has no such step: it
-        runs directly, and asks for the dialog only while column exclusions or ledger records
-        are in play, as before (a direct run would apply that overlay undisclosed)."""
+        NULL and the dropped DEFAULTs before anything happens. CDC only has no such step, so
+        it never asks for the dialog: it runs directly, but refuses with a toast naming the
+        route through Full load + CDC a run only that dialog makes safe
+        (:func:`cdc_only_header_refusal`)."""
         classify_restored_exclusions(migration_state, job_manager)
-        if "full_load" in substeps_for_type(migration_state.migration_type) or overlay_in_play(
-            migration_state, _inventory()
-        ):
+        if "full_load" in substeps_for_type(migration_state.migration_type):
             migration_state.set_active_substep("full_load")
             migration_state.pending_full_load_confirm = True
+            return
+        # While CDC holds every Full Load (G129), runner() names that wait first: the CDC lock
+        # holds the migration type, so the route through Full load + CDC is not open yet.
+        refusal = (
+            None
+            if cdc_load_hold(migration_state, job_manager, keeps_watermark=False)
+            else cdc_only_header_refusal(migration_state, job_manager, _inventory())
+        )
+        if refusal is not None:
+            ui.notify(refusal, type="warning", position="top", multi_line=True)
             return
         # A direct run never takes a forced set a lost dialog left behind.
         migration_state.clear_exclusion_forced_replace()
@@ -3706,6 +3716,31 @@ def overlay_in_play(migration_state, inventory) -> bool:
     if bool(getattr(migration_state, "overlay_ledger_in_use", False)):
         return True
     return bool(overlay_lob_exclusions(migration_state, inventory))
+
+
+# The page header's run in CDC only while the overlay is in play (cdc_only_header_refusal).
+CDC_ONLY_HEADER_OVERLAY_REFUSAL = (
+    "Column exclusions are in play (a column excluded now, or by an earlier run), so a Full "
+    "Load first changes the Aurora DSQL tables (the one-way DROP NOT NULL, the dropped "
+    "DEFAULTs), and only the Full Load step's Start dialog shows those changes before they are "
+    "made: CDC only has no Full Load step. Switch the migration type to Full load + CDC and "
+    "start the run there."
+)
+
+
+def cdc_only_header_refusal(migration_state, job_manager, inventory) -> Optional[str]:
+    """Why the page header's Start migration / Re-run migration may not run its Full Load in
+    CDC only, or ``None``. CDC only has no Full Load step, so that run gets no Start dialog,
+    and two runs need what only the dialog does: a table the last MySQL Full Load read in
+    parts (:func:`cdc_only_header_split_refusal`: the dialog drops and reloads it), and the
+    column-exclusion overlay in play (:func:`overlay_in_play`: the dialog discloses its
+    changes first, :data:`CDC_ONLY_HEADER_OVERLAY_REFUSAL`). Pure apart from the job read."""
+    names = split_read_tables(_current_job(job_manager, getattr(migration_state, "job_id", None)))
+    if names:
+        return cdc_only_header_split_refusal(names)
+    if overlay_in_play(migration_state, inventory):
+        return CDC_ONLY_HEADER_OVERLAY_REFUSAL
+    return None
 
 
 def full_load_error_migration_context(

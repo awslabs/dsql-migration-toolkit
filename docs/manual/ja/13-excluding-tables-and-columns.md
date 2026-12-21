@@ -264,7 +264,7 @@ ALTER TABLE "shop"."users" ALTER COLUMN "status" DROP DEFAULT
 - drop して reload する必要のあるテーブル(次のセクション)。
 - ルールで選択解除されたためロードされないテーブルの数。
 
-ページヘッダーの **Start migration** / **Re-run migration** も必ずこのダイアログを経由します。実行がダイアログで示した内容と異なる変更を行うことになる場合、実行は拒否され、ダイアログをもう一度開くよう求めます。
+Full Load ステップのある移行タイプでは、ページヘッダーの **Start migration** / **Re-run migration** も必ずこのダイアログを経由します。そのステップのない CDC only では、除外が関わる場合は実行を拒否し、移行タイプを Full load + CDC に切り替えるよう示します。実行がダイアログで示した内容と異なる変更を行うことになる場合、実行は拒否され、ダイアログをもう一度開くよう求めます。
 
 ### 既に行を持つテーブル: Drop & reload
 

@@ -668,6 +668,27 @@ def split_read_refusal(
     )
 
 
+def cdc_only_header_split_refusal(names: "Sequence[str]") -> str:
+    """The refusal of the page header's Start migration / Re-run migration in CDC only while
+    the Full Load record marks ``names`` as read in parts (G137). A run of every table takes a
+    new start point, from which CDC never replays the changes before it, so it must drop and
+    reload such a table -- an append keeps its rows from several snapshots for good -- and
+    only the Full Load step's Start dialog forces that; CDC only has no Full Load step. The
+    route goes through Full load + CDC; a CHECKSUM match ends the refusal too. Pure."""
+    names = list(names)
+    one = len(names) == 1
+    it = "it" if one else "them"
+    return (
+        f"The Full Load read {_names_text(names)} in parts, each part from its own snapshot "
+        f"(Reader shards per large table), so {'its' if one else 'their'} copy on Aurora "
+        f"DSQL is consistent only once CDC replays {it} from the start point taken before "
+        f"the load. A new Full Load takes a new start point, so it must drop and reload {it}, "
+        "and only the Full Load step's Start dialog does that: CDC only has no Full Load "
+        "step. Switch the migration type to Full load + CDC and re-run the migration there. "
+        + split_checksum_route(names)
+    )
+
+
 def split_table_list_remedy(
     names: "Sequence[str]", job: Optional[MigrationJob] = None, *, cdc_only: bool = False
 ) -> str:
