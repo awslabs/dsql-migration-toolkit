@@ -35,7 +35,9 @@ What it does:
   CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ``; a MySQL setting Aurora
   DSQL has no parameter for (``sql_mode``, ``autocommit``, ``foreign_key_checks``, another
   isolation level, ...) is left as written and flagged with what to do instead (see
-  :func:`_rewrite_session_settings`).
+  :func:`_rewrite_session_settings`). A SET of several settings, which Aurora DSQL's SET does
+  not take, is written as one SET per setting, each converted or flagged on its own (see
+  :func:`_split_settings`).
 - **Chained transactions:** a chained ``COMMIT`` / ``ROLLBACK`` (``AND CHAIN``), which Aurora
   DSQL refuses, is written as two statements, ``COMMIT; BEGIN`` / ``ROLLBACK; BEGIN`` (see
   :func:`_rewrite_transaction_chains`).
@@ -2572,6 +2574,53 @@ def _rewrite_transaction_chains(
     return tree, warnings, chained
 
 
+def _split_settings(tree: exp.Expression) -> "tuple[exp.Expression, list[int]]":
+    """A MySQL SET of several settings written as one SET per setting, in order -- Aurora
+    DSQL's SET takes one: ``SET NAMES utf8mb4, time_zone = '+00:00'`` is ``SET NAMES utf8mb4;
+    SET time_zone = '+00:00'``, which the session-setting rewrites then convert or flag one by
+    one. As in MySQL (see :func:`_set_items_with_scope`), a server scope keyword holds for the
+    settings after it that name none: ``SET GLOBAL a = 1, b = 2`` is ``SET GLOBAL a = 1; SET
+    GLOBAL b = 2``. The statement's comments stay on the first SET. Only a statement of its
+    own: a SET in a routine's body is the routine's, and is left as it is.
+
+    Returns the tree (a single statement that becomes several is a block) and, as
+    :func:`_rewrite_transaction_chains` does, the place of the statement each added SET
+    follows, so a later statement's place can be moved past it. Before the time zone's
+    rewrite."""
+    statements = list(tree.expressions) if isinstance(tree, exp.Block) else [tree]
+    written: list = []
+    split: list[int] = []
+    place = 0
+    for statement in statements:
+        items = statement.expressions if isinstance(statement, exp.Set) else []
+        if len(items) > 1 and all(isinstance(item, exp.SetItem) for item in items):
+            scope = ""
+            for index, item in enumerate(items):
+                one = item.copy()
+                kind = item.text("kind").upper()
+                if kind in _SESSION_SCOPES or kind in _SERVER_SCOPES:
+                    scope = kind
+                elif not kind and scope in _SERVER_SCOPES:
+                    one.set("kind", scope)
+                single = exp.Set(expressions=[one])
+                if index == 0:
+                    single.add_comments(statement.comments or [])
+                else:
+                    split.append(place)
+                written.append(single)
+        else:
+            written.append(statement)
+        # As _rewrite_transaction_chains counts: not an empty statement or a lone comment.
+        if statement is not None and not isinstance(statement, exp.Semicolon):
+            place += 1
+    if not split:
+        return tree, []
+    if isinstance(tree, exp.Block):
+        tree.set("expressions", written)
+        return tree, split
+    return exp.Block(expressions=written), split
+
+
 def _in_transaction(tree: exp.Expression) -> "set[int]":
     """The ids of a block's statements that run in a transaction the block opens: after a
     ``BEGIN`` / ``START TRANSACTION``, before the ``COMMIT`` or ``ROLLBACK`` that ends it (a
@@ -2621,8 +2670,9 @@ def _rewrite_time_zone(
 
     The rest is left as written, with a MANUAL note (CODE_TIME_ZONE) giving the statement to
     write: a value the conversion cannot read (a variable, an expression, a zone tzdata does
-    not name), the server's default (SET GLOBAL / PERSIST, @@global.), and a SET that sets
-    other variables too. Returns the tree -- a SET that is the whole statement is replaced --
+    not name), the server's default (SET GLOBAL / PERSIST, @@global.), and a SET in a routine's
+    body that sets other variables too (elsewhere :func:`_split_settings` has made one SET per
+    setting). Returns the tree -- a SET that is the whole statement is replaced --
     and the notes. First in the MySQL block, so no check reads the variable as a column."""
     notes: list[str] = []
     inside = _in_transaction(tree)
@@ -2878,8 +2928,9 @@ def _rewrite_session_settings(
     set or isolation level, an access mode, SET GLOBAL / PERSIST, a parameter Aurora DSQL
     refuses or set to an expression, one Aurora DSQL has no parameter for -- is left as written
     with a MANUAL note (CODE_SESSION_SETTING) on what to do instead: the statement is never
-    dropped. So is a SET of several (Aurora DSQL's SET takes one), with the statement to run
-    for each it runs, and a SET sqlglot keeps as a command that Aurora DSQL has no form for
+    dropped. So is a SET of several in a routine's body (elsewhere :func:`_split_settings` has
+    made one SET per setting: Aurora DSQL's SET takes one), with the statement to run for each
+    it runs, and a SET sqlglot keeps as a command that Aurora DSQL has no form for
     (SET PASSWORD FOR, SET ROLE, SET RESOURCE GROUP). A user variable (@x) is USER_VARIABLE's,
     a time_zone :func:`_rewrite_time_zone`'s (which runs first, and leaves a variable), a
     qualified name (a trigger body's NEW.a) no system variable, and an unknown name a routine
@@ -4086,6 +4137,10 @@ class QueryConverter:
         ignored = [place + sum(1 for c in chained if c < place) for place in ignored]
 
         if not self._is_postgres:
+            # One SET per setting, before any rewrite reads them; a statement after an added
+            # SET is one place further on, as after a new BEGIN.
+            tree, split = _split_settings(tree)
+            ignored = [place + sum(1 for s in split if s < place) for place in ignored]
             # First: SET time_zone becomes a statement no later check reads as names.
             tree, zone_notes = _rewrite_time_zone(tree, self._server_settings)
             warnings.extend(zone_notes)

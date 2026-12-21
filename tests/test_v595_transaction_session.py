@@ -485,10 +485,23 @@ def test_collate_default_is_the_character_sets_default_collation() -> None:
 
 
 def test_a_collate_in_a_set_of_several_is_not_said_to_be_left_out() -> None:
-    # The statement is left as written, COLLATE and all: the note is about the statement it
-    # tells to run, and comes after that note.
+    # v0.1.597: one SET per setting; the COLLATE note is about the SET NAMES's own statement.
     result = _convert("mysql", "SET NAMES utf8mb4 COLLATE 'utf8mb4_general_ci', sql_mode=''")
-    assert result.converted_sql == "SET NAMES utf8mb4 COLLATE 'utf8mb4_general_ci', sql_mode = ''"
+    assert result.converted_sql == f"{_CLIENT_ENCODING}; SET sql_mode = ''"
+    assert _codes(result) == [CODE_COLLATION_LEFT_OUT, CODE_SESSION_SETTING]
+    assert result.warnings[0].message.startswith(
+        f"{_CLIENT_ENCODING} has no COLLATE utf8mb4_general_ci: "
+    )
+    # In a routine's body the statement is left as written, COLLATE and all: the note is about
+    # the statement it tells to run, and comes after that note.
+    result = _convert(
+        "mysql",
+        "CREATE PROCEDURE p() BEGIN SET NAMES utf8mb4 COLLATE 'utf8mb4_general_ci', sql_mode=''; END",
+    )
+    assert result.converted_sql == (
+        "CREATE PROCEDURE p() AS BEGIN SET NAMES utf8mb4 COLLATE 'utf8mb4_general_ci', "
+        "sql_mode = ''; END"
+    )
     assert result.classification is Classification.MANUAL
     assert _codes(result) == [
         CODE_SESSION_SETTING,
@@ -651,7 +664,7 @@ def test_never_automatic_for_a_setting_aurora_dsql_refuses(sql) -> None:
     [
         ("SET SQL_MODE = 'ANSI_QUOTES'", "SET SQL_MODE = 'ANSI_QUOTES'"),
         ("SET AUTOCOMMIT=1", "SET AUTOCOMMIT = 1"),
-        ("SET FOREIGN_KEY_CHECKS=0, UNIQUE_CHECKS=0", "SET FOREIGN_KEY_CHECKS = 0, UNIQUE_CHECKS = 0"),
+        ("SET FOREIGN_KEY_CHECKS=0, UNIQUE_CHECKS=0", "SET FOREIGN_KEY_CHECKS = 0; SET UNIQUE_CHECKS = 0"),
         ("SET SESSION SQL_SAFE_UPDATES = 1", "SET SESSION SQL_SAFE_UPDATES = 1"),
         ("SET PASSWORD = 'x'", "SET PASSWORD = 'x'"),
         ("SET DateStyle = 'ISO, MDY'", "SET DateStyle = 'ISO, MDY'"),
@@ -669,14 +682,20 @@ def test_a_column_in_an_update_keeps_its_mixed_case_note() -> None:
 
 
 def test_several_settings_in_one_set() -> None:
+    # v0.1.597: one SET per setting, each converted or flagged on its own.
     result = _convert("mysql", "SET FOREIGN_KEY_CHECKS=0, UNIQUE_CHECKS=0")
-    assert result.converted_sql == "SET FOREIGN_KEY_CHECKS = 0, UNIQUE_CHECKS = 0"
+    assert result.converted_sql == "SET FOREIGN_KEY_CHECKS = 0; SET UNIQUE_CHECKS = 0"
     first, second = _session_notes(result)
     assert first.startswith("FOREIGN_KEY_CHECKS is left as written") and "NOT VALID" in first
     assert second.startswith("UNIQUE_CHECKS is left as written") and "23505" in second
 
     result = _convert("mysql", "SET NAMES utf8mb4, sql_mode = ''")
-    assert result.converted_sql == "SET NAMES utf8mb4, sql_mode = ''"
+    assert result.converted_sql == f"{_CLIENT_ENCODING}; SET sql_mode = ''"
+    assert result.classification is Classification.MANUAL
+    (sql_mode,) = _session_notes(result)
+    assert sql_mode.startswith("sql_mode is left as written")
+    # In a routine's body the statement is left as written, with the statement to run.
+    result = _convert("mysql", "CREATE PROCEDURE p() BEGIN SET NAMES utf8mb4, sql_mode = ''; END")
     assert result.classification is Classification.MANUAL
     sql_mode, names = _session_notes(result)
     assert sql_mode.startswith("sql_mode is left as written")
@@ -687,6 +706,10 @@ def test_several_settings_in_one_set() -> None:
     )
 
     result = _convert("mysql", "SET NAMES utf8mb4, time_zone = '+00:00'")
+    _assert_auto(result, f"{_CLIENT_ENCODING}; SET TIME ZONE 'UTC'")
+    result = _convert(
+        "mysql", "CREATE PROCEDURE p() BEGIN SET NAMES utf8mb4, time_zone = '+00:00'; END"
+    )
     assert _codes(result) == [CODE_TIME_ZONE, CODE_SESSION_SETTING]
     (names,) = _session_notes(result)
     assert names.startswith("This SET also sets time_zone. ")
@@ -697,8 +720,8 @@ def test_several_settings_in_one_set() -> None:
     result = _convert("mysql", "SET innodb_lock_wait_timeout = 5, max_execution_time = 10")
     assert _session_notes(result) == [
         "innodb_lock_wait_timeout, max_execution_time are not Aurora DSQL parameters: the SET is "
-        "left as written and fails there. If they are MySQL system variables, leave them out, or "
-        "set the Aurora DSQL parameters that do the same, if there are any; if they are "
+        "left as written and fails there (42704). If they are MySQL system variables, leave them "
+        "out, or set the Aurora DSQL parameters that do the same, if there are any; if they are "
         "variables a stored routine DECLAREs, assign them in the routine's PL/pgSQL body "
         "instead (name := ...)."
     ]
@@ -711,7 +734,9 @@ def test_several_settings_in_one_set() -> None:
     ]
 
     result = _convert("mysql", "SET transaction_isolation = 'REPEATABLE-READ', autocommit = 1")
-    assert f"run {_REPEATABLE_READ} as a statement of its own." in _session_notes(result)[-1]
+    assert result.converted_sql == f"{_REPEATABLE_READ}; SET autocommit = 1"
+    (autocommit,) = _session_notes(result)
+    assert autocommit.startswith("autocommit is left as written")
 
 
 @pytest.mark.parametrize(
@@ -782,8 +807,16 @@ def test_a_parameter_aurora_dsql_takes_is_written_as_it_is(sql) -> None:
 def test_mysql_set_local_of_such_a_parameter_is_not_postgresqls_set_local() -> None:
     # MySQL's LOCAL is the session's setting; PostgreSQL's SET LOCAL lasts for the transaction.
     _assert_auto(_convert("mysql", "SET LOCAL search_path = public"), "SET SESSION search_path = public")
+    # v0.1.597: one SET per setting.
     result = _convert("mysql", "SET LOCAL application_name = 'x', autocommit = 1")
-    assert result.converted_sql == "SET LOCAL application_name = 'x', autocommit = 1"
+    assert result.converted_sql == "SET SESSION application_name = 'x'; SET autocommit = 1"
+    (autocommit,) = _session_notes(result)
+    assert autocommit.startswith("autocommit is left as written")
+    # In a routine's body the statement is left as written, with the statement to run.
+    result = _convert(
+        "mysql", "CREATE PROCEDURE p() BEGIN SET LOCAL application_name = 'x', autocommit = 1; END"
+    )
+    assert "SET LOCAL application_name = 'x', autocommit = 1" in result.converted_sql
     assert (
         "run SET SESSION application_name = 'x' as a statement of its own."
         in _session_notes(result)[-1]
@@ -823,8 +856,14 @@ def test_client_encoding_with_mysqls_utf8_name_is_written_utf8(sql, converted) -
 
 
 def test_client_encoding_in_a_set_of_several_is_run_as_utf8() -> None:
+    # v0.1.597: one SET per setting.
     result = _convert("mysql", "SET client_encoding = 'utf8mb4', sql_mode = ''")
-    assert result.converted_sql == "SET client_encoding = 'utf8mb4', sql_mode = ''"
+    assert result.converted_sql == f"{_CLIENT_ENCODING}; SET sql_mode = ''"
+    # In a routine's body the statement is left as written, with the statement to run.
+    result = _convert(
+        "mysql", "CREATE PROCEDURE p() BEGIN SET client_encoding = 'utf8mb4', sql_mode = ''; END"
+    )
+    assert "SET client_encoding = 'utf8mb4', sql_mode = ''" in result.converted_sql
     assert f"run {_CLIENT_ENCODING} as a statement of its own." in _session_notes(result)[-1]
 
 

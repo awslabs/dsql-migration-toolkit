@@ -2352,30 +2352,37 @@ def test_each_time_zone_note_says_why_and_what_to_write() -> None:
 
 
 @pytest.mark.parametrize(
-    ("sql", "others", "statement"),
+    ("sql", "converted"),
     [
-        ("SET NAMES utf8mb4, time_zone = '+00:00'", "NAMES", "SET TIME ZONE 'UTC'"),
-        ("SET time_zone = '+09:00', sql_mode = ''", "sql_mode", _PLUS_NINE),
-        ("SET @a = 1, time_zone = 'US/Eastern'", "@a", "SET TIME ZONE 'America/New_York'"),
+        (
+            "SET NAMES utf8mb4, time_zone = '+00:00'",
+            "SET client_encoding = 'UTF8'; SET TIME ZONE 'UTC'",
+        ),
+        ("SET time_zone = '+09:00', sql_mode = ''", f"{_PLUS_NINE}; SET sql_mode = ''"),
+        (
+            "SET @a = 1, time_zone = 'US/Eastern'",
+            "SET @a = 1; SET TIME ZONE 'America/New_York'",
+        ),
     ],
 )
-def test_a_set_of_several_variables_is_left_as_written_with_the_statement_to_run(
-    sql: str, others: str, statement: str
+def test_a_set_of_several_variables_has_its_time_zone_written_as_a_set_of_its_own(
+    sql: str, converted: str
 ) -> None:
+    # v0.1.597: one SET per setting (it was left as written, with the statement to run).
     result = _convert(sql)
-    assert result.classification is Classification.MANUAL
-    assert "SET TIME ZONE" not in result.converted_sql
-    (note,) = _time_zone_notes(result)
-    assert note.startswith(f"This SET also sets {others}. ")
-    assert f"run {statement} as a statement of its own." in note
+    assert result.converted_sql == converted
+    assert _time_zone_notes(result) == []
 
 
 def test_a_scope_keyword_holds_for_the_assignments_after_it() -> None:
     # As in MySQL: SET GLOBAL a = ..., b = ... sets both GLOBAL.
-    (note,) = _time_zone_notes(_convert("SET GLOBAL sql_mode = '', time_zone = '+00:00'"))
+    result = _convert("SET GLOBAL sql_mode = '', time_zone = '+00:00'")
+    assert result.converted_sql == "SET GLOBAL sql_mode = ''; SET GLOBAL time_zone = '+00:00'"
+    (note,) = _time_zone_notes(result)
     assert "Aurora DSQL has no server-wide setting" in note
-    (note,) = _time_zone_notes(_convert("SET GLOBAL sql_mode = '', SESSION time_zone = '+00:00'"))
-    assert note.startswith("This SET also sets sql_mode. ")
+    result = _convert("SET GLOBAL sql_mode = '', SESSION time_zone = '+00:00'")
+    assert result.converted_sql == "SET GLOBAL sql_mode = ''; SET TIME ZONE 'UTC'"
+    assert _time_zone_notes(result) == []
 
 
 @pytest.mark.parametrize(
@@ -2458,8 +2465,9 @@ def test_one_note_for_a_time_zone_set_twice_alike() -> None:
         "SET time_zone = 'foo'",
         "SET GLOBAL time_zone = '+09:00'",
         "SET GLOBAL time_zone = @tz",
-        "SET NAMES utf8mb4, time_zone = '+09:00'",
-        "SET time_zone = '-05:30', sql_mode = ''",
+        # A SET of several is one SET per setting since v0.1.597, except in a routine's body.
+        "CREATE PROCEDURE p() BEGIN SET NAMES utf8mb4, time_zone = '+09:00'; END",
+        "CREATE PROCEDURE p() BEGIN SET time_zone = '-05:30', sql_mode = ''; END",
     ],
 )
 def test_no_time_zone_note_offers_an_offset_as_a_zone_name(sql: str) -> None:
