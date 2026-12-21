@@ -660,11 +660,11 @@ def test_the_ack_clause_counts_what_is_left_and_what_the_check_found() -> None:
     check = _check(groups, [_t("shop", "orders", "legacy", "D")], _BOTH_ROUTINES)
     assert uic._cutover_objects_ack_clause(groups, check) == (
         "; triggers and routines left to the operator: 1 trigger, 2 routines (Aurora DSQL "
-        "check 10:42 UTC: 0 of 1 triggers found; 2 of 2 routines found; 1 other trigger "
+        "check 10:42 UTC: 0 of 1 trigger found; 2 of 2 routines found; 1 other trigger "
         "disabled on the migrated tables)"
     )
     disabled = _check(groups, [_t("shop", "orders", "trg_orders_bi", "D")])
-    assert "1 of 1 triggers found (1 not enabled); 0 of 2 routines found)" in (
+    assert "1 of 1 trigger found (1 not enabled); 0 of 2 routines found)" in (
         uic._cutover_objects_ack_clause(groups, disabled)
     )
     failed = CutoverObjectsCheck(
@@ -993,7 +993,7 @@ def test_the_ack_line_names_the_triggers_and_routines_left_and_the_check(monkeyp
     button.kwargs["on_click"]()
     runner()
     assert ("(Aurora DSQL check " in _ack(logged)
-            and "0 of 1 triggers found; 1 of 1 routines found)" in _ack(logged))
+            and "0 of 1 trigger found; 1 of 1 routine found)" in _ack(logged))
 
 
 def test_with_no_item_the_ack_line_is_unchanged(monkeypatch) -> None:

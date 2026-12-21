@@ -1227,11 +1227,11 @@ def _cutover_objects_ack_clause(
     parts = []
     if total["t"]:
         parts.append(
-            f"{found['t']} of {total['t']} triggers found"
+            f"{found['t']} of {_objects_noun(total['t'], 'trigger')} found"
             + (f" ({not_enabled} not enabled)" if not_enabled else "")
         )
     if total["r"]:
-        parts.append(f"{found['r']} of {total['r']} routines found")
+        parts.append(f"{found['r']} of {_objects_noun(total['r'], 'routine')} found")
     if check.also_disabled:
         parts.append(
             f"{_objects_noun(len(check.also_disabled), 'other trigger')} disabled on the migrated "
