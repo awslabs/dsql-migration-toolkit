@@ -201,10 +201,11 @@ def classify_target_objects(
       routine ``schema.name(args)`` matches ``schema.name`` exactly (overloads share one
       answer).
 
-    A matched trigger that does not fire ('D' or 'R') gets its ``ENABLE TRIGGER``; a plain
-    ``ENABLE`` for a replica-only one too (``ENABLE REPLICA`` keeps it from ever firing on
-    Aurora DSQL). Every other trigger that does not fire, on a selected table when
-    ``selected_tables`` names some, is in ``also_disabled``. Pure."""
+    Each matched trigger that does not fire ('D' or 'R') gets its ``ENABLE TRIGGER``, also
+    when another match of the same name fires; a plain ``ENABLE`` for a replica-only one too
+    (``ENABLE REPLICA`` keeps it from ever firing on Aurora DSQL). Every other trigger that
+    does not fire is in ``also_disabled``, only on the migrated tables when
+    ``selected_tables`` names them (``schema.table``, compared in their stored form). Pure."""
     triggers = tuple(triggers)
     if is_postgres:
         by_name = {}
@@ -231,6 +232,14 @@ def classify_target_objects(
                     schema, _dot, trigger_name = name.partition(".")
                     hits = by_name.get(_folded(schema, trigger_name), [])
                 matched.update(_trigger_key(trigger) for trigger in hits)
+                # Every match that does not fire gets its ENABLE, whatever the name's status:
+                # a MySQL name matched on several tables reads "enabled" when one fires, and
+                # the others may be the ones disabled for the load or CDC.
+                enable.extend(
+                    alter_trigger_statement(trigger, "ENABLE")
+                    for trigger in hits
+                    if not trigger.fires
+                )
                 if not hits:
                     status[(group.kind, name)] = STATUS_MISSING
                 elif any(trigger.fires for trigger in hits):
@@ -240,7 +249,6 @@ def classify_target_objects(
                     status[(group.kind, name)] = (
                         STATUS_REPLICA if replica_only else STATUS_DISABLED
                     )
-                    enable.extend(alter_trigger_statement(trigger, "ENABLE") for trigger in hits)
             else:
                 if is_postgres:
                     found = name.split("(", 1)[0] in routine_names
@@ -286,11 +294,13 @@ def read_cutover_objects_check(
     """**Check Aurora DSQL**: read the target's user triggers, then its routines (read-only,
     one connection each), and classify the checked groups (:func:`classify_target_objects`).
 
-    Both reads bind one schema list: the checked names' schemas, and the schemas of the
-    migrated tables (``selected_tables``, the recorded selection, or ``inventory_tables``
-    when none is recorded), so a trigger disabled on a migrated table is found even where
-    Evaluation listed no object. With no checked group (only aggregates and window
-    functions) nothing is read and no connection is opened.
+    The migrated tables are ``selected_tables`` (the recorded selection), or
+    ``inventory_tables`` when none is recorded. Both reads bind one schema list: the checked
+    names' schemas and the migrated tables' schemas, so a trigger disabled on a migrated
+    table is found even where Evaluation listed no object; ``also_disabled`` keeps only the
+    triggers on the migrated tables, never one on another table in a shared schema. With no
+    checked group (only aggregates and window functions) nothing is read and no connection
+    is opened.
 
     Never raises: a failed read gives ``error`` (its first line) and an empty status."""
     stamp = now or datetime.now(timezone.utc)
@@ -301,8 +311,9 @@ def read_cutover_objects_check(
             return CutoverObjectsCheck(
                 checked_at=stamp, status={}, enable_statements=(), also_disabled=()
             )
+        migrated = [str(table) for table in selected_tables or inventory_tables]
         schemas = {_schema_of(name) for group in checked for name in group.names}
-        schemas.update(_schema_of(str(table)) for table in selected_tables or inventory_tables)
+        schemas.update(_schema_of(table) for table in migrated)
         schemas.discard("")
         triggers = target_user_triggers(schemas, connection_factory=connection_factory)
         routines = target_routine_names(schemas, connection_factory=connection_factory)
@@ -312,7 +323,7 @@ def read_cutover_objects_check(
             routines,
             is_postgres=is_postgres,
             now=stamp,
-            selected_tables=selected_tables,
+            selected_tables=migrated,
         )
     except Exception as exc:  # noqa: BLE001 - the check never raises; the screen says why
         return CutoverObjectsCheck(

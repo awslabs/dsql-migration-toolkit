@@ -346,13 +346,17 @@ def test_a_trigger_with_no_row_is_missing() -> None:
 
 
 def test_a_mysql_trigger_matched_on_several_tables_is_enabled_when_one_fires() -> None:
+    """A MySQL trigger name is unique in its schema, so at most one of these rows is the
+    source's trigger; the other may be one the user created and disabled for the load. The
+    name reads ``enabled``, and the match that does not fire still gets its ENABLE."""
     check = _classify(
         [_group("TRIGGER", "shop.audit")],
         [_t("shop", "items", "audit", "D"), _t("shop", "orders", "audit", "O")],
     )
     assert check.status == {("TRIGGER", "shop.audit"): STATUS_ENABLED}
-    # Both rows are the inventory's trigger, so neither is "also disabled".
-    assert (check.enable_statements, check.also_disabled) == ((), ())
+    assert check.enable_statements == ("ALTER TABLE shop.items ENABLE TRIGGER audit;",)
+    # Matched by name, so it is not listed a second time as "also disabled".
+    assert check.also_disabled == ()
 
 
 def test_a_mysql_trigger_matched_disabled_and_replica_only_reads_disabled() -> None:
@@ -624,6 +628,71 @@ def test_with_no_selection_the_check_reads_the_inventory_tables_schemas() -> Non
     )
     assert catalog.executed[0] == (TARGET_TRIGGERS_QUERY, {"schemas": ["app", "sales"]})
     assert check.also_disabled == ("ALTER TABLE sales.orders ENABLE TRIGGER legacy;",)
+
+
+def test_with_no_selection_also_disabled_keeps_only_the_inventory_tables() -> None:
+    """A schema the inventory's tables share with another application: a trigger disabled on
+    a table the migration never wrote is not offered an ENABLE, as with a selection of every
+    table."""
+    catalog = _Catalog(
+        triggers=[
+            _t("public", "orders", "t1", "O"),
+            _t("public", "orders", "paused", "D"),
+            _t("public", "other_app_tbl", "legacy", "D"),
+        ]
+    )
+    groups = [_group("TRIGGER", "public.orders.t1")]
+    check = read_cutover_objects_check(
+        groups,
+        connection_factory=catalog,
+        is_postgres=True,
+        selected_tables=None,
+        inventory_tables=["public.orders"],
+        now=_NOW,
+    )
+    assert check.also_disabled == ("ALTER TABLE public.orders ENABLE TRIGGER paused;",)
+    every_table = read_cutover_objects_check(
+        groups,
+        connection_factory=catalog,
+        is_postgres=True,
+        selected_tables=["public.orders"],
+        inventory_tables=["public.orders"],
+        now=_NOW,
+    )
+    assert every_table.also_disabled == check.also_disabled
+
+
+def test_with_a_selection_also_disabled_keeps_only_the_selected_tables() -> None:
+    catalog = _Catalog(
+        triggers=[_t("sales", "orders", "legacy", "D"), _t("sales", "items", "paused", "D")]
+    )
+    check = read_cutover_objects_check(
+        [_group("PROCEDURE", "app.recalc")],
+        connection_factory=catalog,
+        is_postgres=False,
+        selected_tables=["sales.orders"],
+        inventory_tables=["sales.orders", "sales.items"],
+        now=_NOW,
+    )
+    assert check.also_disabled == ("ALTER TABLE sales.orders ENABLE TRIGGER legacy;",)
+
+
+def test_a_group_with_no_aurora_dsql_form_adds_no_schema_to_the_read() -> None:
+    """An aggregate's schema is not bound when no migrated table is in it: the read covers
+    the checked names' schemas and the migrated tables' only."""
+    catalog = _Catalog(routines=[("app", "set_upd")])
+    check = read_cutover_objects_check(
+        [_group("FUNCTION", "app.set_upd()"), _aggregate_group("stats.agg(integer)")],
+        connection_factory=catalog,
+        is_postgres=True,
+        inventory_tables=["app.orders"],
+        now=_NOW,
+    )
+    assert catalog.executed == [
+        (TARGET_TRIGGERS_QUERY, {"schemas": ["app"]}),
+        (TARGET_ROUTINES_QUERY, {"schemas": ["app"]}),
+    ]
+    assert check.status == {("FUNCTION", "app.set_upd()"): STATUS_FOUND}
 
 
 def test_a_failed_read_is_an_error_never_a_raise() -> None:
