@@ -82,14 +82,14 @@ def alter_trigger_statement(trigger: TargetTrigger, verb: str) -> str:
     )
 
 
-def trigger_names_text(triggers: Iterable[TargetTrigger]) -> str:
+def trigger_names_text(triggers: Iterable[TargetTrigger], *, shown: int = _NAMES_SHOWN) -> str:
     """``orders_audit on app.orders, … and legacy on app.items (disabled)``: at most
-    :data:`_NAMES_SHOWN` names, then ``and N more``. A disabled or replica-only trigger is
-    marked so."""
+    ``shown`` (:data:`_NAMES_SHOWN`) names, then ``and N more``. A disabled or replica-only
+    trigger is marked so."""
     unique = _unique(triggers)
     names = [
         f"{trigger.name} on {trigger.qualified_table}{_STATE_MARKS.get(trigger.enabled, '')}"
-        for trigger in unique[:_NAMES_SHOWN]
+        for trigger in unique[:shown]
     ]
     more = len(unique) - len(names)
     if more:
@@ -285,31 +285,63 @@ def conflict_triggers_sentence(
     return sentence
 
 
+def _dropped_log_sentence(dropped: "tuple[TargetTrigger, ...]", *, when: str, shown: int) -> str:
+    """What the Full Load job's line says about the triggers on the tables it drops and
+    recreates: their names (no definition: those do not fit the line) and when to re-create
+    them."""
+    if len(dropped) == 1:
+        return (
+            "1 trigger on a table this load drops and recreates is dropped with it, and "
+            f"nothing re-creates it: {trigger_names_text(dropped, shown=shown)}. "
+            f"Re-create it {when}."
+        )
+    return (
+        f"{len(dropped)} triggers on tables this load drops and recreates are dropped with "
+        f"them, and nothing re-creates them: {trigger_names_text(dropped, shown=shown)}. "
+        f"Re-create them {when}."
+    )
+
+
 def trigger_log_detail(
-    triggers: Iterable[TargetTrigger], *, writer: str, cdc_migration: bool
+    triggers: Iterable[TargetTrigger],
+    *,
+    writer: str,
+    cdc_migration: bool,
+    dropped: Iterable[TargetTrigger] = (),
 ) -> Optional[str]:
     """The one-line activity-log detail of the triggers the Full Load job (``"load"``) or
-    the CDC job (``"cdc"``) fires (:func:`firing_triggers`), naming at most
-    :data:`_NAMES_SHOWN`; None when none fires. ``cdc_migration`` moves the load's re-enable
-    to cut over; CDC's always is."""
+    the CDC job (``"cdc"``) fires (:func:`firing_triggers`), and, for the load, of the
+    triggers ``dropped`` with the tables it drops and recreates (whatever their state);
+    naming at most :data:`_NAMES_SHOWN` in all (half each when the line has both). None when
+    none fires and none is dropped. ``cdc_migration`` moves the load's re-enable and
+    re-create to cut over; CDC's always is."""
     firing = firing_triggers(triggers, writer=writer)
-    if not firing:
+    lost = _unique(dropped)
+    if lost and writer != "load":
+        raise ValueError("only the load drops tables")
+    if not (firing or lost):
         return None
+    shown = _NAMES_SHOWN // 2 if firing and lost else _NAMES_SHOWN
     one = len(firing) == 1
-    names = trigger_names_text(firing)
+    names = trigger_names_text(firing, shown=shown)
     it, fires = ("it", "fires") if one else ("them", "fire")
     disable = f"Disable {it} (ALTER TABLE … DISABLE TRIGGER …, one statement at a time)"
     if writer == "load":
-        counted = (
-            "1 enabled trigger on a table this load writes"
-            if one
-            else f"{len(firing)} enabled triggers on tables this load writes"
-        )
         when = "at cut over, after CDC's final drain" if cdc_migration else "after the load"
-        return (
-            f"{counted} {fires} as the load writes each row: {names}. "
-            f"{disable} and enable {it} again {when}."
-        )
+        sentences = []
+        if firing:
+            counted = (
+                "1 enabled trigger on a table this load writes"
+                if one
+                else f"{len(firing)} enabled triggers on tables this load writes"
+            )
+            sentences.append(
+                f"{counted} {fires} as the load writes each row: {names}. "
+                f"{disable} and enable {it} again {when}."
+            )
+        if lost:
+            sentences.append(_dropped_log_sentence(lost, when=when, shown=shown))
+        return " ".join(sentences)
     counted = (
         "1 enabled trigger on a table CDC writes"
         if one

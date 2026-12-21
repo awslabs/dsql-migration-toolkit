@@ -191,9 +191,13 @@ Aurora DSQL은 인덱스를 각각 백그라운드에서 빌드합니다. Full L
   `CREATE TRIGGER`를 보여 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 드레인 후 cut over
   시점에) 실행하세요.
 
-페이지 헤더의 **Run**은 컬럼 제외가 없으면 대화 상자를 열지 않지만, 실행시킬 활성 트리거에 대한
-경고를 활동 로그에 남깁니다. 삭제하는 테이블의 트리거는 알려 주지 않으므로, 그 트리거를 보려면
-트리거를 나열하는 대화 상자가 열리는 Full Load 단계에서 실행을 시작하세요.
+페이지 헤더의 **Start migration**(첫 실행 뒤에는 **Re-run migration**)은 컬럼 제외가 관련되지
+않으면(지금 제외한 컬럼도, 이전 실행이 제외한 컬럼도 없으면) 대화 상자를 열지 않으며, Full Load 대화
+상자에서 마지막으로 고른 **Drop & reload**를 그대로 반복합니다. 대신 활동 로그에 경고를 남깁니다:
+실행시킬 활성 트리거를 알려 주고, 삭제하고 다시 만드는 테이블의 트리거는 이름만 알려 주니, 적재가
+끝난 뒤에(Full load + CDC라면 CDC의 최종 드레인 후 cut over 시점에) 그 트리거를 다시 만드세요. 그
+`CREATE TRIGGER`가 필요하면 Full Load 단계에서 실행을 시작하세요. 그 대화 상자는 아무것도 삭제하기
+전에 트리거를 나열합니다.
 
 ---
 
@@ -252,8 +256,8 @@ binlog 위치를 정확하게 맞출 수 없는 MySQL **Full load + CDC** 실행
 **새** 워터마크를 캡처하는 것은 CDC에 대한 결정이기도 하므로, CDC 스택이 **스트리밍한 적 있는**
 **Full load + CDC** 마이그레이션 — Start 뒤에 멈췄거나, 커넥터가 그대로 있거나, CloudFormation이
 Start를 롤백한 스택 — 에서는 새 워터마크를 가져가는 모든 작업이 **거부됩니다**: **Start Full Load**,
-**Re-run Full Load**, **Re-run all tables**는 비활성화되고, 페이지 헤더의 **Run**은 아무것도
-시작하지 않습니다. Stop CDC(그리고 롤백된 Start)는 싱크를 드레인하지 않고 제거하므로, 그 싱크의
+**Re-run Full Load**, **Re-run all tables**는 비활성화되고, 페이지 헤더의 **Re-run migration**은
+아무것도 시작하지 않습니다. Stop CDC(그리고 롤백된 Start)는 싱크를 드레인하지 않고 제거하므로, 그 싱크의
 컨슈머 그룹은 새 스냅샷보다 오래된 변경을 다시 적재한 테이블 위에 다시 적용하고, 그동안 소스는 이전
 정지 지점과 새 스냅샷 사이의 변경을 건너뜁니다 — 조용히, CHECKSUM 검증만이 그것을 드러냅니다. 그래서
 알림은 대신 경로를 알려 줍니다: **Delete CDC infrastructure** 후 다시 배포(새 스택은 빈 토픽으로
@@ -262,7 +266,7 @@ Start를 롤백한 스택 — 에서는 새 워터마크를 가져가는 모든 
 
 Full Load 작업이 어떻게 되는지는 CDC 상태에 따라 다릅니다:
 
-| CDC 상태 | 새 시작 지점: **Start Full Load**, **Re-run Full Load**, **Re-run all tables**, 헤더의 **Run** | 원래 시작 지점: **Retry unfinished tables**, **Reload specific tables**, 테이블별 **Reload**, **Change & reload** |
+| CDC 상태 | 새 시작 지점: **Start Full Load**, **Re-run Full Load**, **Re-run all tables**, 헤더의 **Start migration** / **Re-run migration** | 원래 시작 지점: **Retry unfinished tables**, **Reload specific tables**, 테이블별 **Reload**, **Change & reload** |
 |---|---|---|
 | 아직 스트리밍한 적 없음 | 허용 | 허용 |
 | **살아 있음**(스트리밍 중) | 비활성: *Stop CDC first (CDC step → Stop CDC), then Delete CDC infrastructure and deploy it again before a new Full Load.* | 비활성: 먼저 Stop CDC를 하고 그 작업을 실행한 뒤 Start CDC를 다시 하세요. CDC는 멈춘 곳에서 이어 가며, 싱크가 적용하지 않은 변경을 CDC 토픽이 아직 보존하는 동안(MSK에서의 보존 기간)만 빈틈이 없습니다. |

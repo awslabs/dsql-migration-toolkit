@@ -75,6 +75,7 @@ from tests.test_ui_validation import _cutover_summary, _no_drift
 
 _NOW = datetime(2026, 12, 21, 10, 42, tzinfo=timezone.utc)
 _HEADER = "Before you repoint: re-create triggers and routines"
+_NO_FORM_HEADER = "Before you repoint: aggregates and window functions Aurora DSQL cannot create"
 _TARGET = TargetConnectionConfig(cluster_endpoint="c.dsql.example", region="us-east-1")
 _ENABLE_LINE = (
     "Run the statement for each one you disabled for the load or CDC, one at a time outside "
@@ -307,11 +308,26 @@ def test_an_aggregate_only_list_is_never_something_to_create(cdc_in_use: bool) -
     )
     groups = cutover_source_objects(report, is_postgres=True)
     assert [group.checked for group in groups] == [False]
-    assert _intro(groups, cdc_in_use) == (
+    texts = _section(groups, cdc_in_use=cdc_in_use).texts
+    # FAILS WITHOUT THE FIX (final review): the header still said "re-create" over a list
+    # whose body says Aurora DSQL cannot create it.
+    assert _HEADER not in texts
+    at = texts.index(_NO_FORM_HEADER)
+    assert texts[at + 1] == (
         "The tool does not migrate triggers, functions or procedures. Evaluation found 1 "
         "routine with no Aurora DSQL form, listed below with what it advises for each. "
         + _NO_FORM
     )
+    assert "re-create" not in _NO_FORM_HEADER
+    # One group Aurora DSQL can hold beside it brings the usual header back.
+    mixed = _report(
+        is_postgres=True,
+        tables=["app.orders"],
+        triggers=[_trigger("app.orders.set_upd")],
+        routines=[_routine("app.agg(integer)", unsupported_kind="aggregate")],
+    )
+    texts = _section(cutover_source_objects(mixed, is_postgres=True)).texts
+    assert _HEADER in texts and _NO_FORM_HEADER not in texts
 
 
 def test_a_trigger_and_an_aggregate_count_only_the_trigger_as_something_to_create() -> None:
@@ -886,6 +902,32 @@ def test_the_screen_checks_the_recorded_selection_not_every_table(monkeypatch) -
     assert not [text for text in texts if "sales.other" in text]
 
 
+def test_with_a_selection_the_screen_keeps_a_view_s_trigger_and_drops_an_unmigrated_table_s(
+        monkeypatch) -> None:
+    # FAILS WITHOUT THE FIX: the screen passed only the selection, and the filter kept only
+    # the triggers on a selected table, so the view's INSTEAD OF trigger left the list (and
+    # its counts). Evaluation's tables reach the filter now: only app.items' trigger, on a
+    # table not migrated, is left out.
+    render, _runner, _state = _screen(
+        monkeypatch,
+        postgres=True,
+        selection=["app.orders"],
+        groups_of=dict(
+            is_postgres=True,
+            tables=["app.orders", "app.items"],
+            triggers=[
+                _trigger("app.orders.set_upd"),
+                _trigger("app.v_orders.v_ins"),
+                _trigger("app.items.audit"),
+            ],
+        ),
+    )
+    texts = render().texts
+    assert "app.v_orders.v_ins" in texts and "app.orders.set_upd" in texts
+    assert "app.items.audit" not in texts
+    assert any("Evaluation found 2 triggers" in text for text in texts), texts
+
+
 def test_the_check_runs_as_a_job_kept_out_of_the_store_and_shows_it_runs(monkeypatch) -> None:
     jobs = _Jobs(status="RUNNING")
     catalog = _Catalog(triggers=[_t("shop", "orders", "trg_orders_bi")])
@@ -920,6 +962,7 @@ def test_no_target_or_only_aggregates_show_no_check(monkeypatch) -> None:
     )
     render, _runner, _state = _screen(monkeypatch, postgres=True, groups_of=only_aggregates)
     ui = render()
+    assert _NO_FORM_HEADER in ui.texts and _HEADER not in ui.texts
     assert "Functions: Unsupported, effort Significant (1)" in ui.texts
     assert not ui.buttons("Check Aurora DSQL") and not ui.buttons("Check again")
 

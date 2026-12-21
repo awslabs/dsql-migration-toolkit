@@ -6413,9 +6413,9 @@ def _log_excluded_lob_columns(
             )
 
 
-# The activity-log action of the Full Load job's warning about the enabled target triggers
-# on the tables it appends to (_log_full_load_triggers).
-FULL_LOAD_TRIGGERS_ACTION = "enabled triggers on tables the load writes"
+# The activity-log action of the Full Load job's warning about the target triggers on the
+# tables it writes: the enabled ones it fires, and the ones it drops (_log_full_load_triggers).
+FULL_LOAD_TRIGGERS_ACTION = "triggers on tables the load writes"
 
 
 def _log_full_load_triggers(
@@ -6423,37 +6423,44 @@ def _log_full_load_triggers(
     migrator: "DataMigrator",
     table_names: "Sequence[str]",
 ) -> None:
-    """One WARNING activity line naming the enabled triggers on the target tables this run
-    appends to: each fires again on every row the load copies (the rows already hold what
-    the source's triggers did). The page header's Run, with no column exclusion in play,
-    starts the load with no dialog, so this line is its only warning; a run confirmed in
-    the Start dialog logs it too, after the dialog showed it.
+    """One WARNING activity line about the target's triggers on this run's tables: the
+    enabled ones on the tables it appends to, each of which fires again on every row the
+    load copies (the rows already hold what the source's triggers did), and, by name, every
+    one on the tables it drops and recreates, which the DROP TABLE takes with nothing to
+    re-create it. The page header's Run, with no column exclusion in play, starts the load
+    with no dialog -- and repeats a Drop & reload the last Full Load dialog chose -- so this
+    line is its only warning; a run confirmed in the Start dialog logs it too, after the
+    dialog showed it.
 
-    A table the run drops and recreates (``replaces``, read from the inputs the migrator is
-    bound to, so a table the ledger step took out of ``replace_tables`` is appended to and
-    named) loses its triggers instead and is not read. A table the load promotes to a
-    recreate later, per table (an empty target whose key differs from the applied DDL), is
-    not known yet here: its trigger is named though the recreate drops it. One catalog read
-    over one connection (:func:`target_triggers`), none when every table is recreated or
-    the run has no target to read; never refuses the run, and a read that fails logs
-    nothing."""
+    Which tables are dropped (``replaces``) is read from the inputs the migrator is bound
+    to, so a table the ledger step took out of ``replace_tables`` counts as appended to. A
+    table the load promotes to a recreate later, per table (an empty target whose key
+    differs from the applied DDL), is not known yet here: its trigger is named as one that
+    fires though the recreate drops it. One catalog read over one connection
+    (:func:`target_triggers`), made before any table is dropped; none when the run has no
+    target to read. Never refuses the run, and a read that fails logs nothing."""
     if inputs is None or getattr(inputs, "target_config", None) is None:
         return
     try:
         run_inputs = getattr(migrator, "_inputs", None) or inputs
-        appended = [name for name in table_names if not run_inputs.replaces(name)]
-        if not appended:
+        names = list(table_names)
+        if not names:
             return
         found = target_triggers(
-            appended,
+            names,
             connection_factory=DsqlConnector(
                 inputs.target_config, aws_profile=inputs.aws_profile
             ).connect,
         )
+        appended: list = []
+        dropped: list = []
+        for name in names:
+            (dropped if run_inputs.replaces(name) else appended).extend(found.get(name, ()))
         detail = trigger_log_detail(
-            [trigger for name in appended for trigger in found.get(name, ())],
+            appended,
             writer="load",
             cdc_migration=bool(getattr(inputs, "is_cdc_migration", False)),
+            dropped=dropped,
         )
     except Exception as exc:  # noqa: BLE001 - a warning only: the run goes on without it
         _LOGGER.warning(
@@ -6949,7 +6956,8 @@ def run_full_load(
         )
         raise
     # Only a run that passed its gate and its pre-load steps writes rows, so only it names
-    # the enabled target triggers those rows fire (the page header's Run opens no dialog).
+    # the enabled target triggers those rows fire and the ones its DROP TABLEs take (the page
+    # header's Run opens no dialog). Read here, before the table loop drops anything.
     _log_full_load_triggers(inputs, migrator, table_names)
     # The table loop can ALSO abort at run level, before any chunk leaves PENDING: its
     # run-level DROP+recreate pre-pass raises there (traced live -- run_full_load ->

@@ -96,16 +96,17 @@ _GATE = {
         "en": "on a **Full load + CDC** migration whose CDC stack has **streamed** — stopped "
         "after a Start, its connectors in place, or a Start that CloudFormation rolled back — "
         "every action that takes one is **refused**: **Start Full Load**, **Re-run Full Load** "
-        "and **Re-run all tables** are disabled, and the page header's **Run** starts nothing",
+        "and **Re-run all tables** are disabled, and the page header's **Re-run migration** starts "
+        "nothing",
         "ko": "CDC 스택이 **스트리밍한 적 있는** **Full load + CDC** 마이그레이션 — Start 뒤에 멈췄거나, "
         "커넥터가 그대로 있거나, CloudFormation이 Start를 롤백한 스택 — 에서는 새 워터마크를 가져가는 모든 "
         "작업이 **거부됩니다**: **Start Full Load**, **Re-run Full Load**, **Re-run all tables**는 "
-        "비활성화되고, 페이지 헤더의 **Run**은 아무것도 시작하지 않습니다",
+        "비활성화되고, 페이지 헤더의 **Re-run migration**은 아무것도 시작하지 않습니다",
         "ja": "CDC スタックが **ストリーミングしたことのある** **Full load + CDC** のマイグレーション — "
         "Start の後に停止した、コネクタがそのまま残っている、または CloudFormation が Start をロールバック"
         "したスタック — では、新しいウォーターマークを取る操作はすべて **拒否されます**: "
         "**Start Full Load**、**Re-run Full Load**、**Re-run all tables** は無効になり、ページヘッダーの "
-        "**Run** は何も開始しません",
+        "**Re-run migration** は何も開始しません",
     },
     "why": {
         "en": "Stop CDC (and a rolled-back Start) removes the sink without draining it, so its "

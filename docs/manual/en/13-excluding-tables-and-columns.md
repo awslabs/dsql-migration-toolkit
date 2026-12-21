@@ -414,7 +414,8 @@ When exclusions are in play, the Start Full Load dialog shows:
 - the tables that must be dropped and reloaded (next section);
 - how many rule-unselected tables are not loaded.
 
-The page-header **Run** also goes through this dialog whenever exclusions are in play. If
+The page header's **Start migration** / **Re-run migration** also goes through this dialog
+whenever exclusions are in play. If
 a run would change something different from what the dialog showed, it refuses and asks
 you to open the dialog again.
 

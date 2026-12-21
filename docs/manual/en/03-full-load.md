@@ -213,10 +213,13 @@ tables you ticked:
   tables*) with the `CREATE TRIGGER` of each, to run after the load (for Full load + CDC,
   at cut over, after CDC's final drain).
 
-The page header's **Run**, which opens no dialog when no column is excluded, writes the
-warning about the enabled triggers it fires to the activity log. It names no trigger on a
-table it drops: to see those, start the run from the Full Load step, whose dialog lists
-them.
+The page header's **Start migration** (**Re-run migration** after the first run) opens no
+dialog unless a column exclusion is in play (a column excluded now, or by an earlier run),
+and it repeats a **Drop & reload** you last chose in a Full Load dialog. It writes the
+warning to the activity log instead: the enabled triggers it fires and, by name only, the
+triggers on the tables it drops and recreates, to re-create after the load (for Full load +
+CDC, at cut over, after CDC's final drain). For their `CREATE TRIGGER`, start the run from
+the Full Load step: its dialog lists them before anything is dropped.
 
 ---
 
@@ -285,18 +288,18 @@ Capturing a **new** watermark is a decision about CDC too, so on a **Full load +
 migration whose CDC stack has **streamed** — stopped after a Start, its connectors in
 place, or a Start that CloudFormation rolled back — every action that takes one is
 **refused**: **Start Full Load**, **Re-run Full Load** and **Re-run all tables** are
-disabled, and the page header's **Run** starts nothing. Stop CDC (and a rolled-back Start)
-removes the sink without draining it, so its consumer group would re-apply changes older
-than the new snapshot over the reloaded tables, while the source skips the changes between
-the old stop point and the new snapshot — silently: only a CHECKSUM validation would show
-it. The notice names the route instead: **Delete CDC infrastructure** and deploy it again
-(the new stack starts with empty topics), then **Re-run Full Load** choosing **Drop &
-reload** (on PostgreSQL that creates the replication slot again at its own snapshot
-point), then **Start CDC**.
+disabled, and the page header's **Re-run migration** starts nothing. Stop CDC (and a
+rolled-back Start) removes the sink without draining it, so its consumer group would
+re-apply changes older than the new snapshot over the reloaded tables, while the source
+skips the changes between the old stop point and the new snapshot — silently: only a
+CHECKSUM validation would show it. The notice names the route instead: **Delete CDC
+infrastructure** and deploy it again (the new stack starts with empty topics), then
+**Re-run Full Load** choosing **Drop & reload** (on PostgreSQL that creates the replication
+slot again at its own snapshot point), then **Start CDC**.
 
 What each Full Load action does depends on the CDC state:
 
-| CDC state | New start point: **Start Full Load**, **Re-run Full Load**, **Re-run all tables**, the header's **Run** | Original start point: **Retry unfinished tables**, **Reload specific tables**, a per-table **Reload**, **Change & reload** |
+| CDC state | New start point: **Start Full Load**, **Re-run Full Load**, **Re-run all tables**, the header's **Start migration** / **Re-run migration** | Original start point: **Retry unfinished tables**, **Reload specific tables**, a per-table **Reload**, **Change & reload** |
 |---|---|---|
 | Not streamed yet | Allowed | Allowed |
 | **Live** (streaming) | Disabled: *Stop CDC first (CDC step → Stop CDC), then Delete CDC infrastructure and deploy it again before a new Full Load.* | Disabled: Stop CDC first, run it, then Start CDC again. CDC continues from where it stopped, gapless only while the CDC topics still retain what the sink had not applied (their retention period on MSK). |

@@ -102,7 +102,7 @@ Aurora DSQL は各インデックスをバックグラウンドで構築しま�
 - 作り直さずにロードするテーブルでは、ロードが起動させる有効なトリガーをそれぞれ一覧し (*N enabled triggers on tables this load writes*)、その `ALTER TABLE … DISABLE TRIGGER …` を示します。開始する前に、これらのステートメントを Aurora DSQL で 1 つずつ実行し、ロードが終わったらトリガーを有効に戻します (Full load + CDC なら CDC の最終ドレインの後、カットオーバー時に。CDC の書き込みもトリガーを起動するためです)。
 - ロードが削除して作り直すテーブル (**Drop & reload**、またはダイアログが作り直すと示すテーブル) はトリガーを失います: そのトリガーを一覧し (*N triggers are dropped with their tables*)、それぞれの `CREATE TRIGGER` を示すので、ロードが終わってから (Full load + CDC なら CDC の最終ドレインの後、カットオーバー時に) 実行してください。
 
-ページヘッダーの **Run** は、列の除外がないときはダイアログを開きませんが、起動させる有効なトリガーについての警告をアクティビティログに書き込みます。削除するテーブルのトリガーは示さないため、それを確認するには、トリガーを一覧するダイアログが開く Full Load ステップから実行を開始してください。
+ページヘッダーの **Start migration** (最初の実行の後は **Re-run migration**) は、列の除外が関わらない (いま除外している列も、以前の実行が除外した列もない) ときはダイアログを開かず、Full Load のダイアログで最後に選んだ **Drop & reload** をそのまま繰り返します。代わりに警告をアクティビティログに書き込みます: 起動させる有効なトリガーを示し、削除して作り直すテーブルのトリガーは名前だけを示すので、ロードが終わってから (Full load + CDC なら CDC の最終ドレインの後、カットオーバー時に) そのトリガーを作り直してください。その `CREATE TRIGGER` が必要なら、Full Load ステップから実行を開始してください。そのダイアログは、何かを削除する前にトリガーを一覧します。
 
 ---
 
@@ -125,11 +125,11 @@ Aurora DSQL は各インデックスをバックグラウンドで構築しま�
 
 ### 新しい開始位置には新しい CDC トピックが必要です
 
-**新しい** ウォーターマークをキャプチャすることは CDC についての決定でもあるため、CDC スタックが **ストリーミングしたことのある** **Full load + CDC** のマイグレーション — Start の後に停止した、コネクタがそのまま残っている、または CloudFormation が Start をロールバックしたスタック — では、新しいウォーターマークを取る操作はすべて **拒否されます**: **Start Full Load**、**Re-run Full Load**、**Re-run all tables** は無効になり、ページヘッダーの **Run** は何も開始しません。Stop CDC (およびロールバックされた Start) は sink をドレインせずに削除するため、その sink のコンシューマグループは新しいスナップショットより古い変更を再ロードしたテーブルの上に再適用し、その一方でソースは以前の停止位置と新しいスナップショットの間の変更をスキップします — 何も表示されないまま進み、CHECKSUM の検証だけがそれを明らかにします。そこで通知は代わりに方法を示します: **Delete CDC infrastructure** して再デプロイ (新しいスタックは空のトピックで始まります)、次に **Drop & reload** で **Re-run Full Load** (PostgreSQL ではレプリケーションスロットが自身のスナップショット位置に作り直されます)、次に **Start CDC** です。
+**新しい** ウォーターマークをキャプチャすることは CDC についての決定でもあるため、CDC スタックが **ストリーミングしたことのある** **Full load + CDC** のマイグレーション — Start の後に停止した、コネクタがそのまま残っている、または CloudFormation が Start をロールバックしたスタック — では、新しいウォーターマークを取る操作はすべて **拒否されます**: **Start Full Load**、**Re-run Full Load**、**Re-run all tables** は無効になり、ページヘッダーの **Re-run migration** は何も開始しません。Stop CDC (およびロールバックされた Start) は sink をドレインせずに削除するため、その sink のコンシューマグループは新しいスナップショットより古い変更を再ロードしたテーブルの上に再適用し、その一方でソースは以前の停止位置と新しいスナップショットの間の変更をスキップします — 何も表示されないまま進み、CHECKSUM の検証だけがそれを明らかにします。そこで通知は代わりに方法を示します: **Delete CDC infrastructure** して再デプロイ (新しいスタックは空のトピックで始まります)、次に **Drop & reload** で **Re-run Full Load** (PostgreSQL ではレプリケーションスロットが自身のスナップショット位置に作り直されます)、次に **Start CDC** です。
 
 Full Load の各操作がどうなるかは CDC の状態によって異なります。
 
-| CDC の状態 | 新しい開始位置: **Start Full Load**、**Re-run Full Load**、**Re-run all tables**、ヘッダーの **Run** | 元の開始位置: **Retry unfinished tables**、**Reload specific tables**、テーブルごとの **Reload**、**Change & reload** |
+| CDC の状態 | 新しい開始位置: **Start Full Load**、**Re-run Full Load**、**Re-run all tables**、ヘッダーの **Start migration** / **Re-run migration** | 元の開始位置: **Retry unfinished tables**、**Reload specific tables**、テーブルごとの **Reload**、**Change & reload** |
 |---|---|---|
 | まだストリーミングしていない | 許可 | 許可 |
 | **稼働中**(ストリーミング中) | 無効: *Stop CDC first (CDC step → Stop CDC), then Delete CDC infrastructure and deploy it again before a new Full Load.* | 無効: 先に Stop CDC してからその操作を実行し、もう一度 Start CDC してください。CDC は停止した位置から続き、ギャップがないのは sink が適用していなかった変更を CDC トピックがまだ保持している間 (MSK での保持期間) だけです。 |

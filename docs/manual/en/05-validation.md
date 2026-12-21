@@ -140,10 +140,12 @@ exposing data. The report is **exportable**, so you can attach it to a cut-over 
 - A **target surplus** (extra PKs on the target) during CDC usually means a source
   **delete** that the stream hasn't applied yet — re-check after it converges.
 - A CHECKSUM difference on a table that has a trigger on Aurora DSQL: a trigger enabled
-  while the load or CDC wrote may have changed the copied rows. Recover the table as
-  **How to recover** below says (**Reload specific tables**, choosing **Drop & reload**,
-  with CDC stopped for a CDC migration), then re-run Validation; the reload drops the
-  trigger, so re-create it after the load (for CDC, at cut over after the final drain).
+  while the load or CDC wrote may have changed the copied rows. Reload that table on the
+  Full Load step (**Reload specific tables**, choosing **Drop & reload**; for a CDC
+  migration, stop CDC first and start it again after the reload), then re-run Validation;
+  the reload drops the trigger, so re-create it after the load (for CDC, at cut over after
+  the final drain). **How to recover** below gives a re-run of every table instead, which
+  for Full load only appends and keeps the changed rows.
 
 > **Rule of thumb:** if the only differences are explained by drift, intentional
 > quarantine (oversized values), or not-yet-converged CDC, the migration is sound. Any

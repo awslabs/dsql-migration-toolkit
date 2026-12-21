@@ -632,3 +632,60 @@ def test_the_log_detail_names_six_and_fits_the_activity_line(writer: str) -> Non
     assert len(detail) <= _MAX_DETAIL_CHARS
     # The activity log keeps it whole: one line, under its cap.
     assert _safe_detail(detail) == detail
+
+
+# ---------------------------------------------------------------------------
+# The load's line also names the triggers on the tables it drops (final review)
+# ---------------------------------------------------------------------------
+
+
+def test_the_load_log_detail_names_the_triggers_its_drops_take() -> None:
+    # The page header's Run can repeat the last dialog's Drop & reload with no dialog, so the
+    # job's one line is what names the triggers those DROP TABLEs take (by name: no
+    # definition), whatever their state, and when to re-create them.
+    assert trigger_log_detail(
+        [], writer="load", cdc_migration=False, dropped=[_t(enabled="D")]
+    ) == (
+        "1 trigger on a table this load drops and recreates is dropped with it, and nothing "
+        "re-creates it: orders_audit on app.orders (disabled). Re-create it after the load."
+    )
+    assert trigger_log_detail(
+        [_t("fires", table="items")], writer="load", cdc_migration=True,
+        dropped=[_t("a"), _t("b", enabled="R")],
+    ) == (
+        "1 enabled trigger on a table this load writes fires as the load writes each row: "
+        "fires on app.items. Disable it (ALTER TABLE … DISABLE TRIGGER …, one statement at a "
+        "time) and enable it again at cut over, after CDC's final drain. 2 triggers on tables "
+        "this load drops and recreates are dropped with them, and nothing re-creates them: a "
+        "on app.orders and b on app.orders (replica only). Re-create them at cut over, after "
+        "CDC's final drain."
+    )
+    # Without a dropped trigger the line is the one it was.
+    assert trigger_log_detail([_t()], writer="load", cdc_migration=False, dropped=()) == (
+        trigger_log_detail([_t()], writer="load", cdc_migration=False)
+    )
+    assert trigger_log_detail([_t(enabled="D")], writer="load", cdc_migration=False) is None
+
+
+def test_only_the_load_drops_tables() -> None:
+    with pytest.raises(ValueError):
+        trigger_log_detail([], writer="cdc", cdc_migration=True, dropped=[_t()])
+
+
+def test_a_line_with_both_parts_names_six_in_all_and_fits_the_activity_line() -> None:
+    # The longest names the catalog stores (63 bytes each), on both sides of the line.
+    long_name = "t" * 63
+    triggers = [
+        _t(f"{index:02d}{'x' * 61}", schema="s" * 63, table=long_name, enabled=state)
+        for index, state in zip(range(20), "ODR" * 7)
+    ]
+    detail = trigger_log_detail(
+        triggers, writer="load", cdc_migration=True, dropped=triggers
+    )
+    fires, lost = detail.split(" 20 triggers on tables this load drops and recreates ")
+    # 7 of the 20 fire ('O'): 3 named, and 3 of the 20 dropped.
+    assert fires.startswith("7 enabled triggers") and "and 4 more" in fires
+    assert "and 17 more" in lost
+    assert "\n" not in detail
+    assert len(detail) <= _MAX_DETAIL_CHARS
+    assert _safe_detail(detail) == detail

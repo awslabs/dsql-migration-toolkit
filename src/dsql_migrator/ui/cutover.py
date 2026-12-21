@@ -1098,16 +1098,18 @@ def _cutover_source_objects(
 ) -> "tuple[CutoverObjectGroup, ...]":
     """Evaluation's triggers, functions, procedures and routines to re-create before the
     repoint, grouped (:func:`~dsql_migrator.ui.cutover_objects.cutover_source_objects`);
-    ``()`` without an Evaluation report. A PostgreSQL trigger on a table outside the
-    recorded selection is left out. Pure, no DB."""
+    ``()`` without an Evaluation report. A PostgreSQL trigger on one of Evaluation's tables
+    outside the recorded selection is left out (one on a view is kept). Pure, no DB."""
     if eval_store is None:
         return ()
     result = eval_store.get_or_create(session_id).result
     assessment = getattr(result, "assessment", None) if result is not None else None
+    inventory = getattr(result, "inventory", None) if result is not None else None
     return cutover_source_objects(
         assessment,
         is_postgres=session_source_type(session) is SourceType.POSTGRES,
         selected_tables=_migrated_tables(migration_state),
+        inventory_tables=[table.name for table in getattr(inventory, "tables", None) or ()],
     )
 
 
@@ -3587,6 +3589,10 @@ _ALSO_DISABLED_INTRO = (
     "Also disabled on Aurora DSQL, not on the source's list (enable one if you disabled it "
     "for the load or CDC):"
 )
+# The block's header, and the one it has when every group has no Aurora DSQL form (only
+# aggregates and window functions): nothing on that list is re-created.
+_OBJECTS_HEADER = "Before you repoint: re-create triggers and routines"
+_NO_FORM_HEADER = "Before you repoint: aggregates and window functions Aurora DSQL cannot create"
 # The intro's word on the groups with no Aurora DSQL form (CutoverObjectGroup.checked is
 # False): their advice is to compute it elsewhere, so they are never counted as something to
 # create.
@@ -3676,7 +3682,9 @@ def _render_cutover_objects_block(
 
     The tool migrates no trigger, function or procedure, so each one Evaluation found is
     listed, grouped by kind, grade, effort and advice (the advice word for word, collapsed),
-    functions and procedures first, with when to create the triggers on this path.
+    functions and procedures first, with when to create the triggers on this path. With only
+    aggregates and window functions (no group checked) nothing is re-created, and the header
+    says what they are instead (:data:`_NO_FORM_HEADER`).
 
     ``on_check`` (a target to read and a name to check) adds **Check Aurora DSQL**, which
     reads Aurora DSQL's catalog and changes nothing. ``checking``: it runs (a spinner, the
@@ -3696,7 +3704,7 @@ def _render_cutover_objects_block(
         "w-full gap-1 mt-1 pt-2 border-t border-gray-100"
     ):
         ui.label(  # type: ignore[attr-defined]
-            "Before you repoint: re-create triggers and routines"
+            _OBJECTS_HEADER if any(group.checked for group in groups) else _NO_FORM_HEADER
         ).classes("text-sm font-semibold text-gray-900")
         ui.label(  # type: ignore[attr-defined]
             _cutover_objects_intro(groups, cdc_in_use=cdc_in_use)

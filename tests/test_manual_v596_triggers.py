@@ -7,10 +7,13 @@
   the tables it loads without recreating them, with the ``ALTER TABLE … DISABLE TRIGGER …``
   of each and when to enable them again (after the load; for Full load + CDC at cut over,
   after CDC's final drain), and the triggers a recreated table loses, with their
-  ``CREATE TRIGGER``; and that the page header's Run, which opens no dialog when no column
-  is excluded, writes the warning about the enabled triggers it fires to the activity log
-  but names no trigger on a table it drops (its job line reads only the tables it appends
-  to), so the manual points to the Full Load step's dialog for those.
+  ``CREATE TRIGGER``; and (final review) that the page header's **Start migration** /
+  **Re-run migration** -- the button's real labels -- opens no dialog unless a column
+  exclusion is in play (one excluded now or by an earlier run), repeats the Drop & reload
+  last chosen in a Full Load dialog, and writes the warning to the activity log instead:
+  the enabled triggers it fires and, by name only, the triggers on the tables it drops, so
+  the manual points to the Full Load step's dialog for their ``CREATE TRIGGER``. No page
+  calls that button **Run**.
 * Section 4.4's Triggers row says Start CDC's dialog warns about an enabled trigger on a
   captured table, with its ``DISABLE TRIGGER``, and Retry CDC writes the warning to the
   activity log. It stays the one row of that table that names ``DISABLE TRIGGER``.
@@ -18,9 +21,11 @@
   names the triggers each dropped table loses, with their definitions to copy, and its
   trigger row says the confirmation names them.
 * Section 5.4 has a bullet for a CHECKSUM difference on a table with a trigger, after the
-  target-surplus bullet: recover the table as How to recover says (Reload specific tables,
-  Drop & reload, CDC stopped), re-run Validation, then re-create the trigger (for CDC at
-  cut over), in that order because for CDC Validation comes before Cut over.
+  target-surplus bullet: reload that table (Reload specific tables, Drop & reload; for CDC,
+  stop CDC first and start it again after), re-run Validation, then re-create the trigger
+  (for CDC at cut over), in that order because for CDC Validation comes before Cut over.
+  (Final review) It gives that route itself: How to recover gives a re-run of every table
+  for such a mismatch (an append for Full load only), which the bullet says.
 * (step 10) Section 10.3's runbooks point to the Cut over blocks: *Before you repoint:
   re-create triggers and routines* (each trigger and routine Evaluation found) and its
   **Check Aurora DSQL**, shown only when Evaluation found a trigger, or a routine other than
@@ -140,10 +145,10 @@ def test_the_header_run_and_retry_cdc_write_the_warning_to_the_activity_log() ->
         assert detail and "a_audit on app.orders" in detail, writer
 
 
-def test_the_header_runs_line_names_no_trigger_on_a_table_it_drops(monkeypatch) -> None:
-    # Section 3.4: the job line reads only the tables the run appends to, so a table it
-    # drops (here app.orders) is not read and its trigger is not named; with every table
-    # dropped there is no line at all.
+def test_the_header_runs_line_names_the_triggers_on_a_table_it_drops(monkeypatch) -> None:
+    # Section 3.4: the job line names the enabled triggers it fires on a table it appends to
+    # (app.items) and, by name only (no CREATE TRIGGER), the trigger on a table it drops
+    # (app.orders), with when to re-create it; with every table dropped, only the second.
     from dsql_migrator.core.models import TargetConnectionConfig
     from dsql_migrator.ui.data_migration import _full_load_engine as engine
 
@@ -168,13 +173,56 @@ def test_the_header_runs_line_names_no_trigger_on_a_table_it_drops(monkeypatch) 
 
     tables = ["app.orders", "app.items"]
     engine._log_full_load_triggers(_inputs({"app.orders"}), SimpleNamespace(), tables)
-    assert reads == [["app.items"]]
+    assert reads == [tables]
     (kw,) = events
-    assert "b_audit on app.items" in kw["detail"] and "a_audit" not in kw["detail"]
+    fires, lost = kw["detail"].split(" 1 trigger on a table this load drops and recreates ")
+    assert "b_audit on app.items" in fires and "a_audit" not in fires
+    assert "a_audit on app.orders" in lost and "Re-create it after the load." in lost
+    assert "CREATE TRIGGER" not in kw["detail"]
     events.clear()
     reads.clear()
     engine._log_full_load_triggers(_inputs(set(tables)), SimpleNamespace(), tables)
-    assert reads == [] and events == []
+    (kw,) = events
+    assert reads == [tables]
+    assert kw["detail"].startswith("2 triggers on tables this load drops and recreates")
+
+
+def test_the_header_button_the_manual_names_is_the_one_the_step_shows() -> None:
+    # Its labels, the dialog rule and the repeated Drop & reload section 3.4 states.
+    from dsql_migrator.core.models import SourceInventory
+    from dsql_migrator.ui.data_migration import DataMigrationState, overlay_in_play
+    from dsql_migrator.ui.workflow import StepStatus, WorkflowStep, step_run_label
+
+    assert step_run_label(WorkflowStep.DATA_MIGRATION, StepStatus.NOT_STARTED) == "Start migration"
+    assert step_run_label(WorkflowStep.DATA_MIGRATION, StepStatus.DONE) == "Re-run migration"
+    # No column excluded now: no dialog, unless an earlier run used the exclusion record.
+    state = DataMigrationState()
+    assert overlay_in_play(state, SourceInventory()) is False
+    state.mark_overlay_ledger_in_use()
+    assert overlay_in_play(state, SourceInventory()) is True
+    # A Drop & reload chosen in a dialog stays the run's choice for the header's direct run.
+    state = DataMigrationState()
+    state.set_tables_with_data(frozenset({"app.orders"}))
+    state.set_reload_mode("drop")
+    assert state.take_run_choice()[0] == {"app.orders"}
+    state.clear_exclusion_forced_replace()
+    assert state.take_run_choice()[0] == {"app.orders"}
+
+
+# A bold **Run** as the page header's button: the button never reads that.
+_HEADER_RUN = {
+    "en": ("header's **Run**", "page-header **Run**"),
+    "ko": ("헤더의 **Run**",),
+    "ja": ("ヘッダーの **Run**",),
+}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_no_page_calls_the_header_button_run(lang: str) -> None:
+    for page in sorted((MANUAL / lang).glob("*.md")):
+        text = _flat(lang, page.read_text(encoding="utf-8"))
+        for phrase in _HEADER_RUN[lang]:
+            assert _flat(lang, phrase) not in text, (lang, page.name, phrase)
 
 
 def test_the_replace_confirmations_give_the_timing_the_manual_gives() -> None:
@@ -199,10 +247,14 @@ _SECTION_3_4 = {
         "says it recreates) loses its triggers",
         "with the `CREATE TRIGGER` of each, to run after the load (for Full load + CDC, at cut "
         "over, after CDC's final drain).",
-        "The page header's **Run**, which opens no dialog when no column is excluded, writes "
-        "the warning about the enabled triggers it fires to the activity log. It names no "
-        "trigger on a table it drops: to see those, start the run from the Full Load step, "
-        "whose dialog lists them.",
+        "The page header's **Start migration** (**Re-run migration** after the first run) "
+        "opens no dialog unless a column exclusion is in play (a column excluded now, or by "
+        "an earlier run), and it repeats a **Drop & reload** you last chose in a Full Load "
+        "dialog. It writes the warning to the activity log instead: the enabled triggers it "
+        "fires and, by name only, the triggers on the tables it drops and recreates, to "
+        "re-create after the load (for Full load + CDC, at cut over, after CDC's final drain). "
+        "For their `CREATE TRIGGER`, start the run from the Full Load step: its dialog lists "
+        "them before anything is dropped.",
     ),
     "ko": (
         "**타깃 테이블의 트리거.**",
@@ -215,9 +267,13 @@ _SECTION_3_4 = {
         "주는 테이블)은 트리거를 잃습니다",
         "각각의 `CREATE TRIGGER`를 보여 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 "
         "드레인 후 cut over 시점에) 실행하세요.",
-        "페이지 헤더의 **Run**은 컬럼 제외가 없으면 대화 상자를 열지 않지만, 실행시킬 활성 트리거에 "
-        "대한 경고를 활동 로그에 남깁니다. 삭제하는 테이블의 트리거는 알려 주지 않으므로, 그 트리거를 "
-        "보려면 트리거를 나열하는 대화 상자가 열리는 Full Load 단계에서 실행을 시작하세요.",
+        "페이지 헤더의 **Start migration**(첫 실행 뒤에는 **Re-run migration**)은 컬럼 제외가 "
+        "관련되지 않으면(지금 제외한 컬럼도, 이전 실행이 제외한 컬럼도 없으면) 대화 상자를 열지 "
+        "않으며, Full Load 대화 상자에서 마지막으로 고른 **Drop & reload**를 그대로 반복합니다. "
+        "대신 활동 로그에 경고를 남깁니다: 실행시킬 활성 트리거를 알려 주고, 삭제하고 다시 만드는 "
+        "테이블의 트리거는 이름만 알려 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 드레인 "
+        "후 cut over 시점에) 그 트리거를 다시 만드세요. 그 `CREATE TRIGGER`가 필요하면 Full Load "
+        "단계에서 실행을 시작하세요. 그 대화 상자는 아무것도 삭제하기 전에 트리거를 나열합니다.",
     ),
     "ja": (
         "**ターゲットのテーブルのトリガー。**",
@@ -230,10 +286,14 @@ _SECTION_3_4 = {
         "テーブル) はトリガーを失います",
         "それぞれの `CREATE TRIGGER` を示すので、ロードが終わってから (Full load + CDC なら CDC の"
         "最終ドレインの後、カットオーバー時に) 実行してください。",
-        "ページヘッダーの **Run** は、列の除外がないときはダイアログを開きませんが、起動させる"
-        "有効なトリガーについての警告をアクティビティログに書き込みます。削除するテーブルの"
-        "トリガーは示さないため、それを確認するには、トリガーを一覧するダイアログが開く "
-        "Full Load ステップから実行を開始してください。",
+        "ページヘッダーの **Start migration** (最初の実行の後は **Re-run migration**) は、列の"
+        "除外が関わらない (いま除外している列も、以前の実行が除外した列もない) ときはダイアログを"
+        "開かず、Full Load のダイアログで最後に選んだ **Drop & reload** をそのまま繰り返します。"
+        "代わりに警告をアクティビティログに書き込みます: 起動させる有効なトリガーを示し、削除して"
+        "作り直すテーブルのトリガーは名前だけを示すので、ロードが終わってから (Full load + CDC "
+        "なら CDC の最終ドレインの後、カットオーバー時に) そのトリガーを作り直してください。その "
+        "`CREATE TRIGGER` が必要なら、Full Load ステップから実行を開始してください。そのダイアログ"
+        "は、何かを削除する前にトリガーを一覧します。",
     ),
 }
 
@@ -347,20 +407,26 @@ def test_chapter_2_says_the_replace_confirmation_names_the_dropped_triggers(lang
 
 _CHECKSUM_BULLET = {
     "en": "A CHECKSUM difference on a table that has a trigger on Aurora DSQL: a trigger enabled "
-    "while the load or CDC wrote may have changed the copied rows. Recover the table as **How "
-    "to recover** below says (**Reload specific tables**, choosing **Drop & reload**, with CDC "
-    "stopped for a CDC migration), then re-run Validation; the reload drops the trigger, so "
-    "re-create it after the load (for CDC, at cut over after the final drain).",
+    "while the load or CDC wrote may have changed the copied rows. Reload that table on the "
+    "Full Load step (**Reload specific tables**, choosing **Drop & reload**; for a CDC "
+    "migration, stop CDC first and start it again after the reload), then re-run Validation; "
+    "the reload drops the trigger, so re-create it after the load (for CDC, at cut over after "
+    "the final drain). **How to recover** below gives a re-run of every table instead, which "
+    "for Full load only appends and keeps the changed rows.",
     "ko": "Aurora DSQL에 트리거가 있는 테이블의 CHECKSUM 차이: 적재나 CDC가 쓰는 동안 활성화되어 "
-    "있던 트리거가 복사된 행을 바꿨을 수 있습니다. 아래 **How to recover**가 알려 주는 대로 "
-    "테이블을 복구한 뒤(**Reload specific tables**에서 **Drop & reload** 선택, CDC "
-    "마이그레이션이라면 CDC를 멈춘 채) Validation을 다시 실행하세요. 다시 적재하면 트리거가 "
-    "삭제되므로, 적재가 끝난 뒤에(CDC라면 최종 드레인 후 cut over 시점에) 트리거를 다시 만드세요.",
+    "있던 트리거가 복사된 행을 바꿨을 수 있습니다. Full Load 단계에서 그 테이블을 다시 적재한 "
+    "뒤(**Reload specific tables**에서 **Drop & reload** 선택. CDC 마이그레이션이라면 먼저 CDC를 "
+    "멈추고, 다시 적재한 뒤 CDC를 다시 시작) Validation을 다시 실행하세요. 다시 적재하면 트리거가 "
+    "삭제되므로, 적재가 끝난 뒤에(CDC라면 최종 드레인 후 cut over 시점에) 트리거를 다시 만드세요. "
+    "아래 **How to recover**는 대신 모든 테이블을 다시 실행하는 경로를 안내하며, Full load "
+    "only에서는 그 재실행이 append라서 바뀐 행이 그대로 남습니다.",
     "ja": "Aurora DSQL にトリガーがあるテーブルの CHECKSUM の差異: ロードまたは CDC の書き込み中に"
-    "有効だったトリガーが、コピーされた行を変更した可能性があります。下の **How to recover** の"
-    "とおりにテーブルを復旧し（**Reload specific tables** で **Drop & reload** を選択。CDC 移行"
-    "では CDC を停止して）、Validation を再実行してください。再ロードでトリガーは削除されるため、"
-    "ロードが終わってから（CDC ならカットオーバー時、最終ドレインの後に）作り直してください。",
+    "有効だったトリガーが、コピーされた行を変更した可能性があります。Full Load ステップでその"
+    "テーブルを再ロードし（**Reload specific tables** で **Drop & reload** を選択。CDC 移行では"
+    "先に CDC を停止し、再ロードの後に CDC を再開）、Validation を再実行してください。再ロードで"
+    "トリガーは削除されるため、ロードが終わってから（CDC ならカットオーバー時、最終ドレインの後に）"
+    "作り直してください。下の **How to recover** は代わりにすべてのテーブルの再実行を示し、Full "
+    "load only ではその再実行が append なので、変更された行はそのまま残ります。",
 }
 # The bullet before it, and the rule of thumb after the bullets.
 _SURPLUS = {"en": "A **target surplus**", "ko": "**타깃 잉여**", "ja": "**ターゲット超過**"}
@@ -384,10 +450,30 @@ def test_5_4_says_how_to_recover_a_table_a_trigger_changed(lang: str) -> None:
     assert at < section.index(_flat(lang, _RULE_OF_THUMB[lang])), lang
     recover, recreate = (_flat(lang, phrase) for phrase in _ORDER[lang])
     assert bullet.index(recover) < bullet.index(recreate), lang
-    # The path it names is the How to recover card's per-table reload.
-    card = section.split(_flat(lang, "**How to recover**"), 2)[2]
-    assert _has(lang, card, "**Reload specific tables**"), lang
-    assert _has(lang, card, "**Drop & reload**"), lang
+    # The bullet names the per-table route itself: How to recover does not give it here.
+    assert bullet.index(_flat(lang, "**Reload specific tables**")) < bullet.index(recover), lang
+    assert not bullet.startswith(_flat(lang, "**How to recover**")), lang
+
+
+@pytest.mark.parametrize("mtype", ["full_load_only", "full_load_and_cdc"])
+def test_fact_how_to_recover_re_runs_every_table_for_a_row_a_trigger_changed(mtype) -> None:
+    # What section 5.4's bullet says of the card: a row a trigger changed matches in count and
+    # key (no extra target row), so the card's route is a re-run of every table -- for Full
+    # load only the Start/Re-run backfill (an append), for a CDC type whose stack streamed a
+    # new start point -- never the per-table Reload specific tables the bullet gives.
+    from dsql_migrator.ui.data_migration import MigrationType
+    from tests.test_g25_fl_r7 import _runbook, _steps
+
+    mt = MigrationType(mtype)
+    ui = _runbook(migration_type=mt, cdc_stack_streamed=mt is not MigrationType.FULL_LOAD_ONLY)
+    joined = " ".join(_steps(ui))
+    assert "Reload specific tables" not in " ".join(ui.texts)
+    if mt is MigrationType.FULL_LOAD_ONLY:
+        assert "click Start/Re-run to backfill the missing rows" in joined
+        assert "Drop & reload" not in joined
+    else:
+        assert "Delete CDC infrastructure" in joined
+        assert "every selected table is reloaded from a new start point" in joined
 
 
 # -- Section 10.3 (step 10) ------------------------------------------------------------------

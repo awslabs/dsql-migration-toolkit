@@ -117,10 +117,13 @@ def _group_order(group: CutoverObjectGroup) -> tuple:
     )
 
 
-def _on_selected_table(name: str, prefixes: "tuple[str, ...]") -> bool:
+def _on_table_not_migrated(
+    name: str, selected: "tuple[str, ...]", not_selected: "tuple[str, ...]"
+) -> bool:
     # A PostgreSQL trigger is named schema.table.trigger. Matched on the "schema.table."
-    # prefix, never by splitting the name: a table (or trigger) name may hold a '.'.
-    return name.startswith(prefixes)
+    # prefixes, never by splitting the name: a table (or trigger) name may hold a '.', so a
+    # name that could be on a selected table too is kept.
+    return name.startswith(not_selected) and not name.startswith(selected)
 
 
 def cutover_source_objects(
@@ -128,6 +131,7 @@ def cutover_source_objects(
     *,
     is_postgres: bool,
     selected_tables: "Optional[Collection[str]]" = None,
+    inventory_tables: "Optional[Collection[str]]" = None,
 ) -> "tuple[CutoverObjectGroup, ...]":
     """Evaluation's trigger, function, procedure and routine items, one group per distinct
     (kind, classification, effort, recommendation), names sorted: functions, procedures and
@@ -135,17 +139,26 @@ def cutover_source_objects(
     a window function). ``()`` without a report.
 
     ``selected_tables`` (the recorded migration selection; empty or None is every table)
-    leaves out a PostgreSQL trigger on a table not selected. A MySQL trigger's name carries
-    no table, so every one is kept. Pure."""
+    leaves out a PostgreSQL trigger on one of the ``inventory_tables`` (Evaluation's) that is
+    not selected. A trigger on anything else -- a view (its INSTEAD OF trigger: Schema
+    Conversion creates the views whatever the selection) or a relation the inventory does
+    not list -- is kept, as is every one when the inventory's tables are not given. A MySQL
+    trigger's name carries no table, so every one is kept. Pure."""
     items = getattr(assessment, "items", None) or ()
-    prefixes = tuple(f"{table}." for table in selected_tables or ())
+    chosen = set(selected_tables or ())
+    selected = tuple(f"{table}." for table in sorted(chosen))
+    not_selected = (
+        tuple(f"{table}." for table in sorted(set(inventory_tables or ()) - chosen))
+        if chosen
+        else ()
+    )
     grouped: dict[tuple, set[str]] = {}
     for item in items:
         kind = str(item.kind).upper()
         if kind not in _KIND_ORDER:
             continue
-        if is_postgres and prefixes and kind == _TRIGGER:
-            if not _on_selected_table(item.object_name, prefixes):
+        if is_postgres and not_selected and kind == _TRIGGER:
+            if _on_table_not_migrated(item.object_name, selected, not_selected):
                 continue
         key = (kind, item.classification, item.effort, item.recommendation)
         grouped.setdefault(key, set()).add(item.object_name)

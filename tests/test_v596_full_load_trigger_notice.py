@@ -15,9 +15,10 @@ load drops and recreates loses its triggers with nothing to re-create them.
   & reload choice is (an empty table appends with no choice), follow the choice and the
   ticks, and are not drawn while CDC is live. The line under the choice is unchanged unless
   the read failed.
-* The page header's Run opens no dialog when no column exclusion is in play, so the Full
-  Load job itself logs one WARNING naming the enabled triggers on the tables it appends to,
-  after its gate and its pre-load steps, before any table loads.
+* The page header's Run opens no dialog when no column exclusion is in play (and repeats a
+  Drop & reload the last dialog chose), so the Full Load job itself logs one WARNING naming
+  the enabled triggers on the tables it appends to and the triggers on the tables it drops,
+  after its gate and its pre-load steps, before any table loads (so before any DROP).
 
 Doubles only: no Aurora DSQL, no source, no AWS.
 """
@@ -535,6 +536,32 @@ def test_a_refused_run_reads_no_trigger(header_run, monkeypatch):
     assert run.reads == [] and run.migrator.migrated == []
 
 
+def test_a_header_run_that_repeats_a_drop_and_reload_names_the_triggers_it_drops(header_run):
+    # FAILS WITHOUT THE FIX: the header Run repeats the last dialog's Drop & reload of app.a
+    # (take_run_choice keeps the operator's own choice), so app.a and its trigger are
+    # dropped with no dialog, and the job's line read only the tables it appends to: the
+    # trigger was named nowhere.
+    def _last_dialog_chose_drop(s):
+        s.state.set_tables_with_data(frozenset({A}))
+        s.state.set_reload_mode("drop")
+
+    run = header_run(read=[_trigger(A)], on_screen=_last_dialog_chose_drop)
+    assert run.job.status == "DONE" and run.migrator.migrated == [A, B]
+    # Read once, over every table, before the table loop drops app.a.
+    assert [names for names, _f in run.reads] == [[A, B]]
+    (line,) = [kw for action, kw in run.events if action == FULL_LOAD_TRIGGERS_ACTION]
+    assert line["status"] == "warning"
+    assert line["detail"] == trigger_log_detail(
+        [], writer="load", cdc_migration=False, dropped=[_trigger(A)]
+    )
+    assert line["detail"].startswith(
+        "1 trigger on a table this load drops and recreates is dropped with it, and nothing "
+        "re-creates it: audit on app.a."
+    )
+    first_table = min(i for i, (_a, kw) in enumerate(run.events) if kw.get("target") in (A, B))
+    assert run.actions.index(FULL_LOAD_TRIGGERS_ACTION) < first_table
+
+
 def test_a_run_that_fails_before_its_table_loop_reads_no_trigger(header_run):
     from tests.test_ui_data_migration import _FakeMigrator
 
@@ -577,31 +604,51 @@ def _seam(monkeypatch, inputs, *, migrator=None, names=(A, B), found=()):
     return events, reads
 
 
-def test_a_replaced_table_is_not_read_and_its_trigger_is_not_listed(monkeypatch):
+def test_a_replaced_table_s_trigger_is_named_as_dropped_not_as_firing(monkeypatch):
+    # The table is dropped, so its trigger never fires on the load: it is lost instead, and
+    # named so (whatever its state), in the same one line.
     events, reads = _seam(monkeypatch, _inputs(replace_tables=frozenset({A})),
-                          found=[_trigger(A), _trigger(B)])
+                          found=[_trigger(A, enabled="D"), _trigger(B)])
     ((asked, factory),) = reads
-    assert asked == [B]
+    assert asked == [A, B]
     assert factory.__self__._config.cluster_endpoint == "c.dsql.example"
     ((_action, kw),) = events
-    assert "audit on app.b" in kw["detail"] and "app.a" not in kw["detail"]
+    assert kw["detail"] == trigger_log_detail(
+        [_trigger(B)], writer="load", cdc_migration=False, dropped=[_trigger(A, enabled="D")]
+    )
+    fires, lost = kw["detail"].split(" 1 trigger on a table this load drops and recreates ")
+    assert "audit on app.b" in fires and "app.a" not in fires
+    assert "audit on app.a (disabled)" in lost and "app.b" not in lost
 
 
 def test_the_inputs_the_migrator_is_bound_to_decide_what_is_appended(monkeypatch):
     # The ledger step takes a table out of replace_tables and binds the narrowed inputs to
-    # the migrator: that table is appended to, so its trigger fires and is named.
+    # the migrator: that table is appended to, so its trigger fires and is named so.
     inputs = _inputs(replace_tables=frozenset({A, B}))
     bound = SimpleNamespace(_inputs=dataclasses.replace(inputs, replace_tables=frozenset({B})))
     events, reads = _seam(monkeypatch, inputs, migrator=bound, found=[_trigger(A), _trigger(B)])
-    assert [asked for asked, _f in reads] == [[A]]
+    assert [asked for asked, _f in reads] == [[A, B]]
     ((_action, kw),) = events
-    assert "audit on app.a" in kw["detail"]
+    assert kw["detail"] == trigger_log_detail(
+        [_trigger(A)], writer="load", cdc_migration=False, dropped=[_trigger(B)]
+    )
 
 
-def test_a_run_that_recreates_every_table_or_has_no_target_reads_nothing(monkeypatch):
-    assert _seam(monkeypatch, _inputs(replace_tables=frozenset({A, B}))) == ([], [])
+def test_a_run_that_recreates_every_table_still_reads_and_names_their_triggers(monkeypatch):
+    events, reads = _seam(monkeypatch, _inputs(replace_tables=frozenset({A, B})),
+                          found=[_trigger(A), _trigger(B)])
+    assert [asked for asked, _f in reads] == [[A, B]]
+    ((_action, kw),) = events
+    assert kw["detail"].startswith("2 triggers on tables this load drops and recreates are "
+                                   "dropped with them")
+    # With no trigger on them, no line.
+    assert _seam(monkeypatch, _inputs(replace_tables=frozenset({A, B})))[0] == []
+
+
+def test_a_run_with_no_target_or_no_table_reads_nothing(monkeypatch):
     assert _seam(monkeypatch, None) == ([], [])
     assert _seam(monkeypatch, SimpleNamespace(target_config=None)) == ([], [])
+    assert _seam(monkeypatch, _inputs(), names=()) == ([], [])
 
 
 def test_a_cdc_coexisting_run_appends_to_every_table(monkeypatch):
@@ -620,4 +667,5 @@ def test_in_full_load_and_cdc_the_line_moves_the_re_enable_to_cut_over(monkeypat
 
 
 def test_the_action_text():
-    assert FULL_LOAD_TRIGGERS_ACTION == "enabled triggers on tables the load writes"
+    # It names both what the line can say: the triggers the load fires, and the ones it drops.
+    assert FULL_LOAD_TRIGGERS_ACTION == "triggers on tables the load writes"

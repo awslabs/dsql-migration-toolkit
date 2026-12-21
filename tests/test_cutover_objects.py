@@ -255,7 +255,10 @@ def test_a_postgres_trigger_on_a_table_not_selected_is_left_out() -> None:
         triggers=[_trigger("app.orders.set_upd"), _trigger("app.audit.trg")],
         routines=[_routine("app.set_upd()")],
     )
-    groups = cutover_source_objects(report, is_postgres=True, selected_tables={"app.orders"})
+    groups = cutover_source_objects(
+        report, is_postgres=True, selected_tables={"app.orders"},
+        inventory_tables=["app.orders", "app.audit"],
+    )
     assert [(group.kind, group.names) for group in groups] == [
         ("FUNCTION", ("app.set_upd()",)),
         ("TRIGGER", ("app.orders.set_upd",)),
@@ -263,20 +266,58 @@ def test_a_postgres_trigger_on_a_table_not_selected_is_left_out() -> None:
 
 
 def test_the_table_filter_matches_the_prefix_and_never_splits_the_name() -> None:
-    """A table name may hold a '.' (v0.1.589), and so may a trigger name: the filter keeps a
-    trigger whose name starts with a selected "schema.table.", and only those."""
+    """A table name may hold a '.' (v0.1.589), and so may a trigger name: the filter leaves out
+    a trigger whose name starts with a "schema.table." of a table not selected, unless it
+    could be on a selected table too."""
     report = _report(
         is_postgres=True,
         triggers=[
             _trigger("app.v2.orders.trg"),  # on table "v2.orders"
             _trigger("app.orders.audit.v2"),  # trigger "audit.v2" on table "orders"
             _trigger("app.orders_x.trg"),  # on table "orders_x": not "orders"
+            # On table "orders.audit" (not selected), or trigger "audit.x" on "orders"
+            # (selected): it could be on a migrated table, so it is kept.
+            _trigger("app.orders.audit.x"),
         ],
     )
     groups = cutover_source_objects(
-        report, is_postgres=True, selected_tables=["app.v2.orders", "app.orders"]
+        report, is_postgres=True, selected_tables=["app.v2.orders", "app.orders"],
+        inventory_tables=["app.v2.orders", "app.orders", "app.orders_x", "app.orders.audit"],
     )
-    assert [group.names for group in groups] == [("app.orders.audit.v2", "app.v2.orders.trg")]
+    assert [group.names for group in groups] == [
+        ("app.orders.audit.v2", "app.orders.audit.x", "app.v2.orders.trg")
+    ]
+
+
+def test_a_trigger_on_a_view_stays_listed_whatever_the_selection() -> None:
+    # FAILS WITHOUT THE FIX: the filter kept only the triggers on a selected table, so a
+    # PostgreSQL INSTEAD OF trigger on a view -- which Schema Conversion creates whatever
+    # the table selection, and Evaluation lists -- left the list once a selection was
+    # recorded, and writes through the view stopped doing what they did.
+    report = _report(
+        is_postgres=True,
+        tables=["app.orders", "app.items"],
+        triggers=[
+            _trigger("app.orders.set_upd"),
+            _trigger("app.v_orders.v_ins"),  # on the view app.v_orders
+            _trigger("app.items.audit"),  # on a table not selected
+        ],
+    )
+    groups = cutover_source_objects(
+        report, is_postgres=True, selected_tables=["app.orders"],
+        inventory_tables=["app.orders", "app.items"],
+    )
+    assert [group.names for group in groups] == [("app.orders.set_upd", "app.v_orders.v_ins")]
+
+
+def test_without_the_inventory_s_tables_no_trigger_is_left_out() -> None:
+    # Nothing is known to be a table that is not migrated.
+    report = _report(is_postgres=True, triggers=[_trigger("app.a.t1"), _trigger("app.b.t2")])
+    for inventory in (None, ()):
+        groups = cutover_source_objects(
+            report, is_postgres=True, selected_tables=["app.a"], inventory_tables=inventory
+        )
+        assert [group.names for group in groups] == [("app.a.t1", "app.b.t2")]
 
 
 def test_a_mysql_trigger_is_kept_whatever_the_selection() -> None:
@@ -289,7 +330,10 @@ def test_a_mysql_trigger_is_kept_whatever_the_selection() -> None:
 def test_no_selection_keeps_every_postgres_trigger() -> None:
     report = _report(is_postgres=True, triggers=[_trigger("app.a.t1"), _trigger("app.b.t2")])
     for selected in (None, (), []):
-        groups = cutover_source_objects(report, is_postgres=True, selected_tables=selected)
+        groups = cutover_source_objects(
+            report, is_postgres=True, selected_tables=selected,
+            inventory_tables=["app.a", "app.b"],
+        )
         assert [group.names for group in groups] == [("app.a.t1", "app.b.t2")]
 
 
