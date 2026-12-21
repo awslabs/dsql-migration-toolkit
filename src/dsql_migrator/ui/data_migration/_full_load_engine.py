@@ -6444,7 +6444,8 @@ def _log_full_load_triggers(
     to, so a table the ledger step took out of ``replace_tables`` counts as appended to. A
     table the table loop recreates for its key (:func:`_key_recreated_tables`) counts as
     dropped, as the Start dialog shows it. One catalog read over one connection
-    (:func:`target_triggers`), made before any table is dropped; none when the run has no
+    (:func:`target_triggers`), and that helper's two reads over one more only when it has a
+    table to ask about, all made before any table is dropped; none when the run has no
     target to read. Never refuses the run, and a read that fails logs nothing."""
     if inputs is None or getattr(inputs, "target_config", None) is None:
         return
@@ -6496,9 +6497,10 @@ def _key_recreated_tables(
     is empty and not already keyed the applied way (``_needs_empty_target_promotion``).
 
     The Start dialog's rule (:func:`schema_recreate_tables`) over the dialog's own two reads
-    (rows, live key), made only for a table whose applied key differs, so a run with none
-    reads nothing more. None while CDC streams into the target (nothing is recreated then).
-    A read that fails keeps every table appended (the line is a warning only)."""
+    (rows, live key), made over ONE connection and only for a table whose applied key
+    differs, so a run with none reads nothing more. None while CDC streams into the target
+    (nothing is recreated then). A read that fails, or a connection that cannot be opened,
+    keeps every table appended (the line is a warning only)."""
     if not names or getattr(inputs, "cdc_coexisting", False):
         return frozenset()
 
@@ -6514,8 +6516,21 @@ def _key_recreated_tables(
     if not candidates:
         return frozenset()
     try:
-        rows = tables_with_rows(candidates, connection_factory=connection_factory)
-        keys = target_primary_keys(candidates, connection_factory=connection_factory)
+        # One connection for both reads: the key read answers a connect that fails with
+        # "key unknown" (which the rule counts as recreated) instead of raising.
+        connection = connection_factory()
+        try:
+            rows = tables_with_rows(
+                candidates, connection_factory=lambda: _KeptOpen(connection)
+            )
+            keys = target_primary_keys(
+                candidates, connection_factory=lambda: _KeptOpen(connection)
+            )
+        finally:
+            try:
+                connection.close()
+            except Exception:  # noqa: BLE001 - best effort
+                pass
     except Exception as exc:  # noqa: BLE001 - a warning only: name them as appended
         _LOGGER.warning(
             "Could not read the target's rows or keys (%s); the trigger warning names a table "

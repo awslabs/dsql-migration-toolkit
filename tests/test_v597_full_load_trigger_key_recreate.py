@@ -70,10 +70,44 @@ def _inputs(**kw) -> DataMigrationInputs:
     )
 
 
+class _Connection:
+    """One open connection to an EMPTY target table already keyed (tenant_id, id)."""
+
+    def __init__(self) -> None:
+        self.closes = 0
+
+    def cursor(self):
+        return SimpleNamespace(execute=lambda *_a, **_k: None, fetchone=lambda: None,
+                               fetchall=lambda: [("tenant_id",), ("id",)],
+                               close=lambda: None)
+
+    def close(self) -> None:
+        self.closes += 1
+
+
+def _fake_connector(monkeypatch, *, fail_at=None) -> list:
+    """The run's connector, faked: each connect opens a :class:`_Connection` (connect
+    number ``fail_at`` raises). Returns ``(connector, connection)`` per connect made."""
+    opened: list = []
+
+    class _Connector(DsqlConnector):
+        def connect(self):
+            if len(opened) + 1 == fail_at:
+                opened.append((self, None))
+                raise OSError("could not connect")
+            opened.append((self, _Connection()))
+            return opened[-1][1]
+
+    monkeypatch.setattr(engine_mod, "DsqlConnector", _Connector)
+    return opened
+
+
 def _fake_probes(monkeypatch, *, rows=(), keys=None, error=None) -> list:
     """The dialog's two reads, faked: ``rows`` hold rows, ``keys`` are the live keys (the old
-    key ``id`` by default); ``error`` makes the first read raise. Returns what was asked."""
+    key ``id`` by default); ``error`` makes the first read raise. Returns what was asked.
+    The run's connector is faked too, so no connection is ever opened for real."""
     asked: list = []
+    _fake_connector(monkeypatch)
 
     def _rows(names, *, connection_factory):
         asked.append(("rows", list(names), connection_factory))
@@ -112,18 +146,21 @@ def test_an_empty_table_recreated_for_its_new_key_names_its_trigger_as_dropped(
     # FAILS WITHOUT THE FIX: app.a is empty and still keyed (id), so the table loop drops and
     # recreates it for (tenant_id, id), but the line named its trigger as one that fires.
     asked = _fake_probes(monkeypatch)
+    opened = _fake_connector(monkeypatch)  # the run's connector, watched
 
     lines = _line(monkeypatch, _inputs(is_cdc_migration=cdc_migration),
                   [_trigger(A), _trigger(B)])
 
     assert lines == [trigger_log_detail([_trigger(B)], writer="load",
                                         cdc_migration=cdc_migration, dropped=[_trigger(A)])]
-    # The dialog's two reads, over the one appended table whose key changed, through a
-    # connector to the run's target.
+    # The dialog's two reads, over the one appended table whose key changed, over ONE
+    # connection to the run's target, closed once both are done.
     assert [(kind, names) for kind, names, _f in asked] == [("rows", [A]), ("keys", [A])]
+    ((connector, connection),) = opened
+    assert connector._config.cluster_endpoint == "c.dsql.example"
     for _kind, _names, factory in asked:
-        assert isinstance(factory.__self__, DsqlConnector)
-        assert factory.__self__._config.cluster_endpoint == "c.dsql.example"
+        assert factory()._connection is connection
+    assert connection.closes == 1
 
 
 def test_a_key_that_cannot_be_read_counts_as_dropped(monkeypatch):
@@ -149,6 +186,24 @@ def test_a_table_the_load_appends_to_keeps_its_firing_trigger(monkeypatch, probe
         trigger_log_detail([_trigger(A)], writer="load", cdc_migration=False)
     ]
     assert asked  # read, and decided appended
+
+
+@pytest.mark.parametrize("fail_at", [None, 1, 2], ids=["connects", "first-fails",
+                                                         "second-fails"])
+def test_a_connect_that_fails_never_makes_the_live_key_unknown(monkeypatch, fail_at):
+    # FAILS WITHOUT THE FIX ("second-fails"): the rows read and the key read each opened a
+    # connection, and the key read answers a connect that fails with "key unknown" rather
+    # than raising, so app.a -- empty, already keyed (tenant_id, id), and appended to by the
+    # load -- had its trigger named as dropped. One connection now serves both reads: a
+    # connect that fails fails before either, and keeps the line (the real reads here).
+    opened = _fake_connector(monkeypatch, fail_at=fail_at)
+
+    assert _line(monkeypatch, _inputs(), [_trigger(A)]) == [
+        trigger_log_detail([_trigger(A)], writer="load", cdc_migration=False)
+    ]
+    assert len(opened) == 1
+    ((_connector, connection),) = opened
+    assert connection is None or connection.closes == 1
 
 
 @pytest.mark.parametrize(
@@ -194,6 +249,7 @@ def test_the_page_header_run_names_the_trigger_of_a_table_recreated_for_its_key(
 
     monkeypatch.setattr(SchemaConversionStore, "get_or_create", _edited)
     asked = _fake_probes(monkeypatch)
+    opened = _fake_connector(monkeypatch)  # the run's connector, watched
 
     run = header_run(read=[_trigger(A)])
 
@@ -204,5 +260,6 @@ def test_the_page_header_run_names_the_trigger_of_a_table_recreated_for_its_key(
         [], writer="load", cdc_migration=False, dropped=[_trigger(A)]
     )
     assert [(kind, names) for kind, names, _f in asked] == [("rows", [A]), ("keys", [A])]
+    assert len(opened) == 1  # the two reads' one connection
     first_table = min(i for i, (_a, kw) in enumerate(run.events) if kw.get("target") in (A, B))
     assert run.actions.index(FULL_LOAD_TRIGGERS_ACTION) < first_table
