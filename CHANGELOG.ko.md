@@ -15,6 +15,7 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 - **페이지 헤더의 Start migration / Re-run migration과 Retry CDC는 대화 상자를 열지 않을 때 경고를 활동 로그에 남기며, 트리거는 이름만 적습니다.**
 - **Cut over가 Evaluation이 찾은 트리거, 함수, 프로시저를 애플리케이션을 전환하기 전에 다시 만들 것으로 나열합니다:** 읽기 전용인 **Check Aurora DSQL**은 같은 이름으로 있는 것을 알려 주고, 비활성화된 트리거마다 `ENABLE TRIGGER`를 보여 줍니다.
 - **Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 Cut over가 각 Aurora DSQL 연결에서 실행할 `SET TIME ZONE`을 보여 주며**(고정 오프셋은 `INTERVAL '+09:00' HOUR TO MINUTE`), 시간대를 알 수 없으면 무엇을 실행할지와 UTC로 쓰인 MySQL 시계 기본값을 바꾸는 방법을 알려 줍니다.
+- **실환경 테스트:** Aurora DSQL에서 화면이 보여 주는 문장을 보이는 그대로 실행했습니다. ECS Fargate에서는 Aurora MySQL 3(Full load + CDC)과 Aurora PostgreSQL 17을 소스로 CHECKSUM Validation과 Cut over까지 실행했습니다.
 
 ### 알려진 문제
 

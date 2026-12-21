@@ -15,6 +15,7 @@ This release names the target's triggers before the tool writes to or drops thei
 - **The page header's Start migration / Re-run migration and Retry CDC, when they open no dialog, write the warning to the activity log, naming the triggers only.**
 - **Cut over lists the triggers, functions and procedures Evaluation found, to re-create before you repoint:** the read-only **Check Aurora DSQL** says which exist under the same name and gives the `ENABLE TRIGGER` of each disabled one.
 - **Cut over gives the `SET TIME ZONE` to run on each Aurora DSQL connection when Evaluation reported `SOURCE_TIME_ZONE`** (`INTERVAL '+09:00' HOUR TO MINUTE` for a fixed offset), or, for an unknown zone, what to run and how to change a MySQL clock default written in UTC.
+- **Tested live:** on Aurora DSQL, the statements the screens give run as shown; on ECS Fargate, from Aurora MySQL 3 (Full load + CDC) and Aurora PostgreSQL 17, through a CHECKSUM Validation and Cut over.
 
 ### Known issues
 

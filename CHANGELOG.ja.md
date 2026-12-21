@@ -15,6 +15,7 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 - **ページヘッダーの Start migration / Re-run migration と Retry CDC は、ダイアログを開かないときは、トリガーの名前だけを挙げた警告をアクティビティログに書き込みます。**
 - **Cut over は、Evaluation が見つけたトリガー、関数、プロシージャを、再ポイントする前に作り直すものとして一覧します:** 読み取り専用の **Check Aurora DSQL** は、同じ名前で存在するものを示し、無効になっているトリガーごとに `ENABLE TRIGGER` を示します。
 - **Evaluation が `SOURCE_TIME_ZONE` を報告した場合、Cut over は Aurora DSQL の各接続で実行する `SET TIME ZONE` を示し** (固定オフセットなら `INTERVAL '+09:00' HOUR TO MINUTE`)、タイムゾーンがわからない場合は、何を実行するかと、UTC で書かれた MySQL の時計のデフォルトを変更する方法を示します。
+- **実環境でのテスト:** Aurora DSQL で、画面が示す文を示されたとおりに実行しました。ECS Fargate では、Aurora MySQL 3 (Full load + CDC) と Aurora PostgreSQL 17 をソースに、CHECKSUM の Validation と Cut over まで実行しました。
 
 ### 既知の問題
 
