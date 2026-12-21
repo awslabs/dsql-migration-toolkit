@@ -25,7 +25,12 @@ from sqlglot import exp
 
 from dsql_migrator.core.models import Classification, SourceType
 from dsql_migrator.core.mysql_view_sql import MYSQL_EXPRESSION_DIALECT
-from dsql_migrator.core.query_converter import CODE_MYSQL_SEMANTICS, QueryConverter
+from dsql_migrator.core.query_converter import (
+    CODE_MYSQL_SEMANTICS,
+    CODE_ROW_LOCK_OCC,
+    CODE_ROW_LOCK_REFUSED,
+    QueryConverter,
+)
 
 AUTO = Classification.AUTO
 MANUAL = Classification.MANUAL
@@ -33,6 +38,9 @@ MANUAL = Classification.MANUAL
 _TYPED = (
     ("t13", (("id", "int"), ("x", "int"), ("y", "int"), ("z", "int"))),
     ("t", (("id", "int"), ("a", "int"), ("qty", "int"), ("paid", "tinyint(1)"))),
+    ("f", (("id", "int"), ("x", "int"), ("y", "int"), ("p", "tinyint(1)"), ("s", "varchar(20)"))),
+    ("a", (("id", "int"), ("x", "int"))),
+    ("b", (("id", "int"), ("f", "int"))),
 )
 
 
@@ -119,7 +127,7 @@ _CHAINS = [
     ("x <=> y < z", "CAST(x IS NOT DISTINCT FROM y AS INT) < z"),
     ("x = y < z < 1", "CAST(CAST(x = y AS INT) < z AS INT) < 1"),
     ("x = y = z < 1", "CAST(CAST(x = y AS INT) = z AS INT) < 1"),
-    # Followed by an IS test (plan review R8): (x = y) < z is the IS test's operand.
+    # Followed by an IS test: (x = y) < z is the IS test's operand.
     ("x = y < z IS TRUE", "(CAST(x = y AS INT) < z) IS TRUE"),
     ("x = y < z IS FALSE", "(CAST(x = y AS INT) < z) IS FALSE"),
     ("x = y < z IS NOT TRUE", "NOT (CAST(x = y AS INT) < z) IS TRUE"),
@@ -197,7 +205,7 @@ _BITS = [
     ("7 & 3 ^ 1", "7 & (3 # 1)"),
     ("1 | 3 ^ 2", "1 | (3 # 2)"),
     ("1 << 3 ^ 1", "1 << (3 # 1)"),
-    # | below &, below << >> (plan review R9: MySQL 4 0 5 2, the unconverted text 0 4 ...).
+    # | below &, below << >> (MySQL 4 0 5 2, the unconverted text 0 4 ...).
     ("4 | 1 & 2", "4 | (1 & 2)"),
     ("3 & 1 << 2", "3 & (1 << 2)"),
     ("1 | 1 << 2", "1 | (1 << 2)"),
@@ -267,3 +275,130 @@ def test_a_postgresql_source_is_read_as_postgresql_reads_it(sql: str) -> None:
     result = _convert(sql, typed=False, source=SourceType.POSTGRES)
     assert result.converted_sql == sql
     assert result.classification is AUTO
+
+
+# -- 5. An IS NOT test, a CONCAT, a ~ before a unary operator, ANY / ALL and row locks ---------
+
+
+@pytest.mark.parametrize(
+    ("sql", "written"),
+    [
+        # MySQL's x IS NOT NULL < p is (x IS NOT NULL) < p; PostgreSQL's NOT binds more loosely
+        # than a comparison, so NOT x IS NULL < p is NOT ((x IS NULL) < p) there.
+        ("SELECT id, x IS NOT NULL < p FROM f", "SELECT id, (NOT x IS NULL) < p FROM f"),
+        ("SELECT id FROM f WHERE x = y IS NOT NULL < p", "SELECT id FROM f WHERE (NOT (x = y) IS NULL) < p"),
+        ("SELECT id, x IS NOT NULL <=> p FROM f", "SELECT id, (NOT x IS NULL) IS NOT DISTINCT FROM p FROM f"),
+    ],
+)
+def test_an_is_not_test_before_a_comparison_is_in_parentheses(sql: str, written: str) -> None:
+    result = _convert(sql)
+    assert result.converted_sql == written
+    assert result.classification is AUTO
+
+
+@pytest.mark.parametrize(
+    ("sql", "written"),
+    [
+        # Cast to the integer it is compared with; a condition, an IS test's operand, a NOT's,
+        # an assignment's value.
+        ("SELECT id, x IS NOT NULL = y FROM f", "SELECT id, CAST(NOT x IS NULL AS INT) = y FROM f"),
+        ("SELECT id FROM f WHERE x IS NOT NULL", "SELECT id FROM f WHERE NOT x IS NULL"),
+        ("SELECT id, x IS NOT NULL IS NULL FROM f", "SELECT id, (NOT x IS NULL) IS NULL FROM f"),
+        ("SELECT id, NOT x IS NOT NULL FROM f", "SELECT id, NOT NOT x IS NULL FROM f"),
+        ("UPDATE f SET p = x IS NOT NULL", "UPDATE f SET p = NOT x IS NULL"),
+    ],
+)
+def test_an_is_not_test_elsewhere_is_unchanged(sql: str, written: str) -> None:
+    assert _convert(sql).converted_sql == written
+
+
+@pytest.mark.parametrize(
+    ("sql", "written"),
+    [
+        # CONCAT is written with ||, which PostgreSQL reads on its bit operators' level, left to
+        # right: s || x | 1 is (s || x) | 1 there, text | integer (42883).
+        ("SELECT CONCAT(s, x | 1) FROM f", "SELECT s || (x | 1) FROM f"),
+        ("SELECT CONCAT(s, x << 1) FROM f", "SELECT s || (x << 1) FROM f"),
+        ("SELECT CONCAT(s, x ^ 1, s) FROM f", "SELECT s || (x # 1) || s FROM f"),
+        # CONCAT_WS stays a call.
+        ("SELECT CONCAT_WS(',', s, x | 1) FROM f", "SELECT CONCAT_WS(',', s, x | 1) FROM f"),
+    ],
+)
+def test_a_bit_operator_in_a_concat_is_in_parentheses(sql: str, written: str) -> None:
+    result = _convert(sql)
+    assert result.converted_sql == written
+    assert result.classification is AUTO
+
+
+@pytest.mark.parametrize(
+    ("sql", "written"),
+    [
+        # PostgreSQL reads ~~ as its LIKE operator and ~- as one operator of its own (42883):
+        # MySQL's ~~5 is 5, ~-5 is 4, as ~(~5) and ~(-5) are there.
+        ("SELECT ~ ~5", "SELECT ~(~5)"),
+        ("SELECT ~-5", "SELECT ~(-5)"),
+        ("SELECT ~ -x + 1 FROM t13", "SELECT (~(-x)) + 1 FROM t13"),
+        # Already written apart.
+        ("SELECT -~5", "SELECT -(~5)"),
+        ("SELECT x & -1 FROM t13", "SELECT x & -1 FROM t13"),
+    ],
+)
+def test_a_bit_not_before_a_unary_operator_is_written_apart(sql: str, written: str) -> None:
+    result = _convert(sql)
+    assert result.converted_sql == written
+    assert result.classification is AUTO
+
+
+@pytest.mark.parametrize(
+    ("sql", "written"),
+    [
+        # Compared with the subquery's integers, the boolean is cast as beside an integer:
+        # boolean < integer has no operator on Aurora DSQL (42883).
+        (
+            "SELECT id, x = y < ANY (SELECT z FROM t13) FROM t13",
+            "SELECT id, CAST(x = y AS INT) < ANY (SELECT z FROM t13) FROM t13",
+        ),
+        (
+            "SELECT id, x = y < ALL (SELECT z FROM t13) FROM t13",
+            "SELECT id, CAST(x = y AS INT) < ALL (SELECT z FROM t13) FROM t13",
+        ),
+        ("SELECT id, p < ANY (SELECT x FROM f) FROM f", "SELECT id, CAST(p AS INT) < ANY (SELECT x FROM f) FROM f"),
+        # A number compared with them is left as it is.
+        ("SELECT id, x < ANY (SELECT z FROM t13) FROM t13", "SELECT id, x < ANY (SELECT z FROM t13) FROM t13"),
+    ],
+)
+def test_a_boolean_compared_with_any_or_all_of_integers_is_cast(sql: str, written: str) -> None:
+    result = _convert(sql)
+    assert result.converted_sql == written
+    assert result.classification is AUTO
+
+
+_OUTER_LOCK = "SELECT a.id FROM a LEFT JOIN b ON b.id = a.id WHERE {} FOR UPDATE"
+
+
+@pytest.mark.parametrize(
+    ("where", "fragment", "code"),
+    [
+        # NOT and the bit operators are strict (NULL over a NULL), as PostgreSQL reads them
+        # when it reduces the outer join: the WHERE is never true for b's NULL row, the join is
+        # inner, and the lock is accepted.
+        ("!b.f = 0", "WHERE CAST(NOT (b.f <> 0) AS INT) = 0 FOR", CODE_ROW_LOCK_OCC),
+        ("!b.f < 1", "WHERE CAST(NOT (b.f <> 0) AS INT) < 1 FOR", CODE_ROW_LOCK_OCC),
+        ("!b.f IS TRUE", "WHERE (NOT (b.f <> 0)) IS TRUE FOR", CODE_ROW_LOCK_OCC),
+        ("(b.f & 4) = 4", "WHERE (b.f & 4) = 4 FOR", CODE_ROW_LOCK_OCC),
+        ("b.f | 1 = 5", "WHERE (b.f | 1) = 5 FOR", CODE_ROW_LOCK_OCC),
+        ("b.f ^ 1 = 0", "WHERE (b.f # 1) = 0 FOR", CODE_ROW_LOCK_OCC),
+        ("b.f << 1 = 4", "WHERE (b.f << 1) = 4 FOR", CODE_ROW_LOCK_OCC),
+        ("b.f >> 1 = 2", "WHERE (b.f >> 1) = 2 FOR", CODE_ROW_LOCK_OCC),
+        ("~b.f = -1", "WHERE (~b.f) = -1 FOR", CODE_ROW_LOCK_OCC),
+        # True for b's NULL row, or not NULL over it: the join stays outer.
+        ("!b.f IS NULL", "WHERE (NOT (b.f <> 0)) IS NULL FOR", CODE_ROW_LOCK_REFUSED),
+        ("COALESCE(b.f, 0) = 0", "WHERE COALESCE(b.f, 0) = 0 FOR", CODE_ROW_LOCK_REFUSED),
+        ("(b.f IS NOT NULL) = 1", "WHERE (CAST(NOT b.f IS NULL AS INT)) = 1 FOR", CODE_ROW_LOCK_REFUSED),
+        ("(COALESCE(b.f, 0) & 4) = 0", "WHERE (COALESCE(b.f, 0) & 4) = 0 FOR", CODE_ROW_LOCK_REFUSED),
+    ],
+)
+def test_a_lock_reads_not_and_the_bit_operators_as_strict(where: str, fragment: str, code: str) -> None:
+    result = _convert(_OUTER_LOCK.format(where))
+    assert [w.code for w in result.warnings if w.code in (CODE_ROW_LOCK_OCC, CODE_ROW_LOCK_REFUSED)] == [code]
+    assert fragment in result.converted_sql, result.converted_sql

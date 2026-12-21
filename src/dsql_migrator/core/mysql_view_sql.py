@@ -342,15 +342,22 @@ def parenthesize_mysql_operators(tree: exp.Expression) -> None:
     binds otherwise in parentheses, in place, so the PostgreSQL text reads as MySQL does:
 
     * a ``!`` (:data:`_BANG`) that is another operator's operand: ``(NOT y) IS NULL``, where
-      PostgreSQL reads ``NOT y IS NULL`` as ``NOT (y IS NULL)``;
+      PostgreSQL reads ``NOT y IS NULL`` as ``NOT (y IS NULL)``; an IS NOT test's NOT
+      (:data:`_IS_NOT`) too: ``(NOT x IS NULL) < p``, where PostgreSQL reads ``NOT x IS NULL
+      < p`` as ``NOT ((x IS NULL) < p)``;
     * a comparison that is another comparison's operand, not an assignment's: PostgreSQL's
       comparisons do not chain, and its IS NOT DISTINCT FROM (MySQL's ``<=>``) binds more
       loosely than ``=``, so ``(x IS NOT DISTINCT FROM y) = z``;
     * a bit operator (:data:`_BIT_LEVELS`) that is an operand of another level's, or of any
-      other operator: PostgreSQL reads ``4 | 1 & 2`` as ``(4 | 1) & 2`` and ``2 * 3 # 1`` as
-      ``(2 * 3) # 1``, MySQL ``4 | (1 & 2)`` and ``2 * (3 ^ 1)``.
+      other operator -- a CONCAT's argument too, written with ``||``, which PostgreSQL binds
+      on their level: PostgreSQL reads ``4 | 1 & 2`` as ``(4 | 1) & 2``, ``2 * 3 # 1`` as
+      ``(2 * 3) # 1`` and ``s || x | 1`` as ``(s || x) | 1``, MySQL ``4 | (1 & 2)``, ``2 * (3
+      ^ 1)`` and ``CONCAT(s, x | 1)``;
+    * a ``~`` or unary minus that is a ``~``'s operand: PostgreSQL reads ``~~`` as its LIKE
+      operator and ``~-`` as an operator of its own, so ``~(~5)`` and ``~(-5)``.
 
-    Not under AND / OR / XOR, a function's argument or parentheses, where both read alike."""
+    Not under AND / OR / XOR, another function's argument or parentheses, where both read
+    alike."""
 
     def operator(node: Optional[exp.Expression]) -> bool:
         return isinstance(node, (exp.Binary, exp.Unary, exp.Predicate)) and not isinstance(
@@ -362,12 +369,19 @@ def parenthesize_mysql_operators(tree: exp.Expression) -> None:
 
     bits = [kind for kinds in _BIT_LEVELS for kind in kinds]
     wrapped = []
-    for node in tree.find_all(exp.Not, *_IS_COMPARISONS, *bits):
+    for node in tree.find_all(exp.Not, exp.Neg, *_IS_COMPARISONS, *bits):
         parent = node.parent
+        if level(node) is not None and type(parent) is exp.Concat and not parent.args.get("coalesce"):
+            wrapped.append(node)  # an operand of the || the CONCAT is written with
+            continue
         if not operator(parent) or _is_assignment(parent):
             continue
-        if isinstance(node, exp.Not):
-            if node.meta.get(_BANG) and not isinstance(parent, exp.Not):
+        if isinstance(parent, exp.BitwiseNot) and isinstance(node, (exp.BitwiseNot, exp.Neg)):
+            wrapped.append(node)
+        elif isinstance(node, exp.Neg):
+            continue
+        elif isinstance(node, exp.Not):
+            if (node.meta.get(_BANG) or node.meta.get(_IS_NOT)) and not isinstance(parent, exp.Not):
                 wrapped.append(node)
         elif isinstance(node, _IS_COMPARISONS):
             if isinstance(parent, _IS_COMPARISONS):
@@ -3377,6 +3391,12 @@ def _rewrite_mysql_calls(
             parent, (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.NullSafeEQ, exp.NullSafeNEQ, exp.Nullif)
         ):
             beside = [parent.this, parent.expression]
+            for value in list(beside):
+                # Compared with ANY / SOME / ALL (SELECT ...): with the subquery's output.
+                query = value.this if isinstance(value, (exp.Any, exp.All)) else None
+                query = query.unnest() if isinstance(query, exp.Subquery) else query
+                if isinstance(query, exp.Select) and len(query.expressions) == 1:
+                    beside.append(query.expressions[0].unalias())
         elif isinstance(parent, exp.Between):
             beside = [parent.this, parent.args.get("low"), parent.args.get("high")]
         elif isinstance(parent, exp.Case) and held.arg_key == "this":
@@ -5958,7 +5978,9 @@ def _refused_derived(select: exp.Select, locked: "frozenset[str]") -> "list[str]
 # ILIKE (live, Aurora DSQL, 2026-12-19), and what the converter writes for them: TsOrDsToDate
 # and TsOrDsToTimestamp are written CAST(...), and MySQL's / over a DECIMAL or two literals
 # (DIV(x * 1000000000, NULLIF(y, 0)) * 0.000000001) and its DIV (DIV(x, y)) are written with
-# PostgreSQL's div(numeric, numeric), strict like every built-in numeric function. A
+# PostgreSQL's div(numeric, numeric), strict like every built-in numeric function. A NOT
+# inside a value (MySQL's !x = 0, written CAST(NOT (x <> 0) AS INT) = 0) and the bit
+# operators & | # << >> ~ are strict as the arithmetic is (PostgreSQL 16, 2026-12-22). A
 # function neither probe list names is taken as not strict: a wrong "accepted" fails with
 # 0A000, a wrong "refused" only adds a rewrite to SQL that is kept as written. Not COALESCE,
 # NULLIF, CASE, GREATEST, LEAST, CONCAT_WS or IS [NOT] DISTINCT FROM (MySQL's <=>): each can
@@ -5966,6 +5988,8 @@ def _refused_derived(select: exp.Select, locked: "frozenset[str]") -> "list[str]
 _STRICT_VALUES = (
     exp.Paren, exp.Cast, exp.TsOrDsToDate, exp.TsOrDsToTimestamp, exp.Add, exp.Sub, exp.Mul,
     exp.Div, exp.IntDiv, exp.Mod, exp.Neg, exp.DPipe, exp.Lower, exp.Upper, exp.Abs,
+    exp.Not, exp.BitwiseAnd, exp.BitwiseOr, exp.BitwiseXor, exp.BitwiseLeftShift,
+    exp.BitwiseRightShift, exp.BitwiseNot,
     exp.Length, exp.Substring, exp.Extract, exp.Round, exp.EQ, exp.NEQ, exp.GT, exp.GTE,
     exp.LT, exp.LTE, exp.Like, exp.ILike,
 )
