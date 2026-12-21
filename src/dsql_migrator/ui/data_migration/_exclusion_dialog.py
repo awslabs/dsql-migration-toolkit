@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
 from dsql_migrator.core.models import SourceType
+from dsql_migrator.core.target_connection import DsqlConnector
+from dsql_migrator.core.target_introspector import target_triggers
 from dsql_migrator.core.exclusion_rules import (
     LINE_NO_EFFECT,
     LINE_ONLY_BLOCKED,
@@ -29,6 +31,7 @@ from dsql_migrator.core.exclusion_rules import (
 )
 from dsql_migrator.ui.data_migration._models import (
     SCROLL_TO_MIGRATION_TYPE_JS,
+    _CDC_MIGRATION_TYPES,
     capture_ambiguity_warning,
     capture_exclusion_mismatch,
     cdc_capture_exclusions,
@@ -1485,6 +1488,52 @@ def _reload_dialog_label(ctx: ExclusionDialogContext) -> str:
             "over to change them).")
 
 
+# Change & reload's trigger read (v0.1.596): not landed yet.
+_TRIGGERS_UNREAD = object()
+
+# The drop card's line while the target's triggers on its tables are not known (the read has
+# not landed, or it failed); once read, the notice under the card names them.
+_DROPPED_TRIGGERS_UNKNOWN = (
+    "Each of these tables also loses its triggers on Aurora DSQL, and nothing re-creates them."
+)
+
+
+def _read_reload_triggers(session, names: Sequence[str]) -> "Optional[dict]":
+    """``{table: (TargetTrigger, ...)}`` of the triggers on Aurora DSQL on ``names`` (the
+    tables a Change & reload may drop), enabled or not, or None when they could not be read
+    (unknown is not "no trigger"). One catalog read over one connection
+    (:func:`target_triggers`); none, and ``{}``, without a target to read. Blocking: the
+    popup runs it off the event loop."""
+    target_config = getattr(session, "target_config", None)
+    if target_config is None or not names:
+        return {}
+    try:
+        return target_triggers(
+            names,
+            connection_factory=DsqlConnector(
+                target_config, aws_profile=getattr(session, "aws_profile", None)
+            ).connect,
+        )
+    except Exception:  # noqa: BLE001 - the drop card then says the tables lose them
+        return None
+
+
+def _render_dropped_triggers(ui, ctx: ExclusionDialogContext, triggers, tables) -> None:
+    """The Start dialog's dropped-trigger notice for the ``tables`` a Change & reload drops:
+    every trigger on them, whatever its state, with the ``CREATE TRIGGER`` of each to run
+    after the reload (at cut over for a CDC migration). Nothing when they have none, or when
+    ``triggers`` is not a read (the drop card says they lose them then)."""
+    if not isinstance(triggers, dict):
+        return
+    from dsql_migrator.ui.data_migration._full_load_ui import _render_trigger_notices
+
+    _render_trigger_notices(
+        ui, triggers, appended=(), dropped=tables,
+        cdc_migration=getattr(ctx.migration_state, "migration_type", None)
+        in _CDC_MIGRATION_TYPES,
+    )
+
+
 def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hint=None,
                          lob_filter=None, client=None):
     """CHANGE & RELOAD (R4): column rules editable, table lines E3 while the table set is
@@ -1495,7 +1544,13 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
     table the Full Load record lacks (selected after the load), and in Full load + CDC any
     table its watermark does not cover, is never in that set (:func:`_drop_reload_tables`):
     Retry unfinished tables loads it. A change that drops nothing saves the rules (and any
-    table selection) and nothing else."""
+    table selection) and nothing else.
+
+    No Start dialog follows the confirm, so the popup also names the triggers on Aurora DSQL
+    that the DROP takes with those tables (v0.1.596), with the ``CREATE TRIGGER`` of each.
+    They are read once, off the event loop, right after the popup is built
+    (:func:`_read_reload_triggers`, over every table it may drop); until that read lands, or
+    when it fails, the drop card says the tables lose their triggers instead."""
     from dsql_migrator.core.activity_log import ActivityCategory, ActivityStatus, log_activity
 
     state = ctx.migration_state
@@ -1507,7 +1562,15 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
     text, opened_with = popup_open_text(state, inventory)
     text = _with_inserted(text, insert_lines)
     token = state.exclusion_edit_token()
-    held = {"text": text, "timer": None, "shown": None, "action": None}
+    # "triggers": the target's triggers on the tables a Drop & reload here may drop --
+    # ``{table: (TargetTrigger, ...)}``, None when the read failed, _TRIGGERS_UNREAD until it
+    # lands, and {} (nothing to say) when there is no target to read.
+    reads_triggers = (
+        getattr(ctx.session, "target_config", None) is not None
+        and bool(getattr(inputs, "migratable", None))
+    )
+    held = {"text": text, "timer": None, "shown": None, "action": None, "closed": False,
+            "triggers": _TRIGGERS_UNREAD if reads_triggers else {}}
     convert: set = set()
     view: dict = {}
     _apply_route_view(view, lob_filter)
@@ -1516,6 +1579,7 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
         "width: min(980px, 94vw); max-width: 94vw"
     ):
         def _close() -> None:
+            held["closed"] = True
             _cancel_timer(held)
             state.clear_size_check_listener(_run_preview_now)
             dialog.close()
@@ -1563,7 +1627,12 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
                 ui, ctx, resolution, tables, lock_reason=lock_reason,
                 deferred=_deferred_reload_tables(ctx, resolution, inputs, sorted(convert),
                                                  tables),
+                triggers_unknown=not isinstance(held["triggers"], dict),
             )
+            if tables:
+                # v0.1.596: the triggers the DROP takes with these tables, with their
+                # CREATE TRIGGER (the Start dialog's notice: none follows this confirm).
+                _render_dropped_triggers(ui, ctx, held["triggers"], tables)
             label = (f"Drop & reload {tables[0]}" if len(tables) == 1
                      else f"Drop & reload {len(tables)} tables" if tables else "Save")
             with ui.row().classes("w-full justify-end gap-2"):
@@ -1656,8 +1725,27 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
                 # The retry refused before taking the forced set: never leave it armed.
                 state.clear_exclusion_forced_replace()
 
+        async def _read_triggers() -> None:
+            # ONE read of the target's triggers on every table this popup may drop, off the
+            # event loop; the preview then names the ones its drop card lists. A popup
+            # closed meanwhile draws nothing (deleted, its timer cancels this await).
+            from nicegui import run
+
+            try:
+                found = await run.io_bound(
+                    _read_reload_triggers, ctx.session, list(inputs.migratable))
+            except Exception:  # noqa: BLE001 - unknown, not "no trigger"
+                found = None
+            held["triggers"] = found
+            if not held["closed"]:
+                _run_preview_now()
+
         state.add_size_check_listener(_run_preview_now)
         preview()
+        if reads_triggers:
+            # In the card, not the preview: a preview refresh would delete the timer and
+            # cancel the read.
+            ui.timer(0, _read_triggers, once=True)
     ui.timer(0.05, dialog.open, once=True)
     return dialog
 
@@ -1774,10 +1862,14 @@ def _deferred_sentence(deferred: Sequence[str], *, also: bool = False) -> str:
 
 def _render_drop_card(ui, ctx: ExclusionDialogContext, resolution, tables, *,
                       lock_reason: "Optional[str]" = None,
-                      deferred: Sequence[str] = ()) -> None:
+                      deferred: Sequence[str] = (),
+                      triggers_unknown: bool = False) -> None:
     """The Save's consequence, under the rules: the tables it DROPS and reloads (amber), or
     why it drops none. ``deferred`` (Full load + CDC, G17: :func:`_deferred_reload_tables`)
-    are named either way -- their columns change, but their load applies it."""
+    are named either way -- their columns change, but their load applies it.
+    ``triggers_unknown`` (v0.1.596: the target's triggers not read yet, or the read failed)
+    adds that the dropped tables lose their triggers; once read, the notice under the card
+    names them (:func:`_render_dropped_triggers`)."""
     selection_change = _selection_change_sentence(
         ctx, resolution, tables, lock_reason=lock_reason)
     if not tables:
@@ -1827,6 +1919,8 @@ def _render_drop_card(ui, ctx: ExclusionDialogContext, resolution, tables, *,
             "your Schema Conversion DDL, made nullable where needed, and reloaded. Other "
             "tables are not touched."
         ).classes("text-xs text-amber-800")
+        if triggers_unknown:
+            ui.label(_DROPPED_TRIGGERS_UNKNOWN).classes("text-xs text-amber-800")
         if deferred:
             ui.label(_deferred_sentence(deferred, also=True)).classes(
                 "text-xs text-amber-800")
