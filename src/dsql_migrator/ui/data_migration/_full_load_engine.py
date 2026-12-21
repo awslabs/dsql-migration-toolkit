@@ -126,6 +126,7 @@ from dsql_migrator.core.models import (
     Watermark,
     apply_lob_exclusions,
 )
+from dsql_migrator.core.pg_names import pg_stored_name
 from dsql_migrator.core.source_dialect import dialect_for
 from dsql_migrator.core.watermark import WatermarkCapturer, estimate_source_rows
 from dsql_migrator.ui.connect import make_source_engine_factory
@@ -760,10 +761,16 @@ def _load_columns(
     (``BatchedTableMigrator.resolve_generated_columns``, whose authority differs by path)
     and refuses, in its own words, when that is unknown. ``table`` is left whole: a target
     recreation must keep every column in the schema.
+
+    ``generated_columns`` is matched in stored form (:func:`pg_stored_name`): the live
+    catalog names a column over 63 bytes cut, the applied DDL in full.
     """
     loaded = apply_lob_exclusions(table, inputs.excluded_lob_columns.get(table.name))
     if generated_columns:
-        loaded = apply_lob_exclusions(loaded, generated_columns)
+        stored = {pg_stored_name(name) for name in generated_columns}
+        loaded = apply_lob_exclusions(
+            loaded, [c.name for c in loaded.columns if pg_stored_name(c.name) in stored]
+        )
     return loaded
 
 

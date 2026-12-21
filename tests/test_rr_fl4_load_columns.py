@@ -331,6 +331,56 @@ def test_the_generated_columns_are_dropped_with_the_exclusions() -> None:
     assert _names(engine._load_columns(_inputs(DOCS), DOCS, {"gone"})) == _names(DOCS)
 
 
+# v0.1.597: a MySQL column of 64 characters (MySQL's limit) the Schema Conversion DDL makes
+# GENERATED. Aurora DSQL stores its name cut to 63 bytes, and the live catalog answers so.
+LONG_GENERATED = "generated_total_amount_column_with_a_very_long_descriptive_name_"
+LONG_GEN = TableDef(
+    name="app.orders",
+    columns=[
+        _col("id", "int", nullable=False),
+        _col("qty", "int"),
+        _col(LONG_GENERATED, "int", generated=True, generated_kind="STORED"),
+    ],
+    primary_key=["id"],
+)
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["append", "replace"])
+def test_every_path_leaves_out_a_generated_column_over_63_bytes(monkeypatch, replace) -> None:
+    """The live catalog names the column cut to 63 bytes and the load matched it by the
+    source's full name, so it stayed in the INSERT and Aurora DSQL refused every batch
+    (428C9): every append (the first load of an empty table included) and every shard."""
+    from dsql_migrator.core.pg_names import pg_stored_name
+
+    assert len(LONG_GENERATED.encode()) == 64
+    stored = pg_stored_name(LONG_GENERATED)
+    conversion = _mysql_conversion(LONG_GEN)
+    ddl = (
+        f'CREATE TABLE "app"."orders" ("id" INT NOT NULL, "qty" INT, "{LONG_GENERATED}" INT '
+        'GENERATED ALWAYS AS ((qty * 2)) STORED, PRIMARY KEY ("id"))'
+    )
+    applied = conversion.model_copy(update={"target_ddl": ddl})
+    inputs = _inputs(LONG_GEN, conversion=applied, replace=replace)
+    paths = (
+        _thread_path(inputs, LONG_GEN, live_generated={stored}, pre_recreated=replace),
+        _table_worker_path(
+            monkeypatch, inputs, LONG_GEN, live_generated={stored}, pre_recreated=replace
+        ),
+        _shard_path(monkeypatch, inputs, LONG_GEN, live_generated={stored}),
+    )
+    for read, written in paths:
+        assert read == [["id", "qty"]]  # the keyset SELECT
+        assert written == [["id", "qty"]]  # the INSERT column list
+    # The stored name and the full one are one column; another name is not.
+    for generated in ({stored}, {LONG_GENERATED}):
+        assert _names(engine._load_columns(_inputs(LONG_GEN), LONG_GEN, generated)) == [
+            "id", "qty",
+        ]
+    assert _names(engine._load_columns(_inputs(LONG_GEN), LONG_GEN, {stored[:-1]})) == _names(
+        LONG_GEN
+    )
+
+
 @pytest.mark.parametrize("source_type", [SourceType.MYSQL, SourceType.POSTGRES])
 def test_the_rule_does_not_depend_on_the_source_engine(source_type) -> None:
     inputs = dataclasses.replace(
