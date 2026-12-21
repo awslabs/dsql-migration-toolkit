@@ -4290,6 +4290,14 @@ def _pg_role_zones(settings: "dict[str, str]", *, login: bool = True) -> str:
     )
 
 
+def pg_role_zones_note(settings: "dict[str, str]") -> str:
+    """The sentence a PostgreSQL source's ``SOURCE_TIME_ZONE`` risk ends with when single
+    roles have a TimeZone default of their own (the migration user's included), without its
+    leading space; empty when none does. For Cut over, which repeats it beside the
+    ``SET TIME ZONE`` it gives for the database's zone. Pure."""
+    return _pg_role_zones(settings).strip()
+
+
 def _pg_role_zones_shift(settings: "dict[str, str]") -> bool:
     """Whether a role's own TimeZone default names a zone other than UTC."""
     from dsql_migrator.core.source_time_zone import resolve_source_zone
@@ -4939,6 +4947,7 @@ __all__ = [
     "check_mysql_time_zone",
     "check_postgres_time_zone",
     "SOURCE_TIME_ZONE_RULE_ID",
+    "pg_role_zones_note",
     "pg_unindexable_column_rule",
     "pg_exclusion_constraint_rule",
     "pg_temporal_key_rule",

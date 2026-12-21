@@ -13,11 +13,18 @@ column) wrote UTC wall clocks after the repoint. Pinned here:
 - a zone an Aurora DSQL session can be set to gets the ``SET TIME ZONE`` the application runs
   on every new connection, on both paths, as a code-surface mono line; a fixed offset is
   written as an INTERVAL (as a string, '+09:00' is read as a POSIX zone, west of UTC);
+- a PostgreSQL source whose roles have a TimeZone default of their own gets, under that
+  statement, the sentence Evaluation's risk ends with (each role and its zone) and that such an
+  application sets its role's zone instead (step 8 review: the block named only the database's
+  zone, so an application connecting as such a role was told to set the wrong one);
 - when Evaluation could not tell the zone (``SYSTEM`` by its abbreviation, a POSIX rule, an
   unread zone, a PostgreSQL source in UTC with a role of another zone), the item's risk word
   for word -- the zone and the roles it read -- and one fixed sentence, with no code line and
   never the item's recommendation, which points back to Schema Conversion (after the load an
-  edited table is a Replace of the loaded rows);
+  edited table is a Replace of the loaded rows); a MySQL source then gets one more fixed
+  sentence: the DATETIME clock defaults the conversion wrote as UTC stay UTC whatever the
+  session sets, and ``ALTER TABLE ... ALTER COLUMN ... SET DEFAULT`` changes them on Aurora
+  DSQL (step 8 review);
 - the block sits after "re-create triggers and routines" and before the rollback notice,
   leaves the numbered steps and the acknowledgement line as they were, and holds nothing.
 
@@ -62,6 +69,15 @@ _ADVISORY = (
     "TIME ZONE 'Area/City' (that zone) on every new Aurora DSQL connection, and test it before "
     "you repoint."
 )
+_MYSQL_DEFAULTS = (
+    "In that case those DATETIME clock defaults stay UTC whatever the session sets: change each "
+    "on Aurora DSQL with ALTER TABLE ... ALTER COLUMN ... SET DEFAULT (now() AT TIME ZONE "
+    "'Area/City'), which keeps the loaded rows."
+)
+_ROLES_ADVICE = (
+    "Have such an application run SET TIME ZONE with its role's zone instead of the statement "
+    "above."
+)
 _MY = SourceType.MYSQL
 _PG = SourceType.POSTGRES
 _TARGET = TargetConnectionConfig(cluster_endpoint="c.dsql.example", region="us-east-1")
@@ -71,6 +87,8 @@ _MYSQL_SYSTEM = {"time_zone": "SYSTEM", "system_time_zone": "KST"}
 _PG_POSIX_RULE = {"TimeZone": "EST5EDT,M3.2.0,M11.1.0"}
 _PG_UTC_WITH_ROLE = {"TimeZone": "UTC", "TimeZone (ALTER ROLE app)": "Asia/Seoul"}
 _ADVISORY_CASES = [(_MY, _MYSQL_SYSTEM), (_PG, _PG_POSIX_RULE), (_PG, _PG_UTC_WITH_ROLE)]
+# A zone that can be set, with a role of a zone of its own.
+_PG_SEOUL_WITH_ROLE = {"TimeZone": "Asia/Seoul", "TimeZone (ALTER ROLE app)": "UTC"}
 
 
 def _table() -> TableDef:
@@ -142,18 +160,31 @@ def _mono(ui: _Ui) -> "list[str]":
 
 
 def test_a_named_zone_gives_the_item_and_its_set_time_zone() -> None:
-    item, zone = _resolved({"time_zone": "Asia/Seoul"})
+    item, zone, roles = _resolved({"time_zone": "Asia/Seoul"})
     assert item.rule_id == SOURCE_TIME_ZONE_RULE_ID
     assert zone.set_statement() == "SET TIME ZONE 'Asia/Seoul'"
-    item, zone = _resolved({"TimeZone": "Asia/Seoul"}, _PG)
+    assert roles == ""
+    item, zone, roles = _resolved({"TimeZone": "Asia/Seoul"}, _PG)
     assert item.rule_id == SOURCE_TIME_ZONE_RULE_ID
     assert zone.set_statement() == "SET TIME ZONE 'Asia/Seoul'"
+    assert roles == ""
+
+
+def test_a_postgresql_zone_with_a_role_of_its_own_gives_the_risks_role_sentence() -> None:
+    item, zone, roles = _resolved(_PG_SEOUL_WITH_ROLE, _PG)
+    assert zone.set_statement() == "SET TIME ZONE 'Asia/Seoul'"
+    assert roles == (
+        "Some roles have a TimeZone default of their own (ALTER ROLE app 'UTC'): an "
+        "application that connects as one of them gets that zone instead."
+    )
+    # Evaluation's sentence word for word: the one the item's risk ends with.
+    assert item.risk.endswith(" " + roles)
 
 
 def test_a_fixed_offset_is_set_as_an_interval_never_as_a_zone_name() -> None:
     # As a string, '+09:00' is a POSIX zone name: nine hours WEST of UTC.
     for settings, source_type in (({"time_zone": "+09:00"}, _MY), ({"TimeZone": "<+09>-09"}, _PG)):
-        _item_, zone = _resolved(settings, source_type)
+        _item_, zone, _roles = _resolved(settings, source_type)
         assert zone.set_statement() == "SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE"
         assert zone.set_statement() != "SET TIME ZONE '+09:00'"
 
@@ -162,8 +193,10 @@ def test_a_fixed_offset_is_set_as_an_interval_never_as_a_zone_name() -> None:
 def test_a_zone_evaluation_could_not_tell_gives_the_item_and_no_statement(
     source_type: SourceType, settings: dict
 ) -> None:
-    item, zone = _resolved(settings, source_type)
+    item, zone, roles = _resolved(settings, source_type)
     assert item.rule_id == SOURCE_TIME_ZONE_RULE_ID and zone is None
+    # The block shows the whole risk, roles included: nothing to add beside it.
+    assert roles == ""
 
 
 def test_no_item_no_block() -> None:
@@ -212,7 +245,39 @@ def test_a_postgresql_source_names_its_clock_functions() -> None:
         text
     )
     assert "NOW()" not in text
-    assert "SET TIME ZONE 'Asia/Seoul';" in _block(ui)
+    # No role of a zone of its own: the statement ends the block.
+    assert _block(ui)[1:] == [text, "SET TIME ZONE 'Asia/Seoul';"]
+
+
+@pytest.mark.parametrize("cdc_in_use", [True, False])
+def test_a_postgresql_role_of_a_zone_of_its_own_is_named_under_the_statement(
+    cdc_in_use: bool,
+) -> None:
+    # FAILS WITHOUT THE FIX: the block gave only SET TIME ZONE 'Asia/Seoul', and an
+    # application that connects as `app` (UTC on the source) was told to set Seoul's zone.
+    ui = _section(
+        _resolved(_PG_SEOUL_WITH_ROLE, _PG), cdc_in_use=cdc_in_use, source_engine="PostgreSQL"
+    )
+    block = _block(ui)
+    assert block[2] == "SET TIME ZONE 'Asia/Seoul';"
+    assert block[3] == (
+        "Some roles have a TimeZone default of their own (ALTER ROLE app 'UTC'): an "
+        "application that connects as one of them gets that zone instead. " + _ROLES_ADVICE
+    )
+    assert len(block) == 4
+    # The statement is still the one mono line; the roles line is text.
+    assert _mono(ui) == ["SET TIME ZONE 'Asia/Seoul';"]
+
+
+def test_the_migration_users_own_zone_is_named_as_its_own() -> None:
+    settings = {
+        "TimeZone": "Asia/Seoul",
+        "TimeZone (ALTER ROLE mig, the migration user)": "America/New_York",
+    }
+    block = _block(_section(_resolved(settings, _PG), source_engine="PostgreSQL"))
+    assert block[2] == "SET TIME ZONE 'Asia/Seoul';"
+    assert "(the migration user's ALTER ROLE mig 'America/New_York')" in block[3]
+    assert "connects as one of them" in block[3] and block[3].endswith(_ROLES_ADVICE)
 
 
 def test_a_fixed_offset_reads_as_utc_plus_and_is_set_as_an_interval() -> None:
@@ -233,7 +298,9 @@ def test_an_untold_zone_gives_the_finding_and_the_fixed_sentence_never_the_advic
     item = resolved[0]
     engine = "PostgreSQL" if source_type is _PG else "MySQL"
     ui = _section(resolved, cdc_in_use=cdc_in_use, source_engine=engine)
-    assert _block(ui) == [_HEADER, item.risk, _ADVISORY]
+    # A MySQL source's DATETIME clock defaults were written as UTC: one more fixed sentence.
+    tail = [_MYSQL_DEFAULTS] if source_type is _MY else []
+    assert _block(ui) == [_HEADER, item.risk, _ADVISORY, *tail]
     assert "in Schema Conversion" in item.recommendation  # not a vacuous check
     assert item.recommendation not in ui.texts
     assert not [text for text in ui.texts if "in Schema Conversion" in text]
@@ -243,6 +310,51 @@ def test_an_untold_zone_gives_the_finding_and_the_fixed_sentence_never_the_advic
 
 def test_the_fixed_sentence() -> None:
     assert uic._TIME_ZONE_ADVISORY == _ADVISORY
+    assert uic._TIME_ZONE_MYSQL_DEFAULTS == _MYSQL_DEFAULTS
+    assert uic._TIME_ZONE_ROLES == _ROLES_ADVICE
+
+
+@pytest.mark.parametrize("cdc_in_use", [True, False])
+def test_a_mysql_source_in_an_untold_zone_is_told_how_to_change_its_utc_clock_defaults(
+    cdc_in_use: bool,
+) -> None:
+    # FAILS WITHOUT THE FIX: SET TIME ZONE was the only remedy, and an operator who set the
+    # source's zone got the application's NOW() in it while every row that took a DATETIME
+    # clock default got UTC -- two zones in one column.
+    resolved = _resolved(_MYSQL_SYSTEM)
+    item = resolved[0]
+    # The risk says what the conversion wrote; the sentence says how to change it after the
+    # load (a SET DEFAULT on Aurora DSQL, not a Replace in Schema Conversion).
+    assert "a DATETIME column's clock default becomes DEFAULT (now() AT TIME ZONE 'UTC')" in (
+        item.risk
+    )
+    block = _block(_section(resolved, cdc_in_use=cdc_in_use))
+    assert block == [_HEADER, item.risk, _ADVISORY, _MYSQL_DEFAULTS]
+    assert "in Schema Conversion" not in _MYSQL_DEFAULTS
+
+
+def test_a_mysql_source_in_a_zone_it_cannot_write_gets_the_same_sentence() -> None:
+    # The other MySQL advisory risk (a time_zone that is no zone name or fixed offset).
+    resolved = _resolved({"time_zone": "EST5EDT,M3.2.0,M11.1.0"})
+    assert resolved is not None and resolved[1] is None
+    assert _block(_section(resolved))[-1] == _MYSQL_DEFAULTS
+
+
+@pytest.mark.parametrize("settings", [_PG_POSIX_RULE, _PG_UTC_WITH_ROLE])
+def test_a_postgresql_source_in_an_untold_zone_gets_no_clock_default_sentence(
+    settings: dict,
+) -> None:
+    # Its clock defaults are carried as written and follow the session's zone.
+    resolved = _resolved(settings, _PG)
+    block = _block(_section(resolved, source_engine="PostgreSQL"))
+    assert block == [_HEADER, resolved[0].risk, _ADVISORY]
+    assert not [text for text in block if "SET DEFAULT" in text]
+
+
+def test_a_named_zone_gets_no_clock_default_sentence() -> None:
+    # The conversion wrote the source's zone into the defaults: nothing to change.
+    block = _block(_section(_resolved({"time_zone": "Asia/Seoul"})))
+    assert not [text for text in block if "SET DEFAULT" in text]
 
 
 def test_a_postgresql_source_in_utc_with_a_role_of_its_own_names_the_role_and_its_zone() -> None:

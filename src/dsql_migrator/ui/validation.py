@@ -7441,6 +7441,8 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _OBJECT_NAMES_SHOWN,
     _OBJECT_STATUS_SUFFIX,
     _TIME_ZONE_ADVISORY,
+    _TIME_ZONE_MYSQL_DEFAULTS,
+    _TIME_ZONE_ROLES,
     _TRIGGER_KIND,
     _cutover_fill_key,
     _cutover_fk_keys,

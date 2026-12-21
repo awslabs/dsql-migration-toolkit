@@ -40,7 +40,12 @@ from dsql_migrator.core.activity_log import (
     ActivityStatus,
     log_activity,
 )
-from dsql_migrator.core.assessor import KIND_TRIGGER, SOURCE_TIME_ZONE_RULE_ID, kind_label
+from dsql_migrator.core.assessor import (
+    KIND_TRIGGER,
+    SOURCE_TIME_ZONE_RULE_ID,
+    kind_label,
+    pg_role_zones_note,
+)
 from dsql_migrator.core.job_manager import JobManager
 # core's job_is_live under this module's name (ui.validation re-exports it)
 from dsql_migrator.core.job_manager import job_is_live as _job_live
@@ -1108,12 +1113,18 @@ def _cutover_source_objects(
 
 def _cutover_session_time_zone(
     eval_store: "Optional[EvaluationStore]", session_id: str, session: object
-) -> "Optional[tuple[AssessmentItem, Optional[SourceZone]]]":
+) -> "Optional[tuple[AssessmentItem, Optional[SourceZone], str]]":
     """Evaluation's ``SOURCE_TIME_ZONE`` item, with the source's zone when it is one an
     Aurora DSQL session can be set to (a zone name or a fixed offset: ``SourceZone.shifts``),
     else ``None`` beside the item -- Evaluation could not tell the zone the application's
     sessions get (``SYSTEM`` reported by an abbreviation, a POSIX rule, an unread zone, a
     PostgreSQL source in UTC with a role of another zone).
+
+    The third part, for a PostgreSQL zone that can be set, is the sentence the item's risk
+    ends with when single roles have a TimeZone default of their own
+    (:func:`~dsql_migrator.core.assessor.pg_role_zones_note`): an application that connects
+    as one of them got that zone on the source, not the one the ``SET TIME ZONE`` names.
+    Empty otherwise (without a zone the block shows the whole risk, roles included).
 
     ``None`` without the item: a source in UTC, no Evaluation report, or one from before
     Evaluation read the source's time zone, even when its settings name a zone. The zone is
@@ -1133,8 +1144,11 @@ def _cutover_session_time_zone(
     if item is None:
         return None
     settings = getattr(getattr(result, "inventory", None), "server_settings", None) or {}
-    zone = resolve_source_zone(settings, session_source_type(session))
-    return item, (zone if zone.shifts else None)
+    source = session_source_type(session)
+    zone = resolve_source_zone(settings, source)
+    if not zone.shifts:
+        return item, None, ""
+    return item, zone, (pg_role_zones_note(settings) if source is SourceType.POSTGRES else "")
 
 
 def _objects_check_stamp(check: "CutoverObjectsCheck") -> str:
@@ -3012,7 +3026,7 @@ def _render_cutover_section(
     objects_check: "Optional[CutoverObjectsCheck]" = None,
     objects_checking: bool = False,
     on_check_objects: "Optional[Callable[[], None]]" = None,
-    session_time_zone: "Optional[tuple[AssessmentItem, Optional[SourceZone]]]" = None,
+    session_time_zone: "Optional[tuple[AssessmentItem, Optional[SourceZone], str]]" = None,
 ) -> None:
     """Render the go-path cut-over runbook as its OWN titled section card.
 
@@ -3047,11 +3061,12 @@ def _render_cutover_section(
     ``objects_checking`` while it runs and ``objects_check`` what it found (see
     :func:`_render_cutover_objects_block`). With none the screen is unchanged.
 
-    ``session_time_zone`` (Evaluation's ``SOURCE_TIME_ZONE`` item, and the source's zone when
-    it can be set, :func:`_cutover_session_time_zone`) adds "Before you repoint: set the
-    session time zone" after that: the ``SET TIME ZONE`` the application runs on each Aurora
-    DSQL connection, or, when Evaluation could not tell the zone, its finding and what to
-    run (:func:`_render_session_time_zone_block`). ``None``: the screen is unchanged.
+    ``session_time_zone`` (Evaluation's ``SOURCE_TIME_ZONE`` item, the source's zone when it
+    can be set, and the roles with a zone of their own, :func:`_cutover_session_time_zone`)
+    adds "Before you repoint: set the session time zone" after that: the ``SET TIME ZONE``
+    the application runs on each Aurora DSQL connection, or, when Evaluation could not tell
+    the zone, its finding and what to run (:func:`_render_session_time_zone_block`).
+    ``None``: the screen is unchanged.
 
     The FK-apply block is shown whenever ``fk_pending_count > 0`` (regardless of CDC): a
     CDC migration applies the deferred FKs here, and a Full-Load-only migration re-offers
@@ -3767,10 +3782,28 @@ _TIME_ZONE_ADVISORY = (
     "you repoint."
 )
 
+# After that sentence, for a MySQL source only: the conversion wrote its DATETIME clock
+# defaults as UTC wall clocks ((now() AT TIME ZONE 'UTC'), as the risk says), which no
+# session zone changes; a PostgreSQL source's are carried as written and follow the session.
+# SET DEFAULT changes no row (unlike a Replace) and runs on Aurora DSQL after the load, as the
+# cut-over restore of excluded columns' DEFAULTs does.
+_TIME_ZONE_MYSQL_DEFAULTS = (
+    "In that case those DATETIME clock defaults stay UTC whatever the session sets: change each "
+    "on Aurora DSQL with ALTER TABLE ... ALTER COLUMN ... SET DEFAULT (now() AT TIME ZONE "
+    "'Area/City'), which keeps the loaded rows."
+)
+
+# After the SET TIME ZONE of a PostgreSQL source whose roles have a zone of their own (the
+# sentence Evaluation's risk ends with comes first): that statement is the database's zone.
+_TIME_ZONE_ROLES = (
+    "Have such an application run SET TIME ZONE with its role's zone instead of the statement "
+    "above."
+)
+
 
 def _render_session_time_zone_block(
     ui: object,
-    session_time_zone: "tuple[AssessmentItem, Optional[SourceZone]]",
+    session_time_zone: "tuple[AssessmentItem, Optional[SourceZone], str]",
     *,
     source_engine: str,
 ) -> None:
@@ -3778,15 +3811,17 @@ def _render_session_time_zone_block(
 
     An Aurora DSQL session runs in UTC unless it sets another zone, so an application that
     relies on the session's zone gets UTC after the repoint. ``session_time_zone`` is
-    Evaluation's ``SOURCE_TIME_ZONE`` item and the source's zone
-    (:func:`_cutover_session_time_zone`). A zone it can be set to gets the ``SET TIME ZONE``
-    for every new connection (a fixed offset as an INTERVAL: as a string, '+09:00' is read
-    as a POSIX zone, west of UTC). Without one, the item's finding word for word -- the zone
-    and the roles Evaluation read -- and what to run.
+    Evaluation's ``SOURCE_TIME_ZONE`` item, the source's zone and the roles with a zone of
+    their own (:func:`_cutover_session_time_zone`). A zone it can be set to gets the ``SET
+    TIME ZONE`` for every new connection (a fixed offset as an INTERVAL: as a string,
+    '+09:00' is read as a POSIX zone, west of UTC), then the roles that get another zone.
+    Without one, the item's finding word for word -- the zone and the roles Evaluation read
+    -- and what to run; for a MySQL source also how to change the DATETIME clock defaults the
+    conversion wrote in UTC.
     """
     from dsql_migrator.ui.design import CODE_SURFACE_CLASSES
 
-    item, zone = session_time_zone
+    item, zone, roles = session_time_zone
     with ui.column().classes(  # type: ignore[attr-defined]
         "w-full gap-1 mt-1 pt-2 border-t border-gray-100"
     ):
@@ -3794,7 +3829,10 @@ def _render_session_time_zone_block(
             "Before you repoint: set the session time zone"
         ).classes("text-sm font-semibold text-gray-900")
         if zone is None:
-            for text in (item.risk, _TIME_ZONE_ADVISORY):
+            texts = [item.risk, _TIME_ZONE_ADVISORY]
+            if source_engine != "PostgreSQL":
+                texts.append(_TIME_ZONE_MYSQL_DEFAULTS)
+            for text in texts:
                 if text:
                     ui.label(text).classes(  # type: ignore[attr-defined]
                         "text-xs text-gray-600 leading-snug"
@@ -3817,6 +3855,10 @@ def _render_session_time_zone_block(
         ):
             ui.label(f"{zone.set_statement()};").classes(  # type: ignore[attr-defined]
                 "text-xs font-mono wrap-anywhere text-gray-800"
+            )
+        if roles:
+            ui.label(f"{roles} {_TIME_ZONE_ROLES}").classes(  # type: ignore[attr-defined]
+                "text-xs text-gray-600 leading-snug"
             )
 
 
