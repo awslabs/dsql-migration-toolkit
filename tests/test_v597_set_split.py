@@ -10,9 +10,10 @@ with a note per setting saying which statement to run on its own. It is now one 
 setting, in order, which the session-setting rewrites convert one by one: only a setting
 Aurora DSQL has no form for is flagged. As in MySQL, a server scope keyword (GLOBAL, PERSIST)
 holds for the settings after it that name none, and ``@@global.x`` does not (the bare ``x``
-after it is the session's). The statement's comments stay on the first SET; a later
-statement's INSERT IGNORE moves with the SETs added before it. A SET in a routine's body is
-not a statement of its own and is left as before.
+after it is the session's); the keyword is never put on a variable written with an at sign
+(``@@x`` is the session's, ``@x`` a user variable). The statement's comments stay on the first
+SET; a later statement's UPDATE / DELETE IGNORE moves with the SETs added before it. A SET in a
+routine's body is not a statement of its own and is left as before.
 """
 
 from __future__ import annotations
@@ -165,18 +166,95 @@ def test_a_setting_after_a_session_keyword_or_its_own_global_scope_is_the_sessio
     assert "server" in message
 
 
+@pytest.mark.parametrize(
+    ("sql", "one_each", "converted"),
+    [
+        # @@x is the session's setting whatever scope keyword is before it.
+        (
+            "SET PERSIST max_connections = 10, @@time_zone = 'Asia/Seoul'",
+            "SET PERSIST max_connections = 10; SET @@time_zone = 'Asia/Seoul'",
+            "SET PERSIST max_connections = 10; SET TIME ZONE 'Asia/Seoul'",
+        ),
+        # ... and the keyword still holds for a bare name after it.
+        (
+            "SET GLOBAL a = 1, @@time_zone = '+05:00', time_zone = '+04:00'",
+            "SET GLOBAL a = 1; SET @@time_zone = '+05:00'; SET GLOBAL time_zone = '+04:00'",
+            "SET GLOBAL a = 1; SET TIME ZONE INTERVAL '+05:00' HOUR TO MINUTE; "
+            "SET GLOBAL time_zone = '+04:00'",
+        ),
+        # A user variable has no scope; @@session.x and @@global.x name their own.
+        (
+            "SET GLOBAL sql_mode = '', @x = 1",
+            "SET GLOBAL sql_mode = ''; SET @x = 1",
+            "SET GLOBAL sql_mode = ''; SET @x = 1",
+        ),
+        (
+            "SET GLOBAL sql_mode = '', @@session.application_name = 'x'",
+            "SET GLOBAL sql_mode = ''; SET @@session.application_name = 'x'",
+            "SET GLOBAL sql_mode = ''; SET @@session.application_name = 'x'",
+        ),
+        (
+            "SET GLOBAL sql_mode = '', @@global.time_zone = '+00:00'",
+            "SET GLOBAL sql_mode = ''; SET @@global.time_zone = '+00:00'",
+            "SET GLOBAL sql_mode = ''; SET @@global.time_zone = '+00:00'",
+        ),
+    ],
+)
+def test_a_scope_keyword_is_not_put_on_a_variable_written_with_an_at_sign(
+    sql: str, one_each: str, converted: str
+) -> None:
+    # MySQL refuses SET GLOBAL @@x, SET GLOBAL @@session.x and SET GLOBAL @x (1064).
+    result = _convert(sql)
+    assert result.converted_sql == converted
+    alone = _convert(one_each)
+    assert alone.converted_sql == converted
+    assert result.classification is alone.classification
+    assert _notes(result) == _notes(alone)
+
+
+def test_an_unqualified_system_variable_after_a_global_keyword_is_converted() -> None:
+    result = _convert("SET GLOBAL sql_mode = '', @@time_zone = '+00:00'")
+    assert result.converted_sql == "SET GLOBAL sql_mode = ''; SET TIME ZONE 'UTC'"
+    ((code, classification, message),) = _notes(result)
+    assert (code, classification) == (CODE_SESSION_SETTING, MANUAL)
+    assert message.startswith("SET GLOBAL (or PERSIST) sets the MySQL server's default")
+    assert "sql_mode is left as written" in message
+
+
+def test_an_unqualified_system_variable_in_a_routines_set_of_several_is_the_sessions() -> None:
+    # In a routine's body, where the SET is left as written: @@time_zone after SET GLOBAL sets
+    # the session's zone, so its note is the statement to run, not the server-wide one.
+    sql = "CREATE PROCEDURE p() BEGIN SET GLOBAL sql_mode = '', @@time_zone = '+00:00'; END"
+    result = _convert(sql)
+    assert result.converted_sql == (
+        "CREATE PROCEDURE p() AS BEGIN SET GLOBAL sql_mode = '', @@time_zone = '+00:00'; END"
+    )
+    (zone,) = [m for code, _c, m in _notes(result) if code == CODE_TIME_ZONE]
+    assert zone.startswith("This SET also sets sql_mode. ")
+    assert "run SET TIME ZONE 'UTC' as a statement of its own" in zone
+
+    result = _convert(
+        "CREATE PROCEDURE p() BEGIN SET GLOBAL sql_mode = '', @@application_name = 'x'; END"
+    )
+    (name,) = [m for _code, _c, m in _notes(result) if "application_name" in m]
+    assert name.startswith("@@application_name is left as written, and fails on Aurora DSQL")
+    assert name.endswith("Run SET application_name = 'x' instead.")
+
+
 def test_the_statements_comment_stays_on_the_first_set() -> None:
     result = _convert("/* init */ SET NAMES utf8mb4, time_zone = '+00:00'")
     assert result.converted_sql == "/* init */ SET client_encoding = 'UTF8'; SET TIME ZONE 'UTC'"
     assert result.classification is AUTO
 
 
+# UPDATE / DELETE IGNORE, whose IGNORE the conversion puts back by the statement's place (an
+# INSERT IGNORE stays in the parsed statement, so it moves with it whatever the place).
 @pytest.mark.parametrize(
     ("sql", "converted"),
     [
         (
-            "SET NAMES utf8mb4, time_zone = '+00:00'; INSERT IGNORE INTO t (a) VALUES (1)",
-            "SET client_encoding = 'UTF8'; SET TIME ZONE 'UTC'; INSERT IGNORE INTO t (a) VALUES (1)",
+            "SET NAMES utf8mb4, time_zone = '+00:00'; DELETE IGNORE FROM t WHERE a = 1",
+            "SET client_encoding = 'UTF8'; SET TIME ZONE 'UTC'; DELETE IGNORE FROM t WHERE a = 1",
         ),
         (
             "SET NAMES utf8mb4, sql_mode = '', autocommit = 1; UPDATE IGNORE t SET a = 1",
@@ -185,15 +263,21 @@ def test_the_statements_comment_stays_on_the_first_set() -> None:
         ),
         # With a chained COMMIT before it: both the BEGIN and the SET it adds move the IGNORE.
         (
-            "COMMIT AND CHAIN; SET NAMES utf8mb4, time_zone = '+09:00'; "
-            "INSERT IGNORE INTO t (a) VALUES (1)",
+            "COMMIT AND CHAIN; SET NAMES utf8mb4, time_zone = '+09:00'; UPDATE IGNORE t SET a = 1",
             f"COMMIT; BEGIN; SET client_encoding = 'UTF8'; {_PLUS_NINE}; "
-            "INSERT IGNORE INTO t (a) VALUES (1)",
+            "UPDATE IGNORE t SET a = 1",
+        ),
+        # Two splits around a chained COMMIT, and two IGNOREs after them.
+        (
+            "SET a = 1, b = 2; COMMIT AND CHAIN; SET c = 1, d = 2, e = 3; "
+            "UPDATE IGNORE t SET a = 1; DELETE IGNORE FROM t",
+            "SET a = 1; SET b = 2; COMMIT; BEGIN; SET c = 1; SET d = 2; SET e = 3; "
+            "UPDATE IGNORE t SET a = 1; DELETE IGNORE FROM t",
         ),
         # An IGNORE before the SET does not move.
         (
-            "INSERT IGNORE INTO t (a) VALUES (1); SET NAMES utf8mb4, time_zone = '+00:00'",
-            "INSERT IGNORE INTO t (a) VALUES (1); SET client_encoding = 'UTF8'; SET TIME ZONE 'UTC'",
+            "UPDATE IGNORE t SET a = 1; SET NAMES utf8mb4, time_zone = '+00:00'",
+            "UPDATE IGNORE t SET a = 1; SET client_encoding = 'UTF8'; SET TIME ZONE 'UTC'",
         ),
     ],
 )

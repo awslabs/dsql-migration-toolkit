@@ -2350,11 +2350,25 @@ def _is_time_zone_variable(variable: Optional[exp.Expression]) -> bool:
     return isinstance(variable, exp.SessionParameter) and variable.name.lower() == "time_zone"
 
 
+def _own_scope(item: exp.SetItem) -> str:
+    """The scope a SET item's variable names itself, whatever scope keyword is before it:
+    ``@@global.x``'s GLOBAL, the session's for ``@@x`` / ``@@session.x`` and for a user
+    variable (``@x``, which has none); "" for a bare name, which takes the keyword's. MySQL
+    refuses a keyword on one written with an at sign (SET GLOBAL @@x, 1064)."""
+    assignment = item.this
+    variable = assignment.this if isinstance(assignment, exp.EQ) else None
+    if isinstance(variable, exp.SessionParameter):
+        return variable.text("kind").upper() or "SESSION"
+    return "SESSION" if isinstance(variable, exp.Parameter) else ""
+
+
 def _set_items_with_scope(statement: exp.Set) -> "list[tuple[exp.SetItem, bool]]":
     """The SET's items, each with whether it sets the server's default (GLOBAL, PERSIST,
     PERSIST_ONLY, @@global. ..., SET GLOBAL TRANSACTION) rather than the session's value. As
     in MySQL, a scope keyword holds for the assignments after it that name none (SET GLOBAL
-    sql_mode = '', time_zone = ...)."""
+    sql_mode = '', time_zone = ...), not for a variable written with an at sign (see
+    :func:`_own_scope`: SET GLOBAL sql_mode = '', @@time_zone = ... sets the session's
+    zone)."""
     items: list[tuple[exp.SetItem, bool]] = []
     scope = "SESSION"
     for item in statement.expressions:
@@ -2363,9 +2377,7 @@ def _set_items_with_scope(statement: exp.Set) -> "list[tuple[exp.SetItem, bool]]
         kind = item.text("kind").upper()
         if kind in _SESSION_SCOPES or kind in _SERVER_SCOPES:
             scope = kind
-        assignment = item.this
-        variable = assignment.this if isinstance(assignment, exp.EQ) else None
-        own = variable.text("kind").upper() if isinstance(variable, exp.SessionParameter) else ""
+        own = _own_scope(item)
         items.append((item, (own or scope) in _SERVER_SCOPES or bool(item.args.get("global_"))))
     return items
 
@@ -2580,8 +2592,10 @@ def _split_settings(tree: exp.Expression) -> "tuple[exp.Expression, list[int]]":
     SET time_zone = '+00:00'``, which the session-setting rewrites then convert or flag one by
     one. As in MySQL (see :func:`_set_items_with_scope`), a server scope keyword holds for the
     settings after it that name none: ``SET GLOBAL a = 1, b = 2`` is ``SET GLOBAL a = 1; SET
-    GLOBAL b = 2``. The statement's comments stay on the first SET. Only a statement of its
-    own: a SET in a routine's body is the routine's, and is left as it is.
+    GLOBAL b = 2``. Not on a variable written with an at sign, which names its own (see
+    :func:`_own_scope`): ``SET GLOBAL a = 1, @@b = 2`` is ``SET GLOBAL a = 1; SET @@b = 2``.
+    The statement's comments stay on the first SET. Only a statement of its own: a SET in a
+    routine's body is the routine's, and is left as it is.
 
     Returns the tree (a single statement that becomes several is a block) and, as
     :func:`_rewrite_transaction_chains` does, the place of the statement each added SET
@@ -2600,7 +2614,7 @@ def _split_settings(tree: exp.Expression) -> "tuple[exp.Expression, list[int]]":
                 kind = item.text("kind").upper()
                 if kind in _SESSION_SCOPES or kind in _SERVER_SCOPES:
                     scope = kind
-                elif not kind and scope in _SERVER_SCOPES:
+                elif not kind and scope in _SERVER_SCOPES and not _own_scope(item):
                     one.set("kind", scope)
                 single = exp.Set(expressions=[one])
                 if index == 0:
