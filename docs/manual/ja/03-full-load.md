@@ -97,6 +97,13 @@ Aurora DSQL は各インデックスをバックグラウンドで構築しま�
 | *UNIQUE index build failed: a constraint is missing*、または *Secondary index builds failed* | Aurora DSQL がインデックスを構築できませんでした。失敗した `UNIQUE` インデックスは制約の欠落です | カットオーバーの前に、通知が示す原因を直し(`UNIQUE` なら重複を取り除きます)、テーブルにまだそのインデックスがあれば削除してから、もう一度作成します |
 | *Secondary indexes not created yet (N table(s))* | それらのテーブルのインデックスを発行する前に実行が終わりました(その段階での停止やアプリの再起動、または Aurora DSQL が応答しなかった場合)。データの欠落はありません | **Retry unfinished tables**: データをロードし直さずにインデックスを発行します |
 
+**ターゲットのテーブルのトリガー。** ツールはトリガーを作成しませんが、Aurora DSQL に自分で作成したトリガーは、ロードが書き込む行で起動します。コピーされた行にはソースのトリガーが行った処理がすでに反映されているため、同じ処理がもう一度行われ、トリガーが変更した行は Validation の CHECKSUM でソースと一致しなくなります。実行を確認するダイアログは、開始の前に、チェックしたテーブルのトリガーを読み取ります:
+
+- 作り直さずにロードするテーブルでは、ロードが起動させる有効なトリガーをそれぞれ一覧し (*N enabled triggers on tables this load writes*)、その `ALTER TABLE … DISABLE TRIGGER …` を示します。開始する前に、これらのステートメントを Aurora DSQL で 1 つずつ実行し、ロードが終わったらトリガーを有効に戻します (Full load + CDC なら CDC の最終ドレインの後、カットオーバー時に。CDC の書き込みもトリガーを起動するためです)。
+- ロードが削除して作り直すテーブル (**Drop & reload**、またはダイアログが作り直すと示すテーブル) はトリガーを失います: そのトリガーを一覧し (*N triggers are dropped with their tables*)、それぞれの `CREATE TRIGGER` を示すので、ロードが終わってから (Full load + CDC なら CDC の最終ドレインの後、カットオーバー時に) 実行してください。
+
+ページヘッダーの **Run** は、列の除外がないときはダイアログを開きませんが、同じ警告をアクティビティログに書き込みます。
+
 ---
 
 ## 3.5 ウォーターマーク — CDC への橋渡し

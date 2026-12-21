@@ -303,7 +303,9 @@ CDC는 고아 자식 행이나 낡은 자식 행을 남길 수 있습니다(`FK_
   또는 **Replace existing objects (destructive)** 중 하나를 고른 뒤
   **Apply all N generated objects to target**을 클릭하세요. Replace는 이미 있는 각 객체를 삭제하고
   다시 만들므로 테이블은 행을 잃습니다: 도구가 삭제할 것을 나열하고 **Confirm REPLACE**를
-  요청합니다.
+  요청합니다. 이 확인 창과 **Apply to target**의 **Replace** 선택은 삭제되는 각 테이블이 잃는
+  트리거도 알려 주고, 각각의 `CREATE TRIGGER`를 복사할 수 있게 보여 줍니다: 데이터 적재가 끝난
+  뒤에(CDC 마이그레이션이라면 최종 드레인 후 cut over 시점에) 실행하세요.
 - **Apply results**는 각 객체를 생성됨, 건너뜀, 실패로 보여 줍니다. 실패한 객체의 DDL을 고치고
   **Retry failed (N)** 버튼을 클릭하세요.
 - **Expand all** 옆의 **Export report:** **HTML** / **JSON**은 생성된 객체에 대한 변환 결정을 모두
@@ -616,7 +618,7 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 | 일반 컬럼이 되는 생성 컬럼(`GENERATED_COLUMN`) | 컷오버 후에는 아무것도 그 값을 계산하지 않습니다: 애플리케이션에서 계산하거나, 적용하기 전에 식을 다시 추가하세요([변환이 대신 해 주는 것](#변환이-대신-해-주는-것)). PostgreSQL `STORED` 컬럼은 유지됩니다. |
 | 소스의 `CHECK` 제약(`CHECK_CONSTRAINT_DROPPED`) | 옮겨지지 않습니다. Aurora DSQL이 받아들이는 제약은 적재 후 다시 추가하거나(변환 노트가 그 문장을 제시합니다), 애플리케이션에서 규칙을 강제하세요. |
 | 도구가 재현할 수 없는 뷰(`VIEW_NOT_CONVERTED`, `VIEW_UNSUPPORTED_SQL`, `VIEW_REMODELLED_COLUMN`) | 변환된 그대로는 적용에 실패하거나 다른 결과를 돌려줍니다: 적용하기 전에 타깃 DDL을 편집하거나, 적재 후 직접 다시 만드세요. |
-| 트리거, 저장 프로시저와 함수(`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`) | Aurora DSQL은 트리거(PL/pgSQL 트리거 함수 사용)와 SQL·PL/pgSQL 함수·프로시저를 지원하지만, 도구는 이를 마이그레이션하지 않습니다: 타깃에 다시 만들기 전까지는 타깃의 어떤 것도 그 일을 대신하지 않습니다. MySQL의 것은 PL/pgSQL로 다시 작성하고, PostgreSQL의 것은 대개 그 정의로 그대로 다시 만들 수 있습니다. Aurora DSQL의 PL/pgSQL에는 `EXCEPTION` 블록, 명시적 커서, `RAISE LOG`/`DEBUG`가 없으므로(`FOR … IN` 쿼리 루프는 쓸 수 있습니다), 이것이 필요한 로직은 애플리케이션으로 옮기세요. 루틴은 무언가가 호출하기 전에 만들고, 트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 최종 드레인 후 cut over 시점에) 만드세요: 복사된 행에는 소스 트리거가 한 일이 이미 담겨 있으므로, 도구가 행을 쓰는 동안 트리거가 있으면 같은 일을 한 번 더 합니다([§4.4](04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식)). **Drop & reload**나 Schema Conversion의 Replace는 테이블의 트리거도 함께 삭제하니, 그 뒤에 다시 만드세요. |
+| 트리거, 저장 프로시저와 함수(`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`) | Aurora DSQL은 트리거(PL/pgSQL 트리거 함수 사용)와 SQL·PL/pgSQL 함수·프로시저를 지원하지만, 도구는 이를 마이그레이션하지 않습니다: 타깃에 다시 만들기 전까지는 타깃의 어떤 것도 그 일을 대신하지 않습니다. MySQL의 것은 PL/pgSQL로 다시 작성하고, PostgreSQL의 것은 대개 그 정의로 그대로 다시 만들 수 있습니다. Aurora DSQL의 PL/pgSQL에는 `EXCEPTION` 블록, 명시적 커서, `RAISE LOG`/`DEBUG`가 없으므로(`FOR … IN` 쿼리 루프는 쓸 수 있습니다), 이것이 필요한 로직은 애플리케이션으로 옮기세요. 루틴은 무언가가 호출하기 전에 만들고, 트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 최종 드레인 후 cut over 시점에) 만드세요: 복사된 행에는 소스 트리거가 한 일이 이미 담겨 있으므로, 도구가 행을 쓰는 동안 트리거가 있으면 같은 일을 한 번 더 합니다([§4.4](04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식)). **Drop & reload**나 Schema Conversion의 Replace는 테이블의 트리거도 함께 삭제하고 그 확인 창이 트리거와 정의를 알려 주니, 그 뒤에 다시 만드세요. |
 | 그대로 옮겨지지 않는 인덱스(`UNSUPPORTED_INDEX_TYPE`, `PG_INDEX_NOT_PRESERVED`, `EXPRESSION_INDEX`, `TOO_MANY_INDEXES`) | 전문(full-text)·공간·GIN·GiST 검색은 데이터베이스 밖(예: Amazon OpenSearch Service)으로 옮기고, 식 인덱스는 적재 후 다시 만들며(`CREATE INDEX ASYNC`), 보조 인덱스는 테이블당 23개 이하로 유지하세요. |
 
 #### MySQL 전용

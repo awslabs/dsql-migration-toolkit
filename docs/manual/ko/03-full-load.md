@@ -176,6 +176,23 @@ Aurora DSQL은 인덱스를 각각 백그라운드에서 빌드합니다. Full L
 | *UNIQUE index build failed: a constraint is missing* 또는 *Secondary index builds failed* | Aurora DSQL이 인덱스를 빌드하지 못함. 실패한 `UNIQUE` 인덱스는 빠진 제약 | 컷오버 전에, 알림이 알려 주는 원인을 고치고(`UNIQUE`라면 중복 제거), 테이블에 아직 그 인덱스가 있으면 삭제한 뒤 다시 만드세요 |
 | *Secondary indexes not created yet (N table(s))* | 그 테이블들의 인덱스를 제출하기 전에 실행이 끝남(그 도중의 정지나 앱 재시작, 또는 Aurora DSQL 무응답). 빠진 데이터는 없음 | **Retry unfinished tables**: 데이터를 다시 적재하지 않고 인덱스를 제출합니다 |
 
+**타깃 테이블의 트리거.** 도구는 트리거를 만들지 않지만, Aurora DSQL에 직접 만든 트리거는 적재가 쓰는
+행에서 실행됩니다. 복사된 행에는 소스 트리거가 한 일이 이미 담겨 있으므로 트리거가 같은 일을 한 번 더
+하고, 트리거가 바꾼 행은 Validation의 CHECKSUM에서 소스와 일치하지 않게 됩니다. 실행을 확인하는 대화
+상자는 시작하기 전에 체크한 테이블의 트리거를 읽습니다:
+
+- 다시 만들지 않고 적재하는 테이블에서는 적재가 실행시킬 활성 트리거를 하나하나
+  나열하고(*N enabled triggers on tables this load writes*) 각각의 `ALTER TABLE … DISABLE TRIGGER …`
+  구문을 보여 줍니다. 시작하기 전에 Aurora DSQL에서 이 구문을 한 번에 하나씩 실행하고, 적재가 끝나면
+  트리거를 다시 활성화하세요(Full load + CDC라면 CDC의 최종 드레인 후 cut over 시점에. CDC의 쓰기도
+  트리거를 실행시킵니다).
+- 적재가 삭제하고 다시 만드는 테이블(**Drop & reload**, 또는 대화 상자가 다시 만든다고 알려 주는
+  테이블)은 트리거를 잃습니다: 그 트리거를 나열하고(*N triggers are dropped with their tables*) 각각의
+  `CREATE TRIGGER`를 보여 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 드레인 후 cut over
+  시점에) 실행하세요.
+
+페이지 헤더의 **Run**은 컬럼 제외가 없으면 대화 상자를 열지 않지만, 같은 경고를 활동 로그에 남깁니다.
+
 ---
 
 ## 3.5 워터마크 — CDC로의 다리

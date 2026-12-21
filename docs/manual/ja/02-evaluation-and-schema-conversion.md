@@ -322,6 +322,10 @@ PostgreSQL 18 のキーは作成されません (`PG_FK_NOT_ENFORCED`、`PG_FK_P
   **Replace existing objects (destructive)** を選び、**Apply all N generated objects to target**
   をクリックします。Replace は既存の各オブジェクトを削除して作り直すため、
   テーブルはその行を失います: ツールは削除するものを一覧し、**Confirm REPLACE** を求めます。
+  この確認と **Apply to target** の **Replace** の選択は、削除される各テーブルが失う
+  トリガーも示し、それぞれの `CREATE TRIGGER` をコピーできるように表示します:
+  データのロードが終わってから (CDC マイグレーションなら最終ドレインの後、
+  カットオーバー時に) 実行してください。
 - **Apply results** は、各オブジェクトを作成・スキップ・失敗のいずれかとして示します。
   失敗したオブジェクトの DDL を修正し、**Retry failed (N)** をクリックします。
 - **Expand all** の横の **Export report:** **HTML** / **JSON** は、
@@ -642,7 +646,7 @@ Evaluation が報告する検出結果をソースエンジン別にまとめた
 | 通常の列になる生成列 (`GENERATED_COLUMN`) | カットオーバー後は何も値を計算しません: アプリケーションで計算するか、適用する前に式を再追加してください ([変換が代わりに行ってくれること](#変換が代わりに行ってくれること))。PostgreSQL の `STORED` 列は保持されます。 |
 | ソースの `CHECK` 制約 (`CHECK_CONSTRAINT_DROPPED`) | 引き継がれません。Aurora DSQL が受け付けるものはロードの後に 1 つずつ再追加するか (変換の注記がその文を示します)、規則をアプリケーションで強制してください。 |
 | ツールが再現できないビュー (`VIEW_NOT_CONVERTED`、`VIEW_UNSUPPORTED_SQL`、`VIEW_REMODELLED_COLUMN`) | 変換したままでは適用に失敗するか、異なる結果を返します: 適用する前にターゲット DDL を編集するか、ロードの後に手作業で作り直してください。 |
-| トリガー、ストアドプロシージャと関数 (`TRIGGER_UNSUPPORTED`、`PROC_PLPGSQL`) | Aurora DSQL はトリガー (PL/pgSQL のトリガー関数を使用) と SQL・PL/pgSQL の関数・プロシージャをサポートしますが、ツールはこれらを移行しません: ターゲットに作り直すまで、ターゲットではそれが行っていた処理を何も行いません。MySQL のものは PL/pgSQL で書き直し、PostgreSQL のものはたいていその定義からそのまま作り直せます。Aurora DSQL の PL/pgSQL には `EXCEPTION` ブロック、明示的なカーソル、`RAISE LOG`/`DEBUG` がないため (`FOR … IN` のクエリループは使えます)、それらが必要なロジックはアプリケーションへ移します。ルーチンは何かが呼び出す前に作成し、トリガーはデータのロードが終わってから (CDC マイグレーションなら最終ドレインの後、カットオーバー時に) 作成します: コピーされた行にはソースのトリガーが行った処理がすでに反映されているため、ツールが行を書き込んでいる間にトリガーがあると、同じ処理がもう一度行われます ([§4.4](04-cdc-and-dsql-constraints.md#44-sink-がデータパスで-dsql-の制約を処理する方法))。**Drop & reload**、または Schema Conversion の Replace はテーブルのトリガーも削除するため、その後で作り直してください。 |
+| トリガー、ストアドプロシージャと関数 (`TRIGGER_UNSUPPORTED`、`PROC_PLPGSQL`) | Aurora DSQL はトリガー (PL/pgSQL のトリガー関数を使用) と SQL・PL/pgSQL の関数・プロシージャをサポートしますが、ツールはこれらを移行しません: ターゲットに作り直すまで、ターゲットではそれが行っていた処理を何も行いません。MySQL のものは PL/pgSQL で書き直し、PostgreSQL のものはたいていその定義からそのまま作り直せます。Aurora DSQL の PL/pgSQL には `EXCEPTION` ブロック、明示的なカーソル、`RAISE LOG`/`DEBUG` がないため (`FOR … IN` のクエリループは使えます)、それらが必要なロジックはアプリケーションへ移します。ルーチンは何かが呼び出す前に作成し、トリガーはデータのロードが終わってから (CDC マイグレーションなら最終ドレインの後、カットオーバー時に) 作成します: コピーされた行にはソースのトリガーが行った処理がすでに反映されているため、ツールが行を書き込んでいる間にトリガーがあると、同じ処理がもう一度行われます ([§4.4](04-cdc-and-dsql-constraints.md#44-sink-がデータパスで-dsql-の制約を処理する方法))。**Drop & reload**、または Schema Conversion の Replace はテーブルのトリガーも削除し、その確認がトリガーとその定義を示すので、その後で作り直してください。 |
 | そのままの形では引き継がれないインデックス (`UNSUPPORTED_INDEX_TYPE`、`PG_INDEX_NOT_PRESERVED`、`EXPRESSION_INDEX`、`TOO_MANY_INDEXES`) | 全文検索、空間検索、GIN や GiST による検索はデータベースの外 (例: Amazon OpenSearch Service) へ移し、式インデックスはロードの後に作り直し (`CREATE INDEX ASYNC`)、セカンダリインデックスはテーブルあたり 23 個までにしてください。 |
 
 #### MySQL のみ

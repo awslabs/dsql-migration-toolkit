@@ -197,6 +197,25 @@ be running when the run reports done. The Data Migration step shows the builds:
 | *UNIQUE index build failed: a constraint is missing*, or *Secondary index builds failed* | Aurora DSQL could not build the index; a failed `UNIQUE` one is a missing constraint | Fix the cause the notice names (for `UNIQUE`, remove the duplicates), drop the index if the table still lists it, and create it again, before cutting over |
 | *Secondary indexes not created yet (N table(s))* | The run ended before it submitted those tables' indexes (a stop or an app restart during that step, or Aurora DSQL not answering); no data is missing | **Retry unfinished tables**: it submits them without reloading any data |
 
+**Triggers on the target tables.** The tool creates no trigger, but one you create on
+Aurora DSQL fires on the rows the load writes. The copied rows already hold what the
+source's triggers did, so it does that again, and a row it changes no longer matches the
+source in Validation's CHECKSUM. Before a run starts, its dialog reads the triggers on the
+tables you ticked:
+
+- On a table the run loads without recreating it, each enabled trigger the load would fire
+  is listed (*N enabled triggers on tables this load writes*) with its
+  `ALTER TABLE … DISABLE TRIGGER …` statement. Run the statements on Aurora DSQL one at a
+  time before you start, and enable the triggers again after the load (for Full load +
+  CDC, at cut over, after CDC's final drain: CDC's writes fire them too).
+- A table the run drops and recreates (a **Drop & reload**, or any table the dialog says
+  it recreates) loses its triggers: they are listed (*N triggers are dropped with their
+  tables*) with the `CREATE TRIGGER` of each, to run after the load (for Full load + CDC,
+  at cut over, after CDC's final drain).
+
+The page header's **Run**, which opens no dialog when no column is excluded, writes the
+same warning to the activity log.
+
 ---
 
 ## 3.5 The watermark — the bridge to CDC
