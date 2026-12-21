@@ -2858,6 +2858,11 @@ _SESSION_SETTING_ADVICE: dict[str, str] = {
         "Leave it out: a read-only transaction only refuses writes, so the statements run the "
         "same without it."
     ),
+    # A PostgreSQL source's BEGIN / SET ... TRANSACTION [NOT] DEFERRABLE
+    "DEFERRABLE": (
+        "Leave it out: it has an effect only on a SERIALIZABLE READ ONLY transaction, and every "
+        "Aurora DSQL transaction is REPEATABLE READ."
+    ),
     # SET ROLE / SET DEFAULT ROLE (a statement sqlglot keeps as a command)
     "ROLE": (
         "It turns on a MySQL account's roles, and Aurora DSQL has none of MySQL's accounts or "
@@ -2902,6 +2907,172 @@ def _isolation_level(value: Optional[exp.Expression]) -> str:
     if isinstance(value, exp.Literal) and value.is_string:
         return " ".join(value.name.replace("-", " ").upper().split())
     return ""
+
+
+# The parameters Aurora DSQL lets a session SET (its documentation's list, live): it refuses
+# any other (0A000 "setting configuration parameter ... not supported"), with SET LOCAL and TO
+# DEFAULT too. It takes a custom dotted name (myapp.tenant), under dsql. only this one (any
+# other is 42602), and role only with SET LOCAL, in a transaction.
+_DSQL_SETTABLE_PARAMETERS = _DSQL_SESSION_PARAMETERS | frozenset(
+    {
+        "enable_bitmapscan",
+        "enable_hashjoin",
+        "enable_indexonlyscan",
+        "enable_indexscan",
+        "enable_material",
+        "enable_mergejoin",
+        "enable_nestloop",
+        "enable_seqscan",
+        "dsql.enable_batched_nestloop",
+    }
+)
+_DSQL_SETTABLE_LISTED = (
+    "Aurora DSQL lets a session set only search_path, TimeZone, client_encoding, "
+    "application_name, DateStyle, IntervalStyle, extra_float_digits, the planner's enable_* "
+    "settings and a custom name of its own (myapp.x): leave it out."
+)
+_PG_ROLE_NOTE = (
+    "SET ROLE is left as written, and fails on Aurora DSQL, which takes a role only as SET LOCAL "
+    "ROLE inside a transaction (0A000): write SET LOCAL ROLE after each BEGIN, or connect as "
+    "that role with its IAM authentication token."
+)
+_PG_AUTHORIZATION_NOTE = (
+    "SET SESSION AUTHORIZATION is left as written, and fails on Aurora DSQL (0A000): a session "
+    "cannot change its user there. Connect as that role with its IAM authentication token "
+    "instead."
+)
+
+
+def _transaction_modes(text: str) -> "list[str]":
+    """PostgreSQL's transaction modes in ``text`` (ISOLATION LEVEL ..., READ ONLY / READ
+    WRITE, [NOT] DEFERRABLE), in upper case, one per mode: commas between them are optional
+    there."""
+    words = text.upper().replace(",", " ").split()
+    modes: list[str] = []
+    while words:
+        size = 1
+        if words[:2] == ["ISOLATION", "LEVEL"]:
+            size = 4 if words[2:3] in (["READ"], ["REPEATABLE"]) else 3
+        elif words[:1] in (["READ"], ["NOT"]):
+            size = 2
+        modes.append(" ".join(words[:size]))
+        words = words[size:]
+    return modes
+
+
+def _refused_mode_advice(mode: str) -> Optional[str]:
+    """What to do instead of the transaction ``mode`` that Aurora DSQL refuses in BEGIN and SET
+    SESSION CHARACTERISTICS (live: an isolation level other than REPEATABLE READ, [NOT]
+    DEFERRABLE), or None for one it runs."""
+    if mode.endswith("DEFERRABLE"):
+        return _SESSION_SETTING_ADVICE["DEFERRABLE"]
+    level = mode.removeprefix("ISOLATION LEVEL ")
+    if level != mode and level != "REPEATABLE READ":
+        return _isolation_advice(level)
+    return None
+
+
+def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
+    """MANUAL notes (CODE_SESSION_SETTING) on a PostgreSQL source's SET or BEGIN that Aurora
+    DSQL refuses (live), each left as written, with what to do instead: a SET of a parameter
+    outside ``_DSQL_SETTABLE_PARAMETERS`` (a custom dotted name is taken), every SET
+    TRANSACTION, an isolation level other than REPEATABLE READ or [NOT] DEFERRABLE in BEGIN or
+    SET SESSION CHARACTERISTICS, SET ROLE but SET LOCAL ROLE, and SET SESSION AUTHORIZATION.
+    sqlglot keeps a SET whose value is a list (SET search_path TO a, b) as a command, read here
+    by its text. Aurora DSQL runs RESET, which is not flagged."""
+    notes: list[str] = []
+
+    def transaction(modes: "list[str]") -> None:
+        # Refused whatever it sets: a note per mode, as for a MySQL source.
+        head = (
+            f"SET TRANSACTION {', '.join(modes)} is left as written, and fails on Aurora DSQL: "
+            "it refuses every SET TRANSACTION (0A000). "
+        )
+        for mode in modes:
+            if mode.startswith("READ "):
+                notes.append(head + _SESSION_SETTING_ADVICE["ACCESS MODE"])
+            elif mode == "ISOLATION LEVEL REPEATABLE READ":
+                notes.append(head + _SESSION_SETTING_ADVICE["REPEATABLE READ"])
+            else:
+                notes.append(head + (_refused_mode_advice(mode) or "Leave it out."))
+
+    def parameter(name: str, scope: str, value: Optional[exp.Expression]) -> None:
+        if name == "role":
+            if scope != "LOCAL":
+                notes.append(_PG_ROLE_NOTE)
+            return
+        if name == "session_authorization":
+            notes.append(_PG_AUTHORIZATION_NOTE)
+            return
+        if name in _DSQL_SETTABLE_PARAMETERS or ("." in name and not name.startswith("dsql.")):
+            return
+        if name in ("default_transaction_isolation", "transaction_isolation"):
+            advice = _isolation_advice(_isolation_level(value))
+        elif name in ("default_transaction_read_only", "transaction_read_only"):
+            advice = _SESSION_SETTING_ADVICE["ACCESS MODE"]
+        else:
+            advice = _DSQL_REFUSED_PARAMETERS.get(name) or _DSQL_SETTABLE_LISTED
+        refused = (
+            f"Aurora DSQL has no {name} parameter (42602)"
+            if name.startswith("dsql.")
+            else f"Aurora DSQL does not let a session set {name} (0A000)"
+        )
+        notes.append(f"SET {name} is left as written: {refused}. {advice}")
+
+    for statement in tree.find_all(exp.Set):
+        for item in statement.expressions:
+            if not isinstance(item, exp.SetItem):
+                continue
+            if item.text("kind").upper() == "TRANSACTION":
+                transaction(_transaction_modes(", ".join(part.name for part in item.expressions)))
+                continue
+            assignment = item.this
+            variable = assignment.this if isinstance(assignment, exp.EQ) else None
+            if isinstance(variable, exp.Column):
+                name = ".".join(part.name for part in variable.parts).lower()
+                parameter(name, item.text("kind").upper(), assignment.expression)
+    for command in tree.find_all(exp.Command):
+        if command.name.upper() != "SET":
+            continue
+        text = command.text("expression")
+        words = text.upper().split()
+        scope = ""
+        if words[:1] == ["LOCAL"] or (
+            words[:1] == ["SESSION"] and words[1:2] not in (["AUTHORIZATION"], ["CHARACTERISTICS"])
+        ):
+            scope, words = words[0], words[1:]
+        if words[:2] == ["SESSION", "AUTHORIZATION"]:
+            notes.append(_PG_AUTHORIZATION_NOTE)
+        elif words[:4] == ["SESSION", "CHARACTERISTICS", "AS", "TRANSACTION"]:
+            modes = _transaction_modes(" ".join(words[4:]))
+            head = (
+                f"SET SESSION CHARACTERISTICS AS TRANSACTION {', '.join(modes)} is left as "
+                "written, and fails on Aurora DSQL (0A000). "
+            )
+            notes.extend(head + found for found in map(_refused_mode_advice, modes) if found)
+        elif words[:1] == ["TRANSACTION"]:
+            transaction(_transaction_modes(" ".join(words[1:])))
+        elif words[:1] == ["ROLE"]:
+            parameter("role", scope, None)
+        else:
+            # A list value: SET name = a, b / SET name TO a, b.
+            named = re.match(r"\s*(?:(?:LOCAL|SESSION)\s+)?([^\s=]+)\s*(?:=|TO\s)", text, re.I)
+            if named is not None:
+                parameter(named.group(1).strip('"').lower(), scope, None)
+    for begin in tree.find_all(exp.Transaction):
+        modes = _transaction_modes(", ".join(str(mode) for mode in begin.args.get("modes") or []))
+        refused_modes = {
+            mode: advice for mode in modes if (advice := _refused_mode_advice(mode))
+        }
+        head = (
+            f"BEGIN {', '.join(modes)} is left as written, and fails on Aurora DSQL (0A000): "
+            f"write BEGIN without {', '.join(refused_modes)}. "
+        )
+        notes.extend(head + advice for advice in refused_modes.values())
+    return [
+        QueryWarning(code=CODE_SESSION_SETTING, classification=Classification.MANUAL, message=note)
+        for note in dict.fromkeys(notes)
+    ]
 
 
 def _plain_set_value(value: Optional[exp.Expression]) -> bool:
@@ -4223,6 +4394,9 @@ class QueryConverter:
         tree, chain_notes, chained = _rewrite_transaction_chains(tree)
         warnings.extend(chain_notes)
         ignored = [place + sum(1 for c in chained if c < place) for place in ignored]
+        if self._is_postgres:
+            # A SET or BEGIN Aurora DSQL refuses, left as written.
+            warnings.extend(_postgres_session_settings(tree))
 
         if not self._is_postgres:
             # One SET per setting, before any rewrite reads them; a statement after an added

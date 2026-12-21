@@ -1060,7 +1060,8 @@ def test_an_unknown_name_set_alone_may_be_a_routines_variable() -> None:
         "SET client_encoding = 'UTF8'",
         "SET application_name = 'x'",
         "SET search_path = public",
-        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        # (A SET Aurora DSQL refuses -- SET TRANSACTION ... -- is Review needed since
+        # v0.1.597: tests/test_v597_postgresql_session_settings.py.)
     ],
 )
 def test_a_postgresql_sources_set_is_left_as_before(sql) -> None:

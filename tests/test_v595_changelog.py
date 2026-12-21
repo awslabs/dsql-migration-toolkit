@@ -260,10 +260,8 @@ def test_known_issues_drop_what_this_release_fixes(language: str) -> None:
 
 
 def test_the_new_known_issues_still_hold() -> None:
-    # A PostgreSQL-source SET Aurora DSQL refuses is still Automatic.
-    pg_set = _convert("SET session_replication_role = replica", SourceType.POSTGRES)
-    assert pg_set.classification is Classification.AUTO
-    # (MySQL's ! keeping NOT's precedence is fixed in v0.1.597, pinned below.)
+    # (A PostgreSQL-source SET Aurora DSQL refuses is Review needed since v0.1.597, pinned
+    # below; MySQL's ! keeping NOT's precedence is fixed in v0.1.597, pinned below too.)
     # An E'' string continued with \' is still a parse error (the B'' continuation is
     # fixed in v0.1.597: tests/test_v597_continued_strings.py).
     escaped = _convert("SELECT E'a'\n'it\\'s'", SourceType.POSTGRES)
@@ -278,14 +276,18 @@ def test_the_new_known_issues_are_listed(language: str) -> None:
         assert marker in known, (language, marker)
 
 
-def test_a_postgresql_begin_isolation_level_is_still_automatic() -> None:
-    # Aurora DSQL runs every transaction at REPEATABLE READ and refuses another level.
+def test_a_postgresql_set_or_begin_aurora_dsql_refuses_is_review_needed_since_v0_1_597() -> None:
+    # Aurora DSQL runs every transaction at REPEATABLE READ and refuses another level; it
+    # refuses session_replication_role (tests/test_v597_postgresql_session_settings.py).
     for sql in ("BEGIN ISOLATION LEVEL READ COMMITTED",
                 "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED"):
         result = _convert(sql, SourceType.POSTGRES)
         assert result.converted_sql == "BEGIN ISOLATION LEVEL READ COMMITTED", sql
-        assert result.classification is Classification.AUTO, sql
-        assert result.warnings == [], sql
+        assert result.classification is Classification.MANUAL, sql
+        assert [w.code for w in result.warnings] == ["SESSION_SETTING"], sql
+    pg_set = _convert("SET session_replication_role = replica", SourceType.POSTGRES)
+    assert pg_set.converted_sql == "SET session_replication_role = replica"
+    assert [w.code for w in pg_set.warnings] == ["SESSION_SETTING"]
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
