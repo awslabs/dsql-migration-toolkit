@@ -106,8 +106,9 @@ def test_the_outer_join_lock_verdicts_the_bullets_state() -> None:
         "b.x BETWEEN NULL AND 2", "b.x NOT IN (a.y, NULL)", "b.x = 10 / 0",
     ):
         assert _lock_codes(where) == [CODE_ROW_LOCK_REFUSED], where
-    # Known issue: a function the tool does not count, and the null-tolerant ones.
-    for where in ("TRIM(b.s) = 'a'", "COALESCE(b.x, 0) = 0"):
+    # Known issue: the null-tolerant ones. (The functions the tool did not count, TRIM ...,
+    # are counted since v0.1.597: tests/test_v597_row_lock_exists_and_regexp_like.py.)
+    for where in ("COALESCE(b.x, 0) = 0",):
         assert _lock_codes(where) == [CODE_ROW_LOCK_REFUSED], where
 
 

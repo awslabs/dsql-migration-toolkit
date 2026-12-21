@@ -5980,11 +5980,14 @@ def _refused_derived(select: exp.Select, locked: "frozenset[str]") -> "list[str]
 # (DIV(x * 1000000000, NULLIF(y, 0)) * 0.000000001) and its DIV (DIV(x, y)) are written with
 # PostgreSQL's div(numeric, numeric), strict like every built-in numeric function. A NOT
 # inside a value (MySQL's !x = 0, written CAST(NOT (x <> 0) AS INT) = 0) and the bit
-# operators & | # << >> ~ are strict as the arithmetic is (PostgreSQL 16, 2026-12-22). A
-# function neither probe list names is taken as not strict: a wrong "accepted" fails with
-# 0A000, a wrong "refused" only adds a rewrite to SQL that is kept as written. Not COALESCE,
-# NULLIF, CASE, GREATEST, LEAST, CONCAT_WS or IS [NOT] DISTINCT FROM (MySQL's <=>): each can
-# be non-NULL over a NULL.
+# operators & | # << >> ~ are strict as the arithmetic is (PostgreSQL 16, 2026-12-22). So are
+# TRIM / LTRIM / RTRIM, the regular expression match ~ / ~* (REGEXP, REGEXP_LIKE) and DATE_ADD /
+# DATE_SUB, written x + / - INTERVAL ... (live, Aurora DSQL, 2026-12-20 and 2026-12-22: a lock
+# through each was accepted, and through TRIM(NULL) = b.s refused). A function neither probe
+# list names is taken as not strict: a wrong "accepted" fails with 0A000, a wrong "refused"
+# only adds a rewrite to SQL that is kept as written. Not COALESCE, NULLIF, CASE, GREATEST,
+# LEAST, CONCAT_WS, IS [NOT] DISTINCT FROM (MySQL's <=>) or LOCATE with a start (written as a
+# CASE): each can be non-NULL over a NULL.
 _STRICT_VALUES = (
     exp.Paren, exp.Cast, exp.TsOrDsToDate, exp.TsOrDsToTimestamp, exp.Add, exp.Sub, exp.Mul,
     exp.Div, exp.IntDiv, exp.Mod, exp.Neg, exp.DPipe, exp.Lower, exp.Upper, exp.Abs,
@@ -5992,6 +5995,7 @@ _STRICT_VALUES = (
     exp.BitwiseRightShift, exp.BitwiseNot,
     exp.Length, exp.Substring, exp.Extract, exp.Round, exp.EQ, exp.NEQ, exp.GT, exp.GTE,
     exp.LT, exp.LTE, exp.Like, exp.ILike,
+    exp.Trim, exp.RegexpLike, exp.RegexpILike, exp.DateAdd, exp.DateSub,
 )
 # The converter writes MySQL's LENGTH as OCTET_LENGTH(...) and CHAR_LENGTH as LENGTH(...).
 _STRICT_ANONYMOUS = frozenset({"LENGTH", "OCTET_LENGTH"})
@@ -6130,7 +6134,10 @@ def _false_in_where(condition: Optional[exp.Expression], negated: bool = False) 
 
 
 def _strict_rels(
-    condition: Optional[exp.Expression], top: bool = True, negated: bool = False
+    condition: Optional[exp.Expression],
+    top: bool = True,
+    negated: bool = False,
+    sublinks: bool = False,
 ) -> "set[str]":
     """The tables (lowercased qualifiers) a WHERE or ON ``condition`` is never true for when
     their row is NULL -- PostgreSQL's find_nonnullable_rels, narrowed to what is cheap to
@@ -6145,14 +6152,19 @@ def _strict_rels(
     comparison per item and an item is a NULL constant: ``x IN (NULL)`` is ``x = NULL``),
     and IS NOT NULL, IS TRUE, IS FALSE, IN (SELECT ...) and ANY (SELECT ...) only at the
     top level and not negated. The union over an AND at the top level, else the
-    intersection (an OR, or an AND below the top, is NULL only when every arm is). Anything
-    else (COALESCE, NULLIF, CASE, IS NULL, IS NOT TRUE, ALL (SELECT ...), EXISTS, an
-    unqualified column, a value PostgreSQL folds to NULL) counts for no table, so an outer
-    join it reads stays outer."""
+    intersection (an OR, or an AND below the top, is NULL only when every arm is). With
+    ``sublinks`` (a WHERE, or an ON of a join written inner), an EXISTS in the top-level AND,
+    not negated, is the semi-join PostgreSQL's pull_up_sublinks makes of it, which counts
+    for the tables its condition needs (:func:`_exists_rels`). Anything else (COALESCE,
+    NULLIF, CASE, IS NULL, IS NOT TRUE, ALL (SELECT ...), another EXISTS, an unqualified
+    column, a value PostgreSQL folds to NULL) counts for no table, so an outer join it reads
+    stays outer."""
     if isinstance(condition, exp.Paren):
-        return _strict_rels(condition.this, top, negated)
+        return _strict_rels(condition.this, top, negated, sublinks)
     if isinstance(condition, exp.Not):
-        return _strict_rels(condition.this, top, not negated)
+        return _strict_rels(condition.this, top, not negated)  # NOT EXISTS: an anti-join
+    if isinstance(condition, exp.Exists):
+        return _exists_rels(condition) if sublinks and top and not negated else set()
     if isinstance(condition, (exp.And, exp.Or)):
         conjunction = isinstance(condition, exp.And) != negated
         sides = [condition.left, condition.right]
@@ -6163,7 +6175,8 @@ def _strict_rels(
             if (conjunction and len(kept) < 2) or not kept:
                 return set()
             sides = kept
-        rels = [_strict_rels(side, top, negated) for side in sides]
+        keep = sublinks and conjunction and not negated  # an EXISTS under an OR stays put
+        rels = [_strict_rels(side, top, negated, keep) for side in sides]
         return set().union(*rels) if conjunction and top else set.intersection(*rels)
     if isinstance(condition, exp.Is) and isinstance(condition.expression, exp.Null):
         return _strict_value_rels(condition.this) if negated and top else set()  # IS NOT NULL
@@ -6218,6 +6231,47 @@ def _strict_rels(
     return _strict_value_rels(condition)  # a comparison, LIKE, ILIKE
 
 
+def _exists_rels(node: exp.Exists) -> "set[str]":
+    """The outer tables (lowercased qualifiers) the semi-join PostgreSQL makes of ``EXISTS
+    (subquery)`` needs non-NULL: those its WHERE is never true for the NULL row of, less the
+    subquery's own (:func:`_strict_rels`). Only for a subquery PostgreSQL 16 pulls up
+    (simplify_EXISTS_query, convert_EXISTS_sublink_to_join), narrowed to what is cheap to
+    tell: one SELECT over plain tables with a WHERE, and no WITH, aggregate, GROUP BY,
+    DISTINCT, HAVING, window, OFFSET or row lock, a LIMIT only of a positive number, every
+    column of a JOIN's ON qualified by the subquery's own tables, and nothing volatile (RAND,
+    UUID) in its WHERE. Its select list and ORDER BY are dropped there, so an outer column in
+    them does not matter. Else no table (live, Aurora DSQL, 2026-12-22: three shapes PostgreSQL
+    also pulls up -- GROUP BY without an aggregate, DISTINCT, a derived table -- count for
+    none here, a needless rewrite only)."""
+    query = node.this
+    if isinstance(query, exp.Subquery):
+        query = query.this
+    if not isinstance(query, exp.Select) or query.args.get("with_"):
+        return set()
+    if _aggregates_rows(query) or query.args.get("offset") or query.args.get("locks"):
+        return set()
+    limit = query.args.get("limit")
+    if limit is not None:
+        amount = _number(limit.expression)
+        if amount is None or amount <= 0:
+            return set()
+    source = query.args.get("from_")
+    where = query.args.get("where")
+    joins = query.args.get("joins") or []
+    if source is None or where is None:
+        return set()
+    items = [source.this, *(join.this for join in joins)]
+    if not all(isinstance(item, exp.Table) for item in items):
+        return set()
+    own = {(item.alias_or_name or "").lower() for item in items}
+    for join in joins:
+        if any(column.table.lower() not in own for column in join.find_all(exp.Column)):
+            return set()  # an outer (or unqualified) column in its ON: not pulled up
+    if where.find(exp.Rand, exp.Uuid) is not None:
+        return set()
+    return _strict_rels(where.this) - own
+
+
 def _nullable_names(group: _FromItem, upper: "set[str]") -> "set[str]":
     """The names (lowercased) on the nullable side of an outer join in ``group`` (a join:
     its first item, then each JOIN's), and in a parenthesized join inside it, at any depth.
@@ -6240,7 +6294,9 @@ def _nullable_names(group: _FromItem, upper: "set[str]") -> "set[str]":
             )
         elif (side == "LEFT" and upper & right) or (side == "RIGHT" and upper & left):
             side = ""
-        on = _strict_rels(join.args.get("on"))
+        # PostgreSQL pulls an EXISTS up from the ON of a join written inner only (it pulls
+        # up sublinks before it makes an outer join inner).
+        on = _strict_rels(join.args.get("on"), sublinks=not join.side)
         if side == "LEFT":
             nullable |= right
             upper, below = upper, on
@@ -6271,7 +6327,7 @@ def _nullable_sources(select: exp.Select) -> "tuple[list[str], list[str]]":
         return [], []
     names = _item_names(item)
     where = select.args.get("where")
-    nullable = _nullable_names(item, _strict_rels(where.this if where else None))
+    nullable = _nullable_names(item, _strict_rels(where.this if where else None, sublinks=True))
     ctes = _cte_names(select, item)
     names = [name for name in names if name.lower() not in ctes]
     return (
@@ -6287,7 +6343,8 @@ def row_lock_refusal(lock: exp.Lock) -> Optional[str]:
     leaves out a derived table or the nullable side are accepted. An outer join that a WHERE,
     or an inner join's ON, needing its nullable side's row turns into an inner one is
     accepted too -- live-probed 2026-12-19, including through arithmetic and the strict
-    functions listed at :data:`_STRICT_VALUES` (:func:`_strict_rels`). The nullable side of a
+    functions listed at :data:`_STRICT_VALUES` (:func:`_strict_rels`), and through a correlated
+    EXISTS (2026-12-22, :func:`_exists_rels`). The nullable side of a
     parenthesized join (at any depth), a derived table inside one, a LATERAL derived table
     and a derived table with an outer join follow PostgreSQL 16's planner (checked against
     it, not probed live). MySQL takes every one of these; a

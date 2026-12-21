@@ -486,6 +486,41 @@ def _mysql_expression_warnings(
     return warnings
 
 
+def _regexp_match_types(tree: exp.Expression) -> "list[QueryWarning]":
+    """MySQL's ``REGEXP_LIKE(s, pattern, match_type)`` written with its match type, in place:
+    sqlglot keeps the match type but writes ``s ~ pattern``, case-sensitive, without it. A
+    literal made of ``c`` and ``i`` letters is its last letter's (MySQL 8.0): ``i`` is ``s ~*
+    pattern``, ``c`` ``s ~ pattern``; ``''`` is no match type. Any other -- ``m``, ``n``,
+    ``u``, a letter MySQL refuses, NULL, one read at run time -- is written without it, with
+    one MANUAL note per match type naming it."""
+    shown: list[str] = []
+    for node in list(tree.find_all(exp.RegexpLike)):
+        flag = node.args.get("flag")
+        if flag is None:
+            continue
+        node.set("flag", None)  # the tree holds what is written, as the row locks read it
+        letters = flag.name if isinstance(flag, exp.Literal) and flag.is_string else None
+        if letters is not None and set(letters) <= {"c", "i"}:
+            if letters.endswith("i"):
+                node.replace(exp.RegexpILike(this=node.this, expression=node.expression))
+            continue
+        shown.append(flag.sql(dialect="mysql"))
+    return [
+        QueryWarning(
+            code=CODE_MYSQL_SEMANTICS,
+            classification=Classification.MANUAL,
+            message=(
+                f"REGEXP_LIKE() is given the match type {match_type}, which the conversion "
+                "cannot keep: it is written as ~ (case-sensitive) without it, so the statement "
+                "can return other rows on Aurora DSQL. Only a literal match type of 'c' "
+                "(case-sensitive, ~) or 'i' (case-insensitive, ~*) is converted; rewrite this "
+                "match before running it."
+            ),
+        )
+        for match_type in dict.fromkeys(shown)
+    ]
+
+
 # Row locks (Requirement 4.2). Aurora DSQL takes no row locks: it checks a locking clause's
 # rows at COMMIT (optimistic concurrency), so each clause gets one MANUAL note, its parts
 # joined in this order: why it is refused as written (a MySQL source), what the clause does
@@ -4215,6 +4250,8 @@ class QueryConverter:
             # JSON_UNQUOTE that is not over JSON_EXTRACT is reported by its own code above.
             untranslated = [name for name in untranslated if name.upper() != "JSON_UNQUOTE"]
             warnings.extend(_mysql_expression_warnings(untranslated, misformatted, issues))
+            # After the rewrite, which reads a REGEXP_LIKE as one of MySQL's predicates.
+            warnings.extend(_regexp_match_types(tree))
             if mixed_case is not None:
                 warnings.append(mixed_case)
             if mixed_label is not None:

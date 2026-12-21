@@ -731,12 +731,8 @@ def test_mysql_lock_not_refused_when_an_inner_join_on_needs_the_row_through_arit
             "a.y DIV b.x = 1",
             # (b.x = 1) IS NOT TRUE, written NOT (b.x = 1) IS TRUE: true for the NULL row.
             "b.x = 1 IS NOT TRUE",
-            # Strict on Aurora DSQL, but not on the list (the narrowed known issue): the
-            # note is conservative.
-            "TRIM(b.s) = 'a'",
-            "b.s REGEXP '^A'",
-            "DATE_ADD(b.d, INTERVAL 1 DAY) > '2026-01-01'",
-            "EXISTS (SELECT 1 FROM u b2 WHERE b2.id = b.id)",
+            # (TRIM, REGEXP, DATE_ADD and a correlated EXISTS make the join inner since
+            # v0.1.597: tests/test_v597_row_lock_exists_and_regexp_like.py.)
         )),
         # The outer join's own ON never makes it inner (live: 0A000).
         "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id AND b.x + 1 = 2 FOR UPDATE",
