@@ -9,7 +9,7 @@ the code fails here rather than leaving the entry wrong.
 * The entry is the top one, its version is pyproject's, it has its five headings in order,
   its summary is one sentence that says the release fixes known issues of v0.1.595 and
   v0.1.596, each bullet is one line with a bold headline, and the English entry stays within
-  560 words.
+  585 words.
 * Changed: on a migration type with a Full Load step the page header's Start migration /
   Re-run migration opens the Full Load step's Start dialog, and a Drop & reload counts only
   for the run whose dialog confirmed it (CDC only still runs with no dialog, and refuses while
@@ -19,7 +19,9 @@ the code fails here rather than leaving the entry wrong.
 * Fixed: such a table passes the Full Load checks and loads (a GENERATED column so named
   included); the Full Load job's trigger line names as dropped the trigger of an empty table
   recreated for its new key, and Validation names the triggers on a table whose CHECKSUM
-  differs while its row counts match (v0.1.596's known issues); the Query Converter's MySQL
+  differs while its row counts match (v0.1.596's known issues); for a Full load only table
+  whose CHECKSUM alone differs, How to recover gives Reload specific tables with Drop & reload,
+  not the backfill (an append cannot repair a changed row); the Query Converter's MySQL
   rewrites (and its MySQL bit-value and hexadecimal literals, now Review needed),
   PostgreSQL-source grading (PostgreSQL 16's 0x, 0o and underscore numbers included) and
   outer-join row locks, the PostgreSQL CDC check's array of a domain and the KMS denial
@@ -159,7 +161,7 @@ def test_each_bullet_is_one_line_with_a_bold_headline(language: str) -> None:
 
 
 def test_the_english_entry_stays_within_its_word_budget() -> None:
-    assert len(_entry("en").split()) <= 560
+    assert len(_entry("en").split()) <= 585
 
 
 # -- 1. Changed: the page header's run opens the Full Load dialog --------------------------
@@ -392,9 +394,46 @@ _ROW_COUNTS_MATCH = {"en": "row counts match", "ko": "행 수는 같고", "ja": 
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_validation_bullet(language: str) -> None:
-    bullet = _bullet(_section(language, _FIXED), "CHECKSUM")
+    bullet = _bullet(_section(language, _FIXED), "- **Validation")
     assert "Validation" in bullet and "Aurora DSQL" in bullet, language
     assert _ROW_COUNTS_MATCH[language] in bullet, language
+
+
+def test_how_to_recover_gives_drop_and_reload_for_a_full_load_only_checksum_only_table() -> None:
+    # Full load only: a table whose CHECKSUM alone differs (its row counts match) got the
+    # backfill, an append that keeps every row already on the target.
+    from tests.test_v597_recovery_checksum_only import (
+        _BACKFILL_HEADER,
+        _BACKFILL_STEP,
+        _CHECKSUM_ONLY,
+        _HEADER,
+        _MISSING_ONLY,
+        _card,
+        _steps,
+    )
+
+    ui = _card(_CHECKSUM_ONLY, migration_type=MigrationType.FULL_LOAD_ONLY)
+    assert _HEADER in ui.body() and _BACKFILL_HEADER not in ui.body()
+    assert "'Reload specific tables…'" in _steps(ui)[1]
+    assert "choose 'Drop & reload'" in _steps(ui)[1]
+    # Missing rows alone keep the backfill; a CDC type's card is a Drop & reload already.
+    missing = _card(_MISSING_ONLY, migration_type=MigrationType.FULL_LOAD_ONLY)
+    assert _BACKFILL_STEP in " ".join(_steps(missing))
+    cdc = _card(_CHECKSUM_ONLY, migration_type=MigrationType.FULL_LOAD_AND_CDC)
+    assert _HEADER not in cdc.body() and "choose 'Drop & reload'" in " ".join(_steps(cdc))
+
+
+_CHECKSUM_ALONE = {"en": "CHECKSUM alone differs", "ko": "CHECKSUM만 다른",
+                   "ja": "CHECKSUM だけが異なる"}
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_how_to_recover_bullet(language: str) -> None:
+    bullet = _bullet(_section(language, _FIXED), "How to recover")
+    assert bullet.startswith("- **How to recover"), language
+    assert _CHECKSUM_ALONE[language] in bullet, language
+    assert "Full load only" in bullet and "Drop & reload" in bullet, language
+    assert "backfill" in bullet, language
 
 
 # -- 5. Fixed: the Query Converter (v0.1.595's known issues) --------------------------------

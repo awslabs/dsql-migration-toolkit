@@ -148,8 +148,8 @@ exposing data. The report is **exportable**, so you can attach it to a cut-over 
   Validation; the reload drops the trigger, so re-create it after the load (for CDC, at cut
   over after the final drain). With CDC only and no Full Load record in this session there
   is no table to reload: follow **How to recover** below, whose **Drop & reload** drops the
-  trigger too. Otherwise **How to recover** gives a re-run of every table instead, which for
-  Full load only appends and keeps the changed rows.
+  trigger too. Otherwise **How to recover** gives the same reload for Full load only, and a
+  re-run of every table choosing **Drop & reload** for a CDC migration.
 
 > **Rule of thumb:** if the only differences are explained by drift, intentional
 > quarantine (oversized values), or not-yet-converged CDC, the migration is sound. Any
@@ -163,7 +163,7 @@ click-path:
 |---|---|
 | **Full load + CDC** or **CDC only**, and the CDC stack has **streamed** (stopped after a Start, its connectors in place, or a Start CloudFormation rolled back) or its CDC state has not been read yet (after an app restart, until the Data Migration step reads it) | Stop CDC if it is running → **Delete CDC infrastructure** and deploy it again → **Re-run Full Load** (**Re-run all tables** when some failed) choosing **Drop & reload** → **Start CDC**, which starts from the new Full Load's start point → **Re-run validation**. With CDC only, a step after the redeploy sets the migration type to Full load + CDC, which has the Full Load step. New topics come first because the Full Load step refuses a new start point on such a stack until the infrastructure is deployed again ([Chapter 3 §3.5](03-full-load.md#35-the-watermark--the-bridge-to-cdc)): a resume after a Full Load that took a new start point is **not** gapless. |
 | The CDC stack never streamed | The same without Stop CDC and the redeploy (with CDC only, switch the migration type to Full load + CDC first). The re-run is a **Drop & reload** here too, because CDC starts from its new start point and an append would keep rows older than it. |
-| **Full load only** | *Re-run Full Load to backfill the gap*, then **Re-run validation**; there is no CDC step. |
+| **Full load only** | *Re-run Full Load to backfill the gap*, then **Re-run validation**; there is no CDC step. When a table's row counts match but its CHECKSUM differs, an append cannot repair its changed rows, so the card is *Reload with Drop & reload — a backfill cannot repair a changed row*: **Reload specific tables** for that table (and any table with missing rows), choosing **Drop & reload**, then **Re-run validation**. |
 | One table | **Drop & reload** of specific tables (CDC stopped) keeps the **original** start point, so the per-table way forward in 5.5–5.7 is never gated. |
 | *The target holds rows the source does not — a delete never landed* | A re-run only adds rows, so the card names that per-table reload (**Reload specific tables**, with CDC stopped, choosing **Drop & reload**; with CDC only, after switching the migration type to Full load + CDC). With CDC only and no Full Load record in this session there is no table to reload, so it names a new Full Load start point instead (the first row's steps, from Stop CDC to **Start CDC**). |
 | A table not matched only because its orphan check could not run | None of these steps: its comparison matched, so the card says there is nothing to backfill and points to **Orphan records** (5.3). |

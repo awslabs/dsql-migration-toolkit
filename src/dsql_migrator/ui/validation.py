@@ -764,6 +764,10 @@ class ValidationSummary:
     # Whether every one of those had its CHECKSUM compared (and matched): a fast sweep skips
     # it for a table whose row counts agree, so the recovery notice names only what ran.
     orphan_check_only_checksummed: bool = False
+    # Tables compared whose row counts match and whose CHECKSUM differs: rows on the target
+    # hold other values than the source's, which an append (it adds missing rows and keeps
+    # every row already there) cannot repair -- a Drop & reload of the table does.
+    checksum_only_tables: tuple[str, ...] = ()
 
     @property
     def reconcile_inapplicable_for_all(self) -> bool:
@@ -927,6 +931,11 @@ def summarize_validation(report: ValidationReport) -> ValidationSummary:
         orphan_check_only_tables=tuple(item.table for item in orphan_only),
         orphan_check_only_checksummed=bool(orphan_only)
         and all(item.checksum_match for item in orphan_only),
+        checksum_only_tables=tuple(
+            item.table
+            for item in report.items
+            if item.error is None and item.row_count_match and item.checksum_match is False
+        ),
         **_proof_summary(report),
     )
 
@@ -5857,7 +5866,9 @@ def _render_recovery_section(
     reload too (rule E): CDC then starts from the new start point, and an append would keep
     rows older than it. ``migration_type`` (``None``: read as Full load + CDC): Full load
     only has no CDC phase, so its path is the re-run and the re-validate alone (its re-run
-    is not gated); CDC only has no Full Load step, so its path switches the type first.
+    is not gated), and where a table's row counts match but its CHECKSUM differs
+    (``checksum_only_tables``), which that append cannot repair, Reload specific tables with
+    Drop & reload instead; CDC only has no Full Load step, so its path switches the type first.
     ``full_load_record``: the session holds a Full Load job record (:func:`_has_full_load_record`)
     -- without one, CDC only has no table to reload on its own (no Reload specific tables),
     so its extra-row remedy is a new Full Load start point, behind new CDC topics.
@@ -6008,6 +6019,35 @@ def _render_recovery_section(
                     "the activity log if you are unsure which applies. "
                     + clear
                 ),
+            )
+        elif full_load_only and summary.checksum_only_tables:
+            # A table whose row counts match and whose CHECKSUM differs holds changed rows,
+            # which the backfill below cannot repair: its re-run appends, adding missing rows
+            # and keeping every row already on the target. A Drop & reload of the table
+            # rebuilds it (and fills the missing rows of any table ticked with it). A CDC
+            # type's re-runs below are a Drop & reload already.
+            changed = list(summary.checksum_only_tables)
+            one = len(changed) == 1
+            its = "its" if one else "their"
+            render_notice(
+                ui,
+                tone="info",
+                header="Reload with Drop & reload — a backfill cannot repair a changed row",
+                body=(
+                    f"{bounded_table_names(changed)}: {its} row counts match, but {its} "
+                    "CHECKSUM differs, so rows on the target hold other values than the "
+                    "source's. A re-run that appends only adds missing rows and keeps every "
+                    "row already on the target, so it cannot repair a changed row. Drop & "
+                    "reload drops the table and rebuilds it from the source."
+                ),
+            )
+            steps = (
+                "Go to the Data Migration step (left nav).",
+                "In the Full Load sub-step, click 'Reload specific tables…', tick "
+                f"{'that table' if one else 'those tables'} and any table with missing "
+                "rows, and choose 'Drop & reload': each ticked table is dropped and rebuilt "
+                "from the source.",
+                "Come back here and click Re-run validation to confirm a clean match.",
             )
         elif new_topics_first:
             # G25 (decision A): the backfill is a Full Load with a new start point, and this

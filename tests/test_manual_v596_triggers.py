@@ -24,8 +24,9 @@
   trigger row says the confirmation names them.
 * Section 5.4 has a bullet for a CHECKSUM difference on a table with a trigger. (v0.1.597:
   Validation names such triggers, and the bullet says so; its text pin moved to
-  tests/test_manual_v597.py.) The fact pin below stays: How to recover gives a re-run of
-  every table for such a mismatch (an append for Full load only), which the bullet says.
+  tests/test_manual_v597.py.) The fact pin below stays: How to recover gives Full load only
+  the bullet's per-table Drop & reload for such a mismatch (v0.1.597: it gave an append),
+  and a CDC type a Drop & reload of every table, which the bullet says.
 * (step 10) Section 10.3's runbooks point to the Cut over blocks: *Before you repoint:
   re-create triggers and routines* (each trigger and routine Evaluation found) and its
   **Check Aurora DSQL**, shown only when Evaluation found a trigger, or a routine other than
@@ -414,23 +415,26 @@ def test_chapter_2_says_the_replace_confirmation_names_the_dropped_triggers(lang
 # -- Section 5.4 ----------------------------------------------------------------------------
 
 @pytest.mark.parametrize("mtype", ["full_load_only", "full_load_and_cdc"])
-def test_fact_how_to_recover_re_runs_every_table_for_a_row_a_trigger_changed(mtype) -> None:
+def test_fact_how_to_recover_reloads_a_row_a_trigger_changed_with_drop_and_reload(mtype) -> None:
     # What section 5.4's bullet says of the card: a row a trigger changed matches in count and
-    # key (no extra target row), so the card's route is a re-run of every table -- for Full
-    # load only the Start/Re-run backfill (an append), for a CDC type whose stack streamed a
-    # new start point -- never the per-table Reload specific tables the bullet gives.
+    # key (no extra target row), so for Full load only the card gives the bullet's own
+    # Reload specific tables with Drop & reload (v0.1.597: it gave the Start/Re-run backfill,
+    # an append that kept the changed rows), and for a CDC type whose stack streamed a re-run
+    # of every table from a new start point, choosing Drop & reload.
     from dsql_migrator.ui.data_migration import MigrationType
-    from tests.test_g25_fl_r7 import _runbook, _steps
+    from tests.test_v597_recovery_checksum_only import _CHECKSUM_ONLY, _card, _steps
 
     mt = MigrationType(mtype)
-    ui = _runbook(migration_type=mt, cdc_stack_streamed=mt is not MigrationType.FULL_LOAD_ONLY)
+    ui = _card(_CHECKSUM_ONLY, migration_type=mt,
+               cdc_stack_streamed=mt is not MigrationType.FULL_LOAD_ONLY)
     joined = " ".join(_steps(ui))
-    assert "Reload specific tables" not in " ".join(ui.texts)
+    assert "click Start/Re-run to backfill the missing rows" not in joined
     if mt is MigrationType.FULL_LOAD_ONLY:
-        assert "click Start/Re-run to backfill the missing rows" in joined
-        assert "Drop & reload" not in joined
+        assert "click 'Reload specific tables…'" in joined
+        assert "choose 'Drop & reload'" in joined
     else:
-        assert "Delete CDC infrastructure" in joined
+        assert "Reload specific tables" not in " ".join(ui.texts)
+        assert "Delete CDC infrastructure" in joined and "choose 'Drop & reload'" in joined
         assert "every selected table is reloaded from a new start point" in joined
 
 

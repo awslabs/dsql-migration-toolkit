@@ -19,6 +19,7 @@ This release makes the page header's Start migration open the Full Load dialog, 
 - **A MySQL table with a database, table or column name over 63 bytes passes the Full Load checks and loads.**
 - **Full Load's activity-log warning names as dropped the trigger of an empty table recreated for its new key.**
 - **Validation names the Aurora DSQL triggers on a table whose CHECKSUM differs while its row counts match.**
+- **How to recover gives Drop & reload for a Full load only table whose CHECKSUM alone differs,** which a backfill cannot repair.
 - **Query Converter, MySQL:** `!`, bit operators, comparison chains, `REGEXP_LIKE` and a boolean stored as text keep MySQL's reading, a `SET` of several settings is split, an edited `TINYINT(1)` is read as its new type, a string after a JSON path is an alias, and a `b'...'`, `x'...'` or `0x` literal is Review needed.
 - **Query Converter, PostgreSQL source:** a `SET` or `BEGIN` Aurora DSQL refuses, a bit string and a `0x1F`, `0o17` or `1_000` number are Review needed; continued `N'...'`, `B'...'` and `X'...'` strings are joined.
 - **Query Converter, row locks:** a MySQL outer-join lock through `TRIM`, `REGEXP`, `DATE_ADD` or a correlated `EXISTS` is no longer falsely refused.

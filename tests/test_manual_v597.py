@@ -9,7 +9,10 @@
   names the triggers Aurora DSQL has on it, with what to do; with CDC only, switch the
   migration type to Full load + CDC before the reload, and with CDC only and no Full Load
   record follow How to recover (it used to say only "reload that table on the Full Load
-  step", which CDC only does not have).
+  step", which CDC only does not have); otherwise How to recover gives the same reload for
+  Full load only (it used to say an append that keeps the changed rows).
+* Section 5.4's How to recover table: for Full load only, a table whose row counts match but
+  whose CHECKSUM differs gets Reload specific tables, choosing Drop & reload.
 * Chapter 6: Deploy CDC infrastructure, Start CDC and Retry CDC refuse, before anything is
   created, a MySQL table whose database, table or a column CDC sends has a name over 63
   bytes, and Evaluation and Schema Conversion say so first.
@@ -120,8 +123,8 @@ _CHECKSUM_BULLET = {
     "Validation; the reload drops the trigger, so re-create it after the load (for CDC, at cut "
     "over after the final drain). With CDC only and no Full Load record in this session there "
     "is no table to reload: follow **How to recover** below, whose **Drop & reload** drops the "
-    "trigger too. Otherwise **How to recover** gives a re-run of every table instead, which for "
-    "Full load only appends and keeps the changed rows.",
+    "trigger too. Otherwise **How to recover** gives the same reload for Full load only, and a "
+    "re-run of every table choosing **Drop & reload** for a CDC migration.",
     "ko": "Aurora DSQL에 트리거가 있는 테이블의 CHECKSUM 차이: 적재나 CDC가 쓰는 동안 활성화되어 "
     "있던 트리거가 복사된 행을 바꿨을 수 있습니다. 그 테이블의 행 수가 일치하면 Validation이 "
     "Aurora DSQL에 있는 그 테이블의 트리거를 할 일과 함께 알려 줍니다. Full Load 단계에서 그 "
@@ -131,8 +134,8 @@ _CHECKSUM_BULLET = {
     "실행하세요. 다시 적재하면 트리거가 삭제되므로, 적재가 끝난 뒤에(CDC라면 최종 드레인 후 cut "
     "over 시점에) 트리거를 다시 만드세요. CDC only이고 이 세션에 Full Load 기록이 없으면 다시 "
     "적재할 테이블이 없으므로, 아래 **How to recover**를 따르세요. 그 **Drop & reload**도 "
-    "트리거를 삭제합니다. 그 밖의 경우 **How to recover**는 대신 모든 테이블을 다시 실행하는 "
-    "경로를 안내하며, Full load only에서는 그 재실행이 append라서 바뀐 행이 그대로 남습니다.",
+    "트리거를 삭제합니다. 그 밖의 경우 **How to recover**는 Full load only에서는 같은 다시 적재를, "
+    "CDC 마이그레이션에서는 모든 테이블을 **Drop & reload**로 다시 실행하는 경로를 안내합니다.",
     "ja": "Aurora DSQL にトリガーがあるテーブルの CHECKSUM の差異: ロードまたは CDC の書き込み中に"
     "有効だったトリガーが、コピーされた行を変更した可能性があります。そのテーブルの行数が一致"
     "していれば、Validation は Aurora DSQL にあるそのテーブルのトリガーを、すべきことと合わせて"
@@ -143,8 +146,8 @@ _CHECKSUM_BULLET = {
     "（CDC ならカットオーバー時、最終ドレインの後に）作り直してください。CDC only でこのセッション"
     "に Full Load の記録がない場合は再ロードするテーブルがないため、下の **How to recover** に"
     "従ってください。その **Drop & reload** もトリガーを削除します。それ以外の場合、**How to "
-    "recover** は代わりにすべてのテーブルの再実行を示し、Full load only ではその再実行が append "
-    "なので、変更された行はそのまま残ります。",
+    "recover** は、Full load only では同じ再ロードを、CDC 移行ではすべてのテーブルを **Drop & "
+    "reload** で再実行する手順を示します。",
 }
 # The bullet before it, and the rule of thumb after the bullets.
 _SURPLUS = {"en": "A **target surplus**", "ko": "**타깃 잉여**", "ja": "**ターゲット超過**"}
@@ -206,6 +209,66 @@ def test_fact_validation_names_the_triggers_with_what_to_do_for_the_migration_ty
     # Only a table whose row counts match and whose CHECKSUM differs gets the line.
     source = inspect.getsource(validation)
     assert source.count("item.checksum_match is False and item.row_count_match") >= 2
+
+
+# -- Section 5.4: How to recover, a Full load only table whose CHECKSUM alone differs --------
+
+_FULL_LOAD_ONLY_ROW = {
+    "en": "When a table's row counts match but its CHECKSUM differs, an append cannot repair its "
+    "changed rows, so the card is *Reload with Drop & reload — a backfill cannot repair a changed "
+    "row*: **Reload specific tables** for that table (and any table with missing rows), choosing "
+    "**Drop & reload**, then **Re-run validation**.",
+    "ko": "테이블의 행 수가 일치하는데 CHECKSUM이 다르면 append로는 바뀐 행을 고칠 수 없으므로, 카드는 "
+    "*Reload with Drop & reload — a backfill cannot repair a changed row*를 보여 줍니다: 그 "
+    "테이블(과 행이 빠진 테이블)을 **Reload specific tables**에서 **Drop & reload**로 다시 적재한 뒤 "
+    "**Re-run validation**.",
+    "ja": "テーブルの行数が一致していても CHECKSUM が異なる場合、append では変更された行を直せない"
+    "ため、カードは *Reload with Drop & reload — a backfill cannot repair a changed row* を示します: "
+    "そのテーブル（と行が欠けたテーブル）を **Reload specific tables** で **Drop & reload** を選んで"
+    "再ロードし、次に **Re-run validation**。",
+}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_5_4_says_how_to_recover_reloads_a_full_load_only_table_whose_checksum_alone_differs(
+    lang: str,
+) -> None:
+    text = (MANUAL / lang / "05-validation.md").read_text(encoding="utf-8")
+    section = text.split("## 5.4", 1)[1].split("## 5.5", 1)[0]
+    (row,) = [line for line in section.splitlines() if line.startswith("| **Full load only** |")]
+    assert _has(lang, _flat(lang, row), _FULL_LOAD_ONLY_ROW[lang]), (lang, row[-300:])
+    # The missing-rows backfill stays the row's first route.
+    flat = _flat(lang, row)
+    backfill, reload = (
+        _flat(lang, phrase)
+        for phrase in ("*Re-run Full Load to backfill the gap*", "**Reload specific tables**")
+    )
+    assert flat.index(backfill) < flat.index(reload), lang
+
+
+def test_fact_how_to_recover_reloads_a_full_load_only_table_whose_checksum_alone_differs():
+    from dsql_migrator.ui.data_migration import MigrationType
+    from tests.test_v597_recovery_checksum_only import (
+        _BACKFILL_HEADER,
+        _CHECKSUM_ONLY,
+        _HEADER,
+        _MISSING_ONLY,
+        _card,
+        _steps,
+    )
+
+    # The row's card header, its per-table reload with Drop & reload (the changed table and
+    # any table with missing rows), then Re-run validation; missing rows alone keep the
+    # backfill.
+    flo = MigrationType.FULL_LOAD_ONLY
+    assert _HEADER == "Reload with Drop & reload — a backfill cannot repair a changed row"
+    ui = _card(_CHECKSUM_ONLY, migration_type=flo)
+    assert _HEADER in ui.body()
+    steps = _steps(ui)
+    assert "'Reload specific tables…'" in steps[1] and "any table with missing rows" in steps[1]
+    assert "choose 'Drop & reload'" in steps[1]
+    assert steps[-1].startswith("Come back here and click Re-run validation")
+    assert _BACKFILL_HEADER in _card(_MISSING_ONLY, migration_type=flo).body()
 
 
 # -- Chapter 6: names over 63 bytes and CDC --------------------------------------------------
