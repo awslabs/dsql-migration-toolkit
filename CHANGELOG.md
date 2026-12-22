@@ -11,16 +11,16 @@ This release makes the page header's Start migration open the Full Load dialog, 
 
 ### Changed
 
-- **The page header's Start migration / Re-run migration opens the Full Load dialog (not in CDC only),** so no earlier Drop & reload carries over, even a cancelled one.
+- **The page header's Start migration / Re-run migration opens the Full Load dialog (not in CDC only),** so no earlier Drop & reload carries over, even a cancelled one; in CDC only it refuses while column exclusions are in play or a table read in parts awaits CDC's replay.
 - **Start CDC refuses a MySQL table with a name over 63 bytes that CDC sends** (the sink could store its values changed): shorten the name on the source, or use Full load only.
 
 ### Fixed
 
 - **A MySQL table with a database, table or column name over 63 bytes passes the Full Load checks and loads.**
 - **Full Load's activity-log warning names as dropped the trigger of an empty table recreated for its new key.**
-- **Validation names the Aurora DSQL triggers on a table whose CHECKSUM differs.**
-- **Query Converter, MySQL:** `!`, bit operators and comparison chains keep MySQL's reading, a `SET` of several settings is split, an edited `TINYINT(1)` is read as its new type, `REGEXP_LIKE` keeps its match type, and a string after a JSON path is an alias.
-- **Query Converter, PostgreSQL source:** a `SET` or `BEGIN` Aurora DSQL refuses and a bit string are Review needed; continued `N'...'`, `B'...'` and `X'...'` strings are joined.
+- **Validation names the Aurora DSQL triggers on a table whose CHECKSUM differs while its row counts match.**
+- **Query Converter, MySQL:** `!`, bit operators and comparison chains keep MySQL's reading, a `SET` of several settings is split, an edited `TINYINT(1)` is read as its new type, `REGEXP_LIKE` keeps its match type, a string after a JSON path is an alias, and a `b'...'`, `x'...'` or `0x` literal is Review needed.
+- **Query Converter, PostgreSQL source:** a `SET` or `BEGIN` Aurora DSQL refuses, a bit string and a `0x1F`, `0o17` or `1_000` number are Review needed; continued `N'...'`, `B'...'` and `X'...'` strings are joined.
 - **Query Converter, row locks:** a MySQL outer-join lock through `TRIM`, `REGEXP`, `DATE_ADD` or a correlated `EXISTS` is no longer falsely refused.
 - **Data Migration's PostgreSQL CDC check names an array of a domain, which CDC leaves out.**
 - **A KMS denial on the CDC source secret now says what the key needs.**
@@ -29,6 +29,7 @@ This release makes the page header's Start migration open the Full Load dialog, 
 
 - **A column named over 63 bytes in a changed key, or referenced by a foreign key, can refuse an append or fail the foreign-key pass:** shorten the name on the source.
 - **MySQL computes bit operators in unsigned 64 bits, Aurora DSQL in a signed type:** with `~`, a negative operand or a large shift the result can differ.
+- **A case-insensitive `REGEXP_LIKE` can miss a match MySQL finds:** MySQL also matches `ß` to `ss` and the Kelvin sign to `k`.
 - **Still:** a view's trigger a Replace or Drop & reload drops unlisted, Check Aurora DSQL's limits (§10.3), a PostgreSQL source trigger's state, an `inet` key held as `text`, an upper-case reserved word before Evaluation, a bare-`varchar` domain, MySQL 5.7's bare-condition rounding, an `E'...'` string continued with `\'`, and the CDC check's inner-domain `NOT NULL`.
 
 ### Documentation

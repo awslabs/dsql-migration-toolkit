@@ -11,16 +11,16 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 ### 変更
 
-- **ページヘッダーの Start migration / Re-run migration は Full Load のダイアログを開くようになりました (CDC only を除く):** そのため、前のダイアログの Drop & reload は、キャンセルしたものでも引き継がれません。
+- **ページヘッダーの Start migration / Re-run migration は Full Load のダイアログを開くようになりました (CDC only を除く):** そのため、前のダイアログの Drop & reload は、キャンセルしたものでも引き継がれず、CDC only では、列の除外が関わる間、または分割して読んだテーブルがまだ CDC の再生を待つ間は、実行を拒否します。
 - **Start CDC は、CDC が送る名前が 63 バイトを超える MySQL のテーブルを拒否します** (シンクがその値を変えて保存することがあるため): ソースで名前を短くするか、Full load only を使ってください。
 
 ### 修正
 
 - **データベース、テーブル、列の名前が 63 バイトを超える MySQL のテーブルが、Full Load のチェックを通り、ロードされるようになりました。**
 - **Full Load のアクティビティログの警告は、新しいキーのために作り直す空のテーブルのトリガーを、削除されるものとして示すようになりました。**
-- **Validation は、CHECKSUM が異なるテーブルにある Aurora DSQL のトリガーを示すようになりました。**
-- **Query Converter、MySQL:** `!`、ビット演算子、比較の連鎖は MySQL の読み方のまま書かれ、複数の設定をまとめた `SET` は分割され、編集した `TINYINT(1)` は新しい型として読まれ、`REGEXP_LIKE` は一致の種類を保ち、JSON パスの後の文字列は別名になります。
-- **Query Converter、PostgreSQL のソース:** Aurora DSQL が拒否する `SET` や `BEGIN` とビット文字列は Review needed になり、次の行に続く `N'...'`、`B'...'`、`X'...'` の文字列は 1 つにまとめられます。
+- **Validation は、行数が同じで CHECKSUM が異なるテーブルにある Aurora DSQL のトリガーを示すようになりました。**
+- **Query Converter、MySQL:** `!`、ビット演算子、比較の連鎖は MySQL の読み方のまま書かれ、複数の設定をまとめた `SET` は分割され、編集した `TINYINT(1)` は新しい型として読まれ、`REGEXP_LIKE` は一致の種類を保ち、JSON パスの後の文字列は別名になり、`b'...'`、`x'...'`、`0x` のリテラルは Review needed になります。
+- **Query Converter、PostgreSQL のソース:** Aurora DSQL が拒否する `SET` や `BEGIN`、ビット文字列、`0x1F`、`0o17`、`1_000` のような数値は Review needed になり、次の行に続く `N'...'`、`B'...'`、`X'...'` の文字列は 1 つにまとめられます。
 - **Query Converter、行ロック:** `TRIM`、`REGEXP`、`DATE_ADD`、相関のある `EXISTS` を通る MySQL の外部結合のロックは、誤って拒否されなくなりました。
 - **Data Migration の PostgreSQL の CDC のチェックは、CDC が外す domain の配列を示すようになりました。**
 - **CDC のソースシークレットで KMS が拒否したとき、キーに何が必要かを示すようになりました。**
@@ -29,6 +29,7 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 - **変更したキーにある列や外部キーが参照する列の名前が 63 バイトを超えると、Append が拒否されるか、外部キーの段階が失敗することがあります:** ソースで名前を短くしてください。
 - **MySQL はビット演算を符号なし 64 ビットで、Aurora DSQL は符号付きの型で計算します:** `~`、負の被演算子、大きなシフトでは結果が異なることがあります。
+- **大文字と小文字を区別しない `REGEXP_LIKE` は、MySQL が見つける一致を見逃すことがあります:** MySQL は `ß` を `ss` に、ケルビン記号を `k` にも一致させます。
 - **引き続き:** Replace や Drop & reload が一覧せずに削除するビューのトリガー、Check Aurora DSQL の制限 (§10.3)、PostgreSQL のソースのトリガーの状態、`text` として保存した `inet` のキー、Evaluation の前の大文字の予約語、長さのない `varchar` を基にした domain、MySQL 5.7 の値だけの条件の丸め、`\'` で続く `E'...'` の文字列、CDC のチェックの内側の domain の `NOT NULL`。
 
 ### ドキュメント

@@ -9,21 +9,25 @@ the code fails here rather than leaving the entry wrong.
 * The entry is the top one, its version is pyproject's, it has its five headings in order,
   its summary is one sentence that says the release fixes known issues of v0.1.595 and
   v0.1.596, each bullet is one line with a bold headline, and the English entry stays within
-  520 words.
+  560 words.
 * Changed: on a migration type with a Full Load step the page header's Start migration /
   Re-run migration opens the Full Load step's Start dialog, and a Drop & reload counts only
-  for the run whose dialog confirmed it (CDC only still runs with no dialog); Start CDC and
+  for the run whose dialog confirmed it (CDC only still runs with no dialog, and refuses while
+  column exclusions are in play or a table read in parts awaits CDC's replay); Start CDC and
   Retry CDC refuse a MySQL table with a database, table or sent column name over 63 bytes.
 * Fixed: such a table passes the Full Load checks and loads (a GENERATED column so named
   included); the Full Load job's trigger line names as dropped the trigger of an empty table
   recreated for its new key, and Validation names the triggers on a table whose CHECKSUM
-  differs (v0.1.596's known issues); the Query Converter's MySQL rewrites, PostgreSQL-source
-  grading and outer-join row locks, the PostgreSQL CDC check's array of a domain and the KMS
-  denial (v0.1.595's known issues, with the facts its pins held moved here from
+  differs while its row counts match (v0.1.596's known issues); the Query Converter's MySQL
+  rewrites (and its MySQL bit-value and hexadecimal literals, now Review needed),
+  PostgreSQL-source grading (PostgreSQL 16's 0x, 0o and underscore numbers included) and
+  outer-join row locks, the PostgreSQL CDC check's array of a domain and the KMS denial
+  (v0.1.595's known issues, with the facts its pins held moved here from
   tests/test_v595_changelog.py and tests/test_v596_changelog.py).
 * Known issues: the lines this release fixes are gone; a long column in a changed key or a
-  referenced key, MySQL's unsigned bit results and every item the Still line names still
-  hold in the code.
+  referenced key, MySQL's unsigned bit results, a case-insensitive REGEXP_LIKE over an A-Z
+  pattern (Automatic, while MySQL also matches the letters it folds onto A-Z) and every item
+  the Still line names still hold in the code.
 * Documentation: each manual section the bullet names holds its change.
 * Upgrade notes: the page header's run opens the dialog, a MySQL SET of several settings
   converts to several statements, and a single EC2 host runs the release only when launched
@@ -154,7 +158,7 @@ def test_each_bullet_is_one_line_with_a_bold_headline(language: str) -> None:
 
 
 def test_the_english_entry_stays_within_its_word_budget() -> None:
-    assert len(_entry("en").split()) <= 520
+    assert len(_entry("en").split()) <= 560
 
 
 # -- 1. Changed: the page header's run opens the Full Load dialog --------------------------
@@ -192,10 +196,47 @@ def test_a_drop_and_reload_counts_for_the_run_its_dialog_confirmed_and_only_that
     assert state.take_run_choice()[0] == frozenset()
 
 
+def test_in_cdc_only_the_header_refuses_over_exclusions_or_a_table_read_in_parts(
+    monkeypatch,
+) -> None:
+    # The facts: test_a_cdc_only_header_click_refuses_a_run_over_a_table_read_in_parts and
+    # test_a_cdc_only_header_click_with_column_exclusions_in_play_refuses (v0.1.596 ran over
+    # the first and did nothing for the second).
+    from dsql_migrator.core.models import StepStatus
+    from dsql_migrator.ui.data_migration import (
+        CDC_ONLY_HEADER_OVERLAY_REFUSAL,
+        cdc_only_header_split_refusal,
+    )
+
+    from tests.test_g12_table_set_after_load import _loaded
+    from tests.test_g137_mysql_reader_shards import _split_record
+
+    for record, refusal in (
+        (_split_record(_header.NAMES, split=_header.B), cdc_only_header_split_refusal([_header.B])),
+        (_loaded(), CDC_ONLY_HEADER_OVERLAY_REFUSAL),
+    ):
+        s = _header._screen_of(monkeypatch, MigrationType.CDC_ONLY, job=record,
+                               status=StepStatus.DONE)
+        if refusal == CDC_ONLY_HEADER_OVERLAY_REFUSAL:
+            s.state.mark_overlay_ledger_in_use()  # an earlier run excluded a column
+        runs = _header._record_new_start_point_runs(monkeypatch)
+        s.header_run()
+        assert runs == [] and s.jobs.submitted == []
+        assert [text for text, _kw in s.ui.notified] == [refusal]
+
+
+_HEADER_REFUSAL = {
+    "en": ("column exclusions are in play", "a table read in parts awaits CDC's replay"),
+    "ko": ("컬럼 제외가 관련되어", "나누어 읽은 테이블이 아직 CDC의 재생을 기다리는"),
+    "ja": ("列の除外が関わる間", "分割して読んだテーブルがまだ CDC の再生を待つ間"),
+}
+
+
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_header_bullet(language: str) -> None:
     bullet = _bullet(_section(language, _CHANGED), "Re-run migration")
-    for marker in ("Start migration", "Full Load", "Drop & reload", "CDC only"):
+    for marker in ("Start migration", "Full Load", "Drop & reload", "CDC only",
+                   *_HEADER_REFUSAL[language]):
         assert marker in bullet, (language, marker)
 
 
@@ -315,12 +356,26 @@ def test_validation_names_the_triggers_on_a_table_whose_checksum_differs(monkeyp
     assert s.block(_checksum.ORDERS) == [_checksum._CHECKSUM_REASON, _checksum._FULL_LOAD_LINE]
     ((names, _connector),) = s.reads
     assert names == [_checksum.ORDERS]
+    # Only while its row counts match: a table whose counts differ (its CHECKSUM differs too)
+    # names no trigger, as test_no_checksum_mismatch_makes_no_read holds.
+    s = _checksum._screen(
+        monkeypatch,
+        items=[_checksum._count_differs(_checksum.ORDERS), _checksum._match(_checksum.ITEMS),
+               _checksum._match(_checksum.USERS)],
+        triggers={_checksum.ORDERS: [_checksum._trigger("audit")]},
+    )
+    s.run()
+    assert s.reads == []
+
+
+_ROW_COUNTS_MATCH = {"en": "row counts match", "ko": "행 수는 같고", "ja": "行数が同じで"}
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_validation_bullet(language: str) -> None:
     bullet = _bullet(_section(language, _FIXED), "CHECKSUM")
     assert "Validation" in bullet and "Aurora DSQL" in bullet, language
+    assert _ROW_COUNTS_MATCH[language] in bullet, language
 
 
 # -- 5. Fixed: the Query Converter (v0.1.595's known issues) --------------------------------
@@ -360,6 +415,12 @@ def test_mysql_rewrites_keep_mysqls_reading() -> None:
             "SELECT id, attrs->>'$.a' AS 'a' FROM t", **kwargs
         ).converted_sql
         assert aliased.classification is Classification.AUTO and aliased.warnings == []
+    # A bit-value or hexadecimal literal is written as a bit string, which Aurora DSQL refuses:
+    # Review needed (it was Automatic).
+    for sql in ("SELECT id FROM t WHERE uuid = x'1F'", "SELECT 0x1F", "SELECT b'101'"):
+        literal = _convert(sql)
+        assert literal.classification is Classification.MANUAL, sql
+        assert [w.code for w in literal.warnings] == ["BIT_STRING"], sql
 
 
 def test_a_tinyint_1_changed_in_schema_conversion_is_read_as_its_new_type() -> None:
@@ -380,7 +441,8 @@ _MYSQL_BULLET = {
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_mysql_query_converter_bullet(language: str) -> None:
     bullet = _bullet(_section(language, _FIXED), _MYSQL_BULLET[language])
-    for marker in ("`!`", "`SET`", "`TINYINT(1)`", "`REGEXP_LIKE`", "JSON"):
+    for marker in ("`!`", "`SET`", "`TINYINT(1)`", "`REGEXP_LIKE`", "JSON", "`b'...'`",
+                   "`x'...'`", "`0x`", "Review needed"):
         assert marker in bullet, (language, marker)
 
 
@@ -404,6 +466,12 @@ def test_postgresql_source_sets_begins_and_bit_strings_are_review_needed() -> No
     joined = _convert("SELECT N'a'\n'b'", SourceType.POSTGRES)
     assert (joined.converted_sql, joined.classification) == ("SELECT N'ab'", Classification.AUTO)
     assert _convert("SELECT B'10'\n'1'", SourceType.POSTGRES).converted_sql == "SELECT b'101'"
+    # PostgreSQL 16's 0x, 0o and underscore numbers: Review needed (v0.1.596 read 1_000 as 1
+    # AS _000, Automatic).
+    for sql in ("SELECT 0x1F", "SELECT 0o17", "SELECT 1_000"):
+        number = _convert(sql, SourceType.POSTGRES)
+        assert number.classification is Classification.MANUAL, sql
+        assert [w.code for w in number.warnings] == ["PARSE_ERROR"], sql
 
 
 _POSTGRES_BULLET = {
@@ -416,7 +484,8 @@ _POSTGRES_BULLET = {
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_postgresql_query_converter_bullet(language: str) -> None:
     bullet = _bullet(_section(language, _FIXED), _POSTGRES_BULLET[language])
-    for marker in ("`SET`", "`BEGIN`", "Review needed", "`N'...'`", "`B'...'`", "`X'...'`"):
+    for marker in ("`SET`", "`BEGIN`", "Review needed", "`N'...'`", "`B'...'`", "`X'...'`",
+                   "`0x1F`", "`0o17`", "`1_000`"):
         assert marker in bullet, (language, marker)
 
 
@@ -514,9 +583,9 @@ def test_known_issues_drop_what_this_release_fixes(language: str) -> None:
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_known_issues_are_three_lines_the_still_line_last(language: str) -> None:
+def test_the_known_issues_are_four_lines_the_still_line_last(language: str) -> None:
     lines = [line for line in _section(language, _KNOWN).splitlines() if line.strip()]
-    assert len(lines) == 3, language
+    assert len(lines) == 4, language
     assert lines[-1].startswith(_STILL[language]), language
 
 
@@ -594,6 +663,23 @@ def test_mysql_bit_operators_are_left_to_aurora_dsqls_signed_reading() -> None:
 def test_the_unsigned_bit_line(language: str) -> None:
     line = _bullet(_section(language, _KNOWN), "`~`")
     assert "MySQL" in line and "64" in line and "Aurora DSQL" in line, language
+
+
+def test_a_case_insensitive_regexp_like_over_an_a_z_pattern_is_automatic() -> None:
+    # MySQL's 'i' folds the case of every letter, so REGEXP_LIKE('Straße', 'STRASSE', 'i') is
+    # 1; Aurora DSQL's ~* (its C collation) folds A-Z only. A pattern of A-Z letters is written
+    # ~* and graded Automatic with no note; one with other letters is noted.
+    plain = _convert("SELECT id FROM t WHERE REGEXP_LIKE(s, 'STRASSE', 'i')")
+    assert plain.converted_sql == "SELECT id FROM t WHERE CAST(s AS TEXT) ~* 'STRASSE'"
+    assert plain.classification is Classification.AUTO and plain.warnings == []
+    assert _convert("SELECT id FROM t WHERE REGEXP_LIKE(s, '^é', 'i')").warnings
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_the_regexp_like_line(language: str) -> None:
+    line = _bullet(_section(language, _KNOWN), "`REGEXP_LIKE`")
+    for marker in ("MySQL", "`ß`", "`ss`", "`k`"):
+        assert marker in line, (language, marker)
 
 
 _STILL = {"en": "- **Still:**", "ko": "- **여전히:**", "ja": "- **引き続き:**"}

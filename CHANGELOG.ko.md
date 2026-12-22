@@ -11,16 +11,16 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 
 ### 변경
 
-- **페이지 헤더의 Start migration / Re-run migration이 Full Load 대화 상자를 엽니다(CDC only 제외):** 그래서 앞선 대화 상자의 Drop & reload는 취소한 것이라도 넘어오지 않습니다.
+- **페이지 헤더의 Start migration / Re-run migration이 Full Load 대화 상자를 엽니다(CDC only 제외):** 그래서 앞선 대화 상자의 Drop & reload는 취소한 것이라도 넘어오지 않으며, CDC only에서는 컬럼 제외가 관련되어 있거나 나누어 읽은 테이블이 아직 CDC의 재생을 기다리는 동안 실행을 거부합니다.
 - **Start CDC는 CDC가 보내는 이름이 63바이트를 넘는 MySQL 테이블을 거부합니다**(싱크가 그 값을 바꿔 저장할 수 있음): 소스에서 이름을 줄이거나 Full load only를 쓰세요.
 
 ### 수정
 
 - **데이터베이스, 테이블 또는 컬럼 이름이 63바이트를 넘는 MySQL 테이블이 Full Load 점검을 통과하고 적재됩니다.**
 - **Full Load의 활동 로그 경고가 새 키 때문에 다시 만드는 빈 테이블의 트리거를 삭제되는 트리거로 알려 줍니다.**
-- **Validation이 CHECKSUM이 다른 테이블의 Aurora DSQL 트리거를 알려 줍니다.**
-- **Query Converter, MySQL:** `!`, 비트 연산자와 비교 연쇄는 MySQL이 읽는 대로 쓰이고, 여러 설정을 한 번에 하는 `SET`은 나뉘며, 편집한 `TINYINT(1)`은 새 타입으로 읽고, `REGEXP_LIKE`는 일치 유형을 유지하며, JSON 경로 뒤의 문자열은 별칭입니다.
-- **Query Converter, PostgreSQL 소스:** Aurora DSQL이 거부하는 `SET`이나 `BEGIN`과 비트 문자열은 Review needed이며, 이어지는 `N'...'`, `B'...'`, `X'...'` 문자열은 하나로 합쳐집니다.
+- **Validation이 행 수는 같고 CHECKSUM이 다른 테이블의 Aurora DSQL 트리거를 알려 줍니다.**
+- **Query Converter, MySQL:** `!`, 비트 연산자와 비교 연쇄는 MySQL이 읽는 대로 쓰이고, 여러 설정을 한 번에 하는 `SET`은 나뉘며, 편집한 `TINYINT(1)`은 새 타입으로 읽고, `REGEXP_LIKE`는 일치 유형을 유지하고, JSON 경로 뒤의 문자열은 별칭이며, `b'...'`, `x'...'`, `0x` 리터럴은 Review needed입니다.
+- **Query Converter, PostgreSQL 소스:** Aurora DSQL이 거부하는 `SET`이나 `BEGIN`, 비트 문자열, `0x1F`, `0o17`, `1_000` 같은 숫자는 Review needed이며, 이어지는 `N'...'`, `B'...'`, `X'...'` 문자열은 하나로 합쳐집니다.
 - **Query Converter, 행 잠금:** `TRIM`, `REGEXP`, `DATE_ADD`나 상관 `EXISTS`를 거치는 MySQL 외부 조인 잠금은 더 이상 잘못 거부되지 않습니다.
 - **Data Migration의 PostgreSQL CDC 점검이 CDC가 빼는 domain 배열을 알려 줍니다.**
 - **CDC 소스 시크릿에서 KMS가 거부하면 키에 무엇이 필요한지 알려 줍니다.**
@@ -29,6 +29,7 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 
 - **바꾼 키에 있거나 외래 키가 참조하는 컬럼의 이름이 63바이트를 넘으면 append가 거부되거나 외래 키 단계가 실패할 수 있습니다:** 소스에서 이름을 줄이세요.
 - **MySQL은 비트 연산을 부호 없는 64비트로, Aurora DSQL은 부호 있는 타입으로 계산합니다:** `~`, 음수 피연산자, 큰 시프트에서는 결과가 다를 수 있습니다.
+- **대소문자를 구분하지 않는 `REGEXP_LIKE`는 MySQL이 찾는 일치를 놓칠 수 있습니다:** MySQL은 `ß`를 `ss`와, 켈빈 기호를 `k`와도 일치시킵니다.
 - **여전히:** Replace나 Drop & reload가 목록 없이 삭제하는 뷰의 트리거, Check Aurora DSQL의 한계(§10.3), PostgreSQL 소스 트리거의 상태, `text`로 저장한 `inet` 키, Evaluation 전의 대문자 예약어, 길이 없는 `varchar` 기반 domain, MySQL 5.7의 값만 쓴 조건 반올림, `\'`로 이어지는 `E'...'` 문자열, CDC 점검의 안쪽 domain `NOT NULL`.
 
 ### 문서
