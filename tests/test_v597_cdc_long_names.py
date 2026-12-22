@@ -31,7 +31,15 @@ from dsql_migrator.core.models import (
     SourceInventory,
     TableDef,
 )
-from tests.test_cdc_topic_names import _INFRA_LOCK, _OPEN, _SESSION, _counts, _loaded_state
+from tests.test_cdc_topic_names import (
+    _INFRA_LOCK,
+    _OPEN,
+    _ROUTES,
+    _ROUTES_OR,
+    _SESSION,
+    _counts,
+    _loaded_state,
+)
 from tests.test_g12_table_set_after_load import _Jobs
 from tests.test_g128_deploy_review import _state
 from tests.test_g131_table_list_warning import _loaded
@@ -290,6 +298,10 @@ _DEPLOY_REMEDY = (
     "Shorten the name on the source to 63 bytes or fewer, or leave the table out of this CDC "
     f"pipeline and migrate it with Full load only. {_OPEN}"
 )
+# Before a Full load + CDC load (the early Deploy on Prerequisites), with CDC never started: the
+# routes a topic-name refusal gives there, in place of the refusal's own remedy -- the load can
+# still take the table, and it be unticked after it, before CDC starts.
+_DEPLOY_PRE_LOAD_REMEDY = f"instead of dead-lettered. {_ROUTES}{_ROUTES_OR}{_OPEN}"
 _DEPLOY_STARTED = ("Infrastructure deploy started (~5 min).", "positive")
 
 
@@ -358,6 +370,7 @@ def test_deploy_refuses_a_long_name_before_any_aws_call(monkeypatch, kind) -> No
     # FAILS WITHOUT THE FIX: the deploy went on to create the MSK cluster (billable, about five
     # minutes), and only Start CDC then refused the table -- in CDC only with the table picker
     # locked behind the deployed infrastructure.
+    from dsql_migrator.ui.data_migration import MigrationType
     from dsql_migrator.ui.data_migration._cdc_ui import _deploy_block_notice
 
     from tests.test_g131_table_list_warning import _render_deploy
@@ -368,7 +381,12 @@ def test_deploy_refuses_a_long_name_before_any_aws_call(monkeypatch, kind) -> No
         # The form: Deploy is held, with the refusal as an error notice and as its tooltip.
         header, body = _deploy_block_notice(state, _Jobs({}), inventory, None)
         assert header == HEADER
-        assert body.startswith(fact) and body.endswith(_DEPLOY_REMEDY), body
+        remedy = (
+            _DEPLOY_PRE_LOAD_REMEDY
+            if state.migration_type is MigrationType.FULL_LOAD_AND_CDC
+            else _DEPLOY_REMEDY
+        )
+        assert body.startswith(fact) and body.endswith(remedy), body
         ui, notices = _render_deploy(monkeypatch, state, _Jobs({}), inventory)
         assert ("error", HEADER, body) in notices
         assert ui.deploy_button().enabled is False
@@ -376,6 +394,57 @@ def test_deploy_refuses_a_long_name_before_any_aws_call(monkeypatch, kind) -> No
         toasts, aws, jobs = _deploy_click(monkeypatch, state, inventory)
         assert toasts == [(body, "negative")]
         assert aws == [] and jobs.submitted == []
+
+
+def test_deploy_before_a_full_load_and_cdc_load_offers_the_load_then_untick_route(
+    monkeypatch,
+) -> None:
+    # FAILS WITHOUT THE FIX: before a Full load + CDC load, the early Deploy's form and click
+    # said only "leave the table out ... and migrate it with Full load only. Deselect tables in
+    # the table picker." -- which before the load also drops the table from this migration's
+    # Full Load, while the load can still take it and it be unticked after it (as a table name
+    # CDC cannot stream is told).
+    from dsql_migrator.ui.data_migration import MigrationType
+    from dsql_migrator.ui.data_migration._cdc_ui import _deploy_block_notice
+    from dsql_migrator.ui.data_migration._models import PRE_LOAD_SPLIT_CARVE_OUT
+
+    from tests.test_g131_table_list_warning import _deploy_ready
+
+    names = [f"app.{LT}"]
+    inventory = SourceInventory(tables=[_table(f"app.{LT}")])
+    before = _deploy_ready(names, MigrationType.FULL_LOAD_AND_CDC)
+    expected = (
+        f"app.{LT}: a database, table or column name over 63 bytes. Aurora DSQL stores such a "
+        "name cut to 63 bytes, and the CDC sink cannot check the values it writes to this "
+        "table: a value its column cannot hold exactly (digits beyond a DECIMAL's scale, or a "
+        "fraction for an integer column) would be stored changed instead of dead-lettered. "
+        "The Full Load can still load such a table: after it, until CDC starts, untick it in "
+        "the table list (it stays on Aurora DSQL as loaded; CDC and Validation skip it) and "
+        "copy it again in a Full load only migration once its writes stop. Or, before the "
+        "load, rename it at the source and re-run Step 1 (Evaluation), or leave it out: "
+        "Deselect tables in the table picker."
+    )
+    for knob in ("READER_SHARDS", "TABLE_PARALLELISM"):
+        monkeypatch.delenv(f"DSQL_MIGRATOR_FULL_LOAD_{knob}", raising=False)
+    assert _deploy_block_notice(before, _Jobs({}), inventory, None) == (HEADER, expected)
+    toasts, aws, jobs = _deploy_click(monkeypatch, before, inventory)
+    assert toasts == [(expected, "negative")]
+    assert aws == [] and jobs.submitted == []
+    # While the load may read a large MySQL table in parts, the route says such a table cannot
+    # be unticked until it is reloaded with one reader.
+    monkeypatch.setenv("DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS", "4")
+    monkeypatch.setenv("DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM", "4")
+    carved = expected.replace(" Or, before", PRE_LOAD_SPLIT_CARVE_OUT + " Or, before")
+    assert _deploy_block_notice(before, _Jobs({}), inventory, None) == (HEADER, carved)
+    toasts, _aws, _jobs = _deploy_click(monkeypatch, _deploy_ready(
+        names, MigrationType.FULL_LOAD_AND_CDC), inventory)
+    assert toasts == [(carved, "negative")]
+    # After the load the table picker's remedy, as Start CDC says it.
+    after = _deploy_ready(names, MigrationType.FULL_LOAD_AND_CDC, job_id="job-1")
+    loaded = _Jobs({"job-1": _loaded(names, _counts(names))})
+    assert _deploy_block_notice(after, loaded, inventory, None) == (
+        HEADER, f"{expected.split(' The Full Load can')[0]} {_DEPLOY_REMEDY}"
+    )
 
 
 @pytest.mark.parametrize(

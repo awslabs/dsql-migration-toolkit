@@ -2765,9 +2765,12 @@ def cdc_long_names(
     return found
 
 
-def cdc_long_name_refusal(found: "Sequence[tuple[str, Sequence[str]]]") -> "Optional[str]":
+def cdc_long_name_refusal(
+    found: "Sequence[tuple[str, Sequence[str]]]", *, remedy: bool = True
+) -> "Optional[str]":
     """Why CDC cannot stream the tables :func:`cdc_long_names` found, or ``None``. The caller
-    appends :func:`table_picker_remedy`. Pure."""
+    appends :func:`table_picker_remedy`. Without ``remedy``, the facts alone: a deploy before a
+    Full load + CDC load appends :func:`cdc_pre_load_topic_name_routes` instead. Pure."""
     if not found:
         return None
     shown = [
@@ -2776,14 +2779,19 @@ def cdc_long_name_refusal(found: "Sequence[tuple[str, Sequence[str]]]") -> "Opti
     ]
     listed = "; ".join(shown[:5]) + (f"; and {len(shown) - 5} more" if len(shown) > 5 else "")
     one = len(found) == 1
-    return (
+    fact = (
         f"{listed}: a database, table or column name over 63 bytes. Aurora DSQL stores such a "
         "name cut to 63 bytes, and the CDC sink cannot check the values it writes to "
         f"{'this table' if one else 'these tables'}: a value its column cannot hold exactly "
         "(digits beyond a DECIMAL's scale, or a fraction for an integer column) would be "
-        "stored changed instead of dead-lettered. Shorten the name on the source to 63 bytes or "
-        f"fewer, or leave {'the table' if one else 'them'} out of this CDC pipeline and "
-        f"migrate {'it' if one else 'them'} with Full load only."
+        "stored changed instead of dead-lettered."
+    )
+    if not remedy:
+        return fact
+    return (
+        f"{fact} Shorten the name on the source to 63 bytes or fewer, or leave "
+        f"{'the table' if one else 'them'} out of this CDC pipeline and migrate "
+        f"{'it' if one else 'them'} with Full load only."
     )
 
 

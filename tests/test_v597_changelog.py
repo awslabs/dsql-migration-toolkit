@@ -271,7 +271,11 @@ def test_deploy_cdc_infrastructure_refuses_a_long_named_table_before_any_aws_cal
     for state in _cdc_long._deploy_states([table.name]):
         toasts, aws, jobs = _cdc_long._deploy_click(monkeypatch, state, inventory)
         assert [tone for _text, tone in toasts] == ["negative"], toasts
-        assert toasts[0][0].startswith(fact) and "migrate it with Full load only" in toasts[0][0]
+        # CDC only: "... migrate it with Full load only"; before a Full load + CDC load: "...
+        # copy it again in a Full load only migration once its writes stop".
+        text = toasts[0][0]
+        assert text.startswith(fact), text
+        assert "with Full load only" in text or "in a Full load only migration" in text, text
         assert aws == [] and jobs.submitted == []
 
 

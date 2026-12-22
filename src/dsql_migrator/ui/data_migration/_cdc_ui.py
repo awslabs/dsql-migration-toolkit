@@ -4887,7 +4887,8 @@ def _deploy_block_notice(
       (:func:`cdc_topic_name_refusal`, with :func:`_topic_name_context`) -- with the remedy
       of :func:`_deploy_topic_name_refused`;
     * with ``include_capture`` too, a captured table whose database, table or a column CDC
-      sends has a name over 63 bytes, which Start CDC refuses (:func:`_long_name_refused`).
+      sends has a name over 63 bytes, which Start CDC refuses -- with the remedy of
+      :func:`_deploy_long_name_refused`.
 
     Attach passes ``include_missing=False, include_capture=False``: attaching moves no data
     and changes no DDL; it only locks the card, so only the saved-entry check applies.
@@ -4933,7 +4934,7 @@ def _deploy_block_notice(
             CDC_TOPIC_NAME_HEADER,
             _deploy_topic_name_refused(refusal, migration_state, job_manager, session),
         )
-    refusal = _long_name_refused(
+    refusal = _deploy_long_name_refused(
         migration_state, job_manager, session,
         _deploy_captured_tables(migration_state, job_manager, inventory), capture,
     )
@@ -5395,10 +5396,11 @@ def _topic_name_hold_remedy(
 
 
 def _long_name_refused(migration_state, job_manager, session, tables, capture) -> "Optional[str]":
-    """Deploy CDC infrastructure's, Start CDC's and Retry CDC's refusal of a captured table
-    whose database, table or a column CDC sends (``capture``: :func:`cdc_capture_exclusions`
-    of ``tables``) has a name over 63 bytes (:func:`cdc_long_name_refusal`), with the table
-    picker's remedy, or ``None``. A refused table the Full Load read in parts that still
+    """Start CDC's and Retry CDC's refusal of a captured table whose database, table or a
+    column CDC sends (``capture``: :func:`cdc_capture_exclusions` of ``tables``) has a name
+    over 63 bytes (:func:`cdc_long_name_refusal`), with the table picker's remedy, or
+    ``None`` -- Deploy CDC infrastructure's too, but before a Full load + CDC load
+    (:func:`_deploy_long_name_refused`). A refused table the Full Load read in parts that still
     waits for CDC's replay is named as one that cannot be deselected yet, as a topic-name
     refusal names it (:func:`topic_name_hold_remedy`). Pure apart from job reads."""
     found = cdc_long_names(tables, cdc_uncaptured_columns(capture))
@@ -5413,6 +5415,33 @@ def _long_name_refused(migration_state, job_manager, session, tables, capture) -
         split,
         split_route_view(migration_state, job_manager, job) if split else job,
         cdc_only=_split_cdc_only(migration_state),
+    )
+
+
+def _deploy_long_name_refused(
+    migration_state, job_manager, session, tables, capture
+) -> "Optional[str]":
+    """Deploy CDC infrastructure's refusal of a captured table with a name over 63 bytes, as
+    :func:`_deploy_topic_name_refused` says a topic-name one: before a Full load + CDC load,
+    with CDC never started for this migration, the refusal's facts and then the routes of a
+    topic-name refusal there (:func:`cdc_pre_load_topic_name_routes`) in place of its own
+    remedy -- the load may still take such a table, and it be unticked after it, before CDC
+    starts; the deploy itself stays refused. Otherwise Start CDC's text
+    (:func:`_long_name_refused`). ``None`` when no captured table has such a name."""
+    if not (
+        getattr(migration_state, "migration_type", None) is MigrationType.FULL_LOAD_AND_CDC
+        and getattr(migration_state, "job_id", None) is None
+        and not _cdc_started_for_migration(migration_state, job_manager)
+    ):
+        return _long_name_refused(migration_state, job_manager, session, tables, capture)
+    found = cdc_long_names(tables, cdc_uncaptured_columns(capture))
+    if not found:
+        return None
+    from dsql_migrator.ui.data_migration._models import session_source_type
+
+    return f"{cdc_long_name_refusal(found, remedy=False)} " + cdc_pre_load_topic_name_routes(
+        _table_lock(migration_state, job_manager, session),
+        split=mysql_reads_may_split(session_source_type(session)),
     )
 
 
@@ -10616,7 +10645,7 @@ async def _start_cdc_infra_deploy(
         # ...and a captured table whose database, table or a column CDC sends has a name over
         # 63 bytes, which Start CDC refuses: refused here too, so no infrastructure is
         # created for it.
-        _long_name_refusal = _long_name_refused(
+        _long_name_refusal = _deploy_long_name_refused(
             migration_state, job_manager, session, _captured,
             cdc_capture_exclusions(migration_state, inventory, _captured),
         )
