@@ -7,22 +7,22 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 ## v0.1.597
 
-ページヘッダーの Start migration が Full Load のダイアログを開き、名前が 63 バイトを超える MySQL のテーブルもロードでき、v0.1.595 と v0.1.596 の既知の問題を修正したリリースです。
+ページヘッダーから Full Load のダイアログを開き、v0.1.595 と v0.1.596 の既知の問題を修正したリリースです。
 
 ### 変更
 
-- **ページヘッダーの Start migration / Re-run migration は Full Load のダイアログを開くようになりました (CDC only を除く):** そのため、前のダイアログの Drop & reload は、キャンセルしたものでも引き継がれず、CDC only では、列の除外が関わる間、または分割して読んだテーブルがまだ CDC の再生を待つ間は、実行を拒否します。
-- **Deploy CDC infrastructure と Start CDC は、CDC が送る名前が 63 バイトを超える MySQL のテーブルを拒否します** (シンクがその値を変えて保存することがあるため): ソースで名前を短くするか、Full load only を使ってください。
+- **ページヘッダーの Start migration / Re-run migration は Full Load のダイアログを開くようになりました:** そのため、前の Drop & reload は引き継がれず、CDC only では、列の除外が関わる間、または分割して読んだテーブルがまだ CDC の再生を待つ間は、実行を拒否します。
+- **Deploy CDC infrastructure と Start CDC は、CDC が送る名前が 63 バイトを超える MySQL のテーブルを拒否します:** ソースで名前を短くするか、Full load only を使ってください。
 
 ### 修正
 
-- **データベース、テーブル、列の名前が 63 バイトを超える MySQL のテーブルが、Full Load のチェックを通り、ロードされるようになりました。**
+- **63 バイトを超える名前を持つ MySQL のテーブルが、Full Load のチェックを通り、ロードされるようになりました。**
 - **Full Load のアクティビティログの警告は、新しいキーのために作り直す空のテーブルのトリガーを、削除されるものとして示すようになりました。**
 - **Validation は、行数が同じで CHECKSUM が異なるテーブルにある Aurora DSQL のトリガーを示すようになり、** How to recover は、Full load only ではそのテーブルに backfill ではなく Drop & reload を示します。
-- **Query Converter、MySQL:** `!`、ビット演算子、比較の連鎖、`REGEXP_LIKE`、テキストとして格納するブール値は MySQL の読み方のまま書かれ、複数の設定をまとめた `SET` は分割され、編集した `TINYINT(1)` は新しい型として読まれ、JSON パスの後の文字列は別名になり、`b'...'`、`x'...'`、`0x` のリテラルは Review needed になります。
-- **Query Converter、PostgreSQL のソース:** Aurora DSQL が拒否する `SET` や `BEGIN`、ビット文字列、`0x1F`、`0o17`、`1_000` のような数値は Review needed になり、次の行に続く `N'...'`、`B'...'`、`X'...'` の文字列は 1 つにまとめられます。
+- **Query Converter、MySQL:** `!`、ビット演算子、比較の連鎖、`REGEXP_LIKE`、テキストとして格納するブール値、JSON パスの後の文字列は MySQL の読み方のまま書かれ、複数の設定をまとめた `SET` は分割され、編集した `TINYINT(1)` は新しい型として読まれ、`b'...'`、`x'...'`、`0x` のリテラルは Review needed になります。
+- **Query Converter、PostgreSQL:** Aurora DSQL が拒否する `SET` や `BEGIN`、ビット文字列、`0x1F`、`0o17`、`1_000` のような数値は Review needed になり、次の行に続く `N'...'`、`B'...'`、`X'...'` の文字列は 1 つにまとめられます。
 - **Query Converter、行ロック:** `TRIM`、`REGEXP`、`DATE_ADD`、相関のある `EXISTS` を通る MySQL の外部結合のロックは、誤って拒否されなくなりました。
-- **Data Migration の PostgreSQL の CDC のチェックは、CDC が外す domain の配列を示すようになりました。**
+- **PostgreSQL の CDC のチェックは、CDC が外す domain の配列を示すようになりました。**
 - **CDC のソースシークレットで KMS が拒否したとき、キーに何が必要かを示すようになりました。**
 
 ### 既知の問題
@@ -34,12 +34,11 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 ### ドキュメント
 
-- **マニュアルは、これらの変更に合わせて更新されました** (第 2 章、§3.4、§3.5、§3.8、§5.4、§6.2、§9.1、§13.6、FAQ)。
+- **マニュアルの更新:** 第 2 章、§3.4、§3.5、§3.8、§5.4、§6.2、§9.1、§13.6、FAQ。
 
 ### アップグレードの注意
 
 - **アプリスタック: イメージのみの更新で、IAM の変更はありません** (実行中のジョブは先に終えるか止めてください)。単一 EC2 ホストでこのリリースが動くのは、このリリースで起動したときだけです。**CDC: 再デプロイ不要です。**
-- **ページヘッダーの Start migration / Re-run migration は Full Load のダイアログを開くようになりました:** Drop & reload は毎回そのダイアログで選んでください。
 - **`dsql_migrator` を import するプログラム:** 複数の設定をまとめた MySQL の `SET` は、複数の文に変換されます。
 - **移行すべきものはなく、v0.1.596 に戻すこともできます。**
 

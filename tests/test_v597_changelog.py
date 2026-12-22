@@ -9,7 +9,7 @@ the code fails here rather than leaving the entry wrong.
 * The entry is the top one, its version is pyproject's, it has its five headings in order,
   its summary is one sentence that says the release fixes known issues of v0.1.595 and
   v0.1.596, each bullet is one line with a bold headline, and the English entry stays within
-  560 words.
+  510 words.
 * Changed: on a migration type with a Full Load step the page header's Start migration /
   Re-run migration opens the Full Load step's Start dialog, and a Drop & reload counts only
   for the run whose dialog confirmed it (CDC only still runs with no dialog, and refuses while
@@ -32,9 +32,9 @@ the code fails here rather than leaving the entry wrong.
   pattern (Automatic, while MySQL also matches the letters it folds onto A-Z) and every item
   the Still line names still hold in the code.
 * Documentation: each manual section the bullet names holds its change.
-* Upgrade notes: the page header's run opens the dialog, a MySQL SET of several settings
-  converts to several statements, and a single EC2 host runs the release only when launched
-  from it.
+* Upgrade notes: a MySQL SET of several settings converts to several statements, and a single
+  EC2 host runs the release only when launched from it (that the page header's run opens the
+  dialog is the Changed bullet's, not repeated here).
 """
 
 from __future__ import annotations
@@ -161,7 +161,7 @@ def test_each_bullet_is_one_line_with_a_bold_headline(language: str) -> None:
 
 
 def test_the_english_entry_stays_within_its_word_budget() -> None:
-    assert len(_entry("en").split()) <= 560
+    assert len(_entry("en").split()) <= 510
 
 
 # -- 1. Changed: the page header's run opens the Full Load dialog --------------------------
@@ -229,7 +229,7 @@ def test_in_cdc_only_the_header_refuses_over_exclusions_or_a_table_read_in_parts
 
 
 _HEADER_REFUSAL = {
-    "en": ("column exclusions are in play", "a table read in parts awaits CDC's replay"),
+    "en": ("over column exclusions", "a table read in parts awaiting CDC's replay"),
     "ko": ("컬럼 제외가 관련되어", "나누어 읽은 테이블이 아직 CDC의 재생을 기다리는"),
     "ja": ("列の除外が関わる間", "分割して読んだテーブルがまだ CDC の再生を待つ間"),
 }
@@ -237,10 +237,13 @@ _HEADER_REFUSAL = {
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_header_bullet(language: str) -> None:
+    # The fact: test_the_header_opens_the_dialog_and_no_earlier_drop_carries_over (so a Drop &
+    # reload is chosen in that dialog each time; no Upgrade note repeats it).
     bullet = _bullet(_section(language, _CHANGED), "Re-run migration")
     for marker in ("Start migration", "Full Load", "Drop & reload", "CDC only",
                    *_HEADER_REFUSAL[language]):
         assert marker in bullet, (language, marker)
+    assert "Re-run migration" not in _section(language, _UPGRADE), language
 
 
 # -- 2. Changed: Deploy CDC infrastructure and Start CDC refuse a name over 63 bytes --------
@@ -921,13 +924,6 @@ def test_an_ec2_host_clones_its_code_at_first_boot_only() -> None:
 def test_the_app_stack_note(language: str) -> None:
     note = _bullet(_section(language, _UPGRADE), "IAM")
     assert _EC2_HOST[language] in note and "CDC" in note, language
-
-
-@pytest.mark.parametrize("language", LANGUAGES)
-def test_the_header_upgrade_note(language: str) -> None:
-    # The fact: test_the_header_opens_the_dialog_and_no_earlier_drop_carries_over.
-    note = _bullet(_section(language, _UPGRADE), "Re-run migration")
-    assert "Full Load" in note and "Drop & reload" in note, language
 
 
 def test_a_mysql_set_of_several_settings_converts_to_several_statements() -> None:

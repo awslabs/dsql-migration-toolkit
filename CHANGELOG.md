@@ -7,40 +7,39 @@ All notable changes to this project are recorded here. This project follows
 
 ## v0.1.597
 
-This release makes the page header's Start migration open the Full Load dialog, lets MySQL tables named over 63 bytes load, and fixes known issues of v0.1.595 and v0.1.596.
+This release opens the Full Load dialog from the page header and fixes known issues of v0.1.595 and v0.1.596.
 
 ### Changed
 
-- **The page header's Start migration / Re-run migration opens the Full Load dialog,** so no earlier Drop & reload carries over, even a cancelled one; CDC only, with no dialog, refuses while column exclusions are in play or a table read in parts awaits CDC's replay.
-- **Deploy CDC infrastructure and Start CDC refuse MySQL tables with a name over 63 bytes that CDC sends** (the sink could change their values): shorten it on the source, or use Full load only.
+- **The page header's Start migration / Re-run migration opens the Full Load dialog,** so no earlier Drop & reload carries over; CDC only refuses over column exclusions or a table read in parts awaiting CDC's replay.
+- **Deploy CDC infrastructure and Start CDC refuse MySQL tables with a name over 63 bytes that CDC sends:** shorten it on the source or use Full load only.
 
 ### Fixed
 
-- **A MySQL table with a database, table or column name over 63 bytes passes the Full Load checks and loads.**
+- **MySQL tables with names over 63 bytes pass the Full Load checks and load.**
 - **Full Load's activity-log warning names as dropped the trigger of an empty table recreated for its new key.**
-- **Validation names the Aurora DSQL triggers on a table whose CHECKSUM differs while its row counts match,** and How to recover gives it Drop & reload in Full load only, not a backfill.
-- **Query Converter, MySQL:** `!`, bit operators, comparison chains, `REGEXP_LIKE` and a boolean stored as text keep MySQL's reading, a `SET` of several settings is split, an edited `TINYINT(1)` is read as its new type, a string after a JSON path is an alias, and a `b'...'`, `x'...'` or `0x` literal is Review needed.
-- **Query Converter, PostgreSQL source:** a `SET` or `BEGIN` Aurora DSQL refuses, a bit string and a `0x1F`, `0o17` or `1_000` number are Review needed; continued `N'...'`, `B'...'` and `X'...'` strings are joined.
+- **Validation names Aurora DSQL's triggers on a table whose row counts match but CHECKSUM differs;** in Full load only, How to recover gives it Drop & reload, not a backfill.
+- **Query Converter, MySQL:** `!`, bit operators, comparison chains, `REGEXP_LIKE`, a boolean stored as text and a string after a JSON path keep MySQL's reading; a multi-setting `SET` is split, an edited `TINYINT(1)` takes its new type, and `b'...'`, `x'...'` and `0x` literals are Review needed.
+- **Query Converter, PostgreSQL:** a `SET` or `BEGIN` Aurora DSQL refuses, bit strings and `0x1F`, `0o17` or `1_000` numbers are Review needed; continued `N'...'`, `B'...'` and `X'...'` strings are joined.
 - **Query Converter, row locks:** a MySQL outer-join lock through `TRIM`, `REGEXP`, `DATE_ADD` or a correlated `EXISTS` is no longer falsely refused.
-- **Data Migration's PostgreSQL CDC check names an array of a domain, which CDC leaves out.**
+- **The PostgreSQL CDC check names an array of a domain, which CDC leaves out.**
 - **A KMS denial on the CDC source secret says what the key needs.**
 
 ### Known issues
 
-- **A column named over 63 bytes in a changed or referenced key can refuse an append or fail the foreign-key pass:** shorten the name on the source.
-- **MySQL computes bit operators in unsigned 64 bits, Aurora DSQL in a signed type:** with `~`, a negative operand or a large shift the result can differ.
-- **A case-insensitive `REGEXP_LIKE` can miss a match MySQL finds:** MySQL also matches `ß` to `ss` and the Kelvin sign to `k`.
-- **Still:** a view's trigger a Replace or Drop & reload drops unlisted, Check Aurora DSQL's limits (§10.3), a PostgreSQL source trigger's state, an `inet` key held as `text`, an upper-case reserved word before Evaluation, a bare-`varchar` domain, MySQL 5.7's bare-condition rounding, an `E'...'` string continued with `\'`, and the CDC check's inner-domain `NOT NULL`.
+- **A changed or referenced key column named over 63 bytes can refuse an append or fail the foreign-key pass:** shorten it on the source.
+- **MySQL's bit operators are unsigned 64-bit, Aurora DSQL's signed:** results can differ with `~`, a negative operand or a large shift.
+- **A case-insensitive `REGEXP_LIKE` can miss MySQL's matches such as `ß` to `ss` and the Kelvin sign to `k`.**
+- **Still:** view triggers Replace or Drop & reload drops unlisted, Check Aurora DSQL's limits (§10.3), PostgreSQL trigger state, `inet` keys held as `text`, upper-case reserved words before Evaluation, bare-`varchar` domains, MySQL 5.7 bare-condition rounding, `E'...'` continued with `\'`, and the CDC check's inner-domain `NOT NULL`.
 
 ### Documentation
 
-- **The manual follows these changes** (chapter 2, §3.4, §3.5, §3.8, §5.4, §6.2, §9.1, §13.6 and the FAQ).
+- **Manual updated:** chapter 2, §3.4, §3.5, §3.8, §5.4, §6.2, §9.1, §13.6 and the FAQ.
 
 ### Upgrade notes
 
 - **App stack: image-only update, no IAM change** (finish or stop running jobs first); a single EC2 host runs it only when launched from it. **CDC: nothing to redeploy.**
-- **Start migration / Re-run migration now opens the Full Load dialog:** choose Drop & reload in it each time.
-- **Programs importing `dsql_migrator`:** a MySQL `SET` of several settings converts to several statements.
+- **Programs importing `dsql_migrator`:** a multi-setting MySQL `SET` converts to several statements.
 - **Nothing to migrate; going back to v0.1.596 is possible.**
 
 ## v0.1.596

@@ -7,22 +7,22 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 
 ## v0.1.597
 
-페이지 헤더의 Start migration이 Full Load 대화 상자를 열고, 이름이 63바이트를 넘는 MySQL 테이블도 적재되며, v0.1.595와 v0.1.596의 알려진 문제를 고친 릴리스입니다.
+페이지 헤더에서 Full Load 대화 상자를 열고 v0.1.595와 v0.1.596의 알려진 문제를 고친 릴리스입니다.
 
 ### 변경
 
-- **페이지 헤더의 Start migration / Re-run migration이 Full Load 대화 상자를 엽니다(CDC only 제외):** 그래서 앞선 대화 상자의 Drop & reload는 취소한 것이라도 넘어오지 않으며, CDC only에서는 컬럼 제외가 관련되어 있거나 나누어 읽은 테이블이 아직 CDC의 재생을 기다리는 동안 실행을 거부합니다.
-- **Deploy CDC infrastructure와 Start CDC는 CDC가 보내는 이름이 63바이트를 넘는 MySQL 테이블을 거부합니다**(싱크가 그 값을 바꿔 저장할 수 있음): 소스에서 이름을 줄이거나 Full load only를 쓰세요.
+- **페이지 헤더의 Start migration / Re-run migration이 Full Load 대화 상자를 엽니다:** 그래서 앞선 Drop & reload는 넘어오지 않으며, CDC only에서는 컬럼 제외가 관련되어 있거나 나누어 읽은 테이블이 아직 CDC의 재생을 기다리는 동안 실행을 거부합니다.
+- **Deploy CDC infrastructure와 Start CDC는 CDC가 보내는 이름이 63바이트를 넘는 MySQL 테이블을 거부합니다:** 소스에서 이름을 줄이거나 Full load only를 쓰세요.
 
 ### 수정
 
-- **데이터베이스, 테이블 또는 컬럼 이름이 63바이트를 넘는 MySQL 테이블이 Full Load 점검을 통과하고 적재됩니다.**
+- **63바이트를 넘는 이름이 있는 MySQL 테이블이 Full Load 점검을 통과하고 적재됩니다.**
 - **Full Load의 활동 로그 경고가 새 키 때문에 다시 만드는 빈 테이블의 트리거를 삭제되는 트리거로 알려 줍니다.**
 - **Validation이 행 수는 같고 CHECKSUM이 다른 테이블의 Aurora DSQL 트리거를 알려 주고,** How to recover는 Full load only에서 그 테이블에 backfill이 아닌 Drop & reload를 안내합니다.
-- **Query Converter, MySQL:** `!`, 비트 연산자, 비교 연쇄, `REGEXP_LIKE`와 텍스트로 저장하는 불리언은 MySQL이 읽는 대로 쓰이고, 여러 설정을 한 번에 하는 `SET`은 나뉘며, 편집한 `TINYINT(1)`은 새 타입으로 읽고, JSON 경로 뒤의 문자열은 별칭이며, `b'...'`, `x'...'`, `0x` 리터럴은 Review needed입니다.
-- **Query Converter, PostgreSQL 소스:** Aurora DSQL이 거부하는 `SET`이나 `BEGIN`, 비트 문자열, `0x1F`, `0o17`, `1_000` 같은 숫자는 Review needed이며, 이어지는 `N'...'`, `B'...'`, `X'...'` 문자열은 하나로 합쳐집니다.
+- **Query Converter, MySQL:** `!`, 비트 연산자, 비교 연쇄, `REGEXP_LIKE`, 텍스트로 저장하는 불리언, JSON 경로 뒤의 문자열은 MySQL이 읽는 대로 쓰이고, 여러 설정을 한 번에 하는 `SET`은 나뉘며, 편집한 `TINYINT(1)`은 새 타입으로 읽고, `b'...'`, `x'...'`, `0x` 리터럴은 Review needed입니다.
+- **Query Converter, PostgreSQL:** Aurora DSQL이 거부하는 `SET`이나 `BEGIN`, 비트 문자열, `0x1F`, `0o17`, `1_000` 같은 숫자는 Review needed이며, 이어지는 `N'...'`, `B'...'`, `X'...'` 문자열은 하나로 합쳐집니다.
 - **Query Converter, 행 잠금:** `TRIM`, `REGEXP`, `DATE_ADD`나 상관 `EXISTS`를 거치는 MySQL 외부 조인 잠금은 더 이상 잘못 거부되지 않습니다.
-- **Data Migration의 PostgreSQL CDC 점검이 CDC가 빼는 domain 배열을 알려 줍니다.**
+- **PostgreSQL CDC 점검이 CDC가 빼는 domain 배열을 알려 줍니다.**
 - **CDC 소스 시크릿에서 KMS가 거부하면 키에 무엇이 필요한지 알려 줍니다.**
 
 ### 알려진 문제
@@ -34,12 +34,11 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 
 ### 문서
 
-- **매뉴얼이 이 변경 사항을 따릅니다**(2장, §3.4, §3.5, §3.8, §5.4, §6.2, §9.1, §13.6, FAQ).
+- **매뉴얼 갱신:** 2장, §3.4, §3.5, §3.8, §5.4, §6.2, §9.1, §13.6, FAQ.
 
 ### 업그레이드 참고
 
 - **앱 스택: 이미지만 업데이트하면 되고, IAM 변경은 없습니다**(실행 중인 작업은 먼저 끝내거나 멈추세요). 단일 EC2 호스트는 이 릴리스로 시작했을 때만 이 릴리스를 실행합니다. **CDC: 다시 배포할 것이 없습니다.**
-- **페이지 헤더의 Start migration / Re-run migration이 이제 Full Load 대화 상자를 엽니다:** Drop & reload는 매번 그 대화 상자에서 고르세요.
 - **`dsql_migrator`를 import하는 프로그램:** 여러 설정을 한 번에 하는 MySQL `SET`은 여러 문장으로 변환됩니다.
 - **따로 옮길 것이 없고, v0.1.596으로 되돌릴 수 있습니다.**
 
