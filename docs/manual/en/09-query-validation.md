@@ -65,9 +65,13 @@ MySQL setting is left as written and flagged with what to do instead: Aurora DSQ
 variable, runs every transaction at `REPEATABLE READ`, and has no server-wide (`SET GLOBAL`)
 settings. A `SET` of several settings (`SET NAMES utf8mb4, time_zone = '+00:00'`) becomes one
 `SET` per setting, each converted or flagged on its own.
-MySQL's `!`, its bit operators (`^`, `|`, `&`, `<<`, `>>`, `~`) and a chain of comparisons
-(`x = y < z`) are put in parentheses where Aurora DSQL would read them otherwise, so they
-keep MySQL's reading (`2 * 3 ^ 1` becomes `2 * (3 # 1)`). MySQL computes bit operators in
+MySQL's bit operators (`^`, `|`, `&`, `<<`, `>>`, `~`) are put in parentheses where Aurora
+DSQL would read them otherwise, so they keep MySQL's reading (`2 * 3 ^ 1` becomes
+`2 * (3 # 1)`). A chain of comparisons (`x = y < z`) or a `!` inside a larger expression
+(`!x = y`), which Aurora DSQL refuses, keeps MySQL's reading too: the inner comparison or `!`
+is put in parentheses, or cast to an integer where the other operand is a number
+(`x = y < z` becomes `CAST(x = y AS INT) < z` once Evaluation has read the columns' types).
+MySQL computes bit operators in
 unsigned 64 bits and Aurora DSQL in the operands' own signed type, so `~`, a negative operand
 or a large shift can give another number (`~0` is 18446744073709551615 on MySQL, -1 on Aurora
 DSQL). A MySQL bit-value or hexadecimal literal (`b'101'`, `x'1F'`, `0x1F`) becomes a bit

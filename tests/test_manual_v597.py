@@ -12,10 +12,10 @@
   step", which CDC only does not have).
 * Chapter 6: Start CDC and Retry CDC refuse a MySQL table whose database, table or a column
   CDC sends has a name over 63 bytes, and Evaluation and Schema Conversion say so first.
-* Section 9.1, MySQL: a SET of several settings becomes one SET per setting; ``!``, the bit
-  operators and a chain of comparisons keep MySQL's reading, in parentheses (and MySQL
-  computes bit operators in unsigned 64 bits); a bit-value or hexadecimal literal is
-  flagged; ``!qty`` is a number tested as a condition.
+* Section 9.1, MySQL: a SET of several settings becomes one SET per setting; the bit
+  operators keep MySQL's reading in parentheses (and MySQL computes them in unsigned 64
+  bits), a chain of comparisons or a ``!`` in parentheses or cast to an integer; a bit-value
+  or hexadecimal literal is flagged; ``!qty`` is a number tested as a condition.
 * Section 9.1, PostgreSQL: a SET or BEGIN Aurora DSQL refuses, or a set_config() of such a
   parameter, is flagged; a continued N'', B'' or X'' string becomes one string, and an E'' /
   U&'' one is copied with a ``--`` comment between the parts; a bit string is flagged.
@@ -319,15 +319,29 @@ _SENTENCES_9_1 = {
         "設定ごとに 1 つの `SET` に分けられ、それぞれ個別に書き換えられるかフラグが付きます。",
     },
     "operators": {
-        "en": "MySQL's `!`, its bit operators (`^`, `|`, `&`, `<<`, `>>`, `~`) and a chain of "
-        "comparisons (`x = y < z`) are put in parentheses where Aurora DSQL would read them "
-        "otherwise, so they keep MySQL's reading (`2 * 3 ^ 1` becomes `2 * (3 # 1)`).",
-        "ko": "MySQL의 `!`, 비트 연산자(`^`, `|`, `&`, `<<`, `>>`, `~`), 이어진 비교(`x = y < z`)는 "
-        "Aurora DSQL이 다르게 읽을 곳에서 괄호로 묶어, MySQL이 읽는 방식을 유지합니다(`2 * 3 ^ 1`은 "
-        "`2 * (3 # 1)`이 됩니다).",
-        "ja": "MySQL の `!`、ビット演算子（`^`、`|`、`&`、`<<`、`>>`、`~`）、連続した比較（`x = y "
-        "< z`）は、Aurora DSQL が別の読み方をする箇所で括弧で囲まれ、MySQL の読み方が保たれます"
-        "（`2 * 3 ^ 1` は `2 * (3 # 1)` になります）。",
+        "en": "MySQL's bit operators (`^`, `|`, `&`, `<<`, `>>`, `~`) are put in parentheses where "
+        "Aurora DSQL would read them otherwise, so they keep MySQL's reading (`2 * 3 ^ 1` becomes "
+        "`2 * (3 # 1)`).",
+        "ko": "MySQL의 비트 연산자(`^`, `|`, `&`, `<<`, `>>`, `~`)는 Aurora DSQL이 다르게 읽을 곳에서 "
+        "괄호로 묶어, MySQL이 읽는 방식을 유지합니다(`2 * 3 ^ 1`은 `2 * (3 # 1)`이 됩니다).",
+        "ja": "MySQL のビット演算子（`^`、`|`、`&`、`<<`、`>>`、`~`）は、Aurora DSQL が別の読み方を"
+        "する箇所で括弧で囲まれ、MySQL の読み方が保たれます（`2 * 3 ^ 1` は `2 * (3 # 1)` に"
+        "なります）。",
+    },
+    "chains": {
+        "en": "A chain of comparisons (`x = y < z`) or a `!` inside a larger expression "
+        "(`!x = y`), which Aurora DSQL refuses, keeps MySQL's reading too: the inner comparison "
+        "or `!` is put in parentheses, or cast to an integer where the other operand is a number "
+        "(`x = y < z` becomes `CAST(x = y AS INT) < z` once Evaluation has read the columns' "
+        "types).",
+        "ko": "Aurora DSQL이 거부하는 이어진 비교(`x = y < z`)나 더 큰 식 안의 `!`(`!x = y`)도 "
+        "MySQL이 읽는 방식을 유지합니다: 안쪽의 비교나 `!`를 괄호로 묶거나, 다른 피연산자가 숫자이면 "
+        "정수로 캐스트합니다(Evaluation이 열의 타입을 읽은 뒤에는 `x = y < z`가 "
+        "`CAST(x = y AS INT) < z`가 됩니다).",
+        "ja": "Aurora DSQL が拒否する連続した比較（`x = y < z`）や、より大きな式の中の `!`"
+        "（`!x = y`）も MySQL の読み方が保たれます: 内側の比較または `!` は括弧で囲まれるか、"
+        "もう一方のオペランドが数値なら整数にキャストされます（Evaluation が列の型を読み取った後"
+        "は、`x = y < z` は `CAST(x = y AS INT) < z` になります）。",
     },
     "unsigned": {
         "en": "MySQL computes bit operators in unsigned 64 bits and Aurora DSQL in the operands' "
@@ -420,13 +434,19 @@ _FACTS_9_1 = [
      "SET client_encoding = 'UTF8'; SET TIME ZONE 'UTC'", AUTO, []),
     (MYSQL, "SET NAMES utf8mb4, sql_mode = ''", "SET client_encoding = 'UTF8'; SET sql_mode = ''",
      MANUAL_GRADE, ["SESSION_SETTING"]),
-    # !, the bit operators and a chain of comparisons keep MySQL's reading.
+    # The bit operators keep MySQL's reading in parentheses.
     (MYSQL, "SELECT 2 * 3 ^ 1", "SELECT 2 * (3 # 1)", AUTO, []),
     (MYSQL, "SELECT 4 | 1 & 2", "SELECT 4 | (1 & 2)", AUTO, []),
+    # A chain of comparisons or a ! inside a larger expression: cast to an integer where the
+    # other operand is a number, else in parentheses.
     (MYSQL, "SELECT id FROM t WHERE x = y < z", "SELECT id FROM t WHERE CAST(x = y AS INT) < z",
      AUTO, []),
     (MYSQL, "SELECT id FROM t WHERE !x = y",
      "SELECT id FROM t WHERE CAST(NOT (x <> 0) AS INT) = y", AUTO, []),
+    (MYSQL, "SELECT id FROM t WHERE x < y = TRUE", "SELECT id FROM t WHERE (x < y) = TRUE",
+     AUTO, []),
+    (MYSQL, "SELECT id FROM t WHERE !x IS NULL", "SELECT id FROM t WHERE (NOT (x <> 0)) IS NULL",
+     AUTO, []),
     (MYSQL, "SELECT id FROM t WHERE !qty", "SELECT id FROM t WHERE NOT (qty <> 0)", AUTO, []),
     # A bit operator's value is not rewritten: ~0 stays ~0, which Aurora DSQL computes signed.
     (MYSQL, "SELECT ~0", "SELECT ~0", AUTO, []),
