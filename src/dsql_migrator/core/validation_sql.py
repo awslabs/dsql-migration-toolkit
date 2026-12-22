@@ -890,13 +890,34 @@ def build_pg_pk_token_sql(
     so nothing can break out of the SQL (Requirement 9.4). A single read-only
     ``SELECT`` ordered by primary key and bounded by ``LIMIT`` -- no scan, no count.
     ``source_is_postgres`` selects the numeric-scale rule (see :func:`_numeric_render_scale`).
+
+    For a PostgreSQL source both ends run this, and the key comes back as TEXT
+    (``pk::text``), the same on both, as :func:`build_pg_pk_first_page_sql`'s does: loaded
+    natively, a ``time`` key of ``24:00:00`` raised psycopg's DataError on either end. It is
+    still sorted as itself, on the column qualified by its table. For a MySQL source only a
+    time key is read as text (a MySQL TIME of 24:00:00 is written as one), and
+    ``validator._norm_pk`` spells the MySQL driver's value the same way; any other key is
+    compared with the MySQL driver's value, as before.
     """
+    table_sql = _pg_table_identifier(table.name)
+    pk = sql.Identifier(pk_column)
+    if source_is_postgres or _is_time_of_day_key(table, pk_column):
+        selected: sql.Composable = sql.SQL("{}::text").format(pk)
+        order: sql.Composable = _pg_qualified_order(table_sql, (pk_column,))
+    else:
+        selected = order = pk
     return sql.SQL(
-        "SELECT {pk} AS pk, {token} AS tok FROM {table} ORDER BY {pk} LIMIT {limit}"
+        "SELECT {selected} AS pk, {token} AS tok FROM {table} ORDER BY {order} LIMIT {limit}"
     ).format(
-        pk=sql.Identifier(pk_column), token=_pg_row_token(table, source_is_postgres),
-        table=_pg_table_identifier(table.name), limit=sql.Literal(sample_size),
+        selected=selected, token=_pg_row_token(table, source_is_postgres),
+        table=table_sql, order=order, limit=sql.Literal(sample_size),
     )
+
+
+def _is_time_of_day_key(table: TableDef, pk_column: str) -> bool:
+    """Whether a MySQL source's ``pk_column`` is stored as a ``time`` on the target."""
+    column = next((c for c in table.columns if c.name == pk_column), None)
+    return column is not None and _checksum_kind(column) == "time"
 
 
 # ---------------------------------------------------------------------------

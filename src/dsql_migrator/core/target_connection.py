@@ -634,12 +634,16 @@ def _default_connect_factory() -> ConnectFactory:
     return connect
 
 
-# PostgreSQL's time and time with time zone (pg_type OIDs, the same on Aurora DSQL).
+# PostgreSQL's time and time with time zone, date, timestamp and timestamp with time zone
+# (pg_type OIDs, the same on Aurora DSQL).
 TIME_OID = 1083
 TIMETZ_OID = 1266
+DATE_OID = 1082
+TIMESTAMP_OID = 1114
+TIMESTAMPTZ_OID = 1184
 
 
-def load_times_as_text(context: Any) -> None:
+def load_times_as_text(context: Any, *, dates: bool = False) -> None:
     """Have ``context`` -- a psycopg connection or cursor -- hand ``time`` / ``timetz`` values
     over as the server's own text instead of a Python ``datetime.time``.
 
@@ -648,13 +652,18 @@ def load_times_as_text(context: Any) -> None:
     the client when such a value is fetched, from PostgreSQL and Aurora DSQL alike. For a
     read whose values are compared, not computed with. Anything without psycopg's
     ``adapters`` (a test double) is left as it is.
+
+    ``dates``: ``date`` / ``timestamp`` / ``timestamptz`` too, which hold ``infinity``, a BC
+    date and a year past 9999 that ``datetime`` cannot either ("date too large (after year
+    10K)"), and which Full Load reads from a PostgreSQL source as text.
     """
     adapters = getattr(context, "adapters", None)
     if adapters is None:
         return
     from psycopg.types.string import TextLoader  # local import: keep module import light
 
-    for oid in (TIME_OID, TIMETZ_OID):
+    oids = (TIME_OID, TIMETZ_OID) + ((DATE_OID, TIMESTAMP_OID, TIMESTAMPTZ_OID) if dates else ())
+    for oid in oids:
         adapters.register_loader(oid, TextLoader)
 
 

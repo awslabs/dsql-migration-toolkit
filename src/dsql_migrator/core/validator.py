@@ -84,6 +84,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Protocol, Sequence
 
 from psycopg import sql
@@ -201,7 +202,17 @@ def _norm_pk(value: object) -> str:
     on the column type; normalizing integral values to a plain base-10 string keeps
     a PK that is present on both sides from being spuriously classified as
     missing/extra purely due to representation (mirrors ``max_pk_source``).
+
+    A MySQL TIME key (the driver's ``timedelta``) is spelled as the target's text of the
+    time of day it was stored as (``01:00:00.5``, ``24:00:00``; see
+    :func:`~dsql_migrator.core.validation_sql.build_pg_pk_token_sql`): ``str()`` printed
+    ``1:00:00.500000``, which no target key ever equalled.
     """
+    if isinstance(value, timedelta) and timedelta(0) <= value <= timedelta(days=1):
+        seconds, micros = divmod(value // timedelta(microseconds=1), 10**6)
+        hours, rest = divmod(seconds, 3600)
+        clock = f"{hours:02d}:{rest // 60:02d}:{rest % 60:02d}"
+        return clock + (f".{micros:06d}".rstrip("0") if micros else "")
     try:
         return str(int(value))  # type: ignore[arg-type]
     except (TypeError, ValueError):
@@ -1437,7 +1448,8 @@ def _target_pk_tokens(
 
     Bounded by ``LIMIT`` -- at most ``sample_size`` rows are read, in PK order, via
     the primary-key index. PK and token stringified for cross-engine comparison.
-    ``source_is_postgres`` is forwarded to the PG token builder for the numeric-scale rule.
+    ``source_is_postgres`` is forwarded to the PG token builder for the numeric-scale rule
+    (and the key read as text, :func:`build_pg_pk_token_sql`).
     """
     cursor = connection.cursor()
     try:

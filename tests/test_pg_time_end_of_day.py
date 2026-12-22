@@ -22,7 +22,7 @@ from __future__ import annotations
 import importlib
 import re
 import sys
-from datetime import time
+from datetime import time, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -552,3 +552,219 @@ def test_compare_rows_reads_a_time_key_range_ending_at_24_00(compare_rows) -> No
     assert count_result(s["count"], t["count"], (s["min"], s["max"]), (t["min"], t["max"])) == (
         "MATCH", True,
     )
+
+
+# ---------------------------------------------------------------------------
+# Validation's row-diff sample: (key, token) pairs from both ends
+# ---------------------------------------------------------------------------
+
+_SHIFTS = TableDef(
+    name="app.shifts",
+    columns=[
+        ColumnDef(name="t", mysql_type="time without time zone", nullable=False),
+        ColumnDef(name="v", mysql_type="text"),
+    ],
+    primary_key=["t"],
+)
+
+
+def _token_rows(rows: dict[str, str], statement: str, adapters: AdaptersMap) -> list[tuple]:
+    """The ``(pk, tok)`` rows a key-token statement returns from a table keyed by a time:
+    in the time's own order, up to its LIMIT, each key as text when the statement casts it
+    and otherwise loaded the way psycopg loads a time through ``adapters``."""
+    assert statement.startswith("SELECT ") and " AS tok FROM " in statement, statement
+    limit = int(re.search(r"LIMIT (\d+)$", statement).group(1))
+    as_text = statement.startswith('SELECT "t"::text AS pk, ')
+    ordered = sorted(rows.items(), key=lambda item: _micros(item[0]))[:limit]
+    return [
+        (key if as_text else _psycopg_load(adapters, _TIME_OID, key), token)
+        for key, token in ordered
+    ]
+
+
+class _TokenTargetCursor:
+    def __init__(self, rows: dict[str, str], statements: list[str]) -> None:
+        self.adapters = AdaptersMap(psycopg.adapters)
+        self._rows = rows
+        self._statements = statements
+        self._result: list[tuple] = []
+
+    def execute(self, statement: Any, params: Any = None) -> None:
+        text = statement.as_string(None)
+        self._statements.append(text)
+        self._result = _token_rows(self._rows, text, self.adapters)
+
+    def fetchall(self) -> list[tuple]:
+        return self._result
+
+    def close(self) -> None:
+        return None
+
+
+class _TokenTarget:
+    """The Aurora DSQL end: a psycopg connection whose cursors load through their own
+    adapters."""
+
+    def __init__(self, rows: dict[str, str]) -> None:
+        self.rows = rows
+        self.statements: list[str] = []
+
+    def cursor(self) -> _TokenTargetCursor:
+        return _TokenTargetCursor(self.rows, self.statements)
+
+
+class _TokenSourceResult:
+    def __init__(self, rows: list[tuple]) -> None:
+        self._rows = rows
+
+    def fetchall(self) -> list[tuple]:
+        return self._rows
+
+
+class _TokenSource:
+    """A PostgreSQL source's guarded SQLAlchemy connection, as Validation's shim drives it:
+    SQL text through ``exec_driver_sql``, values loaded by psycopg's default adapters -- no
+    cursor of its own to register a text loader on."""
+
+    def __init__(self, rows: dict[str, str]) -> None:
+        self.rows = rows
+        self.statements: list[str] = []
+        self.connection = SimpleNamespace(driver_connection=None)
+
+    def exec_driver_sql(self, statement: str, params: Any = None, execution_options: Any = None):
+        self.statements.append(statement)
+        return _TokenSourceResult(_token_rows(self.rows, statement, AdaptersMap(psycopg.adapters)))
+
+
+def _validation_target(rows: dict[str, str]) -> tuple[Any, _TokenTarget]:
+    """The target as Validation holds it: behind its reconnecting proxy, whose cursors
+    are its own (no psycopg ``adapters`` to register a loader on)."""
+    from dsql_migrator.core.validator import _ReconnectingTargetConnection
+
+    target = _TokenTarget(rows)
+    return _ReconnectingTargetConnection(lambda: target), target
+
+
+def test_the_row_diff_sample_reads_a_time_key_holding_24_00_on_both_ends() -> None:
+    """The dev-only row-diff sample read each end's keys as Python times, so a 24:00:00
+    key within the sample raised DataError and the mismatched table came out an error
+    instead of naming the key that differs. Both ends now hand the key over as text."""
+    from dsql_migrator.core.models import RowDiffKind
+    from dsql_migrator.core.validator import _diff_pks
+
+    source = _TokenSource({"00:00:00": "1", "12:30:00.25": "2", "24:00:00": "3"})
+    proxy, target = _validation_target({"00:00:00": "1", "12:30:00.25": "9", "24:00:00": "3"})
+
+    sample = _diff_pks(source, proxy, _SHIFTS, 10, dialect_for(SourceType.POSTGRES))
+
+    assert sample is not None
+    assert [(f.pk, f.kind) for f in sample.findings] == [
+        ("12:30:00.25", RowDiffKind.VALUE_MISMATCH)
+    ]
+    # The key is cast for the read only: both ends still page it in its own order, on the
+    # column qualified by its table (an alias "pk" must not sort the text).
+    for statement in source.statements + target.statements:
+        assert statement.startswith('SELECT "t"::text AS pk, '), statement
+        assert statement.endswith(' ORDER BY "app"."shifts"."t" LIMIT 10'), statement
+
+
+_MYSQL_SHIFTS = TableDef(
+    name="app.shifts",
+    columns=[
+        ColumnDef(name="t", mysql_type="time", target_type="time", nullable=False),
+        ColumnDef(name="v", mysql_type="varchar(10)", target_type="varchar(10)"),
+    ],
+    primary_key=["t"],
+)
+
+
+class _MySQLTokenSource:
+    """A MySQL source's connection: a TIME key comes off the driver as a ``timedelta``."""
+
+    def __init__(self, rows: dict[timedelta, str]) -> None:
+        self.rows = rows
+        self.statements: list[str] = []
+
+    def execute(self, statement: Any, params: dict) -> list[tuple]:
+        self.statements.append(str(statement))
+        return sorted(self.rows.items())[: params["sample_size"]]
+
+
+def test_the_row_diff_sample_meets_a_mysql_sources_time_keys_on_the_target() -> None:
+    """A MySQL source's TIME of 24:00:00 is written as 24:00:00, which the target's read
+    raised on too. The target hands a time key over as text, and the MySQL driver's
+    timedelta is spelled the same way -- str() printed '1:00:00.500000', which no target
+    key ever equalled, so every key read as missing on one side and extra on the other."""
+    from dsql_migrator.core.models import RowDiffKind
+    from dsql_migrator.core.validator import _diff_pks
+
+    source = _MySQLTokenSource({
+        timedelta(0): "1",
+        timedelta(hours=1, microseconds=500000): "2",
+        timedelta(hours=12, minutes=30): "3",
+        timedelta(days=1): "4",
+    })
+    proxy, target = _validation_target(
+        {"00:00:00": "1", "01:00:00.5": "2", "12:30:00": "9", "24:00:00": "4"}
+    )
+
+    sample = _diff_pks(source, proxy, _MYSQL_SHIFTS, 10, dialect_for(SourceType.MYSQL))
+
+    assert sample is not None
+    assert [(f.pk, f.kind) for f in sample.findings] == [
+        ("12:30:00", RowDiffKind.VALUE_MISMATCH)
+    ]
+    assert target.statements[0].startswith('SELECT "t"::text AS pk, ')
+    assert target.statements[0].endswith(' ORDER BY "app"."shifts"."t" LIMIT 10')
+
+
+def test_a_mysql_sources_other_keys_keep_their_native_target_read() -> None:
+    """Only a time key is cast for a MySQL source: any other is still compared with the
+    MySQL driver's value, by the statement it always ran."""
+    from dsql_migrator.core.validation_sql import build_pg_pk_token_sql
+
+    table = TableDef(
+        name="app.orders",
+        columns=[ColumnDef(name="id", mysql_type="decimal(10,2)", target_type="numeric(10,2)")],
+        primary_key=["id"],
+    )
+    text = build_pg_pk_token_sql(table, "id", 5).as_string(None)
+    assert text.startswith('SELECT "id" AS pk, ') and text.endswith(' ORDER BY "id" LIMIT 5')
+    # A MySQL TIME kept for durations (remapped to interval) is no time of day either.
+    durations = TableDef(
+        name="app.d",
+        columns=[ColumnDef(name="t", mysql_type="time", target_type="interval")],
+        primary_key=["t"],
+    )
+    assert build_pg_pk_token_sql(durations, "t", 5).as_string(None).startswith(
+        'SELECT "t" AS pk, '
+    )
+
+
+def test_a_mysql_time_key_is_spelled_as_the_target_prints_it() -> None:
+    from dsql_migrator.core.validator import _norm_pk
+
+    assert _norm_pk(timedelta(0)) == "00:00:00"
+    assert _norm_pk(timedelta(hours=1, microseconds=500000)) == "01:00:00.5"
+    assert _norm_pk(timedelta(hours=23, minutes=59, seconds=59, microseconds=999999)) == (
+        "23:59:59.999999"
+    )
+    assert _norm_pk(timedelta(days=1)) == "24:00:00"
+    # A duration outside a day is no time of day (it never reached a time column).
+    assert _norm_pk(timedelta(hours=-1)) == str(timedelta(hours=-1))
+    assert _norm_pk(timedelta(hours=25)) == str(timedelta(hours=25))
+    # Other keys are unchanged.
+    assert _norm_pk(7) == "7" and _norm_pk("24:00:00") == "24:00:00"
+
+
+def test_a_key_named_pk_is_cast_but_sorted_as_itself() -> None:
+    from dsql_migrator.core.validation_sql import build_pg_pk_token_sql
+
+    table = TableDef(
+        name="app.t",
+        columns=[ColumnDef(name="pk", mysql_type="time without time zone", nullable=False)],
+        primary_key=["pk"],
+    )
+    text = build_pg_pk_token_sql(table, "pk", 5, source_is_postgres=True).as_string(None)
+    assert text.startswith('SELECT "pk"::text AS pk, ')
+    assert text.endswith(' FROM "app"."t" ORDER BY "app"."t"."pk" LIMIT 5')

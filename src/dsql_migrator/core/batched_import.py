@@ -116,7 +116,7 @@ from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from datetime import time as time_of_day
 from decimal import Decimal
 from enum import Enum
@@ -142,7 +142,10 @@ from dsql_migrator.core.occ import (
     with_occ_retry,
 )
 from dsql_migrator.core.target_connection import (
+    DATE_OID,
     TIME_OID,
+    TIMESTAMP_OID,
+    TIMESTAMPTZ_OID,
     DsqlConnector,
     _safe_close,
     is_dropped_connection,
@@ -1118,6 +1121,17 @@ _CIDR_OID = 650
 # trailing zeros, so both sides compare as (hour, minute, second, microsecond).
 _TIME_TEXT_RE = re.compile(r"(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?")
 
+# date / timestamp / timestamptz keys, by the same type report. Full Load reads them from a
+# PostgreSQL source as TEXT too (``datetime`` cannot hold ``infinity``, a BC date or a year
+# past 9999), while the SELECT read the target's keys back as Python dates and datetimes:
+# never equal, so every present key looked missing and the re-insert hit 23505 until its
+# retries ran out -- and an ``infinity`` key raised DataError on the read. The SELECT reads
+# them as text now and both sides are parsed into one Python value: a MySQL source's key
+# arrives as a date / naive DATETIME / aware UTC TIMESTAMP, and a naive value bound to a
+# timestamptz is read in the session's zone, which DsqlConnector pins to UTC. What
+# ``datetime`` cannot hold stays text, spelled the same on both ends (ISO DateStyle, UTC).
+_DATE_KEY_OIDS = (DATE_OID, TIMESTAMP_OID, TIMESTAMPTZ_OID)
+
 
 def _key_parameter(value: object) -> object:
     """A key value as the SELECT-filter binds it: a whole ``Decimal`` as an ``int``.
@@ -1136,8 +1150,8 @@ def _key_parameter(value: object) -> object:
 
 def _normalize_key(values: tuple, description: object) -> tuple:
     """Make a key tuple comparable across the wire's padding rules (see :data:`_BPCHAR_OID`)
-    and the text and native forms of the network types (see :data:`_INET_OID`) and of a
-    time (see :data:`_TIME_TEXT_RE`)."""
+    and the text and native forms of the network types (see :data:`_INET_OID`), of a time
+    (see :data:`_TIME_TEXT_RE`) and of a date or timestamp (see :data:`_DATE_KEY_OIDS`)."""
     columns = tuple(description or ())
     if not columns or len(columns) != len(values):
         return values
@@ -1164,6 +1178,21 @@ def _normalize_key_value(value: object, type_code: object) -> object:
         if match is not None:
             hour, minute, second, fraction = match.groups()
             return (int(hour), int(minute), int(second), int((fraction or "").ljust(6, "0")))
+    if type_code in _DATE_KEY_OIDS and value is not None:
+        return _date_key_value(value, type_code)
+    return value
+
+
+def _date_key_value(value: object, type_code: object) -> object:
+    """A date / timestamp / timestamptz key as one Python value (see :data:`_DATE_KEY_OIDS`)."""
+    if isinstance(value, str):
+        parse = date.fromisoformat if type_code == DATE_OID else datetime.fromisoformat
+        try:
+            value = parse(value)
+        except ValueError:
+            return value  # infinity, a BC date, a year past 9999: its text, on both ends
+    if type_code == TIMESTAMPTZ_OID and isinstance(value, datetime) and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
     return value
 
 
@@ -2239,8 +2268,9 @@ class BatchedImporter:
         for _attempt in range(max_attempts):
             with pool.lease() as connection:
                 cursor = connection.cursor()
-                # A time key comes back as text: a Python time cannot hold 24:00:00.
-                load_times_as_text(cursor)
+                # A time, date or timestamp key comes back as text: Python's cannot hold
+                # 24:00:00, infinity or a year past 9999 (_normalize_key compares them).
+                load_times_as_text(cursor, dates=True)
                 insert_cursor = None
                 try:
                     cursor.execute(select_sql, select_params)
