@@ -22,12 +22,10 @@
 * Chapter 2's Replace bullet says the REPLACE confirmation (and Apply to target's Replace)
   names the triggers each dropped table loses, with their definitions to copy, and its
   trigger row says the confirmation names them.
-* Section 5.4 has a bullet for a CHECKSUM difference on a table with a trigger, after the
-  target-surplus bullet: reload that table (Reload specific tables, Drop & reload; for CDC,
-  stop CDC first and start it again after), re-run Validation, then re-create the trigger
-  (for CDC at cut over), in that order because for CDC Validation comes before Cut over.
-  (Final review) It gives that route itself: How to recover gives a re-run of every table
-  for such a mismatch (an append for Full load only), which the bullet says.
+* Section 5.4 has a bullet for a CHECKSUM difference on a table with a trigger. (v0.1.597:
+  Validation names such triggers, and the bullet says so; its text pin moved to
+  tests/test_manual_v597.py.) The fact pin below stays: How to recover gives a re-run of
+  every table for such a mismatch (an append for Full load only), which the bullet says.
 * (step 10) Section 10.3's runbooks point to the Cut over blocks: *Before you repoint:
   re-create triggers and routines* (each trigger and routine Evaluation found) and its
   **Check Aurora DSQL**, shown only when Evaluation found a trigger, or a routine other than
@@ -414,56 +412,6 @@ def test_chapter_2_says_the_replace_confirmation_names_the_dropped_triggers(lang
 
 
 # -- Section 5.4 ----------------------------------------------------------------------------
-
-_CHECKSUM_BULLET = {
-    "en": "A CHECKSUM difference on a table that has a trigger on Aurora DSQL: a trigger enabled "
-    "while the load or CDC wrote may have changed the copied rows. Reload that table on the "
-    "Full Load step (**Reload specific tables**, choosing **Drop & reload**; for a CDC "
-    "migration, stop CDC first and start it again after the reload), then re-run Validation; "
-    "the reload drops the trigger, so re-create it after the load (for CDC, at cut over after "
-    "the final drain). **How to recover** below gives a re-run of every table instead, which "
-    "for Full load only appends and keeps the changed rows.",
-    "ko": "Aurora DSQL에 트리거가 있는 테이블의 CHECKSUM 차이: 적재나 CDC가 쓰는 동안 활성화되어 "
-    "있던 트리거가 복사된 행을 바꿨을 수 있습니다. Full Load 단계에서 그 테이블을 다시 적재한 "
-    "뒤(**Reload specific tables**에서 **Drop & reload** 선택. CDC 마이그레이션이라면 먼저 CDC를 "
-    "멈추고, 다시 적재한 뒤 CDC를 다시 시작) Validation을 다시 실행하세요. 다시 적재하면 트리거가 "
-    "삭제되므로, 적재가 끝난 뒤에(CDC라면 최종 드레인 후 cut over 시점에) 트리거를 다시 만드세요. "
-    "아래 **How to recover**는 대신 모든 테이블을 다시 실행하는 경로를 안내하며, Full load "
-    "only에서는 그 재실행이 append라서 바뀐 행이 그대로 남습니다.",
-    "ja": "Aurora DSQL にトリガーがあるテーブルの CHECKSUM の差異: ロードまたは CDC の書き込み中に"
-    "有効だったトリガーが、コピーされた行を変更した可能性があります。Full Load ステップでその"
-    "テーブルを再ロードし（**Reload specific tables** で **Drop & reload** を選択。CDC 移行では"
-    "先に CDC を停止し、再ロードの後に CDC を再開）、Validation を再実行してください。再ロードで"
-    "トリガーは削除されるため、ロードが終わってから（CDC ならカットオーバー時、最終ドレインの後に）"
-    "作り直してください。下の **How to recover** は代わりにすべてのテーブルの再実行を示し、Full "
-    "load only ではその再実行が append なので、変更された行はそのまま残ります。",
-}
-# The bullet before it, and the rule of thumb after the bullets.
-_SURPLUS = {"en": "A **target surplus**", "ko": "**타깃 잉여**", "ja": "**ターゲット超過**"}
-_RULE_OF_THUMB = {"en": "**Rule of thumb:**", "ko": "**경험칙:**", "ja": "**経験則:**"}
-# Re-run Validation, then re-create the trigger: for CDC, Validation (Step 4) comes before
-# Cut over (Step 5), where the trigger is re-created.
-_ORDER = {
-    "en": ("then re-run Validation", "re-create it after the load"),
-    "ko": ("Validation을 다시 실행하세요", "트리거를 다시 만드세요"),
-    "ja": ("Validation を再実行してください", "作り直してください"),
-}
-
-
-@pytest.mark.parametrize("lang", LANGS)
-def test_5_4_says_how_to_recover_a_table_a_trigger_changed(lang: str) -> None:
-    section = _section(lang, "05-validation.md", "## 5.4", "## 5.5")
-    bullet = _flat(lang, _CHECKSUM_BULLET[lang])
-    assert bullet in section, lang
-    at = section.index(bullet)
-    assert section.index(_flat(lang, _SURPLUS[lang])) < at, lang
-    assert at < section.index(_flat(lang, _RULE_OF_THUMB[lang])), lang
-    recover, recreate = (_flat(lang, phrase) for phrase in _ORDER[lang])
-    assert bullet.index(recover) < bullet.index(recreate), lang
-    # The bullet names the per-table route itself: How to recover does not give it here.
-    assert bullet.index(_flat(lang, "**Reload specific tables**")) < bullet.index(recover), lang
-    assert not bullet.startswith(_flat(lang, "**How to recover**")), lang
-
 
 @pytest.mark.parametrize("mtype", ["full_load_only", "full_load_and_cdc"])
 def test_fact_how_to_recover_re_runs_every_table_for_a_row_a_trigger_changed(mtype) -> None:

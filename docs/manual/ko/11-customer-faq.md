@@ -512,8 +512,7 @@ EC2 호스트에서는 호스트 역할)에게는 Secrets Manager를 통한 사�
 시크릿도 들어 있어서, 편집기나 `cat`으로 열면 시크릿이 화면에 나오고, Session Manager가 세션
 로그를 남긴다면 로그에도 남습니다.
 `echo 'DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID=<key>' | sudo tee -a /etc/dsql-migrator.env >/dev/null`을
-실행한 다음 `sudo systemctl restart dsql-migrator`로 앱을 재시작하세요. 실제 배포 환경에서는
-테스트하지 않았습니다.
+실행한 다음 `sudo systemctl restart dsql-migrator`로 앱을 재시작하세요.
 
 **Q30. 여러 마이그레이션을 동시에 하거나 도구를 수평 확장할 수 있나요?**
 

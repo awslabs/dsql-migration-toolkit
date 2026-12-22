@@ -587,7 +587,7 @@ DSQL では `text` のほうが長い値を保持できます。Full Load は、
 | `tsvector`, `tsquery` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL で届く | テキストとして保たれ、全文検索の演算子とインデックスはもう使えません。 |
 | `integer[]`, `text[]` and other arrays | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | JSON 配列として格納されます (`{1,2}` は `[1, 2]` になります): 配列の演算子と添字は JSON のものに置き換えてください。配列の列をキーとするテーブルは適用に失敗します (`PG_UNINDEXABLE_COLUMN`)。 |
 | `numeric[]` (no precision), `time with time zone[]`, `bytea[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | デッドレターになる | 配列と同じです。`numeric[]` にはソースで精度を指定してください (`numeric(p,s)[]` は CDC が運びます)。 |
-| `interval[]`, `money[]`, `xml[]`, `point[]`, `bit(n)[]`, `bit varying(n)[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL で届く | 配列と同じです。この表で *NULL で届く* とされているほかの型の配列も、NULL で届きます。 |
+| `interval[]`, `money[]`, `xml[]`, `point[]`, `bit(n)[]`, `bit varying(n)[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL で届く | 配列と同じです。この表で *NULL で届く* とされているほかの型の配列も NULL で届き、ドメインの配列も、そのドメインがどの型の上に作られていても NULL で届きます: Evaluation はこれを報告しませんが、Data Migration ステップの CDC チェック (*Every column's type can be carried by CDC*) は報告します。 |
 | `"char"`, `name`, `oid` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | PostgreSQL のシステム型です。Schema Conversion で列を `char(1)`、`varchar(63)`、または `bigint` に変更してください。 |
 | `jsonpath`, `pg_lsn`, `xid`, `regclass` (and `regtype`, `regproc`, …) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | PostgreSQL のシステム型です。Schema Conversion で列を `text` に変更してください。 |
 | Extension types: `citext`, `hstore`, `ltree`, PostGIS `geometry` and `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL には拡張機能がありません。Schema Conversion で列を `text` に変更してください (その場合 Full Load は値のテキスト形式をコピーします)。変更後の `citext` 列は大文字小文字を区別して比較します。 |

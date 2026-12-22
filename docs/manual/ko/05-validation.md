@@ -122,12 +122,16 @@ orphan records**를 끄고 다시 실행하세요. 비교가 일치했다면 데
 - CDC 중 **타깃 잉여**(타깃에만 있는 PK)는 보통 스트림이 아직 적용 안 한 소스 **삭제**입니다 — 수렴
   후 재확인하세요.
 - Aurora DSQL에 트리거가 있는 테이블의 CHECKSUM 차이: 적재나 CDC가 쓰는 동안 활성화되어 있던
-  트리거가 복사된 행을 바꿨을 수 있습니다. Full Load 단계에서 그 테이블을 다시 적재한
+  트리거가 복사된 행을 바꿨을 수 있습니다. 그 테이블의 행 수가 일치하면 Validation이 Aurora DSQL에
+  있는 그 테이블의 트리거를 할 일과 함께 알려 줍니다. Full Load 단계에서 그 테이블을 다시 적재한
   뒤(**Reload specific tables**에서 **Drop & reload** 선택. CDC 마이그레이션이라면 먼저 CDC를
-  멈추고, 다시 적재한 뒤 CDC를 다시 시작) Validation을 다시 실행하세요. 다시 적재하면 트리거가
+  멈추고, 다시 적재한 뒤 CDC를 다시 시작. Full Load 단계가 없는 CDC only에서는 먼저 마이그레이션
+  유형을 Full load + CDC로 바꿈) Validation을 다시 실행하세요. 다시 적재하면 트리거가
   삭제되므로, 적재가 끝난 뒤에(CDC라면 최종 드레인 후 cut over 시점에) 트리거를 다시 만드세요.
-  아래 **How to recover**는 대신 모든 테이블을 다시 실행하는 경로를 안내하며, Full load only에서는
-  그 재실행이 append라서 바뀐 행이 그대로 남습니다.
+  CDC only이고 이 세션에 Full Load 기록이 없으면 다시 적재할 테이블이 없으므로, 아래 **How to
+  recover**를 따르세요. 그 **Drop & reload**도 트리거를 삭제합니다. 그 밖의 경우 **How to
+  recover**는 대신 모든 테이블을 다시 실행하는 경로를 안내하며, Full load only에서는 그 재실행이
+  append라서 바뀐 행이 그대로 남습니다.
 
 > **경험칙:** 차이가 드리프트, 의도된 quarantine(초대형 값), 또는 아직 수렴 안 된 CDC로만 설명된다면
 > 마이그레이션은 건전합니다. 행 수가 일치하고 따라잡은 테이블에서 **설명되지 않는** 누락/잉여 PK가

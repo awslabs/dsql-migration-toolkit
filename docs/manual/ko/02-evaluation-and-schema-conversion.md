@@ -557,7 +557,7 @@ Aurora DSQL은 PostgreSQL 호환이므로 대부분의 타입은 그대로 유�
 | `tsvector`, `tsquery` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 텍스트로 유지되며, 전문 검색 연산자와 인덱스는 더 이상 적용되지 않습니다. |
 | `integer[]`, `text[]` and other arrays | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | JSON 배열로 저장됩니다(`{1,2}`는 `[1, 2]`가 됩니다): 배열 연산자와 첨자는 JSON 연산자로 바꾸세요. 배열 컬럼을 키로 하는 테이블은 적용에 실패합니다(`PG_UNINDEXABLE_COLUMN`). |
 | `numeric[]` (no precision), `time with time zone[]`, `bytea[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | dead-letter 처리 | 배열과 같습니다. `numeric[]`에는 소스에서 정밀도를 지정하세요(`numeric(p,s)[]`는 CDC가 옮깁니다). |
-| `interval[]`, `money[]`, `xml[]`, `point[]`, `bit(n)[]`, `bit varying(n)[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 배열과 같습니다. 이 표에서 *NULL로 도착*으로 표시한 다른 타입의 배열도 NULL로 도착합니다. |
+| `interval[]`, `money[]`, `xml[]`, `point[]`, `bit(n)[]`, `bit varying(n)[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 배열과 같습니다. 이 표에서 *NULL로 도착*으로 표시한 다른 타입의 배열도 NULL로 도착하며, 도메인의 배열도 그 도메인이 어떤 타입 위에 만들어졌든 NULL로 도착합니다: Evaluation은 이를 보고하지 않지만, Data Migration 단계의 CDC 검사(*Every column's type can be carried by CDC*)는 보고합니다. |
 | `"char"`, `name`, `oid` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | PostgreSQL 시스템 타입입니다. Schema Conversion에서 컬럼을 `char(1)`, `varchar(63)` 또는 `bigint`로 바꾸세요. |
 | `jsonpath`, `pg_lsn`, `xid`, `regclass` (and `regtype`, `regproc`, …) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | PostgreSQL 시스템 타입입니다. Schema Conversion에서 컬럼을 `text`로 바꾸세요. |
 | Extension types: `citext`, `hstore`, `ltree`, PostGIS `geometry` and `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL에는 확장(extension)이 없습니다. Schema Conversion에서 컬럼을 `text`로 바꾸세요(그러면 Full Load가 값의 텍스트 형태를 복사합니다). 이때 `citext` 컬럼은 대소문자를 구분해 비교합니다. |

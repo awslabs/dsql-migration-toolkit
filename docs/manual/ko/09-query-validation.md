@@ -53,9 +53,17 @@ MySQL의 세션 `SET`은 Aurora DSQL에 같은 설정이 있으면 바꿔 씁니
 `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ`가 됩니다. 그 밖의 MySQL
 설정은 작성된 그대로 두고 대신 할 일과 함께 표시합니다. Aurora DSQL에는 `sql_mode`, `autocommit`,
 `foreign_key_checks`, `unique_checks` 같은 MySQL 시스템 변수가 없고, 모든 트랜잭션을 `REPEATABLE READ`로
-실행하며, 서버 전체(`SET GLOBAL`) 설정도 없습니다.
-MySQL이 조건으로 검사하는 숫자(`WHERE qty`, `NOT qty`, `qty AND …`, `qty IS TRUE`, `IF(qty, …)`)는
-Evaluation이 컬럼 타입을 읽은 뒤에는 `qty <> 0`으로 씁니다. Aurora DSQL에서 boolean인 `TINYINT(1)` 컬럼은
+실행하며, 서버 전체(`SET GLOBAL`) 설정도 없습니다. 여러 설정을 한 번에 지정하는
+`SET`(`SET NAMES utf8mb4, time_zone = '+00:00'`)은 설정마다 하나씩의 `SET`으로 나뉘며, 각각 따로
+변환되거나 표시됩니다.
+MySQL의 `!`, 비트 연산자(`^`, `|`, `&`, `<<`, `>>`, `~`), 이어진 비교(`x = y < z`)는 Aurora DSQL이
+다르게 읽을 곳에서 괄호로 묶어, MySQL이 읽는 방식을 유지합니다(`2 * 3 ^ 1`은 `2 * (3 # 1)`이 됩니다).
+MySQL은 비트 연산을 부호 없는 64비트로, Aurora DSQL은 피연산자 자체의 부호 있는 타입으로 계산하므로,
+`~`, 음수 피연산자, 큰 시프트는 다른 수가 될 수 있습니다(`~0`은 MySQL에서 18446744073709551615,
+Aurora DSQL에서 -1). MySQL의 비트 값 리터럴이나 16진 리터럴(`b'101'`, `x'1F'`, `0x1F`)은 Aurora
+DSQL이 거부하는 비트 문자열이 되므로, 대신 쓸 숫자나 `bytea` 문자열과 함께 표시합니다.
+MySQL이 조건으로 검사하는 숫자(`WHERE qty`, `NOT qty` 또는 `!qty`, `qty AND …`, `qty IS TRUE`,
+`IF(qty, …)`)는 Evaluation이 컬럼 타입을 읽은 뒤에는 `qty <> 0`으로 씁니다. Aurora DSQL에서 boolean인 `TINYINT(1)` 컬럼은
 그대로 두고(Schema Conversion에서 타입을 바꿨다면 그 타입으로 읽습니다), 타입을 모르는 컬럼이나 숫자가 아닌 값(문자열, 날짜, JSON)은 대신 쓸 조건과 함께 표시합니다.
 이런 발견은 모두 **MANUAL**로 분류됩니다.
 애플리케이션 코드 전반의 안티패턴 스캔(단조 증가 키 — `AUTO_INCREMENT`,
@@ -70,12 +78,18 @@ serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema
 > Convert는 PostgreSQL 쿼리의 행 잠금도 위와 같이 표시합니다: 낙관적 동시성 제어에서의 `FOR UPDATE`, 그리고
 > `FOR UPDATE`로 바뀌는 `FOR SHARE` / `FOR NO KEY UPDATE`. `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`(그리고
 > `END AND CHAIN` / `ABORT AND CHAIN`)은 MySQL과 같이 `COMMIT; BEGIN` / `ROLLBACK; BEGIN`으로 씁니다.
+> Aurora DSQL이 거부하는 `SET`이나 `BEGIN`(세션이 설정할 수 없는 파라미터, 예를 들어
+> `session_replication_role`이나 `work_mem`, 모든 `SET TRANSACTION`, `REPEATABLE READ`가 아닌 격리
+> 수준), 그리고 그런 파라미터의 `set_config()`는 작성된 그대로 두고 대신 할 일과 함께 표시합니다.
 > 문자열 리터럴은 작성한 그대로 유지됩니다. 이스케이프 문자열(`E'...'`)과 유니코드 이스케이프
 > 문자열(`U&'...'`)은 `LIKE`·`ILIKE`·`SIMILAR TO`의 `ESCAPE` 문자로 쓰일 때와 다음 줄의 `'...'`로
-> 이어질 때에도 바뀌지 않고 복사되며(줄바꿈도 그대로 둡니다: PostgreSQL은 이어진 부분도 같은 이스케이프
-> 문자열로 읽습니다), 다음 줄로 이어진 일반 문자열은 PostgreSQL이 읽는 하나의 문자열(`'2024-01-'`와
-> `'01'`은 `'2024-01-01'`)이 됩니다. 달러 인용 문자열은 값이 같은 일반 따옴표 문자열이 됩니다. 유니코드
-> 이스케이프 식별자(`U&"..."`)는 수동 검토로 표시되므로, 이스케이프 대신 실제 문자로 이름을 적어 주세요.
+> 이어질 때(두 부분 사이에 `--` 주석이 있어도)에도 바뀌지 않고 복사되며(줄바꿈도 그대로 둡니다:
+> PostgreSQL은 이어진 부분도 같은 이스케이프 문자열로 읽습니다), 다음 줄로 이어진 일반 문자열과
+> `N'...'`·`B'...'`·`X'...'` 문자열은 PostgreSQL이 읽는 하나의 문자열(`'2024-01-'`와 `'01'`은
+> `'2024-01-01'`)이 됩니다. 달러 인용 문자열은 값이 같은 일반 따옴표 문자열이 됩니다. 비트
+> 문자열(`B'...'`, `X'...'`)은 Aurora DSQL에 비트 타입이 없으므로 표시됩니다: 비트를
+> 텍스트(`'10101'`)나 숫자로 쓰세요. 유니코드 이스케이프 식별자(`U&"..."`)는 수동 검토로 표시되므로,
+> 이스케이프 대신 실제 문자로 이름을 적어 주세요.
 
 원본과 변환된 SQL을 나란히 보여줘 무엇이 바뀌었는지 정확히 확인할 수 있습니다.
 

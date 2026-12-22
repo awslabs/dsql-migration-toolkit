@@ -63,9 +63,18 @@ MySQL's session `SET`s are written where Aurora DSQL has the setting: `SET NAMES
 MySQL setting is left as written and flagged with what to do instead: Aurora DSQL has no
 `sql_mode`, `autocommit`, `foreign_key_checks`, `unique_checks` or other MySQL system
 variable, runs every transaction at `REPEATABLE READ`, and has no server-wide (`SET GLOBAL`)
-settings.
-A number MySQL tests as a condition (`WHERE qty`, `NOT qty`, `qty AND …`, `qty IS TRUE`,
-`IF(qty, …)`) is written `qty <> 0` once Evaluation has read the column's type; a
+settings. A `SET` of several settings (`SET NAMES utf8mb4, time_zone = '+00:00'`) becomes one
+`SET` per setting, each converted or flagged on its own.
+MySQL's `!`, its bit operators (`^`, `|`, `&`, `<<`, `>>`, `~`) and a chain of comparisons
+(`x = y < z`) are put in parentheses where Aurora DSQL would read them otherwise, so they
+keep MySQL's reading (`2 * 3 ^ 1` becomes `2 * (3 # 1)`). MySQL computes bit operators in
+unsigned 64 bits and Aurora DSQL in the operands' own signed type, so `~`, a negative operand
+or a large shift can give another number (`~0` is 18446744073709551615 on MySQL, -1 on Aurora
+DSQL). A MySQL bit-value or hexadecimal literal (`b'101'`, `x'1F'`, `0x1F`) becomes a bit
+string, which Aurora DSQL refuses, so it is flagged with the number or the `bytea` string to
+write instead.
+A number MySQL tests as a condition (`WHERE qty`, `NOT qty` or `!qty`, `qty AND …`,
+`qty IS TRUE`, `IF(qty, …)`) is written `qty <> 0` once Evaluation has read the column's type; a
 `TINYINT(1)` column, a boolean on Aurora DSQL, is left as it is (unless Schema Conversion
 changed its type: it is then read as that type), and a column of unknown type or a value
 that is not a number (a string, a date, JSON) is flagged with the test to write.
@@ -82,14 +91,20 @@ scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupport
 > locks the same way (above): `FOR UPDATE` under optimistic concurrency, and `FOR SHARE` /
 > `FOR NO KEY UPDATE` rewritten to `FOR UPDATE`. `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`
 > (and `END AND CHAIN` / `ABORT AND CHAIN`) are written `COMMIT; BEGIN` / `ROLLBACK; BEGIN`,
-> as for MySQL. String literals are kept as written: an escape string (`E'...'`) or a Unicode
-> escape string (`U&'...'`) is copied unchanged, also as the `ESCAPE` character of a `LIKE`,
-> `ILIKE` or `SIMILAR TO` and when it is continued in a `'...'` on the next line (the line
-> break is kept: PostgreSQL reads the continued part as part of the same escape string); a
-> plain string continued on the next line becomes the one string PostgreSQL reads
-> (`'2024-01-'` then `'01'` is `'2024-01-01'`), and a dollar-quoted string becomes a plain
-> quoted one with the same value. A Unicode escape identifier (`U&"..."`) is flagged for
-> manual review: write the name with its characters instead.
+> as for MySQL. A `SET` or `BEGIN` Aurora DSQL refuses (a parameter it does not let a session
+> set, such as `session_replication_role` or `work_mem`, any `SET TRANSACTION`, an isolation
+> level other than `REPEATABLE READ`), or a `set_config()` of such a parameter, is kept as
+> written and flagged with what to do instead. String literals are kept as written: an escape
+> string (`E'...'`) or a Unicode escape string (`U&'...'`) is copied unchanged, also as the
+> `ESCAPE` character of a `LIKE`, `ILIKE` or `SIMILAR TO` and when it is continued in a
+> `'...'` on the next line, a `--` comment between the parts included (the line break is
+> kept: PostgreSQL reads the continued part as part of the same escape string); a plain,
+> `N'...'`, `B'...'` or `X'...'` string continued on the next line becomes the one string
+> PostgreSQL reads (`'2024-01-'` then `'01'` is `'2024-01-01'`), and a dollar-quoted string
+> becomes a plain quoted one with the same value. A bit string (`B'...'`, `X'...'`) is
+> flagged, because Aurora DSQL has no bit type: write the bits as text (`'10101'`) or as the
+> number. A Unicode escape identifier (`U&"..."`) is flagged for manual review: write the name
+> with its characters instead.
 
 The original and the converted SQL are shown side by side so you can see exactly what
 changed.

@@ -515,7 +515,7 @@ the single EC2 host, add the line in an SSM session without opening
 `/etc/dsql-migrator.env`, which also holds the app's cookie-signing secret (an editor or
 `cat` would show it on screen, and in the session log if Session Manager keeps one): run
 `echo 'DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID=<key>' | sudo tee -a /etc/dsql-migrator.env >/dev/null`,
-then `sudo systemctl restart dsql-migrator`. Not tested on a live deployment.
+then `sudo systemctl restart dsql-migrator`.
 
 **Q30. Can I run more than one migration / scale the tool horizontally?**
 
