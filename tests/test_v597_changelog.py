@@ -233,16 +233,23 @@ _HEADER_REFUSAL = {
     "ko": ("컬럼 제외가 관련되어", "나누어 읽은 테이블이 아직 CDC의 재생을 기다리는"),
     "ja": ("列の除外が関わる間", "分割して読んだテーブルがまだ CDC の再生を待つ間"),
 }
+# The headline's exception (CDC only runs with no dialog) and the cancelled dialog's Drop &
+# reload, which carries over no more than a confirmed one.
+_HEADER_NOT_CDC_ONLY = {"en": "(not in CDC only)", "ko": "(CDC only 제외)", "ja": "(CDC only を除く)"}
+_HEADER_CANCELLED = {"en": "even a cancelled one", "ko": "취소한 것이라도",
+                     "ja": "キャンセルしたものでも"}
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_header_bullet(language: str) -> None:
-    # The fact: test_the_header_opens_the_dialog_and_no_earlier_drop_carries_over (so a Drop &
-    # reload is chosen in that dialog each time; no Upgrade note repeats it).
+    # The facts: test_the_header_opens_the_dialog_and_no_earlier_drop_carries_over (so a Drop &
+    # reload is chosen in that dialog each time; no Upgrade note repeats it) and
+    # test_a_cdc_only_header_click_runs_directly_and_never_asks_for_the_dialog.
     bullet = _bullet(_section(language, _CHANGED), "Re-run migration")
     for marker in ("Start migration", "Full Load", "Drop & reload", "CDC only",
-                   *_HEADER_REFUSAL[language]):
+                   _HEADER_CANCELLED[language], *_HEADER_REFUSAL[language]):
         assert marker in bullet, (language, marker)
+    assert _HEADER_NOT_CDC_ONLY[language] in bullet.split("**")[1], language
     assert "Re-run migration" not in _section(language, _UPGRADE), language
 
 
@@ -810,6 +817,10 @@ def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
     _pg_collect_triggers(_Connection(), "app")
     assert "tgenabled" not in asked[0]
     assert not any("enabled" in field for field in ObjectRef.model_fields)
+    # Aurora DSQL's trigger state is read, so the line names the source's.
+    from dsql_migrator.core.target_introspector import TARGET_TRIGGERS_QUERY
+
+    assert "t.tgenabled" in TARGET_TRIGGERS_QUERY
     # An inet column loaded into text is read through CAST(... AS text) (`/32` kept).
     ip = SimpleNamespace(name="ip", mysql_type="inet", base_type=None)
     assert PostgresSourceDialect().select_column_sql(ip, target_type="text") == (
@@ -838,12 +849,17 @@ def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
     )
 
 
+# The trigger state left unread is the PostgreSQL source's: Aurora DSQL's is read (tgenabled).
+_SOURCE_TRIGGER_STATE = {"en": "PostgreSQL source trigger state", "ko": "PostgreSQL 소스 트리거의 상태",
+                         "ja": "PostgreSQL のソースのトリガーの状態"}
+
+
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_still_line_names_them(language: str) -> None:
     line = _bullet(_section(language, _KNOWN), _STILL[language])
-    for marker in ("Replace", "Drop & reload", "Check Aurora DSQL", "§10.3", "PostgreSQL",
-                   "`inet`", "`text`", "Evaluation", "`varchar`", "MySQL 5.7", "`E'...'`",
-                   "`\\'`", "`NOT NULL`"):
+    for marker in ("Replace", "Drop & reload", "Check Aurora DSQL", "§10.3",
+                   _SOURCE_TRIGGER_STATE[language], "`inet`", "`text`", "Evaluation",
+                   "`varchar`", "MySQL 5.7", "`E'...'`", "`\\'`", "`NOT NULL`"):
         assert marker in line, (language, marker)
 
 

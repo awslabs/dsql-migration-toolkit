@@ -11,7 +11,7 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 ### 変更
 
-- **ページヘッダーの Start migration / Re-run migration は Full Load のダイアログを開くようになりました:** そのため、前の Drop & reload は引き継がれず、CDC only では、列の除外が関わる間、または分割して読んだテーブルがまだ CDC の再生を待つ間は、実行を拒否します。
+- **ページヘッダーの Start migration / Re-run migration は Full Load のダイアログを開くようになりました (CDC only を除く):** そのため、前の Drop & reload は、キャンセルしたものでも引き継がれず、CDC only では、列の除外が関わる間、または分割して読んだテーブルがまだ CDC の再生を待つ間は、実行を拒否します。
 - **Deploy CDC infrastructure と Start CDC は、CDC が送る名前が 63 バイトを超える MySQL のテーブルを拒否します:** ソースで名前を短くするか、Full load only を使ってください。
 
 ### 修正

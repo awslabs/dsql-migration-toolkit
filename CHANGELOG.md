@@ -11,7 +11,7 @@ This release opens the Full Load dialog from the page header and fixes known iss
 
 ### Changed
 
-- **The page header's Start migration / Re-run migration opens the Full Load dialog,** so no earlier Drop & reload carries over; CDC only refuses over column exclusions or a table read in parts awaiting CDC's replay.
+- **The page header's Start migration / Re-run migration opens the Full Load dialog (not in CDC only),** so no earlier Drop & reload carries over, even a cancelled one; CDC only refuses over column exclusions or a table read in parts awaiting CDC's replay.
 - **Deploy CDC infrastructure and Start CDC refuse MySQL tables with a name over 63 bytes that CDC sends:** shorten it on the source or use Full load only.
 
 ### Fixed
@@ -30,7 +30,7 @@ This release opens the Full Load dialog from the page header and fixes known iss
 - **A changed or referenced key column named over 63 bytes can refuse an append or fail the foreign-key pass:** shorten it on the source.
 - **MySQL's bit operators are unsigned 64-bit, Aurora DSQL's signed:** results can differ with `~`, a negative operand or a large shift.
 - **A case-insensitive `REGEXP_LIKE` can miss MySQL's matches such as `ß` to `ss` and the Kelvin sign to `k`.**
-- **Still:** view triggers Replace or Drop & reload drops unlisted, Check Aurora DSQL's limits (§10.3), PostgreSQL trigger state, `inet` keys held as `text`, upper-case reserved words before Evaluation, bare-`varchar` domains, MySQL 5.7 bare-condition rounding, `E'...'` continued with `\'`, and the CDC check's inner-domain `NOT NULL`.
+- **Still:** view triggers Replace or Drop & reload drops unlisted, Check Aurora DSQL's limits (§10.3), PostgreSQL source trigger state, `inet` keys held as `text`, upper-case reserved words before Evaluation, bare-`varchar` domains, MySQL 5.7 bare-condition rounding, `E'...'` continued with `\'`, and the CDC check's inner-domain `NOT NULL`.
 
 ### Documentation
 
