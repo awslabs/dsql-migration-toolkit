@@ -5,6 +5,43 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.597
+
+This release makes the page header's Start migration open the Full Load dialog, lets MySQL tables named over 63 bytes load, and fixes known issues of v0.1.595 and v0.1.596.
+
+### Changed
+
+- **The page header's Start migration / Re-run migration opens the Full Load dialog (not in CDC only),** so no earlier Drop & reload carries over, even a cancelled one.
+- **Start CDC refuses a MySQL table with a name over 63 bytes that CDC sends** (the sink could store its values changed): shorten the name on the source, or use Full load only.
+
+### Fixed
+
+- **A MySQL table with a database, table or column name over 63 bytes passes the Full Load checks and loads.**
+- **Full Load's activity-log warning names as dropped the trigger of an empty table recreated for its new key.**
+- **Validation names the Aurora DSQL triggers on a table whose CHECKSUM differs.**
+- **Query Converter, MySQL:** `!`, bit operators and comparison chains keep MySQL's reading, a `SET` of several settings is split, an edited `TINYINT(1)` is read as its new type, `REGEXP_LIKE` keeps its match type, and a string after a JSON path is an alias.
+- **Query Converter, PostgreSQL source:** a `SET` or `BEGIN` Aurora DSQL refuses and a bit string are Review needed; continued `N'...'`, `B'...'` and `X'...'` strings are joined.
+- **Query Converter, row locks:** a MySQL outer-join lock through `TRIM`, `REGEXP`, `DATE_ADD` or a correlated `EXISTS` is no longer falsely refused.
+- **Data Migration's PostgreSQL CDC check names an array of a domain, which CDC leaves out.**
+- **A KMS denial on the CDC source secret now says what the key needs.**
+
+### Known issues
+
+- **A column named over 63 bytes in a changed key, or referenced by a foreign key, can refuse an append or fail the foreign-key pass:** shorten the name on the source.
+- **MySQL computes bit operators in unsigned 64 bits, Aurora DSQL in a signed type:** with `~`, a negative operand or a large shift the result can differ.
+- **Still:** a view's trigger a Replace or Drop & reload drops unlisted, Check Aurora DSQL's limits (§10.3), a PostgreSQL source trigger's state, an `inet` key held as `text`, an upper-case reserved word before Evaluation, a bare-`varchar` domain, MySQL 5.7's bare-condition rounding, an `E'...'` string continued with `\'`, and the CDC check's inner-domain `NOT NULL`.
+
+### Documentation
+
+- **The manual follows these changes** (chapter 2, §3.4, §3.5, §3.8, §5.4, §6.2, §9.1, §13.6 and the FAQ) in English, Korean and Japanese.
+
+### Upgrade notes
+
+- **App stack: image-only update, no IAM change** (finish or stop running jobs first); a single EC2 host runs it only when launched from it. **CDC: nothing to redeploy.**
+- **The page header's Start migration / Re-run migration now opens the Full Load dialog:** choose Drop & reload in it each time.
+- **Programs importing `dsql_migrator`:** a MySQL `SET` of several settings converts to several statements.
+- **Nothing to migrate; going back to v0.1.596 is possible.**
+
 ## v0.1.596
 
 This release names the target's triggers before the tool writes to or drops their tables, and Cut over lists the triggers and routines to re-create and the session time zone to set.

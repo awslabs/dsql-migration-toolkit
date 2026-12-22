@@ -18,9 +18,11 @@ the code fails here rather than leaving the entry wrong.
 * Known issues: v0.1.594's bullets this release fixes are gone; the ones it keeps are still
   there; the new ones (a PostgreSQL-source SET or BEGIN isolation level, MySQL's ``!`` and
   an untyped ``<=>`` precedence, a decimal on MySQL 5.7, a string alias after a JSON path,
-  a continued ``B'...'`` string) still hold in the code, and each says only what holds: the
+  a continued ``B'...'`` string) held in the code, and each says only what held: the
   ``<=>`` line is limited to columns of unknown type, and the JSON-path alias is not a
-  parse error.
+  parse error. v0.1.597 fixes the SET / BEGIN, ``!`` / ``<=>``, JSON-path alias and
+  ``B'...'`` ones (tests/test_v597_changelog.py pins the fixes); their released lines stay
+  pinned here, and the MySQL 5.7 and ``E'...'`` ones still hold.
 * Documentation: the manual bullet names what PostgreSQL CDC changes on the source, which
   10.4 lists.
 * Final review follow-up: the ``!`` line names ``!`` before a comparison, the continued-string
@@ -260,8 +262,8 @@ def test_known_issues_drop_what_this_release_fixes(language: str) -> None:
 
 
 def test_the_new_known_issues_still_hold() -> None:
-    # (A PostgreSQL-source SET Aurora DSQL refuses is Review needed since v0.1.597, pinned
-    # below; MySQL's ! keeping NOT's precedence is fixed in v0.1.597, pinned below too.)
+    # (A PostgreSQL-source SET Aurora DSQL refuses, MySQL's ! and <=> precedence and the
+    # JSON-path alias are fixed in v0.1.597: tests/test_v597_changelog.py pins the fixes.)
     # An E'' string continued with \' is still a parse error (the B'' continuation is
     # fixed in v0.1.597: tests/test_v597_continued_strings.py).
     escaped = _convert("SELECT E'a'\n'it\\'s'", SourceType.POSTGRES)
@@ -276,20 +278,8 @@ def test_the_new_known_issues_are_listed(language: str) -> None:
         assert marker in known, (language, marker)
 
 
-def test_a_postgresql_set_or_begin_aurora_dsql_refuses_is_review_needed_since_v0_1_597() -> None:
-    # Aurora DSQL runs every transaction at REPEATABLE READ and refuses another level; it
-    # refuses session_replication_role (tests/test_v597_postgresql_session_settings.py).
-    for sql in ("BEGIN ISOLATION LEVEL READ COMMITTED",
-                "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED"):
-        result = _convert(sql, SourceType.POSTGRES)
-        assert result.converted_sql == "BEGIN ISOLATION LEVEL READ COMMITTED", sql
-        assert result.classification is Classification.MANUAL, sql
-        assert [w.code for w in result.warnings] == ["SESSION_SETTING"], sql
-    pg_set = _convert("SET session_replication_role = replica", SourceType.POSTGRES)
-    assert pg_set.converted_sql == "SET session_replication_role = replica"
-    assert [w.code for w in pg_set.warnings] == ["SESSION_SETTING"]
-
-
+# Fixed in v0.1.597 (a PostgreSQL-source SET or BEGIN Aurora DSQL refuses is Review needed):
+# tests/test_v597_changelog.py pins the fix; the released line stays pinned here.
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_postgresql_set_line_names_begin_too(language: str) -> None:
     line = _bullet(_section(language, _KNOWN), "`session_replication_role`")
@@ -308,25 +298,8 @@ def _typed(*columns: tuple[str, str]) -> tuple:
     return tuple(table_type_index([table]).values())
 
 
-def test_null_safe_equal_before_a_comparison_keeps_its_reading_since_v0_1_597() -> None:
-    """The facts the known issue was pinned to, fixed in v0.1.597: MySQL's (x <=> y) = z is
-    written in parentheses before Evaluation too (it was x IS NOT DISTINCT FROM y = z, which
-    Aurora DSQL reads as x IS NOT DISTINCT FROM (y = z)), and !y IS NULL is (!y) IS NULL (it
-    was NOT y IS NULL). The v0.1.595 entry stays as released; its known-issue text is pinned
-    below."""
-    untyped = _convert("SELECT x <=> y = z FROM t")
-    assert untyped.converted_sql == "SELECT (x IS NOT DISTINCT FROM y) = z FROM t"
-    assert untyped.classification is Classification.AUTO
-    typed = _convert(
-        "SELECT x <=> y = z FROM t", column_types=_typed(("x", "int"), ("y", "int"), ("z", "int"))
-    )
-    assert typed.converted_sql == "SELECT CAST(x IS NOT DISTINCT FROM y AS INT) = z FROM t"
-    assert typed.classification is Classification.AUTO
-    assert _convert(
-        "SELECT !y IS NULL FROM t", column_types=_typed(("y", "int"))
-    ).converted_sql == "SELECT (NOT (y <> 0)) IS NULL FROM t"
-
-
+# Fixed in v0.1.597 (MySQL's (x <=> y) = z and !y IS NULL keep MySQL's reading):
+# tests/test_v597_changelog.py pins the fix; the released line stays pinned here.
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_precedence_line_limits_null_safe_equal_to_before_evaluation(language: str) -> None:
     line = _bullet(_section(language, _KNOWN), "`!y IS NULL`")
@@ -355,20 +328,8 @@ def test_the_mysql_57_line_names_the_nonzero_range(language: str) -> None:
     assert "`WHERE`" in line and "`v <> 0`" in line and "NOT" not in line, language
 
 
-def test_a_string_alias_after_a_json_path_is_an_alias_since_v0_1_597() -> None:
-    """The fact the known issue was pinned to, fixed in v0.1.597: the string after the path
-    is the alias, as with AS, Automatic (it joined the path, '$.a' || 'a', Review needed). The
-    same with Evaluation's types. The v0.1.595 entry stays as released (history); its
-    known-issue text is pinned below."""
-    for kwargs in ({}, {"column_types": _typed(("attrs", "json"))}):
-        result = _convert("SELECT id, attrs->>'$.a' 'a' FROM t", **kwargs)
-        with_as = _convert("SELECT id, attrs->>'$.a' AS 'a' FROM t", **kwargs)
-        assert "||" not in result.converted_sql
-        assert result.converted_sql == with_as.converted_sql
-        assert result.classification is Classification.AUTO
-        assert result.warnings == []
-
-
+# Fixed in v0.1.597 (a string after a JSON path is the alias):
+# tests/test_v597_changelog.py pins the fix; the released line stays pinned here.
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_json_path_alias_is_its_own_line_not_a_parse_error(language: str) -> None:
     known = _section(language, _KNOWN)
@@ -403,19 +364,8 @@ def test_the_manual_bullet_names_the_source_changes(language: str) -> None:
 # -- 5. Final review follow-up ---------------------------------------------------------------
 
 
-def test_mysql_not_before_a_comparison_is_read_first_since_v0_1_597() -> None:
-    """The fact the known issue was pinned to, fixed in v0.1.597: MySQL reads !x = y as (!x) =
-    y (live, P-5: !2 = 1 is 0, NOT 2 = 1 is 1), and the converter wrote NOT x = y, Automatic,
-    typed or not. Now (!x) = y: Review needed before Evaluation, written for a number
-    after."""
-    untyped = _convert("SELECT !x = y FROM t")
-    assert untyped.converted_sql == "SELECT (NOT x) = y FROM t"
-    assert untyped.classification is Classification.MANUAL
-    typed = _convert("SELECT !x = y FROM t", column_types=_typed(("x", "int"), ("y", "int")))
-    assert typed.converted_sql == "SELECT CAST(NOT (x <> 0) AS INT) = y FROM t"
-    assert typed.classification is Classification.AUTO
-
-
+# Fixed in v0.1.597 (MySQL's !x = y is (!x) = y):
+# tests/test_v597_changelog.py pins the fix; the released line stays pinned here.
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_precedence_line_names_not_before_a_comparison(language: str) -> None:
     # FAILS WITHOUT THE FIX (final review, finding 7): only `!y IS NULL` was named.

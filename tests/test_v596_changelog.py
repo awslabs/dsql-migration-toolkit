@@ -6,8 +6,8 @@
 Each pin on the entry's text sits next to a test of the fact it states, so a later change to
 the code fails here rather than leaving the entry wrong.
 
-* The entry is the top one, its version is pyproject's, and it has its four headings in
-  order (no Fixed section).
+* The entry sits directly below v0.1.597's (it was the top one, and pyproject's version,
+  until v0.1.597 was released), and it has its four headings in order (no Fixed section).
 * Changed: the Full Load, Change & reload, Start CDC and Replace dialogs give the
   ``DISABLE TRIGGER`` of each enabled trigger the writes fire (the load only inserts; CDC
   upserts and deletes) and the ``CREATE TRIGGER`` of each one a drop takes (the Full Load
@@ -18,11 +18,11 @@ the code fails here rather than leaving the entry wrong.
   zone block writes a fixed offset as an INTERVAL, and for a zone Evaluation could not tell
   says what to run and, for MySQL, how to change a clock default written in UTC.
 * Known issues: each new one still holds (a view's trigger is never read for a Replace or a
-  Drop & reload, the job's line is decided before the load's lazy recreate -- fixed in
-  v0.1.597, where it names such a table's trigger as dropped --, no check without a checked group,
-  name-only matching, the PostgreSQL collector reads no trigger state, Validation reads no
-  trigger -- fixed in v0.1.597, where it names the triggers on a table whose CHECKSUM
-  differs --), and the carried ones are one line.
+  Drop & reload, no check without a checked group, name-only matching, the PostgreSQL
+  collector reads no trigger state), and the carried ones are one line. Two are fixed in
+  v0.1.597, and their facts moved to tests/test_v597_changelog.py: the job's line names as
+  dropped the trigger of an empty table recreated for its new key, and Validation names the
+  triggers on a table whose CHECKSUM differs; their released lines stay pinned here.
 * Documentation: each manual section the bullet names holds its change.
 * Upgrade notes: a single EC2 host clones its code at first boot only, so it runs the
   release only when launched from it; an Evaluation saved without the time-zone item gives
@@ -145,18 +145,27 @@ def _trigger(table: str = "app.orders", name: str = "audit", enabled: str = "O",
 # -- 0. The entry ---------------------------------------------------------------------------
 
 
+def _versions(language: str) -> "list[str]":
+    return re.findall(r"^## (v\d+\.\d+\.\d+)$", _text(language), re.MULTILINE)
+
+
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_entry_is_the_top_one_with_its_sections_in_order(language: str) -> None:
-    text = _text(language)
-    (first,) = re.findall(r"^## (v\d+\.\d+\.\d+)$", text, re.MULTILINE)[:1]
-    assert first == "v0.1.596", language
+def test_the_entry_sits_directly_below_v0_1_597_with_its_sections_in_order(
+    language: str,
+) -> None:
+    versions = _versions(language)
+    assert versions.index("v0.1.596") == versions.index("v0.1.597") + 1, language
     headings = re.findall(r"^### (.+)$", _entry(language), re.MULTILINE)
     assert headings == list(_HEADINGS[language]), language
 
 
-def test_the_entry_is_the_version_pyproject_ships() -> None:
+def test_the_entry_is_released_and_sits_directly_below_v0_1_597() -> None:
+    # pyproject has moved past it, and the entry above it is v0.1.597's.
     project = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert project["project"]["version"] == "0.1.596"
+    shipped = tuple(int(part) for part in project["project"]["version"].split("."))
+    assert shipped > (0, 1, 596)
+    versions = _versions("en")
+    assert versions[versions.index("v0.1.596") - 1] == "v0.1.597"
 
 
 # -- 1. Changed: the dialogs name the target's triggers ------------------------------------
@@ -521,40 +530,8 @@ def test_the_view_trigger_line(language: str) -> None:
     assert "Replace" in line and "Drop & reload" in line, language
 
 
-def test_the_job_line_counts_as_dropped_a_table_the_load_recreates_for_its_key(
-    monkeypatch,
-) -> None:
-    # The known issue below held until v0.1.597 step 4: an empty table whose applied key
-    # differs is still recreated later, per table (_needs_empty_target_promotion), but the
-    # job's line now reads its rows and live key first and names its trigger as dropped, as
-    # the Start dialog does (tests/test_v597_full_load_trigger_key_recreate.py).
-    import dataclasses
-
-    from dsql_migrator.core.converter import TableConversion
-    from dsql_migrator.core.models import ColumnDef, TableDef
-
-    from tests.test_v597_full_load_trigger_key_recreate import _fake_probes
-
-    assert callable(engine_mod._needs_empty_target_promotion)
-    orders = TableDef(name="app.orders", primary_key=["id"], columns=[
-        ColumnDef(name="tenant_id", mysql_type="bigint"), ColumnDef(name="id", mysql_type="bigint"),
-    ])
-    inputs = dataclasses.replace(
-        _inputs(table_conversions={"app.orders": TableConversion(
-            table="app.orders",
-            target_ddl=("CREATE TABLE app.orders (tenant_id bigint NOT NULL, id bigint NOT "
-                        "NULL, PRIMARY KEY (tenant_id, id))"),
-        )}),
-        inventory=SourceInventory(tables=[orders]),
-    )
-    _fake_probes(monkeypatch)  # empty, and still keyed (id)
-    ((_action, logged),) = _full_load_line(monkeypatch, inputs, [_trigger()])
-    assert logged["detail"].startswith(
-        "1 trigger on a table this load drops and recreates is dropped with it, and nothing "
-        "re-creates it: audit on app.orders."
-    )
-
-
+# The released line below is fixed in v0.1.597 (the job's line names as dropped the trigger of
+# an empty table recreated for its new key): tests/test_v597_changelog.py pins the fix.
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_job_line_known_issue(language: str) -> None:
     line = _bullet(_section(language, _KNOWN), _LOG_WARNING[language])
@@ -655,28 +632,8 @@ def test_the_source_trigger_state_line(language: str) -> None:
     assert "PostgreSQL" in line, language
 
 
-def test_validation_names_the_triggers_on_a_checksum_mismatch() -> None:
-    # The known issue below held until v0.1.597 step 5: Validation read no trigger. It now
-    # reads them once after a run or a re-check, over the tables whose CHECKSUM differs
-    # only, and names them in that table's block with what to do
-    # (tests/test_v597_validation_checksum_triggers.py). The comparison itself still reads
-    # none.
-    from dsql_migrator.ui import validation
-
-    source = inspect.getsource(validation.build_validation_screen)
-    assert "target_triggers(" in source and "checksum_match is False" in source
-    for path in sorted((_ROOT / "src" / "dsql_migrator" / "core").glob("valid*.py")):
-        text = path.read_text(encoding="utf-8")
-        for name in ("target_triggers", "target_user_triggers", "TARGET_TRIGGERS_QUERY",
-                     "pg_trigger", "trigger_notices"):
-            assert name not in text, (path.name, name)
-    # The manual's 5.4 says what to do.
-    chapter = (_ROOT / "docs" / "manual" / "en" / "05-validation.md").read_text(encoding="utf-8")
-    assert "A CHECKSUM difference on a table that has a trigger on Aurora DSQL" in (
-        chapter.split("## 5.4", 1)[1].split("\n## ", 1)[0]
-    )
-
-
+# The released line below is fixed in v0.1.597 (Validation names the triggers on a table whose
+# CHECKSUM differs): tests/test_v597_changelog.py pins the fix.
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_validation_line(language: str) -> None:
     line = _bullet(_section(language, _KNOWN), "CHECKSUM")

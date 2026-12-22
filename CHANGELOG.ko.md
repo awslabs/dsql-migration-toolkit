@@ -5,6 +5,43 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 이 프로젝트의 주요 변경 사항을 기록합니다. [유의적 버전(semver)](https://semver.org/)을
 따르며, 버그 수정은 패치 릴리스로 올립니다.
 
+## v0.1.597
+
+페이지 헤더의 Start migration이 Full Load 대화 상자를 열고, 이름이 63바이트를 넘는 MySQL 테이블도 적재되며, v0.1.595와 v0.1.596의 알려진 문제를 고친 릴리스입니다.
+
+### 변경
+
+- **페이지 헤더의 Start migration / Re-run migration이 Full Load 대화 상자를 엽니다(CDC only 제외):** 그래서 앞선 대화 상자의 Drop & reload는 취소한 것이라도 넘어오지 않습니다.
+- **Start CDC는 CDC가 보내는 이름이 63바이트를 넘는 MySQL 테이블을 거부합니다**(싱크가 그 값을 바꿔 저장할 수 있음): 소스에서 이름을 줄이거나 Full load only를 쓰세요.
+
+### 수정
+
+- **데이터베이스, 테이블 또는 컬럼 이름이 63바이트를 넘는 MySQL 테이블이 Full Load 점검을 통과하고 적재됩니다.**
+- **Full Load의 활동 로그 경고가 새 키 때문에 다시 만드는 빈 테이블의 트리거를 삭제되는 트리거로 알려 줍니다.**
+- **Validation이 CHECKSUM이 다른 테이블의 Aurora DSQL 트리거를 알려 줍니다.**
+- **Query Converter, MySQL:** `!`, 비트 연산자와 비교 연쇄는 MySQL이 읽는 대로 쓰이고, 여러 설정을 한 번에 하는 `SET`은 나뉘며, 편집한 `TINYINT(1)`은 새 타입으로 읽고, `REGEXP_LIKE`는 일치 유형을 유지하며, JSON 경로 뒤의 문자열은 별칭입니다.
+- **Query Converter, PostgreSQL 소스:** Aurora DSQL이 거부하는 `SET`이나 `BEGIN`과 비트 문자열은 Review needed이며, 이어지는 `N'...'`, `B'...'`, `X'...'` 문자열은 하나로 합쳐집니다.
+- **Query Converter, 행 잠금:** `TRIM`, `REGEXP`, `DATE_ADD`나 상관 `EXISTS`를 거치는 MySQL 외부 조인 잠금은 더 이상 잘못 거부되지 않습니다.
+- **Data Migration의 PostgreSQL CDC 점검이 CDC가 빼는 domain 배열을 알려 줍니다.**
+- **CDC 소스 시크릿에서 KMS가 거부하면 키에 무엇이 필요한지 알려 줍니다.**
+
+### 알려진 문제
+
+- **바꾼 키에 있거나 외래 키가 참조하는 컬럼의 이름이 63바이트를 넘으면 append가 거부되거나 외래 키 단계가 실패할 수 있습니다:** 소스에서 이름을 줄이세요.
+- **MySQL은 비트 연산을 부호 없는 64비트로, Aurora DSQL은 부호 있는 타입으로 계산합니다:** `~`, 음수 피연산자, 큰 시프트에서는 결과가 다를 수 있습니다.
+- **여전히:** Replace나 Drop & reload가 목록 없이 삭제하는 뷰의 트리거, Check Aurora DSQL의 한계(§10.3), PostgreSQL 소스 트리거의 상태, `text`로 저장한 `inet` 키, Evaluation 전의 대문자 예약어, 길이 없는 `varchar` 기반 domain, MySQL 5.7의 값만 쓴 조건 반올림, `\'`로 이어지는 `E'...'` 문자열, CDC 점검의 안쪽 domain `NOT NULL`.
+
+### 문서
+
+- **매뉴얼이 영어·한국어·일본어 모두 이 변경 사항을 따릅니다**(2장, §3.4, §3.5, §3.8, §5.4, §6.2, §9.1, §13.6, FAQ).
+
+### 업그레이드 참고
+
+- **앱 스택: 이미지만 업데이트하면 되고, IAM 변경은 없습니다**(실행 중인 작업은 먼저 끝내거나 멈추세요). 단일 EC2 호스트는 이 릴리스로 시작했을 때만 이 릴리스를 실행합니다. **CDC: 다시 배포할 것이 없습니다.**
+- **페이지 헤더의 Start migration / Re-run migration이 이제 Full Load 대화 상자를 엽니다:** Drop & reload는 매번 그 대화 상자에서 고르세요.
+- **`dsql_migrator`를 import하는 프로그램:** 여러 설정을 한 번에 하는 MySQL `SET`은 여러 문장으로 변환됩니다.
+- **따로 옮길 것이 없고, v0.1.596으로 되돌릴 수 있습니다.**
+
 ## v0.1.596
 
 도구가 테이블에 쓰거나 테이블을 삭제하기 전에 타깃의 트리거를 알려 주고, Cut over가 다시 만들 트리거와 루틴, 설정할 세션 시간대를 나열하는 릴리스입니다.
