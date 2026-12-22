@@ -1,6 +1,6 @@
 [project]
 name = "dsql-migration-toolkit"
-version = "0.1.597"
+version = "0.1.598"
 description = "Aurora DSQL Migration Toolkit: migrate RDS/Aurora MySQL and PostgreSQL to Amazon Aurora DSQL"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -56,6 +56,14 @@ dev = [
     # the existing Node install under ~/Library/Caches/ms-playwright.
     "playwright==1.61.0",
 ]
+
+[tool.uv]
+# orjson (pulled in only by nicegui) has unfixed memory-safety advisories (an
+# out-of-bounds write in its serializer, a key-cache collision in its parser) with
+# no patched release. This override drops it from every uv resolution, so NiceGUI
+# uses its own standard-library JSON fallback (nicegui/json/builtin_wrapper.py).
+# Remove the override once a fixed orjson is released.
+override-dependencies = ["orjson; python_version < '3'"]
 
 [build-system]
 requires = ["hatchling"]

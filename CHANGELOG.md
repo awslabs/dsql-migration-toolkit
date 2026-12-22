@@ -5,6 +5,26 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.598
+
+A security release: docutils is upgraded and orjson, which has no fixed release, is removed.
+
+### Security
+
+- **docutils is upgraded to 0.23.2, fixing GHSA-v94f-35v7-v735 and GHSA-c3cf-rq9c-2hg9 (markup injection through reStructuredText image options).** The tool never renders reStructuredText.
+- **orjson is no longer installed, so NiceGUI encodes the UI's updates with Python's `json`.** orjson 3.13.0 and earlier carry GHSA-x24x-6cph-g679 (an out-of-bounds write when encoding nested arrays), GHSA-8w9h-qcf8-jg86 and GHSA-xx49-6mph-j9xm, with no fixed release yet.
+- **Tested live:** the local UI ran every step from MySQL 8.0 and PostgreSQL 16 sources holding Decimal, UUID, time, NaN and Infinity values to Aurora DSQL, with no JSON error.
+
+### Known issues
+
+- **Still:** every known issue of v0.1.597.
+
+### Upgrade notes
+
+- **App stack: image-only update, no IAM change** (finish or stop running jobs first); a single EC2 host runs it only when launched from it. **CDC: nothing to redeploy.**
+- **Installing with `pip` instead of `uv` still pulls orjson in through NiceGUI:** run `pip uninstall orjson` afterwards.
+- **Nothing to migrate; going back to v0.1.597 brings orjson back.**
+
 ## v0.1.597
 
 This release opens the Full Load dialog from the page header and fixes known issues of v0.1.595 and v0.1.596.

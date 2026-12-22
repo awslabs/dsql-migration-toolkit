@@ -5,6 +5,26 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 이 프로젝트의 주요 변경 사항을 기록합니다. [유의적 버전(semver)](https://semver.org/)을
 따르며, 버그 수정은 패치 릴리스로 올립니다.
 
+## v0.1.598
+
+docutils를 올리고, 수정된 릴리스가 없는 orjson을 뺀 보안 릴리스입니다.
+
+### 보안
+
+- **docutils를 0.23.2로 올려 GHSA-v94f-35v7-v735와 GHSA-c3cf-rq9c-2hg9(reStructuredText 이미지 옵션을 통한 마크업 주입)를 고쳤습니다.** 이 도구는 reStructuredText를 렌더링하지 않습니다.
+- **orjson을 더 이상 설치하지 않으므로, NiceGUI는 UI 업데이트를 Python의 `json`으로 인코딩합니다.** orjson 3.13.0 이하에는 GHSA-x24x-6cph-g679(중첩 배열을 인코딩할 때의 범위 밖 쓰기), GHSA-8w9h-qcf8-jg86, GHSA-xx49-6mph-j9xm이 있고, 수정된 릴리스는 아직 없습니다.
+- **실환경 테스트:** Decimal, UUID, time, NaN, Infinity 값이 든 MySQL 8.0과 PostgreSQL 16 소스에서 Aurora DSQL까지 로컬 UI로 모든 단계를 실행했고, JSON 오류는 없었습니다.
+
+### 알려진 문제
+
+- **여전히:** v0.1.597의 알려진 문제는 모두 그대로입니다.
+
+### 업그레이드 참고
+
+- **앱 스택: 이미지만 업데이트하면 되고, IAM 변경은 없습니다**(실행 중인 작업은 먼저 끝내거나 멈추세요). 단일 EC2 호스트는 이 릴리스로 시작했을 때만 이 릴리스를 실행합니다. **CDC: 다시 배포할 것이 없습니다.**
+- **`uv` 대신 `pip`로 설치하면 NiceGUI를 통해 orjson이 여전히 설치됩니다:** 설치한 뒤 `pip uninstall orjson`을 실행하세요.
+- **따로 옮길 것은 없습니다. v0.1.597로 되돌리면 orjson이 다시 들어옵니다.**
+
 ## v0.1.597
 
 페이지 헤더에서 Full Load 대화 상자를 열고 v0.1.595와 v0.1.596의 알려진 문제를 고친 릴리스입니다.

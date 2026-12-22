@@ -6,7 +6,8 @@
 Each pin on the entry's text sits next to a test of the fact it states, so a later change to
 the code fails here rather than leaving the entry wrong.
 
-* The entry is the top one, its version is pyproject's, it has its five headings in order,
+* The entry sits directly below v0.1.598's (it was the top one, and pyproject's version,
+  until v0.1.598 was released), it has its five headings in order,
   its summary is one sentence that says the release fixes known issues of v0.1.595 and
   v0.1.596, each bullet is one line with a bold headline, and the English entry stays within
   520 words.
@@ -127,17 +128,25 @@ def _lock_codes(where: str) -> list:
 # -- 0. The entry ---------------------------------------------------------------------------
 
 
+def _versions(language: str) -> "list[str]":
+    return re.findall(r"^## (v\d+\.\d+\.\d+)$", _text(language), re.MULTILINE)
+
+
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_entry_is_the_top_one_with_its_sections_in_order(language: str) -> None:
-    (first,) = re.findall(r"^## (v\d+\.\d+\.\d+)$", _text(language), re.MULTILINE)[:1]
-    assert first == "v0.1.597", language
+def test_the_entry_sits_directly_below_v0_1_598_with_its_sections_in_order(
+    language: str,
+) -> None:
+    versions = _versions(language)
+    assert versions.index("v0.1.597") == versions.index("v0.1.598") + 1, language
     headings = re.findall(r"^### (.+)$", _entry(language), re.MULTILINE)
     assert headings == list(_HEADINGS[language]), language
 
 
-def test_the_entry_is_the_version_pyproject_ships() -> None:
+def test_the_entry_is_released_and_sits_directly_below_v0_1_598() -> None:
+    # pyproject has moved past it, and the entry above it is v0.1.598's.
     project = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert project["project"]["version"] == "0.1.597"
+    assert project["project"]["version"] != "0.1.597"
+    assert _versions("en")[0] == "v0.1.598"
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
