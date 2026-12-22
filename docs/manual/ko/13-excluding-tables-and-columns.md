@@ -636,14 +636,18 @@ Full load + CDC에서는 이 마이그레이션에서 CDC를 한 번도 시작�
 제외할 컬럼은 데이터가 이동한 뒤에야 발견하는 경우가 많습니다. 두 복구 버튼이 같은 팝업으로
 이어집니다:
 
-- **Full Load 격리: "Exclude column & reload".** 표시된 컬럼마다 한 줄씩 이미 삽입되었지만
+- **Full Load 격리: "Exclude column & reload".** 사유가 가리키는 컬럼마다 한 줄씩 이미 삽입되었지만
   **저장되지 않은** 상태로 Change & reload를
   엽니다(`exclude s.t.c  # from the Full Load quarantine`). 따라서 재적재에는 여전히 의도적인 두
   번의 클릭이 필요합니다: 그 버튼, 그리고 확인. (Full load + CDC에서 CDC가 아직 캡처하지 않는
   테이블이면 확인은 일반 Save입니다: Retry unfinished tables 아래에 표시되는 Full Load 단계에서의 그
   테이블의 로드가 규칙을 적용합니다. §13.7 참고.) `include`가 그 컬럼을 유지하고 있으면 팝업이 그
-  줄을 가리킵니다(예: **Go to L5**). 사유가 그 테이블의 표시된 컬럼 중 하나를 가리키지
-  않으면(`maximum column size exceeded`처럼 타입을 밝히지 않거나, 어느 컬럼에도 없는 타입을 밝히면),
+  줄을 가리킵니다(예: **Go to L5**). 컬럼의 범위를 벗어난 숫자(`22003`)나 `varchar`/`char`보다
+  긴 문자열(`22001`)에 대한 Aurora DSQL의 거부는 컬럼을 밝히지 않으므로, 도구가 사유에 그
+  컬럼을 적고(예: `[column: "amount" numeric(18,6)]`) 타입과 관계없이 그 컬럼의 줄을 넣습니다.
+  제외할 수 없는 컬럼(예: 기본 키)이면 팝업은 대신 Schema Conversion에서 그 값을 담는 타입을
+  주라고 안내합니다. 사유가 그 테이블의 어느 컬럼도 가리키지
+  않으면(`maximum column size exceeded`처럼 타입을 밝히지 않거나, 표시된 어느 컬럼에도 없는 타입을 밝히면),
   LOB 섹션이 그 테이블로 필터된 채 열리므로 **+ add rule**로 컬럼을 고를 수 있습니다. CDC 스택이
   여전히 제외 설정을 쥐고 있으면(또는 이 세션에서 Change & reload가 제공되지 않으면), 읽기 전용
   팝업이 열리고 그 줄들은 보류 중으로 기록됩니다. Change & reload가 제공되지만 아직 실행할 수

@@ -79,6 +79,7 @@ from dsql_migrator.ui.data_migration._models import (
     is_quarantine_message,
     mysql_reads_may_split,
     parse_quarantine_message,
+    quarantine_candidates,
     SPLIT_SET_FIXED,
     split_read_tables,
     split_reload_route,
@@ -3466,7 +3467,9 @@ def _render_full_load_progress(
         def _btn() -> None:
             if exclusion_route is None or not terminal:
                 return
-            columns = tuple(lob_candidates_for(table_name)) if lob_candidates_for else ()
+            # The LOB candidates, plus the column the reason names (a number out of its
+            # column's range, a string too long for its varchar), whatever its type.
+            columns = quarantine_candidates(lob_candidates_for, table_name, reason_text)
             if not columns:
                 return  # nothing excludable on this table -> do not offer a dead button
             label = "Exclude column & reload"

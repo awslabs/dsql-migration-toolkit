@@ -805,6 +805,49 @@ def read_primary_key_index_name(connection: Any, table_name: str) -> Optional[st
     return next(iter(names)) if len(names) == 1 else None
 
 
+# What each column of one LIVE table can hold -- the read the CDC sink's value-fit guard makes
+# (ValueFit.CATALOG_SQL) plus the character length -- for naming the column of a row Aurora
+# DSQL refused with 22003 / 22001 (core.value_range).
+_COLUMN_VALUE_LIMITS_SQL = (
+    "SELECT column_name, data_type, character_maximum_length, numeric_precision, "
+    "numeric_scale FROM information_schema.columns WHERE {where}"
+)
+
+
+def read_column_value_limits(
+    connection: Any, table_name: str
+) -> "dict[str, tuple[str, Optional[int], Optional[int], Optional[int]]]":
+    """``{stored column name: (data_type, character_maximum_length, numeric_precision,
+    numeric_scale)}`` of the LIVE table, on an open connection. RAISES.
+
+    ``schema.table`` is split on the FIRST dot, as the loader's INSERT names it; a bare name
+    is looked up in ``current_schema()``. One read-only catalog query, names bound as
+    parameters.
+    """
+    schema, _, relname = table_name.partition(".")
+    if relname:
+        where = "table_schema = %(schema)s AND table_name = %(table)s"
+        params: "dict[str, object]" = {"schema": schema, "table": relname}
+    else:
+        where = "table_schema = current_schema() AND table_name = %(table)s"
+        params = {"table": table_name}
+    cursor = connection.cursor()
+    try:
+        cursor.execute(_COLUMN_VALUE_LIMITS_SQL.format(where=where), params)
+        rows = cursor.fetchall()
+    finally:
+        _safe_close(cursor)
+
+    def _int(value: object) -> Optional[int]:
+        return None if value is None else int(value)  # type: ignore[arg-type]
+
+    return {
+        str(row[0]): (str(row[1] or ""), _int(row[2]), _int(row[3]), _int(row[4]))
+        for row in rows or ()
+        if row and row[0] is not None
+    }
+
+
 def target_primary_key_columns(
     table_name: str,
     *,
@@ -2662,6 +2705,7 @@ __all__ = [
     "relations_existing_on_target",
     "tables_with_rows",
     "read_primary_key_index_name",
+    "read_column_value_limits",
     "target_primary_key_columns",
     "target_primary_keys",
     "target_unique_keys",

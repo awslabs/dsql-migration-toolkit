@@ -153,7 +153,17 @@ from dsql_migrator.core.target_connection import (
     is_transient_connection_error,
     load_times_as_text,
 )
-from dsql_migrator.core.target_introspector import read_primary_key_index_name
+from dsql_migrator.core.target_introspector import (
+    read_column_value_limits,
+    read_primary_key_index_name,
+)
+from dsql_migrator.core.value_range import (
+    UNFIT_VALUE_SQLSTATES,
+    ColumnRange,
+    column_range,
+    unfit_column_note,
+    unfit_columns,
+)
 
 # Dev row-trace logger (child of the ``dsql_migrator`` package logger, level set
 # from DSQL_MIGRATOR_LOG_LEVEL at app start). One DEBUG line PER BATCH (never per
@@ -1287,6 +1297,9 @@ class BatchedImporter:
         # P4d: {table: the stored name of its primary-key index, or None if unknown}, read
         # from the target catalog the first time a unique violation needs it.
         self._primary_key_indexes: dict[str, Optional[str]] = {}
+        # {table: {stored column name: ColumnRange}, or None if unknown}, read from the target
+        # catalog the first time a row is refused with 22003 / 22001 (_unfit_column_note).
+        self._column_ranges: "dict[str, Optional[dict[str, ColumnRange]]]" = {}
 
     def bind_load_stats(self, stats: LoadStats) -> None:
         """Count into ``stats`` from now on: the collector of the load unit (a table, or one
@@ -1937,7 +1950,7 @@ class BatchedImporter:
             if getattr(exc, "sqlstate", None) is None:
                 raise
             if len(work.rows) <= 1:
-                self._quarantine_one(work, exc)
+                self._quarantine_one(work, exc, pool)
                 return 0, 0
             mid = len(work.rows) // 2
             left = replace(work, rows=work.rows[:mid])
@@ -1946,13 +1959,16 @@ class BatchedImporter:
             right_inserted, right_conflicts = self._load_batch(right, pool)
             return left_inserted + right_inserted, left_conflicts + right_conflicts
 
-    def _quarantine_one(self, work: _BatchWork, exc: BaseException) -> None:
+    def _quarantine_one(
+        self, work: _BatchWork, exc: BaseException, pool: Optional[_ConnectionPool] = None
+    ) -> None:
         """Record one poison row (PK + reason only) to the quarantine sink.
 
         Every poison row bumps ``_quarantine_total`` so the result reports the true count, but
         the retained list is capped at ``_MAX_QUARANTINE_RECORDS`` (a systematic error must not
         grow it without bound -- see :meth:`_load_batch`, which stops the load once the cap is
-        reached).
+        reached). With ``pool``, a row refused with 22003 / 22001 also names the column that
+        cannot hold its value (:meth:`_unfit_column_note`).
         """
         row = work.rows[0]
         if work.key_columns:
@@ -1973,6 +1989,7 @@ class BatchedImporter:
         )
         if constraint and f'"{constraint}"' not in message:
             message = f"{message} [unique index: {constraint}]"
+        message += self._unfit_column_note(work, row, exc, pool)
         record = QuarantineRecord(
             table=work.table_name,
             primary_key=primary_key,
@@ -1991,6 +2008,50 @@ class BatchedImporter:
             self._quarantine_total += 1
             if len(self._quarantine) < self._max_quarantine:
                 self._quarantine.append(record)
+
+    def _unfit_column_note(
+        self,
+        work: _BatchWork,
+        row: Mapping[str, object],
+        exc: BaseException,
+        pool: Optional[_ConnectionPool],
+    ) -> str:
+        """`` [column: "c" type]`` for a row Aurora DSQL refused with 22003 / 22001, else ``""``.
+
+        Aurora DSQL's "numeric field overflow" / "integer out of range" / "value too long for
+        type character varying(n)" never name the column (live: the 22003 DETAIL names only
+        "precision 18, scale 6"), so "Exclude column & reload" could not pre-fill a rule and the
+        reason did not say which column to widen. The column is found from the refused row
+        this importer holds and the table's column types, read from the target catalog the
+        first time a row of that table needs them and kept (``None``: unknown, also kept, so
+        an unreadable catalog costs one attempt per table). Only an already-refused row gets
+        here: the load's hot path never pays for it. Names and types only, never a value.
+        """
+        code = str(getattr(exc, "sqlstate", "") or "").strip().upper()
+        if pool is None or code not in UNFIT_VALUE_SQLSTATES:
+            return ""
+        cache = getattr(self, "_column_ranges", None)
+        if cache is None:  # an instance built without __init__ (a test's bare importer)
+            cache = self._column_ranges = {}
+        if work.table_name not in cache:
+            try:
+                with pool.lease() as connection:
+                    limits = read_column_value_limits(connection, work.table_name)
+                ranges = {
+                    name: spec
+                    for name, limit in limits.items()
+                    if (spec := column_range(*limit)) is not None
+                }
+                cache[work.table_name] = ranges
+            except Exception:  # noqa: BLE001 - unknown: the server's own words stay
+                cache[work.table_name] = None
+        ranges = cache[work.table_name]
+        if not ranges:
+            return ""
+        try:
+            return unfit_column_note(unfit_columns(row, ranges, code, work.columns))
+        except Exception:  # noqa: BLE001 - naming the column must never cost the record
+            return ""
 
     def _execute_for_mode(
         self, work: _BatchWork, pool: _ConnectionPool

@@ -45,6 +45,7 @@ from dsql_migrator.ui.data_migration._models import (
     overlay_change_summary,
     popup_open_text,
     popup_resolution,
+    quarantine_candidates,
     quarantine_rule_suggestion,
     scope_lob_candidates,
     session_source_type,
@@ -1997,7 +1998,7 @@ def open_exclusion_route(ui, ctx: ExclusionDialogContext, table: str, reason_tex
     keepers = {c: lines for (t, c), lines in resolution.kept_by.items() if t == table}
     by_line = {c: lines for (t, c), lines in resolution.excluded_by.items() if t == table}
     saved = effective_lob_exclusions(state, inventory).get(table, frozenset())
-    candidates = tuple(lob_candidates_for(table) if lob_candidates_for else ())
+    candidates = quarantine_candidates(lob_candidates_for, table, reason_text)
     outcome = quarantine_rule_suggestion(
         table, reason_text, candidates,
         open_excluded=resolution.columns.get(table, frozenset()),
@@ -2035,6 +2036,12 @@ def _route_hint(outcome, table: str, text: str, editable: bool, when: str,
         notes += [f"{table}.{c}: its name has a line break and cannot be written as a rule; "
                   "exclude the table, or edit the target DDL in Schema Conversion."
                   for c in outcome.unwritable]
+        # A column the reason names (22003 / 22001) that cannot be excluded here, e.g. the
+        # primary key: the remedy is a type that holds the value.
+        notes += [f"{table}.{c} holds the value Aurora DSQL refused and cannot be excluded "
+                  "here: give it a type that holds the value in this table's Schema "
+                  "Conversion (Step 2), then reload this table."
+                  for c in outcome.blocked]
         if not notes:
             return None
         go_to = tuple(sorted({n[0] for n in outcome.kept.values() if n})) if editable else ()

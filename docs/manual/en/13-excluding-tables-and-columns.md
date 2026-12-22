@@ -683,15 +683,21 @@ You often discover a column to exclude only after data has moved. Two recovery b
 lead into the same popup:
 
 - **Full Load quarantine: "Exclude column & reload".** This opens Change & reload with one
-  line per flagged column already inserted, but **not saved**
+  line per column the reason points to already inserted, but **not saved**
   (`exclude s.t.c  # from the Full Load quarantine`). The reload therefore still takes two
   deliberate clicks: the button, then the confirm. (In Full load + CDC, for a table CDC
   does not capture yet, the confirm is a plain Save: the table's load on the Full Load
   step, listed under Retry unfinished tables, applies the rule; see §13.7.) If an
-  `include` keeps the column, the popup points at that line (for example **Go to L5**). If
-  the reason does not point to one of the table's flagged columns (it names no type, as
-  with `maximum column size exceeded`, or a type none of them has), the LOB section opens
-  filtered to the table, so you can pick the column with **+ add rule**. If a CDC stack
+  `include` keeps the column, the popup points at that line (for example **Go to L5**).
+  Aurora DSQL's rejection of a number outside its column's range (`22003`) or of a string
+  longer than its `varchar`/`char` (`22001`) names no column, so the tool names it in the
+  reason (for example `[column: "amount" numeric(18,6)]`) and the line is for that column,
+  whatever its type; for a column that cannot be excluded (the primary key, for example)
+  the popup says to give it a type that holds the value in Schema Conversion instead. If
+  the reason points to none
+  of the table's columns (it names no type, as with `maximum column size exceeded`, or a
+  type none of its flagged columns has), the LOB section opens filtered to the table, so
+  you can pick the column with **+ add rule**. If a CDC stack
   still holds the exclusions (or Change & reload is not offered in this session), the
   read-only popup opens and the lines are recorded as pending. If Change & reload is
   offered but cannot run yet (for example, before you reconnect after a restart), the

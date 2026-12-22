@@ -49,6 +49,8 @@ from dsql_migrator.ui.data_migration._exclusion_models import (  # noqa: F401
     _PG_LOB_BASES_BY_TARGET_TYPE,
     preselect_lob_columns_for_reason,
     make_lob_candidates_for,
+    quarantine_candidates,
+    _reason_columns,
     scope_lob_candidates,
     ExclusionInputs,
     live_target_columns_of,

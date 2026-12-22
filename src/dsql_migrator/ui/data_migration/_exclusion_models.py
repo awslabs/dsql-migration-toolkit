@@ -172,10 +172,12 @@ def preselect_lob_columns_for_reason(
 ) -> tuple[str, ...]:
     """Return the LOB columns a quarantine reason points at, for pre-ticking a picker.
 
-    The offending COLUMN is not recoverable from the quarantine record: it carries only
-    ``table`` / ``pk`` / ``error_code`` / ``message``, and the message keeps just the first
-    line of the driver error -- which names the DSQL TYPE, not the column
-    (``datatype limit greater than 1048576 bytes not supported for bytea``).
+    The offending COLUMN of an oversized value is not recoverable from the quarantine
+    record: it carries only ``table`` / ``pk`` / ``error_code`` / ``message``, and the
+    message keeps just the first line of the driver error -- which names the DSQL TYPE, not
+    the column (``datatype limit greater than 1048576 bytes not supported for bytea``). (A
+    22003 / 22001 reason names its column, ``[column: ...]``: :func:`_reason_columns` reads
+    that first.)
 
     That type token is still a real signal, because the source->DSQL mapping is
     deterministic: for MySQL ``mediumblob``/``longblob`` become ``bytea``,
@@ -245,9 +247,14 @@ def make_lob_candidates_for(inventory, session, migration_state=None):
     (a composite target key, a column a preserved foreign key references, a column Aurora
     DSQL computes), so neither recovery route offers an "Exclude & reload" that the rule
     would then refuse -- or, before the rule existed, accept and break the reload.
+
+    ``named``: columns a quarantine reason names as unable to hold their value (a number out
+    of its column's range, a string too long for its ``varchar``), offered beside the LOB
+    candidates whatever their type -- the same refusals apply, and the primary key is never
+    offered.
     """
 
-    def lob_candidates_for(table_name: str):
+    def lob_candidates_for(table_name: str, named: "Sequence[str]" = ()):
         if inventory is None:
             return ()
         table = next((t for t in inventory.tables if t.name == table_name), None)
@@ -273,6 +280,11 @@ def make_lob_candidates_for(inventory, session, migration_state=None):
                 or ()
             )
         }.get(table_name, set())
+        allowed |= {
+            col.name
+            for col in table.columns
+            if col.name in set(named) and col.name not in table.primary_key
+        }
         if allowed and migration_state is not None:
             from dsql_migrator.core.column_exclusion import column_exclusion_verdict
 
@@ -291,6 +303,44 @@ def make_lob_candidates_for(inventory, session, migration_state=None):
         )
 
     return lob_candidates_for
+
+
+def quarantine_candidates(
+    lob_candidates_for: "Optional[Callable[..., Sequence[tuple[str, str]]]]",
+    table_name: str,
+    reason_text: str,
+) -> "tuple[tuple[str, str], ...]":
+    """The ``(column, type)`` pairs the quarantine route can offer for ``table_name``: its
+    LOB candidates, plus the columns ``reason_text`` names as unable to hold their value
+    (``[column: ...]``, :func:`~dsql_migrator.core.value_range.columns_from_reason`).
+
+    A reason that names no column keeps the one-argument call, the lookup's original shape.
+    """
+    from dsql_migrator.core.value_range import columns_from_reason
+
+    if lob_candidates_for is None:
+        return ()
+    named = columns_from_reason(reason_text)
+    found = lob_candidates_for(table_name, named) if named else lob_candidates_for(table_name)
+    return tuple(found or ())
+
+
+def _reason_columns(
+    candidates: "Sequence[tuple[str, str]]", reason_text: str, source_type: SourceType
+) -> "tuple[str, ...]":
+    """The candidates a quarantine reason points at: the columns it NAMES first, then the LOB
+    columns its type token matches -- read without the names, so a column called
+    ``json_blob`` is never taken for a json type."""
+    from dsql_migrator.core.value_range import columns_from_reason, without_column_notes
+
+    offered = {column for column, _type in candidates}
+    picked = [column for column in columns_from_reason(reason_text) if column in offered]
+    for column in preselect_lob_columns_for_reason(
+        candidates, without_column_notes(reason_text), source_type=source_type
+    ):
+        if column not in picked:
+            picked.append(column)
+    return tuple(picked)
 
 
 def scope_lob_candidates(
@@ -1086,8 +1136,9 @@ QUARANTINE_RULE_COMMENT = "# from the Full Load quarantine"
 class QuarantineSuggestion:
     """What the "Exclude column & reload" route does with one quarantined table.
 
-    ``outcome``: ``A`` (``lines`` to insert, one per column the reason's type names that
-    the open rules leave open; ``kept`` maps a column an include keeps to its line),
+    ``outcome``: ``A`` (``lines`` to insert, one per column the reason names -- by name, or
+    by its type -- that the open rules leave open; ``kept`` maps a column an include keeps
+    to its line; ``blocked`` are columns it names that the route cannot offer),
     ``NOT_SAVED`` (only an unsaved or pending line -- ``not_saved_lines`` -- excludes it:
     Save), ``B`` (the reason names no open column: pick one; ``filter_table`` when section
     4 has rows for it) or ``C`` (the saved rules exclude every flagged column: the value
@@ -1100,6 +1151,9 @@ class QuarantineSuggestion:
     filter_table: bool = False
     # Preselected columns whose name holds a line break: no rule can name them.
     unwritable: "tuple[str, ...]" = ()
+    # Columns the reason names that are not offered (the primary key, a column the rule
+    # refuses, or one the inventory no longer has): only a type change helps them.
+    blocked: "tuple[str, ...]" = ()
 
 
 def quarantine_rule_suggestion(
@@ -1114,19 +1168,23 @@ def quarantine_rule_suggestion(
     source_type: SourceType = SourceType.MYSQL,
 ) -> QuarantineSuggestion:
     """Decide the quarantine route's outcome for ``table`` (first match wins), from its
-    ``(column, type)`` LOB candidates. OPEN = minus what the OPEN rule text excludes (the
+    ``(column, type)`` candidates (:func:`quarantine_candidates`: the LOB ones, plus the
+    columns the reason names). OPEN = minus what the OPEN rule text excludes (the
     editor, else the saved rules plus pending lines) -- it decides which lines to insert,
     so none duplicates one already there; SAVED = minus the effective (saved) set -- it
     decides the copy when nothing is inserted, so a column only an unsaved line excludes is
     never treated as fixed. ``include_keepers``/``open_excluded_by`` map a column to the
     include lines keeping it / the open lines excluding it."""
     from dsql_migrator.core.exclusion_rules import rule_name_writable, rule_part_token
+    from dsql_migrator.core.value_range import columns_from_reason
 
     keepers = dict(include_keepers or {})
     by_line = dict(open_excluded_by or {})
     open_c = open_lob_candidates(candidates, open_excluded)
     saved_c = open_lob_candidates(candidates, saved_excluded)
-    pre_open = preselect_lob_columns_for_reason(open_c, reason_text, source_type=source_type)
+    offered = {column for column, _type in candidates}
+    blocked = tuple(c for c in columns_from_reason(reason_text) if c not in offered)
+    pre_open = _reason_columns(open_c, reason_text, source_type)
     if pre_open:
         schema, _sep, rest = table.partition(".")
         lines, kept, unwritable = [], {}, []
@@ -1139,11 +1197,15 @@ def quarantine_rule_suggestion(
                 continue
             lines.append("exclude " + ".".join(rule_part_token(x) for x in (schema, rest, column))
                          + f"  {QUARANTINE_RULE_COMMENT}")
-        return QuarantineSuggestion("A", tuple(lines), kept, unwritable=tuple(unwritable))
-    pre_saved = preselect_lob_columns_for_reason(saved_c, reason_text, source_type=source_type)
+        return QuarantineSuggestion("A", tuple(lines), kept, unwritable=tuple(unwritable),
+                                    blocked=blocked)
+    pre_saved = _reason_columns(saved_c, reason_text, source_type)
     if pre_saved:
         lines = tuple(sorted({n for c in pre_saved for n in by_line.get(c, ())}))
         return QuarantineSuggestion("NOT_SAVED", not_saved_lines=lines)
+    if blocked:
+        # The reason named the column, so "the database did not name it" would be false.
+        return QuarantineSuggestion("A", blocked=blocked)
     if saved_c:
         if open_c:
             return QuarantineSuggestion("B", filter_table=True)
