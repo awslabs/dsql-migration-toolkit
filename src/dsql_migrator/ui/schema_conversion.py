@@ -121,6 +121,7 @@ from dsql_migrator.ui.design import (
     CODE_HEADER_LABEL_CLASSES,
     CODE_SURFACE_CLASSES,
     CODE_TEXT_CLASSES,
+    button_spinner,
     inline_hint,
     radio_tiles,
     render_notice,
@@ -1248,6 +1249,18 @@ def _find_view_conversion(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _ReportRequest:
+    """One conversion report asked for (Export report: HTML / JSON) and not yet delivered:
+    its format, what it is built from (the ``ConversionReportInputs`` copied at its click),
+    the ongoing notification's text and the client its download goes to."""
+
+    fmt: str
+    inputs: object
+    message: str
+    client: object
+
+
 class SchemaConversionState:
     """Per-session inputs/outputs for the Schema Conversion screen.
 
@@ -1321,16 +1334,28 @@ class SchemaConversionState:
         self._apply_total: int = 0
         self._apply_done: int = 0
         self._apply_current: Optional[str] = None
-        # True while a conversion report is being built (Export report: HTML / JSON). Read
-        # at render, so a re-render during the build draws both buttons disabled instead
-        # of re-enabling them. UI-thread only; never persisted.
-        self.report_building: bool = False
+        # The conversion reports asked for and not yet delivered (Export report: HTML /
+        # JSON), in click order: the first is being built and the next waits for it, so a
+        # click on the other format during a build is kept, not lost. Read at render, so a
+        # re-render draws a requested format's button busy and the other one usable.
+        # UI-thread only; never persisted.
+        self.report_requests: list[_ReportRequest] = []
         # How many objects' "Apply to target" are running (each expansion has its own
         # button). The step is not IN_PROGRESS then (only Apply all sets that), so the
         # report buttons read this too: a report taken meanwhile would miss the object's
         # result and record the Replace that path sets for the apply as the current setting.
         # UI-thread only; never persisted.
         self.object_applies_in_progress: int = 0
+
+    @property
+    def report_formats(self) -> tuple[str, ...]:
+        """The formats of :attr:`report_requests`, the one being built first."""
+        return tuple(request.fmt for request in self.report_requests)
+
+    @property
+    def report_building(self) -> bool:
+        """Whether a conversion report is being built (or waits for one that is)."""
+        return bool(self.report_requests)
 
     def set_edited_target_ddl(self, object_name: str, ddl: str) -> None:
         """Record the user-edited target DDL for ``object_name``.
@@ -2674,28 +2699,43 @@ def build_schema_conversion_screen(
         _mark_schema_done_if_complete()
         return result
 
-    async def export_conversion_report(fmt: str) -> None:
+    def _report_failure(exc: Exception) -> str:
+        return (
+            f"The conversion report could not be built ({type(exc).__name__}: {exc}). "
+            "Nothing on the source or target was changed. Try again; the server log "
+            "has the details."
+        )
+
+    async def export_conversion_report(
+        fmt: str, on_queued: Optional[Callable[[Sequence[str]], None]] = None
+    ) -> None:
         """Build the conversion report of the generated objects in ``fmt`` and download it.
 
-        Only copies are taken here, on the UI thread (the scope, the stored scripts, the
-        apply results: :class:`ConversionReportInputs`), plus the Data Migration state,
-        whose store is not lock-guarded. The applied chain, the notes and the rendering all
-        run in ``run.io_bound``. ``conv_state.report_building`` is set for the build, so a
-        re-render meanwhile draws both buttons disabled; the final refresh draws them
-        enabled. Reads the browsed catalog only: nothing on the source or target is touched.
+        Only copies are taken here, on the UI thread, at the click (the scope, the stored
+        scripts, the apply results: :class:`ConversionReportInputs`), plus the Data
+        Migration state, whose store is not lock-guarded. The applied chain, the notes and
+        the rendering all run in ``run.io_bound``, one report at a time: a click while
+        another format builds is queued in ``conv_state.report_requests`` and built right
+        after it (from the state at ITS click), so it is never lost; a click on a format
+        already asked for (a double click) builds nothing more. ``on_queued`` (the
+        render's buttons) is told the formats asked for, so the clicked button turns busy
+        in place and the other one stays usable. Each delivery refreshes the screen, which
+        draws the buttons from the queue. Reads the browsed catalog only: nothing on the
+        source or target is touched.
         """
         from nicegui import context as _ctx
-        from nicegui import run as _run
 
         # Imported here: the report module imports this one (TABLE_PREFIX, the note swap).
         from dsql_migrator.ui.schema_conversion_report import (
             ConversionReportInputs,
             _scope,
-            conversion_report_download,
         )
 
-        if conv_state.report_building:
-            return  # the build already running ends with a refresh
+        if fmt in conv_state.report_formats:
+            # Being built or waiting its turn (a double click): it is built once.
+            if on_queued is not None:
+                on_queued(conv_state.report_formats)
+            return
         client = _ctx.client
         status = get_status(session.workflow, WorkflowStep.SCHEMA_CONVERSION)
         result = eval_state.result
@@ -2717,8 +2757,6 @@ def build_schema_conversion_screen(
             ui.notify(f"{_REPORT_WAIT_FOR_APPLY}.", type="info")
             return
         tables, views = _scope(scope)
-        conv_state.report_building = True
-        progress = None
         try:
             target_config = getattr(session, "target_config", None)
             inputs = ConversionReportInputs(
@@ -2740,39 +2778,76 @@ def build_schema_conversion_screen(
                     data_migration_state() if data_migration_state is not None else None
                 ),
             )
-            progress = ui.notification(
-                f"Preparing the conversion report for {len(tables)} table(s) and "
-                f"{len(views)} view(s)",
-                type="ongoing",
-                position="top",
-                spinner=True,
-                timeout=None,
-            )
-            download = await _run.io_bound(conversion_report_download, inputs, fmt)
         except Exception as exc:  # noqa: BLE001 - told to the operator, logged in full
             logger.exception("The Schema Conversion report could not be built")
-            failure = (
-                f"The conversion report could not be built ({type(exc).__name__}: {exc}). "
-                "Nothing on the source or target was changed. Try again; the server log "
-                "has the details."
+            ui.notify(_report_failure(exc), type="negative")
+            _refresh_view()  # the click disabled the buttons in place
+            return
+        if on_queued is not None:
+            on_queued((*conv_state.report_formats, fmt))
+        conv_state.report_requests.append(
+            _ReportRequest(
+                fmt=fmt,
+                inputs=inputs,
+                message=(
+                    f"Preparing the {fmt.upper()} conversion report for {len(tables)} "
+                    f"table(s) and {len(views)} view(s)"
+                ),
+                client=client,
             )
-            _safe_post_await_ui(client, lambda: ui.notify(failure, type="negative"))
+        )
+        if len(conv_state.report_requests) > 1:
+            return  # the build running now builds this one next
+        try:
+            while conv_state.report_requests:
+                request = conv_state.report_requests[0]
+                await _build_conversion_report(request)
+                conv_state.report_requests.pop(0)
+                # Draws the delivered format's button usable again (and the next one busy).
+                _safe_post_await_ui(request.client, _refresh_view)
+        finally:
+            if conv_state.report_requests:  # cancelled: what waits is not built
+                conv_state.report_requests.clear()
+                _safe_post_await_ui(client, _refresh_view)
+
+    async def _build_conversion_report(request: _ReportRequest) -> None:
+        """Build ``request`` in the worker and download it in its client, with an ongoing
+        notification for the build; a failure is told, never raised."""
+        from nicegui import run as _run
+
+        from dsql_migrator.ui.schema_conversion_report import conversion_report_download
+
+        progress: list = []
+        _safe_post_await_ui(
+            request.client,
+            lambda: progress.append(
+                ui.notification(
+                    request.message,
+                    type="ongoing",
+                    position="top",
+                    spinner=True,
+                    timeout=None,
+                )
+            ),
+        )
+        try:
+            download = await _run.io_bound(
+                conversion_report_download, request.inputs, request.fmt
+            )
+        except Exception as exc:  # noqa: BLE001 - told to the operator, logged in full
+            logger.exception("The Schema Conversion report could not be built")
+            failure = _report_failure(exc)
+            _safe_post_await_ui(request.client, lambda: ui.notify(failure, type="negative"))
         else:
 
             def _deliver() -> None:
                 ui.download.content(download.content, download.filename, download.media_type)
                 ui.notify(f"Conversion report ready: {download.filename}", type="positive")
 
-            _safe_post_await_ui(client, _deliver)
+            _safe_post_await_ui(request.client, _deliver)
         finally:
-            conv_state.report_building = False
-
-            def _settle() -> None:
-                if progress is not None:
-                    progress.dismiss()
-                _refresh_view()
-
-            _safe_post_await_ui(client, _settle)
+            for handle in progress:
+                _safe_post_await_ui(request.client, handle.dismiss)
 
     async def apply_object_confirmed(object_name: str) -> None:
         """Apply one object inline; for REPLACE, confirm via dialog first.
@@ -3929,40 +4004,53 @@ _REPORT_NEEDS_GENERATE = "Generate DDL first: the report describes the generated
 
 def _render_report_export(
     ui: object,
-    on_export_report: Callable[[str], Awaitable[None]],
+    on_export_report: Callable[..., Awaitable[None]],
     *,
     apply_in_progress: bool,
-    building: bool,
+    requested: Sequence[str] = (),
 ) -> None:
     """The Generated DDL row's "Export report: HTML JSON" buttons (Evaluation's export look).
 
-    Disabled while an apply runs (the report would miss its results) and while a report
-    is being built (``building``: read from the state at render, so a re-render during the
-    build keeps them disabled). The labels stay visible: no Quasar ``loading``, which
-    swaps a label for a bare spinner; the ongoing notification carries the spinner. A
-    click disables both buttons in place before the build starts, so a double click does
-    nothing; the handler's final refresh draws them enabled again.
+    Disabled while an apply runs (the report would miss its results). A format asked for
+    (``requested``: being built or waiting its turn, read from the state at render) is
+    drawn busy -- disabled, with a spinner after its label (never the Quasar ``loading``,
+    which swaps the label for a bare spinner) -- while the other format stays usable: a
+    click on it during a build is queued, not lost. A click disables both buttons in
+    place; the handler then hands back the formats asked for (``on_queued``), which turns
+    the clicked one busy and the other usable again, or refreshes when it builds nothing.
     """
     ui.label("Export report:").classes("text-sm text-gray-500")  # type: ignore[attr-defined]
-    buttons: list = []
+    buttons: dict[str, tuple] = {}
+
+    def _show(formats: Sequence[str]) -> None:
+        for fmt, (button, spinner) in buttons.items():
+            busy = fmt in formats
+            spinner.set_visibility(busy)
+            if busy:
+                button.disable()
+            else:
+                button.enable()
 
     async def _export(fmt: str) -> None:
-        for button in buttons:
+        for button, _spinner in buttons.values():
             button.disable()
-        await on_export_report(fmt)
+        await on_export_report(fmt, on_queued=_show)
 
     for fmt, label, tooltip in (
         ("html", "HTML", _REPORT_HTML_TOOLTIP),
         ("json", "JSON", _REPORT_JSON_TOOLTIP),
     ):
+        busy = fmt in requested
         button = ui.button(  # type: ignore[attr-defined]
             label, on_click=functools.partial(_export, fmt)
         ).props("dense outline")
-        if apply_in_progress or building:
+        with button:
+            spinner = button_spinner(ui, visible=busy)
+        if apply_in_progress or busy:
             button.disable()
             tooltip = _REPORT_WAIT_FOR_APPLY if apply_in_progress else _REPORT_BUILDING
         button.tooltip(tooltip)
-        buttons.append(button)
+        buttons[fmt] = (button, spinner)
 
 
 def _render_browser_and_preview(
@@ -3978,7 +4066,7 @@ def _render_browser_and_preview(
     on_apply_object: Optional[Callable[[str], None]] = None,
     # Builds and downloads the conversion report in the format given ("html" / "json").
     # None leaves the Generated DDL row without the "Export report" buttons.
-    on_export_report: Optional[Callable[[str], Awaitable[None]]] = None,
+    on_export_report: Optional[Callable[..., Awaitable[None]]] = None,
     on_refresh_source: Optional[Callable[[], object]] = None,
     on_refresh_target: Optional[Callable[[], object]] = None,
     # Re-read the target catalog as a silent STEP of Generate (no toast, no extra
@@ -4480,7 +4568,7 @@ def _render_browser_and_preview(
                 apply_in_progress=(
                     apply_in_progress or conv_state.object_applies_in_progress > 0
                 ),
-                building=conv_state.report_building,
+                requested=conv_state.report_formats,
             )
         ui.button(  # type: ignore[attr-defined]
             "Collapse all" if conv_state.expand_all else "Expand all",

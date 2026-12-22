@@ -31,8 +31,9 @@ Design rules:
 - **Busy buttons: never the Quasar ``loading`` prop.** Its spinner overlays the
   button border and reads as a "spinning border" artifact (worst on
   ``outline``/``flat`` buttons). Indicate an in-progress action by *disabling* the
-  button (optionally with a "…"/"Stopping…" label, or a separate ``ui.spinner``
-  beside it) -- not with ``button.props("loading")``.
+  button (optionally with a "…"/"Stopping…" label, a separate ``ui.spinner``
+  beside it, or :func:`button_spinner` after its label) -- not with
+  ``button.props("loading")``.
 """
 
 from __future__ import annotations
@@ -210,6 +211,16 @@ def render_notice(
                 ui.label(body).classes("text-xs text-gray-700") if body else None
             )
     return header_label, body_label
+
+
+def button_spinner(ui, *, visible: bool = True):
+    """The small spinner a busy button shows after its label. Call it inside
+    ``with button:`` and disable the button: the label stays readable (never the Quasar
+    ``loading`` prop) and a second click does nothing. Returns the spinner, so a button
+    drawn idle (``visible=False``) can turn busy in place with ``set_visibility(True)``."""
+    spinner = ui.spinner(size="1em", color="primary").classes("ml-2")
+    spinner.set_visibility(visible)
+    return spinner
 
 
 # ---------------------------------------------------------------------------

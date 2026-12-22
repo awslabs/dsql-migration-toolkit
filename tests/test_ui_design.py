@@ -25,6 +25,7 @@ from dsql_migrator.ui.design import (
     NOTICE_STYLE,
     EXPANSION_PANEL_CLASSES,
     badge_classes,
+    button_spinner,
     chip_group_index,
     chip_group_text_class,
     inline_hint,
@@ -1574,3 +1575,32 @@ def test_the_replace_confirmation_states_its_impact_in_a_notice() -> None:
     assert "text-red-700" not in dialog
     assert 'ui.button("Confirm REPLACE", on_click=_confirm).props(\n' in dialog
     assert '"color=negative"' in dialog
+
+
+def test_button_spinner_is_a_small_primary_spinner_after_the_label() -> None:
+    """A busy button's spinner: 1em (the label's size), primary like an outline button's
+    label, spaced after the label; drawn hidden for an idle button, shown in place later."""
+
+    class _Spinner:
+        def __init__(self, kwargs) -> None:
+            self.kwargs = kwargs
+            self.classes_seen: list[str] = []
+            self.visible = True
+
+        def classes(self, value=""):
+            self.classes_seen.append(value)
+            return self
+
+        def set_visibility(self, visible):
+            self.visible = visible
+
+    class _Ui:
+        def spinner(self, *args, **kwargs):
+            assert not args, "the default spinner type"
+            return _Spinner(kwargs)
+
+    shown = button_spinner(_Ui())
+    assert shown.kwargs == {"size": "1em", "color": "primary"}
+    assert shown.classes_seen == ["ml-2"] and shown.visible is True
+    hidden = button_spinner(_Ui(), visible=False)
+    assert hidden.visible is False

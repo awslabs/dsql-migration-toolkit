@@ -6401,16 +6401,42 @@ def test_apply_unit_digest_tells_an_edit_made_after_apply() -> None:
 
 class _ReportUi(_RecordingUi):
     """A whole-screen NiceGUI double that keeps each button as an object (label, click
-    handler, disabled state, tooltips, props), and records notifications, the ongoing
-    notification's handle and every ``ui.download.content`` call."""
+    handler, disabled state, tooltips, props, the spinners drawn inside it), and records
+    notifications, the ongoing notification's handle and every ``ui.download.content``
+    call."""
+
+    class _Spinner(_RecordingUi._El):
+        def __init__(self) -> None:
+            self.visible = True
+
+        def set_visibility(self, visible) -> "_ReportUi._Spinner":
+            self.visible = bool(visible)
+            return self
 
     class _Button(_RecordingUi._El):
-        def __init__(self, text: str, click_cb) -> None:
+        def __init__(self, text: str, click_cb, ui=None) -> None:
             self.text = text
             self.click_cb = click_cb
             self.disabled = False
             self.tooltips: list[str] = []
             self.props_seen: list[str] = []
+            self.spinners: list = []
+            self._ui = ui
+
+        def __enter__(self):
+            if self._ui is not None:
+                self._ui.parents.append(self)
+            return self
+
+        def __exit__(self, *_exc):
+            if self._ui is not None:
+                self._ui.parents.pop()
+            return False
+
+        @property
+        def busy(self) -> bool:
+            """Disabled with a visible spinner inside it (its label stays)."""
+            return self.disabled and any(s.visible for s in self.spinners)
 
         def props(self, spec="", *_a, **_k):
             self.props_seen.append(str(spec))
@@ -6444,6 +6470,7 @@ class _ReportUi(_RecordingUi):
 
         super().__init__()
         self.buttons: list = []
+        self.parents: list = []  # the buttons a ``with button:`` is inside
         self.render_starts: list[int] = []
         self.notified: list[tuple[str, dict]] = []
         self.progress: list = []
@@ -6456,9 +6483,15 @@ class _ReportUi(_RecordingUi):
 
     def button(self, text="", on_click=None, *_a, **_k):
         self._record(text)
-        button = self._Button(str(text), on_click)
+        button = self._Button(str(text), on_click, self)
         self.buttons.append(button)
         return button
+
+    def spinner(self, *_a, **_k):
+        spinner = self._Spinner()
+        if self.parents:
+            self.parents[-1].spinners.append(spinner)
+        return spinner
 
     def notify(self, message="", *_a, **kwargs):
         self.notified.append((str(message), kwargs))
@@ -6619,7 +6652,9 @@ def test_export_report_buttons_sit_in_the_generated_ddl_row_left_of_expand_all(
 
 def test_export_report_buttons_are_disabled_during_an_apply_and_while_building() -> None:
     """Disabled during an apply (the report would miss its results, so the tooltip says
-    when it is available) and while a report is being built; labels stay (no ``loading``)."""
+    when it is available). A format asked for (being built or waiting its turn) is drawn
+    busy -- disabled with a spinner after its label, never ``loading`` -- and the other
+    format stays usable."""
     from dsql_migrator.ui.schema_conversion import (
         _REPORT_BUILDING,
         _REPORT_HTML_TOOLTIP,
@@ -6637,18 +6672,25 @@ def test_export_report_buttons_are_disabled_during_an_apply_and_while_building()
         assert ui.texts[0] == "Export report:"
         return ui.export_buttons()
 
-    idle = render(apply_in_progress=False, building=False)
+    idle = render(apply_in_progress=False)
     assert [b.disabled for b in idle] == [False, False]
+    assert [b.busy for b in idle] == [False, False]
     assert [b.tooltips for b in idle] == [[_REPORT_HTML_TOOLTIP], [_REPORT_JSON_TOOLTIP]]
-    applying = render(apply_in_progress=True, building=False)
+    applying = render(apply_in_progress=True)
     assert [b.disabled for b in applying] == [True, True]
+    assert [b.busy for b in applying] == [False, False]
     assert [b.tooltips for b in applying] == [[_REPORT_WAIT_FOR_APPLY]] * 2
     assert "Available when the apply finishes" in _REPORT_WAIT_FOR_APPLY
-    building = render(apply_in_progress=False, building=True)
-    assert [b.disabled for b in building] == [True, True]
-    assert [b.tooltips for b in building] == [[_REPORT_BUILDING]] * 2
-    for button in (*idle, *applying, *building):
+    building = render(apply_in_progress=False, requested=("json",))
+    assert [b.busy for b in building] == [False, True]
+    assert [b.disabled for b in building] == [False, True], "HTML stays usable"
+    assert [b.tooltips for b in building] == [[_REPORT_HTML_TOOLTIP], [_REPORT_BUILDING]]
+    both = render(apply_in_progress=False, requested=("html", "json"))
+    assert [b.busy for b in both] == [True, True]
+    assert [b.tooltips for b in both] == [[_REPORT_BUILDING]] * 2
+    for button in (*idle, *applying, *building, *both):
         assert button.text in ("HTML", "JSON")
+        assert len(button.spinners) == 1, "one spinner, inside the button, after its label"
         assert not any("loading" in spec for spec in button.props_seen)
 
 
@@ -6697,15 +6739,19 @@ def test_the_report_is_built_in_the_worker_not_on_the_ui_thread(monkeypatch) -> 
     assert len(screen.ui.downloads) == 1
 
 
-def test_a_re_render_during_the_build_draws_both_buttons_disabled_until_it_ends(
+def test_a_re_render_during_the_build_draws_the_requested_format_busy_until_it_ends(
     monkeypatch,
 ) -> None:
-    """F13: a click disables both buttons in place, a re-render while the worker runs draws
-    them disabled from conv_state.report_building, a second click builds nothing, and the
-    final refresh draws them enabled again."""
+    """F13: a click turns its button busy in place and leaves the other usable; a re-render
+    while the worker runs draws them the same from conv_state.report_requests; a second
+    click on the format being built (a double click) builds nothing more; the final
+    refresh draws both usable again."""
     import asyncio
 
-    from dsql_migrator.ui.schema_conversion import _REPORT_BUILDING
+    from dsql_migrator.ui.schema_conversion import (
+        _REPORT_BUILDING,
+        _REPORT_JSON_TOOLTIP,
+    )
 
     async def scenario() -> None:
         entered = asyncio.Event()
@@ -6724,23 +6770,236 @@ def test_a_re_render_during_the_build_draws_both_buttons_disabled_until_it_ends(
         task = asyncio.create_task(html.click_cb())
         await entered.wait()
 
-        assert html.disabled and json_.disabled, "the click must disable both in place"
+        assert html.busy and not json_.disabled, "only the clicked button turns busy"
         assert screen.conv_state.report_building is True
+        assert screen.conv_state.report_formats == ("html",)
+        await html.click_cb()  # the second click of a double click: nothing more is built
+        assert len(started) == 1
+        assert html.busy and not json_.disabled, "the repeat leaves JSON usable"
         screen.refresh()  # e.g. Expand all, while the worker runs
         redrawn = screen.ui.export_buttons()
-        assert [b.disabled for b in redrawn] == [True, True]
-        assert [b.tooltips for b in redrawn] == [[_REPORT_BUILDING]] * 2
-        await redrawn[1].click_cb()  # a click that slipped through: nothing is built
+        assert [b.busy for b in redrawn] == [True, False]
+        assert [b.disabled for b in redrawn] == [True, False]
+        assert [b.tooltips for b in redrawn] == [[_REPORT_BUILDING], [_REPORT_JSON_TOOLTIP]]
+        await redrawn[0].click_cb()  # a click that slipped through: nothing more is built
         assert len(started) == 1
 
         release.set()
         await task
         assert screen.conv_state.report_building is False
+        assert screen.conv_state.report_requests == []
         assert [b.disabled for b in screen.ui.export_buttons()] == [False, False]
         assert len(screen.ui.downloads) == 1
         assert [p.dismissed for p in screen.ui.progress] == [True]
 
     asyncio.run(scenario())
+
+
+def test_a_click_on_the_other_format_while_a_report_builds_is_queued_not_lost(
+    monkeypatch,
+) -> None:
+    """JSON clicked while the HTML report builds: the click is kept, not ignored. Only the
+    clicked button turns busy (disabled, a spinner after its label), so JSON stays usable
+    during the HTML build; JSON's click turns it busy too and it is built right after
+    HTML, from the state at ITS click. Both files are delivered, in click order, each
+    with its own ongoing notification, and the buttons are usable again at the end."""
+    import asyncio
+    import json
+
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        started: list = []
+
+        async def io_bound(fn, *args, **kwargs):
+            started.append(args[1])
+            if len(started) == 1:
+                entered.set()
+                await release.wait()
+            return fn(*args, **kwargs)
+
+        screen = _report_screen(monkeypatch, io_bound=io_bound)
+        html, json_ = screen.ui.export_buttons()
+        task = asyncio.create_task(html.click_cb())
+        await entered.wait()
+
+        assert html.busy and html.text == "HTML", "the clicked button shows it is working"
+        assert not json_.disabled and not json_.busy, "the other format stays usable"
+        await json_.click_cb()  # returns at once: the HTML build builds it next
+        assert json_.busy and started == ["html"]
+        # An edit after JSON's click is not in the JSON report (its state is the click's).
+        screen.conv_state.set_edited_target_ddl(
+            "shop.orders", 'CREATE TABLE "shop"."orders" ("id" SMALLINT PRIMARY KEY);'
+        )
+
+        release.set()
+        await task
+        assert started == ["html", "json"]
+        (_html_body, html_name, _), (json_body, json_name, _) = screen.ui.downloads
+        assert html_name.endswith(".html") and json_name.endswith(".json")
+        (orders,) = json.loads(json_body)["tables"]
+        assert "SMALLINT" not in orders["ddl"]["create_table"]
+        assert [p.dismissed for p in screen.ui.progress] == [True, True]
+        assert [m for m, _k in screen.ui.notified] == [
+            f"Conversion report ready: {html_name}",
+            f"Conversion report ready: {json_name}",
+        ]
+        after = screen.ui.export_buttons()
+        assert [b.disabled for b in after] == [False, False]
+        assert not any(b.busy for b in after)
+
+    asyncio.run(scenario())
+
+
+def test_a_failed_build_still_builds_the_format_queued_behind_it(monkeypatch) -> None:
+    """The HTML build fails while JSON waits: the failure is told and JSON is still built
+    and delivered (each queued click gets its own build)."""
+    import asyncio
+
+    from dsql_migrator.ui import schema_conversion_report as scr
+
+    real = scr.conversion_report_download
+
+    def _html_fails(inputs, fmt):
+        if fmt == "html":
+            raise ValueError("boom")
+        return real(inputs, fmt)
+
+    monkeypatch.setattr(scr, "conversion_report_download", _html_fails)
+
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def io_bound(fn, *args, **kwargs):
+            if args[1] == "html":
+                entered.set()
+                await release.wait()
+            return fn(*args, **kwargs)
+
+        screen = _report_screen(monkeypatch, io_bound=io_bound)
+        html, json_ = screen.ui.export_buttons()
+        task = asyncio.create_task(html.click_cb())
+        await entered.wait()
+        await json_.click_cb()
+        release.set()
+        await task
+
+        assert [name for _body, name, _type in screen.ui.downloads][0].endswith(".json")
+        assert len(screen.ui.downloads) == 1
+        messages = [m for m, _k in screen.ui.notified]
+        assert messages[0].startswith("The conversion report could not be built (ValueError")
+        assert messages[1].startswith("Conversion report ready: ")
+        assert [p.dismissed for p in screen.ui.progress] == [True, True]
+        assert screen.conv_state.report_requests == []
+
+    asyncio.run(scenario())
+
+
+def test_a_queued_report_goes_to_the_client_that_asked_for_it(monkeypatch) -> None:
+    """The session's state is shared by its browser tabs: a format queued from another tab
+    keeps that tab's client, so its download is delivered there, not to the tab whose
+    build was running."""
+    import asyncio
+    import sys
+
+    class _Client:
+        def __init__(self, ui) -> None:
+            self.ui = ui
+            self.downloads: list = []
+
+        def __enter__(self):
+            self._before = len(self.ui.downloads)
+            return self
+
+        def __exit__(self, *_exc):
+            self.downloads.extend(self.ui.downloads[self._before:])
+            return False
+
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def io_bound(fn, *args, **kwargs):
+            if args[1] == "html":
+                entered.set()
+                await release.wait()
+            return fn(*args, **kwargs)
+
+        screen = _report_screen(monkeypatch, io_bound=io_bound)
+        first, second = _Client(screen.ui), _Client(screen.ui)
+        context = sys.modules["nicegui"].context
+        html, json_ = screen.ui.export_buttons()
+        context.client = first
+        task = asyncio.create_task(html.click_cb())
+        await entered.wait()
+        context.client = second
+        await json_.click_cb()
+        assert [r.client for r in screen.conv_state.report_requests] == [first, second]
+        release.set()
+        await task
+        assert [name.rsplit(".", 1)[1] for _b, name, _t in first.downloads] == ["html"]
+        assert [name.rsplit(".", 1)[1] for _b, name, _t in second.downloads] == ["json"]
+
+    asyncio.run(scenario())
+
+
+def test_a_cancelled_build_drops_what_waits_and_leaves_the_buttons_usable(
+    monkeypatch,
+) -> None:
+    """The running build is cancelled (the client went away): nothing is delivered, the
+    format queued behind it is dropped rather than left blocking every later click, its
+    progress is dismissed and the screen is redrawn usable."""
+    import asyncio
+
+    import pytest
+
+    async def scenario() -> None:
+        entered = asyncio.Event()
+
+        async def io_bound(fn, *args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()  # never finishes on its own
+
+        screen = _report_screen(monkeypatch, io_bound=io_bound)
+        html, json_ = screen.ui.export_buttons()
+        task = asyncio.create_task(html.click_cb())
+        await entered.wait()
+        await json_.click_cb()
+        assert screen.conv_state.report_formats == ("html", "json")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert screen.conv_state.report_requests == []
+        assert screen.ui.downloads == []
+        assert [p.dismissed for p in screen.ui.progress] == [True]
+        assert [b.disabled for b in screen.ui.export_buttons()] == [False, False]
+
+    asyncio.run(scenario())
+
+
+def test_a_report_that_cannot_be_prepared_queues_nothing(monkeypatch) -> None:
+    """Taking the copies fails at the click: the failure is told, nothing is queued or
+    built, and the screen is redrawn with both buttons usable."""
+    import asyncio
+
+    from dsql_migrator.ui import schema_conversion_report as scr
+
+    def _boom(**_kwargs):
+        raise RuntimeError("no copy")
+
+    screen = _report_screen(monkeypatch)
+    monkeypatch.setattr(scr, "ConversionReportInputs", _boom)
+    asyncio.run(screen.ui.export_buttons()[1].click_cb())
+
+    assert screen.ui.notified == [(
+        "The conversion report could not be built (RuntimeError: no copy). Nothing on "
+        "the source or target was changed. Try again; the server log has the details.",
+        {"type": "negative"},
+    )]
+    assert screen.built == [] and screen.ui.progress == [] and screen.ui.downloads == []
+    assert screen.conv_state.report_requests == []
+    assert [b.disabled for b in screen.ui.export_buttons()] == [False, False]
 
 
 def test_export_report_downloads_html_and_json_under_the_report_stem(monkeypatch) -> None:
@@ -6768,8 +7027,9 @@ def test_export_report_downloads_html_and_json_under_the_report_stem(monkeypatch
     assert report["source"]["engine"] == "mysql"
 
     assert [p.message for p in screen.ui.progress] == [
-        "Preparing the conversion report for 1 table(s) and 1 view(s)"
-    ] * 2
+        "Preparing the HTML conversion report for 1 table(s) and 1 view(s)",
+        "Preparing the JSON conversion report for 1 table(s) and 1 view(s)",
+    ]
     for progress in screen.ui.progress:
         assert progress.kwargs == {
             "type": "ongoing", "position": "top", "spinner": True, "timeout": None
@@ -6971,8 +7231,14 @@ def test_the_app_passes_the_sessions_data_migration_state_to_the_screen() -> Non
 
 
 def test_report_building_is_ui_only_and_never_persisted() -> None:
-    """The flag lives on the screen state only; the session snapshot has no such field."""
+    """The report queue lives on the screen state only; the session snapshot has no such
+    field."""
     from dsql_migrator.core.session_state_store import SessionSnapshot
 
-    assert SchemaConversionState().report_building is False
-    assert not any("building" in name for name in SessionSnapshot.model_fields)
+    state = SchemaConversionState()
+    assert state.report_building is False
+    assert state.report_requests == [] and state.report_formats == ()
+    assert not any(
+        "building" in name or "report_request" in name
+        for name in SessionSnapshot.model_fields
+    )
