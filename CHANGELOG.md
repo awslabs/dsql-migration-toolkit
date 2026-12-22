@@ -13,6 +13,7 @@ This release opens the Full Load dialog from the page header and fixes known iss
 
 - **The page header's Start migration / Re-run migration opens the Full Load dialog (not in CDC only),** so no earlier Drop & reload carries over, even a cancelled one; CDC only refuses over column exclusions or a table read in parts awaiting CDC's replay.
 - **Deploy CDC infrastructure and Start CDC refuse MySQL tables with a name over 63 bytes that CDC sends:** shorten it on the source or use Full load only.
+- **Tested live:** on ECS Fargate from Aurora MySQL 3 (Full load + CDC) and Aurora PostgreSQL 17 through a CHECKSUM Validation and Cut over, plus a MySQL table named over 63 bytes and a CDC source secret under a customer managed KMS key.
 
 ### Fixed
 

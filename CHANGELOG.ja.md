@@ -13,6 +13,7 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 - **ページヘッダーの Start migration / Re-run migration は Full Load のダイアログを開くようになりました (CDC only を除く):** そのため、前の Drop & reload は、キャンセルしたものでも引き継がれず、CDC only では、列の除外が関わる間、または分割して読んだテーブルがまだ CDC の再生を待つ間は、実行を拒否します。
 - **Deploy CDC infrastructure と Start CDC は、CDC が送る名前が 63 バイトを超える MySQL のテーブルを拒否します:** ソースで名前を短くするか、Full load only を使ってください。
+- **実環境でのテスト:** ECS Fargate で、Aurora MySQL 3 (Full load + CDC) と Aurora PostgreSQL 17 をソースに CHECKSUM の Validation と Cut over まで実行し、名前が 63 バイトを超える MySQL テーブルと、カスタマーマネージド KMS キーで暗号化した CDC ソースシークレットも確認しました。
 
 ### 修正
 

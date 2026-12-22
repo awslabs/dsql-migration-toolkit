@@ -9,7 +9,7 @@ the code fails here rather than leaving the entry wrong.
 * The entry is the top one, its version is pyproject's, it has its five headings in order,
   its summary is one sentence that says the release fixes known issues of v0.1.595 and
   v0.1.596, each bullet is one line with a bold headline, and the English entry stays within
-  510 words.
+  520 words.
 * Changed: on a migration type with a Full Load step the page header's Start migration /
   Re-run migration opens the Full Load step's Start dialog, and a Drop & reload counts only
   for the run whose dialog confirmed it (CDC only still runs with no dialog, and refuses while
@@ -161,7 +161,7 @@ def test_each_bullet_is_one_line_with_a_bold_headline(language: str) -> None:
 
 
 def test_the_english_entry_stays_within_its_word_budget() -> None:
-    assert len(_entry("en").split()) <= 510
+    assert len(_entry("en").split()) <= 520
 
 
 # -- 1. Changed: the page header's run opens the Full Load dialog --------------------------
