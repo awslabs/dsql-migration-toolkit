@@ -4633,6 +4633,19 @@ def _rewrite_mysql_calls(
                 node.set("this", shown(operand))
             float_text(kind)
             node.set("to", target)
+        elif to.this == exp.DataType.Type.YEAR:
+            # MySQL's CAST(x AS YEAR): Aurora DSQL has no YEAR type (42704), so the year is a
+            # number, as Schema Conversion writes a YEAR column (smallint).
+            if kind_of(operand) in ("date", "datetime", "timestamp"):
+                node.set("this", exp.Extract(this=exp.var("YEAR"), expression=operand.copy()))
+            else:
+                issue(
+                    "CAST(x AS YEAR) is written CAST(x AS SMALLINT), the year as a number: Aurora "
+                    "DSQL has no YEAR type. MySQL reads a 1- or 2-digit year as 2001-2069 / "
+                    "1970-1999 and gives NULL outside 1901-2155, which SMALLINT does not; for a "
+                    "date or datetime x, write EXTRACT(YEAR FROM x)."
+                )
+            node.set("to", exp.DataType.build("SMALLINT"))
         elif to.this == exp.DataType.Type.UBIGINT:
             node.set("to", exp.DataType.build("NUMERIC(20)"))
             kind = kind_of(operand)

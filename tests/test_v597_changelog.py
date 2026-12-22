@@ -557,7 +557,8 @@ def test_postgresql_source_sets_begins_and_bit_strings_are_review_needed() -> No
     for sql in ("SELECT 0x1F", "SELECT 0o17", "SELECT 1_000"):
         number = _convert(sql, SourceType.POSTGRES)
         assert number.classification is Classification.MANUAL, sql
-        assert [w.code for w in number.warnings] == ["PARSE_ERROR"], sql
+        # Aurora DSQL reads PostgreSQL 16's number, so Test on target sends it as written.
+        assert [w.code for w in number.warnings] == ["PARSE_ERROR", "TEST_AS_WRITTEN"], sql
 
 
 _POSTGRES_BULLET = {

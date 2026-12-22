@@ -98,7 +98,10 @@ def test_a_postgresql_source_is_untouched() -> None:
     assert pg.convert("SELECT DATE '2024-01-01' AS d").converted_sql == (
         "SELECT CAST('2024-01-01' AS DATE) AS d"
     )
-    assert [w.code for w in pg.convert("SELECT DATE '2024-01-01' 'd'").warnings] == ["PARSE_ERROR"]
+    assert [w.code for w in pg.convert("SELECT DATE '2024-01-01' 'd'").warnings] == [
+        "PARSE_ERROR",
+        "TEST_AS_WRITTEN",  # a SELECT: Test on target sends it as written
+    ]
 
 
 # MySQL's typed literals are DATE '...', TIME '...' and TIMESTAMP '...' only. Any other type

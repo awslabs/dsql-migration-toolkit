@@ -141,6 +141,10 @@ _WARNING_HEADERS: dict[str, str] = {
     "UNMAPPED_DATE_FORMAT": "Date format with no Aurora DSQL pattern",
     "MYSQL_SEMANTICS": "MySQL behaviour that differs on Aurora DSQL",
     "BIT_STRING": "No bit type on Aurora DSQL",
+    "COLUMN_TYPE": "Column type to review",
+    "MYSQL_ONLY_DDL": "MySQL-only DDL",
+    "ALTER_COLUMN": "Column change with no Aurora DSQL form",
+    "TEST_AS_WRITTEN": "Testable on the target as written",
 }
 
 
@@ -165,11 +169,13 @@ def is_testable(result: QueryConversionResult) -> bool:
 
     Only a successfully converted ``SELECT`` (EXPLAIN) or ``DDL`` (dry run) is
     test-run; DML and OTHER are never executed, and a statement that did not
-    convert has nothing to test.
+    convert has nothing to test -- unless it is a PostgreSQL source's one SELECT or
+    one DDL the converter marked ``test_as_written``, which is sent as written.
     """
+    testable_kind = result.statement_kind in (StatementKind.SELECT, StatementKind.DDL)
     if result.converted_sql is None:
-        return False
-    return result.statement_kind in (StatementKind.SELECT, StatementKind.DDL)
+        return result.test_as_written and testable_kind
+    return testable_kind
 
 
 def resolve_test_schema(
@@ -948,9 +954,13 @@ def build_query_playground_screen(
                 factory = make_factory(
                     target_config, getattr(session, "aws_profile", None)
                 )
-                converted = result.converted_sql
+                # A PostgreSQL statement the converter could not read is sent as
+                # written (plan-only EXPLAIN / a rolled-back dry run; the probe tells
+                # its kind again from its tokens before it sends anything).
+                as_written = result.converted_sql is None
+                converted = result.converted_sql or result.original_sql
                 kind = result.statement_kind
-                analyze = state.analyze
+                analyze = state.analyze and not as_written
                 # Point the probe's search_path at the schema the converted query
                 # should resolve UNQUALIFIED table names in (SELECT ... FROM orders),
                 # so it hits the migrated table instead of failing with
@@ -964,7 +974,7 @@ def build_query_playground_screen(
                 probe = await run.io_bound(
                     lambda: probe_statement(
                         converted, kind, factory, analyze=analyze,
-                        search_path=search_path,
+                        search_path=search_path, as_written=as_written,
                     )
                 )
                 state.set_probe(probe)
@@ -1219,13 +1229,17 @@ def build_query_playground_screen(
         testable = is_testable(result)
         has_target = session.has_target()
         is_select = result.statement_kind is StatementKind.SELECT
+        # A PostgreSQL statement the converter could not read, sent as written.
+        as_written = testable and result.converted_sql is None
         with ui.row().classes("items-center gap-2 flex-wrap"):
             test_button = ui.button(
                 "Test on target", icon="play_arrow", on_click=on_test
             ).props("color=primary outline")
             if not testable or not has_target or state.probing:
                 test_button.disable()
-            if not testable:
+            if not testable and result.converted_sql is None:
+                test_button.tooltip(_NOT_READ_TOOLTIP)
+            elif not testable:
                 test_button.tooltip(
                     "Only a converted SELECT (EXPLAIN) or DDL (dry run) can be "
                     "tested; DML is never executed."
@@ -1234,9 +1248,21 @@ def build_query_playground_screen(
                 test_button.tooltip(
                     "Verify the target connection on the Connect screen first."
                 )
+            elif as_written:
+                test_button.tooltip(_AS_WRITTEN_TOOLTIP[result.statement_kind])
             # ANALYZE only applies to a SELECT (it executes the query for real
             # stats); for DDL the dry-run already runs+rolls back, so hide it.
-            if is_select:
+            if is_select and as_written:
+                analyze_switch = ui.switch(
+                    "Run EXPLAIN ANALYZE (+ DPU cost)", value=False
+                ).props("dense")
+                analyze_switch.disable()
+                analyze_switch.tooltip(
+                    "Not for a statement sent as written: EXPLAIN ANALYZE runs the "
+                    "query, and the converter could not read this one to tell it only "
+                    "reads. It is planned with plain EXPLAIN."
+                )
+            elif is_select:
                 ui.switch(
                     "Run EXPLAIN ANALYZE (+ DPU cost)",
                     value=state.analyze,
@@ -1493,6 +1519,33 @@ def _render_safety_banner(ui: object) -> None:
                         )
 
 
+# What testing does with a PostgreSQL statement the converter could not read (the kind line).
+_AS_WRITTEN_KIND_HELP: dict[StatementKind, str] = {
+    StatementKind.SELECT: (
+        "Testable as written with plain EXPLAIN (plans the query; it is not run)."
+    ),
+    StatementKind.DDL: (
+        "Testable as written, as a dry run (executed inside a transaction that is rolled "
+        "back; nothing is persisted)."
+    ),
+}
+# The Test on target tooltips of a statement the converter could not read.
+_NOT_READ_TOOLTIP = (
+    "There is no converted statement to test: the converter could not read this one. "
+    "Fix or rewrite it, then convert it again."
+)
+_AS_WRITTEN_TOOLTIP: dict[StatementKind, str] = {
+    StatementKind.SELECT: (
+        "Sends the statement as written (the converter could not read it), planned with "
+        "plain EXPLAIN: it is not run."
+    ),
+    StatementKind.DDL: (
+        "Sends the statement as written (the converter could not read it), as a dry run "
+        "inside a transaction that is rolled back: nothing is kept."
+    ),
+}
+
+
 def _render_conversion(
     ui: object, result: QueryConversionResult, *, source_word: str = "MySQL"
 ) -> None:
@@ -1502,6 +1555,12 @@ def _render_conversion(
     "PostgreSQL": :func:`source_engine_word`)."""
     tone, label = classification_tone(result.classification)
     badge_tone, kind_label, kind_help = kind_meta(result.statement_kind)
+    if result.converted_sql is None:
+        kind_help = (
+            _AS_WRITTEN_KIND_HELP[result.statement_kind]
+            if is_testable(result)
+            else "Not test-run: the converter could not read the statement."
+        )
 
     # Statement kind + what testing it does.
     with ui.row().classes("items-center gap-2 flex-wrap"):  # type: ignore[attr-defined]

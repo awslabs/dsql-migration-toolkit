@@ -54,13 +54,23 @@ What it does:
   ``UNLOCK TABLES``, PostgreSQL's ``LOCK``), a ``DECLARE ... CURSOR`` and a PostgreSQL
   advisory-lock call, none of which Aurora DSQL has, are kept as written with a MANUAL
   note on what to do instead (see :func:`_lock_statement_warnings`).
+- **DDL column types:** a CREATE TABLE / ALTER TABLE column's type is written as Schema
+  Conversion writes it, with that step's note where it gives one (MySQL's unsigned and
+  3-byte integers, YEAR, BIT, ENUM, ... -- sqlglot wrote them under its own type names, which
+  Aurora DSQL refuses; a PostgreSQL array column, which Aurora DSQL has no column type for,
+  is jsonb). A MySQL-only clause is left out where it has no meaning on Aurora DSQL (ENGINE,
+  CHARSET, storage options) and flagged where it does (an index inside the table, ON UPDATE,
+  MODIFY COLUMN; see :func:`_rewrite_mysql_ddl` and :func:`_rewrite_pg_ddl`).
 - **No silent data loss** (Requirement 4.3 / Property 6): unparseable SQL, or an
   idiom that cannot be converted losslessly (such as ``ON DUPLICATE KEY UPDATE``
   whose conflict target columns are unknown), is never silently dropped. It is
   flagged for manual review and the original SQL is always returned.
 - **Side-by-side pair** (Requirement 4.4): every result carries both the
   ``original_sql`` and the ``converted_sql`` (``None`` only when the statement
-  could not be parsed/rendered at all) so the two can be compared.
+  could not be parsed/rendered at all) so the two can be compared. A PostgreSQL statement
+  the converter could not read is still testable on the target as written when it is one
+  SELECT (planned with EXPLAIN only) or one DDL (a rolled-back dry run): its kind is told
+  from its tokens (see :func:`classify_as_written`).
 
 Classification mapping: results and warnings reuse the shared
 :class:`~dsql_migrator.core.models.Classification` enum to stay consistent with
@@ -188,13 +198,29 @@ def classify_statement(tree: exp.Expression) -> StatementKind:
         return StatementKind.DDL
     if isinstance(tree, exp.Command):
         return _classify_command(tree)
+    if isinstance(tree, exp.Block):
+        # Several statements, all sent to the target with the first: a SELECT only when
+        # each one is (SELECT 1; CALL p() ran the CALL under the SELECT's EXPLAIN).
+        kinds = {  # an empty statement (;;) is None
+            classify_statement(statement) for statement in tree.expressions if statement
+        }
+        if kinds == {StatementKind.SELECT}:
+            return StatementKind.SELECT
+        return StatementKind.DML if StatementKind.DML in kinds else StatementKind.OTHER
     # A SELECT may be wrapped: WITH (cte) -> the inner Select, a UNION (SetOperation),
     # or a parenthesized subquery. Treat any statement that ultimately reads as
     # SELECT, but only when it is NOT a DML/DDL (guarded above).
-    if isinstance(tree, (exp.Select, exp.Union, exp.Subquery)):
-        return StatementKind.SELECT
-    inner = tree.find(exp.Select)
-    if inner is not None and tree.find(*_DML_TYPES, *_DDL_TYPES) is None:
+    if isinstance(tree, (exp.Select, exp.Union, exp.Subquery)) or (
+        tree.find(exp.Select) is not None and tree.find(*_DML_TYPES, *_DDL_TYPES) is None
+    ):
+        # A SELECT that writes is no read: a data-modifying CTE (WITH d AS (DELETE ...
+        # RETURNING *) SELECT ...) is DML, and SELECT ... INTO creates a table, so it is
+        # tested as DDL is, in a transaction rolled back. Read as a SELECT, Test on target's
+        # EXPLAIN ANALYZE ran the DELETE, or created the table, on the target.
+        if tree.find(*_DML_TYPES) is not None:
+            return StatementKind.DML
+        if tree.find(exp.Into) is not None:
+            return StatementKind.DDL
         return StatementKind.SELECT
     return StatementKind.OTHER
 
@@ -275,6 +301,29 @@ CODE_UNMAPPED_DATE_FORMAT = "UNMAPPED_DATE_FORMAT"
 CODE_MYSQL_SEMANTICS = "MYSQL_SEMANTICS"
 # A PostgreSQL source's bit string (B'101', X'1F'): Aurora DSQL has no bit type.
 CODE_BIT_STRING = "BIT_STRING"
+# A DDL column type written as Schema Conversion writes it, with that step's note: a MySQL
+# TINYINT(1), BIT, YEAR, TIME, ENUM, SET or spatial column, a PostgreSQL array, range, money,
+# xml, bit or geometric column.
+CODE_COLUMN_TYPE = "COLUMN_TYPE"
+# A MySQL-only CREATE / ALTER TABLE clause: AUTO_INCREMENT, an index inside CREATE TABLE, ON
+# UPDATE, a COLLATE, a statement the converter could read only as written.
+CODE_MYSQL_ONLY_DDL = "MYSQL_ONLY_DDL"
+# A column change Aurora DSQL's ALTER TABLE has no form for: MySQL's MODIFY / CHANGE COLUMN,
+# PostgreSQL's ALTER COLUMN ... TYPE.
+CODE_ALTER_COLUMN = "ALTER_COLUMN"
+# A PostgreSQL statement the converter could not read, which Test on target sends as written.
+# For information (Automatic), no action needed.
+CODE_TEST_AS_WRITTEN = "TEST_AS_WRITTEN"
+
+# sqlglot underlines the token a ParseError stops at with terminal escape codes
+# (``c_cidr >\x1b[4m>=\x1b[0m c_inet``), which a notice shows as raw characters.
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def sqlglot_error_text(exc: BaseException) -> str:
+    """``str(exc)`` without the terminal escape codes sqlglot puts in an error's text, for a
+    message a user reads."""
+    return _ANSI_ESCAPE.sub("", str(exc))
 
 # Severity ordering used to derive the overall result classification from its
 # warnings (higher value is more severe). Matches the assessor's convention.
@@ -329,7 +378,74 @@ class QueryConversionResult(BaseModel):
         default=StatementKind.OTHER,
         description="Statement category (SELECT/DML/DDL/OTHER) for safe test-run.",
     )
+    test_as_written: bool = Field(
+        default=False,
+        description=(
+            "A PostgreSQL statement the converter could not read (converted_sql is None) "
+            "that Test on target can still send unchanged: one SELECT (plan-only EXPLAIN) or "
+            "DDL (dry run rolled back), its kind told from its tokens "
+            "(classify_as_written)."
+        ),
+    )
     warnings: list[QueryWarning] = Field(default_factory=list)
+
+
+# What may lead a statement tested as written, by kind (classify_as_written). An UPDATE
+# after FOR or KEY is a row lock (FOR UPDATE, FOR NO KEY UPDATE), not DML.
+_AS_WRITTEN_READS = frozenset(
+    {TokenType.SELECT, TokenType.WITH, TokenType.VALUES, TokenType.TABLE}
+)
+_AS_WRITTEN_DDL = frozenset(
+    {TokenType.CREATE, TokenType.ALTER, TokenType.DROP, TokenType.TRUNCATE}
+)
+_AS_WRITTEN_DML = frozenset(
+    {TokenType.INSERT, TokenType.UPDATE, TokenType.DELETE, TokenType.MERGE}
+)
+_ROW_LOCK_BEFORE_UPDATE = frozenset({"FOR", "KEY"})
+
+
+def classify_as_written(sql: str) -> StatementKind:
+    """The :class:`StatementKind` of a PostgreSQL statement the converter could not parse,
+    told from its tokens alone, conservatively, for Test on target to send it as written.
+    sqlglot's PostgreSQL tokenizer reads a literal (``'...'``, ``E'...'``, ``$tag$...$tag$``),
+    a quoted name and a comment (``--`` to the end of the line, a nested ``/* */``) where
+    PostgreSQL does, so none is read as a keyword or a semicolon: one ``;`` between two
+    tokens is two statements, which psycopg would send, and Aurora DSQL run, together.
+
+    ``SELECT`` for one query (``SELECT`` / ``WITH`` / ``VALUES`` / ``TABLE``, or one in
+    parentheses) with no INSERT / UPDATE / DELETE / MERGE anywhere (a data-modifying CTE is
+    ``DML``; FOR UPDATE is a row lock); ``DDL`` for CREATE / ALTER / DROP / TRUNCATE;
+    ``DML`` for a statement led by a data-changing verb. Anything else -- several statements,
+    a text that does not tokenize, another verb (CALL, DO, SET, COPY, ...) -- is ``OTHER``,
+    which is never run."""
+    try:
+        tokens = Postgres().tokenize(sql)
+    except sqlglot.errors.SqlglotError:
+        return StatementKind.OTHER
+    while tokens and tokens[-1].token_type is TokenType.SEMICOLON:
+        tokens.pop()
+    if not tokens or any(token.token_type is TokenType.SEMICOLON for token in tokens):
+        return StatementKind.OTHER
+    lead = next(
+        (token.token_type for token in tokens if token.token_type is not TokenType.L_PAREN),
+        None,
+    )
+    writes = any(
+        token.token_type in _AS_WRITTEN_DML
+        and not (
+            token.token_type is TokenType.UPDATE
+            and index > 0
+            and tokens[index - 1].text.upper() in _ROW_LOCK_BEFORE_UPDATE
+        )
+        for index, token in enumerate(tokens)
+    )
+    if lead in _AS_WRITTEN_READS:
+        return StatementKind.DML if writes else StatementKind.SELECT
+    if lead in _AS_WRITTEN_DDL and tokens[0].token_type is not TokenType.L_PAREN:
+        return StatementKind.DDL
+    if lead in _AS_WRITTEN_DML:
+        return StatementKind.DML
+    return StatementKind.OTHER
 
 
 def _overall_classification(warnings: list[QueryWarning]) -> Classification:
@@ -739,6 +855,364 @@ def _bit_string_warnings(tree: exp.Expression, *, is_postgres: bool) -> "list[Qu
         )
     return [
         QueryWarning(code=CODE_BIT_STRING, classification=Classification.MANUAL, message=message)
+    ]
+
+
+# ---------------------------------------------------------------------------------------
+# DDL: the column types of a CREATE TABLE / ALTER TABLE, written as Schema Conversion writes
+# them. sqlglot wrote MySQL's unsigned and 3-byte types under its own names (BIGINT UNSIGNED
+# as UBIGINT, MEDIUMINT as itself), which Aurora DSQL refuses (42704), graded Automatic.
+# ---------------------------------------------------------------------------------------
+
+_DT = exp.DataType.Type
+# ZEROFILL, display-only, makes a MySQL number UNSIGNED: the kind the mapping then widens.
+_ZEROFILL_UNSIGNED = {
+    _DT.TINYINT: _DT.UTINYINT,
+    _DT.SMALLINT: _DT.USMALLINT,
+    _DT.MEDIUMINT: _DT.UMEDIUMINT,
+    _DT.INT: _DT.UINT,
+    _DT.BIGINT: _DT.UBIGINT,
+    _DT.DECIMAL: _DT.UDECIMAL,
+    _DT.DOUBLE: _DT.UDOUBLE,
+}
+_MYSQL_TEXT_KINDS = frozenset({_DT.TINYTEXT, _DT.TEXT, _DT.MEDIUMTEXT, _DT.LONGTEXT})
+# The written types of a MySQL integer an identity (a bigint on Aurora DSQL) holds every value
+# of: TINYINT to BIGINT, and the unsigned ones up to INT UNSIGNED.
+_IDENTITY_TARGETS = frozenset({_DT.TINYINT, _DT.SMALLINT, _DT.INT, _DT.BIGINT})
+# MySQL table options with no meaning on Aurora DSQL, left out: one storage engine, UTF-8 text,
+# and an online-DDL hint (ALGORITHM=, LOCK=). Any other option sqlglot reads as a plain
+# Property (KEY_BLOCK_SIZE=, STATS_PERSISTENT=, ...) is storage tuning too, and would be
+# written as PostgreSQL's WITH (...) storage parameters, which Aurora DSQL refuses.
+_MYSQL_STORAGE_OPTIONS = (
+    exp.EngineProperty,
+    exp.CharacterSetProperty,
+    exp.RowFormatProperty,
+    exp.AlgorithmProperty,
+    exp.LockProperty,
+)
+
+
+def _is_mysql_storage_option(prop: exp.Expression) -> bool:
+    return isinstance(prop, _MYSQL_STORAGE_OPTIONS) or type(prop) is exp.Property
+
+
+def _ddl_warnings(code: str, notes: "Mapping[str, Sequence[str]]") -> "list[QueryWarning]":
+    """One MANUAL warning per note, naming the columns it is about (``Column a: ...``,
+    ``Columns a, b: ...``; none named, the note alone)."""
+    warnings = []
+    for note, names in notes.items():
+        named = list(dict.fromkeys(name for name in names if name))
+        label = f"Column{'s' if len(named) > 1 else ''} {', '.join(named)}: " if named else ""
+        warnings.append(QueryWarning(
+            code=code, classification=Classification.MANUAL, message=f"{label}{note}"
+        ))
+    return warnings
+
+
+def _mysql_boolean_default(constraints: list) -> None:
+    """A ``DEFAULT 0`` / ``DEFAULT 1`` of a TINYINT(1) made boolean written FALSE / TRUE, in
+    place: Aurora DSQL refuses an integer default on a boolean column."""
+    for constraint in constraints:
+        kind = constraint.args.get("kind")
+        value = kind.this if isinstance(kind, exp.DefaultColumnConstraint) else None
+        if isinstance(value, exp.Literal) and value.this in ("0", "1"):
+            kind.set("this", exp.true() if value.this == "1" else exp.false())
+
+
+# sqlglot's kinds for MySQL-only types, which it writes under its own names (UINT, YEAR, ...).
+_MYSQL_ONLY_KINDS = frozenset({
+    _DT.UTINYINT, _DT.USMALLINT, _DT.UMEDIUMINT, _DT.UINT, _DT.UBIGINT, _DT.UDECIMAL,
+    _DT.UDOUBLE, _DT.MEDIUMINT, _DT.YEAR, _DT.ENUM, _DT.SET, _DT.BIT, _DT.GEOMETRY,
+})
+
+
+def _mysql_target(kind: exp.DataType) -> "tuple[exp.DataType, Optional[str], tuple[str, ...]]":
+    """Schema Conversion's type for the MySQL type ``kind``, its note (``None`` for none), and
+    an ENUM's values (for its CHECK)."""
+    # The schema converter's type map and notes; the converter imports this module.
+    from dsql_migrator.core.converter import map_data_type, mysql_spatial_note
+
+    if kind.this is _DT.GEOMETRY:
+        note = mysql_spatial_note(kind.sql(dialect=MYSQL_EXPRESSION_DIALECT))
+        return exp.DataType.build("BYTEA", dialect=_POSTGRES), note, ()
+    mapping = map_data_type(kind)
+    if mapping is None:
+        return kind, None, ()
+    return mapping.target, mapping.message, tuple(mapping.enum_values or ())
+
+
+def _mysql_column_type(
+    column_def: exp.ColumnDef,
+    type_notes: "dict[str, list[str]]",
+    ddl_notes: "dict[str, list[str]]",
+) -> None:
+    """One MySQL column's type written as Schema Conversion writes it, in place (its
+    :func:`~dsql_migrator.core.converter.map_data_type`), and the notes on it."""
+    from dsql_migrator.core.converter import _IDENTITY_CACHE_SIZE, _strip_column_collation
+
+    kind = column_def.args.get("kind")
+    if not isinstance(kind, exp.DataType):
+        return
+    name = column_def.name
+    constraints = list(column_def.args.get("constraints") or [])
+
+    def is_a(constraint: exp.Expression, cls: type) -> bool:
+        return isinstance(constraint.args.get("kind"), cls)
+
+    if any(is_a(c, exp.ZeroFillColumnConstraint) for c in constraints):
+        constraints = [c for c in constraints if not is_a(c, exp.ZeroFillColumnConstraint)]
+        unsigned = _ZEROFILL_UNSIGNED.get(kind.this)
+        if unsigned is not None:
+            kind = exp.DataType(this=unsigned, expressions=[e.copy() for e in kind.expressions])
+    # A column's CHARACTER SET: Aurora DSQL stores all text as UTF-8.
+    constraints = [c for c in constraints if not is_a(c, exp.CharacterSetColumnConstraint)]
+    auto_increment = any(is_a(c, exp.AutoIncrementColumnConstraint) for c in constraints)
+    if kind.this is _DT.SERIAL:
+        # BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE.
+        kind, auto_increment = exp.DataType(this=_DT.UBIGINT), True
+        constraints += [
+            exp.ColumnConstraint(kind=exp.NotNullColumnConstraint()),
+            exp.ColumnConstraint(kind=exp.UniqueColumnConstraint()),
+        ]
+    elif kind.this is _DT.BOOLEAN:
+        kind = exp.DataType.build("TINYINT(1)", dialect=MYSQL_EXPRESSION_DIALECT)  # MySQL's BOOL
+    elif kind.this in (_DT.DECIMAL, _DT.UDECIMAL) and not kind.expressions:
+        kind = exp.DataType(  # MySQL's DECIMAL is DECIMAL(10, 0), not Aurora DSQL's (18, 6)
+            this=kind.this,
+            expressions=[exp.DataTypeParam(this=exp.Literal.number(n)) for n in (10, 0)],
+        )
+    elif kind.this in _MYSQL_TEXT_KINDS and kind.expressions:
+        kind = exp.DataType(this=_DT.TEXT)  # TEXT(n): the smallest TEXT that holds n
+    column_def.set("constraints", constraints)
+    collation = _strip_column_collation(column_def)
+    if collation is not None:
+        ddl_notes.setdefault(collation, []).append(name)
+    constraints = list(column_def.args.get("constraints") or [])
+
+    target, note, enum_values = _mysql_target(kind)
+    if enum_values:
+        check = exp.column(column_def.this.copy()).isin(
+            *(exp.Literal.string(value) for value in enum_values)
+        )
+        constraints.append(exp.ColumnConstraint(kind=exp.CheckColumnConstraint(this=check)))
+    if note is not None:
+        type_notes.setdefault(note, []).append(name)
+    if target.this is _DT.BOOLEAN:
+        _mysql_boolean_default(constraints)
+
+    if auto_increment:
+        constraints = [c for c in constraints if not is_a(c, exp.AutoIncrementColumnConstraint)]
+        if target.this in _IDENTITY_TARGETS:
+            target = exp.DataType(this=_DT.BIGINT)
+            constraints.insert(0, exp.ColumnConstraint(kind=exp.var(
+                f"GENERATED BY DEFAULT AS IDENTITY (CACHE {_IDENTITY_CACHE_SIZE})"
+            )))
+            ddl_notes.setdefault(
+                "AUTO_INCREMENT is written BIGINT GENERATED BY DEFAULT AS IDENTITY (CACHE "
+                f"{_IDENTITY_CACHE_SIZE}), as Schema Conversion writes a generated key: Aurora "
+                "DSQL generates a value only through an identity on a bigint column, with its "
+                "CACHE stated. With that cache the values are unique but not in insert order "
+                "across connections, and gaps appear; CACHE 1 keeps them closer to that order, "
+                "at a cost under concurrent inserts.",
+                [],
+            ).append(name)
+        else:
+            ddl_notes.setdefault(
+                "AUTO_INCREMENT is left out: Aurora DSQL generates a value only through an "
+                "identity on a bigint column, which cannot hold this column's range, so the "
+                "application supplies the key on every insert. If its values stay below 2^63, "
+                "declare it BIGINT GENERATED BY DEFAULT AS IDENTITY (CACHE "
+                f"{_IDENTITY_CACHE_SIZE}) instead.",
+                [],
+            ).append(name)
+    column_def.set("kind", target)
+    column_def.set("constraints", constraints)
+
+
+def _rewrite_mysql_ddl(tree: exp.Expression) -> "list[QueryWarning]":
+    """A MySQL CREATE TABLE / ALTER TABLE written for Aurora DSQL, in place, with its notes:
+    each column's type as Schema Conversion writes it (:func:`_mysql_column_type`; the same
+    MANUAL note where that step gives one -- TINYINT(1), BIT, YEAR, TIME, ENUM, SET, a spatial
+    type), AUTO_INCREMENT as an identity, ENGINE / CHARSET / ROW_FORMAT left out. What has no
+    Aurora DSQL form is left as written and flagged: an index inside CREATE TABLE, ON UPDATE,
+    INVISIBLE, MODIFY / CHANGE COLUMN, and a statement sqlglot could read only as written."""
+    type_notes: dict[str, list[str]] = {}
+    ddl_notes: dict[str, list[str]] = {}
+    alter_notes: dict[str, list[str]] = {}
+    for column_def in list(tree.find_all(exp.ColumnDef)):
+        _mysql_column_type(column_def, type_notes, ddl_notes)
+    # Any other type sqlglot would write under its own name -- a function's RETURNS, a
+    # JSON_TABLE column (a CAST's is the expression rewrite's): Schema Conversion's too.
+    for data_type in list(tree.find_all(exp.DataType)):
+        if data_type.this in _MYSQL_ONLY_KINDS:
+            target, note, _enum_values = _mysql_target(data_type)
+            owner = data_type.parent
+            data_type.replace(target.copy())
+            if note is not None:
+                type_notes.setdefault(note, []).append(
+                    owner.name if isinstance(owner, exp.JSONColumnDef) else ""
+                )
+    if isinstance(tree, exp.Alter):
+        for option in list(tree.args.get("options") or ()):
+            if _is_mysql_storage_option(option):
+                option.pop()
+        if not tree.args.get("options"):
+            tree.set("options", None)
+    for node in list(tree.find_all(
+        exp.Properties, exp.IndexColumnConstraint, exp.UniqueColumnConstraint,
+        exp.OnUpdateColumnConstraint, exp.InvisibleColumnConstraint, exp.ModifyColumn,
+        exp.ColumnPosition, exp.AutoIncrementProperty, exp.IndexParameters, exp.Command,
+    )):
+        if isinstance(node, exp.Properties) and isinstance(node.parent, exp.Create):
+            for prop in list(node.expressions):
+                if _is_mysql_storage_option(prop):
+                    prop.pop()
+                elif isinstance(prop, exp.CollateProperty):
+                    ddl_notes.setdefault(
+                        f"The table's default collation ({prop.this.sql(dialect=_POSTGRES)}) is "
+                        "left out: Aurora DSQL compares text in its C collation, so sort order "
+                        "and case- or accent-insensitive equality may differ, which can affect "
+                        "unique keys and ORDER BY.",
+                        [],
+                    )
+                    prop.pop()
+                elif isinstance(prop, exp.AutoIncrementProperty):
+                    ddl_notes.setdefault(
+                        f"The table's AUTO_INCREMENT={prop.this.sql(dialect=_POSTGRES)} is left "
+                        "out: start the identity there with ALTER TABLE ... ALTER COLUMN <key> "
+                        f"RESTART WITH {prop.this.sql(dialect=_POSTGRES)}.",
+                        [],
+                    )
+                    prop.pop()
+            if not node.expressions:
+                node.pop()
+        elif isinstance(node, exp.IndexColumnConstraint) or (
+            isinstance(node, exp.UniqueColumnConstraint)
+            and isinstance(node.this, exp.Schema)
+            and node.this.this is not None
+        ):
+            ddl_notes.setdefault(
+                "An index inside CREATE TABLE or ALTER TABLE (KEY, INDEX, a named UNIQUE KEY, "
+                "FULLTEXT) is MySQL-only and left as written: Aurora DSQL creates an index with "
+                "its own statement, CREATE INDEX ASYNC name ON t (columns) -- CREATE UNIQUE INDEX "
+                "ASYNC for a UNIQUE KEY -- after the table. It has no FULLTEXT or SPATIAL index.",
+                [],
+            )
+        elif isinstance(node, exp.OnUpdateColumnConstraint):
+            ddl_notes.setdefault(
+                "ON UPDATE is MySQL-only and left as written: Aurora DSQL has no column that "
+                "changes itself on UPDATE. Set the column in each UPDATE (SET updated_at = "
+                "CURRENT_TIMESTAMP), or with a trigger.",
+                [],
+            ).append(_owning_column(node))
+        elif isinstance(node, exp.InvisibleColumnConstraint):
+            ddl_notes.setdefault(
+                "INVISIBLE is MySQL-only and left as written: Aurora DSQL has no invisible "
+                "columns; remove it (SELECT * then returns the column).",
+                [],
+            ).append(_owning_column(node))
+        elif isinstance(node, exp.ColumnPosition):
+            # ADD COLUMN ... FIRST / AFTER c: Aurora DSQL adds a column at the end.
+            ddl_notes.setdefault(
+                "The position (FIRST / AFTER) is left out: Aurora DSQL adds a new column after the "
+                "table's last one, so SELECT * returns it last.",
+                [],
+            ).append(_owning_column(node))
+            node.pop()
+        elif isinstance(node, exp.AutoIncrementProperty) and isinstance(node.parent, exp.Alter):
+            value = node.this.sql(dialect=_POSTGRES)
+            ddl_notes.setdefault(
+                f"ALTER TABLE ... AUTO_INCREMENT={value} is MySQL-only and left as written: "
+                "restart the key's identity there with ALTER TABLE ... ALTER COLUMN <key> "
+                f"RESTART WITH {value}.",
+                [],
+            )
+        elif isinstance(node, exp.IndexParameters) and isinstance(node.parent, exp.PrimaryKey):
+            # PRIMARY KEY (id) USING BTREE: InnoDB's only index; Aurora DSQL's too.
+            node.set("using", None)
+        elif isinstance(node, exp.ModifyColumn):
+            alter_notes.setdefault(
+                "MySQL's ALTER TABLE ... MODIFY / CHANGE COLUMN has no Aurora DSQL form and is "
+                "left as written (its type as Schema Conversion writes it): Aurora DSQL's ALTER "
+                "TABLE cannot change a column's type or make it NOT NULL. A rename is ALTER "
+                "TABLE t RENAME COLUMN a TO b, a default ALTER COLUMN c SET DEFAULT ...; for a "
+                f"new type, {_NEW_COLUMN_TYPE}",
+                [],
+            ).append(node.this.name if isinstance(node.this, exp.ColumnDef) else "")
+        elif (
+            isinstance(node, exp.Command)
+            and (node.name or "").strip().upper() in _COMMAND_DDL_KEYWORDS
+        ):
+            ddl_notes.setdefault(
+                "The converter could not read this statement's MySQL clauses, so it is left as "
+                "written: write it for Aurora DSQL by hand (Schema Conversion, Step 2, converts "
+                "the source's tables in full).",
+                [],
+            )
+    return [
+        *_ddl_warnings(CODE_COLUMN_TYPE, type_notes),
+        *_ddl_warnings(CODE_MYSQL_ONLY_DDL, ddl_notes),
+        *_ddl_warnings(CODE_ALTER_COLUMN, alter_notes),
+    ]
+
+
+_NEW_COLUMN_TYPE = (
+    "add a column of that type, copy the values into it (UPDATE in batches of up to 3,000 rows "
+    "per transaction), then drop the old column and rename the new one."
+)
+
+
+def _owning_column(node: exp.Expression) -> str:
+    """The name of the column a column constraint ``node`` belongs to, or ``""``."""
+    column_def = node.find_ancestor(exp.ColumnDef)
+    return column_def.name if column_def is not None else ""
+
+
+def _rewrite_pg_ddl(tree: exp.Expression) -> "list[QueryWarning]":
+    """A PostgreSQL CREATE TABLE / ALTER TABLE ADD COLUMN's column types Aurora DSQL lacks,
+    written as Schema Conversion writes them, in place, each with that step's MANUAL note
+    (:func:`~dsql_migrator.core.converter_postgres.substitute_pg_unsupported_type`): an array
+    is jsonb, a range text, money numeric(23,4), xml / bit / tsvector / a geometric type text.
+    An array is a column type Aurora DSQL refuses (0A000), not a value: in an expression or a
+    cast (``x::int[]``) it is supported and left alone. ALTER COLUMN ... TYPE, which Aurora
+    DSQL's ALTER TABLE does not have, is flagged."""
+    from dsql_migrator.core.converter_postgres import substitute_pg_unsupported_type
+
+    type_notes: dict[str, list[str]] = {}
+    alter_notes: dict[str, list[str]] = {}
+    for column_def in list(tree.find_all(exp.ColumnDef)):
+        kind = column_def.args.get("kind")
+        if not isinstance(kind, exp.DataType):
+            continue
+        written = kind.sql(dialect=_POSTGRES).lower()
+        if kind.this is _DT.ARRAY:
+            written = re.sub(r"\[\s*\d*\s*\]", "[]", written)  # int[3]: an array, any size
+        target, note = substitute_pg_unsupported_type(written)
+        if target is None or note is None:
+            continue
+        column_def.set("kind", exp.DataType.build(target, dialect=_POSTGRES))
+        if any(
+            isinstance(c.args.get("kind"), exp.DefaultColumnConstraint)
+            for c in column_def.args.get("constraints") or ()
+        ):
+            note += (
+                f" Its DEFAULT is left as written: write it as a {target} value (an empty "
+                "array is '[]'::jsonb)."
+                if target == "jsonb"
+                else f" Its DEFAULT is left as written: write it as a {target} value."
+            )
+        type_notes.setdefault(note, []).append(column_def.name)
+    for node in tree.find_all(exp.AlterColumn):
+        if node.args.get("dtype") is not None:
+            alter_notes.setdefault(
+                "ALTER TABLE ... ALTER COLUMN ... TYPE has no Aurora DSQL form and is left as "
+                "written: Aurora DSQL's ALTER TABLE cannot change a column's type. Instead, "
+                + _NEW_COLUMN_TYPE,
+                [],
+            ).append(node.name)
+    return [
+        *_ddl_warnings(CODE_COLUMN_TYPE, type_notes),
+        *_ddl_warnings(CODE_ALTER_COLUMN, alter_notes),
     ]
 
 
@@ -4020,18 +4494,35 @@ def _joined_adjacent_strings(tokens: list) -> list:
     return out
 
 
+# MySQL type words sqlglot reads as another type (in a CREATE TABLE or a CAST): MySQL's INT8 is
+# a BIGINT (sqlglot: an 8-bit TINYINT, written smallint), REAL a DOUBLE (sqlglot: a 4-byte
+# FLOAT), LONG a MEDIUMTEXT (sqlglot: a BIGINT); INT3 and MIDDLEINT are MEDIUMINT (sqlglot
+# refused them). Each is a word MySQL reserves, so it never names a column unquoted.
+_MYSQL_TYPE_WORDS = {
+    "INT3": TokenType.MEDIUMINT,
+    "MIDDLEINT": TokenType.MEDIUMINT,
+    "INT8": TokenType.BIGINT,
+    "REAL": TokenType.DOUBLE,
+    "LONG": TokenType.MEDIUMTEXT,
+}
+
+
 class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
     """MySQL as the Query Converter reads it: :data:`MYSQL_EXPRESSION_DIALECT` (a view's
     semantics) plus the savepoint statements, their names folded to lower case, and quoted
     strings next to each other read as the one string MySQL reads (see
     :func:`_joined_adjacent_strings`; a view's stored text has them joined already).
 
-    The tokenizer's settings are the base dialect's own. ``BYTE_STRING_ESCAPES`` is
+    The tokenizer's settings are the base dialect's own, but for the type words MySQL reads
+    otherwise than sqlglot (:data:`_MYSQL_TYPE_WORDS`). ``BYTE_STRING_ESCAPES`` is
     declared: sqlglot resets an undeclared tokenizer subclass's to its ``STRING_ESCAPES``
-    (see :class:`_PostgresQueryDialect`)."""
+    (see :class:`_PostgresQueryDialect`). ``FLOAT UNSIGNED`` (``REAL UNSIGNED`` too, a
+    DOUBLE) is read, as a ``FLOAT``: sqlglot refused it, and Schema Conversion makes it
+    ``real``, unsigned-ness having no meaning on an approximate number."""
 
     class Tokenizer(MYSQL_EXPRESSION_DIALECT.tokenizer_class):
         BYTE_STRING_ESCAPES = MYSQL_EXPRESSION_DIALECT.tokenizer_class.BYTE_STRING_ESCAPES
+        KEYWORDS = {**MYSQL_EXPRESSION_DIALECT.tokenizer_class.KEYWORDS, **_MYSQL_TYPE_WORDS}
 
         def tokenize(self, sql: str) -> list:
             return _joined_adjacent_strings(super().tokenize(sql))
@@ -4039,6 +4530,10 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
     class Parser(_SavepointStatements, MYSQL_EXPRESSION_DIALECT.Parser):
         FOLD_SAVEPOINT_NAMES = True
         COMMIT_RELEASE_OPTION = True
+        SIGNED_TO_UNSIGNED_TYPE_TOKEN = {
+            **MYSQL_EXPRESSION_DIALECT.Parser.SIGNED_TO_UNSIGNED_TYPE_TOKEN,
+            TokenType.FLOAT: TokenType.FLOAT,
+        }
         # SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED, which sqlglot spells UNCOMITTED
         # and so refused: read, for the note that Aurora DSQL refuses the level.
         TRANSACTION_CHARACTERISTICS = {
@@ -4275,6 +4770,22 @@ def _pg_regexp_like_sql(generator: Any, node: exp.RegexpLike) -> str:
     return generator.func("REGEXP_LIKE", node.this, node.expression, node.args.get("flag"))
 
 
+class _InetContainsOrEquals(exp.Expression, exp.Binary, exp.Predicate):
+    """PostgreSQL's ``a >>= b`` (a network contains or equals ``b``), which sqlglot did not
+    read (``>`` then ``>=``)."""
+
+
+class _InetContainedByOrEquals(exp.Expression, exp.Binary, exp.Predicate):
+    """PostgreSQL's ``a <<= b`` (a network is contained by or equals ``b``)."""
+
+
+# The two token pairs, written together, that are one PostgreSQL operator sqlglot has no token for.
+_INET_OR_EQUALS = {
+    (TokenType.GT, TokenType.GTE): _InetContainsOrEquals,
+    (TokenType.LT, TokenType.LTE): _InetContainedByOrEquals,
+}
+
+
 class _PostgresQueryDialect(Postgres):
     """PostgreSQL as the Query Converter reads and writes it: the savepoint statements, their
     names kept as PostgreSQL reads them, and an escape string (``E'...'``) or a Unicode
@@ -4342,6 +4853,21 @@ class _PostgresQueryDialect(Postgres):
         ABORT_IS_ROLLBACK = True
         FUNCTIONS = {**Postgres.Parser.FUNCTIONS, "REGEXP_LIKE": _regexp_like_call}
 
+        def _parse_bitwise(self) -> Optional[exp.Expression]:
+            """The network operators ``>>=`` / ``<<=``, at the level PostgreSQL gives an
+            operator of its own (with ``<<`` / ``>>``): above a comparison, below ``+``."""
+            this = super()._parse_bitwise()
+            while (
+                self._curr is not None
+                and self._next is not None
+                and self._next.start == self._curr.end + 1
+                and (self._curr.token_type, self._next.token_type) in _INET_OR_EQUALS
+            ):
+                operator = _INET_OR_EQUALS[(self._curr.token_type, self._next.token_type)]
+                self._advance(2)
+                this = self.expression(operator(this=this, expression=super()._parse_bitwise()))
+            return this
+
         def _as_written(self, parse: Callable, token: "sqlglot.tokens.Token") -> exp.Expression:
             """The literal ``parse`` reads from ``token``, with its source text (through a
             ``UESCAPE '<c>'``) kept for the render."""
@@ -4383,7 +4909,12 @@ class _PostgresQueryDialect(Postgres):
         }
 
     class Generator(Postgres.Generator):
-        TRANSFORMS = {**Postgres.Generator.TRANSFORMS, exp.RegexpLike: _pg_regexp_like_sql}
+        TRANSFORMS = {
+            **Postgres.Generator.TRANSFORMS,
+            exp.RegexpLike: _pg_regexp_like_sql,
+            _InetContainsOrEquals: lambda self, e: self.binary(e, ">>="),
+            _InetContainedByOrEquals: lambda self, e: self.binary(e, "<<="),
+        }
 
         # A kept literal goes through _replace_line_breaks as sqlglot's own string renders
         # do (escape_str): pretty mode indents every line of a nested expression, and a
@@ -4399,6 +4930,33 @@ class _PostgresQueryDialect(Postgres):
             if isinstance(written, str):
                 return self._replace_line_breaks(written)
             return super().unicodestring_sql(expression)
+
+
+def _as_written(result: QueryConversionResult) -> QueryConversionResult:
+    """A PostgreSQL ``result`` with no converted SQL, its kind told from its tokens
+    (:func:`classify_as_written`), and -- for one SELECT or DDL -- marked ``test_as_written``
+    with an Automatic note saying how Test on target sends it."""
+    kind = classify_as_written(result.original_sql)
+    testable = kind in (StatementKind.SELECT, StatementKind.DDL)
+    warnings = list(result.warnings)
+    if testable:
+        how = (
+            "planned with EXPLAIN, which does not run it. EXPLAIN ANALYZE is not offered: it "
+            "runs the statement, and the converter could not read it to tell it only reads"
+            if kind is StatementKind.SELECT
+            else "run inside a transaction that is rolled back, so nothing is kept"
+        )
+        warnings.append(QueryWarning(
+            code=CODE_TEST_AS_WRITTEN,
+            classification=Classification.AUTO,
+            message=(
+                "The statement is PostgreSQL, which Aurora DSQL reads, so Test on target can "
+                f"still send it as written: {how}."
+            ),
+        ))
+    return result.model_copy(
+        update={"statement_kind": kind, "test_as_written": testable, "warnings": warnings}
+    )
 
 
 class QueryConverter:
@@ -4446,24 +5004,31 @@ class QueryConverter:
         """:meth:`_convert`, which never raises: a statement nested deeper than the
         conversion walks (a generated expression of thousands of operators or parentheses)
         is flagged for manual review, as a view is -- and so is one the conversion fails on
-        for any other reason (the Query Playground's Convert would show a raw error)."""
+        for any other reason (the Query Playground's Convert would show a raw error).
+
+        A PostgreSQL statement it could not convert is still PostgreSQL, which Aurora DSQL
+        reads: its kind is told from its tokens (:func:`classify_as_written`), and one
+        SELECT or DDL is marked ``test_as_written`` for Test on target to send unchanged."""
         try:
-            return self._convert(sql, pretty=pretty)
+            result = self._convert(sql, pretty=pretty)
         except RecursionError:
-            return self._manual_review(
+            result = self._manual_review(
                 sql,
                 CODE_RENDER_ERROR,
                 "The statement is nested too deeply to convert (an expression of thousands of "
                 "operators or parentheses); flag for manual review, or split the expression.",
             )
         except Exception as exc:  # noqa: BLE001 - any conversion failure -> manual, as a view's
-            return self._manual_review(
+            result = self._manual_review(
                 sql,
                 CODE_RENDER_ERROR,
                 "The statement could not be converted automatically (the conversion failed: "
                 f"{type(exc).__name__}); flag for manual review, and rewrite it for Aurora DSQL "
                 "by hand.",
             )
+        if self._is_postgres and result.converted_sql is None:
+            result = _as_written(result)
+        return result
 
     def _convert(self, sql: str, *, pretty: bool = False) -> QueryConversionResult:
         """Convert one source statement and return the original/converted pair.
@@ -4500,7 +5065,8 @@ class QueryConverter:
             failed = self._manual_review(
                 sql,
                 CODE_PARSE_ERROR,
-                f"Unable to parse the SQL as {engine}; flag for manual review: {exc}",
+                f"Unable to parse the SQL as {engine}; flag for manual review: "
+                f"{sqlglot_error_text(exc)}",
             )
             if not any(word == "SQL_CACHE" for _s, _verb, word in modifiers):
                 return failed
@@ -4534,6 +5100,8 @@ class QueryConverter:
         if self._is_postgres:
             # A SET or BEGIN Aurora DSQL refuses, left as written.
             warnings.extend(_postgres_session_settings(tree))
+            # A DDL column type Aurora DSQL lacks (an array, ...), as Schema Conversion writes it.
+            warnings.extend(_rewrite_pg_ddl(tree))
 
         if not self._is_postgres:
             # One SET per setting, before any rewrite reads them; a statement after an added
@@ -4599,6 +5167,9 @@ class QueryConverter:
             # JSON_UNQUOTE that is not over JSON_EXTRACT is reported by its own code above.
             untranslated = [name for name in untranslated if name.upper() != "JSON_UNQUOTE"]
             warnings.extend(_mysql_expression_warnings(untranslated, misformatted, issues))
+            # A DDL's column types as Schema Conversion writes them, after the expression
+            # rewrite, which reads a DEFAULT but must not read the CHECK an ENUM gets.
+            warnings.extend(_rewrite_mysql_ddl(tree))
             if mixed_case is not None:
                 warnings.append(mixed_case)
             if mixed_label is not None:
@@ -4640,7 +5211,7 @@ class QueryConverter:
                 sql,
                 CODE_RENDER_ERROR,
                 "Parsed but could not be rendered for PostgreSQL/DSQL; flag for "
-                f"manual review: {exc}",
+                f"manual review: {sqlglot_error_text(exc)}",
                 statement_kind=statement_kind,
             )
 
@@ -4681,6 +5252,8 @@ __all__ = [
     "QueryConverter",
     "StatementKind",
     "classify_statement",
+    "classify_as_written",
+    "sqlglot_error_text",
     "table_column_names",
     "CODE_PARSE_ERROR",
     "CODE_RENDER_ERROR",
@@ -4714,4 +5287,8 @@ __all__ = [
     "CODE_UNMAPPED_DATE_FORMAT",
     "CODE_MYSQL_SEMANTICS",
     "CODE_BIT_STRING",
+    "CODE_COLUMN_TYPE",
+    "CODE_MYSQL_ONLY_DDL",
+    "CODE_ALTER_COLUMN",
+    "CODE_TEST_AS_WRITTEN",
 ]

@@ -149,7 +149,11 @@ def test_strings_the_converter_does_not_join_stay_a_parse_error(sql: str) -> Non
     result = _convert(sql)
     assert result.converted_sql is None
     assert result.classification is MANUAL
-    assert [w.code for w in result.warnings] == ["PARSE_ERROR"]
+    # A SELECT, so Test on target sends it as written: Aurora DSQL's reading is the verdict --
+    # but for one whose tokens the converter cannot tell (the \' in a continued part), which
+    # is not sent.
+    as_written = [] if "\\'s" in sql else ["TEST_AS_WRITTEN"]
+    assert [w.code for w in result.warnings] == ["PARSE_ERROR", *as_written]
 
 
 # -- A bit string is Review needed -------------------------------------------------------------
@@ -302,8 +306,9 @@ def test_a_postgresql_16_number_form_is_review_needed(
     result = _convert(sql)
     assert result.converted_sql is None
     assert result.classification is MANUAL
-    (warning,) = result.warnings
-    assert warning.code == "PARSE_ERROR"
+    # Aurora DSQL reads PostgreSQL 16's number, so Test on target sends it as written.
+    warning, as_written = result.warnings
+    assert (warning.code, as_written.code) == ("PARSE_ERROR", "TEST_AS_WRITTEN")
     assert f"{text} is the number {value} in PostgreSQL 16" in warning.message
     assert f"14 and earlier read it as {read}," in warning.message
     assert f"write it as {value}." in warning.message

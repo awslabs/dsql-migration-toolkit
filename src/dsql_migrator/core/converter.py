@@ -98,8 +98,13 @@ from dsql_migrator.core.models import (
 )
 from dsql_migrator.core.pg_names import _PG_NAME_MAX_BYTES, pg_fold_unquoted
 # A PostgreSQL view's SKIP LOCKED / NOWAIT gets the Query Converter's own sentence
-# (pg_view_lock_note); query_converter does not import this module.
-from dsql_migrator.core.query_converter import _ROW_LOCK_NOWAIT, _ROW_LOCK_SKIP_LOCKED
+# (pg_view_lock_note), and a type that will not parse its error text without sqlglot's
+# terminal codes; query_converter imports this module only inside a function.
+from dsql_migrator.core.query_converter import (
+    _ROW_LOCK_NOWAIT,
+    _ROW_LOCK_SKIP_LOCKED,
+    sqlglot_error_text,
+)
 from dsql_migrator.core.source_time_zone import SourceZone, resolve_source_zone
 
 # The MySQL view / query expression rewriter (the sqlglot dialect Schema Conversion and
@@ -921,6 +926,18 @@ MYSQL_TIME_NOTE = (
     "Load and CDC then both write [-]HH:MM:SS[.f] with the hours not capped at 24, and "
     "Validation compares the durations."
 )
+
+
+def mysql_spatial_note(source_type: str) -> str:
+    """The note on a MySQL spatial column (``source_type``) kept as bytea: the table's
+    conversion gives it, and the Query Converter's for a CREATE TABLE it converts."""
+    return (
+        f"MySQL type '{source_type}' has no Aurora DSQL equivalent; "
+        "preserved as raw bytes (bytea) so the data is not lost "
+        "(geometry is stored as WKB). Spatial indexes/operators are "
+        "unavailable -- edit the target type (e.g. text via WKT) or "
+        "drop the column if the geometry is not needed."
+    )
 
 
 def mysql_identity_is_lossless(table: TableDef) -> bool:
@@ -2356,7 +2373,9 @@ def map_mysql_type(mysql_type: str) -> tuple[str, Optional[ConversionWarning]]:
         # SqlglotError, not ParseError: a TOKENIZER failure (TokenError) is a sibling
         # class, not a subclass, so a ParseError-only guard let it escape as an unhandled
         # exception instead of the intended ValueError.
-        raise ValueError(f"unable to parse MySQL type {mysql_type!r}: {exc}") from exc
+        raise ValueError(
+            f"unable to parse MySQL type {mysql_type!r}: {sqlglot_error_text(exc)}"
+        ) from exc
 
     mapping = map_data_type(data_type)
     target_type = (
@@ -3390,7 +3409,9 @@ def mysql_enum_set_members(mysql_type: str) -> Optional[tuple[str, tuple[str, ..
             _normalize_mysql_type(mysql_type), into=exp.DataType, read=_MYSQL
         )
     except sqlglot.errors.SqlglotError as exc:
-        raise ValueError(f"unable to parse MySQL type {mysql_type!r}: {exc}") from exc
+        raise ValueError(
+            f"unable to parse MySQL type {mysql_type!r}: {sqlglot_error_text(exc)}"
+        ) from exc
     return kind, _enum_values(data_type)
 
 
@@ -8287,13 +8308,7 @@ class SchemaConverter:
                     source_type=source_type,
                     target_type="bytea",
                     classification=Classification.MANUAL,
-                    message=(
-                        f"MySQL type '{source_type}' has no Aurora DSQL equivalent; "
-                        "preserved as raw bytes (bytea) so the data is not lost "
-                        "(geometry is stored as WKB). Spatial indexes/operators are "
-                        "unavailable -- edit the target type (e.g. text via WKT) or "
-                        "drop the column if the geometry is not needed."
-                    ),
+                    message=mysql_spatial_note(source_type),
                 )
             )
 

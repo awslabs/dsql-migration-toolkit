@@ -37,7 +37,7 @@ from typing import Any, Callable, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 from dsql_migrator.core.models import TargetConnectionConfig
-from dsql_migrator.core.query_converter import StatementKind
+from dsql_migrator.core.query_converter import StatementKind, classify_as_written
 from dsql_migrator.core.target_connection import DsqlConnector, _safe_close
 
 # A target connection factory opens one psycopg-style DSQL connection. Injectable
@@ -322,6 +322,40 @@ def _run_ddl_dry_run(connection: Any, converted_sql: str) -> ExecutionProbe:
     )
 
 
+def _run_explain_rolled_back(connection: Any, sql: str) -> ExecutionProbe:
+    """Plan-only ``EXPLAIN`` of a statement sent as written, inside a transaction that is
+    always rolled back: were the text, past what the converter's tokens show, more than the
+    one query, nothing it did would be kept."""
+    previous_autocommit = getattr(connection, "autocommit", True)
+    try:
+        try:
+            connection.autocommit = False
+        except Exception:  # noqa: BLE001 - some fakes have no settable attr
+            pass
+        return _run_explain(connection, sql, analyze=False)
+    finally:
+        try:
+            connection.rollback()
+        except Exception:  # noqa: BLE001 - rollback best-effort
+            pass
+        try:
+            connection.autocommit = previous_autocommit
+        except Exception:  # noqa: BLE001 - restore best-effort
+            pass
+
+
+# A statement the converter could not read, sent to the target as written.
+_AS_WRITTEN_SENT = (
+    "Tested as written: the converter could not read the statement, so it was sent to "
+    "Aurora DSQL unchanged."
+)
+_AS_WRITTEN_REFUSED = (
+    "The statement was not sent: the converter could not read it, and only one SELECT "
+    "(planned with EXPLAIN) or one CREATE / ALTER / DROP (a dry run that is rolled back) is "
+    "tested as written. Fix or rewrite it, then convert it again."
+)
+
+
 # Per-kind reason shown when a statement is not test-run (SKIPPED).
 _SKIP_DETAIL: dict[StatementKind, str] = {
     StatementKind.DML: (
@@ -343,6 +377,7 @@ def probe_statement(
     analyze: bool = False,
     usd_per_dpu: float = DEFAULT_USD_PER_DPU,
     search_path: Optional[str] = None,
+    as_written: bool = False,
 ) -> ExecutionProbe:
     """Test-run one converted statement against the target, non-destructively.
 
@@ -359,6 +394,13 @@ def probe_statement(
     the UI can render the verdict. ``search_path`` (when given, the source
     database's name) points the session at the migrated schema so UNQUALIFIED table
     references resolve to the migrated tables (a MySQL DB maps to a PG schema).
+
+    ``as_written``: ``converted_sql`` is a PostgreSQL source's statement the converter could
+    not read, sent unchanged. Its kind is told again from its tokens
+    (:func:`~dsql_migrator.core.query_converter.classify_as_written`), not taken from the
+    caller: it is tested only when that, too, says one SELECT or one DDL. A SELECT is
+    planned with plain EXPLAIN (never ANALYZE, which runs it), inside a transaction that is
+    rolled back as the DDL dry run is.
     """
     if converted_sql is None:
         return ExecutionProbe(
@@ -370,6 +412,17 @@ def probe_statement(
             ),
         )
 
+    if as_written:
+        if (
+            statement_kind not in (StatementKind.SELECT, StatementKind.DDL)
+            or classify_as_written(converted_sql) is not statement_kind
+        ):
+            return ExecutionProbe(
+                outcome=ProbeOutcome.SKIPPED,
+                mode=ProbeMode.NOT_EXECUTED,
+                detail=_AS_WRITTEN_REFUSED,
+            )
+        analyze = False
     if statement_kind in (StatementKind.DML, StatementKind.OTHER):
         return ExecutionProbe(
             outcome=ProbeOutcome.SKIPPED,
@@ -389,21 +442,24 @@ def probe_statement(
         # default public search_path.
         if search_path:
             _set_search_path(connection, search_path)
-        if statement_kind is StatementKind.SELECT:
-            return _run_explain(
+        if statement_kind is StatementKind.SELECT and as_written:
+            probe = _run_explain_rolled_back(connection, converted_sql)
+        elif statement_kind is StatementKind.SELECT:
+            probe = _run_explain(
                 connection,
                 converted_sql,
                 analyze=select_analyze,
                 usd_per_dpu=usd_per_dpu,
             )
-        return _run_ddl_dry_run(connection, converted_sql)
+        else:
+            probe = _run_ddl_dry_run(connection, converted_sql)
     except Exception as exc:  # noqa: BLE001 - surfaced as a FAILED verdict
         message, sqlstate = _probe_detail(exc)
         if statement_kind is StatementKind.SELECT:
             mode = ProbeMode.EXPLAIN_ANALYZE if select_analyze else ProbeMode.EXPLAIN
         else:
             mode = ProbeMode.DRY_RUN_ROLLBACK
-        return ExecutionProbe(
+        probe = ExecutionProbe(
             outcome=ProbeOutcome.FAILED,
             mode=mode,
             detail=f"Aurora DSQL rejected the statement: {message}",
@@ -412,6 +468,9 @@ def probe_statement(
     finally:
         if connection is not None:
             _safe_close(connection)
+    if as_written:
+        probe = probe.model_copy(update={"detail": f"{_AS_WRITTEN_SENT} {probe.detail}"})
+    return probe
 
 
 def list_target_schemas(connection_factory: TargetConnectionFactory) -> list[str]:

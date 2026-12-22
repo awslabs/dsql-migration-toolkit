@@ -1474,7 +1474,9 @@ def test_pg_unicode_escape_identifier_is_manual(sql: str) -> None:
     result = _convert_as("postgres", sql)
     assert result.converted_sql is None
     assert result.classification is Classification.MANUAL
-    assert [w.code for w in result.warnings] == ["PARSE_ERROR"]
+    # Aurora DSQL reads the name, so Test on target sends the SELECT as written.
+    assert [w.code for w in result.warnings] == ["PARSE_ERROR", "TEST_AS_WRITTEN"]
+    assert result.test_as_written and result.statement_kind is StatementKind.SELECT
     assert "Unicode escape identifier" in result.warnings[0].message
     assert "write the name with its characters" in result.warnings[0].message
 
@@ -1613,7 +1615,8 @@ def test_pg_strings_the_converter_does_not_join_are_a_parse_error(sql: str) -> N
     result = _convert_as("postgres", sql)
     assert result.converted_sql is None
     assert result.classification is Classification.MANUAL
-    assert [w.code for w in result.warnings] == ["PARSE_ERROR"]
+    # Testable as written: Aurora DSQL's own reading (or its 42601) is the verdict.
+    assert [w.code for w in result.warnings] == ["PARSE_ERROR", "TEST_AS_WRITTEN"]
 
 
 @pytest.mark.parametrize(
@@ -1758,10 +1761,16 @@ def test_query_dialects_tokenize_as_their_base_dialects() -> None:
     def settings(klass: type) -> dict:
         return {name: getattr(klass, name) for name in dir(klass) if name.isupper()}
 
-    # MySQL's subclasses the base tokenizer (to join adjacent strings) with its settings.
+    # MySQL's subclasses the base tokenizer (to join adjacent strings) with its settings, but
+    # for the type words MySQL reads otherwise than sqlglot (INT8 a BIGINT, REAL a DOUBLE).
+    from dsql_migrator.core.query_converter import _MYSQL_TYPE_WORDS
+
     mysql_tokenizer = _MySqlQueryDialect.tokenizer_class
     assert issubclass(mysql_tokenizer, MYSQL_EXPRESSION_DIALECT.tokenizer_class)
-    assert settings(mysql_tokenizer) == settings(MYSQL_EXPRESSION_DIALECT.tokenizer_class)
+    ours = settings(mysql_tokenizer)
+    base = settings(MYSQL_EXPRESSION_DIALECT.tokenizer_class)
+    assert {name for name in ours if ours[name] != base[name]} == {"KEYWORDS"}
+    assert ours["KEYWORDS"] == {**base["KEYWORDS"], **_MYSQL_TYPE_WORDS}
     assert settings(_MySqlQueryDialect) == settings(MYSQL_EXPRESSION_DIALECT)
     # PostgreSQL's adds the U&'...' string: it keeps the base's byte-string escapes (an
     # undeclared subclass's would be reset to the plain-string ones), and the dialect
