@@ -6024,8 +6024,10 @@ def _render_recovery_section(
             # A table whose row counts match and whose CHECKSUM differs holds changed rows,
             # which the backfill below cannot repair: its re-run appends, adding missing rows
             # and keeping every row already on the target. A Drop & reload of the table
-            # rebuilds it (and fills the missing rows of any table ticked with it). A CDC
-            # type's re-runs below are a Drop & reload already.
+            # rebuilds it (and fills the missing rows of any table ticked with it). The Full
+            # Load step offers Reload specific tables only once no table is left unfinished
+            # (Retry unfinished tables until then), so the step says so. A CDC type's re-runs
+            # below are a Drop & reload already.
             changed = list(summary.checksum_only_tables)
             one = len(changed) == 1
             its = "its" if one else "their"
@@ -6043,7 +6045,9 @@ def _render_recovery_section(
             )
             steps = (
                 "Go to the Data Migration step (left nav).",
-                "In the Full Load sub-step, click 'Reload specific tables…', tick "
+                "In the Full Load sub-step, if it shows Retry unfinished tables, click that "
+                "first ('Reload specific tables…' appears once no table is left unfinished). "
+                "Then click 'Reload specific tables…', tick "
                 f"{'that table' if one else 'those tables'} and any table with missing "
                 "rows, and choose 'Drop & reload': each ticked table is dropped and rebuilt "
                 "from the source.",

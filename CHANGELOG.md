@@ -11,36 +11,35 @@ This release makes the page header's Start migration open the Full Load dialog, 
 
 ### Changed
 
-- **The page header's Start migration / Re-run migration opens the Full Load dialog (not in CDC only),** so no earlier Drop & reload carries over, even a cancelled one; in CDC only it refuses while column exclusions are in play or a table read in parts awaits CDC's replay.
+- **The page header's Start migration / Re-run migration opens the Full Load dialog,** so no earlier Drop & reload carries over, even a cancelled one; CDC only, with no dialog, refuses while column exclusions are in play or a table read in parts awaits CDC's replay.
 - **Deploy CDC infrastructure and Start CDC refuse MySQL tables with a name over 63 bytes that CDC sends** (the sink could change their values): shorten it on the source, or use Full load only.
 
 ### Fixed
 
 - **A MySQL table with a database, table or column name over 63 bytes passes the Full Load checks and loads.**
 - **Full Load's activity-log warning names as dropped the trigger of an empty table recreated for its new key.**
-- **Validation names the Aurora DSQL triggers on a table whose CHECKSUM differs while its row counts match.**
-- **How to recover gives Drop & reload for a Full load only table whose CHECKSUM alone differs,** which a backfill cannot repair.
+- **Validation names the Aurora DSQL triggers on a table whose CHECKSUM differs while its row counts match,** and How to recover gives it Drop & reload in Full load only, not a backfill.
 - **Query Converter, MySQL:** `!`, bit operators, comparison chains, `REGEXP_LIKE` and a boolean stored as text keep MySQL's reading, a `SET` of several settings is split, an edited `TINYINT(1)` is read as its new type, a string after a JSON path is an alias, and a `b'...'`, `x'...'` or `0x` literal is Review needed.
 - **Query Converter, PostgreSQL source:** a `SET` or `BEGIN` Aurora DSQL refuses, a bit string and a `0x1F`, `0o17` or `1_000` number are Review needed; continued `N'...'`, `B'...'` and `X'...'` strings are joined.
 - **Query Converter, row locks:** a MySQL outer-join lock through `TRIM`, `REGEXP`, `DATE_ADD` or a correlated `EXISTS` is no longer falsely refused.
 - **Data Migration's PostgreSQL CDC check names an array of a domain, which CDC leaves out.**
-- **A KMS denial on the CDC source secret now says what the key needs.**
+- **A KMS denial on the CDC source secret says what the key needs.**
 
 ### Known issues
 
-- **A column named over 63 bytes in a changed key, or referenced by a foreign key, can refuse an append or fail the foreign-key pass:** shorten the name on the source.
+- **A column named over 63 bytes in a changed or referenced key can refuse an append or fail the foreign-key pass:** shorten the name on the source.
 - **MySQL computes bit operators in unsigned 64 bits, Aurora DSQL in a signed type:** with `~`, a negative operand or a large shift the result can differ.
 - **A case-insensitive `REGEXP_LIKE` can miss a match MySQL finds:** MySQL also matches `ß` to `ss` and the Kelvin sign to `k`.
 - **Still:** a view's trigger a Replace or Drop & reload drops unlisted, Check Aurora DSQL's limits (§10.3), a PostgreSQL source trigger's state, an `inet` key held as `text`, an upper-case reserved word before Evaluation, a bare-`varchar` domain, MySQL 5.7's bare-condition rounding, an `E'...'` string continued with `\'`, and the CDC check's inner-domain `NOT NULL`.
 
 ### Documentation
 
-- **The manual follows these changes** (chapter 2, §3.4, §3.5, §3.8, §5.4, §6.2, §9.1, §13.6 and the FAQ) in English, Korean and Japanese.
+- **The manual follows these changes** (chapter 2, §3.4, §3.5, §3.8, §5.4, §6.2, §9.1, §13.6 and the FAQ).
 
 ### Upgrade notes
 
 - **App stack: image-only update, no IAM change** (finish or stop running jobs first); a single EC2 host runs it only when launched from it. **CDC: nothing to redeploy.**
-- **The page header's Start migration / Re-run migration now opens the Full Load dialog:** choose Drop & reload in it each time.
+- **Start migration / Re-run migration now opens the Full Load dialog:** choose Drop & reload in it each time.
 - **Programs importing `dsql_migrator`:** a MySQL `SET` of several settings converts to several statements.
 - **Nothing to migrate; going back to v0.1.596 is possible.**
 

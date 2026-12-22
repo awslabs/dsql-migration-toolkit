@@ -12,7 +12,9 @@
   step", which CDC only does not have); otherwise How to recover gives the same reload for
   Full load only (it used to say an append that keeps the changed rows).
 * Section 5.4's How to recover table: for Full load only, a table whose row counts match but
-  whose CHECKSUM differs gets Reload specific tables, choosing Drop & reload.
+  whose CHECKSUM differs gets Reload specific tables, choosing Drop & reload, after Retry
+  unfinished tables if the Full Load step shows it (it offers Reload specific tables only once
+  no table is left unfinished).
 * Chapter 6: Deploy CDC infrastructure, Start CDC and Retry CDC refuse, before anything is
   created, a MySQL table whose database, table or a column CDC sends has a name over 63
   bytes, and Evaluation and Schema Conversion say so first.
@@ -216,14 +218,19 @@ def test_fact_validation_names_the_triggers_with_what_to_do_for_the_migration_ty
 _FULL_LOAD_ONLY_ROW = {
     "en": "When a table's row counts match but its CHECKSUM differs, an append cannot repair its "
     "changed rows, so the card is *Reload with Drop & reload — a backfill cannot repair a changed "
-    "row*: **Reload specific tables** for that table (and any table with missing rows), choosing "
-    "**Drop & reload**, then **Re-run validation**.",
+    "row*: **Retry unfinished tables** first if the Full Load step shows it (**Reload specific "
+    "tables** appears once no table is left unfinished), then **Reload specific tables** for that "
+    "table (and any table with missing rows), choosing **Drop & reload**, then **Re-run "
+    "validation**.",
     "ko": "테이블의 행 수가 일치하는데 CHECKSUM이 다르면 append로는 바뀐 행을 고칠 수 없으므로, 카드는 "
-    "*Reload with Drop & reload — a backfill cannot repair a changed row*를 보여 줍니다: 그 "
-    "테이블(과 행이 빠진 테이블)을 **Reload specific tables**에서 **Drop & reload**로 다시 적재한 뒤 "
+    "*Reload with Drop & reload — a backfill cannot repair a changed row*를 보여 줍니다: Full Load "
+    "단계에 **Retry unfinished tables**가 보이면 먼저 누르고(**Reload specific tables**는 끝나지 "
+    "않은 테이블이 없을 때 나타남), 그 테이블(과 행이 빠진 테이블)을 **Reload specific tables**에서 **Drop & reload**로 다시 적재한 뒤 "
     "**Re-run validation**.",
     "ja": "テーブルの行数が一致していても CHECKSUM が異なる場合、append では変更された行を直せない"
     "ため、カードは *Reload with Drop & reload — a backfill cannot repair a changed row* を示します: "
+    "Full Load ステップに **Retry unfinished tables** が表示されていれば先にそれをクリックし"
+    "（**Reload specific tables** は未完了のテーブルがなくなると表示されます）、"
     "そのテーブル（と行が欠けたテーブル）を **Reload specific tables** で **Drop & reload** を選んで"
     "再ロードし、次に **Re-run validation**。",
 }
@@ -257,9 +264,9 @@ def test_fact_how_to_recover_reloads_a_full_load_only_table_whose_checksum_alone
         _steps,
     )
 
-    # The row's card header, its per-table reload with Drop & reload (the changed table and
-    # any table with missing rows), then Re-run validation; missing rows alone keep the
-    # backfill.
+    # The row's card header, Retry unfinished tables first if the step shows it, its
+    # per-table reload with Drop & reload (the changed table and any table with missing
+    # rows), then Re-run validation; missing rows alone keep the backfill.
     flo = MigrationType.FULL_LOAD_ONLY
     assert _HEADER == "Reload with Drop & reload — a backfill cannot repair a changed row"
     ui = _card(_CHECKSUM_ONLY, migration_type=flo)
@@ -267,6 +274,10 @@ def test_fact_how_to_recover_reloads_a_full_load_only_table_whose_checksum_alone
     steps = _steps(ui)
     assert "'Reload specific tables…'" in steps[1] and "any table with missing rows" in steps[1]
     assert "choose 'Drop & reload'" in steps[1]
+    assert steps[1].index("if it shows Retry unfinished tables, click that first") < (
+        steps[1].index("Then click 'Reload specific tables…'")
+    )
+    assert "appears once no table is left unfinished" in steps[1]
     assert steps[-1].startswith("Come back here and click Re-run validation")
     assert _BACKFILL_HEADER in _card(_MISSING_ONLY, migration_type=flo).body()
 

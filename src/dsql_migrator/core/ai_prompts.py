@@ -543,7 +543,9 @@ def _cdc_capture_phrase(source_engine: str) -> str:
 # stack state -- the facts carry neither, so every case is named. Before CDC from a new start
 # point the re-run is a Drop & reload (rule E): an Append keeps the rows already on the target
 # without the updates and deletes made before that point. The idempotent append is named only
-# for missing rows under the ORIGINAL start point, and for Full load only (no CDC step, rule F).
+# for missing rows under the ORIGINAL start point, and for Full load only (no CDC step, rule F)
+# -- where a table's CHECKSUM alone differs, Full load only's card gives Reload specific tables
+# with Drop & reload instead, and so does this text.
 # G135: its Retry and Reload carry the CDC-live caveat of _FULL_LOAD_RECOVERY_CONTEXT below.
 def _validation_recovery_context(source_engine: str = "MySQL") -> str:
     watermark = "an LSN" if source_engine == "PostgreSQL" else "a binlog"
@@ -569,8 +571,12 @@ def _validation_recovery_context(source_engine: str = "MySQL") -> str:
     "missing rows and never creates duplicates (the loader is idempotent: INSERT ... ON "
     "CONFLICT); if the source took writes since the snapshot, choose 'Drop & reload' "
     "instead, since the default Append only adds missing rows and applies no update or "
-    "delete made since. Then Re-run validation. Full load only has no CDC step: for any "
-    "CDC action, switch the migration type first.\n"
+    "delete made since. Where a table's row counts match but its CHECKSUM differs, an "
+    "append cannot repair a changed row: Retry unfinished tables first if the Full Load "
+    "step shows it (it offers Reload specific tables only once no table is left "
+    "unfinished), then Reload specific tables, ticking that table and any table with "
+    "missing rows, choosing 'Drop & reload'. Then Re-run validation. Full load only has no "
+    "CDC step: for any CDC action, switch the migration type first.\n"
     "  - Full load + CDC or CDC only, on a CDC stack that has streamed (or rolled back a "
     "Start), and also while this migration's CDC state is not read yet (after an app "
     "restart, until the Data Migration step reads it): Stop CDC if it is running, Delete "

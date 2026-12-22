@@ -18,8 +18,7 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 - **データベース、テーブル、列の名前が 63 バイトを超える MySQL のテーブルが、Full Load のチェックを通り、ロードされるようになりました。**
 - **Full Load のアクティビティログの警告は、新しいキーのために作り直す空のテーブルのトリガーを、削除されるものとして示すようになりました。**
-- **Validation は、行数が同じで CHECKSUM が異なるテーブルにある Aurora DSQL のトリガーを示すようになりました。**
-- **How to recover は、CHECKSUM だけが異なる Full load only のテーブルに Drop & reload を示すようになりました** (backfill では変更された行を直せないため)。
+- **Validation は、行数が同じで CHECKSUM が異なるテーブルにある Aurora DSQL のトリガーを示すようになり、** How to recover は、Full load only ではそのテーブルに backfill ではなく Drop & reload を示します。
 - **Query Converter、MySQL:** `!`、ビット演算子、比較の連鎖、`REGEXP_LIKE`、テキストとして格納するブール値は MySQL の読み方のまま書かれ、複数の設定をまとめた `SET` は分割され、編集した `TINYINT(1)` は新しい型として読まれ、JSON パスの後の文字列は別名になり、`b'...'`、`x'...'`、`0x` のリテラルは Review needed になります。
 - **Query Converter、PostgreSQL のソース:** Aurora DSQL が拒否する `SET` や `BEGIN`、ビット文字列、`0x1F`、`0o17`、`1_000` のような数値は Review needed になり、次の行に続く `N'...'`、`B'...'`、`X'...'` の文字列は 1 つにまとめられます。
 - **Query Converter、行ロック:** `TRIM`、`REGEXP`、`DATE_ADD`、相関のある `EXISTS` を通る MySQL の外部結合のロックは、誤って拒否されなくなりました。
@@ -35,7 +34,7 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 ### ドキュメント
 
-- **マニュアルは、英語・韓国語・日本語のいずれもこれらの変更に合わせて更新されました** (第 2 章、§3.4、§3.5、§3.8、§5.4、§6.2、§9.1、§13.6、FAQ)。
+- **マニュアルは、これらの変更に合わせて更新されました** (第 2 章、§3.4、§3.5、§3.8、§5.4、§6.2、§9.1、§13.6、FAQ)。
 
 ### アップグレードの注意
 

@@ -221,6 +221,24 @@ def test_the_grounding_names_the_cards_actions_in_the_cards_order(mtype, kwargs,
 
 
 @pytest.mark.parametrize("engine", ENGINES)
+def test_full_load_only_checksum_only_names_the_cards_drop_and_reload(engine) -> None:
+    # FAILS WITHOUT THE FIX (v0.1.597): the card gives a Full load only table whose row counts
+    # match but whose CHECKSUM differs Reload specific tables with Drop & reload (an append
+    # cannot repair a changed row); the grounding named only the append there.
+    from tests.test_v597_recovery_checksum_only import _CHECKSUM_ONLY, _card
+
+    card = " ".join(_steps(_card(_CHECKSUM_ONLY, migration_type=FLO)))
+    clause = _clause(_validation_recovery_context(engine), _FLO)
+    lead = "Where a table's row counts match but its CHECKSUM differs"
+    assert lead in clause and "append cannot repair a changed row" in clause
+    # The same actions, in the card's order.
+    for text in (card, clause[clause.index(lead):]):
+        assert _in_order(text, "Retry unfinished tables", "Reload specific tables",
+                         "any table with missing rows", "Drop & reload",
+                         "Re-run validation"), text
+
+
+@pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("scope", ["table", "run", "readiness"])
 def test_every_validation_chat_scope_carries_the_steps(engine, scope) -> None:
     system = build_validation_chat_system(

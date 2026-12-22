@@ -9,7 +9,9 @@ values than the source's. The card gave it the missing-rows backfill ("Re-run Fu
 backfill the gap ... it only fills missing rows", "click Start/Re-run to backfill the
 missing rows"), an append that keeps every row already on the target, so it cannot repair a
 changed row -- next to the table's trigger line, which says Drop & reload. Now Full load
-only names Reload specific tables, choosing Drop & reload, for that table.
+only names Reload specific tables, choosing Drop & reload, for that table, after Retry
+unfinished tables if the Full Load step shows it (it offers Reload specific tables only once
+no table is left unfinished).
 
 Unchanged: missing rows alone keep the backfill (Full load only) or the Drop & reload re-run
 (a CDC type), extra target rows keep their own card, and a CDC type's card for a checksum-only
@@ -39,8 +41,12 @@ FLC = MigrationType.FULL_LOAD_AND_CDC
 CDC_ONLY = MigrationType.CDC_ONLY
 
 _HEADER = "Reload with Drop & reload — a backfill cannot repair a changed row"
+_RETRY_FIRST = (
+    "In the Full Load sub-step, if it shows Retry unfinished tables, click that first "
+    "('Reload specific tables…' appears once no table is left unfinished)."
+)
 _RELOAD_STEP = (
-    "In the Full Load sub-step, click 'Reload specific tables…', tick that table and any "
+    f"{_RETRY_FIRST} Then click 'Reload specific tables…', tick that table and any "
     "table with missing rows, and choose 'Drop & reload': each ticked table is dropped and "
     "rebuilt from the source."
 )
@@ -118,6 +124,24 @@ def test_beside_a_table_missing_rows_the_reload_takes_both_and_names_the_changed
     assert "app.c" not in body
     assert _steps(ui)[1] == _RELOAD_STEP.replace("that table", "those tables")
     assert _BACKFILL_STEP not in body
+
+
+def test_the_reload_step_names_retry_unfinished_tables_first() -> None:
+    # The Full Load step offers Reload specific tables only once no table is left unfinished
+    # (Retry unfinished tables until then) -- and a table with missing rows is usually one the
+    # Full Load left unfinished. The step named Reload specific tables alone, a button the
+    # user cannot find then.
+    from dsql_migrator.ui.data_migration._models import split_reload_route
+
+    assert "once no table is left unfinished: Reload specific tables" in split_reload_route(
+        ["app.changed"], states=(frozenset(), True)
+    )
+    for report in (_CHECKSUM_ONLY,
+                   _report(_item("app.changed"), _item("app.short", target=2, missing=3))):
+        step = _steps(_card(report, migration_type=FLO))[1]
+        assert step.startswith(_RETRY_FIRST), step
+        assert step.index("Retry unfinished tables") < step.index("Then click 'Reload")
+        assert "any table with missing rows" in step
 
 
 def test_the_screen_gives_the_route_its_trigger_line_gives(monkeypatch) -> None:

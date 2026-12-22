@@ -9,7 +9,7 @@ the code fails here rather than leaving the entry wrong.
 * The entry is the top one, its version is pyproject's, it has its five headings in order,
   its summary is one sentence that says the release fixes known issues of v0.1.595 and
   v0.1.596, each bullet is one line with a bold headline, and the English entry stays within
-  585 words.
+  560 words.
 * Changed: on a migration type with a Full Load step the page header's Start migration /
   Re-run migration opens the Full Load step's Start dialog, and a Drop & reload counts only
   for the run whose dialog confirmed it (CDC only still runs with no dialog, and refuses while
@@ -19,9 +19,9 @@ the code fails here rather than leaving the entry wrong.
 * Fixed: such a table passes the Full Load checks and loads (a GENERATED column so named
   included); the Full Load job's trigger line names as dropped the trigger of an empty table
   recreated for its new key, and Validation names the triggers on a table whose CHECKSUM
-  differs while its row counts match (v0.1.596's known issues); for a Full load only table
-  whose CHECKSUM alone differs, How to recover gives Reload specific tables with Drop & reload,
-  not the backfill (an append cannot repair a changed row); the Query Converter's MySQL
+  differs while its row counts match (v0.1.596's known issues), and for such a Full load only
+  table How to recover gives Reload specific tables with Drop & reload, not the backfill (an
+  append cannot repair a changed row), in the same bullet; the Query Converter's MySQL
   rewrites (and its MySQL bit-value and hexadecimal literals, now Review needed),
   PostgreSQL-source grading (PostgreSQL 16's 0x, 0o and underscore numbers included) and
   outer-join row locks, the PostgreSQL CDC check's array of a domain and the KMS denial
@@ -161,7 +161,7 @@ def test_each_bullet_is_one_line_with_a_bold_headline(language: str) -> None:
 
 
 def test_the_english_entry_stays_within_its_word_budget() -> None:
-    assert len(_entry("en").split()) <= 585
+    assert len(_entry("en").split()) <= 560
 
 
 # -- 1. Changed: the page header's run opens the Full Load dialog --------------------------
@@ -423,15 +423,14 @@ def test_how_to_recover_gives_drop_and_reload_for_a_full_load_only_checksum_only
     assert _HEADER not in cdc.body() and "choose 'Drop & reload'" in " ".join(_steps(cdc))
 
 
-_CHECKSUM_ALONE = {"en": "CHECKSUM alone differs", "ko": "CHECKSUM만 다른",
-                   "ja": "CHECKSUM だけが異なる"}
-
-
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_how_to_recover_bullet(language: str) -> None:
+def test_the_how_to_recover_clause_is_in_the_validation_bullet(language: str) -> None:
+    # The same table state as the Validation bullet's: its row counts match, its CHECKSUM
+    # differs.
     bullet = _bullet(_section(language, _FIXED), "How to recover")
-    assert bullet.startswith("- **How to recover"), language
-    assert _CHECKSUM_ALONE[language] in bullet, language
+    assert bullet.startswith("- **Validation"), language
+    assert _ROW_COUNTS_MATCH[language] in bullet, language
+    assert bullet.index("Aurora DSQL") < bullet.index("How to recover"), language
     assert "Full load only" in bullet and "Drop & reload" in bullet, language
     assert "backfill" in bullet, language
 
