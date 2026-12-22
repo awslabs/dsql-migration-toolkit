@@ -404,10 +404,19 @@ def test_mysql_rewrites_keep_mysqls_reading() -> None:
     split = _convert("SET NAMES utf8mb4, time_zone = '+00:00'")
     assert split.converted_sql == "SET client_encoding = 'UTF8'; SET TIME ZONE 'UTC'"
     assert split.classification is Classification.AUTO
-    # REGEXP_LIKE keeps its match type (it was dropped).
+    # REGEXP_LIKE keeps its match type (it was dropped), and a pattern that is an operator is
+    # its operand (s ~ '^' || p was (s ~ '^') || p, text).
     assert _convert("SELECT id FROM t WHERE REGEXP_LIKE(s, '^a', 'i')").converted_sql == (
         "SELECT id FROM t WHERE CAST(s AS TEXT) ~* '^a'"
     )
+    assert _convert(
+        "SELECT id FROM t WHERE REGEXP_LIKE(s, CONCAT('^', p))",
+        column_types=_typed(("s", "varchar(9)"), ("p", "varchar(9)")),
+    ).converted_sql == "SELECT id FROM t WHERE s ~ ('^' || p)"
+    # A boolean stored in a string column is MySQL's '1' / '0' (Aurora DSQL stored 'true').
+    assert _convert(
+        "INSERT INTO t (id, s) VALUES (1, TRUE)", column_types=_typed(("s", "varchar(9)"))
+    ).converted_sql == "INSERT INTO t (id, s) VALUES (1, CAST(CAST(TRUE AS INT) AS TEXT))"
     # A string after a JSON path is the alias, as with AS (it joined the path).
     for kwargs in ({}, {"column_types": _typed(("attrs", "json"))}):
         aliased = _convert("SELECT id, attrs->>'$.a' 'a' FROM t", **kwargs)
@@ -436,13 +445,14 @@ def test_a_tinyint_1_changed_in_schema_conversion_is_read_as_its_new_type() -> N
 _MYSQL_BULLET = {
     "en": "Query Converter, MySQL", "ko": "Query Converter, MySQL", "ja": "Query Converter、MySQL",
 }
+_BOOLEAN_AS_TEXT = {"en": "a boolean stored as text", "ko": "텍스트로 저장하는 불리언", "ja": "テキストとして格納するブール値"}
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_mysql_query_converter_bullet(language: str) -> None:
     bullet = _bullet(_section(language, _FIXED), _MYSQL_BULLET[language])
     for marker in ("`!`", "`SET`", "`TINYINT(1)`", "`REGEXP_LIKE`", "JSON", "`b'...'`",
-                   "`x'...'`", "`0x`", "Review needed"):
+                   "`x'...'`", "`0x`", "Review needed", _BOOLEAN_AS_TEXT[language]):
         assert marker in bullet, (language, marker)
 
 
@@ -540,6 +550,18 @@ def test_a_kms_denial_on_the_source_secret_says_what_the_key_needs() -> None:
         _ensure(client, kms_key_id="alias/my-cmk")
     message = str(excinfo.value)
     assert "the key must be enabled" in message
+    assert "kms:GenerateDataKey" in message and "kms:Decrypt" in message
+    # And when the secret already exists (test_a_kms_denial_on_update_says_what_the_secrets_own_key_needs).
+    from tests.test_secrets import _client_error
+
+    client = _FakeProvisionClient(exists=True)
+    client.put_secret_value = lambda **_kw: (_ for _ in ()).throw(  # type: ignore[assignment]
+        _client_error("AccessDeniedException", "Access to KMS is not allowed")
+    )
+    with pytest.raises(SecretProvisionError) as excinfo:
+        _ensure(client, kms_key_id="alias/my-cmk")
+    message = str(excinfo.value)
+    assert "that key must be enabled" in message
     assert "kms:GenerateDataKey" in message and "kms:Decrypt" in message
 
 

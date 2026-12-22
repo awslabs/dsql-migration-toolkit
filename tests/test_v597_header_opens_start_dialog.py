@@ -183,6 +183,65 @@ def test_a_cdc_only_header_click_with_column_exclusions_in_play_refuses(monkeypa
     assert _open_header_dialog(monkeypatch, s).opened == 0
 
 
+@pytest.mark.parametrize("stack", ["stopped", "rolled back"])
+@pytest.mark.parametrize("why", ["a table read in parts", "column exclusions"])
+def test_on_a_stack_that_has_streamed_the_cdc_only_route_redeploys_first(
+    monkeypatch, stack, why
+) -> None:
+    # FAILS WITHOUT THE FIX: the toast said only to switch to Full load + CDC and re-run there,
+    # which that type's new-start-point gate then refused on this stack: the user learned of
+    # Delete CDC infrastructure and deploy it again only from a second refusal.
+    from dsql_migrator.ui.data_migration import (
+        cdc_only_header_overlay_refusal,
+        cdc_only_header_split_refusal,
+    )
+    from dsql_migrator.ui.data_migration._full_load_engine import new_start_point_block
+
+    from tests.test_g25_fl_r6 import STREAMED
+    from tests.test_g25_wire_r6b import _screen
+    from tests.test_g137_mysql_reader_shards import _split_record
+
+    job = _split_record(NAMES, split=B) if why == "a table read in parts" else _loaded()
+    s = _screen(monkeypatch, SourceType.MYSQL, job=job, status=StepStatus.DONE,
+                stack=STREAMED[stack], jobs=_RunningJobs({"job-1": job}))
+    s.state.migration_type = CDC
+    if why == "column exclusions":
+        s.state.mark_overlay_ledger_in_use()
+    runs = _record_new_start_point_runs(monkeypatch)
+    s.header_run()
+    assert runs == [] and s.jobs.submitted == []
+    (toast,) = _warning_toasts(s.ui)
+    assert (
+        "This CDC stack has streamed, so a new start point needs new CDC topics: Delete CDC "
+        "infrastructure and deploy it again, then switch the migration type to Full load + CDC "
+        "and " in toast
+    )
+    assert toast == (
+        cdc_only_header_split_refusal([B], streamed=True) if why == "a table read in parts"
+        else cdc_only_header_overlay_refusal(streamed=True)
+    )
+    # Why the step comes first: Full load + CDC refuses the run on this stack until then.
+    s.state.migration_type = FLC
+    assert new_start_point_block(s.state, SourceType.MYSQL) is not None
+
+
+_REDEPLOY_FIRST = {
+    "en": "On a CDC stack that has streamed, **Delete CDC infrastructure** and deploy it again first.",
+    "ko": "스트리밍한 적이 있는 CDC 스택이면 먼저 **Delete CDC infrastructure** 후 다시 배포하세요.",
+    "ja": "ストリーミングしたことのある CDC スタックでは、先に **Delete CDC infrastructure** して"
+          "再デプロイしてください。",
+}
+
+
+@pytest.mark.parametrize("lang", list(_REDEPLOY_FIRST))
+def test_section_3_8_says_the_cdc_only_route_redeploys_a_stack_that_has_streamed(lang) -> None:
+    # The fact: test_on_a_stack_that_has_streamed_the_cdc_only_route_redeploys_first.
+    from tests.test_g25_docs import _flat, _has, _page
+
+    section = _page(lang, "03-full-load.md").split(_flat(lang, "## 3.8"), 1)[1]
+    assert _has(lang, section, _REDEPLOY_FIRST[lang]), lang
+
+
 def test_a_cdc_only_header_click_while_cdc_holds_every_full_load_names_that_wait(
     monkeypatch,
 ) -> None:

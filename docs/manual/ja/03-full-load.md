@@ -221,7 +221,7 @@ Aurora DSQL の一時的な状態は拒否ではありません: 競合、切断
 
 - ロード後にテーブル一覧で**チェックを外す**、または *Exclude tables & columns* のテーブルルールで選択を外す: チェックボックスがロックされ、ロックアイコンに理由が表示されます。
 - ロード後に**移行タイプを Full load only に切り替える**（CDC only からも: そのときの経路は、Full Load ステップがテーブルをロードし直す Full load + CDC を経由します）。
-- **CDC only でのページヘッダーの Start migration / Re-run migration**: テーブルを削除してロードし直すダイアログなしで新しい Full Load を実行することになります。移行タイプを Full load + CDC に切り替え、そこで移行を再実行してください: そのダイアログがテーブルを削除してロードし直します。
+- **CDC only でのページヘッダーの Start migration / Re-run migration**: テーブルを削除してロードし直すダイアログなしで新しい Full Load を実行することになります。移行タイプを Full load + CDC に切り替え、そこで移行を再実行してください: そのダイアログがテーブルを削除してロードし直します。ストリーミングしたことのある CDC スタックでは、先に **Delete CDC infrastructure** して再デプロイしてください。
 - **より後の開始位置から Start CDC**: Full Load のウォーターマークより後の Manual 位置（入力したもの、または *Fetch current position* で埋めたもの）。Automatic、またはウォーターマークと同じかそれより前の Manual 位置はすべての読み取りを再生するので拒否されず、停止したストリームを再開する Start も拒否されません。
 - テーブルを選択から外せないときの **Deploy CDC infrastructure、Start CDC、Retry CDC**: そのようなテーブルを選択を外せないテーブルとして示し、Full load only を示しません。
 

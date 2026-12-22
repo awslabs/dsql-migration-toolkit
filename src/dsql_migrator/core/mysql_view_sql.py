@@ -424,7 +424,8 @@ class _MySqlViewDialect(_SqlglotMySQL):
       MySQL does not know.
     * ``CAST(x AS CHAR(n) CHARSET cs)`` keeps its length, which sqlglot drops.
     * An interval's number amount (INTERVAL 1.5 DAY) is marked as one: sqlglot reads it as
-      the string of INTERVAL '1.5' DAY, which MySQL counts otherwise.
+      the string of INTERVAL '1.5' DAY, which MySQL counts otherwise. And it is one interval:
+      sqlglot read INTERVAL 1 DAY 'nx' as a sum of two, where MySQL's 'nx' is an alias.
     * A comma join is marked as one: sqlglot builds the same node for a JOIN without ON,
       which binds as JOIN does.
     * ``%`` / MOD bind as ``*`` and ``/`` do, left to right: sqlglot binds them as ``+``
@@ -447,7 +448,8 @@ class _MySqlViewDialect(_SqlglotMySQL):
       (:class:`_ComparisonChains`). sqlglot binds ``<`` / ``>`` more tightly than ``=``,
       ``x = (y < z)``.
     * ``!`` binds more tightly than any binary operator, ``!x = y`` is ``(!x) = y``, and is
-      marked (:data:`_BANG`): sqlglot read it as NOT, ``NOT (x = y)``.
+      marked (:data:`_BANG`): sqlglot read it as NOT, ``NOT (x = y)``. Two adjacent ``!!``
+      are one ``!``, as MySQL's lexer reads them (``!!1`` is 0; ``! !1`` is 1).
     * The bit operators bind as MySQL binds them: ``^`` more tightly than ``*`` and ``/``
       (``2 * 3 ^ 1`` is ``2 * (3 ^ 1)``), and ``|``, ``&`` then ``<<`` / ``>>`` on three
       levels below ``+`` and ``-`` (``4 | 1 & 2`` is ``4 | (1 & 2)``). sqlglot read the five
@@ -496,6 +498,9 @@ class _MySqlViewDialect(_SqlglotMySQL):
         def _parse_not(self) -> Any:
             # ! is a simple_expr's prefix, NOT a boolean expression's.
             if self._prev.text == "!":
+                # MySQL's lexer reads two adjacent ! as one: !!x is !x (!!1 is 0), !!!!x !!x.
+                if self._curr is not None and self._curr.text == "!" and self._curr.start == self._prev.end + 1:
+                    self._advance()
                 bang = self.expression(exp.Not(this=self._parse_unary()))
                 bang.meta[_BANG] = True
                 return bang
@@ -530,6 +535,25 @@ class _MySqlViewDialect(_SqlglotMySQL):
             parsed = super()._parse_types(*args, **kwargs)
             self._mysql_last_type = parsed
             return parsed
+
+        def _parse_interval(self, require_interval: bool = True) -> Any:
+            # sqlglot's, but one interval: MySQL has no sum of them written INTERVAL 1 DAY
+            # '2' HOUR or INTERVAL 1 DAY + 2 HOUR, so a string after the unit is an alias and
+            # INTERVAL 1 DAY + 2 adds 2 (sqlglot read INTERVAL 'nx' and INTERVAL '2').
+            index = self._index
+            if not self._match(TokenType.INTERVAL) and require_interval:
+                return None
+            this = self._parse_primary() if self._match(TokenType.STRING, advance=False) else self._parse_term()
+            if not this or (
+                isinstance(this, exp.Column)
+                and not this.table
+                and not this.this.quoted
+                and self._curr
+                and self._curr.text.upper() not in self.dialect.VALID_INTERVAL_UNITS
+            ):
+                self._retreat(index)
+                return None
+            return self._parse_interval_span(this)
 
         def _parse_interval_span(self, this: Any) -> Any:
             number = _number_kind(this) if this is not None and this.is_number else None
@@ -808,24 +832,25 @@ _NUMERIC_AGGREGATES = (
     exp.VariancePop,
 )
 # The operations that read their operands as numbers -- a TINYINT(1) there is its integer:
-# arithmetic, the bitwise operators (not ~, MySQL's 64-bit unsigned NOT), the numeric
+# arithmetic, the bit operators (~ too: Aurora DSQL has no ~ of a boolean), the numeric
 # functions and aggregates.
 _NUMERIC_OPERATIONS = (
     exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod, exp.IntDiv, exp.Neg, exp.BitwiseAnd, exp.BitwiseOr,
-    exp.BitwiseXor, exp.BitwiseLeftShift, exp.BitwiseRightShift, exp.Abs, exp.Round, exp.Trunc,
-    exp.Floor, exp.Ceil, exp.Sign, exp.Pow, exp.Sqrt, exp.Exp, exp.Ln, exp.Log, *_NUMERIC_AGGREGATES,
+    exp.BitwiseXor, exp.BitwiseLeftShift, exp.BitwiseRightShift, exp.BitwiseNot, exp.Abs, exp.Round,
+    exp.Trunc, exp.Floor, exp.Ceil, exp.Sign, exp.Pow, exp.Sqrt, exp.Exp, exp.Ln, exp.Log,
+    *_NUMERIC_AGGREGATES,
 )
-# MySQL's &, | and ^ -- over integers an integer on Aurora DSQL too, 0 exactly where MySQL's
-# is (the same bits; a shift past the type's width differs).
-_BITWISE = (exp.BitwiseAnd, exp.BitwiseOr, exp.BitwiseXor)
-# The values Aurora DSQL never computes as a boolean, each 0 where MySQL's is: arithmetic,
-# &, | and ^, the numeric functions and aggregates. Not a shift: past the type's width its
-# result differs. Not MIN / MAX: of their argument's type (MAX(name) a string), a number
-# only when it is one.
-_NUMBER_OPERATIONS = tuple(
-    cls for cls in _NUMERIC_OPERATIONS
-    if cls not in (exp.BitwiseLeftShift, exp.BitwiseRightShift, exp.Min, exp.Max)
+# MySQL's bit operators -- over integers an integer on Aurora DSQL too, 0 exactly where MySQL's
+# is but for a shift past the type's width (MySQL's are 64 unsigned bits: a known issue
+# wherever the shift is computed).
+_BITWISE = (
+    exp.BitwiseAnd, exp.BitwiseOr, exp.BitwiseXor, exp.BitwiseLeftShift, exp.BitwiseRightShift,
+    exp.BitwiseNot,
 )
+# The values Aurora DSQL never computes as a boolean, each 0 where MySQL's is (a shift as
+# _BITWISE says): arithmetic, the bit operators, the numeric functions and aggregates. Not
+# MIN / MAX: of their argument's type (MAX(name) a string), a number only when it is one.
+_NUMBER_OPERATIONS = tuple(cls for cls in _NUMERIC_OPERATIONS if cls not in (exp.Min, exp.Max))
 # What a left-deep chain of thousands of operators (a + b + c is ((a + b) + c)) is made of:
 # the typing reads walk one in a loop, not a Python frame per operator.
 _CHAINED = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)
@@ -2515,6 +2540,37 @@ def _regexp_match_type(node: exp.RegexpLike) -> Optional[str]:
     )
 
 
+def _bare_operator(node: Optional[exp.Expression]) -> bool:
+    """Whether ``node`` is written as an operator, not in parentheses: a binary or unary
+    operator or a predicate, or a CONCAT written with ``||``."""
+    return (
+        isinstance(node, (exp.Binary, exp.Unary, exp.Predicate)) and not isinstance(node, (exp.Paren, exp.Dot))
+    ) or (type(node) is exp.Concat and not node.args.get("coalesce"))
+
+
+def parenthesize_regexp_match(node: exp.Expression) -> None:
+    """``node``, a REGEXP_LIKE written as PostgreSQL's ``~`` / ``~*``, in place: each operand
+    that is an operator in parentheses, and ``node`` itself where it is the operand of an
+    operator other than a comparison, IS, NOT, AND or OR. PostgreSQL binds ``~`` on the level
+    of ``||``, left to right, and ``+`` more tightly: ``s ~ '^' || p`` is ``(s ~ '^') || p``,
+    text, and ``s ~ 'a' + 0`` is ``s ~ ('a' + 0)``. MySQL's REGEXP_LIKE is a call, and its
+    REGEXP an operator that binds as a comparison does."""
+    for key in ("this", "expression"):
+        operand = node.args.get(key)
+        if _bare_operator(operand):
+            paren = exp.Paren()
+            operand.replace(paren)
+            paren.set("this", operand)
+    parent = node.parent
+    if (
+        isinstance(parent, (exp.Binary, exp.Unary))
+        and not isinstance(parent, (exp.Predicate, exp.Connector, exp.Not, exp.Paren))
+    ) or (type(parent) is exp.Concat and not parent.args.get("coalesce")):
+        paren = exp.Paren()
+        node.replace(paren)
+        paren.set("this", node)
+
+
 _ASCII_FOLD_TABLE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
@@ -3429,6 +3485,11 @@ def _rewrite_mysql_calls(
         beside: "list" = []
         if isinstance(parent, (exp.Coalesce, exp.Greatest, exp.Least, exp.In)):
             beside = [parent.this, *parent.expressions]
+            # IN (SELECT ...): beside the subquery's output.
+            query = parent.args.get("query") if isinstance(parent, exp.In) else None
+            query = query.unnest() if isinstance(query, exp.Subquery) else query
+            if isinstance(query, exp.Select) and len(query.expressions) == 1:
+                beside.append(query.expressions[0].unalias())
         elif isinstance(
             parent, (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.NullSafeEQ, exp.NullSafeNEQ, exp.Nullif)
         ):
@@ -3471,9 +3532,9 @@ def _rewrite_mysql_calls(
     for node in reversed(walked):
         # ANY / SOME / ALL quantify a comparison over a subquery's rows -- no value of their
         # own -- and an IN's subquery is the set it reads (EXISTS (...) is a value: + 0 adds).
-        predicate = isinstance(node, (exp.Predicate, exp.Connector, exp.Not, exp.Boolean)) and not isinstance(
-            node, (exp.Any, exp.All)
-        )
+        predicate = isinstance(
+            node, (exp.Predicate, exp.Connector, exp.Not, exp.Boolean, exp.RegexpLike)
+        ) and not isinstance(node, (exp.Any, exp.All))
         if not predicate and not (isinstance(node, holders) and kind_of(node) == "boolean"):
             continue
         held = node
@@ -3504,19 +3565,49 @@ def _rewrite_mysql_calls(
         flag.set("this", exp.Paren(this=value) if operator else value)
         return flag
 
+    def boolean_valued(item: exp.Expression) -> bool:
+        """TRUE / FALSE, a condition, or a boolean (a TINYINT(1)), or an IF / CASE /
+        COALESCE / NULLIF that chooses only such values (and NULL)."""
+        item = item.unnest()
+        if isinstance(item, (exp.If, exp.Case, exp.Coalesce, exp.Nullif)):
+            if isinstance(item, exp.If):
+                choices = [item.args.get("true"), item.args.get("false")]
+            elif isinstance(item, exp.Case):
+                choices = [b.args.get("true") for b in item.args.get("ifs") or ()] + [item.args.get("default")]
+            else:
+                choices = [item.this, *(item.expressions if isinstance(item, exp.Coalesce) else ())]
+            values = [c for c in choices if c is not None and not isinstance(c.unnest(), exp.Null)]
+            return bool(values) and all(boolean_valued(c) for c in values)
+        return isinstance(item, (exp.Predicate, exp.Connector, exp.Not, exp.Boolean)) or (
+            kind_of(item) == "boolean"
+        )
+
+    def stored(item: exp.Expression, kind: Optional[str]) -> None:
+        """A boolean stored in a column of ``kind`` written as MySQL stores it, in place: in a
+        number column its 1 / 0 (Aurora DSQL has no assignment cast from a boolean), in a
+        string one the text of that digit (Aurora DSQL's assignment cast stores 'true' /
+        'false')."""
+        if kind not in (*_NUMERIC_KINDS, "text", "char") or not boolean_valued(item):
+            return
+        cast = _as_integer(exp.Null())
+        item.replace(cast)
+        cast.set("this", item)
+        if kind in ("text", "char"):
+            text = exp.Cast(this=exp.Null(), to=exp.DataType.build("TEXT"))
+            cast.replace(text)
+            text.set("this", cast)
+
+    # An UPDATE's or an upsert's SET items: a number stored in a TINYINT(1) as a boolean, and
+    # a boolean stored in a number or string column as MySQL stores it (a comparison beside
+    # a number column is cast above).
     for node in [n for n in walked if assigned(n)]:
         if kind_of(node.this) == "boolean" and kind_of(node.expression) == "integer":
             as_flag(node.expression)
+        else:
+            stored(node.expression, kind_of(node.this))
     # An INSERT's values the same way, by the columns it names -- else the table's own, in
     # the inventory's order; a table it cannot type is left as written: each VALUES row, and
-    # each output of its SELECT (of each UNION branch). A boolean (TRUE, a comparison, a
-    # TINYINT(1)) stored in a number column is MySQL's 1 / 0, cast to an integer as an
-    # assignment's is (read_as_number): Aurora DSQL has no assignment cast from a boolean.
-    def boolean_valued(item: exp.Expression) -> bool:
-        """TRUE / FALSE, a condition, or a boolean (a TINYINT(1), an IF of them)."""
-        return isinstance(item.unnest(), (exp.Predicate, exp.Connector, exp.Not, exp.Boolean)) or (
-            kind_of(item) == "boolean"
-        )
+    # each output of its SELECT (of each UNION branch).
 
     for insert in nodes(exp.Insert):
         target = insert.this
@@ -3525,7 +3616,9 @@ def _rewrite_mysql_calls(
         names = [c.name.lower() for c in target.expressions] if isinstance(target, exp.Schema) else list(columns)
         kinds = [_mysql_kind(columns.get(name)) for name in names]
         source = insert.expression
-        if not ({"boolean", *_NUMERIC_KINDS} & set(kinds)) or not isinstance(source, exp.Expression):
+        if not ({"boolean", "text", "char", *_NUMERIC_KINDS} & set(kinds)) or not isinstance(
+            source, exp.Expression
+        ):
             continue
         rows = (
             [row for row in source.expressions if isinstance(row, exp.Tuple)] if isinstance(source, exp.Values)
@@ -3537,13 +3630,13 @@ def _rewrite_mysql_calls(
                 continue
             # Each typed while all are still in the tree.
             flagged = [item for item, kind in zip(items, kinds) if kind == "boolean" and kind_of(item) == "integer"]
-            counted = [item for item, kind in zip(items, kinds) if kind in _NUMERIC_KINDS and boolean_valued(item)]
+            counted = [
+                (item, kind) for item, kind in zip(items, kinds) if kind != "boolean" and boolean_valued(item)
+            ]
             for item in flagged:
                 as_flag(item)
-            for item in counted:
-                cast = _as_integer(exp.Null())
-                item.replace(cast)
-                cast.set("this", item)
+            for item, kind in counted:
+                stored(item, kind)
 
     # MySQL computes a FLOAT in double precision: PostgreSQL computes real op real in real
     # (with any other operand in double precision) -- and its sum(real) adds in real, losing
@@ -5401,14 +5494,15 @@ def _rewrite_mysql_calls(
                 node = node.expressions[0]
 
     def unknown_number(value: exp.Expression) -> bool:
-        """Whether ``value`` -- of no kind :func:`kind_of` can tell -- is arithmetic, &, | or
-        ^, a numeric function or aggregate (:data:`_NUMBER_OPERATIONS`), of operands none of
-        which is known to be anything but a number (&, | and ^: an integer): never a boolean
-        on Aurora DSQL, where (v <> 0) is MySQL's test wherever it computes the value -- a
-        column of unknown type as a number -- and only a boolean runs as written. MIN / MAX
-        are read as their argument: MAX(qty + 1) is a number, MAX(name) of unknown type not
-        (a string or a date as often), and MAX(qty) + 1 arithmetic of a value of unknown
-        type. Not date arithmetic (MySQL's dt - 1 is a number, Aurora DSQL's a date)."""
+        """Whether ``value`` -- of no kind :func:`kind_of` can tell -- is arithmetic, a bit
+        operator, a numeric function or aggregate (:data:`_NUMBER_OPERATIONS`), of operands
+        none of which is known to be anything but a number (a bit operator's: an integer):
+        never a boolean on Aurora DSQL, where (v <> 0) is MySQL's test wherever it computes
+        the value -- a column of unknown type as a number -- and only a boolean runs as
+        written. MIN / MAX are read as their argument: MAX(qty + 1) is a number, MAX(name) of
+        unknown type not (a string or a date as often), and MAX(qty) + 1 arithmetic of a value
+        of unknown type. Not date arithmetic (MySQL's dt - 1 is a number, Aurora DSQL's a
+        date)."""
         pending = [extreme_argument(value)]
         while pending:
             node = pending.pop()
@@ -5468,10 +5562,14 @@ def _rewrite_mysql_calls(
         issue(_untyped_extreme_note(untyped_extremes))
     # REGEXP_LIKE's match type, after every pass above has read the REGEXP_LIKE as one of
     # MySQL's predicates.
-    for node in nodes(exp.RegexpLike):
+    matches = nodes(exp.RegexpLike)
+    for node in matches:
         text = _regexp_match_type(node)
         if text is not None:
             issue(text)
+    if matches:
+        for node in list(select.find_all(exp.RegexpLike, exp.RegexpILike)):
+            parenthesize_regexp_match(node)
 
     # A call sqlglot does not know stays an Anonymous function and is emitted as written:
     # a MySQL-only function (FIND_IN_SET, UNIX_TIMESTAMP) or a user one -- unless

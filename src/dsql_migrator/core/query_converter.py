@@ -96,6 +96,7 @@ from dsql_migrator.core.mysql_view_sql import (
     _IsAfterComparison,
     inline_having_aliases,
     parenthesize_mysql_operators,
+    parenthesize_regexp_match,
     rewrite_mysql_expressions,
     rewrite_unsupported_lock_strength,
     row_lock_refusal,
@@ -3010,7 +3011,8 @@ def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
     DSQL refuses (live), each left as written, with what to do instead: a SET of a parameter
     outside ``_DSQL_SETTABLE_PARAMETERS`` (a custom dotted name is taken), every SET
     TRANSACTION, an isolation level other than REPEATABLE READ or [NOT] DEFERRABLE in BEGIN or
-    SET SESSION CHARACTERISTICS, SET ROLE but SET LOCAL ROLE, and SET SESSION AUTHORIZATION;
+    SET SESSION CHARACTERISTICS, SET ROLE but SET LOCAL ROLE, SET SESSION AUTHORIZATION and SET
+    XML OPTION (xmloption; SET TIME ZONE, NAMES and SCHEMA set parameters Aurora DSQL takes);
     and set_config() of such a parameter, named as a string. sqlglot keeps a SET whose value
     is a list (SET search_path TO a, b) as a command, read here by its text when it is a
     statement (another statement's SET clause, ALTER TABLE ... SET (...), is no session
@@ -3032,10 +3034,11 @@ def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
                 notes.append(head + (_refused_mode_advice(mode) or "Leave it out."))
 
     def parameter(
-        name: str, scope: str, value: Optional[exp.Expression], call: bool = False
+        name: str, scope: str, value: Optional[exp.Expression], call: bool = False, written: str = ""
     ) -> None:
-        # call: set_config(name, ...), which the note names.
-        statement = f"set_config('{name}', ...)" if call else f"SET {name}"
+        # call: set_config(name, ...), which the note names; written: the SET's own form of
+        # the name (SET XML OPTION).
+        statement = f"set_config('{name}', ...)" if call else f"SET {written or name}"
         if name == "role":
             if scope != "LOCAL":
                 notes.append(_PG_ROLE_NOTE.format(statement if call else "SET ROLE"))
@@ -3113,6 +3116,8 @@ def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
             transaction(_transaction_modes(" ".join(words[1:])))
         elif words[:1] == ["ROLE"]:
             parameter("role", scope, None)
+        elif words[:2] == ["XML", "OPTION"]:
+            parameter("xmloption", scope, None, written="XML OPTION")
         else:
             named = _PG_LISTED_SET.match(text)
             if named is not None:
@@ -4239,16 +4244,35 @@ def _joined_string_continuations(sql: str, tokens: list) -> list:
     return out
 
 
-def _pg_regexp_like_sql(generator: Any, node: exp.RegexpLike) -> str:
-    """A PostgreSQL source's ``regexp_like(s, pattern, flags)`` with its flags: sqlglot writes
-    ``s ~ pattern`` without them. Flags of only ``c`` and ``i`` are their last letter's, as in
-    PostgreSQL (``i`` is ``~*``, ``c`` and ``''`` ``~``); any other keeps the call, which
-    Aurora DSQL reads as the source does."""
+_REGEXP_CALL = "dsql_migrator.regexp_call"  # node.meta key: a regexp_like() call, no ~
+
+
+def _regexp_like_call(args: list) -> exp.RegexpLike:
+    """A PostgreSQL source's ``regexp_like(...)``, marked as the call it is: sqlglot reads the
+    ``~`` operator as the same node."""
+    node = exp.RegexpLike.from_arg_list(args)
+    node.meta[_REGEXP_CALL] = True
+    return node
+
+
+def _pg_regexp_operator(node: exp.RegexpLike) -> Optional[str]:
+    """The operator a PostgreSQL source's ``regexp_like(s, pattern, flags)`` is written as, with
+    its flags (sqlglot writes ``s ~ pattern`` without them), or None for a call kept. Flags of
+    only ``c`` and ``i`` are their last letter's, as in PostgreSQL (``i`` is ``~*``, ``c`` and
+    ``''`` ``~``); any other keeps the call, which Aurora DSQL reads as the source does."""
     flag = node.args.get("flag")
     letters = flag.name if isinstance(flag, exp.Literal) and flag.is_string else None
     if flag is None or (letters is not None and set(letters) <= {"c", "i"}):
-        return generator.binary(node, "~*" if letters and letters.endswith("i") else "~")
-    return generator.func("REGEXP_LIKE", node.this, node.expression, flag)
+        return "~*" if letters and letters.endswith("i") else "~"
+    return None
+
+
+def _pg_regexp_like_sql(generator: Any, node: exp.RegexpLike) -> str:
+    """:func:`_pg_regexp_operator`'s operator, or the call it keeps."""
+    operator = _pg_regexp_operator(node)
+    if operator is not None:
+        return generator.binary(node, operator)
+    return generator.func("REGEXP_LIKE", node.this, node.expression, node.args.get("flag"))
 
 
 class _PostgresQueryDialect(Postgres):
@@ -4316,6 +4340,7 @@ class _PostgresQueryDialect(Postgres):
 
     class Parser(_IsAfterComparison, _SavepointStatements, Postgres.Parser):
         ABORT_IS_ROLLBACK = True
+        FUNCTIONS = {**Postgres.Parser.FUNCTIONS, "REGEXP_LIKE": _regexp_like_call}
 
         def _as_written(self, parse: Callable, token: "sqlglot.tokens.Token") -> exp.Expression:
             """The literal ``parse`` reads from ``token``, with its source text (through a
@@ -4597,6 +4622,12 @@ class QueryConverter:
         warnings.extend(_row_lock_warnings(tree, is_postgres=self._is_postgres))
         warnings.extend(_lock_statement_warnings(tree, is_postgres=self._is_postgres))
         warnings.extend(_bit_string_warnings(tree, is_postgres=self._is_postgres))
+        if self._is_postgres:
+            # A regexp_like() written as ~ / ~*: its operands and itself in parentheses where
+            # PostgreSQL would read the operator otherwise (a MySQL one's in the rewrite).
+            for node in list(tree.find_all(exp.RegexpLike)):
+                if node.meta.get(_REGEXP_CALL) and _pg_regexp_operator(node) is not None:
+                    parenthesize_regexp_match(node)
 
         try:
             # A PostgreSQL source's own dialect writes its escape strings as it wrote them.

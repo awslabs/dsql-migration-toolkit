@@ -435,9 +435,18 @@ def ensure_source_secret(
             described = client.describe_secret(SecretId=name)  # type: ignore[attr-defined]
             arn = described.get("ARN")
         except Exception as exc2:  # noqa: BLE001
+            first = str(exc2).splitlines()[0]
+            # PutSecretValue encrypts with the key the secret was created with, whatever
+            # DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID names now.
+            if _is_kms_error(exc2):
+                first = (
+                    f"{first.rstrip('.')}. The secret keeps the KMS key it was created with, "
+                    "which DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID does not change: that key must be "
+                    "enabled, and its key policy must let the identity the app runs as use it "
+                    "through Secrets Manager (kms:GenerateDataKey and kms:Decrypt)."
+                )
             raise SecretProvisionError(
-                f"Could not update the existing source secret '{name}': "
-                f"{str(exc2).splitlines()[0]}"
+                f"Could not update the existing source secret '{name}': {first}"
             ) from exc2
 
     if not arn:

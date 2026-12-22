@@ -176,3 +176,25 @@ def test_what_mysql_reads_before_a_string_is_kept() -> None:
     assert _convert_typed_words("SELECT DATE(created_at) FROM orders", typed=True).converted_sql == (
         "SELECT CAST(created_at AS DATE) FROM orders"
     )
+
+
+@pytest.mark.parametrize(
+    ("sql", "written"),
+    [
+        # FAILS WITHOUT THE FIX: + INTERVAL 'nx', a second interval, which Aurora DSQL refuses
+        # (MySQL 8.0 returns the date a day later, in a column nx).
+        ("SELECT created_at + INTERVAL 1 DAY 'nx' FROM orders",
+         "SELECT created_at + INTERVAL '1 DAY' AS \"nx\" FROM orders"),
+        # FAILS WITHOUT THE FIX: + INTERVAL '2', two seconds; MySQL adds the number 2 to the
+        # date's number, which is no interval.
+        ("SELECT created_at + INTERVAL 1 DAY + 2 FROM orders",
+         "SELECT created_at + INTERVAL '1 DAY' + 2 FROM orders"),
+        # Each interval with its own INTERVAL, as before.
+        ("SELECT created_at + INTERVAL 1 DAY + INTERVAL 2 HOUR FROM orders",
+         "SELECT created_at + INTERVAL '1 DAY' + INTERVAL '2 HOUR' FROM orders"),
+    ],
+)
+def test_a_mysql_interval_is_one_interval(sql: str, written: str) -> None:
+    # MySQL has no sum of intervals written INTERVAL 1 DAY '2' HOUR: a string after the unit is
+    # the alias.
+    assert _convert_typed_words(sql, typed=True).converted_sql == written

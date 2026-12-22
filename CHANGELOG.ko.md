@@ -19,7 +19,7 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 - **데이터베이스, 테이블 또는 컬럼 이름이 63바이트를 넘는 MySQL 테이블이 Full Load 점검을 통과하고 적재됩니다.**
 - **Full Load의 활동 로그 경고가 새 키 때문에 다시 만드는 빈 테이블의 트리거를 삭제되는 트리거로 알려 줍니다.**
 - **Validation이 행 수는 같고 CHECKSUM이 다른 테이블의 Aurora DSQL 트리거를 알려 줍니다.**
-- **Query Converter, MySQL:** `!`, 비트 연산자와 비교 연쇄는 MySQL이 읽는 대로 쓰이고, 여러 설정을 한 번에 하는 `SET`은 나뉘며, 편집한 `TINYINT(1)`은 새 타입으로 읽고, `REGEXP_LIKE`는 일치 유형을 유지하고, JSON 경로 뒤의 문자열은 별칭이며, `b'...'`, `x'...'`, `0x` 리터럴은 Review needed입니다.
+- **Query Converter, MySQL:** `!`, 비트 연산자, 비교 연쇄, `REGEXP_LIKE`와 텍스트로 저장하는 불리언은 MySQL이 읽는 대로 쓰이고, 여러 설정을 한 번에 하는 `SET`은 나뉘며, 편집한 `TINYINT(1)`은 새 타입으로 읽고, JSON 경로 뒤의 문자열은 별칭이며, `b'...'`, `x'...'`, `0x` 리터럴은 Review needed입니다.
 - **Query Converter, PostgreSQL 소스:** Aurora DSQL이 거부하는 `SET`이나 `BEGIN`, 비트 문자열, `0x1F`, `0o17`, `1_000` 같은 숫자는 Review needed이며, 이어지는 `N'...'`, `B'...'`, `X'...'` 문자열은 하나로 합쳐집니다.
 - **Query Converter, 행 잠금:** `TRIM`, `REGEXP`, `DATE_ADD`나 상관 `EXISTS`를 거치는 MySQL 외부 조인 잠금은 더 이상 잘못 거부되지 않습니다.
 - **Data Migration의 PostgreSQL CDC 점검이 CDC가 빼는 domain 배열을 알려 줍니다.**

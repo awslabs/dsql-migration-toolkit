@@ -509,7 +509,8 @@ the refusal:
   there the route goes through Full load + CDC, whose Full Load step reloads it).
 - **The page header's Start migration / Re-run migration in CDC only**: it would run a new
   Full Load with no dialog to drop and reload the table. Switch the migration type to Full
-  load + CDC and re-run the migration there: its dialog drops and reloads the table.
+  load + CDC and re-run the migration there: its dialog drops and reloads the table. On a CDC
+  stack that has streamed, **Delete CDC infrastructure** and deploy it again first.
 - **Start CDC from a later start point**: a Manual position later than the Full Load's
   watermark, typed or from *Fetch current position*. Automatic, or a Manual point at or
   before the watermark, replays every read and is never refused, nor is a Start that

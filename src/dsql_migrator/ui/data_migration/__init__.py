@@ -217,6 +217,7 @@ from dsql_migrator.ui.data_migration._models import (
     recreated_unfinished,
     split_read_tables,
     split_read_refusal,
+    cdc_only_header_route,
     cdc_only_header_split_refusal,
     split_route_view,
     unsettled_table_names,
@@ -3718,14 +3719,19 @@ def overlay_in_play(migration_state, inventory) -> bool:
     return bool(overlay_lob_exclusions(migration_state, inventory))
 
 
-# The page header's run in CDC only while the overlay is in play (cdc_only_header_refusal).
-CDC_ONLY_HEADER_OVERLAY_REFUSAL = (
-    "Column exclusions are in play (a column excluded now, or by an earlier run), so a Full "
-    "Load first changes the Aurora DSQL tables (the one-way DROP NOT NULL, the dropped "
-    "DEFAULTs), and only the Full Load step's Start dialog shows those changes before they are "
-    "made: CDC only has no Full Load step. Switch the migration type to Full load + CDC and "
-    "start the run there."
-)
+def cdc_only_header_overlay_refusal(*, streamed: bool = False) -> str:
+    """The page header's run in CDC only while the overlay is in play (cdc_only_header_refusal);
+    ``streamed``: the CDC stack has streamed (:func:`cdc_only_header_route`)."""
+    return (
+        "Column exclusions are in play (a column excluded now, or by an earlier run), so a Full "
+        "Load first changes the Aurora DSQL tables (the one-way DROP NOT NULL, the dropped "
+        "DEFAULTs), and only the Full Load step's Start dialog shows those changes before they "
+        f"are made: CDC only has no Full Load step. {cdc_only_header_route(streamed)} and start "
+        "the run there."
+    )
+
+
+CDC_ONLY_HEADER_OVERLAY_REFUSAL = cdc_only_header_overlay_refusal()
 
 
 def cdc_only_header_refusal(migration_state, job_manager, inventory) -> Optional[str]:
@@ -3734,12 +3740,17 @@ def cdc_only_header_refusal(migration_state, job_manager, inventory) -> Optional
     and two runs need what only the dialog does: a table the last MySQL Full Load read in
     parts (:func:`cdc_only_header_split_refusal`: the dialog drops and reloads it), and the
     column-exclusion overlay in play (:func:`overlay_in_play`: the dialog discloses its
-    changes first, :data:`CDC_ONLY_HEADER_OVERLAY_REFUSAL`). Pure apart from the job read."""
+    changes first, :func:`cdc_only_header_overlay_refusal`). Each names the route through Full
+    load + CDC, new CDC topics first on a stack that has streamed. Pure apart from the job
+    read."""
+    from dsql_migrator.ui.data_migration._cdc_status import cdc_stack_has_streamed
+
+    streamed = bool(cdc_stack_has_streamed(migration_state))
     names = split_read_tables(_current_job(job_manager, getattr(migration_state, "job_id", None)))
     if names:
-        return cdc_only_header_split_refusal(names)
+        return cdc_only_header_split_refusal(names, streamed=streamed)
     if overlay_in_play(migration_state, inventory):
-        return CDC_ONLY_HEADER_OVERLAY_REFUSAL
+        return cdc_only_header_overlay_refusal(streamed=streamed)
     return None
 
 

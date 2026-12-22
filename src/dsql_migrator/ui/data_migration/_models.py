@@ -668,13 +668,28 @@ def split_read_refusal(
     )
 
 
-def cdc_only_header_split_refusal(names: "Sequence[str]") -> str:
+def cdc_only_header_route(streamed: bool) -> str:
+    """The way from CDC only's page header run to Full load + CDC, up to "and": on a CDC stack
+    that has ``streamed`` (or rolled back a Start), a Full Load that takes a new start point
+    waits there for new CDC topics (the Full Load step's ``new_start_point_block``), so the
+    route redeploys the CDC infrastructure first. Pure."""
+    if streamed:
+        return (
+            "This CDC stack has streamed, so a new start point needs new CDC topics: Delete CDC "
+            "infrastructure and deploy it again, then switch the migration type to Full load + "
+            "CDC"
+        )
+    return "Switch the migration type to Full load + CDC"
+
+
+def cdc_only_header_split_refusal(names: "Sequence[str]", *, streamed: bool = False) -> str:
     """The refusal of the page header's Start migration / Re-run migration in CDC only while
     the Full Load record marks ``names`` as read in parts (G137). A run of every table takes a
     new start point, from which CDC never replays the changes before it, so it must drop and
     reload such a table -- an append keeps its rows from several snapshots for good -- and
     only the Full Load step's Start dialog forces that; CDC only has no Full Load step. The
-    route goes through Full load + CDC; a CHECKSUM match ends the refusal too. Pure."""
+    route goes through Full load + CDC (:func:`cdc_only_header_route`, ``streamed``: the CDC
+    stack has streamed); a CHECKSUM match ends the refusal too. Pure."""
     names = list(names)
     one = len(names) == 1
     it = "it" if one else "them"
@@ -684,7 +699,7 @@ def cdc_only_header_split_refusal(names: "Sequence[str]") -> str:
         f"DSQL is consistent only once CDC replays {it} from the start point taken before "
         f"the load. A new Full Load takes a new start point, so it must drop and reload {it}, "
         "and only the Full Load step's Start dialog does that: CDC only has no Full Load "
-        "step. Switch the migration type to Full load + CDC and re-run the migration there. "
+        f"step. {cdc_only_header_route(streamed)} and re-run the migration there. "
         + split_checksum_route(names)
     )
 

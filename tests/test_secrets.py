@@ -615,6 +615,40 @@ def test_an_encryption_failure_on_create_says_the_key_must_be_enabled() -> None:
     assert "kms:GenerateDataKey" in message and "kms:Decrypt" in message
 
 
+@pytest.mark.parametrize("kms_key_id", ["alias/my-cmk", None])
+@pytest.mark.parametrize("deletion_pending", [False, True])
+def test_a_kms_denial_on_update_says_what_the_secrets_own_key_needs(
+    kms_key_id, deletion_pending
+) -> None:
+    """FAILS WITHOUT THE FIX: a secret that already exists keeps the key it was created with,
+    and a refused PutSecretValue said only AWS's "Access to KMS is not allowed"."""
+    client = _FakeProvisionClient(exists=not deletion_pending, deletion_pending=deletion_pending)
+    client.put_secret_value = lambda **_kw: (_ for _ in ()).throw(  # type: ignore[assignment]
+        _client_error("AccessDeniedException", "Access to KMS is not allowed")
+    )
+    with pytest.raises(SecretProvisionError) as excinfo:
+        _ensure(client, kms_key_id=kms_key_id, password="leaky-password")
+    message = str(excinfo.value)
+    assert message.startswith(
+        "Could not update the existing source secret 'mysql-dsql-migrator/cdc/"
+        "mysql-dsql-cdc-stack/source': An error occurred (AccessDeniedException) when calling "
+        "the GetSecretValue operation: Access to KMS is not allowed. The secret keeps the KMS "
+        "key it was created with"
+    )
+    assert "kms:GenerateDataKey" in message and "kms:Decrypt" in message
+    assert "leaky-password" not in message
+
+
+def test_an_update_denial_that_is_not_about_kms_gets_no_key_hint() -> None:
+    client = _FakeProvisionClient(exists=True)
+    client.put_secret_value = lambda **_kw: (_ for _ in ()).throw(  # type: ignore[assignment]
+        _client_error("AccessDeniedException", "not authorized to perform: secretsmanager:PutSecretValue")
+    )
+    with pytest.raises(SecretProvisionError) as excinfo:
+        _ensure(client, kms_key_id="alias/my-cmk")
+    assert "kms:GenerateDataKey" not in str(excinfo.value)
+
+
 def test_ensure_never_leaks_password_in_error() -> None:
     # An error on the upsert path must not echo the password we tried to store.
     client = _FakeProvisionClient(exists=True)

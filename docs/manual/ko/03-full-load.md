@@ -452,7 +452,8 @@ UPDATE와 DELETE 없이 그대로 둡니다. Full load + CDC에서 로드 후에
   단계가 테이블을 다시 적재하는 Full load + CDC를 거칩니다).
 - **CDC only에서 페이지 헤더의 Start migration / Re-run migration**: 테이블을 삭제 후 다시 적재할
   대화 상자 없이 새 Full Load를 실행하게 됩니다. 마이그레이션 유형을 Full load + CDC로 바꾸고 거기서
-  마이그레이션을 다시 실행하세요: 그 대화 상자가 테이블을 삭제 후 다시 적재합니다.
+  마이그레이션을 다시 실행하세요: 그 대화 상자가 테이블을 삭제 후 다시 적재합니다. 스트리밍한 적이
+  있는 CDC 스택이면 먼저 **Delete CDC infrastructure** 후 다시 배포하세요.
 - **더 나중의 시작 지점에서 Start CDC**: Full Load 워터마크보다 나중인 Manual 위치(직접 입력하거나
   *Fetch current position*으로 채운 것). Automatic, 또는 워터마크와 같거나 그보다 이른 Manual 지점은
   모든 읽기를 재생하므로 거부되지 않으며, 멈춘 스트림을 재개하는 Start도 거부되지 않습니다.
