@@ -13,8 +13,9 @@ the code fails here rather than leaving the entry wrong.
 * Changed: on a migration type with a Full Load step the page header's Start migration /
   Re-run migration opens the Full Load step's Start dialog, and a Drop & reload counts only
   for the run whose dialog confirmed it (CDC only still runs with no dialog, and refuses while
-  column exclusions are in play or a table read in parts awaits CDC's replay); Start CDC and
-  Retry CDC refuse a MySQL table with a database, table or sent column name over 63 bytes.
+  column exclusions are in play or a table read in parts awaits CDC's replay); Deploy CDC
+  infrastructure (before any AWS call), Start CDC and Retry CDC refuse a MySQL table with a
+  database, table or sent column name over 63 bytes.
 * Fixed: such a table passes the Full Load checks and loads (a GENERATED column so named
   included); the Full Load job's trigger line names as dropped the trigger of an empty table
   recreated for its new key, and Validation names the triggers on a table whose CHECKSUM
@@ -240,7 +241,7 @@ def test_the_header_bullet(language: str) -> None:
         assert marker in bullet, (language, marker)
 
 
-# -- 2. Changed: Start CDC refuses a name over 63 bytes -------------------------------------
+# -- 2. Changed: Deploy CDC infrastructure and Start CDC refuse a name over 63 bytes --------
 
 
 @pytest.mark.parametrize("retry", [False, True], ids=["start", "retry"])
@@ -261,6 +262,19 @@ def test_start_cdc_and_retry_cdc_refuse_a_long_named_table(monkeypatch, retry) -
     assert "migrate them with Full load only" in body
 
 
+@pytest.mark.parametrize("kind", ["table", "column", "hangul_column"])
+def test_deploy_cdc_infrastructure_refuses_a_long_named_table_before_any_aws_call(
+    monkeypatch, kind
+) -> None:
+    table, fact = _cdc_long._DEPLOY_LONG[kind]
+    inventory = SourceInventory(tables=[table])
+    for state in _cdc_long._deploy_states([table.name]):
+        toasts, aws, jobs = _cdc_long._deploy_click(monkeypatch, state, inventory)
+        assert [tone for _text, tone in toasts] == ["negative"], toasts
+        assert toasts[0][0].startswith(fact) and "migrate it with Full load only" in toasts[0][0]
+        assert aws == [] and jobs.submitted == []
+
+
 def test_only_names_cdc_sends_count_and_63_bytes_pass() -> None:
     from dsql_migrator.ui.data_migration._models import cdc_long_names
 
@@ -275,6 +289,7 @@ def test_only_names_cdc_sends_count_and_63_bytes_pass() -> None:
 def test_the_start_cdc_bullet(language: str) -> None:
     bullet = _bullet(_section(language, _CHANGED), "Start CDC")
     assert "63" in bullet and "MySQL" in bullet and "Full load only" in bullet, language
+    assert "Deploy CDC infrastructure" in bullet, language
 
 
 # -- 3. Fixed: a MySQL table named over 63 bytes loads --------------------------------------

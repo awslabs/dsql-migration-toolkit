@@ -12,7 +12,7 @@ This release makes the page header's Start migration open the Full Load dialog, 
 ### Changed
 
 - **The page header's Start migration / Re-run migration opens the Full Load dialog (not in CDC only),** so no earlier Drop & reload carries over, even a cancelled one; in CDC only it refuses while column exclusions are in play or a table read in parts awaits CDC's replay.
-- **Start CDC refuses a MySQL table with a name over 63 bytes that CDC sends** (the sink could store its values changed): shorten the name on the source, or use Full load only.
+- **Deploy CDC infrastructure and Start CDC refuse MySQL tables with a name over 63 bytes that CDC sends** (the sink could change their values): shorten it on the source, or use Full load only.
 
 ### Fixed
 

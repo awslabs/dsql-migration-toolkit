@@ -10,8 +10,9 @@
   migration type to Full load + CDC before the reload, and with CDC only and no Full Load
   record follow How to recover (it used to say only "reload that table on the Full Load
   step", which CDC only does not have).
-* Chapter 6: Start CDC and Retry CDC refuse a MySQL table whose database, table or a column
-  CDC sends has a name over 63 bytes, and Evaluation and Schema Conversion say so first.
+* Chapter 6: Deploy CDC infrastructure, Start CDC and Retry CDC refuse, before anything is
+  created, a MySQL table whose database, table or a column CDC sends has a name over 63
+  bytes, and Evaluation and Schema Conversion say so first.
 * Section 9.1, MySQL: a SET of several settings becomes one SET per setting; the bit
   operators keep MySQL's reading in parentheses (and MySQL computes them in unsigned 64
   bits), a chain of comparisons or a ``!`` in parentheses or cast to an integer; a bit-value
@@ -213,17 +214,19 @@ _LONG_NAMES = {
     "en": "**CDC does not stream a MySQL table with a name over 63 bytes.** Aurora DSQL stores a "
     "name over 63 bytes cut to 63 bytes, and the CDC sink cannot check the values it writes to "
     "such a table: a value its column cannot hold exactly would be stored changed instead of "
-    "dead-lettered. So Start CDC and Retry CDC refuse a captured table whose database, table or "
-    "a column CDC sends has such a name (*Names over 63 bytes CDC cannot stream*); a column "
-    "excluded from the capture, or a STORED generated column, does not count. Evaluation and "
+    "dead-lettered. So Deploy CDC infrastructure, Start CDC and Retry CDC refuse, before "
+    "anything is created, a captured table whose database, table or a column CDC sends has such "
+    "a name (*Names over 63 bytes CDC cannot stream*); a column excluded from the capture, or "
+    "a STORED generated column, does not count. Evaluation and "
     "Schema Conversion say so before the load (`IDENTIFIER_LENGTH`). For CDC, shorten the names "
     "on the source to 63 bytes or fewer, or leave the table out of CDC (as for a name that makes "
     "no usable topic name, above) and migrate it with Full load only, which needs no rename.",
     "ko": "**CDC는 이름이 63바이트를 넘는 MySQL 테이블을 스트리밍하지 않음.** Aurora DSQL은 "
     "63바이트를 넘는 이름을 63바이트로 잘라 저장하므로, CDC 싱크는 그런 테이블에 쓰는 값을 검사할 "
     "수 없습니다: 컬럼이 정확히 담을 수 없는 값이 데드레터되지 않고 바뀐 채 저장됩니다. 그래서 "
-    "Start CDC와 Retry CDC는 데이터베이스, 테이블 또는 CDC가 보내는 컬럼의 이름이 그런 캡처 대상 "
-    "테이블을 거부합니다(*Names over 63 bytes CDC cannot stream*). 캡처에서 제외한 컬럼이나 "
+    "Deploy CDC infrastructure, Start CDC, Retry CDC는 데이터베이스, 테이블 또는 CDC가 보내는 "
+    "컬럼의 이름이 그런 캡처 대상 테이블을 무엇이든 만들기 전에 거부합니다(*Names over 63 bytes "
+    "CDC cannot stream*). 캡처에서 제외한 컬럼이나 "
     "STORED 생성 컬럼은 세지 않습니다. Evaluation과 Schema Conversion은 적재 전에 이를 알려 "
     "줍니다(`IDENTIFIER_LENGTH`). CDC를 쓰려면 소스에서 이름을 63바이트 이하로 줄이거나, 그 "
     "테이블을 CDC에서 빼고(위의 쓸 수 있는 토픽 이름이 되지 않는 이름과 같이) 이름을 바꿀 필요가 "
@@ -231,8 +234,9 @@ _LONG_NAMES = {
     "ja": "**CDC は名前が 63 バイトを超える MySQL のテーブルをストリーミングしません。** Aurora "
     "DSQL は 63 バイトを超える名前を 63 バイトに切り詰めて保存するため、CDC シンクはそのような"
     "テーブルに書き込む値を検査できません: 列が正確に保持できない値が、デッドレターにならずに"
-    "変わったまま保存されます。そのため Start CDC と Retry CDC は、データベース、テーブル、または "
-    "CDC が送る列の名前がそのようなキャプチャ対象のテーブルを拒否します (*Names over 63 bytes "
+    "変わったまま保存されます。そのため Deploy CDC infrastructure、Start CDC、Retry CDC は、"
+    "データベース、テーブル、または CDC が送る列の名前がそのようなキャプチャ対象のテーブルを、"
+    "何かを作成する前に拒否します (*Names over 63 bytes "
     "CDC cannot stream*)。キャプチャから除外した列や STORED の生成列は数えません。Evaluation と "
     "Schema Conversion はロードの前にそのことを示します (`IDENTIFIER_LENGTH`)。CDC を使うには、"
     "ソースで名前を 63 バイト以下に短くするか、そのテーブルを CDC から外して (上の、使えるトピック"
@@ -247,14 +251,16 @@ _TOPIC_NAME_BULLET = {
 
 
 @pytest.mark.parametrize("lang", LANGS)
-def test_6_2_says_start_cdc_refuses_a_name_over_63_bytes(lang: str) -> None:
+def test_6_2_says_deploy_and_start_cdc_refuse_a_name_over_63_bytes(lang: str) -> None:
     section = _between(lang, "06-limitations.md", "## 6.2", "## 6.3")
     bullet = _flat(lang, _LONG_NAMES[lang])
     assert bullet in section, lang
     assert section.index(_flat(lang, _TOPIC_NAME_BULLET[lang])) < section.index(bullet), lang
 
 
-def test_fact_start_cdc_refuses_a_name_over_63_bytes_and_evaluation_says_so() -> None:
+def test_fact_deploy_and_start_cdc_refuse_a_name_over_63_bytes_and_evaluation_says_so(
+    monkeypatch,
+) -> None:
     from dsql_migrator.core.assessor import IdentifierLengthRule
     from dsql_migrator.ui.data_migration._models import (
         CDC_LONG_NAME_HEADER,
@@ -275,6 +281,23 @@ def test_fact_start_cdc_refuses_a_name_over_63_bytes_and_evaluation_says_so() ->
         "Shorten the name on the source to 63 bytes or fewer, or leave the table out of this "
         "CDC pipeline and migrate it with Full load only."
     )
+    # Deploy CDC infrastructure refuses it before any AWS call, as Start CDC and Retry CDC do
+    # before anything is built (each also in tests/test_v597_cdc_long_names.py).
+    from tests import test_v597_cdc_long_names as _cdc_long
+    from tests.test_g12_table_set_after_load import _Jobs
+
+    table = _table(f"app.{LT}")
+    (state, _early) = _cdc_long._deploy_states([table.name])
+    inventory = SourceInventory(tables=[table])
+    toasts, aws, jobs = _cdc_long._deploy_click(monkeypatch, state, inventory)
+    assert [tone for _text, tone in toasts] == ["negative"] and aws == [] and not jobs.submitted
+    assert toasts[0][0].startswith(f"app.{LT}: a database, table or column name over 63 bytes.")
+    names = [table.name]
+    loaded = _Jobs({"job-1": _cdc_long._loaded(names, _cdc_long._counts(names))})
+    hits, submitted = _cdc_long._start_click(
+        monkeypatch, _cdc_long._loaded_state(names), loaded, inventory
+    )
+    assert [hit["header"] for hit in hits] == [CDC_LONG_NAME_HEADER] and submitted == []
     # Evaluation's IDENTIFIER_LENGTH finding says so before the load (Schema Conversion shows
     # the same note), and keeps Full Load free of a rename.
     (finding,) = IdentifierLengthRule().evaluate(SourceInventory(tables=[_table("app.orders", LC)]))

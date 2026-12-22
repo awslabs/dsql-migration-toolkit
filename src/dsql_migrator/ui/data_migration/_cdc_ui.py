@@ -4790,8 +4790,8 @@ def _render_cdc_infra_deploy_action(
         return
     # A saved column exclusion that no longer applies would be baked into the stack's
     # ColumnExcludeList and lock the card, so this is its last chance to be removed. (Also
-    # held here: a capture list or a per-table list too long for one stack parameter, and a
-    # table name CDC cannot stream.)
+    # held here: a capture list or a per-table list too long for one stack parameter, a
+    # table name CDC cannot stream, and a name over 63 bytes Start CDC would refuse.)
     _deploy_capture_now = _deploy_capture(migration_state, job_manager, inventory)
     _exclusion_notice = _deploy_block_notice(
         migration_state, job_manager, inventory, session, capture=_deploy_capture_now
@@ -4885,7 +4885,9 @@ def _deploy_block_notice(
       character Kafka refuses in a topic name, a table of a database or schema whose name
       holds a '.', or two names that differ only in a '.' against a '_'
       (:func:`cdc_topic_name_refusal`, with :func:`_topic_name_context`) -- with the remedy
-      of :func:`_deploy_topic_name_refused`.
+      of :func:`_deploy_topic_name_refused`;
+    * with ``include_capture`` too, a captured table whose database, table or a column CDC
+      sends has a name over 63 bytes, which Start CDC refuses (:func:`_long_name_refused`).
 
     Attach passes ``include_missing=False, include_capture=False``: attaching moves no data
     and changes no DDL; it only locks the card, so only the saved-entry check applies.
@@ -4931,6 +4933,12 @@ def _deploy_block_notice(
             CDC_TOPIC_NAME_HEADER,
             _deploy_topic_name_refused(refusal, migration_state, job_manager, session),
         )
+    refusal = _long_name_refused(
+        migration_state, job_manager, session,
+        _deploy_captured_tables(migration_state, job_manager, inventory), capture,
+    )
+    if refusal:
+        return CDC_LONG_NAME_HEADER, refusal
     return None
 
 
@@ -4964,15 +4972,20 @@ def _deploy_partition_map_warning(migration_state, job_manager, inventory):
     )
 
 
+def _deploy_captured_tables(migration_state, job_manager, inventory):
+    """The tables a Deploy / Start would capture now."""
+    _job = _current_job(job_manager, getattr(migration_state, "job_id", None))
+    return _cdc_tables_for_config(
+        migration_state, inventory, _cdc_watermark(_job, migration_state)
+    )
+
+
 def _deploy_capture(migration_state, job_manager, inventory):
     """The capture exclusions a Deploy / Start would send now."""
-    _job = _current_job(job_manager, getattr(migration_state, "job_id", None))
     return cdc_capture_exclusions(
         migration_state,
         inventory,
-        _cdc_tables_for_config(
-            migration_state, inventory, _cdc_watermark(_job, migration_state)
-        ),
+        _deploy_captured_tables(migration_state, job_manager, inventory),
     )
 
 
@@ -5382,12 +5395,12 @@ def _topic_name_hold_remedy(
 
 
 def _long_name_refused(migration_state, job_manager, session, tables, capture) -> "Optional[str]":
-    """Start CDC's and Retry CDC's refusal of a captured table whose database, table or a
-    column CDC sends (``capture``: :func:`cdc_capture_exclusions` of ``tables``) has a name
-    over 63 bytes (:func:`cdc_long_name_refusal`), with the table picker's remedy, or
-    ``None``. A refused table the Full Load read in parts that still waits for CDC's replay
-    is named as one that cannot be deselected yet, as a topic-name refusal names it
-    (:func:`topic_name_hold_remedy`). Pure apart from job reads."""
+    """Deploy CDC infrastructure's, Start CDC's and Retry CDC's refusal of a captured table
+    whose database, table or a column CDC sends (``capture``: :func:`cdc_capture_exclusions`
+    of ``tables``) has a name over 63 bytes (:func:`cdc_long_name_refusal`), with the table
+    picker's remedy, or ``None``. A refused table the Full Load read in parts that still
+    waits for CDC's replay is named as one that cannot be deselected yet, as a topic-name
+    refusal names it (:func:`topic_name_hold_remedy`). Pure apart from job reads."""
     found = cdc_long_names(tables, cdc_uncaptured_columns(capture))
     if not found:
         return None
@@ -10598,6 +10611,18 @@ async def _start_cdc_infra_deploy(
                 _deploy_topic_name_refused(_topic_refusal, migration_state, job_manager, session),
                 type="negative",
                 position="top",
+            )
+            return
+        # ...and a captured table whose database, table or a column CDC sends has a name over
+        # 63 bytes, which Start CDC refuses: refused here too, so no infrastructure is
+        # created for it.
+        _long_name_refusal = _long_name_refused(
+            migration_state, job_manager, session, _captured,
+            cdc_capture_exclusions(migration_state, inventory, _captured),
+        )
+        if _long_name_refusal:
+            ui.notify(  # type: ignore[attr-defined]
+                _long_name_refusal, type="negative", position="top"
             )
             return
         _deploy_row_counts = _cdc_row_counts_from_watermark(_deploy_wm, _captured) or (

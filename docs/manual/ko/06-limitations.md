@@ -149,12 +149,13 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
 
 - **CDC는 이름이 63바이트를 넘는 MySQL 테이블을 스트리밍하지 않음.** Aurora DSQL은 63바이트를 넘는
   이름을 63바이트로 잘라 저장하므로, CDC 싱크는 그런 테이블에 쓰는 값을 검사할 수 없습니다: 컬럼이
-  정확히 담을 수 없는 값이 데드레터되지 않고 바뀐 채 저장됩니다. 그래서 Start CDC와 Retry CDC는
-  데이터베이스, 테이블 또는 CDC가 보내는 컬럼의 이름이 그런 캡처 대상 테이블을 거부합니다(*Names over
-  63 bytes CDC cannot stream*). 캡처에서 제외한 컬럼이나 STORED 생성 컬럼은 세지 않습니다.
-  Evaluation과 Schema Conversion은 적재 전에 이를 알려 줍니다(`IDENTIFIER_LENGTH`). CDC를 쓰려면
-  소스에서 이름을 63바이트 이하로 줄이거나, 그 테이블을 CDC에서 빼고(위의 쓸 수 있는 토픽 이름이
-  되지 않는 이름과 같이) 이름을 바꿀 필요가 없는 Full load only로 마이그레이션하세요.
+  정확히 담을 수 없는 값이 데드레터되지 않고 바뀐 채 저장됩니다. 그래서 Deploy CDC infrastructure,
+  Start CDC, Retry CDC는 데이터베이스, 테이블 또는 CDC가 보내는 컬럼의 이름이 그런 캡처 대상 테이블을
+  무엇이든 만들기 전에 거부합니다(*Names over 63 bytes CDC cannot stream*). 캡처에서 제외한 컬럼이나
+  STORED 생성 컬럼은 세지 않습니다. Evaluation과 Schema Conversion은 적재 전에 이를 알려
+  줍니다(`IDENTIFIER_LENGTH`). CDC를 쓰려면 소스에서 이름을 63바이트 이하로 줄이거나, 그 테이블을
+  CDC에서 빼고(위의 쓸 수 있는 토픽 이름이 되지 않는 이름과 같이) 이름을 바꿀 필요가 없는 Full load
+  only로 마이그레이션하세요.
 
 - **버전 0.1.580 이하가 처음 시작한 CDC 스택은 선택한 테이블과 이름이 대소문자만 다른 테이블도
   캡처함.** 그런 스택은 선택한 이름을 대소문자를 구분하지 않고 맞추므로, `shop.users`를 선택하면

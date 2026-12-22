@@ -1,8 +1,9 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""v0.1.597: Start CDC and Retry CDC refuse a captured table whose database, table or a
-column CDC sends has a name over 63 bytes.
+"""v0.1.597: Deploy CDC infrastructure, Start CDC and Retry CDC refuse a captured table whose
+database, table or a column CDC sends has a name over 63 bytes. Deploy refuses it before any
+AWS call, so no billable infrastructure is created for a capture Start CDC would refuse.
 
 Aurora DSQL stores such a name cut to 63 bytes. The CDC sink reads a table's column types by
 the full names (information_schema.columns, bound as varchar), so it finds no row for a long
@@ -271,6 +272,140 @@ def test_a_table_cdc_can_check_goes_on_to_the_connector_config(monkeypatch, inve
         )
     with pytest.raises(_Reached):
         _start_click(monkeypatch, state, jobs, inventory)
+
+
+# ---------------------------------------------------------------------------
+# 2b. Deploy CDC infrastructure: the form holds it, the click refuses before any AWS call
+# ---------------------------------------------------------------------------
+
+# Each kind of long name, and the start of the refusal naming it. The Hangul name is a column:
+# a database or table name in Hangul is refused first as a Kafka topic name.
+_DEPLOY_LONG = {
+    "database": (_table(f"{LS}.orders"), f"{LS}.orders: "),
+    "table": (_table(f"app.{LT}"), f"app.{LT}: "),
+    "column": (_table("app.orders", LC), f"app.orders (column {LC}): "),
+    "hangul_column": (_table("app.orders", LK), f"app.orders (column {LK}): "),
+}
+_DEPLOY_REMEDY = (
+    "Shorten the name on the source to 63 bytes or fewer, or leave the table out of this CDC "
+    f"pipeline and migrate it with Full load only. {_OPEN}"
+)
+_DEPLOY_STARTED = ("Infrastructure deploy started (~5 min).", "positive")
+
+
+def _deploy_click(monkeypatch, state, inventory):
+    """Deploy CDC infrastructure's click (the confirm dialog's Deploy), every AWS step a
+    recording double. Returns ``(toasts, aws, jobs)``: the click's ``(text, type)`` notifies,
+    the AWS steps it reached in order (the deployer seam last), and the job manager."""
+    import asyncio
+
+    import nicegui.run as nrun
+
+    import dsql_migrator.core.cdc_deployer as deployer_mod
+    import dsql_migrator.core.ec2_metadata as ec2_mod
+    from dsql_migrator.core.cdc import MskSeedAdmission
+    from dsql_migrator.core.models import SourceType
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    aws: list = []
+
+    def _step(name, result):
+        def _fn(*_a, **_k):
+            aws.append(name)
+            return result
+
+        return _fn
+
+    async def _io_bound(fn, *a, **k):
+        return fn(*a, **k)
+
+    monkeypatch.setattr(nrun, "io_bound", _io_bound)
+    monkeypatch.setattr(_cdc_ui, "_estimate_cdc_table_rows", _step("source row estimates", None))
+    monkeypatch.setattr(_cdc_ui, "_cdc_infra_prefill", _step("cluster ARN", {
+        "vpc_id": "vpc-0123456789abcdef0", "dsql_cluster_arn": "arn:aws:dsql:us-east-1:1:cluster/c",
+        "connector_subnet_ids": "subnet-a,subnet-b"}))
+    monkeypatch.setattr(_cdc_ui, "_msk_seed_admission", _step("seed admission", MskSeedAdmission()))
+    monkeypatch.setattr(ec2_mod, "build_ec2_client", _step("EC2", object()))
+    monkeypatch.setattr(ec2_mod, "verify_subnet_egress", _step("subnet egress", (True, "")))
+    monkeypatch.setattr(_cdc_ui, "_resolve_cdc_source_secret", _step(
+        "source secret", SimpleNamespace(ok=True, arn="arn:secret", name="sec")))
+    monkeypatch.setattr(deployer_mod, "build_cdc_stack_deployer", _step("deployer", object()))
+    monkeypatch.setattr(_cdc_ui, "_log_cdc_event", lambda *_a, **_k: None)
+    jobs, toasts = _Jobs({}), []
+    session = SimpleNamespace(
+        aws_profile=None, source_secret_id=None,
+        target_config=SimpleNamespace(region="us-east-1"),
+        source_config=SimpleNamespace(source_type=SourceType.MYSQL, database="app", port=3306),
+    )
+    asyncio.run(_cdc_ui._start_cdc_infra_deploy(
+        SimpleNamespace(notify=lambda text="", **k: toasts.append((text, k.get("type")))),
+        state, jobs, lambda: None, inventory=inventory, session=session,
+    ))
+    return toasts, aws, jobs
+
+
+def _deploy_states(names):
+    """CDC only, and Full load + CDC before its load (the early Deploy on Prerequisites)."""
+    from dsql_migrator.ui.data_migration import MigrationType
+
+    from tests.test_g131_table_list_warning import _deploy_ready
+
+    return [_deploy_ready(names), _deploy_ready(names, MigrationType.FULL_LOAD_AND_CDC)]
+
+
+@pytest.mark.parametrize("kind", list(_DEPLOY_LONG))
+def test_deploy_refuses_a_long_name_before_any_aws_call(monkeypatch, kind) -> None:
+    # FAILS WITHOUT THE FIX: the deploy went on to create the MSK cluster (billable, about five
+    # minutes), and only Start CDC then refused the table -- in CDC only with the table picker
+    # locked behind the deployed infrastructure.
+    from dsql_migrator.ui.data_migration._cdc_ui import _deploy_block_notice
+
+    from tests.test_g131_table_list_warning import _render_deploy
+
+    table, fact = _DEPLOY_LONG[kind]
+    inventory = SourceInventory(tables=[table])
+    for state in _deploy_states([table.name]):
+        # The form: Deploy is held, with the refusal as an error notice and as its tooltip.
+        header, body = _deploy_block_notice(state, _Jobs({}), inventory, None)
+        assert header == HEADER
+        assert body.startswith(fact) and body.endswith(_DEPLOY_REMEDY), body
+        ui, notices = _render_deploy(monkeypatch, state, _Jobs({}), inventory)
+        assert ("error", HEADER, body) in notices
+        assert ui.deploy_button().enabled is False
+        # The click: refused before the source is read or any AWS call is made.
+        toasts, aws, jobs = _deploy_click(monkeypatch, state, inventory)
+        assert toasts == [(body, "negative")]
+        assert aws == [] and jobs.submitted == []
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        # 63-byte database, table and column names, ASCII and Hangul.
+        _table(f"{S63}.{S63}", S63, K63),
+        # A long column CDC does not send: Schema Conversion makes it GENERATED.
+        _table("app.orders", LC),
+    ],
+    ids=["63_bytes", "long_generated_column"],
+)
+def test_a_table_cdc_can_check_deploys(monkeypatch, table) -> None:
+    from dsql_migrator.ui.data_migration._cdc_ui import _deploy_block_notice
+
+    inventory = SourceInventory(tables=[table])
+    for state in _deploy_states([table.name]):
+        if table.name == "app.orders":
+            ddl = (
+                f'CREATE TABLE "app"."orders" ("id" INT NOT NULL, "{LC}" SMALLINT '
+                'GENERATED ALWAYS AS ((id * 2)) STORED, PRIMARY KEY ("id"))'
+            )
+            state.set_applied_conversions(
+                {"app.orders": SimpleNamespace(target_ddl=ddl)}, preserve_foreign_keys=True
+            )
+        assert _deploy_block_notice(state, _Jobs({}), inventory, None) is None
+        toasts, aws, jobs = _deploy_click(monkeypatch, state, inventory)
+        assert toasts == [_DEPLOY_STARTED]
+        assert aws[0] == "source row estimates" and aws[-1] == "deployer"
+        assert len(jobs.submitted) == 1
 
 
 # ---------------------------------------------------------------------------

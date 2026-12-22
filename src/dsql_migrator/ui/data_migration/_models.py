@@ -2730,8 +2730,8 @@ def cdc_topic_name_refused(
     )
 
 
-# The notice header of Start CDC's refusal of a captured table with a name over 63 bytes
-# (cdc_long_name_refusal).
+# The notice header of Deploy CDC infrastructure's and Start CDC's refusal of a captured table
+# with a name over 63 bytes (cdc_long_name_refusal).
 CDC_LONG_NAME_HEADER = "Names over 63 bytes CDC cannot stream"
 
 

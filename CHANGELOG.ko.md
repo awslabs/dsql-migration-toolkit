@@ -12,7 +12,7 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 ### 변경
 
 - **페이지 헤더의 Start migration / Re-run migration이 Full Load 대화 상자를 엽니다(CDC only 제외):** 그래서 앞선 대화 상자의 Drop & reload는 취소한 것이라도 넘어오지 않으며, CDC only에서는 컬럼 제외가 관련되어 있거나 나누어 읽은 테이블이 아직 CDC의 재생을 기다리는 동안 실행을 거부합니다.
-- **Start CDC는 CDC가 보내는 이름이 63바이트를 넘는 MySQL 테이블을 거부합니다**(싱크가 그 값을 바꿔 저장할 수 있음): 소스에서 이름을 줄이거나 Full load only를 쓰세요.
+- **Deploy CDC infrastructure와 Start CDC는 CDC가 보내는 이름이 63바이트를 넘는 MySQL 테이블을 거부합니다**(싱크가 그 값을 바꿔 저장할 수 있음): 소스에서 이름을 줄이거나 Full load only를 쓰세요.
 
 ### 수정
 

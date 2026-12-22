@@ -161,12 +161,13 @@ it.
 - **CDC does not stream a MySQL table with a name over 63 bytes.** Aurora DSQL stores a name
   over 63 bytes cut to 63 bytes, and the CDC sink cannot check the values it writes to such a
   table: a value its column cannot hold exactly would be stored changed instead of
-  dead-lettered. So Start CDC and Retry CDC refuse a captured table whose database, table or
-  a column CDC sends has such a name (*Names over 63 bytes CDC cannot stream*); a column
-  excluded from the capture, or a STORED generated column, does not count. Evaluation and
-  Schema Conversion say so before the load (`IDENTIFIER_LENGTH`). For CDC, shorten the names
-  on the source to 63 bytes or fewer, or leave the table out of CDC (as for a name that makes
-  no usable topic name, above) and migrate it with Full load only, which needs no rename.
+  dead-lettered. So Deploy CDC infrastructure, Start CDC and Retry CDC refuse, before
+  anything is created, a captured table whose database, table or a column CDC sends has such
+  a name (*Names over 63 bytes CDC cannot stream*); a column excluded from the capture, or a
+  STORED generated column, does not count. Evaluation and Schema Conversion say so before the
+  load (`IDENTIFIER_LENGTH`). For CDC, shorten the names on the source to 63 bytes or fewer,
+  or leave the table out of CDC (as for a name that makes no usable topic name, above) and
+  migrate it with Full load only, which needs no rename.
 
 - **A CDC stack first started by version 0.1.580 or earlier also captures each table whose
   name differs from a selected one only in letter case.** It matches each selected name
