@@ -223,7 +223,8 @@ def test_an_overlong_name_that_collides_with_nothing_reads_as_advice_consistentl
     (concern,) = [c for c in _item(report, "app.t").concerns if c.rule_id == "IDENTIFIER_LENGTH"]
     assert concern.is_advisory
     assert "No rename is needed" in concern.risk  # the converter's text no longer says rename
-    assert concern.recommendation.startswith("Optional")
+    # Optional for Full load only; Start CDC refuses a table with a long column (v0.1.597).
+    assert concern.recommendation.startswith("For a migration with CDC, shorten the names")
 
 
 # --- BYTEA_KEY / TooManyIndexes on PostgreSQL ------------------------------------------

@@ -805,7 +805,7 @@
         {
           "classification": "MANUAL",
           "kind": "RECOMMENDATION",
-          "message": "PostgreSQL/Aurora DSQL limit identifiers to 63 bytes (MySQL allows 64 characters, and UTF-8 uses more bytes). This table has a table name over 63 bytes (xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxa) that DSQL silently truncates. No rename is needed to migrate: Aurora DSQL stores the shortened name(s), and SQL that uses the full name is shortened the same way (a shortened table, view or source index name that collides with another relation is reported separately; an index name a primary-key strategy generates is not checked). Rename on the source if the names must match exactly."
+          "message": "PostgreSQL/Aurora DSQL limit identifiers to 63 bytes (MySQL allows 64 characters, and UTF-8 uses more bytes). This table has a table name over 63 bytes (xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxa) that DSQL silently truncates. No rename is needed for Full Load: Aurora DSQL stores the shortened name(s), and SQL that uses the full name is shortened the same way (a shortened table, view or source index name that collides with another relation is reported separately; an index name a primary-key strategy generates is not checked). CDC cannot stream the table, though: the CDC sink cannot check the values it writes to it, so Start CDC refuses it (a long column left out of CDC does not count). For a migration with CDC, shorten the names on the source to 63 bytes or fewer, or migrate the table with Full load only."
         },
         {
           "classification": "UNSUPPORTED",
@@ -840,7 +840,7 @@
         {
           "classification": "MANUAL",
           "kind": "RECOMMENDATION",
-          "message": "PostgreSQL/Aurora DSQL limit identifiers to 63 bytes (MySQL allows 64 characters, and UTF-8 uses more bytes). This table has a table name over 63 bytes (xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb) that DSQL silently truncates. No rename is needed to migrate: Aurora DSQL stores the shortened name(s), and SQL that uses the full name is shortened the same way (a shortened table, view or source index name that collides with another relation is reported separately; an index name a primary-key strategy generates is not checked). Rename on the source if the names must match exactly."
+          "message": "PostgreSQL/Aurora DSQL limit identifiers to 63 bytes (MySQL allows 64 characters, and UTF-8 uses more bytes). This table has a table name over 63 bytes (xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxb) that DSQL silently truncates. No rename is needed for Full Load: Aurora DSQL stores the shortened name(s), and SQL that uses the full name is shortened the same way (a shortened table, view or source index name that collides with another relation is reported separately; an index name a primary-key strategy generates is not checked). CDC cannot stream the table, though: the CDC sink cannot check the values it writes to it, so Start CDC refuses it (a long column left out of CDC does not count). For a migration with CDC, shorten the names on the source to 63 bytes or fewer, or migrate the table with Full load only."
         },
         {
           "classification": "UNSUPPORTED",

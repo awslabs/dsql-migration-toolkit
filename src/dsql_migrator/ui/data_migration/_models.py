@@ -2765,8 +2765,8 @@ def cdc_long_name_refusal(found: "Sequence[tuple[str, Sequence[str]]]") -> "Opti
         f"{listed}: a database, table or column name over 63 bytes. Aurora DSQL stores such a "
         "name cut to 63 bytes, and the CDC sink cannot check the values it writes to "
         f"{'this table' if one else 'these tables'}: a value its column cannot hold exactly "
-        "(a TINYINT(1) other than 0 or 1, digits beyond a DECIMAL's scale) would be stored "
-        "changed instead of dead-lettered. Shorten the name on the source to 63 bytes or "
+        "(digits beyond a DECIMAL's scale, or a fraction for an integer column) would be "
+        "stored changed instead of dead-lettered. Shorten the name on the source to 63 bytes or "
         f"fewer, or leave {'the table' if one else 'them'} out of this CDC pipeline and "
         f"migrate {'it' if one else 'them'} with Full load only."
     )

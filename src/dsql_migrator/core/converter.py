@@ -7608,6 +7608,13 @@ IDENTIFIER_COLLISION_REMEDY = (
     "write the source column names."
 )
 
+# What to do about a database, table or column name over 63 bytes for CDC, which cannot
+# stream such a table (Start CDC refuses it), shown by both steps.
+IDENTIFIER_LENGTH_CDC_REMEDY = (
+    "For a migration with CDC, shorten the names on the source to 63 bytes or fewer, or "
+    "migrate the table with Full load only."
+)
+
 
 def _identifier_length_warning(
     table: TableDef,
@@ -7623,7 +7630,9 @@ def _identifier_length_warning(
     more than once") — a hard failure the conversion screen otherwise gave no hint of.
     The TABLE name and (when the source qualified name carries one) the SCHEMA segment are
     checked too: a table/schema identifier over 63 bytes is likewise truncated by DSQL,
-    which can silently collide with another table/schema sharing the first 63 bytes.
+    which can silently collide with another table/schema sharing the first 63 bytes. A long
+    database, table or column name also keeps the table out of CDC (Start CDC refuses it), so
+    the note says so; an index name does not matter to CDC.
 
     ``generated_index_names`` are index names the CONVERSION itself synthesises (the
     COMPOSITE_KEY uniqueness index, ``ux_<table>_<pk cols>``, which concatenates the table
@@ -7676,6 +7685,9 @@ def _identifier_length_warning(
         and not over_schema
     ):
         return None
+    # Start CDC refuses a table whose database, table or a column CDC sends has a name over
+    # 63 bytes; an index name does not matter to CDC.
+    cdc_refused = bool(over_columns or over_table or over_schema)
     parts: list[str] = []
     if collisions:
         parts.append(
@@ -7715,12 +7727,18 @@ def _identifier_length_warning(
             + (
                 IDENTIFIER_COLLISION_REMEDY
                 if collisions
-                else "No rename is needed to migrate: Aurora DSQL stores the shortened "
-                "name(s), and SQL that uses the full name is shortened the same way (a "
-                "shortened table, view or source index name that collides with another "
-                "relation is reported separately; an index name a primary-key strategy "
-                "generates is not checked). Rename on the source if the names must match "
-                "exactly."
+                else f"No rename is needed {'for Full Load' if cdc_refused else 'to migrate'}: "
+                "Aurora DSQL stores the shortened name(s), and SQL that uses the full name is "
+                "shortened the same way (a shortened table, view or source index name that "
+                "collides with another relation is reported separately; an index name a "
+                "primary-key strategy generates is not checked). "
+                + (
+                    "CDC cannot stream the table, though: the CDC sink cannot check the "
+                    "values it writes to it, so Start CDC refuses it (a long column left out "
+                    "of CDC does not count). " + IDENTIFIER_LENGTH_CDC_REMEDY
+                    if cdc_refused
+                    else "Rename on the source if the names must match exactly."
+                )
             )
         ),
     )

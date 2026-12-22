@@ -1841,6 +1841,7 @@ class IdentifierLengthRule(Rule):
     def evaluate(self, inventory: SourceInventory) -> list[Finding]:
         from dsql_migrator.core.converter import (
             IDENTIFIER_COLLISION_REMEDY,
+            IDENTIFIER_LENGTH_CDC_REMEDY,
             _identifier_length_warning,
             index_renames,
         )
@@ -1862,6 +1863,11 @@ class IdentifierLengthRule(Rule):
                     recommendation=(
                         IDENTIFIER_COLLISION_REMEDY
                         if collides
+                        # A long database, table or column name: Start CDC refuses the table.
+                        else IDENTIFIER_LENGTH_CDC_REMEDY
+                        + " With Full load only, shorten them only if they must match "
+                        "exactly on the target."
+                        if IDENTIFIER_LENGTH_CDC_REMEDY in note.message
                         else "Optional: shorten the names on the source if they must match "
                         "exactly on the target."
                     ),

@@ -7,12 +7,13 @@ column CDC sends has a name over 63 bytes.
 Aurora DSQL stores such a name cut to 63 bytes. The CDC sink reads a table's column types by
 the full names (information_schema.columns, bound as varchar), so it finds no row for a long
 database or table name and no entry for a long column name, and then writes the table's
-values unchecked: a value the column cannot hold exactly (a TINYINT(1) other than 0 or 1
-into boolean, digits beyond a DECIMAL's scale) is stored changed instead of dead-lettered.
+values unchecked: a value the column cannot hold exactly (digits beyond a DECIMAL's scale,
+or a fraction for an integer column) is stored changed instead of dead-lettered.
 Now that the Full Load and CDC checks find such a table, Start CDC would otherwise reach
 that silent path. A column CDC does not send (excluded, or a STORED generated column) does
 not count. MySQL allows 64-character names (a 22-syllable Hangul name is 66 bytes);
-PostgreSQL's are never over 63 bytes.
+PostgreSQL's are never over 63 bytes. Evaluation and Schema Conversion say so before the
+load (the IDENTIFIER_LENGTH note); a long index name alone does not matter to CDC.
 
 Doubles only: no AWS, no source, no Aurora DSQL.
 """
@@ -126,11 +127,14 @@ def test_the_refusal_names_the_tables_the_fact_and_the_remedy() -> None:
     assert one == (
         f"app.orders (column {LC}): a database, table or column name over 63 bytes. Aurora "
         "DSQL stores such a name cut to 63 bytes, and the CDC sink cannot check the values it "
-        "writes to this table: a value its column cannot hold exactly (a TINYINT(1) other "
-        "than 0 or 1, digits beyond a DECIMAL's scale) would be stored changed instead of "
-        "dead-lettered. Shorten the name on the source to 63 bytes or fewer, or leave the "
-        "table out of this CDC pipeline and migrate it with Full load only."
+        "writes to this table: a value its column cannot hold exactly (digits beyond a "
+        "DECIMAL's scale, or a fraction for an integer column) would be stored changed "
+        "instead of dead-lettered. Shorten the name on the source to 63 bytes or fewer, or "
+        "leave the table out of this CDC pipeline and migrate it with Full load only."
     )
+    # A TINYINT(1) other than 0 or 1 is not given as an example: the sink binds it unchanged
+    # whatever its catalog read finds, so Aurora DSQL refuses it and the row is dead-lettered.
+    assert "TINYINT" not in one
     many = cdc_long_name_refusal(
         [(f"app.t{i}", []) for i in range(6)] + [("app.orders", [LC, LK])]
     )
@@ -267,3 +271,65 @@ def test_a_table_cdc_can_check_goes_on_to_the_connector_config(monkeypatch, inve
         )
     with pytest.raises(_Reached):
         _start_click(monkeypatch, state, jobs, inventory)
+
+
+# ---------------------------------------------------------------------------
+# 3. Evaluation and Schema Conversion say it before the load
+# ---------------------------------------------------------------------------
+
+
+def _identifier_length(table: TableDef):
+    """The IDENTIFIER_LENGTH finding of Evaluation and the note Schema Conversion shows on
+    ``table``."""
+    from dsql_migrator.core.assessor import IdentifierLengthRule
+    from dsql_migrator.core.converter import SchemaConverter
+
+    (finding,) = IdentifierLengthRule().evaluate(SourceInventory(tables=[table]))
+    (converted,) = SchemaConverter().convert(SourceInventory(tables=[table])).tables
+    (note,) = [w for w in converted.warnings if w.message.startswith("PostgreSQL/Aurora DSQL")]
+    return finding, note
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        _table(f"{LS}.orders"),
+        _table(f"app.{LT}"),
+        _table("app.orders", LC),
+        _table("app.items", LK),
+    ],
+    ids=["database", "table", "column", "hangul_column"],
+)
+def test_evaluation_and_schema_conversion_say_start_cdc_refuses_the_table(table) -> None:
+    # FAILS WITHOUT THE FIX: both read "No rename is needed to migrate" and "Optional", and a
+    # Full load + CDC migration first learnt otherwise at Start CDC, after the Full Load.
+    from dsql_migrator.core.converter import IDENTIFIER_LENGTH_CDC_REMEDY
+
+    finding, note = _identifier_length(table)
+    assert finding.risk == note.message
+    assert "No rename is needed for Full Load" in note.message
+    assert "so Start CDC refuses it (a long column left out of CDC does not count)" in (
+        note.message
+    )
+    assert note.message.endswith(IDENTIFIER_LENGTH_CDC_REMEDY)
+    assert IDENTIFIER_LENGTH_CDC_REMEDY == (
+        "For a migration with CDC, shorten the names on the source to 63 bytes or fewer, or "
+        "migrate the table with Full load only."
+    )
+    assert finding.recommendation == (
+        IDENTIFIER_LENGTH_CDC_REMEDY
+        + " With Full load only, shorten them only if they must match exactly on the target."
+    )
+    # Still advice: a Full load only migration needs no rename.
+    assert finding.classification.name == "MANUAL"
+
+
+def test_a_long_index_name_alone_says_nothing_about_cdc() -> None:
+    from dsql_migrator.core.models import IndexDef
+
+    table = _table("app.orders", "flag")
+    table.indexes = [IndexDef(name=LC, columns=["flag"])]
+    finding, note = _identifier_length(table)
+    assert "CDC" not in note.message
+    assert "No rename is needed to migrate" in note.message
+    assert finding.recommendation.startswith("Optional: shorten the names on the source")
