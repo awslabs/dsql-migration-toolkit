@@ -98,6 +98,10 @@ def source_connect():
             connect_timeout=15,
         )
         conn.autocommit = True
+        # MIN/MAX of a time key as text: a Python time cannot hold 24:00:00 (it raised).
+        from dsql_migrator.core.target_connection import load_times_as_text
+
+        load_times_as_text(conn)
         return conn
     return pymysql.connect(
         host=HOST, port=PORT, user=USER, password=pw,
@@ -111,13 +115,16 @@ def target_connect():
         sys.exit(2)
     # Imported lazily so the script still parses without the package installed.
     from dsql_migrator.core.models import TargetConnectionConfig
-    from dsql_migrator.core.target_connection import DsqlConnector
+    from dsql_migrator.core.target_connection import DsqlConnector, load_times_as_text
 
     cfg = TargetConnectionConfig(
         cluster_endpoint=TARGET_ENDPOINT, region=TARGET_REGION,
         database=TARGET_DATABASE, username=TARGET_USERNAME,
     )
-    return DsqlConnector(cfg, aws_profile=os.environ.get("AWS_PROFILE")).connect()
+    conn = DsqlConnector(cfg, aws_profile=os.environ.get("AWS_PROFILE")).connect()
+    # As on a PostgreSQL source: Aurora DSQL's time holds 24:00:00 too.
+    load_times_as_text(conn)
+    return conn
 
 
 # --------------------------------------------------------------------------- #

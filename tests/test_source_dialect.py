@@ -1540,8 +1540,13 @@ def test_postgres_reads_date_time_as_text_so_out_of_range_values_do_not_kill_the
         'CAST("c" AS text) AS "c"'
     ), pg_type
 
-    # A time-of-day column has no such range problem, so it must NOT be cast needlessly.
-    assert d.select_column_sql(ColumnDef(name="c", mysql_type="time")) == '"c"'
+    # A time of day has the same problem at its end: '24:00:00' is a PostgreSQL time that
+    # datetime.time cannot hold, so it is read as text too (test_pg_time_end_of_day.py).
+    assert d.select_column_sql(ColumnDef(name="c", mysql_type="time")) == (
+        'CAST("c" AS text) AS "c"'
+    )
+    # An integer or a text column is still read as it is.
+    assert d.select_column_sql(ColumnDef(name="c", mysql_type="integer")) == '"c"'
 
 
 def test_postgres_row_estimate_sums_a_partitioned_parents_leaves() -> None:

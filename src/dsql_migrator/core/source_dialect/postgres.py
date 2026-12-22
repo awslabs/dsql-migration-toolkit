@@ -120,8 +120,9 @@ def _reads_as_text(type_string: str) -> bool:
       a ``datetime.timedelta``, which CANNOT hold months/years -- it silently collapses
       ``1 mon`` -> 30 days / ``1 year`` -> 365 days, and raises under a non-default
       ``IntervalStyle``;
-    - the date/time types (below), and the network types ``inet`` / ``cidr`` /
-      ``macaddr`` / ``macaddr8``, whose text suits a native and a text target alike.
+    - the date/time types and the times of day (below), and the network types ``inet`` /
+      ``cidr`` / ``macaddr`` / ``macaddr8``, whose text suits a native and a text target
+      alike.
     Reading these as their exact source text (``CAST(col AS text)``) and binding that text
     to the identical target column as an unknown-typed literal (oid 0, which the server
     re-parses) is faithful for all of them -- the same path MySQL's JSON text uses.
@@ -139,6 +140,17 @@ def _reads_as_text(type_string: str) -> bool:
     # session already pins ISO DateStyle + UTC so the text is unambiguous and re-parses
     # into the identical value on the target.
     if base in ("date", "timestamp", "timestamptz") or base.startswith("timestamp"):
+        return True
+    # A time of day too (``time``, ``timetz``, with or without a precision): PostgreSQL's
+    # ``time`` holds ``24:00:00``, the end of a day, which psycopg's ``datetime.time``
+    # loader refuses on the READ ("can't parse time '24:00:00': hour must be in 0..23", a
+    # ``timetz`` likewise) -- one such value failed the whole table the same way. Aurora
+    # DSQL stores it and takes the text as an untyped parameter (both live-verified), so
+    # the text read keeps it exactly; a time key's text cursor binds back to its type. Not
+    # an array of them: its target is jsonb, read through to_jsonb (_pg_read_expression).
+    if (base in ("time", "timetz") or base.startswith("time ")) and not str(
+        type_string
+    ).strip().endswith("]"):
         return True
     # The network types, whatever the target type. Aurora DSQL has them natively since
     # v0.1.592, while a table created by an earlier version holds them as text -- and both

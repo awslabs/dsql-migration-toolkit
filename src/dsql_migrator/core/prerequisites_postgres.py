@@ -253,10 +253,13 @@ def classify_uncarryable_cdc_column(
 
     Deliberately silent on the DATA-DEPENDENT losses, which no catalog read can see: a
     date/timestamp/timestamptz array element outside years 0001..9999 (incl. +/-infinity),
-    ``time '24:00:00'``, a NaN element in an otherwise-fine ``numeric(p,s)[]``, and a
-    multi-dimensional value (``attndims`` is only the DECLARED dimensionality and
-    PostgreSQL enforces it in neither direction -- see
-    ``_PG_CDC_UNCARRYABLE_COLUMNS_SQL``).
+    a ``time '24:00:00'`` array element, a NaN element in an otherwise-fine
+    ``numeric(p,s)[]``, and a multi-dimensional value (``attndims`` is only the DECLARED
+    dimensionality and PostgreSQL enforces it in neither direction -- see
+    ``_PG_CDC_UNCARRYABLE_COLUMNS_SQL``). A scalar ``time '24:00:00'`` is carried (Debezium
+    sends 86,400,000,000 microseconds, which the sink writes as 24:00:00), but a scalar
+    ``timetz '24:00:00+00'`` arrives as ``00:00:00+00``: Debezium 2.7's parser resolves the
+    hour 24 to the next midnight before the sink sees it.
     """
     if element_domain:
         return UNCARRYABLE_COLUMN_ARRIVES_NULL

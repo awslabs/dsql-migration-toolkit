@@ -117,6 +117,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime
+from datetime import time as time_of_day
 from decimal import Decimal
 from enum import Enum
 from queue import Empty, Full, Queue
@@ -141,11 +142,13 @@ from dsql_migrator.core.occ import (
     with_occ_retry,
 )
 from dsql_migrator.core.target_connection import (
+    TIME_OID,
     DsqlConnector,
     _safe_close,
     is_dropped_connection,
     is_server_unavailable,
     is_transient_connection_error,
+    load_times_as_text,
 )
 from dsql_migrator.core.target_introspector import read_primary_key_index_name
 
@@ -1106,6 +1109,15 @@ _BPCHAR_OID = 1042
 _INET_OID = 869
 _CIDR_OID = 650
 
+# time keys, by the same type report. Full Load reads a PostgreSQL time as TEXT
+# (source_dialect/postgres._reads_as_text) -- psycopg's ``datetime.time`` cannot hold
+# ``24:00:00`` -- so the SELECT reads the target's keys back as text too
+# (target_connection.load_times_as_text), where loading one as a Python time raised
+# DataError on the client and failed the batch. A MySQL source's TIME key still arrives as
+# a Python time (its 24:00:00 as that text), and the server's text trims a fraction's
+# trailing zeros, so both sides compare as (hour, minute, second, microsecond).
+_TIME_TEXT_RE = re.compile(r"(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?")
+
 
 def _key_parameter(value: object) -> object:
     """A key value as the SELECT-filter binds it: a whole ``Decimal`` as an ``int``.
@@ -1124,7 +1136,8 @@ def _key_parameter(value: object) -> object:
 
 def _normalize_key(values: tuple, description: object) -> tuple:
     """Make a key tuple comparable across the wire's padding rules (see :data:`_BPCHAR_OID`)
-    and the network types' text and native forms (see :data:`_INET_OID`)."""
+    and the text and native forms of the network types (see :data:`_INET_OID`) and of a
+    time (see :data:`_TIME_TEXT_RE`)."""
     columns = tuple(description or ())
     if not columns or len(columns) != len(values):
         return values
@@ -1144,6 +1157,13 @@ def _normalize_key_value(value: object, type_code: object) -> object:
             return parse(value)  # type: ignore[arg-type]
         except (TypeError, ValueError):
             return value
+    if type_code == TIME_OID:
+        if isinstance(value, time_of_day) and value.tzinfo is None:
+            return (value.hour, value.minute, value.second, value.microsecond)
+        match = _TIME_TEXT_RE.fullmatch(value) if isinstance(value, str) else None
+        if match is not None:
+            hour, minute, second, fraction = match.groups()
+            return (int(hour), int(minute), int(second), int((fraction or "").ljust(6, "0")))
     return value
 
 
@@ -2219,6 +2239,8 @@ class BatchedImporter:
         for _attempt in range(max_attempts):
             with pool.lease() as connection:
                 cursor = connection.cursor()
+                # A time key comes back as text: a Python time cannot hold 24:00:00.
+                load_times_as_text(cursor)
                 insert_cursor = None
                 try:
                     cursor.execute(select_sql, select_params)

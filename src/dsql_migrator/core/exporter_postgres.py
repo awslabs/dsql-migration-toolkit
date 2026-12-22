@@ -16,8 +16,10 @@ timedelta->time, ``BIT`` bytes->int). The session is pinned to UTC
 
 The types whose native psycopg round trip is NOT faithful -- ``json``/``jsonb`` (parsed to
 a Python dict, losing a JSON literal ``null`` and paying a ``json.loads``/``json.dumps``
-round trip) and ``interval`` (loaded as a ``datetime.timedelta``, which collapses
-months/years) -- are handled UPSTREAM on the READ, not here:
+round trip), ``interval`` (loaded as a ``datetime.timedelta``, which collapses
+months/years) and the date/time types, whose Python types cannot hold every value
+PostgreSQL stores (``infinity``, a year past 9999, a ``time`` of ``24:00:00``) -- are
+handled UPSTREAM on the READ, not here:
 ``PostgresSourceDialect.select_column_sql`` reads them via ``CAST(col AS text)`` so they
 stream as their exact source text (a ``str``), which binds to the identical target column
 as an unknown-typed literal (oid 0, the same path MySQL's JSON text uses) and the server
