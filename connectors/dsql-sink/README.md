@@ -134,15 +134,18 @@ handling DSQL's constraints directly:
 - **The column a `22001` / `22003` refused (plugin v59)** — Aurora DSQL's
   "numeric field overflow", "integer out of range" and "value too long for type
   character varying(n)" name no column (and report only the first of several).
-  The dead letter of such a row now names every column that cannot hold its
-  value, right after the server's message and before ` | pk:`, in the Full
-  Load's note format (`[column: "amount" numeric(18,6)]`), which the CDC step's
-  schema-drift banner lists. `ValueRange` is a port of `core/value_range.py`;
+  The dead letter of such a row now names each column that cannot hold its
+  value (the first six, as many as the banner shows, which also keeps ` | pk:`
+  inside the 2,000 characters the control plane keeps), right after the server's
+  message and before ` | pk:`, in the Full Load's note format
+  (`[column: "amount" numeric(18,6)]`), which the CDC step's schema-drift
+  banner lists. `ValueRange` is a port of `core/value_range.py`;
   both evaluate the same verdict table (`value_range_contract.tsv`, kept
   byte-identical in `src/test/resources/` and `tests/fixtures/`). The column
   types come from one `information_schema.columns` read per table, run only on
-  this dead-letter path after the row's rollback and cached 10 minutes (60 s
-  after a failed read); it is tried once and fails open (no note, the row is
+  this dead-letter path after the row's rollback and cached 30 s, so a table
+  recreated wider is not named with its old type (60 s after a failed read);
+  it is tried once and fails open (no note, the row is
   dead-lettered as before). A delete, any other SQLSTATE and a column whose
   name holds a `|` get no note.
 - **≤ 3,000 rows / transaction** — small idempotent batches (`Batches` +

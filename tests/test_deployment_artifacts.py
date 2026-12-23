@@ -2940,6 +2940,10 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
         "unfit column named in the dead letter": (
             "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"unfitColumnNote"
         ),
+        # ...naming the first six, so " | pk:" stays inside the 2,000 characters kept.
+        "unfit column note capped": (
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"UNFIT_NOTE_MAX_COLUMNS"
+        ),
         # v58: a string for an inet, cidr, macaddr or macaddr8 column is bound untyped
         # (Types.OTHER), so Aurora DSQL parses it as the column's type; bound as varchar every
         # insert and update was rejected (42804) and every delete keyed on one (42883). The

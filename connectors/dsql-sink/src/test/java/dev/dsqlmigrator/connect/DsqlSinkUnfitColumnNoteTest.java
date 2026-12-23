@@ -465,13 +465,91 @@ class DsqlSinkUnfitColumnNoteTest {
     java.util.Collections.sort(deadLettered);
     assertEquals(List.of(1L, 2L, 3L, 4L, 5L, 6L), deadLettered);
     assertEquals(Map.of("app.prices", 1, "app.other", 1), task.reads);
-    // Read again once its entry is older than ValueFit.TTL_NANOS, not before.
-    task.now += ValueFit.TTL_NANOS - 1;
+    // Read again once its entry is older than ValueFit.RECHECK_BEFORE_REFUSE_NANOS, not
+    // before: every use of it names a refused row.
+    task.now += ValueFit.RECHECK_BEFORE_REFUSE_NANOS - 1;
     task.put(List.of(insert(7, "1E+16", 1L, "ab")));
     assertEquals(1, task.reads.get("app.prices"));
     task.now += 1;
     task.put(List.of(insert(8, "1E+16", 1L, "ab")));
     assertEquals(2, task.reads.get("app.prices"));
+  }
+
+  @Test
+  void aTableRecreatedWiderIsReadAgainBeforeItsNextNote() throws Exception {
+    // FAILS WITHOUT THE FIX: the types read for the first dead letter were kept 10 minutes,
+    // so after the runbook's remedy (recreate the table wider, rename it into place) the
+    // next note still named "amount" numeric(10,2), a type the column no longer has.
+    FakeDsql dsql = new FakeDsql();
+    List<Object[]> narrow =
+        List.of(
+            new Object[] {"id", "bigint", null, 64, 0},
+            new Object[] {"amount", "numeric", null, 10, 2},
+            new Object[] {"qty", "integer", null, 32, 0});
+    List<Object[]> wide =
+        List.of(
+            new Object[] {"id", "bigint", null, 64, 0},
+            new Object[] {"amount", "numeric", null, 20, 2},
+            new Object[] {"qty", "integer", null, 32, 0});
+    dsql.catalog.put("app.prices", narrow);
+    Task task = task(dsql, new Reporter());
+    List<String> cols = List.of("id", "amount", "qty");
+    BigDecimal billion = new BigDecimal("1000000000.00");
+    ChangeEvent first =
+        ChangeEvent.insert(
+            "app.prices", cols, Arrays.asList(1L, billion, 3L), List.of("id"), List.of(1L), 0L);
+    assertEquals(" [column: \"amount\" numeric(10,2)]", task.unfitColumnNote(first, "22003"));
+
+    dsql.catalog.put("app.prices", wide);
+    task.now += java.util.concurrent.TimeUnit.MINUTES.toNanos(5);
+    ChangeEvent second =
+        ChangeEvent.insert(
+            "app.prices", cols, Arrays.asList(2L, billion, 3_000_000_000L), List.of("id"),
+            List.of(2L), 0L);
+    assertEquals(" [column: \"qty\" integer]", task.unfitColumnNote(second, "22003"));
+    assertEquals(Map.of("app.prices", 2), task.reads);
+  }
+
+  @Test
+  void aRowWithManyColumnsThatCannotHoldTheirValuesNamesTheFirstSix() throws Exception {
+    // FAILS WITHOUT THE FIX: every such column was named, so 46 of them made a note of about
+    // 2,000 characters, and the control plane keeps the first 2,000 of a reason: the note's
+    // closing "]" and " | pk:" were cut off, and the banner named no column at all. The banner
+    // names six per group, so the note names the first six.
+    FakeDsql dsql = new FakeDsql();
+    List<Object[]> catalog = new ArrayList<>();
+    List<String> cols = new ArrayList<>();
+    List<Object> vals = new ArrayList<>();
+    catalog.add(new Object[] {"id", "bigint", null, 64, 0});
+    cols.add("id");
+    vals.add(1L);
+    for (int i = 0; i < 46; i++) {
+      String name = String.format("column_name_%03d", i);
+      catalog.add(new Object[] {name, "character varying", 255, null, null});
+      cols.add(name);
+      vals.add("x".repeat(256));
+    }
+    dsql.catalog.put("app.wide", catalog);
+    Task task = task(dsql, new Reporter());
+    ChangeEvent row = ChangeEvent.insert("app.wide", cols, vals, List.of("id"), List.of(1L), 0L);
+
+    StringBuilder expected = new StringBuilder(" [columns: ");
+    for (int i = 0; i < 6; i++) {
+      expected.append(i > 0 ? ", " : "")
+          .append(String.format("\"column_name_%03d\" character varying(255)", i));
+    }
+    assertEquals(expected.append(']').toString(), task.unfitColumnNote(row, "22001"));
+
+    // A '|' in a column past the sixth, which the note does not name, does not cost the note.
+    catalog.add(new Object[] {"z | pk: x", "character varying", 255, null, null});
+    List<String> withPipe = new ArrayList<>(cols);
+    withPipe.add("z | pk: x");
+    List<Object> pipeVals = new ArrayList<>(vals);
+    pipeVals.add("x".repeat(256));
+    dsql.catalog.put("app.pipe", catalog);
+    ChangeEvent piped =
+        ChangeEvent.insert("app.pipe", withPipe, pipeVals, List.of("id"), List.of(1L), 0L);
+    assertEquals(expected.toString(), task.unfitColumnNote(piped, "22001"));
   }
 
   // --- It never costs the dead letter ---------------------------------------------------------

@@ -126,9 +126,9 @@ import software.amazon.awssdk.services.cloudwatch.model.StandardUnit;
  *
  * <p><b>The column a 22001 / 22003 refused (plugin v59).</b> Aurora DSQL's "value too long for
  * type character varying(n)", "numeric field overflow" and "integer out of range" name no column.
- * Once such a row is dead-lettered, its reason names every column that cannot hold its value
- * ({@link #unfitColumnNote}, judged by {@link ValueRange} from one catalog read per table, in one
- * attempt that fails open). Nothing changes on the write path.
+ * Once such a row is dead-lettered, its reason names each column that cannot hold its value, up
+ * to six ({@link #unfitColumnNote}, judged by {@link ValueRange} from one catalog read per table,
+ * in one attempt that fails open). Nothing changes on the write path.
  *
  * <p><b>Drift cool-down (per table).</b> A source DDL the target lacks (an added column, a
  * changed type or key, a dropped table), or a value sent for a column the target generates,
@@ -220,12 +220,18 @@ public class DsqlSinkTask extends SinkTask {
 
   // What each column of a table can hold (ValueRange), read only for a row Aurora DSQL refused
   // with 22001 / 22003, so its dead letter names the column (unfitColumnNote): one read per
-  // table per ValueFit.TTL_NANOS (ValueFit.UNKNOWN_RETRY_NANOS when it could not be read),
-  // dropped with targetTypes. Never read in the steady state. In memory, per task.
+  // table per ValueFit.RECHECK_BEFORE_REFUSE_NANOS (ValueFit.UNKNOWN_RETRY_NANOS when it could
+  // not be read), dropped with targetTypes. Never read in the steady state. In memory, per
+  // task.
   private record ColumnRanges(
       Map<String, ValueRange.ColumnRange> ranges, long loadedAt, long lifeNanos) {}
 
   private final Map<String, ColumnRanges> columnRanges = new HashMap<>();
+
+  // How many columns one such note names at most: the CDC step's banner names six per group
+  // (ui/data_migration/_cdc_status.py _VALUE_FIT_COLUMN_LIMIT), and a longer note could push
+  // " | pk:" out of the 2,000 characters the control plane keeps (core/cdc_dlq.py).
+  static final int UNFIT_NOTE_MAX_COLUMNS = 6;
 
   // Re-keyed tables whose records are keyed on the SOURCE primary key (target.key.columns):
   // {schema.table: the Aurora DSQL composite primary-key columns}. Empty = every record is
@@ -1748,8 +1754,9 @@ public class DsqlSinkTask extends SinkTask {
 
   /**
    * What a {@code 22001} or {@code 22003} rejection of {@code event}'s own statement adds to its
-   * dead-letter reason: every column whose value its Aurora DSQL column cannot hold, with its
-   * type ({@link ValueRange#note}: {@code  [column: "amount" numeric(18,6)]}), or {@code ""}.
+   * dead-letter reason: each column whose value its Aurora DSQL column cannot hold (the first
+   * six), with its type ({@link ValueRange#note}: {@code  [column: "amount" numeric(18,6)]}), or
+   * {@code ""}.
    * Aurora DSQL's "numeric field overflow", "integer out of range" and "value too long for type
    * character varying(n)" never name the column, and name only the first of several (measured
    * live). Names and types only, never a value (Property 7). Package-private for tests.
@@ -1760,6 +1767,12 @@ public class DsqlSinkTask extends SinkTask {
    * turned into a redelivery. {@code ""} for a delete, any other SQLSTATE, a value no rule
    * proves out of range, and a named column holding a {@code '|'} (the reason's section
    * separator, which the control plane splits on).
+   *
+   * <p>It names the first {@link #UNFIT_NOTE_MAX_COLUMNS}, in column order: the CDC step's
+   * banner names no more per group, and the control plane keeps only the first 2,000
+   * characters of a reason, so a longer note would push its own closing {@code ']'} and the
+   * {@code " | pk:"} after it out of that window (six names of 63 bytes, quotes doubled, with
+   * the longest type still leave them well inside it).
    */
   String unfitColumnNote(ChangeEvent event, String sqlState) {
     if (event.isDelete()
@@ -1773,6 +1786,9 @@ public class DsqlSinkTask extends SinkTask {
         return "";
       }
       List<ValueRange.Unfit> unfit = ValueRange.unfitColumns(event, ranges, sqlState);
+      if (unfit.size() > UNFIT_NOTE_MAX_COLUMNS) {
+        unfit = unfit.subList(0, UNFIT_NOTE_MAX_COLUMNS);
+      }
       for (ValueRange.Unfit u : unfit) {
         if (u.column().indexOf('|') >= 0) {
           return "";
@@ -1787,7 +1803,11 @@ public class DsqlSinkTask extends SinkTask {
   /**
    * The column ranges of {@code table}, from this task's cache or read once
    * ({@link #readColumnRanges}); empty when they are unknown. Read again after
-   * {@link ValueFit#TTL_NANOS}, or {@link ValueFit#UNKNOWN_RETRY_NANOS} after a failed read.
+   * {@link ValueFit#RECHECK_BEFORE_REFUSE_NANOS}, or {@link ValueFit#UNKNOWN_RETRY_NANOS}
+   * after a failed read. Every use names the columns of a row Aurora DSQL just refused, as
+   * {@link #valueFitRefusal} re-reads before it refuses: a table recreated wider out of band
+   * (the recreate runbook) must not be named with the type it no longer has. At most one read
+   * per table per 30 s, on the dead-letter path only.
    */
   private Map<String, ValueRange.ColumnRange> columnRanges(String table) {
     long now = nanoTime();
@@ -1799,7 +1819,7 @@ public class DsqlSinkTask extends SinkTask {
     ColumnRanges fresh =
         loaded == null
             ? new ColumnRanges(Map.of(), now, ValueFit.UNKNOWN_RETRY_NANOS)
-            : new ColumnRanges(Map.copyOf(loaded), now, ValueFit.TTL_NANOS);
+            : new ColumnRanges(Map.copyOf(loaded), now, ValueFit.RECHECK_BEFORE_REFUSE_NANOS);
     columnRanges.put(table, fresh);
     return fresh.ranges();
   }

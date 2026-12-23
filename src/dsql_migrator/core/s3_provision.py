@@ -1006,16 +1006,18 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 # v59 (the column a 22001 / 22003 refused): the sink ZIP's CONTENT changed --
 #   * a row Aurora DSQL refuses with 22003 ("numeric field overflow", "integer out of range")
 #     or 22001 ("value too long for type character varying(n)"), messages that name no column
-#     (and, with two such values in a row, report only the first), is dead-lettered with every
-#     column that cannot hold its value named right after the server's message and before
-#     " | pk:", in the Full Load's note format (core/value_range.py unfit_column_note:
-#     [column: "amount" numeric(18,6)]), which core/cdc_dlq.value_fit_columns_from_reason reads
-#     so the schema-drift banner lists the column and its type. The rules are a Java port of
-#     core/value_range.py (ValueRange; the shared verdict table is
-#     tests/fixtures/value_range_contract.tsv). The column types come from a new
-#     information_schema.columns read (ValueRange.CATALOG_SQL, with character_maximum_length)
-#     that runs only on that dead-letter path, after the row's rollback: once per table per 10
-#     minutes, in one attempt that fails open (no note; never retried, never a redelivery). A
+#     (and, with two such values in a row, report only the first), is dead-lettered with each
+#     column that cannot hold its value (the first six: the banner's own cap, which also keeps
+#     " | pk:" inside the 2,000 characters the control plane keeps) named right after the
+#     server's message and before " | pk:", in the Full Load's note format (core/value_range.py
+#     unfit_column_note: [column: "amount" numeric(18,6)]), which
+#     core/cdc_dlq.value_fit_columns_from_reason reads so the schema-drift banner lists the
+#     column and its type. The rules are a Java port of core/value_range.py (ValueRange; the
+#     shared verdict table is tests/fixtures/value_range_contract.tsv). The column types come
+#     from a new information_schema.columns read (ValueRange.CATALOG_SQL, with
+#     character_maximum_length) that runs only on that dead-letter path, after the row's
+#     rollback: once per table per 30 s (a table recreated wider is not named with its old
+#     type), in one attempt that fails open (no note; never retried, never a redelivery). A
 #     note-shaped server message is defused first, as the Full Load does. A delete, any other
 #     SQLSTATE and a named column whose name holds a '|' get no note.
 #   No config key, template property or Start CDC change; the steady-state write path, the

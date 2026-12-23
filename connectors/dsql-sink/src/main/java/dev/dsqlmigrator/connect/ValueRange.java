@@ -30,9 +30,9 @@ import java.util.regex.Pattern;
  * {@code char(n)} with {@code 22001} "value too long for type character varying(n)". Neither
  * names the column, and with two such values in one row only the first is reported (measured
  * live). So once a row has been refused, the sink judges each of its values against the
- * table's column types and names every column that cannot hold its value, in a note the
- * control plane reads ({@code [column: "amount" numeric(18,6)]}). Names and types only, never a
- * value (Property 7).
+ * table's column types and names each column that cannot hold its value (the first six), in a
+ * note the control plane reads ({@code [column: "amount" numeric(18,6)]}). Names and types only,
+ * never a value (Property 7).
  *
  * <p>The rules, as Aurora DSQL applies them (measured live): a number into {@code numeric(p,s)}
  * is rounded half away from zero to {@code s} places and must then be below {@code 10^(p-s)};

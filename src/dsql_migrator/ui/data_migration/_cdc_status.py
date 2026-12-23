@@ -2668,7 +2668,8 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
     refusal's ``"<column> <type>"`` (and each one the column note of a 22001 / 22003 names,
     sink plugin v59+), the column a NULL-sent 23502 named, the column a 23502
     proves was not sent, a 23514's constraint, the unique index a 23505 names. Other kinds
-    carry none.
+    carry none. A value-fit group also keeps apart the names the sink's own refusals gave
+    (``sink_columns``, under a cap of its own of the same size), which its "why" is chosen by.
 
     INCREMENTAL: the CDC poll and the AI tool call this every few seconds over an uncapped,
     append-only log, so the fold is memoized on ``migration_state._cdc_drift_summary_cache``
@@ -2685,6 +2686,7 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
     )
     from dsql_migrator.core.cdc_dlq import (
         check_constraint_from_reason,
+        value_fit_column_from_reason,
         value_fit_columns_from_reason,
     )
     from dsql_migrator.core.models import SchemaDriftSummary
@@ -2695,22 +2697,24 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
         return []
     counts: dict[tuple[str, str], int] = {}
     names: dict[tuple[str, str], list[str]] = {}
+    sink_names: dict[tuple[str, str], list[str]] = {}
     codes: dict[tuple[str, str], set[str]] = {}
     start = 0
     cache = getattr(migration_state, "_cdc_drift_summary_cache", None)
     if (
         isinstance(cache, tuple)
-        and len(cache) == 7
+        and len(cache) == 8
         and cache[0] == log_key
         and 0 < cache[1] <= total
         and records[cache[1] - 1] is cache[2]
     ):
         if cache[1] == total:
-            return list(cache[6])
+            return list(cache[7])
         # Copy-then-extend: a reader holding the stored tuple keeps a consistent view.
         counts = dict(cache[3])
         names = {key: list(value) for key, value in cache[4].items()}
         codes = {key: set(value) for key, value in cache[5].items()}
+        sink_names = {key: list(value) for key, value in cache[6].items()}
         start = cache[1]
     for index in range(start, total):
         record = records[index]
@@ -2723,16 +2727,24 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
         counts[key] = counts.get(key, 0) + 1
         codes.setdefault(key, set()).add(str(code).strip().upper())
         seen = names.setdefault(key, [])
+        if kind is SchemaDriftKind.VALUE_DOES_NOT_FIT:
+            # The sink's own refusal names one column; Aurora DSQL's 22001 / 22003 (sink
+            # plugin v59+) every column that cannot hold its value. The sink's are also kept
+            # apart, under their own cap: the group's "why" is chosen by them alone.
+            own = sink_names.setdefault(key, [])
+            if len(seen) >= _VALUE_FIT_COLUMN_LIMIT and len(own) >= _VALUE_FIT_COLUMN_LIMIT:
+                continue  # both caps are reached: no more parsing for this group
+            sink = value_fit_column_from_reason(message)
+            if sink is not None and sink not in own and len(own) < _VALUE_FIT_COLUMN_LIMIT:
+                own.append(sink)
+            for named in (sink,) if sink is not None else value_fit_columns_from_reason(message):
+                if named not in seen and len(seen) < _VALUE_FIT_COLUMN_LIMIT:
+                    seen.append(named)
+            continue
         if len(seen) >= _VALUE_FIT_COLUMN_LIMIT:
             continue  # the per-group cap is reached: no more parsing for this group
         name = None
-        if kind is SchemaDriftKind.VALUE_DOES_NOT_FIT:
-            # The sink's own refusal names one column; Aurora DSQL's 22001 / 22003 (sink
-            # plugin v59+) every column that cannot hold its value.
-            for named in value_fit_columns_from_reason(message):
-                if named not in seen and len(seen) < _VALUE_FIT_COLUMN_LIMIT:
-                    seen.append(named)
-        elif kind in (SchemaDriftKind.DROP_COLUMN, SchemaDriftKind.NULLABILITY_CHANGE):
+        if kind in (SchemaDriftKind.DROP_COLUMN, SchemaDriftKind.NULLABILITY_CHANGE):
             column, sent = not_null_evidence(message)
             # A drop-column group names the column only when the record PROVES it was not
             # sent; an evidence-free one names none rather than guessing.
@@ -2751,12 +2763,13 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
             count=count,
             columns=list(names.get((table, kind), ())),
             codes=sorted(codes.get((table, kind), ())),
+            sink_columns=list(sink_names.get((table, kind), ())),
         )
         for (table, kind), count in sorted(counts.items())
     )
     try:
         migration_state._cdc_drift_summary_cache = (
-            log_key, total, records[total - 1], counts, names, codes, result
+            log_key, total, records[total - 1], counts, names, codes, sink_names, result
         )
     except Exception:  # noqa: BLE001 - caching is best-effort; correctness unaffected
         pass
