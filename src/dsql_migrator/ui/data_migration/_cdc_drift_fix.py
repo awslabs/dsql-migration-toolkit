@@ -219,7 +219,9 @@ _VALUE_FIT_TIME_WHY = (
 
 
 def _value_fit_times_only(group) -> bool:
-    """Whether every column a value-fit group names is a time column (a TIME duration)."""
+    """Whether every column the SINK's own value-fit refusals name is a time column (a TIME
+    duration). The column note of an Aurora DSQL 22001 / 22003 (``columns``, not
+    ``sink_columns``) never counts: those columns are not the sink's refusal."""
 
     def _is_time(name: str) -> bool:
         lowered = name.lower()
@@ -228,7 +230,7 @@ def _value_fit_times_only(group) -> bool:
         head, sep, tail = lowered.rpartition(" time(")
         return bool(head and sep) and tail.endswith(")") and tail[:-1].isdigit()
 
-    columns = [str(c) for c in (getattr(group, "columns", None) or ())]
+    columns = [str(c) for c in (getattr(group, "sink_columns", None) or ())]
     return bool(columns) and all(_is_time(c) for c in columns)
 
 

@@ -443,10 +443,17 @@ def test_the_older_plugin_advisory_says_the_redeploy_streams_them(monkeypatch) -
         "(Start CDC refuses a table that has one), until you Delete CDC infrastructure and "
         "deploy it again, which registers v58. The Delete confirmation says what deleting also "
         "removes.")
-    # A plugin that streams them gets the advisory as before, without the clause.
+    # A plugin that streams them gets the advisory as before, without the clause. DELIBERATE
+    # sink plugin v59 update: v59 changed only dead-letter text, so a v58 stack gets an info
+    # notice instead (test_sink_plugin_v59_unfit_column_note); a bump that changes what the
+    # sink writes keeps this warning.
+    from dsql_migrator.core import cdc
+
     state.set_cdc_deployed_plugin_version("v58")
-    monkeypatch.setattr(s3_provision, "PLUGIN_VERSION", "v59")
+    monkeypatch.setattr(s3_provision, "PLUGIN_VERSION", "v60")
+    monkeypatch.setattr(cdc, "BUNDLED_WRITES_MIN_PLUGIN_VERSION", "v60")
     (hit,) = _card(state, monkeypatch)
+    assert hit["tone"] == "warning"
     assert "inet" not in hit["body"]
     assert "do not reach this pipeline until you Delete CDC infrastructure" in hit["body"]
 

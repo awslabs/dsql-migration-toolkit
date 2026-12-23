@@ -2929,6 +2929,21 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
     # A marker a shaded dependency also holds proves nothing blob-wide, so it is looked for
     # in the class that owns it.
     class_markers = {
+        # v59: a row Aurora DSQL refuses with 22003 (a number outside its column's range) or
+        # 22001 (a string longer than its varchar(n) / char(n)) -- which name no column -- is
+        # dead-lettered with the column named: ValueRange judges the row's values against the
+        # table's column ranges, read once per table on the dead-letter path only.
+        "value-range catalog read": (
+            "dev/dsqlmigrator/connect/ValueRange.class", b"character_maximum_length"
+        ),
+        "value-range note": ("dev/dsqlmigrator/connect/ValueRange.class", b" [columns: "),
+        "unfit column named in the dead letter": (
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"unfitColumnNote"
+        ),
+        # ...naming the first six, so " | pk:" stays inside the 2,000 characters kept.
+        "unfit column note capped": (
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"UNFIT_NOTE_MAX_COLUMNS"
+        ),
         # v58: a string for an inet, cidr, macaddr or macaddr8 column is bound untyped
         # (Types.OTHER), so Aurora DSQL parses it as the column's type; bound as varchar every
         # insert and update was rejected (42804) and every delete keyed on one (42883). The
@@ -3608,9 +3623,9 @@ def test_plugin_v52_history_records_the_g22_rebuild() -> None:
     source = pathlib.Path(__file__).resolve().parents[1] / "src" / "dsql_migrator" / "core"
     text = (source / "s3_provision.py").read_text(encoding="utf-8")
     history = " ".join(text.replace("#", " ").split())
-    # v55 A7, v56 T1, v57 dotted table names, v58 network-address types (s3_provision's
-    # history lists every bump).
-    assert 'PLUGIN_VERSION = "v58"' in text
+    # v55 A7, v56 T1, v57 dotted table names, v58 network-address types, v59 the column a
+    # 22001 / 22003 refused (s3_provision's history lists every bump).
+    assert 'PLUGIN_VERSION = "v59"' in text
     assert "rebuilt in place (G22" in history
     assert "XX000" in history
     # G22 also changed paths other than XX000 (a failed error-path rollback drops the

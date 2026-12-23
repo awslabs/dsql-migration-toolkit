@@ -42,6 +42,7 @@ from dsql_migrator.core.cdc import (
     classify_schema_drift,
 )
 from dsql_migrator.core.models import CdcDlqLedgerEntry
+from dsql_migrator.core.value_range import UNFIT_VALUE_SQLSTATES, unfit_columns_from_reason
 
 # One regex handles both the "Quarantined record to DLQ (...)" and the
 # "Dropping unapplicable record (...) ..." forms: the ``)`` before the colon is
@@ -167,6 +168,30 @@ def value_fit_column_from_reason(message: Optional[str]) -> Optional[str]:
     if match is None:
         return None
     return f"{match.group('column')} {match.group('type').strip()}"
+
+
+def value_fit_columns_from_reason(message: Optional[str]) -> "tuple[str, ...]":
+    """Every ``"<column> <type>"`` a value-does-not-fit dead letter names, in order. Pure.
+
+    The sink's own refusal names one (:func:`value_fit_column_from_reason`). Aurora DSQL's own
+    22001 / 22003 names none, so sink plugin v59 and later append the Full Load's note
+    (``[column: "amount" numeric(18,6)]``, core.value_range) right after the server's message,
+    before ``" | pk:"``. It is read only there -- at the end of the reason's first ``" | "``
+    section, in a record whose SQLSTATE is 22001 or 22003 -- so a note-shaped text anywhere
+    else (the primary key, the SQL template, another SQLSTATE's message) is never read. ``()``
+    for a record that names none (an older sink, an unreadable catalog), so the banner lists
+    no column rather than a guess.
+    """
+    single = value_fit_column_from_reason(message)
+    if single is not None:
+        return (single,)
+    if not message:
+        return ()
+    code = _SQLSTATE.search(message)
+    if code is None or code.group("state") not in UNFIT_VALUE_SQLSTATES:
+        return ()
+    head = message.split(" | ", 1)[0]
+    return tuple(f"{name} {type_sql}" for name, type_sql in unfit_columns_from_reason(head))
 
 
 # The constraint a 23514 names: the sink appends the server's constraint field as

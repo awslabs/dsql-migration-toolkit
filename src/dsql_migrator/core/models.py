@@ -1805,12 +1805,17 @@ class SchemaDriftSummary(BaseModel):
     kind: str = Field(min_length=1)
     count: int = Field(ge=1)
     # Value-free identifiers the group's reasons name (bounded, first-seen order), per kind:
-    # ``value-does-not-fit`` the ``"<column> <type>"`` the sink's refusal named;
+    # ``value-does-not-fit`` the ``"<column> <type>"`` the sink's refusal named and each one
+    # the column note of a 22001 / 22003 named (sink plugin v59+);
     # ``nullability-change`` the column sent as NULL; ``drop-column`` the column ONLY when the
     # record proves it was not sent; ``check-violation`` the constraint name;
     # ``unique-conflict`` the unique index the 23505 named. Other kinds: none.
     # Never a value.
     columns: list[str] = Field(default_factory=list)
+    # ``value-does-not-fit`` only: the ``"<column> <type>"`` the sink's OWN refusals named
+    # (bounded, first-seen order), never a 22001 / 22003 note's, so the banner explains the
+    # sink's refusal (a MySQL TIME duration, or a boolean / rounded number) by its own columns.
+    sink_columns: list[str] = Field(default_factory=list)
     # The distinct normalized codes in the group, sorted (e.g. ``["22003",
     # "VALUE_DOES_NOT_FIT"]``), so the banner can say whether Aurora DSQL rejected the value
     # or the sink refused it first.

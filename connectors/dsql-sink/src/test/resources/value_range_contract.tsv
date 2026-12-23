@@ -1,0 +1,91 @@
+# The value-range verdict table shared by the CDC sink (connectors/dsql-sink ValueRange,
+# ValueRangeTest) and the Full Load (core/value_range.py, tests/test_value_range_contract.py):
+# which value of a row Aurora DSQL refused with 22003 / 22001 its column cannot hold. Byte-
+# identical copy at connectors/dsql-sink/src/test/resources/value_range_contract.tsv.
+# Tab-separated; '-' is NULL. data_type, character_maximum_length, numeric_precision and
+# numeric_scale are what information_schema.columns reports for the target column; sqlstate is
+# the refusal's; value_kind is int | decimal | double | string; in a string, \uXXXX and
+# \UXXXXXXXX stand for one character (so trailing spaces and emoji survive any editor);
+# expected is fit, or out and the type the note names. Verdicts follow Aurora DSQL as measured
+# live on 2026-12-23.
+data_type	character_maximum_length	numeric_precision	numeric_scale	sqlstate	value_kind	value	expected
+numeric	-	-	-	22003	decimal	1E+100	out numeric(18,6)
+numeric	-	18	6	22003	decimal	1E+100	out numeric(18,6)
+numeric	-	18	6	22003	decimal	-1E+100	out numeric(18,6)
+numeric	-	18	6	22003	decimal	999999999999.9999995	out numeric(18,6)
+numeric	-	18	6	22003	decimal	-999999999999.9999995	out numeric(18,6)
+numeric	-	18	6	22003	decimal	999999999999.9999994	fit
+numeric	-	18	6	22003	decimal	999999999999.999999	fit
+numeric	-	18	6	22003	decimal	1000000000000	out numeric(18,6)
+numeric	-	18	6	22003	decimal	123456789012345678901234567890.123456789	out numeric(18,6)
+numeric	-	18	6	22003	decimal	0.0000001	fit
+numeric	-	18	6	22003	decimal	0	fit
+numeric	-	18	6	22003	decimal	1E+999999999	out numeric(18,6)
+numeric	-	18	6	22003	decimal	1E-999999999	fit
+numeric	-	18	6	22003	int	1000000000000	out numeric(18,6)
+numeric	-	18	6	22003	int	999999999999	fit
+numeric	-	18	6	22003	double	1e100	out numeric(18,6)
+numeric	-	18	6	22003	double	999999999999.0	fit
+numeric	-	18	6	22003	double	NaN	fit
+numeric	-	18	6	22003	double	-Infinity	out numeric(18,6)
+numeric	-	10	2	22003	decimal	99999999.995	out numeric(10,2)
+numeric	-	10	2	22003	decimal	-99999999.995	out numeric(10,2)
+numeric	-	10	2	22003	decimal	99999999.994	fit
+numeric	-	10	2	22003	decimal	12345678.995	fit
+numeric	-	10	2	22003	double	99999999.995	out numeric(10,2)
+numeric	-	10	2	22003	double	-99999999.995	out numeric(10,2)
+numeric	-	10	2	22003	double	99999999.994	fit
+numeric	-	10	2	22003	double	99999999.99499999	out numeric(10,2)
+numeric	-	3	2	22003	double	9.995	out numeric(3,2)
+numeric	-	3	2	22003	double	9.994	fit
+numeric	-	10	2	22003	double	Infinity	out numeric(10,2)
+numeric	-	10	2	22003	double	NaN	fit
+numeric	-	3	5	22003	decimal	0.00999	fit
+numeric	-	3	5	22003	decimal	0.01	out numeric(3,5)
+numeric	-	3	0	22003	decimal	999.4	fit
+numeric	-	3	0	22003	decimal	999.5	out numeric(3,0)
+integer	-	32	0	22003	int	2147483648	out integer
+integer	-	32	0	22003	int	2147483647	fit
+integer	-	32	0	22003	int	-2147483648	fit
+integer	-	32	0	22003	int	-2147483649	out integer
+integer	-	32	0	22003	decimal	2147483647.5	out integer
+integer	-	32	0	22003	decimal	2147483647.4	fit
+integer	-	32	0	22003	decimal	-2147483648.5	out integer
+integer	-	32	0	22003	double	2147483647.5	out integer
+integer	-	32	0	22003	double	2147483646.5	fit
+integer	-	32	0	22003	double	2147483645.5	fit
+integer	-	32	0	22003	double	-2147483648.5	fit
+integer	-	32	0	22003	double	NaN	out integer
+integer	-	32	0	22003	double	Infinity	out integer
+integer	-	32	0	22003	double	-Infinity	out integer
+smallint	-	16	0	22003	int	32768	out smallint
+smallint	-	16	0	22003	int	32767	fit
+smallint	-	16	0	22003	int	-32769	out smallint
+smallint	-	16	0	22003	double	32767.5	out smallint
+smallint	-	16	0	22003	double	32766.5	fit
+smallint	-	16	0	22003	double	-32768.5	fit
+smallint	-	16	0	22003	decimal	-32768.5	out smallint
+bigint	-	64	0	22003	int	9223372036854775807	fit
+bigint	-	64	0	22003	int	-9223372036854775808	fit
+bigint	-	64	0	22003	int	9223372036854775808	out bigint
+bigint	-	64	0	22003	decimal	9223372036854775808	out bigint
+bigint	-	64	0	22003	decimal	1E+999999999	out bigint
+bigint	-	64	0	22003	double	9223372036854775807	out bigint
+character varying	5	-	-	22001	string	abcdef	out character varying(5)
+character varying	5	-	-	22001	string	abcde	fit
+character varying	5	-	-	22001	string	abcde\u0020\u0020\u0020	fit
+character varying	5	-	-	22001	string	abcde\u0020\u0020x	out character varying(5)
+character varying	5	-	-	22001	string	abcde\u0020\u0009	out character varying(5)
+character varying	5	-	-	22001	string	\U0001F600\U0001F600\U0001F600	fit
+character varying	5	-	-	22001	string	\U0001F600\U0001F600\U0001F600\U0001F600\U0001F600	fit
+character varying	5	-	-	22001	string	\U0001F600\U0001F600\U0001F600\U0001F600\U0001F600\U0001F600	out character varying(5)
+character varying	3	-	-	22001	string	ab\u00e9	fit
+character	5	-	-	22001	string	abcdef	out character(5)
+character	5	-	-	22001	string	abcde\u0020\u0020\u0020	fit
+numeric	-	18	6	22001	decimal	1E+100	fit
+integer	-	32	0	22001	int	2147483648	fit
+character varying	5	-	-	22003	string	abcdef	fit
+integer	-	32	0	54000	int	2147483648	fit
+character varying	-	-	-	22001	string	abcdef	fit
+text	-	-	-	22001	string	abcdef	fit
+numeric	-	10	65534	22003	decimal	1E+100	fit

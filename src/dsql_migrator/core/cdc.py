@@ -2192,6 +2192,11 @@ NETWORK_TYPE_MIN_PLUGIN_VERSION = "v58"
 # The Aurora DSQL column types that version binds untyped, as the target catalog
 # (information_schema data_type) and the applied DDL (parse_target_column_types) spell them.
 NETWORK_COLUMN_TYPES = frozenset({"inet", "cidr", "macaddr", "macaddr8"})
+# The oldest sink plugin version that writes every change as the bundled one does: the bumps
+# after it changed only the text of a dead letter (v59: a 22001 / 22003 dead letter names the
+# column), so a stack deployed with it needs no redeploy (:func:`plugin_writes_as_bundled`).
+# Move it to the bundled version with any bump that changes what the sink writes.
+BUNDLED_WRITES_MIN_PLUGIN_VERSION = "v58"
 
 
 def is_network_column_type(spelled: object) -> bool:
@@ -2249,6 +2254,17 @@ def plugin_streams_network_types(plugin_version: object) -> bool:
     (:func:`network_type_plugin_refusal`). Pure.
     """
     return _plugin_at_least(plugin_version, NETWORK_TYPE_MIN_PLUGIN_VERSION)
+
+
+def plugin_writes_as_bundled(plugin_version: object) -> bool:
+    """Does a stack whose ``PluginVersion`` parameter is ``plugin_version`` write every change
+    the way this version's bundled sink does?
+
+    ``v<N>`` with N at least :data:`BUNDLED_WRITES_MIN_PLUGIN_VERSION`'s: what changed since
+    only adds detail to dead-letter reasons, so redeploying such a stack is optional.
+    ``None``, ``""`` and any other shape are ``False``. Pure.
+    """
+    return _plugin_at_least(plugin_version, BUNDLED_WRITES_MIN_PLUGIN_VERSION)
 
 
 def plugin_version_is_older(deployed: object, bundled: object) -> bool:
