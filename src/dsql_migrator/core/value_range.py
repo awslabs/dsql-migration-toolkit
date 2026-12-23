@@ -31,7 +31,8 @@ TOO_LONG_SQLSTATE = "22001"
 UNFIT_VALUE_SQLSTATES = frozenset({OUT_OF_RANGE_SQLSTATE, TOO_LONG_SQLSTATE})
 
 # Aurora DSQL stores a numeric declared without precision and scale as numeric(18,6) (the
-# documented default, live: 1e100 into such a column reads "precision 18, scale 6").
+# documented default; live 2026-12-23: information_schema.columns reports it as precision 18,
+# scale 6, and 1e100 into it reads "precision 18, scale 6"). NULL is kept as the same default.
 _DEFAULT_NUMERIC = (18, 6)
 _DSQL_MAX_SCALE = 1000
 _INTEGRAL_RANGES = {
@@ -102,9 +103,8 @@ def column_range(
     return None
 
 
-# A value fits, does not fit, or cannot be judged with certainty (MAYBE): an infinity in a
-# numeric column, whose Aurora DSQL behaviour the documentation does not settle.
-_FITS, _OUT, _MAYBE = "fits", "out", "maybe"
+# A value fits its column or does not.
+_FITS, _OUT = "fits", "out"
 
 
 def _as_decimal(value: object) -> Optional[Decimal]:
@@ -138,15 +138,15 @@ def _numeric_fit(value: Decimal, precision: int, scale: int) -> str:
     """PostgreSQL's numeric(p,s) check, which Aurora DSQL's DETAIL quotes: rounded half away
     from zero to ``scale`` places, the value must be under 10^(p-s) in absolute value.
 
-    NaN fits any numeric (PostgreSQL; Aurora DSQL's CDC record format documents NaN for its
-    numeric columns). PostgreSQL refuses +/-Infinity in a numeric with a precision -- every
-    Aurora DSQL numeric has one -- but that documentation lists +/-Infinity for numeric too,
-    so an infinity is only a MAYBE.
+    NaN fits any numeric, and +/-Infinity fits none: Aurora DSQL stores 'NaN' in a
+    numeric(18,6) (and in an unconstrained numeric, which it keeps as numeric(18,6)) and
+    refuses 'Infinity' and '-Infinity' there with 22003 "numeric field overflow" (measured
+    live, 2026-12-23), as PostgreSQL does for a numeric with a precision.
     """
     if value.is_nan():
         return _FITS
     if value.is_infinite():
-        return _MAYBE
+        return _OUT
     if value.is_zero():
         return _FITS
     limit = precision - scale
@@ -239,8 +239,6 @@ def unfit_columns(
     ``sqlstate`` picks the columns judged: ``22003`` the numeric and integer ones, ``22001``
     the character ones; any other code names none. ``ranges`` is keyed by the name the
     catalog stores (63 bytes at most); ``columns`` gives the order (the row's by default).
-    A non-finite number whose fit is uncertain is named only when no other value of the row
-    is out of range, as it then is the one the error can be about.
     """
     code = str(sqlstate or "").strip().upper()
     if code == OUT_OF_RANGE_SQLSTATE:
@@ -250,7 +248,6 @@ def unfit_columns(
     else:
         return ()
     out: list[tuple[str, str]] = []
-    maybe: list[tuple[str, str]] = []
     for name in columns if columns is not None else tuple(row):
         value = row.get(name)
         if value is None:
@@ -261,9 +258,7 @@ def unfit_columns(
         verdict = _fit(value, spec)
         if verdict == _OUT:
             out.append((name, spec.type_sql))
-        elif verdict == _MAYBE:
-            maybe.append((name, spec.type_sql))
-    return tuple(out or maybe)
+    return tuple(out)
 
 
 # ---------------------------------------------------------------------------

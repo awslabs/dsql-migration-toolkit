@@ -331,15 +331,18 @@ def test_the_integer_rule(type_name, value, out) -> None:
     assert named == ((("v", type_name),) if out else ())
 
 
-def test_an_infinity_is_named_only_when_nothing_else_is_out_of_range() -> None:
-    # PostgreSQL refuses +/-Infinity in any numeric with a precision; Aurora DSQL's docs do
-    # not settle it, so an infinity is the culprit only when it is the only candidate.
+def test_an_infinity_never_fits_a_numeric_and_a_nan_always_does() -> None:
+    # Measured live on Aurora DSQL (2026-12-23): a numeric(18,6) -- and an unconstrained
+    # numeric, kept as numeric(18,6) -- stores 'NaN' and refuses 'Infinity' / '-Infinity'
+    # with 22003 "numeric field overflow".
     specs = {"a": _N186, "b": _N186, "i": column_range("integer")}
     inf = Decimal("Infinity")
     assert unfit_columns({"a": inf, "b": Decimal("1")}, specs, "22003") == (
         ("a", "numeric(18,6)"),)
-    assert unfit_columns({"a": inf, "b": Decimal("1E+20")}, specs, "22003") == (
-        ("b", "numeric(18,6)"),)
+    assert unfit_columns({"a": -inf, "b": Decimal("1E+20")}, specs, "22003") == (
+        ("a", "numeric(18,6)"), ("b", "numeric(18,6)"))
+    assert unfit_columns({"a": float("-inf")}, specs, "22003") == (("a", "numeric(18,6)"),)
+    assert unfit_columns({"a": Decimal("NaN"), "b": float("nan")}, specs, "22003") == ()
     # A numeric NaN or infinity for an integer column is 0A000, never this 22003.
     assert unfit_columns({"i": Decimal("NaN"), "b": Decimal("1")}, specs, "22003") == ()
     assert unfit_columns({"i": Decimal("-Infinity")}, specs, "22003") == ()
