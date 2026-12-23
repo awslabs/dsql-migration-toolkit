@@ -2192,11 +2192,22 @@ NETWORK_TYPE_MIN_PLUGIN_VERSION = "v58"
 # The Aurora DSQL column types that version binds untyped, as the target catalog
 # (information_schema data_type) and the applied DDL (parse_target_column_types) spell them.
 NETWORK_COLUMN_TYPES = frozenset({"inet", "cidr", "macaddr", "macaddr8"})
-# The oldest sink plugin version that writes every change as the bundled one does: the bumps
-# after it changed only the text of a dead letter (v59: a 22001 / 22003 dead letter names the
-# column), so a stack deployed with it needs no redeploy (:func:`plugin_writes_as_bundled`).
-# Move it to the bundled version with any bump that changes what the sink writes.
-BUNDLED_WRITES_MIN_PLUGIN_VERSION = "v58"
+# The sink plugin bumps from the newest one that changed what the sink writes up to the
+# bundled one, oldest first, with what a stack deployed with the version before each misses.
+# ``None``: the bump changed what the sink writes, so the CDC step's older-plugin notice warns
+# such a stack. A text: the bump changed only the text of a dead letter, which is all such a
+# stack misses (the notice says so, in these words, and that no action is needed). Add a row
+# with every core.s3_provision PLUGIN_VERSION bump: a test fails until the last row is that
+# version, and until then the notice warns every older stack, as for a bump that changed what
+# the sink writes.
+SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
+    ("v58", None),  # binds an inet, cidr, macaddr or macaddr8 value untyped
+    ("v59", "a dead letter for a value its Aurora DSQL column cannot hold names the column"),
+)
+# The oldest sink plugin version that writes every change as the bundled one does: the newest
+# bump above that changed what the sink writes, so a stack deployed with it or later needs no
+# redeploy (:func:`plugin_writes_as_bundled`).
+BUNDLED_WRITES_MIN_PLUGIN_VERSION = [v for v, text in SINK_PLUGIN_BUMPS if text is None][-1]
 
 
 def is_network_column_type(spelled: object) -> bool:
@@ -2265,6 +2276,23 @@ def plugin_writes_as_bundled(plugin_version: object) -> bool:
     ``None``, ``""`` and any other shape are ``False``. Pure.
     """
     return _plugin_at_least(plugin_version, BUNDLED_WRITES_MIN_PLUGIN_VERSION)
+
+
+def dead_letter_changes_since(plugin_version: object, bundled: object) -> "tuple[str, ...]":
+    """What a stack on sink plugin ``plugin_version`` misses against ``bundled`` (both
+    ``v<N>``) when every bump after it up to ``bundled`` changed only the text of a dead
+    letter: each bump's words in :data:`SINK_PLUGIN_BUMPS`, oldest first. ``()`` when a bump
+    in between changed what the sink writes or has no row (the older-plugin notice then
+    warns), when ``plugin_version`` is not older, and for any other shape. Pure."""
+    found = _PLUGIN_VERSION_RE.fullmatch(str(plugin_version or "").strip())
+    ours = _PLUGIN_VERSION_RE.fullmatch(str(bundled or "").strip())
+    if not (found and ours):
+        return ()
+    texts = dict(SINK_PLUGIN_BUMPS)
+    changes = tuple(
+        texts.get(f"v{n}") for n in range(int(found.group(1)) + 1, int(ours.group(1)) + 1)
+    )
+    return changes if changes and all(changes) else ()
 
 
 def plugin_version_is_older(deployed: object, bundled: object) -> bool:
