@@ -5,6 +5,42 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 このプロジェクトの主要な変更点はすべてここに記録されます。本プロジェクトは
 [セマンティックバージョニング(semver)](https://semver.org/)に従います(バグ修正はパッチリリース)。
 
+## v0.1.599
+
+v0.1.598 の実環境での実行で見つかった 6 件のバグ (Query Converter、PostgreSQL ソースの Full Load、隔離行の列、レポートのエクスポート) を修正し、Aurora DSQL が拒否する文を Query Converter がより多く指摘するリリースです。
+
+### 修正
+
+- **Query Converter、MySQL の DDL: 列の型を Schema Conversion と同じように書きます。** そのため `BIGINT UNSIGNED` は sqlglot の `UBIGINT` ではなく `DECIMAL(20, 0)` になり、Schema Conversion が指摘する型は Review needed です。
+- **Query Converter、PostgreSQL の DDL: 配列の列は Schema Conversion の注記付きで `jsonb` になります。** Aurora DSQL は配列の列型を拒否します。
+- **Query Converter、`ALTER TABLE`:** `ADD COLUMN` が受け付けない制約、`NOT VALID` のない `ADD CONSTRAINT`、`ADD PRIMARY KEY` は Review needed で、MySQL の `COMMENT` は捨てずに注記します。
+- **Query Converter: `MERGE` とデータを書き込む `WITH` は DML なので、Test on target は実行しません。** Aurora DSQL には `MERGE` がないため、`MERGE` は Review needed です。
+- **Query Converter: 読めなかった PostgreSQL の文も、書かれたまま対象でテストできます。** ロールバックするトランザクション内の通常の `EXPLAIN` で実行し、`>>=` と `<<=` を読み、メッセージに端末の制御コードが混ざりません。
+- **Query Converter、PostgreSQL の DDL: `serial` や identity の列は、Schema Conversion と同じく `BIGINT GENERATED ... AS IDENTITY (CACHE 65536)` と書きます。** 書かれたままとしてしか読めない `ALTER TABLE` にも列の注記が付きます。
+- **Query Converter: Aurora DSQL が拒否する文をさらに Review needed とします:** `TRUNCATE`、一時テーブル、`CREATE TABLE ... AS` / `SELECT ... INTO`、マテリアライズドビュー、`CACHE` が 1 でも 65536 以上でもないシーケンス、`SET NOT NULL`、MySQL の `DROP INDEX ... ON` (`DROP INDEX` と書きます)、`DROP FOREIGN KEY` (`DROP CONSTRAINT` と書きます)、`DROP PRIMARY KEY`、`RENAME INDEX`、インデックスの可視性。
+- **Query Converter: `CREATE INDEX ASYNC` は書かれたとおりに変換され、シーケンスの `NO CYCLE` が `CYCLE` にならず、`ALTER COLUMN ... SET STATISTICS` に `DROP DEFAULT` が付かなくなりました。**
+- **Test on target は、Aurora DSQL に接続できなかったとき、文が拒否されたとは言わず、接続できなかったと示します。**
+- **PostgreSQL ソースの `time` や `timetz` の値 `24:00:00` で、そのテーブルの Full Load が失敗しなくなりました。**
+- **PostgreSQL ソースで再実行やリトライしたバッチが、ロード済みの `date`、`timestamp`、`time` のキーを認識します。** 重複キーで失敗しません。
+- **Aurora DSQL の列に収まらない数値や文字列のために隔離された行は、その列の名前を示し、** Exclude column & reload がその列をあらかじめ入力します。
+- **Schema Conversion の Export report は、一方の形式を作っている間や作った直後に押されたもう一方の形式のクリックを捨てず、** 続けて作ります。
+- **実環境でのテスト:** ローカルの UI で、MySQL 8.0 と PostgreSQL 16 のソースから Aurora DSQL まで、Schema Conversion、Full Load、Validation、Query Converter の Test on target を実行しました。
+
+### 既知の問題
+
+- **PostgreSQL の CDC では、`timetz` の値 `24:00:00+00` は `00:00:00+00` として届きます。**
+- **引き続き:** v0.1.597 の既知の問題はすべて残っています。
+
+### ドキュメント
+
+- **マニュアルの更新:** §2.3、§13.7。
+
+### アップグレードの注意
+
+- **アプリスタック: イメージのみの更新で、IAM の変更はありません** (実行中のジョブは先に終えるか止めてください)。単一 EC2 ホストでこのリリースが動くのは、このリリースで起動したときだけです。**CDC: 再デプロイ不要です。**
+- **`dsql_migrator` を import するプログラム:** `classify_statement` は `MERGE` とデータを書き込む `WITH` に DML を返し、変換結果に `test_as_written` が、テスト実行の結果に `connected` が加わりました。
+- **移行すべきものはなく、v0.1.598 に戻すこともできます。**
+
 ## v0.1.598
 
 docutils を更新し、修正版のない orjson を外したセキュリティリリースです。

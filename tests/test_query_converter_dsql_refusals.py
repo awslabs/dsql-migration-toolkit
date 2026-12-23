@@ -1,0 +1,1082 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Statements Aurora DSQL refuses, which the Query Converter graded "Converted cleanly".
+
+Its DML is INSERT, UPDATE and DELETE only (a MERGE is refused, 0A000), it has no TRUNCATE
+and no temporary tables, it takes an identity only on a bigint column with its CACHE stated
+and a sequence only with CACHE 1 or at least 65536, and its ALTER TABLE has DROP NOT NULL but
+no SET NOT NULL. A PostgreSQL ALTER TABLE sqlglot read only as written was checked for its
+ADD CONSTRAINTs alone; MySQL's DROP INDEX / FOREIGN KEY / PRIMARY KEY passed through; and
+the CREATE INDEX ASYNC the converter's own notes give was mangled into ``CREATE INDEX ASYNC
+ON ix ON T(a)``.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import re
+
+import pytest
+import sqlglot
+
+from dsql_migrator.core.models import Classification, SourceType
+from dsql_migrator.core.query_converter import (
+    _ADD_COLUMN_CONSTRAINT,
+    _ALTER_COLUMN_TYPE,
+    _DROP_FOREIGN_KEY,
+    _DROP_PRIMARY_KEY,
+    _CREATE_TABLE_AS_NOTE,
+    _MATERIALIZED_VIEW_NOTE,
+    _MERGE_NOTE,
+    _SEQUENCE_CACHE_NOTE,
+    _SET_NOT_NULL,
+    _TEMPORARY_NOTE,
+    _TRUNCATE_NOTE,
+    _UNREAD_ALTER_COLUMN,
+    QueryConverter,
+    StatementKind,
+    _MySqlQueryDialect,
+    _PostgresQueryDialect,
+    _identity_options,
+    _with_async_index,
+    _without_async_index,
+    classify_statement,
+)
+from dsql_migrator.core.query_playground import ProbeMode, ProbeOutcome, probe_statement
+
+AUTO, MANUAL = Classification.AUTO, Classification.MANUAL
+SOURCES = ["mysql", "postgresql"]
+
+
+def _convert(source: str, sql: str, *, pretty: bool = False):
+    source_type = SourceType.POSTGRES if source == "postgresql" else SourceType.MYSQL
+    return QueryConverter(source_type=source_type).convert(sql, pretty=pretty)
+
+
+def _pg(sql: str):
+    return _convert("postgresql", sql)
+
+
+def _mysql(sql: str):
+    return _convert("mysql", sql)
+
+
+def _notes(result) -> list[tuple[str, str]]:
+    return [(w.code, w.message) for w in result.warnings]
+
+
+# --- MERGE --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = s.a "
+        "WHEN NOT MATCHED THEN INSERT (id, a) VALUES (s.id, s.a)",
+        "WITH s AS (SELECT 1 AS id) MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+        "MERGE INTO t USING (SELECT 1 AS id) AS s ON t.id = s.id WHEN MATCHED THEN DELETE",
+    ],
+)
+def test_a_merge_is_flagged(source: str, sql: str) -> None:
+    # "Converted cleanly"; Aurora DSQL refuses it (unsupported statement type: MERGE, 0A000).
+    result = _convert(source, sql)
+    assert result.classification is MANUAL
+    assert _notes(result) == [("MERGE", _MERGE_NOTE)]
+    assert result.statement_kind is StatementKind.DML  # never sent to the target
+
+
+def test_the_merge_note_says_what_to_write_instead() -> None:
+    assert "INSERT ... ON CONFLICT (key) DO UPDATE" in _MERGE_NOTE
+    assert "WHERE NOT EXISTS" in _MERGE_NOTE and "WHEN MATCHED THEN DELETE" in _MERGE_NOTE
+
+
+def test_an_insert_on_conflict_is_not_a_merge() -> None:
+    result = _pg("INSERT INTO t (id, a) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET a = 2")
+    assert result.classification is AUTO and result.warnings == []
+
+
+_MERGE = "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"EXPLAIN {_MERGE}",
+        f"EXPLAIN ANALYZE VERBOSE {_MERGE}",
+        f"EXPLAIN (ANALYZE, BUFFERS) {_MERGE}",
+        f"PREPARE p AS {_MERGE}",
+        "PREPARE p (int) AS MERGE INTO t USING s ON t.id = $1 WHEN MATCHED THEN DELETE",
+    ],
+)
+def test_an_explained_or_prepared_merge_is_flagged(sql: str) -> None:
+    # sqlglot reads EXPLAIN and PREPARE only as written: each "Converted cleanly".
+    result = _pg(sql)
+    assert result.converted_sql == sql
+    assert result.classification is MANUAL
+    assert _notes(result) == [("MERGE", _MERGE_NOTE)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "EXPLAIN SELECT merge FROM t",
+        'EXPLAIN SELECT 1 AS "MERGE"',
+        "EXPLAIN (FORMAT JSON) SELECT merge FROM t",
+        "PREPARE p AS SELECT merge FROM t",
+    ],
+)
+def test_an_explained_or_prepared_statement_with_no_merge_is_unflagged(sql: str) -> None:
+    assert "MERGE" not in [w.code for w in _pg(sql).warnings]
+
+
+# --- TRUNCATE -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("source", "sql"),
+    [
+        ("mysql", "TRUNCATE TABLE t"),
+        ("mysql", "TRUNCATE t"),
+        ("postgresql", "TRUNCATE t"),
+        ("postgresql", "TRUNCATE TABLE ONLY t RESTART IDENTITY CASCADE"),
+        ("postgresql", "TRUNCATE a, b CONTINUE IDENTITY RESTRICT"),
+    ],
+)
+def test_a_truncate_is_flagged(source: str, sql: str) -> None:
+    result = _convert(source, sql)
+    assert result.classification is MANUAL
+    assert _notes(result) == [("TRUNCATE", _TRUNCATE_NOTE)]
+    assert "DELETE FROM" in _TRUNCATE_NOTE and "3,000 rows" in _TRUNCATE_NOTE
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_a_delete_is_no_truncate(source: str) -> None:
+    result = _convert(source, "DELETE FROM t WHERE id < 3000")
+    assert result.classification is AUTO and result.warnings == []
+
+
+# --- A PostgreSQL ALTER TABLE sqlglot reads only as written: its columns, from its tokens -------
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        (
+            "ALTER TABLE t ADD COLUMN a int NOT NULL DEFAULT 0, ADD CHECK (b > 0) NOT VALID",
+            [("ALTER_COLUMN", f"Column a: {_ADD_COLUMN_CONSTRAINT}")],
+        ),
+        (
+            "ALTER TABLE t ADD CHECK (a > 0) NOT VALID, ALTER COLUMN b TYPE bigint",
+            [("ALTER_COLUMN", f"Column b: {_ALTER_COLUMN_TYPE}")],
+        ),
+        (
+            "ALTER TABLE t ADD CHECK (a > 0) NOT VALID, ALTER COLUMN b SET DATA TYPE bigint",
+            [("ALTER_COLUMN", f"Column b: {_ALTER_COLUMN_TYPE}")],
+        ),
+        (
+            "ALTER TABLE t ADD CHECK (a > 0) NOT VALID, ALTER b SET NOT NULL",
+            [("ALTER_COLUMN", f"Column b: {_SET_NOT_NULL}")],
+        ),
+        # A column named "type": its change is SET NOT NULL, not a new type.
+        (
+            "ALTER TABLE t ADD CHECK (a > 0) NOT VALID, ALTER COLUMN type SET NOT NULL",
+            [("ALTER_COLUMN", f"Column type: {_SET_NOT_NULL}")],
+        ),
+        (
+            "ALTER TABLE t ADD CHECK (a > 0) NOT VALID, ADD COLUMN IF NOT EXISTS d serial8",
+            [("ALTER_COLUMN", f"Column d: {_ADD_COLUMN_CONSTRAINT}")],
+        ),
+    ],
+)
+def test_an_unread_pg_alters_column_change_is_flagged(sql: str, expected: list) -> None:
+    # Each was "Converted cleanly": only its ADD CONSTRAINTs were checked.
+    result = _pg(sql)
+    assert result.converted_sql == sql  # read only as written
+    assert result.classification is MANUAL
+    assert _notes(result) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "column", "written", "target"),
+    [
+        (
+            "ALTER TABLE t ADD COLUMN tags text[], ADD CONSTRAINT u UNIQUE USING INDEX ix",
+            "tags", "text[]", "jsonb",
+        ),
+        (
+            'ALTER TABLE IF EXISTS ONLY s."T" * ADD CHECK (a > 0) NOT VALID, '
+            "ADD c numeric(10, 2) ARRAY",
+            "c", "numeric(10, 2) ARRAY", "jsonb",
+        ),
+        (
+            "ALTER TABLE t ADD CHECK (a > 0) NOT VALID, ADD COLUMN m money",
+            "m", "money", "numeric(23,4)",
+        ),
+    ],
+)
+def test_an_unread_pg_alters_column_type_is_flagged(
+    sql: str, column: str, written: str, target: str
+) -> None:
+    result = _pg(sql)
+    assert result.classification is MANUAL
+    (note,) = result.warnings
+    assert note.code == "COLUMN_TYPE"
+    assert note.message == (
+        f"Column {column}: Aurora DSQL has no {written} column type, and the converter could "
+        "read this ALTER TABLE only as written, so the type is left as written: make it "
+        f"{target}, as Schema Conversion does."
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Only constraints, each NOT VALID: as before.
+        "ALTER TABLE t ADD CONSTRAINT a CHECK (x > 0) NOT VALID, "
+        "ADD CONSTRAINT b CHECK (y > 0) NOT VALID",
+        "ALTER TABLE t ADD CONSTRAINT uq UNIQUE USING INDEX ix, ADD CHECK (a > 0) NOT VALID",
+        # A bare column of a type Aurora DSQL has, and an ALTER COLUMN it takes.
+        "ALTER TABLE t ADD CHECK (a > 0) NOT VALID, ADD COLUMN c int",
+        "ALTER TABLE t ADD CHECK (a > 0) NOT VALID, ALTER COLUMN c SET DEFAULT 'TYPE'",
+        "ALTER TABLE t ADD CHECK (a > 0) NOT VALID, ALTER COLUMN c DROP NOT NULL",
+    ],
+)
+def test_an_unread_pg_alter_dsql_takes_is_unflagged(sql: str) -> None:
+    result = _pg(sql)
+    assert result.converted_sql == sql
+    assert result.classification is AUTO and result.warnings == []
+
+
+# --- serial / identity: a bigint identity with its CACHE, as Schema Conversion writes a key ------
+
+
+_IDENTITY = "GENERATED BY DEFAULT AS IDENTITY (CACHE 65536)"
+
+
+@pytest.mark.parametrize(
+    ("column", "converted", "says"),
+    [
+        ("id serial PRIMARY KEY", f"id BIGINT {_IDENTITY} PRIMARY KEY", "SERIAL is written"),
+        ("id smallserial PRIMARY KEY", f"id BIGINT {_IDENTITY} PRIMARY KEY", "SMALLSERIAL"),
+        ("id serial4 PRIMARY KEY", f"id BIGINT {_IDENTITY} PRIMARY KEY", "SERIAL4"),
+        ("id bigserial PRIMARY KEY", f"id BIGINT {_IDENTITY} PRIMARY KEY", "BIGSERIAL"),
+        (
+            "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY",
+            "id BIGINT GENERATED ALWAYS AS IDENTITY (CACHE 65536) PRIMARY KEY",
+            "GENERATED ALWAYS AS IDENTITY is written",
+        ),
+        (
+            "id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
+            f"id BIGINT {_IDENTITY} PRIMARY KEY",
+            "GENERATED BY DEFAULT AS IDENTITY is written",
+        ),
+        (
+            "id bigint GENERATED BY DEFAULT AS IDENTITY (START WITH 10 INCREMENT BY 2) "
+            "PRIMARY KEY",
+            "id BIGINT GENERATED BY DEFAULT AS IDENTITY (START WITH 10 INCREMENT BY 2 CACHE "
+            "65536) PRIMARY KEY",
+            "(START WITH 10 INCREMENT BY 2) is written",
+        ),
+    ],
+)
+def test_a_serial_or_identity_column_is_a_bigint_identity_with_its_cache(
+    column: str, converted: str, says: str
+) -> None:
+    from dsql_migrator.core.converter import _IDENTITY_CACHE_SIZE
+
+    # serial was INT GENERATED BY DEFAULT AS IDENTITY NOT NULL, an identity kept its type and
+    # had no CACHE: each "Converted cleanly", and Aurora DSQL refused it.
+    assert _IDENTITY_CACHE_SIZE == 65536
+    result = _pg(f"CREATE TABLE t ({column}, name text)")
+    assert result.converted_sql == f"CREATE TABLE t ({converted}, name TEXT)"
+    assert result.classification is MANUAL
+    (note,) = result.warnings
+    assert note.code == "COLUMN_TYPE"
+    assert note.message.startswith("Column id: ") and says in note.message
+    assert "with its CACHE stated" in note.message and "CACHE 1 keeps them" in note.message
+    widened = not column.startswith(("id big", "id bigserial"))
+    assert ("widened from" in note.message) is widened
+
+
+def test_a_widened_identity_names_its_integer() -> None:
+    result = _pg("CREATE TABLE t (a smallserial PRIMARY KEY, b int GENERATED ALWAYS AS IDENTITY)")
+    a_note, b_note = (w.message for w in result.warnings)
+    assert "widened from smallint to bigint" in a_note
+    assert "widened from integer to bigint" in b_note
+
+
+@pytest.mark.parametrize(
+    ("column", "converted", "says"),
+    [
+        (
+            # sqlglot wrote a MINVALUE / MAXVALUE only beside START, INCREMENT or CYCLE.
+            "id bigint GENERATED BY DEFAULT AS IDENTITY (MINVALUE 1 MAXVALUE 1000) PRIMARY KEY",
+            "id BIGINT GENERATED BY DEFAULT AS IDENTITY (MINVALUE 1 MAXVALUE 1000 CACHE 65536) "
+            "PRIMARY KEY",
+            "GENERATED BY DEFAULT AS IDENTITY (MINVALUE 1 MAXVALUE 1000) is written",
+        ),
+        (
+            # ... and MAXVALUE 100CYCLE, which PostgreSQL refuses.
+            "id bigint GENERATED BY DEFAULT AS IDENTITY (MAXVALUE 100 CYCLE) PRIMARY KEY",
+            "id BIGINT GENERATED BY DEFAULT AS IDENTITY (MAXVALUE 100 CYCLE CACHE 65536) "
+            "PRIMARY KEY",
+            "GENERATED BY DEFAULT AS IDENTITY (MAXVALUE 100 CYCLE) is written",
+        ),
+        (
+            "id int GENERATED ALWAYS AS IDENTITY (CYCLE) PRIMARY KEY",
+            "id BIGINT GENERATED ALWAYS AS IDENTITY (CYCLE CACHE 65536) PRIMARY KEY",
+            "GENERATED ALWAYS AS IDENTITY (CYCLE) is written",
+        ),
+        (
+            "id bigint GENERATED ALWAYS AS IDENTITY (START WITH 5 INCREMENT BY 2 MINVALUE 5 "
+            "MAXVALUE 99 CYCLE) PRIMARY KEY",
+            "id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 5 INCREMENT BY 2 MINVALUE 5 "
+            "MAXVALUE 99 CYCLE CACHE 65536) PRIMARY KEY",
+            "GENERATED ALWAYS AS IDENTITY (START WITH 5 INCREMENT BY 2 MINVALUE 5 MAXVALUE 99 "
+            "CYCLE) is written",
+        ),
+    ],
+)
+def test_an_identitys_options_are_each_kept(column: str, converted: str, says: str) -> None:
+    result = _pg(f"CREATE TABLE t ({column})")
+    assert result.converted_sql == f"CREATE TABLE t ({converted})"
+    (note,) = result.warnings
+    assert note.code == "COLUMN_TYPE" and says in note.message
+    assert f"is written BIGINT {converted[len('id BIGINT '):-len(' PRIMARY KEY')]}," in note.message
+
+
+def test_an_identitys_no_cycle_is_kept() -> None:
+    # sqlglot reads no NO CYCLE in an identity's options; one it would read stays NO CYCLE.
+    from sqlglot import exp
+
+    identity = exp.GeneratedAsIdentityColumnConstraint(
+        this=False, start=exp.Literal.number(1), cycle=False
+    )
+    assert _identity_options(identity) == ["START WITH 1", "NO CYCLE"]
+
+
+def test_a_computed_column_is_no_identity() -> None:
+    sql = "CREATE TABLE t (id BIGINT PRIMARY KEY, n INT GENERATED ALWAYS AS (id + 1) STORED)"
+    result = _pg(sql)
+    assert result.converted_sql == sql
+    assert result.classification is AUTO and result.warnings == []
+
+
+@pytest.mark.parametrize("kind", ["serial", "bigserial", "smallserial"])
+def test_an_added_serial_column_is_flagged(kind: str) -> None:
+    # "Converted cleanly", while ADD COLUMN c bigint GENERATED ... AS IDENTITY was flagged:
+    # Aurora DSQL's ADD COLUMN takes no identity.
+    result = _pg(f"ALTER TABLE t ADD COLUMN c {kind}")
+    assert result.classification is MANUAL
+    assert _notes(result) == [("ALTER_COLUMN", f"Column c: {_ADD_COLUMN_CONSTRAINT}")]
+
+
+def test_an_added_bigint_column_is_unflagged() -> None:
+    result = _pg("ALTER TABLE t ADD COLUMN c bigint")
+    assert result.classification is AUTO and result.warnings == []
+
+
+# --- CREATE / ALTER SEQUENCE: CACHE 1 or at least 65536 -----------------------------------------
+
+
+@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE SEQUENCE s",
+        "CREATE SEQUENCE s CACHE 100",
+        "CREATE SEQUENCE s CACHE 2",
+        "CREATE SEQUENCE s START WITH 1 INCREMENT BY 1 CACHE 65535",
+    ],
+)
+def test_a_sequence_cache_dsql_refuses_is_flagged(source: str, sql: str) -> None:
+    result = _convert(source, sql)
+    assert result.classification is MANUAL
+    assert _notes(result) == [("SEQUENCE_CACHE", _SEQUENCE_CACHE_NOTE)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # sqlglot reads these only as written: told from their words.
+        "ALTER SEQUENCE s CACHE 100",
+        "CREATE SEQUENCE s NO MAXVALUE CACHE 100",
+    ],
+)
+def test_an_unread_pg_sequence_cache_dsql_refuses_is_flagged(sql: str) -> None:
+    result = _pg(sql)
+    assert result.converted_sql == sql
+    assert _notes(result) == [("SEQUENCE_CACHE", _SEQUENCE_CACHE_NOTE)]
+
+
+@pytest.mark.parametrize(
+    ("source", "sql"),
+    [
+        *(
+            (source, sql)
+            for source in SOURCES
+            for sql in (
+                "CREATE SEQUENCE s CACHE 1",
+                "CREATE SEQUENCE s CACHE 65536",
+                "CREATE SEQUENCE s START WITH 1 INCREMENT BY 1 CACHE 100000",
+            )
+        ),
+        ("postgresql", "ALTER SEQUENCE s CACHE 65536"),
+        # An ALTER SEQUENCE that states no CACHE keeps the sequence's own.
+        ("postgresql", "ALTER SEQUENCE s RESTART WITH 5"),
+        ("postgresql", "CREATE SEQUENCE s NO MAXVALUE CACHE 65536"),
+    ],
+)
+def test_a_sequence_cache_dsql_takes_is_unflagged(source: str, sql: str) -> None:
+    result = _convert(source, sql)
+    assert result.classification is AUTO and result.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "refused"),
+    [
+        # Read only as written: CACHE is read after the sequence's name, which may be cache.
+        ("CREATE SEQUENCE cache NO MAXVALUE CACHE 65536", False),
+        ("CREATE SEQUENCE cache NO MAXVALUE CACHE 100", True),
+        ("ALTER SEQUENCE IF EXISTS s.cache CACHE 100", True),
+        ("ALTER SEQUENCE IF EXISTS cache RESTART WITH 5", False),
+    ],
+)
+def test_an_unread_sequence_named_cache(sql: str, refused: bool) -> None:
+    result = _pg(sql)
+    assert result.converted_sql == sql
+    assert (_notes(result) == [("SEQUENCE_CACHE", _SEQUENCE_CACHE_NOTE)]) is refused
+
+
+# --- ALTER COLUMN ... SET NOT NULL ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_set_not_null_is_flagged(source: str) -> None:
+    result = _convert(source, "ALTER TABLE t ALTER COLUMN a SET NOT NULL")
+    assert result.converted_sql == "ALTER TABLE t ALTER COLUMN a SET NOT NULL"
+    assert result.classification is MANUAL
+    assert _notes(result) == [("ALTER_COLUMN", f"Column a: {_SET_NOT_NULL}")]
+    assert "DROP NOT NULL but no SET NOT NULL" in _SET_NOT_NULL
+    assert "CHECK (column IS NOT NULL)" in _SET_NOT_NULL and "NOT VALID" in _SET_NOT_NULL
+
+
+@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "ALTER TABLE t ALTER COLUMN a DROP NOT NULL",
+        "ALTER TABLE t ALTER COLUMN a SET DEFAULT 0",
+        "ALTER TABLE t ALTER COLUMN a DROP DEFAULT",
+    ],
+)
+def test_an_alter_column_dsql_takes_is_unflagged(source: str, sql: str) -> None:
+    result = _convert(source, sql)
+    assert result.converted_sql == sql
+    assert result.classification is AUTO and result.warnings == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "SET STATISTICS 10",
+        "SET STORAGE PLAIN",
+        "SET COMPRESSION pglz",
+        "SET (n_distinct = 100)",
+        "SET GENERATED ALWAYS",
+        "SET INCREMENT BY 2",
+        # The statement whole: its other action is read, this one is not.
+        "SET STATISTICS 10, ALTER COLUMN b SET DEFAULT 1",
+    ],
+)
+def test_an_alter_column_sqlglot_misreads_is_left_as_written(change: str) -> None:
+    # Was ALTER COLUMN a DROP DEFAULT, <change>: a DROP DEFAULT the statement never asked for,
+    # "Converted cleanly".
+    result = _pg(f"ALTER TABLE t ALTER COLUMN a {change}")
+    assert result.converted_sql is None
+    assert result.classification is MANUAL and result.statement_kind is StatementKind.DDL
+    assert _notes(result)[0] == ("ALTER_COLUMN", f"Column a: {_UNREAD_ALTER_COLUMN}")
+    # Test on target sends the statement as written, in a transaction rolled back.
+    assert result.test_as_written is True
+    assert [w.code for w in result.warnings] == ["ALTER_COLUMN", "TEST_AS_WRITTEN"]
+
+
+def test_the_unread_alter_column_note_says_test_it_on_the_target() -> None:
+    assert "test it on the target" in _UNREAD_ALTER_COLUMN
+    assert "SET DEFAULT, DROP DEFAULT, DROP NOT NULL" in _UNREAD_ALTER_COLUMN
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # sqlglot reads these only as written, so they stay as written: noted.
+        "ALTER TABLE t ALTER COLUMN a RESET (n_distinct)",
+        "ALTER TABLE t ALTER COLUMN b DROP IDENTITY, ALTER COLUMN a RESET (n_distinct)",
+    ],
+)
+def test_an_unread_pg_alter_column_form_is_flagged(sql: str) -> None:
+    result = _pg(sql)
+    assert result.converted_sql == sql
+    assert _notes(result) == [("ALTER_COLUMN", f"Column a: {_UNREAD_ALTER_COLUMN}")]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "ALTER TABLE t ALTER COLUMN a DROP IDENTITY",
+        "ALTER TABLE t ALTER COLUMN a DROP EXPRESSION",
+        "ALTER TABLE t ALTER COLUMN a RESTART WITH 5",
+    ],
+)
+def test_an_unread_pg_alter_column_form_dsql_lists_is_unflagged(sql: str) -> None:
+    result = _pg(sql)
+    assert result.converted_sql == sql
+    assert result.classification is AUTO and result.warnings == []
+
+
+# --- MySQL's ALTER TABLE ... DROP INDEX / FOREIGN KEY / PRIMARY KEY -------------------------------
+
+
+def test_a_mysql_drop_index_is_flagged_with_its_own_statement() -> None:
+    # A PostgreSQL syntax error, "Converted cleanly".
+    result = _mysql("ALTER TABLE p.t DROP INDEX ix")
+    assert result.converted_sql == "ALTER TABLE p.t DROP INDEX ix"
+    assert result.classification is MANUAL
+    (note,) = result.warnings
+    assert note.code == "MYSQL_ONLY_DDL"
+    assert "DROP INDEX p.ix" in note.message and "<table>_<index>" in note.message
+
+
+def test_a_mysql_drop_foreign_key_is_written_drop_constraint() -> None:
+    result = _mysql("ALTER TABLE t DROP FOREIGN KEY fk_order")
+    assert result.converted_sql == "ALTER TABLE t DROP CONSTRAINT fk_order"
+    assert result.classification is MANUAL
+    assert _notes(result) == [("MYSQL_ONLY_DDL", _DROP_FOREIGN_KEY)]
+
+
+def test_a_mysql_drop_primary_key_is_flagged() -> None:
+    result = _mysql("ALTER TABLE t DROP PRIMARY KEY")
+    assert result.converted_sql == "ALTER TABLE t DROP PRIMARY KEY"
+    assert result.classification is MANUAL
+    assert _notes(result) == [("MYSQL_ONLY_DDL", _DROP_PRIMARY_KEY)]
+
+
+@pytest.mark.parametrize(
+    "sql", ["ALTER TABLE t DROP COLUMN c", "ALTER TABLE t DROP CONSTRAINT fk_order"]
+)
+def test_a_mysql_drop_dsql_takes_is_unflagged(sql: str) -> None:
+    result = _mysql(sql)
+    assert result.converted_sql == sql
+    assert result.classification is AUTO and result.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "converted", "options"),
+    [
+        # "Converted cleanly" as written, a syntax error on Aurora DSQL.
+        ("DROP INDEX ix ON t", "DROP INDEX ix", False),
+        # sqlglot read neither (a parse error).
+        ("DROP INDEX `ix` ON `s`.`t`", 'DROP INDEX "s"."ix"', False),
+        ("DROP INDEX ix ON s.t ALGORITHM = INPLACE LOCK = NONE", "DROP INDEX s.ix", True),
+        ("DROP INDEX ix ON t LOCK DEFAULT", "DROP INDEX ix", True),
+    ],
+)
+def test_a_mysql_drop_index_on_a_table_is_written_as_aurora_dsql_drops_one(
+    sql: str, converted: str, options: bool
+) -> None:
+    result = _mysql(sql)
+    assert result.converted_sql == converted
+    assert result.classification is MANUAL and result.statement_kind is StatementKind.DDL
+    (note,) = result.warnings
+    assert note.code == "MYSQL_ONLY_DDL"
+    assert "without its ON table" in note.message and "<table>_<index>" in note.message
+    assert ("ALGORITHM / LOCK" in note.message) is options
+
+
+def test_a_mysql_drop_index_in_a_block_is_written_in_each_statement() -> None:
+    result = _mysql("DROP INDEX ix ON t; DROP INDEX iy ON s.u")
+    assert result.converted_sql == "DROP INDEX ix; DROP INDEX s.iy"
+    assert [w.code for w in result.warnings] == ["MYSQL_ONLY_DDL"]
+
+
+def test_a_mysql_drop_index_primary_is_the_primary_key() -> None:
+    result = _mysql("DROP INDEX `PRIMARY` ON t")
+    assert result.converted_sql == 'DROP INDEX "PRIMARY" ON t'
+    assert result.classification is MANUAL
+    assert _notes(result) == [("MYSQL_ONLY_DDL", _DROP_PRIMARY_KEY)]
+
+
+def test_a_mysql_rename_index_is_flagged() -> None:
+    result = _mysql("ALTER TABLE s.t RENAME INDEX a TO b")
+    assert result.converted_sql == "ALTER TABLE s.t RENAME INDEX a TO b"
+    assert result.classification is MANUAL
+    (note,) = result.warnings
+    assert note.code == "MYSQL_ONLY_DDL"
+    assert "ALTER INDEX s.a RENAME TO b" in note.message and "test it on the target" in note.message
+    assert "DROP INDEX s.a" in note.message and "CREATE INDEX ASYNC" in note.message
+
+
+@pytest.mark.parametrize("visibility", ["INVISIBLE", "VISIBLE"])
+def test_a_mysql_index_visibility_is_flagged(visibility: str) -> None:
+    result = _mysql(f"ALTER TABLE t ALTER INDEX ix {visibility}")
+    assert result.converted_sql == f"ALTER TABLE t ALTER INDEX ix {visibility}"
+    assert result.classification is MANUAL
+    (note,) = result.warnings
+    assert note.code == "MYSQL_ONLY_DDL"
+    assert "no invisible indexes" in note.message and "DROP INDEX ix" in note.message
+
+
+# --- Temporary tables ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("source", "sql"),
+    [
+        ("mysql", "CREATE TEMPORARY TABLE tt (id INT)"),
+        ("postgresql", "CREATE TEMPORARY TABLE tt (id int)"),
+        ("postgresql", "CREATE TEMP TABLE tt (id int)"),
+        ("postgresql", "CREATE TEMPORARY TABLE tt AS SELECT * FROM t"),
+        ("postgresql", "CREATE OR REPLACE TEMP VIEW v AS SELECT 1"),
+        ("postgresql", "SELECT * INTO TEMP tt FROM t"),
+        # sqlglot reads ON COMMIT DROP only as written.
+        ("postgresql", "CREATE TEMPORARY TABLE tt (id int) ON COMMIT DROP"),
+    ],
+)
+def test_a_temporary_table_is_flagged(source: str, sql: str) -> None:
+    result = _convert(source, sql)
+    assert result.classification is MANUAL
+    assert ("TEMPORARY_TABLE", _TEMPORARY_NOTE) in _notes(result)
+    assert result.statement_kind is StatementKind.DDL
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_a_regular_table_is_no_temporary_one(source: str) -> None:
+    result = _convert(source, "CREATE TABLE tt (id INT PRIMARY KEY)")
+    assert result.classification is AUTO and result.warnings == []
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Read only as written, their words were split on spaces: a name temp, temporary or
+        # sequence was read as the keyword (TEMPORARY_TABLE, SEQUENCE_CACHE).
+        "CREATE UNIQUE INDEX ASYNC temp ON t (a) NULLS NOT DISTINCT",
+        "CREATE SCHEMA temp AUTHORIZATION admin",
+        "CREATE INDEX ASYNC ON sequence (a) NULLS NOT DISTINCT",
+        "CREATE INDEX ASYNC ix ON temporary (a) NULLS NOT DISTINCT",
+        "ALTER TABLE sequence ALTER COLUMN temp DROP IDENTITY",
+    ],
+)
+def test_a_name_temp_or_sequence_is_no_keyword(sql: str) -> None:
+    result = _pg(sql)
+    assert result.converted_sql == sql
+    assert result.classification is AUTO and result.warnings == []
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE GLOBAL TEMPORARY TABLE tt (id int) ON COMMIT DELETE ROWS",
+        "CREATE TEMP SEQUENCE s CACHE 1",
+    ],
+)
+def test_a_temporary_head_is_flagged(sql: str) -> None:
+    assert ("TEMPORARY_TABLE", _TEMPORARY_NOTE) in _notes(_pg(sql))
+
+
+@pytest.mark.parametrize("sql", ["DROP TEMPORARY TABLE IF EXISTS tt", "DROP TEMPORARY TABLE tt"])
+def test_a_mysql_drop_temporary_table_is_flagged(sql: str) -> None:
+    # "Converted cleanly", as written: PostgreSQL has no DROP TEMPORARY.
+    result = _mysql(sql)
+    assert result.converted_sql == sql
+    assert result.classification is MANUAL
+    assert _notes(result) == [("TEMPORARY_TABLE", _TEMPORARY_NOTE)]
+
+
+def test_a_mysql_drop_table_is_no_temporary_one() -> None:
+    result = _mysql("DROP TABLE IF EXISTS tt")
+    assert result.classification is AUTO and result.warnings == []
+
+
+# --- CREATE INDEX ASYNC: the converter's own advice, written as given ----------------------------
+
+
+@pytest.mark.parametrize("pretty", [False, True])
+@pytest.mark.parametrize(
+    ("source", "sql", "converted"),
+    [
+        ("postgresql", "CREATE INDEX ASYNC ix ON t (a)", "CREATE INDEX ASYNC ix ON t(a)"),
+        (
+            "postgresql",
+            "CREATE UNIQUE INDEX ASYNC ux ON t (a, b)",
+            "CREATE UNIQUE INDEX ASYNC ux ON t(a, b)",
+        ),
+        (
+            "postgresql",
+            "  create unique index async if not exists ux on t (a, b)",
+            "CREATE UNIQUE INDEX ASYNC IF NOT EXISTS ux ON t(a, b)",
+        ),
+        ("postgresql", "CREATE INDEX ASYNC ON t (a)", "CREATE INDEX ASYNC ON t(a)"),
+        # A MySQL index's column sorts its NULLs first, as on the source.
+        ("mysql", "CREATE INDEX ASYNC ix ON t (a)", "CREATE INDEX ASYNC ix ON t(a NULLS FIRST)"),
+        (
+            "mysql",
+            "CREATE UNIQUE INDEX ASYNC ux ON t (a, b)",
+            "CREATE UNIQUE INDEX ASYNC ux ON t(a NULLS FIRST, b NULLS FIRST)",
+        ),
+    ],
+)
+def test_create_index_async_is_written_as_given(
+    source: str, sql: str, converted: str, pretty: bool
+) -> None:
+    # Was CREATE INDEX ASYNC ON ix ON T(a): ASYNC read as the index's name ("Converted
+    # cleanly" from PostgreSQL, a bogus function-call note from MySQL).
+    result = _convert(source, sql, pretty=pretty)
+    assert result.converted_sql == converted
+    assert result.classification is AUTO and result.warnings == []
+    assert result.statement_kind is StatementKind.DDL
+
+
+def test_create_index_async_after_a_comment_keeps_the_comment() -> None:
+    result = _pg("/* build it */ CREATE INDEX ASYNC ix ON t (a)")
+    assert result.converted_sql == "/* build it */ CREATE INDEX ASYNC ix ON t(a)"
+    assert result.classification is AUTO
+
+
+@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize(
+    "sql", ["CREATE INDEX ix ON t (a)", "CREATE INDEX ix ON t (async)"]
+)
+def test_create_index_without_async_gets_none(source: str, sql: str) -> None:
+    assert "ASYNC" not in (_convert(source, sql).converted_sql or "")
+
+
+def test_test_on_target_sends_create_index_async() -> None:
+    # The UI converts with pretty=True and sends converted_sql.
+    result = _pg("CREATE INDEX ASYNC ix ON t (a)")
+    executed: list[str] = []
+
+    class _Cursor:
+        def execute(self, statement: Any) -> None:
+            executed.append(str(statement))
+
+        def close(self) -> None:
+            pass
+
+    class _Connection:
+        autocommit = True
+
+        def cursor(self) -> _Cursor:
+            return _Cursor()
+
+        def rollback(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    probe = probe_statement(result.converted_sql, result.statement_kind, _Connection)
+    assert probe.outcome is ProbeOutcome.PASSED
+    assert probe.mode is ProbeMode.DRY_RUN_ROLLBACK
+    assert executed == ["CREATE INDEX ASYNC ix ON t(a)"]
+
+
+@pytest.mark.parametrize("pretty", [False, True])
+@pytest.mark.parametrize(
+    ("source", "sql", "converted"),
+    [
+        # Was CREATE INDEX ASYNC ON ix ON T(a): only the first statement was read.
+        (
+            "postgresql",
+            "BEGIN; CREATE INDEX ASYNC ix ON t (a); COMMIT",
+            "BEGIN; CREATE INDEX ASYNC ix ON t(a); COMMIT",
+        ),
+        (
+            "postgresql",
+            "CREATE INDEX ASYNC ix ON t (a); CREATE INDEX iy ON t (b); "
+            "CREATE UNIQUE INDEX ASYNC iz ON t (c)",
+            "CREATE INDEX ASYNC ix ON t(a); CREATE INDEX iy ON t(b); "
+            "CREATE UNIQUE INDEX ASYNC iz ON t(c)",
+        ),
+        (
+            "mysql",
+            "CREATE INDEX ix ON t (a); CREATE INDEX ASYNC iy ON t (b)",
+            "CREATE INDEX ix ON t(a NULLS FIRST); CREATE INDEX ASYNC iy ON t(b NULLS FIRST)",
+        ),
+    ],
+)
+def test_create_index_async_in_a_block_is_written_in_each_statement(
+    source: str, sql: str, converted: str, pretty: bool
+) -> None:
+    result = _convert(source, sql, pretty=pretty)
+    assert result.converted_sql == converted
+    assert result.classification is AUTO and result.warnings == []
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # sqlglot reads NULLS NOT DISTINCT only as written: was ASYNC  ux, two spaces.
+        "CREATE UNIQUE INDEX ASYNC ux ON t (a) NULLS NOT DISTINCT",
+        "CREATE INDEX ASYNC IF NOT EXISTS ix ON t (a) NULLS NOT DISTINCT",
+        "CREATE INDEX ASYNC ON t (a) NULLS NOT DISTINCT",
+    ],
+)
+def test_create_index_async_read_only_as_written_is_as_written(sql: str) -> None:
+    result = _pg(sql)
+    assert result.converted_sql == sql
+    assert result.classification is AUTO and result.warnings == []
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["CREATE INDEX async ON t (a)", "CREATE INDEX ASYNC ON t (a)", "CREATE INDEX `async` ON t (a)"],
+)
+def test_a_mysql_index_named_async_keeps_its_name(sql: str) -> None:
+    # A MySQL index needs a name: was CREATE INDEX ASYNC ON t(...), which Aurora DSQL reads as
+    # its ASYNC keyword, naming the index for its table and columns.
+    result = _mysql(sql)
+    assert result.converted_sql == 'CREATE INDEX "async" ON t(a NULLS FIRST)'
+
+
+def test_without_async_index_says_whether_any_statement_had_it() -> None:
+    # The chat drawer leaves a statement unformatted only when it had ASYNC.
+    assert _without_async_index("CREATE INDEX ix ON t (a)", _PostgresQueryDialect) == (
+        "CREATE INDEX ix ON t (a)", []
+    )
+    assert _without_async_index(
+        "CREATE INDEX ix ON t (a); CREATE INDEX ASYNC iy ON t (b)", _PostgresQueryDialect
+    ) == ("CREATE INDEX ix ON t (a); CREATE INDEX iy ON t (b)", [False, True])
+
+
+def test_async_with_no_create_index_to_write_it_in_is_none() -> None:
+    # Never silently a CREATE INDEX without its ASYNC: the conversion is flagged instead.
+    assert _with_async_index("SELECT 1", [True], _PostgresQueryDialect) is None
+    assert _with_async_index("SELECT 1", [False], _PostgresQueryDialect) == "SELECT 1"
+
+
+# --- SELECT ... INTO: DDL only when it names a table ----------------------------------------------
+
+
+def test_select_into_a_user_variable_is_a_select() -> None:
+    # Was DDL since SELECT ... INTO became one: MySQL's INTO @x creates no table.
+    tree = sqlglot.parse_one("SELECT a INTO @x FROM t", read=_MySqlQueryDialect)
+    assert classify_statement(tree) is StatementKind.SELECT
+    result = _mysql("SELECT a INTO @x FROM t")
+    assert result.statement_kind is StatementKind.SELECT
+    assert [w.code for w in result.warnings] == ["USER_VARIABLE"]
+
+
+@pytest.mark.parametrize("sql", ["SELECT * INTO t2 FROM t", "SELECT * INTO s.t2 FROM t"])
+def test_select_into_a_table_stays_ddl(sql: str) -> None:
+    # It creates the table: tested in a transaction rolled back, never by EXPLAIN ANALYZE.
+    assert classify_statement(sqlglot.parse_one(sql, read="postgres")) is StatementKind.DDL
+    assert _pg(sql).statement_kind is StatementKind.DDL
+
+
+# --- CREATE SEQUENCE ... NO CYCLE: never converted to CYCLE --------------------------------------
+
+
+@pytest.mark.parametrize("engine", ["mysql", "postgres"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE SEQUENCE s NO CYCLE CACHE 65536",
+        "CREATE SEQUENCE s CACHE 65536 NO CYCLE",
+        "CREATE SEQUENCE s START WITH 5 NO CYCLE INCREMENT BY 1 CACHE 1",
+    ],
+)
+def test_a_sequences_no_cycle_never_becomes_cycle(engine: str, sql: str) -> None:
+    # sqlglot read the NO as nothing and the CYCLE after it as the option: a NO CYCLE before
+    # another option was converted to CYCLE, a sequence that wraps round, graded Automatic.
+    result = _pg(sql) if engine == "postgres" else _mysql(sql)
+    assert result.converted_sql is not None
+    assert not re.search(r"(?<!NO )CYCLE", result.converted_sql), result.converted_sql
+    assert result.classification is AUTO, _notes(result)
+
+
+def test_a_sequences_cycle_is_kept() -> None:
+    result = _pg("CREATE SEQUENCE s CYCLE CACHE 65536")
+    assert result.converted_sql is not None and "CYCLE" in result.converted_sql
+
+
+@pytest.mark.parametrize("engine", ["mysql", "postgres"])
+@pytest.mark.parametrize(
+    ("sql", "converted"),
+    [
+        # Was ... CACHE 1 CYCLE: only the first statement was read.
+        (
+            "BEGIN; CREATE SEQUENCE s NO CYCLE CACHE 1; COMMIT",
+            "BEGIN; CREATE SEQUENCE s CACHE 1; COMMIT",
+        ),
+        (
+            "CREATE TABLE t (id bigint PRIMARY KEY); CREATE SEQUENCE s NO CYCLE CACHE 65536",
+            "CREATE TABLE t (id BIGINT PRIMARY KEY); CREATE SEQUENCE s CACHE 65536",
+        ),
+    ],
+)
+def test_a_sequences_no_cycle_in_a_block_never_becomes_cycle(
+    engine: str, sql: str, converted: str
+) -> None:
+    result = _pg(sql) if engine == "postgres" else _mysql(sql)
+    assert result.converted_sql == converted
+    assert result.classification is AUTO, _notes(result)
+
+
+def test_an_unread_sequences_no_cycle_leaves_no_double_space() -> None:
+    # NO MAXVALUE makes sqlglot read it only as written: the text itself is converted.
+    result = _pg("CREATE SEQUENCE s NO CYCLE NO MAXVALUE CACHE 65536")
+    assert result.converted_sql == "CREATE SEQUENCE s NO MAXVALUE CACHE 65536"
+
+
+# --- Test on target: a connection it could not open is no rejection ------------------------------
+
+
+def test_a_connection_that_cannot_be_opened_is_not_called_a_rejection(monkeypatch) -> None:
+    # Live: at a credential's expiry, Test on target read "Aurora DSQL rejected the statement:
+    # connection failed: ... access denied", though nothing was sent.
+    from dsql_migrator.ui import query_playground as ui_playground
+
+    def _refused() -> Any:
+        raise RuntimeError("connection failed: FATAL: unable to accept connection, access denied")
+
+    result = _pg("SELECT 1")
+    probe = probe_statement(result.converted_sql, result.statement_kind, _refused)
+    assert probe.outcome is ProbeOutcome.FAILED and probe.connected is False
+    assert probe.detail.startswith("Could not connect to Aurora DSQL, so the statement was not")
+    assert "rejected" not in probe.detail
+
+    shown: list[dict] = []
+    monkeypatch.setattr(ui_playground, "render_notice", lambda _ui, **kw: shown.append(kw))
+    ui_playground._render_probe(object(), probe)
+    assert shown[0]["header"] == "Could not connect to Aurora DSQL"
+    assert shown[0]["tone"] == "error"
+
+
+def test_a_statement_the_target_refuses_is_still_a_rejection(monkeypatch) -> None:
+    from dsql_migrator.ui import query_playground as ui_playground
+
+    class _Cursor:
+        def execute(self, _statement: Any) -> None:
+            raise RuntimeError("syntax error")
+
+        def close(self) -> None:
+            pass
+
+    class _Connection:
+        autocommit = True
+
+        def cursor(self) -> _Cursor:
+            return _Cursor()
+
+        def rollback(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    result = _pg("SELECT 1")
+    probe = probe_statement(result.converted_sql, result.statement_kind, _Connection)
+    assert probe.outcome is ProbeOutcome.FAILED and probe.connected is True
+    assert probe.detail.startswith("Aurora DSQL rejected the statement")
+    shown: list[dict] = []
+    monkeypatch.setattr(ui_playground, "render_notice", lambda _ui, **kw: shown.append(kw))
+    ui_playground._render_probe(object(), probe)
+    assert shown[0]["header"] == "Aurora DSQL rejected the statement"
+
+
+def test_the_chat_drawer_shows_create_index_async_as_written() -> None:
+    # Display only: sqlglot's pretty print read ASYNC as the index's name.
+    from dsql_migrator.ui.query_playground import _pretty_sql
+
+    assert _pretty_sql("CREATE INDEX ASYNC ix ON t(a)") == "CREATE INDEX ASYNC ix ON t(a)"
+    assert _pretty_sql("CREATE UNIQUE INDEX ASYNC ux ON t (a, b);") == (
+        "CREATE UNIQUE INDEX ASYNC ux ON t (a, b)"
+    )
+
+
+# --- A table created from a query, and a materialized view (live 0A000 CreateTableAs) -----------
+
+
+@pytest.mark.parametrize(
+    ("source", "sql"),
+    [
+        ("postgresql", "CREATE TABLE s.t AS SELECT id FROM s.o"),
+        ("postgresql", "CREATE TABLE t (a, b) AS SELECT 1, 2"),
+        ("postgresql", "CREATE TABLE t AS SELECT 1 WITH NO DATA"),
+        ("postgresql", "CREATE TABLE IF NOT EXISTS t AS VALUES (1)"),
+        ("postgresql", "SELECT id INTO s.t FROM s.o"),
+        ("postgresql", "WITH x AS (SELECT 1) SELECT * INTO t FROM x"),
+        ("mysql", "CREATE TABLE t AS SELECT id FROM o"),
+        ("mysql", "CREATE TABLE t SELECT id FROM o"),
+        ("mysql", "CREATE TABLE t (id int primary key) SELECT id FROM o"),
+    ],
+)
+def test_a_table_created_from_a_query_needs_review(source: str, sql: str) -> None:
+    result = _convert(source, sql)
+    assert result.classification is MANUAL
+    assert [(w.code, w.message) for w in result.warnings] == [
+        ("CREATE_TABLE_AS", _CREATE_TABLE_AS_NOTE)
+    ]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE MATERIALIZED VIEW s.mv AS SELECT id FROM s.o",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT 1 WITH NO DATA",
+    ],
+)
+def test_a_materialized_view_needs_review(sql: str) -> None:
+    result = _pg(sql)
+    assert result.classification is MANUAL
+    assert [(w.code, w.message) for w in result.warnings] == [
+        ("MATERIALIZED_VIEW", _MATERIALIZED_VIEW_NOTE)
+    ]
+
+
+def test_a_temporary_table_from_a_query_gets_both_notes() -> None:
+    assert [w.code for w in _pg("CREATE TEMP TABLE t AS SELECT 1").warnings] == [
+        "TEMPORARY_TABLE",
+        "CREATE_TABLE_AS",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "sql"),
+    [
+        ("postgresql", "CREATE VIEW v AS SELECT 1"),
+        ("postgresql", "CREATE TABLE t (id int primary key)"),
+        ("postgresql", "INSERT INTO t SELECT * FROM o"),
+        ("mysql", "SELECT id INTO @x FROM o"),
+    ],
+)
+def test_a_view_a_plain_table_and_insert_select_get_no_create_table_as_note(
+    source: str, sql: str
+) -> None:
+    codes = [w.code for w in _convert(source, sql).warnings]
+    assert "CREATE_TABLE_AS" not in codes and "MATERIALIZED_VIEW" not in codes
+
+
+def test_the_playground_heads_the_new_refusals() -> None:
+    from dsql_migrator.ui.query_playground import _WARNING_HEADERS
+
+    assert _WARNING_HEADERS["CREATE_TABLE_AS"] == "No CREATE TABLE AS on Aurora DSQL"
+    assert _WARNING_HEADERS["MATERIALIZED_VIEW"] == "No materialized views on Aurora DSQL"
+
+
+def test_the_result_pane_shows_a_truncate_without_padding() -> None:
+    # sqlglot's pretty print wrote 'TRUNCATE TABLE   s.t'.
+    from dsql_migrator.ui.query_playground import _pretty_sql
+
+    assert _pretty_sql("TRUNCATE TABLE p.t_orders") == "TRUNCATE TABLE p.t_orders"
+    for source in SOURCES:
+        result = _convert(source, "TRUNCATE TABLE p.t_orders", pretty=True)
+        assert result.converted_sql == "TRUNCATE TABLE p.t_orders", source
+        assert _convert(source, "TRUNCATE TABLE a, b", pretty=True).converted_sql == (
+            "TRUNCATE TABLE a, b"
+        )
+    assert _pretty_sql("select a from t") == "SELECT\n  a\nFROM t"

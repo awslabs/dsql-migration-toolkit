@@ -1456,3 +1456,35 @@ def test_the_sql_editor_is_labelled_with_the_sessions_source(
     assert [el.label for el in editors] == [label]
     word = label.removesuffix(" SQL")
     assert any(el.text.startswith(f"Paste a {word} statement") for el in ui.els)
+
+
+def test_a_rewrite_test_that_could_not_connect_asks_the_ai_for_no_fix() -> None:
+    # Nothing was sent: the AI used to be told the rewrite "was REJECTED" and asked for a
+    # corrected rewrite of a statement Aurora DSQL never saw.
+    from dsql_migrator.core.query_playground import ExecutionProbe, ProbeMode, ProbeOutcome
+    from dsql_migrator.ui.query_playground import _build_retest_turn
+
+    probe = ExecutionProbe(
+        outcome=ProbeOutcome.FAILED,
+        mode=ProbeMode.EXPLAIN,
+        detail="Could not connect to Aurora DSQL, so the statement was not tested: expired",
+        connected=False,
+    )
+    turn = _build_retest_turn(probe, None, "SELECT 1")
+    assert turn.startswith("I could not re-test your rewritten query: Could not connect")
+    assert "REJECTED" not in turn and "corrected rewrite" not in turn
+    rejected = _build_retest_turn(probe.model_copy(update={"connected": True}), None, "SELECT 1")
+    assert "REJECTED" in rejected and "corrected rewrite" in rejected
+
+
+def test_a_test_that_could_not_connect_is_no_rejection_for_the_ai_panel_either() -> None:
+    # The activity event, the "Fix" label and the chat's target error all read a FAILED
+    # probe as Aurora DSQL's refusal; one that never connected is none.
+    import inspect
+
+    from dsql_migrator.ui import query_playground as qp
+
+    src = inspect.getsource(qp.build_query_playground_screen)
+    assert 'ai_post_event(text="Could not connect to Aurora DSQL", status="error")' in src
+    assert src.count("probe.outcome is ProbeOutcome.FAILED and probe.connected") == 1
+    assert "and probe.connected\n" in src  # the chat's target_error

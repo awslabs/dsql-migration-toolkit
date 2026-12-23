@@ -99,6 +99,9 @@ class ExecutionProbe(BaseModel):
     came from ``EXPLAIN ANALYZE`` (the query was actually executed for real
     timings/row counts) rather than a plan-only ``EXPLAIN``. ``dpu`` carries the
     parsed ``Statement DPU Estimate`` block when the analyze probe reported one.
+    ``connected`` is ``False`` for a ``FAILED`` probe whose connection to the target could
+    not be opened (an expired credential, a network error): nothing was sent, so the
+    statement was not rejected.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -110,6 +113,7 @@ class ExecutionProbe(BaseModel):
     plan: Optional[str] = None
     analyzed: bool = False
     dpu: Optional[DpuEstimate] = None
+    connected: bool = True
 
 
 def _default_target_connection_factory(
@@ -433,9 +437,24 @@ def probe_statement(
     # ANALYZE only applies to a SELECT (it executes the query for stats); DDL is
     # always a rolled-back dry run regardless.
     select_analyze = analyze and statement_kind is StatementKind.SELECT
+    if statement_kind is StatementKind.SELECT:
+        mode = ProbeMode.EXPLAIN_ANALYZE if select_analyze else ProbeMode.EXPLAIN
+    else:
+        mode = ProbeMode.DRY_RUN_ROLLBACK
     connection: Optional[Any] = None
     try:
         connection = connection_factory()
+    except Exception as exc:  # noqa: BLE001 - nothing was sent: not a rejection
+        message, sqlstate = _probe_detail(exc)
+        return ExecutionProbe(
+            outcome=ProbeOutcome.FAILED,
+            mode=mode,
+            detail=f"Could not connect to Aurora DSQL, so the statement was not tested: "
+            f"{message}",
+            error_code=sqlstate,
+            connected=False,
+        )
+    try:
         # Resolve UNQUALIFIED table names to the migrated schema (MySQL DB -> PG
         # schema), so a query written against a MySQL database validates against the
         # same tables instead of failing with relation-does-not-exist under the
@@ -455,10 +474,6 @@ def probe_statement(
             probe = _run_ddl_dry_run(connection, converted_sql)
     except Exception as exc:  # noqa: BLE001 - surfaced as a FAILED verdict
         message, sqlstate = _probe_detail(exc)
-        if statement_kind is StatementKind.SELECT:
-            mode = ProbeMode.EXPLAIN_ANALYZE if select_analyze else ProbeMode.EXPLAIN
-        else:
-            mode = ProbeMode.DRY_RUN_ROLLBACK
         probe = ExecutionProbe(
             outcome=ProbeOutcome.FAILED,
             mode=mode,

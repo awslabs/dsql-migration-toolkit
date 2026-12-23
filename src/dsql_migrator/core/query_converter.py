@@ -64,7 +64,14 @@ What it does:
   does (an index inside the table, ON UPDATE, MODIFY COLUMN; see :func:`_rewrite_mysql_ddl`
   and :func:`_rewrite_pg_ddl`). ALTER TABLE takes what Aurora DSQL's takes: an ADD COLUMN's
   constraint (NOT NULL, DEFAULT, ...) is flagged, and an ADD CONSTRAINT's CHECK or FOREIGN
-  KEY is written NOT VALID (see :func:`_add_constraint_warnings`).
+  KEY is written NOT VALID (see :func:`_add_constraint_warnings`). A PostgreSQL serial or
+  identity column is a bigint identity with its CACHE, as Schema Conversion writes a key.
+- **Statements Aurora DSQL refuses:** a MERGE, a TRUNCATE, a temporary table, a table
+  created from a query, a materialized view, a sequence without CACHE 1 or at least 65536 (see :func:`_refused_statement_warnings`), MySQL's DROP
+  INDEX / PRIMARY KEY inside ALTER TABLE and ALTER COLUMN ... SET NOT NULL are left as written
+  with a MANUAL note on what to write instead; MySQL's DROP FOREIGN KEY is written DROP
+  CONSTRAINT. Aurora DSQL's own ``CREATE INDEX ASYNC`` is kept (sqlglot read ASYNC as the
+  index's name).
 - **No silent data loss** (Requirement 4.3 / Property 6): unparseable SQL, or an
   idiom that cannot be converted losslessly (such as ``ON DUPLICATE KEY UPDATE``
   whose conflict target columns are unknown), is never silently dropped. It is
@@ -227,10 +234,18 @@ def classify_statement(tree: exp.Expression) -> StatementKind:
         # EXPLAIN ANALYZE ran the DELETE, or created the table, on the target.
         if tree.find(*_DML_TYPES) is not None:
             return StatementKind.DML
-        if tree.find(exp.Into) is not None:
+        if any(_into_creates_table(into) for into in tree.find_all(exp.Into)):
             return StatementKind.DDL
         return StatementKind.SELECT
     return StatementKind.OTHER
+
+
+def _into_creates_table(into: exp.Into) -> bool:
+    """Whether ``SELECT ... INTO`` names a table, which it creates. MySQL's ``INTO @x`` sets
+    a user variable and creates nothing: it stays a SELECT, as it was, and Aurora DSQL refuses
+    the ``@x`` as a syntax error before EXPLAIN runs anything."""
+    target = into.this
+    return isinstance(target, exp.Table) and isinstance(target.this, exp.Identifier)
 
 
 # Warning codes. Plain string constants (not an enum) keep the result model
@@ -311,17 +326,32 @@ CODE_MYSQL_SEMANTICS = "MYSQL_SEMANTICS"
 CODE_BIT_STRING = "BIT_STRING"
 # A DDL column type written as Schema Conversion writes it, with that step's note: a MySQL
 # TINYINT(1), BIT, YEAR, TIME, ENUM, SET or spatial column, a PostgreSQL array, range, money,
-# xml, bit or geometric column.
+# xml, bit or geometric column, a PostgreSQL serial or identity (a bigint identity with CACHE).
 CODE_COLUMN_TYPE = "COLUMN_TYPE"
 # A MySQL-only CREATE / ALTER TABLE clause: AUTO_INCREMENT, an index inside CREATE TABLE, ON
-# UPDATE, a COLLATE, a statement the converter could read only as written.
+# UPDATE, a COLLATE, DROP INDEX / FOREIGN KEY / PRIMARY KEY, a statement the converter could
+# read only as written.
 CODE_MYSQL_ONLY_DDL = "MYSQL_ONLY_DDL"
 # A column change Aurora DSQL's ALTER TABLE has no form for: MySQL's MODIFY / CHANGE COLUMN,
-# PostgreSQL's ALTER COLUMN ... TYPE, an ADD COLUMN with a constraint (NOT NULL, DEFAULT, ...).
+# ALTER COLUMN ... TYPE / SET NOT NULL, an ADD COLUMN with a constraint (NOT NULL, DEFAULT, a
+# serial's identity, ...).
 CODE_ALTER_COLUMN = "ALTER_COLUMN"
 # ALTER TABLE ... ADD CONSTRAINT as Aurora DSQL takes it: a CHECK or FOREIGN KEY only NOT VALID
 # (added), a UNIQUE only over a unique index, a PRIMARY KEY only in CREATE TABLE.
 CODE_ADD_CONSTRAINT = "ADD_CONSTRAINT"
+# A MERGE: Aurora DSQL has none (0A000, unsupported statement type).
+CODE_MERGE = "MERGE"
+# A TRUNCATE: Aurora DSQL has none.
+CODE_TRUNCATE = "TRUNCATE"
+# A temporary table or view (CREATE TEMPORARY ..., SELECT ... INTO TEMP): Aurora DSQL has none.
+CODE_TEMPORARY_TABLE = "TEMPORARY_TABLE"
+# A sequence's CACHE Aurora DSQL refuses: none stated, or one between 2 and 65535.
+CODE_SEQUENCE_CACHE = "SEQUENCE_CACHE"
+# A table created from a query (CREATE TABLE ... AS, MySQL's CREATE TABLE ... SELECT, SELECT
+# ... INTO a table): Aurora DSQL has none (0A000, "unsupported statement: CreateTableAs").
+CODE_CREATE_TABLE_AS = "CREATE_TABLE_AS"
+# A materialized view: Aurora DSQL has none (refused as CreateTableAs too).
+CODE_MATERIALIZED_VIEW = "MATERIALIZED_VIEW"
 # A PostgreSQL statement the converter could not read, which Test on target sends as written.
 # For information (Automatic), no action needed.
 CODE_TEST_AS_WRITTEN = "TEST_AS_WRITTEN"
@@ -1280,12 +1310,142 @@ def _rewrite_mysql_ddl(tree: exp.Expression) -> "list[QueryWarning]":
                 "the source's tables in full).",
                 [],
             )
+    for create in tree.find_all(exp.Create):
+        index = create.this if str(create.args.get("kind") or "").upper() == "INDEX" else None
+        name = index.this if isinstance(index, exp.Index) else None
+        if isinstance(name, exp.Identifier) and not name.quoted and name.name.upper() == "ASYNC":
+            # An index named async (MySQL's needs a name), which Aurora DSQL would read as its
+            # ASYNC keyword, the index then named for its table and columns.
+            name.set("this", name.name.lower())
+            name.set("quoted", True)
+    _mysql_drop_notes(tree, ddl_notes)
+    _alter_column_notes(tree, alter_notes)
     return [
         *_ddl_warnings(CODE_COLUMN_TYPE, type_notes),
         *_ddl_warnings(CODE_MYSQL_ONLY_DDL, ddl_notes),
         *_ddl_warnings(CODE_ALTER_COLUMN, alter_notes),
         *_add_constraint_warnings(tree, is_postgres=False),
     ]
+
+
+_DROP_INDEX = (
+    "MySQL's ALTER TABLE ... DROP INDEX is left as written: Aurora DSQL drops an index with its "
+    "own statement, DROP INDEX {name}, as an index belongs to the schema, not the table "
+    "(Schema Conversion names it <table>_<index> where two tables in a schema have an index "
+    "of that name)."
+)
+_DROP_FOREIGN_KEY = (
+    "MySQL's DROP FOREIGN KEY is written DROP CONSTRAINT, as Aurora DSQL drops a foreign key: "
+    "by its constraint name, which Schema Conversion keeps as the source spells it, so quote "
+    "the name if it has upper-case letters."
+)
+_DROP_PRIMARY_KEY = (
+    "MySQL's DROP PRIMARY KEY (or DROP INDEX `PRIMARY`) is left as written: Aurora DSQL cannot "
+    "drop a table's primary key, which is declared in its CREATE TABLE. Create the table again "
+    "with the key you want and copy the rows in (in batches of up to 3,000 rows per "
+    "transaction)."
+)
+
+
+_RENAME_INDEX = (
+    "MySQL's ALTER TABLE ... RENAME INDEX is left as written: an index on Aurora DSQL belongs to "
+    "the schema, not the table. PostgreSQL renames one with ALTER INDEX {old} RENAME TO {new}, "
+    "which Aurora DSQL's documentation does not list, so test it on the target; or drop the "
+    "index (DROP INDEX {old}) and create it again under its new name with CREATE INDEX ASYNC. "
+    "Schema Conversion names an index <table>_<index> where two tables in a schema have an "
+    "index of that name."
+)
+_INDEX_VISIBILITY = (
+    "MySQL's ALTER TABLE ... ALTER INDEX ... VISIBLE / INVISIBLE is left as written: Aurora DSQL "
+    "has no invisible indexes, so every index is one its planner may use. VISIBLE has nothing to "
+    "do there; for INVISIBLE, drop the index (DROP INDEX {name}) and create it again with CREATE "
+    "INDEX ASYNC when it is wanted."
+)
+
+
+def _mysql_drop_notes(tree: exp.Expression, notes: "dict[str, list[str]]") -> None:
+    """MySQL's ALTER TABLE ... DROP INDEX / DROP FOREIGN KEY / DROP PRIMARY KEY / RENAME INDEX
+    / ALTER INDEX ... [IN]VISIBLE, each a PostgreSQL syntax error that passed as "Converted
+    cleanly", with a note, in place: DROP FOREIGN KEY is written DROP CONSTRAINT; the others are
+    left as written. An index is named in the table's schema, as Aurora DSQL names it."""
+    for alter in tree.find_all(exp.Alter):
+        db = alter.this.args.get("db") if isinstance(alter.this, exp.Table) else None
+
+        def in_schema(name: exp.Expression) -> str:
+            index = name.copy()
+            if isinstance(index, exp.Identifier):
+                index = exp.Table(this=index)
+            if isinstance(index, exp.Table) and not index.args.get("db") and db is not None:
+                index.set("db", db.copy())  # in the table's schema
+            return index.sql(dialect=_POSTGRES)
+
+        for action in alter.args.get("actions") or ():
+            if isinstance(action, exp.DropPrimaryKey):
+                notes.setdefault(_DROP_PRIMARY_KEY, [])
+            elif isinstance(action, exp.RenameIndex):
+                notes.setdefault(_RENAME_INDEX.format(
+                    old=in_schema(action.this), new=action.args["to"].sql(dialect=_POSTGRES)
+                ), [])
+            elif isinstance(action, exp.AlterIndex):
+                notes.setdefault(_INDEX_VISIBILITY.format(name=in_schema(action.this)), [])
+            elif not isinstance(action, exp.Drop):
+                continue
+            elif str(action.args.get("kind") or "").upper() == "INDEX":
+                notes.setdefault(_DROP_INDEX.format(name=in_schema(action.this)), [])
+            elif str(action.args.get("kind") or "").upper() == "FOREIGN KEY":
+                action.set("kind", "CONSTRAINT")
+                notes.setdefault(_DROP_FOREIGN_KEY, [])
+
+
+_DROP_INDEX_ON_TABLE = (
+    "MySQL's DROP INDEX ... ON table is written without its ON table{options}: an index on "
+    "Aurora DSQL belongs to the schema, not the table, so its DROP INDEX names the index alone, "
+    "in the table's schema. Check the index's name: Schema Conversion names it <table>_<index> "
+    "where two tables in a schema have an index of that name."
+)
+
+
+def _without_drop_index_table(sql: str, read: Any) -> "tuple[str, list[str]]":
+    """Each MySQL ``DROP INDEX ix ON [db.]t [ALGORITHM [=] ...] [LOCK [=] ...]`` in ``sql``
+    written ``DROP INDEX [db.]ix``, as Aurora DSQL drops an index, and the note for each: its ON
+    table was a syntax error there, and passed as "Converted cleanly" (sqlglot read no ON db.t
+    and no ALGORITHM / LOCK at all). ``DROP INDEX `PRIMARY` ON t``, the table's primary key, is
+    left as written with its note."""
+    if "DROP" not in sql.upper() or "INDEX" not in sql.upper():
+        return sql, []
+    tokens = _tokenized(sql, read)
+    words = _keywords(tokens)
+    notes: list[str] = []
+    edits: list[tuple[int, int, str]] = []
+    for start, end in _statement_spans(tokens):
+        if (
+            end - start < 5
+            or words[start:start + 2] != ["DROP", "INDEX"]
+            or tokens[start + 3].token_type is not TokenType.ON
+        ):
+            continue
+        name, at, schema = tokens[start + 2], start + 5, None
+        if at + 1 < end and tokens[at].token_type is TokenType.DOT:
+            schema, at = tokens[start + 4], at + 2
+        options = at < end
+        while at < end and words[at] in ("ALGORITHM", "LOCK"):
+            at += 2 if at + 1 < end and tokens[at + 1].token_type is TokenType.EQ else 1
+            at += 1  # its value
+        if at != end:
+            continue  # more than the statement's index, table and options: as written
+        if name.text.upper() == "PRIMARY":
+            notes.append(_DROP_PRIMARY_KEY)
+            continue
+        written = sql[name.start:name.end + 1]
+        if schema is not None:
+            written = f"{sql[schema.start:schema.end + 1]}.{written}"
+        edits.append((name.start, tokens[end - 1].end + 1, written))
+        notes.append(_DROP_INDEX_ON_TABLE.format(
+            options=" and its ALGORITHM / LOCK, which Aurora DSQL does not have" if options else ""
+        ))
+    for begin, stop, written in reversed(edits):
+        sql = sql[:begin] + written + sql[stop:]
+    return sql, notes
 
 
 # Schema Conversion's note on a MySQL COMMENT (converter._comment_warning), for a statement.
@@ -1308,6 +1468,252 @@ def _owning_column(node: exp.Expression) -> str:
     return column_def.name if column_def is not None else ""
 
 
+_ALTER_COLUMN_TYPE = (
+    "ALTER TABLE ... ALTER COLUMN ... TYPE has no Aurora DSQL form and is left as written: "
+    "Aurora DSQL's ALTER TABLE cannot change a column's type. Instead, " + _NEW_COLUMN_TYPE
+)
+_SET_NOT_NULL = (
+    "ALTER COLUMN ... SET NOT NULL has no Aurora DSQL form and is left as written: Aurora "
+    "DSQL's ALTER TABLE has DROP NOT NULL but no SET NOT NULL, and a NOT NULL is declared only "
+    "in the table's CREATE TABLE. To keep NULLs out of new writes, add a CHECK (column IS NOT "
+    "NULL) with ALTER TABLE ... ADD CONSTRAINT ... NOT VALID, then check the rows already in "
+    "the table with ALTER TABLE ASYNC ... VALIDATE CONSTRAINT ...; for a true NOT NULL, create "
+    "the table again with it and copy the rows in (in batches of up to 3,000 rows per "
+    "transaction)."
+)
+
+
+_UNREAD_ALTER_COLUMN = (
+    "The converter could not read this ALTER COLUMN form, so the statement is left as written: "
+    "test it on the target. Aurora DSQL's ALTER COLUMN takes SET DEFAULT, DROP DEFAULT, DROP NOT "
+    "NULL, SET STORAGE, DROP EXPRESSION and an identity's forms (ADD GENERATED, SET GENERATED, "
+    "RESTART, DROP IDENTITY)."
+)
+
+
+def _misread(node: exp.AlterColumn) -> bool:
+    """Whether sqlglot read an ALTER COLUMN as none of its forms -- SET STATISTICS, SET
+    STORAGE, SET COMPRESSION, SET (...), SET GENERATED, SET INCREMENT BY ... -- which it writes
+    DROP DEFAULT, a change the statement never asked for, then the form itself after it."""
+    return node.args.get("allow_null") is None and all(
+        node.args.get(arg) is None or node.args.get(arg) is False
+        for arg in ("dtype", "default", "comment", "visible", "drop")
+    )
+
+
+def _alter_column_notes(tree: exp.Expression, notes: "dict[str, list[str]]") -> None:
+    """ALTER COLUMN ... TYPE and ... SET NOT NULL, which Aurora DSQL's ALTER TABLE does not
+    have, each with its note (DROP NOT NULL, SET / DROP DEFAULT are Aurora DSQL's own)."""
+    for node in tree.find_all(exp.AlterColumn):
+        if node.args.get("dtype") is not None:
+            notes.setdefault(_ALTER_COLUMN_TYPE, []).append(node.name)
+        elif node.args.get("allow_null") is False and not node.args.get("drop"):
+            notes.setdefault(_SET_NOT_NULL, []).append(node.name)
+
+
+# PostgreSQL's serial types, and the integer each is.
+_PG_SERIAL_TYPES = {
+    "smallserial": "smallint", "serial2": "smallint",
+    "serial": "integer", "serial4": "integer",
+    "bigserial": "bigint", "serial8": "bigint",
+}
+_PG_IDENTITY_TYPES = {_DT.SMALLINT: "smallint", _DT.INT: "integer", _DT.BIGINT: "bigint"}
+
+
+def _pg_serial(kind: exp.DataType) -> Optional[str]:
+    """The serial type ``kind`` is, as PostgreSQL names it (``serial4``, sqlglot reads as a
+    user-defined type, included), else ``None``."""
+    if kind.this in (_DT.SMALLSERIAL, _DT.SERIAL, _DT.BIGSERIAL):
+        return kind.this.value.lower()
+    named = kind.args.get("kind") if kind.this is _DT.USERDEFINED else None
+    name = named.name.lower() if isinstance(named, exp.Identifier) else ""
+    return name if name in _PG_SERIAL_TYPES else None
+
+
+def _identity_options(identity: exp.GeneratedAsIdentityColumnConstraint) -> "list[str]":
+    """An identity's sequence options as PostgreSQL writes them, each one read: START WITH,
+    INCREMENT BY, MINVALUE, MAXVALUE, CYCLE / NO CYCLE."""
+    options = [
+        f"{word} {identity.args[arg].sql(dialect=_POSTGRES)}"
+        for arg, word in (
+            ("start", "START WITH"), ("increment", "INCREMENT BY"),
+            ("minvalue", "MINVALUE"), ("maxvalue", "MAXVALUE"),
+        )
+        if identity.args.get(arg) is not None
+    ]
+    cycle = identity.args.get("cycle")
+    if cycle is not None:
+        options.append("CYCLE" if cycle else "NO CYCLE")
+    return options
+
+
+def _pg_identity_column(column_def: exp.ColumnDef, notes: "dict[str, list[str]]") -> None:
+    """A CREATE TABLE's serial or identity column written as Schema Conversion writes a
+    generated key, in place, with a note: a bigint identity with its CACHE stated, which is
+    the only one Aurora DSQL takes. ``serial`` was ``INT GENERATED BY DEFAULT AS IDENTITY``,
+    and an identity kept its integer type and had no CACHE, each "Converted cleanly". An
+    identity's ALWAYS and its options (START WITH, INCREMENT BY, ...) are kept."""
+    from dsql_migrator.core.converter import _IDENTITY_CACHE_SIZE
+
+    kind = column_def.args["kind"]
+    constraints = list(column_def.args.get("constraints") or ())
+    identity = next(
+        (
+            c for c in constraints
+            if isinstance(c.args.get("kind"), exp.GeneratedAsIdentityColumnConstraint)
+            and c.args["kind"].args.get("expression") is None
+        ),
+        None,
+    )
+    serial = _pg_serial(kind)
+    source = _PG_SERIAL_TYPES[serial] if serial else _PG_IDENTITY_TYPES.get(kind.this)
+    if source is None or (serial is None and identity is None):
+        return
+    # sqlglot cannot read an identity's CACHE, so the clause is written as text -- its
+    # options too: sqlglot wrote a MINVALUE / MAXVALUE only beside a START, INCREMENT or CYCLE,
+    # and ``MAXVALUE 100CYCLE``.
+    always = identity is not None and identity.args["kind"].this is True
+    head = f"GENERATED {'ALWAYS' if always else 'BY DEFAULT'} AS IDENTITY"
+    options = _identity_options(identity.args["kind"]) if identity is not None else []
+    written = f"{head} ({' '.join(options)})" if options else head
+    clause = f"{head} ({' '.join([*options, f'CACHE {_IDENTITY_CACHE_SIZE}'])})"
+    generated = exp.ColumnConstraint(kind=exp.var(clause))
+    if identity is not None:
+        constraints[constraints.index(identity)] = generated
+    else:
+        constraints.insert(0, generated)
+    column_def.set("kind", exp.DataType(this=_DT.BIGINT))
+    column_def.set("constraints", constraints)
+    widened = "" if source == "bigint" else f", so the column is widened from {source} to bigint"
+    notes.setdefault(
+        f"{serial.upper() if serial else written} is written BIGINT {clause}, as "
+        "Schema Conversion writes a generated key: Aurora DSQL generates a value only through "
+        f"an identity on a bigint column, with its CACHE stated{widened}. With that cache the "
+        "values are unique but not in insert order across connections, and gaps appear; CACHE "
+        "1 keeps them closer to that order, at a cost under concurrent inserts.",
+        [],
+    ).append(column_def.name)
+
+
+# An ALTER TABLE action's first word that adds a constraint, not a column (sqlglot's tokenizer
+# reads PRIMARY KEY and FOREIGN KEY as one token).
+_ADDED_CONSTRAINT_WORDS = frozenset(
+    {"CONSTRAINT", "CHECK", "FOREIGN", "UNIQUE", "PRIMARY", "EXCLUDE"}
+)
+# What ends an added column's type: a constraint, which Aurora DSQL's ADD COLUMN refuses.
+_COLUMN_CONSTRAINT_WORDS = frozenset(
+    {"NOT", "NULL", "DEFAULT", "CHECK", "PRIMARY", "UNIQUE", "REFERENCES", "GENERATED",
+     "CONSTRAINT"}
+)
+# A quoted name or a string, never read as a keyword.
+_NO_KEYWORD_TOKENS = frozenset({
+    TokenType.IDENTIFIER, TokenType.STRING, TokenType.NATIONAL_STRING, TokenType.RAW_STRING,
+    TokenType.HEREDOC_STRING, TokenType.BYTE_STRING, TokenType.HEX_STRING, TokenType.BIT_STRING,
+    TokenType.UNICODE_STRING,
+})
+
+
+def _tokenized(sql: str, read: Any) -> "list[Token]":
+    """``sql``'s tokens in the ``read`` dialect, or none when it cannot be tokenized."""
+    try:
+        return read().tokenize(sql)
+    except sqlglot.errors.SqlglotError:
+        return []
+
+
+def _keywords(tokens: "Sequence[Token]") -> "list[str]":
+    """Each token's text upper-cased, a quoted name or a string blanked: never a keyword."""
+    return [
+        "" if token.token_type in _NO_KEYWORD_TOKENS else token.text.upper() for token in tokens
+    ]
+
+
+_UNREAD_COLUMN_TYPE = (
+    "Aurora DSQL has no {type} column type, and the converter could read this ALTER TABLE only "
+    "as written, so the type is left as written: make it {target}, as Schema Conversion does."
+)
+
+
+def _command_alter_column_notes(
+    sql: str, type_notes: "dict[str, list[str]]", alter_notes: "dict[str, list[str]]"
+) -> None:
+    """The column changes of a PostgreSQL ALTER TABLE sqlglot read only as written, told from
+    its tokens, as a statement it reads is noted (:func:`_rewrite_pg_ddl`): an ADD COLUMN's
+    constraint or serial type (Aurora DSQL's ADD COLUMN takes a name and a type only), its type
+    Aurora DSQL has no column of (an array: jsonb), an ALTER COLUMN ... TYPE or SET NOT NULL,
+    and an ALTER COLUMN form Aurora DSQL does not list (SET STATISTICS, SET COMPRESSION, SET
+    (...), RESET (...)). Only ADD CONSTRAINT was checked (:func:`_command_add_constraint_notes`),
+    so each such statement was "Converted cleanly"."""
+    from dsql_migrator.core.converter_postgres import substitute_pg_unsupported_type
+
+    try:
+        tokens = Postgres().tokenize(sql)
+    except sqlglot.errors.SqlglotError:
+        return
+    words = [
+        "" if token.token_type in _NO_KEYWORD_TOKENS else token.text.upper() for token in tokens
+    ]
+    if words[:2] != ["ALTER", "TABLE"]:
+        return
+    at = 2 + (2 if words[2:4] == ["IF", "EXISTS"] else 0)
+    at += 1 if at < len(words) and words[at] == "ONLY" else 0
+    at += 1  # the table's name, schema-qualified or not, and an inheritance *
+    while at + 1 < len(tokens) and tokens[at].token_type is TokenType.DOT:
+        at += 2
+    at += 1 if at < len(tokens) and tokens[at].token_type is TokenType.STAR else 0
+    actions, start, depth = [], at, 0
+    for index in range(at, len(tokens)):
+        depth += {TokenType.L_PAREN: 1, TokenType.R_PAREN: -1}.get(tokens[index].token_type, 0)
+        if depth == 0 and tokens[index].token_type is TokenType.COMMA:
+            actions.append((start, index))
+            start = index + 1
+    actions.append((start, len(tokens)))
+    for first, end in actions:
+        action = words[first:end]
+        verb, second = (action + ["", ""])[:2]
+        if verb == "ADD" and second.split(" ")[0] not in _ADDED_CONSTRAINT_WORDS:
+            name = first + (2 if second == "COLUMN" else 1)
+            name += 3 if words[name:name + 3] == ["IF", "NOT", "EXISTS"] else 0
+            type_end, depth = name + 1, 0
+            while type_end < end:
+                depth += {TokenType.L_PAREN: 1, TokenType.R_PAREN: -1}.get(
+                    tokens[type_end].token_type, 0
+                )
+                if depth == 0 and words[type_end].split(" ")[0] in _COLUMN_CONSTRAINT_WORDS:
+                    break
+                type_end += 1
+            if name >= end or type_end == name + 1:
+                continue
+            column = tokens[name].text
+            written = sql[tokens[name + 1].start:tokens[type_end - 1].end + 1]
+            if type_end < end or written.lower() in _PG_SERIAL_TYPES:
+                alter_notes.setdefault(_ADD_COLUMN_CONSTRAINT, []).append(column)
+            # int[], int[3], int ARRAY, int ARRAY[3]: an array, any size.
+            spelled = re.sub(
+                r"\s*(?:\[\s*\d*\s*\]|\barray\b(?:\s*\[\s*\d*\s*\])?)\s*$", "[]",
+                " ".join(written.lower().split()),
+            )
+            target, _note = substitute_pg_unsupported_type(spelled)
+            if target is not None:
+                type_notes.setdefault(
+                    _UNREAD_COLUMN_TYPE.format(type=written, target=target), []
+                ).append(column)
+        elif verb == "ALTER" and second != "CONSTRAINT":
+            name = first + (2 if second == "COLUMN" else 1)
+            if name >= end:
+                continue
+            change = words[name + 1:end]  # after the column's name, which may be "type"
+            if "TYPE" in change:
+                alter_notes.setdefault(_ALTER_COLUMN_TYPE, []).append(tokens[name].text)
+            elif change[:3] == ["SET", "NOT", "NULL"]:
+                alter_notes.setdefault(_SET_NOT_NULL, []).append(tokens[name].text)
+            elif change[:2] in (
+                ["SET", "STATISTICS"], ["SET", "COMPRESSION"], ["SET", "("], ["RESET", "("]
+            ):
+                # Forms Aurora DSQL's ALTER COLUMN does not list (it lists SET STORAGE).
+                alter_notes.setdefault(_UNREAD_ALTER_COLUMN, []).append(tokens[name].text)
+
+
 def _rewrite_pg_ddl(tree: exp.Expression) -> "list[QueryWarning]":
     """A PostgreSQL CREATE TABLE / ALTER TABLE ADD COLUMN's column types Aurora DSQL lacks,
     written as Schema Conversion writes them, in place, each with that step's MANUAL note
@@ -1315,9 +1721,12 @@ def _rewrite_pg_ddl(tree: exp.Expression) -> "list[QueryWarning]":
     is jsonb, a range text, money numeric(23,4), xml / bit / tsvector / a geometric type text.
     An array is a column type Aurora DSQL refuses (0A000), not a value: in an expression, a
     cast (``x::int[]``), a function's parameter or result, or a SELECT's column definition
-    list (``AS x(tags text[])``) it is supported and left alone (:func:`_column_place`). ALTER
-    COLUMN ... TYPE, which Aurora DSQL's ALTER TABLE does not have, an ADD COLUMN's
-    constraints and an ADD CONSTRAINT are flagged as for a MySQL source."""
+    list (``AS x(tags text[])``) it is supported and left alone (:func:`_column_place`). A
+    CREATE TABLE's serial or identity column is a bigint identity with its CACHE
+    (:func:`_pg_identity_column`). ALTER COLUMN ... TYPE / SET NOT NULL, which Aurora DSQL's
+    ALTER TABLE does not have, an ADD COLUMN's constraints (a serial type's identity among
+    them) and an ADD CONSTRAINT are flagged as for a MySQL source, also in an ALTER TABLE
+    sqlglot read only as written (:func:`_command_alter_column_notes`)."""
     from dsql_migrator.core.converter_postgres import substitute_pg_unsupported_type
 
     type_notes: dict[str, list[str]] = {}
@@ -1329,6 +1738,12 @@ def _rewrite_pg_ddl(tree: exp.Expression) -> "list[QueryWarning]":
             continue
         if place == "add":
             _add_column_constraints(column_def, alter_notes)
+            if _pg_serial(kind) is not None:
+                # sqlglot writes it INT GENERATED BY DEFAULT AS IDENTITY NOT NULL.
+                alter_notes.setdefault(_ADD_COLUMN_CONSTRAINT, []).append(column_def.name)
+        else:
+            _pg_identity_column(column_def, type_notes)
+            kind = column_def.args["kind"]
         written = kind.sql(dialect=_POSTGRES).lower()
         if kind.this is _DT.ARRAY:
             written = re.sub(r"\[\s*\d*\s*\]", "[]", written)  # int[3]: an array, any size
@@ -1350,14 +1765,10 @@ def _rewrite_pg_ddl(tree: exp.Expression) -> "list[QueryWarning]":
                 f"SET DEFAULT ..., as a {target} value{example}."
             )
         type_notes.setdefault(note, []).append(column_def.name)
-    for node in tree.find_all(exp.AlterColumn):
-        if node.args.get("dtype") is not None:
-            alter_notes.setdefault(
-                "ALTER TABLE ... ALTER COLUMN ... TYPE has no Aurora DSQL form and is left as "
-                "written: Aurora DSQL's ALTER TABLE cannot change a column's type. Instead, "
-                + _NEW_COLUMN_TYPE,
-                [],
-            ).append(node.name)
+    _alter_column_notes(tree, alter_notes)
+    for command in tree.find_all(exp.Command):
+        if str(command.this or "").strip().upper() == "ALTER":
+            _command_alter_column_notes(command.sql(dialect=_POSTGRES), type_notes, alter_notes)
     return [
         *_ddl_warnings(CODE_COLUMN_TYPE, type_notes),
         *_ddl_warnings(CODE_ALTER_COLUMN, alter_notes),
@@ -1480,6 +1891,187 @@ def _command_add_constraint_notes(sql: str) -> "list[str]":
     if checks > not_valid:
         notes.append(_NOT_VALID_EACH)
     return notes
+
+
+# ---------------------------------------------------------------------------------------
+# Statements Aurora DSQL refuses whole (both sources), each "Converted cleanly" before: its DML
+# is INSERT, UPDATE and DELETE only; it has no TRUNCATE and no temporary tables; and it takes
+# a sequence only with its CACHE stated, as 1 or at least 65536.
+# ---------------------------------------------------------------------------------------
+
+_MERGE_NOTE = (
+    "Aurora DSQL has no MERGE, so this statement is left as written. When it matches on a "
+    "primary key or a unique index, write it as INSERT ... ON CONFLICT (key) DO UPDATE SET "
+    "...; otherwise as an UPDATE of the matched rows and an INSERT ... SELECT ... WHERE NOT "
+    "EXISTS (...) of the others (and a DELETE for a WHEN MATCHED THEN DELETE), in one "
+    "transaction."
+)
+_TRUNCATE_NOTE = (
+    "Aurora DSQL has no TRUNCATE, so this statement is left as written: empty the table with "
+    "DELETE FROM in batches of up to 3,000 rows per transaction, or drop it and create it "
+    "again (DROP TABLE, then CREATE TABLE)."
+)
+_TEMPORARY_NOTE = (
+    "Aurora DSQL has no temporary tables or views, so this statement is left as written: for "
+    "a result used within one statement, use a CTE (WITH ...) or a subquery; otherwise create "
+    "a regular table with a session-specific name and drop it when done."
+)
+_SEQUENCE_CACHE_NOTE = (
+    "Aurora DSQL takes a sequence only with its CACHE stated, as 1 (one value at a time, in "
+    "order) or at least 65536 (faster under concurrent inserts, but each session takes a "
+    "block, so values arrive out of order with gaps), so this statement is left as written: "
+    "give it CACHE 1 or CACHE 65536."
+)
+_CREATE_TABLE_AS_NOTE = (
+    "Aurora DSQL creates no table from a query (CREATE TABLE ... AS, SELECT ... INTO), so this "
+    "statement is left as written: create the table with CREATE TABLE and a primary key, then "
+    "fill it with INSERT INTO ... SELECT ..., up to 3,000 rows per transaction."
+)
+_MATERIALIZED_VIEW_NOTE = (
+    "Aurora DSQL has no materialized views, so this statement is left as written: use a view "
+    "(CREATE VIEW), or a table filled with INSERT INTO ... SELECT ... that the application "
+    "refreshes."
+)
+# The smallest CACHE above 1 Aurora DSQL takes (the one the tool writes for an identity).
+_ACCEPTED_SEQUENCE_CACHE = 65536
+
+
+def _refused_cache(cache: object) -> bool:
+    """Whether a sequence's CACHE (``None`` when not stated) is one Aurora DSQL refuses."""
+    if not isinstance(cache, exp.Literal) or cache.is_string:
+        return cache is None
+    try:
+        value = int(cache.this)
+    except ValueError:
+        return False
+    return value != 1 and value < _ACCEPTED_SEQUENCE_CACHE
+
+
+def _create_head(words: "Sequence[str]") -> "tuple[bool, int]":
+    """Whether a CREATE's ``words`` make it temporary, and where the kind of object it creates
+    is named: CREATE [OR REPLACE] [GLOBAL | LOCAL] [TEMP | TEMPORARY] [UNLOGGED | RECURSIVE]
+    kind. A TEMP anywhere else is a name (``CREATE SCHEMA temp``)."""
+    at = 1 + (2 if list(words[1:3]) == ["OR", "REPLACE"] else 0)
+    at += 1 if at < len(words) and words[at] in ("GLOBAL", "LOCAL") else 0
+    temporary = at < len(words) and words[at] in ("TEMP", "TEMPORARY")
+    at += 1 if temporary else 0
+    at += 1 if at < len(words) and words[at] in ("UNLOGGED", "RECURSIVE") else 0
+    return temporary, at
+
+
+def _sequence_cache_refused(
+    verb: str, tokens: "Sequence[Token]", words: "Sequence[str]", at: int
+) -> bool:
+    """Whether a CREATE / ALTER SEQUENCE read only as written, ``SEQUENCE`` at ``at``, states a
+    CACHE Aurora DSQL refuses -- a CREATE SEQUENCE none -- read after the sequence's name (which
+    may be "cache")."""
+    at += 1
+    if list(words[at:at + 3]) == ["IF", "NOT", "EXISTS"]:
+        at += 3
+    elif list(words[at:at + 2]) == ["IF", "EXISTS"]:
+        at += 2
+    at += 1  # the sequence's name, schema-qualified or not
+    while at + 1 < len(tokens) and tokens[at].token_type is TokenType.DOT:
+        at += 2
+    for index in range(at, len(words) - 1):
+        if words[index] == "CACHE":
+            value = tokens[index + 1]
+            return value.token_type is TokenType.NUMBER and _refused_cache(
+                exp.Literal.number(value.text)
+            )
+    return verb == "CREATE"  # an ALTER SEQUENCE keeps its CACHE
+
+
+def _runs_merge(verb: str, rest: str, read: Any) -> bool:
+    """Whether an EXPLAIN or a PREPARE read only as written (``rest``, after its verb) holds a
+    MERGE: EXPLAIN's statement after its options (``(ANALYZE, ...)``, ANALYZE, VERBOSE),
+    PREPARE's after its AS."""
+    tokens = _tokenized(rest, read)
+    words = _keywords(tokens)
+    explain = verb == "EXPLAIN"
+    at, depth = (0 if explain else len(words)), 0
+    for index, token in enumerate(tokens):
+        depth += {TokenType.L_PAREN: 1, TokenType.R_PAREN: -1}.get(token.token_type, 0)
+        if explain and index == 0 and depth == 0:
+            break  # no (options)
+        if depth == 0 and (explain or words[index] == "AS"):
+            at = index + 1
+            break
+    while explain and at < len(words) and words[at] in ("ANALYZE", "ANALYSE", "VERBOSE"):
+        at += 1
+    return at < len(words) and words[at] == "MERGE"
+
+
+def _refused_statement_warnings(tree: exp.Expression, read: Any) -> "list[QueryWarning]":
+    """A MANUAL note for each statement Aurora DSQL refuses whole, left as written (both
+    sources): a MERGE (anywhere, a WITH's, an EXPLAIN's and a PREPARE's included), a TRUNCATE,
+    a temporary table or view (CREATE TEMPORARY ..., SELECT ... INTO TEMP, MySQL's DROP
+    TEMPORARY TABLE), a CREATE SEQUENCE with no CACHE or one between 2 and 65535, an ALTER
+    SEQUENCE ... CACHE of that range, a table created from a query (CREATE TABLE ... AS or
+    ... SELECT, SELECT ... INTO a table) and a materialized view. A statement sqlglot read only as written is told from its
+    tokens in the ``read`` dialect: TEMP only where CREATE's head says it, SEQUENCE only as the
+    kind of object a CREATE or an ALTER names, never a name."""
+    merge = tree.find(exp.Merge) is not None
+    truncate = tree.find(exp.TruncateTable) is not None
+    table_as = any(_into_creates_table(into) for into in tree.find_all(exp.Into))
+    materialized = False
+    temporary = any(into.args.get("temporary") for into in tree.find_all(exp.Into)) or any(
+        drop.args.get("temporary") for drop in tree.find_all(exp.Drop)
+    )
+    sequence_cache = False
+    for create in tree.find_all(exp.Create):
+        properties = create.args.get("properties")
+        temporary = temporary or any(
+            isinstance(prop, exp.TemporaryProperty)
+            for prop in (properties.expressions if properties is not None else ())
+        )
+        kind = str(create.args.get("kind") or "").upper()
+        props = properties.expressions if properties is not None else ()
+        if kind == "TABLE" and (
+            isinstance(create.args.get("expression"), (exp.Query, exp.Values))
+            or any(isinstance(prop, exp.ExecuteAsProperty) for prop in props)
+        ):
+            table_as = True
+        if kind == "VIEW" and any(isinstance(prop, exp.MaterializedProperty) for prop in props):
+            materialized = True
+        if kind == "SEQUENCE":
+            sequence = create.find(exp.SequenceProperties)
+            if _refused_cache(sequence.args.get("cache") if sequence is not None else None):
+                sequence_cache = True
+    for command in tree.find_all(exp.Command):
+        # Its verb and the text after it (a comment before it is no word).
+        verb = str(command.this or "").strip().upper()
+        rest = command.text("expression")
+        if verb in ("EXPLAIN", "PREPARE"):
+            merge = merge or _runs_merge(verb, rest, read)
+            continue
+        merge = merge or verb == "MERGE"
+        truncate = truncate or verb == "TRUNCATE"
+        if verb not in ("CREATE", "ALTER"):
+            continue
+        tokens = _tokenized(f"{verb} {rest}", read)
+        words = _keywords(tokens)
+        temp, at = _create_head(words) if verb == "CREATE" else (False, 1)
+        kind = words[at] if at < len(words) else ""
+        temporary = temporary or (temp and kind in ("TABLE", "VIEW", "SEQUENCE"))
+        materialized = materialized or (
+            verb == "CREATE" and list(words[at:at + 2]) == ["MATERIALIZED", "VIEW"]
+        )
+        if kind == "SEQUENCE" and _sequence_cache_refused(verb, tokens, words, at):
+            sequence_cache = True
+    found = [
+        (merge, _MERGE_NOTE, CODE_MERGE),
+        (truncate, _TRUNCATE_NOTE, CODE_TRUNCATE),
+        (sequence_cache, _SEQUENCE_CACHE_NOTE, CODE_SEQUENCE_CACHE),
+        (temporary, _TEMPORARY_NOTE, CODE_TEMPORARY_TABLE),
+        (table_as, _CREATE_TABLE_AS_NOTE, CODE_CREATE_TABLE_AS),
+        (materialized, _MATERIALIZED_VIEW_NOTE, CODE_MATERIALIZED_VIEW),
+    ]
+    return [
+        QueryWarning(code=code, classification=Classification.MANUAL, message=note)
+        for refused, note, code in found
+        if refused
+    ]
 
 
 def _drop_from_dual(tree: exp.Expression) -> None:
@@ -5198,6 +5790,127 @@ class _PostgresQueryDialect(Postgres):
             return super().unicodestring_sql(expression)
 
 
+def _statement_spans(tokens: "Sequence[Token]") -> "list[tuple[int, int]]":
+    """The ``[start, end)`` token ranges of the statements ``tokens`` hold, split on each
+    semicolon outside parentheses (a block's ``BEGIN; ...; COMMIT`` is three)."""
+    spans, start, depth = [], 0, 0
+    for index, token in enumerate(tokens):
+        if token.token_type is TokenType.L_PAREN:
+            depth += 1
+        elif token.token_type is TokenType.R_PAREN:
+            depth = max(depth - 1, 0)
+        elif token.token_type is TokenType.SEMICOLON and depth == 0:
+            if index > start:
+                spans.append((start, index))
+            start = index + 1
+    if start < len(tokens):
+        spans.append((start, len(tokens)))
+    return spans
+
+
+def _create_index_at(tokens: "Sequence[Token]", start: int, end: int) -> Optional[int]:
+    """Where the INDEX of the statement ``tokens[start:end]`` is when it is a CREATE [UNIQUE]
+    INDEX, else ``None``."""
+    at = start + (2 if end - start > 2 and tokens[start + 1].token_type is TokenType.UNIQUE else 1)
+    if (
+        at < end
+        and tokens[start].token_type is TokenType.CREATE
+        and tokens[at].token_type is TokenType.INDEX
+    ):
+        return at
+    return None
+
+
+def _without_async_index(
+    sql: str, read: Any, *, is_postgres: bool = True
+) -> "tuple[str, list[bool]]":
+    """``sql`` without the ASYNC of each Aurora DSQL ``CREATE [UNIQUE] INDEX ASYNC`` in it,
+    and -- when it had one -- whether each CREATE INDEX statement had it, in order, for the
+    converted SQL to have it again (:func:`_with_async_index`); an empty list when none had
+    it. sqlglot read ASYNC as the index's name, and wrote the form the converter's own notes
+    give as ``CREATE INDEX ASYNC ON ix ON T(a)``. Every statement of a block is read (``BEGIN;
+    CREATE INDEX ASYNC ...; COMMIT``), and the space before the word goes with it.
+
+    ASYNC is the keyword before an index's name, IF NOT EXISTS, or -- on a PostgreSQL source,
+    as Aurora DSQL reads it, naming the index itself -- ON. A MySQL index needs a name, so
+    there ``CREATE INDEX async ON t (a)`` names the index async, and is kept."""
+    if "ASYNC" not in sql.upper():
+        return sql, []
+    tokens = _tokenized(sql, read)
+    flags: list[bool] = []
+    cuts: list[tuple[int, int]] = []
+    for start, end in _statement_spans(tokens):
+        at = _create_index_at(tokens, start, end)
+        if at is None:
+            continue
+        word = tokens[at + 1] if at + 1 < end else None
+        after = tokens[at + 2] if at + 2 < end else None
+        written = (
+            word is not None
+            and after is not None
+            and word.token_type is TokenType.VAR
+            and word.text.upper() == "ASYNC"
+            and after.token_type is not TokenType.USING
+            and (is_postgres or after.token_type is not TokenType.ON)
+        )
+        flags.append(written)
+        if written:
+            gap = sql[tokens[at].end + 1:word.start]
+            cuts.append((tokens[at].end + 1 if gap.isspace() else word.start, word.end + 1))
+    for begin, stop in reversed(cuts):
+        sql = sql[:begin] + sql[stop:]
+    return sql, (flags if cuts else [])
+
+
+def _with_async_index(sql: str, flags: "Sequence[bool]", read: Any) -> Optional[str]:
+    """The converted ``sql`` with ASYNC written again after the INDEX of each CREATE [UNIQUE]
+    INDEX statement ``flags`` marks (:func:`_without_async_index`), in order -- a block may mix
+    CREATE INDEX ASYNC and a plain CREATE INDEX -- or ``None`` when its CREATE INDEX statements
+    are not the source's, so ASYNC has no place to be written."""
+    if not any(flags):
+        return sql
+    tokens = _tokenized(sql, Postgres) or _tokenized(sql, read)
+    heads = [
+        at
+        for start, end in _statement_spans(tokens)
+        if (at := _create_index_at(tokens, start, end)) is not None
+    ]
+    if len(heads) != len(flags):
+        return None
+    for at, flag in reversed(list(zip(heads, flags))):
+        if flag:
+            place = tokens[at].end + 1
+            sql = f"{sql[:place]} ASYNC{sql[place:]}"
+    return sql
+
+
+def _without_sequence_no_cycle(sql: str, read: Any) -> str:
+    """Each ``CREATE SEQUENCE`` of ``sql`` without its ``NO CYCLE``, which is the default:
+    sqlglot read the NO as nothing and the CYCLE after it as the option, so ``CREATE SEQUENCE s
+    NO CYCLE CACHE 65536`` was converted to ``... CACHE 65536 CYCLE`` -- a sequence that wraps
+    round -- and graded Automatic. Every statement of a block is read."""
+    if "CYCLE" not in sql.upper():
+        return sql
+    tokens = _tokenized(sql, read)
+    words = [
+        token.text.upper() if token.token_type not in _NO_KEYWORD_TOKENS else ""
+        for token in tokens
+    ]
+    cuts: list[tuple[int, int]] = []
+    for start, end in _statement_spans(tokens):
+        head = [w for w in words[start:start + 3] if w not in ("TEMP", "TEMPORARY", "UNLOGGED")]
+        if words[start] != "CREATE" or "SEQUENCE" not in head[:2]:
+            continue
+        for index in range(start + 1, end - 1):
+            if words[index] == "NO" and words[index + 1] == "CYCLE":
+                gap = sql[tokens[index - 1].end + 1:tokens[index].start]
+                begin = tokens[index - 1].end + 1 if gap.isspace() else tokens[index].start
+                cuts.append((begin, tokens[index + 1].end + 1))
+    for begin, stop in reversed(cuts):
+        sql = sql[:begin] + sql[stop:]
+    return sql
+
+
 def _as_written(result: QueryConversionResult) -> QueryConversionResult:
     """A PostgreSQL ``result`` with no converted SQL, its kind told from its tokens
     (:func:`classify_as_written`), and -- for one SELECT or DDL -- marked ``test_as_written``
@@ -5318,11 +6031,22 @@ class QueryConverter:
         misfire.
         """
         engine = "PostgreSQL" if self._is_postgres else "MySQL"
+        read = _PostgresQueryDialect if self._is_postgres else _MySqlQueryDialect
+        # Aurora DSQL's CREATE INDEX ASYNC, parsed without its ASYNC, which sqlglot reads as
+        # the index's name, and written again after the render, in each statement that had it.
+        source, async_index = _without_async_index(sql, read, is_postgres=self._is_postgres)
+        source = _without_sequence_no_cycle(source, read)
+        # MySQL's DROP INDEX ix ON t, written as Aurora DSQL drops an index, before the parse:
+        # sqlglot reads no ON db.t and no ALGORITHM / LOCK.
+        source, drop_index_notes = (
+            (source, []) if self._is_postgres else _without_drop_index_table(source, read)
+        )
         # MySQL's LOW_PRIORITY / QUICK / IGNORE ... after the verb and HIGH_PRIORITY /
         # SQL_NO_CACHE ... after a SELECT, which sqlglot refuses or reads as a table or a
         # column: the parse is of the statement without them.
-        parsed, modifiers = (sql, []) if self._is_postgres else _without_dml_modifiers(sql)
-        read = _PostgresQueryDialect if self._is_postgres else _MySqlQueryDialect
+        parsed, modifiers = (
+            (source, []) if self._is_postgres else _without_dml_modifiers(source)
+        )
         mysql57 = False
         try:
             tree = sqlglot.parse_one(parsed, read=read)
@@ -5338,7 +6062,7 @@ class QueryConverter:
                 return failed
             # A SQL_CACHE MySQL 8.0 cannot read as a column there (SELECT SQL_CACHE * ...): the
             # statement is MySQL 5.7's, read as 5.7 reads it -- its query-cache modifier.
-            parsed, modifiers = _without_dml_modifiers(sql, mysql57=True)
+            parsed, modifiers = _without_dml_modifiers(source, mysql57=True)
             try:
                 tree = sqlglot.parse_one(parsed, read=read)
             except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
@@ -5356,6 +6080,19 @@ class QueryConverter:
         # Classify BEFORE the in-place ON CONFLICT rewrite so the kind reflects
         # the source statement (the rewrite does not change the verb anyway).
         statement_kind = classify_statement(tree)
+        unread = (
+            [node.name for node in tree.find_all(exp.AlterColumn) if _misread(node)]
+            if self._is_postgres
+            else []
+        )
+        if unread:
+            # sqlglot wrote a DROP DEFAULT the statement never asked for: left as written.
+            return self._manual_review(
+                sql,
+                CODE_ALTER_COLUMN,
+                _ddl_warnings(CODE_ALTER_COLUMN, {_UNREAD_ALTER_COLUMN: unread})[0].message,
+                statement_kind=statement_kind,
+            )
         warnings: list[QueryWarning] = []
         having_warnings: list[QueryWarning] = []
         # Both sources; before the time zone's rewrite reads which statements a transaction
@@ -5436,6 +6173,12 @@ class QueryConverter:
             # A DDL's column types as Schema Conversion writes them, after the expression
             # rewrite, which reads a DEFAULT but must not read the CHECK an ENUM gets.
             warnings.extend(_rewrite_mysql_ddl(tree))
+            warnings.extend(
+                QueryWarning(
+                    code=CODE_MYSQL_ONLY_DDL, classification=Classification.MANUAL, message=note
+                )
+                for note in dict.fromkeys(drop_index_notes)
+            )
             if mixed_case is not None:
                 warnings.append(mixed_case)
             if mixed_label is not None:
@@ -5454,6 +6197,9 @@ class QueryConverter:
             # After every rewrite: MySQL's !, its chained comparisons and its bit operators
             # in parentheses where PostgreSQL would read them otherwise.
             parenthesize_mysql_operators(tree)
+        # A statement Aurora DSQL refuses whole: MERGE, TRUNCATE, a temporary table, a
+        # sequence's CACHE.
+        warnings.extend(_refused_statement_warnings(tree, read))
         # Last, on the converted tree PostgreSQL will read, and before the render, so a
         # rewritten lock strength reaches the converted SQL.
         warnings.extend(_row_lock_warnings(tree, is_postgres=self._is_postgres))
@@ -5469,7 +6215,9 @@ class QueryConverter:
         try:
             # A PostgreSQL source's own dialect writes its escape strings as it wrote them.
             write = read if self._is_postgres else _POSTGRES
-            converted_sql = tree.sql(dialect=write, pretty=pretty)
+            # sqlglot pads a pretty TRUNCATE's table list with spaces ('TRUNCATE TABLE   t').
+            pretty_ok = pretty and not isinstance(tree, exp.TruncateTable)
+            converted_sql = tree.sql(dialect=write, pretty=pretty_ok)
             if ignored:
                 converted_sql = _with_ignore(converted_sql, ignored)
         except sqlglot.errors.SqlglotError as exc:
@@ -5480,6 +6228,17 @@ class QueryConverter:
                 f"manual review: {sqlglot_error_text(exc)}",
                 statement_kind=statement_kind,
             )
+        if async_index:
+            written = _with_async_index(converted_sql, async_index, read)
+            if written is None:  # never silently a CREATE INDEX without its ASYNC
+                return self._manual_review(
+                    sql,
+                    CODE_RENDER_ERROR,
+                    "The converted SQL has no CREATE INDEX to write ASYNC in; flag for "
+                    "manual review, and write it for Aurora DSQL by hand.",
+                    statement_kind=statement_kind,
+                )
+            converted_sql = written
 
         return QueryConversionResult(
             original_sql=sql,
@@ -5557,5 +6316,11 @@ __all__ = [
     "CODE_MYSQL_ONLY_DDL",
     "CODE_ALTER_COLUMN",
     "CODE_ADD_CONSTRAINT",
+    "CODE_MERGE",
+    "CODE_TRUNCATE",
+    "CODE_TEMPORARY_TABLE",
+    "CODE_SEQUENCE_CACHE",
+    "CODE_CREATE_TABLE_AS",
+    "CODE_MATERIALIZED_VIEW",
     "CODE_TEST_AS_WRITTEN",
 ]

@@ -768,3 +768,82 @@ def test_a_key_named_pk_is_cast_but_sorted_as_itself() -> None:
     text = build_pg_pk_token_sql(table, "pk", 5, source_is_postgres=True).as_string(None)
     assert text.startswith('SELECT "pk"::text AS pk, ')
     assert text.endswith(' FROM "app"."t" ORDER BY "app"."t"."pk" LIMIT 5')
+
+
+@pytest.mark.parametrize(
+    "pg_type, key_sql",
+    [
+        ("numeric", 'round(("id")::numeric, 6)::text'),
+        ("numeric(10,2)", 'round(("id")::numeric, 2)::text'),
+        ("inet", '("id")::inet::text'),
+    ],
+)
+def test_a_postgresql_numeric_or_inet_key_is_read_as_its_token_renders_it(
+    pg_type: str, key_sql: str
+) -> None:
+    """Read as ``pk::text`` on both ends, a bare numeric key printed ``1`` on the source and
+    ``1.000000`` on Aurora DSQL (numeric(18,6)), so the row-diff sample called every sampled
+    row of a mismatched table both missing and extra. It is rendered as the row's token
+    renders the column, at one scale, by the one statement both ends run."""
+    from dsql_migrator.core.validation_sql import build_pg_pk_token_sql
+
+    table = TableDef(
+        name="app.t",
+        columns=[ColumnDef(name="id", mysql_type=pg_type, nullable=False)],
+        primary_key=["id"],
+    )
+    text = build_pg_pk_token_sql(table, "id", 5, source_is_postgres=True).as_string(None)
+    assert text.startswith(f"SELECT {key_sql} AS pk, "), text
+    assert text.endswith(' FROM "app"."t" ORDER BY "app"."t"."id" LIMIT 5')
+    # An integer key keeps its text read.
+    integer = TableDef(
+        name="app.t",
+        columns=[ColumnDef(name="id", mysql_type="integer", nullable=False)],
+        primary_key=["id"],
+    )
+    assert build_pg_pk_token_sql(integer, "id", 5, source_is_postgres=True).as_string(
+        None
+    ).startswith('SELECT "id"::text AS pk, ')
+
+
+def test_source_keys_that_read_the_same_are_named_not_collapsed() -> None:
+    """Two source rows 1.0000001 and 1.0000002 both read 1.000000 (the numeric(18,6) Aurora
+    DSQL merged them into on load): the last one used to replace the first in the sample's
+    map, so a table whose target lost a row reported nothing for it."""
+    from dsql_migrator.core.validator import _target_pk_tokens
+
+    class _Cursor:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def execute(self, _statement) -> None:
+            pass
+
+        def fetchall(self):
+            return self.rows
+
+        def close(self) -> None:
+            pass
+
+    class _Connection:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def cursor(self):
+            return _Cursor(self.rows)
+
+    table = TableDef(
+        name="app.t",
+        columns=[ColumnDef(name="id", mysql_type="numeric", nullable=False)],
+        primary_key=["id"],
+    )
+    source = _target_pk_tokens(
+        _Connection([("1.000000", "a"), ("1.000000", "a"), ("2.000000", "c")]), table, "id", 10,
+        source_is_postgres=True,
+    )
+    target = _target_pk_tokens(
+        _Connection([("1.000000", "a"), ("2.000000", "c")]), table, "id", 10,
+        source_is_postgres=True,
+    )
+    assert source == {"1.000000": "a+a", "2.000000": "c"}
+    assert source["1.000000"] != target["1.000000"] and source["2.000000"] == target["2.000000"]

@@ -1450,6 +1450,11 @@ def _target_pk_tokens(
     the primary-key index. PK and token stringified for cross-engine comparison.
     ``source_is_postgres`` is forwarded to the PG token builder for the numeric-scale rule
     (and the key read as text, :func:`build_pg_pk_token_sql`).
+
+    Keys that read the same (a PostgreSQL source's ``1.0000001`` and ``1.0000002``, both
+    ``1.000000`` at the numeric(18,6) Aurora DSQL stored them at) keep every row's token,
+    joined, so the key differs from a side that holds one row for it: the row-diff sample
+    names the key instead of the last row hiding the others.
     """
     cursor = connection.cursor()
     try:
@@ -1459,7 +1464,11 @@ def _target_pk_tokens(
         rows = cursor.fetchall()
     finally:
         _safe_close(cursor)
-    return {_norm_pk(row[0]): str(row[1]) for row in rows}
+    tokens: dict[str, str] = {}
+    for row in rows:
+        key, token = _norm_pk(row[0]), str(row[1])
+        tokens[key] = f"{tokens[key]}+{token}" if key in tokens else token
+    return tokens
 
 
 def _diff_pks(

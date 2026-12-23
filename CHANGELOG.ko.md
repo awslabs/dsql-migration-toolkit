@@ -5,6 +5,42 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 이 프로젝트의 주요 변경 사항을 기록합니다. [유의적 버전(semver)](https://semver.org/)을
 따르며, 버그 수정은 패치 릴리스로 올립니다.
 
+## v0.1.599
+
+v0.1.598의 실환경 실행에서 찾은 버그 6건(Query Converter, PostgreSQL 소스의 Full Load, 격리 행의 컬럼, 보고서 내보내기)을 고치고, Aurora DSQL이 거부하는 문장을 Query Converter가 더 많이 표시하는 릴리스입니다.
+
+### 수정
+
+- **Query Converter, MySQL DDL: 컬럼 타입을 Schema Conversion과 같게 씁니다.** 그래서 `BIGINT UNSIGNED`는 sqlglot의 `UBIGINT`가 아니라 `DECIMAL(20, 0)`이 되고, Schema Conversion이 표시하는 타입은 Review needed입니다.
+- **Query Converter, PostgreSQL DDL: 배열 컬럼은 Schema Conversion의 안내와 함께 `jsonb`가 됩니다.** Aurora DSQL은 배열 컬럼 타입을 거부합니다.
+- **Query Converter, `ALTER TABLE`:** `ADD COLUMN`이 받지 않는 제약 조건, `NOT VALID` 없는 `ADD CONSTRAINT`, `ADD PRIMARY KEY`는 Review needed이고, MySQL의 `COMMENT`는 버리지 않고 안내합니다.
+- **Query Converter: `MERGE`와 데이터를 쓰는 `WITH`는 DML이므로, Test on target이 실행하지 않습니다.** Aurora DSQL에는 `MERGE`가 없으므로 `MERGE`는 Review needed입니다.
+- **Query Converter: 읽지 못한 PostgreSQL 문장도 쓴 그대로 대상에서 테스트할 수 있습니다.** 롤백되는 트랜잭션 안의 일반 `EXPLAIN`으로 실행하고, `>>=`와 `<<=`를 읽으며, 메시지에 터미널 코드가 섞이지 않습니다.
+- **Query Converter, PostgreSQL DDL: `serial`이나 identity 컬럼은 Schema Conversion과 같이 `BIGINT GENERATED ... AS IDENTITY (CACHE 65536)`로 씁니다.** 쓴 그대로만 읽은 `ALTER TABLE`에도 컬럼 안내가 붙습니다.
+- **Query Converter: Aurora DSQL이 거부하는 문장을 더 많이 Review needed로 표시합니다:** `TRUNCATE`, 임시 테이블, `CREATE TABLE ... AS` / `SELECT ... INTO`, materialized view, `CACHE`가 1도 아니고 65536 이상도 아닌 시퀀스, `SET NOT NULL`, MySQL의 `DROP INDEX ... ON`(`DROP INDEX`로 씀), `DROP FOREIGN KEY`(`DROP CONSTRAINT`로 씀), `DROP PRIMARY KEY`, `RENAME INDEX`, 인덱스 표시 여부.
+- **Query Converter: `CREATE INDEX ASYNC`는 쓴 그대로 변환되고, 시퀀스의 `NO CYCLE`이 더 이상 `CYCLE`이 되지 않으며, `ALTER COLUMN ... SET STATISTICS`에 `DROP DEFAULT`가 붙지 않습니다.**
+- **Test on target은 Aurora DSQL에 연결하지 못했을 때 문장이 거부되었다고 하지 않고, 연결하지 못했다고 알려 줍니다.**
+- **PostgreSQL 소스의 `time`이나 `timetz` 값 `24:00:00`이 더 이상 그 테이블의 Full Load를 실패시키지 않습니다.**
+- **PostgreSQL 소스에서 다시 실행하거나 재시도한 배치가 이미 적재된 `date`, `timestamp`, `time` 키를 알아봅니다.** 중복 키로 실패하지 않습니다.
+- **Aurora DSQL 컬럼에 들어가지 않는 숫자나 문자열 때문에 격리된 행은 그 컬럼 이름을 보여 주고,** Exclude column & reload가 그 컬럼을 미리 채웁니다.
+- **Schema Conversion의 Export report는 한 형식을 만드는 동안이나 만든 직후에 누른 다른 형식의 클릭을 버리지 않고** 이어서 만듭니다.
+- **실환경 테스트:** 로컬 UI로 MySQL 8.0과 PostgreSQL 16 소스에서 Aurora DSQL까지 Schema Conversion, Full Load, Validation, Query Converter의 Test on target을 실행했습니다.
+
+### 알려진 문제
+
+- **PostgreSQL CDC에서는 `timetz` 값 `24:00:00+00`이 `00:00:00+00`으로 도착합니다.**
+- **여전히:** v0.1.597의 알려진 문제는 모두 그대로입니다.
+
+### 문서
+
+- **매뉴얼 업데이트:** §2.3, §13.7.
+
+### 업그레이드 참고
+
+- **앱 스택: 이미지만 업데이트하면 되고, IAM 변경은 없습니다**(실행 중인 작업은 먼저 끝내거나 멈추세요). 단일 EC2 호스트는 이 릴리스로 시작했을 때만 이 릴리스를 실행합니다. **CDC: 다시 배포할 것이 없습니다.**
+- **`dsql_migrator`를 import하는 프로그램:** `classify_statement`는 `MERGE`와 데이터를 쓰는 `WITH`에 DML을 돌려주고, 변환 결과에 `test_as_written`이, 테스트 실행 결과에 `connected`가 생겼습니다.
+- **따로 옮길 것이 없고, v0.1.598로 되돌릴 수 있습니다.**
+
 ## v0.1.598
 
 docutils를 올리고, 수정된 릴리스가 없는 orjson을 뺀 보안 릴리스입니다.

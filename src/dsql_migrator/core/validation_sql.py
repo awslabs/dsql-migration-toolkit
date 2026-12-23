@@ -893,7 +893,10 @@ def build_pg_pk_token_sql(
 
     For a PostgreSQL source both ends run this, and the key comes back as TEXT
     (``pk::text``), the same on both, as :func:`build_pg_pk_first_page_sql`'s does: loaded
-    natively, a ``time`` key of ``24:00:00`` raised psycopg's DataError on either end. It is
+    natively, a ``time`` key of ``24:00:00`` raised psycopg's DataError on either end. A
+    ``numeric`` or ``inet`` key is rendered as the row's token renders that column
+    (:func:`_pg_checksum_expr`), at one scale on both ends: Aurora DSQL stores a bare
+    ``numeric`` as numeric(18,6), so its ``1.000000`` never equalled the source's ``1``. It is
     still sorted as itself, on the column qualified by its table. For a MySQL source only a
     time key is read as text (a MySQL TIME of 24:00:00 is written as one), and
     ``validator._norm_pk`` spells the MySQL driver's value the same way; any other key is
@@ -903,6 +906,11 @@ def build_pg_pk_token_sql(
     pk = sql.Identifier(pk_column)
     if source_is_postgres or _is_time_of_day_key(table, pk_column):
         selected: sql.Composable = sql.SQL("{}::text").format(pk)
+        column = next((c for c in table.columns if c.name == pk_column), None)
+        if source_is_postgres and column is not None and (
+            _checksum_kind(column, True) in ("numeric", "inet")
+        ):
+            selected = _pg_checksum_expr(column, True) or selected
         order: sql.Composable = _pg_qualified_order(table_sql, (pk_column,))
     else:
         selected = order = pk

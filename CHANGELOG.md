@@ -5,6 +5,42 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.599
+
+This release fixes six bugs a live run of v0.1.598 found (Query Converter, PostgreSQL Full Load, quarantine, report export) and has the Query Converter flag more statements Aurora DSQL refuses.
+
+### Fixed
+
+- **Query Converter, MySQL DDL: column types are written as Schema Conversion writes them,** so `BIGINT UNSIGNED` becomes `DECIMAL(20, 0)`, not sqlglot's `UBIGINT`, and a type Schema Conversion flags is Review needed.
+- **Query Converter, PostgreSQL DDL: an array column becomes `jsonb` with Schema Conversion's note,** as Aurora DSQL refuses array column types.
+- **Query Converter, `ALTER TABLE`:** a constraint `ADD COLUMN` cannot take, an `ADD CONSTRAINT` without `NOT VALID` and an `ADD PRIMARY KEY` are Review needed, and a MySQL `COMMENT` is noted, not dropped.
+- **Query Converter: a `MERGE` or a `WITH` that writes is DML, so Test on target never runs it,** and a `MERGE` is Review needed, as Aurora DSQL has none.
+- **Query Converter: a PostgreSQL statement it cannot read can be tested on the target as written,** as a plain `EXPLAIN`, rolled back; `>>=` and `<<=` are read, and messages carry no terminal codes.
+- **Query Converter, PostgreSQL DDL: a `serial` or identity column is written `BIGINT GENERATED ... AS IDENTITY (CACHE 65536)`,** as Schema Conversion writes it, and an `ALTER TABLE` read only as written still gets its column notes.
+- **Query Converter: more statements Aurora DSQL refuses are Review needed:** `TRUNCATE`, a temporary table, `CREATE TABLE ... AS` / `SELECT ... INTO`, a materialized view, a sequence whose `CACHE` is neither 1 nor at least 65536, `SET NOT NULL`, and MySQL's `DROP INDEX ... ON` (written `DROP INDEX`), `DROP FOREIGN KEY` (written `DROP CONSTRAINT`), `DROP PRIMARY KEY`, `RENAME INDEX` and index visibility.
+- **Query Converter: `CREATE INDEX ASYNC` is converted as written, a sequence's `NO CYCLE` no longer becomes `CYCLE`, and `ALTER COLUMN ... SET STATISTICS` no longer gains a `DROP DEFAULT`.**
+- **Test on target says when it could not connect to Aurora DSQL,** instead of calling the statement rejected.
+- **A PostgreSQL source's `time` or `timetz` of `24:00:00` no longer fails its table's Full Load.**
+- **On a PostgreSQL source, a re-run or retried batch finds the `date`, `timestamp` and `time` keys already loaded,** instead of failing on them.
+- **A row quarantined for a number or string its Aurora DSQL column cannot hold names that column,** and Exclude column & reload pre-fills it.
+- **Schema Conversion's Export report keeps a click on the other format while one builds, or just after,** and builds it next.
+- **Tested live:** the local UI ran Schema Conversion, Full Load, Validation and Test on target from MySQL 8.0 and PostgreSQL 16 sources.
+
+### Known issues
+
+- **With PostgreSQL CDC, a `timetz` of `24:00:00+00` arrives as `00:00:00+00`.**
+- **Still:** every known issue of v0.1.597.
+
+### Documentation
+
+- **Manual updated:** §2.3 and §13.7.
+
+### Upgrade notes
+
+- **App stack: image-only update, no IAM change** (finish or stop running jobs first); a single EC2 host runs it only when launched from it. **CDC: nothing to redeploy.**
+- **Programs importing `dsql_migrator`:** `classify_statement` returns DML for a `MERGE` or a `WITH` that writes, and a conversion result has `test_as_written`, and a test-run result `connected`.
+- **Nothing to migrate; you can go back to v0.1.598.**
+
 ## v0.1.598
 
 A security release: docutils is upgraded and orjson, which has no fixed release, is removed.

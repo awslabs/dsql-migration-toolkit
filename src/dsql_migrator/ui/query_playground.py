@@ -53,6 +53,7 @@ from dsql_migrator.core.query_converter import (
     QueryConverter,
     StatementKind,
     _PostgresQueryDialect,
+    _without_async_index,
     table_column_names,
 )
 from dsql_migrator.core.query_playground import (
@@ -145,6 +146,12 @@ _WARNING_HEADERS: dict[str, str] = {
     "MYSQL_ONLY_DDL": "MySQL-only DDL",
     "ALTER_COLUMN": "Column change with no Aurora DSQL form",
     "ADD_CONSTRAINT": "Constraint Aurora DSQL adds another way",
+    "MERGE": "No MERGE on Aurora DSQL",
+    "TRUNCATE": "No TRUNCATE on Aurora DSQL",
+    "TEMPORARY_TABLE": "No temporary tables on Aurora DSQL",
+    "SEQUENCE_CACHE": "Sequence CACHE Aurora DSQL refuses",
+    "CREATE_TABLE_AS": "No CREATE TABLE AS on Aurora DSQL",
+    "MATERIALIZED_VIEW": "No materialized views on Aurora DSQL",
     "TEST_AS_WRITTEN": "Testable on the target as written",
 }
 
@@ -344,13 +351,16 @@ def _pretty_sql(sql: str) -> str:
     text = (sql or "").strip().rstrip(";")
     if not text:
         return text
+    if _without_async_index(text, _PostgresQueryDialect)[1]:
+        return text  # sqlglot reads CREATE INDEX ASYNC's ASYNC as the index's name
     try:
         import sqlglot
+        from sqlglot import exp
 
-        formatted = sqlglot.transpile(
-            text, read=_PostgresQueryDialect, write=_PostgresQueryDialect, pretty=True
-        )
-        return formatted[0] if formatted else text
+        trees = [tree for tree in sqlglot.parse(text, read=_PostgresQueryDialect) if tree]
+        if not trees or isinstance(trees[0], exp.TruncateTable):
+            return text  # sqlglot pads a pretty TRUNCATE's table list with spaces
+        return trees[0].sql(dialect=_PostgresQueryDialect, pretty=True)
     except Exception:  # noqa: BLE001 - display only; keep the original on any error
         return text
 
@@ -400,6 +410,13 @@ def _build_retest_turn(
         )
         + ")"
     )
+    if probe.outcome is ProbeOutcome.FAILED and not probe.connected:
+        # Nothing was sent: there is no failure of the rewrite to explain or fix.
+        return (
+            f"I could not re-test your rewritten query: {probe.detail}{tested}\n\nThe "
+            "rewrite was not run, so there is no result to report yet; I will test it "
+            "again once the target connection works."
+        )
     if probe.outcome is ProbeOutcome.FAILED:
         detail = probe.detail + (
             f" (SQLSTATE {probe.error_code})" if probe.error_code else ""
@@ -985,6 +1002,8 @@ def build_query_playground_screen(
                         if probe.dpu is not None:
                             event_text += f" (≈ {_fmt_dpu(probe.dpu.total)} DPU)"
                         ai_post_event(text=event_text, status="success")
+                    elif probe.outcome is ProbeOutcome.FAILED and not probe.connected:
+                        ai_post_event(text="Could not connect to Aurora DSQL", status="error")
                     elif probe.outcome is ProbeOutcome.FAILED:
                         code = (
                             f" (SQLSTATE {probe.error_code})"
@@ -1033,10 +1052,13 @@ def build_query_playground_screen(
                 )
 
                 probe = state.probe
+                # A test that could not connect sent nothing: no target error to fix.
                 target_error = (
                     f"{probe.detail}"
                     + (f" (SQLSTATE {probe.error_code})" if probe.error_code else "")
-                    if probe is not None and probe.outcome is ProbeOutcome.FAILED
+                    if probe is not None
+                    and probe.outcome is ProbeOutcome.FAILED
+                    and probe.connected
                     else None
                 )
                 engine = _result_engine_word()
@@ -1388,7 +1410,9 @@ def build_query_playground_screen(
         ui.separator()
         # A failed target test makes "fix" the headline; otherwise "review".
         probe = state.probe
-        failed = probe is not None and probe.outcome is ProbeOutcome.FAILED
+        failed = (
+            probe is not None and probe.outcome is ProbeOutcome.FAILED and probe.connected
+        )
         # Align the AI action verbs on the "… with AI DBA" noun (Fix / Review / Tune),
         # so both buttons read as the SAME assistant used across the app -- not "some
         # AI" here and "AI DBA" there.
@@ -1652,6 +1676,8 @@ def _render_probe(ui: object, probe: ExecutionProbe) -> None:
         ProbeOutcome.FAILED: "Aurora DSQL rejected the statement",
         ProbeOutcome.SKIPPED: "Not test-run",
     }.get(probe.outcome, "Test result")
+    if not probe.connected:
+        header = "Could not connect to Aurora DSQL"
     body = probe.detail
     if probe.error_code:
         body = f"{body} (SQLSTATE {probe.error_code})"

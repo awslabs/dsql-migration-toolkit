@@ -6522,6 +6522,24 @@ class _ReportUi(_RecordingUi):
             self.parents[-1].spinners.append(spinner)
         return spinner
 
+    class _Tooltip(_RecordingUi._El):
+        """``ui.tooltip(text)`` inside ``with button:``: its text is the button's tooltip
+        (``set_text`` replaces it, as NiceGUI's does)."""
+
+        def __init__(self, button, index: int) -> None:
+            self.button, self.index = button, index
+
+        def set_text(self, text) -> "_ReportUi._Tooltip":
+            self.button.tooltips[self.index] = str(text)
+            return self
+
+    def tooltip(self, text="", *_a, **_k):
+        if not self.parents:
+            return _RecordingUi._El()
+        button = self.parents[-1]
+        button.tooltips.append(str(text))
+        return self._Tooltip(button, len(button.tooltips) - 1)
+
     def notify(self, message="", *_a, **kwargs):
         self.notified.append((str(message), kwargs))
 
@@ -6895,6 +6913,109 @@ def test_a_click_on_the_other_format_while_a_report_builds_is_queued_not_lost(
         (orders,) = json.loads(json_body)["tables"]
         assert "SMALLINT" not in orders["ddl"]["create_table"]
         assert not dialog.opened and dialog.deleted, "closed and freed"
+
+    asyncio.run(scenario())
+
+
+def test_a_delivery_redraws_the_buttons_in_place_so_a_click_just_after_it_is_kept(
+    monkeypatch,
+) -> None:
+    from dsql_migrator.ui.schema_conversion import _REPORT_HTML_TOOLTIP, _REPORT_JSON_TOOLTIP
+
+    """Live: the HTML report built in about 20 ms and its delivery re-rendered the screen,
+    which replaced both buttons; NiceGUI drops a click on a replaced button that is still on
+    its way, so a JSON click 40-120 ms after HTML's was lost (no download, no dialog, no
+    notice). A delivery now redraws the drawn buttons in place: no re-render, the same
+    buttons, and a click on the other one builds its report."""
+    import asyncio
+
+    async def scenario() -> None:
+        screen = _report_screen(monkeypatch)
+        renders = len(screen.ui.render_starts)
+        html, json_ = screen.ui.export_buttons()
+
+        await html.click_cb()
+
+        assert len(screen.ui.render_starts) == renders, "the delivery re-rendered the screen"
+        assert screen.ui.export_buttons() == [html, json_], "the buttons were replaced"
+        assert not html.disabled and not html.busy and not json_.disabled
+        assert [html.tooltips, json_.tooltips] == [[_REPORT_HTML_TOOLTIP], [_REPORT_JSON_TOOLTIP]]
+        await json_.click_cb()  # on the button the browser still has
+        assert [d[1].rsplit(".", 1)[1] for d in screen.ui.downloads] == ["html", "json"]
+        assert len(screen.ui.render_starts) == renders
+        assert screen.conv_state.report_requests == []
+
+    asyncio.run(scenario())
+
+
+def test_a_delivery_during_an_apply_leaves_both_buttons_disabled_in_place(monkeypatch) -> None:
+    from dsql_migrator.ui.schema_conversion import _REPORT_WAIT_FOR_APPLY
+
+    """An object's Apply to target started while the report built: the delivery draws both
+    buttons disabled (the apply's closing refresh enables them), without re-rendering,
+    which would also draw that object's busy Apply button idle."""
+    import asyncio
+
+    async def scenario() -> None:
+        async def io_bound(fn, *args, **kwargs):
+            screen.conv_state.object_applies_in_progress += 1  # the apply starts meanwhile
+            return fn(*args, **kwargs)
+
+        screen = _report_screen(monkeypatch, io_bound=io_bound)
+        renders = len(screen.ui.render_starts)
+        html, json_ = screen.ui.export_buttons()
+        await html.click_cb()
+        assert len(screen.ui.downloads) == 1
+        assert html.disabled and json_.disabled and not html.busy
+        assert len(screen.ui.render_starts) == renders
+        assert [html.tooltips, json_.tooltips] == [[_REPORT_WAIT_FOR_APPLY]] * 2
+
+    asyncio.run(scenario())
+
+
+def test_a_button_drawn_busy_gets_its_own_tooltip_back_when_its_report_is_delivered(
+    monkeypatch,
+) -> None:
+    """A re-render during the build draws HTML busy with "Preparing the conversion report";
+    the in-place delivery used to leave that tooltip on the usable button (the old full
+    re-render had redrawn it)."""
+    import asyncio
+
+    from dsql_migrator.ui.schema_conversion import _REPORT_BUILDING, _REPORT_HTML_TOOLTIP
+
+    async def scenario() -> None:
+        async def io_bound(fn, *args, **kwargs):
+            screen.refresh()  # e.g. Expand all while the report builds
+            assert screen.ui.export_buttons()[0].tooltips == [_REPORT_BUILDING]
+            return fn(*args, **kwargs)
+
+        screen = _report_screen(monkeypatch, io_bound=io_bound)
+        html, _json = screen.ui.export_buttons()
+        await html.click_cb()
+        redrawn = screen.ui.export_buttons()[0]
+        assert not redrawn.disabled and redrawn.tooltips == [_REPORT_HTML_TOOLTIP]
+
+    asyncio.run(scenario())
+
+
+def test_a_delivery_re_renders_when_the_buttons_are_gone(monkeypatch) -> None:
+    """The row the buttons sat in is gone (the screen left, or never drawn): the delivery
+    falls back to a re-render, as before, so the next drawing reads the queue."""
+    import asyncio
+
+    async def scenario() -> None:
+        async def io_bound(fn, *args, **kwargs):
+            for button in screen.ui.export_buttons():
+                button.is_deleted = True
+            return fn(*args, **kwargs)
+
+        screen = _report_screen(monkeypatch, io_bound=io_bound)
+        renders = len(screen.ui.render_starts)
+        html, _json = screen.ui.export_buttons()
+        await html.click_cb()
+        assert len(screen.ui.downloads) == 1
+        assert len(screen.ui.render_starts) == renders + 1
+        assert [b.disabled for b in screen.ui.export_buttons()] == [False, False]
 
     asyncio.run(scenario())
 

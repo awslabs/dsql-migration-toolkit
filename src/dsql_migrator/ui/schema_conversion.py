@@ -1347,6 +1347,13 @@ class SchemaConversionState:
         # over (reset_in_place re-runs __init__) gives a new list: a build running then
         # sees that and delivers nothing. UI-thread only; never persisted.
         self.report_requests: list[_ReportRequest] = []
+        # The drawn Export report buttons' in-place update (the latest render's: see
+        # _render_report_export's ``on_drawn``), with which a delivery redraws them from
+        # report_requests instead of re-rendering the screen. A re-render replaces the
+        # buttons, and NiceGUI drops a click on a replaced button that is still on its way
+        # (its element is gone): a click on the other format just after a delivery was
+        # lost. None until the row is drawn. UI-thread only; never persisted.
+        self.report_buttons_view: Optional[Callable[..., bool]] = None
         # How many objects' "Apply to target" are running (each expansion has its own
         # button). The step is not IN_PROGRESS then (only Apply all sets that), so the
         # report buttons read this too: a report taken meanwhile would miss the object's
@@ -2726,8 +2733,8 @@ def build_schema_conversion_screen(
         after it (from the state at ITS click), so it is never lost; a click on a format
         already asked for (a double click) builds nothing more. ``on_queued`` (the
         render's buttons) is told the formats asked for, so the clicked button turns busy
-        in place and the other one stays usable. Each delivery refreshes the screen, which
-        draws the buttons from the queue. A report asked for before another file was
+        in place and the other one stays usable. Each delivery redraws the buttons from
+        the queue in place (:func:`_redraw_report_buttons`), never re-rendering them. A report asked for before another file was
         downloaded in its tab is offered in a dialog instead (:func:`_deliver_report`).
         The loop keeps the queue it started on: Start over (a new list) stops it and
         nothing more is delivered. Reads the browsed catalog only: nothing on the source
@@ -2823,12 +2830,28 @@ def build_schema_conversion_screen(
                         request.client, functools.partial(_deliver_report, request, download)
                     )
                 # Draws the delivered format's button usable again (and the next one busy).
-                _safe_post_await_ui(request.client, _refresh_view)
+                _safe_post_await_ui(request.client, _redraw_report_buttons)
         finally:
             if queue:  # cancelled (or Start over): what waits is not built
                 queue.clear()
                 if conv_state.report_requests is queue:
-                    _safe_post_await_ui(client, _refresh_view)
+                    _safe_post_await_ui(client, _redraw_report_buttons)
+
+    def _redraw_report_buttons() -> None:
+        """Draw the Export report buttons from the queue in place: a delivered format's
+        usable again, the next one's busy. Not a re-render, which replaces the buttons:
+        NiceGUI drops a click on a replaced button still on its way, so a click on the
+        other format just after a delivery was lost. While an apply runs both stay
+        disabled (its closing refresh enables them). Re-renders only when the row is not
+        drawn (never drawn, or gone with the screen)."""
+        view = conv_state.report_buttons_view
+        applying = (
+            get_status(session.workflow, WorkflowStep.SCHEMA_CONVERSION)
+            is StepStatus.IN_PROGRESS
+            or conv_state.object_applies_in_progress > 0
+        )
+        if view is None or not view(conv_state.report_formats, all_disabled=applying):
+            _refresh_view()
 
     def _downloaded_in(client: object) -> None:
         """A file was just downloaded in ``client``: every report still waiting for that
@@ -4065,6 +4088,7 @@ def _render_report_export(
     *,
     apply_in_progress: bool,
     requested: Sequence[str] = (),
+    on_drawn: Optional[Callable[[Callable[..., bool]], None]] = None,
 ) -> None:
     """The Generated DDL row's "Export report: HTML JSON" buttons (Evaluation's export look).
 
@@ -4075,25 +4099,35 @@ def _render_report_export(
     click on it during a build is queued, not lost. A click disables both buttons in
     place; the handler then hands back the formats asked for (``on_queued``), which turns
     the clicked one busy and the other usable again, or refreshes when it builds nothing.
+    ``on_drawn`` is handed the same in-place update once the buttons are drawn, for a
+    delivery to redraw them without replacing them (``all_disabled``: an apply runs); it
+    returns False, drawing nothing, once the buttons are gone.
     """
     ui.label("Export report:").classes("text-sm text-gray-500")  # type: ignore[attr-defined]
     buttons: dict[str, tuple] = {}
 
-    def _show(formats: Sequence[str]) -> None:
-        for fmt, (button, spinner) in buttons.items():
+    def _tooltip(idle: str, *, busy: bool, applying: bool) -> str:
+        return _REPORT_WAIT_FOR_APPLY if applying else _REPORT_BUILDING if busy else idle
+
+    def _show(formats: Sequence[str], *, all_disabled: bool = False) -> bool:
+        if any(getattr(parts[0], "is_deleted", False) is True for parts in buttons.values()):
+            return False
+        for fmt, (button, spinner, tip, idle) in buttons.items():
             busy = fmt in formats
             spinner.set_visibility(busy)
-            if busy:
+            if busy or all_disabled:
                 button.disable()
             else:
                 button.enable()
+            tip.set_text(_tooltip(idle, busy=busy, applying=all_disabled))
+        return True
 
     async def _export(fmt: str) -> None:
-        for button, _spinner in buttons.values():
-            button.disable()
+        for parts in buttons.values():
+            parts[0].disable()
         await on_export_report(fmt, on_queued=_show)
 
-    for fmt, label, tooltip in (
+    for fmt, label, idle in (
         ("html", "HTML", _REPORT_HTML_TOOLTIP),
         ("json", "JSON", _REPORT_JSON_TOOLTIP),
     ):
@@ -4101,13 +4135,17 @@ def _render_report_export(
         button = ui.button(  # type: ignore[attr-defined]
             label, on_click=functools.partial(_export, fmt)
         ).props("dense outline")
-        with button:
-            spinner = button_spinner(ui, visible=busy)
         if apply_in_progress or busy:
             button.disable()
-            tooltip = _REPORT_WAIT_FOR_APPLY if apply_in_progress else _REPORT_BUILDING
-        button.tooltip(tooltip)
-        buttons[fmt] = (button, spinner)
+        with button:
+            spinner = button_spinner(ui, visible=busy)
+            # Its own element, so an in-place update (_show) sets its text with the state.
+            tip = ui.tooltip(  # type: ignore[attr-defined]
+                _tooltip(idle, busy=busy, applying=apply_in_progress)
+            )
+        buttons[fmt] = (button, spinner, tip, idle)
+    if on_drawn is not None:
+        on_drawn(_show)
 
 
 def _render_browser_and_preview(
@@ -4626,6 +4664,7 @@ def _render_browser_and_preview(
                     apply_in_progress or conv_state.object_applies_in_progress > 0
                 ),
                 requested=conv_state.report_formats,
+                on_drawn=functools.partial(setattr, conv_state, "report_buttons_view"),
             )
         ui.button(  # type: ignore[attr-defined]
             "Collapse all" if conv_state.expand_all else "Expand all",
