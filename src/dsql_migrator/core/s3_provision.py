@@ -1025,10 +1025,13 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   Debezium ZIPs, seeder Lambda and the sink's version() string are unchanged (the bump renames
 #   only the CustomPlugins and the worker configurations). Only the text of a 22001 / 22003
 #   dead letter changes, so a stack deployed with v58 streams the same, and the CDC step's
-#   older-plugin notice is info-tone for it (core.cdc BUNDLED_WRITES_MIN_PLUGIN_VERSION).
+#   older-plugin notice is info-tone for it (core.cdc SINK_PLUGIN_BUMPS, v59's row).
 #   Bumped because the ZIP changed; picking up v59 is optional and needs Delete + Deploy CDC
 #   infrastructure (Start CDC does not re-register the plugin), which also restarts the stream
 #   from its start point (MySQL re-reads from the watermark; the PostgreSQL slot is recreated).
+# Every bump also adds its row to core.cdc SINK_PLUGIN_BUMPS: whether a stack deployed with the
+# version before writes every change the same (only dead-letter text changed, and in which
+# words), which decides the CDC step's older-plugin notice. A test fails until it does.
 PLUGIN_VERSION = "v59"
 
 

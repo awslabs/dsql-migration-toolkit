@@ -219,15 +219,67 @@ def test_a_note_beside_the_sinks_time_refusal_keeps_the_time_explanation(monkeyp
     assert not fix._drift_why(fit, is_pg=False).startswith(fix._VALUE_FIT_TIME_WHY)
     assert fix._value_fit_remap([fit])
 
-    # Six names from notes first do not crowd out the sink's own refusal.
+    # Six names from notes first do not crowd out the sink's own refusal: it is listed first.
     many = ", ".join(f'"c{i}" integer' for i in range(6))
     crowded = _summary(
         monkeypatch, [f"sqlstate=22003 integer out of range [columns: {many}]", _TIME_REFUSAL]
     )
     fit = crowded[("shop.orders", "value-does-not-fit")]
-    assert fit.columns == [f"c{i} integer" for i in range(6)]
+    assert fit.columns == ["dur time"] + [f"c{i} integer" for i in range(5)]
     assert fit.sink_columns == ["dur time"]
     assert fix._drift_why(fit, is_pg=False) == fix._VALUE_FIT_TIME_WHY + fix._VALUE_FIT_SERVER_ALSO
+
+
+_TIME6_REFUSAL = _TIME_REFUSAL.replace("'dur' of type time:", "'d' of type time(6):")
+
+
+def test_the_banner_lists_the_sinks_time_refusal_after_six_note_columns(monkeypatch) -> None:
+    """FAILS WITHOUT THE FIX: the banner's list held the notes' names and the sink's own
+    refusals first come first served under one cap of six, while the "why" is chosen by the
+    sink's alone. Six note columns before a TIME refusal pushed the TIME column out, so the
+    banner said to give "the column" the interval type and listed only integer columns. The
+    sink's names are listed first, the notes' fill the rest, each once, at most six."""
+    from dsql_migrator.ui.data_migration import _cdc_drift_fix as fix
+    from dsql_migrator.ui.data_migration import _cdc_monitoring as cm
+    from dsql_migrator.ui.data_migration import _cdc_status
+    from dsql_migrator.ui.data_migration._models import MigrationType
+    from tests.test_cdc_dlq import _BannerUi
+
+    limit = _cdc_status._VALUE_FIT_COLUMN_LIMIT
+    reasons = [
+        f'sqlstate=22003 integer out of range [column: "n{i}" integer] | pk: id={i} | op: c'
+        for i in range(limit)
+    ]
+    # A note naming the TIME column too, and the TIME refusal twice: each name once.
+    reasons.append(
+        'sqlstate=22003 integer out of range [columns: "n0" integer, "d" time(6)] | pk: id=8'
+    )
+    reasons += [_TIME6_REFUSAL, _TIME6_REFUSAL]
+    groups = _summary(monkeypatch, reasons)
+    fit = groups[("shop.orders", "value-does-not-fit")]
+    assert fit.sink_columns == ["d time(6)"]
+    assert fit.columns == ["d time(6)"] + [f"n{i} integer" for i in range(limit - 1)]
+    why = fix._drift_why(fit, is_pg=False)
+    assert why == fix._VALUE_FIT_TIME_WHY + fix._VALUE_FIT_SERVER_ALSO
+
+    ui = _BannerUi()
+    cm._render_cdc_schema_drift_banner(
+        ui, SimpleNamespace(schema_drift=list(groups.values())), session=None,
+        migration_type=MigrationType.FULL_LOAD_AND_CDC, migration_state=None,
+    )
+    line = next(t for t in ui.texts if t.startswith("shop.orders: "))
+    assert "give the column the interval type" in line
+    assert "(d time(6), n0 integer, " in line
+    assert "n5 integer" not in line
+
+    # The sink's own refusals fill every slot: no note name is listed.
+    others = [
+        _TIME_REFUSAL.replace("'dur' of type time:", f"'t{i}' of type time:")
+        for i in range(limit + 1)
+    ]
+    full = _summary(monkeypatch, reasons[:limit] + others)
+    fit = full[("shop.orders", "value-does-not-fit")]
+    assert fit.columns == fit.sink_columns == [f"t{i} time" for i in range(limit)]
 
 
 def test_the_banner_lists_the_column_and_its_type(monkeypatch) -> None:
@@ -368,3 +420,74 @@ def test_an_older_stack_still_gets_the_warning(monkeypatch) -> None:
     assert "No action is needed" not in hit["body"]
     # The bundled version itself: nothing to say.
     assert _advisories(monkeypatch, "v59") == []
+
+
+_V58_INFO_BODY = (
+    "It was deployed with sink plugin v58, and this version of the tool bundles v59. No action "
+    "is needed: this pipeline writes every change the same way on v58, and the sink changes "
+    "since then only add detail to dead-letter reasons (a dead letter for a value its Aurora "
+    "DSQL column cannot hold names the column). To pick them up anyway, Delete CDC "
+    "infrastructure and deploy it again, which registers v59; CDC then starts again from its "
+    "start point (on PostgreSQL the teardown also drops the replication slot). The Delete "
+    "confirmation says what deleting also removes."
+)
+
+
+def test_every_sink_plugin_bump_says_whether_an_older_stack_writes_the_same() -> None:
+    """FAILS WITHOUT THE FIX: BUNDLED_WRITES_MIN_PLUGIN_VERSION was moved by hand and nothing
+    tied it to PLUGIN_VERSION, so a bump that changed what the sink writes, made without
+    moving it, kept telling a v58 or v59 stack that no action is needed. Each bump now has a
+    row in core.cdc SINK_PLUGIN_BUMPS (this fails until a bump adds its own), the constant is
+    the newest row that changed what the sink writes, and the notice's words come from it."""
+    rows = cdc.SINK_PLUGIN_BUMPS
+    versions = [version for version, _text in rows]
+    assert versions[-1] == s3_provision.PLUGIN_VERSION, (
+        "a PLUGIN_VERSION bump needs its row in core.cdc SINK_PLUGIN_BUMPS: None when it "
+        "changes what the sink writes, else the dead-letter text it adds"
+    )
+    first = int(versions[0][1:])
+    assert versions == [f"v{n}" for n in range(first, first + len(rows))]  # one row per bump
+    assert rows[0][1] is None  # the table starts at a bump that changed what the sink writes
+    assert cdc.BUNDLED_WRITES_MIN_PLUGIN_VERSION == [v for v, t in rows if t is None][-1]
+    src = (ROOT / "src" / "dsql_migrator" / "core" / "s3_provision.py").read_text("utf-8")
+    for version in versions:
+        assert f"\n# {version} (" in src, f"{version} has no history note"
+    # Today: v58 writes every change as v59 does; the words are the notice's.
+    assert cdc.BUNDLED_WRITES_MIN_PLUGIN_VERSION == "v58"
+    assert cdc.dead_letter_changes_since("v58", "v59") == (
+        "a dead letter for a value its Aurora DSQL column cannot hold names the column",
+    )
+    for deployed in ("v57", "v9", "v59", "v60", None, "", "latest"):
+        assert cdc.dead_letter_changes_since(deployed, "v59") == (), deployed
+
+
+def test_the_info_notice_is_told_from_the_bumps(monkeypatch) -> None:
+    """FAILS WITHOUT THE FIX: the info notice hard-coded the v59 change and was chosen by the
+    hand-moved constant alone, so a later bump with no row (or one that changed what the sink
+    writes) still told a v58 stack no action is needed, in v59's words."""
+    (hit,) = _advisories(monkeypatch, "v58")
+    assert (hit["tone"], hit["body"]) == ("info", _V58_INFO_BODY)
+
+    # A later bump that changed only dead-letter text: each older stack is told its own changes.
+    monkeypatch.setattr(s3_provision, "PLUGIN_VERSION", "v60")
+    monkeypatch.setattr(cdc, "SINK_PLUGIN_BUMPS", (*cdc.SINK_PLUGIN_BUMPS, ("v60", "x is named")))
+    (hit,) = _advisories(monkeypatch, "v59")
+    assert hit["tone"] == "info"
+    assert (
+        "the same way on v59, and the sink changes since then only add detail to dead-letter "
+        "reasons (x is named). To pick them up anyway"
+    ) in hit["body"]
+    (hit,) = _advisories(monkeypatch, "v58")
+    assert hit["tone"] == "info"
+    assert (
+        "(a dead letter for a value its Aurora DSQL column cannot hold names the column; "
+        "x is named)"
+    ) in hit["body"]
+
+    # A later bump that changed what the sink writes, or one with no row yet: the warning.
+    for bumps in ((*cdc.SINK_PLUGIN_BUMPS[:-1], ("v60", None)), cdc.SINK_PLUGIN_BUMPS[:-1]):
+        monkeypatch.setattr(cdc, "SINK_PLUGIN_BUMPS", bumps)
+        for deployed in ("v58", "v59"):
+            (hit,) = _advisories(monkeypatch, deployed)
+            assert hit["tone"] == "warning", (bumps, deployed)
+            assert "No action is needed" not in hit["body"]

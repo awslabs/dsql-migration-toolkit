@@ -1806,7 +1806,7 @@ class SchemaDriftSummary(BaseModel):
     count: int = Field(ge=1)
     # Value-free identifiers the group's reasons name (bounded, first-seen order), per kind:
     # ``value-does-not-fit`` the ``"<column> <type>"`` the sink's refusal named and each one
-    # the column note of a 22001 / 22003 named (sink plugin v59+);
+    # the column note of a 22001 / 22003 named (sink plugin v59+), the sink's first;
     # ``nullability-change`` the column sent as NULL; ``drop-column`` the column ONLY when the
     # record proves it was not sent; ``check-violation`` the constraint name;
     # ``unique-conflict`` the unique index the 23505 named. Other kinds: none.

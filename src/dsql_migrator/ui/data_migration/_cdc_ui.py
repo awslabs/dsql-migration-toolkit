@@ -3243,9 +3243,11 @@ def _render_cdc_plugin_advisory(ui, migration_state) -> None:
     the stack-phase probe read (no AWS call here); unknown says nothing. A stack whose
     plugin already writes every change as the bundled one does (only dead-letter reasons
     gained detail since, core.cdc ``plugin_writes_as_bundled``) gets an ``info`` notice that
-    says the redeploy is optional: that redeploy also drops the stream position.
+    says the redeploy is optional: that redeploy also drops the stream position. It names
+    those changes in the words of core.cdc ``SINK_PLUGIN_BUMPS``.
     """
     from dsql_migrator.core.cdc import (
+        dead_letter_changes_since,
         plugin_streams_network_types,
         plugin_version_is_older,
         plugin_writes_as_bundled,
@@ -3255,7 +3257,8 @@ def _render_cdc_plugin_advisory(ui, migration_state) -> None:
     deployed = getattr(migration_state, "cdc_deployed_plugin_version", None)
     if not plugin_version_is_older(deployed, PLUGIN_VERSION):
         return
-    if plugin_writes_as_bundled(deployed):
+    changes = dead_letter_changes_since(deployed, PLUGIN_VERSION)
+    if plugin_writes_as_bundled(deployed) and changes:
         render_notice(
             ui,
             tone="info",
@@ -3264,12 +3267,11 @@ def _render_cdc_plugin_advisory(ui, migration_state) -> None:
                 f"It was deployed with sink plugin {deployed}, and this version of the tool "
                 f"bundles {PLUGIN_VERSION}. No action is needed: this pipeline writes every "
                 f"change the same way on {deployed}, and the sink changes since then only add "
-                "detail to dead-letter reasons (a dead letter for a value its Aurora DSQL "
-                "column cannot hold names the column). To pick them up anyway, Delete CDC "
-                f"infrastructure and deploy it again, which registers {PLUGIN_VERSION}; CDC "
-                "then starts again from its start point (on PostgreSQL the teardown also "
-                "drops the replication slot). The Delete confirmation says what deleting also "
-                "removes."
+                f"detail to dead-letter reasons ({'; '.join(changes)}). To pick them up "
+                "anyway, Delete CDC infrastructure and deploy it again, which registers "
+                f"{PLUGIN_VERSION}; CDC then starts again from its start point (on PostgreSQL "
+                "the teardown also drops the replication slot). The Delete confirmation says "
+                "what deleting also removes."
             ),
         )
         return
