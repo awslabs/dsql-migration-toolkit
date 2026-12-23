@@ -1165,7 +1165,7 @@ def test_an_automatic_note_is_shown_for_information(monkeypatch) -> None:
     qp._render_conversion(_Ui(), result)
     (verdict_tone, verdict_header, verdict_body), (note_tone, note_header, note_body) = notices
     assert (verdict_tone, verdict_header) == ("success", "Converted cleanly")
-    assert verdict_body.endswith("The note below says what the conversion left out.")
+    assert verdict_body.endswith("The note below is for information: no action needed.")
     assert note_tone == "info"
     # Its own code: not titled as a session setting to review (v0.1.595 C2: a short title of
     # what the note says, not the code in title case, "Collation Left Out").
@@ -1178,6 +1178,26 @@ def test_an_automatic_note_is_shown_for_information(monkeypatch) -> None:
     assert notices == [
         ("success", "Converted cleanly", "No conversion issues were found for this statement.")
     ]
+
+    # ASYNC added to a CREATE INDEX: an information note that says what was added, which the
+    # verdict's sentence ("what the conversion left out") misdescribed.
+    notices.clear()
+    indexed = QueryConverter().convert("CREATE INDEX ix ON t (a)")
+    assert indexed.classification is Classification.AUTO
+    qp._render_conversion(_Ui(), indexed)
+    (_tone, _header, verdict_body), (note_tone, note_header, _body) = notices
+    assert verdict_body.endswith("The note below is for information: no action needed.")
+    assert (note_tone, note_header) == ("info", "Index written as CREATE INDEX ASYNC")
+
+    # Two information notes are named as two.
+    notices.clear()
+    both = QueryConverter().convert(
+        "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci; CREATE INDEX ix ON t (a)"
+    )
+    assert both.classification is Classification.AUTO and len(both.warnings) == 2
+    qp._render_conversion(_Ui(), both)
+    assert notices[0][2].endswith("The notes below are for information: no action needed.")
+    assert [tone for tone, _h, _b in notices[1:]] == ["info", "info"]
 
 
 # ---------------------------------------------------------------------------
@@ -1228,6 +1248,9 @@ def test_every_query_converter_code_has_a_header() -> None:
     assert warning_header("SESSION_SETTING") == "Session setting to review"
     assert warning_header("CONNECTION_RELEASE") == "RELEASE left out"
     assert warning_header("MYSQL_SEMANTICS") == "MySQL behaviour that differs on Aurora DSQL"
+    assert {"INDEX_ASYNC", "INDEX_FORM"} <= codes
+    assert warning_header("INDEX_ASYNC") == "Index written as CREATE INDEX ASYNC"
+    assert warning_header("INDEX_FORM") == "Index to review"
 
 
 def test_an_unknown_code_falls_back_to_title_case() -> None:
