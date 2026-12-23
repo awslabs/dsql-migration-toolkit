@@ -5951,6 +5951,21 @@ _BEFORE_A_NAME = frozenset({
     "INTERVAL", "FOLLOWS", "PRECEDES", "LANGUAGE", "OF", "ALL", "ANY", "EXISTS",
 })
 
+# The words a one-statement body starts with (a stored program with no BEGIN ... END): once
+# one has started the body, its header is over, so a later word (MySQL's bare alias
+# ``MIN(x) begin``, ``RETURN CASE begin WHEN ...``) opens nothing. On PostgreSQL such a body is
+# RETURN alone (SET there is a header clause, as in ``SET search_path = ... BEGIN ATOMIC``).
+_ONE_STATEMENT_BODY = {
+    True: frozenset({
+        "SELECT", "SET", "RETURN", "CALL", "REPLACE", "WITH", "VALUES", "INSERT", "UPDATE",
+        "DELETE", "SIGNAL", "RESIGNAL",
+    }),
+    False: frozenset({"RETURN"}),
+}
+# The words a trigger's event follows (BEFORE INSERT, AFTER UPDATE, INSERT OR DELETE, ...),
+# where INSERT, UPDATE or DELETE is no statement.
+_TRIGGER_EVENT_AFTER = frozenset({"BEFORE", "AFTER", "OR", "OF", "INSTEAD"})
+
 # A statement's place (_span_places): a top-level one, the converter's to write as Aurora DSQL
 # takes it; a stored program's (its definition, or its body's); or one after a program whose
 # body's end the converter could not tell, which may be either.
@@ -5979,6 +5994,8 @@ def _opens_compound(tokens: "Sequence[Token]", words: "Sequence[str]", index: in
             depth -= 1
             if depth < 0:
                 return False
+        elif tokens[later - 1].token_type is TokenType.DOT:
+            continue  # a column's name: NEW.end, t.then
         elif depth == 0:
             if words[later] == "CASE":
                 cases += 1
@@ -6077,6 +6094,9 @@ def _program_end(
         while index < stop:
             word = words[index]
             kind = tokens[index].token_type
+            if index > begin and tokens[index - 1].token_type is TokenType.DOT:
+                index += 1  # a qualified name's part: NEW.end, t.begin
+                continue
             inner = opened[-1] if opened else ""
             lead = depth == 0 and (
                 index == lead_at or tokens[index - 1].token_type is TokenType.COLON
@@ -6120,6 +6140,13 @@ def _program_end(
                 header = False
                 if word in ("LOOP", "REPEAT"):
                     lead_at = index + 1
+            elif (
+                header
+                and starts
+                and word in _ONE_STATEMENT_BODY[mysql]
+                and words[index - 1] not in _TRIGGER_EVENT_AFTER
+            ):
+                header = False  # a one-statement body: nothing after this word opens a block
             elif depth == 0 and (
                 (word in ("THEN", "ELSE") and inner in ("IF", "CASE"))
                 or (word == "DO" and inner == "WHILE")

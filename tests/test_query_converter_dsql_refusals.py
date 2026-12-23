@@ -2444,6 +2444,87 @@ def test_a_unique_index_after_a_function_with_a_parameter_begin_gets_its_collati
 
 
 @pytest.mark.parametrize(
+    ("source", "sql", "tail"),
+    [
+        # A one-statement body's bare alias begin, then a later BEGIN ... END program: the
+        # alias opened a block the later program's END closed, so the index between them
+        # was read as body text and passed as written, AUTO.
+        (
+            "mysql",
+            "CREATE PROCEDURE p() SELECT MIN(start_at) begin FROM periods; "
+            "CREATE INDEX ix ON periods (start_at DESC); CREATE PROCEDURE q() BEGIN SELECT 1; END",
+            "CREATE INDEX ASYNC ix ON periods(start_at NULLS FIRST); "
+            "CREATE PROCEDURE q() AS BEGIN SELECT 1; END",
+        ),
+        (
+            "mysql",
+            "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE begin FROM sessions begin WHERE "
+            "begin.x < 1; CREATE INDEX ix ON t (a DESC); CREATE PROCEDURE q() BEGIN SELECT 1; END",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST); CREATE PROCEDURE q() AS BEGIN SELECT 1; END",
+        ),
+        # A column named end in an IF's condition (NEW.end) is a name: the IF opens, and its
+        # END IF closes it, so the index after the trigger is converted, not left unread.
+        (
+            "mysql",
+            "CREATE TRIGGER trg BEFORE INSERT ON periods FOR EACH ROW BEGIN IF NEW.end < NEW.begin "
+            "THEN SET NEW.end = NEW.begin; END IF; END; CREATE INDEX ix ON periods (begin DESC)",
+            "CREATE INDEX ASYNC ix ON periods(begin NULLS FIRST)",
+        ),
+        (
+            "mysql",
+            "CREATE TRIGGER trg BEFORE INSERT ON periods FOR EACH ROW BEGIN IF NEW.end IS NULL "
+            "THEN SET NEW.end = NOW(); END IF; END; CREATE INDEX ix ON periods (a DESC)",
+            "CREATE INDEX ASYNC ix ON periods(a NULLS FIRST)",
+        ),
+        # RETURN starts a one-statement body: the CASE after it is an expression and its
+        # begin a name.
+        (
+            "mysql",
+            "CREATE FUNCTION f(begin INT) RETURNS INT DETERMINISTIC RETURN CASE begin WHEN 1 THEN 2 "
+            "ELSE 3 END; CREATE INDEX ix ON t (a DESC)",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST)",
+        ),
+        (
+            "postgresql",
+            "CREATE FUNCTION f(begin int) RETURNS int LANGUAGE sql RETURN CASE begin WHEN 1 THEN 2 "
+            "ELSE 3 END; CREATE INDEX ix ON t (a DESC)",
+            "CREATE INDEX ASYNC ix ON t(a)",
+        ),
+    ],
+)
+def test_an_index_after_a_one_statement_body_or_a_qualified_end_is_converted(
+    source: str, sql: str, tail: str
+) -> None:
+    result = _convert(source, sql)
+    assert result.converted_sql.endswith(tail)
+    assert CODE_INDEX_ASYNC in [w.code for w in result.warnings]
+    assert not any("could not tell" in w.message for w in result.warnings)
+
+
+@pytest.mark.parametrize(
+    ("source", "sql"),
+    [
+        # Unchanged: a header's own words before BEGIN, a trigger's event, PostgreSQL's SET
+        # clause before BEGIN ATOMIC -- the body still ends at its END, and its index stays.
+        ("mysql", "CREATE PROCEDURE p() DETERMINISTIC BEGIN CREATE INDEX ix ON t (a DESC); END"),
+        ("mysql", "CREATE TRIGGER trg BEFORE UPDATE ON t FOR EACH ROW BEGIN CREATE INDEX ix ON t (a DESC); END"),
+        ("mysql", "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN CREATE INDEX ix ON t (a DESC); END"),
+        (
+            "postgresql",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = public BEGIN ATOMIC "
+            "CREATE INDEX ix ON t (a DESC); END",
+        ),
+    ],
+)
+def test_a_body_opened_after_its_headers_own_words_still_keeps_its_index(
+    source: str, sql: str
+) -> None:
+    result = _convert(source, f"{sql}; CREATE INDEX iy ON t (b DESC)")
+    assert "ASYNC ix" not in result.converted_sql
+    assert "CREATE INDEX ASYNC iy ON t(b" in result.converted_sql
+
+
+@pytest.mark.parametrize(
     ("source", "body"),
     [
         ("mysql", "CREATE PROCEDURE p() BEGIN SELECT begin, end FROM periods; END"),
