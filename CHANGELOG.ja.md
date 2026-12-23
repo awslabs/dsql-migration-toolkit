@@ -5,6 +5,34 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 このプロジェクトの主要な変更点はすべてここに記録されます。本プロジェクトは
 [セマンティックバージョニング(semver)](https://semver.org/)に従います(バグ修正はパッチリリース)。
 
+## v0.1.600
+
+Query Converter が `CREATE INDEX` を Aurora DSQL が受け付ける形で書き、Aurora DSQL の列に収まらない値による CDC の dead letter がその列の名前を示すリリースです。
+
+### 修正
+
+- **Query Converter: すべての `CREATE INDEX` を `CREATE INDEX ASYNC` として書きます。** Aurora DSQL は通常の `CREATE INDEX` を拒否し、始まるジョブとその待ち方を注記で示します。
+- **Query Converter: Aurora DSQL が拒否し、インデックスに不要な部分は省きます。** pg_dump の `USING btree`、`ASC` / `DESC`、`CONCURRENTLY`、`COLLATE "C"`、演算子クラス、`WITH (...)`、`TABLESPACE`、`ON ONLY`、MySQL の `USING BTREE`、`ALGORITHM`、`LOCK` などです。
+- **Query Converter: Aurora DSQL が別の方法で作る、または拒否するインデックスは Review needed です:** 別のインデックス方式、9 列以上のキー、インデックスにできない型のキー (Evaluation の実行後)、MySQL のプレフィックスキー、`FULLTEXT` / `SPATIAL`、スキーマ付きのインデックス名、C 以外のキーの照合順序。
+- **CDC: Aurora DSQL の列に収まらない数値や文字列 (`22003` / `22001`) の dead letter が列の名前と型を示し、** schema-drift のバナーが sink 自身の拒否の隣にその列を挙げます (sink plugin v59)。
+- **実環境でのテスト:** Aurora DSQL で、Evaluation の列の型を使って Query Converter が自動と分類した MySQL と PostgreSQL の `CREATE INDEX` はすべて作成され、v59 の sink が拒否された行ごとに列の名前を示しました。
+
+### 既知の問題
+
+- **CDC の dead letter は、Aurora DSQL が報告したエラーの列だけを示します:** 範囲外の数値と長すぎる文字列を持つ行では、数値を直したあとに文字列の列が示されます。
+- **引き続き:** v0.1.599 の既知の問題はすべて残っています。
+
+### ドキュメント
+
+- **マニュアルの更新:** §4.2、§9.1。
+
+### アップグレードの注意
+
+- **アプリスタック: イメージのみの更新で、IAM の変更はありません** (実行中のジョブは先に終えるか止めてください)。単一 EC2 ホストでこのリリースが動くのは、このリリースで起動したときだけです。
+- **CDC: sink plugin v59 は任意で、変わるのは dead letter の文言だけです:** Delete CDC infrastructure のあと Deploy CDC infrastructure が必要で、その後 CDC の開始点をもう一度決める必要があります。v58 のスタックは、CDC ステップの info の案内どおり、これまでと同じようにストリーミングします。
+- **`dsql_migrator` を import するプログラム:** Query Converter に警告コード `INDEX_ASYNC` と `INDEX_FORM` が加わり、`QueryConverter` が `edited_column_types` を受け取ります。
+- **移行すべきものはなく、v0.1.599 に戻すこともできます。**
+
 ## v0.1.599
 
 v0.1.598 の実環境での実行で見つかった 6 件のバグ (Query Converter、PostgreSQL ソースの Full Load、隔離行の列、レポートのエクスポート) を修正し、Aurora DSQL が拒否する文を Query Converter がより多く指摘するリリースです。

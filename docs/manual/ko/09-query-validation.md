@@ -73,6 +73,8 @@ MySQL이 조건으로 검사하는 숫자(`WHERE qty`, `NOT qty` 또는 `!qty`, 
 serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema-conversion.md)
 참조.
 
+어느 소스에서든 `CREATE INDEX`는 Aurora DSQL이 받는 유일한 형태인 `CREATE INDEX ASYNC`로 쓰고, 시작되는 작업에 대한 안내를 붙입니다(`CALL sys.wait_for_job('<job id>')`로 기다립니다). Aurora DSQL이 거부하지만 인덱스에 필요 없는 부분은 뺍니다: pg_dump의 `USING btree`, `ASC` / `DESC`, `CONCURRENTLY`, `COLLATE "C"`, operator class, `WITH (...)`, `TABLESPACE`, `ON ONLY`, MySQL의 `USING BTREE`, `ALGORITHM`, `LOCK`. Aurora DSQL이 다른 방식으로 만들거나 거부하는 인덱스는 해야 할 일과 함께 표시합니다: 다른 인덱스 방식, 키 컬럼 8개 초과, 인덱싱할 수 없는 타입의 키(Evaluation이 컬럼 타입을 읽은 뒤), MySQL prefix 키, `FULLTEXT` / `SPATIAL`, 스키마가 붙은 인덱스 이름, C가 아닌 키 collation. 저장 프로그램 본문 안의 `CREATE INDEX`는 쓴 그대로 둡니다.
+
 > **PostgreSQL 소스.** Convert는 **MySQL** 관용구를 트랜스파일하므로 위
 > 재작성(`ON DUPLICATE KEY UPDATE`, `JSON_UNQUOTE`/`JSON_EXTRACT`, MySQL `HAVING`-별칭 인라인화)은
 > PostgreSQL 소스에는 해당하지 않습니다 — PostgreSQL 소스에서는 애플리케이션 SQL이 이미

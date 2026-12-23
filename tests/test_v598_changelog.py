@@ -94,7 +94,7 @@ def test_the_entry_sits_directly_below_v0_1_599_with_its_sections_in_order(
 def test_the_entry_is_released_and_sits_directly_below_v0_1_599() -> None:
     # pyproject has moved past it, and the entry above it is v0.1.599's.
     assert _pyproject()["project"]["version"] != "0.1.598"
-    assert _versions("en")[0] == "v0.1.599"
+    assert _versions("en").index("v0.1.599") == _versions("en").index("v0.1.598") - 1
 
 
 @pytest.mark.parametrize("language", LANGUAGES)

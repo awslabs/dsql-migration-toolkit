@@ -86,6 +86,8 @@ Every such finding is classified **MANUAL**. For the broader application-code an
 scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupported functions) see
 [Chapter 2](02-evaluation-and-schema-conversion.md).
 
+From either source, a `CREATE INDEX` is written `CREATE INDEX ASYNC`, the only form Aurora DSQL takes, with a note on the job it starts (`CALL sys.wait_for_job('<job id>')` waits for it). The parts Aurora DSQL refuses and the index does not need are left out: pg_dump's `USING btree`, `ASC` / `DESC`, `CONCURRENTLY`, `COLLATE "C"`, an operator class, `WITH (...)`, `TABLESPACE`, `ON ONLY`, and MySQL's `USING BTREE`, `ALGORITHM` and `LOCK`. An index Aurora DSQL builds another way or refuses is flagged with what to do: another method, more than 8 key columns, a key of a type it cannot index (once Evaluation has read the columns' types), a MySQL prefix key, `FULLTEXT` / `SPATIAL`, a schema in the index name, or a key collation other than C. A `CREATE INDEX` inside a stored program's body is left as written.
+
 > **PostgreSQL source.** Convert transpiles **MySQL** idioms, so the rewrites above
 > (`ON DUPLICATE KEY UPDATE`, `JSON_UNQUOTE`/`JSON_EXTRACT`, MySQL `HAVING`-alias
 > inlining) don't apply to a PostgreSQL source — there, application SQL is already

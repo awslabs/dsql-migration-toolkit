@@ -5,6 +5,34 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 이 프로젝트의 주요 변경 사항을 기록합니다. [유의적 버전(semver)](https://semver.org/)을
 따르며, 버그 수정은 패치 릴리스로 올립니다.
 
+## v0.1.600
+
+Query Converter가 `CREATE INDEX`를 Aurora DSQL이 받는 형태로 쓰고, Aurora DSQL 컬럼에 들어가지 않는 값 때문에 생긴 CDC dead letter가 그 컬럼 이름을 보여 주는 릴리스입니다.
+
+### 수정
+
+- **Query Converter: 모든 `CREATE INDEX`를 `CREATE INDEX ASYNC`로 씁니다.** Aurora DSQL은 일반 `CREATE INDEX`를 거부하며, 시작되는 작업과 그 작업을 기다리는 방법을 안내합니다.
+- **Query Converter: Aurora DSQL이 거부하지만 인덱스에 필요 없는 부분은 뺍니다.** pg_dump의 `USING btree`, `ASC` / `DESC`, `CONCURRENTLY`, `COLLATE "C"`, operator class, `WITH (...)`, `TABLESPACE`, `ON ONLY`, MySQL의 `USING BTREE`, `ALGORITHM`, `LOCK` 등입니다.
+- **Query Converter: Aurora DSQL이 다른 방식으로 만들거나 거부하는 인덱스는 Review needed입니다:** 다른 인덱스 방식, 키 컬럼 8개 초과, 인덱싱할 수 없는 타입의 키(Evaluation 실행 후), MySQL prefix 키, `FULLTEXT` / `SPATIAL`, 스키마가 붙은 인덱스 이름, C가 아닌 키 collation.
+- **CDC: Aurora DSQL 컬럼에 들어가지 않는 숫자나 문자열(`22003` / `22001`)의 dead letter가 컬럼 이름과 타입을 보여 주고,** schema-drift 배너가 sink 자체의 거부 옆에 그 컬럼을 나열합니다(sink plugin v59).
+- **실환경 테스트:** Aurora DSQL에서, Evaluation의 컬럼 타입으로 Query Converter가 자동으로 분류한 MySQL과 PostgreSQL의 `CREATE INDEX`가 모두 만들어졌고, v59 sink가 거부된 행마다 컬럼 이름을 보여 주었습니다.
+
+### 알려진 문제
+
+- **CDC dead letter는 Aurora DSQL이 보고한 오류의 컬럼만 보여 줍니다:** 범위를 벗어난 숫자와 너무 긴 문자열이 함께 있는 행은 숫자를 고친 뒤에 문자열의 컬럼이 표시됩니다.
+- **여전히:** v0.1.599의 알려진 문제는 모두 그대로입니다.
+
+### 문서
+
+- **매뉴얼 업데이트:** §4.2, §9.1.
+
+### 업그레이드 참고
+
+- **앱 스택: 이미지만 업데이트하면 되고, IAM 변경은 없습니다**(실행 중인 작업은 먼저 끝내거나 멈추세요). 단일 EC2 호스트는 이 릴리스로 시작했을 때만 이 릴리스를 실행합니다.
+- **CDC: sink plugin v59는 선택 사항이며, 바뀌는 것은 dead letter의 문구뿐입니다:** Delete CDC infrastructure 후 Deploy CDC infrastructure가 필요하고, 그 뒤에는 CDC 시작 지점을 다시 정해야 합니다. v58 스택은 CDC 단계의 info 안내대로 이전과 같이 스트리밍합니다.
+- **`dsql_migrator`를 import하는 프로그램:** Query Converter에 경고 코드 `INDEX_ASYNC`와 `INDEX_FORM`이 생겼고, `QueryConverter`가 `edited_column_types`를 받습니다.
+- **따로 옮길 것이 없고, v0.1.599로 되돌릴 수 있습니다.**
+
 ## v0.1.599
 
 v0.1.598의 실환경 실행에서 찾은 버그 6건(Query Converter, PostgreSQL 소스의 Full Load, 격리 행의 컬럼, 보고서 내보내기)을 고치고, Aurora DSQL이 거부하는 문장을 Query Converter가 더 많이 표시하는 릴리스입니다.

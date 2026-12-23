@@ -146,7 +146,7 @@ def test_the_entry_is_released_and_sits_directly_below_v0_1_598() -> None:
     # pyproject has moved past it, and the entry above it is v0.1.598's.
     project = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert project["project"]["version"] != "0.1.597"
-    assert _versions("en").index("v0.1.597") == 2
+    assert _versions("en").index("v0.1.597") == _versions("en").index("v0.1.598") + 1
 
 
 @pytest.mark.parametrize("language", LANGUAGES)

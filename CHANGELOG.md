@@ -5,6 +5,34 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.600
+
+This release has the Query Converter write each `CREATE INDEX` as Aurora DSQL takes it, and has a CDC dead letter for a value its Aurora DSQL column cannot hold name that column.
+
+### Fixed
+
+- **Query Converter: every `CREATE INDEX` is written `CREATE INDEX ASYNC`,** as Aurora DSQL refuses a plain one, with a note on the job it starts and how to wait for it.
+- **Query Converter: index parts Aurora DSQL refuses and the index does not need are left out,** such as pg_dump's `USING btree`, `ASC` / `DESC`, `CONCURRENTLY`, `COLLATE "C"`, an operator class, `WITH (...)`, `TABLESPACE`, `ON ONLY`, and MySQL's `USING BTREE`, `ALGORITHM` and `LOCK`.
+- **Query Converter: an index Aurora DSQL builds another way or refuses is Review needed:** another method, more than 8 key columns, a key of a type it cannot index (once Evaluation has run), a MySQL prefix key, `FULLTEXT` / `SPATIAL`, a schema in the index name, or a key collation other than C.
+- **CDC: a dead letter for a number or string its Aurora DSQL column cannot hold (`22003` / `22001`) names the column and its type,** and the schema-drift banner lists it beside the sink's own refusals (sink plugin v59).
+- **Tested live:** on Aurora DSQL, every MySQL and PostgreSQL `CREATE INDEX` the Query Converter graded automatic with Evaluation's column types was built, and the v59 sink named the columns of each refused row.
+
+### Known issues
+
+- **A CDC dead letter names only the columns of the error Aurora DSQL reports:** for a row with an out-of-range number and a too-long string, the string's column is named once the number is fixed.
+- **Still:** every known issue of v0.1.599.
+
+### Documentation
+
+- **Manual updated:** §4.2 and §9.1.
+
+### Upgrade notes
+
+- **App stack: image-only update, no IAM change** (finish or stop running jobs first); a single EC2 host runs it only when launched from it.
+- **CDC: sink plugin v59 is optional, as only dead-letter text changes:** it takes Delete CDC infrastructure, then Deploy CDC infrastructure, after which CDC needs a start point again; a v58 stack streams as before, as an info notice on the CDC step says.
+- **Programs importing `dsql_migrator`:** the Query Converter has the warning codes `INDEX_ASYNC` and `INDEX_FORM`, and `QueryConverter` takes `edited_column_types`.
+- **Nothing to migrate; you can go back to v0.1.599.**
+
 ## v0.1.599
 
 This release fixes six bugs a live run of v0.1.598 found (Query Converter, PostgreSQL Full Load, quarantine, report export) and has the Query Converter flag more statements Aurora DSQL refuses.

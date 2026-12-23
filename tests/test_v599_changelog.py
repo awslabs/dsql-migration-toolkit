@@ -6,8 +6,8 @@
 Each pin on the entry's text sits next to a test of the fact it states, so a later change to
 the code fails here rather than leaving the entry wrong.
 
-* The entry is the top one and pyproject's version; it has its four headings in order, its
-  summary is one sentence, each bullet is one line with a bold headline, and the English
+* The entry sits directly below v0.1.600's (it was the top one, and pyproject's version,
+  until v0.1.600 was released); it has its four headings in order, its summary is one sentence, each bullet is one line with a bold headline, and the English
   entry stays within 400 words.
 * Fixed: the Query Converter writes MySQL DDL column types as Schema Conversion does, makes
   a PostgreSQL array column jsonb, grades the ALTER TABLE forms Aurora DSQL refuses Review
@@ -99,15 +99,21 @@ def _codes(result) -> "list[str]":
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_entry_is_on_top_with_its_sections_in_order(language: str) -> None:
-    assert _versions(language)[:2] == ["v0.1.599", "v0.1.598"], language
+def test_the_entry_sits_directly_below_v0_1_600_with_its_sections_in_order(
+    language: str,
+) -> None:
+    versions = _versions(language)
+    assert versions.index("v0.1.599") == versions.index("v0.1.600") + 1, language
+    assert versions.index("v0.1.598") == versions.index("v0.1.599") + 1, language
     headings = re.findall(r"^### (.+)$", _entry(language), re.MULTILINE)
     assert headings == list(_HEADINGS[language]), language
 
 
-def test_the_entry_is_pyprojects_version() -> None:
+def test_the_entry_is_released() -> None:
+    # pyproject has moved past it, and the entry above it is v0.1.600's.
     pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.1.599"
+    assert pyproject["project"]["version"] != "0.1.599"
+    assert _versions("en").index("v0.1.599") == _versions("en").index("v0.1.600") + 1
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
