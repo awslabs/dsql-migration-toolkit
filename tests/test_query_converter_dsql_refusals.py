@@ -1427,19 +1427,26 @@ def test_a_mysql_fulltext_or_spatial_index_gets_schema_conversions_note(
 @pytest.mark.parametrize(
     ("sql", "converted", "note"),
     [
+        # The key's type unknown (no Evaluation inventory): the btree is built only if Aurora
+        # DSQL can index it (live: USING gin over a jsonb column was refused, 0A000, under a
+        # note that said a btree is created). PostgreSQL builds a hash or brin index over a
+        # jsonb, an array or an interval too, which were told a btree "serves every
+        # comparison those methods did".
         (
             "CREATE INDEX ix ON t USING hash (a)",
             "CREATE INDEX ASYNC ix ON t(a)",
-            _BTREE_ONLY + _BTREE_SERVES_THE_SAME.format(listed="ix (hash)") + ".",
+            _BTREE_ONLY + _BTREE_SERVES_THE_SAME.format(listed="ix (hash)") + ".{unknown}",
         ),
         (
             "CREATE INDEX ix ON t USING brin (a)",
             "CREATE INDEX ASYNC ix ON t(a)",
-            _BTREE_ONLY + _BTREE_SERVES_THE_SAME.format(listed="ix (brin)") + ".",
+            _BTREE_ONLY + _BTREE_SERVES_THE_SAME.format(listed="ix (brin)") + ".{unknown}",
         ),
-        # The key's type unknown (no Evaluation inventory): the btree is built only if Aurora
-        # DSQL can index it (live: USING gin over a jsonb column was refused, 0A000, under a
-        # note that said a btree is created).
+        (
+            "CREATE INDEX jh ON public.j USING hash (doc)",
+            "CREATE INDEX ASYNC jh ON public.j(doc)",
+            _BTREE_ONLY + _BTREE_SERVES_THE_SAME.format(listed="jh (hash)") + ".{unknown}",
+        ),
         (
             "CREATE INDEX ix ON t USING gin (tags)",
             "CREATE INDEX ASYNC ix ON t(tags)",
@@ -1721,6 +1728,30 @@ def test_a_gin_note_tells_a_btree_is_built_only_where_the_key_can_be_indexed() -
     assert "returns a job id at once" in _index_note(result)
 
 
+
+@pytest.mark.parametrize("method", ["hash", "brin"])
+def test_a_hash_or_brin_note_tells_a_btree_is_built_only_where_the_key_can_be_indexed(
+    method: str,
+) -> None:
+    same = _BTREE_ONLY + _BTREE_SERVES_THE_SAME.format(listed=f"ix ({method})") + "."
+    # Over a key of an unknown type: the column's (no inventory, or a column it does not
+    # list), or an expression's.
+    for result in (
+        _pg(f"CREATE INDEX ix ON p600q.t USING {method} (doc)"),
+        _typed("postgresql", f"CREATE INDEX ix ON p600q.t USING {method} (gone)"),
+        _typed("postgresql", f"CREATE INDEX ix ON p600q.t USING {method} (a, (doc->>'a'))"),
+    ):
+        assert ("INDEX_FORM", same + qc._INDEX_KEY_TYPE_UNKNOWN) in _notes(result)
+    # Over a column the inventory types as one Aurora DSQL indexes: as before.
+    result = _typed("postgresql", f"CREATE INDEX ix ON p600q.t USING {method} (a)")
+    assert ("INDEX_FORM", same) in _notes(result)
+    # Over one it cannot index: refused, no btree promised.
+    result = _typed("postgresql", f"CREATE INDEX ix ON p600q.t USING {method} (iv)")
+    assert _notes(result)[0] == (
+        "INDEX_FORM", f"{_CANNOT_INDEX}ix (iv interval day to second) is over one, so it fails there."
+    )
+
+
 def test_the_playground_grades_a_jsonb_key_by_the_evaluation_inventory() -> None:
     """The UI path: after Evaluation, the screen's converter has the inventory's column types
     (query_column_types), so the live check's statement is MANUAL, not "Converted cleanly"."""
@@ -1851,6 +1882,40 @@ def test_a_desc_key_written_nulls_first_is_told(
             'ix (c COLLATE pg_catalog."c")',
             False,
         ),
+        # Unquoted, PostgreSQL folds the name to lower case: C, posix and pg_catalog.C name a
+        # collation c or posix a user created, which may be case-insensitive (PostgreSQL 16:
+        # without one, collation "c" does not exist; pg_get_indexdef writes it COLLATE c).
+        # They were left out as PostgreSQL's own C, the UNIQUE one told nothing.
+        (
+            "postgresql",
+            "CREATE UNIQUE INDEX ux ON public.t USING btree (c COLLATE c)",
+            "CREATE UNIQUE INDEX ASYNC ux ON public.t(c)",
+            "ux (c COLLATE c)",
+            True,
+        ),
+        ("postgresql", "CREATE INDEX ix ON t (c COLLATE C)", "CREATE INDEX ASYNC ix ON t(c)", "ix (c COLLATE C)", False),
+        (
+            "postgresql",
+            "CREATE INDEX ix ON t (c COLLATE posix)",
+            "CREATE INDEX ASYNC ix ON t(c)",
+            "ix (c COLLATE posix)",
+            False,
+        ),
+        (
+            "postgresql",
+            "CREATE INDEX ix ON t (c COLLATE pg_catalog.C)",
+            "CREATE INDEX ASYNC ix ON t(c)",
+            "ix (c COLLATE pg_catalog.C)",
+            False,
+        ),
+        # A quoted schema is its exact name too: "PG_CATALOG" is not pg_catalog.
+        (
+            "postgresql",
+            'CREATE INDEX ix ON t (c COLLATE "PG_CATALOG"."C")',
+            "CREATE INDEX ASYNC ix ON t(c)",
+            'ix (c COLLATE "PG_CATALOG"."C")',
+            False,
+        ),
     ],
 )
 def test_a_key_collation_in_parentheses_or_of_another_case_is_flagged(
@@ -1871,11 +1936,11 @@ def test_a_key_collation_in_parentheses_or_of_another_case_is_flagged(
         ("postgresql", 'CREATE INDEX ix ON t (((c COLLATE "C")))', "CREATE INDEX ASYNC ix ON t(((c)))"),
         ("postgresql", 'CREATE INDEX ix ON t ((c COLLATE pg_catalog."POSIX"))', "CREATE INDEX ASYNC ix ON t((c))"),
         ("mysql", "CREATE INDEX ix ON t ((a COLLATE utf8mb4_bin))", "CREATE INDEX ASYNC ix ON t((a) NULLS FIRST)"),
-        # Unquoted, PostgreSQL folds C to c, which names none of its collations: the
-        # statement can only mean its C (the note would read "follows C instead" of C).
-        ("postgresql", "CREATE INDEX ix ON t (c COLLATE C)", "CREATE INDEX ASYNC ix ON t(c)"),
-        ("postgresql", "CREATE INDEX ix ON t (c COLLATE posix)", "CREATE INDEX ASYNC ix ON t(c)"),
-        ("postgresql", "CREATE INDEX ix ON t (c COLLATE pg_catalog.C)", "CREATE INDEX ASYNC ix ON t(c)"),
+        # PostgreSQL folds an unquoted name to lower case: pg_catalog.default and
+        # PG_CATALOG."C" are its own (a bare default, a reserved word there, is read so too).
+        ("postgresql", "CREATE INDEX ix ON t (c COLLATE pg_catalog.default)", "CREATE INDEX ASYNC ix ON t(c)"),
+        ("postgresql", "CREATE INDEX ix ON t (c COLLATE PG_CATALOG.\"C\")", "CREATE INDEX ASYNC ix ON t(c)"),
+        ("postgresql", "CREATE INDEX ix ON t (c COLLATE default)", "CREATE INDEX ASYNC ix ON t(c)"),
     ],
 )
 def test_a_key_collation_that_compares_as_c_is_left_out_in_parentheses_too(
@@ -2035,6 +2100,234 @@ def test_a_create_index_beside_a_stored_program_is_written_as_aurora_dsql_takes_
     note = _index_note(result)
     assert note.startswith(_ASYNC_ADDED + " Left out: ASC / DESC")
     assert "returns a job id at once" in note
+
+
+# --- CREATE INDEX after a stored program's BEGIN ... END body: written as Aurora DSQL takes it --
+#
+# Each statement after a body in BEGIN ... END (or BEGIN ATOMIC) was left as written, the spans
+# telling no body's statement from the next statement's: a CONCURRENTLY, USING btree and DESC
+# index after a function graded AUTO with no note (Aurora DSQL refuses each part, 0A000),
+# CREATE INDEX CONCURRENTLY ASYNC written "CREATE INDEX CONCURRENTLY ASYNC ON ix ON T(a)", a
+# MySQL USING BTREE ... ALGORITHM a parse error, a prefix key part a call of name(). Each is
+# now as before Aurora DSQL's CREATE INDEX was written for a body.
+
+_ADD_ONE = (
+    "CREATE FUNCTION add_one(i integer) RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT i + 1; END"
+)
+_UNREAD_MYSQL_CLAUSES = (
+    "The converter could not read this statement's MySQL clauses, so it is left as written: "
+    "write it for Aurora DSQL by hand (Schema Conversion, Step 2, converts the source's tables "
+    "in full)."
+)
+
+
+@pytest.mark.parametrize(
+    ("source", "sql", "converted", "left_out"),
+    [
+        (
+            "postgresql",
+            f"{_ADD_ONE}; CREATE UNIQUE INDEX CONCURRENTLY ux ON t USING btree (a DESC NULLS LAST)",
+            f"{_ADD_ONE}; CREATE UNIQUE INDEX ASYNC ux ON t(a NULLS FIRST)",
+            "CONCURRENTLY, USING btree, ASC / DESC (a DESC NULLS LAST key is written NULLS FIRST)",
+        ),
+        ("postgresql", f"{_ADD_ONE}; CREATE INDEX ix ON t (a)", f"{_ADD_ONE}; CREATE INDEX ASYNC ix ON t(a)", ""),
+        # Its own ASYNC after CONCURRENTLY, cut with it.
+        (
+            "postgresql",
+            f"{_ADD_ONE}; CREATE INDEX CONCURRENTLY ASYNC ix ON t (a)",
+            f"{_ADD_ONE}; CREATE INDEX ASYNC ix ON t(a)",
+            "CONCURRENTLY",
+        ),
+        # A body with a CASE expression's END and a PostgreSQL one-statement body.
+        (
+            "postgresql",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN 1 > 0 "
+            "THEN 1 ELSE 0 END; END; CREATE INDEX ix ON t (a DESC)",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN 1 > 0 "
+            "THEN 1 ELSE 0 END; END; CREATE INDEX ASYNC ix ON t(a)",
+            "ASC / DESC",
+        ),
+        (
+            "mysql",
+            "CREATE PROCEDURE p() BEGIN SELECT 1; END; CREATE INDEX ix ON t (a DESC)",
+            "CREATE PROCEDURE p() AS BEGIN SELECT 1; END; CREATE INDEX ASYNC ix ON t(a NULLS FIRST)",
+            "ASC / DESC (a DESC NULLS LAST key is written NULLS FIRST)",
+        ),
+    ],
+)
+def test_a_create_index_after_a_stored_programs_body_is_written_as_aurora_dsql_takes_it(
+    source: str, sql: str, converted: str, left_out: str
+) -> None:
+    result = _convert(source, sql)
+    assert result.converted_sql == converted
+    assert result.classification is AUTO
+    note = _index_note(result)
+    if "ASYNC" not in sql.split("END;", 1)[1]:
+        assert note.startswith(_ASYNC_ADDED)
+    if left_out:
+        assert f"Left out: {left_out}. Aurora DSQL refuses " in note
+    else:
+        assert "Left out" not in note
+    assert "returns a job id at once" in note
+
+
+def test_a_mysql_index_after_a_body_has_its_refused_clauses_cut() -> None:
+    # Was a parse error: USING BTREE before ON was no longer cut after the trigger's body.
+    trigger = "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; END"
+    result = _mysql(f"{trigger}; CREATE INDEX ix USING BTREE ON t (a) ALGORITHM=INPLACE")
+    assert result.converted_sql == f"{trigger}; CREATE INDEX ASYNC ix ON t(a NULLS FIRST)"
+    # The trigger itself is read only as written, as before.
+    assert _notes(result)[0] == ("MYSQL_ONLY_DDL", _UNREAD_MYSQL_CLAUSES)
+    assert "Left out: USING BTREE, ALGORITHM. " in _index_note(result)
+
+
+def test_a_mysql_prefix_key_part_after_a_body_gets_its_note() -> None:
+    # Was CREATE INDEX ix ON t(NAME(10) NULLS FIRST), name() an untranslated call.
+    result = _mysql("CREATE PROCEDURE p() BEGIN SELECT 1; END; CREATE INDEX ix ON t (name(10))")
+    assert result.converted_sql == (
+        "CREATE PROCEDURE p() AS BEGIN SELECT 1; END; CREATE INDEX ASYNC ix ON t(name NULLS FIRST)"
+    )
+    assert _notes(result)[0] == ("INDEX_FORM", _prefix_index_message("ix(name(10))"))
+    assert [w.code for w in result.warnings] == ["INDEX_FORM", CODE_INDEX_ASYNC]
+
+
+def test_a_mysql_fulltext_index_after_a_body_gets_schema_conversions_note() -> None:
+    # Was the note on a statement read only as written.
+    sql = "CREATE PROCEDURE p() BEGIN SELECT 1; END; CREATE FULLTEXT INDEX ft ON t (b)"
+    result = _mysql(sql)
+    assert result.converted_sql == "CREATE PROCEDURE p() AS BEGIN SELECT 1; END; CREATE FULLTEXT INDEX ft ON t (b)"
+    assert _notes(result) == [(
+        "INDEX_FORM",
+        _unsupported_index_type_message("ft (FULLTEXT)", "the statement is left as written and fails there"),
+    )]
+
+
+def test_indexes_in_and_after_a_body_are_each_written_as_their_place_needs() -> None:
+    # Before, in and after the body: the first and last as Aurora DSQL takes them, the body's
+    # as written (no ASYNC, its DESC kept), and the note counts the two.
+    result = _pg(
+        "CREATE INDEX i0 ON t (a DESC); CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC "
+        "SELECT 1; CREATE INDEX i1 ON t (b DESC); END; CREATE UNIQUE INDEX i2 ON t (c) NULLS NOT "
+        "DISTINCT"
+    )
+    assert result.converted_sql == (
+        "CREATE INDEX ASYNC i0 ON t(a); CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC "
+        "SELECT 1; CREATE INDEX i1 ON t(b DESC); END; CREATE UNIQUE INDEX ASYNC i2 ON t(c) NULLS "
+        "NOT DISTINCT"
+    )
+    assert result.classification is AUTO
+    note = _index_note(result)
+    assert "Left out: ASC / DESC. " in note
+    # A UNIQUE index ASYNC was added to: a duplicate fails the build.
+    assert "duplicate" in note
+
+
+def _places(source: str, sql: str) -> "list[tuple[str, str]]":
+    read = qc._PostgresQueryDialect if source == "postgresql" else qc._MySqlQueryDialect
+    tokens = qc._tokenized(sql, read)
+    return [
+        (place, " ".join(token.text for token in tokens[start:end]))
+        for start, end, place in qc._span_places(tokens)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "body"),
+    [
+        # Nested compound statements of each kind, labels, a handler's BEGIN ... END, and a
+        # CREATE INDEX in the body.
+        (
+            "mysql",
+            "CREATE PROCEDURE p() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; "
+            "IF x THEN SELECT 1; ELSEIF y THEN SELECT 2; ELSE IF z THEN SELECT 3; END IF; END IF; "
+            "lbl: LOOP LEAVE lbl; END LOOP lbl; WHILE i < 3 DO SET i = i + 1; END WHILE; "
+            "REPEAT SET i = i - 1; UNTIL i = 0 END REPEAT; "
+            "CASE i WHEN 1 THEN SELECT 1; ELSE SELECT CASE WHEN a THEN 1 END; END CASE; "
+            "inner_block: BEGIN CREATE INDEX inner_ix ON t (a); END inner_block; END",
+        ),
+        # A body that is one compound statement, with no BEGIN.
+        ("mysql", "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW IF NEW.a < 0 THEN SET NEW.a = 0; END IF"),
+        ("mysql", "CREATE PROCEDURE p() lbl: LOOP CREATE INDEX inner_ix ON t (a); END LOOP lbl"),
+        ("mysql", "CREATE PROCEDURE p() WHILE i < 3 DO CREATE INDEX inner_ix ON t (a); END WHILE"),
+        # MySQL's REPEAT() and IF() functions, and a column named end, open and close nothing.
+        ("mysql", "CREATE PROCEDURE p() REPEAT SET s = REPEAT('a', 2); UNTIL s END REPEAT"),
+        (
+            "mysql",
+            "CREATE PROCEDURE IF NOT EXISTS p() BEGIN SELECT start, end FROM t; "
+            "SELECT IF(a, 1, 2), CASE WHEN b THEN IF(c, 1, 2) ELSE 0 END FROM t; END",
+        ),
+        ("mysql", "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW SET NEW.a = IF(NEW.a < 0, 0, NEW.a)"),
+        ("mysql", "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN DELETE FROM t; END"),
+        (
+            "postgresql",
+            "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1); "
+            "CREATE INDEX inner_ix ON t (a); END",
+        ),
+        ("postgresql", "CREATE FUNCTION f(i int) RETURNS int LANGUAGE sql RETURN CASE WHEN i > 0 THEN 1 END"),
+        ("postgresql", "CREATE FUNCTION f() RETURNS trigger AS $$ BEGIN RETURN NEW; END $$ LANGUAGE plpgsql"),
+    ],
+)
+def test_a_stored_programs_body_ends_at_the_end_that_closes_it(source: str, body: str) -> None:
+    places = _places(source, f"{body}; CREATE INDEX ix ON t (a)")
+    assert [place for place, _text in places[:-1]] == ["body"] * (len(places) - 1)
+    assert places[-1] == ("top", "CREATE INDEX ix ON t ( a )")
+
+
+_UNREAD_NOTE = (
+    "The converter could not tell where the stored program's body ends, so the CREATE INDEX "
+    "{statements} for {listed} after its start {is_} left as written. In the body, an index is "
+    "created when the program runs. After it, Aurora DSQL takes an index only as CREATE INDEX "
+    "ASYNC, without CONCURRENTLY, USING, ASC / DESC, COLLATE, an operator class, WITH (...) or "
+    "TABLESPACE (and from MySQL without ALGORITHM, LOCK or a prefix length): write {it} so by "
+    "hand."
+)
+
+
+@pytest.mark.parametrize(
+    ("source", "sql", "converted"),
+    [
+        # No END: the index may be the body's.
+        (
+            "mysql",
+            "CREATE PROCEDURE p() BEGIN SELECT 1; CREATE INDEX ix ON t (a DESC)",
+            "CREATE PROCEDURE p() AS BEGIN SELECT 1; CREATE INDEX ix ON t(a DESC NULLS LAST)",
+        ),
+        # An END IF that closes no IF: where the body ends is not known (sqlglot reads the
+        # END IF as a column aliased IF, which has notes of its own).
+        (
+            "mysql",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; END IF; "
+            "CREATE INDEX ix ON t (a DESC)",
+            'CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; "end" AS IF; '
+            "CREATE INDEX ix ON t(a DESC NULLS LAST)",
+        ),
+    ],
+)
+def test_an_index_after_a_body_whose_end_is_not_known_is_never_automatic(
+    source: str, sql: str, converted: str
+) -> None:
+    result = _convert(source, sql)
+    assert result.classification is MANUAL
+    assert result.converted_sql == converted
+    assert ("INDEX_FORM", _UNREAD_NOTE.format(statements="statement", listed="ix", is_="is", it="it")) in (
+        _notes(result)
+    )
+    assert not any(w.code == CODE_INDEX_ASYNC for w in result.warnings)
+
+
+def test_each_index_after_a_body_whose_end_is_not_known_is_named_and_keeps_its_async() -> None:
+    result = _pg(
+        "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC SELECT 1; CREATE INDEX ix ON t (a DESC); "
+        "CREATE UNIQUE INDEX ASYNC iy ON t (b); CREATE INDEX ON t (c)"
+    )
+    assert result.converted_sql.endswith(
+        "CREATE INDEX ix ON t(a DESC); CREATE UNIQUE INDEX ASYNC iy ON t(b); CREATE INDEX ON t(c)"
+    )
+    assert result.classification is MANUAL
+    assert _notes(result) == [(
+        "INDEX_FORM",
+        _UNREAD_NOTE.format(statements="statements", listed="ix, iy, ON t", is_="are", it="each"),
+    )]
 
 
 @pytest.mark.parametrize("source", SOURCES)
