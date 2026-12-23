@@ -6402,8 +6402,36 @@ def test_apply_unit_digest_tells_an_edit_made_after_apply() -> None:
 class _ReportUi(_RecordingUi):
     """A whole-screen NiceGUI double that keeps each button as an object (label, click
     handler, disabled state, tooltips, props, the spinners drawn inside it), and records
-    notifications, the ongoing notification's handle and every ``ui.download.content``
-    call."""
+    notifications, the ongoing notification's handle, every dialog and every
+    ``ui.download.content`` call."""
+
+    class _Dialog(_RecordingUi._El):
+        """``ui.dialog()``: whether it is open or deleted; a close runs its value-change
+        handlers, as NiceGUI's does."""
+
+        def __init__(self) -> None:
+            self.opened = False
+            self.deleted = False
+            self.handlers: list = []
+
+        def open(self) -> "_ReportUi._Dialog":
+            self.opened = True
+            return self
+
+        def close(self) -> "_ReportUi._Dialog":
+            import types
+
+            self.opened = False
+            for handler in self.handlers:
+                handler(types.SimpleNamespace(value=False))
+            return self
+
+        def on_value_change(self, callback) -> "_ReportUi._Dialog":
+            self.handlers.append(callback)
+            return self
+
+        def delete(self) -> None:
+            self.deleted = True
 
     class _Spinner(_RecordingUi._El):
         def __init__(self) -> None:
@@ -6474,6 +6502,7 @@ class _ReportUi(_RecordingUi):
         self.render_starts: list[int] = []
         self.notified: list[tuple[str, dict]] = []
         self.progress: list = []
+        self.dialogs: list = []
         self.downloads: list[tuple[str, str, str]] = []
         self.download = types.SimpleNamespace(
             content=lambda content, filename, media_type=None: self.downloads.append(
@@ -6500,6 +6529,15 @@ class _ReportUi(_RecordingUi):
         handle = self._Progress(str(message), kwargs)
         self.progress.append(handle)
         return handle
+
+    def dialog(self, *_a, **_k):
+        dialog = self._Dialog()
+        self.dialogs.append(dialog)
+        return dialog
+
+    def dialog_button(self, text: str):
+        """The latest dialog's button labelled ``text``."""
+        return [b for b in self.buttons if b.text == text][-1]
 
     def export_buttons(self) -> list:
         """The latest render's HTML and JSON buttons."""
@@ -6801,8 +6839,11 @@ def test_a_click_on_the_other_format_while_a_report_builds_is_queued_not_lost(
     """JSON clicked while the HTML report builds: the click is kept, not ignored. Only the
     clicked button turns busy (disabled, a spinner after its label), so JSON stays usable
     during the HTML build; JSON's click turns it busy too and it is built right after
-    HTML, from the state at ITS click. Both files are delivered, in click order, each
-    with its own ongoing notification, and the buttons are usable again at the end."""
+    HTML, from the state at ITS click, each with its own ongoing notification. HTML is
+    downloaded; JSON, asked for before that download, is not downloaded unasked (a
+    browser downloads one file per click: Chrome asks to allow "multiple files", or
+    blocks it) but offered in a dialog whose Download click saves it, and the dialog is
+    deleted once closed. The buttons are usable again at the end."""
     import asyncio
     import json
 
@@ -6835,18 +6876,25 @@ def test_a_click_on_the_other_format_while_a_report_builds_is_queued_not_lost(
         release.set()
         await task
         assert started == ["html", "json"]
-        (_html_body, html_name, _), (json_body, json_name, _) = screen.ui.downloads
-        assert html_name.endswith(".html") and json_name.endswith(".json")
-        (orders,) = json.loads(json_body)["tables"]
-        assert "SMALLINT" not in orders["ddl"]["create_table"]
+        ((_html_body, html_name, _),) = screen.ui.downloads
+        assert html_name.endswith(".html")
         assert [p.dismissed for p in screen.ui.progress] == [True, True]
-        assert [m for m, _k in screen.ui.notified] == [
-            f"Conversion report ready: {html_name}",
-            f"Conversion report ready: {json_name}",
-        ]
+        assert [m for m, _k in screen.ui.notified] == [f"Conversion report ready: {html_name}"]
+        (dialog,) = screen.ui.dialogs
+        assert dialog.opened and not dialog.deleted
+        assert "JSON conversion report ready" in screen.ui.texts
         after = screen.ui.export_buttons()
         assert [b.disabled for b in after] == [False, False]
         assert not any(b.busy for b in after)
+
+        screen.ui.dialog_button("Download").click_cb()  # the click a download needs
+        assert len(screen.ui.downloads) == 2
+        json_body, json_name, _ = screen.ui.downloads[1]
+        assert json_name.endswith(".json")
+        assert any(json_name in text for text in screen.ui.texts), "the dialog names it"
+        (orders,) = json.loads(json_body)["tables"]
+        assert "SMALLINT" not in orders["ddl"]["create_table"]
+        assert not dialog.opened and dialog.deleted, "closed and freed"
 
     asyncio.run(scenario())
 
@@ -6940,6 +6988,147 @@ def test_a_queued_report_goes_to_the_client_that_asked_for_it(monkeypatch) -> No
         await task
         assert [name.rsplit(".", 1)[1] for _b, name, _t in first.downloads] == ["html"]
         assert [name.rsplit(".", 1)[1] for _b, name, _t in second.downloads] == ["json"]
+        assert screen.ui.dialogs == [], "a download in ANOTHER tab does not hold this one"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("save_json_first", [True, False])
+def test_only_a_download_in_the_same_tab_after_the_click_holds_a_report_for_a_click(
+    monkeypatch, save_json_first: bool
+) -> None:
+    """A browser downloads one file per click: a report is offered in a dialog exactly
+    when a file was downloaded in its tab after its click, whether that file came on its
+    own or from a dialog's Download. HTML, then JSON during its build (JSON waits for a
+    click), then HTML again after the HTML download: that second HTML is downloaded on
+    its own, unless the JSON dialog's Download saved a file after its click."""
+    import asyncio
+
+    async def scenario() -> None:
+        started: list[str] = []
+        entered = [asyncio.Event() for _ in range(3)]
+        gates = [asyncio.Event() for _ in range(3)]
+
+        async def io_bound(fn, *args, **kwargs):
+            index = len(started)
+            started.append(args[1])
+            entered[index].set()
+            await gates[index].wait()
+            return fn(*args, **kwargs)
+
+        screen = _report_screen(monkeypatch, io_bound=io_bound)
+        html, json_ = screen.ui.export_buttons()
+        task = asyncio.create_task(html.click_cb())
+        await entered[0].wait()
+        await json_.click_cb()  # asked for before the HTML download
+        gates[0].set()
+        await entered[1].wait()  # HTML downloaded; JSON building
+        assert [n.rsplit(".", 1)[1] for _b, n, _t in screen.ui.downloads] == ["html"]
+        await screen.ui.export_buttons()[0].click_cb()  # HTML again, after that download
+        gates[1].set()
+        await entered[2].wait()  # JSON built and offered; the second HTML building
+        assert len(screen.ui.downloads) == 1
+        (json_dialog,) = screen.ui.dialogs
+        assert json_dialog.opened
+        if save_json_first:
+            screen.ui.dialog_button("Download").click_cb()
+        else:
+            screen.ui.dialog_button("Close").click_cb()
+        assert json_dialog.deleted
+        gates[2].set()
+        await task
+
+        assert started == ["html", "json", "html"]
+        formats = [n.rsplit(".", 1)[1] for _b, n, _t in screen.ui.downloads]
+        if save_json_first:
+            assert formats == ["html", "json"]
+            assert len(screen.ui.dialogs) == 2 and screen.ui.dialogs[1].opened
+        else:
+            assert formats == ["html", "html"]
+            assert len(screen.ui.dialogs) == 1
+        assert screen.conv_state.report_requests == []
+
+    asyncio.run(scenario())
+
+
+def test_start_over_during_a_build_delivers_nothing_and_raises_nothing(monkeypatch) -> None:
+    """Start over (reset_in_place re-runs the state's __init__, so the queue is a NEW
+    list) while HTML builds and JSON waits: the build loop keeps the list it started on,
+    so it neither crashes on the new empty list nor delivers a report of the screen that
+    was reset, and the reset state's queue stays empty."""
+    import asyncio
+
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        started: list[str] = []
+
+        async def io_bound(fn, *args, **kwargs):
+            started.append(args[1])
+            entered.set()
+            await release.wait()
+            return fn(*args, **kwargs)
+
+        screen = _report_screen(monkeypatch, io_bound=io_bound)
+        html, json_ = screen.ui.export_buttons()
+        task = asyncio.create_task(html.click_cb())
+        await entered.wait()
+        await json_.click_cb()
+        screen.conv_state.__init__()  # Start over
+        release.set()
+        await task  # no IndexError
+
+        assert started == ["html"], "what waited is not built"
+        assert screen.ui.downloads == [] and screen.ui.dialogs == []
+        assert [p.dismissed for p in screen.ui.progress] == [True]
+        assert screen.conv_state.report_requests == []
+
+    asyncio.run(scenario())
+
+
+def test_a_build_from_before_start_over_leaves_the_new_queue_alone(monkeypatch) -> None:
+    """Start over while HTML builds, then Generate and JSON: JSON starts its own build.
+    When the old HTML build ends it does not take JSON off the new queue (JSON stays
+    busy, so another click on it builds nothing more), it delivers nothing, and JSON's
+    build delivers JSON and redraws the buttons usable."""
+    import asyncio
+
+    async def scenario() -> None:
+        entered = {"html": asyncio.Event(), "json": asyncio.Event()}
+        gates = {"html": asyncio.Event(), "json": asyncio.Event()}
+        started: list[str] = []
+
+        async def io_bound(fn, *args, **kwargs):
+            started.append(args[1])
+            entered[args[1]].set()
+            await gates[args[1]].wait()
+            return fn(*args, **kwargs)
+
+        screen = _report_screen(monkeypatch, io_bound=io_bound)
+        state = screen.conv_state
+        old = asyncio.create_task(screen.ui.export_buttons()[0].click_cb())
+        await entered["html"].wait()
+        state.__init__()  # Start over
+        state.ticked_node_ids = [f"{TABLE_PREFIX}shop.orders", f"{VIEW_PREFIX}shop.v_orders"]
+        state.generated_node_ids = list(state.ticked_node_ids)  # Generate again
+        screen.refresh()
+        json_ = screen.ui.export_buttons()[1]
+        new = asyncio.create_task(json_.click_cb())
+        await entered["json"].wait()
+        assert state.report_formats == ("json",)
+
+        gates["html"].set()
+        await old
+        assert state.report_formats == ("json",), "the old build left the new queue alone"
+        assert screen.ui.downloads == []
+        await json_.click_cb()  # still being built: nothing more is built
+        assert started == ["html", "json"]
+
+        gates["json"].set()
+        await new
+        assert [n.rsplit(".", 1)[1] for _b, n, _t in screen.ui.downloads] == ["json"]
+        assert state.report_requests == []
+        assert [b.disabled for b in screen.ui.export_buttons()] == [False, False]
 
     asyncio.run(scenario())
 

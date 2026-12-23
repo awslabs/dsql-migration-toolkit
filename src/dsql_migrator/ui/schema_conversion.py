@@ -1249,16 +1249,22 @@ def _find_view_conversion(
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass
 class _ReportRequest:
     """One conversion report asked for (Export report: HTML / JSON) and not yet delivered:
     its format, what it is built from (the ``ConversionReportInputs`` copied at its click),
-    the ongoing notification's text and the client its download goes to."""
+    the ongoing notification's text and the client its download goes to.
+
+    ``after_download`` is set when a file was downloaded in that client after the click:
+    a browser downloads one file per click without asking (Chrome then asks to allow
+    "multiple files", or blocks them), so the report is offered in a dialog whose
+    Download click saves it, never downloaded unasked."""
 
     fmt: str
     inputs: object
     message: str
     client: object
+    after_download: bool = False
 
 
 class SchemaConversionState:
@@ -1337,8 +1343,9 @@ class SchemaConversionState:
         # The conversion reports asked for and not yet delivered (Export report: HTML /
         # JSON), in click order: the first is being built and the next waits for it, so a
         # click on the other format during a build is kept, not lost. Read at render, so a
-        # re-render draws a requested format's button busy and the other one usable.
-        # UI-thread only; never persisted.
+        # re-render draws a requested format's button busy and the other one usable. Start
+        # over (reset_in_place re-runs __init__) gives a new list: a build running then
+        # sees that and delivers nothing. UI-thread only; never persisted.
         self.report_requests: list[_ReportRequest] = []
         # How many objects' "Apply to target" are running (each expansion has its own
         # button). The step is not IN_PROGRESS then (only Apply all sets that), so the
@@ -2720,8 +2727,11 @@ def build_schema_conversion_screen(
         already asked for (a double click) builds nothing more. ``on_queued`` (the
         render's buttons) is told the formats asked for, so the clicked button turns busy
         in place and the other one stays usable. Each delivery refreshes the screen, which
-        draws the buttons from the queue. Reads the browsed catalog only: nothing on the
-        source or target is touched.
+        draws the buttons from the queue. A report asked for before another file was
+        downloaded in its tab is offered in a dialog instead (:func:`_deliver_report`).
+        The loop keeps the queue it started on: Start over (a new list) stops it and
+        nothing more is delivered. Reads the browsed catalog only: nothing on the source
+        or target is touched.
         """
         from nicegui import context as _ctx
 
@@ -2798,21 +2808,76 @@ def build_schema_conversion_screen(
         )
         if len(conv_state.report_requests) > 1:
             return  # the build running now builds this one next
+        # The list this loop serves. Start over re-runs the state's __init__, which gives
+        # it a new list: the loop then stops and never touches the new one.
+        queue = conv_state.report_requests
         try:
-            while conv_state.report_requests:
-                request = conv_state.report_requests[0]
-                await _build_conversion_report(request)
-                conv_state.report_requests.pop(0)
+            while queue:
+                request = queue[0]
+                download = await _build_conversion_report(request)
+                if conv_state.report_requests is not queue:
+                    return  # Start over ran meanwhile: nothing of the old screen is delivered
+                queue.pop(0)
+                if download is not None:
+                    _safe_post_await_ui(
+                        request.client, functools.partial(_deliver_report, request, download)
+                    )
                 # Draws the delivered format's button usable again (and the next one busy).
                 _safe_post_await_ui(request.client, _refresh_view)
         finally:
-            if conv_state.report_requests:  # cancelled: what waits is not built
-                conv_state.report_requests.clear()
-                _safe_post_await_ui(client, _refresh_view)
+            if queue:  # cancelled (or Start over): what waits is not built
+                queue.clear()
+                if conv_state.report_requests is queue:
+                    _safe_post_await_ui(client, _refresh_view)
 
-    async def _build_conversion_report(request: _ReportRequest) -> None:
-        """Build ``request`` in the worker and download it in its client, with an ongoing
-        notification for the build; a failure is told, never raised."""
+    def _downloaded_in(client: object) -> None:
+        """A file was just downloaded in ``client``: every report still waiting for that
+        client was asked for before it, so it is offered in a dialog when built."""
+        for waiting in conv_state.report_requests:
+            if waiting.client is client:
+                waiting.after_download = True
+
+    def _deliver_report(request: _ReportRequest, download: object) -> None:
+        """Download ``download`` (the report ``request`` asked for) in the current client,
+        or, when a file was downloaded there after the click, open a dialog whose Download
+        click saves it: a browser downloads one file per click without asking."""
+        if request.after_download:
+            _offer_report_download(request, download)
+            return
+        ui.download.content(download.content, download.filename, download.media_type)
+        ui.notify(f"Conversion report ready: {download.filename}", type="positive")
+        _downloaded_in(request.client)
+
+    def _offer_report_download(request: _ReportRequest, download: object) -> None:
+        """The "<FMT> conversion report ready" dialog: Close drops the file, Download
+        saves it. Built in the request's client's top-level context (the caller enters
+        it) like the REPLACE dialog, and deleted once closed, so the file is freed."""
+        with ui.dialog() as dialog, ui.card().classes("gap-2").style("min-width: 360px"):
+            ui.label(f"{request.fmt.upper()} conversion report ready").classes(
+                "text-lg font-semibold"
+            )
+            ui.label(
+                f"{download.filename} is ready. Another report was downloaded after you "
+                "asked for this one, and the browser downloads one file per click, so "
+                "click Download to save it."
+            ).classes("text-sm text-gray-600")
+            with ui.row().classes("justify-end gap-2 w-full"):
+                ui.button("Close", on_click=dialog.close).props("flat")
+
+                def _save() -> None:
+                    ui.download.content(
+                        download.content, download.filename, download.media_type
+                    )
+                    _downloaded_in(request.client)
+                    dialog.close()
+
+                ui.button("Download", on_click=_save).props("color=primary icon=download")
+        dialog.on_value_change(lambda event: None if event.value else dialog.delete())
+        dialog.open()
+
+    async def _build_conversion_report(request: _ReportRequest) -> Optional[object]:
+        """Build ``request`` in the worker, with an ongoing notification in its client for
+        the build, and return the download; a failure is told there and returns None."""
         from nicegui import run as _run
 
         from dsql_migrator.ui.schema_conversion_report import conversion_report_download
@@ -2831,20 +2896,12 @@ def build_schema_conversion_screen(
             ),
         )
         try:
-            download = await _run.io_bound(
-                conversion_report_download, request.inputs, request.fmt
-            )
+            return await _run.io_bound(conversion_report_download, request.inputs, request.fmt)
         except Exception as exc:  # noqa: BLE001 - told to the operator, logged in full
             logger.exception("The Schema Conversion report could not be built")
             failure = _report_failure(exc)
             _safe_post_await_ui(request.client, lambda: ui.notify(failure, type="negative"))
-        else:
-
-            def _deliver() -> None:
-                ui.download.content(download.content, download.filename, download.media_type)
-                ui.notify(f"Conversion report ready: {download.filename}", type="positive")
-
-            _safe_post_await_ui(request.client, _deliver)
+            return None
         finally:
             for handle in progress:
                 _safe_post_await_ui(request.client, handle.dismiss)
