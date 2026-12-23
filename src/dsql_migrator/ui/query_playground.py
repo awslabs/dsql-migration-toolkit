@@ -153,6 +153,8 @@ _WARNING_HEADERS: dict[str, str] = {
     "CREATE_TABLE_AS": "No CREATE TABLE AS on Aurora DSQL",
     "MATERIALIZED_VIEW": "No materialized views on Aurora DSQL",
     "TEST_AS_WRITTEN": "Testable on the target as written",
+    "INDEX_ASYNC": "Index written as CREATE INDEX ASYNC",
+    "INDEX_FORM": "Index to review",
 }
 
 
@@ -1622,13 +1624,14 @@ def _render_conversion(
 
     # Conversion verdict notice.
     if result.classification is Classification.AUTO:
-        render_notice(
-            ui,
-            tone="success",
-            header="Converted cleanly",
-            body="No conversion issues were found for this statement."
-            + (" The note below says what the conversion left out." if result.warnings else ""),
-        )
+        body = "No conversion issues were found for this statement."
+        if result.warnings:  # Automatic notes only: what was left out, or ASYNC added
+            body += (
+                " The note below is for information: no action needed."
+                if len(result.warnings) == 1
+                else " The notes below are for information: no action needed."
+            )
+        render_notice(ui, tone="success", header="Converted cleanly", body=body)
     else:
         render_notice(
             ui,

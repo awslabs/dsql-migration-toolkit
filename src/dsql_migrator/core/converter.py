@@ -6268,21 +6268,29 @@ def _unsupported_index_type_warning(table: TableDef) -> Optional[ConversionWarni
     ]
     if not flagged:
         return None
-    names = ", ".join(flagged)
     return ConversionWarning(
         object_name=table.name,
         # The table and its data migrate; the search the index served does not -- a gap
         # to plan around, not a table that cannot move.
         classification=Classification.MANUAL,
         kind=ConversionNoteKind.LOSS,
-        message=(
-            f"Aurora DSQL has no FULLTEXT or SPATIAL index type ({names}), so these "
-            "indexes are NOT emitted: a btree over the same text column would serve no "
-            "MATCH ... AGAINST and fail on long values, and a SPATIAL index is on a geometry "
-            "column, which converts to bytea, which DSQL cannot index. The table and its "
-            "data migrate, but the search those indexes served is gone: move it outside "
-            "the database (e.g. Amazon OpenSearch Service) or redesign the query."
-        ),
+        message=_unsupported_index_type_message(", ".join(flagged)),
+    )
+
+
+def _unsupported_index_type_message(
+    names: str, outcome: str = "these indexes are NOT emitted"
+) -> str:
+    """The note on a FULLTEXT / SPATIAL index (``names``: ``ft (FULLTEXT)``, ...), which the
+    Query Converter gives a MySQL CREATE FULLTEXT / SPATIAL INDEX too, with its own
+    ``outcome``, so the two steps say the same."""
+    return (
+        f"Aurora DSQL has no FULLTEXT or SPATIAL index type ({names}), so {outcome}: a "
+        "btree over the same text column would serve no MATCH ... AGAINST and fail on long "
+        "values, and a SPATIAL index is on a geometry column, which converts to bytea, "
+        "which DSQL cannot index. The table and its data migrate, but the search those "
+        "indexes served is gone: move it outside the database (e.g. Amazon OpenSearch "
+        "Service) or redesign the query."
     )
 
 
@@ -6307,22 +6315,48 @@ def _prefix_index_warning(table: TableDef) -> Optional[ConversionWarning]:
             flagged.append(f"{index.name}({column}({length}))")
     if not flagged:
         return None
-    names = ", ".join(flagged)
     return ConversionWarning(
         object_name=table.name,
         classification=Classification.MANUAL,
         kind=ConversionNoteKind.RECOMMENDATION,
-        message=(
-            f"Prefix index(es) {names} index only the first N characters/bytes in MySQL, "
-            "but Aurora DSQL has no prefix index — the converter indexes the FULL "
-            f"column. A value whose full length exceeds DSQL's {_DSQL_MAX_KEY_BYTES}-byte "
-            'index-key limit then fails (error 54000 "key size too large") — which is '
-            "the case a prefix index usually exists for. Before loading, confirm the "
-            "column's values fit the key limit, or replace the prefix index with an "
-            "expression index on a bounded substring (e.g. on left(col, N)) / drop it "
-            "if unused."
-        ),
+        message=_prefix_index_message(", ".join(flagged)),
     )
+
+
+def _prefix_index_message(names: str) -> str:
+    """The note on MySQL prefix key parts (``names``: ``ix(name(10))``, ...) written over the
+    whole column, which the Query Converter gives a CREATE INDEX too, so the two steps say
+    the same."""
+    return (
+        f"Prefix index(es) {names} index only the first N characters/bytes in MySQL, "
+        "but Aurora DSQL has no prefix index — the converter indexes the FULL "
+        f"column. A value whose full length exceeds DSQL's {_DSQL_MAX_KEY_BYTES}-byte "
+        'index-key limit then fails (error 54000 "key size too large") — which is '
+        "the case a prefix index usually exists for. Before loading, confirm the "
+        "column's values fit the key limit, or replace the prefix index with an "
+        "expression index on a bounded substring (e.g. on left(col, N)) / drop it "
+        "if unused."
+    )
+
+
+# The note's parts on a non-btree index method written as a btree, which the Query Converter
+# gives a CREATE INDEX ... USING hash / gin / ... too, so the two steps say the same.
+_BTREE_ONLY = "Aurora DSQL secondary indexes are btree-only: "
+_BTREE_SERVES_THE_SAME = (
+    "index(es) {listed} are created as btree, which serves every comparison those "
+    "methods did (a BRIN index's small size is what changes)"
+)
+_BTREE_METHOD_LOST = (
+    "index(es) {listed} use a non-btree access method DSQL does not provide, so "
+    "a plain btree index is created instead and the operators/queries that method "
+    "served will not use it"
+)
+_BTREE_METHOD_LOST_ADVICE = (
+    " Move a search a non-btree method served outside the database (e.g. a "
+    "full-text or geospatial service) or redesign the query."
+)
+# The methods a btree serves as they did (=, <, <=, >=, >).
+_BTREE_SERVES_THE_SAME_METHODS = frozenset({"hash", "brin"})
 
 
 def _pg_partial_or_nonbtree_index_warning(
@@ -6363,7 +6397,7 @@ def _pg_partial_or_nonbtree_index_warning(
     # is advice, like a non-UNIQUE partial index made FULL (a bigger index, the same
     # answers). A GIN/GiST/SP-GiST one served operators a btree cannot, and a partial
     # UNIQUE left out enforces nothing: those are gaps.
-    serves_the_same = {"hash", "brin"}
+    serves_the_same = _BTREE_SERVES_THE_SAME_METHODS
     # ... except a hash index over values too long for a btree, which is the usual reason
     # to choose hash (it stores only the hash): the btree's 1 KiB key cap then fails the
     # INSERT of such a value (the Full Load's too: the index is on the table before its
@@ -6446,18 +6480,11 @@ def _pg_partial_or_nonbtree_index_warning(
     ]
     if same:
         listed = ", ".join(f"{name} ({method})" for name, method in same)
-        parts.append(
-            f"index(es) {listed} are created as btree, which serves every comparison those "
-            "methods did (a BRIN index's small size is what changes)"
-        )
+        parts.append(_BTREE_SERVES_THE_SAME.format(listed=listed))
     lost_other = [(n, m) for n, m in lost_methods if n not in too_long]
     if lost_other:
         listed = ", ".join(f"{name} ({method})" for name, method in lost_other)
-        parts.append(
-            f"index(es) {listed} use a non-btree access method DSQL does not provide, so "
-            "a plain btree index is created instead and the operators/queries that method "
-            "served will not use it"
-        )
+        parts.append(_BTREE_METHOD_LOST.format(listed=listed))
     if too_long:
         parts.append(
             f"hash index(es) {', '.join(sorted(too_long))} become btree, whose keys Aurora "
@@ -6468,12 +6495,9 @@ def _pg_partial_or_nonbtree_index_warning(
             "instead). Index a hash of the value instead (e.g. "
             "a column holding md5 of it) or leave the index out"
         )
-    message = "Aurora DSQL secondary indexes are btree-only: " + "; ".join(parts) + "."
+    message = _BTREE_ONLY + "; ".join(parts) + "."
     if lost_other:
-        message += (
-            " Move a search a non-btree method served outside the database (e.g. a "
-            "full-text or geospatial service) or redesign the query."
-        )
+        message += _BTREE_METHOD_LOST_ADVICE
     return ConversionWarning(
         object_name=table.name,
         classification=Classification.MANUAL,

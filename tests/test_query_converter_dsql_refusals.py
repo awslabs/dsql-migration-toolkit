@@ -21,8 +21,18 @@ import re
 import pytest
 import sqlglot
 
+from dsql_migrator.core.assessor import _MAX_KEY_COLUMNS
+from dsql_migrator.core.converter import (
+    _BTREE_METHOD_LOST,
+    _BTREE_METHOD_LOST_ADVICE,
+    _BTREE_ONLY,
+    _BTREE_SERVES_THE_SAME,
+    _prefix_index_message,
+    _unsupported_index_type_message,
+)
 from dsql_migrator.core.models import Classification, SourceType
 from dsql_migrator.core.query_converter import (
+    CODE_INDEX_ASYNC,
     _ADD_COLUMN_CONSTRAINT,
     _ALTER_COLUMN_TYPE,
     _DROP_FOREIGN_KEY,
@@ -30,6 +40,7 @@ from dsql_migrator.core.query_converter import (
     _CREATE_TABLE_AS_NOTE,
     _MATERIALIZED_VIEW_NOTE,
     _MERGE_NOTE,
+    _QUALIFIED_INDEX_NAME,
     _SEQUENCE_CACHE_NOTE,
     _SET_NOT_NULL,
     _TEMPORARY_NOTE,
@@ -41,6 +52,7 @@ from dsql_migrator.core.query_converter import (
     _PostgresQueryDialect,
     _identity_options,
     _with_async_index,
+    _with_nulls_distinct,
     _without_async_index,
     classify_statement,
 )
@@ -659,20 +671,33 @@ def test_a_regular_table_is_no_temporary_one(source: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "sql",
+    ("sql", "converted"),
     [
         # Read only as written, their words were split on spaces: a name temp, temporary or
-        # sequence was read as the keyword (TEMPORARY_TABLE, SEQUENCE_CACHE).
-        "CREATE UNIQUE INDEX ASYNC temp ON t (a) NULLS NOT DISTINCT",
-        "CREATE SCHEMA temp AUTHORIZATION admin",
-        "CREATE INDEX ASYNC ON sequence (a) NULLS NOT DISTINCT",
-        "CREATE INDEX ASYNC ix ON temporary (a) NULLS NOT DISTINCT",
-        "ALTER TABLE sequence ALTER COLUMN temp DROP IDENTITY",
+        # sequence was read as the keyword (TEMPORARY_TABLE, SEQUENCE_CACHE). A CREATE INDEX
+        # with NULLS NOT DISTINCT was read only as written too; it is read now.
+        (
+            "CREATE UNIQUE INDEX ASYNC temp ON t (a) NULLS NOT DISTINCT",
+            "CREATE UNIQUE INDEX ASYNC temp ON t(a) NULLS NOT DISTINCT",
+        ),
+        ("CREATE SCHEMA temp AUTHORIZATION admin", "CREATE SCHEMA temp AUTHORIZATION admin"),
+        (
+            "CREATE INDEX ASYNC ON sequence (a) NULLS NOT DISTINCT",
+            "CREATE INDEX ASYNC ON sequence(a) NULLS NOT DISTINCT",
+        ),
+        (
+            "CREATE INDEX ASYNC ix ON temporary (a) NULLS NOT DISTINCT",
+            "CREATE INDEX ASYNC ix ON temporary(a) NULLS NOT DISTINCT",
+        ),
+        (
+            "ALTER TABLE sequence ALTER COLUMN temp DROP IDENTITY",
+            "ALTER TABLE sequence ALTER COLUMN temp DROP IDENTITY",
+        ),
     ],
 )
-def test_a_name_temp_or_sequence_is_no_keyword(sql: str) -> None:
+def test_a_name_temp_or_sequence_is_no_keyword(sql: str, converted: str) -> None:
     result = _pg(sql)
-    assert result.converted_sql == sql
+    assert result.converted_sql == converted
     assert result.classification is AUTO and result.warnings == []
 
 
@@ -701,7 +726,20 @@ def test_a_mysql_drop_table_is_no_temporary_one() -> None:
     assert result.classification is AUTO and result.warnings == []
 
 
-# --- CREATE INDEX ASYNC: the converter's own advice, written as given ----------------------------
+# --- CREATE INDEX: written as Aurora DSQL takes it (CREATE INDEX ASYNC) --------------------------
+#
+# Live (gate cluster, 2026-12-23): a plain CREATE [UNIQUE] INDEX is refused (0A000 "unsupported
+# mode. please use CREATE INDEX ASYNC."), on an empty table too; so are CONCURRENTLY, USING
+# btree (and hash / brin / gist / gin), ASC / DESC, COLLATE, an operator class, WITH (...),
+# TABLESPACE and ON ONLY, each 0A000. IF NOT EXISTS, an unnamed index, INCLUDE, WHERE,
+# NULLS FIRST / LAST, an expression key, a quoted "async" name and USING btree_index are taken.
+
+
+def _index_note(result) -> str:
+    notes = [w for w in result.warnings if w.code == CODE_INDEX_ASYNC]
+    assert len(notes) == 1, result.warnings
+    assert notes[0].classification is AUTO
+    return notes[0].message
 
 
 @pytest.mark.parametrize("pretty", [False, True])
@@ -720,6 +758,11 @@ def test_a_mysql_drop_table_is_no_temporary_one() -> None:
             "CREATE UNIQUE INDEX ASYNC IF NOT EXISTS ux ON t(a, b)",
         ),
         ("postgresql", "CREATE INDEX ASYNC ON t (a)", "CREATE INDEX ASYNC ON t(a)"),
+        (
+            "postgresql",
+            "CREATE INDEX ASYNC ix ON t USING btree_index (a)",
+            "CREATE INDEX ASYNC ix ON t USING btree_index(a)",
+        ),
         # A MySQL index's column sorts its NULLs first, as on the source.
         ("mysql", "CREATE INDEX ASYNC ix ON t (a)", "CREATE INDEX ASYNC ix ON t(a NULLS FIRST)"),
         (
@@ -733,7 +776,8 @@ def test_create_index_async_is_written_as_given(
     source: str, sql: str, converted: str, pretty: bool
 ) -> None:
     # Was CREATE INDEX ASYNC ON ix ON T(a): ASYNC read as the index's name ("Converted
-    # cleanly" from PostgreSQL, a bogus function-call note from MySQL).
+    # cleanly" from PostgreSQL, a bogus function-call note from MySQL). Already ASYNC, with
+    # nothing left out: no note.
     result = _convert(source, sql, pretty=pretty)
     assert result.converted_sql == converted
     assert result.classification is AUTO and result.warnings == []
@@ -746,17 +790,217 @@ def test_create_index_async_after_a_comment_keeps_the_comment() -> None:
     assert result.classification is AUTO
 
 
-@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("pretty", [False, True])
 @pytest.mark.parametrize(
-    "sql", ["CREATE INDEX ix ON t (a)", "CREATE INDEX ix ON t (async)"]
+    ("source", "sql", "converted"),
+    [
+        # Was written as given, which Aurora DSQL refuses (0A000), graded "Converted cleanly".
+        ("postgresql", "CREATE INDEX ix ON t (a)", "CREATE INDEX ASYNC ix ON t(a)"),
+        ("postgresql", "CREATE INDEX ix ON t (async)", "CREATE INDEX ASYNC ix ON t(async)"),
+        ("postgresql", "CREATE UNIQUE INDEX ux ON t (a)", "CREATE UNIQUE INDEX ASYNC ux ON t(a)"),
+        ("postgresql", "CREATE INDEX ON t ((lower(c)))", "CREATE INDEX ASYNC ON t((LOWER(c)))"),
+        ("postgresql", "CREATE INDEX ix ON t (lower(c))", "CREATE INDEX ASYNC ix ON t(LOWER(c))"),
+        (
+            "postgresql",
+            "CREATE INDEX IF NOT EXISTS ix ON s.t (a)",
+            "CREATE INDEX ASYNC IF NOT EXISTS ix ON s.t(a)",
+        ),
+        (
+            "postgresql",
+            "CREATE INDEX ix ON t (a) INCLUDE (b, c)",
+            "CREATE INDEX ASYNC ix ON t(a) INCLUDE (b, c)",
+        ),
+        (
+            "postgresql",
+            "CREATE INDEX ix ON t (a NULLS FIRST, b NULLS LAST)",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST, b)",
+        ),
+        ("postgresql", 'CREATE INDEX "async" ON t (a)', 'CREATE INDEX ASYNC "async" ON t(a)'),
+        ("mysql", "CREATE INDEX ix ON t (a)", "CREATE INDEX ASYNC ix ON t(a NULLS FIRST)"),
+        ("mysql", "CREATE INDEX ix ON t (async)", "CREATE INDEX ASYNC ix ON t(async NULLS FIRST)"),
+        (
+            "mysql",
+            "CREATE UNIQUE INDEX ux ON db.t (a, b)",
+            "CREATE UNIQUE INDEX ASYNC ux ON db.t(a NULLS FIRST, b NULLS FIRST)",
+        ),
+        (
+            "mysql",
+            "CREATE INDEX ix ON t ((lower(name)))",
+            "CREATE INDEX ASYNC ix ON t((LOWER(name)) NULLS FIRST)",
+        ),
+    ],
 )
-def test_create_index_without_async_gets_none(source: str, sql: str) -> None:
-    assert "ASYNC" not in (_convert(source, sql).converted_sql or "")
+def test_create_index_without_async_is_written_with_it(
+    source: str, sql: str, converted: str, pretty: bool
+) -> None:
+    result = _convert(source, sql, pretty=pretty)
+    # sqlglot's pretty print puts an expression key on its own lines.
+    assert re.sub(r"\s+\)", ")", re.sub(r"\(\s+", "(", result.converted_sql)) == converted
+    assert result.classification is AUTO
+    assert result.statement_kind is StatementKind.DDL
+    note = _index_note(result)
+    assert note.startswith(
+        "ASYNC is added: Aurora DSQL creates an index only with CREATE INDEX ASYNC. "
+    )
+    assert "Left out" not in note
+
+
+def test_the_index_async_note_says_how_the_build_runs() -> None:
+    # Live: the statement returns a job_id; CALL sys.wait_for_job(id) returns one row,
+    # succeeded true or false; sys.jobs shows the job.
+    assert _index_note(_pg("CREATE INDEX ix ON t (a)")) == (
+        "ASYNC is added: Aurora DSQL creates an index only with CREATE INDEX ASYNC. The "
+        "statement returns a job id at once, and the index builds in the background. Queries "
+        "use the index once it is built. CALL sys.wait_for_job('<job id>') blocks until the "
+        "build ends and returns succeeded true or false, and sys.jobs shows the job."
+    )
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_a_unique_index_note_says_a_duplicate_fails_the_build_not_the_statement(
+    source: str,
+) -> None:
+    # Live: CREATE UNIQUE INDEX ASYNC over duplicate rows returns a job_id, and
+    # sys.wait_for_job returns false; the invalid index still refuses duplicates.
+    note = _index_note(_convert(source, "CREATE UNIQUE INDEX ux ON t (a)"))
+    assert note.endswith(
+        "If rows already repeat a key of a UNIQUE index, its build fails later, not the "
+        "statement. The invalid index still refuses duplicates until you drop it."
+    )
+    assert "UNIQUE" not in _index_note(_convert(source, "CREATE INDEX ix ON t (a)"))
+    # Already ASYNC: the build already failed later, so nothing to tell.
+    assert _convert(source, "CREATE UNIQUE INDEX ASYNC ux ON t (a)").warnings == []
+
+
+@pytest.mark.parametrize("pretty", [False, True])
+@pytest.mark.parametrize(
+    ("sql", "converted", "left_out"),
+    [
+        ("CREATE INDEX CONCURRENTLY ix ON t (a)", "CREATE INDEX ASYNC ix ON t(a)", "CONCURRENTLY"),
+        (
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix ON t (a)",
+            "CREATE INDEX ASYNC IF NOT EXISTS ix ON t(a)",
+            "CONCURRENTLY",
+        ),
+        ("CREATE INDEX ix ON t USING btree (a)", "CREATE INDEX ASYNC ix ON t(a)", "USING btree"),
+        ("CREATE INDEX ix ON t USING BTREE (a)", "CREATE INDEX ASYNC ix ON t(a)", "USING btree"),
+        # A DESC key's NULLs order is turned round with it: the btree read backward is the
+        # source's order (and a plain key, as Schema Conversion writes it).
+        ("CREATE INDEX ix ON t (a DESC)", "CREATE INDEX ASYNC ix ON t(a)", "ASC / DESC"),
+        (
+            "CREATE INDEX ix ON t (a DESC NULLS LAST, b ASC, c ASC NULLS FIRST)",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST, b, c NULLS FIRST)",
+            "ASC / DESC",
+        ),
+        ('CREATE INDEX ix ON t (c COLLATE "C")', "CREATE INDEX ASYNC ix ON t(c)", "COLLATE"),
+        (
+            "CREATE INDEX ix ON t (c text_pattern_ops)",
+            "CREATE INDEX ASYNC ix ON t(c)",
+            "the operator class",
+        ),
+        (
+            "CREATE INDEX ix ON t (lower(c) text_pattern_ops)",
+            "CREATE INDEX ASYNC ix ON t(LOWER(c))",
+            "the operator class",
+        ),
+        (
+            "CREATE INDEX ix ON t (a) WITH (fillfactor = 70)",
+            "CREATE INDEX ASYNC ix ON t(a)",
+            "WITH (...)",
+        ),
+        (
+            "CREATE INDEX ix ON t (a) TABLESPACE pg_default",
+            "CREATE INDEX ASYNC ix ON t(a)",
+            "TABLESPACE",
+        ),
+        # Was a parse error, tested as written.
+        ("CREATE INDEX ix ON ONLY t (a)", "CREATE INDEX ASYNC ix ON t(a)", "ONLY"),
+        (
+            'CREATE INDEX ix ON t (c COLLATE "C" text_pattern_ops DESC)',
+            "CREATE INDEX ASYNC ix ON t(c)",
+            "ASC / DESC, COLLATE, the operator class",
+        ),
+    ],
+)
+def test_a_postgresql_index_is_written_without_what_aurora_dsql_refuses(
+    sql: str, converted: str, left_out: str, pretty: bool
+) -> None:
+    result = _convert("postgresql", sql, pretty=pretty)
+    assert result.converted_sql == converted
+    assert result.classification is AUTO
+    note = _index_note(result)
+    them = "them" if "," in left_out else "it"
+    assert (
+        f"Left out: {left_out}. Aurora DSQL refuses {them}, and its index works the same "
+        f"without {them}."
+    ) in note
+
+
+def test_an_async_index_with_a_part_left_out_gets_the_note_without_async_added() -> None:
+    # Live: CONCURRENTLY is refused with ASYNC too.
+    result = _pg("CREATE INDEX ASYNC CONCURRENTLY ix ON t (a) WITH (fillfactor = 70)")
+    assert result.converted_sql == "CREATE INDEX ASYNC ix ON t(a)"
+    note = _index_note(result)
+    assert note.startswith(
+        "Left out: CONCURRENTLY, WITH (...). Aurora DSQL refuses them, and its index works the "
+        "same without them."
+    )
+    assert "ASYNC is added" not in note
+
+
+@pytest.mark.parametrize("pretty", [False, True])
+def test_every_refused_part_of_one_index_is_left_out_and_named_once(pretty: bool) -> None:
+    result = _convert(
+        "postgresql",
+        "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ux ON ONLY s.t USING btree "
+        "(a DESC, b COLLATE \"C\" text_pattern_ops) INCLUDE (c) NULLS NOT DISTINCT "
+        "WITH (fillfactor = 70) TABLESPACE pg_default WHERE a > 0 AND b <> ''",
+        pretty=pretty,
+    )
+    assert result.converted_sql == (
+        "CREATE UNIQUE INDEX ASYNC IF NOT EXISTS ux ON s.t(a, b) INCLUDE (c) NULLS NOT DISTINCT"
+        + ("\nWHERE\n  a > 0 AND b <> ''" if pretty else " WHERE a > 0 AND b <> ''")
+    )
+    assert result.classification is AUTO
+    assert [w.code for w in result.warnings] == [CODE_INDEX_ASYNC]
+    assert (
+        "Left out: CONCURRENTLY, ONLY, USING btree, ASC / DESC, COLLATE, the operator class, "
+        "WITH (...), TABLESPACE. "
+    ) in _index_note(result)
+
+
+@pytest.mark.parametrize(
+    ("sql", "converted"),
+    [
+        # Was read only as written (sqlglot has no NULLS NOT DISTINCT), so the other parts
+        # could not be left out: it is read now, and written again where Aurora DSQL takes it.
+        (
+            "CREATE UNIQUE INDEX ASYNC ux ON t (a) NULLS NOT DISTINCT",
+            "CREATE UNIQUE INDEX ASYNC ux ON t(a) NULLS NOT DISTINCT",
+        ),
+        (
+            "CREATE INDEX ASYNC IF NOT EXISTS ix ON t (a) NULLS NOT DISTINCT",
+            "CREATE INDEX ASYNC IF NOT EXISTS ix ON t(a) NULLS NOT DISTINCT",
+        ),
+        (
+            "CREATE INDEX ASYNC ON t (a) NULLS NOT DISTINCT",
+            "CREATE INDEX ASYNC ON t(a) NULLS NOT DISTINCT",
+        ),
+        (
+            "CREATE UNIQUE INDEX ASYNC ux ON t (a) INCLUDE (b) NULLS DISTINCT WHERE b > 0",
+            "CREATE UNIQUE INDEX ASYNC ux ON t(a) INCLUDE (b) NULLS DISTINCT WHERE b > 0",
+        ),
+    ],
+)
+def test_nulls_not_distinct_is_kept_where_aurora_dsql_takes_it(sql: str, converted: str) -> None:
+    result = _pg(sql)
+    assert result.converted_sql == converted
+    assert result.classification is AUTO and result.warnings == []
 
 
 def test_test_on_target_sends_create_index_async() -> None:
-    # The UI converts with pretty=True and sends converted_sql.
-    result = _pg("CREATE INDEX ASYNC ix ON t (a)")
+    # The UI converts with pretty=True and sends converted_sql: a plain CREATE INDEX, which
+    # Aurora DSQL refuses, is sent ASYNC.
     executed: list[str] = []
 
     class _Cursor:
@@ -778,57 +1022,74 @@ def test_test_on_target_sends_create_index_async() -> None:
         def close(self) -> None:
             pass
 
-    probe = probe_statement(result.converted_sql, result.statement_kind, _Connection)
-    assert probe.outcome is ProbeOutcome.PASSED
-    assert probe.mode is ProbeMode.DRY_RUN_ROLLBACK
-    assert executed == ["CREATE INDEX ASYNC ix ON t(a)"]
+    for source, sql, sent in (
+        ("postgresql", "CREATE INDEX ASYNC ix ON t (a)", "CREATE INDEX ASYNC ix ON t(a)"),
+        ("postgresql", "CREATE INDEX CONCURRENTLY ix ON t (a DESC)", "CREATE INDEX ASYNC ix ON t(a)"),
+        ("mysql", "CREATE UNIQUE INDEX ux ON t (a)", "CREATE UNIQUE INDEX ASYNC ux ON t(a NULLS FIRST)"),
+    ):
+        executed.clear()
+        result = _convert(source, sql, pretty=True)
+        probe = probe_statement(result.converted_sql, result.statement_kind, _Connection)
+        assert probe.outcome is ProbeOutcome.PASSED
+        assert probe.mode is ProbeMode.DRY_RUN_ROLLBACK
+        assert executed == [sent]
 
 
 @pytest.mark.parametrize("pretty", [False, True])
 @pytest.mark.parametrize(
-    ("source", "sql", "converted"),
+    ("source", "sql", "converted", "noted"),
     [
         # Was CREATE INDEX ASYNC ON ix ON T(a): only the first statement was read.
         (
             "postgresql",
             "BEGIN; CREATE INDEX ASYNC ix ON t (a); COMMIT",
             "BEGIN; CREATE INDEX ASYNC ix ON t(a); COMMIT",
+            False,
+        ),
+        (
+            "postgresql",
+            "BEGIN; CREATE INDEX ix ON t (a); COMMIT",
+            "BEGIN; CREATE INDEX ASYNC ix ON t(a); COMMIT",
+            True,
         ),
         (
             "postgresql",
             "CREATE INDEX ASYNC ix ON t (a); CREATE INDEX iy ON t (b); "
             "CREATE UNIQUE INDEX ASYNC iz ON t (c)",
-            "CREATE INDEX ASYNC ix ON t(a); CREATE INDEX iy ON t(b); "
+            "CREATE INDEX ASYNC ix ON t(a); CREATE INDEX ASYNC iy ON t(b); "
             "CREATE UNIQUE INDEX ASYNC iz ON t(c)",
+            True,
+        ),
+        (
+            "postgresql",
+            "CREATE UNIQUE INDEX ASYNC ux ON t (a) NULLS NOT DISTINCT; "
+            "CREATE INDEX CONCURRENTLY iy ON t (b) NULLS DISTINCT",
+            "CREATE UNIQUE INDEX ASYNC ux ON t(a) NULLS NOT DISTINCT; "
+            "CREATE INDEX ASYNC iy ON t(b) NULLS DISTINCT",
+            True,
         ),
         (
             "mysql",
             "CREATE INDEX ix ON t (a); CREATE INDEX ASYNC iy ON t (b)",
-            "CREATE INDEX ix ON t(a NULLS FIRST); CREATE INDEX ASYNC iy ON t(b NULLS FIRST)",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST); CREATE INDEX ASYNC iy ON t(b NULLS FIRST)",
+            True,
+        ),
+        (
+            "mysql",
+            "CREATE INDEX ix USING BTREE ON t (a); DROP TABLE u; CREATE INDEX iy ON t (b) LOCK=NONE",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST); DROP TABLE u; "
+            "CREATE INDEX ASYNC iy ON t(b NULLS FIRST)",
+            True,
         ),
     ],
 )
-def test_create_index_async_in_a_block_is_written_in_each_statement(
-    source: str, sql: str, converted: str, pretty: bool
+def test_create_index_in_a_block_is_written_async_in_each_statement(
+    source: str, sql: str, converted: str, noted: bool, pretty: bool
 ) -> None:
     result = _convert(source, sql, pretty=pretty)
     assert result.converted_sql == converted
-    assert result.classification is AUTO and result.warnings == []
-
-
-@pytest.mark.parametrize(
-    "sql",
-    [
-        # sqlglot reads NULLS NOT DISTINCT only as written: was ASYNC  ux, two spaces.
-        "CREATE UNIQUE INDEX ASYNC ux ON t (a) NULLS NOT DISTINCT",
-        "CREATE INDEX ASYNC IF NOT EXISTS ix ON t (a) NULLS NOT DISTINCT",
-        "CREATE INDEX ASYNC ON t (a) NULLS NOT DISTINCT",
-    ],
-)
-def test_create_index_async_read_only_as_written_is_as_written(sql: str) -> None:
-    result = _pg(sql)
-    assert result.converted_sql == sql
-    assert result.classification is AUTO and result.warnings == []
+    assert result.classification is AUTO
+    assert [w.code for w in result.warnings] == ([CODE_INDEX_ASYNC] if noted else [])
 
 
 @pytest.mark.parametrize(
@@ -837,9 +1098,193 @@ def test_create_index_async_read_only_as_written_is_as_written(sql: str) -> None
 )
 def test_a_mysql_index_named_async_keeps_its_name(sql: str) -> None:
     # A MySQL index needs a name: was CREATE INDEX ASYNC ON t(...), which Aurora DSQL reads as
-    # its ASYNC keyword, naming the index for its table and columns.
+    # its ASYNC keyword, naming the index for its table and columns. Live: a quoted "async"
+    # name is taken.
     result = _mysql(sql)
-    assert result.converted_sql == 'CREATE INDEX "async" ON t(a NULLS FIRST)'
+    assert result.converted_sql == 'CREATE INDEX ASYNC "async" ON t(a NULLS FIRST)'
+    assert result.classification is AUTO
+
+
+def test_a_mysql_index_named_concurrently_keeps_its_name() -> None:
+    # MySQL has no CONCURRENTLY: was CREATE INDEX CONCURRENTLY ON t(...), an unnamed index
+    # built as PostgreSQL's CONCURRENTLY.
+    result = _mysql("CREATE INDEX concurrently ON t (a)")
+    assert result.converted_sql == 'CREATE INDEX ASYNC "concurrently" ON t(a NULLS FIRST)'
+    assert "Left out" not in _index_note(result)
+
+
+@pytest.mark.parametrize("pretty", [False, True])
+@pytest.mark.parametrize(
+    ("sql", "converted", "left_out"),
+    [
+        # Was a parse error, then "could not read ... left as written": InnoDB builds a btree
+        # for USING HASH too.
+        ("CREATE INDEX ix USING BTREE ON t (a)", "CREATE INDEX ASYNC ix ON t(a NULLS FIRST)", "USING BTREE"),
+        ("CREATE INDEX ix USING HASH ON t (a)", "CREATE INDEX ASYNC ix ON t(a NULLS FIRST)", "USING HASH"),
+        ("CREATE INDEX ix ON t (a) USING BTREE", "CREATE INDEX ASYNC ix ON t(a NULLS FIRST)", "USING BTREE"),
+        (
+            "CREATE UNIQUE INDEX ux ON t (a) using hash",
+            "CREATE UNIQUE INDEX ASYNC ux ON t(a NULLS FIRST)",
+            "USING HASH",
+        ),
+        (
+            "CREATE INDEX ix ON t (a) ALGORITHM=INPLACE LOCK=NONE",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST)",
+            "ALGORITHM, LOCK",
+        ),
+        (
+            "CREATE INDEX ix ON t (a) LOCK = SHARED ALGORITHM COPY",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST)",
+            "ALGORITHM, LOCK",
+        ),
+        (
+            "CREATE INDEX ix ON t (a DESC, b ASC)",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST, b NULLS FIRST)",
+            "ASC / DESC",
+        ),
+    ],
+)
+def test_a_mysql_index_is_read_without_what_aurora_dsql_refuses(
+    sql: str, converted: str, left_out: str, pretty: bool
+) -> None:
+    result = _convert("mysql", sql, pretty=pretty)
+    assert result.converted_sql == converted
+    assert result.classification is AUTO
+    assert f"Left out: {left_out}." in _index_note(result)
+
+
+def test_a_mysql_table_named_like_an_option_is_kept() -> None:
+    # ALGORITHM / LOCK only after the columns: a table may be named algorithm.
+    result = _mysql("CREATE INDEX ix ON algorithm (a)")
+    assert result.converted_sql == "CREATE INDEX ASYNC ix ON algorithm(a NULLS FIRST)"
+    assert "Left out" not in _index_note(result)
+
+
+def test_a_mysql_index_sqlglot_reads_only_as_written_still_gets_async() -> None:
+    # COMMENT: read only as written, and flagged as before; ASYNC written after its INDEX.
+    result = _mysql("CREATE INDEX ix ON t (a) USING BTREE COMMENT 'by email'")
+    assert result.converted_sql == "CREATE INDEX ASYNC ix ON t (a) COMMENT 'by email'"
+    assert result.classification is MANUAL
+    assert [w.code for w in result.warnings] == ["MYSQL_ONLY_DDL", CODE_INDEX_ASYNC]
+    assert "Left out: USING BTREE." in _index_note(result)
+
+
+@pytest.mark.parametrize(
+    ("sql", "converted", "names"),
+    [
+        # Was NAME(10) NULLS FIRST, flagged as a call of name().
+        ("CREATE INDEX ix ON t (name(10))", "CREATE INDEX ASYNC ix ON t(name NULLS FIRST)", "ix(name(10))"),
+        (
+            "CREATE INDEX ix ON t (`Name`(10) DESC, b, c (255))",
+            'CREATE INDEX ASYNC ix ON t("Name" NULLS FIRST, b NULLS FIRST, c NULLS FIRST)',
+            "ix(Name(10)), ix(c(255))",
+        ),
+    ],
+)
+def test_a_mysql_prefix_key_part_is_the_whole_column_with_schema_conversions_note(
+    sql: str, converted: str, names: str
+) -> None:
+    result = _mysql(sql)
+    assert result.converted_sql == converted
+    assert result.classification is MANUAL
+    assert ("INDEX_FORM", _prefix_index_message(names)) in _notes(result)
+    assert "UNTRANSLATED_CALL" not in [w.code for w in result.warnings]
+
+
+@pytest.mark.parametrize(
+    ("sql", "names"),
+    [
+        ("CREATE FULLTEXT INDEX ft ON t (body)", "ft (FULLTEXT)"),
+        ("CREATE SPATIAL INDEX sp ON t (g)", "sp (SPATIAL)"),
+    ],
+)
+def test_a_mysql_fulltext_or_spatial_index_gets_schema_conversions_note(
+    sql: str, names: str
+) -> None:
+    # Was the generic "could not read this statement's MySQL clauses".
+    result = _mysql(sql)
+    assert result.converted_sql == sql
+    assert result.classification is MANUAL
+    assert _notes(result) == [(
+        "INDEX_FORM",
+        _unsupported_index_type_message(names, "the statement is left as written and fails there"),
+    )]
+
+
+@pytest.mark.parametrize(
+    ("sql", "converted", "note"),
+    [
+        (
+            "CREATE INDEX ix ON t USING hash (a)",
+            "CREATE INDEX ASYNC ix ON t(a)",
+            _BTREE_ONLY + _BTREE_SERVES_THE_SAME.format(listed="ix (hash)") + ".",
+        ),
+        (
+            "CREATE INDEX ix ON t USING brin (a)",
+            "CREATE INDEX ASYNC ix ON t(a)",
+            _BTREE_ONLY + _BTREE_SERVES_THE_SAME.format(listed="ix (brin)") + ".",
+        ),
+        (
+            "CREATE INDEX ix ON t USING gin (tags)",
+            "CREATE INDEX ASYNC ix ON t(tags)",
+            _BTREE_ONLY + _BTREE_METHOD_LOST.format(listed="ix (gin)") + "."
+            + _BTREE_METHOD_LOST_ADVICE,
+        ),
+        (
+            "CREATE INDEX ON t USING gist (g)",
+            "CREATE INDEX ASYNC ON t(g)",
+            _BTREE_ONLY + _BTREE_METHOD_LOST.format(listed="ON t (gist)") + "."
+            + _BTREE_METHOD_LOST_ADVICE,
+        ),
+        (
+            "CREATE INDEX ix ON t USING spgist (p)",
+            "CREATE INDEX ASYNC ix ON t(p)",
+            _BTREE_ONLY + _BTREE_METHOD_LOST.format(listed="ix (spgist)") + "."
+            + _BTREE_METHOD_LOST_ADVICE,
+        ),
+    ],
+)
+def test_a_non_btree_method_is_written_as_a_btree_with_schema_conversions_note(
+    sql: str, converted: str, note: str
+) -> None:
+    # Live: USING hash / brin / gist / gin are refused.
+    result = _pg(sql)
+    assert result.converted_sql == converted
+    assert result.classification is MANUAL
+    assert ("INDEX_FORM", note) in _notes(result)
+    assert "Left out" not in _index_note(result)
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_more_than_8_key_columns_is_flagged_and_include_does_not_count(source: str) -> None:
+    # Live: 9 key columns, 54011 at statement time; 8 keys + INCLUDE (i) taken.
+    keys = ", ".join("abcdefghi"[:_MAX_KEY_COLUMNS + 1])
+    result = _convert(source, f"CREATE INDEX ix ON t ({keys})")
+    assert result.converted_sql.startswith("CREATE INDEX ASYNC ix ON t(a")
+    assert result.classification is MANUAL
+    assert (
+        "INDEX_FORM",
+        f"Aurora DSQL refuses an index of more than {_MAX_KEY_COLUMNS} key columns (error "
+        f"54011), so ix ({_MAX_KEY_COLUMNS + 1} key columns) is left as written and fails. Keep "
+        f"at most {_MAX_KEY_COLUMNS} key columns, the most selective first. Columns in INCLUDE "
+        "(...) do not count toward the limit.",
+    ) in _notes(result)
+    if source == "postgresql":
+        eight = ", ".join("abcdefgh"[:_MAX_KEY_COLUMNS])
+        result = _pg(f"CREATE INDEX ix ON t ({eight}) INCLUDE (i)")
+        assert result.classification is AUTO
+        assert [w.code for w in result.warnings] == [CODE_INDEX_ASYNC]
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_an_index_name_with_a_schema_is_flagged(source: str) -> None:
+    # Live: 42601 (PostgreSQL forbids it too). sqlglot read CREATE INDEX s ON ix ON T(a),
+    # graded "Converted cleanly".
+    result = _convert(source, "CREATE INDEX s.ix ON t (a)")
+    assert result.converted_sql is None
+    assert result.classification is MANUAL
+    assert ("INDEX_FORM", _QUALIFIED_INDEX_NAME) in _notes(result)
+    assert result.test_as_written is (source == "postgresql")
 
 
 def test_without_async_index_says_whether_any_statement_had_it() -> None:
@@ -856,6 +1301,17 @@ def test_async_with_no_create_index_to_write_it_in_is_none() -> None:
     # Never silently a CREATE INDEX without its ASYNC: the conversion is flagged instead.
     assert _with_async_index("SELECT 1", [True], _PostgresQueryDialect) is None
     assert _with_async_index("SELECT 1", [False], _PostgresQueryDialect) == "SELECT 1"
+    assert _with_nulls_distinct("SELECT 1", ["NULLS NOT DISTINCT"], _PostgresQueryDialect) is None
+
+
+def test_a_render_with_no_create_index_left_fails_closed(monkeypatch) -> None:
+    # Every CREATE INDEX gets ASYNC now, so the fail-closed check applies to each one.
+    import dsql_migrator.core.query_converter as qc
+
+    monkeypatch.setattr(qc, "_with_async_index", lambda *_a: None)
+    result = _pg("CREATE INDEX ix ON t (a)")
+    assert result.converted_sql is None
+    assert [w.code for w in result.warnings][0] == "RENDER_ERROR"
 
 
 # --- SELECT ... INTO: DDL only when it names a table ----------------------------------------------
