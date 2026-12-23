@@ -1129,6 +1129,163 @@ def test_convert_reads_the_zone_set_time_zone_system_names_from_evaluation() -> 
     assert convert("SET time_zone = SYSTEM", evaluated=False) == "SET time_zone = SYSTEM"
 
 
+def test_convert_grades_an_index_by_its_key_columns_types_from_evaluation() -> None:
+    """Once Evaluation has run, a CREATE INDEX over a jsonb column is told it fails on Aurora
+    DSQL (0A000 when the statement runs), not shown as converted cleanly."""
+    import sys
+    import types
+
+    from dsql_migrator.core.models import ColumnDef, SourceInventory, SourceType, TableDef
+    from dsql_migrator.ui import query_playground as qp
+    from dsql_migrator.ui.session import SessionStore
+    from tests.test_ui_connect_ai_status import _io_bound, _Ui
+
+    table = TableDef(
+        name="p600q.t",
+        columns=[ColumnDef(name="id", mysql_type="integer"), ColumnDef(name="doc", mysql_type="jsonb")],
+        primary_key=["id"],
+    )
+    inventory = SourceInventory(tables=[table])
+    evaluation = types.SimpleNamespace(result=types.SimpleNamespace(inventory=inventory))
+    eval_store = types.SimpleNamespace(get_or_create=lambda _sid: evaluation)
+
+    def convert(sql: str, *, evaluated: bool):
+        store = SessionStore()
+        store.get_or_create("s").set_restored_source_type(SourceType.POSTGRES)
+        playground = PlaygroundStore()
+        state = playground.get_or_create("s")
+        state.sql = sql
+        ui = _Ui()
+        fake = types.ModuleType("nicegui")
+        fake.ui = ui  # type: ignore[attr-defined]
+        fake.run = types.SimpleNamespace(io_bound=_io_bound, cpu_bound=_io_bound)  # type: ignore[attr-defined]
+        saved = sys.modules.get("nicegui")
+        sys.modules["nicegui"] = fake
+        try:
+            content = qp.build_query_playground_screen(
+                store, "s", playground_store=playground,
+                eval_store=eval_store if evaluated else None,
+            )
+            content(lambda: None)
+            ui.find_button("Convert").click()
+        finally:
+            if saved is None:
+                sys.modules.pop("nicegui", None)
+            else:
+                sys.modules["nicegui"] = saved
+        assert state.result is not None
+        return state.result
+
+    result = convert("CREATE INDEX ix_pg20 ON p600q.t (doc)", evaluated=True)
+    assert result.classification is Classification.MANUAL
+    assert any(
+        "ix_pg20 (doc jsonb) is over one, so it fails there." in w.message for w in result.warnings
+    )
+    # Without the inventory the column's type is unknown: graded as before.
+    assert convert(
+        "CREATE INDEX ix_pg20 ON p600q.t (doc)", evaluated=False
+    ).classification is Classification.AUTO
+
+
+def _playground_index_result(sql: str, *, edits: "Optional[dict]"):
+    """The Query Converter screen's Convert on a PostgreSQL source after Evaluation, its
+    inventory app.t (id integer, doc jsonb, j jsonb), with Schema Conversion's ``edits``."""
+    import sys
+    import types
+
+    from dsql_migrator.core.models import ColumnDef, SourceInventory, SourceType, TableDef
+    from dsql_migrator.ui import query_playground as qp
+    from dsql_migrator.ui.session import SessionStore
+    from tests.test_ui_connect_ai_status import _io_bound, _Ui
+
+    table = TableDef(
+        name="app.t",
+        columns=[
+            ColumnDef(name="id", mysql_type="integer"),
+            ColumnDef(name="doc", mysql_type="jsonb"),
+            ColumnDef(name="j", mysql_type="jsonb"),
+        ],
+        primary_key=["id"],
+    )
+    evaluation = types.SimpleNamespace(
+        result=types.SimpleNamespace(inventory=SourceInventory(tables=[table]))
+    )
+    eval_store = types.SimpleNamespace(get_or_create=lambda _sid: evaluation)
+    conversion = types.SimpleNamespace(edited_target_ddls=edits)
+    conversion_store = types.SimpleNamespace(get=lambda sid: conversion if sid == "s" else None)
+    store = SessionStore()
+    store.get_or_create("s").set_restored_source_type(SourceType.POSTGRES)
+    playground = PlaygroundStore()
+    state = playground.get_or_create("s")
+    state.sql = sql
+    ui = _Ui()
+    fake = types.ModuleType("nicegui")
+    fake.ui = ui  # type: ignore[attr-defined]
+    fake.run = types.SimpleNamespace(io_bound=_io_bound, cpu_bound=_io_bound)  # type: ignore[attr-defined]
+    saved = sys.modules.get("nicegui")
+    sys.modules["nicegui"] = fake
+    try:
+        content = qp.build_query_playground_screen(
+            store, "s", playground_store=playground, eval_store=eval_store,
+            conversion_store=conversion_store,
+        )
+        content(lambda: None)
+        ui.find_button("Convert").click()
+    finally:
+        if saved is None:
+            sys.modules.pop("nicegui", None)
+        else:
+            sys.modules["nicegui"] = saved
+    assert state.result is not None
+    return state.result
+
+
+# Schema Conversion's script for app.t with doc changed to text (render_target_ddl's shape).
+_DOC_TEXT_EDIT = (
+    "CREATE SCHEMA IF NOT EXISTS app;\n\n"
+    "CREATE TABLE app.t (\n  id integer NOT NULL,\n  doc text,\n  j jsonb,\n  PRIMARY KEY (id)\n);"
+)
+
+
+def test_convert_grades_an_index_by_the_type_schema_conversion_gave_its_column() -> None:
+    """A key column whose type Schema Conversion's edit changed is judged by that type, the one
+    it has on Aurora DSQL: an index over a jsonb column made text is converted cleanly (it was
+    MANUAL, "ix (doc jsonb) is over one, so it fails there", by the source's type)."""
+    edited = {"app.t": _DOC_TEXT_EDIT}
+    result = _playground_index_result("CREATE INDEX ix ON app.t (doc)", edits=edited)
+    assert result.classification is Classification.AUTO
+    assert [w.code for w in result.warnings] == ["INDEX_ASYNC"]
+    assert "returns a job id at once" in result.warnings[0].message
+    # A column the edit keeps jsonb is still refused, by the edit's type.
+    result = _playground_index_result("CREATE INDEX iy ON app.t (j)", edits=edited)
+    assert result.classification is Classification.MANUAL
+    assert any("iy (j jsonb) is over one, so it fails there." in w.message for w in result.warnings)
+    # Without the edit, the source's type.
+    for edits in (None, {}):
+        result = _playground_index_result("CREATE INDEX ix ON app.t (doc)", edits=edits)
+        assert result.classification is Classification.MANUAL
+        assert any("ix (doc jsonb) is over one" in w.message for w in result.warnings)
+
+
+def test_edited_column_types_are_the_edits_own_by_table() -> None:
+    from dsql_migrator.core.models import ColumnDef, TableDef
+    from dsql_migrator.ui.query_playground import edited_column_types
+
+    tables = [
+        TableDef(name="app.t", columns=[ColumnDef(name="id", mysql_type="integer"),
+                                        ColumnDef(name="Doc", mysql_type="jsonb")]),
+        TableDef(name="app.u", columns=[ColumnDef(name="id", mysql_type="integer")]),
+    ]
+    edits = {
+        # The source spells the column Doc, the edit quotes it.
+        "app.t": 'CREATE TABLE app.t (id integer PRIMARY KEY, "Doc" text)',
+        # An edit that does not parse changes nothing.
+        "app.u": "CREATE TABLE app.u (",
+    }
+    assert edited_column_types(tables, edits) == (("app.t", (("id", "int"), ("doc", "text"))),)
+    assert edited_column_types(tables) == ()
+
+
 def test_an_automatic_note_is_shown_for_information(monkeypatch) -> None:
     # v0.1.595: SET NAMES utf8mb4 COLLATE x is Automatic with a note that the COLLATE is left
     # out -- the first Automatic note. It read "No conversion issues were found" over a green

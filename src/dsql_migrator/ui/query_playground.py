@@ -601,20 +601,13 @@ def query_column_types(
     both were Automatic statements Aurora DSQL refuses (42804). Every other column keeps its
     MySQL type, which the other rewrites go by. An edit whose CREATE TABLE does not parse
     changes nothing."""
-    from dsql_migrator.core.converter import parse_target_column_types, table_type_index
-    from dsql_migrator.core.ddl_text import _first_create_table
+    from dsql_migrator.core.converter import table_type_index
     from dsql_migrator.core.mysql_view_sql import _mysql_kind
 
     edits = edited_target_ddls or {}
     typed = []
     for name, columns in table_type_index(tables).values():
-        edit = edits.get(name)
-        # The edit is the table's whole script; its CREATE TABLE names the column as the
-        # source spells it (quoted when not lower case), and the inventory's are lower-cased.
-        applied = {
-            column.lower(): kind
-            for column, kind in parse_target_column_types(_first_create_table(edit)).items()
-        } if edit else {}
+        applied = _edited_types(edits.get(name))
         typed.append((name, tuple(
             (column, applied[column])
             if _mysql_kind(kind) == "boolean" and applied.get(column, "boolean") != "boolean"
@@ -622,6 +615,41 @@ def query_column_types(
             for column, kind in columns
         )))
     return tuple(typed)
+
+
+def edited_column_types(
+    tables: "Sequence", edited_target_ddls: "Optional[Mapping[str, str]]" = None
+) -> "tuple[tuple[str, tuple[tuple[str, str], ...]], ...]":
+    """The column types of each Evaluation inventory table Schema Conversion's edit
+    (``edited_target_ddls``, by table name) gave its CREATE TABLE, as the edit gives them: the
+    Query Converter judges a CREATE INDEX key over one by the type the column has on Aurora
+    DSQL (a jsonb column the edit made text can be indexed), not by its source type. A table
+    whose edit does not parse is left out."""
+    from dsql_migrator.core.converter import table_type_index
+
+    edits = edited_target_ddls or {}
+    found = []
+    for name, _columns in table_type_index(tables).values():
+        applied = _edited_types(edits.get(name))
+        if applied:
+            found.append((name, tuple(applied.items())))
+    return tuple(found)
+
+
+def _edited_types(edit: "Optional[str]") -> "dict[str, str]":
+    """``{column: type}`` of an edited table's CREATE TABLE (``parse_target_column_types``),
+    each column lower-cased, as the inventory's are: the edit is the table's whole script,
+    whose CREATE TABLE names a column as the source spells it (quoted when not lower case).
+    Empty for no edit, or one that does not parse."""
+    from dsql_migrator.core.converter import parse_target_column_types
+    from dsql_migrator.core.ddl_text import _first_create_table
+
+    if not edit:
+        return {}
+    return {
+        column.lower(): kind
+        for column, kind in parse_target_column_types(_first_create_table(edit)).items()
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -709,24 +737,26 @@ def build_query_playground_screen(
         """
         if converter is not None:
             return converter
-        column_types, column_names, server_settings = _inventory_inputs()
+        column_types, column_names, server_settings, edited_types = _inventory_inputs()
         return QueryConverter(
             source_type=session_source_type(session),
             column_types=column_types,
             column_names=column_names,
             server_settings=server_settings,
+            edited_column_types=edited_types,
         )
 
-    def _inventory_inputs() -> "tuple[tuple, tuple, dict]":
+    def _inventory_inputs() -> "tuple[tuple, tuple, dict, tuple]":
         """The Evaluation inventory's column types, when Step 1 ran: a MySQL expression
         is then written by what its columns hold, as a view's is (a BLOB's LENGTH its own
         bytes, CONVERT(blob USING ...) its decoded text) -- its columns as the source
         spells them, which a NATURAL JOIN's labels are matched to -- and the server
         settings it read, which tell the zone SET time_zone = SYSTEM / DEFAULT names. A
         TINYINT(1) Schema Conversion changed to another type is typed as that type
-        (:func:`query_column_types`)."""
+        (:func:`query_column_types`), and an index key of a table it changed is judged by the
+        edit's types (:func:`edited_column_types`)."""
         if eval_store is None:
-            return (), (), {}
+            return (), (), {}, ()
         try:
             result = eval_store.get_or_create(session_id).result  # type: ignore[attr-defined]
             inventory = getattr(result, "inventory", None) if result is not None else None
@@ -736,13 +766,15 @@ def build_query_playground_screen(
                 conversion_store.get(session_id)  # type: ignore[attr-defined]
                 if conversion_store is not None else None
             )
+            edits = getattr(conversion, "edited_target_ddls", None)
             return (
-                query_column_types(tables, getattr(conversion, "edited_target_ddls", None)),
+                query_column_types(tables, edits),
                 table_column_names(tables),
                 dict(settings) if isinstance(settings, dict) else {},
+                edited_column_types(tables, edits),
             )
         except Exception:  # noqa: BLE001 - no inventory: the columns are untyped
-            return (), (), {}
+            return (), (), {}, ()
 
     def _inferred_source_schema() -> Optional[str]:
         """The schema inferred from the connection: a MySQL DB maps to a same-named

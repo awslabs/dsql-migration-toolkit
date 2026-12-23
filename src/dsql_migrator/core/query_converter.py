@@ -1324,7 +1324,10 @@ def _rewrite_mysql_ddl(tree: exp.Expression) -> "list[QueryWarning]":
             isinstance(node, exp.Command)
             and (node.name or "").strip().upper() in _COMMAND_DDL_KEYWORDS
         ):
-            fulltext = _fulltext_or_spatial_index(node)
+            # Not a stored program's body's statement (_mark_statement_places): its CREATE
+            # INDEX is left as written, and gets the note on a statement read only as written.
+            index = _is_top_statement(node)
+            fulltext = _fulltext_or_spatial_index(node) if index else ""
             if fulltext:
                 index_notes.append(fulltext)
                 continue
@@ -1332,7 +1335,7 @@ def _rewrite_mysql_ddl(tree: exp.Expression) -> "list[QueryWarning]":
                 # ASYNC is written in a CREATE INDEX, and the parts the converter cuts before
                 # the parse (USING BTREE, a prefix length, ...) are out: its other notes say so.
                 _UNREAD_MYSQL_INDEX_CLAUSES
-                if _is_create_index_command(node)
+                if index and _is_create_index_command(node)
                 else "The converter could not read this statement's MySQL clauses, so it is "
                 "left as written: write it for Aurora DSQL by hand (Schema Conversion, Step 2, "
                 "converts the source's tables in full).",
@@ -3996,6 +3999,10 @@ def _time_zone_note(
 # [NO] CHAIN (True for a chain), and MySQL's RELEASE.
 _CHAIN = "dsql_migrator.chain"
 _RELEASE = "dsql_migrator.release"
+# node.meta keys on a statement: where the parser read it in the SQL (its first character),
+# and its place there (_mark_statement_places).
+_STATEMENT_AT = "dsql_migrator.statement_at"
+_STATEMENT_PLACE = "dsql_migrator.statement_place"
 
 _RELEASE_NOTE = (
     "MySQL's RELEASE also closes the connection after the COMMIT (or ROLLBACK). Aurora DSQL "
@@ -5115,19 +5122,29 @@ def table_column_names(tables: "Sequence") -> "tuple[tuple[str, tuple[str, ...]]
 def _inventory_columns(
     column_types: "Sequence[tuple[str, Sequence]]", *, spelled: bool = False
 ) -> "Optional[Callable[[exp.Table], Optional[frozenset]]]":
-    """A real table's columns (lower-cased) from the Evaluation inventory's column types: the
-    table named as written (with its schema, else without), else in another case, when only
-    one table can be meant; ``None`` when the inventory has no such table. ``spelled``:
-    ``column_types`` lists each table's column names as the source spells them
-    (:func:`table_column_names`), returned so."""
+    """A real table's columns (lower-cased) from the Evaluation inventory's column types, as
+    :func:`_inventory_table` finds the table. ``spelled``: ``column_types`` lists each table's
+    column names as the source spells them (:func:`table_column_names`), returned so."""
+    return _inventory_table(
+        column_types,
+        lambda typed: frozenset(typed if spelled else (column for column, _type in typed)),
+    )
+
+
+def _inventory_table(
+    column_types: "Sequence[tuple[str, Sequence]]", entry: "Callable[[Sequence], Any]"
+) -> "Optional[Callable[[exp.Table], Any]]":
+    """A real table's ``entry`` of its columns in the Evaluation inventory's ``column_types``:
+    the table named as written (with its schema, else without), else in another case, when
+    only one table can be meant; ``None`` when the inventory has no such table."""
     if not column_types:
         return None
     index: dict = {}
 
-    def columns(table: exp.Table) -> "Optional[frozenset]":
+    def columns(table: exp.Table) -> Any:
         if not index:
             for name, typed in column_types:
-                known = frozenset(typed if spelled else (column for column, _type in typed))
+                known = entry(typed)
                 short = name.rsplit(".", 1)[-1]
                 for kind, key in (("exact", name), ("folded", name.lower()), ("bare", short),
                                   ("bare folded", short.lower())):
@@ -5310,6 +5327,15 @@ class _SavepointStatements:
         return word == "DECLARE" and "CURSOR" in rest
 
     def _parse_statement(self) -> "Optional[exp.Expression]":
+        # Where the statement starts in the SQL (_STATEMENT_AT), a stored program body's own
+        # statements too, for _mark_statement_places.
+        first = self._curr
+        statement = self._parse_one_statement()
+        if statement is not None and first is not None:
+            statement.meta[_STATEMENT_AT] = first.start
+        return statement
+
+    def _parse_one_statement(self) -> "Optional[exp.Expression]":
         start = self._index
         if self._lock_statement_start():
             return self._statement_as_written(start)
@@ -5888,6 +5914,455 @@ def _create_index_at(tokens: "Sequence[Token]", start: int, end: int) -> Optiona
     return None
 
 
+# What a CREATE names whose body holds statements of its own, and the other objects it names
+# first, which tell it is not one (CREATE INDEX trigger ON t (a) is an index).
+_STORED_PROGRAMS = frozenset({"PROCEDURE", "FUNCTION", "TRIGGER", "EVENT"})
+_CREATED_OBJECTS = frozenset({"INDEX", "TABLE", "VIEW", "SEQUENCE"})
+
+
+def _defines_stored_program(words: "Sequence[str]") -> bool:
+    """Whether a statement's keywords (:func:`_keywords`) are a CREATE [OR REPLACE] [DEFINER =
+    user] PROCEDURE / FUNCTION / TRIGGER / EVENT (or CONSTRAINT TRIGGER, AGGREGATE FUNCTION)."""
+    if not words or words[0] != "CREATE":
+        return False
+    for word in words[1:]:
+        if word in _STORED_PROGRAMS:
+            return True
+        if word in _CREATED_OBJECTS:
+            return False
+    return False
+
+
+# A stored program body's compound statements on a MySQL source, by the word after END that
+# closes each: IF ... END IF, LOOP / WHILE / REPEAT ... END LOOP / WHILE / REPEAT, and CASE ...
+# END CASE (MySQL's CASE statement). BEGIN ... END and a CASE expression end with END alone. A
+# PostgreSQL body (BEGIN ATOMIC) holds SQL statements only: there loop, while and repeat are
+# names, and every CASE is an expression.
+_COMPOUND_CLOSERS = frozenset({"IF", "LOOP", "WHILE", "REPEAT", "CASE"})
+# A CASE expression among what a body opened (_program_end): it ends with END alone.
+_CASE_EXPRESSION = "CASE expression"
+# The words a BEGIN, CASE, IF, ... in a stored program's header follows as a name or an
+# expression's word, not as its body's first word: SELECT begin, RETURN CASE ..., AS begin,
+# ON begin (a table), SET search_path TO begin, ...
+_BEFORE_A_NAME = frozenset({
+    "SELECT", "FROM", "WHERE", "SET", "RETURN", "RETURNS", "AND", "OR", "NOT", "XOR", "BY",
+    "ON", "AS", "TO", "INTO", "WHEN", "THEN", "ELSE", "LIKE", "IN", "IS", "JOIN", "DISTINCT",
+    "VALUES", "UPDATE", "TABLE", "HAVING", "CALL", "DEFAULT", "BETWEEN", "USING", "LIMIT",
+    "INTERVAL", "FOLLOWS", "PRECEDES", "LANGUAGE", "OF", "ALL", "ANY", "EXISTS",
+})
+
+# The words a one-statement body starts with (a stored program with no BEGIN ... END): once
+# one has started the body, its header is over, so a later word (MySQL's bare alias
+# ``MIN(x) begin``, ``RETURN CASE begin WHEN ...``) opens nothing. On PostgreSQL such a body is
+# RETURN alone (SET there is a header clause, as in ``SET search_path = ... BEGIN ATOMIC``).
+_ONE_STATEMENT_BODY = {
+    True: frozenset({
+        "SELECT", "SET", "RETURN", "CALL", "REPLACE", "WITH", "VALUES", "INSERT", "UPDATE",
+        "DELETE", "SIGNAL", "RESIGNAL",
+    }),
+    False: frozenset({"RETURN"}),
+}
+# The words a trigger's event follows (BEFORE INSERT, AFTER UPDATE, INSERT OR DELETE, ...),
+# where INSERT, UPDATE or DELETE is no statement.
+_TRIGGER_EVENT_AFTER = frozenset({"BEFORE", "AFTER", "OR", "OF", "INSTEAD"})
+
+# A statement's place (_span_places): a top-level one, the converter's to write as Aurora DSQL
+# takes it; a stored program's (its definition, or its body's); or one after a program whose
+# body's end the converter could not tell, which may be either.
+_TOP, _BODY, _UNREAD = "top", "body", "unread"
+
+
+def _opens_compound(tokens: "Sequence[Token]", words: "Sequence[str]", index: int, stop: int) -> bool:
+    """Whether the IF, LOOP, WHILE or REPEAT at ``index`` (where a MySQL body's statement
+    starts, its statement ending at ``stop``) opens a compound statement: a LOOP or WHILE
+    does; a REPEAT not followed by a parenthesis (MySQL's REPEAT() function); an IF whose
+    condition ends with THEN, outside parentheses and any CASE in it, before a WHEN, ELSE or
+    END (CASE ... THEN IF(a, b, c) ELSE ... END holds MySQL's IF() function)."""
+    word = words[index]
+    if word in ("LOOP", "WHILE"):
+        return True
+    if word == "REPEAT":
+        return index + 1 < stop and tokens[index + 1].token_type is not TokenType.L_PAREN
+    if word != "IF":
+        return False
+    depth = cases = 0
+    for later in range(index + 1, stop):
+        kind = tokens[later].token_type
+        if kind is TokenType.L_PAREN:
+            depth += 1
+        elif kind is TokenType.R_PAREN:
+            depth -= 1
+            if depth < 0:
+                return False
+        elif tokens[later - 1].token_type is TokenType.DOT:
+            continue  # a column's name: NEW.end, t.then
+        elif depth == 0:
+            if words[later] == "CASE":
+                cases += 1
+            elif cases:
+                if words[later] == "END":
+                    cases -= 1
+            elif words[later] == "THEN":
+                return True
+            elif words[later] in ("WHEN", "ELSE", "END"):
+                return False
+    return False
+
+
+def _starts_body(tokens: "Sequence[Token]", words: "Sequence[str]", index: int) -> bool:
+    """Whether the word at ``index``, outside parentheses in a stored program's header (its
+    definition before the body's first word), can be its body's first word: not after a
+    comma, an operator or a dot, nor after SELECT, RETURN, ... (:data:`_BEFORE_A_NAME`), where
+    it is a name or an expression's word (MySQL's ``SELECT begin, end``)."""
+    before = tokens[index - 1]
+    if before.token_type in (TokenType.R_PAREN, TokenType.COLON, *_NO_KEYWORD_TOKENS):
+        return True
+    return re.fullmatch(r"\w+", before.text) is not None and words[index - 1] not in _BEFORE_A_NAME
+
+
+def _handler_statement(
+    tokens: "Sequence[Token]", words: "Sequence[str]", index: int, stop: int
+) -> int:
+    """Where the statement of the MySQL ``DECLARE ... HANDLER FOR <condition>, ...`` at
+    ``index`` (its statement ending at ``stop``) starts, after its conditions: SQLSTATE
+    [VALUE] 'xxxxx', NOT FOUND, an error number, SQLWARNING, a condition's name, ...; -1 for
+    a DECLARE of anything else."""
+    handler = next(
+        (i for i in range(index + 1, stop - 1) if words[i] == "HANDLER" and words[i + 1] == "FOR"),
+        None,
+    )
+    if handler is None:
+        return -1
+    at = handler + 2
+    while at < stop:
+        if words[at] == "SQLSTATE":
+            at += 3 if words[at + 1:at + 2] == ["VALUE"] else 2
+        elif words[at:at + 2] == ["NOT", "FOUND"]:
+            at += 2
+        else:
+            at += 1
+        if at < stop and tokens[at].token_type is TokenType.COMMA:
+            at += 1
+            continue
+        return at
+    return -1
+
+
+def _program_end(
+    tokens: "Sequence[Token]",
+    words: "Sequence[str]",
+    spans: "Sequence[tuple[int, int]]",
+    first: int,
+    *,
+    mysql: bool,
+) -> Optional[int]:
+    """Where in ``spans`` (:func:`_statement_spans`) the stored program defined at
+    ``spans[first]`` ends: the statement its body ends in. A body of one statement ends with
+    the definition; a compound one goes on past the semicolons to the END that closes it:
+    BEGIN ... END (MySQL's, PostgreSQL's BEGIN ATOMIC) and, on a MySQL source (``mysql``), IF
+    ... END IF, CASE ... END CASE, LOOP / WHILE / REPEAT ... END LOOP / WHILE / REPEAT, with a
+    label or not, each nested in another as deep as it goes; a CASE expression ends with END.
+    ``None`` when the end cannot be told: an END that closes another kind of statement, or
+    none, or no end before the SQL's.
+
+    A BEGIN or a compound statement opens only outside parentheses, where a statement starts:
+    the body's first word in the header, or a word after a semicolon, a label's colon, its
+    block's BEGIN [ATOMIC], LOOP or REPEAT, an IF's or a CASE statement's THEN or ELSE, a
+    WHILE's DO, or a handler's conditions. Anywhere else it is a name, as an END that closes
+    no CASE expression is: ``f(begin date)``, ``SELECT begin, end FROM t``, ``SET end = 1``,
+    PostgreSQL's ``CASE WHEN i > 0 THEN loop ELSE 0 END``."""
+    start, end = spans[first]
+    # Past the program's name, so neither a name (a function named loop) nor IF NOT EXISTS
+    # opens anything.
+    at = next(i for i in range(start, end) if words[i] in _STORED_PROGRAMS) + 1
+    if words[at:at + 3] == ["IF", "NOT", "EXISTS"]:
+        at += 3
+    at += 1
+    while at + 1 < end and tokens[at].token_type is TokenType.DOT:
+        at += 2
+    # What the body opened and has not closed, innermost last: BEGIN, IF, LOOP, WHILE,
+    # REPEAT, CASE (MySQL's CASE statement) or a CASE expression.
+    opened: list[str] = []
+    for place in range(first, len(spans)):
+        begin, stop = spans[place]
+        # The header: the definition before its body's first word.
+        header = place == first
+        depth = 0
+        index = at if header else begin
+        # Where the next statement starts: this one's first word, after a semicolon.
+        lead_at = -1 if header else begin
+        while index < stop:
+            word = words[index]
+            kind = tokens[index].token_type
+            if index > begin and tokens[index - 1].token_type is TokenType.DOT:
+                index += 1  # a qualified name's part: NEW.end, t.begin
+                continue
+            inner = opened[-1] if opened else ""
+            lead = depth == 0 and (
+                index == lead_at or tokens[index - 1].token_type is TokenType.COLON
+            )
+            starts = lead or (header and depth == 0 and _starts_body(tokens, words, index))
+            if kind is TokenType.L_PAREN:
+                depth += 1
+            elif kind is TokenType.R_PAREN:
+                depth -= 1
+            elif word == "END":
+                closes = words[index + 1] if index + 1 < stop else ""
+                if mysql and closes in _COMPOUND_CLOSERS:
+                    if not opened or opened.pop() != closes:
+                        return None
+                    index += 2
+                    continue
+                if lead:
+                    if inner != "BEGIN":
+                        return None
+                    opened.pop()
+                elif inner == _CASE_EXPRESSION:
+                    opened.pop()
+            elif word == "BEGIN" and starts and not (
+                # A call, begin(...), or a qualified name.
+                index + 1 < len(tokens)
+                and tokens[index + 1].token_type in (TokenType.L_PAREN, TokenType.DOT)
+            ):
+                opened.append(word)
+                header = False
+                lead_at = index + (2 if words[index + 1:index + 2] == ["ATOMIC"] else 1)
+            elif word == "CASE":
+                opened.append("CASE" if mysql and starts else _CASE_EXPRESSION)
+                header = header and not (mysql and starts)
+            elif (
+                mysql
+                and word in ("IF", "LOOP", "WHILE", "REPEAT")
+                and starts
+                and _opens_compound(tokens, words, index, stop)
+            ):
+                opened.append(word)
+                header = False
+                if word in ("LOOP", "REPEAT"):
+                    lead_at = index + 1
+            elif (
+                header
+                and starts
+                and word in _ONE_STATEMENT_BODY[mysql]
+                and words[index - 1] not in _TRIGGER_EVENT_AFTER
+            ):
+                header = False  # a one-statement body: nothing after this word opens a block
+            elif depth == 0 and (
+                (word in ("THEN", "ELSE") and inner in ("IF", "CASE"))
+                or (word == "DO" and inner == "WHILE")
+            ):
+                lead_at = index + 1
+            elif mysql and lead and word == "DECLARE":
+                lead_at = _handler_statement(tokens, words, index, stop)
+            index += 1
+        if not opened:
+            return place
+    return None
+
+
+def _span_places(tokens: "Sequence[Token]", *, mysql: bool) -> "list[tuple[int, int, str]]":
+    """Each statement of ``tokens`` (its span, :func:`_statement_spans`) and its place:
+    ``_TOP``; ``_BODY`` for a stored program's definition (:func:`_defines_stored_program`)
+    and each statement of its body to the one it ends in (:func:`_program_end`, ``mysql``:
+    whether the source is MySQL), which run when the program runs; ``_UNREAD`` for each
+    statement after a program whose end the converter could not tell, which may be the
+    body's or the next statements."""
+    words = _keywords(tokens)
+    spans = _statement_spans(tokens)
+    places: list[tuple[int, int, str]] = []
+    place = 0
+    while place < len(spans):
+        start, end = spans[place]
+        if not _defines_stored_program(words[start:end]):
+            places.append((start, end, _TOP))
+            place += 1
+            continue
+        last = _program_end(tokens, words, spans, place, mysql=mysql)
+        if last is None:
+            places.append((start, end, _BODY))
+            places.extend((begin, stop, _UNREAD) for begin, stop in spans[place + 1:])
+            break
+        places.extend((begin, stop, _BODY) for begin, stop in spans[place:last + 1])
+        place = last + 1
+    return places
+
+
+def _index_statements(
+    tokens: "Sequence[Token]", *, mysql: bool
+) -> "list[tuple[int, int, int, str]]":
+    """The ``(start, end, at, place)`` of each CREATE [UNIQUE] INDEX statement of ``tokens``
+    (its span, its INDEX and its place, :func:`_span_places`), in order."""
+    return [
+        (start, end, at, place)
+        for start, end, place in _span_places(tokens, mysql=mysql)
+        if (at := _create_index_at(tokens, start, end)) is not None
+    ]
+
+
+def _create_index_statements(
+    tokens: "Sequence[Token]", *, mysql: bool
+) -> "list[tuple[int, int, int]]":
+    """The ``(start, end, at)`` of each top-level CREATE [UNIQUE] INDEX statement of ``tokens``
+    (:func:`_index_statements`), in order: the ones the converter writes as Aurora DSQL takes
+    them. Not one in a stored program's body, which runs when the program runs and is left as
+    written, nor one after a program whose body's end the converter could not tell
+    (:func:`_program_end`), which is noted. :func:`_create_indexes_of` finds the same ones in
+    the parsed statement."""
+    return [
+        (start, end, at)
+        for start, end, at, place in _index_statements(tokens, mysql=mysql)
+        if place == _TOP
+    ]
+
+
+def _mark_statement_places(tree: exp.Expression, sql: str, read: Any, *, mysql: bool) -> None:
+    """Each CREATE and command statement of ``tree``, read from ``sql``, marked with its place
+    (``_STATEMENT_PLACE``, :func:`_span_places`), by where the parser read it
+    (``_STATEMENT_AT``). sqlglot puts a stored program body's statements in the program
+    (a MySQL procedure's, and the statements after its END too) or after it (a program it read
+    only as written), so the place comes from the SQL, not the tree. SQL that defines no
+    stored program is left unmarked: each statement is top-level (:func:`_is_top_statement`)."""
+    from bisect import bisect_right
+
+    if "CREATE" not in sql.upper():
+        return
+    tokens = _tokenized(sql, read)
+    places = _span_places(tokens, mysql=mysql)
+    if all(place == _TOP for _start, _end, place in places):
+        return
+    starts = [tokens[start].start for start, _end, _place in places]
+    for node in tree.find_all(exp.Create, exp.Command):
+        at = node.meta.get(_STATEMENT_AT)
+        if isinstance(at, int):
+            node.meta[_STATEMENT_PLACE] = places[max(bisect_right(starts, at) - 1, 0)][2]
+
+
+def _is_top_statement(node: exp.Expression) -> bool:
+    """Whether ``node`` is a top-level statement (:func:`_mark_statement_places`); one never
+    marked is."""
+    return node.meta.get(_STATEMENT_PLACE, _TOP) == _TOP
+
+
+def _create_indexes_of(tree: exp.Expression) -> "list[exp.Create]":
+    """The parsed CREATE [UNIQUE] INDEX statements :func:`_create_index_statements` finds in
+    the SQL, in order (:func:`_mark_statement_places`)."""
+    found = [
+        create
+        for create in tree.find_all(exp.Create)
+        if str(create.args.get("kind") or "").upper() == "INDEX"
+        and isinstance(create.this, exp.Index)
+        and _is_top_statement(create)
+    ]
+    return sorted(found, key=lambda create: create.meta.get(_STATEMENT_AT, 0))
+
+
+def _index_label(tokens: "Sequence[Token]", words: "Sequence[str]", end: int, at: int) -> str:
+    """A CREATE INDEX statement's index as the notes name it: its name (before ON, or MySQL's
+    USING BTREE before it), or ``ON t`` for one without (``at``: its INDEX; ``end``: its end)."""
+    head = at + 1
+    while head + 1 < end and words[head] in ("CONCURRENTLY", "ASYNC") and words[head + 1] != "ON":
+        head += 1
+    if words[head:head + 3] == ["IF", "NOT", "EXISTS"]:
+        head += 3
+    on = next(
+        (i for i in range(head, end) if tokens[i].token_type in (TokenType.ON, TokenType.USING)),
+        end,
+    )
+    if on > head:
+        return "".join(token.text for token in tokens[head:on])
+    return f"ON {tokens[on + 1].text}" if on + 1 < end else "the index"
+
+
+def _unread_index_notes(tokens: "Sequence[Token]", *, mysql: bool) -> "list[QueryWarning]":
+    """The MANUAL notes on each CREATE INDEX after a stored program whose body's end the
+    converter could not tell (:func:`_program_end`), left as written
+    (:func:`_with_unread_indexes`): it may be the body's, which runs when the program runs, or
+    the next statement, which Aurora DSQL refuses as written; and, when one names a schema
+    (``CREATE INDEX s.ix``), the note a top-level one gets (:data:`_QUALIFIED_INDEX_NAME`)."""
+    words = _keywords(tokens)
+    unread: list[str] = []
+    qualified = False
+    for _start, end, at, place in _index_statements(tokens, mysql=mysql):
+        if place == _UNREAD:
+            unread.append(_index_label(tokens, words, end, at))
+            on = next((i for i in range(at, end) if tokens[i].token_type is TokenType.ON), end)
+            qualified = qualified or any(
+                tokens[i].token_type is TokenType.DOT for i in range(at, on)
+            )
+    if not unread:
+        return []
+    statements, is_, it = (
+        ("statement", "is", "it") if len(unread) == 1 else ("statements", "are", "each")
+    )
+    notes = [
+        "The converter could not tell where the stored program's body ends, so the CREATE "
+        f"INDEX {statements} for {', '.join(unread)} after its start {is_} left as written. In "
+        "the body, an index is created when the program runs. After it, Aurora DSQL takes an "
+        "index only as CREATE INDEX ASYNC, without CONCURRENTLY, USING, ASC / DESC, COLLATE, an "
+        "operator class, WITH (...) or TABLESPACE (and from MySQL without ALGORITHM, LOCK or a "
+        f"prefix length): write {it} so by hand."
+    ]
+    if qualified:
+        notes.append(_QUALIFIED_INDEX_NAME)
+    return [
+        QueryWarning(code=CODE_INDEX_FORM, classification=Classification.MANUAL, message=note)
+        for note in notes
+    ]
+
+
+# What a CREATE INDEX after a stored program whose body's end the converter could not tell is
+# parsed as (_without_unread_indexes): a statement sqlglot reads in either dialect, whatever the
+# one it stands for holds, for that one to be written again as the source wrote it.
+_UNREAD_INDEX = "CREATE INDEX unread ON unread (unread)"
+
+
+def _without_unread_indexes(sql: str, read: Any, *, mysql: bool) -> "tuple[str, list[str]]":
+    """``sql`` with each CREATE [UNIQUE] INDEX statement after a stored program whose body's
+    end the converter could not tell (``_UNREAD``, :func:`_index_statements`) parsed as
+    :data:`_UNREAD_INDEX`, and those statements as the source wrote them, in order, for
+    :func:`_with_unread_indexes` to write again: left as written, as their note says
+    (:func:`_unread_index_notes`). Its CONCURRENTLY ASYNC, a name "concurrently" or s.ix, or an
+    ON ONLY ... TABLESPACE sqlglot cannot read, was written otherwise or not at all."""
+    if "INDEX" not in sql.upper():
+        return sql, []
+    tokens = _tokenized(sql, read)
+    statements = [
+        (tokens[start].start, tokens[end - 1].end + 1)
+        for start, end, _at, place in _index_statements(tokens, mysql=mysql)
+        if place == _UNREAD
+    ]
+    texts = [sql[begin:stop] for begin, stop in statements]
+    for begin, stop in reversed(statements):
+        sql = f"{sql[:begin]}{_UNREAD_INDEX}{sql[stop:]}"
+    return sql, texts
+
+
+def _with_unread_indexes(
+    sql: str, places: "Sequence[str]", texts: "Sequence[str]", read: Any
+) -> Optional[str]:
+    """The converted ``sql`` with each CREATE [UNIQUE] INDEX statement after a stored program
+    whose body's end the converter could not tell written as the source wrote it (``texts``,
+    :func:`_without_unread_indexes`) in place of its :data:`_UNREAD_INDEX` -- ``places``: the
+    place of each of the source's CREATE INDEX statements, in order -- or ``None`` when its
+    CREATE INDEX statements are not the source's."""
+    if not texts:
+        return sql
+    tokens = _tokenized(sql, Postgres) or _tokenized(sql, read)
+    spans = [
+        (start, end)
+        for start, end in _statement_spans(tokens)
+        if _create_index_at(tokens, start, end) is not None
+    ]
+    if len(spans) != len(places):
+        return None
+    unread = [span for span, place in zip(spans, places) if place == _UNREAD]
+    if len(unread) != len(texts):
+        return None
+    for (start, end), text in reversed(list(zip(unread, texts))):
+        sql = f"{sql[:tokens[start].start]}{text}{sql[tokens[end - 1].end + 1:]}"
+    return sql
+
+
 def _async_index_flags(
     sql: str, read: Any, *, is_postgres: bool = True
 ) -> "tuple[str, list[bool]]":
@@ -5896,7 +6371,9 @@ def _async_index_flags(
     statement, none had it included. sqlglot read ASYNC as the index's name, and wrote the
     form the converter's own notes give as ``CREATE INDEX ASYNC ON ix ON T(a)``. Every
     statement of a block is read (``BEGIN; CREATE INDEX ASYNC ...; COMMIT``), and the space
-    before the word goes with it.
+    before the word goes with it. A statement in a stored program's body
+    (:func:`_index_statements`) keeps only its ASYNC; one after a program whose body's end the
+    converter could not tell is parsed as a stand-in before this (:func:`_without_unread_indexes`).
 
     ASYNC is the keyword before an index's name, IF NOT EXISTS, or -- on a PostgreSQL source,
     as Aurora DSQL reads it, naming the index itself -- ON. A MySQL index needs a name, so
@@ -5906,11 +6383,13 @@ def _async_index_flags(
     tokens = _tokenized(sql, read)
     flags: list[bool] = []
     cuts: list[tuple[int, int]] = []
-    for start, end in _statement_spans(tokens):
-        at = _create_index_at(tokens, start, end)
-        if at is None:
-            continue
-        if is_postgres and at + 1 < end and tokens[at + 1].text.upper() == "CONCURRENTLY":
+    for _start, end, at, place in _index_statements(tokens, mysql=not is_postgres):
+        if (
+            is_postgres
+            and place == _TOP
+            and at + 1 < end
+            and tokens[at + 1].text.upper() == "CONCURRENTLY"
+        ):
             at += 1  # CREATE INDEX CONCURRENTLY ASYNC ix: ASYNC after it
         word = tokens[at + 1] if at + 1 < end else None
         after = tokens[at + 2] if at + 2 < end else None
@@ -6022,10 +6501,7 @@ def _without_refused_index_parts(
         if label:
             parts.removed.append(label)
 
-    for start, end in _statement_spans(tokens):
-        at = _create_index_at(tokens, start, end)
-        if at is None:
-            continue
+    for start, end, at in _create_index_statements(tokens, mysql=not is_postgres):
         parts.unique.append(at > start + 1)
         head = at + 1
         if is_postgres and head < end and words[head] == "CONCURRENTLY":
@@ -6105,19 +6581,30 @@ def _without_refused_index_parts(
     return sql, parts._replace(qualified=qualified)
 
 
-def _with_nulls_distinct(sql: str, nulls: "Sequence[str]", read: Any) -> Optional[str]:
+def _with_nulls_distinct(
+    sql: str, nulls: "Sequence[str]", read: Any, taken: "Optional[Sequence[bool]]" = None
+) -> Optional[str]:
     """The converted ``sql`` with each CREATE [UNIQUE] INDEX statement's NULLS [NOT] DISTINCT
     (:func:`_without_refused_index_parts`) written again where Aurora DSQL takes it, after the
     columns and INCLUDE, before the WHERE, in order -- or ``None`` when its CREATE INDEX
-    statements are not the source's."""
+    statements are not the source's. ``taken``: which of its CREATE INDEX statements, in
+    order, ``nulls`` is of -- the source's top-level ones (:func:`_index_statements`); without
+    it, the top-level ones of ``sql``."""
     if not any(nulls):
         return sql
     tokens = _tokenized(sql, Postgres) or _tokenized(sql, read)
+    mysql = read is _MySqlQueryDialect
+    if taken is None:
+        statements = _create_index_statements(tokens, mysql=mysql)
+    else:
+        every = [
+            (start, end, at) for start, end, at, _place in _index_statements(tokens, mysql=mysql)
+        ]
+        if len(every) != len(taken):
+            return None
+        statements = [statement for statement, its in zip(every, taken) if its]
     places: list[int] = []
-    for start, end in _statement_spans(tokens):
-        at = _create_index_at(tokens, start, end)
-        if at is None:
-            continue
+    for _start, end, at in statements:
         depth, last = 0, end - 1
         for index in range(at, end):
             kind = tokens[index].token_type
@@ -6144,8 +6631,11 @@ class _IndexRewrite(NamedTuple):
     # Whether a key list that mixed ASC and DESC lost its directions: every key is ascending.
     mixed_directions: bool
     # How many Aurora DSQL refuses when the statement runs, before any build: more than 8
-    # key columns (54011), or a key whose operator class is for a type it cannot index.
+    # key columns (54011), or a key of a type it cannot index, as the key's operator class
+    # or its column's type in the Evaluation inventory shows.
     refused: int
+    # Whether a DESC key that sorted its NULLs last is written NULLS FIRST.
+    nulls_turned: bool = False
 
 
 # An operator class for a type Aurora DSQL cannot index (a jsonb key, LIVE: 0A000 "datatype
@@ -6157,6 +6647,18 @@ _UNINDEXABLE_OPCLASS_TYPES = {
     "interval_ops": "interval",
     "timetz_ops": "time with time zone",
 }
+
+# Said after the note on an index of a non-btree method written as a btree when the type of
+# a key is not known (no Evaluation inventory, or an expression key): a gin index's key is
+# most often one Aurora DSQL cannot index (LIVE: USING gin over a jsonb column, written as a
+# btree, is refused, 0A000 "datatype jsonb is not supported in a key"), and a hash or brin
+# one may be too (PostgreSQL builds either over a jsonb, an array or an interval).
+_INDEX_KEY_TYPE_UNKNOWN = (
+    " The btree is built only if Aurora DSQL can index the key's type, which the converter "
+    "does not know here: it refuses a json, jsonb, interval, time with time zone or bytea key "
+    "when the statement runs (0A000), and a gin index's key is most often jsonb or an array, "
+    "which is jsonb there. Test on target shows whether it can."
+)
 
 
 def _index_collation_note(listed: str, *, unique: bool) -> str:
@@ -6178,22 +6680,87 @@ def _index_collation_note(listed: str, *, unique: bool) -> str:
     return note
 
 
+def _key_holder(node: exp.Expression) -> exp.Expression:
+    """The node under ``node`` (``node`` itself, or a parenthesis around a key) whose ``this``
+    is the key without its parentheses: PostgreSQL reads a COLLATE inside them, ``(a COLLATE
+    x)``, as the key's own collation, as it reads ``a COLLATE x``."""
+    while isinstance(node.this, exp.Paren):
+        node = node.this
+    return node
+
+
+def _unindexable_key_columns(
+    typed: "Sequence[tuple[str, str]]", *, is_postgres: bool
+) -> "dict[str, tuple[str, str]]":
+    """``{column: (label, type)}`` of the ``typed`` columns (a table's Evaluation inventory
+    entry: each lower-cased name and its source type) Aurora DSQL cannot index, as Schema
+    Conversion judges a key's column (:func:`unkeyable_columns`): json, jsonb, interval, time
+    with time zone and bytea, so a PostgreSQL array (jsonb there) and a MySQL BLOB / BINARY /
+    spatial column (bytea there) too, with the type Aurora DSQL holds: labelled ``doc jsonb``,
+    or ``tags integer[], now jsonb``. A type the entry only names (a user-defined one, whose
+    kind it does not hold) is not judged."""
+    from dsql_migrator.core.converter import _DSQL_UNINDEXABLE_BASES, unkeyable_columns
+    from dsql_migrator.core.converter_postgres import normalize_pg_base_type
+    from dsql_migrator.core.models import ColumnDef, TableDef
+
+    types = {name: kind for name, kind in typed if name and kind}
+    table = TableDef(
+        name="t", columns=[ColumnDef(name=name, mysql_type=kind) for name, kind in types.items()]
+    )
+    found: dict[str, tuple[str, str]] = {}
+    for name, target in unkeyable_columns(table, is_postgres=is_postgres).items():
+        base = normalize_pg_base_type(target)
+        unindexable = base in _DSQL_UNINDEXABLE_BASES or base == "bytea"
+        if unindexable or base.split(" ", 1)[0] == "interval":
+            source = types[name]
+            same = normalize_pg_base_type(source) == base
+            found[name] = (f"{name} {source}" + ("" if same else f", now {target}"), base)
+    return found
+
+
+def _unindexable_target_columns(
+    typed: "Sequence[tuple[str, str]]",
+) -> "dict[str, tuple[str, str]]":
+    """:func:`_unindexable_key_columns` of a table Schema Conversion's edit gave its column
+    types (each lower-cased name and the type the edit's CREATE TABLE gives it, as
+    :func:`parse_target_column_types` spells it: ``jsonb``, ``timetz``, ...): the columns of a
+    type Aurora DSQL cannot index, labelled ``doc jsonb``."""
+    from dsql_migrator.core.converter import _DSQL_UNINDEXABLE_BASES
+
+    found: dict[str, tuple[str, str]] = {}
+    for name, kind in typed:
+        base = (kind or "").strip().lower()
+        if base in _DSQL_UNINDEXABLE_BASES or base == "bytea" or base.split(" ", 1)[0] == "interval":
+            found[name] = (f"{name} {kind}", "time with time zone" if base == "timetz" else base)
+    return found
+
+
 def _rewrite_create_index(
-    tree: exp.Expression, *, is_postgres: bool, named_concurrently: "Sequence[str]" = ()
+    tree: exp.Expression,
+    *,
+    is_postgres: bool,
+    named_concurrently: "Sequence[str]" = (),
+    column_types: "Sequence[tuple[str, Sequence[tuple[str, str]]]]" = (),
+    edited_column_types: "Sequence[tuple[str, Sequence[tuple[str, str]]]]" = (),
 ) -> _IndexRewrite:
-    """Each parsed CREATE [UNIQUE] INDEX of ``tree`` without the parts Aurora DSQL refuses
-    and its index needs none of (LIVE: 0A000 for each), in place, by their labels in the
-    INDEX_ASYNC note: CONCURRENTLY, USING btree, ASC / DESC (a DESC key's NULLS order turned
-    round too, so the btree read backward is the order the source's was -- which a key list
-    that mixed directions cannot be), COLLATE "C" / POSIX / default (Aurora DSQL compares in C
-    only), an operator class and WITH (...). A MANUAL note, in Schema Conversion's words where
-    it gives one, for what it builds another way or refuses: a non-btree method (hash, brin,
-    gist, gin, spgist, ...), left out, so a btree is built; any other COLLATE, left out, so
-    the index orders and a UNIQUE one compares in C; more than 8 key columns, left as written
-    (54011; INCLUDE does not count); an operator class for a type Aurora DSQL cannot index
-    (jsonb_path_ops, ...), whose index it refuses when the statement runs. An index named
-    concurrently, which sqlglot read as the keyword, keeps its name: a MySQL one (MySQL has
-    no CONCURRENTLY), and a PostgreSQL one ``named_concurrently`` gives, in order, quoted."""
+    """Each parsed CREATE [UNIQUE] INDEX statement of ``tree`` (not one in a stored program's
+    body, :func:`_create_indexes_of`) without the parts Aurora DSQL refuses and its index
+    needs none of (LIVE: 0A000 for each), in place, by their labels in the INDEX_ASYNC note:
+    CONCURRENTLY, USING btree, ASC / DESC (a DESC key's NULLS order turned round too, so the
+    btree read backward is the order the source's was -- which a key list that mixed
+    directions cannot be), COLLATE "C" / POSIX / default (Aurora DSQL compares in C only), an
+    operator class and WITH (...); a key's parentheses are kept. A MANUAL note, in Schema
+    Conversion's words where it gives one, for what it builds another way or refuses: a
+    non-btree method (hash, brin, gist, gin, spgist, ...), left out, so a btree is built
+    where the key's type can be indexed; any other COLLATE, left out, so the index orders and
+    a UNIQUE one compares in C; more than 8 key columns, left as written (54011; INCLUDE does
+    not count); a key of a type Aurora DSQL cannot index, whose index it refuses when the
+    statement runs, as the key's operator class (jsonb_path_ops, ...) or its column's type in
+    ``column_types`` (the Evaluation inventory's) shows -- for a table Schema Conversion's edit
+    gave other types, the edit's (``edited_column_types``, by the inventory's table name),
+    which the column has on Aurora DSQL. An index named concurrently, which
+    sqlglot read as the keyword, keeps its name: a MySQL one (MySQL has no CONCURRENTLY), and
+    a PostgreSQL one ``named_concurrently`` gives, in order, quoted."""
     from dsql_migrator.core.assessor import _MAX_KEY_COLUMNS
     from dsql_migrator.core.converter import (
         _BTREE_METHOD_LOST,
@@ -6202,26 +6769,29 @@ def _rewrite_create_index(
         _BTREE_SERVES_THE_SAME,
         _BTREE_SERVES_THE_SAME_METHODS,
         _JSON_EXPRESSION_INDEX_ADVICE,
-        collation_name_changes_behaviour,
     )
 
     removed: list[str] = []
     same: list[str] = []
     lost: list[str] = []
+    # Whether a non-btree index written as a btree has a key whose type is not known.
+    method_unknown = False
     wide: list[str] = []
     collated: list[str] = []
     collated_unique = False
-    unindexable: list[str] = []
+    by_opclass: list[str] = []
+    by_type: list[str] = []
     unindexable_types: set[str] = set()
     mixed = False
+    nulls_turned = False
     refused = 0
-    creates = [
-        create
-        for create in tree.find_all(exp.Create)
-        if str(create.args.get("kind") or "").upper() == "INDEX"
-        and isinstance(create.this, exp.Index)
-    ]
+    creates = _create_indexes_of(tree)
     names = list(named_concurrently) if len(named_concurrently) == len(creates) else []
+    # Each table's inventory name and its columns' types.
+    inventory = _inventory_table(
+        [(name, (name, tuple(typed))) for name, typed in column_types], lambda entry: entry
+    )
+    edited = {name: tuple(typed) for name, typed in edited_column_types}
     for place, create in enumerate(creates):
         index = create.this
         if create.args.get("concurrently"):
@@ -6252,42 +6822,66 @@ def _rewrite_create_index(
         # Keys of both directions: the index read backward serves neither order.
         descending = {bool(key.args.get("desc")) for key in ordered}
         mixed = mixed or len(descending | ({False} if len(ordered) < len(keys) else set())) > 1
+        # The table's columns and their types, when the Evaluation inventory has it: those
+        # Schema Conversion's edit gave it, else the source's.
+        entry = inventory(table) if inventory is not None and isinstance(table, exp.Table) else None
+        typed = None if entry is None else edited.get(entry[0], entry[1])
+        if entry is not None and entry[0] in edited:
+            unkeyable = _unindexable_target_columns(typed)
+        else:
+            unkeyable = _unindexable_key_columns(typed, is_postgres=is_postgres) if typed else {}
+        typed_names = {name for name, _type in typed or ()}
         refused_types: list[str] = []
+        unknown = len(ordered) < len(keys)
         for key in ordered:
             if key.args.get("desc") is not None:
                 if key.args["desc"]:
+                    nulls_turned = nulls_turned or not key.args.get("nulls_first")
                     key.set("nulls_first", not key.args.get("nulls_first"))
                 key.set("desc", None)
                 removed.append("ASC / DESC")
-            if isinstance(key.this, exp.Opclass):
-                opclass = key.this
-                key.set("this", opclass.this)
+            holder = _key_holder(key)
+            by_its_opclass = False
+            if isinstance(holder.this, exp.Opclass):
+                opclass = holder.this
+                holder.set("this", opclass.this)
+                holder = _key_holder(holder)
                 refused_type = _UNINDEXABLE_OPCLASS_TYPES.get(opclass.expression.name.lower())
                 if refused_type:
+                    by_its_opclass = True
                     refused_types.append(refused_type)
                     unindexable_types.add(refused_type)
-                    unindexable.append(
+                    by_opclass.append(
                         f"{label or 'the index'} ({opclass.sql(dialect=_POSTGRES)}, for "
                         f"{refused_type})"
                     )
                 else:
                     removed.append("the operator class")
-            if isinstance(key.this, exp.Collate):
-                collate = key.this
+            if isinstance(holder.this, exp.Collate):
+                collate = holder.this
                 written = collate.sql(dialect=_POSTGRES)
-                key.set("this", collate.this)
-                if collation_name_changes_behaviour(
-                    _collation_name(collate.expression), is_postgres=is_postgres
-                ):
+                holder.set("this", collate.this)
+                if _key_collation_changes_order(collate.expression, is_postgres=is_postgres):
                     collated.append(f"{label or 'the index'} ({written})")
                     collated_unique = collated_unique or bool(create.args.get("unique"))
                 else:
                     removed.append("COLLATE")
+            core = _key_holder(holder).this
+            column = core.name.lower() if isinstance(core, exp.Column) and not core.table else ""
+            if column in unkeyable and not by_its_opclass:
+                listed, refused_type = unkeyable[column]
+                refused_types.append(refused_type)
+                unindexable_types.add(refused_type)
+                by_type.append(f"{label or 'the index'} ({listed})")
+            elif column not in typed_names:
+                unknown = True
         if method and method not in ("btree", "btree_index") and not refused_types:
             # An index over a type Aurora DSQL cannot index is no btree either: it is refused.
-            (same if method in _BTREE_SERVES_THE_SAME_METHODS else lost).append(
-                f"{label} ({using.name})"
-            )
+            if method in _BTREE_SERVES_THE_SAME_METHODS:
+                same.append(f"{label} ({using.name})")
+            else:
+                lost.append(f"{label} ({using.name})")
+            method_unknown = method_unknown or unknown
         if len(keys) > _MAX_KEY_COLUMNS:
             wide.append(f"{label or 'the index'} ({len(keys)} key columns)")
         if refused_types or len(keys) > _MAX_KEY_COLUMNS:
@@ -6301,6 +6895,7 @@ def _rewrite_create_index(
             found.append(_BTREE_METHOD_LOST.format(listed=", ".join(lost)))
         notes.append(
             _BTREE_ONLY + "; ".join(found) + "." + (_BTREE_METHOD_LOST_ADVICE if lost else "")
+            + (_INDEX_KEY_TYPE_UNKNOWN if method_unknown else "")
         )
     if collated:
         notes.append(_index_collation_note(", ".join(collated), unique=collated_unique))
@@ -6312,16 +6907,24 @@ def _rewrite_create_index(
             f"columns are left as written. Keep at most {_MAX_KEY_COLUMNS} key columns, the "
             "most selective first. Columns in INCLUDE (...) do not count toward the limit."
         )
-    if unindexable:
-        is_, its, fails = (
-            ("is", "its", "it fails") if len(unindexable) == 1 else ("are", "their", "they fail")
-        )
+    if by_opclass or by_type:
+        found = []
+        if by_opclass:
+            is_, its, fails = (
+                ("is", "its", "it fails") if len(by_opclass) == 1 else ("are", "their", "they fail")
+            )
+            found.append(
+                f"{', '.join(by_opclass)} {is_} over one, as {its} operator class shows, so "
+                f"{fails} there"
+            )
+        if by_type:
+            is_, fails = ("is", "it fails") if len(by_type) == 1 else ("are", "they fail")
+            found.append(f"{', '.join(by_type)} {is_} over one, so {fails} there")
         notes.append(
             "Aurora DSQL cannot index json, jsonb, interval, time with time zone or bytea "
             "columns, and refuses such an index when the statement runs (0A000): "
-            f"{', '.join(unindexable)} {is_} over one, as {its} operator class shows, so "
-            f"{fails} there."
-            + (_JSON_EXPRESSION_INDEX_ADVICE if "jsonb" in unindexable_types else "")
+            + "; ".join(found) + "."
+            + (_JSON_EXPRESSION_INDEX_ADVICE if unindexable_types & {"json", "jsonb"} else "")
         )
     return _IndexRewrite(
         removed=removed,
@@ -6331,16 +6934,55 @@ def _rewrite_create_index(
         ],
         mixed_directions=mixed,
         refused=refused,
+        nulls_turned=nulls_turned,
     )
 
 
-def _collation_name(collation: exp.Expression) -> str:
-    """The name a key's ``COLLATE`` gives -- ``C`` for ``"C"``, ``default`` for
-    ``pg_catalog."default"`` -- or, for a collation of another schema, its whole name."""
+# PostgreSQL's own collations that compare as Aurora DSQL's C does, by their exact names: the
+# ones the PostgreSQL enricher leaves out of a column's (cl.collname NOT IN ...).
+_PG_C_COLLATIONS = frozenset({"C", "POSIX", "default"})
+
+
+def _key_collation_changes_order(collation: exp.Expression, *, is_postgres: bool) -> bool:
+    """Whether a key's ``COLLATE`` compares otherwise than Aurora DSQL's C, as Schema
+    Conversion judges a column's (:func:`collation_name_changes_behaviour`): a MySQL ``_ci``
+    one; on a PostgreSQL source any but its own C, POSIX and default, with or without
+    ``pg_catalog``, by the name PostgreSQL reads (:func:`_pg_name`). PostgreSQL's names are
+    case-sensitive and it folds an unquoted one to lower case, so only a quoted "C" or
+    "POSIX" names its own: a quoted "c", "posix" or "Default" -- and an unquoted C, POSIX or
+    pg_catalog.C, which it reads as c or posix -- is a collation a user created, which may be
+    case-insensitive (PostgreSQL 16 refuses an unquoted C where no collation c exists)."""
+    from dsql_migrator.core.converter import collation_name_changes_behaviour
+
+    if is_postgres:
+        if isinstance(collation, exp.Column) and collation.table:
+            schema = collation.args.get("table")
+            if collation.args.get("db") or _pg_name(schema) != "pg_catalog":
+                # A collation of another schema: never one of PostgreSQL's own.
+                return collation_name_changes_behaviour(
+                    collation.sql(dialect=_POSTGRES), is_postgres=True
+                )
+            collation = collation.this
+        if _pg_name(collation) in _PG_C_COLLATIONS:
+            return False
+        return collation_name_changes_behaviour(collation.name, is_postgres=True)
     if isinstance(collation, exp.Column) and collation.table:
         if collation.table.lower() != "pg_catalog" or collation.args.get("db"):
-            return collation.sql(dialect=_POSTGRES)
-    return collation.name
+            return collation_name_changes_behaviour(
+                collation.sql(dialect=_POSTGRES), is_postgres=False
+            )
+        collation = collation.this
+    return collation_name_changes_behaviour(collation.name, is_postgres=False)
+
+
+def _pg_name(name: Optional[exp.Expression]) -> str:
+    """The name PostgreSQL reads for ``name`` (an identifier, or a bare word sqlglot read as
+    a variable): a quoted one as written, an unquoted one folded to lower case."""
+    if name is None:
+        return ""
+    if isinstance(name, exp.Identifier) and name.quoted:
+        return name.name
+    return pg_fold_unquoted(name.name)
 
 
 # An index name with a schema (CREATE INDEX s.ix ON ...), which sqlglot read as another
@@ -6352,6 +6994,11 @@ _QUALIFIED_INDEX_NAME = (
 )
 
 
+# Said with ASC / DESC left out when a DESC key that sorted its NULLs last (PostgreSQL's DESC
+# NULLS LAST, MySQL's DESC) is written NULLS FIRST, the order its btree read backward gives.
+_NULLS_TURNED = " (a DESC NULLS LAST key is written NULLS FIRST)"
+
+
 def _index_async_note(
     *,
     added: bool,
@@ -6359,11 +7006,13 @@ def _index_async_note(
     unique: bool,
     mixed_directions: bool = False,
     builds: bool = True,
+    nulls_turned: bool = False,
 ) -> QueryWarning:
     """The one Automatic note on the CREATE INDEXes of a statement written CREATE INDEX ASYNC:
     ASYNC ``added``, the parts ``removed`` (their labels, each once, in the order
     ``_INDEX_LEFT_OUT`` gives) -- ASC / DESC told apart when a key list had ``mixed_directions``,
-    which an index of ascending keys no longer serves in index order -- how the build runs
+    which an index of ascending keys no longer serves in index order, and with a clause when
+    ``nulls_turned`` wrote a DESC NULLS LAST key NULLS FIRST -- how the build runs
     unless no index of it ``builds`` (Aurora DSQL refuses each when the statement runs), and --
     for a UNIQUE index ASYNC was added to -- that a duplicate fails the build, not the
     statement (LIVE: the job fails)."""
@@ -6374,8 +7023,11 @@ def _index_async_note(
         )
     listed = sorted(set(removed), key=_INDEX_LEFT_OUT.index)
     mixed_directions = mixed_directions and "ASC / DESC" in listed
+    turned = _NULLS_TURNED if nulls_turned else ""
     if mixed_directions:
         listed.remove("ASC / DESC")
+    elif turned and "ASC / DESC" in listed:
+        listed[listed.index("ASC / DESC")] += turned
     if listed:
         them = "it" if len(listed) == 1 else "them"
         sentences.append(
@@ -6384,8 +7036,8 @@ def _index_async_note(
         )
     if mixed_directions:
         sentences.append(
-            f"ASC / DESC is left out{' too' if listed else ''}: Aurora DSQL refuses it and "
-            "builds every key ascending, so an ORDER BY that mixes directions as the source "
+            f"ASC / DESC is left out{' too' if listed else ''}{turned}: Aurora DSQL refuses it "
+            "and builds every key ascending, so an ORDER BY that mixes directions as the source "
             "index's keys did is no longer served in index order, and needs a sort."
         )
     if not builds:
@@ -6488,6 +7140,7 @@ class QueryConverter:
         column_types: "Sequence[tuple[str, Sequence[tuple[str, str]]]]" = (),
         column_names: "Sequence[tuple[str, Sequence[str]]]" = (),
         server_settings: "Optional[Mapping[str, str]]" = None,
+        edited_column_types: "Sequence[tuple[str, Sequence[tuple[str, str]]]]" = (),
     ) -> None:
         self._source_type = source_type
         # The Evaluation inventory's column types (table_type_index entries), so a MySQL
@@ -6500,6 +7153,10 @@ class QueryConverter:
         # The source's server settings Evaluation read (SourceInventory.server_settings), so
         # a MySQL SET time_zone = SYSTEM / DEFAULT is written as the zone it names there.
         self._server_settings = dict(server_settings or {})
+        # The column types of each table Schema Conversion's edit changed, as the edit gives
+        # them (ui.query_playground.edited_column_types), so a CREATE INDEX key is judged by
+        # the type the column has on Aurora DSQL, not its source type.
+        self._edited_column_types = tuple(edited_column_types)
 
     @property
     def _is_postgres(self) -> bool:
@@ -6561,11 +7218,20 @@ class QueryConverter:
         # Aurora DSQL's CREATE INDEX ASYNC, parsed without its ASYNC, which sqlglot reads as
         # the index's name, and written after the render in every CREATE INDEX statement, the
         # only form Aurora DSQL takes; and without the parts sqlglot cannot read that Aurora
-        # DSQL refuses (CONCURRENTLY, MySQL's USING BTREE, ALGORITHM / LOCK, ...).
-        source, async_index = _async_index_flags(sql, read, is_postgres=self._is_postgres)
+        # DSQL refuses (CONCURRENTLY, MySQL's USING BTREE, ALGORITHM / LOCK, ...). Not one in a
+        # stored program's body, which keeps only an ASYNC it had, nor one after a program
+        # whose body's end the converter could not tell, which is parsed as a stand-in and
+        # written again as the source wrote it (_without_unread_indexes): each statement's
+        # place, in the order of the flags.
+        mysql = not self._is_postgres
+        source, unread_indexes = _without_unread_indexes(sql, read, mysql=mysql)
+        source, async_flags = _async_index_flags(source, read, is_postgres=self._is_postgres)
+        sql_tokens = _tokenized(sql, read) if async_flags else []
+        places = [place for *_statement, place in _index_statements(sql_tokens, mysql=mysql)]
         source, index_parts = _without_refused_index_parts(
             source, read, is_postgres=self._is_postgres
         )
+        async_index = [flag for flag, place in zip(async_flags, places) if place == _TOP]
         if index_parts.qualified:
             return self._manual_review(
                 sql, CODE_INDEX_FORM, _QUALIFIED_INDEX_NAME, statement_kind=StatementKind.DDL
@@ -6611,6 +7277,9 @@ class QueryConverter:
                 CODE_PARSE_ERROR,
                 "The SQL parsed to an empty statement; flag for manual review.",
             )
+        # Which statements are a stored program's, read from the SQL (sqlglot's tree does not
+        # tell): the CREATE INDEX rewrite and the MySQL commands' notes go by it.
+        _mark_statement_places(tree, parsed, read, mysql=mysql)
 
         # Classify BEFORE the in-place ON CONFLICT rewrite so the kind reflects
         # the source statement (the rewrite does not change the verb anyway).
@@ -6738,8 +7407,12 @@ class QueryConverter:
             tree,
             is_postgres=self._is_postgres,
             named_concurrently=index_parts.named_concurrently,
+            column_types=self._column_types,
+            edited_column_types=self._edited_column_types,
         )
         warnings.extend(index_rewrite.notes)
+        if _UNREAD in places:
+            warnings.extend(_unread_index_notes(sql_tokens, mysql=mysql))
         if index_parts.prefixes:
             from dsql_migrator.core.converter import _prefix_index_message
 
@@ -6779,10 +7452,14 @@ class QueryConverter:
                 f"manual review: {sqlglot_error_text(exc)}",
                 statement_kind=statement_kind,
             )
-        if async_index:
-            written = _with_nulls_distinct(converted_sql, index_parts.nulls, read)
+        if async_flags:
+            taken = [place == _TOP for place in places]
+            written = _with_nulls_distinct(converted_sql, index_parts.nulls, read, taken)
             if written is not None:
-                written = _with_async_index(written, [True] * len(async_index), read)
+                # ASYNC in each top-level CREATE INDEX; one in a body keeps its own.
+                written = _with_async_index(
+                    written, [its or flag for its, flag in zip(taken, async_flags)], read
+                )
             if written is None:  # never silently a CREATE INDEX without its ASYNC
                 return self._manual_review(
                     sql,
@@ -6802,7 +7479,18 @@ class QueryConverter:
                     ),
                     mixed_directions=index_rewrite.mixed_directions,
                     builds=index_rewrite.refused < len(async_index),
+                    nulls_turned=index_rewrite.nulls_turned,
                 ))
+        written = _with_unread_indexes(converted_sql, places, unread_indexes, read)
+        if written is None:  # never a stand-in where the source's statement was
+            return self._manual_review(
+                sql,
+                CODE_RENDER_ERROR,
+                "The converted SQL does not have the source's CREATE INDEX statements; flag for "
+                "manual review, and write them for Aurora DSQL by hand.",
+                statement_kind=statement_kind,
+            )
+        converted_sql = written
 
         return QueryConversionResult(
             original_sql=sql,

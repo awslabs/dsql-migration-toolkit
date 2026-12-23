@@ -5745,13 +5745,12 @@ def collation_changes_behaviour(column: ColumnDef, *, is_postgres: bool) -> bool
 
 def collation_name_changes_behaviour(collation: Optional[str], *, is_postgres: bool) -> bool:
     """:func:`collation_changes_behaviour` for a collation's name: a MySQL ``_ci`` one, any
-    PostgreSQL one but ``default``, ``C`` and ``POSIX`` (which the enricher leaves out of a
-    column's). The Query Converter judges an index key's ``COLLATE`` by it."""
+    PostgreSQL one. The enricher leaves ``default``, ``C`` and ``POSIX`` out of a column's,
+    by their exact names; the Query Converter judges an index key's ``COLLATE`` by this after
+    leaving the same three out itself."""
     if not collation:
         return False
-    if is_postgres:
-        return collation.strip().upper() not in ("DEFAULT", "C", "POSIX")
-    return collation.strip().lower().endswith("_ci")
+    return is_postgres or collation.strip().lower().endswith("_ci")
 
 
 def _collation_warning(table: TableDef) -> Optional[ConversionWarning]:
