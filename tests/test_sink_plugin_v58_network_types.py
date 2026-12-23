@@ -27,14 +27,20 @@ def _flat(text: str) -> str:
     return " ".join(text.replace("#", " ").split())
 
 
-def test_the_bundled_sink_plugin_is_v58() -> None:
-    assert s3_provision.PLUGIN_VERSION == "v58"
+def test_the_bundled_sink_plugin_streams_network_types() -> None:
+    # v59 (the column a 22001 / 22003 refused) moved past v58; the bundled plugin still
+    # streams these columns.
+    from dsql_migrator.core.cdc import plugin_streams_network_types
+
+    assert plugin_streams_network_types(s3_provision.PLUGIN_VERSION)
 
 
 def test_the_plugin_history_records_v58() -> None:
     source = pathlib.Path(s3_provision.__file__).read_text(encoding="utf-8")
     history = _flat(source)
-    note = history.split("v58 (network-address types):", 1)[1].split('PLUGIN_VERSION = "v58"', 1)[0]
+    note = history.split("v58 (network-address types):", 1)[1].split(
+        "v59 (the column a 22001 / 22003 refused):", 1
+    )[0]
     for fact in (
         "a string for an inet, cidr, macaddr or macaddr8 column is bound untyped "
         "(setObject(i, s, Types.OTHER))",

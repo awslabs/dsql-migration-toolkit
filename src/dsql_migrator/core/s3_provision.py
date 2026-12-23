@@ -1003,7 +1003,31 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   the watermark; the PostgreSQL slot is recreated). Only a stack that streams a native network
 #   column needs it: a MySQL migration, or a PostgreSQL table whose network columns are text on
 #   the target, streams the same on any plugin.
-PLUGIN_VERSION = "v58"
+# v59 (the column a 22001 / 22003 refused): the sink ZIP's CONTENT changed --
+#   * a row Aurora DSQL refuses with 22003 ("numeric field overflow", "integer out of range")
+#     or 22001 ("value too long for type character varying(n)"), messages that name no column
+#     (and, with two such values in a row, report only the first), is dead-lettered with every
+#     column that cannot hold its value named right after the server's message and before
+#     " | pk:", in the Full Load's note format (core/value_range.py unfit_column_note:
+#     [column: "amount" numeric(18,6)]), which core/cdc_dlq.value_fit_columns_from_reason reads
+#     so the schema-drift banner lists the column and its type. The rules are a Java port of
+#     core/value_range.py (ValueRange; the shared verdict table is
+#     tests/fixtures/value_range_contract.tsv). The column types come from a new
+#     information_schema.columns read (ValueRange.CATALOG_SQL, with character_maximum_length)
+#     that runs only on that dead-letter path, after the row's rollback: once per table per 10
+#     minutes, in one attempt that fails open (no note; never retried, never a redelivery). A
+#     note-shaped server message is defused first, as the Full Load does. A delete, any other
+#     SQLSTATE and a named column whose name holds a '|' get no note.
+#   No config key, template property or Start CDC change; the steady-state write path, the
+#   value-fit read (ValueFit.CATALOG_SQL), the worker configuration, connector properties,
+#   Debezium ZIPs, seeder Lambda and the sink's version() string are unchanged (the bump renames
+#   only the CustomPlugins and the worker configurations). Only the text of a 22001 / 22003
+#   dead letter changes, so a stack deployed with v58 streams the same, and the CDC step's
+#   older-plugin notice is info-tone for it (core.cdc BUNDLED_WRITES_MIN_PLUGIN_VERSION).
+#   Bumped because the ZIP changed; picking up v59 is optional and needs Delete + Deploy CDC
+#   infrastructure (Start CDC does not re-register the plugin), which also restarts the stream
+#   from its start point (MySQL re-reads from the watermark; the PostgreSQL slot is recreated).
+PLUGIN_VERSION = "v59"
 
 
 class S3ProvisionError(RuntimeError):

@@ -295,15 +295,15 @@ def defuse_column_notes(text: object) -> str:
     return _SERVER_MARKER.sub(r"(\1: ", str(text or ""))
 
 
-def _column_notes(text: str) -> "list[tuple[int, int, list[str]]]":
-    """``(start, end, names)`` of each well-formed note in ``text`` that ends its reason --
-    the text, or one of its ``"; "``-joined parts -- as the importer writes it."""
-    notes: list[tuple[int, int, list[str]]] = []
+def _column_notes(text: str) -> "list[tuple[int, int, list[tuple[str, str]]]]":
+    """``(start, end, (name, type) pairs)`` of each well-formed note in ``text`` that ends its
+    reason -- the text, or one of its ``"; "``-joined parts -- as the importer writes it."""
+    notes: list[tuple[int, int, list[tuple[str, str]]]] = []
     at = 0
     while (marker := _NOTE_MARKER.search(text, at)) is not None:
         pos, names = marker.end(), []
         while (item := _NOTE_ITEM.match(text, pos)) is not None:
-            names.append(item.group(1).replace('""', '"'))
+            names.append((item.group(1).replace('""', '"'), item.group(2)))
             pos = item.end()
             if not text.startswith(", ", pos):
                 break
@@ -329,8 +329,23 @@ def columns_from_reason(text: object) -> "tuple[str, ...]":
     """
     names: list[str] = []
     for _start, _end, found in _column_notes(str(text or "")):
-        names.extend(name for name in found if name not in names)
+        names.extend(name for name, _type in found if name not in names)
     return tuple(names)
+
+
+def unfit_columns_from_reason(text: object) -> "tuple[tuple[str, str], ...]":
+    """``(column, type)`` of each column a reason's notes name, in order, each column once.
+    Pure. ``()`` when it names none.
+
+    The CDC sink (plugin v59) writes the same note after Aurora DSQL's own 22001 / 22003
+    message, so the CDC dead-letter reader takes the type from it as well.
+    """
+    pairs: list[tuple[str, str]] = []
+    for _start, _end, found in _column_notes(str(text or "")):
+        for name, type_sql in found:
+            if all(name != seen for seen, _type in pairs):
+                pairs.append((name, type_sql))
+    return tuple(pairs)
 
 
 def without_column_notes(text: object) -> str:
@@ -355,5 +370,6 @@ __all__ = [
     "defuse_column_notes",
     "unfit_column_note",
     "unfit_columns",
+    "unfit_columns_from_reason",
     "without_column_notes",
 ]

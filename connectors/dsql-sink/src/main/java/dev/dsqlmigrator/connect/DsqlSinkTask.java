@@ -124,6 +124,12 @@ import software.amazon.awssdk.services.cloudwatch.model.StandardUnit;
  * 42883 on a key compare). A {@code text} column (the type the tool gave them before v0.1.592),
  * a MySQL table, or a table whose column types could not be read binds exactly as before.
  *
+ * <p><b>The column a 22001 / 22003 refused (plugin v59).</b> Aurora DSQL's "value too long for
+ * type character varying(n)", "numeric field overflow" and "integer out of range" name no column.
+ * Once such a row is dead-lettered, its reason names every column that cannot hold its value
+ * ({@link #unfitColumnNote}, judged by {@link ValueRange} from one catalog read per table, in one
+ * attempt that fails open). Nothing changes on the write path.
+ *
  * <p><b>Drift cool-down (per table).</b> A source DDL the target lacks (an added column, a
  * changed type or key, a dropped table), or a value sent for a column the target generates,
  * makes DSQL reject EVERY upsert of that one table, so without memory each chunk holding one
@@ -211,6 +217,15 @@ public class DsqlSinkTask extends SinkTask {
       new ValueFit.TargetTypeCache(this::readTargetTypes);
   // Tables whose unreadable column types were already WARNed about on this task (once each).
   private final Set<String> catalogWarned = new HashSet<>();
+
+  // What each column of a table can hold (ValueRange), read only for a row Aurora DSQL refused
+  // with 22001 / 22003, so its dead letter names the column (unfitColumnNote): one read per
+  // table per ValueFit.TTL_NANOS (ValueFit.UNKNOWN_RETRY_NANOS when it could not be read),
+  // dropped with targetTypes. Never read in the steady state. In memory, per task.
+  private record ColumnRanges(
+      Map<String, ValueRange.ColumnRange> ranges, long loadedAt, long lifeNanos) {}
+
+  private final Map<String, ColumnRanges> columnRanges = new HashMap<>();
 
   // Re-keyed tables whose records are keyed on the SOURCE primary key (target.key.columns):
   // {schema.table: the Aurora DSQL composite primary-key columns}. Empty = every record is
@@ -1732,6 +1747,118 @@ public class DsqlSinkTask extends SinkTask {
   }
 
   /**
+   * What a {@code 22001} or {@code 22003} rejection of {@code event}'s own statement adds to its
+   * dead-letter reason: every column whose value its Aurora DSQL column cannot hold, with its
+   * type ({@link ValueRange#note}: {@code  [column: "amount" numeric(18,6)]}), or {@code ""}.
+   * Aurora DSQL's "numeric field overflow", "integer out of range" and "value too long for type
+   * character varying(n)" never name the column, and name only the first of several (measured
+   * live). Names and types only, never a value (Property 7). Package-private for tests.
+   *
+   * <p>Runs only for a row Aurora DSQL already refused, after its transaction was rolled back:
+   * the table's column ranges are read once per table ({@link #columnRanges}), in ONE attempt
+   * that fails open -- an unreadable catalog names no column, and is never retried here nor
+   * turned into a redelivery. {@code ""} for a delete, any other SQLSTATE, a value no rule
+   * proves out of range, and a named column holding a {@code '|'} (the reason's section
+   * separator, which the control plane splits on).
+   */
+  String unfitColumnNote(ChangeEvent event, String sqlState) {
+    if (event.isDelete()
+        || !(ValueRange.OUT_OF_RANGE_SQLSTATE.equals(sqlState)
+            || ValueRange.TOO_LONG_SQLSTATE.equals(sqlState))) {
+      return "";
+    }
+    try {
+      Map<String, ValueRange.ColumnRange> ranges = columnRanges(event.table());
+      if (ranges.isEmpty()) {
+        return "";
+      }
+      List<ValueRange.Unfit> unfit = ValueRange.unfitColumns(event, ranges, sqlState);
+      for (ValueRange.Unfit u : unfit) {
+        if (u.column().indexOf('|') >= 0) {
+          return "";
+        }
+      }
+      return ValueRange.note(unfit);
+    } catch (RuntimeException e) {
+      return ""; // naming the column must never cost the dead letter
+    }
+  }
+
+  /**
+   * The column ranges of {@code table}, from this task's cache or read once
+   * ({@link #readColumnRanges}); empty when they are unknown. Read again after
+   * {@link ValueFit#TTL_NANOS}, or {@link ValueFit#UNKNOWN_RETRY_NANOS} after a failed read.
+   */
+  private Map<String, ValueRange.ColumnRange> columnRanges(String table) {
+    long now = nanoTime();
+    ColumnRanges entry = columnRanges.get(table);
+    if (entry != null && now - entry.loadedAt() < entry.lifeNanos()) {
+      return entry.ranges();
+    }
+    Map<String, ValueRange.ColumnRange> loaded = readColumnRanges(table);
+    ColumnRanges fresh =
+        loaded == null
+            ? new ColumnRanges(Map.of(), now, ValueFit.UNKNOWN_RETRY_NANOS)
+            : new ColumnRanges(Map.copyOf(loaded), now, ValueFit.TTL_NANOS);
+    columnRanges.put(table, fresh);
+    return fresh.ranges();
+  }
+
+  /**
+   * ONE attempt at {@link #loadColumnRanges} for a {@code schema.table} target, or {@code null}
+   * when it fails or the table is not visible. No {@link OccRetry} and no
+   * {@link RetriableException}: this is a dead letter's annotation, so any failure -- a
+   * transient one included -- rolls back and names no column (the next write reconnects as
+   * usual). SQLSTATE only in the DEBUG line (Property 7).
+   */
+  private Map<String, ValueRange.ColumnRange> readColumnRanges(String table) {
+    String[] key = ValueFit.catalogKey(table);
+    if (key == null) {
+      return null;
+    }
+    try {
+      return loadColumnRanges(key[0], key[1]);
+    } catch (SQLException | RuntimeException e) {
+      rollbackQuietly();
+      log.debug(
+          "Column ranges of table {} could not be read; its dead letter names no column "
+              + "(sqlstate={})",
+          table,
+          e instanceof SQLException s ? s.getSQLState() : null);
+      return null;
+    }
+  }
+
+  /**
+   * One bounded {@code information_schema.columns} read ({@link ValueRange#CATALOG_SQL}) of
+   * what each column of one table can hold, committed at once. Returns {@code null} when the
+   * table is not visible (0 rows). Package-private and overridable: the offline test seam.
+   */
+  Map<String, ValueRange.ColumnRange> loadColumnRanges(String schema, String table)
+      throws SQLException {
+    Connection conn = connection();
+    Map<String, ValueRange.ColumnRange> out = new HashMap<>();
+    int rows = 0;
+    try (PreparedStatement ps = conn.prepareStatement(ValueRange.CATALOG_SQL)) {
+      ps.setString(1, schema);
+      ps.setString(2, table);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          rows++;
+          ValueRange.ColumnRange range =
+              ValueRange.ColumnRange.of(
+                  rs.getString(2), intOrNull(rs, 3), intOrNull(rs, 4), intOrNull(rs, 5));
+          if (range != null) {
+            out.put(rs.getString(1), range);
+          }
+        }
+      }
+    }
+    conn.commit(); // end the read transaction: the next write starts its own
+    return rows == 0 ? null : out;
+  }
+
+  /**
    * The value-free reason to refuse {@code event} because its target column would change one
    * of its numbers, or {@code null} (the common case). Package-private for tests.
    *
@@ -2387,6 +2514,7 @@ public class DsqlSinkTask extends SinkTask {
     if (ValueFit.invalidatesTargetTypes(cause.getSQLState())) {
       targetTypes.invalidate(event.table());
       sourceKeyIndex.invalidate(event.table());
+      columnRanges.remove(event.table());
     }
     // A structural rejection: apply this table's later rows one per transaction for a while,
     // instead of failing and replaying every chunk that holds one (see applyBatch).
@@ -2406,9 +2534,13 @@ public class DsqlSinkTask extends SinkTask {
     // type-converted and covers the delete before-image fallback where the record
     // key is empty.
     String pk = pkSuffix(formatPk(event.pkColumns(), event.pkValues()));
-    String message = safeCauseMessage(cause);
+    // The server's words can echo a source value (22P02 quotes it): one shaped like the column
+    // note must not read as one.
+    String message = ValueRange.defuse(safeCauseMessage(cause));
     // Aurora DSQL's per-value limit names only the TYPE: name the column when the row shows it.
     message += valueLimitNote(event, state, message);
+    // Its 22001 / 22003 name no column at all: name each one that cannot hold its value.
+    message += unfitColumnNote(event, state);
     String op = opSuffix(event);
     String reason = sql == null ? message + pk + op : message + pk + op + " | sql: " + sql;
     quarantine(record, cause, sqlStateTag(cause) + reason);

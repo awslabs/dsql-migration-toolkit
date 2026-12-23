@@ -2665,7 +2665,8 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
 
     Each group also carries its distinct normalized ``codes`` and the value-free names its
     reasons give (at most :data:`_VALUE_FIT_COLUMN_LIMIT`, first-seen order): a value-fit
-    refusal's ``"<column> <type>"``, the column a NULL-sent 23502 named, the column a 23502
+    refusal's ``"<column> <type>"`` (and each one the column note of a 22001 / 22003 names,
+    sink plugin v59+), the column a NULL-sent 23502 named, the column a 23502
     proves was not sent, a 23514's constraint, the unique index a 23505 names. Other kinds
     carry none.
 
@@ -2684,7 +2685,7 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
     )
     from dsql_migrator.core.cdc_dlq import (
         check_constraint_from_reason,
-        value_fit_column_from_reason,
+        value_fit_columns_from_reason,
     )
     from dsql_migrator.core.models import SchemaDriftSummary
 
@@ -2726,7 +2727,11 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
             continue  # the per-group cap is reached: no more parsing for this group
         name = None
         if kind is SchemaDriftKind.VALUE_DOES_NOT_FIT:
-            name = value_fit_column_from_reason(message)
+            # The sink's own refusal names one column; Aurora DSQL's 22001 / 22003 (sink
+            # plugin v59+) every column that cannot hold its value.
+            for named in value_fit_columns_from_reason(message):
+                if named not in seen and len(seen) < _VALUE_FIT_COLUMN_LIMIT:
+                    seen.append(named)
         elif kind in (SchemaDriftKind.DROP_COLUMN, SchemaDriftKind.NULLABILITY_CHANGE):
             column, sent = not_null_evidence(message)
             # A drop-column group names the column only when the record PROVES it was not
