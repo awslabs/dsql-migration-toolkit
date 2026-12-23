@@ -2669,7 +2669,9 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
     sink plugin v59+), the column a NULL-sent 23502 named, the column a 23502
     proves was not sent, a 23514's constraint, the unique index a 23505 names. Other kinds
     carry none. A value-fit group also keeps apart the names the sink's own refusals gave
-    (``sink_columns``, under a cap of its own of the same size), which its "why" is chosen by.
+    (``sink_columns``, under a cap of its own of the same size), which its "why" is chosen by;
+    its ``columns`` list those first and fill the rest of the cap with the notes' names, so
+    the column a TIME "why" speaks of is always among the ones the banner shows.
 
     INCREMENTAL: the CDC poll and the AI tool call this every few seconds over an uncapped,
     append-only log, so the fold is memoized on ``migration_state._cdc_drift_summary_cache``
@@ -2730,7 +2732,8 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
         if kind is SchemaDriftKind.VALUE_DOES_NOT_FIT:
             # The sink's own refusal names one column; Aurora DSQL's 22001 / 22003 (sink
             # plugin v59+) every column that cannot hold its value. The sink's are also kept
-            # apart, under their own cap: the group's "why" is chosen by them alone.
+            # apart, under their own cap: the group's "why" is chosen by them alone, and they
+            # are listed ahead of the notes' names (below), so notes never push them out.
             own = sink_names.setdefault(key, [])
             if len(seen) >= _VALUE_FIT_COLUMN_LIMIT and len(own) >= _VALUE_FIT_COLUMN_LIMIT:
                 continue  # both caps are reached: no more parsing for this group
@@ -2761,7 +2764,9 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
             table=table,
             kind=kind,
             count=count,
-            columns=list(names.get((table, kind), ())),
+            columns=_listed_names(
+                names.get((table, kind), ()), sink_names.get((table, kind), ())
+            ),
             codes=sorted(codes.get((table, kind), ())),
             sink_columns=list(sink_names.get((table, kind), ())),
         )
@@ -2778,6 +2783,15 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
 
 # How many value-free names (a "<column> <type>", a column, a constraint) one group names.
 _VALUE_FIT_COLUMN_LIMIT = 6
+
+
+def _listed_names(names, sink_names) -> list:
+    """The names a group lists: the sink's own value-fit refusals first (only a value-fit
+    group has any), then the other names in first-seen order, each once, at most
+    :data:`_VALUE_FIT_COLUMN_LIMIT`. ``names`` holds the first names of either source up to
+    the cap, so it always holds enough of the others to fill the slots the sink's leave."""
+    own = list(sink_names)
+    return (own + [name for name in names if name not in own])[:_VALUE_FIT_COLUMN_LIMIT]
 
 
 # How long between two logged applied-rows roll-ups. The CDC status poll runs every few

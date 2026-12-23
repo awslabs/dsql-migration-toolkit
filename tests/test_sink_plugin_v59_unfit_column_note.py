@@ -219,15 +219,67 @@ def test_a_note_beside_the_sinks_time_refusal_keeps_the_time_explanation(monkeyp
     assert not fix._drift_why(fit, is_pg=False).startswith(fix._VALUE_FIT_TIME_WHY)
     assert fix._value_fit_remap([fit])
 
-    # Six names from notes first do not crowd out the sink's own refusal.
+    # Six names from notes first do not crowd out the sink's own refusal: it is listed first.
     many = ", ".join(f'"c{i}" integer' for i in range(6))
     crowded = _summary(
         monkeypatch, [f"sqlstate=22003 integer out of range [columns: {many}]", _TIME_REFUSAL]
     )
     fit = crowded[("shop.orders", "value-does-not-fit")]
-    assert fit.columns == [f"c{i} integer" for i in range(6)]
+    assert fit.columns == ["dur time"] + [f"c{i} integer" for i in range(5)]
     assert fit.sink_columns == ["dur time"]
     assert fix._drift_why(fit, is_pg=False) == fix._VALUE_FIT_TIME_WHY + fix._VALUE_FIT_SERVER_ALSO
+
+
+_TIME6_REFUSAL = _TIME_REFUSAL.replace("'dur' of type time:", "'d' of type time(6):")
+
+
+def test_the_banner_lists_the_sinks_time_refusal_after_six_note_columns(monkeypatch) -> None:
+    """FAILS WITHOUT THE FIX: the banner's list held the notes' names and the sink's own
+    refusals first come first served under one cap of six, while the "why" is chosen by the
+    sink's alone. Six note columns before a TIME refusal pushed the TIME column out, so the
+    banner said to give "the column" the interval type and listed only integer columns. The
+    sink's names are listed first, the notes' fill the rest, each once, at most six."""
+    from dsql_migrator.ui.data_migration import _cdc_drift_fix as fix
+    from dsql_migrator.ui.data_migration import _cdc_monitoring as cm
+    from dsql_migrator.ui.data_migration import _cdc_status
+    from dsql_migrator.ui.data_migration._models import MigrationType
+    from tests.test_cdc_dlq import _BannerUi
+
+    limit = _cdc_status._VALUE_FIT_COLUMN_LIMIT
+    reasons = [
+        f'sqlstate=22003 integer out of range [column: "n{i}" integer] | pk: id={i} | op: c'
+        for i in range(limit)
+    ]
+    # A note naming the TIME column too, and the TIME refusal twice: each name once.
+    reasons.append(
+        'sqlstate=22003 integer out of range [columns: "n0" integer, "d" time(6)] | pk: id=8'
+    )
+    reasons += [_TIME6_REFUSAL, _TIME6_REFUSAL]
+    groups = _summary(monkeypatch, reasons)
+    fit = groups[("shop.orders", "value-does-not-fit")]
+    assert fit.sink_columns == ["d time(6)"]
+    assert fit.columns == ["d time(6)"] + [f"n{i} integer" for i in range(limit - 1)]
+    why = fix._drift_why(fit, is_pg=False)
+    assert why == fix._VALUE_FIT_TIME_WHY + fix._VALUE_FIT_SERVER_ALSO
+
+    ui = _BannerUi()
+    cm._render_cdc_schema_drift_banner(
+        ui, SimpleNamespace(schema_drift=list(groups.values())), session=None,
+        migration_type=MigrationType.FULL_LOAD_AND_CDC, migration_state=None,
+    )
+    line = next(t for t in ui.texts if t.startswith("shop.orders: "))
+    assert "give the column the interval type" in line
+    assert "(d time(6), n0 integer, " in line
+    assert "n5 integer" not in line
+
+    # The sink's own refusals fill every slot: no note name is listed.
+    others = [
+        _TIME_REFUSAL.replace("'dur' of type time:", f"'t{i}' of type time:")
+        for i in range(limit + 1)
+    ]
+    full = _summary(monkeypatch, reasons[:limit] + others)
+    fit = full[("shop.orders", "value-does-not-fit")]
+    assert fit.columns == fit.sink_columns == [f"t{i} time" for i in range(limit)]
 
 
 def test_the_banner_lists_the_column_and_its_type(monkeypatch) -> None:
