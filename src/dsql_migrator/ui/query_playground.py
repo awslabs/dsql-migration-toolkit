@@ -144,6 +144,7 @@ _WARNING_HEADERS: dict[str, str] = {
     "COLUMN_TYPE": "Column type to review",
     "MYSQL_ONLY_DDL": "MySQL-only DDL",
     "ALTER_COLUMN": "Column change with no Aurora DSQL form",
+    "ADD_CONSTRAINT": "Constraint Aurora DSQL adds another way",
     "TEST_AS_WRITTEN": "Testable on the target as written",
 }
 

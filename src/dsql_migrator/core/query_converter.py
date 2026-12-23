@@ -58,9 +58,13 @@ What it does:
   Conversion writes it, with that step's note where it gives one (MySQL's unsigned and
   3-byte integers, YEAR, BIT, ENUM, ... -- sqlglot wrote them under its own type names, which
   Aurora DSQL refuses; a PostgreSQL array column, which Aurora DSQL has no column type for,
-  is jsonb). A MySQL-only clause is left out where it has no meaning on Aurora DSQL (ENGINE,
-  CHARSET, storage options) and flagged where it does (an index inside the table, ON UPDATE,
-  MODIFY COLUMN; see :func:`_rewrite_mysql_ddl` and :func:`_rewrite_pg_ddl`).
+  is jsonb). Only a table's column: a function's parameter or a SELECT's column definition
+  list keeps its array, a value Aurora DSQL supports. A MySQL-only clause is left out where
+  it has no meaning on Aurora DSQL (ENGINE, CHARSET, storage options) and flagged where it
+  does (an index inside the table, ON UPDATE, MODIFY COLUMN; see :func:`_rewrite_mysql_ddl`
+  and :func:`_rewrite_pg_ddl`). ALTER TABLE takes what Aurora DSQL's takes: an ADD COLUMN's
+  constraint (NOT NULL, DEFAULT, ...) is flagged, and an ADD CONSTRAINT's CHECK or FOREIGN
+  KEY is written NOT VALID (see :func:`_add_constraint_warnings`).
 - **No silent data loss** (Requirement 4.3 / Property 6): unparseable SQL, or an
   idiom that cannot be converted losslessly (such as ``ON DUPLICATE KEY UPDATE``
   whose conflict target columns are unknown), is never silently dropped. It is
@@ -147,11 +151,15 @@ class StatementKind(str, Enum):
     OTHER = "OTHER"
 
 
-# sqlglot expression types that represent data-mutating DML and schema DDL.
+# sqlglot expression types that represent data-mutating DML and schema DDL. A MERGE writes
+# too, and its WHEN MATCHED THEN DELETE is no Delete node: without it here, a MERGE whose
+# USING is a subquery or a CTE read as a SELECT (it holds one), and Test on target's EXPLAIN
+# ANALYZE ran its DELETE.
 _DML_TYPES: tuple[type[exp.Expression], ...] = (
     exp.Insert,
     exp.Update,
     exp.Delete,
+    exp.Merge,
 )
 _DDL_TYPES: tuple[type[exp.Expression], ...] = (
     exp.Create,
@@ -309,8 +317,11 @@ CODE_COLUMN_TYPE = "COLUMN_TYPE"
 # UPDATE, a COLLATE, a statement the converter could read only as written.
 CODE_MYSQL_ONLY_DDL = "MYSQL_ONLY_DDL"
 # A column change Aurora DSQL's ALTER TABLE has no form for: MySQL's MODIFY / CHANGE COLUMN,
-# PostgreSQL's ALTER COLUMN ... TYPE.
+# PostgreSQL's ALTER COLUMN ... TYPE, an ADD COLUMN with a constraint (NOT NULL, DEFAULT, ...).
 CODE_ALTER_COLUMN = "ALTER_COLUMN"
+# ALTER TABLE ... ADD CONSTRAINT as Aurora DSQL takes it: a CHECK or FOREIGN KEY only NOT VALID
+# (added), a UNIQUE only over a unique index, a PRIMARY KEY only in CREATE TABLE.
+CODE_ADD_CONSTRAINT = "ADD_CONSTRAINT"
 # A PostgreSQL statement the converter could not read, which Test on target sends as written.
 # For information (Automatic), no action needed.
 CODE_TEST_AS_WRITTEN = "TEST_AS_WRITTEN"
@@ -876,9 +887,14 @@ _ZEROFILL_UNSIGNED = {
     _DT.DOUBLE: _DT.UDOUBLE,
 }
 _MYSQL_TEXT_KINDS = frozenset({_DT.TINYTEXT, _DT.TEXT, _DT.MEDIUMTEXT, _DT.LONGTEXT})
-# The written types of a MySQL integer an identity (a bigint on Aurora DSQL) holds every value
-# of: TINYINT to BIGINT, and the unsigned ones up to INT UNSIGNED.
-_IDENTITY_TARGETS = frozenset({_DT.TINYINT, _DT.SMALLINT, _DT.INT, _DT.BIGINT})
+# The MySQL integers an identity (a bigint on Aurora DSQL) holds every value of: TINYINT to
+# BIGINT, and the unsigned ones up to INT UNSIGNED -- Schema Conversion's
+# mysql_identity_is_lossless. Told from the source type, before the map: a TINYINT(1) key is
+# an integer, not the boolean the map makes of a TINYINT(1).
+_MYSQL_IDENTITY_KINDS = frozenset({
+    _DT.TINYINT, _DT.UTINYINT, _DT.SMALLINT, _DT.USMALLINT, _DT.MEDIUMINT, _DT.UMEDIUMINT,
+    _DT.INT, _DT.UINT, _DT.BIGINT,
+})
 # MySQL table options with no meaning on Aurora DSQL, left out: one storage engine, UTF-8 text,
 # and an online-DDL hint (ALGORITHM=, LOCK=). Any other option sqlglot reads as a plain
 # Property (KEY_BLOCK_SIZE=, STATS_PERSISTENT=, ...) is storage tuning too, and would be
@@ -941,19 +957,100 @@ def _mysql_target(kind: exp.DataType) -> "tuple[exp.DataType, Optional[str], tup
     return mapping.target, mapping.message, tuple(mapping.enum_values or ())
 
 
+def _column_place(column_def: exp.ColumnDef) -> str:
+    """Where a column definition stands: ``"table"`` in a CREATE TABLE, ``"add"`` an ALTER
+    TABLE's ADD COLUMN, ``"modify"`` MySQL's MODIFY / CHANGE COLUMN, ``""`` anywhere else --
+    a function's or procedure's parameter, its RETURNS TABLE column, a SELECT's column
+    definition list (``AS x(id int, tags text[])``). Only a table's column takes a column
+    type's rewrite and constraints: an array, say, is a value Aurora DSQL supports anywhere
+    else."""
+    parent = column_def.parent
+    if (
+        isinstance(parent, exp.Schema)
+        and isinstance(parent.parent, exp.Create)
+        and parent.arg_key == "this"
+        and str(parent.parent.args.get("kind") or "").upper() == "TABLE"
+    ):
+        return "table"
+    if isinstance(parent, exp.Alter) and column_def.arg_key == "actions":
+        return "add"
+    if isinstance(parent, exp.ModifyColumn):
+        return "modify"
+    return ""
+
+
+# What Aurora DSQL's ADD COLUMN does not take: it adds a column's name and type only.
+_ADD_COLUMN_REFUSED = (
+    exp.NotNullColumnConstraint,
+    exp.DefaultColumnConstraint,
+    exp.CheckColumnConstraint,
+    exp.PrimaryKeyColumnConstraint,
+    exp.UniqueColumnConstraint,
+    exp.Reference,
+    exp.GeneratedAsIdentityColumnConstraint,
+    exp.ComputedColumnConstraint,
+)
+_ADD_COLUMN_CONSTRAINT = (
+    "Aurora DSQL's ADD COLUMN takes the column's name and type only, so it refuses this "
+    "column's NOT NULL, DEFAULT, CHECK, key or generated value, left as written. Add the "
+    "column bare, then: a default with ALTER TABLE ... ALTER COLUMN ... SET DEFAULT ..., "
+    "which fills new rows (UPDATE the existing ones in batches of up to 3,000 rows per "
+    "transaction); a CHECK or FOREIGN KEY with ALTER TABLE ... ADD CONSTRAINT ... NOT VALID; "
+    "a UNIQUE with CREATE UNIQUE INDEX ASYNC. A NOT NULL, a PRIMARY KEY or an identity is "
+    "declared only in the table's CREATE TABLE."
+)
+
+
+def _is_null_default(kind: Optional[exp.Expression]) -> bool:
+    return isinstance(kind, exp.DefaultColumnConstraint) and isinstance(kind.this, exp.Null)
+
+
+def _add_column_constraints(column_def: exp.ColumnDef, notes: "dict[str, list[str]]") -> None:
+    """An ADD COLUMN's constraints, which Aurora DSQL's ADD COLUMN does not take, in place: a
+    ``NULL`` or ``DEFAULT NULL`` left out (a new column is NULL without either, as MySQL's
+    SHOW CREATE TABLE writes ``DEFAULT NULL`` on every nullable column), any other left as
+    written with a note on how to add it."""
+    kept, refused = [], False
+    for constraint in column_def.args.get("constraints") or ():
+        kind = constraint.args.get("kind")
+        if _is_null_default(kind) or (
+            isinstance(kind, exp.NotNullColumnConstraint) and kind.args.get("allow_null")
+        ):
+            continue
+        refused = refused or isinstance(kind, _ADD_COLUMN_REFUSED)
+        kept.append(constraint)
+    column_def.set("constraints", kept)
+    if refused:
+        notes.setdefault(_ADD_COLUMN_CONSTRAINT, []).append(column_def.name)
+
+
+# An ENUM that is no table's column (a function's parameter): text, with no CHECK to keep it
+# to the ENUM's values.
+_ENUM_OUTSIDE_A_TABLE = (
+    "An ENUM here is text: Aurora DSQL has no ENUM type, and a CHECK limits only a table's "
+    "column, so nothing keeps the value to the ENUM's list. It compares and sorts as text, "
+    "not in the ENUM's declaration order."
+)
+
+
 def _mysql_column_type(
     column_def: exp.ColumnDef,
     type_notes: "dict[str, list[str]]",
     ddl_notes: "dict[str, list[str]]",
 ) -> None:
     """One MySQL column's type written as Schema Conversion writes it, in place (its
-    :func:`~dsql_migrator.core.converter.map_data_type`), and the notes on it."""
+    :func:`~dsql_migrator.core.converter.map_data_type`), and the notes on it. What only a
+    table's column takes follows its place (:func:`_column_place`): an ENUM's CHECK and an
+    AUTO_INCREMENT's identity in CREATE TABLE, neither in an ADD COLUMN (which takes no
+    constraint) or a function's parameter."""
+    from dsql_migrator.core.cdc_schema_evolve import _ADDED_ENUM_WARNING
     from dsql_migrator.core.converter import _IDENTITY_CACHE_SIZE, _strip_column_collation
 
     kind = column_def.args.get("kind")
     if not isinstance(kind, exp.DataType):
         return
     name = column_def.name
+    place = _column_place(column_def)
     constraints = list(column_def.args.get("constraints") or [])
 
     def is_a(constraint: exp.Expression, cls: type) -> bool:
@@ -989,8 +1086,18 @@ def _mysql_column_type(
         ddl_notes.setdefault(collation, []).append(name)
     constraints = list(column_def.args.get("constraints") or [])
 
-    target, note, enum_values = _mysql_target(kind)
-    if enum_values:
+    # An identity, as Schema Conversion makes one: any integer but BIGINT UNSIGNED, told from
+    # the source type (a TINYINT(1) key is no boolean), in CREATE TABLE only.
+    identity = auto_increment and place != "add" and kind.this in _MYSQL_IDENTITY_KINDS
+    if identity:
+        target, note, enum_values = exp.DataType(this=_DT.BIGINT), None, ()
+    else:
+        target, note, enum_values = _mysql_target(kind)
+    if enum_values and place == "add":
+        note = _ADDED_ENUM_WARNING  # Schema Conversion's CHECK is a constraint ADD COLUMN refuses
+    elif enum_values and place == "":
+        note = _ENUM_OUTSIDE_A_TABLE
+    elif enum_values:
         check = exp.column(column_def.this.copy()).isin(
             *(exp.Literal.string(value) for value in enum_values)
         )
@@ -1002,8 +1109,7 @@ def _mysql_column_type(
 
     if auto_increment:
         constraints = [c for c in constraints if not is_a(c, exp.AutoIncrementColumnConstraint)]
-        if target.this in _IDENTITY_TARGETS:
-            target = exp.DataType(this=_DT.BIGINT)
+        if identity:
             constraints.insert(0, exp.ColumnConstraint(kind=exp.var(
                 f"GENERATED BY DEFAULT AS IDENTITY (CACHE {_IDENTITY_CACHE_SIZE})"
             )))
@@ -1014,6 +1120,15 @@ def _mysql_column_type(
                 "CACHE stated. With that cache the values are unique but not in insert order "
                 "across connections, and gaps appear; CACHE 1 keeps them closer to that order, "
                 "at a cost under concurrent inserts.",
+                [],
+            ).append(name)
+        elif place == "add":
+            ddl_notes.setdefault(
+                "AUTO_INCREMENT is left out: Aurora DSQL generates a value only through an "
+                "identity, which its ADD COLUMN does not take, so the new column's values are "
+                "the application's to supply. For a generated key, declare it BIGINT GENERATED "
+                f"BY DEFAULT AS IDENTITY (CACHE {_IDENTITY_CACHE_SIZE}) in the table's CREATE "
+                "TABLE, as Schema Conversion does.",
                 [],
             ).append(name)
         else:
@@ -1035,17 +1150,24 @@ def _rewrite_mysql_ddl(tree: exp.Expression) -> "list[QueryWarning]":
     MANUAL note where that step gives one -- TINYINT(1), BIT, YEAR, TIME, ENUM, SET, a spatial
     type), AUTO_INCREMENT as an identity, ENGINE / CHARSET / ROW_FORMAT left out. What has no
     Aurora DSQL form is left as written and flagged: an index inside CREATE TABLE, ON UPDATE,
-    INVISIBLE, MODIFY / CHANGE COLUMN, and a statement sqlglot could read only as written."""
+    INVISIBLE, MODIFY / CHANGE COLUMN, an ADD COLUMN's constraint
+    (:func:`_add_column_constraints`), and a statement sqlglot could read only as written. An
+    ADD CONSTRAINT is as Aurora DSQL takes it (:func:`_add_constraint_warnings`). A table's or
+    a column's COMMENT is left out with a note, as Schema Conversion notes it."""
     type_notes: dict[str, list[str]] = {}
     ddl_notes: dict[str, list[str]] = {}
     alter_notes: dict[str, list[str]] = {}
     for column_def in list(tree.find_all(exp.ColumnDef)):
         _mysql_column_type(column_def, type_notes, ddl_notes)
+        if _column_place(column_def) == "add":
+            _add_column_constraints(column_def, alter_notes)
     # Any other type sqlglot would write under its own name -- a function's RETURNS, a
     # JSON_TABLE column (a CAST's is the expression rewrite's): Schema Conversion's too.
     for data_type in list(tree.find_all(exp.DataType)):
         if data_type.this in _MYSQL_ONLY_KINDS:
-            target, note, _enum_values = _mysql_target(data_type)
+            target, note, enum_values = _mysql_target(data_type)
+            if enum_values:
+                note = _ENUM_OUTSIDE_A_TABLE  # no column of a table, so no CHECK
             owner = data_type.parent
             data_type.replace(target.copy())
             if note is not None:
@@ -1062,10 +1184,14 @@ def _rewrite_mysql_ddl(tree: exp.Expression) -> "list[QueryWarning]":
         exp.Properties, exp.IndexColumnConstraint, exp.UniqueColumnConstraint,
         exp.OnUpdateColumnConstraint, exp.InvisibleColumnConstraint, exp.ModifyColumn,
         exp.ColumnPosition, exp.AutoIncrementProperty, exp.IndexParameters, exp.Command,
+        exp.CommentColumnConstraint,
     )):
         if isinstance(node, exp.Properties) and isinstance(node.parent, exp.Create):
             for prop in list(node.expressions):
                 if _is_mysql_storage_option(prop):
+                    prop.pop()
+                elif isinstance(prop, exp.SchemaCommentProperty):
+                    ddl_notes.setdefault(_MYSQL_COMMENT_LEFT_OUT, [])
                     prop.pop()
                 elif isinstance(prop, exp.CollateProperty):
                     ddl_notes.setdefault(
@@ -1111,6 +1237,11 @@ def _rewrite_mysql_ddl(tree: exp.Expression) -> "list[QueryWarning]":
                 "columns; remove it (SELECT * then returns the column).",
                 [],
             ).append(_owning_column(node))
+        elif isinstance(node, exp.CommentColumnConstraint):
+            # sqlglot dropped it from the converted SQL without a word, graded Automatic.
+            ddl_notes.setdefault(_MYSQL_COMMENT_LEFT_OUT, []).append(_owning_column(node))
+            if isinstance(node.parent, exp.ColumnConstraint):
+                node.parent.pop()
         elif isinstance(node, exp.ColumnPosition):
             # ADD COLUMN ... FIRST / AFTER c: Aurora DSQL adds a column at the end.
             ddl_notes.setdefault(
@@ -1153,8 +1284,17 @@ def _rewrite_mysql_ddl(tree: exp.Expression) -> "list[QueryWarning]":
         *_ddl_warnings(CODE_COLUMN_TYPE, type_notes),
         *_ddl_warnings(CODE_MYSQL_ONLY_DDL, ddl_notes),
         *_ddl_warnings(CODE_ALTER_COLUMN, alter_notes),
+        *_add_constraint_warnings(tree, is_postgres=False),
     ]
 
+
+# Schema Conversion's note on a MySQL COMMENT (converter._comment_warning), for a statement.
+_MYSQL_COMMENT_LEFT_OUT = (
+    "COMMENT is left out: Aurora DSQL, as PostgreSQL, takes a comment only in its own "
+    "statement. It is metadata only -- no data or constraint is affected -- so if you rely on "
+    "it, add it again after this statement with COMMENT ON TABLE / COLUMN / FUNCTION ... IS "
+    "'...'."
+)
 
 _NEW_COLUMN_TYPE = (
     "add a column of that type, copy the values into it (UPDATE in batches of up to 3,000 rows "
@@ -1173,17 +1313,22 @@ def _rewrite_pg_ddl(tree: exp.Expression) -> "list[QueryWarning]":
     written as Schema Conversion writes them, in place, each with that step's MANUAL note
     (:func:`~dsql_migrator.core.converter_postgres.substitute_pg_unsupported_type`): an array
     is jsonb, a range text, money numeric(23,4), xml / bit / tsvector / a geometric type text.
-    An array is a column type Aurora DSQL refuses (0A000), not a value: in an expression or a
-    cast (``x::int[]``) it is supported and left alone. ALTER COLUMN ... TYPE, which Aurora
-    DSQL's ALTER TABLE does not have, is flagged."""
+    An array is a column type Aurora DSQL refuses (0A000), not a value: in an expression, a
+    cast (``x::int[]``), a function's parameter or result, or a SELECT's column definition
+    list (``AS x(tags text[])``) it is supported and left alone (:func:`_column_place`). ALTER
+    COLUMN ... TYPE, which Aurora DSQL's ALTER TABLE does not have, an ADD COLUMN's
+    constraints and an ADD CONSTRAINT are flagged as for a MySQL source."""
     from dsql_migrator.core.converter_postgres import substitute_pg_unsupported_type
 
     type_notes: dict[str, list[str]] = {}
     alter_notes: dict[str, list[str]] = {}
     for column_def in list(tree.find_all(exp.ColumnDef)):
+        place = _column_place(column_def)
         kind = column_def.args.get("kind")
-        if not isinstance(kind, exp.DataType):
+        if place not in ("table", "add") or not isinstance(kind, exp.DataType):
             continue
+        if place == "add":
+            _add_column_constraints(column_def, alter_notes)
         written = kind.sql(dialect=_POSTGRES).lower()
         if kind.this is _DT.ARRAY:
             written = re.sub(r"\[\s*\d*\s*\]", "[]", written)  # int[3]: an array, any size
@@ -1191,15 +1336,18 @@ def _rewrite_pg_ddl(tree: exp.Expression) -> "list[QueryWarning]":
         if target is None or note is None:
             continue
         column_def.set("kind", exp.DataType.build(target, dialect=_POSTGRES))
+        example = " (an empty array is '[]'::jsonb)" if target == "jsonb" else ""
         if any(
             isinstance(c.args.get("kind"), exp.DefaultColumnConstraint)
+            and not _is_null_default(c.args.get("kind"))
             for c in column_def.args.get("constraints") or ()
         ):
             note += (
-                f" Its DEFAULT is left as written: write it as a {target} value (an empty "
-                "array is '[]'::jsonb)."
-                if target == "jsonb"
-                else f" Its DEFAULT is left as written: write it as a {target} value."
+                f" Its DEFAULT is left as written: write it as a {target} value{example}."
+                if place == "table"
+                else " Its DEFAULT is left as written, and ADD COLUMN takes none: once the "
+                f"column is added, set it with ALTER TABLE ... ALTER COLUMN {column_def.name} "
+                f"SET DEFAULT ..., as a {target} value{example}."
             )
         type_notes.setdefault(note, []).append(column_def.name)
     for node in tree.find_all(exp.AlterColumn):
@@ -1213,7 +1361,125 @@ def _rewrite_pg_ddl(tree: exp.Expression) -> "list[QueryWarning]":
     return [
         *_ddl_warnings(CODE_COLUMN_TYPE, type_notes),
         *_ddl_warnings(CODE_ALTER_COLUMN, alter_notes),
+        *_add_constraint_warnings(tree, is_postgres=True),
     ]
+
+
+# ALTER TABLE ... ADD CONSTRAINT as Aurora DSQL takes it (its ALTER TABLE lists ADD
+# table_constraint NOT VALID, a CHECK or FOREIGN KEY, and ADD ... UNIQUE USING INDEX).
+_NOT_VALID_ADDED = (
+    "NOT VALID is added: Aurora DSQL adds a CHECK or FOREIGN KEY to an existing table only NOT "
+    "VALID. The constraint then checks every new write, but not the rows already in the "
+    "table: check those with ALTER TABLE ASYNC {table} VALIDATE CONSTRAINT {name}, which runs "
+    "as a job (sys.jobs)."
+)
+_NOT_VALID_EACH = (
+    "Aurora DSQL adds a CHECK or FOREIGN KEY to an existing table only NOT VALID, so this "
+    "statement is refused as written: add each one with its own ALTER TABLE ... ADD "
+    "CONSTRAINT ... NOT VALID, then check the rows already in the table with ALTER TABLE "
+    "ASYNC ... VALIDATE CONSTRAINT ..., which runs as a job (sys.jobs)."
+)
+_ADD_PRIMARY_KEY = (
+    "Aurora DSQL's ALTER TABLE cannot add a PRIMARY KEY, so this is left as written: a table's "
+    "primary key is declared in its CREATE TABLE. Create the table again with the key and "
+    "copy the rows in (in batches of up to 3,000 rows per transaction)."
+)
+_ADD_UNIQUE = (
+    "Aurora DSQL's ALTER TABLE adds a UNIQUE constraint only over a unique index that is "
+    "already built, so this is left as written: run CREATE UNIQUE INDEX ASYNC name ON table "
+    "(columns), then, once it is built, ALTER TABLE table ADD CONSTRAINT name UNIQUE USING "
+    "INDEX name."
+)
+
+
+def _add_constraint_warnings(
+    tree: exp.Expression, *, is_postgres: bool
+) -> "list[QueryWarning]":
+    """ALTER TABLE ... ADD CONSTRAINT as Aurora DSQL takes it, in place, with a MANUAL note
+    (both sources): one CHECK or FOREIGN KEY written without NOT VALID gets it, several are
+    each their own statement; a PRIMARY KEY or a UNIQUE (not over an index) is left as
+    written. Each passed as "Converted cleanly", and Aurora DSQL refused it. An index (MySQL's
+    ADD INDEX, a named UNIQUE KEY) has its own note (:func:`_rewrite_mysql_ddl`). On a
+    PostgreSQL source, an ALTER sqlglot read only as written is told from its tokens
+    (:func:`_command_add_constraint_notes`)."""
+    found: list[str] = []
+    for alter in tree.find_all(exp.Alter):
+        actions = list(alter.args.get("actions") or ())
+        checks = []
+        for action in actions:
+            if not isinstance(action, exp.AddConstraint):
+                continue
+            for item in action.expressions:
+                named = item if isinstance(item, exp.Constraint) else None
+                for kind in item.expressions if named is not None else [item]:
+                    if isinstance(kind, (exp.ForeignKey, exp.CheckColumnConstraint)):
+                        checks.append((action, named))
+                    elif isinstance(kind, (exp.PrimaryKey, exp.PrimaryKeyColumnConstraint)):
+                        found.append(_ADD_PRIMARY_KEY)
+                    elif isinstance(kind, exp.UniqueColumnConstraint) and not (
+                        isinstance(kind.this, exp.Schema) and kind.this.this is not None
+                    ):
+                        found.append(_ADD_UNIQUE)
+        # sqlglot reads one NOT VALID, at the statement's end: the last action's.
+        last = actions[-1] if actions else None
+        alone = (
+            len(checks) == 1
+            and checks[0][0] is last
+            and isinstance(last, exp.AddConstraint)
+            and len(last.expressions) == 1
+        )
+        if not checks or (alone and alter.args.get("not_valid")):
+            continue
+        if alone:
+            alter.set("not_valid", True)
+            named = checks[0][1]
+            found.append(_NOT_VALID_ADDED.format(
+                table=alter.this.sql(dialect=_POSTGRES),
+                name=named.this.sql(dialect=_POSTGRES) if named is not None else "<its name>",
+            ))
+        else:
+            found.append(_NOT_VALID_EACH)
+    if is_postgres:
+        # A MySQL one sqlglot could not read is flagged whole (_rewrite_mysql_ddl).
+        for command in tree.find_all(exp.Command):
+            if str(command.this or "").strip().upper() == "ALTER":
+                found.extend(_command_add_constraint_notes(command.sql(dialect=_POSTGRES)))
+    return [
+        QueryWarning(code=CODE_ADD_CONSTRAINT, classification=Classification.MANUAL, message=m)
+        for m in dict.fromkeys(found)
+    ]
+
+
+def _command_add_constraint_notes(sql: str) -> "list[str]":
+    """The ADD CONSTRAINT notes of an ALTER TABLE sqlglot read only as written (an unnamed
+    CHECK, several constraints NOT VALID), told from its tokens: a CHECK or FOREIGN KEY
+    without a NOT VALID of its own, a PRIMARY KEY, a UNIQUE not USING INDEX."""
+    try:
+        tokens = Postgres().tokenize(sql)
+    except sqlglot.errors.SqlglotError:
+        return []
+    words = [token.text.upper() for token in tokens]
+    notes, checks, not_valid, depth = [], 0, 0, 0
+    for index, token in enumerate(tokens):
+        depth += {TokenType.L_PAREN: 1, TokenType.R_PAREN: -1}.get(token.token_type, 0)
+        if depth or index + 1 >= len(words):
+            continue
+        if words[index] == "NOT" and words[index + 1] == "VALID":
+            not_valid += 1
+        if words[index] != "ADD":
+            continue
+        at = index + 3 if words[index + 1] == "CONSTRAINT" else index + 1
+        # The first word: sqlglot's tokenizer reads PRIMARY KEY, FOREIGN KEY as one token.
+        word = words[at].split()[0] if at < len(words) and words[at] else ""
+        if word in ("CHECK", "FOREIGN"):
+            checks += 1
+        elif word == "PRIMARY":
+            notes.append(_ADD_PRIMARY_KEY)
+        elif word == "UNIQUE" and (words[at + 1] if at + 1 < len(words) else "") != "USING":
+            notes.append(_ADD_UNIQUE)
+    if checks > not_valid:
+        notes.append(_NOT_VALID_EACH)
+    return notes
 
 
 def _drop_from_dual(tree: exp.Expression) -> None:
@@ -5290,5 +5556,6 @@ __all__ = [
     "CODE_COLUMN_TYPE",
     "CODE_MYSQL_ONLY_DDL",
     "CODE_ALTER_COLUMN",
+    "CODE_ADD_CONSTRAINT",
     "CODE_TEST_AS_WRITTEN",
 ]

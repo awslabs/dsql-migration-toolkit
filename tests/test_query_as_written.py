@@ -249,6 +249,30 @@ def test_a_spaced_network_operator_is_still_refused() -> None:
         ("SELECT 1; SELECT * INTO t2 FROM t", OTHER),
         ("SELECT * FROM t", SELECT),
         ("WITH x AS (SELECT 1) SELECT * FROM x", SELECT),
+        # A MERGE whose USING is a subquery or a CTE holds a SELECT, and its THEN DELETE is
+        # no DELETE node: it was SELECT.
+        (
+            "MERGE INTO t USING (SELECT * FROM s) AS src ON t.id = src.id "
+            "WHEN MATCHED THEN DELETE",
+            DML,
+        ),
+        (
+            "WITH src AS (SELECT id FROM s) MERGE INTO t USING src ON t.id = src.id "
+            "WHEN MATCHED THEN DELETE",
+            DML,
+        ),
+        (
+            "MERGE INTO t USING (SELECT 1 AS id, 2 AS v) AS src ON t.id = src.id "
+            "WHEN MATCHED THEN UPDATE SET v = src.v",
+            DML,
+        ),
+        ("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE", DML),
+        (
+            "MERGE INTO t USING (SELECT 1 AS id) AS src ON t.id = src.id "
+            "WHEN NOT MATCHED THEN INSERT (id) VALUES (src.id)",
+            DML,
+        ),
+        ("SELECT 1; MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE", DML),
     ],
 )
 def test_a_statement_that_writes_is_never_classified_a_select(
@@ -256,6 +280,21 @@ def test_a_statement_that_writes_is_never_classified_a_select(
 ) -> None:
     # Each was SELECT, so Test on target's EXPLAIN ANALYZE ran the DELETE / created the table.
     assert classify_statement(sqlglot.parse_one(sql, read="postgres")) is kind
+
+
+def test_a_merge_is_never_sent_to_the_target() -> None:
+    # Read as a SELECT, Test on target sent EXPLAIN ANALYZE VERBOSE MERGE ..., which runs the
+    # DELETE on an autocommit connection.
+    result = _pg(
+        "WITH src AS (SELECT id FROM s) MERGE INTO t USING src ON t.id = src.id "
+        "WHEN MATCHED THEN DELETE"
+    )
+    assert result.statement_kind is DML
+    connection = _Connection()
+    factory = _factory(connection)
+    probe = probe_statement(result.converted_sql, result.statement_kind, factory, analyze=True)
+    assert probe.outcome is ProbeOutcome.SKIPPED
+    assert factory.calls["n"] == 0 and connection.executed == []
 
 
 def test_an_empty_statement_between_two_is_skipped() -> None:
