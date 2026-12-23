@@ -1329,9 +1329,13 @@ def _rewrite_mysql_ddl(tree: exp.Expression) -> "list[QueryWarning]":
                 index_notes.append(fulltext)
                 continue
             ddl_notes.setdefault(
-                "The converter could not read this statement's MySQL clauses, so it is left as "
-                "written: write it for Aurora DSQL by hand (Schema Conversion, Step 2, converts "
-                "the source's tables in full).",
+                # ASYNC is written in a CREATE INDEX, and the parts the converter cuts before
+                # the parse (USING BTREE, a prefix length, ...) are out: its other notes say so.
+                _UNREAD_MYSQL_INDEX_CLAUSES
+                if _is_create_index_command(node)
+                else "The converter could not read this statement's MySQL clauses, so it is "
+                "left as written: write it for Aurora DSQL by hand (Schema Conversion, Step 2, "
+                "converts the source's tables in full).",
                 [],
             )
     for create in tree.find_all(exp.Create):
@@ -1361,6 +1365,22 @@ def _rewrite_mysql_ddl(tree: exp.Expression) -> "list[QueryWarning]":
             else []
         ),
     ]
+
+
+_UNREAD_MYSQL_INDEX_CLAUSES = (
+    "The converter could not read this CREATE INDEX's MySQL clauses (such as COMMENT, VISIBLE "
+    "or KEY_BLOCK_SIZE), so they are left as written, and Aurora DSQL refuses them: write the "
+    "index for Aurora DSQL by hand without them (Schema Conversion, Step 2, converts the "
+    "source's tables in full). The statement's other notes name what was changed."
+)
+
+
+def _is_create_index_command(command: exp.Command) -> bool:
+    """Whether ``command`` is a CREATE [UNIQUE] INDEX sqlglot read only as written."""
+    if (command.name or "").strip().upper() != "CREATE":
+        return False
+    words = _keywords(_tokenized(command.text("expression"), _MySqlQueryDialect))
+    return words[:1] == ["INDEX"] or words[:2] == ["UNIQUE", "INDEX"]
 
 
 def _fulltext_or_spatial_index(command: exp.Command) -> str:
@@ -5957,6 +5977,10 @@ class _IndexParts(NamedTuple):
     prefixes: "list[str]"
     # Whether an index's name has a schema (CREATE INDEX s.ix ON ...).
     qualified: bool
+    # Each PostgreSQL CREATE [UNIQUE] INDEX statement's name when it is a quoted "concurrently"
+    # right after INDEX, which sqlglot reads as the CONCURRENTLY keyword, "" for any other,
+    # in order.
+    named_concurrently: "list[str]"
 
 
 # The labels of what a CREATE INDEX is written without, in the order the note names them.
@@ -5974,12 +5998,16 @@ def _without_refused_index_parts(
     what they were. Aurora DSQL refuses each one, and its index needs none (LIVE: 0A000 for
     every one): on a PostgreSQL source CONCURRENTLY, ON ONLY and TABLESPACE; on a MySQL one
     USING BTREE / HASH (before ON or after the columns; InnoDB builds a btree for either) and
-    ALGORITHM / LOCK. A MySQL prefix key part ``col(10)``, which sqlglot read as a call of
-    ``col()``, is the whole column, as Schema Conversion writes it. A PostgreSQL ``NULLS [NOT]
-    DISTINCT``, which Aurora DSQL takes but sqlglot reads only as written, is cut too, and
-    written again after the render (:func:`_with_nulls_distinct`). Every statement of a block
-    is read; the space before a cut part goes with it."""
-    parts = _IndexParts(removed=[], nulls=[], unique=[], prefixes=[], qualified=False)
+    ALGORITHM / LOCK. A PostgreSQL index named with a quoted "concurrently" right after INDEX
+    (or after a CONCURRENTLY cut), which sqlglot reads as the keyword, is noted for
+    :func:`_rewrite_create_index` to name it again. A MySQL prefix key part ``col(10)``, which
+    sqlglot read as a call of ``col()``, is the whole column, as Schema Conversion writes it.
+    A PostgreSQL ``NULLS [NOT] DISTINCT``, which Aurora DSQL takes but sqlglot reads only as
+    written, is cut too, and written again after the render (:func:`_with_nulls_distinct`).
+    Every statement of a block is read; the space before a cut part goes with it."""
+    parts = _IndexParts(
+        removed=[], nulls=[], unique=[], prefixes=[], qualified=False, named_concurrently=[]
+    )
     if "INDEX" not in sql.upper():
         return sql, parts
     tokens = _tokenized(sql, read)
@@ -6003,6 +6031,11 @@ def _without_refused_index_parts(
         if is_postgres and head < end and words[head] == "CONCURRENTLY":
             cut(head, head, "CONCURRENTLY")
             head += 1
+        if is_postgres:
+            named = head < end and tokens[head].token_type is TokenType.IDENTIFIER
+            parts.named_concurrently.append(
+                tokens[head].text if named and tokens[head].text.upper() == "CONCURRENTLY" else ""
+            )
         # Each token's parenthesis depth (a parenthesis at its outside's), and where the table
         # (ON), the key columns and the WHERE are, outside any parentheses.
         depths: list[int] = []
@@ -6101,18 +6134,66 @@ def _with_nulls_distinct(sql: str, nulls: "Sequence[str]", read: Any) -> Optiona
     return sql
 
 
+class _IndexRewrite(NamedTuple):
+    """What :func:`_rewrite_create_index` did to a statement's parsed CREATE INDEXes."""
+
+    # The parts left out with nothing lost, by their labels in the INDEX_ASYNC note.
+    removed: "list[str]"
+    # Its MANUAL notes (INDEX_FORM).
+    notes: "list[QueryWarning]"
+    # Whether a key list that mixed ASC and DESC lost its directions: every key is ascending.
+    mixed_directions: bool
+    # How many Aurora DSQL refuses when the statement runs, before any build: more than 8
+    # key columns (54011), or a key whose operator class is for a type it cannot index.
+    refused: int
+
+
+# An operator class for a type Aurora DSQL cannot index (a jsonb key, LIVE: 0A000 "datatype
+# jsonb is not supported in a key" when the statement runs), and that type.
+_UNINDEXABLE_OPCLASS_TYPES = {
+    "jsonb_ops": "jsonb",
+    "jsonb_path_ops": "jsonb",
+    "bytea_ops": "bytea",
+    "interval_ops": "interval",
+    "timetz_ops": "time with time zone",
+}
+
+
+def _index_collation_note(listed: str, *, unique: bool) -> str:
+    """The MANUAL note on an index key's COLLATE that compares otherwise than Aurora DSQL's
+    C (``listed``: ``ux (email COLLATE "und-x-icu-ks-level2")``, ...), left out: in Schema
+    Conversion's words on a column's collation (:func:`_pg_collation_warning`)."""
+    note = (
+        f"Aurora DSQL refuses a COLLATE on an index key (0A000), so it is left out of {listed}, "
+        "and the index follows Aurora DSQL's C collation instead, by code point: the data "
+        "migrates exactly, but ORDER BY order changes on mixed-case or accented text."
+    )
+    if unique:
+        note += (
+            " A UNIQUE index compares its keys in C too: if the collation was case- or "
+            "accent-INSENSITIVE, a UNIQUE index that rejected 'Bob' beside 'bob' will now "
+            "accept both. Have the application store a normalised key column (folded at "
+            "write time) and index that."
+        )
+    return note
+
+
 def _rewrite_create_index(
-    tree: exp.Expression, *, is_postgres: bool
-) -> "tuple[list[str], list[QueryWarning]]":
+    tree: exp.Expression, *, is_postgres: bool, named_concurrently: "Sequence[str]" = ()
+) -> _IndexRewrite:
     """Each parsed CREATE [UNIQUE] INDEX of ``tree`` without the parts Aurora DSQL refuses
     and its index needs none of (LIVE: 0A000 for each), in place, by their labels in the
     INDEX_ASYNC note: CONCURRENTLY, USING btree, ASC / DESC (a DESC key's NULLS order turned
-    round too, so the btree read backward is the order the source's was), COLLATE (Aurora DSQL
-    compares in C only), an operator class and WITH (...). A MANUAL note, in Schema Conversion's
-    words where it gives one, for what it builds another way or refuses: a non-btree method
-    (hash, brin, gist, gin, spgist, ...), left out, so a btree is built; more than 8 key
-    columns, left as written (54011; INCLUDE does not count). A MySQL index named
-    concurrently, which sqlglot read as the keyword, keeps its name."""
+    round too, so the btree read backward is the order the source's was -- which a key list
+    that mixed directions cannot be), COLLATE "C" / POSIX / default (Aurora DSQL compares in C
+    only), an operator class and WITH (...). A MANUAL note, in Schema Conversion's words where
+    it gives one, for what it builds another way or refuses: a non-btree method (hash, brin,
+    gist, gin, spgist, ...), left out, so a btree is built; any other COLLATE, left out, so
+    the index orders and a UNIQUE one compares in C; more than 8 key columns, left as written
+    (54011; INCLUDE does not count); an operator class for a type Aurora DSQL cannot index
+    (jsonb_path_ops, ...), whose index it refuses when the statement runs. An index named
+    concurrently, which sqlglot read as the keyword, keeps its name: a MySQL one (MySQL has
+    no CONCURRENTLY), and a PostgreSQL one ``named_concurrently`` gives, in order, quoted."""
     from dsql_migrator.core.assessor import _MAX_KEY_COLUMNS
     from dsql_migrator.core.converter import (
         _BTREE_METHOD_LOST,
@@ -6120,21 +6201,35 @@ def _rewrite_create_index(
         _BTREE_ONLY,
         _BTREE_SERVES_THE_SAME,
         _BTREE_SERVES_THE_SAME_METHODS,
+        _JSON_EXPRESSION_INDEX_ADVICE,
+        collation_name_changes_behaviour,
     )
 
     removed: list[str] = []
     same: list[str] = []
     lost: list[str] = []
     wide: list[str] = []
-    for create in tree.find_all(exp.Create):
+    collated: list[str] = []
+    collated_unique = False
+    unindexable: list[str] = []
+    unindexable_types: set[str] = set()
+    mixed = False
+    refused = 0
+    creates = [
+        create
+        for create in tree.find_all(exp.Create)
+        if str(create.args.get("kind") or "").upper() == "INDEX"
+        and isinstance(create.this, exp.Index)
+    ]
+    names = list(named_concurrently) if len(named_concurrently) == len(creates) else []
+    for place, create in enumerate(creates):
         index = create.this
-        kind = str(create.args.get("kind") or "").upper()
-        if kind != "INDEX" or not isinstance(index, exp.Index):
-            continue
         if create.args.get("concurrently"):
-            if not is_postgres and index.this is None:
-                # MySQL's CREATE INDEX concurrently ON t (a) names the index.
-                index.set("this", exp.to_identifier("concurrently", quoted=True))
+            name = names[place] if names else ""
+            if index.this is None and (name or not is_postgres):
+                # CREATE INDEX "concurrently" ON t (a) names the index, as MySQL's CREATE INDEX
+                # concurrently ON t (a) does.
+                index.set("this", exp.to_identifier(name or "concurrently", quoted=True))
             else:
                 removed.append("CONCURRENTLY")
             create.set("concurrently", False)
@@ -6149,30 +6244,54 @@ def _rewrite_create_index(
             params.set("using", None)
             if method == "btree":
                 removed.append("USING btree")
-            else:
-                (same if method in _BTREE_SERVES_THE_SAME_METHODS else lost).append(
-                    f"{label} ({using.name})"
-                )
         if params.args.get("with_storage"):
             params.set("with_storage", False)
             removed.append("WITH (...)")
         keys = params.args.get("columns") or []
-        for key in keys:
-            if not isinstance(key, exp.Ordered):
-                continue
+        ordered = [key for key in keys if isinstance(key, exp.Ordered)]
+        # Keys of both directions: the index read backward serves neither order.
+        descending = {bool(key.args.get("desc")) for key in ordered}
+        mixed = mixed or len(descending | ({False} if len(ordered) < len(keys) else set())) > 1
+        refused_types: list[str] = []
+        for key in ordered:
             if key.args.get("desc") is not None:
                 if key.args["desc"]:
                     key.set("nulls_first", not key.args.get("nulls_first"))
                 key.set("desc", None)
                 removed.append("ASC / DESC")
             if isinstance(key.this, exp.Opclass):
-                key.set("this", key.this.this)
-                removed.append("the operator class")
+                opclass = key.this
+                key.set("this", opclass.this)
+                refused_type = _UNINDEXABLE_OPCLASS_TYPES.get(opclass.expression.name.lower())
+                if refused_type:
+                    refused_types.append(refused_type)
+                    unindexable_types.add(refused_type)
+                    unindexable.append(
+                        f"{label or 'the index'} ({opclass.sql(dialect=_POSTGRES)}, for "
+                        f"{refused_type})"
+                    )
+                else:
+                    removed.append("the operator class")
             if isinstance(key.this, exp.Collate):
-                key.set("this", key.this.this)
-                removed.append("COLLATE")
+                collate = key.this
+                written = collate.sql(dialect=_POSTGRES)
+                key.set("this", collate.this)
+                if collation_name_changes_behaviour(
+                    _collation_name(collate.expression), is_postgres=is_postgres
+                ):
+                    collated.append(f"{label or 'the index'} ({written})")
+                    collated_unique = collated_unique or bool(create.args.get("unique"))
+                else:
+                    removed.append("COLLATE")
+        if method and method not in ("btree", "btree_index") and not refused_types:
+            # An index over a type Aurora DSQL cannot index is no btree either: it is refused.
+            (same if method in _BTREE_SERVES_THE_SAME_METHODS else lost).append(
+                f"{label} ({using.name})"
+            )
         if len(keys) > _MAX_KEY_COLUMNS:
             wide.append(f"{label or 'the index'} ({len(keys)} key columns)")
+        if refused_types or len(keys) > _MAX_KEY_COLUMNS:
+            refused += 1
     notes: list[str] = []
     if same or lost:
         found = []
@@ -6183,17 +6302,45 @@ def _rewrite_create_index(
         notes.append(
             _BTREE_ONLY + "; ".join(found) + "." + (_BTREE_METHOD_LOST_ADVICE if lost else "")
         )
+    if collated:
+        notes.append(_index_collation_note(", ".join(collated), unique=collated_unique))
     if wide:
+        fails, its = ("fails", "its") if len(wide) == 1 else ("fail", "their")
         notes.append(
-            f"Aurora DSQL refuses an index of more than {_MAX_KEY_COLUMNS} key columns (error "
-            f"54011), so {', '.join(wide)} is left as written and fails. Keep at most "
-            f"{_MAX_KEY_COLUMNS} key columns, the most selective first. Columns in INCLUDE "
-            "(...) do not count toward the limit."
+            f"Aurora DSQL refuses an index of more than {_MAX_KEY_COLUMNS} key columns when the "
+            f"statement runs (error 54011), so {', '.join(wide)} {fails} there: {its} key "
+            f"columns are left as written. Keep at most {_MAX_KEY_COLUMNS} key columns, the "
+            "most selective first. Columns in INCLUDE (...) do not count toward the limit."
         )
-    return removed, [
-        QueryWarning(code=CODE_INDEX_FORM, classification=Classification.MANUAL, message=note)
-        for note in notes
-    ]
+    if unindexable:
+        is_, its, fails = (
+            ("is", "its", "it fails") if len(unindexable) == 1 else ("are", "their", "they fail")
+        )
+        notes.append(
+            "Aurora DSQL cannot index json, jsonb, interval, time with time zone or bytea "
+            "columns, and refuses such an index when the statement runs (0A000): "
+            f"{', '.join(unindexable)} {is_} over one, as {its} operator class shows, so "
+            f"{fails} there."
+            + (_JSON_EXPRESSION_INDEX_ADVICE if "jsonb" in unindexable_types else "")
+        )
+    return _IndexRewrite(
+        removed=removed,
+        notes=[
+            QueryWarning(code=CODE_INDEX_FORM, classification=Classification.MANUAL, message=note)
+            for note in notes
+        ],
+        mixed_directions=mixed,
+        refused=refused,
+    )
+
+
+def _collation_name(collation: exp.Expression) -> str:
+    """The name a key's ``COLLATE`` gives -- ``C`` for ``"C"``, ``default`` for
+    ``pg_catalog."default"`` -- or, for a collation of another schema, its whole name."""
+    if isinstance(collation, exp.Column) and collation.table:
+        if collation.table.lower() != "pg_catalog" or collation.args.get("db"):
+            return collation.sql(dialect=_POSTGRES)
+    return collation.name
 
 
 # An index name with a schema (CREATE INDEX s.ix ON ...), which sqlglot read as another
@@ -6206,23 +6353,44 @@ _QUALIFIED_INDEX_NAME = (
 
 
 def _index_async_note(
-    *, added: bool, removed: "Sequence[str]", unique: bool
+    *,
+    added: bool,
+    removed: "Sequence[str]",
+    unique: bool,
+    mixed_directions: bool = False,
+    builds: bool = True,
 ) -> QueryWarning:
     """The one Automatic note on the CREATE INDEXes of a statement written CREATE INDEX ASYNC:
     ASYNC ``added``, the parts ``removed`` (their labels, each once, in the order
-    ``_INDEX_LEFT_OUT`` gives), how the build runs, and -- for a UNIQUE index ASYNC was added
-    to -- that a duplicate fails the build, not the statement (LIVE: the job fails)."""
+    ``_INDEX_LEFT_OUT`` gives) -- ASC / DESC told apart when a key list had ``mixed_directions``,
+    which an index of ascending keys no longer serves in index order -- how the build runs
+    unless no index of it ``builds`` (Aurora DSQL refuses each when the statement runs), and --
+    for a UNIQUE index ASYNC was added to -- that a duplicate fails the build, not the
+    statement (LIVE: the job fails)."""
     sentences = []
     if added:
         sentences.append(
             "ASYNC is added: Aurora DSQL creates an index only with CREATE INDEX ASYNC."
         )
-    if removed:
-        listed = sorted(set(removed), key=_INDEX_LEFT_OUT.index)
+    listed = sorted(set(removed), key=_INDEX_LEFT_OUT.index)
+    mixed_directions = mixed_directions and "ASC / DESC" in listed
+    if mixed_directions:
+        listed.remove("ASC / DESC")
+    if listed:
         them = "it" if len(listed) == 1 else "them"
         sentences.append(
             f"Left out: {', '.join(listed)}. Aurora DSQL refuses {them}, and its index works "
             f"the same without {them}."
+        )
+    if mixed_directions:
+        sentences.append(
+            f"ASC / DESC is left out{' too' if listed else ''}: Aurora DSQL refuses it and "
+            "builds every key ascending, so an ORDER BY that mixes directions as the source "
+            "index's keys did is no longer served in index order, and needs a sort."
+        )
+    if not builds:
+        return QueryWarning(
+            code=CODE_INDEX_ASYNC, classification=Classification.AUTO, message=" ".join(sentences)
         )
     # Text for the user, who runs it: the tool never calls sys.wait_for_job, which blocks
     # forever on an id it does not know.
@@ -6566,8 +6734,12 @@ class QueryConverter:
             parenthesize_mysql_operators(tree)
         # Each CREATE INDEX as Aurora DSQL takes it, after the MySQL rewrites (an index named
         # async quoted), with a note on what it builds another way.
-        index_removed, index_notes = _rewrite_create_index(tree, is_postgres=self._is_postgres)
-        warnings.extend(index_notes)
+        index_rewrite = _rewrite_create_index(
+            tree,
+            is_postgres=self._is_postgres,
+            named_concurrently=index_parts.named_concurrently,
+        )
+        warnings.extend(index_rewrite.notes)
         if index_parts.prefixes:
             from dsql_migrator.core.converter import _prefix_index_message
 
@@ -6620,7 +6792,7 @@ class QueryConverter:
                     statement_kind=statement_kind,
                 )
             converted_sql = written
-            removed = [*index_parts.removed, *index_removed]
+            removed = [*index_parts.removed, *index_rewrite.removed]
             if removed or not all(async_index):
                 warnings.append(_index_async_note(
                     added=not all(async_index),
@@ -6628,6 +6800,8 @@ class QueryConverter:
                     unique=any(
                         unique and not had for unique, had in zip(index_parts.unique, async_index)
                     ),
+                    mixed_directions=index_rewrite.mixed_directions,
+                    builds=index_rewrite.refused < len(async_index),
                 ))
 
         return QueryConversionResult(

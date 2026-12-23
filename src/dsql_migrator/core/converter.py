@@ -5740,10 +5740,18 @@ def collation_changes_behaviour(column: ColumnDef, *, is_postgres: bool) -> bool
     :func:`_pg_collation_warning`), so anything that reports a column's collation change says
     what those notes say.
     """
-    collation = column.collation
+    return collation_name_changes_behaviour(column.collation, is_postgres=is_postgres)
+
+
+def collation_name_changes_behaviour(collation: Optional[str], *, is_postgres: bool) -> bool:
+    """:func:`collation_changes_behaviour` for a collation's name: a MySQL ``_ci`` one, any
+    PostgreSQL one but ``default``, ``C`` and ``POSIX`` (which the enricher leaves out of a
+    column's). The Query Converter judges an index key's ``COLLATE`` by it."""
     if not collation:
         return False
-    return is_postgres or collation.strip().lower().endswith("_ci")
+    if is_postgres:
+        return collation.strip().upper() not in ("DEFAULT", "C", "POSIX")
+    return collation.strip().lower().endswith("_ci")
 
 
 def _collation_warning(table: TableDef) -> Optional[ConversionWarning]:
@@ -6571,11 +6579,17 @@ def _pg_unindexable_column_warning(table: TableDef) -> Optional[ConversionWarnin
         message=(
             "Aurora DSQL cannot index json, jsonb, interval or time with time zone columns: "
             + "; also, ".join(parts)
-            + ". For a json/jsonb column, index the value the queries look up instead, with "
-            "an expression index (CREATE INDEX ASYNC ... ((doc->>'sku'))), which Aurora "
-            "DSQL supports."
+            + "." + _JSON_EXPRESSION_INDEX_ADVICE
         ),
     )
+
+
+# The advice on a json / jsonb column no index can be built over, which the Query Converter
+# gives an index whose operator class is for jsonb too, so the two steps say the same.
+_JSON_EXPRESSION_INDEX_ADVICE = (
+    " For a json/jsonb column, index the value the queries look up instead, with an "
+    "expression index (CREATE INDEX ASYNC ... ((doc->>'sku'))), which Aurora DSQL supports."
+)
 
 
 def _partitioned_table_warning(
@@ -9190,6 +9204,7 @@ __all__ = [
     "dropped_default_notes",
     "zoned_default_columns",
     "collation_changes_behaviour",
+    "collation_name_changes_behaviour",
     "parse_target_column_types",
     "parse_target_identity_columns",
     "parse_target_primary_key",

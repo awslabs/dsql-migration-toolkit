@@ -27,6 +27,7 @@ from dsql_migrator.core.converter import (
     _BTREE_METHOD_LOST_ADVICE,
     _BTREE_ONLY,
     _BTREE_SERVES_THE_SAME,
+    _JSON_EXPRESSION_INDEX_ADVICE,
     _prefix_index_message,
     _unsupported_index_type_message,
 )
@@ -41,6 +42,8 @@ from dsql_migrator.core.query_converter import (
     _MATERIALIZED_VIEW_NOTE,
     _MERGE_NOTE,
     _QUALIFIED_INDEX_NAME,
+    _UNREAD_MYSQL_INDEX_CLAUSES,
+    _index_collation_note,
     _SEQUENCE_CACHE_NOTE,
     _SET_NOT_NULL,
     _TEMPORARY_NOTE,
@@ -885,14 +888,25 @@ def test_a_unique_index_note_says_a_duplicate_fails_the_build_not_the_statement(
         ("CREATE INDEX ix ON t USING btree (a)", "CREATE INDEX ASYNC ix ON t(a)", "USING btree"),
         ("CREATE INDEX ix ON t USING BTREE (a)", "CREATE INDEX ASYNC ix ON t(a)", "USING btree"),
         # A DESC key's NULLs order is turned round with it: the btree read backward is the
-        # source's order (and a plain key, as Schema Conversion writes it).
+        # source's order (and a plain key, as Schema Conversion writes it). Keys of one
+        # direction only: a mixed list is test_a_key_list_of_mixed_directions_....
         ("CREATE INDEX ix ON t (a DESC)", "CREATE INDEX ASYNC ix ON t(a)", "ASC / DESC"),
         (
-            "CREATE INDEX ix ON t (a DESC NULLS LAST, b ASC, c ASC NULLS FIRST)",
-            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST, b, c NULLS FIRST)",
+            "CREATE INDEX ix ON t (a DESC NULLS LAST, b DESC, c DESC NULLS FIRST)",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST, b, c)",
             "ASC / DESC",
         ),
+        ("CREATE INDEX ix ON t (a ASC, b)", "CREATE INDEX ASYNC ix ON t(a, b)", "ASC / DESC"),
+        # A COLLATE that compares as Aurora DSQL's C does (a non-C one is
+        # test_a_key_collation_that_is_not_c_...).
         ('CREATE INDEX ix ON t (c COLLATE "C")', "CREATE INDEX ASYNC ix ON t(c)", "COLLATE"),
+        ('CREATE INDEX ix ON t (c COLLATE "POSIX")', "CREATE INDEX ASYNC ix ON t(c)", "COLLATE"),
+        ('CREATE INDEX ix ON t (c COLLATE "default")', "CREATE INDEX ASYNC ix ON t(c)", "COLLATE"),
+        (
+            'CREATE INDEX ix ON t (c COLLATE pg_catalog."default")',
+            "CREATE INDEX ASYNC ix ON t(c)",
+            "COLLATE",
+        ),
         (
             "CREATE INDEX ix ON t (c text_pattern_ops)",
             "CREATE INDEX ASYNC ix ON t(c)",
@@ -948,12 +962,139 @@ def test_an_async_index_with_a_part_left_out_gets_the_note_without_async_added()
     assert "ASYNC is added" not in note
 
 
+@pytest.mark.parametrize(
+    ("source", "sql", "converted", "listed", "unique"),
+    [
+        (
+            "postgresql",
+            "CREATE UNIQUE INDEX ux_email ON public.users USING btree "
+            '(email COLLATE "und-x-icu-ks-level2")',
+            "CREATE UNIQUE INDEX ASYNC ux_email ON public.users(email)",
+            'ux_email (email COLLATE "und-x-icu-ks-level2")',
+            True,
+        ),
+        (
+            "postgresql",
+            "CREATE UNIQUE INDEX ASYNC ux ON users (email COLLATE case_insensitive)",
+            "CREATE UNIQUE INDEX ASYNC ux ON users(email)",
+            "ux (email COLLATE case_insensitive)",
+            True,
+        ),
+        (
+            "postgresql",
+            'CREATE INDEX ix ON t (c COLLATE "en_US")',
+            "CREATE INDEX ASYNC ix ON t(c)",
+            'ix (c COLLATE "en_US")',
+            False,
+        ),
+        # A collation named C in another schema is not Aurora DSQL's C.
+        (
+            "postgresql",
+            'CREATE INDEX ix ON t (c COLLATE public."C")',
+            "CREATE INDEX ASYNC ix ON t(c)",
+            'ix (c COLLATE public."C")',
+            False,
+        ),
+        # A MySQL _ci collation, as Schema Conversion judges a column's.
+        (
+            "mysql",
+            "CREATE UNIQUE INDEX ux ON t (a COLLATE utf8mb4_general_ci)",
+            "CREATE UNIQUE INDEX ASYNC ux ON t(a NULLS FIRST)",
+            "ux (a COLLATE utf8mb4_general_ci)",
+            True,
+        ),
+    ],
+)
+def test_a_key_collation_that_is_not_c_is_flagged_as_schema_conversion_flags_a_columns(
+    source: str, sql: str, converted: str, listed: str, unique: bool
+) -> None:
+    # Was AUTO, "Left out: COLLATE. Aurora DSQL refuses it, and its index works the same
+    # without it.": a case- or accent-insensitive collation's UNIQUE index refused 'Bob'
+    # beside 'bob', and Aurora DSQL's C one accepts both.
+    result = _convert(source, sql)
+    assert result.converted_sql == converted
+    assert result.classification is MANUAL
+    assert ("INDEX_FORM", _index_collation_note(listed, unique=unique)) in _notes(result)
+    assert not any(
+        "COLLATE" in w.message for w in result.warnings if w.code == CODE_INDEX_ASYNC
+    )
+
+
+def test_the_key_collation_note_says_order_and_unique_follow_c() -> None:
+    assert _index_collation_note('ux (email COLLATE "x")', unique=True) == (
+        'Aurora DSQL refuses a COLLATE on an index key (0A000), so it is left out of ux (email '
+        'COLLATE "x"), and the index follows Aurora DSQL\'s C collation instead, by code '
+        "point: the data migrates exactly, but ORDER BY order changes on mixed-case or "
+        "accented text. A UNIQUE index compares its keys in C too: if the collation was case- "
+        "or accent-INSENSITIVE, a UNIQUE index that rejected 'Bob' beside 'bob' will now "
+        "accept both. Have the application store a normalised key column (folded at write "
+        "time) and index that."
+    )
+    assert "UNIQUE" not in _index_collation_note('ix (c COLLATE "x")', unique=False)
+
+
+def test_a_c_and_a_non_c_key_collation_in_one_index_are_told_apart() -> None:
+    result = _pg('CREATE INDEX ix ON t (a COLLATE "C", b COLLATE "en_US")')
+    assert result.converted_sql == "CREATE INDEX ASYNC ix ON t(a, b)"
+    assert ("INDEX_FORM", _index_collation_note('ix (b COLLATE "en_US")', unique=False)) in (
+        _notes(result)
+    )
+    assert "Left out: COLLATE. " in _index_note(result)
+
+
+_MIXED_DIRECTIONS = (
+    "Aurora DSQL refuses it and builds every key ascending, so an ORDER BY that mixes "
+    "directions as the source index's keys did is no longer served in index order, and needs "
+    "a sort."
+)
+
+
+@pytest.mark.parametrize("pretty", [False, True])
+@pytest.mark.parametrize(
+    ("source", "sql", "converted"),
+    [
+        ("postgresql", "CREATE INDEX ix ON t (a DESC, b ASC)", "CREATE INDEX ASYNC ix ON t(a, b)"),
+        ("postgresql", "CREATE INDEX ix ON t (a DESC, b)", "CREATE INDEX ASYNC ix ON t(a, b)"),
+        (
+            "postgresql",
+            "CREATE INDEX ix ON t (a DESC NULLS LAST, b ASC, c ASC NULLS FIRST)",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST, b, c NULLS FIRST)",
+        ),
+        # A real descending key since MySQL 8.0.
+        (
+            "mysql",
+            "CREATE INDEX ix ON t (a ASC, b DESC)",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST, b NULLS FIRST)",
+        ),
+    ],
+)
+def test_a_key_list_of_mixed_directions_is_no_longer_served_in_index_order(
+    source: str, sql: str, converted: str, pretty: bool
+) -> None:
+    # Was "Left out: ASC / DESC. ... its index works the same without it.": every key is
+    # ascending now, so ORDER BY a DESC, b ASC, which the source index served, sorts.
+    result = _convert(source, sql, pretty=pretty)
+    assert result.converted_sql == converted
+    assert result.classification is AUTO
+    note = _index_note(result)
+    assert f"ASC / DESC is left out: {_MIXED_DIRECTIONS}" in note
+    assert "Left out" not in note and "works the same" not in note
+
+
+def test_mixed_directions_beside_another_part_left_out() -> None:
+    note = _index_note(_pg("CREATE INDEX ix ON t USING btree (a DESC, b)"))
+    assert (
+        "Left out: USING btree. Aurora DSQL refuses it, and its index works the same without "
+        f"it. ASC / DESC is left out too: {_MIXED_DIRECTIONS}"
+    ) in note
+
+
 @pytest.mark.parametrize("pretty", [False, True])
 def test_every_refused_part_of_one_index_is_left_out_and_named_once(pretty: bool) -> None:
     result = _convert(
         "postgresql",
         "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ux ON ONLY s.t USING btree "
-        "(a DESC, b COLLATE \"C\" text_pattern_ops) INCLUDE (c) NULLS NOT DISTINCT "
+        "(a DESC, b COLLATE \"C\" text_pattern_ops DESC) INCLUDE (c) NULLS NOT DISTINCT "
         "WITH (fillfactor = 70) TABLESPACE pg_default WHERE a > 0 AND b <> ''",
         pretty=pretty,
     )
@@ -1117,6 +1258,52 @@ def test_a_mysql_index_named_concurrently_keeps_its_name() -> None:
 @pytest.mark.parametrize(
     ("sql", "converted", "left_out"),
     [
+        # Was CREATE INDEX ASYNC ON t(a): with the CONCURRENTLY cut before the parse, sqlglot
+        # read the quoted name as the keyword, so the index was named t_a_idx.
+        (
+            'CREATE INDEX CONCURRENTLY "concurrently" ON t (a)',
+            'CREATE INDEX ASYNC "concurrently" ON t(a)',
+            True,
+        ),
+        # Was CREATE INDEX ASYNC ON t(a), noted "Left out: CONCURRENTLY", which it never had.
+        (
+            'CREATE INDEX "concurrently" ON t (a)',
+            'CREATE INDEX ASYNC "concurrently" ON t(a)',
+            False,
+        ),
+        (
+            'CREATE UNIQUE INDEX "concurrently" ON t (a)',
+            'CREATE UNIQUE INDEX ASYNC "concurrently" ON t(a)',
+            False,
+        ),
+        (
+            'CREATE INDEX "CONCURRENTLY" ON t (a)',
+            'CREATE INDEX ASYNC "CONCURRENTLY" ON t(a)',
+            False,
+        ),
+        (
+            'BEGIN; CREATE INDEX "concurrently" ON t (a); CREATE INDEX CONCURRENTLY ON u (b); '
+            "COMMIT",
+            'BEGIN; CREATE INDEX ASYNC "concurrently" ON t(a); CREATE INDEX ASYNC ON u(b); COMMIT',
+            True,
+        ),
+        # Unquoted, PostgreSQL reads the keyword: an unnamed index.
+        ("CREATE INDEX concurrently ON t (a)", "CREATE INDEX ASYNC ON t(a)", True),
+    ],
+)
+def test_a_postgresql_index_named_a_quoted_concurrently_keeps_its_name(
+    sql: str, converted: str, left_out: bool, pretty: bool
+) -> None:
+    result = _convert("postgresql", sql, pretty=pretty)
+    assert result.converted_sql == converted
+    assert result.classification is AUTO
+    assert ("Left out: CONCURRENTLY." in _index_note(result)) is left_out
+
+
+@pytest.mark.parametrize("pretty", [False, True])
+@pytest.mark.parametrize(
+    ("sql", "converted", "left_out"),
+    [
         # Was a parse error, then "could not read ... left as written": InnoDB builds a btree
         # for USING HASH too.
         ("CREATE INDEX ix USING BTREE ON t (a)", "CREATE INDEX ASYNC ix ON t(a NULLS FIRST)", "USING BTREE"),
@@ -1138,9 +1325,15 @@ def test_a_mysql_index_named_concurrently_keeps_its_name() -> None:
             "ALGORITHM, LOCK",
         ),
         (
-            "CREATE INDEX ix ON t (a DESC, b ASC)",
+            "CREATE INDEX ix ON t (a DESC, b DESC)",
             "CREATE INDEX ASYNC ix ON t(a NULLS FIRST, b NULLS FIRST)",
             "ASC / DESC",
+        ),
+        # COLLATE as MySQL's _bin compares, as Aurora DSQL's C does.
+        (
+            "CREATE INDEX ix ON t (a COLLATE utf8mb4_bin)",
+            "CREATE INDEX ASYNC ix ON t(a NULLS FIRST)",
+            "COLLATE",
         ),
     ],
 )
@@ -1167,6 +1360,17 @@ def test_a_mysql_index_sqlglot_reads_only_as_written_still_gets_async() -> None:
     assert result.classification is MANUAL
     assert [w.code for w in result.warnings] == ["MYSQL_ONLY_DDL", CODE_INDEX_ASYNC]
     assert "Left out: USING BTREE." in _index_note(result)
+    # Was "so it is left as written", beside the note on ASYNC added and USING BTREE cut.
+    assert _notes(result)[0] == ("MYSQL_ONLY_DDL", _UNREAD_MYSQL_INDEX_CLAUSES)
+    assert _UNREAD_MYSQL_INDEX_CLAUSES == (
+        "The converter could not read this CREATE INDEX's MySQL clauses (such as COMMENT, "
+        "VISIBLE or KEY_BLOCK_SIZE), so they are left as written, and Aurora DSQL refuses them: "
+        "write the index for Aurora DSQL by hand without them (Schema Conversion, Step 2, "
+        "converts the source's tables in full). The statement's other notes name what was "
+        "changed."
+    )
+    for sql in ("CREATE UNIQUE INDEX ux ON t (a) INVISIBLE", "CREATE INDEX ix ON t (a) VISIBLE"):
+        assert ("MYSQL_ONLY_DDL", _UNREAD_MYSQL_INDEX_CLAUSES) in _notes(_mysql(sql))
 
 
 @pytest.mark.parametrize(
@@ -1255,6 +1459,70 @@ def test_a_non_btree_method_is_written_as_a_btree_with_schema_conversions_note(
     assert "Left out" not in _index_note(result)
 
 
+@pytest.mark.parametrize(
+    ("sql", "converted", "listed", "json"),
+    [
+        (
+            "CREATE INDEX ix ON t USING gin (a jsonb_path_ops)",
+            "CREATE INDEX ASYNC ix ON t(a)",
+            "ix (a jsonb_path_ops, for jsonb)",
+            True,
+        ),
+        (
+            "CREATE INDEX ix ON t USING gin (a jsonb_ops)",
+            "CREATE INDEX ASYNC ix ON t(a)",
+            "ix (a jsonb_ops, for jsonb)",
+            True,
+        ),
+        (
+            "CREATE INDEX ix ON t (b bytea_ops)",
+            "CREATE INDEX ASYNC ix ON t(b)",
+            "ix (b bytea_ops, for bytea)",
+            False,
+        ),
+    ],
+)
+def test_an_operator_class_for_a_type_aurora_dsql_cannot_index_is_refused_not_a_btree(
+    sql: str, converted: str, listed: str, json: bool
+) -> None:
+    # Live: a jsonb key is refused when the statement runs (0A000 "datatype jsonb is not
+    # supported in a key"). Was "a plain btree index is created instead", "Left out: the
+    # operator class ... works the same", and a job id the statement never returns.
+    result = _pg(sql)
+    assert result.converted_sql == converted
+    assert result.classification is MANUAL
+    assert _notes(result) == [
+        (
+            "INDEX_FORM",
+            "Aurora DSQL cannot index json, jsonb, interval, time with time zone or bytea "
+            f"columns, and refuses such an index when the statement runs (0A000): {listed} is "
+            "over one, as its operator class shows, so it fails there."
+            + (_JSON_EXPRESSION_INDEX_ADVICE if json else ""),
+        ),
+        (
+            CODE_INDEX_ASYNC,
+            "ASYNC is added: Aurora DSQL creates an index only with CREATE INDEX ASYNC.",
+        ),
+    ]
+
+
+def test_schema_conversion_gives_the_same_json_index_advice() -> None:
+    from dsql_migrator.core.converter import SchemaConverter
+    from dsql_migrator.core.models import ColumnDef, IndexDef, TableDef
+
+    table = TableDef(
+        name="t",
+        columns=[
+            ColumnDef(name="id", mysql_type="integer"),
+            ColumnDef(name="doc", mysql_type="jsonb"),
+        ],
+        primary_key=["id"],
+        indexes=[IndexDef(name="ix_doc", columns=["doc"])],
+    )
+    notes = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table).warnings
+    assert any(note.message.endswith("." + _JSON_EXPRESSION_INDEX_ADVICE) for note in notes)
+
+
 @pytest.mark.parametrize("source", SOURCES)
 def test_more_than_8_key_columns_is_flagged_and_include_does_not_count(source: str) -> None:
     # Live: 9 key columns, 54011 at statement time; 8 keys + INCLUDE (i) taken.
@@ -1264,11 +1532,19 @@ def test_more_than_8_key_columns_is_flagged_and_include_does_not_count(source: s
     assert result.classification is MANUAL
     assert (
         "INDEX_FORM",
-        f"Aurora DSQL refuses an index of more than {_MAX_KEY_COLUMNS} key columns (error "
-        f"54011), so ix ({_MAX_KEY_COLUMNS + 1} key columns) is left as written and fails. Keep "
-        f"at most {_MAX_KEY_COLUMNS} key columns, the most selective first. Columns in INCLUDE "
-        "(...) do not count toward the limit.",
+        f"Aurora DSQL refuses an index of more than {_MAX_KEY_COLUMNS} key columns when the "
+        f"statement runs (error 54011), so ix ({_MAX_KEY_COLUMNS + 1} key columns) fails "
+        f"there: its key columns are left as written. Keep at most {_MAX_KEY_COLUMNS} key "
+        "columns, the most selective first. Columns in INCLUDE (...) do not count toward the "
+        "limit.",
     ) in _notes(result)
+    # Refused when the statement runs: no job id, no build (the note used to say both).
+    assert _index_note(result) == (
+        "ASYNC is added: Aurora DSQL creates an index only with CREATE INDEX ASYNC."
+    )
+    # Beside an index that builds, the note still says how the build runs.
+    result = _convert(source, f"CREATE INDEX ix ON t ({keys}); CREATE INDEX iy ON t (a)")
+    assert "returns a job id at once" in _index_note(result)
     if source == "postgresql":
         eight = ", ".join("abcdefgh"[:_MAX_KEY_COLUMNS])
         result = _pg(f"CREATE INDEX ix ON t ({eight}) INCLUDE (i)")
