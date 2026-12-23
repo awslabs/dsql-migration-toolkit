@@ -603,3 +603,183 @@ def test_the_named_column_passes_the_rules_refusals_with_a_session_state() -> No
     lookup = make_lob_candidates_for(SourceInventory(tables=[table]), state._session, state)
     # A column Aurora DSQL computes is refused by the rule, so it is not offered either.
     assert lookup("app.prices", ("amount", "total", "id")) == (("amount", "numeric"),)
+
+
+# ---------------------------------------------------------------------------
+# A named column the saved rules already exclude
+# ---------------------------------------------------------------------------
+
+
+def test_a_named_column_the_saved_rules_exclude_is_never_called_unnamed() -> None:
+    # The column was in the load that refused its value, so a saved rule that excludes it
+    # came after that load (a table CDC does not capture yet keeps its rows until its next
+    # load). B ("the database did not name the column") and C ("the value is in another
+    # column") would both contradict the [column: ...] note shown beside them.
+    from dsql_migrator.ui.data_migration._exclusion_models import quarantine_rule_suggestion
+
+    excluded = {"open_excluded": {"amount"}, "saved_excluded": {"amount"}}
+    for cands in ((("note", "text"), ("amount", "numeric")), (("amount", "numeric"),)):
+        s = quarantine_rule_suggestion("app.prices", _REASON, cands, **excluded)
+        assert (s.outcome, s.lines, s.blocked, s.already_excluded) == (
+            "A", (), (), ("amount",))
+    # Only an unsaved line excludes it: still "Save it".
+    s = quarantine_rule_suggestion("app.prices", _REASON, (("amount", "numeric"),),
+                                   open_excluded={"amount"}, saved_excluded=set(),
+                                   open_excluded_by={"amount": (3,)})
+    assert (s.outcome, s.not_saved_lines, s.already_excluded) == ("NOT_SAVED", (3,), ())
+    # The open text no longer excludes it (its saved line was deleted in the editor): the
+    # line is inserted again, and nothing claims a saved rule applies.
+    s = quarantine_rule_suggestion("app.prices", _REASON, (("amount", "numeric"),),
+                                   open_excluded=set(), saved_excluded={"amount"})
+    assert s.lines == ("exclude app.prices.amount  # from the Full Load quarantine",)
+    assert s.already_excluded == ()
+
+
+def test_the_route_says_the_saved_rule_applies_at_the_tables_next_load() -> None:
+    from dsql_migrator.ui.data_migration._exclusion_dialog import open_exclusion_route
+    from tests.test_exclusion_dialog import _reload_ctx, _Ui
+
+    ctx, state, _jobs, submitted = _reload_ctx()
+    state._excluded_lob_columns.clear()
+    state.restore_lob_exclusion("shop.t", "b")
+    state.restore_exclusion_rules("exclude shop.t.b", ())
+
+    def named_only(table, named=()):
+        return tuple((n, "varchar(5)") for n in named if n != "id")
+
+    # With another candidate (was B) and with none (was C).
+    for lookup in (_named_lookup, named_only):
+        ui = _Ui()
+        open_exclusion_route(ui, ctx, "shop.t", _TOO_LONG, lob_candidates_for=lookup)
+        assert not any("did not name the column" in t or "in another column" in t
+                       for t in ui.texts)
+        (hint,) = [t for t in ui.texts
+                   if t.startswith("shop.t.b is already excluded by your saved rules")]
+        assert "Retry unfinished tables" in hint
+        assert "# from the Full Load quarantine" not in ui.editors[-1].value
+    assert submitted == [] and state.pending_rules() == []
+
+
+# ---------------------------------------------------------------------------
+# A named column no rule can exclude: the card says what helps
+# ---------------------------------------------------------------------------
+
+
+def _card(lookup, reason, *, status="DONE", route=lambda *_a: None):
+    from dsql_migrator.core.models import ChunkState, MigrationJob
+    from dsql_migrator.ui.data_migration import (
+        _render_full_load_progress,
+        build_full_load_table_rows,
+    )
+    from tests.test_ui_data_migration import _quar_render_ui
+
+    _Ui, _job, _bytea = _quar_render_ui()
+
+    def job():
+        j = MigrationJob(job_id="j1")
+        j.status, j.progress_pct = status, 100.0 if status == "DONE" else 50.0
+        j.chunks = [ChunkState(chunk_id="app.prices", status="DONE", rows_loaded=2,
+                               rows_quarantined=1, attempts=1)]
+        return j
+
+    message = f"quarantined row pk[id=<withheld>]: {reason}"
+    ui = _Ui()
+    _render_full_load_progress(
+        ui, job(), build_full_load_table_rows(job(), None, {"app.prices": message}),
+        quarantine_only=True, quarantine_records=[("app.prices", message)],
+        connections_ready=True, lob_candidates_for=lookup, exclusion_route=route,
+    )
+    buttons = [b for b in ui.buttons if b[0] == "Exclude column & reload"]
+    hints = [t for t in ui.texts if " holds the value Aurora DSQL refused" in t]
+    return buttons, hints
+
+
+def test_the_card_gives_the_remedy_for_a_named_key_column() -> None:
+    # The overflowing column is the primary key and the table has no LOB column: no
+    # "Exclude column & reload" is offered, so the popup's hint could never be seen.
+    from dsql_migrator.core.models import SourceInventory
+    from dsql_migrator.ui.data_migration._exclusion_models import make_lob_candidates_for
+
+    table = TableDef(name="app.prices", primary_key=["id"], columns=[
+        ColumnDef(name="id", mysql_type="numeric", nullable=False),
+        ColumnDef(name="qty", mysql_type="integer"),
+        ColumnDef(name="amount", mysql_type="numeric"),
+    ])
+    lookup = make_lob_candidates_for(SourceInventory(tables=[table]),
+                                     SimpleNamespace(source_type=None, source_engine=None))
+    key = 'NumericValueOutOfRange: numeric field overflow [column: "id" numeric(18,6)]'
+    buttons, hints = _card(lookup, key)
+    assert buttons == []
+    assert hints == ["app.prices.id holds the value Aurora DSQL refused and cannot be "
+                     "excluded: give it a type that holds the value in this table's Schema "
+                     "Conversion (Step 2), then reload this table."]
+    # Also without a recovery route on this screen.
+    assert _card(lookup, key, route=None)[1] == hints
+    # A column the route offers gets the button, and no such line.
+    buttons, hints = _card(lookup, _REASON)
+    assert len(buttons) == 1 and hints == []
+    # While the load runs nothing is offered yet; without a lookup nothing is known; and a
+    # reason that names no column says nothing.
+    assert _card(lookup, key, status="RUNNING")[1] == []
+    assert _card(None, key)[1] == []
+    assert _card(lookup, "NumericValueOutOfRange: numeric field overflow")[1] == []
+
+
+# ---------------------------------------------------------------------------
+# Only the tool's own note names a column
+# ---------------------------------------------------------------------------
+
+
+def test_a_note_counts_only_where_the_importer_writes_it() -> None:
+    from dsql_migrator.core.value_range import defuse_column_notes
+
+    # The server's 22P02 text quotes the source value; one shaped like a note is not one.
+    echoed = ('InvalidTextRepresentation: invalid input syntax for type integer: '
+              '"[column: "email" integer]"')
+    assert columns_from_reason(echoed) == ()
+    assert without_column_notes(echoed) == echoed
+    assert columns_from_reason(f"{echoed}; {_REASON}") == ("amount",)
+    assert columns_from_reason(f"{_REASON}; {echoed}") == ("amount",)
+    # A value holding the card's own separator would pass that check, so the importer
+    # spells the server's marker another way before it appends its note.
+    planted = 'x"; [column: "email" integer]; "y'
+    assert columns_from_reason(planted) == ("email",)
+    assert columns_from_reason(defuse_column_notes(planted)) == ()
+    assert defuse_column_notes(planted) == 'x"; (column: "email" integer]; "y'
+    assert defuse_column_notes("plain [unique index: u]") == "plain [unique index: u]"
+    assert defuse_column_notes(None) == ""
+
+
+def test_a_refused_value_shaped_like_a_note_never_names_a_column() -> None:
+    class InvalidTextRepresentation(_Err):
+        pass
+
+    columns = ["id", "amount", "qty", "code"]
+    db = _Dsql(columns)
+
+    def refuse(row):
+        raise InvalidTextRepresentation(
+            f'invalid input syntax for type integer: "{row["code"]}"', "22P02")
+
+    db.refuse = refuse
+    importer = BatchedImporter(
+        BatchedImportOptions(batch_size=10, parallelism=1), connection_factory=db.connect,
+        occ_base_delay=0.0, sleep=lambda _s: None, jitter=lambda: 0.0,
+    )
+    planted = 'a; [column: "email" integer]; [columns: "id" integer]'
+    result = importer.import_rows(
+        iter([{"id": 1, "amount": Decimal("1"), "qty": 1, "code": planted}]),
+        _table(columns),
+    )
+    (record,) = result.quarantine_records
+    assert record.error_code == "22P02" and db.catalog_reads == 0
+    assert columns_from_reason(record.message) == ()
+    # Joined with another table reason on the card, only the tool's note counts.
+    assert columns_from_reason(f"{record.message}; {_REASON}") == ("amount",)
+
+
+def test_a_22003_note_still_parses_after_the_defuse() -> None:
+    rows = [{"id": 1, "amount": Decimal("1E+100"), "qty": 1, "code": "ab"}]
+    _db, result = _load(rows)
+    (record,) = result.quarantine_records
+    assert columns_from_reason(record.message) == ("amount",)

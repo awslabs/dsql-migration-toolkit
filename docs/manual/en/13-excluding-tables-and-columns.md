@@ -692,16 +692,15 @@ lead into the same popup:
   Aurora DSQL's rejection of a number outside its column's range (`22003`) or of a string
   longer than its `varchar`/`char` (`22001`) names no column, so the tool names it in the
   reason (for example `[column: "amount" numeric(18,6)]`) and the line is for that column,
-  whatever its type; for a column that cannot be excluded (the primary key, for example)
-  the popup says to give it a type that holds the value in Schema Conversion instead. If
-  the reason points to none
-  of the table's columns (it names no type, as with `maximum column size exceeded`, or a
-  type none of its flagged columns has), the LOB section opens filtered to the table, so
-  you can pick the column with **+ add rule**. If a CDC stack
-  still holds the exclusions (or Change & reload is not offered in this session), the
-  read-only popup opens and the lines are recorded as pending. If Change & reload is
-  offered but cannot run yet (for example, before you reconnect after a restart), the
-  button is disabled with the reason.
+  whatever its type; for a column that cannot be excluded (the primary key, for example),
+  the table's quarantine entry on the Full Load step says to give it a type that holds the
+  value in Schema Conversion instead. If the reason points to none of the table's columns
+  (it names no type, as with `maximum column size exceeded`, or a type none of its flagged
+  columns has), the LOB section opens filtered to the table, so you can pick the column
+  with **+ add rule**. If a CDC stack still holds the exclusions (or Change & reload is
+  not offered in this session), the read-only popup opens and the lines are recorded as
+  pending. If Change & reload is offered but cannot run yet (for example, before you
+  reconnect after a restart), the button is disabled with the reason.
 - **CDC dead letters: "Exclude column...".** This button is enabled in every state. It
   records `exclude s.t.c  # from the CDC dead-letter queue` as a pending line, then opens
   the popup in the mode the lock allows. Follow the lock's steps (see the table above):

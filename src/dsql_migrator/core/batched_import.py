@@ -161,6 +161,7 @@ from dsql_migrator.core.value_range import (
     UNFIT_VALUE_SQLSTATES,
     ColumnRange,
     column_range,
+    defuse_column_notes,
     unfit_column_note,
     unfit_columns,
 )
@@ -1989,6 +1990,9 @@ class BatchedImporter:
         )
         if constraint and f'"{constraint}"' not in message:
             message = f"{message} [unique index: {constraint}]"
+        # The server's words can echo a source value (22P02 quotes it): one shaped like
+        # the column note would pre-fill a rule for a column the data picked.
+        message = defuse_column_notes(message)
         message += self._unfit_column_note(work, row, exc, pool)
         record = QuarantineRecord(
             table=work.table_name,

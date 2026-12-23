@@ -272,9 +272,14 @@ def unfit_columns(
 
 # " [column: "amount" numeric(18,6)]" / " [columns: "a" integer, "b" numeric(10,2)]": the
 # column quoted as PostgreSQL quotes an identifier (a '"' doubled), so a name holding
-# quotes, commas or brackets still parses back exactly.
+# quotes, commas or brackets still parses back exactly. The note ENDS its reason (the
+# importer appends it last); the Full Load card joins a table's reasons with "; ".
 _NOTE_MARKER = re.compile(r" ?\[columns?: ")
 _NOTE_ITEM = re.compile(r'"((?:[^"]|"")+)" ([a-z][a-z ]*[a-z](?:\(-?\d+(?:,-?\d+)?\))?)')
+_REASON_SEPARATOR = "; "
+# The marker as the server's words may hold it: the text of a refused row can echo a
+# source VALUE (22P02 'invalid input syntax for type integer: "<value>"'), shaped like one.
+_SERVER_MARKER = re.compile(r"\[(columns?): ")
 
 
 def unfit_column_note(columns: "Sequence[tuple[str, str]]") -> str:
@@ -287,8 +292,17 @@ def unfit_column_note(columns: "Sequence[tuple[str, str]]") -> str:
     return f" [{'column' if len(columns) == 1 else 'columns'}: {items}]"
 
 
+def defuse_column_notes(text: object) -> str:
+    """``text`` -- the server's words for a refused row -- with every ``[column: `` /
+    ``[columns: `` spelled ``(column: ``, so a source value the server echoes never reads
+    as a note this module wrote (a rule pre-filled for a column the DATA picked). The
+    importer applies it before it appends its own note. Pure."""
+    return _SERVER_MARKER.sub(r"(\1: ", str(text or ""))
+
+
 def _column_notes(text: str) -> "list[tuple[int, int, list[str]]]":
-    """``(start, end, names)`` of each well-formed note in ``text``."""
+    """``(start, end, names)`` of each well-formed note in ``text`` that ends its reason --
+    the text, or one of its ``"; "``-joined parts -- as the importer writes it."""
     notes: list[tuple[int, int, list[str]]] = []
     at = 0
     while (marker := _NOTE_MARKER.search(text, at)) is not None:
@@ -299,9 +313,14 @@ def _column_notes(text: str) -> "list[tuple[int, int, list[str]]]":
             if not text.startswith(", ", pos):
                 break
             pos += 2
-        if names and text.startswith("]", pos):
-            notes.append((marker.start(), pos + 1, names))
-            at = pos + 1
+        end = pos + 1
+        if (
+            names
+            and text.startswith("]", pos)
+            and (end == len(text) or text.startswith(_REASON_SEPARATOR, end))
+        ):
+            notes.append((marker.start(), end, names))
+            at = end
         else:
             at = marker.end()
     return notes
@@ -338,6 +357,7 @@ __all__ = [
     "ColumnRange",
     "column_range",
     "columns_from_reason",
+    "defuse_column_notes",
     "unfit_column_note",
     "unfit_columns",
     "without_column_notes",

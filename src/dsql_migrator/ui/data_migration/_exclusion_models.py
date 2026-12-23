@@ -325,6 +325,30 @@ def quarantine_candidates(
     return tuple(found or ())
 
 
+def quarantine_blocked_columns(
+    candidates: "Sequence[tuple[str, str]]", reason_text: str
+) -> "tuple[str, ...]":
+    """The columns ``reason_text`` names (``[column: ...]``) that ``candidates`` -- what
+    :func:`quarantine_candidates` returned -- do not offer: the primary key, a column the
+    rule refuses, or one the inventory no longer has. Only a type that holds the value helps
+    them (:func:`blocked_column_hint`)."""
+    from dsql_migrator.core.value_range import columns_from_reason
+
+    offered = {column for column, _type in candidates}
+    return tuple(c for c in columns_from_reason(reason_text) if c not in offered)
+
+
+def blocked_column_hint(table: str, columns: "Sequence[str]") -> str:
+    """What to do about each column of :func:`quarantine_blocked_columns`: the quarantine
+    card's line when it names one, and the route's note."""
+    return " ".join(
+        f"{table}.{c} holds the value Aurora DSQL refused and cannot be excluded: give it a "
+        "type that holds the value in this table's Schema Conversion (Step 2), then reload "
+        "this table."
+        for c in columns
+    )
+
+
 def _reason_columns(
     candidates: "Sequence[tuple[str, str]]", reason_text: str, source_type: SourceType
 ) -> "tuple[str, ...]":
@@ -1138,7 +1162,8 @@ class QuarantineSuggestion:
 
     ``outcome``: ``A`` (``lines`` to insert, one per column the reason names -- by name, or
     by its type -- that the open rules leave open; ``kept`` maps a column an include keeps
-    to its line; ``blocked`` are columns it names that the route cannot offer),
+    to its line; ``blocked`` are columns it names that the route cannot offer;
+    ``already_excluded`` are columns it names that the saved rules exclude),
     ``NOT_SAVED`` (only an unsaved or pending line -- ``not_saved_lines`` -- excludes it:
     Save), ``B`` (the reason names no open column: pick one; ``filter_table`` when section
     4 has rows for it) or ``C`` (the saved rules exclude every flagged column: the value
@@ -1154,6 +1179,10 @@ class QuarantineSuggestion:
     # Columns the reason names that are not offered (the primary key, a column the rule
     # refuses, or one the inventory no longer has): only a type change helps them.
     blocked: "tuple[str, ...]" = ()
+    # Columns the reason names that the saved (and open) rules already exclude: the load
+    # that refused the value ran before the rule (a table CDC does not capture yet keeps
+    # its rows until its next load), so that load applies it.
+    already_excluded: "tuple[str, ...]" = ()
 
 
 def quarantine_rule_suggestion(
@@ -1182,8 +1211,13 @@ def quarantine_rule_suggestion(
     by_line = dict(open_excluded_by or {})
     open_c = open_lob_candidates(candidates, open_excluded)
     saved_c = open_lob_candidates(candidates, saved_excluded)
-    offered = {column for column, _type in candidates}
-    blocked = tuple(c for c in columns_from_reason(reason_text) if c not in offered)
+    blocked = quarantine_blocked_columns(candidates, reason_text)
+    # A column the reason names was in the load that refused its value: when the rules
+    # exclude it now, they changed after that load -- never "the value is in another column".
+    still = {column for column, _type in (*open_c, *saved_c)}
+    already_excluded = tuple(
+        c for c in columns_from_reason(reason_text) if c not in blocked and c not in still
+    )
     pre_open = _reason_columns(open_c, reason_text, source_type)
     if pre_open:
         schema, _sep, rest = table.partition(".")
@@ -1198,14 +1232,15 @@ def quarantine_rule_suggestion(
             lines.append("exclude " + ".".join(rule_part_token(x) for x in (schema, rest, column))
                          + f"  {QUARANTINE_RULE_COMMENT}")
         return QuarantineSuggestion("A", tuple(lines), kept, unwritable=tuple(unwritable),
-                                    blocked=blocked)
+                                    blocked=blocked, already_excluded=already_excluded)
     pre_saved = _reason_columns(saved_c, reason_text, source_type)
     if pre_saved:
         lines = tuple(sorted({n for c in pre_saved for n in by_line.get(c, ())}))
         return QuarantineSuggestion("NOT_SAVED", not_saved_lines=lines)
-    if blocked:
-        # The reason named the column, so "the database did not name it" would be false.
-        return QuarantineSuggestion("A", blocked=blocked)
+    if blocked or already_excluded:
+        # The reason named the column, so "the database did not name it" (B) and "the value
+        # is in another column" (C) would both be false.
+        return QuarantineSuggestion("A", blocked=blocked, already_excluded=already_excluded)
     if saved_c:
         if open_c:
             return QuarantineSuggestion("B", filter_table=True)

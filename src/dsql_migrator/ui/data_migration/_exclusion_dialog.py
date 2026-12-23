@@ -32,6 +32,7 @@ from dsql_migrator.core.exclusion_rules import (
 from dsql_migrator.ui.data_migration._models import (
     SCROLL_TO_MIGRATION_TYPE_JS,
     _CDC_MIGRATION_TYPES,
+    blocked_column_hint,
     capture_ambiguity_warning,
     capture_exclusion_mismatch,
     cdc_capture_exclusions,
@@ -2038,10 +2039,13 @@ def _route_hint(outcome, table: str, text: str, editable: bool, when: str,
                   for c in outcome.unwritable]
         # A column the reason names (22003 / 22001) that cannot be excluded here, e.g. the
         # primary key: the remedy is a type that holds the value.
-        notes += [f"{table}.{c} holds the value Aurora DSQL refused and cannot be excluded "
-                  "here: give it a type that holds the value in this table's Schema "
-                  "Conversion (Step 2), then reload this table."
-                  for c in outcome.blocked]
+        if outcome.blocked:
+            notes.append(blocked_column_hint(table, outcome.blocked))
+        # One the saved rules exclude since the load that refused its value.
+        notes += [f"{table}.{c} is already excluded by your saved rules: the load that "
+                  "dropped these rows ran before that rule, and the table's next load on the "
+                  "Full Load step (Retry unfinished tables) applies it."
+                  for c in outcome.already_excluded]
         if not notes:
             return None
         go_to = tuple(sorted({n[0] for n in outcome.kept.values() if n})) if editable else ()

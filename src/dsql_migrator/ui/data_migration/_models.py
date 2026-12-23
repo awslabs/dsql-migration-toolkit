@@ -50,6 +50,8 @@ from dsql_migrator.ui.data_migration._exclusion_models import (  # noqa: F401
     preselect_lob_columns_for_reason,
     make_lob_candidates_for,
     quarantine_candidates,
+    quarantine_blocked_columns,
+    blocked_column_hint,
     _reason_columns,
     scope_lob_candidates,
     ExclusionInputs,

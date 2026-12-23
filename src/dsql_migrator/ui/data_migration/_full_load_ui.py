@@ -31,6 +31,7 @@ from dsql_migrator.core.models import (
     StepStatus,
 )
 from dsql_migrator.core.target_connection import DsqlConnector
+from dsql_migrator.core.value_range import columns_from_reason
 from dsql_migrator.core.exclusion_overlay import OverlayRefusedError, build_overlay_statements
 from dsql_migrator.core.target_introspector import (
     target_overlay_facts,
@@ -69,6 +70,7 @@ from dsql_migrator.ui.data_migration._models import (
     _CDC_MIGRATION_TYPES,
     _LOAD_STATE_ORDER,
     _UNAVAILABLE,
+    blocked_column_hint,
     build_full_load_table_rows,
     format_error_summary,
     format_table_timing,
@@ -79,6 +81,7 @@ from dsql_migrator.ui.data_migration._models import (
     is_quarantine_message,
     mysql_reads_may_split,
     parse_quarantine_message,
+    quarantine_blocked_columns,
     quarantine_candidates,
     SPLIT_SET_FIXED,
     split_read_tables,
@@ -2988,6 +2991,7 @@ def _quarantine_detail_row(
     primary_keys: "Sequence[str]" = (),
     reasons: "Sequence[str]" = (),
     action=None,
+    hint: "Optional[str]" = None,
 ) -> None:
     """Render one table's dropped rows: the table, every primary key, and the reason(s).
 
@@ -3000,7 +3004,8 @@ def _quarantine_detail_row(
     One card per table keeps this compact as the count grows: 12 chips instead of 12 cards
     each repeating the same table name, reason and Reload button. Beyond that the chips are
     truncated with a "+N more" marker -- the full list is always in the downloadable error
-    log, so the screen does not need to be exhaustive.
+    log, so the screen does not need to be exhaustive. ``hint``: what to do, under the
+    reasons (a named column no rule can exclude).
     """
     shown = list(primary_keys[:_QUARANTINE_PK_CHIP_LIMIT])
     hidden = max(0, len(primary_keys) - len(shown))
@@ -3032,6 +3037,8 @@ def _quarantine_detail_row(
                         )
             for reason in reasons:
                 ui.label(reason).classes("text-xs text-gray-700 break-words")
+            if hint:
+                inline_hint(ui, hint, tone="info", classes="text-xs break-words")
         if action is not None:
             with ui.row().classes("items-center gap-1 no-wrap shrink-0"):
                 action()
@@ -3431,7 +3438,7 @@ def _render_full_load_progress(
     # A quarantine table is DONE (not "unfinished"), so the retry checklist does
     # not cover it; a per-row Reload stays here for "I fixed the source value,
     # reload just this table".
-    def _quar_actions(table_name: str, reason_text: str):
+    def _quar_actions(table_name: str, reason_text: str, columns: "Sequence" = ()):
         # Quarantine rows get BOTH an AI Assist (why were they dropped + options) and
         # the per-table Reload. The AI chat is scoped to the quarantine reason so it is
         # not the generic "table failed" question -- these rows loaded, specific values
@@ -3449,12 +3456,12 @@ def _render_full_load_progress(
                 ),
                 tooltip="Ask AI why these rows were dropped and what your options are.",
             )
-            _quar_exclude_reload(table_name, reason_text)()
+            _quar_exclude_reload(table_name, reason_text, columns)()
             _quar_reload(table_name)()
 
         return _render
 
-    def _quar_exclude_reload(table_name: str, reason_text: str):
+    def _quar_exclude_reload(table_name: str, reason_text: str, columns: "Sequence" = ()):
         """The bundled "exclude the oversized column and reload this table" affordance.
 
         Sits with Reload because it answers the same question ("these rows were dropped,
@@ -3462,14 +3469,13 @@ def _render_full_load_progress(
         source value was shrunk), this drops the column that cannot fit and reloads, which
         is the only in-tool way forward when the value is legitimately over 1 MiB. Without
         it the sole escape was Start over, discarding Evaluation, Schema Conversion and
-        the CDC inputs to change one checkbox.
+        the CDC inputs to change one checkbox. ``columns``: :func:`quarantine_candidates`
+        for the table -- the LOB candidates, plus the column the reason names (a number out
+        of its column's range, a string too long for its varchar), whatever its type.
         """
         def _btn() -> None:
             if exclusion_route is None or not terminal:
                 return
-            # The LOB candidates, plus the column the reason names (a number out of its
-            # column's range, a string too long for its varchar), whatever its type.
-            columns = quarantine_candidates(lob_candidates_for, table_name, reason_text)
             if not columns:
                 return  # nothing excludable on this table -> do not offer a dead button
             label = "Exclude column & reload"
@@ -3747,12 +3753,27 @@ def _render_full_load_progress(
                     else ("the target rejected a value in this row (the reason is no "
                           "longer in this session's error log)")
                 )
+                # Read once a load ended, as the button needs it, or the reason names a
+                # column (22003 / 22001): one no rule can exclude -- the primary key, say --
+                # gets its remedy here, since the button may not be offered at all then.
+                named = (
+                    terminal
+                    and lob_candidates_for is not None
+                    and bool(columns_from_reason(reason_text))
+                )
+                columns = (
+                    quarantine_candidates(lob_candidates_for, table_name, reason_text)
+                    if terminal and (exclusion_route is not None or named)
+                    else ()
+                )
+                blocked = quarantine_blocked_columns(columns, reason_text) if named else ()
                 _quarantine_detail_row(
                     ui,
                     table=table_name,
                     primary_keys=pks,
                     reasons=reasons,
-                    action=_quar_actions(table_name, reason_text),
+                    action=_quar_actions(table_name, reason_text, columns),
+                    hint=blocked_column_hint(table_name, blocked) or None,
                 )
 
 def _render_foreign_key_action(
