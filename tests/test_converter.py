@@ -3181,6 +3181,27 @@ def test_collation_changes_behaviour_per_engine() -> None:
     assert pg == ["c0", "c1", "c2", "c3", "c4", "c5"]
 
 
+def test_a_recorded_postgresql_collation_counts_whatever_its_name() -> None:
+    """PostgreSQL's collation names are case-sensitive: the enricher leaves out exactly
+    'default', 'C' and 'POSIX', so a recorded "c", "posix" or "Default" is a collation a user
+    created, which may be case-insensitive. Schema Conversion warns on every recorded one, as
+    before the Query Converter shared the rule: it had stopped warning on these (they were
+    upper-cased and matched)."""
+    from dsql_migrator.core.converter import collation_changes_behaviour
+
+    names = ("c", "posix", "Default", "C", "POSIX", "default")
+    table = _collated_table(*names)
+    assert [c.name for c in table.columns if collation_changes_behaviour(c, is_postgres=True)] == [
+        f"c{i}" for i in range(len(names))
+    ]
+    notes = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table).warnings
+    assert any(
+        "Columns (c0 (c), c1 (posix), c2 (Default), c3 (C), c4 (POSIX), c5 (default)) use a "
+        "non-default PostgreSQL collation" in w.message
+        for w in notes
+    )
+
+
 def test_both_collation_warnings_report_exactly_the_columns_the_rule_picks(monkeypatch) -> None:
     """One rule behind both notes: each warning names the columns collation_changes_behaviour
     accepts, for its own engine, and no others -- replaced by a stand-in, the notes follow

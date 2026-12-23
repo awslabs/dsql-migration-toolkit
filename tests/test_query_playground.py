@@ -1129,6 +1129,64 @@ def test_convert_reads_the_zone_set_time_zone_system_names_from_evaluation() -> 
     assert convert("SET time_zone = SYSTEM", evaluated=False) == "SET time_zone = SYSTEM"
 
 
+def test_convert_grades_an_index_by_its_key_columns_types_from_evaluation() -> None:
+    """Once Evaluation has run, a CREATE INDEX over a jsonb column is told it fails on Aurora
+    DSQL (0A000 when the statement runs), not shown as converted cleanly."""
+    import sys
+    import types
+
+    from dsql_migrator.core.models import ColumnDef, SourceInventory, SourceType, TableDef
+    from dsql_migrator.ui import query_playground as qp
+    from dsql_migrator.ui.session import SessionStore
+    from tests.test_ui_connect_ai_status import _io_bound, _Ui
+
+    table = TableDef(
+        name="p600q.t",
+        columns=[ColumnDef(name="id", mysql_type="integer"), ColumnDef(name="doc", mysql_type="jsonb")],
+        primary_key=["id"],
+    )
+    inventory = SourceInventory(tables=[table])
+    evaluation = types.SimpleNamespace(result=types.SimpleNamespace(inventory=inventory))
+    eval_store = types.SimpleNamespace(get_or_create=lambda _sid: evaluation)
+
+    def convert(sql: str, *, evaluated: bool):
+        store = SessionStore()
+        store.get_or_create("s").set_restored_source_type(SourceType.POSTGRES)
+        playground = PlaygroundStore()
+        state = playground.get_or_create("s")
+        state.sql = sql
+        ui = _Ui()
+        fake = types.ModuleType("nicegui")
+        fake.ui = ui  # type: ignore[attr-defined]
+        fake.run = types.SimpleNamespace(io_bound=_io_bound, cpu_bound=_io_bound)  # type: ignore[attr-defined]
+        saved = sys.modules.get("nicegui")
+        sys.modules["nicegui"] = fake
+        try:
+            content = qp.build_query_playground_screen(
+                store, "s", playground_store=playground,
+                eval_store=eval_store if evaluated else None,
+            )
+            content(lambda: None)
+            ui.find_button("Convert").click()
+        finally:
+            if saved is None:
+                sys.modules.pop("nicegui", None)
+            else:
+                sys.modules["nicegui"] = saved
+        assert state.result is not None
+        return state.result
+
+    result = convert("CREATE INDEX ix_pg20 ON p600q.t (doc)", evaluated=True)
+    assert result.classification is Classification.MANUAL
+    assert any(
+        "ix_pg20 (doc jsonb) is over one, so it fails there." in w.message for w in result.warnings
+    )
+    # Without the inventory the column's type is unknown: graded as before.
+    assert convert(
+        "CREATE INDEX ix_pg20 ON p600q.t (doc)", evaluated=False
+    ).classification is Classification.AUTO
+
+
 def test_an_automatic_note_is_shown_for_information(monkeypatch) -> None:
     # v0.1.595: SET NAMES utf8mb4 COLLATE x is Automatic with a note that the COLLATE is left
     # out -- the first Automatic note. It read "No conversion issues were found" over a green
