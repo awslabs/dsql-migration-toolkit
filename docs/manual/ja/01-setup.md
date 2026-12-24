@@ -102,24 +102,19 @@ uv run dsql-migration-toolkit ui
 
 ## 1.3 ツールを AWS 上で実行する (ECS Fargate)
 
-実際のマイグレーションでは、多くのチームがツールを **シングルタスクの ECS Fargate サービス** として
-Application Load Balancer の背後に(任意で Amazon Cognito OIDC 認証によるゲート付きで)デプロイし、
-コンテナイメージは Amazon ECR に置きます。パラメータ化された完全な CloudFormation フローは
-[`deploy/DEPLOYMENT.ja.md`](../../../deploy/DEPLOYMENT.ja.md) にあります。要点は次のとおりです。
+実際のマイグレーションでは、多くのチームがツールをソースのある VPC に **シングルタスクの ECS Fargate
+サービス** として、Application Load Balancer の背後にデプロイします。リポジトリを clone した場所から、
+コマンド 1 つでデプロイします (v0.1.603 以降):
 
 ```bash
-# 1. イメージをビルド + プッシュ。ローカルに Docker がない場合は AWS CodeBuild を使用(イメージ URI を出力):
-AWS_REGION=us-east-1 deploy/build_in_codebuild.sh
-
-# 2. app-stack (ECS Fargate + ALB + IAM) をデプロイし、そのイメージ URI と
-#    VPC/サブネット/証明書/DSQL/ソースの詳細をパラメータとして渡す。
-#    正確な aws cloudformation deploy コマンドは deploy/DEPLOYMENT.ja.md を参照。
+uv run dsql-migration-toolkit deploy --dsql <クラスター ARN> --source <RDS 識別子>
 ```
 
-新規の `git clone` から最小限のセットアップでデプロイできます — コネクタプラグインのアーティファクトは
-コミット済みで(Java/Maven ツールチェーンは不要)、ツールは自身の S3 バケットをプロビジョニングして
-アーティファクトを自らアップロードし、任意の CDC インフラは自動検出されます。VpcId のように推論
-できないものだけを入力します。
+この 2 つからリージョン、VPC、サブネット、セキュリティグループ、ポートを見つけ、すべての値と変更を
+表示し、確認するまで何も作成しません。約 5 分で終わり、アプリのアドレスを表示します。もう一度実行すると
+アプリを更新し、`status` は状態とアドレスを表示し、`destroy` はアプリを削除します。HTTPS には ACM の
+証明書 (`--certificate`) が必要で、ない場合は自己署名のテスト用証明書を作るか尋ねます。オプションと、
+CloudFormation で手動でデプロイする手順は[デプロイガイド](../../../deploy/DEPLOYMENT.ja.md)にあります。
 
 > **VPC とサブネットは、デプロイ先のアカウントが所有している必要があります。** RAM で共有
 > された (クロスアカウントの) サブネットはサポートしません — CDC デプロイロールの EC2 権限は
@@ -156,8 +151,8 @@ AWS_REGION=us-east-1 deploy/build_in_codebuild.sh
 ## 1.4 単一 EC2 ホストで実行する (ソースから)
 
 **コンテナ/ECR や AWS Lambda を使えないアカウント**では、ツールを **VPC 内の単一 EC2 ホスト上で
-ソースのまま**実行します — ビルドや取得するイメージはありません。パラメータ化された CloudFormation
-フロー(`deploy/cloudformation-ec2.yaml`)、パラメータ、SSM ポートフォワードのコマンドは
+ソースのまま**実行します — ビルドや取得するイメージはありません。上のコマンドに `--target ec2` を
+付けると、アプリを開く SSM ポートフォワードのコマンドも表示します。詳細は
 [デプロイガイド](../../../deploy/DEPLOYMENT.ja.md#単一-ec2-ホストで実行-ソースからlambda-free)に
 あり、要点は次のとおりです。
 

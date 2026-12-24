@@ -97,23 +97,19 @@ git-ignore되며 로컬 개발 전용입니다.
 
 ## 1.3 AWS에서 실행 (ECS Fargate)
 
-실제 마이그레이션에서는 대부분 도구를 **단일 태스크 ECS Fargate 서비스**로 Application Load
-Balancer 뒤에(선택적으로 Amazon Cognito OIDC 인증) 배포하고, 컨테이너 이미지는 Amazon ECR에
-둡니다. 파라미터화된 전체 CloudFormation 흐름은
-[`deploy/DEPLOYMENT.md`](../../../deploy/DEPLOYMENT.md)에 있고, 핵심은:
+실제 마이그레이션에서는 대부분 도구를 소스가 있는 VPC에 **단일 태스크 ECS Fargate 서비스**로,
+Application Load Balancer 뒤에 배포합니다. 저장소를 clone한 곳에서 명령 하나로 배포합니다
+(v0.1.603 이상):
 
 ```bash
-# 1. 이미지 빌드 + 푸시. 로컬 Docker가 없으면 AWS CodeBuild 사용(이미지 URI 출력):
-AWS_REGION=us-east-1 deploy/build_in_codebuild.sh
-
-# 2. app-stack(ECS Fargate + ALB + IAM) 배포. 위 이미지 URI와
-#    VPC/서브넷/인증서/DSQL/소스 정보를 파라미터로 전달.
-#    정확한 aws cloudformation deploy 명령은 deploy/DEPLOYMENT.md 참조.
+uv run dsql-migration-toolkit deploy --dsql <클러스터 ARN> --source <RDS 식별자>
 ```
 
-새 `git clone`만으로 최소 설정으로 배포할 수 있습니다 — 커넥터 플러그인 아티팩트가 커밋돼 있고(Java/Maven
-툴체인 불필요), 도구가 자체 S3 버킷을 만들어 아티팩트를 직접 업로드하며, 선택적 CDC 인프라는 자동
-발견됩니다. VpcId처럼 추론할 수 없는 것만 입력하면 됩니다.
+두 값에서 리전, VPC, 서브넷, 보안 그룹, 포트를 찾아 모든 값과 변경 내용을 보여 주며, 확인하기 전에는
+아무것도 만들지 않습니다. 약 5분 뒤 끝나면 앱 주소를 출력합니다. 같은 명령을 다시 실행하면 앱을
+업데이트하고, `status`는 상태와 주소를 보여 주며, `destroy`는 앱을 삭제합니다. HTTPS에는 ACM
+인증서(`--certificate`)가 필요하고, 없으면 자체 서명 테스트 인증서를 만들지 물어봅니다. 옵션과
+CloudFormation으로 직접 배포하는 절차는 [배포 가이드](../../../deploy/DEPLOYMENT.ko.md)에 있습니다.
 
 > **VPC와 서브넷은 배포하는 계정이 소유해야 합니다.** RAM으로 공유된(교차 계정) 서브넷은
 > 지원하지 않습니다 — CDC 배포 역할의 EC2 권한이 이 계정의 리소스로 스코핑돼 있어서,
@@ -146,8 +142,8 @@ AWS_REGION=us-east-1 deploy/build_in_codebuild.sh
 ## 1.4 단일 EC2 호스트에서 실행 (소스에서)
 
 **컨테이너/ECR나 AWS Lambda를 쓸 수 없는 계정**에서는 도구를 **VPC 안의 단일 EC2 호스트에서 소스
-그대로** 실행합니다 — 빌드하거나 가져올 이미지가 없습니다. 파라미터화된 CloudFormation 절차
-(`deploy/cloudformation-ec2.yaml`), 파라미터, SSM 포트포워드 명령은
+그대로** 실행합니다 — 빌드하거나 가져올 이미지가 없습니다. 위 명령에 `--target ec2`를 붙이면
+되고, 앱을 여는 SSM 포트포워드 명령을 출력합니다. 자세한 내용은
 [배포 가이드](../../../deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서-lambda-free)에
 있으며, 요지는:
 

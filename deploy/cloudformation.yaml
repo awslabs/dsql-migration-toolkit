@@ -1766,6 +1766,11 @@ Resources:
           Value: "true"
         - Key: stickiness.type
           Value: lb_cookie
+        # The service runs one task and stops it before it starts the next, so nobody can
+        # use the app while the old target drains: the default of 300s only makes an update
+        # that much longer (measured: 6 of its 10 minutes).
+        - Key: deregistration_delay.timeout_seconds
+          Value: "10"
 
   HttpsListener:
     Type: AWS::ElasticLoadBalancingV2::Listener

@@ -1673,23 +1673,35 @@ def test_an_ec2_update_prints_the_port_forward_and_what_it_does_not_do(aws: Fake
     assert "first boot only" in ask.text
 
 
-@pytest.mark.parametrize(
-    ("replacement", "does"),
-    [("True", "replaces the host"), ("Conditional", "may replace the host")],
-)
-def test_an_update_that_replaces_the_host_does_not_promise_success(
-    aws: FakeAws, replacement: str, does: str
-) -> None:
+@pytest.mark.parametrize("yes", [False, True])
+def test_an_update_that_replaces_the_host_is_refused(aws: FakeAws, yes: bool) -> None:
+    # Tried on AWS: "vol-... is already attached to an instance", then a rollback.
     _host(aws)
-    aws.changes = [_change("Modify", "AppHost", "AWS::EC2::Instance", replacement)]
+    aws.changes = [_change("Modify", "AppHost", "AWS::EC2::Instance", "True")]
+    ask = Person(True)
+    with pytest.raises(DeployError, match="(?s)replaces the host.*another --stack-name"):
+        _deploy(aws, ask, target="ec2", yes=yes)
+    assert "execute_change_set" not in aws.names() and aws.change_set is None
+    dry = Person()
+    _deploy(aws, dry, target="ec2", dry_run=True)
+    assert "WARNING: this update replaces the host" in dry.text
+
+
+def test_an_update_that_may_replace_the_host_says_what_happens_then(aws: FakeAws) -> None:
+    _host(aws)
+    aws.changes = [_change("Modify", "AppHost", "AWS::EC2::Instance", "Conditional")]
     ask = Person(True)
     _deploy(aws, ask, target="ec2")
     before = ask.text.split("Applying.")[0]
-    assert f"WARNING: this update {does}" in before and "not been tested" in before
-    assert "may fail and roll back" in before and "another --stack-name" in before
-    assert "from main as it is now" in before
-    assert ("first boot only" in before) == (replacement == "Conditional")
-    assert "4 minutes" not in ask.text
+    assert "WARNING: this update may replace the host" in before
+    assert "fails and is rolled back" in before and "another --stack-name" in before
+    assert "first boot only" in before and "4 minutes" not in ask.text
+
+
+def test_a_missing_target_is_named_before_an_unknown_parameter(aws: FakeAws) -> None:
+    _host(aws)
+    with pytest.raises(UsageError, match="single EC2 host.*Add --target ec2"):
+        _deploy(aws, _nobody(), stack_name=HOST, set={"InstanceType": "t3.xlarge"}, **YES)
 
 
 def test_a_host_goes_only_where_its_instance_type_is_offered(aws: FakeAws) -> None:

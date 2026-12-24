@@ -1351,6 +1351,7 @@ def follow(
     """
     look = f"To look at it: {command('status', name, aws.region, profile)}"
     events: list[dict] = []
+    shown: dict[str, str] = {}
     failures = 0
     try:
         while True:
@@ -1377,7 +1378,11 @@ def follow(
                 clock = f"{stamp:%H:%M:%S}  " if isinstance(stamp, datetime) else ""
                 reason = event.get("ResourceStatusReason")
                 tail = f"  {reason}" if reason and status.endswith("_FAILED") else ""
-                ask.say(f"  {clock}{status:<28} {event.get('LogicalResourceId')}{tail}")
+                # CloudFormation repeats a resource's IN_PROGRESS event once it has an ID.
+                logical = str(event.get("LogicalResourceId"))
+                if shown.get(logical) != status or tail:
+                    ask.say(f"  {clock}{status:<28} {logical}{tail}")
+                shown[logical] = status
                 if event.get("PhysicalResourceId") == stack_id and not status.endswith(
                     "_IN_PROGRESS"
                 ):
@@ -1536,8 +1541,6 @@ def deploy(
     name = request.stack_name or stack.default_name
     check_stack_name(name, stack, new=False)
     template = load_template(stack, template_dir)
-    for key, value in request.set.items():
-        template.check(key, value, request.origins.get(f"set.{key}", "--set"))
     aws = Aws(session, resolve_region(request, session))
     job = _Deploy(request, aws, ask, stack, name, template)
     job.account = _caller_account(aws)
@@ -1560,6 +1563,9 @@ def deploy(
             job.previous = stack_parameters(existing)
     if job.previous is None:
         check_stack_name(name, stack, new=True)
+    # After the stack is identified: a missing --target must not read as an unknown parameter.
+    for key, value in request.set.items():
+        template.check(key, value, request.origins.get(f"set.{key}", "--set"))
 
     ask.say(
         f"{'Updating' if job.previous is not None else 'Creating'} the {stack.label} {name} in "
@@ -2122,18 +2128,20 @@ def _say_what_the_host_runs(
         if c.get("ResourceType") == "AWS::EC2::Instance" and c.get("Action") == "Modify"
     }
     job.host_replaced = bool(replaced & {"True", "Conditional"})
-    if job.host_replaced:
-        s3 = job.effective(values, "SourceMode") == "s3"
-        source = job.effective(values, "SourceS3Uri" if s3 else "SourceRepoRef")
-        does = "replaces" if "True" in replaced else "may replace"
-        job.ask.say(
-            f"WARNING: this update {does} the host. Replacing a host through an update has not "
-            "been tested, and it may fail and roll back, because the state volume is still "
-            "attached to the old host. The app is interrupted either way. The safe way is a new "
-            "stack: deploy with another --stack-name (it does not have this host's saved "
-            "sessions), then destroy this one. A replaced host "
-            f"installs the app again, from {source} as it is now."
+    instead = (
+        "CloudFormation attaches the state volume to the new host while the old one still has it, "
+        "so the update fails and is rolled back. Deploy a new stack with another --stack-name (it "
+        "does not have this host's saved sessions), then destroy this one."
+    )
+    if "True" in replaced and not job.request.dry_run:
+        raise DeployError(
+            "Stopped: this update replaces the host, which cannot work. The template takes the "
+            "latest Amazon Linux image, so any update replaces the host once AWS has published "
+            f"a newer one. {instead} Nothing was changed."
         )
+    if job.host_replaced:
+        does = "replaces" if "True" in replaced else "may replace"
+        job.ask.say(f"WARNING: this update {does} the host. {instead}")
     if "True" not in replaced:
         job.ask.say(
             "Note: the host installs the app and its settings at first boot only: this update "

@@ -767,7 +767,8 @@ uv run dsql-migration-toolkit deploy
 
 이미지는 체크아웃의 버전으로 바뀝니다. 주지 않은 파라미터는 지금 값을 유지하므로 `--dsql`과
 `--source`는 필요 없습니다. 변경 내용을 보여 주고 교체되거나 제거되는 것을 표시한 다음 확인을 받습니다.
-`--yes`를 주면, 로그인 사용자, 로드 밸런서, EC2 호스트를 교체하거나 제거하는 업데이트에서는 적용하지 않고 멈춥니다.
+`--yes`를 주면, 로그인 사용자나 로드 밸런서를 교체하거나 제거하는 업데이트에서는 적용하지 않고 멈춥니다.
+EC2 호스트를 교체하는 업데이트는 성공할 수 없으므로 항상 거부합니다([단일 EC2 호스트](#단일-ec2-호스트에서-실행-소스에서-lambda-free) 참고).
 **실행 중인 작업을 먼저 끝내거나 정지하세요.** 업데이트로 앱이 재시작될 수 있습니다.
 
 설정을 바꿀 때는 `deploy --set ContainerCpu=4096 --set ContainerMemory=8192`처럼 바꿀 것만 주면 됩니다.
@@ -1309,7 +1310,7 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 > - `SourceMode`, `SourceS3Uri`, `SourceRepoUrl`, `SourceRepoRef`는 첫 부팅 때만 읽습니다: 나중에
 >   바꿔도 호스트에서는 아무것도 바뀌지 않습니다.
 > - 그래서 호스트는 첫 부팅 때의 버전으로 실행됩니다. 더 새 버전(예: S3 버킷 소유자 확인이 들어간 버전)을
->   실행하려면 그 버전으로 새 스택을 배포하세요(또는 인스턴스를 교체). 호스트가 CDC 인프라를 배포했다면
+>   실행하려면 그 버전으로 새 스택을 배포하세요. 호스트가 CDC 인프라를 배포했다면
 >   먼저 ECS Fargate 보안 노트의 *이 계정에서 이전 버전을 실행했다면?을* 따르세요: 그 확인은 호스트에도 해당합니다.
 >
 > `EnableAiAssist`, `BedrockModelArns`, `SourceDbSecurityGroupId`, `SourceDbCidr`,
@@ -1318,9 +1319,9 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 > 커지지만 파일 시스템은 그대로입니다: 호스트에서 `sudo xfs_growfs /var/lib/dsql-migrator`를
 > 실행하세요. 업데이트를 실행하기 전에 변경 세트를 확인하세요: AWS가 더 새로운 Amazon Linux 2023
 > 이미지를 내놓으면 그 뒤의 모든 업데이트가 인스턴스도 교체합니다(템플릿은 항상 최신 이미지를 씀).
-> 스택 업데이트를 통한 교체는 테스트되지 않았고, 상태 볼륨이 이전 호스트에 붙어 있어 실패하고 롤백될 수
-> 있습니다. `deploy --target ec2`는 이를 경고하고, `--yes`를 주면 멈춥니다. 대신 새 스택을 배포하고, 마이그레이션이
-> 진행 중일 때는 교체를 실행하지 마세요.
+> 스택 업데이트를 통한 교체는 상태 볼륨이 이전 호스트에 붙어 있어 실패하고 이전 호스트로 롤백됩니다. 그래서
+> `deploy --target ec2`는 그 전에 멈춥니다. 대신 새 스택을 배포하고, 마이그레이션이 진행 중일 때는
+> 업데이트를 실행하지 마세요.
 > 재시작이나 교체는 진행 중인 Full Load나 Validation을 멈춥니다.
 
 <details>

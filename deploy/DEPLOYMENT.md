@@ -814,7 +814,8 @@ uv run dsql-migration-toolkit deploy
 The image moves to the checkout's version. Every parameter you do not give keeps its value, so
 `--dsql` and `--source` are not needed. The command shows the changes, marks what would be
 replaced or removed, and asks. With `--yes` it stops instead if the update would replace or
-remove the sign-in users, the load balancer or the EC2 host. **Finish or stop running jobs first**: the update
+remove the sign-in users or the load balancer. It never replaces the EC2 host, which
+cannot work (see [the single EC2 host](#run-on-a-single-ec2-host-from-source-lambda-free)). **Finish or stop running jobs first**: the update
 can restart the app.
 
 To change a setting, give only that one, such as
@@ -1427,7 +1428,7 @@ host too:
 > - `SourceMode`, `SourceS3Uri`, `SourceRepoUrl` and `SourceRepoRef` are read at first
 >   boot only: changing them later changes nothing on the host.
 > - So a host runs the version it first booted with. To run a newer one -- for example one
->   with the S3 bucket owner check -- deploy a new stack with it (or replace the instance),
+>   with the S3 bucket owner check -- deploy a new stack with it,
 >   and if the host deployed CDC infrastructure, first follow *Ran an earlier version in
 >   this account?* in the ECS Fargate security notes: its checks apply to a host too.
 >
@@ -1438,9 +1439,9 @@ host too:
 > `sudo xfs_growfs /var/lib/dsql-migrator` on the host. Check the change set before you
 > execute an update: once AWS publishes a newer Amazon Linux 2023 image, every update
 > also replaces the instance (the template always takes the latest image). A replacement
-> through a stack update has not been tested, and it may fail and roll back, because the
-> state volume is still attached to the old host: `deploy --target ec2` warns about it, and stops with
-> `--yes`. Deploy a new stack instead, and do not execute one while a migration runs. A restart or a replacement stops any Full Load or Validation in progress.
+> through a stack update fails and is rolled back to the old host, because the state volume
+> is still attached to it, so `deploy --target ec2` stops before it. Deploy a new stack
+> instead, and do not execute an update while a migration runs. A restart or a replacement stops any Full Load or Validation in progress.
 
 <details>
 <summary><b>A host created from an earlier template</b> — two fixes by hand</summary>

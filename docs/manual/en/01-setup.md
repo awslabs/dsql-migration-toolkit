@@ -103,23 +103,19 @@ matters only if you're modifying the tool itself.
 ## 1.3 Run the tool on AWS (ECS Fargate)
 
 For real migrations most teams deploy the tool as a **single-task ECS Fargate service**
-behind an Application Load Balancer (optionally gated by Amazon Cognito OIDC), with the
-image in Amazon ECR. The full, parameterized CloudFormation flow is in
-[`deploy/DEPLOYMENT.md`](../../../deploy/DEPLOYMENT.md); in essence:
+behind an Application Load Balancer, in the VPC the source is in. One command does it, from
+a clone of the repository (v0.1.603 or later):
 
 ```bash
-# 1. Build + push the image. No local Docker? Use AWS CodeBuild instead (it prints the image URI):
-AWS_REGION=us-east-1 deploy/build_in_codebuild.sh
-
-# 2. Deploy the app stack (ECS Fargate + ALB + IAM) with that image URI and your
-#    VPC/subnet/cert/DSQL/source details as parameters; the exact
-#    aws cloudformation deploy command is in deploy/DEPLOYMENT.md.
+uv run dsql-migration-toolkit deploy --dsql <cluster ARN> --source <RDS identifier>
 ```
 
-A fresh `git clone` deploys with minimal setup: the connector plugin artifacts are
-committed (no Java/Maven toolchain), the tool provisions its own S3 bucket and uploads
-artifacts itself, and the optional CDC infrastructure is auto-discovered — you supply
-only what can't be inferred, such as the VpcId.
+It finds the region, VPC, subnets, security group and port from the two, shows every value
+and change, and creates nothing before you confirm. It prints the app's address when it is
+done, in about 5 minutes. Run it again to update the app; `status` shows its state and
+address, and `destroy` deletes it. HTTPS needs an ACM certificate (`--certificate`); without
+one it offers a self-signed TEST certificate. The options, and the by-hand CloudFormation
+steps, are in the [Deployment guide](../../../deploy/DEPLOYMENT.md).
 
 > **The VPC and its subnets must belong to the account you deploy into.** RAM-shared
 > (cross-account) subnets are not supported: the CDC deploy role's EC2 permissions are
@@ -156,9 +152,9 @@ table it did not finish from its start
 ## 1.4 Run on a single EC2 host (from source)
 
 For accounts that **can't use containers/ECR or AWS Lambda**, the tool runs on a
-**single in-VPC EC2 host straight from source** — no image to build or pull. The
-parameterized CloudFormation flow (`deploy/cloudformation-ec2.yaml`), its parameters and
-the SSM port-forward command are in the
+**single in-VPC EC2 host straight from source** — no image to build or pull. Add
+`--target ec2` to the command above; it prints the SSM port-forward command that opens the
+app. The details are in the
 [Deployment guide](../../../deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source-lambda-free).
 In essence:
 
