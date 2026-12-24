@@ -130,7 +130,7 @@ from dsql_migrator.core.pg_names import pg_stored_name
 from dsql_migrator.core.source_dialect import dialect_for
 from dsql_migrator.core.watermark import WatermarkCapturer, estimate_source_rows
 from dsql_migrator.ui.connect import make_source_engine_factory
-from dsql_migrator.ui.trigger_notices import trigger_log_detail
+from dsql_migrator.ui.trigger_notices import trigger_log_detail, view_names
 
 # The foreign-key pass -- the post-load ADD CONSTRAINT ... NOT VALID, the VALIDATE after
 # it and the orphan pre-gate, with the key selection the Data Migration screen and Cut over
@@ -6442,18 +6442,20 @@ def _log_full_load_triggers(
     enabled ones on the tables it appends to, each of which fires again on every row the
     load copies (the rows already hold what the source's triggers did), and, by name, every
     one on the tables it drops and recreates, which the DROP TABLE takes with nothing to
-    re-create it. Every run logs it, a run confirmed in the Start dialog after the dialog
-    showed them (the page header's Start migration / Re-run migration opens that dialog on a
-    type with a Full Load step); for a CDC only header run, which opens none, it is the only
-    warning.
+    re-create it -- and on the views it drops and re-creates with them (the migrator's
+    ``_dependent_view_ddls_for_replace``), which the DROP VIEW takes. Every run logs it, a
+    run confirmed in the Start dialog after the dialog showed them (the page header's Start
+    migration / Re-run migration opens that dialog on a type with a Full Load step); for a
+    CDC only header run, which opens none, it is the only warning.
 
     Which tables are dropped (``replaces``) is read from the inputs the migrator is bound
     to, so a table the ledger step took out of ``replace_tables`` counts as appended to. A
     table the table loop recreates for its key (:func:`_key_recreated_tables`) counts as
     dropped, as the Start dialog shows it. One catalog read over one connection
-    (:func:`target_triggers`), and that helper's two reads over one more only when it has a
-    table to ask about, all made before any table is dropped; none when the run has no
-    target to read. Never refuses the run, and a read that fails logs nothing."""
+    (:func:`target_triggers`, over the tables and those views), and that helper's two reads
+    over one more only when it has a table to ask about, all made before any foreign key,
+    view or table is dropped; none when the run has no target to read. Never refuses the
+    run, and a read that fails logs nothing."""
     if inputs is None or getattr(inputs, "target_config", None) is None:
         return
     try:
@@ -6462,7 +6464,8 @@ def _log_full_load_triggers(
         if not names:
             return
         connect = DsqlConnector(inputs.target_config, aws_profile=inputs.aws_profile).connect
-        found = target_triggers(names, connection_factory=connect)
+        views = [name for name in _dropped_view_names(migrator) if name not in names]
+        found = target_triggers([*names, *views], connection_factory=connect)
         recreated = _key_recreated_tables(
             run_inputs,
             [name for name in names if found.get(name) and not run_inputs.replaces(name)],
@@ -6478,6 +6481,7 @@ def _log_full_load_triggers(
             writer="load",
             cdc_migration=bool(getattr(inputs, "is_cdc_migration", False)),
             dropped=dropped,
+            dropped_on_views=[trigger for view in views for trigger in found.get(view, ())],
         )
     except Exception as exc:  # noqa: BLE001 - a warning only: the run goes on without it
         _LOGGER.warning(
@@ -6492,6 +6496,20 @@ def _log_full_load_triggers(
             status=ActivityStatus.WARNING,
             detail=detail,
         )
+
+
+def _dropped_view_names(migrator: "DataMigrator") -> "list[str]":
+    """The views this run drops and re-creates with the tables it replaces (the migrator's
+    ``_dependent_view_ddls_for_replace``: none on an append run, or while CDC streams), by
+    name; none for a migrator without it, or when it cannot say."""
+    hook = getattr(migrator, "_dependent_view_ddls_for_replace", None)
+    if not callable(hook):
+        return []
+    try:
+        return view_names(hook())
+    except Exception:  # noqa: BLE001 - the tables' triggers are still named
+        _LOGGER.warning("Could not resolve the views a reload re-creates", exc_info=True)
+        return []
 
 
 def _key_recreated_tables(
@@ -7001,6 +7019,11 @@ def run_full_load(
         # The run's one ledger read, before the pre-drops: an unreadable ledger takes the
         # overlay tables out of replace_tables, so nothing of theirs is dropped.
         _open_run_ledger_view(migrator, tables, handle=handle)
+        # Only a run that passed its gate and its watermark writes rows, so only it names
+        # the enabled target triggers those rows fire and the ones its drops take (a CDC
+        # only header run opens no dialog). Read here, after the ledger step settled what is
+        # replaced and before the pre-drops below drop a dependent view (and its triggers).
+        _log_full_load_triggers(inputs, migrator, table_names)
 
         # On a "drop & reload" run, drop views that depend on the replaced tables
         # BEFORE the per-table DROP+recreate (a view can span several tables loaded in
@@ -7026,10 +7049,6 @@ def run_full_load(
             exc=exc,
         )
         raise
-    # Only a run that passed its gate and its pre-load steps writes rows, so only it names
-    # the enabled target triggers those rows fire and the ones its DROP TABLEs take (a CDC
-    # only header run opens no dialog). Read here, before the table loop drops anything.
-    _log_full_load_triggers(inputs, migrator, table_names)
     # The table loop can ALSO abort at run level, before any chunk leaves PENDING: its
     # run-level DROP+recreate pre-pass raises there (traced live -- run_full_load ->
     # _migrate_tables_in_parallel -> recreate -> SchemaApplyError for a target foreign key

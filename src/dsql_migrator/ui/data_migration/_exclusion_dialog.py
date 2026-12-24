@@ -60,6 +60,7 @@ from dsql_migrator.ui.data_migration._table_set_lock import (
     table_set_editable_after_load,
 )
 from dsql_migrator.ui.design import CODE_SURFACE_CLASSES, EXPANSION_PANEL_CLASSES, inline_hint, render_notice
+from dsql_migrator.ui.trigger_notices import views_dropped_with
 
 TITLE = "Exclude tables & columns"
 BUTTON_LABEL = "Exclude tables & columns..."
@@ -1520,17 +1521,34 @@ def _read_reload_triggers(session, names: Sequence[str]) -> "Optional[dict]":
         return None
 
 
-def _render_dropped_triggers(ui, ctx: ExclusionDialogContext, triggers, tables) -> None:
-    """The Start dialog's dropped-trigger notice for the ``tables`` a Change & reload drops:
-    every trigger on them, whatever its state, with the ``CREATE TRIGGER`` of each to run
-    after the reload (at cut over for a CDC migration). Nothing when they have none, or when
-    ``triggers`` is not a read (the drop card says they lose them then)."""
+def _reload_views(inputs, tables: Sequence[str]) -> list:
+    """The views a Drop & reload of ``tables`` drops and re-creates with them, as the retry
+    engine's pre-drop selects them from the applied view DDLs (``inputs.view_ddls``); none
+    when they cannot be resolved (the tables' triggers are still listed)."""
+    loaded = set(getattr(inputs, "migratable", None) or ())
+    try:
+        views = views_dropped_with(
+            getattr(inputs, "view_ddls", None) or {}, tables,
+            known_tables=getattr(inputs, "applied", None) or (),
+        )
+    except Exception:  # noqa: BLE001 - advisory
+        return []
+    return [view for view in views if view not in loaded]
+
+
+def _render_dropped_triggers(ui, ctx: ExclusionDialogContext, triggers, tables,
+                             views: Sequence[str] = ()) -> None:
+    """The Start dialog's dropped-trigger notice for the ``tables`` a Change & reload drops,
+    and the ``views`` re-created with them: every trigger on them, whatever its state, with
+    the ``CREATE TRIGGER`` of each to run after the reload (at cut over for a CDC migration).
+    Nothing when they have none, or when ``triggers`` is not a read (the drop card says they
+    lose them then)."""
     if not isinstance(triggers, dict):
         return
     from dsql_migrator.ui.data_migration._full_load_ui import _render_trigger_notices
 
     _render_trigger_notices(
-        ui, triggers, appended=(), dropped=tables,
+        ui, triggers, appended=(), dropped=tables, dropped_views=views,
         cdc_migration=getattr(ctx.migration_state, "migration_type", None)
         in _CDC_MIGRATION_TYPES,
     )
@@ -1551,8 +1569,9 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
     No Start dialog follows the confirm, so the popup also names the triggers on Aurora DSQL
     that the DROP takes with those tables (v0.1.596), with the ``CREATE TRIGGER`` of each.
     They are read once, off the event loop, right after the popup is built
-    (:func:`_read_reload_triggers`, over every table it may drop); until that read lands, or
-    when it fails, the drop card says the tables lose their triggers instead."""
+    (:func:`_read_reload_triggers`, over every table it may drop and the views a drop of
+    them re-creates, v0.1.601); until that read lands, or when it fails, the drop card says
+    the tables lose their triggers instead."""
     from dsql_migrator.core.activity_log import ActivityCategory, ActivityStatus, log_activity
 
     state = ctx.migration_state
@@ -1632,9 +1651,17 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
                 triggers_unknown=not isinstance(held["triggers"], dict),
             )
             if tables:
-                # v0.1.596: the triggers the DROP takes with these tables, with their
-                # CREATE TRIGGER (the Start dialog's notice: none follows this confirm).
-                _render_dropped_triggers(ui, ctx, held["triggers"], tables)
+                # v0.1.596: the triggers the DROP takes with these tables (v0.1.601: and with
+                # the views re-created with them), with their CREATE TRIGGER (the Start
+                # dialog's notice: none follows this confirm).
+                _render_dropped_triggers(
+                    ui, ctx, held["triggers"], tables,
+                    # Resolved only when the read found a trigger on a view.
+                    _reload_views(inputs, tables)
+                    if isinstance(held["triggers"], dict)
+                    and set(held["triggers"]) - set(inputs.migratable)
+                    else (),
+                )
             label = (f"Drop & reload {tables[0]}" if len(tables) == 1
                      else f"Drop & reload {len(tables)} tables" if tables else "Save")
             with ui.row().classes("w-full justify-end gap-2"):
@@ -1735,7 +1762,8 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
 
             try:
                 found = await run.io_bound(
-                    _read_reload_triggers, ctx.session, list(inputs.migratable))
+                    _read_reload_triggers, ctx.session,
+                    [*inputs.migratable, *_reload_views(inputs, inputs.migratable)])
             except Exception:  # noqa: BLE001 - unknown, not "no trigger"
                 found = None
             held["triggers"] = found

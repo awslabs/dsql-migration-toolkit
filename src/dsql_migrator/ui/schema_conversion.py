@@ -133,7 +133,11 @@ from dsql_migrator.ui.evaluation import (
     target_inventory_is_stale,
 )
 from dsql_migrator.ui.session import SessionStore
-from dsql_migrator.ui.trigger_notices import conflict_triggers_sentence, definitions_text
+from dsql_migrator.ui.trigger_notices import (
+    conflict_triggers_sentence,
+    definitions_text,
+    relations_text,
+)
 from dsql_migrator.ui.workflow import (
     WorkflowStep,
     get_status,
@@ -182,6 +186,7 @@ from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
     build_keep_conversion,
     predrop_owned_foreign_keys,
     replace_table_names,
+    replace_view_names,
     composite_leading_candidates,
     composite_leading_from_ddl,
     default_applier_factory,
@@ -1645,12 +1650,17 @@ def _cdc_apply_is_blocked(cdc_active_check: Optional[Callable[[], bool]]) -> boo
         return False
 
 
-# Shown (an ongoing notification) while Apply all / Retry failed in REPLACE mode reads the
-# target's triggers before its confirmation opens: that read can take a few seconds.
-_REPLACE_TRIGGER_READ_NOTE = (
-    "Checking the target for triggers on the tables this REPLACE drops; the confirmation "
-    "opens next"
-)
+def _replace_trigger_read_note(objects: "Sequence[ApplyObject]") -> str:
+    """Shown (an ongoing notification) while Apply all / Retry failed in REPLACE mode reads
+    the target's triggers on the tables and views ``objects`` drops before its confirmation
+    opens: that read can take a few seconds."""
+    dropped = relations_text(
+        bool(replace_table_names(objects)), bool(replace_view_names(objects))
+    )
+    return (
+        f"Checking the target for triggers on the {dropped} this REPLACE drops; the "
+        "confirmation opens next"
+    )
 
 
 def _replaced_trigger_definitions(
@@ -1704,11 +1714,11 @@ def build_schema_conversion_screen(
     # called on the UI thread: the store's get_or_create is not lock-guarded. None leaves
     # the report's exclusions section out.
     data_migration_state: Optional[Callable[[], object]] = None,
-    # Reads the target's triggers on the tables a REPLACE drops (``{table: (TargetTrigger,
-    # ...)}``) just before its confirmation opens: DROP TABLE takes them with the table and
-    # nothing re-creates them, so the dialog names them. Blocking (run off the event loop);
-    # raises when the target cannot be read. None reads the session's target (with no target,
-    # nothing). Injected by tests.
+    # Reads the target's triggers on the tables and views a REPLACE drops (``{table or view:
+    # (TargetTrigger, ...)}``) just before its confirmation opens: DROP TABLE and DROP VIEW
+    # take them and nothing re-creates them, so the dialog names them. Blocking (run off the
+    # event loop); raises when the target cannot be read. None reads the session's target
+    # (with no target, nothing). Injected by tests.
     target_trigger_reader: Optional[
         Callable[[Sequence[str]], "Mapping[str, Sequence[TargetTrigger]]"]
     ] = None,
@@ -1736,8 +1746,8 @@ def build_schema_conversion_screen(
     it the column exclusions.
 
     Every REPLACE confirmation (Apply all and Retry failed in REPLACE mode, an object's
-    Replace, its Replace / Skip choice) first reads the target's triggers on the tables it
-    drops (``target_trigger_reader``) and names them with their ``CREATE TRIGGER``.
+    Replace, its Replace / Skip choice) first reads the target's triggers on the tables and
+    views it drops (``target_trigger_reader``) and names them with their ``CREATE TRIGGER``.
     """
     from nicegui import ui
 
@@ -2235,11 +2245,11 @@ def build_schema_conversion_screen(
     def _read_replaced_triggers(
         names: Sequence[str],
     ) -> "Mapping[str, Sequence[TargetTrigger]]":
-        """``{table: (TargetTrigger, ...)}`` of the target's triggers on the tables ``names``,
-        whatever their state. BLOCKING: ``target_trigger_reader`` when injected, else one
-        catalog read over one connection to the session's target, signed with its AWS
-        profile (:func:`target_triggers`); ``{}`` and no read without a target. Raises when
-        the target cannot be read."""
+        """``{table: (TargetTrigger, ...)}`` of the target's triggers on the tables (and
+        views) ``names``, whatever their state. BLOCKING: ``target_trigger_reader`` when
+        injected, else one catalog read over one connection to the session's target, signed
+        with its AWS profile (:func:`target_triggers`); ``{}`` and no read without a target.
+        Raises when the target cannot be read."""
         if target_trigger_reader is not None:
             return target_trigger_reader(names)
         target_config = session.target_config
@@ -2258,11 +2268,13 @@ def build_schema_conversion_screen(
     async def _replaced_triggers(
         objects: Sequence[ApplyObject],
     ) -> "Optional[Mapping[str, Sequence[TargetTrigger]]]":
-        """The target's triggers on the tables a REPLACE of ``objects`` drops
-        (:func:`replace_table_names`; a view drops none, and nothing is read for it), read
-        now, off the event loop; None when they could not be read (unknown is not "no
-        trigger"). Fresh, not the browsed snapshot: a trigger is usually added after it."""
+        """The target's triggers on the tables and views a REPLACE of ``objects`` drops
+        (:func:`replace_table_names`, :func:`replace_view_names`: ``DROP VIEW`` takes a
+        view's triggers too), in one read, now, off the event loop; None when they could not
+        be read (unknown is not "no trigger"). Fresh, not the browsed snapshot: a trigger is
+        usually added after it."""
         names = replace_table_names(objects)
+        names += [name for name in replace_view_names(objects) if name not in names]
         if not names:
             return {}
         from nicegui import run as _run
@@ -2544,7 +2556,10 @@ def build_schema_conversion_screen(
                 _safe_post_await_ui(
                     client,
                     lambda: _open_replace_dialog(
-                        replace_confirmation_message(existing, _fk_pairs, triggers=found),
+                        replace_confirmation_message(
+                            existing, _fk_pairs, triggers=found,
+                            views=replace_view_names(scope),
+                        ),
                         _confirmed,
                         _replaced_trigger_definitions(found),
                     ),
@@ -2557,9 +2572,9 @@ def build_schema_conversion_screen(
             # meanwhile is dropped), dismissed when the dialog opens.
             _replace_read_busy["value"] = True
             with client:  # type: ignore[attr-defined]
-                if replace_table_names(scope):
+                if replace_table_names(scope) or replace_view_names(scope):
                     progress = ui.notification(
-                        _REPLACE_TRIGGER_READ_NOTE,
+                        _replace_trigger_read_note(scope),
                         type="ongoing",
                         position="top",
                         spinner=True,
@@ -2989,8 +3004,8 @@ def build_schema_conversion_screen(
             _one = _object_units()
             # A REPLACE of a view also drops the lower-case copy an earlier version left.
             _copy = _check_old_copy(existence_checker, object_name)
-            # The triggers its DROP TABLE takes, read fresh: not for one the target is
-            # known not to hold, but for one whose existence is unknown (DROP TABLE IF
+            # The triggers its DROP TABLE (or DROP VIEW) takes, read fresh: not for one the
+            # target is known not to hold, but for one whose existence is unknown (DROP ... IF
             # EXISTS takes it, and its triggers, if it is there).
             found = await _replaced_triggers(_one) if exists or not existence_known else {}
             detail = replace_confirmation_message(
@@ -3001,6 +3016,7 @@ def build_schema_conversion_screen(
                 # object's apply units.
                 _foreign_keys_to_predrop(_one) if _one else (),
                 triggers=found,
+                views=replace_view_names(_one),
             )
             # Through the client captured before the read: the clicked slot may be gone.
             _safe_post_await_ui(
@@ -3038,7 +3054,7 @@ def build_schema_conversion_screen(
 
                 return _run()
 
-            # The triggers Replace's DROP TABLE takes, read fresh.
+            # The triggers Replace's DROP TABLE (or DROP VIEW) takes, read fresh.
             found = await _replaced_triggers(_object_units())
             old_copy = _check_old_copy(existence_checker, object_name)
             # Through the client captured before the read: the clicked slot may be gone.

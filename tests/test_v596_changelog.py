@@ -17,12 +17,14 @@ the code fails here rather than leaving the entry wrong.
   Check Aurora DSQL gives the ``ENABLE TRIGGER`` of each disabled one; the session time
   zone block writes a fixed offset as an INTERVAL, and for a zone Evaluation could not tell
   says what to run and, for MySQL, how to change a clock default written in UTC.
-* Known issues: each new one still holds (a view's trigger is never read for a Replace or a
-  Drop & reload, no check without a checked group, name-only matching, the PostgreSQL
-  collector reads no trigger state), and the carried ones are one line. Two are fixed in
-  v0.1.597, and their facts moved to tests/test_v597_changelog.py: the job's line names as
-  dropped the trigger of an empty table recreated for its new key, and Validation names the
-  triggers on a table whose CHECKSUM differs; their released lines stay pinned here.
+* Known issues: each new one still holds (no check without a checked group, name-only
+  matching, the PostgreSQL collector reads no trigger state), and the carried ones are one
+  line. Two are fixed in v0.1.597, and their facts moved to tests/test_v597_changelog.py: the
+  job's line names as dropped the trigger of an empty table recreated for its new key, and
+  Validation names the triggers on a table whose CHECKSUM differs; their released lines stay
+  pinned here. A view's trigger, never read for a Replace or a Drop & reload, is fixed in
+  v0.1.601: its two fact pins below now assert the fix (tests/test_v601_k1_view_triggers.py
+  holds the rest), and its released line stays pinned here.
 * Documentation: each manual section the bullet names holds its change.
 * Upgrade notes: a single EC2 host clones its code at first boot only, so it runs the
   release only when launched from it; an Evaluation saved without the time-zone item gives
@@ -308,9 +310,10 @@ def _inputs(**kw) -> DataMigrationInputs:
     )
 
 
-def _full_load_line(monkeypatch, inputs, found, reads=None) -> list:
+def _full_load_line(monkeypatch, inputs, found, reads=None, migrator=None) -> list:
     """What the Full Load job logs (the header's run starts it with no dialog), over a faked
-    catalog read (the names it is asked go to ``reads``)."""
+    catalog read (the names it is asked go to ``reads``), for ``migrator`` (none: one with
+    no dependent-view hook)."""
     events: list = []
     monkeypatch.setattr(engine_mod, "log_activity",
                         lambda _category, action, **kw: events.append((action, kw)))
@@ -321,7 +324,8 @@ def _full_load_line(monkeypatch, inputs, found, reads=None) -> list:
         return {t.qualified_table: (t,) for t in found if t.qualified_table in names}
 
     monkeypatch.setattr(engine_mod, "target_triggers", _read)
-    _log_full_load_triggers(inputs, SimpleNamespace(), ["app.orders", "app.items"])
+    _log_full_load_triggers(inputs, migrator if migrator is not None else SimpleNamespace(),
+                            ["app.orders", "app.items"])
     return events
 
 
@@ -470,16 +474,21 @@ def _view_trigger(view: str) -> TargetTrigger:
     )
 
 
-def test_a_replace_reads_no_trigger_of_a_view(monkeypatch) -> None:
-    from dsql_migrator.ui.schema_conversion_apply import ApplyObject, replace_table_names
+def test_a_replace_reads_the_trigger_of_a_view_since_v0_1_601(monkeypatch) -> None:
+    # DELIBERATE v0.1.601 REWRITE (was test_a_replace_reads_no_trigger_of_a_view, the known
+    # issue holding): a REPLACE reads its views' triggers with its tables' and names them.
+    from dsql_migrator.ui.schema_conversion_apply import (
+        ApplyObject,
+        replace_table_names,
+        replace_view_names,
+    )
 
     view = ApplyObject("app.v", ("CREATE VIEW app.v AS SELECT id FROM app.t",))
     table = ApplyObject("app.t", ("CREATE TABLE app.t (id int PRIMARY KEY)",))
-    # The tables whose triggers a REPLACE reads: never a view.
-    assert replace_table_names([view]) == []
     assert replace_table_names([view, table]) == ["app.t"]
-    # The real screen: a REPLACE of the tables and their view reads the tables only, so
-    # the view's trigger, which the REPLACE drops with the view, is not named.
+    assert replace_view_names([view, table]) == ["app.v"]
+    # The real screen: a REPLACE of the tables and their view reads both, in one read, and
+    # names the view's trigger, which the REPLACE drops with the view.
     audit, on_view = _replace_dialog._trigger(), _view_trigger(_replace_dialog._VIEW)
     s = _replace_dialog._screen(
         monkeypatch, triggers={"shop.orders": (audit,), _replace_dialog._VIEW: (on_view,)},
@@ -487,41 +496,33 @@ def test_a_replace_reads_no_trigger_of_a_view(monkeypatch) -> None:
     )
     s.runner()
     s.ui.run_timers()
-    assert s.reads == [list(_replace_dialog._TABLES)]
-    assert "shop.v_orders" in _replace_dialog._detail(s.ui)  # the view is dropped
-    assert "view_ii" not in _replace_dialog._detail(s.ui)
-    assert s.ui.codes == [("sql", f"{audit.definition};")]
+    assert s.reads == [list(_replace_dialog._TABLES) + [_replace_dialog._VIEW]]
+    assert "view_ii on shop.v_orders" in _replace_dialog._detail(s.ui)
+    assert s.ui.codes == [("sql", f"{audit.definition};\n{on_view.definition};")]
 
 
-def test_a_drop_and_reload_reads_no_trigger_of_a_view(monkeypatch) -> None:
-    # The Full Load dialog's probe reads the load tables only...
-    ctx = _load_dialog._open(
-        monkeypatch, triggers=[_load_dialog._trigger(), _view_trigger("app.v_a")],
-        rows=("app.a",),
-    )
-    (radio,) = ctx.ui.radios
-    radio.pick("drop")
-    assert [names for names, _factory in ctx.reads] == [["app.a"]]
-    assert "view_ii" not in ctx.ui.visible()
-    assert ctx.ui.visible_codes() == [("sql", f"{_load_dialog._trigger().definition};")]
-    # ... and so does the job's read (run_full_load passes the selected tables), though
-    # the run re-creates the dependent view.
-    assert "table_names = [table.name for table in tables]" in inspect.getsource(
-        engine_mod.run_full_load
-    )
+def test_a_drop_and_reload_reads_the_trigger_of_a_view_since_v0_1_601(monkeypatch) -> None:
+    # DELIBERATE v0.1.601 REWRITE (was test_a_drop_and_reload_reads_no_trigger_of_a_view, the
+    # known issue holding): the job's read asks for the views the run re-creates (the real
+    # migrator's pre-drop selection) and names their triggers as dropped. The Start dialog's
+    # read and notice: tests/test_v601_k1_view_triggers.py.
+    from dsql_migrator.ui.data_migration._full_load_engine import BatchedTableMigrator
+
     reads: list = []
-    events = _full_load_line(
-        monkeypatch,
-        _inputs(
-            replace_tables=frozenset({"app.orders"}),
-            dependent_view_ddls={"app.v_orders": "CREATE VIEW app.v_orders AS SELECT 1"},
-        ),
-        [_trigger(), _view_trigger("app.v_orders")],
-        reads,
+    inputs = _inputs(
+        replace_tables=frozenset({"app.orders"}),
+        dependent_view_ddls={
+            "app.v_orders": "CREATE VIEW app.v_orders AS SELECT id FROM app.orders"
+        },
     )
-    assert reads == [["app.orders", "app.items"]]
+    events = _full_load_line(
+        monkeypatch, inputs, [_trigger(), _view_trigger("app.v_orders")], reads,
+        migrator=BatchedTableMigrator(inputs),
+    )
+    assert reads == [["app.orders", "app.items", "app.v_orders"]]
     ((_action, logged),) = events
-    assert "audit on app.orders" in logged["detail"] and "view_ii" not in logged["detail"]
+    assert "audit on app.orders" in logged["detail"]
+    assert "view_ii on app.v_orders" in logged["detail"]
 
 
 @pytest.mark.parametrize("language", LANGUAGES)

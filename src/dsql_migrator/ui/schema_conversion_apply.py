@@ -965,6 +965,20 @@ def replace_table_names(objects: Sequence[ApplyObject]) -> list[str]:
     selector the Full Load "drop & reload" path uses, so both paths agree on what is ours.
     Non-table statements (a view, an index, the schema scaffolding) are ignored.
     """
+    return _replace_names(objects, _TABLE_KIND)
+
+
+def replace_view_names(objects: Sequence[ApplyObject]) -> list[str]:
+    """Return the names of the VIEWS this apply set will recreate, in order. Pure.
+
+    A REPLACE drops every view of the set before any table (``_predrop_dependent_views``)
+    and re-creates each with its own unit, and ``DROP VIEW`` takes the view's triggers with
+    it: the REPLACE confirmation reads them with the tables' (:func:`replace_table_names`).
+    """
+    return _replace_names(objects, _VIEW_KIND)
+
+
+def _replace_names(objects: Sequence[ApplyObject], kind_wanted: str) -> list[str]:
     from dsql_migrator.core.schema_applier import (
         SchemaApplyError,
         parse_create_object,
@@ -979,7 +993,7 @@ def replace_table_names(objects: Sequence[ApplyObject]) -> list[str]:
                 name, kind = parse_create_object(ddl)
             except SchemaApplyError:
                 continue  # a placeholder / unparseable statement is not a table
-            if kind == _TABLE_KIND and name and name not in names:
+            if kind == kind_wanted and name and name not in names:
                 names.append(name)
     return names
 
@@ -1203,6 +1217,7 @@ def replace_confirmation_message(
     foreign_keys: "Sequence[tuple[str, str]]" = (),
     *,
     triggers: "Optional[Mapping[str, Sequence[TargetTrigger]]]" = _NO_TRIGGERS,
+    views: Sequence[str] = (),
 ) -> str:
     """Build the body shown in the action-time REPLACE confirmation dialog.
 
@@ -1219,11 +1234,12 @@ def replace_confirmation_message(
     nothing re-creates them afterwards (that is the explicit "Apply foreign keys" action).
     Defaulted, so a caller with nothing to disclose is unchanged.
 
-    ``triggers`` (``{table: (TargetTrigger, ...)}``, the target's triggers on the tables the
-    REPLACE drops, read just before the dialog opens) are disclosed too: ``DROP TABLE``
-    takes them with the table and nothing re-creates them
-    (:func:`~dsql_migrator.ui.trigger_notices.replace_triggers_sentence`). ``None`` means
-    they could not be read, and the message then says any trigger on a replaced table is
+    ``triggers`` (``{table or view: (TargetTrigger, ...)}``, the target's triggers on the
+    tables and views the REPLACE drops, read just before the dialog opens) are disclosed
+    too: ``DROP TABLE`` and ``DROP VIEW`` take them and nothing re-creates them
+    (:func:`~dsql_migrator.ui.trigger_notices.replace_triggers_sentence`); ``views`` are the
+    names among them that are views (:func:`replace_view_names`). ``None`` means they could
+    not be read, and the message then says any trigger on a replaced table (or view) is
     dropped. Defaulted to none, so the message is unchanged without a read.
     """
     if existing_names:
@@ -1249,7 +1265,7 @@ def replace_confirmation_message(
             f"recreate. Nothing re-creates {'it' if one else 'them'}: re-apply with "
             '"Apply foreign keys" after the next load.'
         )
-    return body + replace_triggers_sentence(triggers)
+    return body + replace_triggers_sentence(triggers, views=views)
 
 
 def job_status_to_step_status(job_status: str) -> Optional[StepStatus]:

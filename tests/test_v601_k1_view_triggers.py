@@ -1,0 +1,508 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""v0.1.601 K1: a trigger on a view that a Replace or a Drop & reload drops and re-creates is
+listed, with its ``CREATE TRIGGER``, wherever the triggers on the dropped tables are.
+
+Aurora DSQL accepts a trigger on a view (an ``INSTEAD OF`` one, say), and ``DROP VIEW`` takes
+it with the view, with nothing to re-create it (verified live). Schema Conversion's Replace
+drops and re-creates every view of its apply set, and a Drop & reload (the Full Load dialog,
+Change & reload) drops and re-creates the views that read a table it drops. v0.1.596 read and
+listed the triggers on the dropped tables only; now the same one catalog read also asks for
+those views, and their triggers are listed beside the tables' ("their tables and views"):
+
+* Schema Conversion: Apply all / Retry failed in REPLACE mode, an object's Replace and its
+  Replace / Skip choice read the apply set's views too (``replace_view_names``).
+* The Full Load dialog: the probe also reads the views that read a load table
+  (``dependent_views``, resolved from the applied view DDLs), and the dropped-trigger notice
+  lists the triggers on the views of the tables the run drops. Append lists nothing for a
+  view (an append drops no table, so no view).
+* Change & reload: the popup's one read also asks for the views of the tables it may drop,
+  and its notice lists those of the tables its drop card names.
+* The Full Load job's activity-log line names them too, read before any foreign key or view
+  is pre-dropped.
+
+The tool still creates no trigger. Doubles only: no Aurora DSQL, no source, no AWS.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import functools
+from types import SimpleNamespace
+
+import pytest
+
+from dsql_migrator.core.models import (
+    SourceConnectionConfig,
+    SourceInventory,
+    TargetConnectionConfig,
+)
+from dsql_migrator.core.target_introspector import TargetTrigger
+from dsql_migrator.ui import data_migration as dm
+from dsql_migrator.ui import schema_conversion as sc
+from dsql_migrator.ui.data_migration import _exclusion_dialog as dlg
+from dsql_migrator.ui.data_migration import _full_load_engine as engine_mod
+from dsql_migrator.ui.data_migration._full_load_engine import (
+    FULL_LOAD_TRIGGERS_ACTION,
+    BatchedTableMigrator,
+    DataMigrationInputs,
+    _log_full_load_triggers,
+)
+from dsql_migrator.ui.schema_conversion_apply import (
+    ApplyMode,
+    ApplyObject,
+    replace_confirmation_message,
+    replace_table_names,
+    replace_view_names,
+)
+from dsql_migrator.ui.trigger_notices import (
+    dropped_notice,
+    replace_triggers_sentence,
+    trigger_log_detail,
+    view_names,
+    views_dropped_with,
+)
+
+from tests import test_g25_docs as _docs
+from tests import test_v596_change_and_reload_triggers as _reload_popup
+from tests import test_v596_full_load_trigger_notice as _load_dialog
+from tests import test_v596_replace_trigger_disclosure as _replace
+from tests.test_exclusion_dialog import NAMES
+from tests.test_v596_full_load_trigger_notice import header_run  # noqa: F401
+
+# pg_trigger.tgtype of a row-level INSTEAD OF INSERT trigger: ROW 1 | INSERT 4 | INSTEAD 64.
+_INSTEAD_OF_INSERT = 1 | 4 | 64
+
+
+def _view_trigger(view: str, name: str = "v_ii", enabled: str = "O") -> TargetTrigger:
+    """An INSTEAD OF INSERT row trigger on ``view``, as Aurora DSQL's catalog returns it."""
+    schema, _dot, relname = view.partition(".")
+    return TargetTrigger(
+        schema=schema, table=relname, name=name, enabled=enabled, tgtype=_INSTEAD_OF_INSERT,
+        definition=(
+            f"CREATE TRIGGER {name} INSTEAD OF INSERT ON {view} FOR EACH ROW "
+            f"EXECUTE FUNCTION {schema}.v_fn()"
+        ),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 1. The texts and the names (NiceGUI-free)
+# --------------------------------------------------------------------------- #
+
+
+def test_the_dropped_notice_names_a_view_s_trigger_as_dropped_with_its_view():
+    header, body, definitions = dropped_notice(
+        (), cdc_migration=False, on_views=[_view_trigger("app.v_a")]
+    )
+    assert header == "1 trigger is dropped with its view"
+    assert body.startswith(
+        "v_ii on app.v_a is dropped when this load recreates its view, and nothing "
+        "re-creates it (its function is kept)."
+    )
+    assert definitions == f"{_view_trigger('app.v_a').definition};"
+
+
+def test_the_dropped_notice_says_tables_and_views_when_it_lists_both():
+    table = _load_dialog._trigger()
+    header, body, definitions = dropped_notice(
+        [table], cdc_migration=True, on_views=[_view_trigger("app.v_a")]
+    )
+    assert header == "2 triggers are dropped with their tables and views"
+    assert "are dropped when this load recreates their tables and views" in body
+    assert "at cut over, after CDC's final drain" in body
+    assert definitions.splitlines() == [
+        f"{table.definition};", f"{_view_trigger('app.v_a').definition};",
+    ]
+    only_views = dropped_notice(
+        (), cdc_migration=False,
+        on_views=[_view_trigger("app.v_a"), _view_trigger("app.v_b")],
+    )
+    assert only_views[0] == "2 triggers are dropped with their views"
+    # Tables only: the v0.1.596 texts, unchanged.
+    assert dropped_notice([table], cdc_migration=False)[0] == "1 trigger is dropped with its table"
+
+
+def test_the_job_line_names_a_view_s_trigger_as_dropped():
+    one = trigger_log_detail(
+        [], writer="load", cdc_migration=False, dropped_on_views=[_view_trigger("app.v_a")]
+    )
+    assert one == (
+        "1 trigger on a view this load drops and recreates is dropped with it, and nothing "
+        "re-creates it: v_ii on app.v_a. Re-create it after the load."
+    )
+    both = trigger_log_detail(
+        [], writer="load", cdc_migration=False, dropped=[_load_dialog._trigger()],
+        dropped_on_views=[_view_trigger("app.v_a")],
+    )
+    assert both.startswith(
+        "2 triggers on tables and views this load drops and recreates are dropped with them"
+    )
+
+
+def test_the_replace_sentence_says_tables_and_views_or_views():
+    audit = _replace._trigger()
+    view = _view_trigger(_replace._VIEW)
+    both = replace_triggers_sentence(
+        {"shop.orders": (audit,), _replace._VIEW: (view,)}, views=[_replace._VIEW]
+    )
+    assert both.startswith(
+        " It also drops the triggers on these tables and views: orders_audit on shop.orders "
+        "and v_ii on shop.v_orders."
+    )
+    only = replace_triggers_sentence({_replace._VIEW: (view,)}, views=[_replace._VIEW])
+    assert only.startswith(" It also drops the triggers on these views: v_ii on shop.v_orders.")
+    # A view replaced with no trigger on it: the tables' sentence, unchanged.
+    assert replace_triggers_sentence(
+        {"shop.orders": (audit,)}, views=[_replace._VIEW]
+    ) == replace_triggers_sentence({"shop.orders": (audit,)})
+    assert replace_triggers_sentence(None, views=[_replace._VIEW]) == (
+        " Any trigger on a replaced table or view is dropped with it (the target's triggers "
+        "could not be read)."
+    )
+
+
+def test_replace_view_names_are_the_views_of_the_apply_set():
+    view = ApplyObject(
+        "app.v", ("CREATE SCHEMA IF NOT EXISTS app", 'CREATE VIEW "app"."V" AS SELECT 1')
+    )
+    table = ApplyObject("app.t", ("CREATE TABLE app.t (id int PRIMARY KEY)",))
+    assert replace_view_names([view, table]) == ["app.V"]
+    assert replace_table_names([view, table]) == ["app.t"]
+    assert replace_view_names([table]) == []
+
+
+def test_views_dropped_with_follow_the_reload_s_pre_drop_selection():
+    ddls = {
+        "app.v_a": "CREATE VIEW app.v_a AS SELECT id FROM app.a",
+        "app.v_over": "CREATE VIEW app.v_over AS SELECT id FROM app.v_a",
+        "app.v_b": "CREATE VIEW app.v_b AS SELECT id FROM app.b",
+        "v_bare": "CREATE VIEW v_bare AS SELECT id FROM app.a",
+    }
+    # A view over a view that reads the table is dropped too; an unrelated one is not; a bare
+    # name is public's (as Aurora DSQL creates it).
+    assert sorted(views_dropped_with(ddls, ["app.a"], known_tables=["app.a", "app.b"])) == [
+        "app.v_a", "app.v_over", "public.v_bare",
+    ]
+    assert views_dropped_with(ddls, [], known_tables=["app.a"]) == []
+    assert views_dropped_with({}, ["app.a"]) == []
+    assert view_names(["CREATE VIEW app.v_a AS SELECT 1", "not a view"]) == ["app.v_a"]
+
+
+# --------------------------------------------------------------------------- #
+# 2. Schema Conversion
+# --------------------------------------------------------------------------- #
+
+
+def test_a_views_replace_reads_the_view_and_names_its_trigger(monkeypatch):
+    # FAILS WITHOUT THE FIX: a view's Replace read nothing, so DROP VIEW took its INSTEAD OF
+    # trigger unnamed.
+    trigger = _view_trigger(_replace._VIEW)
+    s = _replace._screen(
+        monkeypatch, triggers={_replace._VIEW: (trigger,)}, exists=(_replace._VIEW,)
+    )
+    asyncio.run(s.apply_object(_replace._VIEW))
+    assert s.reads == [[_replace._VIEW]]
+    detail = _replace._detail(s.ui)
+    assert detail == replace_confirmation_message(
+        [_replace._VIEW], [], triggers={_replace._VIEW: (trigger,)}, views=[_replace._VIEW]
+    )
+    assert "It also drops the triggers on these views: v_ii on shop.v_orders." in detail
+    assert s.ui.codes == [("sql", f"{trigger.definition};")]
+    s.ui.click("Confirm REPLACE")
+    assert s.applier.calls == [(_replace._VIEW, ApplyMode.REPLACE)]
+
+
+def test_apply_all_reads_the_tables_and_views_in_one_read_and_names_both(monkeypatch):
+    audit, on_view = _replace._trigger(), _view_trigger(_replace._VIEW)
+    s = _replace._screen(
+        monkeypatch, triggers={"shop.orders": (audit,), _replace._VIEW: (on_view,)},
+        exists=_replace._TABLES + (_replace._VIEW,),
+    )
+    s.runner()
+    (note,) = s.ui.notifications
+    assert note.message == (
+        "Checking the target for triggers on the tables and views this REPLACE drops; the "
+        "confirmation opens next"
+    )
+    s.ui.run_timers()
+    assert s.reads == [list(_replace._TABLES) + [_replace._VIEW]]
+    detail = _replace._detail(s.ui)
+    assert ("It also drops the triggers on these tables and views: orders_audit on "
+            "shop.orders and v_ii on shop.v_orders.") in detail
+    assert s.ui.codes == [("sql", f"{audit.definition};\n{on_view.definition};")]
+
+
+def test_apply_all_of_views_only_reads_the_views_and_names_their_triggers(monkeypatch):
+    on_view = _view_trigger(_replace._VIEW)
+    s = _replace._screen(
+        monkeypatch, triggers={_replace._VIEW: (on_view,)}, exists=(_replace._VIEW,)
+    )
+    s.conv_state.generated_node_ids = [f"{sc.VIEW_PREFIX}{_replace._VIEW}"]
+    s.runner()
+    (note,) = s.ui.notifications
+    assert note.message.startswith("Checking the target for triggers on the views this REPLACE")
+    s.ui.run_timers()
+    assert s.reads == [[_replace._VIEW]]
+    assert "v_ii on shop.v_orders" in _replace._detail(s.ui)
+    assert note.dismissed is True and len(s.ui.dialogs) == 1
+
+
+def test_the_replace_or_skip_choice_of_a_view_names_its_trigger(monkeypatch):
+    on_view = _view_trigger(_replace._VIEW)
+    s = _replace._screen(monkeypatch, triggers={_replace._VIEW: (on_view,)},
+                         exists=(_replace._VIEW,), mode=ApplyMode.SKIP_IF_EXISTS)
+    asyncio.run(s.apply_object(_replace._VIEW))
+    assert s.reads == [[_replace._VIEW]]
+    (label,) = [t for t in _replace._dialog_texts(s.ui) if t.startswith("Choose how to apply it.")]
+    assert "Replace also drops its trigger v_ii on shop.v_orders" in label
+    assert s.ui.codes == [("sql", f"{on_view.definition};")]
+
+
+def test_a_failed_read_of_a_view_only_replace_says_any_trigger_on_a_view_is_dropped(monkeypatch):
+    s = _replace._screen(monkeypatch, triggers=RuntimeError("timeout"), exists=(_replace._VIEW,))
+    asyncio.run(s.apply_object(_replace._VIEW))
+    assert _replace._detail(s.ui).endswith(
+        " Any trigger on a replaced table or view is dropped with it (the target's triggers "
+        "could not be read)."
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 3. The Full Load dialog (Drop & reload)
+# --------------------------------------------------------------------------- #
+
+_A, _V = "app.a", "app.v_a"
+_VIEW_DDLS = {_V: f"CREATE VIEW {_V} AS SELECT id FROM {_A}"}
+
+
+def _open_with_views(monkeypatch, **kw):
+    """The v0.1.596 Start-dialog harness, with the step given the applied view DDLs' resolver
+    the Data Migration screen passes (``dependent_views``)."""
+    asked: list = []
+
+    def _dependent_views(tables):
+        asked.append(sorted(tables))
+        return views_dropped_with(_VIEW_DDLS, tables, known_tables=[_A])
+
+    monkeypatch.setattr(
+        dm, "_render_full_load_step",
+        functools.partial(dm._render_full_load_step, dependent_views=_dependent_views),
+    )
+    ctx = _load_dialog._open(monkeypatch, **kw)
+    ctx.asked = asked
+    return ctx
+
+
+def test_drop_and_reload_lists_the_trigger_on_a_view_it_re_creates(monkeypatch):
+    # FAILS WITHOUT THE FIX: the probe read app.a only, and the notice named app.a's trigger
+    # alone, though the run drops and re-creates app.v_a (it reads app.a) and its trigger.
+    on_view = _view_trigger(_V)
+    ctx = _open_with_views(monkeypatch, triggers=[_load_dialog._trigger(), on_view], rows=(_A,))
+    # ONE read, over the load table and the views that read it.
+    assert [names for names, _factory in ctx.reads] == [[_A, _V]]
+    (radio,) = ctx.ui.radios
+    # Append drops nothing, so no view: only the table's firing trigger is named.
+    assert "v_ii" not in ctx.ui.visible()
+    assert ctx.ui.visible_codes() == [("sql", _load_dialog._disable())]
+    radio.pick("drop")
+    assert "2 triggers are dropped with their tables and views" in ctx.ui.visible()
+    assert "audit on app.a and v_ii on app.v_a are dropped" in ctx.ui.visible()
+    assert ctx.ui.visible_codes() == [
+        ("sql", f"{_load_dialog._trigger().definition};\n{on_view.definition};")
+    ]
+    radio.pick("append")
+    assert "v_ii" not in ctx.ui.visible()
+
+
+def test_a_view_trigger_on_an_empty_table_s_view_is_not_listed_on_append(monkeypatch):
+    # An empty table appends (no choice, no DROP): its view is kept, and so is its trigger.
+    ctx = _open_with_views(monkeypatch, triggers=[_view_trigger(_V)])
+    assert ctx.ui.radios == []
+    assert [names for names, _factory in ctx.reads] == [[_A, _V]]
+    assert "v_ii" not in ctx.ui.visible() and ctx.ui.visible_codes() == []
+
+
+def test_without_a_view_trigger_the_dialog_asks_the_resolver_only_for_the_read(monkeypatch):
+    ctx = _open_with_views(monkeypatch, triggers=[_load_dialog._trigger()], rows=(_A,))
+    (radio,) = ctx.ui.radios
+    radio.pick("drop")
+    assert ctx.ui.visible_codes() == [("sql", f"{_load_dialog._trigger().definition};")]
+    # Asked once, for the probe's read: no view holds a trigger, so a render asks nothing.
+    assert ctx.asked == [[_A]]
+
+
+# --------------------------------------------------------------------------- #
+# 4. Change & reload
+# --------------------------------------------------------------------------- #
+
+
+def test_change_and_reload_lists_the_trigger_on_a_view_of_the_table_it_drops(monkeypatch):
+    # FAILS WITHOUT THE FIX: the popup read the tables only, and the retry engine drops and
+    # re-creates shop.v_u (it reads shop.u) with its trigger.
+    on_view = _view_trigger("shop.v_u")
+    p = _reload_popup._popup(
+        monkeypatch, triggers={"shop.u": (_reload_popup._trigger(),), "shop.v_u": (on_view,)},
+        open_reload=False,
+    )
+    base = p.ctx.inputs_fn()
+    with_views = dataclasses.replace(
+        base, view_ddls={"shop.v_u": "CREATE VIEW shop.v_u AS SELECT id FROM shop.u"}
+    )
+    p.ctx.inputs_fn = lambda: with_views
+    dlg.open_exclusion_dialog(p.ui, p.ctx)
+    p.ui.click("Change & reload")
+    _reload_popup._land(p.ui)
+    assert [names for _session, names in p.reads] == [NAMES + ["shop.v_u"]]
+    mark = len(p.ui.texts)
+    p.ui.type_text(_reload_popup._ADD_U)
+    shown = p.ui.texts[mark:]
+    assert "2 triggers are dropped with their tables and views" in shown
+    assert p.ui.codes_since(mark) == [
+        ("sql", f"{_reload_popup._trigger().definition};\n{on_view.definition};")
+    ]
+    p.ui.click("Drop & reload shop.u")
+    ((tables, _choice),) = p.submitted
+    assert tables == ["shop.u"]
+
+
+# --------------------------------------------------------------------------- #
+# 5. The Full Load job's activity-log line
+# --------------------------------------------------------------------------- #
+
+_T, _TV = "app.orders", "app.v_orders"
+
+
+def _inputs(**kw) -> DataMigrationInputs:
+    return DataMigrationInputs(
+        source_config=SourceConnectionConfig(host="db", database="app"),
+        source_password=None,
+        target_config=TargetConnectionConfig(cluster_endpoint="c.dsql.example",
+                                             region="us-east-1"),
+        inventory=SourceInventory(tables=[]),
+        aws_profile="migration-profile",
+        **kw,
+    )
+
+
+def _line(monkeypatch, inputs, migrator, found):
+    events: list = []
+    reads: list = []
+    monkeypatch.setattr(engine_mod, "log_activity",
+                        lambda category, action, **kw: events.append((action, kw)))
+
+    def _target_triggers(asked, *, connection_factory):
+        reads.append(list(asked))
+        return {t.qualified_table: (t,) for t in found if t.qualified_table in asked}
+
+    monkeypatch.setattr(engine_mod, "target_triggers", _target_triggers)
+    _log_full_load_triggers(inputs, migrator, [_T])
+    return events, reads
+
+
+def test_the_job_line_reads_and_names_the_trigger_on_a_view_the_reload_re_creates(monkeypatch):
+    # FAILS WITHOUT THE FIX: the line read the tables only (scratch probe at v0.1.597).
+    inputs = _inputs(replace_tables=frozenset({_T}),
+                     dependent_view_ddls={_TV: f"CREATE VIEW {_TV} AS SELECT id FROM {_T}"})
+    audit = _load_dialog._trigger(_T)
+    events, reads = _line(monkeypatch, inputs, BatchedTableMigrator(inputs),
+                          [audit, _view_trigger(_TV)])
+    assert reads == [[_T, _TV]]
+    ((action, kw),) = events
+    assert action == FULL_LOAD_TRIGGERS_ACTION
+    assert kw["detail"] == trigger_log_detail(
+        [], writer="load", cdc_migration=False, dropped=[audit],
+        dropped_on_views=[_view_trigger(_TV)],
+    )
+    assert "v_ii on app.v_orders" in kw["detail"]
+
+
+def test_an_append_run_reads_no_view(monkeypatch):
+    # No table is dropped, so no view is: the view's trigger is never read nor named.
+    inputs = _inputs(dependent_view_ddls={_TV: f"CREATE VIEW {_TV} AS SELECT id FROM {_T}"})
+    _events, reads = _line(monkeypatch, inputs, BatchedTableMigrator(inputs),
+                           [_view_trigger(_TV)])
+    assert reads == [[_T]]
+
+
+def test_a_migrator_without_the_view_hook_reads_the_tables_only(monkeypatch):
+    inputs = _inputs(replace_tables=frozenset({_T}))
+    _events, reads = _line(monkeypatch, inputs, SimpleNamespace(), [])
+    assert reads == [[_T]]
+
+
+def test_the_job_reads_the_triggers_before_any_foreign_key_or_view_is_pre_dropped(
+    header_run, monkeypatch,  # noqa: F811
+):
+    # FAILS WITHOUT THE FIX: the read came after the dependent-view pre-drop, so even a read
+    # that asked for a view found it (and its trigger) already gone.
+    from tests.test_ui_data_migration import _FakeMigrator
+
+    order: list = []
+    real = engine_mod._log_full_load_triggers
+
+    def _logged(*args):
+        order.append("triggers")
+        return real(*args)
+
+    monkeypatch.setattr(engine_mod, "_log_full_load_triggers", _logged)
+    migrator = _FakeMigrator(rows_by_table={"app.a": 1, "app.b": 1})
+    migrator.predrop_blocking_foreign_keys = lambda: order.append("foreign keys")
+    migrator.predrop_dependent_views = lambda: order.append("views")
+    migrator._dependent_view_ddls_for_replace = lambda: [
+        f"CREATE VIEW {_V} AS SELECT id FROM {_A}"
+    ]
+    run = header_run(read=[_load_dialog._trigger(), _view_trigger(_V)], migrator=migrator,
+                     rows=("app.a",), choose="drop")
+    assert run.job.status == "DONE"
+    assert order == ["triggers", "foreign keys", "views"]
+    assert [names for names, _f in run.reads] == [["app.a", "app.b", _V]]
+    (line,) = [kw for action, kw in run.events if action == FULL_LOAD_TRIGGERS_ACTION]
+    assert "v_ii on app.v_a" in line["detail"]
+
+
+# --------------------------------------------------------------------------- #
+# 6. The manual (en, ko, ja)
+# --------------------------------------------------------------------------- #
+
+_SECTION_3_4 = {
+    "en": "A view that reads such a table is dropped and re-created with it and loses its "
+    "triggers too: they are listed with the table's",
+    "ko": "그런 테이블을 읽는 뷰도 함께 삭제되고 다시 만들어지면서 트리거를 잃습니다: 그 트리거도 "
+    "테이블의 트리거와 함께 나열합니다",
+    "ja": "そのようなテーブルを読むビューも一緒に削除されて作り直され、トリガーを失います: "
+    "そのトリガーもテーブルのトリガーと一緒に一覧します",
+}
+_REPLACE_BULLET = {
+    "en": "A view it replaces loses its triggers too, and they are named the same way.",
+    "ko": "Replace하는 뷰도 트리거를 잃으며, 그 트리거도 같은 방식으로 알려 줍니다.",
+    "ja": "Replace するビューもトリガーを失い、そのトリガーも同じように示します。",
+}
+
+
+def _mixed_header() -> str:
+    """The dropped notice's header over a table's and a view's triggers, as the manual
+    quotes it (its count as N)."""
+    header, _body, _definitions = dropped_notice(
+        [_load_dialog._trigger()], cdc_migration=False, on_views=[_view_trigger(_V)]
+    )
+    assert header.startswith("2 ")
+    return f"*N {header[2:]}*"
+
+
+@pytest.mark.parametrize("lang", _docs.LANGS)
+def test_3_4_says_a_view_re_created_with_a_dropped_table_has_its_triggers_listed(lang):
+    page = _docs._page(lang, "03-full-load.md")
+    section = page.split(_docs._flat(lang, "## 3.4"), 1)[1].split(_docs._flat(lang, "## 3.5"), 1)[0]
+    assert _docs._has(lang, section, _SECTION_3_4[lang]), lang
+    assert _docs._has(lang, section, f"({_mixed_header()})"), lang
+    assert _mixed_header() == "*N triggers are dropped with their tables and views*"
+
+
+@pytest.mark.parametrize("lang", _docs.LANGS)
+def test_chapter_2_says_a_replaced_view_s_triggers_are_named(lang):
+    page = _docs._page(lang, "02-evaluation-and-schema-conversion.md")
+    review = page.split(_docs._flat(lang, "## 2.2"), 1)[1].split(_docs._flat(lang, "## 2.3"), 1)[0]
+    assert _docs._has(lang, review, _REPLACE_BULLET[lang]), lang

@@ -338,7 +338,8 @@ DDL side by side, with what the conversion changed highlighted, and lists its
   **Confirm REPLACE**. This confirmation, and the **Replace** choice of
   **Apply to target**, also name the triggers each dropped table loses, with the
   `CREATE TRIGGER` of each to copy: run them after the data load (for a CDC migration,
-  at cut over, after the final drain).
+  at cut over, after the final drain). A view it replaces loses its triggers too, and
+  they are named the same way.
 - **Apply results** shows each object as created, skipped or failed. Fix a failed object's
   DDL and click **Retry failed (N)**.
 - **Export report:** **HTML** / **JSON**, beside **Expand all**, records every conversion

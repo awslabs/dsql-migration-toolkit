@@ -669,13 +669,15 @@ def _render_trigger_notices(
     appended: "Sequence[str]",
     dropped: "Sequence[str]",
     cdc_migration: bool,
+    dropped_views: "Sequence[str]" = (),
 ) -> None:
     """The Start dialog's target-trigger notices (only what applies is drawn), from
-    ``triggers`` (``{table: (TargetTrigger, ...)}``, the probe's read): the enabled triggers
-    on the ``appended`` tables, which fire again on every row the load copies, with the
-    ``ALTER TABLE … DISABLE TRIGGER …`` of each; then every trigger on the ``dropped``
-    tables, which their DROP takes with nothing to re-create it, with the ``CREATE TRIGGER``
-    of each. ``cdc_migration`` moves the re-enable and the re-create to cut over."""
+    ``triggers`` (``{table or view: (TargetTrigger, ...)}``, the probe's read): the enabled
+    triggers on the ``appended`` tables, which fire again on every row the load copies, with
+    the ``ALTER TABLE … DISABLE TRIGGER …`` of each; then every trigger on the ``dropped``
+    tables and on the ``dropped_views`` re-created with them, which their DROP takes with
+    nothing to re-create it, with the ``CREATE TRIGGER`` of each. ``cdc_migration`` moves the
+    re-enable and the re-create to cut over."""
 
     def _on(names: "Sequence[str]") -> list:
         return [trigger for name in names for trigger in triggers.get(name, ())]
@@ -685,7 +687,9 @@ def _render_trigger_notices(
         header, body, statements = firing
         render_notice(ui, tone="warning", header=header, body=body)
         ui.code(statements, language="sql").classes(_TRIGGER_CODE_CLASSES)  # type: ignore[attr-defined]
-    gone = dropped_notice(_on(dropped), cdc_migration=cdc_migration)
+    gone = dropped_notice(
+        _on(dropped), cdc_migration=cdc_migration, on_views=_on(dropped_views)
+    )
     if gone is not None:
         header, body, definitions = gone
         render_notice(ui, tone="warning", header=header, body=body)
@@ -711,7 +715,7 @@ def _open_confirm_dialog_now(
     preselect=True, checklist_hint=None, overlay=None, on_retry=None,
     addition_forced=None, cdc_additions=frozenset(), index_only=frozenset(),
     engine, pg_publication, schema_recreate_candidates,
-    refuse_new_start_point, refuse_cdc_live, triggers,
+    refuse_new_start_point, refuse_cdc_live, triggers, dependent_views=None,
 ) -> None:
     """Build + open the Full-Load confirm dialog in the TOP-LEVEL client.
 
@@ -773,7 +777,9 @@ def _open_confirm_dialog_now(
     enabled ones on a table the run appends to and lists every one on a table it drops
     (forced, recreated for its key, or the Drop & reload choice), following the choice
     and the ticks; with None it draws no trigger notice and the line under the Drop &
-    reload choice says a dropped table loses its triggers.
+    reload choice says a dropped table loses its triggers. ``dependent_views`` (v0.1.601;
+    the step's own) names the views a drop of some tables re-creates: the triggers the probe
+    read on those of the tables the run drops are listed with them.
     """
     from nicegui import context as _ctx
 
@@ -1095,6 +1101,19 @@ def _open_confirm_dialog_now(
                         + (_DROP_TRIGGERS_UNREAD if triggers is None else "")
                     ).classes("text-xs text-gray-500")
 
+            def _views_dropped_with(replaced: "Sequence[str]") -> list:
+                # Asked only when the probe found a trigger on a view (its read asked for the
+                # load tables' views too, v0.1.601); a failure lists the tables' alone.
+                _loaded = set(load_tables)
+                if dependent_views is None or not replaced or not any(
+                    name not in _loaded for name in (triggers or {})
+                ):
+                    return []
+                try:
+                    return [v for v in dependent_views(replaced) if v not in _loaded]
+                except Exception:  # noqa: BLE001 - advisory: the tables' triggers still show
+                    return []
+
             # v0.1.596: the target's triggers on the tables this run writes -- an enabled
             # one on a table it appends to fires again on every copied row, and a table it
             # drops loses its triggers with nothing to re-create them. Drawn whether or
@@ -1105,16 +1124,17 @@ def _open_confirm_dialog_now(
                 if triggers is None or cdc_live_now:
                     return
                 ticked = _ticked(load_tables)
-                dropped = (
-                    set(forced) | set(recreate_now)
-                    | (set(radio_tables) if mode == "drop" else set())
-                )
+                # The run's replace set (not a table recreated for its key: the run
+                # pre-drops only the views of these, v0.1.601).
+                replaced = set(forced) | (set(radio_tables) if mode == "drop" else set())
+                dropped = replaced | set(recreate_now)
                 _render_trigger_notices(
                     ui,
                     triggers,
                     appended=[n for n in ticked if n not in dropped],
                     dropped=[n for n in ticked if n in dropped],
                     cdc_migration=_migration_type in _CDC_MIGRATION_TYPES,
+                    dropped_views=_views_dropped_with([n for n in ticked if n in replaced]),
                 )
 
             _trigger_refreshable = ui.refreshable(_trigger_blocks)
@@ -1307,6 +1327,10 @@ def _render_full_load_step(
     # The source floor for the identity sync a scoped set's DONE submits (see
     # submit_scope_identity_sync); called on that job's thread. None: no floor.
     identity_extras: Optional[Callable[[Sequence[str]], Mapping[str, object]]] = None,
+    # The views a Drop & reload of some tables drops and re-creates with them (resolved from
+    # the applied view DDLs): the Start dialog reads and lists their triggers too (v0.1.601).
+    # None (library callers, test doubles): the tables' triggers only.
+    dependent_views: Optional[Callable[[Sequence[str]], Sequence[str]]] = None,
     # Full load + CDC before any load: one CDC pipeline cannot capture every selected table, or
     # may not (pre_load_table_list_warning: its header and body). A warning above Start Full
     # Load, never a hold.
@@ -1560,6 +1584,16 @@ def _render_full_load_step(
             probe_failed = False
             # The target's triggers on the load tables; None when they could not be read.
             triggers: Optional[dict] = {}
+            # ...and on the views a Drop & reload of them re-creates (v0.1.601), resolved here
+            # on the event loop, before the probe's thread.
+            trigger_views: list = []
+            if target_config is not None and load_tables and dependent_views is not None:
+                try:
+                    trigger_views = [
+                        v for v in dependent_views(list(load_tables)) if v not in load_tables
+                    ]
+                except Exception:  # noqa: BLE001 - advisory: the tables are still read
+                    trigger_views = []
             if target_config is not None and load_tables:
                 from nicegui import run
 
@@ -1612,7 +1646,7 @@ def _render_full_load_step(
                     # probe's other results standing and draws no trigger notice.
                     try:
                         found_triggers: Optional[dict] = target_triggers(
-                            names, connection_factory=connector.connect
+                            [*names, *trigger_views], connection_factory=connector.connect
                         )
                     except Exception:  # noqa: BLE001 - unknown is not "no trigger"
                         found_triggers = None
@@ -1720,6 +1754,7 @@ def _render_full_load_step(
                 refuse_new_start_point=_refuse_new_start_point,
                 refuse_cdc_live=_refuse_cdc_live,
                 triggers=triggers,
+                dependent_views=dependent_views,
             )
         finally:
             _confirm_busy["value"] = False
