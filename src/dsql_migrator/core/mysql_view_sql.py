@@ -5880,6 +5880,24 @@ def _rewrite_mysql_calls(
         masked.set("this", exp.Paren(this=node))
         return masked, "bigint", False
 
+    def boolean_value(value: exp.Expression) -> bool:
+        """Whether Aurora DSQL computes a boolean: a TINYINT(1), a comparison, TRUE, or a
+        choice (IF, CASE, IFNULL) between such values only."""
+        pending, found = [value], False
+        while pending:
+            node = pending.pop()
+            if node is None or isinstance(node, exp.Null):
+                continue
+            if isinstance(node, exp.Paren):
+                pending.append(node.this)
+            elif isinstance(node, exp.Boolean) or kind_of(node) == "boolean":
+                found = True
+            elif choices(node):
+                pending += choices(node)
+            else:
+                return False
+        return found
+
     def written_bits(node: exp.Expression) -> "tuple[exp.Expression, Optional[str], Optional[bool]]":
         """A bit operator or aggregate as :func:`shifted` returns a shift."""
         if isinstance(node, _SHIFTS):
@@ -5888,7 +5906,7 @@ def _rewrite_mysql_calls(
             value = _aggregated(node)
             if value is None:
                 return node, None, False
-            if kind_of(value) == "boolean" or isinstance(value, exp.Boolean):  # a TINYINT(1), a comparison
+            if boolean_value(value):
                 as_type(value, "INT")
                 return node, "int", False
             sign = top_bit(value)
