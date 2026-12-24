@@ -295,8 +295,10 @@ class FakeAws:
         self.change_set = None
         return {}
 
-    def cloudformation_execute_change_set(self, ChangeSetName: str, StackName: str) -> dict:
-        assert self.change_set
+    def cloudformation_execute_change_set(
+        self, ChangeSetName: str, StackName: str, ClientRequestToken: str
+    ) -> dict:
+        assert self.change_set and ClientRequestToken == ChangeSetName
         stack = self._stack(StackName)
         new = stack["StackStatus"] == "REVIEW_IN_PROGRESS"
         previous = {p["ParameterKey"]: p["ParameterValue"] for p in stack["Parameters"]}
@@ -479,7 +481,8 @@ def test_first_deploy_finds_everything_from_the_cluster_and_the_source(aws: Fake
     assert "--allow-cidr" in ask.text
     assert "+ LogGroup (AWS::Logs::LogGroup)" in ask.text
     assert f"03:04:05  CREATE_COMPLETE              {NAME}" in ask.text  # the progress
-    assert f"status --stack-name {NAME} --region {REGION}" in ask.text
+    # A checkout has no such program on the PATH, so what is printed starts it with uv.
+    assert f"again: uv run {NAME} status --stack-name {NAME} --region {REGION}" in ask.text
     assert ask.asked == [f"Apply this to {NAME}?"]
     assert "App URL: https://" in ask.text and "It is internal" in ask.text
     assert "start at Connect" in ask.text
@@ -713,8 +716,64 @@ def test_subnets_the_load_balancer_cannot_use_are_left_out(aws: FakeAws) -> None
 def test_equivalent_subnets_are_not_a_question_and_a_full_one_is_skipped(aws: FakeAws) -> None:
     aws.subnets += [_subnet("spare-a", "a", "nat-a", AvailableIpAddressCount=4000)]
     aws.subnets[2]["AvailableIpAddressCount"] = 3
-    _deploy(aws, Person(True), **FIRST)
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST)
     assert aws.sent()["ServiceSubnetIds"] == "subnet-spare-a,subnet-priv-b"
+    assert "The only subnets that fit" not in ask.text
+
+
+def test_a_full_private_subnet_does_not_move_the_task_to_public_ones_silently(
+    aws: FakeAws,
+) -> None:
+    aws.subnets[2]["AvailableIpAddressCount"] = 5
+    with pytest.raises(UsageError) as caught:
+        _deploy(aws, _nobody(), **FIRST, **YES)
+    message = str(caught.value)
+    assert "subnet-priv-a" in message and "only 5 free addresses" in message
+    assert "subnet-priv-b" in message and "public IP address" in message and "--subnets" in message
+    with pytest.raises(Declined, match="--subnets"):
+        _deploy(aws, Person(False), **FIRST)
+    assert _changed_nothing(aws)
+    ask = Person(True, True)
+    _deploy(aws, ask, **FIRST)
+    assert aws.sent()["AssignPublicIp"] == "ENABLED"
+    assert "only 5 free addresses" in ask.text and "No private subnets" not in ask.text
+    # The single host is moved no more silently than the task.
+    aws = FakeAws()
+    for subnet in aws.subnets[2:4]:
+        subnet["AvailableIpAddressCount"] = 5
+    aws.subnets[0]["MapPublicIpOnLaunch"] = True
+    host = {"target": "ec2", "dsql": DSQL_ARN, "source": "shop"}
+    with pytest.raises(UsageError, match="(?s)only 5 free addresses.*the host a public IP"):
+        _deploy(aws, _nobody(), **host, **YES)
+    _deploy(aws, Person(True, True), **host)
+    assert aws.sent()["HostSubnetId"] == "subnet-pub-a"
+
+
+@pytest.mark.parametrize("difference", ["gateway", "acl"])
+def test_the_only_way_to_have_two_zones_is_used_and_noted(aws: FakeAws, difference: str) -> None:
+    if difference == "gateway":
+        aws.tables["nat-b"] = TGW
+    else:
+        aws.acls = {"subnet-priv-b": "acl-2"}
+    for ask, more in ((Person(True), {}), (_nobody(), YES)):
+        aws.stacks.clear()
+        aws.events.clear()
+        _deploy(aws, ask, **FIRST, **more)
+        assert aws.sent()["ServiceSubnetIds"] == "subnet-priv-a,subnet-priv-b"
+        assert "Note: The only subnets that fit the Fargate task differ in how" in ask.text
+        assert ("transit gateway" if difference == "gateway" else "network ACL acl-2") in ask.text
+
+
+def test_unlike_subnets_with_a_real_choice_are_asked_for(aws: FakeAws) -> None:
+    aws.subnets += [_subnet("priv-c", "c", "nat-a")]
+    aws.acls = {"subnet-priv-b": "acl-2", "subnet-priv-c": "acl-3"}
+    with pytest.raises(UsageError, match="(?s)No 2 equivalent subnets.*acl-3.*--subnets"):
+        _deploy(aws, _nobody(), **FIRST, **YES)
+    ask = Person(2, True)
+    _deploy(aws, ask, **FIRST)
+    assert len(ask.asked[0].splitlines()) == 4  # the question, and a+b, a+c, b+c
+    assert aws.sent()["ServiceSubnetIds"] == "subnet-priv-b,subnet-priv-c"
 
 
 def _two_kinds(aws: FakeAws) -> None:
@@ -861,6 +920,46 @@ def test_public_needs_public_subnets_in_the_tasks_zones(aws: FakeAws) -> None:
         _deploy(aws, Person(), **PUBLIC)
 
 
+def _three_zones(aws: FakeAws) -> None:
+    aws.subnets += [_subnet("pub-c", "c", "igw"), _subnet("priv-c", "c", "nat-a")]
+
+
+@pytest.mark.parametrize("why", ["full", "acl"])
+def test_public_uses_the_zones_whose_public_subnets_fit(aws: FakeAws, why: str) -> None:
+    _three_zones(aws)
+    if why == "full":
+        aws.subnets[0]["AvailableIpAddressCount"] = 3
+    else:
+        aws.acls = {"subnet-pub-a": "acl-2"}
+    _deploy(aws, _nobody(), **PUBLIC, **YES)
+    assert aws.sent()["AlbSubnetIds"] == "subnet-pub-b,subnet-pub-c"
+    assert aws.sent()["ServiceSubnetIds"] == "subnet-priv-b,subnet-priv-c"
+
+
+def test_public_with_a_full_public_subnet_names_it(aws: FakeAws) -> None:
+    aws.subnets[0]["AvailableIpAddressCount"] = 3
+    for more in ({}, {"subnets": ("subnet-priv-a", "subnet-priv-b")}):
+        with pytest.raises(DeployError, match="subnet-pub-a .*only 3 free addresses"):
+            _deploy(aws, _nobody(), **PUBLIC, **YES, **more)
+
+
+def test_public_asks_once_for_unlike_task_and_load_balancer_subnets(aws: FakeAws) -> None:
+    _two_kinds(aws)
+    ask = Person(1, True)
+    _deploy(aws, ask, **PUBLIC)
+    assert "task in subnet-tgw-a" in ask.asked[0]
+    assert "load balancer in subnet-pub-a" in ask.asked[0]
+    assert aws.sent()["ServiceSubnetIds"] == "subnet-tgw-a,subnet-tgw-b"
+    assert aws.sent()["AlbSubnetIds"] == "subnet-pub-a,subnet-pub-b"
+
+
+def test_public_with_public_subnets_only_shares_them(aws: FakeAws) -> None:
+    aws.subnets = aws.subnets[:2]
+    _deploy(aws, _nobody(), **PUBLIC, **YES)
+    assert aws.sent()["ServiceSubnetIds"] == aws.sent()["AlbSubnetIds"] == (
+        "subnet-pub-a,subnet-pub-b")
+
+
 # --- The certificate -------------------------------------------------------------------------
 
 
@@ -958,18 +1057,23 @@ def test_the_real_openssl_accepts_the_config(aws: FakeAws) -> None:
 
 
 @pytest.mark.parametrize(
-    ("change", "error", "text"),
+    ("status", "advice", "not_said"),
     [
-        ({"Status": "PENDING_VALIDATION"}, DeployError, "is PENDING_VALIDATION"),
-        ({"Status": "EXPIRED"}, DeployError, "is EXPIRED"),
+        ("PENDING_VALIDATION", "Finish its validation", "--self-signed"),
+        ("EXPIRED", "Renew it in ACM.*--self-signed", "validation"),
+        ("FAILED", "Name another with --certificate.*--self-signed", "validation"),
     ],
 )
 def test_a_certificate_must_be_issued(
-    aws: FakeAws, change: dict, error: type, text: str
+    aws: FakeAws, status: str, advice: str, not_said: str
 ) -> None:
-    aws.certificates[CERT].update(change)
-    with pytest.raises(error, match=text):
+    aws.certificates[CERT]["Status"] = status
+    with pytest.raises(DeployError, match=f"is {status}.*{advice}") as caught:
         _deploy(aws, Person(), **FIRST)
+    assert not_said not in str(caught.value)
+    with pytest.raises(DeployError, match=f"is {status}") as caught:
+        _deploy(aws, Person(), **PUBLIC)
+    assert "--self-signed" not in str(caught.value)
     del aws.certificates[CERT]
     with pytest.raises(DeployError, match="No ACM certificate"):
         _deploy(aws, Person(), **FIRST)
@@ -1006,6 +1110,39 @@ def test_a_no_keeps_a_certificate_that_was_there_before(aws: FakeAws) -> None:
     with pytest.raises(Declined):
         _deploy(aws, Person(False), **{**_no_certificate(), "self_signed": True})
     assert TEST_CERT in aws.certificates
+
+
+def test_the_removal_is_announced_and_an_interrupted_one_names_what_is_left(
+    aws: FakeAws,
+) -> None:
+    aws.errors["cloudformation", "delete_change_set"] = KeyboardInterrupt()
+    ask = Person(True, Declined("no"))
+    with pytest.raises(Declined, match="^no$"):  # the reason the run ended stays the reason
+        _deploy(aws, ask, **_no_certificate())
+    before, left = ask.text.split("there may be left:")
+    assert "Removing what this run made" in before
+    assert "change set dsql-toolkit-20260102030405" in left and "empty stack entry" in left
+    assert TEST_CERT in left
+    aws = FakeAws()
+    aws.errors["acm", "delete_certificate"] = KeyboardInterrupt()
+    ask = Person(True, False)
+    with pytest.raises(Declined):
+        _deploy(aws, ask, **_no_certificate())
+    left = ask.text.split("there may be left:")[1]
+    assert "change set" not in left and TEST_CERT in left and aws.stacks == {}
+
+
+def test_the_removal_leaves_a_stack_that_was_deployed_since(aws: FakeAws) -> None:
+    ask = Person()
+
+    def answer(question: str) -> bool:
+        aws.stacks[NAME]["StackStatus"] = "CREATE_IN_PROGRESS"  # someone else ran it
+        return False
+
+    ask.confirm = answer  # type: ignore[method-assign]
+    with pytest.raises(Declined):
+        _deploy(aws, ask, **FIRST)
+    assert "delete_change_set" in aws.names() and "delete_stack" not in aws.names()
 
 
 def test_ctrl_c_while_the_change_set_is_made(aws: FakeAws) -> None:
@@ -1157,10 +1294,24 @@ def test_an_unanswered_execution_takes_nothing_back(aws: FakeAws, error: BaseExc
 
 
 def test_a_refused_execution_takes_everything_back(aws: FakeAws) -> None:
-    aws.errors["cloudformation", "execute_change_set"] = _error("InvalidChangeSetStatus")
-    with pytest.raises(DeployError):
+    aws.errors["cloudformation", "execute_change_set"] = _error("AccessDenied")
+    with pytest.raises(DeployError, match="may not apply the change set"):
         _deploy(aws, Person(True, True), **_no_certificate())
     assert TEST_CERT not in aws.certificates and aws.stacks == {}
+
+
+def test_an_execution_repeated_after_a_lost_answer_takes_nothing_back(aws: FakeAws) -> None:
+    real = aws.cloudformation_execute_change_set
+
+    def repeated(**kwargs: Any) -> dict:
+        real(**kwargs)  # the first request ran; boto3 lost its answer and sent another
+        raise _error("InvalidChangeSetStatus")
+
+    aws.cloudformation_execute_change_set = repeated  # type: ignore[method-assign]
+    with pytest.raises(DeployError, match=f"not known whether.*uv run {NAME} status"):
+        _deploy(aws, Person(True, True), **_no_certificate())
+    assert TEST_CERT in aws.certificates and NAME in aws.stacks
+    assert not {"delete_change_set", "delete_certificate", "delete_stack"} & set(aws.names())
 
 
 # --- Updates ---------------------------------------------------------------------------------
@@ -1194,7 +1345,8 @@ def test_an_update_keeps_what_was_not_given_and_moves_the_image(aws: FakeAws) ->
     assert "MskEgressCidr = 0.0.0.0/0  (new in this version" in ask.text
     assert aws.last("create_change_set")["ChangeSetType"] == "UPDATE"
     assert f"ContainerImageUri = {_older()} -> {PUBLISHED}  (this checkout's version)" in ask.text
-    assert "interrupted" in ask.text and "OLDER" not in ask.text
+    assert "a Full Load or Validation running in it is interrupted" in ask.text
+    assert "OLDER" not in ask.text
     assert not result.created
     # Neither --dsql nor --source was needed.
     assert not aws.names("dsql", "rds", "ec2", "acm")
@@ -1363,6 +1515,64 @@ def test_ai_turns_on_bedrock_in_the_stacks_region(aws: FakeAws) -> None:
     assert aws.sent()["EnableAiAssist"] == "true" and aws.sent()["BedrockRegion"] == REGION
 
 
+@pytest.mark.parametrize("name", ["public", "ai"])
+def test_false_in_the_config_file_is_an_answer(
+    shell: FakeAws, tmp_path: Path, capsys: pytest.CaptureFixture, name: str
+) -> None:
+    (tmp_path / "c.toml").write_text(f"{name} = false\n")
+    _deployed(shell, AlbScheme="internet-facing", EnableAiAssist="true", EnableCognitoAuth="true",
+              AllowedIngressCidr="0.0.0.0/0", CognitoAdminEmail="a@example.com",
+              CognitoDomainPrefix="mine")
+    code = main(["deploy", "--config", "c.toml", "--yes"])
+    if name == "ai":
+        assert code == 0 and shell.sent()["EnableAiAssist"] == "false"
+        assert "BedrockRegion" not in shell.sent()
+    else:
+        assert code == 2 and _changed_nothing(shell)
+        error = capsys.readouterr().err
+        assert "c.toml public: AlbScheme cannot change from internet-facing to internal" in error
+    # Not given, it is kept.
+    assert main(["deploy", "--yes"]) == 0
+    assert shell.sent()["AlbScheme"] is ... and shell.sent().get("EnableAiAssist") is ...
+
+
+def test_false_in_the_config_file_for_a_first_deploy(shell: FakeAws, tmp_path: Path) -> None:
+    (tmp_path / "c.toml").write_text("public = false\nai = false\n")
+    assert main([*ARGS, "--config", "c.toml", "--yes"]) == 0
+    assert shell.sent()["AlbScheme"] == "internal" and shell.sent()["EnableAiAssist"] == "false"
+    shell.stacks.clear()
+    shell.events.clear()
+    assert main(["deploy", "--target", "ec2", *ARGS[1:5], "--config", "c.toml", "--yes"]) == 0
+    assert "AlbScheme" not in shell.sent()
+    (tmp_path / "c.toml").write_text(
+        "public = false\nallow-cidr = '203.0.113.5/32'\n[set]\nAlbScheme = 'internet-facing'\n")
+    assert main([*ARGS, "--config", "c.toml", "--yes"]) == 2
+    (tmp_path / "c.toml").write_text("ai = false\n[set]\nEnableAiAssist = true\n")
+    assert main([*ARGS, "--config", "c.toml", "--yes"]) == 2
+    # The command line still wins over the file's false.
+    assert cli.merge_options({"ai": True, "public": True}, {"ai": False, "public": False}).public
+    request = cli.merge_options({"set": {"EnableCognitoAuth": "true"}}, {"public": False})
+    assert request.public is False
+    assert cli.merge_options(
+        {"set": {"AlbScheme": "internet-facing"}}, {"public": False}).public is None
+
+
+def test_a_self_signed_update_keeps_the_stacks_own_test_certificate(aws: FakeAws) -> None:
+    aws.add_test_certificate(TEST_CERT, NOW + timedelta(days=9))
+    aws.add_test_certificate(TEST_CERT + "-longer", NOW + timedelta(days=90))
+    _deployed(aws, CertificateArn=TEST_CERT)
+    _deploy(aws, Person(True), self_signed=True)
+    assert aws.sent()["CertificateArn"] == TEST_CERT
+
+
+def test_an_update_of_the_load_balancers_subnets_only(aws: FakeAws) -> None:
+    _deployed(aws)
+    aws.subnets += [_subnet("app-a", "a", "nat-a"), _subnet("app-b", "b", "nat-b")]
+    _deploy(aws, Person(True), alb_subnets=("subnet-app-a", "subnet-app-b"))
+    assert aws.sent()["AlbSubnetIds"] == "subnet-app-a,subnet-app-b"
+    assert aws.sent()["ServiceSubnetIds"] is ... and aws.sent()["AssignPublicIp"] is ...
+
+
 def test_an_update_of_the_subnets(aws: FakeAws) -> None:
     _deployed(aws)
     aws.subnets += [_subnet("app-a", "a", "nat-a"), _subnet("app-b", "b", "nat-b")]
@@ -1463,13 +1673,23 @@ def test_an_ec2_update_prints_the_port_forward_and_what_it_does_not_do(aws: Fake
     assert "first boot only" in ask.text
 
 
-def test_an_update_that_replaces_the_host_says_it_installs_again(aws: FakeAws) -> None:
+@pytest.mark.parametrize(
+    ("replacement", "does"),
+    [("True", "replaces the host"), ("Conditional", "may replace the host")],
+)
+def test_an_update_that_replaces_the_host_does_not_promise_success(
+    aws: FakeAws, replacement: str, does: str
+) -> None:
     _host(aws)
-    aws.changes = [_change("Modify", "AppHost", "AWS::EC2::Instance", "True")]
+    aws.changes = [_change("Modify", "AppHost", "AWS::EC2::Instance", replacement)]
     ask = Person(True)
     _deploy(aws, ask, target="ec2")
-    assert "installs the app again, from main as it is now" in ask.text
-    assert "first boot only" not in ask.text and "allow about 4 minutes" in ask.text
+    before = ask.text.split("Applying.")[0]
+    assert f"WARNING: this update {does}" in before and "not been tested" in before
+    assert "may fail and roll back" in before and "another --stack-name" in before
+    assert "from main as it is now" in before
+    assert ("first boot only" in before) == (replacement == "Conditional")
+    assert "4 minutes" not in ask.text
 
 
 def test_a_host_goes_only_where_its_instance_type_is_offered(aws: FakeAws) -> None:
@@ -1574,7 +1794,8 @@ def test_destroy_keeps_the_hosts_state_volume(aws: FakeAws) -> None:
          "PhysicalResourceId": "vol-1"}]
     ask = _nobody()
     _destroy(aws, ask, HOST, yes=True)
-    assert "the state volume vol-1" in ask.text.split("Kept:")[1]
+    deleted, kept = ask.text.split("Kept:")
+    assert "the state volume vol-1" in kept and "StateVolume" not in deleted
     assert "Deleted (0 resources)" in ask.text
 
 
@@ -1727,7 +1948,8 @@ def test_a_first_deploy_writes_deploy_toml_once(
     path = tmp_path / "deploy.toml"
     assert not path.exists()
     assert main([*ARGS, "--set", "ContainerCpu=256", "--yes"]) == 0
-    assert "deploy --config deploy.toml" in capsys.readouterr().out
+    assert f"uv run {NAME} deploy --config deploy.toml" in capsys.readouterr().out
+    assert f"uv run {NAME} deploy --config deploy.toml" in path.read_text()
     config = cli.read_config(str(path))
     assert config["dsql"] == DSQL_ARN and config["source"] == "shop"
     assert config["set"] == {"ContainerCpu": "256"} and config["allow-cidr"] == "172.31.0.0/16"
@@ -1737,6 +1959,17 @@ def test_a_first_deploy_writes_deploy_toml_once(
     shell.events.clear()
     assert main([*ARGS, "--yes"]) == 0
     assert path.read_text() == "dsql = 'mine'\n"
+
+
+def test_deploy_toml_holds_every_input_of_a_public_deploy(shell: FakeAws, tmp_path: Path) -> None:
+    assert main([*ARGS, "--public", "--admin-email", "admin@example.com", "--domain",
+                 "app.example.com", "--profile", "work", "--ai", "--yes"]) == 0
+    assert cli.read_config(str(tmp_path / "deploy.toml")) == {
+        "target": "fargate", "stack-name": NAME, "region": REGION, "profile": "work",
+        "dsql": DSQL_ARN, "source": "shop", "certificate": CERT, "public": True,
+        "admin-email": "admin@example.com", "domain": "app.example.com",
+        "allow-cidr": "0.0.0.0/0", "subnets": ["subnet-priv-a", "subnet-priv-b"],
+        "alb-subnets": ["subnet-pub-a", "subnet-pub-b"], "ai": True}
 
 
 def test_no_file_is_written_with_config(shell: FakeAws, tmp_path: Path) -> None:
@@ -1784,6 +2017,11 @@ def test_the_command_line_beats_the_config_file() -> None:
     assert request.set == {"ContainerCpu": "1024", "AppPort": "1", "AlbScheme": "internal"}
     assert request.origin("region") == "c.toml region" and request.origin("domain") == "--domain"
     assert request.origins["set.AppPort"] == "c.toml [set]"
+
+
+def test_a_certificate_given_beats_self_signed_in_the_file() -> None:
+    request = cli.merge_options({"certificate": CERT}, {"self-signed": True})
+    assert request.certificate == CERT and not request.self_signed
 
 
 def test_a_flag_beats_the_files_set_and_a_source_its_files_group() -> None:

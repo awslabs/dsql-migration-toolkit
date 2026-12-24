@@ -29,6 +29,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from itertools import combinations, product
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, Protocol
 
@@ -49,6 +50,8 @@ from dsql_migrator.core.s3_provision import (
 )
 
 PROGRAM = "dsql-migration-toolkit"
+# How to start it: from a checkout, where uv does not put the program on the PATH.
+LAUNCH = f"uv run {PROGRAM}"
 FARGATE = "fargate"
 EC2 = "ec2"
 _CDC_PREFIXES = (CDC_STACK_NAME_PREFIX, CDC_STACK_NAME_LEGACY_PREFIX)
@@ -118,11 +121,11 @@ class DeployRequest:
     source_port: Optional[int] = None
     certificate: Optional[str] = None
     self_signed: bool = False
-    public: bool = False
+    public: Optional[bool] = None  # False was said; None was not
     admin_email: Optional[str] = None
     domain: Optional[str] = None
     allow_cidr: Optional[str] = None
-    ai: bool = False
+    ai: Optional[bool] = None
     subnets: tuple[str, ...] = ()
     alb_subnets: tuple[str, ...] = ()
     set: Mapping[str, str] = field(default_factory=dict)
@@ -339,7 +342,7 @@ def _iam_action(client: Any, service: str, operation: str) -> str:
 def command(verb: str, stack: str, region: str, profile: Optional[str] = None) -> str:
     """A command line of this tool, to paste as it is."""
     tail = f" --profile {profile}" if profile else ""
-    return f"{PROGRAM} {verb} --stack-name {stack} --region {region}{tail}"
+    return f"{LAUNCH} {verb} --stack-name {stack} --region {region}{tail}"
 
 
 # --- The template ----------------------------------------------------------------------------
@@ -397,8 +400,7 @@ def load_template(stack: AppStack, directory: Optional[Path] = None) -> Template
     except OSError as exc:
         raise DeployError(
             f"The CloudFormation template {path} cannot be read ({exc.strerror or exc}). Run "
-            f"this command from a checkout of the repository (git clone, then uv run {PROGRAM} "
-            "...)."
+            f"this command from a checkout of the repository (git clone, then {LAUNCH} ...)."
         ) from exc
     return Template(path, body, yaml.safe_load(body)["Parameters"])
 
@@ -791,44 +793,84 @@ def read_subnets(aws: Aws, vpc_id: str) -> list[Subnet]:
     return sorted(subnets, key=lambda s: (s.az, s.subnet_id))
 
 
-def pick_subnets(
-    subnets: Sequence[Subnet], count: int, ask: Operator, *, purpose: str, option: str
-) -> list[Subnet]:
-    """One subnet in each of ``count`` zones, or ``[]`` when the candidates have not that many.
+#: The subnets one Availability Zone is used through: the app's, and, when the load balancer
+#: needs others, the load balancer's.
+Place = tuple[Subnet, ...]
+
+
+def _place_text(place: Place) -> str:
+    roles = ("task in ", "load balancer in ") if len(place) == 2 and place[0] != place[1] else ("",)
+    return ", ".join(
+        f"{role}{subnet}, network ACL {subnet.network_acl}" for role, subnet in zip(roles, place)
+    )
+
+
+def pick_places(
+    places: Sequence[Place], count: int, ask: Operator, notes: list[str], *,
+    purpose: str, option: str,
+) -> list[Place]:
+    """One place in each of ``count`` zones, or ``[]`` when the candidates have not that many.
 
     Subnets that leave through the same kind of gateway and share a network ACL do the same
-    job, so any of them is right. Candidates that differ in either are the operator's choice.
+    job, so any of them is right. Candidates that differ in either are the operator's choice,
+    unless there is only one way to have enough zones; that is used, and noted.
     """
-    groups: dict[tuple[str, str], dict[str, Subnet]] = {}
-    for subnet in sorted(subnets, key=lambda s: (-s.free_ips, s.subnet_id)):
-        if subnet.free_ips >= _MIN_FREE_IPS:
-            groups.setdefault((subnet.via, subnet.network_acl), {}).setdefault(subnet.az, subnet)
+    groups: dict[tuple, dict[str, Place]] = {}
+    for place in sorted(places, key=lambda p: [(-s.free_ips, s.subnet_id) for s in p]):
+        if all(s.free_ips >= _MIN_FREE_IPS for s in place):
+            kind = tuple((s.via, s.network_acl) for s in place)
+            groups.setdefault(kind, {}).setdefault(place[0].az, place)
     options = [
         [zones[az] for az in sorted(zones)[:count]]
         for _, zones in sorted(groups.items())
         if len(zones) >= count
     ]
     if not options:
-        zones = {az for group in groups.values() for az in group}
-        if len(zones) < count:
-            return []
-        listed = "\n".join(f"  - {s}, network ACL {s.network_acl}" for s in subnets)
-        raise UsageError(
-            f"No {count} equivalent subnets for {purpose}: the candidates differ in how they "
-            f"reach the internet or in their network ACL.\n{listed}\nName the ones to use with "
-            f"{option}."
-        )
-    if len(options) == 1:
-        return options[0]
+        by_zone: dict[str, list[Place]] = {}
+        for _, zones in sorted(groups.items()):
+            for az, place in zones.items():
+                by_zone.setdefault(az, []).append(place)
+        options = [
+            list(chosen)
+            for zone_set in combinations(sorted(by_zone), count)
+            for chosen in product(*(by_zone[az] for az in zone_set))
+        ]
+        differ = "differ in how they reach the internet or in their network ACL"
+        if len(options) == 1:
+            notes.append(
+                f"The only subnets that fit {purpose} {differ}: "
+                f"{'; '.join(map(_place_text, options[0]))}. To use others, name them with "
+                f"{option}."
+            )
+        elif options and not ask.interactive:
+            listed = "\n".join(f"  - {_place_text(place)}" for place in places)
+            raise UsageError(
+                f"No {count} equivalent subnets for {purpose}: the candidates {differ}.\n"
+                f"{listed}\nName the ones to use with {option}."
+            )
+    if len(options) < 2:
+        return options[0] if options else []
     index = _pick_one(
         ask, f"Which subnets for {purpose}?",
-        [
-            ", ".join(str(s) for s in group) + f", network ACL {group[0].network_acl}"
-            for group in options
-        ],
+        ["; ".join(map(_place_text, chosen)) for chosen in options],
         f"Name the ones to use with {option}.",
     )
     return options[index]
+
+
+def _accept_public(ask: Operator, private: Sequence[Subnet], what: str, why: str) -> None:
+    """The operator's yes to a public IP address, where private subnets exist but do not fit."""
+    listed = "\n".join(f"  - {s}" for s in private)
+    reason = f"There are private subnets with an outbound route, but {why}:\n{listed}"
+    remedy = "Free up addresses in them, or name the subnets to use with --subnets."
+    if not ask.interactive:
+        raise UsageError(
+            f"{reason}\nThe only others that fit are public, which would give {what} a public IP "
+            f"address. {remedy}"
+        )
+    ask.say(reason)
+    if not ask.confirm(f"Run {what} in a public subnet, with a public IP address, instead?"):
+        raise Declined(f"Nothing was deployed. {remedy}")
 
 
 def _refuse_unfit(subnets: Sequence[Subnet]) -> None:
@@ -883,15 +925,24 @@ def choose_fargate_network(
     public = [s for s in subnets if s.kind == PUBLIC]
     _refuse_unfit(service)
     if not service:
-        # The load balancer sends traffic only to zones it has a subnet in.
-        reach = _zones(alb or (public if internet_facing else subnets))
-        usable = [s for s in subnets if s.az in reach and not s.unfit]
+        # The load balancer sends traffic only to zones it has a subnet in. An internet-facing
+        # one needs a public subnet there, so the two are picked together, zone by zone.
+        both = internet_facing and not alb
+        served = _zones(alb) if alb else _zones(subnets)
+        usable = [s for s in subnets if s.az in served and not s.unfit]
         for kind in (PRIVATE, PUBLIC):
-            service = pick_subnets(
-                [s for s in usable if s.kind == kind], 2, ask,
-                purpose="the Fargate task", option="--subnets",
+            tasks = [s for s in usable if s.kind == kind]
+            places: list[Place] = [(s,) for s in tasks]
+            if both and kind == PUBLIC:
+                places = [(s, s) for s in tasks]
+            elif both:
+                places = [(s, p) for s in tasks for p in public if p.az == s.az]
+            chosen = pick_places(
+                places, 2, ask, notes,
+                purpose="the Fargate task" + (" and the load balancer" if both else ""),
+                option="--subnets" + (" and --alb-subnets" if both else ""),
             )
-            if service:
+            if chosen:
                 break
         else:
             listed = "\n".join(f"  - {s}" for s in subnets) or "  (none)"
@@ -901,26 +952,43 @@ def choose_fargate_network(
                 f"{' next to a public subnet in the same zones' if internet_facing else ''}:\n"
                 f"{listed}\nAdd a NAT gateway route, or name subnets with --subnets."
             )
+        service = [place[0] for place in chosen]
+        if both:
+            alb = [place[1] for place in chosen]
         if service[0].kind == PUBLIC:
+            private = [s for s in subnets if s.kind == PRIVATE]
+            why = "No private subnets with an outbound route in two zones, so the task"
+            if len(_zones(private)) >= 2:
+                _accept_public(
+                    ask, private, "the task",
+                    f"not in two zones with {_MIN_FREE_IPS} free addresses where the task can run "
+                    "and the load balancer has a subnet",
+                )
+                why = "The task"
             notes.append(
-                "No private subnets with an outbound route in two zones, so the task runs in "
-                "public subnets with a public IP address (AssignPublicIp). Its security group "
-                "still takes traffic only from the load balancer."
+                f"{why} runs in public subnets with a public IP address (AssignPublicIp). Its "
+                "security group still takes traffic only from the load balancer."
             )
     if not alb:
         if not internet_facing:
             alb = service
         else:
             zones = _zones(service)
-            alb = pick_subnets(
-                [s for s in public if s.az in zones], len(zones), ask,
-                purpose="the internet-facing load balancer", option="--alb-subnets",
-            )
+            alb = [
+                place[0]
+                for place in pick_places(
+                    [(s,) for s in public if s.az in zones], len(zones), ask, notes,
+                    purpose="the internet-facing load balancer", option="--alb-subnets",
+                )
+            ]
             if not alb:
+                listed = "\n".join(f"  - {s}" for s in public) or "  (none)"
                 raise DeployError(
                     "An internet-facing load balancer needs a public subnet (a 0.0.0.0/0 route "
-                    f"to an internet gateway) in each of {', '.join(zones)}, the zones the task "
-                    "runs in. Name the subnets with --subnets and --alb-subnets."
+                    f"to an internet gateway) with {_MIN_FREE_IPS} free addresses in each of "
+                    f"{', '.join(zones)}, the zones the task runs in. The public subnets of "
+                    f"{vpc_id} are:\n{listed}\nName the subnets with --subnets and "
+                    "--alb-subnets."
                 )
     for option, group in (("--subnets", service), ("--alb-subnets", alb)):
         if len(_zones(group)) < 2:
@@ -976,27 +1044,36 @@ def choose_host_subnet(
             )
         _refuse_unfit(host)
         return Network(host, [], False)
-    host = pick_subnets(
-        [s for s in subnets if s.kind == PRIVATE and not s.unfit], 1, ask, purpose="the EC2 host",
-        option="--subnets",
-    )
-    if host:
-        return Network(host, [], False)
-    host = pick_subnets(
-        [s for s in subnets if s.kind == PUBLIC and s.assigns_public_ip and not s.unfit], 1, ask,
-        purpose="the EC2 host", option="--subnets",
-    )
-    if not host:
+    notes: list[str] = []
+    private = [s for s in subnets if s.kind == PRIVATE]
+    public = [s for s in subnets if s.kind == PUBLIC and s.assigns_public_ip]
+    for group in (private, public):
+        chosen = pick_places(
+            [(s,) for s in group if not s.unfit], 1, ask, notes,
+            purpose="the EC2 host", option="--subnets",
+        )
+        if chosen:
+            break
+    else:
         listed = "\n".join(f"  - {s}" for s in subnets) or "  (none)"
         raise DeployError(
             f"The host needs a subnet with an outbound route to the internet, and {vpc_id} has "
             f"none that fits:\n{listed}\nAdd a NAT gateway route, or name one with --subnets."
         )
-    return Network(
-        host, [], False,
-        ("No private subnet with an outbound route, so the host runs in a public subnet that "
-         "gives it a public IP address. Its security group takes no inbound traffic.",),
-    )
+    host = [chosen[0][0]]
+    if host[0].kind == PUBLIC:
+        why = "No private subnet with an outbound route, so the host"
+        if private:
+            _accept_public(
+                ask, private, "the host",
+                f"none with {_MIN_FREE_IPS} free addresses where the host can run",
+            )
+            why = "The host"
+        notes.append(
+            f"{why} runs in a public subnet that gives it a public IP address. Its security "
+            "group takes no inbound traffic."
+        )
+    return Network(host, [], False, tuple(notes))
 
 
 def _mark_unfit(job: _Deploy, subnets: Sequence[Subnet], instance_type: str) -> list[Subnet]:
@@ -1052,9 +1129,16 @@ def check_certificate(aws: Aws, arn: str, *, internet_facing: bool, domain: str)
         raise
     status = str(cert.get("Status") or "")
     if status != "ISSUED":
+        step = "Name another with --certificate."
+        if status == "PENDING_VALIDATION":
+            step = "Finish its validation in ACM, or name another with --certificate."
+        elif status == "EXPIRED":
+            step = "Renew it in ACM, or name another with --certificate."
+        if status != "PENDING_VALIDATION" and not internet_facing:
+            step += " For a new self-signed TEST certificate instead, give --self-signed."
         raise DeployError(
             f"The certificate {arn} is {status or 'not issued'}; the load balancer needs one "
-            "that is ISSUED. Finish its validation in ACM, or name another."
+            f"that is ISSUED. {step}"
         )
     if internet_facing and _is_self_signed(cert):
         raise UsageError(
@@ -1401,8 +1485,18 @@ def check_request(request: DeployRequest) -> None:
                     f"--public sets {name}={wanted}: a public deployment always asks for a "
                     f"Cognito sign-in. Leave out --set {name}={request.set[name]}."
                 )
-    if request.ai and request.set.get("EnableAiAssist", "true") != "true":
-        raise UsageError("--ai and --set EnableAiAssist=false contradict each other.")
+    if request.public is False and request.set.get("AlbScheme") == "internet-facing":
+        raise UsageError(
+            f"{request.origin('public')} is false, and AlbScheme=internet-facing puts the app on "
+            "the internet. Leave one of them out."
+        )
+    if request.ai is not None and request.set.get("EnableAiAssist", _text(request.ai)) != _text(
+        request.ai
+    ):
+        raise UsageError(
+            f"{request.origin('ai')} is {_text(request.ai)}, and EnableAiAssist="
+            f"{request.set['EnableAiAssist']} contradicts it. Leave one of them out."
+        )
     if request.self_signed and (
         request.public or request.set.get("AlbScheme") == "internet-facing"
     ):
@@ -1519,6 +1613,8 @@ def _option_values(job: _Deploy) -> dict[str, Value]:
     if request.public:
         values["AlbScheme"] = Value("internet-facing", request.origin("public"))
         values["EnableCognitoAuth"] = Value("true", request.origin("public"))
+    elif request.public is False and job.fargate:
+        values["AlbScheme"] = Value("internal", request.origin("public"))
     # An empty value is one that was given: it clears what the stack has.
     if request.admin_email is not None:
         values["CognitoAdminEmail"] = Value(request.admin_email, request.origin("admin-email"))
@@ -1531,9 +1627,9 @@ def _option_values(job: _Deploy) -> dict[str, Value]:
         )
     if request.certificate:
         values["CertificateArn"] = Value(request.certificate, request.origin("certificate"))
-    if request.ai:
-        values["EnableAiAssist"] = Value("true", request.origin("ai"))
-        if not job.effective(values, "BedrockRegion"):
+    if request.ai is not None:
+        values["EnableAiAssist"] = Value(_text(request.ai), request.origin("ai"))
+        if request.ai and not job.effective(values, "BedrockRegion"):
             values["BedrockRegion"] = Value(job.aws.region, "the stack's region")
     for key, value in request.set.items():
         values[key] = Value(value, request.origins.get(f"set.{key}", "--set"))
@@ -1996,13 +2092,15 @@ def _apply(
     try:
         aws.call(
             "cloudformation", "execute_change_set", "apply the change set",
-            ChangeSetName=change_set, StackName=stack_id,
+            ChangeSetName=change_set, StackName=stack_id, ClientRequestToken=change_set,
         )
     except DeployError as exc:
         # AWS answered no: nothing runs. Without an answer it may run, and nothing it may
-        # need is taken away.
-        job.undo.applied = not exc.code
-        if exc.code:
+        # need is taken away. That is also so when a repeated request, which boto3 sends by
+        # itself, finds the change set no longer waiting: the first one may have started it.
+        refused = bool(exc.code) and "InvalidChangeSetStatus" not in exc.code
+        job.undo.applied = not refused
+        if refused:
             raise
         raise DeployError(f"{exc} {unknown}") from exc
     except KeyboardInterrupt:
@@ -2018,19 +2116,25 @@ def _say_what_the_host_runs(
     """A host installs the app at its first boot only: what this update means for its version."""
     if job.fargate or job.previous is None:
         return
-    job.host_replaced = any(
-        c.get("ResourceType") == "AWS::EC2::Instance" and c.get("Action") == "Modify"
-        and str(c.get("Replacement")) in ("True", "Conditional")
+    replaced = {
+        str(c.get("Replacement"))
         for c in changes
-    )
+        if c.get("ResourceType") == "AWS::EC2::Instance" and c.get("Action") == "Modify"
+    }
+    job.host_replaced = bool(replaced & {"True", "Conditional"})
     if job.host_replaced:
         s3 = job.effective(values, "SourceMode") == "s3"
         source = job.effective(values, "SourceS3Uri" if s3 else "SourceRepoRef")
+        does = "replaces" if "True" in replaced else "may replace"
         job.ask.say(
-            f"Note: a replaced host installs the app again, from {source} as it is now, and takes "
-            "about 4 minutes after the update to be ready."
+            f"WARNING: this update {does} the host. Replacing a host through an update has not "
+            "been tested, and it may fail and roll back, because the state volume is still "
+            "attached to the old host. The app is interrupted either way. The safe way is a new "
+            "stack: deploy with another --stack-name (it does not have this host's saved "
+            "sessions), then destroy this one. A replaced host "
+            f"installs the app again, from {source} as it is now."
         )
-    else:
+    if "True" not in replaced:
         job.ask.say(
             "Note: the host installs the app and its settings at first boot only: this update "
             "does not move it to a newer version. Deploy a new stack for that."
@@ -2088,27 +2192,44 @@ def _take_back(job: _Deploy, sleep: Callable[[float], None]) -> None:
     """Remove what this run made and did not apply. A leftover is named, never raised over
     the reason the run ended."""
     undo, aws, ask = job.undo, job.aws, job.ask
-    if undo.applied:
+    if undo.applied or not (undo.change_set or undo.certificate):
         return
-    if undo.change_set:
-        try:
-            _delete_change_set(aws, job.name, undo, sleep)
-        except DeployError as exc:
+    try:
+        ask.say("Removing what this run made and did not apply...")
+        if undo.change_set:
+            try:
+                _delete_change_set(aws, job.name, undo, sleep)
+            except DeployError as exc:
+                ask.say(
+                    f"The unapplied change set {undo.change_set} of {job.name} may be left in "
+                    f"CloudFormation ({exc}). It changes nothing by itself."
+                )
+            undo.change_set = ""
+        if undo.certificate:
+            try:
+                aws.call(
+                    "acm", "delete_certificate", "delete the certificate",
+                    CertificateArn=undo.certificate,
+                )
+                ask.say("Deleted the self-signed certificate this run created.")
+            except DeployError as exc:
+                ask.say(
+                    f"The self-signed certificate {undo.certificate} is left in ACM ({exc}). The "
+                    "next --self-signed deploy uses it."
+                )
+            undo.certificate = ""
+    except KeyboardInterrupt:
+        ask.say("The removal was interrupted. In AWS there may be left:")
+        if undo.change_set:
+            entry = f", and the empty stack entry {job.name}" if undo.new_stack else ""
             ask.say(
-                f"The unapplied change set {undo.change_set} of {job.name} may be left in "
-                f"CloudFormation ({exc}). It changes nothing by itself."
+                f"  - the change set {undo.change_set} of {job.name}{entry}. They change nothing "
+                "by themselves, and a new deploy under this name still works."
             )
-    if undo.certificate:
-        try:
-            aws.call(
-                "acm", "delete_certificate", "delete the certificate",
-                CertificateArn=undo.certificate,
-            )
-            ask.say("Deleted the self-signed certificate this run created.")
-        except DeployError as exc:
+        if undo.certificate:
             ask.say(
-                f"The self-signed certificate {undo.certificate} is left in ACM ({exc}). The "
-                "next --self-signed deploy uses it."
+                f"  - the self-signed certificate {undo.certificate}. The next --self-signed "
+                "deploy uses it."
             )
 
 
@@ -2201,11 +2322,10 @@ def _say_how_to_reach(
             f"Sign in as {parameters['CognitoAdminEmail']}: Cognito emailed a temporary password "
             "there."
         )
-    if not job.fargate and (new or job.host_replaced):
-        ask.say(
-            f"{'The host' if new else 'A replaced host'} is still installing the app: allow about "
-            "4 minutes before you connect."
-        )
+    if not job.fargate and new:
+        ask.say("The host is still installing the app: allow about 4 minutes before you connect.")
+    elif job.host_replaced:
+        ask.say("If the host was replaced, it installs the app again before it can be opened.")
     if not new:
         return
     group = parameters.get("SourceDbSecurityGroupId")

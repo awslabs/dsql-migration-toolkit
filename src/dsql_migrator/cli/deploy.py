@@ -41,7 +41,7 @@ _EITHER_OR = (
 # The options an empty value clears on a deployed stack; for any other one it is a mistake.
 _CLEARABLE = ("admin-email", "domain", "source-cidr")
 
-# The parameters that a flag stands for.
+# The parameters that a flag stands for; public = false in a file stands for the first only.
 _FLAG_PARAMETERS = {"public": ("AlbScheme", "EnableCognitoAuth"), "ai": ("EnableAiAssist",)}
 
 
@@ -86,8 +86,7 @@ def add_parsers(subparsers: Any) -> None:
             "from them. The changes are shown before anything is created."
         ),
         epilog=(
-            "Example: dsql-migration-toolkit deploy --dsql <cluster ARN> --source <RDS "
-            "identifier>"
+            f"Example: {app_deploy.LAUNCH} deploy --dsql <cluster ARN> --source <RDS identifier>"
         ),
         allow_abbrev=False,
     )
@@ -279,7 +278,7 @@ def merge_options(
         if first.get(flag):
             for parameter in parameters:
                 second_set.pop(parameter, None)
-        elif any(parameter in first_set for parameter in parameters):
+        elif any(p in first_set for p in (parameters if second.get(flag) else parameters[:1])):
             second.pop(flag, None)
     merged = {**second, **first}
     origins = {o: f"{config_name} {o}" for o in second} | {o: f"--{o}" for o in first}
@@ -300,7 +299,7 @@ def write_config(path: Path, inputs: Mapping[str, Any]) -> bool:
     """Write a first deploy's inputs as a config file, unless there is a file already."""
     lines = [
         "# Written by dsql-migration-toolkit deploy: the inputs of this deployment.",
-        f"# Nothing reads it by itself: dsql-migration-toolkit deploy --config {path.name}",
+        f"# Nothing reads it by itself: {app_deploy.LAUNCH} deploy --config {path.name}",
     ]
     inputs = dict(inputs)
     parameters = inputs.pop("set", {})
@@ -363,7 +362,7 @@ def _cmd_deploy(args: argparse.Namespace) -> int:
                 if write_config(path, result.inputs):
                     terminal.say(
                         f"Wrote these inputs to ./{path} (no secrets). To update with them: "
-                        f"dsql-migration-toolkit deploy --config {path}"
+                        f"{app_deploy.LAUNCH} deploy --config {path}"
                     )
             except OSError as exc:  # the deploy itself succeeded
                 terminal.say(f"Could not write ./{path}: {exc.strerror or exc}")

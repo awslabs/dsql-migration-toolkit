@@ -168,7 +168,7 @@ uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" \
 | --- | --- | --- |
 | Region | The cluster's ARN or endpoint | `--region`, for a bare cluster identifier (else your profile's region) |
 | VPC, source security group and port | The source database | `--vpc-id`, `--source-cidr`, `--source-port` instead of `--source` |
-| Subnets, in two Availability Zones | The VPC's route tables: private ones with an outbound route, else public ones with a public IP address for the task | `--subnets`, `--alb-subnets` |
+| Subnets, in two Availability Zones | The VPC's route tables: private ones with an outbound route, else public ones with a public IP address for the task. It asks first when private ones exist but do not fit, such as full ones | `--subnets`, `--alb-subnets` |
 | Who can open the app | An `internal` ALB, open to the VPC's own address range | `--allow-cidr`, `--public` |
 
 **What it asks**
@@ -814,7 +814,7 @@ uv run dsql-migration-toolkit deploy
 The image moves to the checkout's version. Every parameter you do not give keeps its value, so
 `--dsql` and `--source` are not needed. The command shows the changes, marks what would be
 replaced or removed, and asks. With `--yes` it stops instead if the update would replace or
-remove the sign-in users or the load balancer. **Finish or stop running jobs first**: the update
+remove the sign-in users, the load balancer or the EC2 host. **Finish or stop running jobs first**: the update
 can restart the app.
 
 To change a setting, give only that one, such as
@@ -1438,8 +1438,9 @@ host too:
 > `sudo xfs_growfs /var/lib/dsql-migrator` on the host. Check the change set before you
 > execute an update: once AWS publishes a newer Amazon Linux 2023 image, every update
 > also replaces the instance (the template always takes the latest image). A replacement
-> through a stack update has not been tested, so do not execute one while a migration
-> runs. A restart or a replacement stops any Full Load or Validation in progress.
+> through a stack update has not been tested, and it may fail and roll back, because the
+> state volume is still attached to the old host: `deploy --target ec2` warns about it, and stops with
+> `--yes`. Deploy a new stack instead, and do not execute one while a migration runs. A restart or a replacement stops any Full Load or Validation in progress.
 
 <details>
 <summary><b>A host created from an earlier template</b> — two fixes by hand</summary>
