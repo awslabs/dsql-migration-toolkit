@@ -92,6 +92,11 @@ def test_a_qualifier_that_names_the_inserted_table_is_spelled_as_it(evaluated: b
     )
 
 
+def test_a_qualifier_that_names_another_table_is_not() -> None:
+    result = QueryConverter().convert("INSERT INTO t (n) VALUES (1) ON DUPLICATE KEY UPDATE n = User.n")
+    assert result.converted_sql.endswith('SET n = "user".n')
+
+
 def test_a_qualifier_in_a_new_tables_check_is_spelled_as_it() -> None:
     result = QueryConverter().convert("CREATE TABLE User (id INT PRIMARY KEY, n INT, CHECK (User.n > 1))")
     assert result.converted_sql == (
