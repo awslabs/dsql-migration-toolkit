@@ -67,7 +67,8 @@ import yaml
 from tests.test_g25_docs import DEPLOY, LANGS, ROOT, _all_pages, _flat, _has
 
 _DEPLOYMENT = {"en": "DEPLOYMENT.md", "ko": "DEPLOYMENT.ko.md", "ja": "DEPLOYMENT.ja.md"}
-_README = {"en": "README.md", "ko": "README.ko.md", "ja": "README.ja.md"}
+_README = {  # the environment-variable table moved from the README to the deployment guide
+    "en": "deploy/DEPLOYMENT.md", "ko": "deploy/DEPLOYMENT.ko.md", "ja": "deploy/DEPLOYMENT.ja.md"}
 
 
 @pytest.fixture(scope="module")
@@ -701,7 +702,7 @@ _REAL_FULL_LOAD = {
 }
 # Where the ContainerCpu row and that bullet give the bound of *Tables in parallel*.
 _TABLES_IN_PARALLEL_BOUND = {
-    "en": ("the vCPU count, up to its maximum of {n} —", "*Tables in parallel* stops at {n},"),
+    "en": ("the vCPU count, up to {n} —", "*Tables in parallel* stops at {n},"),
     "ko": ("vCPU 수(최대 {n})로 설정", "*Tables in parallel*은 최대 {n}이므로"),
     "ja": ("vCPU 数（最大 {n}）に設定", "*Tables in parallel* の上限は {n} なので"),
 }

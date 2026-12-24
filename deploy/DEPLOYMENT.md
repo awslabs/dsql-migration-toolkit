@@ -627,7 +627,7 @@ Optional deep-dives — expand what you need; none of this is required for a fir
 | `AlbScheme` | no | `internal` | `internal` or `internet-facing`. **Recommended: `internal`** (reach via VPN/Direct Connect/peering); use `internet-facing` only with Cognito on. |
 | `CertificateArn` | yes | — | ACM cert ARN for the HTTPS (443) listener. |
 | `ContainerImageUri` | no | published ECR Public image | Defaults to the image published on ECR Public — no build needed. Override only for a restricted network (your private ECR copy / pull-through cache) or a custom build; prefer an immutable tag or digest. |
-| `ContainerCpu` | no | `512` | Fargate task CPU units. **A MySQL Full Load is CPU-bound** (reading and converting rows keeps about one core busy per table loading at once), so raise this for a large migration and set the Full Load's *Tables in parallel* to the vCPU count, up to its maximum of 16 — measured, `16384` (16 vCPU) with *Tables in parallel* 16 loaded 16 MySQL tables at **~193K rows/s** with every core busy; `32768` (32 vCPU) is accepted too, but loads no more tables or parts at once (not measured). A PostgreSQL Full Load needs far fewer cores (it is bound by Aurora DSQL). Default `512` is fine for evaluation; use **4096 or higher** for a real large-scale Full Load. See [manual §7.2](../docs/manual/en/07-performance-and-tuning.md#72-tuning-parallelism). |
+| `ContainerCpu` | no | `512` | Fargate task CPU units. **A MySQL Full Load is CPU-bound** (reading and converting rows keeps about one core busy per table loading at once), so raise this for a large migration and set the Full Load's *Tables in parallel* to the vCPU count, up to 16 — measured, `16384` (16 vCPU) with *Tables in parallel* 16 loaded 16 MySQL tables at **~193K rows/s** with every core busy; `32768` (32 vCPU) is accepted too, but loads no more tables or parts at once (not measured). A PostgreSQL Full Load needs far fewer cores (it is bound by Aurora DSQL). Default `512` is fine for evaluation; use **4096 or higher** for a real large-scale Full Load. See [manual §7.2](../docs/manual/en/07-performance-and-tuning.md#72-tuning-parallelism). |
 | `ContainerMemory` | no | `1024` | Fargate task memory (MiB) — a **hard limit**: exceed it and the kernel OOM-kills the task (no graceful shutdown, only a CloudWatch spike + ELB timeout). Memory is bounded by the buffered pipeline — roughly `table_parallelism × (prefetch + batch_parallelism) × per-batch-bytes` **summed across the worker processes**, not by table size — and **wide / oversized-LOB rows push per-batch bytes up**, so the `1024` default can be tight for a real load with concurrent source writes. **Sizing:** `1024` is fine for evaluation / small tables; use **≥ 2048** for a real Full Load, and **≥ 8192** (`8192` itself is valid with `ContainerCpu` `1024`, `2048` or `4096`) when tables have large `TEXT`/`BLOB` values or you raise the parallelism settings. Must be valid for the CPU (Fargate pairs `256` CPU with 512 MiB, 1 GB or 2 GB, `512` with 1–4 GB, `1024` with 2–8 GB, `2048` with 4–16 GB, `4096` with 8–30 GB, `8192` with 16–60 GB in 4 GB steps, `16384` with 32–120 GB in 8 GB steps, `32768` with 60 GB, 120 GB or 244 GB — see the sizing table below). The app logs a memory high-water and an ~80% pressure warning (in the activity log too) so an approaching OOM is visible before the kill. |
 | `AppPort` | no | `8080` | Container listen port. |
 | `AssignPublicIp` | no | `DISABLED` | `ENABLED` to run the task in public subnets without a NAT (test); **recommended: keep `DISABLED`** for production (NAT gateway or VPC endpoints). |
@@ -670,7 +670,7 @@ shutdown). Pick a valid pair:
 
 - **Evaluation / small tables:** the `512` / `1024` MiB default is fine.
 - **Real Full Load:** **`1024` CPU / `2048` MiB** or higher, up to **`16384` CPU** for a
-  large MySQL load with *Tables in parallel* at the vCPU count (a MySQL load keeps about
+  large MySQL load with *Tables in parallel* at the vCPU count, up to 16 (a MySQL load keeps about
   one core busy per table loading at once; a PostgreSQL one far less).
   *Tables in parallel* stops at 16, so `32768` loads no more tables or parts at once.
   Memory grows with `table_parallelism × batch_parallelism` across worker processes —
@@ -1562,6 +1562,55 @@ aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>" 
 ---
 
 <br>
+
+## Environment variables
+
+Everything is set in the UI with sensible defaults; most operators never touch these.
+
+Read from environment variables (no config file, no persisted credentials). On
+Fargate, set these in the ECS task definition. Five of the Full Load / Validation
+knobs below (`FULL_LOAD_TABLE_PARALLELISM`, `FULL_LOAD_BATCH_PARALLELISM`,
+`FULL_LOAD_BATCH_ROWS`, `FULL_LOAD_READER_SHARDS` and `VALIDATE_MAX_WORKERS`) can
+also be retuned **at runtime** from the sidebar's **Settings** (the Full Load and
+Validation tabs) — no redeploy; resets on restart.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DSQL_MIGRATOR_APP_HOST` | `127.0.0.1` | Host/interface the UI binds to. |
+| `DSQL_MIGRATOR_APP_PORT` | `8080` | Port the UI listens on. |
+| `DSQL_MIGRATOR_AWS_REGION` | _(unset)_ | AWS region for boto3 clients. |
+| `DSQL_MIGRATOR_AWS_PROFILE` | _(unset)_ | Optional global AWS named profile; falls back to the standard chain. Only the (non-secret) name is stored. |
+| `DSQL_MIGRATOR_JOB_STATE_PATH` | `job_state.sqlite` | Full Load job snapshots (status, per-table progress, watermark) for resume after restart. |
+| `DSQL_MIGRATOR_ACTIVITY_LOG_PATH` | `migration_activity.log` | Structured activity log (one UTC-timestamped JSON line per event); downloadable from the UI, size-capped/rotated (~20 MB × 4 backups). |
+| `DSQL_MIGRATOR_SESSION_STATE_PATH` | `session_state.sqlite` | Per-session non-secret workbench state so a reconnecting browser resumes. Pair with `DSQL_MIGRATOR_STORAGE_SECRET`. Local disk — the Fargate deploy uses the durable S3 store below instead. |
+| `DSQL_MIGRATOR_SESSION_STATE_BUCKET` | _(unset)_ | Durable S3 store for the per-session snapshot, so resume survives a Fargate task replacement (a redeploy), not just an in-task restart. The Fargate deploy auto-sets it to the managed plugin bucket (no setup): it sets the bucket's earlier name, `mysql-dsql-migrator-plugins-<account>-<region>`, which the app reads as its managed bucket: `mysql-dsql-migrator-plugins-<account>-<region>-an` for a new deployment, the earlier-named bucket for a deployment that has it (the *Managed bucket ownership* security note above). Leave unset locally to use the SQLite path above. `DSQL_MIGRATOR_JOB_STATE_BUCKET` does the same for the Full Load job snapshots. Any other name is used as given. Every request to either bucket names this identity's own AWS account as its expected owner, so a bucket another account owns is never used: when the app has no bucket it can use, no state is saved or restored, the app shows the refusal above every screen, and the activity log records it. |
+| `DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM` | `4` (≤16) | Tables, or parts of a large table, loaded concurrently (one worker process each). For a large run, set it to the task's vCPU count, up to 16. |
+| `DSQL_MIGRATOR_FULL_LOAD_BATCH_PARALLELISM` | `8` (≤32) | At most this many in-flight `INSERT … ON CONFLICT` batches per table or part (within that, up to 2 per key range it is read in, never fewer than 4 unless this is lower), and 128 per run: a key range of an Aurora DSQL table takes about 20,000 rows/s whatever the batches in flight (measured in October 2026, before Aurora DSQL's November 2026 storage upgrade, which AWS says raises write throughput), so more batches only add commit latency and Aurora DSQL compute cost. |
+| `DSQL_MIGRATOR_FULL_LOAD_BATCH_ROWS` | `2000` (≤3000) | Rows per batched write, capped at DSQL's 3000-row per-transaction limit. |
+| `DSQL_MIGRATOR_FULL_LOAD_PREFETCH` | `1` (on) | Read-ahead prefetch queue (reader thread fills a bounded queue while writes drain). Keep on; set `0` only to reproduce the pre-prefetch path in an A/B benchmark. |
+| `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS` | `0` (automatic, ≤32) | How many primary-key ranges a large table with an integer leading key column is read and written in, when `FULL_LOAD_TABLE_PARALLELISM` is above 1: `0` = one per 2,500,000 estimated rows from 5,000,000, at most 32; `1` = off; `2`–`32` = exactly that many. PostgreSQL: the ranges share one snapshot. MySQL: one reader session reads them from one snapshot; separate-snapshot parts need an explicit 2 or more in Full load + CDC from a binlog start point. See manual §3.8 / §7.2. |
+| `DSQL_MIGRATOR_FULL_LOAD_SHARD_MIN_ROWS` | `1000000` | Minimum estimated rows for a table to be split (automatic also needs 5,000,000); smaller tables use one reader. |
+| `DSQL_MIGRATOR_VALIDATE_MAX_WORKERS` | `4` (≤32) | Tables compared concurrently in Validation. `1` = sequential. |
+| `DSQL_MIGRATOR_LOG_LEVEL` | `INFO` | Startup log level; `DEBUG` adds a stacktrace (call stack only) to failure events. Also changeable at runtime via **Settings → Activity log** (*Log level*). |
+| `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT` | `false` | Mirror activity-log events to stdout (→ CloudWatch on ECS, → journald on the EC2 host). Also toggleable at runtime via **Settings → Activity log** (*Mirror to CloudWatch Logs* on ECS, *Mirror to the system journal* on the EC2 host). |
+| `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-5` | Bedrock model / inference-profile id for AI assist. Always a `global.*` profile: those are reachable from any commercial region, while a `us.*` profile only resolves from us-east-1/us-east-2/us-west-2. |
+| `BEDROCK_REGION` | _(unset)_ | Region for Amazon Bedrock calls. |
+
+AI assist is off by default and enabled in the UI, which also offers a **Verify AI
+access** preflight (a minimal call to the configured model — and, if Bedrock rejects
+that model as unavailable or denies it for a reason other than its model agreement, to
+a fallback model, which Connect then selects with a warning; reports actionable
+failures). Each model must also be enabled once for your AWS account — its agreement
+accepted by someone with AWS Marketplace permissions (manual
+[Chapter 2](../docs/manual/en/02-evaluation-and-schema-conversion.md)).
+Full background on the tuning knobs: manual
+[Performance and tuning](../docs/manual/en/07-performance-and-tuning.md).
+
+> **Note** — CDC scaling is inferred, not set here. The connector knobs (per-table topic
+> partitions, sink `tasks.max`, MSK Connect MCUs) are derived from the captured-table
+> count at cdc-stack deploy time; advanced env overrides
+> (`DSQL_MIGRATOR_CDC_TOPIC_PARTITIONS` / `_SINK_TASKS_MAX` / `_MCU_COUNT`) are
+> documented in manual [§7.2 — CDC](../docs/manual/en/07-performance-and-tuning.md).
 
 ## Appendix — Build your own image (ECS Fargate; restricted network only)
 

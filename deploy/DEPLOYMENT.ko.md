@@ -633,7 +633,7 @@ Fargate는 CPU와 메모리를 **독립적으로 못 고릅니다**: CPU 값마�
 **워크로드별 권장:**
 
 - **평가 / 소형 테이블:** `512` / `1024` MiB 기본으로 충분.
-- **실제 Full Load:** **`1024` CPU / `2048` MiB** 이상, *Tables in parallel*을 vCPU 수로 둔 대규모
+- **실제 Full Load:** **`1024` CPU / `2048` MiB** 이상, *Tables in parallel*을 vCPU 수(최대 16)로 둔 대규모
   MySQL 로드라면 **`16384` CPU**까지(MySQL 로드는 동시에 로드되는 테이블마다 코어 약 하나가 바쁘고,
   PostgreSQL 로드는 훨씬 적음). *Tables in parallel*은 최대 16이므로 `32768`이어도 동시에 로드하는
   테이블이나 부분은 늘지 않음. 메모리는 워커 프로세스에 걸쳐 `table_parallelism × batch_parallelism`로
@@ -1432,6 +1432,51 @@ aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>" 
 ---
 
 <br>
+
+## 환경 변수
+
+모든 설정은 UI에서 하며 합리적인 기본값이 있습니다. 대부분의 운영자는 건드릴 일이 없습니다.
+
+환경 변수에서 읽으며(config 파일 없음, 자격증명 미영속화) Fargate에서는 ECS 태스크 정의에
+설정합니다. 아래 Full Load / Validation 노브 중 5개(`FULL_LOAD_TABLE_PARALLELISM`,
+`FULL_LOAD_BATCH_PARALLELISM`, `FULL_LOAD_BATCH_ROWS`, `FULL_LOAD_READER_SHARDS`,
+`VALIDATE_MAX_WORKERS`)는 사이드바의 **Settings**(Full Load·Validation 탭)에서 **런타임에**
+재튜닝할 수도 있습니다(재배포 불필요, 재시작 시 리셋).
+
+| 변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `DSQL_MIGRATOR_APP_HOST` | `127.0.0.1` | UI가 바인딩할 호스트/인터페이스. |
+| `DSQL_MIGRATOR_APP_PORT` | `8080` | UI가 수신할 포트. |
+| `DSQL_MIGRATOR_AWS_REGION` | _(미설정)_ | boto3 클라이언트용 AWS 리전. |
+| `DSQL_MIGRATOR_AWS_PROFILE` | _(미설정)_ | 선택적 글로벌 AWS named profile. 미설정 시 표준 체인으로 폴백. 프로필 이름(비밀 아님)만 저장. |
+| `DSQL_MIGRATOR_JOB_STATE_PATH` | `job_state.sqlite` | Full Load 작업 스냅샷(상태, 테이블별 진행률, 워터마크) — 재시작 후 재개용. |
+| `DSQL_MIGRATOR_ACTIVITY_LOG_PATH` | `migration_activity.log` | 구조화된 활동 로그(이벤트당 UTC 타임스탬프 JSON 한 줄); UI에서 다운로드, 크기 제한·회전(~20 MB × 백업 4개). |
+| `DSQL_MIGRATOR_SESSION_STATE_PATH` | `session_state.sqlite` | 세션별 비밀 아닌 워크벤치 상태 — 재연결 브라우저가 이어서 작업. `DSQL_MIGRATOR_STORAGE_SECRET`과 함께 사용. 로컬 디스크 — Fargate 배포는 아래 durable S3 스토어를 대신 사용. |
+| `DSQL_MIGRATOR_SESSION_STATE_BUCKET` | _(미설정)_ | 세션 스냅샷용 durable S3 스토어 — 인프로세스 재시작뿐 아니라 Fargate 태스크 교체(재배포)까지 재개가 유지됨. Fargate 배포가 관리형 플러그인 버킷으로 자동 설정(설정 불필요): 버킷의 이전 이름 `mysql-dsql-migrator-plugins-<account>-<region>`을 지정하며, 앱은 이를 관리형 버킷으로 읽음: 새 배포는 `mysql-dsql-migrator-plugins-<account>-<region>-an`, 이전 이름의 버킷이 있는 배포는 그 버킷(위의 *관리형 버킷 소유권* 보안 노트 참고). 로컬은 미설정 시 위 SQLite 경로 사용. `DSQL_MIGRATOR_JOB_STATE_BUCKET`은 Full Load 작업 스냅샷에 같은 역할. 그 밖의 이름은 지정한 그대로 사용. 두 버킷에 보내는 모든 요청은 이 자격 증명의 AWS 계정을 버킷의 예상 소유자로 지정하므로, 다른 계정이 소유한 버킷은 절대 사용하지 않음: 앱이 쓸 수 있는 버킷이 없으면 상태를 저장하지도 복원하지도 않고, 앱이 모든 화면 위에 그 거부를 표시하며, 활동 로그에 기록. |
+| `DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM` | `4` (≤16) | 동시에 로드하는 테이블, 또는 큰 테이블의 부분 수(각각 worker 프로세스 하나). 큰 실행에서는 태스크의 vCPU 수(최대 16)로 설정. |
+| `DSQL_MIGRATOR_FULL_LOAD_BATCH_PARALLELISM` | `8` (≤32) | 테이블 또는 부분당 in-flight `INSERT … ON CONFLICT` 배치의 최대 수(그 안에서 읽는 키 범위당 최대 2개, 이 값이 더 작지 않으면 최소 4개), 실행당 최대 128개: Aurora DSQL 테이블의 키 범위 하나는 동시 진행 배치 수와 관계없이 약 20,000 rows/s를 쓰므로(2026년 10월, Aurora DSQL의 2026년 11월 스토리지 업그레이드 이전에 측정한 값이며, AWS에 따르면 이 업그레이드는 쓰기 처리량을 높입니다), 배치를 늘려도 커밋 지연과 Aurora DSQL 컴퓨트 비용만 늘어남. |
+| `DSQL_MIGRATOR_FULL_LOAD_BATCH_ROWS` | `2000` (≤3000) | 배치 쓰기당 행 수, DSQL의 트랜잭션당 3000행 한도로 하드캡. |
+| `DSQL_MIGRATOR_FULL_LOAD_PREFETCH` | `1` (켜짐) | 읽기 선행 prefetch 큐(리더 스레드가 bounded 큐를 채우는 동안 쓰기 진행). 켜 두세요. A/B 벤치마크로 pre-prefetch 경로를 재현할 때만 `0`. |
+| `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS` | `0` (자동, ≤32) | `FULL_LOAD_TABLE_PARALLELISM`이 1보다 클 때, 정수 선행 키 컬럼이 있는 큰 테이블을 몇 개의 기본 키 구간으로 나누어 읽고 쓰는지: `0` = 추정 5,000,000행부터 2,500,000행마다 하나, 최대 32; `1` = 꺼짐; `2`–`32` = 정확히 그 수. PostgreSQL: 구간들이 스냅샷 하나를 공유. MySQL: 리더 세션 하나가 스냅샷 하나에서 읽음; 별도 스냅샷 부분은 binlog 시작 지점이 있는 Full load + CDC에서 2 이상을 명시해야 함. 매뉴얼 §3.8 / §7.2 참고. |
+| `DSQL_MIGRATOR_FULL_LOAD_SHARD_MIN_ROWS` | `1000000` | 테이블을 나누는 최소 추정 행 수(자동은 5,000,000행도 필요); 더 작은 테이블은 단일 리더. |
+| `DSQL_MIGRATOR_VALIDATE_MAX_WORKERS` | `4` (≤32) | Validation에서 동시에 비교하는 테이블 수. `1` = 순차. |
+| `DSQL_MIGRATOR_LOG_LEVEL` | `INFO` | 시작 로그 레벨. `DEBUG`는 실패 이벤트에 stacktrace(콜 스택만) 추가. 런타임에 **Settings → Activity log**(*Log level*)에서도 변경 가능. |
+| `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT` | `false` | 활동 로그 이벤트를 stdout에도 미러링(ECS에서는 → CloudWatch, EC2 호스트에서는 → journald). 런타임에 **Settings → Activity log**(ECS에서는 *Mirror to CloudWatch Logs*, EC2 호스트에서는 *Mirror to the system journal*)에서 토글 가능. |
+| `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-5` | AI 보조용 Bedrock 모델 / 추론 프로파일 id. 항상 `global.*` 프로파일 — 모든 상용 리전에서 호출 가능하며, `us.*`는 us-east-1/us-east-2/us-west-2에서만 해석됩니다. |
+| `BEDROCK_REGION` | _(미설정)_ | Amazon Bedrock 호출용 리전. |
+
+AI 보조는 기본 off이며 UI에서 켭니다. UI는 설정된 모델에 최소한의 호출을 보내고(Bedrock이 그 모델을
+사용할 수 없다고 하거나 모델 약관 외의 이유로 거부하면 대체(fallback) 모델도 시도하며, 대체 모델이
+응답하면 Connect가 경고와 함께 그 모델을 선택합니다) 조치 가능한 실패 이유를 보고하는 **Verify AI
+access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 번
+활성화되어 있어야 합니다 — AWS Marketplace 권한이 있는 사람이 모델 약관(agreement)을 수락합니다(매뉴얼
+[2장](../docs/manual/ko/02-evaluation-and-schema-conversion.md)). 튜닝 노브의 배경은 매뉴얼
+[성능과 튜닝](../docs/manual/ko/07-performance-and-tuning.md).
+
+> **참고** — CDC 스케일링은 여기서 설정하지 않고 추론됩니다. 커넥터 노브(테이블별 토픽 파티션 수, 싱크
+> `tasks.max`, MSK Connect MCU)는 cdc-stack 배포 시점에 캡처 대상 테이블 수로부터 결정됩니다. 고급
+> 환경 변수 재정의(`DSQL_MIGRATOR_CDC_TOPIC_PARTITIONS` / `_SINK_TASKS_MAX` / `_MCU_COUNT`)는 매뉴얼
+> [§7.2 — CDC](../docs/manual/ko/07-performance-and-tuning.md)에 문서화돼 있습니다.
 
 ## 부록 — 자체 이미지 빌드 (ECS Fargate 전용; 제한된 네트워크만)
 

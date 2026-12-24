@@ -91,7 +91,7 @@ _SUMMARY_SITES = {
         ),
     },
     "ko": {
-        _ROOT / "README.ko.md": "트리거는 데이터 적재 후에(CDC 마이그레이션이라면 cut over 시점에).",
+        _ROOT / "README.ko.md": "트리거는 데이터 적재 후에(CDC 마이그레이션이라면 cut over 시점에)",
         _MANUAL / "ko" / "00-before-you-begin.md": (
             "트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만듭니다."
         ),

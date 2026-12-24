@@ -1762,20 +1762,20 @@ def test_g18_docs_describe_the_verify_fallback_instead_of_a_single_call() -> Non
 
     When Bedrock rejects the configured model as unavailable, or denies it for a reason
     other than its model agreement, the preflight also tries a fallback model, and
-    Connect switches the Model ID to it when it answers. Every README and manual chapter
+    Connect switches the Model ID to it when it answers. Every deployment guide and manual chapter
     2 that describes the preflight must say so, in every language, and none may claim a
     single call.
     """
     described = {
         # path: (the block's anchor, the word for the fallback, the single-call claim
         # with all whitespace removed)
-        _REPO_ROOT / "README.md": (
+        _REPO_ROOT / "deploy" / "DEPLOYMENT.md": (
             "**Verify AI access** preflight", "fallback", "oneminimalcall"
         ),
-        _REPO_ROOT / "README.ko.md": (
+        _REPO_ROOT / "deploy" / "DEPLOYMENT.ko.md": (
             "**Verify AI access** 사전 점검", "fallback", "호출을한번보내"
         ),
-        _REPO_ROOT / "README.ja.md": (
+        _REPO_ROOT / "deploy" / "DEPLOYMENT.ja.md": (
             "**Verify AI access** プリフライト", "フォールバック", "呼び出しを1回行"
         ),
         _MANUAL_02["en"]: (

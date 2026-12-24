@@ -40,7 +40,8 @@ import pytest
 
 from tests.test_g25_docs import LANGS, MANUAL, ROOT, _flat, _has, _page
 
-_README = {"en": "README.md", "ko": "README.ko.md", "ja": "README.ja.md"}
+_README = {  # the environment-variable table moved from the README to the deployment guide
+    "en": "deploy/DEPLOYMENT.md", "ko": "deploy/DEPLOYMENT.ko.md", "ja": "deploy/DEPLOYMENT.ja.md"}
 
 _ROLLBACK = {"en": "### Rollback anchor", "ko": "### 롤백 앵커", "ja": "### ロールバックのアンカー"}
 _PITR = {

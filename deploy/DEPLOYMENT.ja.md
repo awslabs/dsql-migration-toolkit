@@ -667,7 +667,7 @@ Fargate では CPU とメモリを**独立に選べません**: CPU 値ごとに
 **ワークロード別の推奨:**
 
 - **評価 / 小規模テーブル:** `512` / `1024` MiB のデフォルトで十分。
-- **実運用の Full Load:** **`1024` CPU / `2048` MiB** 以上。*Tables in parallel* を vCPU 数にした大規模な
+- **実運用の Full Load:** **`1024` CPU / `2048` MiB** 以上。*Tables in parallel* を vCPU 数（最大 16）にした大規模な
   MySQL のロードでは最大 **`16384` CPU** まで（MySQL のロードは同時にロードするテーブルごとにほぼ 1 コアを
   使い、PostgreSQL のロードははるかに少ない）。*Tables in parallel* の上限は 16 なので、
   `32768` にしても同時にロードするテーブルや部分は増えません。メモリはワーカープロセスにわたって
@@ -1539,6 +1539,54 @@ aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>" 
 ---
 
 <br>
+
+## 環境変数
+
+すべての設定は UI で行え、妥当な既定値があります。ほとんどの利用者は変更不要です。
+
+環境変数で設定します（config ファイルなし、認証情報は永続化されない）。Fargate では ECS
+タスク定義で指定します。下記の Full Load / Validation のパラメータのうち 5 つ（`FULL_LOAD_TABLE_PARALLELISM`、
+`FULL_LOAD_BATCH_PARALLELISM`、`FULL_LOAD_BATCH_ROWS`、`FULL_LOAD_READER_SHARDS`、`VALIDATE_MAX_WORKERS`）は、
+サイドバーの **Settings**（Full Load・Validation タブ）から**実行時に**調整することも可能です（再デプロイ
+不要、再起動でリセット）。
+
+| 変数 | 既定値 | 説明 |
+| --- | --- | --- |
+| `DSQL_MIGRATOR_APP_HOST` | `127.0.0.1` | UI がバインドするホスト/インターフェース。 |
+| `DSQL_MIGRATOR_APP_PORT` | `8080` | UI がリッスンするポート。 |
+| `DSQL_MIGRATOR_AWS_REGION` | _(未設定)_ | boto3 クライアント用の AWS リージョン。 |
+| `DSQL_MIGRATOR_AWS_PROFILE` | _(未設定)_ | 任意のグローバル AWS 名前付きプロファイル。未設定時は標準チェーンにフォールバック。プロファイル名（非機密）のみ保存。 |
+| `DSQL_MIGRATOR_JOB_STATE_PATH` | `job_state.sqlite` | Full Load ジョブのスナップショット（状態、テーブルごとの進捗、ウォーターマーク）— 再起動後の再開用。 |
+| `DSQL_MIGRATOR_ACTIVITY_LOG_PATH` | `migration_activity.log` | 構造化アクティビティログ（イベントごとに UTC タイムスタンプ付きの JSON 1 行）。UI からダウンロード可、サイズ上限・ローテーション（約 20 MB × バックアップ 4 個）。 |
+| `DSQL_MIGRATOR_SESSION_STATE_PATH` | `session_state.sqlite` | セッションごとの非機密のワークベンチ状態 — 再接続したブラウザが再開。`DSQL_MIGRATOR_STORAGE_SECRET` と併用。ローカルディスク — Fargate デプロイは下記の durable な S3 ストアを使用。 |
+| `DSQL_MIGRATOR_SESSION_STATE_BUCKET` | _(未設定)_ | セッションスナップショット用の durable な S3 ストア — プロセス内再起動だけでなく Fargate のタスク置換（再デプロイ）を越えて再開が保持される。Fargate デプロイが管理対象プラグインバケットに自動設定（設定不要）: バケットの以前の名前 `mysql-dsql-migrator-plugins-<account>-<region>` を指定し、アプリはそれを管理バケットとして読む: 新しいデプロイでは `mysql-dsql-migrator-plugins-<account>-<region>-an`、以前の名前のバケットがあるデプロイではそのバケット（上記の *管理バケットの所有権* セキュリティ注記を参照）。ローカルは未設定で上記 SQLite パスを使用。`DSQL_MIGRATOR_JOB_STATE_BUCKET` は Full Load のジョブスナップショットについて同じ役割。それ以外の名前は指定どおりに使用。どちらのバケットへのリクエストも、この ID 自身の AWS アカウントをバケットの想定所有者として指定するため、別のアカウントが所有するバケットは決して使用しない: アプリが使用できるバケットがなければ状態を保存も復元もせず、アプリがすべての画面の上にその拒否を表示し、アクティビティログに記録。 |
+| `DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM` | `4`（≤16） | 並行してロードするテーブル（または大きなテーブルの部分）の数（それぞれワーカープロセス 1 つ）。大規模な実行ではタスクの vCPU 数（最大 16）に設定。 |
+| `DSQL_MIGRATOR_FULL_LOAD_BATCH_PARALLELISM` | `8`（≤32） | テーブル（または部分）あたりの処理中の `INSERT … ON CONFLICT` バッチ数の上限（その中で、読み取るキー範囲あたり最大 2、この値のほうが小さくない限り最低 4）、実行あたり最大 128: Aurora DSQL はテーブルの 1 つのキー範囲を進行中のバッチ数にかかわらず約 20,000 rows/s（2026 年 10 月、Aurora DSQL の 2026 年 11 月のストレージアップグレードより前の測定です。AWS によると、このアップグレードで書き込みスループットが上がります）で書き込むため、それ以上のバッチはコミットレイテンシと Aurora DSQL のコンピュートコストを増やすだけ。 |
+| `DSQL_MIGRATOR_FULL_LOAD_BATCH_ROWS` | `2000`（≤3000） | バッチ書き込みあたりの行数。DSQL のトランザクションごとの 3000 行制限で上限。 |
+| `DSQL_MIGRATOR_FULL_LOAD_PREFETCH` | `1`（オン） | 先読み prefetch キュー（リーダースレッドが bounded キューを満たす間に書き込みが進行）。オンのままに。A/B ベンチで pre-prefetch 経路を再現する場合のみ `0`。 |
+| `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS` | `0`（自動、≤32） | `FULL_LOAD_TABLE_PARALLELISM` が 1 より大きいとき、整数の先頭キー列を持つ大きなテーブルを読み書きする主キー区間の数: `0` = 推定 5,000,000 行から 2,500,000 行ごとに 1 区間、最大 32；`1` = オフ；`2`–`32` = その数ちょうど。PostgreSQL: 区間は 1 つのスナップショットを共有。MySQL: 1 つのリーダーセッションが 1 つのスナップショットから読む。別々のスナップショットで読む部分には、binlog の開始位置からの Full load + CDC で 2 以上を明示的に指定する必要がある。マニュアル §3.8 / §7.2 参照。 |
+| `DSQL_MIGRATOR_FULL_LOAD_SHARD_MIN_ROWS` | `1000000` | 分割対象になる最小の推定行数（自動の場合はさらに 5,000,000 行が必要）；小さいテーブルは単一リーダー。 |
+| `DSQL_MIGRATOR_VALIDATE_MAX_WORKERS` | `4`（≤32） | Validation で並行して比較するテーブル数。`1` = 逐次。 |
+| `DSQL_MIGRATOR_LOG_LEVEL` | `INFO` | 起動時のログレベル。`DEBUG` は失敗イベントに stacktrace（コールスタックのみ）を追加。実行時に **Settings → Activity log**（*Log level*）からも変更可。 |
+| `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT` | `false` | アクティビティログイベントを標準出力にもミラーリング（ECS では → CloudWatch、EC2 ホストでは → journald）。実行時に **Settings → Activity log**（ECS では *Mirror to CloudWatch Logs*、EC2 ホストでは *Mirror to the system journal*）から切り替え可。 |
+| `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-5` | AI アシスト用の Bedrock モデル / 推論プロファイル ID。常に `global.*` プロファイル — 全ての商用リージョンから呼び出せます（`us.*` は us-east-1/us-east-2/us-west-2 でのみ解決）。 |
+| `BEDROCK_REGION` | _(未設定)_ | Amazon Bedrock 呼び出し用のリージョン。 |
+
+AI アシストは既定でオフです。UI からオンにできます。UI には設定済みのモデルに最小限の呼び出しを
+行い（Bedrock がそのモデルを利用不可として拒否した場合、またはモデルの契約以外の理由で拒否した場合は
+フォールバックモデルも試し、応答すると Connect が警告付きでそのモデルを選択します）、失敗時に対処
+可能な原因を表示する **Verify AI access** プリフライトチェックもあります。
+各モデルは AWS アカウントで 1 回有効化されている必要があります — AWS Marketplace の権限を持つ人が
+モデルの契約（agreement）を承諾します（マニュアル
+[第 2 章](../docs/manual/ja/02-evaluation-and-schema-conversion.md)）。
+チューニングの詳細はマニュアル
+[パフォーマンスとチューニング](../docs/manual/ja/07-performance-and-tuning.md) を参照。
+
+> **注記** — CDC のスケーリングはここでは設定しません（自動で決定されます）。コネクタの各種パラメータ
+> （テーブルごとのトピックパーティション数、シンクの `tasks.max`、MSK Connect の MCU）は
+> cdc-stack デプロイ時にキャプチャ対象テーブル数から自動導出されます。高度な上書き
+> （`DSQL_MIGRATOR_CDC_TOPIC_PARTITIONS` / `_SINK_TASKS_MAX` / `_MCU_COUNT`）については
+> マニュアル [§7.2 — CDC](../docs/manual/ja/07-performance-and-tuning.md) を参照してください。
 
 ## 付録 — 自前のイメージをビルドする (ECS Fargate 専用; 制限されたネットワークのみ)
 

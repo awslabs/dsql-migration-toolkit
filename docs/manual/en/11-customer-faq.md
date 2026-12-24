@@ -140,8 +140,8 @@ and `…_BATCH_ROWS` (rows per write, default 2000, hard-capped at DSQL's 3000) 
 a change. An out-of-bounds or non-integer value is refused, not ignored, and a changed
 environment variable takes effect only after a restart (on Fargate, a redeploy); a change
 made in **Settings → Full Load** applies to the next run without a restart, and a restart
-resets it. See the README's
-[environment-variable reference](../../../README.md#configuration-advanced--usually-no-need-to-touch)
+resets it. See the
+[environment-variable reference](../../../deploy/DEPLOYMENT.md#environment-variables)
 and [Chapter 7 §7.2](07-performance-and-tuning.md#72-tuning-parallelism).
 
 **Q11. Why does raising parallelism sometimes not speed things up?**
