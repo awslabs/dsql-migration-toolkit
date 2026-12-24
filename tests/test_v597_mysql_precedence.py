@@ -204,7 +204,7 @@ _BITS = [
     ("6 ^ 3 * 2", "(6 # 3) * 2"),
     ("7 & 3 ^ 1", "7 & (3 # 1)"),
     ("1 | 3 ^ 2", "1 | (3 # 2)"),
-    ("1 << 3 ^ 1", "1 << (3 # 1)"),
+    ("1 << 3 ^ 1", "CAST(1 AS BIGINT) << (3 # 1)"),
     # | below &, below << >> (MySQL 4 0 5 2, the unconverted text 0 4 ...).
     ("4 | 1 & 2", "4 | (1 & 2)"),
     ("3 & 1 << 2", "3 & (1 << 2)"),
@@ -242,9 +242,9 @@ def test_a_bit_not_before_arithmetic_is_its_own_operand() -> None:
         # Left to right on both engines, MySQL's results 0 7 2.
         ("2 ^ 3 ^ 1", "2 # 3 # 1"),
         ("1 | 2 | 4", "1 | 2 | 4"),
-        ("8 >> 1 >> 1", "8 >> 1 >> 1"),
+        ("8 >> 1 >> 1", "CAST(8 >> 1 AS BIGINT) >> 1"),
         # + binds more tightly than << on both engines.
-        ("1 << 1 + 1", "1 << 1 + 1"),
+        ("1 << 1 + 1", "CAST(1 AS BIGINT) << 1 + 1"),
         ("(4 | 1) & 2", "(4 | 1) & 2"),
     ],
 )
@@ -318,7 +318,7 @@ def test_an_is_not_test_elsewhere_is_unchanged(sql: str, written: str) -> None:
         # CONCAT is written with ||, which PostgreSQL reads on its bit operators' level, left to
         # right: s || x | 1 is (s || x) | 1 there, text | integer (42883).
         ("SELECT CONCAT(s, x | 1) FROM f", "SELECT s || (x | 1) FROM f"),
-        ("SELECT CONCAT(s, x << 1) FROM f", "SELECT s || (x << 1) FROM f"),
+        ("SELECT CONCAT(s, x << 1) FROM f", "SELECT s || (CAST(x AS BIGINT) << 1) FROM f"),
         ("SELECT CONCAT(s, x ^ 1, s) FROM f", "SELECT s || (x # 1) || s FROM f"),
         # CONCAT_WS stays a call.
         ("SELECT CONCAT_WS(',', s, x | 1) FROM f", "SELECT CONCAT_WS(',', s, x | 1) FROM f"),
@@ -346,7 +346,10 @@ def test_a_bit_operator_in_a_concat_is_in_parentheses(sql: str, written: str) ->
 def test_a_bit_not_before_a_unary_operator_is_written_apart(sql: str, written: str) -> None:
     result = _convert(sql)
     assert result.converted_sql == written
-    assert result.classification is AUTO
+    # A ~ whose top bit is set shows an unsigned 64-bit number on MySQL, a negative one on
+    # Aurora DSQL; ~ ~5 is 5 and ~-5 is 4 on both.
+    flagged = sql in ("SELECT ~ -x + 1 FROM t13", "SELECT -~5")
+    assert result.classification is (Classification.MANUAL if flagged else AUTO)
 
 
 @pytest.mark.parametrize(
@@ -388,8 +391,8 @@ _OUTER_LOCK = "SELECT a.id FROM a LEFT JOIN b ON b.id = a.id WHERE {} FOR UPDATE
         ("(b.f & 4) = 4", "WHERE (b.f & 4) = 4 FOR", CODE_ROW_LOCK_OCC),
         ("b.f | 1 = 5", "WHERE (b.f | 1) = 5 FOR", CODE_ROW_LOCK_OCC),
         ("b.f ^ 1 = 0", "WHERE (b.f # 1) = 0 FOR", CODE_ROW_LOCK_OCC),
-        ("b.f << 1 = 4", "WHERE (b.f << 1) = 4 FOR", CODE_ROW_LOCK_OCC),
-        ("b.f >> 1 = 2", "WHERE (b.f >> 1) = 2 FOR", CODE_ROW_LOCK_OCC),
+        ("b.f << 1 = 4", "WHERE (CAST(b.f AS BIGINT) << 1) = 4 FOR", CODE_ROW_LOCK_OCC),
+        ("b.f >> 1 = 2", "WHERE (CAST(b.f AS BIGINT) >> 1) = 2 FOR", CODE_ROW_LOCK_OCC),
         ("~b.f = -1", "WHERE (~b.f) = -1 FOR", CODE_ROW_LOCK_OCC),
         # True for b's NULL row, or not NULL over it: the join stays outer.
         ("!b.f IS NULL", "WHERE (NOT (b.f <> 0)) IS NULL FOR", CODE_ROW_LOCK_REFUSED),

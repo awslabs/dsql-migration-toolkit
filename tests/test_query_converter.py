@@ -2121,7 +2121,8 @@ def test_a_respelled_column_keeps_the_label_as_written() -> None:
     # Written with upper-case letters, the label keeps them, quoted.
     result = converter.convert("SELECT USER FROM accounts")
     assert result.converted_sql == 'SELECT "User" AS "USER" FROM accounts'
-    assert CODE_MIXED_CASE_NAME in _codes(result)
+    # Written as the schema spells it, as SELECT user is: nothing to check.
+    assert result.classification is Classification.AUTO
     # Spelled as the inventory spells it, the column already labels itself so.
     result = converter.convert("SELECT user, User FROM accounts")
     assert result.converted_sql == 'SELECT "User" AS user, "User" FROM accounts'

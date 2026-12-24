@@ -750,12 +750,15 @@ def test_the_long_key_line(language: str) -> None:
     assert _FOREIGN_KEY[language] in line, language
 
 
-def test_mysql_bit_operators_are_left_to_aurora_dsqls_signed_reading() -> None:
-    # MySQL: ~0 is 18446744073709551615, 1 << 40 is 1099511627776; Aurora DSQL computes in
-    # the operands' own signed type (-1, and 256 for a plain integer). Converted as written.
-    for sql in ("SELECT ~0 FROM t", "SELECT 1 << 40 FROM t"):
-        result = _convert(sql)
-        assert (result.converted_sql, result.classification) == (sql, Classification.AUTO)
+def test_mysql_bit_operators_are_written_over_64_bits_since() -> None:
+    # This release left MySQL's unsigned 64-bit reading a known issue; it is fixed since: a
+    # shift is computed over a bigint, and a result whose top bit is set is flagged.
+    shifted = _convert("SELECT 1 << 40 FROM t")
+    assert shifted.converted_sql == "SELECT CAST(1 AS BIGINT) << 40 FROM t"
+    assert shifted.classification is Classification.AUTO
+    complement = _convert("SELECT ~0 FROM t")
+    assert complement.converted_sql == "SELECT ~0 FROM t"
+    assert complement.classification is Classification.MANUAL
     assert _convert("SELECT -2 ^ 1 FROM t").converted_sql == "SELECT -2 # 1 FROM t"
 
 
@@ -856,9 +859,9 @@ def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
     assert _convert(
         "SELECT id FROM t WHERE d", column_types=_typed(("d", "decimal(5,2)"))
     ).converted_sql == "SELECT id FROM t WHERE d <> 0"
-    # An E'' string continued with \' is still a parse error.
+    # An E'' string continued with \' is read since v0.1.602 (deliberate update).
     escaped = _convert("SELECT E'a'\n'it\\'s'", SourceType.POSTGRES)
-    assert [w.code for w in escaped.warnings] == ["PARSE_ERROR"]
+    assert escaped.converted_sql == "SELECT E'a'\n'it\\'s'" and escaped.warnings == []
     # The CDC check's inner-domain NOT NULL: FIXED in v0.1.601, so this now asserts the new
     # behaviour. The probe still folds a domain's NOT NULL one level deep (the field Debezium
     # marks required), but the check judges the target by the applied target DDL: a column
@@ -941,8 +944,7 @@ def test_each_section_the_bullet_names_holds_its_change() -> None:
         _manual_section("06-limitations.md", "6.2")
     )
     section_9_1 = _manual_section("09-query-validation.md", "9.1")
-    for change in ("becomes one `SET` per setting", "MySQL computes bit operators in unsigned "
-                   "64 bits", "A bit string (`B'...'`, `X'...'`) is"):
+    for change in ("becomes one `SET` per setting", "Bit operators are computed over 64 bits", "A bit string (`B'...'`, `X'...'`) is"):
         assert change in section_9_1, change
     assert "in CDC only, which has none, it refuses to run while exclusions are in play" in (
         _manual_section("13-excluding-tables-and-columns.md", "13.6")

@@ -135,7 +135,7 @@ Evaluation이 평가하는 각 객체는 세 가지 분류 중 하나를 받습�
   cut over 시점에) 만드세요.
   **이벤트**: 그 스케줄을 데이터베이스 밖으로 옮기세요.
 - **텍스트 비교가 달라짐**(`CI_COLLATION`): Aurora DSQL은 텍스트를 바이트로 비교하므로, 대소문자를
-  무시하던 MySQL collation에서는 `=`, `LIKE`, `UNIQUE`가 대소문자를 구분하게 됩니다.
+  무시하던 MySQL collation에서는 `=`, `LIKE`, `REGEXP`, `UNIQUE`가 대소문자를 구분하게 됩니다.
 - **버려진 기본값**, 또는 MySQL `ON UPDATE CURRENT_TIMESTAMP`(`DEFAULT_DROPPED`,
   `ON_UPDATE_TIMESTAMP`): 애플리케이션이 값을 설정하게 하세요.
 - MySQL에서 `boolean`이 되는 `TINYINT(1)`(`TINYINT_BOOLEAN`)과 0이거나 잘못된 날짜(`ZERO_DATES`).
@@ -617,7 +617,7 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 |---|---|
 | Aurora DSQL의 1 MiB 한도를 넘는 값(`OVERSIZED_LOB`) | 적재 전에 크기를 확인하세요([리포트 활용법](#리포트-활용법)의 2단계): Full Load는 그런 값이 있는 행을 격리하고, CDC는 그 행을 dead-letter 처리합니다. |
 | Aurora DSQL에 없는 타입이 바뀜(`PG_UNSUPPORTED_TYPE`, `ENUM_SET_TYPE`, `BIT_TYPE`, `YEAR_TYPE`, `SPATIAL_TYPE`, `PG_CHARACTER_LENGTH`) | 데이터는 대체 타입으로 마이그레이션됩니다(PostgreSQL 배열은 `jsonb`, enum은 CHECK가 붙은 `text`, `money`는 `numeric(23,4)`, MySQL 공간 컬럼은 `bytea`): 애플리케이션을 그 타입에 맞추세요. |
-| 텍스트 비교가 달라짐(`CI_COLLATION`, `PG_COLLATION_DROPPED`, `PG_DATABASE_COLLATION`) | Aurora DSQL은 텍스트를 바이트로 비교하며(`C` collation), 소스의 collation은 옮겨지지 않습니다. MySQL의 대소문자 무시 collation이었다면 `=`, `LIKE`, `ORDER BY`, `UNIQUE`가 대소문자를 구분하게 되고(`Bob`과 `bob`은 서로 다른 값), PostgreSQL의 다른 collation이었다면 텍스트의 정렬 순서가 달라집니다. 그런 쿼리와 키를 검토하세요. |
+| 텍스트 비교가 달라짐(`CI_COLLATION`, `PG_COLLATION_DROPPED`, `PG_DATABASE_COLLATION`) | Aurora DSQL은 텍스트를 바이트로 비교하며(`C` collation), 소스의 collation은 옮겨지지 않습니다. MySQL의 대소문자 무시 collation이었다면 `=`, `LIKE`, `ORDER BY`, `UNIQUE`가 대소문자를 구분하게 되고(`Bob`과 `bob`은 서로 다른 값) `REGEXP`, `RLIKE`, `REGEXP_REPLACE`와 일치 유형을 주지 않은 `REGEXP_LIKE`도 마찬가지이며, PostgreSQL의 다른 collation이었다면 텍스트의 정렬 순서가 달라집니다. 그런 쿼리와 키를 검토하세요. |
 
 **컷오버 전에 애플리케이션 변경이 필요함** (Review needed)
 
