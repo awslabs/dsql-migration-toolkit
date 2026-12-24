@@ -1650,13 +1650,11 @@ def _cdc_apply_is_blocked(cdc_active_check: Optional[Callable[[], bool]]) -> boo
         return False
 
 
-def _replace_trigger_read_note(objects: "Sequence[ApplyObject]") -> str:
+def _replace_trigger_read_note(tables: "Sequence[str]", views: "Sequence[str]") -> str:
     """Shown (an ongoing notification) while Apply all / Retry failed in REPLACE mode reads
-    the target's triggers on the tables and views ``objects`` drops before its confirmation
+    the target's triggers on the ``tables`` and ``views`` it drops before its confirmation
     opens: that read can take a few seconds."""
-    dropped = relations_text(
-        bool(replace_table_names(objects)), bool(replace_view_names(objects))
-    )
+    dropped = relations_text(bool(tables), bool(views))
     return (
         f"Checking the target for triggers on the {dropped} this REPLACE drops; the "
         "confirmation opens next"
@@ -2266,15 +2264,14 @@ def build_schema_conversion_screen(
         )
 
     async def _replaced_triggers(
-        objects: Sequence[ApplyObject],
+        tables: Sequence[str], views: Sequence[str]
     ) -> "Optional[Mapping[str, Sequence[TargetTrigger]]]":
-        """The target's triggers on the tables and views a REPLACE of ``objects`` drops
+        """The target's triggers on the ``tables`` and ``views`` a REPLACE drops
         (:func:`replace_table_names`, :func:`replace_view_names`: ``DROP VIEW`` takes a
         view's triggers too), in one read, now, off the event loop; None when they could not
         be read (unknown is not "no trigger"). Fresh, not the browsed snapshot: a trigger is
         usually added after it."""
-        names = replace_table_names(objects)
-        names += [name for name in replace_view_names(objects) if name not in names]
+        names = list(dict.fromkeys([*tables, *views]))
         if not names:
             return {}
         from nicegui import run as _run
@@ -2526,6 +2523,9 @@ def build_schema_conversion_screen(
                 if inventory is not None
                 else []
             )
+            # The tables and views it drops, named once per click: each is a parse of every
+            # unit's DDL, on the event loop.
+            tables, views = replace_table_names(scope), replace_view_names(scope)
 
             def _confirmed() -> None:
                 conv_state.replace_confirmed = True
@@ -2546,7 +2546,7 @@ def build_schema_conversion_screen(
 
             async def _open() -> None:
                 try:
-                    found = await _replaced_triggers(scope)
+                    found = await _replaced_triggers(tables, views)
                 finally:
                     _replace_read_busy["value"] = False
                     if progress is not None:
@@ -2557,8 +2557,8 @@ def build_schema_conversion_screen(
                     client,
                     lambda: _open_replace_dialog(
                         replace_confirmation_message(
-                            existing, _fk_pairs, triggers=found,
-                            views=replace_view_names(scope),
+                            existing, _fk_pairs, triggers=found, views=views,
+                            replaces_table=bool(tables),
                         ),
                         _confirmed,
                         _replaced_trigger_definitions(found),
@@ -2572,9 +2572,9 @@ def build_schema_conversion_screen(
             # meanwhile is dropped), dismissed when the dialog opens.
             _replace_read_busy["value"] = True
             with client:  # type: ignore[attr-defined]
-                if replace_table_names(scope) or replace_view_names(scope):
+                if tables or views:
                     progress = ui.notification(
-                        _replace_trigger_read_note(scope),
+                        _replace_trigger_read_note(tables, views),
                         type="ongoing",
                         position="top",
                         spinner=True,
@@ -3002,12 +3002,17 @@ def build_schema_conversion_screen(
                 return _run()
 
             _one = _object_units()
+            _tables, _views = replace_table_names(_one), replace_view_names(_one)
             # A REPLACE of a view also drops the lower-case copy an earlier version left.
             _copy = _check_old_copy(existence_checker, object_name)
             # The triggers its DROP TABLE (or DROP VIEW) takes, read fresh: not for one the
             # target is known not to hold, but for one whose existence is unknown (DROP ... IF
             # EXISTS takes it, and its triggers, if it is there).
-            found = await _replaced_triggers(_one) if exists or not existence_known else {}
+            found = (
+                await _replaced_triggers(_tables, _views)
+                if exists or not existence_known
+                else {}
+            )
             detail = replace_confirmation_message(
                 ([object_name] if exists else [])
                 + ([f"{_copy} (the old copy of {object_name})"] if _copy else []),
@@ -3016,7 +3021,8 @@ def build_schema_conversion_screen(
                 # object's apply units.
                 _foreign_keys_to_predrop(_one) if _one else (),
                 triggers=found,
-                views=replace_view_names(_one),
+                views=_views,
+                replaces_table=bool(_tables),
             )
             # Through the client captured before the read: the clicked slot may be gone.
             _safe_post_await_ui(
@@ -3055,7 +3061,10 @@ def build_schema_conversion_screen(
                 return _run()
 
             # The triggers Replace's DROP TABLE (or DROP VIEW) takes, read fresh.
-            found = await _replaced_triggers(_object_units())
+            _units = _object_units()
+            found = await _replaced_triggers(
+                replace_table_names(_units), replace_view_names(_units)
+            )
             old_copy = _check_old_copy(existence_checker, object_name)
             # Through the client captured before the read: the clicked slot may be gone.
             _safe_post_await_ui(

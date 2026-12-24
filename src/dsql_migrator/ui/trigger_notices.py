@@ -374,16 +374,21 @@ def replace_triggers_sentence(
     triggers: "Optional[Mapping[str, Iterable[TargetTrigger]]]",
     *,
     views: Iterable[str] = (),
+    replaces_table: bool = True,
 ) -> str:
     """What Schema Conversion's REPLACE confirmation adds about the triggers its
     ``DROP TABLE`` and ``DROP VIEW`` take: ``""`` when the replaced tables and views have
     none, the triggers (whatever their state) when ``triggers`` (``{table or view:
     (trigger, ...)}``) names some, and a generic sentence when the target's triggers could
-    not be read (``None``). ``views`` are the names among them that are views (the REPLACE
-    re-creates them too). Starts with a space."""
+    not be read (``None``), naming what is replaced: a table, a view (``replaces_table``
+    False, ``views`` some) or either. ``views`` are the names among them that are views (the
+    REPLACE re-creates them too). Starts with a space."""
     views = frozenset(views)
     if triggers is None:
-        replaced = "a replaced table or view" if views else "a replaced table"
+        if not views:
+            replaced = "a replaced table"
+        else:
+            replaced = "a replaced table or view" if replaces_table else "a replaced view"
         return (
             f" Any trigger on {replaced} is dropped with it (the target's triggers "
             "could not be read)."

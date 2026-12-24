@@ -978,12 +978,10 @@ def replace_view_names(objects: Sequence[ApplyObject]) -> list[str]:
     (:func:`~dsql_migrator.ui.trigger_notices.view_names`): a name without its schema is
     never read.
     """
-    names: list[str] = []
-    for name in _replace_names(objects, _VIEW_KIND):
-        name = name if "." in name else f"public.{name}"
-        if name not in names:
-            names.append(name)
-    return names
+    return list(dict.fromkeys(
+        name if "." in name else f"public.{name}"
+        for name in _replace_names(objects, _VIEW_KIND)
+    ))
 
 
 def _replace_names(objects: Sequence[ApplyObject], kind_wanted: str) -> list[str]:
@@ -992,7 +990,8 @@ def _replace_names(objects: Sequence[ApplyObject], kind_wanted: str) -> list[str
         parse_create_object,
     )
 
-    names: list[str] = []
+    # Kept once, in order, by a dict: a list ``not in`` grew with the square of the count.
+    names: dict[str, None] = {}
     for obj in objects:
         for ddl in obj.ddls:
             try:
@@ -1001,9 +1000,9 @@ def _replace_names(objects: Sequence[ApplyObject], kind_wanted: str) -> list[str
                 name, kind = parse_create_object(ddl)
             except SchemaApplyError:
                 continue  # a placeholder / unparseable statement is not a table
-            if kind == kind_wanted and name and name not in names:
-                names.append(name)
-    return names
+            if kind == kind_wanted and name:
+                names[name] = None
+    return list(names)
 
 
 def predrop_owned_foreign_keys(
@@ -1226,6 +1225,7 @@ def replace_confirmation_message(
     *,
     triggers: "Optional[Mapping[str, Sequence[TargetTrigger]]]" = _NO_TRIGGERS,
     views: Sequence[str] = (),
+    replaces_table: bool = True,
 ) -> str:
     """Build the body shown in the action-time REPLACE confirmation dialog.
 
@@ -1247,8 +1247,9 @@ def replace_confirmation_message(
     too: ``DROP TABLE`` and ``DROP VIEW`` take them and nothing re-creates them
     (:func:`~dsql_migrator.ui.trigger_notices.replace_triggers_sentence`); ``views`` are the
     names among them that are views (:func:`replace_view_names`). ``None`` means they could
-    not be read, and the message then says any trigger on a replaced table (or view) is
-    dropped. Defaulted to none, so the message is unchanged without a read.
+    not be read, and the message then says any trigger on a replaced table (or view, or only
+    a view when ``replaces_table`` is False) is dropped. Defaulted to none, so the message
+    is unchanged without a read.
     """
     if existing_names:
         listed = ", ".join(sorted(existing_names))
@@ -1273,7 +1274,9 @@ def replace_confirmation_message(
             f"recreate. Nothing re-creates {'it' if one else 'them'}: re-apply with "
             '"Apply foreign keys" after the next load.'
         )
-    return body + replace_triggers_sentence(triggers, views=views)
+    return body + replace_triggers_sentence(
+        triggers, views=views, replaces_table=replaces_table
+    )
 
 
 def job_status_to_step_status(job_status: str) -> Optional[StepStatus]:

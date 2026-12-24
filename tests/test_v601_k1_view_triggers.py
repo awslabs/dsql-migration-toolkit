@@ -272,13 +272,18 @@ def test_the_replace_or_skip_choice_of_a_view_names_its_trigger(monkeypatch):
     assert s.ui.codes == [("sql", f"{on_view.definition};")]
 
 
+# A failed read of a REPLACE of views only (review K1-R2-2: it said "a replaced table or
+# view", though no table is replaced).
+_UNREAD_VIEW = (
+    " Any trigger on a replaced view is dropped with it (the target's triggers could not be "
+    "read)."
+)
+
+
 def test_a_failed_read_of_a_view_only_replace_says_any_trigger_on_a_view_is_dropped(monkeypatch):
     s = _replace._screen(monkeypatch, triggers=RuntimeError("timeout"), exists=(_replace._VIEW,))
     asyncio.run(s.apply_object(_replace._VIEW))
-    assert _replace._detail(s.ui).endswith(
-        " Any trigger on a replaced table or view is dropped with it (the target's triggers "
-        "could not be read)."
-    )
+    assert _replace._detail(s.ui).endswith(_UNREAD_VIEW)
 
 
 # --------------------------------------------------------------------------- #
@@ -721,3 +726,107 @@ def test_a_bare_view_name_of_a_replace_is_public_s_so_its_trigger_is_read():
         views=replace_view_names([bare]),
     )
     assert "It also drops the triggers on these views: v_ii on public.v_orders." in message
+
+
+# --------------------------------------------------------------------------- #
+# 8. Review round 3
+# --------------------------------------------------------------------------- #
+
+
+def _count_name_passes(monkeypatch) -> dict:
+    """Count Schema Conversion's passes over every apply unit's DDL for the names a REPLACE
+    drops (each is a parse of every statement of the set, on the event loop)."""
+    calls = {"tables": 0, "views": 0}
+    real_tables, real_views = sc.replace_table_names, sc.replace_view_names
+
+    def _tables(objects):
+        calls["tables"] += 1
+        return real_tables(objects)
+
+    def _views(objects):
+        calls["views"] += 1
+        return real_views(objects)
+
+    monkeypatch.setattr(sc, "replace_table_names", _tables)
+    monkeypatch.setattr(sc, "replace_view_names", _views)
+    return calls
+
+
+def test_apply_all_names_what_its_replace_drops_once_per_click(monkeypatch):
+    # FAILS WITHOUT THE FIX (review K1-R2-1): an Apply all in REPLACE mode passed over every
+    # unit's DDL for the views three times (the notification, the read, the message) and
+    # for the tables four times, on the event loop, where v0.1.600 made three table passes.
+    calls = _count_name_passes(monkeypatch)
+    s = _replace._screen(
+        monkeypatch,
+        triggers={"shop.orders": (_replace._trigger(),), _replace._VIEW: (_view_trigger(
+            _replace._VIEW),)},
+        exists=_replace._TABLES + (_replace._VIEW,),
+    )
+    s.runner()
+    s.ui.run_timers()
+    # Once each for the trigger read, its notification and the dialog; the second table
+    # pass is the foreign-key disclosure's own, as in v0.1.600.
+    assert calls == {"tables": 2, "views": 1}
+    assert s.reads == [list(_replace._TABLES) + [_replace._VIEW]]
+    assert "orders_audit on shop.orders and v_ii on shop.v_orders" in _replace._detail(s.ui)
+
+
+class _CountedName(str):
+    """A name that counts the equality tests made on it: a list ``not in`` makes one per
+    name already kept, a dict one only on a hash match."""
+
+    compared = 0
+
+    def __eq__(self, other):
+        _CountedName.compared += 1
+        return str.__eq__(self, other)
+
+    __hash__ = str.__hash__
+
+
+def test_the_replace_names_are_kept_once_without_a_scan_of_those_kept(monkeypatch):
+    # FAILS WITHOUT THE FIX (review K1-R2-1): each name was checked against every name kept
+    # before it (`not in` a list), so naming 5,000 views took about 180 ms on the event loop
+    # and 10,000 about 700 ms, growing with the square of the count.
+    from dsql_migrator.core import schema_applier
+
+    count = 400
+    kinds = {f"CREATE TABLE s.t{i} (id int)": (f"s.t{i}", "TABLE") for i in range(count)}
+    kinds.update({f"CREATE VIEW s.v{i} AS SELECT 1": (f"s.v{i}", "VIEW") for i in range(count)})
+    monkeypatch.setattr(
+        schema_applier, "parse_create_object",
+        lambda ddl: (_CountedName(kinds[ddl][0]), kinds[ddl][1]),
+    )
+    units = [ApplyObject(name, (ddl,)) for ddl, (name, _kind) in kinds.items()]
+    units += units[:2]  # a unit named twice is named once
+    _CountedName.compared = 0
+    tables, views = replace_table_names(units), replace_view_names(units)
+    compared = _CountedName.compared
+    assert tables == [f"s.t{i}" for i in range(count)]
+    assert views == [f"s.v{i}" for i in range(count)]
+    # Linear: a handful (the duplicates' matches), never one per name kept.
+    assert compared < count
+
+
+def test_a_failed_read_of_a_view_only_replace_says_a_replaced_view(monkeypatch):
+    # FAILS WITHOUT THE FIX (review K1-R2-2): a Replace of views only whose trigger read
+    # failed said "Any trigger on a replaced table or view", though it replaces no table;
+    # the same scope read says "these views".
+    # (An object's Replace of a view: the test above.)
+    assert replace_triggers_sentence(
+        None, views=[_replace._VIEW], replaces_table=False
+    ) == _UNREAD_VIEW
+    # A table too, or tables only: unchanged.
+    assert replace_triggers_sentence(None, views=[_replace._VIEW]) == _replace._UNREAD_WITH_VIEWS
+    assert replace_triggers_sentence(None) == _replace._UNREAD
+    # Apply all over views only.
+    s = _replace._screen(monkeypatch, triggers=RuntimeError("timeout"), exists=(_replace._VIEW,))
+    s.conv_state.generated_node_ids = [f"{sc.VIEW_PREFIX}{_replace._VIEW}"]
+    s.runner()
+    s.ui.run_timers()
+    assert _replace._detail(s.ui).endswith(_UNREAD_VIEW)
+    # An object's Replace of a table: the v0.1.596 sentence.
+    s = _replace._screen(monkeypatch, triggers=RuntimeError("timeout"))
+    asyncio.run(s.apply_object("shop.orders"))
+    assert _replace._detail(s.ui).endswith(_replace._UNREAD)
