@@ -190,82 +190,19 @@ moving parts.
 
 <br>
 
-## Full architecture
-
-The tool is a **Python app** (NiceGUI UI + an importable engine) the operator runs
-inside the customer environment: assess → convert → bulk-load a consistent snapshot
-→ validate. Deployed, it runs as a **single-task Amazon ECS Fargate service** behind
-an **HTTPS ALB** (`internal` by default, optional Cognito), pulling the image from
-**Amazon ECR**. For accounts that can't use containers or Lambda, it can instead run
-**from source on a single EC2 host** (systemd + SSM port-forward, no ALB/ECR) — see
-[Quick start](#quick-start).
+## Architecture
 
 [![Full AWS architecture topology](docs/images/architecture-aws.png)](docs/images/architecture-aws.png)
 
-> Click the diagram for the full-resolution image.
+- **The app is one Python process in your own AWS account** (UI and migration engine): a
+  single-task Amazon ECS Fargate service behind an HTTPS ALB, or [one EC2 host](#ec2-host-from-source--no-container-no-lambda).
+- **CDC is a separate, optional stack:** Amazon MSK and MSK Connect run Debezium and this
+  project's [Aurora DSQL sink connector](connectors/dsql-sink); the app only controls them.
+- **AI assist is off by default** and never sees row data, only schema, DDL and query-plan
+  metadata.
 
-- **AI assist is control-plane only** — when enabled, Amazon Bedrock powers the AI DBA
-  panel on every step: conversion and query-tuning advice, a "What's next?" briefing,
-  and diagnosis of Full Load failures, CDC dead letters and Validation mismatches. It
-  never sees Full Load / CDC row data — only schema/DDL/plan metadata. Off by default;
-  no third-party API keys (scoped `bedrock:InvokeModel` /
-  `bedrock:InvokeModelWithResponseStream`).
-- **CDC is a separate stack** (`cdc-stack`) — Amazon MSK + Debezium → a
-  **custom Aurora DSQL sink connector**
-  ([`connectors/dsql-sink/`](connectors/dsql-sink)) on managed MSK Connect. A stock
-  JDBC sink can't handle DSQL's short-lived IAM tokens, OCC conflicts (`40001`,
-  answered by re-running the conflicting transaction with jittered backoff) and
-  ≤3,000-row transactions, so we built our own. The tool stays the control plane and
-  runs no sink compute of its own.
-
-> More: [CDC & DSQL constraints](docs/manual/en/04-cdc-and-dsql-constraints.md) ·
-> [Performance and tuning](docs/manual/en/07-performance-and-tuning.md).
-
-<details>
-<summary><b>AWS services used</b> (app-stack always; cdc-stack optional)</summary>
-
-The migration **source** (RDS / Aurora MySQL or PostgreSQL) is customer-owned and external
-to both stacks. Debezium is open-source software running *on* MSK Connect.
-
-**Control plane & shared (app-stack)**
-
-| Service | Role |
-| --- | --- |
-| Amazon ECS (Fargate) | Runs the single-task control-plane app (NiceGUI + engine). |
-| Amazon ECR | Stores the app container image (published ECR Public image by default). |
-| Elastic Load Balancing (ALB) | HTTPS entry point forwarding to the app (`internal` by default). |
-| Amazon Route 53 | Custom domain only — you create an alias record to the ALB (not provisioned by the stack). |
-| Amazon Cognito | OIDC auth gate at the ALB (required when exposed to the public internet). |
-| AWS Certificate Manager | TLS certificate for the ALB HTTPS listener. |
-| Amazon VPC | Private subnets, security groups, NAT / VPC endpoints. |
-| AWS IAM | Least-privilege roles and DSQL IAM-token auth. |
-| AWS Secrets Manager | UI session-cookie signing secret (auto-created); optional reuse of an existing source-creds secret. |
-| Amazon Aurora DSQL | The migration target (PostgreSQL-compatible, IAM auth, OCC). |
-| Amazon S3 | Connector plugin artifacts, CodeBuild source. |
-| Amazon CloudWatch (Logs) | App and connector logs; CDC lag / metrics. |
-| Amazon Bedrock | Optional AI assist (control plane only). |
-| AWS CloudFormation | Infrastructure-as-code for both stacks. |
-
-> **Note** — A normal deploy uses the ECR Public image as-is (no build). **AWS CodeBuild** is not a
-> runtime component — it's an optional build tool (`deploy/codebuild.yaml`) used once
-> only when you must build your own image on a restricted network.
-
-> **Important** — **EC2 (from-source) deploy** uses **Amazon EC2 + a retained EBS volume + AWS Systems
-> Manager** (Session Manager) in place of ECS / ECR / ALB / Cognito, and keeps **app
-> state on that EBS volume instead of S3**. In that mode CDC seeds Kafka in-process, so
-> the **AWS Lambda** offset-seeder below is **not** created. (CDC still auto-provisions
-> the S3 plugin bucket above for the connector artifacts.) See [Quick start](#quick-start).
-
-**Optional CDC data plane (cdc-stack)**
-
-| Service | Role |
-| --- | --- |
-| Amazon MSK (Serverless) | Kafka backbone: per-table topics partitioned by PK, plus a DLQ topic. |
-| Amazon MSK Connect | Managed Kafka Connect hosting the Debezium source and our custom DSQL sink connector (JSON converter, `schemas.enable=true` — no schema registry). |
-| AWS Lambda | In-VPC offset seeder (CFN custom resource) auto-seeding the Debezium watermark for a gapless handoff. **MySQL only** — a PostgreSQL stack resumes from its replication slot, so it creates no seeder. |
-| Amazon VPC | CDC runs in the VPC you provide (typically the source's) to reach the source privately — optionally in its own subnets + NAT that the stack creates there. |
-
-</details>
+> More: [AWS services used](deploy/DEPLOYMENT.md#aws-services-used) ·
+> [CDC & DSQL constraints](docs/manual/en/04-cdc-and-dsql-constraints.md).
 
 ---
 
@@ -315,7 +252,7 @@ to both stacks. Debezium is open-source software running *on* MSK Connect.
 |---|---|
 | [**Deployment guide**](deploy/DEPLOYMENT.md) | Run locally in one command, deploy on ECS Fargate (AWS Console or CLI), or run from source on a single EC2 host (no container/Lambda) — prerequisites, parameters, custom domain / Cognito / AI assist, teardown, troubleshooting. |
 | [**User manual**](docs/manual/) | Step-by-step walkthrough of the five migration steps — plus **performance tuning & measured test results**, testing / verification, and a **customer FAQ**. |
-| [**Full architecture**](#full-architecture) | How the pieces fit, plus the AWS and CDC-pipeline diagrams (`deploy/architecture-*.png`). |
+| [**Architecture**](#architecture) | The AWS diagram and what runs where; every service is listed in the [deployment guide](deploy/DEPLOYMENT.md#aws-services-used). |
 | [**Changelog**](CHANGELOG.md) | Per-release changes (semantic-versioned). |
 
 Localized: [한국어 README](README.ko.md) · [日本語 README](README.ja.md) — the deployment

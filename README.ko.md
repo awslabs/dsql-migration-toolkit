@@ -172,78 +172,20 @@ CDC는 Kafka를 **인프로세스로** 시드하므로 **오프셋 시더 Lambda
 
 <br>
 
-## 전체 아키텍처
-
-이 도구는 운영자가 고객 환경 안에서 실행하는 **Python 앱**(NiceGUI UI + import 가능한 엔진)으로,
-평가 → 변환 → 일관성 스냅샷 벌크 로드 → 검증을 수행합니다. 배포 시 단일 태스크
-**Amazon ECS Fargate** 서비스로 **HTTPS ALB**(기본 `internal`, 선택적 Cognito) 뒤에서 돌고,
-이미지는 **Amazon ECR**에서 가져옵니다. 컨테이너나 Lambda를 쓸 수 없는 계정에서는 대신 **단일
-EC2 호스트에서 소스로**(systemd + SSM 포트포워드, ALB/ECR 없음) 실행할 수 있습니다 —
-[빠른 시작](#빠른-시작) 참고.
+## 아키텍처
 
 [![전체 AWS 아키텍처 토폴로지](docs/images/architecture-aws.png)](docs/images/architecture-aws.png)
 
-> 다이어그램을 클릭하면 원본 해상도로 열립니다.
+- **앱은 고객의 AWS 계정에서 도는 Python 프로세스 하나입니다**(UI와 마이그레이션 엔진).
+  HTTPS ALB 뒤의 단일 태스크 Amazon ECS Fargate 서비스로, 또는 [EC2 호스트 한 대](#ec2-호스트-소스에서-실행--컨테이너lambda-없음)에서
+  실행합니다.
+- **CDC는 별도의 선택적 스택입니다.** Amazon MSK와 MSK Connect가 Debezium과 이 프로젝트의
+  [Aurora DSQL 싱크 커넥터](connectors/dsql-sink)를 실행하고, 앱은 제어만 합니다.
+- **AI 보조는 기본으로 꺼져 있습니다.** 켜도 행 데이터는 보지 않고 스키마, DDL, 쿼리 플랜
+  메타데이터만 사용합니다.
 
-- **AI 보조는 컨트롤 플레인만** — 켜면 Amazon Bedrock이 모든 단계의 AI DBA 패널을 구동해
-  변환·쿼리 튜닝 조언, "What's next?" 브리핑, Full Load 실패·CDC 데드레터·Validation 불일치
-  진단을 더해 주지만, Full Load / CDC 행 데이터는 보지도 건드리지도 않고 스키마/DDL/플랜
-  메타데이터만 사용합니다. 기본 off, 서드파티 API 키 없음(범위 제한된 `bedrock:InvokeModel` /
-  `bedrock:InvokeModelWithResponseStream`).
-- **CDC는 별도 스택**(`cdc-stack`) — Amazon MSK + Debezium → 관리형 MSK Connect 위의
-  **커스텀 Aurora DSQL 싱크 커넥터**([`connectors/dsql-sink/`](connectors/dsql-sink)). 표준 JDBC
-  싱크로는 DSQL의 단기 IAM 토큰, OCC 충돌(`40001` — 충돌한 트랜잭션 전체를 지터 백오프로 다시
-  실행), ≤3,000행 트랜잭션을 감당할 수 없어 직접 만들었습니다. 이 도구는 컨트롤 플레인만 맡고
-  싱크 실행 자원은 직접 운영하지 않습니다.
-
-> 더 보기: [CDC와 DSQL 제약](docs/manual/ko/04-cdc-and-dsql-constraints.md) ·
-> [성능과 튜닝](docs/manual/ko/07-performance-and-tuning.md).
-
-<details>
-<summary><b>사용되는 AWS 서비스</b> (app-stack은 항상, cdc-stack은 선택)</summary>
-
-마이그레이션 **소스**(RDS / Aurora MySQL 또는 PostgreSQL)는 고객 소유이며 두 스택 모두와 무관합니다.
-Debezium은 MSK Connect *위에서* 실행되는 오픈소스 소프트웨어입니다.
-
-**컨트롤 플레인 & 공유 (app-stack)**
-
-| 서비스 | 역할 |
-| --- | --- |
-| Amazon ECS (Fargate) | 단일 태스크 컨트롤 플레인 앱(NiceGUI + 엔진)을 실행. |
-| Amazon ECR | 앱 컨테이너 이미지를 저장(기본은 ECR Public 이미지). |
-| Elastic Load Balancing (ALB) | 앱으로 전달하는 HTTPS 진입점(기본 `internal`). |
-| Amazon Route 53 | 커스텀 도메인일 때만 — ALB로 향하는 alias 레코드를 직접 생성(스택이 만들지 않음). |
-| Amazon Cognito | ALB의 OIDC 인증 게이트(공용 인터넷 노출 시 필수). |
-| AWS Certificate Manager | ALB HTTPS 리스너용 TLS 인증서. |
-| Amazon VPC | 프라이빗 서브넷, 보안 그룹, NAT / VPC 엔드포인트. |
-| AWS IAM | 최소 권한 역할 및 DSQL IAM 토큰 인증. |
-| AWS Secrets Manager | UI 세션 쿠키 서명 시크릿(자동 생성). 기존 소스 자격증명 시크릿 재사용은 선택. |
-| Amazon Aurora DSQL | 마이그레이션 타깃(PostgreSQL 호환, IAM 인증, OCC). |
-| Amazon S3 | 커넥터 플러그인 아티팩트, CodeBuild 소스. |
-| Amazon CloudWatch (Logs) | 앱·커넥터 로그, CDC lag / 메트릭. |
-| Amazon Bedrock | 선택적 AI 보조(컨트롤 플레인만). |
-| AWS CloudFormation | 두 스택의 IaC. |
-
-> **참고** — 일반 배포는 ECR Public 이미지를 그대로 사용하므로 빌드가 없습니다. **AWS CodeBuild**는 런타임
-> 구성요소가 아니라, 로컬 Docker가 없는 제한된 네트워크에서 자체 이미지를 빌드해야 할 때만 한 번
-> 쓰는 선택적 빌드 도구(`deploy/codebuild.yaml`)입니다.
-
-> **중요** — **EC2(소스 실행) 배포**는 ECS / ECR / ALB / Cognito 대신 **Amazon EC2 + 보존형 EBS 볼륨 +
-> AWS Systems Manager**(Session Manager)를 쓰고, **앱 상태를 S3 대신 그 EBS 볼륨에 둡니다.** 이
-> 모드에서 CDC는 Kafka를 인프로세스로 시드하므로 아래의 **AWS Lambda** 오프셋 시더를 만들지
-> 않습니다. (CDC는 커넥터 아티팩트를 위해 위의 S3 플러그인 버킷을 여전히 자동 프로비저닝합니다.)
-> [빠른 시작](#빠른-시작) 참고.
-
-**선택적 CDC 데이터 플레인 (cdc-stack)**
-
-| 서비스 | 역할 |
-| --- | --- |
-| Amazon MSK (Serverless) | Kafka 백본: PK로 파티셔닝된 테이블당 토픽 + DLQ 토픽. |
-| Amazon MSK Connect | Debezium 소스와 커스텀 DSQL 싱크 커넥터를 호스팅하는 관리형 Kafka Connect(JSON 컨버터, `schemas.enable=true` — 스키마 레지스트리 불필요). |
-| AWS Lambda | in-VPC 오프셋 시더(CFN 커스텀 리소스) — 무손실 핸드오프를 위해 Debezium 워터마크(MySQL GTID / PostgreSQL LSN)를 자동 시드. |
-| Amazon VPC | CDC는 제공한 VPC(보통 소스의 VPC)에서 실행되어 소스에 프라이빗하게 도달 — 필요 시 스택이 그 안에 전용 서브넷 + NAT를 생성. |
-
-</details>
+> 더 보기: [사용되는 AWS 서비스](deploy/DEPLOYMENT.ko.md#사용되는-aws-서비스) ·
+> [CDC와 DSQL 제약](docs/manual/ko/04-cdc-and-dsql-constraints.md).
 
 ---
 
@@ -291,7 +233,7 @@ Debezium은 MSK Connect *위에서* 실행되는 오픈소스 소프트웨어입
 |---|---|
 | [**배포 가이드**](deploy/DEPLOYMENT.ko.md) | 로컬은 명령어 한 줄, ECS Fargate 배포(AWS Console 또는 CLI), 또는 단일 EC2 호스트에서 소스 실행(컨테이너/Lambda 없음) — 사전 요구사항, 파라미터, 커스텀 도메인 / Cognito / AI 어시스트, teardown, 트러블슈팅. |
 | [**사용자 매뉴얼**](docs/manual/) | 5단계 마이그레이션 단계별 안내 — **성능 튜닝 & 측정 테스트 결과**, 테스트 / 검증, **고객 FAQ** 포함. |
-| [**전체 아키텍처**](#전체-아키텍처) | 구성 요소와 동작 + AWS·CDC 파이프라인 다이어그램(`deploy/architecture-*.png`). |
+| [**아키텍처**](#아키텍처) | AWS 다이어그램과 각 구성 요소의 실행 위치. 전체 서비스 목록은 [배포 가이드](deploy/DEPLOYMENT.ko.md#사용되는-aws-서비스)에 있습니다. |
 | [**변경 이력**](CHANGELOG.ko.md) | 릴리스별 변경(유의적 버전). |
 
 다국어: [English README](README.md) · [日本語 README](README.ja.md) — 배포 가이드·변경

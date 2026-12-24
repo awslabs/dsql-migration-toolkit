@@ -144,6 +144,54 @@ Well-Architected SEC05-BP02. 외부에 공개하려면 [app-stack 배포](#2-app
 
 </details>
 
+### 사용되는 AWS 서비스
+
+<details>
+<summary><b>스택별 전체 서비스</b> (app-stack은 항상, cdc-stack은 선택)</summary>
+
+마이그레이션 **소스**(RDS / Aurora MySQL 또는 PostgreSQL)는 고객 소유이며 두 스택 모두와 무관합니다.
+Debezium은 MSK Connect *위에서* 실행되는 오픈소스 소프트웨어입니다.
+
+**컨트롤 플레인 & 공유 (app-stack)**
+
+| 서비스 | 역할 |
+| --- | --- |
+| Amazon ECS (Fargate) | 단일 태스크 컨트롤 플레인 앱(NiceGUI + 엔진)을 실행. |
+| Amazon ECR | 앱 컨테이너 이미지를 저장(기본은 ECR Public 이미지). |
+| Elastic Load Balancing (ALB) | 앱으로 전달하는 HTTPS 진입점(기본 `internal`). |
+| Amazon Route 53 | 커스텀 도메인일 때만 — ALB로 향하는 alias 레코드를 직접 생성(스택이 만들지 않음). |
+| Amazon Cognito | ALB의 OIDC 인증 게이트(공용 인터넷 노출 시 필수). |
+| AWS Certificate Manager | ALB HTTPS 리스너용 TLS 인증서. |
+| Amazon VPC | 프라이빗 서브넷, 보안 그룹, NAT / VPC 엔드포인트. |
+| AWS IAM | 최소 권한 역할 및 DSQL IAM 토큰 인증. |
+| AWS Secrets Manager | UI 세션 쿠키 서명 시크릿(자동 생성). 기존 소스 자격증명 시크릿 재사용은 선택. |
+| Amazon Aurora DSQL | 마이그레이션 타깃(PostgreSQL 호환, IAM 인증, OCC). |
+| Amazon S3 | 커넥터 플러그인 아티팩트, CodeBuild 소스. |
+| Amazon CloudWatch (Logs) | 앱·커넥터 로그, CDC lag / 메트릭. |
+| Amazon Bedrock | 선택적 AI 보조(컨트롤 플레인만). |
+| AWS CloudFormation | 두 스택의 IaC. |
+
+> **참고** — 일반 배포는 ECR Public 이미지를 그대로 사용하므로 빌드가 없습니다. **AWS CodeBuild**는 런타임
+> 구성요소가 아니라, 로컬 Docker가 없는 제한된 네트워크에서 자체 이미지를 빌드해야 할 때만 한 번
+> 쓰는 선택적 빌드 도구(`deploy/codebuild.yaml`)입니다.
+
+> **중요** — **EC2(소스 실행) 배포**는 ECS / ECR / ALB / Cognito 대신 **Amazon EC2 + 보존형 EBS 볼륨 +
+> AWS Systems Manager**(Session Manager)를 쓰고, **앱 상태를 S3 대신 그 EBS 볼륨에 둡니다.** 이
+> 모드에서 CDC는 Kafka를 인프로세스로 시드하므로 아래의 **AWS Lambda** 오프셋 시더를 만들지
+> 않습니다. (CDC는 커넥터 아티팩트를 위해 위의 S3 플러그인 버킷을 여전히 자동 프로비저닝합니다.)
+> [단일 EC2 호스트에서 실행 (소스에서, Lambda-free)](#단일-ec2-호스트에서-실행-소스에서-lambda-free) 참고.
+
+**선택적 CDC 데이터 플레인 (cdc-stack)**
+
+| 서비스 | 역할 |
+| --- | --- |
+| Amazon MSK (Serverless) | Kafka 백본: PK로 파티셔닝된 테이블당 토픽 + DLQ 토픽. |
+| Amazon MSK Connect | Debezium 소스와 커스텀 DSQL 싱크 커넥터를 호스팅하는 관리형 Kafka Connect(JSON 컨버터, `schemas.enable=true` — 스키마 레지스트리 불필요). |
+| AWS Lambda | in-VPC 오프셋 시더(CFN 커스텀 리소스) — 무손실 핸드오프를 위해 Debezium 워터마크를 자동 시드. **MySQL 전용** — PostgreSQL 스택은 복제 슬롯에서 이어받으므로 시더를 만들지 않습니다. |
+| Amazon VPC | CDC는 제공한 VPC(보통 소스의 VPC)에서 실행되어 소스에 프라이빗하게 도달 — 필요 시 스택이 그 안에 전용 서브넷 + NAT를 생성. |
+
+</details>
+
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
 ### 1. 사전 요구사항

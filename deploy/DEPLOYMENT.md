@@ -152,6 +152,54 @@ expose it publicly, see the override note under [Deploy the app-stack](#2-deploy
 
 </details>
 
+### AWS services used
+
+<details>
+<summary><b>Every service, by stack</b> (app-stack always; cdc-stack optional)</summary>
+
+The migration **source** (RDS / Aurora MySQL or PostgreSQL) is customer-owned and external
+to both stacks. Debezium is open-source software running *on* MSK Connect.
+
+**Control plane & shared (app-stack)**
+
+| Service | Role |
+| --- | --- |
+| Amazon ECS (Fargate) | Runs the single-task control-plane app (NiceGUI + engine). |
+| Amazon ECR | Stores the app container image (published ECR Public image by default). |
+| Elastic Load Balancing (ALB) | HTTPS entry point forwarding to the app (`internal` by default). |
+| Amazon Route 53 | Custom domain only — you create an alias record to the ALB (not provisioned by the stack). |
+| Amazon Cognito | OIDC auth gate at the ALB (required when exposed to the public internet). |
+| AWS Certificate Manager | TLS certificate for the ALB HTTPS listener. |
+| Amazon VPC | Private subnets, security groups, NAT / VPC endpoints. |
+| AWS IAM | Least-privilege roles and DSQL IAM-token auth. |
+| AWS Secrets Manager | UI session-cookie signing secret (auto-created); optional reuse of an existing source-creds secret. |
+| Amazon Aurora DSQL | The migration target (PostgreSQL-compatible, IAM auth, OCC). |
+| Amazon S3 | Connector plugin artifacts, CodeBuild source. |
+| Amazon CloudWatch (Logs) | App and connector logs; CDC lag / metrics. |
+| Amazon Bedrock | Optional AI assist (control plane only). |
+| AWS CloudFormation | Infrastructure-as-code for both stacks. |
+
+> **Note** — A normal deploy uses the ECR Public image as-is (no build). **AWS CodeBuild** is not a
+> runtime component — it's an optional build tool (`deploy/codebuild.yaml`) used once
+> only when you must build your own image on a restricted network.
+
+> **Important** — **EC2 (from-source) deploy** uses **Amazon EC2 + a retained EBS volume + AWS Systems
+> Manager** (Session Manager) in place of ECS / ECR / ALB / Cognito, and keeps **app
+> state on that EBS volume instead of S3**. In that mode CDC seeds Kafka in-process, so
+> the **AWS Lambda** offset-seeder below is **not** created. (CDC still auto-provisions
+> the S3 plugin bucket above for the connector artifacts.) See [Run on a single EC2 host (from source, Lambda-free)](#run-on-a-single-ec2-host-from-source-lambda-free).
+
+**Optional CDC data plane (cdc-stack)**
+
+| Service | Role |
+| --- | --- |
+| Amazon MSK (Serverless) | Kafka backbone: per-table topics partitioned by PK, plus a DLQ topic. |
+| Amazon MSK Connect | Managed Kafka Connect hosting the Debezium source and our custom DSQL sink connector (JSON converter, `schemas.enable=true` — no schema registry). |
+| AWS Lambda | In-VPC offset seeder (CFN custom resource) auto-seeding the Debezium watermark for a gapless handoff. **MySQL only** — a PostgreSQL stack resumes from its replication slot, so it creates no seeder. |
+| Amazon VPC | CDC runs in the VPC you provide (typically the source's) to reach the source privately — optionally in its own subnets + NAT that the stack creates there. |
+
+</details>
+
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
 ### 1. Prerequisites

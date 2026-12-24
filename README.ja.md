@@ -189,80 +189,20 @@ VPC 内のプライベートなデータ経路（ソース → EC2 → DSQL）�
 
 <br>
 
-## 全体アーキテクチャ
-
-本ツールは、顧客環境内で実行する **Python アプリ**（NiceGUI UI + インポート可能な
-エンジン）です。評価 → 変換 → 一貫性スナップショットの一括ロード → 検証を行います。
-デプロイ時は **HTTPS ALB**（既定は `internal`、オプションで Cognito 認証）の背後にある
-**単一タスクの Amazon ECS Fargate サービス**として動作し、**Amazon ECR** から
-イメージを取得します。コンテナや Lambda を使えないアカウントでは、代わりに**単一 EC2
-ホストでソースから**（systemd + SSM ポートフォワード、ALB/ECR なし）実行できます —
-[クイックスタート](#クイックスタート)を参照。
+## アーキテクチャ
 
 [![完全な AWS アーキテクチャトポロジー](docs/images/architecture-aws.png)](docs/images/architecture-aws.png)
 
-> 図をクリックすると原寸で表示されます。
+- **アプリはお客様の AWS アカウントで動く 1 つの Python プロセスです**（UI と移行エンジン）。
+  HTTPS ALB の背後の単一タスクの Amazon ECS Fargate サービス、または [1 台の EC2 ホスト](#ec2-ホストソースから--コンテナlambda-なし)で
+  実行します。
+- **CDC は別の任意のスタックです。** Amazon MSK と MSK Connect が Debezium と本プロジェクトの
+  [Aurora DSQL シンクコネクタ](connectors/dsql-sink)を実行し、アプリは制御のみを行います。
+- **AI アシストは既定でオフです。** 有効にしても行データは参照せず、スキーマ、DDL、クエリプランの
+  メタデータのみを使用します。
 
-- **AI アシストはコントロールプレーンのみ** — 有効にすると Amazon Bedrock が全ステップの
-  AI DBA パネルを動かし、変換とクエリチューニングの助言、「What's next?」ブリーフィング、
-  Full Load の失敗・CDC のデッドレター・Validation の不一致の診断を行いますが、Full Load /
-  CDC の行データには一切アクセスしません。スキーマ/DDL/プランのメタデータのみを使用します。
-  既定はオフ、サードパーティ API キー不要（スコープ限定の `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream`）。
-- **CDC は別スタック**（`cdc-stack`）— Amazon MSK + Debezium → マネージド
-  MSK Connect 上の**カスタム Aurora DSQL シンクコネクタ**
-  ([`connectors/dsql-sink/`](connectors/dsql-sink))。既製の JDBC シンクでは DSQL の短
-  命な IAM トークン、OCC 競合 (`40001`: 競合したトランザクション全体をジッター付きバッ
-  クオフで再実行)、≤3,000 行のトランザクションに対応できないため独自に構築しました。ツ
-  ールはコントロールプレーンに留まり、シンクのコンピューティングは持ちません。
-
-> 詳しくは: [CDC と DSQL 制約](docs/manual/ja/04-cdc-and-dsql-constraints.md) ·
-> [パフォーマンスとチューニング](docs/manual/ja/07-performance-and-tuning.md)。
-
-<details>
-<summary><b>使用する AWS サービス</b>（app-stack は常時、cdc-stack は任意）</summary>
-
-移行の**ソース**（RDS / Aurora MySQL または PostgreSQL）は顧客所有であり、両スタックの外部です。Debezium は
-MSK Connect *上で*動作するオープンソースソフトウェアです。
-
-**コントロールプレーンと共有（app-stack）**
-
-| サービス | 役割 |
-| --- | --- |
-| Amazon ECS (Fargate) | 単一タスクのコントロールプレーンアプリ（NiceGUI + エンジン）を実行。 |
-| Amazon ECR | アプリのコンテナイメージを保管（既定では ECR Public イメージ）。 |
-| Elastic Load Balancing (ALB) | アプリへ転送する HTTPS のエントリポイント（既定は `internal`）。 |
-| Amazon Route 53 | カスタムドメイン時のみ — ALB への alias レコードを自分で作成（スタックは作成しない）。 |
-| Amazon Cognito | ALB での OIDC 認証ゲート（パブリックインターネット公開時に必須）。 |
-| AWS Certificate Manager | ALB HTTPS リスナー用の TLS 証明書。 |
-| Amazon VPC | プライベートサブネット、セキュリティグループ、NAT / VPC エンドポイント。 |
-| AWS IAM | 最小権限のロールと DSQL の IAM トークン認証。 |
-| AWS Secrets Manager | UI セッションクッキー署名シークレット（自動作成）。既存のソース認証情報シークレットの再利用は任意。 |
-| Amazon Aurora DSQL | 移行のターゲット（PostgreSQL 互換、IAM 認証、OCC）。 |
-| Amazon S3 | コネクタプラグインのアーティファクト、CodeBuild のソース。 |
-| Amazon CloudWatch (Logs) | アプリとコネクタのログ。CDC のラグ / メトリクス。 |
-| Amazon Bedrock | 任意の AI アシスト（コントロールプレーンのみ）。 |
-| AWS CloudFormation | 両スタックの Infrastructure-as-Code。 |
-
-> **注記** — 通常のデプロイは ECR Public イメージをそのまま使うため、ビルドは不要です。**AWS CodeBuild**
-> はランタイムコンポーネントではなく、ローカルに Docker がない制限されたネットワークで自前
-> イメージをビルドする場合にのみ一度だけ使うオプションのビルドツール（`deploy/codebuild.yaml`）です。
-
-> **重要** — **EC2（ソースから）デプロイ**は ECS / ECR / ALB / Cognito の代わりに **Amazon EC2 + 保持型 EBS
-> ボリューム + AWS Systems Manager**（Session Manager）を使い、**アプリの状態を S3 ではなくその EBS
-> ボリュームに**保持します。このモードでは CDC が Kafka をインプロセスでシードするため、下記の
-> **AWS Lambda** オフセットシーダーは作成されません。（CDC はコネクタアーティファクトのために上記の
-> S3 プラグインバケットを引き続き自動プロビジョニングします。）[クイックスタート](#クイックスタート)を参照。
-
-**任意の CDC データプレーン（cdc-stack）**
-
-| サービス | 役割 |
-| --- | --- |
-| Amazon MSK (Serverless) | Kafka のバックボーン。PK でパーティション分割されたテーブルごとのトピックと、DLQ トピック。 |
-| Amazon MSK Connect | Debezium ソースとカスタム DSQL シンクコネクタをホストするマネージド Kafka Connect（JSON コンバータ、`schemas.enable=true` — スキーマレジストリ不要）。 |
-| AWS Lambda | VPC 内のオフセットシーダー（CFN カスタムリソース）— ギャップのない引き継ぎのため Debezium ウォーターマーク（MySQL GTID / PostgreSQL LSN）を自動投入。 |
-| Amazon VPC | CDC は指定した VPC（通常はソースの VPC）で動作し、ソースにプライベートに到達 — 必要に応じてスタックがその中に専用サブネット + NAT を作成。 |
-
-</details>
+> 詳しくは: [使用する AWS サービス](deploy/DEPLOYMENT.ja.md#使用する-aws-サービス) ·
+> [CDC と DSQL 制約](docs/manual/ja/04-cdc-and-dsql-constraints.md)。
 
 ---
 
@@ -311,7 +251,7 @@ MSK Connect *上で*動作するオープンソースソフトウェアです。
 |---|---|
 | [**デプロイガイド**](deploy/DEPLOYMENT.ja.md) | ローカルはコマンド 1 つ、ECS Fargate へデプロイ（AWS コンソールまたは CLI）、または単一 EC2 ホストでソースから実行（コンテナ/Lambda なし）— 前提条件、パラメータ、カスタムドメイン / Cognito / AI アシスト、ティアダウン、トラブルシューティング。 |
 | [**ユーザーマニュアル**](docs/manual/) | 5 ステップの移行手順を詳細に解説。**性能チューニングと実測結果**、テスト/検証、**お客様向け FAQ** を含む。 |
-| [**全体アーキテクチャ**](#全体アーキテクチャ) | 構成要素と動作 + AWS・CDC パイプライン図（`deploy/architecture-*.png`）。 |
+| [**アーキテクチャ**](#アーキテクチャ) | AWS の図と各構成要素の実行場所。全サービスの一覧は[デプロイガイド](deploy/DEPLOYMENT.ja.md#使用する-aws-サービス)にあります。 |
 | [**変更履歴**](CHANGELOG.ja.md) | リリースごとの変更点（セマンティックバージョニング）。 |
 
 多言語: [English README](README.md) · [한국어 README](README.ko.md) — デプロイガイド・

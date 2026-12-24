@@ -149,6 +149,54 @@ VPC 内から — VPN、Direct Connect、または SSM ポートフォワード�
 
 </details>
 
+### 使用する AWS サービス
+
+<details>
+<summary><b>スタック別の全サービス</b>（app-stack は常時、cdc-stack は任意）</summary>
+
+移行の**ソース**（RDS / Aurora MySQL または PostgreSQL）は顧客所有であり、両スタックの外部です。Debezium は
+MSK Connect *上で*動作するオープンソースソフトウェアです。
+
+**コントロールプレーンと共有（app-stack）**
+
+| サービス | 役割 |
+| --- | --- |
+| Amazon ECS (Fargate) | 単一タスクのコントロールプレーンアプリ（NiceGUI + エンジン）を実行。 |
+| Amazon ECR | アプリのコンテナイメージを保管（既定では ECR Public イメージ）。 |
+| Elastic Load Balancing (ALB) | アプリへ転送する HTTPS のエントリポイント（既定は `internal`）。 |
+| Amazon Route 53 | カスタムドメイン時のみ — ALB への alias レコードを自分で作成（スタックは作成しない）。 |
+| Amazon Cognito | ALB での OIDC 認証ゲート（パブリックインターネット公開時に必須）。 |
+| AWS Certificate Manager | ALB HTTPS リスナー用の TLS 証明書。 |
+| Amazon VPC | プライベートサブネット、セキュリティグループ、NAT / VPC エンドポイント。 |
+| AWS IAM | 最小権限のロールと DSQL の IAM トークン認証。 |
+| AWS Secrets Manager | UI セッションクッキー署名シークレット（自動作成）。既存のソース認証情報シークレットの再利用は任意。 |
+| Amazon Aurora DSQL | 移行のターゲット（PostgreSQL 互換、IAM 認証、OCC）。 |
+| Amazon S3 | コネクタプラグインのアーティファクト、CodeBuild のソース。 |
+| Amazon CloudWatch (Logs) | アプリとコネクタのログ。CDC のラグ / メトリクス。 |
+| Amazon Bedrock | 任意の AI アシスト（コントロールプレーンのみ）。 |
+| AWS CloudFormation | 両スタックの Infrastructure-as-Code。 |
+
+> **注記** — 通常のデプロイは ECR Public イメージをそのまま使うため、ビルドは不要です。**AWS CodeBuild**
+> はランタイムコンポーネントではなく、ローカルに Docker がない制限されたネットワークで自前
+> イメージをビルドする場合にのみ一度だけ使うオプションのビルドツール（`deploy/codebuild.yaml`）です。
+
+> **重要** — **EC2（ソースから）デプロイ**は ECS / ECR / ALB / Cognito の代わりに **Amazon EC2 + 保持型 EBS
+> ボリューム + AWS Systems Manager**（Session Manager）を使い、**アプリの状態を S3 ではなくその EBS
+> ボリュームに**保持します。このモードでは CDC が Kafka をインプロセスでシードするため、下記の
+> **AWS Lambda** オフセットシーダーは作成されません。（CDC はコネクタアーティファクトのために上記の
+> S3 プラグインバケットを引き続き自動プロビジョニングします。）[単一 EC2 ホストで実行 (ソースから、Lambda-free)](#単一-ec2-ホストで実行-ソースからlambda-free)を参照。
+
+**任意の CDC データプレーン（cdc-stack）**
+
+| サービス | 役割 |
+| --- | --- |
+| Amazon MSK (Serverless) | Kafka のバックボーン。PK でパーティション分割されたテーブルごとのトピックと、DLQ トピック。 |
+| Amazon MSK Connect | Debezium ソースとカスタム DSQL シンクコネクタをホストするマネージド Kafka Connect（JSON コンバータ、`schemas.enable=true` — スキーマレジストリ不要）。 |
+| AWS Lambda | VPC 内のオフセットシーダー（CFN カスタムリソース）— ギャップのない引き継ぎのため Debezium ウォーターマークを自動投入。**MySQL のみ** — PostgreSQL のスタックはレプリケーションスロットから再開するため、シーダーを作成しません。 |
+| Amazon VPC | CDC は指定した VPC（通常はソースの VPC）で動作し、ソースにプライベートに到達 — 必要に応じてスタックがその中に専用サブネット + NAT を作成。 |
+
+</details>
+
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
 ### 1. 前提条件
