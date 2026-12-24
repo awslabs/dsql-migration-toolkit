@@ -4270,9 +4270,10 @@ def pre_load_inet_text_key_warning(
     Full Load card's warning that a selected table's inet primary key is text on Aurora DSQL
     or in Schema Conversion's DDL (:func:`cdc_pre_load_inet_text_key_warning`), or ``None``.
 
-    Not a hold, under the same gate as :func:`pre_load_network_type_warning`, and on every
-    sink plugin: CDC streams such a table but does not find the rows this load writes, so an
-    update inserts a second copy and a delete leaves the row.
+    Not a hold, under the same gate as :func:`pre_load_network_type_warning`: CDC streams such
+    a table but does not find the rows this load writes, so an update inserts a second copy
+    and a delete leaves the row. Which keys that is true of depends on the sink plugin CDC
+    will run on (``_models.split_inet_key_entries``).
     """
     return _pre_load_cdc_warning(
         cdc_pre_load_inet_text_key_warning, migration_state, job_manager, session, inventory,
@@ -4301,8 +4302,8 @@ def _pre_load_cdc_warning(
     not counting a column CDC will not send (``_cdc_ui._network_uncaptured``: the selection's
     column exclusions and STORED generated columns), and the source inventory, by which a
     reloaded table with an inet primary key held as text is told the inet-key warning's route.
-    ``inet_text_key`` (the inet-key warning, a PostgreSQL source only) reads its own inputs
-    on every sink plugin: the source inventory, the applied DDL and the target catalog's
+    ``inet_text_key`` (the inet-key warning, a PostgreSQL source only) is judged for the same
+    stack and reads its own inputs on every sink plugin: the source inventory, the applied DDL and the target catalog's
     column types. The network-type context reads neither of the last two on a plugin that
     streams network types, which is where such a key loses its changes.
     """
@@ -4344,6 +4345,9 @@ def _pre_load_cdc_warning(
             "inventory": inventory,
             "applied": applied_conversions_of(migration_state),
             "live_column_types": live_getter() if callable(live_getter) else None,
+            "sink_plugin": _judged_sink_plugin(
+                migration_state, deploy=not (planned and prep == "ready")
+            ),
         }
     return warning(
         [t.name for t in selected],
@@ -5592,6 +5596,7 @@ from dsql_migrator.ui.data_migration._cdc_ui import (  # noqa: E402
     cdc_infra_prep_state,
     _render_cdc_least_privilege_note,
     _topic_name_context,
+    _judged_sink_plugin,
     _network_type_context,
     _network_uncaptured,
     START_TOOLTIP_NARROWING,

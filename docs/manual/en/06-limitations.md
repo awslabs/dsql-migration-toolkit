@@ -696,9 +696,16 @@ it.
   (*Could not check network-address columns on Aurora DSQL*): run it again once Aurora
   DSQL can be read. A table version 0.1.591 or earlier created with such a column as
   `text` streams on any plugin until a **Drop & reload** re-creates it with the column's
-  own type, except an `inet` primary key: Full Load and CDC write its host addresses
-  differently, so re-create such a table with the key as `inet` (with Full load + CDC,
-  Start CDC warns about such a key).
+  own type, except an `inet` primary key.
+- **PostgreSQL: an `inet` primary key held as `text` needs CDC infrastructure deployed by
+  version 0.1.602 or later (sink plugin v60).** An older one writes a host address as
+  `1.2.3.4` where Full Load wrote `1.2.3.4/32`, so an update inserts a second row and a
+  delete leaves the row in place. Re-create the table with the key as `inet`, or
+  **Delete CDC infrastructure** and deploy it again; for a key whose type is a domain over
+  `inet`, only the first helps. After deploying it again, reload the table with **Drop &
+  reload** before you start CDC if an earlier CDC run or another tool wrote its rows as
+  `1.2.3.4`: CDC now looks for `1.2.3.4/32` and does not find those. With Full load + CDC,
+  Start CDC tells you about such a key.
 - **PostgreSQL 17/18 sources — four version-specific edges (none block a migration).** PG
   13–18 are supported; 17 and 18 add four things to keep in mind:
   - **`interval` `infinity` / `-infinity`** (new in PG17): Aurora DSQL's `interval` input

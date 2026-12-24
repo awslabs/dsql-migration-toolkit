@@ -2308,6 +2308,10 @@ Resources:
         # string, bytea -> raw bytes, time/timestamp -> microseconds.
         decimal.handling.mode: precise
         interval.handling.mode: string
+        # Sends the source type of an inet column with its values (no other type's), so the
+        # sink (plugin v60 or later) can write a host address into a text column with its
+        # netmask, as Full Load does. An older sink ignores it.
+        datatype.propagate.source.type: ".*\\.inet"
         binary.handling.mode: bytes
         time.precision.mode: adaptive_time_microseconds
         # Same source-reboot resilience as the MySQL source (RETRIABLE errors retried

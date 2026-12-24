@@ -2192,6 +2192,12 @@ NETWORK_TYPE_MIN_PLUGIN_VERSION = "v58"
 # The Aurora DSQL column types that version binds untyped, as the target catalog
 # (information_schema data_type) and the applied DDL (parse_target_column_types) spell them.
 NETWORK_COLUMN_TYPES = frozenset({"inet", "cidr", "macaddr", "macaddr8"})
+# The sink plugin version that writes a PostgreSQL inet value into a character column as Full
+# Load does, a single host with its netmask (1.2.3.4/32): the stack's PostgreSQL source sends
+# it the column's source type (datatype.propagate.source.type, inet alone -- not a domain over
+# it). An older sink writes 1.2.3.4, so it does not find a row Full Load wrote by such a key
+# (:func:`plugin_writes_inet_netmask`).
+INET_NETMASK_MIN_PLUGIN_VERSION = "v60"
 # The sink plugin bumps from the newest one that changed what the sink writes up to the
 # bundled one, oldest first, with what a stack deployed with the version before each misses.
 # ``None``: the bump changed what the sink writes, so the CDC step's older-plugin notice warns
@@ -2199,14 +2205,18 @@ NETWORK_COLUMN_TYPES = frozenset({"inet", "cidr", "macaddr", "macaddr8"})
 # stack misses (the notice says so, in these words, and that no action is needed). Add a row
 # with every core.s3_provision PLUGIN_VERSION bump: a test fails until the last row is that
 # version, and until then the notice warns every older stack, as for a bump that changed what
-# the sink writes.
+# the sink writes. A bump that changed what the sink writes from a PostgreSQL source only has a
+# text (what a MySQL stack misses) and is in POSTGRES_WRITE_BUMPS, which counts it as ``None``
+# for a PostgreSQL stack.
 SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
     ("v58", None),  # binds an inet, cidr, macaddr or macaddr8 value untyped
     ("v59", "a dead letter for a value its Aurora DSQL column cannot hold names the column"),
 )
-# The oldest sink plugin version that writes every change as the bundled one does: the newest
-# bump above that changed what the sink writes, so a stack deployed with it or later needs no
-# redeploy (:func:`plugin_writes_as_bundled`).
+POSTGRES_WRITE_BUMPS = frozenset({"v60"})  # an inet value held as text gets its netmask
+# The oldest sink plugin version that writes every change as the bundled one does, whatever
+# the source: the newest bump above that changed what the sink writes, so a MySQL stack
+# deployed with it or later needs no redeploy (:func:`plugin_writes_as_bundled`, which also
+# counts POSTGRES_WRITE_BUMPS for a PostgreSQL stack).
 BUNDLED_WRITES_MIN_PLUGIN_VERSION = [v for v, text in SINK_PLUGIN_BUMPS if text is None][-1]
 
 
@@ -2267,15 +2277,27 @@ def plugin_streams_network_types(plugin_version: object) -> bool:
     return _plugin_at_least(plugin_version, NETWORK_TYPE_MIN_PLUGIN_VERSION)
 
 
-def plugin_writes_as_bundled(plugin_version: object) -> bool:
+def plugin_writes_inet_netmask(plugin_version: object) -> bool:
+    """Does a stack whose ``PluginVersion`` parameter is ``plugin_version`` write a PostgreSQL
+    inet value held as text the way Full Load does (``1.2.3.4/32``)?
+
+    ``v<N>`` with N at least :data:`INET_NETMASK_MIN_PLUGIN_VERSION`'s. ``None``, ``""`` and
+    any other shape are ``False``: an older sink writes ``1.2.3.4``. Pure.
+    """
+    return _plugin_at_least(plugin_version, INET_NETMASK_MIN_PLUGIN_VERSION)
+
+
+def plugin_writes_as_bundled(plugin_version: object, *, postgres: bool = False) -> bool:
     """Does a stack whose ``PluginVersion`` parameter is ``plugin_version`` write every change
     the way this version's bundled sink does?
 
-    ``v<N>`` with N at least :data:`BUNDLED_WRITES_MIN_PLUGIN_VERSION`'s: what changed since
-    only adds detail to dead-letter reasons, so redeploying such a stack is optional.
+    ``v<N>`` with N at least :data:`BUNDLED_WRITES_MIN_PLUGIN_VERSION`'s and, for a
+    ``postgres`` source, at least every :data:`POSTGRES_WRITE_BUMPS` version: what changed
+    since only adds detail to dead-letter reasons, so redeploying such a stack is optional.
     ``None``, ``""`` and any other shape are ``False``. Pure.
     """
-    return _plugin_at_least(plugin_version, BUNDLED_WRITES_MIN_PLUGIN_VERSION)
+    needed = [BUNDLED_WRITES_MIN_PLUGIN_VERSION, *(POSTGRES_WRITE_BUMPS if postgres else ())]
+    return all(_plugin_at_least(plugin_version, version) for version in needed)
 
 
 def dead_letter_changes_since(plugin_version: object, bundled: object) -> "tuple[str, ...]":
@@ -3054,6 +3076,7 @@ def inet_text_key_warning(
     *,
     before_load: bool = False,
     text_in: str = "target",
+    redeploy: bool = False,
 ) -> "Optional[tuple[str, str]]":
     """``(header, body)`` of the warning that a PostgreSQL source's ``inet`` primary key
     column is a character column on Aurora DSQL, or ``None`` when ``entries`` is empty. Pure.
@@ -3071,6 +3094,11 @@ def inet_text_key_warning(
     ``text_in`` saying where the key is text: ``"target"`` (the table on Aurora DSQL),
     ``"ddl"`` (the applied DDL the load creates it from) or ``"mixed"`` (some keys each).
     Without it, for Start CDC (its section and its dialog), after the load.
+
+    ``redeploy``: the deployed sink plugin is older than
+    :data:`INET_NETMASK_MIN_PLUGIN_VERSION` and a key's own type is inet, so the body also
+    names the other way out, which keeps the key as text: CDC infrastructure deployed again
+    with this version. That does not help a domain over inet, which the body says.
     """
     listed = list(dict.fromkeys(_inet_text_key_entry(*entry) for entry in entries))
     if not listed:
@@ -3097,7 +3125,33 @@ def inet_text_key_warning(
             "choosing Drop & reload, so it is re-created from it, on CDC infrastructure "
             "deployed by version 0.1.592 or later."
         )
+    if redeploy:
+        body += (
+            " Or keep it as text and, before you start CDC, Delete CDC infrastructure and "
+            "deploy it again with this version of the tool: CDC then writes the netmask too, "
+            "except for a column whose type is a domain over inet."
+        )
     return CDC_INET_TEXT_KEY_HEADER, body
+
+
+def inet_text_key_info(
+    entries: "Iterable[tuple[str, str, str]]",
+) -> "Optional[tuple[str, str]]":
+    """``(header, body)`` of what Start CDC says about the same keys (``entries`` as in
+    :func:`inet_text_key_warning`) on a sink plugin that writes the netmask
+    (:func:`plugin_writes_inet_netmask`), or ``None`` when there is none: CDC finds the rows
+    Full Load wrote, but not one written without the netmask before. Pure."""
+    listed = list(dict.fromkeys(_inet_text_key_entry(*entry) for entry in entries))
+    if not listed:
+        return None
+    return CDC_INET_TEXT_KEY_HEADER, (
+        f"{_bounded_names(listed)}: the source column is inet. Full Load and CDC both write a "
+        "host address with its netmask (1.2.3.4/32), so CDC finds the rows Full Load wrote. "
+        "If the table also holds rows written without it (1.2.3.4), by CDC on infrastructure "
+        "an earlier version deployed or by another tool, reload it with Drop & reload before "
+        "you start CDC: otherwise an update to such a row inserts a second copy and a delete "
+        "leaves it in place."
+    )
 
 
 def deployed_sink_plugin_sentence(sink_plugin: object) -> str:

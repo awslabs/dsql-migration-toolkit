@@ -69,6 +69,7 @@ from dsql_migrator.core.cdc import (
     split_column_exclude_value,
     cdc_stack_name_suffix,
     cdc_stack_params_to_json,
+    inet_text_key_info,
     inet_text_key_warning,
 )
 from dsql_migrator.core.cdc_coords import (
@@ -154,6 +155,7 @@ from dsql_migrator.ui.data_migration._models import (
     cdc_network_type_unread,
     cdc_inet_key_columns,
     cdc_inet_text_key_tables,
+    split_inet_key_entries,
     applied_conversions_of,
     stored_exclusion_block_reason,
     stored_exclusion_issues,
@@ -3178,7 +3180,7 @@ def _render_cdc_start_action(
         # A stable stack only: an unstable one (rolling back, being deleted) has its own
         # guidance above.
         if phase in ("provisioning", "running", "partial", "infra"):
-            _render_cdc_plugin_advisory(ui, migration_state)
+            _render_cdc_plugin_advisory(ui, migration_state, session)
 
         # Full teardown (guarded) once a stack might exist. When a connector is up
         # (running OR partial) the inline primary action is Stop CDC (connectors
@@ -3235,7 +3237,7 @@ def _render_cdc_start_action(
             _render_cdc_delete_action(ui, migration_state, job_manager, refresh, session=session)
 
 
-def _render_cdc_plugin_advisory(ui, migration_state) -> None:
+def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
     """Warn while the deployed cdc-stack runs an older sink plugin than this version bundles.
 
     Start CDC never re-registers the plugins, so such a stack keeps its sink -- and every
@@ -3244,7 +3246,8 @@ def _render_cdc_plugin_advisory(ui, migration_state) -> None:
     plugin already writes every change as the bundled one does (only dead-letter reasons
     gained detail since, core.cdc ``plugin_writes_as_bundled``) gets an ``info`` notice that
     says the redeploy is optional: that redeploy also drops the stream position. It names
-    those changes in the words of core.cdc ``SINK_PLUGIN_BUMPS``.
+    those changes in the words of core.cdc ``SINK_PLUGIN_BUMPS``. The ``session``'s source
+    engine counts: a bump can change what the sink writes from PostgreSQL only.
     """
     from dsql_migrator.core.cdc import (
         dead_letter_changes_since,
@@ -3258,7 +3261,8 @@ def _render_cdc_plugin_advisory(ui, migration_state) -> None:
     if not plugin_version_is_older(deployed, PLUGIN_VERSION):
         return
     changes = dead_letter_changes_since(deployed, PLUGIN_VERSION)
-    if plugin_writes_as_bundled(deployed) and changes:
+    postgres = _cdc_source_type(session) is SourceType.POSTGRES
+    if plugin_writes_as_bundled(deployed, postgres=postgres) and changes:
         render_notice(
             ui,
             tone="info",
@@ -4239,7 +4243,8 @@ def _render_cdc_start_button(
             body=_network_unconfirmed,
         )
     # ...and a PostgreSQL inet primary key that is text on Aurora DSQL: Full Load wrote its
-    # host addresses as 1.2.3.4/32 and CDC writes 1.2.3.4, so CDC does not find those rows.
+    # host addresses as 1.2.3.4/32 and CDC on a plugin before v60 writes 1.2.3.4, so it does
+    # not find those rows (from v60 on, an info about rows such a plugin wrote before).
     # On every sink plugin (the network-type context reads no type where the plugin streams
     # them, which is where this happens), after a Full Load, where the catalog read and the
     # applied DDL agree (the dialog reads the target for the rest). A warning: CDC streams
@@ -4248,7 +4253,8 @@ def _render_cdc_start_button(
         migration_state, session, inventory, [t.name for t in _captured_now]
     )
     if _inet_text_key and not prereq_block:
-        render_notice(ui, tone="warning", header=_inet_text_key[0], body=_inet_text_key[1])
+        for _tone, _header, _body in _inet_text_key:
+            render_notice(ui, tone=_tone, header=_header, body=_body)
     _ambiguity = capture_ambiguity_warning(_capture)
     if _ambiguity:
         render_notice(ui, tone="warning", header="CDC capture needs attention", body=_ambiguity)
@@ -5146,13 +5152,31 @@ def _inet_text_key_judged(migration_state, session) -> bool:
     )
 
 
+def _inet_text_key_notices(
+    migration_state, inventory, entries: "Sequence[tuple[str, str, str]]"
+) -> "Optional[list[tuple[str, str, str]]]":
+    """``[(tone, header, body), ...]`` about ``entries`` (:func:`cdc_inet_text_key_tables`)
+    on the deployed sink plugin, which Start CDC keeps, or ``None`` when there is nothing to
+    say: a warning for the keys CDC writes without their netmask, an info for the ones it
+    writes as Full Load does (:func:`split_inet_key_entries`)."""
+    warned, told, redeploy = split_inet_key_entries(
+        entries, inventory=inventory,
+        sink_plugin=_judged_sink_plugin(migration_state, deploy=False),
+    )
+    found = [
+        ("warning", inet_text_key_warning(warned, redeploy=redeploy)),
+        ("info", inet_text_key_info(told)),
+    ]
+    return [(tone, *text) for tone, text in found if text] or None
+
+
 def _inet_text_key_notice(
     migration_state, session, inventory, names: "Sequence[str]"
-) -> "Optional[tuple[str, str]]":
-    """The Start CDC section's ``(header, body)`` about the captured ``names`` whose
-    PostgreSQL inet primary key is a character column on Aurora DSQL, or ``None``
-    (:func:`_inet_text_key_judged`). Read on every sink plugin. Pure apart from the state
-    reads.
+) -> "Optional[list[tuple[str, str, str]]]":
+    """The Start CDC section's notices (:func:`_inet_text_key_notices`) about the captured
+    ``names`` whose PostgreSQL inet primary key is a character column on Aurora DSQL, or
+    ``None`` (:func:`_inet_text_key_judged`). Read on every sink plugin. Pure apart from the
+    state reads.
 
     Judged by the target catalog Evaluation or Schema Conversion read, which can predate the
     load (a Drop & reload re-created the table from the applied DDL; an append kept it), so
@@ -5163,7 +5187,7 @@ def _inet_text_key_notice(
     if not _inet_text_key_judged(migration_state, session):
         return None
     live_getter = getattr(migration_state, "live_target_column_types", None)
-    return inet_text_key_warning(cdc_inet_text_key_tables(
+    return _inet_text_key_notices(migration_state, inventory, cdc_inet_text_key_tables(
         names,
         inventory=inventory,
         applied=applied_conversions_of(migration_state),
@@ -5174,10 +5198,10 @@ def _inet_text_key_notice(
 
 def _live_inet_text_key_notice(
     migration_state, session, inventory, names: "Sequence[str]"
-) -> "Optional[tuple[str, str]]":
-    """Start CDC's dialog's ``(header, body)`` about the captured ``names`` whose PostgreSQL
-    inet primary key is a character column on Aurora DSQL, judged by the LIVE target, or
-    ``None`` (:func:`_inet_text_key_judged`; no such key; no target). BLOCKING I/O, one
+) -> "Optional[list[tuple[str, str, str]]]":
+    """Start CDC's dialog's notices (:func:`_inet_text_key_notices`) about the captured
+    ``names`` whose PostgreSQL inet primary key is a character column on Aurora DSQL, judged
+    by the LIVE target, or ``None`` (:func:`_inet_text_key_judged`; no such key; no target). BLOCKING I/O, one
     catalog query (``target_introspector.target_column_types``) over those key columns only:
     the dialog runs it through ``run.io_bound``. Raises when the target cannot be read.
 
@@ -5192,7 +5216,7 @@ def _live_inet_text_key_notice(
     connect = _cdc_fk_connection_factory(session) if keys else None
     if connect is None:
         return None
-    return inet_text_key_warning(cdc_inet_text_key_tables(
+    return _inet_text_key_notices(migration_state, inventory, cdc_inet_text_key_tables(
         names,
         inventory=inventory,
         live_column_types=target_column_types(keys, connection_factory=connect),
@@ -7797,7 +7821,7 @@ async def _open_cdc_start_dialog(
     # A captured table the deployed sink plugin cannot stream, judged by the live target.
     network_block: Optional[str] = None
     # ...and a captured PostgreSQL inet primary key that is text there (a warning).
-    inet_key_notice: Optional[tuple] = None
+    inet_key_notice: Optional[list] = None
     # ...and the enabled triggers on the captured tables, which fire on every change the
     # sink applies (a warning: header, body and the DISABLE statements).
     trigger_notice: Optional[tuple] = None
@@ -8197,10 +8221,8 @@ async def _open_cdc_start_dialog(
         _render_cdc_overlay_changes(ui, overlay_changes)
         if network_block:
             _render_notice(ui, tone="error", header=CDC_NETWORK_TYPE_HEADER, body=network_block)
-        if inet_key_notice:
-            _render_notice(
-                ui, tone="warning", header=inet_key_notice[0], body=inet_key_notice[1]
-            )
+        for tone, header, body in inet_key_notice or ():
+            _render_notice(ui, tone=tone, header=header, body=body)
         if trigger_notice:
             from dsql_migrator.ui.data_migration._full_load_ui import _TRIGGER_CODE_CLASSES
 

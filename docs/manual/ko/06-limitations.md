@@ -607,8 +607,14 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
   (*Could not check network-address columns on Aurora DSQL*): Aurora DSQL을 읽을 수 있게 되면 다시
   실행하세요. 0.1.591 이하 버전이 이런 컬럼을 `text`로 만든 테이블은 **Drop & reload**가 그
   컬럼을 원래 타입으로 바꿔 테이블을 다시 만들기 전까지는 어떤 플러그인에서도 스트리밍됩니다. 단,
-  `inet` 기본 키는 예외입니다: Full Load와 CDC가 그 호스트 주소를 서로 다르게 쓰므로 키를 `inet`으로
-  해서 테이블을 다시 만드세요(Full load + CDC라면 Start CDC가 그런 키에 대해 경고합니다).
+  `inet` 기본 키는 예외입니다.
+- **PostgreSQL: `text`로 저장된 `inet` 기본 키는 0.1.602 이상 버전이 배포한 CDC 인프라(싱크 플러그인
+  v60)가 필요합니다.** 그보다 오래된 인프라는 Full Load가 `1.2.3.4/32`로 쓴 호스트 주소를 `1.2.3.4`로
+  쓰므로, 업데이트는 행을 하나 더 만들고 삭제는 그 행을 그대로 남깁니다. 키를 `inet`으로 해서 테이블을
+  다시 만들거나, **Delete CDC infrastructure** 후 다시 배포하세요. 타입이 `inet` 위의 도메인인 키라면
+  앞의 방법만 통합니다. 다시 배포한 뒤, 이전 CDC 실행이나 다른 도구가 행을 `1.2.3.4`로 써 둔 테이블은
+  CDC를 시작하기 전에 **Drop & reload**로 다시 적재하세요: CDC는 이제 `1.2.3.4/32`를 찾으므로 그런 행을
+  찾지 못합니다. Full load + CDC라면 Start CDC가 그런 키를 알려 줍니다.
 - **PostgreSQL 17/18 소스 — 버전별 엣지 4가지(어느 것도 마이그레이션을 막지 않음).** PG 13–18을
   지원하며, 17·18에서 유의할 점이 4가지 있습니다:
   - **`interval`의 `infinity`/`-infinity`**(PG17 신규): Aurora DSQL의 `interval` 입력은 이 값을

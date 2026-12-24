@@ -3060,6 +3060,32 @@ def _inet_key_columns(table) -> "list[str]":
     return found
 
 
+def split_inet_key_entries(
+    entries: "Sequence[tuple[str, str, str]]", *, inventory, sink_plugin: object
+) -> "tuple[list[tuple[str, str, str]], list[tuple[str, str, str]], bool]":
+    """``(warned, told, redeploy)`` of :func:`cdc_inet_text_key_tables`' ``entries`` on sink
+    plugin ``sink_plugin``. Pure.
+
+    From core.cdc ``INET_NETMASK_MIN_PLUGIN_VERSION`` on, CDC writes a key whose own type is
+    inet as Full Load does: ``told`` (information only). A key whose type is a domain over
+    inet is still written without its netmask, so it stays ``warned``, as every key is on an
+    older or unknown plugin; ``redeploy`` then says that deploying CDC infrastructure again
+    would fix at least one of them."""
+    from dsql_migrator.core.cdc import plugin_writes_inet_netmask
+
+    tables = {t.name: t for t in getattr(inventory, "tables", None) or ()}
+    own = [
+        entry for entry in entries
+        if not any(
+            column.name == entry[1] and column.base_type
+            for column in getattr(tables.get(entry[0]), "columns", None) or ()
+        )
+    ]
+    if not plugin_writes_inet_netmask(sink_plugin):
+        return list(entries), [], bool(own)
+    return [entry for entry in entries if entry not in own], own, False
+
+
 def cdc_inet_key_columns(table_names: "Sequence[str]", *, inventory) -> "dict[str, list[str]]":
     """``{table: [key column, ...]}`` for the tables of ``table_names`` (once, in order) whose
     source primary key has an inet column (a domain over inet by its base type), in key
@@ -3473,14 +3499,16 @@ def cdc_pre_load_inet_text_key_warning(
     inventory=None,
     applied: "Optional[Mapping[str, object]]" = None,
     live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+    sink_plugin: object = None,
 ) -> "Optional[tuple[str, str]]":
     """``(header, body)`` of what Full load + CDC says before its load when ``table_names``
     (the load's selection) holds a PostgreSQL inet primary key that the target catalog or the
     applied DDL has as a character type (:func:`cdc_inet_text_key_tables` with ``either``),
     or ``None``. Pure.
 
-    A warning, never a hold, on every sink plugin: CDC streams such a table, but does not
-    find the rows this load writes (core.cdc ``inet_text_key_warning``). ``planned``,
+    A warning, never a hold: CDC streams such a table, but does not find the rows this load
+    writes (core.cdc ``inet_text_key_warning``). ``sink_plugin``, the plugin CDC will run on,
+    decides which keys that is true of (:func:`split_inet_key_entries`). ``planned``,
     ``table_lock`` and ``split`` are the shared gate's (``_pre_load_cdc_warning``) and change
     nothing: the remedy is Schema Conversion's DDL and a Drop & reload, not the table picker.
     The body says where the key is text: on Aurora DSQL (the catalog), in the DDL, or some
@@ -3492,12 +3520,17 @@ def cdc_pre_load_inet_text_key_warning(
         table_names, inventory=inventory, applied=applied,
         live_column_types=live_column_types, either=True,
     )
+    entries, _told, redeploy = split_inet_key_entries(
+        entries, inventory=inventory, sink_plugin=sink_plugin
+    )
     live = live_column_types or {}
     on_target = {
         _is_character_type((live.get(table) or {}).get(column)) for table, column, _t in entries
     }
     text_in = "mixed" if len(on_target) > 1 else "target" if True in on_target else "ddl"
-    return inet_text_key_warning(entries, before_load=True, text_in=text_in)
+    return inet_text_key_warning(
+        entries, before_load=True, text_in=text_in, redeploy=redeploy
+    )
 
 
 # DSQL caps a single value at 1 MiB. Used for display.
