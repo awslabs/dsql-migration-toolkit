@@ -120,6 +120,39 @@ def test_the_limit_follows_the_type_aurora_dsql_holds(ddl_type, live, limit) -> 
     assert dialog._current_value_limit(inventory, inputs, "app.docs", "dvc") == limit
 
 
+@pytest.mark.parametrize("base, limit, compressed", [
+    ("character varying", 65535, True),         # FAILS WITHOUT THE FIX: 1 MiB
+    ("text", 1048576, True),                    # FAILS WITHOUT THE FIX: not compressed
+    ("bytea", 1048576, False),
+])
+def test_a_domain_over_a_domain_keeps_the_source_bases_limit(base, limit, compressed) -> None:
+    """The catalog reports such a column as USER-DEFINED, which says nothing about its base."""
+    from types import SimpleNamespace
+
+    from dsql_migrator.core.prerequisites import dsql_value_limit_bytes, value_limit_type
+    from dsql_migrator.ui.data_migration import _exclusion_dialog as dialog
+    from dsql_migrator.ui.data_migration._models import target_limit_types
+
+    column = _dom("dvc", "app.dvc", base).model_copy(update={"inner_domains": ["app.inner"]})
+    table = _docs(column)
+    held = {"app.docs": {"id": "bigint", "dvc": "USER-DEFINED"}}
+    for ddl in (_OWN, None):
+        # The prerequisite check.
+        types = target_limit_types(table, ddl, held)
+        assert dsql_value_limit_bytes(value_limit_type(column, types.get("dvc", ""))) == limit
+        # The exclusion popup.
+        ctx, inventory, inputs, resolution = _pg_popup(table, applied_ddl=False)
+        applied = {"app.docs": SimpleNamespace(target_ddl=ddl, foreign_key_ddls=[],
+                                               preserved_foreign_keys=[], index_ddls=[])}
+        inputs = dataclasses.replace(
+            inputs, applied=applied if ddl else {}, live_column_types=held)
+        (row,) = [r for r in dialog.lob_rows(ctx, inventory, inputs, resolution)
+                  if r["column"] == "dvc"]
+        assert row["limit_bytes"] == limit
+        assert row["compressed"] is compressed
+        assert dialog._current_value_limit(inventory, inputs, "app.docs", "dvc") == limit
+
+
 def test_a_verdict_measured_at_varchars_limit_is_not_kept_at_texts() -> None:
     from dsql_migrator.ui.data_migration import _exclusion_dialog as dialog
 

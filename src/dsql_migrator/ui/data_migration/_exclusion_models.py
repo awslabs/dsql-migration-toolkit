@@ -453,8 +453,9 @@ def target_limit_types(
     per-value limits are judged by (core.prerequisites ``value_limit_type``): the applied
     DDL's types, but a domain column the DDL gives its own domain (or no DDL says anything
     about) has the type Aurora DSQL holds it as, when the target catalog has the table
-    (``live_column_types``, which reports a domain column by its base type). The tool does not
-    create domains, so that type can differ from the source's: a domain over varchar with no
+    (``live_column_types``, which reports a domain column by its base type). A domain over
+    another domain is reported as ``USER-DEFINED``, which says nothing about its base, so it
+    keeps the source's base type. The tool does not create domains, so that type can differ from the source's: a domain over varchar with no
     length is best created over text. A type edited in the DDL wins. The one rule of the
     prerequisite check and the exclusion popup, so they agree. Pure."""
     from dsql_migrator.core.converter import parse_target_column_types
@@ -468,7 +469,7 @@ def target_limit_types(
             continue
         if types.get(column.name, "") in ("", (column.mysql_type or "").strip().lower()):
             live = held.get(pg_stored_name(column.name))
-            if live:
+            if live and live.upper() != "USER-DEFINED":
                 types[column.name] = live
     return types
 

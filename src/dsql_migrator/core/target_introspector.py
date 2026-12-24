@@ -1133,7 +1133,7 @@ def target_network_columns(
 
 # The data types of the columns asked for (target_column_types), as information_schema spells
 # data_type -- the same catalog Evaluation's COLUMNS_QUERY reads (a domain column reads as its
-# base type). Bound to the schemas, table names and column names asked for; the exact
+# base type, one over another domain as USER-DEFINED). Bound to the schemas, table names and column names asked for; the exact
 # (schema, table, column) triples are kept from the rows.
 COLUMN_TYPES_QUERY = (
     "SELECT table_schema, table_name, column_name, data_type "
