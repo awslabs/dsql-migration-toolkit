@@ -786,7 +786,8 @@ _STILL = {"en": "- **Still:**", "ko": "- **여전히:**", "ja": "- **引き続�
 
 def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
     """Each item the v0.1.597 Still line names, as it behaves now: the CDC check's
-    inner-domain NOT NULL was fixed in v0.1.601, so that item asserts the fix."""
+    inner-domain NOT NULL was fixed in v0.1.601 (the check follows the applied target DDL),
+    so that item asserts the fix."""
     from dsql_migrator.core.converter_postgres import build_pg_source_ddl, pg_value_limit_type
     from dsql_migrator.core.models import ObjectRef
     from dsql_migrator.core.source_dialect.postgres import (
@@ -857,9 +858,11 @@ def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
     assert [w.code for w in escaped.warnings] == ["PARSE_ERROR"]
     # The CDC check's inner-domain NOT NULL: FIXED in v0.1.601, so this now asserts the new
     # behaviour. The probe still folds a domain's NOT NULL one level deep (the field Debezium
-    # marks required), but the check reads the whole chain's for the target, so a column of a
-    # domain over a NOT NULL domain is refused (23502), not landed NULL
-    # (tests/test_v601_k18_inner_domain_not_null.py).
+    # marks required), but the check judges the target by the applied target DDL: a column
+    # whose type there is still a domain over a NOT NULL domain is refused (23502), not landed
+    # NULL. With no applied DDL it lands NULL, as before: Aurora DSQL cannot create a domain
+    # over tsvector, so its type changes, and Schema Conversion writes no NOT NULL for an
+    # inner domain's (tests/test_v601_k18_inner_domain_not_null.py).
     assert "(a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS not_null" in (
         " ".join(_PG_CDC_UNCARRYABLE_COLUMNS_SQL.split())
     )
@@ -874,12 +877,15 @@ def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
                       base_type="tsvector", inner_domains=("app.nn1",), domain_not_null=True)
     probed = UncarryableCdcColumn("e_nn2", "app.nn2", UNCARRYABLE_COLUMN_ARRIVES_NULL,
                                   nullable=True, in_event=False)
-    row = check_columns_replicable(
-        TableDef(name="app.t", primary_key=["id"],
-                 columns=[ColumnDef(name="id", mysql_type="bigint", nullable=False), chain]),
-        _facts(cdc_uncarryable_columns={"app.t": (probed,)}),
-    )
+    table = TableDef(name="app.t", primary_key=["id"],
+                     columns=[ColumnDef(name="id", mysql_type="bigint", nullable=False), chain])
+    facts = _facts(cdc_uncarryable_columns={"app.t": (probed,)})
+    kept = 'CREATE TABLE "app"."t" ("id" BIGINT NOT NULL, "e_nn2" app.nn2, PRIMARY KEY ("id"))'
+    row = check_columns_replicable(table, facts, applied_ddl=kept)
     assert "`e_nn2` (app.nn2) is dropped from the change event but NOT NULL" in row.detail
+    retyped = check_columns_replicable(table, facts, applied_ddl=kept.replace("app.nn2", "TEXT"))
+    assert "so a row CDC inserts gets NULL" in check_columns_replicable(table, facts).detail
+    assert "so a row CDC inserts gets NULL" in retyped.detail
 
 
 # The trigger state left unread is the PostgreSQL source's: Aurora DSQL's is read (tgenabled).

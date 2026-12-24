@@ -1,36 +1,37 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""v0.1.601 K18b: the PostgreSQL CDC check reads an inner domain's NOT NULL, and judges the
-target's NULL rule by the applied target DDL.
+"""v0.1.601 K18b: the PostgreSQL CDC check judges a column CDC leaves out of its change events
+by the target's NULL rule -- the applied target DDL where the Data Migration step has one, and
+otherwise what Schema Conversion writes -- so an inner domain's NOT NULL counts exactly where
+the target column keeps that domain.
 
-*Every column's type can be carried by CDC* (Step 3) and Evaluation's
-``CDC_UNCARRYABLE_COLUMN`` graded a column CDC leaves out of every change event as
-"a row CDC inserts gets NULL" unless the SOURCE column was NOT NULL one level deep: its own
-NOT NULL, or its own domain's (the probe's ``not_null``, the inventory's ``nullable``). A column
-of ``app.u2_in`` -- a domain over ``app.u1n``, itself a NOT NULL domain over tsvector -- read
-nullable, though the source refuses a NULL in it and a target column still of that domain
-refuses the NULL a left-out column gets: every insert CDC writes for the table is refused
-(23502) and dead-lettered, not landed NULL. Both steps now read the whole chain (the
-inventory's ``domain_not_null``, filled by the same chain reader as the probe,
-``_PG_DOMAIN_CHAIN_LATERAL``). The probe's one-level ``not_null`` stays: it is the field
-Debezium marks required or optional (pgjdbc's getColumns reads it so), which is what decides
-whether a NOT NULL bit(n)[] stops the source connector.
+*Every column's type can be carried by CDC* (Step 3) read only the SOURCE's NOT NULL, one level
+deep (its own, or its own domain's). So its own advice -- drop the NOT NULL from the target DDL
+in Schema Conversion -- never cleared the row, and a column whose type on the target is still a
+domain over a NOT NULL domain (``app.u2_in`` over ``app.u1n``, NOT NULL, over tsvector) was said
+to land NULL silently while every insert CDC writes for its table is refused (23502). Step 3
+now reads each table's applied target DDL: an explicit NOT NULL or key there, the DDL's own
+DEFAULT, and a type that is still one of the column's NOT NULL domains (``ColumnDef.
+domain_not_null``, the exclusion rule B5's reading, which follows the whole chain).
 
-What the target refuses is the TARGET's rule, so Step 3 now also reads the applied target DDL
-where it has one: an explicit NOT NULL (or key) there, or a type that is still one of the
-column's NOT NULL domains (as the exclusion rule B5 judges it). So following the row's own
-advice -- drop the NOT NULL from the target DDL in Schema Conversion, or give the column a type
-other than its NOT NULL domain, as the domain note asks for a domain Aurora DSQL cannot create
--- clears the refusal, which it never did (the check read only the source).
+Without an applied DDL (Evaluation), the target is what Schema Conversion writes: the column's
+NOT NULL one level deep (``nullable``; SQLAlchemy folds one level) and its domain type -- which
+Aurora DSQL cannot create for any domain this check lists (every base CDC cannot carry is one
+``pg_domain_verdict`` calls ``base_unsupported``), so the domain note asks for another type,
+and the column then takes NULL. An inner domain's NOT NULL therefore counts there only for a
+domain Aurora DSQL can create (the column keeps that type); review finding K18b-R1 showed the
+first version of this fix graded every such column as refused in Evaluation, the opposite of
+what the target does after that type change.
 
-Verified read-only on a local PostgreSQL 16.15 container: the rows and inventory columns below
-are what the tool's own probe statement and collector returned for a table with 1-, 2- and
-3-level chains over tsvector and text (NOT NULL at the outer, middle or inner level), arrays of
-them, domains over arrays of domains and a direct NOT NULL column; and an INSERT ... ON
-CONFLICT that leaves out a column of a 2- or 3-level chain whose inner domain is NOT NULL was
-refused with ``23502: domain ... does not allow null values``, while the same column changed
-to text with no NOT NULL took NULL. The tests use doubles only.
+Verified read-only on a local PostgreSQL 16.15 container with the tool's own collector,
+converter, probe statement, check and Evaluation rule over 1-, 2- and 3-level chains over
+tsvector and text (NOT NULL at the outer, middle or inner level), arrays of them, domains over
+arrays of domains, a domain with a DEFAULT and direct NOT NULL columns (the rows and DDL below
+are what they returned); and an INSERT ... ON CONFLICT that leaves out a column was refused
+(23502) for a chain whose inner domain is NOT NULL, stored NULL for a nullable text column,
+the DDL's DEFAULT for ``text NOT NULL DEFAULT ''`` and the domain's DEFAULT for a domain over a
+domain with one. The tests use doubles only.
 """
 
 from __future__ import annotations
@@ -53,6 +54,8 @@ from dsql_migrator.core.models import (
     TableDef,
 )
 from dsql_migrator.core.prerequisites_postgres import (
+    UNCARRYABLE_COLUMN_ARRIVES_NULL,
+    UncarryableCdcColumn,
     check_columns_replicable,
     connector_stopping_columns,
     uncarryable_column_texts,
@@ -118,20 +121,25 @@ _COLUMNS = [
     _domain("r_uarr2_in", "app.uarr2_in", "tsvector[]", ("app.uarr_nn",), not_null=True),
 ]
 
-# The NOT NULL chains: the source refuses a NULL in each, at whatever level it sits.
+# The columns whose NOT NULL sits only on an inner or middle domain of their chain.
 _CHAIN_NOT_NULL = {"d_u2_in", "f_u3_in", "h_u3_mid", "p_arr2_in", "r_uarr2_in"}
+# The columns that are NOT NULL one level deep (their own, or their own domain's).
+_DIRECT_NOT_NULL = {"a_direct", "b_u1n", "e_u2_out", "i_u2_in_direct", "q_arr_c1n_nn"}
+# A chain with no NOT NULL anywhere, and an array of a NOT NULL domain (only its elements are).
+_NULLABLE = {"c_u1", "g_u2", "j_u3", "m_arr_u2_in", "n_arr_c3_in", "o_arr_in"}
 
 
 def _table() -> TableDef:
     return TableDef(name=_TABLE, columns=[c.model_copy() for c in _COLUMNS], primary_key=["id"])
 
 
-def _row(applied_ddl: str = ""):
+def _row(applied_ddl: str = "", table: "TableDef | None" = None, rows=None):
     """The Step 3 row over the probe's rows (keyed by their qname, ``app.t``)."""
-    _conn, facts = _probe(_ROWS)
+    _conn, facts = _probe(rows if rows is not None else _ROWS)
     kwargs = {"applied_ddl": applied_ddl} if applied_ddl else {}
     return check_columns_replicable(
-        _table(), _facts(cdc_uncarryable_columns=facts.cdc_uncarryable_columns), **kwargs
+        table or _table(), _facts(cdc_uncarryable_columns=facts.cdc_uncarryable_columns),
+        **kwargs,
     )
 
 
@@ -139,76 +147,32 @@ def _named(sentence: str) -> "set[str]":
     return set(re.findall(r"`([a-z0-9_]+)` \(", sentence))
 
 
-def _refused(detail: str) -> "set[str]":
-    """The columns the row says Aurora DSQL refuses every write for (23502)."""
+def _sentence_with(detail: str, marker: str) -> "set[str]":
     for sentence in detail.split(". "):
-        if "NOT NULL with no DEFAULT on the target" in sentence:
+        if marker in sentence:
             return _named(sentence)
     return set()
+
+
+def _refused(detail: str) -> "set[str]":
+    """The columns the row says Aurora DSQL refuses every write for (23502)."""
+    return _sentence_with(detail, "NOT NULL with no DEFAULT on the target")
 
 
 def _nulled(detail: str) -> "set[str]":
     """The columns the row says a row CDC inserts gets NULL in."""
-    for sentence in detail.split(". "):
-        if "so a row CDC inserts gets NULL" in sentence:
-            return _named(sentence)
-    return set()
+    return _sentence_with(detail, "so a row CDC inserts gets NULL")
 
 
-# -- 1. Step 3: a NOT NULL anywhere in the chain is the target's ---------------------------
-
-
-def test_an_inner_domains_not_null_is_refused_like_a_direct_one() -> None:
-    # FAILS WITHOUT THE FIX: d_u2_in, f_u3_in, h_u3_mid, p_arr2_in and r_uarr2_in were said to
-    # "get NULL", silently, while every insert CDC writes for the table is refused (23502).
-    row = _row()
-    assert row is not None and row.status is PrerequisiteStatus.WARN and row.required is False
-    refused = _refused(row.detail)
-    assert _CHAIN_NOT_NULL <= refused, refused
-    # A NOT NULL the probe read one level deep is refused as before.
-    assert {"a_direct", "b_u1n", "e_u2_out", "i_u2_in_direct", "q_arr_c1n_nn"} <= refused
-    # A chain with no NOT NULL anywhere, and an array of a NOT NULL domain (only its elements
-    # are NOT NULL), still land NULL.
-    assert _nulled(row.detail) == {"c_u1", "g_u2", "j_u3", "m_arr_u2_in", "n_arr_c3_in",
-                                   "o_arr_in"}
-    assert "23502" in row.detail
-
-
-def test_the_probe_still_reads_the_source_not_null_one_level() -> None:
-    """``nullable`` is the field Debezium marks required or optional: one level, as pgjdbc's
-    getColumns reads it. A chain over bit(n)[] whose NOT NULL is only on an inner domain is
-    optional there, so it does not stop the connector."""
-    _conn, facts = _probe(_ROWS + [
-        (_TABLE, "bits", "app.bits2", True, "bit", 3, False, False, False),
-    ])
-    found = {c.column: c for c in facts.cdc_uncarryable_columns[_TABLE]}
-    assert found["d_u2_in"].nullable is True and found["b_u1n"].nullable is False
-    assert connector_stopping_columns(list(found.values())) == []
-
-
-# -- 2. Evaluation: the same verdict, from the inventory -----------------------------------
-
-
-def test_evaluation_grades_an_inner_domains_not_null_the_same_way() -> None:
-    # FAILS WITHOUT THE FIX: Evaluation named d_u2_in, f_u3_in, h_u3_mid and r_uarr2_in among
-    # the columns that silently get NULL. (It does not see an array of a domain: p_arr2_in's
-    # base, app.c1n[], is an array of a domain, a miss, never a false alarm.)
-    from dsql_migrator.core.assessor_postgres import PgCdcUncarryableColumnRule
-
-    (finding,) = PgCdcUncarryableColumnRule().evaluate(SourceInventory(tables=[_table()]))
-    refused = _refused(finding.risk)
-    assert {"d_u2_in", "f_u3_in", "h_u3_mid", "r_uarr2_in"} <= refused, refused
-    assert _nulled(finding.risk) == {"c_u1", "g_u2", "j_u3"}
-    found = {c.column: c for c in uncarryable_columns_of(_table())}
-    assert found["d_u2_in"].nullable is True, "the source column's own rule is unchanged"
-
-
-# -- 3. Step 3 judges the target by the applied DDL ----------------------------------------
+def _defaulted(detail: str) -> "set[str]":
+    """The columns the row says a row CDC inserts gets the column's DEFAULT in."""
+    return _sentence_with(detail, "so a row CDC inserts gets the column's DEFAULT")
 
 
 def _ddl(**types: str) -> str:
     """The converter's DDL for the table (each column as Schema Conversion wrote it on
-    PostgreSQL 16.15), with ``types`` replacing a column's whole definition."""
+    PostgreSQL 16.15: a domain keeps its type, with a NOT NULL only one level deep), with
+    ``types`` replacing a column's whole definition."""
     written = {
         "a_direct": "TEXT NOT NULL", "b_u1n": "app.u1n NOT NULL", "c_u1": "app.u1",
         "d_u2_in": "app.u2_in", "e_u2_out": "app.u2_out NOT NULL", "f_u3_in": "app.u3_in",
@@ -223,19 +187,99 @@ def _ddl(**types: str) -> str:
     return 'CREATE TABLE "app"."t" (\n' + ",\n".join(lines) + ',\n  PRIMARY KEY ("id")\n)'
 
 
-def test_the_converters_ddl_as_written_grades_as_the_inventory_does() -> None:
-    # FAILS WITHOUT THE FIX (no applied_ddl parameter).
-    assert _refused(_row(_ddl()).detail) == _refused(_row().detail)
-    assert _nulled(_row(_ddl()).detail) == _nulled(_row().detail)
+def _retyped(**more: str) -> str:
+    """The domain note's route: each domain Aurora DSQL cannot create (every one over a type
+    CDC cannot carry) given another type, keeping the NOT NULL the converter wrote."""
+    types = {
+        "b_u1n": "TEXT NOT NULL", "c_u1": "TEXT", "d_u2_in": "TEXT",
+        "e_u2_out": "TEXT NOT NULL", "f_u3_in": "TEXT", "g_u2": "TEXT", "h_u3_mid": "TEXT",
+        "i_u2_in_direct": "TEXT NOT NULL", "j_u3": "TEXT", "o_arr_in": "JSONB",
+        "p_arr2_in": "JSONB", "r_uarr2_in": "JSONB",
+    }
+    types.update(more)
+    return _ddl(**types)
+
+
+# -- 1. Without an applied DDL: what Schema Conversion writes ------------------------------
+
+
+def test_without_an_applied_ddl_an_inner_domains_not_null_lands_null() -> None:
+    """K18b-R1. FAILS ON THE FIRST VERSION OF THE FIX, which graded the chain columns as
+    refused: Aurora DSQL cannot create a domain over tsvector or over an array, so the
+    column's type changes, and the converter wrote no NOT NULL for an inner domain's."""
+    row = _row()
+    assert row is not None and row.status is PrerequisiteStatus.WARN and row.required is False
+    assert _refused(row.detail) == _DIRECT_NOT_NULL
+    assert _nulled(row.detail) == _NULLABLE | _CHAIN_NOT_NULL
+    assert "That column-level loss is SILENT" in row.detail
+
+
+def test_evaluation_grades_as_step_3_does_after_the_domain_notes_type_change() -> None:
+    """K18b-R1. FAILS ON THE FIRST VERSION OF THE FIX: Evaluation said every write is refused
+    for d_u2_in, f_u3_in, h_u3_mid and r_uarr2_in, while Step 3 -- once the type changes, as the
+    domain note asks -- says they land NULL silently, which is what the target does."""
+    from dsql_migrator.core.assessor_postgres import PgCdcUncarryableColumnRule
+
+    (finding,) = PgCdcUncarryableColumnRule().evaluate(SourceInventory(tables=[_table()]))
+    after = _row(_retyped())
+    # Evaluation does not see an array of a domain (m_, n_, o_, p_, q_): the inventory records
+    # no element kind (a miss, never a false alarm).
+    seen = {c.column for c in uncarryable_columns_of(_table())}
+    assert _refused(finding.risk) == _refused(after.detail) & seen == {
+        "a_direct", "b_u1n", "e_u2_out", "i_u2_in_direct"}
+    assert _nulled(finding.risk) == _nulled(after.detail) & seen == {
+        "c_u1", "g_u2", "j_u3", "d_u2_in", "f_u3_in", "h_u3_mid", "r_uarr2_in"}
+    assert "That column-level loss is SILENT" in finding.risk
+
+
+def test_a_domain_aurora_dsql_can_create_keeps_its_chains_not_null() -> None:
+    """With no applied DDL, the converter keeps a domain Aurora DSQL can create, so a NOT NULL
+    anywhere in its chain is the target column's. No type CDC leaves out is such a base today;
+    a probe row stands in for one."""
+    table = TableDef(name=_TABLE, primary_key=["id"], columns=[
+        ColumnDef(name="id", mysql_type="bigint", nullable=False),
+        _domain("k_c2_in", "app.c2_in", "text", ("app.c1n",), not_null=True),
+    ])
+    row = _row(table=table, rows=[
+        (_TABLE, "k_c2_in", "app.c2_in", False, "tsvector", -1, False, False, False)])
+    assert _refused(row.detail) == {"k_c2_in"}
+    # ... and Evaluation's reading is the same one.
+    from dsql_migrator.core.prerequisites_postgres import _keeps_not_null_domain
+
+    assert _keeps_not_null_domain(table.columns[1]) is True
+    assert _keeps_not_null_domain(_table().columns[4]) is False  # d_u2_in, over tsvector
+
+
+def test_the_probe_still_reads_the_source_not_null_one_level() -> None:
+    """``nullable`` is the field Debezium marks required or optional: one level, as pgjdbc's
+    getColumns reads it. A chain over bit(n)[] whose NOT NULL is only on an inner domain is
+    optional there, so it does not stop the connector."""
+    _conn, facts = _probe(_ROWS + [
+        (_TABLE, "bits", "app.bits2", True, "bit", 3, False, False, False),
+    ])
+    found = {c.column: c for c in facts.cdc_uncarryable_columns[_TABLE]}
+    assert found["d_u2_in"].nullable is True and found["b_u1n"].nullable is False
+    assert connector_stopping_columns(list(found.values())) == []
+
+
+# -- 2. Step 3 judges the target by the applied DDL ----------------------------------------
+
+
+def test_a_type_kept_as_a_not_null_chain_in_the_applied_ddl_is_refused() -> None:
+    # FAILS WITHOUT THE FIX (no applied_ddl parameter; the source was read one level): the
+    # converter's DDL as written keeps each domain type, and a target column of a domain over
+    # a NOT NULL domain refuses the NULL a left-out column gets (as the exclusion rule B5
+    # judges it).
+    row = _row(_ddl())
+    assert _refused(row.detail) == _DIRECT_NOT_NULL | _CHAIN_NOT_NULL
+    assert _nulled(row.detail) == _NULLABLE
 
 
 def test_a_type_changed_from_a_not_null_domain_lands_null() -> None:
-    # The domain note's route for a domain Aurora DSQL cannot create: change the type (for
-    # example to text). With no NOT NULL in the DDL the column then takes NULL.
     row = _row(_ddl(d_u2_in="TEXT", f_u3_in="text", r_uarr2_in="JSONB"))
     assert {"d_u2_in", "f_u3_in", "r_uarr2_in"} <= _nulled(row.detail)
     assert not {"d_u2_in", "f_u3_in", "r_uarr2_in"} & _refused(row.detail)
-    # ... and with the NOT NULL kept in the DDL it is refused, as on the source.
+    # ... and with a NOT NULL in the DDL it is refused, as on the source.
     kept = _row(_ddl(d_u2_in="TEXT NOT NULL"))
     assert "d_u2_in" in _refused(kept.detail)
 
@@ -252,54 +296,143 @@ def test_dropping_the_not_null_from_the_target_ddl_clears_the_refusal() -> None:
     assert {"b_u1n", "i_u2_in_direct"} <= _refused(still.detail)
 
 
+def test_the_applied_ddls_default_decides_as_its_not_null_does() -> None:
+    """K18b-R3. FAILS ON THE FIRST VERSION OF THE FIX, which read NOT NULL from the applied
+    DDL but DEFAULT from the inventory. Schema Conversion drops a tsvector default and asks
+    for it to be re-added with the remodelled type; once it is, an insert CDC writes takes it."""
+    row = _row(_retyped(a_direct="TEXT NOT NULL DEFAULT ''"))
+    assert "a_direct" in _defaulted(row.detail) and "a_direct" not in _refused(row.detail)
+    # The reverse: an interval[] NOT NULL DEFAULT '{}' is written JSONB NOT NULL DEFAULT
+    # '[]'::jsonb; an edit that removes that DEFAULT has every write refused.
+    table = TableDef(name=_TABLE, primary_key=["id"], columns=[
+        ColumnDef(name="id", mysql_type="bigint", nullable=False),
+        ColumnDef(name="iv", mysql_type="interval[]", nullable=False,
+                  default="'{}'::interval[]"),
+    ])
+    rows = [(_TABLE, "iv", "interval[]", True, "interval", -1, True, False, False)]
+    as_written = 'CREATE TABLE "app"."t" ("id" BIGINT NOT NULL, ' \
+        '"iv" JSONB NOT NULL DEFAULT \'[]\'::jsonb, PRIMARY KEY ("id"))'
+    assert _defaulted(_row(as_written, table=table, rows=rows).detail) == {"iv"}
+    assert _defaulted(_row(table=table, rows=rows).detail) == {"iv"}
+    edited = as_written.replace(" DEFAULT '[]'::jsonb", "")
+    assert _refused(_row(edited, table=table, rows=rows).detail) == {"iv"}
+
+
 def test_a_column_the_applied_ddl_does_not_name_keeps_the_inventorys_rule() -> None:
     ddl = 'CREATE TABLE "app"."t" (\n  "id" BIGINT NOT NULL,\n  PRIMARY KEY ("id")\n)'
     assert _refused(_row(ddl).detail) == _refused(_row().detail)
     assert _refused(_row("not a create table").detail) == _refused(_row().detail)
 
 
-# -- 4. The route says what clears a domain's NOT NULL -------------------------------------
+@pytest.mark.parametrize("ddl", ["", None])
+def test_no_applied_ddl_is_the_inventorys_rule(ddl) -> None:
+    _conn, facts = _probe(_ROWS)
+    row = check_columns_replicable(_table(), _facts(
+        cdc_uncarryable_columns=facts.cdc_uncarryable_columns), applied_ddl=ddl or "")
+    assert _refused(row.detail) == _refused(_row().detail)
 
 
-def test_the_route_names_a_column_whose_domain_is_not_null() -> None:
-    # FAILS WITHOUT THE FIX: the only route was "drop the NOT NULL from the target DDL", and
-    # d_u2_in has none there: its NOT NULL is its domain's.
-    row = _row(_ddl(a_direct="TEXT", b_u1n="TEXT", e_u2_out="TEXT", f_u3_in="TEXT",
-                    h_u3_mid="TEXT", i_u2_in_direct="TEXT", p_arr2_in="JSONB",
-                    q_arr_c1n_nn="JSONB", r_uarr2_in="JSONB"))
+def test_a_table_with_no_uncarryable_column_does_not_read_its_applied_ddl(monkeypatch) -> None:
+    """K18b-R2. FAILS ON THE FIRST VERSION OF THE FIX: every selected table's applied DDL was
+    tokenized and parsed on every Run checks, though a clean table -- the norm -- returns no
+    row and drops the result."""
+    from dsql_migrator.core import converter
+
+    calls: list = []
+    real_columns, real_key = converter.parse_target_column_texts, converter.parse_target_primary_key
+
+    def _columns(ddl):
+        calls.append("columns")
+        return real_columns(ddl)
+
+    def _key(ddl, **kwargs):
+        calls.append("key")
+        return real_key(ddl, **kwargs)
+
+    monkeypatch.setattr(converter, "parse_target_column_texts", _columns)
+    monkeypatch.setattr(converter, "parse_target_primary_key", _key)
+    clean = TableDef(name="app.clean", primary_key=["id"],
+                     columns=[ColumnDef(name="id", mysql_type="bigint", nullable=False)])
+    ddl = 'CREATE TABLE "app"."clean" ("id" BIGINT NOT NULL, PRIMARY KEY ("id"))'
+    assert check_columns_replicable(
+        clean, _facts(cdc_uncarryable_columns={}), applied_ddl=ddl) is None
+    assert calls == []
+    # Nor when every such column is excluded.
+    _conn, facts = _probe(_ROWS[:1])
+    assert check_columns_replicable(
+        _table(), _facts(cdc_uncarryable_columns=facts.cdc_uncarryable_columns),
+        excluded=["a_direct"], applied_ddl=_ddl()) is None
+    assert calls == []
+    # A table that has one still reads it, through these readers.
+    assert _row(_ddl(), rows=_ROWS[:1]) is not None
+    assert calls == ["columns", "key"]
+
+
+# -- 3. The route says what clears a domain's NOT NULL -------------------------------------
+
+
+def test_the_route_for_a_column_refused_only_by_its_domain_says_change_its_type() -> None:
+    """K18b-R5. FAILS ON THE FIRST VERSION OF THE FIX, which opened with "drop the NOT NULL
+    from the target DDL" for a column with no NOT NULL there (its NOT NULL is its domain's),
+    and offered to exclude it, which the exclusion rule B5 refuses while its type is still
+    that domain."""
+    row = _row(_retyped(a_direct="TEXT", b_u1n="TEXT", e_u2_out="TEXT", q_arr_c1n_nn="JSONB",
+                        i_u2_in_direct="TEXT", d_u2_in="app.u2_in"))
     assert _refused(row.detail) == {"d_u2_in"}
     assert (
-        "drop the NOT NULL from the target DDL in Schema Conversion before applying, and "
-        "change the type of `d_u2_in` there too, because its domain is NOT NULL (the column "
-        "then lands NULL, as on a nullable one), "
+        "change the type of `d_u2_in` in the target DDL in Schema Conversion before applying, "
+        "because its domain is NOT NULL (the column then lands NULL, as on a nullable one), "
     ) in row.remediation
-    plain = _row(_ddl(d_u2_in="TEXT NOT NULL", e_u2_out="TEXT NOT NULL", f_u3_in="TEXT",
-                      h_u3_mid="TEXT", i_u2_in_direct="TEXT", b_u1n="TEXT",
-                      p_arr2_in="JSONB", r_uarr2_in="JSONB"))
-    assert _refused(plain.detail) == {"a_direct", "d_u2_in", "e_u2_out", "q_arr_c1n_nn"}
+    assert "drop the NOT NULL" not in row.remediation
+    assert "`d_u2_in` cannot be excluded while its type is its NOT NULL domain." in (
+        row.remediation)
+    # The other columns can still be excluded, so that route stays.
+    assert "exclude the column in Exclude tables & columns" in row.remediation
+
+
+def test_the_route_for_both_kinds_names_each() -> None:
+    row = _row(_ddl())
+    assert (
+        "drop the NOT NULL from the target DDL in Schema Conversion before applying, and "
+        "change the type of `b_u1n`, `d_u2_in`, `e_u2_out`, `f_u3_in`, `h_u3_mid`, "
+        "`i_u2_in_direct`, `p_arr2_in`, `r_uarr2_in` there too, because their domains are "
+        "NOT NULL (the column then lands NULL, as on a nullable one), "
+    ) in row.remediation
+    assert "cannot be excluded while their types are their NOT NULL domains." in (
+        row.remediation)
+    plain = _row(_retyped(d_u2_in="TEXT NOT NULL"))
+    assert _refused(plain.detail) == {"a_direct", "b_u1n", "d_u2_in", "e_u2_out",
+                                      "i_u2_in_direct", "q_arr_c1n_nn"}
     assert (
         "drop the NOT NULL from the target DDL in Schema Conversion before applying (the "
         "column then lands NULL, as on a nullable one), "
     ) in plain.remediation
-    assert "because its domain is NOT NULL" not in plain.remediation
-    many = _row()
-    assert "because their domains are NOT NULL" in many.remediation
+    assert "its domain is NOT NULL" not in plain.remediation
+    assert "cannot be excluded while" not in plain.remediation
+
+
+def test_the_exclude_route_is_not_offered_when_no_column_can_be_excluded() -> None:
+    table = TableDef(name=_TABLE, primary_key=["id"], columns=[
+        ColumnDef(name="id", mysql_type="bigint", nullable=False),
+        _COLUMNS[4].model_copy(),  # d_u2_in
+    ])
+    row = _row('CREATE TABLE "app"."t" ("id" BIGINT NOT NULL, "d_u2_in" app.u2_in, '
+               'PRIMARY KEY ("id"))', table=table, rows=_ROWS[3:4])
+    assert _refused(row.detail) == {"d_u2_in"}
+    assert "exclude the column in Exclude tables & columns" not in row.remediation
 
 
 def test_the_texts_are_unchanged_for_a_column_with_no_domain() -> None:
-    from dsql_migrator.core.prerequisites_postgres import (
-        UNCARRYABLE_COLUMN_ARRIVES_NULL,
-        UncarryableCdcColumn,
-    )
-
     detail, remediation = uncarryable_column_texts(
         [UncarryableCdcColumn("t", "tsvector", UNCARRYABLE_COLUMN_ARRIVES_NULL, nullable=False)]
     )
     assert "`t` (tsvector) is dropped from the change event but NOT NULL" in detail
     assert "because its domain" not in remediation
+    assert "drop the NOT NULL from the target DDL in Schema Conversion before applying (" in (
+        remediation)
 
 
-# -- 5. The applied DDL reaches the check --------------------------------------------------
+# -- 4. The applied DDL reaches the check --------------------------------------------------
 
 
 def test_the_checker_threads_the_applied_ddl_into_the_pg_column_replicable_row() -> None:
@@ -328,9 +461,10 @@ def test_the_checker_threads_the_applied_ddl_into_the_pg_column_replicable_row()
                   if r.check_id is PrerequisiteCheckId.COLUMN_REPLICABLE]
         return _refused(row.detail)
 
-    assert "d_u2_in" in refused()
+    assert "d_u2_in" not in refused()
+    assert "d_u2_in" in refused(applied_ddls={_TABLE: _ddl()})
     assert "d_u2_in" not in refused(applied_ddls={_TABLE: _ddl(d_u2_in="TEXT")})
-    assert "d_u2_in" in refused(applied_ddls={"app.other": _ddl(d_u2_in="TEXT")})
+    assert "d_u2_in" not in refused(applied_ddls={"app.other": _ddl()})
 
 
 def test_run_checks_passes_each_tables_applied_ddl(monkeypatch) -> None:
@@ -371,15 +505,7 @@ def test_run_checks_passes_each_tables_applied_ddl(monkeypatch) -> None:
     assert kwargs["applied_ddls"] == {"app.a": 'CREATE TABLE "app"."a" ("id" BIGINT)'}
 
 
-@pytest.mark.parametrize("ddl", ["", None])
-def test_no_applied_ddl_is_the_inventorys_rule(ddl) -> None:
-    _conn, facts = _probe(_ROWS)
-    row = check_columns_replicable(_table(), _facts(
-        cdc_uncarryable_columns=facts.cdc_uncarryable_columns), applied_ddl=ddl or "")
-    assert _refused(row.detail) == _refused(_row().detail)
-
-
-# -- 6. The manual -------------------------------------------------------------------------
+# -- 5. The manual -------------------------------------------------------------------------
 
 _MANUAL_LINE = {
     "en": "If the column is `NOT NULL` on Aurora DSQL with no default (in the target DDL, or "
