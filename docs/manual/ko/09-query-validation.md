@@ -36,7 +36,7 @@ Aurora DSQL이 지원하지 않는 `FOR SHARE`(`LOCK IN SHARE MODE`)와 `FOR NO 
 PostgreSQL의 `LOCK`), `DECLARE ... CURSOR`, advisory lock 호출(`pg_advisory_lock()`)은 작성된 그대로 두고
 대신 할 일과 함께 표시합니다. MySQL은 따옴표 없이 받지만 PostgreSQL이 예약한 이름(`user`, `end`, `offset`,
 `do` 등)은 따옴표로 감싸 소문자로 씁니다(`"user"` — 소스가 `user`로 쓴 컬럼에 Schema Conversion이 붙이는 이름).
-Evaluation을 실행했다면 Evaluation이 나열한 테이블의 컬럼은 소스의 표기 그대로 쓰고, 결과 컬럼은 쿼리가 붙인
+Evaluation을 실행했다면 Evaluation이 나열한 테이블과 그 컬럼은 소스의 표기 그대로 쓰고, 결과 컬럼은 쿼리가 붙인
 이름을 그대로 유지합니다(`SELECT user`는 `SELECT "User" AS user`가 됩니다). `AS` 뒤의 레이블은 작성된 그대로 둡니다.
 `SET time_zone = '+09:00'`은 `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE`이 됩니다(시간대 이름이면
 `SET TIME ZONE 'Asia/Seoul'`). 변환할 수 없는 것(가리키는 시간대를 Evaluation이 알아내지 못했을 때의 `SYSTEM`이나
@@ -62,14 +62,25 @@ MySQL의 비트 연산자(`^`, `|`, `&`, `<<`, `>>`, `~`)는 Aurora DSQL이 다�
 묶어, MySQL이 읽는 방식을 유지합니다(`2 * 3 ^ 1`은 `2 * (3 # 1)`이 됩니다). Aurora DSQL이 거부하는
 이어진 비교(`x = y < z`)나 더 큰 식 안의 `!`(`!x = y`)도 MySQL이 읽는 방식을 유지합니다: 안쪽의
 비교나 `!`를 괄호로 묶거나, 다른 피연산자가 숫자이면 정수로 캐스트합니다(Evaluation이 열의 타입을
-읽은 뒤에는 `x = y < z`가 `CAST(x = y AS INT) < z`가 됩니다).
-MySQL은 비트 연산을 부호 없는 64비트로, Aurora DSQL은 피연산자 자체의 부호 있는 타입으로 계산하므로,
-`~`, 음수 피연산자, 큰 시프트는 다른 수가 될 수 있습니다(`~0`은 MySQL에서 18446744073709551615,
-Aurora DSQL에서 -1). MySQL의 비트 값 리터럴이나 16진 리터럴(`b'101'`, `x'1F'`, `0x1F`)은 Aurora
+읽은 뒤에는 `x = y < z`가 `CAST(x = y AS INT) < z`가 됩니다). 그 전에는 타입을 모르는 값과 비교한
+비교식을 표시합니다.
+비트 연산은 MySQL처럼 64비트로 계산되도록 씁니다: `1 << 40`은 `CAST(1 AS BIGINT) << 40`이 되고,
+`BIGINT UNSIGNED`나 소수 피연산자는 `BIGINT`로 캐스트합니다. Aurora DSQL의 `BIGINT`는 부호가 있으므로
+최상위 비트가 켜진 결과는 음수가 됩니다(`~0`은 MySQL에서 18446744073709551615, Aurora DSQL에서 -1).
+그래서 `~`와 음수 피연산자는 MySQL의 수를 내는 식과 함께 표시합니다. 다음은 데이터에 따라 달라져
+표시하지 않으므로 직접 확인하세요: `|`, `^`, `>>`에 쓰인 음수가 든 컬럼, 컬럼 값을 최상위 비트까지
+밀어 올리는 시프트, 64 이상이 될 수 있는 컬럼을 시프트 횟수로 쓴 경우. MySQL의 비트 값 리터럴이나 16진 리터럴(`b'101'`, `x'1F'`, `0x1F`)은 Aurora
 DSQL이 거부하는 비트 문자열이 되므로, 대신 쓸 숫자나 `bytea` 문자열과 함께 표시합니다.
+`REGEXP_LIKE(s, p, 'i')`는 `s ~* p`가 되는데, 이 연산자는 A부터 Z까지의 글자만 대소문자를 무시합니다:
+다른 글자가 든 패턴은 표시하고, MySQL이 다른 글자를 접어서 맞추던 값(패턴 `strasse`에 대한
+`Straße`)은 더 이상 일치하지 않습니다.
 MySQL이 조건으로 검사하는 숫자(`WHERE qty`, `NOT qty` 또는 `!qty`, `qty AND …`, `qty IS TRUE`,
 `IF(qty, …)`)는 Evaluation이 컬럼 타입을 읽은 뒤에는 `qty <> 0`으로 씁니다. Aurora DSQL에서 boolean인 `TINYINT(1)` 컬럼은
-그대로 두고(Schema Conversion에서 타입을 바꿨다면 그 타입으로 읽습니다), 타입을 모르는 컬럼이나 숫자가 아닌 값(문자열, 날짜, JSON)은 대신 쓸 조건과 함께 표시합니다.
+그대로 두고(Schema Conversion에서 타입을 바꿨다면 그 타입으로 읽습니다), 타입을 모르는 컬럼이나 숫자가 아닌 값(문자열, 날짜, JSON)은 대신 쓸 조건과 함께 표시합니다. MySQL 5.7은 조건으로 홀로 쓰인
+소수를 반올림하지만(`WHERE v`는 0.4에서 거짓) MySQL 8.0과 Aurora DSQL은 그러지 않으므로, MySQL 5.7
+소스에서는 Evaluation을 실행한 뒤 그런 조건을 표시합니다.
+MySQL의 `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE EVENT`는 표시합니다.
+루틴이나 트리거는 PL/pgSQL로 다시 작성하고, 본문의 문은 여기에서 하나씩 변환하세요.
 이런 발견은 모두 **MANUAL**로 분류됩니다.
 애플리케이션 코드 전반의 안티패턴 스캔(단조 증가 키 — `AUTO_INCREMENT`,
 serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema-conversion.md)
@@ -93,7 +104,9 @@ serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema
 > 이어질 때(두 부분 사이에 `--` 주석이 있어도)에도 바뀌지 않고 복사되며(줄바꿈도 그대로 둡니다:
 > PostgreSQL은 이어진 부분도 같은 이스케이프 문자열로 읽습니다), 다음 줄로 이어진 일반 문자열과
 > `N'...'`·`B'...'`·`X'...'` 문자열은 PostgreSQL이 읽는 하나의 문자열(`'2024-01-'`와 `'01'`은
-> `'2024-01-01'`)이 됩니다. 달러 인용 문자열은 값이 같은 일반 따옴표 문자열이 됩니다. 비트
+> `'2024-01-01'`)이 됩니다. 루틴 본문 밖의 달러 인용 문자열은 값이 같은 일반 따옴표 문자열이 됩니다.
+> `CREATE FUNCTION`, `CREATE PROCEDURE`, `CREATE TRIGGER`는 쓴 그대로 두고, Aurora DSQL이 거부하는
+> 종류는 대신 할 일과 함께 표시합니다. 비트
 > 문자열(`B'...'`, `X'...'`)은 Aurora DSQL에 비트 타입이 없으므로 표시됩니다: 비트를
 > 텍스트(`'10101'`)나 숫자로 쓰세요. 유니코드 이스케이프 식별자(`U&"..."`)는 수동 검토로 표시되므로,
 > 이스케이프 대신 실제 문자로 이름을 적어 주세요.

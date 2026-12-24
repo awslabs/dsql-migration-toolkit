@@ -42,8 +42,8 @@ an advisory lock (`pg_advisory_lock()`), none of which Aurora DSQL has, are kept
 and flagged with what to do instead.
 A name MySQL takes unquoted but PostgreSQL reserves (`user`, `end`, `offset`, `do`, …) is
 quoted, in lower case (`"user"`, the name Schema Conversion gives a column the source spells
-`user`). Once Evaluation has run, a column of a table it lists is written as the source spells
-it, and a result column keeps the name the query gives it (`SELECT user` becomes
+`user`). Once Evaluation has run, a table it lists and a column of one are written as the
+source spells them, and a result column keeps the name the query gives it (`SELECT user` becomes
 `SELECT "User" AS user`). A label after `AS` stays as written.
 `SET time_zone = '+09:00'` becomes `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE` (a zone
 name: `SET TIME ZONE 'Asia/Seoul'`); one it cannot write (`SYSTEM` or `DEFAULT` when Evaluation
@@ -73,17 +73,30 @@ DSQL would read them otherwise, so they keep MySQL's reading (`2 * 3 ^ 1` become
 (`!x = y`), which Aurora DSQL refuses, keeps MySQL's reading too: the inner comparison or `!`
 is put in parentheses, or cast to an integer where the other operand is a number
 (`x = y < z` becomes `CAST(x = y AS INT) < z` once Evaluation has read the columns' types).
-MySQL computes bit operators in
-unsigned 64 bits and Aurora DSQL in the operands' own signed type, so `~`, a negative operand
-or a large shift can give another number (`~0` is 18446744073709551615 on MySQL, -1 on Aurora
-DSQL). A MySQL bit-value or hexadecimal literal (`b'101'`, `x'1F'`, `0x1F`) becomes a bit
+Before that, a comparison beside a value of unknown type is flagged.
+Bit operators are computed over 64 bits, as on MySQL: `1 << 40` becomes
+`CAST(1 AS BIGINT) << 40`, and a `BIGINT UNSIGNED` or fractional operand is cast to `BIGINT`.
+Aurora DSQL's `BIGINT` is signed, so a result with its top bit set is negative there (`~0` is
+18446744073709551615 on MySQL, -1 on Aurora DSQL): `~` and a negative operand are flagged with
+the expression that gives MySQL's number. Check these yourself, since they depend on the data
+and are not flagged: a column that holds negative numbers under `|`, `^` or `>>`, a shift that
+moves a column's value into the top bit, and a shift count from a column that can be 64 or
+more. A MySQL bit-value or hexadecimal literal (`b'101'`, `x'1F'`, `0x1F`) becomes a bit
 string, which Aurora DSQL refuses, so it is flagged with the number or the `bytea` string to
-write instead.
+write instead. `REGEXP_LIKE(s, p, 'i')` becomes `s ~* p`, which ignores case for the letters A to
+Z only: a pattern with any other letter is flagged, and a value MySQL matches by folding another
+letter (`Straße` for the pattern `strasse`) no longer matches.
 A number MySQL tests as a condition (`WHERE qty`, `NOT qty` or `!qty`, `qty AND …`,
 `qty IS TRUE`, `IF(qty, …)`) is written `qty <> 0` once Evaluation has read the column's type; a
 `TINYINT(1)` column, a boolean on Aurora DSQL, is left as it is (unless Schema Conversion
 changed its type: it is then read as that type), and a column of unknown type or a value
-that is not a number (a string, a date, JSON) is flagged with the test to write.
+that is not a number (a string, a date, JSON) is flagged with the test to write. MySQL 5.7 rounds
+a fraction that stands alone as the condition (`WHERE v` is false there for 0.4), which MySQL 8.0
+and Aurora DSQL do not, so on a MySQL 5.7 source such a condition is flagged once Evaluation has
+run.
+A MySQL `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE TRIGGER` or `CREATE EVENT` is flagged:
+write a routine or a trigger again in PL/pgSQL, and convert the statements of its body here one
+by one.
 Every such finding is classified **MANUAL**. For the broader application-code anti-pattern
 scan (monotonic keys — `AUTO_INCREMENT`, serial / `IDENTITY` — and unsupported functions) see
 [Chapter 2](02-evaluation-and-schema-conversion.md).
@@ -109,7 +122,9 @@ From either source, a `CREATE INDEX` is written `CREATE INDEX ASYNC`, the only f
 > kept: PostgreSQL reads the continued part as part of the same escape string); a plain,
 > `N'...'`, `B'...'` or `X'...'` string continued on the next line becomes the one string
 > PostgreSQL reads (`'2024-01-'` then `'01'` is `'2024-01-01'`), and a dollar-quoted string
-> becomes a plain quoted one with the same value. A bit string (`B'...'`, `X'...'`) is
+> outside a routine's body becomes a plain quoted one with the same value. A `CREATE FUNCTION`,
+> `CREATE PROCEDURE` or `CREATE TRIGGER` is kept as written, and one of a kind Aurora DSQL
+> refuses is flagged with what to do instead. A bit string (`B'...'`, `X'...'`) is
 > flagged, because Aurora DSQL has no bit type: write the bits as text (`'10101'`) or as the
 > number. A Unicode escape identifier (`U&"..."`) is flagged for manual review: write the name
 > with its characters instead.

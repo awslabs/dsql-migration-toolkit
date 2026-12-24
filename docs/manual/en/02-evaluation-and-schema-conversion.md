@@ -147,7 +147,7 @@ Work the list top-down by severity:
   data load (at cut over for a CDC migration). **Events**: move their schedule outside the
   database.
 - **Text compares differently** (`CI_COLLATION`): Aurora DSQL compares text by its bytes, so after a
-  case-insensitive MySQL collation `=`, `LIKE` and `UNIQUE` become case-sensitive.
+  case-insensitive MySQL collation `=`, `LIKE`, `REGEXP` and `UNIQUE` become case-sensitive.
 - A **dropped default**, or MySQL `ON UPDATE CURRENT_TIMESTAMP` (`DEFAULT_DROPPED`,
   `ON_UPDATE_TIMESTAMP`): have the application set the value.
 - On MySQL, `TINYINT(1)` becoming `boolean` (`TINYINT_BOOLEAN`) and zero or invalid dates
@@ -666,7 +666,7 @@ section.
 |---|---|
 | A value over Aurora DSQL's 1 MiB limit (`OVERSIZED_LOB`) | Check sizes before the load (step 2 of [How to use the report](#how-to-use-the-report)): Full Load quarantines a row with such a value, and CDC dead-letters it. |
 | A type Aurora DSQL lacks is changed (`PG_UNSUPPORTED_TYPE`, `ENUM_SET_TYPE`, `BIT_TYPE`, `YEAR_TYPE`, `SPATIAL_TYPE`, `PG_CHARACTER_LENGTH`) | The data migrates in a stand-in type (a PostgreSQL array as `jsonb`, an enum as `text` with a CHECK, `money` as `numeric(23,4)`, a MySQL spatial column as `bytea`): adapt the application to it. |
-| Text compares differently (`CI_COLLATION`, `PG_COLLATION_DROPPED`, `PG_DATABASE_COLLATION`) | Aurora DSQL compares text by its bytes (the `C` collation), and a source collation is not carried. After a MySQL case-insensitive one, `=`, `LIKE`, `ORDER BY` and `UNIQUE` become case-sensitive (`Bob` and `bob` are two values); after another PostgreSQL one, text sorts differently. Review those queries and keys. |
+| Text compares differently (`CI_COLLATION`, `PG_COLLATION_DROPPED`, `PG_DATABASE_COLLATION`) | Aurora DSQL compares text by its bytes (the `C` collation), and a source collation is not carried. After a MySQL case-insensitive one, `=`, `LIKE`, `ORDER BY` and `UNIQUE` become case-sensitive (`Bob` and `bob` are two values), and so do `REGEXP`, `RLIKE`, `REGEXP_REPLACE` and a `REGEXP_LIKE` with no match type; after another PostgreSQL one, text sorts differently. Review those queries and keys. |
 
 **Needs an application change before cut over** (Review needed)
 

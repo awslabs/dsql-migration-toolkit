@@ -147,7 +147,7 @@ Aurora DSQL でうまく動かすための助言です: 無視した場合に失
   マイグレーションならカットオーバー時に) 作成します。
   **イベント**: そのスケジュールをデータベースの外へ移します。
 - **テキストの比較が変わる** (`CI_COLLATION`): Aurora DSQL はテキストをバイトで比較するため、
-  大文字小文字を区別しない MySQL の照合順序では `=`、`LIKE`、`UNIQUE` が大文字小文字を区別するように
+  大文字小文字を区別しない MySQL の照合順序では `=`、`LIKE`、`REGEXP`、`UNIQUE` が大文字小文字を区別するように
   なります。
 - **破棄されたデフォルト**、または MySQL の `ON UPDATE CURRENT_TIMESTAMP` (`DEFAULT_DROPPED`、
   `ON_UPDATE_TIMESTAMP`): アプリケーションで値を設定します。
@@ -641,7 +641,7 @@ Evaluation が報告する検出結果をソースエンジン別にまとめた
 |---|---|
 | Aurora DSQL の 1 MiB の上限を超える値 (`OVERSIZED_LOB`) | ロードの前にサイズを確認してください ([レポートの活用方法](#レポートの活用方法) の手順 2): Full Load はそのような値を持つ行を隔離し、CDC はその行をデッドレターにします。 |
 | Aurora DSQL にない型が変更される (`PG_UNSUPPORTED_TYPE`、`ENUM_SET_TYPE`、`BIT_TYPE`、`YEAR_TYPE`、`SPATIAL_TYPE`、`PG_CHARACTER_LENGTH`) | データは代替型で移行されます (PostgreSQL の配列は `jsonb`、enum は CHECK 付きの `text`、`money` は `numeric(23,4)`、MySQL の空間列は `bytea`): アプリケーションをその型に合わせてください。 |
-| テキストの比較が変わる (`CI_COLLATION`、`PG_COLLATION_DROPPED`、`PG_DATABASE_COLLATION`) | Aurora DSQL はテキストをそのバイトで比較し (`C` 照合順序)、ソースの照合順序は引き継がれません。MySQL の大文字小文字を区別しない照合順序だった場合、`=`、`LIKE`、`ORDER BY`、`UNIQUE` は大文字小文字を区別するようになります (`Bob` と `bob` は 2 つの値になります)。PostgreSQL の別の照合順序だった場合は、テキストの並び順が変わります。それらのクエリとキーを確認してください。 |
+| テキストの比較が変わる (`CI_COLLATION`、`PG_COLLATION_DROPPED`、`PG_DATABASE_COLLATION`) | Aurora DSQL はテキストをそのバイトで比較し (`C` 照合順序)、ソースの照合順序は引き継がれません。MySQL の大文字小文字を区別しない照合順序だった場合、`=`、`LIKE`、`ORDER BY`、`UNIQUE` は大文字小文字を区別するようになります (`Bob` と `bob` は 2 つの値になります)。`REGEXP`、`RLIKE`、`REGEXP_REPLACE` と、一致タイプを指定しない `REGEXP_LIKE` も同じです。PostgreSQL の別の照合順序だった場合は、テキストの並び順が変わります。それらのクエリとキーを確認してください。 |
 
 **カットオーバー前にアプリケーションの変更が必要なもの** (Review needed)
 

@@ -943,8 +943,7 @@ def test_each_section_the_bullet_names_holds_its_change() -> None:
         _manual_section("06-limitations.md", "6.2")
     )
     section_9_1 = _manual_section("09-query-validation.md", "9.1")
-    for change in ("becomes one `SET` per setting", "MySQL computes bit operators in unsigned "
-                   "64 bits", "A bit string (`B'...'`, `X'...'`) is"):
+    for change in ("becomes one `SET` per setting", "Bit operators are computed over 64 bits", "A bit string (`B'...'`, `X'...'`) is"):
         assert change in section_9_1, change
     assert "in CDC only, which has none, it refuses to run while exclusions are in play" in (
         _manual_section("13-excluding-tables-and-columns.md", "13.6")
