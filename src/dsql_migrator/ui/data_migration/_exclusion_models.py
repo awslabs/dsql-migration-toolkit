@@ -444,6 +444,35 @@ def live_target_column_types_of(target_inventory) -> "Optional[dict[str, dict[st
     }
 
 
+def target_limit_types(
+    table,
+    applied_ddl: "Optional[str]",
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]",
+) -> "dict[str, str]":
+    """``{column: type}`` of ``table`` (a source ``TableDef``, or ``None``) that its columns'
+    per-value limits are judged by (core.prerequisites ``value_limit_type``): the applied
+    DDL's types, but a domain column the DDL gives its own domain (or no DDL says anything
+    about) has the type Aurora DSQL holds it as, when the target catalog has the table
+    (``live_column_types``, which reports a domain column by its base type). The tool does not
+    create domains, so that type can differ from the source's: a domain over varchar with no
+    length is best created over text. A type edited in the DDL wins. The one rule of the
+    prerequisite check and the exclusion popup, so they agree. Pure."""
+    from dsql_migrator.core.converter import parse_target_column_types
+    from dsql_migrator.core.pg_names import pg_stored_name
+
+    types = dict(parse_target_column_types(applied_ddl)) if applied_ddl else {}
+    schema, dot, name = str(getattr(table, "name", "")).partition(".")
+    held = (live_column_types or {}).get(pg_stored_name(schema) + dot + pg_stored_name(name))
+    for column in (getattr(table, "columns", None) or ()) if held else ():
+        if column.type_kind != "domain":
+            continue
+        if types.get(column.name, "") in ("", (column.mysql_type or "").strip().lower()):
+            live = held.get(pg_stored_name(column.name))
+            if live:
+                types[column.name] = live
+    return types
+
+
 def exclusion_context_for(
     migration_state,
     inventory,

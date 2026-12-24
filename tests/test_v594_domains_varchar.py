@@ -556,7 +556,8 @@ def test_the_oversized_lob_finding_grades_and_labels_a_domain_by_its_base_type()
 
     (dvc,) = _lob_findings(_dom("dvc", "app.dvc", "character varying"))
     assert dvc.note_kind is ConversionNoteKind.RECOMMENDATION
-    assert "dvc (app.dvc, a domain over character varying, limit 65,535 bytes)" in dvc.risk
+    assert ("dvc (app.dvc, a domain over character varying, limit 65,535 bytes, or 1 MiB if you "
+            "create the domain over text)") in dvc.risk
 
     (chain,) = _lob_findings(_chain("w", "app.work_email", "text", "app.email"))
     assert "w (app.work_email, a domain over app.email, itself a domain over text, limit " \
@@ -604,7 +605,8 @@ def test_the_schema_conversion_lob_note_gives_each_column_its_own_limit() -> Non
     result = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(_docs(*columns))
     (note,) = [w for w in result.warnings if "have no length limit" in w.message]
     assert note.message.startswith(
-        "Columns (dv (app.dv, a domain over character varying, limit 65,535 bytes), c (bpchar, "
+        "Columns (dv (app.dv, a domain over character varying, limit 65,535 bytes, or 1 MiB if "
+        "you create the domain over text), c (bpchar, "
         "limit 4,096 bytes), v (character varying, created as text, limit 1 MiB), body "
         "(app.big_text, a domain over text, limit 1 MiB)) have no length limit, so a value can "
         "exceed Aurora DSQL's per-value limit for its type."
@@ -1174,7 +1176,8 @@ def test_the_oversized_lob_finding_gives_a_bare_varchar_texts_limit() -> None:
     assert "notes (character varying, created as text, limit 1 MiB)" in finding.risk, \
         finding.risk
     assert "slug (varchar, created as text, limit 1 MiB)" in finding.risk
-    assert "dvc (app.dvc, a domain over character varying, limit 65,535 bytes)" in finding.risk
+    assert ("dvc (app.dvc, a domain over character varying, limit 65,535 bytes, or 1 MiB if you "
+            "create the domain over text)") in finding.risk
     assert "For dvc, notes, slug the limit applies to the COMPRESSED size" \
         in finding.recommendation
 

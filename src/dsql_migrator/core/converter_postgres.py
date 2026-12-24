@@ -1108,6 +1108,13 @@ def _pg_type_schema(name: str) -> Optional[str]:
     return name[:cut] if cut > 0 else None
 
 
+def pg_domain_base_to_create(base_type: Optional[str]) -> Optional[str]:
+    """The base type to create a domain on Aurora DSQL with: its own, or ``text`` for a
+    ``character varying`` with no length, as such a column is created
+    (:func:`pg_is_unbounded_varchar`: the same values, and more room for a long one). Pure."""
+    return "text" if base_type and pg_is_unbounded_varchar(base_type) else base_type
+
+
 def _pg_domain_create_how(
     pg_type: str, base_type: Optional[str], *, inner_domains: "Sequence[str]" = ()
 ) -> str:
@@ -1117,18 +1124,26 @@ def _pg_domain_create_how(
     it with the tables (``CREATE SCHEMA IF NOT EXISTS``), so the CREATE DOMAIN alone fails
     there (3F000). ``base_type`` ``None``: written ``<base type>``. A domain over a domain
     (``inner_domains``, innermost first) is created inner first: each schema the chain uses,
-    in order, then each domain over the one below it, starting ``inner first, ``. Pure."""
+    in order, then each domain over the one below it, starting ``inner first, ``. A base of
+    ``character varying`` with no length is written ``text``, with the reason. Pure."""
     chain = [*inner_domains, pg_type]
+    base = pg_domain_base_to_create(base_type)
+    why = (
+        f" (text instead of {base_type}: on Aurora DSQL a varchar value holds at most 65,535 "
+        "bytes, a text one 1 MiB)"
+        if base != base_type
+        else ""
+    )
     create = "; ".join(
         f"CREATE DOMAIN {name} AS {over} CHECK (...)"
-        for name, over in zip(chain, [base_type or "<base type>", *inner_domains])
+        for name, over in zip(chain, [base or "<base type>", *inner_domains])
     )
     schemas = list(dict.fromkeys(name for name in map(_pg_type_schema, chain) if name))
     first = "inner first, " if inner_domains else ""
     if not schemas:
         return (
             f"{first}with its definition from the source (psql's \\dD+ shows it), for "
-            f"example {create}"
+            f"example {create}{why}"
         )
     return (
         f"{first}with its definition from the source (psql's \\dD+ shows it), in its schema, "
@@ -1136,6 +1151,7 @@ def _pg_domain_create_how(
         "example "
         + "".join(f"CREATE SCHEMA IF NOT EXISTS {schema}; " for schema in schemas)
         + create
+        + why
     )
 
 
@@ -1152,7 +1168,8 @@ def _pg_domain_note(
             "CREATE DOMAIN, so this column can keep its type -- but the domains do not exist "
             "on the target yet and the converter does not create them, so the CREATE TABLE "
             f"would be rejected as-is. Create each domain on Aurora DSQL before you apply, "
-            f"{how}. Or replace the column's type with {base_type or '<base type>'}, the type "
+            f"{how}. Or replace the column's type with "
+            f"{pg_domain_base_to_create(base_type) or '<base type>'}, the type "
             "they are built on, and re-add their CHECKs on the column."
         )
     return (
@@ -1345,6 +1362,20 @@ def pg_value_limit_type(column: ColumnDef) -> str:
     if column.type_kind == "domain" and column.base_type:
         return column.base_type
     return _ddl_column_type(column.mysql_type)
+
+
+def pg_value_limit_text(column: ColumnDef) -> str:
+    """The Aurora DSQL per-value limit of a PostgreSQL-source column, as Evaluation and the
+    conversion note print it (:func:`pg_value_limit_type`'s). A domain over a ``character
+    varying`` with no length has two: which one depends on the base the domain is created
+    with on Aurora DSQL, and the notes say to use text (:func:`_pg_domain_create_how`).
+    Pure."""
+    from dsql_migrator.core.prerequisites import _format_limit, dsql_value_limit_bytes
+
+    limit = _format_limit(dsql_value_limit_bytes(pg_value_limit_type(column)))
+    if column.type_kind == "domain" and pg_is_unbounded_varchar(column.base_type or ""):
+        return f"{limit}, or 1 MiB if you create the domain over text"
+    return limit
 
 
 def pg_domain_base_clause(column: ColumnDef) -> str:

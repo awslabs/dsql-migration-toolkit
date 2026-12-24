@@ -278,6 +278,7 @@ from dsql_migrator.ui.data_migration._models import (
     ExclusionInputs,
     live_target_columns_of,
     live_target_column_types_of,
+    target_limit_types,
     cdc_pre_load_table_list_warning,
     cdc_pre_load_topic_name_warning,
     cdc_pre_load_network_type_warning,
@@ -1355,15 +1356,18 @@ def build_data_migration_screen(
                 # overlay column nullable with no DEFAULT before the first write.
                 _prereq_overlay = overlay_lob_exclusions(migration_state, inventory)
                 # Each candidate's TARGET type from the applied DDL, so the size check's
-                # limit is the one the exclusion popup shows (an edit can remap a type).
-                from dsql_migrator.core.converter import parse_target_column_types
-
+                # limit is the one the exclusion popup shows (an edit can remap a type), and a
+                # domain's from the type Aurora DSQL holds it as.
                 _applied_now = migration_state.applied_conversions()[0]
+                _live_types = migration_state.live_target_column_types()
                 _prereq_limit_types = {
-                    name: parse_target_column_types(
-                        getattr(_applied_now.get(name), "target_ddl", None) or "")
-                    for name in _prereq_lob_columns
-                    if getattr(_applied_now.get(name), "target_ddl", None)
+                    table.name: target_limit_types(
+                        table,
+                        getattr(_applied_now.get(table.name), "target_ddl", None),
+                        _live_types,
+                    )
+                    for table in tables
+                    if table.name in _prereq_lob_columns
                 }
                 # Each table's applied DDL: whether Aurora DSQL refuses a column CDC leaves out
                 # of its change events is the target's NULL rule (PostgreSQL CDC).

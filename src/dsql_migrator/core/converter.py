@@ -6163,9 +6163,8 @@ def _pg_oversized_lob_warning(table: TableDef) -> Optional[ConversionWarning]:
         pg_domain_base_clause,
         pg_is_unbounded_varchar,
         pg_storage_type,
-        pg_value_limit_type,
+        pg_value_limit_text,
     )
-    from dsql_migrator.core.prerequisites import _format_limit, dsql_value_limit_bytes
 
     def _label(column: ColumnDef) -> str:
         if column.type_kind == "domain" and column.base_type:
@@ -6174,8 +6173,7 @@ def _pg_oversized_lob_warning(table: TableDef) -> Optional[ConversionWarning]:
             label = f"{column.mysql_type}, created as text"
         else:
             label = column.mysql_type
-        limit = _format_limit(dsql_value_limit_bytes(pg_value_limit_type(column)))
-        return f"{column.name} ({label}, limit {limit})"
+        return f"{column.name} ({label}, limit {pg_value_limit_text(column)})"
 
     at_risk = set(pg_oversized_lob_column_names(table))
     columns = [_label(column) for column in table.columns if column.name in at_risk]

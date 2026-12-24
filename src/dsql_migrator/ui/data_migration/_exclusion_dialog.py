@@ -865,18 +865,19 @@ def _lob_candidates_open(ctx: ExclusionDialogContext, inventory, resolution, app
 def _current_value_limit(inventory, inputs, table: str, column: str, *, tables=None) -> int:
     """The per-value limit (bytes) of ``table.column`` now: its applied target type's,
     else its source type's (a domain's base type's, also when the applied DDL names the
-    domain) -- the limit lob_rows shows. ``tables``: a prebuilt
+    domain: the one Aurora DSQL holds it as, when known, ``target_limit_types``) -- the limit
+    lob_rows shows. ``tables``: a prebuilt
     ``{name: TableDef}`` map (a caller looking up many columns builds it once)."""
-    from dsql_migrator.core.converter import parse_target_column_types
     from dsql_migrator.core.prerequisites import dsql_value_limit_bytes, value_limit_type
+    from dsql_migrator.ui.data_migration._models import target_limit_types
 
     if tables is None:
         tables = {t.name: t for t in getattr(inventory, "tables", None) or ()}
     tdef = tables.get(table)
     col = next((c for c in tdef.columns if c.name == column), None) if tdef else None
     ddl = getattr((getattr(inputs, "applied", None) or {}).get(table), "target_ddl", None) or ""
-    target = parse_target_column_types(ddl).get(column, "") if ddl else ""
-    return dsql_value_limit_bytes(value_limit_type(col, target))
+    types = target_limit_types(tdef, ddl, getattr(inputs, "live_column_types", None))
+    return dsql_value_limit_bytes(value_limit_type(col, types.get(column, "")))
 
 
 def _verdict_for_limit(entry, limit_bytes: int):
@@ -923,7 +924,10 @@ def lob_rows(ctx: ExclusionDialogContext, inventory, inputs, resolution) -> "lis
         dsql_value_limit_is_compressed,
         value_limit_type,
     )
-    from dsql_migrator.ui.data_migration._models import exclusion_context_for
+    from dsql_migrator.ui.data_migration._models import (
+        exclusion_context_for,
+        target_limit_types,
+    )
 
     source_type = session_source_type(ctx.session)
     open_candidates = _lob_candidates_open(ctx, inventory, resolution, inputs.applied)
@@ -942,6 +946,9 @@ def lob_rows(ctx: ExclusionDialogContext, inventory, inputs, resolution) -> "lis
         table = tables.get(candidate.table)
         ddl = getattr((inputs.applied or {}).get(candidate.table), "target_ddl", None) or ""
         target_types = parse_target_column_types(ddl) if ddl else {}
+        limit_types = target_limit_types(
+            table, ddl, getattr(inputs, "live_column_types", None)
+        )
         for name in candidate.columns:
             column = next((c for c in table.columns if c.name == name), None) if table else None
             source = (getattr(column, "mysql_type", "") or "").strip()
@@ -950,7 +957,7 @@ def lob_rows(ctx: ExclusionDialogContext, inventory, inputs, resolution) -> "lis
             stored = (pg_storage_type(column) or "").strip() if column is not None else ""
             base = stored.lower().split("(")[0].strip()
             target = target_types.get(name, "")
-            limit_type = value_limit_type(column, target)
+            limit_type = value_limit_type(column, limit_types.get(name, ""))
             limit_bytes = dsql_value_limit_bytes(limit_type)
             limit = _format_limit(limit_bytes)
             # A verdict measured against another limit (the target type was edited since)

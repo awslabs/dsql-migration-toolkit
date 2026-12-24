@@ -410,6 +410,8 @@ def test_the_schema_conversion_lob_note_gives_each_column_its_limit() -> None:
     result = SchemaConverter(source_type=SourceType.POSTGRES).convert_table(table)
     (warning,) = [w for w in result.warnings if "have no length limit" in w.message]
     assert "code (bpchar, limit 4,096 bytes)" in warning.message, warning.message
-    assert "note (app.note, a domain over character varying, limit 65,535 bytes)" \
+    assert ("note (app.note, a domain over character varying, limit 65,535 bytes, or 1 MiB if you "
+            "create the domain over text)") \
         in warning.message, warning.message
-    assert "1 MiB" not in warning.message.split(" (For json/jsonb", 1)[0], warning.message
+    # The only 1 MiB is the domain's other limit (v0.1.602), not a flat figure for all.
+    assert warning.message.split(" (For json/jsonb", 1)[0].count("1 MiB") == 1, warning.message

@@ -57,6 +57,7 @@ from dsql_migrator.ui.data_migration._exclusion_models import (  # noqa: F401
     ExclusionInputs,
     live_target_columns_of,
     live_target_column_types_of,
+    target_limit_types,
     exclusion_context_for,
     effective_lob_exclusions,
     RestoredExclusionFacts,
