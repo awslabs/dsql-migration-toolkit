@@ -1156,6 +1156,9 @@ def _run_retry(monkeypatch, migrator, *, retry=("app.a", "app.c"), additions=("a
 
     monkeypatch.setattr(engine, "pending_foreign_key_count", lambda *_a, **_k: 0)
     monkeypatch.setattr(engine, "_log_identity_sequence_sync", lambda *_a, **_k: {})
+    # A retry with a target reads the target's triggers on the tables it reloads, over a
+    # real DsqlConnector: none here (tests/test_v601_retry_trigger_line.py covers the read).
+    monkeypatch.setattr(engine, "target_triggers", lambda names, **_k: {})
     lines: list = []
     real_log = engine.log_activity
 

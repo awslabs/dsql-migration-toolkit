@@ -677,6 +677,9 @@ def _index_only_rig(monkeypatch, *, reader):
     prior = [ChunkState(chunk_id=A, status="DONE", rows_loaded=1),
              ChunkState(chunk_id=B, status="DONE", rows_loaded=1, indexes_pending=True)]
     monkeypatch.setenv("DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM", "1")
+    # A retry that reloads a table reads the target's triggers on it, over a real
+    # DsqlConnector: none here (tests/test_v601_retry_trigger_line.py covers the read).
+    monkeypatch.setattr(engine, "target_triggers", lambda names, **_k: {})
     return migrator, tables, prior, events, loads
 
 
