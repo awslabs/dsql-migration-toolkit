@@ -40,7 +40,8 @@ What it does:
   after a stored program's body; one in a body is the program's, and is left as written (see
   :func:`_split_settings`).
 - **Chained transactions:** a chained ``COMMIT`` / ``ROLLBACK`` (``AND CHAIN``), which Aurora
-  DSQL refuses, is written as two statements, ``COMMIT; BEGIN`` / ``ROLLBACK; BEGIN`` (see
+  DSQL refuses, is written as two statements, ``COMMIT; BEGIN`` / ``ROLLBACK; BEGIN``, also
+  after a stored program's body; one in a body is the program's, and is left as written (see
   :func:`_rewrite_transaction_chains`).
 - **Row locks** (Requirement 4.2): Aurora DSQL runs ``SELECT ... FOR UPDATE`` (with
   any WHERE clause, across joins) and ``FOR KEY SHARE`` but takes no locks: it checks
@@ -4020,43 +4021,53 @@ def _rewrite_transaction_chains(
     PostgreSQL end the transaction and start a new one. ``AND NO CHAIN`` and MySQL's ``NO
     RELEASE`` change nothing and are left out; MySQL's ``RELEASE``, which also closes the
     connection, is left out with a MANUAL note (CODE_CONNECTION_RELEASE). A ``ROLLBACK TO`` a
-    savepoint is never chained.
+    savepoint is never chained. Also one after a stored program's body, which sqlglot may read
+    into the program (:func:`_flat_statements`); one in a body, or after a body whose end the
+    converter could not tell, is the program's (:func:`_in_stored_program`), and is left as it
+    is.
 
     Returns the tree (a single statement that becomes two is a block), the notes, and the
     place (as :func:`_statements` counts it in the input) of each statement a BEGIN now
     follows, so a later statement's place can be moved past it. Before the time zone's
     rewrite, so a SET after the new BEGIN is read as inside its transaction."""
-    statements = list(tree.expressions) if isinstance(tree, exp.Block) else [tree]
-    written: list[exp.Expression] = []
     chained: list[int] = []
     notes: list[str] = []
-    place = 0
-    for statement in statements:
-        written.append(statement)
-        if isinstance(statement, (exp.Commit, exp.Rollback)) and not statement.args.get(
-            "savepoint"
+    # Each place as _statements counts it: not an empty statement (``;;``) or a comment
+    # between two ';' (_flat_statements leaves both out).
+    for place, statement in enumerate(_flat_statements(tree)):
+        if (
+            not isinstance(statement, (exp.Commit, exp.Rollback))
+            or statement.args.get("savepoint")
+            or (statement is not tree and not isinstance(statement.parent, exp.Block))
+            or _in_stored_program(statement)
         ):
-            statement.set("chain", None)
-            if statement.meta.pop(_RELEASE, False):
-                notes.append(_RELEASE_NOTE)
-            if statement.meta.pop(_CHAIN, False):
-                written.append(exp.Transaction())
-                chained.append(place)
-        # Not an empty statement (``;;``, None in the block) or a comment between two ';'
-        # (a Semicolon): _statements counts neither.
-        if statement is not None and not isinstance(statement, exp.Semicolon):
-            place += 1
+            continue
+        statement.set("chain", None)
+        if statement.meta.pop(_RELEASE, False):
+            notes.append(_RELEASE_NOTE)
+        if not statement.meta.pop(_CHAIN, False):
+            continue
+        begin = exp.Transaction()
+        # Where the SQL places the statement, which the time zone's rewrite reads.
+        begin.meta.update(
+            (key, statement.meta[key])
+            for key in (_STATEMENT_AT, _STATEMENT_PLACE)
+            if key in statement.meta
+        )
+        chained.append(place)
+        if statement is tree:
+            tree = exp.Block(expressions=[statement, begin])
+            continue
+        # In its block: the input's, or the body sqlglot read it into after the program's END.
+        block = statement.parent
+        at = next(index for index, node in enumerate(block.expressions) if node is statement)
+        block.set("expressions", [*block.expressions[:at + 1], begin, *block.expressions[at + 1:]])
     warnings = [
         QueryWarning(
             code=CODE_CONNECTION_RELEASE, classification=Classification.MANUAL, message=note
         )
         for note in dict.fromkeys(notes)
     ]
-    if chained:
-        if isinstance(tree, exp.Block):
-            tree.set("expressions", written)
-        else:
-            tree = exp.Block(expressions=written)
     return tree, warnings, chained
 
 
@@ -4162,12 +4173,14 @@ def _split_settings(tree: exp.Expression) -> "tuple[exp.Expression, list[int]]":
 def _in_transaction(tree: exp.Expression) -> "set[int]":
     """The ids of a block's statements that run in a transaction the block opens: after a
     ``BEGIN`` / ``START TRANSACTION``, before the ``COMMIT`` or ``ROLLBACK`` that ends it (a
-    ``ROLLBACK TO`` a savepoint does not)."""
+    ``ROLLBACK TO`` a savepoint does not). Also the statements after a stored program's body,
+    which sqlglot may read into the program (:func:`_flat_statements`); not the body's, which
+    run when the program runs (:func:`_in_stored_program`)."""
     inside: set[int] = set()
-    if not isinstance(tree, exp.Block):
-        return inside
     open_ = False
-    for statement in tree.expressions:
+    for statement in _flat_statements(tree):
+        if _in_stored_program(statement):
+            continue
         if isinstance(statement, exp.Transaction):
             open_ = True
         elif isinstance(statement, (exp.Commit, exp.Rollback)) and not statement.args.get(
@@ -6269,8 +6282,9 @@ def _create_index_statements(
 
 
 def _mark_statement_places(tree: exp.Expression, sql: str, read: Any, *, mysql: bool) -> None:
-    """Each CREATE, command and SET statement of ``tree``, read from ``sql``, marked with its
-    place (``_STATEMENT_PLACE``, :func:`_span_places`), by where the parser read it
+    """Each CREATE, command, SET and transaction statement (BEGIN, COMMIT, ROLLBACK) of
+    ``tree``, read from ``sql``, marked with its place (``_STATEMENT_PLACE``,
+    :func:`_span_places`), by where the parser read it
     (``_STATEMENT_AT``). sqlglot puts a stored program body's statements in the program
     (a MySQL procedure's, and the statements after its END too) or after it (a program it read
     only as written), so the place comes from the SQL, not the tree. SQL that defines no
@@ -6284,7 +6298,9 @@ def _mark_statement_places(tree: exp.Expression, sql: str, read: Any, *, mysql: 
     if all(place == _TOP for _start, _end, place in places):
         return
     starts = [tokens[start].start for start, _end, _place in places]
-    for node in tree.find_all(exp.Create, exp.Command, exp.Set):
+    for node in tree.find_all(
+        exp.Create, exp.Command, exp.Set, exp.Transaction, exp.Commit, exp.Rollback
+    ):
         at = node.meta.get(_STATEMENT_AT)
         if isinstance(at, int):
             node.meta[_STATEMENT_PLACE] = places[max(bisect_right(starts, at) - 1, 0)][2]

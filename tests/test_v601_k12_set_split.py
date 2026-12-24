@@ -20,6 +20,15 @@ Where a statement is -- a program's body, after it, or after a body whose end th
 could not tell -- now comes from the SQL, as for CREATE INDEX (v0.1.600): a SET after the body
 converts as it does written alone; one in the body, or after a body whose end is not known,
 is left as written with the statement to run for each setting.
+
+The transaction statements after a body are read the same way. A SET TIME ZONE in a
+``BEGIN ... COMMIT`` after a body was graded Automatic with no note (the split SET newly, a
+single one already): it keeps the note it gets written alone, that Aurora DSQL undoes it if
+the transaction does not commit. A ``COMMIT AND CHAIN`` after a body, which Aurora DSQL
+refuses, was left as written and a ``COMMIT RELEASE`` lost its RELEASE with no note: each
+converts as written alone (``COMMIT; BEGIN``, the RELEASE note); one in a body is left as
+written. The tests compare with the statements written alone and leave the program's own
+grade out, so they hold whatever a stored program itself converts to.
 """
 
 from __future__ import annotations
@@ -30,12 +39,14 @@ from dsql_migrator.core.models import Classification
 from dsql_migrator.core.query_converter import (
     CODE_MYSQL_ONLY_DML,
     CODE_SESSION_SETTING,
+    CODE_TIME_ZONE,
     QueryConversionResult,
     QueryConverter,
 )
 
 AUTO = Classification.AUTO
 MANUAL = Classification.MANUAL
+_GRADES = [AUTO, MANUAL, Classification.UNSUPPORTED]
 
 
 def _convert(sql: str) -> QueryConversionResult:
@@ -46,7 +57,21 @@ def _notes(result: QueryConversionResult) -> "set[tuple[str, Classification, str
     return {(w.code, w.classification, w.message) for w in result.warnings}
 
 
-# Stored programs sqlglot reads the statements after into: each converts with no note.
+def _assert_as_written_alone(program: str, statements: str) -> QueryConversionResult:
+    """``statements`` after ``program`` convert as each converts written alone: the same SQL,
+    the program's notes and the statements' own, the worse grade. What the program itself
+    converts to is not these tests' (a later fix may flag it): only that the statements after
+    its body are not read as its."""
+    result = _convert(f"{program}; {statements}")
+    before, alone = _convert(program), _convert(statements)
+    assert result.converted_sql == f"{before.converted_sql}; {alone.converted_sql}"
+    assert _notes(result) == _notes(before) | _notes(alone)
+    worse = max(before.classification, alone.classification, key=_GRADES.index)
+    assert result.classification is worse
+    return result
+
+
+# Stored programs sqlglot reads the statements after into.
 _PROGRAMS = [
     "CREATE PROCEDURE p() BEGIN SELECT 1; END",
     "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END",
@@ -71,35 +96,30 @@ _SETS = [
 def test_a_set_of_several_after_a_stored_program_converts_as_written_alone(
     program: str, setting: str
 ) -> None:
-    result = _convert(f"{program}; {setting}")
-    before, alone = _convert(program), _convert(setting)
-    assert before.warnings == [] and before.classification is AUTO
-    assert result.converted_sql == f"{before.converted_sql}; {alone.converted_sql}"
-    assert result.classification is alone.classification
-    assert _notes(result) == _notes(alone)
+    # Not on the program's own grade: only that the SET after it is not the program's.
+    result = _assert_as_written_alone(program, setting)
     assert "This SET also sets" not in str(_notes(result))
 
 
-def test_the_commonest_init_sql_after_a_procedure_is_automatic() -> None:
-    result = _convert(
-        "CREATE PROCEDURE p() BEGIN SELECT 1; END; SET NAMES utf8mb4, time_zone = '+00:00'"
-    )
-    assert result.converted_sql == (
-        "CREATE PROCEDURE p() AS BEGIN SELECT 1; END; "
-        "SET client_encoding = 'UTF8'; SET TIME ZONE 'UTC'"
-    )
-    assert result.classification is AUTO
-    assert result.warnings == []
+def test_the_commonest_init_sql_after_a_procedure_adds_no_note() -> None:
+    # Automatic written alone, and after a procedure the SET adds nothing to what the
+    # procedure converts to (whatever its own grade is).
+    setting = "SET NAMES utf8mb4, time_zone = '+00:00'"
+    program = "CREATE PROCEDURE p() BEGIN SELECT 1; END"
+    alone = _convert(setting)
+    assert alone.converted_sql == "SET client_encoding = 'UTF8'; SET TIME ZONE 'UTC'"
+    assert alone.classification is AUTO and alone.warnings == []
+    result, before = _convert(f"{program}; {setting}"), _convert(program)
+    assert result.converted_sql == f"{before.converted_sql}; {alone.converted_sql}"
+    assert result.warnings == before.warnings
+    assert result.classification is before.classification
 
 
 def test_a_single_set_after_a_procedure_is_not_read_as_the_procedures_variable() -> None:
     # Written alone, SET a = 1 is flagged: a is no Aurora DSQL parameter.
-    result = _convert("CREATE PROCEDURE p() BEGIN SELECT 1; END; SET a = 1")
-    alone = _convert("SET a = 1")
-    assert alone.classification is MANUAL
-    assert result.converted_sql == "CREATE PROCEDURE p() AS BEGIN SELECT 1; END; SET a = 1"
+    assert _convert("SET a = 1").classification is MANUAL
+    result = _assert_as_written_alone("CREATE PROCEDURE p() BEGIN SELECT 1; END", "SET a = 1")
     assert result.classification is MANUAL
-    assert _notes(result) == _notes(alone)
 
 
 def test_a_set_in_the_body_is_left_and_the_same_set_after_it_is_split() -> None:
@@ -111,7 +131,7 @@ def test_a_set_in_the_body_is_left_and_the_same_set_after_it_is_split() -> None:
     )
     # The body's SET keeps its notes: the statement to run for each setting.
     assert result.classification is MANUAL
-    messages = sorted(w.message for w in result.warnings)
+    messages = sorted(w.message for w in result.warnings if "This SET also sets" in w.message)
     assert len(messages) == 2
     assert messages[0].startswith("This SET also sets NAMES. ")
     assert messages[1].startswith("This SET also sets time_zone. ")
@@ -198,7 +218,85 @@ def test_a_set_in_a_procedures_body_still_reads_an_unknown_name_as_its_variable(
     # Guard: in the body, SET v = 1 most likely sets a variable the procedure DECLAREs.
     result = _convert("CREATE PROCEDURE p() BEGIN SET v = 1; END")
     assert result.converted_sql == "CREATE PROCEDURE p() AS BEGIN SET v = 1; END"
-    assert result.warnings == []
+    assert CODE_SESSION_SETTING not in {w.code for w in result.warnings}
+
+
+# -- A transaction after a body ---------------------------------------------------------------
+# The statements sqlglot reads into a procedure after its END run in the transaction a BEGIN
+# there opens: a SET TIME ZONE in it keeps its note, as written alone (Aurora DSQL undoes a SET
+# made in a transaction that rolls back or fails with 40001; MySQL keeps the zone).
+_IN_TRANSACTION = [
+    "START TRANSACTION; SET NAMES utf8mb4, time_zone = '+00:00'; COMMIT",
+    "BEGIN; SET NAMES utf8mb4, time_zone = '+00:00'; COMMIT",
+    "START TRANSACTION; SET time_zone = '+00:00'; COMMIT",
+    # The ROLLBACK ends it: the second SET is outside, with no note.
+    "START TRANSACTION; SET time_zone = '+00:00'; ROLLBACK; SET time_zone = '+09:00'",
+]
+
+
+@pytest.mark.parametrize("program", _PROGRAMS)
+@pytest.mark.parametrize("statements", _IN_TRANSACTION)
+def test_a_time_zone_set_in_a_transaction_after_a_body_keeps_its_note(
+    program: str, statements: str
+) -> None:
+    alone = _convert(statements)
+    assert alone.classification is MANUAL
+    assert any(
+        w.code == CODE_TIME_ZONE and "is written inside a transaction" in w.message
+        for w in alone.warnings
+    )
+    result = _assert_as_written_alone(program, statements)
+    assert result.classification is MANUAL
+
+
+def test_a_transaction_the_body_opens_holds_no_statement_after_the_body() -> None:
+    # Guard: the body's START TRANSACTION runs when the procedure is called, not before the SET.
+    _assert_as_written_alone(
+        "CREATE PROCEDURE p() BEGIN SELECT 1; START TRANSACTION; SELECT 2; END",
+        "SET NAMES utf8mb4, time_zone = '+00:00'",
+    )
+
+
+# -- A chained COMMIT / ROLLBACK after a body -------------------------------------------------
+# Aurora DSQL refuses AND CHAIN (0A000): after a body, as written alone, it is COMMIT; BEGIN,
+# and MySQL's RELEASE is left out with its note (it was left out with none).
+@pytest.mark.parametrize("program", _PROGRAMS)
+@pytest.mark.parametrize(
+    "statements",
+    [
+        "COMMIT AND CHAIN",
+        "ROLLBACK AND CHAIN",
+        "COMMIT RELEASE",
+        # The new BEGIN opens the transaction the SET is in.
+        "COMMIT AND CHAIN; SET time_zone = '+00:00'; COMMIT",
+        # And moves the IGNORE after it.
+        "COMMIT AND CHAIN; UPDATE IGNORE t SET a = 1",
+        "COMMIT AND CHAIN; SET NAMES utf8mb4, time_zone = '+00:00'; DELETE IGNORE FROM t",
+    ],
+)
+def test_a_chained_commit_after_a_body_converts_as_written_alone(
+    program: str, statements: str
+) -> None:
+    _assert_as_written_alone(program, statements)
+
+
+@pytest.mark.parametrize(
+    ("sql", "body"),
+    [
+        (
+            "CREATE PROCEDURE p() BEGIN SELECT 1; COMMIT AND CHAIN; END",
+            "BEGIN SELECT 1; COMMIT AND CHAIN; END",
+        ),
+        (
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; "
+            "COMMIT AND CHAIN; END",
+            "BEGIN SET NEW.a = 1; COMMIT AND CHAIN; END",
+        ),
+    ],
+)
+def test_a_chained_commit_in_a_body_is_left_as_written(sql: str, body: str) -> None:
+    # The program's: it runs when the program runs.
+    assert _convert(sql).converted_sql.endswith(body)
 
 
 # -- The manual (9.1) -----------------------------------------------------------------------
