@@ -8,7 +8,9 @@ over inet still arrives without it. So:
 - the warnings stop for a key that is itself inet on such a plugin, and stay for a domain;
 - Start CDC still says, as information, that a row written without the netmask before is not
   found (a table an older plugin's CDC, or another tool, wrote is reloaded first);
-- with CDC only, where another tool loaded the rows, Start CDC says so from v60 on;
+- with CDC only, where another tool loaded the rows, Start CDC says so from v60 on; where
+  this tool's Full Load did, it warns as Full load + CDC does. CDC only copies every row again
+  when it first starts, and both say so;
 - on an older or unknown plugin the warnings stay and also name the redeploy.
 """
 
@@ -29,6 +31,8 @@ from tests.test_v593_inet_text_key import (
 from tests.test_cdc_topic_names import _Jobs
 
 _REDEPLOY = "Delete CDC infrastructure and deploy it again with this version"
+_COPY = ("copies every row again, unless it continues from the replication slot of an earlier "
+         "Full load + CDC run")
 _REMEDY = "Keep the key as inet: make sure Schema Conversion's DDL has the column as inet"
 
 
@@ -135,6 +139,9 @@ def _assert_cdc_only_words(body: str) -> None:
     assert "pg_dump and COPY write it without (1.2.3.4)" in body
     assert "load it again with the netmask" in body and "before you start CDC" in body
     assert "inserts a second copy" in body and "leaves it in place" in body
+    # FAILS WITHOUT THE FIX: only an updated or deleted row was said to be at risk.
+    assert _COPY in body and "each such row then gets a second copy at once" in body
+    assert "If CDC will copy every row, emptying the table" in body
     assert "Full Load" not in body and "Drop & reload" not in body
 
 
@@ -171,16 +178,69 @@ def test_cdc_only_says_nothing_where_cdc_still_writes_no_netmask(plugin, domain)
         _cdc_only(plugin), _pg(), _inventory(domain=domain), _NAMES) is None
 
 
+@pytest.mark.parametrize("read", ["section", "dialog"])
+@pytest.mark.parametrize("plugin, domain", [("v59", False), (None, False), ("v60", True)])
+def test_cdc_only_after_this_tools_full_load_warns(monkeypatch, plugin, domain, read) -> None:
+    # FAILS WITHOUT THE FIX: silent, although Full Load wrote 1.2.3.4/32 and CDC writes 1.2.3.4.
+    from dsql_migrator.core import target_introspector
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    state = _cdc_only(plugin, loaded=True)
+    monkeypatch.setattr(target_introspector, "target_column_types",
+                        lambda columns, **_k: {"app.hosts": {"ip": "text"}})
+    monkeypatch.setattr(_cdc_ui, "_cdc_fk_connection_factory", lambda _s: "connect")
+    judge = (_cdc_ui._inet_text_key_notice if read == "section"
+             else _cdc_ui._live_inet_text_key_notice)
+    ((tone, header, body),) = judge(state, _pg(), _inventory(domain=domain), _NAMES)
+    assert (tone, header) == ("warning", _HEADER)
+    assert _REMEDY in body and _COPY in body
+    assert "each host address then gets a second copy at once" in body
+    # CDC only has no Full Load step to reload on.
+    assert "switch the migration type to Full load + CDC" in body
+    assert (_REDEPLOY in body) is not domain
+
+
+def test_cdc_only_after_a_full_load_from_v60_stays_information() -> None:
+    # Guard: CDC finds the rows this tool's Full Load wrote.
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    ((tone, _header, body),) = _cdc_ui._inet_text_key_notice(
+        _cdc_only("v60", loaded=True), _pg(), _inventory(), _NAMES)
+    assert tone == "info"
+    _assert_cdc_only_words(body)
+
+
+def test_full_load_and_cdc_says_nothing_about_the_cdc_only_copy() -> None:
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    for plugin in ("v59", "v60"):
+        state = _text_state(plugin=plugin, applied=_applied("text"), loaded=True)
+        ((_tone, _header, body),) = _cdc_ui._inet_text_key_notice(
+            state, _pg(), _inventory(), _NAMES)
+        assert "copies every row again" not in body and "CDC only" not in body
+
+
 @pytest.mark.parametrize("lang, limits, type_map", [
-    ("en", "as `pg_dump` and `COPY` do", "but only about a key that CDC would write without"),
-    ("ko", "`COPY`처럼 키를 `1.2.3.4`로 썼다면", "CDC가 넷마스크 없이 쓰게 될 키만 해당합니다"),
-    ("ja", "`COPY` のようにキーを `1.2.3.4` と書いた場合", "CDC がネットマスクなしで書くキーだけです"),
+    ("en", ("as `pg_dump` and `COPY` do", "when it first starts it copies every row again",
+            "emptying the table first is enough"),
+     ("but only about a key that CDC would write without",
+      "with CDC only when this tool's Full Load wrote the rows, or")),
+    ("ko", ("`COPY`처럼 키를 `1.2.3.4`로 썼고", "처음 시작할 때 모든 행을 다시 복사합니다",
+            "테이블을 비우는 것으로 충분합니다"),
+     ("CDC가 넷마스크 없이 쓰게 될 키만 해당합니다",
+      "CDC only에서는 이 도구의 Full Load가 행을 썼거나")),
+    ("ja", ("`COPY` のようにキーを `1.2.3.4` と書いた場合", "最初の開始時にすべての行をもう一度コピーします",
+            "テーブルを空にするだけで十分です"),
+     ("CDC がネットマスクなしで書くキーだけです",
+      "CDC only では、このツールの Full Load が行を書いた場合か")),
 ])
 def test_the_manual_says_who_is_told_and_what_cdc_only_does(lang, limits, type_map) -> None:
     from pathlib import Path
 
     pages = Path(__file__).resolve().parents[1] / "docs" / "manual" / lang
     text = " ".join((pages / "06-limitations.md").read_text(encoding="utf-8").split())
-    assert limits in text
+    for sentence in limits:
+        assert sentence in text
     row = (pages / "02-evaluation-and-schema-conversion.md").read_text(encoding="utf-8")
-    assert type_map in row
+    for sentence in type_map:
+        assert sentence in row

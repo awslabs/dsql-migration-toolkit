@@ -3065,6 +3065,14 @@ def _double_quoted(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+# With CDC only: when CDC copies the rows itself, so that a key it writes in another form than
+# the stored one doubles every row and not only the updated ones (cdc_postgres.pg_snapshot_mode).
+_INET_TEXT_KEY_CDC_ONLY_COPY = (
+    "When CDC only first starts it copies every row again, unless it continues from the "
+    "replication slot of an earlier Full load + CDC run"
+)
+
+
 def _inet_text_key_entry(table: str, column: str, target_type: str) -> str:
     """``"app"."hosts" (key column "ip", text)``: the table split at its first '.', as the
     sink splits it."""
@@ -3079,6 +3087,7 @@ def inet_text_key_warning(
     before_load: bool = False,
     text_in: str = "target",
     redeploy: bool = False,
+    cdc_only: bool = False,
 ) -> "Optional[tuple[str, str]]":
     """``(header, body)`` of the warning that a PostgreSQL source's ``inet`` primary key
     column is a character column on Aurora DSQL, or ``None`` when ``entries`` is empty. Pure.
@@ -3101,6 +3110,10 @@ def inet_text_key_warning(
     :data:`INET_NETMASK_MIN_PLUGIN_VERSION` and a key's own type is inet, so the body also
     names the other way out, which keeps the key as text: CDC infrastructure deployed again
     with this version. That does not help a domain over inet, which the body says.
+
+    ``cdc_only`` (after the load): this tool's Full Load wrote the rows and CDC only starts
+    CDC, which copies every row again, so each gets its second copy at once; its reload needs
+    a switch to Full load + CDC, since CDC only has no Full Load step.
     """
     listed = list(dict.fromkeys(_inet_text_key_entry(*entry) for entry in entries))
     if not listed:
@@ -3117,14 +3130,22 @@ def inet_text_key_warning(
             "is re-created from it, on CDC infrastructure deployed by version 0.1.592 or later."
         )
     else:
+        copied = (
+            f" {_INET_TEXT_KEY_CDC_ONLY_COPY}: each host address then gets a second copy at once."
+            if cdc_only else ""
+        )
+        switch = (
+            "switch the migration type to Full load + CDC (CDC only has no Full Load step) and "
+            if cdc_only else ""
+        )
         body = (
             f"{names}: the source column is inet, but on Aurora DSQL it is text. Full Load "
             "wrote a host address with its netmask (1.2.3.4/32) and CDC writes it without "
             "(1.2.3.4), so CDC does not find the row Full Load wrote: an update inserts a "
             "second copy of the row, a delete leaves it in place, and only Validation shows "
-            "it. Keep the key as inet: make sure Schema Conversion's DDL has the column as "
-            "inet, then reload the table on the Full Load step ('Reload specific tables…') "
-            "choosing Drop & reload, so it is re-created from it, on CDC infrastructure "
+            f"it.{copied} Keep the key as inet: make sure Schema Conversion's DDL has the column "
+            f"as inet, then {switch}reload the table on the Full Load step ('Reload specific "
+            "tables…') choosing Drop & reload, so it is re-created from it, on CDC infrastructure "
             "deployed by version 0.1.592 or later."
         )
     if redeploy:
@@ -3145,7 +3166,8 @@ def inet_text_key_info(
     :func:`inet_text_key_warning`) on a sink plugin that writes the netmask
     (:func:`plugin_writes_inet_netmask`), or ``None`` when there is none: CDC finds the rows
     Full Load wrote, but not one written without the netmask before. ``cdc_only``: another
-    tool loaded the table, and no Full Load step is there to reload it. Pure."""
+    tool may have loaded the table, no Full Load step is there to reload it, and CDC copies
+    every row again when it first starts, which doubles each such row at once. Pure."""
     listed = list(dict.fromkeys(_inet_text_key_entry(*entry) for entry in entries))
     if not listed:
         return None
@@ -3153,10 +3175,12 @@ def inet_text_key_info(
         return CDC_INET_TEXT_KEY_HEADER, (
             f"{_bounded_names(listed)}: the source column is inet. CDC writes a host address "
             "with its netmask (1.2.3.4/32, or /128 for IPv6), so it finds only the rows stored "
-            "that way. pg_dump and COPY write it without (1.2.3.4). If the table holds such "
-            "rows, load it again with the netmask, or rewrite those keys with it, before you "
-            "start CDC: otherwise an update to such a row inserts a second copy and a delete "
-            "leaves it in place."
+            "that way. pg_dump and COPY write it without (1.2.3.4). "
+            f"{_INET_TEXT_KEY_CDC_ONLY_COPY}: each such row then gets a second copy at once. "
+            "Otherwise an update to such a row inserts a second copy and a delete leaves it in "
+            "place. If the table holds such rows, load it again with the netmask, or rewrite "
+            "those keys with it, before you start CDC. If CDC will copy every row, emptying the "
+            "table before you start CDC is enough."
         )
     return CDC_INET_TEXT_KEY_HEADER, (
         f"{_bounded_names(listed)}: the source column is inet. Full Load and CDC both write a "

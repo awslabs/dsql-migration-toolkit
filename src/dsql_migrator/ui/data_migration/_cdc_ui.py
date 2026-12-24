@@ -5153,19 +5153,20 @@ def _inet_text_key_judged(migration_state, session) -> bool:
     PostgreSQL source (the netmask Full Load writes and CDC does not is what keeps CDC from
     finding the row), once a Full Load has run (``job_id``): before it, the Full Load card's
     pre-load warning, whose gate is the same ``job_id``, says it in the words for a load not
-    run yet. CDC only, where another tool loaded the rows, on a sink plugin that writes the
-    netmask: it does not find a row stored without it, which an older plugin does."""
+    run yet. CDC only once this tool's Full Load has run too (a Full load only run, or one
+    before the type changed): the same rows. Without one another tool loaded the rows, so
+    only on a sink plugin that writes the netmask: it does not find a row stored without it,
+    which an older plugin does."""
     from dsql_migrator.core.cdc import plugin_writes_inet_netmask
 
     if _cdc_source_type(session) is not SourceType.POSTGRES:
         return False
     mtype = getattr(migration_state, "migration_type", None)
+    loaded = getattr(migration_state, "job_id", None) is not None
     if mtype is MigrationType.CDC_ONLY:
-        return plugin_writes_inet_netmask(_judged_sink_plugin(migration_state, deploy=False))
-    return (
-        mtype is MigrationType.FULL_LOAD_AND_CDC
-        and getattr(migration_state, "job_id", None) is not None
-    )
+        return loaded or plugin_writes_inet_netmask(
+            _judged_sink_plugin(migration_state, deploy=False))
+    return mtype is MigrationType.FULL_LOAD_AND_CDC and loaded
 
 
 def _inet_text_key_notices(
@@ -5174,15 +5175,18 @@ def _inet_text_key_notices(
     """``[(tone, header, body), ...]`` about ``entries`` (:func:`cdc_inet_text_key_tables`)
     on the deployed sink plugin, which Start CDC keeps, or ``None`` when there is nothing to
     say: a warning for the keys CDC writes without their netmask, an info for the ones it
-    writes as Full Load does (:func:`split_inet_key_entries`). CDC only has no rows Full Load
-    wrote, so it gets the info alone, in its own words."""
+    writes as Full Load does (:func:`split_inet_key_entries`). CDC only gets both in its own
+    words, and the warning only when this tool's Full Load has run (``job_id``): rows another
+    tool wrote without the netmask are the ones such a CDC finds."""
     cdc_only = getattr(migration_state, "migration_type", None) is MigrationType.CDC_ONLY
     warned, told, redeploy = split_inet_key_entries(
         entries, inventory=inventory,
         sink_plugin=_judged_sink_plugin(migration_state, deploy=False),
     )
+    if cdc_only and getattr(migration_state, "job_id", None) is None:
+        warned = []
     found = [
-        ("warning", None if cdc_only else inet_text_key_warning(warned, redeploy=redeploy)),
+        ("warning", inet_text_key_warning(warned, redeploy=redeploy, cdc_only=cdc_only)),
         ("info", inet_text_key_info(told, cdc_only=cdc_only)),
     ]
     return [(tone, *text) for tone, text in found if text] or None
