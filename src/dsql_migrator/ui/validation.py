@@ -6998,7 +6998,9 @@ def _failure_reasons(item: TableValidationResult) -> list[str]:
                 f"dropped during the migration, but {unexplained:,} more are missing "
                 "and are NOT accounted for — investigate those."
             )
-    if item.checksum_match is False:
+    # Only when the counts match: a CHECKSUM comparison checksums a table whose counts
+    # differ too, and its count reason above already says what differs.
+    if item.checksum_match is False and item.row_count_match:
         reasons.append("Checksum differs (row counts equal, but data is not).")
     if item.excluded_values_block:
         values = ", ".join(

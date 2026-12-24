@@ -149,7 +149,8 @@ exposing data. The report is **exportable**, so you can attach it to a cut-over 
   over after the final drain). With CDC only and no Full Load record in this session there
   is no table to reload: follow **How to recover** below, whose **Drop & reload** drops the
   trigger too. Otherwise **How to recover** gives the same reload for Full load only, and a
-  re-run of every table choosing **Drop & reload** for a CDC migration.
+  re-run of every table choosing **Drop & reload** for a CDC migration. (After an app
+  restart, a restored report names the triggers only once you **Re-check** that table.)
 
 > **Rule of thumb:** if the only differences are explained by drift, intentional
 > quarantine (oversized values), or not-yet-converged CDC, the migration is sound. Any
