@@ -855,9 +855,9 @@ def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
     assert _convert(
         "SELECT id FROM t WHERE d", column_types=_typed(("d", "decimal(5,2)"))
     ).converted_sql == "SELECT id FROM t WHERE d <> 0"
-    # An E'' string continued with \' is still a parse error.
+    # An E'' string continued with \' is read since v0.1.602 (deliberate update).
     escaped = _convert("SELECT E'a'\n'it\\'s'", SourceType.POSTGRES)
-    assert [w.code for w in escaped.warnings] == ["PARSE_ERROR"]
+    assert escaped.converted_sql == "SELECT E'a'\n'it\\'s'" and escaped.warnings == []
     # The CDC check's inner-domain NOT NULL: FIXED in v0.1.601, so this now asserts the new
     # behaviour. The probe still folds a domain's NOT NULL one level deep (the field Debezium
     # marks required), but the check judges the target by the applied target DDL: a column

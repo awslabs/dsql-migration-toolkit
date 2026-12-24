@@ -4653,6 +4653,13 @@ def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
             parameter(name, "", value)
     statements = tree.expressions if isinstance(tree, exp.Block) else [tree]
     for command in statements:
+        if isinstance(command, exp.Command) and command.name.upper() == "DISCARD":
+            notes.append(
+                f"DISCARD {command.text('expression').strip().upper()} is left as written. The "
+                "converter does not know that Aurora DSQL runs it: try it there first. RESET ALL, "
+                "which Aurora DSQL runs, puts the session's settings back."
+            )
+            continue
         if not isinstance(command, exp.Command) or command.name.upper() != "SET":
             continue
         text = command.text("expression")
@@ -5966,6 +5973,66 @@ def _pg16_number_error(sql: str, start: int) -> Optional[str]:
     )
 
 
+# Where a string, a comment or a quoted name starts, for _with_doubled_quotes: an E'...' string,
+# and what may hold the characters of one.
+_PG_TEXT_START = re.compile(
+    r"""(?<![\w$])[eE]'|'|"|--[^\n\r]*|/\*|(?<![\w$])\$(?:[^\W\d]\w*)?\$"""
+)
+_ESCAPE_STRING_REST = re.compile(r"(?s)(?:[^'\\]|\\.|'')*'")  # after its opening quote
+_COMMENT_EDGE = re.compile(r"/\*|\*/")
+
+
+def _with_doubled_quotes(sql: str) -> str:
+    """``sql`` with each ``\\'`` in a continued part of an ``E'...'`` string (the ``'...'`` on the
+    next line) written ``''``, the same character there and as long, so every token keeps its
+    place. sqlglot reads that part as a plain string, which ends at the ``\\'``, and refused
+    the statement. The literal itself is still written from the source."""
+    if "\\'" not in sql:
+        return sql
+    written: list[str] = []
+    done = at = 0
+    ends: "dict[str, bool]" = {}  # a dollar tag: whether it may still close
+    while (start := _PG_TEXT_START.search(sql, at)) is not None:
+        opening, at = start.group(), start.end()
+        if opening in ("'", '"'):
+            # A doubled quote is two strings to this scan, which end where the one does.
+            close = sql.find(opening, at)
+            if close < 0:
+                break
+            at = close + 1
+        elif opening == "/*":
+            depth = 1
+            for edge in _COMMENT_EDGE.finditer(sql, at):
+                depth += 1 if edge.group() == "/*" else -1
+                if not depth:
+                    at = edge.end()
+                    break
+            else:
+                break
+        elif opening[0] == "$":
+            close = sql.find(opening, at) if ends.get(opening, True) else -1
+            ends[opening] = close >= 0
+            at = close + len(opening) if close >= 0 else at
+        elif opening[0] in "eE":
+            string = _ESCAPE_STRING_REST.match(sql, at)
+            while string is not None:
+                at = string.end()
+                gap = _STRING_CONTINUATION_GAP.match(sql, at)
+                if gap is None or sql[gap.end():gap.end() + 1] != "'":
+                    break
+                begin = gap.end() + 1
+                string = _ESCAPE_STRING_REST.match(sql, begin)
+                if string is not None:
+                    part = re.sub(
+                        r"(?s)\\(.)",
+                        lambda pair: "''" if pair[1] == "'" else pair[0],
+                        string.group(),
+                    )
+                    written += [sql[done:begin], part]
+                    done = string.end()
+    return "".join([*written, sql[done:]])
+
+
 def _joined_string_continuations(sql: str, tokens: list) -> list:
     """``tokens`` with each string continued on the next line made one token, as PostgreSQL
     reads it: a ``'...'`` after a ``'...'``, ``N'...'``, ``B'...'``, ``X'...'``, ``E'...'`` or
@@ -5981,9 +6048,9 @@ def _joined_string_continuations(sql: str, tokens: list) -> list:
     as part of the same escape string: ``E'\\x4'`` then ``'1'`` is two characters,
     ``E'\\x41'`` one); those comments are taken off the token, so they are not written a
     second time after it. Its token text, the parts' texts joined, is approximate, and nothing
-    reads it. Not joined, so refused as before: such a run with a ``\\'`` in a continued part
-    (sqlglot ends that part where PostgreSQL does not), a ``$$...$$`` string, and an
-    ``E'...'`` continuing a plain one."""
+    reads it. Not joined, so refused as before: a ``U&'...'`` run with a continued part that
+    ends in a backslash of its own (PostgreSQL refuses it: an invalid Unicode escape), a
+    ``$$...$$`` string, and an ``E'...'`` continuing a plain one."""
     out: list = []
     for token in tokens:
         prev = out[-1] if out else None
@@ -5996,8 +6063,10 @@ def _joined_string_continuations(sql: str, tokens: list) -> list:
         ):
             gap = sql[prev.end + 1 : token.start]
             kept = prev.token_type in _KEPT_KINDS
+            part = sql[token.start + 1 : token.end]
             if _STRING_CONTINUATION_GAP.fullmatch(gap) and not (
-                kept and "\\'" in sql[token.start + 1 : token.end + 1]
+                prev.token_type is TokenType.UNICODE_STRING
+                and (len(part) - len(part.rstrip("\\"))) % 2
             ):
                 comments = prev.comments + token.comments
                 if kept:
@@ -6101,7 +6170,7 @@ class _PostgresQueryDialect(Postgres):
         UNICODE_STRINGS = [(prefix + "'", "'") for prefix in ("U&", "u&")]
 
         def tokenize(self, sql: str) -> list:
-            tokens = super().tokenize(sql)
+            tokens = super().tokenize(_with_doubled_quotes(sql))
             # U&"..." with nothing between the three parts, as PostgreSQL reads one (a
             # spaced u & "x" is the operator there too).
             for u, amp, name in zip(tokens, tokens[1:], tokens[2:]):
@@ -6159,7 +6228,11 @@ class _PostgresQueryDialect(Postgres):
             ``RETURN x + 1`` body ``AS RETURN x + 1``. Only a trigger's older ``EXECUTE
             PROCEDURE f()`` is written ``EXECUTE FUNCTION f()``, the form Aurora DSQL documents.
             A CREATE PROCEDURE ... BEGIN ATOMIC whose header has neither SET nor SECURITY, which
-            the render writes as the source did, is read for its statements' own notes."""
+            the render writes as the source did, is read for its statements' own notes.
+
+            A ``DISCARD ALL``, which sqlglot read as the column ``DISCARD AS ALL``, too."""
+            if self._name_follows() and self._curr.text.upper() == "DISCARD":
+                return self._statement_as_written(self._index)
             tokens = self._tokens[self._index :]
             at = _stored_program_at(_keywords(tokens)) if tokens else None
             if at is None or tokens[at].text.upper() == "EVENT":

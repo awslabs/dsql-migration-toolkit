@@ -135,7 +135,8 @@ def test_a_comment_after_or_before_the_run_is_kept_once() -> None:
 @pytest.mark.parametrize(
     "sql",
     [
-        "SELECT E'a'\n'it\\'s'",  # \' in a continued part: the narrowed known issue
+        "SELECT U&'a'\n'b\\'",  # an invalid Unicode escape on PostgreSQL too
+        "SELECT 'a'\n'b\\'c'",  # no escape string: the part ends at \'
         "SELECT E'a'\n'x\\' , 'y'",
         "SELECT E'a' 'b'",  # one line: 42601 on PostgreSQL too
         "SELECT N'a' 'b'",
@@ -150,10 +151,48 @@ def test_strings_the_converter_does_not_join_stay_a_parse_error(sql: str) -> Non
     assert result.converted_sql is None
     assert result.classification is MANUAL
     # A SELECT, so Test on target sends it as written: Aurora DSQL's reading is the verdict --
-    # but for one whose tokens the converter cannot tell (the \' in a continued part), which
-    # is not sent.
-    as_written = [] if "\\'s" in sql else ["TEST_AS_WRITTEN"]
+    # but for one whose tokens the converter cannot tell (its last string has no end), which is
+    # not sent.
+    as_written = [] if "\\'c" in sql else ["TEST_AS_WRITTEN"]
     assert [w.code for w in result.warnings] == ["PARSE_ERROR", *as_written]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # \' in a continued part of an E'...' string, and a part that ends in \\\\.
+        "SELECT E'a'\n'it\\'s'",
+        "SELECT E'a' -- it's\n'b\\'c'\n'd\\'e'",
+        "SELECT E'a'\n'b\\\\'",
+        "SELECT E'a'\n'b\\\\\\'c' AS x, 'y'",
+        "SELECT E'a'\n'\\'' AS x",
+        "SELECT U&'a'\n'b\\\\'",
+        "SELECT '\\', E'a'\n'it\\'s'",
+        "SELECT 'it''s', E'a'\n'it\\'s'",
+        "SELECT \"x E'\", E'a'\n'it\\'s'",
+        "INSERT INTO t (a) VALUES (E'a'\n'it\\'s')",
+        # The \'; does not end the statement.
+        "SELECT 1; SELECT E'a'\n'b\\';c'; SELECT 2",
+        # The characters of one inside another string, untouched.
+        "CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT E'a'\n'b\\'c' $$",
+    ],
+)
+def test_an_escaped_quote_in_a_continued_part_is_kept_as_written(sql: str) -> None:
+    result = _convert(sql)
+    assert (result.converted_sql, result.classification) == (sql, AUTO)
+    assert _convert(sql, pretty=True).classification is AUTO
+
+
+def test_the_characters_of_one_in_a_dollar_string_or_a_comment_are_not_read_as_one() -> None:
+    from dsql_migrator.core.query_converter import _with_doubled_quotes
+
+    part = "E'a'\n'b\\'c'"
+    for sql in (f"SELECT $$ {part} $$", f"SELECT $t$ {part} $t$", f"SELECT /* /* */ {part} */ 1",
+                f'SELECT "{part}"', f"SELECT 1 -- {part[:4]}"):
+        assert _with_doubled_quotes(sql) == sql
+    # Elsewhere each \' of a continued part is '', as long, so no token moves; the first part
+    # and a doubled backslash stay.
+    assert _with_doubled_quotes("E'\\''\n'b\\'c\\\\' 'd'") == "E'\\''\n'b''c\\\\' 'd'"
 
 
 # -- A bit string is Review needed -------------------------------------------------------------

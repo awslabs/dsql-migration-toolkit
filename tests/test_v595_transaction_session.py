@@ -1068,3 +1068,15 @@ def test_an_unknown_name_set_alone_may_be_a_routines_variable() -> None:
 )
 def test_a_postgresql_sources_set_is_left_as_before(sql) -> None:
     _assert_auto(_convert("postgres", sql), sql)
+
+
+@pytest.mark.parametrize("sql", ["DISCARD ALL", "DISCARD PLANS"])
+def test_a_discard_is_kept_as_written_and_flagged(sql: str) -> None:
+    # Was DISCARD AS ALL, a syntax error, graded Automatic.
+    result = _convert("postgres", sql)
+    assert result.converted_sql == sql
+    assert result.classification is Classification.MANUAL
+    assert _codes(result) == [CODE_SESSION_SETTING]
+    assert "RESET ALL, which Aurora DSQL runs" in result.warnings[0].message
+    _assert_auto(_convert("postgres", "RESET ALL"), "RESET ALL")
+    assert _convert("postgres", "SELECT discard FROM t").converted_sql == "SELECT discard FROM t"

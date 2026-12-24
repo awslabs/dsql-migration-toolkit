@@ -261,13 +261,13 @@ def test_known_issues_drop_what_this_release_fixes(language: str) -> None:
         assert kept in known, (language, kept)
 
 
-def test_the_new_known_issues_still_hold() -> None:
+def test_the_continued_escape_string_is_fixed_since() -> None:
     # (A PostgreSQL-source SET Aurora DSQL refuses, MySQL's ! and <=> precedence and the
     # JSON-path alias are fixed in v0.1.597: tests/test_v597_changelog.py pins the fixes.)
-    # An E'' string continued with \' is still a parse error (the B'' continuation is
-    # fixed in v0.1.597: tests/test_v597_continued_strings.py).
+    # An E'' string continued with \' is read since v0.1.602 (deliberate update; the B''
+    # continuation since v0.1.597): tests/test_v597_continued_strings.py.
     escaped = _convert("SELECT E'a'\n'it\\'s'", SourceType.POSTGRES)
-    assert [w.code for w in escaped.warnings] == ["PARSE_ERROR"]
+    assert escaped.converted_sql == "SELECT E'a'\n'it\\'s'" and escaped.warnings == []
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
