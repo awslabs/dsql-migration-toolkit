@@ -24,7 +24,7 @@ their top level without the package-init cycle a ``ui.data_migration`` import wo
 from __future__ import annotations
 
 import logging
-from typing import Callable, Iterable, Mapping, Optional
+from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from dsql_migrator.core import batched_import
 from dsql_migrator.core.pg_names import pg_fold_unquoted, pg_quote_if_needed, pg_stored_name
@@ -319,12 +319,24 @@ def trigger_names_text(triggers: Iterable[TargetTrigger], *, shown: int = _NAMES
     """``orders_audit on app.orders, … and legacy on app.items (disabled)``: at most
     ``shown`` (:data:`_NAMES_SHOWN`) names, then ``and N more``. A disabled or replica-only
     trigger is marked so."""
-    unique = _unique(triggers)
-    names = [
-        f"{trigger.name} on {trigger.qualified_table}{_STATE_MARKS.get(trigger.enabled, '')}"
-        for trigger in unique[:shown]
-    ]
-    more = len(unique) - len(names)
+    return capped_names_text(
+        [
+            f"{trigger.name} on {trigger.qualified_table}{state_mark(trigger)}"
+            for trigger in _unique(triggers)
+        ],
+        shown=shown,
+    )
+
+
+def state_mark(trigger: TargetTrigger) -> str:
+    """`` (disabled)`` or `` (replica only)`` after a trigger that does not fire, else ``""``."""
+    return _STATE_MARKS.get(trigger.enabled, "")
+
+
+def capped_names_text(every: "Sequence[str]", *, shown: int = _NAMES_SHOWN) -> str:
+    """``a, b and c``: at most ``shown`` of the names, then ``and N more``."""
+    names = list(every[:shown])
+    more = len(every) - len(names)
     if more:
         return f"{', '.join(names)} and {more} more"
     if len(names) <= 1:
@@ -680,6 +692,7 @@ __all__ = [
     "DISABLED_RECREATED_SENTENCE",
     "ViewsDroppedWith",
     "alter_trigger_statement",
+    "capped_names_text",
     "checksum_trigger_reason",
     "conflict_triggers_sentence",
     "definitions_text",
@@ -692,6 +705,7 @@ __all__ = [
     "read_triggers_with_views",
     "relations_text",
     "replace_triggers_sentence",
+    "state_mark",
     "trigger_log_detail",
     "trigger_names_text",
     "view_names",

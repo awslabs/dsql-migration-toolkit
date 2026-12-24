@@ -137,6 +137,7 @@ from dsql_migrator.ui.design import (
 )
 from dsql_migrator.ui.evaluation import EvaluationStore, classification_label
 from dsql_migrator.ui.session import SessionStore
+from dsql_migrator.ui.trigger_notices import capped_names_text, trigger_names_text
 from dsql_migrator.ui.workflow import (
     WorkflowStep,
     _dev_unlock_steps,
@@ -3631,6 +3632,16 @@ _OBJECT_STATUS_SUFFIX = {
     STATUS_FOUND: "found",
     STATUS_MISSING: "not found under this name",
 }
+# Beside a name that was not found: what is there under a name on no list. The catalogs do not
+# link a re-created object to its source, so this only points at where a renamed one would be.
+_UNLISTED_TRIGGERS = (
+    "Enabled on Aurora DSQL under a name not on this list (a trigger you re-created under "
+    "another name is one of these): {names}."
+)
+_UNLISTED_ROUTINES = (
+    "Functions and procedures on Aurora DSQL under a name not on this list (one you re-created "
+    "under another name is one of these, and so is each trigger function you wrote): {names}."
+)
 _ENABLE_INTRO = (
     "Run the statement for each one you disabled for the load or CDC, one at a time outside "
     "a transaction that writes rows; leave one that is disabled or replica-only on the "
@@ -3773,8 +3784,9 @@ def _render_cutover_objects_block(
     Aurora DSQL**, which reads Aurora DSQL's catalog and changes nothing. ``checking``: it runs (a spinner, the
     button disabled). ``check``: what it found -- each checked name's status after it, one
     check row (amber Heads-up only for a name not found, or a listed trigger disabled or
-    replica-only), the ``ENABLE TRIGGER`` of each listed trigger that does not fire, and,
-    as information, the other triggers disabled on the migrated tables. A failed read is a
+    replica-only), beside a name not found the ones on no list (one re-created under another
+    name), the ``ENABLE TRIGGER`` of each listed trigger that does not fire, and, as
+    information, the other triggers disabled on the migrated tables. A failed read is a
     warning line. It never holds **I've cut over**.
     """
     from dsql_migrator.ui.design import CODE_SURFACE_CLASSES, EXPANSION_PANEL_CLASSES
@@ -3817,6 +3829,8 @@ def _render_cutover_objects_block(
                 for name in group.names[:_OBJECT_NAMES_SHOWN]:
                     found = statuses.get((group.kind, name)) if group.checked else None
                     suffix = f" — {suffixes[found]}" if found else ""
+                    if found and group.kind == _TRIGGER_KIND and check.tables.get(name):
+                        suffix += f", on {capped_names_text(check.tables[name])}"
                     ui.label(f"{name}{suffix}").classes(  # type: ignore[attr-defined]
                         "text-xs font-mono wrap-anywhere text-gray-800"
                     )
@@ -3866,6 +3880,12 @@ def _render_cutover_objects_block(
         ):
             passed, label, detail = _cutover_objects_check_row(check)
             _render_check_row(ui, passed=passed, warn_on_fail=True, label=label, detail=detail)
+        for text, names in (
+            (_UNLISTED_TRIGGERS, trigger_names_text(check.unlisted_triggers)),
+            (_UNLISTED_ROUTINES, capped_names_text(check.unlisted_routines)),
+        ):
+            if names:
+                inline_hint(ui, text.format(names=names), tone="info")
         also_intro = (
             _ALSO_DISABLED_INTRO
             if check.status

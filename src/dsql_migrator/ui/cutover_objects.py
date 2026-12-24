@@ -46,7 +46,7 @@ from dsql_migrator.core.target_introspector import (
     target_routine_names,
     target_user_triggers,
 )
-from dsql_migrator.ui.trigger_notices import alter_trigger_statement
+from dsql_migrator.ui.trigger_notices import alter_trigger_statement, state_mark
 
 # Report item kinds (AssessmentItem.kind is the upper-case KIND_*), in the order the runbook
 # lists them: a function before anything calls it (a trigger's function before its
@@ -117,7 +117,11 @@ class CutoverObjectsCheck:
     enabled on Aurora DSQL is worth a look, and none gets an ENABLE. ``enable_statements``
     are the ``ALTER TABLE … ENABLE TRIGGER …;`` of the matched triggers that do not fire;
     ``also_disabled`` those of the other triggers that do not fire on the migrated tables.
-    ``error`` is the first line of a failed read (``status`` then empty)."""
+    ``tables`` maps a MySQL trigger's name to the tables its matches are on: the source's
+    list has no table for it, so one on another table shows. ``unlisted_triggers`` (firing
+    ones) and ``unlisted_routines`` (``schema.name``) are on no list, where one re-created
+    under another name would be: only when a listed one is missing, and only where that one
+    could be. ``error`` is the first line of a failed read (``status`` then empty)."""
 
     checked_at: datetime
     status: "Mapping[tuple[str, str], str]"
@@ -125,6 +129,9 @@ class CutoverObjectsCheck:
     also_disabled: "tuple[str, ...]"
     error: Optional[str] = None
     source_off: "Mapping[tuple[str, str], str]" = field(default_factory=dict)
+    tables: "Mapping[str, tuple[str, ...]]" = field(default_factory=dict)
+    unlisted_triggers: "tuple[TargetTrigger, ...]" = ()
+    unlisted_routines: "tuple[str, ...]" = ()
 
 
 def _group_order(group: CutoverObjectGroup) -> tuple:
@@ -211,6 +218,64 @@ def _folded(schema: str, name: str) -> "tuple[str, str]":
     return (pg_stored_name(schema).lower(), pg_stored_name(name).lower())
 
 
+def _unlisted_triggers(
+    missing: "list[str]",
+    triggers: "Iterable[TargetTrigger]",
+    matched: "set[tuple[str, str, str]]",
+    *,
+    is_postgres: bool,
+    selected: "set[tuple[str, str]]",
+) -> "tuple[TargetTrigger, ...]":
+    """The firing triggers that match no listed name and may be a ``missing`` one under
+    another name: on the same table or view for a PostgreSQL one (its name carries it), on a
+    migrated table of the same schema for a MySQL one. Pure."""
+    # Every "a.b." prefix of a missing name, compared with the trigger's own "schema.table."
+    # so a '.' inside a table or trigger name is never taken for the separator.
+    relations = {
+        name[: index + 1] for name in missing for index, char in enumerate(name) if char == "."
+    }
+    schemas = {pg_stored_name(_schema_of(name)).lower() for name in missing}
+    return tuple(
+        trigger
+        for trigger in triggers
+        if trigger.fires
+        and _trigger_key(trigger) not in matched
+        and (
+            f"{trigger.qualified_table}." in relations
+            if is_postgres
+            else trigger.schema.lower() in schemas
+            and (not selected or (trigger.schema, trigger.table) in selected)
+        )
+    )
+
+
+def _unlisted_routines(
+    listed: "Iterable[str]",
+    missing: "list[str]",
+    routines: "Iterable[tuple[str, str]]",
+    *,
+    is_postgres: bool,
+) -> "tuple[str, ...]":
+    """``schema.name`` of each routine that matches no listed name, in the schemas of the
+    ``missing`` ones. Pure."""
+
+    def _key(schema: str, name: str) -> "tuple[str, str]":
+        return (schema, name) if is_postgres else _folded(schema, name)
+
+    def _listed_key(name: str) -> "tuple[str, str]":
+        # A PostgreSQL routine is named with its arguments.
+        schema, _dot, routine = (name.split("(", 1)[0] if is_postgres else name).partition(".")
+        return _key(schema, routine)
+
+    keys = {_listed_key(name) for name in listed}
+    schemas = {_listed_key(name)[0] for name in missing}
+    return tuple(sorted({
+        f"{schema}.{name}"
+        for schema, name in routines
+        if _key(schema, name)[0] in schemas and _key(schema, name) not in keys
+    }))
+
+
 def _unique(statements: Iterable[str]) -> "tuple[str, ...]":
     return tuple(dict.fromkeys(statements))
 
@@ -242,8 +307,13 @@ def classify_target_objects(
     does not fire is in ``also_disabled``, only on the migrated tables when
     ``selected_tables`` names them (``schema.table``, compared in their stored form). A
     trigger of a ``source_off`` group is off on purpose: its status is kept apart and it gets
-    no ``ENABLE``. Pure."""
-    triggers = tuple(triggers)
+    no ``ENABLE``.
+
+    A name match says nothing about a trigger or routine re-created under another name, and
+    the catalogs do not link one to its source, so while a listed one is missing the ones on
+    no list are given beside it (``unlisted_triggers``, ``unlisted_routines``): no status
+    changes for them. Pure."""
+    groups, triggers, routines = tuple(groups), tuple(triggers), tuple(routines)
     if is_postgres:
         by_name = {}
         for trigger in triggers:
@@ -257,6 +327,7 @@ def classify_target_objects(
 
     status: dict[tuple[str, str], str] = {}
     source_off: dict[tuple[str, str], str] = {}
+    tables: dict[str, tuple[str, ...]] = {}
     enable: list[str] = []
     matched: set[tuple[str, str, str]] = set()
     for group in groups:
@@ -279,6 +350,13 @@ def classify_target_objects(
                         for trigger in hits
                         if not trigger.fires
                     )
+                if hits and not is_postgres:
+                    # A mark only beside one that fires: the status says it otherwise.
+                    fires = any(trigger.fires for trigger in hits)
+                    tables[name] = tuple(sorted(
+                        trigger.qualified_table + (state_mark(trigger) if fires else "")
+                        for trigger in hits
+                    ))
                 statuses = source_off if group.source_off else status
                 if not hits:
                     statuses[(group.kind, name)] = STATUS_MISSING
@@ -309,12 +387,30 @@ def classify_target_objects(
         and _trigger_key(trigger) not in matched
         and (not selected or (trigger.schema, trigger.table) in selected)
     ]
+    missing_triggers = [
+        name for (kind, name), found in status.items()
+        if kind == _TRIGGER and found == STATUS_MISSING
+    ]
+    missing_routines = [
+        name for (kind, name), found in status.items()
+        if kind != _TRIGGER and found == STATUS_MISSING
+    ]
     return CutoverObjectsCheck(
         checked_at=now,
         status=status,
         enable_statements=_unique(enable),
         also_disabled=_unique(also_disabled),
         source_off=source_off,
+        tables=tables,
+        unlisted_triggers=_unlisted_triggers(
+            missing_triggers, triggers, matched, is_postgres=is_postgres, selected=selected
+        ),
+        unlisted_routines=_unlisted_routines(
+            [name for group in groups if group.kind != _TRIGGER for name in group.names],
+            missing_routines,
+            routines,
+            is_postgres=is_postgres,
+        ),
     )
 
 

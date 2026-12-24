@@ -512,7 +512,8 @@ def test_a_check_with_a_disabled_trigger_is_a_heads_up_with_its_enable_statement
     at = texts.index("On Aurora DSQL: 3 of 3 found")
     assert texts[at + 1] == "Heads-up"
     assert texts[at + 2] == "checked 10:42 UTC; 1 trigger disabled"
-    assert "shop.trg_orders_bi — disabled" in texts
+    # DELIBERATE v0.1.602 UPDATE, here and below: a found MySQL trigger names its table.
+    assert "shop.trg_orders_bi — disabled, on shop.orders" in texts
     assert "shop.recalc — found" in texts and "shop.fmt_total — found" in texts
     statement = "ALTER TABLE shop.orders ENABLE TRIGGER trg_orders_bi;"
     assert texts.index(_ENABLE_LINE) < texts.index(statement)
@@ -528,7 +529,7 @@ def test_a_missing_name_reads_not_found_and_is_a_heads_up() -> None:
     at = texts.index("On Aurora DSQL: 2 of 3 found")
     assert (texts[at + 1], texts[at + 2]) == ("Heads-up", "checked 10:42 UTC")
     assert "shop.fmt_total — not found under this name" in texts
-    assert "shop.trg_orders_bi — enabled" in texts
+    assert "shop.trg_orders_bi — enabled, on shop.orders" in texts
     assert _ENABLE_LINE not in texts  # nothing to enable
 
 
@@ -539,7 +540,7 @@ def test_a_replica_only_trigger_gets_its_suffix_and_a_plain_enable() -> None:
     )
     ui = _section(groups, objects_check=check, on_check_objects=lambda: None)
     texts = ui.texts
-    assert "shop.trg_orders_bi — replica only (never fires on Aurora DSQL)" in texts
+    assert "shop.trg_orders_bi — replica only (never fires on Aurora DSQL), on shop.orders" in texts
     at = texts.index("On Aurora DSQL: 3 of 3 found")
     assert (texts[at + 1], texts[at + 2]) == (
         "Heads-up", "checked 10:42 UTC; 1 trigger replica only"
@@ -898,7 +899,7 @@ def test_the_click_reads_aurora_dsql_with_the_sessions_profile_and_shows_the_res
     ]
     assert catalog.closed == catalog.connects == 2
     texts = render().texts
-    assert "shop.trg_orders_bi — disabled" in texts and "shop.fmt_total — found" in texts
+    assert "shop.trg_orders_bi — disabled, on shop.orders" in texts and "shop.fmt_total — found" in texts
     assert "On Aurora DSQL: 2 of 2 found" in texts
     assert "ALTER TABLE shop.orders ENABLE TRIGGER trg_orders_bi;" in texts
     assert state.cutover_objects_check is not None
@@ -998,7 +999,7 @@ def test_the_check_runs_as_a_job_kept_out_of_the_store_and_shows_it_runs(monkeyp
     jobs.status = "DONE"
     ui = render()
     assert "Checking Aurora DSQL" not in ui.texts
-    assert "shop.trg_orders_bi — enabled" in ui.texts
+    assert "shop.trg_orders_bi — enabled, on shop.orders" in ui.texts
     assert ui.buttons("Check again") and not ui.timers
 
 
