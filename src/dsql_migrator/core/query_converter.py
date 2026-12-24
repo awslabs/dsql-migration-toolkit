@@ -5088,10 +5088,67 @@ def _explain_warning(tree: exp.Expression) -> "Optional[QueryWarning]":
     )
 
 
+def _reserved_name_warning(names: "dict[str, list[str]]") -> "Optional[QueryWarning]":
+    """MANUAL for the names PostgreSQL reserves that the statement writes with upper-case
+    letters and the inventory did not spell (``names``: each as written, and as
+    :func:`_quote_postgres_reserved_names` writes it, quoted): the spelling is a guess."""
+    if not names:
+        return None
+    listed = ", ".join(
+        "{} (written {})".format(name, " and ".join(f'"{form}"' for form in forms))
+        for name, forms in list(names.items())[:5]
+    )
+    more, one = (" ..." if len(names) > 5 else ""), len(names) == 1
+    return QueryWarning(
+        code=CODE_MIXED_CASE_NAME,
+        classification=Classification.MANUAL,
+        message=(
+            f"{listed}{more} {'is a reserved word' if one else 'are reserved words'} on Aurora "
+            f"DSQL, so {'it is' if one else 'each is'} written quoted, and a quoted name matches "
+            f"only its exact spelling: check that the schema spells {'it' if one else 'each'} so. "
+            "Run Evaluation on the source (Step 1), and the converter writes a name of a table it "
+            "lists as the schema spells it."
+        ),
+    )
+
+
+def _named_table(ident: exp.Identifier, scopes: "_Scopes") -> Optional[exp.Table]:
+    """The real table ``ident`` names -- as a table, or as the qualifier of a column over a
+    table with no alias -- or ``None``: a column, an alias, a CTE, an index, a function."""
+    parent = ident.parent
+    if isinstance(parent, exp.Table) and ident.arg_key == "this":
+        above = parent.parent
+        if isinstance(above, exp.UserDefinedFunction) or (
+            isinstance(above, exp.Drop)
+            and str(above.args.get("kind") or "").upper() not in ("TABLE", "VIEW")
+        ):
+            return None
+        own = not parent.args.get("db") and (
+            _key(ident) in scopes.visible_ctes(parent)
+            # MySQL's DELETE t FROM ..., which lists its targets by their aliases.
+            or (isinstance(above, exp.Delete) and _key(ident) in scopes.aliases)
+        )
+        return None if own else parent
+    if isinstance(parent, exp.Column) and ident.arg_key == "table":
+        scope = scopes.scope_of(parent)
+        item = scopes.bound(scope, _key(ident)) if scope is not None else None
+        if (
+            isinstance(item, exp.Table)
+            and not item.alias
+            and isinstance(item.this, exp.Identifier)
+            and scopes.source_outputs(item) is None
+        ):
+            return item
+    return None
+
+
 def _quote_postgres_reserved_names(
     tree: exp.Expression,
     table_spellings: "Optional[Callable[[exp.Table], Optional[frozenset]]]" = None,
-) -> None:
+    table_names: "Optional[Callable[[exp.Table], Optional[str]]]" = None,
+    *,
+    fold_tables: bool = False,
+) -> "dict[str, list[str]]":
     """Each unquoted MySQL name PostgreSQL reserves (``_MYSQL_NAMES_POSTGRES_RESERVES``)
     written quoted, in place: as written, Aurora DSQL refused it (42601: SELECT end FROM t) or
     read it as the SQL function (SELECT user FROM accounts returned the role's name). It is
@@ -5103,7 +5160,15 @@ def _quote_postgres_reserved_names(
     query writes it, and a client reading the result by name, or a reference to a derived
     table's output, still finds it. A label after AS (SELECT id AS user), which Aurora DSQL
     takes as written, is left so. MySQL only, and last of its passes: the checks before it
-    read whether a name is quoted."""
+    read whether a name is quoted.
+
+    A table's name, and a qualifier that names it, is written as the inventory spells the table
+    (``table_names``); one the inventory lacks as the query writes it, since MySQL matches a
+    table's name by case -- unless the server does not (``fold_tables``:
+    lower_case_table_names is not 0), where it stores the name in lower case.
+
+    Returns the names written with upper-case letters that the inventory did not spell, each
+    with what it is written as, for :func:`_reserved_name_warning`."""
     found = [
         ident
         for ident in tree.find_all(exp.Identifier)
@@ -5112,7 +5177,7 @@ def _quote_postgres_reserved_names(
         and not (isinstance(ident.parent, exp.Alias) and ident.arg_key == "alias")
     ]
     if not found:
-        return
+        return {}
 
     def columns(table: exp.Table) -> "Optional[frozenset]":
         known = table_spellings(table) if table_spellings is not None else None
@@ -5122,12 +5187,25 @@ def _quote_postgres_reserved_names(
     # The inventory's columns, lower-cased, tell which FROM item lacks a name (_Scopes.lacks).
     scopes = _Scopes(tree, columns, table_spellings)
     # Every spelling first: one name's is read through another's (a derived table's output).
-    spelled = [(ident, ident.name, _column_spelling(ident, scopes, memo)) for ident in found]
-    for ident, written, spelling in spelled:
-        ident.set("this", spelling or pg_fold_unquoted(written))
+    spelled = []
+    guessed: "dict[str, list[str]]" = {}
+    for ident in found:
+        table, written = _named_table(ident, scopes), ident.name
+        form = pg_fold_unquoted(written)
+        if table is None:
+            spelling = _column_spelling(ident, scopes, memo)
+        else:
+            spelling = table_names(table) if table_names is not None else None
+            form = form if fold_tables else written
+        if spelling is None and pg_fold_unquoted(written) != written:
+            forms = guessed.setdefault(written, [])
+            forms.extend([form] if form not in forms else [])
+        spelled.append((ident, written, spelling, spelling or form))
+    for ident, _written, _spelling, form in spelled:
+        ident.set("this", form)
         ident.set("quoted", True)
     # Then the labels, once every name in a column is written (end.user: two of them).
-    for ident, written, spelling in spelled:
+    for ident, written, spelling, _form in spelled:
         column = ident.parent
         if (
             spelling is not None
@@ -5139,6 +5217,7 @@ def _quote_postgres_reserved_names(
         ):
             label = exp.to_identifier(written, quoted=pg_fold_unquoted(written) != written)
             column.replace(exp.alias_(column, label))
+    return guessed
 
 
 def _column_spelling(ident: exp.Identifier, scopes: "_Scopes", memo: dict) -> "Optional[str]":
@@ -7876,7 +7955,6 @@ class QueryConverter:
             natural: list[str] = []
             shadowed: list[tuple[str, str]] = []
             mixed_names = _mixed_case_names(tree, scopes, mismatched, natural)
-            mixed_case = _mixed_case_name_warning(mixed_names)
             mixed_label = _mixed_case_label_warning(tree, mixed_names, scopes)
             for found in (
                 _quote_mismatch_warning(mismatched),
@@ -7929,8 +8007,7 @@ class QueryConverter:
                 )
                 for note in dict.fromkeys(drop_index_notes)
             )
-            if mixed_case is not None:
-                warnings.append(mixed_case)
+            names_at = len(warnings)
             if mixed_label is not None:
                 warnings.append(mixed_label)
         if not self._is_postgres:
@@ -7943,7 +8020,30 @@ class QueryConverter:
                     warnings.append(found)
             # After every check that reads whether a name is quoted (mixed case, a quote
             # mismatch, case-only aliases, the HAVING inlining).
-            _quote_postgres_reserved_names(tree, spellings)
+            reserved = _quote_postgres_reserved_names(
+                tree,
+                spellings,
+                _inventory_table(
+                    [(name, (name.rsplit(".", 1)[-1],)) for name, _columns in self._column_names],
+                    lambda names: names[0],
+                ),
+                fold_tables=self._server_settings.get("lower_case_table_names", "0") != "0",
+            )
+            # The names with upper-case letters: those left unquoted, and those just quoted
+            # whose spelling the inventory did not tell.
+            warnings[names_at:names_at] = [
+                found
+                for found in (
+                    _mixed_case_name_warning([
+                        name for name in mixed_names
+                        if pg_fold_unquoted(name) not in _MYSQL_NAMES_POSTGRES_RESERVES
+                    ]),
+                    _reserved_name_warning(
+                        {name: forms for name, forms in reserved.items() if name in mixed_names}
+                    ),
+                )
+                if found is not None
+            ]
             # After every rewrite: MySQL's !, its chained comparisons and its bit operators
             # in parentheses where PostgreSQL would read them otherwise.
             parenthesize_mysql_operators(tree)
