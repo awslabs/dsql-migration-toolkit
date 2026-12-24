@@ -1653,7 +1653,8 @@ class _ColumnTypes:
         """A derived table's or CTE's columns, by the select list of the body that defines
         them: a bare column of a typed source its type, read in the body's own scope;
         ``SELECT *`` its sources' columns; a computed one the (select, position)
-        :attr:`typed_by` types when asked. A UNION's where every branch agrees, a recursive
+        :attr:`typed_by` types when asked. A UNION's where every branch agrees -- the list of
+        them where they do not, of no type (:meth:`values_of` reads it) -- a recursive
         CTE's by its non-recursive SELECTs (MySQL types it by them). None when its columns
         cannot be told."""
         cached = self._projections.get(id(holder))
@@ -1697,9 +1698,33 @@ class _ColumnTypes:
         for position, name in enumerate(names):
             values = [output[position][1] if position < len(output) else None for output in outputs]
             agreed = len(values) == 1 or all(isinstance(v, str) and v == values[0] for v in values)
-            columns.setdefault(name, values[0] if agreed else None)
+            columns.setdefault(name, values[0] if agreed else values)
         self._projections[id(holder)] = (holder, columns)
         return columns
+
+    def values_of(self, column: exp.Expression) -> "list[object]":
+        """What a derived table's or CTE's ``column`` holds, a UNION's by branch: each a MySQL
+        type, the expression that computes it, or None (not known)."""
+        found: dict[object, object] = {}
+        pending = [self._value(column)]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, list):
+                if id(value) not in found:  # a nest of UNIONs reads each one once
+                    found[id(value)] = value
+                    pending += value
+            elif isinstance(value, tuple):
+                select, position = value
+                known = position < len(select.expressions)
+                found[id(select), position] = select.expressions[position].unalias() if known else None
+            else:
+                found[value] = value
+        return [value for value in found.values() if not isinstance(value, list)]
+
+    def forget(self) -> None:
+        """Read the derived tables and CTEs again: a select list has been written anew."""
+        for read in (self._looked_up, self._projections, self._computed):
+            read.clear()
 
     def outputs(
         self, body: exp.Expression, names: "Sequence[str]" = ()
@@ -3045,6 +3070,8 @@ def _rewrite_mysql_calls(
     # Each bit operator (and BIT_AND / BIT_OR / BIT_XOR) already written, by id: the node, the
     # type Aurora DSQL computes it in, and whether its top bit is set (:func:`top_bit`).
     bits: dict = {}
+    # The type of a derived table's or CTE's computed values, by id, each typed once.
+    held_types: dict = {}
 
     def int_shift(node: exp.Expression) -> bool:
         """Whether a shift is of two literals, its result an integer Aurora DSQL computes too."""
@@ -3053,18 +3080,47 @@ def _rewrite_mysql_calls(
             return False
         return isinstance(node, exp.BitwiseRightShift) or left << count < 1 << 31
 
+    def column_bits(declared: Optional[str]) -> Optional[str]:
+        """The :func:`bit_type` of a column of a MySQL type."""
+        kind = _mysql_kind(declared)
+        if kind == "decimal":
+            return "numeric"
+        if kind != "integer":
+            return "double" if kind in _FLOAT_KINDS else "other" if kind not in ("boolean", None) else None
+        declared = (declared or "").strip().lower()
+        size = re.match(r"bit\s*\(\s*(\d+)", declared)
+        if size is not None:
+            return "int" if int(size.group(1)) <= 31 else "bigint" if int(size.group(1)) <= 63 else "numeric"
+        unsigned = "unsigned" in declared
+        if declared.startswith(("bigint", "serial")):
+            return "numeric" if unsigned or declared.startswith("serial") else "bigint"
+        return "bigint" if unsigned and declared.startswith("int") else "int"
+
     @bounded
     def bit_type(node: Optional[exp.Expression]) -> Optional[str]:
         """The type Aurora DSQL computes a value in, as its bit operators tell them apart:
         ``int`` (a smallint too), ``bigint``, ``numeric`` -- a BIGINT UNSIGNED column, a DIV, a
         SUM of a bigint, FLOOR of a fraction (a whole double precision too) -- ``double``,
-        ``other`` (a string, a date, JSON, bytes), or None: not known."""
+        ``other`` (a string, a date, JSON, bytes), ``wide`` -- a bigint beside a value not
+        known, so no int -- or None: not known."""
 
         def widest(values: "list") -> Optional[str]:
-            types = {bit_type(v) for v in values if v is not None and not isinstance(v, exp.Null)}
+            return widest_of({bit_type(v) for v in values if v is not None and not isinstance(v, exp.Null)})
+
+        def widest_of(types: "set[Optional[str]]") -> Optional[str]:
             if None in types:
-                return None
-            return next((t for t in ("other", "double", "numeric", "bigint", "int") if t in types), None)
+                return "wide" if types & {"bigint", "wide"} else None
+            return next((t for t in ("other", "double", "numeric", "wide", "bigint", "int") if t in types), None)
+
+        def held(value: object) -> Optional[str]:
+            """The type of one value a derived table's column holds."""
+            if not isinstance(value, exp.Expression):
+                return column_bits(value) if isinstance(value, str) else None
+            cached = held_types.get(id(value))
+            if cached is None or cached[0] is not value:
+                held_types[id(value)] = (value, None)  # one that reads itself tells nothing
+                cached = held_types[id(value)] = (value, bit_type(value))
+            return cached[1]
 
         while isinstance(node, (exp.Paren, exp.Neg, exp.Abs, exp.Min, exp.Max, exp.AnyValue, exp.Window,
                                 exp.Distinct, *_VALUE_WINDOW_FUNCTIONS)) and _DAY_COUNT not in node.meta:
@@ -3083,7 +3139,7 @@ def _rewrite_mysql_calls(
             if isinstance(node, _SHIFTS):
                 return "int" if int_shift(node) else "bigint"
             computed = widest([node.this] if isinstance(node, exp.BitwiseNot) else [node.this, node.expression])
-            return "bigint" if computed == "numeric" else computed
+            return "bigint" if computed in ("numeric", "wide") else computed
         kind = kind_of(node)
         if kind == "decimal":
             return "numeric"
@@ -3096,16 +3152,11 @@ def _rewrite_mysql_calls(
         if kind not in ("integer", None):
             return "other" if kind != "boolean" else None
         if isinstance(node, exp.Column):
-            if kind is None:
-                return None
-            declared = ((column_type(node) if column_type is not None else None) or "").strip().lower()
-            size = re.match(r"bit\s*\(\s*(\d+)", declared)
-            if size is not None:
-                return "int" if int(size.group(1)) <= 31 else "bigint" if int(size.group(1)) <= 63 else "numeric"
-            unsigned = "unsigned" in declared
-            if declared.startswith(("bigint", "serial")):
-                return "numeric" if unsigned or declared.startswith("serial") else "bigint"
-            return "bigint" if unsigned and declared.startswith("int") else "int"
+            declared = column_type(node) if column_type is not None else None
+            if declared is None and resolver is not None:  # computed, or a UNION's
+                values = resolver.values_of(node)
+                return widest_of({held(v) for v in values if not isinstance(v, exp.Null)}) if values else None
+            return column_bits(declared)
         if isinstance(node, (exp.Cast, exp.TryCast)):
             return "bigint" if node.args["to"].this == exp.DataType.Type.BIGINT else "int"
         if isinstance(node, exp.IntDiv):
@@ -4903,20 +4954,11 @@ def _rewrite_mysql_calls(
     # long is cut to n, where strict MySQL refuses it). An integer beside a recursive
     # fraction, which MySQL rounds into the integer, is reported.
     for with_ in nodes(exp.With):
-        if not with_.args.get("recursive"):
-            continue
         for cte in with_.expressions:
-            if not isinstance(cte.this, exp.SetOperation):
-                continue
-            branches = _output_queries(cte.this)
-            first = next((
-                i for i, branch in enumerate(branches)
-                if any(_cte_named(table) is cte for table in branch.find_all(exp.Table))
-            ), len(branches))
-            anchors, recursive = branches[:first], branches[first:]
+            anchors, recursive = _recursive_branches(cte)
             if not anchors or not recursive:
                 continue
-            for position in range(min(len(branch.expressions) for branch in branches)):
+            for position in range(min(len(branch.expressions) for branch in (*anchors, *recursive))):
                 values = [branch.expressions[position].unalias() for branch in anchors]
                 declared = [declared_type(value) for value in values]
                 kinds = {kind_of(value) for value in values}
@@ -5851,34 +5893,6 @@ def _rewrite_mysql_calls(
             sign = None if None in signs else signs[0] != signs[1]
         return node, bit_type(node), sign
 
-    def takes_integer(node: exp.Expression) -> bool:
-        """Whether the value ``node`` is part of stands where Aurora DSQL takes an integer and
-        no bigint: a function's (:data:`_INTEGER_ARGUMENTS`), the days added to a date, a
-        recursive CTE's column that is an integer in its first SELECT."""
-        while True:
-            held, parent = standing(node)
-            if parent is None or isinstance(parent, _SHIFTS) and held is parent.expression:
-                return False
-            if id(held) in integer_outputs or any(held is value for value in _integer_arguments(parent)):
-                return True
-            if isinstance(parent, exp.Select) and isinstance(parent.parent, exp.Subquery):
-                node = parent.parent  # a scalar subquery's value
-                if _scalar_projection(node) is not held:
-                    return False
-                continue
-            if isinstance(parent, (exp.Add, exp.Sub)) and held is parent.expression and kind_of(parent.this) == "date":
-                return True
-            branch = isinstance(parent, exp.If) and held.arg_key in ("true", "false") or (
-                isinstance(parent, exp.Case) and held.arg_key in ("ifs", "default")
-            )
-            if not branch and not isinstance(
-                parent,
-                (exp.Add, exp.Sub, exp.Mul, exp.Mod, exp.Neg, exp.Abs, exp.Coalesce, exp.Greatest, exp.Least,
-                 exp.Nullif, exp.Min, exp.Max, *_BITWISE),
-            ):
-                return False
-            node = parent
-
     def number_shows(node: exp.Expression) -> bool:
         """Whether the number of a bit operator's result, not only its bits, matters where it
         stands: not to another bit operator, CAST(... AS SIGNED), an IS NULL, a COUNT, a GROUP
@@ -5901,17 +5915,6 @@ def _rewrite_mysql_calls(
 
     bit_nodes = nodes(*_BITWISE, *_BIT_AGGREGATES, innermost=True)
     if bit_nodes:
-        integer_outputs: set = set()
-        for cte in nodes(exp.CTE):
-            if isinstance(cte.parent, exp.With) and cte.parent.args.get("recursive") and isinstance(
-                cte.this, exp.SetOperation
-            ):
-                branches = _output_queries(cte.this)
-                for position in range(min(len(branch.expressions) for branch in branches)):
-                    if bit_type(branches[0].expressions[position].unalias()) == "int":
-                        integer_outputs.update(
-                            id(branch.expressions[position].unalias()) for branch in branches[1:]
-                        )
         tested = {
             id(value)
             for slot in nodes(exp.Where, exp.Having, exp.Join, exp.Connector, exp.Not, exp.If, exp.Is)
@@ -5920,8 +5923,6 @@ def _rewrite_mysql_calls(
         done = []
         for node in bit_nodes:
             outcome = written_bits(node)
-            if id(node) in integer_outputs:
-                integer_outputs.add(id(outcome[0]))
             if id(node) in tested:
                 tested.add(id(outcome[0]))
             bits[id(outcome[0])] = outcome
@@ -5931,13 +5932,61 @@ def _rewrite_mysql_calls(
         for node, kind, sign in done:
             if sign is not False and number_shows(node):
                 issue(_unsigned_bits_note(_shown_value(node)))
-            if kind == "bigint" and not isinstance(standing(node)[1], _BITWISE) and takes_integer(node):
-                as_type(node, "INT")
-    # A bigint where Aurora DSQL takes only an integer: a derived table's shift, a BIGINT column.
-    for call in nodes(*_INTEGER_ARGUMENTS, exp.Anonymous):
-        for value in _integer_arguments(call):
-            if not isinstance(value, exp.Literal) and bit_type(value) == "bigint":
-                as_type(value, "INT")
+        # PostgreSQL refuses a recursive CTE whose recursive SELECT gives a column a wider type
+        # than its first one: the recursive value is cast to an INT or a SMALLINT first one's
+        # type. A first one of a type not known has a bigint 0 added: a bigint of any integer,
+        # and a DECIMAL keeps its fraction. That may widen a value another column of the CTE adds
+        # to, so they are read until none changes.
+        steps = [
+            (anchors, recursive, position)
+            for cte in nodes(exp.CTE)
+            for anchors, recursive in [_recursive_branches(cte)]
+            if anchors and recursive and not any(branch.is_star for branch in (*anchors, *recursive))
+            for position in range(min(len(branch.expressions) for branch in (*anchors, *recursive)))
+        ]
+        widened = bool(steps)
+        while widened:
+            widened = False
+            for anchors, recursive, position in steps:
+                firsts = [branch.expressions[position].unalias() for branch in anchors]
+                wide = [
+                    value for branch in recursive for value in [branch.expressions[position].unalias()]
+                    if bit_type(value) in ("bigint", "wide")
+                ]
+                types = [bit_type(first) for first in firsts]
+                if not wide or not set(types) <= {"int", None}:
+                    continue
+                if None not in types:
+                    small = all(
+                        isinstance(first, exp.Column) and column_type is not None
+                        and re.match(r"\s*(tinyint|smallint|year)", column_type(first) or "", re.IGNORECASE)
+                        for first in firsts
+                    )
+                    for value in wide:
+                        as_type(value, "SMALLINT" if small else "INT")
+                    continue
+                for first, kind in zip(firsts, types):
+                    if kind is None and not isinstance(first, exp.Null):
+                        total = exp.Add(this=exp.Null(), expression=exp.cast(exp.Literal.number(0), "BIGINT"))
+                        named = isinstance(first, exp.Column) and not isinstance(first.parent, exp.Alias)
+                        first.replace(exp.Alias(this=total, alias=first.this.copy()) if named else total)
+                        operator = isinstance(first, (exp.Binary, exp.Unary, exp.Predicate))
+                        total.set("this", exp.Paren(this=first) if operator else first)
+                        widened = True
+                if widened:
+                    held_types.clear()
+                    if resolver is not None:
+                        resolver.forget()
+    # A bigint where Aurora DSQL takes only an integer -- a function's argument, the days added
+    # to a date: the whole value is cast, so that what is in it stays as a GROUP BY has it.
+    integers = [value for call in nodes(*_INTEGER_ARGUMENTS, exp.Anonymous) for value in _integer_arguments(call)]
+    integers += [
+        node.expression for node in nodes(exp.Add, exp.Sub)
+        if not isinstance(node.this, _CHAINED) and interval_of(node) is None and kind_of(node.this) == "date"
+    ]
+    for value in integers:
+        if not isinstance(value, exp.Literal) and bit_type(value) in ("bigint", "wide", "numeric"):
+            as_type(value, "INT")
 
     def rounded_as(slot: exp.Expression, value: exp.Expression) -> Optional[str]:
         """Where MySQL 5.7 rounds a fraction tested in ``slot``: ``"whole"`` -- alone as a
@@ -6065,6 +6114,20 @@ def _rewrite_mysql_calls(
             "computes it there. Split or simplify the expression."
         )
     return untranslated, misformatted, issues
+
+
+def _recursive_branches(cte: exp.Expression) -> "tuple[list[exp.Select], list[exp.Select]]":
+    """The SELECTs of a recursive CTE that come before the first one reading it, and the rest
+    (none for a CTE that is not recursive)."""
+    recursive = isinstance(cte.parent, exp.With) and cte.parent.args.get("recursive")
+    if not recursive or not isinstance(cte.this, exp.SetOperation):
+        return [], []
+    branches = _output_queries(cte.this)
+    first = next((
+        i for i, branch in enumerate(branches)
+        if any(_cte_named(table) is cte for table in branch.find_all(exp.Table))
+    ), len(branches))
+    return branches[:first], branches[first:]
 
 
 def _output_queries(tree: exp.Expression) -> "list[exp.Select]":

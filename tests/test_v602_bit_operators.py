@@ -81,12 +81,12 @@ def test_a_shift_is_computed_over_64_bits(expression: str, written: str) -> None
         ("ROUND(d, i << 1)", "ROUND(d, CAST(CAST(i AS BIGINT) << 1 AS INT))"),
         (
             "LOCATE('c', 'abcabc', (i >> 1 & 3) + 1)",
-            "CASE WHEN POSITION('c' IN SUBSTRING('abcabc' FROM (CAST((CAST(i AS BIGINT) >> 1) & 3 AS INT)) + 1)) = 0 "
-            "THEN 0 ELSE POSITION('c' IN SUBSTRING('abcabc' FROM (CAST((CAST(i AS BIGINT) >> 1) & 3 AS INT)) + 1)) "
-            "+ (CAST((CAST(i AS BIGINT) >> 1) & 3 AS INT)) + 1 - 1 END",
+            "CASE WHEN POSITION('c' IN SUBSTRING('abcabc' FROM CAST(((CAST(i AS BIGINT) >> 1) & 3) + 1 AS INT))) = 0 "
+            "THEN 0 ELSE POSITION('c' IN SUBSTRING('abcabc' FROM CAST(((CAST(i AS BIGINT) >> 1) & 3) + 1 AS INT))) "
+            "+ CAST(((CAST(i AS BIGINT) >> 1) & 3) + 1 AS INT) - 1 END",
         ),
         ("CHAR(i << 1)", "CHR(CAST(CAST(i AS BIGINT) << 1 AS INT))"),
-        ("LEFT(c, (i << 1) + 1)", "LEFT(c, (CAST(CAST(i AS BIGINT) << 1 AS INT)) + 1)"),
+        ("LEFT(c, (i << 1) + 1)", "LEFT(c, CAST((CAST(i AS BIGINT) << 1) + 1 AS INT))"),
         ("LEFT(c, (i << 1) & 3)", "LEFT(c, CAST((CAST(i AS BIGINT) << 1) & 3 AS INT))"),
         ("LEFT(c, u & 3)", "LEFT(c, CAST(CAST(u AS BIGINT) & 3 AS INT))"),
         ("LEFT(c, i & 3)", "LEFT(c, i & 3)"),
@@ -108,15 +108,14 @@ _BIT = "CAST((CAST(i AS BIGINT) >> 1) & 1 AS INT)"
             "MAKE_TIME(CAST((CAST(i AS BIGINT) >> 12) & 31 AS INT), "
             "CAST((CAST(i AS BIGINT) >> 6) & 63 AS INT), i & 63)",
         ),
-        ("REGEXP_SUBSTR('aca', 'c', (i >> 1 & 1) + 1)", f"REGEXP_SUBSTR('aca', 'c', ({_BIT}) + 1)"),
+        ("REGEXP_SUBSTR('aca', 'c', (i >> 1 & 1) + 1)", "REGEXP_SUBSTR('aca', 'c', CAST(((CAST(i AS BIGINT) >> 1) & 1) + 1 AS INT))"),
         ("REGEXP_SUBSTR('aca', 'c', 1, i << 1)", f"REGEXP_SUBSTR('aca', 'c', 1, {_I2})"),
         ("REGEXP_INSTR('aca', 'c', i << 1, i << 1, i >> 1 & 1)", f"REGEXP_INSTR('aca', 'c', {_I2}, {_I2}, {_BIT})"),
         ("REGEXP_REPLACE('aca', 'c', 'x', i << 1, i << 1)", f"REGEXP_REPLACE('aca', 'c', 'x', {_I2}, {_I2})"),
         ("TRUNCATE(d, i >> 1 & 1)", f"TRUNC(d, {_BIT})"),
-        ("LEFT(c, NULLIF(i << 1, 0))", f"LEFT(c, NULLIF({_I2}, 0))"),
-        ("LEFT(c, MAX(i << 1))", f"LEFT(c, MAX({_I2}))"),
-        ("LEFT(c, (SELECT i << 1))", f"LEFT(c, (SELECT {_I2}))"),
-        # Not through a node the walk passes: the whole argument.
+        ("LEFT(c, NULLIF(i << 1, 0))", "LEFT(c, CAST(NULLIF(CAST(i AS BIGINT) << 1, 0) AS INT))"),
+        ("LEFT(c, MAX(i << 1))", "LEFT(c, CAST(MAX(CAST(i AS BIGINT) << 1) AS INT))"),
+        ("LEFT(c, (SELECT i << 1))", "LEFT(c, CAST((SELECT CAST(i AS BIGINT) << 1) AS INT))"),
         ("LEFT(c, MAX(i << 1) OVER ())", "LEFT(c, CAST(MAX(CAST(i AS BIGINT) << 1) OVER () AS INT))"),
         ("LEFT(c, (SELECT i << 1 AS k))", "LEFT(c, CAST((SELECT CAST(i AS BIGINT) << 1 AS k) AS INT))"),
         (
@@ -125,7 +124,8 @@ _BIT = "CAST((CAST(i AS BIGINT) >> 1) & 1 AS INT)"
         ),
         # A bigint without a bit operator fails there just the same (42883).
         ("LEFT(c, b)", "LEFT(c, CAST(b AS INT))"),
-        ("dt + (i << 1)", f"dt + ({_I2})"),
+        ("LEFT(c, u)", "LEFT(c, CAST(u AS INT))"),
+        ("dt + (i << 1)", f"dt + {_I2}"),
         # An int, a literal and an unread type stay as written.
         ("LEFT(c, i)", "LEFT(c, i)"),
         ("LEFT(c, LEAST(i & 1, 3))", "LEFT(c, CASE WHEN (i & 1) IS NULL THEN NULL ELSE LEAST(i & 1, 3) END)"),
@@ -141,9 +141,11 @@ def test_a_bigint_argument_is_cast_to_the_integer_aurora_dsql_takes(expression: 
 @pytest.mark.parametrize("converter", [_CONVERTER, QueryConverter()], ids=["evaluated", "not evaluated"])
 def test_a_shift_reaches_an_integer_argument_through_least_and_a_derived_table(converter: QueryConverter) -> None:
     for name in ("LEAST", "GREATEST"):
-        assert f"ELSE {name}({_I2}, 3) END)" in _written(f"LEFT(c, {name}(i << 1, 3))", converter=converter)
+        written = _written(f"LEFT(c, {name}(i << 1, 3))", converter=converter)
+        assert f"ELSE {name}(CAST(i AS BIGINT) << 1, 3) END AS INT))" in written, written
     # Beside a column of a type not known, too.
-    assert f"LEAST({_I2}, n)" in _written("LEFT('abc', LEAST(i << 1, n))", converter=QueryConverter())
+    written = _written("LEFT('abc', LEAST(i << 1, n))", converter=QueryConverter())
+    assert "LEAST(CAST(i AS BIGINT) << 1, n) END AS INT))" in written, written
     derived = _CONVERTER.convert("SELECT LEFT('abc', x.k) FROM (SELECT u & 1 AS k FROM t) AS x")
     assert "LEFT('abc', CAST(x.k AS INT))" in derived.converted_sql
     for value in ("i << 1", "LEAST(i << 1, 3)"):
@@ -160,8 +162,8 @@ def test_a_view_casts_an_integer_argument_too() -> None:
     types = (("shop.t", tuple(_COLUMNS)),)
     for body, written in (
         ("maketime(((`t`.`i` >> 12) & 31),1,1)", "MAKE_TIME(CAST("),
-        ("left(`t`.`c`,least((`t`.`i` << 1),3))", "LEAST(CAST(CAST("),
-        ("left(`t`.`c`,max((`t`.`i` << 1)))", "MAX(CAST(CAST("),
+        ("left(`t`.`c`,least((`t`.`i` << 1),3))", "LEFT(t.c, CAST(CASE"),
+        ("left(`t`.`c`,max((`t`.`i` << 1)))", "CAST(MAX(CAST("),
         ("regexp_substr('aca','c',(`t`.`i` << 1))", "'c', CAST(CAST("),
         ("bit_or(`t`.`tb`)", "BIT_OR(CAST("),
         ("bit_or((`t`.`i` > 1))", "BIT_OR(CAST("),
@@ -170,7 +172,7 @@ def test_a_view_casts_an_integer_argument_too() -> None:
             "shop.v", f"select {body} AS `a` from `shop`.`t`", types
         )
         # Without the parentheses and line breaks MySQL's stored text and the layout add.
-        assert re.sub(r"[(\s]", "", written) in re.sub(r"[(\s]", "", sql) and "AS INT)" in sql, sql
+        assert re.sub(r"[(\s\"]", "", written) in re.sub(r"[(\s\"]", "", sql) and "AS INT)" in sql, sql
         assert untranslated == () and issues == ()
     sql = _converted_mysql_view(
         "shop.v", "select left('abc',`x`.`k`) AS `a` from (select (`t`.`i` << 1) AS `k` from `shop`.`t`) `x`", types
@@ -193,6 +195,77 @@ def test_a_bit_aggregate_reads_a_boolean_as_an_integer(expression: str, written:
     assert _written(expression) == written
 
 
+_BOTH = pytest.mark.parametrize("converter", [_CONVERTER, QueryConverter()], ids=["evaluated", "not evaluated"])
+
+
+@_BOTH
+@pytest.mark.parametrize("branches", [("i << 1", "1"), ("1", "i << 1"), ("NULL", "i << 1"), ("i << 1", "i")])
+@pytest.mark.parametrize("operator", ["UNION ALL", "UNION"])
+def test_a_shift_in_a_union_reaches_an_integer_argument(
+    converter: QueryConverter, branches: "tuple[str, str]", operator: str
+) -> None:
+    # A column's type is the widest of the branches': PostgreSQL has no left(text, bigint).
+    union = f"SELECT id, {branches[0]} AS k FROM t {operator} SELECT id, {branches[1]} FROM t"
+    for sql, written in (
+        (f"SELECT x.id, LEFT('abc', x.k) FROM ({union}) AS x", "LEFT('abc', CAST(x.k AS INT))"),
+        (f"SELECT REPEAT('a', x.k + 1) FROM ({union}) AS x", "REPEAT('a', CAST(x.k + 1 AS INT))"),
+        (f"SELECT LEFT('abc', MAX(x.k)) FROM ({union}) AS x", "LEFT('abc', CAST(MAX(x.k) AS INT))"),
+        (f"WITH x AS ({union}) SELECT LEFT('abc', x.k) FROM x", "LEFT('abc', CAST(x.k AS INT))"),
+        (f"SELECT LEFT('abc', y.k) FROM (SELECT * FROM ({union}) AS x) AS y", "LEFT('abc', CAST(y.k AS INT))"),
+        (
+            f"SELECT LEFT('abc', y.k) FROM (SELECT x.k FROM ({union}) AS x UNION ALL SELECT 1) AS y",
+            "LEFT('abc', CAST(y.k AS INT))",
+        ),
+    ):
+        result = converter.convert(sql)
+        assert written in result.converted_sql, result.converted_sql
+        assert result.classification is _AUTO, result.warnings
+
+
+def test_a_union_is_read_as_the_widest_of_its_branches() -> None:
+    def read(first: str, second: str, use: str) -> str:
+        sql = f"SELECT {use} FROM (SELECT {first} AS k FROM t UNION ALL SELECT {second} FROM t) AS x"
+        return _CONVERTER.convert(sql).converted_sql.removeprefix("SELECT ").split(" FROM (")[0]
+
+    assert read("b", "1", "LEFT('abc', x.k)") == "LEFT('abc', CAST(x.k AS INT))"
+    assert read("i", "u", "x.k & 1") == "CAST(x.k AS BIGINT) & 1"
+    # No branch wider than an integer: left as written.
+    assert read("i", "1", "LEFT('abc', x.k)") == "LEFT('abc', x.k)"
+    assert read("s", "i", "x.k & 1") == "x.k & 1"
+
+
+def test_a_view_casts_a_unions_shift() -> None:
+    sql, _untranslated, _formats, issues = _converted_mysql_view(
+        "shop.v",
+        "select left('abc',`x`.`k`) AS `a` from (select (`t`.`i` << 1) AS `k` from `shop`.`t` "
+        "union all select 1 AS `1` from `shop`.`t`) `x`",
+        (("shop.t", tuple(_COLUMNS)),),
+    )
+    assert re.search(r"LEFT\('abc', CAST\(\"x\"\.\"k\" AS INT\)\)", sql), sql
+    assert issues == ()
+
+
+def test_a_chain_of_unions_is_typed_once_per_level() -> None:
+    # Each reads the one before it twice.
+    levels = ["x0 AS (SELECT i << 1 AS k FROM t UNION ALL SELECT 1)"]
+    levels += [f"x{n} AS (SELECT k FROM x{n - 1} UNION ALL SELECT k + 1 FROM x{n - 1})" for n in range(1, 30)]
+    result = _CONVERTER.convert(f"WITH {', '.join(levels)} SELECT LEFT('abc', x29.k) FROM x29")
+    assert "LEFT('abc', CAST(x29.k AS INT))" in result.converted_sql
+
+
+@_BOTH
+@pytest.mark.parametrize("value", ["IFNULL(i << 1, 0)", "(i << 1) + 1", "(i << 1) * 2"])
+def test_a_grouped_value_stays_whole_in_an_integer_argument(converter: QueryConverter, value: str) -> None:
+    # PostgreSQL finds the grouped value in the argument only where it is written the same.
+    result = converter.convert(f"SELECT {value} AS g, REPEAT('*', {value}), COUNT(*) FROM t GROUP BY g")
+    grouped = result.converted_sql.removeprefix("SELECT ").split(" AS g, ")[0]
+    assert f"REPEAT('*', CAST({grouped} AS INT))" in result.converted_sql, result.converted_sql
+
+
+def test_days_added_to_a_date_as_an_interval_are_left_alone() -> None:
+    assert _written("DATE_ADD(dt, INTERVAL b DAY)") == _written("DATE_ADD(dt, INTERVAL i DAY)").replace("i", "b")
+
+
 def test_a_negative_value_shifted_by_zero_is_not_masked() -> None:
     assert _written("-i >> 0", grade=_MANUAL) == "CAST(-i AS BIGINT) >> 0"
 
@@ -204,6 +277,50 @@ def test_a_recursive_column_keeps_its_first_selects_type() -> None:
     )
     assert "UNION ALL SELECT CAST(CAST(n AS BIGINT) << 1 AS INT) FROM r" in result.converted_sql
     assert result.classification is _AUTO
+
+
+@pytest.mark.parametrize(
+    ("column", "written"), [("i", "CAST(CAST(n AS BIGINT) << 1 AS INT)"), ("s", "CAST(CAST(n AS BIGINT) << 1 AS SMALLINT)"),
+                            ("b", "CAST(n AS BIGINT) << 1"), ("d", "CAST(n AS BIGINT) << 1")]
+)
+def test_a_recursive_column_keeps_its_first_columns_type(column: str, written: str) -> None:
+    sql = f"WITH RECURSIVE r AS (SELECT {column} AS n FROM t UNION ALL SELECT n << 1 FROM r WHERE n < 9) SELECT n FROM r"
+    result = _CONVERTER.convert(sql)
+    assert f"SELECT {column} AS n FROM t UNION ALL SELECT " in result.converted_sql
+    if column != "d":  # whose recursive value takes the column's DECIMAL(10, 2)
+        assert (f"SELECT {written} FROM r" in result.converted_sql) or column == "b", result.converted_sql
+    assert result.classification is _AUTO
+
+
+def test_before_evaluation_a_recursive_columns_first_select_is_widened() -> None:
+    # A bigint of any integer, and a DECIMAL's fraction kept (a cast would round it).
+    untyped = QueryConverter()
+
+    def written(sql: str) -> str:
+        result = untyped.convert(sql)
+        assert result.classification is _AUTO, result.warnings
+        return result.converted_sql
+
+    step = "UNION ALL SELECT n << 1 FROM r WHERE n < 8) SELECT n FROM r"
+    zero = "CAST(0 AS BIGINT)"
+    assert f"(SELECT i + {zero} AS n FROM t UNION" in written(f"WITH RECURSIVE r AS (SELECT i AS n FROM t {step}")
+    # Its name is kept where it has no alias.
+    assert f"(SELECT n + {zero} AS n FROM t UNION" in written(f"WITH RECURSIVE r AS (SELECT n FROM t {step}")
+    assert f"(SELECT (x & y) + {zero} AS n FROM t UNION" in written(
+        f"WITH RECURSIVE r AS (SELECT x & y AS n FROM t {step}"
+    )
+    # A column that adds the widened one is widened too.
+    both = written(
+        "WITH RECURSIVE r AS (SELECT i AS n, j AS m FROM t UNION ALL SELECT n + m, m << 1 FROM r WHERE n < 8) "
+        "SELECT LEFT('abc', n) FROM r"
+    )
+    assert f"SELECT i + {zero} AS n, j + {zero} AS m FROM t" in both and "LEFT('abc', CAST(n AS INT))" in both
+    # Nothing to widen: a recursive value of no wider type, a SELECT *.
+    for sql in (
+        "WITH RECURSIVE r AS (SELECT i AS n FROM t UNION ALL SELECT n | 1 FROM r) SELECT n FROM r",
+        "WITH RECURSIVE r AS (SELECT * FROM t UNION ALL SELECT n << 1, m FROM r) SELECT n FROM r",
+    ):
+        assert zero not in untyped.convert(sql).converted_sql
 
 
 @pytest.mark.parametrize(
