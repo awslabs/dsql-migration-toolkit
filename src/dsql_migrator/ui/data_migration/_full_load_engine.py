@@ -7754,7 +7754,8 @@ def run_full_load_retry(
         # HERE -- after the ledger read, before the pre-drops and before any snapshot
         # (every reader's, and the shared PostgreSQL anchor's, open inside
         # _migrate_tables_in_parallel). A refused table is recorded FAILED and leaves the
-        # run: never dropped (out of replace_tables), never loaded.
+        # run, as does one a Stop kept from its guard: never dropped (out of
+        # replace_tables, so its foreign keys and views stay too), never loaded.
         retry_set = set(retry_names)
         if cdc_additions:
             guarded, refused, stopped = _guard_cdc_additions(
@@ -7766,8 +7767,8 @@ def run_full_load_retry(
             excluded = refused | stopped
             base = getattr(migrator, "_inputs", None)
             bind = getattr(migrator, "bind_run_inputs", None)
-            if refused and isinstance(base, DataMigrationInputs) and callable(bind):
-                bind(replace(base, replace_tables=frozenset(base.replace_tables - refused)))
+            if excluded and isinstance(base, DataMigrationInputs) and callable(bind):
+                bind(replace(base, replace_tables=frozenset(base.replace_tables - excluded)))
         # As run_full_load: name the enabled target triggers this retry's rows fire and the
         # ones its drops take, once the ledger step, the index-only tables and the guard
         # settled what it loads and replaces, before the pre-drops below drop a dependent
