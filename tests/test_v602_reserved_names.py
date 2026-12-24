@@ -77,6 +77,33 @@ def test_a_server_that_stores_table_names_in_lower_case_gets_them_so() -> None:
     assert result.converted_sql == 'SELECT "User".id FROM "User"'
 
 
+@pytest.mark.parametrize("evaluated", [False, True])
+def test_a_qualifier_that_names_the_inserted_table_is_spelled_as_it(evaluated: bool) -> None:
+    sql = "INSERT INTO User (id, n) VALUES (1, 2) ON DUPLICATE KEY UPDATE n = User.n + VALUES(n)"
+    if evaluated:
+        result = _known(sql.replace("User", "user"), names=(("shop.User", ("id", "n")),))
+        assert _notes(result) == []
+    else:
+        result = QueryConverter().convert(sql)
+        (note,) = _notes(result)
+        assert note.startswith('User (written "User") is')
+    assert result.converted_sql == (
+        'INSERT INTO "User" (id, n) VALUES (1, 2) ON CONFLICT DO UPDATE SET n = "User".n + EXCLUDED.n'
+    )
+
+
+def test_a_qualifier_in_a_new_tables_check_is_spelled_as_it() -> None:
+    result = QueryConverter().convert("CREATE TABLE User (id INT PRIMARY KEY, n INT, CHECK (User.n > 1))")
+    assert result.converted_sql == (
+        'CREATE TABLE "User" (id INT PRIMARY KEY, n INT, CHECK ("User".n > 1))'
+    )
+
+
+def test_a_delete_target_is_spelled_as_the_alias_it_names() -> None:
+    result = QueryConverter().convert("DELETE User FROM t AS User")
+    assert result.converted_sql == 'DELETE "user" FROM t AS "user"'
+
+
 def test_two_tables_that_differ_only_in_case_give_no_other_spelling() -> None:
     names = (("User", ("id",)), ("user", ("id",)))
     assert _known("SELECT id FROM USER", names=names).converted_sql == 'SELECT id FROM "USER"'

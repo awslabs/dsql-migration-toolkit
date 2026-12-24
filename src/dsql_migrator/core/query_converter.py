@@ -5142,6 +5142,18 @@ def _named_table(ident: exp.Identifier, scopes: "_Scopes") -> Optional[exp.Table
             and scopes.source_outputs(item) is None
         ):
             return item
+        if item is None:
+            # The table an INSERT writes, in its ON DUPLICATE KEY UPDATE, or a CREATE TABLE's
+            # own, in a CHECK.
+            holder = parent.find_ancestor(exp.Insert, exp.Create)
+            target = holder.this if holder is not None else None
+            target = target.this if isinstance(target, exp.Schema) else target
+            if (
+                isinstance(target, exp.Table)
+                and isinstance(target.this, exp.Identifier)
+                and _key(target.this) == _key(ident)
+            ):
+                return target
     return None
 
 
