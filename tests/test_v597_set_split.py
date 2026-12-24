@@ -308,7 +308,10 @@ def test_a_set_of_several_in_a_routines_body_is_left_as_before() -> None:
         "CREATE PROCEDURE p() AS BEGIN SET NAMES utf8mb4, time_zone = '+00:00'; END"
     )
     assert result.classification is MANUAL
-    messages = [m for _code, _c, m in _notes(result)]
+    # After the procedure's own note (it does not run on Aurora DSQL).
+    (code, _c, _m), *settings = _notes(result)
+    assert code == "STORED_PROGRAM"
+    messages = [m for _code, _c, m in settings]
     assert messages[0].startswith("This SET also sets NAMES. ")
     assert messages[1].startswith("This SET also sets time_zone. ")
 

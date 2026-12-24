@@ -42,6 +42,7 @@ from dsql_migrator.core.query_converter import (
     CODE_MYSQL_ONLY_DML,
     CODE_PARSE_ERROR,
     CODE_SESSION_SETTING,
+    CODE_STORED_PROGRAM,
     CODE_TIME_ZONE,
     CODE_USER_VARIABLE,
     QueryConversionResult,
@@ -504,12 +505,13 @@ def test_a_collate_in_a_set_of_several_is_not_said_to_be_left_out() -> None:
     )
     assert result.classification is Classification.MANUAL
     assert _codes(result) == [
+        CODE_STORED_PROGRAM,
         CODE_SESSION_SETTING,
         CODE_SESSION_SETTING,
         CODE_COLLATION_LEFT_OUT,
     ]
-    assert f"run {_CLIENT_ENCODING} as a statement of its own" in result.warnings[1].message
-    collation = result.warnings[2]
+    assert f"run {_CLIENT_ENCODING} as a statement of its own" in result.warnings[2].message
+    collation = result.warnings[3]
     assert collation.classification is Classification.AUTO
     assert collation.message.startswith(f"{_CLIENT_ENCODING} has no COLLATE utf8mb4_general_ci: ")
     assert all("is left out" not in w.message for w in result.warnings)
@@ -710,7 +712,7 @@ def test_several_settings_in_one_set() -> None:
     result = _convert(
         "mysql", "CREATE PROCEDURE p() BEGIN SET NAMES utf8mb4, time_zone = '+00:00'; END"
     )
-    assert _codes(result) == [CODE_TIME_ZONE, CODE_SESSION_SETTING]
+    assert _codes(result) == [CODE_STORED_PROGRAM, CODE_TIME_ZONE, CODE_SESSION_SETTING]
     (names,) = _session_notes(result)
     assert names.startswith("This SET also sets time_zone. ")
 
