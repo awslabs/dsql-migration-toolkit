@@ -841,12 +841,23 @@ _NUMERIC_OPERATIONS = (
     *_NUMERIC_AGGREGATES,
 )
 # MySQL's bit operators -- over integers an integer on Aurora DSQL too, 0 exactly where MySQL's
-# is but for a shift past the type's width (MySQL's are 64 unsigned bits: a known issue
-# wherever the shift is computed).
-_BITWISE = (
-    exp.BitwiseAnd, exp.BitwiseOr, exp.BitwiseXor, exp.BitwiseLeftShift, exp.BitwiseRightShift,
-    exp.BitwiseNot,
-)
+# is (written over 64 bits: "MySQL's bit operators" in _rewrite_mysql_calls).
+_SHIFTS = (exp.BitwiseLeftShift, exp.BitwiseRightShift)
+_BITWISE = (exp.BitwiseAnd, exp.BitwiseOr, exp.BitwiseXor, *_SHIFTS, exp.BitwiseNot)
+_BIT_AGGREGATES = (exp.BitwiseAndAgg, exp.BitwiseOrAgg, exp.BitwiseXorAgg)
+# The arguments Aurora DSQL's functions take as an integer, never a bigint.
+_INTEGER_ARGUMENTS: "dict[type, tuple[str, ...]]" = {
+    exp.Substring: ("start", "length"),
+    exp.Left: ("expression",),
+    exp.Right: ("expression",),
+    exp.Pad: ("expression",),
+    exp.Repeat: ("times",),
+    exp.Space: ("this",),
+    exp.Round: ("decimals",),
+    exp.Trunc: ("decimals",),
+    exp.Chr: ("expressions",),
+    exp.StrPosition: ("position",),
+}
 # The values Aurora DSQL never computes as a boolean, each 0 where MySQL's is (a shift as
 # _BITWISE says): arithmetic, the bit operators, the numeric functions and aggregates. Not
 # MIN / MAX: of their argument's type (MAX(name) a string), a number only when it is one.
@@ -1077,6 +1088,34 @@ def _condition_value_note(name: str, kind: str, declared: Optional[str]) -> str:
         f"{name} ({_CONDITION_KIND_NAMES.get(kind, 'not a number')}) is tested as a condition. "
         f"MySQL reads it as a number there, {refused} Write the test you mean, for example "
         f"{name} IS NOT NULL."
+    )
+
+
+def _bit_operand_note(name: str, kind: str) -> str:
+    """The note on ``name``, an operand of a bit operator that is no integer: a DOUBLE
+    (``double``) or a string, a date, JSON or bytes (``other``)."""
+    if kind == "double":
+        return (
+            f"A bit operator reads {name}, a double precision number on Aurora DSQL, which has no "
+            "bit operator for one (42883). MySQL rounds it to a whole number first. Write "
+            f"CAST({name} AS BIGINT), and check a value that ends in .5: the two may round it apart."
+        )
+    return (
+        f"A bit operator reads {name}, which is not a number. MySQL makes a number of it (MySQL 8.0 "
+        "computes over a binary string's bytes), and Aurora DSQL has no bit operator for it "
+        "(42883). Write "
+        f"CAST({name} AS BIGINT) where it always holds a whole number."
+    )
+
+
+def _unsigned_bits_note(name: str) -> str:
+    """The note on ``name``, a bit operator's result whose top bit is, or may be, set."""
+    return (
+        f"MySQL's bit operators return an unsigned 64-bit number, so {name} can be "
+        "9223372036854775808 or more there. Aurora DSQL returns the negative number with the same "
+        "bits (~5 is 18446744073709551610 on MySQL, -6 on Aurora DSQL). Where the number itself is "
+        f"used, write MOD(CAST({name} AS DECIMAL(20)) + 18446744073709551616, "
+        "18446744073709551616). Another bit operator and a test against 0 need no change."
     )
 
 
@@ -2945,6 +2984,81 @@ def _rewrite_mysql_calls(
             return next(k for k in ("float8", "float4", "decimal") if k in kinds)
         return kinds.pop() if len(kinds) == 1 else None
 
+    # Each bit operator (and BIT_AND / BIT_OR / BIT_XOR) already written, by id: the node, the
+    # type Aurora DSQL computes it in, and whether its top bit is set (:func:`top_bit`).
+    bits: dict = {}
+
+    @bounded
+    def bit_type(node: Optional[exp.Expression]) -> Optional[str]:
+        """The type Aurora DSQL computes a value in, as its bit operators tell them apart:
+        ``int`` (a smallint too), ``bigint``, ``numeric`` -- a BIGINT UNSIGNED column, a DIV, a
+        SUM of a bigint, FLOOR of a fraction (a whole double precision too) -- ``double``,
+        ``other`` (a string, a date, JSON, bytes), or None: not known."""
+
+        def widest(values: "list") -> Optional[str]:
+            types = {bit_type(v) for v in values if v is not None and not isinstance(v, exp.Null)}
+            if None in types:
+                return None
+            return next((t for t in ("other", "double", "numeric", "bigint", "int") if t in types), None)
+
+        while isinstance(node, (exp.Paren, exp.Neg, exp.Abs, exp.Min, exp.Max, exp.AnyValue, exp.Window,
+                                exp.Distinct, *_VALUE_WINDOW_FUNCTIONS)) and _DAY_COUNT not in node.meta:
+            node = node.expressions[0] if isinstance(node, exp.Distinct) else node.this
+        if node is None:
+            return None
+        known = bits.get(id(node))
+        if known is not None and known[0] is node:
+            return known[1]
+        value = _integer_literal(node.unnest()) if isinstance(node, exp.Literal) else None
+        if value is not None:
+            return "int" if value < 1 << 31 else "bigint" if value < 1 << 63 else "numeric"
+        if isinstance(node, exp.Literal) and node.is_string and re.fullmatch(r"-?\d{1,9}", node.name):
+            return "int"  # '5' & 1: Aurora DSQL reads the literal as the integer
+        if isinstance(node, _BITWISE):
+            return widest([node.this] if isinstance(node, (exp.BitwiseNot, *_SHIFTS)) else [node.this, node.expression])
+        kind = kind_of(node)
+        if kind == "decimal":
+            return "numeric"
+        if isinstance(node, (exp.Floor, exp.Ceil)) or isinstance(node, (exp.Round, exp.Trunc)) and (
+            node.args.get("decimals") is None
+        ):
+            return "numeric" if kind in _NUMERIC_KINDS else None  # whole, in a type without bits
+        if kind in _FLOAT_KINDS or isinstance(node, (exp.Div, exp.Pow, exp.Sqrt, exp.Exp, exp.Ln, exp.Log)):
+            return "double"
+        if kind != "integer":
+            return "other" if kind is not None and kind != "boolean" else None
+        if isinstance(node, exp.Column):
+            declared = ((column_type(node) if column_type is not None else None) or "").strip().lower()
+            size = re.match(r"bit\s*\(\s*(\d+)", declared)
+            if size is not None:
+                return "int" if int(size.group(1)) <= 31 else "bigint" if int(size.group(1)) <= 63 else "numeric"
+            unsigned = "unsigned" in declared
+            if declared.startswith(("bigint", "serial")):
+                return "numeric" if unsigned or declared.startswith("serial") else "bigint"
+            return "bigint" if unsigned and declared.startswith("int") else "int"
+        if isinstance(node, (exp.Cast, exp.TryCast)):
+            return "bigint" if node.args["to"].this == exp.DataType.Type.BIGINT else "int"
+        if isinstance(node, exp.IntDiv):
+            return "numeric"
+        if isinstance(node, (exp.Count, exp.BitwiseCount, *_node_names(RowNumber="", Rank="", DenseRank=""))):
+            return "bigint"
+        if isinstance(node, exp.Sum):
+            return {"int": "bigint", None: None}.get(bit_type(_aggregated(node)), "numeric")
+        if isinstance(node, _CHAINED) and _DAY_COUNT not in node.meta:
+            operators, start = chain(node, _CHAINED)
+            return widest([start, *(operator.expression for operator in operators)])
+        if isinstance(node, exp.Subquery):
+            return bit_type(_scalar_projection(node))
+        if isinstance(node, (exp.Coalesce, exp.Greatest, exp.Least)):
+            return widest([node.this, *node.expressions])
+        if isinstance(node, exp.Nullif):
+            return bit_type(node.this)
+        if isinstance(node, exp.If):
+            return widest([node.args.get("true"), node.args.get("false")])
+        if isinstance(node, exp.Case):
+            return widest([b.args.get("true") for b in node.args.get("ifs") or ()] + [node.args.get("default")])
+        return "int"
+
     def null_checked(node: exp.Expression) -> exp.Expression:
         """The GREATEST / LEAST inside the NULL check written for it (CASE WHEN a IS NULL OR
         ... THEN NULL ELSE GREATEST(a, ...) END), else ``node`` itself."""
@@ -3283,6 +3397,8 @@ def _rewrite_mysql_calls(
         if kind in ("datetime", "timestamp", "time"):
             precision = fraction_digits(node)
             return f"{kind}({precision})" if precision else kind
+        if kind == "integer":  # of the width Aurora DSQL computes it with
+            return {"int": "int", "numeric": "bigint unsigned"}.get(bit_type(node) or "", "bigint")
         return _KIND_TYPES.get(kind or "")
 
     def zero_steps(document: exp.Expression) -> int:
@@ -5535,6 +5651,204 @@ def _rewrite_mysql_calls(
                 elif kind is not None and kind not in allowed:
                     return False
         return True
+
+    # MySQL's bit operators read their operands as 64 unsigned bits and answer in them; Aurora
+    # DSQL's compute in the operands' own type, int, bigint or smallint (1 << 40 is 256 there),
+    # and have no numeric or double precision form. Each is written over a bigint, which holds
+    # the same 64 bits:
+    # * a shift's left operand cast to one, but for two literals whose result an int holds; its
+    #   count, which Aurora DSQL takes as an int, cast to that, and a literal count outside 0 to
+    #   63 -- MySQL shifts every bit out -- (x & 0), NULL where x is;
+    # * a numeric operand (a BIGINT UNSIGNED, a DECIMAL, a DIV) cast to one, rounded as MySQL
+    #   rounds it, and a literal of 2^63 or more as the bigint of its bits. A double precision
+    #   one, a string, a date is reported;
+    # * the result cast to an int where Aurora DSQL takes only that (LEFT(s, 1 << n)).
+    # The one difference left is the sign: where the top bit is set, MySQL's number is 2^63 or
+    # more and the bigint of the same bits negative. A >> of one fills with ones there, which
+    # are masked off; another result whose top bit is visibly set (~x, x | -1; not a column,
+    # whose values are not known) is reported where its number shows.
+    def top_bit(node: Optional[exp.Expression]) -> Optional[bool]:
+        """Whether a value's 64th bit is set, by its form alone: True, False -- a column's
+        too -- or None, either."""
+        while isinstance(node, exp.Paren) or (
+            isinstance(node, exp.Cast) and _pg_type_kind(node.args.get("to")) == "integer"
+        ):
+            node = node.this
+        known = bits.get(id(node))
+        if known is not None and known[0] is node:
+            return known[2]
+        value = _integer_literal(node)
+        if value is not None:
+            return bool(value >> 63 & 1)
+        return None if isinstance(node, exp.Neg) else False
+
+    def as_type(value: exp.Expression, to: str) -> exp.Expression:
+        """``value`` cast where it stands, without the parentheses it stood in."""
+        cast = exp.Cast(this=exp.Null(), to=exp.DataType.build(to))
+        value.replace(cast)
+        cast.set("this", value.this if isinstance(value, exp.Paren) else value)
+        return cast
+
+    def bit_operand(value: exp.Expression, *, widened: bool = False) -> None:
+        """An operand as a bit operator takes it: a numeric one -- ``widened``, any but a
+        bigint -- cast to a bigint."""
+        kind = bit_type(value)
+        if isinstance(value, exp.Literal) and value.is_string and value.name.isdigit() and kind == "int":
+            number = exp.Literal.number(int(value.name))  # '5': the number MySQL makes of it
+            value.replace(number)
+            value = number
+        literal = _integer_literal(value)
+        if literal is not None and 1 << 63 <= literal < 1 << 64:
+            signed: exp.Expression = exp.Neg(this=exp.Literal.number((1 << 64) - literal))
+            value.replace(signed)
+            if widened or literal == 1 << 63:
+                as_type(signed, "BIGINT")
+        elif kind in ("double", "other"):
+            issue(_bit_operand_note(_shown_value(value.unnest()), kind))
+        elif kind == "numeric" or widened and kind != "bigint":
+            as_type(value, "BIGINT")
+
+    def put_operator(node: exp.Expression, new: exp.Expression) -> None:
+        """``new``, a bit operator, in the place of ``node``."""
+        nested = isinstance(node.parent, (exp.Binary, exp.Unary, exp.Predicate, exp.Concat)) and not isinstance(
+            node.parent, exp.Paren
+        )
+        node.replace(exp.Paren(this=new) if nested else new)
+
+    def shifted(node: exp.Expression) -> "tuple[exp.Expression, Optional[str], Optional[bool]]":
+        """A shift as Aurora DSQL computes MySQL's, with its type and its :func:`top_bit`."""
+        left, count = _integer_literal(node.this), _integer_literal(node.expression)
+        moves_left = isinstance(node, exp.BitwiseLeftShift)
+        if count is not None and not 0 <= count <= 63:
+            bit_operand(node.this, widened=True)
+            cleared = exp.BitwiseAnd(this=node.this.copy(), expression=exp.Literal.number(0))
+            put_operator(node, cleared)
+            return cleared, "bigint", False
+        if left is not None and count is not None and 0 <= left < 1 << 31:
+            if count < 32 and (left << count if moves_left else left) < 1 << 31:
+                return node, "int", False
+        sign = top_bit(node.this)
+        bit_operand(node.this, widened=True)
+        if count is None:
+            kind = bit_type(node.expression)
+            if kind in ("double", "other"):
+                issue(_bit_operand_note(_shown_value(node.expression.unnest()), kind))
+            elif kind != "int":
+                as_type(node.expression, "INT")
+        if moves_left and left is not None and count is not None:
+            return node, "bigint", bool(left << count >> 63 & 1)
+        if moves_left and count == 63:
+            return node, "bigint", None
+        if sign is False or count == 0:
+            return node, "bigint", sign
+        if moves_left or count is None:
+            return node, "bigint", None
+        masked = exp.BitwiseAnd(this=exp.Null(), expression=exp.Literal.number((1 << 64 - count) - 1))
+        put_operator(node, masked)
+        masked.set("this", exp.Paren(this=node))
+        return masked, "bigint", False
+
+    def written_bits(node: exp.Expression) -> "tuple[exp.Expression, Optional[str], Optional[bool]]":
+        """A bit operator or aggregate as :func:`shifted` returns a shift."""
+        if isinstance(node, _SHIFTS):
+            return shifted(node)
+        if isinstance(node, _BIT_AGGREGATES):
+            value = _aggregated(node)
+            if value is None:
+                return node, None, False
+            sign = top_bit(value)
+            bit_operand(value)
+            return node, bit_type(_aggregated(node)), sign
+        if isinstance(node, exp.BitwiseNot):
+            sign = top_bit(node.this)
+            bit_operand(node.this)
+            return node, bit_type(node), None if sign is None else not sign
+        signs = [top_bit(node.this), top_bit(node.expression)]
+        for key in ("this", "expression"):
+            bit_operand(node.args[key])
+        if isinstance(node, exp.BitwiseAnd):
+            sign = False if False in signs else None if None in signs else True
+        elif isinstance(node, exp.BitwiseOr):
+            sign = True if True in signs else None if None in signs else False
+        else:
+            sign = None if None in signs else signs[0] != signs[1]
+        return node, bit_type(node), sign
+
+    def takes_integer(node: exp.Expression) -> bool:
+        """Whether the value ``node`` is part of stands where Aurora DSQL takes an integer and
+        no bigint: a function's (:data:`_INTEGER_ARGUMENTS`), the days added to a date, a
+        recursive CTE's column that is an integer in its first SELECT."""
+        while True:
+            held, parent = standing(node)
+            if parent is None or isinstance(parent, _SHIFTS) and held is parent.expression:
+                return False
+            if held.arg_key in _INTEGER_ARGUMENTS.get(type(parent), ()) or id(held) in integer_outputs:
+                return True
+            if isinstance(parent, (exp.Add, exp.Sub)) and held is parent.expression and kind_of(parent.this) == "date":
+                return True
+            branch = isinstance(parent, exp.If) and held.arg_key in ("true", "false") or (
+                isinstance(parent, exp.Case) and held.arg_key in ("ifs", "default")
+            )
+            if not branch and not isinstance(
+                parent, (exp.Add, exp.Sub, exp.Mul, exp.Mod, exp.Neg, exp.Abs, exp.Coalesce, *_BITWISE)
+            ):
+                return False
+            node = parent
+
+    def number_shows(node: exp.Expression) -> bool:
+        """Whether the number of a bit operator's result, not only its bits, matters where it
+        stands: not to another bit operator, CAST(... AS SIGNED), an IS NULL, a COUNT, a GROUP
+        BY, a condition, or an = with a literal that is not negative or another one's."""
+        held, parent = standing(node)
+        if isinstance(parent, _SHIFTS) and held is parent.expression:
+            return True
+        if isinstance(parent, (*_BITWISE, *_BIT_AGGREGATES, exp.Count, exp.Group)) or id(held) in tested:
+            return False
+        if isinstance(parent, exp.Cast):
+            return _pg_type_kind(parent.args.get("to")) != "integer"
+        if isinstance(parent, exp.Is):
+            return not isinstance(parent.expression, exp.Null)
+        if isinstance(parent, _EQUALITIES) and not assigned(parent):
+            other = parent.expression if parent.this is held else parent.this
+            return (_integer_literal(other) or 0) < 0 or (
+                _integer_literal(other) is None and not isinstance(other.unnest(), _BITWISE)
+            )
+        return True
+
+    bit_nodes = nodes(*_BITWISE, *_BIT_AGGREGATES, innermost=True)
+    if bit_nodes:
+        integer_outputs: set = set()
+        for cte in nodes(exp.CTE):
+            if isinstance(cte.parent, exp.With) and cte.parent.args.get("recursive") and isinstance(
+                cte.this, exp.SetOperation
+            ):
+                branches = _output_queries(cte.this)
+                for position in range(min(len(branch.expressions) for branch in branches)):
+                    if bit_type(branches[0].expressions[position].unalias()) == "int":
+                        integer_outputs.update(
+                            id(branch.expressions[position].unalias()) for branch in branches[1:]
+                        )
+        tested = {
+            id(value)
+            for slot in nodes(exp.Where, exp.Having, exp.Join, exp.Connector, exp.Not, exp.If, exp.Is)
+            for value in conditions(slot) if value is not None
+        }
+        done = []
+        for node in bit_nodes:
+            outcome = written_bits(node)
+            if id(node) in integer_outputs:
+                integer_outputs.add(id(outcome[0]))
+            if id(node) in tested:
+                tested.add(id(outcome[0]))
+            bits[id(outcome[0])] = outcome
+            if outcome[0] is not node:
+                bits[id(node)] = (node, "bigint", None)
+            done.append(outcome)
+        for node, kind, sign in done:
+            if sign is not False and number_shows(node):
+                issue(_unsigned_bits_note(_shown_value(node)))
+            if kind == "bigint" and not isinstance(standing(node)[1], _BITWISE) and takes_integer(node):
+                as_type(node, "INT")
 
     if inline_having is not None:
         # HAVING c over COUNT(*) AS c is read as the COUNT(*) -- or as the GROUP BY column of

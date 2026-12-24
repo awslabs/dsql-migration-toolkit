@@ -193,14 +193,14 @@ def test_what_is_no_boolean_or_goes_into_one_is_unchanged(sql: str, written: str
     ("sql", "written"),
     [
         # FAILS WITHOUT THE FIX: left as written, which Aurora DSQL refuses (42804).
-        ("SELECT id FROM t13 WHERE x >> 1", "SELECT id FROM t13 WHERE (x >> 1) <> 0"),
+        ("SELECT id FROM t13 WHERE x >> 1", "SELECT id FROM t13 WHERE (CAST(x AS BIGINT) >> 1) <> 0"),
         ("SELECT id FROM t13 WHERE ~x", "SELECT id FROM t13 WHERE (~x) <> 0"),
-        ("SELECT IF(x << 1, 1, 2) FROM t13", "SELECT CASE WHEN (x << 1) <> 0 THEN 1 ELSE 2 END FROM t13"),
+        ("SELECT IF(x << 1, 1, 2) FROM t13", "SELECT CASE WHEN (CAST(x AS BIGINT) << 1) <> 0 THEN 1 ELSE 2 END FROM t13"),
         ("SELECT !~x FROM t13", "SELECT NOT ((~x) <> 0) FROM t13"),
-        ("UPDATE t13 SET y = 1 WHERE x << 1", "UPDATE t13 SET y = 1 WHERE (x << 1) <> 0"),
+        ("UPDATE t13 SET y = 1 WHERE x << 1", "UPDATE t13 SET y = 1 WHERE (CAST(x AS BIGINT) << 1) <> 0"),
         # FAILS WITHOUT THE FIX: ~ of a boolean, which Aurora DSQL has no operator for (42883).
-        ("SELECT ~!x FROM t13", "SELECT ~CAST(NOT (x <> 0) AS INT) FROM t13"),
-        ("SELECT ~paid FROM t", "SELECT ~CAST(paid AS INT) FROM t"),
+        ("SELECT ~!x & 1 FROM t13", "SELECT (~CAST(NOT (x <> 0) AS INT)) & 1 FROM t13"),
+        ("SELECT ~paid & 1 FROM t", "SELECT (~CAST(paid AS INT)) & 1 FROM t"),
     ],
 )
 def test_a_shift_or_a_tilde_keeps_mysqls_reading(sql: str, written: str) -> None:

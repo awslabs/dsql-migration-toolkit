@@ -545,8 +545,9 @@ _FACTS_9_1 = [
     (MYSQL, "SELECT id FROM t WHERE !x IS NULL", "SELECT id FROM t WHERE (NOT (x <> 0)) IS NULL",
      AUTO, []),
     (MYSQL, "SELECT id FROM t WHERE !qty", "SELECT id FROM t WHERE NOT (qty <> 0)", AUTO, []),
-    # A bit operator's value is not rewritten: ~0 stays ~0, which Aurora DSQL computes signed.
-    (MYSQL, "SELECT ~0", "SELECT ~0", AUTO, []),
+    # A bit operator is computed over 64 bits; a result whose top bit is set is flagged.
+    (MYSQL, "SELECT 1 << 40", "SELECT CAST(1 AS BIGINT) << 40", AUTO, []),
+    (MYSQL, "SELECT ~0", "SELECT ~0", MANUAL_GRADE, ["MYSQL_SEMANTICS"]),
     # A MySQL bit-value or hexadecimal literal becomes a bit string, flagged.
     (MYSQL, "SELECT b'101', x'1F', 0x1F", "SELECT b'101', x'1F', x'1F'", MANUAL_GRADE,
      ["BIT_STRING"]),

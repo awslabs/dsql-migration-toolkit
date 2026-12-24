@@ -750,12 +750,15 @@ def test_the_long_key_line(language: str) -> None:
     assert _FOREIGN_KEY[language] in line, language
 
 
-def test_mysql_bit_operators_are_left_to_aurora_dsqls_signed_reading() -> None:
-    # MySQL: ~0 is 18446744073709551615, 1 << 40 is 1099511627776; Aurora DSQL computes in
-    # the operands' own signed type (-1, and 256 for a plain integer). Converted as written.
-    for sql in ("SELECT ~0 FROM t", "SELECT 1 << 40 FROM t"):
-        result = _convert(sql)
-        assert (result.converted_sql, result.classification) == (sql, Classification.AUTO)
+def test_mysql_bit_operators_are_written_over_64_bits_since() -> None:
+    # This release left MySQL's unsigned 64-bit reading a known issue; it is fixed since: a
+    # shift is computed over a bigint, and a result whose top bit is set is flagged.
+    shifted = _convert("SELECT 1 << 40 FROM t")
+    assert shifted.converted_sql == "SELECT CAST(1 AS BIGINT) << 40 FROM t"
+    assert shifted.classification is Classification.AUTO
+    complement = _convert("SELECT ~0 FROM t")
+    assert complement.converted_sql == "SELECT ~0 FROM t"
+    assert complement.classification is Classification.MANUAL
     assert _convert("SELECT -2 ^ 1 FROM t").converted_sql == "SELECT -2 # 1 FROM t"
 
 
