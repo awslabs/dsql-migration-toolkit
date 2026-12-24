@@ -50,7 +50,7 @@ converts what converts deterministically, loads the data, optionally keeps it in
 
 | | **Local** | **ECS Fargate** | **EC2 (from source)** |
 |---|---|---|---|
-| Best for | Evaluation, small migrations | Real / large-scale migrations | No containers/ECR or Lambda allowed |
+| Best for | Evaluation, small migrations | Real / large-scale migrations | No VPN and no domain, or no containers/ECR or Lambda allowed |
 | Setup | `uv sync` + run | One command, no image build | One command, no image |
 | Data path | Through your machine | Stays in AWS | Stays in AWS |
 | Guide | below | [Deploy on ECS Fargate](deploy/DEPLOYMENT.md#deploy-on-ecs-fargate) | [Run on a single EC2 host](deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source-lambda-free) |
@@ -70,17 +70,23 @@ Open `http://127.0.0.1:8080` and start from **Connect**
 To deploy it in your AWS account instead (v0.1.603 or later), pick where it runs. Either command
 finds the VPC, subnets and ports, shows what it will create, and asks first.
 
-**ECS Fargate** (the default, recommended for real migrations):
+**ECS Fargate** (the default, recommended for real migrations). The app opens only from inside
+the VPC or over a VPN, unless you
+[make it public](deploy/DEPLOYMENT.md#public-access-with-a-cognito-sign-in) with a domain you own:
 
 ```bash
 uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>"
 ```
 
-**A single EC2 host** (only if your account cannot use containers/ECR or Lambda):
+**A single EC2 host** (if you have no VPN and no domain, or cannot use containers/ECR or Lambda).
+The app opens on `localhost` over an SSM port-forward:
 
 ```bash
 uv run dsql-migration-toolkit deploy --target ec2 --dsql "<cluster ARN>" --source "<RDS identifier>"
 ```
+
+The source's security group must accept the app:
+[how to add the rule](deploy/DEPLOYMENT.md#let-the-source-accept-the-app).
 
 ## Prerequisites
 
@@ -90,7 +96,8 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<cluster ARN>" --sourc
   ([§1.6](docs/manual/en/01-setup.md#16-prepare-the-source-for-cdc)).
 - **Target:** an Aurora DSQL cluster in the **same AWS region** as the source.
 - **AWS credentials** with `dsql:DbConnect` (`dsql:DbConnectAdmin` for the `admin` user).
-- **Local run only:** Python 3.10+ and [`uv`](https://docs.astral.sh/uv/).
+  Deploying needs [more](deploy/DEPLOYMENT.md#1-prerequisites).
+- **[`uv`](https://docs.astral.sh/uv/)**, to run or deploy it, and Python 3.10+.
 
 > Full checklist: [§1.1](docs/manual/en/01-setup.md#11-prerequisites).
 
@@ -105,13 +112,18 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<cluster ARN>" --sourc
   re-create it yourself, a trigger only after the data load (at cut over for a CDC
   migration).
 - **CDC does not replicate DDL.** You make a source schema change on Aurora DSQL yourself.
+- **This tool does not copy changes back to the source.** To be able to return after the cut
+  over with the data written in Aurora DSQL, look at
+  [**dsql-fallback-replicator**](https://github.com/awslabs/dsql-fallback-replicator), a separate
+  open-source project that replicates Aurora DSQL to a clone of the original database. Set it
+  up days before you cut over, and stop this tool's CDC before you start its replication.
 - **Aurora DSQL's own limits apply:** at most 3,000 rows per transaction, about 1 MiB per
   value, and more ([Chapter 6](docs/manual/en/06-limitations.md)).
 
 ## Documentation
 
 - [**User manual**](docs/manual/README.md): each step, performance results, limitations, FAQ
-- [**Deployment guide**](deploy/DEPLOYMENT.md): parameters, Cognito, AI assist, teardown,
+- [**Deployment guide**](deploy/DEPLOYMENT.md): opening the app, updating, AI assist, teardown,
   [environment variables](deploy/REFERENCE.md#environment-variables)
 - [**Changelog**](CHANGELOG.md)
 

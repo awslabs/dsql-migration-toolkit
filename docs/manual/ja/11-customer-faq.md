@@ -28,7 +28,7 @@ Amazon **RDS / Aurora MySQL または PostgreSQL → Amazon Aurora DSQL**、単�
 |---|---|---|
 | **ローカルで実行** | 手早い評価や小規模な作業 | ノート PC/ワークステーション上で起動する Web UI（デフォルトは `http://127.0.0.1:8080`）。開始が最も速い方法です |
 | **AWS（ECS Fargate）にデプロイ** | 実際の本番移行 | Application Load Balancer の背後で動く単一タスク（オプションで Amazon Cognito によるゲート）。チームでアクセスを共有でき、長時間かかる移行も確実に進められます |
-| **単一 EC2 ホストで実行**（ソースから） | コンテナ/ECR や AWS Lambda を使えないアカウント | 同じエンジンが VPC 内でソースのまま（`git clone` + `uv` + systemd サービス）動作します。SSM ポートフォワードで接続し、状態は保持型 EBS ボリュームに置き、Fargate の ALB/ECR/Cognito のフロントドアはありません |
+| **単一 EC2 ホストで実行**（ソースから） | VPC への VPN もドメインもない場合、またはコンテナ/ECR や AWS Lambda を使えないアカウント | 同じエンジンが VPC 内でソースのまま（`git clone` + `uv` + systemd サービス）動作します。SSM ポートフォワードで接続し、状態は保持型 EBS ボリュームに置き、Fargate の ALB/ECR/Cognito のフロントドアはありません |
 
 いずれの場合もソースは読み取り専用でアクセスされます。ローカル・Fargate の実行方法は [第1章 §1.2–§1.3](01-setup.md)、EC2 ホストの手順は [デプロイガイド](../../../deploy/DEPLOYMENT.ja.md#単一-ec2-ホストで実行-ソースからlambda-free) をご覧ください。
 

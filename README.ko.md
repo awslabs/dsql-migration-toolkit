@@ -50,7 +50,7 @@ Amazon RDS / Aurora **MySQL** 또는 **PostgreSQL**을 분산형 PostgreSQL 호�
 
 | | **로컬** | **ECS Fargate** | **EC2 (소스 실행)** |
 |---|---|---|---|
-| 적합한 용도 | 평가, 소규모 마이그레이션 | 실제·대규모 마이그레이션 | 컨테이너/ECR·Lambda 사용 불가 |
+| 적합한 용도 | 평가, 소규모 마이그레이션 | 실제·대규모 마이그레이션 | VPN도 도메인도 없음, 또는 컨테이너/ECR·Lambda 사용 불가 |
 | 셋업 | `uv sync` + 실행 | 명령 하나, 이미지 빌드 없음 | 명령 하나, 이미지 없음 |
 | 데이터 경로 | 내 머신을 경유 | AWS 내부에 머무름 | AWS 내부에 머무름 |
 | 안내 | 아래 | [ECS Fargate 배포](deploy/DEPLOYMENT.ko.md#ecs-fargate에-배포) | [단일 EC2 호스트에서 실행](deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서-lambda-free) |
@@ -70,17 +70,22 @@ uv run dsql-migration-toolkit ui
 내 AWS 계정에 배포하려면(v0.1.603 이상) 실행할 곳을 고르세요. 두 명령 모두 VPC, 서브넷, 포트를 찾아
 만들 것을 보여 준 다음 확인을 받습니다.
 
-**ECS Fargate** (기본값, 실제 마이그레이션에 권장):
+**ECS Fargate** (기본값, 실제 마이그레이션에 권장). 앱은 VPC 안에서 또는 VPN으로만 열립니다. 보유한
+도메인이 있으면 [공개](deploy/DEPLOYMENT.ko.md#cognito-로그인으로-공개하기)할 수도 있습니다.
 
 ```bash
 uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
 ```
 
-**단일 EC2 호스트** (계정에서 컨테이너/ECR이나 Lambda를 쓸 수 없을 때만):
+**단일 EC2 호스트** (VPN도 도메인도 없거나, 컨테이너/ECR이나 Lambda를 쓸 수 없을 때). 앱은 SSM
+포트포워드를 통해 `localhost`에서 열립니다.
 
 ```bash
 uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
 ```
+
+소스의 보안 그룹이 앱의 접속을 허용해야 합니다
+([규칙을 추가하는 방법](deploy/DEPLOYMENT.ko.md#소스가-앱의-접속을-받게-하기)).
 
 ## 사전 요구사항
 
@@ -89,7 +94,8 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --
   `gtid_mode=ON`이 아니면 `RELOAD`도 필요합니다([§1.6](docs/manual/ko/01-setup.md#16-cdc를-위한-소스-준비)).
 - **타깃:** 소스와 **같은 AWS 리전**의 Aurora DSQL 클러스터.
 - **AWS 자격증명:** `dsql:DbConnect` 권한(`admin` 사용자는 `dsql:DbConnectAdmin`).
-- **로컬 실행 시에만:** Python 3.10+와 [`uv`](https://docs.astral.sh/uv/).
+  배포에는 [권한이 더](deploy/DEPLOYMENT.ko.md#1-사전-요구사항) 필요합니다.
+- **[`uv`](https://docs.astral.sh/uv/)** (실행과 배포에 모두 필요)와 Python 3.10+.
 
 > 전체 체크리스트: [§1.1](docs/manual/ko/01-setup.md#11-사전-요구사항).
 
@@ -103,13 +109,17 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --
 - **트리거와 루틴은 마이그레이션하지 않습니다.** Evaluation이 각각을 나열하고 직접 다시 만드는 방법을
   안내합니다. 트리거는 데이터 적재 후에(CDC 마이그레이션이라면 cut over 시점에) 만드세요.
 - **CDC는 DDL을 복제하지 않습니다.** 소스의 스키마 변경은 Aurora DSQL에 직접 반영합니다.
+- **이 도구는 변경을 소스로 되돌려 복제하지 않습니다.** cut over 후에도 Aurora DSQL에
+  쓴 데이터를 가지고 소스 쪽으로 돌아갈 수 있게 하려면 [**dsql-fallback-replicator**](https://github.com/awslabs/dsql-fallback-replicator)를
+  검토하세요. Aurora DSQL의 변경을 원본 데이터베이스의 클론으로 복제하는 별도의 오픈소스 프로젝트입니다.
+  cut over 며칠 전에 미리 준비하고, 이 도구의 CDC를 멈춘 다음 그쪽 복제를 시작하세요.
 - **Aurora DSQL의 제약이 그대로 적용됩니다.** 트랜잭션당 최대 3,000행, 값당 약 1 MiB
   등입니다([6장](docs/manual/ko/06-limitations.md)).
 
 ## 문서
 
 - [**사용자 매뉴얼**](docs/manual/ko/README.md): 단계별 안내, 성능 측정 결과, 한계, FAQ
-- [**배포 가이드**](deploy/DEPLOYMENT.ko.md): 파라미터, Cognito, AI 보조, 삭제,
+- [**배포 가이드**](deploy/DEPLOYMENT.ko.md): 앱 열기, 업데이트, AI 보조, 삭제,
   [환경 변수](deploy/REFERENCE.ko.md#환경-변수)
 - [**변경 이력**](CHANGELOG.ko.md)
 

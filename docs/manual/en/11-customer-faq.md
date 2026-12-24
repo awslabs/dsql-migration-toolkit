@@ -49,7 +49,7 @@ It's the same web UI in all three; pick by use case:
 |---|---|---|
 | **Run locally** | A quick evaluation or a small job | The web UI on your laptop or workstation (default `http://127.0.0.1:8080`); the fastest to start |
 | **Deploy on AWS (ECS Fargate)** | A real production migration | A single task behind an Application Load Balancer (optionally gated by Amazon Cognito), so a team can share access and a long migration runs reliably |
-| **Run on a single EC2 host** (from source) | Accounts that can't use containers/ECR or AWS Lambda | The same engine in-VPC straight from source (`git clone` + `uv` + a systemd service), reached over an SSM port-forward, with state on a retained EBS volume and no ALB / ECR / Cognito front door |
+| **Run on a single EC2 host** (from source) | No VPN into the VPC and no domain, or accounts that can't use containers/ECR or AWS Lambda | The same engine in-VPC straight from source (`git clone` + `uv` + a systemd service), reached over an SSM port-forward, with state on a retained EBS volume and no ALB / ECR / Cognito front door |
 
 Either way the source is accessed read-only. See how to run local and Fargate in
 [Chapter 1 §1.2–§1.3](01-setup.md), and the EC2-host path in the

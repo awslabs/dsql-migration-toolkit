@@ -303,6 +303,9 @@ Cognito の 3 つのフィールドは常にセットで必要です — テン�
 >   --output table` で確認し、問題なければ `aws cloudformation execute-change-set
 >   --change-set-name <その ARN> --region "$AWS_REGION"` で適用してください。
 
+スタックはソースのセキュリティグループを変更しません。Connect を開く前に、
+[ソースでアプリからの接続を許可](DEPLOYMENT.ja.md#ソースでアプリからの接続を許可する) してください。
+
 完了後、出力を読み取ります:
 
 ```bash
@@ -665,7 +668,9 @@ yet* で拒否された場合は、上記のとおり契約を承諾してから
 >    スタックが残っていないこと
 >    （`aws cloudformation list-stacks --query "StackSummaries[?(starts_with(StackName,\`mysql-dsql\`) || starts_with(StackName,\`dsql-migration-toolkit\`) || starts_with(StackName,\`dsql-cdc-\`)) && StackStatus!=\`DELETE_COMPLETE\`].StackName"`）、
 >    加えて、作成したすべての **Route 53** レコードと **CodeBuild ソース S3 バケット**、
->    ACM の自己署名の**テスト証明書**。
+>    ACM の自己署名の**テスト証明書**（ARN は `destroy` の出力にあります。ロードバランサーがまだ使用している間、
+>    ACM は削除を拒否します）:
+>    `aws acm delete-certificate --certificate-arn "<証明書 ARN>" --region "$AWS_REGION"`
 
 手動の場合は、ヘルパースクリプトを使用します（スタックを削除して待機します。デフォルトでは ECR
 リポジトリを保持します）。スタック名の指定が必要で、リージョンにその名前のスタックがなければ
@@ -780,6 +785,9 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 ```
 
 </details>
+
+スタックはソースのセキュリティグループを変更しません。Connect を開く前に、
+[ソースでアプリからの接続を許可](DEPLOYMENT.ja.md#ソースでアプリからの接続を許可する) してください。
 
 ### 更新がホストで変えるもの
 
@@ -926,7 +934,9 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit-ec2 --reg
 
 > [!WARNING]
 > 状態 EBS ボリュームは設計上 **`DeletionPolicy: Retain`** のため、**スタック削除後も残ります** —
-> 保持したくない場合は手動で削除してください（`aws:cloudformation:stack-name` タグで検索）。
+> 保持したくない場合は手動で削除してください（`aws:cloudformation:stack-name` タグで検索。`destroy` も ID を
+> 表示します）。次のコマンドは保存されたセッションも削除し、元に戻せません:
+> `aws ec2 delete-volume --volume-id "<ボリューム ID>" --region "$AWS_REGION"`
 
 CDC をデプロイした場合、アプリはプラグインバケットも作成しています:
 `mysql-dsql-migrator-plugins-<account>-<region>-an`、または以前のバージョンが作成した名前の
@@ -1189,7 +1199,12 @@ deploy/build_and_push.sh 0.1.0
 
 <!-- markdownlint-disable-next-line -->
 実行中の `docker` デーモンが必要です（Docker Desktop、または `brew install colima
-docker && colima start`）。
+docker && colima start`）。`docker: command not found` と表示される場合は、いずれかをインストールするか
+Option B を使ってください。
+
+スクリプトは、タスクのデフォルト（X86_64）に合わせて `linux/amd64` をビルドします。タスクが `exec format error` で
+停止する場合は、イメージのアーキテクチャがタスクと異なります。`IMAGE_PLATFORM=linux/arm64` は、タスクが
+ARM64/Graviton で動作する場合にのみ設定してください。
 
 ### Option B — AWS CodeBuild でのクラウドビルド (ローカル Docker 不要)
 

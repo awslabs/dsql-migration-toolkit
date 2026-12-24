@@ -20,7 +20,7 @@ _언어: [English](../en/01-setup.md) | **한국어** | [日本語](../ja/01-set
 |---|---|---|---|---|
 | **로컬** | 평가, 비교적 작은 마이그레이션. 시작이 가장 빠름 | `http://127.0.0.1:8080` | 로컬 파일 | [§1.2](#12-로컬에서-실행) |
 | **ECS Fargate** | 실제 마이그레이션 — 대부분의 팀이 쓰는 형태 | Application Load Balancer 엔드포인트(`AppUrl`), 선택적으로 Cognito 뒤 | S3 — 태스크 교체 후에도 유지 | [§1.3](#13-aws에서-실행-ecs-fargate) |
-| **단일 EC2 호스트**(소스에서) | 컨테이너/ECR나 AWS Lambda를 쓸 수 없는 계정 | SSM 포트포워딩 — ALB·공인 IP·인바운드 규칙 없음 | 보존형 EBS 볼륨 — 인스턴스 교체 후에도 유지 | [§1.4](#14-단일-ec2-호스트에서-실행-소스에서) |
+| **단일 EC2 호스트**(소스에서) | VPC에 연결된 VPN도 도메인도 없는 경우, 또는 컨테이너/ECR나 AWS Lambda를 쓸 수 없는 계정 | SSM 포트포워딩 — ALB·공인 IP·인바운드 규칙 없음 | 보존형 EBS 볼륨 — 인스턴스 교체 후에도 유지 | [§1.4](#14-단일-ec2-호스트에서-실행-소스에서) |
 
 ---
 
@@ -110,6 +110,9 @@ uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 
 업데이트하고, `status`는 상태와 주소를 보여 주며, `destroy`는 앱을 삭제합니다. HTTPS에는 ACM
 인증서(`--certificate`)가 필요하고, 없으면 자체 서명 테스트 인증서를 만들지 물어봅니다. 옵션과
 CloudFormation으로 직접 배포하는 절차는 [배포 가이드](../../../deploy/DEPLOYMENT.ko.md)에 있습니다.
+앱 주소는 기본적으로 비공개이므로, 배포하기 전에
+[앱을 어떻게 열지](../../../deploy/DEPLOYMENT.ko.md#먼저-앱을-어떻게-열지-정하기) 정하세요. 배포한 뒤에는
+[소스가 앱의 접속을 받게 하세요](../../../deploy/DEPLOYMENT.ko.md#소스가-앱의-접속을-받게-하기).
 
 > **VPC와 서브넷은 배포하는 계정이 소유해야 합니다.** RAM으로 공유된(교차 계정) 서브넷은
 > 지원하지 않습니다 — CDC 배포 역할의 EC2 권한이 이 계정의 리소스로 스코핑돼 있어서,
@@ -120,15 +123,16 @@ CloudFormation으로 직접 배포하는 절차는 [배포 가이드](../../../d
 > (`CognitoRequiredWhenIngressOpen`)가 이를 막습니다. Cognito(`EnableCognitoAuth=true`)를 켜거나
 > `AllowedIngressCidr`를 내 네트워크로 한정하세요.
 
-*동작을 가장 빨리 보는* 길은 **Dev/Test 프로파일**(`internal` ALB, `EnableCognitoAuth=false`, 자체 서명
-인증서)입니다 — 여전히 실제 Fargate이며 구성 요소만 더 적습니다. 평가 이상이면 **Prod 프로파일**을
-쓰세요. 모든 파라미터는 [`deploy/DEPLOYMENT.md`](../../../deploy/DEPLOYMENT.md)에 설명돼 있으며, 핵심
-설정은:
+*동작을 가장 빨리 보는* 길은 명령의 기본값(`internal` ALB, 로그인 없음, 자체 서명 인증서)입니다. 평가
+이상이면 다음도 설정하세요. 모든 파라미터는
+[배포 참고 문서](../../../deploy/REFERENCE.ko.md#파라미터-레퍼런스)에 설명돼 있습니다.
 
-- Cognito 켜기(`EnableCognitoAuth=true`, `CognitoDomainPrefix`와 `CognitoAdminEmail`도 함께 — 템플릿이
-  셋을 함께 요구함)와 실제 도메인/인증서.
-- `internal` ALB. `internet-facing`은 `AllowedIngressCidr`를 내 네트워크로 한정했을 때만.
-- `AssignPublicIp=DISABLED` + NAT 게이트웨이 또는 VPC 엔드포인트.
+- Cognito 로그인과 실제 도메인/인증서: `--public`에 `--certificate`, `--domain`, `--admin-email`을 함께
+  줍니다. ALB를 `internal`로 유지하려면 `--public` 대신 `--set EnableCognitoAuth=true`와
+  `--admin-email`을 주세요. 이때는 ALB가 직접 Cognito를 호출하므로 ALB의 서브넷에 NAT 게이트웨이로 가는
+  경로가 필요합니다. (직접 배포할 때는 템플릿에 `CognitoDomainPrefix`도 필요합니다.)
+- `--public`을 쓴다면 `--allow-cidr`를 내 네트워크로 한정.
+- 태스크 서브넷은 NAT 게이트웨이 뒤에(`AssignPublicIp=DISABLED`).
 - immutable 이미지 태그 또는 digest.
 - 활동 로그의 CloudWatch 미러 켜기(`EnableActivityLogCloudWatch=true`. **Settings → Activity log**의
   스위치는 앱이 재시작될 때마다 이 값으로 돌아감) — 영속 감사 추적.
@@ -141,9 +145,10 @@ CloudFormation으로 직접 배포하는 절차는 [배포 가이드](../../../d
 
 ## 1.4 단일 EC2 호스트에서 실행 (소스에서)
 
-**컨테이너/ECR나 AWS Lambda를 쓸 수 없는 계정**에서는 도구를 **VPC 안의 단일 EC2 호스트에서 소스
-그대로** 실행합니다 — 빌드하거나 가져올 이미지가 없습니다. 위 명령에 `--target ec2`를 붙이면
-되고, 앱을 여는 SSM 포트포워드 명령을 출력합니다. 자세한 내용은
+**VPC에 연결된 VPN도 도메인도 없거나**, 계정에서 **컨테이너/ECR나 AWS Lambda를 쓸 수 없다면** 도구를
+**VPC 안의 단일 EC2 호스트에서 소스 그대로** 실행합니다 — 빌드하거나 가져올 이미지가 없습니다. 위 명령에 `--target ec2`를 붙이면
+되고, 앱을 여는 SSM 포트포워드 명령을 출력합니다. 배포한 뒤에는
+[소스가 호스트의 서브넷에서 오는 접속을 받게 하세요](../../../deploy/DEPLOYMENT.ko.md#소스가-앱의-접속을-받게-하기). 자세한 내용은
 [배포 가이드](../../../deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서-lambda-free)에
 있으며, 요지는:
 

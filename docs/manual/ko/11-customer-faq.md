@@ -44,7 +44,7 @@ PL/pgSQL 함수·프로시저는 지원되지만, 도구가 마이그레이션�
 |---|---|---|
 | **로컬 실행** | 빠른 평가나 소규모 작업 | 노트북/워크스테이션에서 띄우는 웹 UI(기본 `http://127.0.0.1:8080`). 시작이 가장 빠릅니다 |
 | **AWS(ECS Fargate) 배포** | 실제 운영 마이그레이션 | Application Load Balancer 뒤의 단일 태스크(선택적으로 Amazon Cognito 인증). 팀이 함께 접근하고 오래 걸리는 마이그레이션을 안정적으로 진행할 수 있습니다 |
-| **단일 EC2 호스트 실행**(소스에서) | 컨테이너/ECR나 AWS Lambda를 쓸 수 없는 계정 | 같은 엔진이 VPC 안에서 소스 그대로(`git clone` + `uv` + systemd 서비스) 실행됩니다. SSM 포트포워드로 접속하고 상태는 보존형 EBS 볼륨에 두며, Fargate의 ALB/ECR/Cognito 프런트도어는 없습니다 |
+| **단일 EC2 호스트 실행**(소스에서) | VPC에 연결된 VPN도 도메인도 없는 경우, 또는 컨테이너/ECR나 AWS Lambda를 쓸 수 없는 계정 | 같은 엔진이 VPC 안에서 소스 그대로(`git clone` + `uv` + systemd 서비스) 실행됩니다. SSM 포트포워드로 접속하고 상태는 보존형 EBS 볼륨에 두며, Fargate의 ALB/ECR/Cognito 프런트도어는 없습니다 |
 
 어느 쪽이든 소스는 읽기 전용으로만 접근합니다. 로컬·Fargate 실행 방법은
 [1장 §1.2·§1.3](01-setup.md)에, EC2 호스트 경로는

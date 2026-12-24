@@ -22,7 +22,8 @@ Pick one — each mode has its own section below.
   runs the app **from source** (`git` + `uv` + a **systemd** service), reached over an
   **SSM port-forward** (no ALB, no inbound rule); state on a retained EBS volume, CDC seeded
   **in-process** (no offset-seeder Lambda). For accounts that can't use
-  **containers/ECR** or **AWS Lambda**.
+  **containers/ECR** or **AWS Lambda**, or when you have neither a VPN into the VPC nor a domain:
+  see [how you will open the app](#first-how-will-you-open-the-app).
 
 Parameters, deploying by hand, environment variables and security notes are in the
 [deployment reference](REFERENCE.md).
@@ -43,6 +44,7 @@ varies by region and usage; price it for your account with the
 |---|---|---|
 | ECS Fargate task | ~$0.02–0.15/hr | 0.5 vCPU/1 GB eval → 4 vCPU/8 GB for a large Full Load; the CPU/memory you pick |
 | Application Load Balancer | ~$0.0225/hr + LCU | Fargate mode only (not the EC2/SSM mode) |
+| EC2 instance + EBS volume | the instance type's hourly price + the volume's | EC2 mode only, in place of the two rows above; the volume bills until you delete it |
 | S3 (job/session state, plugin bucket) + CloudWatch Logs | cents | tiny |
 | Cognito (optional) | free tier covers a few admins | only if you enable OIDC login |
 
@@ -58,8 +60,8 @@ storage, egress) — not estimable up front; see the calculator.
 | NAT gateway (only if the stack creates its own) | ~$0.045/hr + per-GB data processing |
 
 → **≈ $1.4–$2.0 / hour while deployed** (the exact range the app shows on the CDC deploy
-dialog via `estimate_cdc_hourly_cost`). The CDC pipeline is provisioned **only for the
-duration of a cut-over** and **bills continuously until you delete it** — so **run "Delete CDC
+dialog via `estimate_cdc_hourly_cost`). The CDC pipeline **bills from the moment you deploy it
+until you delete it** — so **run "Delete CDC
 infrastructure" as soon as the migration completes**. Full Load without CDC provisions **none**
 of this. (The app surfaces this same estimate in-context at deploy time and warns about leftover
 billing at teardown.)
@@ -101,13 +103,13 @@ evaluation / smaller migrations / development. It is *not* the hosted architectu
 for a real migration use **[ECS Fargate](#deploy-on-ecs-fargate)**.
 
 > [!TIP]
-> **Keep your session (and edits) across restarts.** Launch with a fixed
+> **Keep your session (and edits) across restarts.** Save a fixed
 > `DSQL_MIGRATOR_STORAGE_SECRET` so the browser-session id — the key your saved
-> workbench is stored under — stays stable:
+> workbench is stored under — stays stable. Run this **once**, in the repository root; every
+> later `ui` reads it from `.env`:
 >
 > ```bash
-> DSQL_MIGRATOR_STORAGE_SECRET=$(python -c "import secrets; print(secrets.token_urlsafe(32))") \
->   uv run dsql-migration-toolkit ui
+> echo "DSQL_MIGRATOR_STORAGE_SECRET=$(openssl rand -hex 32)" >> .env
 > ```
 >
 > - **Without it** — each restart gets a new session id, so workflow progress **and your
@@ -116,8 +118,7 @@ for a real migration use **[ECS Fargate](#deploy-on-ecs-fargate)**.
 > - **With it** — the session resumes where you left off and the re-run reuses your
 >   applied schema.
 >
-> Treat the value as a secret and keep it out of version control: the app also reads it
-> from a git-ignored `.env` file in the repository root.
+> Treat the value as a secret. Git ignores `.env`.
 
 ---
 
@@ -129,28 +130,52 @@ for a real migration use **[ECS Fargate](#deploy-on-ecs-fargate)**.
 > **Recommended for production — real, large-scale migrations.** The whole data path
 > stays inside AWS (source → Fargate → DSQL), not your laptop.
 
+### First: how will you open the app?
+
+Decide this before you deploy. The app's address is private by default and **does not open from
+a laptop outside the VPC**, and a deployed stack cannot switch between internal and public.
+
+| What you have | Deploy with | How it opens |
+| --- | --- | --- |
+| A VPN or Direct Connect into the VPC | The command below. If your address there is outside the VPC's own range, add `--allow-cidr <VPN range>`. It **replaces** the VPC's range, so give one range that covers everyone | The printed URL. **There is no sign-in: anyone in the allowed range can open the app** |
+| A domain you own | [`--public`](#public-access-with-a-cognito-sign-in) | From anywhere, behind a Cognito sign-in |
+| Neither | [`--target ec2`](#run-on-a-single-ec2-host-from-source-lambda-free), a single EC2 host | `http://localhost:8080` over an SSM port-forward. No VPN, domain or certificate |
+
 One command creates the stack. Run it from a checkout of this repository, v0.1.603 or later:
 
 ```bash
+git clone https://github.com/awslabs/dsql-migration-toolkit.git
+cd dsql-migration-toolkit
 uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>"
 ```
 
 From those two it finds everything else, prints each value and where it came from, lists what
 it will create, and asks before it creates anything. A deploy takes a few minutes and ends with
 the app's URL. There is no image to build: the published one is pulled from **ECR Public**.
+Add `--dry-run` to see all of that first and create nothing but the tool's own S3 bucket.
 
 ### 1. Prerequisites
 
 - **This repository and [`uv`](https://docs.astral.sh/uv/)** on the machine you run the
-  command on.
-- **AWS credentials** that can create the stack's resources through CloudFormation (IAM roles,
-  ECS, an ALB, security groups, a Secrets Manager secret, CloudWatch Logs, and Cognito for
-  public access) and the tool's own S3 bucket, and read your RDS, VPC, Aurora DSQL and ACM
-  resources. A self-signed test certificate also needs permission to import it into ACM, and
+  command on, and a current **AWS CLI v2** for the `aws` commands in this guide.
+- **AWS credentials.** An administrator role is enough. A narrower one must be able to create
+  the stack's resources through CloudFormation (IAM roles, ECS, an ALB, security
+  groups, a Secrets Manager secret, CloudWatch Logs, and Cognito for public access) and the
+  tool's own S3 bucket, and read your RDS, VPC, Aurora DSQL and ACM resources. A self-signed test certificate also needs permission to import it into ACM, and
   `openssl`.
-- **An Aurora DSQL cluster** in the source's region.
+- **An Aurora DSQL cluster** in the source's region
+  ([create one](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/getting-started.html)).
 - **A VPC this account owns** that reaches the source, with outbound internet access from
   subnets in two Availability Zones. The source's own VPC is used unless you say otherwise.
+
+To find the cluster's ARN and the source's identifier:
+
+```bash
+export AWS_REGION=us-east-1
+aws dsql list-clusters --region "$AWS_REGION" --query 'clusters[].arn' --output text
+aws rds describe-db-clusters --region "$AWS_REGION" --query 'DBClusters[].DBClusterIdentifier' --output text
+aws rds describe-db-instances --region "$AWS_REGION" --query 'DBInstances[].DBInstanceIdentifier' --output text
+```
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
@@ -172,7 +197,7 @@ uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" \
 | Region | The cluster's ARN or endpoint | `--region`, for a bare cluster identifier (else your profile's region) |
 | VPC, source security group and port | The source database | `--vpc-id`, `--source-cidr`, `--source-port` instead of `--source` |
 | Subnets, in two Availability Zones | The VPC's route tables: private ones with an outbound route, else public ones with a public IP address for the task. It asks first when private ones exist but do not fit, such as full ones | `--subnets`, `--alb-subnets` |
-| Who can open the app | An `internal` ALB, open to the VPC's own address range | `--allow-cidr`, `--public` |
+| Who can open the app | An `internal` ALB, open to the VPC's own address range, with no sign-in | `--allow-cidr`, `--public` |
 
 **What it asks**
 
@@ -194,15 +219,47 @@ uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" \
 | `--stack-name` | Default `dsql-migration-toolkit`. Lower case, at most 28 characters. |
 | `--profile` | The AWS named profile to use. |
 
+#### Let the source accept the app
+
+**`deploy` does not change the source's security group.** Unless it already accepts the app's
+subnets, Connect cannot reach the source. Whoever manages that group adds one inbound rule per
+subnet of the app. `deploy` prints the group (`SourceDbSecurityGroupId`), the port
+(`SourceDbPort`) and the subnets (`ServiceSubnetIds`, or `HostSubnetId` on EC2):
+
+```bash
+# The address range of each subnet:
+aws ec2 describe-subnets --region "<region>" --subnet-ids "<subnet ID>" "<subnet ID>" \
+  --query 'Subnets[].CidrBlock' --output text
+# Once per range (3306 for MySQL, 5432 for PostgreSQL, or your own port):
+aws ec2 authorize-security-group-ingress --region "<region>" --group-id "<source security group ID>" \
+  --protocol tcp --port 3306 --cidr "<subnet range>"
+```
+
+An answer of `InvalidPermission.Duplicate` means the rule is already there. Remove the rules
+after the migration. A rule that names the app's own security group instead of its subnets also
+works for the app, but delete it before `destroy`: AWS does not delete a group that another
+group's rule names. For CDC the source must also accept the connectors' subnets, which do not use
+the app's group.
+
 #### Open the app
 
-The ALB is `internal` by default, so open the printed URL from inside the VPC, or over a VPN or
-Direct Connect whose range `--allow-cidr` covers. The source must accept its port from the app's
-subnets: the command does not change the source's security group.
+Open the printed URL from inside the VPC, or over a VPN or Direct Connect into it, with an address
+in the allowed range: the VPC's own, or the one you gave with `--allow-cidr`. With a self-signed certificate the browser warns first; continue past it.
 
-The tool opens at **Connect**, where you enter the source credentials. From there, follow the
-[**User Manual**](../docs/manual/en/README.md) (start at
-[Set up](../docs/manual/en/01-setup.md)).
+The tool opens at **Connect**. Have these ready:
+
+- **Source:** host, port, user name and password, and for PostgreSQL the database name.
+- **Target:** the Aurora DSQL cluster endpoint and region. There is no password: the app signs
+  in with its own IAM role.
+
+This prints the endpoint (the identifier is the last part of the cluster's ARN):
+
+```bash
+aws dsql get-cluster --region "<region>" --identifier "<cluster identifier>" --query endpoint --output text
+```
+
+From there, follow the [**User Manual**](../docs/manual/en/README.md), starting at
+[Connect to your source and target](../docs/manual/en/01-setup.md#15-connect-to-your-source-and-target).
 
 #### Public access with a Cognito sign-in
 
@@ -272,6 +329,18 @@ the default stack name and your profile's region unless you give `--stack-name` 
 To deploy the same template yourself from the Console or the AWS CLI, see
 [Deploy by hand](REFERENCE.md#deploy-by-hand-console-or-aws-cli).
 
+#### If the deploy fails or you stop it
+
+- **Ctrl-C before you approve the changes:** nothing is deployed, and the command removes what it
+  prepared, except the tool's own S3 bucket.
+- **Ctrl-C after that, or your credentials expire:** only the watching stops. CloudFormation goes
+  on in AWS. Sign in again if you need to, and run the `status` command it prints.
+- **A first deploy fails:** the command prints what failed. Run the `destroy` command it prints,
+  fix the cause, and `deploy` again. On a single EC2 host `destroy` can also name a state volume
+  that stays: delete it, because it bills.
+- **An update fails:** CloudFormation puts the stack back as it was. Fix the cause and run the same
+  command again. If the stack is in another state, the command prints what to run.
+
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
 ### Update to a new image version
@@ -286,8 +355,8 @@ uv run dsql-migration-toolkit deploy
 The image moves to the checkout's version. Every parameter you do not give keeps its value, so
 `--dsql` and `--source` are not needed. The command shows the changes, marks what would be
 replaced or removed, and asks. With `--yes` it stops instead if the update would replace or
-remove the sign-in users or the load balancer. It never replaces the EC2 host, which
-cannot work (see [the single EC2 host](#run-on-a-single-ec2-host-from-source-lambda-free)). **Finish or stop running jobs first**: the update
+remove the sign-in users or the load balancer. A single EC2 host updates
+[differently](#4-update-a-host). **Finish or stop running jobs first**: the update
 can restart the app.
 
 To change a setting, give only that one, such as
@@ -342,14 +411,13 @@ Remove things in this order, so that nothing is left running and billing:
 
 | Symptom | Likely cause / fix |
 | --- | --- |
-| Service never reaches `runningCount=1` | Image pull failed (check `ContainerImageUri`, execution role, ECR egress/VPC endpoints) — see ECS service events. |
-| Task stuck pulling image / no egress (private subnets, no NAT) | Either add a NAT gateway or VPC endpoints (ecr.api, ecr.dkr, S3 gateway, logs, secretsmanager, sts), or for a test set `AssignPublicIp=ENABLED` with `ServiceSubnetIds` in public subnets. |
-| Task stops with `exec format error` | Image architecture mismatch. `build_and_push.sh` builds `linux/amd64` to match the task's default X86_64; only set `IMAGE_PLATFORM=linux/arm64` if the task runs on ARM64/Graviton. |
-| `docker: command not found` when building | No local container runtime. Either install one (Option A: `brew install colima docker && colima start`) or use Option B (CodeBuild) to build in the cloud with no local Docker. |
+| The URL times out from your laptop | The app is `internal`: your address must reach the VPC and be in the allowed range. Over a VPN, run `deploy --allow-cidr <VPN range>` again. With no VPN, see [how you will open the app](#first-how-will-you-open-the-app). |
+| Connect cannot reach the source DB | Its security group does not accept the app's subnets: [add the rules](#let-the-source-accept-the-app). Then check that `SourceDbPort` and `SourceDbSecurityGroupId` (or `SourceDbCidr`) name the right database. |
+| Service never reaches `runningCount=1` | Usually the task cannot pull its image: see the ECS service's events. |
+| Task stuck pulling image / no egress (private subnets, no NAT) | The default image is on ECR Public, and VPC endpoints do not carry its image pulls. Add a NAT gateway, or name public subnets with `--subnets`. With VPC endpoints only, [build your own image](REFERENCE.md#appendix--build-your-own-image-ecs-fargate-restricted-network-only) into ECR and give both `--set ContainerImageUri=<image URI>` and `--subnets`; the task also needs endpoints for ecr.api, ecr.dkr, S3 (gateway), logs, secretsmanager, sts and your Aurora DSQL cluster. |
 | Target group unhealthy / 502 | App not listening on `0.0.0.0:AppPort`, or health check path `/` failing — check container logs. |
 | 504 / timeout from ALB | Task SG does not allow inbound from the ALB SG, or task is in a subnet without egress. |
 | Cognito redirect loop / 401 | `AppDomainName` must match the cert and the Cognito callback `https://AppDomainName/oauth2/idpresponse`; user not created/confirmed. |
-| App cannot reach the source DB | Source DB SG must allow inbound on `SourceDbPort` from the task SG; verify `SourceDbSecurityGroupId`/`SourceDbCidr`. |
 | DSQL auth errors | `DsqlClusterArn` scope, region (`DSQL_MIGRATOR_AWS_REGION`), and task-role `dsql:DbConnect`. |
 | Bedrock errors when AI on | `BedrockModelArns` scope, the model enabled for the account (its agreement accepted, [reference](REFERENCE.md#enable-ai-assisted-conversion-optional)), and egress to the Bedrock endpoint. |
 | AI replies denied with *the configured model is not enabled for this AWS account yet* (Verify AI access may have passed at first) | The model's one-time AWS Marketplace agreement is not in place: the first calls passed while the background subscription was attempted, and it failed because the task role (by design) cannot subscribe. Someone with AWS Marketplace permissions accepts it (Bedrock console, or `list-foundation-model-agreement-offers` + `create-foundation-model-agreement`, [reference](REFERENCE.md#enable-ai-assisted-conversion-optional)); wait about 2 minutes, then run Verify AI access again. No task-role change. |
@@ -361,7 +429,8 @@ Remove things in this order, so that nothing is left running and billing:
 
 ## Run on a single EC2 host (from source, Lambda-free)
 
-For accounts that **cannot use containers/ECR or AWS Lambda**. The same control-plane
+For accounts that **cannot use containers/ECR or AWS Lambda**, and for opening the app **with no
+VPN and no domain**. The same control-plane
 app runs on **one in-VPC EC2 host, from source**, as a **`systemd` service** — no image
 build, no ECR, no ALB. You reach the UI over an **SSM port-forward** (the host has no
 inbound rule). State (the Full Load job / session) lives on a
@@ -386,6 +455,7 @@ Template: **`deploy/cloudformation-ec2.yaml`**.
 
 - ✅ Your account/policy **forbids running containers or pulling from ECR**, or
   **forbids AWS Lambda**.
+- ✅ You have **no VPN into the VPC and no domain**: the UI opens on `localhost` over SSM.
 - ✅ You still want the **private in-VPC data path** (source → host → DSQL) that
   Fargate gives — not routing data through a laptop.
 - ❌ Otherwise prefer **[ECS Fargate](#deploy-on-ecs-fargate)**: it's the managed,
@@ -404,9 +474,14 @@ Template: **`deploy/cloudformation-ec2.yaml`**.
 - **This repository, [`uv`](https://docs.astral.sh/uv/), and the AWS CLI with the Session
   Manager plugin** on your machine. The plugin is how you open the UI
   ([install guide](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)).
-- **AWS credentials** that can create the stack's resources through CloudFormation (IAM roles,
-  an EC2 instance, an EBS volume, a security group and a Secrets Manager secret) and the tool's
-  own S3 bucket, and read your RDS, VPC and Aurora DSQL resources.
+- **AWS credentials.** An administrator role is enough. A narrower one must be able to create
+  the stack's resources through CloudFormation (IAM roles, an EC2 instance, an EBS volume, a security group and a Secrets Manager secret) and the tool's
+  own S3 bucket, read your RDS, VPC and Aurora DSQL resources, and open the UI with
+  `ssm:StartSession` (on the instance and the `AWS-StartPortForwardingSession` document) and
+  `ssmmessages:OpenDataChannel` (on your own sessions).
+- **An Aurora DSQL cluster** in the source's region. The
+  [ECS Fargate prerequisites](#1-prerequisites) link to how to create one, and have the commands
+  that set `AWS_REGION` and find the cluster's ARN and the source's identifier.
 - **A subnet with internet egress**, in the source's VPC (and, for CDC, the VPC of the MSK
   cluster). At **first boot the host pulls `uv`, CPython and Python wheels and clones the repo
   from the public internet** (astral.sh · PyPI · GitHub), so VPC endpoints alone are not
@@ -425,6 +500,8 @@ Template: **`deploy/cloudformation-ec2.yaml`**.
 Run this from a checkout of this repository, v0.1.603 or later:
 
 ```bash
+git clone https://github.com/awslabs/dsql-migration-toolkit.git
+cd dsql-migration-toolkit
 uv run dsql-migration-toolkit deploy --target ec2 --dsql "<cluster ARN>" --source "<RDS identifier>"
 ```
 
@@ -436,41 +513,26 @@ differences:
   host a public IP address. `--subnets` names another.
 - There is no load balancer, so there is no certificate, `--public` or `--allow-cidr`.
 - The default stack name is `dsql-migration-toolkit-ec2`. Give it to `status` and `destroy`
-  with `--stack-name`.
+  with `--stack-name`, also [if the deploy fails or you stop it](#if-the-deploy-fails-or-you-stop-it).
 - `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>` runs your own tarball, and
   `--set MskEgressCidr=<CIDR>` narrows the host's egress to MSK for CDC.
 
-It ends with the port-forward command that [opens the UI](#4-reach-the-ui-ssm-port-forward).
-First boot takes ~3–4 min: the host installs Python 3.12 + wheels over 443, runs
+It ends with the port-forward command that [opens the UI](#3-reach-the-ui-ssm-port-forward).
+**Wait about 4 minutes before you run it:** the command returns while the host is still on its
+first boot. The host installs Python 3.12 + wheels over 443, runs
 `uv sync --extra cdc-external` (which brings in `kafka-python` + the MSK IAM signer for
 the in-process seed), then starts the service. Progress is in
 `/var/log/dsql-migrator-userdata.log` (readable by root only, so use `sudo`) on the host.
+
+**Then [let the source accept the host's subnet](#let-the-source-accept-the-app)**, as on ECS
+Fargate.
 
 The parameters for `--set`, and deploying from the Console or the AWS CLI, are in the
 [reference](REFERENCE.md#parameters-and-deploying-by-hand).
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
-### 3. Update a host
-
-Run `deploy` again with what you want to change; everything else keeps its value:
-
-```bash
-uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
-```
-
-- **It does not move the host to a newer version of the app.** A host installs the app at first
-  boot only. For a newer version, deploy a new stack with another `--stack-name` (it does not have
-  this host's saved sessions), then `destroy` this one.
-- **It stops before an update that would replace the host**, which happens once AWS has published a
-  newer Amazon Linux image: the new host could not attach the state volume.
-- **Some settings also need a change on the host.** See
-  [what an update changes](REFERENCE.md#what-an-update-changes-on-the-host).
-- **Finish or stop running jobs first.** An update can restart the host.
-
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
-
-### 4. Reach the UI (SSM port-forward)
+### 3. Reach the UI (SSM port-forward)
 
 `deploy` prints a ready-to-run port-forward command when it ends, and
 `status --stack-name dsql-migration-toolkit-ec2` prints it again. By hand, the stack outputs
@@ -486,9 +548,34 @@ aws ssm start-session --target "$INSTANCE_ID" \
   --region "$AWS_REGION"
 ```
 
-Open `http://localhost:8080` → the tool UI loads (the same guided workflow). Check the
+Open `http://localhost:8080` → the tool UI loads (the same guided workflow). If the page does not
+load yet, the host is still installing: wait and try again. If port 8080 is taken on your machine,
+such as by the tool running locally, change `localPortNumber` and open that port. Check the
 service health over SSM Run Command with `systemctl is-active dsql-migrator.service` and
 `journalctl -u dsql-migrator`.
+
+Keep the port-forward command running while you use the app. The tool opens at **Connect**:
+[have these ready](#open-the-app), then follow the manual from
+[Connect to your source and target](../docs/manual/en/01-setup.md#15-connect-to-your-source-and-target).
+
+<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
+
+### 4. Update a host
+
+Run `deploy` again with what you want to change; everything else keeps its value:
+
+```bash
+uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
+```
+
+- **It does not move the host to a newer version of the app.** A host installs the app at first
+  boot only. For a newer version, deploy a new stack with another `--stack-name` (it does not have
+  this host's saved sessions), then `destroy` this one.
+- **It stops before an update that would replace the host**, which happens once AWS has published a
+  newer Amazon Linux image: the new host could not attach the state volume.
+- **Some settings also need a change on the host.** See
+  [what an update changes](REFERENCE.md#what-an-update-changes-on-the-host).
+- **Finish or stop running jobs first.** An update can restart the host.
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 

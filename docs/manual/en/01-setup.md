@@ -21,7 +21,7 @@ each; only where the tool *process* runs differs.
 |---|---|---|---|---|
 | **Local** | Evaluation and smaller migrations; fastest to start | `http://127.0.0.1:8080` | Local files | [§1.2](#12-run-the-tool-locally) |
 | **ECS Fargate** | Real migrations — the form most teams use | An Application Load Balancer endpoint (`AppUrl`), optionally behind Cognito | S3 — survives a task replacement | [§1.3](#13-run-the-tool-on-aws-ecs-fargate) |
-| **Single EC2 host** (from source) | Accounts that can't use containers/ECR or AWS Lambda | An SSM port-forward — no ALB, public IP or inbound rule | A retained EBS volume — survives an instance replacement | [§1.4](#14-run-on-a-single-ec2-host-from-source) |
+| **Single EC2 host** (from source) | No VPN into the VPC and no domain, or accounts that can't use containers/ECR or AWS Lambda | An SSM port-forward — no ALB, public IP or inbound rule | A retained EBS volume — survives an instance replacement | [§1.4](#14-run-on-a-single-ec2-host-from-source) |
 
 ---
 
@@ -115,7 +115,10 @@ and change, and creates nothing before you confirm. It prints the app's address 
 done, in about 5 minutes. Run it again to update the app; `status` shows its state and
 address, and `destroy` deletes it. HTTPS needs an ACM certificate (`--certificate`); without
 one it offers a self-signed TEST certificate. The options, and the by-hand CloudFormation
-steps, are in the [Deployment guide](../../../deploy/DEPLOYMENT.md).
+steps, are in the [Deployment guide](../../../deploy/DEPLOYMENT.md). Before you deploy, decide
+[how you will open the app](../../../deploy/DEPLOYMENT.md#first-how-will-you-open-the-app): its
+address is private by default. After it, [let the source accept the
+app](../../../deploy/DEPLOYMENT.md#let-the-source-accept-the-app).
 
 > **The VPC and its subnets must belong to the account you deploy into.** RAM-shared
 > (cross-account) subnets are not supported: the CDC deploy role's EC2 permissions are
@@ -127,16 +130,17 @@ steps, are in the [Deployment guide](../../../deploy/DEPLOYMENT.md).
 > open to `0.0.0.0/0` **without** Cognito (`CognitoRequiredWhenIngressOpen`): enable
 > Cognito (`EnableCognitoAuth=true`) or scope `AllowedIngressCidr` to your network.
 
-The fastest way to *see it run* is the **Dev/Test profile** (`internal` ALB,
-`EnableCognitoAuth=false`, self-signed cert) — still real Fargate, just fewer moving
-parts. For anything beyond evaluation use the **Prod profile**; every parameter is
-described in [`deploy/DEPLOYMENT.md`](../../../deploy/DEPLOYMENT.md). Its key settings:
+The command's defaults (an `internal` ALB, no sign-in, a self-signed certificate) are the
+fastest way to *see it run*. For anything beyond evaluation, set these too; every parameter is
+described in the [deployment reference](../../../deploy/REFERENCE.md#parameter-reference):
 
-- Cognito on (`EnableCognitoAuth=true`, with `CognitoDomainPrefix` and `CognitoAdminEmail`
-  — the template requires all three together) and a real domain/certificate.
-- An `internal` ALB; `internet-facing` only with `AllowedIngressCidr` scoped to your
-  network.
-- `AssignPublicIp=DISABLED`, with a NAT gateway or VPC endpoints.
+- A Cognito sign-in and a real domain/certificate: `--public` with `--certificate`,
+  `--domain` and `--admin-email`. To keep the ALB `internal`, give
+  `--set EnableCognitoAuth=true` and `--admin-email` instead of `--public`; the ALB's
+  subnets then need a route to a NAT gateway, because the ALB itself calls Cognito. (By
+  hand, the template also needs `CognitoDomainPrefix`.)
+- With `--public`, `--allow-cidr` scoped to your network.
+- Task subnets behind a NAT gateway (`AssignPublicIp=DISABLED`).
 - An immutable image tag or digest.
 - The CloudWatch mirror of the activity log turned on (`EnableActivityLogCloudWatch=true`;
   the switch on **Settings → Activity log** returns to this value whenever the app
@@ -151,10 +155,11 @@ table it did not finish from its start
 
 ## 1.4 Run on a single EC2 host (from source)
 
-For accounts that **can't use containers/ECR or AWS Lambda**, the tool runs on a
-**single in-VPC EC2 host straight from source** — no image to build or pull. Add
-`--target ec2` to the command above; it prints the SSM port-forward command that opens the
-app. The details are in the
+If you have **no VPN into the VPC and no domain**, or your account **can't use
+containers/ECR or AWS Lambda**, the tool runs on a **single in-VPC EC2 host straight from
+source** — no image to build or pull. Add `--target ec2` to the command above; it prints
+the SSM port-forward command that opens the app. After it, [let the source accept the host's
+subnet](../../../deploy/DEPLOYMENT.md#let-the-source-accept-the-app). The details are in the
 [Deployment guide](../../../deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source-lambda-free).
 In essence:
 

@@ -305,6 +305,9 @@ All three Cognito fields are required together — the template enforces it.
 >   then apply it with `aws cloudformation execute-change-set --change-set-name
 >   <the ARN> --region "$AWS_REGION"` once it looks right.
 
+The stack does not change the source's security group:
+[let the source accept the app](DEPLOYMENT.md#let-the-source-accept-the-app) before you open Connect.
+
 Read the outputs after it completes:
 
 ```bash
@@ -667,7 +670,9 @@ account yet*, accept the agreement as above and verify again.
 > 5. **Verify nothing is left** — no `mysql-dsql-*`, `dsql-migration-toolkit*` or `dsql-cdc-*` CloudFormation stacks remain
 >    (`aws cloudformation list-stacks --query "StackSummaries[?(starts_with(StackName,\`mysql-dsql\`) || starts_with(StackName,\`dsql-migration-toolkit\`) || starts_with(StackName,\`dsql-cdc-\`)) && StackStatus!=\`DELETE_COMPLETE\`].StackName"`),
 >    plus any **Route 53** records and the **CodeBuild source S3 bucket** you created, and the
->    self-signed **test certificate** in ACM.
+>    self-signed **test certificate** in ACM (its ARN is in what `destroy` printed; ACM refuses
+>    while a load balancer still uses it):
+>    `aws acm delete-certificate --certificate-arn "<certificate ARN>" --region "$AWS_REGION"`
 
 By hand, use the helper script (deletes the stack and waits; keeps the ECR repo by
 default). It needs the stack's name, and when no stack in the Region has that name it
@@ -783,6 +788,9 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 ```
 
 </details>
+
+The stack does not change the source's security group:
+[let the source accept the app](DEPLOYMENT.md#let-the-source-accept-the-app) before you open Connect.
 
 ### What an update changes on the host
 
@@ -933,7 +941,9 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit-ec2 --reg
 > [!WARNING]
 > The state EBS volume has **`DeletionPolicy: Retain`** by design, so it **survives
 > stack deletion** — delete it manually if you don't want to keep it (find it by the
-> `aws:cloudformation:stack-name` tag).
+> `aws:cloudformation:stack-name` tag; `destroy` also prints its ID). This deletes the saved
+> sessions and cannot be undone:
+> `aws ec2 delete-volume --volume-id "<volume ID>" --region "$AWS_REGION"`
 
 If you deployed CDC, the app also created its plugin bucket:
 `mysql-dsql-migrator-plugins-<account>-<region>-an`, or
@@ -1207,7 +1217,11 @@ deploy/build_and_push.sh 0.1.0
 
 <!-- markdownlint-disable-next-line -->
 Requires a running `docker` daemon (Docker Desktop, or `brew install colima
-docker && colima start`).
+docker && colima start`). With `docker: command not found`, install one or use Option B.
+
+The script builds `linux/amd64`, the task's default (X86_64). A task that stops with
+`exec format error` runs an image of the other architecture: set `IMAGE_PLATFORM=linux/arm64`
+only if the task runs on ARM64/Graviton.
 
 ### Option B — cloud build with AWS CodeBuild (no local Docker)
 

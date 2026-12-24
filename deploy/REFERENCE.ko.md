@@ -284,6 +284,9 @@ Cognito 필드 3개는 항상 함께 필요합니다 — 템플릿이 강제합�
 >   검토한 뒤, 문제없으면 `aws cloudformation execute-change-set --change-set-name <그 ARN>
 >   --region "$AWS_REGION"`으로 적용하세요.
 
+스택은 소스의 보안 그룹을 바꾸지 않습니다. Connect를 열기 전에
+[소스가 앱의 접속을 받게 하세요](DEPLOYMENT.ko.md#소스가-앱의-접속을-받게-하기).
+
 완료 후 출력 읽기:
 
 ```bash
@@ -611,7 +614,9 @@ UI에서 AI를 켜고 **Verify AI access**를 실행하세요. 모델이 지금 
 > 5. **잔여 확인** — `mysql-dsql-*`, `dsql-migration-toolkit*` 또는 `dsql-cdc-*` CloudFormation 스택이 남지 않았는지
 >    (`aws cloudformation list-stacks --query "StackSummaries[?(starts_with(StackName,\`mysql-dsql\`) || starts_with(StackName,\`dsql-migration-toolkit\`) || starts_with(StackName,\`dsql-cdc-\`)) && StackStatus!=\`DELETE_COMPLETE\`].StackName"`),
 >    그리고 직접 만든 **Route 53** 레코드와 **CodeBuild 소스 S3 버킷**, ACM의
->    self-signed **테스트 인증서**.
+>    self-signed **테스트 인증서**(ARN은 `destroy`가 출력한 내용에 있으며, 로드 밸런서가 아직 쓰고 있으면
+>    ACM이 삭제를 거부함):
+>    `aws acm delete-certificate --certificate-arn "<인증서 ARN>" --region "$AWS_REGION"`
 
 직접 하려면 헬퍼 스크립트를 쓰세요(스택을 삭제하고 대기; 기본적으로 ECR repo 유지). 스택 이름을 지정해야 하며,
 리전에 그 이름의 스택이 없으면 아무것도 삭제하지 않고 그렇다고 알립니다. 스택을 이미 삭제했다면
@@ -725,6 +730,9 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 ```
 
 </details>
+
+스택은 소스의 보안 그룹을 바꾸지 않습니다. Connect를 열기 전에
+[소스가 앱의 접속을 받게 하세요](DEPLOYMENT.ko.md#소스가-앱의-접속을-받게-하기).
 
 ### 업데이트가 호스트에서 바꾸는 것
 
@@ -865,7 +873,9 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit-ec2 --reg
 
 > [!WARNING]
 > 상태 EBS 볼륨은 설계상 **`DeletionPolicy: Retain`이라** **스택 삭제 후에도 남습니다** — 보관을
-> 원치 않으면 수동으로 삭제하세요(`aws:cloudformation:stack-name` 태그로 찾음).
+> 원치 않으면 수동으로 삭제하세요(`aws:cloudformation:stack-name` 태그로 찾으며, `destroy`도 볼륨 ID를
+> 출력합니다). 저장된 세션이 함께 삭제되며 되돌릴 수 없습니다:
+> `aws ec2 delete-volume --volume-id "<볼륨 ID>" --region "$AWS_REGION"`
 
 CDC를 배포했다면 앱이 플러그인 버킷도 만들었습니다: `mysql-dsql-migrator-plugins-<account>-<region>-an`,
 또는 이전 버전이 만든 이름인 `mysql-dsql-migrator-plugins-<account>-<region>`(그 버킷이 있는 배포는 계속
@@ -1096,6 +1106,11 @@ deploy/build_and_push.sh 0.1.0
 
 <!-- markdownlint-disable-next-line -->
 실행 중인 `docker` 데몬 필요(Docker Desktop, 또는 `brew install colima docker && colima start`).
+`docker: command not found`가 나오면 둘 중 하나를 설치하거나 Option B를 쓰세요.
+
+스크립트는 태스크의 기본값(X86_64)에 맞춰 `linux/amd64`로 빌드합니다. 태스크가 `exec format error`로
+정지하면 다른 아키텍처의 이미지를 실행한 것입니다. `IMAGE_PLATFORM=linux/arm64`는 태스크를
+ARM64/Graviton에서 실행할 때만 지정하세요.
 
 ### Option B — AWS CodeBuild 클라우드 빌드 (로컬 Docker 불필요)
 

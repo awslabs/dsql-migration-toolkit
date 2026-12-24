@@ -21,7 +21,7 @@ _言語: [English](../en/01-setup.md) | [한국어](../ko/01-setup.md) | **日�
 |---|---|---|---|---|
 | **ローカル** | 評価、比較的小規模なマイグレーション。最も速く始められる | `http://127.0.0.1:8080` | ローカルファイル | [§1.2](#12-ツールをローカルで実行する) |
 | **ECS Fargate** | 実際のマイグレーション — 多くのチームが利用する形態 | Application Load Balancer のエンドポイント(`AppUrl`)。任意で Cognito の背後 | S3 — タスク置き換え後も残る | [§1.3](#13-ツールを-aws-上で実行する-ecs-fargate) |
-| **単一 EC2 ホスト**(ソースから) | コンテナ/ECR や AWS Lambda を使えないアカウント | SSM ポートフォワード — ALB・パブリック IP・インバウンドルールは不要 | 保持型 EBS ボリューム — インスタンス置換後も残る | [§1.4](#14-単一-ec2-ホストで実行する-ソースから) |
+| **単一 EC2 ホスト**(ソースから) | VPC への VPN もドメインもない場合、またはコンテナ/ECR や AWS Lambda を使えないアカウント | SSM ポートフォワード — ALB・パブリック IP・インバウンドルールは不要 | 保持型 EBS ボリューム — インスタンス置換後も残る | [§1.4](#14-単一-ec2-ホストで実行する-ソースから) |
 
 ---
 
@@ -114,7 +114,10 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<R
 表示し、確認するまで何も作成しません。約 5 分で終わり、アプリのアドレスを表示します。もう一度実行すると
 アプリを更新し、`status` は状態とアドレスを表示し、`destroy` はアプリを削除します。HTTPS には ACM の
 証明書 (`--certificate`) が必要で、ない場合は自己署名のテスト用証明書を作るか尋ねます。オプションと、
-CloudFormation で手動でデプロイする手順は[デプロイガイド](../../../deploy/DEPLOYMENT.ja.md)にあります。
+CloudFormation で手動でデプロイする手順は[デプロイガイド](../../../deploy/DEPLOYMENT.ja.md)にあります。アプリのアドレスは
+デフォルトでプライベートなので、デプロイの前に[アプリの開き方](../../../deploy/DEPLOYMENT.ja.md#最初に決めること-アプリの開き方)を
+決めてください。デプロイの後は、[ソースでアプリからの接続を許可](../../../deploy/DEPLOYMENT.ja.md#ソースでアプリからの接続を許可する)
+します。
 
 > **VPC とサブネットは、デプロイ先のアカウントが所有している必要があります。** RAM で共有
 > された (クロスアカウントの) サブネットはサポートしません — CDC デプロイロールの EC2 権限は
@@ -127,15 +130,16 @@ CloudFormation で手動でデプロイする手順は[デプロイガイド](..
 > ブロックします。Cognito(`EnableCognitoAuth=true`)を有効にするか、`AllowedIngressCidr` を
 > 自分のネットワークに限定してください。
 
-*動作を最も速く確認する* 近道は **Dev/Test プロファイル**(`internal` ALB、`EnableCognitoAuth=false`、
-自己署名証明書)です — これでも本物の Fargate であり、構成要素が少ないだけです。評価を超える用途には
-**Prod プロファイル**を使用してください。すべてのパラメータは
-[`deploy/DEPLOYMENT.ja.md`](../../../deploy/DEPLOYMENT.ja.md) で説明しています。主な設定は次のとおりです。
+*動作を最も速く確認する* には、コマンドのデフォルト(`internal` ALB、サインインなし、自己署名証明書)のまま
+デプロイします。評価を超える用途では、次の項目も設定してください。すべてのパラメータは
+[デプロイリファレンス](../../../deploy/REFERENCE.ja.md#パラメータリファレンス)で説明しています。
 
-- Cognito を有効にする(`EnableCognitoAuth=true`。`CognitoDomainPrefix` と `CognitoAdminEmail` も併せて
-  設定 — テンプレートは 3 つをセットで要求します)。実際のドメイン/証明書も用意します。
-- `internal` ALB。`internet-facing` は `AllowedIngressCidr` を自分のネットワークに限定した場合のみ。
-- `AssignPublicIp=DISABLED` + NAT ゲートウェイまたは VPC エンドポイント。
+- Cognito のサインインと実際のドメイン/証明書: `--public` に `--certificate`、`--domain`、`--admin-email` を
+  付けます。ALB を `internal` のままにするには、`--public` の代わりに `--set EnableCognitoAuth=true` と
+  `--admin-email` を指定します。この場合は ALB 自身が Cognito を呼び出すため、ALB のサブネットに NAT
+  ゲートウェイへのルートが必要です。(手動でデプロイする場合、テンプレートには `CognitoDomainPrefix` も必要です。)
+- `--public` を使う場合は、`--allow-cidr` を自分のネットワークに限定します。
+- タスクのサブネットは NAT ゲートウェイの背後に置きます(`AssignPublicIp=DISABLED`)。
 - イミュータブルなイメージタグまたは digest。
 - アクティビティログの CloudWatch ミラーをオンにする(`EnableActivityLogCloudWatch=true`。
   **Settings → Activity log** のスイッチは、アプリが再起動するたびにこの値に戻ります)— 永続的な監査証跡に
@@ -150,9 +154,10 @@ CloudFormation で手動でデプロイする手順は[デプロイガイド](..
 
 ## 1.4 単一 EC2 ホストで実行する (ソースから)
 
-**コンテナ/ECR や AWS Lambda を使えないアカウント**では、ツールを **VPC 内の単一 EC2 ホスト上で
-ソースのまま**実行します — ビルドや取得するイメージはありません。上のコマンドに `--target ec2` を
-付けると、アプリを開く SSM ポートフォワードのコマンドも表示します。詳細は
+**VPC への VPN もドメインもない**場合や、アカウントで**コンテナ/ECR や AWS Lambda を使えない**場合は、ツールを
+**VPC 内の単一 EC2 ホスト上でソースのまま**実行します — ビルドや取得するイメージはありません。上のコマンドに
+`--target ec2` を付けると、アプリを開く SSM ポートフォワードのコマンドも表示します。デプロイの後は、
+[ソースでホストのサブネットからの接続を許可](../../../deploy/DEPLOYMENT.ja.md#ソースでアプリからの接続を許可する)します。詳細は
 [デプロイガイド](../../../deploy/DEPLOYMENT.ja.md#単一-ec2-ホストで実行-ソースからlambda-free)に
 あり、要点は次のとおりです。
 

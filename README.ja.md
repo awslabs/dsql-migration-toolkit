@@ -50,7 +50,7 @@ Amazon RDS / Aurora の **MySQL** または **PostgreSQL** を、分散型の Po
 
 | | **ローカル** | **ECS Fargate** | **EC2（ソースから）** |
 |---|---|---|---|
-| 適した用途 | 評価、小規模な移行 | 本番・大規模な移行 | コンテナ/ECR・Lambda 不可 |
+| 適した用途 | 評価、小規模な移行 | 本番・大規模な移行 | VPN もドメインもない、またはコンテナ/ECR・Lambda 不可 |
 | セットアップ | `uv sync` + 実行 | コマンド 1 つ、イメージのビルド不要 | コマンド 1 つ、イメージなし |
 | データ経路 | ご自身のマシンを経由 | AWS 内にとどまる | AWS 内にとどまる |
 | ガイド | 下記 | [ECS Fargate へのデプロイ](deploy/DEPLOYMENT.ja.md#ecs-fargate-にデプロイ) | [単一 EC2 ホストで実行](deploy/DEPLOYMENT.ja.md#単一-ec2-ホストで実行-ソースからlambda-free) |
@@ -70,17 +70,23 @@ uv run dsql-migration-toolkit ui
 ご自身の AWS アカウントにデプロイするには（v0.1.603 以降）、実行する場所を選びます。どちらのコマンドも VPC、
 サブネット、ポートを見つけ、作成するものを表示してから確認を求めます。
 
-**ECS Fargate**（デフォルト、実際の移行に推奨）:
+**ECS Fargate**（デフォルト、実際の移行に推奨）。アプリを開けるのは VPC 内か VPN 経由だけです。どこからでも
+開けるようにするには、所有するドメインを使って
+[公開](deploy/DEPLOYMENT.ja.md#cognito-サインインを付けて公開する)します。
 
 ```bash
 uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<RDS 識別子>"
 ```
 
-**単一の EC2 ホスト**（アカウントでコンテナ/ECR や Lambda を使えない場合のみ）:
+**単一の EC2 ホスト**（VPN もドメインもない場合、またはコンテナ/ECR や Lambda を使えない場合）。アプリは SSM
+ポートフォワード経由で `localhost` に開きます。
 
 ```bash
 uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>" --source "<RDS 識別子>"
 ```
+
+ソースのセキュリティグループで、アプリからの接続を許可する必要があります:
+[ルールの追加方法](deploy/DEPLOYMENT.ja.md#ソースでアプリからの接続を許可する)。
 
 ## 前提条件
 
@@ -88,8 +94,9 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>"
   ユーザー。CDC にはレプリケーション権限も必要で、MySQL の Full load + CDC 実行には、ソースが
   `gtid_mode=ON` でない限り `RELOAD` も必要です（[§1.6](docs/manual/ja/01-setup.md#16-cdc-のためのソース準備)）。
 - **ターゲット:** ソースと**同じ AWS リージョン**の Aurora DSQL クラスター。
-- **AWS 認証情報:** `dsql:DbConnect` 権限（`admin` ユーザーは `dsql:DbConnectAdmin`）。
-- **ローカル実行時のみ:** Python 3.10 以降と [`uv`](https://docs.astral.sh/uv/)。
+- **AWS 認証情報:** `dsql:DbConnect` 権限（`admin` ユーザーは `dsql:DbConnectAdmin`）。デプロイには
+  [追加の権限](deploy/DEPLOYMENT.ja.md#1-前提条件)が必要です。
+- **[`uv`](https://docs.astral.sh/uv/)**（実行にもデプロイにも必要）と Python 3.10 以降。
 
 > 完全なチェックリスト: [§1.1](docs/manual/ja/01-setup.md#11-前提条件)。
 
@@ -104,13 +111,17 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>"
   トリガーはデータの
   ロード後に（CDC マイグレーションならカットオーバー時に）作成する。
 - **CDC は DDL を複製しません。** ソースのスキーマ変更は Aurora DSQL にご自身で反映します。
+- **このツールは変更をソースへ書き戻しません。** 切り替えの後に、Aurora DSQL に書き込んだデータを
+  持ったまま元に戻れるようにするには、[**dsql-fallback-replicator**](https://github.com/awslabs/dsql-fallback-replicator)
+  を検討してください。Aurora DSQL の変更を元のデータベースのクローンへ複製する、別のオープンソース
+  プロジェクトです。切り替えの数日前に準備し、本ツールの CDC を止めてからその複製を開始します。
 - **Aurora DSQL の制約がそのまま適用されます。** トランザクションあたり最大 3,000 行、1 値あたり約 1 MiB
   などです（[第 6 章](docs/manual/ja/06-limitations.md)）。
 
 ## ドキュメント
 
 - [**ユーザーマニュアル**](docs/manual/ja/README.md): 各ステップの手順、性能の実測結果、制限事項、FAQ
-- [**デプロイガイド**](deploy/DEPLOYMENT.ja.md): パラメータ、Cognito、AI アシスト、削除、
+- [**デプロイガイド**](deploy/DEPLOYMENT.ja.md): アプリの開き方、更新、AI アシスト、削除、
   [環境変数](deploy/REFERENCE.ja.md#環境変数)
 - [**変更履歴**](CHANGELOG.ja.md)
 
