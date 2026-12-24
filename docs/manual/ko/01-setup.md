@@ -102,7 +102,7 @@ Application Load Balancer 뒤에 배포합니다. 저장소를 clone한 곳에�
 (v0.1.603 이상):
 
 ```bash
-uv run dsql-migration-toolkit deploy --dsql <클러스터 ARN> --source <RDS 식별자>
+uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
 ```
 
 두 값에서 리전, VPC, 서브넷, 보안 그룹, 포트를 찾아 모든 값과 변경 내용을 보여 주며, 확인하기 전에는

@@ -11,7 +11,6 @@ itself is tested in the other test_v602_* modules.
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -55,16 +54,12 @@ def _mysql(sql: str):
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_entry_is_on_top_with_its_sections_in_order(language: str) -> None:
+def test_the_entry_sits_directly_below_v0_1_603_with_its_sections_in_order(language: str) -> None:
     versions = re.findall(r"^## (v\d+\.\d+\.\d+)$", _text(language), re.MULTILINE)
-    assert versions[:2] == ["v0.1.602", "v0.1.601"], language
+    assert versions.index("v0.1.602") == versions.index("v0.1.603") + 1, language
+    assert versions.index("v0.1.601") == versions.index("v0.1.602") + 1, language
     headings = re.findall(r"^### (.+)$", _entry(language), re.MULTILINE)
     assert headings == list(_HEADINGS[language]), language
-
-
-def test_the_entry_is_pyprojects_version() -> None:
-    pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.1.602"
 
 
 @pytest.mark.parametrize("language", LANGUAGES)

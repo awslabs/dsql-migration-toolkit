@@ -107,7 +107,7 @@ uv run dsql-migration-toolkit ui
 コマンド 1 つでデプロイします (v0.1.603 以降):
 
 ```bash
-uv run dsql-migration-toolkit deploy --dsql <クラスター ARN> --source <RDS 識別子>
+uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<RDS 識別子>"
 ```
 
 この 2 つからリージョン、VPC、サブネット、セキュリティグループ、ポートを見つけ、すべての値と変更を

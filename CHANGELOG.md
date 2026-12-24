@@ -5,6 +5,41 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.603
+
+This release adds one command that deploys, updates and deletes the app in your AWS account.
+
+### Added
+
+- **`dsql-migration-toolkit deploy` creates or updates the app stack from two values,** the Aurora DSQL cluster and the source database: it finds the region, VPC, subnets, security group and port.
+- **It shows the values and the changes, then asks before it creates anything;** `--dry-run` stops there.
+- **It works for ECS Fargate and, with `--target ec2`, for a single EC2 host.**
+- **It never picks a certificate silently:** an internal app can use a self-signed test certificate if you agree, and `--public` needs a real one and a Cognito sign-in.
+- **`status` shows the stack's state, image and URL,** and `destroy` deletes the stack after you type its name.
+- **`destroy` stops while CDC infrastructure this app may have deployed still exists,** so it is not left running and billing.
+- **For scripts: `--config` reads the options from a TOML file,** and `--yes` stops, naming the option to give, where it would have to ask.
+
+### Changed
+
+- **An update of the ECS Fargate stack no longer waits 5 minutes for the old task's connections:** in our test it took 3 minutes instead of 10.
+- **Tested live:** create, update, failed create, refusals and delete, on ECS Fargate and EC2.
+
+### Known issues
+
+- **`--public` is tested against a stand-in for AWS only,** not with a real domain and certificate.
+- **`deploy` refuses an update that replaces the EC2 host,** because the new host cannot attach the state volume while the old one holds it: deploy a second stack instead.
+
+### Documentation
+
+- **The deployment guide and §1.3 and §1.4 of the manual lead with the command;** the Console and AWS CLI steps are still there.
+
+### Upgrade notes
+
+- **App stack: an image-only update is enough, with no IAM change** (stop running jobs first).
+- **The shorter update needs the new template too,** which `deploy` applies, as does a full-template update.
+- **CDC: no change;** the sink plugin stays v60.
+- **Nothing to migrate; you can go back to v0.1.602.**
+
 ## v0.1.602
 
 This release fixes the known issues accumulated in the Query Converter, the trigger lists, column names over 63 bytes and CDC, whose sink plugin is now v60.

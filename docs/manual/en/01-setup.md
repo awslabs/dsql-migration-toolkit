@@ -107,7 +107,7 @@ behind an Application Load Balancer, in the VPC the source is in. One command do
 a clone of the repository (v0.1.603 or later):
 
 ```bash
-uv run dsql-migration-toolkit deploy --dsql <cluster ARN> --source <RDS identifier>
+uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>"
 ```
 
 It finds the region, VPC, subnets, security group and port from the two, shows every value
