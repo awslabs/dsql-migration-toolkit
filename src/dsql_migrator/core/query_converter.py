@@ -5787,6 +5787,11 @@ def _pg_regexp_like_sql(generator: Any, node: exp.RegexpLike) -> str:
     return generator.func("REGEXP_LIKE", node.this, node.expression, node.args.get("flag"))
 
 
+# node.meta key on a PostgreSQL CREATE PROCEDURE's body (an exp.Block) the source wrote BEGIN
+# ATOMIC ... END, the SQL-standard body (see _PostgresQueryDialect.Parser._parse_block).
+_ATOMIC_BODY = "dsql_migrator.atomic_body"
+
+
 class _InetContainsOrEquals(exp.Expression, exp.Binary, exp.Predicate):
     """PostgreSQL's ``a >>= b`` (a network contains or equals ``b``), which sqlglot did not
     read (``>`` then ``>=``)."""
@@ -5885,6 +5890,62 @@ class _PostgresQueryDialect(Postgres):
                 this = self.expression(operator(this=this, expression=super()._parse_bitwise()))
             return this
 
+        def _parse_block(self) -> exp.Block:
+            """A CREATE PROCEDURE's SQL-standard body, ``BEGIN ATOMIC ... END``, read past its
+            ATOMIC and marked (``_ATOMIC_BODY``) for the render to write it so. sqlglot read
+            ATOMIC as a column and dropped the rest of the body's first statement with no note
+            (PostgreSQL's ``BEGIN ATOMIC INSERT INTO tbl VALUES (a); ...`` lost the INSERT).
+            The first statement is :meth:`_atomic_body_first_statement`'s; ATOMIC's comments
+            go with it. (A CREATE FUNCTION never gets here: sqlglot reads one with such a body as
+            a command, its text up to the first semicolon as written.)"""
+            if not (
+                self._prev.token_type is TokenType.BEGIN
+                and self._curr.token_type is TokenType.VAR
+                and self._curr.text.upper() == "ATOMIC"
+            ):
+                return super()._parse_block()
+            atomic = self._curr
+            self._advance()
+            first = True
+
+            def statement(parser: "_PostgresQueryDialect.Parser") -> Optional[exp.Expression]:
+                nonlocal first
+                if not first:
+                    return parser._parse_statement()
+                first = False
+                read = parser._atomic_body_first_statement()
+                if read is not None:
+                    read.add_comments(atomic.comments, prepend=True)
+                return read
+
+            block = self.expression(
+                exp.Block(expressions=self._parse_batch_statements(parse_method=statement))
+            )
+            block.meta[_ATOMIC_BODY] = True
+            return block
+
+        def _atomic_body_first_statement(self) -> Optional[exp.Expression]:
+            """The first statement of a BEGIN ATOMIC body, after its ATOMIC, read to its end, as
+            sqlglot requires of each later one: anything left is a parse error, never cut. A
+            body of none (``BEGIN ATOMIC END``) is its END; a command (``CALL p()``) is its text,
+            as the tokenizer reads one where a statement starts -- after ATOMIC it did not."""
+            if self._curr.token_type is TokenType.END and not self._next:
+                self._advance()
+                return exp.EndStatement()
+            if self._curr.token_type in self.dialect.tokenizer_class.COMMANDS:
+                start = self._curr
+                while self._curr:
+                    self._advance()
+                text = self._find_sql(start, self._prev)
+                command = exp.Command(this=start.text.upper(), expression=text[len(start.text):])
+                command.add_comments(self._prev.comments)
+                command.meta[_STATEMENT_AT] = start.start
+                return command
+            statement = self._parse_statement()
+            if self._curr:
+                self.raise_error("Invalid expression / Unexpected token")
+            return statement
+
         def _as_written(self, parse: Callable, token: "sqlglot.tokens.Token") -> exp.Expression:
             """The literal ``parse`` reads from ``token``, with its source text (through a
             ``UESCAPE '<c>'``) kept for the render."""
@@ -5932,6 +5993,18 @@ class _PostgresQueryDialect(Postgres):
             _InetContainsOrEquals: lambda self, e: self.binary(e, ">>="),
             _InetContainedByOrEquals: lambda self, e: self.binary(e, "<<="),
         }
+
+        def create_sql(self, expression: exp.Create) -> str:
+            """A CREATE PROCEDURE's ``BEGIN ATOMIC ... END`` body (``_ATOMIC_BODY``) written
+            so, after the header: sqlglot wrote ``AS BEGIN``, which PostgreSQL refuses (AS
+            takes the body as a string)."""
+            body = expression.args.get("expression")
+            if not (isinstance(body, exp.Block) and body.meta.get(_ATOMIC_BODY)):
+                return super().create_sql(expression)
+            header = expression.copy()
+            header.set("expression", None)
+            header.set("begin", None)
+            return f"{super().create_sql(header)} BEGIN ATOMIC{self.sep()}{self.sql(body)}"
 
         # A kept literal goes through _replace_line_breaks as sqlglot's own string renders
         # do (escape_str): pretty mode indents every line of a nested expression, and a

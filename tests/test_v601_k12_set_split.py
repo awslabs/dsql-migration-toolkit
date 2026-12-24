@@ -29,6 +29,13 @@ refuses, was left as written and a ``COMMIT RELEASE`` lost its RELEASE with no n
 converts as written alone (``COMMIT; BEGIN``, the RELEASE note); one in a body is left as
 written. The tests compare with the statements written alone and leave the program's own
 grade out, so they hold whatever a stored program itself converts to.
+
+From a PostgreSQL source, a CREATE PROCEDURE with a SQL-standard body (``BEGIN ATOMIC ...
+END``) lost the body's first statement with no note, graded Automatic: sqlglot read ATOMIC as
+a column and dropped the rest of that statement, and wrote the body ``AS BEGIN ATOMIC; ...``,
+which PostgreSQL refuses. It now keeps every statement, each noted as it is elsewhere, and is
+written ``BEGIN ATOMIC ... END``; a first statement the converter cannot read is a parse
+error, as any later one is.
 """
 
 from __future__ import annotations
@@ -347,3 +354,114 @@ def test_fact_the_body_sentence_holds_for_each_stored_program_sqlglot_reads() ->
         assert any(
             "run SET client_encoding = 'UTF8' as a statement of its own" in m for m in messages
         )
+
+
+# -- PostgreSQL: a CREATE PROCEDURE's BEGIN ATOMIC body keeps its first statement -------------
+#
+# sqlglot read the ATOMIC of a SQL-standard body as a column and dropped the rest of the body's
+# first statement with no note, and wrote the body "AS BEGIN ATOMIC; ...", which PostgreSQL
+# refuses: PostgreSQL's manual's own example lost its first INSERT, graded Automatic. (sqlglot
+# reads a CREATE FUNCTION with such a body as a command, its text kept as written.)
+
+
+def _pg(sql: str, *, pretty: bool = False) -> QueryConversionResult:
+    from dsql_migrator.core.models import SourceType
+
+    return QueryConverter(source_type=SourceType.POSTGRES).convert(sql, pretty=pretty)
+
+
+@pytest.mark.parametrize(
+    ("sql", "converted"),
+    [
+        # PostgreSQL's manual's example: was "... LANGUAGE SQL AS BEGIN ATOMIC; INSERT INTO
+        # tbl VALUES (b); END".
+        (
+            "CREATE PROCEDURE insert_data(a integer, b integer) LANGUAGE SQL BEGIN ATOMIC "
+            "INSERT INTO tbl VALUES (a); INSERT INTO tbl VALUES (b); END",
+            "CREATE PROCEDURE insert_data(a INT, b INT) LANGUAGE SQL BEGIN ATOMIC "
+            "INSERT INTO tbl VALUES (a); INSERT INTO tbl VALUES (b); END",
+        ),
+        # Was "AS BEGIN ATOMIC AS UPDATE; DELETE FROM t; END": the UPDATE read as an alias.
+        (
+            "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC UPDATE t SET a = 1; "
+            "DELETE FROM t; END",
+            "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC UPDATE t SET a = 1; "
+            "DELETE FROM t; END",
+        ),
+        # A body of one statement, and of none (was "AS BEGIN ATOMIC AS END").
+        (
+            "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1); END",
+            "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1); END",
+        ),
+        (
+            "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC END",
+            "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC END",
+        ),
+        # Was "AS BEGIN ATOMIC(SELECT 1)", a call of a function named atomic.
+        (
+            "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC (SELECT 1); END",
+            "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC (SELECT 1); END",
+        ),
+        # Was "AS BEGIN ATOMIC AS CALL; CALL r(); END": the first CALL read as an alias.
+        (
+            "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC CALL q(1, 'a'); CALL r(); END",
+            "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC CALL q(1, 'a'); CALL r(); END",
+        ),
+        # A comment after ATOMIC stays (it went with the column sqlglot read).
+        (
+            "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC /* first */ INSERT INTO t VALUES (1); "
+            "END",
+            "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC /* first */ INSERT INTO t VALUES (1); "
+            "END",
+        ),
+        # No LANGUAGE, and a parameter mode.
+        (
+            "CREATE PROCEDURE p(INOUT a integer) BEGIN ATOMIC SELECT 1; END",
+            "CREATE PROCEDURE p(INOUT a INT) BEGIN ATOMIC SELECT 1; END",
+        ),
+    ],
+)
+def test_a_procedures_begin_atomic_body_keeps_every_statement(sql: str, converted: str) -> None:
+    result = _pg(sql)
+    assert result.converted_sql == converted
+    assert result.classification is AUTO and result.warnings == []
+    # Still a CREATE, dry-run by Test on target.
+    assert result.statement_kind.value == "DDL"
+
+
+def test_the_statements_after_a_procedures_body_still_convert() -> None:
+    program = "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1); END"
+    result = _pg(f"SELECT 0; {program}; CREATE INDEX ix ON t (a DESC)")
+    assert result.converted_sql == f"SELECT 0; {program}; CREATE INDEX ASYNC ix ON t(a)"
+    assert [w.code for w in result.warnings] == ["INDEX_ASYNC"]
+
+
+def test_the_first_statement_of_a_procedures_body_gets_its_notes() -> None:
+    # A MERGE, which Aurora DSQL refuses: the one after the first was noted, the first was cut.
+    merge = "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE"
+    for body in (f"{merge}; SELECT 1", f"SELECT 1; {merge}"):
+        result = _pg(f"CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC {body}; END")
+        assert merge in result.converted_sql, body
+        assert result.classification is MANUAL, body
+        assert [w.code for w in result.warnings] == ["MERGE"], body
+
+
+def test_a_first_statement_the_converter_cannot_read_is_never_cut() -> None:
+    # As the statements after it: a parse error, the procedure left as written (Manual).
+    for body in ("SELECT 1 2", "SELECT 0; SELECT 1 2"):
+        result = _pg(f"CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC {body}; END")
+        assert result.converted_sql is None, body
+        assert result.classification is MANUAL, body
+        assert [w.code for w in result.warnings] == ["PARSE_ERROR"], body
+
+
+def test_a_pretty_procedure_body_keeps_every_statement() -> None:
+    result = _pg(
+        "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1); "
+        "INSERT INTO t VALUES (2); END",
+        pretty=True,
+    )
+    assert result.converted_sql == (
+        "CREATE PROCEDURE p()\nLANGUAGE sql BEGIN ATOMIC\nINSERT INTO t\nVALUES\n  (1); "
+        "INSERT INTO t\nVALUES\n  (2); END"
+    )
