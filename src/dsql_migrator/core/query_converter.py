@@ -4022,9 +4022,9 @@ def _rewrite_transaction_chains(
     RELEASE`` change nothing and are left out; MySQL's ``RELEASE``, which also closes the
     connection, is left out with a MANUAL note (CODE_CONNECTION_RELEASE). A ``ROLLBACK TO`` a
     savepoint is never chained. Also one after a stored program's body, which sqlglot may read
-    into the program (:func:`_flat_statements`); one in a body, or after a body whose end the
-    converter could not tell, is the program's (:func:`_in_stored_program`), and is left as it
-    is.
+    into the program (:func:`_flat_statements`); one in a body is the program's
+    (:func:`_in_stored_program`), and is left as written -- its chain and RELEASE too, which
+    sqlglot does not write for a ROLLBACK and never for RELEASE.
 
     Returns the tree (a single statement that becomes two is a block), the notes, and the
     place (as :func:`_statements` counts it in the input) of each statement a BEGIN now
@@ -4032,6 +4032,7 @@ def _rewrite_transaction_chains(
     rewrite, so a SET after the new BEGIN is read as inside its transaction."""
     chained: list[int] = []
     notes: list[str] = []
+    written: list[tuple[exp.Expression, list[exp.Expression]]] = []
     # Each place as _statements counts it: not an empty statement (``;;``) or a comment
     # between two ';' (_flat_statements leaves both out).
     for place, statement in enumerate(_flat_statements(tree)):
@@ -4039,36 +4040,70 @@ def _rewrite_transaction_chains(
             not isinstance(statement, (exp.Commit, exp.Rollback))
             or statement.args.get("savepoint")
             or (statement is not tree and not isinstance(statement.parent, exp.Block))
-            or _in_stored_program(statement)
         ):
+            continue
+        if _in_stored_program(statement):
+            # What sqlglot would not write (a COMMIT's chain it does).
+            option = (
+                "RELEASE" if statement.meta.get(_RELEASE)
+                else "AND CHAIN"
+                if isinstance(statement, exp.Rollback) and statement.meta.get(_CHAIN)
+                else None
+            )
+            if option is not None:
+                command = exp.Command(
+                    this="COMMIT" if isinstance(statement, exp.Commit) else "ROLLBACK",
+                    expression=exp.Literal.string(option),
+                )
+                command.add_comments(statement.comments or [])
+                written.append((statement, [_placed_as(command, statement)]))
             continue
         statement.set("chain", None)
         if statement.meta.pop(_RELEASE, False):
             notes.append(_RELEASE_NOTE)
         if not statement.meta.pop(_CHAIN, False):
             continue
-        begin = exp.Transaction()
-        # Where the SQL places the statement, which the time zone's rewrite reads.
-        begin.meta.update(
-            (key, statement.meta[key])
-            for key in (_STATEMENT_AT, _STATEMENT_PLACE)
-            if key in statement.meta
-        )
         chained.append(place)
-        if statement is tree:
-            tree = exp.Block(expressions=[statement, begin])
-            continue
-        # In its block: the input's, or the body sqlglot read it into after the program's END.
-        block = statement.parent
-        at = next(index for index, node in enumerate(block.expressions) if node is statement)
-        block.set("expressions", [*block.expressions[:at + 1], begin, *block.expressions[at + 1:]])
+        written.append((statement, [statement, _placed_as(exp.Transaction(), statement)]))
     warnings = [
         QueryWarning(
             code=CODE_CONNECTION_RELEASE, classification=Classification.MANUAL, message=note
         )
         for note in dict.fromkeys(notes)
     ]
-    return tree, warnings, chained
+    return _spliced(tree, written), warnings, chained
+
+
+def _placed_as(node: exp.Expression, statement: exp.Expression) -> exp.Expression:
+    """``node``, written for ``statement``, marked with the place the SQL gives the statement
+    (:func:`_mark_statement_places`), which the later rewrites read."""
+    node.meta.update(
+        (key, statement.meta[key])
+        for key in (_STATEMENT_AT, _STATEMENT_PLACE)
+        if key in statement.meta
+    )
+    return node
+
+
+def _spliced(
+    tree: exp.Expression, written: "Sequence[tuple[exp.Expression, list[exp.Expression]]]"
+) -> exp.Expression:
+    """``tree`` with each statement of ``written`` replaced by the statements paired with it,
+    in the block holding it (the input's, or a body sqlglot read it into after the program's
+    END) -- each block rebuilt once, however many it replaces -- or, for the whole tree, a
+    block of them."""
+    if not written:
+        return tree
+    replaced = {id(statement): nodes for statement, nodes in written}
+    if id(tree) in replaced:
+        return exp.Block(expressions=replaced[id(tree)])
+    blocks = {id(statement.parent): statement.parent for statement, _nodes in written}
+    for block in blocks.values():
+        block.set(
+            "expressions",
+            [new for node in block.expressions for new in replaced.get(id(node), [node])],
+        )
+    return tree
 
 
 def _flat_statements(tree: exp.Expression) -> "list[exp.Expression]":
@@ -4103,16 +4138,18 @@ def _flat_statements(tree: exp.Expression) -> "list[exp.Expression]":
 
 
 def _in_stored_program(statement: exp.Expression) -> bool:
-    """Whether ``statement`` is, or may be, a stored program's, by where the SQL places it
-    (:func:`_mark_statement_places`): in a body, or after a body whose end the converter could
-    not tell. sqlglot reads a MySQL procedure's statements after its END into the procedure,
-    and a trigger's body after its first statement as statements of their own, so the tree
-    alone does not tell; one sqlglot read into a program the SQL does not place is the
-    program's."""
+    """Whether ``statement`` is a stored program's, by where the SQL places it
+    (:func:`_mark_statement_places`): in a body. sqlglot reads a MySQL procedure's statements
+    after its END into the procedure, and a trigger's body after its first statement as
+    statements of their own, so the tree alone does not tell; one sqlglot read into a program
+    the SQL does not place is the program's. After a body whose end the converter could not
+    tell (``_UNREAD``) the SQL does not tell either, so there the statement is as sqlglot read
+    it, as before v0.1.601: the program's when read into it, else one of its own, converted
+    and noted as one."""
     place = statement.meta.get(_STATEMENT_PLACE)
     if statement.find_ancestor(exp.Create) is not None:
         return place != _TOP
-    return place in (_BODY, _UNREAD)
+    return place == _BODY
 
 
 def _split_settings(tree: exp.Expression) -> "tuple[exp.Expression, list[int]]":
@@ -4124,14 +4161,15 @@ def _split_settings(tree: exp.Expression) -> "tuple[exp.Expression, list[int]]":
     GLOBAL b = 2``. Not on a variable written with an at sign, which names its own (see
     :func:`_own_scope`): ``SET GLOBAL a = 1, @@b = 2`` is ``SET GLOBAL a = 1; SET @@b = 2``.
     The statement's comments stay on the first SET. Only a statement of its own, also one
-    after a stored program's body: a SET in a body, or after a body whose end the converter
-    could not tell, is the program's (:func:`_in_stored_program`), and is left as it is.
+    after a stored program's body: a SET in a body is the program's
+    (:func:`_in_stored_program`), and is left as it is.
 
     Returns the tree (a single statement that becomes several is a block) and, as
     :func:`_rewrite_transaction_chains` does, the place of the statement each added SET
     follows (:func:`_flat_statements`), so a later statement's place can be moved past it.
     Before the time zone's rewrite."""
     split: list[int] = []
+    written: list[tuple[exp.Expression, list[exp.Expression]]] = []
     for place, statement in enumerate(_flat_statements(tree)):
         items = statement.expressions if isinstance(statement, exp.Set) else []
         if (
@@ -4150,24 +4188,11 @@ def _split_settings(tree: exp.Expression) -> "tuple[exp.Expression, list[int]]":
                 scope = kind
             elif not kind and scope in _SERVER_SCOPES and not _own_scope(item):
                 one.set("kind", scope)
-            single = exp.Set(expressions=[one])
-            # Where the SQL places the statement, which the later rewrites read.
-            single.meta.update(
-                (key, statement.meta[key])
-                for key in (_STATEMENT_AT, _STATEMENT_PLACE)
-                if key in statement.meta
-            )
-            singles.append(single)
+            singles.append(_placed_as(exp.Set(expressions=[one]), statement))
         singles[0].add_comments(statement.comments or [])
         split.extend([place] * (len(singles) - 1))
-        if statement is tree:
-            tree = exp.Block(expressions=singles)
-            continue
-        # In its block: the input's, or the body sqlglot read it into after the program's END.
-        block = statement.parent
-        at = next(index for index, node in enumerate(block.expressions) if node is statement)
-        block.set("expressions", [*block.expressions[:at], *singles, *block.expressions[at + 1:]])
-    return tree, split
+        written.append((statement, singles))
+    return _spliced(tree, written), split
 
 
 def _in_transaction(tree: exp.Expression) -> "set[int]":

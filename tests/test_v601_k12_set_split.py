@@ -16,19 +16,21 @@ them. Two gaps remained, both from where sqlglot puts a stored program's stateme
   (``CREATE TRIGGER ... BEGIN SET NEW.a = 1; SET NAMES utf8mb4, time_zone = '+00:00'; END``),
   was split and rewritten, so the body was no longer the one the source wrote.
 
-Where a statement is -- a program's body, after it, or after a body whose end the converter
-could not tell -- now comes from the SQL, as for CREATE INDEX (v0.1.600): a SET after the body
-converts as it does written alone; one in the body, or after a body whose end is not known,
-is left as written with the statement to run for each setting.
+Where a statement is -- a program's body or after it -- now comes from the SQL, as for CREATE
+INDEX (v0.1.600): a SET after the body converts as it does written alone; one in the body is
+left as written with the statement to run for each setting. After a body whose end the
+converter could not tell, the SQL does not tell either: a statement there is read as sqlglot
+reads it, as before (the program's when read into it, else one of its own, every note kept).
 
 The transaction statements after a body are read the same way. A SET TIME ZONE in a
 ``BEGIN ... COMMIT`` after a body was graded Automatic with no note (the split SET newly, a
 single one already): it keeps the note it gets written alone, that Aurora DSQL undoes it if
 the transaction does not commit. A ``COMMIT AND CHAIN`` after a body, which Aurora DSQL
 refuses, was left as written and a ``COMMIT RELEASE`` lost its RELEASE with no note: each
-converts as written alone (``COMMIT; BEGIN``, the RELEASE note); one in a body is left as
-written. The tests compare with the statements written alone and leave the program's own
-grade out, so they hold whatever a stored program itself converts to.
+converts as written alone (``COMMIT; BEGIN``, the RELEASE note). One in a body is left as
+written, a ROLLBACK's chain and MySQL's RELEASE too (sqlglot wrote neither, so both were
+dropped with no note). The tests compare with the statements written alone and leave the
+program's own grade out, so they hold whatever a stored program itself converts to.
 
 From a PostgreSQL source, a CREATE PROCEDURE with a SQL-standard body (``BEGIN ATOMIC ...
 END``) lost the body's first statement with no note, graded Automatic: sqlglot read ATOMIC as
@@ -169,21 +171,47 @@ def test_a_set_after_a_triggers_body_is_split() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "program",
-    [
-        # A body whose end the converter cannot tell: the SET after it may be the body's.
-        "CREATE PROCEDURE p() BEGIN SELECT 1; END WHILE",
-        "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; END WHILE",
-    ],
-)
-def test_a_set_after_a_body_whose_end_is_not_known_is_left_as_written(program: str) -> None:
+def test_a_set_a_procedure_whose_end_is_not_known_reads_in_is_left_as_written() -> None:
+    # The converter cannot tell where the body ends, so the statements sqlglot reads into the
+    # procedure stay the procedure's, as before v0.1.601.
     setting = "SET search_path = public, application_name = 'x'"
-    result = _convert(f"{program}; {setting}")
+    result = _convert(f"CREATE PROCEDURE p() BEGIN SELECT 1; END WHILE; {setting}")
     assert result.converted_sql.endswith(f"; {setting}")
     messages = [w.message for w in result.warnings if w.code == CODE_SESSION_SETTING]
     assert any(m.startswith("This SET also sets application_name. ") for m in messages)
     assert any(m.startswith("This SET also sets search_path. ") for m in messages)
+
+
+# A trigger or event whose body's end the converter cannot tell: sqlglot reads the statements
+# after its first as statements of their own, and they convert as written alone, as before
+# v0.1.601 (each note kept: a SET TIME ZONE in a transaction, an unknown name, RELEASE).
+_UNREAD_COMMAND_PROGRAMS = [
+    "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; END WHILE",
+    "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN SELECT 1; END WHILE",
+]
+
+
+@pytest.mark.parametrize("program", _UNREAD_COMMAND_PROGRAMS)
+@pytest.mark.parametrize(
+    "statements",
+    [
+        "START TRANSACTION; SET time_zone = '+00:00'; COMMIT",
+        "START TRANSACTION; SET NAMES utf8mb4, time_zone = '+00:00'; COMMIT",
+        "COMMIT AND CHAIN",
+        "ROLLBACK AND CHAIN",
+        "COMMIT RELEASE",
+        "COMMIT AND CHAIN; SET time_zone = '+00:00'; COMMIT",
+        "SET wait_timeout = 28800",
+        "SET NAMES utf8mb4, wait_timeout = 1",
+        "SET search_path = public, application_name = 'x'",
+    ],
+)
+def test_statements_a_trigger_whose_end_is_not_known_does_not_read_in_convert_as_alone(
+    program: str, statements: str
+) -> None:
+    alone = _convert(statements)
+    result = _assert_as_written_alone(program, statements)
+    assert _notes(alone) <= _notes(result)
 
 
 # UPDATE / DELETE IGNORE, put back by the statement's place: a SET split after a body moves the
@@ -287,23 +315,79 @@ def test_a_chained_commit_after_a_body_converts_as_written_alone(
     _assert_as_written_alone(program, statements)
 
 
+_BODY_HEADS = [
+    "CREATE PROCEDURE p() BEGIN SELECT 1",
+    "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1",
+    "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN SELECT 1",
+]
+
+
+@pytest.mark.parametrize("head", _BODY_HEADS)
 @pytest.mark.parametrize(
-    ("sql", "body"),
+    "ending",
     [
-        (
-            "CREATE PROCEDURE p() BEGIN SELECT 1; COMMIT AND CHAIN; END",
-            "BEGIN SELECT 1; COMMIT AND CHAIN; END",
-        ),
-        (
-            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; "
-            "COMMIT AND CHAIN; END",
-            "BEGIN SET NEW.a = 1; COMMIT AND CHAIN; END",
-        ),
+        "COMMIT AND CHAIN",
+        # sqlglot writes neither a ROLLBACK's chain nor MySQL's RELEASE: both were dropped with
+        # no note (a trigger's or an event's ROLLBACK AND CHAIN was ROLLBACK; BEGIN before).
+        "ROLLBACK AND CHAIN",
+        "COMMIT RELEASE",
+        "ROLLBACK RELEASE",
     ],
 )
-def test_a_chained_commit_in_a_body_is_left_as_written(sql: str, body: str) -> None:
+def test_a_commit_or_rollback_in_a_body_is_left_as_written(head: str, ending: str) -> None:
     # The program's: it runs when the program runs.
-    assert _convert(sql).converted_sql.endswith(body)
+    result = _convert(f"{head}; {ending}; END")
+    assert result.converted_sql.endswith(f"; {ending}; END")
+    # As written: not the note that says RELEASE was left out.
+    assert "CONNECTION_RELEASE" not in {w.code for w in result.warnings}
+
+
+@pytest.mark.parametrize(
+    ("ending", "written"),
+    [
+        ("ROLLBACK /* undo */ AND CHAIN", "/* undo */ ROLLBACK AND CHAIN"),
+        ("COMMIT /* x */ RELEASE", "/* x */ COMMIT RELEASE"),
+        # A COMMIT's chain sqlglot writes itself: as before.
+        ("COMMIT AND CHAIN /* a */", "COMMIT AND CHAIN /* a */"),
+    ],
+)
+def test_a_comment_on_a_commit_left_as_written_in_a_body_stays(ending: str, written: str) -> None:
+    result = _convert(f"CREATE PROCEDURE p() BEGIN SELECT 1; {ending}; END")
+    assert result.converted_sql == f"CREATE PROCEDURE p() AS BEGIN SELECT 1; {written}; END"
+
+
+def test_each_block_is_rebuilt_once_however_many_statements_it_splits(monkeypatch) -> None:
+    # A block rebuilt per split was quadratic in a long pasted script (each rebuild re-parents
+    # every statement of the block).
+    import sqlglot
+    from sqlglot import exp
+
+    from dsql_migrator.core import query_converter as qc
+
+    n = 200
+    tree = sqlglot.parse_one(
+        "; ".join(f"SELECT {i}; SET NAMES utf8mb4, time_zone = '+00:00'" for i in range(n)),
+        read=qc._MySqlQueryDialect,
+    )
+    chained = sqlglot.parse_one(
+        "; ".join(f"SELECT {i}; COMMIT AND CHAIN" for i in range(n)), read=qc._MySqlQueryDialect
+    )
+    rebuilt: list[int] = []
+    original = exp.Block.set
+
+    def counting(self, arg_key, *args, **kwargs):
+        if arg_key == "expressions":
+            rebuilt.append(id(self))
+        return original(self, arg_key, *args, **kwargs)
+
+    monkeypatch.setattr(exp.Block, "set", counting)
+    tree, split = qc._split_settings(tree)
+    assert len(split) == n and len(tree.expressions) == 3 * n
+    assert len(rebuilt) <= 1
+    rebuilt.clear()
+    chained, _notes_, added = qc._rewrite_transaction_chains(chained)
+    assert len(added) == n and len(chained.expressions) == 3 * n
+    assert len(rebuilt) <= 1
 
 
 # -- The manual (9.1) -----------------------------------------------------------------------
@@ -330,6 +414,40 @@ def test_9_1_says_a_set_of_several_in_a_body_is_left_as_written(lang: str) -> No
     split = _flat(lang, _SENTENCES_9_1["set_split"][lang]).strip()
     body = _flat(lang, _BODY_SENTENCE[lang]).strip()
     assert section.index(body) == section.index(split) + len(split) + (lang != "ja"), lang
+
+
+_ENDING_BODY_SENTENCE = {
+    "en": "A `COMMIT` or `ROLLBACK` in a stored program's body is left as written.",
+    "ko": "저장 프로그램 본문 안의 `COMMIT`과 `ROLLBACK`은 쓴 그대로 둡니다.",
+    "ja": "ストアドプログラムの本体の中の `COMMIT` と `ROLLBACK` は書かれたまま残ります。",
+}
+# The chain paragraph's last sentence: the one on RELEASE.
+_RELEASE_SENTENCE = {
+    "en": "MySQL's `RELEASE`, which also closes the connection, is flagged.",
+    "ko": "연결까지 닫는 MySQL의 `RELEASE`는 표시합니다.",
+    "ja": "接続も閉じる MySQL の `RELEASE` にはフラグを付けます。",
+}
+
+
+@pytest.mark.parametrize("lang", ["en", "ko", "ja"])
+def test_9_1_says_a_commit_or_rollback_in_a_body_is_left_as_written(lang: str) -> None:
+    from tests.test_g25_docs import _flat, _has, _page
+
+    text = _page(lang, "09-query-validation.md")
+    section = text.split(_flat(lang, "## 9.1"), 1)[1].split(_flat(lang, "## 9.2"), 1)[0]
+    assert _has(lang, section, _ENDING_BODY_SENTENCE[lang]), lang
+    # Right after the chain paragraph's sentence on RELEASE.
+    release = _flat(lang, _RELEASE_SENTENCE[lang]).strip()
+    body = _flat(lang, _ENDING_BODY_SENTENCE[lang]).strip()
+    assert section.index(body) == section.index(release) + len(release) + (lang != "ja"), lang
+
+
+def test_fact_the_ending_sentence_holds_for_each_stored_program_sqlglot_reads() -> None:
+    # Neither COMMIT; BEGIN nor the RELEASE note: the body as the source wrote it.
+    for head in _BODY_HEADS:
+        for ending in ("COMMIT AND CHAIN", "ROLLBACK AND CHAIN", "COMMIT RELEASE"):
+            result = _convert(f"{head}; {ending}; END")
+            assert result.converted_sql.endswith(f"; {ending}; END"), (head, ending)
 
 
 def test_fact_the_body_sentence_holds_for_each_stored_program_sqlglot_reads() -> None:

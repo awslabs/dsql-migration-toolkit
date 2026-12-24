@@ -46,6 +46,7 @@ Evaluation을 실행했다면 Evaluation이 나열한 테이블의 컬럼은 소
 `COMMIT AND CHAIN`과 `ROLLBACK AND CHAIN`(`WORK`가 붙은 형태도)은 Aurora DSQL이 거부하므로
 `COMMIT; BEGIN`, `ROLLBACK; BEGIN`이 되어 소스의 체인처럼 다음 트랜잭션을 시작합니다. 아무것도 바꾸지
 않는 `AND NO CHAIN`과 MySQL의 `NO RELEASE`는 빼고, 연결까지 닫는 MySQL의 `RELEASE`는 표시합니다.
+저장 프로그램 본문 안의 `COMMIT`과 `ROLLBACK`은 쓴 그대로 둡니다.
 MySQL의 세션 `SET`은 Aurora DSQL에 같은 설정이 있으면 바꿔 씁니다: `SET NAMES utf8mb4`(또는 `utf8`,
 `SET CHARACTER SET`)는 `SET client_encoding = 'UTF8'`,
 `SET [SESSION] TRANSACTION ISOLATION LEVEL REPEATABLE READ`(또는

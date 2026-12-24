@@ -54,7 +54,8 @@ new connection.
 `COMMIT AND CHAIN` and `ROLLBACK AND CHAIN` (with or without `WORK`), which Aurora DSQL
 refuses, become `COMMIT; BEGIN` and `ROLLBACK; BEGIN`, which start the next transaction as
 the source's chain does. `AND NO CHAIN` and MySQL's `NO RELEASE` are left out, since they
-change nothing, and MySQL's `RELEASE`, which also closes the connection, is flagged.
+change nothing, and MySQL's `RELEASE`, which also closes the connection, is flagged. A
+`COMMIT` or `ROLLBACK` in a stored program's body is left as written.
 MySQL's session `SET`s are written where Aurora DSQL has the setting: `SET NAMES utf8mb4`
 (or `utf8`, or `SET CHARACTER SET`) becomes `SET client_encoding = 'UTF8'`, and
 `SET [SESSION] TRANSACTION ISOLATION LEVEL REPEATABLE READ` (or
