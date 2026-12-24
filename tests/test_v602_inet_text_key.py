@@ -8,6 +8,7 @@ over inet still arrives without it. So:
 - the warnings stop for a key that is itself inet on such a plugin, and stay for a domain;
 - Start CDC still says, as information, that a row written without the netmask before is not
   found (a table an older plugin's CDC, or another tool, wrote is reloaded first);
+- with CDC only, where another tool loaded the rows, Start CDC says so from v60 on;
 - on an older or unknown plugin the warnings stay and also name the redeploy.
 """
 
@@ -119,3 +120,67 @@ def test_a_key_of_each_kind_gets_its_own_notice() -> None:
     assert split_inet_key_entries([a, b], inventory=inventory, sink_plugin="v59") == (
         [a, b], [], True)
     assert split_inet_key_entries([], inventory=inventory, sink_plugin="v59") == ([], [], False)
+
+
+def _cdc_only(plugin, **over):
+    from dsql_migrator.ui.data_migration import MigrationType
+
+    return _text_state(MigrationType.CDC_ONLY, plugin=plugin,
+                       **{"applied": _applied("text"), **over})
+
+
+def _assert_cdc_only_words(body: str) -> None:
+    """The notice in the words for rows another tool wrote: no Full Load to point at."""
+    assert body.startswith('"app"."hosts" (key column "ip", text): the source column is inet.')
+    assert "pg_dump and COPY write it without (1.2.3.4)" in body
+    assert "load it again with the netmask" in body and "before you start CDC" in body
+    assert "inserts a second copy" in body and "leaves it in place" in body
+    assert "Full Load" not in body and "Drop & reload" not in body
+
+
+def test_from_v60_cdc_only_says_it_in_the_start_section(monkeypatch) -> None:
+    # FAILS WITHOUT THE FIX: nothing said that a key stored as 1.2.3.4 is no longer found.
+    ((tone, body),), start = _start_section(monkeypatch, _cdc_only("v60"), _pg())
+    assert tone == "info"
+    _assert_cdc_only_words(body)
+    assert "disable" not in start.props_seen
+
+
+def test_from_v60_cdc_only_reads_the_target_when_starting(monkeypatch) -> None:
+    from dsql_migrator.core import target_introspector
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    # The earlier catalog read and the applied DDL disagree: only a read of the target tells.
+    state = _cdc_only("v60", live={"app.hosts": {"ip": "inet"}})
+    assert _cdc_ui._inet_text_key_notice(state, _pg(), _inventory(), _NAMES) is None
+    monkeypatch.setattr(target_introspector, "target_column_types",
+                        lambda columns, **_k: {"app.hosts": {"ip": "text"}})
+    monkeypatch.setattr(_cdc_ui, "_cdc_fk_connection_factory", lambda _s: "connect")
+    ((tone, header, body),) = _cdc_ui._live_inet_text_key_notice(
+        state, _pg(), _inventory(), _NAMES)
+    assert (tone, header) == ("info", _HEADER)
+    _assert_cdc_only_words(body)
+
+
+@pytest.mark.parametrize("plugin, domain", [("v59", False), (None, False), ("v60", True)])
+def test_cdc_only_says_nothing_where_cdc_still_writes_no_netmask(plugin, domain) -> None:
+    # Guard: CDC then finds the 1.2.3.4 a dump wrote, and no Full Load wrote another form.
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    assert _cdc_ui._inet_text_key_notice(
+        _cdc_only(plugin), _pg(), _inventory(domain=domain), _NAMES) is None
+
+
+@pytest.mark.parametrize("lang, limits, type_map", [
+    ("en", "as `pg_dump` and `COPY` do", "but only about a key that CDC would write without"),
+    ("ko", "`COPY`처럼 키를 `1.2.3.4`로 썼다면", "CDC가 넷마스크 없이 쓰게 될 키만 해당합니다"),
+    ("ja", "`COPY` のようにキーを `1.2.3.4` と書いた場合", "CDC がネットマスクなしで書くキーだけです"),
+])
+def test_the_manual_says_who_is_told_and_what_cdc_only_does(lang, limits, type_map) -> None:
+    from pathlib import Path
+
+    pages = Path(__file__).resolve().parents[1] / "docs" / "manual" / lang
+    text = " ".join((pages / "06-limitations.md").read_text(encoding="utf-8").split())
+    assert limits in text
+    row = (pages / "02-evaluation-and-schema-conversion.md").read_text(encoding="utf-8")
+    assert type_map in row

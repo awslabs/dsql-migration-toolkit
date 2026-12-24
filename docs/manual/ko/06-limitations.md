@@ -614,7 +614,9 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
   다시 만들거나, **Delete CDC infrastructure** 후 다시 배포하세요. 타입이 `inet` 위의 도메인인 키라면
   앞의 방법만 통합니다. 다시 배포한 뒤, 이전 CDC 실행이나 다른 도구가 행을 `1.2.3.4`로 써 둔 테이블은
   CDC를 시작하기 전에 **Drop & reload**로 다시 적재하세요: CDC는 이제 `1.2.3.4/32`를 찾으므로 그런 행을
-  찾지 못합니다. Full load + CDC라면 Start CDC가 그런 키를 알려 줍니다.
+  찾지 못합니다. CDC only에는 다시 적재할 Full Load 단계가 없습니다. 테이블을 적재한 도구가 `pg_dump`나
+  `COPY`처럼 키를 `1.2.3.4`로 썼다면, CDC를 시작하기 전에 넷마스크를 붙여 테이블을 다시 적재하거나 그
+  키들을 넷마스크가 붙은 값으로 바꾸세요. Start CDC가 그런 키를 알려 줍니다.
 - **PostgreSQL 17/18 소스 — 버전별 엣지 4가지(어느 것도 마이그레이션을 막지 않음).** PG 13–18을
   지원하며, 17·18에서 유의할 점이 4가지 있습니다:
   - **`interval`의 `infinity`/`-infinity`**(PG17 신규): Aurora DSQL의 `interval` 입력은 이 값을

@@ -3138,14 +3138,26 @@ def inet_text_key_warning(
 
 def inet_text_key_info(
     entries: "Iterable[tuple[str, str, str]]",
+    *,
+    cdc_only: bool = False,
 ) -> "Optional[tuple[str, str]]":
     """``(header, body)`` of what Start CDC says about the same keys (``entries`` as in
     :func:`inet_text_key_warning`) on a sink plugin that writes the netmask
     (:func:`plugin_writes_inet_netmask`), or ``None`` when there is none: CDC finds the rows
-    Full Load wrote, but not one written without the netmask before. Pure."""
+    Full Load wrote, but not one written without the netmask before. ``cdc_only``: another
+    tool loaded the table, and no Full Load step is there to reload it. Pure."""
     listed = list(dict.fromkeys(_inet_text_key_entry(*entry) for entry in entries))
     if not listed:
         return None
+    if cdc_only:
+        return CDC_INET_TEXT_KEY_HEADER, (
+            f"{_bounded_names(listed)}: the source column is inet. CDC writes a host address "
+            "with its netmask (1.2.3.4/32, or /128 for IPv6), so it finds only the rows stored "
+            "that way. pg_dump and COPY write it without (1.2.3.4). If the table holds such "
+            "rows, load it again with the netmask, or rewrite those keys with it, before you "
+            "start CDC: otherwise an update to such a row inserts a second copy and a delete "
+            "leaves it in place."
+        )
     return CDC_INET_TEXT_KEY_HEADER, (
         f"{_bounded_names(listed)}: the source column is inet. Full Load and CDC both write a "
         "host address with its netmask (1.2.3.4/32), so CDC finds the rows Full Load wrote. "

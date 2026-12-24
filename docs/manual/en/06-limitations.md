@@ -704,8 +704,10 @@ it.
   **Delete CDC infrastructure** and deploy it again; for a key whose type is a domain over
   `inet`, only the first helps. After deploying it again, reload the table with **Drop &
   reload** before you start CDC if an earlier CDC run or another tool wrote its rows as
-  `1.2.3.4`: CDC now looks for `1.2.3.4/32` and does not find those. With Full load + CDC,
-  Start CDC tells you about such a key.
+  `1.2.3.4`: CDC now looks for `1.2.3.4/32` and does not find those. CDC only
+  has no Full Load step to do that: if the tool that loaded the table wrote its keys as
+  `1.2.3.4`, as `pg_dump` and `COPY` do, load the table again with the netmask, or rewrite
+  those keys with it, before you start CDC. Start CDC tells you about such a key.
 - **PostgreSQL 17/18 sources — four version-specific edges (none block a migration).** PG
   13–18 are supported; 17 and 18 add four things to keep in mind:
   - **`interval` `infinity` / `-infinity`** (new in PG17): Aurora DSQL's `interval` input
