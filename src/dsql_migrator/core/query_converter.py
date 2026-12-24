@@ -126,6 +126,7 @@ from dsql_migrator.core.mysql_view_sql import (
     MYSQL_EXPRESSION_DIALECT,
     _IsAfterComparison,
     inline_having_aliases,
+    mysql_rounds_conditions,
     parenthesize_mysql_operators,
     parenthesize_regexp_match,
     rewrite_mysql_expressions,
@@ -8066,7 +8067,10 @@ class QueryConverter:
             # steps never disagree on one: VARIANCE is the population one, CAST AS CHAR is
             # text, GREATEST is NULL for a NULL argument, NOW() whole seconds, ...
             untranslated, misformatted, issues = rewrite_mysql_expressions(
-                tree, self._column_types, inline_having=inline_having
+                tree,
+                self._column_types,
+                inline_having=inline_having,
+                rounds_conditions=mysql_rounds_conditions(self._server_settings),
             )
             # JSON_UNQUOTE that is not over JSON_EXTRACT is reported by its own code above.
             untranslated = [name for name in untranslated if name.upper() != "JSON_UNQUOTE"]

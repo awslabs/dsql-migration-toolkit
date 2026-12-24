@@ -88,8 +88,9 @@ def _caches_table_statistics(connection: object) -> bool:
 # the tool's own sessions pin time_zone and sql_mode (introspector's init_command), so a
 # session value would describe the tool. Evaluation grades sql_mode,
 # explicit_defaults_for_timestamp and the auto_increment step; the others (the time zone, the
-# case folding of names, the character set / collation defaults, div_precision_increment and
-# group_concat_max_len) are recorded.
+# case folding of names, the character set / collation defaults, div_precision_increment,
+# group_concat_max_len) are recorded, and the version (MySQL 5.7 rounds a fraction it tests as
+# a condition: mysql_view_sql.mysql_rounds_conditions).
 MYSQL_SERVER_SETTINGS = (
     "sql_mode",
     "time_zone",
@@ -103,6 +104,7 @@ MYSQL_SERVER_SETTINGS = (
     "default_collation_for_utf8mb4",
     "div_precision_increment",
     "group_concat_max_len",
+    "version",
 )
 
 # init_connect (G161): the SQL MySQL runs at the start of every session of a user without

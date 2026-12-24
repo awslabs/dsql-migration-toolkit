@@ -1119,6 +1119,30 @@ def _unsigned_bits_note(name: str) -> str:
     )
 
 
+def mysql_rounds_conditions(server_settings: "Mapping[str, str]") -> bool:
+    """Whether the source (its settings as Evaluation read them) is MySQL 5.7 or Aurora MySQL
+    2, which rounds a fraction tested as a condition. False when its version was not read."""
+    return (server_settings.get("version") or "").startswith("5.")
+
+
+def _rounded_condition_note(name: str, *, whole: bool) -> str:
+    """The note on ``name``, a DECIMAL, FLOAT or DOUBLE a MySQL 5.7 source tests as a
+    condition: ``whole``, or as one of the conditions an AND joins."""
+    if whole:
+        return (
+            f"MySQL 5.7 rounds {name} when it stands alone as the condition, so a value between "
+            "-0.5 and 0.5 is false there and true here. "
+            f"Write ROUND({name}) <> 0 to keep 5.7's reading, or {name} <> 0 to accept MySQL 8.0's."
+        )
+    return (
+        f"{name} is one of the conditions an AND joins. MySQL 5.7 rounds it where its optimizer "
+        "leaves it as a condition of its own (beside a primary-key lookup or a constant), and "
+        "not elsewhere, so a value between -0.5 and 0.5 (0.5 itself too for a FLOAT or DOUBLE) "
+        "can be false there and is true here. Check the rows with such a value and write the "
+        "test you mean."
+    )
+
+
 def _untyped_condition_note(names: "Sequence[str]") -> str:
     """The note on the columns of unknown type a Query Converter statement tests as a
     condition: a number there fails on Aurora DSQL, a boolean runs."""
@@ -1296,6 +1320,7 @@ def mysql_view_index(
     tables: "Iterable[TableDef]",
     views: "Iterable[ViewDef]" = (),
     zone: "Optional[SourceZone]" = None,
+    rounds_conditions: bool = False,
 ) -> "tuple[dict[str, tuple], frozenset[str]]":
     """``(type index, read-only views)``: :func:`mysql_type_index`, and the names of the
     MySQL views another view reads that Aurora DSQL cannot write through -- the converted
@@ -1303,7 +1328,8 @@ def mysql_view_index(
     PostgreSQL judges only the view it creates: a check option over such a view is
     accepted, and every write through it then fails, so its conversion leaves the option out
     with a note (:func:`view_check_option_note`). One walk, each view after the views it
-    reads, for both."""
+    reads, for both, by the cached conversion the view itself gets (``rounds_conditions``:
+    :func:`mysql_rounds_conditions`)."""
     index = table_type_index(tables)
     bodies = {
         view.name: (view.definition or "").strip()
@@ -1337,6 +1363,7 @@ def mysql_view_index(
                 view_column_types(body, index, schema=_split_qualified(name)[0]),
                 shifted,
                 tuple(sorted(reads[name] & read_only)),
+                rounds_conditions,
             )
             if converted is not None and converted[4]:
                 index[name] = (name, converted[4])
@@ -2622,6 +2649,7 @@ def _rewrite_mysql_calls(
     zone: "Optional[SourceZone]" = None,
     on_typed: "Optional[Callable[[], None]]" = None,
     inline_having: "Optional[Callable[[], None]]" = None,
+    rounds_conditions: bool = False,
 ) -> "tuple[list[str], list[str], list[str]]":
     """Rewrite in place the MySQL calls sqlglot writes wrongly for PostgreSQL, and return
     ``(untranslated, misformatted, issues)`` -- the calls left that fail on Aurora DSQL,
@@ -2642,6 +2670,8 @@ def _rewrite_mysql_calls(
     every value is rewritten and before the conditions are read -- it writes a HAVING's
     output names in (:func:`inline_having_aliases`), so a HAVING name is tested as what
     Aurora DSQL reads there (HAVING c over COUNT(*) AS c as COUNT(*) <> 0).
+    ``rounds_conditions``: the source is MySQL 5.7 (:func:`mysql_rounds_conditions`), which
+    rounds a fraction it tests as a condition (noted; written as MySQL 8.0 reads it).
 
     A rewrite that depends on what a value holds reads it from the value's static kind
     (:func:`_mysql_kind`): a column's type where ``column_type`` knows it (a view over the
@@ -5850,6 +5880,25 @@ def _rewrite_mysql_calls(
             if kind == "bigint" and not isinstance(standing(node)[1], _BITWISE) and takes_integer(node):
                 as_type(node, "INT")
 
+    def rounded_as(slot: exp.Expression, value: exp.Expression) -> Optional[str]:
+        """Where MySQL 5.7 rounds a fraction tested in ``slot``: ``"whole"`` -- alone as a
+        WHERE, a HAVING or an ON, under NOT NOT there, an operand of XOR -- ``"arm"``, one of
+        the conditions its AND joins, rounded only where the optimizer leaves it alone, or
+        None: not rounded (a NOT, an OR, IS TRUE, IF, CASE), or too large to be read as 0."""
+        if isinstance(value, exp.Literal) and not 0 < float(value.name) < 0.5:
+            return None
+        if isinstance(slot, exp.Xor):
+            return None if isinstance(standing(slot)[1], exp.Not) else "whole"
+        reading, holder = "whole", slot
+        if isinstance(holder, exp.Not):
+            holder = standing(holder)[1]
+            if not isinstance(holder, exp.Not):
+                return None
+            holder = standing(holder)[1]
+        while isinstance(holder, exp.And):
+            reading, holder = "arm", standing(holder)[1]
+        return reading if isinstance(holder, (exp.Where, exp.Having, exp.Join)) else None
+
     if inline_having is not None:
         # HAVING c over COUNT(*) AS c is read as the COUNT(*) -- or as the GROUP BY column of
         # the name, which MySQL prefers -- as Aurora DSQL will read it.
@@ -5864,6 +5913,9 @@ def _rewrite_mysql_calls(
                 continue
             kind = kind_of(value)
             if kind in _NUMERIC_KINDS or kind is None and unknown_number(value):
+                rounded = rounded_as(slot, value) if rounds_conditions and kind != "integer" and kind else None
+                if rounded is not None:
+                    issue(_rounded_condition_note(_shown_value(value), whole=rounded == "whole"))
                 # An operator in parentheses already (WHERE (n + 1), DATEDIFF's day count) is
                 # tested with them: (n + 1) <> 0.
                 inside = isinstance(value, exp.Binary) and isinstance(value.parent, exp.Paren)
@@ -6106,14 +6158,19 @@ def rewrite_mysql_expressions(
     column_types: "Sequence[tuple[str, Sequence[tuple[str, str]]]]" = (),
     *,
     inline_having: "Optional[Callable[[], None]]" = None,
+    rounds_conditions: bool = False,
 ) -> "tuple[list[str], list[str], list[str]]":
     """:func:`_rewrite_mysql_calls` over a statement the Query Converter read (with
     :data:`MYSQL_EXPRESSION_DIALECT`): the same MySQL semantics a view gets, with
     ``column_types`` (:func:`table_type_index` entries of the Evaluation inventory) typing
     its columns -- a table it writes without a schema by its name alone. ``inline_having``
-    writes the HAVING's output names in, before the conditions are read."""
+    writes the HAVING's output names in, before the conditions are read;
+    ``rounds_conditions``: :func:`mysql_rounds_conditions`."""
     return _rewrite_mysql_calls(
-        tree, _column_type_resolver(column_types, bare_names=True), inline_having=inline_having
+        tree,
+        _column_type_resolver(column_types, bare_names=True),
+        inline_having=inline_having,
+        rounds_conditions=rounds_conditions,
     )
 
 
@@ -6932,15 +6989,19 @@ def _converted_mysql_view(
     column_types: "tuple" = (),
     zone: "Optional[SourceZone]" = None,
     read_only: "tuple[str, ...]" = (),
+    rounds_conditions: bool = False,
 ) -> "Optional[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]]":
     """``(target CREATE VIEW, calls left untranslated, date formats left with a MySQL
     token, what else is not faithful)`` for a MySQL view, or ``None`` when its body does
     not parse or render. Cached (:func:`_mysql_view_conversion`) by name, body, the column
     types of what it reads, the source's time zone its clock is written in (``None``: the
-    session's; G149) and the views it reads that Aurora DSQL cannot write through
-    (``read_only``, sorted: :func:`mysql_view_index`): Schema Conversion and Evaluation
+    session's; G149), the views it reads that Aurora DSQL cannot write through
+    (``read_only``, sorted: :func:`mysql_view_index`) and whether the source rounds a
+    fraction it tests (``rounds_conditions``: :func:`mysql_rounds_conditions`): Schema Conversion and Evaluation
     (VIEW_NOT_CONVERTED) convert the same views."""
-    converted = _mysql_view_conversion(name, definition, column_types, zone, read_only)
+    converted = _mysql_view_conversion(
+        name, definition, column_types, zone, read_only, rounds_conditions
+    )
     return None if converted is None else converted[:4]
 
 
@@ -6951,6 +7012,7 @@ def _mysql_view_conversion(
     column_types: "tuple" = (),
     zone: "Optional[SourceZone]" = None,
     read_only: "tuple[str, ...]" = (),
+    rounds_conditions: bool = False,
 ) -> "Optional[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], Optional[tuple], bool]]":
     """:func:`_converted_mysql_view`, the view's columns' types -- the
     :meth:`_ColumnTypes.outputs` a view over this one is typed by (:func:`mysql_type_index`,
@@ -7023,6 +7085,7 @@ def _mysql_view_conversion(
             zone=zone,
             on_typed=read_outputs,
             inline_having=lambda: having_notes.extend(inline_having_aliases(select)),
+            rounds_conditions=rounds_conditions,
         )
         issues = [*issues, *_mysql_select_options(select)]
         # No row lock to convert: MySQL 5.7, 8.0 and 8.4 store a view without its locking

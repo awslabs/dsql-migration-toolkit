@@ -2689,9 +2689,12 @@ class MySqlViewConversionRule(Rule):
         # Schema Conversion converts each view (a binary column's bytes, a CHAR(n) column's
         # padding), and the views Aurora DSQL cannot write through (a check option over one
         # is left out): the two steps grade it alike.
-        from dsql_migrator.core.converter import mysql_view_index
+        from dsql_migrator.core.converter import mysql_rounds_conditions, mysql_view_index
 
-        table_index, read_only_views = mysql_view_index(inventory.tables, inventory.views, zone)
+        rounds_conditions = mysql_rounds_conditions(inventory.server_settings)
+        table_index, read_only_views = mysql_view_index(
+            inventory.tables, inventory.views, zone, rounds_conditions
+        )
         for view in inventory.views:
             if getattr(view, "unsupported_kind", None) or not (view.definition or "").strip():
                 continue  # graded by VIEW_DEFINITION_UNREADABLE and the kind rules
@@ -2700,6 +2703,7 @@ class MySqlViewConversionRule(Rule):
                 tables=inventory.tables,
                 table_index=table_index,
                 read_only_views=read_only_views,
+                rounds_conditions=rounds_conditions,
             )
             for warning in converted.warnings:
                 findings.append(
