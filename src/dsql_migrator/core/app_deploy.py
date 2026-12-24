@@ -2140,8 +2140,8 @@ def _say_what_the_host_runs(
             f"a newer one. {instead} Nothing was changed."
         )
     if job.host_replaced:
-        does = "replaces" if "True" in replaced else "may replace"
-        job.ask.say(f"WARNING: this update {does} the host. {instead}")
+        does = "replaces the host." if "True" in replaced else "may replace the host. If it does:"
+        job.ask.say(f"WARNING: this update {does} {instead}")
     if "True" not in replaced:
         job.ask.say(
             "Note: the host installs the app and its settings at first boot only: this update "
