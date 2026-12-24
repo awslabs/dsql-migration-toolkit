@@ -6,7 +6,7 @@
 Each pin on the entry's text sits next to a test of the fact it states, so a later change to
 the code fails here rather than leaving the entry wrong.
 
-* The entry is the top one and pyproject's version; it has its four headings in order, its
+* The entry sits directly below v0.1.602's and is released; it has its four headings in order, its
   summary is one sentence, each bullet is one line with a bold headline, and the English
   entry stays within its word budget.
 * Fixed: view triggers listed by a Replace / Drop & reload, the retry's trigger line, the
@@ -102,15 +102,20 @@ def _codes(result) -> "list[str]":
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_entry_is_on_top_with_its_sections_in_order(language: str) -> None:
-    assert _versions(language)[:2] == ["v0.1.601", "v0.1.600"], language
+def test_the_entry_sits_directly_below_v0_1_602_with_its_sections_in_order(
+    language: str,
+) -> None:
+    versions = _versions(language)
+    assert versions.index("v0.1.601") == versions.index("v0.1.602") + 1, language
+    assert versions.index("v0.1.600") == versions.index("v0.1.601") + 1, language
     headings = re.findall(r"^### (.+)$", _entry(language), re.MULTILINE)
     assert headings == list(_HEADINGS[language]), language
 
 
-def test_the_entry_is_pyprojects_version() -> None:
+def test_the_entry_is_released() -> None:
+    # pyproject has moved past it, and the entry above it is v0.1.602's.
     pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.1.601"
+    assert pyproject["project"]["version"] != "0.1.601"
 
 
 @pytest.mark.parametrize("language", LANGUAGES)

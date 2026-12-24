@@ -5,6 +5,45 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 이 프로젝트의 주요 변경 사항을 기록합니다. [유의적 버전(semver)](https://semver.org/)을
 따르며, 버그 수정은 패치 릴리스로 올립니다.
 
+## v0.1.602
+
+Query Converter, 트리거 목록, 63바이트가 넘는 컬럼 이름, CDC에 그동안 쌓인 알려진 문제를 고치고, CDC의 sink plugin을 v60으로 올린 릴리스입니다.
+
+### 수정
+
+- **CDC: dead letter가 값이 들어가지 않는 컬럼을 숫자와 문자열 구분 없이 모두 보여 줍니다.** Full Load가 격리한 row도 같습니다.
+- **PostgreSQL CDC: `text`로 둔 `inet` 키를 Full Load처럼 netmask와 함께(`1.2.3.4/32`) 씁니다.** 그래서 update와 delete가 그 row를 찾습니다.
+- **Full Load: 63바이트가 넘는 컬럼 이름이 있는 테이블의 Drop & reload나 이어서 적재를 더 이상 거부하지 않으며,** 다시 병렬로 읽습니다.
+- **PostgreSQL: 길이가 없는 `varchar` domain은 `text` domain으로 만들도록 안내합니다.** 크기 검사는 Aurora DSQL이 실제로 담는 타입으로 합니다.
+- **트리거: 소스에서 비활성화되었거나 replica 전용인 PostgreSQL 트리거는 빼도 되는 것으로 나열합니다.** Cut over는 그런 트리거에 `ENABLE TRIGGER`를 주지 않습니다.
+- **Cut over: Evaluation이 트리거나 루틴을 찾지 못했어도 *Check Aurora DSQL*이 나오며,** 목록에 없는 이름의 것도 보여 줍니다.
+- **이전 버전이 남긴 view의 소문자 사본에 있는 트리거를 Replace나 Drop & reload 전에 나열합니다.**
+- **Query Converter: MySQL의 루틴, 트리거, 이벤트는 Review needed로 분류하고 본문의 문장을 모두 유지하며,** PostgreSQL의 것은 쓴 그대로 둡니다.
+- **Query Converter, MySQL: 비트 연산자를 64비트로 계산하고,** 최상위 비트가 켜지는 결과는 MySQL의 숫자를 주는 식과 함께 표시합니다.
+- **Query Converter, MySQL: MySQL 5.7이 조건에서 반올림하는 소수와, 타입을 모르는 값과의 비교를 표시합니다.**
+- **Query Converter: 이어 쓴 `E'...'`와 `U&'...'` 문자열을 변환하고, `DISCARD`는 쓴 그대로 둡니다.**
+- **실환경 테스트:** Aurora DSQL에서 v60의 MySQL·PostgreSQL CDC(컬럼 두 개를 보여 주는 dead letter, `text`로 둔 `inet` 키), 64자 컬럼 이름의 적재, Query Converter의 새 출력을 확인했습니다.
+
+### 알려진 문제
+
+- **CDC는 63바이트가 넘는 컬럼 이름이 있는 MySQL 테이블을 여전히 거부합니다:** Full load only를 쓰거나 컬럼 이름을 바꾸세요.
+- **`inet` 위의 domain 타입을 `text`로 둔 컬럼에는 CDC가 여전히 netmask를 쓰지 않습니다.**
+- **sink가 쓰기 전에 거부한 값의 dead letter는 컬럼을 하나만 보여 줍니다.**
+- **Query Converter, MySQL: `INT` 값이 2147483647을 넘는 재귀 CTE는 표시되지 않습니다.**
+- **두 제한은 남으며, 이제 매뉴얼에 있습니다:** CDC로 온 `timetz`의 `24:00`은 `00:00`이 되고(§2.3), `REGEXP_LIKE(s, p, 'i')`는 A부터 Z까지만 대소문자를 무시합니다(§9.1).
+
+### 문서
+
+- **매뉴얼 업데이트:** §2.1, §2.2, §2.3, §2.4, §3.4, §4.2, §6.1, §6.2, §9.1, §10.3, §13.7.
+- **README를 줄였습니다.** 참고용 표는 배포 가이드로 옮겼습니다.
+
+### 업그레이드 참고
+
+- **앱 스택: 이미지만 업데이트하면 되고, IAM 변경은 없습니다**(실행 중인 작업은 먼저 끝내거나 멈추세요).
+- **CDC: sink plugin v58이나 v59의 인프라는 계속 동작합니다.** v60을 쓰려면 **Delete CDC infrastructure** 뒤 다시 배포해야 하며, 스트림은 시작점부터 다시 시작합니다.
+- **v60은 PostgreSQL `inet` 컬럼을 `text`로 둔 경우에만 필요합니다:** CDC가 이미 쓴 테이블은 Drop & reload로 다시 적재하세요.
+- **따로 옮길 것이 없고, v0.1.601로 되돌릴 수 있습니다.**
+
 ## v0.1.601
 
 Replace나 Drop & reload가 삭제하는 view의 트리거를 나열하고, PostgreSQL CDC 검사가 적용한 타깃 DDL을 따르며, Query Converter가 저장 프로그램 본문 뒤의 문장을 단독으로 쓸 때와 같이 변환하는 릴리스입니다.
