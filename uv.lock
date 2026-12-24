@@ -365,8 +365,10 @@ dependencies = [
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic" },
     { name = "pymysql" },
+    { name = "pyyaml" },
     { name = "sqlalchemy" },
     { name = "sqlglot" },
+    { name = "tomli", marker = "python_full_version < '3.11'" },
 ]
 
 [package.optional-dependencies]
@@ -390,8 +392,10 @@ requires-dist = [
     { name = "psycopg", extras = ["binary"], specifier = "==3.3.4" },
     { name = "pydantic", specifier = "==2.13.4" },
     { name = "pymysql", specifier = "==1.2.0" },
+    { name = "pyyaml", specifier = "==6.0.3" },
     { name = "sqlalchemy", specifier = "==2.0.50" },
     { name = "sqlglot", specifier = "==30.11.0" },
+    { name = "tomli", marker = "python_full_version < '3.11'", specifier = "==2.4.1" },
 ]
 provides-extras = ["cdc-external"]
 

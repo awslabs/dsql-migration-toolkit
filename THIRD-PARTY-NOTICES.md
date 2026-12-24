@@ -22,8 +22,10 @@ copies of some of these — see "Offset-seeder Lambda" under bundled artifacts b
 | psycopg[binary] | LGPL-3.0 |
 | pydantic | MIT |
 | pymysql | MIT |
+| pyyaml | MIT |
 | sqlalchemy | MIT |
 | sqlglot | MIT |
+| tomli (Python 3.10 only) | MIT |
 
 ## Bundled connector artifacts (`connectors/plugins/`)
 
