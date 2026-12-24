@@ -2,6 +2,9 @@
 .env
 .env.*
 
+# Written by `dsql-migration-toolkit deploy`: one deployment's inputs (account, VPC, subnets)
+/deploy.toml
+
 # Seed utility log
 scripts/seed.log
 

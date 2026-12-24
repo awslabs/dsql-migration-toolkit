@@ -3,10 +3,8 @@
 
 """Command-line entrypoint for the Aurora DSQL Migration Toolkit.
 
-Provides a minimal, extensible CLI. At this scaffolding stage it supports
-inspecting the loaded (non-secret) configuration and launching the NiceGUI UI.
-Engine subcommands (introspect, assess, convert, migrate, validate) are added in
-later tasks.
+Launches the web UI, shows the loaded (non-secret) configuration, and deploys, reads
+and deletes the tool's own app stack in AWS (:mod:`dsql_migrator.cli.deploy`).
 """
 
 from __future__ import annotations
@@ -16,6 +14,7 @@ import sys
 from typing import Optional, Sequence
 
 from dsql_migrator import __version__
+from dsql_migrator.cli import deploy
 from dsql_migrator.config import load_config
 
 
@@ -48,6 +47,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Launch the NiceGUI web UI.",
     )
     ui_parser.set_defaults(func=_cmd_ui)
+
+    deploy.add_parsers(subparsers)
 
     return parser
 

@@ -1,0 +1,1623 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""``dsql-migration-toolkit deploy | status | destroy``, against an in-memory AWS.
+
+No test reaches AWS: :class:`FakeAws` stands in for the ``boto3.Session`` and records every
+call, so a test can say what was NOT called as well as what was.
+"""
+
+from __future__ import annotations
+
+import stat
+import subprocess
+import sys
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import pytest
+import yaml
+from botocore import xform_name
+from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.session import Session
+from botocore.validate import ParamValidator
+
+from dsql_migrator.cli import deploy as cli
+from dsql_migrator.cli.main import main
+from dsql_migrator.core import app_deploy, s3_provision
+from dsql_migrator.core.app_deploy import (
+    Declined,
+    DeployError,
+    DeployRequest,
+    UsageError,
+)
+
+ME = "111122223333"
+REGION = "eu-west-1"
+CLUSTER = "abcdefghijklmnopqrstuvwxyz"
+DSQL_ARN = f"arn:aws:dsql:{REGION}:{ME}:cluster/{CLUSTER}"
+CERT = f"arn:aws:acm:{REGION}:{ME}:certificate/real"
+TEST_CERT = f"arn:aws:acm:{REGION}:{ME}:certificate/selfsigned"
+NAME = "dsql-migration-toolkit"
+NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+DEPLOY = Path(__file__).resolve().parent.parent / "deploy"
+PUBLISHED = yaml.safe_load((DEPLOY / "cloudformation.yaml").read_text())["Parameters"][
+    "ContainerImageUri"
+]["Default"]
+
+
+_BOTOCORE = Session()
+_MODELS: dict[str, Any] = {}
+
+
+def _check_against_botocore(service: str, operation: str, kwargs: dict) -> None:
+    """The fakes answer anything; botocore's own model says whether the call is a real one."""
+    if service not in _MODELS:
+        _MODELS[service] = _BOTOCORE.get_service_model(service)
+    model = _MODELS[service]
+    names = {xform_name(name): name for name in model.operation_names}
+    shape = model.operation_model(names[operation]).input_shape
+    report = ParamValidator().validate(kwargs, shape)
+    assert not report.has_errors(), report.generate_report()
+
+
+def _error(code: str, operation: str = "Op", message: str = "no") -> ClientError:
+    return ClientError({"Error": {"Code": code, "Message": message}}, operation)
+
+
+def _subnet(name: str, az: str, table: str, **more: Any) -> dict:
+    return {
+        "SubnetId": f"subnet-{name}", "AvailabilityZone": f"{REGION}{az}", "State": "available",
+        "AvailableIpAddressCount": 200, "Tags": [{"Key": "Name", "Value": name}],
+        "_table": table, **more,
+    }
+
+
+NAT = [{"DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local"},
+       {"DestinationCidrBlock": "0.0.0.0/0", "NatGatewayId": "nat-1"}]
+IGW = [{"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-1"}]
+TGW = [{"DestinationCidrBlock": "0.0.0.0/0", "TransitGatewayId": "tgw-1"}]
+LOCAL = [{"DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local"}]
+
+
+class FakeAws:
+    """A ``boto3.Session`` for one account and region. ``errors[(service, operation)]`` makes
+    a call fail; ``calls`` keeps every call."""
+
+    region_name: Optional[str] = REGION
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, dict]] = []
+        self.errors: dict[tuple[str, str], Any] = {}
+        self.cluster_status = "ACTIVE"
+        self.instances = {
+            "shop": {
+                "Engine": "mysql", "Endpoint": {"Port": 3307},
+                "VpcSecurityGroups": [
+                    {"VpcSecurityGroupId": "sg-old", "Status": "removing"},
+                    {"VpcSecurityGroupId": "sg-1", "Status": "active"},
+                    {"VpcSecurityGroupId": "sg-2", "Status": "active"},
+                ],
+                "DBSubnetGroup": {"VpcId": "vpc-1"},
+            }
+        }
+        self.clusters = {
+            "aurora": {
+                "Engine": "aurora-postgresql", "Port": 5432, "DBSubnetGroup": "group",
+                "Endpoint": "aurora.cluster-x.eu-west-1.rds.amazonaws.com",
+                "VpcSecurityGroups": [{"VpcSecurityGroupId": "sg-9", "Status": "active"}],
+            }
+        }
+        self.vpc = {"OwnerId": ME, "CidrBlock": "172.31.0.0/16"}
+        self.tables = {"main": LOCAL, "nat-a": NAT, "nat-b": NAT, "igw": IGW}
+        self.subnets = [
+            _subnet("pub-a", "a", "igw"), _subnet("pub-b", "b", "igw"),
+            _subnet("priv-a", "a", "nat-a"), _subnet("priv-b", "b", "nat-b"),
+            _subnet("db-a", "a", "main"), _subnet("db-b", "b", "main"),
+        ]
+        self.acls: dict[str, str] = {}
+        self.certificates: dict[str, dict] = {
+            CERT: {"Status": "ISSUED", "Type": "AMAZON_ISSUED",
+                   "SubjectAlternativeNames": ["*.example.com"]},
+        }
+        self.tags: dict[str, list] = {}
+        self.stacks: dict[str, dict] = {}
+        self.change_set: Optional[dict] = None
+        self.change_status = ("CREATE_COMPLETE", "")
+        self.changes: list[dict] = [_change("Add", "LogGroup", "AWS::Logs::LogGroup")]
+        self.outcome: list[tuple[str, str, str]] = []  # events after the execution
+        self.final: Optional[str] = None
+        self.events: list[dict] = []
+        self.buckets: set[str] = set()
+
+    def client(self, service: str, **kwargs: Any) -> "_Client":
+        assert kwargs == {"region_name": REGION}
+        return _Client(self, service)
+
+    def names(self, *services: str) -> list[str]:
+        return [op for service, op, _ in self.calls if not services or service in services]
+
+    def last(self, operation: str) -> dict:
+        return [kw for _, op, kw in self.calls if op == operation][-1]
+
+    # --- answers ---
+    def sts_get_caller_identity(self) -> dict:
+        return {"Account": ME}
+
+    def dsql_get_cluster(self, identifier: str) -> dict:
+        if identifier != CLUSTER:
+            raise _error("ResourceNotFoundException")
+        return {"arn": DSQL_ARN, "status": self.cluster_status}
+
+    def rds_describe_db_instances(self, DBInstanceIdentifier: str) -> dict:
+        if DBInstanceIdentifier not in self.instances:
+            raise _error("DBInstanceNotFound")
+        return {"DBInstances": [self.instances[DBInstanceIdentifier]]}
+
+    def rds_describe_db_clusters(self, DBClusterIdentifier: str) -> dict:
+        if DBClusterIdentifier not in self.clusters:
+            raise _error("DBClusterNotFoundFault")
+        return {"DBClusters": [self.clusters[DBClusterIdentifier]]}
+
+    def rds_describe_db_subnet_groups(self, DBSubnetGroupName: str) -> dict:
+        return {"DBSubnetGroups": [{"VpcId": "vpc-1"}]}
+
+    def ec2_describe_vpcs(self, VpcIds: list) -> dict:
+        if VpcIds != ["vpc-1"]:
+            raise _error("InvalidVpcID.NotFound")
+        return {"Vpcs": [self.vpc]}
+
+    def ec2_describe_route_tables(self, Filters: list, NextToken: str = "") -> dict:
+        rows = []
+        for name, routes in self.tables.items():
+            associations: list[dict] = [
+                {"SubnetId": s["SubnetId"]}
+                for s in self.subnets if s["_table"] == name and name != "main"
+            ]
+            if name == "main":
+                associations.append({"Main": True})
+            rows.append({"Routes": routes, "Associations": associations})
+        # Two pages, so that a reader of the first one only is caught.
+        return {"RouteTables": rows[1:]} if NextToken else {
+            "RouteTables": rows[:1], "NextToken": "2"}
+
+    def ec2_describe_network_acls(self, Filters: list) -> dict:
+        return {"NetworkAcls": [
+            {"NetworkAclId": self.acls.get(s["SubnetId"], "acl-1"),
+             "Associations": [{"SubnetId": s["SubnetId"]}]} for s in self.subnets]}
+
+    def ec2_describe_subnets(self, Filters: list) -> dict:
+        assert Filters == [{"Name": "vpc-id", "Values": ["vpc-1"]}]
+        return {"Subnets": self.subnets}
+
+    def acm_describe_certificate(self, CertificateArn: str) -> dict:
+        if CertificateArn not in self.certificates:
+            raise _error("ResourceNotFoundException")
+        return {"Certificate": self.certificates[CertificateArn]}
+
+    def acm_list_certificates(self, CertificateStatuses: list) -> dict:
+        assert CertificateStatuses == ["ISSUED"]
+        return {"CertificateSummaryList": [
+            {"CertificateArn": arn, "Type": c["Type"], "NotAfter": c.get("NotAfter")}
+            for arn, c in self.certificates.items()]}
+
+    def acm_list_tags_for_certificate(self, CertificateArn: str) -> dict:
+        return {"Tags": self.tags.get(CertificateArn, [])}
+
+    def acm_import_certificate(self, Certificate: bytes, PrivateKey: bytes, Tags: list) -> dict:
+        self.add_test_certificate(TEST_CERT, NOW + timedelta(days=365))
+        assert Tags == self.tags[TEST_CERT]
+        return {"CertificateArn": TEST_CERT}
+
+    def acm_delete_certificate(self, CertificateArn: str) -> dict:
+        del self.certificates[CertificateArn]
+        return {}
+
+    def add_test_certificate(self, arn: str, expires: datetime) -> None:
+        self.certificates[arn] = {
+            "Status": "ISSUED", "Type": "IMPORTED", "NotAfter": expires,
+            "Subject": "CN=mysql-dsql-migrator.test", "Issuer": "mysql-dsql-migrator.test"}
+        self.tags[arn] = [{"Key": "Name", "Value": "mysql-dsql-migrator-test-selfsigned"}]
+
+    def s3_head_bucket(self, Bucket: str, ExpectedBucketOwner: str) -> dict:
+        assert ExpectedBucketOwner == ME
+        if Bucket not in self.buckets:
+            raise _error("404")
+        return {}
+
+    def s3_create_bucket(self, Bucket: str, **_: Any) -> dict:
+        self.buckets.add(Bucket)
+        return {}
+
+    def s3_put_object(self, Bucket: str, Key: str, Body: bytes, ExpectedBucketOwner: str) -> dict:
+        assert ExpectedBucketOwner == ME
+        return {}
+
+    def _stack(self, name: str) -> dict:
+        for stack in self.stacks.values():
+            if name in (stack["StackName"], stack["StackId"]):
+                return stack
+        raise _error("ValidationError", "DescribeStacks", f"Stack with id {name} does not exist")
+
+    def cloudformation_describe_stacks(self, StackName: str) -> dict:
+        return {"Stacks": [self._stack(StackName)]}
+
+    def cloudformation_list_stacks(self) -> dict:
+        return {"StackSummaries": list(self.stacks.values())}
+
+    def cloudformation_create_change_set(self, **kwargs: Any) -> dict:
+        name = kwargs["StackName"]
+        if name not in self.stacks:
+            assert kwargs["ChangeSetType"] == "CREATE"
+            self.add_stack(name, "REVIEW_IN_PROGRESS", {})
+        self.change_set = kwargs
+        return {"Id": "cs", "StackId": self.stacks[name]["StackId"]}
+
+    def cloudformation_describe_change_set(
+        self, ChangeSetName: str, StackName: str, NextToken: str = ""
+    ) -> dict:
+        if not self.change_set or self.change_set["ChangeSetName"] != ChangeSetName:
+            raise _error("ChangeSetNotFound")
+        status, reason = self.change_status
+        half = len(self.changes) // 2
+        return {
+            "StackId": self._stack(StackName)["StackId"], "Status": status, "StatusReason": reason,
+            "Changes": self.changes[half:] if NextToken else self.changes[:half],
+            **({} if NextToken else {"NextToken": "2"}),
+        }
+
+    def cloudformation_delete_change_set(self, ChangeSetName: str, StackName: str) -> dict:
+        self.change_set = None
+        return {}
+
+    def cloudformation_execute_change_set(self, ChangeSetName: str, StackName: str) -> dict:
+        assert self.change_set
+        stack = self._stack(StackName)
+        new = stack["StackStatus"] == "REVIEW_IN_PROGRESS"
+        previous = {p["ParameterKey"]: p["ParameterValue"] for p in stack["Parameters"]}
+        stack["Parameters"] = [
+            {"ParameterKey": p["ParameterKey"],
+             "ParameterValue": p.get("ParameterValue", previous.get(p["ParameterKey"]))}
+            for p in self.change_set["Parameters"]]
+        for event in self.outcome:
+            self.event(*event)
+        final = self.final or ("CREATE_COMPLETE" if new else "UPDATE_COMPLETE")
+        self.event(stack["StackName"], final, "", stack=True)
+        # What a reader of DescribeStacks sees right after the call: still the old status.
+        stack["_next"] = final
+        return {}
+
+    def cloudformation_delete_stack(self, StackName: str) -> dict:
+        stack = self._stack(StackName)
+        if stack["StackStatus"] == "REVIEW_IN_PROGRESS":
+            del self.stacks[stack["StackName"]]
+            return {}
+        for event in self.outcome:
+            self.event(*event)
+        self.event(stack["StackName"], self.final or "DELETE_COMPLETE", "", stack=True)
+        return {}
+
+    def cloudformation_describe_stack_events(self, StackName: str) -> dict:
+        assert StackName.startswith("arn:")
+        return {"StackEvents": self.events[::-1]}
+
+    def cloudformation_list_stack_resources(self, StackName: str) -> dict:
+        return {"StackResourceSummaries": self._stack(StackName).get("_resources", [])}
+
+    # --- setup ---
+    def event(self, logical: str, status: str, reason: str, stack: bool = False) -> None:
+        arn = next(iter(self.stacks.values()))["StackId"]
+        self.events.append({
+            "EventId": f"e{len(self.events)}", "LogicalResourceId": logical,
+            "ResourceType": "AWS::CloudFormation::Stack" if stack else "AWS::X::Y",
+            "PhysicalResourceId": arn if stack else f"id-{logical}", "ResourceStatus": status,
+            "ResourceStatusReason": reason, "Timestamp": NOW})
+
+    def add_stack(self, name: str, status: str, parameters: dict, **more: Any) -> dict:
+        self.stacks[name] = {
+            "StackName": name, "StackStatus": status,
+            "StackId": f"arn:aws:cloudformation:{REGION}:{ME}:stack/{name}/1",
+            "Parameters": [
+                {"ParameterKey": k, "ParameterValue": v} for k, v in parameters.items()],
+            "Outputs": [
+                {"OutputKey": "AppUrl", "OutputValue": f"https://{name}-alb.example.test"},
+                {"OutputKey": "LoadBalancerDns", "OutputValue": f"{name}-alb.example.test"}],
+            **more}
+        return self.stacks[name]
+
+    def sent(self) -> dict[str, Any]:
+        """The parameters of the last change set: a value, or ``...`` for a kept one."""
+        return {
+            p["ParameterKey"]: p.get("ParameterValue", ...)
+            for p in self.last("create_change_set")["Parameters"]}
+
+
+class _Client:
+    def __init__(self, aws: FakeAws, service: str) -> None:
+        self._aws, self._service = aws, service
+
+    def __getattr__(self, operation: str) -> Any:
+        if operation.startswith("_") or operation == "meta":
+            raise AttributeError(operation)
+        answer = getattr(self._aws, f"{self._service}_{operation}")
+
+        def call(**kwargs: Any) -> Any:
+            self._aws.calls.append((self._service, operation, kwargs))
+            _check_against_botocore(self._service, operation, kwargs)
+            error = self._aws.errors.get((self._service, operation))
+            if isinstance(error, list):
+                error = error.pop(0) if error else None
+            if error is not None:
+                raise error
+            return answer(**kwargs)
+
+        return call
+
+
+def _change(action: str, logical: str, kind: str, replacement: str = "False") -> dict:
+    return {"Type": "Resource", "ResourceChange": {
+        "Action": action, "LogicalResourceId": logical, "ResourceType": kind,
+        "Replacement": replacement}}
+
+
+class Person:
+    """An :class:`app_deploy.Operator` with scripted answers (``None``: nobody to ask)."""
+
+    def __init__(self, *answers: Any, interactive: bool = True) -> None:
+        self.interactive = interactive
+        self.answers = list(answers)
+        self.asked: list[str] = []
+        self.lines: list[str] = []
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+    def say(self, text: str) -> None:
+        self.lines.append(text)
+
+    def _answer(self, question: str) -> Any:
+        assert self.interactive, f"asked without anyone to answer: {question}"
+        assert self.answers, f"unexpected question: {question}"
+        self.asked.append(question)
+        answer = self.answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    def confirm(self, question: str) -> bool:
+        return self._answer(question)
+
+    def choose(self, question: str, options: Sequence[str]) -> int:
+        return self._answer("\n".join([question, *options]))
+
+    def type_name(self, question: str) -> str:
+        return self._answer(question)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_bucket_choice(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(s3_provision, "_MANAGED_BUCKETS", {})
+    monkeypatch.setattr(s3_provision, "_REGIONAL_REFUSED", {})
+
+
+@pytest.fixture
+def aws() -> FakeAws:
+    return FakeAws()
+
+
+def _openssl(command: list[str], **kwargs: Any) -> None:
+    for option, text in (("-keyout", "PRIVATE"), ("-out", "CERT")):
+        Path(command[command.index(option) + 1]).write_text(text)
+
+
+def _deploy(aws: FakeAws, ask: Person, run: Any = _openssl, **options: Any) -> Any:
+    request = DeployRequest(**options)
+    return app_deploy.deploy(
+        request, session=aws, ask=ask, sleep=lambda _: None, now=lambda: NOW, run=run)
+
+
+FIRST = {"dsql": DSQL_ARN, "source": "shop", "certificate": CERT}
+YES = {"yes": True}
+
+
+def _nobody() -> Person:
+    return Person(interactive=False)
+
+
+def _changed_nothing(aws: FakeAws) -> bool:
+    return not {
+        "create_change_set", "execute_change_set", "import_certificate", "delete_stack",
+        "put_object", "create_bucket",
+    } & set(aws.names())
+
+
+# --- A first deploy --------------------------------------------------------------------------
+
+
+def test_first_deploy_finds_everything_from_the_cluster_and_the_source(aws: FakeAws) -> None:
+    ask = Person(True)
+    result = _deploy(aws, ask, **FIRST)
+    assert aws.sent() == {
+        "VpcId": "vpc-1", "AlbSubnetIds": "subnet-priv-a,subnet-priv-b",
+        "ServiceSubnetIds": "subnet-priv-a,subnet-priv-b", "CertificateArn": CERT,
+        "AssignPublicIp": "DISABLED", "AllowedIngressCidr": "172.31.0.0/16",
+        "DsqlClusterArn": DSQL_ARN, "SourceDbSecurityGroupId": "sg-1", "SourceDbPort": "3307",
+    }
+    made = aws.last("create_change_set")
+    assert made["Capabilities"] == ["CAPABILITY_IAM", "CAPABILITY_NAMED_IAM"]
+    assert made["ChangeSetType"] == "CREATE"
+    # Every value says where it came from, the defaults included.
+    assert "VpcId = vpc-1  (the source DB instance shop (mysql))" in ask.text
+    assert "AllowedIngressCidr = 172.31.0.0/16  (the VPC's own range)" in ask.text
+    assert "AlbScheme = internal  (the template's default)" in ask.text
+    assert "--allow-cidr" in ask.text
+    assert "+ LogGroup (AWS::Logs::LogGroup)" in ask.text
+    assert ask.asked == [f"Apply this to {NAME}?"]
+    assert "App URL: https://" in ask.text and "It is internal" in ask.text
+    assert "start at Connect" in ask.text
+    assert result.created and result.inputs["subnets"] == ["subnet-priv-a", "subnet-priv-b"]
+
+
+def test_the_template_is_staged_owner_checked_under_a_content_key(aws: FakeAws) -> None:
+    _deploy(aws, Person(True), **FIRST)
+    put = aws.last("put_object")
+    assert put["Body"] == (DEPLOY / "cloudformation.yaml").read_bytes()
+    assert put["Key"].startswith("cfn-templates/") and put["Key"].endswith("/cloudformation.yaml")
+    assert aws.last("create_change_set")["TemplateURL"] == (
+        f"https://{put['Bucket']}.s3.{REGION}.amazonaws.com/{put['Key']}")
+
+
+def test_a_bucket_of_another_account_stops_the_deploy(aws: FakeAws) -> None:
+    aws.errors["s3", "head_bucket"] = _error("403", "HeadBucket")
+    with pytest.raises(DeployError, match="could not be staged"):
+        _deploy(aws, Person(), **FIRST)
+    assert "create_change_set" not in aws.names()
+
+
+def test_a_port_and_group_come_from_an_aurora_cluster(aws: FakeAws) -> None:
+    for source in ("aurora", "aurora.cluster-x.eu-west-1.rds.amazonaws.com:5432"):
+        _deploy(FakeAws(), Person(True), **{**FIRST, "source": source})
+    _deploy(aws, Person(True), **{**FIRST, "source": "aurora"})
+    assert aws.sent()["SourceDbPort"] == "5432"
+    assert aws.sent()["SourceDbSecurityGroupId"] == "sg-9"
+    assert aws.sent()["VpcId"] == "vpc-1"
+
+
+@pytest.mark.parametrize("dsql", [DSQL_ARN, f"{CLUSTER}.dsql.{REGION}.on.aws", CLUSTER])
+def test_the_cluster_by_arn_endpoint_or_identifier(aws: FakeAws, dsql: str) -> None:
+    _deploy(aws, Person(True), **{**FIRST, "dsql": dsql})
+    assert aws.sent()["DsqlClusterArn"] == DSQL_ARN
+
+
+def test_the_region_of_the_cluster_wins_over_the_sessions(aws: FakeAws) -> None:
+    aws.region_name = "us-west-2"
+    _deploy(aws, Person(True), **FIRST)  # FakeAws.client asserts the region
+
+
+def test_region_conflicts_are_refused() -> None:
+    for options, text in (
+        ({"dsql": DSQL_ARN, "region": "us-east-1"}, "Leave --region out"),
+        ({"dsql": DSQL_ARN, "source": "a.x.us-east-1.rds.amazonaws.com"}, "one region with both"),
+    ):
+        with pytest.raises(UsageError, match=text):
+            _deploy(FakeAws(), Person(), **options)
+
+
+def test_no_region_anywhere_is_a_usage_error(aws: FakeAws) -> None:
+    aws.region_name = None
+    with pytest.raises(UsageError, match="No AWS region"):
+        _deploy(aws, Person(), **{**FIRST, "dsql": CLUSTER})
+
+
+def test_a_source_outside_rds(aws: FakeAws) -> None:
+    _deploy(aws, Person(True), dsql=DSQL_ARN, certificate=CERT, vpc_id="vpc-1",
+            source_cidr="10.9.0.0/24", source_port=3306)
+    sent = aws.sent()
+    assert (sent["SourceDbCidr"], sent["SourceDbPort"]) == ("10.9.0.0/24", "3306")
+    assert "SourceDbSecurityGroupId" not in sent
+    assert aws.names("rds") == []
+
+
+@pytest.mark.parametrize(
+    ("options", "text"),
+    [
+        ({}, "needs --dsql"),
+        ({"dsql": DSQL_ARN}, "needs --source"),
+        ({"dsql": DSQL_ARN, "vpc_id": "vpc-1", "source_port": 1}, "needs --source"),
+        ({**FIRST, "vpc_id": "vpc-1"}, "Give either --source, or --vpc-id"),
+        ({**FIRST, "dsql": "my cluster"}, "not an Aurora DSQL cluster"),
+        ({**FIRST, "source": "db.example.com"}, "not an RDS endpoint"),
+        ({**FIRST, "source": "x.proxy-1.eu-west-1.rds.amazonaws.com"}, "custom or proxy"),
+        ({**FIRST, "self_signed": True}, "not both"),
+        ({**FIRST, "admin_email": "a@example.com"}, "needs --public"),
+        ({**FIRST, "admin_email": "a"}, "not an email"),
+        ({**FIRST, "allow_cidr": "10.0.0.1/8"}, "not an IPv4 range"),
+        ({**FIRST, "allow_cidr": "::/0"}, "IPv6"),
+        ({**FIRST, "allow_cidr": "0.0.0.0/0"}, "whole internet"),
+        ({**FIRST, "set": {"Nope": "1"}}, "has no parameter Nope"),
+        ({**FIRST, "set": {"ContainerCpu": "3"}}, "must be one of 256"),
+        ({**FIRST, "set": {"AppPort": "99999"}}, "at most 65535"),
+        ({**FIRST, "set": {"AppPort": "x"}}, "must be a number"),
+        ({**FIRST, "set": {"SourceSecretArn": "x"}}, "must match"),
+        ({**FIRST, "stack_name": "Upper"}, "lower case"),
+        ({**FIRST, "stack_name": "a" * 29}, "at most 28"),
+        ({**FIRST, "stack_name": "dsql-cdc-x"}, "belong to the CDC stacks"),
+        ({**FIRST, "stack_name": "mysql-dsql-cdc-x"}, "belong to the CDC stacks"),
+        ({**FIRST, "stack_name": "1x"}, "not a CloudFormation stack name"),
+        ({**FIRST, "certificate": f"arn:aws:acm:us-east-1:{ME}:certificate/x"}, "one in eu-west-1"),
+    ],
+)
+def test_usage_errors_exit_2_before_anything_is_made(
+    aws: FakeAws, options: dict, text: str
+) -> None:
+    with pytest.raises(UsageError, match=text) as caught:
+        _deploy(aws, Person(), **options)
+    assert caught.value.exit_code == 2
+    assert _changed_nothing(aws)
+
+
+# --- What discovery cannot tell --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("where", "error", "text"),
+    [
+        (("rds", "describe_db_instances"), "AccessDenied", "--vpc-id, --source-cidr"),
+        (("ec2", "describe_subnets"), "UnauthorizedOperation", "may not read the VPC's subnets"),
+        (("dsql", "get_cluster"), "AccessDeniedException", "dsql:GetCluster was denied"),
+        (("cloudformation", "describe_stacks"), "AccessDenied", "may not read the stack"),
+        (("dsql", "get_cluster"), "InternalServerException", "Could not read the Aurora DSQL"),
+    ],
+)
+def test_a_denied_lookup_says_what_to_allow(
+    aws: FakeAws, where: tuple, error: str, text: str
+) -> None:
+    aws.errors[where] = _error(error)
+    with pytest.raises(DeployError, match=text) as caught:
+        _deploy(aws, Person(), **FIRST)
+    assert caught.value.exit_code == 1 and _changed_nothing(aws)
+
+
+def test_the_error_codes_are_the_ones_aws_answers() -> None:
+    def code(service: str, shape: str) -> str:
+        shape_model = _BOTOCORE.get_service_model(service).shape_for(shape)
+        return shape_model.metadata.get("error", {}).get("code", shape)
+
+    assert code("rds", "DBInstanceNotFoundFault") == "DBInstanceNotFound"
+    assert code("rds", "DBClusterNotFoundFault") == "DBClusterNotFoundFault"
+    assert code("cloudformation", "ChangeSetNotFoundException") == "ChangeSetNotFound"
+    assert code("cloudformation", "InvalidChangeSetStatusException") == "InvalidChangeSetStatus"
+    assert code("acm", "ResourceNotFoundException") == "ResourceNotFoundException"
+    assert code("dsql", "ResourceNotFoundException") == "ResourceNotFoundException"
+
+
+@pytest.mark.parametrize("error", [_error("ExpiredToken"), NoCredentialsError()])
+def test_missing_credentials_say_to_sign_in(aws: FakeAws, error: Exception) -> None:
+    aws.errors["sts", "get_caller_identity"] = error
+    with pytest.raises(app_deploy.CredentialsError, match="Sign in again"):
+        _deploy(aws, Person(), **FIRST)
+
+
+def test_not_found_is_its_own_message(aws: FakeAws) -> None:
+    with pytest.raises(DeployError, match="No RDS DB instance or DB cluster nope in eu-west-1"):
+        _deploy(aws, Person(), **{**FIRST, "source": "nope"})
+    with pytest.raises(DeployError, match="No Aurora DSQL cluster zzz in eu-west-1"):
+        _deploy(aws, Person(), **{**FIRST, "dsql": "zzz"})
+
+
+def test_a_source_or_cluster_the_tool_cannot_use(aws: FakeAws) -> None:
+    aws.instances["shop"]["Engine"] = "oracle-ee"
+    with pytest.raises(DeployError, match="runs oracle-ee"):
+        _deploy(aws, Person(), **FIRST)
+    other = DSQL_ARN.replace(ME, "999988887777")
+    with pytest.raises(DeployError, match="belongs to account 999988887777"):
+        _deploy(aws, Person(), **{**FIRST, "dsql": other})
+    aws.cluster_status = "CREATING"
+    with pytest.raises(DeployError, match="is CREATING"):
+        _deploy(aws, Person(), **FIRST)
+
+
+def test_a_vpc_shared_from_another_account_is_refused(aws: FakeAws) -> None:
+    aws.vpc["OwnerId"] = "999988887777"
+    with pytest.raises(DeployError, match="shared from account 999988887777"):
+        _deploy(aws, Person(), **FIRST)
+
+
+def test_an_instance_and_an_unrelated_cluster_of_one_name(aws: FakeAws) -> None:
+    aws.clusters["shop"] = aws.clusters["aurora"]
+    with pytest.raises(UsageError) as caught:
+        _deploy(aws, _nobody(), **FIRST, **YES)
+    message = str(caught.value)
+    assert "1. DB instance shop (mysql)" in message and "2. DB cluster shop" in message
+    assert "endpoint of the one you mean as --source" in message
+    _deploy(aws, Person(1, True), **FIRST)
+    assert aws.sent()["SourceDbPort"] == "5432"
+    # A cluster's own member of the same name is the same database: no question.
+    aws = FakeAws()
+    aws.clusters["shop"] = aws.clusters["aurora"]
+    aws.instances["shop"]["DBClusterIdentifier"] = "shop"
+    _deploy(aws, Person(True), **FIRST)
+    assert aws.sent()["SourceDbPort"] == "5432"
+
+
+@pytest.mark.parametrize(
+    ("routes", "kind"),
+    [
+        (IGW, "public"), (NAT, "private"), (TGW, "private"), (LOCAL, "none"),
+        ([{"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "vgw-1"}], "private"),
+        ([{"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "vpce-1"}], "private"),
+        ([{"DestinationCidrBlock": "0.0.0.0/0", "NetworkInterfaceId": "eni-1"}], "private"),
+        ([{"DestinationCidrBlock": "0.0.0.0/0", "VpcPeeringConnectionId": "pcx-1"}], "none"),
+        ([{**NAT[1], "State": "blackhole"}], "none"),
+        ([{"DestinationIpv6CidrBlock": "::/0", "GatewayId": "igw-1"}], "none"),
+    ],
+)
+def test_a_route_table_is_classified_by_its_default_route(routes: list, kind: str) -> None:
+    assert app_deploy.classify_route_table(routes)[0] == kind
+
+
+def test_a_subnet_with_no_association_uses_the_main_route_table(aws: FakeAws) -> None:
+    subnets = {s.subnet_id: s.kind for s in app_deploy.read_subnets(
+        app_deploy.Aws(aws, REGION), "vpc-1")}
+    assert subnets["subnet-db-a"] == "none"
+    aws.tables["main"] = NAT
+    subnets = {s.subnet_id: s.kind for s in app_deploy.read_subnets(
+        app_deploy.Aws(aws, REGION), "vpc-1")}
+    assert subnets["subnet-db-a"] == "private" and subnets["subnet-pub-a"] == "public"
+
+
+def test_subnets_the_load_balancer_cannot_use_are_left_out(aws: FakeAws) -> None:
+    aws.subnets += [
+        {**_subnet("zone", "a", "nat-a"), "AvailabilityZone": f"{REGION}-bio-1a"},
+        _subnet("outpost", "a", "nat-a", OutpostArn="arn:x"),
+        _subnet("six", "a", "nat-a", Ipv6Native=True),
+        _subnet("new", "a", "nat-a", State="pending"),
+    ]
+    found = {s.subnet_id for s in app_deploy.read_subnets(app_deploy.Aws(aws, REGION), "vpc-1")}
+    assert not found & {"subnet-zone", "subnet-outpost", "subnet-six", "subnet-new"}
+
+
+def test_equivalent_subnets_are_not_a_question_and_a_full_one_is_skipped(aws: FakeAws) -> None:
+    aws.subnets += [_subnet("spare-a", "a", "nat-a", AvailableIpAddressCount=4000)]
+    aws.subnets[2]["AvailableIpAddressCount"] = 3
+    _deploy(aws, Person(True), **FIRST)
+    assert aws.sent()["ServiceSubnetIds"] == "subnet-spare-a,subnet-priv-b"
+
+
+def _two_kinds(aws: FakeAws) -> None:
+    aws.tables["tgw"] = TGW
+    aws.subnets += [_subnet("tgw-a", "a", "tgw"), _subnet("tgw-b", "b", "tgw")]
+
+
+def test_subnets_that_differ_are_asked_for(aws: FakeAws) -> None:
+    _two_kinds(aws)
+    ask = Person(1, True)
+    _deploy(aws, ask, **FIRST)
+    assert aws.sent()["ServiceSubnetIds"] == "subnet-tgw-a,subnet-tgw-b"
+    assert "via a NAT gateway" in ask.asked[0] and "via a transit gateway" in ask.asked[0]
+
+
+@pytest.mark.parametrize("difference", ["gateway", "acl"])
+def test_subnets_that_differ_stop_an_unattended_run(aws: FakeAws, difference: str) -> None:
+    if difference == "gateway":
+        _two_kinds(aws)
+    else:
+        aws.subnets += [_subnet("app-a", "a", "nat-a"), _subnet("app-b", "b", "nat-b")]
+        aws.acls = {"subnet-app-a": "acl-app", "subnet-app-b": "acl-app"}
+    with pytest.raises(UsageError) as caught:
+        _deploy(aws, _nobody(), **FIRST, **YES)
+    message = str(caught.value)
+    assert "1. subnet-" in message and "2. subnet-" in message and "--subnets" in message
+    assert _changed_nothing(aws)
+
+
+def test_a_vpc_with_public_subnets_only_gives_the_task_a_public_ip(aws: FakeAws) -> None:
+    aws.subnets = aws.subnets[:2]
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST)
+    assert aws.sent()["AssignPublicIp"] == "ENABLED"
+    assert aws.sent()["ServiceSubnetIds"] == "subnet-pub-a,subnet-pub-b"
+    assert "with a public IP address (AssignPublicIp)" in ask.text
+
+
+def test_no_egress_in_two_zones_stops_and_lists_the_subnets(aws: FakeAws) -> None:
+    aws.subnets = aws.subnets[2:3] + aws.subnets[4:]
+    with pytest.raises(DeployError, match="(?s)two Availability Zones.*subnet-db-a.*NAT gateway"):
+        _deploy(aws, Person(), **FIRST)
+
+
+@pytest.mark.parametrize(
+    ("options", "text"),
+    [
+        ({"subnets": ("subnet-x", "subnet-priv-b")}, "subnet-x is not a usable subnet"),
+        ({"subnets": ("subnet-priv-a",)}, "two different Availability Zones"),
+        ({"subnets": ("subnet-db-a", "subnet-db-b")}, "cannot reach the public image registry"),
+        ({"alb_subnets": ("subnet-pub-a", "subnet-priv-a", "subnet-priv-b")}, "one subnet per"),
+    ],
+)
+def test_named_subnets_are_checked(aws: FakeAws, options: dict, text: str) -> None:
+    with pytest.raises(UsageError, match=text):
+        _deploy(aws, Person(), **FIRST, **options)
+
+
+def test_the_task_only_runs_in_zones_the_load_balancer_serves(aws: FakeAws) -> None:
+    aws.subnets += [_subnet("priv-c", "c", "nat-a")]
+    with pytest.raises(UsageError, match="never gets traffic"):
+        _deploy(aws, Person(), **FIRST, subnets=("subnet-priv-b", "subnet-priv-c"),
+                alb_subnets=("subnet-priv-a", "subnet-priv-b"))
+    _deploy(aws, Person(True), **FIRST, alb_subnets=("subnet-priv-b", "subnet-priv-c"))
+    assert aws.sent()["ServiceSubnetIds"] == "subnet-priv-b,subnet-priv-c"
+
+
+def test_subnets_without_egress_are_allowed_with_a_private_image(aws: FakeAws) -> None:
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST, subnets=("subnet-db-a", "subnet-db-b"),
+            set={"ContainerImageUri": f"{ME}.dkr.ecr.{REGION}.amazonaws.com/copy:1"})
+    assert "VPC endpoints" in ask.text
+
+
+# --- Public ----------------------------------------------------------------------------------
+
+
+PUBLIC = {**FIRST, "public": True, "admin_email": "admin@example.com"}
+
+
+def test_public_is_internet_facing_behind_cognito(aws: FakeAws) -> None:
+    ask = Person(True)
+    _deploy(aws, ask, **PUBLIC)
+    sent = aws.sent()
+    assert sent["AlbScheme"] == "internet-facing" and sent["EnableCognitoAuth"] == "true"
+    assert sent["AlbSubnetIds"] == "subnet-pub-a,subnet-pub-b"
+    assert sent["ServiceSubnetIds"] == "subnet-priv-a,subnet-priv-b"
+    assert sent["AllowedIngressCidr"] == "0.0.0.0/0"
+    assert sent["CognitoAdminEmail"] == "admin@example.com"
+    assert "emailed a temporary password" in ask.text
+
+
+def test_the_cognito_prefix_is_stable_valid_and_shows_no_account() -> None:
+    prefix = app_deploy.cognito_domain_prefix(ME, REGION, "aws-cognito-amazon")
+    assert prefix == app_deploy.cognito_domain_prefix(ME, REGION, "aws-cognito-amazon")
+    assert prefix != app_deploy.cognito_domain_prefix(ME, REGION, "other")
+    assert len(prefix) <= 63 and prefix.replace("-", "").isalnum() and prefix == prefix.lower()
+    assert not [w for w in ("aws", "amazon", "cognito", ME) if w in prefix]
+
+
+@pytest.mark.parametrize(
+    ("options", "text"),
+    [
+        ({"certificate": None}, "needs --certificate"),
+        ({"certificate": None, "self_signed": True}, "does not use a self-signed"),
+        ({"admin_email": None}, "needs --admin-email"),
+        ({"set": {"EnableCognitoAuth": "false"}}, "always asks for a Cognito sign-in"),
+        ({"set": {"AlbScheme": "internal"}}, "--public sets AlbScheme"),
+        ({"alb_subnets": ("subnet-priv-a", "subnet-priv-b")}, "no route to an internet gateway"),
+        ({"certificate": TEST_CERT}, "self-signed certificate, which a public"),
+    ],
+)
+def test_public_requirements(aws: FakeAws, options: dict, text: str) -> None:
+    aws.add_test_certificate(TEST_CERT, NOW + timedelta(days=9))
+    with pytest.raises(UsageError, match=text):
+        _deploy(aws, Person(), **{**PUBLIC, **options})
+    assert _changed_nothing(aws)
+
+
+def test_public_needs_public_subnets_in_the_tasks_zones(aws: FakeAws) -> None:
+    aws.subnets = aws.subnets[2:]
+    with pytest.raises(DeployError, match="next to a public subnet in the same zones"):
+        _deploy(aws, Person(), **PUBLIC)
+
+
+# --- The certificate -------------------------------------------------------------------------
+
+
+def _no_certificate() -> dict:
+    return {**FIRST, "certificate": None}
+
+
+def test_a_self_signed_certificate_is_created_only_after_a_yes(aws: FakeAws) -> None:
+    ask = Person(True, True)
+    _deploy(aws, ask, **_no_certificate())
+    assert "self-signed TEST certificate" in ask.asked[0] and "warn" in ask.asked[0]
+    assert aws.sent()["CertificateArn"] == TEST_CERT
+    assert "PRIVATE" not in ask.text
+
+
+def test_no_to_the_certificate_question_creates_nothing(aws: FakeAws) -> None:
+    with pytest.raises(Declined, match="--certificate"):
+        _deploy(aws, Person(False), **_no_certificate())
+    assert _changed_nothing(aws)
+
+
+def test_yes_alone_does_not_mean_self_signed(aws: FakeAws) -> None:
+    aws.add_test_certificate(TEST_CERT, NOW + timedelta(days=9))  # not even one that exists
+    with pytest.raises(UsageError, match="--self-signed"):
+        _deploy(aws, _nobody(), **_no_certificate(), **YES)
+    assert _changed_nothing(aws)
+
+
+def test_an_unexpired_test_certificate_is_used_again(aws: FakeAws) -> None:
+    old = TEST_CERT + "-old"
+    aws.add_test_certificate(old, NOW - timedelta(days=1))
+    aws.add_test_certificate(TEST_CERT, NOW + timedelta(days=9))
+    _deploy(aws, _nobody(), **{**_no_certificate(), "self_signed": True}, **YES)
+    assert aws.sent()["CertificateArn"] == TEST_CERT
+    assert "import_certificate" not in aws.names()
+
+
+def test_only_this_tools_imported_certificates_are_used(aws: FakeAws) -> None:
+    aws.add_test_certificate(TEST_CERT, NOW - timedelta(days=1))
+    aws.add_test_certificate(TEST_CERT + "-theirs", NOW + timedelta(days=9))
+    aws.tags[TEST_CERT + "-theirs"] = [{"Key": "Name", "Value": "other"}]
+    assert app_deploy.find_self_signed(app_deploy.Aws(aws, REGION), NOW) is None
+
+
+def test_the_private_key_file_is_0600_and_always_removed(aws: FakeAws) -> None:
+    seen: list[Path] = []
+
+    def run(command: list[str], **kwargs: Any) -> None:
+        key = Path(command[command.index("-keyout") + 1])
+        assert stat.S_IMODE(key.stat().st_mode) == 0o600
+        assert stat.S_IMODE(key.parent.stat().st_mode) == 0o700
+        seen.append(key)
+        _openssl(command)
+        if len(seen) == 2:
+            raise KeyboardInterrupt
+        if len(seen) == 3:
+            raise subprocess.CalledProcessError(1, command)
+
+    client = app_deploy.Aws(aws, REGION)
+    app_deploy.import_self_signed(client, run)
+    assert aws.last("import_certificate")["PrivateKey"] == b"PRIVATE"
+    with pytest.raises(KeyboardInterrupt):
+        app_deploy.import_self_signed(client, run)
+    with pytest.raises(DeployError, match="exit code 1"):
+        app_deploy.import_self_signed(client, run)
+    aws.errors["acm", "import_certificate"] = _error("AccessDeniedException")
+    with pytest.raises(DeployError, match="--certificate"):
+        app_deploy.import_self_signed(client, run)
+    assert len(seen) == 4 and not [k for k in seen if k.parent.exists()]
+
+
+def test_no_openssl_says_so(aws: FakeAws) -> None:
+    def run(*_: Any, **__: Any) -> None:
+        raise FileNotFoundError("openssl")
+
+    with pytest.raises(DeployError, match="needs the openssl command"):
+        app_deploy.import_self_signed(app_deploy.Aws(aws, REGION), run)
+
+
+def test_the_certificate_is_the_one_create_test_cert_sh_makes() -> None:
+    script = (DEPLOY / "create_test_cert.sh").read_text(encoding="utf-8")
+    config = script.split("<<EOF\n")[1].split("EOF\n")[0]
+    assert app_deploy._OPENSSL_CONFIG == config.replace("${CN}", app_deploy._SELF_SIGNED_CN)
+    assert "COMMON_NAME" in script and app_deploy._SELF_SIGNED_CN in script
+    assert f"Key=Name,Value={app_deploy._SELF_SIGNED_TAG}" in script
+
+
+@pytest.mark.skipif(not __import__("shutil").which("openssl"), reason="needs openssl")
+def test_the_real_openssl_accepts_the_config(aws: FakeAws) -> None:
+    app_deploy.import_self_signed(app_deploy.Aws(aws, REGION))
+    sent = aws.last("import_certificate")
+    assert sent["Certificate"].startswith(b"-----BEGIN CERTIFICATE")
+    assert b"PRIVATE KEY" in sent["PrivateKey"]
+
+
+@pytest.mark.parametrize(
+    ("change", "error", "text"),
+    [
+        ({"Status": "PENDING_VALIDATION"}, DeployError, "is PENDING_VALIDATION"),
+        ({"Status": "EXPIRED"}, DeployError, "is EXPIRED"),
+    ],
+)
+def test_a_certificate_must_be_issued(
+    aws: FakeAws, change: dict, error: type, text: str
+) -> None:
+    aws.certificates[CERT].update(change)
+    with pytest.raises(error, match=text):
+        _deploy(aws, Person(), **FIRST)
+    del aws.certificates[CERT]
+    with pytest.raises(DeployError, match="No ACM certificate"):
+        _deploy(aws, Person(), **FIRST)
+
+
+def test_a_domain_the_certificate_does_not_cover_is_noted(aws: FakeAws) -> None:
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST, domain="App.Example.org")
+    assert aws.sent()["AppDomainName"] == "app.example.org"
+    assert "not app.example.org (--domain)" in ask.text
+    ask = Person(True)
+    _deploy(FakeAws(), ask, **FIRST, domain="app.example.com")
+    assert "--domain" not in ask.text.split("Values:")[1].split("Note:")[-1]
+
+
+# --- Endings before anything is applied ------------------------------------------------------
+
+
+@pytest.mark.parametrize("ending", [False, KeyboardInterrupt()])
+def test_a_no_or_ctrl_c_takes_everything_back(aws: FakeAws, ending: Any) -> None:
+    with pytest.raises((Declined, KeyboardInterrupt)):
+        _deploy(aws, Person(True, ending), **_no_certificate())
+    assert "execute_change_set" not in aws.names()
+    assert aws.stacks == {} and aws.change_set is None and TEST_CERT not in aws.certificates
+
+
+def test_a_no_keeps_a_certificate_that_was_there_before(aws: FakeAws) -> None:
+    aws.add_test_certificate(TEST_CERT, NOW + timedelta(days=9))
+    with pytest.raises(Declined):
+        _deploy(aws, Person(False), **{**_no_certificate(), "self_signed": True})
+    assert TEST_CERT in aws.certificates
+
+
+def test_ctrl_c_while_the_change_set_is_made(aws: FakeAws) -> None:
+    real = aws.cloudformation_create_change_set
+
+    def interrupted(**kwargs: Any) -> dict:
+        real(**kwargs)
+        raise KeyboardInterrupt
+
+    aws.cloudformation_create_change_set = interrupted  # type: ignore[method-assign]
+    aws.errors["cloudformation", "delete_change_set"] = [_error("InvalidChangeSetStatus")]
+    with pytest.raises(KeyboardInterrupt):
+        _deploy(aws, Person(), **FIRST)
+    assert aws.stacks == {} and aws.change_set is None
+
+
+def test_a_refused_change_set_is_removed_and_explained(aws: FakeAws) -> None:
+    aws.change_status = ("FAILED", "Rule X did not pass")
+    with pytest.raises(DeployError, match="Rule X did not pass"):
+        _deploy(aws, Person(), **FIRST)
+    assert aws.stacks == {} and aws.change_set is None
+
+
+def test_a_leftover_is_named_and_does_not_hide_the_reason(aws: FakeAws) -> None:
+    aws.errors["cloudformation", "delete_change_set"] = _error("AccessDenied")
+    aws.errors["acm", "delete_certificate"] = _error("ResourceInUseException")
+    ask = Person(True, False)
+    with pytest.raises(Declined):
+        _deploy(aws, ask, **_no_certificate())
+    assert "may be left in CloudFormation" in ask.text and f"{TEST_CERT} is left" in ask.text
+
+
+def test_a_dry_run_applies_nothing_and_says_what_it_makes(aws: FakeAws) -> None:
+    for ask in (Person(), _nobody()):
+        result = _deploy(aws, ask, **_no_certificate(), dry_run=True)
+        assert not result.created
+        assert "uploads the template to its own S3 bucket" in ask.text
+        assert "a dry run creates no certificate" in ask.text
+        assert "+ LogGroup" in ask.text
+        assert aws.stacks == {} and aws.change_set is None
+    assert not {"import_certificate", "execute_change_set"} & set(aws.names())
+
+
+def test_a_dry_run_keeps_a_review_stack_it_did_not_make(aws: FakeAws) -> None:
+    aws.add_stack(NAME, "REVIEW_IN_PROGRESS", {})
+    _deploy(aws, Person(), **FIRST, dry_run=True)
+    assert NAME in aws.stacks and aws.change_set is None
+    assert aws.last("create_change_set")["ChangeSetType"] == "CREATE"
+
+
+def test_nobody_to_ask_needs_yes(aws: FakeAws) -> None:
+    with pytest.raises(UsageError, match="Add --yes"):
+        _deploy(aws, _nobody(), **FIRST)
+    assert aws.calls == []
+    assert _deploy(aws, _nobody(), **FIRST, **YES).created
+
+
+# --- Following the stack ---------------------------------------------------------------------
+
+
+def test_a_failed_create_shows_the_cause_first_and_what_to_do(aws: FakeAws) -> None:
+    aws.outcome = [
+        ("Alb", "CREATE_IN_PROGRESS", ""),
+        ("Alb", "CREATE_FAILED", "limit exceeded"),
+        ("Role", "CREATE_FAILED", "Resource creation cancelled"),
+    ]
+    aws.final = "ROLLBACK_COMPLETE"
+    with pytest.raises(DeployError) as caught:
+        _deploy(aws, Person(True), **FIRST)
+    message = str(caught.value)
+    assert message.startswith("What failed:\n  - Alb (AWS::X::Y): limit exceeded\n")
+    assert "Role" not in message
+    assert f"dsql-migration-toolkit destroy --stack-name {NAME} --region {REGION}" in message
+    assert "delete_stack" not in aws.names()
+
+
+def test_failures_after_the_rollback_began_are_not_causes() -> None:
+    stack = {"PhysicalResourceId": "s", "ResourceStatus": "UPDATE_ROLLBACK_IN_PROGRESS"}
+    first = {"LogicalResourceId": "A", "ResourceStatus": "UPDATE_FAILED",
+             "ResourceStatusReason": "why", "ResourceType": "T", "PhysicalResourceId": "a"}
+    assert app_deploy.root_causes([first, stack, {**first, "LogicalResourceId": "B"}], "s") == [
+        "A (T): why"]
+
+
+def test_expired_credentials_while_waiting_say_the_stack_goes_on(aws: FakeAws) -> None:
+    aws.errors["cloudformation", "describe_stack_events"] = [None, _error("ExpiredToken")]
+    with pytest.raises(app_deploy.CredentialsError) as caught:
+        _deploy(aws, Person(True, True), **_no_certificate())
+    assert "goes on in AWS" in str(caught.value)
+    assert f"status --stack-name {NAME}" in str(caught.value)
+    # The stack is being created with it: nothing is taken back.
+    assert TEST_CERT in aws.certificates and NAME in aws.stacks
+
+
+def test_a_few_failed_reads_do_not_end_the_wait(aws: FakeAws) -> None:
+    aws.errors["cloudformation", "describe_stack_events"] = [None, *[_error("Throttling")] * 4]
+    assert _deploy(aws, Person(True), **FIRST).created
+    other = FakeAws()
+    other.errors["cloudformation", "describe_stack_events"] = [None, *[_error("Throttling")] * 5]
+    with pytest.raises(DeployError, match="goes on in AWS"):
+        _deploy(other, Person(True), **FIRST)
+
+
+def test_ctrl_c_while_waiting_leaves_the_stack(aws: FakeAws) -> None:
+    aws.errors["cloudformation", "describe_stack_events"] = [None, KeyboardInterrupt()]
+    with pytest.raises(DeployError, match="Stopped watching. .* goes on in AWS"):
+        _deploy(aws, Person(True), **FIRST)
+    assert NAME in aws.stacks
+
+
+@pytest.mark.parametrize("error", [ConnectionError("reset"), KeyboardInterrupt()])
+def test_an_unanswered_execution_takes_nothing_back(aws: FakeAws, error: BaseException) -> None:
+    aws.errors["cloudformation", "execute_change_set"] = error
+    with pytest.raises(DeployError, match="not known whether"):
+        _deploy(aws, Person(True, True), **_no_certificate())
+    assert TEST_CERT in aws.certificates and aws.change_set is not None
+
+
+def test_a_refused_execution_takes_everything_back(aws: FakeAws) -> None:
+    aws.errors["cloudformation", "execute_change_set"] = _error("InvalidChangeSetStatus")
+    with pytest.raises(DeployError):
+        _deploy(aws, Person(True, True), **_no_certificate())
+    assert TEST_CERT not in aws.certificates and aws.stacks == {}
+
+
+# --- Updates ---------------------------------------------------------------------------------
+
+
+def _deployed(aws: FakeAws, name: str = NAME, status: str = "CREATE_COMPLETE", **more: str) -> dict:
+    return aws.add_stack(name, status, {
+        "VpcId": "vpc-1", "AlbSubnetIds": "subnet-priv-a,subnet-priv-b",
+        "ServiceSubnetIds": "subnet-priv-a,subnet-priv-b", "CertificateArn": CERT,
+        "AlbScheme": "internal", "AssignPublicIp": "DISABLED", "ContainerCpu": "4096",
+        "AllowedIngressCidr": "10.1.0.0/16", "DsqlClusterArn": DSQL_ARN,
+        "SourceDbSecurityGroupId": "sg-2", "SourceDbCidr": "", "SourceDbPort": "3307",
+        "EnableCognitoAuth": "false", "CognitoDomainPrefix": "", "CognitoAdminEmail": "",
+        "AppPort": "8080", "ContainerImageUri": PUBLISHED, "GoneParameter": "x", **more})
+
+
+def _older(image: str = PUBLISHED) -> str:
+    return image.rpartition(":")[0] + ":0.0.1"
+
+
+def test_an_update_keeps_what_was_not_given_and_moves_the_image(aws: FakeAws) -> None:
+    _deployed(aws, ContainerImageUri=_older())
+    aws.changes = [_change("Modify", "Service", "AWS::ECS::Service")]
+    ask = Person(True)
+    result = _deploy(aws, ask)
+    sent = aws.sent()
+    assert sent.pop("ContainerImageUri") == PUBLISHED
+    assert set(sent.values()) == {...} and "GoneParameter" not in sent
+    assert "MskEgressCidr" not in sent  # new in this template: its default applies
+    assert "MskEgressCidr = 0.0.0.0/0  (new in this version" in ask.text
+    assert aws.last("create_change_set")["ChangeSetType"] == "UPDATE"
+    assert f"ContainerImageUri = {_older()} -> {PUBLISHED}  (this checkout's version)" in ask.text
+    assert "interrupted" in ask.text
+    assert not result.created
+    # Neither --dsql nor --source was needed.
+    assert not aws.names("dsql", "rds", "ec2", "acm")
+
+
+@pytest.mark.parametrize("image", [
+    f"{ME}.dkr.ecr.{REGION}.amazonaws.com/mysql-dsql-migrator:0.1.1",
+    "public.ecr.aws/other/mysql-dsql-migrator:0.1.1",
+])
+def test_a_custom_image_is_kept_and_that_is_said(aws: FakeAws, image: str) -> None:
+    _deployed(aws, ContainerImageUri=image)
+    ask = Person(True)
+    _deploy(aws, ask, set={"ContainerCpu": "2048"})
+    assert aws.sent()["ContainerImageUri"] is ... and aws.sent()["ContainerCpu"] == "2048"
+    assert f"its own image, {image}, which is kept" in ask.text
+
+
+def test_a_checkout_older_than_the_stack_is_said(aws: FakeAws) -> None:
+    _deployed(aws, ContainerImageUri=PUBLISHED.rpartition(":")[0] + ":99.0.0")
+    ask = Person(True)
+    _deploy(aws, ask)
+    assert "This checkout is OLDER" in ask.text
+
+
+def test_no_changes_is_a_success(aws: FakeAws) -> None:
+    _deployed(aws)
+    aws.change_status = ("FAILED", "The submitted information didn't contain changes. Submit "
+                         "different information to create a change set.")
+    ask = Person()
+    assert not _deploy(aws, ask).created
+    assert "No changes" in ask.text and aws.change_set is None and NAME in aws.stacks
+
+
+def test_a_declined_update_leaves_the_stack(aws: FakeAws) -> None:
+    _deployed(aws)
+    with pytest.raises(Declined):
+        _deploy(aws, Person(False))
+    assert NAME in aws.stacks and aws.change_set is None
+    assert "delete_stack" not in aws.names()
+
+
+@pytest.mark.parametrize(
+    ("change", "stops"),
+    [
+        (_change("Modify", "UserPool", "AWS::Cognito::UserPool", "True"), True),
+        (_change("Remove", "UserPool", "AWS::Cognito::UserPool"), True),
+        (_change("Modify", "LoadBalancer", "AWS::ElasticLoadBalancingV2::LoadBalancer",
+                 "Conditional"), True),
+        (_change("Modify", "AppHost", "AWS::EC2::Instance", "True"), True),
+        (_change("Modify", "StateVolume", "AWS::EC2::Volume", "True"), True),
+        (_change("Modify", "UserPool", "AWS::Cognito::UserPool", "False"), False),
+        (_change("Modify", "TaskDefinition", "AWS::ECS::TaskDefinition", "True"), False),
+    ],
+)
+def test_yes_stops_at_a_loss_of_state_or_address(aws: FakeAws, change: dict, stops: bool) -> None:
+    _deployed(aws)
+    aws.changes = [change]
+    if not stops:
+        _deploy(aws, _nobody(), **YES)
+        return
+    logical = change["ResourceChange"]["LogicalResourceId"]
+    with pytest.raises(DeployError, match=f"because of --yes.*{logical}") as caught:
+        _deploy(aws, _nobody(), **YES)
+    assert caught.value.exit_code == 1
+    assert "execute_change_set" not in aws.names() and aws.change_set is None
+    # A person can decide for it.
+    ask = Person(True)
+    _deploy(aws, ask)
+    assert any(w in ask.text for w in ("REPLACED", "REMOVED"))
+    assert "execute_change_set" in aws.names()
+
+
+@pytest.mark.parametrize(
+    ("options", "text"),
+    [
+        ({"public": True, "certificate": CERT, "admin_email": "a@example.com"}, "AlbScheme cannot"),
+        ({"set": {"AppPort": "9090"}}, "AppPort cannot change from 8080 to 9090"),
+        ({"vpc_id": "vpc-2"}, "VpcId cannot change"),
+        ({"allow_cidr": "0.0.0.0/0"}, "whole internet"),
+    ],
+)
+def test_updates_that_cannot_work_are_refused(aws: FakeAws, options: dict, text: str) -> None:
+    _deployed(aws)
+    with pytest.raises(UsageError, match=text):
+        _deploy(aws, Person(), **options)
+    assert _changed_nothing(aws)
+
+
+def test_turning_cognito_off_an_open_stack_is_refused(aws: FakeAws) -> None:
+    _deployed(aws, AllowedIngressCidr="0.0.0.0/0", EnableCognitoAuth="true",
+              AlbScheme="internet-facing", CognitoAdminEmail="a@example.com",
+              CognitoDomainPrefix="mine")
+    with pytest.raises(UsageError, match="whole internet"):
+        _deploy(aws, Person(), set={"EnableCognitoAuth": "false"})
+    with pytest.raises(UsageError, match="self-signed"):
+        _deploy(aws, Person(), self_signed=True)
+    _deploy(aws, Person(True))
+    assert aws.sent()["CognitoDomainPrefix"] is ...
+
+
+def test_an_update_with_the_first_deploys_inputs_changes_nothing(aws: FakeAws) -> None:
+    result = _deploy(aws, Person(True), **PUBLIC, ai=True, set={"ContainerCpu": "1024",
+                                                                "ContainerMemory": "2048"})
+    stack = aws.stacks[NAME]
+    stack["StackStatus"] = "CREATE_COMPLETE"
+    before = {p["ParameterKey"]: p["ParameterValue"] for p in stack["Parameters"]}
+    options = {k.replace("-", "_"): tuple(v) if isinstance(v, list) else v
+               for k, v in result.inputs.items()}
+    _deploy(aws, Person(True), **options)
+    sent = {k: v for k, v in aws.sent().items() if v is not ...}
+    assert sent == {k: before.get(k) for k in sent}
+
+
+def test_an_update_keeps_a_source_group_that_is_still_attached(aws: FakeAws) -> None:
+    _deployed(aws)
+    _deploy(aws, Person(True), source="shop")
+    assert aws.sent()["SourceDbSecurityGroupId"] == "sg-2"
+    aws.instances["shop"]["DBSubnetGroup"] = {"VpcId": "vpc-7"}
+    with pytest.raises(DeployError, match="cannot change its VPC"):
+        _deploy(aws, Person(), source="shop")
+
+
+def test_an_update_of_the_subnets(aws: FakeAws) -> None:
+    _deployed(aws)
+    aws.subnets += [_subnet("app-a", "a", "nat-a"), _subnet("app-b", "b", "nat-b")]
+    _deploy(aws, Person(True), subnets=("subnet-app-a", "subnet-app-b"))
+    assert aws.sent()["ServiceSubnetIds"] == "subnet-app-a,subnet-app-b"
+    assert aws.sent()["AlbSubnetIds"] is ...
+
+
+def test_a_kept_value_the_new_template_refuses_is_named(aws: FakeAws) -> None:
+    _deployed(aws, BedrockModelId="us.anthropic.old")
+    with pytest.raises(UsageError, match="--set BedrockModelId="):
+        _deploy(aws, Person())
+    assert _changed_nothing(aws)
+
+
+def test_another_stack_is_refused(aws: FakeAws) -> None:
+    aws.add_stack(NAME, "CREATE_COMPLETE", {"VpcId": "vpc-1"})
+    with pytest.raises(DeployError, match="not an app stack of this tool"):
+        _deploy(aws, Person())
+    _host(aws, NAME)
+    with pytest.raises(UsageError, match="--target ec2"):
+        _deploy(aws, Person())
+    assert _changed_nothing(aws)
+
+
+@pytest.mark.parametrize(
+    ("status", "text"),
+    [
+        ("ROLLBACK_COMPLETE", "destroy --stack-name"), ("ROLLBACK_FAILED", "destroy --stack-name"),
+        ("CREATE_FAILED", "destroy --stack-name"), ("DELETE_FAILED", "destroy --stack-name"),
+        ("UPDATE_IN_PROGRESS", "status --stack-name"),
+        ("DELETE_IN_PROGRESS", "status --stack-name"),
+        ("UPDATE_ROLLBACK_FAILED", "continue-update-rollback --stack-name"),
+        ("UPDATE_FAILED", "rollback-stack --stack-name"),
+    ],
+)
+def test_a_stack_that_cannot_be_updated_says_what_to_do(
+    aws: FakeAws, status: str, text: str
+) -> None:
+    _deployed(aws, status=status)
+    with pytest.raises(DeployError, match=text):
+        _deploy(aws, Person(), **FIRST)
+    assert _changed_nothing(aws)
+
+
+def test_a_failed_update_says_the_stack_is_as_before(aws: FakeAws) -> None:
+    _deployed(aws)
+    aws.outcome, aws.final = [("X", "UPDATE_FAILED", "bad")], "UPDATE_ROLLBACK_COMPLETE"
+    with pytest.raises(DeployError, match="(?s)X .*bad.*back to how it was"):
+        _deploy(aws, Person(True))
+
+
+def test_an_update_reads_only_its_own_events(aws: FakeAws) -> None:
+    _deployed(aws)
+    aws.event(NAME, "ROLLBACK_COMPLETE", "", stack=True)  # from an earlier operation
+    _deploy(aws, Person(True))
+
+
+# --- The single EC2 host ---------------------------------------------------------------------
+
+
+HOST = "dsql-migration-toolkit-ec2"
+FORWARD = "aws ssm start-session --target i-1"
+
+
+def _host(aws: FakeAws, name: str = HOST) -> dict:
+    stack = aws.add_stack(name, "CREATE_COMPLETE", {
+        "VpcId": "vpc-1", "HostSubnetId": "subnet-priv-a", "DsqlClusterArn": DSQL_ARN,
+        "SourceDbSecurityGroupId": "sg-1", "SourceDbPort": "3307", "StateVolumeSizeGiB": "20",
+        "SourceMode": "git", "SourceRepoUrl": "https://example.test/x.git",
+        "SourceRepoRef": "main"})
+    stack["Outputs"] = [{"OutputKey": "SsmPortForwardCommand", "OutputValue": FORWARD}]
+    return stack
+
+
+def test_an_ec2_host_deploy(aws: FakeAws) -> None:
+    ask = Person(True)
+    result = _deploy(aws, ask, target="ec2", dsql=DSQL_ARN, source="shop")
+    assert aws.sent() == {
+        "VpcId": "vpc-1", "HostSubnetId": "subnet-priv-a", "DsqlClusterArn": DSQL_ARN,
+        "SourceDbSecurityGroupId": "sg-1", "SourceDbPort": "3307"}
+    assert aws.last("create_change_set")["StackName"] == HOST
+    assert aws.last("put_object")["Key"].endswith("/cloudformation-ec2.yaml")
+    assert aws.names("acm") == []
+    assert "about 4 minutes" in ask.text
+    assert result.inputs["target"] == "ec2" and result.inputs["subnets"] == ["subnet-priv-a"]
+
+
+def test_an_ec2_update_prints_the_port_forward_and_what_it_does_not_do(aws: FakeAws) -> None:
+    _host(aws)
+    ask = Person(True)
+    _deploy(aws, ask, target="ec2")
+    assert FORWARD in ask.text and "first boot only" in ask.text
+
+
+@pytest.mark.parametrize(
+    ("options", "text"),
+    [
+        ({"certificate": CERT}, "--certificate: the single EC2 host has no load"),
+        ({"public": True}, "--public"),
+        ({"self_signed": True}, "--self-signed"),
+        ({"subnets": ("subnet-priv-a", "subnet-priv-b")}, "takes one subnet"),
+        ({"subnets": ("subnet-db-a",)}, "no way out"),
+        ({"subnets": ("subnet-pub-a",)}, "no way out"),
+        ({"set": {"SourceMode": "s3"}}, "SourceS3Uri"),
+        ({"stack_name": "a" * 54}, "at most 53"),
+    ],
+)
+def test_ec2_usage_errors(aws: FakeAws, options: dict, text: str) -> None:
+    with pytest.raises(UsageError, match=text):
+        _deploy(aws, Person(), target="ec2", dsql=DSQL_ARN, source="shop", **options)
+    assert _changed_nothing(aws)
+
+
+def test_an_ec2_host_in_a_default_vpc_needs_an_automatic_public_ip(aws: FakeAws) -> None:
+    aws.subnets = aws.subnets[:2]
+    options = {"target": "ec2", "dsql": DSQL_ARN, "source": "shop"}
+    with pytest.raises(DeployError, match="outbound route"):
+        _deploy(aws, Person(), **options)
+    aws.subnets[1]["MapPublicIpOnLaunch"] = True
+    ask = Person(True)
+    _deploy(aws, ask, **options)
+    assert aws.sent()["HostSubnetId"] == "subnet-pub-b" and "takes no inbound" in ask.text
+
+
+# --- status and destroy ----------------------------------------------------------------------
+
+
+def _status(aws: FakeAws, name: Optional[str] = None) -> str:
+    ask = _nobody()
+    app_deploy.status(session=aws, ask=ask, stack_name=name, region=None)
+    return ask.text
+
+
+def test_status(aws: FakeAws) -> None:
+    _deployed(aws)
+    text = _status(aws)
+    assert "State: CREATE_COMPLETE" in text and f"Image: {PUBLISHED}" in text
+    assert f"App URL: https://{NAME}-alb.example.test" in text
+    _host(aws)
+    text = _status(aws, HOST)
+    assert FORWARD in text and "https://example.test/x.git main" in text
+    aws.stacks[NAME]["StackStatus"] = "ROLLBACK_COMPLETE"
+    assert "destroy --stack-name" in _status(aws)
+    assert set(aws.names()) == {"describe_stacks"}
+
+
+def test_status_of_a_wrong_name(aws: FakeAws) -> None:
+    with pytest.raises(DeployError, match="No stack .* is named mysql-dsql-migrator"):
+        _status(aws)
+    aws.add_stack(NAME, "CREATE_COMPLETE", {})
+    with pytest.raises(DeployError, match="not an app stack"):
+        _status(aws)
+
+
+def _destroy(aws: FakeAws, ask: Person, name: Optional[str] = None, yes: bool = False) -> None:
+    app_deploy.destroy(
+        session=aws, ask=ask, stack_name=name, region=None, yes=yes, sleep=lambda _: None)
+
+
+def test_destroy_shows_what_goes_and_stays_then_deletes_that_stack_only(aws: FakeAws) -> None:
+    stack = _deployed(aws)
+    stack["_resources"] = [
+        {"LogicalResourceId": "Cluster", "ResourceType": "AWS::ECS::Cluster"},
+        {"LogicalResourceId": "Gone", "ResourceType": "X", "ResourceStatus": "DELETE_COMPLETE"}]
+    aws.buckets.add(f"mysql-dsql-migrator-plugins-{ME}-{REGION}-an")
+    ask = Person(NAME)
+    _destroy(aws, ask)
+    deleted, kept = ask.text.split("Kept:")
+    assert "Deleted (1 resources)" in deleted and "Cluster (AWS::ECS::Cluster)" in deleted
+    assert "Gone" not in deleted
+    assert f"plugins-{ME}-{REGION}-an" in kept and CERT in kept and "all data in it" in kept
+    assert [kw for _, op, kw in aws.calls if op == "delete_stack"] == [
+        {"StackName": stack["StackId"]}]
+    assert not {"delete_certificate", "delete_bucket", "delete_object"} & set(aws.names())
+
+
+def test_destroy_keeps_the_hosts_state_volume(aws: FakeAws) -> None:
+    _host(aws)["_resources"] = [
+        {"LogicalResourceId": "StateVolume", "ResourceType": "AWS::EC2::Volume",
+         "PhysicalResourceId": "vol-1"}]
+    ask = _nobody()
+    _destroy(aws, ask, HOST, yes=True)
+    assert "the state volume vol-1" in ask.text.split("Kept:")[1]
+    assert "Deleted (0 resources)" in ask.text
+
+
+@pytest.mark.parametrize("answer", ["", "yes", NAME.upper()])
+def test_destroy_needs_the_name_typed(aws: FakeAws, answer: str) -> None:
+    _deployed(aws)
+    with pytest.raises(Declined) as caught:
+        _destroy(aws, Person(answer))
+    assert caught.value.exit_code == 1 and "delete_stack" not in aws.names()
+
+
+@pytest.mark.parametrize("name", ["dsql-cdc-stack", "mysql-dsql-cdc-old"])
+def test_destroy_refuses_while_cdc_infrastructure_exists(aws: FakeAws, name: str) -> None:
+    _deployed(aws)
+    aws.add_stack(name, "DELETE_FAILED", {})
+    with pytest.raises(DeployError, match=f"{name}.*Delete all CDC infrastructure"):
+        _destroy(aws, _nobody(), yes=True)
+    assert "delete_stack" not in aws.names()
+    aws.stacks[name]["StackStatus"] = "DELETE_COMPLETE"
+    _destroy(aws, _nobody(), yes=True)
+
+
+def test_destroy_stops_when_it_cannot_tell(aws: FakeAws) -> None:
+    _deployed(aws)
+    with pytest.raises(UsageError, match="Add --yes"):
+        _destroy(aws, _nobody())
+    aws.errors["cloudformation", "list_stacks"] = _error("AccessDenied")
+    with pytest.raises(DeployError, match="no CDC infrastructure is left"):
+        _destroy(aws, _nobody(), yes=True)
+    aws.errors.clear()
+    aws.stacks[NAME]["EnableTerminationProtection"] = True
+    with pytest.raises(DeployError, match="termination protection"):
+        _destroy(aws, _nobody(), yes=True)
+    aws.stacks[NAME] |= {"EnableTerminationProtection": False, "StackStatus": "DELETE_IN_PROGRESS"}
+    with pytest.raises(DeployError, match="is DELETE_IN_PROGRESS"):
+        _destroy(aws, _nobody(), yes=True)
+    aws.add_stack(NAME, "CREATE_COMPLETE", {"VpcId": "vpc-1"})
+    with pytest.raises(DeployError, match="not an app stack"):
+        _destroy(aws, _nobody(), yes=True)
+    assert "delete_stack" not in aws.names()
+
+
+def test_a_failed_destroy_names_the_cause(aws: FakeAws) -> None:
+    _deployed(aws, status="ROLLBACK_COMPLETE")
+    aws.outcome, aws.final = [("Sg", "DELETE_FAILED", "in use")], "DELETE_FAILED"
+    with pytest.raises(DeployError, match="(?s)Sg .*in use.*destroy --stack-name"):
+        _destroy(aws, _nobody(), yes=True)
+
+
+# --- The command line and the config file ----------------------------------------------------
+
+
+class _Tty:
+    def isatty(self) -> bool:
+        return False
+
+
+@pytest.fixture
+def shell(aws: FakeAws, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeAws:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_session", lambda profile: aws)
+    monkeypatch.setattr(app_deploy.time, "sleep", lambda _: None)
+    monkeypatch.setattr(sys, "stdin", _Tty())
+    return aws
+
+
+ARGS = ["deploy", "--dsql", DSQL_ARN, "--source", "shop", "--certificate", CERT]
+
+
+def test_exit_codes(shell: FakeAws, capsys: pytest.CaptureFixture) -> None:
+    assert main([*ARGS, "--dry-run"]) == 0
+    assert main(ARGS) == 2
+    assert "Add --yes" in capsys.readouterr().err
+    assert main([*ARGS[:3], "--yes"]) == 2
+    shell.cluster_status = "DELETING"
+    assert main([*ARGS, "--yes"]) == 1
+    assert main(["status"]) == 1
+    assert main(["destroy", "--yes"]) == 1
+    shell.cluster_status = "ACTIVE"
+    assert main([*ARGS, "--yes"]) == 0
+
+
+def test_a_first_deploy_writes_deploy_toml_once(
+    shell: FakeAws, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    assert main([*ARGS, "--dry-run"]) == 0
+    path = tmp_path / "deploy.toml"
+    assert not path.exists()
+    assert main([*ARGS, "--set", "ContainerCpu=1024", "--yes"]) == 0
+    assert "deploy --config deploy.toml" in capsys.readouterr().out
+    config = cli.read_config(str(path))
+    assert config["dsql"] == DSQL_ARN and config["source"] == "shop"
+    assert config["set"] == {"ContainerCpu": "1024"} and config["allow-cidr"] == "172.31.0.0/16"
+    # It is not read by itself, and never written over.
+    path.write_text("dsql = 'mine'\n")
+    shell.stacks.clear()
+    shell.events.clear()
+    assert main([*ARGS, "--yes"]) == 0
+    assert path.read_text() == "dsql = 'mine'\n"
+
+
+def test_no_file_is_written_with_config(shell: FakeAws, tmp_path: Path) -> None:
+    (tmp_path / "my.toml").write_text(
+        f'dsql = "{DSQL_ARN}"\nsource = "shop"\ncertificate = "{CERT}"\n'
+        'subnets = "subnet-priv-a,subnet-priv-b"\n[set]\nEnableActivityLogCloudWatch = true\n')
+    assert main(["deploy", "--config", "my.toml", "--yes"]) == 0
+    assert not (tmp_path / "deploy.toml").exists()
+    assert shell.sent()["EnableActivityLogCloudWatch"] == "true"
+
+
+def test_deploy_toml_is_git_ignored() -> None:
+    assert "/deploy.toml" in (DEPLOY.parent / ".gitignore").read_text().splitlines()
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [
+        ("nope = 1", "unknown option nope"), ("yes = true", "unknown option yes"),
+        ("public = 1", "public has to be true or false"), ("source-port = true", "a number"),
+        ("target = 'x'", "fargate or ec2"), ("set = 1", "set is a table"), ("x", "not valid TOML"),
+        ("subnets = [1]", "a list of subnet IDs"),
+    ],
+)
+def test_config_errors(tmp_path: Path, text: str, error: str) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text(text)
+    with pytest.raises(UsageError, match=error):
+        cli.read_config(str(path))
+    with pytest.raises(UsageError, match="No such file"):
+        cli.read_config(str(tmp_path / "missing.toml"))
+
+
+def test_the_command_line_beats_the_config_file() -> None:
+    config = {"vpc-id": "vpc-9", "source-cidr": "10.0.0.0/8", "source-port": 1,
+              "certificate": CERT, "public": True, "region": "r1", "domain": "a.example.com",
+              "set": {"ContainerCpu": "512", "AppPort": "1"}}
+    request = cli.merge_options(
+        {"source": "shop", "self-signed": True, "domain": "b.example.com",
+         "set": {"ContainerCpu": "1024", "AlbScheme": "internal"}}, config, "c.toml")
+    assert (request.source, request.vpc_id, request.source_cidr, request.source_port) == (
+        "shop", None, None, None)
+    assert request.self_signed and request.certificate is None and not request.public
+    assert request.domain == "b.example.com" and request.region == "r1"
+    assert request.set == {"ContainerCpu": "1024", "AppPort": "1", "AlbScheme": "internal"}
+    assert request.origin("region") == "c.toml region" and request.origin("domain") == "--domain"
+    assert request.origins["set.AppPort"] == "c.toml [set]"
+
+
+def test_set_of_a_parameter_with_its_own_option_is_that_option() -> None:
+    request = cli.merge_options(
+        {"set": {"AllowedIngressCidr": "0.0.0.0/0", "AlbSubnetIds": "a,b", "SourceDbPort": "5",
+                 "ContainerCpu": "512"}}, {"set": {}})
+    assert request.allow_cidr == "0.0.0.0/0" and request.alb_subnets == ("a", "b")
+    assert request.source_port == 5 and request.set == {"ContainerCpu": "512"}
+    assert cli.merge_options(
+        {"target": "ec2", "set": {"HostSubnetId": "a"}}, {}).subnets == ("a",)
+    with pytest.raises(UsageError, match="different things"):
+        cli.merge_options({"certificate": "x", "set": {"CertificateArn": "y"}}, {})
+    with pytest.raises(UsageError, match="Parameter=Value"):
+        cli._parse_set(["ContainerCpu"])
+
+
+def test_open_ingress_through_set_is_refused(shell: FakeAws, capsys: pytest.CaptureFixture) -> None:
+    for value in ("0.0.0.0/0", "0.0.0.0/00"):
+        assert main([*ARGS, "--set", f"AllowedIngressCidr={value}", "--yes"]) == 2
+        assert "whole internet" in capsys.readouterr().err
+    assert _changed_nothing(shell)
+
+
+def test_every_alias_is_a_parameter_of_its_template() -> None:
+    for target, stack in app_deploy.APP_STACKS.items():
+        parameters = app_deploy.load_template(stack).parameters
+        assert stack.marks <= set(parameters)
+        only_fargate = {"CertificateArn", "CognitoAdminEmail", "AppDomainName",
+                        "AllowedIngressCidr"}
+        aliases = set(app_deploy.set_aliases(target))
+        assert (aliases - only_fargate if target == "ec2" else aliases) <= set(parameters)
+
+
+def test_the_template_only_comes_from_a_checkout(tmp_path: Path) -> None:
+    with pytest.raises(DeployError, match="from a checkout of the repository"):
+        app_deploy.load_template(app_deploy.APP_STACKS["ec2"], tmp_path)
+
+
+def test_the_commands_do_not_import_the_web_ui() -> None:
+    code = (
+        "import sys; from dsql_migrator.cli.main import build_parser; "
+        "build_parser().parse_args(['deploy', '--yes']); "
+        "import dsql_migrator.core.app_deploy; "
+        "sys.exit([m for m in sys.modules if m.split('.')[0] == 'nicegui'] != [])")
+    assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+def test_the_terminal(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    answers = iter(["9", "x", "2", "", "Y", "n", ""])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    terminal = cli.Terminal()
+    assert terminal.choose("Which?", ["a", "b"]) == 1
+    assert "  1. a\n  2. b\n" in capsys.readouterr().out
+    with pytest.raises(Declined):
+        terminal.choose("Which?", ["a", "b"])
+    assert [terminal.confirm("?") for _ in range(3)] == [True, False, False]
+
+
+def test_a_terminal_without_input_declines(monkeypatch: pytest.MonkeyPatch) -> None:
+    def closed(_: str) -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", closed)
+    assert cli.Terminal().confirm("?") is False

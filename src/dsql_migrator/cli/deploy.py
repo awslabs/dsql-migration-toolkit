@@ -1,0 +1,378 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The ``deploy``, ``status`` and ``destroy`` commands: options, config file and terminal.
+
+What they do is :mod:`dsql_migrator.core.app_deploy`. Neither module imports the web UI.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Optional
+
+from dsql_migrator.core import app_deploy
+from dsql_migrator.core.app_deploy import DeployError, DeployRequest, UsageError
+
+CONFIG_FILE = "deploy.toml"
+
+# Every option a config file can hold, by its option name, with the type of its value.
+# --yes, --dry-run and --config belong to one run, not to a deployment.
+_OPTIONS: dict[str, type] = {
+    "target": str, "stack-name": str, "region": str, "profile": str, "dsql": str,
+    "source": str, "vpc-id": str, "source-cidr": str, "source-port": int, "certificate": str,
+    "self-signed": bool, "public": bool, "admin-email": str, "domain": str, "allow-cidr": str,
+    "ai": bool, "subnets": list, "alb-subnets": list,
+}
+
+# One side given on the command line replaces the other side in the config file.
+_EITHER_OR = (
+    (("source",), ("vpc-id", "source-cidr", "source-port")),
+    (("certificate",), ("self-signed",)),
+)
+
+# The parameters that a flag stands for.
+_FLAG_PARAMETERS = {"public": ("AlbScheme", "EnableCognitoAuth"), "ai": ("EnableAiAssist",)}
+
+
+class Terminal:
+    """The :class:`~dsql_migrator.core.app_deploy.Operator` on stdin and stdout."""
+
+    def __init__(self, *, yes: bool = False) -> None:
+        self.interactive = not yes and sys.stdin.isatty()
+
+    def say(self, text: str) -> None:
+        print(text, flush=True)
+
+    def type_name(self, question: str) -> str:
+        try:
+            return input(f"{question} ").strip()
+        except EOFError:
+            return ""
+
+    def confirm(self, question: str) -> bool:
+        return self.type_name(f"{question} [y/N]").lower() in ("y", "yes")
+
+    def choose(self, question: str, options: Sequence[str]) -> int:
+        self.say(question)
+        for number, option in enumerate(options, 1):
+            self.say(f"  {number}. {option}")
+        while True:
+            answer = self.type_name(f"Number (1-{len(options)}), or Enter to stop:")
+            if not answer:
+                raise app_deploy.Declined("Stopped: nothing was deployed.")
+            if answer.isdecimal() and 1 <= int(answer) <= len(options):
+                return int(answer) - 1
+
+
+def add_parsers(subparsers: Any) -> None:
+    """Add the three commands to the program's parser."""
+    parser = subparsers.add_parser(
+        "deploy",
+        help="Deploy the app to AWS, or update it.",
+        description=(
+            "Deploy the app to AWS, or update a deployed one. Give the Aurora DSQL cluster and "
+            "the source database; the region, VPC, subnets, security group and port are found "
+            "from them. The changes are shown before anything is created."
+        ),
+        epilog=(
+            "Example: dsql-migration-toolkit deploy --dsql <cluster ARN> --source <RDS "
+            "identifier>"
+        ),
+        allow_abbrev=False,
+    )
+    parser.set_defaults(func=_cmd_deploy)
+    basic = parser.add_argument_group("what to connect")
+    basic.add_argument("--dsql", help="Aurora DSQL cluster ARN, endpoint or identifier")
+    basic.add_argument(
+        "--source", help="source RDS/Aurora instance or cluster identifier, or its endpoint"
+    )
+    basic.add_argument("--vpc-id", help="VPC to run in, for a source that is not in RDS")
+    basic.add_argument("--source-cidr", help="address range of a source that is not in RDS")
+    basic.add_argument("--source-port", type=int, help="port of a source that is not in RDS")
+    where = parser.add_argument_group("where to deploy")
+    where.add_argument(
+        "--target", choices=sorted(app_deploy.APP_STACKS, reverse=True),
+        help="ECS Fargate (default) or a single EC2 host",
+    )
+    where.add_argument(
+        "--stack-name",
+        help="default: " + " or ".join(s.default_name for s in app_deploy.APP_STACKS.values()),
+    )
+    _add_session_options(where)
+    where.add_argument(
+        "--subnets", type=_ids, metavar="ID,ID", help="subnets the app runs in"
+    )
+    where.add_argument(
+        "--alb-subnets", type=_ids, metavar="ID,ID", help="subnets of the load balancer"
+    )
+    access = parser.add_argument_group("who can open it (ECS Fargate)")
+    access.add_argument(
+        "--allow-cidr", help="range that can open the app (default: the VPC's own range)"
+    )
+    access.add_argument("--certificate", metavar="ARN", help="ACM certificate for HTTPS")
+    access.add_argument(
+        "--self-signed", action="store_true", default=None,
+        help="use a self-signed TEST certificate (browsers warn), creating it if needed",
+    )
+    access.add_argument(
+        "--public", action="store_true", default=None,
+        help="put it on the internet, behind a Cognito sign-in (needs --certificate and "
+        "--admin-email)",
+    )
+    access.add_argument("--admin-email", help="first user of the Cognito sign-in")
+    access.add_argument("--domain", help="your own DNS name for the app")
+    more = parser.add_argument_group("more")
+    more.add_argument(
+        "--ai", action="store_true", default=None, help="turn on AI assist (Amazon Bedrock)"
+    )
+    more.add_argument(
+        "--set", action="append", default=[], metavar="PARAMETER=VALUE",
+        help="set any other parameter of the CloudFormation template (repeatable)",
+    )
+    more.add_argument("--config", metavar="FILE", help="read these options from a TOML file")
+    more.add_argument("--yes", action="store_true", help="do not ask; stop where it is unclear")
+    more.add_argument("--dry-run", action="store_true", help="show the changes, apply none")
+
+    parser = subparsers.add_parser(
+        "status", help="Show a deployed app's state and address.", allow_abbrev=False
+    )
+    parser.set_defaults(func=_cmd_status)
+    _add_stack_options(parser)
+
+    parser = subparsers.add_parser(
+        "destroy", help="Delete a deployed app (not the CDC infrastructure or any data).",
+        allow_abbrev=False,
+    )
+    parser.set_defaults(func=_cmd_destroy)
+    _add_stack_options(parser)
+    parser.add_argument("--yes", action="store_true", help="do not ask for the stack's name")
+
+
+def _add_session_options(parser: Any) -> None:
+    parser.add_argument("--region", help="AWS region (default: the cluster's, else the profile's)")
+    parser.add_argument("--profile", help="AWS named profile")
+
+
+def _add_stack_options(parser: Any) -> None:
+    parser.add_argument(
+        "--stack-name", help=f"default: {app_deploy.APP_STACKS['fargate'].default_name}"
+    )
+    _add_session_options(parser)
+
+
+def _ids(text: str) -> list[str]:
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+# --- Options and config file -----------------------------------------------------------------
+
+
+def read_config(path: str) -> dict[str, Any]:
+    """The config file's options, by option name, with ``set`` as a table."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        import tomli as tomllib
+    try:
+        with open(path, "rb") as fh:
+            data = tomllib.load(fh)
+    except OSError as exc:
+        raise UsageError(f"--config {path}: {exc.strerror or exc}.") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise UsageError(f"--config {path} is not valid TOML: {exc}.") from exc
+    options: dict[str, Any] = {}
+    for key, value in data.items():
+        if key == "set":
+            if not isinstance(value, dict) or any(
+                not isinstance(v, (str, int, float)) for v in value.values()
+            ):
+                raise UsageError(
+                    f"{path}: set is a table of template parameters, such as [set] and then "
+                    "ContainerCpu = 4096."
+                )
+            options["set"] = {
+                k: str(v).lower() if isinstance(v, bool) else str(v) for k, v in value.items()
+            }
+            continue
+        kind = _OPTIONS.get(key)
+        if kind is None:
+            raise UsageError(
+                f"{path}: unknown option {key}. A config file takes: "
+                f"{', '.join(sorted(_OPTIONS))} and a [set] table."
+            )
+        if kind is list and isinstance(value, str):
+            value = _ids(value)
+        if type(value) is not kind or (
+            kind is list and any(not isinstance(item, str) for item in value)
+        ):
+            wanted = {str: "text", int: "a number", bool: "true or false",
+                      list: "a list of subnet IDs"}[kind]
+            raise UsageError(f"{path}: {key} has to be {wanted}.")
+        options[key] = value
+    if options.get("target", app_deploy.FARGATE) not in app_deploy.APP_STACKS:
+        raise UsageError(f"{path}: target is fargate or ec2.")
+    return options
+
+
+def _parse_set(items: Sequence[str]) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for item in items:
+        name, equals, value = item.partition("=")
+        if not equals or not name.strip():
+            raise UsageError(f"--set {item!r}: write it as Parameter=Value.")
+        values[name.strip()] = value.strip()
+    return values
+
+
+def _without_aliases(options: Mapping[str, Any], target: str, where: str) -> dict[str, Any]:
+    """``options`` with each ``set`` parameter that has its own option moved to that option."""
+    options = dict(options)
+    parameters = dict(options.pop("set", {}))
+    for parameter, option in app_deploy.set_aliases(target).items():
+        if parameter not in parameters:
+            continue
+        value: Any = parameters.pop(parameter)
+        if option in ("subnets", "alb-subnets"):
+            value = _ids(value)
+        elif option == "source-port":
+            if not value.isdecimal():
+                raise UsageError(f"{where}{parameter} has to be a number.")
+            value = int(value)
+        if options.get(option) and options[option] != value:
+            raise UsageError(
+                f"{where}{parameter} and {option} say different things. Give one of them."
+            )
+        options[option] = value
+    options["set"] = parameters
+    return options
+
+
+def merge_options(
+    given: Mapping[str, Any], config: Mapping[str, Any], config_name: str = ""
+) -> DeployRequest:
+    """One request from the command line's options and the config file's; the command line
+    wins, also where its option rules out another one in the file."""
+    target = given.get("target") or config.get("target") or app_deploy.FARGATE
+    first = _without_aliases(given, target, "--set ")
+    second = _without_aliases(config, target, f"{config_name} [set] ")
+    first_set, second_set = first.pop("set"), second.pop("set")
+    for sides in _EITHER_OR:
+        for one, other in (sides, sides[::-1]):
+            if any(first.get(o) for o in one):
+                for option in other:
+                    second.pop(option, None)
+    for flag, parameters in _FLAG_PARAMETERS.items():
+        if first.get(flag):
+            for parameter in parameters:
+                second_set.pop(parameter, None)
+        elif any(parameter in first_set for parameter in parameters):
+            second.pop(flag, None)
+    merged = {**second, **first}
+    origins = {o: f"{config_name} {o}" for o in second} | {o: f"--{o}" for o in first}
+    origins |= {f"set.{p}": f"{config_name} [set]" for p in second_set}
+    origins |= {f"set.{p}": "--set" for p in first_set}
+    fields: dict[str, Any] = {
+        option.replace("-", "_"): tuple(value) if isinstance(value, list) else value
+        for option, value in merged.items()
+    }
+    fields["target"] = target
+    return DeployRequest(**fields, set={**second_set, **first_set}, origins=origins)
+
+
+def write_config(path: Path, inputs: Mapping[str, Any]) -> bool:
+    """Write a first deploy's inputs as a config file, unless there is a file already."""
+    lines = [
+        "# Written by dsql-migration-toolkit deploy: the inputs of this deployment.",
+        f"# Nothing reads it by itself: dsql-migration-toolkit deploy --config {path.name}",
+    ]
+    inputs = dict(inputs)
+    parameters = inputs.pop("set", {})
+    # A JSON string, number, boolean or list of strings is also its TOML form.
+    lines += [f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in inputs.items()]
+    if parameters:
+        lines += ["", "[set]", *(f"{k} = {json.dumps(v, ensure_ascii=False)}"
+                                 for k, v in parameters.items())]
+    try:
+        with path.open("x", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    except FileExistsError:
+        return False
+    return True
+
+
+# --- Commands --------------------------------------------------------------------------------
+
+
+def _session(profile: Optional[str]) -> Any:
+    from dsql_migrator.core.aws_session import build_session
+
+    try:
+        return build_session(profile)
+    except Exception as exc:  # noqa: BLE001 - botocore's ProfileNotFound and config errors
+        raise UsageError(f"The AWS session could not be started: {exc}") from exc
+
+
+def _run(action: Any) -> int:
+    """Run a command; its failure is a message and an exit code, not a traceback."""
+    try:
+        action()
+        return 0
+    except DeployError as exc:
+        print(f"{'' if isinstance(exc, app_deploy.Declined) else 'Error: '}{exc}", file=sys.stderr)
+        return exc.exit_code
+    except KeyboardInterrupt:
+        print("\nStopped: nothing was applied.", file=sys.stderr)
+        return 1
+
+
+def _cmd_deploy(args: argparse.Namespace) -> int:
+    def action() -> None:
+        config = read_config(args.config) if args.config else {}
+        given = {
+            option: value
+            for option in _OPTIONS
+            if (value := getattr(args, option.replace("-", "_"))) is not None
+        }
+        request = merge_options(
+            {**given, "set": _parse_set(args.set)}, config,
+            Path(args.config).name if args.config else "",
+        )
+        request = replace(request, yes=args.yes, dry_run=args.dry_run)
+        terminal = Terminal(yes=args.yes)
+        result = app_deploy.deploy(request, session=_session(request.profile), ask=terminal)
+        if result.created and not args.config:
+            path = Path(CONFIG_FILE)
+            try:
+                if write_config(path, result.inputs):
+                    terminal.say(
+                        f"Wrote these inputs to ./{path} (no secrets). To update with them: "
+                        f"dsql-migration-toolkit deploy --config {path}"
+                    )
+            except OSError as exc:  # the deploy itself succeeded
+                terminal.say(f"Could not write ./{path}: {exc.strerror or exc}")
+
+    return _run(action)
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    return _run(
+        lambda: app_deploy.status(
+            session=_session(args.profile), ask=Terminal(), stack_name=args.stack_name,
+            region=args.region, profile=args.profile,
+        )
+    )
+
+
+def _cmd_destroy(args: argparse.Namespace) -> int:
+    return _run(
+        lambda: app_deploy.destroy(
+            session=_session(args.profile), ask=Terminal(yes=args.yes),
+            stack_name=args.stack_name, region=args.region, profile=args.profile, yes=args.yes,
+        )
+    )
