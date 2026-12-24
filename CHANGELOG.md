@@ -16,30 +16,30 @@ This release fixes the known issues accumulated in the Query Converter, the trig
 - **Full Load: a table with a column name over 63 bytes is no longer refused at a Drop & reload or an append,** and it is read in parallel again.
 - **PostgreSQL: a domain over `varchar` with no length is advised as a domain over `text`,** and the size checks use the type Aurora DSQL holds it as.
 - **Triggers: a disabled or replica-only PostgreSQL trigger is listed as one to leave out,** and Cut over gives it no `ENABLE TRIGGER`.
-- **Cut over: *Check Aurora DSQL* is there even when Evaluation listed no trigger or routine,** and shows the ones under a name on no list.
+- **Cut over: *Check Aurora DSQL* is there even when Evaluation listed nothing,** and shows the ones on no list.
 - **Triggers on the lower-case copy an earlier version left of a view are listed before a Replace or a Drop & reload.**
 - **Query Converter: a MySQL routine, trigger or event is Review needed and keeps every statement of its body,** and a PostgreSQL one is kept as written.
 - **Query Converter, MySQL: bit operators are computed over 64 bits,** and a result whose top bit is set is flagged with the expression that gives MySQL's number.
 - **Query Converter, MySQL: a fraction MySQL 5.7 rounds as a condition and a comparison beside a value of unknown type are flagged.**
 - **Query Converter: continued `E'...'` and `U&'...'` strings convert, and `DISCARD` is kept as written.**
-- **Tested live:** on Aurora DSQL, CDC on v60 from MySQL and PostgreSQL (two-column dead letter, `inet` key as `text`), loads with 64-character column names, and the Query Converter's new output.
+- **Tested live:** on Aurora DSQL, CDC on v60 from MySQL and PostgreSQL (two-column dead letter, `inet` key as `text`), 64-character column names, and the Query Converter's new output.
 
 ### Known issues
 
 - **CDC still refuses a MySQL table with a column name over 63 bytes:** use Full load only, or rename the column.
-- **A column whose type is a domain over `inet`, held as `text`, still gets no netmask from CDC.**
+- **A column whose type is a domain over `inet`, held as `text`, gets no netmask from CDC.**
 - **A dead letter for a value the sink refuses before it writes names one column.**
 - **Query Converter, MySQL: a recursive CTE whose `INT` value passes 2147483647 is not flagged.**
-- **Two limits stay, now in the manual:** a `timetz` of `24:00` arrives as `00:00` through CDC (§2.3), and `REGEXP_LIKE(s, p, 'i')` ignores case for A to Z only (§9.1).
+- **Two limits stay:** a `timetz` of `24:00` arrives as `00:00` through CDC (§2.3), and `REGEXP_LIKE(s, p, 'i')` ignores case for A to Z only (§9.1).
 
 ### Documentation
 
 - **Manual updated:** §2.1, §2.2, §2.3, §2.4, §3.4, §4.2, §6.1, §6.2, §9.1, §10.3 and §13.7.
-- **The README is shorter;** its reference tables moved to the deployment guide.
+- **The README is shorter;** its tables moved to the deployment guide.
 
 ### Upgrade notes
 
-- **App stack: image-only update, no IAM change** (finish or stop running jobs first).
+- **App stack: image-only update, no IAM change** (stop running jobs first).
 - **CDC: infrastructure on sink plugin v58 or v59 keeps working;** v60 needs **Delete CDC infrastructure** and a new deploy, which restarts the stream from its start point.
 - **You need v60 only for a PostgreSQL `inet` column held as `text`:** reload that table with Drop & reload if CDC already wrote it.
 - **Nothing to migrate; you can go back to v0.1.601.**
