@@ -278,7 +278,7 @@ hard limit.**
   right-size from evidence.
 
 Raising either is a redeploy: Fargate does not auto-scale a task's memory.
-[DEPLOYMENT.md → Task sizing](../../../deploy/DEPLOYMENT.md#task-sizing--containercpu--containermemory)
+[DEPLOYMENT.md → Task sizing](../../../deploy/REFERENCE.md#task-sizing--containercpu--containermemory)
 has the full CPU↔memory pairing table.
 
 > **Local runs** read the same environment variables — export them in the shell you launch

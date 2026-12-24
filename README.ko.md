@@ -44,7 +44,7 @@ Amazon RDS / Aurora **MySQL** 또는 **PostgreSQL**을 분산형 PostgreSQL 호�
   쿼리 플랜 메타데이터만 사용합니다.
 
 > [전체 AWS 다이어그램](docs/images/architecture-aws.png) ·
-> [사용되는 AWS 서비스](deploy/DEPLOYMENT.ko.md#사용되는-aws-서비스)
+> [사용되는 AWS 서비스](deploy/REFERENCE.ko.md#사용되는-aws-서비스)
 
 ## 빠른 시작
 
@@ -102,7 +102,7 @@ uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 
 
 - [**사용자 매뉴얼**](docs/manual/ko/README.md): 단계별 안내, 성능 측정 결과, 한계, FAQ
 - [**배포 가이드**](deploy/DEPLOYMENT.ko.md): 파라미터, Cognito, AI 보조, 삭제,
-  [환경 변수](deploy/DEPLOYMENT.ko.md#환경-변수)
+  [환경 변수](deploy/REFERENCE.ko.md#환경-변수)
 - [**변경 이력**](CHANGELOG.ko.md)
 
 ## 라이선스

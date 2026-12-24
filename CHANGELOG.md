@@ -550,7 +550,7 @@ A security hardening release, defense in depth for v0.1.587's bucket owner check
 
 ### Documentation
 
-- **The deployment guide's *Managed bucket ownership* [security note](deploy/DEPLOYMENT.md#security-notes) now names the IAM condition,** in English, Korean and Japanese.
+- **The deployment guide's *Managed bucket ownership* [security note](deploy/REFERENCE.md#security-notes) now names the IAM condition,** in English, Korean and Japanese.
 
 ### Upgrade notes
 
@@ -591,9 +591,9 @@ A security release: the app and the deployment guide now use an S3 bucket only i
 
 ### Upgrade notes
 
-- **Before you update, run `aws s3api head-bucket --bucket <name> --expected-bucket-owner <account>` for the managed bucket and `mysql-dsql-migrator-templates-<account>-<region>` in each Region you used.** A 403 means another account owns it and a 200 or 404 alone may not clear it; treat what came from an uncleared bucket as untrusted and follow [*Ran an earlier version in this account?*](deploy/DEPLOYMENT.md#security-notes).
+- **Before you update, run `aws s3api head-bucket --bucket <name> --expected-bucket-owner <account>` for the managed bucket and `mysql-dsql-migrator-templates-<account>-<region>` in each Region you used.** A 403 means another account owns it and a 200 or 404 alone may not clear it; treat what came from an uncleared bucket as untrusted and follow [*Ran an earlier version in this account?*](deploy/REFERENCE.md#security-notes).
 - **App stack (ECS Fargate): image-only update to the 0.1.587 image (set `ContainerImageUri`), no IAM change.** VPC-endpoint-only tasks now need the `sts` endpoint; finish or stop running jobs first.
-- **Single EC2 host: only a host launched from this release gets the fix;** deploy a new stack (with an empty state volume) per the [single-EC2-host note](deploy/DEPLOYMENT.md#3-deploy), and treat a `SourceMode=s3` host started from an uncleared bucket as untrusted.
+- **Single EC2 host: only a host launched from this release gets the fix;** deploy a new stack (with an empty state volume) per the [single-EC2-host note](deploy/REFERENCE.md#what-an-update-changes-on-the-host), and treat a `SourceMode=s3` host started from an uncleared bucket as untrusted.
 - **CDC infrastructure: nothing to redeploy (sink plugin still v56)** unless the check does not clear it; do not go back to v0.1.586 or earlier, which bring the issue back.
 - **Removed from `dsql_migrator.core`:** the `AiAssessment*` classes, `AssessmentStrategist`'s `generate`, `try_generate` and `*_object_guidance`, `build_assessment_prompt`, `build_object_guidance_prompt`, `build_cutover_chat_system`, `load_ai_assist_config`, `MAX_SUGGESTION_CHARS`, `ENV_BEDROCK_*` and `render_html_report`'s `ai_report`; `s3_provision.upload_plugin` now requires `expected_owner`.
 
@@ -736,7 +736,7 @@ The Fargate performance-measurement script no longer sends the source password t
 ### Security
 
 - **`deploy/run_measure_on_fargate.sh` no longer sends the source password to the measurement task.** It put `DB_PASSWORD` on a command line, where other local users could read it with `ps` while the script ran, and into the task's RunTask overrides, where anyone who can describe the task could read it. The task now reads the source credentials from Secrets Manager itself: set `DB_SECRET_ID` to an RDS-style secret (`username`, `password`) the app's task role can read, such as a `mysql-dsql-migrator/cdc/*` secret; when it is unset, the stack's `SourceSecretArn` is used, and with neither the script stops with an error before it starts a task. `DB_USER` now defaults to the secret's username. `scripts/measure_performance.py` reads `DB_SECRET_ID` the same way whenever `DB_PASSWORD` is not set, so a local run from `.env` is unchanged. A password given to an earlier version is in that task's overrides and in your shell history: change it if either was shared. [Chapter 12](docs/manual/en/12-performance-test-results.md#reproducing-these-measurements) shows the new command.
-- **The single-EC2-host guide's own-machine secret rotation pipes the new cookie-signing secret into `aws secretsmanager put-secret-value --secret-string file:///dev/stdin`.** v0.1.579's command put the value on put-secret-value's command line, where other programs on that machine (on Linux, those of every local user, with `ps`) could read it while it ran. Rotating on a machine only you use, or in AWS CloudShell, exposed it to no other user; if you rotated on a shared machine, rotate again with the new command ([deployment guide](deploy/DEPLOYMENT.md#3-deploy), English, Korean and Japanese). The host-side commands are unchanged.
+- **The single-EC2-host guide's own-machine secret rotation pipes the new cookie-signing secret into `aws secretsmanager put-secret-value --secret-string file:///dev/stdin`.** v0.1.579's command put the value on put-secret-value's command line, where other programs on that machine (on Linux, those of every local user, with `ps`) could read it while it ran. Rotating on a machine only you use, or in AWS CloudShell, exposed it to no other user; if you rotated on a shared machine, rotate again with the new command ([deployment guide](deploy/REFERENCE.md#what-an-update-changes-on-the-host), English, Korean and Japanese). The host-side commands are unchanged.
 
 ### Fixed
 
@@ -754,7 +754,7 @@ On the single EC2 host the cookie-signing secret no longer leaks to a local log,
 ### Security
 
 - **On the single EC2 host (not ECS Fargate), the startup script no longer writes the UI's cookie-signing secret to a log every local user could read.** Whoever read it can forge a UI session cookie until the secret changes.
-- **A host launched earlier keeps the leak: follow the guide's [single-EC2-host deploy section](deploy/DEPLOYMENT.md#3-deploy) to remove the secret from the log and, when no migration is in progress, rotate it.** Rotating discards every UI session's saved progress (an interrupted Full Load cannot resume).
+- **A host launched earlier keeps the leak: follow the guide's [single-EC2-host deploy section](deploy/REFERENCE.md#what-an-update-changes-on-the-host) to remove the secret from the log and, when no migration is in progress, rotate it.** Rotating discards every UI session's saved progress (an interrupted Full Load cannot resume).
 
 ### Changed
 
@@ -809,7 +809,7 @@ Full Load keeps fewer batches in flight at the same speed and reads MySQL with l
 
 ### Documentation
 
-- The manual, the README and the deployment guide follow these changes, in English, Korean and Japanese; the guide's [parameter reference](deploy/DEPLOYMENT.md#parameter-reference) now recommends a `ContainerMemory` of 8192 MiB or more for large `TEXT`/`BLOB` values or raised parallelism.
+- The manual, the README and the deployment guide follow these changes, in English, Korean and Japanese; the guide's [parameter reference](deploy/REFERENCE.md#parameter-reference) now recommends a `ContainerMemory` of 8192 MiB or more for large `TEXT`/`BLOB` values or raised parallelism.
 
 ### Upgrade notes
 

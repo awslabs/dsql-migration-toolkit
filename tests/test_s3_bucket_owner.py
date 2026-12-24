@@ -73,6 +73,7 @@ from dsql_migrator.core.s3_provision import (
     upload_plugin,
 )
 from dsql_migrator.core.session_state_store import S3SessionStateStore, SessionSnapshot
+from tests._deploy_docs import deploy_docs
 
 _ME = "111122223333"
 _THEM = "444455556666"
@@ -1803,6 +1804,8 @@ _REPO = _SRC.parents[1]
 
 
 def _guide(name: str) -> str:
+    if name in _GUIDES:
+        return deploy_docs(name)
     return (_REPO / "deploy" / name).read_text(encoding="utf-8")
 
 

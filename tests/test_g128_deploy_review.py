@@ -59,6 +59,7 @@ from tests.test_cdc_deploy_stages import (
     _statuses,
 )
 from tests.test_ui_data_migration import _RecordingUi, _StubJobManager
+from tests._deploy_docs import deploy_docs
 
 REPO = Path(__file__).resolve().parent.parent
 _BASES = ("customers", "orders", "order_items", "products", "inventory_movements", "payments")
@@ -518,7 +519,7 @@ def test_every_documented_deploy_of_a_named_role_template_acknowledges_it() -> N
     # for deploy/cloudformation.yaml, whose CdcDeployRole carries a RoleName.
     checked = 0
     for name in ("DEPLOYMENT.md", "DEPLOYMENT.ko.md", "DEPLOYMENT.ja.md"):
-        for command in _deploy_commands((REPO / "deploy" / name).read_text(encoding="utf-8")):
+        for command in _deploy_commands(deploy_docs(name)):
             template = re.search(r"--template-file\s+(\S+)", command)
             if template is None:
                 continue

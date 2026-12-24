@@ -65,10 +65,11 @@ import pytest
 import yaml
 
 from tests.test_g25_docs import DEPLOY, LANGS, ROOT, _all_pages, _flat, _has
+from tests._deploy_docs import deploy_docs
 
 _DEPLOYMENT = {"en": "DEPLOYMENT.md", "ko": "DEPLOYMENT.ko.md", "ja": "DEPLOYMENT.ja.md"}
-_README = {  # the environment-variable table moved from the README to the deployment guide
-    "en": "deploy/DEPLOYMENT.md", "ko": "deploy/DEPLOYMENT.ko.md", "ja": "deploy/DEPLOYMENT.ja.md"}
+_README = {  # the environment-variable table is in the deployment reference
+    "en": "deploy/REFERENCE.md", "ko": "deploy/REFERENCE.ko.md", "ja": "deploy/REFERENCE.ja.md"}
 
 
 @pytest.fixture(scope="module")
@@ -196,9 +197,9 @@ def test_every_relative_link_in_the_tracked_markdown_reaches_a_tracked_file() ->
 # -- the deployment guide's parameter reference ----------------------------------------------
 
 _PARAMETER_REFERENCE = {
-    "en": "### Parameter reference",
-    "ko": "### 파라미터 레퍼런스",
-    "ja": "### パラメータリファレンス",
+    "en": "## Parameter reference",
+    "ko": "## 파라미터 레퍼런스",
+    "ja": "## パラメータリファレンス",
 }
 # The one default the guide describes rather than quotes: the image tag moves every release.
 _DESCRIBED_DEFAULTS = {"ContainerImageUri"}
@@ -206,9 +207,9 @@ _DESCRIBED_DEFAULTS = {"ContainerImageUri"}
 
 def _reference_rows(lang: str) -> dict[str, list[str]]:
     """The cells of each row of the guide's (Fargate) parameter reference, by parameter."""
-    text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
+    text = deploy_docs(_DEPLOYMENT[lang])
     start = text.index(f"\n{_PARAMETER_REFERENCE[lang]}\n")
-    section = text[start : text.index("\n### ", start + 1)]
+    section = text[start : text.index("\n## ", start + 1)]
     rows = [
         [cell.strip() for cell in line.strip().strip("|").split("|")]
         for line in section.splitlines()
@@ -270,7 +271,22 @@ def test_the_activity_log_row_says_what_the_parameter_does(lang: str, template: 
 
 # The EC2 section that holds the deploy command and the parameter table; section 3 is what an
 # update does to a host.
-_EC2_DEPLOY = {"en": "### 2. Deploy", "ko": "### 2. 배포", "ja": "### 2. デプロイ"}
+_EC2_DEPLOY = {
+    "en": "### Parameters and deploying by hand",
+    "ko": "### 파라미터와 직접 배포하기",
+    "ja": "### パラメータと手動デプロイ",
+}
+#: What an update changes, and the reference's next section after it.
+_EC2_UPDATE = {
+    "en": "### What an update changes on the host",
+    "ko": "### 업데이트가 호스트에서 바꾸는 것",
+    "ja": "### 更新がホストで変えるもの",
+}
+_EC2_END = {
+    "en": "### Admit the host to MSK on 9098 (CDC only)",
+    "ko": "### 호스트를 MSK 9098에 허용 (CDC만)",
+    "ja": "### ホストを MSK 9098 に許可 (CDC のみ)",
+}
 
 
 @pytest.mark.parametrize("lang", LANGS)
@@ -284,7 +300,7 @@ def test_the_ec2_parameter_table_says_where_the_activity_log_mirror_goes(lang: s
     assert "DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT=${EnableActivityLogCloudWatch}" in user_data
     assert "StandardOutput" not in user_data  # the unit's stdout: systemd's default, the journal
 
-    text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
+    text = deploy_docs(_DEPLOYMENT[lang])
     start = text.index(f"\n{_EC2_DEPLOY[lang]}\n")
     section = text[start : text.index("\n### ", start + 1)]
     (row,) = [
@@ -353,9 +369,9 @@ def test_the_ec2_stack_name_warning_names_both_cdc_prefixes(lang: str) -> None:
         CDC_STACK_NAME_PREFIX,
         CDC_STACK_NAME_LEGACY_PREFIX,
     }
-    text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
+    text = deploy_docs(_DEPLOYMENT[lang])
     start = text.index(f"\n{_EC2_DEPLOY[lang]}\n")
-    part = _flat(lang, text[start : text.index("\n### 4", start)])  # sections 2 and 3
+    part = _flat(lang, text[start : text.index(f"\n{_EC2_END[lang]}", start)])
 
     def bare(prefix: str) -> str:  # the prefix itself, not a stack name or a pattern
         return rf"(?<![A-Za-z0-9_-]){re.escape(prefix)}(?![A-Za-z0-9_*-])"
@@ -366,12 +382,11 @@ def test_the_ec2_stack_name_warning_names_both_cdc_prefixes(lang: str) -> None:
 
 
 def _first_boot_callout(lang: str) -> str:
-    """The EC2 section's ``[!IMPORTANT]`` callout between the first-boot paragraph (the one
-    naming the user-data log) and ``### 4``, its ``>`` markers stripped."""
-    text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
-    start = text.index(f"\n{_EC2_DEPLOY[lang]}\n")
-    after_log = text.index("`/var/log/dsql-migrator-userdata.log`", start)
-    lines = text[after_log : text.index("\n### 4", after_log)].split("\n")
+    """The ``[!IMPORTANT]`` callout on what an update changes on the EC2 host, its ``>``
+    markers stripped."""
+    text = deploy_docs(_DEPLOYMENT[lang])
+    start = text.index(f"\n{_EC2_UPDATE[lang]}\n")
+    lines = text[start : text.index(f"\n{_EC2_END[lang]}", start)].split("\n")
     (at,) = [i for i, line in enumerate(lines) if line.strip() == "> [!IMPORTANT]"]
     block = []
     for line in lines[at + 1 :]:
@@ -450,9 +465,9 @@ def test_the_ec2_guide_says_the_host_takes_its_settings_and_code_at_first_boot_o
     assert _flat(lang, f"echo '{variable}=") in flat[at[0] : at[1]], lang
     assert _flat(lang, "`sudo xfs_growfs /var/lib/dsql-migrator`") in flat, lang
     # Nowhere in the EC2 guide's sections 2 and 3 is the file opened or printed.
-    text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
+    text = deploy_docs(_DEPLOYMENT[lang])
     start = text.index(f"\n{_EC2_DEPLOY[lang]}\n")
-    part = _flat(lang, text[start : text.index("\n### 4", start)])
+    part = _flat(lang, text[start : text.index(f"\n{_EC2_END[lang]}", start)])
     for shows in ("sudoedit", "cat /etc/dsql-migrator.env"):
         assert _flat(lang, shows) not in part, (lang, shows)
     tee = _flat(lang, "| sudo tee -a /etc/dsql-migrator.env")
@@ -492,11 +507,11 @@ def test_the_ec2_guide_cleans_and_rotates_the_secret_an_earlier_startup_log_hold
     (env_variable,) = re.findall(rf"(?m)^(\w+)=\$\{{!{variable}\}}$", user_data)
     generated = ec2["Resources"][resource]["Properties"]["GenerateSecretString"]
 
-    text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
+    text = deploy_docs(_DEPLOYMENT[lang])
     start = text.index(f"\n{_EC2_DEPLOY[lang]}\n")
-    part = _flat(lang, text[start : text.index("\n### 4", start)])  # sections 2 and 3
+    part = _flat(lang, text[start : text.index(f"\n{_EC2_END[lang]}", start)])
+    assert _has(lang, _flat(lang, text), _ROOT_ONLY[lang]), lang  # in the guide, under Deploy
     for phrase in (
-        _ROOT_ONLY[lang],
         f"sudo grep -c {variable}= {log}",  # finds the line on an earlier host
         f"sudo sed -i '/{variable}=/d' {log}",
         f"sudo chmod 600 {log}",
@@ -544,9 +559,9 @@ def test_the_ec2_guide_moves_an_earlier_host_to_its_volume_uuid(lang: str) -> No
     assert f"\nRequiresMountsFor={mount_point}\n" in user_data  # what the drop-in adds
     assert "nofail" in options.split(","), options
 
-    text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
+    text = deploy_docs(_DEPLOYMENT[lang])
     start = text.index(f"\n{_EC2_DEPLOY[lang]}\n")
-    part = _flat(lang, text[start : text.index("\n### 4", start)])  # sections 2 and 3
+    part = _flat(lang, text[start : text.index(f"\n{_EC2_END[lang]}", start)])
     fstab = (
         f'sudo sed -i "s|^/dev/[^ ]* {mount_point} |UUID=$STATE_UUID {mount_point} |" /etc/fstab'
     )
@@ -618,7 +633,7 @@ def test_the_template_gives_the_memory_each_cpu_takes(template: dict) -> None:
 
 @pytest.mark.parametrize("lang", LANGS)
 def test_the_sizing_table_is_fargates(lang: str) -> None:
-    text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
+    text = deploy_docs(_DEPLOYMENT[lang])
     rows = re.findall(r"(?m)^\| `(\d+)` \([\d.]+\) \| (\d+)–(\d+) GB \| (\d+) GB \|$", text)
     assert {int(cpu): (int(lo), int(hi), int(step)) for cpu, lo, hi, step in rows} == _FARGATE_GB
     assert re.search(r"(?m)^\| `256` \(0\.25\) \| 512, 1024, 2048 MiB \|", text), lang
@@ -635,7 +650,7 @@ def test_every_cpu_the_parameter_allows_has_its_memory_in_the_template_and_the_g
     assert allowed == sorted({256, 32768, *_FARGATE_GB})  # each one a Fargate task CPU
     described = re.findall(r"\b(\d+)->", _memory_description(template))
     assert [int(cpu) for cpu in described] == allowed
-    text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
+    text = deploy_docs(_DEPLOYMENT[lang])
     table = re.findall(r"(?m)^\| `(\d+)` \([\d.]+\) \| ", text)
     assert [int(cpu) for cpu in table] == allowed, lang
     if lang == "en":
@@ -685,7 +700,7 @@ def test_the_memory_row_recommends_what_the_template_and_the_sizing_bullet_do(
         assert inline == _FARGATE_GB
 
     # The sizing bullet for the same tables asks for the same memory, at a CPU that takes it.
-    text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
+    text = deploy_docs(_DEPLOYMENT[lang])
     ((cpu, memory),) = re.findall(r"\*\*`(\d+)` CPU /\s+`(\d+)`\+ MiB\*\*", text)
     assert int(memory) == lobs and int(cpu) in _cpus_taking(lobs), lang
 
@@ -707,7 +722,7 @@ _TABLES_IN_PARALLEL_BOUND = {
 
 def _real_full_load_bullet(lang: str) -> str:
     """The sizing section's bullet for a real Full Load, up to the next bullet."""
-    text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
+    text = deploy_docs(_DEPLOYMENT[lang])
     start = text.index(f"\n- {_REAL_FULL_LOAD[lang]}")
     return _flat(lang, text[start : text.index("\n- ", start + 1)])
 

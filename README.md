@@ -44,7 +44,7 @@ converts what converts deterministically, loads the data, optionally keeps it in
   DDL and query-plan metadata.
 
 > [Full AWS diagram](docs/images/architecture-aws.png) ·
-> [AWS services used](deploy/DEPLOYMENT.md#aws-services-used)
+> [AWS services used](deploy/REFERENCE.md#aws-services-used)
 
 ## Quick start
 
@@ -104,7 +104,7 @@ uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS ident
 
 - [**User manual**](docs/manual/README.md): each step, performance results, limitations, FAQ
 - [**Deployment guide**](deploy/DEPLOYMENT.md): parameters, Cognito, AI assist, teardown,
-  [environment variables](deploy/DEPLOYMENT.md#environment-variables)
+  [environment variables](deploy/REFERENCE.md#environment-variables)
 - [**Changelog**](CHANGELOG.md)
 
 ## License

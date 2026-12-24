@@ -253,7 +253,7 @@ limit**입니다.
 
 둘 다 올리려면 재배포해야 합니다. Fargate는 태스크 메모리를 자동 스케일하지 않습니다. 전체
 CPU↔메모리 짝 표는
-[DEPLOYMENT.ko.md → 태스크 사이징](../../../deploy/DEPLOYMENT.ko.md#태스크-사이징--containercpu--containermemory)을
+[DEPLOYMENT.ko.md → 태스크 사이징](../../../deploy/REFERENCE.ko.md#태스크-사이징--containercpu--containermemory)을
 참고하세요.
 
 > **로컬 실행**도 동일 환경 변수를 읽습니다 — `dsql-migration-toolkit ui`를 실행하는 셸에서

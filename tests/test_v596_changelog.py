@@ -97,6 +97,7 @@ from tests.test_cutover_time_zone import (
     _resolved,
 )
 from tests.test_cutover_time_zone import _section as _time_zone_section
+from tests._deploy_docs import deploy_docs
 
 LANGUAGES = ("en", "ko", "ja")
 _ROOT = Path(__file__).resolve().parents[1]
@@ -735,7 +736,7 @@ def test_an_ec2_host_clones_its_code_at_first_boot_only() -> None:
     assert "git clone --depth 1 --branch ${SourceRepoRef}" in (
         host["UserData"]["Fn::Base64"]["Fn::Sub"]
     )
-    guide = (_ROOT / "deploy" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+    guide = deploy_docs("DEPLOYMENT.md")
     assert "So a host runs the version it first booted with." in guide
 
 

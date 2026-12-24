@@ -63,6 +63,8 @@ import re
 import pytest
 import yaml
 
+from tests._deploy_docs import deploy_docs
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MANUAL = ROOT / "docs" / "manual"
 DEPLOY = ROOT / "deploy"
@@ -696,6 +698,14 @@ def _section(text: str, heading: str, end: str) -> str:
     return text[start : start + stop.start()] if stop else text[start:]
 
 
+#: The reference's teardown sections: the ECS Fargate stack's, then the EC2 host's.
+_TEARDOWN_BY_HAND = {
+    "": ("## Remove everything, by hand", "### Teardown by hand"),
+    ".ko": ("## 모두 직접 제거하기", "### 직접 정리하기"),
+    ".ja": ("## すべてを手動で削除する", "### 手動での削除"),
+}
+
+
 @pytest.mark.parametrize("suffix", ("", ".ko", ".ja"))
 def test_the_teardown_guides_delete_the_plugin_bucket_no_stack_owns(suffix: str) -> None:
     # §Teardown promised "nothing — and no cost — is left behind" and the EC2 teardown never
@@ -718,9 +728,9 @@ def test_the_teardown_guides_delete_the_plugin_bucket_no_stack_owns(suffix: str)
         for name, resource in (resources or {}).items():
             if resource.get("Type") == "AWS::S3::Bucket":
                 assert "mysql-dsql-migrator-plugins" not in json.dumps(resource), (path, name)
-    text = (DEPLOY / f"DEPLOYMENT{suffix}.md").read_text(encoding="utf-8")
-    fargate = _section(text, "### Teardown", r"^### ")
-    ec2 = _section(text, "### 6. Teardown", r"^---\s*$")
+    text = deploy_docs(f"DEPLOYMENT{suffix}.md")
+    fargate = _section(text, _TEARDOWN_BY_HAND[suffix][0], r"^## ")
+    ec2 = _section(text, _TEARDOWN_BY_HAND[suffix][1], r"^## ")
     regional = f"{_PLUGIN_BUCKET}-an"
     for block in (fargate, ec2):
         assert _PLUGIN_BUCKET in block, suffix
@@ -788,7 +798,7 @@ def test_the_rollback_note_says_an_older_image_does_not_see_the_regional_bucket(
     # Full Load, and what it saves is not seen after rolling forward; on the EC2 host its Start
     # CDC sends the operator to delete the CDC infrastructure, which loses the stream's place.
     suffix = "" if lang == "en" else f".{lang}"
-    text = (DEPLOY / f"DEPLOYMENT{suffix}.md").read_text(encoding="utf-8")
+    text = deploy_docs(f"DEPLOYMENT{suffix}.md")
     heading, regional, ec2 = _ROLLBACK_NOTE[lang]
     (note,) = [
         block for block in text.split("\n\n")

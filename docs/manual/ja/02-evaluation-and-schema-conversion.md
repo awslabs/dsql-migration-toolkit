@@ -796,7 +796,7 @@ AI アシストが決定論的な変換を置き換えることはなく (AI を
 
 **有効化する方法:**
 
-1. **Connect** 画面で **AI Assist** を展開し、**Enable AI Assist** をオンにします (**Bedrock settings** でモデルとリージョンを設定できます)。API キーの入力欄はありません: AI アシストは、ツールと同じ AWS 認証情報で Bedrock を呼び出し、その認証情報には選択したモデル (既定は `global.anthropic.claude-sonnet-5`) に対する `bedrock:InvokeModel` と `bedrock:InvokeModelWithResponseStream` が必要です。AWS 上にホストしたデプロイでは、スタックでも有効にする必要があります: [AI 支援変換の有効化 (オプション)](../../../deploy/DEPLOYMENT.ja.md#ai-支援変換の有効化-オプション) を参照してください。呼び出しのたびに Bedrock のコストと若干のレイテンシーが加わります。
+1. **Connect** 画面で **AI Assist** を展開し、**Enable AI Assist** をオンにします (**Bedrock settings** でモデルとリージョンを設定できます)。API キーの入力欄はありません: AI アシストは、ツールと同じ AWS 認証情報で Bedrock を呼び出し、その認証情報には選択したモデル (既定は `global.anthropic.claude-sonnet-5`) に対する `bedrock:InvokeModel` と `bedrock:InvokeModelWithResponseStream` が必要です。AWS 上にホストしたデプロイでは、スタックでも有効にする必要があります: [AI 支援変換の有効化 (オプション)](../../../deploy/REFERENCE.ja.md#ai-支援変換の有効化-オプション) を参照してください。呼び出しのたびに Bedrock のコストと若干のレイテンシーが加わります。
 2. **Verify AI access** のプリフライトを使用してください。これはこの認証情報で設定済みのモデルを呼び出す非ブロッキングのチェックです (有効な AWS プロファイルだけでは `bedrock:InvokeModel` は **保証されません**)。Bedrock がそのモデルを利用不可として拒否した場合、またはモデルの契約以外の理由で拒否した場合、チェックはフォールバックモデルも試します。フォールバックモデルが応答すると Model ID がそのモデルに切り替わり、結果は両方のモデルを示す警告になります。
 
 **モデルがアカウントで有効になっていないとき。** Bedrock の Anthropic モデルは、AWS Marketplace の契約を通じてアカウントごとに 1 回有効化されます。その場合、AI DBA パネルと Connect 画面の AI Assist のステータスは *the configured model is not enabled for this AWS account yet* と表示します (初回利用 (first-time use) フォームが未提出の場合は、代わりに *not enabled or not available* と報告されることがあります)。AWS Marketplace の権限を持つ人が Amazon Bedrock コンソールでモデルの契約を承諾し (フォームを求められた場合は提出)、約 2 分待ってから **Verify AI access** を再実行してください (コマンドラインでの手順は `deploy/DEPLOYMENT.md` にあります)。新しいアカウントでは合格が一時的な場合があります: 契約がないことで呼び出しが止まるまでの最大約 15 分間は、呼び出しが成功することがあります。

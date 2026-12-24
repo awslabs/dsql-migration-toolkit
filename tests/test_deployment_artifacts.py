@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._deploy_docs import deploy_docs
+
 yaml = pytest.importorskip("yaml")
 
 DEPLOY_DIR = Path(__file__).resolve().parent.parent / "deploy"
@@ -346,7 +348,7 @@ def test_deployment_docs_state_the_stack_name_constraint(template: dict) -> None
     # "32" for /32 CIDRs and token_urlsafe(32), so a loose substring check passes even
     # after the constraint paragraph is deleted (confirmed by mutation).
     for name in ("DEPLOYMENT.md", "DEPLOYMENT.ko.md", "DEPLOYMENT.ja.md"):
-        text = (DEPLOY_DIR / name).read_text(encoding="utf-8")
+        text = deploy_docs(name)
         assert "-alb" in text, f"{name} must say the ALB is named <stack-name>-alb"
         assert "cannot be longer than '32' characters" in text, (
             f"{name} must quote the actual ALB failure text so an operator can match "
@@ -1769,13 +1771,13 @@ def test_g18_docs_describe_the_verify_fallback_instead_of_a_single_call() -> Non
     described = {
         # path: (the block's anchor, the word for the fallback, the single-call claim
         # with all whitespace removed)
-        _REPO_ROOT / "deploy" / "DEPLOYMENT.md": (
+        _REPO_ROOT / "deploy" / "REFERENCE.md": (
             "**Verify AI access** preflight", "fallback", "oneminimalcall"
         ),
-        _REPO_ROOT / "deploy" / "DEPLOYMENT.ko.md": (
+        _REPO_ROOT / "deploy" / "REFERENCE.ko.md": (
             "**Verify AI access** 사전 점검", "fallback", "호출을한번보내"
         ),
-        _REPO_ROOT / "deploy" / "DEPLOYMENT.ja.md": (
+        _REPO_ROOT / "deploy" / "REFERENCE.ja.md": (
             "**Verify AI access** プリフライト", "フォールバック", "呼び出しを1回行"
         ),
         _MANUAL_02["en"]: (

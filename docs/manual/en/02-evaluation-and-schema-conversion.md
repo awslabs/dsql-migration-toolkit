@@ -831,7 +831,7 @@ metadata, never Full Load or CDC row data.
    `bedrock:InvokeModelWithResponseStream` on the chosen model (default
    `global.anthropic.claude-sonnet-5`). On the AWS-hosted deployment the stack must enable
    it too: see
-   [Enable AI-assisted conversion (optional)](../../../deploy/DEPLOYMENT.md#enable-ai-assisted-conversion-optional).
+   [Enable AI-assisted conversion (optional)](../../../deploy/REFERENCE.md#enable-ai-assisted-conversion-optional).
    Each call adds Bedrock cost and some latency.
 2. Use the **Verify AI access** preflight — a non-blocking check that calls the configured
    model with these credentials (a valid AWS profile alone does **not** guarantee

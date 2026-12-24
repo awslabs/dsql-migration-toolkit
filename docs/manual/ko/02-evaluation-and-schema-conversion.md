@@ -772,7 +772,7 @@ AI 어시스트는 결정론적 변환을 대체하지 않고(AI를 꺼도 워�
    `global.anthropic.claude-sonnet-5`)에 대한 `bedrock:InvokeModel`과
    `bedrock:InvokeModelWithResponseStream`이 필요합니다. AWS에 호스팅한 배포에서는 스택도 이를 켜야
    합니다:
-   [Enable AI-assisted conversion (optional)](../../../deploy/DEPLOYMENT.md#enable-ai-assisted-conversion-optional)을
+   [Enable AI-assisted conversion (optional)](../../../deploy/REFERENCE.md#enable-ai-assisted-conversion-optional)을
    참고하세요. 호출마다 Bedrock 비용과 약간의 지연이 추가됩니다.
 2. **Verify AI access** 사전 점검(preflight)을 사용하세요. 이 자격증명으로 설정된 모델을 호출해 보는
    비차단 점검입니다(유효한 AWS 프로필만으로는 `bedrock:InvokeModel`이 **보장되지 않음**). Bedrock이

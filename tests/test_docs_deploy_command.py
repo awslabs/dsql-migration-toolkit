@@ -20,6 +20,7 @@ import pytest
 from dsql_migrator.cli.deploy import merge_options, read_config
 from dsql_migrator.cli.main import build_parser
 from dsql_migrator.core.app_deploy import APP_STACKS, EC2, FARGATE, load_template
+from tests._deploy_docs import deploy_docs
 
 _ROOT = Path(__file__).resolve().parents[1]
 _GUIDES = ["deploy/DEPLOYMENT.md", "deploy/DEPLOYMENT.ko.md", "deploy/DEPLOYMENT.ja.md"]
@@ -33,9 +34,16 @@ _FENCE = re.compile(r"^```(\w*)\n(.*?)^```", re.M | re.S)
 _OPTION = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]*")
 
 
+def _read(name: str) -> str:
+    """A guide comes with its reference: either may name an option of the command."""
+    if name in _GUIDES:
+        return deploy_docs(name.removeprefix("deploy/"))
+    return (_ROOT / name).read_text(encoding="utf-8")
+
+
 def _text(name: str) -> str:
     """The document without quote prefixes, so a block inside a callout reads like any other."""
-    return re.sub(r"(?m)^ {0,3}> ?", "", (_ROOT / name).read_text(encoding="utf-8"))
+    return re.sub(r"(?m)^ {0,3}> ?", "", _read(name))
 
 
 def _options(command: str) -> set[str]:

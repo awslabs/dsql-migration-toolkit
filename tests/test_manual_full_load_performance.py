@@ -31,8 +31,8 @@ _P03 = "03-full-load.md"
 _P07 = "07-performance-and-tuning.md"
 _P11 = "11-customer-faq.md"
 _P12 = "12-performance-test-results.md"
-_README = {  # the environment-variable table moved from the README to the deployment guide
-    "en": "deploy/DEPLOYMENT.md", "ko": "deploy/DEPLOYMENT.ko.md", "ja": "deploy/DEPLOYMENT.ja.md"}
+_README = {  # the environment-variable table is in the deployment reference
+    "en": "deploy/REFERENCE.md", "ko": "deploy/REFERENCE.ko.md", "ja": "deploy/REFERENCE.ja.md"}
 
 
 def _row(text: str, key: str) -> str:
@@ -188,9 +188,9 @@ _Q10_FACTS = {
            "されます"),
 }
 _ENV_REFERENCE = {
-    "en": "(../../../deploy/DEPLOYMENT.md#environment-variables)",
-    "ko": "(../../../deploy/DEPLOYMENT.ko.md#환경-변수)",
-    "ja": "(../../../deploy/DEPLOYMENT.ja.md#環境変数)",
+    "en": "(../../../deploy/REFERENCE.md#environment-variables)",
+    "ko": "(../../../deploy/REFERENCE.ko.md#환경-변수)",
+    "ja": "(../../../deploy/REFERENCE.ja.md#環境変数)",
 }
 _DEFAULT = {"en": "default", "ko": "기본", "ja": "デフォルト"}
 

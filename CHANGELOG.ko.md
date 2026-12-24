@@ -550,7 +550,7 @@ Schema Conversion에서 생성된 테이블과 뷰의 변환 리포트를 내려
 
 ### 문서
 
-- **배포 가이드의 [보안 노트](deploy/DEPLOYMENT.ko.md#보안-노트) 중 *관리형 버킷 소유권*에 IAM 조건이 추가되었습니다**(영어, 한국어, 일본어).
+- **배포 가이드의 [보안 노트](deploy/REFERENCE.ko.md#보안-노트) 중 *관리형 버킷 소유권*에 IAM 조건이 추가되었습니다**(영어, 한국어, 일본어).
 
 ### 업그레이드 참고
 
@@ -591,9 +591,9 @@ Schema Conversion에서 생성된 테이블과 뷰의 변환 리포트를 내려
 
 ### 업그레이드 참고
 
-- **업데이트하기 전에, 도구를 사용한 각 리전에서 관리형 버킷과 `mysql-dsql-migrator-templates-<account>-<region>`에 대해 `aws s3api head-bucket --bucket <name> --expected-bucket-owner <account>`를 실행하세요.** 403은 다른 계정이 그 버킷을 소유한다는 뜻이고 200이나 404만으로는 안전하다고 할 수 없을 수 있으니, 안전하다고 확인할 수 없는 버킷에서 온 것은 신뢰하지 말고 [*이 계정에서 이전 버전을 실행했다면?*](deploy/DEPLOYMENT.ko.md#보안-노트)을 따르세요.
+- **업데이트하기 전에, 도구를 사용한 각 리전에서 관리형 버킷과 `mysql-dsql-migrator-templates-<account>-<region>`에 대해 `aws s3api head-bucket --bucket <name> --expected-bucket-owner <account>`를 실행하세요.** 403은 다른 계정이 그 버킷을 소유한다는 뜻이고 200이나 404만으로는 안전하다고 할 수 없을 수 있으니, 안전하다고 확인할 수 없는 버킷에서 온 것은 신뢰하지 말고 [*이 계정에서 이전 버전을 실행했다면?*](deploy/REFERENCE.ko.md#보안-노트)을 따르세요.
 - **앱 스택(ECS Fargate): 0.1.587 이미지로 이미지만 업데이트하며(`ContainerImageUri` 설정), IAM 변경은 없습니다.** VPC 엔드포인트를 통해서만 AWS에 접근하는 태스크에는 이제 `sts` 엔드포인트가 필요하고, 실행 중인 작업은 먼저 끝내거나 멈추세요.
-- **단일 EC2 호스트: 이 릴리스로 시작한 호스트만 수정을 받습니다.** 가이드의 [단일 EC2 호스트 노트](deploy/DEPLOYMENT.ko.md#3-배포)대로 새 스택(비어 있는 상태 볼륨으로 시작)을 배포하고, 확인으로 안전하다고 할 수 없는 버킷에서 `SourceMode=s3`로 시작한 호스트는 신뢰하지 마세요.
+- **단일 EC2 호스트: 이 릴리스로 시작한 호스트만 수정을 받습니다.** 가이드의 [단일 EC2 호스트 노트](deploy/REFERENCE.ko.md#업데이트가-호스트에서-바꾸는-것)대로 새 스택(비어 있는 상태 볼륨으로 시작)을 배포하고, 확인으로 안전하다고 할 수 없는 버킷에서 `SourceMode=s3`로 시작한 호스트는 신뢰하지 마세요.
 - **CDC 인프라: 다시 배포할 것은 없습니다(싱크 플러그인은 여전히 v56).** 다만 확인으로 안전하다고 할 수 없는 CDC 인프라는 다시 배포하고, 되돌리면 이 문제가 다시 생기므로 v0.1.586 이하로는 되돌리지 마세요.
 - **`dsql_migrator.core`에서 제거된 것:** `AiAssessment*` 클래스, `AssessmentStrategist`의 `generate`, `try_generate`, `*_object_guidance`, `build_assessment_prompt`, `build_object_guidance_prompt`, `build_cutover_chat_system`, `load_ai_assist_config`, `MAX_SUGGESTION_CHARS`, `ENV_BEDROCK_*`, `render_html_report`의 `ai_report`. `s3_provision.upload_plugin`은 이제 `expected_owner`가 필요합니다.
 
@@ -736,7 +736,7 @@ Fargate 성능 측정 스크립트가 더 이상 소스 비밀번호를 태스�
 ### 보안
 
 - **`deploy/run_measure_on_fargate.sh`가 더 이상 소스 비밀번호를 측정 태스크에 보내지 않습니다.** 이 스크립트는 `DB_PASSWORD`를 명령줄에 올려 실행 중에 다른 로컬 사용자가 `ps`로 읽을 수 있었고, 태스크의 RunTask 오버라이드에도 넣어 태스크를 조회할 수 있는 누구나 읽을 수 있었습니다. 이제 태스크가 소스 자격 증명을 Secrets Manager에서 직접 읽습니다: `DB_SECRET_ID`를 앱의 태스크 역할이 읽을 수 있는 RDS 형식 시크릿(`username`, `password`), 예를 들어 `mysql-dsql-migrator/cdc/*` 시크릿으로 지정하세요. 지정하지 않으면 스택의 `SourceSecretArn`이 쓰이고, 둘 다 없으면 스크립트는 태스크를 시작하기 전에 오류로 멈춥니다. `DB_USER`의 기본값은 이제 시크릿의 사용자 이름입니다. `scripts/measure_performance.py`도 `DB_PASSWORD`가 없으면 같은 방식으로 `DB_SECRET_ID`를 읽으므로, `.env`로 하는 로컬 실행은 그대로입니다. 이전 버전에 넘긴 비밀번호는 그 태스크의 오버라이드와 셸 히스토리에 남아 있으니, 둘 중 하나라도 공유되었다면 비밀번호를 바꾸세요. 새 명령은 [12장](docs/manual/ko/12-performance-test-results.md#측정-재현)에 있습니다.
-- **단일 EC2 호스트 가이드의 내 PC 시크릿 교체가 새 쿠키 서명 시크릿을 `aws secretsmanager put-secret-value --secret-string file:///dev/stdin`으로 파이프합니다.** v0.1.579의 명령은 그 값을 put-secret-value의 명령줄에 올려, 실행 중에 그 PC의 다른 프로그램(Linux에서는 `ps`로 모든 로컬 사용자의 것)이 읽을 수 있었습니다. 혼자 쓰는 PC나 AWS CloudShell에서 교체했다면 다른 사용자에게 노출되지 않았고, 공유 PC에서 교체했다면 새 명령으로 다시 교체하세요([배포 가이드](deploy/DEPLOYMENT.ko.md#3-배포), 영어·한국어·일본어). 호스트 쪽 명령은 그대로입니다.
+- **단일 EC2 호스트 가이드의 내 PC 시크릿 교체가 새 쿠키 서명 시크릿을 `aws secretsmanager put-secret-value --secret-string file:///dev/stdin`으로 파이프합니다.** v0.1.579의 명령은 그 값을 put-secret-value의 명령줄에 올려, 실행 중에 그 PC의 다른 프로그램(Linux에서는 `ps`로 모든 로컬 사용자의 것)이 읽을 수 있었습니다. 혼자 쓰는 PC나 AWS CloudShell에서 교체했다면 다른 사용자에게 노출되지 않았고, 공유 PC에서 교체했다면 새 명령으로 다시 교체하세요([배포 가이드](deploy/REFERENCE.ko.md#업데이트가-호스트에서-바꾸는-것), 영어·한국어·일본어). 호스트 쪽 명령은 그대로입니다.
 
 ### 수정
 
@@ -754,7 +754,7 @@ Fargate 성능 측정 스크립트가 더 이상 소스 비밀번호를 태스�
 ### 보안
 
 - **단일 EC2 호스트(ECS Fargate는 해당 없음)에서 시작 스크립트가 더 이상 UI의 쿠키 서명 시크릿을 모든 로컬 사용자가 읽을 수 있는 로그에 쓰지 않습니다.** 그 로그를 읽은 사람은 시크릿이 바뀔 때까지 UI 세션 쿠키를 위조할 수 있습니다.
-- **이전에 시작한 호스트에는 유출이 그대로 남습니다: 가이드의 [단일 EC2 호스트 배포 절](deploy/DEPLOYMENT.ko.md#3-배포)을 따라 로그에서 시크릿을 지우고, 진행 중인 마이그레이션이 없을 때 시크릿을 교체하세요.** 교체하면 모든 UI 세션에 저장된 진행 상황이 사라집니다(중단된 Full Load는 재개할 수 없습니다).
+- **이전에 시작한 호스트에는 유출이 그대로 남습니다: 가이드의 [단일 EC2 호스트 배포 절](deploy/REFERENCE.ko.md#업데이트가-호스트에서-바꾸는-것)을 따라 로그에서 시크릿을 지우고, 진행 중인 마이그레이션이 없을 때 시크릿을 교체하세요.** 교체하면 모든 UI 세션에 저장된 진행 상황이 사라집니다(중단된 Full Load는 재개할 수 없습니다).
 
 ### 변경
 
@@ -809,7 +809,7 @@ Full Load가 같은 속도로 동시 진행 배치를 더 적게 두고 MySQL을
 
 ### 문서
 
-- 매뉴얼, README, 배포 가이드가 이 변경을 따르며 영어·한국어·일본어 모두 반영했습니다. 가이드의 [파라미터 레퍼런스](deploy/DEPLOYMENT.ko.md#파라미터-레퍼런스)는 이제 큰 `TEXT`/`BLOB` 값이나 병렬도를 올릴 때 `ContainerMemory`를 8192 MiB 이상으로 권장합니다.
+- 매뉴얼, README, 배포 가이드가 이 변경을 따르며 영어·한국어·일본어 모두 반영했습니다. 가이드의 [파라미터 레퍼런스](deploy/REFERENCE.ko.md#파라미터-레퍼런스)는 이제 큰 `TEXT`/`BLOB` 값이나 병렬도를 올릴 때 `ContainerMemory`를 8192 MiB 이상으로 권장합니다.
 
 ### 업그레이드 참고
 

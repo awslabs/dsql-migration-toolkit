@@ -133,7 +133,7 @@ Full Load と Validation の環境変数は、タスク定義のコンテナ `en
 - **ホストによって差があります。** Fargate はタスクを CPU の異なるホストに配置するため、同じ MySQL のロードがタスクによって最大約 1.8 倍速く動きました: 変更の効果は複数回の実行で判断してください。
 - **メモリ。** `ContainerMemory` を超えるとカーネルがタスクを OOM-kill し、アプリの終了ログはありません (CloudWatch のスパイクと ELB タイムアウトのみ)。広い行 (大きな `TEXT`/`BLOB` 値) がバッチを約 8 MiB の上限まで満たすため、デフォルトの `512` CPU / `1024` MiB は同時にソース書き込みがある実運用ロードで OOM-kill された事例があります。アプリはメモリの high-water と上限の約 80% の圧迫警告をログ (タスクが死んでも残るアクティビティログを含む) に残すので、根拠を見て適切なサイズを決められます。
 
-どちらを上げる場合も再デプロイが必要です。Fargate はタスクのメモリを自動スケールしません。CPU↔メモリの完全な組み合わせ表は [DEPLOYMENT.ja.md → タスクのサイジング](../../../deploy/DEPLOYMENT.ja.md#タスクのサイジング--containercpu--containermemory) を参照してください。
+どちらを上げる場合も再デプロイが必要です。Fargate はタスクのメモリを自動スケールしません。CPU↔メモリの完全な組み合わせ表は [DEPLOYMENT.ja.md → タスクのサイジング](../../../deploy/REFERENCE.ja.md#タスクのサイジング--containercpu--containermemory) を参照してください。
 
 > **ローカル実行** も同じ環境変数を読み取ります — `dsql-migration-toolkit ui` を起動するシェルで export してください。アプリはこれらの値を `.env` からは読みません。`.env` は **Connect** 画面の事前入力にしか使われません。
 

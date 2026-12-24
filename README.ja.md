@@ -44,7 +44,7 @@ Amazon RDS / Aurora の **MySQL** または **PostgreSQL** を、分散型の Po
   クエリプランのメタデータのみを使用します。
 
 > [AWS の全体図](docs/images/architecture-aws.png) ·
-> [使用する AWS サービス](deploy/DEPLOYMENT.ja.md#使用する-aws-サービス)
+> [使用する AWS サービス](deploy/REFERENCE.ja.md#使用する-aws-サービス)
 
 ## クイックスタート
 
@@ -103,7 +103,7 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<R
 
 - [**ユーザーマニュアル**](docs/manual/ja/README.md): 各ステップの手順、性能の実測結果、制限事項、FAQ
 - [**デプロイガイド**](deploy/DEPLOYMENT.ja.md): パラメータ、Cognito、AI アシスト、削除、
-  [環境変数](deploy/DEPLOYMENT.ja.md#環境変数)
+  [環境変数](deploy/REFERENCE.ja.md#環境変数)
 - [**変更履歴**](CHANGELOG.ja.md)
 
 ## ライセンス

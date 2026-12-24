@@ -34,6 +34,8 @@ import pytest
 
 from dsql_migrator.core.cdc import CDC_STACK_NAME_LEGACY_PREFIX, CDC_STACK_NAME_PREFIX
 
+from tests._deploy_docs import deploy_docs
+
 _REPO = Path(__file__).resolve().parents[1]
 _GUIDES = ("DEPLOYMENT.md", "DEPLOYMENT.ko.md", "DEPLOYMENT.ja.md")
 _TEARDOWN = _REPO / "deploy" / "teardown.sh"
@@ -76,7 +78,7 @@ _OLD_NAME = re.compile(r"(?<![-/\w])mysql-dsql-migrator(?:-ec2)?(?![-/:\w])", re
 
 
 def _guide(name: str) -> str:
-    return (_REPO / "deploy" / name).read_text(encoding="utf-8")
+    return deploy_docs(name)
 
 
 def _flat(text: str) -> str:
@@ -137,6 +139,22 @@ def test_every_teardown_sh_call_names_its_stack(name: str) -> None:
     assert any(line.startswith("DELETE_ECR=true ") for line in calls), name
 
 
+_TEARDOWN_BY_HAND = {
+    "DEPLOYMENT.md": "## Remove everything, by hand",
+    "DEPLOYMENT.ko.md": "## 모두 직접 제거하기",
+    "DEPLOYMENT.ja.md": "## すべてを手動で削除する",
+}
+_EC2_TEARDOWN = {
+    "DEPLOYMENT.md": "### Teardown by hand",
+    "DEPLOYMENT.ko.md": "### 직접 정리하기",
+    "DEPLOYMENT.ja.md": "### 手動での削除",
+}
+_UPDATE = {
+    "DEPLOYMENT.md": "### Update to a new image version",
+    "DEPLOYMENT.ko.md": "### 새 이미지 버전으로 업데이트",
+    "DEPLOYMENT.ja.md": "### 新しいイメージバージョンへの更新",
+}
+
 # What the guide says teardown.sh does for a name no stack in the Region has, flattened.
 _TEARDOWN_MISSING = {
     "DEPLOYMENT.md": (
@@ -158,7 +176,7 @@ _TEARDOWN_MISSING = {
 def test_the_guide_says_teardown_keeps_the_repo_for_a_name_no_stack_had(name: str) -> None:
     # FAILS WITHOUT THE FIX: the guide said DELETE_ECR=true removed the ECR repo for any name
     # no stack had -- a wrong name for a stack still running from it included.
-    teardown = _flat(_section(_guide(name), "### Teardown"))
+    teardown = _flat(_section(_guide(name), _TEARDOWN_BY_HAND[name]))
     assert _TEARDOWN_MISSING[name] in teardown, name
 
 
@@ -170,17 +188,13 @@ def test_the_guide_says_an_earlier_stack_keeps_its_name(name: str) -> None:
     flat = _flat(text)
     assert _CANNOT_RENAME[name] in _NOTE[name] and f"`{_OLD_APP}`" in _NOTE[name]
     assert f"`{_OLD_EC2}`" in _NOTE[name]
-    # Under the stack-name rule, before the image update, and in both teardowns.
-    assert flat.count(_NOTE[name]) == 4, name
+    # Under the stack-name rule (by hand) and in the guide's update section.
+    assert flat.count(_NOTE[name]) == 2, name
     rule = re.search(r"`<[^>`]+>-alb`", text)
     assert rule is not None, name
     after_rule = text[rule.end():text.index("export TEMPLATE_BUCKET=", rule.end())]
     assert _NOTE[name] in _flat(after_rule), name
-    update = text.index("--parameter-overrides ContainerImageUri=$IMAGE_URI")
-    heading = [m.group(0) for m in re.finditer(r"^### .*$", text[:update], re.M)][-1]
-    assert _NOTE[name] in _flat(_section(text, heading)), (name, heading)
-    for heading in ("### Teardown", "### 6. Teardown"):
-        assert _NOTE[name] in _flat(_section(text, heading)), (name, heading)
+    assert _NOTE[name] in _flat(_section(text, _UPDATE[name])), name
 
 
 @pytest.mark.parametrize("name", _GUIDES)
@@ -416,7 +430,7 @@ def test_teardown_stops_when_it_cannot_read_the_stack(tmp_path: Path, delete_ecr
 def _ec2_teardown_block(name: str) -> str:
     """The guide's fenced bash block that deletes the EC2 host stack."""
     (block,) = [
-        block for block in _FENCED_BASH.findall(_section(_guide(name), "### 6. Teardown"))
+        block for block in _FENCED_BASH.findall(_section(_guide(name), _EC2_TEARDOWN[name]))
         if "stack-delete-complete" in block
     ]
     return block
