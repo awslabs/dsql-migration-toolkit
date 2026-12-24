@@ -857,7 +857,21 @@ _INTEGER_ARGUMENTS: "dict[type, tuple[str, ...]]" = {
     exp.Trunc: ("decimals",),
     exp.Chr: ("expressions",),
     exp.StrPosition: ("position",),
+    exp.TimeFromParts: ("hour", "min"),
+    exp.RegexpInstr: ("position", "occurrence", "option"),
+    exp.RegexpReplace: ("position", "occurrence"),
 }
+
+
+def _integer_arguments(node: exp.Expression) -> "list[exp.Expression]":
+    """The arguments of ``node`` Aurora DSQL takes as an integer only."""
+    if isinstance(node, exp.Anonymous):  # sqlglot has no node for it
+        return node.expressions[2:4] if node.name.upper() == "REGEXP_SUBSTR" else []
+    held = [node.args.get(key) for key in _INTEGER_ARGUMENTS.get(type(node), ())]
+    held = [value for arg in held for value in (arg if isinstance(arg, list) else [arg])]
+    return [value for value in held if isinstance(value, exp.Expression)]
+
+
 # The values Aurora DSQL never computes as a boolean, each 0 where MySQL's is (a shift as
 # _BITWISE says): arithmetic, the bit operators, the numeric functions and aggregates. Not
 # MIN / MAX: of their argument's type (MAX(name) a string), a number only when it is one.
@@ -3032,6 +3046,13 @@ def _rewrite_mysql_calls(
     # type Aurora DSQL computes it in, and whether its top bit is set (:func:`top_bit`).
     bits: dict = {}
 
+    def int_shift(node: exp.Expression) -> bool:
+        """Whether a shift is of two literals, its result an integer Aurora DSQL computes too."""
+        left, count = _integer_literal(node.this), _integer_literal(node.expression)
+        if left is None or count is None or not (0 <= left < 1 << 31 and 0 <= count < 32):
+            return False
+        return isinstance(node, exp.BitwiseRightShift) or left << count < 1 << 31
+
     @bounded
     def bit_type(node: Optional[exp.Expression]) -> Optional[str]:
         """The type Aurora DSQL computes a value in, as its bit operators tell them apart:
@@ -3058,8 +3079,11 @@ def _rewrite_mysql_calls(
             return "int" if value < 1 << 31 else "bigint" if value < 1 << 63 else "numeric"
         if isinstance(node, exp.Literal) and node.is_string and re.fullmatch(r"-?\d{1,9}", node.name):
             return "int"  # '5' & 1: Aurora DSQL reads the literal as the integer
-        if isinstance(node, _BITWISE):
-            return widest([node.this] if isinstance(node, (exp.BitwiseNot, *_SHIFTS)) else [node.this, node.expression])
+        if isinstance(node, _BITWISE):  # as it will be written
+            if isinstance(node, _SHIFTS):
+                return "int" if int_shift(node) else "bigint"
+            computed = widest([node.this] if isinstance(node, exp.BitwiseNot) else [node.this, node.expression])
+            return "bigint" if computed == "numeric" else computed
         kind = kind_of(node)
         if kind == "decimal":
             return "numeric"
@@ -3069,9 +3093,11 @@ def _rewrite_mysql_calls(
             return "numeric" if kind in _NUMERIC_KINDS else None  # whole, in a type without bits
         if kind in _FLOAT_KINDS or isinstance(node, (exp.Div, exp.Pow, exp.Sqrt, exp.Exp, exp.Ln, exp.Log)):
             return "double"
-        if kind != "integer":
-            return "other" if kind is not None and kind != "boolean" else None
+        if kind not in ("integer", None):
+            return "other" if kind != "boolean" else None
         if isinstance(node, exp.Column):
+            if kind is None:
+                return None
             declared = ((column_type(node) if column_type is not None else None) or "").strip().lower()
             size = re.match(r"bit\s*\(\s*(\d+)", declared)
             if size is not None:
@@ -3092,7 +3118,10 @@ def _rewrite_mysql_calls(
             operators, start = chain(node, _CHAINED)
             return widest([start, *(operator.expression for operator in operators)])
         if isinstance(node, exp.Subquery):
-            return bit_type(_scalar_projection(node))
+            branches = _output_queries(node.this) if isinstance(node.this, exp.Query) else []
+            if not branches or any(len(branch.expressions) != 1 for branch in branches):
+                return None
+            return widest([branch.expressions[0].unalias() for branch in branches])
         if isinstance(node, (exp.Coalesce, exp.Greatest, exp.Least)):
             return widest([node.this, *node.expressions])
         if isinstance(node, exp.Nullif):
@@ -3101,7 +3130,7 @@ def _rewrite_mysql_calls(
             return widest([node.args.get("true"), node.args.get("false")])
         if isinstance(node, exp.Case):
             return widest([b.args.get("true") for b in node.args.get("ifs") or ()] + [node.args.get("default")])
-        return "int"
+        return "int" if kind == "integer" else None
 
     def null_checked(node: exp.Expression) -> exp.Expression:
         """The GREATEST / LEAST inside the NULL check written for it (CASE WHEN a IS NULL OR
@@ -3443,6 +3472,8 @@ def _rewrite_mysql_calls(
             return f"{kind}({precision})" if precision else kind
         if kind == "integer":  # of the width Aurora DSQL computes it with
             return {"int": "int", "numeric": "bigint unsigned"}.get(bit_type(node) or "", "bigint")
+        if kind is None and bit_type(node) in ("int", "bigint"):  # of a bit operator's result
+            return bit_type(node)
         return _KIND_TYPES.get(kind or "")
 
     def zero_steps(document: exp.Expression) -> int:
@@ -5768,9 +5799,8 @@ def _rewrite_mysql_calls(
             cleared = exp.BitwiseAnd(this=node.this.copy(), expression=exp.Literal.number(0))
             put_operator(node, cleared)
             return cleared, "bigint", False
-        if left is not None and count is not None and 0 <= left < 1 << 31:
-            if count < 32 and (left << count if moves_left else left) < 1 << 31:
-                return node, "int", False
+        if int_shift(node):
+            return node, "int", False
         sign = top_bit(node.this)
         bit_operand(node.this, widened=True)
         if count is None:
@@ -5800,6 +5830,9 @@ def _rewrite_mysql_calls(
             value = _aggregated(node)
             if value is None:
                 return node, None, False
+            if kind_of(value) == "boolean" or isinstance(value, exp.Boolean):  # a TINYINT(1), a comparison
+                as_type(value, "INT")
+                return node, "int", False
             sign = top_bit(value)
             bit_operand(value)
             return node, bit_type(_aggregated(node)), sign
@@ -5826,15 +5859,22 @@ def _rewrite_mysql_calls(
             held, parent = standing(node)
             if parent is None or isinstance(parent, _SHIFTS) and held is parent.expression:
                 return False
-            if held.arg_key in _INTEGER_ARGUMENTS.get(type(parent), ()) or id(held) in integer_outputs:
+            if id(held) in integer_outputs or any(held is value for value in _integer_arguments(parent)):
                 return True
+            if isinstance(parent, exp.Select) and isinstance(parent.parent, exp.Subquery):
+                node = parent.parent  # a scalar subquery's value
+                if _scalar_projection(node) is not held:
+                    return False
+                continue
             if isinstance(parent, (exp.Add, exp.Sub)) and held is parent.expression and kind_of(parent.this) == "date":
                 return True
             branch = isinstance(parent, exp.If) and held.arg_key in ("true", "false") or (
                 isinstance(parent, exp.Case) and held.arg_key in ("ifs", "default")
             )
             if not branch and not isinstance(
-                parent, (exp.Add, exp.Sub, exp.Mul, exp.Mod, exp.Neg, exp.Abs, exp.Coalesce, *_BITWISE)
+                parent,
+                (exp.Add, exp.Sub, exp.Mul, exp.Mod, exp.Neg, exp.Abs, exp.Coalesce, exp.Greatest, exp.Least,
+                 exp.Nullif, exp.Min, exp.Max, *_BITWISE),
             ):
                 return False
             node = parent
@@ -5893,6 +5933,11 @@ def _rewrite_mysql_calls(
                 issue(_unsigned_bits_note(_shown_value(node)))
             if kind == "bigint" and not isinstance(standing(node)[1], _BITWISE) and takes_integer(node):
                 as_type(node, "INT")
+    # A bigint where Aurora DSQL takes only an integer: a derived table's shift, a BIGINT column.
+    for call in nodes(*_INTEGER_ARGUMENTS, exp.Anonymous):
+        for value in _integer_arguments(call):
+            if not isinstance(value, exp.Literal) and bit_type(value) == "bigint":
+                as_type(value, "INT")
 
     def rounded_as(slot: exp.Expression, value: exp.Expression) -> Optional[str]:
         """Where MySQL 5.7 rounds a fraction tested in ``slot``: ``"whole"`` -- alone as a

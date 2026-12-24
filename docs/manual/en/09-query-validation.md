@@ -75,13 +75,15 @@ is put in parentheses, or cast to an integer where the other operand is a number
 (`x = y < z` becomes `CAST(x = y AS INT) < z` once Evaluation has read the columns' types).
 Before that, a comparison beside a value of unknown type is flagged.
 Bit operators are computed over 64 bits, as on MySQL: `1 << 40` becomes
-`CAST(1 AS BIGINT) << 40`, and a `BIGINT UNSIGNED` or fractional operand is cast to `BIGINT`.
+`CAST(1 AS BIGINT) << 40`, a `BIGINT UNSIGNED` or `DECIMAL` operand is cast to `BIGINT`, and a
+`FLOAT` or `DOUBLE` one is flagged.
 Aurora DSQL's `BIGINT` is signed, so a result with its top bit set is negative there (`~0` is
 18446744073709551615 on MySQL, -1 on Aurora DSQL): `~` and a negative operand are flagged with
 the expression that gives MySQL's number. Check these yourself, since they depend on the data
 and are not flagged: a column that holds negative numbers under `|`, `^` or `>>`, a shift that
-moves a column's value into the top bit, and a shift count from a column that can be 64 or
-more. A MySQL bit-value or hexadecimal literal (`b'101'`, `x'1F'`, `0x1F`) becomes a bit
+moves a column's value into the top bit, a shift count from a column that can be 64 or more,
+and a `BIGINT UNSIGNED` or `DECIMAL` column that holds 9223372036854775808 or more, where the
+statement fails with an out-of-range error. A MySQL bit-value or hexadecimal literal (`b'101'`, `x'1F'`, `0x1F`) becomes a bit
 string, which Aurora DSQL refuses, so it is flagged with the number or the `bytea` string to
 write instead. `REGEXP_LIKE(s, p, 'i')` becomes `s ~* p`, which ignores case for the letters A to
 Z only: a pattern with any other letter is flagged, and a value MySQL matches by folding another

@@ -20,6 +20,7 @@ _CH2 = "02-evaluation-and-schema-conversion.md"
 _FACTS = [
     (_CH9, ("MySQL 5.7", "`WHERE v`", "0.4", "Evaluation")),
     (_CH9, ("`CREATE PROCEDURE`", "`CREATE EVENT`", "PL/pgSQL")),
+    (_CH9, ("`BIGINT UNSIGNED`", "`DECIMAL`", "`FLOAT`", "`DOUBLE`", "9223372036854775808")),
     (_CH9, ("`REGEXP_LIKE(s, p, 'i')`", "`s ~* p`", "`Straße`", "`strasse`")),
     (_CH2, ("CI_COLLATION", "`RLIKE`", "`REGEXP_REPLACE`", "`REGEXP_LIKE`")),
 ]
@@ -34,6 +35,19 @@ def _paragraphs(lang: str, chapter: str) -> "list[str]":
 @pytest.mark.parametrize(("chapter", "tokens"), _FACTS, ids=[t[0] for _c, t in _FACTS])
 def test_the_manual_names_the_fact(lang: str, chapter: str, tokens: "tuple[str, ...]") -> None:
     assert any(all(token in block for token in tokens) for block in _paragraphs(lang, chapter)), (lang, tokens)
+
+
+def test_a_bit_operators_operand_is_cast_or_flagged_by_its_type() -> None:
+    columns = [("shop.t", [("u", "bigint unsigned"), ("d", "decimal(20,0)"), ("r", "float"), ("f", "double")])]
+    converter = QueryConverter(column_types=columns)
+    for name in ("u", "d"):
+        result = converter.convert(f"SELECT {name} & 1 FROM t")
+        assert result.converted_sql == f"SELECT CAST({name} AS BIGINT) & 1 FROM t"
+        assert result.classification is Classification.AUTO
+    for name in ("r", "f"):
+        result = converter.convert(f"SELECT {name} & 1 FROM t")
+        assert result.converted_sql == f"SELECT {name} & 1 FROM t"
+        assert result.classification is Classification.MANUAL
 
 
 def test_a_mysql_57_fraction_is_flagged_and_an_80_one_is_not() -> None:

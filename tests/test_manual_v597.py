@@ -442,12 +442,14 @@ _SENTENCES_9_1 = {
     },
     "sixty_four_bits": {
         "en": "Bit operators are computed over 64 bits, as on MySQL: `1 << 40` becomes `CAST(1 AS "
-        "BIGINT) << 40`, and a `BIGINT UNSIGNED` or fractional operand is cast to `BIGINT`.",
+        "BIGINT) << 40`, a `BIGINT UNSIGNED` or `DECIMAL` operand is cast to `BIGINT`, and a `FLOAT` "
+        "or `DOUBLE` one is flagged.",
         "ko": "비트 연산은 MySQL처럼 64비트로 계산되도록 씁니다: `1 << 40`은 `CAST(1 AS BIGINT) << 40`이 "
-        "되고, `BIGINT UNSIGNED`나 소수 피연산자는 `BIGINT`로 캐스트합니다.",
+        "되고, `BIGINT UNSIGNED`나 `DECIMAL` 피연산자는 `BIGINT`로 캐스트하며, `FLOAT`이나 `DOUBLE` "
+        "피연산자는 표시합니다.",
         "ja": "ビット演算は MySQL と同じく 64 ビットで計算するように書きます: `1 << 40` は "
-        "`CAST(1 AS BIGINT) << 40` になり、`BIGINT UNSIGNED` や小数のオペランドは `BIGINT` に"
-        "キャストされます。",
+        "`CAST(1 AS BIGINT) << 40` になり、`BIGINT UNSIGNED` や `DECIMAL` のオペランドは "
+        "`BIGINT` にキャストされ、`FLOAT` や `DOUBLE` のオペランドにはフラグが付きます。",
     },
     "unsigned": {
         "en": "Aurora DSQL's `BIGINT` is signed, so a result with its top bit set is negative "

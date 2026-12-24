@@ -4,6 +4,8 @@ Each expected value was compared with MySQL 8.0 and PostgreSQL 16 on the same ro
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from dsql_migrator.core.models import Classification
@@ -77,6 +79,12 @@ def test_a_shift_is_computed_over_64_bits(expression: str, written: str) -> None
         ("REPEAT(c, i << 1)", "REPEAT(c, CAST(CAST(i AS BIGINT) << 1 AS INT))"),
         ("SPACE(i << 1)", "REPEAT(' ', CAST(CAST(i AS BIGINT) << 1 AS INT))"),
         ("ROUND(d, i << 1)", "ROUND(d, CAST(CAST(i AS BIGINT) << 1 AS INT))"),
+        (
+            "LOCATE('c', 'abcabc', (i >> 1 & 3) + 1)",
+            "CASE WHEN POSITION('c' IN SUBSTRING('abcabc' FROM (CAST((CAST(i AS BIGINT) >> 1) & 3 AS INT)) + 1)) = 0 "
+            "THEN 0 ELSE POSITION('c' IN SUBSTRING('abcabc' FROM (CAST((CAST(i AS BIGINT) >> 1) & 3 AS INT)) + 1)) "
+            "+ (CAST((CAST(i AS BIGINT) >> 1) & 3 AS INT)) + 1 - 1 END",
+        ),
         ("CHAR(i << 1)", "CHR(CAST(CAST(i AS BIGINT) << 1 AS INT))"),
         ("LEFT(c, (i << 1) + 1)", "LEFT(c, (CAST(CAST(i AS BIGINT) << 1 AS INT)) + 1)"),
         ("LEFT(c, (i << 1) & 3)", "LEFT(c, CAST((CAST(i AS BIGINT) << 1) & 3 AS INT))"),
@@ -86,6 +94,107 @@ def test_a_shift_is_computed_over_64_bits(expression: str, written: str) -> None
 )
 def test_an_integer_argument_stays_an_integer(expression: str, written: str) -> None:
     assert _written(expression) == written
+
+
+_I2 = "CAST(CAST(i AS BIGINT) << 1 AS INT)"
+_BIT = "CAST((CAST(i AS BIGINT) >> 1) & 1 AS INT)"
+
+
+@pytest.mark.parametrize(
+    ("expression", "written"),
+    [
+        (
+            "MAKETIME(i >> 12 & 31, i >> 6 & 63, i & 63)",
+            "MAKE_TIME(CAST((CAST(i AS BIGINT) >> 12) & 31 AS INT), "
+            "CAST((CAST(i AS BIGINT) >> 6) & 63 AS INT), i & 63)",
+        ),
+        ("REGEXP_SUBSTR('aca', 'c', (i >> 1 & 1) + 1)", f"REGEXP_SUBSTR('aca', 'c', ({_BIT}) + 1)"),
+        ("REGEXP_SUBSTR('aca', 'c', 1, i << 1)", f"REGEXP_SUBSTR('aca', 'c', 1, {_I2})"),
+        ("REGEXP_INSTR('aca', 'c', i << 1, i << 1, i >> 1 & 1)", f"REGEXP_INSTR('aca', 'c', {_I2}, {_I2}, {_BIT})"),
+        ("REGEXP_REPLACE('aca', 'c', 'x', i << 1, i << 1)", f"REGEXP_REPLACE('aca', 'c', 'x', {_I2}, {_I2})"),
+        ("TRUNCATE(d, i >> 1 & 1)", f"TRUNC(d, {_BIT})"),
+        ("LEFT(c, NULLIF(i << 1, 0))", f"LEFT(c, NULLIF({_I2}, 0))"),
+        ("LEFT(c, MAX(i << 1))", f"LEFT(c, MAX({_I2}))"),
+        ("LEFT(c, (SELECT i << 1))", f"LEFT(c, (SELECT {_I2}))"),
+        # Not through a node the walk passes: the whole argument.
+        ("LEFT(c, MAX(i << 1) OVER ())", "LEFT(c, CAST(MAX(CAST(i AS BIGINT) << 1) OVER () AS INT))"),
+        ("LEFT(c, (SELECT i << 1 AS k))", "LEFT(c, CAST((SELECT CAST(i AS BIGINT) << 1 AS k) AS INT))"),
+        (
+            "LEFT(c, (SELECT i << 1 UNION SELECT 2))",
+            "LEFT(c, CAST((SELECT CAST(i AS BIGINT) << 1 UNION SELECT 2) AS INT))",
+        ),
+        # A bigint without a bit operator fails there just the same (42883).
+        ("LEFT(c, b)", "LEFT(c, CAST(b AS INT))"),
+        ("dt + (i << 1)", f"dt + ({_I2})"),
+        # An int, a literal and an unread type stay as written.
+        ("LEFT(c, i)", "LEFT(c, i)"),
+        ("LEFT(c, LEAST(i & 1, 3))", "LEFT(c, CASE WHEN (i & 1) IS NULL THEN NULL ELSE LEAST(i & 1, 3) END)"),
+        ("SUBSTRING(c, 2, 9223372036854775807)", "SUBSTRING(c FROM 2 FOR 9223372036854775807)"),
+        ("MAKETIME(i, 1, b)", "MAKE_TIME(i, 1, b)"),
+        ("REGEXP_SUBSTR('aca', 'c', i & 1)", "REGEXP_SUBSTR('aca', 'c', i & 1)"),
+    ],
+)
+def test_a_bigint_argument_is_cast_to_the_integer_aurora_dsql_takes(expression: str, written: str) -> None:
+    assert _written(expression) == written
+
+
+@pytest.mark.parametrize("converter", [_CONVERTER, QueryConverter()], ids=["evaluated", "not evaluated"])
+def test_a_shift_reaches_an_integer_argument_through_least_and_a_derived_table(converter: QueryConverter) -> None:
+    for name in ("LEAST", "GREATEST"):
+        assert f"ELSE {name}({_I2}, 3) END)" in _written(f"LEFT(c, {name}(i << 1, 3))", converter=converter)
+    # Beside a column of a type not known, too.
+    assert f"LEAST({_I2}, n)" in _written("LEFT('abc', LEAST(i << 1, n))", converter=QueryConverter())
+    derived = _CONVERTER.convert("SELECT LEFT('abc', x.k) FROM (SELECT u & 1 AS k FROM t) AS x")
+    assert "LEFT('abc', CAST(x.k AS INT))" in derived.converted_sql
+    for value in ("i << 1", "LEAST(i << 1, 3)"):
+        for sql in (
+            f"SELECT LEFT('abc', x.k) FROM (SELECT {value} AS k FROM t) AS x",
+            f"WITH x AS (SELECT {value} AS k FROM t) SELECT LEFT('abc', x.k) FROM x",
+        ):
+            result = converter.convert(sql)
+            assert "LEFT('abc', CAST(x.k AS INT))" in result.converted_sql, result.converted_sql
+            assert result.classification is _AUTO
+
+
+def test_a_view_casts_an_integer_argument_too() -> None:
+    types = (("shop.t", tuple(_COLUMNS)),)
+    for body, written in (
+        ("maketime(((`t`.`i` >> 12) & 31),1,1)", "MAKE_TIME(CAST("),
+        ("left(`t`.`c`,least((`t`.`i` << 1),3))", "LEAST(CAST(CAST("),
+        ("left(`t`.`c`,max((`t`.`i` << 1)))", "MAX(CAST(CAST("),
+        ("regexp_substr('aca','c',(`t`.`i` << 1))", "'c', CAST(CAST("),
+        ("bit_or(`t`.`tb`)", "BIT_OR(CAST("),
+        ("bit_or((`t`.`i` > 1))", "BIT_OR(CAST("),
+    ):
+        sql, untranslated, _formats, issues = _converted_mysql_view(
+            "shop.v", f"select {body} AS `a` from `shop`.`t`", types
+        )
+        # Without the parentheses and line breaks MySQL's stored text and the layout add.
+        assert re.sub(r"[(\s]", "", written) in re.sub(r"[(\s]", "", sql) and "AS INT)" in sql, sql
+        assert untranslated == () and issues == ()
+    sql = _converted_mysql_view(
+        "shop.v", "select left('abc',`x`.`k`) AS `a` from (select (`t`.`i` << 1) AS `k` from `shop`.`t`) `x`", types
+    )[0]
+    assert "LEFT('abc', CAST(" in sql
+
+
+@pytest.mark.parametrize(
+    ("expression", "written"),
+    [
+        ("BIT_OR(tb)", "BIT_OR(CAST(tb AS INT))"),
+        ("BIT_AND(DISTINCT tb)", "BIT_AND(DISTINCT CAST(tb AS INT))"),
+        ("BIT_XOR(i > 1)", "BIT_XOR(CAST(i > 1 AS INT))"),
+        ("BIT_OR(TRUE)", "BIT_OR(CAST(TRUE AS INT))"),
+        ("BIT_OR(i)", "BIT_OR(i)"),
+        ("BIT_OR(tb & 1)", "BIT_OR(CAST(tb AS INT) & 1)"),
+    ],
+)
+def test_a_bit_aggregate_reads_a_boolean_as_an_integer(expression: str, written: str) -> None:
+    assert _written(expression) == written
+
+
+def test_a_negative_value_shifted_by_zero_is_not_masked() -> None:
+    assert _written("-i >> 0", grade=_MANUAL) == "CAST(-i AS BIGINT) >> 0"
 
 
 def test_a_recursive_column_keeps_its_first_selects_type() -> None:

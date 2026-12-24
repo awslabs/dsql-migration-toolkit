@@ -51,6 +51,7 @@ _NOT_ROUNDED = [
     "SELECT CASE WHEN d THEN 1 ELSE 0 END FROM t",
     "SELECT d AND 1 FROM t",
     "SELECT id FROM t WHERE NOT (d AND id = 1)",
+    "SELECT id FROM t WHERE NOT (d XOR 0)",
     "SELECT id FROM t WHERE i",
     "SELECT id FROM t WHERE tb AND i",
     "SELECT id FROM t WHERE 1.5",
