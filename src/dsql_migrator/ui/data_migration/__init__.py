@@ -589,17 +589,18 @@ def build_data_migration_screen(
 
     from dsql_migrator.ui.data_migration._exclusion_dialog import (
         ExclusionDialogContext,
-        _reload_views,
+        _reload_view_drops,
         quarantine_route_block,
         render_exclusion_button_row,
     )
 
-    def _views_dropped_with(tables):
-        """The views a Drop & reload of ``tables`` drops and re-creates with them, as the
-        run's pre-drop selects them from the applied view DDLs (v0.1.601: the Start dialog
-        lists their triggers)."""
+    def _views_dropped_with():
+        """The resolver of the views a Drop & reload drops and re-creates with its tables, as
+        the run's pre-drop selects them from the applied view DDLs; None without the inputs.
+        Taken on the event loop at no pass over the views: the Start dialog's probe resolves
+        it on its thread and lists their triggers (v0.1.601)."""
         inputs_now = _exclusion_resolver()
-        return [] if inputs_now is None else _reload_views(inputs_now, tables)
+        return None if inputs_now is None else _reload_view_drops(inputs_now)
 
     # The rules popup's context (ui/data_migration/_exclusion_dialog.py), built once per
     # screen; the page refresh and the capture hook are set per render.

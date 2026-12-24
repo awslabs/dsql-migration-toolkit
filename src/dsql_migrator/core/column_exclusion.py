@@ -627,6 +627,66 @@ T3 = "T3"  # a view that reads the table
 T4 = "T4"  # column rules on it are inert
 
 
+def view_reads_index(view_ddls: Mapping[str, str]) -> "dict[str, list[str]]":
+    """``{relation: [view, ...]}``: the views (keys of ``view_ddls``) whose body reads each
+    relation, the one pass over every view body that :func:`views_referencing` makes and
+    :func:`views_reading` then follows (so a caller asking for several table sets scans the
+    bodies once).
+
+    Each body's reads, once, and a relation -> views index (a regex per (view, name) pair
+    made a reload over thousands of views stall for minutes). A view reads what its FROM /
+    JOIN names, bound as the target resolves it -- a qualified name that exact relation, a
+    bare one public's -- so a reload of one tenant's table no longer takes every tenant's
+    same-named views. A body the scanner reads no relation from falls back to its words
+    (literals masked), which errs toward selecting a view."""
+    from dsql_migrator.core.sql_text import _mask_sql_literals, _scan_sql_names
+
+    readers_of: dict[str, list[str]] = {}
+    for view_name in sorted(view_ddls):
+        body = _view_body(view_ddls[view_name])
+        relations = _scan_sql_names(body).relations
+        if relations:
+            keys = {
+                f"{(schema if schema is not None else 'public').lower()}.{bare.lower()}"
+                for schema, bare in relations
+            }
+        else:
+            masked = _mask_sql_literals(body).lower()
+            keys = {f"*.{word}" for word in _BODY_WORD_RE.findall(masked)}
+            # A quoted name is one word whatever it holds ("Order Details").
+            keys.update(f"*.{q.replace(chr(34) * 2, chr(34))}" for q in _QUOTED_NAME_RE.findall(masked))
+        for key in keys:
+            readers_of.setdefault(key, []).append(view_name)
+    return readers_of
+
+
+def views_reading(
+    readers_of: "Mapping[str, Sequence[str]]", tables: "Iterable[str]"
+) -> "list[str]":
+    """The views (keys of the :func:`view_reads_index` ``readers_of`` was built from) that a
+    DROP of ``tables`` takes first: each view that reads one of them, then each view that
+    reads a selected view, in that order. Follows the index only: no body is read."""
+
+    def readers(names: "Iterable[str]") -> "set[str]":
+        found: set[str] = set()
+        for name in names:
+            schema, _, bare = name.rpartition(".")
+            bare = bare.lower()
+            found.update(readers_of.get(f"{(schema or 'public').lower()}.{bare}", ()))
+            found.update(readers_of.get(f"*.{bare}", ()))
+        return found
+
+    selected = sorted(readers(tables))
+    chosen = set(selected)
+    frontier = list(selected)
+    while frontier:
+        new = sorted(readers(frontier) - chosen)
+        chosen.update(new)
+        selected.extend(new)
+        frontier = new
+    return selected
+
+
 def views_referencing(
     view_ddls: Mapping[str, str],
     tables: "frozenset[str]",
@@ -652,48 +712,8 @@ def views_referencing(
     if not view_ddls or not tables:
         return []
     from dsql_migrator.core.converter import _dependency_order
-    from dsql_migrator.core.sql_text import _mask_sql_literals, _scan_sql_names
 
-    # Each body's reads, once, and a relation -> views index (a regex per (view, name)
-    # pair made a reload over thousands of views stall for minutes). A view reads what
-    # its FROM / JOIN names, bound as the target resolves it -- a qualified name that
-    # exact relation, a bare one public's -- so a reload of one tenant's table no longer
-    # takes every tenant's same-named views. A body the scanner reads no relation from
-    # falls back to its words (literals masked), which errs toward selecting a view.
-    readers_of: dict[str, list[str]] = {}
-    for view_name in sorted(view_ddls):
-        body = _view_body(view_ddls[view_name])
-        relations = _scan_sql_names(body).relations
-        if relations:
-            keys = {
-                f"{(schema if schema is not None else 'public').lower()}.{bare.lower()}"
-                for schema, bare in relations
-            }
-        else:
-            masked = _mask_sql_literals(body).lower()
-            keys = {f"*.{word}" for word in _BODY_WORD_RE.findall(masked)}
-            # A quoted name is one word whatever it holds ("Order Details").
-            keys.update(f"*.{q.replace(chr(34) * 2, chr(34))}" for q in _QUOTED_NAME_RE.findall(masked))
-        for key in keys:
-            readers_of.setdefault(key, []).append(view_name)
-
-    def readers(names: "Iterable[str]") -> "set[str]":
-        found: set[str] = set()
-        for name in names:
-            schema, _, bare = name.rpartition(".")
-            bare = bare.lower()
-            found.update(readers_of.get(f"{(schema or 'public').lower()}.{bare}", ()))
-            found.update(readers_of.get(f"*.{bare}", ()))
-        return found
-
-    selected = sorted(readers(tables))
-    chosen = set(selected)
-    frontier = list(selected)
-    while frontier:
-        new = sorted(readers(frontier) - chosen)
-        chosen.update(new)
-        selected.extend(new)
-        frontier = new
+    selected = views_reading(view_reads_index(view_ddls), tables)
     ordered = _dependency_order(
         sorted(selected),
         name_of=lambda name: name,
@@ -1141,5 +1161,7 @@ __all__ = [
     "names_in",
     "set_digest",
     "table_exclusion_findings",
+    "view_reads_index",
+    "views_reading",
     "views_referencing",
 ]

@@ -189,8 +189,9 @@ Aurora DSQL은 인덱스를 각각 백그라운드에서 빌드합니다. Full L
 - 적재가 삭제하고 다시 만드는 테이블(**Drop & reload**, 또는 대화 상자가 다시 만든다고 알려 주는
   테이블)은 트리거를 잃습니다: 그 트리거를 나열하고(*N triggers are dropped with their tables*) 각각의
   `CREATE TRIGGER`를 보여 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 드레인 후 cut over
-  시점에) 실행하세요. 그런 테이블을 읽는 뷰도 함께 삭제되고 다시 만들어지면서 트리거를 잃습니다: 그
-  트리거도 테이블의 트리거와 함께 나열합니다(*N triggers are dropped with their tables and views*).
+  시점에) 실행하세요. 적재가 삭제하고 다시 적재하는 테이블을 읽는 뷰도 함께 삭제되고 다시
+  만들어지면서 트리거를 잃습니다: 그 트리거도 테이블의 트리거와 함께 나열합니다(*N triggers are
+  dropped with their tables and views*).
 
 Full Load 단계가 있는 마이그레이션 유형(Full load only, Full load + CDC)에서는 페이지 헤더의
 **Start migration**(첫 실행 뒤에는 **Re-run migration**)이 Full Load 단계에서 같은 대화 상자를

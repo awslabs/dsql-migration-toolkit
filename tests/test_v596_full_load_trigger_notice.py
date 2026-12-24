@@ -397,9 +397,12 @@ def test_the_line_under_drop_and_reload_is_unchanged_when_the_triggers_were_read
     assert lines == [_RECREATES]
 
 
-def test_the_line_added_when_the_read_failed():
+def test_the_line_added_when_the_read_failed_also_names_a_view_dropped_with_a_table():
+    # v0.1.601: a Drop & reload drops and re-creates the views that read a table it drops,
+    # and DROP VIEW takes their triggers too, so the line no longer names only tables.
     assert _DROP_TRIGGERS_UNREAD == (
-        " A table it drops loses its triggers too, and nothing re-creates them."
+        " A table it drops loses its triggers too, as does a view it drops with the table, "
+        "and nothing re-creates them."
     )
 
 

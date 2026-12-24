@@ -974,8 +974,16 @@ def replace_view_names(objects: Sequence[ApplyObject]) -> list[str]:
     A REPLACE drops every view of the set before any table (``_predrop_dependent_views``)
     and re-creates each with its own unit, and ``DROP VIEW`` takes the view's triggers with
     it: the REPLACE confirmation reads them with the tables' (:func:`replace_table_names`).
+    A bare name is public's, where Aurora DSQL creates it, as the Full Load paths read it
+    (:func:`~dsql_migrator.ui.trigger_notices.view_names`): a name without its schema is
+    never read.
     """
-    return _replace_names(objects, _VIEW_KIND)
+    names: list[str] = []
+    for name in _replace_names(objects, _VIEW_KIND):
+        name = name if "." in name else f"public.{name}"
+        if name not in names:
+            names.append(name)
+    return names
 
 
 def _replace_names(objects: Sequence[ApplyObject], kind_wanted: str) -> list[str]:

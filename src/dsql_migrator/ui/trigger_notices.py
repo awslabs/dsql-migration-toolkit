@@ -23,11 +23,14 @@ their top level without the package-init cycle a ``ui.data_migration`` import wo
 
 from __future__ import annotations
 
-from typing import Iterable, Mapping, Optional
+import logging
+from typing import Callable, Iterable, Mapping, Optional
 
 from dsql_migrator.core import batched_import
 from dsql_migrator.core.pg_names import pg_quote_if_needed
 from dsql_migrator.core.target_introspector import TargetTrigger
+
+_LOGGER = logging.getLogger(__name__)
 
 # The most trigger names a sentence spells out before "and N more" (the statements and the
 # definitions always hold every one).
@@ -107,7 +110,7 @@ def view_names(view_ddls: Iterable[str]) -> "list[str]":
     ``DROP VIEW`` takes. A statement that creates no view is skipped."""
     from dsql_migrator.core.schema_applier import SchemaApplyError, parse_create_object
 
-    names: list[str] = []
+    names: dict[str, None] = {}
     for ddl in view_ddls:
         try:
             name, kind = parse_create_object(ddl)
@@ -115,29 +118,92 @@ def view_names(view_ddls: Iterable[str]) -> "list[str]":
             continue
         if kind != "VIEW" or not name:
             continue
-        name = name if "." in name else f"public.{name}"
-        if name not in names:
-            names.append(name)
-    return names
+        names.setdefault(name if "." in name else f"public.{name}", None)
+    return list(names)
 
 
-def views_dropped_with(
-    view_ddls: "Mapping[str, str]",
-    tables: Iterable[str],
-    *,
-    known_tables: Iterable[str] = (),
-) -> "list[str]":
-    """The views a Drop & reload of ``tables`` drops and re-creates (each view that reads one
-    of them, and each view over such a view: the reload's pre-drop selection,
+class ViewsDroppedWith:
+    """The views a Drop & reload of some tables drops and re-creates with them, from the
+    applied view DDLs (``{view: CREATE VIEW}``): each view that reads one of the tables, and
+    each view over such a view (the reload's pre-drop selection,
     :func:`~dsql_migrator.core.column_exclusion.views_referencing`), by name
-    (:func:`view_names`). ``view_ddls`` are the applied view DDLs by view name;
-    ``known_tables`` every table's name."""
-    tables = frozenset(tables)
-    if not view_ddls or not tables:
-        return []
-    from dsql_migrator.core.column_exclusion import views_referencing
+    (:func:`view_names`), less the names in ``exclude`` (the tables).
 
-    return view_names(views_referencing(view_ddls, tables, known_tables=list(known_tables)))
+    Built on the event loop at no cost; its passes over the views run where it is first
+    asked, off the event loop (:func:`read_triggers_with_views`): :meth:`names` reads each
+    ``CREATE VIEW``'s name, and the first call scans every view body once into an index
+    (:func:`~dsql_migrator.core.column_exclusion.view_reads_index`) that a later call only
+    follows, so a dialog's re-render costs no pass over the views. Advisory: what cannot be
+    resolved is no view (the tables' triggers are still listed)."""
+
+    def __init__(self, view_ddls: "Mapping[str, str]", *, exclude: Iterable[str] = ()):
+        self._ddls = dict(view_ddls or {})
+        self._exclude = frozenset(exclude)
+        self._named: "Optional[dict[str, str]]" = None
+        self._index: "Optional[dict[str, list[str]]]" = None
+
+    def _names_by_view(self) -> "dict[str, str]":
+        if self._named is None:
+            named: dict[str, str] = {}
+            try:
+                for view, ddl in self._ddls.items():
+                    for name in view_names([ddl]):
+                        if name not in self._exclude:
+                            named[view] = name
+            except Exception:  # noqa: BLE001 - advisory: no view
+                _LOGGER.warning("Could not read the applied views' names", exc_info=True)
+                named = {}
+            self._named = named
+        return self._named
+
+    def names(self) -> "list[str]":
+        """Every applied view's name: what a trigger read asks for before any body is
+        scanned. One pass over the views' heads."""
+        return list(dict.fromkeys(self._names_by_view().values()))
+
+    def __call__(self, tables: Iterable[str]) -> "list[str]":
+        """The names of the views a drop of ``tables`` takes."""
+        tables = frozenset(tables)
+        named = self._names_by_view()
+        if not named or not tables:
+            return []
+        from dsql_migrator.core.column_exclusion import view_reads_index, views_reading
+
+        try:
+            if self._index is None:
+                self._index = view_reads_index(self._ddls)
+            taken = views_reading(self._index, tables)
+        except Exception:  # noqa: BLE001 - advisory: the tables' triggers still show
+            _LOGGER.warning("Could not resolve the views a reload re-creates", exc_info=True)
+            return []
+        return list(dict.fromkeys(named[view] for view in taken if view in named))
+
+
+def views_dropped_with(view_ddls: "Mapping[str, str]", tables: Iterable[str]) -> "list[str]":
+    """The views a Drop & reload of ``tables`` drops and re-creates, by name
+    (:class:`ViewsDroppedWith` over the applied view DDLs ``view_ddls``, by view name)."""
+    return ViewsDroppedWith(view_ddls)(tables)
+
+
+def read_triggers_with_views(
+    read: "Callable[[list[str]], object]",
+    tables: Iterable[str],
+    views: "Optional[ViewsDroppedWith]",
+) -> object:
+    """``read`` (ONE trigger read: ``{table or view: (TargetTrigger, ...)}``) over ``tables``
+    and every applied view ``views`` names, kept to the tables and to the views a drop of
+    ``tables`` takes (``views(tables)``). The views' names come from each ``CREATE VIEW``'s
+    head; their bodies are scanned only when the read found a trigger on a view, which is
+    rare, and the read stays one catalog query. Blocking: run it off the event loop. What
+    ``read`` raises, or returns that is not a read (None: it failed), is passed on as is."""
+    tables = list(tables)
+    asked = set(tables)
+    extra = [] if views is None else [name for name in views.names() if name not in asked]
+    found = read([*tables, *extra])
+    if not extra or not isinstance(found, dict) or not any(found.get(v) for v in extra):
+        return found
+    taken = set(views(tables))
+    return {name: listed for name, listed in found.items() if name in asked or name in taken}
 
 
 def alter_trigger_statement(trigger: TargetTrigger, verb: str) -> str:
@@ -502,6 +568,7 @@ def checksum_trigger_reason(
 
 __all__ = [
     "DISABLED_RECREATED_SENTENCE",
+    "ViewsDroppedWith",
     "alter_trigger_statement",
     "checksum_trigger_reason",
     "conflict_triggers_sentence",
@@ -510,6 +577,7 @@ __all__ = [
     "dropped_notice",
     "firing_notice",
     "firing_triggers",
+    "read_triggers_with_views",
     "relations_text",
     "replace_triggers_sentence",
     "trigger_log_detail",
