@@ -4005,6 +4005,11 @@ _RELEASE = "dsql_migrator.release"
 # and its place there (_mark_statement_places).
 _STATEMENT_AT = "dsql_migrator.statement_at"
 _STATEMENT_PLACE = "dsql_migrator.statement_place"
+# On a stored program's statement, where the SQL defines the program (its CREATE's first
+# character), so each body's transaction is its own (_in_transaction); on a BEGIN [WORK] there,
+# which MySQL reads as a BEGIN ... END block's, never as a transaction's, that it is a block's.
+_STATEMENT_PROGRAM = "dsql_migrator.statement_program"
+_BLOCK_BEGIN = "dsql_migrator.block_begin"
 
 _RELEASE_NOTE = (
     "MySQL's RELEASE also closes the connection after the COMMIT (or ROLLBACK). Aurora DSQL "
@@ -4079,7 +4084,7 @@ def _placed_as(node: exp.Expression, statement: exp.Expression) -> exp.Expressio
     (:func:`_mark_statement_places`), which the later rewrites read."""
     node.meta.update(
         (key, statement.meta[key])
-        for key in (_STATEMENT_AT, _STATEMENT_PLACE)
+        for key in (_STATEMENT_AT, _STATEMENT_PLACE, _STATEMENT_PROGRAM)
         if key in statement.meta
     )
     return node
@@ -4196,23 +4201,35 @@ def _split_settings(tree: exp.Expression) -> "tuple[exp.Expression, list[int]]":
 
 
 def _in_transaction(tree: exp.Expression) -> "set[int]":
-    """The ids of a block's statements that run in a transaction the block opens: after a
-    ``BEGIN`` / ``START TRANSACTION``, before the ``COMMIT`` or ``ROLLBACK`` that ends it (a
-    ``ROLLBACK TO`` a savepoint does not). Also the statements after a stored program's body,
-    which sqlglot may read into the program (:func:`_flat_statements`); not the body's, which
-    run when the program runs (:func:`_in_stored_program`)."""
+    """The ids of the statements that run in a transaction their own run of statements opens:
+    after a ``BEGIN`` / ``START TRANSACTION``, before the ``COMMIT`` or ``ROLLBACK`` that ends
+    it (a ``ROLLBACK TO`` a savepoint does not; one with ``AND CHAIN`` starts the next). The
+    input's statements are one run, also the ones after a stored program's body, which sqlglot
+    may read into the program (:func:`_flat_statements`); each body's are a run of their own
+    (:func:`_in_stored_program`, ``_STATEMENT_PROGRAM``), as they run when the program runs: a
+    transaction the input or another body opens holds none of them, and one a body leaves
+    open none after it. In a body a BEGIN [WORK] opens a BEGIN ... END block
+    (``_BLOCK_BEGIN``), and a COMMIT or ROLLBACK is left as written, its chain too
+    (:func:`_rewrite_transaction_chains`)."""
     inside: set[int] = set()
-    open_ = False
+    open_: dict[object, bool] = {}
     for statement in _flat_statements(tree):
-        if _in_stored_program(statement):
-            continue
+        body = _in_stored_program(statement)
+        run = statement.meta.get(_STATEMENT_PROGRAM) if body else _TOP
         if isinstance(statement, exp.Transaction):
-            open_ = True
+            if not (body and statement.meta.get(_BLOCK_BEGIN)):
+                open_[run] = True
         elif isinstance(statement, (exp.Commit, exp.Rollback)) and not statement.args.get(
             "savepoint"
         ):
-            open_ = False
-        elif open_:
+            open_[run] = bool(statement.meta.get(_CHAIN))
+        elif body and isinstance(statement, exp.Command) and statement.this in (
+            "COMMIT",
+            "ROLLBACK",
+        ):
+            # A body's ROLLBACK AND CHAIN, or one with RELEASE, written as a command.
+            open_[run] = statement.text("expression") == "AND CHAIN"
+        elif open_.get(run):
             inside.add(id(statement))
     return inside
 
@@ -6385,8 +6402,11 @@ def _mark_statement_places(tree: exp.Expression, sql: str, read: Any, *, mysql: 
     :func:`_span_places`), by where the parser read it
     (``_STATEMENT_AT``). sqlglot puts a stored program body's statements in the program
     (a MySQL procedure's, and the statements after its END too) or after it (a program it read
-    only as written), so the place comes from the SQL, not the tree. SQL that defines no
-    stored program is left unmarked: each statement is top-level (:func:`_is_top_statement`)."""
+    only as written), so the place comes from the SQL, not the tree. One not top-level is also
+    marked with its program (``_STATEMENT_PROGRAM``; after a body whose end is not known, the
+    program before it), and a BEGIN [WORK] there as a block's (``_BLOCK_BEGIN``), as
+    :func:`_program_end` reads it. SQL that defines no stored program is left unmarked: each
+    statement is top-level (:func:`_is_top_statement`)."""
     from bisect import bisect_right
 
     if "CREATE" not in sql.upper():
@@ -6396,12 +6416,26 @@ def _mark_statement_places(tree: exp.Expression, sql: str, read: Any, *, mysql: 
     if all(place == _TOP for _start, _end, place in places):
         return
     starts = [tokens[start].start for start, _end, _place in places]
+    words = _keywords(tokens)
+    programs: list[Optional[int]] = []
+    program: Optional[int] = None
+    for start, end, place in places:
+        if place != _TOP and _defines_stored_program(words[start:end]):
+            program = tokens[start].start
+        programs.append(None if place == _TOP else program)
     for node in tree.find_all(
         exp.Create, exp.Command, exp.Set, exp.Transaction, exp.Commit, exp.Rollback
     ):
         at = node.meta.get(_STATEMENT_AT)
-        if isinstance(at, int):
-            node.meta[_STATEMENT_PLACE] = places[max(bisect_right(starts, at) - 1, 0)][2]
+        if not isinstance(at, int):
+            continue
+        index = max(bisect_right(starts, at) - 1, 0)
+        node.meta[_STATEMENT_PLACE] = places[index][2]
+        if programs[index] is None:
+            continue
+        node.meta[_STATEMENT_PROGRAM] = programs[index]
+        if isinstance(node, exp.Transaction) and sql[at:at + 5].upper() == "BEGIN":
+            node.meta[_BLOCK_BEGIN] = True
 
 
 def _is_top_statement(node: exp.Expression) -> bool:

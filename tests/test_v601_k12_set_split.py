@@ -32,6 +32,14 @@ written, a ROLLBACK's chain and MySQL's RELEASE too (sqlglot wrote neither, so b
 dropped with no note). The tests compare with the statements written alone and leave the
 program's own grade out, so they hold whatever a stored program itself converts to.
 
+A body's statements run when the program runs, in the transaction the body itself opens. Once
+a body's transaction statements were no longer read as the input's, a SET TIME ZONE in a
+``START TRANSACTION ... COMMIT`` in an event's or a trigger's body lost the note v0.1.600 gave
+it; it gets it again, and so does one in a procedure's body, which v0.1.600 never read. A
+transaction the input or another program's body opens holds none of a body's statements, and
+one a body leaves open holds none after the body. A BEGIN [WORK] in a body opens none: MySQL
+reads it there as a ``BEGIN ... END`` block.
+
 From a PostgreSQL source, a CREATE PROCEDURE with a SQL-standard body (``BEGIN ATOMIC ...
 END``) lost the body's first statement with no note, graded Automatic: sqlglot read ATOMIC as
 a column and dropped the rest of that statement, and wrote the body ``AS BEGIN ATOMIC; ...``,
@@ -46,6 +54,7 @@ import pytest
 
 from dsql_migrator.core.models import Classification
 from dsql_migrator.core.query_converter import (
+    CODE_MYSQL_ONLY_DDL,
     CODE_MYSQL_ONLY_DML,
     CODE_SESSION_SETTING,
     CODE_TIME_ZONE,
@@ -354,6 +363,158 @@ def test_a_commit_or_rollback_in_a_body_is_left_as_written(head: str, ending: st
 def test_a_comment_on_a_commit_left_as_written_in_a_body_stays(ending: str, written: str) -> None:
     result = _convert(f"CREATE PROCEDURE p() BEGIN SELECT 1; {ending}; END")
     assert result.converted_sql == f"CREATE PROCEDURE p() AS BEGIN SELECT 1; {written}; END"
+
+
+# -- A transaction in a body ------------------------------------------------------------------
+# A SET TIME ZONE in a transaction its own body opens keeps the note it gets written alone:
+# Aurora DSQL undoes it if the transaction rolls back or fails with 40001. Not one in a
+# transaction the input or another program's body opens, nor one after the transaction ends.
+_ZONE_IN_TRANSACTION = "START TRANSACTION; SET time_zone = '+00:00'; COMMIT"
+# The bodies of later programs, so an input defines each name once.
+_LATER_HEADS = [
+    "CREATE PROCEDURE q() BEGIN SELECT 2",
+    "CREATE TRIGGER tr2 BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 2",
+    "CREATE EVENT f ON SCHEDULE EVERY 1 DAY DO BEGIN SELECT 2",
+]
+
+
+def _transaction_notes(result: QueryConversionResult) -> "set[tuple[str, Classification, str]]":
+    return {
+        note
+        for note in _notes(result)
+        if note[0] == CODE_TIME_ZONE and "is written inside a transaction" in note[2]
+    }
+
+
+_IN_TRANSACTION_NOTE = _transaction_notes(_convert(_ZONE_IN_TRANSACTION))
+
+
+def test_the_events_body_from_the_report_has_its_notes_of_v0_1_600_again() -> None:
+    result = _convert(
+        "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN SELECT 1; START TRANSACTION; "
+        "SET time_zone = '+00:00'; COMMIT; END"
+    )
+    assert [w.code for w in result.warnings] == [CODE_TIME_ZONE, CODE_MYSQL_ONLY_DDL]
+    assert _IN_TRANSACTION_NOTE and _transaction_notes(result) == _IN_TRANSACTION_NOTE
+
+
+@pytest.mark.parametrize("head", _BODY_HEADS)
+@pytest.mark.parametrize(
+    "statements",
+    [
+        _ZONE_IN_TRANSACTION,
+        "START TRANSACTION READ WRITE; SET time_zone = '+00:00'; COMMIT",
+        # A ROLLBACK TO a savepoint does not end it; a chained COMMIT or ROLLBACK, left as
+        # written in a body, starts the next.
+        "START TRANSACTION; SAVEPOINT s; ROLLBACK TO SAVEPOINT s; SET time_zone = '+00:00'; "
+        "COMMIT",
+        "START TRANSACTION; SELECT 2; COMMIT AND CHAIN; SET time_zone = '+00:00'; COMMIT",
+        "START TRANSACTION; SELECT 2; ROLLBACK AND CHAIN; SET time_zone = '+00:00'; COMMIT",
+    ],
+)
+def test_a_time_zone_set_in_a_transaction_its_body_opens_keeps_its_note(
+    head: str, statements: str
+) -> None:
+    result = _convert(f"{head}; {statements}; END")
+    assert "SET TIME ZONE 'UTC'" in result.converted_sql
+    assert _transaction_notes(result) == _IN_TRANSACTION_NOTE
+    assert result.classification is MANUAL
+
+
+@pytest.mark.parametrize("head", _BODY_HEADS)
+@pytest.mark.parametrize(
+    "statements",
+    [
+        "SET time_zone = '+00:00'",
+        "START TRANSACTION; SELECT 2; COMMIT; SET time_zone = '+00:00'",
+        "START TRANSACTION; SELECT 2; ROLLBACK; SET time_zone = '+00:00'",
+        # MySQL's RELEASE ends it too (the statement is left as written in a body).
+        "START TRANSACTION; SELECT 2; COMMIT RELEASE; SET time_zone = '+00:00'",
+        "START TRANSACTION; SELECT 2; ROLLBACK RELEASE; SET time_zone = '+00:00'",
+        # MySQL reads a BEGIN [WORK] in a stored program as a BEGIN ... END block's, never as a
+        # transaction's (v0.1.600 noted these in an event's or a trigger's body).
+        "BEGIN WORK; SET time_zone = '+00:00'; COMMIT; END",
+        "BEGIN; SET time_zone = '+00:00'; END",
+    ],
+)
+def test_a_time_zone_set_in_a_body_outside_a_transaction_it_opens_has_no_such_note(
+    head: str, statements: str
+) -> None:
+    result = _convert(f"{head}; {statements}; END")
+    assert "SET TIME ZONE 'UTC'" in result.converted_sql
+    assert not _transaction_notes(result)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # The body's own BEGIN, the SET its first statement (an event's or a trigger's is in
+        # the command sqlglot keeps as written).
+        "CREATE PROCEDURE p() BEGIN SET time_zone = '+00:00'; END",
+        "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN SET time_zone = '+00:00'; SELECT 1; END",
+        "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET time_zone = '+00:00'; "
+        "SET NEW.a = 1; END",
+        # A BEGIN WORK that leaves the procedure's end unknown is the procedure's, a block's.
+        "CREATE PROCEDURE p() BEGIN SELECT 1; BEGIN WORK; SET time_zone = '+00:00'; COMMIT; END",
+    ],
+)
+def test_a_bodys_own_begin_opens_no_transaction(sql: str) -> None:
+    assert not _transaction_notes(_convert(sql))
+
+
+def test_a_program_after_one_whose_end_is_not_known_has_a_transaction_of_its_own() -> None:
+    # Where p's body ends is not known, but q's CREATE starts a body of its own: the
+    # transaction p's statements open holds none of q's.
+    first = "CREATE PROCEDURE p() BEGIN SELECT 1; START TRANSACTION; END WHILE"
+    later = "CREATE PROCEDURE q() BEGIN SELECT 2"
+    assert not _transaction_notes(_convert(f"{first}; {later}; SET time_zone = '+00:00'; END"))
+    result = _convert(f"{first}; {later}; {_ZONE_IN_TRANSACTION}; END")
+    assert _transaction_notes(result) == _IN_TRANSACTION_NOTE
+
+
+def test_fact_sqlglot_reads_no_bodys_own_begin_as_a_transaction() -> None:
+    # A procedure's is the CREATE's (its body a block), an event's or a trigger's part of the
+    # command sqlglot keeps as written: none is a BEGIN statement a body's transaction starts at.
+    import sqlglot
+    from sqlglot import exp
+
+    from dsql_migrator.core import query_converter as qc
+
+    for head in _BODY_HEADS:
+        sql = f"{head}; SET time_zone = '+00:00'; END"
+        tree = sqlglot.parse_one(sql, read=qc._MySqlQueryDialect)
+        assert not list(tree.find_all(exp.Transaction)), head
+
+
+@pytest.mark.parametrize("opened", _BODY_HEADS)
+@pytest.mark.parametrize("later", _LATER_HEADS)
+def test_a_transaction_a_body_leaves_open_holds_no_later_programs_statement(
+    opened: str, later: str
+) -> None:
+    first = f"{opened}; START TRANSACTION; END"
+    # v0.1.600 noted this SET in an event's or a trigger's body.
+    assert not _transaction_notes(_convert(f"{first}; {later}; SET time_zone = '+00:00'; END"))
+    # The later body's own transaction holds it.
+    result = _convert(f"{first}; {later}; {_ZONE_IN_TRANSACTION}; END")
+    assert _transaction_notes(result) == _IN_TRANSACTION_NOTE
+
+
+@pytest.mark.parametrize("opened", _BODY_HEADS)
+def test_a_transaction_a_body_leaves_open_holds_no_statement_after_the_body(opened: str) -> None:
+    first = f"{opened}; START TRANSACTION; END"
+    assert not _transaction_notes(_convert(f"{first}; SET time_zone = '+00:00'"))
+    # The input's own transaction does.
+    assert _transaction_notes(_convert(f"{first}; {_ZONE_IN_TRANSACTION}")) == _IN_TRANSACTION_NOTE
+
+
+@pytest.mark.parametrize("head", _BODY_HEADS)
+def test_the_inputs_transaction_holds_no_bodys_statement(head: str) -> None:
+    # v0.1.600 noted the body's SET of an event or a trigger here.
+    program = f"{head}; SET time_zone = '+00:00'; END"
+    assert not _transaction_notes(_convert(f"START TRANSACTION; {program}; COMMIT"))
+    # A body's COMMIT does not end the input's: the SET after the program is in it.
+    result = _convert(f"START TRANSACTION; {head}; COMMIT; END; SET time_zone = '+00:00'; COMMIT")
+    assert _transaction_notes(result) == _IN_TRANSACTION_NOTE
 
 
 def test_each_block_is_rebuilt_once_however_many_statements_it_splits(monkeypatch) -> None:
