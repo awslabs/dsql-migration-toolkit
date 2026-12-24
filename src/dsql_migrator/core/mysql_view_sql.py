@@ -1158,6 +1158,20 @@ def _untyped_condition_note(names: "Sequence[str]") -> str:
     )
 
 
+def _untyped_comparison_note(names: "Sequence[str]") -> str:
+    """The note on the comparisons a Query Converter statement compares with a value of
+    unknown type: with a number, Aurora DSQL refuses it (42883)."""
+    one = len(names) == 1
+    shown = ", ".join(names[:5]) + (" ..." if len(names) > 5 else "")
+    return (
+        f"{shown} {'is' if one else 'are'} compared with a value whose type is not known. MySQL "
+        "reads a comparison as the number 0 or 1 there, and on Aurora DSQL it is a boolean, which "
+        "cannot be compared with a number (42883). Run Evaluation first, and the converter casts "
+        f"it where the other value is a number; or write CAST({names[0]} AS INT). Beside a "
+        "TINYINT(1) or BOOLEAN column it runs as written."
+    )
+
+
 def _untyped_extreme_note(names: "Sequence[str]") -> str:
     """The note on the MIN / MAX of a column of unknown type a Query Converter statement
     tests as a condition: of the column's type, a number only when the column is one."""
@@ -5939,6 +5953,34 @@ def _rewrite_mysql_calls(
         issue(_untyped_condition_note(untyped))
     if untyped_extremes:
         issue(_untyped_extreme_note(untyped_extremes))
+    # A comparison (or IN, LIKE, IS NULL ...) compared with a value of unknown type, in a Query
+    # Converter statement: beside a number it is cast to an integer above (read_as_number), but
+    # x = y = z before Evaluation is (x = y) = z, which Aurora DSQL refuses where z is a number.
+    if not view:
+        uncast: list[str] = []
+        for node in nodes(exp.Predicate, exp.Connector, exp.Not, exp.RegexpLike):
+            # A NOT of a value of unknown type is named by the note above.
+            if isinstance(node, (exp.Any, exp.All, exp.Boolean)) or kind_of(node) != "boolean" or (
+                isinstance(node, exp.Not) and kind_of(node.this) is None
+            ):
+                continue
+            held, parent = standing(node)
+            if parent is None or assigned(parent) or isinstance(parent.parent, exp.SetItem):
+                continue
+            beside = compared_with(held, parent) or ()
+            if isinstance(parent, exp.In) and parent.args.get("query") is not None:
+                beside = [parent.args["query"]]
+            beside = [value.this if isinstance(value, (exp.Any, exp.All)) else value for value in beside]
+            if any(
+                value is not None and kind_of(value) is None
+                and not isinstance(value.unnest(), (exp.Null, exp.Boolean, exp.Placeholder))
+                for value in beside
+            ):
+                name = _shown_value(node)
+                if name not in uncast:
+                    uncast.append(name)
+        if uncast:
+            issue(_untyped_comparison_note(uncast))
     # REGEXP_LIKE's match type, after every pass above has read the REGEXP_LIKE as one of
     # MySQL's predicates.
     matches = nodes(exp.RegexpLike)

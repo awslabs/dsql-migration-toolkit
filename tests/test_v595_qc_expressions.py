@@ -181,7 +181,13 @@ _UNCHANGED_BOTH = [
 @pytest.mark.parametrize("source", SOURCES)
 @pytest.mark.parametrize("sql", _UNCHANGED_BOTH)
 def test_an_is_test_not_after_a_comparison_is_left_as_it_was(source, sql) -> None:
-    _assert_auto(_convert(source, sql), sql)
+    result = _convert(source, sql)
+    if source == "mysql" and sql == "SELECT * FROM t WHERE x = (y IS NULL)":
+        # Written as it was; a boolean beside an x of unknown type is noted since v0.1.602.
+        assert result.converted_sql == sql
+        assert [w.code for w in result.warnings] == ["MYSQL_SEMANTICS"]
+        return
+    _assert_auto(result, sql)
 
 
 def test_an_upsert_and_a_set_statement_assign_the_is_test() -> None:
