@@ -36,7 +36,8 @@ What it does:
   DSQL has no parameter for (``sql_mode``, ``autocommit``, ``foreign_key_checks``, another
   isolation level, ...) is left as written and flagged with what to do instead (see
   :func:`_rewrite_session_settings`). A SET of several settings, which Aurora DSQL's SET does
-  not take, is written as one SET per setting, each converted or flagged on its own (see
+  not take, is written as one SET per setting, each converted or flagged on its own, also
+  after a stored program's body; one in a body is the program's, and is left as written (see
   :func:`_split_settings`).
 - **Chained transactions:** a chained ``COMMIT`` / ``ROLLBACK`` (``AND CHAIN``), which Aurora
   DSQL refuses, is written as two statements, ``COMMIT; BEGIN`` / ``ROLLBACK; BEGIN`` (see
@@ -4059,6 +4060,50 @@ def _rewrite_transaction_chains(
     return tree, warnings, chained
 
 
+def _flat_statements(tree: exp.Expression) -> "list[exp.Expression]":
+    """The statements of ``tree`` in order, each at its place as :func:`_statements` counts
+    them in the SQL the tree renders: not an empty statement or a lone comment (as
+    :func:`_rewrite_transaction_chains` counts), and a stored program sqlglot read with its
+    body -- on a MySQL source, with the statements after its END too -- as the body's
+    statements, the first in the program's own place."""
+    found: list[exp.Expression] = []
+
+    def add(node: Optional[exp.Expression]) -> None:
+        if node is None or isinstance(node, exp.Semicolon):
+            return
+        if isinstance(node, exp.Block):
+            for statement in node.expressions:
+                add(statement)
+            return
+        body = node.args.get("expression") if isinstance(node, exp.Create) else None
+        if not isinstance(body, exp.Block):
+            found.append(node)
+            return
+        first, *rest = body.expressions or [None]
+        if first is None or isinstance(first, exp.Semicolon):
+            found.append(node)
+        else:
+            add(first)
+        for statement in rest:
+            add(statement)
+
+    add(tree)
+    return found
+
+
+def _in_stored_program(statement: exp.Expression) -> bool:
+    """Whether ``statement`` is, or may be, a stored program's, by where the SQL places it
+    (:func:`_mark_statement_places`): in a body, or after a body whose end the converter could
+    not tell. sqlglot reads a MySQL procedure's statements after its END into the procedure,
+    and a trigger's body after its first statement as statements of their own, so the tree
+    alone does not tell; one sqlglot read into a program the SQL does not place is the
+    program's."""
+    place = statement.meta.get(_STATEMENT_PLACE)
+    if statement.find_ancestor(exp.Create) is not None:
+        return place != _TOP
+    return place in (_BODY, _UNREAD)
+
+
 def _split_settings(tree: exp.Expression) -> "tuple[exp.Expression, list[int]]":
     """A MySQL SET of several settings written as one SET per setting, in order -- Aurora
     DSQL's SET takes one: ``SET NAMES utf8mb4, time_zone = '+00:00'`` is ``SET NAMES utf8mb4;
@@ -4067,45 +4112,51 @@ def _split_settings(tree: exp.Expression) -> "tuple[exp.Expression, list[int]]":
     settings after it that name none: ``SET GLOBAL a = 1, b = 2`` is ``SET GLOBAL a = 1; SET
     GLOBAL b = 2``. Not on a variable written with an at sign, which names its own (see
     :func:`_own_scope`): ``SET GLOBAL a = 1, @@b = 2`` is ``SET GLOBAL a = 1; SET @@b = 2``.
-    The statement's comments stay on the first SET. Only a statement of its own: a SET in a
-    routine's body is the routine's, and is left as it is.
+    The statement's comments stay on the first SET. Only a statement of its own, also one
+    after a stored program's body: a SET in a body, or after a body whose end the converter
+    could not tell, is the program's (:func:`_in_stored_program`), and is left as it is.
 
     Returns the tree (a single statement that becomes several is a block) and, as
     :func:`_rewrite_transaction_chains` does, the place of the statement each added SET
-    follows, so a later statement's place can be moved past it. Before the time zone's
-    rewrite."""
-    statements = list(tree.expressions) if isinstance(tree, exp.Block) else [tree]
-    written: list = []
+    follows (:func:`_flat_statements`), so a later statement's place can be moved past it.
+    Before the time zone's rewrite."""
     split: list[int] = []
-    place = 0
-    for statement in statements:
+    for place, statement in enumerate(_flat_statements(tree)):
         items = statement.expressions if isinstance(statement, exp.Set) else []
-        if len(items) > 1 and all(isinstance(item, exp.SetItem) for item in items):
-            scope = ""
-            for index, item in enumerate(items):
-                one = item.copy()
-                kind = item.text("kind").upper()
-                if kind in _SESSION_SCOPES or kind in _SERVER_SCOPES:
-                    scope = kind
-                elif not kind and scope in _SERVER_SCOPES and not _own_scope(item):
-                    one.set("kind", scope)
-                single = exp.Set(expressions=[one])
-                if index == 0:
-                    single.add_comments(statement.comments or [])
-                else:
-                    split.append(place)
-                written.append(single)
-        else:
-            written.append(statement)
-        # As _rewrite_transaction_chains counts: not an empty statement or a lone comment.
-        if statement is not None and not isinstance(statement, exp.Semicolon):
-            place += 1
-    if not split:
-        return tree, []
-    if isinstance(tree, exp.Block):
-        tree.set("expressions", written)
-        return tree, split
-    return exp.Block(expressions=written), split
+        if (
+            len(items) < 2
+            or not all(isinstance(item, exp.SetItem) for item in items)
+            or (statement is not tree and not isinstance(statement.parent, exp.Block))
+            or _in_stored_program(statement)
+        ):
+            continue
+        singles: list[exp.Expression] = []
+        scope = ""
+        for item in items:
+            one = item.copy()
+            kind = item.text("kind").upper()
+            if kind in _SESSION_SCOPES or kind in _SERVER_SCOPES:
+                scope = kind
+            elif not kind and scope in _SERVER_SCOPES and not _own_scope(item):
+                one.set("kind", scope)
+            single = exp.Set(expressions=[one])
+            # Where the SQL places the statement, which the later rewrites read.
+            single.meta.update(
+                (key, statement.meta[key])
+                for key in (_STATEMENT_AT, _STATEMENT_PLACE)
+                if key in statement.meta
+            )
+            singles.append(single)
+        singles[0].add_comments(statement.comments or [])
+        split.extend([place] * (len(singles) - 1))
+        if statement is tree:
+            tree = exp.Block(expressions=singles)
+            continue
+        # In its block: the input's, or the body sqlglot read it into after the program's END.
+        block = statement.parent
+        at = next(index for index, node in enumerate(block.expressions) if node is statement)
+        block.set("expressions", [*block.expressions[:at], *singles, *block.expressions[at + 1:]])
+    return tree, split
 
 
 def _in_transaction(tree: exp.Expression) -> "set[int]":
@@ -4158,9 +4209,10 @@ def _rewrite_time_zone(
     The rest is left as written, with a MANUAL note (CODE_TIME_ZONE) giving the statement to
     write: a value the conversion cannot read (a variable, an expression, a zone tzdata does
     not name), the server's default (SET GLOBAL / PERSIST, @@global.), and a SET in a routine's
-    body that sets other variables too (elsewhere :func:`_split_settings` has made one SET per
-    setting). Returns the tree -- a SET that is the whole statement is replaced --
-    and the notes. First in the MySQL block, so no check reads the variable as a column."""
+    body that sets other variables too (elsewhere, after a body too, :func:`_split_settings`
+    has made one SET per setting). Returns the tree -- a SET that is the whole statement is
+    replaced -- and the notes. First in the MySQL block, so no check reads the variable as a
+    column."""
     notes: list[str] = []
     inside = _in_transaction(tree)
     for statement in list(tree.find_all(exp.Set)):
@@ -4619,14 +4671,15 @@ def _rewrite_session_settings(
     set or isolation level, an access mode, SET GLOBAL / PERSIST, a parameter Aurora DSQL
     refuses or set to an expression, one Aurora DSQL has no parameter for -- is left as written
     with a MANUAL note (CODE_SESSION_SETTING) on what to do instead: the statement is never
-    dropped. So is a SET of several in a routine's body (elsewhere :func:`_split_settings` has
-    made one SET per setting: Aurora DSQL's SET takes one), with the statement to run for each
-    it runs, and a SET sqlglot keeps as a command that Aurora DSQL has no form for
-    (SET PASSWORD FOR, SET ROLE, SET RESOURCE GROUP). A user variable (@x) is USER_VARIABLE's,
-    a time_zone :func:`_rewrite_time_zone`'s (which runs first, and leaves a variable), a
-    qualified name (a trigger body's NEW.a) no system variable, and an unknown name a routine
-    body sets most likely the routine's variable: each left as before. Each system variable is
-    made a variable (:func:`_as_variable`), so no later check reads it as a column."""
+    dropped. So is a SET of several in a routine's body (elsewhere, after a body too,
+    :func:`_split_settings` has made one SET per setting: Aurora DSQL's SET takes one), with
+    the statement to run for each it runs, and a SET sqlglot keeps as a command that Aurora
+    DSQL has no form for (SET PASSWORD FOR, SET ROLE, SET RESOURCE GROUP). A user variable
+    (@x) is USER_VARIABLE's, a time_zone :func:`_rewrite_time_zone`'s (which runs first, and
+    leaves a variable), a qualified name (a trigger body's NEW.a) no system variable, and an
+    unknown name a routine body sets (:func:`_in_stored_program`: not one after its END) most
+    likely the routine's variable: each left as before. Each system variable is made a
+    variable (:func:`_as_variable`), so no later check reads it as a column."""
     notes: list[tuple[str, Classification, str]] = []
     # Names Aurora DSQL has no parameter for, by whether they are set server-wide: what each
     # is shown as, whether Aurora DSQL refuses the SET for the name (42704) rather than as a
@@ -4647,8 +4700,8 @@ def _rewrite_session_settings(
 
     for statement in list(tree.find_all(exp.Set)):
         single = len(statement.expressions) == 1
-        # In a routine's body (CREATE PROCEDURE ... BEGIN ... END).
-        routine = statement.find_ancestor(exp.Create) is not None
+        # In a routine's body (CREATE PROCEDURE ... BEGIN ... END), not after it.
+        routine = _in_stored_program(statement)
         shown = {id(item): _set_item_name(item) for item in statement.expressions}
         # The items Aurora DSQL runs: the statement to run for each, and the command a SET of
         # it alone is written as (None: as it is).
@@ -6216,8 +6269,8 @@ def _create_index_statements(
 
 
 def _mark_statement_places(tree: exp.Expression, sql: str, read: Any, *, mysql: bool) -> None:
-    """Each CREATE and command statement of ``tree``, read from ``sql``, marked with its place
-    (``_STATEMENT_PLACE``, :func:`_span_places`), by where the parser read it
+    """Each CREATE, command and SET statement of ``tree``, read from ``sql``, marked with its
+    place (``_STATEMENT_PLACE``, :func:`_span_places`), by where the parser read it
     (``_STATEMENT_AT``). sqlglot puts a stored program body's statements in the program
     (a MySQL procedure's, and the statements after its END too) or after it (a program it read
     only as written), so the place comes from the SQL, not the tree. SQL that defines no
@@ -6231,7 +6284,7 @@ def _mark_statement_places(tree: exp.Expression, sql: str, read: Any, *, mysql: 
     if all(place == _TOP for _start, _end, place in places):
         return
     starts = [tokens[start].start for start, _end, _place in places]
-    for node in tree.find_all(exp.Create, exp.Command):
+    for node in tree.find_all(exp.Create, exp.Command, exp.Set):
         at = node.meta.get(_STATEMENT_AT)
         if isinstance(at, int):
             node.meta[_STATEMENT_PLACE] = places[max(bisect_right(starts, at) - 1, 0)][2]

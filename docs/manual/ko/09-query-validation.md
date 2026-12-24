@@ -55,7 +55,8 @@ MySQL의 세션 `SET`은 Aurora DSQL에 같은 설정이 있으면 바꿔 씁니
 `foreign_key_checks`, `unique_checks` 같은 MySQL 시스템 변수가 없고, 모든 트랜잭션을 `REPEATABLE READ`로
 실행하며, 서버 전체(`SET GLOBAL`) 설정도 없습니다. 여러 설정을 한 번에 지정하는
 `SET`(`SET NAMES utf8mb4, time_zone = '+00:00'`)은 설정마다 하나씩의 `SET`으로 나뉘며, 각각 따로
-변환되거나 표시됩니다.
+변환되거나 표시됩니다. 저장 프로그램 본문 안의 이런 `SET`은 쓴 그대로 두고, 설정마다 따로 실행할
+문장과 함께 표시합니다.
 MySQL의 비트 연산자(`^`, `|`, `&`, `<<`, `>>`, `~`)는 Aurora DSQL이 다르게 읽을 곳에서 괄호로
 묶어, MySQL이 읽는 방식을 유지합니다(`2 * 3 ^ 1`은 `2 * (3 # 1)`이 됩니다). Aurora DSQL이 거부하는
 이어진 비교(`x = y < z`)나 더 큰 식 안의 `!`(`!x = y`)도 MySQL이 읽는 방식을 유지합니다: 안쪽의
