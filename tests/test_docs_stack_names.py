@@ -106,7 +106,7 @@ def test_the_guide_names_a_new_app_stack_dsql_migration_toolkit(name: str) -> No
     assert {_BUILD, "dsql-cdc-stack"} <= stacks, name
     # The log group is /ecs/<stack name>-mysql-dsql-migrator (the template's suffix).
     assert f"aws logs tail /ecs/{_APP}-mysql-dsql-migrator " in text, name
-    # The Console steps, the coding-agent prompts and the EC2 advice name the new stacks too:
+    # The Console steps, the deploy command's defaults and the EC2 advice name the new stacks too:
     # past the keeps-its-name notes, no old stack name is left.
     rest = _flat(text).replace(_NOTE[name], "")
     assert _OLD_NAME.findall(rest) == [], name

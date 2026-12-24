@@ -51,7 +51,7 @@ Amazon RDS / Aurora **MySQL** 또는 **PostgreSQL**을 분산형 PostgreSQL 호�
 | | **로컬** | **ECS Fargate** | **EC2 (소스 실행)** |
 |---|---|---|---|
 | 적합한 용도 | 평가, 소규모 마이그레이션 | 실제·대규모 마이그레이션 | 컨테이너/ECR·Lambda 사용 불가 |
-| 셋업 | `uv sync` + 실행 | CloudFormation, 이미지 빌드 없음 | CloudFormation, 이미지 없음 |
+| 셋업 | `uv sync` + 실행 | 명령 하나, 이미지 빌드 없음 | 명령 하나, 이미지 없음 |
 | 데이터 경로 | 내 머신을 경유 | AWS 내부에 머무름 | AWS 내부에 머무름 |
 | 안내 | 아래 | [ECS Fargate 배포](deploy/DEPLOYMENT.ko.md#ecs-fargate에-배포) | [단일 EC2 호스트에서 실행](deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서-lambda-free) |
 
@@ -66,6 +66,13 @@ uv run dsql-migration-toolkit ui
 
 `http://127.0.0.1:8080`을 열고 **Connect**부터 시작하세요(옵션은
 [§1.2](docs/manual/ko/01-setup.md#12-로컬에서-실행)).
+
+내 AWS 계정에 배포하려면(v0.1.603 이상, EC2는 `--target ec2` 추가) 명령 하나면 됩니다. VPC, 서브넷,
+포트를 찾아 만들 것을 보여 준 다음 확인을 받습니다.
+
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
+```
 
 ## 사전 요구사항
 

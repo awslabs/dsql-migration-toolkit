@@ -1828,9 +1828,6 @@ def test_the_guides_template_bucket_is_unpredictable_and_owner_checked(name: str
     # The app stack, its image update, its AI-assist redeploy and the EC2 stack.
     assert len(deploys) == 4, name
     assert text.count(chained) == 4, name
-    # The coding-agent prompts ask for the same.
-    flat = " ".join(text.split())
-    assert flat.count("aws s3api head-bucket --expected-bucket-owner") == 2, name
     # ...and the operator who still has the old guide's predictable bucket is told what to do.
     assert text.count("mysql-dsql-migrator-templates-<account>-<region>") == 2, name
 
@@ -2143,7 +2140,7 @@ def test_the_guides_shell_blocks_run_alike_when_pasted_into_zsh(
         b for b in blocks
         if re.search(r"TEMPLATE_BUCKET|PLUGIN_BUCKET|mysql-dsql-migrator-plugins-", b)
     ]
-    expected = (1, 1) if name.startswith("cdc-stack") else (22, 7)
+    expected = (1, 1) if name.startswith("cdc-stack") else (33, 7)
     assert (len(blocks), len(buckets)) == expected, name
     for block in blocks:
         exported = tuple(dict.fromkeys(re.findall(r"^export ([A-Z_][A-Z0-9_]*)=", block, re.M)))

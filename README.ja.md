@@ -51,7 +51,7 @@ Amazon RDS / Aurora の **MySQL** または **PostgreSQL** を、分散型の Po
 | | **ローカル** | **ECS Fargate** | **EC2（ソースから）** |
 |---|---|---|---|
 | 適した用途 | 評価、小規模な移行 | 本番・大規模な移行 | コンテナ/ECR・Lambda 不可 |
-| セットアップ | `uv sync` + 実行 | CloudFormation、イメージのビルド不要 | CloudFormation、イメージなし |
+| セットアップ | `uv sync` + 実行 | コマンド 1 つ、イメージのビルド不要 | コマンド 1 つ、イメージなし |
 | データ経路 | ご自身のマシンを経由 | AWS 内にとどまる | AWS 内にとどまる |
 | ガイド | 下記 | [ECS Fargate へのデプロイ](deploy/DEPLOYMENT.ja.md#ecs-fargate-にデプロイ) | [単一 EC2 ホストで実行](deploy/DEPLOYMENT.ja.md#単一-ec2-ホストで実行-ソースからlambda-free) |
 
@@ -66,6 +66,13 @@ uv run dsql-migration-toolkit ui
 
 `http://127.0.0.1:8080` を開き、**Connect** から始めてください（オプションは
 [§1.2](docs/manual/ja/01-setup.md#12-ツールをローカルで実行する)）。
+
+ご自身の AWS アカウントにデプロイするには（v0.1.603 以降、EC2 は `--target ec2` を追加）、コマンド 1 つで済みます。
+VPC、サブネット、ポートを見つけ、作成するものを表示してから確認を求めます。
+
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<RDS 識別子>"
+```
 
 ## 前提条件
 

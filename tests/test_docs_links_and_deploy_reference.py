@@ -16,7 +16,7 @@ Settings dialog do (follow-ups of the v0.1.577 review).
   Neither it nor the row gave CPU 256's, which the parameter allows.
 * The single-EC2-host parameter table had no row for ``EnableActivityLogCloudWatch``, which
   that template has too; on the host the stdout copy goes to journald, not CloudWatch. In ko
-  and ja its stack-name warning and AI prompt named only the legacy ``mysql-dsql-cdc-``
+  and ja its stack-name warning named only the legacy ``mysql-dsql-cdc-``
   prefix, not ``dsql-cdc-`` too, as en does.
 * README's environment-variable reference said "the four" Full Load / Validation knobs can be
   retuned in Settings; five of its rows can, and it now names them.
@@ -268,11 +268,9 @@ def test_the_activity_log_row_says_what_the_parameter_does(lang: str, template: 
         assert fact in row, (lang, fact)
 
 
-_EC2_PARAMETERS = {
-    "en": "### 2. Required / key parameters",
-    "ko": "### 2. 필수 / 핵심 파라미터",
-    "ja": "### 2. 必須 / 主要パラメータ",
-}
+# The EC2 section that holds the deploy command and the parameter table; section 3 is what an
+# update does to a host.
+_EC2_DEPLOY = {"en": "### 2. Deploy", "ko": "### 2. 배포", "ja": "### 2. デプロイ"}
 
 
 @pytest.mark.parametrize("lang", LANGS)
@@ -287,7 +285,7 @@ def test_the_ec2_parameter_table_says_where_the_activity_log_mirror_goes(lang: s
     assert "StandardOutput" not in user_data  # the unit's stdout: systemd's default, the journal
 
     text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
-    start = text.index(f"\n{_EC2_PARAMETERS[lang]}\n")
+    start = text.index(f"\n{_EC2_DEPLOY[lang]}\n")
     section = text[start : text.index("\n### ", start + 1)]
     (row,) = [
         line
@@ -344,10 +342,10 @@ def test_the_readme_and_chapter_7_name_the_mirror_as_each_host_shows_it(lang: st
 
 
 @pytest.mark.parametrize("lang", LANGS)
-def test_the_ec2_stack_name_warning_and_prompt_name_both_cdc_prefixes(lang: str) -> None:
+def test_the_ec2_stack_name_warning_names_both_cdc_prefixes(lang: str) -> None:
     # The host's CDC deploy role reaches the stacks of both cdc-stack families, so a host stack
-    # named into either falls in its scope. ko and ja named the legacy prefix only (in the
-    # warning under the parameter table and in the AI prompt), as en did before v0.1.439.
+    # named into either falls in its scope. ko and ja named the legacy prefix only in the
+    # warning under the parameter table, as en did before v0.1.439.
     from dsql_migrator.core.cdc import CDC_STACK_NAME_LEGACY_PREFIX, CDC_STACK_NAME_PREFIX
 
     ec2 = (DEPLOY / "cloudformation-ec2.yaml").read_text(encoding="utf-8")
@@ -356,23 +354,22 @@ def test_the_ec2_stack_name_warning_and_prompt_name_both_cdc_prefixes(lang: str)
         CDC_STACK_NAME_LEGACY_PREFIX,
     }
     text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
-    start = text.index(f"\n{_EC2_PARAMETERS[lang]}\n")
+    start = text.index(f"\n{_EC2_DEPLOY[lang]}\n")
     part = _flat(lang, text[start : text.index("\n### 4", start)])  # sections 2 and 3
 
     def bare(prefix: str) -> str:  # the prefix itself, not a stack name or a pattern
         return rf"(?<![A-Za-z0-9_-]){re.escape(prefix)}(?![A-Za-z0-9_*-])"
 
     legacy = [m.start() for m in re.finditer(bare(CDC_STACK_NAME_LEGACY_PREFIX), part)]
-    assert len(legacy) == 2, (lang, legacy)  # the warning and the AI prompt
-    for at in legacy:  # each names the canonical prefix just before
-        assert re.search(bare(CDC_STACK_NAME_PREFIX), part[max(0, at - 24) : at]), lang
+    (at,) = legacy  # the warning, which names the canonical prefix just before
+    assert re.search(bare(CDC_STACK_NAME_PREFIX), part[max(0, at - 24) : at]), lang
 
 
 def _first_boot_callout(lang: str) -> str:
     """The EC2 section's ``[!IMPORTANT]`` callout between the first-boot paragraph (the one
     naming the user-data log) and ``### 4``, its ``>`` markers stripped."""
     text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
-    start = text.index(f"\n{_EC2_PARAMETERS[lang]}\n")
+    start = text.index(f"\n{_EC2_DEPLOY[lang]}\n")
     after_log = text.index("`/var/log/dsql-migrator-userdata.log`", start)
     lines = text[after_log : text.index("\n### 4", after_log)].split("\n")
     (at,) = [i for i, line in enumerate(lines) if line.strip() == "> [!IMPORTANT]"]
@@ -454,7 +451,7 @@ def test_the_ec2_guide_says_the_host_takes_its_settings_and_code_at_first_boot_o
     assert _flat(lang, "`sudo xfs_growfs /var/lib/dsql-migrator`") in flat, lang
     # Nowhere in the EC2 guide's sections 2 and 3 is the file opened or printed.
     text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
-    start = text.index(f"\n{_EC2_PARAMETERS[lang]}\n")
+    start = text.index(f"\n{_EC2_DEPLOY[lang]}\n")
     part = _flat(lang, text[start : text.index("\n### 4", start)])
     for shows in ("sudoedit", "cat /etc/dsql-migrator.env"):
         assert _flat(lang, shows) not in part, (lang, shows)
@@ -496,7 +493,7 @@ def test_the_ec2_guide_cleans_and_rotates_the_secret_an_earlier_startup_log_hold
     generated = ec2["Resources"][resource]["Properties"]["GenerateSecretString"]
 
     text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
-    start = text.index(f"\n{_EC2_PARAMETERS[lang]}\n")
+    start = text.index(f"\n{_EC2_DEPLOY[lang]}\n")
     part = _flat(lang, text[start : text.index("\n### 4", start)])  # sections 2 and 3
     for phrase in (
         _ROOT_ONLY[lang],
@@ -548,7 +545,7 @@ def test_the_ec2_guide_moves_an_earlier_host_to_its_volume_uuid(lang: str) -> No
     assert "nofail" in options.split(","), options
 
     text = (DEPLOY / _DEPLOYMENT[lang]).read_text(encoding="utf-8")
-    start = text.index(f"\n{_EC2_PARAMETERS[lang]}\n")
+    start = text.index(f"\n{_EC2_DEPLOY[lang]}\n")
     part = _flat(lang, text[start : text.index("\n### 4", start)])  # sections 2 and 3
     fstab = (
         f'sudo sed -i "s|^/dev/[^ ]* {mount_point} |UUID=$STATE_UUID {mount_point} |" /etc/fstab'

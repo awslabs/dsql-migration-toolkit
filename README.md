@@ -51,7 +51,7 @@ converts what converts deterministically, loads the data, optionally keeps it in
 | | **Local** | **ECS Fargate** | **EC2 (from source)** |
 |---|---|---|---|
 | Best for | Evaluation, small migrations | Real / large-scale migrations | No containers/ECR or Lambda allowed |
-| Setup | `uv sync` + run | CloudFormation, no image build | CloudFormation, no image |
+| Setup | `uv sync` + run | One command, no image build | One command, no image |
 | Data path | Through your machine | Stays in AWS | Stays in AWS |
 | Guide | below | [Deploy on ECS Fargate](deploy/DEPLOYMENT.md#deploy-on-ecs-fargate) | [Run on a single EC2 host](deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source-lambda-free) |
 
@@ -66,6 +66,13 @@ uv run dsql-migration-toolkit ui
 
 Open `http://127.0.0.1:8080` and start from **Connect**
 ([§1.2](docs/manual/en/01-setup.md#12-run-the-tool-locally) has the options).
+
+To deploy it in your AWS account instead (v0.1.603 or later; add `--target ec2` for EC2), one
+command finds the VPC, subnets and ports, shows what it will create, and asks first:
+
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>"
+```
 
 ## Prerequisites
 

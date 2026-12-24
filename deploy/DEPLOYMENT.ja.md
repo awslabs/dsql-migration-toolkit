@@ -21,7 +21,7 @@ _言語: [English](DEPLOYMENT.md) | [한국어](DEPLOYMENT.ko.md) | **日本語*
   **`internal`** で、**Cognito**（OIDC）ログインは公開時のみ使う opt-in の追加機能です。
 - **[単一 EC2 ホストで実行](#単一-ec2-ホストで実行-ソースからlambda-free)** — アプリを
   **ソースから**（`git` + `uv` + **systemd** サービス）実行し、**SSM ポートフォワード**で接続します
-  （ALB もパブリック IP もなし）。状態は保持型 EBS ボリューム、CDC は**インプロセスで**シード
+  （ALB もインバウンドルールもなし）。状態は保持型 EBS ボリューム、CDC は**インプロセスで**シード
   （オフセットシーダー Lambda なし）。アカウントが**コンテナ/ECR** や **AWS Lambda** を使えない場合。
 
 ---
@@ -125,108 +125,161 @@ DSQL リージョンへのアウトバウンド HTTPS + AWS 認証情報が必�
 > **実運用・大規模な移行に推奨。** データ経路全体がノート PC ではなく AWS 内にとどまります
 > （ソース → Fargate → DSQL）。
 
-イメージのビルド不要で 3 つの方法でデプロイできます — イメージは **ECR Public** にあり、
-CloudFormation が取得します。同じ `deploy/cloudformation.yaml` を次のいずれかで:
+コマンド 1 つでスタックを作成します。このリポジトリの v0.1.603 以降のチェックアウトで実行してください。
 
-- **AI コーディングエージェント（最も簡単）。** エージェント（Claude Code / Kiro / Cursor）がパラメータを発見し、代わりにデプロイします。
-- **AWS Console — 推奨。** テンプレートをアップロードすると、ガイド付きフォームが値を集めます。
-- **AWS CLI。** `aws cloudformation deploy` 1 回でパラメータを渡します。
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<RDS 識別子>"
+```
 
-いずれも [app-stack のデプロイ](#2-app-stack-のデプロイ) に詳細があります — 必要な値はまず
-[前提条件](#1-前提条件) で集めてください。
-
-**UI への到達。** ALB はデフォルトで internal なので、`https://<LoadBalancerDns>/` には
-VPC 内から — VPN、Direct Connect、または SSM ポートフォワードで — アクセスします。設計上、
-公開エンドポイントはありません — Well-Architected SEC05-BP02。公開するには、
-[app-stack のデプロイ](#2-app-stack-のデプロイ) のオーバーライドの注記を参照してください。
-
-<details>
-<summary><b>アーキテクチャ図</b> — 全体トポロジ（app-stack + オプションの CDC on MSK Connect）</summary>
-
-<div align="center">
-  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="AWS アーキテクチャ全体 — オペレーターが HTTPS ALB（オプションで Cognito）経由で ECS Fargate コントロールプレーンアプリに接続し、アプリが Aurora DSQL への Full Load を行い、オプションの CDC パイプラインでは cdc-stack をデプロイして Debezium ソース + カスタム DSQL シンクコネクタが MSK Connect で（S3 からプラグインをロード）実行され、Amazon MSK を経由して Aurora DSQL へストリーミングし、gapless ハンドオフのための VPC 内 offset-seeder Lambda を備える" width="900"></a>
-</div>
-
-</details>
-
-### 使用する AWS サービス
-
-<details>
-<summary><b>スタック別の全サービス</b>（app-stack は常時、cdc-stack は任意）</summary>
-
-移行の**ソース**（RDS / Aurora MySQL または PostgreSQL）は顧客所有であり、両スタックの外部です。Debezium は
-MSK Connect *上で*動作するオープンソースソフトウェアです。
-
-**コントロールプレーンと共有（app-stack）**
-
-| サービス | 役割 |
-| --- | --- |
-| Amazon ECS (Fargate) | 単一タスクのコントロールプレーンアプリ（NiceGUI + エンジン）を実行。 |
-| Amazon ECR | アプリのコンテナイメージを保管（既定では ECR Public イメージ）。 |
-| Elastic Load Balancing (ALB) | アプリへ転送する HTTPS のエントリポイント（既定は `internal`）。 |
-| Amazon Route 53 | カスタムドメイン時のみ — ALB への alias レコードを自分で作成（スタックは作成しない）。 |
-| Amazon Cognito | ALB での OIDC 認証ゲート（パブリックインターネット公開時に必須）。 |
-| AWS Certificate Manager | ALB HTTPS リスナー用の TLS 証明書。 |
-| Amazon VPC | プライベートサブネット、セキュリティグループ、NAT / VPC エンドポイント。 |
-| AWS IAM | 最小権限のロールと DSQL の IAM トークン認証。 |
-| AWS Secrets Manager | UI セッションクッキー署名シークレット（自動作成）。既存のソース認証情報シークレットの再利用は任意。 |
-| Amazon Aurora DSQL | 移行のターゲット（PostgreSQL 互換、IAM 認証、OCC）。 |
-| Amazon S3 | コネクタプラグインのアーティファクト、CodeBuild のソース。 |
-| Amazon CloudWatch (Logs) | アプリとコネクタのログ。CDC のラグ / メトリクス。 |
-| Amazon Bedrock | 任意の AI アシスト（コントロールプレーンのみ）。 |
-| AWS CloudFormation | 両スタックの Infrastructure-as-Code。 |
-
-> **注記** — 通常のデプロイは ECR Public イメージをそのまま使うため、ビルドは不要です。**AWS CodeBuild**
-> はランタイムコンポーネントではなく、ローカルに Docker がない制限されたネットワークで自前
-> イメージをビルドする場合にのみ一度だけ使うオプションのビルドツール（`deploy/codebuild.yaml`）です。
-
-> **重要** — **EC2（ソースから）デプロイ**は ECS / ECR / ALB / Cognito の代わりに **Amazon EC2 + 保持型 EBS
-> ボリューム + AWS Systems Manager**（Session Manager）を使い、**アプリの状態を S3 ではなくその EBS
-> ボリュームに**保持します。このモードでは CDC が Kafka をインプロセスでシードするため、下記の
-> **AWS Lambda** オフセットシーダーは作成されません。（CDC はコネクタアーティファクトのために上記の
-> S3 プラグインバケットを引き続き自動プロビジョニングします。）[単一 EC2 ホストで実行 (ソースから、Lambda-free)](#単一-ec2-ホストで実行-ソースからlambda-free)を参照。
-
-**任意の CDC データプレーン（cdc-stack）**
-
-| サービス | 役割 |
-| --- | --- |
-| Amazon MSK (Serverless) | Kafka のバックボーン。PK でパーティション分割されたテーブルごとのトピックと、DLQ トピック。 |
-| Amazon MSK Connect | Debezium ソースとカスタム DSQL シンクコネクタをホストするマネージド Kafka Connect（JSON コンバータ、`schemas.enable=true` — スキーマレジストリ不要）。 |
-| AWS Lambda | VPC 内のオフセットシーダー（CFN カスタムリソース）— ギャップのない引き継ぎのため Debezium ウォーターマークを自動投入。**MySQL のみ** — PostgreSQL のスタックはレプリケーションスロットから再開するため、シーダーを作成しません。 |
-| Amazon VPC | CDC は指定した VPC（通常はソースの VPC）で動作し、ソースにプライベートに到達 — 必要に応じてスタックがその中に専用サブネット + NAT を作成。 |
-
-</details>
-
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
+残りの値は、この 2 つからすべて見つけます。それぞれの値とその出どころ、作成するリソースを先に表示し、何かを
+作成する前に確認を求めます。デプロイは数分で終わり、最後にアプリの URL を表示します。イメージは
+**ECR Public** に公開されたものを取得するため、ビルドは不要です。
 
 ### 1. 前提条件
 
-何を集めるか。その後すぐ [app-stack のデプロイ](#2-app-stack-のデプロイ) へ進んでください。
-詳細な説明は下記の折りたたみと [パラメータリファレンス](#パラメータリファレンス) にあります。
+- **このリポジトリと [`uv`](https://docs.astral.sh/uv/)** — コマンドを実行するマシンに必要です。
+- **AWS 認証情報** — CloudFormation でスタックのリソース（IAM ロール、ECS、ALB、セキュリティグループ、
+  Secrets Manager シークレット、CloudWatch Logs、公開アクセスでは Cognito）を作成し、ツールの S3 バケットを
+  作成し、RDS、VPC、Aurora DSQL、ACM のリソースを読み取れる権限が必要です。自己署名のテスト証明書を使う場合は、
+  ACM へインポートする権限と `openssl` も必要です。
+- **ソースと同じリージョンの Aurora DSQL クラスター**
+- **このアカウントが所有する VPC** — ソースに到達でき、2 つのアベイラビリティーゾーンのサブネットから
+  インターネットへ出られる必要があります。指定しなければソースの VPC を使います。
+
+### 2. app-stack のデプロイ
+
+`--dsql` にはクラスターの ARN、エンドポイント、識別子のいずれかを、`--source` には RDS または Aurora の
+インスタンスかクラスターの識別子またはエンドポイントを指定します。ソースが RDS にない場合は、場所を直接
+指定してください。
+
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" \
+  --vpc-id "<VPC ID>" --source-cidr 10.20.0.0/16 --source-port 3306
+```
+
+**自動で見つける値**
+
+| 値 | どこから見つけるか | 自分で決めるには |
+| --- | --- | --- |
+| リージョン | クラスターの ARN またはエンドポイント | クラスターの識別子だけを渡すときは `--region`（なければプロファイルのリージョン） |
+| VPC、ソースのセキュリティグループとポート | ソースデータベース | `--source` の代わりに `--vpc-id`、`--source-cidr`、`--source-port` |
+| 2 つのアベイラビリティーゾーンのサブネット | VPC のルートテーブル。外部へ出られるプライベートサブネットを使い、なければパブリックサブネットを使ってタスクにパブリック IP を付けます | `--subnets`、`--alb-subnets` |
+| アプリを開ける範囲 | `internal` の ALB。VPC 自身のアドレス範囲にだけ開きます | `--allow-cidr`、`--public` |
+
+**確認を求めること**
+
+- **HTTPS 証明書。** `--certificate` で ACM 証明書を指定するか `--self-signed` を付ければ、尋ねません。どちらも
+  なければ、ブラウザが警告する自己署名の**テスト**証明書を提案し、以前に作成したものがあれば再利用します。
+- **どれを使うか。** 同等ではない候補が複数あるときは、一覧を表示して選んでもらいます。黙って選ぶことは
+  ありません。
+- **実行してよいか。** 変更内容を表示したあと、最後に確認します。
+
+**よく使うオプション**（すべての一覧は `deploy --help`）
+
+| オプション | 動作 |
+| --- | --- |
+| `--dry-run` | 値と変更内容を表示するだけで、何も適用しません。ツールの S3 バケットと、その中のテンプレートは残ることがあります。 |
+| `--allow-cidr 10.0.0.0/8` | アプリを開けるアドレス範囲を 1 つ指定します。VPN や Direct Connect で接続する場合は、その範囲を指定してください。 |
+| `--ai` | [AI アシスト](#ai-支援変換の有効化-オプション) を有効にします。 |
+| `--set ContainerCpu=4096 --set ContainerMemory=8192` | その他の [テンプレートパラメータ](#パラメータリファレンス) を設定します。この例は、実運用の Full Load 向けの [タスクサイズ](#タスクのサイジング--containercpu--containermemory) です。 |
+| `--stack-name` | デフォルトは `dsql-migration-toolkit`。小文字で、最大 28 文字。 |
+| `--profile` | 使用する AWS プロファイル。 |
+
+#### アプリを開く
+
+ALB はデフォルトで `internal` なので、表示された URL は VPC 内から、または `--allow-cidr` に指定した範囲の VPN や
+Direct Connect 経由で開いてください。ソースは、アプリのサブネットからの接続をソースのポートで受け付ける必要が
+あります。このコマンドはソースのセキュリティグループを変更しません。
+
+ツールは **Connect** 画面から始まり、ソースの認証情報はそこで入力します。その後は
+[**ユーザーマニュアル**](../docs/manual/ja/README.md) に従ってください（[セットアップ](../docs/manual/ja/01-setup.md)
+から）。
+
+#### Cognito サインインを付けて公開する
+
+`--public` はアプリをインターネットに公開し、その手前に必ず Cognito のサインインを置きます。同じリージョンにある、
+所有するドメインの ACM 証明書と、最初のユーザーのメールアドレスが必要です。
+
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<RDS 識別子>" \
+  --public --certificate "<証明書 ARN>" --domain migrate.example.com \
+  --admin-email you@example.com
+```
+
+- Cognito がそのユーザーに一時パスワードをメールで送ります。ユーザーを追加するには
+  [運用者ユーザーの作成](#運用者ユーザーの作成-cognito--cognito-を有効にした場合のみ) を参照してください。
+- `--domain` には証明書に含まれる名前を指定します。デプロイ後に
+  [その名前を ALB に向けて](#dns-を-alb-に向ける--オプション-カスタムドメインのみ) ください。指定しないと
+  アドレスは ALB 自身の名前になり、ブラウザが証明書を警告します。
+- サインインページにはどこからでも到達できます。範囲を絞るには `--allow-cidr` を使います。
+- デプロイ済みのスタックは、internal と公開を切り替えられません。新しい `--stack-name` でもう 1 つデプロイして
+  ください。
+
+#### オプションをファイルに保存する
+
+`--config` なしで初めてデプロイすると、そのときの入力を `./deploy.toml` に保存します（ファイルがすでにあれば
+そのまま残します）。シークレットは含まれず、git の対象からも外れています。自分で書く場合もオプション名をそのまま
+使い、テンプレートパラメータは `[set]` に入れます。
+
+```toml
+dsql = "arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2"
+source = "my-aurora-cluster"
+self-signed = true
+allow-cidr = "10.0.0.0/8"
+
+[set]
+ContainerCpu = 4096
+ContainerMemory = 8192
+```
+
+```bash
+uv run dsql-migration-toolkit deploy --config deploy.toml
+```
+
+ファイルは指定したときだけ読み込まれ、コマンドラインのオプションがファイルより優先されます。
+
+#### スクリプトや AI エージェントから実行する
+
+`--yes` が代わりに答えるのは、最後の実行確認だけです。ほかに尋ねる必要が生じたときは停止し、候補と指定すべき
+オプションを示します。そのため、`--certificate` か `--self-signed` を一緒に指定してください。終了コードは、成功
+（dry run を含む）が 0、失敗が 1、コマンドラインの誤りが 2 です。
+
+AI コーディングエージェントに長いプロンプトは不要です。まず `deploy --dry-run` を実行して結果を見せ、同意を得て
+からデプロイするように指示してください。
+
+#### デプロイした後
+
+```bash
+uv run dsql-migration-toolkit status
+uv run dsql-migration-toolkit deploy
+uv run dsql-migration-toolkit destroy
+```
+
+`status` はスタックの状態、イメージ、URL を表示します。`deploy` をもう一度実行すると
+[更新](#新しいイメージバージョンへの更新) し、`destroy` はスタックを [削除](#teardown) します。`--stack-name` と
+`--region` を指定しなければ、デフォルトのスタック名とプロファイルのリージョンを使います。
+
+<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
+
+### 手動でデプロイする (Console または AWS CLI)
+
+上のコマンドは `deploy/cloudformation.yaml` を適用します。同じテンプレートを手動でデプロイしても、同じスタックが
+できます。必要な値を集めてから、Console か AWS CLI を使ってください。
+
+<details>
+<summary><b>集める値</b> — 必須とオプションのパラメータ</summary>
 
 | 何 | パラメータ | 補足 |
 | --- | --- | --- |
-| アクセス | — | AWS Console（推奨）または AWS CLI v2 — IAM ロール、ECS、ALB、セキュリティグループ、CloudWatch Logs を作成できること。イメージのビルドは不要 — ECR Public から取得します。 |
 | VPC | `VpcId` | ソース DB の VPC が理想的、**DSQL と同一リージョン**。以下のサブネットはここから選びます。 |
 | ALB サブネット 2 つ + タスクサブネット 2 つ | `AlbSubnetIds` / `ServiceSubnetIds` | 異なる AZ。タスクサブネットは**443 の egress**が必要。 |
 | ACM 証明書 | `CertificateArn` | 同一リージョン。ドメインがない場合は `AWS_REGION=<region> deploy/create_test_cert.sh` で自己署名のテスト証明書を作成してください。 |
 | DSQL クラスター ARN | `DsqlClusterArn` | 移行のターゲット。 |
 | ソース DB への到達性 | `SourceDbSecurityGroupId`（推奨）または `SourceDbCidr` | いずれか一方。 |
+| アプリを開ける範囲 | `AllowedIngressCidr` | デフォルトは `10.0.0.0/8`。VPC や VPN の範囲が `172.31.0.0/16` のようにその外にある場合は、その範囲を設定してください。 |
 
 ソース DB の認証情報はデプロイ**後**に UI で入力します（再利用する場合を除き AWS シークレットは
 不要）。それ以外のパラメータはすべて妥当なデフォルトのままです。
-
-<details>
-<summary><b>パラメータの詳細</b> — VPC / サブネット / 証明書のガイダンスと、すべてのオプション値</summary>
-
-#### アクセス
-
-- **AWS Console** へのアクセス（推奨経路）、**または**対象アカウントに認証済みの
-  AWS CLI v2（`aws sts get-caller-identity`）。
-- スタックのリソースを作成する権限: IAM ロール、ECS、ELB (ALB)、EC2 セキュリティ
-  グループ、CloudWatch Logs、Cognito（オプション — 公開 ALB の場合のみ）。
-- イメージのビルドは不要です — イメージは ECR Public から取得されます。（自前ビルドは
-  制限されたネットワーク向けのみ。付録を参照。）
 
 #### フォームを入力する前に知っておくこと
 
@@ -251,84 +304,8 @@ MSK Connect *上で*動作するオープンソースソフトウェアです。
 
 </details>
 
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
-
-### 2. app-stack のデプロイ
-
-`deploy/cloudformation.yaml` をデプロイする 3 つの方法があります — いずれか 1 つを
-選んでください。いずれも同じスタックを作成します。パラメータのリファレンスは
-**パラメータリファレンス** セクションにあります。
-
-| | オプション | 適したケース |
-| --- | --- | --- |
-| **A** | **AI コーディングエージェント** | 最も簡単・ミスが少ない — Claude Code / Kiro / Cursor を使う場合。 |
-| **B** | **AWS Console** | ネイティブピッカー付きのガイド付きフォーム（推奨）。 |
-| **C** | **AWS CLI** | スクリプト化/反復デプロイ。 |
-
-#### オプション A — 最も簡単: AI コーディングエージェントにデプロイさせる
-
-シェルアクセスを持つ AI コーディングエージェント — **Claude Code、Kiro、Cursor、
-あるいは AWS CLI を実行できる任意のエージェント** — を使っている場合は、このデプロイ
-全体をエージェントに任せられます。エージェントはこのガイドを読み、**ほとんどの
-パラメータをご自身の AWS アカウントから発見し**（リージョン、VPC、サブネット、DSQL
-クラスター ARN、ソース DB のセキュリティグループとポート）、本当に判断が必要な数点
-だけをあなたに尋ね、その後 CloudFormation デプロイを実行して URL を出力します。これは
-最もミスの少ない経路です: 手動デプロイで最もつまずきやすいサブネット/AZ の選択、
-`--s3-bucket` によるテンプレートのステージング、スタック名の制限、`CAPABILITY_NAMED_IAM`
-フラグを、エージェントが処理します — **MySQL でも PostgreSQL** でもソースを問わず同様に。
-
-**必要なもの:** エージェントを向けたクローン済みのリポジトリと、ターゲットの Aurora
-DSQL クラスターのアカウント・リージョンに対して**エージェントのシェルで使える AWS
-認証情報**（`aws sts get-caller-identity` が成功すること）。
-
-**このプロンプトをエージェントに貼り付けてください**（2 つの空欄を埋める）:
-
-```text
-deploy/DEPLOYMENT.md（「Deploy on ECS Fargate」）に従って、このリポジトリの ECS Fargate
-app-stack（deploy/cloudformation.yaml）を私の AWS アカウントにデプロイしてください。
-
-ターゲットの Aurora DSQL クラスター: <DSQL cluster ARN or endpoint>
-ソースデータベース: <RDS/Aurora identifier — or "I'll enter it in the UI later">
-
-手順:
-1. deploy/DEPLOYMENT.md と deploy/cloudformation.yaml のパラメータを読む。
-2. 可能な限り、尋ねずに（読み取り専用で）発見する: DSQL の ARN/エンドポイントから
-   リージョンを導出する; ソース DB の VpcId を見つける; その VPC 内の異なる AZ にある
-   2 つのサブネットを AlbSubnetIds と ServiceSubnetIds として選ぶ（ルートテーブルで
-   パブリックかプライベートかを分類する）; ソース DB のセキュリティグループ id
-   （SourceDbSecurityGroupId）とポート（SourceDbPort: MySQL は 3306、PostgreSQL は 5432）を
-   見つける; DsqlClusterArn を確認する。
-3. ACM 証明書がない場合は deploy/create_test_cert.sh を実行し、出力される ARN を使う
-   （自己署名のテスト証明書; ブラウザは警告する — プライベート/internal ALB なら問題ない）。
-4. 解決した全パラメータセットと、正確な `aws cloudformation deploy` コマンドを私に見せ、
-   何かを作成する前に私の承認を待つ。本当に推測できないことだけを尋ねる — 主に: internal ALB
-   （VPN/ピアリングで到達）か internet-facing + Cognito ログインか、そして AI assist
-   （Amazon Bedrock）を有効にするかどうか。
-5. 私の OK が出たらデプロイする — スタック名は小文字で 28 文字以内; テンプレートは
-   --s3-bucket でステージングする（CloudFormation の 51,200 バイトのインライン上限を超えるため）。
-   そのバケットは名前の末尾にランダムなサフィックスを付け、先に `aws s3api head-bucket
-   --expected-bucket-owner` でこのアカウントの所有であることを確認する（違えば止まる）;
-   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM を使う。CREATE_COMPLETE を待ってから、
-   AppUrl 出力とその到達方法を表示する（ALB はデフォルトで internal）。
-
-ガードレール: リージョンは 1 つだけ（DSQL クラスターのもの）; 作成する前に read/describe する;
-既存のリソースを変更・削除しない; すべてを本番として扱う; 曖昧な点があるか、ステップが
-失敗したら、止まって尋ねる。
-```
-
-エージェントは数点の本当の判断（internal か 公開/Cognito か、AI assist を有効にするか、
-コストの承認）を提示し、それ以外はすべて埋めます。**承認する前に、エージェントが解決した
-パラメータセットを確認してください** — エージェントがあなたの認証情報で実行する AWS の
-操作は、あなたの責任です。後で解体するには、エージェントに *「`dsql-migration-toolkit`
-スタックを削除して」* と伝えれば、[Teardown](#teardown) に従います。
-
-> これは下の 2 つの手動経路と同じ `deploy/cloudformation.yaml` を使います — エージェントは
-> パラメータを解決してデプロイを実行するだけです。手作業で行いたい場合（またはエージェントに
-> AWS アクセスがない場合）は、代わりに Console または CLI 経路を使ってください。
-
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
-
-#### オプション B — 推奨: AWS Console (ガイド付きフォーム)
+<details>
+<summary><b>AWS Console</b> — ガイド付きフォーム</summary>
 
 ![CloudFormation — Create stack → Upload a template file](../docs/images/cfn-create-stack.png)
 
@@ -353,16 +330,11 @@ id を入力する代わりに**ご自身のアカウントから選択**しま�
 | フィールド | 入力する値 |
 | --- | --- |
 | `VpcId` | ドロップダウン — ソース DB が存在する VPC。 |
-| `AlbSubnetIds` | サブネットのマルチセレクト — **異なる AZ の 2 つのサブネット**（下のサブネットの注記を参照）。 |
+| `AlbSubnetIds` | サブネットのマルチセレクト — **異なる AZ の 2 つのサブネット**（下の **どのサブネットを選ぶか** を参照。一覧には別の VPC のサブネットも表示され、それを選ぶとデプロイが失敗します）。 |
 | `ServiceSubnetIds` | サブネットのマルチセレクト — **異なる AZ の 2 つのプライベートサブネット**（プライベート/NAT サブネットがない場合は ALB サブネットを流用し `AssignPublicIp=ENABLED` を設定）。 |
 | `CertificateArn` | HTTPS 用の ACM 証明書 ARN — **ドメインがない場合は、すぐ下のコマンドを参照。** |
 | `DsqlClusterArn` | ターゲットの Aurora DSQL クラスター ARN。 |
 | `SourceDbSecurityGroupId`（または `SourceDbCidr`） | いずれか一方 — タスクのソース DB への egress の範囲を指定します。セキュリティグループ id を優先し、ない場合のみ CIDR を使用してください。 |
-
-> [!WARNING]
-> サブネットのドロップダウンは、ご自身の VpcId のものだけでなく、**リージョン内の
-> すべてのサブネット**を一覧表示します。別の VPC のものを選ぶとデプロイが失敗します —
-> 下の **「どのサブネットを選ぶか」** の注記を使って正しいものを選んでください。
 
 **オプション:** 既存のソースシークレットを再利用する場合を除き `SourceSecretArn` は空のまま
 にします — デプロイ後に UI でソースのホスト/ユーザー名/パスワードを入力します。
@@ -440,7 +412,7 @@ MSK の **9098** ポート経由でシードし、そのアドレスは CDC VPC 
 **6. 待機して URL を取得する。** スタックは `CREATE_IN_PROGRESS` →
    `CREATE_COMPLETE` へと進みます（数分。**Events** タブで観察してください）。その後、
    **Outputs** タブを開いて **`AppUrl`** をコピーします — これがツールの URL です
-   （VPC 内から到達してください。上記の「UI への到達」を参照）。
+   （VPC 内から到達してください。[アプリを開く](#アプリを開く) を参照）。
 
 **7. 開く — ツールが表示されるはずです。** ブラウザで `AppUrl` にアクセスします
    （VPC 内から）。**Aurora DSQL Migration Toolkit** の UI が読み込まれます —
@@ -448,18 +420,10 @@ MSK の **9098** ポート経由でシードし、そのアドレスは CDC VPC 
    Conversion → Data Migration → Validation → Cut over）です。読み込まれれば
    デプロイは完了です。**Connect** でソース DB の認証情報を入力して開始します。
 
-> [!NOTE]
-> **▶ 次: 最初の移行を実行する。** デプロイはここで終わりです — UI が起動しています。
-> 各ステップが何をするか、実際の移行をどう進めるかは、
-> [**ユーザーマニュアル**](../docs/manual/ja/README.md) に従ってください（[セットアップ](../docs/manual/ja/01-setup.md)
-> → Connect から開始）。
-
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
-
-#### オプション C — AWS CLI
+</details>
 
 <details>
-<summary><b>AWS CLI コマンドを表示</b></summary>
+<summary><b>AWS CLI</b> — コピーして使うコマンド</summary>
 
 環境をシェル変数として一度設定します。コマンド自体はどのお客様でも同一です。
 最小構成（Dev/Test）のデプロイ:
@@ -501,8 +465,8 @@ export CERTIFICATE_ARN=$(deploy/create_test_cert.sh | sed -n 's/^CertificateArn=
 更新と解体のコマンドでは、ご自身のスタック名を使ってください。
 
 このテンプレートは CloudFormation のインライン アップロード上限(51,200 バイト)を超えて
-いるため、CLI がステージング用の S3 バケットを必要とします(Console はこれを裏側で
-自動的に処理するため、推奨パスになっています)。一度だけ作成するか、この
+いるため、CLI がステージング用の S3 バケットを必要とします(Console はこれを代わりに
+行います)。一度だけ作成するか、この
 アカウント/リージョンに既存のバケットがあれば再利用してください。新しいバケットには
 ランダムなサフィックスを付けてください: アカウント ID とリージョンだけで作った名前は予測でき、
 別の AWS アカウントが先に作成できます。そのうえでこのアカウントがバケットを所有していることを
@@ -540,21 +504,12 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     EnableAiAssist=true \
     BedrockRegion="$AWS_REGION" \
     BedrockModelId=global.anthropic.claude-sonnet-5
-    # BedrockModelId はデフォルト値を表示; 他のモデル選択肢は §8 参照
+    # BedrockModelId はデフォルト値を表示
     # SourceSecretArn=...   # オプション — 既存のソースシークレットを再利用する場合のみ
 ```
 
-> [!TIP]
-> **AI アシスト（推奨）。** `EnableAiAssist=true` + `BedrockRegion` で Schema
-> Conversion と Query Converter の AI DBA を有効にします — オプトインかつ助言専用の
-> 機能で、Anthropic モデル(`anthropic.` 基盤モデル・推論プロファイル)に対する `bedrock:InvokeModel` と
-> `bedrock:InvokeModelWithResponseStream` が付与されます。
-> モデル（`BedrockModelId`、デフォルト `global.anthropic.claude-sonnet-5`）も **AWS
-> アカウントで 1 回有効化** されている必要があります — AWS Marketplace の権限を持つ人が
-> モデルの契約（agreement）を承諾する必要があり、タスクロールにはその権限が意図的に
-> ないためです（§8）。また、タスクが Bedrock エンドポイントへ egress できる必要があります。
-> 両方省略すれば AI なしでデプロイされます（決定論的パスは変わりません）。詳細とモデル
-> 選択は §8 を参照。
+AI 関連の 3 行は [AI アシスト](#ai-支援変換の有効化-オプション) を有効にします。モデルも AWS アカウントで 1 回
+有効化する必要があります。使わない場合は 3 行を外してください。
 
 外部アクセス + Cognito ログインを使う場合は、`--parameter-overrides` に
 次を追加してください:
@@ -599,11 +554,64 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 主な出力: `LoadBalancerDns`、`AppUrl`、`ClusterName`、`ServiceName`、
 `TaskRoleArn`、`CognitoHostedUiDomain`。
 
-ブラウザで **`AppUrl`** を開きます（VPC 内から）。**Aurora DSQL
-Migration Toolkit** の UI が読み込まれます — **Connect** から始まるガイド付き
-ワークフロー（Connect → Evaluation → Schema Conversion →
-Data Migration → Validation → Cut over）です。UI が表示されればデプロイは
-成功です。**Connect** でソース DB の認証情報を入力して開始します。
+</details>
+
+<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
+
+### 使用する AWS サービス
+
+<details>
+<summary><b>アーキテクチャ図</b> — 全体トポロジ（app-stack + オプションの CDC on MSK Connect）</summary>
+
+<div align="center">
+  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="AWS アーキテクチャ全体 — オペレーターが HTTPS ALB（オプションで Cognito）経由で ECS Fargate コントロールプレーンアプリに接続し、アプリが Aurora DSQL への Full Load を行い、オプションの CDC パイプラインでは cdc-stack をデプロイして Debezium ソース + カスタム DSQL シンクコネクタが MSK Connect で（S3 からプラグインをロード）実行され、Amazon MSK を経由して Aurora DSQL へストリーミングし、gapless ハンドオフのための VPC 内 offset-seeder Lambda を備える" width="900"></a>
+</div>
+
+</details>
+
+<details>
+<summary><b>スタック別の全サービス</b>（app-stack は常時、cdc-stack は任意）</summary>
+
+移行の**ソース**（RDS / Aurora MySQL または PostgreSQL）は顧客所有であり、両スタックの外部です。Debezium は
+MSK Connect *上で*動作するオープンソースソフトウェアです。
+
+**コントロールプレーンと共有（app-stack）**
+
+| サービス | 役割 |
+| --- | --- |
+| Amazon ECS (Fargate) | 単一タスクのコントロールプレーンアプリ（NiceGUI + エンジン）を実行。 |
+| Amazon ECR | アプリのコンテナイメージを保管（既定では ECR Public イメージ）。 |
+| Elastic Load Balancing (ALB) | アプリへ転送する HTTPS のエントリポイント（既定は `internal`）。 |
+| Amazon Route 53 | カスタムドメイン時のみ — ALB への alias レコードを自分で作成（スタックは作成しない）。 |
+| Amazon Cognito | ALB での OIDC 認証ゲート（パブリックインターネット公開時に必須）。 |
+| AWS Certificate Manager | ALB HTTPS リスナー用の TLS 証明書。 |
+| Amazon VPC | プライベートサブネット、セキュリティグループ、NAT / VPC エンドポイント。 |
+| AWS IAM | 最小権限のロールと DSQL の IAM トークン認証。 |
+| AWS Secrets Manager | UI セッションクッキー署名シークレット（自動作成）。既存のソース認証情報シークレットの再利用は任意。 |
+| Amazon Aurora DSQL | 移行のターゲット（PostgreSQL 互換、IAM 認証、OCC）。 |
+| Amazon S3 | コネクタプラグインのアーティファクト、CodeBuild のソース。 |
+| Amazon CloudWatch (Logs) | アプリとコネクタのログ。CDC のラグ / メトリクス。 |
+| Amazon Bedrock | 任意の AI アシスト（コントロールプレーンのみ）。 |
+| AWS CloudFormation | 両スタックの Infrastructure-as-Code。 |
+
+> **注記** — 通常のデプロイは ECR Public イメージをそのまま使うため、ビルドは不要です。**AWS CodeBuild**
+> はランタイムコンポーネントではなく、ローカルに Docker がない制限されたネットワークで自前
+> イメージをビルドする場合にのみ一度だけ使うオプションのビルドツール（`deploy/codebuild.yaml`）です。
+
+> **重要** — **EC2（ソースから）デプロイ**は ECS / ECR / ALB / Cognito の代わりに **Amazon EC2 + 保持型 EBS
+> ボリューム + AWS Systems Manager**（Session Manager）を使い、**アプリの状態を S3 ではなくその EBS
+> ボリュームに**保持します。このモードでは CDC が Kafka をインプロセスでシードするため、下記の
+> **AWS Lambda** オフセットシーダーは作成されません。（CDC はコネクタアーティファクトのために上記の
+> S3 プラグインバケットを引き続き自動プロビジョニングします。）[単一 EC2 ホストで実行 (ソースから、Lambda-free)](#単一-ec2-ホストで実行-ソースからlambda-free)を参照。
+
+**任意の CDC データプレーン（cdc-stack）**
+
+| サービス | 役割 |
+| --- | --- |
+| Amazon MSK (Serverless) | Kafka のバックボーン。PK でパーティション分割されたテーブルごとのトピックと、DLQ トピック。 |
+| Amazon MSK Connect | Debezium ソースとカスタム DSQL シンクコネクタをホストするマネージド Kafka Connect（JSON コンバータ、`schemas.enable=true` — スキーマレジストリ不要）。 |
+| AWS Lambda | VPC 内のオフセットシーダー（CFN カスタムリソース）— ギャップのない引き継ぎのため Debezium ウォーターマークを自動投入。**MySQL のみ** — PostgreSQL のスタックはレプリケーションスロットから再開するため、シーダーを作成しません。 |
+| Amazon VPC | CDC は指定した VPC（通常はソースの VPC）で動作し、ソースにプライベートに到達 — 必要に応じてスタックがその中に専用サブネット + NAT を作成。 |
 
 </details>
 
@@ -745,6 +753,9 @@ aws cognito-idp admin-create-user \
 
 ### 検証
 
+`uv run dsql-migration-toolkit status` で、スタックの状態、イメージ、URL を確認できます。ECS サービスとログは
+次のように確認します。
+
 ```bash
 # ECS サービスは runningCount = desiredCount (1) に達し、ACTIVE であるべきです。
 aws ecs describe-services --cluster "$(... ClusterName ...)" \
@@ -784,9 +795,28 @@ Schema Conversion → Data Migration → Validation → Cut over）に移動す�
 
 ### 新しいイメージバージョンへの更新
 
+チェックアウトを最新にして、`deploy` をもう一度実行します。
+
+```bash
+git pull
+uv run dsql-migration-toolkit deploy
+```
+
+イメージはチェックアウトのバージョンに変わります。指定しなかったパラメータは現在の値のままなので、`--dsql` と
+`--source` は不要です。変更内容を表示し、置き換えや削除になるものに印を付けてから、確認を求めます。`--yes` を
+付けた場合、サインインユーザーやロードバランサーを置き換えたり削除したりする更新は、適用せずに停止します。
+**実行中のジョブを先に終えるか停止してください。** 更新でアプリが再起動することがあります。
+
+設定を変えるときは、`deploy --set ContainerCpu=4096 --set ContainerMemory=8192` のように変えるものだけを指定します。
+自前のイメージで動いているスタックは、`--set ContainerImageUri=<イメージ URI>` で別のイメージを指定するまで、
+そのイメージを使い続けます。
+
 このガイドの以前のバージョンで作成したアプリスタックの名前は `mysql-dsql-migrator`(シングル EC2
 ホストでは `mysql-dsql-migrator-ec2`)のままです: CloudFormation はスタック名を変更できません。
 更新と解体のコマンドでは、ご自身のスタック名を使ってください。
+
+<details>
+<summary><b>手動で行う</b> — 自前のイメージをビルドして AWS CLI で更新</summary>
 
 新しいタグをビルドしてプッシュし、新しい `ContainerImageUri` で再デプロイします。
 ECS はタスクのローリング置き換えを実行します。`$TEMPLATE_BUCKET` は上の AWS CLI デプロイのセクションで
@@ -817,9 +847,12 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 先に作成できます。デプロイに使ったバケットを別のアカウントが所有している場合は、下のセキュリティに関する
 注記の *このアカウントで以前のバージョンを実行した場合は?* を参照してください。
 
+</details>
+
 > [!IMPORTANT]
 > **PostgreSQL ソースで v0.1.503 以降にアップグレードする場合は、完全なテンプレート**
-> （上記の `--template-file deploy/cloudformation.yaml`）**が必要です** — 既存テンプレートに
+> （`deploy` コマンドは常にこれを適用します。手動の場合は
+> `--template-file deploy/cloudformation.yaml`）**が必要です** — 既存テンプレートに
 > 対する `ContainerImageUri` のみの上書きでは不十分です。PostgreSQL の cdc-stack は常に
 > アプリ自身が MSK の 9098 ポート経由でシードし、それにはテンプレートだけが付与できる
 > 2 つ（`MskEgress` セキュリティグループ規則と、タスクロールの `cdc-external-seed`
@@ -873,8 +906,15 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 ### AI 支援変換の有効化 (オプション)
 
 AI アシストは opt-in であり、`bedrock:InvokeModel` と `bedrock:InvokeModelWithResponseStream` を **`anthropic.`
-プロバイダーにスコープを限定して** 付与します。これらのオーバーライドで再デプロイします（`...` は上の
-デプロイコマンドの残りの部分）。テンプレートバケットから、その所有者の確認を経てデプロイします:
+プロバイダーにスコープを限定して** 付与します。初回のデプロイでも、その後でも、次のように有効にします。
+
+```bash
+uv run dsql-migration-toolkit deploy --ai
+```
+
+デフォルトのモデルを変えるには `--set BedrockModelId=global.anthropic.claude-opus-5` を追加します。手動の場合は、
+これらのオーバーライドで再デプロイします（`...` は AWS CLI のデプロイコマンドの残りの部分）。テンプレートバケット
+から、その所有者の確認を経てデプロイします:
 
 ```bash
 aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCOUNT" \
@@ -940,6 +980,16 @@ yet* で拒否された場合は、上記のとおり契約を承諾してから
 
 ### Teardown
 
+CDC インフラをデプロイした場合は、先にアプリから削除し、その後アプリスタックを削除します。
+
+```bash
+uv run dsql-migration-toolkit destroy
+```
+
+`destroy` は、削除するものと残すものを表示し、スタック名の入力を求めます。削除するのはアプリスタックだけで、
+このツールの CDC インフラがリージョンに残っている間は拒否します。S3 バケット、証明書、Aurora DSQL クラスターと
+そのデータ、ソースデータベースはそのまま残ります。
+
 > [!WARNING]
 > **完全な teardown の順序 (すべてのリソースを削除 / すべてのコストを停止)。** 移行は
 > 最大 3 つのスタックと、どのスタックも所有しない S3 バケット 1 つを使用します。何も —
@@ -953,7 +1003,7 @@ yet* で拒否された場合は、上記のとおり契約を承諾してから
 >    （実際の cdc-stack 名を使用してください — デフォルトは `dsql-cdc-stack` で、レガシーの
 >    デプロイでは `mysql-dsql-cdc-stack` の場合があります）。
 >    （CDC は別の `cdc-stack` です。CDC のドキュメントを参照。）
-> 2. **app-stack** — `deploy/teardown.sh`（下記）。
+> 2. **app-stack** — `destroy`（上記）、手動の場合は `deploy/teardown.sh`（下記）。
 > 3. **build-stack** — Option B（CodeBuild）を使用した場合のみ（下記）。
 > 4. **プラグインバケット（ある場合）** — アプリが管理バケットを自ら作成するため、どのスタックも
 >    所有しておらず、どの `delete-stack` でも削除されません:
@@ -973,13 +1023,14 @@ yet* で拒否された場合は、上記のとおり契約を承諾してから
 > 5. **何も残っていないことを確認** — `mysql-dsql-*`、`dsql-migration-toolkit*` または `dsql-cdc-*` の CloudFormation
 >    スタックが残っていないこと
 >    （`aws cloudformation list-stacks --query "StackSummaries[?(starts_with(StackName,\`mysql-dsql\`) || starts_with(StackName,\`dsql-migration-toolkit\`) || starts_with(StackName,\`dsql-cdc-\`)) && StackStatus!=\`DELETE_COMPLETE\`].StackName"`）、
->    加えて、作成したすべての **Route 53** レコードと **CodeBuild ソース S3 バケット**。
+>    加えて、作成したすべての **Route 53** レコードと **CodeBuild ソース S3 バケット**、
+>    ACM の自己署名の**テスト証明書**。
 
 このガイドの以前のバージョンで作成したアプリスタックの名前は `mysql-dsql-migrator`(シングル EC2
 ホストでは `mysql-dsql-migrator-ec2`)のままです: CloudFormation はスタック名を変更できません。
 更新と解体のコマンドでは、ご自身のスタック名を使ってください。
 
-ヘルパースクリプトを使用します（スタックを削除して待機します。デフォルトでは ECR
+手動の場合は、ヘルパースクリプトを使用します（スタックを削除して待機します。デフォルトでは ECR
 リポジトリを保持します）。スタック名の指定が必要で、リージョンにその名前のスタックがなければ
 何も削除せずにそう表示します。スタックがすでに削除済みなら、`DELETE_ECR=true` を付ければ ECR
 リポジトリを削除できます:
@@ -1140,8 +1191,8 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 
 **コンテナ/ECR や AWS Lambda を使えないアカウント**向けです。同じコントロールプレーンアプリが、
 VPC 内の **EC2 ホスト 1 台でソースのまま**、**systemd サービス**として動作します — イメージビルドも
-ECR も ALB もありません。UI には **SSM ポートフォワード**で接続します（ホストにはパブリック IP も
-インバウンドルールもありません）。状態（Full Load ジョブ / セッション）は**保持型 EBS ボリューム**
+ECR も ALB もありません。UI には **SSM ポートフォワード**で接続します（ホストには
+インバウンドルールがありません）。状態（Full Load ジョブ / セッション）は**保持型 EBS ボリューム**
 にあり、再起動後も保持され、**S3 バケットは不要です。** CDC では Kafka を**インプロセスで**シード
 するため、Fargate と異なり**オフセットシーダー Lambda を作成しません**（`SeedMode=External`）。
 
@@ -1176,18 +1227,16 @@ ECR も ALB もありません。UI には **SSM ポートフォワード**で�
 
 ### 1. 前提条件
 
-- **インターネット egress ができるプライベートサブネット（NAT ゲートウェイ）。** ホストには
-  **パブリック IP がなく**、**初回起動時に `uv`・CPython・Python ホイールの取得とリポジトリの
-  クローンをすべて公開インターネット**（astral.sh · PyPI · GitHub）から行い、その後もソース
-  DB・DSQL・AWS API へは同じ egress で到達します。VPC エンドポイントだけでは不十分です
-  （これらの公開ソースは PrivateLink では取得できません）。**ソース DB（MySQL または PostgreSQL）と同じ VPC**
-  （CDC を使う場合は MSK とも同じ VPC）に配置してください。
-- **AWS CLI と Session Manager プラグイン**（ご自身のマシンに）— UI を開く手段です（ALB や
-  公開エンドポイントはなく、SSM でポートフォワードします）。
-  [インストール手順](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)。
-- **CDC を使う場合のみ — ホストサブネットの CIDR。** これを cdc-stack に渡すと、MSK が
-  インプロセスシードのためにホストをポート 9098 で許可します（下記
-  [ホストを MSK 9098 に許可](#5-ホストを-msk-9098-に許可-cdc-のみ) を参照）。
+- **このリポジトリ、[`uv`](https://docs.astral.sh/uv/)、AWS CLI と Session Manager プラグイン** — ご自身の
+  マシンに必要です。UI はこのプラグインで開きます
+  （[インストール手順](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)）。
+- **AWS 認証情報** — CloudFormation でスタックのリソース（IAM ロール、EC2 インスタンス、EBS ボリューム、
+  セキュリティグループ、Secrets Manager シークレット）を作成し、ツールの S3 バケットを作成し、RDS、VPC、
+  Aurora DSQL のリソースを読み取れる権限が必要です。
+- **インターネットへ出られるサブネット** — ソースと同じ VPC（CDC を使う場合は MSK とも同じ VPC）に必要です。
+  ホストは**初回起動時に `uv`、CPython、Python ホイールの取得とリポジトリのクローンをすべて公開
+  インターネット**（astral.sh · PyPI · GitHub）から行うため、VPC エンドポイントだけでは不十分です。NAT
+  ゲートウェイのあるプライベートサブネットが最適です。
 - **ホストがアプリソースを取得する方法。** デフォルト（`SourceMode=git`）は公開リポジトリを
   HTTPS でクローンします — 認証情報は不要。ホストのネットワークがリポジトリに到達できない
   場合は、チェックアウトの tarball をこのアカウントが所有するバケットにアップロードして
@@ -1197,7 +1246,35 @@ ECR も ALB もありません。UI には **SSM ポートフォワード**で�
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
-### 2. 必須 / 主要パラメータ
+### 2. デプロイ
+
+このリポジトリの v0.1.603 以降のチェックアウトで実行してください。
+
+```bash
+uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>" --source "<RDS 識別子>"
+```
+
+動作は [ECS Fargate のデプロイ](#2-app-stack-のデプロイ) と同じです。リージョン、VPC、セキュリティグループ、
+ポートを見つけ、値と変更内容を表示し、何かを作成する前に確認を求めます。違いは次のとおりです。
+
+- サブネットは 1 つだけ選びます。外部へ出られるプライベートサブネットを使い、なければホストにパブリック IP を
+  付けるパブリックサブネットを使います。別のサブネットは `--subnets` で指定します。
+- ロードバランサーがないため、証明書、`--public`、`--allow-cidr` もありません。
+- デフォルトのスタック名は `dsql-migration-toolkit-ec2` です。`status` と `destroy` には `--stack-name` でこの
+  名前を指定してください。
+- 自分で用意した tarball を実行するには `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>` を、CDC で
+  ホストから MSK への egress を絞るには `--set MskEgressCidr=<CIDR>` を使います。
+
+最後に、[UI を開く](#4-ui-に接続する-ssm-ポートフォワード) ためのポートフォワードコマンドを表示します。
+初回起動は約 3〜4 分かかります: ホストが 443 経由で Python 3.12 と wheel をインストールし、
+`uv sync --extra cdc-external`（インプロセスシードに必要な `kafka-python` と MSK IAM 署名機を含む）
+を実行してからサービスを開始します。進捗はホストの `/var/log/dsql-migrator-userdata.log` にあります
+（root だけが読めるので `sudo` で見てください）。
+
+#### パラメータと手動デプロイ
+
+<details>
+<summary><b>パラメータ</b> — <code>--set</code>、Console、AWS CLI で使う値</summary>
 
 | パラメータ | 必須 | デフォルト | 内容 |
 | --- | --- | --- | --- |
@@ -1211,7 +1288,7 @@ ECR も ALB もありません。UI には **SSM ポートフォワード**で�
 | `InstanceType` | いいえ | `t3.large` | コントロールプレーンホストのサイズ。 |
 | `StateVolumeSizeGiB` | いいえ | `20` | 保持型 EBS 状態ボリューム。大きなテーブルの Full Load でローカル CSV がスピルする場合は大きく。 |
 | `SourceSecretArn` | いいえ | `""` | 既存のソース資格情報シークレットを再利用する場合のみ（それ以外は UI でユーザー名/パスワードを入力）。 |
-| `EnableActivityLogCloudWatch` | いいえ | `false` | `true` にすると、アプリはアクティビティログのイベントごとに JSON 1 行を stdout にも出力し、このホストでは CloudWatch ではなく journald がそれを記録します（`journalctl -u dsql-migrator`）。**Settings → Activity log**（*Mirror to the system journal*）から実行時にも切り替えられ、再起動すると `/etc/dsql-migrator.env` にある値に戻ります（[§3](#3-デプロイ) を参照）。 |
+| `EnableActivityLogCloudWatch` | いいえ | `false` | `true` にすると、アプリはアクティビティログのイベントごとに JSON 1 行を stdout にも出力し、このホストでは CloudWatch ではなく journald がそれを記録します（`journalctl -u dsql-migrator`）。**Settings → Activity log**（*Mirror to the system journal*）から実行時にも切り替えられ、再起動すると `/etc/dsql-migrator.env` にある値に戻ります（[§3](#3-ホストの更新) を参照）。 |
 | `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | いいえ | off / `global.anthropic.claude-sonnet-5` | opt-in の Bedrock AI アシスト（EC2 では IAM スコープをモデルから導出）。 |
 | `KeyName` | いいえ | `""` | オプションの SSH キー。SSM が主要なアクセス経路なので通常は空（ホストにはインバウンドルールが一切なし）。 |
 
@@ -1220,77 +1297,20 @@ ECR も ALB もありません。UI には **SSM ポートフォワード**で�
 > デプロイロールのスコープに入ります — `dsql-cdc-*` は標準の cdc-stack 系列、`mysql-dsql-cdc-*`
 > は引き続き受け付けられるレガシー系列です）。`dsql-migration-toolkit-ec2` が適切です。
 
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
+</details>
 
-### 3. デプロイ
+<details>
+<summary><b>AWS Console</b> — ガイド付きフォーム</summary>
 
-このスタック（`deploy/cloudformation-ec2.yaml`）をデプロイする 3 つの方法 — **いずれか 1 つを選択**（いずれも同じホストを作成。パラメータは上の表を参照）:
-
-| | オプション | 適したケース |
-| --- | --- | --- |
-| **A** | **AI コーディングエージェント** | 最も簡単・ミスが少ない — Claude Code / Kiro / Cursor。 |
-| **B** | **AWS Console** | ネイティブピッカー付きガイド付きフォーム（推奨）。 |
-| **C** | **AWS CLI** | スクリプト化/反復。 |
-
-#### オプション A — 最も簡単: AI コーディングエージェントにデプロイさせる
-
-シェルアクセスを持つエージェント（**Claude Code、Kiro、Cursor、あるいは AWS CLI を実行できる
-任意のエージェント**）は、パラメータをご自身のアカウントから発見し、このデプロイを実行できます —
-[Fargate のオプション A](#2-app-stack-のデプロイ) と同じ考え方ですが、ソースから実行する EC2
-スタックを対象とします（UI には SSM ポートフォワードで到達; ALB/Cognito なし）。クローン済みの
-リポジトリと、**エージェントのシェルで使える AWS 認証情報**（`aws sts get-caller-identity` が
-成功すること）が必要です。このプロンプトを貼り付けてください（2 つの空欄を埋める）:
-
-```text
-deploy/DEPLOYMENT.md（「Run on a single EC2 host」）に従って、このリポジトリの単一 EC2 ホストの
-app-stack（deploy/cloudformation-ec2.yaml）を私の AWS アカウントにデプロイしてください。
-
-ターゲットの Aurora DSQL クラスター: <DSQL cluster ARN or endpoint>
-ソースデータベース: <RDS/Aurora identifier — or "I'll enter it in the UI later">
-
-手順:
-1. deploy/DEPLOYMENT.md（「Run on a single EC2 host」）と deploy/cloudformation-ec2.yaml の
-   パラメータを読む。
-2. 可能な限り、尋ねずに（読み取り専用で）発見する: DSQL の ARN/エンドポイントからリージョンを
-   導出する; ソース DB の VpcId を見つける; HostSubnetId = その VPC の NAT-egress プライベート
-   サブネット（ルートテーブルに 0.0.0.0/0 -> NAT ゲートウェイがある）を、CDC を実行するなら MSK と
-   同じ場所で選ぶ; そのサブネットの CIDR を MskEgressCidr 用に読む; ソース DB の
-   SourceDbSecurityGroupId とそのポート（SourceDbPort: MySQL は 3306、PostgreSQL は 5432）を
-   見つける; DsqlClusterArn を確認する。
-3. 解決した全パラメータセットと、正確な `aws cloudformation deploy` コマンドを私に見せ、何かを
-   作成する前に私の承認を待つ。本当に推測できないことだけを尋ねる — 主に: CDC を実行するかどうか
-   （サブネットの選択と MskEgressCidr に影響する）、SourceMode git（デフォルト; 公開リポジトリを
-   クローンする）か s3 か、そして AI assist（Amazon Bedrock）を有効にするかどうか。
-4. 私の OK が出たらデプロイする — テンプレートは --s3-bucket でステージングする（CloudFormation の
-   51,200 バイトのインライン上限を超えるため）。そのバケットは名前の末尾にランダムなサフィックスを
-   付け、先に `aws s3api head-bucket --expected-bucket-owner` でこのアカウントの所有であることを
-   確認する（違えば止まる）; --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM を
-   使う; スタック名は dsql-migration-toolkit-ec2 にする（dsql-cdc- または mysql-dsql-cdc- で始めてはいけない）。
-   CREATE_COMPLETE を待ってから、SSM ポートフォワードで UI に到達する方法を私に伝える。
-
-ガードレール: リージョンは 1 つだけ（DSQL クラスターのもの）; 作成する前に read/describe する;
-既存のリソースを変更・削除しない; すべてを本番として扱う; 曖昧な点があるか、ステップが失敗したら、
-止まって尋ねる。
-```
-
-**承認する前に、解決されたパラメータを確認してください** — エージェントがあなたの認証情報で実行
-する AWS の操作は、あなたの責任です。後で解体するには、エージェントに *「`dsql-migration-toolkit-ec2`
-スタックを削除して」* と伝えれば、[Teardown](#6-teardown) に従います。
-
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
-
-#### オプション B — 推奨: AWS Console (ガイド付きフォーム)
-
-テンプレートをアップロードしてガイド付きフォームを入力します（`VpcId` / `HostSubnetId` は
+`deploy/cloudformation-ec2.yaml` をアップロードしてフォームを入力します（`VpcId` / `HostSubnetId` は
 ネイティブピッカー。Console がテンプレートをステージングするため、S3 バケットは不要）。手順は
-[オプション B — AWS Console](#2-app-stack-のデプロイ) と同じです — このテンプレートを選び、上記の
-EC2 パラメータを入力し、スタック名を `dsql-migration-toolkit-ec2` にするだけです。
+[ECS Fargate の手動デプロイ](#手動でデプロイする-console-または-aws-cli) と同じです — このテンプレートを選び、
+上記のパラメータを入力し、スタック名を `dsql-migration-toolkit-ec2` にするだけです。
 
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
+</details>
 
-#### オプション C — AWS CLI
-
-`aws cloudformation deploy` 1 回:
+<details>
+<summary><b>AWS CLI</b> — コピーして使うコマンド</summary>
 
 ```bash
 # --- ご自身の環境 (ここを編集) -----------------------------------------------
@@ -1339,10 +1359,21 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     # （ホストはこのアカウントが所有するバケットからのみダウンロードします）
 ```
 
-初回起動は約 3〜4 分: ホストが 443 経由で Python 3.12 + wheel をインストールし、
-`uv sync --extra cdc-external`（インプロセスシードに必要な `kafka-python` + MSK IAM 署名機を含む）
-を実行してからサービスを開始します。進捗はホストの `/var/log/dsql-migrator-userdata.log` にあります
-（root だけが読めるので `sudo` で見てください）。
+</details>
+
+<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
+
+<a id="3-デプロイ"></a>
+
+### 3. ホストの更新
+
+変えたい値だけを指定して `deploy` をもう一度実行します。それ以外は現在の値のままです。
+
+```bash
+uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
+```
+
+これでホストのアプリが新しいバージョンになることはなく、一部の設定はホスト側でも変更が必要です。
 
 > [!IMPORTANT]
 > **ホストは設定とコードを初回起動時にしか取り込みません。** インスタンスが最初に起動するとき、
@@ -1381,6 +1412,9 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > AWS が新しい Amazon Linux 2023 イメージを公開すると、それ以降のどの更新でもインスタンスが置き換えられます（テンプレートは常に最新のイメージを使います）。
 > スタック更新による置き換えはテストされていないため、移行の実行中には実行しないでください。
 > 再起動や置き換えは、進行中の Full Load や Validation を停止させます。
+
+<details>
+<summary><b>以前のテンプレートから作成したホスト</b> — 手動で直す 2 点</summary>
 
 > [!WARNING]
 > **以前のテンプレートで作成したホストは、2 つの点を手動で修正する必要があります。** 起動スクリプトは
@@ -1458,11 +1492,15 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 >   unset S && sudo systemctl restart dsql-migrator
 > ```
 
+</details>
+
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
 ### 4. UI に接続する (SSM ポートフォワード)
 
-スタックは `HostInstanceId` とすぐ実行できる `SsmPortForwardCommand` を出力します:
+`deploy` は終了時に、すぐ実行できるポートフォワードコマンドを表示し、
+`status --stack-name dsql-migration-toolkit-ec2` がそれをもう一度表示します。手動の場合は、スタック出力の `HostInstanceId` と、同じ
+コマンドである `SsmPortForwardCommand` を使います:
 
 ```bash
 INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name dsql-migration-toolkit-ec2 \
@@ -1498,10 +1536,15 @@ CDC ではホストが Kafka をインプロセスでシードするため、MSK
 ホストでは `mysql-dsql-migrator-ec2`)のままです: CloudFormation はスタック名を変更できません。
 更新と解体のコマンドでは、ご自身のスタック名を使ってください。
 
-CDC をデプロイした場合は、**ホストが稼働しているうちに先に**削除してください — **Data Migration**
-ステップで **Delete all CDC infrastructure** を使います。この削除はホスト上のアプリから実行される
-ため、先にホストを削除すると cdc-stack を手動（`aws cloudformation delete-stack`）で削除することに
-なります。その後、EC2 ホストを解体します:
+CDC をデプロイした場合は、**ホストが稼働しているうちに先に**削除してください: **Start over（右上） → Delete all
+CDC infrastructure**。この削除はホスト上のアプリから実行されるため、先にホストを削除すると、cdc-stack を手動
+（`aws cloudformation delete-stack`）で削除することになります。その後:
+
+```bash
+uv run dsql-migration-toolkit destroy --stack-name dsql-migration-toolkit-ec2
+```
+
+削除するものと残すものを表示し、スタック名の入力を求めます。手動で行う場合:
 
 ```bash
 # この名前のスタックがあるときだけ削除します: なければ describe-stacks が失敗します。この確認が
@@ -1597,7 +1640,7 @@ AI アシストは既定でオフです。UI からオンにできます。UI �
 > **さらに Fargate デプロイでもほとんどはスキップします。** イメージは ECR Public に
 > 公開されており、CloudFormation がデフォルトでそれを取得するため、何もビルドしません。
 > ネットワークが ECR Public に到達できない場合にのみ、自前のイメージをビルドしてください
-> （その結果を `ContainerImageUri` として渡します）。以下の Option A または B を選んで
+> （その結果を `deploy --set ContainerImageUri=<イメージ URI>` で渡します）。以下の Option A または B を選んで
 > ください。どちらも ECR リポジトリを作成し、`deploy/Dockerfile` を `linux/amd64` 向けに
 > ビルドし、ECR にプッシュして、イメージ URI を出力します。
 

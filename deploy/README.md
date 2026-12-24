@@ -10,7 +10,7 @@ references these templates and scripts by path).
 
 **[`DEPLOYMENT.md`](DEPLOYMENT.md)** ([한국어](DEPLOYMENT.ko.md) · [日本語](DEPLOYMENT.ja.md))
 is the full step-by-step: run locally in one command, deploy on **ECS Fargate**
-(AWS Console, AWS CLI, or an AI agent), or run **from source on a single EC2 host**
+with one command (or by hand in the AWS Console or CLI), or run **from source on a single EC2 host**
 (no container / Lambda) — prerequisites, parameters, custom domain / Cognito / AI
 assist, teardown, and troubleshooting.
 

@@ -22,7 +22,7 @@ Pick one — each mode has its own section below.
   public exposure.
 - **[Run on a single EC2 host](#run-on-a-single-ec2-host-from-source-lambda-free)** —
   runs the app **from source** (`git` + `uv` + a **systemd** service), reached over an
-  **SSM port-forward** (no ALB, no public IP); state on a retained EBS volume, CDC seeded
+  **SSM port-forward** (no ALB, no inbound rule); state on a retained EBS volume, CDC seeded
   **in-process** (no offset-seeder Lambda). For accounts that can't use
   **containers/ECR** or **AWS Lambda**.
 
@@ -128,108 +128,165 @@ for a real migration use **[ECS Fargate](#deploy-on-ecs-fargate)**.
 > **Recommended for production — real, large-scale migrations.** The whole data path
 > stays inside AWS (source → Fargate → DSQL), not your laptop.
 
-Three ways to deploy, no image build needed — the image is on **ECR Public** and
-CloudFormation pulls it. Deploy the same `deploy/cloudformation.yaml` via:
+One command creates the stack. Run it from a checkout of this repository, v0.1.603 or later:
 
-- **AI coding agent (easiest).** An agent — Claude Code / Kiro / Cursor — discovers the parameters and runs the deploy for you.
-- **AWS Console — recommended.** Upload the template; a guided form collects the values.
-- **AWS CLI.** One `aws cloudformation deploy` with parameter overrides.
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>"
+```
 
-Both are detailed in [Deploy the app-stack](#2-deploy-the-app-stack) — gather the values
-first in [Prerequisites](#1-prerequisites).
-
-**Reaching the UI.** The ALB is `internal` by default, so browse
-`https://<LoadBalancerDns>/` from inside the VPC — over VPN, Direct Connect, or an SSM
-port-forward. There is no public endpoint by design — Well-Architected SEC05-BP02. To
-expose it publicly, see the override note under [Deploy the app-stack](#2-deploy-the-app-stack).
-
-<details>
-<summary><b>Architecture diagram</b> — full topology (app-stack + optional CDC on MSK Connect)</summary>
-
-<div align="center">
-  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="Full AWS architecture — the operator reaches the ECS Fargate control-plane app through an HTTPS ALB (optional Cognito); the app drives Full Load to Aurora DSQL and, for the optional CDC pipeline, deploys the cdc-stack whose Debezium source + custom DSQL sink connectors run on MSK Connect (plugins from S3), streaming through Amazon MSK to Aurora DSQL, with an in-VPC offset-seeder Lambda for a gapless handoff" width="900"></a>
-</div>
-
-</details>
-
-### AWS services used
-
-<details>
-<summary><b>Every service, by stack</b> (app-stack always; cdc-stack optional)</summary>
-
-The migration **source** (RDS / Aurora MySQL or PostgreSQL) is customer-owned and external
-to both stacks. Debezium is open-source software running *on* MSK Connect.
-
-**Control plane & shared (app-stack)**
-
-| Service | Role |
-| --- | --- |
-| Amazon ECS (Fargate) | Runs the single-task control-plane app (NiceGUI + engine). |
-| Amazon ECR | Stores the app container image (published ECR Public image by default). |
-| Elastic Load Balancing (ALB) | HTTPS entry point forwarding to the app (`internal` by default). |
-| Amazon Route 53 | Custom domain only — you create an alias record to the ALB (not provisioned by the stack). |
-| Amazon Cognito | OIDC auth gate at the ALB (required when exposed to the public internet). |
-| AWS Certificate Manager | TLS certificate for the ALB HTTPS listener. |
-| Amazon VPC | Private subnets, security groups, NAT / VPC endpoints. |
-| AWS IAM | Least-privilege roles and DSQL IAM-token auth. |
-| AWS Secrets Manager | UI session-cookie signing secret (auto-created); optional reuse of an existing source-creds secret. |
-| Amazon Aurora DSQL | The migration target (PostgreSQL-compatible, IAM auth, OCC). |
-| Amazon S3 | Connector plugin artifacts, CodeBuild source. |
-| Amazon CloudWatch (Logs) | App and connector logs; CDC lag / metrics. |
-| Amazon Bedrock | Optional AI assist (control plane only). |
-| AWS CloudFormation | Infrastructure-as-code for both stacks. |
-
-> **Note** — A normal deploy uses the ECR Public image as-is (no build). **AWS CodeBuild** is not a
-> runtime component — it's an optional build tool (`deploy/codebuild.yaml`) used once
-> only when you must build your own image on a restricted network.
-
-> **Important** — **EC2 (from-source) deploy** uses **Amazon EC2 + a retained EBS volume + AWS Systems
-> Manager** (Session Manager) in place of ECS / ECR / ALB / Cognito, and keeps **app
-> state on that EBS volume instead of S3**. In that mode CDC seeds Kafka in-process, so
-> the **AWS Lambda** offset-seeder below is **not** created. (CDC still auto-provisions
-> the S3 plugin bucket above for the connector artifacts.) See [Run on a single EC2 host (from source, Lambda-free)](#run-on-a-single-ec2-host-from-source-lambda-free).
-
-**Optional CDC data plane (cdc-stack)**
-
-| Service | Role |
-| --- | --- |
-| Amazon MSK (Serverless) | Kafka backbone: per-table topics partitioned by PK, plus a DLQ topic. |
-| Amazon MSK Connect | Managed Kafka Connect hosting the Debezium source and our custom DSQL sink connector (JSON converter, `schemas.enable=true` — no schema registry). |
-| AWS Lambda | In-VPC offset seeder (CFN custom resource) auto-seeding the Debezium watermark for a gapless handoff. **MySQL only** — a PostgreSQL stack resumes from its replication slot, so it creates no seeder. |
-| Amazon VPC | CDC runs in the VPC you provide (typically the source's) to reach the source privately — optionally in its own subnets + NAT that the stack creates there. |
-
-</details>
-
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
+From those two it finds everything else, prints each value and where it came from, lists what
+it will create, and asks before it creates anything. A deploy takes a few minutes and ends with
+the app's URL. There is no image to build: the published one is pulled from **ECR Public**.
 
 ### 1. Prerequisites
 
-What to gather, then go straight to [Deploy the app-stack](#2-deploy-the-app-stack).
-Full descriptions are in the collapsible below and in [Parameter reference](#parameter-reference).
+- **This repository and [`uv`](https://docs.astral.sh/uv/)** on the machine you run the
+  command on.
+- **AWS credentials** that can create the stack's resources through CloudFormation (IAM roles,
+  ECS, an ALB, security groups, a Secrets Manager secret, CloudWatch Logs, and Cognito for
+  public access) and the tool's own S3 bucket, and read your RDS, VPC, Aurora DSQL and ACM
+  resources. A self-signed test certificate also needs permission to import it into ACM, and
+  `openssl`.
+- **An Aurora DSQL cluster** in the source's region.
+- **A VPC this account owns** that reaches the source, with outbound internet access from
+  subnets in two Availability Zones. The source's own VPC is used unless you say otherwise.
+
+### 2. Deploy the app-stack
+
+`--dsql` takes the cluster's ARN, endpoint or identifier. `--source` takes the identifier or
+endpoint of an RDS or Aurora instance or cluster. For a source that is not in RDS, say where it
+is instead:
+
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" \
+  --vpc-id "<VPC ID>" --source-cidr 10.20.0.0/16 --source-port 3306
+```
+
+**What it finds**
+
+| Value | Where it comes from | To choose it yourself |
+| --- | --- | --- |
+| Region | The cluster's ARN or endpoint | `--region`, for a bare cluster identifier (else your profile's region) |
+| VPC, source security group and port | The source database | `--vpc-id`, `--source-cidr`, `--source-port` instead of `--source` |
+| Subnets, in two Availability Zones | The VPC's route tables: private ones with an outbound route, else public ones with a public IP address for the task | `--subnets`, `--alb-subnets` |
+| Who can open the app | An `internal` ALB, open to the VPC's own address range | `--allow-cidr`, `--public` |
+
+**What it asks**
+
+- **The HTTPS certificate**, unless you name an ACM certificate with `--certificate` or say
+  `--self-signed`. It offers a self-signed **test** certificate, which browsers warn about, and
+  reuses the one it made before.
+- **Which one to use** when it finds candidates that are not equivalent. It never picks one
+  silently.
+- **Whether to go ahead**, after it shows the changes.
+
+**Common options** (`deploy --help` lists them all)
+
+| Option | What it does |
+| --- | --- |
+| `--dry-run` | Shows the values and the changes and applies nothing. It can leave the tool's S3 bucket, with the template in it. |
+| `--allow-cidr 10.0.0.0/8` | The one address range that can open the app. Give your VPN or Direct Connect range here. |
+| `--ai` | Turns on [AI assist](#enable-ai-assisted-conversion-optional). |
+| `--set ContainerCpu=4096 --set ContainerMemory=8192` | Sets any other [template parameter](#parameter-reference), here the [task size](#task-sizing--containercpu--containermemory) for a real Full Load. |
+| `--stack-name` | Default `dsql-migration-toolkit`. Lower case, at most 28 characters. |
+| `--profile` | The AWS named profile to use. |
+
+#### Open the app
+
+The ALB is `internal` by default, so open the printed URL from inside the VPC, or over a VPN or
+Direct Connect whose range `--allow-cidr` covers. The source must accept its port from the app's
+subnets: the command does not change the source's security group.
+
+The tool opens at **Connect**, where you enter the source credentials. From there, follow the
+[**User Manual**](../docs/manual/en/README.md) (start at
+[Set up](../docs/manual/en/01-setup.md)).
+
+#### Public access with a Cognito sign-in
+
+`--public` puts the app on the internet, always behind a Cognito sign-in. It needs an ACM
+certificate for a domain you own, in the same region, and the first user's email address:
+
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>" \
+  --public --certificate "<certificate ARN>" --domain migrate.example.com \
+  --admin-email you@example.com
+```
+
+- Cognito emails that user a temporary password. To add users, see
+  [Create operator users](#create-operator-users-cognito--only-with-cognito).
+- `--domain` is a name the certificate covers.
+  [Point it at the ALB](#point-dns-at-the-alb--optional-custom-domain-only) after the deploy.
+  Without it the address is the ALB's own name, and browsers warn about the certificate.
+- Any address can reach the sign-in page. `--allow-cidr` narrows that.
+- A deployed stack cannot switch between internal and public. Deploy another one under a new
+  `--stack-name`.
+
+#### Keep the options in a file
+
+A first deploy without `--config` writes its inputs to `./deploy.toml`, unless that file exists.
+It holds no secrets, and git ignores it. A file you write yourself takes the same option names,
+and `[set]` holds the template parameters:
+
+```toml
+dsql = "arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2"
+source = "my-aurora-cluster"
+self-signed = true
+allow-cidr = "10.0.0.0/8"
+
+[set]
+ContainerCpu = 4096
+ContainerMemory = 8192
+```
+
+```bash
+uv run dsql-migration-toolkit deploy --config deploy.toml
+```
+
+The file is read only when you name it, and an option on the command line wins over it.
+
+#### From a script or an AI agent
+
+`--yes` answers no question for you except the last one: where it would have to ask, it stops,
+lists the candidates and names the option to give. So give `--certificate` or `--self-signed`
+with it. The exit code is 0 for success, a dry run included, 1 for a failure and 2 for a wrong
+command line.
+
+An AI coding agent needs no special prompt. Tell it to run `deploy --dry-run` first and to show
+you the output, and to deploy only after you agree.
+
+#### Afterwards
+
+```bash
+uv run dsql-migration-toolkit status
+uv run dsql-migration-toolkit deploy
+uv run dsql-migration-toolkit destroy
+```
+
+`status` shows the stack's state, image and URL. `deploy` again
+[updates](#update-to-a-new-image-version) it, and `destroy` [deletes](#teardown) it. They use
+the default stack name and your profile's region unless you give `--stack-name` and `--region`.
+
+<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
+
+### Deploy by hand (Console or AWS CLI)
+
+The command applies `deploy/cloudformation.yaml`. You can deploy the same template yourself and
+get the same stack: gather the values, then use the Console or the AWS CLI.
+
+<details>
+<summary><b>The values to gather</b> — required and optional parameters</summary>
 
 | What | Parameter | Notes |
 | --- | --- | --- |
-| Access | — | AWS Console (recommended) or AWS CLI v2, able to create IAM roles, ECS, an ALB, security groups, and CloudWatch Logs. No image build — it's pulled from ECR Public. |
 | A VPC | `VpcId` | Ideally your source DB's VPC, **same region as DSQL**. The subnets below are picked from it. |
 | Two ALB + two task subnets | `AlbSubnetIds` / `ServiceSubnetIds` | Distinct AZs; task subnets need **egress on 443**. |
 | An ACM certificate | `CertificateArn` | Same region. No domain? Run `AWS_REGION=<region> deploy/create_test_cert.sh` for a self-signed test cert. |
 | The DSQL cluster ARN | `DsqlClusterArn` | The migration target. |
 | Source-DB reachability | `SourceDbSecurityGroupId` (preferred) or `SourceDbCidr` | One of the two. |
+| Who can open the app | `AllowedIngressCidr` | Default `10.0.0.0/8`. Set your VPC's or VPN's range if it is outside that, such as `172.31.0.0/16`. |
 
 Source-DB credentials go in the UI **after** deploy (no AWS secret unless you reuse one);
 every other parameter keeps a sensible default.
-
-<details>
-<summary><b>Full parameter details</b> — VPC / subnet / certificate guidance, plus every optional value</summary>
-
-#### Access
-
-- **AWS Console** access (recommended path), **or** AWS CLI v2 authenticated to the
-  target account (`aws sts get-caller-identity`).
-- Permission to create the stack's resources: IAM roles, ECS, ELB (ALB), EC2
-  security groups, CloudWatch Logs, and Cognito (optional — public ALB only).
-- No image build needed — the image is pulled from ECR Public. (Building your own
-  is only for a restricted network; see the Appendix.)
 
 #### Good to know before you fill the form
 
@@ -255,81 +312,8 @@ every other parameter keeps a sensible default.
 
 </details>
 
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
-
-### 2. Deploy the app-stack
-
-Three ways to deploy `deploy/cloudformation.yaml` — **pick one** (all produce the same
-stack; see **Parameter reference** below):
-
-| | Option | Best for |
-| --- | --- | --- |
-| **A** | **AI coding agent** | Easiest, least error-prone — you use Claude Code / Kiro / Cursor. |
-| **B** | **AWS Console** | Guided form with native pickers (recommended). |
-| **C** | **AWS CLI** | Scriptable / repeatable deploys. |
-
-#### Option A — Easiest: let an AI coding agent deploy it
-
-If you use an AI coding agent with shell access — **Claude Code, Kiro, Cursor, or any
-agent that can run the AWS CLI** — it can drive this whole deploy for you. It reads this
-guide, **discovers most parameters from your AWS account** (region, VPC, subnets, DSQL
-cluster ARN, the source-DB security group and port), asks you only for the few real
-decisions, then runs the CloudFormation deploy and prints the URL. This is the
-least error-prone path: the agent handles the subnet/AZ picking, the `--s3-bucket`
-template staging, the stack-name limits, and the `CAPABILITY_NAMED_IAM` flag that most
-often trip up a manual deploy — for a **MySQL or PostgreSQL** source alike.
-
-**You need:** the cloned repo with the agent pointed at it, and **AWS credentials usable
-in the agent's shell** (`aws sts get-caller-identity` should succeed) for the account and
-region of your target Aurora DSQL cluster.
-
-**Paste this prompt into the agent** (fill the two blanks):
-
-```text
-Deploy this repo's ECS Fargate app-stack (deploy/cloudformation.yaml) to my AWS
-account by following deploy/DEPLOYMENT.md ("Deploy on ECS Fargate").
-
-Target Aurora DSQL cluster: <DSQL cluster ARN or endpoint>
-Source database: <RDS/Aurora identifier — or "I'll enter it in the UI later">
-
-Steps:
-1. Read deploy/DEPLOYMENT.md and the parameters in deploy/cloudformation.yaml.
-2. DISCOVER (read-only), don't ask, wherever you can: derive the region from the DSQL
-   ARN/endpoint; find the source DB's VpcId; choose AlbSubnetIds and ServiceSubnetIds
-   as 2 subnets in DISTINCT AZs within that VPC (classify public vs private by route
-   table); find the source DB's security-group id (SourceDbSecurityGroupId) and port
-   (SourceDbPort: 3306 for MySQL, 5432 for PostgreSQL); confirm the DsqlClusterArn.
-3. If I have no ACM certificate, run deploy/create_test_cert.sh and use the ARN it
-   prints (self-signed TEST cert; browsers warn — fine for a private/internal ALB).
-4. Show me the full resolved parameter set and the exact `aws cloudformation deploy`
-   command, and WAIT for my approval before creating anything. Ask me ONLY what you
-   truly can't infer — chiefly: internal ALB (reach via VPN/peering) vs internet-facing
-   + Cognito login, and whether to enable AI assist (Amazon Bedrock).
-5. On my OK, deploy — stack name lowercase and <=28 chars; stage the template with
-   --s3-bucket (it exceeds CloudFormation's 51,200-byte inline limit) in a bucket whose
-   name ends in a random suffix, after `aws s3api head-bucket --expected-bucket-owner`
-   confirms this account owns it (stop if it does not); use
-   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM. Wait for CREATE_COMPLETE, then
-   print the AppUrl output and how to reach it (the ALB is internal by default).
-
-Guardrails: single region only (the DSQL cluster's); read/describe before you create;
-never modify or delete existing resources; treat everything as production; stop and ask
-if anything is ambiguous or a step fails.
-```
-
-The agent surfaces the handful of real decisions (internal vs public/Cognito, whether
-to enable AI assist, cost acknowledgement) and fills in everything else. **Review the
-parameter set it resolves before you approve** — you own the AWS actions it runs on your
-credentials. To tear it down later, tell the agent *"delete the `dsql-migration-toolkit`
-stack"* and it follows [Teardown](#teardown).
-
-> This uses the same `deploy/cloudformation.yaml` as the two manual paths below — the
-> agent only resolves the parameters and runs the deploy for you. If you'd rather do it
-> by hand (or your agent lacks AWS access), use the Console or CLI path instead.
-
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
-
-#### Option B — Recommended: AWS Console (guided form)
+<details>
+<summary><b>AWS Console</b> — guided form</summary>
 
 ![CloudFormation — Create stack → Upload a template file](../docs/images/cfn-create-stack.png)
 
@@ -354,16 +338,11 @@ your account** instead of typing ids.
 | Field | What to enter |
 | --- | --- |
 | `VpcId` | Dropdown — the VPC your source DB lives in. |
-| `AlbSubnetIds` | Subnet multi-select — **2 subnets in distinct AZs** (see the subnet callout below). |
+| `AlbSubnetIds` | Subnet multi-select — **2 subnets in distinct AZs** (see **Which subnets to pick** below; the list also shows other VPCs, and one of theirs fails the deploy). |
 | `ServiceSubnetIds` | Subnet multi-select — **2 private subnets in distinct AZs** (or reuse the ALB subnets + set `AssignPublicIp=ENABLED` if you have no private/NAT subnets). |
 | `CertificateArn` | ACM cert ARN for HTTPS — **no domain? see the command just below.** |
 | `DsqlClusterArn` | The target Aurora DSQL cluster ARN. |
 | `SourceDbSecurityGroupId` (or `SourceDbCidr`) | One of the two — scopes the task's egress to the source DB. Prefer the security-group id; use the CIDR only if you have none. |
-
-> [!WARNING]
-> The subnet dropdowns list **every subnet in the region**, not just your
-> VpcId's. Picking one from another VPC fails the deploy — choose the right ones
-> using the **"Which subnets to pick"** callout below.
 
 **Optional:** leave `SourceSecretArn` empty unless reusing an existing source
 secret — you'll enter the source host/username/password in the UI after deploy.
@@ -421,7 +400,7 @@ that destination gets its own parameter and must not be folded into
 > dropdown self-explanatory going forward.
 
 > [!IMPORTANT]
-> If you picked **Option A** (Cognito) above, set `EnableCognitoAuth=true`,
+> If you picked **A** (Cognito) above, set `EnableCognitoAuth=true`,
 > `CognitoDomainPrefix`, **and `CognitoAdminEmail`** together in step 3 (then
 > continue through steps 4–5 as usual). Afterward, see
 > [Point DNS at the ALB](#point-dns-at-the-alb--optional-custom-domain-only)
@@ -441,7 +420,7 @@ that destination gets its own parameter and must not be folded into
 **6. Wait and get the URL.** The stack moves through `CREATE_IN_PROGRESS` →
    `CREATE_COMPLETE` (a few minutes; watch the **Events** tab). Then open the
    **Outputs** tab and copy **`AppUrl`** — that's your tool URL (reach it from
-   inside the VPC; see "Reaching the UI" above).
+   inside the VPC; see [Open the app](#open-the-app)).
 
 **7. Open it — you should see the tool.** Browse `AppUrl` in a browser (from
    inside the VPC). The **Aurora DSQL Migration Toolkit** UI loads — the
@@ -449,18 +428,10 @@ that destination gets its own parameter and must not be folded into
    Conversion → Data Migration → Validation → Cut over). If it loads, the
    deployment is done; enter your source DB credentials at **Connect** to begin.
 
-> [!NOTE]
-> **▶ Next: run your first migration.** Deployment ends here — the UI is up. For
-> what each step does and how to drive an actual migration, follow the
-> [**User Manual**](../docs/manual/en/README.md) (start at
-> [Set up](../docs/manual/en/01-setup.md) → Connect).
-
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
-
-#### Option C — AWS CLI
+</details>
 
 <details>
-<summary><b>Show the AWS CLI commands</b></summary>
+<summary><b>AWS CLI</b> — commands to copy</summary>
 
 Set your environment as shell variables once; the command itself is identical for
 every customer. The minimal (Dev/Test) deploy:
@@ -503,8 +474,7 @@ An app stack created from an earlier version of this guide is named `mysql-dsql-
 rename a stack. Use your stack's name in the update and teardown commands.
 
 This template exceeds CloudFormation's 51,200-byte inline-upload limit, so the CLI
-needs an S3 bucket to stage it (the Console handles this invisibly — one reason
-it's the recommended path). Create one once, or reuse a bucket you already have
+needs an S3 bucket to stage it (the Console does this for you). Create one once, or reuse a bucket you already have
 in this account/region. Give a new bucket a random suffix: a name built only from the
 account ID and Region is predictable, and another AWS account can create it first. Then
 confirm that this account owns the bucket, and **stop if that check fails** — CloudFormation
@@ -542,20 +512,12 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     EnableAiAssist=true \
     BedrockRegion="$AWS_REGION" \
     BedrockModelId=global.anthropic.claude-sonnet-5
-    # BedrockModelId default shown; other model choices in §8
+    # BedrockModelId default shown
     # SourceSecretArn=...   # optional — only to reuse an existing source secret
 ```
 
-> [!TIP]
-> **AI assist (recommended).** `EnableAiAssist=true` + `BedrockRegion` turns on the
-> AI DBA for Schema Conversion and the Query Converter — an opt-in, advisory-only
-> feature granted `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on
-> Anthropic models (any `anthropic.` foundation model or inference profile). The model
-> (`BedrockModelId`, default `global.anthropic.claude-sonnet-5`) must also be
-> **enabled once for your AWS account** — its AWS Marketplace agreement accepted by
-> someone with AWS Marketplace permissions, because the task role deliberately has
-> none (§8) — and the task needs egress to the Bedrock endpoint. Omit both to deploy
-> without AI (the deterministic path is unchanged). Full details + model choices in §8.
+The three AI lines turn on [AI assist](#enable-ai-assisted-conversion-optional), which also needs
+the model enabled once for your AWS account. Leave them out to deploy without it.
 
 For external access with Cognito sign-in, add these to
 `--parameter-overrides`:
@@ -600,11 +562,64 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 Key outputs: `LoadBalancerDns`, `AppUrl`, `ClusterName`, `ServiceName`,
 `TaskRoleArn`, `CognitoHostedUiDomain`.
 
-Open **`AppUrl`** in a browser (from inside the VPC). The **Aurora DSQL
-Migration Toolkit** UI loads — the guided workflow starting at **Connect** (Connect
-→ Evaluation → Schema Conversion → Data Migration → Validation → Cut
-over). Seeing the UI means the deployment succeeded; enter your source DB
-credentials at **Connect** to begin.
+</details>
+
+<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
+
+### AWS services used
+
+<details>
+<summary><b>Architecture diagram</b> — full topology (app-stack + optional CDC on MSK Connect)</summary>
+
+<div align="center">
+  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="Full AWS architecture — the operator reaches the ECS Fargate control-plane app through an HTTPS ALB (optional Cognito); the app drives Full Load to Aurora DSQL and, for the optional CDC pipeline, deploys the cdc-stack whose Debezium source + custom DSQL sink connectors run on MSK Connect (plugins from S3), streaming through Amazon MSK to Aurora DSQL, with an in-VPC offset-seeder Lambda for a gapless handoff" width="900"></a>
+</div>
+
+</details>
+
+<details>
+<summary><b>Every service, by stack</b> (app-stack always; cdc-stack optional)</summary>
+
+The migration **source** (RDS / Aurora MySQL or PostgreSQL) is customer-owned and external
+to both stacks. Debezium is open-source software running *on* MSK Connect.
+
+**Control plane & shared (app-stack)**
+
+| Service | Role |
+| --- | --- |
+| Amazon ECS (Fargate) | Runs the single-task control-plane app (NiceGUI + engine). |
+| Amazon ECR | Stores the app container image (published ECR Public image by default). |
+| Elastic Load Balancing (ALB) | HTTPS entry point forwarding to the app (`internal` by default). |
+| Amazon Route 53 | Custom domain only — you create an alias record to the ALB (not provisioned by the stack). |
+| Amazon Cognito | OIDC auth gate at the ALB (required when exposed to the public internet). |
+| AWS Certificate Manager | TLS certificate for the ALB HTTPS listener. |
+| Amazon VPC | Private subnets, security groups, NAT / VPC endpoints. |
+| AWS IAM | Least-privilege roles and DSQL IAM-token auth. |
+| AWS Secrets Manager | UI session-cookie signing secret (auto-created); optional reuse of an existing source-creds secret. |
+| Amazon Aurora DSQL | The migration target (PostgreSQL-compatible, IAM auth, OCC). |
+| Amazon S3 | Connector plugin artifacts, CodeBuild source. |
+| Amazon CloudWatch (Logs) | App and connector logs; CDC lag / metrics. |
+| Amazon Bedrock | Optional AI assist (control plane only). |
+| AWS CloudFormation | Infrastructure-as-code for both stacks. |
+
+> **Note** — A normal deploy uses the ECR Public image as-is (no build). **AWS CodeBuild** is not a
+> runtime component — it's an optional build tool (`deploy/codebuild.yaml`) used once
+> only when you must build your own image on a restricted network.
+
+> **Important** — **EC2 (from-source) deploy** uses **Amazon EC2 + a retained EBS volume + AWS Systems
+> Manager** (Session Manager) in place of ECS / ECR / ALB / Cognito, and keeps **app
+> state on that EBS volume instead of S3**. In that mode CDC seeds Kafka in-process, so
+> the **AWS Lambda** offset-seeder below is **not** created. (CDC still auto-provisions
+> the S3 plugin bucket above for the connector artifacts.) See [Run on a single EC2 host (from source, Lambda-free)](#run-on-a-single-ec2-host-from-source-lambda-free).
+
+**Optional CDC data plane (cdc-stack)**
+
+| Service | Role |
+| --- | --- |
+| Amazon MSK (Serverless) | Kafka backbone: per-table topics partitioned by PK, plus a DLQ topic. |
+| Amazon MSK Connect | Managed Kafka Connect hosting the Debezium source and our custom DSQL sink connector (JSON converter, `schemas.enable=true` — no schema registry). |
+| AWS Lambda | In-VPC offset seeder (CFN custom resource) auto-seeding the Debezium watermark for a gapless handoff. **MySQL only** — a PostgreSQL stack resumes from its replication slot, so it creates no seeder. |
+| Amazon VPC | CDC runs in the VPC you provide (typically the source's) to reach the source privately — optionally in its own subnets + NAT that the stack creates there. |
 
 </details>
 
@@ -747,6 +762,9 @@ disabled**, so every user must be created this way.
 
 ### Verify
 
+`uv run dsql-migration-toolkit status` shows the stack's state, image and URL. For the ECS
+service and its logs:
+
 ```bash
 # ECS service should reach runningCount = desiredCount (1) and be ACTIVE.
 aws ecs describe-services --cluster "$(... ClusterName ...)" \
@@ -786,9 +804,29 @@ variables, but the Settings dialog is the intended path.
 
 ### Update to a new image version
 
+Update the checkout and run `deploy` again:
+
+```bash
+git pull
+uv run dsql-migration-toolkit deploy
+```
+
+The image moves to the checkout's version. Every parameter you do not give keeps its value, so
+`--dsql` and `--source` are not needed. The command shows the changes, marks what would be
+replaced or removed, and asks. With `--yes` it stops instead if the update would replace or
+remove the sign-in users or the load balancer. **Finish or stop running jobs first**: the update
+can restart the app.
+
+To change a setting, give only that one, such as
+`deploy --set ContainerCpu=4096 --set ContainerMemory=8192`. A stack that runs your own image
+keeps it until you name another with `--set ContainerImageUri=<image URI>`.
+
 An app stack created from an earlier version of this guide is named `mysql-dsql-migrator`
 (`mysql-dsql-migrator-ec2` on a single EC2 host) and keeps that name: CloudFormation cannot
 rename a stack. Use your stack's name in the update and teardown commands.
+
+<details>
+<summary><b>By hand</b> — build your own image and update with the AWS CLI</summary>
 
 Build and push a new tag, then redeploy with the new `ContainerImageUri`. ECS
 performs a rolling replacement of the task. `$TEMPLATE_BUCKET` is the staging bucket from
@@ -819,9 +857,12 @@ deploy section above and deploy from it. An earlier version of this guide named 
 first; if another account owns the bucket you deployed from, see *Ran an earlier version in
 this account?* in the security notes below.
 
+</details>
+
 > [!IMPORTANT]
 > **Upgrading to v0.1.503 or later with a PostgreSQL source needs the FULL template**
-> (`--template-file deploy/cloudformation.yaml`, as above) — not an image-only
+> (the `deploy` command always applies it; by hand, `--template-file
+> deploy/cloudformation.yaml`) — not an image-only
 > `ContainerImageUri` override on the existing template. A PostgreSQL cdc-stack is
 > always seeded by the app itself over MSK port 9098, which needs two things only the
 > template can grant: the `MskEgress` security-group rule and the task role's
@@ -873,9 +914,16 @@ this account?* in the security notes below.
 ### Enable AI-assisted conversion (optional)
 
 AI assist is opt-in and grants `bedrock:InvokeModel` and
-`bedrock:InvokeModelWithResponseStream`, **scoped to the `anthropic.` provider**. Redeploy
-with these overrides (`...` is the rest of the deploy command above), from the template
-bucket and behind its owner check:
+`bedrock:InvokeModelWithResponseStream`, **scoped to the `anthropic.` provider**. Turn it on, at
+the first deploy or later:
+
+```bash
+uv run dsql-migration-toolkit deploy --ai
+```
+
+Add `--set BedrockModelId=global.anthropic.claude-opus-5` for another default model. By hand,
+redeploy with these overrides (`...` is the rest of the AWS CLI deploy command), from the
+template bucket and behind its owner check:
 
 ```bash
 aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCOUNT" \
@@ -942,6 +990,17 @@ account yet*, accept the agreement as above and verify again.
 
 ### Teardown
 
+Delete the CDC infrastructure from the app first if you deployed it, then the app stack:
+
+```bash
+uv run dsql-migration-toolkit destroy
+```
+
+`destroy` lists what it deletes and what it keeps, and asks you to type the stack's name. It
+deletes only the app stack, and refuses while any CDC infrastructure of this tool is left in the
+region. The S3 bucket, the certificate, the Aurora DSQL cluster and its data, and the source
+database stay.
+
 > [!WARNING]
 > **Complete teardown order (remove ALL resources / stop ALL cost).** The
 > migration uses up to three stacks and one S3 bucket that no stack owns; remove them
@@ -955,7 +1014,7 @@ account yet*, accept the agreement as above and verify again.
 >    (use your actual cdc-stack name — the default is `dsql-cdc-stack`; a legacy
 >    deployment may be named `mysql-dsql-cdc-stack`).
 >    (CDC is the separate `cdc-stack`; see the CDC docs.)
-> 2. **app-stack** — `deploy/teardown.sh` (below).
+> 2. **app-stack** — `destroy` (above), or by hand `deploy/teardown.sh` (below).
 > 3. **build-stack** — only if you used Option B (CodeBuild) (below).
 > 4. **Plugin bucket (if present)** — the app creates its managed bucket itself, so no
 >    stack owns it and no `delete-stack` removes it:
@@ -974,13 +1033,14 @@ account yet*, accept the agreement as above and verify again.
 >    - `aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>" --expected-bucket-owner "<account>" && aws s3 rb "s3://mysql-dsql-migrator-plugins-<account>-<region>" --force --region "$AWS_REGION"`
 > 5. **Verify nothing is left** — no `mysql-dsql-*`, `dsql-migration-toolkit*` or `dsql-cdc-*` CloudFormation stacks remain
 >    (`aws cloudformation list-stacks --query "StackSummaries[?(starts_with(StackName,\`mysql-dsql\`) || starts_with(StackName,\`dsql-migration-toolkit\`) || starts_with(StackName,\`dsql-cdc-\`)) && StackStatus!=\`DELETE_COMPLETE\`].StackName"`),
->    plus any **Route 53** records and the **CodeBuild source S3 bucket** you created.
+>    plus any **Route 53** records and the **CodeBuild source S3 bucket** you created, and the
+>    self-signed **test certificate** in ACM.
 
 An app stack created from an earlier version of this guide is named `mysql-dsql-migrator`
 (`mysql-dsql-migrator-ec2` on a single EC2 host) and keeps that name: CloudFormation cannot
 rename a stack. Use your stack's name in the update and teardown commands.
 
-Use the helper script (deletes the stack and waits; keeps the ECR repo by
+By hand, use the helper script (deletes the stack and waits; keeps the ECR repo by
 default). It needs the stack's name, and when no stack in the Region has that name it
 deletes nothing and says so. If the stack was already deleted, `DELETE_ECR=true` still
 removes the ECR repo:
@@ -1153,7 +1213,7 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 For accounts that **cannot use containers/ECR or AWS Lambda**. The same control-plane
 app runs on **one in-VPC EC2 host, from source**, as a **`systemd` service** — no image
 build, no ECR, no ALB. You reach the UI over an **SSM port-forward** (the host has no
-public IP and no inbound rule). State (the Full Load job / session) lives on a
+inbound rule). State (the Full Load job / session) lives on a
 **retained EBS volume** — it survives a reboot and needs **no S3 bucket**. For CDC it
 seeds Kafka **in-process**, so — unlike Fargate — it creates **no offset-seeder Lambda**
 (`SeedMode=External`).
@@ -1190,18 +1250,16 @@ Template: **`deploy/cloudformation-ec2.yaml`**.
 
 ### 1. Prerequisites
 
-- **A private subnet with internet egress (a NAT gateway).** The host has **no public
-  IP**, and at **first boot it pulls `uv` / CPython / Python wheels and clones the repo
-  from the public internet** (astral.sh · PyPI · GitHub) — then reaches the source DB,
-  DSQL, and AWS APIs over the same egress. VPC endpoints alone won't work: those public
-  sources aren't reachable over PrivateLink. Put it in **the same VPC as your source
-  DB (MySQL or PostgreSQL)** (and, if you'll run CDC, the same VPC as the MSK).
-- **The AWS CLI with the Session Manager plugin** on your machine — this is how you open
-  the UI (there's no ALB or public endpoint; you port-forward over SSM).
-  [Install guide](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html).
-- **For CDC only — your host subnet's CIDR.** You pass it to the cdc-stack so MSK admits
-  the host on port 9098 for the in-process seed (see
-  [Admit the host to MSK](#5-admit-the-host-to-msk-on-9098-cdc-only) below).
+- **This repository, [`uv`](https://docs.astral.sh/uv/), and the AWS CLI with the Session
+  Manager plugin** on your machine. The plugin is how you open the UI
+  ([install guide](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)).
+- **AWS credentials** that can create the stack's resources through CloudFormation (IAM roles,
+  an EC2 instance, an EBS volume, a security group and a Secrets Manager secret) and the tool's
+  own S3 bucket, and read your RDS, VPC and Aurora DSQL resources.
+- **A subnet with internet egress**, in the source's VPC (and, for CDC, the VPC of the MSK
+  cluster). At **first boot the host pulls `uv`, CPython and Python wheels and clones the repo
+  from the public internet** (astral.sh · PyPI · GitHub), so VPC endpoints alone are not
+  enough. A private subnet behind a NAT gateway is best.
 - **A way for the host to fetch the app source.** By default (`SourceMode=git`) it clones
   the public repo over HTTPS — no credentials. If the host's network can't reach the
   repo, upload a tarball of your checkout to a bucket this account owns and use
@@ -1211,7 +1269,36 @@ Template: **`deploy/cloudformation-ec2.yaml`**.
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
-### 2. Required / key parameters
+### 2. Deploy
+
+Run this from a checkout of this repository, v0.1.603 or later:
+
+```bash
+uv run dsql-migration-toolkit deploy --target ec2 --dsql "<cluster ARN>" --source "<RDS identifier>"
+```
+
+It works as [on ECS Fargate](#2-deploy-the-app-stack): it finds the region, VPC, security group
+and port, shows the values and the changes, and asks before it creates anything. The
+differences:
+
+- It picks one subnet: a private one with an outbound route, else a public one that gives the
+  host a public IP address. `--subnets` names another.
+- There is no load balancer, so there is no certificate, `--public` or `--allow-cidr`.
+- The default stack name is `dsql-migration-toolkit-ec2`. Give it to `status` and `destroy`
+  with `--stack-name`.
+- `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>` runs your own tarball, and
+  `--set MskEgressCidr=<CIDR>` narrows the host's egress to MSK for CDC.
+
+It ends with the port-forward command that [opens the UI](#4-reach-the-ui-ssm-port-forward).
+First boot takes ~3–4 min: the host installs Python 3.12 + wheels over 443, runs
+`uv sync --extra cdc-external` (which brings in `kafka-python` + the MSK IAM signer for
+the in-process seed), then starts the service. Progress is in
+`/var/log/dsql-migrator-userdata.log` (readable by root only, so use `sudo`) on the host.
+
+#### Parameters and deploying by hand
+
+<details>
+<summary><b>Parameters</b> — for <code>--set</code>, the Console and the AWS CLI</summary>
 
 | Parameter | Required | Default | What it is |
 | --- | --- | --- | --- |
@@ -1225,7 +1312,7 @@ Template: **`deploy/cloudformation-ec2.yaml`**.
 | `InstanceType` | no | `t3.large` | Control-plane host size. |
 | `StateVolumeSizeGiB` | no | `20` | Retained EBS state volume; size up for a large-table Full Load's local CSV spillover. |
 | `SourceSecretArn` | no | `""` | Only to reuse an existing source-creds secret (else enter username/password in the UI). |
-| `EnableActivityLogCloudWatch` | no | `false` | `true`: the app mirrors each activity-log event to stdout as a JSON line, which journald captures on this host (`journalctl -u dsql-migrator`), not CloudWatch. **Settings → Activity log** (*Mirror to the system journal*) also switches it at runtime; a restart returns it to the value in `/etc/dsql-migrator.env` (see [§3](#3-deploy)). |
+| `EnableActivityLogCloudWatch` | no | `false` | `true`: the app mirrors each activity-log event to stdout as a JSON line, which journald captures on this host (`journalctl -u dsql-migrator`), not CloudWatch. **Settings → Activity log** (*Mirror to the system journal*) also switches it at runtime; a restart returns it to the value in `/etc/dsql-migrator.env` (see [§3](#3-update-a-host)). |
 | `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | no | off / `global.anthropic.claude-sonnet-5` | Opt-in Bedrock AI assist (on EC2 the IAM scope is derived from the model). |
 | `KeyName` | no | `""` | Optional SSH key; SSM is the primary access path, so usually left empty (the host has no inbound rule at all). |
 
@@ -1235,80 +1322,20 @@ Template: **`deploy/cloudformation-ec2.yaml`**.
 > cdc-stack family and `mysql-dsql-cdc-*` is the still-accepted legacy family).
 > `dsql-migration-toolkit-ec2` is a good choice.
 
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
+</details>
 
-### 3. Deploy
+<details>
+<summary><b>AWS Console</b> — guided form</summary>
 
-Three ways to deploy this stack (`deploy/cloudformation-ec2.yaml`) — **pick one** (all
-produce the same host; parameters are in the table above):
+Upload `deploy/cloudformation-ec2.yaml` and fill the form (native pickers for `VpcId` /
+`HostSubnetId`; the Console stages the template for you, so no S3 bucket is needed). The steps
+are the ones for [ECS Fargate](#deploy-by-hand-console-or-aws-cli): pick this template, enter
+the parameters above, and name the stack `dsql-migration-toolkit-ec2`.
 
-| | Option | Best for |
-| --- | --- | --- |
-| **A** | **AI coding agent** | Easiest, least error-prone — you use Claude Code / Kiro / Cursor. |
-| **B** | **AWS Console** | Guided form with native pickers (recommended). |
-| **C** | **AWS CLI** | Scriptable / repeatable deploys. |
+</details>
 
-#### Option A — Easiest: let an AI coding agent deploy it
-
-An agent with shell access (**Claude Code, Kiro, Cursor, or any agent that can run the
-AWS CLI**) can discover the parameters from your account and run this deploy for you —
-the same idea as [Option A for Fargate](#2-deploy-the-app-stack), but targeting the
-EC2-from-source stack (reach the UI over an SSM port-forward; no ALB/Cognito). You need
-the cloned repo and **AWS credentials usable in the agent's shell**
-(`aws sts get-caller-identity` should succeed). Paste this prompt (fill the two blanks):
-
-```text
-Deploy this repo's single-EC2-host app-stack (deploy/cloudformation-ec2.yaml) to my
-AWS account by following deploy/DEPLOYMENT.md ("Run on a single EC2 host").
-
-Target Aurora DSQL cluster: <DSQL cluster ARN or endpoint>
-Source database: <RDS/Aurora identifier — or "I'll enter it in the UI later">
-
-Steps:
-1. Read deploy/DEPLOYMENT.md ("Run on a single EC2 host") and the parameters in
-   deploy/cloudformation-ec2.yaml.
-2. DISCOVER (read-only), don't ask, wherever you can: derive the region from the DSQL
-   ARN/endpoint; find the source DB's VpcId; pick HostSubnetId = a NAT-egress PRIVATE
-   subnet of that VPC (its route table has 0.0.0.0/0 -> a NAT gateway), co-located with
-   the MSK if I'll run CDC; read that subnet's CIDR for MskEgressCidr; find the source
-   DB's SourceDbSecurityGroupId and its port (SourceDbPort: 3306 for MySQL, 5432 for
-   PostgreSQL); confirm the DsqlClusterArn.
-3. Show me the full resolved parameter set and the exact `aws cloudformation deploy`
-   command, and WAIT for my approval before creating anything. Ask me ONLY what you
-   truly can't infer — chiefly: whether I'll run CDC (affects the subnet choice and
-   MskEgressCidr), SourceMode git (default; clones the public repo) vs s3, and whether
-   to enable AI assist (Amazon Bedrock).
-4. On my OK, deploy — stage the template with --s3-bucket (it exceeds CloudFormation's
-   51,200-byte inline limit) in a bucket whose name ends in a random suffix, after
-   `aws s3api head-bucket --expected-bucket-owner` confirms this account owns it (stop if
-   it does not); use --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM;
-   name the stack dsql-migration-toolkit-ec2 (it must NOT start with dsql-cdc- or
-   mysql-dsql-cdc-). Wait
-   for CREATE_COMPLETE, then tell me how to reach the UI over an SSM port-forward.
-
-Guardrails: single region only (the DSQL cluster's); read/describe before you create;
-never modify or delete existing resources; treat everything as production; stop and ask
-if anything is ambiguous or a step fails.
-```
-
-**Review the resolved parameters before you approve** — you own the AWS actions it runs
-on your credentials. To tear it down later, tell the agent *"delete the
-`dsql-migration-toolkit-ec2` stack"* and it follows [Teardown](#6-teardown).
-
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
-
-#### Option B — Recommended: AWS Console (guided form)
-
-Upload the template and fill the guided form (native pickers for `VpcId` /
-`HostSubnetId`; the Console stages the template for you, so no S3 bucket is needed). The
-steps match [Option B — AWS Console](#2-deploy-the-app-stack) above — just pick this
-template, enter the EC2 parameters above, and name the stack `dsql-migration-toolkit-ec2`.
-
-<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
-
-#### Option C — AWS CLI
-
-One `aws cloudformation deploy`:
+<details>
+<summary><b>AWS CLI</b> — commands to copy</summary>
 
 ```bash
 # --- Your environment (edit these) -------------------------------------------
@@ -1357,10 +1384,22 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     # (the host downloads it only from a bucket this account owns)
 ```
 
-First boot takes ~3–4 min: the host installs Python 3.12 + wheels over 443, runs
-`uv sync --extra cdc-external` (which brings in `kafka-python` + the MSK IAM signer for
-the in-process seed), then starts the service. Progress is in
-`/var/log/dsql-migrator-userdata.log` (readable by root only, so use `sudo`) on the host.
+</details>
+
+<hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
+
+<a id="3-deploy"></a>
+
+### 3. Update a host
+
+Run `deploy` again with what you want to change; everything else keeps its value:
+
+```bash
+uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
+```
+
+It does not move the host to a newer version of the app, and some settings need a change on the
+host too:
 
 > [!IMPORTANT]
 > **The host takes its settings and its code at first boot only.** When the instance
@@ -1401,6 +1440,9 @@ the in-process seed), then starts the service. Progress is in
 > also replaces the instance (the template always takes the latest image). A replacement
 > through a stack update has not been tested, so do not execute one while a migration
 > runs. A restart or a replacement stops any Full Load or Validation in progress.
+
+<details>
+<summary><b>A host created from an earlier template</b> — two fixes by hand</summary>
 
 > [!WARNING]
 > **A host created from an earlier template needs two fixes by hand.** Its startup script
@@ -1480,11 +1522,15 @@ the in-process seed), then starts the service. Progress is in
 >   unset S && sudo systemctl restart dsql-migrator
 > ```
 
+</details>
+
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
 ### 4. Reach the UI (SSM port-forward)
 
-The stack outputs `HostInstanceId` and a ready-to-run `SsmPortForwardCommand`:
+`deploy` prints a ready-to-run port-forward command when it ends, and
+`status --stack-name dsql-migration-toolkit-ec2` prints it again. By hand, the stack outputs
+`HostInstanceId` and the same `SsmPortForwardCommand`:
 
 ```bash
 INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name dsql-migration-toolkit-ec2 \
@@ -1520,10 +1566,15 @@ An app stack created from an earlier version of this guide is named `mysql-dsql-
 (`mysql-dsql-migrator-ec2` on a single EC2 host) and keeps that name: CloudFormation cannot
 rename a stack. Use your stack's name in the update and teardown commands.
 
-If you deployed CDC, remove it **first, while the host is still running** — on the
-**Data Migration** step, use **Delete all CDC infrastructure**. That teardown runs from
-the app on the host, so deleting the host first leaves you to remove the cdc-stack by
-hand (`aws cloudformation delete-stack`). Then tear down the EC2 host:
+If you deployed CDC, delete it **first, while the host is still running**: **Start over (top
+right) → Delete all CDC infrastructure**. That runs from the app on the host, so deleting the
+host first leaves you to remove the cdc-stack by hand (`aws cloudformation delete-stack`). Then:
+
+```bash
+uv run dsql-migration-toolkit destroy --stack-name dsql-migration-toolkit-ec2
+```
+
+It lists what it deletes and what it keeps, and asks you to type the stack's name. By hand:
 
 ```bash
 # Deletes only if a stack of this name exists: describe-stacks fails otherwise. Without
@@ -1620,8 +1671,8 @@ Full background on the tuning knobs: manual
 >
 > **And most Fargate deployments skip it too.** The image is published to ECR Public and
 > CloudFormation pulls it by default — you build nothing. Build your own image only
-> if your network can't reach ECR Public (then pass the result as
-> `ContainerImageUri`). Pick Option A or B below; both create the ECR repository,
+> if your network can't reach ECR Public (then pass the result with
+> `deploy --set ContainerImageUri=<image URI>`). Pick Option A or B below; both create the ECR repository,
 > build `deploy/Dockerfile` for `linux/amd64`, push to ECR, and print the image URI.
 
 ### Option A — local build (requires a Docker-compatible runtime)
