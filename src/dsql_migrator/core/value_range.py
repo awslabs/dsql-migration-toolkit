@@ -236,16 +236,12 @@ def unfit_columns(
 ) -> "tuple[tuple[str, str], ...]":
     """``(column, type)`` of each value of ``row`` its Aurora DSQL column cannot hold. Pure.
 
-    ``sqlstate`` picks the columns judged: ``22003`` the numeric and integer ones, ``22001``
-    the character ones; any other code names none. ``ranges`` is keyed by the name the
+    For a ``22003`` or a ``22001`` every column is judged, whatever its kind: Aurora DSQL
+    reports only the first value it refuses, so a row with a number out of range and a string
+    too long names both. Any other code names none. ``ranges`` is keyed by the name the
     catalog stores (63 bytes at most); ``columns`` gives the order (the row's by default).
     """
-    code = str(sqlstate or "").strip().upper()
-    if code == OUT_OF_RANGE_SQLSTATE:
-        kinds = ("numeric", "integral")
-    elif code == TOO_LONG_SQLSTATE:
-        kinds = ("characters",)
-    else:
+    if str(sqlstate or "").strip().upper() not in UNFIT_VALUE_SQLSTATES:
         return ()
     out: list[tuple[str, str]] = []
     for name in columns if columns is not None else tuple(row):
@@ -253,7 +249,7 @@ def unfit_columns(
         if value is None:
             continue
         spec = ranges.get(pg_stored_name(name))
-        if spec is None or spec.kind not in kinds:
+        if spec is None:
             continue
         verdict = _fit(value, spec)
         if verdict == _OUT:

@@ -284,7 +284,8 @@ def test_the_upgrade_notes_say_image_only_and_no_plugin_change(language: str) ->
     assert len(lines) == 4, language
     assert "IAM" in lines[0], language
     assert "sink plugin" in lines[1], language
-    assert s3_provision.PLUGIN_VERSION == "v59"
+    # v0.1.601 bundled v59, as v0.1.600 did; v0.1.602 moved past it (v60).
+    assert int(s3_provision.PLUGIN_VERSION[1:]) >= 59
     for name in ("applied_ddls", "applied_ddl", "domain_not_null"):
         assert f"`{name}`" in lines[2], (language, name)
     assert "v0.1.600" in lines[3], language

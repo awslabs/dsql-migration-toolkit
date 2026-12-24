@@ -12,6 +12,8 @@ re-exports every name (the E2E harness and ``scripts/`` import them from there).
 
 from __future__ import annotations
 
+from typing import Iterable
+
 
 # PostgreSQL (and Aurora DSQL) stores an identifier cut to NAMEDATALEN-1 bytes.
 _PG_NAME_MAX_BYTES = 63
@@ -65,4 +67,16 @@ def pg_stored_name(name: str) -> str:
     return raw[:_PG_NAME_MAX_BYTES].decode("utf-8", errors="ignore")
 
 
-__all__ = ["PG_RESERVED_WORDS", "pg_fold_unquoted", "pg_quote_if_needed", "pg_stored_name"]
+def pg_stored_names(names: Iterable[object]) -> "list[str]":
+    """Each of ``names`` as the catalog stores it (:func:`pg_stored_name`), in order: what a
+    column list of the source or of the target DDL is compared with one the catalog gave."""
+    return [pg_stored_name(str(name)) for name in names]
+
+
+__all__ = [
+    "PG_RESERVED_WORDS",
+    "pg_fold_unquoted",
+    "pg_quote_if_needed",
+    "pg_stored_name",
+    "pg_stored_names",
+]

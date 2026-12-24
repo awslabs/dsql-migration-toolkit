@@ -157,8 +157,9 @@ decimal places or to a whole number. The row is dead-lettered, and the CDC step 
 and column (never the value); Aurora DSQL itself rejects a string longer than a
 `varchar`/`char` column (`22001`) or a number outside an integer or `numeric` column's
 range (`22003`), with the same banner row. On CDC infrastructure deployed by version
-0.1.600 or later (sink plugin v59), that row also names the column and its type. Not
-checked, and still rounded: a
+0.1.600 or later (sink plugin v59), that row also names the column and its type; from
+version 0.1.602 (sink plugin v60) it names every column of the row that cannot hold its
+value, numbers and strings alike (up to six). Not checked, and still rounded: a
 `FLOAT`/`DOUBLE` value for a `numeric` column, and a PostgreSQL `numeric` declared without
 precision (stored as `numeric(18,6)`, as Schema Conversion warns). Aurora DSQL cannot
 change a column's type in place, so recreate the table with a type that holds the values

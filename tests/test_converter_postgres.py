@@ -2179,7 +2179,7 @@ def test_a_domain_over_an_over_long_character_type_is_unsupported(
     assert item.classification is Classification.UNSUPPORTED, item.concerns
 
 
-@pytest.mark.parametrize("base", ["character varying(65535)", "character(4096)", "varchar"])
+@pytest.mark.parametrize("base", ["character varying(65535)", "character(4096)", "bpchar"])
 def test_a_domain_over_a_character_type_at_the_ceiling_stays_creatable(base: str) -> None:
     r = _convert_pg(_domain_col("v", "app.v", base, nullable=True))
     (note,) = [w for w in r.warnings if w.column_name == "v"]

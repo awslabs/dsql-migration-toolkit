@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.LongAdder;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.ServerErrorMessage;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.connect.data.Field;
@@ -1764,9 +1765,9 @@ public class DsqlSinkTask extends SinkTask {
    * <p>Runs only for a row Aurora DSQL already refused, after its transaction was rolled back:
    * the table's column ranges are read once per table ({@link #columnRanges}), in ONE attempt
    * that fails open -- an unreadable catalog names no column, and is never retried here nor
-   * turned into a redelivery. {@code ""} for a delete, any other SQLSTATE, a value no rule
-   * proves out of range, and a named column holding a {@code '|'} (the reason's section
-   * separator, which the control plane splits on).
+   * turned into a redelivery. {@code ""} for a delete, any other SQLSTATE and a value no rule
+   * proves out of range. A column whose name holds a {@code '|'} (the reason's section
+   * separator, which the control plane splits on) is left out; the others are still named.
    *
    * <p>It names the first {@link #UNFIT_NOTE_MAX_COLUMNS}, in column order: the CDC step's
    * banner names no more per group, and the control plane keeps only the first 2,000
@@ -1785,16 +1786,11 @@ public class DsqlSinkTask extends SinkTask {
       if (ranges.isEmpty()) {
         return "";
       }
-      List<ValueRange.Unfit> unfit = ValueRange.unfitColumns(event, ranges, sqlState);
-      if (unfit.size() > UNFIT_NOTE_MAX_COLUMNS) {
-        unfit = unfit.subList(0, UNFIT_NOTE_MAX_COLUMNS);
-      }
-      for (ValueRange.Unfit u : unfit) {
-        if (u.column().indexOf('|') >= 0) {
-          return "";
-        }
-      }
-      return ValueRange.note(unfit);
+      return ValueRange.note(
+          ValueRange.unfitColumns(event, ranges, sqlState).stream()
+              .filter(u -> u.column().indexOf('|') < 0)
+              .limit(UNFIT_NOTE_MAX_COLUMNS)
+              .toList());
     } catch (RuntimeException e) {
       return ""; // naming the column must never cost the dead letter
     }
@@ -2030,7 +2026,8 @@ public class DsqlSinkTask extends SinkTask {
       throws SQLException {
     try {
       Connection conn = connection();
-      Set<String> wanted = Set.copyOf(columns);
+      Set<String> wanted =
+          columns.stream().map(ValueRange::storedName).collect(Collectors.toUnmodifiableSet());
       boolean valid = false;
       try (PreparedStatement ps = conn.prepareStatement(SourceKeyIndex.CATALOG_SQL)) {
         ps.setString(1, schema);
@@ -2843,7 +2840,7 @@ public class DsqlSinkTask extends SinkTask {
       }
       if (value instanceof String text
           && !untyped.isEmpty()
-          && untyped.contains(bindColumn(event, i))) {
+          && untyped.contains(ValueRange.storedName(bindColumn(event, i)))) {
         ps.setObject(i + 1, text, java.sql.Types.OTHER); // untyped: Aurora DSQL parses it
         continue;
       }

@@ -82,6 +82,10 @@ final class DebeziumEvents {
   private static final byte[] TOAST_UNAVAILABLE_PLACEHOLDER_BYTES =
       TOAST_UNAVAILABLE_PLACEHOLDER.getBytes(StandardCharsets.UTF_8);
 
+  // Where Debezium puts a column's source type for the types datatype.propagate.source.type
+  // matches (on the row schema, never on the key schema).
+  private static final String SOURCE_COLUMN_TYPE_PARAMETER = "__debezium.source.column.type";
+
   private DebeziumEvents() {}
 
   static ChangeEvent parse(SinkRecord record) {
@@ -114,6 +118,9 @@ final class DebeziumEvents {
     List<String> pkColumns = new ArrayList<>();
     List<Object> pkValues = new ArrayList<>();
     extractStruct(record.key(), pkColumns, pkValues, pgSource);
+    if (pgSource) {
+      keyWithNetmask(envelope, pkColumns, pkValues);
+    }
 
     if (envelope == null) {
       throw new DataException(
@@ -541,7 +548,53 @@ final class DebeziumEvents {
     if (pgSource && fieldSchema.type() == Schema.Type.ARRAY && raw != null) {
       return DebeziumTypeConverter.pgArrayAsJsonb(raw, fieldSchema.valueSchema());
     }
+    if (pgSource && raw instanceof String text && isInet(fieldSchema)) {
+      return withNetmask(text);
+    }
     return DebeziumTypeConverter.convert(fieldSchema.name(), raw);
+  }
+
+  /**
+   * Whether a field is a PostgreSQL {@code inet} column: the source type parameter the
+   * PostgreSQL source connector adds for that type alone (the CDC stack's {@code
+   * datatype.propagate.source.type}). Events of infrastructure deployed before plugin v60
+   * carry none, so their values are bound as they arrive.
+   */
+  private static boolean isInet(Schema schema) {
+    return schema.parameters() != null
+        && "INET".equalsIgnoreCase(schema.parameters().get(SOURCE_COLUMN_TYPE_PARAMETER));
+  }
+
+  /**
+   * An {@code inet} value as PostgreSQL's cast to {@code text} spells it, which is what Full
+   * Load wrote into a {@code text} column: a single host with its netmask ({@code
+   * 192.0.2.1/32}, {@code 2001:db8::1/128}). Debezium sends the type's output form, which
+   * leaves that netmask out; an {@code inet} column stores either form as the same value.
+   */
+  private static String withNetmask(String text) {
+    if (text.isEmpty() || text.indexOf('/') >= 0) {
+      return text;
+    }
+    return text + (text.indexOf(':') >= 0 ? "/128" : "/32");
+  }
+
+  /**
+   * Spells the {@code inet} columns of a record key as {@link #withNetmask}. A key schema does
+   * not carry the source type parameter, so the column is looked up in the envelope's row
+   * schema (present on every event, a delete's included).
+   */
+  private static void keyWithNetmask(
+      Struct envelope, List<String> pkColumns, List<Object> pkValues) {
+    Field before = envelope.schema().field("before");
+    if (before == null || before.schema().type() != Schema.Type.STRUCT) {
+      return;
+    }
+    for (int i = 0; i < pkColumns.size(); i++) {
+      Field column = before.schema().field(pkColumns.get(i));
+      if (column != null && isInet(column.schema()) && pkValues.get(i) instanceof String text) {
+        pkValues.set(i, withNetmask(text));
+      }
+    }
   }
 
   /**

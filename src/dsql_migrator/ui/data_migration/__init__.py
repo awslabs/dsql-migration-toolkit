@@ -278,6 +278,7 @@ from dsql_migrator.ui.data_migration._models import (
     ExclusionInputs,
     live_target_columns_of,
     live_target_column_types_of,
+    target_limit_types,
     cdc_pre_load_table_list_warning,
     cdc_pre_load_topic_name_warning,
     cdc_pre_load_network_type_warning,
@@ -1355,15 +1356,18 @@ def build_data_migration_screen(
                 # overlay column nullable with no DEFAULT before the first write.
                 _prereq_overlay = overlay_lob_exclusions(migration_state, inventory)
                 # Each candidate's TARGET type from the applied DDL, so the size check's
-                # limit is the one the exclusion popup shows (an edit can remap a type).
-                from dsql_migrator.core.converter import parse_target_column_types
-
+                # limit is the one the exclusion popup shows (an edit can remap a type), and a
+                # domain's from the type Aurora DSQL holds it as.
                 _applied_now = migration_state.applied_conversions()[0]
+                _live_types = migration_state.live_target_column_types()
                 _prereq_limit_types = {
-                    name: parse_target_column_types(
-                        getattr(_applied_now.get(name), "target_ddl", None) or "")
-                    for name in _prereq_lob_columns
-                    if getattr(_applied_now.get(name), "target_ddl", None)
+                    table.name: target_limit_types(
+                        table,
+                        getattr(_applied_now.get(table.name), "target_ddl", None),
+                        _live_types,
+                    )
+                    for table in tables
+                    if table.name in _prereq_lob_columns
                 }
                 # Each table's applied DDL: whether Aurora DSQL refuses a column CDC leaves out
                 # of its change events is the target's NULL rule (PostgreSQL CDC).
@@ -4270,9 +4274,10 @@ def pre_load_inet_text_key_warning(
     Full Load card's warning that a selected table's inet primary key is text on Aurora DSQL
     or in Schema Conversion's DDL (:func:`cdc_pre_load_inet_text_key_warning`), or ``None``.
 
-    Not a hold, under the same gate as :func:`pre_load_network_type_warning`, and on every
-    sink plugin: CDC streams such a table but does not find the rows this load writes, so an
-    update inserts a second copy and a delete leaves the row.
+    Not a hold, under the same gate as :func:`pre_load_network_type_warning`: CDC streams such
+    a table but does not find the rows this load writes, so an update inserts a second copy
+    and a delete leaves the row. Which keys that is true of depends on the sink plugin CDC
+    will run on (``_models.split_inet_key_entries``).
     """
     return _pre_load_cdc_warning(
         cdc_pre_load_inet_text_key_warning, migration_state, job_manager, session, inventory,
@@ -4301,8 +4306,8 @@ def _pre_load_cdc_warning(
     not counting a column CDC will not send (``_cdc_ui._network_uncaptured``: the selection's
     column exclusions and STORED generated columns), and the source inventory, by which a
     reloaded table with an inet primary key held as text is told the inet-key warning's route.
-    ``inet_text_key`` (the inet-key warning, a PostgreSQL source only) reads its own inputs
-    on every sink plugin: the source inventory, the applied DDL and the target catalog's
+    ``inet_text_key`` (the inet-key warning, a PostgreSQL source only) is judged for the same
+    stack and reads its own inputs on every sink plugin: the source inventory, the applied DDL and the target catalog's
     column types. The network-type context reads neither of the last two on a plugin that
     streams network types, which is where such a key loses its changes.
     """
@@ -4344,6 +4349,9 @@ def _pre_load_cdc_warning(
             "inventory": inventory,
             "applied": applied_conversions_of(migration_state),
             "live_column_types": live_getter() if callable(live_getter) else None,
+            "sink_plugin": _judged_sink_plugin(
+                migration_state, deploy=not (planned and prep == "ready")
+            ),
         }
     return warning(
         [t.name for t in selected],
@@ -5592,6 +5600,7 @@ from dsql_migrator.ui.data_migration._cdc_ui import (  # noqa: E402
     cdc_infra_prep_state,
     _render_cdc_least_privilege_note,
     _topic_name_context,
+    _judged_sink_plugin,
     _network_type_context,
     _network_uncaptured,
     START_TOOLTIP_NARROWING,

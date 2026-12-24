@@ -348,7 +348,10 @@ def _domain_risk(domains: "list[ColumnDef]") -> str:
 
 def _domain_advice(domains: "list[ColumnDef]") -> str:
     """The recommendation for those columns (A-D), or ``""``. Pure."""
-    from dsql_migrator.core.converter_postgres import _pg_domain_create_how
+    from dsql_migrator.core.converter_postgres import (
+        _pg_domain_create_how,
+        pg_domain_base_to_create,
+    )
 
     if not domains:
         return ""
@@ -366,7 +369,8 @@ def _domain_advice(domains: "list[ColumnDef]") -> str:
         # alternative as the column's note in Schema Conversion (_pg_domain_note).
         return (
             f"Before you apply the schema, create each domain on Aurora DSQL, {how}. Or "
-            f'change "{first.name}" to {first.base_type or "<base type>"}, the type its '
+            f'change "{first.name}" to '
+            f'{pg_domain_base_to_create(first.base_type) or "<base type>"}, the type its '
             "domains are built on, in Schema Conversion and re-add their CHECKs on the column."
         )
     return (
@@ -619,17 +623,14 @@ class PgOversizedLobRule(Rule):
             pg_domain_base_clause,
             pg_is_unbounded_varchar,
             pg_storage_type,
+            pg_value_limit_text,
             pg_value_limit_type,
         )
 
         findings: list[Finding] = []
         # Lazy import: `prerequisites` is the single source of truth for DSQL's per-type
         # value ceilings, and importing it at module scope would close an import cycle.
-        from dsql_migrator.core.prerequisites import (
-            _format_limit,
-            dsql_value_limit_bytes,
-            dsql_value_limit_is_compressed,
-        )
+        from dsql_migrator.core.prerequisites import dsql_value_limit_is_compressed
 
         for table in inventory.tables:
             # A CHECK that limits the column to a finite literal set is an exclusion, not
@@ -694,8 +695,7 @@ class PgOversizedLobRule(Rule):
                 # fits (live-verified: 65536 bytes -> "datatype limit greater than 65535
                 # bytes not supported for varchar").
                 listed = ", ".join(
-                    f"{n} ({label[n]}, limit "
-                    f"{_format_limit(dsql_value_limit_bytes(limit_type[n]))})"
+                    f"{n} ({label[n]}, limit {pg_value_limit_text(by_name[n])})"
                     for n in names
                 )
                 # Compression applies to the character and json types, NOT to bytea, and

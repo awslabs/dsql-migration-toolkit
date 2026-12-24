@@ -236,7 +236,8 @@ def test_the_review_needed_bullet(language: str) -> None:
 
 
 def test_a_value_fit_dead_letter_names_its_column_and_the_banner_reads_it() -> None:
-    assert s3_provision.PLUGIN_VERSION == "v59"
+    # v59 shipped it; the bundled plugin (v60 since v0.1.602) keeps it.
+    assert int(s3_provision.PLUGIN_VERSION[1:]) >= 59
     note = unfit_column_note([("amount", "numeric(18,6)")])
     assert note == ' [column: "amount" numeric(18,6)]'
     reason = f"sqlstate=22003 numeric field overflow{note} | pk: id=2 | op: c/r"

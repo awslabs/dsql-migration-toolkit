@@ -330,8 +330,9 @@ def test_the_sink_names_at_most_the_columns_the_banner_shows() -> None:
     assert f"static final int UNFIT_NOTE_MAX_COLUMNS = {limit};" in src
     body = src.split("String unfitColumnNote(ChangeEvent event, String sqlState) {", 1)[1]
     body = body.split("\n  }\n", 1)[0]
-    cap = body.index("unfit = unfit.subList(0, UNFIT_NOTE_MAX_COLUMNS);")
-    assert body.index("ValueRange.unfitColumns(") < cap < body.index("ValueRange.note(unfit)")
+    # A column the note cannot carry is left out BEFORE the cap, so it takes no one's place.
+    judged = body.index("ValueRange.unfitColumns(")
+    assert judged < body.index("indexOf('|') < 0") < body.index(".limit(UNFIT_NOTE_MAX_COLUMNS)")
 
 
 def test_the_longest_note_the_sink_writes_keeps_the_key_in_the_kept_window() -> None:
@@ -373,11 +374,11 @@ def test_the_java_note_and_defuse_match_the_python_ones() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_the_bundled_sink_plugin_is_v59_with_its_history_note() -> None:
-    assert s3_provision.PLUGIN_VERSION == "v59"
+def test_the_v59_history_note() -> None:
+    # v60 (inet held as text) moved past it: tests/test_sink_plugin_v60.py.
     src = (ROOT / "src" / "dsql_migrator" / "core" / "s3_provision.py").read_text("utf-8")
     note = src.split("# v59 (the column a 22001 / 22003 refused):", 1)[1]
-    note = note.split('PLUGIN_VERSION = "v59"', 1)[0]
+    note = note.split("# v60 (", 1)[0]
     for fact in ("No config key, template property or Start CDC change",
                  "once per table per 30 s", "the first six", "fails open", "a stack deployed with v58 streams",
                  "picking up v59 is optional and needs Delete + Deploy CDC"):
@@ -404,11 +405,11 @@ def test_a_v58_stack_gets_an_info_notice_that_says_no_action_is_needed(monkeypat
     assert hit["header"] == "This CDC infrastructure runs an older sink plugin"
     body = hit["body"]
     assert body.startswith(
-        "It was deployed with sink plugin v58, and this version of the tool bundles v59. "
+        "It was deployed with sink plugin v58, and this version of the tool bundles v60. "
         "No action is needed"
     )
     assert "names the column" in body
-    assert "Delete CDC infrastructure and deploy it again, which registers v59" in body
+    assert "Delete CDC infrastructure and deploy it again, which registers v60" in body
     assert "starts again from its start point" in body
     assert "do not reach this pipeline" not in body and "inet" not in body
 
@@ -419,16 +420,17 @@ def test_an_older_stack_still_gets_the_warning(monkeypatch) -> None:
     assert "do not reach this pipeline" in hit["body"] and "inet" in hit["body"]
     assert "No action is needed" not in hit["body"]
     # The bundled version itself: nothing to say.
-    assert _advisories(monkeypatch, "v59") == []
+    assert _advisories(monkeypatch, "v60") == []
 
 
 _V58_INFO_BODY = (
-    "It was deployed with sink plugin v58, and this version of the tool bundles v59. No action "
+    "It was deployed with sink plugin v58, and this version of the tool bundles v60. No action "
     "is needed: this pipeline writes every change the same way on v58, and the sink changes "
     "since then only add detail to dead-letter reasons (a dead letter for a value its Aurora "
-    "DSQL column cannot hold names the column). To pick them up anyway, Delete CDC "
-    "infrastructure and deploy it again, which registers v59; CDC then starts again from its "
-    "start point (on PostgreSQL the teardown also drops the replication slot). The Delete "
+    "DSQL column cannot hold names the column; a dead letter for a row with both an "
+    "out-of-range number and a too-long value names the columns of both). To pick them up "
+    "anyway, Delete CDC infrastructure and deploy it again, which registers v60; CDC then "
+    "starts again from its start point (on PostgreSQL the teardown also drops the replication slot). The Delete "
     "confirmation says what deleting also removes."
 )
 
@@ -469,25 +471,26 @@ def test_the_info_notice_is_told_from_the_bumps(monkeypatch) -> None:
     assert (hit["tone"], hit["body"]) == ("info", _V58_INFO_BODY)
 
     # A later bump that changed only dead-letter text: each older stack is told its own changes.
-    monkeypatch.setattr(s3_provision, "PLUGIN_VERSION", "v60")
-    monkeypatch.setattr(cdc, "SINK_PLUGIN_BUMPS", (*cdc.SINK_PLUGIN_BUMPS, ("v60", "x is named")))
-    (hit,) = _advisories(monkeypatch, "v59")
+    monkeypatch.setattr(s3_provision, "PLUGIN_VERSION", "v61")
+    monkeypatch.setattr(cdc, "SINK_PLUGIN_BUMPS", (*cdc.SINK_PLUGIN_BUMPS, ("v61", "x is named")))
+    (hit,) = _advisories(monkeypatch, "v60")
     assert hit["tone"] == "info"
     assert (
-        "the same way on v59, and the sink changes since then only add detail to dead-letter "
+        "the same way on v60, and the sink changes since then only add detail to dead-letter "
         "reasons (x is named). To pick them up anyway"
     ) in hit["body"]
     (hit,) = _advisories(monkeypatch, "v58")
     assert hit["tone"] == "info"
     assert (
-        "(a dead letter for a value its Aurora DSQL column cannot hold names the column; "
-        "x is named)"
+        "(a dead letter for a value its Aurora DSQL column cannot hold names the column; a "
+        "dead letter for a row with both an out-of-range number and a too-long value names the "
+        "columns of both; x is named)"
     ) in hit["body"]
 
     # A later bump that changed what the sink writes, or one with no row yet: the warning.
-    for bumps in ((*cdc.SINK_PLUGIN_BUMPS[:-1], ("v60", None)), cdc.SINK_PLUGIN_BUMPS[:-1]):
+    for bumps in ((*cdc.SINK_PLUGIN_BUMPS[:-1], ("v61", None)), cdc.SINK_PLUGIN_BUMPS[:-1]):
         monkeypatch.setattr(cdc, "SINK_PLUGIN_BUMPS", bumps)
-        for deployed in ("v58", "v59"):
+        for deployed in ("v58", "v59", "v60"):
             (hit,) = _advisories(monkeypatch, deployed)
             assert hit["tone"] == "warning", (bumps, deployed)
             assert "No action is needed" not in hit["body"]

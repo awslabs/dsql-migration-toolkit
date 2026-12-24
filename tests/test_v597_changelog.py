@@ -689,11 +689,13 @@ def test_the_known_issues_are_four_lines_the_still_line_last(language: str) -> N
     assert lines[-1].startswith(_STILL[language]), language
 
 
-# A column over 63 bytes in a changed key, or a referenced one: compared with the full name.
+# A column over 63 bytes in a changed key, or a referenced one: v0.1.597 compared the full name
+# with the catalog's (its Known issues line). DELIBERATE v0.1.602 update: both are fixed, so
+# these assert the fix (tests/test_v602_long_names.py); the released line stays pinned below.
 _LONG_KEY = "tenant_" + "k" * 57
 
 
-def test_an_append_with_a_long_column_in_a_changed_key_is_refused() -> None:
+def test_an_append_with_a_long_column_in_a_changed_key_loads() -> None:
     from tests.test_ui_data_migration import (
         _FakeExporter,
         _FakeImporter,
@@ -724,21 +726,19 @@ def test_an_append_with_a_long_column_in_a_changed_key_is_refused() -> None:
         # Aurora DSQL holds the applied key, its long column cut to 63 bytes.
         target_pk_reader=lambda _t: [pg_stored_name(_LONG_KEY), "id"],
     )
-    with pytest.raises(RuntimeError, match="a primary key cannot be changed by appending"):
-        migrator.migrate_table(orders)
+    migrator.migrate_table(orders)
 
 
-def test_a_long_referenced_column_reads_as_no_unique_index() -> None:
+def test_a_long_referenced_column_is_matched_by_its_stored_name() -> None:
     from dsql_migrator.core.target_introspector import unique_index_state
 
     from tests.test_target_introspector import _IdxConnection
 
-    # A valid unique index on the column, named as Aurora DSQL stores it: the foreign-key
-    # pass reads "absent", so it does not wait for one still building.
+    # A valid unique index on the column, named as Aurora DSQL stores it.
     ready = _IdxConnection(rows=[("ux", True, [pg_stored_name(_LONG_KEY)])])
     assert unique_index_state(
         "app.parent", [_LONG_KEY], connection_factory=lambda: ready
-    ) == "absent"
+    ) == "valid"
 
 
 _FOREIGN_KEY = {"en": "foreign-key pass", "ko": "외래 키 단계", "ja": "外部キーの段階"}

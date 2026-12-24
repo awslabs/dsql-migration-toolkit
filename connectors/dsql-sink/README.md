@@ -115,6 +115,15 @@ handling DSQL's constraints directly:
   `25P02`, so the dead letter carries the describe's own SQLSTATE instead (in
   practice `42703`, a column the target lacks): the row gets its drift
   classification and arms the table's cool-down.
+- **`inet` values held as text (plugin v60)** — Full Load writes an `inet` column into
+  a `text` column with PostgreSQL's cast, which spells a host with its netmask
+  (`192.0.2.1/32`); Debezium sends it without one, so with such a primary key an
+  update inserted a second row and a delete removed none. The CDC stack's PostgreSQL
+  source sends the source type of `inet` columns alone (`datatype.propagate.source.type`,
+  a parameter of the row schema; the key's columns are looked up there), and the
+  sink adds the `/32` or `/128`. An `inet` column stores the same value either way.
+  A domain over `inet` is not matched, and an event without the parameter
+  (infrastructure deployed before v60) binds exactly as before.
 - **Network-address columns (plugin v58)** — Debezium sends a PostgreSQL
   `inet`, `cidr`, `macaddr` or `macaddr8` value as a plain string, which the
   driver binds as `varchar`, and Aurora DSQL rejects that for a column of one of
@@ -146,8 +155,18 @@ handling DSQL's constraints directly:
   this dead-letter path after the row's rollback and cached 30 s, so a table
   recreated wider is not named with its old type (60 s after a failed read);
   it is tried once and fails open (no note, the row is
-  dead-lettered as before). A delete, any other SQLSTATE and a column whose
-  name holds a `|` get no note.
+  dead-lettered as before). A delete and any other SQLSTATE get no note. Since
+  plugin v60 every column is judged for either SQLSTATE, so a row with a number out
+  of range and a string too long names both, and a column whose name holds a `|` is
+  left out without costing the others their note (v59 judged only the kind the
+  SQLSTATE is about, and wrote no note at all for such a name).
+- **Names over 63 bytes (plugin v60)** — Aurora DSQL stores a database, table or
+  column name over 63 bytes cut to 63 (on a character boundary). It cuts one written
+  in a statement the same way, but pgjdbc sends a bound name whole, so the sink's
+  catalog reads found nothing for such a table or column and its values went
+  unchecked. Every catalog lookup (the value-fit guard, the untyped bind, the
+  source-key index and the dead-letter note) now uses the stored form
+  (`ValueRange.storedName`); the statements it writes keep the full names.
 - **≤ 3,000 rows / transaction** — small idempotent batches (`Batches` +
   `DsqlSinkTask`).
 - **PK-keyed idempotent upsert/delete** — `INSERT ... ON CONFLICT (pk) DO
@@ -189,7 +208,7 @@ errors — it does **not** run this connector in-process. This connector is the
 | `OccRetry.java` | Re-runs a transaction (a chunk, or one row) that failed with a `40001` conflict or Aurora DSQL's `XX000` server unavailable, with backoff + jitter (mirrors `core/occ.py`), rolling back the failed attempt first (the step between attempts receives the retried error, which the task counts by SQLSTATE); injectable sleeper/jitter for tests |
 | `DsqlIamTokenProvider.java` | DSQL IAM token cache + refresh policy (mirrors `core/target_connection.py`); injectable token source + clock for tests |
 | `AwsDsqlTokenSource.java` | The only class touching the AWS SDK: `DsqlUtilities` admin/non-admin token generation |
-| `src/test/java/...` | JUnit 5 tests: dialect SQL, OCC retry (incl. a `40001` or `XX000` raised while a statement runs or at COMMIT, against a double with PostgreSQL's aborted-transaction semantics; a COMMIT that landed re-runs to the same rows for every write shape), the unique-conflict hold (`DsqlSinkUniqueHoldTest`: a primary-key change across partitions, per-key order, a genuine conflict's dead letter, redelivery, rebalance; `DsqlSinkHoldRedeliveryTest`: a put that ends a hold and then fails, redelivered and crashed under `ConnectSinkLoop`, a model of Kafka Connect 3.7's `WorkerSinkTask` loop, and a skipped change that such a redelivery runs again — skipped again, or written once its conflict has cleared — and never dead-letters; `DsqlSinkHoldBudgetAndLagTest`: an outage longer than the wait, a held change's tries backing off and logged while Aurora DSQL does not answer, the held change's lag; `DsqlSinkSupersededSkipTest`: the skip of a replaced change, in the batch or one poll further, and its known limit, another row's change it strands dead-lettered after its wait), the retry summary (`DsqlSinkRetrySummaryTest`), a failed describe inside a move (`MoveDescribeCauseTest`), a string for a network-address column bound untyped on every write path (`DsqlSinkNetworkTypeBindTest`), the value-range rules against the shared verdict table (`ValueRangeTest`) and the column a `22001` / `22003` dead letter names (`DsqlSinkUnfitColumnNoteTest`), batch partition, Debezium parse, token refresh |
+| `src/test/java/...` | JUnit 5 tests: dialect SQL, OCC retry (incl. a `40001` or `XX000` raised while a statement runs or at COMMIT, against a double with PostgreSQL's aborted-transaction semantics; a COMMIT that landed re-runs to the same rows for every write shape), the unique-conflict hold (`DsqlSinkUniqueHoldTest`: a primary-key change across partitions, per-key order, a genuine conflict's dead letter, redelivery, rebalance; `DsqlSinkHoldRedeliveryTest`: a put that ends a hold and then fails, redelivered and crashed under `ConnectSinkLoop`, a model of Kafka Connect 3.7's `WorkerSinkTask` loop, and a skipped change that such a redelivery runs again — skipped again, or written once its conflict has cleared — and never dead-letters; `DsqlSinkHoldBudgetAndLagTest`: an outage longer than the wait, a held change's tries backing off and logged while Aurora DSQL does not answer, the held change's lag; `DsqlSinkSupersededSkipTest`: the skip of a replaced change, in the batch or one poll further, and its known limit, another row's change it strands dead-lettered after its wait), the retry summary (`DsqlSinkRetrySummaryTest`), a failed describe inside a move (`MoveDescribeCauseTest`), a string for a network-address column bound untyped on every write path (`DsqlSinkNetworkTypeBindTest`), an `inet` value and key spelled as Full Load does (`DebeziumEventsInetTest`), the value-range rules against the shared verdict table (`ValueRangeTest`) and the column a `22001` / `22003` dead letter names (`DsqlSinkUnfitColumnNoteTest`), batch partition, Debezium parse, token refresh |
 
 ## Build and test
 
