@@ -576,7 +576,7 @@ such a non-key column: `NON_KEY_SEQUENCE`).
 | PostgreSQL type | Aurora DSQL type | Classification | CDC | What to know |
 |---|---|---|---|---|
 | `date`, `time without time zone`, `timestamp without time zone`, `timestamp with time zone` (`time`, `timestamp`, `timestamptz`) | `date`, `time`, `timestamp`, `timestamptz` | AUTO | — | The same type and precision. |
-| `time with time zone` (`timetz`) | `timetz` | AUTO | — | Cannot be part of a primary key or index (`PG_UNINDEXABLE_COLUMN`). With CDC, a value of `24:00:00+00` arrives as `00:00:00+00`. |
+| `time with time zone` (`timetz`) | `timetz` | AUTO | — | Cannot be part of a primary key or index (`PG_UNINDEXABLE_COLUMN`). With CDC, a value of `24:00:00+00` arrives as `00:00:00+00` (Full Load copies it as it is). Validation reads the two as equal, so it does not report the difference: once CDC has applied every change and before you cut over, update such rows on Aurora DSQL. |
 | `interval`, with or without fields or a precision (`interval day to second`, `interval(3)`) | `interval` | AUTO | — | The fields are kept and a precision is dropped from the declaration (not from the values). Cannot be part of a primary key or index (`PG_UNINDEXABLE_COLUMN`). |
 
 #### Strings, binary and structured

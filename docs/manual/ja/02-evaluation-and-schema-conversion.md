@@ -555,7 +555,7 @@ DSQL では `text` のほうが長い値を保持できます。Full Load は、
 | PostgreSQL 型 | Aurora DSQL 型 | 分類 | CDC | 知っておくべきこと |
 |---|---|---|---|---|
 | `date`, `time without time zone`, `timestamp without time zone`, `timestamp with time zone` (`time`, `timestamp`, `timestamptz`) | `date`, `time`, `timestamp`, `timestamptz` | AUTO | — | 同じ型と精度です。 |
-| `time with time zone` (`timetz`) | `timetz` | AUTO | — | 主キーやインデックスの一部にできません (`PG_UNINDEXABLE_COLUMN`)。CDC では、`24:00:00+00` の値は `00:00:00+00` として届きます。 |
+| `time with time zone` (`timetz`) | `timetz` | AUTO | — | 主キーやインデックスの一部にできません (`PG_UNINDEXABLE_COLUMN`)。CDC では、`24:00:00+00` の値は `00:00:00+00` として届きます (Full Load はそのままコピーします)。Validation は 2 つの値を等しいものとして読むため、この違いを報告しません: CDC がすべての変更を適用した後、カットオーバーの前に、Aurora DSQL でそうした行を更新してください。 |
 | `interval`, with or without fields or a precision (`interval day to second`, `interval(3)`) | `interval` | AUTO | — | フィールドは保たれ、精度は宣言から削除されます (値からは削除されません)。主キーやインデックスの一部にできません (`PG_UNINDEXABLE_COLUMN`)。 |
 
 #### 文字列、バイナリ、構造化

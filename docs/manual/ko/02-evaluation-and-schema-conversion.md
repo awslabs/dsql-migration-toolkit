@@ -526,7 +526,7 @@ Aurora DSQL은 PostgreSQL 호환이므로 대부분의 타입은 그대로 유�
 | PostgreSQL 타입 | Aurora DSQL 타입 | 분류 | CDC | 알아 둘 점 |
 |---|---|---|---|---|
 | `date`, `time without time zone`, `timestamp without time zone`, `timestamp with time zone` (`time`, `timestamp`, `timestamptz`) | `date`, `time`, `timestamp`, `timestamptz` | AUTO | — | 같은 타입과 정밀도입니다. |
-| `time with time zone` (`timetz`) | `timetz` | AUTO | — | 기본 키나 인덱스의 일부가 될 수 없습니다(`PG_UNINDEXABLE_COLUMN`). CDC에서는 `24:00:00+00` 값이 `00:00:00+00`으로 도착합니다. |
+| `time with time zone` (`timetz`) | `timetz` | AUTO | — | 기본 키나 인덱스의 일부가 될 수 없습니다(`PG_UNINDEXABLE_COLUMN`). CDC에서는 `24:00:00+00` 값이 `00:00:00+00`으로 도착합니다(Full Load는 그대로 복사합니다). Validation은 두 값을 같게 읽으므로 이 차이를 보고하지 않습니다: CDC가 변경을 모두 반영한 뒤, 컷오버하기 전에 Aurora DSQL에서 그런 행을 업데이트하세요. |
 | `interval`, with or without fields or a precision (`interval day to second`, `interval(3)`) | `interval` | AUTO | — | 필드는 유지되고, 정밀도는 선언에서 드롭됩니다(값에서는 드롭되지 않습니다). 기본 키나 인덱스의 일부가 될 수 없습니다(`PG_UNINDEXABLE_COLUMN`). |
 
 #### 문자열, 바이너리, 구조화
