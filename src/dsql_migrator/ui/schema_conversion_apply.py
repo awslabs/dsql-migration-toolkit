@@ -1226,6 +1226,7 @@ def replace_confirmation_message(
     triggers: "Optional[Mapping[str, Sequence[TargetTrigger]]]" = _NO_TRIGGERS,
     views: Sequence[str] = (),
     replaces_table: bool = True,
+    view_copies: "Optional[Mapping[str, str]]" = None,
 ) -> str:
     """Build the body shown in the action-time REPLACE confirmation dialog.
 
@@ -1246,7 +1247,9 @@ def replace_confirmation_message(
     tables and views the REPLACE drops, read just before the dialog opens) are disclosed
     too: ``DROP TABLE`` and ``DROP VIEW`` take them and nothing re-creates them
     (:func:`~dsql_migrator.ui.trigger_notices.replace_triggers_sentence`); ``views`` are the
-    names among them that are views (:func:`replace_view_names`). ``None`` means they could
+    names among them that are views (:func:`replace_view_names`), with the lower-case
+    copies the REPLACE drops with them (``view_copies``, ``{copy: view}``), which nothing
+    re-creates. ``None`` means they could
     not be read, and the message then says any trigger on a replaced table (or view, or only
     a view when ``replaces_table`` is False) is dropped. Defaulted to none, so the message
     is unchanged without a read.
@@ -1275,7 +1278,7 @@ def replace_confirmation_message(
             '"Apply foreign keys" after the next load.'
         )
     return body + replace_triggers_sentence(
-        triggers, views=views, replaces_table=replaces_table
+        triggers, views=views, replaces_table=replaces_table, view_copies=view_copies
     )
 
 

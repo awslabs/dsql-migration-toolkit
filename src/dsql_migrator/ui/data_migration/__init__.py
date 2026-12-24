@@ -3933,6 +3933,7 @@ def make_exclusion_inputs_resolver(
             view_ddls=memo["view_ddls"],
             signature=signature,
             live_column_types=memo["live_types"],
+            source_views=tuple(view.name for view in inventory.views),
         )
 
     resolve.seed = seed  # type: ignore[attr-defined]

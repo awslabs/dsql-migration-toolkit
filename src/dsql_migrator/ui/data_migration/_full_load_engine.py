@@ -130,7 +130,12 @@ from dsql_migrator.core.pg_names import pg_stored_name
 from dsql_migrator.core.source_dialect import dialect_for
 from dsql_migrator.core.watermark import WatermarkCapturer, estimate_source_rows
 from dsql_migrator.ui.connect import make_source_engine_factory
-from dsql_migrator.ui.trigger_notices import trigger_log_detail, view_names
+from dsql_migrator.ui.trigger_notices import (
+    folded_view_copies,
+    keep_view_copies,
+    trigger_log_detail,
+    view_names,
+)
 
 # The foreign-key pass -- the post-load ADD CONSTRAINT ... NOT VALID, the VALIDATE after
 # it and the orphan pre-gate, with the key selection the Data Migration screen and Cut over
@@ -6466,8 +6471,11 @@ def _log_full_load_triggers(
         if not names:
             return
         connect = DsqlConnector(inputs.target_config, aws_profile=inputs.aws_profile).connect
-        views = [name for name in _dropped_view_names(migrator) if name not in names]
-        found = target_triggers([*names, *views], connection_factory=connect)
+        views, copies = _dropped_view_names(migrator)
+        views = [name for name in (*views, *copies) if name not in names]
+        found = keep_view_copies(
+            target_triggers([*names, *views], connection_factory=connect), copies
+        )
         recreated = _key_recreated_tables(
             run_inputs,
             [name for name in names if found.get(name) and not run_inputs.replaces(name)],
@@ -6500,18 +6508,32 @@ def _log_full_load_triggers(
         )
 
 
-def _dropped_view_names(migrator: "DataMigrator") -> "list[str]":
+def _dropped_view_names(migrator: "DataMigrator") -> "tuple[list[str], dict[str, str]]":
     """The views this run drops and re-creates with the tables it replaces (the migrator's
     ``_dependent_view_ddls_for_replace``: none on an append run, or while CDC streams), by
-    name; none for a migrator without it, or when it cannot say."""
+    name, and the lower-case copies the pre-drop takes with them (:func:`folded_view_copies`,
+    ``{copy: view}``); none for a migrator without it, or when it cannot say."""
     hook = getattr(migrator, "_dependent_view_ddls_for_replace", None)
     if not callable(hook):
-        return []
+        return [], {}
     try:
-        return view_names(hook())
+        views = view_names(hook())
+        if not views:
+            return [], {}
+        # The source's own views, as predrop_dependent_views tells a copy from one of them.
+        inputs = getattr(migrator, "_inputs", None)
+        inventory = getattr(inputs, "inventory", None)
+        return views, folded_view_copies(
+            views,
+            own_views=[
+                *(view.name for view in getattr(inventory, "views", None) or ()),
+                *(getattr(inputs, "dependent_view_ddls", None) or ()),
+            ],
+            tables=[table.name for table in getattr(inventory, "tables", None) or ()],
+        )
     except Exception:  # noqa: BLE001 - the tables' triggers are still named
         _LOGGER.warning("Could not resolve the views a reload re-creates", exc_info=True)
-        return []
+        return [], {}
 
 
 def _key_recreated_tables(

@@ -1525,28 +1525,32 @@ def _read_reload_triggers(session, names: Sequence[str]) -> "Optional[dict]":
 def _reload_view_drops(inputs) -> ViewsDroppedWith:
     """The views a Drop & reload of some of ``inputs``' tables drops and re-creates with
     them, as the retry engine's pre-drop selects them from the applied view DDLs
-    (``inputs.view_ddls``), less the names that are tables: a resolver built at no cost,
+    (``inputs.view_ddls``), less the names that are tables, and the lower-case copy an
+    earlier version may have left of each (never one of the source's own views,
+    ``inputs.source_views``): a resolver built at no cost,
     whose passes over the views run off the event loop (:func:`read_triggers_with_views`);
     none resolved when they cannot be (the tables' triggers are still listed)."""
     return ViewsDroppedWith(
         getattr(inputs, "view_ddls", None) or {},
         exclude=getattr(inputs, "migratable", None) or (),
+        own_views=getattr(inputs, "source_views", None) or (),
     )
 
 
 def _render_dropped_triggers(ui, ctx: ExclusionDialogContext, triggers, tables,
-                             views: Sequence[str] = ()) -> None:
+                             views: Sequence[str] = (), view_copies=None) -> None:
     """The Start dialog's dropped-trigger notice for the ``tables`` a Change & reload drops,
     and the ``views`` re-created with them: every trigger on them, whatever its state, with
     the ``CREATE TRIGGER`` of each to run after the reload (at cut over for a CDC migration).
-    Nothing when they have none, or when ``triggers`` is not a read (the drop card says they
-    lose them then)."""
+    ``view_copies`` are an earlier version's lower-case copies among ``views``. Nothing when
+    they have none, or when ``triggers`` is not a read (the drop card says they lose them
+    then)."""
     if not isinstance(triggers, dict):
         return
     from dsql_migrator.ui.data_migration._full_load_ui import _render_trigger_notices
 
     _render_trigger_notices(
-        ui, triggers, appended=(), dropped=tables, dropped_views=views,
+        ui, triggers, appended=(), dropped=tables, dropped_views=views, view_copies=view_copies,
         cdc_migration=getattr(ctx.migration_state, "migration_type", None)
         in _CDC_MIGRATION_TYPES,
     )
@@ -1654,14 +1658,17 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
                 # v0.1.596: the triggers the DROP takes with these tables (v0.1.601: and with
                 # the views re-created with them), with their CREATE TRIGGER (the Start
                 # dialog's notice: none follows this confirm).
-                _render_dropped_triggers(
-                    ui, ctx, held["triggers"], tables,
-                    # Asked only when the read found a trigger on a view a drop takes: the
-                    # read's thread then built the views' index, so this only follows it.
+                # The views are asked only when the read found a trigger on one a drop takes:
+                # the read's thread then built the views' index, so this only follows it.
+                dropped_views = (
                     view_drops(tables)
                     if isinstance(held["triggers"], dict)
                     and set(held["triggers"]) - set(inputs.migratable)
-                    else (),
+                    else ()
+                )
+                _render_dropped_triggers(
+                    ui, ctx, held["triggers"], tables, dropped_views,
+                    view_copies=view_drops.copies() if dropped_views else None,
                 )
             label = (f"Drop & reload {tables[0]}" if len(tables) == 1
                      else f"Drop & reload {len(tables)} tables" if tables else "Save")

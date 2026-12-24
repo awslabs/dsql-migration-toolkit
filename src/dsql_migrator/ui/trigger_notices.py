@@ -27,7 +27,7 @@ import logging
 from typing import Callable, Iterable, Mapping, Optional
 
 from dsql_migrator.core import batched_import
-from dsql_migrator.core.pg_names import pg_quote_if_needed
+from dsql_migrator.core.pg_names import pg_fold_unquoted, pg_quote_if_needed, pg_stored_name
 from dsql_migrator.core.target_introspector import TargetTrigger
 
 _LOGGER = logging.getLogger(__name__)
@@ -122,12 +122,86 @@ def view_names(view_ddls: Iterable[str]) -> "list[str]":
     return list(names)
 
 
+def _stored_parts(name: str) -> "Optional[tuple[str, str]]":
+    """``schema.name`` as the catalog stores it (each part cut to 63 bytes); None for a bare
+    name."""
+    schema, _dot, relation = str(name).partition(".")
+    if not (schema and relation):
+        return None
+    return pg_stored_name(schema), pg_stored_name(relation)
+
+
+def folded_view_copies(
+    views: Iterable[str], *, own_views: Iterable[str] = (), tables: Iterable[str] = ()
+) -> "dict[str, str]":
+    """``{copy: view}``: the lower-case name under which an earlier version, which created
+    views unquoted, may have left a copy of each of ``views``. A drop of the view drops that
+    copy too, and its triggers with it. Compared as the catalog stores the names; a name
+    that is one of the source's own views (``own_views``) or one of the migration's
+    ``tables`` is no copy, as is that of a view already in lower case. Pure: whether the
+    copy is there is for the trigger read to say (:func:`keep_view_copies`)."""
+    taken = {_stored_parts(name) for name in (*own_views, *tables)}
+    copies: dict[str, str] = {}
+    for view in views:
+        stored = _stored_parts(view)
+        if stored is None:
+            continue
+        folded = (pg_fold_unquoted(stored[0]), pg_fold_unquoted(stored[1]))
+        if folded != stored and folded not in taken:
+            copies.setdefault(".".join(folded), view)
+    return copies
+
+
+def keep_view_copies(
+    found: "Mapping[str, Iterable[TargetTrigger]]", copies: "Mapping[str, str]"
+) -> "Mapping[str, Iterable[TargetTrigger]]":
+    """``found`` without the triggers under a name of ``copies``
+    (:func:`folded_view_copies`) that are not on a view: a table of that name is not the
+    view's copy, and the drop leaves it alone."""
+    if not any(name in copies for name in found):
+        return found
+    kept: dict = {}
+    for name, listed in found.items():
+        if name in copies:
+            listed = tuple(trigger for trigger in listed if trigger.relkind == "v")
+            if not listed:
+                continue
+        kept[name] = listed
+    return kept
+
+
+def _copy_definition_sentence(
+    triggers: Iterable[TargetTrigger], view_copies: "Optional[Mapping[str, str]]"
+) -> str:
+    """What a list of definitions adds when one of ``triggers`` is on a view's lower-case
+    copy (``view_copies``: ``{copy: view}``): its CREATE TRIGGER names a relation nothing
+    re-creates. ``""`` otherwise. Starts with a space."""
+    copies = view_copies or {}
+    pairs = []
+    for copy in dict.fromkeys(trigger.qualified_table for trigger in triggers):
+        stored = _stored_parts(copies[copy]) if copy in copies else None
+        if stored is not None:
+            own = ".".join(pg_quote_if_needed(part) for part in stored)
+            pairs.append(f"{own} for {copy}")
+    if not pairs:
+        return ""
+    more = len(pairs) - _NAMES_SHOWN
+    listed = ", ".join(pairs[:_NAMES_SHOWN]) + (f" and {more} more" if more > 0 else "")
+    return (
+        " A definition on a view's lower-case copy, which an earlier version left, does not "
+        "run as it is, because nothing re-creates the copy: after ON, write the view's own "
+        f"name ({listed})."
+    )
+
+
 class ViewsDroppedWith:
     """The views a Drop & reload of some tables drops and re-creates with them, from the
     applied view DDLs (``{view: CREATE VIEW}``): each view that reads one of the tables, and
     each view over such a view (the reload's pre-drop selection,
     :func:`~dsql_migrator.core.column_exclusion.views_referencing`), by name
-    (:func:`view_names`), less the names in ``exclude`` (the tables).
+    (:func:`view_names`), less the names in ``exclude`` (the tables), and beside each the
+    lower-case copy an earlier version may have left of it (:func:`folded_view_copies`;
+    ``own_views`` are the source's views), which the same drop takes.
 
     Built on the event loop at no cost; its passes over the views run where it is first
     asked, off the event loop (:func:`read_triggers_with_views`): :meth:`names` reads each
@@ -136,9 +210,17 @@ class ViewsDroppedWith:
     follows, so a dialog's re-render costs no pass over the views. Advisory: what cannot be
     resolved is no view (the tables' triggers are still listed)."""
 
-    def __init__(self, view_ddls: "Mapping[str, str]", *, exclude: Iterable[str] = ()):
+    def __init__(
+        self,
+        view_ddls: "Mapping[str, str]",
+        *,
+        exclude: Iterable[str] = (),
+        own_views: Iterable[str] = (),
+    ):
         self._ddls = dict(view_ddls or {})
         self._exclude = frozenset(exclude)
+        self._own_views = tuple(own_views)
+        self._copies: "Optional[dict[str, str]]" = None
         self._named: "Optional[dict[str, str]]" = None
         self._index: "Optional[dict[str, list[str]]]" = None
 
@@ -157,12 +239,23 @@ class ViewsDroppedWith:
         return self._named
 
     def names(self) -> "list[str]":
-        """Every applied view's name: what a trigger read asks for before any body is
-        scanned. One pass over the views' heads."""
-        return list(dict.fromkeys(self._names_by_view().values()))
+        """Every applied view's name, then the copies' (:meth:`copies`): what a trigger read
+        asks for before any body is scanned. One pass over the views' heads."""
+        return list(dict.fromkeys([*self._names_by_view().values(), *self.copies()]))
+
+    def copies(self) -> "dict[str, str]":
+        """``{copy: view}`` of every applied view (:func:`folded_view_copies`)."""
+        if self._copies is None:
+            named = self._names_by_view()
+            self._copies = folded_view_copies(
+                named.values(),
+                own_views=[*self._own_views, *self._ddls, *named.values()],
+                tables=self._exclude,
+            )
+        return self._copies
 
     def __call__(self, tables: Iterable[str]) -> "list[str]":
-        """The names of the views a drop of ``tables`` takes."""
+        """The names of the views a drop of ``tables`` takes, then their copies'."""
         tables = frozenset(tables)
         named = self._names_by_view()
         if not named or not tables:
@@ -176,7 +269,8 @@ class ViewsDroppedWith:
         except Exception:  # noqa: BLE001 - advisory: the tables' triggers still show
             _LOGGER.warning("Could not resolve the views a reload re-creates", exc_info=True)
             return []
-        return list(dict.fromkeys(named[view] for view in taken if view in named))
+        names = dict.fromkeys(named[view] for view in taken if view in named)
+        return [*names, *(copy for copy, view in self.copies().items() if view in names)]
 
 
 def views_dropped_with(view_ddls: "Mapping[str, str]", tables: Iterable[str]) -> "list[str]":
@@ -200,7 +294,10 @@ def read_triggers_with_views(
     asked = set(tables)
     extra = [] if views is None else [name for name in views.names() if name not in asked]
     found = read([*tables, *extra])
-    if not extra or not isinstance(found, dict) or not any(found.get(v) for v in extra):
+    if not extra or not isinstance(found, dict):
+        return found
+    found = keep_view_copies(found, views.copies())
+    if not any(found.get(v) for v in extra):
         return found
     taken = set(views(tables))
     return {name: listed for name, listed in found.items() if name in asked or name in taken}
@@ -337,12 +434,14 @@ def dropped_notice(
     *,
     cdc_migration: bool,
     on_views: Iterable[TargetTrigger] = (),
+    view_copies: "Optional[Mapping[str, str]]" = None,
 ) -> "Optional[tuple[str, str, str]]":
     """``(header, body, definitions)`` of the notice about the triggers this load drops with
     their tables (a Drop & reload or a recreate), and ``on_views`` with the views it drops
     and re-creates with them, whatever their state, with the ``CREATE TRIGGER`` of each;
     None when there are none. ``cdc_migration`` (a Full load + CDC run) moves the re-create
-    to cut over."""
+    to cut over. A definition on one of ``view_copies`` (:func:`folded_view_copies`) is said
+    to need the view's own name."""
     unique, on_table, on_view = _split_on_views(dropped, on_views)
     if not unique:
         return None
@@ -367,6 +466,7 @@ def dropped_notice(
         )
     if any(not trigger.fires for trigger in unique):
         body = f"{body} {DISABLED_RECREATED_SENTENCE}"
+    body += _copy_definition_sentence(unique, view_copies)
     return header, body, definitions_text(unique)
 
 
@@ -375,6 +475,7 @@ def replace_triggers_sentence(
     *,
     views: Iterable[str] = (),
     replaces_table: bool = True,
+    view_copies: "Optional[Mapping[str, str]]" = None,
 ) -> str:
     """What Schema Conversion's REPLACE confirmation adds about the triggers its
     ``DROP TABLE`` and ``DROP VIEW`` take: ``""`` when the replaced tables and views have
@@ -382,7 +483,8 @@ def replace_triggers_sentence(
     (trigger, ...)}``) names some, and a generic sentence when the target's triggers could
     not be read (``None``), naming what is replaced: a table, a view (``replaces_table``
     False, ``views`` some) or either. ``views`` are the names among them that are views (the
-    REPLACE re-creates them too). Starts with a space."""
+    REPLACE re-creates them too, but not the copies of them, ``view_copies``:
+    :func:`folded_view_copies`). Starts with a space."""
     views = frozenset(views)
     if triggers is None:
         if not views:
@@ -408,17 +510,20 @@ def replace_triggers_sentence(
     )
     if any(not trigger.fires for trigger in unique):
         sentence = f"{sentence} {DISABLED_RECREATED_SENTENCE}"
-    return sentence
+    return sentence + _copy_definition_sentence(unique, view_copies)
 
 
 def conflict_triggers_sentence(
     triggers: "Optional[Mapping[str, Iterable[TargetTrigger]]]",
+    *,
+    view_copies: "Optional[Mapping[str, str]]" = None,
 ) -> str:
     """What Schema Conversion's Replace / Skip choice for one object that exists adds about
     the triggers Replace's ``DROP TABLE`` takes: ``""`` when its table has none, the triggers
     (whatever their state) when ``triggers`` (``{table: (trigger, ...)}``) names some, and a
-    generic sentence when the target's triggers could not be read (``None``). Starts with a
-    space."""
+    generic sentence when the target's triggers could not be read (``None``). A definition on
+    one of ``view_copies`` (:func:`folded_view_copies`) is said to need the view's own name.
+    Starts with a space."""
     if triggers is None:
         return " Any trigger on it is dropped with it (the target's triggers could not be read)."
     unique = _unique(trigger for listed in triggers.values() for trigger in listed)
@@ -439,7 +544,7 @@ def conflict_triggers_sentence(
         )
     if any(not trigger.fires for trigger in unique):
         sentence = f"{sentence} {DISABLED_RECREATED_SENTENCE}"
-    return sentence
+    return sentence + _copy_definition_sentence(unique, view_copies)
 
 
 def _dropped_log_sentence(
@@ -582,6 +687,8 @@ __all__ = [
     "dropped_notice",
     "firing_notice",
     "firing_triggers",
+    "folded_view_copies",
+    "keep_view_copies",
     "read_triggers_with_views",
     "relations_text",
     "replace_triggers_sentence",

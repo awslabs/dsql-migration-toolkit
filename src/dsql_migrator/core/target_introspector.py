@@ -1199,11 +1199,12 @@ def target_column_types(
 # only; TargetTrigger.fires) and on the events in tgtype (TargetTrigger.fires_on_load /
 # fires_on_cdc), so the query has no tgenabled predicate. NOT t.tgisinternal leaves out the
 # triggers PostgreSQL makes for a constraint. pg_get_triggerdef is the CREATE TRIGGER a
-# dropped trigger is re-created from (it carries no enable state). Bounded by the number of
-# user triggers in those schemas.
+# dropped trigger is re-created from (it carries no enable state). relkind tells a view's
+# trigger from a table's of the same name. Bounded by the number of user triggers in those
+# schemas.
 TARGET_TRIGGERS_QUERY = (
     "SELECT n.nspname, c.relname, t.tgname, t.tgenabled, t.tgtype, "
-    "pg_catalog.pg_get_triggerdef(t.oid) "
+    "pg_catalog.pg_get_triggerdef(t.oid), c.relkind "
     "FROM pg_catalog.pg_trigger t "
     "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
@@ -1242,6 +1243,8 @@ class TargetTrigger:
     # pg_trigger.tgtype: the events it fires on (and its timing and level). One built without
     # it counts as firing on INSERT, UPDATE and DELETE, every event the tool writes.
     tgtype: int = _TRIGGER_TYPE_INSERT | _TRIGGER_TYPE_DELETE | _TRIGGER_TYPE_UPDATE
+    # pg_class.relkind of what it is on: 'r' (table), 'v' (view); None when not read.
+    relkind: Optional[str] = None
 
     @property
     def qualified_table(self) -> str:
@@ -1326,8 +1329,9 @@ def target_user_triggers(
             enabled=str(enabled),
             definition="" if definition is None else str(definition),
             tgtype=int(tgtype),
+            relkind=str(relkind),
         )
-        for schema, table, name, enabled, tgtype, definition in rows
+        for schema, table, name, enabled, tgtype, definition, relkind in rows
     )
 
 

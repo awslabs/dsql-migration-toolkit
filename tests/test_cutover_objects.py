@@ -571,7 +571,8 @@ class _Catalog:
     def __init__(self, triggers=(), routines=(), *, cursor_error=None, connect_error=None):
         self.rows = {
             TARGET_TRIGGERS_QUERY: [
-                (t.schema, t.table, t.name, t.enabled, t.tgtype, t.definition) for t in triggers
+                (t.schema, t.table, t.name, t.enabled, t.tgtype, t.definition, t.relkind or "r")
+                for t in triggers
             ],
             TARGET_ROUTINES_QUERY: list(routines),
         }

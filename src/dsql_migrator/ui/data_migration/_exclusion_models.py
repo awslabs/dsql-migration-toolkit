@@ -415,6 +415,9 @@ class ExclusionInputs:
     view_ddls: "Mapping[str, str]" = field(default_factory=dict)
     signature: tuple = ()
     live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None
+    # Every view of the source, converted or not: a lower-case name among them is that view,
+    # never the copy an earlier version left of another one.
+    source_views: "tuple[str, ...]" = ()
 
 
 def live_target_columns_of(target_inventory) -> "Optional[dict[str, frozenset[str]]]":

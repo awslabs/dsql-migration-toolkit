@@ -678,14 +678,16 @@ def _render_trigger_notices(
     dropped: "Sequence[str]",
     cdc_migration: bool,
     dropped_views: "Sequence[str]" = (),
+    view_copies: "Optional[Mapping[str, str]]" = None,
 ) -> None:
     """The Start dialog's target-trigger notices (only what applies is drawn), from
     ``triggers`` (``{table or view: (TargetTrigger, ...)}``, the probe's read): the enabled
     triggers on the ``appended`` tables, which fire again on every row the load copies, with
     the ``ALTER TABLE … DISABLE TRIGGER …`` of each; then every trigger on the ``dropped``
     tables and on the ``dropped_views`` re-created with them, which their DROP takes with
-    nothing to re-create it, with the ``CREATE TRIGGER`` of each. ``cdc_migration`` moves the
-    re-enable and the re-create to cut over."""
+    nothing to re-create it, with the ``CREATE TRIGGER`` of each. ``view_copies`` says which
+    of those views are an earlier version's lower-case copies, never re-created.
+    ``cdc_migration`` moves the re-enable and the re-create to cut over."""
 
     def _on(names: "Sequence[str]") -> list:
         return [trigger for name in names for trigger in triggers.get(name, ())]
@@ -696,7 +698,8 @@ def _render_trigger_notices(
         render_notice(ui, tone="warning", header=header, body=body)
         ui.code(statements, language="sql").classes(_TRIGGER_CODE_CLASSES)  # type: ignore[attr-defined]
     gone = dropped_notice(
-        _on(dropped), cdc_migration=cdc_migration, on_views=_on(dropped_views)
+        _on(dropped), cdc_migration=cdc_migration, on_views=_on(dropped_views),
+        view_copies=view_copies,
     )
     if gone is not None:
         header, body, definitions = gone
@@ -1134,13 +1137,15 @@ def _open_confirm_dialog_now(
                 # pre-drops only the views of these, v0.1.601).
                 replaced = set(forced) | (set(radio_tables) if mode == "drop" else set())
                 dropped = replaced | set(recreate_now)
+                dropped_views = _views_dropped_with([n for n in ticked if n in replaced])
                 _render_trigger_notices(
                     ui,
                     triggers,
                     appended=[n for n in ticked if n not in dropped],
                     dropped=[n for n in ticked if n in dropped],
                     cdc_migration=_migration_type in _CDC_MIGRATION_TYPES,
-                    dropped_views=_views_dropped_with([n for n in ticked if n in replaced]),
+                    dropped_views=dropped_views,
+                    view_copies=view_drops.copies() if dropped_views else None,
                 )
 
             _trigger_refreshable = ui.refreshable(_trigger_blocks)
