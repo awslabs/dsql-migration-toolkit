@@ -1,0 +1,2242 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Deploy, read and delete the tool's own app stack (``deploy`` / ``status`` / ``destroy``).
+
+The CloudFormation templates in ``deploy/`` stay the source of truth: this module only finds
+the values their parameters need, checks what can be checked before anything is created, and
+applies the template as a change set the operator sees first.
+
+- Nothing is guessed silently. A value that cannot be told apart from another candidate is
+  asked for (:class:`Operator`), or stops the run with the candidates and the option to name.
+- Unlike :mod:`~dsql_migrator.core.rds_metadata`, whose lookups are optional decoration and
+  answer ``None`` for any failure, a lookup here decides what is deployed, so a denied, a
+  missing and an ambiguous answer are each their own message.
+- It prints nothing: every line goes through :class:`Operator`, and AWS is reached only
+  through the injected session, so tests run it with fakes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, NamedTuple, Optional, Protocol
+
+from dsql_migrator.core.cdc import CDC_STACK_NAME_LEGACY_PREFIX, CDC_STACK_NAME_PREFIX
+from dsql_migrator.core.rds_metadata import (
+    is_cluster_endpoint,
+    parse_db_identifier,
+    parse_rds_region,
+)
+from dsql_migrator.core.s3_ownership import OwnedBucket, refusal_text
+from dsql_migrator.core.s3_provision import (
+    S3ProvisionError,
+    earlier_plugin_bucket_name,
+    ensure_plugin_bucket,
+    get_account_id,
+    managed_bucket_remedy,
+    regional_plugin_bucket_name,
+)
+
+PROGRAM = "dsql-migration-toolkit"
+FARGATE = "fargate"
+EC2 = "ec2"
+_CDC_PREFIXES = (CDC_STACK_NAME_PREFIX, CDC_STACK_NAME_LEGACY_PREFIX)
+
+
+# --- Errors ----------------------------------------------------------------------------------
+
+
+class DeployError(RuntimeError):
+    """The command cannot go on. ``exit_code`` is the process exit code, ``code`` the AWS
+    error code when AWS answered one."""
+
+    exit_code = 1
+
+    def __init__(self, message: str, *, code: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class UsageError(DeployError):
+    """The command line (or config file) has to change before this can run."""
+
+    exit_code = 2
+
+
+class CredentialsError(DeployError):
+    """The AWS credentials are missing or no longer valid."""
+
+
+class Declined(DeployError):
+    """The operator said no."""
+
+
+# --- What the engine needs from its caller ---------------------------------------------------
+
+
+class Operator(Protocol):
+    """The person (or script) running the command."""
+
+    #: Whether a question can be asked. False without a terminal, and with ``--yes``.
+    interactive: bool
+
+    def say(self, text: str) -> None: ...
+
+    def confirm(self, question: str) -> bool: ...
+
+    def choose(self, question: str, options: Sequence[str]) -> int: ...
+
+    def type_name(self, question: str) -> str: ...
+
+
+@dataclass(frozen=True)
+class DeployRequest:
+    """The merged options of one ``deploy`` (command line over config file).
+
+    ``origins`` says where each option came from, for the printed values.
+    """
+
+    target: str = FARGATE
+    stack_name: Optional[str] = None
+    region: Optional[str] = None
+    profile: Optional[str] = None
+    dsql: Optional[str] = None
+    source: Optional[str] = None
+    vpc_id: Optional[str] = None
+    source_cidr: Optional[str] = None
+    source_port: Optional[int] = None
+    certificate: Optional[str] = None
+    self_signed: bool = False
+    public: bool = False
+    admin_email: Optional[str] = None
+    domain: Optional[str] = None
+    allow_cidr: Optional[str] = None
+    ai: bool = False
+    subnets: tuple[str, ...] = ()
+    alb_subnets: tuple[str, ...] = ()
+    set: Mapping[str, str] = field(default_factory=dict)
+    yes: bool = False
+    dry_run: bool = False
+    origins: Mapping[str, str] = field(default_factory=dict)
+
+    def origin(self, option: str) -> str:
+        return self.origins.get(option, f"--{option}")
+
+
+_SET_ALIASES = {
+    "DsqlClusterArn": "dsql",
+    "VpcId": "vpc-id",
+    "SourceDbCidr": "source-cidr",
+    "SourceDbPort": "source-port",
+    "CertificateArn": "certificate",
+    "CognitoAdminEmail": "admin-email",
+    "AppDomainName": "domain",
+    "AllowedIngressCidr": "allow-cidr",
+}
+
+
+def set_aliases(target: str) -> dict[str, str]:
+    """The template parameters that have an option of their own: ``--set`` of one means that
+    option, so it gets the same checks."""
+    if target == EC2:
+        return {**_SET_ALIASES, "HostSubnetId": "subnets"}
+    return {**_SET_ALIASES, "ServiceSubnetIds": "subnets", "AlbSubnetIds": "alb-subnets"}
+
+
+@dataclass(frozen=True)
+class DeployResult:
+    """How a ``deploy`` ended (every other ending raises :class:`DeployError`)."""
+
+    created: bool = False
+    #: The resolved, non-secret inputs of a first deploy, by option name.
+    inputs: Mapping[str, Any] = field(default_factory=dict)
+
+
+# --- The two app stacks ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AppStack:
+    target: str
+    template: str
+    default_name: str
+    label: str
+    #: Parameters only this template has: what identifies a deployed stack as this one. The
+    #: name proves nothing, and the description changed between versions.
+    marks: frozenset[str]
+    max_name: int
+
+
+APP_STACKS = {
+    FARGATE: AppStack(
+        FARGATE, "cloudformation.yaml", "dsql-migration-toolkit", "ECS Fargate app stack",
+        frozenset({"DsqlClusterArn", "AlbSubnetIds", "ServiceSubnetIds", "CertificateArn"}),
+        28,  # <stack>-alb: a load balancer name has at most 32 characters
+    ),
+    EC2: AppStack(
+        EC2, "cloudformation-ec2.yaml", "dsql-migration-toolkit-ec2",
+        "single EC2 host app stack",
+        frozenset({"DsqlClusterArn", "HostSubnetId", "StateVolumeSizeGiB"}),
+        53,  # <stack>-cdc-deploy: an IAM role name has at most 64 characters
+    ),
+}
+
+# Replacing or removing one of these loses state or changes the address people use.
+_PROTECTED_TYPES = {
+    "AWS::Cognito::UserPool": "the sign-in users",
+    "AWS::ElasticLoadBalancingV2::LoadBalancer": "the app's address",
+    "AWS::EC2::Instance": "the host",
+    "AWS::EC2::Volume": "the state volume",
+}
+
+# The load balancer and target group have fixed names, so CloudFormation cannot create a
+# replacement next to the old one: an update that changes one of these fails and rolls back.
+_FIXED_ON_FARGATE = ("AlbScheme", "VpcId", "AppPort")
+
+_SELF_SIGNED_TAG = "mysql-dsql-migrator-test-selfsigned"
+_SELF_SIGNED_CN = "mysql-dsql-migrator.test"
+_OPENSSL_CONFIG = f"""\
+[req]
+distinguished_name = dn
+x509_extensions = v3
+prompt = no
+[dn]
+CN = {_SELF_SIGNED_CN}
+[v3]
+subjectAltName = DNS:{_SELF_SIGNED_CN}
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+"""
+
+_POLL_SECONDS = 5.0
+_READ_FAILURES_TOLERATED = 5
+_CHANGE_SET_POLLS = 120
+
+
+# --- AWS access ------------------------------------------------------------------------------
+
+_DENIED = frozenset(
+    {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "UnauthorizedException"}
+)
+_CREDENTIAL_CODES = frozenset(
+    {
+        "ExpiredToken", "ExpiredTokenException", "RequestExpired", "InvalidClientTokenId",
+        "UnrecognizedClientException", "AuthFailure", "InvalidToken",
+    }
+)
+# botocore's own errors when it cannot find or refresh credentials, by class name.
+_CREDENTIAL_ERRORS = frozenset(
+    {
+        "NoCredentialsError", "PartialCredentialsError", "CredentialRetrievalError",
+        "SSOTokenLoadError", "UnauthorizedSSOTokenError", "TokenRetrievalError",
+    }
+)
+
+
+def _error_code(exc: BaseException) -> str:
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        return str((response.get("Error") or {}).get("Code") or "")
+    return ""
+
+
+def _first_line(exc: BaseException) -> str:
+    return (str(exc).splitlines() or [type(exc).__name__])[0]
+
+
+class Aws:
+    """One region's clients from one session, whose failures say what was being done."""
+
+    def __init__(self, session: Any, region: str) -> None:
+        self._session = session
+        self.region = region
+        self._clients: dict[str, Any] = {}
+
+    def client(self, service: str) -> Any:
+        if service not in self._clients:
+            self._clients[service] = self._session.client(service, region_name=self.region)
+        return self._clients[service]
+
+    def call(
+        self, service: str, operation: str, doing: str, *, hint: str = "", **kwargs: Any
+    ) -> Any:
+        """``client.operation(**kwargs)``; a failure becomes a :class:`DeployError` that
+        says what the tool was doing (``doing``) and, for a denial, ``hint``."""
+        try:
+            client = self.client(service)
+            return getattr(client, operation)(**kwargs)
+        except Exception as exc:  # noqa: BLE001 - every failure is classified here
+            code = _error_code(exc)
+            if code in _CREDENTIAL_CODES or type(exc).__name__ in _CREDENTIAL_ERRORS:
+                raise CredentialsError(
+                    f"The AWS credentials are missing or expired (while trying to {doing}: "
+                    f"{_first_line(exc)}). Sign in again, then run the command again.",
+                    code=code,
+                ) from exc
+            if code in _DENIED:
+                action = _iam_action(client, service, operation)
+                raise DeployError(
+                    f"This AWS identity may not {doing} ({action} was denied: "
+                    f"{_first_line(exc)}). Allow {action}{', or ' + hint if hint else ''}.",
+                    code=code,
+                ) from exc
+            raise DeployError(f"Could not {doing}: {_first_line(exc)}", code=code) from exc
+
+    def pages(
+        self, service: str, operation: str, doing: str, key: str, **kwargs: Any
+    ) -> Iterator[dict]:
+        """Every item under ``key`` of a ``NextToken``-paged operation."""
+        token: Optional[str] = None
+        while True:
+            page = self.call(
+                service, operation, doing, **kwargs, **({"NextToken": token} if token else {})
+            )
+            yield from page.get(key) or []
+            token = page.get("NextToken")
+            if not token:
+                return
+
+
+def _iam_action(client: Any, service: str, operation: str) -> str:
+    mapping = getattr(getattr(client, "meta", None), "method_to_api_mapping", None)
+    name = mapping.get(operation) if isinstance(mapping, dict) else None
+    return f"{service}:{name or ''.join(part.title() for part in operation.split('_'))}"
+
+
+def command(verb: str, stack: str, region: str, profile: Optional[str] = None) -> str:
+    """A command line of this tool, to paste as it is."""
+    tail = f" --profile {profile}" if profile else ""
+    return f"{PROGRAM} {verb} --stack-name {stack} --region {region}{tail}"
+
+
+# --- The template ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Template:
+    path: Path
+    body: str
+    parameters: Mapping[str, Mapping[str, Any]]
+
+    def default(self, name: str) -> str:
+        return _text(self.parameters.get(name, {}).get("Default", ""))
+
+    def check(self, name: str, value: str, origin: str) -> None:
+        """``value`` against what the template says about parameter ``name``."""
+        spec = self.parameters.get(name)
+        if spec is None:
+            raise UsageError(
+                f"{origin}: {self.path.name} has no parameter {name}. It has: "
+                f"{', '.join(sorted(self.parameters))}."
+            )
+        problem = ""
+        allowed = [_text(item) for item in spec.get("AllowedValues") or []]
+        pattern = spec.get("AllowedPattern")
+        if allowed and value not in allowed:
+            problem = f"must be one of {', '.join(allowed)}"
+        elif pattern and not re.search(pattern, value):
+            problem = str(spec.get("ConstraintDescription") or f"must match {pattern}")
+        elif spec.get("Type") == "Number":
+            try:
+                number = float(value)
+            except ValueError:
+                problem = "must be a number"
+            else:
+                low, high = spec.get("MinValue"), spec.get("MaxValue")
+                if low is not None and number < float(low):
+                    problem = f"must be at least {low}"
+                elif high is not None and number > float(high):
+                    problem = f"must be at most {high}"
+        if problem:
+            raise UsageError(f"{origin}: {name}={value!r} {problem}.")
+
+
+def _text(value: Any) -> str:
+    return str(value).lower() if isinstance(value, bool) else str(value)
+
+
+def load_template(stack: AppStack, directory: Optional[Path] = None) -> Template:
+    import yaml  # local: only these commands parse a template
+
+    path = (directory or Path(__file__).resolve().parents[3] / "deploy") / stack.template
+    try:
+        body = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise DeployError(
+            f"The CloudFormation template {path} cannot be read ({exc.strerror or exc}). Run "
+            f"this command from a checkout of the repository (git clone, then uv run {PROGRAM} "
+            "...)."
+        ) from exc
+    return Template(path, body, yaml.safe_load(body)["Parameters"])
+
+
+# --- Parsing what the operator typed ---------------------------------------------------------
+
+_DSQL_ARN = re.compile(r"arn:aws[a-zA-Z-]*:dsql:([a-z0-9-]+):(\d{12}):cluster/([a-z0-9]+)")
+_DSQL_HOST = re.compile(r"([a-z0-9]+)\.dsql(?:-[a-z0-9]+)?\.([a-z0-9-]+)\.on\.aws")
+_CERTIFICATE_ARN = re.compile(r"arn:aws[a-zA-Z-]*:acm:([a-z0-9-]+):\d{12}:certificate/.+")
+_RDS_IDENTIFIER = re.compile(r"[a-zA-Z][a-zA-Z0-9-]*")
+_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]{2,}")
+_STACK_NAME = re.compile(r"[a-zA-Z][-a-zA-Z0-9]{0,127}")
+
+
+class DsqlRef(NamedTuple):
+    cluster_id: str
+    region: Optional[str]
+    account: Optional[str]
+
+
+def parse_dsql(value: str) -> DsqlRef:
+    """A DSQL cluster named by its ARN, endpoint or bare identifier."""
+    text = value.strip()
+    if match := _DSQL_ARN.fullmatch(text):
+        return DsqlRef(match[3], match[1], match[2])
+    host = _host(text)
+    if match := _DSQL_HOST.fullmatch(host):
+        return DsqlRef(match[1], match[2], None)
+    if re.fullmatch(r"[a-z0-9]+", text):
+        return DsqlRef(text, None, None)
+    raise UsageError(
+        f"--dsql {value!r} is not an Aurora DSQL cluster ARN "
+        "(arn:aws:dsql:<region>:<account>:cluster/<id>), endpoint "
+        "(<id>.dsql.<region>.on.aws) or identifier."
+    )
+
+
+def _host(value: str) -> str:
+    """The host of an endpoint pasted with a scheme, a port or a trailing dot."""
+    return value.strip().split("://")[-1].split("/")[0].split(":")[0].rstrip(".").lower()
+
+
+def _source_region(source: Optional[str]) -> Optional[str]:
+    return parse_rds_region(_host(source)) if source and "." in source else None
+
+
+def parse_ingress_cidr(value: str, option: str) -> str:
+    """``value`` as a canonical IPv4 CIDR (so 0.0.0.0/0 has one spelling)."""
+    try:
+        network = ipaddress.ip_network(value.strip(), strict=True)
+        if network.version == 4:
+            return str(network)
+        problem = "is IPv6, which the template's rule does not take"
+    except ValueError as exc:
+        problem = f"is not an IPv4 range such as 10.0.0.0/16 or 203.0.113.5/32 ({exc})"
+    raise UsageError(f"{option} {value!r} {problem}.")
+
+
+def check_stack_name(name: str, stack: AppStack, *, new: bool) -> None:
+    """Whether ``name`` can be this tool's app stack. The length and case rules bind only a
+    new stack: an existing one already deployed under its name."""
+    if not _STACK_NAME.fullmatch(name):
+        raise UsageError(
+            f"--stack-name {name!r} is not a CloudFormation stack name: letters, digits and "
+            "hyphens, starting with a letter."
+        )
+    if name.lower().startswith(_CDC_PREFIXES):
+        raise UsageError(
+            f"--stack-name {name}: names that start with {' or '.join(_CDC_PREFIXES)} belong "
+            "to the CDC stacks the app itself creates and deletes. Use another name, such as "
+            f"{stack.default_name}."
+        )
+    if not new:
+        return
+    if len(name) > stack.max_name:
+        raise UsageError(
+            f"--stack-name {name} has {len(name)} characters; this stack takes at most "
+            f"{stack.max_name}, because its resources are named after it."
+        )
+    if stack.target == FARGATE and name != name.lower():
+        raise UsageError(
+            f"--stack-name {name}: use lower case ({name.lower()}). The load balancer is named "
+            "after the stack, and Cognito sign-in needs its DNS name in lower case."
+        )
+    if stack.target == FARGATE and name.startswith("internal-"):
+        raise UsageError(
+            f"--stack-name {name}: the load balancer is named after the stack, and a load "
+            "balancer name cannot start with internal-."
+        )
+
+
+def resolve_region(request: DeployRequest, session: Any) -> str:
+    """The region to work in: the DSQL cluster's, else ``--region``, else the session's."""
+    dsql = parse_dsql(request.dsql).region if request.dsql else None
+    source = _source_region(request.source)
+    if dsql and source and dsql != source:
+        raise UsageError(
+            f"The Aurora DSQL cluster is in {dsql} and the source is in {source}. The app runs "
+            "in one region with both, so use a cluster in the source's region."
+        )
+    named = dsql or source
+    if named and request.region and request.region != named:
+        raise UsageError(
+            f"{request.origin('region')} is {request.region}, but the "
+            f"{'Aurora DSQL cluster' if dsql else 'source'} is in {named}. Leave --region out, "
+            f"or give {named}."
+        )
+    return session_region(named or request.region, session)
+
+
+def session_region(region: Optional[str], session: Any) -> str:
+    found = region or getattr(session, "region_name", None)
+    if not found:
+        raise UsageError(
+            "No AWS region: give --region, or set a default region for the profile."
+        )
+    return str(found)
+
+
+# --- Discovery -------------------------------------------------------------------------------
+
+
+def _pick_one(ask: Operator, question: str, options: Sequence[str], remedy: str) -> int:
+    """The index of the operator's choice; without one to ask, a stop that lists them."""
+    if ask.interactive:
+        return ask.choose(question, options)
+    listed = "\n".join(f"  {i}. {option}" for i, option in enumerate(options, 1))
+    raise UsageError(f"{question} There is more than one candidate:\n{listed}\n{remedy}")
+
+
+def find_dsql_cluster(aws: Aws, ref: DsqlRef, account: str) -> str:
+    """The cluster's ARN, once it is known to exist in this account and region."""
+    if ref.account and ref.account != account:
+        raise DeployError(
+            f"The Aurora DSQL cluster belongs to account {ref.account}, but these credentials "
+            f"are for {account}. Use credentials for {ref.account} (--profile)."
+        )
+    try:
+        info = aws.call(
+            "dsql", "get_cluster", f"read the Aurora DSQL cluster {ref.cluster_id}",
+            identifier=ref.cluster_id,
+        )
+    except DeployError as exc:
+        if exc.code == "ResourceNotFoundException":
+            raise DeployError(
+                f"No Aurora DSQL cluster {ref.cluster_id} in {aws.region} for this account. "
+                "Check --dsql and, for a bare identifier, --region.", code=exc.code,
+            ) from exc
+        raise
+    status = str(info.get("status") or "")
+    if status in {"CREATING", "DELETING", "PENDING_DELETE", "DELETED", "FAILED"}:
+        raise DeployError(
+            f"The Aurora DSQL cluster {ref.cluster_id} is {status}. Deploy once it is ACTIVE."
+        )
+    return str(info["arn"])
+
+
+@dataclass(frozen=True)
+class SourceFacts:
+    label: str
+    vpc_id: str
+    port: int
+    security_groups: tuple[str, ...]
+
+
+_NOT_IN_RDS = (
+    "for a source that is not in RDS (or cannot be read), describe it with --vpc-id, "
+    "--source-cidr and --source-port instead of --source"
+)
+_ENGINES = ("mysql", "aurora-mysql", "postgres", "aurora-postgresql")
+
+
+def find_source(aws: Aws, source: str, ask: Operator) -> SourceFacts:
+    """The source database's VPC, port and security groups, from its identifier or endpoint."""
+    host = _host(source) if "." in source else ""
+    kinds = ("instance", "cluster")
+    identifier = source.strip()
+    if host:
+        if not parse_rds_region(host):
+            raise UsageError(f"--source {source!r} is not an RDS endpoint: {_NOT_IN_RDS}.")
+        second = host.split(".")[1]
+        if second.startswith(("cluster-custom-", "proxy-")):
+            raise UsageError(
+                f"--source {source!r} is a custom or proxy endpoint. Give the database "
+                "cluster's or instance's own identifier."
+            )
+        identifier = str(parse_db_identifier(host))
+        kinds = ("cluster",) if is_cluster_endpoint(host) else ("instance",)
+    if not _RDS_IDENTIFIER.fullmatch(identifier):
+        raise UsageError(
+            f"--source {source!r} is not an RDS/Aurora instance or cluster identifier, or its "
+            f"endpoint; {_NOT_IN_RDS}."
+        )
+    found = [row for kind in kinds if (row := _describe_db(aws, kind, identifier))]
+    if not found:
+        what = " or ".join(f"DB {kind}" for kind in kinds)
+        raise DeployError(
+            f"No RDS {what} {identifier} in {aws.region} for this account. It has to be in the "
+            f"Aurora DSQL cluster's region. Check --source; {_NOT_IN_RDS}."
+        )
+    if len(found) == 2 and found[0][1].get("DBClusterIdentifier") == identifier:
+        found = found[1:]  # the instance is that cluster's own member: the same database
+    index = 0
+    if len(found) == 2:
+        index = _pick_one(
+            ask, f"Which {identifier} is the source?",
+            [f"DB {kind} {identifier} ({row.get('Engine')})" for kind, row in found],
+            "Give the endpoint of the one you mean as --source.",
+        )
+    kind, row = found[index]
+    engine = str(row.get("Engine") or "")
+    if engine not in _ENGINES:
+        raise DeployError(
+            f"DB {kind} {identifier} runs {engine or 'an unknown engine'}; the tool migrates "
+            "RDS and Aurora MySQL and PostgreSQL."
+        )
+    groups = tuple(
+        str(g["VpcSecurityGroupId"])
+        for g in row.get("VpcSecurityGroups") or []
+        if g.get("VpcSecurityGroupId") and g.get("Status", "active") == "active"
+    )
+    endpoint = row.get("Endpoint")  # an instance's; a cluster's is a plain host name
+    port = row.get("Port") or (endpoint.get("Port") if isinstance(endpoint, dict) else None)
+    subnet_group = row.get("DBSubnetGroup")
+    if isinstance(subnet_group, str):  # a cluster names its subnet group only
+        answer = aws.call(
+            "rds", "describe_db_subnet_groups", f"read the DB subnet group {subnet_group}",
+            hint=_NOT_IN_RDS, DBSubnetGroupName=subnet_group,
+        )
+        subnet_group = (answer.get("DBSubnetGroups") or [{}])[0]
+    vpc_id = (subnet_group or {}).get("VpcId")
+    if not (vpc_id and groups and port):
+        raise DeployError(
+            f"RDS does not say yet which VPC, security group and port DB {kind} {identifier} "
+            f"uses (is it still being created?). Wait until it is available; {_NOT_IN_RDS}."
+        )
+    return SourceFacts(f"{kind} {identifier} ({engine})", str(vpc_id), int(port), groups)
+
+
+def _describe_db(aws: Aws, kind: str, identifier: str) -> Optional[tuple[str, dict]]:
+    operation, parameter, key, missing = {
+        "instance": (
+            "describe_db_instances", "DBInstanceIdentifier", "DBInstances",
+            ("DBInstanceNotFound", "DBInstanceNotFoundFault"),
+        ),
+        "cluster": (
+            "describe_db_clusters", "DBClusterIdentifier", "DBClusters",
+            ("DBClusterNotFoundFault", "DBClusterNotFound"),
+        ),
+    }[kind]
+    try:
+        rows = aws.call(
+            "rds", operation, f"look up the source DB {kind} {identifier}", hint=_NOT_IN_RDS,
+            **{parameter: identifier},
+        ).get(key)
+    except DeployError as exc:
+        if exc.code in missing:
+            return None
+        raise
+    return (kind, rows[0]) if rows else None
+
+
+def find_vpc(aws: Aws, vpc_id: str, account: str) -> list[str]:
+    """The VPC's IPv4 ranges, primary first, once it is known to be this account's own."""
+    try:
+        vpcs = aws.call(
+            "ec2", "describe_vpcs", f"read the VPC {vpc_id}", VpcIds=[vpc_id]
+        ).get("Vpcs")
+    except DeployError as exc:
+        if exc.code.startswith("InvalidVpcID"):
+            vpcs = None
+        else:
+            raise
+    if not vpcs:
+        raise DeployError(f"No VPC {vpc_id} in {aws.region} for this account.")
+    vpc = vpcs[0]
+    if str(vpc.get("OwnerId") or account) != account:
+        raise DeployError(
+            f"VPC {vpc_id} is shared from account {vpc['OwnerId']}. The app has to run in a VPC "
+            "this account owns: the roles that later create the CDC infrastructure cannot use "
+            "a shared one."
+        )
+    ranges = [str(vpc["CidrBlock"])]
+    for item in vpc.get("CidrBlockAssociationSet") or []:
+        cidr = str(item.get("CidrBlock"))
+        state = (item.get("CidrBlockState") or {}).get("State", "associated")
+        if cidr not in ranges and state == "associated":
+            ranges.append(cidr)
+    return ranges
+
+
+PUBLIC, PRIVATE, NO_EGRESS = "public", "private", "none"
+_VIA_FIREWALL = "a firewall endpoint"
+_MIN_FREE_IPS = 8  # what an Application Load Balancer asks of each of its subnets
+
+
+@dataclass(frozen=True)
+class Subnet:
+    subnet_id: str
+    az: str
+    kind: str  # PUBLIC, PRIVATE (with egress) or NO_EGRESS
+    via: str
+    network_acl: str = ""
+    free_ips: int = 0
+    name: str = ""
+    assigns_public_ip: bool = False
+
+    def __str__(self) -> str:
+        name = f" {self.name}" if self.name else ""
+        way = f"{self.kind}, via {self.via}" if self.via else "no 0.0.0.0/0 route"
+        full = f", only {self.free_ips} free addresses" if self.free_ips < _MIN_FREE_IPS else ""
+        return f"{self.subnet_id}{name} ({self.az}, {way}{full})"
+
+
+def classify_route_table(routes: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
+    """``(kind, via)`` of the subnets a route table serves, from its 0.0.0.0/0 route."""
+    for route in routes:
+        if route.get("DestinationCidrBlock") != "0.0.0.0/0" or route.get("State") == "blackhole":
+            continue
+        gateway = str(route.get("GatewayId") or "")
+        if gateway.startswith("igw-"):
+            return PUBLIC, "an internet gateway"
+        if route.get("NatGatewayId"):
+            return PRIVATE, "a NAT gateway"
+        if route.get("TransitGatewayId"):
+            return PRIVATE, "a transit gateway"
+        if gateway.startswith("vpce-"):
+            return PRIVATE, _VIA_FIREWALL
+        if gateway.startswith("vgw-"):
+            return PRIVATE, "a virtual private gateway"
+        if route.get("VpcPeeringConnectionId"):
+            continue  # a peered VPC does not forward to the internet
+        return PRIVATE, "a network appliance"
+    return NO_EGRESS, ""
+
+
+def read_subnets(aws: Aws, vpc_id: str) -> list[Subnet]:
+    """The VPC's usable subnets, each classified by the route table that serves it: the one
+    it is associated with, else the VPC's main one."""
+    where = [{"Name": "vpc-id", "Values": [vpc_id]}]
+    explicit: dict[str, tuple[str, str]] = {}
+    main = (NO_EGRESS, "")
+    for table in aws.pages(
+        "ec2", "describe_route_tables", "read the VPC's route tables", "RouteTables",
+        Filters=where,
+    ):
+        kind = classify_route_table(table.get("Routes") or [])
+        for association in table.get("Associations") or []:
+            if association.get("Main"):
+                main = kind
+            if association.get("SubnetId"):
+                explicit[association["SubnetId"]] = kind
+    acls = {
+        association["SubnetId"]: str(acl["NetworkAclId"])
+        for acl in aws.pages(
+            "ec2", "describe_network_acls", "read the VPC's network ACLs", "NetworkAcls",
+            Filters=where,
+        )
+        for association in acl.get("Associations") or []
+        if association.get("SubnetId")
+    }
+    subnets = []
+    for row in aws.pages(
+        "ec2", "describe_subnets", "read the VPC's subnets", "Subnets", Filters=where
+    ):
+        subnet_id, az = str(row["SubnetId"]), str(row["AvailabilityZone"])
+        # A Local Zone, Wavelength Zone, Outpost or IPv6-only subnet takes neither the load
+        # balancer nor the task.
+        if (
+            not re.fullmatch(re.escape(aws.region) + "[a-z]", az)
+            or row.get("OutpostArn")
+            or row.get("Ipv6Native")
+            or row.get("State", "available") != "available"
+        ):
+            continue
+        kind, via = explicit.get(subnet_id, main)
+        names = [t.get("Value") for t in row.get("Tags") or [] if t.get("Key") == "Name"]
+        subnets.append(
+            Subnet(
+                subnet_id, az, kind, via, acls.get(subnet_id, ""),
+                int(row.get("AvailableIpAddressCount", 0)), str(names[0] if names else ""),
+                bool(row.get("MapPublicIpOnLaunch")),
+            )
+        )
+    return sorted(subnets, key=lambda s: (s.az, s.subnet_id))
+
+
+def pick_subnets(
+    subnets: Sequence[Subnet], count: int, ask: Operator, *, purpose: str, option: str
+) -> list[Subnet]:
+    """One subnet in each of ``count`` zones, or ``[]`` when the candidates have not that many.
+
+    Subnets that leave through the same kind of gateway and share a network ACL do the same
+    job, so any of them is right. Candidates that differ in either are the operator's choice.
+    """
+    groups: dict[tuple[str, str], dict[str, Subnet]] = {}
+    for subnet in sorted(subnets, key=lambda s: (-s.free_ips, s.subnet_id)):
+        if subnet.free_ips >= _MIN_FREE_IPS:
+            groups.setdefault((subnet.via, subnet.network_acl), {}).setdefault(subnet.az, subnet)
+    options = [
+        [zones[az] for az in sorted(zones)[:count]]
+        for _, zones in sorted(groups.items())
+        if len(zones) >= count
+    ]
+    if not options:
+        zones = {az for group in groups.values() for az in group}
+        if len(zones) < count:
+            return []
+        listed = "\n".join(f"  - {s}, network ACL {s.network_acl}" for s in subnets)
+        raise UsageError(
+            f"No {count} equivalent subnets for {purpose}: the candidates differ in how they "
+            f"reach the internet or in their network ACL.\n{listed}\nName the ones to use with "
+            f"{option}."
+        )
+    if len(options) == 1:
+        return options[0]
+    index = _pick_one(
+        ask, f"Which subnets for {purpose}?",
+        [
+            ", ".join(str(s) for s in group) + f", network ACL {group[0].network_acl}"
+            for group in options
+        ],
+        f"Name the ones to use with {option}.",
+    )
+    return options[index]
+
+
+def _named_subnets(
+    subnets: Sequence[Subnet], ids: Sequence[str], option: str, vpc_id: str
+) -> list[Subnet]:
+    known = {s.subnet_id: s for s in subnets}
+    missing = [i for i in ids if i not in known]
+    if missing:
+        listed = "\n".join(f"  - {s}" for s in subnets)
+        raise UsageError(
+            f"{option}: {', '.join(missing)} is not a usable subnet of {vpc_id}. Its usable "
+            f"subnets are:\n{listed}"
+        )
+    return [known[i] for i in ids]
+
+
+@dataclass(frozen=True)
+class Network:
+    service: list[Subnet]
+    alb: list[Subnet]
+    public_ip: bool
+    notes: tuple[str, ...] = ()
+
+
+def _zones(subnets: Sequence[Subnet]) -> list[str]:
+    return sorted({s.az for s in subnets})
+
+
+def choose_fargate_network(
+    subnets: Sequence[Subnet],
+    ask: Operator,
+    *,
+    vpc_id: str,
+    internet_facing: bool,
+    service_ids: Sequence[str] = (),
+    alb_ids: Sequence[str] = (),
+    custom_image: bool = False,
+) -> Network:
+    """The task's and the load balancer's subnets, given or found, checked to work together."""
+    notes: list[str] = []
+    service = _named_subnets(subnets, service_ids, "--subnets", vpc_id)
+    alb = _named_subnets(subnets, alb_ids, "--alb-subnets", vpc_id)
+    public = [s for s in subnets if s.kind == PUBLIC]
+    if not service:
+        # The load balancer sends traffic only to zones it has a subnet in.
+        reach = _zones(alb or (public if internet_facing else subnets))
+        usable = [s for s in subnets if s.az in reach]
+        for kind in (PRIVATE, PUBLIC):
+            service = pick_subnets(
+                [s for s in usable if s.kind == kind], 2, ask,
+                purpose="the Fargate task", option="--subnets",
+            )
+            if service:
+                break
+        else:
+            listed = "\n".join(f"  - {s}" for s in subnets) or "  (none)"
+            raise DeployError(
+                "The app needs subnets with an outbound route to the internet (its image and "
+                f"the AWS APIs) in two Availability Zones, and {vpc_id} has none that fit"
+                f"{' next to a public subnet in the same zones' if internet_facing else ''}:\n"
+                f"{listed}\nAdd a NAT gateway route, or name subnets with --subnets."
+            )
+        if service[0].kind == PUBLIC:
+            notes.append(
+                "No private subnets with an outbound route in two zones, so the task runs in "
+                "public subnets with a public IP address (AssignPublicIp). Its security group "
+                "still takes traffic only from the load balancer."
+            )
+    if not alb:
+        if not internet_facing:
+            alb = service
+        else:
+            zones = _zones(service)
+            alb = pick_subnets(
+                [s for s in public if s.az in zones], len(zones), ask,
+                purpose="the internet-facing load balancer", option="--alb-subnets",
+            )
+            if not alb:
+                raise DeployError(
+                    "An internet-facing load balancer needs a public subnet (a 0.0.0.0/0 route "
+                    f"to an internet gateway) in each of {', '.join(zones)}, the zones the task "
+                    "runs in. Name the subnets with --subnets and --alb-subnets."
+                )
+    for option, group in (("--subnets", service), ("--alb-subnets", alb)):
+        if len(_zones(group)) < 2:
+            raise UsageError(
+                f"{option}: {', '.join(s.subnet_id for s in group)} are all in {group[0].az}. "
+                "Name subnets in two different Availability Zones."
+            )
+    if len(_zones(alb)) != len(alb):
+        raise UsageError("--alb-subnets: a load balancer takes one subnet per Availability Zone.")
+    stray = [s for s in service if s.az not in _zones(alb)]
+    if stray:
+        raise UsageError(
+            f"The task could start in {', '.join(str(s) for s in stray)}, where the load "
+            "balancer has no subnet, and then never gets traffic. Use the same zones for "
+            "--subnets and --alb-subnets."
+        )
+    if internet_facing:
+        closed = [s for s in alb if s.kind != PUBLIC and s.via != _VIA_FIREWALL]
+        if closed:
+            raise UsageError(
+                f"--alb-subnets: {', '.join(str(s) for s in closed)} has no route to an "
+                "internet gateway, so an internet-facing load balancer there cannot be reached."
+            )
+    cut_off = [s for s in service if s.kind == NO_EGRESS]
+    if cut_off:
+        listed = ", ".join(str(s) for s in cut_off)
+        if not custom_image:
+            raise UsageError(
+                f"--subnets: {listed} cannot reach the public image registry or the AWS APIs. "
+                "Use subnets with a NAT gateway route, or, with VPC endpoints for every AWS "
+                "API the app uses, name your own copy of the image with "
+                "--set ContainerImageUri=<private ECR URI>."
+            )
+        notes.append(
+            f"{listed}: the task starts only if VPC endpoints cover ECR, S3, CloudWatch Logs, "
+            "Secrets Manager, STS and Aurora DSQL. This is not checked."
+        )
+    return Network(service, alb, any(s.kind == PUBLIC for s in service), tuple(notes))
+
+
+def choose_host_subnet(
+    subnets: Sequence[Subnet], ask: Operator, *, vpc_id: str, ids: Sequence[str] = ()
+) -> Network:
+    """The single EC2 host's subnet, given or found."""
+    if ids:
+        if len(ids) != 1:
+            raise UsageError("--subnets: the single EC2 host takes one subnet.")
+        host = _named_subnets(subnets, ids, "--subnets", vpc_id)
+        if host[0].kind == NO_EGRESS or (host[0].kind == PUBLIC and not host[0].assigns_public_ip):
+            raise UsageError(
+                f"--subnets: a host in {host[0]} has no way out to the internet, which its "
+                "first boot needs to install the app. Use a subnet with a NAT gateway route."
+            )
+        return Network(host, [], False)
+    host = pick_subnets(
+        [s for s in subnets if s.kind == PRIVATE], 1, ask, purpose="the EC2 host",
+        option="--subnets",
+    )
+    if host:
+        return Network(host, [], False)
+    host = pick_subnets(
+        [s for s in subnets if s.kind == PUBLIC and s.assigns_public_ip], 1, ask,
+        purpose="the EC2 host", option="--subnets",
+    )
+    if not host:
+        listed = "\n".join(f"  - {s}" for s in subnets) or "  (none)"
+        raise DeployError(
+            f"The host needs a subnet with an outbound route to the internet, and {vpc_id} has "
+            f"none that fits:\n{listed}\nAdd a NAT gateway route, or name one with --subnets."
+        )
+    return Network(
+        host, [], False,
+        ("No private subnet with an outbound route, so the host runs in a public subnet that "
+         "gives it a public IP address. Its security group takes no inbound traffic.",),
+    )
+
+
+# --- The certificate -------------------------------------------------------------------------
+
+
+def check_certificate(aws: Aws, arn: str, *, internet_facing: bool, domain: str) -> list[str]:
+    """Refuse a certificate the load balancer cannot use; the notes to print otherwise."""
+    match = _CERTIFICATE_ARN.fullmatch(arn)
+    if not match:
+        raise UsageError(f"--certificate {arn!r} is not an ACM certificate ARN.")
+    if match[1] != aws.region:
+        raise UsageError(
+            f"--certificate is in {match[1]}; the load balancer needs one in {aws.region}. "
+            f"Request or import it in {aws.region}."
+        )
+    try:
+        cert = aws.call(
+            "acm", "describe_certificate", "read the certificate", CertificateArn=arn
+        )["Certificate"]
+    except DeployError as exc:
+        if exc.code == "ResourceNotFoundException":
+            raise DeployError(f"No ACM certificate {arn} for this account.", code=exc.code) from exc
+        raise
+    status = str(cert.get("Status") or "")
+    if status != "ISSUED":
+        raise DeployError(
+            f"The certificate {arn} is {status or 'not issued'}; the load balancer needs one "
+            "that is ISSUED. Finish its validation in ACM, or name another."
+        )
+    if internet_facing and _is_self_signed(cert):
+        raise UsageError(
+            "--certificate names a self-signed certificate, which a public deployment does not "
+            "use. Request one from ACM for a domain you own."
+        )
+    names = [str(n).lower() for n in cert.get("SubjectAlternativeNames") or []]
+    if domain and names and not any(_covers(name, domain) for name in names):
+        return [
+            f"The certificate covers {', '.join(names)}, not {domain} (--domain): browsers will "
+            "warn."
+        ]
+    return []
+
+
+def _is_self_signed(cert: Mapping[str, Any]) -> bool:
+    if cert.get("Type") != "IMPORTED":
+        return False
+
+    def common_name(value: Any) -> str:
+        found = re.search(r"CN\s*=\s*([^,]+)", str(value or ""))
+        return (found[1] if found else str(value or "")).strip().lower()
+
+    subject = common_name(cert.get("Subject"))
+    return bool(subject) and subject == common_name(cert.get("Issuer"))
+
+
+def _covers(name: str, domain: str) -> bool:
+    if name.startswith("*."):
+        return domain.partition(".")[2] == name[2:]
+    return name == domain
+
+
+def find_self_signed(aws: Aws, now: datetime, *, prefer: str = "") -> Optional[str]:
+    """An unexpired self-signed TEST certificate this tool (or ``deploy/create_test_cert.sh``)
+    imported: ``prefer`` when it is one, else the one that lasts longest."""
+    found: list[tuple[bool, datetime, str]] = []
+    for row in aws.pages(
+        "acm", "list_certificates", "list the certificates", "CertificateSummaryList",
+        CertificateStatuses=["ISSUED"],
+    ):
+        expires, arn = row.get("NotAfter"), str(row["CertificateArn"])
+        if row.get("Type", "IMPORTED") != "IMPORTED" or not expires or expires <= now:
+            continue
+        tags = aws.call(
+            "acm", "list_tags_for_certificate", "read a certificate's tags", CertificateArn=arn
+        ).get("Tags") or []
+        if {"Key": "Name", "Value": _SELF_SIGNED_TAG} in tags:
+            found.append((arn == prefer, expires, arn))
+    return max(found)[2] if found else None
+
+
+def import_self_signed(aws: Aws, run: Callable[..., Any] = subprocess.run) -> str:
+    """Create a self-signed TEST certificate (the same as ``deploy/create_test_cert.sh``) and
+    import it into ACM. The private key exists only in a 0600 file in a private directory,
+    removed whatever happens, and is never printed."""
+    directory = Path(tempfile.mkdtemp(prefix="dsql-toolkit-cert-"))
+    try:
+        config, key, cert = (directory / n for n in ("openssl.cnf", "key.pem", "cert.pem"))
+        config.write_text(_OPENSSL_CONFIG, encoding="utf-8")
+        os.close(os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        try:
+            run(
+                ["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "365",
+                 "-keyout", str(key), "-out", str(cert), "-config", str(config)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except FileNotFoundError as exc:
+            raise DeployError(
+                "Creating a self-signed certificate needs the openssl command, which is not "
+                "installed. Install it, or give a certificate with --certificate."
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            raise DeployError(
+                f"openssl could not create the certificate (exit code {exc.returncode}). Give "
+                "a certificate with --certificate."
+            ) from exc
+        return str(
+            aws.call(
+                "acm", "import_certificate", "import the self-signed certificate into ACM",
+                hint="give a certificate with --certificate",
+                Certificate=cert.read_bytes(), PrivateKey=key.read_bytes(),
+                Tags=[{"Key": "Name", "Value": _SELF_SIGNED_TAG}],
+            )["CertificateArn"]
+        )
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def cognito_domain_prefix(account: str, region: str, stack: str) -> str:
+    """A sign-in domain prefix that is the same for every run of one stack. Prefixes are
+    unique in a region across all accounts and may not contain "aws", "amazon" or "cognito",
+    which a stack name might: a digest settles both, and shows no account ID."""
+    digest = hashlib.sha256(f"{account}/{region}/{stack}".encode()).hexdigest()
+    return f"dsql-toolkit-{digest[:16]}"
+
+
+# --- Reading a stack -------------------------------------------------------------------------
+
+
+def describe_stack(aws: Aws, name: str) -> Optional[dict]:
+    """The stack, or ``None`` when there is none by that name."""
+    try:
+        return aws.call(
+            "cloudformation", "describe_stacks", f"read the stack {name}", StackName=name
+        )["Stacks"][0]
+    except DeployError as exc:
+        if exc.code == "ValidationError" and "does not exist" in str(exc):
+            return None
+        raise
+
+
+def _pairs(rows: Any, name: str) -> dict[str, str]:
+    return {str(r[f"{name}Key"]): str(r.get(f"{name}Value", "")) for r in rows or []}
+
+
+def stack_parameters(stack: Mapping[str, Any]) -> dict[str, str]:
+    return _pairs(stack.get("Parameters"), "Parameter")
+
+
+def stack_outputs(stack: Mapping[str, Any]) -> dict[str, str]:
+    return _pairs(stack.get("Outputs"), "Output")
+
+
+def identify(stack: Mapping[str, Any]) -> Optional[AppStack]:
+    """Which of the tool's app stacks this is, by the parameters it was deployed with."""
+    names = set(stack_parameters(stack))
+    return next((s for s in APP_STACKS.values() if s.marks <= names), None)
+
+
+def _not_ours(name: str) -> DeployError:
+    return DeployError(
+        f"The stack {name} is not an app stack of this tool, so it was left alone. Check "
+        "--stack-name."
+    )
+
+
+def _no_stack(name: str, region: str) -> DeployError:
+    return DeployError(
+        f"No stack {name} in {region}. Check --stack-name, --region and --profile. An app stack "
+        "from an earlier version of the deployment guide is named mysql-dsql-migrator "
+        "(mysql-dsql-migrator-ec2 on a single EC2 host)."
+    )
+
+
+_UPDATABLE = frozenset(
+    {"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE",
+     "IMPORT_ROLLBACK_COMPLETE"}
+)
+
+
+def next_step(status: str, name: str, region: str, profile: Optional[str] = None) -> str:
+    """What to do about a stack in a state that cannot be updated; ``""`` when it can be."""
+    aws_tail = f"--stack-name {name} --region {region}{f' --profile {profile}' if profile else ''}"
+    if status in _UPDATABLE or status == "REVIEW_IN_PROGRESS":
+        return ""
+    if status.endswith("_IN_PROGRESS"):
+        return f"Wait for it to finish; to look at it: {command('status', name, region, profile)}"
+    if status in {"CREATE_FAILED", "ROLLBACK_COMPLETE", "ROLLBACK_FAILED", "DELETE_FAILED"}:
+        return (
+            "CloudFormation cannot update a stack in this state. Delete it with: "
+            f"{command('destroy', name, region, profile)} -- then deploy again."
+        )
+    if status == "UPDATE_ROLLBACK_FAILED":
+        return (
+            "Its last update could not be undone. Fix what the stack's events name, then run: "
+            f"aws cloudformation continue-update-rollback {aws_tail}"
+        )
+    return (
+        "Its last update stopped halfway. Undo it with: aws cloudformation rollback-stack "
+        f"{aws_tail}"
+    )
+
+
+# --- Following an operation ------------------------------------------------------------------
+
+
+def _events(aws: Aws, stack_id: str, seen: set[str]) -> list[dict]:
+    """The stack's events not in ``seen``, oldest first; they are added to ``seen``. Reading
+    by event ID, not by time, keeps a skewed local clock out of it."""
+    fresh: list[dict] = []
+    for event in aws.pages(
+        "cloudformation", "describe_stack_events", "read the stack's events", "StackEvents",
+        StackName=stack_id,
+    ):
+        if event["EventId"] in seen:
+            break
+        fresh.append(event)
+    seen.update(e["EventId"] for e in fresh)
+    return fresh[::-1]
+
+
+def follow(
+    aws: Aws, name: str, stack_id: str, seen: set[str], ask: Operator, *,
+    profile: Optional[str], sleep: Callable[[float], None],
+) -> tuple[str, list[dict]]:
+    """Report the stack's events until its operation ends: ``(final status, events)``.
+
+    The end is the stack's OWN event with a finished status. ``DescribeStacks`` can still
+    show the state from before the operation right after it was started.
+    """
+    look = f"To look at it: {command('status', name, aws.region, profile)}"
+    events: list[dict] = []
+    failures = 0
+    try:
+        while True:
+            try:
+                fresh = _events(aws, stack_id, seen)
+                failures = 0
+            except CredentialsError as exc:
+                raise CredentialsError(
+                    f"The AWS credentials expired while waiting. The stack {name} goes on in "
+                    f"AWS without this command. Sign in again. {look}", code=exc.code,
+                ) from exc
+            except DeployError as exc:
+                failures += 1
+                if failures >= _READ_FAILURES_TOLERATED:
+                    raise DeployError(
+                        f"{exc}\nThe stack {name} goes on in AWS without this command. {look}",
+                        code=exc.code,
+                    ) from exc
+                fresh = []
+            for event in fresh:
+                events.append(event)
+                status = str(event.get("ResourceStatus"))
+                stamp = event.get("Timestamp")
+                clock = f"{stamp:%H:%M:%S}  " if isinstance(stamp, datetime) else ""
+                reason = event.get("ResourceStatusReason")
+                tail = f"  {reason}" if reason and status.endswith("_FAILED") else ""
+                ask.say(f"  {clock}{status:<28} {event.get('LogicalResourceId')}{tail}")
+                if event.get("PhysicalResourceId") == stack_id and not status.endswith(
+                    "_IN_PROGRESS"
+                ):
+                    return status, events
+            sleep(_POLL_SECONDS)
+    except KeyboardInterrupt:
+        raise DeployError(
+            f"Stopped watching. The stack {name} goes on in AWS without this command. {look}"
+        ) from None
+
+
+def root_causes(events: Sequence[Mapping[str, Any]], stack_id: str) -> list[str]:
+    """What failed first, oldest first, without the failures that only followed from it."""
+    causes = []
+    for event in events:
+        status = str(event.get("ResourceStatus"))
+        reason = str(event.get("ResourceStatusReason") or "")
+        if event.get("PhysicalResourceId") == stack_id:
+            if "ROLLBACK" in status:
+                break
+            continue
+        if status.endswith("_FAILED") and "cancelled" not in reason.lower():
+            causes.append(
+                f"{event.get('LogicalResourceId')} ({event.get('ResourceType')}): {reason}"
+            )
+    return causes
+
+
+# --- deploy ----------------------------------------------------------------------------------
+
+
+class Value(NamedTuple):
+    value: str
+    origin: str
+
+
+@dataclass
+class _Undo:
+    """What this run made before anything was applied, so that it can be taken back."""
+
+    certificate: str = ""
+    change_set: str = ""
+    #: The run asked CloudFormation to create the stack's (empty) entry.
+    new_stack: bool = False
+    #: The change set was, or may have been, executed: nothing is taken back any more.
+    applied: bool = False
+
+
+@dataclass
+class _Deploy:
+    request: DeployRequest
+    aws: Aws
+    ask: Operator
+    stack: AppStack
+    name: str
+    template: Template
+    account: str = ""
+    previous: Optional[dict] = None  # the existing stack's parameters; None for a new stack
+    notes: list[str] = field(default_factory=list)
+    undo: _Undo = field(default_factory=_Undo)
+
+    @property
+    def fargate(self) -> bool:
+        return self.stack.target == FARGATE
+
+    def effective(self, values: Mapping[str, Value], name: str) -> str:
+        """What parameter ``name`` will be: given now, else kept, else the default."""
+        if name in values:
+            return values[name].value
+        return (self.previous or {}).get(name, self.template.default(name))
+
+
+def check_request(request: DeployRequest) -> None:
+    """The option combinations that are wrong whatever AWS holds."""
+    if request.source and (request.vpc_id or request.source_cidr or request.source_port):
+        raise UsageError(
+            "--source finds the VPC, address and port itself. Give either --source, or "
+            "--vpc-id with --source-cidr and --source-port for a source that is not in RDS."
+        )
+    if request.target == EC2:
+        given = [
+            option
+            for option, value in (
+                ("certificate", request.certificate), ("self-signed", request.self_signed),
+                ("public", request.public), ("admin-email", request.admin_email),
+                ("domain", request.domain), ("allow-cidr", request.allow_cidr),
+                ("alb-subnets", request.alb_subnets),
+            )
+            if value
+        ]
+        if given:
+            raise UsageError(
+                f"{', '.join('--' + o for o in given)}: the single EC2 host has no load "
+                "balancer; it is reached through an SSM port forward. Leave these out."
+            )
+    if request.certificate and request.self_signed:
+        raise UsageError("Give either --certificate or --self-signed, not both.")
+    if request.public:
+        for name, wanted in (("AlbScheme", "internet-facing"), ("EnableCognitoAuth", "true")):
+            if request.set.get(name, wanted) != wanted:
+                raise UsageError(
+                    f"--public sets {name}={wanted}: a public deployment always asks for a "
+                    f"Cognito sign-in. Leave out --set {name}={request.set[name]}."
+                )
+    if request.ai and request.set.get("EnableAiAssist", "true") != "true":
+        raise UsageError("--ai and --set EnableAiAssist=false contradict each other.")
+    if request.self_signed and (
+        request.public or request.set.get("AlbScheme") == "internet-facing"
+    ):
+        raise UsageError(
+            "A public deployment does not use a self-signed certificate. Request one from ACM "
+            "for a domain you own and give it with --certificate."
+        )
+    if request.admin_email and not _EMAIL.fullmatch(request.admin_email):
+        raise UsageError(f"--admin-email {request.admin_email!r} is not an email address.")
+    if request.domain and not _DOMAIN.fullmatch(request.domain.lower()):
+        raise UsageError(f"--domain {request.domain!r} is not a DNS name.")
+
+
+def deploy(
+    request: DeployRequest,
+    *,
+    session: Any,
+    ask: Operator,
+    template_dir: Optional[Path] = None,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    run: Callable[..., Any] = subprocess.run,
+) -> DeployResult:
+    """Create the app stack, or update it when it exists.
+
+    Everything readable is checked first; then the change set is shown and, unless ``--yes``,
+    confirmed. Until it is executed every ending, Ctrl-C included, takes back what this run
+    made (the change set, a new stack's empty entry, a certificate it created).
+    """
+    check_request(request)
+    if not (ask.interactive or request.yes or request.dry_run):
+        raise UsageError(
+            "There is no terminal to confirm on. Add --yes to deploy without asking, or "
+            "--dry-run to see what would change."
+        )
+    stack = APP_STACKS[request.target]
+    name = request.stack_name or stack.default_name
+    check_stack_name(name, stack, new=False)
+    template = load_template(stack, template_dir)
+    for key, value in request.set.items():
+        template.check(key, value, "--set")
+    aws = Aws(session, resolve_region(request, session))
+    job = _Deploy(request, aws, ask, stack, name, template)
+    job.account = _caller_account(aws)
+
+    existing = describe_stack(aws, name)
+    if existing is not None:
+        status = str(existing.get("StackStatus"))
+        if status == "REVIEW_IN_PROGRESS":
+            ask.say(f"The stack {name} has a change set that was never applied, and no resources.")
+        else:
+            if identify(existing) is not stack:
+                found = identify(existing)
+                raise _not_ours(name) if found is None else UsageError(
+                    f"The stack {name} is this tool's {found.label}. Add --target "
+                    f"{found.target}, or choose another --stack-name."
+                )
+            step = next_step(status, name, aws.region, request.profile)
+            if step:
+                raise DeployError(f"The stack {name} is {status}. {step}")
+            job.previous = stack_parameters(existing)
+    if job.previous is None:
+        check_stack_name(name, stack, new=True)
+
+    ask.say(
+        f"{'Updating' if job.previous is not None else 'Creating'} the {stack.label} {name} in "
+        f"{aws.region}, account {job.account}."
+    )
+    values = _new_values(job) if job.previous is None else _updated_values(job)
+    try:
+        if job.fargate:
+            _certificate(job, values, now(), run)
+        for key, value in values.items():
+            template.check(key, value.value, value.origin)
+        _show_values(job, values)
+        running = _apply(job, values, existing, now(), sleep)
+    except BaseException:
+        _take_back(job, sleep)
+        raise
+    if running is None:
+        _take_back(job, sleep)
+        return DeployResult()
+    stack_id, seen = running
+    status, events = follow(
+        aws, name, stack_id, seen, ask, profile=request.profile, sleep=sleep
+    )
+    if status not in {"CREATE_COMPLETE", "UPDATE_COMPLETE"}:
+        raise _failed(job, status, root_causes(events, stack_id))
+    ask.say("")
+    ask.say(f"Done: {name} is {status}.")
+    outputs = stack_outputs(describe_stack(aws, name) or {})
+    _say_how_to_reach(job, values, outputs)
+    if job.previous is not None:
+        return DeployResult()
+    return DeployResult(created=True, inputs=_inputs(job, values))
+
+
+def _caller_account(aws: Aws) -> str:
+    # First a call of our own, so that missing or expired credentials say so.
+    aws.call("sts", "get_caller_identity", "read which AWS account these credentials are for")
+    try:
+        return get_account_id(aws.client("sts"))
+    except S3ProvisionError as exc:
+        raise DeployError(str(exc)) from exc
+
+
+def _option_values(job: _Deploy) -> dict[str, Value]:
+    """The parameters the options set by themselves, ``--set`` last."""
+    request, values = job.request, {}
+    if request.public:
+        values["AlbScheme"] = Value("internet-facing", request.origin("public"))
+        values["EnableCognitoAuth"] = Value("true", request.origin("public"))
+    if request.admin_email:
+        values["CognitoAdminEmail"] = Value(request.admin_email, request.origin("admin-email"))
+    if request.domain:
+        values["AppDomainName"] = Value(request.domain.lower(), request.origin("domain"))
+    if request.allow_cidr:
+        origin = request.origin("allow-cidr")
+        values["AllowedIngressCidr"] = Value(
+            parse_ingress_cidr(request.allow_cidr, origin), origin
+        )
+    if request.certificate:
+        values["CertificateArn"] = Value(request.certificate, request.origin("certificate"))
+    if request.ai:
+        values["EnableAiAssist"] = Value("true", request.origin("ai"))
+        if not job.effective(values, "BedrockRegion"):
+            values["BedrockRegion"] = Value(job.aws.region, "the stack's region")
+    for key, value in request.set.items():
+        values[key] = Value(value, request.origins.get(f"set.{key}", "--set"))
+    return values
+
+
+def _check_rules(job: _Deploy, values: dict[str, Value]) -> None:
+    """The template's own Rules, checked before anything is created; fills in the Cognito
+    domain prefix they ask for."""
+    if job.fargate:
+        cidr = job.effective(values, "AllowedIngressCidr")
+        cognito = job.effective(values, "EnableCognitoAuth") == "true"
+        if ipaddress.ip_network(cidr, strict=False).prefixlen == 0 and not cognito:
+            raise UsageError(
+                "AllowedIngressCidr 0.0.0.0/0 would let the whole internet use the app, which "
+                "has no sign-in of its own. Use --public (it adds a Cognito sign-in), or narrow "
+                "--allow-cidr to your own network."
+            )
+        if cognito:
+            if not job.effective(values, "CognitoAdminEmail"):
+                raise UsageError(
+                    "A Cognito sign-in needs --admin-email: Cognito emails the first user a "
+                    "temporary password there, and nobody can sign up alone."
+                )
+            if not job.effective(values, "CognitoDomainPrefix"):
+                values["CognitoDomainPrefix"] = Value(
+                    cognito_domain_prefix(job.account, job.aws.region, job.name),
+                    "derived from the account, region and stack name",
+                )
+        elif job.request.admin_email:
+            raise UsageError("--admin-email is the first Cognito user: it needs --public.")
+    elif job.effective(values, "SourceMode") == "s3" and not job.effective(values, "SourceS3Uri"):
+        raise UsageError("--set SourceMode=s3 also needs --set SourceS3Uri=s3://<bucket>/<key>.")
+    if not (
+        job.effective(values, "SourceDbSecurityGroupId") or job.effective(values, "SourceDbCidr")
+    ):
+        raise UsageError(
+            "The app needs a way to the source: give --source, or --source-cidr for a source "
+            "that is not in RDS."
+        )
+
+
+def _source_values(job: _Deploy, values: dict[str, Value], source: SourceFacts) -> None:
+    """The source's port and security group. One group is enough: the rule is matched against
+    every group attached to the database, so any of its groups is right."""
+    current = (job.previous or {}).get("SourceDbSecurityGroupId", "")
+    group = current if current in source.security_groups else source.security_groups[0]
+    origin = f"the source DB {source.label}"
+    values.setdefault("SourceDbSecurityGroupId", Value(group, origin))
+    values.setdefault("SourceDbPort", Value(str(source.port), origin))
+    if (job.previous or {}).get("SourceDbCidr"):
+        values.setdefault("SourceDbCidr", Value("", origin))
+
+
+def _typed_source_values(job: _Deploy, values: dict[str, Value]) -> None:
+    request = job.request
+    if request.source_cidr:
+        origin = request.origin("source-cidr")
+        values["SourceDbCidr"] = Value(parse_ingress_cidr(request.source_cidr, origin), origin)
+        if (job.previous or {}).get("SourceDbSecurityGroupId"):
+            values.setdefault("SourceDbSecurityGroupId", Value("", origin))
+    if request.source_port:
+        values["SourceDbPort"] = Value(str(request.source_port), request.origin("source-port"))
+
+
+def _subnet_values(job: _Deploy, values: dict[str, Value], vpc_id: str) -> None:
+    """Find or check the subnets; on an update only what the options name is changed."""
+    request, previous = job.request, job.previous or {}
+    subnets = read_subnets(job.aws, vpc_id)
+    found = f"found in {vpc_id}"
+    given = request.origin("subnets") if request.subnets else found
+    if not job.fargate:
+        network = choose_host_subnet(subnets, job.ask, vpc_id=vpc_id, ids=request.subnets)
+        values["HostSubnetId"] = Value(network.service[0].subnet_id, given)
+    else:
+        def ids(option: tuple[str, ...], parameter: str) -> tuple[str, ...]:
+            kept = previous.get(parameter, "")
+            return option or tuple(filter(None, kept.split(",")))
+
+        image = job.effective(values, "ContainerImageUri")
+        network = choose_fargate_network(
+            subnets, job.ask, vpc_id=vpc_id,
+            internet_facing=job.effective(values, "AlbScheme") == "internet-facing",
+            service_ids=ids(request.subnets, "ServiceSubnetIds"),
+            alb_ids=ids(request.alb_subnets, "AlbSubnetIds"),
+            custom_image=_repository(image)
+            != _repository(job.template.default("ContainerImageUri")),
+        )
+        if job.previous is None or request.subnets:
+            values["ServiceSubnetIds"] = Value(
+                ",".join(s.subnet_id for s in network.service), given
+            )
+            values.setdefault(
+                "AssignPublicIp",
+                Value("ENABLED" if network.public_ip else "DISABLED", "the task subnets' routes"),
+            )
+        if job.previous is None or request.alb_subnets:
+            origin = request.origin("alb-subnets") if request.alb_subnets else given
+            values["AlbSubnetIds"] = Value(",".join(s.subnet_id for s in network.alb), origin)
+    job.notes.extend(network.notes)
+
+
+def _new_values(job: _Deploy) -> dict[str, Value]:
+    """Every parameter value of a new stack, except a certificate still to be made."""
+    request, aws = job.request, job.aws
+    has_group = bool(request.set.get("SourceDbSecurityGroupId"))
+    if not request.dsql:
+        raise UsageError(
+            f"There is no stack {job.name} in {aws.region} yet, and a first deploy needs "
+            "--dsql <Aurora DSQL cluster ARN, endpoint or identifier>. To update an existing "
+            "stack, check --stack-name and --region."
+        )
+    if not request.source and not (
+        request.vpc_id and request.source_port and (request.source_cidr or has_group)
+    ):
+        raise UsageError(
+            "A first deploy needs --source <RDS/Aurora identifier or endpoint>, or, for a source "
+            "that is not in RDS, --vpc-id with --source-cidr and --source-port."
+        )
+    values = _option_values(job)
+    _early_certificate_check(job, values)
+    arn = find_dsql_cluster(aws, parse_dsql(request.dsql), job.account)
+    if request.source:
+        source = find_source(aws, request.source, job.ask)
+        vpc_id, vpc_origin = source.vpc_id, f"the source DB {source.label}"
+        _source_values(job, values, source)
+    else:
+        vpc_id, vpc_origin = str(request.vpc_id), request.origin("vpc-id")
+        _typed_source_values(job, values)
+    values["DsqlClusterArn"] = Value(arn, request.origin("dsql"))
+    values["VpcId"] = Value(vpc_id, vpc_origin)
+    ranges = find_vpc(aws, vpc_id, job.account)
+    if job.fargate and "AllowedIngressCidr" not in values:
+        if request.public:
+            values["AllowedIngressCidr"] = Value(
+                "0.0.0.0/0", "--public: the Cognito sign-in is the gate; --allow-cidr narrows it"
+            )
+        else:
+            values["AllowedIngressCidr"] = Value(ranges[0], "the VPC's own range")
+            job.notes.append(
+                f"Only addresses in {ranges[0]} can open the app. To open it over a VPN or "
+                "Direct Connect with another range, give that range with --allow-cidr"
+                + (f" (this VPC also has {', '.join(ranges[1:])})." if ranges[1:] else ".")
+            )
+    _check_rules(job, values)
+    _subnet_values(job, values, vpc_id)
+    return values
+
+
+def _early_certificate_check(job: _Deploy, values: Mapping[str, Value]) -> None:
+    """Stop before any discovery when no certificate can come of this command line."""
+    request = job.request
+    if not job.fargate or request.certificate:
+        return
+    if job.effective(values, "AlbScheme") == "internet-facing":
+        raise UsageError(
+            "A public deployment needs --certificate <ACM certificate ARN> for a domain you own."
+        )
+    if not (request.self_signed or request.dry_run or job.ask.interactive):
+        raise UsageError(
+            "The load balancer needs an HTTPS certificate: give --certificate <ACM certificate "
+            "ARN>, or --self-signed for a self-signed TEST certificate (browsers warn about it)."
+        )
+
+
+def _repository(image: str) -> str:
+    """An image URI without its tag or digest."""
+    path = image.partition("@")[0]
+    head, _, last = path.rpartition("/")
+    return f"{head}/{last.partition(':')[0]}"
+
+
+def _version(image: str) -> tuple[int, ...]:
+    tag = image.partition("@")[0].rpartition(":")[2]
+    return tuple(int(p) for p in tag.split(".")) if re.fullmatch(r"\d+(\.\d+)+", tag) else ()
+
+
+def _updated_values(job: _Deploy) -> dict[str, Value]:
+    """Only the parameters this update gives a value; every other one is kept."""
+    request, aws, template = job.request, job.aws, job.template
+    previous = job.previous or {}
+    values = _option_values(job)
+    if request.dsql:
+        values["DsqlClusterArn"] = Value(
+            find_dsql_cluster(aws, parse_dsql(request.dsql), job.account), request.origin("dsql")
+        )
+    vpc_id = previous.get("VpcId", "")
+    if request.source:
+        source = find_source(aws, request.source, job.ask)
+        if source.vpc_id != vpc_id:
+            raise DeployError(
+                f"The source is in {source.vpc_id} and the stack {job.name} runs in {vpc_id}. A "
+                "stack cannot change its VPC: deploy one for this source under another "
+                "--stack-name."
+            )
+        _source_values(job, values, source)
+    else:
+        _typed_source_values(job, values)
+    if request.vpc_id:
+        values["VpcId"] = Value(request.vpc_id, request.origin("vpc-id"))
+    for key in _FIXED_ON_FARGATE if job.fargate else ("VpcId",):
+        if key in values and values[key].value != previous.get(key, values[key].value):
+            raise UsageError(
+                f"{values[key].origin}: {key} cannot change from {previous[key]} to "
+                f"{values[key].value} on a deployed stack. Deploy a new one under another "
+                "--stack-name, or destroy this one first."
+            )
+    if job.fargate:
+        _image_value(job, values)
+    _check_rules(job, values)
+    if request.subnets or request.alb_subnets:
+        _subnet_values(job, values, vpc_id)
+    for key, value in previous.items():
+        if key in template.parameters and key not in values:
+            try:
+                template.check(key, value, "This version's template")
+            except UsageError as exc:
+                raise UsageError(
+                    f"{exc} That is the value the stack has; give a new one with --set {key}=..."
+                ) from exc
+    return values
+
+
+def _image_value(job: _Deploy, values: dict[str, Value]) -> None:
+    """Move a stack on the project's published image to this checkout's version of it."""
+    current = (job.previous or {}).get("ContainerImageUri", "")
+    if "ContainerImageUri" in values or not current:
+        return
+    published = job.template.default("ContainerImageUri")
+    if _repository(current) != _repository(published):
+        job.notes.append(
+            f"The stack runs its own image, {current}, which is kept. To change it: --set "
+            "ContainerImageUri=<image>."
+        )
+        return
+    if current == published:
+        return
+    values["ContainerImageUri"] = Value(published, "this checkout's version")
+    if _version(current) > _version(published) > ():
+        job.notes.append(
+            f"This checkout is OLDER than what the stack runs ({current}): the update moves the "
+            "app back, and an older version may not read the sessions a newer one saved. Update "
+            "the checkout (git pull) unless you mean to."
+        )
+
+
+def _certificate(
+    job: _Deploy, values: dict[str, Value], now: datetime, run: Callable[..., Any]
+) -> None:
+    """Check the certificate that was given, or find or create the self-signed TEST one."""
+    request, aws, ask = job.request, job.aws, job.ask
+    if "CertificateArn" in values:
+        job.notes.extend(
+            check_certificate(
+                aws, values["CertificateArn"].value,
+                internet_facing=job.effective(values, "AlbScheme") == "internet-facing",
+                domain=job.effective(values, "AppDomainName"),
+            )
+        )
+        return
+    if job.previous is not None and not request.self_signed:
+        return  # the stack keeps its certificate
+    if job.effective(values, "AlbScheme") == "internet-facing":
+        raise UsageError(
+            "A public deployment does not use a self-signed certificate. Give one from ACM with "
+            "--certificate."
+        )
+    existing = find_self_signed(aws, now, prefer=(job.previous or {}).get("CertificateArn", ""))
+    if not (request.self_signed or request.dry_run):  # ask.interactive: checked earlier
+        what = (
+            f"Use the self-signed TEST certificate this tool imported before ({existing})?"
+            if existing
+            else "Create a self-signed TEST certificate and import it into ACM?"
+        )
+        if not ask.confirm(
+            "The load balancer needs an HTTPS certificate, and --certificate was not given. "
+            f"{what} Browsers warn about it."
+        ):
+            raise Declined(
+                "Nothing was deployed. Give a certificate from ACM with --certificate <ARN>."
+            )
+    if existing:
+        values["CertificateArn"] = Value(existing, "the self-signed TEST certificate from before")
+    elif request.dry_run:
+        # Only the ARN's form matters to a change set that is never executed.
+        values["CertificateArn"] = Value(
+            f"arn:aws:acm:{aws.region}:{job.account}:certificate/"
+            "00000000-0000-0000-0000-000000000000",
+            "a placeholder: a dry run creates no certificate",
+        )
+    else:
+        arn = import_self_signed(aws, run)
+        job.undo.certificate = arn
+        values["CertificateArn"] = Value(arn, "a self-signed TEST certificate, just created")
+
+
+def _show_values(job: _Deploy, values: Mapping[str, Value]) -> None:
+    ask, previous = job.ask, job.previous
+    ask.say("")
+    ask.say("Values:")
+    if previous is None:
+        for key in job.template.parameters:
+            shown = values.get(key) or Value(job.template.default(key), "the template's default")
+            if shown.value:
+                ask.say(f"  {key} = {shown.value}  ({shown.origin})")
+    else:
+        changed = {k: v for k, v in values.items() if v.value != previous.get(k)}
+        for key, value in changed.items():
+            was = previous.get(key)
+            before = f"{was or '(empty)'} -> " if was is not None else ""
+            ask.say(f"  {key} = {before}{value.value or '(empty)'}  ({value.origin})")
+        kept = sum(k in job.template.parameters and k not in changed for k in previous)
+        ask.say(f"  {kept} other parameters keep the values the stack has.")
+        for key in job.template.parameters:
+            if key not in previous and key not in values:
+                default = job.template.default(key) or "(empty)"
+                ask.say(f"  {key} = {default}  (new in this version, the template's default)")
+        if not job.fargate:
+            job.notes.append(
+                "The host installs the app and its settings at first boot only: an update does "
+                "not move it to a newer version. Deploy a new stack for that."
+            )
+    for note in job.notes:
+        ask.say(f"Note: {note}")
+    ask.say("")
+
+
+# --- The change set --------------------------------------------------------------------------
+
+
+def stage_template(aws: Aws, account: str, template: Template) -> str:
+    """Upload the template to the tool's managed bucket, which this account is checked to
+    own, under a key that names its content; the regional URL CloudFormation reads it from."""
+    body = template.body.encode("utf-8")
+    key = f"cfn-templates/{hashlib.sha256(body).hexdigest()[:16]}/{template.path.name}"
+    s3 = aws.client("s3")
+    try:
+        name = ensure_plugin_bucket(s3, account, aws.region)
+    except S3ProvisionError as exc:
+        raise DeployError(f"The template could not be staged: {exc}") from exc
+    bucket = OwnedBucket(
+        s3, name, account, remedy=managed_bucket_remedy(name, account, aws.region)
+    )
+    try:
+        bucket.put(key, body)
+    except Exception as exc:  # noqa: BLE001 - reported with the bucket's own remedy
+        reason = refusal_text(exc, bucket) or _first_line(exc)
+        raise DeployError(
+            f"The template could not be staged in the S3 bucket {name}: {reason}"
+        ) from exc
+    return f"https://{name}.s3.{aws.region}.amazonaws.com/{key}"
+
+
+def _change_set_parameters(job: _Deploy, values: Mapping[str, Value]) -> list[dict]:
+    rows: list[dict] = []
+    for key in job.template.parameters:
+        if key in values:
+            rows.append({"ParameterKey": key, "ParameterValue": values[key].value})
+        elif job.previous is not None and key in job.previous:
+            rows.append({"ParameterKey": key, "UsePreviousValue": True})
+    return rows
+
+
+def _apply(
+    job: _Deploy, values: Mapping[str, Value], existing: Optional[dict], now: datetime,
+    sleep: Callable[[float], None],
+) -> Optional[tuple[str, set[str]]]:
+    """Make the change set, show it, ask, and execute it: the stack's ID and the IDs of its
+    events from before it ran. ``None`` when there is nothing to follow: no change, or a dry run."""
+    request, aws, ask, name = job.request, job.aws, job.ask, job.name
+    if request.dry_run:
+        ask.say(
+            "Dry run: no resource of the stack is created or changed. To read the changes, the "
+            "tool uploads the template to its own S3 bucket (created if this account has none "
+            "yet) and makes a CloudFormation change set, which it removes again."
+        )
+    url = stage_template(aws, job.account, job.template)
+    change_set = f"dsql-toolkit-{now:%Y%m%d%H%M%S}"
+    job.undo.change_set = change_set
+    job.undo.new_stack = existing is None
+    made = aws.call(
+        "cloudformation", "create_change_set", "make the change set",
+        StackName=name, ChangeSetName=change_set, TemplateURL=url,
+        ChangeSetType="CREATE" if job.previous is None else "UPDATE",
+        Parameters=_change_set_parameters(job, values),
+        Capabilities=["CAPABILITY_IAM", "CAPABILITY_NAMED_IAM"],
+    )
+    stack_id = str(made["StackId"])
+    for _ in range(_CHANGE_SET_POLLS):
+        answer = aws.call(
+            "cloudformation", "describe_change_set", "read the change set",
+            ChangeSetName=change_set, StackName=stack_id,
+        )
+        status, reason = str(answer.get("Status")), str(answer.get("StatusReason") or "")
+        if status in {"CREATE_COMPLETE", "FAILED"}:
+            break
+        sleep(2.0)
+    else:
+        raise DeployError("CloudFormation did not finish the change set in time. Try again.")
+    if status == "FAILED":
+        if "didn't contain changes" in reason or "No updates are to be performed" in reason:
+            ask.say(f"No changes: the stack {name} is already as this command asks.")
+            return None
+        raise DeployError(f"CloudFormation refused the change set: {reason}")
+    changes = [
+        item["ResourceChange"]
+        for item in aws.pages(
+            "cloudformation", "describe_change_set", "read the change set", "Changes",
+            ChangeSetName=change_set, StackName=stack_id,
+        )
+        if item.get("ResourceChange")
+    ]
+    risky = _show_changes(ask, changes)
+    if job.previous is not None and changes:
+        ask.say(
+            "The update can restart the app: a Full Load or Validation running in it is "
+            "interrupted. Finish or stop running jobs first."
+        )
+    if request.dry_run:
+        ask.say("Dry run: stopped here.")
+        return None
+    if risky and request.yes:
+        raise DeployError(
+            "Stopped, because of --yes: the update would replace or remove "
+            f"{', '.join(risky)}. Nothing was changed. Run it again without --yes to decide."
+        )
+    if not request.yes and not ask.confirm(f"Apply this to {name}?"):
+        raise Declined("Declined: nothing was deployed.")
+    seen: set[str] = set()
+    _events(aws, stack_id, seen)
+    job.undo.applied = True
+    unknown = (
+        "It is not known whether the change set was applied: "
+        f"{command('status', name, aws.region, request.profile)}"
+    )
+    try:
+        aws.call(
+            "cloudformation", "execute_change_set", "apply the change set",
+            ChangeSetName=change_set, StackName=stack_id,
+        )
+    except DeployError as exc:
+        # AWS answered no: nothing runs. Without an answer it may run, and nothing it may
+        # need is taken away.
+        job.undo.applied = not exc.code
+        if exc.code:
+            raise
+        raise DeployError(f"{exc} {unknown}") from exc
+    except KeyboardInterrupt:
+        raise DeployError(f"Stopped. {unknown}") from None
+    ask.say("")
+    ask.say("Applying. This takes a few minutes.")
+    return stack_id, seen
+
+
+def _show_changes(ask: Operator, changes: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Print the changes; the replaced or removed resources that hold state or an address."""
+    signs = {"Add": "+", "Remove": "-", "Modify": "~"}
+    risky = []
+    ask.say(f"Changes ({len(changes)}):" if changes else "No resource changes.")
+    for change in changes:
+        action = str(change.get("Action"))
+        logical, kind = str(change.get("LogicalResourceId")), str(change.get("ResourceType"))
+        replaced = {"True": "REPLACED", "Conditional": "MAY BE REPLACED"}.get(
+            str(change.get("Replacement"))
+        )
+        effect = "REMOVED" if action == "Remove" else replaced if action == "Modify" else None
+        ask.say(
+            f"  {signs.get(action, '?')} {logical} ({kind}){f'  {effect}' if effect else ''}"
+        )
+        if effect and kind in _PROTECTED_TYPES:
+            risky.append(f"{logical} ({_PROTECTED_TYPES[kind]})")
+    return risky
+
+
+def _take_back(job: _Deploy, sleep: Callable[[float], None]) -> None:
+    """Remove what this run made and did not apply. A leftover is named, never raised over
+    the reason the run ended."""
+    undo, aws, ask = job.undo, job.aws, job.ask
+    if undo.applied:
+        return
+    if undo.change_set:
+        try:
+            _delete_change_set(aws, job.name, undo, sleep)
+        except DeployError as exc:
+            ask.say(
+                f"The unapplied change set {undo.change_set} of {job.name} may be left in "
+                f"CloudFormation ({exc}). It changes nothing by itself."
+            )
+    if undo.certificate:
+        try:
+            aws.call(
+                "acm", "delete_certificate", "delete the certificate",
+                CertificateArn=undo.certificate,
+            )
+            ask.say("Deleted the self-signed certificate this run created.")
+        except DeployError as exc:
+            ask.say(
+                f"The self-signed certificate {undo.certificate} is left in ACM ({exc}). The "
+                "next --self-signed deploy uses it."
+            )
+
+
+def _delete_change_set(
+    aws: Aws, name: str, undo: _Undo, sleep: Callable[[float], None]
+) -> None:
+    where = {"ChangeSetName": undo.change_set, "StackName": name}
+    try:
+        # Also the proof that the stack's empty entry is this run's own.
+        stack_id = str(
+            aws.call(
+                "cloudformation", "describe_change_set", "read the change set", **where
+            )["StackId"]
+        )
+    except DeployError as exc:
+        if exc.code in {"ChangeSetNotFound", "ChangeSetNotFoundException", "ValidationError"}:
+            return  # it was never made
+        raise
+    for attempt in range(10):
+        try:
+            aws.call("cloudformation", "delete_change_set", "delete the change set", **where)
+            break
+        except DeployError as exc:  # still being created: it cannot be deleted yet
+            if "InvalidChangeSetStatus" not in exc.code or attempt == 9:
+                raise
+            sleep(3.0)
+    if undo.new_stack:
+        stack = describe_stack(aws, stack_id)
+        if stack and stack.get("StackStatus") == "REVIEW_IN_PROGRESS":
+            aws.call(
+                "cloudformation", "delete_stack", "remove the stack's empty entry",
+                StackName=stack_id,
+            )
+
+
+# --- After the change set ran ----------------------------------------------------------------
+
+
+def _failed(job: _Deploy, status: str, causes: Sequence[str]) -> DeployError:
+    lines = ["What failed:", *(f"  - {cause}" for cause in causes)] if causes else []
+    lines.append(f"The {'update' if job.previous is not None else 'deployment'} of {job.name} "
+                 f"failed; the stack is {status}.")
+    step = next_step(status, job.name, job.aws.region, job.request.profile)
+    lines.append(
+        step or "The stack is back to how it was before. Fix the cause, then run the same "
+        "command again."
+    )
+    return DeployError("\n".join(lines))
+
+
+def reach_lines(outputs: Mapping[str, str], parameters: Mapping[str, str]) -> list[str]:
+    """How to open the app of a deployed stack."""
+    if "SsmPortForwardCommand" in outputs:
+        return [
+            "Open the app through an SSM port forward (AWS CLI and its session-manager-plugin):",
+            f"  {outputs['SsmPortForwardCommand']}",
+        ]
+    url = outputs.get("AppUrl", "")
+    if not url:
+        return []
+    domain = parameters.get("AppDomainName")
+    lines = [f"App URL: https://{domain}" if domain else f"App URL: {url}"]
+    if domain:
+        lines.append(f"  Point {domain} at {outputs.get('LoadBalancerDns', url)} in your DNS.")
+    cidr = parameters.get("AllowedIngressCidr", "")
+    if parameters.get("AlbScheme") == "internet-facing":
+        lines.append(f"  It is on the internet, open to {cidr}.")
+    else:
+        lines.append(
+            f"  It is internal: open it from inside the VPC, or over a VPN or Direct Connect, "
+            f"with an address in {cidr}."
+        )
+    return lines
+
+
+def _say_how_to_reach(
+    job: _Deploy, values: Mapping[str, Value], outputs: Mapping[str, str]
+) -> None:
+    ask = job.ask
+    parameters = {key: job.effective(values, key) for key in job.template.parameters}
+    for line in reach_lines(outputs, parameters):
+        ask.say(line)
+    if "TEST certificate" in getattr(values.get("CertificateArn"), "origin", ""):
+        ask.say("  The certificate is self-signed, so the browser warns before it opens.")
+    if job.previous is not None:
+        return
+    if parameters.get("EnableCognitoAuth") == "true":
+        ask.say(
+            f"Sign in as {parameters['CognitoAdminEmail']}: Cognito emailed a temporary password "
+            "there."
+        )
+    if not job.fargate:
+        ask.say("The host is still installing the app: allow about 4 minutes before you connect.")
+    group = parameters.get("SourceDbSecurityGroupId")
+    ask.say(
+        f"Next: open the app and start at Connect. The source{f' ({group})' if group else ''} has "
+        f"to accept TCP {parameters['SourceDbPort']} from the app's subnets."
+    )
+
+
+def _inputs(job: _Deploy, values: Mapping[str, Value]) -> dict[str, Any]:
+    """The first deploy's inputs by option name, as a config file for the same stack."""
+    request = job.request
+    inputs: dict[str, Any] = {
+        "target": job.stack.target, "stack-name": job.name, "region": job.aws.region,
+        "profile": request.profile, "dsql": values["DsqlClusterArn"].value,
+        "source": request.source, "vpc-id": request.vpc_id, "source-cidr": request.source_cidr,
+        "source-port": request.source_port,
+    }
+    if job.fargate:
+        inputs |= {
+            "certificate": values["CertificateArn"].value, "public": request.public,
+            "admin-email": request.admin_email, "domain": request.domain,
+            "allow-cidr": values["AllowedIngressCidr"].value,
+            "subnets": values["ServiceSubnetIds"].value.split(","),
+            "alb-subnets": values["AlbSubnetIds"].value.split(","),
+        }
+    else:
+        inputs["subnets"] = [values["HostSubnetId"].value]
+    inputs |= {"ai": request.ai, "set": dict(request.set)}
+    return {key: value for key, value in inputs.items() if value}
+
+
+# --- status ----------------------------------------------------------------------------------
+
+
+def status(
+    *, session: Any, ask: Operator, stack_name: Optional[str], region: Optional[str],
+    profile: Optional[str] = None,
+) -> None:
+    """The app stack's state, version and address."""
+    aws = Aws(session, session_region(region, session))
+    name = stack_name or APP_STACKS[FARGATE].default_name
+    stack = describe_stack(aws, name)
+    if stack is None:
+        raise _no_stack(name, aws.region)
+    state = str(stack.get("StackStatus"))
+    app = identify(stack)
+    if app is None and state != "REVIEW_IN_PROGRESS":
+        raise _not_ours(name)
+    ask.say(f"Stack: {name} in {aws.region}{f' ({app.label})' if app else ''}")
+    reason = stack.get("StackStatusReason")
+    ask.say(f"State: {state}{f' ({reason})' if reason else ''}")
+    if app is None:
+        ask.say("It has a change set that was never applied, and no resources.")
+        return
+    parameters = stack_parameters(stack)
+    if app.target == FARGATE:
+        ask.say(f"Image: {parameters.get('ContainerImageUri')}")
+    elif parameters.get("SourceMode") == "s3":
+        ask.say(f"App source: {parameters.get('SourceS3Uri')} (as of the host's first boot)")
+    else:
+        ask.say(
+            f"App source: {parameters.get('SourceRepoUrl')} {parameters.get('SourceRepoRef')} "
+            "(as of the host's first boot)"
+        )
+    step = next_step(state, name, aws.region, profile)
+    if step:
+        ask.say(step)
+        return
+    for line in reach_lines(stack_outputs(stack), parameters):
+        ask.say(line)
+
+
+# --- destroy ---------------------------------------------------------------------------------
+
+
+def destroy(
+    *, session: Any, ask: Operator, stack_name: Optional[str], region: Optional[str],
+    profile: Optional[str] = None, yes: bool = False,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Delete the app stack, and nothing else, after showing what goes and what stays."""
+    if not (ask.interactive or yes):
+        raise UsageError(
+            "There is no terminal to confirm on. Add --yes to delete without asking."
+        )
+    aws = Aws(session, session_region(region, session))
+    name = stack_name or APP_STACKS[FARGATE].default_name
+    account = _caller_account(aws)
+    stack = describe_stack(aws, name)
+    if stack is None:
+        raise _no_stack(name, aws.region)
+    state = str(stack.get("StackStatus"))
+    app = identify(stack)
+    if app is None:
+        raise _not_ours(name)
+    if state.endswith("_IN_PROGRESS"):
+        raise DeployError(
+            f"The stack {name} is {state}. {next_step(state, name, aws.region, profile)}"
+        )
+    if stack.get("EnableTerminationProtection"):
+        raise DeployError(
+            f"The stack {name} has termination protection on, which this command does not turn "
+            "off. If it is really to be deleted, turn it off in CloudFormation first."
+        )
+    cdc = [
+        f"{row['StackName']} ({row.get('StackStatus')})"
+        for row in aws.pages(
+            "cloudformation", "list_stacks",
+            "list the region's stacks, to see that no CDC infrastructure is left",
+            "StackSummaries",
+        )
+        if str(row.get("StackName")).startswith(_CDC_PREFIXES)
+        and row.get("StackStatus") != "DELETE_COMPLETE"
+    ]
+    if cdc:
+        raise DeployError(
+            f"CDC infrastructure still exists in {aws.region}: {', '.join(cdc)}. It bills by the "
+            "hour, and the app is what deletes it. Open the app, go to Start over (top right) "
+            "and choose Delete all CDC infrastructure; then run this command again."
+        )
+    resources = [
+        row
+        for row in aws.pages(
+            "cloudformation", "list_stack_resources", "list the stack's resources",
+            "StackResourceSummaries", StackName=name,
+        )
+        if row.get("ResourceStatus") != "DELETE_COMPLETE"
+    ]
+    volumes = [r for r in resources if r.get("LogicalResourceId") == "StateVolume"]
+    ask.say(f"Deleting the {app.label} {name} in {aws.region}, account {account}.")
+    ask.say(f"Deleted ({len(resources) - len(volumes)} resources):")
+    for row in resources:
+        if row not in volumes:
+            ask.say(f"  - {row.get('LogicalResourceId')} ({row.get('ResourceType')})")
+    ask.say("Kept:")
+    for row in volumes:
+        ask.say(
+            f"  - the state volume {row.get('PhysicalResourceId')} (it bills until you delete it)"
+        )
+    for line in _kept_buckets(aws, account):
+        ask.say(f"  - {line}")
+    certificate = stack_parameters(stack).get("CertificateArn")
+    if certificate:
+        ask.say(f"  - the certificate {certificate}")
+    ask.say("  - the Aurora DSQL cluster and all data in it, and the source database")
+    ask.say("A Full Load or Validation running in the app stops.")
+    if not yes and ask.type_name(f"Type the stack name ({name}) to delete it:") != name:
+        raise Declined("Declined: nothing was deleted.")
+    stack_id = str(stack["StackId"])
+    seen: set[str] = set()
+    _events(aws, stack_id, seen)
+    aws.call(
+        "cloudformation", "delete_stack", f"delete the stack {name}", StackName=stack_id
+    )
+    final, events = follow(
+        aws, name, stack_id, seen, ask, profile=profile, sleep=sleep
+    )
+    if final != "DELETE_COMPLETE":
+        causes = "\n".join(f"  - {cause}" for cause in root_causes(events, stack_id))
+        raise DeployError(
+            f"What failed:\n{causes}\nThe stack {name} is {final}. Fix the cause, then run: "
+            f"{command('destroy', name, aws.region, profile)}"
+        )
+    ask.say(f"Done: {name} is deleted.")
+
+
+def _kept_buckets(aws: Aws, account: str) -> list[str]:
+    """The tool's managed bucket, under whichever of its names this account has."""
+    kept = []
+    for name in (
+        regional_plugin_bucket_name(account, aws.region),
+        earlier_plugin_bucket_name(account, aws.region),
+    ):
+        try:
+            OwnedBucket(aws.client("s3"), name, account).head()
+        except Exception:  # noqa: BLE001 - absent, or not this account's: not kept by us
+            continue
+        kept.append(f"the S3 bucket {name} (saved sessions, CDC plugins, templates)")
+    return kept
+
+
+__all__ = [
+    "APP_STACKS",
+    "Aws",
+    "CredentialsError",
+    "Declined",
+    "DeployError",
+    "DeployRequest",
+    "DeployResult",
+    "EC2",
+    "FARGATE",
+    "Operator",
+    "UsageError",
+    "deploy",
+    "destroy",
+    "set_aliases",
+    "status",
+]
