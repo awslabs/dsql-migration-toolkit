@@ -1139,7 +1139,9 @@ def _pg_collect_triggers(connection: object, nsp: str) -> list:
     alone or with other events -- is marked ``unsupported_kind="TRUNCATE trigger"``:
     Aurora DSQL has no TRUNCATE and refuses such a trigger, so TriggerRule tells the
     operator to put its logic in a statement-level DELETE trigger instead of re-creating it
-    as it is. Read in the same query, from the same row.
+    as it is. One that does not fire for the application on the source carries its
+    ``source_state`` ("disabled" or "replica only", from ``tgenabled`` 'D' and 'R'): Aurora
+    DSQL needs nothing for it. Both read in the same query, from the same row.
 
     ``tgisinternal`` alone is NOT enough: it marks only SYSTEM-generated constraint
     triggers, so a trigger an extension creates in its install script has
@@ -1159,7 +1161,8 @@ def _pg_collect_triggers(connection: object, nsp: str) -> list:
     rows = connection.execute(  # type: ignore[attr-defined]
         text(
             "SELECT c.relname || '.' || t.tgname AS name, "
-            "(t.tgtype::int & 32) <> 0 AS on_truncate FROM pg_trigger t "
+            "(t.tgtype::int & 32) <> 0 AS on_truncate, "
+            "t.tgenabled::text AS state FROM pg_trigger t "
             "JOIN pg_class c ON c.oid = t.tgrelid "
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
             "WHERE NOT t.tgisinternal AND n.nspname = :nsp "
@@ -1173,6 +1176,7 @@ def _pg_collect_triggers(connection: object, nsp: str) -> list:
             name=row["name"],
             object_type=ObjectType.TRIGGER,
             unsupported_kind=_PG_TRUNCATE_TRIGGER if row.get("on_truncate") else None,
+            source_state=_PG_OFF_TRIGGER_STATES.get(row.get("state")),
         )
         for row in rows
     ]
@@ -1180,6 +1184,10 @@ def _pg_collect_triggers(connection: object, nsp: str) -> list:
 
 # The label a trigger that fires on TRUNCATE carries (see _pg_collect_triggers).
 _PG_TRUNCATE_TRIGGER = "TRUNCATE trigger"
+
+# The pg_trigger.tgenabled values of a trigger the application's writes do not fire, by
+# ObjectRef.source_state ('O' and 'A' fire: None).
+_PG_OFF_TRIGGER_STATES = {"D": "disabled", "R": "replica only"}
 
 # The pg_proc.prokind values with no Aurora DSQL form, by the label the findings use.
 _PG_UNSUPPORTED_PROKINDS = {"a": "aggregate", "w": "window function"}

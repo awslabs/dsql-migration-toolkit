@@ -15,8 +15,8 @@ Cut over lists to re-create before the repoint (``ui/cutover_objects.py``).
   matched one that does not fire, and lists the other triggers that do not fire on the
   migrated tables (``also_disabled``).
 - ``read_cutover_objects_check`` reads triggers then routines over one schema list (the
-  checked names' schemas and the migrated tables' schemas), never raises, and reads nothing
-  when no group is checked.
+  checked names' schemas and the migrated tables' schemas), never raises, reads the triggers
+  only when no group is checked (v0.1.602) and nothing with no migrated table either.
 
 Fake connections only: no AWS, no Aurora DSQL.
 """
@@ -571,7 +571,8 @@ class _Catalog:
     def __init__(self, triggers=(), routines=(), *, cursor_error=None, connect_error=None):
         self.rows = {
             TARGET_TRIGGERS_QUERY: [
-                (t.schema, t.table, t.name, t.enabled, t.tgtype, t.definition) for t in triggers
+                (t.schema, t.table, t.name, t.enabled, t.tgtype, t.definition, t.relkind or "r")
+                for t in triggers
             ],
             TARGET_ROUTINES_QUERY: list(routines),
         }
@@ -760,12 +761,26 @@ def test_a_failed_read_is_an_error_never_a_raise() -> None:
     assert failed_connect.status == {}
 
 
-def test_only_groups_with_no_aurora_dsql_form_read_nothing() -> None:
+@pytest.mark.parametrize("groups", [[], [_aggregate_group("app.agg_sum(integer)")]])
+def test_with_no_name_to_check_the_migrated_tables_triggers_are_still_read(groups) -> None:
+    # DELIBERATE v0.1.602 UPDATE (it asserted no read): a trigger the operator disabled for the
+    # load has to be found whether or not Evaluation listed one. No routine is read.
+    catalog = _Catalog(triggers=[_t("app", "orders", "mine", "D"), _t("app", "orders", "on"),
+                                 _t("app", "elsewhere", "other", "D")])
+    check = read_cutover_objects_check(
+        groups, connection_factory=catalog, is_postgres=True, inventory_tables=["app.orders"],
+        now=_NOW,
+    )
+    assert catalog.executed == [(TARGET_TRIGGERS_QUERY, {"schemas": ["app"]})]
+    assert (check.status, check.enable_statements) == ({}, ())
+    assert check.also_disabled == ("ALTER TABLE app.orders ENABLE TRIGGER mine;",)
+
+
+def test_with_no_name_and_no_table_to_check_nothing_is_read() -> None:
     check = read_cutover_objects_check(
         [_aggregate_group("app.agg_sum(integer)")],
         connection_factory=_never_connects,
         is_postgres=True,
-        inventory_tables=["app.orders"],
         now=_NOW,
     )
     assert (check.status, check.enable_statements, check.also_disabled) == ({}, (), ())

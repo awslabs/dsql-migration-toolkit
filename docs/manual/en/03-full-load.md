@@ -213,7 +213,8 @@ tables you ticked:
   tables*) with the `CREATE TRIGGER` of each, to run after the load (for Full load + CDC,
   at cut over, after CDC's final drain). A view that reads a table the run drops and
   reloads is dropped and re-created with it and loses its triggers too: they are listed
-  with the table's (*N triggers are dropped with their tables and views*).
+  with the table's (*N triggers are dropped with their tables and views*), as are those on a
+  lower-case copy that v0.1.570 or earlier left of a mixed-case view.
 
 On a migration type with a Full Load step (Full load only, Full load + CDC), the page
 header's **Start migration** (**Re-run migration** after the first run) opens the same

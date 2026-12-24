@@ -339,7 +339,9 @@ DDL side by side, with what the conversion changed highlighted, and lists its
   **Apply to target**, also name the triggers each dropped table loses, with the
   `CREATE TRIGGER` of each to copy: run them after the data load (for a CDC migration,
   at cut over, after the final drain). A view it replaces loses its triggers too, and
-  they are named the same way.
+  they are named the same way. That includes the triggers on the lower-case copy that
+  v0.1.570 or earlier left of a mixed-case view (`shop.v_orders` for `shop."V_Orders"`):
+  the copy is dropped and not re-created, so write the view's own name after `ON` in those.
 - **Apply results** shows each object as created, skipped or failed. Fix a failed object's
   DDL and click **Retry failed (N)**.
 - **Export report:** **HTML** / **JSON**, beside **Expand all**, records every conversion
@@ -725,6 +727,7 @@ section.
 | An installed extension (`PG_EXTENSION_UNSUPPORTED`) | Aurora DSQL has no extensions: replace the application's calls to it (`gen_random_uuid()` is built in). |
 | A view holding `FOR SHARE` or `FOR NO KEY UPDATE` (`VIEW_ROW_LOCK_REWRITTEN`) | It is created with `FOR UPDATE`, which Aurora DSQL runs: retry the whole transaction on `40001`; for a `FOR SHARE`, where only the row's existence with the same key matters, write `FOR KEY SHARE` in the view's target DDL. |
 | A trigger that fires on `TRUNCATE` (`TRIGGER_UNSUPPORTED`) | Aurora DSQL has no `TRUNCATE` and refuses such a trigger. A trigger that only refuses `TRUNCATE` needs no replacement. Otherwise put its logic in a statement-level `DELETE` trigger (`FOR EACH STATEMENT`) with the same timing (`BEFORE` or `AFTER`), without `OR TRUNCATE` if it also fires on other events. Create it after its trigger function, and only after the data load (at cut over for a CDC migration). The application deletes in transactions of at most 3,000 rows, so the trigger fires once per batch, and a `DELETE` also fires the table's row-level `DELETE` triggers, which `TRUNCATE` did not. The trigger also fires on every other `DELETE`, not only on the deletes that empty the table in place of `TRUNCATE`: make its logic act only on those (an `AFTER` trigger can check that the table is now empty), or run that logic from the application where it empties the table. |
+| A PostgreSQL trigger that is disabled or replica-only on the source (`TRIGGER_UNSUPPORTED`) | It does not fire for the application on the source, so leave it out: nothing is lost without it. A disabled one you want to keep for later can be created after the data load (at cut over for a CDC migration), with `ALTER TABLE … DISABLE TRIGGER` right after it, because a trigger is created enabled; one that also fires on `TRUNCATE` cannot be created. A replica-only one (`ENABLE REPLICA TRIGGER`) never fires on Aurora DSQL. |
 
 #### Advice, and an incomplete report
 

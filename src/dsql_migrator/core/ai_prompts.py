@@ -233,7 +233,8 @@ def build_reimplementation_chat_system(*, source_engine: str = "MySQL") -> str:
     re-created as a statement-level DELETE trigger that acts only on the deletes that empty
     the table, or not at all when it only refuses TRUNCATE) and an aggregate, window
     function or routine in a language other than SQL or PL/pgSQL
-    (``routines_without_dsql_form``).
+    (``routines_without_dsql_form``), and to leave out a trigger the source has disabled or
+    replica-only (``triggers_off_on_source``).
     """
     is_postgres = source_engine == "PostgreSQL"
     stream = "PostgreSQL's logical decoding" if is_postgres else "MySQL's row-based binlog"
@@ -278,7 +279,10 @@ def build_reimplementation_chat_system(*, source_engine: str = "MySQL") -> str:
         "logic act only on those (an AFTER trigger can check that the table is now "
         "empty), or run that logic from the application where it empties the table. A "
         "trigger that only refuses TRUNCATE needs no replacement: Aurora DSQL has no "
-        "TRUNCATE to refuse."
+        "TRUNCATE to refuse. A trigger under triggers_off_on_source is disabled or "
+        "replica-only on the source, so it does not fire for the application there: say to "
+        "leave it out, or to run ALTER TABLE ... DISABLE TRIGGER right after creating a "
+        "disabled one that has to be kept."
         if is_postgres
         else ""
     )

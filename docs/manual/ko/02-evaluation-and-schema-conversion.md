@@ -306,7 +306,10 @@ CDC는 고아 자식 행이나 낡은 자식 행을 남길 수 있습니다(`FK_
   요청합니다. 이 확인 창과 **Apply to target**의 **Replace** 선택은 삭제되는 각 테이블이 잃는
   트리거도 알려 주고, 각각의 `CREATE TRIGGER`를 복사할 수 있게 보여 줍니다: 데이터 적재가 끝난
   뒤에(CDC 마이그레이션이라면 최종 드레인 후 cut over 시점에) 실행하세요. Replace하는 뷰도
-  트리거를 잃으며, 그 트리거도 같은 방식으로 알려 줍니다.
+  트리거를 잃으며, 그 트리거도 같은 방식으로 알려 줍니다. 대소문자가 섞인 이름의 뷰를 v0.1.570
+  이하 버전이 소문자 이름으로 만들어 둔 사본(`shop."V_Orders"`라면 `shop.v_orders`)의 트리거도
+  포함됩니다: 이 사본은 삭제된 뒤 다시 만들어지지 않으므로, 그런 구문에서는 `ON` 뒤에 뷰의 원래
+  이름을 쓰세요.
 - **Apply results**는 각 객체를 생성됨, 건너뜀, 실패로 보여 줍니다. 실패한 객체의 DDL을 고치고
   **Retry failed (N)** 버튼을 클릭하세요.
 - **Expand all** 옆의 **Export report:** **HTML** / **JSON**은 생성된 객체에 대한 변환 결정을 모두
@@ -673,6 +676,7 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 | 설치된 확장(`PG_EXTENSION_UNSUPPORTED`) | Aurora DSQL에는 확장(extension)이 없습니다: 애플리케이션의 확장 호출을 바꾸세요(`gen_random_uuid()`는 내장되어 있습니다). |
 | `FOR SHARE`나 `FOR NO KEY UPDATE`가 있는 뷰(`VIEW_ROW_LOCK_REWRITTEN`) | Aurora DSQL이 실행하는 `FOR UPDATE`로 만들어집니다: `40001`이 나면 트랜잭션 전체를 재시도하세요. `FOR SHARE`였고 같은 키를 가진 행이 존재하는지만 중요하다면 뷰의 타깃 DDL에 `FOR KEY SHARE`를 쓰세요. |
 | `TRUNCATE` 때 실행되는 트리거(`TRIGGER_UNSUPPORTED`) | Aurora DSQL에는 `TRUNCATE`가 없고 그런 트리거를 거부합니다. `TRUNCATE`를 막기만 하는 트리거는 다시 만들 필요가 없습니다. 그렇지 않다면 그 로직을 같은 타이밍(`BEFORE`나 `AFTER`)의 문장 단위 `DELETE` 트리거(`FOR EACH STATEMENT`)에 넣으세요. 다른 이벤트에서도 실행되는 트리거라면 `OR TRUNCATE`를 빼고 다시 만듭니다. 트리거 함수를 먼저 만들고, 트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만드세요. 애플리케이션은 한 트랜잭션에 최대 3,000행씩 삭제하므로 이 트리거는 배치마다 한 번 실행되며, `DELETE`는 `TRUNCATE`와 달리 테이블의 행 단위 `DELETE` 트리거도 실행합니다. 또한 이 트리거는 `TRUNCATE` 대신 테이블을 비우는 삭제뿐 아니라 다른 모든 `DELETE`에서도 실행되므로, 그 로직이 테이블을 비우는 삭제에서만 동작하게 하거나(`AFTER` 트리거라면 테이블이 이제 비었는지 확인할 수 있습니다), 그 로직을 애플리케이션이 테이블을 비우는 곳에서 실행하세요. |
+| 소스에서 비활성화되었거나 replica 전용인 PostgreSQL 트리거(`TRIGGER_UNSUPPORTED`) | 소스에서 애플리케이션의 쓰기로는 실행되지 않는 트리거이므로 만들지 마세요. 없어도 달라지는 것이 없습니다. 비활성화된 트리거를 나중을 위해 남겨 두려면 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만들고, 트리거는 활성화된 상태로 만들어지므로 바로 `ALTER TABLE … DISABLE TRIGGER`를 실행하세요. `TRUNCATE` 때도 실행되는 트리거는 만들 수 없습니다. replica 전용 트리거(`ENABLE REPLICA TRIGGER`)는 Aurora DSQL에서 절대 실행되지 않습니다. |
 
 #### 조언, 그리고 불완전한 리포트
 

@@ -136,6 +136,8 @@ from dsql_migrator.ui.session import SessionStore
 from dsql_migrator.ui.trigger_notices import (
     conflict_triggers_sentence,
     definitions_text,
+    folded_view_copies,
+    keep_view_copies,
     relations_text,
 )
 from dsql_migrator.ui.workflow import (
@@ -2263,21 +2265,38 @@ def build_schema_conversion_screen(
             ).connect,
         )
 
+    def _view_copies(views: Sequence[str]) -> "dict[str, str]":
+        """``{copy: view}`` of the lower-case copies an earlier version may have left of
+        ``views``, which a REPLACE of them drops too (:func:`folded_view_copies`). From the
+        names alone, not the browsed snapshot, which can be missing or older than the copy:
+        the drop looks the copy up live, and so does the trigger read."""
+        inventory = _inventory()
+        if not views or inventory is None:
+            return {}
+        return folded_view_copies(
+            views,
+            own_views=[view.name for view in inventory.views],
+            tables=[table.name for table in inventory.tables],
+        )
+
     async def _replaced_triggers(
-        tables: Sequence[str], views: Sequence[str]
+        tables: Sequence[str], views: Sequence[str], copies: "Mapping[str, str]"
     ) -> "Optional[Mapping[str, Sequence[TargetTrigger]]]":
         """The target's triggers on the ``tables`` and ``views`` a REPLACE drops
         (:func:`replace_table_names`, :func:`replace_view_names`: ``DROP VIEW`` takes a
-        view's triggers too), in one read, now, off the event loop; None when they could not
+        view's triggers too), and on the ``copies`` of the views dropped with them
+        (:func:`_view_copies`), in one read, now, off the event loop; None when they could not
         be read (unknown is not "no trigger"). Fresh, not the browsed snapshot: a trigger is
         usually added after it."""
-        names = list(dict.fromkeys([*tables, *views]))
+        names = list(dict.fromkeys([*tables, *views, *copies]))
         if not names:
             return {}
         from nicegui import run as _run
 
         try:
-            return await _run.io_bound(_read_replaced_triggers, names)
+            return keep_view_copies(
+                await _run.io_bound(_read_replaced_triggers, names), copies
+            )
         except Exception as exc:  # noqa: BLE001 - the dialog then says any trigger is dropped
             logger.warning(
                 "Could not read the target's triggers for a REPLACE (%s)", type(exc).__name__
@@ -2340,6 +2359,7 @@ def build_schema_conversion_screen(
         *,
         old_copy: Optional[str] = None,
         triggers: "Optional[Mapping[str, Sequence[TargetTrigger]]]" = _NO_TRIGGERS,
+        view_copies: "Optional[Mapping[str, str]]" = None,
     ) -> None:
         """Open the action-time REPLACE/SKIP choice dialog for one existing object.
 
@@ -2351,7 +2371,8 @@ def build_schema_conversion_screen(
         choice rather than a silent SKIP whose reason is easy to miss. Built in the
         client's top-level context for the same reason as the REPLACE dialog.
         ``triggers`` (the target's triggers on its table, None when they could not be
-        read) are named as dropped by Replace, with their ``CREATE TRIGGER`` to copy.
+        read) are named as dropped by Replace, with their ``CREATE TRIGGER`` to copy;
+        ``view_copies`` are the lower-case copies of a view among what they are on.
         """
         from nicegui import context as _ctx
 
@@ -2374,7 +2395,7 @@ def build_schema_conversion_screen(
                         else ""
                     )
                     + "; Skip leaves the existing object unchanged."
-                    + conflict_triggers_sentence(triggers)
+                    + conflict_triggers_sentence(triggers, view_copies=view_copies)
                 ).classes("text-sm text-gray-600")
                 _render_trigger_definitions(ui, _replaced_trigger_definitions(triggers))
                 with ui.row().classes("justify-end gap-2 w-full"):
@@ -2526,6 +2547,7 @@ def build_schema_conversion_screen(
             # The tables and views it drops, named once per click: each is a parse of every
             # unit's DDL, on the event loop.
             tables, views = replace_table_names(scope), replace_view_names(scope)
+            copies = _view_copies(views)
 
             def _confirmed() -> None:
                 conv_state.replace_confirmed = True
@@ -2546,7 +2568,7 @@ def build_schema_conversion_screen(
 
             async def _open() -> None:
                 try:
-                    found = await _replaced_triggers(tables, views)
+                    found = await _replaced_triggers(tables, views, copies)
                 finally:
                     _replace_read_busy["value"] = False
                     if progress is not None:
@@ -2557,8 +2579,8 @@ def build_schema_conversion_screen(
                     client,
                     lambda: _open_replace_dialog(
                         replace_confirmation_message(
-                            existing, _fk_pairs, triggers=found, views=views,
-                            replaces_table=bool(tables),
+                            existing, _fk_pairs, triggers=found, views=[*views, *copies],
+                            replaces_table=bool(tables), view_copies=copies,
                         ),
                         _confirmed,
                         _replaced_trigger_definitions(found),
@@ -3005,12 +3027,14 @@ def build_schema_conversion_screen(
             _tables, _views = replace_table_names(_one), replace_view_names(_one)
             # A REPLACE of a view also drops the lower-case copy an earlier version left.
             _copy = _check_old_copy(existence_checker, object_name)
+            _copies = _view_copies(_views)
             # The triggers its DROP TABLE (or DROP VIEW) takes, read fresh: not for one the
             # target is known not to hold, but for one whose existence is unknown (DROP ... IF
-            # EXISTS takes it, and its triggers, if it is there).
+            # EXISTS takes it, and its triggers, if it is there), or whose lower-case copy
+            # may be there (the snapshot may be older than it, and the drop looks live).
             found = (
-                await _replaced_triggers(_tables, _views)
-                if exists or not existence_known
+                await _replaced_triggers(_tables, _views, _copies)
+                if exists or not existence_known or _copies
                 else {}
             )
             detail = replace_confirmation_message(
@@ -3021,8 +3045,9 @@ def build_schema_conversion_screen(
                 # object's apply units.
                 _foreign_keys_to_predrop(_one) if _one else (),
                 triggers=found,
-                views=_views,
+                views=[*_views, *_copies],
                 replaces_table=bool(_tables),
+                view_copies=_copies,
             )
             # Through the client captured before the read: the clicked slot may be gone.
             _safe_post_await_ui(
@@ -3062,15 +3087,16 @@ def build_schema_conversion_screen(
 
             # The triggers Replace's DROP TABLE (or DROP VIEW) takes, read fresh.
             _units = _object_units()
-            found = await _replaced_triggers(
-                replace_table_names(_units), replace_view_names(_units)
-            )
+            _views = replace_view_names(_units)
+            _copies = _view_copies(_views)
+            found = await _replaced_triggers(replace_table_names(_units), _views, _copies)
             old_copy = _check_old_copy(existence_checker, object_name)
             # Through the client captured before the read: the clicked slot may be gone.
             _safe_post_await_ui(
                 client,
                 lambda: _open_conflict_dialog(
-                    object_name, _on_replace, _on_skip, old_copy=old_copy, triggers=found
+                    object_name, _on_replace, _on_skip, old_copy=old_copy, triggers=found,
+                    view_copies=_copies,
                 ),
             )
             return
@@ -3780,19 +3806,26 @@ def _not_migrated_counts(inventory: SourceInventory) -> dict:
     triggers and SQL / PL/pgSQL functions and procedures. ``truncate_triggers`` (a
     PostgreSQL trigger that fires on TRUNCATE, marked by the collector) are re-created by
     hand too, as statement-level DELETE triggers: Aurora DSQL has no TRUNCATE.
+    ``off_triggers`` (disabled or replica-only on a PostgreSQL source, whatever they fire
+    on) are left out: they do nothing for the application there.
     ``unsupported_routines`` (a PostgreSQL aggregate, window function, or function or
     procedure in a language other than SQL or PL/pgSQL, marked by the collector) and
-    ``events`` have no Aurora DSQL form. ``triggers`` and ``truncate_triggers`` are
-    disjoint, and so are ``routines`` and ``unsupported_routines``."""
+    ``events`` have no Aurora DSQL form. The three trigger counts are disjoint, and so are ``routines`` and ``unsupported_routines``."""
+    off_triggers = sum(
+        1 for trigger in inventory.triggers if getattr(trigger, "source_state", None)
+    )
     truncate_triggers = sum(
-        1 for trigger in inventory.triggers if getattr(trigger, "unsupported_kind", None)
+        1 for trigger in inventory.triggers
+        if getattr(trigger, "unsupported_kind", None)
+        and not getattr(trigger, "source_state", None)
     )
     unsupported_routines = sum(
         1 for routine in inventory.routines if getattr(routine, "unsupported_kind", None)
     )
     return {
-        "triggers": len(inventory.triggers) - truncate_triggers,
+        "triggers": len(inventory.triggers) - truncate_triggers - off_triggers,
         "truncate_triggers": truncate_triggers,
+        "off_triggers": off_triggers,
         "routines": len(inventory.routines) - unsupported_routines,
         "unsupported_routines": unsupported_routines,
         "events": len(inventory.events),
@@ -3806,6 +3839,7 @@ def _not_migrated_parts(counts: dict) -> list[str]:
     for key, noun in (
         ("triggers", "trigger(s)"),
         ("truncate_triggers", "TRUNCATE trigger(s)"),
+        ("off_triggers", "disabled or replica-only trigger(s)"),
         ("routines", "stored routine(s)"),
         ("unsupported_routines", "routine(s) with no Aurora DSQL form"),
         ("events", "event(s)"),
@@ -3835,7 +3869,8 @@ def not_migrated_notice(
     trigger or routine is re-created by hand (a MySQL one rewritten in PL/pgSQL, a
     PostgreSQL one from its definition), a TRUNCATE trigger as a statement-level DELETE
     trigger that acts only on the deletes that empty the table (one that only refuses
-    TRUNCATE needs none), any trigger only after the data load; an aggregate or window
+    TRUNCATE needs none), any trigger only after the data load; a trigger that is disabled or
+    replica-only on the source is left out; an aggregate or window
     function, a routine in a language other than SQL or PL/pgSQL, and an event have no
     Aurora DSQL form."""
     counts = _not_migrated_counts(inventory)
@@ -3868,6 +3903,11 @@ def not_migrated_notice(
             " Create a trigger only after the data load (at cut over for a CDC "
             "migration): the copied rows already hold what the source trigger did, "
             "so a trigger created earlier applies it again."
+        )
+    if counts["off_triggers"]:
+        body += (
+            " Leave out a trigger that is disabled or replica-only on the source: it does not "
+            "fire for the application there."
         )
     if counts["unsupported_routines"]:
         body += (
@@ -3956,6 +3996,10 @@ def generate_ddl_summary(data: dict) -> str:
                     "create a trigger only after the data load, at cut over for a CDC "
                     "migration"
                 )
+        if data.get("off_triggers"):
+            advice.append(
+                "leave out a trigger that is disabled or replica-only on the source"
+            )
         if data.get("unsupported_routines"):
             advice.append(
                 "aggregates, window functions and routines in other languages have no "

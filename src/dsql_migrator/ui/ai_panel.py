@@ -699,10 +699,13 @@ def build_ai_panel(
         TRUNCATE trigger as a statement-level DELETE trigger that acts only on the deletes
         that empty the table; an event, or a PostgreSQL aggregate / window function or
         routine in another language, has no Aurora DSQL form (red). ``text`` stays the plain grounding line the AI sees. An event stored
-        before ``unsupported_routines`` or ``truncate_triggers`` existed reads it as 0."""
+        before ``unsupported_routines``, ``truncate_triggers`` or ``off_triggers`` existed
+        reads it as 0. A trigger that is disabled or replica-only on the source is named
+        as one to leave out, not counted in the bar."""
         converted = int(data.get("converted", 0) or 0)
         triggers = int(data.get("triggers", 0) or 0)
         truncate_triggers = int(data.get("truncate_triggers", 0) or 0)
+        off_triggers = int(data.get("off_triggers", 0) or 0)
         routines = int(data.get("routines", 0) or 0)
         unsupported_routines = int(data.get("unsupported_routines", 0) or 0)
         events = int(data.get("events", 0) or 0)
@@ -732,12 +735,14 @@ def build_ai_panel(
                 ui.label(  # type: ignore[attr-defined]
                     "Preview only — nothing is applied to Aurora DSQL until you Apply."
                 ).classes("text-xs text-gray-500")
-                if recreated or unsupported:
+                if recreated or unsupported or off_triggers:
                     _parts = []
                     if triggers:
                         _parts.append(f"{triggers} trigger(s)")
                     if truncate_triggers:
                         _parts.append(f"{truncate_triggers} TRUNCATE trigger(s)")
+                    if off_triggers:
+                        _parts.append(f"{off_triggers} disabled or replica-only trigger(s)")
                     if routines:
                         _parts.append(f"{routines} routine(s)")
                     if unsupported_routines:
@@ -772,6 +777,11 @@ def build_ai_panel(
                             "trigger that also fires on other events is re-created for them "
                             "without OR TRUNCATE; one that only refuses TRUNCATE needs no "
                             "replacement."
+                        )
+                    if off_triggers:
+                        _note += (
+                            " Leave out a trigger that is disabled or replica-only on the "
+                            "source."
                         )
                     if unsupported_routines:
                         _note += (
