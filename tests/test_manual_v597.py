@@ -453,14 +453,20 @@ _SENTENCES_9_1 = {
     },
     "unsigned": {
         "en": "Aurora DSQL's `BIGINT` is signed, so a result with its top bit set is negative "
-        "there (`~0` is 18446744073709551615 on MySQL, -1 on Aurora DSQL): `~` and a negative "
-        "operand are flagged with the expression that gives MySQL's number.",
+        "there (`~0` is 18446744073709551615 on MySQL, -1 on Aurora DSQL): `~`, a negative "
+        "operand and a negated shift count (`1 << -n`) are flagged with the expression that gives "
+        "MySQL's number.",
         "ko": "Aurora DSQL의 `BIGINT`는 부호가 있으므로 최상위 비트가 켜진 결과는 음수가 됩니다(`~0`은 "
-        "MySQL에서 18446744073709551615, Aurora DSQL에서 -1). 그래서 `~`와 음수 피연산자는 MySQL의 "
-        "수를 내는 식과 함께 표시합니다.",
+        "MySQL에서 18446744073709551615, Aurora DSQL에서 -1). 그래서 `~`, 음수 피연산자, 부호를 "
+        "뒤집은 시프트 횟수(`1 << -n`)는 MySQL의 수를 내는 식과 함께 표시합니다.",
         "ja": "Aurora DSQL の `BIGINT` は符号付きなので、最上位ビットが立った結果は負の数になります"
-        "（`~0` は MySQL では 18446744073709551615、Aurora DSQL では -1）。そのため `~` と負の"
-        "オペランドには、MySQL の数になる式を添えてフラグを付けます。",
+        "（`~0` は MySQL では 18446744073709551615、Aurora DSQL では -1）。そのため `~`、負の"
+        "オペランド、符号を反転したシフト量（`1 << -n`）には、MySQL の数になる式を添えてフラグを付けます。",
+    },
+    "shift_count": {
+        "en": "a shift count that can be negative or 64 or more,",
+        "ko": "음수이거나 64 이상이 될 수 있는 시프트 횟수,",
+        "ja": "負または 64 以上になりうるシフト量、",
     },
     "mysql_bit_literal": {
         "en": "A MySQL bit-value or hexadecimal literal (`b'101'`, `x'1F'`, `0x1F`) becomes a "
@@ -559,6 +565,7 @@ _FACTS_9_1 = [
     # A bit operator is computed over 64 bits; a result whose top bit is set is flagged.
     (MYSQL, "SELECT 1 << 40", "SELECT CAST(1 AS BIGINT) << 40", AUTO, []),
     (MYSQL, "SELECT ~0", "SELECT ~0", MANUAL_GRADE, ["MYSQL_SEMANTICS"]),
+    (MYSQL, "SELECT 1 << -x FROM t", "SELECT CAST(1 AS BIGINT) << -x FROM t", MANUAL_GRADE, ["MYSQL_SEMANTICS"]),
     # Not flagged: what depends on the data.
     (MYSQL, "SELECT x | 1 FROM t", "SELECT x | 1 FROM t", AUTO, []),
     (MYSQL, "SELECT 1 << x FROM t", "SELECT CAST(1 AS BIGINT) << x FROM t", AUTO, []),

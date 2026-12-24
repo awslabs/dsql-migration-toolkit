@@ -78,10 +78,10 @@ Bit operators are computed over 64 bits, as on MySQL: `1 << 40` becomes
 `CAST(1 AS BIGINT) << 40`, a `BIGINT UNSIGNED` or `DECIMAL` operand is cast to `BIGINT`, and a
 `FLOAT` or `DOUBLE` one is flagged.
 Aurora DSQL's `BIGINT` is signed, so a result with its top bit set is negative there (`~0` is
-18446744073709551615 on MySQL, -1 on Aurora DSQL): `~` and a negative operand are flagged with
-the expression that gives MySQL's number. Check these yourself, since they depend on the data
+18446744073709551615 on MySQL, -1 on Aurora DSQL): `~`, a negative operand and a negated shift
+count (`1 << -n`) are flagged with the expression that gives MySQL's number. Check these yourself, since they depend on the data
 and are not flagged: a column that holds negative numbers under `|`, `^` or `>>`, a shift that
-moves a column's value into the top bit, a shift count from a column that can be 64 or more,
+moves a column's value into the top bit, a shift count that can be negative or 64 or more,
 and a `BIGINT UNSIGNED` or `DECIMAL` column that holds 9223372036854775808 or more, where the
 statement fails with an out-of-range error. A MySQL bit-value or hexadecimal literal (`b'101'`, `x'1F'`, `0x1F`) becomes a bit
 string, which Aurora DSQL refuses, so it is flagged with the number or the `bytea` string to

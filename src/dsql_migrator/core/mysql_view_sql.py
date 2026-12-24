@@ -1133,6 +1133,15 @@ def _unsigned_bits_note(name: str) -> str:
     )
 
 
+def _negative_count_note(shift: str, count: str) -> str:
+    """The note on ``shift``, whose count (``count``) is a negated value."""
+    return (
+        f"{shift} shifts by {count}, which can be negative. MySQL returns 0 for a negative count "
+        "or one of 64 or more, and Aurora DSQL shifts by the count modulo 64. Write "
+        f"CASE WHEN {count} NOT BETWEEN 0 AND 63 THEN 0 ELSE {shift} END."
+    )
+
+
 def mysql_rounds_conditions(server_settings: "Mapping[str, str]") -> bool:
     """Whether the source (its settings as Evaluation read them) is MySQL 5.7 or Aurora MySQL
     2, which rounds a fraction tested as a condition. False when its version was not read."""
@@ -5849,8 +5858,15 @@ def _rewrite_mysql_calls(
             kind = bit_type(node.expression)
             if kind in ("double", "other"):
                 issue(_bit_operand_note(_shown_value(node.expression.unnest()), kind))
-            elif kind != "int":
-                as_type(node.expression, "INT")
+            else:
+                negated = node.expression
+                while isinstance(negated, (exp.Paren, exp.Cast)):
+                    negated = negated.this
+                shown_count = _shown_value(node.expression.unnest())
+                if kind != "int":
+                    as_type(node.expression, "INT")
+                if isinstance(negated, exp.Neg):
+                    issue(_negative_count_note(_shown_value(node), shown_count))
         if moves_left and left is not None and count is not None:
             return node, "bigint", bool(left << count >> 63 & 1)
         if moves_left and count == 63:

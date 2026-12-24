@@ -266,6 +266,18 @@ def test_days_added_to_a_date_as_an_interval_are_left_alone() -> None:
     assert _written("DATE_ADD(dt, INTERVAL b DAY)") == _written("DATE_ADD(dt, INTERVAL i DAY)").replace("i", "b")
 
 
+@_BOTH
+@pytest.mark.parametrize("count", ["-i", "-b", "(-i)", "CAST(-i AS SIGNED)"])
+def test_a_negated_shift_count_is_noted(converter: QueryConverter, count: str) -> None:
+    # 0 on MySQL for i = 1, 1 << 63 on Aurora DSQL.
+    result = converter.convert(f"SELECT 1 << {count} FROM t")
+    assert result.classification is _MANUAL
+    (warning,) = result.warnings
+    assert warning.code == CODE_MYSQL_SEMANTICS and "NOT BETWEEN 0 AND 63 THEN 0 ELSE CAST(1 AS BIGINT) <<" in (
+        warning.message
+    )
+
+
 def test_a_negative_value_shifted_by_zero_is_not_masked() -> None:
     assert _written("-i >> 0", grade=_MANUAL) == "CAST(-i AS BIGINT) >> 0"
 
