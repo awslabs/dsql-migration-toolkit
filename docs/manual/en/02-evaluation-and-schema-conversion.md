@@ -534,7 +534,10 @@ as `CDC_UNCARRYABLE_COLUMN`; they matter only when you replicate with CDC:
   `CDC_UNCARRYABLE_COLUMN` item says how. That item reads the `NOT NULL` Schema Conversion
   writes. The Data Migration step's CDC check (*Every column's type can be carried by CDC*)
   reads the target DDL you applied, so it also sees a `NOT NULL` on a domain under the
-  column's domain when you keep that domain type.
+  column's domain when you keep that domain type. A `bit(n)[]` or `bit varying(n)[]` column
+  (or a domain over one) is the exception: it is in the change events, as NULL, so an insert
+  and an update both write NULL whatever its default, and on a `NOT NULL` column every such
+  change fails.
 - *Dead-lettered*: every change that sets the column is dead-lettered and does not reach
   the target.
 - *Arrives altered*: CDC writes a different value than Full Load does.

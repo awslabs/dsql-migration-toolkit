@@ -514,6 +514,9 @@ DSQL では `text` のほうが長い値を保持できます。Full Load は、
   `NOT NULL` の場合、それらの変更は代わりに失敗します。その場合のことは `CDC_UNCARRYABLE_COLUMN`
   項目が説明します。この項目は Schema Conversion が書く `NOT NULL` を読みます。Data Migration ステップの
   CDC チェック (*Every column's type can be carried by CDC*) は適用したターゲット DDL を読むため、列のドメイン型を残すと、そのドメインの下のドメインの `NOT NULL` も見ます。
+  例外は `bit(n)[]` または `bit varying(n)[]` の列 (またはそれを基にしたドメイン) です: 変更イベントに
+  NULL として含まれるため、挿入も更新もデフォルトにかかわらず NULL を書き込み、列が `NOT NULL` なら
+  そうした変更はすべて失敗します。
 - *デッドレターになる*: その列を設定するすべての変更がデッドレターになり、ターゲットに届きません。
 - *別の値で届く*: CDC は Full Load とは異なる値を書き込みます。
 

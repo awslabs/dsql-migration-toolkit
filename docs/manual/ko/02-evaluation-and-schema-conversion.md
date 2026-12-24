@@ -487,7 +487,9 @@ Aurora DSQL은 PostgreSQL 호환이므로 대부분의 타입은 그대로 유�
   실패하며, 어떻게 되는지는 `CDC_UNCARRYABLE_COLUMN` 항목이 알려 줍니다. 이 항목은 Schema
   Conversion이 쓰는 `NOT NULL`을 읽습니다. Data Migration 단계의 CDC 검사(*Every column's type can be
   carried by CDC*)는 적용한 타깃 DDL을 읽으므로, 컬럼의 도메인 타입을 유지하면 그 도메인 아래 도메인의
-  `NOT NULL`도 봅니다.
+  `NOT NULL`도 봅니다. 예외는 `bit(n)[]`나 `bit varying(n)[]` 컬럼(또는 그것을 기반으로 한 도메인)입니다:
+  변경 이벤트에 NULL로 들어 있으므로 삽입과 갱신 모두 기본값과 관계없이 NULL을 쓰고, 컬럼이 `NOT NULL`이면
+  그런 변경은 모두 실패합니다.
 - *dead-letter 처리*: 그 컬럼을 설정하는 모든 변경이 dead-letter 처리되어 타깃에 도달하지 않습니다.
 - *바뀐 값으로 도착*: CDC가 Full Load와 다른 값을 씁니다.
 
