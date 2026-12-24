@@ -3287,6 +3287,14 @@ def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
         else ", nor can it stream an inet, cidr, macaddr or macaddr8 column (Start CDC refuses "
         "a table that has one),"
     )
+    # On such a stack every other change is written the same: say what the redeploy is for.
+    only_inet = (
+        " It matters only for a table that has an inet column stored as text on Aurora DSQL: "
+        f"{deployed} writes a host address there without the netmask Full Load gives it "
+        "(1.2.3.4, not 1.2.3.4/32), and every other change the same way."
+        if postgres and plugin_writes_as_bundled(deployed)
+        else ""
+    )
     render_notice(
         ui,
         tone="warning",
@@ -3296,8 +3304,8 @@ def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
             f"bundles {PLUGIN_VERSION}. Start CDC keeps the plugin a stack was deployed "
             f"with, so the sink fixes made since {deployed} do not reach this pipeline"
             f"{network} until you Delete CDC infrastructure and deploy it again, which "
-            f"registers {PLUGIN_VERSION}. The Delete confirmation says what deleting also "
-            "removes."
+            f"registers {PLUGIN_VERSION}.{only_inet} The Delete confirmation says what "
+            "deleting also removes."
         ),
     )
 

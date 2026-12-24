@@ -2211,6 +2211,8 @@ INET_NETMASK_MIN_PLUGIN_VERSION = "v60"
 SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
     ("v58", None),  # binds an inet, cidr, macaddr or macaddr8 value untyped
     ("v59", "a dead letter for a value its Aurora DSQL column cannot hold names the column"),
+    ("v60", "a dead letter for a row with both an out-of-range number and a too-long value "
+            "names the columns of both"),
 )
 POSTGRES_WRITE_BUMPS = frozenset({"v60"})  # an inet value held as text gets its netmask
 # The oldest sink plugin version that writes every change as the bundled one does, whatever

@@ -2752,7 +2752,8 @@ def cdc_long_names(
 
     Aurora DSQL stores such a name cut to 63 bytes. The CDC sink reads a table's column types
     by the full names, finds none, and then writes a value the column cannot hold exactly
-    changed instead of dead-lettering it."""
+    changed instead of dead-lettering it. Sink plugin v60 reads them by the stored names; the
+    refusal stays until that is confirmed on a live Aurora DSQL."""
     from dsql_migrator.core.pg_names import pg_stored_name
 
     def _long(name: str) -> bool:
