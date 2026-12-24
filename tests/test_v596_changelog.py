@@ -539,21 +539,20 @@ def test_the_job_line_known_issue(language: str) -> None:
     assert line.startswith("- **Full Load"), language
 
 
-def test_no_check_without_a_group_it_can_look_up(monkeypatch) -> None:
-    # An aggregate or a window function has no Aurora DSQL form: not checked, no read.
+def test_a_check_without_a_group_it_can_look_up(monkeypatch) -> None:
+    # DELIBERATE v0.1.602 UPDATE: fixed. An aggregate or a window function is still not looked
+    # up, but the check is offered for the triggers disabled on the migrated tables.
     aggregate = _aggregate_group("app.agg(integer)")
     assert not aggregate.checked
     assert _group("FUNCTION", "app.plpy()", classification=Classification.UNSUPPORTED).checked
     assert _group("TRIGGER", "app.orders.t").checked
 
-    def _never():
-        raise AssertionError("no connection may be opened")
-
     check = read_cutover_objects_check(
-        [aggregate], connection_factory=_never, is_postgres=True, inventory_tables=["app.t"]
+        [aggregate], connection_factory=_Catalog(triggers=[_t("app", "t", "mine", "D")]),
+        is_postgres=True, inventory_tables=["app.t"],
     )
-    assert (check.status, check.enable_statements, check.also_disabled) == ({}, (), ())
-    # The screen shows no button then.
+    assert (check.status, check.enable_statements) == ({}, ())
+    assert check.also_disabled == ("ALTER TABLE app.t ENABLE TRIGGER mine;",)
     only_aggregates = dict(
         is_postgres=True, tables=["app.orders"],
         routines=[_routine("app.agg(integer)", unsupported_kind="aggregate")],
@@ -562,7 +561,7 @@ def test_no_check_without_a_group_it_can_look_up(monkeypatch) -> None:
         monkeypatch, postgres=True, groups_of=only_aggregates
     )
     ui = render()
-    assert _NO_FORM_HEADER in ui.texts and not ui.buttons("Check Aurora DSQL")
+    assert _NO_FORM_HEADER in ui.texts and ui.buttons("Check Aurora DSQL")
 
 
 # "the triggers you disabled": the operator disabled them; the read-only check does not.

@@ -451,40 +451,40 @@ _10_3_CHECK = {
         "The Cut over step lists each one Evaluation found under *Before you repoint: re-create "
         "triggers and routines*, functions and procedures first, with its grade and "
         "Evaluation's advice",
-        "**Check Aurora DSQL**, shown when Evaluation found a trigger, or a routine other than "
-        "an aggregate or window function, on the source, reads Aurora DSQL's catalog and "
-        "changes nothing.",
+        "**Check Aurora DSQL** reads Aurora DSQL's catalog and changes nothing. It is there "
+        "whether or not Evaluation found a trigger, because you may have disabled one of your "
+        "own for the load.",
         "It says which of them exist there under the same name (one re-created under another "
         "name reads *not found under this name*) and which triggers are disabled, with the "
         "`ALTER TABLE … ENABLE TRIGGER …` of each, including the ones you disabled when the "
         "Full Load dialog warned.",
         "Run that statement for each one you disabled for the load, and leave one the source "
-        "has disabled as it is. When the Cut over step shows no check, enable the triggers you "
-        "disabled yourself.",
+        "has disabled as it is.",
     ),
     "ko": (
         "Cut over 단계가 Evaluation이 찾은 것을 하나하나 *Before you repoint: re-create triggers "
         "and routines* 아래에 함수와 프로시저부터 등급과 Evaluation의 권고와 함께 나열하니",
-        "**Check Aurora DSQL**은 Evaluation이 소스에서 트리거나, 집계 함수·윈도 함수가 아닌 루틴을 "
-        "찾았을 때 표시되며, Aurora DSQL의 카탈로그를 읽기만 하고 아무것도 바꾸지 않습니다.",
+        "**Check Aurora DSQL**은 Aurora DSQL의 카탈로그를 읽기만 하고 아무것도 바꾸지 않습니다. "
+        "적재를 위해 직접 만든 트리거를 비활성화했을 수 있으므로, Evaluation이 트리거를 찾지 못했을 "
+        "때에도 표시됩니다.",
         "그중 어떤 것이 같은 이름으로 있는지(다른 이름으로 다시 만든 것은 *not found under this "
         "name*으로 표시), 어떤 트리거가 비활성화되어 있는지를 각각의 `ALTER TABLE … ENABLE TRIGGER "
         "…`와 함께 알려 주며, Full Load 대화 상자의 경고를 보고 비활성화한 트리거도 포함합니다.",
         "적재를 위해 비활성화한 트리거마다 그 구문을 실행하고, 소스에서 비활성화된 트리거는 그대로 "
-        "두세요. Cut over 단계에 이 확인이 없으면 비활성화한 트리거를 직접 활성화하세요.",
+        "두세요.",
     ),
     "ja": (
         "Cut over ステップは、Evaluation が見つけたそれぞれを *Before you repoint: re-create "
         "triggers and routines* の下に、関数とプロシージャを先にして、等級と Evaluation の助言"
         "とともに一覧する",
-        "**Check Aurora DSQL** は、Evaluation がソースでトリガー、または集約関数・ウィンドウ関数"
-        "以外のルーチンを見つけたときに表示され、Aurora DSQL のカタログを読むだけで何も変更しません。",
+        "**Check Aurora DSQL** は Aurora DSQL のカタログを読むだけで、何も変更しません。ロードの"
+        "ために自分で作成したトリガーを無効にしている場合もあるため、Evaluation がトリガーを見つけ"
+        "なかったときにも表示されます。",
         "そのうちどれが同じ名前で存在するか (別の名前で作り直したものは *not found under this "
         "name* と表示)、どのトリガーが無効になっているかを、それぞれの `ALTER TABLE … ENABLE "
         "TRIGGER …` とともに示し、Full Load のダイアログの警告を見て無効にしたトリガーも含みます。",
         "ロードのために無効にしたトリガーごとにそのステートメントを実行し、ソースで無効になっている"
-        "トリガーはそのままにします。Cut over ステップにこのチェックがない場合は、無効にしたトリガー"
-        "を自分で有効にします。",
+        "トリガーはそのままにします。",
     ),
 }
 # Full Load + CDC, step 5: the same block, and the check as in Full Load only.
@@ -590,13 +590,16 @@ def test_the_check_lists_a_trigger_disabled_for_the_load_with_its_enable() -> No
     assert "leave one that is disabled or replica-only on the source as it is" in _ENABLE_INTRO
 
 
-def test_the_check_is_offered_for_a_trigger_or_a_routine_other_than_an_aggregate() -> None:
-    """10.3's "shown when Evaluation found a trigger, or a routine other than an aggregate or
-    window function": the screen offers the check only when a group is checked."""
+def test_the_check_is_offered_whether_or_not_evaluation_found_a_trigger() -> None:
+    """10.3's "It is there whether or not Evaluation found a trigger": a migrated table is
+    enough. An aggregate or a window function is never looked up by name."""
     from dsql_migrator.core.models import ObjectType
-    from dsql_migrator.ui.cutover_objects import cutover_source_objects
+    from dsql_migrator.ui.cutover_objects import cutover_source_objects, has_objects_to_check
 
     from tests.test_cutover_objects import _report, _routine, _trigger
+
+    assert has_objects_to_check((), inventory_tables=["app.orders"])
+    assert not has_objects_to_check(())
 
     def _checked(**found) -> bool:
         report = _report(is_postgres=True, tables=["app.orders"], **found)

@@ -110,13 +110,13 @@ over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 �
      triggers and routines* 아래에 함수와 프로시저부터 등급과 Evaluation의 권고와 함께 나열하니,
      적재가 끝난 지금 Aurora DSQL에 트리거를 만드세요(2단계의 다시 적재로 사라진 트리거도 함께).
      애플리케이션이 호출하는 함수와 프로시저도 만드세요(루틴은 그것을 호출하는 쪽보다 먼저라면
-     언제든, 트리거의 함수는 그 트리거보다 먼저). **Check Aurora DSQL**은 Evaluation이 소스에서
-     트리거나, 집계 함수·윈도 함수가 아닌 루틴을 찾았을 때 표시되며, Aurora DSQL의 카탈로그를 읽기만
-     하고 아무것도 바꾸지 않습니다. 그중 어떤 것이 같은 이름으로 있는지(다른 이름으로 다시 만든 것은
+     언제든, 트리거의 함수는 그 트리거보다 먼저). **Check Aurora DSQL**은 Aurora DSQL의 카탈로그를
+     읽기만 하고 아무것도 바꾸지 않습니다. 적재를 위해 직접 만든 트리거를 비활성화했을 수 있으므로,
+     Evaluation이 트리거를 찾지 못했을 때에도 표시됩니다. 그중 어떤 것이 같은 이름으로 있는지(다른 이름으로 다시 만든 것은
      *not found under this name*으로 표시), 어떤 트리거가 비활성화되어 있는지를 각각의
      `ALTER TABLE … ENABLE TRIGGER …`와 함께 알려 주며, Full Load 대화 상자의 경고를 보고 비활성화한
      트리거도 포함합니다. 적재를 위해 비활성화한 트리거마다 그 구문을 실행하고, 소스에서 비활성화된
-     트리거는 그대로 두세요. Cut over 단계에 이 확인이 없으면 비활성화한 트리거를 직접 활성화하세요.
+     트리거는 그대로 두세요.
    - **세션 시간대를 설정하세요.** Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 *Before you
      repoint: set the session time zone*이 애플리케이션이 새 Aurora DSQL 연결마다 실행할
      구문(`SET TIME ZONE 'Asia/Seoul'`)을 보여 주고, Evaluation이 시간대를 판별하지 못했다면

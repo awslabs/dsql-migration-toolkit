@@ -16,8 +16,11 @@ grade and advice; the Cut over runbook repeats that list, and its optional, read
   ``missing`` for a routine), matched by name only, with the ``ENABLE TRIGGER`` of each
   matched trigger that does not fire, and of each other trigger that does not fire on a
   migrated table (``also_disabled``: the ones the operator disabled for the load or CDC).
-* :func:`read_cutover_objects_check` -- the two catalog reads (triggers, then routines) and
-  the classification; never raises.
+* :func:`has_objects_to_check` -- pure: whether there is anything to look up: a checked name,
+  or a migrated table (a trigger the operator disabled on one for the load or CDC, whether
+  or not Evaluation found a trigger).
+* :func:`read_cutover_objects_check` -- the catalog reads (triggers, then routines when a name
+  is checked) and the classification; never raises.
 """
 
 from __future__ import annotations
@@ -290,6 +293,17 @@ def classify_target_objects(
     )
 
 
+def has_objects_to_check(
+    groups: "Iterable[CutoverObjectGroup]",
+    *,
+    selected_tables: "Optional[Collection[str]]" = None,
+    inventory_tables: "Collection[str]" = (),
+) -> bool:
+    """Whether **Check Aurora DSQL** has anything to read: a checked group, or a migrated
+    table (``selected_tables``, or ``inventory_tables`` when none is recorded). Pure."""
+    return any(group.checked for group in groups) or bool(selected_tables or inventory_tables)
+
+
 def _first_line(exc: BaseException) -> str:
     text = str(exc).strip().splitlines()
     return text[0] if text else type(exc).__name__
@@ -312,15 +326,18 @@ def read_cutover_objects_check(
     names' schemas and the migrated tables' schemas, so a trigger disabled on a migrated
     table is found even where Evaluation listed no object; ``also_disabled`` keeps only the
     triggers on the migrated tables, never one on another table in a shared schema. With no
-    checked group (only aggregates and window functions) nothing is read and no connection
-    is opened.
+    checked group (none listed, or only aggregates and window functions) only the triggers
+    are read, and with no migrated table either (:func:`has_objects_to_check`) nothing is
+    and no connection is opened.
 
     Never raises: a failed read gives ``error`` (its first line) and an empty status."""
     stamp = now or datetime.now(timezone.utc)
     groups = tuple(groups)
     try:
         checked = [group for group in groups if group.checked]
-        if not checked:
+        if not has_objects_to_check(
+            groups, selected_tables=selected_tables, inventory_tables=inventory_tables
+        ):
             return CutoverObjectsCheck(
                 checked_at=stamp, status={}, enable_statements=(), also_disabled=()
             )
@@ -329,7 +346,11 @@ def read_cutover_objects_check(
         schemas.update(_schema_of(table) for table in migrated)
         schemas.discard("")
         triggers = target_user_triggers(schemas, connection_factory=connection_factory)
-        routines = target_routine_names(schemas, connection_factory=connection_factory)
+        routines = (
+            target_routine_names(schemas, connection_factory=connection_factory)
+            if checked
+            else ()
+        )
         return classify_target_objects(
             groups,
             triggers,
@@ -358,5 +379,6 @@ __all__ = [
     "CutoverObjectsCheck",
     "classify_target_objects",
     "cutover_source_objects",
+    "has_objects_to_check",
     "read_cutover_objects_check",
 ]
