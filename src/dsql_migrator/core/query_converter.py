@@ -2153,11 +2153,6 @@ def _refused_statement_warnings(tree: exp.Expression, read: Any) -> "list[QueryW
             sequence_cache = True
         if postgres:
             programs.extend(_postgres_program_warnings(tokens))
-            # A routine written BEGIN ATOMIC MERGE ..., kept as written.
-            merge = merge or any(
-                words[index:index + 3] == ["BEGIN", "ATOMIC", "MERGE"]
-                for index in range(len(words))
-            )
     found = [
         *((True, note, CODE_STORED_PROGRAM) for note in dict.fromkeys(programs)),
         (merge, _MERGE_NOTE, CODE_MERGE),
@@ -5769,6 +5764,13 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
             }
             return super()._parse(parse_method, raw_tokens, sql)
 
+        def _parse_property(self) -> Any:
+            """A stored program's NOT DETERMINISTIC, MySQL's default, as DETERMINISTIC is read:
+            sqlglot took it for the body, and dropped the body's first statement."""
+            if self._match_text_seq("NOT", "DETERMINISTIC"):
+                return self.expression(exp.StabilityProperty(this=exp.Literal.string("VOLATILE")))
+            return super()._parse_property()
+
         def _parse_block(self) -> exp.Block:
             """A stored program's body whose first statement starts with a BEGIN of its own, or
             with START TRANSACTION, read with it: sqlglot takes a second BEGIN (its tokenizer
@@ -5821,6 +5823,11 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
                     else self._curr.text.upper()
                 )
                 after = self._next.text.upper() if self._name_follows() else ""
+                if word == "END" and not after:
+                    # A block's, also right after BEGIN or an ELSE's one statement, where sqlglot
+                    # read it as a column.
+                    self._advance()
+                    return exp.EndStatement()
                 labelled = bool(self._next) and self._next.token_type is TokenType.COLON
                 if (
                     labelled
@@ -6477,6 +6484,7 @@ class _RoutineHeader(NamedTuple):
     language: str  # LANGUAGE's name in lower case, "" for none
     # Each SET name = value (or TO value): the parameter in lower case, and its first value.
     settings: "list[tuple[str, Optional[Token]]]"
+    body: Optional[int]  # where a RETURN or BEGIN ATOMIC body starts, None for any other
 
 
 def _routine_header(tokens: "Sequence[Token]", at: int) -> _RoutineHeader:
@@ -6485,11 +6493,12 @@ def _routine_header(tokens: "Sequence[Token]", at: int) -> _RoutineHeader:
     before a RETURN or BEGIN ATOMIC one. A name is no clause: the routine's own, a parameter's
     (``f(language text)``) or a returned type's."""
     words = _outer_keywords(tokens)
-    language, settings = "", []
+    language, settings, body = "", [], None
     index = at + 2
     while index + 1 < len(tokens):
         word, before = words[index], tokens[index - 1]
         if word in ("RETURN", "BEGIN"):
+            body = index
             break
         named = before.token_type is TokenType.DOT or words[index - 1] in ("RETURNS", "SETOF")
         if word == "LANGUAGE" and not named:
@@ -6505,7 +6514,7 @@ def _routine_header(tokens: "Sequence[Token]", at: int) -> _RoutineHeader:
                 settings.append((name, tokens[end + 2] if end + 2 < len(tokens) else None))
             index = end
         index += 1
-    return _RoutineHeader(language, settings)
+    return _RoutineHeader(language, settings, body)
 
 
 def _postgres_program_warnings(tokens: "Sequence[Token]") -> "list[str]":
@@ -7876,6 +7885,39 @@ class QueryConverter:
             result = _as_written(result)
         return result
 
+    def _routine_body_warnings(self, tree: exp.Expression) -> "list[QueryWarning]":
+        """What the converter says of the SQL a PostgreSQL routine kept as written holds: the
+        first statement of its BEGIN ATOMIC body (the ones after it are statements of ``tree``)
+        or the expression it RETURNs, converted on its own. One with a note is written as
+        converted, in place (FOR SHARE as FOR UPDATE)."""
+        notes: list[QueryWarning] = []
+        for command in list(tree.find_all(exp.Command)):
+            if command.name.upper() != "CREATE":
+                continue
+            text = f"{command.name}{command.text('expression')}"
+            tokens = _tokenized(text, _PostgresQueryDialect)
+            words = _keywords(tokens)
+            at = _stored_program_at(words)
+            if at is None or words[at] not in ("FUNCTION", "PROCEDURE"):
+                continue
+            body = _routine_header(tokens, at).body
+            if body is None:
+                continue
+            returned = words[body] == "RETURN"
+            first = body + (1 if returned else 2)
+            if first >= len(tokens):
+                continue
+            start, select = tokens[first].start, "SELECT " if returned else ""
+            result = self.convert(select + text[start:])
+            if result.statement_kind not in (StatementKind.SELECT, StatementKind.DML):
+                continue  # an empty body's END
+            found = [w for w in result.warnings if w.code not in (CODE_PARSE_ERROR, CODE_TEST_AS_WRITTEN)]
+            notes.extend(w for w in found if w not in notes)
+            if found and result.converted_sql is not None:
+                written = text[:start] + result.converted_sql.removeprefix(select)
+                command.set("expression", exp.Literal.string(written[len(command.name):]))
+        return notes
+
     def _convert(self, sql: str, *, pretty: bool = False) -> QueryConversionResult:
         """Convert one source statement and return the original/converted pair.
 
@@ -8152,6 +8194,8 @@ class QueryConverter:
         warnings.extend(_row_lock_warnings(tree, is_postgres=self._is_postgres))
         warnings.extend(_lock_statement_warnings(tree, is_postgres=self._is_postgres))
         warnings.extend(_bit_string_warnings(tree, is_postgres=self._is_postgres))
+        if self._is_postgres:
+            warnings.extend(w for w in self._routine_body_warnings(tree) if w not in warnings)
         if self._is_postgres:
             # A regexp_like() written as ~ / ~*: its operands and itself in parentheses where
             # PostgreSQL would read the operator otherwise (a MySQL one's in the rewrite).

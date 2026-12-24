@@ -174,6 +174,10 @@ _BODIES = [
     "BEGIN DECLARE x INT DEFAULT 0; DECLARE CONTINUE HANDLER FOR NOT FOUND SET done=1; SELECT 1; END",
     "BEGIN IF x THEN UPDATE t SET a=1; END IF; SELECT 1; END",
     "BEGIN IF (x > 0) THEN SELECT 1; ELSEIF (y) THEN SELECT 2; ELSE SELECT 3; SELECT 4; END IF; SELECT 5; END",
+    # An ELSE's block of one statement: its END was written as the name "end".
+    "BEGIN IF x THEN SELECT 1; ELSE BEGIN SELECT 2; END; END IF; SELECT 3; END",
+    "BEGIN CASE x WHEN 1 THEN SELECT 1; ELSE BEGIN SELECT 2; END; END CASE; END",
+    "BEGIN IF x THEN SELECT 1; ELSE BEGIN SELECT 2; SELECT 3; END; END IF; END",
     "BEGIN CASE x WHEN 1 THEN SELECT 1; WHEN 2 THEN SELECT 2; ELSE SELECT 3; END CASE; SELECT 4; END",
     "BEGIN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='x'; END",
     "BEGIN GET DIAGNOSTICS n = ROW_COUNT; OPEN c; FETCH c INTO x; CLOSE c; END",
@@ -195,6 +199,32 @@ def test_a_body_keeps_every_statement(head: str, written: str, body: str) -> Non
         f"{written} {body}; SELECT COALESCE(a, 1) FROM t"
     )
     assert result.classification is MANUAL
+    assert "MIXED_CASE_NAME" not in _codes(result)
+
+
+def test_an_empty_body_ends_in_end() -> None:
+    result = _mysql("CREATE PROCEDURE p() BEGIN END")
+    assert result.converted_sql == "CREATE PROCEDURE p() AS BEGIN END"
+    assert _codes(result) == [CODE_STORED_PROGRAM]
+
+
+@pytest.mark.parametrize(
+    ("clauses", "written"),
+    [
+        ("NOT DETERMINISTIC", "VOLATILE"),
+        ("NOT DETERMINISTIC CONTAINS SQL SQL SECURITY DEFINER", "VOLATILE CONTAINS SQL SQL SECURITY DEFINER"),
+        ("LANGUAGE SQL NOT DETERMINISTIC READS SQL DATA", "LANGUAGE SQL VOLATILE READS SQL DATA"),
+        ("DETERMINISTIC", "IMMUTABLE"),
+    ],
+)
+@pytest.mark.parametrize("head", ["PROCEDURE p(a INT)", "FUNCTION f(a INT) RETURNS INT"])
+def test_not_deterministic_is_read_in_the_header(head: str, clauses: str, written: str) -> None:
+    # It was read as the body, and the body's first statement was dropped.
+    result = _mysql(f"CREATE {head} {clauses} BEGIN UPDATE t SET x = 1; DELETE FROM t; END")
+    assert result.converted_sql == (
+        f"CREATE {head} {written} AS BEGIN UPDATE t SET x = 1; DELETE FROM t; END"
+    )
+    assert _codes(result) == [CODE_STORED_PROGRAM]
 
 
 def test_a_functions_later_return_is_kept() -> None:
@@ -443,6 +473,59 @@ def test_an_operator_over_a_function_is_no_program() -> None:
 def test_a_merge_in_an_atomic_body_kept_as_written_keeps_its_note() -> None:
     result = _pg(
         "CREATE PROCEDURE p() LANGUAGE sql SECURITY DEFINER BEGIN ATOMIC MERGE INTO t USING s "
-        "ON t.a = s.a WHEN MATCHED THEN DELETE; END"
+        "ON t.a = s.a WHEN MATCHED THEN DELETE; MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE; END"
     )
-    assert "MERGE" in _codes(result)
+    assert _codes(result) == ["MERGE"]
+
+
+_FOR_SHARE = "SELECT * FROM t FOR SHARE"
+_ROUTINE_HEADS = [
+    "CREATE PROCEDURE p() SECURITY DEFINER LANGUAGE sql",
+    "CREATE PROCEDURE p() LANGUAGE sql SECURITY INVOKER",
+    "CREATE PROCEDURE p() LANGUAGE sql SET search_path = a",
+    "CREATE PROCEDURE p() LANGUAGE sql",
+    "CREATE FUNCTION f(return int) RETURNS int LANGUAGE sql",
+]
+
+
+@pytest.mark.parametrize("head", _ROUTINE_HEADS)
+def test_an_atomic_bodys_first_statement_gets_its_notes(head: str) -> None:
+    result = _pg(f"{head} BEGIN ATOMIC {_FOR_SHARE}; END; SELECT 1")
+    assert result.converted_sql == f"{head} BEGIN ATOMIC SELECT * FROM t FOR UPDATE; END; SELECT 1"
+    assert result.classification is MANUAL and _codes(result) == ["ROW_LOCK_REWRITTEN"]
+    # The statement after it converts too.
+    twice = _pg(f"{head} BEGIN ATOMIC {_FOR_SHARE}; {_FOR_SHARE}; END")
+    assert "FOR SHARE" not in twice.converted_sql and set(_codes(twice)) == {"ROW_LOCK_REWRITTEN"}
+    bits = _pg(f"{head} BEGIN ATOMIC SELECT B'101'; END")
+    assert bits.classification is MANUAL and _codes(bits) == ["BIT_STRING"]
+
+
+@pytest.mark.parametrize(
+    ("returned", "written", "code"),
+    [
+        ("B'1'", "b'1'", "BIT_STRING"),
+        ("(SELECT id FROM t FOR SHARE)", "(SELECT id FROM t FOR UPDATE)", "ROW_LOCK_REWRITTEN"),
+    ],
+)
+def test_a_returned_expression_gets_its_notes(returned: str, written: str, code: str) -> None:
+    head = "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql RETURN"
+    result = _pg(f"{head} {returned}")
+    assert result.converted_sql == f"{head} {written}"
+    assert result.classification is MANUAL and _codes(result) == [code]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql RETURN x  +  /* c */ 1",
+        "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC   SELECT   1; END",
+        "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC END",
+        # One the converter cannot read.
+        "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT id FROM t ORDER BY id USING <; END",
+        # A string body is not read.
+        "CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS $$ SELECT id FROM t FOR SHARE $$",
+    ],
+)
+def test_a_body_with_nothing_to_note_is_kept_as_written(sql: str) -> None:
+    result = _pg(sql)
+    assert result.converted_sql == sql and result.classification is AUTO
