@@ -6445,8 +6445,10 @@ def _log_full_load_triggers(
     re-create it -- and on the views it drops and re-creates with them (the migrator's
     ``_dependent_view_ddls_for_replace``), which the DROP VIEW takes. Every run logs it, a
     run confirmed in the Start dialog after the dialog showed them (the page header's Start
-    migration / Re-run migration opens that dialog on a type with a Full Load step); for a
-    CDC only header run, which opens none, it is the only warning.
+    migration / Re-run migration opens that dialog on a type with a Full Load step), and a
+    retry (:func:`run_full_load_retry`: Retry unfinished tables, Reload, Change & reload)
+    over the tables it reloads; for a CDC only header run, which opens none, it is the only
+    warning.
 
     Which tables are dropped (``replaces``) is read from the inputs the migrator is bound
     to, so a table the ledger step took out of ``replace_tables`` counts as appended to. A
@@ -7766,6 +7768,15 @@ def run_full_load_retry(
             bind = getattr(migrator, "bind_run_inputs", None)
             if refused and isinstance(base, DataMigrationInputs) and callable(bind):
                 bind(replace(base, replace_tables=frozenset(base.replace_tables - refused)))
+        # As run_full_load: name the enabled target triggers this retry's rows fire and the
+        # ones its drops take, once the ledger step, the index-only tables and the guard
+        # settled what it loads and replaces, before the pre-drops below drop a dependent
+        # view (and its triggers). Only the tables it reads and writes rows of.
+        _log_full_load_triggers(
+            inputs or getattr(migrator, "_inputs", None),
+            migrator,
+            [t.name for t in reload_tables if t.name not in excluded],
+        )
         # Same run-level view pre-drop / recreate as run_full_load, so a retry that
         # DROP+recreates a table whose view dependency blocked the first attempt now
         # succeeds instead of silently skip-loading over stale rows.
