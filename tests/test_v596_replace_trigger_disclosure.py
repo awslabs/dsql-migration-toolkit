@@ -7,9 +7,11 @@
 Aurora DSQL drops a table's triggers with the table, and nothing re-creates them. Apply all
 and Retry failed in REPLACE mode, an object's Replace (REPLACE mode or an edited object) and
 its Replace / Skip choice therefore read the target's triggers on the tables they drop,
-fresh, just before the dialog opens: only ``replace_table_names`` (no view, no "(the old
-copy of …)" label), not for an object the target is known not to hold (an unknown existence
-is read), off the event loop, signed with the session's AWS profile. The dialog opens
+fresh, just before the dialog opens: only ``replace_table_names`` (no "(the old copy of …)"
+label; v0.1.601, deliberate update: and the set's views, ``replace_view_names``, whose
+``DROP VIEW`` takes their triggers -- this read no view before), not for an object the
+target is known not to hold (an unknown existence is read), off the event loop, signed
+with the session's AWS profile. The dialog opens
 through the client captured before the read (a client gone meanwhile gets no dialog, and
 nothing is applied); while Apply all's read runs an ongoing notification says so and a
 second click is dropped, and its confirm applies exactly the objects the dialog named.
@@ -60,6 +62,11 @@ _AFTER_INSERT_OR_UPDATE = 1 | 4 | 16
 _UNREAD = (
     " Any trigger on a replaced table is dropped with it (the target's triggers could not be "
     "read)."
+)
+# v0.1.601: the sentence when the REPLACE drops a view too.
+_UNREAD_WITH_VIEWS = (
+    " Any trigger on a replaced table or view is dropped with it (the target's triggers could "
+    "not be read)."
 )
 _CONFLICT_UNREAD = (
     " Any trigger on it is dropped with it (the target's triggers could not be read)."
@@ -375,8 +382,9 @@ def test_apply_all_names_the_triggers_its_drop_takes_with_their_create_trigger(m
     s.runner()
     assert s.ui.dialogs == []  # the read runs first, off the event loop
     s.ui.run_timers()
-    # ONE read, over the tables the REPLACE drops: not the view, not the old copy's label.
-    assert s.reads == [list(_TABLES)]
+    # ONE read, over the tables and (v0.1.601, deliberate update) the view the REPLACE
+    # drops: not the old copy's label.
+    assert s.reads == [list(_TABLES) + [_VIEW]]
     detail = _detail(s.ui)
     assert detail.startswith(
         "REPLACE will DROP and recreate these existing target objects: shop.items, "
@@ -412,8 +420,15 @@ def test_a_failed_read_still_opens_the_dialog_with_the_generic_sentence(monkeypa
     s = _screen(monkeypatch, triggers=RuntimeError("connection refused"))
     s.runner()
     s.ui.run_timers()
-    assert _detail(s.ui).endswith(_UNREAD)
+    # v0.1.601, deliberate update: the set replaces a view too, so the sentence names views.
+    assert _detail(s.ui).endswith(_UNREAD_WITH_VIEWS)
     assert s.ui.codes == []
+    # Tables only: the v0.1.596 sentence.
+    s = _screen(monkeypatch, triggers=RuntimeError("connection refused"))
+    s.conv_state.generated_node_ids = [f"{sc.TABLE_PREFIX}{name}" for name in _TABLES]
+    s.runner()
+    s.ui.run_timers()
+    assert _detail(s.ui).endswith(_UNREAD)
 
 
 def test_no_trigger_leaves_the_dialog_unchanged(monkeypatch):
@@ -443,8 +458,9 @@ def test_apply_all_says_the_read_is_running_until_the_dialog_opens(monkeypatch):
     s = _screen(monkeypatch, triggers={"shop.orders": (_trigger(),)})
     s.runner()
     (note,) = s.ui.notifications
+    # v0.1.601, deliberate update: the scope replaces the view too, so the note names views.
     assert note.message == (
-        "Checking the target for triggers on the tables this REPLACE drops; the "
+        "Checking the target for triggers on the tables and views this REPLACE drops; the "
         "confirmation opens next"
     )
     assert note.kwargs["type"] == "ongoing" and note.kwargs["timeout"] is None
@@ -455,13 +471,19 @@ def test_apply_all_says_the_read_is_running_until_the_dialog_opens(monkeypatch):
     assert note.dismissed is True and len(s.ui.dialogs) == 1
 
 
-def test_apply_all_of_views_only_reads_nothing_and_shows_no_notification(monkeypatch):
+def test_apply_all_of_views_only_reads_the_views_since_v0_1_601(monkeypatch):
+    # DELIBERATE v0.1.601 REWRITE (was test_apply_all_of_views_only_reads_nothing_and_shows_
+    # no_notification): DROP VIEW takes a view's triggers, so a REPLACE of views only reads
+    # them too, with the notification naming views; with none found the dialog is unchanged.
     s = _screen(monkeypatch, exists=(_VIEW,))
     s.conv_state.generated_node_ids = [f"{sc.VIEW_PREFIX}{_VIEW}"]
     s.runner()
     s.ui.run_timers()
-    assert s.reads == [] and s.ui.notifications == []
-    assert len(s.ui.dialogs) == 1
+    assert s.reads == [[_VIEW]]
+    (note,) = s.ui.notifications
+    assert note.message.startswith("Checking the target for triggers on the views this")
+    assert note.dismissed is True and len(s.ui.dialogs) == 1
+    assert _detail(s.ui) == replace_confirmation_message([_VIEW], [])
 
 
 def test_a_failed_read_dismisses_the_notification_too(monkeypatch):
@@ -469,7 +491,8 @@ def test_a_failed_read_dismisses_the_notification_too(monkeypatch):
     s.runner()
     s.ui.run_timers()
     (note,) = s.ui.notifications
-    assert note.dismissed is True and _detail(s.ui).endswith(_UNREAD)
+    # v0.1.601: the scope replaces a view too (see _UNREAD_WITH_VIEWS).
+    assert note.dismissed is True and _detail(s.ui).endswith(_UNREAD_WITH_VIEWS)
 
 
 def test_confirm_applies_exactly_the_objects_the_dialog_named(monkeypatch):
@@ -614,10 +637,13 @@ def test_an_unknown_existence_with_an_unread_target_says_any_trigger_is_dropped(
     assert _detail(s.ui).endswith(_UNREAD)
 
 
-def test_a_view_reads_nothing(monkeypatch):
+def test_a_view_reads_its_own_triggers_since_v0_1_601(monkeypatch):
+    # DELIBERATE v0.1.601 REWRITE (was test_a_view_reads_nothing): a view's Replace is DROP
+    # VIEW + CREATE VIEW, which takes the view's triggers, so it reads the view (only: a
+    # table's trigger is not its own) and the dialog, with none on it, is unchanged.
     s = _screen(monkeypatch, triggers={"shop.orders": (_trigger(),)}, exists=(_VIEW,))
     asyncio.run(s.apply_object(_VIEW))
-    assert s.reads == []
+    assert s.reads == [[_VIEW]]
     assert _detail(s.ui) == replace_confirmation_message([_VIEW], [])
 
 
@@ -658,7 +684,8 @@ def test_the_default_reader_signs_with_the_sessions_aws_profile(monkeypatch):
     ((config, profile),) = built
     assert config is s.session.target_config and profile == "migration-profile"
     ((names, factory),) = asked
-    assert names == list(_TABLES) and factory.__func__ is _Connector.connect
+    # v0.1.601: and the view the REPLACE drops, in the same read.
+    assert names == list(_TABLES) + [_VIEW] and factory.__func__ is _Connector.connect
     assert "orders_audit on shop.orders" in _detail(s.ui)
 
 

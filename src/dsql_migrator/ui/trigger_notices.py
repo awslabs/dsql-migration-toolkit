@@ -5,7 +5,8 @@
 
 Aurora DSQL runs triggers, so a trigger on a target table fires on the rows Full Load writes
 and on the changes CDC applies (it does again what the copied rows already hold), and a
-``DROP TABLE`` drops it with nothing to re-create it. The Full Load, Start CDC and Replace
+``DROP TABLE`` drops it with nothing to re-create it -- as a ``DROP VIEW`` does a trigger on a
+view that a Replace or a Drop & reload re-creates. The Full Load, Start CDC and Replace
 confirmations, the Full Load and CDC jobs' activity-log lines, the Cut over check and
 Validation's line on a table whose CHECKSUM differs say so with the texts built here, from
 the triggers :func:`~dsql_migrator.core.target_introspector.target_triggers` read.
@@ -22,11 +23,14 @@ their top level without the package-init cycle a ``ui.data_migration`` import wo
 
 from __future__ import annotations
 
-from typing import Iterable, Mapping, Optional
+import logging
+from typing import Callable, Iterable, Mapping, Optional
 
 from dsql_migrator.core import batched_import
 from dsql_migrator.core.pg_names import pg_quote_if_needed
 from dsql_migrator.core.target_introspector import TargetTrigger
+
+_LOGGER = logging.getLogger(__name__)
 
 # The most trigger names a sentence spells out before "and N more" (the statements and the
 # definitions always hold every one).
@@ -74,6 +78,132 @@ def _unique(triggers: Iterable[TargetTrigger]) -> "tuple[TargetTrigger, ...]":
 def _check_writer(writer: str) -> None:
     if writer not in _WRITERS:
         raise ValueError(f"writer must be one of {_WRITERS}, not {writer!r}")
+
+
+def relations_text(on_table: bool, on_view: bool) -> str:
+    """``"tables"``, ``"views"`` or ``"tables and views"``: what a list of triggers sits on.
+    A drop that re-creates a view (a Replace of it, or a Drop & reload of a table it reads)
+    takes the view's triggers too."""
+    if on_view:
+        return "tables and views" if on_table else "views"
+    return "tables"
+
+
+def _split_on_views(
+    dropped: Iterable[TargetTrigger], on_views: Iterable[TargetTrigger]
+) -> "tuple[tuple[TargetTrigger, ...], bool, bool]":
+    """Every trigger of ``dropped`` and ``on_views`` once, and whether one is on a table and
+    one on a view."""
+    views = _unique(on_views)
+    unique = _unique((*dropped, *views))
+    on_view = {(t.schema, t.table, t.name) for t in views}
+    return (
+        unique,
+        any((t.schema, t.table, t.name) not in on_view for t in unique),
+        bool(views),
+    )
+
+
+def view_names(view_ddls: Iterable[str]) -> "list[str]":
+    """The ``schema.view`` each ``CREATE VIEW`` of ``view_ddls`` creates (a bare name is
+    public's, where Aurora DSQL creates it), in order: the names whose triggers its
+    ``DROP VIEW`` takes. A statement that creates no view is skipped."""
+    from dsql_migrator.core.schema_applier import SchemaApplyError, parse_create_object
+
+    names: dict[str, None] = {}
+    for ddl in view_ddls:
+        try:
+            name, kind = parse_create_object(ddl)
+        except SchemaApplyError:
+            continue
+        if kind != "VIEW" or not name:
+            continue
+        names.setdefault(name if "." in name else f"public.{name}", None)
+    return list(names)
+
+
+class ViewsDroppedWith:
+    """The views a Drop & reload of some tables drops and re-creates with them, from the
+    applied view DDLs (``{view: CREATE VIEW}``): each view that reads one of the tables, and
+    each view over such a view (the reload's pre-drop selection,
+    :func:`~dsql_migrator.core.column_exclusion.views_referencing`), by name
+    (:func:`view_names`), less the names in ``exclude`` (the tables).
+
+    Built on the event loop at no cost; its passes over the views run where it is first
+    asked, off the event loop (:func:`read_triggers_with_views`): :meth:`names` reads each
+    ``CREATE VIEW``'s name, and the first call scans every view body once into an index
+    (:func:`~dsql_migrator.core.column_exclusion.view_reads_index`) that a later call only
+    follows, so a dialog's re-render costs no pass over the views. Advisory: what cannot be
+    resolved is no view (the tables' triggers are still listed)."""
+
+    def __init__(self, view_ddls: "Mapping[str, str]", *, exclude: Iterable[str] = ()):
+        self._ddls = dict(view_ddls or {})
+        self._exclude = frozenset(exclude)
+        self._named: "Optional[dict[str, str]]" = None
+        self._index: "Optional[dict[str, list[str]]]" = None
+
+    def _names_by_view(self) -> "dict[str, str]":
+        if self._named is None:
+            named: dict[str, str] = {}
+            try:
+                for view, ddl in self._ddls.items():
+                    for name in view_names([ddl]):
+                        if name not in self._exclude:
+                            named[view] = name
+            except Exception:  # noqa: BLE001 - advisory: no view
+                _LOGGER.warning("Could not read the applied views' names", exc_info=True)
+                named = {}
+            self._named = named
+        return self._named
+
+    def names(self) -> "list[str]":
+        """Every applied view's name: what a trigger read asks for before any body is
+        scanned. One pass over the views' heads."""
+        return list(dict.fromkeys(self._names_by_view().values()))
+
+    def __call__(self, tables: Iterable[str]) -> "list[str]":
+        """The names of the views a drop of ``tables`` takes."""
+        tables = frozenset(tables)
+        named = self._names_by_view()
+        if not named or not tables:
+            return []
+        from dsql_migrator.core.column_exclusion import view_reads_index, views_reading
+
+        try:
+            if self._index is None:
+                self._index = view_reads_index(self._ddls)
+            taken = views_reading(self._index, tables)
+        except Exception:  # noqa: BLE001 - advisory: the tables' triggers still show
+            _LOGGER.warning("Could not resolve the views a reload re-creates", exc_info=True)
+            return []
+        return list(dict.fromkeys(named[view] for view in taken if view in named))
+
+
+def views_dropped_with(view_ddls: "Mapping[str, str]", tables: Iterable[str]) -> "list[str]":
+    """The views a Drop & reload of ``tables`` drops and re-creates, by name
+    (:class:`ViewsDroppedWith` over the applied view DDLs ``view_ddls``, by view name)."""
+    return ViewsDroppedWith(view_ddls)(tables)
+
+
+def read_triggers_with_views(
+    read: "Callable[[list[str]], object]",
+    tables: Iterable[str],
+    views: "Optional[ViewsDroppedWith]",
+) -> object:
+    """``read`` (ONE trigger read: ``{table or view: (TargetTrigger, ...)}``) over ``tables``
+    and every applied view ``views`` names, kept to the tables and to the views a drop of
+    ``tables`` takes (``views(tables)``). The views' names come from each ``CREATE VIEW``'s
+    head; their bodies are scanned only when the read found a trigger on a view, which is
+    rare, and the read stays one catalog query. Blocking: run it off the event loop. What
+    ``read`` raises, or returns that is not a read (None: it failed), is passed on as is."""
+    tables = list(tables)
+    asked = set(tables)
+    extra = [] if views is None else [name for name in views.names() if name not in asked]
+    found = read([*tables, *extra])
+    if not extra or not isinstance(found, dict) or not any(found.get(v) for v in extra):
+        return found
+    taken = set(views(tables))
+    return {name: listed for name, listed in found.items() if name in asked or name in taken}
 
 
 def alter_trigger_statement(trigger: TargetTrigger, verb: str) -> str:
@@ -203,29 +333,35 @@ def firing_notice(
 
 
 def dropped_notice(
-    dropped: Iterable[TargetTrigger], *, cdc_migration: bool
+    dropped: Iterable[TargetTrigger],
+    *,
+    cdc_migration: bool,
+    on_views: Iterable[TargetTrigger] = (),
 ) -> "Optional[tuple[str, str, str]]":
     """``(header, body, definitions)`` of the notice about the triggers this load drops with
-    their tables (a Drop & reload or a recreate), whatever their state, with the
-    ``CREATE TRIGGER`` of each; None when there are none. ``cdc_migration`` (a Full load +
-    CDC run) moves the re-create to cut over."""
-    unique = _unique(dropped)
+    their tables (a Drop & reload or a recreate), and ``on_views`` with the views it drops
+    and re-creates with them, whatever their state, with the ``CREATE TRIGGER`` of each;
+    None when there are none. ``cdc_migration`` (a Full load + CDC run) moves the re-create
+    to cut over."""
+    unique, on_table, on_view = _split_on_views(dropped, on_views)
     if not unique:
         return None
     one = len(unique) == 1
     names = trigger_names_text(unique)
     when = _recreate_when(cdc_migration)
     if one:
-        header = "1 trigger is dropped with its table"
+        its = "its view" if on_view else "its table"
+        header = f"1 trigger is dropped with {its}"
         body = (
-            f"{names} is dropped when this load recreates its table, and nothing re-creates "
+            f"{names} is dropped when this load recreates {its}, and nothing re-creates "
             "it (its function is kept). Copy its definition below and run it on Aurora DSQL "
             f"{when}."
         )
     else:
-        header = f"{len(unique)} triggers are dropped with their tables"
+        their = f"their {relations_text(on_table, on_view)}"
+        header = f"{len(unique)} triggers are dropped with {their}"
         body = (
-            f"{names} are dropped when this load recreates their tables, and nothing "
+            f"{names} are dropped when this load recreates {their}, and nothing "
             "re-creates them (their functions are kept). Copy their definitions below and "
             f"run them on Aurora DSQL {when}."
         )
@@ -236,21 +372,36 @@ def dropped_notice(
 
 def replace_triggers_sentence(
     triggers: "Optional[Mapping[str, Iterable[TargetTrigger]]]",
+    *,
+    views: Iterable[str] = (),
+    replaces_table: bool = True,
 ) -> str:
     """What Schema Conversion's REPLACE confirmation adds about the triggers its
-    ``DROP TABLE`` takes: ``""`` when the replaced tables have none, the triggers (whatever
-    their state) when ``triggers`` (``{table: (trigger, ...)}``) names some, and a generic
-    sentence when the target's triggers could not be read (``None``). Starts with a space."""
+    ``DROP TABLE`` and ``DROP VIEW`` take: ``""`` when the replaced tables and views have
+    none, the triggers (whatever their state) when ``triggers`` (``{table or view:
+    (trigger, ...)}``) names some, and a generic sentence when the target's triggers could
+    not be read (``None``), naming what is replaced: a table, a view (``replaces_table``
+    False, ``views`` some) or either. ``views`` are the names among them that are views (the
+    REPLACE re-creates them too). Starts with a space."""
+    views = frozenset(views)
     if triggers is None:
+        if not views:
+            replaced = "a replaced table"
+        else:
+            replaced = "a replaced table or view" if replaces_table else "a replaced view"
         return (
-            " Any trigger on a replaced table is dropped with it (the target's triggers "
+            f" Any trigger on {replaced} is dropped with it (the target's triggers "
             "could not be read)."
         )
-    unique = _unique(trigger for listed in triggers.values() for trigger in listed)
+    unique, on_table, on_view = _split_on_views(
+        (trigger for name, listed in triggers.items() if name not in views for trigger in listed),
+        (trigger for name, listed in triggers.items() if name in views for trigger in listed),
+    )
     if not unique:
         return ""
     sentence = (
-        f" It also drops the triggers on these tables: {trigger_names_text(unique)}. Their "
+        f" It also drops the triggers on these {relations_text(on_table, on_view)}: "
+        f"{trigger_names_text(unique)}. Their "
         "functions are kept, and nothing re-creates the triggers: copy their definitions below "
         "and run them after the data load (for a CDC migration, at cut over, after the final "
         "drain)."
@@ -291,20 +442,22 @@ def conflict_triggers_sentence(
     return sentence
 
 
-def _dropped_log_sentence(dropped: "tuple[TargetTrigger, ...]", *, when: str, shown: int) -> str:
-    """What the Full Load job's line says about the triggers on the tables it drops and
-    recreates: their names (no definition: those do not fit the line) and when to re-create
-    them."""
+def _dropped_log_sentence(
+    dropped: "tuple[TargetTrigger, ...]", *, when: str, shown: int, on_table: bool, on_view: bool
+) -> str:
+    """What the Full Load job's line says about the triggers on the tables (and the views)
+    it drops and recreates: their names (no definition: those do not fit the line) and when
+    to re-create them."""
     if len(dropped) == 1:
         return (
-            "1 trigger on a table this load drops and recreates is dropped with it, and "
-            f"nothing re-creates it: {trigger_names_text(dropped, shown=shown)}. "
-            f"Re-create it {when}."
+            f"1 trigger on a {'view' if on_view else 'table'} this load drops and recreates "
+            "is dropped with it, and nothing re-creates it: "
+            f"{trigger_names_text(dropped, shown=shown)}. Re-create it {when}."
         )
     return (
-        f"{len(dropped)} triggers on tables this load drops and recreates are dropped with "
-        f"them, and nothing re-creates them: {trigger_names_text(dropped, shown=shown)}. "
-        f"Re-create them {when}."
+        f"{len(dropped)} triggers on {relations_text(on_table, on_view)} this load drops and "
+        "recreates are dropped with them, and nothing re-creates them: "
+        f"{trigger_names_text(dropped, shown=shown)}. Re-create them {when}."
     )
 
 
@@ -314,15 +467,17 @@ def trigger_log_detail(
     writer: str,
     cdc_migration: bool,
     dropped: Iterable[TargetTrigger] = (),
+    dropped_on_views: Iterable[TargetTrigger] = (),
 ) -> Optional[str]:
     """The one-line activity-log detail of the triggers the Full Load job (``"load"``) or
     the CDC job (``"cdc"``) fires (:func:`firing_triggers`), and, for the load, of the
-    triggers ``dropped`` with the tables it drops and recreates (whatever their state);
-    naming at most :data:`_NAMES_SHOWN` in all (half each when the line has both). None when
-    none fires and none is dropped. ``cdc_migration`` moves the load's re-enable and
-    re-create to cut over; CDC's always is."""
+    triggers ``dropped`` with the tables it drops and recreates, and ``dropped_on_views``
+    with the views it drops and re-creates with them (whatever their state); naming at most
+    :data:`_NAMES_SHOWN` in all (half each when the line has both). None when none fires
+    and none is dropped. ``cdc_migration`` moves the load's re-enable and re-create to cut
+    over; CDC's always is."""
     firing = firing_triggers(triggers, writer=writer)
-    lost = _unique(dropped)
+    lost, on_table, on_view = _split_on_views(dropped, dropped_on_views)
     if lost and writer != "load":
         raise ValueError("only the load drops tables")
     if not (firing or lost):
@@ -346,7 +501,11 @@ def trigger_log_detail(
                 f"{disable} and enable {it} again {when}."
             )
         if lost:
-            sentences.append(_dropped_log_sentence(lost, when=when, shown=shown))
+            sentences.append(
+                _dropped_log_sentence(
+                    lost, when=when, shown=shown, on_table=on_table, on_view=on_view
+                )
+            )
         return " ".join(sentences)
     counted = (
         "1 enabled trigger on a table CDC writes"
@@ -414,6 +573,7 @@ def checksum_trigger_reason(
 
 __all__ = [
     "DISABLED_RECREATED_SENTENCE",
+    "ViewsDroppedWith",
     "alter_trigger_statement",
     "checksum_trigger_reason",
     "conflict_triggers_sentence",
@@ -422,7 +582,11 @@ __all__ = [
     "dropped_notice",
     "firing_notice",
     "firing_triggers",
+    "read_triggers_with_views",
+    "relations_text",
     "replace_triggers_sentence",
     "trigger_log_detail",
     "trigger_names_text",
+    "view_names",
+    "views_dropped_with",
 ]

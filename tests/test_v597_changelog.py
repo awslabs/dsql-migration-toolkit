@@ -31,7 +31,8 @@ the code fails here rather than leaving the entry wrong.
 * Known issues: the lines this release fixes are gone; a long column in a changed key or a
   referenced key, MySQL's unsigned bit results, a case-insensitive REGEXP_LIKE over an A-Z
   pattern (Automatic, while MySQL also matches the letters it folds onto A-Z) and every item
-  the Still line names still hold in the code.
+  the Still line names still hold in the code (but the view triggers a Replace or a Drop &
+  reload drops, fixed in v0.1.601: that pin asserts the fix).
 * Documentation: each manual section the bullet names holds its change.
 * Upgrade notes: a MySQL SET of several settings converts to several statements, and a single
   EC2 host runs the release only when launched from it (that the page header's run opens the
@@ -801,13 +802,14 @@ def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
         STATUS_MISSING,
         classify_target_objects,
     )
-    from dsql_migrator.ui.schema_conversion_apply import ApplyObject, replace_table_names
+    from dsql_migrator.ui.schema_conversion_apply import ApplyObject, replace_view_names
 
     from tests.test_cutover_objects import _aggregate_group, _group, _t
 
-    # A Replace reads no trigger of a view.
+    # A Replace reads no trigger of a view: fixed in v0.1.601 (deliberate update; this pin
+    # held it here), so a Replace now reads its views too.
     view = ApplyObject("app.v", ("CREATE VIEW app.v AS SELECT id FROM app.t",))
-    assert replace_table_names([view]) == []
+    assert replace_view_names([view]) == ["app.v"]
     # Check Aurora DSQL: an aggregate is not checked, and a trigger matches by name only.
     assert not _aggregate_group("app.agg(integer)").checked
     check = classify_target_objects(
