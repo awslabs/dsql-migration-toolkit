@@ -273,6 +273,13 @@ def test_a_list_of_only_such_triggers_asks_to_create_nothing() -> None:
         assert uic._cutover_objects_ack_clause(groups, check) == ""
         assert "0 of 0" not in _block(groups, check)
 
+    # One of them enabled and nothing else listed: a Heads-up row, never a passed one.
+    assert uic._cutover_objects_check_row(_pg_check(groups, _t("app", "orders", "t_d"))) == (
+        False,
+        "On Aurora DSQL: enabled, but off on the source",
+        "checked 10:42 UTC; 1 trigger enabled that does not fire on the source",
+    )
+
     # One of them enabled, and one of the operator's disabled: both are said.
     check = _pg_check(groups, _t("app", "orders", "t_d"), _t("app", "orders", "mine", "D"))
     body = _block(groups, check)
