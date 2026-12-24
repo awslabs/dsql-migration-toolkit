@@ -1356,6 +1356,13 @@ def build_data_migration_screen(
                     for name in _prereq_lob_columns
                     if getattr(_applied_now.get(name), "target_ddl", None)
                 }
+                # Each table's applied DDL: whether Aurora DSQL refuses a column CDC leaves out
+                # of its change events is the target's NULL rule (PostgreSQL CDC).
+                _prereq_applied_ddls = {
+                    name: getattr(conversion, "target_ddl", None)
+                    for name, conversion in _applied_now.items()
+                    if getattr(conversion, "target_ddl", None)
+                }
                 # G25 (route rule B): on a PostgreSQL CDC stack whose connectors were started
                 # before, the publication/slot row defers to the Start CDC dialog, which judges
                 # them against the stack's own record -- read here, on the event loop.
@@ -1371,6 +1378,7 @@ def build_data_migration_screen(
                         overlay_columns=_prereq_overlay,
                         lob_limit_types=_prereq_limit_types,
                         cdc_stack_started=_stack_started,
+                        applied_ddls=_prereq_applied_ddls,
                     )
                 )
             except Exception as exc:  # noqa: BLE001 - surface as inline feedback

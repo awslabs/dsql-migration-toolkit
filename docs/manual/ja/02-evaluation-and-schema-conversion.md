@@ -509,9 +509,10 @@ DSQL では `text` のほうが長い値を保持できます。Full Load は、
 `CDC_UNCARRYABLE_COLUMN` として報告します。これが問題になるのは CDC で複製する場合だけです:
 
 - *NULL で届く*: その列が CDC の変更イベントに含まれないため、CDC が挿入する行は NULL
-  (または列のデフォルト) を受け取り、更新では古い値が残ります。デフォルトのない `NOT NULL`
-  列では、それらの変更は代わりに失敗します。その場合のことは `CDC_UNCARRYABLE_COLUMN`
-  項目が説明します。
+  (または列のデフォルト) を受け取り、更新では古い値が残ります。列が Aurora DSQL でデフォルトなしに
+  `NOT NULL` の場合、それらの変更は代わりに失敗します。その場合のことは `CDC_UNCARRYABLE_COLUMN`
+  項目が説明します。この項目は Schema Conversion が書く `NOT NULL` を読みます。Data Migration ステップの
+  CDC チェック (*Every column's type can be carried by CDC*) は適用したターゲット DDL を読むため、列のドメイン型を残すと、そのドメインの下のドメインの `NOT NULL` も見ます。
 - *デッドレターになる*: その列を設定するすべての変更がデッドレターになり、ターゲットに届きません。
 - *別の値で届く*: CDC は Full Load とは異なる値を書き込みます。
 
