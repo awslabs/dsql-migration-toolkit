@@ -5,6 +5,41 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 このプロジェクトの主要な変更点はすべてここに記録されます。本プロジェクトは
 [セマンティックバージョニング(semver)](https://semver.org/)に従います(バグ修正はパッチリリース)。
 
+## v0.1.601
+
+Replace や Drop & reload が削除するビューのトリガーを一覧し、PostgreSQL の CDC チェックが適用したターゲット DDL に従い、Query Converter がストアドプログラムの本体のあとの文を単独で書いたときと同じように変換するリリースです。
+
+### 修正
+
+- **Schema Conversion と Full Load: Replace や Drop & reload が削除して作り直すビューのトリガーを一覧します。** テーブルのトリガーの隣に、それぞれの `CREATE TRIGGER` とともに示します。ツールがトリガーを作ることはありません。
+- **Full Load: 再試行、Reload、Change & reload も、Start と同じくターゲットのトリガーを activity log に記録します。**
+- **PostgreSQL CDC: *Every column's type can be carried by CDC* のチェックが、CDC で運べない列を適用したターゲット DDL で判断します** (その `NOT NULL`、`DEFAULT`、内側のドメインの `NOT NULL`)。そのため、Aurora DSQL が拒否する変更 (`23502`) を NULL で入ると報告しなくなりました。
+- **PostgreSQL CDC: このチェックは、型がまだ `NOT NULL` のドメインである列の除外を勧めなくなりました。** その除外は拒否されます。
+- **Query Converter、MySQL: ストアドプログラムの本体のあとの文を、単独で書いたときと同じように変換します:** 複数の設定の `SET` は分け、トランザクション内の `SET TIME ZONE` は注記し、chained `COMMIT` は `COMMIT; BEGIN` になります。
+- **Query Converter、MySQL: ストアドプログラムの本体の中の `SET`、`COMMIT`、`ROLLBACK` は書かれたまま残します。** その本体が開くトランザクション内の `SET TIME ZONE` は注記します。
+- **Query Converter、PostgreSQL: `BEGIN ATOMIC` の本体を持つ `CREATE PROCEDURE` が最初の文を失わなくなりました。**
+- **Validation: 行数が異なるテーブルに、行数が同じという行が一緒に出なくなりました。**
+- **実環境でのテスト:** Aurora DSQL で、ビューのトリガーが Replace と Drop & reload の前に一覧され、そのあとには消えていました。Query Converter の新しい `SET`、`COMMIT; BEGIN`、`BEGIN ATOMIC` の出力も実行されました。
+
+### 既知の問題
+
+- **Query Converter は MySQL の `CREATE PROCEDURE` と `CREATE FUNCTION` を Automatic と分類しますが、その出力 (`AS BEGIN … END`、`AS RETURN …`) は Aurora DSQL で実行できません:** ルーチンは PL/pgSQL で書いてください。
+- **ヘッダーに `SET` 句がある PostgreSQL の `CREATE FUNCTION` は、本体のドル引用符を失い、Automatic と分類されます:** ソースの文をそのまま使ってください。
+- **ストアドプログラムの本体を開く `START TRANSACTION` の直後の `SET TIME ZONE` は注記されません。**
+- **以前のバージョンが残したビューの小文字のコピーにあるトリガーは、一覧されずに削除されます。**
+- **引き続き:** v0.1.600 の既知の問題は残っています。ただし、Replace や Drop & reload が一覧せずに削除していたビューのトリガーと、CDC チェックの内側のドメインの `NOT NULL` は直りました。
+
+### ドキュメント
+
+- **マニュアルの更新:** §2.2、§2.3、§3.4、§5.4、§9.1。
+
+### アップグレードの注意
+
+- **アプリスタック: イメージのみの更新で、IAM の変更はありません** (実行中のジョブは先に終えるか止めてください)。単一 EC2 ホストでこのリリースが動くのは、このリリースで起動したときだけです。
+- **CDC: sink plugin の変更はありません。** CDC インフラはそのままで構いません。
+- **`dsql_migrator` を import するプログラム:** `PrerequisiteChecker.check` が `applied_ddls` を、`check_columns_replicable` が `applied_ddl` を受け取り、`UncarryableCdcColumn` に `domain_not_null` が加わりました。
+- **移行すべきものはなく、v0.1.600 に戻すこともできます。**
+
 ## v0.1.600
 
 Query Converter が `CREATE INDEX` を Aurora DSQL が受け付ける形で書き、Aurora DSQL の列に収まらない値による CDC の dead letter がその列の名前を示すリリースです。

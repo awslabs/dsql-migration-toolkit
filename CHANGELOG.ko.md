@@ -5,6 +5,41 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 이 프로젝트의 주요 변경 사항을 기록합니다. [유의적 버전(semver)](https://semver.org/)을
 따르며, 버그 수정은 패치 릴리스로 올립니다.
 
+## v0.1.601
+
+Replace나 Drop & reload가 삭제하는 view의 트리거를 나열하고, PostgreSQL CDC 검사가 적용한 타깃 DDL을 따르며, Query Converter가 저장 프로그램 본문 뒤의 문장을 단독으로 쓸 때와 같이 변환하는 릴리스입니다.
+
+### 수정
+
+- **Schema Conversion과 Full Load: Replace나 Drop & reload가 삭제하고 다시 만드는 view의 트리거를 나열합니다.** 테이블의 트리거 옆에 각각의 `CREATE TRIGGER`와 함께 보여 주며, 도구가 트리거를 만들지는 않습니다.
+- **Full Load: 재시도, Reload, Change & reload도 Start처럼 타깃의 트리거를 activity log에 남깁니다.**
+- **PostgreSQL CDC: *Every column's type can be carried by CDC* 검사가 CDC로 옮길 수 없는 컬럼을 적용한 타깃 DDL로 판단합니다**(그 `NOT NULL`, `DEFAULT`, 안쪽 domain의 `NOT NULL`). 그래서 Aurora DSQL이 거부하는 변경(`23502`)을 NULL로 들어간다고 알리지 않습니다.
+- **PostgreSQL CDC: 이 검사가 타입이 아직 `NOT NULL` domain인 컬럼을 제외하라고 권하지 않습니다.** 그 제외는 거부됩니다.
+- **Query Converter, MySQL: 저장 프로그램 본문 뒤의 문장을 단독으로 쓸 때와 같이 변환합니다:** 여러 설정의 `SET`은 나누고, 트랜잭션 안의 `SET TIME ZONE`은 표시하며, chained `COMMIT`은 `COMMIT; BEGIN`이 됩니다.
+- **Query Converter, MySQL: 저장 프로그램 본문 안의 `SET`, `COMMIT`, `ROLLBACK`은 쓴 그대로 둡니다.** 그 본문이 여는 트랜잭션 안의 `SET TIME ZONE`은 표시합니다.
+- **Query Converter, PostgreSQL: `BEGIN ATOMIC` 본문의 `CREATE PROCEDURE`가 더 이상 첫 문장을 잃지 않습니다.**
+- **Validation: row 수가 다른 테이블에 row 수가 같다는 줄이 더 이상 함께 나오지 않습니다.**
+- **실환경 테스트:** Aurora DSQL에서, view의 트리거가 Replace와 Drop & reload 전에 나열되고 그 뒤에 사라졌으며, Query Converter의 새 `SET`, `COMMIT; BEGIN`, `BEGIN ATOMIC` 출력이 실행되었습니다.
+
+### 알려진 문제
+
+- **Query Converter가 MySQL `CREATE PROCEDURE`와 `CREATE FUNCTION`을 Automatic으로 분류하지만, 그 출력(`AS BEGIN … END`, `AS RETURN …`)은 Aurora DSQL에서 실행되지 않습니다:** 루틴을 PL/pgSQL로 작성하세요.
+- **헤더에 `SET` 절이 있는 PostgreSQL `CREATE FUNCTION`은 본문의 dollar quote를 잃고 Automatic으로 분류됩니다:** 소스의 문장을 그대로 쓰세요.
+- **저장 프로그램 본문을 여는 `START TRANSACTION` 바로 뒤의 `SET TIME ZONE`은 표시되지 않습니다.**
+- **이전 버전이 남긴 view의 소문자 사본에 있는 트리거는 나열되지 않고 삭제됩니다.**
+- **여전히:** v0.1.600의 알려진 문제는 그대로입니다. 단, Replace나 Drop & reload가 나열하지 않고 삭제하던 view 트리거와 CDC 검사의 안쪽 domain `NOT NULL`은 고쳐졌습니다.
+
+### 문서
+
+- **매뉴얼 업데이트:** §2.2, §2.3, §3.4, §5.4, §9.1.
+
+### 업그레이드 참고
+
+- **앱 스택: 이미지만 업데이트하면 되고, IAM 변경은 없습니다**(실행 중인 작업은 먼저 끝내거나 멈추세요). 단일 EC2 호스트는 이 릴리스로 시작했을 때만 이 릴리스를 실행합니다.
+- **CDC: sink plugin 변경이 없습니다.** CDC 인프라는 그대로 두면 됩니다.
+- **`dsql_migrator`를 import하는 프로그램:** `PrerequisiteChecker.check`가 `applied_ddls`를, `check_columns_replicable`이 `applied_ddl`을 받고, `UncarryableCdcColumn`에 `domain_not_null`이 생겼습니다.
+- **따로 옮길 것이 없고, v0.1.600으로 되돌릴 수 있습니다.**
+
 ## v0.1.600
 
 Query Converter가 `CREATE INDEX`를 Aurora DSQL이 받는 형태로 쓰고, Aurora DSQL 컬럼에 들어가지 않는 값 때문에 생긴 CDC dead letter가 그 컬럼 이름을 보여 주는 릴리스입니다.

@@ -5,6 +5,41 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.601
+
+This release lists the triggers on the views a Replace or a Drop & reload drops, has the PostgreSQL CDC check follow the applied target DDL, and has the Query Converter convert statements after a stored program's body as it does alone.
+
+### Fixed
+
+- **Schema Conversion and Full Load: a Replace or a Drop & reload lists the triggers on the views it drops and re-creates,** with each one's `CREATE TRIGGER`, beside those on its tables; the tool still creates no trigger.
+- **Full Load: a retry, a Reload and a Change & reload name the target's triggers in the activity log too,** as a Start does.
+- **PostgreSQL CDC: the check *Every column's type can be carried by CDC* judges a column CDC cannot carry by the applied target DDL** (its `NOT NULL`, its `DEFAULT`, a `NOT NULL` on an inner domain), so a change Aurora DSQL refuses (`23502`) is no longer reported as landing NULL.
+- **PostgreSQL CDC: that check no longer offers to exclude a column whose type is still a `NOT NULL` domain,** which the exclusion refuses.
+- **Query Converter, MySQL: statements after a stored program's body convert as they do alone:** a `SET` of several settings is split, a `SET TIME ZONE` in a transaction is flagged, and a chained `COMMIT` becomes `COMMIT; BEGIN`.
+- **Query Converter, MySQL: a `SET`, `COMMIT` or `ROLLBACK` inside a stored program's body is left as written,** and a `SET TIME ZONE` in a transaction that body opens is flagged.
+- **Query Converter, PostgreSQL: a `CREATE PROCEDURE` with a `BEGIN ATOMIC` body no longer loses its first statement.**
+- **Validation: a table whose row counts differ no longer also says its row counts are equal.**
+- **Tested live:** on Aurora DSQL, a view's trigger was listed before a Replace and a Drop & reload and gone after, and the Query Converter's new `SET`, `COMMIT; BEGIN` and `BEGIN ATOMIC` output ran.
+
+### Known issues
+
+- **The Query Converter grades a MySQL `CREATE PROCEDURE` or `CREATE FUNCTION` Automatic, though its output (`AS BEGIN … END`, `AS RETURN …`) does not run on Aurora DSQL:** write the routine in PL/pgSQL.
+- **A PostgreSQL `CREATE FUNCTION` whose header has a `SET` clause loses its body's dollar quotes and is graded Automatic:** use the source's statement as it is.
+- **A `SET TIME ZONE` right after the `START TRANSACTION` that opens a stored program's body is not flagged.**
+- **A trigger on the lower-case copy of a view an earlier version left is dropped unlisted.**
+- **Still:** every known issue of v0.1.600, except the view triggers a Replace or a Drop & reload dropped unlisted and the CDC check's inner-domain `NOT NULL`.
+
+### Documentation
+
+- **Manual updated:** §2.2, §2.3, §3.4, §5.4 and §9.1.
+
+### Upgrade notes
+
+- **App stack: image-only update, no IAM change** (finish or stop running jobs first); a single EC2 host runs it only when launched from it.
+- **CDC: no sink plugin change;** CDC infrastructure needs nothing.
+- **Programs importing `dsql_migrator`:** `PrerequisiteChecker.check` takes `applied_ddls`, `check_columns_replicable` takes `applied_ddl`, and `UncarryableCdcColumn` has `domain_not_null`.
+- **Nothing to migrate; you can go back to v0.1.600.**
+
 ## v0.1.600
 
 This release has the Query Converter write each `CREATE INDEX` as Aurora DSQL takes it, and has a CDC dead letter for a value its Aurora DSQL column cannot hold name that column.
