@@ -54,7 +54,8 @@ new connection.
 `COMMIT AND CHAIN` and `ROLLBACK AND CHAIN` (with or without `WORK`), which Aurora DSQL
 refuses, become `COMMIT; BEGIN` and `ROLLBACK; BEGIN`, which start the next transaction as
 the source's chain does. `AND NO CHAIN` and MySQL's `NO RELEASE` are left out, since they
-change nothing, and MySQL's `RELEASE`, which also closes the connection, is flagged.
+change nothing, and MySQL's `RELEASE`, which also closes the connection, is flagged. A
+`COMMIT` or `ROLLBACK` in a stored program's body is left as written.
 MySQL's session `SET`s are written where Aurora DSQL has the setting: `SET NAMES utf8mb4`
 (or `utf8`, or `SET CHARACTER SET`) becomes `SET client_encoding = 'UTF8'`, and
 `SET [SESSION] TRANSACTION ISOLATION LEVEL REPEATABLE READ` (or
@@ -64,7 +65,8 @@ MySQL setting is left as written and flagged with what to do instead: Aurora DSQ
 `sql_mode`, `autocommit`, `foreign_key_checks`, `unique_checks` or other MySQL system
 variable, runs every transaction at `REPEATABLE READ`, and has no server-wide (`SET GLOBAL`)
 settings. A `SET` of several settings (`SET NAMES utf8mb4, time_zone = '+00:00'`) becomes one
-`SET` per setting, each converted or flagged on its own.
+`SET` per setting, each converted or flagged on its own. One in a stored program's body is
+left as written, flagged with the statement to run for each setting.
 MySQL's bit operators (`^`, `|`, `&`, `<<`, `>>`, `~`) are put in parentheses where Aurora
 DSQL would read them otherwise, so they keep MySQL's reading (`2 * 3 ^ 1` becomes
 `2 * (3 # 1)`). A chain of comparisons (`x = y < z`) or a `!` inside a larger expression
