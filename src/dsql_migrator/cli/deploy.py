@@ -30,11 +30,16 @@ _OPTIONS: dict[str, type] = {
     "ai": bool, "subnets": list, "alb-subnets": list,
 }
 
-# One side given on the command line replaces the other side in the config file.
+# The first options, given on the command line, replace the second ones in the config file.
 _EITHER_OR = (
     (("source",), ("vpc-id", "source-cidr", "source-port")),
+    (("vpc-id", "source-cidr"), ("source",)),
     (("certificate",), ("self-signed",)),
+    (("self-signed",), ("certificate",)),
 )
+
+# The options an empty value clears on a deployed stack; for any other one it is a mistake.
+_CLEARABLE = ("admin-email", "domain", "source-cidr")
 
 # The parameters that a flag stands for.
 _FLAG_PARAMETERS = {"public": ("AlbScheme", "EnableCognitoAuth"), "ai": ("EnableAiAssist",)}
@@ -184,6 +189,8 @@ def read_config(path: str) -> dict[str, Any]:
             data = tomllib.load(fh)
     except OSError as exc:
         raise UsageError(f"--config {path}: {exc.strerror or exc}.") from exc
+    except UnicodeDecodeError as exc:
+        raise UsageError(f"--config {path} has to be UTF-8 text.") from exc
     except tomllib.TOMLDecodeError as exc:
         raise UsageError(f"--config {path} is not valid TOML: {exc}.") from exc
     options: dict[str, Any] = {}
@@ -194,7 +201,7 @@ def read_config(path: str) -> dict[str, Any]:
             ):
                 raise UsageError(
                     f"{path}: set is a table of template parameters, such as [set] and then "
-                    "ContainerCpu = 4096."
+                    "ContainerCpu = 4096 and ContainerMemory = 8192."
                 )
             options["set"] = {
                 k: str(v).lower() if isinstance(v, bool) else str(v) for k, v in value.items()
@@ -244,7 +251,7 @@ def _without_aliases(options: Mapping[str, Any], target: str, where: str) -> dic
             if not value.isdecimal():
                 raise UsageError(f"{where}{parameter} has to be a number.")
             value = int(value)
-        if options.get(option) and options[option] != value:
+        if option in options and options[option] != value:
             raise UsageError(
                 f"{where}{parameter} and {option} say different things. Give one of them."
             )
@@ -262,11 +269,12 @@ def merge_options(
     first = _without_aliases(given, target, "--set ")
     second = _without_aliases(config, target, f"{config_name} [set] ")
     first_set, second_set = first.pop("set"), second.pop("set")
-    for sides in _EITHER_OR:
-        for one, other in (sides, sides[::-1]):
-            if any(first.get(o) for o in one):
-                for option in other:
-                    second.pop(option, None)
+    for one, other in _EITHER_OR:
+        if any(first.get(o) for o in one):
+            for option in other:
+                second.pop(option, None)
+    if first.get("source") or first.get("source-cidr"):  # the file's group is another source's
+        second_set.pop("SourceDbSecurityGroupId", None)
     for flag, parameters in _FLAG_PARAMETERS.items():
         if first.get(flag):
             for parameter in parameters:
@@ -277,6 +285,9 @@ def merge_options(
     origins = {o: f"{config_name} {o}" for o in second} | {o: f"--{o}" for o in first}
     origins |= {f"set.{p}": f"{config_name} [set]" for p in second_set}
     origins |= {f"set.{p}": "--set" for p in first_set}
+    for option, value in merged.items():
+        if value in ("", []) and option not in _CLEARABLE:
+            raise UsageError(f"{origins[option]} is empty. Give it a value, or leave it out.")
     fields: dict[str, Any] = {
         option.replace("-", "_"): tuple(value) if isinstance(value, list) else value
         for option, value in merged.items()

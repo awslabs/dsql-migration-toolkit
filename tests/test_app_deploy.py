@@ -131,6 +131,15 @@ class FakeAws:
         self.final: Optional[str] = None
         self.events: list[dict] = []
         self.buckets: set[str] = set()
+        self.findings: list[dict] = []  # what the validation of a change set found
+        self.pending = 0  # reads of the change set before it is made
+        self.offered = ["a", "b"]  # the zones that offer the host's instance type
+
+    @classmethod
+    def _with(cls, **attributes: Any) -> "FakeAws":
+        aws = cls()
+        vars(aws).update(attributes)
+        return aws
 
     def client(self, service: str, **kwargs: Any) -> "_Client":
         assert kwargs == {"region_name": REGION}
@@ -191,6 +200,11 @@ class FakeAws:
     def ec2_describe_subnets(self, Filters: list) -> dict:
         assert Filters == [{"Name": "vpc-id", "Values": ["vpc-1"]}]
         return {"Subnets": self.subnets}
+
+    def ec2_describe_instance_type_offerings(self, LocationType: str, Filters: list) -> dict:
+        assert LocationType == "availability-zone"
+        assert Filters == [{"Name": "instance-type", "Values": ["t3.large"]}]
+        return {"InstanceTypeOfferings": [{"Location": f"{REGION}{z}"} for z in self.offered]}
 
     def acm_describe_certificate(self, CertificateArn: str) -> dict:
         if CertificateArn not in self.certificates:
@@ -253,13 +267,16 @@ class FakeAws:
             assert kwargs["ChangeSetType"] == "CREATE"
             self.add_stack(name, "REVIEW_IN_PROGRESS", {})
         self.change_set = kwargs
-        return {"Id": "cs", "StackId": self.stacks[name]["StackId"]}
+        return {"Id": f"arn:cs/{kwargs['ChangeSetName']}", "StackId": self.stacks[name]["StackId"]}
 
     def cloudformation_describe_change_set(
         self, ChangeSetName: str, StackName: str, NextToken: str = ""
     ) -> dict:
         if not self.change_set or self.change_set["ChangeSetName"] != ChangeSetName:
             raise _error("ChangeSetNotFound")
+        if self.pending:
+            self.pending -= 1
+            return {"StackId": self._stack(StackName)["StackId"], "Status": "CREATE_IN_PROGRESS"}
         status, reason = self.change_status
         half = len(self.changes) // 2
         return {
@@ -267,6 +284,12 @@ class FakeAws:
             "Changes": self.changes[half:] if NextToken else self.changes[:half],
             **({} if NextToken else {"NextToken": "2"}),
         }
+
+    def cloudformation_describe_events(self, ChangeSetName: str, NextToken: str = "") -> dict:
+        assert self.change_set, "the events go with the change set"
+        assert ChangeSetName == f"arn:cs/{self.change_set['ChangeSetName']}"
+        return {"OperationEvents": self.findings} if NextToken else {
+            "OperationEvents": [{"EventType": "STACK_EVENT"}], "NextToken": "2"}
 
     def cloudformation_delete_change_set(self, ChangeSetName: str, StackName: str) -> dict:
         self.change_set = None
@@ -455,6 +478,8 @@ def test_first_deploy_finds_everything_from_the_cluster_and_the_source(aws: Fake
     assert "AlbScheme = internal  (the template's default)" in ask.text
     assert "--allow-cidr" in ask.text
     assert "+ LogGroup (AWS::Logs::LogGroup)" in ask.text
+    assert f"03:04:05  CREATE_COMPLETE              {NAME}" in ask.text  # the progress
+    assert f"status --stack-name {NAME} --region {REGION}" in ask.text
     assert ask.asked == [f"Apply this to {NAME}?"]
     assert "App URL: https://" in ask.text and "It is internal" in ask.text
     assert "start at Connect" in ask.text
@@ -532,7 +557,11 @@ def test_a_source_outside_rds(aws: FakeAws) -> None:
         ({**FIRST, "source": "db.example.com"}, "not an RDS endpoint"),
         ({**FIRST, "source": "x.proxy-1.eu-west-1.rds.amazonaws.com"}, "custom or proxy"),
         ({**FIRST, "self_signed": True}, "not both"),
-        ({**FIRST, "admin_email": "a@example.com"}, "needs --public"),
+        ({**FIRST, "admin_email": "a@example.com"}, "EnableCognitoAuth=true .or --public"),
+        ({**FIRST, "set": {"AlbScheme": "internet-facing"}}, "needs --allow-cidr"),
+        ({**FIRST, "set": {"ContainerCpu": "4096"}}, "ContainerMemory is 8192 to 30720"),
+        ({**FIRST, "set": {"ContainerMemory": "1500"}}, "ContainerMemory is 1024 to 4096"),
+        ({**FIRST, "source_port": 0}, "Give either --source"),
         ({**FIRST, "admin_email": "a"}, "not an email"),
         ({**FIRST, "allow_cidr": "10.0.0.1/8"}, "not an IPv4 range"),
         ({**FIRST, "allow_cidr": "::/0"}, "IPv6"),
@@ -546,6 +575,7 @@ def test_a_source_outside_rds(aws: FakeAws) -> None:
         ({**FIRST, "stack_name": "a" * 29}, "at most 28"),
         ({**FIRST, "stack_name": "dsql-cdc-x"}, "belong to the CDC stacks"),
         ({**FIRST, "stack_name": "mysql-dsql-cdc-x"}, "belong to the CDC stacks"),
+        ({**FIRST, "stack_name": "internal-x"}, "cannot start with internal-"),
         ({**FIRST, "stack_name": "1x"}, "not a CloudFormation stack name"),
         ({**FIRST, "certificate": f"arn:aws:acm:us-east-1:{ME}:certificate/x"}, "one in eu-west-1"),
     ],
@@ -752,6 +782,27 @@ def test_the_task_only_runs_in_zones_the_load_balancer_serves(aws: FakeAws) -> N
     assert aws.sent()["ServiceSubnetIds"] == "subnet-priv-b,subnet-priv-c"
 
 
+def test_the_task_only_runs_in_zones_with_fargate(
+    aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(app_deploy._FARGATE_ZONES, REGION, {"euw1-az2", "euw1-az3"})
+    aws.subnets += [_subnet("priv-c", "c", "nat-a")]
+    for subnet in aws.subnets:
+        subnet["AvailabilityZoneId"] = f"euw1-az{'abc'.index(subnet['AvailabilityZone'][-1]) + 1}"
+    _deploy(aws, Person(True), **FIRST)
+    assert aws.sent()["ServiceSubnetIds"] == "subnet-priv-b,subnet-priv-c"
+    with pytest.raises(UsageError, match="Fargate does not run .euw1-az1"):
+        _deploy(aws, Person(), **{**FIRST, "stack_name": "other"},
+                subnets=("subnet-priv-a", "subnet-priv-b"))
+
+
+def test_every_cpu_size_of_the_template_has_its_memory_sizes(aws: FakeAws) -> None:
+    template = app_deploy.load_template(app_deploy.APP_STACKS["fargate"])
+    sizes = [str(v) for v in template.parameters["ContainerCpu"]["AllowedValues"]]
+    assert list(app_deploy._FARGATE_MEMORY) == sizes
+    _deploy(aws, Person(True), **FIRST, set={"ContainerCpu": "4096", "ContainerMemory": "8192"})
+
+
 def test_subnets_without_egress_are_allowed_with_a_private_image(aws: FakeAws) -> None:
     ask = Person(True)
     _deploy(aws, ask, **FIRST, subnets=("subnet-db-a", "subnet-db-b"),
@@ -823,6 +874,7 @@ def test_a_self_signed_certificate_is_created_only_after_a_yes(aws: FakeAws) -> 
     assert "self-signed TEST certificate" in ask.asked[0] and "warn" in ask.asked[0]
     assert aws.sent()["CertificateArn"] == TEST_CERT
     assert "PRIVATE" not in ask.text
+    assert "self-signed, so the browser warns" in ask.text
 
 
 def test_no_to_the_certificate_question_creates_nothing(aws: FakeAws) -> None:
@@ -928,8 +980,13 @@ def test_a_domain_the_certificate_does_not_cover_is_noted(aws: FakeAws) -> None:
     _deploy(aws, ask, **FIRST, domain="App.Example.org")
     assert aws.sent()["AppDomainName"] == "app.example.org"
     assert "not app.example.org (--domain)" in ask.text
+    # Without a domain the address is the load balancer's, which no certificate covers.
+    ask = Person(True)
+    _deploy(FakeAws(), ask, **FIRST)
+    assert "covers *.example.com, but the app's address will be the load" in ask.text
     ask = Person(True)
     _deploy(FakeAws(), ask, **FIRST, domain="app.example.com")
+    assert "browsers will warn" not in ask.text
     assert "--domain" not in ask.text.split("Values:")[1].split("Note:")[-1]
 
 
@@ -972,6 +1029,38 @@ def test_a_refused_change_set_is_removed_and_explained(aws: FakeAws) -> None:
     assert aws.stacks == {} and aws.change_set is None
 
 
+def test_what_the_validation_found_is_read_before_it_is_removed(aws: FakeAws) -> None:
+    aws.change_status = ("FAILED", "Validation failed: use the DescribeEvents API")
+    aws.findings = [
+        {"LogicalResourceId": "CdcDeployRole", "ResourceType": "AWS::IAM::Role",
+         "ValidationStatus": "FAILED", "ValidationFailureMode": "FAIL",
+         "ValidationStatusReason": "it already exists"},
+        {"LogicalResourceId": "Quota", "ValidationStatus": "FAILED",
+         "ValidationFailureMode": "WARN", "ValidationStatusReason": "near"}]
+    with pytest.raises(DeployError) as caught:
+        _deploy(aws, Person(), **FIRST)
+    message = str(caught.value)
+    assert "CdcDeployRole (AWS::IAM::Role): it already exists" in message
+    assert "Use another --stack-name" in message and "Quota" not in message
+    assert aws.stacks == {} and aws.change_set is None
+    aws.errors["cloudformation", "describe_events"] = _error("AccessDenied")
+    with pytest.raises(DeployError, match="(?s)Validation failed.*Allow cloudformation:Describe"):
+        _deploy(aws, Person(), **FIRST)
+
+
+def test_a_change_set_still_being_made_is_waited_for(aws: FakeAws) -> None:
+    aws.pending = 2
+    ask = Person(True)
+    assert _deploy(aws, ask, **FIRST).created and "+ LogGroup" in ask.text
+
+
+def test_unreadable_outputs_do_not_fail_a_finished_deploy(aws: FakeAws) -> None:
+    aws.errors["cloudformation", "describe_stacks"] = [None, _error("ExpiredToken")]
+    ask = Person(True)
+    assert _deploy(aws, ask, **FIRST).created
+    assert "could not be read" in ask.text and f"status --stack-name {NAME}" in ask.text
+
+
 def test_a_leftover_is_named_and_does_not_hide_the_reason(aws: FakeAws) -> None:
     aws.errors["cloudformation", "delete_change_set"] = _error("AccessDenied")
     aws.errors["acm", "delete_certificate"] = _error("ResourceInUseException")
@@ -985,7 +1074,7 @@ def test_a_dry_run_applies_nothing_and_says_what_it_makes(aws: FakeAws) -> None:
     for ask in (Person(), _nobody()):
         result = _deploy(aws, ask, **_no_certificate(), dry_run=True)
         assert not result.created
-        assert "uploads the template to its own S3 bucket" in ask.text
+        assert "uploads the template to its own S3 bucket (created if this account has" in ask.text
         assert "a dry run creates no certificate" in ask.text
         assert "+ LogGroup" in ask.text
         assert aws.stacks == {} and aws.change_set is None
@@ -1082,6 +1171,7 @@ def _deployed(aws: FakeAws, name: str = NAME, status: str = "CREATE_COMPLETE", *
         "VpcId": "vpc-1", "AlbSubnetIds": "subnet-priv-a,subnet-priv-b",
         "ServiceSubnetIds": "subnet-priv-a,subnet-priv-b", "CertificateArn": CERT,
         "AlbScheme": "internal", "AssignPublicIp": "DISABLED", "ContainerCpu": "4096",
+        "ContainerMemory": "8192",
         "AllowedIngressCidr": "10.1.0.0/16", "DsqlClusterArn": DSQL_ARN,
         "SourceDbSecurityGroupId": "sg-2", "SourceDbCidr": "", "SourceDbPort": "3307",
         "EnableCognitoAuth": "false", "CognitoDomainPrefix": "", "CognitoAdminEmail": "",
@@ -1104,7 +1194,7 @@ def test_an_update_keeps_what_was_not_given_and_moves_the_image(aws: FakeAws) ->
     assert "MskEgressCidr = 0.0.0.0/0  (new in this version" in ask.text
     assert aws.last("create_change_set")["ChangeSetType"] == "UPDATE"
     assert f"ContainerImageUri = {_older()} -> {PUBLISHED}  (this checkout's version)" in ask.text
-    assert "interrupted" in ask.text
+    assert "interrupted" in ask.text and "OLDER" not in ask.text
     assert not result.created
     # Neither --dsql nor --source was needed.
     assert not aws.names("dsql", "rds", "ec2", "acm")
@@ -1227,6 +1317,52 @@ def test_an_update_keeps_a_source_group_that_is_still_attached(aws: FakeAws) -> 
         _deploy(aws, Person(), source="shop")
 
 
+def test_an_update_moves_the_source_between_a_group_and_a_range(aws: FakeAws) -> None:
+    _deployed(aws)
+    _deploy(aws, Person(True), source_cidr="10.9.0.0/24")
+    assert aws.sent()["SourceDbCidr"] == "10.9.0.0/24"
+    assert aws.sent()["SourceDbSecurityGroupId"] == ""  # the template prefers a group
+    aws = FakeAws()
+    _deployed(aws, SourceDbSecurityGroupId="", SourceDbCidr="10.9.0.0/24")
+    _deploy(aws, Person(True), source="shop")
+    assert aws.sent()["SourceDbSecurityGroupId"] == "sg-1" and aws.sent()["SourceDbCidr"] == ""
+
+
+def test_an_empty_value_clears_a_parameter(shell: FakeAws, capsys: pytest.CaptureFixture) -> None:
+    for option in (["--domain", ""], ["--set", "AppDomainName="]):
+        _deployed(shell, AppDomainName="old.example.com")
+        assert main(["deploy", *option, "--yes"]) == 0
+        assert shell.sent()["AppDomainName"] == ""
+        assert f"App URL: https://{NAME}-alb" in capsys.readouterr().out
+        shell.events.clear()
+    _deployed(shell, SourceDbCidr="10.9.0.0/24")
+    assert main(["deploy", "--set", "SourceDbCidr=", "--yes"]) == 0
+    assert shell.sent()["SourceDbCidr"] == "" and shell.sent()["SourceDbSecurityGroupId"] is ...
+    for option in (["--certificate", ""], ["--allow-cidr="], ["--subnets", ""], ["--source="]):
+        assert main(["deploy", *option, "--yes"]) == 2
+        assert "is empty" in capsys.readouterr().err
+
+
+def test_cognito_can_be_turned_on_for_an_internal_stack(aws: FakeAws) -> None:
+    _deployed(aws)
+    for options in ({"admin_email": "a@example.com"}, {"allow_cidr": "0.0.0.0/0"}):
+        with pytest.raises(UsageError, match="--set EnableCognitoAuth=true") as caught:
+            _deploy(aws, Person(), **options)
+        assert "--public" not in str(caught.value)  # its scheme cannot change
+    ask = Person(True)
+    _deploy(aws, ask, admin_email="a@example.com", set={"EnableCognitoAuth": "true"})
+    assert "Sign in as a@example.com" in ask.text
+    aws.stacks[NAME]["StackStatus"] = "UPDATE_COMPLETE"
+    ask = Person(True)
+    _deploy(aws, ask)
+    assert "Sign in as" not in ask.text  # nothing was emailed this time
+
+
+def test_ai_turns_on_bedrock_in_the_stacks_region(aws: FakeAws) -> None:
+    _deploy(aws, Person(True), **FIRST, ai=True)
+    assert aws.sent()["EnableAiAssist"] == "true" and aws.sent()["BedrockRegion"] == REGION
+
+
 def test_an_update_of_the_subnets(aws: FakeAws) -> None:
     _deployed(aws)
     aws.subnets += [_subnet("app-a", "a", "nat-a"), _subnet("app-b", "b", "nat-b")]
@@ -1320,6 +1456,34 @@ def test_an_ec2_update_prints_the_port_forward_and_what_it_does_not_do(aws: Fake
     ask = Person(True)
     _deploy(aws, ask, target="ec2")
     assert FORWARD in ask.text and "first boot only" in ask.text
+    assert "4 minutes" not in ask.text
+    aws.change_status = ("FAILED", "No updates are to be performed.")
+    ask = Person()
+    _deploy(aws, ask, target="ec2")
+    assert "first boot only" in ask.text
+
+
+def test_an_update_that_replaces_the_host_says_it_installs_again(aws: FakeAws) -> None:
+    _host(aws)
+    aws.changes = [_change("Modify", "AppHost", "AWS::EC2::Instance", "True")]
+    ask = Person(True)
+    _deploy(aws, ask, target="ec2")
+    assert "installs the app again, from main as it is now" in ask.text
+    assert "first boot only" not in ask.text and "allow about 4 minutes" in ask.text
+
+
+def test_a_host_goes_only_where_its_instance_type_is_offered(aws: FakeAws) -> None:
+    options = {"target": "ec2", "dsql": DSQL_ARN, "source": "shop"}
+    aws.offered = ["b"]
+    _deploy(aws, Person(True), **options)
+    assert aws.sent()["HostSubnetId"] == "subnet-priv-b"
+    with pytest.raises(UsageError, match="cannot run in subnet-priv-a.*t3.large is not offered"):
+        _deploy(FakeAws._with(offered=["b"]), Person(), **options, subnets=("subnet-priv-a",))
+    aws = FakeAws()
+    aws.errors["ec2", "describe_instance_type_offerings"] = _error("UnauthorizedOperation")
+    ask = Person(True)
+    _deploy(aws, ask, **options)
+    assert "offers t3.large is not checked" in ask.text
 
 
 @pytest.mark.parametrize(
@@ -1375,7 +1539,7 @@ def test_status(aws: FakeAws) -> None:
 
 
 def test_status_of_a_wrong_name(aws: FakeAws) -> None:
-    with pytest.raises(DeployError, match="No stack .* is named mysql-dsql-migrator"):
+    with pytest.raises(DeployError, match=f"No stack .* is {HOST}.* is named mysql-dsql-migrator"):
         _status(aws)
     aws.add_stack(NAME, "CREATE_COMPLETE", {})
     with pytest.raises(DeployError, match="not an app stack"):
@@ -1431,6 +1595,30 @@ def test_destroy_refuses_while_cdc_infrastructure_exists(aws: FakeAws, name: str
     assert "delete_stack" not in aws.names()
     aws.stacks[name]["StackStatus"] = "DELETE_COMPLETE"
     _destroy(aws, _nobody(), yes=True)
+
+
+def test_destroy_of_a_rolled_back_stack_does_not_point_at_another_apps_cdc(aws: FakeAws) -> None:
+    _deployed(aws, status="ROLLBACK_COMPLETE")
+    aws.add_stack("dsql-cdc-other", "CREATE_COMPLETE", {})
+    with pytest.raises(DeployError, match=f"delete-stack --stack-name {NAME}") as caught:
+        _destroy(aws, _nobody(), yes=True)
+    assert "leave it alone" in str(caught.value)
+    assert "Delete all CDC" not in str(caught.value) and "delete_stack" not in aws.names()
+
+
+def test_destroy_of_a_change_set_never_applied_says_so(aws: FakeAws) -> None:
+    for parameters in ({}, {"DsqlClusterArn": "x"}):
+        aws.add_stack(NAME, "REVIEW_IN_PROGRESS", parameters)
+        with pytest.raises(DeployError, match="never applied.*aws cloudformation delete-stack"):
+            _destroy(aws, _nobody(), yes=True)
+
+
+@pytest.mark.parametrize("error", [ConnectionError("reset"), KeyboardInterrupt()])
+def test_an_unanswered_delete_says_it_is_not_known(aws: FakeAws, error: BaseException) -> None:
+    _deployed(aws)
+    aws.errors["cloudformation", "delete_stack"] = error
+    with pytest.raises(DeployError, match="not known whether the delete started"):
+        _destroy(aws, _nobody(), yes=True)
 
 
 def test_destroy_stops_when_it_cannot_tell(aws: FakeAws) -> None:
@@ -1493,17 +1681,56 @@ def test_exit_codes(shell: FakeAws, capsys: pytest.CaptureFixture) -> None:
     assert main([*ARGS, "--yes"]) == 0
 
 
+def test_yes_on_a_terminal_asks_nothing(shell: FakeAws, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_Tty, "isatty", lambda self: True)
+    monkeypatch.setattr("builtins.input", lambda text: pytest.fail(f"asked: {text}"))
+    assert cli.Terminal().interactive
+    _two_kinds(shell)
+    assert main([*ARGS, "--yes"]) == 2  # it would have asked which subnets
+    del shell.subnets[-2:]
+    assert main([*ARGS, "--yes"]) == 0
+    _deployed(shell)
+    assert main(["destroy", "--yes"]) == 0
+
+
+def test_ctrl_c_exits_1(shell: FakeAws, capsys: pytest.CaptureFixture) -> None:
+    shell.errors["dsql", "get_cluster"] = KeyboardInterrupt()
+    assert main([*ARGS, "--yes"]) == 1
+    assert "nothing was applied" in capsys.readouterr().err
+
+
+def test_the_profile_reaches_the_session(
+    shell: FakeAws, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[Optional[str]] = []
+    monkeypatch.setattr(cli, "_session", lambda profile: seen.append(profile) or shell)
+    (tmp_path / "c.toml").write_text("profile = 'file'\n")
+    main([*ARGS, "--profile", "p", "--dry-run"])
+    main([*ARGS, "--config", "c.toml", "--dry-run"])
+    main(["status", "--profile", "p"])
+    main(["destroy", "--profile", "p", "--yes"])
+    assert seen == ["p", "file", "p", "p"]
+
+
+def test_an_error_in_the_files_set_table_names_the_file(
+    shell: FakeAws, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    (tmp_path / "c.toml").write_text("[set]\nNope = 1\n")
+    assert main([*ARGS, "--config", "c.toml", "--yes"]) == 2
+    assert "c.toml [set]: cloudformation.yaml has no parameter Nope" in capsys.readouterr().err
+
+
 def test_a_first_deploy_writes_deploy_toml_once(
     shell: FakeAws, tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
     assert main([*ARGS, "--dry-run"]) == 0
     path = tmp_path / "deploy.toml"
     assert not path.exists()
-    assert main([*ARGS, "--set", "ContainerCpu=1024", "--yes"]) == 0
+    assert main([*ARGS, "--set", "ContainerCpu=256", "--yes"]) == 0
     assert "deploy --config deploy.toml" in capsys.readouterr().out
     config = cli.read_config(str(path))
     assert config["dsql"] == DSQL_ARN and config["source"] == "shop"
-    assert config["set"] == {"ContainerCpu": "1024"} and config["allow-cidr"] == "172.31.0.0/16"
+    assert config["set"] == {"ContainerCpu": "256"} and config["allow-cidr"] == "172.31.0.0/16"
     # It is not read by itself, and never written over.
     path.write_text("dsql = 'mine'\n")
     shell.stacks.clear()
@@ -1531,12 +1758,12 @@ def test_deploy_toml_is_git_ignored() -> None:
         ("nope = 1", "unknown option nope"), ("yes = true", "unknown option yes"),
         ("public = 1", "public has to be true or false"), ("source-port = true", "a number"),
         ("target = 'x'", "fargate or ec2"), ("set = 1", "set is a table"), ("x", "not valid TOML"),
-        ("subnets = [1]", "a list of subnet IDs"),
+        ("subnets = [1]", "a list of subnet IDs"), ("domain = '\xff'", "has to be UTF-8"),
     ],
 )
 def test_config_errors(tmp_path: Path, text: str, error: str) -> None:
     path = tmp_path / "c.toml"
-    path.write_text(text)
+    path.write_bytes(text.encode("latin-1"))
     with pytest.raises(UsageError, match=error):
         cli.read_config(str(path))
     with pytest.raises(UsageError, match="No such file"):
@@ -1557,6 +1784,24 @@ def test_the_command_line_beats_the_config_file() -> None:
     assert request.set == {"ContainerCpu": "1024", "AppPort": "1", "AlbScheme": "internal"}
     assert request.origin("region") == "c.toml region" and request.origin("domain") == "--domain"
     assert request.origins["set.AppPort"] == "c.toml [set]"
+
+
+def test_a_flag_beats_the_files_set_and_a_source_its_files_group() -> None:
+    config = {"source": "shop", "set": {"EnableAiAssist": "false", "AlbScheme": "internal",
+                                        "SourceDbSecurityGroupId": "sg-file"}}
+    request = cli.merge_options({"ai": True, "public": True}, config)
+    assert request.set == {"SourceDbSecurityGroupId": "sg-file"} and request.ai and request.public
+    for given in ({"source": "other"}, {"source-cidr": "10.9.0.0/24"}):
+        assert "SourceDbSecurityGroupId" not in cli.merge_options(given, config).set
+    # A port alone does not replace the file's source: the engine says --source finds it.
+    request = cli.merge_options({"source-port": 3307}, config)
+    assert (request.source, request.source_port) == ("shop", 3307)
+
+
+def test_a_cluster_endpoint_is_not_looked_up_as_an_instance(aws: FakeAws) -> None:
+    _deploy(aws, Person(True), **{
+        **FIRST, "source": "aurora.cluster-x.eu-west-1.rds.amazonaws.com"})
+    assert "describe_db_instances" not in aws.names()
 
 
 def test_set_of_a_parameter_with_its_own_option_is_that_option() -> None:
