@@ -1368,8 +1368,12 @@ class PrerequisiteChecker:
         overlay_columns: Optional[Mapping[str, Iterable[str]]] = None,
         lob_limit_types: Optional[Mapping[str, Mapping[str, str]]] = None,
         cdc_stack_started: bool = False,
+        applied_ddls: Optional[Mapping[str, str]] = None,
     ) -> PrerequisiteReport:
         """Run all checks for ``request.mode`` over the resolved ``tables``.
+
+        ``applied_ddls`` (optional, table name -> its applied target DDL, PostgreSQL CDC only):
+        what the column-replicable row judges each column's NULL rule on the target by.
 
         ``cdc_stack_started`` (G25, PostgreSQL CDC only): the CDC stack's connectors were
         started before, as the caller's stack-phase cache reads it. Its publication/slot row
@@ -1627,6 +1631,7 @@ class PrerequisiteChecker:
                             pending_tables=request.cdc_pending_tables,
                             excluded_columns=exclusions,
                             cdc_stack_started=cdc_stack_started,
+                            applied_ddls=applied_ddls,
                         )
                     )
             # MySQL's binlog/GTID rows are NOT listed for a PostgreSQL source, in either

@@ -528,9 +528,9 @@ The **CDC** column says where CDC differs from Full Load. Evaluation reports the
 as `CDC_UNCARRYABLE_COLUMN`; they matter only when you replicate with CDC:
 
 - *Arrives NULL*: the column is missing from CDC's change events, so a row CDC inserts
-  gets NULL (or the column's default) and an update leaves the old value. For a `NOT NULL`
-  column with no default those changes fail instead; the `CDC_UNCARRYABLE_COLUMN` item
-  says how.
+  gets NULL (or the column's default) and an update leaves the old value. If the column is
+  `NOT NULL` on Aurora DSQL with no default (in the target DDL, or through its domain or a
+  domain under it), those changes fail instead; the `CDC_UNCARRYABLE_COLUMN` item says how.
 - *Dead-lettered*: every change that sets the column is dead-lettered and does not reach
   the target.
 - *Arrives altered*: CDC writes a different value than Full Load does.

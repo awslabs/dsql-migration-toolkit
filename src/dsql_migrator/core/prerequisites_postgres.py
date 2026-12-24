@@ -371,6 +371,8 @@ def uncarryable_columns_of(table: TableDef) -> "list[UncarryableCdcColumn]":
                     nullable=False if column.not_null_not_valid else column.nullable,
                     in_event=is_array and base == "bit",
                     target_nullable=True if column.not_null_not_valid else None,
+                    # Its type on the target is still its domain (the converter keeps it).
+                    domain_not_null=column.domain_not_null,
                 )
             )
     return found
@@ -435,6 +437,11 @@ class UncarryableCdcColumn:
     # NULL added NOT VALID is NOT NULL on the source (Debezium marks the field required) but
     # the column is created without NOT NULL on Aurora DSQL (G167). None: as ``nullable``.
     target_nullable: Optional[bool] = None
+    # The column's type on the target is still a PostgreSQL domain that is NOT NULL, or is
+    # built on one that is (``ColumnDef.domain_not_null``, as the exclusion rule B5 judges
+    # it): the domain refuses the NULL a column left out of the change event gets, whatever
+    # ``nullable`` (one level, Debezium's view) and ``target_nullable`` say.
+    domain_not_null: bool = False
 
 
 @dataclass(frozen=True)
@@ -1360,8 +1367,15 @@ def check_columns_replicable(
     *,
     excluded: "Iterable[str]" = (),
     key_columns: "Iterable[str]" = (),
+    applied_ddl: str = "",
 ) -> Optional[PrerequisiteResult]:
     """WARN when a column's type cannot survive the CDC hop, NAMING each column and type.
+
+    Whether the target refuses a column left out of the change event is the TARGET's NULL
+    rule: ``applied_ddl``, the table's applied target DDL, where it names the column (an
+    explicit NOT NULL or key, or a type that is still one of the column's NOT NULL domains),
+    else the inventory's -- the source's NOT NULL, and a NOT NULL anywhere in its domain's
+    chain, whose type the converter keeps.
 
     One level below :func:`check_table_replicable`: the table publishes fine, but
     :func:`classify_uncarryable_cdc_column` found a column whose PostgreSQL type a Debezium
@@ -1439,8 +1453,17 @@ def check_columns_replicable(
     # The probe reads the SOURCE's NOT NULL; a NOT NULL added NOT VALID is created without
     # it on the target (G167), so what an insert there does is judged by the target's.
     unvalidated = {c.name for c in table.columns if c.not_null_not_valid}
+    by_name = {c.name: c for c in table.columns}
+    applied = _applied_null_rules(by_name, applied_ddl)
     found = [
-        replace(c, target_nullable=True) if c.column in unvalidated else c
+        replace(c, target_nullable=not applied[c.column][0],
+                domain_not_null=applied[c.column][1])
+        if c.column in applied
+        else replace(
+            c,
+            target_nullable=True if c.column in unvalidated else c.target_nullable,
+            domain_not_null=bool(getattr(by_name.get(c.column), "domain_not_null", False)),
+        )
         for c in (per_table.get(table.name) or ())
         if c.column not in skip
     ]
@@ -1511,8 +1534,36 @@ def target_defaulted_columns(table: TableDef) -> "set[str]":
     }
 
 
+def _applied_null_rules(
+    columns: "Mapping[str, ColumnDef]", applied_ddl: str
+) -> "dict[str, tuple[bool, bool]]":
+    """``{column: (NOT NULL in the DDL, a NOT NULL domain)}`` for each column ``applied_ddl``
+    (an applied target CREATE TABLE) names: an explicit NOT NULL or key, and whether its type
+    there is still one of its NOT NULL domains (``column_exclusion.not_null_domain_blocks``,
+    the exclusion rule B5's reading). ``{}`` without a DDL or for one this cannot read. Pure."""
+    if not applied_ddl:
+        return {}
+    from dsql_migrator.core.column_exclusion import not_null_domain_blocks
+    from dsql_migrator.core.converter import parse_target_column_texts, parse_target_primary_key
+
+    parsed = parse_target_column_texts(applied_ddl)
+    if parsed is None:
+        return {}
+    key = parse_target_primary_key(applied_ddl, for_exclusion=True)
+    return {
+        column.name: (
+            column.rejects_null(key),
+            not_null_domain_blocks(columns.get(column.name), column.type),
+        )
+        for column in parsed.columns
+    }
+
+
 def _target_not_null(column: UncarryableCdcColumn) -> bool:
-    """Whether the TARGET column is NOT NULL (``target_nullable``, else the source's rule)."""
+    """Whether the TARGET column is NOT NULL: its NOT NULL domain, else ``target_nullable``,
+    else the source's rule."""
+    if column.domain_not_null:
+        return True
     nullable = column.nullable if column.target_nullable is None else column.target_nullable
     return nullable is False
 
@@ -1714,9 +1765,18 @@ def uncarryable_column_texts(
         if any(c.declared_type.startswith("numeric[") for c in fatal)
         else ""
     )
+    # A domain's NOT NULL is not in the DDL to drop: the column's type has to change.
+    by_domain = [c for c in refused if c.domain_not_null]
     not_null_route = (
-        "drop the NOT NULL from the target DDL in Schema Conversion before applying (the "
-        "column then lands NULL, as on a nullable one), "
+        "drop the NOT NULL from the target DDL in Schema Conversion before applying"
+        + (
+            f", and change the type of {_names([c.column for c in by_domain])} there too, "
+            f"because {'its domain is' if len(by_domain) == 1 else 'their domains are'} "
+            "NOT NULL"
+            if by_domain
+            else ""
+        )
+        + " (the column then lands NULL, as on a nullable one), "
         if refused
         else ""
     )
@@ -2315,8 +2375,12 @@ def check_postgres_cdc_prerequisites(
     excluded_columns: "Optional[Mapping[str, Iterable[str]]]" = None,
     pending_tables: Sequence[str] = (),
     cdc_stack_started: bool = False,
+    applied_ddls: "Optional[Mapping[str, str]]" = None,
 ) -> list[PrerequisiteResult]:
     """Run all PostgreSQL CDC readiness checks (global + per-table REPLICA IDENTITY).
+
+    ``applied_ddls`` (table -> its applied target DDL) is what :func:`check_columns_replicable`
+    judges the target's NULL rule by.
 
     ``provisions_replication`` defaults True -- "this run creates the objects itself" --
     so every existing caller and the whole Full-load-+-CDC path is unchanged and the
@@ -2358,7 +2422,8 @@ def check_postgres_cdc_prerequisites(
         results.append(check_replica_identity(table, facts))
         _columns = check_columns_replicable(
             table, facts, excluded=(excluded_columns or {}).get(table.name, ()),
-            key_columns=_keys.get(table.name) or ())
+            key_columns=_keys.get(table.name) or (),
+            applied_ddl=(applied_ddls or {}).get(table.name) or "")
         if _columns is not None:
             results.append(_columns)
         _covers = check_replica_identity_covers_key(
