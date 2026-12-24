@@ -67,11 +67,19 @@ uv run dsql-migration-toolkit ui
 `http://127.0.0.1:8080`을 열고 **Connect**부터 시작하세요(옵션은
 [§1.2](docs/manual/ko/01-setup.md#12-로컬에서-실행)).
 
-내 AWS 계정에 배포하려면(v0.1.603 이상, EC2는 `--target ec2` 추가) 명령 하나면 됩니다. VPC, 서브넷,
-포트를 찾아 만들 것을 보여 준 다음 확인을 받습니다.
+내 AWS 계정에 배포하려면(v0.1.603 이상) 실행할 곳을 고르세요. 두 명령 모두 VPC, 서브넷, 포트를 찾아
+만들 것을 보여 준 다음 확인을 받습니다.
+
+**ECS Fargate** (기본값, 실제 마이그레이션에 권장):
 
 ```bash
 uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
+```
+
+**단일 EC2 호스트** (계정에서 컨테이너/ECR이나 Lambda를 쓸 수 없을 때만):
+
+```bash
+uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
 ```
 
 ## 사전 요구사항

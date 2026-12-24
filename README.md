@@ -67,11 +67,19 @@ uv run dsql-migration-toolkit ui
 Open `http://127.0.0.1:8080` and start from **Connect**
 ([§1.2](docs/manual/en/01-setup.md#12-run-the-tool-locally) has the options).
 
-To deploy it in your AWS account instead (v0.1.603 or later; add `--target ec2` for EC2), one
-command finds the VPC, subnets and ports, shows what it will create, and asks first:
+To deploy it in your AWS account instead (v0.1.603 or later), pick where it runs. Either command
+finds the VPC, subnets and ports, shows what it will create, and asks first.
+
+**ECS Fargate** (the default, recommended for real migrations):
 
 ```bash
 uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>"
+```
+
+**A single EC2 host** (only if your account cannot use containers/ECR or Lambda):
+
+```bash
+uv run dsql-migration-toolkit deploy --target ec2 --dsql "<cluster ARN>" --source "<RDS identifier>"
 ```
 
 ## Prerequisites

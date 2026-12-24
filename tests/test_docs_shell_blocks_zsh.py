@@ -84,9 +84,9 @@ def _paste(tmp_path: Path, block: str, shell: str) -> list[list[str]]:
 
 
 def test_the_docs_have_shell_blocks_to_check() -> None:
-    # The glob still finds the docs: READMEs (2 each), the manual's setup and performance pages
+    # The glob still finds the docs: READMEs (3 each), the manual's setup and performance pages
     # (2 + 1 per language), the scripts README (5 per language) and the sink README (1).
-    assert len(_blocks()) == 26, [doc for doc, _ in _blocks()]
+    assert len(_blocks()) == 29, [doc for doc, _ in _blocks()]
 
 
 @pytest.mark.skipif(

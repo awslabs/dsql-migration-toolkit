@@ -82,8 +82,10 @@ def _spans(text: str) -> list[tuple[str, str]]:
 @pytest.mark.parametrize("name", _GUIDES + _READMES)
 def test_every_command_shown_parses(name: str, capsys: pytest.CaptureFixture[str]) -> None:
     commands = _commands(_text(name))
-    # Guide: each of the three commands, and both targets. README: the one deploy command.
+    # Guide: each of the three commands, and both targets. README: deploy, once per target.
     assert {c[0] for c in commands} == (set(_COMMANDS) if name in _GUIDES else {"deploy"})
+    if name in _READMES:  # a command that does not say its target reads as either one
+        assert ["--target" in c for c in commands] == [False, True], name
     for arguments in commands:
         try:
             build_parser().parse_args(arguments)
@@ -95,7 +97,8 @@ def test_every_command_shown_parses(name: str, capsys: pytest.CaptureFixture[str
 def test_every_option_named_in_the_text_exists(name: str) -> None:
     anywhere = set().union(*map(_options, _COMMANDS)) | _AWS_OPTIONS
     spans = _spans(_text(name))
-    assert len(spans) >= (30 if name in _GUIDES else 1), (name, len(spans))
+    # The READMEs name their options in the commands only (parsed above).
+    assert len(spans) >= (30 if name in _GUIDES else 0), (name, len(spans))
     for command, span in spans:
         known = _options(command) if command else anywhere
         unknown = set(_OPTION.findall(span)) - known

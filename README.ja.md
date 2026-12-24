@@ -67,11 +67,19 @@ uv run dsql-migration-toolkit ui
 `http://127.0.0.1:8080` を開き、**Connect** から始めてください（オプションは
 [§1.2](docs/manual/ja/01-setup.md#12-ツールをローカルで実行する)）。
 
-ご自身の AWS アカウントにデプロイするには（v0.1.603 以降、EC2 は `--target ec2` を追加）、コマンド 1 つで済みます。
-VPC、サブネット、ポートを見つけ、作成するものを表示してから確認を求めます。
+ご自身の AWS アカウントにデプロイするには（v0.1.603 以降）、実行する場所を選びます。どちらのコマンドも VPC、
+サブネット、ポートを見つけ、作成するものを表示してから確認を求めます。
+
+**ECS Fargate**（デフォルト、実際の移行に推奨）:
 
 ```bash
 uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<RDS 識別子>"
+```
+
+**単一の EC2 ホスト**（アカウントでコンテナ/ECR や Lambda を使えない場合のみ）:
+
+```bash
+uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>" --source "<RDS 識別子>"
 ```
 
 ## 前提条件
