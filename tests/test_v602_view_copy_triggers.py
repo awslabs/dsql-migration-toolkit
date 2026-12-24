@@ -38,6 +38,7 @@ from dsql_migrator.ui.trigger_notices import (
     folded_view_copies,
     keep_view_copies,
     read_triggers_with_views,
+    trigger_log_detail,
 )
 
 from tests import test_g25_docs as _docs
@@ -160,7 +161,9 @@ def test_a_view_s_replace_lists_the_trigger_on_the_copy(screen, known):
     asyncio.run(s.apply_object(_OWN))
     assert s.reads == [[_OWN, _COPY]]
     detail = _replace._detail(s.ui)
-    assert "v_ii on shop.v_orders" in detail and detail.endswith(_ON)
+    # The copy is a view too, never "these tables".
+    assert "It also drops the triggers on these views: v_ii on shop.v_orders." in detail
+    assert detail.endswith(_ON)
 
 
 def test_the_replace_or_skip_choice_lists_the_trigger_on_the_copy(screen):
@@ -219,6 +222,34 @@ def test_the_resolver_gives_the_copy_beside_its_view():
         lambda names: {_V_COPY: (_on(_V_COPY, relkind="r"),)}, [_A], views) == {}
 
 
+# Two source views whose names differ only in case, over different tables: one shared copy.
+_TWINS = {
+    "app.V_a": 'CREATE VIEW app."V_a" AS SELECT id FROM app.b',
+    "app.v_A": 'CREATE VIEW app."v_A" AS SELECT id FROM app.a',
+}
+
+
+def test_a_copy_two_views_share_goes_with_a_drop_of_either():
+    # FAILS WITHOUT THE FIX: the copy was tied to the first view only.
+    views = ViewsDroppedWith(_TWINS, exclude=[_A, "app.b"])
+    assert views(["app.b"]) == ["app.V_a", _V_COPY]
+    assert views([_A]) == ["app.v_A", _V_COPY]
+    assert sorted(views([_A, "app.b"])) == ["app.V_a", "app.v_A", _V_COPY]
+    assert views.names().count(_V_COPY) == 1
+    found = {_V_COPY: (_on(_V_COPY),)}
+    assert read_triggers_with_views(lambda _names: found, [_A], views) == found
+
+
+def test_the_start_dialog_names_the_view_that_is_dropped_for_a_shared_copy(monkeypatch):
+    # FAILS WITHOUT THE FIX: app.v_a's trigger was not listed for a drop of app.a.
+    on_copy = _on(_V_COPY)
+    ctx = _k1._open_with_views(monkeypatch, _TWINS, triggers=[on_copy], rows=(_A,))
+    (radio,) = ctx.ui.radios
+    radio.pick("drop")
+    assert '(app."v_A" for app.v_a).' in ctx.ui.visible()
+    assert ctx.ui.visible_codes() == [("sql", f"{on_copy.definition};")]
+
+
 def test_the_start_dialog_lists_the_trigger_on_the_copy(monkeypatch):
     # FAILS WITHOUT THE FIX: app.v_a was never read.
     on_copy = _on(_V_COPY)
@@ -232,18 +263,23 @@ def test_the_start_dialog_lists_the_trigger_on_the_copy(monkeypatch):
     assert ctx.ui.visible_codes() == [("sql", f"{on_copy.definition};")]
 
 
-def test_change_and_reload_lists_the_trigger_on_the_copy(monkeypatch):
+@pytest.mark.parametrize("first", [
+    {},
+    # Another view shares that copy and reads another table: the dropped one is named.
+    {"shop.V_U": 'CREATE VIEW shop."V_U" AS SELECT id FROM shop.other'},
+])
+def test_change_and_reload_lists_the_trigger_on_the_copy(monkeypatch, first):
     # FAILS WITHOUT THE FIX: the popup never asked for shop.v_u.
     on_copy = _on("shop.v_u")
     p = _reload_popup._popup(monkeypatch, triggers={"shop.v_u": (on_copy,)}, open_reload=False)
     base = p.ctx.inputs_fn()
-    ddls = {"shop.V_u": 'CREATE VIEW shop."V_u" AS SELECT id FROM shop.u'}
-    held = {"inputs": dataclasses.replace(base, view_ddls=ddls, source_views=("shop.V_u",))}
+    ddls = {**first, "shop.V_u": 'CREATE VIEW shop."V_u" AS SELECT id FROM shop.u'}
+    held = {"inputs": dataclasses.replace(base, view_ddls=ddls, source_views=tuple(ddls))}
     p.ctx.inputs_fn = lambda: held["inputs"]
     dlg.open_exclusion_dialog(p.ui, p.ctx)
     p.ui.click("Change & reload")
     _reload_popup._land(p.ui)
-    assert [names for _session, names in p.reads] == [NAMES + ["shop.V_u", "shop.v_u"]]
+    assert [names for _session, names in p.reads] == [NAMES + [*ddls, "shop.v_u"]]
     mark = len(p.ui.texts)
     p.ui.type_text(_reload_popup._ADD_U)
     shown = "\n".join(p.ui.texts[mark:])
@@ -251,8 +287,8 @@ def test_change_and_reload_lists_the_trigger_on_the_copy(monkeypatch):
     assert '(shop."V_u" for shop.v_u).' in shown
     # A source view shop.v_u that Schema Conversion does not convert is still the source's.
     held["inputs"] = dataclasses.replace(
-        held["inputs"], source_views=("shop.V_u", "shop.v_u"))
-    assert dlg._reload_view_drops(held["inputs"]).names() == ["shop.V_u"]
+        held["inputs"], source_views=(*ddls, "shop.v_u"))
+    assert dlg._reload_view_drops(held["inputs"]).names() == list(ddls)
 
 
 def test_the_screen_hands_its_dialogs_every_view_of_the_source(monkeypatch):
@@ -291,7 +327,23 @@ def test_the_job_line_names_the_trigger_on_the_copy(monkeypatch):
     events, reads = _line(monkeypatch, [_on(_V_COPY)])
     assert reads == [["app.orders", _V, _V_COPY]]
     ((_action, kw),) = events
-    assert "v_ii on app.v_a" in kw["detail"]
+    # FAILS WITHOUT THE FIX: only "Re-create it after the load", on a view that is gone.
+    assert kw["detail"].endswith(
+        "v_ii on app.v_a. Re-create it after the load. A view's lower-case copy, which an "
+        "earlier version left, is not re-created: create its trigger on the view's own name "
+        '(app."V_a" for app.v_a).'
+    )
+    # A trigger on the view itself: the line is unchanged.
+    ((_action, kw),) = _line(monkeypatch, [_on(_V)])[0]
+    assert kw["detail"].endswith("v_ii on app.V_a. Re-create it after the load.")
+
+
+def test_the_job_line_caps_the_copies_it_names():
+    copies = {f"app.v_{i}": f"app.V_{i}" for i in range(8)}
+    detail = trigger_log_detail([], writer="load", cdc_migration=False,
+                                dropped_on_views=[_on(name) for name in copies],
+                                view_copies=copies)
+    assert 'app."V_5" for app.v_5 and 2 more).' in detail and 'app."V_6"' not in detail
 
 
 def test_the_job_line_leaves_out_a_table_a_source_view_and_a_migrated_table(monkeypatch):

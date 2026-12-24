@@ -1668,7 +1668,7 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
                 )
                 _render_dropped_triggers(
                     ui, ctx, held["triggers"], tables, dropped_views,
-                    view_copies=view_drops.copies() if dropped_views else None,
+                    view_copies=view_drops.copies(dropped_views) if dropped_views else None,
                 )
             label = (f"Drop & reload {tables[0]}" if len(tables) == 1
                      else f"Drop & reload {len(tables)} tables" if tables else "Save")

@@ -6492,6 +6492,7 @@ def _log_full_load_triggers(
             cdc_migration=bool(getattr(inputs, "is_cdc_migration", False)),
             dropped=dropped,
             dropped_on_views=[trigger for view in views for trigger in found.get(view, ())],
+            view_copies=copies,
         )
     except Exception as exc:  # noqa: BLE001 - a warning only: the run goes on without it
         _LOGGER.warning(

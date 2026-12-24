@@ -170,12 +170,15 @@ def keep_view_copies(
     return kept
 
 
-def _copy_definition_sentence(
-    triggers: Iterable[TargetTrigger], view_copies: "Optional[Mapping[str, str]]"
+def _copy_names_text(
+    triggers: Iterable[TargetTrigger],
+    view_copies: "Optional[Mapping[str, str]]",
+    *,
+    shown: int = _NAMES_SHOWN,
 ) -> str:
-    """What a list of definitions adds when one of ``triggers`` is on a view's lower-case
-    copy (``view_copies``: ``{copy: view}``): its CREATE TRIGGER names a relation nothing
-    re-creates. ``""`` otherwise. Starts with a space."""
+    """``app."V_a" for app.v_a, …``: the view's own name for each lower-case copy
+    (``view_copies``: ``{copy: view}``) one of ``triggers`` is on, at most ``shown`` of them;
+    ``""`` when none is."""
     copies = view_copies or {}
     pairs = []
     for copy in dict.fromkeys(trigger.qualified_table for trigger in triggers):
@@ -183,10 +186,19 @@ def _copy_definition_sentence(
         if stored is not None:
             own = ".".join(pg_quote_if_needed(part) for part in stored)
             pairs.append(f"{own} for {copy}")
-    if not pairs:
+    more = len(pairs) - shown
+    return ", ".join(pairs[:shown]) + (f" and {more} more" if more > 0 else "")
+
+
+def _copy_definition_sentence(
+    triggers: Iterable[TargetTrigger], view_copies: "Optional[Mapping[str, str]]"
+) -> str:
+    """What a list of definitions adds when one of ``triggers`` is on a view's lower-case
+    copy (``view_copies``: ``{copy: view}``): its CREATE TRIGGER names a relation nothing
+    re-creates. ``""`` otherwise. Starts with a space."""
+    listed = _copy_names_text(triggers, view_copies)
+    if not listed:
         return ""
-    more = len(pairs) - _NAMES_SHOWN
-    listed = ", ".join(pairs[:_NAMES_SHOWN]) + (f" and {more} more" if more > 0 else "")
     return (
         " A definition on a view's lower-case copy, which an earlier version left, does not "
         "run as it is, because nothing re-creates the copy: after ON, write the view's own "
@@ -243,16 +255,21 @@ class ViewsDroppedWith:
         asks for before any body is scanned. One pass over the views' heads."""
         return list(dict.fromkeys([*self._names_by_view().values(), *self.copies()]))
 
-    def copies(self) -> "dict[str, str]":
-        """``{copy: view}`` of every applied view (:func:`folded_view_copies`)."""
-        if self._copies is None:
-            named = self._names_by_view()
-            self._copies = folded_view_copies(
-                named.values(),
-                own_views=[*self._own_views, *self._ddls, *named.values()],
-                tables=self._exclude,
-            )
-        return self._copies
+    def copies(self, views: "Optional[Iterable[str]]" = None) -> "dict[str, str]":
+        """``{copy: view}`` of ``views``, or of every applied view
+        (:func:`folded_view_copies`). Of the views a drop takes, not picked from every
+        view's: two views whose names differ only in case share one copy."""
+        named = self._names_by_view()
+        if views is None and self._copies is not None:
+            return self._copies
+        found = folded_view_copies(
+            named.values() if views is None else views,
+            own_views=[*self._own_views, *self._ddls, *named.values()],
+            tables=self._exclude,
+        )
+        if views is None:
+            self._copies = found
+        return found
 
     def __call__(self, tables: Iterable[str]) -> "list[str]":
         """The names of the views a drop of ``tables`` takes, then their copies'."""
@@ -270,7 +287,7 @@ class ViewsDroppedWith:
             _LOGGER.warning("Could not resolve the views a reload re-creates", exc_info=True)
             return []
         names = dict.fromkeys(named[view] for view in taken if view in named)
-        return [*names, *(copy for copy, view in self.copies().items() if view in names)]
+        return [*names, *self.copies(names)]
 
 
 def views_dropped_with(view_ddls: "Mapping[str, str]", tables: Iterable[str]) -> "list[str]":
@@ -585,6 +602,7 @@ def trigger_log_detail(
     cdc_migration: bool,
     dropped: Iterable[TargetTrigger] = (),
     dropped_on_views: Iterable[TargetTrigger] = (),
+    view_copies: "Optional[Mapping[str, str]]" = None,
 ) -> Optional[str]:
     """The one-line activity-log detail of the triggers the Full Load job (``"load"``) or
     the CDC job (``"cdc"``) fires (:func:`firing_triggers`), and, for the load, of the
@@ -592,7 +610,8 @@ def trigger_log_detail(
     with the views it drops and re-creates with them (whatever their state); naming at most
     :data:`_NAMES_SHOWN` in all (half each when the line has both). None when none fires
     and none is dropped. ``cdc_migration`` moves the load's re-enable and re-create to cut
-    over; CDC's always is."""
+    over; CDC's always is. A trigger on one of ``view_copies`` (:func:`folded_view_copies`)
+    is said to need the view's own name."""
     firing = firing_triggers(triggers, writer=writer)
     lost, on_table, on_view = _split_on_views(dropped, dropped_on_views)
     if lost and writer != "load":
@@ -623,6 +642,12 @@ def trigger_log_detail(
                     lost, when=when, shown=shown, on_table=on_table, on_view=on_view
                 )
             )
+            on_copies = _copy_names_text(lost, view_copies, shown=shown)
+            if on_copies:
+                sentences.append(
+                    "A view's lower-case copy, which an earlier version left, is not "
+                    f"re-created: create its trigger on the view's own name ({on_copies})."
+                )
         return " ".join(sentences)
     counted = (
         "1 enabled trigger on a table CDC writes"

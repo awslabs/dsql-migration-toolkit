@@ -1145,7 +1145,7 @@ def _open_confirm_dialog_now(
                     dropped=[n for n in ticked if n in dropped],
                     cdc_migration=_migration_type in _CDC_MIGRATION_TYPES,
                     dropped_views=dropped_views,
-                    view_copies=view_drops.copies() if dropped_views else None,
+                    view_copies=view_drops.copies(dropped_views) if dropped_views else None,
                 )
 
             _trigger_refreshable = ui.refreshable(_trigger_blocks)
