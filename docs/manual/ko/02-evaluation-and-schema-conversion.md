@@ -482,9 +482,11 @@ Aurora DSQL은 PostgreSQL 호환이므로 대부분의 타입은 그대로 유�
 `CDC_UNCARRYABLE_COLUMN`으로 보고하며, CDC로 복제할 때에만 문제가 됩니다:
 
 - *NULL로 도착*: 컬럼이 CDC의 변경 이벤트에 없으므로, CDC가 삽입하는 행은 NULL(또는 컬럼의 기본값)을
-  받고 갱신은 이전 값을 남깁니다. 컬럼이 Aurora DSQL에서 기본값 없이 `NOT NULL`이면(타깃 DDL에서,
-  또는 그 도메인이나 그 아래 도메인을 통해) 그런 변경이 대신 실패하며, 어떻게 되는지는
-  `CDC_UNCARRYABLE_COLUMN` 항목이 알려 줍니다.
+  받고 갱신은 이전 값을 남깁니다. 컬럼이 Aurora DSQL에서 기본값 없이 `NOT NULL`이면 그런 변경이 대신
+  실패하며, 어떻게 되는지는 `CDC_UNCARRYABLE_COLUMN` 항목이 알려 줍니다. 이 항목은 Schema
+  Conversion이 쓰는 `NOT NULL`을 읽습니다. Data Migration 단계의 CDC 검사(*Every column's type can be
+  carried by CDC*)는 적용한 타깃 DDL을 읽으므로, 컬럼의 도메인 타입을 유지하면 그 도메인 아래 도메인의
+  `NOT NULL`도 봅니다.
 - *dead-letter 처리*: 그 컬럼을 설정하는 모든 변경이 dead-letter 처리되어 타깃에 도달하지 않습니다.
 - *바뀐 값으로 도착*: CDC가 Full Load와 다른 값을 씁니다.
 

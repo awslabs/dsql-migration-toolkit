@@ -371,24 +371,9 @@ def uncarryable_columns_of(table: TableDef) -> "list[UncarryableCdcColumn]":
                     nullable=False if column.not_null_not_valid else column.nullable,
                     in_event=is_array and base == "bit",
                     target_nullable=True if column.not_null_not_valid else None,
-                    domain_not_null=_keeps_not_null_domain(column),
                 )
             )
     return found
-
-
-def _keeps_not_null_domain(column: Optional[ColumnDef]) -> bool:
-    """Whether ``column``, with no applied DDL to say otherwise, is NOT NULL on the target
-    through its domain: a NOT NULL anywhere in its domain's chain (``domain_not_null``), on a
-    domain Aurora DSQL can create, so the column keeps that type. A domain it cannot create
-    -- every one over a type CDC cannot carry, today -- has to be given another type, as the
-    domain note says, and Schema Conversion writes the column's NOT NULL one level deep
-    (``nullable``), so the column then takes NULL. Pure."""
-    if column is None or not column.domain_not_null:
-        return False
-    from dsql_migrator.core.converter_postgres import pg_domain_verdict
-
-    return pg_domain_verdict(column) == "creatable"
 
 
 def _classify_scalar_bit_width(base_type_name: str, typmod: int) -> Optional[str]:
@@ -450,11 +435,12 @@ class UncarryableCdcColumn:
     # NULL added NOT VALID is NOT NULL on the source (Debezium marks the field required) but
     # the column is created without NOT NULL on Aurora DSQL (G167). None: as ``nullable``.
     target_nullable: Optional[bool] = None
-    # The column's type on the target is still a PostgreSQL domain that is NOT NULL, or is
-    # built on one that is (the applied DDL's type, as the exclusion rule B5 judges it, or,
-    # with no applied DDL, :func:`_keeps_not_null_domain`): the domain refuses the NULL a
-    # column left out of the change event gets, whatever ``nullable`` (one level, Debezium's
-    # view) and ``target_nullable`` say.
+    # The column's type in the applied DDL is still a PostgreSQL domain that is NOT NULL, or
+    # is built on one that is (as the exclusion rule B5 judges it): the domain refuses the
+    # NULL CDC writes, whatever ``nullable`` (one level, Debezium's view) and
+    # ``target_nullable`` say. False with no applied DDL: Aurora DSQL cannot create a domain
+    # over any type CDC cannot carry, so Schema Conversion's domain note asks for another
+    # type, and the column then has the NOT NULL it writes one level deep (``nullable``).
     domain_not_null: bool = False
 
 
@@ -1389,8 +1375,9 @@ def check_columns_replicable(
     rule: ``applied_ddl``, the table's applied target DDL, where it names the column (an
     explicit NOT NULL or key, its DEFAULT, and a type that is still one of the column's NOT
     NULL domains), else what Schema Conversion writes -- the source's NOT NULL one level deep
-    and its DEFAULT, and a chain's NOT NULL only on a domain Aurora DSQL can create
-    (:func:`_keeps_not_null_domain`). The DDL is read only for a table that has such a column.
+    and its DEFAULT (see ``UncarryableCdcColumn.domain_not_null``). The same rule decides
+    whether the target refuses the explicit NULL a column that stays in the event carries.
+    The DDL is read only for a table that has such a column.
 
     One level below :func:`check_table_replicable`: the table publishes fine, but
     :func:`classify_uncarryable_cdc_column` found a column whose PostgreSQL type a Debezium
@@ -1477,11 +1464,7 @@ def check_columns_replicable(
         replace(c, target_nullable=not applied[c.column][0],
                 domain_not_null=applied[c.column][1])
         if c.column in applied
-        else replace(
-            c,
-            target_nullable=True if c.column in unvalidated else c.target_nullable,
-            domain_not_null=_keeps_not_null_domain(by_name.get(c.column)),
-        )
+        else (replace(c, target_nullable=True) if c.column in unvalidated else c)
         for c in probed
     ]
     defaulted = {n for n in target_defaulted_columns(table) if n not in applied} | {
@@ -1711,7 +1694,11 @@ def uncarryable_column_texts(
     lost = [c for c in found if c.reason == UNCARRYABLE_COLUMN_ARRIVES_NULL]
     present = [c for c in lost if _stays_in_event(c)]
     stopped = connector_stopping_columns(found)
-    nulled_always = [c for c in present if c.nullable is not False]
+    # One that stays in the event arrives as an explicit NULL the sink binds, so a target
+    # column that is NOT NULL refuses every insert and update, a DEFAULT or not.
+    sent = [c for c in present if c.nullable is not False]
+    refused_sent = [c for c in sent if _target_not_null(c)]
+    nulled_always = [c for c in sent if c not in refused_sent]
     # The others are left OUT of the event, so the sink's upsert never names them: an
     # insert takes the column's DEFAULT (or NULL) and an update leaves it as it was -- but
     # a NOT NULL one with no DEFAULT has every insert and update refused, because Aurora
@@ -1740,16 +1727,23 @@ def uncarryable_column_texts(
             "leaves a required field null, which STOPS the PostgreSQL source connector -- "
             "CDC halts for every captured table, and nothing is dead-lettered."
         )
-    if refused:
+    why_refused = [
+        f"{_describe_columns(group)} {_is_are(group)} {how} NOT NULL{no_default} on the target"
+        for group, how, no_default in (
+            (refused, "dropped from the change event but", " with no DEFAULT"),
+            (refused_sent, "sent unconverted, as NULL, but", ""),
+        )
+        if group
+    ]
+    if why_refused:
         sentences.append(
-            f"{_describe_columns(refused)} {_is_are(refused)} dropped from the change event "
-            "but NOT NULL with no DEFAULT on the target, so Aurora DSQL refuses EVERY insert "
-            "and update CDC writes for this table (SQLSTATE 23502): they are dead-lettered "
-            "(counted on the CDC step's dead-letter panel) and do not reach the target."
+            f"{', and '.join(why_refused)}, so Aurora DSQL refuses EVERY insert and update "
+            "CDC writes for this table (SQLSTATE 23502): they are dead-lettered (counted on "
+            "the CDC step's dead-letter panel) and do not reach the target."
         )
     # "Separately" because when the table already dead-letters, a column-level loss is a
     # SECOND finding about the same table rather than a milder description of the first.
-    lead = "Separately, " if fatal or refused or stopped or keyed else ""
+    lead = "Separately, " if fatal or why_refused or stopped or keyed else ""
     if nulled_always:
         sentences.append(
             f"{lead}{_describe_columns(nulled_always)} {_is_are(nulled_always)} sent "
@@ -1789,9 +1783,9 @@ def uncarryable_column_texts(
         if any(c.declared_type.startswith("numeric[") for c in fatal)
         else ""
     )
-    # A domain's NOT NULL is not in the DDL to drop: the column's type has to change, and
-    # until it does the column cannot be excluded either (the exclusion rule B5).
-    by_domain = [c for c in refused if c.domain_not_null]
+    # A domain's NOT NULL is not in the DDL to drop: the column's type has to change.
+    refused_all = [*refused, *refused_sent]
+    by_domain = [c for c in refused_all if c.domain_not_null]
     route = "drop the NOT NULL from the target DDL in Schema Conversion before applying"
     if by_domain:
         retype = f"change the type of {_names([c.column for c in by_domain])}"
@@ -1799,21 +1793,24 @@ def uncarryable_column_texts(
             f", because {'its domain is' if len(by_domain) == 1 else 'their domains are'} "
             "NOT NULL"
         )
-        if any(_declared_not_null(c) for c in refused):
+        if any(_declared_not_null(c) for c in refused_all):
             route += f", and {retype} there too{because}"
         else:
             route = f"{retype} in the target DDL in Schema Conversion before applying{because}"
     not_null_route = (
-        f"{route} (the column then lands NULL, as on a nullable one), " if refused else ""
+        f"{route} (the column then lands NULL, as on a nullable one), " if refused_all else ""
     )
     if keyed:
         # None of the routes below is one for a key column: it cannot be excluded, its NOT
         # NULL cannot be dropped, and accepting it is not a gap a reload closes.
         return " ".join(sentences), _UNCARRIED_KEY_REMEDY
+    # Nor can a column whose type is still a NOT NULL domain be excluded, refused or not
+    # (the exclusion rule B5): the overlay drops its DEFAULT, and the domain refuses NULL.
+    domain_kept = [c for c in found if c.domain_not_null and c not in unexcludable]
     exclude_route = (
         "exclude the column in Exclude tables & columns (under the table list; it "
         "then migrates as NULL and CDC never captures it), "
-        if len({c.column for c in (*unexcludable, *by_domain)}) < len(found)
+        if len({c.column for c in (*unexcludable, *domain_kept)}) < len(found)
         else ""
     )
     remediation = (
@@ -1841,10 +1838,10 @@ def uncarryable_column_texts(
             f" {_describe_columns(unexcludable)} {_is_are(unexcludable)} part of the source "
             "primary key, which cannot be excluded."
         )
-    if by_domain and exclude_route:
-        remediation += f" {_names([c.column for c in by_domain])} cannot be excluded while " + (
+    if domain_kept and exclude_route:
+        remediation += f" {_names([c.column for c in domain_kept])} cannot be excluded while " + (
             "its type is its NOT NULL domain."
-            if len(by_domain) == 1
+            if len(domain_kept) == 1
             else "their types are their NOT NULL domains."
         )
     return " ".join(sentences), remediation
