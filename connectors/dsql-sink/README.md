@@ -151,6 +151,13 @@ handling DSQL's constraints directly:
   of range and a string too long names both, and a column whose name holds a `|` is
   left out without costing the others their note (v59 judged only the kind the
   SQLSTATE is about, and wrote no note at all for such a name).
+- **Names over 63 bytes (plugin v60)** — Aurora DSQL stores a database, table or
+  column name over 63 bytes cut to 63 (on a character boundary). It cuts one written
+  in a statement the same way, but pgjdbc sends a bound name whole, so the sink's
+  catalog reads found nothing for such a table or column and its values went
+  unchecked. Every catalog lookup (the value-fit guard, the untyped bind, the
+  source-key index and the dead-letter note) now uses the stored form
+  (`ValueRange.storedName`); the statements it writes keep the full names.
 - **≤ 3,000 rows / transaction** — small idempotent batches (`Batches` +
   `DsqlSinkTask`).
 - **PK-keyed idempotent upsert/delete** — `INSERT ... ON CONFLICT (pk) DO

@@ -1968,6 +1968,7 @@ def schema_recreate_tables(
     passes the cached answer in.
     """
     from dsql_migrator.core.converter import parse_target_primary_key
+    from dsql_migrator.core.pg_names import pg_stored_names
 
     if inventory is None:
         return []
@@ -1987,7 +1988,8 @@ def schema_recreate_tables(
         # The target already has exactly the key the conversion asks for, so there is
         # nothing for a recreate to apply. Only an EQUAL key clears it -- absent (not
         # probed) or None (unreadable) both stay listed.
-        if name in keys and keys[name] == target_key:
+        live_key = keys.get(name)
+        if live_key is not None and pg_stored_names(live_key) == pg_stored_names(target_key):
             continue
         out.append(name)
     return sorted(out)

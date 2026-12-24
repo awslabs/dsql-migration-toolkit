@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.LongAdder;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.ServerErrorMessage;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.connect.data.Field;
@@ -2025,7 +2026,8 @@ public class DsqlSinkTask extends SinkTask {
       throws SQLException {
     try {
       Connection conn = connection();
-      Set<String> wanted = Set.copyOf(columns);
+      Set<String> wanted =
+          columns.stream().map(ValueRange::storedName).collect(Collectors.toUnmodifiableSet());
       boolean valid = false;
       try (PreparedStatement ps = conn.prepareStatement(SourceKeyIndex.CATALOG_SQL)) {
         ps.setString(1, schema);
@@ -2838,7 +2840,7 @@ public class DsqlSinkTask extends SinkTask {
       }
       if (value instanceof String text
           && !untyped.isEmpty()
-          && untyped.contains(bindColumn(event, i))) {
+          && untyped.contains(ValueRange.storedName(bindColumn(event, i)))) {
         ps.setObject(i + 1, text, java.sql.Types.OTHER); // untyped: Aurora DSQL parses it
         continue;
       }

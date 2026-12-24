@@ -1429,6 +1429,7 @@ def missing_column_block_reason(
     if not applied:
         return None
     from dsql_migrator.core.column_exclusion import missing_target_columns
+    from dsql_migrator.core.pg_names import pg_stored_name
 
     scope = selected_tables if selected_tables is not None else exclusion_scope(migration_state)
     wanted = None if scope is None else set(scope)
@@ -1442,7 +1443,11 @@ def missing_column_block_reason(
         missing = {
             table: kept
             for table, cols in missing.items()
-            if (kept := tuple(c for c in cols if c not in live.get(table, frozenset())))
+            if (
+                kept := tuple(
+                    c for c in cols if pg_stored_name(c) not in live.get(table, frozenset())
+                )
+            )
         }
     if not missing:
         return None

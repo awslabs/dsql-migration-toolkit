@@ -40,7 +40,8 @@ Design constraints this module enforces (they are not incidental):
   values, so a plain column added for one could stay empty. On PostgreSQL CDC never sends
   one, so a generated column is withheld as generated even when a saved rule matches it.
 * **Exact names.** The converter quotes and preserves identifiers and the sink writes
-  column names exactly, so names are compared case-sensitively everywhere here.
+  column names exactly, so names are compared case-sensitively everywhere here. Aurora DSQL
+  stores a name over 63 bytes cut, so the target's names are first read back as the source's.
 * **No silent schema mutation (Property 6).** Nothing here runs on the CDC hot path or on
   a timer. The planners are pure and produce DDL *text* for review;
   :func:`apply_add_columns` runs only when the caller (the UI, after an explicit
@@ -85,6 +86,7 @@ from dsql_migrator.core.converter_postgres import (
     unsupported_dsql_reason,
 )
 from dsql_migrator.core.models import SourceType
+from dsql_migrator.core.pg_names import pg_stored_name, pg_stored_names
 from dsql_migrator.core.source_dialect import dialect_for
 
 
@@ -325,7 +327,8 @@ def plan_add_columns(
     already has. Comparison is exact, case included: the converter quotes and preserves
     identifiers (``"Full_Name"`` stays ``"Full_Name"``) and the sink writes column names
     exactly, so a target ``full_name`` does NOT hold a source ``Full_Name`` (a case-only
-    rename is :func:`plan_target_fix`'s job).
+    rename is :func:`plan_target_fix`'s job). A name over 63 bytes is matched as the catalog
+    stores it (cut), and written in full in the DDL, which Aurora DSQL cuts the same way.
 
     ``source_type`` selects how each column type is mapped: a MySQL type is remapped
     to its DSQL equivalent; a PostgreSQL type is emitted near-verbatim (DSQL-unsupported
@@ -336,11 +339,11 @@ def plan_add_columns(
     Pure: no connection, no clock, no IO. Ordering follows the source so a
     multi-column ALTER sequence reads like the source's own change history.
     """
-    have = set(target_columns)
+    have = set(pg_stored_names(target_columns))
     steps: list[AddColumnStep] = []
     skipped: list[SkippedColumn] = []
     for column, source_column_type in source_columns:
-        if column in have:
+        if pg_stored_name(column) in have:
             continue
         target_type, warning, skip_reason = _resolve_target_type(
             source_column_type, source_type
@@ -424,7 +427,7 @@ def _pair_renames(
         candidates = [
             t for t in target
             if t not in live_by and t not in used and t != c.name
-            and t.lower() == c.name.lower()
+            and pg_stored_name(t).lower() == pg_stored_name(c.name).lower()
         ]
         if len(candidates) == 1:
             pairs[c.name] = (candidates[0], EVIDENCE_CASE)
@@ -475,7 +478,18 @@ def plan_target_fix(
     cols = sorted(live.columns, key=lambda c: c.position)
     live_by = {c.name: c for c in cols}
     rank = {c.name: i for i, c in enumerate(cols)}
-    target = [str(t) for t in target_columns]
+    # The target catalog holds a name over 63 bytes cut: read its columns and its key back as
+    # the source spells them (the live name first), so everything below compares full names.
+    spelled = {
+        pg_stored_name(name): name
+        for name in (
+            *(str(old) for old, _new, _type in seen_renames or () if old),
+            *(c.name for c in getattr(baseline, "columns", None) or ()),
+            *live_by,
+        )
+    }
+    target = [spelled.get(str(t), str(t)) for t in target_columns]
+    record_key = [spelled.get(str(k), str(k)) for k in record_key or ()]
     tset = set(target)
     excl = frozenset(str(e) for e in (excluded or ()))
     pairs = _pair_renames(
@@ -490,7 +504,7 @@ def plan_target_fix(
         baseline is not None
     ) else []
     live_pk = frozenset(live.primary_key or ())
-    keys = set(base_pk) | set(live_pk) | {str(k) for k in record_key or ()} | {
+    keys = set(base_pk) | set(live_pk) | set(record_key) | {
         str(k) for k in rekey_columns or ()
     }
     renamed = tuple(

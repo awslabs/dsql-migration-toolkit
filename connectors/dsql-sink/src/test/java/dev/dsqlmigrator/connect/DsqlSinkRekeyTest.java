@@ -1401,6 +1401,12 @@ class DsqlSinkRekeyTest {
 
     rows.set(1, new Object[] {"ux_orders_id", true, new String[] {"id"}});
     assertTrue(task.loadSourceKeyIndex("app", "Orders", List.of("id")));
+    // A key column over 63 bytes is matched as the catalog stores it. FAILS WITHOUT THE FIX
+    // (plugin v60): its valid unique index never matched, so deletes stayed on the composite key.
+    String longName = "k".repeat(64);
+    rows.set(1, new Object[] {"ux_orders_id", true, new String[] {"k".repeat(63)}});
+    assertTrue(task.loadSourceKeyIndex("app", "Orders", List.of(longName)));
+    assertFalse(task.loadSourceKeyIndex("app", "Orders", List.of("j".repeat(64))));
     // A set match, not an order match; a different set never matches.
     assertTrue(SourceKeyIndex.validOn(true, new String[] {"b", "a"}, Set.of("a", "b")));
     assertFalse(SourceKeyIndex.validOn(true, new String[] {"a"}, Set.of("a", "b")));

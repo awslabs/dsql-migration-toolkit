@@ -575,6 +575,39 @@ class DsqlSinkNetworkTypeBindTest {
   }
 
   @Test
+  void aNetworkAddressColumnWithANameOver63BytesIsBoundUntyped() throws Exception {
+    // FAILS WITHOUT THE FIX (plugin v60): the catalog read by the full table name found
+    // nothing, and the full column name was not in the set the catalog's names make up.
+    String table = "t".repeat(64);
+    String column = "a".repeat(64);
+    Schema row =
+        SchemaBuilder.struct()
+            .name("Row")
+            .field("id", Schema.INT64_SCHEMA)
+            .field(column, Schema.OPTIONAL_STRING_SCHEMA)
+            .optional()
+            .build();
+    Schema env = envelope(row);
+    dsql.columns.put("net." + "t".repeat(63), Map.of("id", "bigint", "a".repeat(63), "inet"));
+    Struct value =
+        new Struct(env)
+            .put("op", "c")
+            .put("after", new Struct(row).put("id", 1L).put(column, "10.0.0.1"))
+            .put("source", postgres(table));
+    Task task = task();
+
+    task.put(
+        List.of(
+            new SinkRecord(
+                "dsqlcdc.net.long", 0, HOST_KEY, new Struct(HOST_KEY).put("id", 1L), env, value,
+                0L)));
+
+    assertTrue(dlq.offsets.isEmpty(), () -> String.valueOf(dlq.causes));
+    assertEquals(
+        List.of(Bind.plain(1L), Bind.untyped("10.0.0.1")), dsql.committed.get(0).binds());
+  }
+
+  @Test
   void aTableWhoseColumnTypesCannotBeReadKeepsTodaysBindAndItsNamedDeadLetter()
       throws Exception {
     // Fail open, as for the value-fit guard: the string binds as varchar, so Aurora DSQL's own

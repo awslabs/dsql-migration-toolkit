@@ -50,6 +50,7 @@ from dsql_migrator.core.pg_names import (  # noqa: F401 - re-exported (harness, 
     _PG_NAME_MAX_BYTES,
     pg_fold_unquoted,
     pg_stored_name,
+    pg_stored_names,
 )
 
 # System schemas that are never part of the user object tree.
@@ -1968,9 +1969,10 @@ def unique_index_state(
 
     ``None`` means the catalog could not be read (unknown) -- callers must not treat that
     as ``absent``. Column ORDER need not match: a unique index on the same SET of key
-    columns satisfies the foreign key.
+    columns satisfies the foreign key. They are matched as the catalog stores them
+    (:func:`pg_stored_names`).
     """
-    wanted = [str(c) for c in columns]
+    wanted = pg_stored_names(columns)
     if not wanted:
         return None
     try:

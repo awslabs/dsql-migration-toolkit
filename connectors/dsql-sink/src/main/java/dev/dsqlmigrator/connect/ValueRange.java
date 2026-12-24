@@ -13,7 +13,6 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
 import java.math.RoundingMode;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -290,10 +289,15 @@ final class ValueRange {
     return true;
   }
 
-  /** {@code name} as the catalog stores it: UTF-8 cut to 63 bytes on a character boundary. */
+  /**
+   * {@code name} as the catalog stores it: UTF-8 cut to 63 bytes on a character boundary. The
+   * one rule every catalog comparison of the sink uses, because pgjdbc sends a bound name
+   * whole while Aurora DSQL cuts one written in a statement. Allocates only when it cuts (the
+   * value-fit guard calls it per number).
+   */
   static String storedName(String name) {
-    if (name == null || name.getBytes(StandardCharsets.UTF_8).length <= PG_NAME_MAX_BYTES) {
-      return name;
+    if (name == null) {
+      return null;
     }
     int bytes = 0;
     int end = 0;
@@ -306,7 +310,7 @@ final class ValueRange {
       bytes += width;
       end += Character.charCount(cp);
     }
-    return name.substring(0, end);
+    return end == name.length() ? name : name.substring(0, end);
   }
 
   /**
