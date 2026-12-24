@@ -217,6 +217,31 @@ def test_a_building_unique_index_on_a_long_column_is_waited_for(name) -> None:
     assert state(True, "id") == "absent"
 
 
+@NAMES
+def test_a_long_column_the_table_still_has_does_not_block_the_load(name) -> None:
+    from dsql_migrator.ui.data_migration._models import (
+        ExclusionInputs,
+        missing_column_block_reason,
+    )
+    from tests.test_exclusion_review_fixes import _state
+
+    # An applied DDL without the column, over a table that has it (or not).
+    applied = {"app.orders": SimpleNamespace(
+        target_ddl='CREATE TABLE "app"."orders" ("id" bigint PRIMARY KEY, "amount" numeric)',
+        foreign_key_ddls=[], preserved_foreign_keys=[])}
+
+    def reason(*columns):
+        state = _state()
+        live = {"app.orders": frozenset(columns)}
+        state.set_exclusion_inputs_resolver(
+            lambda: ExclusionInputs(["app.orders"], applied, True, live))
+        return missing_column_block_reason(state, SourceInventory(tables=[_table(name)]))
+
+    # FAILS WITHOUT THE FIX: the full name is not the one the catalog holds.
+    assert reason("id", "amount", pg_stored_name(name)) is None
+    assert f"app.orders.{name} is not in your Aurora DSQL table" in reason("id", "amount")
+
+
 # ---------------------------------------------------------------------------
 # Fix target schema
 # ---------------------------------------------------------------------------
