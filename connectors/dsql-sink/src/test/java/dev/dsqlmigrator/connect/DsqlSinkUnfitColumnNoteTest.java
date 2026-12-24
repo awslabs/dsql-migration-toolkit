@@ -429,6 +429,12 @@ class DsqlSinkUnfitColumnNoteTest {
             .startsWith(
                 "sqlstate=22001 value too long for type character varying(5) [column: \"code\" "
                     + "character varying(5)] | pk: id=6 "));
+    // A number and a string in one row: both are named, whichever Aurora DSQL reported.
+    assertTrue(
+        loggedReason(dsql, insert(8, "1E+20", 1L, "abcdefgh"))
+            .startsWith(
+                "sqlstate=22003 numeric field overflow [columns: \"amount\" numeric(18,6), "
+                    + "\"code\" character varying(5)] | pk: id=8 "));
     // An update gets the same note.
     assertTrue(
         loggedReason(dsql, change("u", "prices", 7, "1E+20", 1L, "ab"))
@@ -606,9 +612,9 @@ class DsqlSinkUnfitColumnNoteTest {
   }
 
   @Test
-  void aNamedColumnHoldingAPipeGetsNoNote() throws Exception {
+  void aColumnHoldingAPipeIsLeftOutAndTheOthersAreStillNamed() throws Exception {
     // " | " separates the reason's sections, which the control plane splits on: such a name
-    // could hide the note or read as the primary key, so no note is written at all.
+    // could hide the note or read as the primary key, so that column alone is left out.
     FakeDsql dsql = new FakeDsql();
     dsql.catalog.put(
         "app.odd",
@@ -620,7 +626,12 @@ class DsqlSinkUnfitColumnNoteTest {
         ChangeEvent.insert(
             "app.odd", List.of("a | pk: x", "b"), Arrays.asList(3_000_000_000L, 3_000_000_000L),
             List.of("b"), List.of(1L), 0L);
-    assertEquals("", task.unfitColumnNote(row, "22003"));
+    assertEquals(" [column: \"b\" integer]", task.unfitColumnNote(row, "22003"));
+    ChangeEvent only =
+        ChangeEvent.insert(
+            "app.odd", List.of("a | pk: x", "b"), Arrays.asList(3_000_000_000L, 1L),
+            List.of("b"), List.of(1L), 0L);
+    assertEquals("", task.unfitColumnNote(only, "22003"));
     ChangeEvent fine =
         ChangeEvent.insert(
             "app.odd", List.of("a | pk: x", "b"), Arrays.asList(1L, 3_000_000_000L),

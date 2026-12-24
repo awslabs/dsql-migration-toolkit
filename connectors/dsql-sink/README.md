@@ -146,8 +146,11 @@ handling DSQL's constraints directly:
   this dead-letter path after the row's rollback and cached 30 s, so a table
   recreated wider is not named with its old type (60 s after a failed read);
   it is tried once and fails open (no note, the row is
-  dead-lettered as before). A delete, any other SQLSTATE and a column whose
-  name holds a `|` get no note.
+  dead-lettered as before). A delete and any other SQLSTATE get no note. Since
+  plugin v60 every column is judged for either SQLSTATE, so a row with a number out
+  of range and a string too long names both, and a column whose name holds a `|` is
+  left out without costing the others their note (v59 judged only the kind the
+  SQLSTATE is about, and wrote no note at all for such a name).
 - **≤ 3,000 rows / transaction** — small idempotent batches (`Batches` +
   `DsqlSinkTask`).
 - **PK-keyed idempotent upsert/delete** — `INSERT ... ON CONFLICT (pk) DO

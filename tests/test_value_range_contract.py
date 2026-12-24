@@ -76,7 +76,7 @@ def test_value_range_matches_the_shared_contract() -> None:
 def test_the_contract_covers_every_rule_both_paths_share() -> None:
     # The live facts the Java port must match: numeric half away from zero, a float8 rendered
     # to 15 digits, rint for a float8 into an integer, NaN and Infinity, code points, trailing
-    # spaces, and the SQLSTATE picking the kinds judged.
+    # spaces, and either SQLSTATE judging every kind (the server reports only its first refusal).
     rows = {tuple(r[:7]): r[7] for r in _rows()}
     n186, n102, int4 = ("numeric", "-", "18", "6"), ("numeric", "-", "10", "2"), (
         "integer", "-", "32", "0")
@@ -90,5 +90,5 @@ def test_the_contract_covers_every_rule_both_paths_share() -> None:
     assert rows[(*vc5, "22001", "string", "\\U0001F600" * 5)] == "fit"
     assert rows[(*vc5, "22001", "string", "\\U0001F600" * 6)] == "out character varying(5)"
     assert rows[(*vc5, "22001", "string", "abcde\\u0020\\u0020\\u0020")] == "fit"
-    assert rows[(*n186, "22001", "decimal", "1E+100")] == "fit"
-    assert rows[(*vc5, "22003", "string", "abcdef")] == "fit"
+    assert rows[(*n186, "22001", "decimal", "1E+100")] == "out numeric(18,6)"
+    assert rows[(*vc5, "22003", "string", "abcdef")] == "out character varying(5)"

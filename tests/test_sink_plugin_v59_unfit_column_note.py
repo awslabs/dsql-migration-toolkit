@@ -330,8 +330,9 @@ def test_the_sink_names_at_most_the_columns_the_banner_shows() -> None:
     assert f"static final int UNFIT_NOTE_MAX_COLUMNS = {limit};" in src
     body = src.split("String unfitColumnNote(ChangeEvent event, String sqlState) {", 1)[1]
     body = body.split("\n  }\n", 1)[0]
-    cap = body.index("unfit = unfit.subList(0, UNFIT_NOTE_MAX_COLUMNS);")
-    assert body.index("ValueRange.unfitColumns(") < cap < body.index("ValueRange.note(unfit)")
+    # A column the note cannot carry is left out BEFORE the cap, so it takes no one's place.
+    judged = body.index("ValueRange.unfitColumns(")
+    assert judged < body.index("indexOf('|') < 0") < body.index(".limit(UNFIT_NOTE_MAX_COLUMNS)")
 
 
 def test_the_longest_note_the_sink_writes_keeps_the_key_in_the_kept_window() -> None:
