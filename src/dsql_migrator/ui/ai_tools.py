@@ -114,7 +114,8 @@ AI_TOOL_SCHEMAS: list[dict] = [
             "those are re-created on the target by hand (a trigger only after the data "
             "load); a trigger in triggers_without_dsql_form (a PostgreSQL trigger that "
             "fires on TRUNCATE, which Aurora DSQL lacks) becomes a statement-level "
-            "DELETE trigger; a routine in routines_without_dsql_form (a PostgreSQL "
+            "DELETE trigger; one in triggers_off_on_source (disabled or replica-only on "
+            "the source) is left out; a routine in routines_without_dsql_form (a PostgreSQL "
             "aggregate or window function, or a function or procedure in a language "
             "other than SQL or PL/pgSQL) has no Aurora DSQL form, and an event moves to "
             "an external scheduler such as Amazon EventBridge Scheduler. Use this to "
@@ -312,7 +313,10 @@ def unsupported_objects_note(*, is_postgres: bool) -> str:
             "that the table is now empty), or run that logic from the application where "
             "it empties the table. Such a trigger that also fires on INSERT, UPDATE or "
             "DELETE is re-created for those without OR TRUNCATE; one that only refuses "
-            "TRUNCATE needs no replacement. A routine in routines_without_dsql_form "
+            "TRUNCATE needs no replacement. A trigger in triggers_off_on_source is disabled "
+            "or replica-only on the source, so it does not fire for the application there: "
+            "leave it out. To keep a disabled one, run ALTER TABLE ... DISABLE TRIGGER right "
+            "after creating it. A routine in routines_without_dsql_form "
             "has no Aurora DSQL form: compute an aggregate or window function in a query "
             "or the application, and rewrite a function or procedure in a language other "
             "than SQL or PL/pgSQL in PL/pgSQL, or move its logic to the application."
@@ -674,6 +678,13 @@ def build_ai_tool_executor(
                                 if getattr(_o, "unsupported_kind", None)
                                 else {}
                             ),
+                            # "disabled" or "replica only": the application's writes do
+                            # not fire it on the source.
+                            **(
+                                {"source_state": _o.source_state}
+                                if getattr(_o, "source_state", None)
+                                else {}
+                            ),
                             "definition": (_body or "")[:8000],
                         }
                         if not _body:
@@ -766,6 +777,13 @@ def build_ai_tool_executor(
                      "triggers_without_dsql_form": [
                          t.name for t in _inv.triggers
                          if getattr(t, "unsupported_kind", None)
+                         and not getattr(t, "source_state", None)
+                     ],
+                     # A PostgreSQL trigger that does not fire for the application on the
+                     # source: left out, whatever it fires on.
+                     "triggers_off_on_source": [
+                         {"name": t.name, "source_state": t.source_state}
+                         for t in _inv.triggers if getattr(t, "source_state", None)
                      ],
                      "routines": [r.name for r in _inv.routines],
                      # A PostgreSQL aggregate or window function, or a function or

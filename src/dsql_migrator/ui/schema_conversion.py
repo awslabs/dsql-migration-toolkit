@@ -3806,19 +3806,26 @@ def _not_migrated_counts(inventory: SourceInventory) -> dict:
     triggers and SQL / PL/pgSQL functions and procedures. ``truncate_triggers`` (a
     PostgreSQL trigger that fires on TRUNCATE, marked by the collector) are re-created by
     hand too, as statement-level DELETE triggers: Aurora DSQL has no TRUNCATE.
+    ``off_triggers`` (disabled or replica-only on a PostgreSQL source, whatever they fire
+    on) are left out: they do nothing for the application there.
     ``unsupported_routines`` (a PostgreSQL aggregate, window function, or function or
     procedure in a language other than SQL or PL/pgSQL, marked by the collector) and
-    ``events`` have no Aurora DSQL form. ``triggers`` and ``truncate_triggers`` are
-    disjoint, and so are ``routines`` and ``unsupported_routines``."""
+    ``events`` have no Aurora DSQL form. The three trigger counts are disjoint, and so are ``routines`` and ``unsupported_routines``."""
+    off_triggers = sum(
+        1 for trigger in inventory.triggers if getattr(trigger, "source_state", None)
+    )
     truncate_triggers = sum(
-        1 for trigger in inventory.triggers if getattr(trigger, "unsupported_kind", None)
+        1 for trigger in inventory.triggers
+        if getattr(trigger, "unsupported_kind", None)
+        and not getattr(trigger, "source_state", None)
     )
     unsupported_routines = sum(
         1 for routine in inventory.routines if getattr(routine, "unsupported_kind", None)
     )
     return {
-        "triggers": len(inventory.triggers) - truncate_triggers,
+        "triggers": len(inventory.triggers) - truncate_triggers - off_triggers,
         "truncate_triggers": truncate_triggers,
+        "off_triggers": off_triggers,
         "routines": len(inventory.routines) - unsupported_routines,
         "unsupported_routines": unsupported_routines,
         "events": len(inventory.events),
@@ -3832,6 +3839,7 @@ def _not_migrated_parts(counts: dict) -> list[str]:
     for key, noun in (
         ("triggers", "trigger(s)"),
         ("truncate_triggers", "TRUNCATE trigger(s)"),
+        ("off_triggers", "disabled or replica-only trigger(s)"),
         ("routines", "stored routine(s)"),
         ("unsupported_routines", "routine(s) with no Aurora DSQL form"),
         ("events", "event(s)"),
@@ -3861,7 +3869,8 @@ def not_migrated_notice(
     trigger or routine is re-created by hand (a MySQL one rewritten in PL/pgSQL, a
     PostgreSQL one from its definition), a TRUNCATE trigger as a statement-level DELETE
     trigger that acts only on the deletes that empty the table (one that only refuses
-    TRUNCATE needs none), any trigger only after the data load; an aggregate or window
+    TRUNCATE needs none), any trigger only after the data load; a trigger that is disabled or
+    replica-only on the source is left out; an aggregate or window
     function, a routine in a language other than SQL or PL/pgSQL, and an event have no
     Aurora DSQL form."""
     counts = _not_migrated_counts(inventory)
@@ -3894,6 +3903,11 @@ def not_migrated_notice(
             " Create a trigger only after the data load (at cut over for a CDC "
             "migration): the copied rows already hold what the source trigger did, "
             "so a trigger created earlier applies it again."
+        )
+    if counts["off_triggers"]:
+        body += (
+            " Leave out a trigger that is disabled or replica-only on the source: it does not "
+            "fire for the application there."
         )
     if counts["unsupported_routines"]:
         body += (
@@ -3982,6 +3996,10 @@ def generate_ddl_summary(data: dict) -> str:
                     "create a trigger only after the data load, at cut over for a CDC "
                     "migration"
                 )
+        if data.get("off_triggers"):
+            advice.append(
+                "leave out a trigger that is disabled or replica-only on the source"
+            )
         if data.get("unsupported_routines"):
             advice.append(
                 "aggregates, window functions and routines in other languages have no "

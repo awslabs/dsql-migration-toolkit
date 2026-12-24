@@ -126,7 +126,8 @@ lasts the length of the load + validation.
      re-created under another name reads *not found under this name*) and which triggers
      are disabled, with the `ALTER TABLE … ENABLE TRIGGER …` of each, including the ones you
      disabled when the Full Load dialog warned. Run that statement for each one you
-     disabled for the load, and leave one the source has disabled as it is.
+     disabled for the load. A PostgreSQL trigger that is disabled or replica-only on the
+     source is listed apart and gets no `ENABLE TRIGGER`: leave it out, or keep it disabled.
    - **Set the session time zone.** When Evaluation reported `SOURCE_TIME_ZONE`, *Before
      you repoint: set the session time zone* gives the statement
      (`SET TIME ZONE 'Asia/Seoul'`) the application runs on every new Aurora DSQL

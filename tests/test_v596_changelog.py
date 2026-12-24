@@ -604,15 +604,16 @@ def test_the_name_only_line(language: str) -> None:
     assert "MySQL" in line, language
 
 
-def test_the_postgresql_collector_reads_no_trigger_state() -> None:
-    from dsql_migrator.core.models import ObjectRef
+def test_the_postgresql_collector_reads_the_trigger_state() -> None:
+    # DELIBERATE v0.1.602 UPDATE (it asserted no state was read): the limit is fixed. The one
+    # query reads the state, and a trigger the source has off carries it.
     from dsql_migrator.core.source_dialect.postgres import _pg_collect_triggers
 
     asked: list = []
 
     class _Rows:
         def mappings(self):
-            return [{"name": "orders.audit", "on_truncate": False}]
+            return [{"name": "orders.audit", "on_truncate": False, "state": "D"}]
 
     class _Connection:
         def execute(self, statement, params):
@@ -622,8 +623,8 @@ def test_the_postgresql_collector_reads_no_trigger_state() -> None:
     (ref,) = _pg_collect_triggers(_Connection(), "app")
     assert ref.name == "orders.audit"
     (sql,) = asked
-    assert "tgenabled" not in sql
-    assert not any("enabled" in field for field in ObjectRef.model_fields)
+    assert "t.tgenabled::text AS state" in sql
+    assert ref.source_state == "disabled"
 
 
 @pytest.mark.parametrize("language", LANGUAGES)

@@ -821,7 +821,8 @@ def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
         ("TRIGGER", "shop.trg_bi"): STATUS_ENABLED, ("TRIGGER", "shop.renamed"): STATUS_MISSING,
     }
     assert uic._OBJECT_STATUS_SUFFIX[STATUS_MISSING] == "not found under this name"
-    # The PostgreSQL collector reads no trigger state.
+    # The PostgreSQL collector read no trigger state: fixed in v0.1.602 (deliberate update;
+    # this pin held the limit here), in the same one query.
     asked: list = []
 
     class _Connection:
@@ -830,8 +831,8 @@ def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
             return SimpleNamespace(mappings=lambda: [{"name": "orders.audit", "on_truncate": False}])
 
     _pg_collect_triggers(_Connection(), "app")
-    assert "tgenabled" not in asked[0]
-    assert not any("enabled" in field for field in ObjectRef.model_fields)
+    assert len(asked) == 1 and "t.tgenabled::text AS state" in asked[0]
+    assert ObjectRef.model_fields["source_state"].default is None
     # Aurora DSQL's trigger state is read, so the line names the source's.
     from dsql_migrator.core.target_introspector import TARGET_TRIGGERS_QUERY
 

@@ -1171,16 +1171,31 @@ def _objects_noun(count: int, noun: str) -> str:
     return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
+def _source_off_verb(count: int) -> str:
+    return f"{'does' if count == 1 else 'do'} not fire on the source"
+
+
 def _cutover_objects_check_row(check: "CutoverObjectsCheck") -> "tuple[bool, str, str]":
     """``(passed, label, detail)`` of the check row: passed only when every checked name is
     on Aurora DSQL and no trigger of the list is disabled or replica-only (the triggers
-    disabled that are on no list do not count: they are an info line). With no name checked
-    it says only that no trigger is disabled; one that is has its own line instead. Pure."""
+    disabled that are on no list do not count: they are an info line), and none the source
+    has off is enabled. With no name to find it says only that no trigger is disabled; one
+    that is has its own line instead. Pure."""
+    off_enabled = list(check.source_off.values()).count(STATUS_ENABLED)
+    off_detail = (
+        f"; {_objects_noun(off_enabled, 'trigger')} enabled that {_source_off_verb(off_enabled)}"
+        if off_enabled
+        else ""
+    )
     if not check.status:
-        return (
-            True, "No disabled trigger on the migrated tables",
-            f"checked {_objects_check_stamp(check)}",
+        label = (
+            "On Aurora DSQL: enabled, but off on the source"
+            if off_enabled
+            else "No trigger to enable on the migrated tables"
+            if check.source_off
+            else "No disabled trigger on the migrated tables"
         )
+        return not off_enabled, label, f"checked {_objects_check_stamp(check)}{off_detail}"
     values = list(check.status.values())
     found = sum(1 for value in values if value != STATUS_MISSING)
     disabled = values.count(STATUS_DISABLED)
@@ -1190,7 +1205,8 @@ def _cutover_objects_check_row(check: "CutoverObjectsCheck") -> "tuple[bool, str
         detail += f"; {_objects_noun(disabled, 'trigger')} disabled"
     if replica:
         detail += f"; {_objects_noun(replica, 'trigger')} replica only"
-    passed = found == len(values) and not disabled and not replica
+    detail += off_detail
+    passed = found == len(values) and not disabled and not replica and not off_enabled
     return passed, f"On Aurora DSQL: {found} of {len(values)} found", detail
 
 
@@ -1200,18 +1216,23 @@ def _cutover_objects_ack_clause(
     """The acknowledgement line's clause on the triggers and routines left to the operator,
     ``""`` when Evaluation listed none (the line is then unchanged), unless **Check Aurora
     DSQL** found a disabled trigger on the migrated tables. Counts only, so the line stays
-    short: what Evaluation listed, the ones with no Aurora DSQL form apart, and what the last
-    check found (or that it was not run). Pure."""
+    short: what Evaluation listed to create, the ones with no Aurora DSQL form apart, and
+    what the last check found (or that it was not run). A trigger the source has off is
+    nothing left to do, so only one the check found enabled is counted. Pure."""
+    off_enabled = (
+        list(check.source_off.values()).count(STATUS_ENABLED) if check is not None else 0
+    )
+    off_part = (
+        f"{_objects_noun(off_enabled, 'trigger')} enabled that {_source_off_verb(off_enabled)}"
+        if off_enabled
+        else ""
+    )
     disabled = (
         f"{_objects_noun(len(check.also_disabled), 'trigger')} disabled on the migrated tables"
         if check is not None and check.also_disabled
         else ""
     )
-    if not groups:
-        return (
-            f"; {disabled} (Aurora DSQL check {_objects_check_stamp(check)})" if disabled else ""
-        )
-    checked = [group for group in groups if group.checked]
+    checked = [group for group in groups if group.to_create]
     triggers = sum(len(g.names) for g in checked if g.kind == _TRIGGER_KIND)
     routines = sum(len(g.names) for g in checked if g.kind != _TRIGGER_KIND)
     no_form = sum(len(g.names) for g in groups if not g.checked)
@@ -1229,11 +1250,15 @@ def _cutover_objects_ack_clause(
             if counts
             else f"{no_form} with no Aurora DSQL form"
         )
-    clause = f"; triggers and routines left to the operator: {counts}"
-    if not checked:  # nothing on the list can be checked on Aurora DSQL
-        return clause + (
-            f" (Aurora DSQL check {_objects_check_stamp(check)}: {disabled})" if disabled else ""
-        )
+    clause = f"; triggers and routines left to the operator: {counts}" if counts else ""
+    if not checked:  # no name to find: only what the check found on or off is left to say
+        rest = "; ".join(part for part in (disabled, off_part) if part)
+        if not rest:
+            return clause
+        stamp = _objects_check_stamp(check)
+        if clause:
+            return f"{clause} (Aurora DSQL check {stamp}: {rest})"
+        return f"; {rest} (Aurora DSQL check {stamp})"
     if check is None:
         return clause + " (not checked on Aurora DSQL)"
     stamp = _objects_check_stamp(check)
@@ -1260,6 +1285,8 @@ def _cutover_objects_ack_clause(
             f"{_objects_noun(len(check.also_disabled), 'other trigger')} disabled on the migrated "
             "tables"
         )
+    if off_part:
+        parts.append(off_part)
     return clause + f" (Aurora DSQL check {stamp}: {'; '.join(parts)})"
 
 
@@ -3625,6 +3652,13 @@ _CHECK_SENTENCE = (
     "If you disabled a trigger on Aurora DSQL for the load or CDC, enable it again before you "
     "repoint."
 )
+# What the check found of a trigger the source has off (group.source_off), after its name.
+_SOURCE_OFF_SUFFIX = {
+    STATUS_ENABLED: "enabled (off on the source)",
+    STATUS_DISABLED: "disabled, as it does not fire on the source",
+    STATUS_REPLICA: "replica only, as it does not fire on the source",
+    STATUS_MISSING: "not on Aurora DSQL, and not needed there",
+}
 # The intro's word on the groups with no Aurora DSQL form (CutoverObjectGroup.checked is
 # False): their advice is to compute it elsewhere, so they are never counted as something to
 # create.
@@ -3634,15 +3668,21 @@ _NO_FORM_SENTENCE = (
 )
 
 
+_SOURCE_OFF_SENTENCE = (
+    "A trigger that is disabled or replica-only on the source can stay off, or be left out."
+)
+
+
 def _cutover_objects_intro(groups: "Sequence[CutoverObjectGroup]", *, cdc_in_use: bool) -> str:
     """The block's explanation: why, what Evaluation found, the order, when to create the
     triggers on this path (only when there is a trigger), and, apart, the aggregates and
     window functions Aurora DSQL cannot create (only their count and what to do instead:
     they are never "created" or ordered). Pure."""
-    checked = [group for group in groups if group.checked]
+    checked = [group for group in groups if group.to_create]
     triggers = sum(len(g.names) for g in checked if g.kind == _TRIGGER_KIND)
     routines = sum(len(g.names) for g in checked if g.kind != _TRIGGER_KIND)
     no_form = sum(len(g.names) for g in groups if not g.checked)
+    source_off = sum(len(g.names) for g in groups if g.source_off)
     found = " and ".join(
         part
         for part in (
@@ -3654,13 +3694,18 @@ def _cutover_objects_intro(groups: "Sequence[CutoverObjectGroup]", *, cdc_in_use
     if no_form:
         apart = f"{_objects_noun(no_form, 'routine')} with no Aurora DSQL form"
         found = f"{found}, plus {apart}" if found else apart
+    if source_off:
+        off = f"{_objects_noun(source_off, 'trigger')} that {_source_off_verb(source_off)}"
+        found = f"{found}, plus {off}" if found else off
     found_sentence = f"Evaluation found {found}, listed below with what it advises for each."
     if not (triggers or routines):
-        # Only aggregates and window functions: nothing on the list is created on Aurora DSQL.
+        # Only aggregates and window functions, or triggers the source has off: nothing on
+        # the list is created on Aurora DSQL.
         return " ".join((
             "The tool does not migrate triggers, functions or procedures.",
             found_sentence,
-            _NO_FORM_SENTENCE,
+            *((_SOURCE_OFF_SENTENCE,) if source_off else ()),
+            *((_NO_FORM_SENTENCE,) if no_form else ()),
         ))
     sentences = [
         "The tool does not migrate triggers, functions or procedures, so until you create "
@@ -3687,6 +3732,8 @@ def _cutover_objects_intro(groups: "Sequence[CutoverObjectGroup]", *, cdc_in_use
             "Create the triggers now that the load is done, before you repoint: a Drop & "
             "reload drops a table's triggers, so re-create them after one."
         )
+    if source_off:
+        sentences.append(_SOURCE_OFF_SENTENCE)
     if no_form:
         sentences.append(_NO_FORM_SENTENCE)
     return " ".join(sentences)
@@ -3695,8 +3742,9 @@ def _cutover_objects_intro(groups: "Sequence[CutoverObjectGroup]", *, cdc_in_use
 def _cutover_objects_group_line(group: "CutoverObjectGroup") -> str:
     """``Stored procedures: Review needed, effort Significant (1)``. Pure."""
     effort = f", effort {group.effort.value.title()}" if group.effort is not None else ""
+    apart = " off on the source" if group.source_off else ""
     return (
-        f"{kind_label(group.kind)}: {classification_label(group.classification.value)}"
+        f"{kind_label(group.kind)}{apart}: {classification_label(group.classification.value)}"
         f"{effort} ({len(group.names)})"
     )
 
@@ -3717,10 +3765,12 @@ def _render_cutover_objects_block(
     functions and procedures first, with when to create the triggers on this path. With only
     aggregates and window functions (no group checked) nothing is re-created, and the header
     says what they are instead (:data:`_NO_FORM_HEADER`). With no group the block is one
-    sentence and the check (:data:`_CHECK_HEADER`).
+    sentence and the check (:data:`_CHECK_HEADER`). A trigger that is disabled or
+    replica-only on the source is listed apart, as one to leave out: the check gives it no
+    ``ENABLE``, and only one that is enabled on Aurora DSQL is a Heads-up.
 
-    ``on_check`` (a target to read and a name or a migrated table to check) adds **Check Aurora DSQL**, which
-    reads Aurora DSQL's catalog and changes nothing. ``checking``: it runs (a spinner, the
+    ``on_check`` (a target to read and a name or a migrated table to check) adds **Check
+    Aurora DSQL**, which reads Aurora DSQL's catalog and changes nothing. ``checking``: it runs (a spinner, the
     button disabled). ``check``: what it found -- each checked name's status after it, one
     check row (amber Heads-up only for a name not found, or a listed trigger disabled or
     replica-only), the ``ENABLE TRIGGER`` of each listed trigger that does not fire, and,
@@ -3731,14 +3781,18 @@ def _render_cutover_objects_block(
 
     if not groups and on_check is None:
         return
-    checks_names = any(group.checked for group in groups)
+    creates = any(group.to_create for group in groups)
+    no_form_only = not any(group.checked for group in groups)
     read = check is not None and check.error is None
     status = check.status if read else {}
+    source_off = check.source_off if read else {}
     with ui.column().classes(  # type: ignore[attr-defined]
         "w-full gap-1 mt-1 pt-2 border-t border-gray-100"
     ):
         if groups:
-            header = _OBJECTS_HEADER if checks_names else _NO_FORM_HEADER
+            header = _OBJECTS_HEADER if creates else (
+                _NO_FORM_HEADER if no_form_only else _CHECK_HEADER
+            )
             intro = _cutover_objects_intro(groups, cdc_in_use=cdc_in_use)
         else:
             header, intro = _CHECK_HEADER, _CHECK_SENTENCE
@@ -3755,9 +3809,14 @@ def _render_cutover_objects_block(
             with ui.column().classes(  # type: ignore[attr-defined]
                 f"w-full gap-0 p-2 {CODE_SURFACE_CLASSES}"
             ):
+                statuses, suffixes = (
+                    (source_off, _SOURCE_OFF_SUFFIX)
+                    if group.source_off
+                    else (status, _OBJECT_STATUS_SUFFIX)
+                )
                 for name in group.names[:_OBJECT_NAMES_SHOWN]:
-                    found = status.get((group.kind, name)) if group.checked else None
-                    suffix = f" — {_OBJECT_STATUS_SUFFIX[found]}" if found else ""
+                    found = statuses.get((group.kind, name)) if group.checked else None
+                    suffix = f" — {suffixes[found]}" if found else ""
                     ui.label(f"{name}{suffix}").classes(  # type: ignore[attr-defined]
                         "text-xs font-mono wrap-anywhere text-gray-800"
                     )
@@ -3772,7 +3831,7 @@ def _render_cutover_objects_block(
                 ui.label(group.recommendation).classes(  # type: ignore[attr-defined]
                     "text-xs text-gray-700 leading-snug"
                 )
-        if on_check is not None and groups and not checks_names:
+        if on_check is not None and groups and not creates:
             ui.label(_CHECK_SENTENCE).classes(  # type: ignore[attr-defined]
                 "text-xs text-gray-600 leading-snug"
             )
@@ -3800,7 +3859,11 @@ def _render_cutover_objects_block(
                 ui, f"Could not read Aurora DSQL's catalog: {check.error}", tone="warning"
             )
             return
-        if check.status or not check.also_disabled:
+        if (
+            check.status
+            or not check.also_disabled
+            or STATUS_ENABLED in check.source_off.values()
+        ):
             passed, label, detail = _cutover_objects_check_row(check)
             _render_check_row(ui, passed=passed, warn_on_fail=True, label=label, detail=detail)
         also_intro = (

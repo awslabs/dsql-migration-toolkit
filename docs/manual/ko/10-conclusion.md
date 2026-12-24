@@ -115,8 +115,9 @@ over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 �
      Evaluation이 트리거를 찾지 못했을 때에도 표시됩니다. 그중 어떤 것이 같은 이름으로 있는지(다른 이름으로 다시 만든 것은
      *not found under this name*으로 표시), 어떤 트리거가 비활성화되어 있는지를 각각의
      `ALTER TABLE … ENABLE TRIGGER …`와 함께 알려 주며, Full Load 대화 상자의 경고를 보고 비활성화한
-     트리거도 포함합니다. 적재를 위해 비활성화한 트리거마다 그 구문을 실행하고, 소스에서 비활성화된
-     트리거는 그대로 두세요.
+     트리거도 포함합니다. 적재를 위해 비활성화한 트리거마다 그 구문을 실행하세요. 소스에서 비활성화되었거나
+     replica 전용인 PostgreSQL 트리거는 따로 나열되고 `ENABLE TRIGGER`가 나오지 않습니다. 만들지
+     않거나 비활성화된 채로 두세요.
    - **세션 시간대를 설정하세요.** Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 *Before you
      repoint: set the session time zone*이 애플리케이션이 새 Aurora DSQL 연결마다 실행할
      구문(`SET TIME ZONE 'Asia/Seoul'`)을 보여 주고, Evaluation이 시간대를 판별하지 못했다면

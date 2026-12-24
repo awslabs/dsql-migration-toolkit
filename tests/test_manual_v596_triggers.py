@@ -458,8 +458,9 @@ _10_3_CHECK = {
         "name reads *not found under this name*) and which triggers are disabled, with the "
         "`ALTER TABLE … ENABLE TRIGGER …` of each, including the ones you disabled when the "
         "Full Load dialog warned.",
-        "Run that statement for each one you disabled for the load, and leave one the source "
-        "has disabled as it is.",
+        "Run that statement for each one you disabled for the load. A PostgreSQL trigger that "
+        "is disabled or replica-only on the source is listed apart and gets no `ENABLE "
+        "TRIGGER`: leave it out, or keep it disabled.",
     ),
     "ko": (
         "Cut over 단계가 Evaluation이 찾은 것을 하나하나 *Before you repoint: re-create triggers "
@@ -470,8 +471,9 @@ _10_3_CHECK = {
         "그중 어떤 것이 같은 이름으로 있는지(다른 이름으로 다시 만든 것은 *not found under this "
         "name*으로 표시), 어떤 트리거가 비활성화되어 있는지를 각각의 `ALTER TABLE … ENABLE TRIGGER "
         "…`와 함께 알려 주며, Full Load 대화 상자의 경고를 보고 비활성화한 트리거도 포함합니다.",
-        "적재를 위해 비활성화한 트리거마다 그 구문을 실행하고, 소스에서 비활성화된 트리거는 그대로 "
-        "두세요.",
+        "적재를 위해 비활성화한 트리거마다 그 구문을 실행하세요. 소스에서 비활성화되었거나 replica "
+        "전용인 PostgreSQL 트리거는 따로 나열되고 `ENABLE TRIGGER`가 나오지 않습니다. 만들지 않거나 "
+        "비활성화된 채로 두세요.",
     ),
     "ja": (
         "Cut over ステップは、Evaluation が見つけたそれぞれを *Before you repoint: re-create "
@@ -483,8 +485,9 @@ _10_3_CHECK = {
         "そのうちどれが同じ名前で存在するか (別の名前で作り直したものは *not found under this "
         "name* と表示)、どのトリガーが無効になっているかを、それぞれの `ALTER TABLE … ENABLE "
         "TRIGGER …` とともに示し、Full Load のダイアログの警告を見て無効にしたトリガーも含みます。",
-        "ロードのために無効にしたトリガーごとにそのステートメントを実行し、ソースで無効になっている"
-        "トリガーはそのままにします。",
+        "ロードのために無効にしたトリガーごとにそのステートメントを実行します。ソースで無効になって"
+        "いる、またはレプリカ専用の PostgreSQL トリガーは別に一覧され、`ENABLE TRIGGER` は示され"
+        "ません。作成しないか、無効のままにしてください。",
     ),
 }
 # Full Load + CDC, step 5: the same block, and the check as in Full Load only.

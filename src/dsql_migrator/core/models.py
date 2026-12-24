@@ -774,6 +774,16 @@ class ObjectRef(BaseModel):
             "trigger the advice to put its logic in a statement-level DELETE trigger."
         ),
     )
+    source_state: Optional[str] = Field(
+        default=None,
+        # Left out of the payload at its default, for the same reason as above.
+        exclude_if=lambda v: v is None,
+        description=(
+            "Set on a PostgreSQL trigger the application's writes do not fire on the "
+            "source: ``disabled`` (DISABLE TRIGGER) or ``replica only`` (ENABLE REPLICA "
+            "TRIGGER). None for every other object, a trigger that fires included."
+        ),
+    )
 
 
 class SourceInventory(BaseModel):
