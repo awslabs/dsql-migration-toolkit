@@ -191,7 +191,8 @@ Aurora DSQL은 인덱스를 각각 백그라운드에서 빌드합니다. Full L
   `CREATE TRIGGER`를 보여 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 드레인 후 cut over
   시점에) 실행하세요. 적재가 삭제하고 다시 적재하는 테이블을 읽는 뷰도 함께 삭제되고 다시
   만들어지면서 트리거를 잃습니다: 그 트리거도 테이블의 트리거와 함께 나열합니다(*N triggers are
-  dropped with their tables and views*).
+  dropped with their tables and views*). 대소문자가 섞인 이름의 뷰를 v0.1.570 이하 버전이 소문자
+  이름으로 만들어 둔 사본의 트리거도 함께 나열합니다.
 
 Full Load 단계가 있는 마이그레이션 유형(Full load only, Full load + CDC)에서는 페이지 헤더의
 **Start migration**(첫 실행 뒤에는 **Re-run migration**)이 Full Load 단계에서 같은 대화 상자를

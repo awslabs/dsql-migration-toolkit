@@ -126,6 +126,7 @@ from dsql_migrator.core.mysql_view_sql import (
     MYSQL_EXPRESSION_DIALECT,
     _IsAfterComparison,
     inline_having_aliases,
+    mysql_rounds_conditions,
     parenthesize_mysql_operators,
     parenthesize_regexp_match,
     rewrite_mysql_expressions,
@@ -362,6 +363,10 @@ CODE_SEQUENCE_CACHE = "SEQUENCE_CACHE"
 CODE_CREATE_TABLE_AS = "CREATE_TABLE_AS"
 # A materialized view: Aurora DSQL has none (refused as CreateTableAs too).
 CODE_MATERIALIZED_VIEW = "MATERIALIZED_VIEW"
+# A stored program Aurora DSQL does not run as it is: a MySQL procedure or function (its body is
+# MySQL's procedural SQL), a PostgreSQL aggregate, event trigger, TRUNCATE trigger or routine in
+# a language other than SQL and PL/pgSQL.
+CODE_STORED_PROGRAM = "STORED_PROGRAM"
 # A PostgreSQL statement the converter could not read, which Test on target sends as written.
 # For information (Automatic), no action needed.
 CODE_TEST_AS_WRITTEN = "TEST_AS_WRITTEN"
@@ -1325,6 +1330,8 @@ def _rewrite_mysql_ddl(tree: exp.Expression) -> "list[QueryWarning]":
         elif (
             isinstance(node, exp.Command)
             and (node.name or "").strip().upper() in _COMMAND_DDL_KEYWORDS
+            # A stored procedure or function has a note of its own (_stored_routine_warnings).
+            and not _mysql_routines(_tokenized(node.sql(dialect=_POSTGRES), _MySqlQueryDialect))
         ):
             # Not a stored program's body's statement (_mark_statement_places): its CREATE
             # INDEX is left as written, and gets the note on a statement read only as written.
@@ -1439,7 +1446,11 @@ def _mysql_drop_notes(tree: exp.Expression, notes: "dict[str, list[str]]") -> No
     """MySQL's ALTER TABLE ... DROP INDEX / DROP FOREIGN KEY / DROP PRIMARY KEY / RENAME INDEX
     / ALTER INDEX ... [IN]VISIBLE, each a PostgreSQL syntax error that passed as "Converted
     cleanly", with a note, in place: DROP FOREIGN KEY is written DROP CONSTRAINT; the others are
-    left as written. An index is named in the table's schema, as Aurora DSQL names it."""
+    left as written. An index is named in the table's schema, as Aurora DSQL names it. A DROP
+    TRIGGER, which names no table in MySQL, is left as written with a note too."""
+    for drop in tree.find_all(exp.Drop):
+        if str(drop.args.get("kind") or "").upper() == "TRIGGER" and drop.this is not None:
+            notes.setdefault(_DROP_TRIGGER.format(name=drop.this.sql(dialect=_POSTGRES)), [])
     for alter in tree.find_all(exp.Alter):
         db = alter.this.args.get("db") if isinstance(alter.this, exp.Table) else None
 
@@ -1469,6 +1480,11 @@ def _mysql_drop_notes(tree: exp.Expression, notes: "dict[str, list[str]]") -> No
                 notes.setdefault(_DROP_FOREIGN_KEY, [])
 
 
+_DROP_TRIGGER = (
+    "MySQL's DROP TRIGGER {name} is left as written, and fails on Aurora DSQL, where a trigger "
+    "belongs to its table: write DROP TRIGGER <trigger> ON <table>, the schema, if any, before "
+    "the table's name."
+)
 _DROP_INDEX_ON_TABLE = (
     "MySQL's DROP INDEX ... ON table is written without its ON table{options}: an index on "
     "Aurora DSQL belongs to the schema, not the table, so its DROP INDEX names the index alone, "
@@ -2080,7 +2096,9 @@ def _refused_statement_warnings(tree: exp.Expression, read: Any) -> "list[QueryW
     a temporary table or view (CREATE TEMPORARY ..., SELECT ... INTO TEMP, MySQL's DROP
     TEMPORARY TABLE), a CREATE SEQUENCE with no CACHE or one between 2 and 65535, an ALTER
     SEQUENCE ... CACHE of that range, a table created from a query (CREATE TABLE ... AS or
-    ... SELECT, SELECT ... INTO a table) and a materialized view. A statement sqlglot read only as written is told from its
+    ... SELECT, SELECT ... INTO a table), a materialized view, and a PostgreSQL source's stored
+    program of a kind it has none of (:func:`_postgres_program_warnings`). A statement sqlglot
+    read only as written is told from its
     tokens in the ``read`` dialect: TEMP only where CREATE's head says it, SEQUENCE only as the
     kind of object a CREATE or an ALTER names, never a name."""
     merge = tree.find(exp.Merge) is not None
@@ -2110,6 +2128,8 @@ def _refused_statement_warnings(tree: exp.Expression, read: Any) -> "list[QueryW
             sequence = create.find(exp.SequenceProperties)
             if _refused_cache(sequence.args.get("cache") if sequence is not None else None):
                 sequence_cache = True
+    postgres = isinstance(read, type) and issubclass(read, Postgres)
+    programs: list[str] = []
     for command in tree.find_all(exp.Command):
         # Its verb and the text after it (a comment before it is no word).
         verb = str(command.this or "").strip().upper()
@@ -2131,7 +2151,10 @@ def _refused_statement_warnings(tree: exp.Expression, read: Any) -> "list[QueryW
         )
         if kind == "SEQUENCE" and _sequence_cache_refused(verb, tokens, words, at):
             sequence_cache = True
+        if postgres:
+            programs.extend(_postgres_program_warnings(tokens))
     found = [
+        *((True, note, CODE_STORED_PROGRAM) for note in dict.fromkeys(programs)),
         (merge, _MERGE_NOTE, CODE_MERGE),
         (truncate, _TRUNCATE_NOTE, CODE_TRUNCATE),
         (sequence_cache, _SEQUENCE_CACHE_NOTE, CODE_SEQUENCE_CACHE),
@@ -4010,6 +4033,8 @@ _STATEMENT_PLACE = "dsql_migrator.statement_place"
 # which MySQL reads as a BEGIN ... END block's, never as a transaction's, that it is a block's.
 _STATEMENT_PROGRAM = "dsql_migrator.statement_program"
 _BLOCK_BEGIN = "dsql_migrator.block_begin"
+# On a command there that holds a START TRANSACTION in its text.
+_OPENS_TRANSACTION = "dsql_migrator.opens_transaction"
 
 _RELEASE_NOTE = (
     "MySQL's RELEASE also closes the connection after the COMMIT (or ROLLBACK). Aurora DSQL "
@@ -4229,6 +4254,8 @@ def _in_transaction(tree: exp.Expression) -> "set[int]":
         ):
             # A body's ROLLBACK AND CHAIN, or one with RELEASE, written as a command.
             open_[run] = statement.text("expression") == "AND CHAIN"
+        elif statement.meta.get(_OPENS_TRANSACTION):
+            open_[run] = True
         elif open_.get(run):
             inside.add(id(statement))
     return inside
@@ -4529,7 +4556,8 @@ def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
     and set_config() of such a parameter, named as a string. sqlglot keeps a SET whose value
     is a list (SET search_path TO a, b) as a command, read here by its text when it is a
     statement (another statement's SET clause, ALTER TABLE ... SET (...), is no session
-    setting). Aurora DSQL runs RESET, which is not flagged."""
+    setting). A SET in a CREATE FUNCTION's or PROCEDURE's header, which holds during each call,
+    is judged as a session's. Aurora DSQL runs RESET, which is not flagged."""
     notes: list[str] = []
 
     def transaction(modes: "list[str]") -> None:
@@ -4605,8 +4633,29 @@ def _postgres_session_settings(tree: exp.Expression) -> "list[QueryWarning]":
         ):
             scope = "LOCAL" if isinstance(local, exp.Boolean) and local.this else ""
             parameter(named.name.lower(), scope, value, call=True)
+    for command in tree.find_all(exp.Command):
+        # A function's or procedure's header: SET name = value, for each call.
+        if command.name.upper() != "CREATE":
+            continue
+        tokens = _tokenized(f"CREATE {command.text('expression')}", _PostgresQueryDialect)
+        at = _stored_program_at(_keywords(tokens))
+        if at is None or tokens[at].text.upper() not in ("FUNCTION", "PROCEDURE"):
+            continue
+        for name, token in _routine_header(tokens, at).settings:
+            value = None
+            if token is not None:
+                quoted = token.token_type is TokenType.STRING
+                value = exp.Literal.string(token.text) if quoted else exp.var(token.text)
+            parameter(name, "", value)
     statements = tree.expressions if isinstance(tree, exp.Block) else [tree]
     for command in statements:
+        if isinstance(command, exp.Command) and command.name.upper() == "DISCARD":
+            notes.append(
+                f"DISCARD {command.text('expression').strip().upper()} is left as written. The "
+                "converter does not know that Aurora DSQL runs it: try it there first. RESET ALL, "
+                "which Aurora DSQL runs, puts the session's settings back."
+            )
+            continue
         if not isinstance(command, exp.Command) or command.name.upper() != "SET":
             continue
         text = command.text("expression")
@@ -5042,10 +5091,79 @@ def _explain_warning(tree: exp.Expression) -> "Optional[QueryWarning]":
     )
 
 
+def _reserved_name_warning(names: "dict[str, list[str]]") -> "Optional[QueryWarning]":
+    """MANUAL for the names PostgreSQL reserves that the statement writes with upper-case
+    letters and the inventory did not spell (``names``: each as written, and as
+    :func:`_quote_postgres_reserved_names` writes it, quoted): the spelling is a guess."""
+    if not names:
+        return None
+    listed = ", ".join(
+        "{} (written {})".format(name, " and ".join(f'"{form}"' for form in forms))
+        for name, forms in list(names.items())[:5]
+    )
+    more, one = (" ..." if len(names) > 5 else ""), len(names) == 1
+    return QueryWarning(
+        code=CODE_MIXED_CASE_NAME,
+        classification=Classification.MANUAL,
+        message=(
+            f"{listed}{more} {'is a reserved word' if one else 'are reserved words'} on Aurora "
+            f"DSQL, so {'it is' if one else 'each is'} written quoted, and a quoted name matches "
+            f"only its exact spelling: check that the schema spells {'it' if one else 'each'} so. "
+            "Run Evaluation on the source (Step 1), and the converter writes a name of a table it "
+            "lists as the schema spells it."
+        ),
+    )
+
+
+def _named_table(ident: exp.Identifier, scopes: "_Scopes") -> Optional[exp.Table]:
+    """The real table ``ident`` names -- as a table, or as the qualifier of a column over a
+    table with no alias -- or ``None``: a column, an alias, a CTE, an index, a function."""
+    parent = ident.parent
+    if isinstance(parent, exp.Table) and ident.arg_key == "this":
+        above = parent.parent
+        if isinstance(above, exp.UserDefinedFunction) or (
+            isinstance(above, exp.Drop)
+            and str(above.args.get("kind") or "").upper() not in ("TABLE", "VIEW")
+        ):
+            return None
+        own = not parent.args.get("db") and (
+            _key(ident) in scopes.visible_ctes(parent)
+            # MySQL's DELETE t FROM ..., which lists its targets by their aliases.
+            or (isinstance(above, exp.Delete) and _key(ident) in scopes.aliases)
+        )
+        return None if own else parent
+    if isinstance(parent, exp.Column) and ident.arg_key == "table":
+        scope = scopes.scope_of(parent)
+        item = scopes.bound(scope, _key(ident)) if scope is not None else None
+        if (
+            isinstance(item, exp.Table)
+            and not item.alias
+            and isinstance(item.this, exp.Identifier)
+            and scopes.source_outputs(item) is None
+        ):
+            return item
+        if item is None:
+            # The table an INSERT writes, in its ON DUPLICATE KEY UPDATE, or a CREATE TABLE's
+            # own, in a CHECK.
+            holder = parent.find_ancestor(exp.Insert, exp.Create)
+            target = holder.this if holder is not None else None
+            target = target.this if isinstance(target, exp.Schema) else target
+            if (
+                isinstance(target, exp.Table)
+                and isinstance(target.this, exp.Identifier)
+                and _key(target.this) == _key(ident)
+            ):
+                return target
+    return None
+
+
 def _quote_postgres_reserved_names(
     tree: exp.Expression,
     table_spellings: "Optional[Callable[[exp.Table], Optional[frozenset]]]" = None,
-) -> None:
+    table_names: "Optional[Callable[[exp.Table], Optional[str]]]" = None,
+    *,
+    fold_tables: bool = False,
+) -> "dict[str, list[str]]":
     """Each unquoted MySQL name PostgreSQL reserves (``_MYSQL_NAMES_POSTGRES_RESERVES``)
     written quoted, in place: as written, Aurora DSQL refused it (42601: SELECT end FROM t) or
     read it as the SQL function (SELECT user FROM accounts returned the role's name). It is
@@ -5057,7 +5175,15 @@ def _quote_postgres_reserved_names(
     query writes it, and a client reading the result by name, or a reference to a derived
     table's output, still finds it. A label after AS (SELECT id AS user), which Aurora DSQL
     takes as written, is left so. MySQL only, and last of its passes: the checks before it
-    read whether a name is quoted."""
+    read whether a name is quoted.
+
+    A table's name, and a qualifier that names it, is written as the inventory spells the table
+    (``table_names``); one the inventory lacks as the query writes it, since MySQL matches a
+    table's name by case -- unless the server does not (``fold_tables``:
+    lower_case_table_names is not 0), where it stores the name in lower case.
+
+    Returns the names written with upper-case letters that the inventory did not spell, each
+    with what it is written as, for :func:`_reserved_name_warning`."""
     found = [
         ident
         for ident in tree.find_all(exp.Identifier)
@@ -5066,7 +5192,7 @@ def _quote_postgres_reserved_names(
         and not (isinstance(ident.parent, exp.Alias) and ident.arg_key == "alias")
     ]
     if not found:
-        return
+        return {}
 
     def columns(table: exp.Table) -> "Optional[frozenset]":
         known = table_spellings(table) if table_spellings is not None else None
@@ -5076,12 +5202,25 @@ def _quote_postgres_reserved_names(
     # The inventory's columns, lower-cased, tell which FROM item lacks a name (_Scopes.lacks).
     scopes = _Scopes(tree, columns, table_spellings)
     # Every spelling first: one name's is read through another's (a derived table's output).
-    spelled = [(ident, ident.name, _column_spelling(ident, scopes, memo)) for ident in found]
-    for ident, written, spelling in spelled:
-        ident.set("this", spelling or pg_fold_unquoted(written))
+    spelled = []
+    guessed: "dict[str, list[str]]" = {}
+    for ident in found:
+        table, written = _named_table(ident, scopes), ident.name
+        form = pg_fold_unquoted(written)
+        if table is None:
+            spelling = _column_spelling(ident, scopes, memo)
+        else:
+            spelling = table_names(table) if table_names is not None else None
+            form = form if fold_tables else written
+        if spelling is None and pg_fold_unquoted(written) != written:
+            forms = guessed.setdefault(written, [])
+            forms.extend([form] if form not in forms else [])
+        spelled.append((ident, written, spelling, spelling or form))
+    for ident, _written, _spelling, form in spelled:
+        ident.set("this", form)
         ident.set("quoted", True)
     # Then the labels, once every name in a column is written (end.user: two of them).
-    for ident, written, spelling in spelled:
+    for ident, written, spelling, _form in spelled:
         column = ident.parent
         if (
             spelling is not None
@@ -5093,6 +5232,7 @@ def _quote_postgres_reserved_names(
         ):
             label = exp.to_identifier(written, quoted=pg_fold_unquoted(written) != written)
             column.replace(exp.alias_(column, label))
+    return guessed
 
 
 def _column_spelling(ident: exp.Identifier, scopes: "_Scopes", memo: dict) -> "Optional[str]":
@@ -5407,11 +5547,25 @@ class _SavepointStatements:
         or not read at all (``LOCK TABLE t IN SHARE MODE``)."""
         while self._curr and self._curr.token_type != TokenType.SEMICOLON:
             self._advance()
-        first = self._tokens[start]
-        text = self._find_sql(first, self._prev)
-        command = exp.Command(this=text[: len(first.text)], expression=text[len(first.text):])
-        read = self._tokens[start : self._index]
-        command.add_comments([comment for token in read for comment in token.comments or ()])
+        first, last = self._tokens[start], self._prev
+        text = self._find_sql(first, last)
+        # Up to the first word's end in the SQL (its quotes, too); a block label's colon.
+        head = first.end - first.start + 1
+        if self._tokens[start + 1 : start + 2] and self._tokens[start + 1].token_type is (
+            TokenType.COLON
+        ):
+            head = self._tokens[start + 1].end - first.start + 1
+        command = exp.Command(this=text[:head], expression=text[head:])
+        # The comments before and after the statement: one inside it is in its text already.
+        inside = self.sql[first.end + 1 : last.start]
+        before, after = list(first.comments or ()), list(last.comments or ())
+        if last is first:
+            after = []
+        while before and before[-1] in inside:
+            before.pop()
+        while after and after[0] in inside:
+            after.pop(0)
+        command.add_comments([*before, *after])
         return command
 
     def _lock_statement_start(self) -> bool:
@@ -5566,6 +5720,14 @@ _MYSQL_TYPE_WORDS = {
 }
 
 
+# The words a statement of MySQL's procedural SQL starts with, which only a stored program's
+# body holds (_MySqlQueryDialect.Parser._parse_one_statement).
+_BODY_STATEMENTS = frozenset({
+    "DECLARE", "IF", "ELSEIF", "ELSE", "CASE", "WHEN", "WHILE", "LOOP", "REPEAT", "UNTIL",
+    "LEAVE", "ITERATE", "RETURN", "OPEN", "FETCH", "CLOSE", "SIGNAL", "RESIGNAL", "GET",
+})
+
+
 class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
     """MySQL as the Query Converter reads it: :data:`MYSQL_EXPRESSION_DIALECT` (a view's
     semantics) plus the savepoint statements, their names folded to lower case, and quoted
@@ -5602,6 +5764,91 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
                 ("LEVEL", "READ", "UNCOMMITTED"),
             ),
         }
+
+        def _parse(self, parse_method: Any, raw_tokens: Any, sql: Optional[str] = None) -> Any:
+            # Where the SQL holds a stored program (its definition and its body), by the start of
+            # each token: _in_body reads it.
+            self._body_tokens = {
+                token.start
+                for start, end, place in _span_places(raw_tokens, mysql=True)
+                if place != _TOP
+                for token in raw_tokens[start:end]
+            }
+            return super()._parse(parse_method, raw_tokens, sql)
+
+        def _parse_property(self) -> Any:
+            """A stored program's NOT DETERMINISTIC, MySQL's default, as DETERMINISTIC is read:
+            sqlglot took it for the body, and dropped the body's first statement."""
+            if self._match_text_seq("NOT", "DETERMINISTIC"):
+                return self.expression(exp.StabilityProperty(this=exp.Literal.string("VOLATILE")))
+            return super()._parse_property()
+
+        def _parse_block(self) -> exp.Block:
+            """A stored program's body whose first statement starts with a BEGIN of its own, or
+            with START TRANSACTION, read with it: sqlglot takes a second BEGIN (its tokenizer
+            reads START as one) as part of the body's, so ``BEGIN START TRANSACTION; SET
+            time_zone = ...`` opened no transaction, and a nested block lost its BEGIN."""
+            if not (
+                self._prev.token_type is TokenType.BEGIN
+                and self._curr
+                and self._curr.token_type is TokenType.BEGIN
+            ):
+                return super()._parse_block()
+            at: Optional[int] = self._index
+
+            def statement(parser: "_MySqlQueryDialect.Parser") -> Optional[exp.Expression]:
+                nonlocal at
+                if at is not None:
+                    parser._retreat(at)
+                    at = None
+                return parser._parse_statement()
+
+            return self.expression(
+                exp.Block(expressions=self._parse_batch_statements(parse_method=statement))
+            )
+
+        def _parse_batch_statements(self, *args: Any, **kwargs: Any) -> list:
+            """In a stored program's body, the statements after an ELSE too: sqlglot stops at a
+            statement that starts with one, and dropped it and the rest of the body."""
+            found = super()._parse_batch_statements(*args, **kwargs)
+            while self._curr and self._curr.token_type is TokenType.ELSE and self._in_body():
+                found.append(self._parse_statement())
+                kwargs["sep_first_statement"] = False
+                found.extend(super()._parse_batch_statements(*args, **kwargs))
+            return found
+
+        def _in_body(self) -> bool:
+            """Whether the current token is in a stored program (:func:`_span_places`)."""
+            return self._curr.start in self._body_tokens
+
+        def _parse_one_statement(self) -> "Optional[exp.Expression]":
+            """In a stored program's body, a statement of MySQL's procedural SQL as written:
+            DECLARE, IF, WHILE, SIGNAL, LEAVE, RETURN, ... (:data:`_BODY_STATEMENTS`), a labelled
+            block or loop, a nested BEGIN ... END, and an END with a word after it (END IF, END
+            label). sqlglot has no reading for one: it wrote ``LEAVE lbl`` as the column ``LEAVE
+            AS lbl``, ``DECLARE x INT DEFAULT 0`` as ``DECLARE AS x``, and a body that starts with
+            a label or a WHILE without its statements."""
+            if self._curr and self._in_body() and not self._lock_statement_start():
+                word = (
+                    ""
+                    if self._curr.token_type in _NO_KEYWORD_TOKENS
+                    else self._curr.text.upper()
+                )
+                after = self._next.text.upper() if self._name_follows() else ""
+                if word == "END" and not after:
+                    # A block's, also right after BEGIN or an ELSE's one statement, where sqlglot
+                    # read it as a column.
+                    self._advance()
+                    return exp.EndStatement()
+                labelled = bool(self._next) and self._next.token_type is TokenType.COLON
+                if (
+                    labelled
+                    or word in _BODY_STATEMENTS
+                    or (word == "END" and after)
+                    or (word == "BEGIN" and after not in ("", "WORK"))
+                ):
+                    return self._statement_as_written(self._index)
+            return super()._parse_one_statement()
 
         def _parse_primary(self) -> "Optional[exp.Expression]":
             """The one string after a JSON path operator or a typed temporal literal's keyword
@@ -5746,6 +5993,66 @@ def _pg16_number_error(sql: str, start: int) -> Optional[str]:
     )
 
 
+# Where a string, a comment or a quoted name starts, for _with_doubled_quotes: an E'...' string,
+# and what may hold the characters of one.
+_PG_TEXT_START = re.compile(
+    r"""(?<![\w$])[eE]'|'|"|--[^\n\r]*|/\*|(?<![\w$])\$(?:[^\W\d]\w*)?\$"""
+)
+_ESCAPE_STRING_REST = re.compile(r"(?s)(?:[^'\\]|\\.|'')*'")  # after its opening quote
+_COMMENT_EDGE = re.compile(r"/\*|\*/")
+
+
+def _with_doubled_quotes(sql: str) -> str:
+    """``sql`` with each ``\\'`` in a continued part of an ``E'...'`` string (the ``'...'`` on the
+    next line) written ``''``, the same character there and as long, so every token keeps its
+    place. sqlglot reads that part as a plain string, which ends at the ``\\'``, and refused
+    the statement. The literal itself is still written from the source."""
+    if "\\'" not in sql:
+        return sql
+    written: list[str] = []
+    done = at = 0
+    ends: "dict[str, bool]" = {}  # a dollar tag: whether it may still close
+    while (start := _PG_TEXT_START.search(sql, at)) is not None:
+        opening, at = start.group(), start.end()
+        if opening in ("'", '"'):
+            # A doubled quote is two strings to this scan, which end where the one does.
+            close = sql.find(opening, at)
+            if close < 0:
+                break
+            at = close + 1
+        elif opening == "/*":
+            depth = 1
+            for edge in _COMMENT_EDGE.finditer(sql, at):
+                depth += 1 if edge.group() == "/*" else -1
+                if not depth:
+                    at = edge.end()
+                    break
+            else:
+                break
+        elif opening[0] == "$":
+            close = sql.find(opening, at) if ends.get(opening, True) else -1
+            ends[opening] = close >= 0
+            at = close + len(opening) if close >= 0 else at
+        elif opening[0] in "eE":
+            string = _ESCAPE_STRING_REST.match(sql, at)
+            while string is not None:
+                at = string.end()
+                gap = _STRING_CONTINUATION_GAP.match(sql, at)
+                if gap is None or sql[gap.end():gap.end() + 1] != "'":
+                    break
+                begin = gap.end() + 1
+                string = _ESCAPE_STRING_REST.match(sql, begin)
+                if string is not None:
+                    part = re.sub(
+                        r"(?s)\\(.)",
+                        lambda pair: "''" if pair[1] == "'" else pair[0],
+                        string.group(),
+                    )
+                    written += [sql[done:begin], part]
+                    done = string.end()
+    return "".join([*written, sql[done:]])
+
+
 def _joined_string_continuations(sql: str, tokens: list) -> list:
     """``tokens`` with each string continued on the next line made one token, as PostgreSQL
     reads it: a ``'...'`` after a ``'...'``, ``N'...'``, ``B'...'``, ``X'...'``, ``E'...'`` or
@@ -5761,9 +6068,9 @@ def _joined_string_continuations(sql: str, tokens: list) -> list:
     as part of the same escape string: ``E'\\x4'`` then ``'1'`` is two characters,
     ``E'\\x41'`` one); those comments are taken off the token, so they are not written a
     second time after it. Its token text, the parts' texts joined, is approximate, and nothing
-    reads it. Not joined, so refused as before: such a run with a ``\\'`` in a continued part
-    (sqlglot ends that part where PostgreSQL does not), a ``$$...$$`` string, and an
-    ``E'...'`` continuing a plain one."""
+    reads it. Not joined, so refused as before: a ``U&'...'`` run with a continued part that
+    ends in a backslash of its own (PostgreSQL refuses it: an invalid Unicode escape), a
+    ``$$...$$`` string, and an ``E'...'`` continuing a plain one."""
     out: list = []
     for token in tokens:
         prev = out[-1] if out else None
@@ -5776,8 +6083,10 @@ def _joined_string_continuations(sql: str, tokens: list) -> list:
         ):
             gap = sql[prev.end + 1 : token.start]
             kept = prev.token_type in _KEPT_KINDS
+            part = sql[token.start + 1 : token.end]
             if _STRING_CONTINUATION_GAP.fullmatch(gap) and not (
-                kept and "\\'" in sql[token.start + 1 : token.end + 1]
+                prev.token_type is TokenType.UNICODE_STRING
+                and (len(part) - len(part.rstrip("\\"))) % 2
             ):
                 comments = prev.comments + token.comments
                 if kept:
@@ -5881,7 +6190,7 @@ class _PostgresQueryDialect(Postgres):
         UNICODE_STRINGS = [(prefix + "'", "'") for prefix in ("U&", "u&")]
 
         def tokenize(self, sql: str) -> list:
-            tokens = super().tokenize(sql)
+            tokens = super().tokenize(_with_doubled_quotes(sql))
             # U&"..." with nothing between the three parts, as PostgreSQL reads one (a
             # spaced u & "x" is the operator there too).
             for u, amp, name in zip(tokens, tokens[1:], tokens[2:]):
@@ -5931,6 +6240,43 @@ class _PostgresQueryDialect(Postgres):
                 self._advance(2)
                 this = self.expression(operator(this=this, expression=super()._parse_bitwise()))
             return this
+
+        def _parse_one_statement(self) -> Optional[exp.Expression]:
+            """A CREATE FUNCTION, PROCEDURE or TRIGGER as written: it is PostgreSQL already.
+            sqlglot wrote it over: a header with a SET lost its body's quotes (``AS $$ SELECT 1
+            $$`` was ``AS  SELECT 1``), ``SECURITY DEFINER`` was ``SQL SECURITY DEFINER``, a
+            ``RETURN x + 1`` body ``AS RETURN x + 1``. Only a trigger's older ``EXECUTE
+            PROCEDURE f()`` is written ``EXECUTE FUNCTION f()``, the form Aurora DSQL documents.
+            A CREATE PROCEDURE ... BEGIN ATOMIC whose header has neither SET nor SECURITY, which
+            the render writes as the source did, is read for its statements' own notes.
+
+            A ``DISCARD ALL``, which sqlglot read as the column ``DISCARD AS ALL``, too."""
+            if self._name_follows() and self._curr.text.upper() == "DISCARD":
+                return self._statement_as_written(self._index)
+            tokens = self._tokens[self._index :]
+            at = _stored_program_at(_keywords(tokens)) if tokens else None
+            if at is None or tokens[at].text.upper() == "EVENT":
+                return super()._parse_one_statement()
+            words = _outer_keywords(tokens)
+            atomic = _word_pair_at(words, "BEGIN", "ATOMIC")
+            if (
+                words[at] == "PROCEDURE"
+                and atomic is not None
+                # sqlglot's tokenizer reads LANGUAGE sql SECURITY as LANGUAGE and "sql SECURITY".
+                and not {"SET", "SECURITY"} & set(" ".join(words[at + 2 : atomic]).split())
+            ):
+                return super()._parse_one_statement()
+            command = self._statement_as_written(self._index)
+            execute = _word_pair_at(words, "EXECUTE", "PROCEDURE") if words[at] == "TRIGGER" else None
+            if execute is not None:
+                word = tokens[execute + 1]
+                start = word.start - tokens[0].start - len(command.name)
+                text = command.text("expression")
+                command.set(
+                    "expression",
+                    exp.Literal.string(f"{text[:start]}FUNCTION{text[start + len(word.text):]}"),
+                )
+            return command
 
         def _parse_block(self) -> exp.Block:
             """A CREATE PROCEDURE's SQL-standard body, ``BEGIN ATOMIC ... END``, read past its
@@ -6101,17 +6447,168 @@ _STORED_PROGRAMS = frozenset({"PROCEDURE", "FUNCTION", "TRIGGER", "EVENT"})
 _CREATED_OBJECTS = frozenset({"INDEX", "TABLE", "VIEW", "SEQUENCE"})
 
 
-def _defines_stored_program(words: "Sequence[str]") -> bool:
-    """Whether a statement's keywords (:func:`_keywords`) are a CREATE [OR REPLACE] [DEFINER =
-    user] PROCEDURE / FUNCTION / TRIGGER / EVENT (or CONSTRAINT TRIGGER, AGGREGATE FUNCTION)."""
+def _stored_program_at(words: "Sequence[str]") -> Optional[int]:
+    """Where a statement's keywords (:func:`_keywords`) name the kind of stored program it
+    defines -- CREATE [OR REPLACE] [DEFINER = user] [AGGREGATE | CONSTRAINT] PROCEDURE /
+    FUNCTION / TRIGGER / EVENT -- or ``None``. Only the statement's head tells: ``CREATE
+    DATABASE function`` is a database."""
     if not words or words[0] != "CREATE":
-        return False
-    for word in words[1:]:
-        if word in _STORED_PROGRAMS:
-            return True
-        if word in _CREATED_OBJECTS:
-            return False
-    return False
+        return None
+    at = 3 if list(words[1:3]) == ["OR", "REPLACE"] else 1
+    if list(words[at:at + 1]) == ["DEFINER"]:
+        # Past the user's name, whose words are no kind: DEFINER = root@localhost.
+        for index in range(at + 1, len(words)):
+            if words[index] in _STORED_PROGRAMS:
+                return index
+            if words[index] in _CREATED_OBJECTS:
+                return None
+        return None
+    at += 1 if list(words[at:at + 1]) in (["AGGREGATE"], ["CONSTRAINT"]) else 0
+    return at if at < len(words) and words[at] in _STORED_PROGRAMS else None
+
+
+def _defines_stored_program(words: "Sequence[str]") -> bool:
+    """Whether a statement's keywords define a stored program (:func:`_stored_program_at`)."""
+    return _stored_program_at(words) is not None
+
+
+def _outer_keywords(tokens: "Sequence[Token]") -> "list[str]":
+    """:func:`_keywords`, those in parentheses blanked too: a stored program's header without
+    its parameters' names, types and defaults."""
+    words, depth = _keywords(tokens), 0
+    for index, token in enumerate(tokens):
+        depth -= token.token_type is TokenType.R_PAREN
+        if depth > 0:
+            words[index] = ""
+        depth += token.token_type is TokenType.L_PAREN
+    return words
+
+
+def _word_pair_at(words: "Sequence[str]", first: str, second: str) -> Optional[int]:
+    """Where ``first`` followed by ``second`` is in ``words``, or ``None``."""
+    pairs = zip(words, words[1:])
+    return next((i for i, pair in enumerate(pairs) if pair == (first, second)), None)
+
+
+class _RoutineHeader(NamedTuple):
+    """What a PostgreSQL CREATE FUNCTION / PROCEDURE's header says (:func:`_routine_header`)."""
+
+    language: str  # LANGUAGE's name in lower case, "" for none
+    # Each SET name = value (or TO value): the parameter in lower case, and its first value.
+    settings: "list[tuple[str, Optional[Token]]]"
+    body: Optional[int]  # where a RETURN or BEGIN ATOMIC body starts, None for any other
+
+
+def _routine_header(tokens: "Sequence[Token]", at: int) -> _RoutineHeader:
+    """The LANGUAGE and SET clauses of the PostgreSQL function or procedure ``tokens`` define,
+    its kind at ``at``. PostgreSQL takes them in any order, after an AS '...' body too, but
+    before a RETURN or BEGIN ATOMIC one. A name is no clause: the routine's own, a parameter's
+    (``f(language text)``) or a returned type's."""
+    words = _outer_keywords(tokens)
+    language, settings, body = "", [], None
+    index = at + 2
+    while index + 1 < len(tokens):
+        word, before = words[index], tokens[index - 1]
+        if word in ("RETURN", "BEGIN"):
+            body = index
+            break
+        named = before.token_type is TokenType.DOT or words[index - 1] in ("RETURNS", "SETOF")
+        if word == "LANGUAGE" and not named:
+            # Its first word: sqlglot's tokenizer reads "sql SECURITY" as one token.
+            language = (tokens[index + 1].text.lower().split() or [""])[0]
+            index += 1
+        elif word == "SET" and not named:
+            end = index + 1
+            while end + 2 < len(tokens) and tokens[end + 1].token_type is TokenType.DOT:
+                end += 2
+            name = "".join(token.text for token in tokens[index + 1 : end + 1]).lower()
+            if end + 1 < len(tokens) and tokens[end + 1].text.upper() in ("=", "TO"):
+                settings.append((name, tokens[end + 2] if end + 2 < len(tokens) else None))
+            index = end
+        index += 1
+    return _RoutineHeader(language, settings, body)
+
+
+def _postgres_program_warnings(tokens: "Sequence[Token]") -> "list[str]":
+    """Why Aurora DSQL refuses the PostgreSQL CREATE AGGREGATE, CREATE EVENT TRIGGER, trigger on
+    TRUNCATE, or function or procedure in a language other than SQL and PL/pgSQL that
+    ``tokens`` are, with what to do instead: the texts Evaluation gives it. Empty for any
+    other statement."""
+    from dsql_migrator.core.assessor import (
+        truncate_trigger_finding_texts,
+        unsupported_routine_finding_texts,
+    )
+
+    words = _outer_keywords(tokens)
+    aggregate = 3 if words[1:3] == ["OR", "REPLACE"] else 1
+    if words[:1] == ["CREATE"] and words[aggregate : aggregate + 1] == ["AGGREGATE"]:
+        return [" ".join(unsupported_routine_finding_texts("aggregate"))]
+    at = _stored_program_at(words)
+    if at is None:
+        return []
+    if words[at] == "EVENT":
+        return [_EVENT_TRIGGER_NOTE]
+    if words[at] == "TRIGGER":
+        on = next((i for i in range(at + 2, len(words)) if words[i] == "ON"), len(words))
+        events = range(at + 3, on)
+        if any(words[i] == "TRUNCATE" and words[i - 1] in _TRIGGER_EVENT_BEFORE for i in events):
+            return [" ".join(truncate_trigger_finding_texts())]
+        return []
+    language = _routine_header(tokens, at).language
+    if language in ("", "sql", "plpgsql"):
+        return []
+    return [" ".join(unsupported_routine_finding_texts(f"LANGUAGE {language} {words[at].lower()}"))]
+
+
+_EVENT_TRIGGER_NOTE = (
+    "Aurora DSQL has no event triggers and refuses CREATE EVENT TRIGGER (0A000), so nothing "
+    "there runs its function when a schema changes. Leave it out: run that logic in the script "
+    "or pipeline that changes the schema."
+)
+# The words a trigger's event follows: BEFORE TRUNCATE, INSERT OR TRUNCATE. After OF or ON the
+# word is a name.
+_TRIGGER_EVENT_BEFORE = ("BEFORE", "AFTER", "OR")
+
+
+def _mysql_routines(tokens: "Sequence[Token]") -> "list[str]":
+    """The kinds of stored routine the MySQL statements of ``tokens`` define, each once:
+    "stored procedure", "function". Not a loadable function (CREATE FUNCTION f RETURNS STRING
+    SONAME 'lib.so'), which has no parameter list and no body: it is a C library's."""
+    words = _keywords(tokens)
+    found: list[str] = []
+    for start, end in _statement_spans(tokens):
+        at = _stored_program_at(words[start:end])
+        kind = words[start + at] if at is not None else ""
+        if kind not in ("PROCEDURE", "FUNCTION") or (
+            "SONAME" in words[start:end]
+            and all(token.token_type is not TokenType.L_PAREN for token in tokens[start:end])
+        ):
+            continue
+        found.append("stored procedure" if kind == "PROCEDURE" else "function")
+    return list(dict.fromkeys(found))
+
+
+def _stored_routine_warnings(sql: str) -> "list[QueryWarning]":
+    """A MANUAL note per kind of stored routine a MySQL source's ``sql`` defines, whether its
+    body could be read or not: the converted statements of the body are still MySQL's
+    procedural SQL (``CREATE PROCEDURE p() AS BEGIN ... END``), which Aurora DSQL does not run.
+    What to do is Evaluation's advice for the routine."""
+    if "CREATE" not in sql.upper():
+        return []
+    from dsql_migrator.core.assessor import routine_finding_texts
+
+    return [
+        QueryWarning(
+            code=CODE_STORED_PROGRAM,
+            classification=Classification.MANUAL,
+            message=(
+                f"Aurora DSQL does not run a MySQL {noun}: its body is written in MySQL's "
+                f"procedural SQL. {routine_finding_texts(noun, is_postgres=False)[1]} To convert "
+                "the SQL statements of its body, convert each one on its own here."
+            ),
+        )
+        for noun in _mysql_routines(_tokenized(sql, _MySqlQueryDialect))
+    ]
 
 
 # A stored program body's compound statements on a MySQL source, by the word after END that
@@ -6255,7 +6752,7 @@ def _program_end(
     start, end = spans[first]
     # Past the program's name, so neither a name (a function named loop) nor IF NOT EXISTS
     # opens anything.
-    at = next(i for i in range(start, end) if words[i] in _STORED_PROGRAMS) + 1
+    at = start + _stored_program_at(words[start:end]) + 1
     if words[at:at + 3] == ["IF", "NOT", "EXISTS"]:
         at += 3
     at += 1
@@ -6404,8 +6901,9 @@ def _mark_statement_places(tree: exp.Expression, sql: str, read: Any, *, mysql: 
     (a MySQL procedure's, and the statements after its END too) or after it (a program it read
     only as written), so the place comes from the SQL, not the tree. One not top-level is also
     marked with its program (``_STATEMENT_PROGRAM``; after a body whose end is not known, the
-    program before it), and a BEGIN [WORK] there as a block's (``_BLOCK_BEGIN``), as
-    :func:`_program_end` reads it. SQL that defines no stored program is left unmarked: each
+    program before it), a BEGIN [WORK] there as a block's (``_BLOCK_BEGIN``), as
+    :func:`_program_end` reads it, and one kept as written that holds START TRANSACTION (an
+    event's or a labelled block's first statement) as opening one (``_OPENS_TRANSACTION``). SQL that defines no stored program is left unmarked: each
     statement is top-level (:func:`_is_top_statement`)."""
     from bisect import bisect_right
 
@@ -6434,6 +6932,12 @@ def _mark_statement_places(tree: exp.Expression, sql: str, read: Any, *, mysql: 
         if programs[index] is None:
             continue
         node.meta[_STATEMENT_PROGRAM] = programs[index]
+        if isinstance(node, exp.Command) and any(
+            words[token:token + 2] == ["START", "TRANSACTION"]
+            for token in range(places[index][0], places[index][1])
+            if tokens[token].start >= at
+        ):
+            node.meta[_OPENS_TRANSACTION] = True
         if isinstance(node, exp.Transaction) and sql[at:at + 5].upper() == "BEGIN":
             node.meta[_BLOCK_BEGIN] = True
 
@@ -7393,6 +7897,39 @@ class QueryConverter:
             result = _as_written(result)
         return result
 
+    def _routine_body_warnings(self, tree: exp.Expression) -> "list[QueryWarning]":
+        """What the converter says of the SQL a PostgreSQL routine kept as written holds: the
+        first statement of its BEGIN ATOMIC body (the ones after it are statements of ``tree``)
+        or the expression it RETURNs, converted on its own. One with a note is written as
+        converted, in place (FOR SHARE as FOR UPDATE)."""
+        notes: list[QueryWarning] = []
+        for command in list(tree.find_all(exp.Command)):
+            if command.name.upper() != "CREATE":
+                continue
+            text = f"{command.name}{command.text('expression')}"
+            tokens = _tokenized(text, _PostgresQueryDialect)
+            words = _keywords(tokens)
+            at = _stored_program_at(words)
+            if at is None or words[at] not in ("FUNCTION", "PROCEDURE"):
+                continue
+            body = _routine_header(tokens, at).body
+            if body is None:
+                continue
+            returned = words[body] == "RETURN"
+            first = body + (1 if returned else 2)
+            if first >= len(tokens):
+                continue
+            start, select = tokens[first].start, "SELECT " if returned else ""
+            result = self.convert(select + text[start:])
+            if result.statement_kind not in (StatementKind.SELECT, StatementKind.DML):
+                continue  # an empty body's END
+            found = [w for w in result.warnings if w.code not in (CODE_PARSE_ERROR, CODE_TEST_AS_WRITTEN)]
+            notes.extend(w for w in found if w not in notes)
+            if found and result.converted_sql is not None:
+                written = text[:start] + result.converted_sql.removeprefix(select)
+                command.set("expression", exp.Literal.string(written[len(command.name):]))
+        return notes
+
     def _convert(self, sql: str, *, pretty: bool = False) -> QueryConversionResult:
         """Convert one source statement and return the original/converted pair.
 
@@ -7460,6 +7997,9 @@ class QueryConverter:
                 f"Unable to parse the SQL as {engine}; flag for manual review: "
                 f"{sqlglot_error_text(exc)}",
             )
+            if mysql:
+                routines = _stored_routine_warnings(sql)
+                failed = failed.model_copy(update={"warnings": [*failed.warnings, *routines]})
             if not any(word == "SQL_CACHE" for _s, _verb, word in modifiers):
                 return failed
             # A SQL_CACHE MySQL 8.0 cannot read as a column there (SELECT SQL_CACHE * ...): the
@@ -7485,6 +8025,17 @@ class QueryConverter:
         # Classify BEFORE the in-place ON CONFLICT rewrite so the kind reflects
         # the source statement (the rewrite does not change the verb anyway).
         statement_kind = classify_statement(tree)
+        if self._is_postgres and isinstance(tree, exp.Block):
+            # One function or procedure with a BEGIN ATOMIC body is one DDL statement, however
+            # many statements the body holds.
+            tokens = _tokenized(sql, read)
+            words = _keywords(tokens)
+            spans = _span_places(tokens, mysql=False)
+            if (
+                all(place == _BODY for _start, _end, place in spans)
+                and sum(_defines_stored_program(words[start:end]) for start, end, _ in spans) == 1
+            ):
+                statement_kind = StatementKind.DDL
         unread = (
             [node.name for node in tree.find_all(exp.AlterColumn) if _misread(node)]
             if self._is_postgres
@@ -7512,6 +8063,7 @@ class QueryConverter:
             warnings.extend(_rewrite_pg_ddl(tree))
 
         if not self._is_postgres:
+            warnings.extend(_stored_routine_warnings(sql))
             # One SET per setting, before any rewrite reads them; a statement after an added
             # SET is one place further on, as after a new BEGIN.
             tree, split = _split_settings(tree)
@@ -7531,7 +8083,6 @@ class QueryConverter:
             natural: list[str] = []
             shadowed: list[tuple[str, str]] = []
             mixed_names = _mixed_case_names(tree, scopes, mismatched, natural)
-            mixed_case = _mixed_case_name_warning(mixed_names)
             mixed_label = _mixed_case_label_warning(tree, mixed_names, scopes)
             for found in (
                 _quote_mismatch_warning(mismatched),
@@ -7570,7 +8121,10 @@ class QueryConverter:
             # steps never disagree on one: VARIANCE is the population one, CAST AS CHAR is
             # text, GREATEST is NULL for a NULL argument, NOW() whole seconds, ...
             untranslated, misformatted, issues = rewrite_mysql_expressions(
-                tree, self._column_types, inline_having=inline_having
+                tree,
+                self._column_types,
+                inline_having=inline_having,
+                rounds_conditions=mysql_rounds_conditions(self._server_settings),
             )
             # JSON_UNQUOTE that is not over JSON_EXTRACT is reported by its own code above.
             untranslated = [name for name in untranslated if name.upper() != "JSON_UNQUOTE"]
@@ -7584,8 +8138,7 @@ class QueryConverter:
                 )
                 for note in dict.fromkeys(drop_index_notes)
             )
-            if mixed_case is not None:
-                warnings.append(mixed_case)
+            names_at = len(warnings)
             if mixed_label is not None:
                 warnings.append(mixed_label)
         if not self._is_postgres:
@@ -7598,7 +8151,30 @@ class QueryConverter:
                     warnings.append(found)
             # After every check that reads whether a name is quoted (mixed case, a quote
             # mismatch, case-only aliases, the HAVING inlining).
-            _quote_postgres_reserved_names(tree, spellings)
+            reserved = _quote_postgres_reserved_names(
+                tree,
+                spellings,
+                _inventory_table(
+                    [(name, (name.rsplit(".", 1)[-1],)) for name, _columns in self._column_names],
+                    lambda names: names[0],
+                ),
+                fold_tables=self._server_settings.get("lower_case_table_names", "0") != "0",
+            )
+            # The names with upper-case letters: those left unquoted, and those just quoted
+            # whose spelling the inventory did not tell.
+            warnings[names_at:names_at] = [
+                found
+                for found in (
+                    _mixed_case_name_warning([
+                        name for name in mixed_names
+                        if pg_fold_unquoted(name) not in _MYSQL_NAMES_POSTGRES_RESERVES
+                    ]),
+                    _reserved_name_warning(
+                        {name: forms for name, forms in reserved.items() if name in mixed_names}
+                    ),
+                )
+                if found is not None
+            ]
             # After every rewrite: MySQL's !, its chained comparisons and its bit operators
             # in parentheses where PostgreSQL would read them otherwise.
             parenthesize_mysql_operators(tree)
@@ -7630,6 +8206,8 @@ class QueryConverter:
         warnings.extend(_row_lock_warnings(tree, is_postgres=self._is_postgres))
         warnings.extend(_lock_statement_warnings(tree, is_postgres=self._is_postgres))
         warnings.extend(_bit_string_warnings(tree, is_postgres=self._is_postgres))
+        if self._is_postgres:
+            warnings.extend(w for w in self._routine_body_warnings(tree) if w not in warnings)
         if self._is_postgres:
             # A regexp_like() written as ~ / ~*: its operands and itself in parentheses where
             # PostgreSQL would read the operator otherwise (a MySQL one's in the rewrite).
@@ -7775,6 +8353,7 @@ __all__ = [
     "CODE_SEQUENCE_CACHE",
     "CODE_CREATE_TABLE_AS",
     "CODE_MATERIALIZED_VIEW",
+    "CODE_STORED_PROGRAM",
     "CODE_TEST_AS_WRITTEN",
     "CODE_INDEX_ASYNC",
     "CODE_INDEX_FORM",

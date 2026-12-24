@@ -953,6 +953,40 @@ def truncate_trigger_finding_texts() -> tuple[str, str]:
     )
 
 
+# How the advice on a trigger that does not fire for the application on the source starts:
+# Cut over recognises such a trigger by it (ui/cutover_objects.py), so both states share it.
+SOURCE_OFF_TRIGGER_ADVICE = (
+    "Leave it out: it does not fire for the application on the source, so nothing is lost "
+    "without it."
+)
+
+
+def source_off_trigger_finding_texts(state: str, *, on_truncate: bool) -> tuple[str, str]:
+    """``(risk, recommendation)`` for a PostgreSQL trigger the application's writes do not
+    fire on the source (``state``: the collector's ``source_state``, "disabled" or "replica
+    only"). ``on_truncate``: it fires on TRUNCATE too, which Aurora DSQL refuses, so it
+    cannot be kept there disabled either."""
+    if state == "disabled":
+        risk = (
+            "This tool does not migrate triggers. This one is disabled on the source, so it "
+            "does nothing there and Aurora DSQL needs nothing for it."
+        )
+    else:
+        risk = (
+            "This tool does not migrate triggers. This one is replica-only on the source "
+            "(ENABLE REPLICA TRIGGER): it fires only in a session that sets "
+            "session_replication_role to replica. Aurora DSQL cannot set that, so it would "
+            "never fire there."
+        )
+    if state != "disabled" or on_truncate:
+        return risk, SOURCE_OFF_TRIGGER_ADVICE
+    return risk, SOURCE_OFF_TRIGGER_ADVICE + (
+        " To keep it for later, create it after the data load (at cut over for a CDC "
+        "migration) and run ALTER TABLE ... DISABLE TRIGGER on it right after, because a "
+        "trigger is created enabled."
+    )
+
+
 def trigger_finding_parts(
     trigger: object, *, is_postgres: bool
 ) -> tuple[Classification, str, str]:
@@ -960,8 +994,16 @@ def trigger_finding_parts(
     Evaluation's ``TRIGGER_UNSUPPORTED`` and Schema Conversion's note on it: MANUAL, to
     re-create by hand (:func:`trigger_finding_texts`), worded for a trigger that fires on
     TRUNCATE when the collector marked it so (:func:`truncate_trigger_finding_texts`; only a
-    PostgreSQL trigger is ever marked). Every trigger is MANUAL: even a TRUNCATE trigger's
-    logic has an Aurora DSQL form, in a DELETE trigger."""
+    PostgreSQL trigger is ever marked), and before that for one that is disabled or
+    replica-only on the source (:func:`source_off_trigger_finding_texts`). Every trigger is
+    MANUAL: even a TRUNCATE trigger's logic has an Aurora DSQL form, in a DELETE trigger."""
+    state = getattr(trigger, "source_state", None)
+    if state:
+        on_truncate = bool(getattr(trigger, "unsupported_kind", None))
+        return (
+            Classification.MANUAL,
+            *source_off_trigger_finding_texts(state, on_truncate=on_truncate),
+        )
     if getattr(trigger, "unsupported_kind", None):
         return (Classification.MANUAL, *truncate_trigger_finding_texts())
     return (Classification.MANUAL, *trigger_finding_texts(is_postgres=is_postgres))
@@ -1069,8 +1111,9 @@ class TriggerRule(Rule):
     PostgreSQL one, which can usually be re-created from its definition (its trigger
     function is graded on its own, by :class:`ProcedureRule`). A PostgreSQL trigger that
     fires on TRUNCATE, which Aurora DSQL refuses, is MEDIUM too: its logic moves to a
-    statement-level DELETE trigger (:func:`trigger_finding_parts`). The rule id predates
-    Aurora DSQL's trigger support and is kept: the docs and saved sessions name it."""
+    statement-level DELETE trigger (:func:`trigger_finding_parts`). One that is disabled or
+    replica-only on the source is SIMPLE whatever it fires on: it is left out. The rule id
+    predates Aurora DSQL's trigger support and is kept: the docs and saved sessions name it."""
 
     rule_id = "TRIGGER_UNSUPPORTED"
 
@@ -1093,7 +1136,9 @@ class TriggerRule(Rule):
                     risk=risk,
                     recommendation=recommendation,
                     effort=(
-                        EffortLevel.MEDIUM
+                        EffortLevel.SIMPLE
+                        if getattr(trigger, "source_state", None)
+                        else EffortLevel.MEDIUM
                         if getattr(trigger, "unsupported_kind", None)
                         else plain_effort
                     ),
@@ -2689,9 +2734,12 @@ class MySqlViewConversionRule(Rule):
         # Schema Conversion converts each view (a binary column's bytes, a CHAR(n) column's
         # padding), and the views Aurora DSQL cannot write through (a check option over one
         # is left out): the two steps grade it alike.
-        from dsql_migrator.core.converter import mysql_view_index
+        from dsql_migrator.core.converter import mysql_rounds_conditions, mysql_view_index
 
-        table_index, read_only_views = mysql_view_index(inventory.tables, inventory.views, zone)
+        rounds_conditions = mysql_rounds_conditions(inventory.server_settings)
+        table_index, read_only_views = mysql_view_index(
+            inventory.tables, inventory.views, zone, rounds_conditions
+        )
         for view in inventory.views:
             if getattr(view, "unsupported_kind", None) or not (view.definition or "").strip():
                 continue  # graded by VIEW_DEFINITION_UNREADABLE and the kind rules
@@ -2700,6 +2748,7 @@ class MySqlViewConversionRule(Rule):
                 tables=inventory.tables,
                 table_index=table_index,
                 read_only_views=read_only_views,
+                rounds_conditions=rounds_conditions,
             )
             for warning in converted.warnings:
                 findings.append(
@@ -4909,6 +4958,8 @@ __all__ = [
     "TRIGGER_TIMING",
     "trigger_finding_texts",
     "truncate_trigger_finding_texts",
+    "SOURCE_OFF_TRIGGER_ADVICE",
+    "source_off_trigger_finding_texts",
     "trigger_finding_parts",
     "routine_finding_texts",
     "unsupported_routine_finding_texts",

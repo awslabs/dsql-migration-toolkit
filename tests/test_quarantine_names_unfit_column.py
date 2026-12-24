@@ -348,12 +348,17 @@ def test_an_infinity_never_fits_a_numeric_and_a_nan_always_does() -> None:
     assert unfit_columns({"i": Decimal("-Infinity")}, specs, "22003") == ()
 
 
-def test_the_character_rule_and_the_sqlstate_picks_the_kinds() -> None:
+def test_the_character_rule_and_a_row_with_a_number_and_a_string_names_both() -> None:
     specs = {"c": column_range("character varying", 3), "n": _N186,
              "f": column_range("character", 2)}
     row = {"c": "abcd", "n": Decimal("1E+20"), "f": "xy  "}
-    assert unfit_columns(row, specs, "22001") == (("c", "character varying(3)"),)
-    assert unfit_columns(row, specs, "22003") == (("n", "numeric(18,6)"),)
+    # Aurora DSQL reports only the first value it refuses, a number or a string: both columns
+    # are named whichever it was, so the second is not found out on the next load.
+    both = (("c", "character varying(3)"), ("n", "numeric(18,6)"))
+    assert unfit_columns(row, specs, "22001") == both
+    assert unfit_columns(row, specs, "22003") == both
+    assert unfit_columns({**row, "n": Decimal("1")}, specs, "22003") == both[:1]
+    assert unfit_columns({**row, "c": "abc"}, specs, "22001") == both[1:]
     assert unfit_columns(row, specs, "54000") == ()
     assert unfit_columns({"c": "ab\u00e9"}, specs, "22001") == ()  # characters, not bytes
     assert unfit_columns({"c": "abc \t"}, specs, "22001") == (("c", "character varying(3)"),)

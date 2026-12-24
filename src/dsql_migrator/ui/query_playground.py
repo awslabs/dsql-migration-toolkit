@@ -152,6 +152,7 @@ _WARNING_HEADERS: dict[str, str] = {
     "SEQUENCE_CACHE": "Sequence CACHE Aurora DSQL refuses",
     "CREATE_TABLE_AS": "No CREATE TABLE AS on Aurora DSQL",
     "MATERIALIZED_VIEW": "No materialized views on Aurora DSQL",
+    "STORED_PROGRAM": "Stored program to rewrite for Aurora DSQL",
     "TEST_AS_WRITTEN": "Testable on the target as written",
     "INDEX_ASYNC": "Index written as CREATE INDEX ASYNC",
     "INDEX_FORM": "Index to review",

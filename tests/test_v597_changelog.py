@@ -689,11 +689,13 @@ def test_the_known_issues_are_four_lines_the_still_line_last(language: str) -> N
     assert lines[-1].startswith(_STILL[language]), language
 
 
-# A column over 63 bytes in a changed key, or a referenced one: compared with the full name.
+# A column over 63 bytes in a changed key, or a referenced one: v0.1.597 compared the full name
+# with the catalog's (its Known issues line). DELIBERATE v0.1.602 update: both are fixed, so
+# these assert the fix (tests/test_v602_long_names.py); the released line stays pinned below.
 _LONG_KEY = "tenant_" + "k" * 57
 
 
-def test_an_append_with_a_long_column_in_a_changed_key_is_refused() -> None:
+def test_an_append_with_a_long_column_in_a_changed_key_loads() -> None:
     from tests.test_ui_data_migration import (
         _FakeExporter,
         _FakeImporter,
@@ -724,21 +726,19 @@ def test_an_append_with_a_long_column_in_a_changed_key_is_refused() -> None:
         # Aurora DSQL holds the applied key, its long column cut to 63 bytes.
         target_pk_reader=lambda _t: [pg_stored_name(_LONG_KEY), "id"],
     )
-    with pytest.raises(RuntimeError, match="a primary key cannot be changed by appending"):
-        migrator.migrate_table(orders)
+    migrator.migrate_table(orders)
 
 
-def test_a_long_referenced_column_reads_as_no_unique_index() -> None:
+def test_a_long_referenced_column_is_matched_by_its_stored_name() -> None:
     from dsql_migrator.core.target_introspector import unique_index_state
 
     from tests.test_target_introspector import _IdxConnection
 
-    # A valid unique index on the column, named as Aurora DSQL stores it: the foreign-key
-    # pass reads "absent", so it does not wait for one still building.
+    # A valid unique index on the column, named as Aurora DSQL stores it.
     ready = _IdxConnection(rows=[("ux", True, [pg_stored_name(_LONG_KEY)])])
     assert unique_index_state(
         "app.parent", [_LONG_KEY], connection_factory=lambda: ready
-    ) == "absent"
+    ) == "valid"
 
 
 _FOREIGN_KEY = {"en": "foreign-key pass", "ko": "외래 키 단계", "ja": "外部キーの段階"}
@@ -750,12 +750,15 @@ def test_the_long_key_line(language: str) -> None:
     assert _FOREIGN_KEY[language] in line, language
 
 
-def test_mysql_bit_operators_are_left_to_aurora_dsqls_signed_reading() -> None:
-    # MySQL: ~0 is 18446744073709551615, 1 << 40 is 1099511627776; Aurora DSQL computes in
-    # the operands' own signed type (-1, and 256 for a plain integer). Converted as written.
-    for sql in ("SELECT ~0 FROM t", "SELECT 1 << 40 FROM t"):
-        result = _convert(sql)
-        assert (result.converted_sql, result.classification) == (sql, Classification.AUTO)
+def test_mysql_bit_operators_are_written_over_64_bits_since() -> None:
+    # This release left MySQL's unsigned 64-bit reading a known issue; it is fixed since: a
+    # shift is computed over a bigint, and a result whose top bit is set is flagged.
+    shifted = _convert("SELECT 1 << 40 FROM t")
+    assert shifted.converted_sql == "SELECT CAST(1 AS BIGINT) << 40 FROM t"
+    assert shifted.classification is Classification.AUTO
+    complement = _convert("SELECT ~0 FROM t")
+    assert complement.converted_sql == "SELECT ~0 FROM t"
+    assert complement.classification is Classification.MANUAL
     assert _convert("SELECT -2 ^ 1 FROM t").converted_sql == "SELECT -2 # 1 FROM t"
 
 
@@ -821,7 +824,8 @@ def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
         ("TRIGGER", "shop.trg_bi"): STATUS_ENABLED, ("TRIGGER", "shop.renamed"): STATUS_MISSING,
     }
     assert uic._OBJECT_STATUS_SUFFIX[STATUS_MISSING] == "not found under this name"
-    # The PostgreSQL collector reads no trigger state.
+    # The PostgreSQL collector read no trigger state: fixed in v0.1.602 (deliberate update;
+    # this pin held the limit here), in the same one query.
     asked: list = []
 
     class _Connection:
@@ -830,8 +834,8 @@ def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
             return SimpleNamespace(mappings=lambda: [{"name": "orders.audit", "on_truncate": False}])
 
     _pg_collect_triggers(_Connection(), "app")
-    assert "tgenabled" not in asked[0]
-    assert not any("enabled" in field for field in ObjectRef.model_fields)
+    assert len(asked) == 1 and "t.tgenabled::text AS state" in asked[0]
+    assert ObjectRef.model_fields["source_state"].default is None
     # Aurora DSQL's trigger state is read, so the line names the source's.
     from dsql_migrator.core.target_introspector import TARGET_TRIGGERS_QUERY
 
@@ -855,9 +859,9 @@ def test_what_the_still_line_names_still_holds(monkeypatch) -> None:
     assert _convert(
         "SELECT id FROM t WHERE d", column_types=_typed(("d", "decimal(5,2)"))
     ).converted_sql == "SELECT id FROM t WHERE d <> 0"
-    # An E'' string continued with \' is still a parse error.
+    # An E'' string continued with \' is read since v0.1.602 (deliberate update).
     escaped = _convert("SELECT E'a'\n'it\\'s'", SourceType.POSTGRES)
-    assert [w.code for w in escaped.warnings] == ["PARSE_ERROR"]
+    assert escaped.converted_sql == "SELECT E'a'\n'it\\'s'" and escaped.warnings == []
     # The CDC check's inner-domain NOT NULL: FIXED in v0.1.601, so this now asserts the new
     # behaviour. The probe still folds a domain's NOT NULL one level deep (the field Debezium
     # marks required), but the check judges the target by the applied target DDL: a column
@@ -940,8 +944,7 @@ def test_each_section_the_bullet_names_holds_its_change() -> None:
         _manual_section("06-limitations.md", "6.2")
     )
     section_9_1 = _manual_section("09-query-validation.md", "9.1")
-    for change in ("becomes one `SET` per setting", "MySQL computes bit operators in unsigned "
-                   "64 bits", "A bit string (`B'...'`, `X'...'`) is"):
+    for change in ("becomes one `SET` per setting", "Bit operators are computed over 64 bits", "A bit string (`B'...'`, `X'...'`) is"):
         assert change in section_9_1, change
     assert "in CDC only, which has none, it refuses to run while exclusions are in play" in (
         _manual_section("13-excluding-tables-and-columns.md", "13.6")

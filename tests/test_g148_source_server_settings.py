@@ -404,6 +404,7 @@ def test_mysql_reads_the_global_values_once_with_the_names_bound() -> None:
         # MySQL 5.7: no default_collation_for_utf8mb4.
         "div_precision_increment": "4",
         "group_concat_max_len": "1024",
+        "version": "8.0.46",
         "max_connections": "100",  # not asked for
     }
     connection = _VariablesConnection(variables)

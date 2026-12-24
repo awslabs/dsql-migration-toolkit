@@ -329,10 +329,10 @@ class _Catalog:
 _ROWS = [
     ("app", "orders", "orders_audit", "O", _INSERT_OR_UPDATE,
      "CREATE TRIGGER orders_audit AFTER INSERT OR UPDATE ON app.orders FOR EACH ROW "
-     "EXECUTE FUNCTION app.audit_fn()"),
+     "EXECUTE FUNCTION app.audit_fn()", "r"),
     # Same schema, a table not captured: dropped client-side.
-    ("app", "notes", "notes_audit", "O", _INSERT_OR_UPDATE, "CREATE TRIGGER notes_audit"),
-    ("shop", "items", "items_off", "D", _INSERT_OR_UPDATE, "CREATE TRIGGER items_off"),
+    ("app", "notes", "notes_audit", "O", _INSERT_OR_UPDATE, "CREATE TRIGGER notes_audit", "r"),
+    ("shop", "items", "items_off", "D", _INSERT_OR_UPDATE, "CREATE TRIGGER items_off", "r"),
 ]
 
 

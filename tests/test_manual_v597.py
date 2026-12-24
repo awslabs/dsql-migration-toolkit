@@ -440,16 +440,33 @@ _SENTENCES_9_1 = {
         "もう一方のオペランドが数値なら整数にキャストされます（Evaluation が列の型を読み取った後"
         "は、`x = y < z` は `CAST(x = y AS INT) < z` になります）。",
     },
+    "sixty_four_bits": {
+        "en": "Bit operators are computed over 64 bits, as on MySQL: `1 << 40` becomes `CAST(1 AS "
+        "BIGINT) << 40`, a `BIGINT UNSIGNED` or `DECIMAL` operand is cast to `BIGINT`, and a `FLOAT` "
+        "or `DOUBLE` one is flagged.",
+        "ko": "비트 연산은 MySQL처럼 64비트로 계산되도록 씁니다: `1 << 40`은 `CAST(1 AS BIGINT) << 40`이 "
+        "되고, `BIGINT UNSIGNED`나 `DECIMAL` 피연산자는 `BIGINT`로 캐스트하며, `FLOAT`이나 `DOUBLE` "
+        "피연산자는 표시합니다.",
+        "ja": "ビット演算は MySQL と同じく 64 ビットで計算するように書きます: `1 << 40` は "
+        "`CAST(1 AS BIGINT) << 40` になり、`BIGINT UNSIGNED` や `DECIMAL` のオペランドは "
+        "`BIGINT` にキャストされ、`FLOAT` や `DOUBLE` のオペランドにはフラグが付きます。",
+    },
     "unsigned": {
-        "en": "MySQL computes bit operators in unsigned 64 bits and Aurora DSQL in the operands' "
-        "own signed type, so `~`, a negative operand or a large shift can give another number "
-        "(`~0` is 18446744073709551615 on MySQL, -1 on Aurora DSQL).",
-        "ko": "MySQL은 비트 연산을 부호 없는 64비트로, Aurora DSQL은 피연산자 자체의 부호 있는 "
-        "타입으로 계산하므로, `~`, 음수 피연산자, 큰 시프트는 다른 수가 될 수 있습니다(`~0`은 "
-        "MySQL에서 18446744073709551615, Aurora DSQL에서 -1).",
-        "ja": "MySQL はビット演算を符号なし 64 ビットで、Aurora DSQL はオペランド自体の符号付きの型で"
-        "計算するため、`~`、負のオペランド、大きなシフトでは別の数になることがあります（`~0` は "
-        "MySQL では 18446744073709551615、Aurora DSQL では -1）。",
+        "en": "Aurora DSQL's `BIGINT` is signed, so a result with its top bit set is negative "
+        "there (`~0` is 18446744073709551615 on MySQL, -1 on Aurora DSQL): `~`, a negative "
+        "operand and a negated shift count (`1 << -n`) are flagged with the expression that gives "
+        "MySQL's number.",
+        "ko": "Aurora DSQL의 `BIGINT`는 부호가 있으므로 최상위 비트가 켜진 결과는 음수가 됩니다(`~0`은 "
+        "MySQL에서 18446744073709551615, Aurora DSQL에서 -1). 그래서 `~`, 음수 피연산자, 부호를 "
+        "뒤집은 시프트 횟수(`1 << -n`)는 MySQL의 수를 내는 식과 함께 표시합니다.",
+        "ja": "Aurora DSQL の `BIGINT` は符号付きなので、最上位ビットが立った結果は負の数になります"
+        "（`~0` は MySQL では 18446744073709551615、Aurora DSQL では -1）。そのため `~`、負の"
+        "オペランド、符号を反転したシフト量（`1 << -n`）には、MySQL の数になる式を添えてフラグを付けます。",
+    },
+    "shift_count": {
+        "en": "a shift count that can be negative or 64 or more,",
+        "ko": "음수이거나 64 이상이 될 수 있는 시프트 횟수,",
+        "ja": "負または 64 以上になりうるシフト量、",
     },
     "mysql_bit_literal": {
         "en": "A MySQL bit-value or hexadecimal literal (`b'101'`, `x'1F'`, `0x1F`) becomes a "
@@ -545,8 +562,18 @@ _FACTS_9_1 = [
     (MYSQL, "SELECT id FROM t WHERE !x IS NULL", "SELECT id FROM t WHERE (NOT (x <> 0)) IS NULL",
      AUTO, []),
     (MYSQL, "SELECT id FROM t WHERE !qty", "SELECT id FROM t WHERE NOT (qty <> 0)", AUTO, []),
-    # A bit operator's value is not rewritten: ~0 stays ~0, which Aurora DSQL computes signed.
-    (MYSQL, "SELECT ~0", "SELECT ~0", AUTO, []),
+    # A bit operator is computed over 64 bits; a result whose top bit is set is flagged.
+    (MYSQL, "SELECT 1 << 40", "SELECT CAST(1 AS BIGINT) << 40", AUTO, []),
+    (MYSQL, "SELECT ~0", "SELECT ~0", MANUAL_GRADE, ["MYSQL_SEMANTICS"]),
+    (MYSQL, "SELECT 1 << -x FROM t", "SELECT CAST(1 AS BIGINT) << -x FROM t", MANUAL_GRADE, ["MYSQL_SEMANTICS"]),
+    # Not flagged: what depends on the data.
+    (MYSQL, "SELECT x | 1 FROM t", "SELECT x | 1 FROM t", AUTO, []),
+    (MYSQL, "SELECT 1 << x FROM t", "SELECT CAST(1 AS BIGINT) << x FROM t", AUTO, []),
+    # ~* ignores case for A to Z only: a pattern of those letters is Automatic.
+    (MYSQL, "SELECT id FROM t WHERE REGEXP_LIKE(name, 'ss', 'i')",
+     "SELECT id FROM t WHERE CAST(name AS TEXT) ~* 'ss'", AUTO, []),
+    (MYSQL, "SELECT id FROM t WHERE REGEXP_LIKE(name, 'ß', 'i')",
+     "SELECT id FROM t WHERE CAST(name AS TEXT) ~* 'ß'", MANUAL_GRADE, ["MYSQL_SEMANTICS"]),
     # A MySQL bit-value or hexadecimal literal becomes a bit string, flagged.
     (MYSQL, "SELECT b'101', x'1F', 0x1F", "SELECT b'101', x'1F', x'1F'", MANUAL_GRADE,
      ["BIT_STRING"]),

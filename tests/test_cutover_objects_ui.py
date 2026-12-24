@@ -13,8 +13,9 @@ triggers did. Pinned here:
   create the triggers on each path; an aggregate or window function (no Aurora DSQL form)
   is counted apart and never as something to create; without such items the screen is
   unchanged and the numbered steps stay 1-5 / 1-6;
-- **Check Aurora DSQL** shows only with a target and a name to check (not for a list of only
-  aggregates and window functions), reads nothing on a render, runs in the background as a
+- **Check Aurora DSQL** shows only with a target and something to look up: a name, or a
+  migrated table (v0.1.602: with no name listed the block is one sentence and the check, for
+  a trigger the operator disabled for the load or CDC); it reads nothing on a render, runs in the background as a
   job kept out of the store, and says while it runs; the click reads the schemas of the
   migrated tables (the recorded selection, else the inventory's) and lists only their
   disabled triggers;
@@ -376,9 +377,39 @@ def test_without_an_aggregate_the_text_says_nothing_of_one() -> None:
 def test_no_item_leaves_the_screen_unchanged(cdc_in_use: bool) -> None:
     plain = _Ui()
     _render_cutover_section(plain, _cutover_summary(), _no_drift(), cdc_in_use=cdc_in_use)
-    with_none = _section((), cdc_in_use=cdc_in_use, on_check_objects=lambda: None)
+    with_none = _section((), cdc_in_use=cdc_in_use, on_check_objects=None)
     assert with_none.texts == plain.texts
     assert "trigger" not in plain.body().lower()
+
+
+_CHECK_HEADER = "Before you repoint: check for disabled triggers"
+_CHECK_SENTENCE = (
+    "If you disabled a trigger on Aurora DSQL for the load or CDC, enable it again before you "
+    "repoint."
+)
+_NONE_DISABLED = "No disabled trigger on the migrated tables"
+
+
+def test_with_no_item_the_check_is_still_offered_in_one_sentence() -> None:
+    # FAILS WITHOUT THE FIX: nothing was drawn, though the Full Load and Start CDC dialogs ask
+    # the operator to disable a trigger of their own and enable it again later.
+    ui = _section((), on_check_objects=lambda: None)
+    at = ui.texts.index(_CHECK_HEADER)
+    assert ui.texts[at + 1] == _CHECK_SENTENCE and ui.buttons("Check Aurora DSQL")
+    assert _HEADER not in ui.texts and "Evaluation found" not in ui.body()
+
+
+def test_with_no_item_the_result_is_a_success_row_or_the_enable_statements() -> None:
+    ui = _section((), on_check_objects=lambda: None, objects_check=_check(()))
+    assert _NONE_DISABLED in ui.texts and "0 of 0" not in ui.body()
+    assert not any(e.text == "Heads-up" for e in ui.elements)
+    off = _check((), [_t("shop", "orders", "legacy", "D"), _t("shop", "orders", "on")])
+    ui = _section((), on_check_objects=lambda: None, objects_check=off)
+    assert "ALTER TABLE shop.orders ENABLE TRIGGER legacy;" in ui.texts
+    assert _ENABLE_LINE in ui.texts and _NONE_DISABLED not in ui.texts
+    line = "Disabled on Aurora DSQL, on the migrated tables (checked 10:42 UTC):"
+    assert _tone_of(ui.label_el(line)) == "info"
+    assert "source's list" not in ui.body() and "0 of 0" not in ui.body()
 
 
 @pytest.mark.parametrize("cdc_in_use, numbers", [(True, 6), (False, 5)])
@@ -481,7 +512,8 @@ def test_a_check_with_a_disabled_trigger_is_a_heads_up_with_its_enable_statement
     at = texts.index("On Aurora DSQL: 3 of 3 found")
     assert texts[at + 1] == "Heads-up"
     assert texts[at + 2] == "checked 10:42 UTC; 1 trigger disabled"
-    assert "shop.trg_orders_bi — disabled" in texts
+    # DELIBERATE v0.1.602 UPDATE, here and below: a found MySQL trigger names its table.
+    assert "shop.trg_orders_bi — disabled, on shop.orders" in texts
     assert "shop.recalc — found" in texts and "shop.fmt_total — found" in texts
     statement = "ALTER TABLE shop.orders ENABLE TRIGGER trg_orders_bi;"
     assert texts.index(_ENABLE_LINE) < texts.index(statement)
@@ -497,7 +529,7 @@ def test_a_missing_name_reads_not_found_and_is_a_heads_up() -> None:
     at = texts.index("On Aurora DSQL: 2 of 3 found")
     assert (texts[at + 1], texts[at + 2]) == ("Heads-up", "checked 10:42 UTC")
     assert "shop.fmt_total — not found under this name" in texts
-    assert "shop.trg_orders_bi — enabled" in texts
+    assert "shop.trg_orders_bi — enabled, on shop.orders" in texts
     assert _ENABLE_LINE not in texts  # nothing to enable
 
 
@@ -508,7 +540,7 @@ def test_a_replica_only_trigger_gets_its_suffix_and_a_plain_enable() -> None:
     )
     ui = _section(groups, objects_check=check, on_check_objects=lambda: None)
     texts = ui.texts
-    assert "shop.trg_orders_bi — replica only (never fires on Aurora DSQL)" in texts
+    assert "shop.trg_orders_bi — replica only (never fires on Aurora DSQL), on shop.orders" in texts
     at = texts.index("On Aurora DSQL: 3 of 3 found")
     assert (texts[at + 1], texts[at + 2]) == (
         "Heads-up", "checked 10:42 UTC; 1 trigger replica only"
@@ -688,6 +720,25 @@ def test_the_ack_clause_counts_the_ones_with_no_aurora_dsql_form_apart() -> None
     )
 
 
+def test_a_disabled_trigger_adds_its_count_when_no_name_is_checked() -> None:
+    found = _check((), [_t("shop", "orders", f"t{i}", "D") for i in range(2)])
+    assert uic._cutover_objects_ack_clause((), found) == (
+        "; 2 triggers disabled on the migrated tables (Aurora DSQL check 10:42 UTC)"
+    )
+    aggregates = (_pg_groups()[-1],)
+    assert uic._cutover_objects_ack_clause(aggregates, found) == (
+        "; triggers and routines left to the operator: 1 with no Aurora DSQL form (Aurora DSQL "
+        "check 10:42 UTC: 2 triggers disabled on the migrated tables)"
+    )
+    # A check that found none, or failed, leaves the clause as it was.
+    failed = CutoverObjectsCheck(
+        checked_at=_NOW, status={}, enable_statements=(), also_disabled=(), error="boom")
+    for check in (_check(()), failed):
+        assert uic._cutover_objects_ack_clause((), check) == ""
+        assert uic._cutover_objects_ack_clause(aggregates, check) == (
+            uic._cutover_objects_ack_clause(aggregates, None))
+
+
 def test_no_item_gives_no_clause() -> None:
     assert uic._cutover_objects_ack_clause((), None) == ""
     assert uic._cutover_objects_ack_clause((), _a_check()) == ""
@@ -848,7 +899,7 @@ def test_the_click_reads_aurora_dsql_with_the_sessions_profile_and_shows_the_res
     ]
     assert catalog.closed == catalog.connects == 2
     texts = render().texts
-    assert "shop.trg_orders_bi — disabled" in texts and "shop.fmt_total — found" in texts
+    assert "shop.trg_orders_bi — disabled, on shop.orders" in texts and "shop.fmt_total — found" in texts
     assert "On Aurora DSQL: 2 of 2 found" in texts
     assert "ALTER TABLE shop.orders ENABLE TRIGGER trg_orders_bi;" in texts
     assert state.cutover_objects_check is not None
@@ -948,11 +999,13 @@ def test_the_check_runs_as_a_job_kept_out_of_the_store_and_shows_it_runs(monkeyp
     jobs.status = "DONE"
     ui = render()
     assert "Checking Aurora DSQL" not in ui.texts
-    assert "shop.trg_orders_bi — enabled" in ui.texts
+    assert "shop.trg_orders_bi — enabled, on shop.orders" in ui.texts
     assert ui.buttons("Check again") and not ui.timers
 
 
-def test_no_target_or_only_aggregates_show_no_check(monkeypatch) -> None:
+def test_no_target_shows_no_check_and_only_aggregates_check_for_disabled_ones(
+    monkeypatch,
+) -> None:
     render, _runner, _state = _screen(monkeypatch, target=False)
     ui = render()
     assert _HEADER in ui.texts and not ui.buttons("Check Aurora DSQL")
@@ -964,7 +1017,59 @@ def test_no_target_or_only_aggregates_show_no_check(monkeypatch) -> None:
     ui = render()
     assert _NO_FORM_HEADER in ui.texts and _HEADER not in ui.texts
     assert "Functions: Unsupported, effort Significant (1)" in ui.texts
-    assert not ui.buttons("Check Aurora DSQL") and not ui.buttons("Check again")
+    # DELIBERATE v0.1.602 UPDATE (it asserted no button): the aggregate is still not looked
+    # up, but a trigger disabled for the load is.
+    assert _CHECK_SENTENCE in ui.texts and _CHECK_HEADER not in ui.texts
+    assert ui.buttons("Check Aurora DSQL")
+
+
+def _no_items(**kw) -> dict:
+    return dict(is_postgres=False, tables=["shop.orders"], **kw)
+
+
+def test_with_no_item_the_click_reads_the_triggers_once_and_no_routine(monkeypatch) -> None:
+    # FAILS WITHOUT THE FIX: no button, no read, and the disabled trigger stayed unseen.
+    catalog = _Catalog(triggers=[_t("shop", "orders", "legacy", "D"),
+                                 _t("shop", "elsewhere", "other", "D")])
+    logged: list = []
+    render, runner, state = _screen(monkeypatch, groups_of=_no_items(), catalog=catalog,
+                                    logged=logged)
+    (button,) = render().buttons("Check Aurora DSQL")
+    assert catalog.connects == 0
+    button.kwargs["on_click"]()
+    assert catalog.executed == [(TARGET_TRIGGERS_QUERY, {"schemas": ["shop"]})]
+    ui = render()
+    assert "ALTER TABLE shop.orders ENABLE TRIGGER legacy;" in ui.texts
+    assert "elsewhere" not in ui.body()
+    runner()
+    stamp = uic._objects_check_stamp(state.cutover_objects_check)
+    assert f"; 1 trigger disabled on the migrated tables (Aurora DSQL check {stamp})" in (
+        _ack(logged))
+
+
+def test_with_every_trigger_on_an_unselected_table_the_check_is_offered(monkeypatch) -> None:
+    groups_of = dict(is_postgres=True, tables=["app.orders", "app.items"],
+                     triggers=[_trigger("app.items.audit")])
+    catalog = _Catalog()
+    render, _runner, _state = _screen(monkeypatch, postgres=True, groups_of=groups_of,
+                                      selection=["app.orders"], catalog=catalog)
+    ui = render()
+    assert _CHECK_HEADER in ui.texts and "app.items.audit" not in ui.texts
+    (button,) = ui.buttons("Check Aurora DSQL")
+    button.kwargs["on_click"]()
+    assert _NONE_DISABLED in render().texts
+
+
+@pytest.mark.parametrize("kw", [{"target": False}, {"groups_of": dict(is_postgres=False)}])
+def test_with_no_item_and_no_target_or_no_table_nothing_is_drawn_or_read(monkeypatch, kw) -> None:
+    catalog = _Catalog()
+    kw = {"groups_of": _no_items(), **kw}
+    render, _runner, state = _screen(monkeypatch, catalog=catalog, **kw)
+    ui = render()
+    assert _CHECK_HEADER not in ui.texts and not ui.buttons("Check Aurora DSQL")
+    session = SimpleNamespace(target_config=None if kw.get("target") is False else _TARGET)
+    uic._run_cutover_objects_check(session, state, ())
+    assert state.cutover_objects_check is None and catalog.connects == 0
 
 
 def test_a_postgres_trigger_on_a_table_not_migrated_is_not_listed(monkeypatch) -> None:

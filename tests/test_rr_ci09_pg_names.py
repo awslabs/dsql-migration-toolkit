@@ -208,7 +208,9 @@ def test_pg_names_is_standard_library_only() -> None:
     imports = [
         node for node in _tree("pg_names.py").body if isinstance(node, (ast.Import, ast.ImportFrom))
     ]
-    assert [ast.unparse(node) for node in imports] == ["from __future__ import annotations"]
+    assert [ast.unparse(node) for node in imports] == [
+        "from __future__ import annotations", "from typing import Iterable"
+    ]
 
 
 _COPY_MODULES = (

@@ -147,7 +147,7 @@ Aurora DSQL でうまく動かすための助言です: 無視した場合に失
   マイグレーションならカットオーバー時に) 作成します。
   **イベント**: そのスケジュールをデータベースの外へ移します。
 - **テキストの比較が変わる** (`CI_COLLATION`): Aurora DSQL はテキストをバイトで比較するため、
-  大文字小文字を区別しない MySQL の照合順序では `=`、`LIKE`、`UNIQUE` が大文字小文字を区別するように
+  大文字小文字を区別しない MySQL の照合順序では `=`、`LIKE`、`REGEXP`、`UNIQUE` が大文字小文字を区別するように
   なります。
 - **破棄されたデフォルト**、または MySQL の `ON UPDATE CURRENT_TIMESTAMP` (`DEFAULT_DROPPED`、
   `ON_UPDATE_TIMESTAMP`): アプリケーションで値を設定します。
@@ -326,7 +326,10 @@ PostgreSQL 18 のキーは作成されません (`PG_FK_NOT_ENFORCED`、`PG_FK_P
   トリガーも示し、それぞれの `CREATE TRIGGER` をコピーできるように表示します:
   データのロードが終わってから (CDC マイグレーションなら最終ドレインの後、
   カットオーバー時に) 実行してください。Replace するビューもトリガーを失い、
-  そのトリガーも同じように示します。
+  そのトリガーも同じように示します。大文字と小文字が混在する名前のビューについて
+  v0.1.570 以前が小文字の名前で作成したコピー (`shop."V_Orders"` なら `shop.v_orders`) の
+  トリガーも含まれます: このコピーは削除されたまま作り直されないため、そのステートメントでは
+  `ON` の後にビュー本来の名前を書いてください。
 - **Apply results** は、各オブジェクトを作成・スキップ・失敗のいずれかとして示します。
   失敗したオブジェクトの DDL を修正し、**Retry failed (N)** をクリックします。
 - **Expand all** の横の **Export report:** **HTML** / **JSON** は、
@@ -555,7 +558,7 @@ DSQL では `text` のほうが長い値を保持できます。Full Load は、
 | PostgreSQL 型 | Aurora DSQL 型 | 分類 | CDC | 知っておくべきこと |
 |---|---|---|---|---|
 | `date`, `time without time zone`, `timestamp without time zone`, `timestamp with time zone` (`time`, `timestamp`, `timestamptz`) | `date`, `time`, `timestamp`, `timestamptz` | AUTO | — | 同じ型と精度です。 |
-| `time with time zone` (`timetz`) | `timetz` | AUTO | — | 主キーやインデックスの一部にできません (`PG_UNINDEXABLE_COLUMN`)。CDC では、`24:00:00+00` の値は `00:00:00+00` として届きます。 |
+| `time with time zone` (`timetz`) | `timetz` | AUTO | — | 主キーやインデックスの一部にできません (`PG_UNINDEXABLE_COLUMN`)。CDC では、`24:00:00+00` の値は `00:00:00+00` として届きます (Full Load はそのままコピーします)。Validation は 2 つの値を等しいものとして読むため、この違いを報告しません: CDC がすべての変更を適用した後、カットオーバーの前に、Aurora DSQL でそうした行を更新してください。 |
 | `interval`, with or without fields or a precision (`interval day to second`, `interval(3)`) | `interval` | AUTO | — | フィールドは保たれ、精度は宣言から削除されます (値からは削除されません)。主キーやインデックスの一部にできません (`PG_UNINDEXABLE_COLUMN`)。 |
 
 #### 文字列、バイナリ、構造化
@@ -578,14 +581,14 @@ DSQL では `text` のほうが長い値を保持できます。Full Load は、
 |---|---|---|---|---|
 | A user-defined enum (`CREATE TYPE … AS ENUM`) | `text`, with a CHECK on the values | MANUAL `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL には `CREATE TYPE` がありません。CHECK が許可される値を保ち、デフォルトはテキストとして保たれます。並べ替えは enum の順序ではなくアルファベット順になります。 |
 | A composite type (`CREATE TYPE … AS (…)`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | Aurora DSQL には `CREATE TYPE` がありません。Schema Conversion で列を `text` に変更してください (その場合 Full Load は、`(1,abc)` のような値のテキスト形式をコピーします)。 |
-| A domain (`CREATE DOMAIN`) | As on the source | MANUAL `PG_UNSUPPORTED_TYPE` | — | ツールは domain を作成しません: 適用する前に Aurora DSQL で domain を作成する (定義はソースから `\dD+` でコピーします。そのスキーマがまだ Aurora DSQL にない場合は、先に `CREATE SCHEMA IF NOT EXISTS` で作成します) か、Schema Conversion で列を domain の基本型 (とその CHECK) に変更してください。別の domain を基にした domain は、最終的に基になっている型で分類されます: domain を内側から作成するか、列をその型に変更してすべての domain の CHECK を追加し直してください。サイズの確認 (`OVERSIZED_LOB`) は基本型に従います: `text`、`bytea`、`json`、`jsonb` を基にした domain は、その型と同じようにフラグ付けされます。CDC はこの列を基本型として扱います。 |
+| A domain (`CREATE DOMAIN`) | As on the source | MANUAL `PG_UNSUPPORTED_TYPE` | — | ツールは domain を作成しません: 適用する前に Aurora DSQL で domain を作成する (定義はソースから `\dD+` でコピーします。そのスキーマがまだ Aurora DSQL にない場合は、先に `CREATE SCHEMA IF NOT EXISTS` で作成します) か、Schema Conversion で列を domain の基本型 (とその CHECK) に変更してください。別の domain を基にした domain は、最終的に基になっている型で分類されます: domain を内側から作成するか、列をその型に変更してすべての domain の CHECK を追加し直してください。サイズの確認 (`OVERSIZED_LOB`) は基本型に従います: `text`、`bytea`、`json`、`jsonb` を基にした domain は、その型と同じようにフラグ付けされます。長さのない `character varying` を基にした domain は、代わりに `text` を基にして作成してください: Aurora DSQL では、値は `varchar` で最大 65,535 バイト、`text` で 1 MiB を保持します。テーブルが Aurora DSQL に作成された後は、Data Migration ステップのサイズの確認は、そこで domain の基になっている型の上限を使います。CDC はこの列を基本型として扱います。 |
 | A domain over a type Aurora DSQL lacks (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | この domain は Aurora DSQL で作成できません: Schema Conversion で列の型を変更してください (例: `money` を基にした domain なら `numeric(23,4)` に、それ以外なら `text` に)。CDC はこの列を基本型として扱います: `cube` のように、この表で *NULL で届く* とされている型を基にした domain も、NULL で届きます。別の domain を基にし、最終的に Aurora DSQL にない型を基にしている domain も同じ分類になります。65535 を超える `varchar(n)` や 4096 を超える `char(n)` を基にした domain も、Aurora DSQL が拒否するため同じ分類になります: 列を `text` に変更してください。 |
 | `int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | テキスト形式 (`[1,5)`) で保たれ、範囲演算子 (`@>`、`&&`) と関数 (`lower()`、`upper()`) はもう使えません。 |
 | `int4multirange`, `int8multirange`, `nummultirange`, `tsmultirange`, `tstzmultirange`, `datemultirange` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL で届く | 範囲型と同じです (テキスト形式は `{[1,3),[5,7)}`)。 |
 | A user-defined range (`CREATE TYPE … AS RANGE`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | Schema Conversion で列を `text` に変更してください。 |
 | `point` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | テキスト形式 (`(1,2)`) で保たれ、幾何演算子はもう使えません。 |
 | `line`, `lseg`, `box`, `path`, `polygon`, `circle` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL で届く | `point` と同じです。 |
-| `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | 同じ型のままで、演算子・関数・インデックスもそのまま使えます。CDC で移すには、0.1.592 以降のバージョンがデプロイした CDC インフラ (シンクプラグイン v58) が必要です。`inet` のキー列は `inet` のままにしてください。`text` に変えると、同じホストアドレスが Full Load からは `1.2.3.4/32`、CDC からは `1.2.3.4` として入るため、CDC は Full Load が書いた行を見つけられません。CDC の更新では同じ行がもう 1 行でき、削除ではその行が残ったままになります。このようなキーを `inet` に戻すには (0.1.591 以前のバージョンが `text` で作ったキーも含めて)、テーブルを作り直してください ([最終状態](#最終状態))。Full load + CDC では、Full Load ステップ (ロードの前) と Start CDC (ロードの後) がそうしたキーについて警告します (*An inet primary key is stored as text on Aurora DSQL*)。 |
+| `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | 同じ型のままで、演算子・関数・インデックスもそのまま使えます。CDC で移すには、0.1.592 以降のバージョンがデプロイした CDC インフラ (シンクプラグイン v58) が必要です。`inet` のキー列は `inet` のままにしてください。`text` に変える場合は、0.1.602 以降のバージョンがデプロイした CDC インフラ (シンクプラグイン v60) が必要です。それより古いインフラは、Full Load が `1.2.3.4/32` と書いたホストアドレスを `1.2.3.4` と書くため、CDC は Full Load が書いた行を見つけられません。CDC の更新では同じ行がもう 1 行でき、削除ではその行が残ったままになります。型が `inet` に対するドメインであるキーでは、どのバージョンでもこの問題が起こります。このようなキーを `inet` に戻すには (0.1.591 以前のバージョンが `text` で作ったキーも含めて)、テーブルを作り直してください ([最終状態](#最終状態))。`text` として保存した `inet` のキーは、Start CDC が知らせます (*An inet primary key is stored as text on Aurora DSQL*)。Full load + CDC ではロードの後に、CDC only では、このツールの Full Load が行を書いた場合か、CDC インフラを 0.1.602 以降のバージョンがデプロイした場合に知らせます。Full load + CDC では Full Load ステップもロードの前に警告しますが、対象は CDC がネットマスクなしで書くキーだけです。古い CDC インフラではそうしたキーすべて、それ以外では型が `inet` に対するドメインであるキーです。 |
 | `bit(n)`, with n of 2 or more | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | ビット列 (`'10101010'`) として保たれ、ビット演算子はもう使えません。 |
 | `bit(1)` (`bit`), `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | 別の値で届く | 上と同じです。CDC は `bit(1)` の値を `true`/`false` として書き込み、n より短い `bit varying(n)` の値は先頭をゼロで埋めて書き込みます。 |
 | `bit varying` (`varbit`), with no length | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | デッドレターになる | 上と同じです。 |
@@ -641,7 +644,7 @@ Evaluation が報告する検出結果をソースエンジン別にまとめた
 |---|---|
 | Aurora DSQL の 1 MiB の上限を超える値 (`OVERSIZED_LOB`) | ロードの前にサイズを確認してください ([レポートの活用方法](#レポートの活用方法) の手順 2): Full Load はそのような値を持つ行を隔離し、CDC はその行をデッドレターにします。 |
 | Aurora DSQL にない型が変更される (`PG_UNSUPPORTED_TYPE`、`ENUM_SET_TYPE`、`BIT_TYPE`、`YEAR_TYPE`、`SPATIAL_TYPE`、`PG_CHARACTER_LENGTH`) | データは代替型で移行されます (PostgreSQL の配列は `jsonb`、enum は CHECK 付きの `text`、`money` は `numeric(23,4)`、MySQL の空間列は `bytea`): アプリケーションをその型に合わせてください。 |
-| テキストの比較が変わる (`CI_COLLATION`、`PG_COLLATION_DROPPED`、`PG_DATABASE_COLLATION`) | Aurora DSQL はテキストをそのバイトで比較し (`C` 照合順序)、ソースの照合順序は引き継がれません。MySQL の大文字小文字を区別しない照合順序だった場合、`=`、`LIKE`、`ORDER BY`、`UNIQUE` は大文字小文字を区別するようになります (`Bob` と `bob` は 2 つの値になります)。PostgreSQL の別の照合順序だった場合は、テキストの並び順が変わります。それらのクエリとキーを確認してください。 |
+| テキストの比較が変わる (`CI_COLLATION`、`PG_COLLATION_DROPPED`、`PG_DATABASE_COLLATION`) | Aurora DSQL はテキストをそのバイトで比較し (`C` 照合順序)、ソースの照合順序は引き継がれません。MySQL の大文字小文字を区別しない照合順序だった場合、`=`、`LIKE`、`ORDER BY`、`UNIQUE` は大文字小文字を区別するようになります (`Bob` と `bob` は 2 つの値になります)。`REGEXP`、`RLIKE`、`REGEXP_REPLACE` と、一致タイプを指定しない `REGEXP_LIKE` も同じです。PostgreSQL の別の照合順序だった場合は、テキストの並び順が変わります。それらのクエリとキーを確認してください。 |
 
 **カットオーバー前にアプリケーションの変更が必要なもの** (Review needed)
 
@@ -700,6 +703,7 @@ Evaluation が報告する検出結果をソースエンジン別にまとめた
 | インストール済みの拡張機能 (`PG_EXTENSION_UNSUPPORTED`) | Aurora DSQL には拡張機能がありません: アプリケーションからの呼び出しを置き換えてください (`gen_random_uuid()` は組み込みです)。 |
 | `FOR SHARE` や `FOR NO KEY UPDATE` があるビュー (`VIEW_ROW_LOCK_REWRITTEN`) | Aurora DSQL が実行する `FOR UPDATE` で作成されます: `40001` ではトランザクション全体を再試行してください。元が `FOR SHARE` で、同じキーの行が存在することだけが重要なら、ビューのターゲット DDL に `FOR KEY SHARE` と書いてください。 |
 | `TRUNCATE` で起動するトリガー (`TRIGGER_UNSUPPORTED`) | Aurora DSQL には `TRUNCATE` がなく、そのようなトリガーは拒否されます。`TRUNCATE` を拒否するだけのトリガーは、作り直す必要はありません。それ以外のトリガーは、そのロジックを同じタイミング (`BEFORE` または `AFTER`) の文レベルの `DELETE` トリガー (`FOR EACH STATEMENT`) に移してください。ほかのイベントでも起動するトリガーは、`OR TRUNCATE` を外して作り直します。トリガー関数を先に作成し、トリガーはデータのロードが終わってから (CDC マイグレーションならカットオーバー時に) 作成します。アプリケーションは 1 トランザクションあたり最大 3,000 行ずつ削除するため、このトリガーはバッチごとに 1 回起動し、`DELETE` は `TRUNCATE` と違ってテーブルの行レベルの `DELETE` トリガーも起動します。また、このトリガーは `TRUNCATE` の代わりにテーブルを空にする削除だけでなく、ほかのすべての `DELETE` でも起動します: そのロジックがテーブルを空にする削除のときだけ動作するようにするか (`AFTER` トリガーならテーブルが空になったかを確認できます)、そのロジックをアプリケーションのテーブルを空にする処理から実行してください。 |
+| ソースで無効になっている、またはレプリカ専用の PostgreSQL トリガー (`TRIGGER_UNSUPPORTED`) | ソースでアプリケーションの書き込みによって起動しないトリガーなので、作成しないでください。なくても失われるものはありません。無効のトリガーを後のために残す場合は、データのロードが終わってから (CDC マイグレーションならカットオーバー時に) 作成し、トリガーは有効な状態で作成されるため、すぐに `ALTER TABLE … DISABLE TRIGGER` を実行します。`TRUNCATE` でも起動するトリガーは作成できません。レプリカ専用のトリガー (`ENABLE REPLICA TRIGGER`) は Aurora DSQL では起動しません。 |
 
 #### 助言、および不完全なレポート
 

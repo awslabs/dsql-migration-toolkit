@@ -126,11 +126,16 @@ from dsql_migrator.core.models import (
     Watermark,
     apply_lob_exclusions,
 )
-from dsql_migrator.core.pg_names import pg_stored_name
+from dsql_migrator.core.pg_names import pg_stored_name, pg_stored_names
 from dsql_migrator.core.source_dialect import dialect_for
 from dsql_migrator.core.watermark import WatermarkCapturer, estimate_source_rows
 from dsql_migrator.ui.connect import make_source_engine_factory
-from dsql_migrator.ui.trigger_notices import trigger_log_detail, view_names
+from dsql_migrator.ui.trigger_notices import (
+    folded_view_copies,
+    keep_view_copies,
+    trigger_log_detail,
+    view_names,
+)
 
 # The foreign-key pass -- the post-load ADD CONSTRAINT ... NOT VALID, the VALIDATE after
 # it and the orphan pre-gate, with the key selection the Data Migration screen and Cut over
@@ -3967,7 +3972,7 @@ def _split_refusal(
       hold one logical row under two keys. A key that includes the column the parts are split
       on (``lead``) never sees both copies -- every row with one value of it is read from one
       snapshot -- but any other unique key would (a UNIQUE ``email``), failing an append
-      batch or the post-load index. So every key Aurora DSQL enforces as unique must include
+      batch or the post-load index (columns are matched as the catalog stores them). So every key Aurora DSQL enforces as unique must include
       ``lead``: the applied primary key, the CREATE TABLE's UNIQUE constraints and the
       CREATE UNIQUE INDEX statements (:func:`parse_target_unique_keys`), and for an APPEND
       table every unique index of the live target too (one ``pg_index`` read). Anything
@@ -3981,7 +3986,7 @@ def _split_refusal(
         ) or None
         if applied_key and applied_key != list(table.primary_key):
             live_key = migrator._target_pk_reader(table)  # type: ignore[attr-defined]
-            if live_key != applied_key:
+            if live_key is None or pg_stored_names(live_key) != pg_stored_names(applied_key):
                 return (
                     f"its applied primary key ({', '.join(applied_key)}) differs from the "
                     "source's, and the Aurora DSQL table's key "
@@ -4004,9 +4009,9 @@ def _split_refusal(
         if live_keys is None:
             return "its unique indexes on Aurora DSQL could not be read"
         keys = keys + list(live_keys)
-    wanted = lead.lower()
+    wanted = pg_stored_name(lead).lower()
     for key in keys:
-        if wanted not in {column.lower() for column in key}:
+        if wanted not in {column.lower() for column in pg_stored_names(key)}:
             return (
                 f"its unique key ({', '.join(key)}) does not include {lead}, the column its "
                 "parts would be split on, so a row whose key changes during the read could "
@@ -6466,8 +6471,11 @@ def _log_full_load_triggers(
         if not names:
             return
         connect = DsqlConnector(inputs.target_config, aws_profile=inputs.aws_profile).connect
-        views = [name for name in _dropped_view_names(migrator) if name not in names]
-        found = target_triggers([*names, *views], connection_factory=connect)
+        views, copies = _dropped_view_names(migrator)
+        views = [name for name in (*views, *copies) if name not in names]
+        found = keep_view_copies(
+            target_triggers([*names, *views], connection_factory=connect), copies
+        )
         recreated = _key_recreated_tables(
             run_inputs,
             [name for name in names if found.get(name) and not run_inputs.replaces(name)],
@@ -6484,6 +6492,7 @@ def _log_full_load_triggers(
             cdc_migration=bool(getattr(inputs, "is_cdc_migration", False)),
             dropped=dropped,
             dropped_on_views=[trigger for view in views for trigger in found.get(view, ())],
+            view_copies=copies,
         )
     except Exception as exc:  # noqa: BLE001 - a warning only: the run goes on without it
         _LOGGER.warning(
@@ -6500,18 +6509,32 @@ def _log_full_load_triggers(
         )
 
 
-def _dropped_view_names(migrator: "DataMigrator") -> "list[str]":
+def _dropped_view_names(migrator: "DataMigrator") -> "tuple[list[str], dict[str, str]]":
     """The views this run drops and re-creates with the tables it replaces (the migrator's
     ``_dependent_view_ddls_for_replace``: none on an append run, or while CDC streams), by
-    name; none for a migrator without it, or when it cannot say."""
+    name, and the lower-case copies the pre-drop takes with them (:func:`folded_view_copies`,
+    ``{copy: view}``); none for a migrator without it, or when it cannot say."""
     hook = getattr(migrator, "_dependent_view_ddls_for_replace", None)
     if not callable(hook):
-        return []
+        return [], {}
     try:
-        return view_names(hook())
+        views = view_names(hook())
+        if not views:
+            return [], {}
+        # The source's own views, as predrop_dependent_views tells a copy from one of them.
+        inputs = getattr(migrator, "_inputs", None)
+        inventory = getattr(inputs, "inventory", None)
+        return views, folded_view_copies(
+            views,
+            own_views=[
+                *(view.name for view in getattr(inventory, "views", None) or ()),
+                *(getattr(inputs, "dependent_view_ddls", None) or ()),
+            ],
+            tables=[table.name for table in getattr(inventory, "tables", None) or ()],
+        )
     except Exception:  # noqa: BLE001 - the tables' triggers are still named
         _LOGGER.warning("Could not resolve the views a reload re-creates", exc_info=True)
-        return []
+        return [], {}
 
 
 def _key_recreated_tables(
@@ -7754,7 +7777,8 @@ def run_full_load_retry(
         # HERE -- after the ledger read, before the pre-drops and before any snapshot
         # (every reader's, and the shared PostgreSQL anchor's, open inside
         # _migrate_tables_in_parallel). A refused table is recorded FAILED and leaves the
-        # run: never dropped (out of replace_tables), never loaded.
+        # run, as does one a Stop kept from its guard: never dropped (out of
+        # replace_tables, so its foreign keys and views stay too), never loaded.
         retry_set = set(retry_names)
         if cdc_additions:
             guarded, refused, stopped = _guard_cdc_additions(
@@ -7766,8 +7790,8 @@ def run_full_load_retry(
             excluded = refused | stopped
             base = getattr(migrator, "_inputs", None)
             bind = getattr(migrator, "bind_run_inputs", None)
-            if refused and isinstance(base, DataMigrationInputs) and callable(bind):
-                bind(replace(base, replace_tables=frozenset(base.replace_tables - refused)))
+            if excluded and isinstance(base, DataMigrationInputs) and callable(bind):
+                bind(replace(base, replace_tables=frozenset(base.replace_tables - excluded)))
         # As run_full_load: name the enabled target triggers this retry's rows fire and the
         # ones its drops take, once the ledger step, the index-only tables and the guard
         # settled what it loads and replaces, before the pre-drops below drop a dependent
@@ -8042,7 +8066,8 @@ def _target_columns_the_conversion_would_drop(
     Compares column NAMES only, deliberately. Schema Conversion remaps types on the
     tool's own advice (``money`` -> ``numeric``, an array -> ``jsonb``, ``xml`` ->
     ``text``, a clamped scale/length), so any type comparison here would false-alarm
-    every migration that followed that advice; a name-only comparison cannot.
+    every migration that followed that advice; a name-only comparison cannot. The names are
+    compared as the catalog stores them, so a column over 63 bytes is the one its DDL declares.
 
     Returns ``[]`` -- i.e. no objection -- when the target table does not exist yet (a
     normal first-run replace reads no columns) or when the applied DDL has no parseable
@@ -8093,7 +8118,8 @@ def _target_columns_the_conversion_would_drop(
         and (is_dropped_connection(exc) or is_server_unavailable(exc) or is_occ_conflict(exc)),
         sleep=_time.sleep,
     )(_read)()
-    return [name for name in current if name not in expected]
+    declared = set(pg_stored_names(expected))
+    return [name for name in current if name not in declared]
 
 
 def _effective_conversion(inputs: "DataMigrationInputs", table: TableDef) -> TableConversion:
@@ -8201,7 +8227,8 @@ def _needs_empty_target_promotion(
         and not pre_recreated
         and target_is_empty()
     ):
-        return live_key() != target_key_columns
+        live = live_key()
+        return live is None or pg_stored_names(live) != pg_stored_names(target_key_columns)
     return False
 
 
@@ -9737,7 +9764,7 @@ class BatchedTableMigrator:
                         "idempotent append cannot be keyed safely. Check the "
                         "target connection and retry this table."
                     )
-                if actual != target_key_columns:
+                if pg_stored_names(actual) != pg_stored_names(target_key_columns):
                     # Name the remedy that is actually available. While CDC streams
                     # into the target, "Drop & reload" is not one: recreating the
                     # table would race the live sink, so the schema has to be fixed
@@ -9760,7 +9787,8 @@ class BatchedTableMigrator:
                         f"primary key is {tuple(actual)} — a primary key cannot be "
                         f"changed by appending. {remedy}"
                     )
-                load_key_columns = actual
+                # The same key by its full names: the load looks each one up in the source row.
+                load_key_columns = target_key_columns
         # Batch-level resume (Property 4): pass the resume job ONLY on the SKIP_EXISTING
         # (append / CDC-coexist) path, where the target is NOT recreated -- so batches a prior
         # attempt already committed are still present, and import_rows can SKIP those completed

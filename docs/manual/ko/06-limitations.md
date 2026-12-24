@@ -36,7 +36,7 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
 
 | Aurora DSQL | 어떻게 되나, 무엇을 하나 |
 |---|---|
-| 트리거, 저장 프로시저, 함수는 지원되지만 마이그레이션되지 않습니다(`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`) | 도구는 이 중 아무것도 만들지 않으므로, 다시 만들기 전까지는 타깃의 어떤 것도 그 일을 대신하지 않습니다: 트리거는 PL/pgSQL 트리거 함수로, 루틴은 SQL이나 PL/pgSQL로 다시 만드세요(MySQL의 것은 다시 작성해야 하며, Aurora DSQL의 PL/pgSQL에는 `EXCEPTION` 블록, 명시적 커서, `RAISE LOG`/`DEBUG`가 없습니다). 트리거는 데이터 적재가 끝난 뒤에, CDC 마이그레이션이라면 cut over 시점에 만드세요([§4.4](04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식)). Aurora DSQL에는 `TRUNCATE`가 없으므로, `TRUNCATE` 때 실행되는 PostgreSQL 트리거는 문장 단위 `DELETE` 트리거로 다시 만들되, `DELETE` 트리거는 모든 `DELETE`에서 실행되므로 테이블을 비우는 삭제에서만 동작하게 합니다([§2.4](02-evaluation-and-schema-conversion.md#24-evaluation-항목-참조)). |
+| 트리거, 저장 프로시저, 함수는 지원되지만 마이그레이션되지 않습니다(`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`) | 도구는 이 중 아무것도 만들지 않으므로, 다시 만들기 전까지는 타깃의 어떤 것도 그 일을 대신하지 않습니다: 트리거는 PL/pgSQL 트리거 함수로, 루틴은 SQL이나 PL/pgSQL로 다시 만드세요(MySQL의 것은 다시 작성해야 하며, Aurora DSQL의 PL/pgSQL에는 `EXCEPTION` 블록, 명시적 커서, `RAISE LOG`/`DEBUG`가 없습니다). 트리거는 데이터 적재가 끝난 뒤에, CDC 마이그레이션이라면 cut over 시점에 만드세요([§4.4](04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식)). Aurora DSQL에는 `TRUNCATE`가 없으므로, `TRUNCATE` 때 실행되는 PostgreSQL 트리거는 문장 단위 `DELETE` 트리거로 다시 만들되, `DELETE` 트리거는 모든 `DELETE`에서 실행되므로 테이블을 비우는 삭제에서만 동작하게 합니다([§2.4](02-evaluation-and-schema-conversion.md#24-evaluation-항목-참조)). 소스에서 비활성화되었거나 replica 전용인 PostgreSQL 트리거는 다시 만들 필요가 없습니다. |
 | 소스 `CHECK` 제약(`CHECK_CONSTRAINT_DROPPED`) | 변환되지 않고(예: MySQL `CHECK`, 8.0.16+) DDL에서 제외됩니다. DSQL 호환 `CHECK`를 다시 추가하거나 규칙을 애플리케이션에서 강제하세요. enum용으로 생성하는 `CHECK … IN (...)`은 영향이 없지만, 나중에 소스 enum에 추가된 값은 그 `CHECK`를 바꿀 때까지 `23514`로 데드레터됩니다([§4.2](04-cdc-and-dsql-constraints.md#cdc-중-소스-스키마-드리프트-감지처리)). |
 | `EXCLUDE` 제약, `WITHOUT OVERLAPS` 키, `PERIOD`가 없습니다(PostgreSQL 소스, `PG_EXCLUSION_CONSTRAINT`, `PG_TEMPORAL_KEY`, `PG_FK_PERIOD`) | Aurora DSQL에는 셋 다 없으므로 컷오버 후에는 그런 규칙에 어긋나는 행이 받아들여집니다. `EXCLUDE` 제약과 `FOREIGN KEY … PERIOD`는 생성되지 않고, `WITHOUT OVERLAPS` 키는 일반 키로 생성되어 정확한 중복만 거부합니다. 규칙은 애플리케이션에서 강제하거나(동시 쓰기들이 함께 갱신하는 행에서 충돌하게 하세요) 설계를 바꾸세요. `WITHOUT OVERLAPS` 기본 키가 있는 큰 테이블을 적재하기 전에는 소스에서 그 키 컬럼들에 btree 인덱스를 추가하세요. |
 | 지연 가능한 유니크 키가 없습니다(PostgreSQL 소스, `PG_DEFERRABLE_KEY`) | Aurora DSQL은 지연 가능한 유니크 키를 지원하지 않으므로 키가 즉시 검사됩니다. 두 행이 잠시 같은 키 값을 갖게 하는 쓰기(값 맞바꾸기, 번호 다시 매기기)가 소스에서는 받아들여졌더라도 실패할 수 있습니다. CDC를 쓰면 `DEFERRABLE` 기본 키는 `REPLICA IDENTITY`도 되지 못합니다. `REPLICA IDENTITY DEFAULT`인 테이블은 키를 `NOT DEFERRABLE`로 다시 만들거나 테이블을 `REPLICA IDENTITY FULL`로 설정할 때까지 CDC 사전 요구사항 검사가 실패로 판정합니다. |
@@ -607,8 +607,24 @@ _언어: [English](../en/06-limitations.md) | **한국어** | [日本語](../ja/
   (*Could not check network-address columns on Aurora DSQL*): Aurora DSQL을 읽을 수 있게 되면 다시
   실행하세요. 0.1.591 이하 버전이 이런 컬럼을 `text`로 만든 테이블은 **Drop & reload**가 그
   컬럼을 원래 타입으로 바꿔 테이블을 다시 만들기 전까지는 어떤 플러그인에서도 스트리밍됩니다. 단,
-  `inet` 기본 키는 예외입니다: Full Load와 CDC가 그 호스트 주소를 서로 다르게 쓰므로 키를 `inet`으로
-  해서 테이블을 다시 만드세요(Full load + CDC라면 Start CDC가 그런 키에 대해 경고합니다).
+  `inet` 기본 키는 예외입니다.
+- **PostgreSQL: `text`로 저장된 `inet` 기본 키는 0.1.602 이상 버전이 배포한 CDC 인프라(싱크 플러그인
+  v60)가 필요합니다.** 그보다 오래된 인프라는 Full Load가 `1.2.3.4/32`로 쓴 호스트 주소를 `1.2.3.4`로
+  쓰므로, 업데이트는 행을 하나 더 만들고 삭제는 그 행을 그대로 남깁니다. 키를 `inet`으로 해서 테이블을
+  다시 만들거나, **Delete CDC infrastructure** 후 다시 배포하세요. 타입이 `inet` 위의 도메인인 키라면
+  앞의 방법만 통합니다. 다시 배포한 뒤, 이전 CDC 실행이나 다른 도구가 행을 `1.2.3.4`로 써 둔 테이블은
+  CDC를 시작하기 전에 **Drop & reload**로 다시 적재하세요: CDC는 이제 `1.2.3.4/32`를 찾으므로 그런 행을
+  찾지 못합니다. **CDC only**에는 다시 적재할 Full Load 단계가 없고, 이전 Full load + CDC 실행의 복제
+  슬롯에서 이어 가는 경우가 아니면 처음 시작할 때 모든 행을 다시 복사합니다. 그러면 키가 다른 형태로
+  저장된 행은 업데이트될 때만이 아니라 시작하자마자 하나씩 더 생깁니다:
+  - 다른 도구가 `pg_dump`나 `COPY`처럼 키를 `1.2.3.4`로 썼고 CDC가 넷마스크를 붙여 쓴다면, CDC를
+    시작하기 전에 넷마스크를 붙여 테이블을 다시 적재하거나 그 키들을 넷마스크가 붙은 값으로 바꾸세요.
+    CDC가 모든 행을 다시 복사하는 경우라면 시작하기 전에 테이블을 비우는 것으로 충분합니다.
+  - 이 도구의 Full Load가 행을 썼고 CDC가 넷마스크 없이 쓴다면(오래된 CDC 인프라이거나 `inet` 위의
+    도메인인 경우), 먼저 위의 방법으로 해결하세요. 테이블을 다시 만들어 적재하려면 마이그레이션 유형을
+    Full load + CDC로 바꾸세요.
+
+  Start CDC가 그런 키를 알려 줍니다.
 - **PostgreSQL 17/18 소스 — 버전별 엣지 4가지(어느 것도 마이그레이션을 막지 않음).** PG 13–18을
   지원하며, 17·18에서 유의할 점이 4가지 있습니다:
   - **`interval`의 `infinity`/`-infinity`**(PG17 신규): Aurora DSQL의 `interval` 입력은 이 값을

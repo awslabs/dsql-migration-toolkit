@@ -120,14 +120,15 @@ lasts the length of the load + validation.
      Evaluation's advice: create the triggers on Aurora DSQL now that the load is done (with
      any a reload in step 2 dropped). Also create the functions and procedures the
      application calls (a routine any time before its callers, a trigger's function before
-     its trigger). **Check Aurora DSQL**, shown when Evaluation found a trigger, or a
-     routine other than an aggregate or window function, on the source, reads Aurora DSQL's
-     catalog and changes nothing. It says which of them exist there under the same name (one
-     re-created under another name reads *not found under this name*) and which triggers
-     are disabled, with the `ALTER TABLE … ENABLE TRIGGER …` of each, including the ones you
-     disabled when the Full Load dialog warned. Run that statement for each one you
-     disabled for the load, and leave one the source has disabled as it is. When the Cut
-     over step shows no check, enable the triggers you disabled yourself.
+     its trigger). **Check Aurora DSQL** reads Aurora DSQL's catalog and changes nothing. It
+     is there whether or not Evaluation found a trigger, because you may have disabled one of
+     your own for the load. It says which of them exist there under the same name (one
+     re-created under another name reads *not found under this name*, and the triggers or
+     routines under a name not on the list are shown below it so you can find it) and
+     which triggers are disabled, with the `ALTER TABLE … ENABLE TRIGGER …` of each,
+     including the ones you disabled when the Full Load dialog warned. Run that statement for each one you
+     disabled for the load. A PostgreSQL trigger that is disabled or replica-only on the
+     source is listed apart and gets no `ENABLE TRIGGER`: leave it out, or keep it disabled.
    - **Set the session time zone.** When Evaluation reported `SOURCE_TIME_ZONE`, *Before
      you repoint: set the session time zone* gives the statement
      (`SET TIME ZONE 'Asia/Seoul'`) the application runs on every new Aurora DSQL

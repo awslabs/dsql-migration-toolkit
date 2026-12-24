@@ -289,7 +289,7 @@ final class ValueFit {
    * {@code null}. A delete is never refused: the key of a refused insert never reached the
    * target, so a delete matching 0 rows is correct (and a boolean key outside 0/1 is still
    * rejected by Aurora DSQL through the bind backstop). A column absent from {@code cols} is
-   * not checked (fail open).
+   * not checked (fail open). {@code cols} is keyed by the name the catalog stores.
    */
   static String refusal(
       ChangeEvent event, Map<String, TargetType> cols, Predicate<String> unconstrainedSource) {
@@ -311,7 +311,7 @@ final class ValueFit {
     for (int i = 0; i < n; i++) {
       Object v = values.get(i);
       if (v instanceof PGobject pg && "interval".equals(pg.getType())) {
-        TargetType target = cols.get(columns.get(i));
+        TargetType target = cols.get(ValueRange.storedName(columns.get(i)));
         if (target != null && target.kind() == Kind.TIME) {
           return reason(columns.get(i), target, Rule.DURATION);
         }
@@ -321,7 +321,7 @@ final class ValueFit {
         continue; // before the map lookup: most cells are not numbers
       }
       String column = columns.get(i);
-      TargetType target = cols.get(column);
+      TargetType target = cols.get(ValueRange.storedName(column));
       if (target == null) {
         continue;
       }
@@ -336,8 +336,9 @@ final class ValueFit {
   /**
    * {@code {schema, table}} for a {@code schema.table} target, split at its FIRST '.' as
    * {@link DsqlDialect#quoteQualified} writes it ({@code shop.orders.v2} is
-   * {@code {shop, orders.v2}}), or {@code null} for a name with no '.' or an empty part (fail
-   * open: the table is then not guarded).
+   * {@code {shop, orders.v2}}), each as the catalog stores it ({@link ValueRange#storedName}:
+   * pgjdbc does not cut a bound name), or {@code null} for a name with no '.' or an empty part
+   * (fail open: the table is then not guarded).
    */
   static String[] catalogKey(String table) {
     if (table == null) {
@@ -347,6 +348,8 @@ final class ValueFit {
     if (parts.length != 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
       return null;
     }
+    parts[0] = ValueRange.storedName(parts[0]);
+    parts[1] = ValueRange.storedName(parts[1]);
     return parts;
   }
 

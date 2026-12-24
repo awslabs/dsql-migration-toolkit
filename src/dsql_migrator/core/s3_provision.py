@@ -1029,10 +1029,33 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   Bumped because the ZIP changed; picking up v59 is optional and needs Delete + Deploy CDC
 #   infrastructure (Start CDC does not re-register the plugin), which also restarts the stream
 #   from its start point (MySQL re-reads from the watermark; the PostgreSQL slot is recreated).
+# v60 (inet held as text, both kinds of unfit value, names over 63 bytes): the sink ZIP's
+#   CONTENT changed --
+#   * PostgreSQL: a value and a key of a column whose source type is inet are written with the
+#     netmask PostgreSQL's cast to text gives a single host (1.2.3.4/32, ::1/128), as Full Load
+#     writes them, so a text key finds the row Full Load wrote (it inserted a second copy and
+#     deleted nothing). The sink knows such a column by the source type parameter the stack's
+#     PostgreSQL source now sends for inet alone (cdc-stack.yaml
+#     datatype.propagate.source.type); without it, and from MySQL, values bind as before. An
+#     inet column on the target stores the same value either way.
+#   * the note on a 22001 / 22003 dead letter names every column that cannot hold its value,
+#     of either kind, still the first six: Aurora DSQL reports only the first it meets.
+#   * a database, table or column name over 63 bytes is looked up in the catalog as Aurora DSQL
+#     stores it (ValueRange.storedName): pgjdbc sends a bound name whole, so the value-fit
+#     check, the untyped bind and the source-key index read found nothing. Start CDC still
+#     refuses such a table.
+#   No config key or Start CDC change; the worker configuration, Debezium ZIPs, seeder Lambda and
+#   the sink's version() string are unchanged. A MySQL stack on v58 or v59 streams the same, so
+#   the older-plugin notice stays info-tone for it and warns a PostgreSQL one (core.cdc
+#   POSTGRES_WRITE_BUMPS). Bumped because the ZIP changed; picking up v60 needs Delete + Deploy
+#   CDC infrastructure (Start CDC does not re-register the plugin), which also restarts the
+#   stream from its start point (MySQL re-reads from the watermark; the PostgreSQL slot is
+#   recreated). A table with an inet key held as text that an older plugin's CDC wrote to is
+#   reloaded (Drop & reload) first: its rows hold 1.2.3.4, which v60 does not look for.
 # Every bump also adds its row to core.cdc SINK_PLUGIN_BUMPS: whether a stack deployed with the
 # version before writes every change the same (only dead-letter text changed, and in which
 # words), which decides the CDC step's older-plugin notice. A test fails until it does.
-PLUGIN_VERSION = "v59"
+PLUGIN_VERSION = "v60"
 
 
 class S3ProvisionError(RuntimeError):

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 
 import pytest
 
@@ -110,6 +111,16 @@ def test_postgres_source_connector_uses_logical_replication() -> None:
     assert cfg["slot.drop.on.stop"] == "false"
     # Deterministic encodings the sink relies on (hardened-plan knobs).
     assert cfg["interval.handling.mode"] == "string"
+    # An inet column's source type (that type alone) reaches the sink, which writes a host
+    # address into a text column with its netmask, as Full Load does.
+    pattern = cfg["datatype.propagate.source.type"]
+    assert pattern == r".*\.inet"
+    for name, matched in (("app.pg_catalog.inet", True), ("app.inet", True),
+                          ("app.cidr", False), ("app._inet", False),
+                          ('app."net"."ipdom"', False)):
+        assert bool(re.fullmatch(pattern, name, re.IGNORECASE)) is matched, name
+    mysql = res["DebeziumSourceConnector"]["Properties"]["ConnectorConfiguration"]
+    assert "datatype.propagate.source.type" not in mysql
     assert cfg["decimal.handling.mode"] == "precise"
     assert cfg["binary.handling.mode"] == "bytes"
 

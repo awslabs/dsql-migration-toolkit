@@ -37,7 +37,7 @@ it.
 
 | Aurora DSQL | What happens, and what to do |
 |---|---|
-| Triggers, stored procedures and functions are supported but not migrated (`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`) | The tool creates none of them, so nothing on the target does what they did until you re-create them: a trigger with a PL/pgSQL trigger function, a routine in SQL or PL/pgSQL (rewrite a MySQL one; Aurora DSQL's PL/pgSQL has no `EXCEPTION` blocks, explicit cursors or `RAISE LOG`/`DEBUG`). Create a trigger only after the data load, at cut over for a CDC migration ([§4.4](04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path)). Aurora DSQL has no `TRUNCATE`, so a PostgreSQL trigger that fires on it is re-created as a statement-level `DELETE` trigger that acts only on the deletes that empty the table, since a `DELETE` trigger fires on every `DELETE` ([§2.4](02-evaluation-and-schema-conversion.md#24-findings-reference)). |
+| Triggers, stored procedures and functions are supported but not migrated (`TRIGGER_UNSUPPORTED`, `PROC_PLPGSQL`) | The tool creates none of them, so nothing on the target does what they did until you re-create them: a trigger with a PL/pgSQL trigger function, a routine in SQL or PL/pgSQL (rewrite a MySQL one; Aurora DSQL's PL/pgSQL has no `EXCEPTION` blocks, explicit cursors or `RAISE LOG`/`DEBUG`). Create a trigger only after the data load, at cut over for a CDC migration ([§4.4](04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path)). Aurora DSQL has no `TRUNCATE`, so a PostgreSQL trigger that fires on it is re-created as a statement-level `DELETE` trigger that acts only on the deletes that empty the table, since a `DELETE` trigger fires on every `DELETE` ([§2.4](02-evaluation-and-schema-conversion.md#24-findings-reference)). A PostgreSQL trigger that is disabled or replica-only on the source needs no replacement. |
 | Source `CHECK` constraints (`CHECK_CONSTRAINT_DROPPED`) | Not translated (for example a MySQL `CHECK`, 8.0.16+): dropped from the DDL. Re-add a DSQL-compatible `CHECK` or enforce the rule in the application. The `CHECK … IN (...)` generated for an enum is unaffected, but a value added to the source enum later is dead-lettered with `23514` until you replace it ([§4.2](04-cdc-and-dsql-constraints.md#detecting-and-handling-source-schema-drift)). |
 | No `EXCLUDE` constraints, `WITHOUT OVERLAPS` keys or `PERIOD` (PostgreSQL source; `PG_EXCLUSION_CONSTRAINT`, `PG_TEMPORAL_KEY`, `PG_FK_PERIOD`) | Aurora DSQL has none of them, so after cut over a row that breaks such a rule is accepted. An `EXCLUDE` constraint and a `FOREIGN KEY … PERIOD` are not created, and a `WITHOUT OVERLAPS` key becomes an ordinary key (refusing only an exact duplicate). Enforce the rule in the application (make concurrent writers conflict on a row they both update), or change the design; before loading a large table with a `WITHOUT OVERLAPS` primary key, add a btree index on its key columns on the source. |
 | No deferrable unique keys (PostgreSQL source; `PG_DEFERRABLE_KEY`) | Aurora DSQL does not support deferrable unique keys, so the key is checked at once: a write that briefly gives two rows one key value (swapping, renumbering) can fail where the source accepted it. With CDC, a `DEFERRABLE` primary key is also no `REPLICA IDENTITY`: a table left at `REPLICA IDENTITY DEFAULT` fails the CDC prerequisite check until you re-create the key `NOT DEFERRABLE` or set the table `REPLICA IDENTITY FULL`. |
@@ -696,9 +696,26 @@ it.
   (*Could not check network-address columns on Aurora DSQL*): run it again once Aurora
   DSQL can be read. A table version 0.1.591 or earlier created with such a column as
   `text` streams on any plugin until a **Drop & reload** re-creates it with the column's
-  own type, except an `inet` primary key: Full Load and CDC write its host addresses
-  differently, so re-create such a table with the key as `inet` (with Full load + CDC,
-  Start CDC warns about such a key).
+  own type, except an `inet` primary key.
+- **PostgreSQL: an `inet` primary key held as `text` needs CDC infrastructure deployed by
+  version 0.1.602 or later (sink plugin v60).** An older one writes a host address as
+  `1.2.3.4` where Full Load wrote `1.2.3.4/32`, so an update inserts a second row and a
+  delete leaves the row in place. Re-create the table with the key as `inet`, or
+  **Delete CDC infrastructure** and deploy it again; for a key whose type is a domain over
+  `inet`, only the first helps. After deploying it again, reload the table with **Drop &
+  reload** before you start CDC if an earlier CDC run or another tool wrote its rows as
+  `1.2.3.4`: CDC now looks for `1.2.3.4/32` and does not find those. **CDC only** has no
+  Full Load step to do that, and when it first starts it copies every row again, unless it
+  continues from the replication slot of an earlier Full load + CDC run. Each row whose key
+  is stored in the other form then gets a second copy at once, not only when it is updated:
+  - If another tool wrote the keys as `1.2.3.4`, as `pg_dump` and `COPY` do, and CDC writes
+    the netmask, load the table again with the netmask or rewrite those keys with it before
+    you start CDC. If CDC will copy every row, emptying the table first is enough.
+  - If this tool's Full Load wrote the rows and CDC does not write the netmask (older CDC
+    infrastructure, or a domain over `inet`), apply the fix above first; to re-create and
+    reload the table, switch the migration type to Full load + CDC.
+
+  Start CDC tells you about such a key.
 - **PostgreSQL 17/18 sources — four version-specific edges (none block a migration).** PG
   13–18 are supported; 17 and 18 add four things to keep in mind:
   - **`interval` `infinity` / `-infinity`** (new in PG17): Aurora DSQL's `interval` input

@@ -42,6 +42,7 @@ from dsql_migrator.core.query_converter import (
     CODE_MYSQL_ONLY_DML,
     CODE_PARSE_ERROR,
     CODE_SESSION_SETTING,
+    CODE_STORED_PROGRAM,
     CODE_TIME_ZONE,
     CODE_USER_VARIABLE,
     QueryConversionResult,
@@ -504,12 +505,13 @@ def test_a_collate_in_a_set_of_several_is_not_said_to_be_left_out() -> None:
     )
     assert result.classification is Classification.MANUAL
     assert _codes(result) == [
+        CODE_STORED_PROGRAM,
         CODE_SESSION_SETTING,
         CODE_SESSION_SETTING,
         CODE_COLLATION_LEFT_OUT,
     ]
-    assert f"run {_CLIENT_ENCODING} as a statement of its own" in result.warnings[1].message
-    collation = result.warnings[2]
+    assert f"run {_CLIENT_ENCODING} as a statement of its own" in result.warnings[2].message
+    collation = result.warnings[3]
     assert collation.classification is Classification.AUTO
     assert collation.message.startswith(f"{_CLIENT_ENCODING} has no COLLATE utf8mb4_general_ci: ")
     assert all("is left out" not in w.message for w in result.warnings)
@@ -710,7 +712,7 @@ def test_several_settings_in_one_set() -> None:
     result = _convert(
         "mysql", "CREATE PROCEDURE p() BEGIN SET NAMES utf8mb4, time_zone = '+00:00'; END"
     )
-    assert _codes(result) == [CODE_TIME_ZONE, CODE_SESSION_SETTING]
+    assert _codes(result) == [CODE_STORED_PROGRAM, CODE_TIME_ZONE, CODE_SESSION_SETTING]
     (names,) = _session_notes(result)
     assert names.startswith("This SET also sets time_zone. ")
 
@@ -1066,3 +1068,15 @@ def test_an_unknown_name_set_alone_may_be_a_routines_variable() -> None:
 )
 def test_a_postgresql_sources_set_is_left_as_before(sql) -> None:
     _assert_auto(_convert("postgres", sql), sql)
+
+
+@pytest.mark.parametrize("sql", ["DISCARD ALL", "DISCARD PLANS"])
+def test_a_discard_is_kept_as_written_and_flagged(sql: str) -> None:
+    # Was DISCARD AS ALL, a syntax error, graded Automatic.
+    result = _convert("postgres", sql)
+    assert result.converted_sql == sql
+    assert result.classification is Classification.MANUAL
+    assert _codes(result) == [CODE_SESSION_SETTING]
+    assert "RESET ALL, which Aurora DSQL runs" in result.warnings[0].message
+    _assert_auto(_convert("postgres", "RESET ALL"), "RESET ALL")
+    assert _convert("postgres", "SELECT discard FROM t").converted_sql == "SELECT discard FROM t"

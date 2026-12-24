@@ -317,7 +317,8 @@ def test_the_start_section_says_nothing_otherwise(monkeypatch, case) -> None:
     session = _pg()
     loaded = {"applied": _applied("text"), "loaded": True}
     if case == "cdc only":
-        state = _text_state(MigrationType.CDC_ONLY, **loaded)
+        # Rows another tool wrote; after this tool's Full Load it warns (test_v602_inet_text_key).
+        state = _text_state(MigrationType.CDC_ONLY, applied=_applied("text"))
     elif case == "mysql":
         state, session = _text_state(**loaded), _mysql()
     else:
@@ -698,7 +699,7 @@ def test_the_start_dialog_reads_nothing_when_there_is_nothing_to_judge(monkeypat
     if case == "mysql":
         session = _mysql()
     elif case == "cdc only":
-        state = _text_state(MigrationType.CDC_ONLY, applied=_applied("text"), loaded=True)
+        state = _text_state(MigrationType.CDC_ONLY, applied=_applied("text"))
     if case == "no inet key":
         names = ["app.users"]
     else:

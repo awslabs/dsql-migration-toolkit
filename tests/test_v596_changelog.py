@@ -539,21 +539,20 @@ def test_the_job_line_known_issue(language: str) -> None:
     assert line.startswith("- **Full Load"), language
 
 
-def test_no_check_without_a_group_it_can_look_up(monkeypatch) -> None:
-    # An aggregate or a window function has no Aurora DSQL form: not checked, no read.
+def test_a_check_without_a_group_it_can_look_up(monkeypatch) -> None:
+    # DELIBERATE v0.1.602 UPDATE: fixed. An aggregate or a window function is still not looked
+    # up, but the check is offered for the triggers disabled on the migrated tables.
     aggregate = _aggregate_group("app.agg(integer)")
     assert not aggregate.checked
     assert _group("FUNCTION", "app.plpy()", classification=Classification.UNSUPPORTED).checked
     assert _group("TRIGGER", "app.orders.t").checked
 
-    def _never():
-        raise AssertionError("no connection may be opened")
-
     check = read_cutover_objects_check(
-        [aggregate], connection_factory=_never, is_postgres=True, inventory_tables=["app.t"]
+        [aggregate], connection_factory=_Catalog(triggers=[_t("app", "t", "mine", "D")]),
+        is_postgres=True, inventory_tables=["app.t"],
     )
-    assert (check.status, check.enable_statements, check.also_disabled) == ({}, (), ())
-    # The screen shows no button then.
+    assert (check.status, check.enable_statements) == ({}, ())
+    assert check.also_disabled == ("ALTER TABLE app.t ENABLE TRIGGER mine;",)
     only_aggregates = dict(
         is_postgres=True, tables=["app.orders"],
         routines=[_routine("app.agg(integer)", unsupported_kind="aggregate")],
@@ -562,7 +561,7 @@ def test_no_check_without_a_group_it_can_look_up(monkeypatch) -> None:
         monkeypatch, postgres=True, groups_of=only_aggregates
     )
     ui = render()
-    assert _NO_FORM_HEADER in ui.texts and not ui.buttons("Check Aurora DSQL")
+    assert _NO_FORM_HEADER in ui.texts and ui.buttons("Check Aurora DSQL")
 
 
 # "the triggers you disabled": the operator disabled them; the read-only check does not.
@@ -605,15 +604,16 @@ def test_the_name_only_line(language: str) -> None:
     assert "MySQL" in line, language
 
 
-def test_the_postgresql_collector_reads_no_trigger_state() -> None:
-    from dsql_migrator.core.models import ObjectRef
+def test_the_postgresql_collector_reads_the_trigger_state() -> None:
+    # DELIBERATE v0.1.602 UPDATE (it asserted no state was read): the limit is fixed. The one
+    # query reads the state, and a trigger the source has off carries it.
     from dsql_migrator.core.source_dialect.postgres import _pg_collect_triggers
 
     asked: list = []
 
     class _Rows:
         def mappings(self):
-            return [{"name": "orders.audit", "on_truncate": False}]
+            return [{"name": "orders.audit", "on_truncate": False, "state": "D"}]
 
     class _Connection:
         def execute(self, statement, params):
@@ -623,8 +623,8 @@ def test_the_postgresql_collector_reads_no_trigger_state() -> None:
     (ref,) = _pg_collect_triggers(_Connection(), "app")
     assert ref.name == "orders.audit"
     (sql,) = asked
-    assert "tgenabled" not in sql
-    assert not any("enabled" in field for field in ObjectRef.model_fields)
+    assert "t.tgenabled::text AS state" in sql
+    assert ref.source_state == "disabled"
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -655,14 +655,14 @@ def _convert(sql: str, source: SourceType = SourceType.MYSQL):
     return QueryConverter(source_type=source).convert(sql)
 
 
-def test_v0_1_595_s_known_issues_still_hold() -> None:
+def test_v0_1_595_s_converter_known_issues_are_fixed_since() -> None:
     # A sample across them (tests/test_v595_changelog.py pins each one).
     # (MySQL's ! keeping NOT's precedence and a PostgreSQL-source SET Aurora DSQL refuses
     # are fixed in v0.1.597.)
-    # An E'' string continued with \' is still a parse error (the B'' continuation is
-    # fixed in v0.1.597: tests/test_v597_continued_strings.py).
+    # An E'' string continued with \' is read since v0.1.602 (deliberate update; the B''
+    # continuation since v0.1.597): tests/test_v597_continued_strings.py.
     escaped = _convert("SELECT E'a'\n'it\\'s'", SourceType.POSTGRES)
-    assert [w.code for w in escaped.warnings] == ["PARSE_ERROR"]
+    assert escaped.converted_sql == "SELECT E'a'\n'it\\'s'" and escaped.warnings == []
 
 
 @pytest.mark.parametrize("language", LANGUAGES)

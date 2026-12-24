@@ -254,6 +254,31 @@ class ValueFitTest {
   }
 
   @Test
+  void aNameOver63BytesIsLookedUpAsTheCatalogStoresIt() {
+    // FAILS WITHOUT THE FIX (plugin v60): pgjdbc sends a bound name whole, so the catalog
+    // read of a 64-byte table found no row, and a 64-byte column no entry: a value the
+    // column cannot hold exactly was stored changed instead of dead-lettered.
+    String table = "t".repeat(64);
+    String hangul = "\uD55C".repeat(22); // 66 bytes: cut to 21 characters
+    assertArrayEquals(
+        new String[] {"\uD55C".repeat(21), "t".repeat(63)},
+        ValueFit.catalogKey(hangul + "." + table));
+    for (String column : new String[] {"c".repeat(64), hangul}) {
+      ChangeEvent row =
+          ChangeEvent.upsert(
+              "app.t", List.of("id", column), List.of(1L, new BigDecimal("1.239")),
+              List.of("id"), List.of(1L), 0L);
+      String reason =
+          ValueFit.refusal(row, Map.of(ValueRange.storedName(column), NUM_10_2), c -> false);
+      assertNotNull(reason, column);
+      assertTrue(reason.startsWith(ValueFit.REASON_PREFIX + column + "' of type numeric"), reason);
+    }
+    // A name of 63 bytes is the same object: the per-number lookup allocates nothing.
+    String fits = "c".repeat(63);
+    assertSame(fits, ValueRange.storedName(fits));
+  }
+
+  @Test
   void invalidatesTargetTypes() {
     assertTrue(ValueFit.invalidatesTargetTypes("42703"));
     assertTrue(ValueFit.invalidatesTargetTypes("42P01"));

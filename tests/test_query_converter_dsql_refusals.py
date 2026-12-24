@@ -79,6 +79,16 @@ def _mysql(sql: str):
     return _convert("mysql", sql)
 
 
+def _beside_the_routine(result):
+    """``result`` without the note a MySQL procedure or function gets of its own (Review needed,
+    tests/test_v602_stored_programs.py), for what the converter says of the statements in or
+    after it."""
+    warnings = [w for w in result.warnings if w.code != qc.CODE_STORED_PROGRAM]
+    return result.model_copy(
+        update={"warnings": warnings, "classification": qc._overall_classification(warnings)}
+    )
+
+
 def _notes(result) -> list[tuple[str, str]]:
     return [(w.code, w.message) for w in result.warnings]
 
@@ -2042,7 +2052,7 @@ def test_a_key_collation_and_operator_class_in_parentheses_are_both_left_out() -
 def test_a_create_index_in_a_stored_programs_body_is_left_as_written(
     source: str, sql: str, converted: str, codes: list
 ) -> None:
-    result = _convert(source, sql)
+    result = _beside_the_routine(_convert(source, sql))
     assert result.converted_sql == converted
     assert [w.code for w in result.warnings] == codes
     if codes:
@@ -2086,15 +2096,15 @@ def test_the_parts_aurora_dsql_refuses_are_not_cut_from_a_body() -> None:
             "postgresql",
             "CREATE INDEX ix ON t (a DESC); CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ "
             "LANGUAGE sql; CREATE INDEX iy ON t (b DESC)",
-            "CREATE INDEX ASYNC ix ON t(a); CREATE FUNCTION f() RETURNS INT LANGUAGE sql AS "
-            "$$ SELECT 1 $$; CREATE INDEX ASYNC iy ON t(b)",
+            "CREATE INDEX ASYNC ix ON t(a); CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ "
+            "LANGUAGE sql; CREATE INDEX ASYNC iy ON t(b)",
         ),
     ],
 )
 def test_a_create_index_beside_a_stored_program_is_written_as_aurora_dsql_takes_it(
     source: str, sql: str, converted: str
 ) -> None:
-    result = _convert(source, sql)
+    result = _beside_the_routine(_convert(source, sql))
     assert result.converted_sql == converted
     assert result.classification is AUTO
     note = _index_note(result)
@@ -2158,7 +2168,7 @@ _UNREAD_MYSQL_CLAUSES = (
 def test_a_create_index_after_a_stored_programs_body_is_written_as_aurora_dsql_takes_it(
     source: str, sql: str, converted: str, left_out: str
 ) -> None:
-    result = _convert(source, sql)
+    result = _beside_the_routine(_convert(source, sql))
     assert result.converted_sql == converted
     assert result.classification is AUTO
     note = _index_note(result)
@@ -2183,7 +2193,7 @@ def test_a_mysql_index_after_a_body_has_its_refused_clauses_cut() -> None:
 
 def test_a_mysql_prefix_key_part_after_a_body_gets_its_note() -> None:
     # Was CREATE INDEX ix ON t(NAME(10) NULLS FIRST), name() an untranslated call.
-    result = _mysql("CREATE PROCEDURE p() BEGIN SELECT 1; END; CREATE INDEX ix ON t (name(10))")
+    result = _beside_the_routine(_mysql("CREATE PROCEDURE p() BEGIN SELECT 1; END; CREATE INDEX ix ON t (name(10))"))
     assert result.converted_sql == (
         "CREATE PROCEDURE p() AS BEGIN SELECT 1; END; CREATE INDEX ASYNC ix ON t(name NULLS FIRST)"
     )
@@ -2194,7 +2204,7 @@ def test_a_mysql_prefix_key_part_after_a_body_gets_its_note() -> None:
 def test_a_mysql_fulltext_index_after_a_body_gets_schema_conversions_note() -> None:
     # Was the note on a statement read only as written.
     sql = "CREATE PROCEDURE p() BEGIN SELECT 1; END; CREATE FULLTEXT INDEX ft ON t (b)"
-    result = _mysql(sql)
+    result = _beside_the_routine(_mysql(sql))
     assert result.converted_sql == "CREATE PROCEDURE p() AS BEGIN SELECT 1; END; CREATE FULLTEXT INDEX ft ON t (b)"
     assert _notes(result) == [(
         "INDEX_FORM",
@@ -2293,13 +2303,12 @@ _UNREAD_NOTE = (
             "CREATE PROCEDURE p() BEGIN SELECT 1; CREATE INDEX ix ON t (a DESC)",
             "CREATE PROCEDURE p() AS BEGIN SELECT 1; CREATE INDEX ix ON t (a DESC)",
         ),
-        # An END IF that closes no IF: where the body ends is not known (sqlglot reads the
-        # END IF as a column aliased IF, which has notes of its own).
+        # An END IF that closes no IF: where the body ends is not known.
         (
             "mysql",
             "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; END IF; "
             "CREATE INDEX ix ON t (a DESC)",
-            'CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; "end" AS IF; '
+            'CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; END IF; '
             "CREATE INDEX ix ON t (a DESC)",
         ),
     ],
@@ -2419,7 +2428,7 @@ _A_ATOMIC = "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC"
 def test_an_index_after_a_body_with_a_name_begin_is_written_as_aurora_dsql_takes_it(
     source: str, sql: str, converted: str, left_out: str
 ) -> None:
-    result = _convert(source, sql)
+    result = _beside_the_routine(_convert(source, sql))
     assert result.converted_sql == converted
     assert result.classification is AUTO
     assert f"Left out: {left_out}. Aurora DSQL refuses " in _index_note(result)
@@ -2595,7 +2604,7 @@ _NO_END_DSQL = {
 def test_an_index_after_a_body_whose_end_is_not_known_is_left_as_the_source_wrote_it(
     source: str, statement: str, listed: str, qualified: bool
 ) -> None:
-    result = _convert(source, f"{_NO_END[source]}; {statement}")
+    result = _beside_the_routine(_convert(source, f"{_NO_END[source]}; {statement}"))
     assert result.converted_sql == f"{_NO_END_DSQL[source]}; {statement}"
     assert result.classification is MANUAL
     unread = _UNREAD_NOTE.format(statements="statement", listed=listed, is_="is", it="it")
@@ -2627,7 +2636,7 @@ def test_the_unread_rows_after_a_body_with_a_column_begin_are_converted(
         "mysql": "CREATE PROCEDURE p() BEGIN SELECT begin FROM t; END",
     }[source]
     written = body.replace("p() BEGIN", "p() AS BEGIN")
-    result = _convert(source, f"{body}; {statement}")
+    result = _beside_the_routine(_convert(source, f"{body}; {statement}"))
     assert result.converted_sql == f"{written}; {converted}"
     assert result.classification is AUTO
     note = _index_note(result)

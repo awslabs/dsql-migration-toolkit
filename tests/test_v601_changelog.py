@@ -6,13 +6,14 @@
 Each pin on the entry's text sits next to a test of the fact it states, so a later change to
 the code fails here rather than leaving the entry wrong.
 
-* The entry is the top one and pyproject's version; it has its four headings in order, its
+* The entry sits directly below v0.1.602's and is released; it has its four headings in order, its
   summary is one sentence, each bullet is one line with a bold headline, and the English
   entry stays within its word budget.
 * Fixed: view triggers listed by a Replace / Drop & reload, the retry's trigger line, the
   PostgreSQL CDC check following the applied target DDL, the Query Converter around stored
   program bodies and BEGIN ATOMIC, the Validation copy; then the Tested-live line.
-* Known issues: the four new ones still hold, and one Still line naming v0.1.600.
+* Known issues: the four new ones, of which the three of the Query Converter are fixed since
+  (deliberate updates: those pins assert the fix), and one Still line naming v0.1.600.
 * Documentation: the manual sections it names say what the entry says.
 * Upgrade notes: image-only app stack update, no sink plugin change, the library additions,
   and the way back to v0.1.600.
@@ -101,15 +102,20 @@ def _codes(result) -> "list[str]":
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_entry_is_on_top_with_its_sections_in_order(language: str) -> None:
-    assert _versions(language)[:2] == ["v0.1.601", "v0.1.600"], language
+def test_the_entry_sits_directly_below_v0_1_602_with_its_sections_in_order(
+    language: str,
+) -> None:
+    versions = _versions(language)
+    assert versions.index("v0.1.601") == versions.index("v0.1.602") + 1, language
+    assert versions.index("v0.1.600") == versions.index("v0.1.601") + 1, language
     headings = re.findall(r"^### (.+)$", _entry(language), re.MULTILINE)
     assert headings == list(_HEADINGS[language]), language
 
 
-def test_the_entry_is_pyprojects_version() -> None:
+def test_the_entry_is_released() -> None:
+    # pyproject has moved past it, and the entry above it is v0.1.602's.
     pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.1.601"
+    assert pyproject["project"]["version"] != "0.1.601"
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -235,25 +241,24 @@ def test_a_count_mismatch_no_longer_says_its_counts_are_equal(language: str) -> 
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_new_known_issues_still_hold(language: str) -> None:
+def test_the_new_query_converter_known_issues_are_fixed_since(language: str) -> None:
     lines = _lines(language, _KNOWN)
     assert len(lines) == 5, language
     assert "`CREATE PROCEDURE`" in lines[0] and "`AS BEGIN … END`" in lines[0], language
     procedure = _mysql("CREATE PROCEDURE p() BEGIN SELECT 1; END")
-    assert "AS BEGIN" in procedure.converted_sql and procedure.classification is AUTO
+    assert "AS BEGIN" in procedure.converted_sql and procedure.classification is MANUAL
     function = _mysql("CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC RETURN x + 1")
-    assert "AS RETURN" in function.converted_sql and function.classification is AUTO
+    assert "AS RETURN" in function.converted_sql and function.classification is MANUAL
     assert "`SET`" in lines[1] and "`CREATE FUNCTION`" in lines[1], language
-    header_set = _postgres(
-        "CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = public AS $$ SELECT 1 $$"
-    )
-    assert "$$" not in header_set.converted_sql and header_set.classification is AUTO
+    sql = "CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = public AS $$ SELECT 1 $$"
+    header_set = _postgres(sql)
+    assert header_set.converted_sql == sql and header_set.classification is AUTO
     assert "`START TRANSACTION`" in lines[2], language
     first = _mysql(
         "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN START TRANSACTION; "
         "SET time_zone = '+00:00'; COMMIT; END"
     )
-    assert "TIME_ZONE" not in _codes(first)
+    assert "TIME_ZONE" in _codes(first)
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -284,7 +289,8 @@ def test_the_upgrade_notes_say_image_only_and_no_plugin_change(language: str) ->
     assert len(lines) == 4, language
     assert "IAM" in lines[0], language
     assert "sink plugin" in lines[1], language
-    assert s3_provision.PLUGIN_VERSION == "v59"
+    # v0.1.601 bundled v59, as v0.1.600 did; v0.1.602 moved past it (v60).
+    assert int(s3_provision.PLUGIN_VERSION[1:]) >= 59
     for name in ("applied_ddls", "applied_ddl", "domain_not_null"):
         assert f"`{name}`" in lines[2], (language, name)
     assert "v0.1.600" in lines[3], language

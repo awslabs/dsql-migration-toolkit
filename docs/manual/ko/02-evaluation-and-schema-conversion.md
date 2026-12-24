@@ -135,7 +135,7 @@ Evaluation이 평가하는 각 객체는 세 가지 분류 중 하나를 받습�
   cut over 시점에) 만드세요.
   **이벤트**: 그 스케줄을 데이터베이스 밖으로 옮기세요.
 - **텍스트 비교가 달라짐**(`CI_COLLATION`): Aurora DSQL은 텍스트를 바이트로 비교하므로, 대소문자를
-  무시하던 MySQL collation에서는 `=`, `LIKE`, `UNIQUE`가 대소문자를 구분하게 됩니다.
+  무시하던 MySQL collation에서는 `=`, `LIKE`, `REGEXP`, `UNIQUE`가 대소문자를 구분하게 됩니다.
 - **버려진 기본값**, 또는 MySQL `ON UPDATE CURRENT_TIMESTAMP`(`DEFAULT_DROPPED`,
   `ON_UPDATE_TIMESTAMP`): 애플리케이션이 값을 설정하게 하세요.
 - MySQL에서 `boolean`이 되는 `TINYINT(1)`(`TINYINT_BOOLEAN`)과 0이거나 잘못된 날짜(`ZERO_DATES`).
@@ -306,7 +306,10 @@ CDC는 고아 자식 행이나 낡은 자식 행을 남길 수 있습니다(`FK_
   요청합니다. 이 확인 창과 **Apply to target**의 **Replace** 선택은 삭제되는 각 테이블이 잃는
   트리거도 알려 주고, 각각의 `CREATE TRIGGER`를 복사할 수 있게 보여 줍니다: 데이터 적재가 끝난
   뒤에(CDC 마이그레이션이라면 최종 드레인 후 cut over 시점에) 실행하세요. Replace하는 뷰도
-  트리거를 잃으며, 그 트리거도 같은 방식으로 알려 줍니다.
+  트리거를 잃으며, 그 트리거도 같은 방식으로 알려 줍니다. 대소문자가 섞인 이름의 뷰를 v0.1.570
+  이하 버전이 소문자 이름으로 만들어 둔 사본(`shop."V_Orders"`라면 `shop.v_orders`)의 트리거도
+  포함됩니다: 이 사본은 삭제된 뒤 다시 만들어지지 않으므로, 그런 구문에서는 `ON` 뒤에 뷰의 원래
+  이름을 쓰세요.
 - **Apply results**는 각 객체를 생성됨, 건너뜀, 실패로 보여 줍니다. 실패한 객체의 DDL을 고치고
   **Retry failed (N)** 버튼을 클릭하세요.
 - **Expand all** 옆의 **Export report:** **HTML** / **JSON**은 생성된 객체에 대한 변환 결정을 모두
@@ -526,7 +529,7 @@ Aurora DSQL은 PostgreSQL 호환이므로 대부분의 타입은 그대로 유�
 | PostgreSQL 타입 | Aurora DSQL 타입 | 분류 | CDC | 알아 둘 점 |
 |---|---|---|---|---|
 | `date`, `time without time zone`, `timestamp without time zone`, `timestamp with time zone` (`time`, `timestamp`, `timestamptz`) | `date`, `time`, `timestamp`, `timestamptz` | AUTO | — | 같은 타입과 정밀도입니다. |
-| `time with time zone` (`timetz`) | `timetz` | AUTO | — | 기본 키나 인덱스의 일부가 될 수 없습니다(`PG_UNINDEXABLE_COLUMN`). CDC에서는 `24:00:00+00` 값이 `00:00:00+00`으로 도착합니다. |
+| `time with time zone` (`timetz`) | `timetz` | AUTO | — | 기본 키나 인덱스의 일부가 될 수 없습니다(`PG_UNINDEXABLE_COLUMN`). CDC에서는 `24:00:00+00` 값이 `00:00:00+00`으로 도착합니다(Full Load는 그대로 복사합니다). Validation은 두 값을 같게 읽으므로 이 차이를 보고하지 않습니다: CDC가 변경을 모두 반영한 뒤, 컷오버하기 전에 Aurora DSQL에서 그런 행을 업데이트하세요. |
 | `interval`, with or without fields or a precision (`interval day to second`, `interval(3)`) | `interval` | AUTO | — | 필드는 유지되고, 정밀도는 선언에서 드롭됩니다(값에서는 드롭되지 않습니다). 기본 키나 인덱스의 일부가 될 수 없습니다(`PG_UNINDEXABLE_COLUMN`). |
 
 #### 문자열, 바이너리, 구조화
@@ -549,14 +552,14 @@ Aurora DSQL은 PostgreSQL 호환이므로 대부분의 타입은 그대로 유�
 |---|---|---|---|---|
 | A user-defined enum (`CREATE TYPE … AS ENUM`) | `text`, with a CHECK on the values | MANUAL `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL에는 `CREATE TYPE`이 없습니다. CHECK가 허용 값을 유지하고 기본값은 텍스트로 유지되며, 정렬은 enum의 순서가 아니라 알파벳순이 됩니다. |
 | A composite type (`CREATE TYPE … AS (…)`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | Aurora DSQL에는 `CREATE TYPE`이 없습니다. Schema Conversion에서 컬럼을 `text`로 바꾸세요(그러면 Full Load가 `(1,abc)` 같은 값의 텍스트 형태를 복사합니다). |
-| A domain (`CREATE DOMAIN`) | As on the source | MANUAL `PG_UNSUPPORTED_TYPE` | — | 도구는 domain을 만들지 않습니다: 적용하기 전에 Aurora DSQL에 domain을 만들거나(정의는 소스에서 `\dD+`로 복사하세요. 그 스키마가 아직 Aurora DSQL에 없으면 `CREATE SCHEMA IF NOT EXISTS`로 먼저 만드세요), Schema Conversion에서 컬럼을 domain의 기본 타입(과 그 CHECK)으로 바꾸세요. 다른 domain을 기반으로 한 domain은 최종적으로 기반이 되는 타입으로 판정됩니다: domain을 안쪽부터 만들거나, 컬럼을 그 타입으로 바꾸고 모든 domain의 CHECK를 다시 추가하세요. 크기 확인(`OVERSIZED_LOB`)은 기본 타입을 따릅니다: `text`, `bytea`, `json`, `jsonb`를 기반으로 한 domain은 그 타입과 똑같이 표시됩니다. CDC는 그 컬럼을 기본 타입으로 다룹니다. |
+| A domain (`CREATE DOMAIN`) | As on the source | MANUAL `PG_UNSUPPORTED_TYPE` | — | 도구는 domain을 만들지 않습니다: 적용하기 전에 Aurora DSQL에 domain을 만들거나(정의는 소스에서 `\dD+`로 복사하세요. 그 스키마가 아직 Aurora DSQL에 없으면 `CREATE SCHEMA IF NOT EXISTS`로 먼저 만드세요), Schema Conversion에서 컬럼을 domain의 기본 타입(과 그 CHECK)으로 바꾸세요. 다른 domain을 기반으로 한 domain은 최종적으로 기반이 되는 타입으로 판정됩니다: domain을 안쪽부터 만들거나, 컬럼을 그 타입으로 바꾸고 모든 domain의 CHECK를 다시 추가하세요. 크기 확인(`OVERSIZED_LOB`)은 기본 타입을 따릅니다: `text`, `bytea`, `json`, `jsonb`를 기반으로 한 domain은 그 타입과 똑같이 표시됩니다. 길이가 없는 `character varying`을 기반으로 한 domain은 대신 `text`를 기반으로 만드세요: Aurora DSQL에서 값은 `varchar`에 최대 65,535바이트, `text`에 1 MiB까지 담깁니다. 테이블이 Aurora DSQL에 만들어진 뒤에는 Data Migration 단계의 크기 확인이 그곳의 domain이 기반으로 하는 타입의 한도를 씁니다. CDC는 그 컬럼을 기본 타입으로 다룹니다. |
 | A domain over a type Aurora DSQL lacks (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 이 domain은 Aurora DSQL에 만들 수 없습니다: Schema Conversion에서 컬럼의 타입을 바꾸세요(예: `money`를 기반으로 한 domain이면 `numeric(23,4)`로, 그 밖에는 `text`로). CDC는 그 컬럼을 기본 타입으로 다룹니다: `cube`처럼 이 표에서 *NULL로 도착*으로 표시한 타입을 기반으로 한 domain도 NULL로 도착합니다. 다른 domain을 기반으로 하고 최종적으로 Aurora DSQL에 없는 타입을 기반으로 한 domain도 같은 등급입니다. 65535보다 긴 `varchar(n)`이나 4096보다 긴 `char(n)`을 기반으로 한 domain도 Aurora DSQL이 거부하므로 같은 등급입니다: 컬럼을 `text`로 바꾸세요. |
 | `int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 텍스트 형태(`[1,5)`)로 유지되며, range 연산자(`@>`, `&&`)와 함수(`lower()`, `upper()`)는 더 이상 적용되지 않습니다. |
 | `int4multirange`, `int8multirange`, `nummultirange`, `tsmultirange`, `tstzmultirange`, `datemultirange` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL로 도착 | range와 같습니다(텍스트 형태 `{[1,3),[5,7)}`). |
 | A user-defined range (`CREATE TYPE … AS RANGE`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | Schema Conversion에서 컬럼을 `text`로 바꾸세요. |
 | `point` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 텍스트 형태(`(1,2)`)로 유지되며, 기하 연산자는 더 이상 적용되지 않습니다. |
 | `line`, `lseg`, `box`, `path`, `polygon`, `circle` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL로 도착 | `point`와 같습니다. |
-| `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | 같은 타입 그대로이며 연산자, 함수, 인덱스도 그대로 쓸 수 있습니다. CDC로 옮기려면 0.1.592 이상 버전이 배포한 CDC 인프라(싱크 플러그인 v58)가 필요합니다. `inet` 키 컬럼은 `inet`으로 두세요. `text`로 바꾸면 같은 호스트 주소가 Full Load에서는 `1.2.3.4/32`로, CDC에서는 `1.2.3.4`로 들어오므로 CDC가 Full Load가 쓴 행을 찾지 못합니다. 그래서 CDC의 업데이트는 같은 행을 하나 더 만들고, 삭제는 그 행을 그대로 남깁니다. 이런 키를 `inet`으로 되돌리려면(0.1.591 이하 버전이 `text`로 만든 키도 포함) 테이블을 다시 만드세요([최종 상태](#최종-상태)). Full load + CDC에서는 Full Load 단계(적재 전)와 Start CDC(적재 후)가 그런 키에 대해 경고합니다(*An inet primary key is stored as text on Aurora DSQL*). |
+| `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | 같은 타입 그대로이며 연산자, 함수, 인덱스도 그대로 쓸 수 있습니다. CDC로 옮기려면 0.1.592 이상 버전이 배포한 CDC 인프라(싱크 플러그인 v58)가 필요합니다. `inet` 키 컬럼은 `inet`으로 두세요. `text`로 바꾸려면 0.1.602 이상 버전이 배포한 CDC 인프라(싱크 플러그인 v60)가 필요합니다. 그보다 오래된 인프라는 Full Load가 `1.2.3.4/32`로 쓴 호스트 주소를 `1.2.3.4`로 쓰므로 CDC가 Full Load가 쓴 행을 찾지 못합니다. 그래서 CDC의 업데이트는 같은 행을 하나 더 만들고, 삭제는 그 행을 그대로 남깁니다. 타입이 `inet` 위의 도메인인 키는 어느 버전에서나 이 문제가 있습니다. 이런 키를 `inet`으로 되돌리려면(0.1.591 이하 버전이 `text`로 만든 키도 포함) 테이블을 다시 만드세요([최종 상태](#최종-상태)). `text`로 저장된 `inet` 키는 Start CDC가 알려 줍니다(*An inet primary key is stored as text on Aurora DSQL*). Full load + CDC에서는 적재 후에, CDC only에서는 이 도구의 Full Load가 행을 썼거나, CDC 인프라를 0.1.602 이상 버전이 배포했을 때 알려 줍니다. Full load + CDC라면 Full Load 단계도 적재 전에 경고하지만, CDC가 넷마스크 없이 쓰게 될 키만 해당합니다. 오래된 CDC 인프라에서는 그런 키 모두, 그 밖에는 타입이 `inet` 위의 도메인인 키입니다. |
 | `bit(n)`, with n of 2 or more | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 비트 문자열(`'10101010'`)로 유지되며, 비트 연산자는 더 이상 적용되지 않습니다. |
 | `bit(1)` (`bit`), `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | 바뀐 값으로 도착 | 위와 같습니다. CDC는 `bit(1)` 값을 `true`/`false`로 쓰고, n보다 짧은 `bit varying(n)` 값은 앞에 0을 채워 씁니다. |
 | `bit varying` (`varbit`), with no length | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | dead-letter 처리 | 위와 같습니다. |
@@ -614,7 +617,7 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 |---|---|
 | Aurora DSQL의 1 MiB 한도를 넘는 값(`OVERSIZED_LOB`) | 적재 전에 크기를 확인하세요([리포트 활용법](#리포트-활용법)의 2단계): Full Load는 그런 값이 있는 행을 격리하고, CDC는 그 행을 dead-letter 처리합니다. |
 | Aurora DSQL에 없는 타입이 바뀜(`PG_UNSUPPORTED_TYPE`, `ENUM_SET_TYPE`, `BIT_TYPE`, `YEAR_TYPE`, `SPATIAL_TYPE`, `PG_CHARACTER_LENGTH`) | 데이터는 대체 타입으로 마이그레이션됩니다(PostgreSQL 배열은 `jsonb`, enum은 CHECK가 붙은 `text`, `money`는 `numeric(23,4)`, MySQL 공간 컬럼은 `bytea`): 애플리케이션을 그 타입에 맞추세요. |
-| 텍스트 비교가 달라짐(`CI_COLLATION`, `PG_COLLATION_DROPPED`, `PG_DATABASE_COLLATION`) | Aurora DSQL은 텍스트를 바이트로 비교하며(`C` collation), 소스의 collation은 옮겨지지 않습니다. MySQL의 대소문자 무시 collation이었다면 `=`, `LIKE`, `ORDER BY`, `UNIQUE`가 대소문자를 구분하게 되고(`Bob`과 `bob`은 서로 다른 값), PostgreSQL의 다른 collation이었다면 텍스트의 정렬 순서가 달라집니다. 그런 쿼리와 키를 검토하세요. |
+| 텍스트 비교가 달라짐(`CI_COLLATION`, `PG_COLLATION_DROPPED`, `PG_DATABASE_COLLATION`) | Aurora DSQL은 텍스트를 바이트로 비교하며(`C` collation), 소스의 collation은 옮겨지지 않습니다. MySQL의 대소문자 무시 collation이었다면 `=`, `LIKE`, `ORDER BY`, `UNIQUE`가 대소문자를 구분하게 되고(`Bob`과 `bob`은 서로 다른 값) `REGEXP`, `RLIKE`, `REGEXP_REPLACE`와 일치 유형을 주지 않은 `REGEXP_LIKE`도 마찬가지이며, PostgreSQL의 다른 collation이었다면 텍스트의 정렬 순서가 달라집니다. 그런 쿼리와 키를 검토하세요. |
 
 **컷오버 전에 애플리케이션 변경이 필요함** (Review needed)
 
@@ -673,6 +676,7 @@ Evaluation이 보고하는 항목을 소스 엔진별로 정리한 참조이며,
 | 설치된 확장(`PG_EXTENSION_UNSUPPORTED`) | Aurora DSQL에는 확장(extension)이 없습니다: 애플리케이션의 확장 호출을 바꾸세요(`gen_random_uuid()`는 내장되어 있습니다). |
 | `FOR SHARE`나 `FOR NO KEY UPDATE`가 있는 뷰(`VIEW_ROW_LOCK_REWRITTEN`) | Aurora DSQL이 실행하는 `FOR UPDATE`로 만들어집니다: `40001`이 나면 트랜잭션 전체를 재시도하세요. `FOR SHARE`였고 같은 키를 가진 행이 존재하는지만 중요하다면 뷰의 타깃 DDL에 `FOR KEY SHARE`를 쓰세요. |
 | `TRUNCATE` 때 실행되는 트리거(`TRIGGER_UNSUPPORTED`) | Aurora DSQL에는 `TRUNCATE`가 없고 그런 트리거를 거부합니다. `TRUNCATE`를 막기만 하는 트리거는 다시 만들 필요가 없습니다. 그렇지 않다면 그 로직을 같은 타이밍(`BEFORE`나 `AFTER`)의 문장 단위 `DELETE` 트리거(`FOR EACH STATEMENT`)에 넣으세요. 다른 이벤트에서도 실행되는 트리거라면 `OR TRUNCATE`를 빼고 다시 만듭니다. 트리거 함수를 먼저 만들고, 트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만드세요. 애플리케이션은 한 트랜잭션에 최대 3,000행씩 삭제하므로 이 트리거는 배치마다 한 번 실행되며, `DELETE`는 `TRUNCATE`와 달리 테이블의 행 단위 `DELETE` 트리거도 실행합니다. 또한 이 트리거는 `TRUNCATE` 대신 테이블을 비우는 삭제뿐 아니라 다른 모든 `DELETE`에서도 실행되므로, 그 로직이 테이블을 비우는 삭제에서만 동작하게 하거나(`AFTER` 트리거라면 테이블이 이제 비었는지 확인할 수 있습니다), 그 로직을 애플리케이션이 테이블을 비우는 곳에서 실행하세요. |
+| 소스에서 비활성화되었거나 replica 전용인 PostgreSQL 트리거(`TRIGGER_UNSUPPORTED`) | 소스에서 애플리케이션의 쓰기로는 실행되지 않는 트리거이므로 만들지 마세요. 없어도 달라지는 것이 없습니다. 비활성화된 트리거를 나중을 위해 남겨 두려면 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만들고, 트리거는 활성화된 상태로 만들어지므로 바로 `ALTER TABLE … DISABLE TRIGGER`를 실행하세요. `TRUNCATE` 때도 실행되는 트리거는 만들 수 없습니다. replica 전용 트리거(`ENABLE REPLICA TRIGGER`)는 Aurora DSQL에서 절대 실행되지 않습니다. |
 
 #### 조언, 그리고 불완전한 리포트
 

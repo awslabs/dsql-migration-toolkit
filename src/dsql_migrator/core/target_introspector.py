@@ -50,6 +50,7 @@ from dsql_migrator.core.pg_names import (  # noqa: F401 - re-exported (harness, 
     _PG_NAME_MAX_BYTES,
     pg_fold_unquoted,
     pg_stored_name,
+    pg_stored_names,
 )
 
 # System schemas that are never part of the user object tree.
@@ -1132,7 +1133,7 @@ def target_network_columns(
 
 # The data types of the columns asked for (target_column_types), as information_schema spells
 # data_type -- the same catalog Evaluation's COLUMNS_QUERY reads (a domain column reads as its
-# base type). Bound to the schemas, table names and column names asked for; the exact
+# base type, one over another domain as USER-DEFINED). Bound to the schemas, table names and column names asked for; the exact
 # (schema, table, column) triples are kept from the rows.
 COLUMN_TYPES_QUERY = (
     "SELECT table_schema, table_name, column_name, data_type "
@@ -1199,11 +1200,12 @@ def target_column_types(
 # only; TargetTrigger.fires) and on the events in tgtype (TargetTrigger.fires_on_load /
 # fires_on_cdc), so the query has no tgenabled predicate. NOT t.tgisinternal leaves out the
 # triggers PostgreSQL makes for a constraint. pg_get_triggerdef is the CREATE TRIGGER a
-# dropped trigger is re-created from (it carries no enable state). Bounded by the number of
-# user triggers in those schemas.
+# dropped trigger is re-created from (it carries no enable state). relkind tells a view's
+# trigger from a table's of the same name. Bounded by the number of user triggers in those
+# schemas.
 TARGET_TRIGGERS_QUERY = (
     "SELECT n.nspname, c.relname, t.tgname, t.tgenabled, t.tgtype, "
-    "pg_catalog.pg_get_triggerdef(t.oid) "
+    "pg_catalog.pg_get_triggerdef(t.oid), c.relkind "
     "FROM pg_catalog.pg_trigger t "
     "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
@@ -1242,6 +1244,8 @@ class TargetTrigger:
     # pg_trigger.tgtype: the events it fires on (and its timing and level). One built without
     # it counts as firing on INSERT, UPDATE and DELETE, every event the tool writes.
     tgtype: int = _TRIGGER_TYPE_INSERT | _TRIGGER_TYPE_DELETE | _TRIGGER_TYPE_UPDATE
+    # pg_class.relkind of what it is on: 'r' (table), 'v' (view); None when not read.
+    relkind: Optional[str] = None
 
     @property
     def qualified_table(self) -> str:
@@ -1326,8 +1330,9 @@ def target_user_triggers(
             enabled=str(enabled),
             definition="" if definition is None else str(definition),
             tgtype=int(tgtype),
+            relkind=str(relkind),
         )
-        for schema, table, name, enabled, tgtype, definition in rows
+        for schema, table, name, enabled, tgtype, definition, relkind in rows
     )
 
 
@@ -1968,9 +1973,10 @@ def unique_index_state(
 
     ``None`` means the catalog could not be read (unknown) -- callers must not treat that
     as ``absent``. Column ORDER need not match: a unique index on the same SET of key
-    columns satisfies the foreign key.
+    columns satisfies the foreign key. They are matched as the catalog stores them
+    (:func:`pg_stored_names`).
     """
-    wanted = [str(c) for c in columns]
+    wanted = pg_stored_names(columns)
     if not wanted:
         return None
     try:

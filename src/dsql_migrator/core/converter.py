@@ -235,6 +235,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     _zone_clock,
     _zone_instant,
     inline_having_aliases,
+    mysql_rounds_conditions,
     mysql_type_index,
     mysql_view_index,
     rewrite_mysql_expressions,
@@ -6163,9 +6164,8 @@ def _pg_oversized_lob_warning(table: TableDef) -> Optional[ConversionWarning]:
         pg_domain_base_clause,
         pg_is_unbounded_varchar,
         pg_storage_type,
-        pg_value_limit_type,
+        pg_value_limit_text,
     )
-    from dsql_migrator.core.prerequisites import _format_limit, dsql_value_limit_bytes
 
     def _label(column: ColumnDef) -> str:
         if column.type_kind == "domain" and column.base_type:
@@ -6174,8 +6174,7 @@ def _pg_oversized_lob_warning(table: TableDef) -> Optional[ConversionWarning]:
             label = f"{column.mysql_type}, created as text"
         else:
             label = column.mysql_type
-        limit = _format_limit(dsql_value_limit_bytes(pg_value_limit_type(column)))
-        return f"{column.name} ({label}, limit {limit})"
+        return f"{column.name} ({label}, limit {pg_value_limit_text(column)})"
 
     at_risk = set(pg_oversized_lob_column_names(table))
     columns = [_label(column) for column in table.columns if column.name in at_risk]
@@ -8580,12 +8579,13 @@ class SchemaConverter:
         remodellings = (
             pg_views_remodelling(inventory.views, inventory.tables) if is_postgres else {}
         )
+        rounds_conditions = not is_postgres and mysql_rounds_conditions(inventory.server_settings)
         # A MySQL view over a view reads that view's column types (G188), and is read-only
         # on Aurora DSQL where that view is.
         table_index, read_only_views = (
             (table_type_index(inventory.tables), frozenset())
             if is_postgres
-            else mysql_view_index(inventory.tables, inventory.views, zone)
+            else mysql_view_index(inventory.tables, inventory.views, zone, rounds_conditions)
         )
         view_conversions = [
             self.convert_view(
@@ -8595,6 +8595,7 @@ class SchemaConverter:
                 table_index=table_index,
                 read_only_views=read_only_views,
                 source_zone=zone,
+                rounds_conditions=rounds_conditions,
             )
             for view in inventory.views
         ]
@@ -8643,6 +8644,7 @@ class SchemaConverter:
         table_index: "Optional[Mapping[str, tuple]]" = None,
         read_only_views: "Collection[str]" = (),
         source_zone: "Optional[SourceZone]" = None,
+        rounds_conditions: bool = False,
     ) -> ViewConversion:
         """Convert a single source view to a DSQL-compatible ``CREATE VIEW``.
 
@@ -8660,6 +8662,9 @@ class SchemaConverter:
         written as that zone's when it is known and not UTC (:func:`_rewrite_mysql_calls`).
         A PostgreSQL view is carried as PostgreSQL deparsed it, clock and all; Evaluation
         lists the ones that read it (SOURCE_TIME_ZONE).
+
+        ``rounds_conditions``: a MySQL 5.7 source, which rounds a fraction it tests as a
+        condition (:func:`mysql_rounds_conditions`): a view's is noted.
 
         Aurora DSQL is PostgreSQL-compatible and supports views. A MySQL view's
         captured definition is transpiled to PostgreSQL via sqlglot; a PostgreSQL
@@ -8773,6 +8778,7 @@ class SchemaConverter:
             tuple(sorted(_mysql_view_reads(view.name, definition, read_only_views)))
             if read_only_views
             else (),
+            rounds_conditions,
         )
         if converted is None:
             return _manual_view_conversion(view.name, schema_ddls)

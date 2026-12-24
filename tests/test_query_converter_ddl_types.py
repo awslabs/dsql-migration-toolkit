@@ -517,7 +517,9 @@ def test_a_mysql_parameter_is_mapped_but_takes_no_check() -> None:
     assert result.converted_sql == (
         "CREATE FUNCTION f(a BIGINT, e TEXT) RETURNS INT IMMUTABLE AS RETURN a"
     )
-    assert [w.message for w in result.warnings] == [f"Column e: {_ENUM_OUTSIDE_A_TABLE}"]
+    routine, parameter = result.warnings
+    assert routine.code == "STORED_PROGRAM"
+    assert parameter.message == f"Column e: {_ENUM_OUTSIDE_A_TABLE}"
 
 
 # --- ALTER TABLE ... ADD COLUMN: Aurora DSQL's takes a name and a type only --------------------
