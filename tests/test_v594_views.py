@@ -318,9 +318,9 @@ def test_a_group_by_view_lists_k_and_total() -> None:
 @pytest.mark.parametrize(
     ("language", "kept"),
     [
-        ("en", "A MySQL view's column list (`CREATE VIEW v (a, b) AS …`) is kept."),
-        ("ko", "MySQL 뷰의 컬럼 목록(`CREATE VIEW v (a, b) AS …`)도 유지됩니다."),
-        ("ja", "MySQL のビューの列リスト (`CREATE VIEW v (a, b) AS …`) も保持されます。"),
+        ("en", "The column list, the check option and `SQL SECURITY INVOKER` are kept."),
+        ("ko", "컬럼 목록, 체크 옵션, `SQL SECURITY INVOKER`는 유지됩니다."),
+        ("ja", "列リスト、チェックオプション、`SQL SECURITY INVOKER` は保持されます。"),
     ],
 )
 def test_the_manual_says_a_mysql_view_column_list_is_kept(language: str, kept: str) -> None:
@@ -824,27 +824,23 @@ def test_a_materialized_view_gets_no_row_lock_finding() -> None:
     [
         (
             "en",
-            "a PostgreSQL view is copied as PostgreSQL stores it, except that a `FOR SHARE` or "
-            "`FOR NO KEY UPDATE` in it, which Aurora DSQL does not run, is written `FOR UPDATE` "
-            "(`VIEW_ROW_LOCK_REWRITTEN`).",
+            "`FOR SHARE` or `FOR NO KEY UPDATE` becomes `FOR UPDATE` (`VIEW_ROW_LOCK_REWRITTEN`)",
             "| A view holding `FOR SHARE` or `FOR NO KEY UPDATE` (`VIEW_ROW_LOCK_REWRITTEN`) |",
-            "; for a `FOR SHARE`, where only the row's existence with the same key matters, "
+            "If a `FOR SHARE` only has to keep the row and its key in place, "
             "write `FOR KEY SHARE` in the view's target DDL.",
         ),
         (
             "ko",
-            "단, 뷰 안의 `FOR SHARE`나 `FOR NO KEY UPDATE`는 Aurora DSQL이 실행하지 않으므로 "
-            "`FOR UPDATE`로 바뀝니다(`VIEW_ROW_LOCK_REWRITTEN`).",
+            "`FOR SHARE`나 `FOR NO KEY UPDATE`는 `FOR UPDATE`로 바뀝니다(`VIEW_ROW_LOCK_REWRITTEN`).",
             "| `FOR SHARE`나 `FOR NO KEY UPDATE`가 있는 뷰(`VIEW_ROW_LOCK_REWRITTEN`) |",
-            "재시도하세요. `FOR SHARE`였고 같은 키를 가진 행이 존재하는지만 중요하다면 뷰의 "
-            "타깃 DDL에 `FOR KEY SHARE`를 쓰세요.",
+            "`FOR SHARE`의 목적이 행과 키가 그대로 있게 하는 것뿐이라면, 뷰의 타깃 DDL에 "
+            "`FOR KEY SHARE`를 쓰세요.",
         ),
         (
             "ja",
-            "ただし、ビューの中の `FOR SHARE` や `FOR NO KEY UPDATE` は Aurora DSQL が実行しないため、"
-            "`FOR UPDATE` になります (`VIEW_ROW_LOCK_REWRITTEN`)。",
-            "| `FOR SHARE` や `FOR NO KEY UPDATE` があるビュー (`VIEW_ROW_LOCK_REWRITTEN`) |",
-            "再試行してください。元が `FOR SHARE` で、同じキーの行が存在することだけが重要なら、"
+            "`FOR SHARE` と `FOR NO KEY UPDATE` は `FOR UPDATE` になります (`VIEW_ROW_LOCK_REWRITTEN`)。",
+            "| `FOR SHARE` または `FOR NO KEY UPDATE` を含むビュー (`VIEW_ROW_LOCK_REWRITTEN`) |",
+            "再試行してください。`FOR SHARE` の目的が行とそのキーを保つことだけなら、"
             "ビューのターゲット DDL に `FOR KEY SHARE` と書いてください。",
         ),
     ],

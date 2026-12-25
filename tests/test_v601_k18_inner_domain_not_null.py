@@ -494,22 +494,12 @@ _MANUAL_LINE = {
     # K18b-R2-4: Evaluation's item reads the NOT NULL Schema Conversion writes (one level),
     # so only the Data Migration step's check, which reads the applied DDL, sees an inner
     # domain's NOT NULL on a domain type the user keeps.
-    "en": "If the column is `NOT NULL` on Aurora DSQL with no default, those changes fail "
-          "instead; the `CDC_UNCARRYABLE_COLUMN` item says how. That item reads the `NOT "
-          "NULL` Schema Conversion writes. The Data Migration step's CDC check (*Every "
-          "column's type can be carried by CDC*) reads the target DDL you applied, so it also "
-          "sees a `NOT NULL` on a domain under the column's domain when you keep that domain "
-          "type.",
-    "ko": "컬럼이 Aurora DSQL에서 기본값 없이 `NOT NULL`이면 그런 변경이 대신 실패하며, 어떻게 "
-          "되는지는 `CDC_UNCARRYABLE_COLUMN` 항목이 알려 줍니다. 이 항목은 Schema Conversion이 "
-          "쓰는 `NOT NULL`을 읽습니다. Data Migration 단계의 CDC 검사(*Every column's type can be "
-          "carried by CDC*)는 적용한 타깃 DDL을 읽으므로, 컬럼의 도메인 타입을 유지하면 그 도메인 "
-          "아래 도메인의 `NOT NULL`도 봅니다.",
-    "ja": "列が Aurora DSQL でデフォルトなしに `NOT NULL` の場合、それらの変更は代わりに失敗します。"
-          "その場合のことは `CDC_UNCARRYABLE_COLUMN` 項目が説明します。この項目は Schema Conversion "
-          "が書く `NOT NULL` を読みます。Data Migration ステップの CDC チェック (*Every column's "
-          "type can be carried by CDC*) は適用したターゲット DDL を読むため、列のドメイン型を残すと、"
-          "そのドメインの下のドメインの `NOT NULL` も見ます。",
+    "en": "because it reads the DDL you applied.",
+    "ko": "Data Migration의 CDC 검사(*Every column's type can be carried by CDC*)는 적용한 DDL을 "
+          "읽으므로 이를 봅니다.",
+    "ja": "Evaluation は、内側のドメインで宣言された `NOT NULL` を認識しません。Data Migration の "
+          "CDC チェック (*Every column's type can be carried by CDC*) は、適用した DDL を読むため、"
+          "これを認識します。",
 }
 # The round-2 wording, which pointed at Evaluation's item for a NOT NULL it never reports.
 _OLD_MANUAL_LINE = {

@@ -181,7 +181,10 @@ def test_the_sink_table_says_when_to_re_create_a_trigger(language: str) -> None:
 
     sink = _chapter(language, "04-cdc-and-dsql-constraints.md").split("## 4.4", 1)[1]
     sink = sink.split("## 4.5", 1)[0]
-    (row,) = [r for r in sink.split(" | **")[1:] if "DISABLE TRIGGER" in r]
+    if language == "en":  # a section of its own, not a table row
+        row = sink.split("### Triggers and routines", 1)[1].split(" ### ", 1)[0]
+    else:
+        (row,) = [r for r in sink.split(" | **")[1:] if "DISABLE TRIGGER" in r]
     assert "ENABLE TRIGGER" in row, (language, row)
     assert "**Drop & reload**" in row and "Replace" in row, (language, row)
     assert f"{MAX_BATCH_ROWS:,}" in row, (language, row)
@@ -198,7 +201,8 @@ def test_chapters_4_and_6_say_which_cdc_infrastructure_streams_network_columns(
     sink = sink.split("## 4.5", 1)[0]
     pg = _chapter(language, "06-limitations.md").split(_PG_SPECIFICS[language], 1)[1]
     pg = pg.split("## 6.3", 1)[0]
-    (bullet,) = [b for b in pg.split("- **")[1:] if "`macaddr8`" in b]
+    sections = pg.split("#### ")[1:]
+    (bullet,) = [b for b in sections if "`macaddr8`" in b]
     for text in (sink, bullet):
         for type_name in sorted(NETWORK_COLUMN_TYPES):
             assert f"`{type_name}`" in text, (language, type_name)
@@ -214,8 +218,8 @@ def test_chapters_4_and_6_say_which_cdc_infrastructure_streams_network_columns(
 def test_no_stand_in_list_sends_network_types_to_text(language: str) -> None:
     """Schema Conversion keeps the network types as themselves (chapter 2's type-map row is
     pinned to the converter by test_manual_type_maps); the shorter stand-in lists elsewhere
-    ("geometric, network, enum and the rest -> text", "`inet` / `enum` -> `text`") and the
-    index's list of PostgreSQL types Aurora DSQL lacks still named them."""
+    ("geometric, network, enum and the rest -> text", "`inet` / `enum` -> `text`") still named
+    them. (The index no longer lists the types Aurora DSQL lacks; chapter 2 does.)"""
     from dsql_migrator.core.converter_postgres import _DSQL_SUPPORTED_PG_BASE_TYPES
 
     assert {"inet", "cidr", "macaddr", "macaddr8"} <= _DSQL_SUPPORTED_PG_BASE_TYPES
@@ -229,8 +233,3 @@ def test_no_stand_in_list_sends_network_types_to_text(language: str) -> None:
             window = flat[max(0, match.start() - 240) : match.start()]
             window = window[max(window.rfind(cut) for cut in (". ", "。", ": ")) + 1 :]
             assert not any(w in window.lower() for w in words), (path.name, window)
-    marker = {"en": "PG types —", "ko": "PG 타입 —", "ja": "PG 型 —"}[language]
-    index = _flat((_MANUAL / language / "README.md").read_text(encoding="utf-8"))
-    listing = index.split(marker, 1)[1].split(" —", 1)[0]
-    assert "xml" in listing and "pgvector" in listing, (language, listing)
-    assert not any(w in listing.lower() for w in words), (language, listing)

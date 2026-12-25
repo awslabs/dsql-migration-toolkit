@@ -107,7 +107,7 @@ The source's security group must accept the app:
   are audited: a PostgreSQL replication slot and publication, and a MySQL Full load + CDC
   run's `FLUSH BINARY LOGS` ([§3.1](docs/manual/en/03-full-load.md#31-the-big-picture)).
 - **From PostgreSQL, choose Full load + CDC up front if you will want CDC;** starting it
-  after a Full-load-only run copies the tables again.
+  after a **Full load only** run copies the tables again.
 - **Triggers and routines are not migrated.** Evaluation lists each one and says how to
   re-create it yourself, a trigger only after the data load (at cut over for a CDC
   migration).

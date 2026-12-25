@@ -38,7 +38,7 @@ _NO_AI = {
 }
 # The JSON's omission rule, and the one key whose absence means "unknown".
 _ABSENT = {
-    "en": "A key that is absent means null, false or empty",
+    "en": "An absent key means null, false or empty",
     "ko": "없는 키는 null, false 또는 빈 값을 뜻합니다",
     "ja": "存在しないキーは null、false または空を意味します",
 }
@@ -114,7 +114,7 @@ def test_the_subsection_sits_before_the_end_state_and_both_pointers_reach_it(
     for name in ("**HTML**", "**JSON**", "**Expand all**"):
         assert name in bullet, (lang, name)
     evaluation = _raw(lang).split("## 2.1 ", 1)[1].split("## 2.2 ", 1)[0]
-    assert f"](#{slug})" in _bullet(evaluation, "**Export:**"), lang
+    assert f"](#{slug})" in evaluation, lang
 
 
 @pytest.mark.parametrize("lang", LANGS)
@@ -226,22 +226,22 @@ _SKIPPED_PARAGRAPH = {
 _SKIPPED_CAUSES = {
     "en": ("already existed on the target", "a table the tool does not create",
            "a Replace you did not confirm", "the report gives the reason"),
-    "ko": ("타깃에 이미 있어서", "도구가 만들지 않는 테이블", "확인하지 않은 Replace",
+    "ko": ("타깃에 이미 있었습니다", "도구가 만들지 않는 테이블", "확인하지 않은 Replace",
            "리포트가 그 이유를 알려 줍니다"),
-    "ja": ("ターゲットにすでに存在し", "ツールが作成しないテーブル", "確認しなかった Replace",
-           "レポートがその理由を示します"),
+    "ja": ("ターゲットにすでに存在していた", "ツールが作成しないテーブル", "確認しなかった Replace",
+           "レポートには、次のどちらかの理由が示されます"),
 }
 _EDITED_REPLACES = {
-    "en": "unless you edited its DDL: its own **Apply to target** replaces it",
-    "ko": "DDL을 편집한 객체는 그 객체의 **Apply to target**이 확인을 받은 뒤 교체합니다",
+    "en": "its own **Apply to target** replaces it",
+    "ko": "DDL을 편집했다면, 객체의 **Apply to target**이 확인을 받은 뒤 교체합니다",
     "ja": (
-        "DDL を編集したオブジェクトは、そのオブジェクトの **Apply to target** が確認の後に"
-        "置き換えます"
+        "DDL を編集したオブジェクトは、そのオブジェクトの **Apply to target** を使うと、確認の後に"
+        "置き換えられます"
     ),
 }
 _OTHER_TABLES_COUNTED = {
-    "en": "those on other tables are counted",
-    "ko": "다른 테이블의 것은 개수로 나옵니다",
+    "en": "counted for other tables",
+    "ko": "다른 테이블은 개수만 보여 줍니다",
     "ja": "ほかのテーブルのものは件数で示されます",
 }
 
@@ -310,7 +310,7 @@ def test_the_manual_tells_an_edited_objects_apply_replaces_it(lang: str) -> None
 
     assert _apply_should_replace(apply_mode=ApplyMode.SKIP_IF_EXISTS, edited=True)
     assert "Apply to target replaces it" in cr.SKIP_MODE_EXISTING_EDITED_NOTE
-    text = _skipped_paragraph(lang)
+    text = _flat(lang, _subsection(lang)[1])
     assert _has(lang, text, "**Skip if the object already exists**"), lang
     assert _has(lang, text, _EDITED_REPLACES[lang]), lang
 
@@ -323,4 +323,4 @@ def test_the_manual_tells_exclusions_on_other_tables_are_counted(lang: str) -> N
 
     # The report counts them (ColumnExclusions.outside_scope) rather than listing them.
     assert "outside_scope" in {f.name for f in dataclasses.fields(cr.ColumnExclusions)}
-    assert _has(lang, _skipped_paragraph(lang), _OTHER_TABLES_COUNTED[lang]), lang
+    assert _has(lang, _flat(lang, _subsection(lang)[1]), _OTHER_TABLES_COUNTED[lang]), lang

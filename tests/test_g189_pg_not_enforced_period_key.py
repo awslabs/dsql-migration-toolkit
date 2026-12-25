@@ -84,11 +84,9 @@ def test_an_enforced_period_key_is_still_a_loss() -> None:
 
 _MANUAL = Path(__file__).resolve().parents[1] / "docs" / "manual"
 _ROUTE = {
-    "en": "to have Aurora DSQL enforce such a key (not one declared with `PERIOD`, which Aurora "
-          "DSQL has no form of), add its",
-    "ko": "Aurora DSQL이 그런 키를 강제하게 하려면(Aurora DSQL에 그런 형태가 없는 `PERIOD`로 선언한 키는 "
-          "제외) 그 키의",
-    "ja": "させるには(Aurora DSQL にその形がない `PERIOD` で宣言されたキーは除きます)、そのキーの",
+    "en": "This is not possible for a key declared with `PERIOD`.",
+    "ko": "`PERIOD`로 선언한 키에는 쓸 수 없습니다.",
+    "ja": "`PERIOD` を付けて宣言されたキーでは、この方法は使えません。",
 }
 
 

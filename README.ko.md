@@ -40,7 +40,7 @@ Amazon RDS / Aurora **MySQL** 또는 **PostgreSQL**을 분산형 PostgreSQL 호�
 - **CDC는 별도의 선택적 스택입니다.** Amazon MSK Connect에서 Debezium과 이 프로젝트의
   [Aurora DSQL 싱크 커넥터](connectors/dsql-sink)가 돌고, Full Load의 스냅샷이 끝난 지점부터
   이어받으므로 변경이 유실되지 않습니다.
-- **AI 보조(Amazon Bedrock)는 기본으로 꺼져 있습니다.** 켜도 행 데이터는 보지 않고 스키마, DDL,
+- **AI 어시스트(Amazon Bedrock)는 기본으로 꺼져 있습니다.** 켜도 행 데이터는 보지 않고 스키마, DDL,
   쿼리 플랜 메타데이터만 사용합니다.
 
 > [전체 AWS 다이어그램](docs/images/architecture-aws.png) ·
@@ -119,7 +119,7 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --
 ## 문서
 
 - [**사용자 매뉴얼**](docs/manual/ko/README.md): 단계별 안내, 성능 측정 결과, 한계, FAQ
-- [**배포 가이드**](deploy/DEPLOYMENT.ko.md): 앱 열기, 업데이트, AI 보조, 삭제,
+- [**배포 가이드**](deploy/DEPLOYMENT.ko.md): 앱 열기, 업데이트, AI 어시스트, 삭제,
   [환경 변수](deploy/REFERENCE.ko.md#환경-변수)
 - [**변경 이력**](CHANGELOG.ko.md)
 

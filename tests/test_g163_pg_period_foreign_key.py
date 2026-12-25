@@ -391,8 +391,8 @@ def _chapter(language: str, name: str) -> str:
 _FAQ_HEAD = {"en": "**Q20.", "ko": "**Q20.", "ja": "**Q20."}
 _ORPHAN = {
     "en": "(non-null; for a `MATCH FULL` key, not all-NULL) foreign key",
-    "ko": "(NULL이 아닌, `MATCH FULL` 키라면 모두 NULL은 아닌) 외래 키",
-    "ja": "（NULL でない、`MATCH FULL` のキーならすべてが NULL ではない）外部キー",
+    "ko": "외래 키에 NULL이 있는 행은 세지 않습니다. 단, `MATCH FULL` 키에서는 모든 컬럼이 NULL인 행만",
+    "ja": "外部キーに NULL がある行は数えません。ただし、`MATCH FULL` のキーで除外するのは、すべての列が NULL の行だけ",
 }
 
 

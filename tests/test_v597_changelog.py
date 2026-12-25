@@ -925,28 +925,28 @@ def _manual_section(name: str, number: str) -> str:
 
 def test_each_section_the_bullet_names_holds_its_change() -> None:
     chapter_2 = _manual("02-evaluation-and-schema-conversion.md")
-    assert "and so does an array of a domain, whatever the domain is built on" in chapter_2
-    assert "needs `flag <> 0`, which the Query Converter writes for you" in chapter_2
+    assert "arrays of any domain" in chapter_2
+    assert "needs `flag <> 0`. The Query Converter writes" in chapter_2
     assert (
-        "the page header's **Start migration** (**Re-run migration** after the first run) "
-        "opens the same dialog on the Full Load step"
+        "**Start migration** in the page header (**Re-run migration** after the first run) "
+        "opens the same dialog"
     ) in _manual_section("03-full-load.md", "3.4")
-    assert "**Re-run migration** (it opens the same dialog)" in _manual_section(
+    assert "**Re-run migration** in the page header" in _manual_section(
         "03-full-load.md", "3.5"
     )
-    assert "**The page header's Start migration / Re-run migration in CDC only**" in (
+    assert "**Start migration** or **Re-run migration** in the page header, in **CDC only**" in (
         _manual_section("03-full-load.md", "3.8")
     )
     assert "When the table's row counts match, Validation names the triggers Aurora DSQL has" in (
         _manual_section("05-validation.md", "5.4")
     )
-    assert "**CDC does not stream a MySQL table with a name over 63 bytes.**" in (
+    assert "captured column name over 63 bytes" in (
         _manual_section("06-limitations.md", "6.2")
     )
     section_9_1 = _manual_section("09-query-validation.md", "9.1")
-    for change in ("becomes one `SET` per setting", "Bit operators are computed over 64 bits", "A bit string (`B'...'`, `X'...'`) is"):
+    for change in ("becomes one `SET` per setting", "Bit operators are computed over 64 bits", "A bit string (`B'...'`, `X'...'`)"):
         assert change in section_9_1, change
-    assert "in CDC only, which has none, it refuses to run while exclusions are in play" in (
+    assert "The header button then refuses to run while exclusions apply" in (
         _manual_section("13-excluding-tables-and-columns.md", "13.6")
     )
     faq = _manual("11-customer-faq.md")

@@ -102,8 +102,10 @@ _LIMITS_INTRO = {
            "except the first: the primary key is this tool's own requirement"),
     "ko": ("아래는 Aurora DSQL이 지원하지 않거나 상한을 두는 항목입니다",
            "첫 항목인 기본 키는 이 도구의 요구 사항입니다"),
-    "ja": ("以下は Aurora DSQL がサポートしない、または上限を設けている項目です",
-           "最初の項目の主キーはこのツールの要件です"),
+    "ja": (
+        "以下は、Aurora DSQL がサポートしていない項目と、上限を設けている項目です",
+        "最初に挙げる主キーは、このツール独自の要件です",
+    ),
 }
 
 

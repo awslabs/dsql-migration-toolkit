@@ -1847,7 +1847,7 @@ _EARLIER_VERSION_NOTE = {
     "DEPLOYMENT.ko.md": (
         "**이 계정에서 이전 버전을 실행했다면?**",
         "제거된 DEFAULT의 기록(오버레이 원장)",
-        "소스 시크릿이 담은 소스 데이터베이스 자격 증명을 교체",
+        "소스 시크릿이 담은 소스 데이터베이스 자격증명을 교체",
         "타깃의 스키마·DEFAULT는 Schema Conversion 출력과, 데이터는 CHECKSUM Validation으로 대조",
     ),
     "DEPLOYMENT.ja.md": (

@@ -92,14 +92,13 @@ def _all_pages(lang: str) -> dict:
 
 
 def _unique_row(lang: str) -> str:
-    """Chapter 4's sink-table row for the unique-index hold (23505)."""
+    """Chapter 4's sink-table row for the unique-index hold (23505); a section of its own in
+    each language."""
     text = (MANUAL / lang / "04-cdc-and-dsql-constraints.md").read_text(encoding="utf-8")
-    (row,) = [
-        line
-        for line in text.splitlines()
-        if line.startswith("| **") and "(`23505`)" in line.split("|")[1]
-    ]
-    return _flat(lang, row)
+    heads = {"en": "Unique indexes besides the primary key", "ja": "主キー以外の一意インデックス",
+             "ko": "기본 키 외의 고유 인덱스"}
+    section = text.split(f"\n### {heads[lang]}\n", 1)[1]
+    return _flat(lang, section.split("\n### ", 1)[0])
 
 
 def _function(path: pathlib.Path, name: str) -> str:
@@ -160,31 +159,31 @@ def _section_43(lang: str) -> str:
 # page in that language.
 _F43 = {
     # where the closing route paragraph turns from one kind of stack to the other
-    "route-mark": {"en": "**The route.**", "ko": "**경로.**", "ja": "**手順。**"},
+    "route-mark": {"en": "**The route.**", "ko": "**경로.**", "ja": "**手順:**"},
     "never": {
-        "en": "**never started**",
-        "ko": "**한 번도 시작하지 않은**",
-        "ja": "**一度も開始していない**",
+        "en": "**If they were never started:**",
+        "ko": "**시작한 적이 없다면:**",
+        "ja": "**一度も開始していない場合**",
     },
     "started": {
-        "en": "**started before**",
-        "ko": "**전에 시작한**",
-        "ja": "**以前に開始した**",
+        "en": "were started before",
+        "ko": "**시작한 적이 있다면:**",
+        "ja": "**以前に開始したことがある場合:**",
     },
     "topics-hold": {
         "en": "the CDC topics may still hold changes no sink applied",
-        "ko": "CDC 토픽에 어떤 싱크도 적용하지 않은 변경이 남아 있을 수 있고",
-        "ja": "CDC トピックにどの sink も適用していない変更が残っている可能性があり",
+        "ko": "어떤 싱크도 적용하지 않은 변경이 CDC 토픽에 남아 있을 수 있습니다",
+        "ja": "どの sink も適用していない変更が、CDC のトピックに残っている可能性があります",
     },
     "no-resnapshot": {
-        "en": "so no re-snapshot is offered",
-        "ko": "재스냅샷은 제시되지 않고",
-        "ja": "再スナップショットは提示されず",
+        "en": "No re-snapshot is offered",
+        "ko": "스냅샷을 다시 뜨는 선택지는 나오지 않습니다",
+        "ja": "スナップショットの取り直しは選べません",
     },
     "cdc-only-new-stack": {
-        "en": "Start CDC on the new stack, which snapshots every selected table",
-        "ko": "새 스택에서 Start CDC 하면 선택한 모든 테이블을 스냅샷합니다",
-        "ja": "新しいスタックで Start CDC すると、選択したすべてのテーブルをスナップショットします",
+        "en": "It snapshots every selected table",
+        "ko": "선택한 모든 테이블의 스냅샷을 뜹니다",
+        "ja": "選択したすべてのテーブルのスナップショットが取られます",
     },
     "extra-row": {
         "en": "Validation reports it as an EXTRA row",
@@ -192,199 +191,165 @@ _F43 = {
         "ja": "Validation が EXTRA の行として報告します",
     },
     "offered-only-when": {
-        "en": "which the Start CDC dialog offers only when a Start that re-snapshots would "
-        "itself pass its checks",
-        "ko": "Start CDC 대화 상자는 재스냅샷하는 Start가 스스로 점검을 통과할 때만 이를 제시하며",
-        "ja": "Start CDC のダイアログは、再スナップショットする Start 自体がチェックを通る場合にのみこれを提示します",
+        "en": "offers it only when that Start would pass its own checks",
+        "ko": "이 선택지는 그 Start가 확인을 통과할 수 있을 때만 나옵니다",
+        "ja": "この選択肢が表示されるのは、スナップショットを取り直す Start が確認に合格する場合だけです",
     },
     "cdc-only-switch": {
-        "en": "with CDC only, which has no Full Load step, switch the migration type to Full "
-        "load + CDC first",
-        "ko": "Full Load 단계가 없는 CDC only에서는 먼저 마이그레이션 유형을 Full load + CDC로 바꿈",
-        "ja": "Full Load ステップのない CDC only では、先にマイグレーションの種類を Full load + CDC に"
-        "切り替えます",
+        "en": "switch the migration type to Full load + CDC first",
+        "ko": "먼저 마이그레이션 유형을 Full load + CDC로 바꾼 뒤",
+        "ja": "先に移行タイプを Full load + CDC に切り替え",
     },
     "slot-name": {
-        "en": "The slot's name derives from the CDC stack name, so give each migration of one "
-        "source its own CDC stack name",
-        "ko": "슬롯 이름은 CDC 스택 이름에서 만들어지므로, 같은 소스의 마이그레이션마다 자신의 CDC 스택 "
-        "이름을 쓰세요",
-        "ja": "スロット名は CDC スタック名から決まるため、同じソースのマイグレーションごとに独自の CDC "
-        "スタック名を使ってください",
+        "en": "Give each migration of one source its own CDC stack name",
+        "ko": "마이그레이션마다 다른 CDC 스택 이름을 쓰세요",
+        "ja": "移行ごとに異なる CDC スタック名を付けてください",
     },
     # the blocked-Start table
     "unusable-cell": {
-        "en": "(another database's, or not a logical `pgoutput` slot)",
-        "ko": "(다른 데이터베이스의 슬롯이거나 논리 `pgoutput` 슬롯이 아님)",
-        "ja": "(別のデータベースのスロット、または論理 `pgoutput` スロットではない)",
+        "en": "belongs to another database, or is not a logical `pgoutput` slot",
+        "ko": "다른 데이터베이스의 것이거나, 논리 `pgoutput` 슬롯이 아닙니다",
+        "ja": "別のデータベースのものであるか、論理 `pgoutput` スロットではない",
     },
     "unusable-fix": {
         "en": "Drop it, or give this migration its own CDC stack name",
-        "ko": "그 슬롯을 지우거나 이 마이그레이션에 자신의 CDC 스택 이름을 주고",
-        "ja": "そのスロットを削除するか、このマイグレーションに独自の CDC スタック名を与え",
+        "ko": "그 슬롯을 삭제하거나, 이 마이그레이션에 별도의 CDC 스택 이름을 지정합니다",
+        "ja": "そのスロットを削除するか、この移行に専用の CDC スタック名を付けます",
     },
     "unusable-cdc-only": {
-        "en": "(with CDC only, Start CDC again)",
-        "ko": "(CDC only라면 Start CDC를 다시 실행)",
-        "ja": "(CDC only では Start CDC をもう一度実行します)",
+        "en": "With CDC only, start CDC again",
+        "ko": "CDC only라면 대신 CDC를 다시 시작합니다",
+        "ja": "CDC only では、代わりに CDC をもう一度開始します",
     },
     "narrowed-not-back": {
-        "en": "changes committed while the publication was narrowed are not brought back",
-        "ko": "publication이 좁혀져 있는 동안 커밋된 변경은 돌아오지 않습니다",
-        "ja": "publication が絞られていた間にコミットされた変更は戻りません",
+        "en": "Only the route brings back the changes missed meanwhile",
+        "ko": "그동안 빠진 변경은 이 경로로만 되살릴 수 있습니다",
+        "ja": "その間に漏れた変更は、この手順でしか取り戻せません",
     },
     "coverage-cell": {
-        "en": "or a publication that misses a selected table",
-        "ko": "선택한 테이블이 빠진 publication",
-        "ja": "選択したテーブルが欠けた publication",
+        "en": "a publication that misses a selected table",
+        "ko": "publication에 선택한 테이블이 빠져 있음",
+        "ja": "publication に、選択したテーブルが含まれていない",
     },
     "inheritance-rerun": {
         "en": "Re-run Full Load with **Drop & reload**",
-        "ko": "**Drop & reload**로 Re-run Full Load 하세요",
-        "ja": "**Drop & reload** で Re-run Full Load します",
+        "ko": "**Drop & reload**로 Re-run Full Load를 실행합니다",
+        "ja": "**Re-run Full Load** を **Drop & reload** で実行します",
     },
     "inheritance-started-first": {
-        "en": "on a stack whose connectors were started before, Delete CDC infrastructure and "
-        "deploy it again first",
-        "ko": "커넥터를 전에 시작한 스택에서는 먼저 Delete CDC infrastructure 후 다시 배포하고",
-        "ja": "コネクタを以前に開始したスタックでは先に Delete CDC infrastructure して再デプロイし",
+        "en": "**Delete CDC infrastructure** and deploy it again",
+        "ko": "**Delete CDC infrastructure**를 선택하고 다시 배포한 뒤",
+        "ja": "**Delete CDC infrastructure** を選択してもう一度デプロイし",
     },
     "untick": {
-        "en": "or untick the parent while the table picker can still change the set",
-        "ko": "또는 테이블 선택을 아직 바꿀 수 있는 동안 부모의 선택을 해제하세요",
-        "ja": "または、テーブルの選択をまだ変更できる間に親の選択を外します",
+        "en": "while the table picker can still change",
+        "ko": "테이블 선택을 아직 바꿀 수 있는 동안 부모 테이블의 체크를 해제합니다",
+        "ja": "テーブルの選択をまだ変更できる場合は、親テーブルのチェックを外しても解決します",
     },
     "checks-not-run": {
-        "en": "so Start CDC is not blocked but these checks do not run",
-        "ko": "Start CDC는 막히지 않지만 이 점검은 실행되지 않습니다",
-        "ja": "Start CDC はブロックされませんが、これらのチェックは実行されません",
+        "en": "The checks above do not run",
+        "ko": "위의 확인이 실행되지 않은 상태입니다",
+        "ja": "上の確認は実行されていません",
     },
     "test-connection": {
-        "en": "Test the source connection on the Connect step, then open Start CDC again so "
-        "they run",
-        "ko": "Connect 단계에서 소스 연결을 테스트한 뒤 Start CDC를 다시 열어 점검이 실행되게 하세요",
-        "ja": "Connect ステップでソース接続をテストしてから、Start CDC をもう一度開いてチェックが"
-        "実行されるようにしてください",
+        "en": "Test the source connection on the Connect step, then open Start CDC again",
+        "ko": "Connect 단계에서 소스 연결을 테스트한 뒤 Start CDC를 다시 여세요",
+        "ja": "Connect ステップでソースの接続をテストしてから、Start CDC をもう一度開いてください",
     },
     # "Starting again"
     "gapless-while-retained": {
         "en": "a restart is gapless only while the topics still retain them",
-        "ko": "재시작에 빈틈이 없는 것은 토픽이 그 변경을 아직 보존하는 동안뿐입니다",
-        "ja": "再起動にギャップがないのは、トピックがその変更をまだ保持している間だけです",
+        "ko": "토픽이 그 변경을 보존하는 동안에만 빈틈 없이 다시 시작할 수 있습니다",
+        "ja": "変更が漏れずに再開始できるのは、トピックがその変更を保持している間だけです",
     },
     "restart-row": {
-        "en": "Restart after Stop CDC, or after a Start that CloudFormation rolled back",
-        "ko": "Stop CDC 후 재시작, 또는 CloudFormation이 롤백한 Start 뒤",
-        "ja": "Stop CDC 後の再起動、または CloudFormation がロールバックした Start の後",
+        "en": "After a Stop CDC, or after a Start that CloudFormation rolled back",
+        "ko": "Stop CDC 후, 또는 CloudFormation이 롤백한 Start 후의 다음 Start",
+        "ja": "Stop CDC の後、または CloudFormation が Start をロールバックした後",
     },
     "restart-cdc-only": {
-        "en": "(CDC only: Delete CDC infrastructure and deploy it again, then Start CDC, which "
-        "snapshots every selected table)",
-        "ko": "(CDC only: Delete CDC infrastructure 후 다시 배포하고 Start CDC 하면 선택한 모든 "
-        "테이블을 스냅샷합니다)",
-        "ja": "(CDC only: Delete CDC infrastructure して再デプロイし、Start CDC すると選択した"
-        "すべてのテーブルをスナップショットします)",
+        "en": "With CDC only on PostgreSQL, this snapshots every selected table",
+        "ko": "PostgreSQL의 CDC only라면 이때 선택한 모든 테이블의 스냅샷을 뜹니다",
+        "ja": "PostgreSQL の CDC only では、選択したすべてのテーブルのスナップショットを取ります",
     },
     "pg-slot-position": {
-        "en": "(PostgreSQL: the slot's position)",
-        "ko": "(PostgreSQL: 슬롯의 위치)",
-        "ja": "(PostgreSQL: スロットの位置)",
+        "en": "On PostgreSQL that is the slot's position",
+        "ko": "PostgreSQL에서는 슬롯의 위치입니다",
+        "ja": "PostgreSQL では、スロットの位置です",
     },
     "mid-snapshot": {
-        "en": "source connector that never completed its snapshot snapshots every selected "
-        "table again",
-        "ko": "스냅샷을 끝내지 못한 소스 커넥터는 선택한 모든 테이블을 다시 스냅샷합니다",
-        "ja": "スナップショットを完了しなかった source connector は、選択したすべてのテーブルを"
-        "もう一度スナップショットします",
+        "en": "source connector never completed its first snapshot",
+        "ko": "소스 커넥터가 첫 스냅샷을 끝내지 못했습니다. | 선택한 모든 테이블의 스냅샷을 다시 뜹니다",
+        "ja": "ソースコネクタが最初のスナップショットを完了していない",
     },
     "newer-refused": {
-        "en": "Refuses it (*This CDC stack cannot start from a newer start point*): its topics "
-        "may hold changes no sink applied",
-        "ko": "거부합니다(*This CDC stack cannot start from a newer start point*): 그 스택의 토픽에는 "
-        "어떤 싱크도 적용하지 않은 변경이 남아 있을 수 있습니다",
-        "ja": "拒否します (*This CDC stack cannot start from a newer start point*): そのスタックの"
-        "トピックにはどの sink も適用していない変更が残っている可能性があります",
+        "en": "Refuses it: *This CDC stack cannot start from a newer start point*",
+        "ko": "거부합니다. *This CDC stack cannot start from a newer start point*",
+        "ja": "拒否します。*This CDC stack cannot start from a newer start point* と表示されます",
     },
     "lost-slot": {
-        "en": "If the slot falls too far behind (`wal_status='lost'`), Start CDC blocks",
+        "en": "(`wal_status='lost'`), Start CDC is blocked",
         "ko": "슬롯이 너무 뒤처지면(`wal_status='lost'`) Start CDC가 차단됩니다",
-        "ja": "スロットが遅れすぎる (`wal_status='lost'`) と Start CDC がブロックされます",
+        "ja": "`wal_status='lost'` になると、Start CDC はブロックされます",
     },
     # before you start CDC
     "binlog-started": {
-        "en": "(on a stack that has streamed, after Delete CDC infrastructure and a new deploy)",
-        "ko": "(스트리밍한 적 있는 스택에서는 Delete CDC infrastructure 후 다시 배포한 뒤에)",
-        "ja": "(ストリーミングしたことのあるスタックでは、Delete CDC infrastructure して再デプロイした"
-        "後に)",
+        "en": "On a stack that has streamed, delete and redeploy the CDC infrastructure first",
+        "ko": "스트리밍한 적이 있는 스택이라면 먼저 CDC 인프라를 삭제하고 다시 배포하세요",
+        "ja": "ストリーミングしたことのあるスタックでは、先に CDC インフラを削除して再デプロイしてください",
     },
     "binlog-purged": {
-        "en": "re-run Full Load with **Drop & reload** to capture a fresh watermark",
-        "ko": "**Drop & reload**로 Full Load를 다시 실행해 새 워터마크를 얻으세요",
-        "ja": "**Drop & reload** で Full Load を再実行して新しいウォーターマークを取得します",
+        "en": "re-run Full Load with **Drop & reload** to record a new watermark",
+        "ko": "**Drop & reload**로 Re-run Full Load를 실행해 새 워터마크를 기록하세요",
+        "ja": "**Re-run Full Load** を **Drop & reload** で実行し、新しいウォーターマークを記録します",
     },
     "append-card": {
-        "en": "the start-point card shows *Gapless only if this Full Load did not append*",
-        "ko": "시작 지점 카드가 *Gapless only if this Full Load did not append*를 표시합니다",
-        "ja": "開始位置のカードが *Gapless only if this Full Load did not append* を示します",
+        "en": "*Gapless only if this Full Load did not append*",
+        "ko": "시작 지점 카드에 *Gapless only if this Full Load did not append*가 표시됩니다",
+        "ja": "開始位置のカードに *Gapless only if this Full Load did not append* と表示されます",
     },
     "append-fix": {
-        "en": "Re-run Full Load choosing **Drop & reload** before Start CDC (with CDC only, "
-        "switch the migration type to Full load + CDC for that run)",
-        "ko": "Start CDC 전에 **Drop & reload**로 Re-run Full Load 하세요(CDC only라면 그 실행 동안 "
-        "마이그레이션 유형을 Full load + CDC로 바꾸세요)",
-        "ja": "Start CDC の前に **Drop & reload** で Re-run Full Load してください (CDC only では、"
-        "その実行の間はマイグレーションの種類を Full load + CDC に切り替えます)",
+        "en": "Re-run Full Load choosing **Drop & reload** before Start CDC. With CDC only, "
+        "switch the migration type to Full load + CDC for that run",
+        "ko": "Start CDC 전에 **Drop & reload**로 Re-run Full Load를 실행하세요. CDC "
+        "only라면 그 실행 동안 마이그레이션 유형을 Full load + CDC로 바꾸세요",
+        "ja": "Start CDC の前に、"
+        "**Re-run Full Load** を **Drop & reload** で実行します。CDC only の場合は、その実行の間だけ移行タイプを Full load + CDC に切り替えます",
     },
     "append-notice": {
-        "en": "The notice does not block Start, can also show after a copy that did not append, "
-        "and goes away after a Drop & reload",
-        "ko": "이 알림은 Start를 막지 않으며, append하지 않은 복사 뒤에도 보일 수 있고, Drop & reload "
-        "뒤에는 사라집니다",
-        "ja": "この通知は Start をブロックせず、append しなかったコピーの後にも表示されることがあり、"
-        "Drop & reload の後に消えます",
+        "en": "does not block Start CDC",
+        "ko": "이 알림은 Start CDC를 막지 않습니다. append하지 않은 복사 뒤에도 나타날 수 있습니다. Drop & reload를 하면 사라집니다",
+        "ja": "この通知は Start CDC をブロックしません",
     },
     "append-dialog": {
-        "en": "The Full Load dialog warns in advance (*CDC from this run's new start point "
-        "needs 'Drop & reload' …*)",
-        "ko": "Full Load 대화 상자가 미리 경고합니다(*CDC from this run's new start point needs "
-        "'Drop & reload' …*)",
-        "ja": "Full Load のダイアログが事前に警告します (*CDC from this run's new start point "
-        "needs 'Drop & reload' …*)",
+        "en": "The Full Load dialog warns in advance: *CDC from this run's new start point "
+        "needs 'Drop & reload' …*",
+        "ko": "Full Load 대화 상자가 미리 경고합니다. *CDC from this run's new start point "
+        "needs 'Drop & reload' …*",
+        "ja": "Full Load のダイアログが事前に警告します。*CDC from this run's new start point needs 'Drop & reload' …*",
     },
     # the Full load only note
     "pg-after-full-load-only": {
-        "en": "so the source connector creates its own slot and **re-snapshots every selected "
-        "table first**",
-        "ko": "소스 커넥터가 자체 슬롯을 만들고 **선택된 모든 테이블을 먼저 재스냅샷**합니다",
-        "ja": "source connector が自前のスロットを作成し、**選択したすべてのテーブルを先に"
-        "再スナップショット** します",
+        "en": "creates its own slot and **re-snapshots every selected table first**",
+        "ko": "소스 커넥터가 자체 슬롯을 만들고 **선택한 모든 테이블의 스냅샷을 먼저 다시 뜹니다**",
+        "ja": "ソースコネクタが自分のスロットを作成し、**先に、選択したすべてのテーブルのスナップショットを取り直します**",
     },
     "mysql-after-full-load-only": {
-        "en": "On **MySQL** the binary log keeps history, so CDC starts at the watermark with "
-        "no re-read — unless the stack has streamed: Start CDC then refuses the newer start "
-        "point",
-        "ko": "**MySQL**은 바이너리 로그가 히스토리를 보관하므로 재읽기 없이 워터마크에서 "
-        "시작합니다 — 다만 스트리밍한 적 있는 스택에서는 Start CDC가 더 새 시작 지점을 거부하므로",
-        "ja": "**MySQL** ではバイナリログが履歴を保持するため、再読み込みなしでウォーターマークから"
-        "開始します — ただしストリーミングしたことのあるスタックでは Start CDC がより新しい開始位置を"
-        "拒否するため",
+        "en": "on a stack that has streamed before:** Start CDC refuses the newer start point",
+        "ko": "**스트리밍한 적이 있는 스택의 MySQL:** Start CDC가 더 새로운 시작 지점을 거부합니다",
+        "ja": "ストリーミングしたことのあるスタックを使う場合、** Start CDC はより新しい開始位置を拒否します",
     },
     "full-load-only-switch": {
-        "en": "so set the migration type to CDC only, then on its CDC step Delete CDC "
-        "infrastructure and deploy it again before Start CDC (Full load only has no CDC step",
-        "ko": "마이그레이션 유형을 CDC only로 바꾼 뒤 그 CDC 단계에서 Delete CDC infrastructure 후 다시 "
-        "배포하고 Start CDC 하세요(Full load only에는 CDC 단계가 없습니다",
-        "ja": "マイグレーションの種類を CDC only に切り替えてから、その CDC ステップで Delete CDC "
-        "infrastructure して再デプロイし、Start CDC してください (Full load only には CDC "
-        "ステップがありません",
+        "en": "Set the migration type to CDC only. 2. On the CDC step, delete the CDC "
+        "infrastructure, then deploy it again",
+        "ko": "마이그레이션 유형을 CDC only로 바꿉니다. 2. CDC 단계에서 CDC 인프라를 삭제하고 다시 배포합니다",
+        "ja": "移行タイプを CDC only に変更します。2. CDC ステップで CDC インフラを削除し、もう一度デプロイします",
     },
     "after-full-load-only": {
-        "en": "so if that Full load only run appended to rows an earlier load left on the "
-        "target, first Re-run Full Load choosing **Drop & reload**",
-        "ko": "그 Full load only 실행이 앞선 적재가 타깃에 남긴 행에 append했다면 먼저 "
-        "**Drop & reload**로 Re-run Full Load 하세요",
-        "ja": "その Full load only の実行が以前のロードがターゲットに残した行に append した場合は、"
-        "先に **Drop & reload** で Re-run Full Load してください",
+        "en": "The run appended to rows from an earlier load:** Re-run Full "
+        "Load choosing **Drop & reload**",
+        "ko": "**이전 적재의 행이 있는 상태에서 append했다면:** **Drop & reload**로 Re-run Full Load를 실행합니다",
+        "ja": "以前のロードの行が残っているテーブルに Append した場合:** **Re-run Full Load** を **Drop & reload** で実行します",
     },
 }
 
@@ -472,14 +437,14 @@ _ONLY = {
     "ja": "publication(`FOR TABLE ONLY`: テーブルの継承の子テーブルは一緒に追加されず",
 }
 _SLOT_REFUSAL = {
-    "en": "if a replication slot of the same name is in use, belongs to another database",
-    "ko": "같은 이름의 복제 슬롯이 사용 중이거나, 다른 데이터베이스에 속하거나",
-    "ja": "同じ名前のレプリケーションスロットが使用中、別のデータベースに属している",
+    "en": "A slot of that name is in use, belongs to another database",
+    "ko": "같은 이름의 슬롯이 사용 중이거나, 다른 데이터베이스의 것이거나",
+    "ja": "同じ名前のスロットが使用中であるか、別のデータベースのものであるか",
 }
 _CHILD_ADD = {  # §13.7: the one-table ADD is ONLY, and so is what it grades
-    "en": "the tool adds the table (not its inheritance children) to CDC's publication",
-    "ko": "도구는 소스에서 그 테이블(상속 자식 테이블은 제외)을 CDC의 publication에 추가하고",
-    "ja": "ツールはソース上でそのテーブル(継承の子テーブルは含めません)を CDC の publication に追加し",
+    "en": "The tool adds the table to CDC's publication, without its inheritance children",
+    "ko": "도구는 이 테이블을 CDC의 publication에 추가합니다. 상속 자식 테이블은 추가하지 않습니다.",
+    "ja": "ツールは、継承の子テーブルを除き、このテーブルを CDC の publication に追加します",
 }
 
 
@@ -508,7 +473,7 @@ _TABLE_LAG = {
 _HELD_LAG_BULLET = {
     "en": "counts as lag on its table while it waits",
     "ko": "기다리는 동안 그 테이블의 지연으로 집계됩니다",
-    "ja": "待っている間そのテーブルの遅延として数えられます",
+    "ja": "待っている間、そのテーブルの遅れとして数えられます",
 }
 
 
@@ -525,20 +490,23 @@ def test_a_held_change_shows_as_stream_lag_on_its_table_not_its_partition(lang: 
 
 
 _PER_CHANGE = {
-    "en": ("The 5 minutes apply to each held change", "up to 5 minutes for each held change"),
-    "ko": ("5분은 보류된 변경마다 적용", "보류된 변경마다 최대 5분"),
-    "ja": ("5 分は保留された変更ごとに適用", "保留された変更ごとに最大 5 分"),
+    "en": ("5 minutes apply to each held change", "up to 5 minutes for each held change"),
+    "ko": ("5분은 보류된 변경마다 따로 적용", "보류된 변경마다 최대 5분"),
+    "ja": ("5 分は、保留された変更ごとに数えます", "保留された変更ごとに最大 5 分"),
 }
 _NOT_REKEYED = {
     "en": ("On a table that is not re-keyed", "On a re-keyed (Composite key) table nothing is skipped"),
-    "ko": ("재키잉되지 않은 테이블에서", "재키잉(Composite key) 테이블에서는 아무것도 건너뛰지 않음"),
-    "ja": ("リキーされていないテーブルで", "リキーされた (Composite key) テーブルでは何もスキップしません"),
+    "ko": (
+        "재키잉되지 않은 테이블에서",
+        "재키잉된(Composite key) 테이블에서는 아무것도 건너뛰지 않습니다",
+    ),
+    "ja": ("リキーされていないテーブルで", "リキーされた (Composite key) テーブルでは、何もスキップしません"),
 }
 # Chapter 4's row: the wait is longer when an outage interrupts it (the rule itself is in 6.2).
 _OUTAGE = {
     "en": "longer if an Aurora DSQL outage interrupts the wait",
-    "ko": "Aurora DSQL 장애가 대기를 끊으면 더 길어질 수 있음",
-    "ja": "Aurora DSQL の障害で待機が中断された場合はそれより長くなります",
+    "ko": "Aurora DSQL 장애로 대기가 끊기면 더 길어집니다",
+    "ja": "Aurora DSQL の障害で待機が中断した場合は、さらに長くなります",
 }
 
 
@@ -583,9 +551,9 @@ def test_the_verified_notice_is_quoted_as_the_ui_names_it(lang: str) -> None:
 
 
 _STALL = {  # §4.6's log-line table row: the SQLSTATE group, then what it means
-    "en": "with `08xxx`, `57xxx` or `null` | the sink cannot reach the cluster",
-    "ko": "`08xxx`, `57xxx` 또는 `null` | 싱크가 클러스터에 닿지 못함",
-    "ja": "`08xxx`、`57xxx` または `null` | シンクがクラスターに到達できない",
+    "en": "`08xxx`, `57xxx` or `null` | The sink cannot reach the cluster",
+    "ko": "`08xxx`, `57xxx`, `null` | 싱크가 클러스터에 연결할 수 없습니다",
+    "ja": "`08xxx`、`57xxx`、`null` | sink がクラスターに到達できません",
 }
 
 
@@ -596,8 +564,7 @@ def test_the_other_g25_ui_changes_are_described_where_the_manual_covers_them(lan
     cdc = _page(lang, "04-cdc-and-dsql-constraints.md")
     assert _has(lang, cdc, _STALL[lang]), lang
     assert _has(lang, cdc, "*Stop CDC and repair these tables*"), lang
-    # (in Korean the particle sits inside the italic: a "…*로" would not close it)
-    blocked = "*Start CDC blocked: …로*" if lang == "ko" else "*Start CDC blocked: …*"
+    blocked = "*Start CDC blocked: …*"
     assert _has(lang, _page(lang, "06-limitations.md"), blocked), lang
     # (chapter 8 no longer cites the sink's Java test classes: a user guide does not name tests)
 
@@ -814,16 +781,16 @@ def test_the_rollback_note_says_an_older_image_does_not_see_the_regional_bucket(
 
 _ROOT_REPAIR = {
     "en": (
-        "at Start CDC a repair that fails, or cannot run because the session has no source "
-        "password, does not stop the Start",
+        "a failed repair of `publish_via_partition_root` does not stop the Start",
+        "when the session has no source password",
     ),
     "ko": (
-        "Start CDC에서는 바로잡기가 실패하거나 세션에 소스 비밀번호가 없어 실행되지 못해도 Start가 "
-        "멈추지 않으며",
+        "`publish_via_partition_root`를 바로잡지 못해도 Start가 계속됩니다",
+        "세션에 소스 비밀번호가 없을 때도 바로잡기가 실패합니다",
     ),
     "ja": (
-        "Start CDC では、修正が失敗しても、セッションにソースのパスワードがなく修正を実行できなくても "
-        "Start は止まらず",
+        "Start CDC で `publish_via_partition_root` の修正に失敗しても、Start は続きます",
+        "セッションにソースのパスワードがない場合も、この修正は失敗します",
     ),
 }
 _STALE_ROOT_REPAIR = {
@@ -997,47 +964,46 @@ _STALE_SKIP = {
     "ja": (
         "結局保留",
         "別の一意競合がない場合",
-        "書き込まれず、デッドレターにもなりません",
-        "保留されず、デッドレターにもなりません",
+        "書き込まれず、dead letter にもなりません",
+        "保留されず、dead letter にもなりません",
     ),
 }
 # Chapter 4's 23505 row: the skip, and the change of another row it can strand.
 _SKIP_ROW = {
     "en": (
-        "the conflicting change is skipped instead (never dead-lettered)",
-        "A skipped change leaves its row's values on the target as they were until its "
-        "replacement applies",
+        "the sink skips the held change",
+        "the row keeps its earlier values",
         # The cases still dead-lettered are listed once, in 6.2 (_STILL_DEAD_LETTERED below).
-        "can still be dead-lettered after its 5 minutes",
+        "can still be dead-lettered",
     ),
     "ko": (
-        "충돌한 변경은 대신 건너뜀(dead-letter 처리하지 않음)",
-        "건너뛴 변경의 행은 그 대체 변경이 적용될 때까지 타깃에서 값이 그대로임",
-        "5분 뒤 dead-letter 처리될 수 있음",
+        "싱크는 보류된 변경을 건너뜁니다",
+        "행은 이전 값을 유지합니다",
+        "그래도 dead letter가 될 수 있습니다",
     ),
     "ja": (
-        "競合した変更は代わりにスキップされます (デッドレターにはなりません)",
-        "スキップした変更の行は、その置き換えが適用されるまでターゲット上の値がそのまま残ります",
-        "5 分後にデッドレターになることがあります",
+        "sink は保留中の変更をスキップします",
+        "その行には以前の値が残ります",
+        "それでも dead letter になることがあります",
     ),
 }
 # Chapter 6's list of the cases still dead-lettered (2026-10-26: the sink-internal cases -- a change queued behind a
 # skipped change, a unique value passed along several rows -- are gone; the cases a user can recognise stay).
 _STILL_DEAD_LETTERED = {
     "en": (
-        "The change that frees the value is more than 5 minutes behind",
-        "the target already holds the value from outside the stream",
-        "two changes wait on each other",
-    ),
+            'change that frees the value is more than 5 minutes behind',
+            'target already holds the value from outside the stream',
+            'changes wait on each other',
+        ),
     "ko": (
-        "값을 비우는 변경이 5분 넘게 뒤처진 경우",
-        "타깃이 스트림 밖에서 이미 그 값을 가진 경우",
-        "변경끼리 서로를 기다리는 경우",
+        "값을 비우는 변경이 5분 넘게 뒤처져 있습니다",
+        "스트림 밖에서 쓴 값이 타깃에 이미 있습니다",
+        "두 변경이 서로를 기다립니다",
     ),
     "ja": (
-        "値を空ける変更が 5 分以上遅れている場合",
-        "ターゲットがストリームの外ですでにその値を持っている場合",
-        "変更どうしが互いを待つ場合",
+        "値を空ける変更が 5 分を超えて遅れている",
+        "ストリーム以外の経路で、ターゲットがすでにその値を持っている",
+        "2 つの変更が互いを待っている",
     ),
 }
 # Chapter 8's 23505 row.
@@ -1162,12 +1128,9 @@ def test_a_held_changes_failed_try_is_logged_as_the_docs_quote_it() -> None:
 # -- Round 3: the PostgreSQL and UI changes, where the manual covers them --------------------
 
 _FROM_ONLY_6 = {  # §6.1 (the `MAX(pk)` check and `FROM ONLY` are no longer named: not something a user acts on)
-    "en": "The Full Load and Validation read a parent's own rows only, as CDC captures them, so a "
-    "parent whose rows all live in its children (inheritance used as partitioning) loads none",
-    "ko": "Full Load와 Validation은 CDC가 캡처하는 것과 같이 부모 자신의 행만 읽으므로 모든 행이 자식에 "
-    "있는 부모(파티셔닝 용도의 상속)는 행을 하나도 로드하지 않고",
-    "ja": "Full Load と Validation は CDC がキャプチャするものと同じく親テーブル自身の行だけを読むため、"
-    "すべての行が子テーブルにある親 (パーティショニング目的の継承) は 1 行もロードせず",
+    "en": "Each table is copied with its own rows only",
+    "ko": "테이블마다 자신의 행만 복사됩니다",
+    "ja": "各テーブルでは、そのテーブル自身の行だけがコピーされます",
 }
 # (2026-10-28, §6.1 regrouped) The row keeps that Start CDC refuses the snapshot and the
 # refusal's header; which Start snapshots (every CDC only Start, a re-snapshot, a Manual start
@@ -1178,26 +1141,22 @@ _FROM_ONLY_6 = {  # §6.1 (the `MAX(pk)` check and `FROM ONLY` are no longer nam
 # the prerequisites does not read per-table rows).
 _SNAPSHOT_REFUSED = {
     "en": (
-        "Start CDC refuses to snapshot it (*CDC cannot snapshot a table that has inheritance "
-        "child tables*",
-        "With CDC only, untick the parent (each child still migrates as a table of its own); "
-        "with Full load + CDC, CDC starts from the Full Load's snapshot point, with no snapshot",
-        "a child needs a primary key of its own (PostgreSQL does not inherit one)",
-    ),
+            'is refused (*CDC cannot snapshot a table that has inheritance child tables*',
+            'Untick the parent',
+            "CDC starts from the Full Load's snapshot point",
+            'PostgreSQL does not inherit one',
+        ),
     "ko": (
-        "Start CDC는 그 스냅샷을 거부합니다(*CDC cannot snapshot a table that has inheritance "
-        "child tables*",
-        "CDC only에서는 부모의 선택을 해제하세요(각 자식은 여전히 별개의 테이블로 마이그레이션됩니다). "
-        "Full load + CDC에서는 CDC가 스냅샷 없이 Full Load의 스냅샷 지점에서 시작합니다",
-        "자식 테이블에는 자체 기본 키가 필요합니다(PostgreSQL은 기본 키를 상속하지 않음)",
+        "Start CDC가 거부됩니다(*CDC cannot snapshot a table that has inheritance child tables*",
+        "부모의 체크를 해제하고",
+        "CDC가 Full Load의 스냅샷 지점에서 시작하기",
+        "PostgreSQL은 기본 키를 상속하지 않습니다",
     ),
     "ja": (
-        "Start CDC はそのスナップショットを拒否します (*CDC cannot snapshot a table that has "
-        "inheritance child tables*",
-        "CDC only では親テーブルの選択を外し (それぞれの子テーブルは引き続き別々のテーブルとして移行され"
-        "ます)、Full load + CDC では CDC がスナップショットなしで Full Load のスナップショット地点から始まり"
-        "ます",
-        "子テーブルには独自の主キーが必要です (PostgreSQL は主キーを継承しません)",
+        "Start CDC は拒否されます (*CDC cannot snapshot a table that has inheritance child tables*",
+        "親テーブルの選択を外し",
+        "CDC は、Full Load のスナップショットの時点から始まる",
+        "PostgreSQL の主キーは継承されません",
     ),
 }
 # The stale justification (§6.2) and the round-3 one before it: a Start CDC that snapshots
@@ -1342,35 +1301,27 @@ def test_a_postgres_start_after_a_stop_mid_snapshot_snapshots_again(lang: str) -
 
 _KEEP_SOURCE_PK = {
     "06": {
-        "en": "the prerequisites, the Full Load and the load of a table selected after the Full "
-        "Load refuse it before any write: set it back to **Keep source PK** in Schema Conversion "
-        "(for such a table the CDC monitor's notice, below, names that fix instead of FULL: then "
-        "reload the table, or, with CDC only, migrate it again with **Start over**)",
-        "ko": "사전 점검, Full Load, 그리고 Full Load 후 선택한 테이블의 로드가 쓰기 전에 거부합니다: Schema "
-        "Conversion에서 그 테이블을 **Keep source PK**로 되돌리세요(그런 테이블에는 아래 CDC 모니터 알림도 "
-        "FULL 대신 그 해결 방법을 알려 줌: 그다음 테이블을 리로드하거나, CDC only에서는 **Start over**로 다시 "
-        "마이그레이션)",
-        "ja": "前提条件チェック、Full Load、そして Full Load の後に選択したテーブルのロードが書き込みの前に"
-        "拒否します: Schema Conversion でそのテーブルを **Keep source PK** に戻してください(そのような"
-        "テーブルには、下記の CDC モニターの通知も FULL の代わりにその対処法を示します: その後テーブルを"
-        "リロードするか、CDC only では **Start over** でもう一度移行します)",
+        "en": 'Set it back to **Keep source PK** in Schema Conversion, then reload it. With CDC only, migrate it again with **Start over**',
+        "ko": "Schema Conversion에서 **Keep source PK**로 되돌린 뒤 다시 적재하세요. CDC only라면 **Start over**로 다시 마이그레이션하세요",
+        "ja": "Schema Conversion で **Keep source PK** に戻してから、テーブルをロードし直してください。CDC only では、**Start over** でもう一度移行します",
     },
     # §4.6 (answer-first) keeps the fact (the red notice names Keep source PK instead of FULL for
     # such a table); that a failed re-read keeps it, and what the notice says after an app restart
     # before the source is read again, are the notice's own bookkeeping (asserted above in code).
     "04": {
-        "en": "On PostgreSQL 18, for a table with a generated column, the notice names **Keep "
-        "source PK** instead of FULL (see [Chapter 6](06-limitations.md))",
-        "ko": "PostgreSQL 18에서 생성 컬럼이 있는 테이블에는 알림이 FULL 대신 **Keep source PK**를 "
-        "알려 줍니다([6장](06-limitations.md) 참고)",
-        "ja": "PostgreSQL 18 で生成列を持つテーブルには、通知が FULL の代わりに **Keep source PK** を"
-        "示します([第 6 章](06-limitations.md) を参照)",
+        "en": "for a table with a generated column, the notice names **Keep "
+        "source PK** instead of FULL",
+        "ko": "생성 컬럼이 있는 테이블에는 알림이 FULL 대신 **Keep source PK**를 안내합니다",
+        "ja": "**PostgreSQL 18:** 生成列を持つテーブルでは、通知に FULL の代わりに **Keep source PK** が"
+        "示されます",
     },
     "13": {
-        "en": "so a re-keyed table with one is refused and its row says to set it back to **Keep "
-        "source PK**",
-        "ko": "생성 컬럼이 있는 재키잉 테이블은 거부되고 그 행이 **Keep source PK**로 되돌리라고 알려 줍니다",
-        "ja": "生成列を持つ再キー化したテーブルは拒否され、その行が **Keep source PK** に戻すよう示します",
+        "en": "On PostgreSQL 18, a re-keyed table with a generated column is refused. Set it "
+        "back to **Keep source PK**",
+        "ko": "PostgreSQL 18에서는 생성 컬럼이 있는 재키잉된 테이블이 거부됩니다. Schema Conversion에서 "
+        "**Keep source PK**로 되돌리세요",
+        "ja": "PostgreSQL 18 では、生成列を持つリキーされたテーブルは拒否されます。Schema Conversion で "
+        "**Keep source PK** に戻してください",
     },
 }
 _STALE_KEEP_SOURCE_PK = {  # ch. 6 before: a reload for every migration type
@@ -1430,18 +1381,16 @@ def test_a_refused_start_is_recorded_whole_in_the_activity_log(lang: str) -> Non
 
 
 _KEY_VALUES = {
-    "en": "the dead-letter queue card names each record's primary key but shows a key value only "
-    "when it is an integer or a UUID (any other is withheld), so use Start over for a table "
-    "whose key values it withholds",
-    "ko": "데드레터 큐 카드는 각 레코드의 기본 키를 알려 주지만 키 값은 정수나 UUID일 때만 보여 주므로(그 "
-    "밖의 값은 숨김), 키 값이 숨겨지는 테이블에는 Start over를 사용하세요",
-    "ja": "デッドレターキューのカードは各レコードの主キーを示しますが、キーの値は整数か UUID のときだけ"
-    "表示する（それ以外は伏せる）ため、キーの値が伏せられるテーブルには Start over を使ってください",
+    "en": "shows a key value only when it is an integer or a UUID. For a table whose key "
+    "values it withholds, use Start over",
+    "ko": "키 값은 정수나 UUID일 때만 보여 줍니다. 키 값이 표시되지 않는 테이블에는 Start over를 사용하세요",
+    "ja": "キーの値が表示されるのは、整数か UUID の場合だけです。キーの値が表示されないテーブルでは、"
+    "Start over を使ってください",
 }
 _STALE_KEY_VALUES = {
     "en": "the dead-letter queue card lists each primary key",
-    "ko": "데드레터 큐 카드에 각 기본 키가 나옴",
-    "ja": "デッドレターキューのカードに各主キーが表示されます",
+    "ko": "dead letter 큐 카드에 각 기본 키가 나옴",
+    "ja": "dead-letter queue のカードに各主キーが表示されます",
 }
 
 
@@ -1464,15 +1413,14 @@ def test_the_cdc_only_hand_repair_says_which_key_values_the_card_withholds(lang:
 
 
 _WAY_FORWARD = {  # §5.5: the CDC-only way forward, as Cut over's runbook gives it
-    "en": "correct the rows on Aurora DSQL by hand (the dead-letter queue card lists each "
-    "record's primary key and Kafka offset, with the key's value when that is an integer or a "
-    "UUID) → re-check; for a table whose key values the card withholds, use **Start over**",
-    "ko": "Aurora DSQL에서 행을 직접 수정(dead-letter queue 카드에 각 레코드의 기본 키와 Kafka 오프셋이 "
-    "나오며, 키 값은 정수나 UUID일 때만 나옴) → 재확인. 카드가 키 값을 숨기는 테이블에는 **Start over**를 "
-    "사용하세요",
-    "ja": "Aurora DSQL 上の行を手作業で修正（dead-letter queue カードに各レコードの主キーと Kafka オフセット"
-    "が表示され、キーの値は整数か UUID のときだけ表示されます）→ 再確認。カードがキーの値を伏せるテーブル"
-    "には **Start over** を使ってください",
+    "en": "shows the key's value only when that is an integer or a UUID. For a table whose key "
+    "values the card withholds, use **Start over**",
+    "ko": "Aurora DSQL에서 행을 직접 바로잡은 뒤 **Re-check**를 선택하세요. Dead letter 큐 카드에 각 "
+    "레코드의 기본 키와 Kafka 오프셋이 나오지만, 키 값은 정수나 UUID일 때만 나옵니다. 카드가 키 값을 "
+    "숨기는 테이블에는 **Start over**를 사용하세요",
+    "ja": "dead-letter queue のカードには、各レコードの主キーと Kafka オフセットが表示されます。ただし、キーの"
+    "値が表示されるのは、整数か UUID の場合だけです。キーの値が表示されないテーブルでは、**Start over** を"
+    "使ってください",
 }
 _STALE_WAY_FORWARD = {
     "en": "(the dead-letter queue card lists each record's primary key and Kafka offset)",

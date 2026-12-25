@@ -747,13 +747,13 @@ def _flat(path) -> str:
     ("en", ("single-precision `FLOAT` part",
             "15-minute no-progress limit", "*orphan check could not run*",
             "**Orphan check ran**", "says there is nothing to backfill",
-            "A `TINYINT(1)` key, a boolean on Aurora DSQL, is reconciled too")),
-    ("ko", ("단정밀도 `FLOAT` 부분이 있는 키", "15분 무진행 한도",
+            "`TINYINT(1)` key counts too")),
+    ("ko", ("단정밀도 `FLOAT` 부분이 있거나", "15분 무진행 한도",
             "*orphan check could not run*", "**Orphan check ran**", "채워 넣을 것이 없다고",
-            "boolean이 되는 `TINYINT(1)` 키도 대조되며")),
-    ("ja", ("単精度 `FLOAT` の部分を持つキーも", "15 分の無進捗上限",
+            "`TINYINT(1)` 키는 Aurora DSQL에서 boolean이 되지만 역시 대조합니다")),
+    ("ja", ("単精度 `FLOAT` の部分のいずれかがあると", "15 分の無進捗上限",
             "*orphan check could not run*", "**Orphan check ran**", "埋め戻すものがないと",
-            "boolean になる `TINYINT(1)` キーも reconcile され")),
+            "`TINYINT(1)` のキーは、Aurora DSQL では boolean になりますが、これも対象です")),
 ])
 def test_the_manual_says_what_g141_changed(lang, needles) -> None:
     validation = _flat(f"docs/manual/{lang}/05-validation.md")

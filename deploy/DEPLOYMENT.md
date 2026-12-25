@@ -392,7 +392,8 @@ permissions accepts the model's agreement once per account; then turn AI on in t
 Remove things in this order, so that nothing is left running and billing:
 
 1. **The CDC infrastructure**, if you deployed it. It costs the most. Delete it while the app is
-   still up: **Start over (top right) → Delete all CDC infrastructure** (15–25 minutes).
+   still up: **Start over (top right) → Delete all CDC infrastructure** (15–25 minutes for a MySQL source, 2–5 for
+   PostgreSQL).
 2. **The app stack:**
 
    ```bash

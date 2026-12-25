@@ -115,7 +115,7 @@ def _in_flight_rule(lang: str) -> tuple:
         "ko": (rf"키 범위당 (?:최대 )?{r}개",
                rf"더 작지 않으면 (?:테이블 또는 부분당 )?최소 {f}개"),
         "ja": (rf"キー範囲あたり(?:最大)?{r}",
-               rf"小さくない限り(?:テーブルまたは部分あたり)?最低{f}"),
+               rf"小さくない限り、?(?:テーブルまたは部分あたり)?最低{f}"),
     }[lang]
 
 
@@ -124,11 +124,12 @@ def _in_flight_rule(lang: str) -> tuple:
 _BARE_FLOOR = {
     "en": r"at least 4 per table or part|never fewer than 4(?! (?:per table or part )?unless)",
     "ko": r"(?<!더 작지 않으면 )(?<!더 작지 않으면 테이블 또는 부분당 )최소 4개",
-    "ja": r"(?<!小さくない限り)(?<!小さくない限りテーブルまたは部分あたり)最低4",
+    "ja": (r"(?<!小さくない限り)(?<!小さくない限り、)(?<!小さくない限りテーブルまたは部分あたり)"
+           r"(?<!小さくない限り、テーブルまたは部分あたり)最低4"),
 }
 _OLD_CAP = {"en": "at 4 per key range", "ko": "키 범위당 4개,", "ja": "キー範囲あたり 4、"}
-_GUARDRAIL = {"en": "**Connection-quota guardrail.**", "ko": "**연결 쿼터 가드레일.**",
-              "ja": "**接続クォータのガードレール。**"}
+_GUARDRAIL = {"en": "#### Batches in flight and connections", "ko": "#### 동시에 쓰는 배치와 연결",
+              "ja": "#### 進行中のバッチと接続"}
 
 
 @pytest.mark.parametrize("lang", LANGS)
@@ -138,8 +139,6 @@ def test_the_in_flight_rule_is_the_loaders_wherever_it_is_stated(lang: str) -> N
     assert "never fewer than 4" in _in_flight_rule("en")[1]
     key = "`DSQL_MIGRATOR_FULL_LOAD_BATCH_PARALLELISM`"
     stated = {
-        "7.1": _section(lang, _P07, "## 7.1", "### "),
-        "7.2 row": _flat(lang, _row((MANUAL / lang / _P07).read_text(encoding="utf-8"), key)),
         "7.2 guardrail": _section(lang, _P07, _GUARDRAIL[lang], "### Validation"),
         _P11: _page(lang, _P11),
         "README row": _flat(lang, _row((ROOT / _README[lang]).read_text(encoding="utf-8"),
@@ -149,7 +148,7 @@ def test_the_in_flight_rule_is_the_loaders_wherever_it_is_stated(lang: str) -> N
         assert re.search(per_range, text) and re.search(floor, text), (lang, where)
     # The 7.5 measurement that set the rule, cited where the manual gives in-flight numbers.
     measured = _section(lang, _P07, "## 7.5", "## 7.6")
-    for fact in ("80M", "150,000", "1.4–1.6", "2.8", "`TotalDPU`"):
+    for fact in ("8,000만" if lang == "ko" else "80M", "150,000", "1.4–1.6", "2.8", "`TotalDPU`"):
         assert _has(lang, measured, fact), (lang, fact)
     # The old cap is gone from every page of the manual and from the README -- in ko and ja
     # also in English, the words of the Settings notice they quote.
@@ -173,26 +172,24 @@ def test_the_in_flight_rule_is_the_loaders_wherever_it_is_stated(lang: str) -> N
 # per-page table. The sentence also says that Settings needs no restart, so that the restart
 # an environment variable needs never reads as the only way to retune.
 _Q10_FACTS = {
-    "en": ("An out-of-bounds or non-integer value is refused, not ignored",
-           "a changed environment variable takes effect only after a restart (on Fargate, a "
-           "redeploy)",
-           "a change made in **Settings → Full Load** applies to the next run without a "
-           "restart, and a restart resets it"),
-    "ko": ("범위를 벗어나거나 정수가 아닌 값은 무시되지 않고 거부되며",
-           "바꾼 환경 변수는 재시작한 뒤에야(Fargate에서는 재배포) 반영되지만",
-           "**Settings → Full Load**에서 바꾼 값은 재시작 없이 다음 실행에 반영되고 재시작 시 "
-           "초기화됩니다"),
-    "ja": ("範囲外の値や整数でない値は無視されずに拒否され",
-           "変更した環境変数は再起動 (Fargate では再デプロイ) の後にはじめて反映されますが",
-           "**Settings → Full Load** での変更は再起動なしで次の実行に反映され、再起動でリセット"
-           "されます"),
+    "en": ("out of range or not a whole number is refused",
+           "takes effect after you restart the app or, on Fargate, redeploy it",
+           "applies to the next run, with no restart. It is lost when the app restarts"),
+    "ko": ("범위를 벗어난 값이나 정수가 아닌 값은 거부됩니다",
+           "**환경 변수:** 앱을 재시작해야 적용됩니다. Fargate에서는 다시 배포해야 합니다",
+           "**Settings → Full Load:** 재시작 없이 다음 실행부터 적용됩니다. 앱을 재시작하면 "
+           "사라집니다"),
+    "ja": ("範囲外の値や整数でない値は拒否されます",
+           "**環境変数:** アプリを再起動すると反映されます。Fargate では再デプロイが必要です",
+           "**Settings → Full Load:** 再起動しなくても、次の実行から反映されます。アプリを再起動"
+           "すると、変更は失われます"),
 }
 _ENV_REFERENCE = {
     "en": "(../../../deploy/REFERENCE.md#environment-variables)",
     "ko": "(../../../deploy/REFERENCE.ko.md#환경-변수)",
     "ja": "(../../../deploy/REFERENCE.ja.md#環境変数)",
 }
-_DEFAULT = {"en": "default", "ko": "기본", "ja": "デフォルト"}
+_DEFAULT = {"en": "default", "ko": "기본", "ja": "既定"}
 
 
 @pytest.mark.parametrize("lang", LANGS)

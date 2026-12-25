@@ -127,9 +127,9 @@ def test_the_flag_stays_out_of_the_payload_while_false_and_the_panel_shows_it() 
 
 _MANUAL = Path(__file__).resolve().parents[1] / "docs" / "manual"
 _HEAD = {
-    "en": "**PostgreSQL 17/18 sources — four version-specific edges",
-    "ko": "**PostgreSQL 17/18 소스 — 버전별 엣지 4가지",
-    "ja": "**PostgreSQL 17/18 ソース — バージョン固有のエッジ 4 点",
+    "en": '#### PostgreSQL 17 and 18',
+    "ko": "#### PostgreSQL 17과 18",
+    "ja": "#### PostgreSQL 17 と 18",
 }
 
 
@@ -140,5 +140,5 @@ def test_the_manual_names_the_edge(language: str) -> None:
     )
     bullet = text.split(_HEAD[language], 1)[1].split("## 6.3", 1)[0]
     for spelled in ("`NOT NULL … NOT VALID`", "`PG_NOT_NULL_NOT_VALID`",
-                    "`ALTER TABLE … VALIDATE CONSTRAINT`", "**MANUAL/LOSS**"):
+                    "`ALTER TABLE … VALIDATE CONSTRAINT`", "**Review needed**"):
         assert spelled in bullet, (language, spelled)

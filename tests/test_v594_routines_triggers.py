@@ -471,49 +471,47 @@ _POSTGRES_ONLY = {"en": "#### PostgreSQL only", "ko": "#### PostgreSQL 전용",
                   "ja": "#### PostgreSQL のみ"}
 # Chapter 2's PostgreSQL Blocks row, which names the other-language routine.
 _LANGUAGE_ROW = {
-    "en": "or a function or procedure in a language other than SQL or PL/pgSQL "
-    "(`PROC_PLPGSQL`) |",
-    "ko": "또는 SQL이나 PL/pgSQL이 아닌 언어로 작성한 함수·프로시저(`PROC_PLPGSQL`) |",
-    "ja": "または SQL・PL/pgSQL 以外の言語で書かれた関数・プロシージャ (`PROC_PLPGSQL`) |",
+    "en": "| A routine in a language other than SQL or PL/pgSQL (`PROC_PLPGSQL`) |",
+    "ko": "| SQL이나 PL/pgSQL이 아닌 언어로 작성한 루틴(`PROC_PLPGSQL`) |",
+    "ja": "| SQL と PL/pgSQL 以外の言語で書かれたルーチン (`PROC_PLPGSQL`) |",
 }
 # Chapter 2's PostgreSQL row for a TRUNCATE trigger (Review needed, as Evaluation grades it).
+_OWN_SECTION = {"en": "#### Triggers and routines", "ko": "#### 트리거와 루틴",
+                "ja": "#### トリガーとルーチン"}
 _TRUNCATE_ROW = {
-    "en": "| A trigger that fires on `TRUNCATE` (`TRIGGER_UNSUPPORTED`) |",
-    "ko": "| `TRUNCATE` 때 실행되는 트리거(`TRIGGER_UNSUPPORTED`) |",
-    "ja": "| `TRUNCATE` で起動するトリガー (`TRIGGER_UNSUPPORTED`) |",
+    "en": "**A PostgreSQL trigger that fires on `TRUNCATE`.**",
+    "ko": "**`TRUNCATE` 때 실행되는 PostgreSQL 트리거.**",
+    "ja": "**`TRUNCATE` で起動する PostgreSQL のトリガー。**",
 }
 _CUT_OVER = {"en": "at cut over for a CDC migration", "ko": "cut over 시점에",
-             "ja": "カットオーバー時に"}
+             "ja": "CDC を使う移行では切り替え時"}
 # The TRUNCATE trigger row's caveats (step 16 review follow-up): a DELETE trigger fires on
 # every DELETE, so it acts only on the deletes that empty the table; a trigger that only
 # refuses TRUNCATE needs no replacement.
 _EVERY_DELETE = {
-    "en": "The trigger also fires on every other `DELETE`, not only on the deletes that "
-    "empty the table in place of `TRUNCATE`: make its logic act only on those",
-    "ko": "또한 이 트리거는 `TRUNCATE` 대신 테이블을 비우는 삭제뿐 아니라 다른 모든 `DELETE`에서도 "
-    "실행되므로, 그 로직이 테이블을 비우는 삭제에서만 동작하게 하거나",
-    "ja": "また、このトリガーは `TRUNCATE` の代わりにテーブルを空にする削除だけでなく、ほかのすべての "
-    "`DELETE` でも起動します: そのロジックがテーブルを空にする削除のときだけ動作するようにするか",
+    "en": "The trigger fires on every other `DELETE` too. Make its logic act only on the "
+    "deletes that empty the table",
+    "ko": "이 트리거는 다른 모든 `DELETE`에서도 실행됩니다. 테이블을 비우는 삭제에서만 로직이 "
+    "동작하게 하세요.",
+    "ja": "トリガーは、ほかのすべての `DELETE` でも起動します。テーブルを空にする削除のときだけ"
+    "ロジックが動くようにしてください。",
 }
 _ONLY_REFUSES = {
-    "en": "A trigger that only refuses `TRUNCATE` needs no replacement.",
-    "ko": "`TRUNCATE`를 막기만 하는 트리거는 다시 만들 필요가 없습니다.",
+    "en": "If the trigger only refuses `TRUNCATE`, it needs no replacement.",
+    "ko": "트리거가 `TRUNCATE`를 막기만 한다면 대신할 것이 필요 없습니다.",
     "ja": "`TRUNCATE` を拒否するだけのトリガーは、作り直す必要はありません。",
 }
 # Chapter 6's sentence on a TRUNCATE trigger, in the Review needed triggers row.
 _LIMITS_EVERY_DELETE = {
-    "en": "is re-created as a statement-level `DELETE` trigger that acts only on the "
-    "deletes that empty the table, since a `DELETE` trigger fires on every `DELETE`",
-    "ko": "문장 단위 `DELETE` 트리거로 다시 만들되, `DELETE` 트리거는 모든 `DELETE`에서 "
-    "실행되므로 테이블을 비우는 삭제에서만 동작하게 합니다",
-    "ja": "文レベルの `DELETE` トリガーとして作り直し、`DELETE` トリガーはすべての `DELETE` で"
-    "起動するので、テーブルを空にする削除のときだけ動作するようにします",
+    "en": 'A `DELETE` trigger fires on every `DELETE`',
+    "ko": "`DELETE` 트리거는 모든 `DELETE`에서 실행되므로, 테이블을 비우는 삭제에서만 동작하게 하세요",
+    "ja": "`DELETE` トリガーはすべての `DELETE` で起動します。そのため、テーブルを空にする削除のときだけ処理を行うように",
 }
 # Chapter 6's Blocks row, first cell.
 _LIMITS_LANGUAGE = {
-    "en": "or functions and procedures in a language other than SQL or PL/pgSQL",
-    "ko": "SQL이나 PL/pgSQL이 아닌 언어로는 함수·프로시저를 만들 수 없습니다",
-    "ja": "SQL・PL/pgSQL 以外の言語では関数・プロシージャを作成できません",
+    "en": 'no functions or procedures in a language other than SQL or PL/pgSQL',
+    "ko": "SQL이나 PL/pgSQL이 아닌 언어로 작성한 함수와 프로시저도 없습니다",
+    "ja": "SQL と PL/pgSQL 以外の言語で書かれた関数とプロシージャも使えない",
 }
 
 
@@ -555,6 +553,8 @@ def test_the_findings_reference_names_both(language: str) -> None:
     assert _LANGUAGE_ROW[language] in blocks, language
     assert "PL/Perl" in blocks and "PL/Python" in blocks, language
     assert "TRUNCATE" not in blocks, language
+    if language in _OWN_SECTION:  # its own section, after the tables
+        review = chapter.split(_OWN_SECTION[language], 1)[1].split("#### ", 1)[0]
     assert _TRUNCATE_ROW[language] in review, language
     row = review.split(_TRUNCATE_ROW[language], 1)[1].split(" | | ", 1)[0]
     for present in ("`FOR EACH STATEMENT`", "`OR TRUNCATE`", f"{MAX_BATCH_ROWS:,}",
@@ -574,6 +574,8 @@ def test_the_truncate_trigger_row_says_a_delete_trigger_fires_on_every_delete(
     postgres = chapter.split("## 2.4", 1)[1].split(_POSTGRES_ONLY[language], 1)[1]
     _blocks, review = _under(postgres.split("#### ", 1)[0], "(Unsupported)",
                              "(Review needed)")
+    if language in _OWN_SECTION:
+        review = chapter.split(_OWN_SECTION[language], 1)[1].split("#### ", 1)[0]
     row = review.split(_TRUNCATE_ROW[language], 1)[1].split(" | | ", 1)[0]
     assert _EVERY_DELETE[language] in row, language
     assert _ONLY_REFUSES[language] in row, language
@@ -586,7 +588,7 @@ def test_the_truncate_trigger_row_says_a_delete_trigger_fires_on_every_delete(
     limits = limits.split("## 6.1", 1)[1].split("## 6.2", 1)[0]
     _blocks, review = _under(limits, "(**Unsupported**)", "(**Review needed**)")
     (triggers,) = [r for r in review.split(" | | ") if "`TRIGGER_UNSUPPORTED`" in r]
-    assert _LIMITS_EVERY_DELETE[language] in triggers, language
+    assert _LIMITS_EVERY_DELETE[language] in limits, language
 
 
 @pytest.mark.parametrize("language", _LANGUAGES)

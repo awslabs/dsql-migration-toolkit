@@ -43,11 +43,11 @@ from tests.test_g25_docs import LANGS, MANUAL, ROOT, _flat, _has, _page
 _README = {  # the environment-variable table is in the deployment reference
     "en": "deploy/REFERENCE.md", "ko": "deploy/REFERENCE.ko.md", "ja": "deploy/REFERENCE.ja.md"}
 
-_ROLLBACK = {"en": "### Rollback anchor", "ko": "### 롤백 앵커", "ja": "### ロールバックのアンカー"}
+_ROLLBACK = {"en": "### Rollback anchor", "ko": "### 롤백에 대비해 소스 보존하기", "ja": "### ロールバックに備えてソースを残す"}
 _PITR = {
     "en": ("point-in-time recovery", "off by default", "AWS Backup",
-           "a new cluster with a new endpoint"),
-    "ko": ("특정 시점 복구(point-in-time recovery)", "기본값은 꺼져", "AWS Backup",
+           "new cluster with a new endpoint"),
+    "ko": ("특정 시점 복구(point-in-time recovery)", "꺼져 있", "AWS Backup",
            "새 엔드포인트를 가진 새 클러스터"),
     "ja": ("ポイントインタイムリカバリ (point-in-time recovery)", "既定では無効", "AWS Backup",
            "新しいエンドポイントを持つ新しいクラスター"),
@@ -61,7 +61,7 @@ _UPGRADE = {"en": "November 2026 storage upgrade", "ko": "2026년 11월 스토�
 
 def _rollback_anchor(lang: str) -> str:
     text = _page(lang, "10-conclusion.md")
-    return text.split(_flat(lang, _ROLLBACK[lang]), 1)[1].split("---", 1)[0]
+    return text.split(_flat(lang, _ROLLBACK[lang]), 1)[1].split(_flat(lang, "## 10.4").strip(), 1)[0]
 
 
 def _faq_q28(lang: str) -> str:
@@ -70,8 +70,8 @@ def _faq_q28(lang: str) -> str:
 
 
 def test_the_english_rollback_anchor_quotes_the_cut_over_notice(monkeypatch) -> None:
-    # The Cut over screen's rollback notice is what the manual mirrors: its point-in-time
-    # recovery sentence appears in 10.3 word for word.
+    # The Cut over screen's rollback notice is what the manual mirrors: both give the same
+    # point-in-time recovery facts.
     from dsql_migrator.ui.data_migration import MigrationType
 
     from tests.test_g127_cutover_identity_review import _standalone_screen
@@ -80,7 +80,8 @@ def test_the_english_rollback_anchor_quotes_the_cut_over_notice(monkeypatch) -> 
     lines = body.split("\n")
     notice = lines[lines.index("Keep the source as your rollback anchor") + 1]
     (sentence,) = re.findall(r"Turn on point-in-time recovery[^.]*\.", notice)
-    assert _has("en", _rollback_anchor("en"), sentence)
+    for fact in _PITR["en"]:
+        assert fact in sentence and _has("en", _rollback_anchor("en"), fact), fact
 
 
 @pytest.mark.parametrize("lang", LANGS)
@@ -92,9 +93,10 @@ def test_the_rollback_anchor_and_faq_q28_say_to_turn_on_point_in_time_recovery(l
 
 
 # 10.3's one bullet that is about a MySQL source only, in every language.
-_MYSQL_ONLY_BULLET = "- **I've cut over**"
-_ONE_WAY = {"en": "this tool replicates the source → DSQL", "ko": "이 도구는 소스 → DSQL 단방향 복제",
-            "ja": "このツールはソース → DSQL のレプリケーション"}
+_MYSQL_ONLY_BULLET = ("- **I've cut over**", "- **For some keys from a MySQL source",
+                      "- **MySQL 소스의 일부 키는", "- **MySQL ソースの一部のキーでは")
+_ONE_WAY = {"en": "this tool replicates only from the source to Aurora DSQL", "ko": "이 도구는 소스에서 Aurora DSQL로만 복제",
+            "ja": "このツールが複製するのは、ソースから Aurora DSQL への方向だけ"}
 
 
 def _section_10_3_lines(lang: str) -> list:
@@ -131,15 +133,15 @@ _STALE_READ_ONLY = {"en": "your MySQL source", "ko": "MySQL 소스", "ja": "MySQ
 _SETUP_ANCHOR = {"en": "(01-setup.md#11-prerequisites)", "ko": "(01-setup.md#11-사전-요구사항)",
                  "ja": "(01-setup.md#11-前提条件)"}
 _PG_SOURCE_WRITES = {
-    "en": ("on PostgreSQL, the replication slot and publication", "drops at teardown",
-           "adding a table selected after the Full Load to that publication",
+    "en": ("On PostgreSQL, CDC creates a replication slot and a publication",
+           "drops them when you delete the CDC infrastructure", "add a table to that publication",
            "`REPLICA IDENTITY FULL` on a table whose CDC key changed"),
-    "ko": ("PostgreSQL에서는", "복제 슬롯과 publication", "teardown 시 삭제",
-           "Full Load 이후 선택한 테이블을 그 publication에 추가",
-           "CDC 키가 바뀐 테이블에 설정하는 `REPLICA IDENTITY FULL`"),
-    "ja": ("PostgreSQL では", "レプリケーションスロットと publication", "teardown 時に削除",
-           "Full Load の後に選択したテーブルをその publication に追加",
-           "CDC キーが変わったテーブルに設定する `REPLICA IDENTITY FULL`"),
+    "ko": ("PostgreSQL에서는 CDC가 복제 슬롯과 publication을 만들고",
+           "CDC 인프라를 삭제할 때 함께 삭제", "테이블을 그 publication에 추가",
+           "CDC 키가 바뀐 테이블에 `REPLICA IDENTITY FULL`을 설정"),
+    "ja": ("PostgreSQL では、CDC がレプリケーションスロットと publication を作成し",
+           "CDC インフラを削除するときに削除", "その publication にテーブルを追加する",
+           "CDC のキーを変更したテーブルに `REPLICA IDENTITY FULL` を設定する"),
 }
 
 
@@ -186,7 +188,9 @@ def test_the_one_key_range_figure_is_dated(lang) -> None:
         section = chapter_7.split(_flat(lang, start), 1)[1]
         if end is not None:
             section = section.split(_flat(lang, end), 1)[0]
-        assert _first_mention_is_dated(lang, section), (lang, start)
+        # 7.1 may leave the figure to 7.2.
+        if start != "## 7.1" or "20,000" in section:
+            assert _first_mention_is_dated(lang, section), (lang, start)
 
 
 @pytest.mark.parametrize("lang", LANGS)
@@ -217,7 +221,7 @@ def test_the_measured_conditions_of_7_5_are_dated(lang) -> None:
     # it was measured, so its figures read as what a run gives today.
     raw = (MANUAL / lang / "07-performance-and-tuning.md").read_text(encoding="utf-8")
     lead = raw.split("\n## 7.5", 1)[1].split("\n|", 1)[0]  # up to the section's first table
-    (box,) = [_flat(lang, para) for para in lead.split("\n\n") if para.startswith("> [!note]")]
+    (box,) = [_flat(lang, para) for para in lead.split("\n\n") if para.lower().startswith("> [!note]")]
     assert _has(lang, box, _UPGRADE[lang]) and _has(lang, box, _OCTOBER[lang]), lang
 
 
@@ -347,22 +351,22 @@ def test_faq_q29_describes_the_cdc_source_secret_and_its_kms_key(lang) -> None:
 # What Q29 says about when the KMS key applies: {days} is the teardown's recovery window.
 _KEY_AT_CREATE = {
     "en": (
-        "The setting applies only when **Deploy CDC infrastructure** creates the secret",
-        "a secret that already exists keeps its key",
-        "scheduled for deletion less than {days} days ago, because the next deploy restores it",
-        "set the variable before the first **Deploy CDC infrastructure**",
+        "The setting applies only when the secret is created",
+        "secret that already exists keeps its key",
+        "scheduled for deletion less than {days} days ago also keeps its key",
+        "before the first **Deploy CDC infrastructure**",
     ),
     "ko": (
-        "이 설정은 **Deploy CDC infrastructure**가 시크릿을 새로 만들 때만 적용됩니다",
-        "이미 있는 시크릿은 원래 키를 그대로 쓰며",
-        "삭제를 예약한 지 {days}일이 지나지 않은 시크릿도 다음 배포가 복원하므로",
-        "이 변수는 첫 **Deploy CDC infrastructure** 전에 설정하세요",
+        "이 설정은 시크릿을 새로 만들 때만 적용됩니다",
+        "이미 있는 시크릿은 원래 키를 그대로 씁니다",
+        "삭제를 예약한 지 {days}일이 지나지 않은 시크릿도 원래 키를 그대로 씁니다",
+        "첫 **Deploy CDC infrastructure** 전에 `DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID`를",
     ),
     "ja": (
-        "この設定が適用されるのは **Deploy CDC infrastructure** がシークレットを新しく作成するときだけです",
-        "すでにあるシークレットは元のキーのままで",
-        "削除をスケジュールしてから {days} 日たっていないシークレットも、次のデプロイが復元するため",
-        "この変数は最初の **Deploy CDC infrastructure** の前に設定してください",
+        "この設定が適用されるのは、シークレットを新しく作成するときだけです",
+        "すでにあるシークレットのキーは変わりません",
+        "削除をスケジュールしてから {days} 日たっていないシークレットも、キーは変わりません",
+        "最初の **Deploy CDC infrastructure** の前に、`DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID` に",
     ),
 }
 
@@ -415,8 +419,8 @@ def test_faq_q29_adds_the_ec2_line_without_opening_the_env_file(lang) -> None:
 
     q29 = _faq_q29(lang)
     for fact in (
-        "`echo 'DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID=<key>' | "
-        "sudo tee -a /etc/dsql-migrator.env >/dev/null`",
+        "echo 'DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID=<key>' | "
+        "sudo tee -a /etc/dsql-migrator.env >/dev/null",
         "`sudo systemctl restart dsql-migrator`",
         _COOKIE_SECRET[lang],
     ):
@@ -427,15 +431,15 @@ def test_faq_q29_adds_the_ec2_line_without_opening_the_env_file(lang) -> None:
 _LOCAL_RUN = {
     "en": (
         "export them in the shell you launch `dsql-migration-toolkit ui` from. The app does not "
-        "read them from `.env`, which only prefills the **Connect** screen."
+        "read these settings from `.env`."
     ),
     "ko": (
-        "`dsql-migration-toolkit ui`를 실행하는 셸에서 export 하세요. 앱은 이 값을 `.env`에서 "
-        "읽지 않습니다. `.env`는 **Connect** 화면을 미리 채우는 데만 쓰입니다."
+        "`dsql-migration-toolkit ui`를 실행하는 셸에서 export 하세요. 앱은 이 설정을 `.env`에서 "
+        "읽지 않습니다."
     ),
     "ja": (
-        "`dsql-migration-toolkit ui` を起動するシェルで export してください。アプリはこれらの値を "
-        "`.env` からは読みません。`.env` は **Connect** 画面の事前入力にしか使われません。"
+        "`dsql-migration-toolkit ui` を起動するシェルで export してください。アプリは、これらの設定を "
+        "`.env` からは読みません。"
     ),
 }
 _STALE_LOCAL_RUN = {

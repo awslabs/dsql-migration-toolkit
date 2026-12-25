@@ -1781,13 +1781,13 @@ def test_g18_docs_describe_the_verify_fallback_instead_of_a_single_call() -> Non
             "**Verify AI access** プリフライト", "フォールバック", "呼び出しを1回行"
         ),
         _MANUAL_02["en"]: (
-            "2. Use the **Verify AI access** preflight", "fallback", "oneminimalcall"
+            "The check tries a", "fallback", "oneminimalcall"
         ),
         _MANUAL_02["ko"]: (
-            "2. **Verify AI access** 사전 점검", "fallback", "호출을한번보내"
+            "Bedrock이 모델을 사용할 수 없다고 거부하거나", "fallback", "호출을한번보내"
         ),
         _MANUAL_02["ja"]: (
-            "2. **Verify AI access** のプリフライト", "フォールバック", "呼び出しを1回行"
+            "このチェックはフォールバックモデルを", "フォールバック", "呼び出しを1回行"
         ),
     }
     for path, (anchor, fallback, single_call) in described.items():
@@ -2342,7 +2342,8 @@ def test_the_cut_over_runbook_in_every_language_covers_a_cdc_only_truncate() -> 
     for lang in ("en", "ko", "ja"):
         text = (manual / lang / "05-validation.md").read_text(encoding="utf-8")
         section = text[text.index("## 5.5") : text.index("## 5.6")]
-        (bullet,) = [line for line in section.split("\n- ") if line.startswith("**CDC only:**")]
+        # Its own bullet under **CDC only:** (a list since 2026-12).
+        bullet = section[section.index("**CDC only:**") :].split("\n- ")[2]
         assert "`TRUNCATE`" in bullet, lang
         assert bullet.index("Stop CDC") < bullet.index("3,000") < bullet.index("Start CDC"), lang
         assert "(04-cdc-and-dsql-constraints.md#42-" in bullet, lang
@@ -2358,18 +2359,18 @@ def test_the_drift_lag_paragraph_promises_only_what_the_sink_cool_down_does() ->
 
     manual = pathlib.Path(__file__).resolve().parents[1] / "docs" / "manual"
     cases = {
-        "en": ("**Lag while a table drifts.**", "### What gets dead-lettered",
+        "en": ("While a table's definition does not match", "### What gets dead-lettered",
                ("stays normal", "normal speed", "for a schema reason")),
-        "ko": ("**드리프트 중의 지연.**", "### DLQ로 가는 것",
+        "ko": ("#### 드리프트 중의 느린 적용", "### DLQ로 가는 것",
                ("정상으로 유지", "정상 속도", "스키마 문제로")),
-        "ja": ("**ドリフト中の遅延。**", "### デッドレター化される対象",
+        "ja": ("#### 定義が一致しない間は適用が遅くなる", "### dead letter になる変更",
                ("通常どおり", "通常の速度", "スキーマ上の理由で")),
     }
     generated = {"en": "generated column", "ko": "생성 컬럼", "ja": "生成列"}
     for lang, (lag_head, dlq_head, overclaims) in cases.items():
         text = (manual / lang / "04-cdc-and-dsql-constraints.md").read_text(encoding="utf-8")
         start = text.index(lag_head)
-        lag = text[start : text.index("\n\n", start)]
+        lag = text[start : text.index("\n### ", start)]
         dlq_start = text.index(dlq_head)
         dlq = text[dlq_start : text.index("\n### ", dlq_start + 1)]
         for part, name in ((lag, "lag"), (dlq, "dlq")):
@@ -2551,7 +2552,7 @@ def test_manual_4_2_does_not_offer_replace_as_a_mode_apply_does_not_block() -> N
 
     manual = pathlib.Path(__file__).resolve().parents[1] / "docs" / "manual"
     stale = {"en": "Its other mode", "ko": "다른 모드인", "ja": "もう一つのモード"}
-    included = {"en": "**Replace** included", "ko": "**Replace**를 포함해", "ja": "**Replace** を含めて"}
+    included = {"en": "**Replace** included", "ko": "**Replace**를 포함해", "ja": "**Replace** も含めて"}
     for lang, phrase in stale.items():
         text = (manual / lang / "04-cdc-and-dsql-constraints.md").read_text(encoding="utf-8")
         start = text.index("\n## 4.2")
@@ -2571,8 +2572,8 @@ def test_ddl_advice_names_the_recreate_for_a_type_or_key_change() -> None:
     markers = {
         "06-limitations.md": {
             "en": "**CDC replicates data, not DDL.**",
-            "ko": "**CDC는 데이터를 복제할 뿐 DDL은 복제하지 않음.**",
-            "ja": "**CDC が複製するのはデータであり、DDL ではありません。**",
+            "ko": "**CDC는 데이터를 복제하며 DDL은 복제하지 않습니다.**",
+            "ja": "**CDC が複製するのはデータで、DDL ではありません。**",
         },
         "00-before-you-begin.md": {
             "en": "**CDC replicates data, not schema.**",
@@ -2580,13 +2581,13 @@ def test_ddl_advice_names_the_recreate_for_a_type_or_key_change() -> None:
             "ja": "**CDC が複製するのはスキーマではなくデータです。**",
         },
         "02-evaluation-and-schema-conversion.md": {
-            "en": "not by re-applying it",
-            "ko": "다시 적용하는 방식이 아닙니다",
-            "ja": "ここで再適用するのではありません",
+            "en": "You cannot re-apply here",
+            "ko": "여기서 다시 적용할 수 없습니다",
+            "ja": "ここでは再適用できません",
         },
     }
     needs = {
-        "06-limitations.md": ["**Replace** + **Drop & reload**", "DROP NOT NULL"],
+        "06-limitations.md": ["**Replace**", "**Drop & reload**", "DROP NOT NULL"],
         "00-before-you-begin.md": ["DROP NOT NULL", "Fix target schema"],
         "02-evaluation-and-schema-conversion.md": ["**Replace**", "**Drop & reload**"],
     }
@@ -2610,14 +2611,14 @@ def test_06_pg_ddl_while_stopped_is_its_own_item_not_a_recheck_blind_spot() -> N
 
     manual = pathlib.Path(__file__).resolve().parents[1] / "docs" / "manual"
     titles = {
-        "en": "**PostgreSQL: DDL while CDC is stopped.**",
-        "ko": "**PostgreSQL: CDC를 멈춘 동안의 DDL.**",
-        "ja": "**PostgreSQL: CDC 停止中の DDL。**",
+        "en": "PostgreSQL: DDL while CDC is stopped",
+        "ko": "PostgreSQL: CDC를 멈춘 동안의 DDL",
+        "ja": "PostgreSQL: CDC の停止中に実行した DDL",
     }
     for lang, title in titles.items():
         text = (manual / lang / "06-limitations.md").read_text(encoding="utf-8")
         assert text.count(title) == 1, lang
-        assert f"\n- {title}" in text, lang  # top level, not "  - " under the blind spots
+        assert f"\n- {title}" in text or f"\n#### {title}\n" in text, lang  # top level, not "  - " under the blind spots
         item = text[text.index(title) :]
         item = item[: item.index("\n- ")]
         assert "`pgoutput`" in item and "CHECKSUM" in item, lang
@@ -2634,11 +2635,14 @@ def test_06_schema_only_restart_names_the_missing_history_exception() -> None:
     manual = pathlib.Path(__file__).resolve().parents[1] / "docs" / "manual"
     item_titles = {
         "en": ("**A restart after Stop CDC is different.**",
-               "If that history is missing, the Start fails saying so", "is not affected"),
+               "If the recorded schema history is missing, the Start fails and says so", "is not affected"),
         "ko": ("**Stop CDC 후의 재시작은 다릅니다.**",
-               "그 히스토리가 없으면 Start가 그렇다고 알리며 실패합니다", "영향을 받지 않습니다"),
-        "ja": ("**Stop CDC 後の再起動は別です。**",
-               "その履歴が失われていれば Start はそう示して失敗します", "影響を受けません"),
+               "기록된 스키마 히스토리가 없으면 Start가 실패하고 그렇다고 알려 줍니다", "영향을 받지 않습니다"),
+        "ja": (
+            "**Stop CDC の後の再開では、動作が異なります。**",
+            "記録されたスキーマ履歴がない場合、Start は失敗し、その旨が表示されます",
+            "影響を受けません",
+        ),
     }
     for lang, (title, missing, stale) in item_titles.items():
         text = (manual / lang / "06-limitations.md").read_text(encoding="utf-8")
@@ -3109,16 +3113,17 @@ def test_the_manual_lists_every_mysql_oversized_lob_type() -> None:
     from dsql_migrator.core.assessor import _OVERSIZED_LOB_BASES
 
     root = Path(__file__).resolve().parent.parent / "docs" / "manual"
-    not_highlighted = {"en": "does not highlight", "ko": "강조 표시하지 않는", "ja": "強調表示しない"}
+    not_highlighted = {"en": "does not highlight", "ko": "이 섹션에는 표시되지 않습니다", "ja": "一覧には表示されません"}
     for lang, marker in not_highlighted.items():
         ch13 = (root / lang / "13-excluding-tables-and-columns.md").read_text(encoding="utf-8")
         (bullet,) = [ln for ln in ch13.splitlines() if ln.startswith("- **MySQL:**")]
         for base in sorted(_OVERSIZED_LOB_BASES):
             assert f"`{base}`" in bullet, (lang, base)
-        paragraph = ch13[ch13.index(marker) :].split("\n\n", 1)[0]
+        # The sentence and the list after it.
+        paragraph = "\n".join(ch13[ch13.index(marker) :].split("\n\n", 2)[:2])
         assert "JSON" not in paragraph, (lang, paragraph)
         ch06 = (root / lang / "06-limitations.md").read_text(encoding="utf-8")
-        assert "`LONGTEXT`/`JSON`" in ch06, lang
+        assert ("`LONGTEXT`, `JSON`" if lang != "ja" else "`LONGTEXT`、`JSON`") in ch06, lang
         ch02 = (root / lang / "02-evaluation-and-schema-conversion.md").read_text(
             encoding="utf-8"
         )
@@ -3153,13 +3158,14 @@ def test_the_manual_triage_files_oversized_lob_under_manual_not_unsupported() ->
         }
         assert "UNSUPPORTED" in steps[1] and "MANUAL" in steps[2], (lang, steps)
         assert "LOB" not in steps[1], (lang, steps[1])
+        steps[2] += steps[3]  # the size check is the step after it
         assert "LOB" in steps[2] and "OVERSIZED_LOB" in steps[2], (lang, steps[2])
         assert "Check sizes" in steps[2], (lang, steps[2])
         ch10 = (root / lang / "10-conclusion.md").read_text(encoding="utf-8")
-        m = re.search(r"\*\*UNSUPPORTED\*\*\s*(?:item|項目|항목)\s*[（(]([^)）]*)[)）]", ch10)
+        m = re.search(r"\*\*(?:UNSUPPORTED|Unsupported)\*\*\s*(?:item|項目|항목)\s*[（(]([^)）]*)[)）]", ch10)
         assert m, lang
         assert "LOB" not in m.group(1), (lang, m.group(1))
-        m = re.search(r"\*\*MANUAL\*\*\s*(?:item|項目|항목)\s*[（(]([^)）]*)[)）]", ch10)
+        m = re.search(r"\*\*(?:MANUAL|Review needed)\*\*\s*(?:item|項目|항목)\s*[（(]([^)）]*)[)）]", ch10)
         assert m and "LOB/JSON" in m.group(1).replace("LOB·JSON", "LOB/JSON"), lang
 
 
@@ -3178,25 +3184,25 @@ def test_the_manual_matches_the_popup_on_size_results_and_typeless_quarantines()
         "en": (
             ("whose result is not shown here", "reported only a type"),
             (
-                "a column they measured shows that result here too",
-                "once a size check (**Check sizes** or the prerequisite checks)",
-                "it names no type, as with `maximum column size exceeded`",
+                "it shows a result that the prerequisite checks already have",
+                "a size check (**Check sizes** or the prerequisite checks)",
+                "If no line was added, the database did not name the column",
             ),
         ),
         "ko": (
             ("그 결과는 여기에 표시되지 않습니다", "타입만 보고"),
             (
-                "사전 점검이 측정한 컬럼은 그 결과가 여기에도 표시됩니다",
-                "크기 점검(**Check sizes** 또는 사전 점검)이",
-                "`maximum column size exceeded`처럼 타입을 밝히지 않거나",
+                "사전 점검에서 이미 나온 결과가 있으면 그 결과를 보여 줍니다",
+                "크기 점검(**Check sizes** 또는 사전 점검)에서",
+                "추가된 줄이 없으면 데이터베이스가 컬럼 이름을 알려 주지 않은 것입니다",
             ),
         ),
         "ja": (
             ("その結果はここには表示されません", "型だけを報告"),
             (
-                "前提条件チェックが測定した列は、その結果がここにも表示されます",
-                "サイズチェック(**Check sizes** または前提条件チェック)が",
-                "`maximum column size exceeded` のように型を示さない",
+                "前提条件チェックですでに測定した結果があれば、それを表示します",
+                "サイズの確認 (**Check sizes** または前提条件チェック) で",
+                "行が追加されていない場合は、データベースのエラーに列名がありません",
             ),
         ),
     }
@@ -3283,9 +3289,9 @@ def test_manual_06_says_what_redeploying_older_cdc_infrastructure_costs() -> Non
     # deletes the stream position on MySQL: the bullet must say what the next Start costs on
     # each engine and point at the chapter 13 bullets that explain it.
     heads = {
-        "en": "**Re-keyed tables on CDC infrastructure deployed by an earlier version**",
-        "ko": "**이전 버전이 배포한 CDC 인프라의 재키잉 테이블**",
-        "ja": "**以前のバージョンがデプロイした CDC インフラ上のリキーされたテーブル**",
+        "en": "### CDC infrastructure deployed by an earlier version",
+        "ko": "### 이전 버전이 배포한 CDC 인프라",
+        "ja": "### 以前のバージョンでデプロイした CDC インフラ",
     }
     stale = {
         "en": "(on PostgreSQL that removes the replication slot, so the tables are read again)",
@@ -3298,14 +3304,19 @@ def test_manual_06_says_what_redeploying_older_cdc_infrastructure_costs() -> Non
                '**"Re-snapshot every table instead"**',
                "(13-excluding-tables-and-columns.md#why-the-set-locks)"),
         "ko": ("스트림 위치도 삭제", "Full Load 워터마크", "CDC only",
-               '**"Re-snapshot every table instead"를**',
+               '**"Re-snapshot every table instead"**',
                "(13-excluding-tables-and-columns.md#집합이-잠기는-이유)"),
-        "ja": ("ストリームの位置も削除", "Full Load のウォーターマーク", "CDC only",
-               "**「Re-snapshot every table instead」**",
-               "(13-excluding-tables-and-columns.md#集合がロックされる理由)"),
+        "ja": (
+            "ストリームの位置も削除",
+            "Full Load のウォーターマーク",
+            "CDC only",
+            '**"Re-snapshot every table instead"**',
+            "(13-excluding-tables-and-columns.md#集合がロックされる理由)",
+        ),
     }
     for lang, head in heads.items():
-        bullet = _flat_manual_slice(lang, "06-limitations.md", head, "\n- ")
+        bullet = _flat_manual_slice(
+            lang, "06-limitations.md", head, "\n|")
         assert stale[lang] not in bullet, lang
         for phrase in must[lang]:
             assert phrase in bullet, (lang, phrase)
@@ -3322,8 +3333,8 @@ def test_manual_13_gives_a_target_key_reason_true_for_both_cdc_routings() -> Non
     }
     new = {
         "en": "CDC needs it to write and delete each row by that key",
-        "ko": "CDC는 각 행을 그 키로 쓰고 삭제하므로",
-        "ja": "CDC は各行をそのキーで書き込み・削除するため",
+        "ko": "CDC도 이 키로 각 행을 쓰고 삭제하므로 이 컬럼이 필요합니다",
+        "ja": "CDC も、各行をこのキーで書き込み、削除するため、この列を必要とします",
     }
     for lang in stale:
         row = _flat_manual_slice(
@@ -3342,21 +3353,18 @@ def test_manual_says_how_a_gtid_on_source_starts_cdc() -> None:
 
     manual = pathlib.Path(__file__).resolve().parents[1] / "docs" / "manual"
     heads = {
-        "en": ("**MySQL with `gtid_mode=ON`: CDC starts after the start point's GTID set.**",
-               "**MySQL: decide `gtid_mode` before the Full Load and keep it until cut over.**",
-               "**MySQL with `gtid_mode=ON`: pipelines started by version 0.1.565 or earlier.**"),
-        "ko": ("**MySQL에서 `gtid_mode=ON`이면: CDC는 시작 지점의 GTID 셋 다음부터 시작.**",
-               "**MySQL: `gtid_mode`는 Full Load 전에 정하고 cut over까지 유지.**",
-               "**MySQL에서 `gtid_mode=ON`이면: 버전 0.1.565 이하가 시작한 파이프라인.**"),
-        "ja": ("**MySQL で `gtid_mode=ON` の場合: CDC は開始位置の GTID セットの次から開始します。**",
-               "**MySQL: `gtid_mode` は Full Load の前に決め、カットオーバーまで維持してください。**",
-               "**MySQL で `gtid_mode=ON` の場合: バージョン 0.1.565 以前が開始したパイプライン。**"),
+        "en": ("### MySQL `gtid_mode`",),
+        "ko": ("### MySQL `gtid_mode`",),
+        "ja": (
+            "### MySQL の `gtid_mode`",
+        ),
     }
     must = ("**Fetch current position**", "`ON_PERMISSIVE`", "CHECKSUM", "Stop CDC",
             "Start CDC", "**Delete CDC", "0.1.565")
     for lang, three in heads.items():
         bullets = "".join(
-            _flat_manual_slice(lang, "06-limitations.md", head, "\n- ") for head in three
+            _flat_manual_slice(lang, "06-limitations.md", head, "\n## ")
+            for head in three
         )
         for phrase in must:
             assert phrase in bullets, (lang, phrase)
@@ -3380,15 +3388,11 @@ def test_manual_g19_bullets_say_what_the_gtid_start_check_really_covers() -> Non
     # pipeline, must pair every Manual remedy with the correction it needs, and must say
     # that a Manual point saved by 0.1.565 or earlier comes back without its GTID set.
     heads = {
-        "en": ("**MySQL with `gtid_mode=ON`: CDC starts after the start point's GTID set.**",
-               "**MySQL: decide `gtid_mode` before the Full Load and keep it until cut over.**",
-               "**MySQL with `gtid_mode=ON`: pipelines started by version 0.1.565 or earlier.**"),
-        "ko": ("**MySQL에서 `gtid_mode=ON`이면: CDC는 시작 지점의 GTID 셋 다음부터 시작.**",
-               "**MySQL: `gtid_mode`는 Full Load 전에 정하고 cut over까지 유지.**",
-               "**MySQL에서 `gtid_mode=ON`이면: 버전 0.1.565 이하가 시작한 파이프라인.**"),
-        "ja": ("**MySQL で `gtid_mode=ON` の場合: CDC は開始位置の GTID セットの次から開始します。**",
-               "**MySQL: `gtid_mode` は Full Load の前に決め、カットオーバーまで維持してください。**",
-               "**MySQL で `gtid_mode=ON` の場合: バージョン 0.1.565 以前が開始したパイプライン。**"),
+        "en": ("### MySQL `gtid_mode`",),
+        "ko": ("### MySQL `gtid_mode`",),
+        "ja": (
+            "### MySQL の `gtid_mode`",
+        ),
     }
     gone = {
         "en": ("refuses a restart after Stop CDC of a stack that streamed by `file:position`",
@@ -3414,45 +3418,42 @@ def test_manual_g19_bullets_say_what_the_gtid_start_check_really_covers() -> Non
     # streamed since" is no longer spelled out: 6.2 says to keep such a source not ON or take a new start point)
     # (2026-10-26: the part-way-failure paragraph -- "rows the sink re-applied keep their older values" -- is gone from 6.2)
     present = {
-        "en": ("even when the session no longer holds the start point",
+        "en": ("A restart after Stop CDC is refused too",
                "set the source's `gtid_mode` to `ON_PERMISSIVE` until cut over",
                "with no gap",
-               "changes to the captured tables between the two points are then not replicated",
+               "[move CDC to a new start point](#moving-cdc-to-a-new-start-point)",
                "then Start CDC again",
                "comes back without its GTID set",
                "`<server UUID>:<interval>`",
                # G20: the gtid_mode record, and which stacks still lack it.
-               "records on the CDC stack the source's `gtid_mode`",
-               "version 0.1.566 or earlier holds no record",
+               "The stack has no record of the `gtid_mode`",
                # G20 review: a new stack starts exactly at the held point when it can.
-               "the one you hold if `gtid_mode` was already `ON` when it was recorded and "
-               "has stayed `ON` since"),
-        "ko": ("세션에 더 이상 시작 지점이 없어도",
-               "`gtid_mode`를 `ON_PERMISSIVE`로 바꾸고",
-               "빈틈 없이",
-               "두 지점 사이의 캡처 대상 테이블 변경은 복제되지 않으므로",
-               "Start CDC를 다시 실행하세요",
+               "has stayed `ON`, you can use it again"),
+        "ko": ("Stop CDC 후의 재시작도 거부됩니다",
+               "소스의 `gtid_mode`를 `ON_PERMISSIVE`로 설정한 뒤",
+               "빈틈이 없습니다",
+               "[CDC를 새 시작 지점으로 옮깁니다](#cdc를-새-시작-지점으로-옮기기)",
+               "Start CDC를 다시 실행합니다",
                "GTID 셋 없이 복원됩니다",
                "`<server UUID>:<interval>`",
-               "소스의 `gtid_mode`를 CDC 스택에 기록",
-               "버전 0.1.566 이하가 마지막으로 시작한 스택에는 기록이 없",
-               "가지고 있는 시작 지점이 기록될 때 이미 `gtid_mode`가 `ON`이었고 그 뒤로 계속 "
-               "`ON`이었다면 그 지점에서"),
-        "ja": ("セッションにもう開始位置がなくても",
-               "`gtid_mode`を`ON_PERMISSIVE`に変更し",
-               "欠落なく再開します",
-               "2つの位置の間のキャプチャ対象テーブルの変更はレプリケートされない",
-               "もう一度Start CDCを実行してください",
-               "GTIDセットなしで復元されます",
-               "`<server UUID>:<interval>`",
-               "ソースの `gtid_mode` を CDC スタックに記録",
-               "バージョン 0.1.566 以前が最後に開始したスタックには記録がな",
-               "保持している開始位置が記録されたときすでに `gtid_mode` が `ON` で、その後も "
-               "`ON` のままなら、その位置から"),
+               "마지막으로 실행했을 때의 `gtid_mode` 기록이 없습니다",
+               "그 뒤로도 계속 `ON`이었다면 다시 쓸 수 있습니다"),
+        "ja": (
+            "Stop CDC の後の再開も拒否されます",
+            "切り替えまでソースの `gtid_mode` を `ON_PERMISSIVE` に設定して",
+            "欠落は生じません",
+            "[CDC を新しい開始位置に移します](#cdc-を新しい開始位置に移す)",
+            "Start CDC を再実行します",
+            "GTID セットが含まれません",
+            "`<server UUID>:<interval>`",
+            "最後に実行したときの `gtid_mode` の記録がありません",
+            "その後も `ON` のままなら、同じ位置をもう一度使えます",
+        ),
     }
     for lang, three in heads.items():
         bullets = "".join(
-            _flat_manual_slice(lang, "06-limitations.md", head, "\n- ") for head in three
+            _flat_manual_slice(lang, "06-limitations.md", head, "\n## ")
+            for head in three
         )
         if lang == "ja":
             bullets = bullets.replace(" ", "")
@@ -3466,8 +3467,8 @@ def test_manual_g19_bullets_say_what_the_gtid_start_check_really_covers() -> Non
     import pathlib
 
     manual = pathlib.Path(__file__).resolve().parents[1] / "docs" / "manual"
-    for lang, phrase in {"en": "0.1.565 or earlier comes back", "ko": "0.1.565 이하가 저장한 Manual",
-                         "ja": "0.1.565 以前が保存した Manual"}.items():
+    for lang, phrase in {"en": "0.1.565 or earlier has lost its GTID set", "ko": "0.1.565 이하에서 저장한 Manual 시작 지점에는 GTID 셋이 없습니다",
+                         "ja": "0.1.565 以前で保存した Manual の開始位置には、GTID セットが残っていません"}.items():
         text = (manual / lang / "04-cdc-and-dsql-constraints.md").read_text(encoding="utf-8")
         flat = " ".join(text.split())
         assert phrase in flat, lang
@@ -3512,7 +3513,7 @@ def test_occ_retry_is_described_as_a_transaction_not_a_statement() -> None:
                  manual / "ja" / "08-testing-and-verification.md"):
         text = flat(path)
         assert "ステートメントレベル" not in text and "ステートメント単位" not in text, path.name
-    assert "the tool re-runs the **whole transaction**" in flat(
+    assert "the whole transaction again" in flat(
         manual / "en" / "07-performance-and-tuning.md"
     )
     # G20 review: each path's own attempt budget -- the Full Load's per-batch default
@@ -3565,9 +3566,9 @@ def test_manual_says_each_sink_occ_retry_starts_on_a_clean_transaction() -> None
 
     manual = pathlib.Path(__file__).resolve().parents[1] / "docs" / "manual"
     phrases = {
-        "en": ("Each re-run starts on a clean transaction", "while a statement runs"),
-        "ko": ("깨끗한 트랜잭션에서 시작", "구문을 실행하는 도중에도"),
-        "ja": ("クリーンなトランザクションから始まります", "ステートメントの実行中にも"),
+        "en": ("Retries the whole **transaction**",),
+        "ko": ("간격을 늘려 가며 **트랜잭션** 전체를 최대 10회 재시도합니다",),
+        "ja": ("**トランザクション** 全体を、間隔を延ばしながら最大 10 回再試行します",),
     }
     for lang, wanted in phrases.items():
         for page in ("04-cdc-and-dsql-constraints.md",):  # chapter 7 no longer repeats the rollback detail
@@ -3593,8 +3594,8 @@ def test_manual_says_a_stack_deployed_before_plugin_v52_still_needs_a_redeploy()
     wanted = {
         "en": {
             "04-cdc-and-dsql-constraints.md": (
-                "A CDC stack keeps the plugin it was deployed with",
-                "until you **Delete CDC infrastructure** and deploy it again.",
+                "CDC infrastructure keeps the sink plugin it was deployed with",
+                "choose **Delete CDC infrastructure** and deploy it again.",
             ),
             # (2026-10-28) Section 13.10 (Upgrading from 0.1.561) was deleted: only the check that
             # chapter 13 does not say, unscoped, that no Delete + Deploy is needed remains.
@@ -3602,15 +3603,15 @@ def test_manual_says_a_stack_deployed_before_plugin_v52_still_needs_a_redeploy()
         },
         "ko": {
             "04-cdc-and-dsql-constraints.md": (
-                "CDC 스택은 배포될 때의 플러그인을 그대로 씁니다",
-                "**Delete CDC infrastructure** 후 다시 배포할 때까지 그대로입니다.",
+                "CDC 인프라는 도구를 업그레이드해도 배포될 때의 싱크 플러그인을 계속 씁니다",
+                "**Delete CDC infrastructure**를 선택하고 다시 배포하세요.",
             ),
             "13-excluding-tables-and-columns.md": (),
         },
         "ja": {
             "04-cdc-and-dsql-constraints.md": (
-                "CDC スタックはデプロイ時のプラグインをそのまま使い続けます",
-                "**Delete CDC infrastructure** して再デプロイするまでそのままです。",
+                "CDC インフラは、デプロイしたときの sink プラグインを使い続けます",
+                "**Delete CDC infrastructure** を選択し、もう一度デプロイします。",
             ),
             "13-excluding-tables-and-columns.md": (),
         },
@@ -3668,26 +3669,34 @@ def test_manual_says_server_unavailable_is_retried_never_dead_lettered() -> None
     wanted = {
         "en": {
             "04-cdc-and-dsql-constraints.md": (
-                "such a row is **never dead-lettered**",
-                "If `XX000` keeps recurring, contact AWS Support.",
+                "The row is **never dead-lettered**",
+                "If the error keeps coming back, contact AWS Support.",
             ),
             "07-performance-and-tuning.md": (
-                "So is Aurora DSQL's `XX000`",
+                "briefly unavailable (`XX000`)",
                 "no row is quarantined for it",
             ),
             "03-full-load.md": ("no row is quarantined for it",),
         },
         "ko": {
-            "04-cdc-and-dsql-constraints.md": ("그런 행은 **dead-letter 처리되지 않음**",),
-            "07-performance-and-tuning.md": (
-                'Aurora DSQL의 `XX000`("server unavailable")도 재시도합니다',
+            "04-cdc-and-dsql-constraints.md": (
+                "그 행은 **dead letter가 되지 않습니다**",
+                "오류가 계속 반복되면 AWS Support에 문의하세요.",
             ),
-            "03-full-load.md": ("그 때문에 quarantine되는 행은 없습니다",),
+            "07-performance-and-tuning.md": (
+                "Aurora DSQL의 일시적인 사용 불가(`XX000`)",
+                "그 때문에 격리(quarantine)되는 행은 없습니다",
+            ),
+            "03-full-load.md": ("이 때문에 격리되는 행은 없습니다",),
         },
         "ja": {
-            "04-cdc-and-dsql-constraints.md": ("そのような行は **デッドレター化されません**",),
+            "04-cdc-and-dsql-constraints.md": (
+                "この行は **dead letter になりません**",
+                "このエラーが繰り返し発生する場合は、AWS サポートに問い合わせてください。",
+            ),
             "07-performance-and-tuning.md": (
-                'Aurora DSQL の `XX000` ("server unavailable") もリトライします',
+                "Aurora DSQL の一時的な利用不可 (`XX000`)",
+                "そのために隔離される行はありません",
             ),
             "03-full-load.md": ("そのために隔離される行はありません",),
         },
@@ -3717,9 +3726,9 @@ def test_manual_says_a_landed_commits_rerun_can_meet_a_secondary_unique_index() 
     root = pathlib.Path(__file__).resolve().parents[1]
     manual = root / "docs" / "manual"
     wanted = {
-        "en": ("Aurora DSQL documents `XX000` as temporary",),
-        "ko": ("Aurora DSQL은 `XX000`을 일시적인 상태로 문서화하므로",),
-        "ja": ("Aurora DSQL は `XX000` を一時的な状態として文書化しているため",),
+        "en": ("Temporary condition (`XX000`",),
+        "ko": ("일시적인 상태(`XX000`",),
+        "ja": ("一時的な状態 (`XX000`",),
     }
     stale = {
         "en": "so the re-run leaves the same rows",
@@ -3747,15 +3756,15 @@ def test_manual_3_1_stops_the_run_only_for_the_watermarks_publication_write() ->
         "ja": "これらの最初の書き込みの前に",
     }
     new = {
-        "en": ("Before it creates the publication (or adds tables to it) at the watermark",
-               "A table selected after the Full Load gets the same check before it is added: "
-               "without one it is not loaded, and its row says why"),
-        "ko": ("워터마크 시점에 publication을 만들거나 거기에 테이블을 추가하기 전에",
-               "Full Load 이후 선택한 테이블도 추가하기 전에 같은 확인을 거치며, 없으면 그 "
-               "테이블은 로드되지 않고 그 행에 이유가 표시됩니다"),
-        "ja": ("ウォーターマークの地点でpublicationを作成する(またはテーブルを追加する)前に",
-               "FullLoadの後に選択したテーブルも、追加する前に同じ確認を受けます。ない場合は"
-               "そのテーブルはロードされず、その行に理由が表示されます"),
+        "en": ("before it creates the publication or the slot",
+               "A table that you select after the Full Load gets the `REPLICA IDENTITY` check",
+               "only that table is not loaded, and its row says why"),
+        "ko": ("publication이나 슬롯을 만들기 전에",
+               "Full Load 후에 선택한 테이블은 `REPLICA IDENTITY`를 따로 확인합니다",
+               "그 테이블만 적재하지 않으며, 이유는 그 테이블의 행에 표시됩니다"),
+        "ja": ("publicationやスロットを作成する前に",
+               "FullLoadの後に選択したテーブルは、そのテーブルだけで`REPLICAIDENTITY`を確認します",
+               "そのテーブルだけがロードされず、テーブルの行に理由が表示されます"),
     }
     for lang in ("en", "ko", "ja"):
         section = _flat_manual_slice(lang, "03-full-load.md", "## 3.1 ", "\n---")

@@ -40,7 +40,7 @@ _RULE_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
 _CLASSES = ("AUTO", "MANUAL", "UNSUPPORTED")
 NOT_CONVERTED = "—"
 # A target cell for a type the conversion keeps as the source spells it (a domain).
-KEPT = "As on the source"
+KEPT = ("As on the source", "소스와 같음", "ソースと同じ")
 
 # en phrase -> prerequisites_postgres reason code (None = carried like Full Load).
 CDC_PHRASES = {
@@ -377,7 +377,7 @@ def test_row_matches_the_code(row: Row) -> None:
     note_rules = frozenset(t for t, _ in _tokens(row.note) if _RULE_TOKEN_RE.match(t))
     assert note_rules <= KNOWN_RULE_IDS, (row.label, note_rules - KNOWN_RULE_IDS)
     not_converted = row.target.strip() == NOT_CONVERTED
-    kept = row.target.strip() == KEPT
+    kept = row.target.strip() in KEPT
     want_types = [t for t, _ in _tokens(row.target)]
     want_check = "CHECK" in row.target
     if not_converted:
@@ -391,7 +391,7 @@ def test_row_matches_the_code(row: Row) -> None:
         where = f"{probe.spelling} {dict(probe.kwargs) or ''}".strip()
         if kept:
             if got.type_sql != _norm(probe.spelling):
-                problems.append(f"{where}: emitted {got.type_sql!r}, doc says {KEPT!r}")
+                problems.append(f"{where}: emitted {got.type_sql!r}, doc says {row.target!r}")
             if got.check:
                 problems.append(f"{where}: CHECK emitted, doc says none")
         elif not not_converted:
@@ -489,13 +489,20 @@ def test_every_type_the_converter_knows_has_a_row() -> None:
     assert not missing, sorted(missing)
 
 
+def _target_facts(row: Row) -> tuple:
+    """What a target cell says in any language: its types, a CHECK, and whether the column is
+    not converted or kept as it is. The words around them are translated."""
+    cell = row.target.strip()
+    return tuple(_tokens(cell)), "CHECK" in cell, cell == NOT_CONVERTED, cell in KEPT
+
+
 def test_every_language_has_the_same_rows() -> None:
     """ko and ja carry the en tables row for row: same source types, Aurora DSQL types and
     classifications (only the notes and the CDC phrases are translated)."""
     by_language: "dict[str, list]" = {}
     for row in ROWS:
         by_language.setdefault(row.doc.parent.name, []).append(
-            (row.engine, row.key, row.target.strip(), row.classification.strip()))
+            (row.engine, row.key, _target_facts(row), row.classification.strip()))
     assert set(by_language) == {"en", "ko", "ja"}, sorted(by_language)
     for language in ("ko", "ja"):
         assert by_language[language] == by_language["en"], language

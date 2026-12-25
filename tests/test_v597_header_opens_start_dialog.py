@@ -226,10 +226,10 @@ def test_on_a_stack_that_has_streamed_the_cdc_only_route_redeploys_first(
 
 
 _REDEPLOY_FIRST = {
-    "en": "On a CDC stack that has streamed, **Delete CDC infrastructure** and deploy it again first.",
-    "ko": "스트리밍한 적이 있는 CDC 스택이면 먼저 **Delete CDC infrastructure** 후 다시 배포하세요.",
-    "ja": "ストリーミングしたことのある CDC スタックでは、先に **Delete CDC infrastructure** して"
-          "再デプロイしてください。",
+    "en": "If the CDC stack has streamed, delete the CDC infrastructure and deploy it again first.",
+    "ko": "CDC 스택이 스트리밍한 적이 있으면 먼저 CDC 인프라를 삭제하고 다시 배포합니다.",
+    "ja": "CDC スタックがストリーミングしたことがある場合は、先に CDC インフラを削除して、もう一度"
+          "デプロイします。",
 }
 
 

@@ -327,17 +327,10 @@ def test_without_the_bundled_template_only_a_stack_that_declares_it_gets_it() ->
 
 _DOC_HEADLINE = {
     "en": (
-        "**A CDC stack first started by version 0.1.580 or earlier also captures each table "
-        "whose name differs from a selected one only in letter case.**"
+        'Letter case and 0.1.580 or earlier'
     ),
-    "ko": (
-        "**버전 0.1.580 이하가 처음 시작한 CDC 스택은 선택한 테이블과 이름이 대소문자만 다른 "
-        "테이블도 캡처함.**"
-    ),
-    "ja": (
-        "**バージョン 0.1.580 以前が最初に開始した CDC スタックは、選択したテーブルと名前が"
-        "大文字小文字だけ異なるテーブルもキャプチャします。**"
-    ),
+    "ko": "대소문자와 0.1.580 이하",
+    "ja": "大文字と小文字の区別と 0.1.580 以前",
 }
 
 

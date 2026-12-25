@@ -922,9 +922,9 @@ def test_a_hash_index_over_a_network_type_is_advice_at_evaluation_as_at_conversi
 @pytest.mark.parametrize(
     ("lang", "update", "delete"),
     [
-        ("en", "an update inserts a second copy of it", "a delete leaves it in place"),
-        ("ko", "CDC의 업데이트는 같은 행을 하나 더 만들고", "삭제는 그 행을 그대로 남깁니다"),
-        ("ja", "CDC の更新では同じ行がもう 1 行でき", "削除ではその行が残ったままになります"),
+        ("en", "an update inserts a second copy of the row", "a delete leaves the row in place"),
+        ("ko", "update가 같은 행을 하나 더 만들고", "delete는 행을 지우지 못합니다"),
+        ("ja", "更新では同じ行がもう 1 行挿入され", "削除では行が残ったままになります"),
     ],
 )
 def test_the_manual_says_a_text_inet_key_duplicates_on_a_cdc_update(
@@ -940,6 +940,11 @@ def test_the_manual_says_a_text_inet_key_duplicates_on_a_cdc_update(
         "02-evaluation-and-schema-conversion.md")
     (row,) = [line for line in page.read_text(encoding="utf-8").splitlines()
               if line.startswith("| `inet`, `cidr`, `macaddr`, `macaddr8` |")]
+    heading = {"en": "##### Network addresses with CDC\n", "ko": "##### CDC를 쓸 때의 네트워크 주소\n",
+               "ja": "##### CDC でのネットワークアドレス\n"}.get(lang)
+    if heading:  # the page keeps this under its own heading, not in the row
+        row = page.read_text(encoding="utf-8").split(heading, 1)[1].split("\n#", 1)[0]
+        row = " ".join(row.split())
     assert update in row and delete in row, row
     assert "0.1.591" in row, row  # a key an earlier version created as text: recreate it
 

@@ -465,9 +465,9 @@ def test_the_unsupported_type_finding_says_cdc_cannot_carry_a_vector_either() ->
 
 _MANUAL = _ROOT / "docs" / "manual"
 _LIMIT_HEAD = {
-    "en": "**PostgreSQL: CDC does not carry most extension types.**",
-    "ko": "**PostgreSQL: CDC는 대부분의 확장 타입을 옮기지 못함.**",
-    "ja": "**PostgreSQL: CDC はほとんどの拡張機能の型を運びません。**",
+    "en": '#### Extension types CDC does not carry',
+    "ko": "#### CDC가 옮기지 못하는 확장 타입",
+    "ja": "#### CDC が対応していない拡張機能の型",
 }
 
 

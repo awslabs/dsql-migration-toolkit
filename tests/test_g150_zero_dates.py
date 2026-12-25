@@ -781,9 +781,9 @@ def test_the_limitations_chapter_states_the_mapping_and_the_cdc_stop(language: s
 
 
 _CDC_STOPS_AT_AN_INVALID_DAY = {
-    "en": "at which CDC stops instead",
-    "ko": "CDC는 대신 그런 값에서 멈춥니다",
-    "ja": "CDC はその代わりにそうした値で停止します",
+    "en": "CDC stops at such a value",
+    "ko": "CDC는 그런 값에서 멈춥니다",
+    "ja": "CDC は、このような値で停止します",
 }
 
 

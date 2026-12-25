@@ -12,7 +12,7 @@ _言語: [English](REFERENCE.md) | [한국어](REFERENCE.ko.md) | **日本語**_
 - [運用者ユーザーの作成 (Cognito) — Cognito を有効にした場合のみ](#運用者ユーザーの作成-cognito--cognito-を有効にした場合のみ)
 - [検証](#検証)
 - [手動での更新、残るもの、ロールバック](#手動での更新残るものロールバック)
-- [AI 支援変換の有効化 (オプション)](#ai-支援変換の有効化-オプション)
+- [AI アシスト変換の有効化 (オプション)](#ai-アシスト変換の有効化-オプション)
 - [すべてを手動で削除する](#すべてを手動で削除する)
 - [単一 EC2 ホスト](#単一-ec2-ホスト)
 - [使用する AWS サービス](#使用する-aws-サービス)
@@ -267,7 +267,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     # SourceSecretArn=...   # オプション — 既存のソースシークレットを再利用する場合のみ
 ```
 
-AI 関連の 3 行は [AI アシスト](#ai-支援変換の有効化-オプション) を有効にします。モデルも AWS アカウントで 1 回
+AI 関連の 3 行は [AI アシスト](#ai-アシスト変換の有効化-オプション) を有効にします。モデルも AWS アカウントで 1 回
 有効化する必要があります。使わない場合は 3 行を外してください。
 
 外部アクセス + Cognito ログインを使う場合は、`--parameter-overrides` に
@@ -562,7 +562,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > 再デプロイするよう案内します: そうしないでください。CDC インフラを削除すると、
 > ストリームが到達した位置が失われます。代わりにこのバージョン以降を実行してください。
 
-## AI 支援変換の有効化 (オプション)
+## AI アシスト変換の有効化 (オプション)
 
 AI アシストは opt-in であり、`bedrock:InvokeModel` と `bedrock:InvokeModelWithResponseStream` を **`anthropic.`
 プロバイダーにスコープを限定して** 付与します。初回のデプロイでも、その後でも、次のように有効にします。

@@ -691,11 +691,11 @@ def _manual_section(name: str, number: str) -> str:
 
 
 def test_each_section_the_bullet_names_holds_its_change() -> None:
-    assert "also name the triggers each dropped table loses" in _manual(
+    assert "lists those triggers, with the `CREATE TRIGGER` of each to copy" in _manual(
         "02-evaluation-and-schema-conversion.md"
     )
-    assert "**Triggers on the target tables.**" in _manual_section("03-full-load.md", "3.4")
-    assert "the page header's **Re-run migration** starts nothing" in _manual_section(
+    assert "### Triggers on the target tables" in _manual_section("03-full-load.md", "3.4")
+    assert "**Re-run migration** in the page header" in _manual_section(
         "03-full-load.md", "3.5"
     )
     assert "Start CDC's dialog warns about each enabled trigger" in _manual_section(
@@ -705,7 +705,7 @@ def test_each_section_the_bullet_names_holds_its_change() -> None:
         "05-validation.md", "5.4"
     )
     assert "**Check Aurora DSQL**" in _manual_section("10-conclusion.md", "10.3")
-    assert "The page header's **Start migration** / **Re-run migration** also goes" in (
+    assert "**Start migration** or **Re-run migration** button in the page header" in (
         _manual_section("13-excluding-tables-and-columns.md", "13.6")
     )
 

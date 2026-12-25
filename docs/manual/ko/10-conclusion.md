@@ -1,233 +1,300 @@
 # 10. 결론
 
+[사용자 매뉴얼](README.md) › 10. 결론
+
 _언어: [English](../en/10-conclusion.md) | **한국어** | [日本語](../ja/10-conclusion.md)_
 
-> **이전:** [9. Query Converter와 AI DBA](09-query-validation.md)
+이 장에서는 마이그레이션 유형을 고르고, 전체 과정을 한눈에 봅니다. 애플리케이션을 Aurora DSQL로 전환하는 날에
+따라 할 순서도 여기에 있습니다.
 
-이제 전체 여정을 살펴보았습니다: 연결, 계획, **평가(Evaluation)**, **스키마 변환(Schema
-Conversion)**, **Full Load**, 선택적 **CDC**, **검증(Validation)**, 그리고 **전환(Cut over)**. 이
-장은 이 모두를 하나로 엮습니다 — 어떤 경로를 고를지, 권장하는 전체(end-to-end) 흐름, 전환 런북,
-그리고 다음 단계.
+**이 페이지의 내용**
 
----
+- [10.1 어떤 경로가 필요한가?](#101-어떤-경로가-필요한가)
+- [10.2 권장하는 전체 흐름](#102-권장하는-전체-흐름)
+- [10.3 Cut over: 애플리케이션을 DSQL로 전환](#103-cut-over-애플리케이션을-dsql로-전환)
+- [10.4 도구가 따르는 원칙 (그래서 판정을 신뢰할 수 있음)](#104-도구가-따르는-원칙-그래서-판정을-신뢰할-수-있음)
+- [10.5 다음 단계](#105-다음-단계)
 
 ## 10.1 어떤 경로가 필요한가?
 
-| 상황 | 사용 |
-|---|---|
-| 일회성 마이그레이션; 짧은 점검 동결 허용 | **Full Load만**(스트리밍 인프라 없음, 지속 비용 없음). |
-| 대규모/지속적; **거의 무중단** 전환 필요 | **Full Load + CDC**(무손실 핸드오프로 전환 시점까지 DSQL을 라이브 유지). |
-| 타깃이 이미 적재되어 있음; 스트리밍만 연결/재개 | **CDC only**(이미 적재된 타깃에 스트리밍만 연결 — 예: 이전 워터마크부터 CDC 재개, 또는 외부에서 적재된 타깃에 반영 — 새 Full Load 없이). |
+적재와 검증이 끝날 때까지 애플리케이션이 쓰기를 멈출 수 있다면 **Full load only**를 쓰세요. 더 단순하고
+비용도 적게 듭니다. 쓰기를 잠깐만 멈출 수 있을 때만 CDC를 쓰세요. 다음 표에서 마이그레이션 유형을 비교합니다.
 
-**PostgreSQL**에서는 무손실 핸드오프를 적재 *이전에* 선택해야 합니다. WAL을 보관하는 복제 슬롯은
-과거 위치에 만들 수 없으므로, **Full Load + CDC**를 선택하면 도구가 스냅샷 시점에 슬롯을 만듭니다.
-**Full Load만** 실행한 뒤에는 그 선택지가 사라지고, 나중에 CDC를 시작하면 캡처 대상 테이블을 모두
-다시 스냅샷합니다 — 여전히 무손실이지만 소스를 한 번 더 읽고 모든 행이 MSK를 통과합니다(커넥터를
-전에 시작한 CDC 스택에서는 대신 Start CDC가 그 스택 자체의 슬롯에서 이어 가되, 그 스택의 소스
-커넥터가 스트리밍하지 않았다면 Debezium이 먼저 선택한 모든 테이블을 스냅샷합니다: 싱크가 적용하지
-않은 변경을 CDC 토픽이 아직 보존하는 동안만 빈틈이 없음). MySQL은 소비자가 없어도 바이너리 로그가
-히스토리를 보관하므로, 스트리밍한 적 없는 CDC 스택에서는 나중에 CDC를 시작해도 재읽기 없이
-워터마크부터 시작합니다. 스트리밍한 적 있는 스택에서는 Start CDC가 그 더 새 시작 지점을 거부하므로,
-마이그레이션 유형을 CDC only로 바꾼 뒤 그 CDC 단계에서 Delete CDC infrastructure 후 다시 배포하고
-Start CDC 하세요(Full load only에는 CDC 단계가 없습니다.
-[3장 §3.5](03-full-load.md#35-워터마크--cdc로의-다리)). 어느 쪽이든 CDC는 워터마크에서 시작해 그
-뒤의 변경만 가져오므로, 그 Full load only 실행이 앞선 적재가 타깃에 남긴 행에 append했다면 먼저
-**Drop & reload**로 Re-run Full Load 하세요. `gtid_mode=ON`이 아닌 소스에서 그 워터마크는 진행 중인
-commit을 기다리지 않고 기록한 binlog 위치입니다: CDC가 따라잡은 뒤 CHECKSUM 모드로 검증하거나,
-정확한 시작 지점이 필요하면 Full Load를 Full load + CDC로 다시
-실행하세요([3장 §3.5](03-full-load.md#35-워터마크--cdc로의-다리)).
+| 마이그레이션 유형 | 이럴 때 사용 | 쓰기를 멈추는 시간 | 추가 인프라 |
+|---|---|---|---|
+| **Full load only** | 점검 시간을 확보할 수 있을 때 | 적재와 검증 전체 | 없음 |
+| **Full load + CDC** | 데이터베이스가 크거나, 애플리케이션을 잠깐만 멈출 수 있을 때 | 마지막 변경 반영, 최종 확인, 전환 | Amazon MSK와 MSK Connect. 삭제할 때까지 비용이 듭니다. |
+| **CDC only** | 타깃에 이미 데이터가 적재되어 있고, CDC를 시작하거나 재개해야 할 때 | Full load + CDC와 같음 | Full load + CDC와 같음 |
 
-CDC는 실제로 움직이는 구성 요소(MSK, MSK Connect, 싱크 커넥터)와 **배포된 동안 계속 발생하는
-비용**을 더합니다. 지속적인 복제가 정말 필요할 때만 사용하세요. 그렇지 않으면 Full Load만으로도 더
-단순하고 저렴합니다.
+**적재하기 전에 정하세요.** CDC가 필요할 수도 있다면 처음부터 **Full load + CDC**를 선택하세요. Full load
+only로 실행한 뒤에도 CDC를 시작할 수 있지만, 다음과 같은 대가가 있습니다.
 
----
+- **PostgreSQL:** 새 CDC 스택에서는 CDC가 선택한 모든 테이블을 처음부터 다시 복사합니다.
+- **MySQL:** CDC는 Full Load가 기록한 지점에서 시작합니다. `gtid_mode`가 `ON`이 아니면 이 지점이 정확하지
+  않습니다. CDC 스택이 이미 스트리밍한 적이 있다면 스택을 삭제하고 다시 배포해야 합니다.
 
-## 10.2 권장 end-to-end 흐름
+순서는 [Full load only 실행 후에 CDC 시작하기](04-cdc-and-dsql-constraints.md#full-load-only-실행-후에-cdc-시작하기)를
+보세요.
 
-1. **Connect** — 소스(읽기 전용)와 타깃(DSQL, IAM 토큰)에 연결.
-2. **Evaluation** — 호환성 리포트를 읽습니다. 모든 **UNSUPPORTED** 항목(PK 없음, 스케줄 이벤트,
-   DSQL에 대응이 없는 PostgreSQL 타입)을 해결하고 각 **MANUAL** 항목(직접 다시 만들 트리거와 루틴,
-   공간 타입, FULLTEXT/SPATIAL 인덱스, 대소문자 무시 collation, `ENUM`/`SET`, 크기부터 점검할 초대형 LOB·JSON 컬럼 등)을
-   결정하세요. 트리거는 데이터 적재가 끝난 뒤에, CDC 마이그레이션이라면 cut over 시점에 만듭니다.
-   *건너뛰지 마세요* — "적재가 영문도 모른 채 실패했다"를 "그 객체는 변경이 필요하다는
-   걸 알고 있었다"로 바꿔 주는 단계입니다. 또한 캐스케이딩 외래 키가 CDC에 어떤 영향을 주는지도
-   여기서 알게 됩니다: 캐스케이딩 외래 키는 바이너리 로그에 남지 않아 CDC가 복제하지 못하므로,
-   소스가 캐스케이드한 행이 타깃에 고아로 남으면 cut over 시점에 그 외래 키에 대한 Aurora DSQL의
-   검증이 실패하고, 고칠 때까지 cut over를 붙잡습니다(Validation의 고아 검사도 이를 보고함).
-3. **Schema Conversion** — 소스 vs 변환 DDL을 검토하고 DSQL에 적용.
-4. **Data Migration** — 리포트로 상황을 파악한 뒤 마이그레이션 타입(**Full Load만**, **CDC only**,
-   또는 **Full Load + CDC**)을 선택합니다. 사전 점검을 실행하고 나면 **Full Load**가 행을 벌크
-   복사하고 워터마크를 캡처합니다(에러 로그를 확인하세요: 격리(quarantine)된 행은 예상된 것(예:
-   초대형 값)이거나 조치가 필요한 것입니다). CDC 타입이면 적재를 시작하기 **전에** Prerequisites
-   하위 단계에서 스트리밍 인프라를 배포하세요 — 약 15~20분의 생성이 스냅샷과 겹쳐서 진행됩니다. 그
-   다음 그 워터마크부터 **CDC**를 시작해 타깃이 수렴해 가는 과정을 지켜보세요.
-5. **Validation** — 행 수 + 체크섬을 실행합니다(전환 전 + 대조 실행). 모든 차이가 설명될
-   때만(드리프트, 의도된 격리, 아직 수렴하지 않은 CDC) 판정이 **MATCH**가 됩니다. CDC
-   마이그레이션이면 dead-letter 처리된 CDC 변경이 있는 테이블은 자동으로 CHECKSUM으로도 비교됩니다.
-6. **Cut over** — Validation이 깨끗한 MATCH가 되면(CDC이면
-   [§5.5](05-validation.md#55-cdc-dead-letter와-컷오버)의 dead-letter 확인과
-   [§5.7](05-validation.md#57-소스-스키마-변경과-컷오버)의 소스 스키마 재확인까지 해소되면)
-   애플리케이션을 DSQL로 전환합니다. 도구가 대신 수행해 주지 않는 유일한 단계이며, 경로에 맞춘
-   런북(아래 §10.3)을 따르세요.
+## 10.2 권장하는 전체 흐름
 
----
+1. **Connect.** 소스와 Aurora DSQL 클러스터를 입력합니다([§1.5](01-setup.md#15-소스와-타깃-연결)).
+2. **Evaluation.** 무엇이든 적재하기 전에 리포트를
+   읽습니다([§2.1](02-evaluation-and-schema-conversion.md#21-evaluation--호환성-평가)).
+   - 모든 **Unsupported** 항목(예: 기본 키가 없는 테이블)을 해결합니다.
+   - 모든 **Review needed** 항목(예: 트리거, 공간 컬럼, 큰 LOB/JSON 컬럼)을 어떻게 할지 결정합니다.
+   - MySQL에서 CDC를 쓴다면 cascade가 있는 외래 키를 찾아보세요. CDC는 cascade가 바꾼 행을 알 수 없으므로,
+     Aurora DSQL에 고아 행이 남을 수 있습니다.
+3. **Schema Conversion.** 변환된 정의를 검토하고
+   적용합니다([§2.2](02-evaluation-and-schema-conversion.md#22-schema-conversion--dsql-ddl-생성적용)).
+4. **Data Migration.**
+   1. 마이그레이션 유형을 고르고 사전 점검을 실행합니다.
+   2. CDC를 쓴다면 이때 CDC 인프라를 배포합니다. 보통 5분쯤 걸리지만 20분까지 잡아 두세요. 그동안 Full Load를
+      함께 실행할 수 있습니다.
+   3. **Full Load**를 실행한 다음, 격리(quarantine)된 행의 목록을 읽습니다. Aurora DSQL이 거부한
+      행입니다([3장](03-full-load.md)).
+   4. CDC를 쓴다면 **Start CDC**를 선택하고, 타깃이 소스를 따라잡을 때까지
+      기다립니다([4장](04-cdc-and-dsql-constraints.md)).
+5. **Validation.** **Row count + checksum**으로 양쪽을 비교합니다. 판정이 일치로 나오거나, 적재가 이미 보고한
+   행만 빠져 있을 때까지 차이를 하나씩 조사합니다([5장](05-validation.md)).
+6. **Cut over.** 다음 절의 순서를 따릅니다.
 
 ## 10.3 Cut over: 애플리케이션을 DSQL로 전환
 
-"Cut over"는 마지막 워크플로 단계이자, 애플리케이션이 소스 데이터베이스 사용을 멈추고 Aurora
-DSQL을 쓰기 시작하는 순간입니다. 도구가 대신 수행해 주지 **않는** 유일한 단계입니다 — 도구는
-타깃이 정확함을 증명하고 무손실 복제 스트림을 제공하지만, 애플리케이션을 *언제* 어떻게 전환할지는
-사용자만 내릴 수 있는 운영상의 결정입니다. Validation이 깨끗한 MATCH가 되면(CDC이면
-[§5.5](05-validation.md#55-cdc-dead-letter와-컷오버)의 dead-letter 확인과
-[§5.7](05-validation.md#57-소스-스키마-변경과-컷오버)의 소스 스키마 재확인까지 해소되면) UI의 **Cut
-over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 경로별 안내입니다.
+Cut over는 애플리케이션이 소스 사용을 멈추고 Aurora DSQL을 쓰기 시작하는 순간입니다. 도구는 **Cut over**
+화면에서 순서를 보여 주지만, 애플리케이션은 직접 전환해야 합니다.
 
-### Full load only (짧은 점검 동결)
+이 순서는 Validation 결과가 일치해야 나옵니다. 일치하지 않더라도, 차이가 모두 적재가 보고한 행이고 그 차이를
+받아들이기로 했다면 나옵니다. CDC 마이그레이션이라면 [dead letter](05-validation.md#55-cdc-dead-letter와-cut-over),
+[재키잉된 PostgreSQL 테이블](05-validation.md#56-재키잉된-postgresql-테이블과-cut-over),
+[소스 스키마 변경](05-validation.md#57-소스-스키마-변경과-cut-over) 확인도 모두 통과해야 합니다.
 
-짧은 쓰기 동결이 허용될 때 사용합니다. 스트리밍이 없으므로 동결은 적재 + 검증에 걸리는 시간만큼
-지속됩니다.
+이 절은 다음과 같이 구성되어 있습니다.
 
-1. **소스 쓰기 동결** — 애플리케이션을 점검/읽기 전용 모드로 두어 소스에 새 행이 쓰이지 않게
-   합니다. (도구는 소스를 읽기 전용으로 유지하며, 쓰기를 멈춰야 하는 건 *애플리케이션*입니다.)
-2. **스냅샷 이후 소스에 쓰기가 있었다면 "Drop & reload"로 Full Load 재실행** — 기본값 *Append*는
-   빠진 행만 채우고 그 뒤의 UPDATE/DELETE는 적용하지 않습니다 — 그다음 CHECKSUM으로 검증. 다시
-   적재하면 테이블의 외래 키도 함께 사라지므로, Data Migration 단계(또는 Cut over)에서 **Apply
-   foreign keys**를 다시 클릭하세요 — 각 키가 바로 추가되어 모든 신규 쓰기를 강제하고, 이미 적재된
-   행은 Aurora DSQL이 백그라운드에서 검증합니다. 다시 적재하면 테이블의 트리거도 함께 사라지며,
-   실행을 확인하는 대화 상자가 사라지는 트리거를 `CREATE TRIGGER`와 함께 보여 줍니다: 다시 적재한
-   뒤 그 트리거를 다시 만드세요.
-3. **Validation** — 깨끗한 **MATCH** 확인(go/no-go 게이트). PostgreSQL 소스라면 어떤 컬럼도 소유하지
-   않는 시퀀스(Evaluation의 `PG_STANDALONE_SEQUENCE`)는 이제 직접 소스의 최종 값 다음으로 옮겨야
-   합니다: Cut over 단계가 *Before you repoint: move standalone sequences past the source* 아래에
-   각각을, 소스에서 실행할 읽기(`SELECT last_value, is_called FROM <seq>`)와 그 읽기가 돌려준 두
-   값으로 Aurora DSQL에서 실행할 문장(`SELECT setval('<seq>', <last_value>, <is_called>)`)과 함께
-   나열합니다.
-4. **애플리케이션을 DSQL 엔드포인트로 전환**(PostgreSQL 와이어, IAM 토큰 인증 — 비밀번호 없음). 핵심
-   읽기/쓰기 경로 스모크 테스트.
-   - **애플리케이션을 전환하기 전에 트리거를 만드세요.** 도구는 트리거도 루틴도 마이그레이션하지
-     않습니다. Cut over 단계가 Evaluation이 찾은 것을 하나하나 *Before you repoint: re-create
-     triggers and routines* 아래에 함수와 프로시저부터 등급과 Evaluation의 권고와 함께 나열하니,
-     적재가 끝난 지금 Aurora DSQL에 트리거를 만드세요(2단계의 다시 적재로 사라진 트리거도 함께).
-     애플리케이션이 호출하는 함수와 프로시저도 만드세요(루틴은 그것을 호출하는 쪽보다 먼저라면
-     언제든, 트리거의 함수는 그 트리거보다 먼저). **Check Aurora DSQL**은 Aurora DSQL의 카탈로그를
-     읽기만 하고 아무것도 바꾸지 않습니다. 적재를 위해 직접 만든 트리거를 비활성화했을 수 있으므로,
-     Evaluation이 트리거를 찾지 못했을 때에도 표시됩니다. 그중 어떤 것이 같은
-     이름으로 있는지(다른 이름으로 다시 만든 것은 *not found under this name*으로 표시하고, 찾을 수
-     있도록 목록에 없는 이름의 트리거나 루틴을 그 아래에 보여 줍니다), 어떤 트리거가 비활성화되어 있는지를 각각의
-     `ALTER TABLE … ENABLE TRIGGER …`와 함께 알려 주며, Full Load 대화 상자의 경고를 보고 비활성화한
-     트리거도 포함합니다. 적재를 위해 비활성화한 트리거마다 그 구문을 실행하세요. 소스에서 비활성화되었거나
-     replica 전용인 PostgreSQL 트리거는 따로 나열되고 `ENABLE TRIGGER`가 나오지 않습니다. 만들지
-     않거나 비활성화된 채로 두세요.
-   - **세션 시간대를 설정하세요.** Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 *Before you
-     repoint: set the session time zone*이 애플리케이션이 새 Aurora DSQL 연결마다 실행할
-     구문(`SET TIME ZONE 'Asia/Seoul'`)을 보여 주고, Evaluation이 시간대를 판별하지 못했다면
-     애플리케이션 세션이 쓰는 시간대로 `SET TIME ZONE`을 실행하라고 하고, 변환이 기본값을
-     `(now() AT TIME ZONE 'UTC')`로 썼다면 Aurora DSQL에서 그 기본값을 그 시간대로 바꾸는
-     방법(적재된 행을 그대로 두는 `ALTER TABLE … ALTER COLUMN … SET DEFAULT`)도 알려 줍니다.
-5. **동결 해제** — 애플리케이션이 DSQL에서 라이브.
+- [Cut over 당일 전에 준비할 것](#cut-over-당일-전에-준비할-것)
+- [Full load only (짧은 점검 시간)](#full-load-only-짧은-점검-시간)
+- [Full load + CDC (거의 무중단)](#full-load--cdc-거의-무중단)
+- [애플리케이션을 전환하기 전에 Aurora DSQL 준비하기](#애플리케이션을-전환하기-전에-aurora-dsql-준비하기): 두
+  순서에 공통으로 들어 있는 단계의 자세한 내용
+- [롤백에 대비해 소스 보존하기](#롤백에-대비해-소스-보존하기)
+
+### Cut over 당일 전에 준비할 것
+
+- **어떤 상황이면 롤백할지**, 그리고 누가 결정할지 정합니다. [롤백에 대비해 소스 보존하기](#롤백에-대비해-소스-보존하기)를 보세요.
+- Aurora DSQL 클러스터의 **특정 시점 복구를 켭니다.** 기본적으로 꺼져 있습니다.
+- **새 데이터를 가지고 Aurora나 RDS로 돌아갈 수 있게 하려면** 며칠 전에 dsql-fallback-replicator를
+  준비합니다. [Aurora DSQL에 쓴 데이터를 가지고 돌아가기](#aurora-dsql에-쓴-데이터를-가지고-돌아가기)를 보세요.
+- 애플리케이션에 필요한 **트리거, 함수, 프로시저를 다시 작성**하고 테스트합니다.
+- **애플리케이션을 Aurora DSQL에서 테스트합니다.** IAM 토큰 로그인과, 트랜잭션이 `40001`로 실패했을 때의
+  재시도를 확인하세요.
+
+### Full load only (짧은 점검 시간)
+
+**Full Load 후에 cut over하려면**
+
+1. **소스의 쓰기를 멈춥니다.** 애플리케이션을 점검 모드나 읽기 전용 모드로 둡니다.
+2. **적재한 뒤에 소스가 바뀌었다면 다시 적재합니다.** **Re-run Full Load**를 선택하고 **Drop & reload**를
+   고릅니다. 기본값인 *Append*는 빠진 행만 추가하고, update와 delete는 반영하지 않습니다. 다시 적재하면
+   테이블의 외래 키와 트리거도 삭제되므로 4단계에서 둘 다 다시 만드세요. 대화 상자가 삭제될 트리거를
+   `CREATE TRIGGER` 문과 함께 보여 줍니다.
+3. **검증합니다.** **Row count + checksum**을 사용하고, 일치할 때만 계속합니다.
+4. **Aurora DSQL을 준비합니다.** **Cut over** 화면에 나온 항목을 모두
+   처리합니다([자세한 내용](#애플리케이션을-전환하기-전에-aurora-dsql-준비하기)).
+5. **애플리케이션을 Aurora DSQL 엔드포인트에 연결합니다.** 가장 중요한 읽기와 쓰기를 테스트합니다.
+6. **점검 모드를 끝냅니다.** 이제 애플리케이션이 Aurora DSQL에서 실행됩니다. 소스는 읽기 전용으로 둡니다.
+7. **I've cut over to DSQL**을 선택합니다.
 
 ### Full load + CDC (거의 무중단)
 
-애플리케이션이 소스에 계속 쓰는 동안 CDC가 DSQL을 수렴시켜 주므로, 동결은 마지막 잔여 변경분
-소진(drain) + 스모크 테스트만큼으로 줄어듭니다.
+**CDC를 쓰면서 cut over하려면**
 
-1. **CDC 따라잡기 대기** — 복제 지연(lag)이 0에 가까워질 때까지.
-2. **소스 쓰기 동결**(잠시 읽기 전용 / 점검 모드).
-3. **마지막 소진(drain) 대기** — CDC가 아직 처리 중인(in-flight) 마지막 변경까지 적용해 지연이 다시
-   0이 되고, 소스의 마지막 쓰기 후 최소 5분이 지나도록 합니다: 고유 인덱스를 기다리는 변경은
-   적용되거나 dead-letter 처리되기 전까지 그만큼 보류되고, 그 지연이 나타나기까지 1~2분 걸릴 수
-   있습니다. 이제 소스와 DSQL이 같은 행을 가집니다.
-4. **Validation 재실행**으로 최종 go/no-go 판단을 하고, 깨끗한 MATCH일 때만 전환합니다. dead-letter
-   처리된 CDC 변경이 있는 테이블은 자동으로 CHECKSUM으로 비교되며, Cut over는 열리기 전에
-   dead-letter queue([§5.5](05-validation.md#55-cdc-dead-letter와-컷오버)), 소스에서 캡처 중인
-   테이블의 정의([§5.7](05-validation.md#57-소스-스키마-변경과-컷오버)), 그리고 재키잉된 테이블이
-   있는 PostgreSQL 소스에서는 그 테이블들의 REPLICA
-   IDENTITY([§5.6](05-validation.md#56-재키잉된-postgresql-테이블과-컷오버))를 다시 읽습니다.
-   - **identity 시퀀스는 자동으로 전진합니다.** 최종 검증과 Cut over의 *Sync identity sequences*
-     동작은 마이그레이션이 적재한 모든 identity / `AUTO_INCREMENT` 키의 **시퀀스를 CDC가 전달한 행들
-     이후로 전진**시키므로, 전환 후 앱의 첫 insert가 마이그레이션된 id와 충돌(`23505`)하지 않습니다.
-     이 동작이 닿지 못한 마이그레이션 identity 테이블은 빨간 알림에 이름이 표시되며(다시
-     실행하세요), 완료로 표시되지 않습니다.
-   - **어떤 컬럼도 소유하지 않는 PostgreSQL 시퀀스는 직접 옮겨야 합니다.** Evaluation이 각각을
-     나열하고(`PG_STANDALONE_SEQUENCE`), Cut over 단계가 *Before you repoint: move standalone
-     sequences past the source* 아래에 각각을, 위 Full Load only의 3단계와 같이 소스에서 실행할
-     읽기와 Aurora DSQL에서 실행할 `setval` 문과 함께 보여 줍니다. 활동 로그의 승인 줄은 직접
-     처리하도록 남겨진 시퀀스 수를 기록합니다.
-5. **외래 키를 적용한 뒤 애플리케이션을 DSQL 엔드포인트로 전환** + 스모크 테스트. Cut over에서
-   드레인 확인 체크박스를 선택하고 **Apply foreign keys**를 클릭합니다: 각 키가 바로(`NOT VALID`, 몇
-   초) 추가되어 그때부터 모든 신규 쓰기를 강제하고, 이미 적재된 행은 Aurora DSQL이 백그라운드에서
-   검증하며, 이 단계는 검증된 키 수와 실패한 키의 상세·키를 깨는 행·**Validate again**을 보여
-   줍니다.
-   - **I've cut over**는 그 검사가 아니라 키가 자리를 잡을 때까지만 기다립니다 — 다만 MySQL 소스에서
-     `ON DELETE` / `ON UPDATE` 동작이 있는 키나 MySQL이 더 느슨하게 맞추는 텍스트 컬럼의
-     키(대소문자를 구분하지 않는 collation, 또는 `VARCHAR`의 `utf8mb4_bin` 같은 PAD SPACE
-     collation)처럼 CDC가 고아를 남길 수 있는 키는, 검증될 때까지 또는 그 검사 없이 cut over하기로
-     선택할 때까지 Finish가 기다립니다.
-   - CDC를 시작하거나 다시 시작하면 마지막 적용 결과가 지워지며(스트림에는 키가 없어야 함) Start
-     CDC의 **Remove foreign keys**도 마찬가지이므로, 최종 드레인 뒤에 키를 다시 적용하세요. 자리를
-     잡지 않은 키와 검증되지 않은 키는 서로 다른 두 보류이고 각각 따로 선택합니다.
-   - **애플리케이션을 전환하기 전에 트리거를 다시 만드세요.** 도구는 트리거도 루틴도
-     마이그레이션하지 않습니다. Cut over 단계가 *Before you repoint: re-create triggers and
-     routines* 아래에 나열하는 트리거를(위 Full Load only의 4단계와 같이) 최종 드레인 뒤에 Aurora
-     DSQL에 직접 만들거나, 비활성화한 채 만들어 둔 트리거와 Full Load나 Start CDC 대화 상자의
-     경고를 보고 비활성화한 트리거를 활성화하세요(`ENABLE TRIGGER`,
-     [§4.4](04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식)).
-     CDC가 쓰는 동안 트리거가 있으면 복사된 행에 이미 담긴 일을 한 번 더 합니다. 애플리케이션이
-     호출하는 함수와 프로시저도 만드세요(루틴은 그것을 호출하는 쪽보다 먼저라면 언제든, 트리거의
-     함수는 그 트리거보다 먼저). **Check Aurora DSQL**은 위 Full Load only의 4단계와 같이 동작합니다.
-   - **세션 시간대를 설정하세요.** Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 *Before you
-     repoint: set the session time zone*이 애플리케이션이 새 Aurora DSQL 연결마다 실행할
-     구문(`SET TIME ZONE 'Asia/Seoul'`)을 보여 주고, Evaluation이 시간대를 판별하지 못했다면
-     애플리케이션 세션이 쓰는 시간대로 `SET TIME ZONE`을 실행하라고 하고, 변환이 기본값을
-     `(now() AT TIME ZONE 'UTC')`로 썼다면 Aurora DSQL에서 그 기본값을 그 시간대로 바꾸는
-     방법(적재된 행을 그대로 두는 `ALTER TABLE … ALTER COLUMN … SET DEFAULT`)도 알려 줍니다.
-6. **CDC 파이프라인은 맨 마지막에 제거** — **Start over(우상단)** → *Delete all CDC
-   infrastructure*를 클릭합니다. 복제를 끝내고 MSK / MSK Connect / NAT 비용을 중단하며, 기존 스택을
-   정리합니다(나중에 새 Full Load나 CDC를 배포하려면 먼저 제거되어 있어야 하기 때문입니다).
+1. **CDC가 따라잡을 때까지 기다립니다.** Data Migration 단계에서 지연(lag)이 0이거나 0에 가까워질 때까지
+   기다립니다.
+2. **소스의 쓰기를 멈춥니다.** 애플리케이션을 점검 모드나 읽기 전용 모드로 둡니다.
+3. **최종 드레인을 기다립니다.** Stream lag에 `caught up`이 다시 나오고, 소스의 마지막 쓰기 후 최소 5분이 지날
+   때까지 기다립니다. 고유 인덱스와 관련된 변경은 CDC가 그만큼 오래 붙잡고 있을 수 있고, 지연에 나타나기까지
+   1~2분이 걸릴 수 있습니다.
+4. **다시 검증합니다.** 일치할 때만 계속합니다. Dead letter가 있는 테이블은 도구가 자동으로 체크섬으로
+   비교합니다.
+5. **Aurora DSQL을 준비합니다.** **Cut over** 화면에 나온 항목을 모두
+   처리합니다([자세한 내용](#애플리케이션을-전환하기-전에-aurora-dsql-준비하기)). *I have frozen source writes,
+   both CDC connectors are RUNNING, and CDC has drained to zero lag* 확인란이 있으면 먼저 선택하세요. 도구가
+   대신 확인해 주지 않으므로 실제로 그런지 직접 확인해야 합니다.
+6. **애플리케이션을 Aurora DSQL 엔드포인트에 연결합니다.** 가장 중요한 읽기와 쓰기를 테스트합니다.
+   dsql-fallback-replicator를 쓴다면 이 단계 전에 **Stop CDC**를 선택하고 클론을 만드세요.
+7. **I've cut over to DSQL**을 선택합니다.
+8. **CDC 인프라는 맨 마지막에 삭제합니다.** 문제가 없다고 확신할 때 하세요. 오른쪽 위의 **Start over**를
+   선택한 다음 **Delete all CDC infrastructure**를 선택합니다. 복제가 끝나고 MSK, MSK Connect, NAT
+   게이트웨이의 비용도 더 이상 들지 않습니다. 새 마이그레이션에서 CDC를 배포하려 할 때도 먼저 삭제해야 합니다.
 
-### 롤백 앵커
+### 애플리케이션을 전환하기 전에 Aurora DSQL 준비하기
 
-전환하기 *전에* 롤백 규칙을 정해 두세요. DSQL을 최종 승인(사인오프)하기 전까지는 소스를
-**삭제하지 말고 동결(읽기 전용)** 상태로 유지합니다. 애플리케이션의 연결 대상을 바꾸기(repoint)
-전이라면 롤백은 간단합니다 — 소스는 손대지 않았고 여전히 원본(권위 있는 데이터)이기 때문입니다.
-애플리케이션이 DSQL에 쓰기 시작하면 그 새 행은 **DSQL에만** 존재하므로(이 도구는 소스 → DSQL 단방향
-복제이며, 역방향은 아닙니다), 그 시점에 롤백하려면 그 행들을 먼저 직접 조정해야 합니다.
-애플리케이션을 전환하기 전에 Aurora DSQL 클러스터의 특정 시점 복구(point-in-time recovery)를
-켜거나(기본값은 꺼져 있고, 복구할 수 있는 기간은 켠 시점부터 시작됩니다) AWS Backup으로 클러스터를
-백업해 두세요: 복원하면 새 엔드포인트를 가진 새 클러스터가 만들어지므로, Aurora DSQL에서의 잘못된
-변경은 되돌릴 수 있지만 소스로 돌아가게 해 주지는 않습니다.
+**Cut over** 화면에는 내 마이그레이션에 해당하는 항목만 나옵니다. 마지막 적재나 최종 드레인이 끝난 뒤,
+애플리케이션을 Aurora DSQL에 연결하기 전에 처리하세요.
 
----
+#### 외래 키 적용하기
+
+**Apply foreign keys**를 선택합니다. 몇 초면 끝나고, 다시 실행해도 됩니다. 이때부터 각 키는 자신을 위반하는 새 쓰기를
+거부합니다. 그다음 Aurora DSQL이 이미 적재된 행을 백그라운드에서 검사합니다. 이 검사가 실패하면 키를 위반하는
+행 수와 그 행을 나열하는 쿼리가 화면에 나옵니다. 행을 고친 다음 **Validate again**을
+선택하세요([§2.2](02-evaluation-and-schema-conversion.md#외래-키)).
+
+CDC 마이그레이션이라면 다음 사항도 알아 두세요.
+
+- **Start CDC를 실행할 때마다 키를 다시 적용하세요.** CDC를 실행하는 동안에는 키가 없어야 하므로, 이전에
+  적용한 키는 더 이상 유효하지 않습니다. **Remove foreign keys**를 실행한 뒤에도 마찬가지입니다.
+- **I've cut over to DSQL은 키가 모두 적용될 때까지 기다립니다.** 키 없이 계속하려면 **Cut over without
+  enforced foreign keys**를 선택하세요.
+- **MySQL 소스의 일부 키는 적재된 행의 검사가 끝날 때까지도 기다립니다.** CDC가 이런 키에 고아 행을 남길 수
+  있기 때문입니다. `ON DELETE`나 `ON UPDATE` 동작이 있는 키, 그리고 대소문자 무시 collation이나 PAD SPACE
+  collation을 쓰는 텍스트 컬럼의 키가 여기에 해당합니다. 이 검사 없이 계속하려면 **Cut over without this
+  check**를 선택하세요.
+
+#### 시퀀스 옮기기
+
+이 작업을 건너뛰면 애플리케이션의 첫 insert가 키 중복(`23505`)으로 실패할 수 있습니다.
+
+- **Identity 키:** **Sync identity sequences**를 선택합니다. 각 시퀀스가 마이그레이션한 행의 값 뒤로
+  옮겨집니다. 옮기지 못한 테이블의 이름이 빨간색 알림에 나오면 다시 실행하세요. CDC 마이그레이션에서는 마지막
+  검증도 이 작업을 합니다.
+- **어떤 컬럼도 소유하지 않는 PostgreSQL 시퀀스:** 직접 옮겨야 합니다. 화면에 하나씩 나오며, Evaluation이
+  `PG_STANDALONE_SEQUENCE`로 보고한 시퀀스입니다.
+
+  1. Aurora DSQL에 아직 만들지 않았다면 시퀀스를 만듭니다. SQL 문은 Evaluation에 나와 있습니다.
+  2. 소스에서 첫 번째 SQL 문을 실행합니다.
+
+     ```sql
+     SELECT last_value, is_called FROM <sequence>;
+     ```
+
+  3. 첫 번째 SQL 문에서 얻은 두 값을 넣어, Aurora DSQL에서 두 번째 SQL 문을 실행합니다.
+
+     ```sql
+     SELECT setval('<sequence>', <last_value>, <is_called>);
+     ```
+
+#### 제외한 컬럼의 DEFAULT 복원하기
+
+컬럼을 제외했다면, 그 컬럼이 NULL로 적재되도록 도구가 DEFAULT를 제거했을 수 있습니다. **Restore DEFAULTs**를
+선택하고, 화면에 따로 나온 컬럼은 어떻게 할지 결정하세요. DEFAULT가 없으면 애플리케이션이 그 컬럼을 빼고 넣은 새
+행에는 NULL이 저장됩니다([§13.9](13-excluding-tables-and-columns.md#제거된-default-복원)).
+
+#### 트리거와 루틴 만들기
+
+도구는 트리거, 함수, 프로시저를 마이그레이션하지 않습니다. Evaluation이 찾은 것이 화면에 하나씩 권고와 함께
+나옵니다.
+
+1. 함수와 프로시저는 그것을 호출하는 것보다 먼저 만듭니다.
+2. 트리거는 데이터 적재가 끝난 뒤에만 만듭니다. CDC 마이그레이션이라면 cut over 시점에, 최종 드레인 후에
+   만듭니다. CDC가 쓰는 동안 트리거가 있으면, 복사된 행에 이미 들어 있는 일을 한 번 더
+   합니다([§4.4](04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식)).
+3. 비활성화된 상태로 만들어 둔 트리거와, 적재나 CDC를 위해 비활성화한 트리거를 활성화합니다.
+
+   ```sql
+   ALTER TABLE <table> ENABLE TRIGGER <trigger>;
+   ```
+
+4. **Check Aurora DSQL**을 선택합니다. 카탈로그를 읽기만 합니다. 어떤 트리거와 루틴이 있는지, 어떤 트리거가
+   비활성화되어 있는지를 보여 줍니다. 비활성화된 트리거를 활성화하는 SQL 문도 함께 나옵니다.
+
+이 검사는 이름을 비교합니다. 트리거에 다른 이름을 붙였다면 *not found under this name*으로 나오고, 새 이름은 그
+아래에 나옵니다. 소스에서 비활성화되었거나 replica 전용인 PostgreSQL 트리거는 비활성화된 채로 두거나 만들지
+않아도 됩니다.
+
+#### 세션 시간대 설정하기
+
+Aurora DSQL 세션은 다른 시간대를 설정하지 않는 한 UTC를 씁니다. 화면에 이 항목이 나오고 애플리케이션이 세션
+시간대에 의존한다면, 새로 연결할 때마다 화면의 SQL 문을 실행하세요. 전환하기 전에 테스트하세요. 예를 들면 다음과
+같습니다.
+
+```sql
+SET TIME ZONE 'Asia/Seoul';
+```
+
+Evaluation이 소스의 시간대를 알아내지 못했다면 애플리케이션 세션이 쓰는 시간대를 사용하세요. 이때는 변환된
+기본값 중 현재 시각을 쓰는 것도 바꿔야 할 수 있습니다. 기본값이 `(now() AT TIME ZONE 'UTC')`라면 Aurora DSQL에서
+내 시간대로 바꾸세요. 이미 적재된 행은 바뀌지 않습니다.
+
+```sql
+ALTER TABLE <table> ALTER COLUMN <column> SET DEFAULT (now() AT TIME ZONE 'Asia/Seoul');
+```
+
+### 롤백에 대비해 소스 보존하기
+
+Aurora DSQL을 계속 쓰기로 확정할 때까지 소스를 **읽기 전용으로 두고 삭제하지 마세요.** 롤백 방법은
+애플리케이션이 Aurora DSQL에 썼는지에 따라 다릅니다.
+
+| 롤백하는 시점 | 할 일 |
+|---|---|
+| 애플리케이션이 Aurora DSQL에 쓰기 전 | 애플리케이션을 다시 소스에 연결합니다. 잃는 데이터가 없습니다. |
+| Aurora DSQL에 쓴 뒤 | 새 행은 Aurora DSQL에만 있습니다. 이 도구는 소스에서 Aurora DSQL로만 복제하기 때문입니다. 그 행을 직접 옮기거나, cut over 전에 준비해 둔 복제 도구를 사용하세요. |
+
+**Aurora DSQL 자체도 보호하세요.** 애플리케이션을 전환하기 전에 특정 시점 복구(point-in-time recovery)를
+켜거나, AWS Backup으로 클러스터를 백업하세요. 특정 시점 복구는 기본적으로 꺼져 있으며, 켠 시점 이후로만 복원할 수
+있습니다. 복원하면 새 엔드포인트를 가진 새 클러스터가 만들어집니다. Aurora DSQL에서 잘못된 변경은 이 방법으로
+되돌릴 수 있지만, 소스로 돌아가는 것은 아닙니다.
+
+#### Aurora DSQL에 쓴 데이터를 가지고 돌아가기
+
+별도의 오픈 소스 프로젝트인
+[dsql-fallback-replicator](https://github.com/awslabs/dsql-fallback-replicator)는 반대 방향으로 복제합니다. Cut
+over 후에 Aurora DSQL에서 일어난 변경을, 원래 Aurora 또는 RDS 데이터베이스의 클론에 복사합니다. 롤백하면
+애플리케이션이 이 클론으로 옮겨 가고, Aurora DSQL에 쓴 데이터도 그대로 유지됩니다. 원래 데이터베이스는 바뀌지
+않습니다.
+
+> [!IMPORTANT]
+> dsql-fallback-replicator는 AWS 서비스가 아니며 AWS Support의 지원 대상도 아닙니다. 롤백 예행연습까지 포함해
+> 자신의 환경에서 먼저 테스트하세요.
+
+**이 마이그레이션과 함께 쓰려면**
+
+1. **Cut over 며칠 전에** 설치하고, Aurora DSQL 변경 스트림을 만듭니다. 스트림이 활성화된 뒤에 커밋한 변경만
+   캡처합니다.
+2. Cut over 당일에 소스의 쓰기를 멈춥니다. CDC 마이그레이션이라면 최종 드레인도 기다립니다.
+3. 앞 절의 설명대로 검증하고 Aurora DSQL을 준비합니다.
+4. CDC 마이그레이션이라면 **Stop CDC**를 선택하고, 다시 시작하지 않습니다.
+5. 복제 도구의 스크립트로 클론을 만듭니다.
+6. 애플리케이션을 Aurora DSQL에 연결하고 복제 도구를 시작합니다. 둘 중 어느 것을 먼저 해도 됩니다.
+7. 복제 도구의 상태가 `READY`가 될 때까지 기다립니다. 이때부터 롤백할 수 있습니다.
+
+> [!WARNING]
+> 복제 도구를 시작하기 전에 이 도구의 CDC를 멈추세요. 둘이 함께 실행되면 서로의 변경을 되돌리며, 이를 알려 주는
+> 경고도 없습니다.
+
+EC2 호스트, Amazon Kinesis 데이터 스트림, 클론이 필요하고, 비용은 모두 자신의 계정에 청구됩니다. 스키마 변경은
+복제하지 않습니다. 지원하는 버전은 [FAQ Q28](11-customer-faq.md#f-cut-over-롤백--운영)을, 자세한 순서는 복제 도구의
+[시작 가이드](https://github.com/awslabs/dsql-fallback-replicator/blob/main/docs/getting-started.md)를 보세요.
 
 ## 10.4 도구가 따르는 원칙 (그래서 판정을 신뢰할 수 있음)
 
-- **소스는 읽기 전용.** 도구는 소스에 데이터를 절대 쓰지 않으며, 읽기 외에는 CDC에 필요한 것만
-  실행합니다([§1.1](01-setup.md#11-사전-요구사항)): MySQL에서는 소스가 `gtid_mode=ON`이 아닐
-  때 Full load + CDC 실행이 내리는 `FLUSH BINARY LOGS`, PostgreSQL에서는 CDC를 위해 만들고
-  teardown 시 삭제하는 복제 슬롯과 publication(Full Load 이후 선택한 테이블을 그 publication에
-  추가하는 것 포함), 그리고 CDC 키가 바뀐 테이블에 설정하는 `REPLICA IDENTITY FULL`입니다.
-- **조용함보다 시끄러움.** 데이터를 조용히 손상시키기를 거부합니다 — 표현할 수 없는 값은 눈에 띄게
-  테이블을 멈추고, 완료되지 않은 적재는 절대 성공으로 보고되지 않습니다.
-- **멱등적이고 재개 가능.** Full Load 배치 재실행이나 CDC 재적용은 중복을 만들지 않으며, 중단된
-  적재는 끝나지 않은 작업만 이어서 재개합니다(**Retry unfinished tables**). 새 복사본은 **Drop &
-  reload**로 만듭니다: 재실행의 기본값 *Append*는 빠진 행만 채웁니다.
-- **건전한 검증.** 증거(행 수, 체크섬, PK 셋)가 뒷받침할 때만 "일치"로 보고합니다.
-- **자격증명은 메모리에만 유지.** 디스크·로그·리포트·작업 상태에 절대 기록되지 않습니다.
-- **AI는 자문 전용.** 선택적 Bedrock 제안은 검토 전용이며 데이터 경로에 닿지 않습니다.
-
----
+- **소스는 읽기 전용.** 도구는 소스의 데이터를 절대 바꾸지 않습니다. CDC를 쓰면 소스에서 다음 작업을
+  추가로 실행합니다([§1.1](01-setup.md#11-사전-요구사항)).
+  - MySQL에서는 소스가 `gtid_mode=ON`이 아닐 때 Full load + CDC가 `FLUSH BINARY LOGS`를 한 번 실행합니다.
+  - PostgreSQL에서는 CDC가 복제 슬롯과 publication을 만들고, CDC 인프라를 삭제할 때 함께 삭제합니다. 테이블을
+    그 publication에 추가하거나, CDC 키가 바뀐 테이블에 `REPLICA IDENTITY FULL`을 설정할 수도 있습니다.
+- **실패를 숨기지 않습니다.** Aurora DSQL이 담을 수 없는 값은 몰래 바꾸지 않고 보고합니다. 끝나지 않은 적재를
+  성공으로 표시하지 않습니다.
+- **다시 실행할 수 있습니다.** 적재 배치를 반복하거나 CDC를 재생해도 중복이 생기지 않습니다. **Retry
+  unfinished tables**는 남은 것만 적재합니다. 처음부터 새로 복사하려면 **Drop & reload**를 쓰세요. *Append*는
+  빠진 행만 추가합니다.
+- **일치 판정에는 근거가 있습니다.** Validation은 비교한 행 수, 체크섬, 키가 모두 뒷받침할 때만 일치로
+  보고합니다.
+- **비밀번호는 메모리에만 있습니다.** 디스크, 로그, 리포트, 작업 상태에 절대 기록하지 않습니다. 유일한 예외는
+  CDC입니다. 직접 입력한 소스 비밀번호는 AWS Secrets Manager에
+  저장합니다([FAQ Q29](11-customer-faq.md#f-cut-over-롤백--운영)).
+- **AI는 조언만 합니다.** AI의 제안은 직접 검토해야 하며, AI는 마이그레이션 데이터를 옮기는 과정에 전혀
+  관여하지 않습니다.
 
 ## 10.5 다음 단계
 
-- **자주 묻는 질문:** [11장 — 고객 FAQ](11-customer-faq.md).
-- **마이그레이션 실행:** [1장 — 설정](01-setup.md)부터.
-- **아키텍처 & AWS 서비스:** [최상위 README](../../../README.md).
-- **AWS 배포:** [`deploy/DEPLOYMENT.md`](../../../deploy/DEPLOYMENT.md).
-- **커스텀 DSQL 싱크 커넥터:** [`connectors/dsql-sink/`](../../../connectors/dsql-sink).
+- **자주 묻는 질문:** [11장 — 고객 FAQ](11-customer-faq.md)
+- **마이그레이션 시작하기:** [1장 — 설정](01-setup.md)
+- **AWS에 배포하기:** [배포 가이드](../../../deploy/DEPLOYMENT.ko.md)
+- **아키텍처와 AWS 서비스:** [최상위 README](../../../README.ko.md)
+- **CDC 변경을 Aurora DSQL에 쓰는 커넥터:** [`connectors/dsql-sink/`](../../../connectors/dsql-sink)
 
-Aurora MySQL에서 Aurora DSQL로의 마이그레이션은 **이종(heterogeneous)** 이동입니다 — 버전
-업그레이드가 아니라 규칙이 다른 별개의 엔진으로 옮기는 것입니다. 이 도구의 역할은 그 차이를 처음에
-명확히 드러내고(Evaluation), 가능한 곳에서는 결정론적으로 처리하며(Schema Conversion, Full Load,
-CDC), 결과를 증명하는 것(Validation)입니다 — 그래서 전환이 막연한 믿음에 기댄 도약이 아니라 증거에
-기반한 결정이 되도록 말입니다.
+---
+
+| ← 이전 | 다음 → |
+| :--- | ---: |
+| [9. Query Converter와 AI DBA](09-query-validation.md) | [11. 고객 FAQ](11-customer-faq.md) |

@@ -2003,24 +2003,24 @@ def test_the_settings_texts_state_the_g137_rule_and_the_trade_off() -> None:
 
 
 _RULE = {
-    "en": "**MySQL**: only in **Full load + CDC** whose start point has a binlog file and position",
-    "ko": "**MySQL**: 시작 지점에 binlog 파일과 위치가 있는 **Full load + CDC**에서만",
-    "ja": "**MySQL**: 開始位置に binlog ファイルと位置がある **Full load + CDC** でのみ",
+    "en": "is **Full load + CDC**, and the start point has a binlog file and position",
+    "ko": "마이그레이션 유형이 **Full load + CDC**이고, 시작 지점에 binlog 파일과 위치가 있습니다",
+    "ja": "移行タイプが **Full load + CDC** で、開始位置に binlog のファイルと位置がある",
 }
 _ROUTES = {
     "en": "### A table read in parts needs CDC's replay (MySQL)",
     "ko": "### 나누어 읽은 테이블에는 CDC의 재생이 필요합니다(MySQL)",
-    "ja": "### 分割して読んだテーブルには CDC の再生が必要です（MySQL）",
+    "ja": "### 分割して読んだテーブルには CDC の再生が必要です (MySQL)",
 }
 _TRADE_OFF = {
-    "en": "K > 1 turns idle slots into concurrent reads of the same table for its whole read",
-    "ko": "K > 1은 놀던 slot을 같은 테이블에 대한 동시 읽기로 바꾸며",
-    "ja": "K > 1 は空いていた slot を同じテーブルへの同時読み取りに変え",
+    "en": "concurrent reads of the same table for its whole read",
+    "ko": "그 테이블을 다 읽을 때까지 같은 테이블을 동시에 읽습니다",
+    "ja": "1 つのテーブルを読み終えるまで、同じテーブルを並行して読み取り続けます",
 }
 _LIMIT = {
-    "en": "**MySQL: a table read in parts is consistent only once CDC replays it.**",
-    "ko": "**MySQL: 나누어 읽은 테이블은 CDC가 재생해야 일관됨.**",
-    "ja": "**MySQL: 分割して読んだテーブルは CDC が再生して初めて一貫します。**",
+    "en": 'A MySQL table read in parts',
+    "ko": "#### 나누어 읽은 MySQL 테이블",
+    "ja": "#### 分割して読み取った MySQL テーブル",
 }
 _STALE = {
     "en": ("A MySQL table always uses one reader", "rarely worth turning on",
@@ -2037,31 +2037,24 @@ _STALE = {
 # that never streamed. (2026-10-28) The activity-log scope ("for each table large enough to
 # split ...") left the chapter: it is log/UI wording, and the code assertions pin it.
 _REVIEW = {
-    "en": ("**Retry unfinished tables** while it is unfinished, **Reload specific tables** once "
-           "every table has loaded",
-           "The table stays marked until one of two things clears the mark: a load that "
-           "recreates it (a **Drop & reload**), or a Validation whose **CHECKSUM** comparison "
-           "matches it",
+    "en": ("**Retry unfinished tables** if the step shows it. Otherwise choose **Reload specific "
+           "tables**",
+           "The tool drops and reloads it, even if you choose **Append**",
            "with that reason (*range 2 of 4*)",
-           "A Start CDC, even one that streamed, does not end the refusals",
-           "Retry unfinished tables while it is unfinished, else Reload specific tables: with one "
-           "reader they drop and reload it"),
-    "ko": ("테이블이 끝나지 않았으면 **Retry unfinished tables**, 모든 테이블이 적재된 뒤에는 "
-           "**Reload specific tables**",
-           "테이블의 표시는 두 가지 중 하나로 지워집니다: 그 테이블을 다시 만드는 적재(**Drop & "
-           "reload**), 또는 그 테이블의 마지막 적재가 끝난 뒤 시작된 Validation의 **CHECKSUM** "
-           "비교가 일치하는 경우입니다",
-           "그 이유(*range 2 of 4*)와 함께",
-           "Start CDC는 스트리밍했더라도 거부를 끝내지 않습니다",
-           "끝나지 않았으면 Retry unfinished tables, 그 밖에는 Reload specific tables"),
-    "ja": ("テーブルが終わっていなければ **Retry unfinished tables**、すべてのテーブルがロードされた後は "
-           "**Reload specific tables**",
-           "テーブルの印は、次の 2 つのどちらかで消えます: そのテーブルを作り直すロード（**Drop & "
-           "reload**）、またはそのテーブルの最後のロードが終わった後に始まった Validation の "
-           "**CHECKSUM** 比較が一致した場合です",
-           "その理由（*range 2 of 4*）とともに",
-           "Start CDC は、ストリーミングした場合でも拒否を終わらせません",
-           "終わっていなければ Retry unfinished tables、それ以外は Reload specific tables"),
+           "A Start CDC alone does not end the refusals",
+           "Not possible until you reload it with one reader, before CDC starts"),
+    "ko": ("단계에 **Retry unfinished tables**가 있으면 선택합니다. 없으면 **Reload specific "
+           "tables**를 선택하고",
+           "**Append**를 골라도 도구는 그 테이블을 삭제하고 다시 적재합니다",
+           "이유(*range 2 of 4*)와 함께 *Failed*",
+           "Start CDC만으로는 거부가 끝나지 않습니다",
+           "CDC를 시작하기 전에 리더 하나로 다시 적재해야 해제할 수 있습니다"),
+    "ja": ("**Retry unfinished tables** が表示されていれば、選択します。表示されていなければ、"
+           "**Reload specific tables** を選択して",
+           "**Append** を選んでも、ツールはテーブルを削除してロードし直します",
+           "このテーブルは *Failed* になり、理由 (*range 2 of 4* など) が表示されます",
+           "Start CDC を実行しただけでは、これらの操作は引き続き拒否されます",
+           "CDC を開始する前に 1 つのリーダーで再ロードするまで、外せません"),
 }
 _REVIEW_STALE = {
     "en": ("With Reader shards above 1, the activity log says per table",
@@ -2084,37 +2077,20 @@ _REVIEW_STALE = {
 # lock's ends in 13.7; the refusals' ends in 6.2 (round 4: an untick ends only by the reload,
 # before CDC starts -- a CHECKSUM match ends only Full load only's and the later point's).
 _ENDS = {
-    "en": ("start CDC again from **Automatic** (or a Manual point at or before the Full Load's "
-           "watermark): that is the replay, and it is never refused",
-           "run Validation in **CHECKSUM** mode with *Fast sweep* off: a match proves the copy "
-           "and ends the refusal",
-           "Once CDC starts, the table set is fixed (Start over to change it), so a Validation "
-           "in CHECKSUM mode that matches the table after CDC's replay ends the Full load only "
-           "and later-start-point refusals but never lets it be unticked.",
-           "is refused until the table is reloaded with one reader (Drop & reload: an Append "
-           "keeps those rows); Full load only and the later start point are also allowed once a "
-           "Validation in CHECKSUM mode matches it. Unticking needs the reload before CDC "
-           "starts: from CDC's first Start the table set is fixed."),
-    "ko": ("**Automatic**(또는 Full Load 워터마크와 같거나 그보다 이른 Manual 지점)에서 CDC를 다시 "
-           "시작하세요: 그것이 재생이며 거부되지 않습니다",
-           "*Fast sweep*을 끄고 **CHECKSUM** 모드로 Validation을 실행합니다: 일치하면 사본이 "
-           "증명되어 거부가 끝납니다",
-           "CDC가 시작되면 테이블 집합은 고정되므로(바꾸려면 Start over), CDC의 재생 뒤 CHECKSUM "
-           "모드의 Validation이 그 테이블의 일치를 확인하면 Full load only와 더 나중의 시작 지점에 대한 "
-           "거부는 끝나지만, 체크 해제는 허용되지 않습니다.",
-           "모두 거부됩니다. Full load only와 더 나중의 시작 지점은 CHECKSUM 모드의 Validation이 그 "
-           "테이블의 일치를 확인해도 허용됩니다. 선택 해제에는 CDC를 시작하기 전의 다시 적재가 "
-           "필요합니다: CDC의 첫 Start부터 테이블 집합은 고정됩니다."),
-    "ja": ("**Automatic**（または Full Load のウォーターマークと同じかそれより前の Manual 位置）から "
-           "CDC をもう一度開始してください: それが再生であり、拒否されません",
-           "*Fast sweep* をオフにして **CHECKSUM** モードで Validation を実行します: 一致すれば"
-           "コピーが証明され、拒否は終わります",
-           "CDC を開始するとテーブルの集合は固定されるので(変更するには Start over)、CDC の再生の後に "
-           "CHECKSUM モードの Validation がそのテーブルの一致を確かめると Full load only とより後の"
-           "開始位置への拒否は終わりますが、チェックを外すことはできません。",
-           "まですべて拒否されます。Full load only とより後の開始位置は、CHECKSUM モードの Validation "
-           "がそのテーブルの一致を確かめた場合にも許可されます。選択を外すには CDC を開始する前の"
-           "ロードし直しが必要です: CDC の最初の Start からテーブルの集合は固定されます。"),
+    "en": ("failed before it streamed, start CDC again from **Automatic**",
+           "with **Row count + checksum** and *Fast sweep* off. If the table matches, the refusals end",
+           "After CDC has started, even if you stopped it since, the table set is fixed",
+           'or a CHECKSUM validation matches it'),
+    "ko": ("스트리밍하기 전에 실패했다면 시작 지점을 **Automatic**으로 두고 CDC를 다시 시작하세요",
+           "*Fast sweep*을 끄고 **Row count + checksum**으로 Validation을 실행합니다. 테이블이 "
+           "일치하면 거부가 끝납니다",
+           "CDC를 한 번 시작하면, 그 뒤에 멈추었더라도 테이블 집합은 고정됩니다",
+           "리더 하나로 다시 적재하거나, CHECKSUM 검증에서 그 테이블이 일치합니다"),
+    "ja": ("ストリーミングする前に Start が失敗した場合は、**Automatic** から CDC をもう一度開始してください",
+           "*Fast sweep* をオフにし、**Row count + checksum** で Validation を実行します。テーブルが"
+           "一致すれば、操作は拒否されなくなります",
+           "CDC を一度でも開始すると、その後停止しても、テーブル集合は固定されます",
+           "リーダー 1 つでロードし直すか、CHECKSUM の検証で一致する"),
 }
 
 
@@ -2715,30 +2691,28 @@ def test_a_rerun_of_every_table_drops_and_reloads_a_split_table(monkeypatch) -> 
 
 
 _ROUND4 = {
-    "en": ("Unticking the table has only the reload, before CDC starts: the replay needs CDC "
-           "started, and from CDC's first Start the table set is fixed",
+    "en": ("Reload it with one reader, before CDC starts. After CDC has started, the table set is "
+           "fixed",
            # v0.1.597: the page header's Re-run migration opens the same dialog on a type with a
-           # Full Load step, so it too; in CDC only it refuses (a bullet of the refusals).
-           "A re-run of every table (**Re-run Full Load**, **Re-run all tables**, or, on a type "
-           "with a Full Load step, the page header's **Re-run migration**) drops and reloads such "
-           "a table too, whatever the choice and the Reader shards setting",
-           "the CHECKSUM match ends the Full load only and later-start-point refusals",
-           "is the exception: it cannot be unticked until it is reloaded with one reader (Drop & "
-           "reload)."),
-    "ko": ("테이블의 체크 해제에는 CDC를 시작하기 전에 다시 적재하는 방법만 있습니다: 재생에는 CDC가 "
-           "시작되어야 하고, CDC의 첫 Start부터 테이블 집합이 고정되기 때문입니다",
-           "모든 테이블의 재실행(**Re-run Full Load**, **Re-run all tables** 또는 Full Load 단계가 "
-           "있는 유형에서 페이지 헤더의 **Re-run migration**)도 선택이나 Reader shards 설정과 "
-           "관계없이 그런 테이블을 삭제 후 다시 적재합니다",
-           "CHECKSUM 일치가 Full load only와 더 나중의 시작 지점에 대한 거부를 끝냅니다",
-           "은 예외입니다: 리더 하나로 다시 적재하기(Drop & reload) 전에는 선택을 해제할 수 없습니다."),
-    "ja": ("テーブルのチェックを外すには、CDC を開始する前にロードし直すしかありません: 再生には CDC の"
-           "開始が必要で、CDC の最初の Start からテーブルの集合は固定されるからです",
-           "すべてのテーブルの再実行（**Re-run Full Load**、**Re-run all tables** または Full Load "
-           "ステップのあるタイプでのページヘッダーの **Re-run migration**）も、選択や Reader shards の"
-           "設定にかかわらず、そのようなテーブルを削除してロードし直します",
-           "CHECKSUM の一致が Full load only とより後の開始位置への拒否を終わらせます",
-           "は例外です: リーダー 1 つでロードし直す(Drop & reload)まで選択を外せません。"),
+           # Full Load step, so it too; in CDC only it refuses (a row of the refusals).
+           "**Re-run migration** always drop and reload such a table",
+           "Switch to **Full load only** | Reload it with one reader, or prove the copy with a "
+           "CHECKSUM validation",
+           'Untick the table | You reload it with one reader (**Drop & reload**)'),
+    "ko": ("CDC를 시작하기 전에 리더 하나로 다시 적재합니다. CDC를 시작한 뒤에는 테이블 집합이 "
+           "고정됩니다",
+           "**Re-run migration**은 시작 지점을 새로 기록하므로 이런 테이블을 항상 삭제하고 다시 "
+           "적재합니다",
+           "**Full load only**로 전환 | 리더 하나로 다시 적재하거나, CHECKSUM 검증으로 복사본이 "
+           "소스와 일치함을 증명합니다",
+           "테이블 체크 해제 | 리더 하나로 다시 적재합니다(**Drop & reload**)"),
+    "ja": ("CDC を開始する前に、1 つのリーダーでロードし直します。CDC を開始した後は、テーブル集合を"
+           "変更できません",
+           "**Re-run migration** は、新しい開始位置を記録します。そのため、このようなテーブルを必ず"
+           "削除してロードし直します",
+           "**Full load only** に切り替える | 1 つのリーダーでロードし直すか、CHECKSUM モードの検証で、"
+           "コピーが正しいことを確認します",
+           "テーブルの選択を外す | リーダー 1 つでロードし直す (**Drop & reload**)"),
 }
 _ROUND4_STALE = {
     "en": ("the two ways that end the refusal",

@@ -82,11 +82,11 @@ def test_the_unknown_zone_note_no_longer_asserts_daylight_saving() -> None:
 _MANUAL = Path(__file__).resolve().parents[1] / "docs" / "manual"
 _SAID = {
     # Chapter 2 is a user guide (2026-10-25): it states the unknown-zone behaviour only.
-    "en": ("When the zone cannot be told, an advisory item says so and the conversion assumes UTC",
+    "en": ("an advisory item says so and the conversion assumes UTC",
            "`TimeZone` with daylight-saving rules"),
-    "ko": ("시간대를 판별할 수 없으면 권고 항목이 그렇다고 알리며, 변환은 UTC를 가정합니다",
+    "ko": ("시간대를 알 수 없으면** 권고 항목이 그렇다고 알려 주며, 변환은 UTC를 가정합니다",
            "서머타임 규칙이 있는 PostgreSQL `TimeZone`"),
-    "ja": ("タイムゾーンを判別できない場合は、アドバイザリー項目がその旨を伝え、変換は UTC を前提とします",
+    "ja": ("助言の項目にそのことが表示され、変換は UTC を前提とします",
            "夏時間の規則を持つ PostgreSQL の `TimeZone`"),
 }
 

@@ -82,23 +82,17 @@ _OFFER_READ = {
         # detail. The page keeps that the next Start is still judged against the point the
         # rolled-back Start offered, and that an unknown point refuses every start point.
         "judged": {
-            "en": "After a first Start that CloudFormation rolled back, the same rule applies "
-            "against the start point that Start offered",
-            "ko": "CloudFormation이 롤백한 첫 Start 뒤에도 같은 규칙이 그 Start가 준 시작 지점에 대해 "
-            "적용됩니다",
-            "ja": "CloudFormation がロールバックした初回の Start の後も、同じ規則がその Start が渡した開始位置に"
-            "対して適用されます",
+            "en": "CloudFormation rolled back its first Start, and the new point is later",
+            "ko": "CloudFormation이 첫 Start를 롤백했는데, 새 지점이 그보다 뒤입니다",
+            "ja": "CloudFormation が最初の Start をロールバックしていて、新しい位置のほうが後です",
         },
         # (2026-10-28) The refusal's wording (the "cannot be applied" header, the quoted offer lead,
         # the events and the single EC2 host's seeding) is what the screen says: the page keeps the
         # rule and the header of the unknown-offer refusal.
         "unknown": {
-            "en": "every start point is refused on that stack (*This CDC stack's last start point is "
-            "not known*), with the same route.",
-            "ko": "그 스택에서는 같은 시작 지점을 포함해 모든 시작 지점이 같은 경로와 함께 거부됩니다"
-            "(*This CDC stack's last start point is not known*).",
-            "ja": "そのスタックでは同じ開始位置も含めてすべての開始位置が同じ方法とともに拒否されます "
-            "(*This CDC stack's last start point is not known*)。",
+            "en": "the tool cannot find the start point it used. Every start point is refused",
+            "ko": "도구가 그때 쓴 시작 지점을 찾을 수 없습니다. 모든 시작 지점을 거부합니다",
+            "ja": "そのときの開始位置をツールが確認できません。すべての開始位置が拒否されます",
         },
     },
     # Chapter 4 §4.3 and chapter 6 (both answer-first) no longer spell out the rolled-back first Start's offer; chapter 3
@@ -196,26 +190,12 @@ _CONDITION = {
         # (2026-10-28) The tooltip's and the job error's quoted route is what the screen says; the
         # page keeps the condition.
         "condition": {
-            "en": "The CDC only route starts the new stack from the Full Load's watermark, so when "
-            "the refused point is that watermark (Automatic), the route has one condition: if "
-            "that Full Load appended to rows already on the target, run it again choosing "
-            "**Drop & reload** before that Start. CDC only has no Full Load step, so switch the "
-            "migration type to Full load + CDC for that run, whose Full Load makes the CDC start "
-            "point exact (an append keeps those rows as they were, and CDC from a watermark "
-            "carries only the changes after it).",
-            "ko": "CDC only 경로는 새 스택을 Full Load의 워터마크에서 시작하므로, 거부된 지점이 그 "
-            "워터마크(Automatic)이면 그 경로에는 조건이 하나 있습니다: 그 Full Load가 타깃에 이미 있던 "
-            "행에 append했다면 그 Start 전에 **Drop & reload**로 다시 실행하세요. CDC only에는 Full Load "
-            "단계가 없으므로 그 실행 동안 마이그레이션 유형을 Full load + CDC로 바꿉니다. 그 실행의 "
-            "Full Load가 CDC 시작 지점을 정확하게 맞춥니다(append는 그 행을 그대로 두고, 워터마크에서 "
-            "시작한 CDC는 그 뒤의 변경만 가져옵니다).",
-            "ja": "CDC only の方法は新しいスタックを Full Load のウォーターマークから開始するため、拒否された"
-            "位置がそのウォーターマーク (Automatic) の場合、その方法には条件が 1 つあります: その Full "
-            "Load がターゲットに既にあった行に append した場合は、その Start の前に **Drop & reload** "
-            "でもう一度実行してください。CDC only には Full Load ステップがないため、その実行の間は"
-            "マイグレーションの種類を Full load + CDC に切り替えます。その実行の Full Load が CDC の"
-            "開始位置を正確にします (append はそれらの行をそのまま残し、ウォーターマークからの CDC は"
-            "その後の変更しか運びません)。",
+            "en": "Before you start CDC, switch to **Full load + CDC** and run the load again with "
+            "**Drop & reload**",
+            "ko": "CDC를 시작하기 전에 **Full load + CDC**로 바꾸고 **Drop & reload**로 다시 "
+            "적재하세요",
+            "ja": "CDC を開始する前に **Full load + CDC** に切り替え、**Drop & reload** でもう一度ロードして"
+            "ください",
         },
     },
 }
@@ -284,20 +264,9 @@ def test_the_cdc_only_refusal_names_its_routes_drop_and_reload_condition(lang: s
 # -- item [4]: PostgreSQL, the chapter 6 lead's convergence claim ----------------------------
 
 _PG_LEAD = {
-    "en": "so CDC continues from where it stopped if the stack's source connector streamed, "
-    "gapless only while the CDC topics still retain what the sink had not applied, and the "
-    "reloaded tables converge. Otherwise Debezium snapshots every selected table first, and a "
-    "row deleted on the source between the reload and that snapshot stays on the target: "
-    "Validation reports it as an EXTRA row.",
-    "ko": "스택의 소스 커넥터가 스트리밍했다면 CDC는 멈춘 곳에서 이어 가며, 싱크가 적용하지 않은 변경을 "
-    "CDC 토픽이 아직 보존하는 동안만 빈틈이 없고, 다시 적재한 테이블은 수렴합니다. 그렇지 않으면 "
-    "Debezium이 먼저 선택한 모든 테이블을 스냅샷하므로, 다시 적재한 뒤 그 스냅샷 전에 소스에서 삭제된 "
-    "행은 타깃에 남고, Validation이 EXTRA 행으로 보고합니다.",
-    "ja": "スタックの source connector がストリーミングしていれば CDC は停止した位置から続き、sink が"
-    "適用していなかった変更を CDC トピックがまだ保持している間だけギャップがなく、再ロードしたテーブル"
-    "は収束します。そうでなければ Debezium が先に選択したすべてのテーブルをスナップショットするため、"
-    "再ロードの後、そのスナップショットの前にソースで削除された行はターゲットに残り、Validation が "
-    "EXTRA の行として報告します。",
+    "en": 'If the source connector never streamed, it first copies every selected table again. A row that the source deleted between the reload and that copy stays on Aurora DSQL.',
+    "ko": "소스 커넥터가 한 번도 스트리밍하지 않았다면, 먼저 선택한 모든 테이블을 다시 복사합니다. 다시 적재한 뒤 이 복사 전까지 소스에서 삭제된 행은 Aurora DSQL에 남습니다.",
+    "ja": "ソースコネクタが一度もストリーミングしていない場合は、先に、選択したすべてのテーブルをもう一度コピーします。ロードし直してからこのコピーまでの間にソースで削除された行は、Aurora DSQL に残ります。",
 }
 # G25 round 8's sentence: the snapshot case inside the parenthesis, the convergence (and, in ko and
 # ja, the retained-topics condition) after it, so both read as holding in the snapshot case too.
@@ -448,15 +417,11 @@ _RETRY_PATH = {
         "retry-path": {
             # G131: "never redo work" said too much -- an unfinished table reloads from its
             # start; a finished one is what the retry never reloads.
-            "en": "The **Retry unfinished tables** path resets only the unfinished tables to "
-            "pending, **reuses the original watermark**, and keeps the completed tables — so you "
-            "never reload a finished table or lose the CDC handoff point.",
-            "ko": "**Retry unfinished tables** 경로는 미완료 테이블만 대기 상태로 리셋하고, **원래 "
-            "워터마크를 재사용**하며, 완료된 테이블은 유지합니다 — 끝난 테이블을 다시 적재하거나 CDC "
-            "핸드오프 지점을 잃지 않습니다.",
-            "ja": "**Retry unfinished tables** の経路は、未完了のテーブルのみを保留(pending)状態にリセット"
-            "し、**元のウォーターマークを再利用**し、完了したテーブルはそのまま保持します — したがって、"
-            "完了したテーブルをロードし直したり、CDC の引き継ぎ地点を失ったりすることはありません。",
+            "en": "**Retry unfinished tables** continues it table by table: - **Finished tables are "
+            "kept.**",
+            "ko": "**Retry unfinished tables**로 이어 갈 수 있습니다. 이어 가는 단위는 테이블입니다. "
+            "- **끝난 테이블은 그대로 유지됩니다.**",
+            "ja": "**Retry unfinished tables** でテーブル単位に続けられます。 - **完了したテーブルは残ります。**",
         },
     },
 }

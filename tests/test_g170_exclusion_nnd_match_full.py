@@ -176,12 +176,12 @@ def test_an_edited_key_without_match_full_gets_the_plain_warning() -> None:
 
 _MANUAL = Path(__file__).resolve().parents[1] / "docs" / "manual"
 _ROWS = {
-    "en": ("If the key is `MATCH FULL` over more than one column, a partly NULL key is refused",
-           "unless the index is `NULLS NOT DISTINCT` (PostgreSQL 15+), which treats NULLs as equal"),
-    "ko": ("그 키가 둘 이상의 컬럼에 걸친 `MATCH FULL`이면 대신 일부만 NULL인 키가 거부됩니다",
-           "NULL을 같은 값으로 보는 `NULLS NOT DISTINCT`(PostgreSQL 15+)이면"),
-    "ja": ("そのキーが 2 列以上にわたる `MATCH FULL` の場合は、代わりに一部だけが NULL のキーが拒否されます",
-           "NULL を等しいものとして扱う `NULLS NOT DISTINCT`(PostgreSQL 15+)の場合は"),
+    "en": ("`MATCH FULL` foreign key over more than one column refuses a partly NULL key",
+           "`NULLS NOT DISTINCT` index (PostgreSQL 15+) treats NULLs as equal"),
+    "ko": ("둘 이상의 컬럼으로 된 `MATCH FULL` 외래 키는 일부만 NULL인 키를 거부합니다",
+           "`NULLS NOT DISTINCT` 인덱스(PostgreSQL 15 이상)는 NULL을 서로 같은 값으로 봅니다"),
+    "ja": ("複数の列にまたがる `MATCH FULL` 外部キーは、一部の列だけが NULL のキーを拒否します",
+           "`NULLS NOT DISTINCT` のインデックス (PostgreSQL 15 以降) は、NULL どうしを等しいとみなします"),
 }
 
 

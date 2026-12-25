@@ -91,17 +91,9 @@ _RELOAD_CONDITION = {
     },
     _P03: {
         "new-stack": {
-            "en": "On the new stack that Start is not refused, and the CDC step states the "
-            "condition before it when this session shows that the Full Load may have appended to "
-            "an earlier copy "
-            "([§4.3](04-cdc-and-dsql-constraints.md#43-the-gapless-full-load--cdc-handoff)).",
-            "ko": "새 스택에서는 그 Start가 거부되지 않으며, 이 세션이 그 Full Load가 앞선 복사본 위에 "
-            "append했을 수 있음을 보여 주면 CDC 단계가 그 Start 전에 그 조건을 알려 "
-            "줍니다([§4.3](04-cdc-and-dsql-constraints.md#43-무손실-full-load--cdc-핸드오프)).",
-            "ja": "新しいスタックではその Start は拒否されず、このセッションが、その Full Load が"
-            "以前のコピーに append した可能性があることを示していれば、CDC ステップがその Start の"
-            "前にその条件を示します "
-            "([§4.3](04-cdc-and-dsql-constraints.md#43-ギャップのない-full-load--cdc-ハンドオフ))。",
+            "en": "those rows can be out of date, and CDC does not repair them",
+            "ko": "그 행은 오래된 값일 수 있습니다. CDC는 이를 바로잡지 않습니다",
+            "ja": "その行は古い可能性があります。CDC はその行を修復しません",
         },
     },
 }
@@ -462,39 +454,29 @@ def test_chapter_4s_binlog_purged_route_names_drop_and_reload_as_the_start_cdc_w
 _PG_DELETE = {  # 2026-10-26 (answer-first 13.7): the facts a user acts on; how the teardown releases the WAL is gone
     _P13: {
         "drops": {
-            "en": "On PostgreSQL, deleting the stack drops the replication slot and the publication.",
-            "ko": "PostgreSQL에서는 스택을 삭제하면 복제 슬롯과 publication이 drop됩니다.",
-            "ja": "PostgreSQL では、スタックを削除するとレプリケーションスロットと publication が"
-            "削除されます。",
+            "en": "Deleting the stack drops the replication slot and the publication",
+            "ko": "스택을 삭제하면 복제 슬롯과 publication도 삭제됩니다",
+            "ja": "スタックを削除すると、レプリケーションスロットと publication も削除されます",
         },
         "cannot-drop": {
-            "en": "if the teardown cannot drop them it still completes, and its log gives the "
-            "statements to run on the source.",
-            "ko": "drop하지 못해도 teardown은 그대로 끝나고 그 로그가 소스에서 실행할 문을 알려 줍니다.",
-            "ja": "削除できなかった場合も teardown はそのまま完了し、そのログがソースで実行する文を"
-            "示します。",
+            "en": "it still completes. Its log gives the statements to run on the source.",
+            "ko": "삭제하지 못해도 스택 삭제는 끝까지 진행됩니다. 이때 소스에서 실행할 SQL 문이 로그에 나옵니다.",
+            "ja": "スタックの削除は完了します。その場合は、ソースで実行すべき文がログに記録されます。",
         },
         "secret": {
-            "en": "In that case it keeps the source-credentials secret the tool created for CDC "
-            "(with password authentication) instead of scheduling it for deletion, because that "
-            "secret holds the credentials needed to drop the slot: delete it yourself once the "
-            "slot is gone, as the dialog also says.",
-            "ko": "그 경우 teardown은 도구가 CDC용으로 만든 소스 자격증명 시크릿(비밀번호 인증일 때)을 "
-            "삭제 예약하지 않고 남겨 둡니다: 그 시크릿에 슬롯을 drop하는 데 필요한 자격증명이 있기 "
-            "때문이며, 다이얼로그도 알려 주듯 슬롯이 없어진 뒤 직접 삭제하세요.",
-            "ja": "その場合 teardown は、ツールが CDC 用に作成したソース認証情報シークレット "
-            "(パスワード認証の場合) を削除予定にせず残します: そのシークレットにスロットの削除に必要な"
-            "認証情報があるためで、ダイアログも示すとおり、スロットがなくなった後に自分で削除して"
-            "ください。",
+            "en": "If the slot could not be dropped, the tool also keeps the source-credentials "
+            "secret",
+            "ko": "슬롯을 삭제하지 못했으면 도구가 만든 소스 자격증명 시크릿도 남겨 둡니다.",
+            "ja": "スロットを削除できなかった場合、ツールは、自身が作成したソース認証情報の"
+            "シークレットも残します",
         },
         "resnapshot": {
-            "en": "When the slot it drops is the Full Load's, Start CDC can no longer resume from "
-            "it, so choose **\"Re-snapshot every table instead\"** in the Start CDC dialog.",
-            "ko": "drop하는 슬롯이 Full Load의 슬롯이면 Start CDC는 더 이상 그 슬롯에서 재개할 수 "
-            "없으므로, Start CDC 다이얼로그에서 **\"Re-snapshot every table instead\"를** 선택하세요.",
-            "ja": "削除されるスロットが Full Load のスロットであれば、Start CDC はもうその"
-            "スロットから再開できないため、Start CDC ダイアログで **「Re-snapshot every table "
-            "instead」** を選んでください。",
+            "en": "Start CDC can therefore no longer resume from that load's slot. In the Start CDC dialog, "
+            "choose **\"Re-snapshot every table instead\"**.",
+            "ko": "Start CDC는 더 이상 그 적재의 슬롯에서 이어 갈 수 없습니다. Start CDC 대화 상자에서 "
+            "**\"Re-snapshot every table instead\"** 옵션을 선택하세요.",
+            "ja": "Start CDC はそのロードのスロットから再開できません。Start CDC のダイアログで "
+            "**\"Re-snapshot every table instead\"** を選択してください。",
         },
     },
 }
@@ -580,14 +562,9 @@ def test_chapter_13_says_what_the_postgresql_delete_drops_as_its_dialog_does(
 _SECRET_KEPT = {
     _P11: {
         "start-over": {
-            "en": "secret it created; on PostgreSQL it keeps that secret if it cannot drop the "
-            "replication slot, since it holds the credentials needed to drop the slot).",
-            "ko": "도구가 만든 소스 자격증명 시크릿도 함께 제거됩니다. 단, PostgreSQL에서 복제 슬롯을 "
-            "drop하지 못하면 그 시크릿은 남겨 둡니다: 슬롯을 drop하는 데 필요한 자격증명이기 "
-            "때문입니다).",
-            "ja": "マネージドのソース認証情報シークレットも削除します。ただし PostgreSQL でレプリケーション"
-            "スロットを削除できなかった場合は、スロットの削除に必要な認証情報であるため、そのシークレット"
-            "を残します）。",
+            "en": "If it cannot drop the replication slot, it keeps that secret",
+            "ko": "복제 슬롯을 삭제하지 못하면 그 시크릿은 남겨 둡니다",
+            "ja": "レプリケーションスロットを削除できなかった場合、シークレットは残ります",
         },
     },
 }
@@ -646,10 +623,9 @@ def test_the_manual_says_a_slot_the_postgresql_teardown_cannot_drop_keeps_the_se
 _ESTIMATE = {
     _P13: {
         "row-figure": {
-            "en": "with the column diff (`+ c (NULL)`, `- c`) and a row estimate (\"~N rows "
-            "re-read (estimate)\")",
-            "ko": "컬럼 diff(`+ c (NULL)`, `- c`)와 행 추정치(\"~N rows re-read (estimate)\")",
-            "ja": "(`+ c (NULL)`、`- c`)と行数の見積もり(「~N rows re-read (estimate)」)",
+            "en": "\"~N rows re-read (estimate)\"",
+            "ko": "다시 읽을 행의 추정치: \"~N rows re-read (estimate)\"",
+            "ja": "再び読み取る行数の見積もり。\"~N rows re-read (estimate)\"",
         },
     },
 }

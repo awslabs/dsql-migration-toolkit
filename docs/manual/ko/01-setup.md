@@ -1,259 +1,420 @@
 # 1. 설정
 
+[사용자 매뉴얼](README.md) › 1. 설정
+
 _언어: [English](../en/01-setup.md) | **한국어** | [日本語](../ja/01-setup.md)_
 
-> **이전:** [0. 시작하기 전에](00-before-you-begin.md)
+이 장에서는 도구를 실행해 브라우저에서 열고, 소스 데이터베이스와 Aurora DSQL 클러스터에 연결합니다.
 
-이 장은 "Amazon RDS 또는 Aurora 데이터베이스(MySQL 또는 PostgreSQL)가 있다"에서 "도구가
-브라우저에 열려 있고 소스와 Aurora DSQL 타깃 모두에 연결됐다"까지를 안내합니다.
+도구가 이미 브라우저에 열려 있다면 [§1.5](#15-소스와-타깃-연결)로 가세요. 먼저 시험해 보고 싶다면
+로컬에서 실행하세요([§1.2](#12-로컬에서-실행)).
 
-**가장 짧은 경로:** 평가만 한다면 도구를 로컬에서 실행([§1.2](#12-로컬에서-실행))하고
-연결([§1.5](#15-소스와-타깃-연결))하면 됩니다.
-[`deploy/DEPLOYMENT.ko.md`](../../../deploy/DEPLOYMENT.ko.md)를 따라 UI가 이미 `AppUrl`에서 열려
-있다면 바로 §1.5로 가세요. [§1.6](#16-cdc를-위한-소스-준비)은 Full load + CDC를 쓸 때만
-필요합니다.
+어디서 실행하든 도구와 화면은 같습니다. 실행할 수 있는 곳은 다음 세 가지입니다.
 
-도구는 세 가지 방법 중 하나로 실행합니다. 어느 방법이든 **동일한** 소스/타깃에 연결하며, 도구
-*프로세스*가 어디서 실행되느냐만 다릅니다.
+| 실행하는 곳 | 적합한 경우 | 여는 방법 | 상태를 보관하는 곳 |
+|---|---|---|---|
+| **[로컬](#12-로컬에서-실행)** | 평가와 비교적 작은 마이그레이션 | `http://127.0.0.1:8080` | 내 컴퓨터의 파일 |
+| **[ECS Fargate](#13-aws에서-실행-ecs-fargate)** | 실제 마이그레이션. 보통 이 방법을 씁니다. | 로드 밸런서의 주소. VPN이나 Direct Connect로 접속하거나, 로그인을 앞에 두고 인터넷에서 접속합니다. | Amazon S3. 태스크가 교체돼도 유지됩니다. |
+| **[단일 EC2 호스트](#14-단일-ec2-호스트에서-실행-소스에서)** | VPN도 도메인도 없는 경우. 또는 컨테이너, Amazon ECR, AWS Lambda를 쓸 수 없는 계정 | SSM 포트포워드로 `http://localhost:8080` | EBS 볼륨. 호스트가 교체돼도 유지됩니다. |
 
-| 방식 | 적합한 경우 | UI 접속 방법 | 상태 보관 위치 | 상세 |
-|---|---|---|---|---|
-| **로컬** | 평가, 비교적 작은 마이그레이션. 시작이 가장 빠름 | `http://127.0.0.1:8080` | 로컬 파일 | [§1.2](#12-로컬에서-실행) |
-| **ECS Fargate** | 실제 마이그레이션 — 대부분의 팀이 쓰는 형태 | Application Load Balancer 엔드포인트(`AppUrl`), 선택적으로 Cognito 뒤 | S3 — 태스크 교체 후에도 유지 | [§1.3](#13-aws에서-실행-ecs-fargate) |
-| **단일 EC2 호스트**(소스에서) | VPC에 연결된 VPN도 도메인도 없는 경우, 또는 컨테이너/ECR나 AWS Lambda를 쓸 수 없는 계정 | SSM 포트포워딩 — ALB·공인 IP·인바운드 규칙 없음 | 보존형 EBS 볼륨 — 인스턴스 교체 후에도 유지 | [§1.4](#14-단일-ec2-호스트에서-실행-소스에서) |
+**이 페이지의 내용**
 
----
+- [1.1 사전 요구사항](#11-사전-요구사항)
+- [1.2 로컬에서 실행](#12-로컬에서-실행)
+- [1.3 AWS에서 실행 (ECS Fargate)](#13-aws에서-실행-ecs-fargate)
+- [1.4 단일 EC2 호스트에서 실행 (소스에서)](#14-단일-ec2-호스트에서-실행-소스에서)
+- [1.5 소스와 타깃 연결](#15-소스와-타깃-연결)
+- [1.6 CDC를 위한 소스 준비](#16-cdc를-위한-소스-준비)
 
 ## 1.1 사전 요구사항
 
-**데이터베이스**
+### 소스 데이터베이스
 
-- 네트워크로 접근 가능한 **소스 데이터베이스** — **Amazon RDS 또는 Aurora MySQL**, 혹은 **Amazon
-  RDS 또는 Aurora PostgreSQL**. 스키마와 데이터를 읽을 수 있는 사용자면 됩니다. Evaluation,
-  Schema Conversion, Full Load, Validation에는 읽기 전용으로 충분하며, MySQL 소스(그리고 Full
-  Load만 하는 PostgreSQL 마이그레이션)에는 절대 쓰지 않습니다. 예외는 CDC를 쓸 때뿐입니다:
-  `gtid_mode=ON`이 아닌 소스에서 MySQL **Full load + CDC** 실행은 `FLUSH BINARY LOGS`를 한 번
-  실행하고(그 사용자에게 `RELOAD`가 필요하며, 데이터를 쓰지 않고 테이블도 잠그지 않습니다),
-  **PostgreSQL CDC**는 마이그레이션 대상 테이블에 정확히 한정된 논리 복제 슬롯과 publication을
-  Full Load 일관성 지점에서 생성하고, CDC 키가 바뀐 테이블에 `REPLICA IDENTITY FULL`을 설정하며,
-  Full Load 이후 선택한 테이블을 그 publication에 추가합니다(AUTOCOMMIT, 소규모 허용 목록으로 제한,
-  감사 기록). 슬롯과 publication은 정리(teardown) 시 삭제합니다.
-- **지원 버전** — 두 소스 경로(Schema Conversion, Full Load, CDC, cut over) 모두 실제 인프라에서
-  end-to-end로 검증됨:
-  - **RDS for MySQL** 5.7 / 8.0 / 8.4, **Aurora MySQL** 5.7(v2) / 8.0(v3) / 8.4. MySQL 5.7은 표준
-    지원이 종료됐지만(RDS/Aurora Extended Support 적용될 수 있음) 소스로는 완전히 지원합니다.
-  - **RDS for PostgreSQL / Aurora PostgreSQL**, PG **13–18**(end-to-end 테스트됨). 엄격한 버전
-    게이트는 없습니다 — 서버 버전은 표시용으로만 읽으며 어떤 메이저 버전도 거부하지 않습니다.
-- 도구를 실행하는 리전과 **동일한 AWS 리전**의 타깃 **Amazon Aurora DSQL** 클러스터. DSQL에는
-  비밀번호가 없습니다. 도구에 클러스터 **엔드포인트**와 AWS 신원(해당 클러스터에 연결할 권한이 있어야
-  함)을 주면, 도구가 단기 IAM 토큰을 직접 발급하고 각 토큰을 만료 전에 갱신합니다. Aurora DSQL의
-  정식 출시(GA) 버전(PostgreSQL 16, `MVR.2025.1`) 클러스터를 사용하세요. PostgreSQL 18
-  프리뷰(`MVR.2026.1`)는 임시(ephemeral) 클러스터에서만 실행되며, 이 클러스터에는 백업도 특정 시점
-  복구도 없고 7일 이내에 데이터와 함께 삭제됩니다: 시험 실행에만 쓰고, 마이그레이션의 타깃으로는 절대
-  쓰지 마세요.
+도구가 네트워크로 접속할 수 있는 Amazon RDS 또는 Aurora 데이터베이스가 필요합니다. 다음 버전은
+마이그레이션 전 과정을 테스트했습니다.
 
-**로컬 실행 시**
+| 소스 | 버전 |
+|---|---|
+| RDS for MySQL | 5.7, 8.0, 8.4 |
+| Aurora MySQL | 5.7(버전 2), 8.0(버전 3), 8.4 |
+| RDS for PostgreSQL, Aurora PostgreSQL | 13~18 |
 
-- Python 3.10+ (`.python-version`으로 3.12 고정)와 [`uv`](https://docs.astral.sh/uv/).
-- 표준 자격증명 체인(환경 변수, `~/.aws`, 또는 명명된 프로파일)의 AWS 자격증명으로,
-  **Aurora DSQL IAM 토큰 생성**(`dsql:DbConnect` / `dsql:DbConnectAdmin`) 권한 필요. 선택: 소스
-  자격증명이 Secrets Manager에 있다면 `secretsmanager:GetSecretValue`, AI 어시스트를 켠다면
-  `bedrock:InvokeModel`과 `bedrock:InvokeModelWithResponseStream` 모두(채팅은 응답을 스트리밍하므로
-  앞의 것만으로는 부족합니다).
+- MySQL 5.7은 표준 지원이 끝났으므로 RDS Extended Support 요금이 부과될 수 있습니다.
+- 다른 PostgreSQL 메이저 버전도 도구가 거부하지는 않지만, 테스트하지 않았습니다.
 
-**AWS 배포 시** — [`deploy/DEPLOYMENT.md`](../../../deploy/DEPLOYMENT.md) 참조. 요약은
-[§1.3](#13-aws에서-실행-ecs-fargate).
+CDC를 쓰지 않는다면 **소스 사용자에게는 읽기 권한만 있으면 됩니다.** PostgreSQL 테이블에 행 수준 보안(RLS)이
+설정되어 있다면, 그 사용자가 모든 행을 읽을 수 있어야 합니다([0장](00-before-you-begin.md)).
 
-**CDC(선택) 사용 시** — Full load + CDC를 쓸 때만 해당하며, **Full Load만** 하는 마이그레이션은 이
-중 아무것도 필요 없습니다. 소스에 몇 가지 설정(바이너리 로깅 또는 논리 디코딩, 복제 사용자, binlog
-보존)이 필요하며, 도구의 사전 점검 게이트가 CDC 시작 전에 검사합니다:
-[§1.6](#16-cdc를-위한-소스-준비).
+CDC를 쓰면 도구가 소스에서 몇 가지 SQL 문도 실행합니다.
 
----
+- **MySQL Full load + CDC, `gtid_mode`가 `ON`이 아닐 때:** `FLUSH BINARY LOGS`를 한 번 실행합니다. `RELOAD`
+  권한이 필요합니다. 데이터를 쓰지 않고, 테이블도 잠그지 않습니다.
+- **PostgreSQL CDC:** 논리 복제 슬롯을 만들고, 마이그레이션하는 테이블만 담은 publication을 만듭니다. CDC
+  인프라를 삭제할 때 둘 다 삭제합니다.
+- **PostgreSQL CDC의 일부 경우:** 키를 바꾼 테이블에는 `REPLICA IDENTITY FULL`을 설정합니다. Full Load
+  뒤에 선택한 테이블은 publication에 추가합니다.
+
+### 타깃 클러스터
+
+Aurora DSQL 클러스터가 필요합니다. 도구가 대신 만들어 주지는 않습니다. 만드는 방법은
+[Aurora DSQL 시작하기](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/getting-started.html)를
+참고하세요.
+
+- **리전.** 소스, 클러스터, 도구가 모두 같은 AWS 리전에 있어야 합니다. 리전 간 마이그레이션은 지원하지
+  않습니다.
+- **접속 권한.** Aurora DSQL에는 비밀번호가 없습니다. 도구는 AWS 자격증명으로 유효 시간이 짧은 토큰을 만들어
+  로그인합니다. 따라서 그 자격증명에 클러스터에 연결할 권한이 있어야 합니다.
+- **버전.** 정식 출시(GA) 버전인 `MVR.2025.1`(PostgreSQL 16)을 사용하세요.
+
+> [!WARNING]
+> PostgreSQL 18 프리뷰(`MVR.2026.1`)로는 마이그레이션하지 마세요. 시험 실행에만 쓰세요. 이 프리뷰는
+> 임시(ephemeral) 클러스터에서만 실행됩니다. 임시 클러스터에는 백업도 특정 시점 복구도 없고, 7일 이내에
+> 클러스터와 데이터가 삭제됩니다.
+
+### 도구를 로컬에서 실행할 때
+
+- Python 3.10 이상과 [`uv`](https://docs.astral.sh/uv/).
+- 내 컴퓨터에서 소스와 Aurora DSQL 양쪽에 접속할 수 있는 네트워크. 소스가 프라이빗 서브넷에 있다면
+  VPN이나 SSM 포트포워드가 필요합니다.
+- 환경 변수, `~/.aws`, 또는 이름을 지정한 프로파일에 있는 AWS 자격증명. 필요한 권한은 다음과 같습니다.
+
+| 권한 | 필요한 작업 |
+|---|---|
+| `dsql:DbConnectAdmin` | 기본 사용자인 `admin`으로 Aurora DSQL에 연결 |
+| `dsql:DbConnect` | 다른 데이터베이스 사용자로 Aurora DSQL에 연결 |
+| `dsql:GetCluster` | 클러스터 이름 표시, CDC 인프라 배포 |
+| `secretsmanager:GetSecretValue` | AWS Secrets Manager에서 소스의 사용자 이름과 비밀번호 읽기(선택 사항) |
+| `bedrock:InvokeModel`과 `bedrock:InvokeModelWithResponseStream` | AI 어시스트(선택 사항). 두 권한이 모두 필요합니다. |
+
+### 도구를 AWS에서 실행할 때
+
+배포 가이드의 사전 요구사항을 참고하세요.
+[ECS Fargate](../../../deploy/DEPLOYMENT.ko.md#1-사전-요구사항)와
+[단일 EC2 호스트](../../../deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서-lambda-free)의 요구사항이
+따로 있습니다.
 
 ## 1.2 로컬에서 실행
 
-새로 클론한 뒤:
+모든 데이터가 내 컴퓨터와 그 네트워크를 거칩니다. 따라서 평가나 비교적 작은 마이그레이션에 쓰세요.
 
-```bash
-# 로컬 가상환경에 의존성 설치
-uv sync
-# 웹 UI 실행 (기본 127.0.0.1:8080 바인딩)
-uv run dsql-migration-toolkit ui
-```
+**도구를 로컬에서 실행하려면**
 
-브라우저에서 **http://127.0.0.1:8080** 을 엽니다. v0.1.590 이전의 명령 이름인
-`mysql-dsql-migrator`도 계속 동작합니다.
+1. 저장소를 받고 의존성을 설치합니다.
 
-선택 사항: 리포지토리 루트의 `.env` 파일에 연결 항목을 한 줄에 하나씩 `KEY=value`로 적으면(소스는
-`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, Aurora DSQL은 `TARGET_ENDPOINT`, `TARGET_REGION`,
-`TARGET_DATABASE`, `TARGET_USERNAME`) **Connect** 화면이 이를 미리 채워 줍니다. `.env`는
-git-ignore되며 로컬 개발 전용입니다.
+   ```bash
+   git clone https://github.com/awslabs/dsql-migration-toolkit.git
+   cd dsql-migration-toolkit
+   uv sync
+   ```
 
-앱은 `reload=False`로 실행되므로 코드 변경을 자동으로 다시 불러오지 않습니다(핫 리로드 없음) —
-편집을 반영하려면 재시작하세요. 도구 자체를 수정할 때만 해당됩니다.
+2. 웹 UI를 시작합니다.
 
----
+   ```bash
+   uv run dsql-migration-toolkit ui
+   ```
+
+3. 브라우저에서 `http://127.0.0.1:8080`을 엽니다. **Connect** 화면이
+   나타납니다([§1.5](#15-소스와-타깃-연결)).
+
+### 파일로 Connect 화면 채우기
+
+연결 정보를 매번 입력하지 않으려면 저장소 루트의 `.env` 파일에 적어 두세요. 한 줄에 하나씩 `KEY=value`
+형식으로 씁니다. 파일을 바꾸면 도구를 다시 시작하세요.
+
+| 대상 | 키 |
+|---|---|
+| 소스 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` |
+| Aurora DSQL | `TARGET_ENDPOINT`, `TARGET_REGION`, `TARGET_USERNAME` |
+
+Git은 이 파일을 무시합니다. 비밀번호가 평문으로 저장되므로 로컬 작업에만 쓰세요.
+
+> [!TIP]
+> 다시 시작한 뒤에도 같은 세션으로 돌아오려면 `DSQL_MIGRATOR_STORAGE_SECRET`도 한 번 설정하세요. 배포
+> 가이드의 [로컬에서 실행](../../../deploy/DEPLOYMENT.ko.md#로컬에서-실행)을 참고하세요.
 
 ## 1.3 AWS에서 실행 (ECS Fargate)
 
-실제 마이그레이션에서는 대부분 도구를 소스가 있는 VPC에 **단일 태스크 ECS Fargate 서비스**로,
-Application Load Balancer 뒤에 배포합니다. 저장소를 clone한 곳에서 명령 하나로 배포합니다
-(v0.1.603 이상):
+명령 하나로 소스의 VPC에 도구를 배포합니다. 도구는 Application Load Balancer 뒤에서 ECS Fargate 태스크
+하나로 실행됩니다. 모든 옵션과 업데이트, 삭제 방법은 [배포 가이드](../../../deploy/DEPLOYMENT.ko.md)에
+있습니다.
 
-```bash
-uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
-```
+### 배포하기 전에
 
-두 값에서 리전, VPC, 서브넷, 보안 그룹, 포트를 찾아 모든 값과 변경 내용을 보여 주며, 확인하기 전에는
-아무것도 만들지 않습니다. 약 5분 뒤 끝나면 앱 주소를 출력합니다. 같은 명령을 다시 실행하면 앱을
-업데이트하고, `status`는 상태와 주소를 보여 주며, `destroy`는 앱을 삭제합니다. HTTPS에는 ACM
-인증서(`--certificate`)가 필요하고, 없으면 자체 서명 테스트 인증서를 만들지 물어봅니다. 옵션과
-CloudFormation으로 직접 배포하는 절차는 [배포 가이드](../../../deploy/DEPLOYMENT.ko.md)에 있습니다.
-앱 주소는 기본적으로 비공개이므로, 배포하기 전에
-[앱을 어떻게 열지](../../../deploy/DEPLOYMENT.ko.md#먼저-앱을-어떻게-열지-정하기) 정하세요. 배포한 뒤에는
-[소스가 앱의 접속을 받게 하세요](../../../deploy/DEPLOYMENT.ko.md#소스가-앱의-접속을-받게-하기).
+- **앱을 어떻게 열지 정하세요.** 앱 주소는 기본적으로 비공개라서 VPC 밖의 노트북에서는 열리지 않습니다.
+  이미 배포한 스택은 비공개와 공개 사이에서 바꿀 수 없습니다.
+  [앱을 어떻게 열지 정하기](../../../deploy/DEPLOYMENT.ko.md#먼저-앱을-어떻게-열지-정하기)를 참고하세요.
+- **내 계정이 소유한 VPC와 서브넷을 쓰세요.** 다른 계정이 AWS RAM으로 공유한 서브넷은 지원하지 않습니다.
+  공유 서브넷에서는 CDC가 네트워크 인터페이스를 만들 때 `AccessDenied`로 실패합니다.
 
-> **VPC와 서브넷은 배포하는 계정이 소유해야 합니다.** RAM으로 공유된(교차 계정) 서브넷은
-> 지원하지 않습니다 — CDC 배포 역할의 EC2 권한이 이 계정의 리소스로 스코핑돼 있어서,
-> 공유 서브넷에 커넥터의 네트워크 인터페이스를 만들 때 `AccessDenied`로 실패합니다.
+### 배포하기
 
-> **보안 참고:** 배포된 앱은 **자체 인증을 하지 않으며** ALB의 선택적 Cognito 게이트에 의존합니다.
-> `0.0.0.0/0`으로 전체 개방된 인터넷 노출 ALB를 Cognito **없이** 두면 배포 템플릿의 `Rules`
-> (`CognitoRequiredWhenIngressOpen`)가 이를 막습니다. Cognito(`EnableCognitoAuth=true`)를 켜거나
-> `AllowedIngressCidr`를 내 네트워크로 한정하세요.
+**도구를 배포하려면**
 
-*동작을 가장 빨리 보는* 길은 명령의 기본값(`internal` ALB, 로그인 없음, 자체 서명 인증서)입니다. 평가
-이상이면 다음도 설정하세요. 모든 파라미터는
-[배포 참고 문서](../../../deploy/REFERENCE.ko.md#파라미터-레퍼런스)에 설명돼 있습니다.
+1. 저장소를 clone한 디렉터리에서 다음 명령을 실행합니다. v0.1.603 이상이어야 합니다.
 
-- Cognito 로그인과 실제 도메인/인증서: `--public`에 `--certificate`, `--domain`, `--admin-email`을 함께
-  줍니다. ALB를 `internal`로 유지하려면 `--public` 대신 `--set EnableCognitoAuth=true`와
-  `--admin-email`을 주세요. 이때는 ALB가 직접 Cognito를 호출하므로 ALB의 서브넷에 NAT 게이트웨이로 가는
-  경로가 필요합니다. (직접 배포할 때는 템플릿에 `CognitoDomainPrefix`도 필요합니다.)
-- `--public`을 쓴다면 `--allow-cidr`를 내 네트워크로 한정.
-- 태스크 서브넷은 NAT 게이트웨이 뒤에(`AssignPublicIp=DISABLED`).
-- immutable 이미지 태그 또는 digest.
-- 활동 로그의 CloudWatch 미러 켜기(`EnableActivityLogCloudWatch=true`. **Settings → Activity log**의
-  스위치는 앱이 재시작될 때마다 이 값으로 돌아감) — 영속 감사 추적.
+   ```bash
+   uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
+   ```
 
-상태는 S3에 보관되므로 태스크가 교체돼도 작업 화면 상태와 Full Load 기록이 유지됩니다. 그 순간 실행
-중이던 적재는 중단되고, **Retry unfinished tables**가 끝나지 않은 테이블마다 처음부터 다시 적재합니다
-([§6.3](06-limitations.md#63-배포-한계-aws-호스팅-형태)).
+   명령이 리전, VPC, 서브넷, 보안 그룹, 포트를 찾아내고, 모든 값과 변경 내용을 보여 줍니다.
 
----
+2. 명령이 물으면 HTTPS 인증서를 고릅니다. ACM 인증서가 없으면 자체 서명 테스트 인증서를 제안하는데, 이
+   인증서를 쓰면 브라우저가 경고를 표시합니다. 내 인증서를 지정하려면 `--certificate`를 추가하세요.
+
+3. 변경 내용을 확인하고 승인합니다. 승인하기 전에는 아무것도 배포되지 않습니다. 몇 분 뒤 명령이 앱의
+   주소를 출력합니다.
+
+4. [소스가 앱의 접속을 받게 합니다](../../../deploy/DEPLOYMENT.ko.md#소스가-앱의-접속을-받게-하기).
+   `deploy` 명령은 소스의 보안 그룹을 바꾸지 않습니다.
+
+5. 출력된 주소를 열고 [§1.5](#15-소스와-타깃-연결)로 갑니다.
+
+앱을 업데이트하려면 clone한 저장소를 최신으로 갱신하고 `deploy`를 다시 실행하세요. `status`는 앱의 상태와
+주소를 보여 주고, `destroy`는 앱을 삭제합니다.
+
+### 앱을 열 수 있는 사람 제한하기
+
+> [!IMPORTANT]
+> 앱에는 자체 로그인 기능이 없습니다. 기본 옵션으로 배포하면 허용된 주소 범위 안에서는 누구나 앱을 열 수
+> 있습니다. 기본 범위는 VPC 자체의 주소 범위입니다.
+
+| 하려는 일 | 추가할 옵션 |
+|---|---|
+| VPN처럼 다른 주소 범위를 허용 | `--allow-cidr <범위>`. 이 값이 VPC의 범위를 대체합니다. |
+| Amazon Cognito 로그인을 앞에 두고 인터넷에서 열기 | `--public --certificate <ARN> --admin-email <주소>`. 내 도메인을 쓰려면 `--domain <이름>`도 추가합니다. 내 네트워크로 제한하려면 `--allow-cidr`를 추가합니다. |
+| 주소는 비공개로 두고 로그인도 요구 | `--set EnableCognitoAuth=true --admin-email <주소>`. 로드 밸런서가 Cognito를 호출하므로, 로드 밸런서의 서브넷에 NAT 게이트웨이로 가는 경로가 필요합니다. |
+
+### 실제 마이그레이션을 위한 설정
+
+- **태스크를 프라이빗 서브넷에서 실행하세요.** NAT 게이트웨이가 있는 서브넷이어야 합니다. 명령이 그런
+  서브넷을 찾으면 그것을 씁니다. 찾지 못하면 퍼블릭 서브넷을 쓰고 태스크에 공인 IP 주소를 붙입니다.
+- **활동 로그를 CloudWatch에 보관하세요.** `--set EnableActivityLogCloudWatch=true`를 추가합니다. **Settings →
+  Activity log**의 스위치로도 켤 수 있지만, 앱이 다시 시작되면 배포할 때의 값으로 돌아갑니다.
+- **부하에 맞게 태스크 크기를 정하세요.**
+  [태스크 사이징](../../../deploy/REFERENCE.ko.md#태스크-사이징--containercpu--containermemory)을 참고하세요.
+
+태스크가 교체돼도 작업한 내용은 유지됩니다. 다만 실행 중이던 Full Load는 중단됩니다. 이때는 **Retry
+unfinished tables**를 선택하세요. 끝나지 않은 테이블을 각각 처음부터 다시
+적재합니다([§6.3](06-limitations.md#63-배포-한계-aws-호스팅-형태)).
 
 ## 1.4 단일 EC2 호스트에서 실행 (소스에서)
 
-**VPC에 연결된 VPN도 도메인도 없거나**, 계정에서 **컨테이너/ECR나 AWS Lambda를 쓸 수 없다면** 도구를
-**VPC 안의 단일 EC2 호스트에서 소스 그대로** 실행합니다 — 빌드하거나 가져올 이미지가 없습니다. 위 명령에 `--target ec2`를 붙이면
-되고, 앱을 여는 SSM 포트포워드 명령을 출력합니다. 배포한 뒤에는
-[소스가 호스트의 서브넷에서 오는 접속을 받게 하세요](../../../deploy/DEPLOYMENT.ko.md#소스가-앱의-접속을-받게-하기). 자세한 내용은
-[배포 가이드](../../../deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서-lambda-free)에
-있으며, 요지는:
+소스의 VPC에 있는 EC2 호스트 한 대에 도구를 소스 코드로 설치해 실행합니다. AWS Systems Manager(SSM)로
+접속하므로 로드 밸런서, 인증서, VPN, 도메인이 필요 없습니다. CDC도 AWS Lambda 없이 동작합니다.
 
-- 호스트가 소스에서 부트스트랩합니다(`git clone` + `uv sync` + **systemd** 서비스) — **Docker·ECR
-  없음**.
-- UI에는 SSM 포트포워드(Session Manager)로 접속하므로 ACM 인증서나 Cognito도 없습니다.
-- CDC는 Kafka를 **인프로세스로** 시드하므로 **오프셋 시더 Lambda가 생성되지 않습니다**(CDC는 커넥터
-  아티팩트를 위해 S3 플러그인 버킷은 여전히 자동 프로비저닝).
+내 컴퓨터에는 AWS CLI와
+[Session Manager 플러그인](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)이
+필요합니다. 호스트의 서브넷에서는 인터넷으로 나갈 수 있어야 합니다.
 
-데이터 경로(소스 → EC2 → DSQL)는 Fargate처럼 VPC 안에서 프라이빗하게 유지되며 구성 요소는 훨씬
-적습니다.
+**EC2 호스트에 도구를 배포하려면**
 
----
+1. 저장소를 clone한 디렉터리에서 다음 명령을 실행합니다. v0.1.603 이상이어야 합니다.
+
+   ```bash
+   uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
+   ```
+
+2. 변경 내용을 확인하고 승인합니다. 명령이 끝나면서 포트포워드 명령을 출력합니다.
+
+3. [소스가 호스트의 서브넷에서 오는 접속을 받게 합니다](../../../deploy/DEPLOYMENT.ko.md#소스가-앱의-접속을-받게-하기).
+
+4. 호스트가 앱을 설치하는 동안 약 4분 기다립니다. 그런 다음 포트포워드 명령을 실행하고, 앱을 쓰는 동안
+   계속 켜 둡니다.
+
+5. `http://localhost:8080`을 열고 [§1.5](#15-소스와-타깃-연결)로 갑니다.
+
+호스트를 업데이트하거나 삭제하는 방법은
+[배포 가이드](../../../deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서-lambda-free)에 있습니다.
 
 ## 1.5 소스와 타깃 연결
 
-도구를 열고 **Connect** 단계에서 시작합니다. 입력 항목:
+도구를 열면 **Connect** 화면이 나타납니다. 두 데이터베이스의 정보를 입력하고 각각 연결을 테스트합니다.
 
-| 항목 | 입력 내용 |
+**연결하려면**
+
+1. **Source engine**에서 **MySQL** 또는 **PostgreSQL**을 선택합니다.
+2. **Source (RDS / Aurora)** 아래의 필드를 채웁니다. [소스 필드](#소스-필드)를 참고하세요.
+3. 선택 사항: **AWS profile (optional)** 아래에서 Aurora DSQL, Secrets Manager, Amazon Bedrock에 쓸 AWS
+   자격증명을 고릅니다. 이 섹션은 도구가 AWS 프로파일을 찾았을 때만 나타납니다.
+4. **Test source connection**을 선택합니다.
+5. **Target (Aurora DSQL)** 아래의 필드를 채웁니다. [타깃 필드](#타깃-필드)를 참고하세요.
+6. **Test target connection**을 선택합니다.
+7. 두 테스트가 모두 성공하면 **Next: Evaluation**을
+   선택합니다([2장](02-evaluation-and-schema-conversion.md)).
+
+Full load + CDC를 쓸 계획이라면 Full Load를 시작하기 전에 소스도
+준비하세요([§1.6](#16-cdc를-위한-소스-준비)).
+
+### 소스 필드
+
+| 필드 | 입력할 내용 |
 |---|---|
-| **Source** | **소스 엔진**(MySQL 또는 PostgreSQL)을 고른 뒤 host, port, user, password — **또는** 이를 담은 Secrets Manager 시크릿 ARN/이름 — 을 입력. 기본 포트는 엔진에 따릅니다(MySQL은 **3306**, PostgreSQL은 **5432**). PostgreSQL은 연결할 단일 **데이터베이스**도 지정합니다. 두 엔진 모두 인증은 password 또는 Secrets Manager입니다(IAM 토큰 인증은 타깃 DSQL 전용). |
-| **Target** | Aurora DSQL **클러스터 엔드포인트**, 리전, 데이터베이스(`postgres`로 고정, 읽기 전용 표시), 사용자명(기본 `admin`). **비밀번호 없음** — 도구가 IAM 토큰 생성. |
+| **Host** | 데이터베이스의 엔드포인트. CDC를 쓰려면 writer의 엔드포인트를 입력합니다. |
+| **Port** | 기본값은 MySQL이 `3306`, PostgreSQL이 `5432`입니다. |
+| **Database** | **MySQL:** 비워 두면 모든 데이터베이스를 평가합니다. 하나만 지정할 수도 있습니다. **PostgreSQL:** 마이그레이션할 데이터베이스 하나. 스키마 이름이 아닙니다. 비워 두면 그 사용자의 기본 데이터베이스를 씁니다. |
+| **Authentication** | **Username & password** 또는 **AWS Secrets Manager**. 소스에는 IAM 인증을 지원하지 않습니다. |
 
-각 연결을 **테스트**합니다. 도구는 소스를 **읽기 전용**으로 읽어 도달성·권한을 확인하고, DSQL IAM
-토큰을 생성해 타깃에 연결되는지 확인합니다.
+**AWS Secrets Manager**를 선택했다면 `username`과 `password`가 들어 있는 시크릿의 ARN이나 이름을 입력하세요.
+호스트와 포트는 직접 입력해야 합니다. AWS에 배포한 도구는 스택의 `SourceSecretArn` 파라미터에 지정한 시크릿만
+읽을 수 있습니다. 이 값은 배포할 때 `--set SourceSecretArn=<시크릿 ARN>`으로 지정합니다.
 
-**자격증명은 세션별 프로세스 메모리에만 존재합니다.** 디스크·로그·리포트·작업 상태에 절대 기록되지
-않으며, 세션이 끝나면 폐기됩니다(이 도구의 엄격한 비타협 규칙입니다). 재시작하면 다시 입력합니다.
+### 타깃 필드
 
-> **단일 리전.** 이 도구는 Aurora DSQL을 지원하는 어느 리전에서나 동작하지만, **소스와 타깃은
-> 동일 리전에 있어야 하며** 크로스 리전 마이그레이션은 **지원되지 않습니다.** 도구도 그 리전에서
-> 실행하세요.
+| 필드 | 입력할 내용 |
+|---|---|
+| **Cluster endpoint** | Aurora DSQL 클러스터의 엔드포인트. AWS에 배포한 도구는 배포할 때 지정한 클러스터에만 연결할 수 있습니다. |
+| **AWS region** | 엔드포인트를 보고 자동으로 채워집니다. |
+| **Database** | 항상 `postgres`이며, 바꿀 수 없습니다. |
+| **Username** | 기본값은 `admin`입니다. 비밀번호는 없습니다. |
 
-두 연결이 모두 정상이면 **Evaluation**으로 넘어갑니다 — 도구가 양쪽 DB를 조사(introspect)해 호환성
-리포트를 만듭니다. 이후 안내 흐름은 Schema Conversion, Data Migration(Full Load만, 또는 CDC 추가),
-Validation, 그리고 마지막으로 **Cut over**(애플리케이션을 DSQL로 전환하는 런북)로 이어지며, 각각
-다음 장에서 다룹니다. **Full load + CDC를 계획한다면** 먼저 소스를 준비하세요
-([§1.6](#16-cdc를-위한-소스-준비)): 소스의 바이너리 로그(MySQL) 또는 논리 디코딩(PostgreSQL) 설정은
-Full Load를 시작하기 전에 갖춰져 있어야 합니다.
+### 자격증명을 다루는 방식
 
----
+입력한 자격증명은 현재 세션에서만 쓰이고, 메모리에만 보관됩니다. 도구는 이를 디스크, 로그, 리포트, 작업 상태에
+절대 기록하지 않습니다. 도구를 다시 시작하면 다시 입력하세요.
 
 ## 1.6 CDC를 위한 소스 준비
 
-*Full load + CDC(거의 무중단 전환)를 쓸 때만 해당하며, Full Load만 하는 마이그레이션은 이 절을
-건너뛰어도 됩니다.* CDC는 소스의 변경 스트림 — **MySQL 바이너리 로그**, 또는 PostgreSQL이라면 복제
-슬롯 + publication을 통한 **논리 디코딩 WAL** — 을 읽으므로, 아래 설정을 Full Load를 시작하기 전에
-한 번 해 두세요. 도구의 사전 점검 게이트가 CDC 시작 전에 각 항목을 검사해 무엇이 빠졌는지 정확히 알려
-줍니다.
+CDC를 쓰는 마이그레이션에만 필요합니다. **Full Load를 시작하기 전에** 끝내세요. 도구는 CDC를 시작하기 전에 이
+설정을 대부분 점검하고, 빠진 항목을 하나씩 알려 줍니다.
 
-**RDS/Aurora에서는 `my.cnf` / `postgresql.conf`를 편집하거나 `SET GLOBAL`을 실행할 수 없습니다.**
-서버 변수는 **파라미터 그룹**으로 설정하고(PostgreSQL의 `rds.logical_replication`은 정적(static)이라
-**재부팅이 필요합니다**), binlog 보존 같은 MySQL 운영 설정은 **RDS 저장 프로시저**(`mysql.rds_*`)로
-바꿉니다. 아래 표는 이 관리형 방식을 따릅니다.
+RDS와 Aurora에서 서버 변수는 사용자 지정 **파라미터 그룹**에서 바꿉니다. 기본 파라미터 그룹은 편집할 수 없기
+때문입니다. binlog 보존 기간은 저장 프로시저로 설정합니다.
+
+- [MySQL 소스](#mysql-소스)
+- [PostgreSQL 소스](#postgresql-소스)
 
 ### MySQL 소스
 
-| 설정 | 값 | 설정 방법 |
-|---|---|---|
-| 바이너리 로깅(`log_bin`) | `ON` | **RDS for MySQL:** 직접 켤 수 없음 — **자동 백업**을 켭니다(백업 보존 기간 > 0). **Aurora MySQL:** `binlog_format`을 설정하기 전에는 꺼져 있습니다. |
-| `binlog_format` | `ROW` | **RDS:** 인스턴스에 연결된 커스텀 DB 파라미터 그룹. **Aurora:** **클러스터 수준** 파라미터 — 커스텀 DB *클러스터* 파라미터 그룹(기본 그룹은 변경 불가)에서 설정하고, `OFF`(기본값)였다면 클러스터를 **재부팅**합니다. |
-| `binlog_row_image` | `FULL` | 같은 파라미터 그룹. 기본값이지만 명시적으로 설정하세요. |
-| `binlog_row_value_options`(MySQL 8.0+) | 비워 둠 | 같은 파라미터 그룹. `PARTIAL_JSON`은 JSON 업데이트를 CDC가 적용할 수 없는 diff로 기록합니다. 비운 뒤에는 소스를 재부팅하거나 애플리케이션의 커넥션 풀을 재활용하세요 — 변경 전에 열린 커넥션은 계속 diff를 기록합니다. |
-| binlog 보존 | 안전한 기본값은 **168시간(7일)** | RDS for MySQL·Aurora MySQL 모두 `CALL mysql.rds_set_configuration('binlog retention hours', 168);`. Aurora MySQL 최댓값은 **2160**시간(90일)이며, 전환 후 다시 줄여도 됩니다. |
-| 복제 사용자 | `SELECT`, `REPLICATION CLIENT`, `REPLICATION SLAVE`, `RELOAD`, `LOCK TABLES`. MySQL 8.0.19 이상에서 애플리케이션이 XA 트랜잭션을 쓰면 `XA_RECOVER_ADMIN`도 | admin 계정이 아니라 전용 최소 권한 사용자를 쓰세요. `RELOAD`, `LOCK TABLES`는 초기 스냅샷 정리용입니다. |
-| `gtid_mode` | `ON` — 권장(필수 아님) | 파라미터 그룹. Full Load 전에 정하고 cut over까지 바꾸지 마세요. |
+**MySQL 소스를 준비하려면**
 
-앞의 네 행은 **필수 요건**입니다 — 충족 안 되면 게이트가 CDC를 실패 처리합니다.
+1. 바이너리 로깅을 켭니다.
+   - **RDS for MySQL:** 자동 백업을 켜고, 백업 보존 기간을 0보다 크게 설정합니다.
+   - **Aurora MySQL:** 2단계를 마치면 켜집니다.
 
-- **binlog 보존.** RDS/Aurora는 바이너리 로그를 공격적으로 삭제합니다 — **Aurora MySQL은 24시간만
-  보존**합니다. CDC는 Full Load 중 캡처한 **워터마크**부터 재개하므로, 그 위치의 binlog가 **CDC 시작
-  시점에 여전히 존재해야** 하고, CDC 스택(MSK + MSK Connect) 배포에만 **약 15~20분**이 걸린 뒤에야
-  스트리밍이 시작됩니다. Full Load와 CDC 시작 사이의 간격 + 따라잡기 시간을 덮는 기간을 고르세요.
-  게이트는 보존이 미설정이거나 24시간 미만이면 **경고(WARN)만** 하고 차단하지는 않습니다. Full Load가
-  얼마나 걸릴지는 사용자만 알기 때문입니다.
-- **GTID.** `gtid_mode=ON`이면 CDC가 GTID로 위치를 잡아, 바이너리 로그 파일이 다른 복제본으로 장애
-  조치(failover)한 뒤에도 이어집니다. `OFF`, `OFF_PERMISSIVE`, `ON_PERMISSIVE`이면 binlog
-  `file:position`을 씁니다. `gtid_mode`가 `ON`이 아닐 때 기록된 시작 지점으로는 — 또는 `ON`이 아닐 때
-  마지막으로 시작한 CDC 스택으로는 — `ON`이 된 뒤 CDC를 시작할 수 없습니다
-  ([§6.2](06-limitations.md#62-마이그레이션-프로세스-한계)).
-- **GTID가 없으면** Full load + CDC 실행은 `FLUSH BINARY LOGS`로 그 `file:position` 시작 지점을 정확하게
-  맞추며, 여기에는 `RELOAD`가 필요합니다(데이터를 쓰지 않고 테이블도 잠그지 않으며, binlog가 새
-  파일로 넘어갑니다). enhanced binlog를 쓰는 Aurora MySQL에서는 도구가 이에 의존하지 않으므로 그런
-  실행에는 `gtid_mode=ON`이 필요합니다(또는 enhanced binlog를 꺼야 합니다 — 어느 쪽이든 라이터 재부팅이
-  필요합니다) ([§3.5](03-full-load.md#35-워터마크--cdc로의-다리)).
+2. 다음 파라미터를 설정합니다. Aurora MySQL에서는 DB *클러스터* 파라미터 그룹을 씁니다.
+
+   | 파라미터 | 값 | 참고 |
+   |---|---|---|
+   | `binlog_format` | `ROW` | Aurora MySQL의 기본값은 `OFF`입니다. |
+   | `binlog_row_image` | `FULL` | 기본값입니다. 누가 바꾸지 않았는지 확인하세요. |
+   | `binlog_row_value_options` | 비워 둠 | MySQL 8.0 이상에 해당합니다. `PARTIAL_JSON`이면 JSON의 바뀐 부분만 기록되는데, CDC는 이런 부분 업데이트를 적용할 수 없습니다. |
+
+3. 변경한 내용을 적용합니다.
+   - **다른 파라미터 그룹을 연결했다면:** 소스를 재부팅합니다. Aurora MySQL에서는 writer를 재부팅합니다.
+   - **Aurora MySQL에서 `binlog_format`을 바꿨다면:** writer를 재부팅합니다.
+   - **`binlog_row_value_options`를 비웠다면:** 재부팅하거나, 애플리케이션 커넥션 풀의 연결을 모두 새로 맺습니다.
+     이미 열려 있던 연결은 계속 JSON 부분 업데이트를 기록하고, CDC는 그 변경을 오류 없이 빠뜨립니다.
+
+4. 바이너리 로그를 7일 동안 보존합니다.
+
+   ```sql
+   CALL mysql.rds_set_configuration('binlog retention hours', 168);
+   ```
+
+   [binlog 보존 기간 정하기](#binlog-보존-기간-정하기)를 참고하세요.
+
+5. 마이그레이션 전용 사용자를 만듭니다. 관리자 계정은 쓰지 마세요.
+
+   ```sql
+   CREATE USER 'migrator'@'%' IDENTIFIED BY '<password>';
+   GRANT SELECT, REPLICATION CLIENT, REPLICATION SLAVE, RELOAD, LOCK TABLES
+     ON *.* TO 'migrator'@'%';
+   ```
+
+   MySQL 8.0.19 이상이고 애플리케이션이 XA 트랜잭션을 쓴다면 `XA_RECOVER_ADMIN`도 부여하세요.
+
+6. 권장: GTID를 쓸지 지금 정합니다. [GTID 사용 여부 정하기](#gtid-사용-여부-정하기)를 참고하세요.
+
+1단계와 2단계의 설정이 하나라도 잘못되었거나, 사용자에게 `SELECT`, `REPLICATION CLIENT`,
+`REPLICATION SLAVE` 중 하나라도 없으면 CDC를 시작할 수 없습니다.
+
+#### binlog 보존 기간 정하기
+
+CDC는 Full Load가 기록한 위치에서 시작합니다. 이 위치를 **워터마크**라고 합니다. CDC를 시작할 때 그 위치의
+바이너리 로그가 남아 있어야 합니다. 보존 기간을 설정하지 않으면 Aurora MySQL은 보통 하루 안에 로그를 지우고,
+RDS for MySQL은 로그를 보존하지 않습니다.
+
+- **충분한 기간을 고르세요.** Full Load, CDC 인프라 배포, CDC가 따라잡는 데 걸리는 시간을 모두 포함해야
+  합니다. 인프라 배포는 보통 약 5분이지만 20분으로 잡으세요.
+- **최댓값**은 RDS for MySQL이 168시간(7일), Aurora MySQL이 2160시간(90일)입니다.
+- **도구는 경고만 합니다.** 보존 기간이 설정되지 않았거나 24시간보다 짧을 때 경고합니다. Full Load가 얼마나
+  걸릴지는 도구가 알 수 없습니다.
+- **소스의 스토리지를 지켜보세요.** cut over가 끝나면 보존 기간을 다시 줄이세요.
+
+#### GTID 사용 여부 정하기
+
+`gtid_mode`는 Full Load 전에 설정하고 cut over까지 바꾸지 마세요. 나중에 켜면, 켜기 전에 기록한 시작
+지점에서는 CDC를 시작할 수 없습니다. 켜기 전에 마지막으로 실행한 CDC 인프라에서도
+마찬가지입니다([§6.2](06-limitations.md#mysql-gtid_mode)).
+
+- **`gtid_mode=ON`(권장):** 바이너리 로그 파일이 다른 복제본으로 페일오버해도 CDC가 이어집니다.
+  `enforce_gtid_consistency=ON`도 함께 설정하세요.
+- **그 밖의 값:** CDC는 동작합니다. 다만 Full load + CDC에서는 `FLUSH BINARY LOGS`를 한 번 실행하기 위해
+  `RELOAD` 권한이 필요합니다([§3.5](03-full-load.md#35-워터마크--full-load와-cdc를-잇는-시작-지점)).
+- **enhanced binlog를 쓰는 Aurora MySQL:** Full load + CDC에는 `gtid_mode=ON`이 필요합니다. 그렇게 할 수 없다면
+  enhanced binlog를 끄세요. 어느 쪽이든 writer를 재부팅해야 합니다.
 
 ### PostgreSQL 소스
 
-| 설정 | 값 | 설정 방법 |
-|---|---|---|
-| 논리 디코딩(`wal_level`) | `logical` — **필수 요건**(충족 안 되면 게이트가 CDC를 실패 처리) | **RDS for PostgreSQL / Aurora PostgreSQL**에서는 커스텀 DB(클러스터) 파라미터 그룹에서 정적 파라미터 **`rds.logical_replication=1`을** 설정한 뒤 **재부팅**하세요(Aurora: 라이터를 재부팅). |
-| 엔드포인트 | 스탠바이가 아니라 클러스터 **라이터**(`pg_is_in_recovery()`가 false여야 함) | 스탠바이는 복제 슬롯을 호스팅할 수 없습니다. |
-| 복제 사용자 | 논리 복제 슬롯을 생성·읽을 수 있어야 함 — **superuser**이거나, **REPLICATION 역할 속성**(`pg_roles.rolreplication`)을 갖거나, **`rds_replication`** 멤버 — 그리고 스냅샷을 위해 마이그레이션 대상 테이블에 대한 **SELECT** | admin 계정이 아니라 전용 최소 권한 사용자를 쓰세요. RDS/Aurora에서는 REPLICATION 속성을 직접 부여할 수 없습니다. (이는 community의 `REPLICATION` 객체 권한이 아닙니다.) |
-| 복제되는 모든 테이블의 `REPLICA IDENTITY`(파티션된 테이블은 모든 파티션) | `DEFAULT`는 `DEFERRABLE`이 아닌 유효한 기본 키, `USING INDEX`는 유효한 고유 인덱스, `FULL`(`ALTER TABLE … REPLICA IDENTITY FULL`)은 어떤 테이블에도 동작하지만 PostgreSQL 18에서 생성 컬럼이 있는 테이블은 예외 | 없으면 테이블이 publication에 들어간 뒤 그 테이블의 모든 UPDATE/DELETE가 소스에서 실패하므로, 사전 요구사항 검사가 실패로 판정하고 Full Load는 소스에서 아무것도 바꾸기 전에 멈춥니다. |
-| 복제 슬롯 / `max_wal_senders` 여유 | 빈 슬롯과 walsender | 비차단 **경고(WARN)**: 슬롯 항목이 남아 있어도 walsender 풀이 가득 차면 새 슬롯이 막힙니다. |
+**PostgreSQL 소스를 준비하려면**
 
-- **바꿔야 할 보존 설정이 없습니다.** 도구가 Full Load 일관성 지점에서 생성하는
-  **논리 복제 슬롯**이 해당 LSN부터 필요한 WAL을 **고정(pin)하므로** 약 15~20분의 CDC 스택
-  프로비저닝도 안전합니다. 위험은 반대 방향에 있습니다: **비활성/미소비 슬롯이 계속 WAL을 고정해 소스
-  디스크를 가득 채울 수 있으므로** WAL/슬롯 상태를 모니터링하세요. 도구가 `wal_status`를 노출하며,
-  `wal_status='lost'`는 슬롯이 무효화됐다는 뜻으로 → gapless 재개가 깨졌으니 → Start CDC가 차단하며 해결
-  경로를 알려 줍니다([§4.3](04-cdc-and-dsql-constraints.md)): Full load + CDC에서는 **Drop & reload**로
-  Full Load를 다시 실행하되, 스택의 커넥터를 전에 시작했다면 먼저 Delete CDC infrastructure 후 다시
-  배포합니다.
+1. 사용자 지정 파라미터 그룹에서 `rds.logical_replication`을 `1`로 설정합니다. Aurora PostgreSQL에서는 DB
+   *클러스터* 파라미터 그룹을 씁니다.
+
+2. 소스를 재부팅합니다. Aurora PostgreSQL에서는 writer를 재부팅합니다. 그러면 `SHOW wal_level;`이 `logical`을
+   반환합니다.
+
+3. 마이그레이션 전용 사용자를 만듭니다. 관리자 계정은 쓰지 마세요. 다음 권한이 필요합니다.
+   - 복제 슬롯을 만들 권한: `GRANT rds_replication TO migrator;`
+   - 마이그레이션하는 모든 테이블에 대한 `SELECT`.
+   - 데이터베이스에 대한 `CREATE`와 마이그레이션하는 테이블의 소유권. PostgreSQL에서 publication을 만들려면
+     둘 다 필요합니다. 테이블을 소유한 역할의 멤버여도 됩니다.
+
+4. 마이그레이션하는 모든 테이블에 쓸 수 있는 `REPLICA IDENTITY`가 있는지 확인합니다.
+   [REPLICA IDENTITY 확인하기](#replica-identity-확인하기)를 참고하세요.
+
+5. **Connect** 화면에서 writer의 엔드포인트를 씁니다. 스탠바이는 CDC에 쓸 수 없습니다.
+
+이 중 하나라도 빠지면 CDC를 쓰는 마이그레이션을 진행할 수 없습니다. 소스에는 빈 복제 슬롯과 빈 WAL
+sender도 하나씩 필요합니다. 빈 것이 없으면 도구가 경고하고, `max_replication_slots`나 `max_wal_senders`가
+0이면 진행을 막습니다. 두 파라미터 모두 바꾸면 재부팅해야 합니다.
+
+#### REPLICA IDENTITY 확인하기
+
+PostgreSQL이 `UPDATE`나 `DELETE`를 복제하려면 `REPLICA IDENTITY`가 필요합니다. 일반적인 기본 키가 있는
+테이블은 기본 설정으로 충분합니다. 파티션된 테이블은 모든 파티션에 필요합니다. 쓸 수 있는 설정은 다음과
+같습니다.
+
+| 설정 | 쓸 수 있는 경우 |
+|---|---|
+| `DEFAULT` | 테이블에 `DEFERRABLE`이 아닌 유효한 기본 키가 있을 때. |
+| `USING INDEX` | 지정한 고유 인덱스가 유효할 때. |
+| `FULL` | 모든 테이블. 단, PostgreSQL 18에서 생성 컬럼이 있는 테이블은 예외입니다. |
+
+설정을 바꾸려면 `ALTER TABLE <table> REPLICA IDENTITY FULL;`을 실행하세요. 쓸 수 있는 설정이 없는 테이블이
+있으면 Full Load는 소스에서 아무것도 바꾸기 전에 멈춥니다. 그대로 진행하면 그 테이블의 모든 `UPDATE`와
+`DELETE`가 소스에서 실패하기 때문입니다.
+
+#### 복제 슬롯 지켜보기
+
+PostgreSQL에는 따로 설정할 보존 기간이 없습니다. Full load + CDC에서는 도구가 Full Load를 시작할 때 복제
+슬롯을 만들고, 이 슬롯이 CDC에 필요한 WAL을 보존합니다. `max_slot_wal_keep_size`가 `-1`이 아니면 보존하는
+WAL의 양이 제한되며, 도구가 이를 경고합니다.
+
+> [!WARNING]
+> 아무도 읽지 않는 슬롯은 WAL을 계속 쌓아 소스의 디스크를 가득 채울 수 있습니다. Full Load부터 cut
+> over까지 소스의 남은 스토리지를 모니터링하세요.
+
+도구에 `wal_status='lost'`가 표시되면 PostgreSQL이 슬롯을 무효화한 것이며, Start CDC가 차단됩니다. Full load +
+CDC에서는 다음과 같이 복구하세요.
+
+1. 스택의 커넥터를 전에 시작한 적이 있다면 **Delete CDC infrastructure**를 선택한 뒤 다시 배포합니다.
+2. **Drop & reload**로 Full Load를 다시 실행합니다.
+
+다른 경우는 [§4.3](04-cdc-and-dsql-constraints.md#43-무손실-full-load--cdc-핸드오프)을 참고하세요.
 
 ---
 
-**다음:** [2. Evaluation과 Schema Conversion →](02-evaluation-and-schema-conversion.md)
+| ← 이전 | 다음 → |
+| :--- | ---: |
+| [0. 시작하기 전에](00-before-you-begin.md) | [2. Evaluation과 Schema Conversion](02-evaluation-and-schema-conversion.md) |

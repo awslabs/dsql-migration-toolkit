@@ -203,9 +203,9 @@ def test_the_prerequisite_run_uses_the_same_types() -> None:
 
 
 @pytest.mark.parametrize("lang, phrase", [
-    ("en", "Create a domain over `character varying` with no length over `text` instead"),
-    ("ko", "길이가 없는 `character varying`을 기반으로 한 domain은 대신 `text`를 기반으로 만드세요"),
-    ("ja", "長さのない `character varying` を基にした domain は、代わりに `text` を基にして作成してください"),
+    ("en", "**A domain over `character varying` with no length:** create it over `text`."),
+    ("ko", "**길이 없는 `character varying`의 도메인**은 `text`를 기반으로 만드세요."),
+    ("ja", "**長さの指定がない `character varying` に基づくドメイン** は、`text` に基づくドメインとして作成してください"),
 ])
 def test_the_manual_says_to_create_it_over_text(lang: str, phrase: str) -> None:
     from pathlib import Path
@@ -213,5 +213,9 @@ def test_the_manual_says_to_create_it_over_text(lang: str, phrase: str) -> None:
     page = Path(__file__).resolve().parents[1] / "docs" / "manual" / lang / (
         "02-evaluation-and-schema-conversion.md")
     (row,) = [line for line in page.read_text(encoding="utf-8").splitlines()
-              if line.startswith("| A domain (`CREATE DOMAIN`)")]
+              if line.startswith("| ") and " (`CREATE DOMAIN`) |" in line]
+    heading = {"en": "##### Domains\n", "ko": "##### 도메인\n", "ja": "##### ドメイン\n"}.get(lang)
+    if heading:  # the page keeps this under its own heading, not in the row
+        row = page.read_text(encoding="utf-8").split(heading, 1)[1].split("\n#", 1)[0]
+        row = " ".join(row.split())
     assert phrase in row and "65,535" in row and "1 MiB" in row

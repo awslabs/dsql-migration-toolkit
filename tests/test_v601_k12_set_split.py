@@ -554,12 +554,12 @@ def test_each_block_is_rebuilt_once_however_many_statements_it_splits(monkeypatc
 # -- The manual (9.1) -----------------------------------------------------------------------
 
 _BODY_SENTENCE = {
-    "en": "One in a stored program's body is left as written, flagged with the statement to run "
+    "en": "In a stored program's body it stays as one statement, flagged with the statement to run "
     "for each setting.",
-    "ko": "저장 프로그램 본문 안의 이런 `SET`은 쓴 그대로 두고, 설정마다 따로 실행할 문장과 함께 "
-    "표시합니다.",
-    "ja": "ストアドプログラムの本体の中のものは書かれたまま残り、設定ごとに個別に実行する文を添えて"
-    "フラグが付きます。",
+    "ko": "저장 프로그램 본문 안에서는 나누지 않고 SQL 문 하나로 두며, 검토 대상입니다. 설정마다 실행할 SQL 문은 "
+    "노트가 알려 줍니다.",
+    "ja": "ストアドプログラムの本体にある場合は、1 つの文のまま残って要確認になり、設定ごとに実行する文が"
+    "注記に示されます。",
 }
 
 
@@ -578,15 +578,15 @@ def test_9_1_says_a_set_of_several_in_a_body_is_left_as_written(lang: str) -> No
 
 
 _ENDING_BODY_SENTENCE = {
-    "en": "A `COMMIT` or `ROLLBACK` in a stored program's body is left as written.",
-    "ko": "저장 프로그램 본문 안의 `COMMIT`과 `ROLLBACK`은 쓴 그대로 둡니다.",
-    "ja": "ストアドプログラムの本体の中の `COMMIT` と `ROLLBACK` は書かれたまま残ります。",
+    "en": "A `COMMIT`, `ROLLBACK`, `SET` or `CREATE INDEX` in a stored program's body is left as written.",
+    "ko": "저장 프로그램 본문 안의 `COMMIT`, `ROLLBACK`, `SET`, `CREATE INDEX`는 쓴 그대로 둡니다.",
+    "ja": "ストアドプログラムの本体にある `COMMIT`、`ROLLBACK`、`SET`、`CREATE INDEX` は、書かれたまま残ります。",
 }
-# The chain paragraph's last sentence: the one on RELEASE.
+# The transactions section's last bullet: the one on RELEASE.
 _RELEASE_SENTENCE = {
-    "en": "MySQL's `RELEASE`, which also closes the connection, is flagged.",
-    "ko": "연결까지 닫는 MySQL의 `RELEASE`는 표시합니다.",
-    "ja": "接続も閉じる MySQL の `RELEASE` にはフラグを付けます。",
+    "en": "MySQL's `RELEASE`, which also closes the connection, is left out and flagged.",
+    "ko": "MySQL의 `RELEASE`는 연결까지 닫습니다. 이 부분은 빼며, 검토 대상입니다.",
+    "ja": "MySQL の `RELEASE` は接続も閉じる指定です。これは削除され、要確認になります。",
 }
 
 
@@ -597,10 +597,8 @@ def test_9_1_says_a_commit_or_rollback_in_a_body_is_left_as_written(lang: str) -
     text = _page(lang, "09-query-validation.md")
     section = text.split(_flat(lang, "## 9.1"), 1)[1].split(_flat(lang, "## 9.2"), 1)[0]
     assert _has(lang, section, _ENDING_BODY_SENTENCE[lang]), lang
-    # Right after the chain paragraph's sentence on RELEASE.
-    release = _flat(lang, _RELEASE_SENTENCE[lang]).strip()
-    body = _flat(lang, _ENDING_BODY_SENTENCE[lang]).strip()
-    assert section.index(body) == section.index(release) + len(release) + (lang != "ja"), lang
+    # The bullet on RELEASE is a line of its own.
+    assert _has(lang, section, _RELEASE_SENTENCE[lang]), lang
 
 
 def test_fact_the_ending_sentence_holds_for_each_stored_program_sqlglot_reads() -> None:

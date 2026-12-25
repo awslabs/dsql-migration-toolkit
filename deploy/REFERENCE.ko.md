@@ -12,7 +12,7 @@ _언어: [English](REFERENCE.md) | **한국어** | [日本語](REFERENCE.ja.md)_
 - [운영자 사용자 만들기 (Cognito) — Cognito를 켰을 때만](#운영자-사용자-만들기-cognito--cognito를-켰을-때만)
 - [검증](#검증)
 - [직접 업데이트하기, 유지되는 것, 롤백](#직접-업데이트하기-유지되는-것-롤백)
-- [AI 보조 변환 활성화 (Optional)](#ai-보조-변환-활성화-optional)
+- [AI 어시스트 변환 활성화 (Optional)](#ai-어시스트-변환-활성화-optional)
 - [모두 직접 제거하기](#모두-직접-제거하기)
 - [단일 EC2 호스트](#단일-ec2-호스트)
 - [사용되는 AWS 서비스](#사용되는-aws-서비스)
@@ -57,7 +57,7 @@ _언어: [English](REFERENCE.md) | **한국어** | [日本語](REFERENCE.ja.md)_
 | **소스 DB 도달 경로** | `SourceDbSecurityGroupId`(권장) / `SourceDbCidr` | **둘 중 최소 하나 필수** — 태스크가 소스 DB(`SourceDbPort`)로 egress하도록. `SourceDbSecurityGroupId`는 소스 DB SG로 egress를 범위 제한, SG id가 없으면 `SourceDbCidr` 사용. 둘 다 비우면 배포가 거부됩니다(소스로 가는 경로 없음). |
 | **커스텀 도메인** | `AppDomainName` | 자체 Route 53 도메인으로 ALB를 front할 때만. |
 | **공개 접근 / Cognito** | `AlbScheme`, `AllowedIngressCidr`, `EnableCognitoAuth`, `CognitoDomainPrefix` | UI를 공개할 때만; 기본은 `internal`(로그인 없음). |
-| **AI 보조** | `EnableAiAssist`, `BedrockModelId`, `BedrockRegion` | Amazon Bedrock 보조 변환을 켤 때만(모델 선택; `BedrockModelArns`로 좁히지 않으면 IAM은 모든 Anthropic 모델 허용). |
+| **AI 어시스트** | `EnableAiAssist`, `BedrockModelId`, `BedrockRegion` | Amazon Bedrock 보조 변환을 켤 때만(모델 선택; `BedrockModelArns`로 좁히지 않으면 IAM은 모든 Anthropic 모델 허용). |
 | **커스텀 이미지 / 사이징** | `ContainerImageUri`, `ContainerCpu`, `ContainerMemory` | 프라이빗 ECR 이미지나 기본 외 태스크 크기일 때만. |
 
 </details>
@@ -252,7 +252,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     # SourceSecretArn=...   # 옵션 — 기존 소스 시크릿을 재사용할 때만
 ```
 
-AI 관련 세 줄은 [AI 보조](#ai-보조-변환-활성화-optional)를 켭니다. 모델도 AWS 계정에서 한 번 활성화해야
+AI 관련 세 줄은 [AI 어시스트](#ai-어시스트-변환-활성화-optional)를 켭니다. 모델도 AWS 계정에서 한 번 활성화해야
 합니다. 쓰지 않으려면 세 줄을 빼세요.
 
 외부 접속 + Cognito 로그인을 쓰려면 `--parameter-overrides`에 다음을 추가하세요:
@@ -444,7 +444,7 @@ Evaluation → Schema Conversion → Data Migration → Validation → Cut over)
 
 변경은 앱 전체(단일 태스크)에 적용되고 재시작 시 시작 기본값으로 리셋됩니다. 고급 운영자는
 `DSQL_MIGRATOR_LOG_LEVEL` / `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT` 환경 변수로 시작 기본값을 설정할 수
-있지만, Settings 다이얼로그가 의도된 경로입니다.
+있지만, Settings 대화 상자가 의도된 경로입니다.
 
 ## 직접 업데이트하기, 유지되는 것, 롤백
 
@@ -495,7 +495,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > `jobs/` 접두사, 템플릿이 `DSQL_MIGRATOR_SESSION_STATE_BUCKET`과 `DSQL_MIGRATOR_JOB_STATE_BUCKET`을
 > 설정)에 보관되므로, 같은 브라우저로 재연결하면 Evaluation을 다시 실행하지 않고도 같은 단계로 돌아가
 > Evaluation 결과, 스키마 선택, 테이블 선택, 제외 규칙, CDC 시작 지점을 그대로 씁니다. **살아남지
-> 않는 것**: 연결 자격 증명(메모리에만 보관되므로 Connect 단계에서 소스와 타깃 연결을 다시 테스트)과 그
+> 않는 것**: 연결 자격증명(메모리에만 보관되므로 Connect 단계에서 소스와 타깃 연결을 다시 테스트)과 그
 > 순간 실행 중이던 작업입니다. 진행 중인 Full Load는 중단되어 끝난 테이블은 유지된 채 실패로 표시되고,
 > **Retry unfinished tables**가 중단된 테이블마다 처음부터 다시 적재하므로 큰 테이블도 처음부터 다시
 > 읽습니다. CDC 단계가 이미 시작한 CloudFormation 작업은 AWS에서 계속 진행되고, 재연결하면 CDC 단계가
@@ -518,9 +518,9 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > 멈추고 CDC 인프라를 삭제한 뒤 다시 배포하라고 안내합니다: 그렇게 하지 마세요. CDC 인프라를 삭제하면
 > 스트림이 도달한 위치를 잃습니다. 대신 이 버전이나 그 이후 버전을 실행하세요.
 
-## AI 보조 변환 활성화 (Optional)
+## AI 어시스트 변환 활성화 (Optional)
 
-AI 보조는 opt-in이며 `bedrock:InvokeModel`과 `bedrock:InvokeModelWithResponseStream`을 **`anthropic.` 공급자로
+AI 어시스트는 opt-in이며 `bedrock:InvokeModel`과 `bedrock:InvokeModelWithResponseStream`을 **`anthropic.` 공급자로
 범위를 제한해** 부여합니다. 첫 배포 때든 그 뒤든 이렇게 켭니다.
 
 ```bash
@@ -541,7 +541,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     BedrockRegion=$AWS_REGION
 ```
 
-**AI 보조는 Amazon Bedrock에서만 동작합니다.** Bedrock이 유일한 AI 백엔드이며 —
+**AI 어시스트는 Amazon Bedrock에서만 동작합니다.** Bedrock이 유일한 AI 백엔드이며 —
 이 도구에는 Anthropic/OpenAI(또는 그 외) API 키를 직접 입력하는 칸이 없습니다. 따라서
 선택할 수 있는 모델은 AWS 자격증명으로 호출하는 Bedrock 파운데이션 모델뿐입니다.
 모델은 `BedrockModelId`로 지정합니다(기본값 `global.anthropic.claude-sonnet-5`).
@@ -659,7 +659,7 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 | `StateVolumeSizeGiB` | 아니오 | `20` | 보존형 EBS 상태 볼륨; 대형 테이블 Full Load의 로컬 CSV 스필오버는 크게. |
 | `SourceSecretArn` | 아니오 | `""` | 기존 소스 자격증명 시크릿 재사용 시에만(그 외에는 UI에서 사용자/비밀번호 입력). |
 | `EnableActivityLogCloudWatch` | 아니오 | `false` | `true`면 앱이 활동 로그 이벤트마다 JSON 한 줄을 stdout으로도 내보내고, 이 호스트에서는 CloudWatch가 아니라 journald가 이를 수집(`journalctl -u dsql-migrator`). **Settings → Activity log**(*Mirror to the system journal*)에서 런타임에도 전환할 수 있고, 재시작하면 `/etc/dsql-migrator.env`에 있는 값으로 돌아감([업데이트가 호스트에서 바꾸는 것](#업데이트가-호스트에서-바꾸는-것) 참고). |
-| `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | 아니오 | off / `global.anthropic.claude-sonnet-5` | opt-in Bedrock AI 보조(EC2에서는 IAM 범위를 모델에서 도출). |
+| `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | 아니오 | off / `global.anthropic.claude-sonnet-5` | opt-in Bedrock AI 어시스트(EC2에서는 IAM 범위를 모델에서 도출). |
 | `KeyName` | 아니오 | `""` | 선택적 SSH 키; SSM이 기본 접속 경로라 보통 비워둠(호스트에 인바운드 규칙 자체가 없음). |
 
 > [!WARNING]
@@ -929,7 +929,7 @@ Debezium은 MSK Connect *위에서* 실행되는 오픈소스 소프트웨어입
 | Amazon Aurora DSQL | 마이그레이션 타깃(PostgreSQL 호환, IAM 인증, OCC). |
 | Amazon S3 | 커넥터 플러그인 아티팩트, CodeBuild 소스. |
 | Amazon CloudWatch (Logs) | 앱·커넥터 로그, CDC lag / 메트릭. |
-| Amazon Bedrock | 선택적 AI 보조(컨트롤 플레인만). |
+| Amazon Bedrock | 선택적 AI 어시스트(컨트롤 플레인만). |
 | AWS CloudFormation | 두 스택의 IaC. |
 
 > **참고** — 일반 배포는 ECR Public 이미지를 그대로 사용하므로 빌드가 없습니다. **AWS CodeBuild**는 런타임
@@ -972,20 +972,20 @@ Debezium은 MSK Connect *위에서* 실행되는 오픈소스 소프트웨어입
 | `DSQL_MIGRATOR_JOB_STATE_PATH` | `job_state.sqlite` | Full Load 작업 스냅샷(상태, 테이블별 진행률, 워터마크) — 재시작 후 재개용. |
 | `DSQL_MIGRATOR_ACTIVITY_LOG_PATH` | `migration_activity.log` | 구조화된 활동 로그(이벤트당 UTC 타임스탬프 JSON 한 줄); UI에서 다운로드, 크기 제한·회전(~20 MB × 백업 4개). |
 | `DSQL_MIGRATOR_SESSION_STATE_PATH` | `session_state.sqlite` | 세션별 비밀 아닌 워크벤치 상태 — 재연결 브라우저가 이어서 작업. `DSQL_MIGRATOR_STORAGE_SECRET`과 함께 사용. 로컬 디스크 — Fargate 배포는 아래 durable S3 스토어를 대신 사용. |
-| `DSQL_MIGRATOR_SESSION_STATE_BUCKET` | _(미설정)_ | 세션 스냅샷용 durable S3 스토어 — 인프로세스 재시작뿐 아니라 Fargate 태스크 교체(재배포)까지 재개가 유지됨. Fargate 배포가 관리형 플러그인 버킷으로 자동 설정(설정 불필요): 버킷의 이전 이름 `mysql-dsql-migrator-plugins-<account>-<region>`을 지정하며, 앱은 이를 관리형 버킷으로 읽음: 새 배포는 `mysql-dsql-migrator-plugins-<account>-<region>-an`, 이전 이름의 버킷이 있는 배포는 그 버킷(위의 *관리형 버킷 소유권* 보안 노트 참고). 로컬은 미설정 시 위 SQLite 경로 사용. `DSQL_MIGRATOR_JOB_STATE_BUCKET`은 Full Load 작업 스냅샷에 같은 역할. 그 밖의 이름은 지정한 그대로 사용. 두 버킷에 보내는 모든 요청은 이 자격 증명의 AWS 계정을 버킷의 예상 소유자로 지정하므로, 다른 계정이 소유한 버킷은 절대 사용하지 않음: 앱이 쓸 수 있는 버킷이 없으면 상태를 저장하지도 복원하지도 않고, 앱이 모든 화면 위에 그 거부를 표시하며, 활동 로그에 기록. |
+| `DSQL_MIGRATOR_SESSION_STATE_BUCKET` | _(미설정)_ | 세션 스냅샷용 durable S3 스토어 — 인프로세스 재시작뿐 아니라 Fargate 태스크 교체(재배포)까지 재개가 유지됨. Fargate 배포가 관리형 플러그인 버킷으로 자동 설정(설정 불필요): 버킷의 이전 이름 `mysql-dsql-migrator-plugins-<account>-<region>`을 지정하며, 앱은 이를 관리형 버킷으로 읽음: 새 배포는 `mysql-dsql-migrator-plugins-<account>-<region>-an`, 이전 이름의 버킷이 있는 배포는 그 버킷(위의 *관리형 버킷 소유권* 보안 노트 참고). 로컬은 미설정 시 위 SQLite 경로 사용. `DSQL_MIGRATOR_JOB_STATE_BUCKET`은 Full Load 작업 스냅샷에 같은 역할. 그 밖의 이름은 지정한 그대로 사용. 두 버킷에 보내는 모든 요청은 이 자격증명의 AWS 계정을 버킷의 예상 소유자로 지정하므로, 다른 계정이 소유한 버킷은 절대 사용하지 않음: 앱이 쓸 수 있는 버킷이 없으면 상태를 저장하지도 복원하지도 않고, 앱이 모든 화면 위에 그 거부를 표시하며, 활동 로그에 기록. |
 | `DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM` | `4` (≤16) | 동시에 로드하는 테이블, 또는 큰 테이블의 부분 수(각각 worker 프로세스 하나). 큰 실행에서는 태스크의 vCPU 수(최대 16)로 설정. |
 | `DSQL_MIGRATOR_FULL_LOAD_BATCH_PARALLELISM` | `8` (≤32) | 테이블 또는 부분당 in-flight `INSERT … ON CONFLICT` 배치의 최대 수(그 안에서 읽는 키 범위당 최대 2개, 이 값이 더 작지 않으면 최소 4개), 실행당 최대 128개: Aurora DSQL 테이블의 키 범위 하나는 동시 진행 배치 수와 관계없이 약 20,000 rows/s를 쓰므로(2026년 10월, Aurora DSQL의 2026년 11월 스토리지 업그레이드 이전에 측정한 값이며, AWS에 따르면 이 업그레이드는 쓰기 처리량을 높입니다), 배치를 늘려도 커밋 지연과 Aurora DSQL 컴퓨트 비용만 늘어남. |
 | `DSQL_MIGRATOR_FULL_LOAD_BATCH_ROWS` | `2000` (≤3000) | 배치 쓰기당 행 수, DSQL의 트랜잭션당 3000행 한도로 하드캡. |
 | `DSQL_MIGRATOR_FULL_LOAD_PREFETCH` | `1` (켜짐) | 읽기 선행 prefetch 큐(리더 스레드가 bounded 큐를 채우는 동안 쓰기 진행). 켜 두세요. A/B 벤치마크로 pre-prefetch 경로를 재현할 때만 `0`. |
-| `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS` | `0` (자동, ≤32) | `FULL_LOAD_TABLE_PARALLELISM`이 1보다 클 때, 정수 선행 키 컬럼이 있는 큰 테이블을 몇 개의 기본 키 구간으로 나누어 읽고 쓰는지: `0` = 추정 5,000,000행부터 2,500,000행마다 하나, 최대 32; `1` = 꺼짐; `2`–`32` = 정확히 그 수. PostgreSQL: 구간들이 스냅샷 하나를 공유. MySQL: 리더 세션 하나가 스냅샷 하나에서 읽음; 별도 스냅샷 부분은 binlog 시작 지점이 있는 Full load + CDC에서 2 이상을 명시해야 함. 매뉴얼 §3.8 / §7.2 참고. |
+| `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS` | `0` (자동, ≤32) | `FULL_LOAD_TABLE_PARALLELISM`이 1보다 클 때, 정수 선행 키 컬럼이 있는 큰 테이블을 몇 개의 기본 키 범위로 나누어 읽고 쓰는지: `0` = 추정 5,000,000행부터 2,500,000행마다 하나, 최대 32; `1` = 꺼짐; `2`–`32` = 정확히 그 수. PostgreSQL: 범위들이 스냅샷 하나를 공유. MySQL: 리더 세션 하나가 스냅샷 하나에서 읽음; 별도 스냅샷 부분은 binlog 시작 지점이 있는 Full load + CDC에서 2 이상을 명시해야 함. 매뉴얼 §3.8 / §7.2 참고. |
 | `DSQL_MIGRATOR_FULL_LOAD_SHARD_MIN_ROWS` | `1000000` | 테이블을 나누는 최소 추정 행 수(자동은 5,000,000행도 필요); 더 작은 테이블은 단일 리더. |
 | `DSQL_MIGRATOR_VALIDATE_MAX_WORKERS` | `4` (≤32) | Validation에서 동시에 비교하는 테이블 수. `1` = 순차. |
 | `DSQL_MIGRATOR_LOG_LEVEL` | `INFO` | 시작 로그 레벨. `DEBUG`는 실패 이벤트에 stacktrace(콜 스택만) 추가. 런타임에 **Settings → Activity log**(*Log level*)에서도 변경 가능. |
 | `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT` | `false` | 활동 로그 이벤트를 stdout에도 미러링(ECS에서는 → CloudWatch, EC2 호스트에서는 → journald). 런타임에 **Settings → Activity log**(ECS에서는 *Mirror to CloudWatch Logs*, EC2 호스트에서는 *Mirror to the system journal*)에서 토글 가능. |
-| `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-5` | AI 보조용 Bedrock 모델 / 추론 프로파일 id. 항상 `global.*` 프로파일 — 모든 상용 리전에서 호출 가능하며, `us.*`는 us-east-1/us-east-2/us-west-2에서만 해석됩니다. |
+| `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-5` | AI 어시스트용 Bedrock 모델 / 추론 프로파일 id. 항상 `global.*` 프로파일 — 모든 상용 리전에서 호출 가능하며, `us.*`는 us-east-1/us-east-2/us-west-2에서만 해석됩니다. |
 | `BEDROCK_REGION` | _(미설정)_ | Amazon Bedrock 호출용 리전. |
 
-AI 보조는 기본 off이며 UI에서 켭니다. UI는 설정된 모델에 최소한의 호출을 보내고(Bedrock이 그 모델을
+AI 어시스트는 기본 off이며 UI에서 켭니다. UI는 설정된 모델에 최소한의 호출을 보내고(Bedrock이 그 모델을
 사용할 수 없다고 하거나 모델 약관 외의 이유로 거부하면 대체(fallback) 모델도 시도하며, 대체 모델이
 응답하면 Connect가 경고와 함께 그 모델을 선택합니다) 조치 가능한 실패 이유를 보고하는 **Verify AI
 access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 번
@@ -1003,7 +1003,7 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
 - **최소 권한**: task role은 `dsql:DbConnect` + `dsql:DbConnectAdmin`(클러스터 범위; 앱은 기본적으로
   DSQL `admin` 역할로 연결), 읽기 전용 `dsql:GetCluster` + `dsql:ListTagsForResource`(클러스터
   범위; 개요 다이어그램에 클러스터의 `Name` 태그를 표시하는 데만 사용), `secretsmanager:GetSecretValue`
-  (소스 시크릿 범위)만 부여; `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream`은 AI 보조를 켤 때만
+  (소스 시크릿 범위)만 부여; `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream`은 AI 어시스트를 켤 때만
   추가되며 Anthropic 모델로(설정했다면 `BedrockModelArns`로) 범위 제한됨. 별도의 execution role이 ECR pull + 로그를 처리하고 컨테이너 시작 시 주입할 자동 생성
   세션 쿠키 시크릿만 읽음(범위 제한된 `secretsmanager:GetSecretValue`).
 - **자동 생성 세션 쿠키 시크릿**: 스택이 브라우저 세션 쿠키(`DSQL_MIGRATOR_STORAGE_SECRET`)를 서명하는
@@ -1028,7 +1028,7 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
   계정에 있는 어느 이름의 버킷에도 S3가 역할을 거부함. 이전 이름은 계정 ID와 리전으로 정해지므로 다른
   AWS 계정이 그 이름의 버킷을 먼저 만들 수 있음: 툴은 그런 버킷을 절대 사용하지 않고, 대신 `-an` 버킷을
   씀. 툴이 쓸 수 있는 버킷이 없으면(me-south-1이나 me-central-1에서 다른 계정이 이전 이름을 가지고 있는
-  동안, 또는 그 밖의 리전에서 이 자격 증명이 `-an` 버킷을 만들 수 없고 — 이 버전보다 오래된 앱 스택
+  동안, 또는 그 밖의 리전에서 이 자격증명이 `-an` 버킷을 만들 수 없고 — 이 버전보다 오래된 앱 스택
   템플릿은 이전 이름만 허용하며, SCP나 권한 경계가 막을 수도 있음 — 이전 이름도 쓸 수 없을 때), Deploy
   CDC infrastructure와 Start CDC는 시도한 버킷의 이름과 조치 방법을 담은 오류로 멈추고, 작업·세션 상태는
   저장되지 않음(앱의 모든 화면 위에 그 버킷 이름을 담은 오류 알림이 표시되고, 활동 로그에 기록됨).
@@ -1062,7 +1062,7 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
   상태는 두 데이터베이스 모두에 작용했음: 커넥터 플러그인은 소스 시크릿을 읽고 Aurora DSQL 클러스터에
   `admin`으로 연결할 수 있는 역할로 실행되었고, Full Load는 복원된 세션의 편집된 타깃 DDL을 적용하며,
   Cut over는 원장 기록이 지정한 DEFAULT를 복원함. CDC 인프라를 삭제하고, 스택의 리소스와 CloudTrail 기록을
-  검토하고, 소스 시크릿이 담은 소스 데이터베이스 자격 증명을 교체하고, 타깃의 스키마·DEFAULT는
+  검토하고, 소스 시크릿이 담은 소스 데이터베이스 자격증명을 교체하고, 타깃의 스키마·DEFAULT는
   Schema Conversion 출력과, 데이터는 CHECKSUM Validation으로 대조한 뒤, 이 계정이 소유한 버킷에서 이 버전으로
   다시 배포할 것.
 - **감사 추적**: 구조화된 활동 로그(성공 + 실패 타임라인, UI에서 다운로드)는 비밀이 아닌 필드만 기록 —

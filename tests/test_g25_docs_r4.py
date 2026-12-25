@@ -286,8 +286,10 @@ def test_a_source_the_tool_cannot_read_is_warned_about_not_refused(lang: str) ->
 # title, "in every migration type" and when the check fails the parent are the notice's own words.
 _EVERY_TYPE = {
     "en": ("The prerequisite check warns about each such parent",),
-    "ko": ("사전 요구사항 검사는 그런 부모마다 경고하고",),
-    "ja": ("前提条件チェックはそのような親テーブルごとに警告し",),
+    "ko": (
+        "사전 점검은 이런 부모마다 경고합니다",
+    ),
+    "ja": ("前提条件チェックは、このような親テーブルごとに警告します",),
 }
 _STALE_NOT_RUN_FOR_FULL_LOAD = {
     "en": ("(not run for Full load only)",),
@@ -354,20 +356,16 @@ def test_the_inheritance_warn_is_listed_in_every_migration_type(lang: str) -> No
 
 _SIZE_FROM_ONLY = {
     "en": (
-        "On PostgreSQL, an inheritance (`INHERITS`) parent is measured over its own rows only "
-        "(`FROM ONLY`), as the Full Load reads it",
-        "by the prerequisite checks and Check sizes alike: a value in a child table counts only "
-        "for that child",
+        "A parent table (`INHERITS`) is measured over its own rows only",
+        "A value in a child table counts only for that child",
     ),
     "ko": (
-        "PostgreSQL에서 상속(`INHERITS`) 부모는 사전 점검에서도 Check sizes에서도 Full Load가 읽는 "
-        "것처럼 자신의 행만으로 측정됩니다(`FROM ONLY`,",
-        "자식 테이블의 값은 그 자식의 것으로만 셉니다",
+        "부모 테이블(`INHERITS`)은 자신의 행만 측정합니다",
+        "자식 테이블에 있는 값은 그 자식 테이블의 결과에만 반영됩니다",
     ),
     "ja": (
-        "PostgreSQL では、継承 (`INHERITS`) の親テーブルは、前提条件チェックでも Check sizes でも、"
-        "Full Load が読むのと同じく自身の行だけで測定されます (`FROM ONLY`。",
-        "子テーブルの値はその子テーブルのものとしてだけ数えられます",
+        "親テーブル (`INHERITS`) は、自身の行だけを対象に測定されます",
+        "子テーブルの値は、その子テーブルの値としてだけ数えられます",
     ),
 }
 
@@ -392,9 +390,9 @@ def test_the_value_size_checks_measure_an_inheritance_parents_own_rows(lang: str
 # -- f[5]: a CHECKSUM-proven table is Verified whatever else holds it -----------------------
 
 _VERIFIED = {  # 2026-10-26: 6.2 keeps the first clause; the open-finding clause is the CDC step's own notice
-    "en": "the CDC step then shows it as *Verified by CHECKSUM*",
-    "ko": "일치하면 CDC 단계가 그 테이블을 *Verified by CHECKSUM*으로 표시합니다",
-    "ja": "一致すると CDC ステップはそのテーブルを *Verified by CHECKSUM* と表示します",
+    "en": "shows it as *Verified by CHECKSUM*",
+    "ko": "일치하면 CDC 단계에 *Verified by CHECKSUM*으로 표시됩니다",
+    "ja": "一致すると、CDC ステップに *Verified by CHECKSUM* と表示されます",
 }
 _STALE_VERIFIED = {
     "en": ("unless an open source-schema or REPLICA IDENTITY finding still holds it",),

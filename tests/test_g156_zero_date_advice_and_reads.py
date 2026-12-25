@@ -189,14 +189,14 @@ def test_the_warning_line_sends_a_full_load_plus_cdc_migration_to_a_newer_start_
 
 _MANUAL = Path(__file__).resolve().parents[1] / "docs" / "manual"
 _CORRECTION_IS_A_CHANGE = {
-    "en": "Correcting such a row is itself such a change",
-    "ko": "그런 행을 고치는 것 자체가 그런 변경이므로",
-    "ja": "そうした行の修正そのものがそうした変更であるため",
+    "en": 'The correction is itself such a change',
+    "ko": "값을 바로잡는 것도 그런 변경입니다",
+    "ja": "修正の操作自体も、このような変更にあたります",
 }
 _READS = {
-    "en": "or a `WHERE` (`22008`)",
-    "ko": "`WHERE`에 들어온 그런 날짜를 거부하고",
-    "ja": "`WHERE` のそうした日付を拒否し",
+    "en": 'or `WHERE` (`22008`)',
+    "ko": "`WHERE`에 있는 이런 날짜를 거부합니다(`22008`)",
+    "ja": "`WHERE` にあるこのような日付を拒否します (`22008`)",
 }
 
 

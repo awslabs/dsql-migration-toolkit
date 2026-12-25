@@ -572,8 +572,8 @@ _ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.mark.parametrize("lang, float_rule, stale", [
     ("en", "followed by another key column", "shortest decimal"),
-    ("ko", "뒤에 다른 키 컬럼이 오는", "가장 짧은 10진수"),
-    ("ja", "後ろに別のキー列が続く", "最短の"),
+    ("ko", "뒤에 다른 키 컬럼이 있고", "가장 짧은 10진수"),
+    ("ja", "後ろに別のキー列が続き", "最短の"),
 ])
 def test_the_manual_says_what_g140_changed(lang, float_rule, stale) -> None:
     full_load = (_ROOT / f"docs/manual/{lang}/03-full-load.md").read_text(encoding="utf-8")

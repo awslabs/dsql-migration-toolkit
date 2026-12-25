@@ -1,564 +1,621 @@
 # 3. How Full Load works
 
+[User Manual](README.md) › 3. How Full Load works
+
 _Language: **English** | [한국어](../ko/03-full-load.md) | [日本語](../ja/03-full-load.md)_
 
-> **Prev:** [2. Evaluation and Schema Conversion](02-evaluation-and-schema-conversion.md)
->
 > **Leaving tables or columns out?** See [13. Excluding tables and columns](13-excluding-tables-and-columns.md): an excluded column loads as NULL on Aurora DSQL.
 
-**Full Load** is the tool's own bulk copy of your existing rows from the source database —
-RDS / Aurora **MySQL** or RDS / Aurora **PostgreSQL** — into Aurora DSQL. It is **not** a
-Debezium snapshot. It runs from the **Data Migration** step after you've selected tables.
+A Full Load copies the existing rows of your source database, MySQL or PostgreSQL, into
+Aurora DSQL. You run it from the **Data Migration** step, after you apply the schema. It
+only reads your tables, and you can retry it without creating duplicate rows.
 
-> **Mental model:** the loader reads your source one PK-ordered page at a time and writes
-> it into DSQL in small, idempotent, retryable batches — bounded in memory no matter how
-> big the table is, and resumable if interrupted.
+**Topics**
 
-**Shortest path:** on the **Data Migration** step, select the tables and click **Start
-Full Load**, watch the progress table, and if a table is quarantined or has failed, follow
-[§3.6](#36-how-failures-are-isolated--and-the-one-that-isnt). Next come CDC
-([Chapter 4](04-cdc-and-dsql-constraints.md)), if you chose it, and Validation
-([Chapter 5](05-validation.md)).
+- [Run a Full Load](#run-a-full-load)
+- [3.1 The big picture](#31-the-big-picture)
+- [3.2 Streaming export — bounded memory at any table size](#32-streaming-export--bounded-memory-at-any-table-size)
+- [3.3 Type conversion on the fly](#33-type-conversion-on-the-fly)
+- [3.4 Batched, idempotent, bounded-parallel load](#34-batched-idempotent-bounded-parallel-load)
+- [3.5 The watermark — the bridge to CDC](#35-the-watermark--the-bridge-to-cdc)
+- [3.6 How failures are isolated — and the one that isn't](#36-how-failures-are-isolated--and-the-one-that-isnt)
+- [3.7 Resumability](#37-resumability)
+- [3.8 Parallel loading](#38-parallel-loading)
 
----
+## Run a Full Load
+
+### Before you start
+
+- Apply the converted schema ([Chapter 2](02-evaluation-and-schema-conversion.md)). The load
+  needs the target tables to exist.
+- For **Full load only**, stop writes to the source if the copy must include every change.
+  The load copies one moment of each table and nothing after it.
+- On a busy production source, read
+  [§7.3](07-performance-and-tuning.md#73-minimizing-impact-on-the-source) first.
+
+### Start and watch the load
+
+**To start a Full Load**
+
+1. Open the **Data Migration** step. Choose the migration type and select the tables.
+2. Under **Prerequisites**, run the checks. Fix every failed required check, then continue to
+   **Full Load**.
+3. Choose **Start Full Load**. The tool checks the target and opens a confirmation dialog.
+4. If selected tables already hold rows, choose what to do with those rows:
+
+   | Choice | What happens | When to use it |
+   |---|---|---|
+   | **Append** (default) | Existing rows stay as they are. Only missing rows are added. | You continue an earlier copy. |
+   | **Drop & reload** | The tables are dropped, recreated from your applied schema and loaded again. | You want a fresh copy, or CDC will start from this load. |
+
+5. Read the other notices in the dialog, such as triggers on the target
+   ([§3.4](#triggers-on-the-target-tables)). Then confirm.
+
+> [!WARNING]
+> **Drop & reload** permanently deletes the rows those tables hold on Aurora DSQL. Their
+> triggers and foreign keys are dropped too.
+
+An empty table whose primary key differs from the one you applied in Schema Conversion is
+recreated in either case. The dialog lists it.
+
+**To watch the load**
+
+1. Read each table's row in the progress table:
+
+   | Column | What it shows |
+   |---|---|
+   | **Status** | *Pending*, *In progress*, *Done* or *Failed*. An amber *N dropped* badge means that rows were quarantined ([§3.6](#36-how-failures-are-isolated--and-the-one-that-isnt)). |
+   | **Rows (target / source est.)** | Rows on the target, and an estimate of the source rows. The two can differ on a complete load. |
+   | **Time** | The time left while the table loads, then the total time. |
+   | **Attempts** | How often the table was tried. |
+
+2. To stop, choose **Stop Full Load**. Batches in flight finish first. Loaded tables are
+   kept, and you can retry the rest.
+
+### After the load
+
+| Result | Next step |
+|---|---|
+| Every table is *Done*, **Full load only** | Choose **Apply foreign keys** if the step shows it ([Chapter 2](02-evaluation-and-schema-conversion.md#foreign-keys)). Then run Validation ([Chapter 5](05-validation.md)). |
+| Every table is *Done*, **Full load + CDC** | Choose **Continue to CDC** ([Chapter 4](04-cdc-and-dsql-constraints.md)). Foreign keys are applied at cut over. |
+| A table failed or rows were quarantined | Follow [What to do](#what-to-do). |
+
+### Load tables again
+
+| Action | What it loads | CDC start point |
+|---|---|---|
+| **Retry unfinished tables** | Only the tables that did not finish. You can clear any of them in the dialog. | Kept |
+| **Reload specific tables** | The loaded tables that you tick. The button appears when every table has loaded. | Kept |
+| **Reload**, on a table with quarantined rows | That table. | Kept |
+| **Re-run Full Load**, or **Re-run all tables** after a run that left unfinished tables | Every selected table. | New |
+
+On a migration whose CDC stack has already streamed, a new start point needs more steps. See
+[A new start point needs new CDC topics](#a-new-start-point-needs-new-cdc-topics).
+
+### Load from the command line (optional)
+
+For a MySQL source, `scripts/run_full_load.py` runs the same load without the web UI, for
+example for automation. It prints a plan first, and loads when you add `--yes`. See
+[`scripts/README.md`](../../../scripts/README.md).
+
+- **`--clean`** drops and recreates the target tables before the load.
+- **`--watermark-out`** saves the CDC start point to a file. The run is then a Full load + CDC
+  load, so it can write `FLUSH BINARY LOGS` to the source
+  ([§3.1](#what-the-tool-writes-to-your-source)).
 
 ## 3.1 The big picture
 
-```
-Source (MySQL / PostgreSQL)              Aurora DSQL
-  │  one primary-key page at a time      ▲  small, retryable batches
-  └──────────►  convert values  ─────────┘
-       (read-only, consistent snapshot)
-```
+A Full Load does the following:
 
-1. **Capture a watermark** (a consistent point in the source's history).
-2. **Stream rows out** of the source by primary-key pages (a large table's in several
-   primary-key ranges, so its writes spread, §3.8).
-3. **Convert** each value to its DSQL form as it flows.
-4. **Load** rows into DSQL in bounded, idempotent batches, concurrently, into tables that
-   already carry their secondary **indexes** (§3.4).
+1. It records a **watermark**: the point in the source's change stream where CDC starts
+   later.
+2. It reads each table in primary-key order, one page of rows at a time.
+3. It converts each value to its Aurora DSQL form.
+4. It writes the rows to Aurora DSQL in small batches, many at a time. The tables already
+   have their secondary indexes.
 
-**What the tool writes to your source.** The source is read **read-only** inside a
-consistent snapshot; the loader never modifies it. Beyond those reads only CDC touches a
-source, and only like this:
+### What the tool writes to your source
+
+The load never changes your data. The following table lists the only writes the tool makes
+to a source.
 
 | Run | What the tool writes to the source |
 |---|---|
-| MySQL **Full load + CDC** on a source not running `gtid_mode=ON` | One **`FLUSH BINARY LOGS`**, right after recording CDC's start point and before any table is read. It needs `RELOAD`, writes no data, locks no table and moves the binlog to a new file (§3.5). |
-| PostgreSQL **CDC** | A logical replication slot and a publication scoped to exactly the migrated tables, created at the watermark (§3.5) and dropped at teardown; `REPLICA IDENTITY FULL` on a re-keyed table; and the publication's `publish_via_partition_root` setting, where it needs repair. |
-| Any other run | Nothing beyond reads. |
+| MySQL **Full load + CDC**, source not running `gtid_mode=ON` | One **`FLUSH BINARY LOGS`** statement. It needs the `RELOAD` privilege, writes no data and locks no table. The binlog moves to a new file ([§3.5](#mysql-making-the-start-point-exact)). |
+| PostgreSQL **CDC** | A logical replication slot, and a publication for exactly the migrated tables. Both are dropped when you delete the CDC infrastructure. |
+| PostgreSQL **CDC**, in some cases | `REPLICA IDENTITY FULL` on a re-keyed table. The publication's `publish_via_partition_root` setting, if it needs repair. |
+| Any other run | Nothing. |
 
-All of these are autocommit, restricted to a small allowlist, and audited. They are the
-only writes the tool ever makes to any source.
+### PostgreSQL checks before the first write
 
-On PostgreSQL the tool checks before it writes. Before it creates the publication (or adds
-tables to it) at the watermark, it checks that every table it would add keeps a usable
-`REPLICA IDENTITY` (and, on PostgreSQL 18, that no re-keyed table has a generated column,
-which the `FULL` it needs would break); otherwise the run stops before it changes anything
-on the source and names the table and the fix for its cause. It also stops before any
-write if a replication slot of the same name is in use, belongs to another database or is
-not a logical `pgoutput` slot (for example another migration's, under the same CDC stack
-name); an inactive one in this database is taken as this stack's earlier slot and
-replaced. If the publication's `publish_via_partition_root` cannot be set for a
-partitioned table, the run stops before it creates the slot and names the
-`ALTER PUBLICATION` statement to run as the publication's owner; at Start CDC a repair
-that fails, or cannot run because the session has no source password, does not stop the
-Start, and its log names the same statement. A table selected after the Full Load gets the
-same check before it is added: without one it is not loaded, and its row says why
-([13.7](13-excluding-tables-and-columns.md)).
+For **Full load + CDC**, the tool checks the source before it creates the publication or the
+slot. The run stops, and names the fix, in these cases:
 
----
+- **A table has no usable `REPLICA IDENTITY`.** On PostgreSQL 18, a re-keyed table with a
+  generated column stops the run too.
+- **The replication slot name is taken.** A slot of that name is in use, belongs to another
+  database, or is not a logical `pgoutput` slot. It can belong to another migration with the
+  same CDC stack name. An inactive slot in this database is replaced.
+- **`publish_via_partition_root` cannot be set** for a partitioned table. Run the
+  `ALTER PUBLICATION` statement that the message names, as the publication's owner.
+
+Two related cases do not stop the operation:
+
+- At Start CDC, a failed repair of `publish_via_partition_root` does not stop the Start. The
+  log names the same statement. The repair also fails when the session has no source password.
+- A table that you select after the Full Load gets the `REPLICA IDENTITY` check on its own. If
+  it fails, only that table is not loaded, and its row says why
+  ([§13.7](13-excluding-tables-and-columns.md#137-changing-exclusions-later)).
 
 ## 3.2 Streaming export — bounded memory at any table size
 
-The loader reads each table by **primary-key pages**, not `OFFSET`: every page starts
-after the last key of the previous one, in key order, until a short page signals the end.
-The pages stream from the source inside a single consistent snapshot, so:
+The load reads each table page by page in primary-key order and writes the rows as they
+arrive. Memory use does not grow with the size of the table.
 
-- a whole table is **never loaded into RAM** — memory stays bounded by one page;
-- the read is a **single consistent snapshot** even as the live source changes (a MySQL
-  table read in parts: one snapshot per part, [§3.8](#38-parallel-loading)).
+Each table is copied as of **one consistent snapshot**, even while the source changes. The
+one exception is a MySQL table read in separate parts ([§3.8](#38-parallel-loading)).
 
-**MySQL reads at `REPEATABLE READ`, whatever the source's own setting.** The tool sets it
-on its own sessions only (the server's `transaction_isolation` is left as it is, and no
-privilege is needed), so even a source configured `READ-COMMITTED` gives each table one
-consistent snapshot. Each table read therefore holds one InnoDB read view until it ends:
-on a write-heavy source the History List Length grows while a large table is read
+### Primary key requirements
+
+**Every table needs a primary key**, with one or more columns. A table without one is
+refused, and Evaluation marks it **Unsupported**. Aurora DSQL can create a table without one,
+but this tool needs it to read the table and to apply changes. If a table's key always
+increases, consider a composite key
+([§7.1](07-performance-and-tuning.md#primary-key-strategy--avoid-hot-partitions)).
+
+A few MySQL key columns cannot be read in a safe order. The load stops such a table instead
+of losing rows:
+
+| MySQL key column | When the table stops | What to do |
+|---|---|---|
+| `ENUM`, `SET` | The members cannot be read exactly, or the source compares two members as equal, for example under a case-insensitive collation. | Follow the fix in the message, then retry the table. |
+| `FLOAT` (single precision) | It is followed by another key column, and the table needs more than one page. | Change the column to `DOUBLE` or `DECIMAL` on the source, or use another primary key. Then retry the table. |
+
+`TIME` and `BIT` key columns work like any other. If you add an `ENUM` or `SET` member on the
+source, run Evaluation and Schema Conversion again, so that the target's `CHECK` lists it.
+
+### Effect on a MySQL source
+
+The load reads MySQL at `REPEATABLE READ`, even if the source is set to `READ-COMMITTED`. It
+sets this for its own sessions only. The server's `transaction_isolation` does not change, and
+no privilege is needed.
+
+Each table read holds one InnoDB read view until it ends. On a write-heavy source, the
+History List Length grows while a large table is read
 ([§7.3](07-performance-and-tuning.md#large-tables-on-a-write-heavy-source)).
-
-**A primary key is required.** Full Load pages each table by its primary key and CDC
-applies changes by key, so a table with no PK is rejected here (and flagged `UNSUPPORTED`
-back in Evaluation). Aurora DSQL can create a table without one, but this tool needs it.
-Single-column and composite PKs are both supported — and a composite key is not just
-tolerated but is the tool's recommended fix for a write hot partition on a monotonic key
-(see
-[Chapter 7 §7.1](07-performance-and-tuning.md#primary-key-strategy--avoid-hot-partitions)).
-
-A key column that cannot be paged exactly stops its table with a message that names the
-fix, instead of loading it with rows missing: a MySQL `ENUM` or `SET` key column whose
-members cannot be read exactly or that the source compares as equal (for example under a
-case-insensitive collation), or a single-precision MySQL `FLOAT` key column **followed by
-another key column** in a table that needs more than one page (change it to `DOUBLE` or
-`DECIMAL` on the source, or give the table another primary key, then retry the table).
-`TIME` and `BIT` key columns read like any other. After you add an `ENUM` or `SET` member
-on the source, re-run Evaluation and Schema Conversion so the target's `CHECK` lists it.
-
-> **Worried about read load on a busy production source?** Loading many tables at once is
-> bounded by one lever (table parallelism) and there are concrete steps to keep the source
-> healthy — see
-> [Chapter 7 §7.3 — Minimizing impact on the source](07-performance-and-tuning.md#73-minimizing-impact-on-the-source).
-
----
 
 ## 3.3 Type conversion on the fly
 
-As rows stream, each value is converted to the form DSQL stores. This mirrors the Schema
-Conversion mapping (so the column types and the values agree). A few examples a **MySQL
-source** produces:
+The load converts each value to the column type that you applied in Schema Conversion
+([full mapping](02-evaluation-and-schema-conversion.md#23-type-mapping-reference)).
 
-- `TINYINT(1)` → DSQL **boolean** (`0/1` → `false/true`).
-- `BIT(n)` → integer.
-- `DATETIME` → `timestamp`, its wall clock copied as it is (no time zone is applied or
-  shifted; a source in another zone keeps that zone's wall clock, `SOURCE_TIME_ZONE` in
-  Chapter 2); `TIMESTAMP` → `timestamptz`, the instant.
-- A zero or invalid `DATE` / `DATETIME` / `TIMESTAMP` (`0000-00-00`, `2024-00-15`, and
-  `2024-02-31` under `ALLOW_INVALID_DATES`), which Aurora DSQL has no value for → the
-  value the CDC connector writes for a zero date: NULL, the column's `DEFAULT` or
-  `1970-01-01` (`1970-01-01` too for a day the month does not have, at which CDC stops
-  instead), as [Chapter 6 §6.2](06-limitations.md#62-migration-process-limits) details.
-  The table then gets one WARNING line in the activity log with how many, per column
-  (never the values). A primary-key column's are left as stored, and so are a unique
-  key's, which Aurora DSQL rejects: that row is quarantined.
-- `BLOB`/`BINARY`/`VARBINARY` family → `bytea`.
+**PostgreSQL source.** Supported values are copied unchanged, except for the rounding that
+[§3.6](#table-fatal-the-whole-table-stops) describes. You resolve unsupported types in Schema
+Conversion, before the load.
 
-For a **PostgreSQL source** there is **no** MySQL-style value translation during Full
-Load: both ends speak PostgreSQL, so DSQL-supported values pass through unchanged.
-PostgreSQL type handling — unsupported types flagged for remodel, `numeric` precision
-clamping — happens in **Schema Conversion**, not as an on-the-fly value transform.
+**MySQL source.** The following table shows the conversions that change how a value looks.
 
-The full mapping (and how DSQL constraints like the 1 MiB per-value limit are handled)
-lives in
-[Chapter 2 §2.3](02-evaluation-and-schema-conversion.md#23-type-mapping-reference) and the
-Schema Conversion step.
+| MySQL type | Aurora DSQL type | What happens to the value |
+|---|---|---|
+| `TINYINT(1)` | `boolean` | `0` becomes `false` and `1` becomes `true`. Any other value stops the table ([§3.6](#table-fatal-the-whole-table-stops)). |
+| `BIT(n)` | An integer type | The number is kept. |
+| `DATETIME` | `timestamp` | The date and time are copied as stored, with no time zone shift. See `SOURCE_TIME_ZONE` in [Chapter 2](02-evaluation-and-schema-conversion.md). |
+| `TIMESTAMP` | `timestamptz` | The same instant is kept. |
+| `BLOB`, `BINARY`, `VARBINARY` | `bytea` | The bytes are kept. |
 
----
+### Zero and invalid MySQL dates
+
+Aurora DSQL has no value for dates such as `0000-00-00`, `2024-00-15` or `2024-02-31`. The load
+writes one of these instead: NULL, the column's `DEFAULT`, or `1970-01-01`.
+[§6.2](06-limitations.md#62-migration-process-limits) gives the rule.
+
+- **You get a warning.** The activity log has one WARNING line per table, with the number of
+  changed values per column.
+- **Key columns are not changed.** A date in a primary key or a unique key is left as stored.
+  Aurora DSQL rejects it, so that row is quarantined.
+- **CDC treats one case differently.** The load writes `1970-01-01` for a day that the month
+  does not have, such as `2024-02-31`. CDC stops at such a value.
 
 ## 3.4 Batched, idempotent, bounded-parallel load
 
-Rows flow straight into **idempotent batched INSERTs**, loaded **concurrently** across a
-small, bounded DSQL connection pool. The tool sizes every batch to Aurora DSQL's
-per-transaction limits for you, and retries a batch that hits an optimistic-concurrency
-conflict, a dropped connection or a temporary "server unavailable" with backoff (up to 20
-attempts).
+The load writes many small batches at the same time. You do not need to size them: the tool
+keeps them within Aurora DSQL's transaction and connection limits. It retries a batch
+automatically, up to 20 attempts by default, after a write conflict, a dropped connection or a
+temporary "server unavailable" error.
 
-**Idempotent by construction.** A clean load inserts into a freshly-recreated empty
-target; when data may already be present (a retry, or an append to a table that already
-holds rows) the loader switches to a **"skip existing"** mode — insert, and on a
-pre-existing key skip rather than overwrite — so a re-run never creates duplicates and
-**never overwrites a newer CDC-applied row**. What it cannot tell apart is a row CDC has
-just deleted and one that was never there, so no Full Load runs while CDC streams into the
-target, and Start CDC waits for a running one
-([§3.5](#35-the-watermark--the-bridge-to-cdc)): a row the source deleted while its table
-was being copied would otherwise be written back.
+### Retries never create duplicates
 
-**Identity sequences are advanced after a complete load.** If a table's key was converted
-to a cached identity column (`GENERATED BY DEFAULT AS IDENTITY`), the tool restarts its
-sequence after the largest migrated key once the load finishes, so the application's
-**first insert after cut-over can't collide** with a migrated key. It runs **only on a
-complete** (or accepted-gap) load — never on a partial/failed one; plain-integer keys have
-no sequence and are untouched.
+When a table may already hold rows, the load adds only the rows whose primary key is missing.
+It never overwrites an existing row, so it cannot replace a newer value that CDC wrote.
 
-**Secondary indexes come first.** On Aurora DSQL an index builds far faster on an empty
-table than over loaded rows
-([§7.5](07-performance-and-tuning.md#75-measured-on-live-infrastructure--what-backs-71-and-72)),
-so a table's secondary indexes exist before its rows: Schema Conversion's apply creates
-them with the table, and a **Drop & reload** creates them again on the recreated table,
-then waits up to 10 minutes for Aurora DSQL to build them before the first row loads.
-Only an index the run did not get to before the rows (for example on a table it recreates
-partway through) is created after every table's data has loaded. With the indexes in
-place, a row that a `UNIQUE` index other than the primary key rejects is quarantined
-(§3.6), and the rest of the table loads.
+It cannot know that CDC deleted a row, and would add that row again. For this reason, no Full
+Load runs while CDC streams, and Start CDC waits for a running Full Load.
 
-A failed index statement is retried; if the retry finds an index of that name already
-there, the tool does not count it as created (index names are per schema in Aurora DSQL,
-so it could be another table's) and the Full Load panel shows it as **not confirmed**, not
-as missing: check the target before you add it. The panel says a constraint is missing
-only when a `UNIQUE` index is known not to have been created.
+### Identity columns
 
-Aurora DSQL builds each index in the background. A Full Load waits for the builds only
-before a Drop & reload loads its rows, and for at most 10 minutes, so a build can still
-be running when the run reports done. The Data Migration step shows the builds:
+If you converted a key to an identity column, the tool moves its sequence past the largest
+loaded key. New inserts after cut over then do not collide with loaded keys. This happens only
+when the load is complete, or when you accept its quarantined rows.
 
-| The step shows | What it means | What to do |
+### Secondary indexes
+
+The secondary indexes exist before the rows load, because an index builds much faster on an
+empty table. Schema Conversion creates them with the table. **Drop & reload** creates them
+again, then waits up to 10 minutes for the builds before it loads rows.
+
+A unique index is therefore active during the load. A row that breaks it is quarantined, and
+the other rows load.
+
+Aurora DSQL builds indexes in the background, so a build can still run when the load is done.
+The step shows one of these messages:
+
+| Message | What it means | What to do |
 |---|---|---|
-| *Waiting for Aurora DSQL to build the secondary indexes of N recreated table(s) before loading* | A Drop & reload put the indexes on the empty tables and waits for their builds | Nothing: the load starts once they are built, or after 10 minutes while the rest go on building |
-| *Aurora DSQL is building secondary indexes: n of m built* | The data is loaded; a query that needs an index is slower until it is built | Nothing: you can go on to the next step |
-| *Secondary indexes built: all m* | Every index the run submitted is built | — |
-| *UNIQUE index build failed: a constraint is missing*, or *Secondary index builds failed* | Aurora DSQL could not build the index; a failed `UNIQUE` one is a missing constraint | Fix the cause the notice names (for `UNIQUE`, remove the duplicates), drop the index if the table still lists it, and create it again, before cutting over |
-| *Secondary indexes not created yet (N table(s))* | The run ended before it submitted those tables' indexes (a stop or an app restart during that step, or Aurora DSQL not answering); no data is missing | **Retry unfinished tables**: it submits them without reloading any data |
+| *Waiting for Aurora DSQL to build the secondary indexes of N recreated table(s) before loading* | The load starts when the indexes are built, or after 10 minutes. | Nothing. |
+| *Aurora DSQL is building secondary indexes: n of m built* | The data is loaded. Queries that need an unfinished index are slower for now. | Continue with the next step. |
+| *Secondary indexes built: all m* | Every index is ready. | Nothing. |
+| *UNIQUE index build failed: a constraint is missing*, or *Secondary index builds failed* | Aurora DSQL could not build an index. For a unique index, a constraint is missing. | Fix it before cut over, as described after this table. |
+| *Secondary indexes not created yet (N table(s))* | The run ended before it created these indexes. No data is missing. | Choose **Retry unfinished tables**. It creates the indexes without reloading data. |
+| An index is **not confirmed** | The connection failed while the index was created, so the index may exist. | Check the table on Aurora DSQL. Create the index only if it is missing. |
 
-**Triggers on the target tables.** The tool creates no trigger, but one you create on
-Aurora DSQL fires on the rows the load writes. The copied rows already hold what the
-source's triggers did, so it does that again, and a row it changes no longer matches the
-source in Validation's CHECKSUM. Before a run starts, its dialog reads the triggers on the
-tables you ticked:
+**To fix a failed index build**
 
-- On a table the run loads without recreating it, each enabled trigger the load would fire
-  is listed (*N enabled triggers on tables this load writes*) with its
-  `ALTER TABLE … DISABLE TRIGGER …` statement. Run the statements on Aurora DSQL one at a
-  time before you start, and enable the triggers again after the load (for Full load +
-  CDC, at cut over, after CDC's final drain: CDC's writes fire them too).
-- A table the run drops and recreates (a **Drop & reload**, or any table the dialog says
-  it recreates) loses its triggers: they are listed (*N triggers are dropped with their
-  tables*) with the `CREATE TRIGGER` of each, to run after the load (for Full load + CDC,
-  at cut over, after CDC's final drain). A view that reads a table the run drops and
-  reloads is dropped and re-created with it and loses its triggers too: they are listed
-  with the table's (*N triggers are dropped with their tables and views*), as are those on a
-  lower-case copy that v0.1.570 or earlier left of a mixed-case view.
+1. Fix the cause that the notice names. For a unique index, remove the duplicate rows.
+2. If the table still lists the index, drop it.
+3. Create the index again.
 
-On a migration type with a Full Load step (Full load only, Full load + CDC), the page
-header's **Start migration** (**Re-run migration** after the first run) opens the same
-dialog on the Full Load step, with these lists. A **Drop & reload** counts only for the run
-whose dialog you confirm it in: a cancelled dialog drops nothing, and the next dialog starts
-on **Append** again. CDC only has no Full Load step, so there the header runs the load with
-no dialog and writes the warning to the activity log instead: the enabled triggers it fires
-and, by name only, the triggers on any table it drops and recreates. While a column
-exclusion is in play, or a table the last Full Load read in parts still awaits CDC's replay
-([§3.8](#38-parallel-loading)), it refuses to run and says to switch the migration type to
-Full load + CDC and run the load there.
+### Triggers on the target tables
 
----
+The tool creates no triggers, but a trigger that you created on Aurora DSQL fires for every row
+the load writes. The copied rows already contain what the source's triggers did. The trigger
+does that work again, and a row it changes no longer matches the source in a CHECKSUM
+validation.
+
+The start dialog lists the triggers of the tables you ticked:
+
+| Notice in the dialog | What it means | What to do |
+|---|---|---|
+| *N enabled triggers on tables this load writes* | These triggers fire during the load. | Before you start, run each listed `ALTER TABLE … DISABLE TRIGGER …` statement, one at a time. Enable the triggers again afterward. |
+| *N triggers are dropped with their tables* | The run drops and recreates these tables, so their triggers are lost. | Save the listed `CREATE TRIGGER` statements. Run them afterward. |
+| *N triggers are dropped with their tables and views* | A view that reads a dropped table is dropped and re-created too. It loses its triggers. The list includes triggers on a lower-case copy that v0.1.570 or earlier made of a mixed-case view. | The same. |
+
+"Afterward" means after the load for **Full load only**. For **Full load + CDC**, it means at cut
+over, after CDC's final drain, because CDC's writes fire triggers too.
+
+### Starting from the page header
+
+**Start migration** in the page header (**Re-run migration** after the first run) opens the same
+dialog, on a migration type that has a Full Load. A **Drop & reload** choice counts only for the
+run that you confirm. The next dialog starts on **Append** again.
+
+**CDC only** has no Full Load step, so there the header button runs a load with no dialog:
+
+- The activity log gets the trigger warning: the enabled triggers that fire, and the names of
+  the triggers on each table that it drops.
+- The button refuses to run while you exclude columns, or while a table read in parts still
+  waits for CDC ([§3.8](#a-table-read-in-parts-needs-cdcs-replay-mysql)). Switch the migration
+  type to Full load + CDC and run the load there.
 
 ## 3.5 The watermark — the bridge to CDC
 
-Before loading, the tool captures a **watermark**: the point in the source's change stream
-that CDC starts from, recorded before any table is read. Every watermark also carries a
-**UTC snapshot timestamp** and **approximate** per-table row counts (estimates that spare
-the source a full scan). The start point itself differs by engine:
+The **watermark** is the point in the source's change stream where CDC starts. The tool records
+it before it reads any table, so CDC can replay every change made during and after the load.
+Changes that are in both the load and CDC do no harm, because CDC applies each change by primary
+key ([§4.3](04-cdc-and-dsql-constraints.md#43-the-gapless-full-load--cdc-handoff)).
 
-- **MySQL** — the **binlog file + position**, plus the **GTID set**, the source's
-  **`gtid_mode`** and `server_uuid`. On a `gtid_mode=ON` source CDC starts after the
-  watermark's GTID set; otherwise at its file + position. The watermark also records a
-  short fingerprint of each migrated table's column definitions, so Start CDC can tell
-  whether a table changed since (see [Chapter 6](06-limitations.md)).
-- **PostgreSQL** — a **WAL LSN**, not a binlog coordinate. At the consistency point the
-  tool creates a **publication** (`FOR TABLE` the exact migrated tables, never
-  `FOR ALL TABLES`) and a `pgoutput` **logical replication slot**, and records the slot's
-  consistent LSN together with the slot and publication names. That LSN pins WAL and is
-  what makes the gapless CDC handoff possible. There is no GTID on PostgreSQL.
+| Source | What the watermark records |
+|---|---|
+| **MySQL** | The binlog file and position, the GTID set and the `gtid_mode`. With `gtid_mode=ON`, CDC starts after the GTID set. Otherwise it starts at the file and position. |
+| **PostgreSQL** | A position in the write-ahead log (a WAL LSN), with the replication slot and publication that the tool created there. The slot keeps the WAL from that point, so watch disk use on the source. |
 
-The watermark is what makes a later **gapless handoff to CDC** possible. Every table is
-read from its own consistent snapshot, opened after the watermark, and CDC replays every
-change after the watermark; a change both the snapshot and CDC carry is applied twice,
-which the idempotent upsert / delete by primary key makes harmless (see
-[Chapter 4](04-cdc-and-dsql-constraints.md)). So the watermark must never cover a
-transaction the snapshots cannot see. On MySQL the tool makes sure of that:
+The watermark also shows a row count for each table. These counts are **estimates**, so that the
+source is not scanned. Validation does the exact comparison ([Chapter 5](05-validation.md)).
 
-- On a `gtid_mode=ON` source nothing is needed: the GTID set lists a transaction only
-  after it has committed.
-- A binlog file + position can cover a transaction that is in the binlog but not yet
-  committed. A **Full load + CDC** run therefore runs **`FLUSH BINARY LOGS`** right after
-  recording the position, before any table is read: before MySQL switches to a new binlog
-  file it waits until every transaction already in the binlog has committed (normally
-  milliseconds, during which new commits wait too). It needs the **RELOAD** privilege,
-  locks no table, and is recorded in the activity log. On Aurora MySQL with **enhanced
-  binlog** the tool does not rely on that wait, so a Full load + CDC run there needs
-  `gtid_mode=ON` (or enhanced binlog turned off). The prerequisite **CDC start point can
-  be made exact** checks both before each Full load + CDC run.
-- A transaction prepared with `XA PREPARE` before the watermark and committed after the
-  tables are read is copied by neither, so the run waits up to 30 s for the prepared XA
-  transactions it finds and stops if one is still prepared. On MySQL 8.0.19 and later this
-  check needs `XA_RECOVER_ADMIN`; without it the run logs a warning and goes on.
+### MySQL: making the start point exact
 
-A **Full load only** run issues no `FLUSH`: it copies the snapshots and nothing after
-them, so stop writes to the source first if the copy must include every change. On a
-source not running `gtid_mode=ON` its watermark (like one recorded by an earlier version
-of the tool) is therefore not made exact, so a later Start CDC from it shows *This start
-point was recorded without waiting for in-flight commits*; CDC only re-runs the Full Load
-through Full load + CDC for this reason. If the CDC prerequisites aren't met — on MySQL,
-binary logging disabled or the privilege restricted; on PostgreSQL, `wal_level` not
-`logical`, or the slot / publication can't be created (missing replication privilege, or a
-standby endpoint) — you simply don't get the CDC handoff, and Full Load still works. The
-exception is a MySQL **Full load + CDC** run whose binlog position cannot be made exact
-(no `RELOAD`, enhanced binlog without `gtid_mode=ON`, or an XA transaction still
-prepared): it stops before reading any table and names the remedy, so fix the cause and
-start it again.
+A binlog position can include a transaction that is not committed yet. The load would not see
+that transaction, and CDC would start after it. In **Full load + CDC**, the tool prevents this
+loss as follows:
 
-> The watermark's row counts are **approximate on purpose** (to spare the source). Exact
-> `COUNT(*)` and checksums are the job of **Validation** ([Chapter 5](05-validation.md)),
-> not Full Load.
+| Source | What the tool does | What you need |
+|---|---|---|
+| `gtid_mode=ON` | Nothing. The GTID set lists only committed transactions. | Nothing. |
+| `gtid_mode` is not `ON` | It runs `FLUSH BINARY LOGS` once, before it reads any table. MySQL then waits until the transactions in the binlog are committed, normally for milliseconds. New commits wait too. | The `RELOAD` privilege. |
+| Aurora MySQL with enhanced binlog, `gtid_mode` not `ON` | It stops the run. | Set `gtid_mode=ON`, or turn off enhanced binlog. |
+
+**XA transactions.** A transaction that was prepared with `XA PREPARE` before the watermark can
+also be missed. The run waits up to 30 seconds for the ones it finds, then stops if one is still
+prepared. On MySQL 8.0.19 and later this check needs `XA_RECOVER_ADMIN`. Without it, the run logs
+a warning and continues.
+
+The prerequisite **CDC start point can be made exact** checks the privilege and the enhanced
+binlog. If the start point cannot be made exact, the run stops before it reads a table and names
+the fix.
+
+### If you run Full load only and want CDC later
+
+A Full load only run records a watermark when it can. If the source is not ready for CDC, for
+example because binary logging is off, the load still works. You only lose the option to start CDC
+from that point.
+
+- **MySQL without `gtid_mode=ON`:** the watermark is not exact, because the tool runs no `FLUSH`. A
+  later Start CDC shows *This start point was recorded without waiting for in-flight commits*. For an
+  exact start point, run the Full Load again in **Full load + CDC**.
+- **PostgreSQL:** this run creates no replication slot, so a new CDC stack first copies every selected
+  table again.
 
 ### A new start point needs new CDC topics
 
-Capturing a **new** watermark is a decision about CDC too, so on a **Full load + CDC**
-migration whose CDC stack has **streamed** — stopped after a Start, its connectors in
-place, or a Start that CloudFormation rolled back — every action that takes one is
-**refused**: **Start Full Load**, **Re-run Full Load** and **Re-run all tables** are
-disabled, and the page header's **Re-run migration** starts nothing. Stop CDC (and a
-rolled-back Start) removes the sink without draining it, so its consumer group would
-re-apply changes older than the new snapshot over the reloaded tables, while the source
-skips the changes between the old stop point and the new snapshot — silently: only a
-CHECKSUM validation would show it. The notice names the route instead: **Delete CDC
-infrastructure** and deploy it again (the new stack starts with empty topics), then
-**Re-run Full Load** choosing **Drop & reload** (on PostgreSQL that creates the replication
-slot again at its own snapshot point), then **Start CDC**.
+After a CDC stack has **streamed**, you cannot simply take a new watermark. The stack still holds
+old changes that would overwrite the reloaded tables, and some newer changes would be skipped.
+Only a CHECKSUM validation would show the damage.
 
-What each Full Load action does depends on the CDC state:
+The tool therefore refuses every action that takes a new start point: **Start Full Load**,
+**Re-run Full Load**, **Re-run all tables**, and **Re-run migration** in the page header. This
+applies to **Full load + CDC** when the stack is stopped after a Start, or when CloudFormation
+rolled the Start back.
 
-| CDC state | New start point: **Start Full Load**, **Re-run Full Load**, **Re-run all tables**, the header's **Start migration** / **Re-run migration** (it opens the same dialog) | Original start point: **Retry unfinished tables**, **Reload specific tables**, a per-table **Reload**, **Change & reload** |
+**To take a new start point after CDC has streamed**
+
+1. If CDC is running, choose **Stop CDC**.
+2. Choose **Delete CDC infrastructure**, and deploy it again. The new stack starts with empty
+   topics.
+3. Choose **Re-run Full Load** with **Drop & reload**.
+4. Choose **Start CDC**.
+
+The following table shows what you can run in each CDC state. "Keeps the start point" means
+**Retry unfinished tables**, **Reload specific tables**, a table's **Reload**, and
+**Change & reload**.
+
+| CDC state | Action takes a new start point | Action keeps the start point |
 |---|---|---|
-| Not streamed yet | Allowed | Allowed |
-| **Live** (streaming) | Disabled: *Stop CDC first (CDC step → Stop CDC), then Delete CDC infrastructure and deploy it again before a new Full Load.* | Disabled: Stop CDC first, run it, then Start CDC again. CDC continues from where it stopped, gapless only while the CDC topics still retain what the sink had not applied (their retention period on MSK). |
-| A **Start**, **Stop** or **Delete CDC infrastructure** in progress | Disabled: wait for it to finish (the CDC step shows its progress). | Disabled: wait for it to finish. |
-| **Stopped** after it streamed | Refused: use the route above. | Allowed: CDC continues from where it stopped (as above), and the reloaded tables converge. |
+| Not streamed yet | Allowed. | Allowed. |
+| Streaming | Disabled. Use the procedure. | Disabled. Stop CDC, run the action, then start CDC again. |
+| A Start, Stop or Delete is in progress | Disabled. Wait for it to finish. | Disabled. Wait for it to finish. |
+| Stopped after it streamed | Refused. Use the procedure. | Allowed. Start CDC again afterward. |
 
-The Full Load step does not gate a **Full load only** or **CDC only** migration, but
-switching to one is no way around this gate: on MySQL, Start CDC refuses too (below).
-Until the CDC state has been read in this session — just after the screen opens, or after
-an app restart — or when it could not be read, a new start point **waits** rather than
-guessing: the notice says so and points at **Re-check CDC state** on the CDC step (fix the
-AWS access first if the read failed).
+> [!IMPORTANT]
+> After Stop CDC, start CDC again before the CDC topics' retention period ends. The topics hold
+> changes that Aurora DSQL has not received yet. If they expire, those changes are lost.
 
-**Start CDC refuses a newer start point (MySQL).** On a MySQL source, Start CDC refuses to
-move a CDC stack that has streamed forward to a start point newer than the one it last
-started from (or, once it is stopped, to any start point when its last Start offered
-none), whatever the migration type: for example the watermark of a Re-run Full Load made
-in **Full load only** after switching away from Full load + CDC, or a later **Manual**
-point. The start-point card and the Start CDC card show *This CDC stack cannot start from
-a newer start point* with the route (the one above, or with CDC only, **Delete CDC
-infrastructure** and deploy it again, then **Start CDC** on the new stack), and Start CDC
-is disabled. A start point at or before that one, or none, continues the stream and is not
-refused.
+If the tool has not read the CDC state yet, for example after an app restart, you cannot take
+a new start point yet. Choose **Re-check CDC state** on the CDC step. If the read failed, fix the AWS access
+first.
 
-After a first Start that CloudFormation rolled back, the same rule applies against the
-start point that Start offered. When that point cannot be found either, every start point
-is refused on that stack (*This CDC stack's last start point is not known*), with the same
-route.
+### When Start CDC refuses a newer start point (MySQL)
 
-The CDC only route starts the new stack from the Full Load's watermark, so when the
-refused point is that watermark (Automatic), the route has one condition: if that Full
-Load appended to rows already on the target, run it again choosing **Drop & reload**
-before that Start. CDC only has no Full Load step, so switch the migration type to Full
-load + CDC for that run, whose Full Load makes the CDC start point exact (an append keeps
-those rows as they were, and CDC from a watermark carries only the changes after it). On
-the new stack that Start is not refused, and the CDC step states the condition before it
-when this session shows that the Full Load may have appended to an earlier copy
-([§4.3](04-cdc-and-dsql-constraints.md#43-the-gapless-full-load--cdc-handoff)).
+Changing the migration type does not avoid this rule. On MySQL, Start CDC refuses a start point
+that is newer than the one the stack last started from. Examples are the watermark of a later Full
+load only run, or a later **Manual** point. A start point at or before the last one is accepted,
+and the stream continues.
 
-On PostgreSQL there is no such refusal: Start CDC continues from the stack's own
-replication slot whatever the Full Load's watermark says, and a Full load only run leaves
-that slot alone, so CDC continues from where it stopped if the stack's source connector
-streamed (otherwise Debezium snapshots every selected table first), as in any restart
-after Stop CDC (above).
+| Message | Cause |
+|---|---|
+| *This CDC stack cannot start from a newer start point* | The stack has streamed, or CloudFormation rolled back its first Start, and the new point is later. A stopped stack whose last Start had no start point refuses every point. |
+| *This CDC stack's last start point is not known* | CloudFormation rolled back the first Start, and the tool cannot find the start point it used. Every start point is refused. |
 
----
+To continue, follow the procedure in the previous section. With **CDC only**, skip the Full Load:
+delete the CDC infrastructure, deploy it again, then start CDC.
+
+**CDC only, after a Full Load that appended.** If that Full Load kept rows that were already on the
+target, those rows can be out of date, and CDC does not repair them. Before you start CDC, switch
+to **Full load + CDC** and run the load again with **Drop & reload**.
+
+**PostgreSQL** has no such refusal. Start CDC continues from the stack's own replication slot,
+whatever the watermark of a later load says. If the stack's source connector never streamed,
+it first copies every selected table again.
 
 ## 3.6 How failures are isolated — and the one that isn't
 
-This is the part to understand well, because the two failure behaviors are deliberately
-different.
+One bad row does not stop a table, and one failed table does not stop the others. There is one
+exception: a value that would be changed without an error stops its whole table.
 
 ### Per-row quarantine (the table keeps loading)
 
-If **Aurora DSQL rejects a specific row** at apply time (for example a value over its 1
-MiB limit, or a constraint violation such as a duplicate value for a `UNIQUE` index other
-than the primary key), the loader does **not** fail the table. It isolates
-the offending row, **quarantines** it (recording its **primary key and the reason — never
-its values**), and loads the rest. Quarantined rows show up in a downloadable error log.
+If Aurora DSQL rejects a row, the load skips that row and loads the rest. The skipped row is
+**quarantined**: it is not on the target, and it is listed in the error log. Common reasons are a
+value over the 1 MiB limit, or a duplicate value for a unique index.
 
-A temporary Aurora DSQL condition is not a rejection: a concurrency conflict, a dropped
-connection or "server unavailable" retries the whole batch (§3.4), and a batch whose
-retries run out fails — the table can be retried with **Retry unfinished tables**, and no
-row is quarantined for it.
+- **What the log shows.** The log has the table, the reason and the primary key, but no other
+  values. A key value is shown only if it is an integer, a boolean or a UUID. For any other type,
+  such as an email address, the log shows `<withheld>`.
+- **Limit.** A table fails when about 1,000 of its rows are quarantined. Fix the common cause,
+  then retry the table. A table read by several workers can reach the limit earlier.
+- **Temporary errors do not quarantine rows.** If a batch runs out of retries, the table fails and
+  you can retry it, but no row is quarantined for it.
 
 ### Table-fatal (the whole table stops)
 
-If a value **cannot be written without silently changing it**, the table's load stops
-**loudly**, with a message that names the column, its type and the rule — never the value:
+Some values do not fit their column type, and Aurora DSQL would change them without an error. The
+load refuses such a value and stops the table. The message names the column and its type, but not
+the value.
 
-- a `TINYINT(1)` mapped to `boolean` holding a value outside `{0,1}` (e.g. `2`; MySQL
-  source only);
-- a value with more decimal places than its `numeric(p,s)` column keeps, or a fraction for
-  an integer column, on both engines. It arises when the source type was widened after
-  Step 1 or a narrower type was chosen in Schema Conversion. A `FLOAT`/`DOUBLE` source
-  value for a `numeric` column is not checked and is still rounded;
-- a MySQL `TIME` outside 00:00:00–23:59:59.999999.
+| Source value | Example |
+|---|---|
+| A value other than 0 or 1 in a `TINYINT(1)` column that became `boolean` (MySQL) | `2` |
+| More decimal places than the target's `numeric(p,s)` keeps | `1.2345` for `numeric(10,2)` |
+| A fraction for an integer column | `1.5` for `bigint` |
+| A MySQL `TIME` below 00:00:00 or above 24:00:00 | `-01:00:00` |
 
-This is intentional, and it is **not** a per-row quarantine, because the problem is found
-while reading, before Aurora DSQL is even asked. The tool refuses to flatten `2` to `true`
-or round `1.2345` to `1.23` and silently corrupt your data: a visible, fixable failure
-beats a quiet, wrong value.
+The two number cases occur when the source type changed after Evaluation, or when you chose a
+narrower type in Schema Conversion.
+
+> [!IMPORTANT]
+> Two kinds of number are still rounded without an error: a `FLOAT` or `DOUBLE` value in a
+> `numeric` column, and a PostgreSQL `numeric` without a precision in a default `numeric(18,6)`
+> column.
 
 ### The run-level verdict
 
-A table that quarantined **any** rows is reported as a **failure** (incomplete), and the
-run does not report success — so an incomplete load is never mistaken for a clean one —
-**unless you explicitly choose "Accept quarantined rows & continue,"** which completes the
-run with the gap acknowledged (still surfaced in Validation). A retryable table failure
-always blocks. The downloadable error log lists exactly which PKs were quarantined and
-why.
+A run with failed tables or quarantined rows is not complete, and the step reports it as failed.
+You have two ways to complete it:
+
+- Fix the cause and load the affected tables again.
+- If quarantined rows are the only problem, choose **Accept quarantined rows & continue**. The
+  rows stay missing, and Validation still reports them.
 
 ### What to do
 
-| What happened | What to do |
-|---|---|
-| A row was quarantined | Download the error log (primary keys and reasons, never values), then fix those rows or choose **Accept quarantined rows & continue**, which completes the run with the gap acknowledged (Validation still shows it). |
-| A table failed after its retries (a temporary Aurora DSQL condition) | **Retry unfinished tables**; no row is quarantined for it. |
-| A table stopped on a value that cannot be written without changing it | Give the column a type that holds the values in Schema Conversion (re-run Step 1 first if the source type changed, then re-apply with **Replace**), or fix the source data or exclude the column, then retry the table. |
-| The run was interrupted (stop, crash, task replacement) | **Retry unfinished tables**: finished tables are kept, unfinished ones reload from their start, and the original watermark (the CDC handoff point) is reused ([§3.7](#37-resumability)). |
-| *Secondary indexes not created yet* (no data is missing) | **Retry unfinished tables**: it submits only those tables' missing indexes, without reloading any data (§3.4). |
-| You want a fresh copy and a new start point | **Re-run Full Load**, choosing **Drop & reload**. On a Full load + CDC migration whose CDC stack has streamed, first see [A new start point needs new CDC topics](#a-new-start-point-needs-new-cdc-topics). |
+| Symptom or message | Cause | What to do |
+|---|---|---|
+| *N dropped* on a table | Aurora DSQL rejected those rows. | See [Fix quarantined rows](#fix-quarantined-rows). |
+| A table is *Failed* after its retries | A temporary Aurora DSQL error lasted too long. | Choose **Retry unfinished tables**. |
+| *Failed*: the column "cannot be loaded without changing its values", or it maps to `boolean` or `time` | A value does not fit the column type. | See [Fix a column that does not fit](#fix-a-column-that-does-not-fit). |
+| *Failed*: "quarantine cap … reached" | Too many rows were rejected, usually for one common reason. | Fix that reason. Then choose **Retry unfinished tables**. |
+| Tables are *Pending* or *Failed* after a stop, a crash or a restart | The run was interrupted. | Verify both connections on **Connect** if the step asks. Then choose **Retry unfinished tables**. |
+| *N selected tables do not exist on the target* | The schema was not applied, or the table was deleted. | Apply Schema Conversion for those tables, then load them. |
+| *Full Load finished — counts differ from the pre-load estimate* | The source counts are estimates. | Nothing. Run Validation for the exact check. |
 
----
+#### Fix quarantined rows
+
+**To load the quarantined rows**
+
+1. Choose **Download Full Load error log**, and read the reason for each row.
+2. Fix the cause: correct the source value, or change the column type in Schema Conversion and
+   apply the table again.
+3. Choose **Reload** on the table.
+
+If a column can never fit, choose **Exclude column & reload** instead. The table is loaded again
+without that column's values
+([§13.7](13-excluding-tables-and-columns.md#from-a-quarantine-or-a-dead-letter)).
+
+#### Fix a column that does not fit
+
+**To change the column type and retry**
+
+1. If the source type changed, run Evaluation again.
+2. In Schema Conversion, give the column a type that holds the values. For example, use `smallint`
+   instead of `boolean`, or `interval` instead of `time`.
+3. Apply the table again with **Replace**.
+4. Choose **Retry unfinished tables**.
+
+You can also correct the source data, or exclude the column.
 
 ## 3.7 Resumability
 
-The unit an interrupted Full Load resumes from is the **table**, not a PK range:
+If a Full Load is interrupted, **Retry unfinished tables** continues it table by table:
 
-- a finished table is recorded as `DONE` and kept;
-- a stop, a crash or a task replacement leaves each unfinished table to be **reloaded from
-  its start**, in the "skip existing" mode (§3.4) or, with **Drop & reload**, recreated
-  first, so a very large table interrupted near its end is read again in full.
+- **Finished tables are kept.** They are not loaded again.
+- **Unfinished tables load again from their first row.** A very large table that stopped near its
+  end is read again in full.
+- **The original watermark is kept,** so CDC can still start from it.
 
-The **Retry unfinished tables** path resets only the unfinished tables to pending,
-**reuses the original watermark**, and keeps the completed tables — so you never reload a
-finished table or lose the CDC handoff point.
+### Selecting other tables after the load
 
-**Ticking or unticking tables after the load.** In **Full load only** the table set can
-change; in **Full load + CDC** it can until CDC starts for the first time. The rules and
-the checks are in [13.7](13-excluding-tables-and-columns.md). A table selected after the
-load is loaded by the same retry, but the original watermark does not cover it, so the CDC
-handoff holds only for the original set: the migration type stays on Full load only until
-Re-run Full Load takes a fresh watermark over the current set (or you untick the tables
-selected since). Choose **Drop & reload** for that re-run: CDC then starts from its
-watermark, and an *Append* keeps the rows the earlier load wrote as they were, without the
-source's updates and deletes since. In Full load + CDC, a table ticked after the load is
-loaded by Retry unfinished tables under the original watermark once CDC can capture it
-with no gap since the Full Load; on MySQL a table the Full Load recorded no start-point
-definition for (a Full Load from an earlier version, or a table converted after the load)
-is loaded by Re-run all tables instead, choosing **Drop & reload**: it takes a fresh start
-point for every table, and an append would keep the rows already loaded as they were. A
-table unticked after the load is left as is on Aurora DSQL and no longer holds the step.
+You can change the table selection after a load. In **Full load + CDC**, you can do so only until CDC
+starts for the first time. [§13.7](13-excluding-tables-and-columns.md#137-changing-exclusions-later)
+has the full rules.
 
-> **Run Full Load from the command line (optional).** The same bulk loader is available as
-> a CLI script — `scripts/run_full_load.py` (plan first, then `--yes`; optional `--clean`
-> and `--watermark-out` to capture the CDC watermark) — for automation or a large-scale
-> run without the web UI; see [`scripts/README.md`](../../../scripts/README.md). The
-> source is read-only (with `--watermark-out` the run is a Full load + CDC one, so unless
-> the source runs `gtid_mode=ON` it issues `FLUSH BINARY LOGS` right after the watermark,
-> which needs `RELOAD`, §3.5) and the load is idempotent, exactly as in the UI.
+- **If you untick a table,** it stays as it is on Aurora DSQL, and this migration ignores it.
+- **If you tick a new table,** choose **Retry unfinished tables** to load it.
 
----
+The original watermark does not cover a table that you add:
+
+- **Full load only:** you cannot switch to a CDC type. To unlock it, untick the table, or choose
+  **Re-run Full Load** with **Drop & reload**.
+- **Full load + CDC:** the retry loads the table once CDC can capture it without a gap. On MySQL,
+  the retry refuses a table that has no start-point record. For that table, choose **Re-run all
+  tables** with **Drop & reload**.
+
+Do not use **Append** for these re-runs. It keeps the old rows as they are, so later updates and
+deletes on the source would be missing.
 
 ## 3.8 Parallel loading
 
-Tables load in parallel, each in its own worker process, so a Full Load can use up to 16
-vCPUs of the task it runs on. `table_parallelism` (*Tables in parallel*) sets how many
-workers run at once. A large table is also read in primary-key ranges, because Aurora DSQL
-writes one key range of a table at about 20,000 rows/s (measured in October 2026, before
-Aurora DSQL's November 2026 storage upgrade, which AWS says raises write throughput, most
-for a table whose primary key always increases): spread over several, its writes go faster
-([§7.2](07-performance-and-tuning.md#72-tuning-parallelism)).
-
-### How it works
-
-- **Small tables** (below the split threshold, or without an integer leading primary-key
-  column): one worker each, with one reader.
-- **Large tables** whose leading PK column is an integer (a single integer PK, or a
-  composite PK with an integer leading column such as `(tenant_id, id)`) are read in K
-  primary-key ranges. *Reader shards per large table* (**Settings → Full Load**,
-  `FULL_LOAD_READER_SHARDS`) sets K: `0` = automatic, the default: one range per
-  2,500,000 estimated rows from 5,000,000 rows, at most 32 (10M rows: 4 ranges); `1` =
-  off; `2`–`32` = exactly that many (below). The estimates are the start point's scan-free
-  ones. On MySQL 8.0 and later (Aurora MySQL 3) the tool reads them from InnoDB, not from
-  the copy MySQL caches (for a day by default, `information_schema_stats_expiry`), so a
-  table that has grown since then is split by its current size. Nothing is split when
-  `TABLE_PARALLELISM` is 1.
-  - **PostgreSQL**: every range is read from one snapshot, which the table's workers
-    share, so the copy is one point in time, as with one reader. The table is read by as
-    many workers as its share of the run's estimated rows (at most `TABLE_PARALLELISM`),
-    each reading a block of its ranges.
-  - **MySQL**: one reader session reads every range from one snapshot, a page of each in
-    turn, so the copy is one point in time, as with one reader, in Full load only and Full
-    load + CDC alike. The table takes one source connection and one worker.
-- **An explicit 2 to 32** gives exactly that many ranges to a table of at least
-  `SHARD_MIN_ROWS` estimated rows, read the same way, except for separate-snapshot parts
-  on MySQL:
-  - **MySQL**: only in **Full load + CDC** whose start point has a binlog file and
-    position, and only a table whose every unique key on Aurora DSQL includes the leading
-    key column: each range is then a part, read by its own worker from its own snapshot.
-    MySQL cannot share a snapshot, so a row whose key changes during the read can be
-    copied twice or not at all; CDC, started from the start point taken before any read
-    ([§3.5](#35-the-watermark--the-bridge-to-cdc)), replays every change since then and
-    corrects that. Any other MySQL table is read by one session, as above.
-- **After a lost source connection**, a table read by one session is read again whole,
-  from a fresh snapshot, and a PostgreSQL range re-reads its shared snapshot. A MySQL part
-  is never re-read in place: the table is *Failed* with that reason (*range 2 of 4*), and
-  **Retry unfinished tables** loads it again.
-- **At most *Tables in parallel* tables, or parts of a table, load at once**, the ones
-  that read the most rows first.
-
-### A table read in parts needs CDC's replay (MySQL)
-
-This applies only to the separate-snapshot parts above, which take an explicit *Reader
-shards per large table* of 2 or more: a run with the default setting reads no table in
-parts. Until CDC has replayed it, a MySQL table read in parts is torn, so every route that
-would take it out of that replay is refused with the table's name and the way that ends
-the refusal:
-
-- **Unticking it** in the table list after the load, or a table rule in *Exclude tables &
-  columns* that unselects it: its checkbox is locked, with the reason on the lock icon.
-- **Switching the migration type to Full load only** after the load (from CDC only too:
-  there the route goes through Full load + CDC, whose Full Load step reloads it).
-- **The page header's Start migration / Re-run migration in CDC only**: it would run a new
-  Full Load with no dialog to drop and reload the table. Switch the migration type to Full
-  load + CDC and re-run the migration there: its dialog drops and reloads the table. On a CDC
-  stack that has streamed, **Delete CDC infrastructure** and deploy it again first.
-- **Start CDC from a later start point**: a Manual position later than the Full Load's
-  watermark, typed or from *Fetch current position*. Automatic, or a Manual point at or
-  before the watermark, replays every read and is never refused, nor is a Start that
-  resumes a stopped stream.
-- **Deploy CDC infrastructure, Start CDC and Retry CDC**, when the table cannot be
-  deselected: they name it as one that cannot be deselected and do not offer Full load
-  only.
-
-**Ending the refusal.** Set *Reader shards per large table* to 0 (automatic) or 1 (off) in
-Settings and reload the table (one reader session, one snapshot) through the control the
-Full Load step shows for it — **Retry unfinished tables** while it is unfinished,
-**Reload specific tables** once every table has loaded — then do the operation. Full load
-only and a later start point have a second way: once CDC has replayed the table, run
-Validation in **CHECKSUM** mode with *Fast sweep* off: a match proves the copy and ends
-the refusal. Unticking the table has only the reload, before CDC starts: the replay needs
-CDC started, and from CDC's first Start the table set is fixed (only Start over changes
-it, [§13.7](13-excluding-tables-and-columns.md)).
-
-The table stays marked until one of two things clears the mark: a load that recreates it
-(a **Drop & reload**), or a Validation whose **CHECKSUM** comparison matches it and
-started after the table's last load ended. So a Retry or Reload that reads with one reader
-drops and reloads such a table whatever the Append / Drop & reload choice says (the dialog
-says why). A re-run of every table (**Re-run Full Load**, **Re-run all tables**, or, on a
-type with a Full Load step, the page header's **Re-run migration**) drops and reloads such a
-table too, whatever the choice and the Reader shards setting: it takes a new start point,
-and CDC from that point never replays the changes made before it.
-
-A Start CDC, even one that streamed, does not end the refusals: the tool cannot tell from
-it whether CDC replayed the table. After a Start that never streamed (the worker refused
-it, or a connector failed), start CDC again from **Automatic** (or a Manual point at or
-before the Full Load's watermark): that is the replay, and it is never refused. Once CDC
-has caught up, the CHECKSUM match ends the Full load only and later-start-point refusals.
+A Full Load copies several tables at once, and it splits large tables so that they load faster. For
+a large migration, raise *Tables in parallel*. The other defaults rarely need a change.
 
 ### Tuning it
 
-For a large migration, set *Tables in parallel* to the task's vCPU count, up to 16 (on a
-source that serves production traffic, start at 2–4:
-[§7.3](07-performance-and-tuning.md#73-minimizing-impact-on-the-source)). The split
-itself needs no setting. The knobs (`TABLE_PARALLELISM`, `BATCH_PARALLELISM`,
-`SHARD_MIN_ROWS`, `FULL_LOAD_READER_SHARDS`), their limits, and how they interact with
-source load live together in
-[Chapter 7 §7.2 — Tuning parallelism](07-performance-and-tuning.md#72-tuning-parallelism);
-the measured throughput this design achieves is in
-[Appendix: Performance test results](12-performance-test-results.md).
+- **Large migration:** set *Tables in parallel* to the task's vCPU count, up to 16. A Full Load can
+  use up to 16 vCPUs of the task.
+- **Production source:** start at 2 to 4
+  ([§7.3](07-performance-and-tuning.md#73-minimizing-impact-on-the-source)).
+
+You change it in **Settings → Full Load**. All settings and limits are in
+[§7.2](07-performance-and-tuning.md#72-tuning-parallelism), and measured results are in the
+[appendix](12-performance-test-results.md).
+
+### How it works
+
+*Tables in parallel* (`TABLE_PARALLELISM`) is the number of tables, or parts of a table, that load at
+the same time. Those with the most rows start first.
+
+A large table is also read and written in several primary-key ranges. Aurora DSQL writes one key range
+of a table at about 20,000 rows/s, so several ranges are faster. This rate was measured in October 2026,
+before Aurora DSQL's November 2026 storage upgrade. AWS says that the upgrade raises write throughput,
+most for a table whose primary key always increases.
+
+A table is split only if all of these are true:
+
+- The first column of its primary key is an integer.
+- It has enough estimated rows, as the next table shows.
+- *Tables in parallel* is more than 1.
+
+*Reader shards per large table* (`FULL_LOAD_READER_SHARDS`) sets the number of ranges:
+
+| Value | What happens |
+|---|---|
+| `0` (automatic, default) | A table of 5,000,000 rows or more gets one range per 2,500,000 rows, at most 32. For example, 10 million rows give 4 ranges. |
+| `1` | No table is split. |
+| `2` to `32` | A table of at least `SHARD_MIN_ROWS` rows gets exactly that many ranges. |
+
+The row counts are estimates. On MySQL 8.0 and later (Aurora MySQL 3), the tool reads them from InnoDB,
+not from the copy that MySQL caches for a day by default (`information_schema_stats_expiry`).
+
+**How the ranges are read:**
+
+- **PostgreSQL:** several workers can share the ranges of one table. They share one snapshot.
+- **MySQL:** one session reads all ranges from one snapshot, so the table uses one connection and one
+  worker. An explicit value of 2 or more can change this, as the next section describes.
+
+**If the source connection drops,** the tool reads the affected table or range again. A MySQL table
+read in parts is the exception: it is *Failed* with that reason (*range 2 of 4*). Choose **Retry
+unfinished tables**.
+
+### A table read in parts needs CDC's replay (MySQL)
+
+With the default setting, no MySQL table is read in parts, and you can skip this section. A MySQL table
+is read in parts only if all of these are true:
+
+- *Reader shards per large table* is 2 or more.
+- The migration type is **Full load + CDC**, and the start point has a binlog file and position.
+- Every unique key of the table on Aurora DSQL includes the first primary-key column.
+
+Each part is then read by its own worker from its own snapshot. This is faster, but a row whose key
+changes during the read can be copied twice or not at all. **The copy is not consistent** until CDC has
+replayed the changes from the watermark. The progress table shows *read in K parts* under the table's
+name.
+
+The tool refuses every action that would skip that replay:
+
+| Refused action | What to do |
+|---|---|
+| Untick the table, or unselect it with a table rule | Reload it with one reader, before CDC starts. After CDC has started, the table set is fixed. |
+| Switch to **Full load only** | Reload it with one reader, or prove the copy with a CHECKSUM validation. |
+| Start CDC from a **Manual** point later than the watermark | Use **Automatic**, or a point at or before the watermark. These are never refused. To use the later point, first reload or prove the table as for **Full load only**. |
+| **Start migration** or **Re-run migration** in the page header, in **CDC only** | Switch to Full load + CDC and run it there. Its dialog drops and reloads the table. If the CDC stack has streamed, delete the CDC infrastructure and deploy it again first. |
+
+**To reload the table with one reader**
+
+1. In **CDC only**, first switch the migration type to **Full load + CDC**.
+2. In **Settings → Full Load**, set *Reader shards per large table* to 0 or 1.
+3. Choose **Retry unfinished tables** if the step shows it. Otherwise choose **Reload specific tables**
+   and tick the table. The tool drops and reloads it, even if you choose **Append**.
+
+**To prove the copy with a CHECKSUM validation**
+
+1. Start CDC from **Automatic**, and wait until it has caught up.
+2. Run Validation with **Row count + checksum** and *Fast sweep* off. If the table matches, the refusals end.
+
+A Start CDC alone does not end the refusals, because the tool cannot tell whether CDC replayed the table.
+If a Start failed before it streamed, start CDC again from **Automatic**.
+
+**Re-run Full Load**, **Re-run all tables** and **Re-run migration** always drop and reload such a table,
+because they take a new start point.
 
 ---
 
-**Next:** [4. CDC and DSQL constraints →](04-cdc-and-dsql-constraints.md)
+| ← Previous | Next → |
+| :--- | ---: |
+| [2. Evaluation and Schema Conversion](02-evaluation-and-schema-conversion.md) | [4. How CDC works, and how DSQL constraints are handled](04-cdc-and-dsql-constraints.md) |

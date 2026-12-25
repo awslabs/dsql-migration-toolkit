@@ -296,9 +296,12 @@ def test_the_manual_says_to_leave_it_out(language) -> None:
     from pathlib import Path
 
     (chapter,) = (Path(__file__).parents[1] / "docs/manual" / language).glob("02-*.md")
-    rows = [
-        line for line in chapter.read_text(encoding="utf-8").splitlines()
-        if line.startswith("| ") and "`ENABLE REPLICA TRIGGER`" in line
-    ]
-    assert len(rows) == 1 and "`TRIGGER_UNSUPPORTED`" in rows[0]
+    text = chapter.read_text(encoding="utf-8")
+    # The findings row names the rule; "Triggers and routines" says what to do.
+    assert any(
+        line.startswith("| ") and "`TRIGGER_UNSUPPORTED`" in line and "`TRUNCATE`" in line
+        for line in text.splitlines()
+    )
+    rows = [block for block in text.split("\n\n") if "`ENABLE REPLICA TRIGGER`" in block]
+    assert len(rows) == 1
     assert "DISABLE TRIGGER" in rows[0] and "`TRUNCATE`" in rows[0]

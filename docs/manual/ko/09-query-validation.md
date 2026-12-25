@@ -1,255 +1,371 @@
 # 9. Query Converter와 AI DBA
 
+[사용자 매뉴얼](README.md) › 9. Query Converter와 AI DBA
+
 _언어: [English](../en/09-query-validation.md) | **한국어** | [日本語](../ja/09-query-validation.md)_
 
-> **이전:** [8. 테스트 및 검증](08-testing-and-verification.md)
+**Query Converter**는 소스에서 쓰던 애플리케이션 쿼리를 한 번에 하나씩 Aurora DSQL용으로 변환하고,
+타깃에서 테스트합니다. AI 어시스트를 켜면 **AI DBA**가 변환 결과를 검토하고 비용이 더 적은 쿼리를
+제안합니다. 꼭 써야 하는 도구는 아닙니다. **Connect**에서 두 연결을 모두 확인한 뒤, 사이드바의
+**Optional tools**에서 여세요.
 
-스키마와 데이터를 옮기는 것만으로는 끝이 아닙니다 — 애플리케이션의 **쿼리**도 Aurora DSQL에서
-돌아가야 하고, *잘* 돌아가야 합니다. **Query Converter**(사이드바의 선택적 도구)는 소스의 쿼리 하나를
-Aurora DSQL로 변환하고, 타깃에서 읽기 전용으로 테스트하며, AI 보조를 켜면 **AI DBA**가 DSQL에 맞게
-효율적으로 재작성하고 그 개선을 증명하는 곳입니다.
+변환과 테스트는 소스에 연결하지 않습니다. 타깃에서 `INSERT`, `UPDATE`, `DELETE`를 실행하는 일도
+없습니다.
 
-이 장은 그 흐름을 다룹니다. 소스에는 절대 쓰지 않고, 타깃에 DML을 실행하지도 않습니다.
+**이 페이지의 내용**
 
----
+- [9.1 쿼리 변환](#91-쿼리-변환)
+- [9.2 타깃에서 테스트 (읽기 전용)](#92-타깃에서-테스트-읽기-전용)
+- [9.3 AI DBA로 쿼리 튜닝](#93-ai-dba로-쿼리-튜닝)
+- [9.4 DSQL 쿼리 튜닝이 PostgreSQL과 다른 이유](#94-dsql-쿼리-튜닝이-postgresql과-다른-이유)
+- [9.5 AI DBA — 앱 전역 어시스턴트](#95-ai-dba--앱-전역-어시스턴트)
+- [9.6 다음으로](#96-다음으로)
 
 ## 9.1 쿼리 변환
 
-소스용으로 작성한 문을 붙여넣으면 스키마 변환과 동일한 규칙 기반(deterministic-first) 엔진으로
-Aurora DSQL(PostgreSQL)로 변환하고 분류합니다 — Convert 단계는 입력을 소스의 방언(Connect에서 고른
-**MySQL** 또는 **PostgreSQL**)으로 파싱합니다:
+Query Converter는 입력한 SQL 문을 소스의 방언(Connect에서 고른 **MySQL** 또는 **PostgreSQL**)으로 읽고,
+Aurora DSQL에 맞게 고쳐 씁니다.
 
-- **AUTO** — 규칙 기반으로 변환 완료; 바로 테스트 가능.
-- **MANUAL** — 변환은 됐으나 검토 필요(DSQL에서 주의점이 있는 관용구).
+**쿼리를 변환하려면**
 
-또한 MySQL 관용구를 **재작성**하고 DSQL에서 문제가 되는 것을 **표시**합니다 — 예:
-`ON DUPLICATE KEY UPDATE` → `INSERT ... ON CONFLICT DO UPDATE`(MANUAL — 충돌 타깃을 직접 확인),
-`JSON_UNQUOTE(JSON_EXTRACT(...))` → `JSON_EXTRACT_PATH_TEXT`, MySQL `HAVING`-별칭 참조 인라인화,
-그리고 행 잠금: `SELECT ... FOR UPDATE`는 그대로 두되, Aurora DSQL은 쿼리가 반환한 행만 커밋 시점에
-검사하므로 애플리케이션이 SQLSTATE 40001에서 트랜잭션을 재시도해야 하고, 확인 후 삽입(check-then-insert)에는
-고유 키가 필요하다는 안내를 붙입니다(MySQL의 갭 락이 더 이상 다른 트랜잭션의 삽입을 막지 않음).
-Aurora DSQL이 지원하지 않는 `FOR SHARE`(`LOCK IN SHARE MODE`)와 `FOR NO KEY UPDATE`는 `FOR UPDATE`로
-바뀝니다. `SKIP LOCKED`와 `NOWAIT`는 그대로 두고 표시합니다. 아무것도 잠기지 않으므로 `SKIP LOCKED`는
-건너뛰는 행이 없어 워커들이 같은 행을 받고, `NOWAIT`는 실패하는 일이 없기 때문입니다. 그리고 Aurora DSQL이
-작성된 그대로는 거부하는 잠금(집계, `GROUP BY`, `DISTINCT`, 윈도 함수 또는 `UNION`과 함께 쓰거나, 외부 조인에서
-`OF` 없이 쓴 경우)은 대신 쓸 형태와 함께 표시합니다. Aurora DSQL에 없는 테이블 잠금(`LOCK TABLES`,
-PostgreSQL의 `LOCK`), `DECLARE ... CURSOR`, advisory lock 호출(`pg_advisory_lock()`)은 작성된 그대로 두고
-대신 할 일과 함께 표시합니다. MySQL은 따옴표 없이 받지만 PostgreSQL이 예약한 이름(`user`, `end`, `offset`,
-`do` 등)은 따옴표로 감싸 소문자로 씁니다(`"user"` — 소스가 `user`로 쓴 컬럼에 Schema Conversion이 붙이는 이름).
-Evaluation을 실행했다면 Evaluation이 나열한 테이블과 그 컬럼은 소스의 표기 그대로 쓰고, 결과 컬럼은 쿼리가 붙인
-이름을 그대로 유지합니다(`SELECT user`는 `SELECT "User" AS user`가 됩니다). `AS` 뒤의 레이블은 작성된 그대로 둡니다.
-`SET time_zone = '+09:00'`은 `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE`이 됩니다(시간대 이름이면
-`SET TIME ZONE 'Asia/Seoul'`). 변환할 수 없는 것(가리키는 시간대를 Evaluation이 알아내지 못했을 때의 `SYSTEM`이나
-`DEFAULT`, `SET GLOBAL`, 식)은 대신 쓸 문과 함께 표시합니다. 트랜잭션 안에서 설정하는 것도 표시합니다.
-트랜잭션이 롤백되거나 40001로 실패하면 Aurora DSQL은 그 설정을 되돌리므로, 시간대는 트랜잭션 밖에서
-새 연결마다 설정하세요.
-`COMMIT AND CHAIN`과 `ROLLBACK AND CHAIN`(`WORK`가 붙은 형태도)은 Aurora DSQL이 거부하므로
-`COMMIT; BEGIN`, `ROLLBACK; BEGIN`이 되어 소스의 체인처럼 다음 트랜잭션을 시작합니다. 아무것도 바꾸지
-않는 `AND NO CHAIN`과 MySQL의 `NO RELEASE`는 빼고, 연결까지 닫는 MySQL의 `RELEASE`는 표시합니다.
-저장 프로그램 본문 안의 `COMMIT`과 `ROLLBACK`은 쓴 그대로 둡니다.
-MySQL의 세션 `SET`은 Aurora DSQL에 같은 설정이 있으면 바꿔 씁니다: `SET NAMES utf8mb4`(또는 `utf8`,
-`SET CHARACTER SET`)는 `SET client_encoding = 'UTF8'`,
-`SET [SESSION] TRANSACTION ISOLATION LEVEL REPEATABLE READ`(또는
-`SET transaction_isolation = 'REPEATABLE-READ'`)는
-`SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ`가 됩니다. 그 밖의 MySQL
-설정은 작성된 그대로 두고 대신 할 일과 함께 표시합니다. Aurora DSQL에는 `sql_mode`, `autocommit`,
-`foreign_key_checks`, `unique_checks` 같은 MySQL 시스템 변수가 없고, 모든 트랜잭션을 `REPEATABLE READ`로
-실행하며, 서버 전체(`SET GLOBAL`) 설정도 없습니다. 여러 설정을 한 번에 지정하는
-`SET`(`SET NAMES utf8mb4, time_zone = '+00:00'`)은 설정마다 하나씩의 `SET`으로 나뉘며, 각각 따로
-변환되거나 표시됩니다. 저장 프로그램 본문 안의 이런 `SET`은 쓴 그대로 두고, 설정마다 따로 실행할
-문장과 함께 표시합니다.
-MySQL의 비트 연산자(`^`, `|`, `&`, `<<`, `>>`, `~`)는 Aurora DSQL이 다르게 읽을 곳에서 괄호로
-묶어, MySQL이 읽는 방식을 유지합니다(`2 * 3 ^ 1`은 `2 * (3 # 1)`이 됩니다). Aurora DSQL이 거부하는
-이어진 비교(`x = y < z`)나 더 큰 식 안의 `!`(`!x = y`)도 MySQL이 읽는 방식을 유지합니다: 안쪽의
-비교나 `!`를 괄호로 묶거나, 다른 피연산자가 숫자이면 정수로 캐스트합니다(Evaluation이 열의 타입을
-읽은 뒤에는 `x = y < z`가 `CAST(x = y AS INT) < z`가 됩니다). 그 전에는 타입을 모르는 값과 비교한
-비교식을 표시합니다.
-비트 연산은 MySQL처럼 64비트로 계산되도록 씁니다: `1 << 40`은 `CAST(1 AS BIGINT) << 40`이 되고,
-`BIGINT UNSIGNED`나 `DECIMAL` 피연산자는 `BIGINT`로 캐스트하며, `FLOAT`이나 `DOUBLE` 피연산자는 표시합니다. Aurora DSQL의 `BIGINT`는 부호가 있으므로
-최상위 비트가 켜진 결과는 음수가 됩니다(`~0`은 MySQL에서 18446744073709551615, Aurora DSQL에서 -1).
-그래서 `~`, 음수 피연산자, 부호를 뒤집은 시프트 횟수(`1 << -n`)는 MySQL의 수를 내는 식과 함께 표시합니다. 다음은 데이터에 따라 달라져
-표시하지 않으므로 직접 확인하세요: `|`, `^`, `>>`에 쓰인 음수가 든 컬럼, 컬럼 값을 최상위 비트까지
-밀어 올리는 시프트, 음수이거나 64 이상이 될 수 있는 시프트 횟수,
-9223372036854775808 이상의 값이 든 `BIGINT UNSIGNED`나 `DECIMAL` 컬럼(이때는 문장이 범위 초과 오류로
-실패합니다). MySQL의 비트 값 리터럴이나 16진 리터럴(`b'101'`, `x'1F'`, `0x1F`)은 Aurora
-DSQL이 거부하는 비트 문자열이 되므로, 대신 쓸 숫자나 `bytea` 문자열과 함께 표시합니다.
-`REGEXP_LIKE(s, p, 'i')`는 `s ~* p`가 되는데, 이 연산자는 A부터 Z까지의 글자만 대소문자를 무시합니다:
-다른 글자가 든 패턴은 표시하고, MySQL이 다른 글자를 접어서 맞추던 값(패턴 `strasse`에 대한
-`Straße`)은 더 이상 일치하지 않습니다.
-MySQL이 조건으로 검사하는 숫자(`WHERE qty`, `NOT qty` 또는 `!qty`, `qty AND …`, `qty IS TRUE`,
-`IF(qty, …)`)는 Evaluation이 컬럼 타입을 읽은 뒤에는 `qty <> 0`으로 씁니다. Aurora DSQL에서 boolean인 `TINYINT(1)` 컬럼은
-그대로 두고(Schema Conversion에서 타입을 바꿨다면 그 타입으로 읽습니다), 타입을 모르는 컬럼이나 숫자가 아닌 값(문자열, 날짜, JSON)은 대신 쓸 조건과 함께 표시합니다. MySQL 5.7은 조건으로 홀로 쓰인
-소수를 반올림하지만(`WHERE v`는 0.4에서 거짓) MySQL 8.0과 Aurora DSQL은 그러지 않으므로, MySQL 5.7
-소스에서는 Evaluation을 실행한 뒤 그런 조건을 표시합니다.
-MySQL의 `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE EVENT`는 표시합니다.
-루틴이나 트리거는 PL/pgSQL로 다시 작성하고, 본문의 문은 여기에서 하나씩 변환하세요.
-이런 발견은 모두 **MANUAL**로 분류됩니다.
-애플리케이션 코드 전반의 안티패턴 스캔(단조 증가 키 — `AUTO_INCREMENT`,
-serial / `IDENTITY` — 와 미지원 함수)은 [2장](02-evaluation-and-schema-conversion.md)
-참조.
+1. 먼저 Evaluation을 실행하세요([2장](02-evaluation-and-schema-conversion.md)). 그러면 Query Converter가
+   컬럼 타입과 이름의 정확한 표기를 알게 되어, 직접 검토해야 하는 SQL 문이 줄어듭니다.
+2. **Query Converter**를 열고 **MySQL SQL** 또는 **PostgreSQL SQL** 입력란에 SQL 문 하나를 붙여 넣으세요.
+3. **Convert**를 선택하세요. 원래 SQL 문과 변환된 SQL 문이 나란히 나옵니다.
+4. 그 아래에 나온 결과를 읽으세요.
 
-어느 소스에서든 `CREATE INDEX`는 Aurora DSQL이 받는 유일한 형태인 `CREATE INDEX ASYNC`로 쓰고, 시작되는 작업에 대한 안내를 붙입니다(`CALL sys.wait_for_job('<job id>')`로 기다립니다). Aurora DSQL이 거부하지만 인덱스에 필요 없는 부분은 뺍니다: pg_dump의 `USING btree`, `ASC` / `DESC`, `CONCURRENTLY`, `COLLATE "C"`, operator class, `WITH (...)`, `TABLESPACE`, `ON ONLY`, MySQL의 `USING BTREE`, `ALGORITHM`, `LOCK`. Aurora DSQL이 다른 방식으로 만들거나 거부하는 인덱스는 해야 할 일과 함께 표시합니다: 다른 인덱스 방식, 키 컬럼 8개 초과, 인덱싱할 수 없는 타입의 키(Evaluation이 컬럼 타입을 읽은 뒤), MySQL prefix 키, `FULLTEXT` / `SPATIAL`, 스키마가 붙은 인덱스 이름, C가 아닌 키 collation. 저장 프로그램 본문 안의 `CREATE INDEX`는 쓴 그대로 둡니다.
+   | 결과 | 의미 | 할 일 |
+   |---|---|---|
+   | **Converted cleanly** (`AUTO`) | 바로 테스트할 수 있습니다. 노트가 있다면 참고용입니다. | 테스트하세요([9.2](#92-타깃에서-테스트-읽기-전용)). |
+   | **Manual review** (`MANUAL`) | Aurora DSQL에서 다르게 동작하거나 변환할 수 없는 부분이 있습니다. | 노트를 하나씩 읽으세요. 무엇을 확인하고 무엇으로 바꿔 쓸지 알려 줍니다. |
 
-> **PostgreSQL 소스.** Convert는 **MySQL** 관용구를 트랜스파일하므로 위
-> 재작성(`ON DUPLICATE KEY UPDATE`, `JSON_UNQUOTE`/`JSON_EXTRACT`, MySQL `HAVING`-별칭 인라인화)은
-> PostgreSQL 소스에는 해당하지 않습니다 — PostgreSQL 소스에서는 애플리케이션 SQL이 이미
-> PostgreSQL이고 Aurora DSQL에서 거의 그대로 (PG → DSQL은 거의 동일한 방언) 실행되므로 대부분의
-> 쿼리가 이미 유효한 DSQL입니다. 엔진 중립적인 **Test on target**과 **AI DBA**로 바로 넘어가세요.
-> Convert는 PostgreSQL 쿼리의 행 잠금도 위와 같이 표시합니다: 낙관적 동시성 제어에서의 `FOR UPDATE`, 그리고
-> `FOR UPDATE`로 바뀌는 `FOR SHARE` / `FOR NO KEY UPDATE`. `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`(그리고
-> `END AND CHAIN` / `ABORT AND CHAIN`)은 MySQL과 같이 `COMMIT; BEGIN` / `ROLLBACK; BEGIN`으로 씁니다.
-> Aurora DSQL이 거부하는 `SET`이나 `BEGIN`(세션이 설정할 수 없는 파라미터, 예를 들어
-> `session_replication_role`이나 `work_mem`, 모든 `SET TRANSACTION`, `REPEATABLE READ`가 아닌 격리
-> 수준), 그리고 그런 파라미터의 `set_config()`는 작성된 그대로 두고 대신 할 일과 함께 표시합니다.
-> 문자열 리터럴은 작성한 그대로 유지됩니다. 이스케이프 문자열(`E'...'`)과 유니코드 이스케이프
-> 문자열(`U&'...'`)은 `LIKE`·`ILIKE`·`SIMILAR TO`의 `ESCAPE` 문자로 쓰일 때와 다음 줄의 `'...'`로
-> 이어질 때(두 부분 사이에 `--` 주석이 있어도)에도 바뀌지 않고 복사되며(줄바꿈도 그대로 둡니다:
-> PostgreSQL은 이어진 부분도 같은 이스케이프 문자열로 읽습니다), 다음 줄로 이어진 일반 문자열과
-> `N'...'`·`B'...'`·`X'...'` 문자열은 PostgreSQL이 읽는 하나의 문자열(`'2024-01-'`와 `'01'`은
-> `'2024-01-01'`)이 됩니다. 루틴 본문 밖의 달러 인용 문자열은 값이 같은 일반 따옴표 문자열이 됩니다.
-> `CREATE FUNCTION`, `CREATE PROCEDURE`, `CREATE TRIGGER`는 쓴 그대로 두고, Aurora DSQL이 거부하는
-> 종류는 대신 할 일과 함께 표시합니다. 비트
-> 문자열(`B'...'`, `X'...'`)은 Aurora DSQL에 비트 타입이 없으므로 표시됩니다: 비트를
-> 텍스트(`'10101'`)나 숫자로 쓰세요. 유니코드 이스케이프 식별자(`U&"..."`)는 수동 검토로 표시되므로,
-> 이스케이프 대신 실제 문자로 이름을 적어 주세요.
+이 절의 나머지는 자주 쓰는 SQL 문이 어떻게 변환되는지 보여 줍니다. *검토 대상*이란 결과가
+**Manual review**로 나오고, 할 일을 알려 주는 노트가 붙는다는 뜻입니다. 소스에 맞는 부분부터 보세요.
 
-원본과 변환된 SQL을 나란히 보여줘 무엇이 바뀌었는지 정확히 확인할 수 있습니다.
+- **MySQL**: [자주 쓰는 구문](#mysql-자주-쓰는-구문), [세션 설정](#mysql-세션-설정),
+  [조건과 비교](#mysql-조건과-비교), [비트 연산자](#mysql-비트-연산자와-리터럴)
+- **PostgreSQL**: [검토 대상이 되는 구문](#postgresql-소스)
+- **공통**: [락과 커서](#락과-커서-두-소스-공통), [트랜잭션](#트랜잭션-두-소스-공통),
+  [인덱스](#create-index-두-소스-공통)
 
----
+### MySQL: 자주 쓰는 구문
+
+자주 쓰는 MySQL 구문이 Aurora DSQL에서 어떤 형태가 되는지 보여 주는 표입니다.
+
+| MySQL | Aurora DSQL | 할 일 |
+|---|---|---|
+| `ON DUPLICATE KEY UPDATE` | `INSERT ... ON CONFLICT DO UPDATE`. 검토 대상입니다. | 충돌 대상(conflict target)으로 기본 키나 고유 키의 컬럼을 넣으세요. |
+| `JSON_UNQUOTE(JSON_EXTRACT(...))` | `JSON_EXTRACT_PATH_TEXT`를 쓰는 식 | 없음. |
+| `SELECT` 별칭을 쓰는 `HAVING` | 별칭 자리에 원래 식이 들어갑니다. | 없음. |
+| `REGEXP_LIKE(s, p, 'i')` | `s ~* p`. A부터 Z까지의 글자만 대소문자를 구분하지 않습니다. | 패턴에 영문자가 아닌 다른 언어의 글자가 있으면 검토 대상입니다. 데이터도 확인하세요. 예를 들어 값 `Straße`는 이제 패턴 `strasse`와 일치하지 않습니다. |
+| `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE EVENT` | 검토 대상입니다. | 루틴과 트리거는 PL/pgSQL로 다시 작성하세요. 본문에 있는 SQL 문은 여기서 하나씩 변환할 수 있습니다. |
+
+저장 프로그램 본문 안의 `COMMIT`, `ROLLBACK`, `SET`, `CREATE INDEX`는 쓴 그대로 둡니다.
+
+**이름**
+
+- `user`, `end`, `offset`, `do`처럼 PostgreSQL이 예약한 이름은 소문자로 바꾸고 따옴표로 감쌉니다.
+  예를 들면 `"user"`입니다. Schema Conversion도 그 컬럼에 같은 이름을 붙입니다.
+- Evaluation을 실행한 뒤에는 테이블과 컬럼 이름을 소스에 있는 표기대로 씁니다. 결과 컬럼의 이름은
+  쿼리에 쓴 그대로입니다. 컬럼이 `User`라면 `SELECT user`는 `SELECT "User" AS user`가 됩니다.
+- `AS` 뒤의 레이블은 쓴 그대로 둡니다.
+
+### MySQL: 세션 설정
+
+Aurora DSQL에 대응하는 형태가 있는 `SET` 문은 다음과 같습니다.
+
+| MySQL | Aurora DSQL |
+|---|---|
+| `SET NAMES utf8mb4`(또는 `utf8`), 같은 이름을 쓴 `SET CHARACTER SET` | `SET client_encoding = 'UTF8'` |
+| `SET time_zone = '+09:00'` | `SET TIME ZONE INTERVAL '+09:00' HOUR TO MINUTE` |
+| `SET time_zone = 'Asia/Seoul'` | `SET TIME ZONE 'Asia/Seoul'` |
+| `SET [SESSION] TRANSACTION ISOLATION LEVEL REPEATABLE READ`, `SET transaction_isolation = 'REPEATABLE-READ'` | `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ` |
+
+`SET NAMES utf8mb4, time_zone = '+00:00'`처럼 여러 설정을 한 번에 지정하는 `SET`은 설정마다 하나의
+`SET`으로 나눕니다. 나뉜 `SET`은 각각 따로 변환되거나 검토 대상이 됩니다. 저장 프로그램 본문 안에서는
+나누지 않고 SQL 문 하나로 두며, 검토 대상입니다. 설정마다 실행할 SQL 문은 노트가 알려 줍니다.
+
+다음은 쓴 그대로 두며, 검토 대상입니다.
+
+- **그 밖의 MySQL 설정.** Aurora DSQL에는 `sql_mode`, `autocommit`, `foreign_key_checks`,
+  `unique_checks` 같은 MySQL 시스템 변수가 없습니다.
+- **다른 문자 집합.** `latin1`이 그 예입니다. 클라이언트가 UTF-8로 보내게 하세요.
+- **다른 격리 수준.** Aurora DSQL은 모든 트랜잭션을 `REPEATABLE READ`로 실행합니다.
+- **`SET GLOBAL`.** Aurora DSQL에는 서버 전체에 적용되는 설정이 없습니다.
+- **Query Converter가 알 수 없는 시간대.** 식으로 쓴 시간대, 그리고 Evaluation이 소스의 시간대를 읽지
+  못했을 때의 `SYSTEM`과 `DEFAULT`입니다.
+
+트랜잭션 안에서 설정한 시간대는 변환되지만 검토 대상입니다. 트랜잭션이 롤백되거나 SQLSTATE 40001로
+실패하면 Aurora DSQL이 이 설정을 되돌리기 때문입니다. 시간대는 새 연결을 맺을 때마다 트랜잭션 밖에서
+설정하세요.
+
+### MySQL: 조건과 비교
+
+MySQL은 숫자를 조건으로 쓸 수 있지만 Aurora DSQL은 그렇지 않습니다. Evaluation을 실행한 뒤에는 Query
+Converter가 비교식을 대신 써 줍니다. 예를 들어 `WHERE qty`는 `WHERE qty <> 0`이 됩니다. `NOT qty`,
+`!qty`, `qty AND …`, `qty IS TRUE`, `IF(qty, …)`도 마찬가지입니다.
+
+- **`TINYINT(1)` 컬럼**은 Aurora DSQL에서 boolean이므로 그대로 둡니다. Schema Conversion에서 타입을
+  바꿨다면 바꾼 타입으로 읽습니다.
+- **타입을 모르는 컬럼이나 숫자가 아닌 값**(문자열, 날짜, JSON)은 검토 대상입니다. 노트가 어떤 비교식을
+  쓸지 알려 줍니다.
+- **MySQL 5.7 소스에서 소수 값 하나만 조건으로 쓴 경우**에는 Evaluation을 실행한 뒤 검토 대상이 됩니다.
+  MySQL 5.7은 이 값을 반올림하므로, 값이 0.4이면 `WHERE v`가 거짓입니다. MySQL 8.0과 Aurora DSQL은
+  반올림하지 않습니다.
+
+Aurora DSQL은 연달아 쓴 비교(`x = y < z`)와 더 큰 식 안에 있는 `!`(`!x = y`)를 거부합니다. Query
+Converter는 괄호나 캐스트를 넣어 MySQL과 같은 의미를 유지합니다. Evaluation을 실행한 뒤라면
+`x = y < z`는 `CAST(x = y AS INT) < z`가 됩니다. Evaluation을 실행하기 전에는, 비교 결과를 타입을 모르는
+값과 함께 쓴 부분이 검토 대상이 됩니다.
+
+### MySQL: 비트 연산자와 리터럴
+
+- **순서.** MySQL의 비트 연산자(`^`, `|`, `&`, `<<`, `>>`, `~`)를 Aurora DSQL이 다른 순서로 계산할
+  곳에는 괄호를 넣습니다. 예를 들어 `2 * 3 ^ 1`은 `2 * (3 # 1)`이 됩니다.
+- **크기.** 비트 연산은 MySQL처럼 64비트로 계산합니다. 그래서 `1 << 40`은 `CAST(1 AS BIGINT) << 40`이
+  됩니다. `BIGINT UNSIGNED`나 `DECIMAL` 피연산자는 `BIGINT`로 캐스트합니다. `FLOAT`이나 `DOUBLE`
+  피연산자는 검토 대상입니다.
+- **부호.** Aurora DSQL의 `BIGINT`에는 부호가 있어서, 최상위 비트가 켜진 결과는 음수가 됩니다. 예를 들어
+  `~0`은 MySQL에서 18446744073709551615이고 Aurora DSQL에서 -1입니다. `~`, 음수 피연산자, 부호를 뒤집은
+  시프트 횟수(`1 << -n`)는 검토 대상입니다. 노트가 MySQL과 같은 수를 내는 식을 알려 줍니다.
+- **리터럴.** 비트 값 리터럴과 16진 리터럴(`b'101'`, `x'1F'`, `0x1F`)은 검토 대상입니다. Aurora DSQL에
+  비트 타입이 없기 때문입니다. 노트가 대신 쓸 숫자나 `bytea` 문자열을 알려 줍니다.
+
+> [!IMPORTANT]
+> 데이터에 따라 결과가 달라지는 다음 경우는 **검토 대상으로 나오지 않습니다**. 직접 확인하세요.
+>
+> - 음수가 들어 있는 컬럼에 쓴 `|`, `^`, `>>`.
+> - 컬럼 값을 최상위 비트까지 밀어 올리는 시프트.
+> - 음수이거나 64 이상이 될 수 있는 시프트 횟수.
+> - 9223372036854775808 이상의 값이 들어 있는 `BIGINT UNSIGNED`나 `DECIMAL` 컬럼에 쓴 비트 연산자. 이때는
+>   SQL 문이 범위 초과(out-of-range) 오류로 실패합니다.
+
+### PostgreSQL 소스
+
+PostgreSQL 쿼리는 대부분 Aurora DSQL에서 그대로 실행됩니다. 그래서 바로
+[타깃에서 테스트](#92-타깃에서-테스트-읽기-전용)해도 되는 경우가 많습니다. Query Converter가 검토 대상으로
+알리거나 고쳐 쓰는 구문은 다음과 같습니다.
+
+| PostgreSQL | 처리 결과 | 할 일 |
+|---|---|---|
+| `session_replication_role`, `work_mem`처럼 세션에서 설정할 수 없는 파라미터의 `SET`이나 `set_config()` | 검토 대상입니다. | 대개는 빼면 됩니다. 노트가 할 일을 알려 줍니다. |
+| 모든 `SET TRANSACTION`, 그리고 `REPEATABLE READ`가 아닌 격리 수준을 쓴 `BEGIN` | 검토 대상입니다. | 격리 수준을 빼세요. |
+| 비트 문자열(`B'...'`, `X'...'`) | 검토 대상입니다. Aurora DSQL에는 비트 타입이 없습니다. | 비트를 텍스트(`'10101'`)나 숫자로 쓰세요. |
+| 유니코드 이스케이프 식별자(`U&"..."`) | 변환하지 않으며, 검토 대상입니다. | 이름을 실제 문자로 쓰세요. |
+| `CREATE FUNCTION`, `CREATE PROCEDURE`, `CREATE TRIGGER` | 쓴 그대로 둡니다. Aurora DSQL이 거부하는 종류는 검토 대상입니다. | 노트를 따르세요. |
+
+문자열 리터럴의 값은 바뀌지 않지만, 표기가 달라지는 경우가 있습니다.
+
+- 이스케이프 문자열(`E'...'`, `U&'...'`)은 그대로 복사합니다. `LIKE`, `ILIKE`, `SIMILAR TO`의 `ESCAPE`
+  뒤에서도 같습니다. 다음 줄의 `'...'`로 이어지면 그 사이의 줄바꿈과 주석도 남깁니다.
+- 그 밖의 문자열이 다음 줄로 이어지면 하나로 합칩니다. 예를 들어 `'2024-01-'` 다음 줄에 `'01'`이 있으면
+  `'2024-01-01'`이 됩니다.
+- 루틴 본문 밖의 달러 인용 문자열은 일반 따옴표 문자열이 됩니다.
+
+Query Converter가 읽지 못하는 SQL 문이라도 `SELECT`나 DDL 하나라면 **Test on target**으로 쓴 그대로 보낼 수
+있습니다. `SELECT`는 실행하지 않고 실행 계획만 세웁니다.
+
+### 락과 커서 (두 소스 공통)
+
+Aurora DSQL은 락을 잡지 않으므로 기다리는 SQL 문이 없습니다. 대신 트랜잭션을 커밋할 때, 그 트랜잭션이
+쓰거나 `FOR UPDATE`로 조회한 행을 검사합니다. 다른 트랜잭션이 그중 하나라도 먼저 바꿨다면 커밋이
+SQLSTATE 40001로 실패합니다. 이때는 애플리케이션이 트랜잭션을 다시 시도해야 합니다. 아래 표의 SQL 문은 모두
+검토 대상입니다.
+
+| 원래 SQL 문 | 처리 결과 | 할 일 |
+|---|---|---|
+| `SELECT ... FOR UPDATE` | 그대로 둡니다. | SQLSTATE 40001이 나면 트랜잭션을 다시 시도하세요. 행이 없는지 확인한 뒤 insert하는 로직이라면 고유 키를 추가하세요. Aurora DSQL은 조회된 행만 검사하며, 다른 트랜잭션의 insert를 막는 갭 락이 없습니다. |
+| `FOR SHARE`, `LOCK IN SHARE MODE`, `FOR NO KEY UPDATE` | `FOR UPDATE`로 바꿉니다. | 충돌이 늘어날 수 있으니 재시도로 처리하세요. |
+| `SKIP LOCKED` | 그대로 두지만, 건너뛰는 행이 없습니다. | 워커들이 같은 행을 받게 되므로 작업을 나누는 방식을 바꾸세요. |
+| `NOWAIT` | 그대로 두지만, 실패하는 일이 없습니다. | `NOWAIT`의 오류가 날 것으로 기대하는 로직을 두지 마세요. |
+| 집계, `GROUP BY`, `DISTINCT`, 윈도 함수, `UNION`과 함께 쓴 행 락, 또는 외부 조인에서 `OF` 없이 쓴 행 락 | 그대로 두지만, Aurora DSQL이 거부합니다. | 노트에 나온 형태로 바꾸세요. |
+| `LOCK TABLES`, `LOCK`, `pg_advisory_lock()` | 그대로 두지만, 실행하면 실패합니다. | 노트를 따르세요. |
+| `DECLARE ... CURSOR` | 그대로 두지만, 실행하면 실패합니다. | 커서 없이 쿼리만 실행하세요. 결과가 크면 키를 기준으로 페이지를 나눠 읽으세요. |
+
+### 트랜잭션 (두 소스 공통)
+
+- `COMMIT AND CHAIN`은 `COMMIT; BEGIN`이 되고, `ROLLBACK AND CHAIN`은 `ROLLBACK; BEGIN`이 됩니다. `WORK`가
+  있어도 같습니다. PostgreSQL의 `END AND CHAIN`과 `ABORT AND CHAIN`도 같은 방식으로 바꿉니다.
+- `AND NO CHAIN`과 MySQL의 `NO RELEASE`는 동작에 영향이 없으므로 뺍니다.
+- MySQL의 `RELEASE`는 연결까지 닫습니다. 이 부분은 빼며, 검토 대상입니다. 연결은 애플리케이션에서
+  닫으세요.
+
+### CREATE INDEX (두 소스 공통)
+
+`CREATE INDEX`는 Aurora DSQL이 받는 유일한 형태인 `CREATE INDEX ASYNC`가 됩니다. 이 SQL 문은 바로 작업 ID를
+돌려주고, 인덱스는 백그라운드에서 만들어집니다. 완료를 기다리려면
+`CALL sys.wait_for_job('<job id>')`를 실행하세요.
+
+다음은 Aurora DSQL이 거부하고 인덱스에도 필요하지 않으므로 뺍니다.
+
+- **PostgreSQL**: `USING btree`, `ASC` / `DESC`, `CONCURRENTLY`, `COLLATE "C"`, 연산자 클래스(operator
+  class), `WITH (...)`, `TABLESPACE`, `ON ONLY`
+- **MySQL**: `USING BTREE`, `ALGORITHM`, `LOCK`
+
+다음은 검토 대상입니다.
+
+- B-tree가 아닌 인덱스 방식, `FULLTEXT` 인덱스, `SPATIAL` 인덱스.
+- 8개를 넘는 키 컬럼.
+- Aurora DSQL이 인덱싱할 수 없는 타입의 키 컬럼. Evaluation을 실행해야 확인할 수 있습니다.
+- MySQL의 접두사(prefix) 키.
+- 스키마가 붙은 인덱스 이름.
+- C가 아닌 키 collation.
 
 ## 9.2 타깃에서 테스트 (읽기 전용)
 
-변환된 **SELECT**는 **Test on target**으로 검증된 DSQL 타깃에서 `EXPLAIN`으로 계획을 세웁니다 —
-쿼리를 **실행하지 않고** 계획만 세우므로 행을 읽지 않습니다. **EXPLAIN ANALYZE** 토글을 켜면 실제로
-(읽기 전용) 쿼리를 실행해 실제 시간·행 수와 Aurora DSQL의 문장별 **DPU 비용 추정**을 캡처합니다.
+**Test on target**은 변환된 SQL 문을 Aurora DSQL이 받아들이는지 확인합니다. SQL 문의 종류에 따라 하는 일이
+다릅니다.
 
-무엇을 테스트할 수 있고 없는지:
+| SQL 문 | 테스트가 하는 일 |
+|---|---|
+| `SELECT` | `EXPLAIN`으로 실행 계획만 세웁니다. 쿼리는 실행하지 않습니다. |
+| **Run EXPLAIN ANALYZE (+ DPU cost)** 옵션을 켠 `SELECT` | 쿼리를 실행합니다. 실제 소요 시간, 행 수, DPU 비용을 보여 줍니다. DPU(Distributed Processing Unit)는 Aurora DSQL의 과금 단위입니다. |
+| DDL | 트랜잭션 안에서 실행하고 항상 롤백합니다. |
+| `INSERT`, `UPDATE`, `DELETE`, 그리고 `SET` 같은 그 밖의 SQL 문 | 테스트하지 않습니다. |
 
-- **SELECT** → `EXPLAIN`(계획만) 또는 `EXPLAIN ANALYZE`(읽기 전용 실행).
-- **DDL** → 트랜잭션 안에서 dry run 후 **롤백**(커밋하지 않음).
-- **DML**(INSERT/UPDATE/DELETE) → 타깃에 **절대 실행하지 않음**.
+> [!WARNING]
+> `EXPLAIN ANALYZE`는 타깃에서 쿼리를 실행하며 DPU를 사용합니다. `SELECT`가 `nextval()`이나 직접 만든
+> 함수처럼 데이터를 바꾸는 함수를 호출하면 그 변경이 남습니다. 이런 쿼리에서는 옵션을 꺼 두세요.
 
-판정에는 DSQL이 문을 받아들였는지, 아니라면 정확한 에러(SQLSTATE 포함), 캡처된 쿼리 플랜, 그리고
-ANALYZE일 때 DPU 비용이 표시됩니다.
+**쿼리를 테스트하려면**
 
-**어느 스키마로 테스트되는가.** 스키마 없이 쓴 테이블명(`FROM orders`)은 세션 `search_path`로
-스키마에 해석됩니다. **MySQL** 소스에서는 — 데이터베이스가 곧 스키마이므로 — 도구가 연결된
-데이터베이스의 동일 이름 DSQL 스키마를 자연스러운 기본값으로 씁니다. **PostgreSQL** 소스에서는
-데이터베이스 하나가 여러 스키마를 담고 테이블이 스키마로 한정되므로(예: `public.orders`) 동일 이름
-데이터베이스 기본값이 보통 해석되지 않습니다 — **Test against schema** 피커로 실제 타깃 스키마(예:
-`public`)를 고르세요. `relation "…" does not exist`(SQLSTATE **42P01**)는 그 테이블이 테스트 대상
-스키마에 없다는 뜻일 뿐 — 올바른 스키마를 골라 다시 테스트하세요.
+1. 쿼리를 변환하세요.
+2. 쿼리에 스키마 없이 쓴 테이블(`FROM orders`)이 있으면 **Test against schema**를
+   확인하세요([스키마 선택](#스키마-선택)).
+3. 실제 소요 시간과 DPU 비용을 보려면 **Run EXPLAIN ANALYZE (+ DPU cost)** 옵션을 켜세요.
+4. **Test on target**을 선택하고 결과를 읽으세요.
+   - **Runs on Aurora DSQL**: 아래에 실행 계획이 나옵니다. 읽는 방법은
+     [9.4](#94-dsql-쿼리-튜닝이-postgresql과-다른-이유)에 있습니다.
+   - **Aurora DSQL rejected the statement**: 아래에 오류와 SQLSTATE가 나옵니다.
+   - **Could not connect to Aurora DSQL**: SQL 문을 테스트하지 못했습니다.
 
-> **DSQL 플랜 읽기:** Aurora DSQL은 *분산* PostgreSQL 호환 엔진이라 플랜이 조금 다르게 읽힙니다 —
-> §9.4 참조.
+### 스키마 선택
 
----
+**Test against schema**에는 테이블이 있는 타깃 스키마가 나옵니다. 스키마 없이 쓴 테이블은 여기서 고른
+스키마에서 먼저 찾고, 없으면 `public`에서 찾습니다.
+
+- **MySQL 소스**: 기본값은 연결한 데이터베이스와 이름이 같은 스키마입니다. Schema Conversion이 테이블을
+  만드는 곳이므로 바꿀 일이 거의 없습니다.
+- **PostgreSQL 소스**: `public`처럼 테이블이 있는 스키마를 고르세요. 기본값은 데이터베이스 이름이며, 타깃에
+  스키마가 하나뿐이면 그 스키마입니다.
+
+SQLSTATE **42P01**(`relation "…" does not exist`)은 테스트한 스키마에 그 테이블이 없다는 뜻입니다. 맞는
+스키마를 골라 다시 테스트하세요. 어느 스키마에도 테이블이 없다면 Schema Conversion을 먼저 적용하세요.
 
 ## 9.3 AI DBA로 쿼리 튜닝
 
-**AI 보조가 켜져 있으면**(Connect 화면; 기본 꺼짐) **Tune with AI DBA** 버튼이 나타납니다 — 단,
-변환된 SELECT가 **Test on target을 통과한 뒤에만** 보입니다. AI가 추측이 아니라 근거 기반으로
-조언하려면 이 쿼리의 실제 실행 플랜이 필요하므로, 먼저 테스트하는 것이 필수입니다. 테스트를
-**EXPLAIN ANALYZE**로 돌려 **DPU 기준값**을 캡처하면, 버튼에 현재 비용(예: *now ≈ 0.03 DPU*)이
-표시되고, 이후 AI가 재작성으로 얼마나 절약되는지 증명할 수 있습니다.
+AI DBA는 비용이 더 적은 쿼리를 제안하고, 얼마나 줄었는지 타깃에서 측정합니다. 이 기능에는 AI 어시스트가
+필요합니다. AI 어시스트는 기본적으로 꺼져 있습니다. 켜는 방법은
+[§2.5](02-evaluation-and-schema-conversion.md#25-ai-어시스트-선택)에 있습니다.
 
-버튼을 누르면 앱 전역의 상시 AI 패널이 열리며 범위가 이 쿼리로 설정되고, **이 쿼리의 실제 EXPLAIN
-플랜과 DPU** + Aurora DSQL 실행 모델에 근거해 AI가:
+**쿼리를 튜닝하려면**
 
-- 재작성 쿼리를 코드 블록으로 제안하고,
-- **무엇을 바꿨고 왜 DSQL에서 더 저렴한지**(어떤 스캔 유형(scan type)이나 필터 계층(filter layer)이
-  개선됐고, 왜 storage에서 compute로 넘어가는 바이트가 줄어드는지) 설명하며,
-- 쿼리의 **결과는 동일하게 유지**합니다 — 빠르게 만들려고 의미를 바꾸지 말라고 지시받습니다.
+1. `SELECT`를 변환하세요. 그런 다음 **Run EXPLAIN ANALYZE (+ DPU cost)** 옵션을 켜고 **Test on target**을
+   선택하세요. 이 옵션이 꺼져 있으면 비교할 비용이 없습니다.
+2. 테스트를 통과하면 **Tune with AI DBA**를 선택하세요. 버튼에는 *now ≈ 0.03 DPU*처럼 현재 비용이 나옵니다.
+   **AI DBA** 패널이 열리고, 고쳐 쓴 쿼리와 바뀐 점, 비용이 줄어드는 이유가 나옵니다.
+3. 답변 아래의 **Test rewrite on target**을 선택하세요. 도구가 고쳐 쓴 쿼리를 `EXPLAIN ANALYZE`로 실행하고,
+   AI DBA가 전후 DPU를 알려 줍니다. 효과가 없었다면 다른 쿼리를 요청하세요.
+4. 고쳐 쓴 쿼리가 원래 쿼리와 같은 행을 돌려주는지 확인하세요. AI DBA는 결과를 바꾸지 말라는 지시를
+   받지만, 테스트가 측정하는 것은 비용뿐입니다.
+5. 고쳐 쓴 쿼리를 애플리케이션에 복사하세요. 여기서 다시 테스트하려면 편집기에 붙여 넣으세요.
 
-DSQL에 맞지 않는 일반 PostgreSQL 튜닝 조언(`VACUUM`/`REINDEX`, fillfactor, 플래너 GUC, "`cost=`
-숫자를 낮춰라" 같은)은 명시적으로 배제됩니다.
-
-### 증명: 재작성 재테스트
-
-각 재작성 제안 아래에는 **Test rewrite on target** 액션이 있습니다. 도구가 답변에서 정확한 SELECT를
-추출해 타깃에서 `EXPLAIN ANALYZE`로 읽기 전용 재실행하고, 측정한 **개선 전/후 DPU**를 같은 채팅에
-되먹입니다 — 그래서 **AI가 실제 개선폭을 보고**합니다(개선이 없으면 솔직히 말합니다). 증거는 모델의
-설명이 아니라 실측 DPU입니다.
-
-> **권고 전용.** 자동 적용되지 않습니다. 재작성을 편집기에 직접 복사해 Convert / Test를 다시 돌리는
-> 것이 사람의 검토(human-review) 게이트 역할을 합니다. AI 보조는 선택적으로 켜는 기능(opt-in)이며
-> 컨트롤 플레인에만 있고 데이터 경로에는 절대 관여하지 않습니다.
+AI DBA가 인덱스를 제안하기도 합니다. **Test rewrite on target**은 그 인덱스를 만들지 않으므로, 측정한
+비용은 인덱스가 없을 때의 값입니다.
 
 ### AI DBA로 쿼리 검토/수정
 
-Tune(*비용* 관점)과 별개로 **Review with AI DBA** 버튼이 있습니다 — 타깃이 변환된 문을 *거부*하면
-**Fix with AI DBA**로 바뀝니다. 이는 *정확성* 액션으로, 변환이 맞는지, 거부됐다면 왜
-거부됐는지(정확한 에러 + SQLSTATE 기반)와 어떻게 고칠지를 AI에게 묻습니다. Tune과 달리 **통과한
-테스트가 필요 없어서**, 변환이 이상해 보이거나 Test on target이 실패한 즉시 쓸 수 있습니다. Tune과
-마찬가지로 권고 전용입니다.
+변환이 올바른지 물어보는 버튼입니다. 테스트를 통과하지 않아도 쓸 수 있습니다.
 
----
+- **Review with AI DBA**는 변환된 SQL 문이 맞는지 묻습니다.
+- 타깃이 SQL 문을 거부하면 이 버튼이 **Fix with AI DBA**로 바뀝니다. 오류의 원인을 설명하고 고친 쿼리를
+  제안합니다.
+
+AI DBA가 제안한 내용은 자동으로 적용되지 않습니다.
 
 ## 9.4 DSQL 쿼리 튜닝이 PostgreSQL과 다른 이유
 
-Aurora DSQL은 와이어 프로토콜 수준에서는 PostgreSQL과 호환되지만 *분산* 엔진으로 쿼리를 실행하므로,
-쿼리를 효율적으로 만드는 방법이 몇 가지 달라집니다. AI DBA는 이 사실들에 근거하며, 직접 플랜을 읽을
-때도 알아 두면 유용합니다.
+Aurora DSQL은 컴퓨트와 스토리지가 분리되어 있습니다. 스토리지가 컴퓨트로 보내는 행이 많을수록 지연 시간과
+DPU 비용이 늘어납니다. 따라서 빠른 쿼리는 **데이터를 적게 옮기는** 쿼리입니다. 비교할 때는 `cost=` 숫자가
+아니라 `EXPLAIN ANALYZE`에 나오는 DPU를 보세요.
 
-- **기본 키가 곧 테이블입니다.** 모든 테이블은 기본 키로 정렬된 B-tree이며 별도 heap이 없습니다.
-  술어에 쓸 인덱스가 없는 테이블은 **Full Scan**(“Seq Scan”이 아님)으로 읽힙니다. 기본 키에 대한
-  범위/동등 필터는 물리적으로 순차 읽기라 본질적으로 저렴하므로, **기본 키 선택이 PostgreSQL보다
-  훨씬 중요합니다.**
-- **compute와 storage가 분리돼 있습니다.** storage에서 compute로 넘어오는 모든 행이 지연 시간과
-  **DPU** (Distributed Processing Unit — DSQL의 비용 단위, `EXPLAIN ANALYZE VERBOSE`에 표시;
-  PostgreSQL의 `cost=` 숫자는 목표가 아님)를 유발합니다. 옮겨지는 바이트를 줄이도록 **필터를 아래로
-  미는 것**이 핵심 지렛대입니다.
-- **필터 3단계, 좋은 것부터:** (1) *Index Condition* — 인덱스 키 컬럼에 대한 동등/범위 술어; (2)
-  *Storage Filter* — 비-키 컬럼을 인덱스 `INCLUDE`에 넣어 storage가 전송 전에 걸러 냄; (3) *Query
-  Processor Filter* — 상단 `Filter:` 줄로 나타나며, 걸러지지 않은 데이터가 이미 네트워크를 건넌 상태
-  (최악). 술어를 3 → 2 → 1 방향으로 미세요.
-- **스캔 유형, 저렴한 순으로 마지막이 최선:** **Full Scan**(PK나 인덱스 추가) → **Index
-  Scan**(`Storage Lookup` 노드는 커버링 인덱스가 불완전하다는 뜻 — 빠진 컬럼을 `INCLUDE`에 추가) →
-  **Index Only Scan** (이상적).
+### 실행 계획 읽기
 
-AI DBA가 제안할 DSQL 적합 재작성: `SELECT *` 대신 필요한 컬럼만 투영; 선행 와일드카드 `LIKE '%x%'`
-회피(인덱스 사용 불가); 옵티마이저가 조인 너머로는 추론하지 못하는 **중복 조인 술어(redundant join
-predicate)** 추가; `ORDER BY … LIMIT`에는 **CTE 지연 구체화(late materialization)**; 인덱스를
-커버링으로 만드는 `INCLUDE` 컬럼; 핫 파티션을 만드는 단조 증가 키(auto-increment, serial /
-`IDENTITY` / 시퀀스 `nextval`, 타임스탬프)보다 무작위 분포 키(UUID) 선호.
+필터를 어디서 처리하느냐에 따라 옮기는 데이터의 양이 달라집니다. 좋은 것부터 정리하면 다음과 같습니다.
 
----
+| 실행 계획에 나오는 항목 | 의미 | 개선 방법 |
+|---|---|---|
+| `Index Cond` | 스토리지가 조건에 맞는 키 범위만 읽습니다. | 목표로 삼을 형태입니다. |
+| 스토리지 노드 아래의 `Filters` | 스토리지가 행을 읽되, 조건에 맞는 행만 보냅니다. | 그 컬럼을 인덱스 키로 만드세요. |
+| 스캔 맨 위의 `Filter` | 행이 컴퓨트로 넘어온 뒤에야 조건을 검사합니다. | 그 컬럼을 인덱스의 키나 `INCLUDE`에 추가하세요. |
+
+스캔 유형은 테이블을 어떻게 읽는지 보여 줍니다.
+
+| 스캔 | 의미 | 개선 방법 |
+|---|---|---|
+| **Index Only Scan** | 쿼리에 필요한 컬럼이 모두 인덱스에 있습니다. | 가장 좋은 유형입니다. 다만 `Index Cond`가 없으면 인덱스 전체를 읽으므로, 필터에 맞는 인덱스를 추가하세요. |
+| **Index Scan** | 인덱스에 없는 컬럼을 **Storage Lookup** 노드가 테이블에서 가져옵니다. | 그 컬럼을 인덱스의 `INCLUDE`에 추가하세요. |
+| **Full Scan** | 테이블 전체를 읽습니다. 대개 테이블에 기본 키가 없는 경우입니다. | 필터에 맞는 인덱스를 추가하세요. |
+
+테이블은 기본 키 순서로 저장되며, 기본 키 인덱스에 모든 컬럼이 들어 있습니다. 그래서 기본 키의 앞쪽
+컬럼으로 거르는 필터는 비용이 적습니다. 기본 키를 무엇으로 정하느냐도 PostgreSQL에서보다 더 중요합니다.
+
+### 비용을 줄이는 일반적인 방법
+
+- `SELECT *` 대신 필요한 컬럼만 조회하세요.
+- 인덱스를 쓸 수 없는 `LIKE '%x%'`는 피하세요. 앞부분이 정해진 패턴(`LIKE 'x%'`)은 인덱스를 쓸 수 있습니다.
+- `INCLUDE` 컬럼을 추가해, 쿼리에 필요한 컬럼이 모두 인덱스에 있게 하세요.
+- 조인에서 한 테이블의 필터가 다른 테이블에도 성립한다면, 그 테이블에도 같은 필터를 쓰세요.
+- `ORDER BY … LIMIT`에서는 CTE에서 인덱스 컬럼만으로 행을 먼저 찾고, 나머지 컬럼은 그 뒤에 조인해서
+  가져오세요.
+- UUID처럼 무작위로 분산되는 키를 쓰는 편이 좋습니다. `AUTO_INCREMENT`, `IDENTITY`, 시퀀스, 타임스탬프처럼
+  계속 증가하는 키는 모든 insert를 한곳으로 몰리게 합니다.
+
+`VACUUM`, `REINDEX`, `fillfactor` 같은 PostgreSQL 유지 관리 작업은 필요하지 않습니다. `ANALYZE`는 Aurora
+DSQL이 백그라운드에서 실행합니다. 실행 계획의 예상 행 수가 실제와 크게 다르면 그 테이블에 `ANALYZE`를 직접
+실행하세요.
 
 ## 9.5 AI DBA — 앱 전역 어시스턴트
 
-위의 **Tune** / **Review** 액션이 여는 어시스턴트는 **모든** 단계에 있는 바로 그것 — **AI DBA** 패널
-(헤더 **AI DBA** 버튼)입니다. Connect에서 켜는 그 Bedrock 전용 AI 보조(**기본 꺼짐**)를 상시
-세션-기반 우측 패널로 노출한 것으로, 대화와 스코프가 단계 이동·브라우저 새로고침·앱 재시작을
-견딥니다.
+AI 어시스트를 켜면([§2.5](02-evaluation-and-schema-conversion.md#25-ai-어시스트-선택)) 모든 화면에서 같은
+**AI DBA** 패널을 쓸 수 있습니다. 페이지 헤더의 **AI DBA**로 열고, 마이그레이션에 대해 무엇이든 물어보세요.
+현재 상태를 바탕으로 답합니다.
 
-챗봇 이상인 이유:
+| 알고 싶은 것 | 선택할 것 |
+|---|---|
+| 다음에 할 일과 가장 큰 위험 | 페이지 헤더의 **What's next?** |
+| 특정 항목, 실패한 테이블, CDC 오류, 불일치에 대한 도움말 | 그 옆의 AI 버튼. **Ask AI DBA**나 **Explain with AI**가 그 예입니다. Cut over를 제외한 모든 단계에 있습니다. |
 
-- **이 마이그레이션에 대해 무엇이든 질문.** 일반 챗 모드가 일반 문서가 아니라 실제 실행 데이터를
-  근거로 답합니다.
-- **read-only 진단 툴.** 답하기 위해 모델이 마이그레이션의 실제 상태를 끌어오는 툴을 호출합니다 — 행
-  값도 자격증명도 절대 보지 않습니다. **Full Load** 실패(어떤 테이블이 왜 실패했는지) 진단, **CDC
-  미스트리밍/ 배포 실패** 원인 설명과 **DLQ 트리아지**(테이블·SQLSTATE별 데드레터 샘플), **사전점검
-  판정**(무엇이 CDC를 막고 어떻게 고치는지), **Validation** 불일치 설명, **타깃 DSQL** 카탈로그
-  조회(테이블·스키마·행 수)를 할 수 있습니다.
-- **단계 교차 컨텍스트.** 주요 동작이 활동 피드로 패널에 미러링되고, **라이브 Full Load 진행 카드가
-  고정된 채 다른 화면에서도 계속 갱신**되며, 최근 동작이 각 답변의 근거가 됩니다.
-- **"What's next?" 브리핑.** 헤더 액션이 툴 기반으로 다음에 할 일과 현재 최상위 리스크를 알려줍니다.
-- **스코프 딥링크.** Cut over를 제외한 각 단계에 "이거 물어보기" 원클릭 진입이 있습니다 — Full
-  Load의 실패 테이블별/격리별 도움, CDC의 드리프트+DLQ 트리아지, Validation의 "이 불일치 설명".
+AI DBA가 조회할 수 있는 정보는 다음과 같습니다.
 
-**안전(모든 AI 보조와 동일 모델):** 기본 꺼짐; Bedrock 전용(API 키 입력 없음); 툴은 엄격히
-read-only이며 **스키마/상태/DDL/플랜 메타데이터만 보고 Full Load·CDC 행 데이터나 자격증명은 절대
-보지 않습니다**; 제안한 어떤 것도 사용자의 명시적 동작 없이는 적용되지 않습니다. 권한 모델과 켜는
-법은 [§2.1](02-evaluation-and-schema-conversion.md) 참조.
+- Full Load에서 실패한 테이블과 그 이유
+- CDC가 스트리밍하지 않는 이유, 또는 CDC 배포가 실패한 이유
+- CDC가 적용하지 못한 변경의 오류(테이블과 SQLSTATE별)
+- 진행을 막는 사전 요구사항과 해결 방법
+- Validation이 불일치를 보고한 이유
+- 타깃의 테이블, 컬럼, 행 수
 
----
+패널에는 최근에 한 작업과 실행 중인 Full Load의 진행 상황도 나옵니다. 단계를 옮기거나, 브라우저를 새로
+고치거나, 앱을 다시 시작해도 대화는 남아 있습니다. 새로 고치거나 다시 시작한 뒤에 특정 쿼리나 테이블에
+대한 대화를 이어 가려면 그 항목의 버튼으로 다시 여세요. 그 전까지 패널은 일반 대화로 이어집니다.
+
+**AI DBA가 볼 수 있는 것과 할 수 있는 것**
+
+- Amazon Bedrock에서만 실행되며, 도구의 AWS 자격증명을 씁니다. API 키는 없습니다.
+- 조회는 읽기 전용입니다. 스키마, 상태, DDL, 오류를 돌려줍니다. Full Load나 CDC의 행 데이터와 자격증명은
+  절대 돌려주지 않습니다.
+- Query Converter에서는 쿼리와 실행 계획, 오류도 받습니다. 쿼리에 민감한 값이 있으면 먼저 다른 값으로
+  바꾸세요.
+- 변경을 스스로 적용하는 일은 없습니다.
 
 ## 9.6 다음으로
 
-- **데이터 경로 튜닝(병렬수):** [7장 — 성능과 튜닝](07-performance-and-tuning.md).
-- **결론과 컷오버:** [10장 — 결론](10-conclusion.md).
-- **자주 묻는 질문:** [11장 — 고객 FAQ](11-customer-faq.md).
+- 데이터를 더 빨리 적재하려면: [7장 — 성능과 튜닝](07-performance-and-tuning.md)
+- 마이그레이션을 마무리하고 cut over하려면: [10장 — 결론](10-conclusion.md)
+- 자주 묻는 질문: [11장 — 고객 FAQ](11-customer-faq.md)
 
 ---
 
-**다음:** [10. 결론 →](10-conclusion.md)
+| ← 이전 | 다음 → |
+| :--- | ---: |
+| [8. 테스트 및 검증](08-testing-and-verification.md) | [10. 결론](10-conclusion.md) |

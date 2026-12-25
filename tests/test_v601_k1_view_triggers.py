@@ -490,17 +490,14 @@ def test_the_job_reads_the_triggers_before_any_foreign_key_or_view_is_pre_droppe
 # Review K1-R5: a view of a table the run drops and reloads -- not of an empty table it only
 # recreates for its key, whose views the run keeps (and lists nothing for).
 _SECTION_3_4 = {
-    "en": "A view that reads a table the run drops and reloads is dropped and re-created with "
-    "it and loses its triggers too: they are listed with the table's",
-    "ko": "적재가 삭제하고 다시 적재하는 테이블을 읽는 뷰도 함께 삭제되고 다시 만들어지면서 트리거를 "
-    "잃습니다: 그 트리거도 테이블의 트리거와 함께 나열합니다",
-    "ja": "ロードが削除して再ロードするテーブルを読むビューも一緒に削除されて作り直され、トリガーを"
-    "失います: そのトリガーもテーブルのトリガーと一緒に一覧します",
+    "en": "A view that reads a dropped table is dropped and re-created too. It loses its triggers",
+    "ko": "삭제하는 테이블을 읽는 뷰도 함께 삭제하고 다시 만들기 때문에 뷰의 트리거도 없어집니다",
+    "ja": "削除するテーブルを参照するビューも、削除して作り直されます。ビューのトリガーも失われます",
 }
 _REPLACE_BULLET = {
-    "en": "A view it replaces loses its triggers too, and they are named the same way.",
-    "ko": "Replace하는 뷰도 트리거를 잃으며, 그 트리거도 같은 방식으로 알려 줍니다.",
-    "ja": "Replace するビューもトリガーを失い、そのトリガーも同じように示します。",
+    "en": "drops the triggers on each table and view it",
+    "ko": "교체하는 테이블과 뷰의 트리거도 함께 삭제합니다.",
+    "ja": "置き換えるテーブルとビューのトリガーも削除します。",
 }
 
 
@@ -519,7 +516,7 @@ def test_3_4_says_a_view_re_created_with_a_dropped_table_has_its_triggers_listed
     page = _docs._page(lang, "03-full-load.md")
     section = page.split(_docs._flat(lang, "## 3.4"), 1)[1].split(_docs._flat(lang, "## 3.5"), 1)[0]
     assert _docs._has(lang, section, _SECTION_3_4[lang]), lang
-    assert _docs._has(lang, section, f"({_mixed_header()})"), lang
+    assert _docs._has(lang, section, _mixed_header()), lang
     assert _mixed_header() == "*N triggers are dropped with their tables and views*"
 
 

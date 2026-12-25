@@ -20,7 +20,8 @@ _CH2 = "02-evaluation-and-schema-conversion.md"
 _FACTS = [
     (_CH9, ("MySQL 5.7", "`WHERE v`", "0.4", "Evaluation")),
     (_CH9, ("`CREATE PROCEDURE`", "`CREATE EVENT`", "PL/pgSQL")),
-    (_CH9, ("`BIGINT UNSIGNED`", "`DECIMAL`", "`FLOAT`", "`DOUBLE`", "9223372036854775808")),
+    (_CH9, ("`BIGINT UNSIGNED`", "`DECIMAL`", "`FLOAT`", "`DOUBLE`")),
+    (_CH9, ("9223372036854775808", "`BIGINT UNSIGNED`", "`DECIMAL`")),
     (_CH9, ("`REGEXP_LIKE(s, p, 'i')`", "`s ~* p`", "`Straße`", "`strasse`")),
     (_CH2, ("CI_COLLATION", "`RLIKE`", "`REGEXP_REPLACE`", "`REGEXP_LIKE`")),
 ]

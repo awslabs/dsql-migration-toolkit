@@ -109,7 +109,7 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>"
   実行後に CDC を開始すると、テーブルをもう一度コピーします。
 - **トリガーとルーチンは移行しません。** Evaluation がそれぞれを一覧し、ご自身で作り直す方法を示します。
   トリガーはデータの
-  ロード後に（CDC マイグレーションならカットオーバー時に）作成する。
+  ロード後に（CDC マイグレーションなら切り替え時に）作成する。
 - **CDC は DDL を複製しません。** ソースのスキーマ変更は Aurora DSQL にご自身で反映します。
 - **このツールは変更をソースへ書き戻しません。** 切り替えの後に、Aurora DSQL に書き込んだデータを
   持ったまま元に戻れるようにするには、[**dsql-fallback-replicator**](https://github.com/awslabs/dsql-fallback-replicator)

@@ -317,19 +317,19 @@ def _chapter(language: str, name: str) -> str:
 
 
 _KEY_QUARANTINED = {
-    "en": "so such a row is quarantined",
-    "ko": "그런 행은 격리되고",
-    "ja": "そうした行は隔離され",
+    "en": 'so the row is quarantined',
+    "ko": "행은 격리되고",
+    "ja": "行は隔離され",
 }
 _UNIQUE_KEY = {
-    "en": "A unique key over such a column.",
-    "ko": "그런 컬럼에 걸린 유니크 키.",
-    "ja": "そうした列にかかる一意キー。",
+    "en": 'A primary key or unique key that holds such a date',
+    "ko": "이런 날짜가 있는 기본 키나 고유 키",
+    "ja": "このような日付を持つ主キーまたは一意キー",
 }
 _FULL_LOAD_KEY = {
-    "en": "A primary-key column's are left as stored",
-    "ko": "기본 키 컬럼의 그런 값은 저장된 그대로 두며",
-    "ja": "主キー列のそうした値は保存されたままになり",
+    "en": "A date in a primary key or a unique key is left as stored",
+    "ko": "기본 키나 고유 키에 있는 이런 날짜는 저장된 그대로 둡니다",
+    "ja": "主キーや一意キーにあるこのような日付は、格納された値のまま送ります",
 }
 
 

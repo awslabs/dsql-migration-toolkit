@@ -90,18 +90,16 @@ def test_a_quarantine_explained_deficit_keeps_its_attribution_and_no_checksum_li
 # ---------------------------------------------------------------------------
 
 _RESTORED = {
-    "en": "(After an app restart, a restored report names the triggers only once you "
-    "**Re-check** that table.)",
-    "ko": "(앱을 재시작한 뒤 복원된 보고서는 그 테이블을 **Re-check**해야 트리거를 알려 줍니다.)",
-    "ja": "（アプリを再起動した後に復元されたレポートは、そのテーブルを **Re-check** して初めて"
-    "トリガーを示します。）",
+    "en": "a restored report names the triggers only once you **Re-check** that table.",
+    "ko": "앱을 재시작한 뒤 복원된 리포트는 그 테이블을 **Re-check**해야 트리거를 알려 줍니다.",
+    "ja": "アプリの再起動後に復元されたレポートでは、そのテーブルを **Re-check** するまで、トリガーは表示"
+    "されません。",
 }
-_SURPLUS = {"en": "A **target surplus**", "ko": "**타깃 잉여**", "ja": "**ターゲット超過**"}
-_RULE_OF_THUMB = {"en": "**Rule of thumb:**", "ko": "**경험칙:**", "ja": "**経験則:**"}
+_SURPLUS = {"en": "A **target surplus**", "ko": "**타깃의 행이 더 많다면**", "ja": "**ターゲットの行のほうが多い**"}
 _TRIGGER_BULLET = {
     "en": "A CHECKSUM difference on a table that has a trigger on Aurora DSQL",
     "ko": "Aurora DSQL에 트리거가 있는 테이블의 CHECKSUM 차이",
-    "ja": "Aurora DSQL にトリガーがあるテーブルの CHECKSUM の差異",
+    "ja": "Aurora DSQL にトリガーがあるテーブルでは、CHECKSUM の差異",
 }
 
 
@@ -111,10 +109,9 @@ def test_5_4_says_a_restored_report_names_the_triggers_after_a_re_check(lang: st
     sentence = _flat(lang, _RESTORED[lang])
     assert _has(lang, section, _RESTORED[lang]), lang
     at = section.index(sentence)
-    # In the trigger bullet: after its start, before the rule of thumb.
+    # In the trigger part: after its start. (The rule of thumb opens 5.4 since 2026-12.)
     assert section.index(_flat(lang, _TRIGGER_BULLET[lang])) < at, lang
     assert section.index(_flat(lang, _SURPLUS[lang])) < at, lang
-    assert at < section.index(_flat(lang, _RULE_OF_THUMB[lang])), lang
 
 
 def test_fact_a_restored_report_names_none_and_a_re_check_reads_them(monkeypatch):

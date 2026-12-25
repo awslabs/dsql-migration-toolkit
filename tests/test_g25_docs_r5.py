@@ -277,18 +277,10 @@ def test_a_started_stacks_paragraph_names_new_topics_before_any_full_load_rerun(
 # G25 round 8 (rule E): the re-run that takes the fresh watermark is a Drop & reload.
 _LOST_SLOT = {
     "01": {
-        "en": "`wal_status='lost'` means the slot was invalidated → gapless resume is broken → "
-        "Start CDC blocks and names the way out ([§4.3](04-cdc-and-dsql-constraints.md)): with "
-        "Full load + CDC, re-run Full Load with **Drop & reload**, after Delete CDC "
-        "infrastructure and a new deploy if the stack's connectors were started before",
-        "ko": "`wal_status='lost'`는 슬롯이 무효화됐다는 뜻으로 → gapless 재개가 깨졌으니 → Start CDC가 "
-        "차단하며 해결 경로를 알려 줍니다([§4.3](04-cdc-and-dsql-constraints.md)): Full load + CDC에서는 "
-        "**Drop & reload**로 Full Load를 다시 실행하되, 스택의 커넥터를 전에 시작했다면 먼저 Delete CDC "
-        "infrastructure 후 다시 배포합니다",
-        "ja": "`wal_status='lost'` はスロットが無効化されたことを意味します → gapless な再開が壊れる → "
-        "Start CDC がブロックして解決方法を示します ([§4.3](04-cdc-and-dsql-constraints.md)): Full load + "
-        "CDC では **Drop & reload** で Full Load を再実行します。スタックのコネクタを以前に開始していた"
-        "場合は、その前に Delete CDC infrastructure して再デプロイします",
+        "en": "`wal_status='lost'`, PostgreSQL has invalidated the slot and Start CDC is blocked",
+        "ko": "`wal_status='lost'`가 표시되면 PostgreSQL이 슬롯을 무효화한 것이며, Start CDC가 차단됩니다",
+        "ja": "`wal_status='lost'` と表示された場合は、PostgreSQL がスロットを無効化しており、Start CDC は"
+        "ブロックされます",
     },
 }
 # Before this round: an unconditional "no gap" after Stop CDC, and a lost slot's Full Load
@@ -356,18 +348,9 @@ def test_a_stopped_stack_gets_the_one_route_and_a_resume_bounded_by_the_topics(l
 
 
 _FAQ_RESTART = {
-    "en": "Stop CDC does not drain the sink, though: the changes it had not applied by then are "
-    "applied from the CDC topics, so that resume is gapless only while the topics still retain "
-    "them (their retention period on MSK; for a PostgreSQL source, "
-    "[§4.3](04-cdc-and-dsql-constraints.md) names the route once it has passed)",
-    "ko": "다만 Stop CDC는 싱크를 드레인하지 않으므로, 그때까지 싱크가 적용하지 않은 변경은 CDC 토픽에서 "
-    "적용됩니다: 그 재개에 빈틈이 없는 것은 토픽이 그 변경을 아직 보존하는 동안(MSK에서의 보존 기간)"
-    "뿐입니다. PostgreSQL 소스에서 그 기간이 지난 뒤의 경로는 [§4.3](04-cdc-and-dsql-constraints.md)에 "
-    "있습니다",
-    "ja": "ただし Stop CDC は sink をドレインしないため、その時点で sink が適用していなかった変更は CDC "
-    "トピックから適用されます: その再開にギャップがないのは、トピックがまだその変更を保持している間 (MSK "
-    "での保持期間) だけです。PostgreSQL ソースでその期間が過ぎた後の方法は "
-    "[§4.3](04-cdc-and-dsql-constraints.md) にあります",
+    "en": "the resume is gapless only while the topics still retain them",
+    "ko": "토픽이 그 변경을 보존하는 동안에만 누락 없이 이어집니다",
+    "ja": "変更が抜けずに再開できるのは、トピックがその変更を保持している間だけです",
 }
 
 
@@ -449,15 +432,13 @@ def test_a_rolled_back_stacks_start_point_card_is_named_as_it_reads(lang) -> Non
 # -- f3: after a withheld re-snapshot, the route that works for that refusal -----------------
 
 _CH13_UNUSABLE = {
-    "en": "after the refusal of a slot of that name it cannot use, drop that slot or use a "
-    "different CDC stack name, then Re-run Full Load with \"Drop & reload\" and Start CDC (with "
-    "CDC only, Start CDC again)",
-    "ko": "그 이름의 슬롯을 쓸 수 없어 거부되었다면 그 슬롯을 삭제하거나 다른 CDC 스택 이름을 쓴 뒤 "
-    "\"Drop & reload\"로 Re-run Full Load를 실행하고 Start CDC 하세요(CDC only에서는 Start CDC를 다시 "
-    "실행)",
-    "ja": "その名前のスロットを使用できないための拒否なら、そのスロットを削除するか別の CDC スタック名を"
-    "使ってから、「Drop & reload」で Re-run Full Load して Start CDC してください (CDC only では "
-    "Start CDC をもう一度実行します)",
+    "en": "Drop that slot, or use a different CDC stack name. Then Re-run Full Load with **Drop & "
+    "reload** and Start CDC. For CDC only, just Start CDC again.",
+    "ko": "그 슬롯을 삭제하거나 CDC 스택 이름을 다르게 지정합니다. 그런 다음 **Drop & reload**로 Re-run "
+    "Full Load를 실행하고, 이어서 Start CDC를 실행합니다. CDC only라면 Start CDC만 다시 실행합니다.",
+    "ja": "そのスロットを削除するか、別の CDC スタック名を使います。その後、**Drop & reload** を選んで "
+    "Full Load を再実行し、Start CDC を実行します。CDC only の場合は、Start CDC をもう一度実行する"
+    "だけです。",
 }
 
 

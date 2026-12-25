@@ -134,9 +134,9 @@ _ROLLED_BACK = {
     _P06: {
         # The claim finding [14] doubted, true as written now.
         "no-detour": {
-            "en": "so a detour through **Full load only** does not get around it",
-            "ko": "**Full load only**를 거쳐 돌아와도 우회되지 않습니다",
-            "ja": "**Full load only** を経由しても回避できません",
+            "en": 'Start CDC refuses a newer start point, whatever the migration type',
+            "ko": "마이그레이션 유형과 상관없이 Start CDC가 더 새로운 시작 지점을 거부합니다",
+            "ja": "移行タイプにかかわらず、Start CDC がより新しい開始位置を拒否します",
         },
     },
 }
@@ -227,34 +227,30 @@ _TYPE_SWITCH_FIRST = {
     },
     _P06: {
         "detour": {
-            "en": "Full load only has no CDC step: on a detour through it, switch the migration "
-            "type first, then delete and deploy on the CDC step.",
-            "ko": "Full load only에는 CDC 단계가 없으므로, 그 유형을 거쳐 가는 중이라면 먼저 마이그레이션 "
-            "유형을 바꾼 뒤 CDC 단계에서 삭제하고 다시 배포하세요.",
-            "ja": "Full load only には CDC ステップがないため、それを経由している場合は、先にマイグレー"
-            "ションの種類を切り替えてから、CDC ステップで削除して再デプロイしてください。",
+            "en": 'Switch to a CDC type before you delete the stack',
+            "ko": "스택을 삭제하려면 먼저 CDC 유형으로 바꾸세요",
+            "ja": "スタックを削除する前に、CDC を含む移行タイプに切り替えてください",
         },
     },
     _P13: {
         "lock": {
-            "en": "after that re-run, switch the type, and if the CDC stack that streamed still "
-            "exists, Delete CDC infrastructure and deploy it again on the CDC step before Start "
-            "CDC: Full load only has no CDC step, and a stack that has streamed only continues "
-            "from where it stopped, never from a newer start point",
-            "ko": "그 재실행 뒤에 유형을 바꾸고, 스트리밍한 CDC 스택이 아직 있으면 Start CDC 전에 CDC "
-            "단계에서 Delete CDC infrastructure 후 다시 배포하세요: Full load only에는 CDC 단계가 없으며, "
-            "스트리밍한 적 있는 스택은 멈춘 곳에서만 이어 가며, 더 새 시작 지점에서는 결코 시작하지 "
-            "않습니다",
-            "ja": "その再実行の後でタイプを切り替え、ストリーミングした CDC スタックがまだあれば、Start "
-            "CDC の前に CDC ステップで Delete CDC infrastructure して再デプロイしてください: Full load "
-            "only には CDC ステップがなく、ストリーミングしたことのあるスタックは停止した位置から続ける"
-            "だけで、より新しい開始位置から開始することは決してありません",
+            "en": "2. Switch the migration type. 3. If a CDC stack that has streamed still "
+            "exists, choose **Delete CDC infrastructure** on the CDC step and deploy it again.",
+            "ko": "2. 마이그레이션 유형을 바꿉니다. 3. 스트리밍한 적이 있는 CDC 스택이 남아 있으면 CDC "
+            "단계에서 **Delete CDC infrastructure**를 선택한 뒤 다시 배포합니다.",
+            "ja": "2. 移行タイプを切り替えます。 3. すでにストリーミングした CDC スタックが残っている"
+            "場合は、CDC ステップで **Delete CDC infrastructure** を選択し、もう一度デプロイします。",
         },
         # (2026-10-28) The omit-only conversion recipe (13.10, step 1: delete the CDC
         # infrastructure first; Full load only has no CDC step) went with section 13.10.
     },
 }
-_TYPE_SWITCH_FIRST[_P10] = _TYPE_SWITCH_FIRST[_P04]
+_TYPE_SWITCH_FIRST[_P10] = {"route": {  # 10.1 gives the cost and links to 4.3 for the steps
+    "en": "If the CDC stack has already streamed, you must delete it and deploy it again.",
+    "ko": "CDC 스택이 이미 스트리밍한 적이 있다면 스택을 삭제하고 다시 배포해야 합니다.",
+    "ja": "CDC スタックがすでにストリーミングしたことがある場合は、スタックを削除して、もう一度"
+    "デプロイする必要があります。",
+}}
 # §4.3 (answer-first) keeps the route itself -- the switch to CDC only, then the CDC step's
 # Delete and deploy, then Start CDC -- in the note on a later CDC start after Full load only.
 _TYPE_SWITCH_FIRST[_P04] = {"route": _F43["full-load-only-switch"]}
@@ -307,34 +303,27 @@ def test_full_load_only_has_no_cdc_step_so_the_type_switch_comes_first(
 _DROP_AND_RELOAD = {
     _P01: {
         "lost-slot": {
-            "en": "with Full load + CDC, re-run Full Load with **Drop & reload**, after Delete CDC "
-            "infrastructure and a new deploy if the stack's connectors were started before.",
-            "ko": "Full load + CDC에서는 **Drop & reload**로 Full Load를 다시 실행하되, 스택의 커넥터를 "
-            "전에 시작했다면 먼저 Delete CDC infrastructure 후 다시 배포합니다.",
-            "ja": "Full load + CDC では **Drop & reload** で Full Load を再実行します。スタックのコネクタを"
-            "以前に開始していた場合は、その前に Delete CDC infrastructure して再デプロイします。",
+            "en": "connectors were started before, choose **Delete CDC infrastructure**, and then "
+            "deploy it again. 2. Re-run Full Load with **Drop & reload**.",
+            "ko": "커넥터를 전에 시작한 적이 있다면 **Delete CDC infrastructure**를 선택한 뒤 다시 배포합니다. "
+            "2. **Drop & reload**로 Full Load를 다시 실행합니다.",
+            "ja": "コネクタを以前に開始したことがある場合は、**Delete CDC infrastructure** を選択し、CDC "
+            "インフラをデプロイし直します。 2. **Drop & reload** で Full Load を再実行します。",
         },
     },
     _P03: {
         "coverage-lock": {
-            "en": "Choose **Drop & reload** for that re-run: CDC then starts from its watermark, "
-            "and an *Append* keeps the rows the earlier load wrote as they were, without the "
-            "source's updates and deletes since.",
-            "ko": "그 재실행은 **Drop & reload**로 하세요: 그러면 CDC가 그 워터마크에서 시작하는데, "
-            "*Append*는 앞선 적재가 쓴 행을 그 뒤 소스의 UPDATE와 DELETE 없이 그대로 둡니다.",
-            "ja": "その再実行は **Drop & reload** で行ってください: CDC はそのウォーターマークから開始"
-            "しますが、*Append* は以前のロードが書いた行を、その後のソースの UPDATE や DELETE を反映"
-            "しないまま残します。",
+            "en": "choose **Re-run Full Load** with **Drop & reload**. - **Full load + CDC:**",
+            "ko": "**Drop & reload**로 **Re-run Full Load**를 실행하세요. - **Full load + CDC:**",
+            "ja": "**Re-run Full Load** を **Drop & reload** で実行します。 - **Full load + CDC:**",
         },
         "rerun-all": {
-            "en": "is loaded by Re-run all tables instead, choosing **Drop & reload**: it takes a "
-            "fresh start point for every table, and an append would keep the rows already loaded "
-            "as they were.",
-            "ko": "대신 Re-run all tables가 로드하며, 이때 **Drop & reload**를 선택하세요: 모든 테이블에 "
-            "대해 새 시작 지점을 잡는데, append는 이미 로드된 행을 그대로 두기 때문입니다.",
-            "ja": "代わりに Re-run all tables がロードします。その際は **Drop & reload** を選んで"
-            "ください: すべてのテーブルに新しい開始点を取りますが、append はロード済みの行をそのまま"
-            "残すためです。",
+            "en": "choose **Re-run all tables** with **Drop & reload**. Do not use **Append** for "
+            "these re-runs. It keeps the old rows as they are",
+            "ko": "**Drop & reload**로 **Re-run all tables**를 실행하세요. 이런 재실행에는 "
+            "**Append**를 쓰지 마세요. 이전 행을 그대로 두므로",
+            "ja": "**Re-run all tables** を **Drop & reload** で実行します。このような再実行では、**Append** を"
+            "使わないでください。古い行がそのまま残るため",
         },
         # G26 moved the "cdc-only-route" pin to test_g26_docs.py: the refusal itself now names
         # that route's Drop & reload condition, with the type switch CDC only needs.
@@ -347,79 +336,60 @@ _DROP_AND_RELOAD = {
     },
     _P10: {
         "principle": {
-            "en": "**Idempotent and resumable.** Re-running a Full Load batch or replaying CDC "
-            "never creates duplicates, and an interrupted load resumes only the unfinished work "
-            "(**Retry unfinished tables**). A fresh copy is a **Drop & reload**: a re-run's "
-            "default *Append* only adds the missing rows.",
-            "ko": "**멱등적이고 재개 가능.** Full Load 배치 재실행이나 CDC 재적용은 중복을 만들지 않으며, "
-            "중단된 적재는 끝나지 않은 작업만 이어서 재개합니다(**Retry unfinished tables**). 새 복사본은 "
-            "**Drop & reload**로 만듭니다: 재실행의 기본값 *Append*는 빠진 행만 채웁니다.",
-            "ja": "**冪等で再開可能。** Full Load のバッチの再実行や CDC の再適用が重複を作ることはなく、"
-            "中断されたロードはまだ終わっていない作業だけを再開します (**Retry unfinished tables**)。"
-            "新しいコピーは **Drop & reload** で作ります: 再実行の既定の *Append* は欠けている行を追加"
-            "するだけです。",
+            "en": "For a fresh copy, use **Drop & reload**, because *Append* only adds the "
+            "missing rows.",
+            "ko": "처음부터 새로 복사하려면 **Drop & reload**를 쓰세요. *Append*는 빠진 행만 "
+            "추가합니다.",
+            "ja": "最初からコピーし直すには、**Drop & reload** を使います。*Append* は、欠けている行を"
+            "追加するだけだからです。",
         },
     },
     _P11: {
         "start-over": {
-            "en": "Where the target tables still hold the earlier run's rows, choose **Drop & "
-            "reload** in the new run's Start Full Load dialog: the default *Append* keeps them as "
-            "they were.",
-            "ko": "타깃 테이블에 이전 실행의 행이 아직 있으면, 새 실행의 Start Full Load 대화 상자에서 "
-            "**Drop & reload**를 선택하세요: 기본값 *Append*는 그 행을 그대로 둡니다.",
-            "ja": "ターゲットのテーブルに以前の実行の行がまだ残っている場合は、新しい実行の Start Full "
-            "Load のダイアログで **Drop & reload** を選んでください: 既定の *Append* はそれらの行をその"
-            "まま残します。",
+            "en": "choose **Drop & reload** in the Start Full Load dialog. The default, *Append*, "
+            "keeps those rows as they are.",
+            "ko": "Start Full Load 대화 상자에서 **Drop & reload**를 선택하세요. 기본값인 *Append*는 그 "
+            "행을 그대로 둡니다.",
+            "ja": "Start Full Load のダイアログで **Drop & reload** を選択してください。既定の "
+            "*Append* では、それらの行がそのまま残ります。",
         },
     },
     _P13: {
         "coverage-lock": {
-            "en": "Choose **Drop & reload** for that re-run: CDC starts from its fresh watermark, "
-            "and an *Append* keeps the rows the earlier load wrote as they were, without the "
-            "source's updates and deletes since.",
-            "ko": "그 재실행은 **Drop & reload**로 하세요: CDC는 그 새 워터마크에서 시작하는데, *Append*는 "
-            "앞선 적재가 쓴 행을 그 뒤 소스의 UPDATE와 DELETE 없이 그대로 둡니다.",
-            "ja": "その再実行は **Drop & reload** で行ってください: CDC はその新しいウォーターマークから"
-            "開始しますが、*Append* は以前のロードが書いた行を、その後のソースの UPDATE や DELETE を反映"
-            "しないまま残します。",
+            "en": "Do not use *Append*: it misses the updates and deletes",
+            "ko": "*Append*는 쓰지 마세요. 이전 적재 이후 소스에서 일어난 update와 delete가 빠집니다.",
+            "ja": "*Append* は使わないでください。前回のロードの後にソースで行われた更新と削除が反映"
+            "されません。",
         },
         "no-definition": {
-            "en": "use **Re-run all tables**, choosing **Drop & reload** (it takes a fresh start "
-            "point for every table, and an append keeps the rows already loaded as they were), "
-            "or untick it. A definition changed since the start point also needs Re-run all "
-            "tables with Drop & reload.",
-            "ko": "**Drop & reload**로 **Re-run all tables**를 사용하거나(모든 테이블에 새 시작 지점을 "
-            "잡으므로, append는 이미 로드된 행을 그대로 둡니다) 체크를 해제하세요. 시작 지점 이후 정의가 "
-            "바뀐 경우에도 Drop & reload로 Re-run all tables가 필요합니다.",
-            "ja": "**Drop & reload** で **Re-run all tables** を使うか(すべてのテーブルに新しい開始点を"
-            "取るため、append はロード済みの行をそのまま残します)、チェックを外してください。開始点以降に"
-            "定義が変わった場合も、Drop & reload での Re-run all tables が必要です。",
+            "en": "changed or has no record, choose **Re-run all tables** with "
+            "**Drop & reload**, or untick the table.",
+            "ko": "정의가 바뀌었거나 기록이 없으면 **Drop & reload**로 **Re-run all tables**를 "
+            "실행하거나, 테이블의 체크를 해제하세요.",
+            "ja": "定義が変わった場合や記録がない場合は、**Drop & reload** を選んで **Re-run all "
+            "tables** を実行するか、テーブルのチェックを外してください。",
         },
         "after-delete": {
-            "en": "adding a table needs Re-run all tables, with Drop & reload.",
-            "ko": "테이블을 추가하려면 Drop & reload로 Re-run all tables가 필요합니다.",
-            "ja": "テーブルを追加するには、Drop & reload での Re-run all tables が必要です。",
+            "en": "the publication is gone. Choose **Re-run all tables** with **Drop & reload**",
+            "ko": "publication이 없습니다. 이때는 **Drop & reload**로 **Re-run all tables**를 실행하세요.",
+            "ja": "publication は残っていません。代わりに、**Drop & reload** を選んで **Re-run all "
+            "tables** を実行してください。",
         },
         "current-set": {
-            "en": "Choose **Drop & reload** for it: CDC starts from that watermark, and an append "
-            "keeps the rows already loaded as they were.",
-            "ko": "그 재실행은 **Drop & reload**로 하세요: CDC는 그 워터마크에서 시작하는데, append는 이미 "
-            "로드된 행을 그대로 둡니다.",
-            "ja": "その再実行は **Drop & reload** で行ってください: CDC はそのウォーターマークから開始"
-            "しますが、append はロード済みの行をそのまま残します。",
+            "en": "whole set instead**, choose **Re-run Full Load** with **Drop & reload**. CDC "
+            "starts from the new watermark.",
+            "ko": "**전체 테이블을 다시 적재하려면** 대신 **Drop & reload**로 **Re-run Full Load**를 "
+            "실행하세요. CDC는 새 워터마크에서 시작합니다.",
+            "ja": "**すべてのテーブルを再ロードする場合は**、**Drop & reload** を選んで **Re-run Full "
+            "Load** を実行します。CDC は新しいウォーターマークから始まります。",
         },
     },
 }
 _DROP_AND_RELOAD[_P10]["after-full-load-only"] = {
-    "en": "Either way CDC starts from the watermark and carries only the changes after "
-    "it, so if that Full load only run appended to rows an earlier load left on the "
-    "target, first Re-run Full Load choosing **Drop & reload**.",
-    "ko": "어느 쪽이든 CDC는 워터마크에서 시작해 그 뒤의 변경만 가져오므로, 그 Full load only "
-    "실행이 앞선 적재가 타깃에 남긴 행에 append했다면 먼저 **Drop & reload**로 Re-run Full Load "
-    "하세요.",
-    "ja": "どちらの場合も CDC はウォーターマークから開始してその後の変更しか運ばないため、その "
-    "Full load only の実行が以前のロードがターゲットに残した行に append した場合は、先に "
-    "**Drop & reload** で Re-run Full Load してください。",
+    # 10.1 links to 4.3, which says it (its own pin above).
+    "en": "04-cdc-and-dsql-constraints.md#start-cdc-after-a-full-load-only-run",
+    "ko": "04-cdc-and-dsql-constraints.md#full-load-only-실행-후에-cdc-시작하기",
+    "ja": "04-cdc-and-dsql-constraints.md#full-load-only-の後に-cdc-を開始する",
 }
 # The wording rule E retires: an Append re-run called idempotent, and new-copy routes with no
 # Drop & reload.
@@ -483,31 +453,21 @@ def test_every_route_to_a_new_copy_names_drop_and_reload(monkeypatch, lang: str)
 
 _PG_SLOT = {
     _P03: {
-        "en": "so CDC continues from where it stopped if the stack's source connector streamed "
-        "(otherwise Debezium snapshots every selected table first), as in any restart after Stop "
-        "CDC (above).",
-        "ko": "스택의 소스 커넥터가 스트리밍했다면 CDC는 Stop CDC 후의 모든 재시작처럼(위) 멈춘 곳에서 "
-        "이어 갑니다(그렇지 않으면 Debezium이 먼저 선택한 모든 테이블을 스냅샷합니다).",
-        "ja": "スタックの source connector がストリーミングしていれば、CDC は Stop CDC 後のあらゆる"
-        "再起動と同じく (上記) 停止したところから続きます (そうでなければ Debezium が先に選択したすべて"
-        "のテーブルをスナップショットします)。",
+        "en": "If the stack's source connector never streamed, it first copies every "
+        "selected table again",
+        "ko": "스택의 소스 커넥터가 한 번도 스트리밍하지 않았다면 선택한 모든 테이블을 먼저 다시 "
+        "복사합니다",
+        "ja": "スタックのソースコネクタが一度もストリーミングしていない場合は、選択したすべてのテーブルを"
+        "先にコピーし直します",
     },
-    # Chapter 10 keeps this sentence as written. §4.3 (answer-first) says the PostgreSQL half of a
+    # Chapter 10 keeps this sentence as written (en: only the new-stack case). §4.3 (answer-first) says the PostgreSQL half of a
     # later CDC start in its Full load only note (the source connector creates its own slot and
     # re-snapshots) and the bound in its restart row, without the "continues from that stack's
     # own slot" nuance.
     _P10: {
-        "en": "on a CDC stack whose connectors were started before, Start CDC instead continues "
-        "from that stack's own slot if its source connector streamed (otherwise Debezium "
-        "snapshots every selected table first): gapless only while the CDC topics still retain "
-        "what the sink had not applied",
-        "ko": "커넥터를 전에 시작한 CDC 스택에서는 대신 Start CDC가 그 스택 자체의 슬롯에서 이어 가되, 그 "
-        "스택의 소스 커넥터가 스트리밍하지 않았다면 Debezium이 먼저 선택한 모든 테이블을 스냅샷합니다: "
-        "싱크가 적용하지 않은 변경을 CDC 토픽이 아직 보존하는 동안만 빈틈이 없음",
-        "ja": "以前にコネクタを開始した CDC スタックでは、代わりに Start CDC がそのスタック自身の"
-        "スロットから続けます。ただし、そのスタックの source connector がストリーミングしていなければ、"
-        "Debezium が先に選択したすべてのテーブルをスナップショットします: sink が適用していなかった変更を "
-        "CDC トピックがまだ保持している間だけギャップがありません",
+        "en": "on a new CDC stack, CDC first copies every selected table again",
+        "ko": "새 CDC 스택에서는 CDC가 선택한 모든 테이블을 처음부터 다시 복사합니다",
+        "ja": "新しい CDC スタックでは、CDC が最初に、選択したすべてのテーブルをもう一度コピーします",
     },
     # G26 moved the chapter 6 pin to test_g26_docs.py: the reloaded tables converge only where
     # the stack's source connector streamed, not in the snapshot case.
@@ -569,27 +529,15 @@ _CARD = {
     # for CDC only without a Full Load record.
     _P05: {
         "never-streamed": {
-            "en": "The same without Stop CDC and the redeploy (with CDC only, switch the "
-            "migration type to Full load + CDC first). The re-run is a **Drop & reload** here "
-            "too, because CDC starts from its new start point and an append would keep rows "
-            "older than it.",
-            "ko": "위 단계에서 Stop CDC와 재배포를 뺀 것입니다(CDC only에서는 먼저 마이그레이션 유형을 "
-            "Full load + CDC로 바꿈). 여기서도 재실행은 **Drop & reload**입니다: CDC가 새 시작 지점에서 "
-            "시작하고 append는 그보다 오래된 행을 그대로 두기 때문입니다.",
-            "ja": "上記の手順から Stop CDC と再デプロイを除いたものです（CDC only では、先にマイグレー"
-            "ションの種類を Full load + CDC に切り替えます）。ここでも再実行は **Drop & reload** です: "
-            "CDC は新しい開始位置から始まり、append はそれより古い行をそのまま残すためです。",
+            "en": "An append would keep rows that are older than the new start point",
+            "ko": "Append를 쓰면 새 시작 지점보다 오래된 행이 남습니다",
+            "ja": "Append を選ぶと、新しい開始位置より古い行が残ってしまいます",
         },
         "extra-rows": {
-            "en": "A re-run only adds rows, so the card names that per-table reload (**Reload "
-            "specific tables**, with CDC stopped, choosing **Drop & reload**; with CDC only, "
-            "after switching the migration type to Full load + CDC)",
-            "ko": "재실행은 행을 채우기만 하므로, 카드는 그 테이블별 다시 적재(CDC를 멈춘 채 **Reload "
-            "specific tables**, **Drop & reload** 선택. CDC only에서는 마이그레이션 유형을 Full load + "
-            "CDC로 바꾼 뒤)를 알려 줍니다",
-            "ja": "再実行は行を埋めるだけなので、カードはそのテーブルごとの再ロード（CDC を停止して "
-            "**Reload specific tables**、**Drop & reload** を選択。CDC only では、マイグレーションの種類を "
-            "Full load + CDC に切り替えてから）を示します",
+            "en": "Appending cannot remove a row, so [reload that table](#reload-one-table)",
+            "ko": "Append로는 행을 없앨 수 없으므로 [그 테이블을 다시 적재](#테이블-하나-다시-적재하기)",
+            "ja": "Append では行を消せません。[そのテーブルをロードし直してください]"
+            "(#テーブルを-1-つロードし直す)",
         },
         "extra-rows-header": {
             "en": "*The target holds rows the source does not — a delete never landed*",
@@ -597,12 +545,11 @@ _CARD = {
             "ja": "*The target holds rows the source does not — a delete never landed*",
         },
         "extra-rows-no-record": {
-            "en": "With CDC only and no Full Load record in this session there is no table to "
-            "reload, so it names a new Full Load start point instead",
-            "ko": "CDC only이고 이 세션에 Full Load 기록이 없으면 다시 적재할 테이블이 없으므로, 대신 새 "
-            "Full Load 시작 지점을 알려 줍니다",
-            "ja": "CDC only でこのセッションに Full Load の記録がない場合は再ロードするテーブルがない"
-            "ため、代わりに新しい Full Load の開始位置を示します",
+            "en": "With CDC only and no Full Load record in this session, there is no table to "
+            "reload",
+            "ko": "CDC only이고 이 세션에 Full Load 기록이 없으면 다시 적재할 테이블이 없습니다",
+            "ja": "CDC only で、このセッションに Full Load の記録がない場合は、ロードし直せるテーブルが"
+            "ありません",
         },
     },
 }
@@ -663,15 +610,9 @@ _CDC_LIVE = {
         # pin is the way on. (2026-10-28) That an already-open confirm dialog cannot be
         # confirmed is dialog behavior a tool user does not need; the code assertions pin it.
         "keeps-start-point": {
-            "en": "Stop CDC first, run it, then Start CDC again. CDC continues from where it "
-            "stopped, gapless only while the CDC topics still retain what the sink had not "
-            "applied (their retention period on MSK).",
-            "ko": "먼저 Stop CDC를 하고 그 작업을 실행한 뒤 Start CDC를 다시 하세요. CDC는 멈춘 곳에서 "
-            "이어 가며, 싱크가 적용하지 않은 변경을 CDC 토픽이 아직 보존하는 동안(MSK에서의 보존 "
-            "기간)만 빈틈이 없습니다.",
-            "ja": "先に Stop CDC してからその操作を実行し、もう一度 Start CDC してください。CDC は停止した"
-            "位置から続き、ギャップがないのは sink が適用していなかった変更を CDC トピックがまだ保持して"
-            "いる間 (MSK での保持期間) だけです。",
+            "en": "After Stop CDC, start CDC again before the CDC topics' retention period ends",
+            "ko": "Stop CDC 후에는 CDC 토픽의 보존 기간이 끝나기 전에 CDC를 다시 시작하세요",
+            "ja": "Stop CDC の後は、CDC トピックの保持期間が終わる前に CDC をもう一度開始してください",
         },
     },
 }

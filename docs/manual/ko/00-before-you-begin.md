@@ -1,120 +1,149 @@
 # 0. 시작하기 전에
 
+[사용자 매뉴얼](README.md) › 0. 시작하기 전에
+
 _언어: [English](../en/00-before-you-begin.md) | **한국어** | [日本語](../ja/00-before-you-begin.md)_
 
-마이그레이션을 시작하기 **전에** 이 짧은 페이지를 읽으세요. Aurora DSQL은 MySQL이나 PostgreSQL을 그대로
-대체하는 드롭인 대체재가 **아니라** 고유한 규칙을 가진 분산형 엔진이므로, 이를 **이종(heterogeneous)
-마이그레이션**으로 대하세요. (PostgreSQL 소스는 양쪽 모두 PostgreSQL-16 와이어 프로토콜을 쓰므로 더
-가깝지만, DSQL의 제약은 그대로 적용됩니다.) 도구는 차이를 처음에 명확히 드러내고(**Evaluation**), 가능한
-것을 결정론적으로 변환하며(**Schema Conversion**, **Full Load**, **CDC**), 결과를 증명합니다
-(**Validation**). 아래 각 항목은 짧은 "반드시 알아야 할 것"과 이를 깊이 다루는 장으로 이어지는
-링크이며, 강제되는 전체 한계는 [6장 — 한계](06-limitations.md)에 있습니다.
+마이그레이션을 시작하기 전에 이 체크리스트를 확인하세요. 항목마다 준비할 것이나 결정할 것을 적고, 자세한
+설명으로 가는 링크를 달았습니다.
 
----
+**이 페이지의 내용**
 
-## 사전 점검 체크리스트
+- [소스, 타깃, 접근 권한](#소스-타깃-접근-권한)
+- [스키마](#스키마)
+- [CDC가 필요한가?](#cdc가-필요한가)
+- [CDC를 쓴다면](#cdc를-쓴다면)
+- [도구 실행](#도구-실행)
 
-**범위와 접근**
+## 소스, 타깃, 접근 권한
 
-- [ ] **소스와 타깃은 동일 AWS 리전에 있어야 합니다** — 도구도 그 리전에서 실행하세요. 크로스 리전
-      마이그레이션은 **지원되지 않으며**, 선택적 CDC 파이프라인도 단일 리전/VPC에서 실행됩니다.
-      → [§1.5](01-setup.md#15-소스와-타깃-연결),
-      [§6.2](06-limitations.md#62-마이그레이션-프로세스-한계)
-
-- [ ] **두 가지 소스 엔진을 지원합니다:** **RDS for MySQL** / **Aurora MySQL**(**5.7 / 8.0 / 8.4**)과
-      **RDS for PostgreSQL** / **Aurora PostgreSQL**(PG **13–18** 모두 종단 간 검증; 버전별 엣지는
-      [§6.2](06-limitations.md#62-마이그레이션-프로세스-한계) 참고). 두 엔진 모두 비밀번호 또는
-      **AWS Secrets Manager**의 사용자명/비밀번호로 인증합니다 — IAM 인증은 타깃 DSQL 전용입니다.
+- [ ] **소스 버전이 지원 대상입니다.** RDS for MySQL과 Aurora MySQL은 5.7, 8.0, 8.4를, RDS for PostgreSQL과
+      Aurora PostgreSQL은 13~18을 마이그레이션할 수 있습니다.
       → [§1.1](01-setup.md#11-사전-요구사항)
 
-- [ ] **소스는 거의 모든 경로에서 읽기 전용입니다** — 읽기 가능한 사용자면 충분합니다. 쓰기는 CDC에서만
-      일어납니다. `gtid_mode=ON`이 아닌 소스에서 MySQL **Full load + CDC** 실행은
-      `FLUSH BINARY LOGS`를 한 번 실행하며(그 사용자에게 `RELOAD`가 필요), **PostgreSQL CDC**는
-      논리 복제 슬롯과 publication을 생성하고(teardown 시 삭제), CDC 키가 바뀐 테이블에
-      `REPLICA IDENTITY FULL`을 설정하며, Full Load 이후 선택한 테이블을 publication에
-      추가합니다(자동 커밋, 소규모 allowlist로 제한, 감사 기록). 그 밖의 쓰기는 없습니다.
+- [ ] **소스, 타깃, 도구가 모두 같은 AWS 리전에 있습니다.** 리전 간 마이그레이션은 지원하지 않습니다.
+      → [§6.2](06-limitations.md#62-마이그레이션-프로세스-한계)
+
+- [ ] **읽기 권한이 있는 소스 사용자가 있습니다.** 사용자 이름과 비밀번호로 로그인합니다. 직접 입력하거나 AWS
+      Secrets Manager에서 읽어 오게 할 수 있습니다. 소스에는 IAM 인증을 쓸 수 없습니다.
+      → [§1.5](01-setup.md#15-소스와-타깃-연결)
+
+- [ ] **Aurora DSQL 클러스터와, 그 클러스터에 연결할 수 있는 AWS 자격증명이 있습니다.** 도구에는 클러스터
+      엔드포인트를 입력합니다. Aurora DSQL에는 비밀번호가 없으며, 도구는 수명이 짧은 IAM 토큰을 씁니다.
       → [§1.1](01-setup.md#11-사전-요구사항)
 
-- [ ] **DSQL은 PostgreSQL 호환·IAM 인증·분산형입니다.** PostgreSQL 와이어 프로토콜을 쓰고, **단기 IAM
-      토큰**(비밀번호 없음)과 **낙관적 동시성**(락 없음)을 씁니다. 도구에 DSQL **클러스터 엔드포인트**와
-      그에 연결할 수 있는 AWS 신원을 줍니다. → [§1.1](01-setup.md#11-사전-요구사항),
-      [§1.5](01-setup.md#15-소스와-타깃-연결)
+- [ ] **연결 정보를 다시 입력할 수 있습니다.** 도구는 비밀번호를 세션 동안 메모리에만 둡니다. 재시작하면 다시
+      입력해야 합니다. 단, 소스 비밀번호를 직접 입력하고 CDC를 배포하면 AWS Secrets Manager 시크릿에도
+      저장합니다. CDC가 거기에서 비밀번호를 읽기 때문입니다.
+      → [§1.5](01-setup.md#15-소스와-타깃-연결)
 
-- [ ] **자격증명은 세션 메모리에만 있습니다.** 디스크·로그·리포트에 절대 기록되지 않고 세션이 끝나면
-      폐기되므로, 재시작하면 연결 정보를 다시 입력합니다. → [§1.5](01-setup.md#15-소스와-타깃-연결)
+**도구가 소스에서 바꾸는 것.** CDC를 쓰지 않으면 아무것도 바꾸지 않습니다. CDC를 쓰면 엔진에 따라 다릅니다.
 
-**스키마**
+- **MySQL, Full load + CDC:** `gtid_mode`가 `ON`이 아니면 `FLUSH BINARY LOGS`를 한 번 실행합니다. 소스
+  사용자에게 `RELOAD` 권한이 필요합니다.
+- **PostgreSQL CDC:** 복제 슬롯과 publication을 만들고, CDC 인프라를 삭제할 때 함께 삭제합니다. CDC 키를 바꾼
+  테이블에는 `REPLICA IDENTITY FULL`을 설정합니다. Full Load 뒤에 선택한 테이블은 publication에 추가합니다.
 
-- [ ] **마이그레이션하는 모든 테이블에는 기본 키(PK)가 있어야 합니다.** Full Load는 각 테이블을 PK
-      순서로 읽고 CDC는 키 기준으로 변경을 적용하므로(Aurora DSQL 자체는 기본 키 없는 테이블도 만들 수
-      있습니다), PK 없는 테이블은 마이그레이션할 수 없습니다 — Evaluation이 `UNSUPPORTED`로 표시하고
-      Full Load도 거부합니다. 적재 전에 PK를 추가하세요(단일 컬럼·복합 PK 모두 지원).
+## 스키마
+
+아래 항목을 스키마에서 직접 찾을 필요는 없습니다. **Evaluation**이 객체마다 **Automatic**, **Review needed**,
+**Unsupported** 중 하나로 분류하고 할 일을 알려 줍니다. 데이터를 적재하기 전에 **Unsupported** 항목을 모두
+해결하고, **Review needed** 항목을 어떻게 할지 모두 결정하세요([2장](02-evaluation-and-schema-conversion.md)).
+
+- [ ] **모든 테이블에 기본 키가 있습니다.** 컬럼이 하나여도, 여러 개여도 됩니다. 이것은 도구의 요구
+      사항입니다. Aurora DSQL 자체는 기본 키 없는 테이블도 만들 수 있지만, Full Load가 그런 테이블을
+      거부합니다. 적재하기 전에 키를 추가하세요.
       → [§6.1](06-limitations.md#61-aurora-dsql-기능-한계-스키마가-이에-맞아야-함)
 
-- [ ] **DSQL은 소스 엔진이 가질 수 있는 일부 기능을 의도적으로 제외합니다:** **이벤트 스케줄러** 없음,
-      **트랜잭션당 행 수 제한(≤ 3000)**, **값당 1 MiB 제한**, **공간 타입** 없음. (**외래 키**는 반대로
-      DSQL이 지원·강제합니다 — 도구가 이를 보존해 데이터 적재 후, CDC 마이그레이션이라면 cut over
-      시점에 다시 생성합니다.) **트리거와 PL/pgSQL 함수·프로시저는 DSQL이 지원하지만, 도구가
-      마이그레이션하지는 않습니다:** 직접 다시 만들어야 하며(MySQL의 것은 PL/pgSQL로 다시 작성),
-      트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만듭니다. 직접 찾을
-      필요는 없습니다 — **Evaluation**이 각각을 권장 조치와 함께 `AUTO` / `MANUAL` / `UNSUPPORTED`로
-      플래그합니다. **PostgreSQL 소스**의
-      경우 DSQL이 저장할 수 없는 PG 전용 컬럼 타입도 다룹니다: 대부분은 같은 데이터를 담는 타입으로 바꿔
-      (배열 → `jsonb`, `money` → `numeric`, `enum` → `text`) 검토하게 하고, 대체 타입이 없는
-      타입(composite, pgvector 같은 확장 타입)만 `UNSUPPORTED`입니다. domain은 `MANUAL`입니다:
-      먼저 Aurora DSQL에 만드세요. 데이터 적재 전에
-      `UNSUPPORTED` 항목을 해결하고 `MANUAL` 항목을 결정하세요.
-      → [2장](02-evaluation-and-schema-conversion.md), [6장](06-limitations.md)
+- [ ] **1 MiB보다 큰 값이 없습니다.** Aurora DSQL은 그런 값을 거부합니다. 압축했을 때 1 MiB보다 작아지는
+      텍스트나 JSON만 예외입니다. 먼저 크기를 확인하고, 큰 값은 다른 곳에 저장하거나 그 컬럼을 제외하세요.
+      → [§13.5](13-excluding-tables-and-columns.md#135-초대형-lob-후보와-check-sizes)
 
-- [ ] **PostgreSQL 행 수준 보안에는 모든 행을 읽는 마이그레이션 사용자가 필요합니다.** Aurora DSQL에는
-      행 수준 보안이 없으므로 Evaluation은 정책이 있는 테이블을 `UNSUPPORTED`로 분류합니다(규칙은
-      애플리케이션으로 옮겨야 함). 도구는 `pg_dump`처럼 `row_security = off`로 소스를 읽으므로,
-      마이그레이션 사용자는 슈퍼유저이거나 `BYPASSRLS` 역할이거나 테이블 소유자(`FORCE ROW LEVEL
-      SECURITY`가 아닐 때)여야 합니다 — 그렇지 않으면 Full Load와 Validation이 일부 행만 복사하는
-      대신 그 테이블에서 멈춥니다. → [2장](02-evaluation-and-schema-conversion.md),
-      [6장](06-limitations.md)
+- [ ] **애플리케이션이 트랜잭션당 최대 3,000행을 쓰고, 충돌하면 재시도합니다.** Aurora DSQL은 이보다 큰
+      트랜잭션을 거부합니다. 또 락을 잡지 않으므로, 충돌한 트랜잭션은 `40001`로 실패합니다. 애플리케이션이
+      그 트랜잭션을 다시 실행해야 합니다.
+      → [§6.1](06-limitations.md#61-aurora-dsql-기능-한계-스키마가-이에-맞아야-함)
 
-**CDC 선택**
+- [ ] **트리거, 함수, 프로시저를 어떻게 옮길지 정했습니다.** Aurora DSQL은 PL/pgSQL로 작성한 것을 지원하지만,
+      도구가 마이그레이션하지는 않습니다. 트리거는 데이터 적재가 끝난 뒤에만(CDC 마이그레이션이라면 cut over
+      시점에) 만드세요.
+      → [§2.4](02-evaluation-and-schema-conversion.md#트리거와-루틴)
 
-- [ ] **CDC는 선택이며, 실행 중 과금됩니다.** 스트리밍 CDC는 대규모이거나 거의 무중단인 전환에만
-      필요하며, MSK + MSK Connect(경우에 따라 NAT 게이트웨이)를 프로비저닝해 내릴 때까지 비용이 듭니다.
-      짧은 동결을 허용하는 일회성 마이그레이션이라면 **Full Load만**으로 충분하고 스트리밍 인프라를
-      프로비저닝하지 않습니다. → [4장](04-cdc-and-dsql-constraints.md),
-      [§10.1](10-conclusion.md#101-어떤-경로가-필요한가)
+- [ ] **예약 이벤트와 공간 컬럼을 어떻게 할지 정했습니다.** Aurora DSQL에는 이벤트 스케줄러와 공간 타입이
+      없습니다.
+      → [§6.1](06-limitations.md#61-aurora-dsql-기능-한계-스키마가-이에-맞아야-함)
 
-- [ ] **CDC는 소스 측 설정을 먼저 해야 하며 — 엔진마다 다릅니다.** 사전점검 게이트는 준비될 때까지 CDC를
-      **차단**하며, Full Load만 한다면 필요 없습니다. **MySQL:** ROW 포맷·full row image 바이너리 로깅,
-      복제 권한을 가진 사용자, 충분한 binlog 보존(게이트는 **경고만** 하지만, 너무 짧은 보존은 실제
-      silent-gap 위험입니다). **PostgreSQL:** `wal_level=logical`, 복제 권한을 가진 사용자, 클러스터
-      **writer** 엔드포인트, 그리고 복제 대상 모든 테이블의 사용 가능한 `REPLICA IDENTITY`(`FULL`은 어떤
-      테이블에도 동작하지만 PostgreSQL 18에서 생성 컬럼이 있는 테이블은 예외). RDS/Aurora에서는 파라미터
-      그룹과 `mysql.rds_*` 저장 프로시저를 씁니다 — `my.cnf`/`SET GLOBAL`이 아닙니다.
+- [ ] **외래 키를 언제 적용하는지 알고 있습니다.** 도구는 외래 키를 유지합니다. 데이터 적재가 끝난 뒤에 직접
+      적용하고, CDC 마이그레이션이라면 cut over 시점에 적용합니다.
+      → [§2.2](02-evaluation-and-schema-conversion.md#외래-키)
+
+**PostgreSQL 소스**라면 다음도 확인하세요.
+
+- [ ] **컬럼 타입.** 일부 PostgreSQL 타입은 Aurora DSQL에 저장할 수 없습니다. 대부분은 같은 데이터를 담는
+      타입으로 변환되며, 그 결과를 검토하면 됩니다. 배열은 `jsonb`로, `money`는 `numeric`으로, `enum`은
+      `text`로 바뀝니다. 복합(composite) 타입과 pgvector 같은 확장 타입은 대신할 타입이 없습니다. 도메인은
+      테이블보다 먼저 Aurora DSQL에 직접 만드세요.
+      → [§2.3](02-evaluation-and-schema-conversion.md#postgresql--aurora-dsql)
+
+- [ ] **행 수준 보안(RLS).** Aurora DSQL에는 이 기능이 없으므로, 규칙을 애플리케이션으로 옮기세요. 소스
+      사용자는 모든 행을 읽을 수 있어야 합니다. 테이블 소유자이거나, `BYPASSRLS`가 있거나, 슈퍼유저여야
+      합니다. `FORCE ROW LEVEL SECURITY`가 설정된 테이블이라면 소유자인 것만으로는 부족합니다. 소스
+      사용자가 모든 행을 읽을 수 없으면 Full Load와 Validation이 멈춥니다.
+      → [2장](02-evaluation-and-schema-conversion.md)
+
+## CDC가 필요한가?
+
+- [ ] **마이그레이션 유형을 정했습니다.** 적재와 검증이 끝날 때까지 애플리케이션이 쓰기를 멈출 수 있다면 Full
+      Load만으로 충분합니다. 잠깐만 멈출 수 있다면 CDC를 쓰세요.
+      → [§10.1](10-conclusion.md#101-어떤-경로가-필요한가)
+
+> [!WARNING]
+> CDC는 인프라를 삭제할 때까지 비용이 듭니다. Amazon MSK와 MSK Connect를 만들고, 필요하면 NAT 게이트웨이도
+> 만듭니다.
+
+## CDC를 쓴다면
+
+- [ ] **소스를 준비했습니다.** 다음 표의 설정을 갖출 때까지 사전 점검이 CDC를 차단합니다.
       → [§1.6](01-setup.md#16-cdc를-위한-소스-준비)
 
-- [ ] **CDC는 스키마가 아니라 데이터를 복제합니다.** CDC 중 소스 **DDL** 변경은 DSQL로 **전파되지
-      않습니다** — Aurora DSQL에 대응하는 변경을 직접 합니다(추가되거나 이름이 바뀐 컬럼은
-      **Fix target schema…**, 이제 NULL을 허용하는 컬럼은 `ALTER … DROP NOT NULL`, 타입·키 변경은 CDC를 중지한
-      상태에서 다시 만들기. CDC가 스트리밍하는 동안 Schema Conversion의 Apply는 차단됨). 일부 변경은 dead letter
-      없이 쓰이므로 검증하세요.
+| 소스 | CDC에 필요한 것 |
+|---|---|
+| MySQL | `ROW` 형식과 full row image를 쓰는 바이너리 로깅, 복제 권한이 있는 사용자 |
+| PostgreSQL | `wal_level=logical`(RDS와 Aurora에서는 `rds.logical_replication`을 `1`로 설정), 복제할 수 있는 사용자, 클러스터의 **writer** 엔드포인트, 모든 테이블의 사용 가능한 `REPLICA IDENTITY` |
+
+RDS와 Aurora에서는 이 설정을 `SET GLOBAL`이나 설정 파일이 아니라 파라미터 그룹에서 바꿉니다.
+PostgreSQL의 `REPLICA IDENTITY`는 `FULL`로 설정하면 어떤 테이블에서도 동작합니다(PostgreSQL 18에서 생성 컬럼이
+있는 테이블은 예외).
+
+- [ ] **MySQL이라면 바이너리 로그를 충분히 오래 보존합니다.** 보존 기간은 `mysql.rds_set_configuration`으로
+      설정합니다. 보존 기간이 짧아도 사전 점검은 경고만 합니다. 하지만 CDC가 읽기 전에 로그가 삭제되면 변경을
+      잃을 수 있습니다.
+      → [§1.6](01-setup.md#16-cdc를-위한-소스-준비)
+
+- [ ] **마이그레이션하는 동안 팀에서 스키마를 바꾸지 않습니다.** **CDC는 스키마가 아니라 데이터를
+      복제합니다.** 그래도 소스 테이블이 바뀌었다면 Aurora DSQL에도 같은 변경을 직접 적용하세요.
+      - 컬럼이 추가되거나 이름이 바뀌었다면 **Fix target schema…** 버튼을 쓰세요.
+      - 컬럼이 이제 NULL을 허용한다면 `ALTER TABLE … ALTER COLUMN … DROP NOT NULL`을 실행하세요.
+      - 타입이나 키가 바뀌었다면 CDC를 멈추고 테이블을 다시 만드세요.
+
+      오류가 나지 않는 변경도 있으므로, 그 뒤에 Validation을 실행하세요.
       → [§4.2](04-cdc-and-dsql-constraints.md#42-cdc는-스키마가-아니라-데이터를-복제--중요)
 
-**도구 실행**
+## 도구 실행
 
-- [ ] **AI 어시스트는 선택이며 Amazon Bedrock으로만 가능합니다.** **기본 꺼짐**이고, 켜면 AWS
-      자격증명(`bedrock:InvokeModel`과 `bedrock:InvokeModelWithResponseStream` 권한)으로 **오직 Amazon
-      Bedrock을 통해서만** 동작하며, 선택한 모델은 AWS 계정에서 한 번 활성화되어 있어야 합니다(모델의 AWS
-      Marketplace 약관(agreement) 수락 — 2장). **직접 API 키 입력은 지원하지 않습니다.** 제안은 모두
-      **검토 전용**이며 AI는 데이터 경로에 절대 없습니다. 같은 어시스턴트가 **모든 단계**에서 read-only
-      **AI DBA** 패널로 제공됩니다. → [2장](02-evaluation-and-schema-conversion.md),
-      [9장](09-query-validation.md)
+- [ ] **AWS에서 실행한다면 어디에서 실행할지 정했습니다.** 보통은 로드 밸런서 뒤에 ECS Fargate 태스크 하나를
+      두고, 상태는 Amazon S3에 저장합니다. 로드 밸런서가 인터넷에 열려 있다면 선택 사항인 Amazon Cognito
+      로그인을 켜세요. 다른 방법은 단일 EC2 호스트이며, SSM 포트포워드로 접속합니다.
+      → [§1.3](01-setup.md#13-aws에서-실행-ecs-fargate),
+      [§1.4](01-setup.md#14-단일-ec2-호스트에서-실행-소스에서)
 
-- [ ] **(AWS 배포 시) 단일 태스크 컨트롤 플레인이며 인증은 선택입니다.** 일반적인 형태는 ALB 뒤의
-      **ECS Fargate** 태스크 하나이며 ALB의 **선택적 Cognito** 게이트를 씁니다(인터넷에 노출되는 배포에선
-      반드시 켜세요). 작업/세션 상태는 관리형 S3 버킷에 보관돼 태스크 교체 후 재개됩니다. **단일 EC2
-      호스트(소스에서)** 모드(상태는 보존 EBS 볼륨, SSM 포트포워딩, ALB/Cognito 없음)도 있습니다.
-      → [§1.4](01-setup.md#14-단일-ec2-호스트에서-실행-소스에서),
-      [§6.3](06-limitations.md#63-배포-한계-aws-호스팅-형태)
+- [ ] **AI 어시스트를 쓸지 정했습니다.** 선택 사항이며 기본적으로 꺼져 있습니다. AWS 자격증명으로 Amazon
+      Bedrock만 사용하며, 계정에서 모델이 활성화되어 있어야 합니다. AI는 검토할 제안만 내놓고, 마이그레이션
+      데이터를 옮기는 과정에는 전혀 관여하지 않습니다.
+      → [§2.5](02-evaluation-and-schema-conversion.md#25-ai-어시스트-선택)
 
 ---
 
-**다음:** [1. 설정 →](01-setup.md)
+| ← 이전 | 다음 → |
+| :--- | ---: |
+| [사용자 매뉴얼](README.md) | [1. 설정](01-setup.md) |

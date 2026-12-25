@@ -239,7 +239,7 @@ def test_the_cut_over_step_matches_the_manual() -> None:
 
     manual = Path(__file__).resolve().parents[1] / "docs" / "manual" / "en" / "10-conclusion.md"
     text = " ".join(manual.read_text(encoding="utf-8").split())
-    assert "the default *Append* only adds missing rows and applies no update or delete" in text
+    assert "The default, *Append*, only adds missing rows and applies no update or delete" in text
     step2 = _cutover_steps(cdc_in_use=False)["2"]
     assert "the default Append only adds missing rows and applies no update or delete" in step2
 

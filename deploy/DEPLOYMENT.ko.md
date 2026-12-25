@@ -56,7 +56,7 @@ Aurora **DSQL**(타깃)과 리전 간 **데이터 전송**은 **사용량 기반
 | **MSK Connect** (소스 + 싱크) | ~6 MCU × $0.11 ≈ $0.66/hr |
 | NAT 게이트웨이 (스택이 자체 생성할 때만) | ~$0.045/hr + GB당 데이터 처리 |
 
-→ **≈ 배포 중 시간당 $1.4–$2.0** (앱이 CDC 배포 다이얼로그에서 `estimate_cdc_hourly_cost`로
+→ **≈ 배포 중 시간당 $1.4–$2.0** (앱이 CDC 배포 대화 상자에서 `estimate_cdc_hourly_cost`로
 보여주는 범위와 동일). CDC 파이프라인은 **배포한 순간부터 삭제할 때까지
 과금**되므로 — **마이그레이션 완료 즉시 "CDC 인프라 삭제"를 실행**하세요. CDC 없는 Full Load는 이
 중 **아무것도** 만들지 않습니다. (앱도 배포 시점에 같은 추정치를 문맥에 맞춰 보여주고, 정리 단계에서
@@ -91,7 +91,7 @@ NiceGUI ready to go on http://127.0.0.1:8080
 UI가 내 머신에서 돌고(브라우저 → `127.0.0.1:8080`), **마이그레이션 자체도 거기서 실행**됩니다 — 내
 워크스테이션이 소스를 읽고 DSQL에 쓰는 엔진이라, 모든 데이터가 내 머신과 네트워크를 통과합니다.
 따라서 **내 데스크톱이 소스(MySQL 또는 PostgreSQL)와 타깃 Aurora DSQL _양쪽_ 모두에 도달**할 수 있어야 합니다 —
-프라이빗 소스는 SSM 포트 포워딩 / VPN이 필요하고, 내 머신은 DSQL 리전으로의 아웃바운드 HTTPS +
+프라이빗 소스는 SSM 포트포워드 / VPN이 필요하고, 내 머신은 DSQL 리전으로의 아웃바운드 HTTPS +
 AWS 자격증명이 있어야 합니다. 인프라 없음 — 평가 / 소규모 마이그레이션 / 개발에 적합. 호스팅
 아키텍처는 아니며, 실제 마이그레이션은 **[ECS Fargate](#ecs-fargate에-배포)를** 쓰세요.
 
@@ -205,7 +205,7 @@ uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" \
 | --- | --- |
 | `--dry-run` | 값과 변경 내용만 보여 주고 아무것도 적용하지 않습니다. 도구의 S3 버킷과 그 안의 템플릿은 남을 수 있습니다. |
 | `--allow-cidr 10.0.0.0/8` | 앱을 열 수 있는 주소 범위 하나를 정합니다. VPN이나 Direct Connect로 접속한다면 그 범위를 넣으세요. |
-| `--ai` | [AI 보조](REFERENCE.ko.md#ai-보조-변환-활성화-optional)를 켭니다. |
+| `--ai` | [AI 어시스트](REFERENCE.ko.md#ai-어시스트-변환-활성화-optional)를 켭니다. |
 | `--set ContainerCpu=4096 --set ContainerMemory=8192` | 그 밖의 [템플릿 파라미터](REFERENCE.ko.md#파라미터-레퍼런스)를 정합니다. 이 예는 실제 Full Load에 맞는 [태스크 크기](REFERENCE.ko.md#태스크-사이징--containercpu--containermemory)입니다. |
 | `--stack-name` | 기본값은 `dsql-migration-toolkit`입니다. 소문자, 최대 28자. |
 | `--profile` | 사용할 AWS 프로파일입니다. |
@@ -355,21 +355,21 @@ uv run dsql-migration-toolkit deploy
 업데이트와 정리(teardown) 명령에는 내 스택의 이름을 쓰세요.
 
 컨트롤 플레인이 태스크 하나이므로 잠깐 중단되는 것은 정상입니다. 데이터, Aurora DSQL 클러스터, CDC
-인프라는 그대로이고, 같은 브라우저로 다시 열면 보던 단계로 돌아갑니다. 데이터베이스 자격 증명만 Connect에서
+인프라는 그대로이고, 같은 브라우저로 다시 열면 보던 단계로 돌아갑니다. 데이터베이스 자격증명만 Connect에서
 다시 입력하세요. 이전 버전으로 되돌리기 전에는
 [업데이트 후 유지되는 것과 롤백](REFERENCE.ko.md#직접-업데이트하기-유지되는-것-롤백)을 먼저 보세요.
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
-### AI 보조 켜기 (선택)
+### AI 어시스트 켜기 (선택)
 
 ```bash
 uv run dsql-migration-toolkit deploy --ai
 ```
 
-AI 보조는 내 AWS 자격 증명으로 Amazon Bedrock에서만 동작합니다. AWS Marketplace 권한이 있는 사람이 모델
+AI 어시스트는 내 AWS 자격증명으로 Amazon Bedrock에서만 동작합니다. AWS Marketplace 권한이 있는 사람이 모델
 약관을 계정당 한 번 수락한 다음, 앱에서 AI를 켜고 **Verify AI access**를 실행하세요. 모델 목록과 약관 수락
-방법은 [참고 문서](REFERENCE.ko.md#ai-보조-변환-활성화-optional)에 있습니다.
+방법은 [참고 문서](REFERENCE.ko.md#ai-어시스트-변환-활성화-optional)에 있습니다.
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
@@ -378,7 +378,7 @@ AI 보조는 내 AWS 자격 증명으로 Amazon Bedrock에서만 동작합니다
 남아서 과금되는 것이 없도록 이 순서로 제거하세요.
 
 1. **CDC 인프라**(배포했다면). 비용이 가장 큽니다. 앱이 떠 있는 동안 **Start over(우측 상단) → Delete all
-   CDC infrastructure**로 삭제하세요(15–25분).
+   CDC infrastructure**로 삭제하세요(MySQL 소스는 15–25분, PostgreSQL은 2–5분).
 2. **앱 스택:**
 
    ```bash
@@ -405,8 +405,8 @@ AI 보조는 내 AWS 자격 증명으로 Amazon Bedrock에서만 동작합니다
 | ALB에서 504 / 타임아웃 | 태스크 SG가 ALB SG 인바운드를 허용 안 함, 또는 태스크가 egress 없는 서브넷에 있음. |
 | Cognito 리디렉션 루프 / 401 | `AppDomainName`이 인증서와 Cognito 콜백 `https://AppDomainName/oauth2/idpresponse`와 일치해야 함; 사용자 미생성/미확인. |
 | DSQL 인증 에러 | `DsqlClusterArn` 범위, 리전(`DSQL_MIGRATOR_AWS_REGION`), task-role `dsql:DbConnect`. |
-| AI 켰을 때 Bedrock 에러 | `BedrockModelArns` 범위, 계정에서 모델 활성화(약관 수락, [참고 문서](REFERENCE.ko.md#ai-보조-변환-활성화-optional)), Bedrock 엔드포인트 egress. |
-| AI 응답이 *the configured model is not enabled for this AWS account yet* 로 거부됨 (처음에는 Verify AI access가 통과했을 수 있음) | 모델의 1회성 AWS Marketplace 약관이 수락되지 않았습니다. 백그라운드 구독을 시도하는 동안 첫 호출들은 통과했지만, 태스크 역할이 (의도적으로) 구독할 수 없어 구독이 실패했습니다. AWS Marketplace 권한이 있는 사람이 약관을 수락하고(Bedrock 콘솔, 또는 `list-foundation-model-agreement-offers` + `create-foundation-model-agreement`, [참고 문서](REFERENCE.ko.md#ai-보조-변환-활성화-optional)) 약 2분 기다린 뒤 Verify AI access를 다시 실행하세요. 태스크 역할은 바꿀 필요가 없습니다. |
+| AI 켰을 때 Bedrock 에러 | `BedrockModelArns` 범위, 계정에서 모델 활성화(약관 수락, [참고 문서](REFERENCE.ko.md#ai-어시스트-변환-활성화-optional)), Bedrock 엔드포인트 egress. |
+| AI 응답이 *the configured model is not enabled for this AWS account yet* 로 거부됨 (처음에는 Verify AI access가 통과했을 수 있음) | 모델의 1회성 AWS Marketplace 약관이 수락되지 않았습니다. 백그라운드 구독을 시도하는 동안 첫 호출들은 통과했지만, 태스크 역할이 (의도적으로) 구독할 수 없어 구독이 실패했습니다. AWS Marketplace 권한이 있는 사람이 약관을 수락하고(Bedrock 콘솔, 또는 `list-foundation-model-agreement-offers` + `create-foundation-model-agreement`, [참고 문서](REFERENCE.ko.md#ai-어시스트-변환-활성화-optional)) 약 2분 기다린 뒤 Verify AI access를 다시 실행하세요. 태스크 역할은 바꿀 필요가 없습니다. |
 | 실패 진단에 더 상세히 필요 | **Settings → Activity log**(사이드바 푸터의 톱니)에서 로그 레벨을 `DEBUG`로 설정해 활동 로그 실패 이벤트에 Python 스택트레이스 추가; "Mirror to CloudWatch Logs"를 토글해 내구성 사본. 재배포 불필요. |
 
 ---

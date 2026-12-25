@@ -57,7 +57,7 @@ def _section_91(lang: str) -> str:
 _DIALECT = {
     "en": "(**MySQL** or **PostgreSQL**, as chosen on Connect)",
     "ko": "(Connect에서 고른 **MySQL** 또는 **PostgreSQL**)",
-    "ja": "（Connect で選んだ **MySQL** または **PostgreSQL**）",
+    "ja": "(Connect で選択した **MySQL** または **PostgreSQL**)",
 }
 _STALE = {"en": "MySQL-source-specific", "ko": "MySQL 소스 전용", "ja": "MySQL ソース専用"}
 
@@ -103,7 +103,7 @@ _FACTS = [
     # "Any other MySQL setting": a PostgreSQL parameter Aurora DSQL takes is not flagged.
     (MYSQL, "SET search_path = public", "SET search_path = public", AUTO, []),
     (MYSQL, "SELECT id FROM t WHERE qty", "SELECT id FROM t WHERE qty <> 0", AUTO,
-     ["`WHERE qty`", "`qty <> 0`"]),
+     ["`WHERE qty`", "qty <> 0`"]),
     (MYSQL, "SELECT id FROM t WHERE NOT qty", "SELECT id FROM t WHERE NOT (qty <> 0)", AUTO,
      ["`NOT qty`"]),
     (MYSQL, "SELECT id FROM t WHERE qty IS TRUE", "SELECT id FROM t WHERE (qty <> 0) IS TRUE",
@@ -155,9 +155,9 @@ def _tinyint_row(lang: str) -> str:
 # The 2.3 row's sentence: a condition on a TINYINT(1) changed to smallint needs flag <> 0, and
 # the Query Converter writes it (v0.1.597); up to v0.1.596 it still took the column as a boolean.
 _WRITES_IT = {
-    "en": "needs `flag <> 0`, which the Query Converter writes for you.",
-    "ko": "`flag <> 0`이 필요하며, Query Converter가 그렇게 바꿔 씁니다.",
-    "ja": "`flag <> 0` が必要で、Query Converter がそのように書き換えます。",
+    "en": "needs `flag <> 0`. The Query Converter writes that for you.",
+    "ko": "`flag <> 0`으로 바꿔야 합니다. Query Converter가 이 부분을 대신 고쳐 줍니다.",
+    "ja": "`flag <> 0` が必要です。Query Converter を使うと、そのように書き換えられます。",
 }
 _STILL_BOOLEAN = {
     "en": "the Query Converter still takes it as a boolean",
@@ -169,6 +169,10 @@ _STILL_BOOLEAN = {
 @pytest.mark.parametrize("lang", LANGS)
 def test_the_2_3_tinyint_row_says_a_smallint_condition_needs_flag_not_zero(lang: str) -> None:
     row = _tinyint_row(lang)
+    assert _has(lang, row, "`TINYINT_BOOLEAN`"), lang
+    # The page says it under the table.
+    page = MANUAL_DIR / lang / "02-evaluation-and-schema-conversion.md"
+    row = _flat(lang, page.read_text(encoding="utf-8"))
     assert _has(lang, row, "`WHERE flag`") and _has(lang, row, _WRITES_IT[lang]), lang
     assert not _has(lang, row, _STILL_BOOLEAN[lang]), lang
     # The claim behind it: with Schema Conversion's edit making flag a smallint, the Query
@@ -187,9 +191,9 @@ def test_the_2_3_tinyint_row_says_a_smallint_condition_needs_flag_not_zero(lang:
 # 9.1's sentence on a TINYINT(1) says it is left as it is unless Schema Conversion changed its
 # type, which the Query Converter reads (v0.1.597; the claim is checked by the 2.3 row's test).
 _UNLESS_CHANGED = {
-    "en": "is left as it is (unless Schema Conversion changed its type: it is then read as that type)",
-    "ko": "그대로 두고(Schema Conversion에서 타입을 바꿨다면 그 타입으로 읽습니다)",
-    "ja": "そのまま残し（Schema Conversion で型を変更した場合はその型として読みます）",
+    "en": "If you changed its type in Schema Conversion, it is read as the new type.",
+    "ko": "그대로 둡니다. Schema Conversion에서 타입을 바꿨다면 바꾼 타입으로 읽습니다.",
+    "ja": "Schema Conversion で型を変更した場合は、変更後の型として扱います。",
 }
 
 
@@ -210,13 +214,13 @@ _FROM_THE_SOURCE = {
     },
     "ko": {
         "README.md": "소스의 쿼리 하나를 Aurora DSQL로 변환하고",
-        "02-evaluation-and-schema-conversion.md": "소스의 쿼리를 변환하고,",
-        "07-performance-and-tuning.md": "**Query Converter**는 소스의 쿼리를 변환하고",
+        "02-evaluation-and-schema-conversion.md": "소스의 쿼리를 변환하거나",
+        "07-performance-and-tuning.md": "소스의 쿼리를 변환하고",
     },
     "ja": {
-        "README.md": "ソースのクエリ 1 つを Aurora DSQL へ変換し",
-        "02-evaluation-and-schema-conversion.md": "ソースのクエリの変換、",
-        "07-performance-and-tuning.md": "**Query Converter** はソースのクエリを変換し",
+        "README.md": "ソースのクエリを 1 つずつ Aurora DSQL 向けに変換し",
+        "02-evaluation-and-schema-conversion.md": "ソースのクエリを変換したり、",
+        "07-performance-and-tuning.md": "ソースのクエリを変換し、",
     },
 }
 

@@ -236,73 +236,54 @@ def test_the_replace_confirmations_give_the_timing_the_manual_gives() -> None:
 
 _SECTION_3_4 = {
     "en": (
-        "**Triggers on the target tables.**",
-        "Before a run starts, its dialog reads the triggers on the tables you ticked",
-        "On a table the run loads without recreating it, each enabled trigger the load would "
-        "fire is listed",
-        "with its `ALTER TABLE … DISABLE TRIGGER …` statement. Run the statements on Aurora "
-        "DSQL one at a time before you start, and enable the triggers again after the load "
-        "(for Full load + CDC, at cut over, after CDC's final drain",
-        "A table the run drops and recreates (a **Drop & reload**, or any table the dialog "
-        "says it recreates) loses its triggers",
-        "with the `CREATE TRIGGER` of each, to run after the load (for Full load + CDC, at cut "
-        "over, after CDC's final drain).",
-        "On a migration type with a Full Load step (Full load only, Full load + CDC), the page "
-        "header's **Start migration** (**Re-run migration** after the first run) opens the "
-        "same dialog on the Full Load step, with these lists. A **Drop & reload** counts only "
-        "for the run whose dialog you confirm it in: a cancelled dialog drops nothing, and the "
-        "next dialog starts on **Append** again.",
-        "CDC only has no Full Load step, so there the header runs the load with no dialog and "
-        "writes the warning to the activity log instead: the enabled triggers it fires and, by "
-        "name only, the triggers on any table it drops and recreates. While a column exclusion "
-        "is in play, or a table the last Full Load read in parts still awaits CDC's replay",
-        "it refuses to run and says to switch the migration type to Full load + CDC and run "
-        "the load there.",
+        "### Triggers on the target tables",
+        "The start dialog lists the triggers of the tables you ticked",
+        "Before you start, run each listed `ALTER TABLE … DISABLE TRIGGER …` statement, one at a "
+        "time. Enable the triggers again afterward.",
+        "The run drops and recreates these tables, so their triggers are lost.",
+        "Save the listed `CREATE TRIGGER` statements. Run them afterward.",
+        "For **Full load + CDC**, it means at cut over, after CDC's final drain",
+        "**Start migration** in the page header (**Re-run migration** after the first run) opens "
+        "the same dialog",
+        "The next dialog starts on **Append** again.",
+        "there the header button runs a load with no dialog",
+        "The activity log gets the trigger warning",
+        "The button refuses to run while you exclude columns, or while a table read in parts "
+        "still waits for CDC",
+        "Switch the migration type to Full load + CDC and run the load there.",
     ),
     "ko": (
-        "**타깃 테이블의 트리거.**",
-        "실행을 확인하는 대화 상자는 시작하기 전에 체크한 테이블의 트리거를 읽습니다",
-        "다시 만들지 않고 적재하는 테이블에서는 적재가 실행시킬 활성 트리거를 하나하나 나열하고",
-        "각각의 `ALTER TABLE … DISABLE TRIGGER …` 구문을 보여 줍니다. 시작하기 전에 Aurora "
-        "DSQL에서 이 구문을 한 번에 하나씩 실행하고, 적재가 끝나면 트리거를 다시 활성화하세요(Full "
-        "load + CDC라면 CDC의 최종 드레인 후 cut over 시점에",
-        "적재가 삭제하고 다시 만드는 테이블(**Drop & reload**, 또는 대화 상자가 다시 만든다고 알려 "
-        "주는 테이블)은 트리거를 잃습니다",
-        "각각의 `CREATE TRIGGER`를 보여 주니, 적재가 끝난 뒤에(Full load + CDC라면 CDC의 최종 "
-        "드레인 후 cut over 시점에) 실행하세요.",
-        "Full Load 단계가 있는 마이그레이션 유형(Full load only, Full load + CDC)에서는 페이지 "
-        "헤더의 **Start migration**(첫 실행 뒤에는 **Re-run migration**)이 Full Load 단계에서 "
-        "같은 대화 상자를 열고, 이 목록도 똑같이 보여 줍니다. **Drop & reload**는 그것을 골라 "
-        "확인한 대화 상자의 실행에만 적용됩니다: 취소한 대화 상자는 아무것도 삭제하지 않으며, "
+        "### 타깃 테이블의 트리거",
+        "시작 대화 상자에는 체크한 테이블의 트리거가 나옵니다",
+        "시작하기 전에, 목록에 있는 `ALTER TABLE … DISABLE TRIGGER …` 문을 한 번에 하나씩 "
+        "실행합니다. 나중에 트리거를 다시 활성화합니다.",
+        "테이블을 삭제하고 다시 만들기 때문에 트리거가 없어집니다",
+        "목록에 있는 `CREATE TRIGGER` 문을 저장해 두었다가 나중에 실행합니다.",
+        "**Full load + CDC**라면 cut over에서 CDC의 최종 드레인이 끝난 뒤입니다",
+        "페이지 헤더의 **Start migration**(첫 실행 뒤에는 **Re-run migration**)이 같은 대화 "
+        "상자를 엽니다",
         "다음 대화 상자는 다시 **Append**로 시작합니다.",
-        "CDC only에는 Full Load 단계가 없으므로, 거기서는 헤더가 대화 상자 없이 적재를 실행하고 "
-        "대신 활동 로그에 경고를 남깁니다: 실행시킬 활성 트리거와, 삭제하고 다시 만드는 테이블의 "
-        "트리거 이름입니다. 컬럼 제외가 관련되어 있거나, 마지막 Full Load가 나누어 읽은 테이블이 "
-        "아직 CDC의 재생을 기다리는 동안",
-        "실행을 거부하고, 마이그레이션 유형을 Full load + CDC로 바꿔 거기서 적재를 실행하라고 "
-        "안내합니다.",
+        "헤더 버튼이 대화 상자 없이 바로 적재를 실행합니다",
+        "트리거 경고는 활동 로그에 남습니다",
+        "제외한 컬럼이 있거나, 나누어 읽은 테이블이 아직 CDC를 기다리는 동안에는",
+        "버튼이 실행을 거부합니다. 마이그레이션 유형을 Full load + CDC로 바꾸고 거기서 적재를 "
+        "실행하세요.",
     ),
     "ja": (
-        "**ターゲットのテーブルのトリガー。**",
-        "実行を確認するダイアログは、開始の前に、チェックしたテーブルのトリガーを読み取ります",
-        "作り直さずにロードするテーブルでは、ロードが起動させる有効なトリガーをそれぞれ一覧し",
-        "その `ALTER TABLE … DISABLE TRIGGER …` を示します。開始する前に、これらのステートメントを "
-        "Aurora DSQL で 1 つずつ実行し、ロードが終わったらトリガーを有効に戻します (Full load + CDC "
-        "なら CDC の最終ドレインの後、カットオーバー時に",
-        "ロードが削除して作り直すテーブル (**Drop & reload**、またはダイアログが作り直すと示す"
-        "テーブル) はトリガーを失います",
-        "それぞれの `CREATE TRIGGER` を示すので、ロードが終わってから (Full load + CDC なら CDC の"
-        "最終ドレインの後、カットオーバー時に) 実行してください。",
-        "Full Load ステップのある移行タイプ (Full load only、Full load + CDC) では、ページヘッダーの "
-        "**Start migration** (最初の実行の後は **Re-run migration**) は、"
-        "Full Load ステップで同じダイアログを開き、これらの一覧も同じように示します。"
-        "**Drop & reload** は、それを選んで確認したダイアログの実行にだけ適用されます: "
-        "キャンセルしたダイアログは何も削除せず、次のダイアログはまた **Append** で始まります。",
-        "CDC only には Full Load ステップがないので、そこではヘッダーはダイアログなしでロードを実行し、"
-        "代わりに警告をアクティビティログに書き込みます: 起動させる有効なトリガーと、削除して作り直す"
-        "テーブルのトリガーの名前です。列の除外が関わる間、または最後の Full Load が分割して読んだ"
-        "テーブルがまだ CDC の再生を待つ間",
-        "は、実行を拒否し、移行タイプを Full load + CDC に切り替えてそこでロードを実行するよう示します。",
+        "### ターゲットのテーブルのトリガー",
+        "開始ダイアログには、チェックを入れたテーブルのトリガーが表示されます",
+        "開始する前に、表示された `ALTER TABLE … DISABLE TRIGGER …` 文を 1 つずつ実行します。後で"
+        "トリガーを有効に戻します。",
+        "この実行はテーブルを削除して作り直すため、トリガーが失われます。",
+        "表示された `CREATE TRIGGER` 文を保存しておき、後で実行します。",
+        "**Full load + CDC** では切り替え時、CDC の最終ドレインの後です",
+        "ページヘッダーの **Start migration** (最初の実行の後は **Re-run migration**) は、Full Load を"
+        "含む移行タイプでは同じダイアログを開きます",
+        "次に開くダイアログは、再び **Append** が選ばれた状態で始まります。",
+        "ヘッダーのボタンはダイアログを表示せずにロードを実行します",
+        "トリガーの警告は、アクティビティログに記録されます",
+        "列を除外している間と、分割して読み取ったテーブルが CDC を待っている間は、ボタンは実行を拒否します",
+        "移行タイプを Full load + CDC に切り替えて、そこでロードを実行してください。",
     ),
 }
 
@@ -317,8 +298,8 @@ def test_3_4_says_what_the_full_load_dialog_shows_about_triggers(lang: str) -> N
     section = _section(lang, "03-full-load.md", "## 3.4", "## 3.5")
     for phrase in _SECTION_3_4[lang]:
         assert _has(lang, section, phrase), (lang, phrase)
-    assert _has(lang, section, f"({_load_header()})"), lang
-    assert _has(lang, section, f"({_dropped_header()})"), lang
+    assert _has(lang, section, _load_header()), lang
+    assert _has(lang, section, _dropped_header()), lang
     # The paragraph follows the index builds (it does not split them).
     assert section.index(_flat(lang, _SECTION_3_4[lang][0])) > section.index(
         _flat(lang, "*Secondary indexes not created yet (N table(s))*")
@@ -329,35 +310,29 @@ def test_3_4_says_what_the_full_load_dialog_shows_about_triggers(lang: str) -> N
 
 _SECTION_4_4 = {
     "en": (
-        "Start CDC's dialog warns about each enabled trigger on a captured table that CDC's "
-        "writes would fire",
-        "with its `DISABLE TRIGGER` statement; Retry CDC, which opens no dialog, writes the "
-        "warning to the activity log.",
+        "Start CDC's dialog warns about each enabled trigger that CDC's writes would fire",
+        "gives the statement that disables it",
+        "writes the warning to the activity log",
     ),
     "ko": (
-        "Start CDC의 대화 상자는 캡처하는 테이블에서 CDC의 쓰기가 실행시킬 활성 트리거를 하나하나 경고하고",
-        "그 `DISABLE TRIGGER` 구문을 보여 주며, 대화 상자를 열지 않는 Retry CDC는 같은 경고를 활동 "
-        "로그에 남깁니다.",
+        "Start CDC의 대화 상자는 CDC의 쓰기로 실행될 활성 트리거를 하나씩 경고합니다",
+        "트리거를 비활성화하는 SQL 문도 함께 보여 줍니다",
+        "이 경고를 활동 로그에 남깁니다",
     ),
     "ja": (
-        "Start CDC のダイアログは、キャプチャするテーブルで CDC の書き込みが起動させる有効なトリガーを"
-        "それぞれ警告し",
-        "その `DISABLE TRIGGER` のステートメントを示します。ダイアログを開かない Retry CDC は、同じ警告を"
-        "アクティビティログに書き込みます。",
+        "CDC の書き込みで起動する有効なトリガーがあると、Start CDC のダイアログがそれぞれについて警告します",
+        "トリガーを無効にする文も表示されます",
+        "警告はアクティビティログに書き込まれます",
     ),
 }
 
 
 def _triggers_row(lang: str) -> str:
-    """Section 4.4's one table row that names ``DISABLE TRIGGER`` (each row is one line)."""
+    """Section 4.4's "Triggers and routines" sub-section."""
     text = (MANUAL / lang / "04-cdc-and-dsql-constraints.md").read_text(encoding="utf-8")
     section = text.split("## 4.4", 1)[1].split("## 4.5", 1)[0]
-    rows = [
-        line for line in section.splitlines()
-        if line.startswith("| **") and "DISABLE TRIGGER" in line
-    ]
-    assert len(rows) == 1, (lang, rows)
-    return _flat(lang, rows[0])
+    head = {"en": "Triggers and routines", "ko": "트리거와 루틴", "ja": "トリガーとルーチン"}[lang]
+    return _flat(lang, section.split(f"### {head}\n", 1)[1].split("\n### ", 1)[0])
 
 
 @pytest.mark.parametrize("lang", LANGS)
@@ -374,26 +349,20 @@ def test_4_4_says_start_cdc_warns_and_retry_cdc_logs(lang: str) -> None:
 # -- Chapter 2 ------------------------------------------------------------------------------
 
 _REPLACE_BULLET = {
-    "en": "**Confirm REPLACE**. This confirmation, and the **Replace** choice of **Apply to "
-    "target**, also name the triggers each dropped table loses, with the `CREATE TRIGGER` of "
-    "each to copy: run them after the data load (for a CDC migration, at cut over, after the "
-    "final drain).",
-    "ko": "**Confirm REPLACE**를 요청합니다. 이 확인 창과 **Apply to target**의 **Replace** 선택은 "
-    "삭제되는 각 테이블이 잃는 트리거도 알려 주고, 각각의 `CREATE TRIGGER`를 복사할 수 있게 보여 "
-    "줍니다: 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 최종 드레인 후 cut over 시점에) "
-    "실행하세요.",
-    "ja": "**Confirm REPLACE** を求めます。この確認と **Apply to target** の **Replace** の選択は、"
-    "削除される各テーブルが失うトリガーも示し、それぞれの `CREATE TRIGGER` をコピーできるように"
-    "表示します: データのロードが終わってから (CDC マイグレーションなら最終ドレインの後、"
-    "カットオーバー時に) 実行してください。",
+    "en": "lists those triggers, with the `CREATE TRIGGER` of each to copy. Run them after the "
+    "data load, or at cut over after the final drain for a CDC migration.",
+    "ko": "확인 창에는 삭제될 트리거와 각각의 `CREATE TRIGGER`가 나오므로 복사해 둘 수 있습니다. 이 "
+    "SQL 문은 데이터 적재가 끝난 뒤에 실행하세요. CDC 마이그레이션이라면 최종 드레인 후 cut over "
+    "시점에 실행합니다.",
+    "ja": "確認画面には、削除されるトリガーが一覧表示されます。それぞれの `CREATE TRIGGER` もコピー"
+    "できます。これらは、データのロードが終わった後に実行してください。CDC を使う移行では、"
+    "切り替え時に、最終ドレインの後で実行します。",
 }
 _TRIGGER_ROW = {
-    "en": "A **Drop & reload**, or Replace in Schema Conversion, drops a table's triggers, and "
-    "its confirmation names them with their definitions: re-create them afterwards.",
-    "ko": "**Drop & reload**나 Schema Conversion의 Replace는 테이블의 트리거도 함께 삭제하고 그 확인 "
-    "창이 트리거와 정의를 알려 주니, 그 뒤에 다시 만드세요.",
-    "ja": "**Drop & reload**、または Schema Conversion の Replace はテーブルのトリガーも削除し、"
-    "その確認がトリガーとその定義を示すので、その後で作り直してください。",
+    "en": "A **Drop & reload**, or **Replace** in Schema Conversion, drops a table's triggers.",
+    "ko": "**Drop & reload**, 그리고 Schema Conversion의 **Replace**는 테이블의 트리거를 삭제합니다. "
+    "확인 창에 트리거 이름과 정의가 나오므로 나중에 다시 만들 수 있습니다.",
+    "ja": "**Drop & reload** と、Schema Conversion の **Replace** は、テーブルのトリガーを削除します。",
 }
 
 
@@ -409,6 +378,10 @@ def test_chapter_2_says_the_replace_confirmation_names_the_dropped_triggers(lang
         line for line in reference.splitlines()
         if line.startswith("| ") and "`TRIGGER_UNSUPPORTED`" in line and "`PROC_PLPGSQL`" in line
     ]
+    heading = {"en": "#### Triggers and routines\n", "ko": "#### 트리거와 루틴\n",
+               "ja": "#### トリガーとルーチン\n"}.get(lang)
+    if heading:  # its own section, which the row links to
+        row = reference.split(heading, 1)[1].split("\n#", 1)[0]
     assert _has(lang, _flat(lang, row), _TRIGGER_ROW[lang]), (lang, row[-300:])
 
 
@@ -444,109 +417,6 @@ _OBJECTS_LABEL = "Before you repoint: re-create triggers and routines"
 _TIME_ZONE_LABEL = "Before you repoint: set the session time zone"
 _CHECK_BUTTON = "Check Aurora DSQL"
 _NOT_FOUND = "not found under this name"
-
-# Full Load only, step 4 (repoint): the triggers-and-routines block and its check.
-_10_3_CHECK = {
-    "en": (
-        "The Cut over step lists each one Evaluation found under *Before you repoint: re-create "
-        "triggers and routines*, functions and procedures first, with its grade and "
-        "Evaluation's advice",
-        "**Check Aurora DSQL** reads Aurora DSQL's catalog and changes nothing. It is there "
-        "whether or not Evaluation found a trigger, because you may have disabled one of your "
-        "own for the load.",
-        "It says which of them exist there under the same name (one re-created under another "
-        "name reads *not found under this name*, and the triggers or routines under a name not "
-        "on the list are shown below it so you can find it) and which triggers are disabled, with the "
-        "`ALTER TABLE … ENABLE TRIGGER …` of each, including the ones you disabled when the "
-        "Full Load dialog warned.",
-        "Run that statement for each one you disabled for the load. A PostgreSQL trigger that "
-        "is disabled or replica-only on the source is listed apart and gets no `ENABLE "
-        "TRIGGER`: leave it out, or keep it disabled.",
-    ),
-    "ko": (
-        "Cut over 단계가 Evaluation이 찾은 것을 하나하나 *Before you repoint: re-create triggers "
-        "and routines* 아래에 함수와 프로시저부터 등급과 Evaluation의 권고와 함께 나열하니",
-        "**Check Aurora DSQL**은 Aurora DSQL의 카탈로그를 읽기만 하고 아무것도 바꾸지 않습니다. "
-        "적재를 위해 직접 만든 트리거를 비활성화했을 수 있으므로, Evaluation이 트리거를 찾지 못했을 "
-        "때에도 표시됩니다.",
-        "그중 어떤 것이 같은 이름으로 있는지(다른 이름으로 다시 만든 것은 *not found under this "
-        "name*으로 표시하고, 찾을 수 있도록 목록에 없는 이름의 트리거나 루틴을 그 아래에 보여 줍니다), "
-        "어떤 트리거가 비활성화되어 있는지를 각각의 `ALTER TABLE … ENABLE TRIGGER "
-        "…`와 함께 알려 주며, Full Load 대화 상자의 경고를 보고 비활성화한 트리거도 포함합니다.",
-        "적재를 위해 비활성화한 트리거마다 그 구문을 실행하세요. 소스에서 비활성화되었거나 replica "
-        "전용인 PostgreSQL 트리거는 따로 나열되고 `ENABLE TRIGGER`가 나오지 않습니다. 만들지 않거나 "
-        "비활성화된 채로 두세요.",
-    ),
-    "ja": (
-        "Cut over ステップは、Evaluation が見つけたそれぞれを *Before you repoint: re-create "
-        "triggers and routines* の下に、関数とプロシージャを先にして、等級と Evaluation の助言"
-        "とともに一覧する",
-        "**Check Aurora DSQL** は Aurora DSQL のカタログを読むだけで、何も変更しません。ロードの"
-        "ために自分で作成したトリガーを無効にしている場合もあるため、Evaluation がトリガーを見つけ"
-        "なかったときにも表示されます。",
-        "そのうちどれが同じ名前で存在するか (別の名前で作り直したものは *not found under this "
-        "name* と表示し、見つけられるように一覧にない名前のトリガーやルーチンをその下に示します)、"
-        "どのトリガーが無効になっているかを、それぞれの `ALTER TABLE … ENABLE "
-        "TRIGGER …` とともに示し、Full Load のダイアログの警告を見て無効にしたトリガーも含みます。",
-        "ロードのために無効にしたトリガーごとにそのステートメントを実行します。ソースで無効になって"
-        "いる、またはレプリカ専用の PostgreSQL トリガーは別に一覧され、`ENABLE TRIGGER` は示され"
-        "ません。作成しないか、無効のままにしてください。",
-    ),
-}
-# Full Load + CDC, step 5: the same block, and the check as in Full Load only.
-_10_3_CDC_CHECK = {
-    "en": "**Check Aurora DSQL** works as in step 4 of Full Load only above.",
-    "ko": "**Check Aurora DSQL**은 위 Full Load only의 4단계와 같이 동작합니다.",
-    "ja": "**Check Aurora DSQL** は上の Full Load only のステップ 4 と同じように動作します。",
-}
-# Both runbooks: the session time zone.
-_10_3_TIME_ZONE = {
-    "en": "**Set the session time zone.** When Evaluation reported `SOURCE_TIME_ZONE`, *Before "
-    "you repoint: set the session time zone* gives the statement (`SET TIME ZONE "
-    "'Asia/Seoul'`) the application runs on every new Aurora DSQL connection; when Evaluation "
-    "could not tell the zone, it says to run `SET TIME ZONE` with the zone the application's "
-    "sessions use and, where the conversion wrote a clock default as `(now() AT TIME ZONE "
-    "'UTC')`, how to change it to that zone on Aurora DSQL (`ALTER TABLE … ALTER COLUMN … SET "
-    "DEFAULT`, which keeps the loaded rows).",
-    "ko": "**세션 시간대를 설정하세요.** Evaluation이 `SOURCE_TIME_ZONE`을 보고했다면 *Before you "
-    "repoint: set the session time zone*이 애플리케이션이 새 Aurora DSQL 연결마다 실행할 "
-    "구문(`SET TIME ZONE 'Asia/Seoul'`)을 보여 주고, Evaluation이 시간대를 판별하지 못했다면 "
-    "애플리케이션 세션이 쓰는 시간대로 `SET TIME ZONE`을 실행하라고 하고, 변환이 기본값을 "
-    "`(now() AT TIME ZONE 'UTC')`로 썼다면 Aurora DSQL에서 그 기본값을 그 시간대로 바꾸는 "
-    "방법(적재된 행을 그대로 두는 `ALTER TABLE … ALTER COLUMN … SET DEFAULT`)도 알려 줍니다.",
-    "ja": "**セッションのタイムゾーンを設定する。** Evaluation が `SOURCE_TIME_ZONE` を報告した"
-    "場合、*Before you repoint: set the session time zone* が、アプリケーションが Aurora DSQL "
-    "への新しい接続ごとに実行するステートメント (`SET TIME ZONE 'Asia/Seoul'`) を示します。"
-    "Evaluation がタイムゾーンを判別できなかった場合は、アプリケーションのセッションが使う"
-    "タイムゾーンで `SET TIME ZONE` を実行するよう示し、変換がデフォルトを "
-    "`(now() AT TIME ZONE 'UTC')` として書き込んだ場合は、Aurora DSQL でそのデフォルトをその"
-    "タイムゾーンに変更する方法 (ロード済みの行をそのまま保つ `ALTER TABLE … ALTER COLUMN … "
-    "SET DEFAULT`) も示します。",
-}
-_10_3_HEADINGS = {
-    "en": ("### Full Load only (a short maintenance freeze)",
-           "### Full Load + CDC (near-zero-downtime)", "### Rollback anchor"),
-    "ko": ("### Full load only (짧은 점검 동결)", "### Full load + CDC (거의 무중단)", "### 롤백 앵커"),
-    "ja": ("### Full Load のみ（短いメンテナンス凍結）", "### Full Load + CDC（ほぼ無停止）",
-           "### ロールバックのアンカー"),
-}
-
-
-def _step(lang: str, runbook: str, number: int) -> str:
-    """Step ``number`` of a flattened runbook, up to the next one."""
-    body = runbook.split(_flat(lang, f" {number}. **"), 1)[1]
-    return body.split(_flat(lang, f" {number + 1}. **"), 1)[0]
-
-
-def _10_3_runbooks(lang: str) -> "tuple[str, str]":
-    """Full Load only's step 4 and Full Load + CDC's step 5 (where each repoints)."""
-    section = _section(lang, "10-conclusion.md", "## 10.3", "## 10.4")
-    full_load_only, with_cdc, rollback = (_flat(lang, h) for h in _10_3_HEADINGS[lang])
-    rest = section.split(full_load_only, 1)[1]
-    full_load_only_runbook, rest = rest.split(with_cdc, 1)
-    cdc_runbook = rest.split(rollback, 1)[0]
-    return _step(lang, full_load_only_runbook, 4), _step(lang, cdc_runbook, 5)
-
 
 def test_the_cut_over_blocks_are_the_ones_the_manual_names() -> None:
     """The labels, the button and the status 10.3 quotes are what the Cut over screen shows,
@@ -620,19 +490,39 @@ def test_the_check_is_offered_whether_or_not_evaluation_found_a_trigger() -> Non
     ])
 
 
+# The shared part's heading, and what it says of the check and of the loaded rows.
+_10_3_SHARED = {
+    "en": (
+        "### Prepare Aurora DSQL before you repoint",
+        (f"**{_CHECK_BUTTON}**. It only reads the catalog", "which triggers are disabled",
+         "disabled or replica-only on the source", "The loaded rows do not change"),
+    ),
+    "ko": (
+        "### 애플리케이션을 전환하기 전에 Aurora DSQL 준비하기\n",
+        (f"**{_CHECK_BUTTON}**을 선택합니다. 카탈로그를 읽기만 합니다",
+         "어떤 트리거가 비활성화되어 있는지", "소스에서 비활성화되었거나 replica 전용인",
+         "이미 적재된 행은 바뀌지 않습니다"),
+    ),
+    "ja": (
+        "### 接続先を変更する前に Aurora DSQL を準備する",
+        (f"**{_CHECK_BUTTON}** を選択します。カタログを読み取るだけで、何も変更しません",
+         "無効になっているトリガーが表示されます", "ソースで無効またはレプリカ専用になっている",
+         "ロード済みの行は変わりません"),
+    ),
+}
+
+
 @pytest.mark.parametrize("lang", LANGS)
 def test_10_3_points_to_the_cut_over_blocks(lang: str) -> None:
     # FAILS WITHOUT THE FIX: 10.3 said the Cut over step does not list the triggers and gave
     # no session time zone at all.
-    full_load_only, with_cdc = _10_3_runbooks(lang)
-    for phrase in _10_3_CHECK[lang]:
-        assert _has(lang, full_load_only, phrase), (lang, phrase)
-    assert _has(lang, with_cdc, f"*{_OBJECTS_LABEL}*"), lang
-    assert _has(lang, with_cdc, _10_3_CDC_CHECK[lang]), lang
-    for step in (full_load_only, with_cdc):
-        assert _has(lang, step, _10_3_TIME_ZONE[lang]), lang
-        assert _has(lang, step, f"*{_TIME_ZONE_LABEL}*"), lang
-    assert _has(lang, full_load_only, f"*{_NOT_FOUND}*"), lang
+    # Both runbooks link to one shared part, which holds each Cut over block once.
+    heading, facts = _10_3_SHARED[lang]
+    shared = _section(lang, "10-conclusion.md", "## 10.3", "## 10.4").split(
+        _flat(lang, heading), 1)[1]
+    for fact in (*facts, f"*{_NOT_FOUND}*", "SET TIME ZONE 'Asia/Seoul'",
+                 "(now() AT TIME ZONE 'UTC')", "ALTER COLUMN <column> SET DEFAULT"):
+        assert _has(lang, shared, fact), fact
 
 
 # -- Chapter 2's time-zone paragraph (step 10) -------------------------------------------------
@@ -644,17 +534,11 @@ _TIME_ZONE_HEADING = {
 }
 _CHAPTER_2_CUT_OVER = {
     "en": "The Cut over step repeats the statement under *Before you repoint: set the session "
-    "time zone*; for an advisory item it says what to run, and on a MySQL source how to change "
-    "those defaults on Aurora DSQL once the rows are loaded (`ALTER TABLE … ALTER COLUMN … SET "
-    "DEFAULT`, which keeps them).",
+    "time zone*.",
     "ko": "Cut over 단계는 *Before you repoint: set the session time zone* 아래에 이 구문을 다시 "
-    "보여 주며, 권고 항목이라면 무엇을 실행할지를, MySQL 소스라면 행을 적재한 뒤 Aurora DSQL에서 "
-    "그 기본값들을 바꾸는 방법(행을 그대로 두는 `ALTER TABLE … ALTER COLUMN … SET DEFAULT`)도 "
-    "알려 줍니다.",
-    "ja": "Cut over ステップは *Before you repoint: set the session time zone* の下にこの"
-    "ステートメントをもう一度示し、アドバイザリー項目なら何を実行するかを、MySQL ソースなら行を"
-    "ロードした後に Aurora DSQL でそれらのデフォルトを変更する方法 (行をそのまま保つ "
-    "`ALTER TABLE … ALTER COLUMN … SET DEFAULT`) も示します。",
+    "보여 줍니다.",
+    "ja": "Cut over ステップでも、*Before you repoint: set the session time zone* の下にこの文が"
+    "表示されます。",
 }
 
 

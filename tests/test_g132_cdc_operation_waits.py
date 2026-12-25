@@ -494,9 +494,9 @@ _PINS = {
         # on a stack that has streamed (test_the_header_run_is_refused_with_the_wait). Chapter 3
         # shows it as one row of the CDC-state table (2026-10-25), so it is pinned per cell.
         "operation-wait": {
-            "en": "wait for it to finish (the CDC step shows its progress)",
-            "ko": "끝나기를 기다리세요(CDC 단계에 진행 상황이 표시됨)",
-            "ja": "終わるまで待ってください (CDC ステップに進行状況が表示されます)",
+            "en": "Delete is in progress | Disabled. Wait for it to finish.",
+            "ko": "Delete가 진행 중 | 비활성화됩니다. 끝나기를 기다립니다.",
+            "ja": "Delete のいずれかが進行中 | 無効です。終わるまで待ちます。",
         },
         # (2026-10-28) The manual no longer spells out what the page header's Run does during
         # a CDC operation, nor that a Retry or a Reload runs once a Stop or a Delete has
@@ -505,33 +505,23 @@ _PINS = {
         # G137: a MySQL table splits in Full load + CDC (CDC replays the load from its start
         # point), PostgreSQL in any run (one shared snapshot).
         "sharding": {
-            "en": "**MySQL**: only in **Full load + CDC** whose start point has a binlog file and "
-            "position, and only a table whose every unique key on Aurora DSQL includes the "
-            "leading key column",
-            "ko": "**MySQL**: 시작 지점에 binlog 파일과 위치가 있는 **Full load + CDC**에서만, 그리고 "
-            "Aurora DSQL에서 모든 unique 키가 선행 키 컬럼을 포함하는 테이블만",
-            "ja": "**MySQL**: 開始位置に binlog ファイルと位置がある **Full load + CDC** でのみ、そして "
-            "Aurora DSQL 上のすべてのユニークキーが先頭のキー列を含むテーブルだけ",
+            "en": "Every unique key of the table on Aurora DSQL includes the first primary-key column",
+            "ko": "Aurora DSQL에 있는 그 테이블의 모든 고유 키에 기본 키의 첫 컬럼이 들어 있습니다",
+            "ja": "Aurora DSQL 上で、テーブルのすべての一意キーが、主キーの最初の列を含んでいる",
         },
     },
     _P04: {
         "reload-with-cdc-stopped": {
-            "en": "fix the oversized source value and **Reload** that table with CDC stopped (Stop "
-            "CDC, Reload, then Start CDC again: the Full Load step runs no reload while CDC "
-            "streams,",
-            "ko": "컷오버 전에 초대형 소스 값을 고쳐 CDC를 멈춘 상태에서 해당 테이블을 **Reload**하거나"
-            "(Stop CDC, Reload, 그다음 Start CDC 다시: CDC가 스트리밍하는 동안 Full Load 단계는 다시 "
-            "적재를 실행하지 않습니다,",
-            "ja": "カットオーバー前に特大サイズのソース値を修正して、CDC を停止した状態でそのテーブルを "
-            "**Reload** するか (Stop CDC、Reload、それからもう一度 Start CDC: CDC のストリーミング中は "
-            "Full Load ステップは再ロードを実行しません、",
+            "en": "Choose **Stop CDC**. 3. **Reload** the table",
+            "ko": "**Stop CDC**를 선택합니다. 3. 테이블을 **다시 적재**합니다. 4. **Start CDC**를",
+            "ja": "**Stop CDC** を選択します。 3. テーブルを **ロードし直します**。 4. **Start CDC** を",
         },
     },
     _P13: {
         "no-load-while-cdc-streams": {
             "en": "While CDC streams, no Full Load runs at all",
             "ko": "CDC가 스트리밍하는 동안에는 Full Load가 전혀 실행되지 않습니다",
-            "ja": "CDC のストリーミング中は Full Load はまったく実行されません",
+            "ja": "CDC のストリーミング中は、Full Load はまったく実行されません",
         },
     },
 }

@@ -169,9 +169,9 @@ def test_the_settings_caption_says_the_logins_own_is_marked() -> None:
 _MANUAL = Path(__file__).resolve().parents[1] / "docs" / "manual"
 _CLAIMS = {
     # Chapter 2 is a user guide (2026-10-25): one sentence says which default is read.
-    "en": ("default `TimeZone`, including an `ALTER DATABASE` or `ALTER ROLE` default but not "
+    "en": ("default `TimeZone`, including an `ALTER DATABASE` or `ALTER ROLE` default, but not "
            "the migration user's own",),
-    "ko": ("기본 `TimeZone`이며, `ALTER DATABASE`나 `ALTER ROLE` 기본값은 포함하지만 마이그레이션 "
+    "ko": ("기본 `TimeZone`. `ALTER DATABASE`나 `ALTER ROLE` 기본값은 포함하지만, 마이그레이션 "
            "사용자 자신의 기본값은 포함하지 않습니다",),
     "ja": ("`ALTER DATABASE` や `ALTER ROLE` の既定値を含みますが、移行ユーザー自身の既定値は含みません",),
 }

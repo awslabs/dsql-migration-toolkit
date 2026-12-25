@@ -223,16 +223,14 @@ def test_full_load_and_cdc_says_nothing_about_the_cdc_only_copy() -> None:
 @pytest.mark.parametrize("lang, limits, type_map", [
     ("en", ("as `pg_dump` and `COPY` do", "when it first starts it copies every row again",
             "emptying the table first is enough"),
-     ("but only about a key that CDC would write without",
-      "with CDC only when this tool's Full Load wrote the rows, or")),
-    ("ko", ("`COPY`처럼 키를 `1.2.3.4`로 썼고", "처음 시작할 때 모든 행을 다시 복사합니다",
-            "테이블을 비우는 것으로 충분합니다"),
-     ("CDC가 넷마스크 없이 쓰게 될 키만 해당합니다",
-      "CDC only에서는 이 도구의 Full Load가 행을 썼거나")),
-    ("ja", ("`COPY` のようにキーを `1.2.3.4` と書いた場合", "最初の開始時にすべての行をもう一度コピーします",
+     ()),  # chapter 6 says who is told
+    ("ko", ("`pg_dump`나 `COPY`처럼 다른 도구가 썼습니다", "처음 시작할 때 모든 행을 다시 복사합니다",
+            "테이블을 먼저 비우는 것으로 충분합니다"),
+     ()),  # chapter 6 says who is told
+    ("ja", ("`pg_dump` や `COPY` など、別のツールが書き込んだもの",
+            "最初に開始したときに、すべての行をもう一度コピーします",
             "テーブルを空にするだけで十分です"),
-     ("CDC がネットマスクなしで書くキーだけです",
-      "CDC only では、このツールの Full Load が行を書いた場合か")),
+     ()),  # chapter 6 says who is told
 ])
 def test_the_manual_says_who_is_told_and_what_cdc_only_does(lang, limits, type_map) -> None:
     from pathlib import Path

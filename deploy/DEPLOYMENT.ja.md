@@ -208,7 +208,7 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" \
 | --- | --- |
 | `--dry-run` | 値と変更内容を表示するだけで、何も適用しません。ツールの S3 バケットと、その中のテンプレートは残ることがあります。 |
 | `--allow-cidr 10.0.0.0/8` | アプリを開けるアドレス範囲を 1 つ指定します。VPN や Direct Connect で接続する場合は、その範囲を指定してください。 |
-| `--ai` | [AI アシスト](REFERENCE.ja.md#ai-支援変換の有効化-オプション) を有効にします。 |
+| `--ai` | [AI アシスト](REFERENCE.ja.md#ai-アシスト変換の有効化-オプション) を有効にします。 |
 | `--set ContainerCpu=4096 --set ContainerMemory=8192` | その他の [テンプレートパラメータ](REFERENCE.ja.md#パラメータリファレンス) を設定します。この例は、実運用の Full Load 向けの [タスクサイズ](REFERENCE.ja.md#タスクのサイジング--containercpu--containermemory) です。 |
 | `--stack-name` | デフォルトは `dsql-migration-toolkit`。小文字で、最大 28 文字。 |
 | `--profile` | 使用する AWS プロファイル。 |
@@ -373,7 +373,7 @@ uv run dsql-migration-toolkit deploy --ai
 
 AI アシストは、ご自身の AWS 認証情報を使って Amazon Bedrock だけで動作します。AWS Marketplace の権限を持つ人が
 モデルの契約をアカウントごとに 1 回承諾したら、アプリで AI を有効にし、**Verify AI access** を実行します。モデルの
-一覧と承諾の手順は[リファレンス](REFERENCE.ja.md#ai-支援変換の有効化-オプション)にあります。
+一覧と承諾の手順は[リファレンス](REFERENCE.ja.md#ai-アシスト変換の有効化-オプション)にあります。
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
@@ -382,7 +382,8 @@ AI アシストは、ご自身の AWS 認証情報を使って Amazon Bedrock �
 残って課金され続けるものがないように、次の順序で削除します。
 
 1. **CDC インフラ** (デプロイした場合)。最もコストがかかります。アプリが動いている間に、**Start over (右上) →
-   Delete all CDC infrastructure** で削除します (15–25 分)。
+   Delete all CDC infrastructure** で削除します
+   (MySQL ソースは 15–25 分、PostgreSQL は 2–5 分)。
 2. **アプリのスタック:**
 
    ```bash
@@ -409,8 +410,8 @@ AI アシストは、ご自身の AWS 認証情報を使って Amazon Bedrock �
 | ALB からの 504 / タイムアウト | タスク SG が ALB SG からのインバウンドを許可していない、またはタスクが egress のないサブネットにある。 |
 | Cognito リダイレクトループ / 401 | `AppDomainName` は証明書および Cognito コールバック `https://AppDomainName/oauth2/idpresponse` と一致する必要がある。ユーザーが未作成/未確認。 |
 | DSQL 認証エラー | `DsqlClusterArn` のスコープ、リージョン（`DSQL_MIGRATOR_AWS_REGION`）、タスクロールの `dsql:DbConnect`。 |
-| AI オン時の Bedrock エラー | `BedrockModelArns` のスコープ、アカウントでのモデル有効化（契約の承諾、[リファレンス](REFERENCE.ja.md#ai-支援変換の有効化-オプション)）、Bedrock エンドポイントへの egress。 |
-| AI の応答が *the configured model is not enabled for this AWS account yet* で拒否される（最初は Verify AI access が合格していた場合がある） | モデルの 1 回限りの AWS Marketplace の契約が承諾されていません。バックグラウンドのサブスクリプションを試行している間は最初の呼び出しが成功しましたが、タスクロールが（設計上）サブスクライブできないため失敗しました。AWS Marketplace の権限を持つ人が契約を承諾し（Bedrock コンソール、または `list-foundation-model-agreement-offers` + `create-foundation-model-agreement`、[リファレンス](REFERENCE.ja.md#ai-支援変換の有効化-オプション)）、約 2 分待ってから Verify AI access を再実行してください。タスクロールの変更は不要です。 |
+| AI オン時の Bedrock エラー | `BedrockModelArns` のスコープ、アカウントでのモデル有効化（契約の承諾、[リファレンス](REFERENCE.ja.md#ai-アシスト変換の有効化-オプション)）、Bedrock エンドポイントへの egress。 |
+| AI の応答が *the configured model is not enabled for this AWS account yet* で拒否される（最初は Verify AI access が合格していた場合がある） | モデルの 1 回限りの AWS Marketplace の契約が承諾されていません。バックグラウンドのサブスクリプションを試行している間は最初の呼び出しが成功しましたが、タスクロールが（設計上）サブスクライブできないため失敗しました。AWS Marketplace の権限を持つ人が契約を承諾し（Bedrock コンソール、または `list-foundation-model-agreement-offers` + `create-foundation-model-agreement`、[リファレンス](REFERENCE.ja.md#ai-アシスト変換の有効化-オプション)）、約 2 分待ってから Verify AI access を再実行してください。タスクロールの変更は不要です。 |
 | 失敗の診断にさらに詳細が必要 | **Settings → Activity log**（サイドバーのフッターの歯車）でログレベルを `DEBUG` に設定して、アクティビティログの失敗イベントに Python スタックトレースを追加。「Mirror to CloudWatch Logs」をトグルして耐久性のあるコピーを取得。再デプロイ不要。 |
 
 ---

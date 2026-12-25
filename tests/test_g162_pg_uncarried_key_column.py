@@ -274,17 +274,29 @@ def test_evaluation_names_the_key_as_step_3_does() -> None:
 
 
 _KEY_SENTENCE = {
-    "en": ("A primary-key column of such a type", "every target row that shares them",
-           "**Full load + CDC**", "Full load only"),
-    "ko": ("기본 키 컬럼은 더 나쁩니다", "타깃 행을 모두 지웁니다", "**Full load + CDC**",
-           "Full load only"),
-    "ja": ("主キー列はさらに深刻です", "ターゲットの行をすべて削除します", "**Full load + CDC**",
-           "Full load only"),
+    "en": (
+            'Part of the primary key',
+            'removes every row that shares them',
+            '**Full load + CDC**',
+            'Full load only',
+        ),
+    "ko": (
+        "기본 키의 일부",
+        "나머지 키 값이 같은 행을 모두 지웁니다",
+        "**Full load + CDC**",
+        "Full load only",
+    ),
+    "ja": (
+        "主キーの一部",
+        "残りのキー列が同じ行をすべて削除します",
+        "**Full load + CDC**",
+        "Full load only",
+    ),
 }
 _LIMIT_HEAD = {
-    "en": "**PostgreSQL: CDC does not carry most extension types.**",
-    "ko": "**PostgreSQL: CDC는 대부분의 확장 타입을 옮기지 못함.**",
-    "ja": "**PostgreSQL: CDC はほとんどの拡張機能の型を運びません。**",
+    "en": '#### Extension types CDC does not carry',
+    "ko": "#### CDC가 옮기지 못하는 확장 타입",
+    "ja": "#### CDC が対応していない拡張機能の型",
 }
 
 

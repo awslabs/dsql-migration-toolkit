@@ -71,7 +71,7 @@ def _has(language: str, text: str, phrase: str) -> bool:
 _TIMING = {
     "en": ("a trigger only after the data load", "cut over", 60),
     "ko": ("트리거는 데이터 적재", "cut over", 60),
-    "ja": ("トリガーはデータのロード", "カットオーバー", 40),
+    "ja": ("トリガーはデータのロード", "切り替え|カットオーバー", 40),
 }
 
 # The summary sites the follow-up fixed (each must exist, so the sweep below cannot pass by
@@ -83,45 +83,41 @@ _SUMMARY_SITES = {
             "a trigger only after the data load (at cut over for a CDC migration)."
         ),
         _MANUAL / "en" / "02-evaluation-and-schema-conversion.md": (
-            "(rewrite a MySQL one in PL/pgSQL), a trigger only after the data load (at cut over "
-            "for a CDC migration). **Events**"
+            "Create each trigger only after the data load, or at cut over after the final drain "
+            "for a CDC migration."
         ),
         _MANUAL / "en" / "10-conclusion.md": (
-            "a trigger only after the data load, at cut over for a CDC migration; cascade FKs"
+            "Create a trigger only after the data load. For a CDC migration, create it at cut over"
         ),
     },
     "ko": {
         _ROOT / "README.ko.md": "트리거는 데이터 적재 후에(CDC 마이그레이션이라면 cut over 시점에)",
         _MANUAL / "ko" / "00-before-you-begin.md": (
-            "트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만듭니다."
+            "트리거는 데이터 적재가 끝난 뒤에만(CDC 마이그레이션이라면 cut over 시점에) 만드세요."
         ),
         _MANUAL / "ko" / "02-evaluation-and-schema-conversion.md": (
-            "(MySQL의 것은 PL/pgSQL로 다시 작성), 트리거는 데이터 적재가 끝난 뒤에(CDC "
-            "마이그레이션이라면 cut over 시점에) 만드세요. **이벤트**"
-        ),
-        _MANUAL / "ko" / "README.md": (
-            "트리거는 데이터 적재가 끝난 뒤에(CDC 마이그레이션이라면 cut over 시점에) 만듭니다."
+            "트리거는 데이터 적재가 끝난 뒤에만 만드세요. CDC 마이그레이션이라면 최종 드레인 후 "
+            "cut over 시점에 만듭니다."
         ),
         _MANUAL / "ko" / "10-conclusion.md": (
-            "결정하세요. 트리거는 데이터 적재가 끝난 뒤에, CDC 마이그레이션이라면 cut over 시점에 "
-            "만듭니다."
+            "트리거는 데이터 적재가 끝난 뒤에만 만듭니다. CDC 마이그레이션이라면 cut over 시점에, "
+            "최종 드레인 후에 만듭니다."
         ),
     },
     "ja": {
         _ROOT / "README.ja.md": (
-            "トリガーはデータのロード後に（CDC マイグレーションならカットオーバー時に）作成する。"
+            "トリガーはデータのロード後に（CDC マイグレーションなら切り替え時に）作成する。"
         ),
         _MANUAL / "ja" / "00-before-you-begin.md": (
-            "トリガーはデータのロードが終わってから（CDC マイグレーションならカットオーバー時に）"
-            "作成します。"
+            "トリガーはデータのロードが終わった後に作成します (CDC を使う移行では切り替え時)。"
         ),
         _MANUAL / "ja" / "02-evaluation-and-schema-conversion.md": (
-            "(MySQL のものは PL/pgSQL で書き直します)、トリガーはデータのロードが終わってから "
-            "(CDC マイグレーションならカットオーバー時に) 作成します。**イベント**"
+            "トリガーはデータのロードが終わった後に作成します。CDC を使う移行では、切り替え時に、"
+            "最終ドレインの後で作成します。"
         ),
         _MANUAL / "ja" / "10-conclusion.md": (
-            "について判断します。トリガーはデータのロードが終わってから、CDC マイグレーションなら"
-            "カットオーバー時に作成します。"
+            "トリガーはデータのロードが終わった後に作成します。CDC を使う移行では、切り替え時に、"
+            "最終ドレインの後で作成します。"
         ),
     },
 }
@@ -148,7 +144,7 @@ def test_no_site_gives_the_trigger_timing_without_cut_over(language: str) -> Non
         for match in re.finditer(re.escape(base), text):
             seen += 1
             after = text[match.end() : match.end() + window]
-            assert qualifier in after, (language, path.name, after)
+            assert any(q in after for q in qualifier.split("|")), (language, path.name, after)
     assert seen >= len(_SUMMARY_SITES[language]), (language, seen)
 
 
@@ -156,97 +152,25 @@ def test_no_site_gives_the_trigger_timing_without_cut_over(language: str) -> Non
 
 _SECTION_10_3 = {"en": "## 10.3", "ko": "## 10.3", "ja": "## 10.3"}
 _FULL_LOAD_ONLY = {
-    "en": "### Full Load only (a short maintenance freeze)",
-    "ko": "### Full load only (짧은 점검 동결)",
-    "ja": "### Full Load のみ（短いメンテナンス凍結）",
+    "en": "### Full load only (a short maintenance freeze)",
+    "ko": "### Full load only (짧은 점검 시간)",
+    "ja": "### Full load only (メンテナンス時間を取る場合)",
 }
 _WITH_CDC = {
-    "en": "### Full Load + CDC (near-zero-downtime)",
+    "en": "### Full load + CDC (near-zero-downtime)",
     "ko": "### Full load + CDC (거의 무중단)",
-    "ja": "### Full Load + CDC（ほぼ無停止）",
+    "ja": "### Full load + CDC (ほぼ無停止)",
 }
-_ROLLBACK = {"en": "### Rollback anchor", "ko": "### 롤백 앵커", "ja": "### ロールバックのアンカー"}
 _ANCHOR_4_4 = {
     "en": "04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path",
     "ko": "04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식",
     "ja": "04-cdc-and-dsql-constraints.md#44-sink-がデータパスで-dsql-の制約を処理する方法",
-}
-# What each part of 10.3 must now say (v0.1.596 step 10: the Cut over step lists the
-# triggers and routines, so the runbooks point to its block instead of saying it does not).
-_RUNBOOK = {
-    "en": {
-        "intro": "clear); below is the same guidance for each path.",
-        "full-load-only": "A reload drops the table's triggers too, and its dialog lists them "
-        "with their `CREATE TRIGGER`: re-create them after the reload.",
-        "full-load-only-repoint": "**Create the triggers before you repoint.** The tool "
-        "migrates no trigger or routine. The Cut over step lists each one Evaluation found under "
-        "*Before you repoint: re-create triggers and routines*, functions and procedures first, "
-        "with its grade and Evaluation's advice: create the triggers on Aurora DSQL now that the "
-        "load is done",
-        "cdc": (
-            "**Re-create the triggers before you repoint.** The tool migrates no trigger or "
-            "routine. Create the triggers the Cut over step lists under *Before you repoint: "
-            "re-create triggers and routines*",
-            "after the final drain, or `ENABLE TRIGGER` the ones you created disabled (and the "
-            "ones you disabled when the Full Load or Start CDC dialog warned)",
-        ),
-    },
-    "ko": {
-        "intro": "UI의 **Cut over** 단계에 경로별 런북이 표시되며, 아래는 그와 동일한 경로별 "
-        "안내입니다.",
-        "full-load-only": "다시 적재하면 테이블의 트리거도 함께 사라지며, 실행을 확인하는 대화 "
-        "상자가 사라지는 트리거를 `CREATE TRIGGER`와 함께 보여 줍니다: 다시 적재한 뒤 그 트리거를 "
-        "다시 만드세요.",
-        "full-load-only-repoint": "**애플리케이션을 전환하기 전에 트리거를 만드세요.** 도구는 "
-        "트리거도 루틴도 마이그레이션하지 않습니다. Cut over 단계가 Evaluation이 찾은 것을 하나하나 "
-        "*Before you repoint: re-create triggers and routines* 아래에 함수와 프로시저부터 등급과 "
-        "Evaluation의 권고와 함께 나열하니, 적재가 끝난 지금 Aurora DSQL에 트리거를 만드세요",
-        "cdc": (
-            "**애플리케이션을 전환하기 전에 트리거를 다시 만드세요.** 도구는 트리거도 루틴도 "
-            "마이그레이션하지 않습니다. Cut over 단계가 *Before you repoint: re-create triggers "
-            "and routines* 아래에 나열하는 트리거를",
-            "최종 드레인 뒤에 Aurora DSQL에 직접 만들거나, 비활성화한 채 만들어 둔 트리거와 Full "
-            "Load나 Start CDC 대화 상자의 경고를 보고 비활성화한 트리거를 활성화하세요(`ENABLE "
-            "TRIGGER`",
-        ),
-    },
-    "ja": {
-        "intro": "以下は、それと同じ各経路向けのガイダンスです。",
-        "full-load-only": "再ロードするとテーブルのトリガーも一緒に消え、実行を確認するダイアログ"
-        "が消えるトリガーを `CREATE TRIGGER` とともに示します: 再ロードの後にそれらを作り直して"
-        "ください。",
-        "full-load-only-repoint": "**再ポイントする前にトリガーを作成する。** ツールはトリガーも"
-        "ルーチンも移行しません。Cut over ステップは、Evaluation が見つけたそれぞれを *Before you "
-        "repoint: re-create triggers and routines* の下に、関数とプロシージャを先にして、等級と "
-        "Evaluation の助言とともに一覧するので、ロードが終わったこの時点で Aurora DSQL にトリガーを"
-        "作成します",
-        "cdc": (
-            "**再ポイントする前にトリガーを作り直す。** ツールはトリガーもルーチンも移行しません。"
-            "Cut over ステップが *Before you repoint: re-create triggers and routines* の下に"
-            "一覧するトリガーを",
-            "最終ドレインの後に Aurora DSQL で自分で作成するか、無効にして作成しておいたトリガーと、"
-            "Full Load または Start CDC のダイアログの警告を見て無効にしたトリガーを有効にします "
-            "(`ENABLE TRIGGER`",
-        ),
-    },
 }
 # What 10.3 said while the Cut over screen listed no trigger: gone, since it now does.
 _SCREEN_DOES_NOT_LIST = {
     "en": ("does not list", "plus one task"),
     "ko": ("안내하지 않", "화면에는 없는 작업"),
     "ja": ("示しません", "画面には載っていない作業"),
-}
-
-
-# v0.1.593 A8: both runbooks also name the functions and procedures (the tool migrates no
-# routine either), and when each must exist: a trigger's function before its trigger.
-_ROUTINES = {
-    "en": "Also create the functions and procedures the application calls (a routine any time "
-    "before its callers, a trigger's function before its trigger).",
-    "ko": "애플리케이션이 호출하는 함수와 프로시저도 만드세요(루틴은 그것을 호출하는 쪽보다 먼저라면 "
-    "언제든, 트리거의 함수는 그 트리거보다 먼저).",
-    "ja": "アプリケーションが呼び出す関数とプロシージャも作成します (ルーチンは呼び出し側より前なら"
-    "いつでも、トリガーの関数はそのトリガーより前に)。",
 }
 
 
@@ -276,6 +200,33 @@ def test_the_cut_over_screen_lists_the_inventorys_triggers(cdc_in_use: bool) -> 
     assert _OBJECTS_BLOCK not in plain.texts
 
 
+# Where both runbooks link to one shared part: the link, what the reload dialog lists, the
+# shared trigger section's heading, and what that section says.
+_SHARED_PART = {
+    "en": (
+        "(#prepare-aurora-dsql-before-you-repoint)",
+        "The dialog lists the triggers with their `CREATE TRIGGER`",
+        "#### Create the triggers and routines",
+        ("does not migrate triggers, functions or procedures",
+         "Create each function and procedure before anything calls it", "after the final drain"),
+    ),
+    "ko": (
+        "(#애플리케이션을-전환하기-전에-aurora-dsql-준비하기)",
+        "대화 상자가 삭제될 트리거를 `CREATE TRIGGER` 문과 함께 보여 줍니다",
+        "#### 트리거와 루틴 만들기",
+        ("트리거, 함수, 프로시저를 마이그레이션하지 않습니다",
+         "함수와 프로시저는 그것을 호출하는 것보다 먼저 만듭니다", "최종 드레인 후에 만듭니다"),
+    ),
+    "ja": (
+        "(#接続先を変更する前に-aurora-dsql-を準備する)",
+        "ダイアログには、削除されるトリガーが `CREATE TRIGGER` とともに表示されます",
+        "#### トリガーとルーチンを作成する",
+        ("トリガー、関数、プロシージャを移行しません",
+         "関数とプロシージャは、それを呼び出すものより先に作成します", "最終ドレインの後で作成します"),
+    ),
+}
+
+
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_runbooks_say_to_re_create_triggers(language: str) -> None:
     # FAILS WITHOUT THE FIX: 10.3 never mentioned triggers, and said it was "the same
@@ -286,61 +237,40 @@ def test_the_runbooks_say_to_re_create_triggers(language: str) -> None:
     section = section.split(_flat(language, "## 10.4"), 1)[0]
     for stale in _SCREEN_DOES_NOT_LIST[language]:
         assert _flat(language, stale) not in section, (language, stale)
-    intro, rest = section.split(_flat(language, _FULL_LOAD_ONLY[language]), 1)
-    full_load_only, rest = rest.split(_flat(language, _WITH_CDC[language]), 1)
-    with_cdc = rest.split(_flat(language, _ROLLBACK[language]), 1)[0]
-    expected = _RUNBOOK[language]
-    assert _has(language, intro, expected["intro"]), (language, intro[-300:])
-    # Full Load only: in step 2 (the Drop & reload), before step 3.
-    step2 = full_load_only.split(" 2. " if language != "ja" else "2.", 1)[1]
-    step2 = step2.split(" 3. **" if language != "ja" else "3.**", 1)[0]
-    assert _has(language, step2, expected["full-load-only"]), (language, step2[-400:])
-    # ...and, whether or not the reader re-ran the load, in step 4 (repoint), before step 5.
-    # FAILS WITHOUT THE FIX: step 2 runs only if the source took writes since the snapshot,
-    # and no other step of this runbook named the triggers.
-    step4 = full_load_only.split(" 4. **" if language != "ja" else "4.**", 1)[1]
-    step4 = step4.split(" 5. **" if language != "ja" else "5.**", 1)[0]
-    assert _has(language, step4, expected["full-load-only-repoint"]), (language, step4[-400:])
-    assert _has(language, step4, _ROUTINES[language]), (language, step4[-400:])
-    # Full Load + CDC: in step 5 (after the final drain and validation, before step 6's
-    # teardown), linking section 4.4.
-    step5 = with_cdc.split(" 5. **" if language != "ja" else "5.**", 1)[1]
-    step5 = step5.split(" 6. **" if language != "ja" else "6.**", 1)[0]
-    for phrase in expected["cdc"]:
-        assert _has(language, step5, phrase), (language, phrase)
-    assert _has(language, step5, _ROUTINES[language]), (language, step5[-400:])
-    assert f"({_flat(language, _ANCHOR_4_4[language])})" in step5, language
+    # Both runbooks link to one shared part, which holds the trigger steps.
+    link, dialog, title, facts = _SHARED_PART[language]
+    marker = _flat(language, "### ")
+    for heading in (_FULL_LOAD_ONLY[language], _WITH_CDC[language]):
+        runbook = section.split(_flat(language, heading + " "), 1)[1].split(marker, 1)[0]
+        assert link in runbook, heading
+    assert _has(language, section, dialog), language
+    shared = section.split(_flat(language, title), 1)[1].split(marker, 1)[0]
+    for fact in (*facts, "ENABLE TRIGGER", _ANCHOR_4_4[language]):
+        assert _has(language, shared, fact), fact
 
 
 # -- 3. FAQ Q20 flags only MySQL events, and lists pg_cron only as an extension ------------
 
 _SCHEDULED_JOBS = {
     "en": (
-        "Evaluation flags each MySQL Event Scheduler event UNSUPPORTED, but not the jobs a "
-        "PostgreSQL scheduler such as `pg_cron` runs. It lists `pg_cron` itself only as an "
-        "installed extension (`PG_EXTENSION_UNSUPPORTED`), when it is installed in the migrated "
-        "database, so list its jobs yourself",
+        "does not list the jobs of `pg_cron` on PostgreSQL, only the extension itself "
+        "(`PG_EXTENSION_UNSUPPORTED`). List its jobs yourself",
         (
             "or a PostgreSQL scheduler like `pg_cron`) are flagged UNSUPPORTED",
             "it does not detect a PostgreSQL scheduler such as `pg_cron`",
         ),
     ),
     "ko": (
-        "Evaluation은 MySQL Event Scheduler의 이벤트를 각각 UNSUPPORTED로 표시하지만, `pg_cron` "
-        "같은 PostgreSQL 스케줄러가 실행하는 작업은 표시하지 않습니다. `pg_cron` 자체는 "
-        "마이그레이션하는 데이터베이스에 설치되어 있을 때 설치된 확장(`PG_EXTENSION_UNSUPPORTED`)"
-        "으로만 나열되므로, 그 작업 목록은 직접 확인하세요",
+        "Evaluation은 `pg_cron`의 작업을 나열하지 않고, 확장 자체만 "
+        "표시합니다(`PG_EXTENSION_UNSUPPORTED`). 작업 목록은 `cron.job` 테이블에서 직접 확인하세요",
         (
             "PostgreSQL의 `pg_cron` 같은 스케줄러)은 UNSUPPORTED로 표시되며",
             "`pg_cron` 같은 PostgreSQL 스케줄러는 감지하지 못하므로",
         ),
     ),
     "ja": (
-        "Evaluation は MySQL の Event Scheduler のイベントをそれぞれ UNSUPPORTED としてフラグ"
-        "しますが、`pg_cron` のような PostgreSQL のスケジューラーが実行するジョブはフラグしません。"
-        "`pg_cron` 自体は、移行するデータベースにインストールされている場合に、インストール済みの"
-        "拡張機能 (`PG_EXTENSION_UNSUPPORTED`) として示されるだけなので、そのジョブは自分で"
-        "洗い出してください",
+        "Evaluation は `pg_cron` のジョブを一覧に示さず、拡張機能そのものだけを示します "
+        "(`PG_EXTENSION_UNSUPPORTED`)。ジョブは `cron.job` テーブルで自分で確認してください",
         (
             "PostgreSQL の `pg_cron` のようなスケジューラー）は UNSUPPORTED としてフラグが立つ",
             "`pg_cron` のような PostgreSQL のスケジューラーは検出しないため",
@@ -352,21 +282,15 @@ _SCHEDULED_JOBS = {
 # stays MANUAL, re-created as a statement-level DELETE trigger that acts only on the deletes
 # that empty the table (a DELETE trigger fires on every DELETE).
 _AGGREGATE_UNSUPPORTED = {
-    "en": "Evaluation flags each one **MANUAL** and says how to re-create it (a PostgreSQL "
-    "aggregate or window function, or a routine in a language other than SQL or PL/pgSQL, "
-    "is **UNSUPPORTED**: it has no Aurora DSQL form; a trigger that fires on `TRUNCATE`, "
-    "which Aurora DSQL lacks, is re-created as a statement-level `DELETE` trigger that acts "
-    "only on the deletes that empty the table)",
-    "ko": "Evaluation이 각각을 **MANUAL**로 표시하고 다시 만드는 방법을 알려 줍니다(PostgreSQL의 "
-    "집계 함수나 윈도 함수, 그리고 SQL이나 PL/pgSQL이 아닌 언어로 작성한 루틴은 Aurora DSQL에 "
-    "대응하는 형태가 없으므로 **UNSUPPORTED**입니다. `TRUNCATE` 때 실행되는 트리거는 Aurora "
-    "DSQL에 `TRUNCATE`가 없으므로 테이블을 비우는 삭제에서만 동작하는 문장 단위 `DELETE` 트리거로 "
-    "다시 만듭니다)",
-    "ja": "Evaluation がそれぞれを **MANUAL** としてフラグを立て、作り直す方法を示します "
-    "(PostgreSQL の集約関数やウィンドウ関数、および SQL・PL/pgSQL 以外の言語で書かれたルーチンは "
-    "Aurora DSQL に対応する形がないため **UNSUPPORTED** です。`TRUNCATE` で起動するトリガーは、"
-    "Aurora DSQL に `TRUNCATE` がないため、テーブルを空にする削除のときだけ動作する文レベルの "
-    "`DELETE` トリガーとして作り直します)",
+    "en": "`DELETE` trigger that acts only on the deletes that empty the table. - A PostgreSQL "
+    "aggregate or window function you defined, or a routine in a language other than SQL or "
+    "PL/pgSQL, is **Unsupported**",
+    "ko": "`TRUNCATE` 트리거는 테이블을 비우는 삭제에서만 동작하는 문장 단위 `DELETE` 트리거로 다시 "
+    "만드세요. - 직접 정의한 PostgreSQL 집계 함수나 윈도 함수, 그리고 SQL이나 PL/pgSQL이 아닌 언어로 "
+    "작성한 루틴은 **Unsupported**입니다",
+    "ja": "`TRUNCATE` トリガーは、テーブルを空にする削除のときだけ動作する、文レベルの `DELETE` トリガー"
+    "として作り直してください。 - 自分で定義した PostgreSQL の集約関数やウィンドウ関数、および SQL と "
+    "PL/pgSQL 以外の言語で書かれたルーチンは、**Unsupported** です",
 }
 
 
@@ -456,9 +380,9 @@ def test_the_faq_says_an_aggregate_is_unsupported(language: str) -> None:
 # -- 4. The Korean feature-limits row: "user-defined" covers window functions too -----------
 
 _USER_DEFINED_ROW = {
-    "en": "No scheduled events, user-defined aggregates or window functions",
-    "ko": "스케줄 이벤트와 사용자 정의 집계 함수·윈도 함수가 없습니다",
-    "ja": "スケジュールイベント、ユーザー定義の集約関数・ウィンドウ関数がありません",
+    "en": 'No user-defined aggregates or window functions',
+    "ko": "사용자 정의 집계 함수와 윈도 함수가 없습니다",
+    "ja": "ユーザー定義の集約関数とウィンドウ関数は使えない",
 }
 
 

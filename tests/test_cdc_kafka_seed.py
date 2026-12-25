@@ -843,9 +843,9 @@ def test_a_missing_extra_fails_the_seed_at_once(monkeypatch) -> None:
 # Chapter 6 says, in every language, that a topic an earlier Start CDC left on the cluster
 # collides too, how Start CDC then fails on each seed path, and the way on.
 _LEFTOVER_TOPIC_DOC = {
-    "en": "an earlier Start CDC left on the cluster",
-    "ko": "이전 Start CDC가 클러스터에 남긴 토픽",
-    "ja": "以前の Start CDC がクラスターに残したトピック",
+    "en": 'left by an earlier Start CDC',
+    "ko": "이전 Start CDC가 남긴 토픽",
+    "ja": "以前の Start CDC が残したトピック",
 }
 
 

@@ -1,133 +1,152 @@
 # 0. Before you begin
 
+[User Manual](README.md) › 0. Before you begin
+
 _Language: **English** | [한국어](../ko/00-before-you-begin.md) | [日本語](../ja/00-before-you-begin.md)_
 
-Read this short page **before** you start a migration. Aurora DSQL is **not** a drop-in
-replacement for MySQL or PostgreSQL — it's a distributed engine with its own rules — so
-treat this as a **heterogeneous migration**. (A PostgreSQL source is closer, since both
-speak the PostgreSQL-16 wire protocol, but DSQL's constraints still apply.) The tool makes
-the differences explicit up front (**Evaluation**), converts what it can deterministically
-(**Schema Conversion**, **Full Load**, **CDC**) and proves the result (**Validation**).
-Each item below is a short "must know" plus a pointer to the chapter that covers it; the
-full, enforced limits are in [Chapter 6 — Limitations](06-limitations.md).
+Go through this checklist before you start a migration. Each item says what to have ready or what
+to decide, and links to the details.
 
----
+**Topics**
 
-## Pre-flight checklist
+- [Source, target and access](#source-target-and-access)
+- [Your schema](#your-schema)
+- [CDC: do you need it?](#cdc-do-you-need-it)
+- [If you use CDC](#if-you-use-cdc)
+- [The tool itself](#the-tool-itself)
 
-**Scope and access**
+## Source, target and access
 
-- [ ] **Source and target are in the same AWS region** — run the tool there too.
-      Cross-region migration is **not supported**, and the optional CDC pipeline runs in a
-      single region/VPC. → [§1.5](01-setup.md#15-connect-to-your-source-and-target),
-      [§6.2](06-limitations.md#62-migration-process-limits)
-
-- [ ] **Two source engines are supported:** **RDS for MySQL** / **Aurora MySQL** (**5.7 /
-      8.0 / 8.4**) and **RDS for PostgreSQL** / **Aurora PostgreSQL** (PG **13–18**, all
-      tested end to end; version-specific edges in
-      [§6.2](06-limitations.md#62-migration-process-limits)). Both authenticate with a
-      password or an **AWS Secrets Manager** username/password — IAM auth is for the DSQL
-      target only. → [§1.1](01-setup.md#11-prerequisites)
-
-- [ ] **Your source is read-only in almost every path** — a read-capable user is enough.
-      Only CDC writes anything: a MySQL **Full load + CDC** run on a source without
-      `gtid_mode=ON` issues one `FLUSH BINARY LOGS` (its user needs `RELOAD`), and
-      **PostgreSQL CDC** creates — and at teardown drops — a replication slot and a
-      publication, sets `REPLICA IDENTITY FULL` on a table whose CDC key changed, and adds a
-      table selected after the Full Load to the publication (auto-committed, small
-      allowlist, audited). Nothing else is ever written to a source.
+- [ ] **The source version is supported.** You can migrate from RDS for MySQL or Aurora MySQL 5.7,
+      8.0 and 8.4, and from RDS for PostgreSQL or Aurora PostgreSQL 13 to 18.
       → [§1.1](01-setup.md#11-prerequisites)
 
-- [ ] **DSQL is PostgreSQL-compatible, IAM-authenticated and distributed.** It speaks the
-      PostgreSQL wire protocol, uses **short-lived IAM tokens** (no password) and
-      **optimistic concurrency** (no locks). You give the tool the DSQL **cluster
-      endpoint** and an AWS identity allowed to connect to it.
-      → [§1.1](01-setup.md#11-prerequisites),
-      [§1.5](01-setup.md#15-connect-to-your-source-and-target)
+- [ ] **The source, the target and the tool are in the same AWS Region.** Cross-Region migration is
+      not supported. → [§6.2](06-limitations.md#62-migration-process-limits)
 
-- [ ] **Credentials live in session memory only.** They're never written to disk, logs or
-      reports and are discarded when the session ends, so after a restart you re-enter
-      your connection details. → [§1.5](01-setup.md#15-connect-to-your-source-and-target)
+- [ ] **You have a source user that can read.** It signs in with a user name and password, typed in
+      or read from AWS Secrets Manager. IAM authentication to the source is not supported.
+      → [§1.5](01-setup.md#15-connect-to-your-source-and-target)
 
-**Your schema**
+- [ ] **You have an Aurora DSQL cluster and an AWS identity that can connect to it.** You enter the
+      cluster endpoint. Aurora DSQL has no password: the tool uses short-lived IAM tokens.
+      → [§1.1](01-setup.md#11-prerequisites)
 
-- [ ] **Every table you migrate needs a primary key.** Full Load reads each table in PK
-      order and CDC applies changes by key (Aurora DSQL itself can create a table without
-      one), so a table with no PK can't be migrated: Evaluation flags it `UNSUPPORTED` and
-      Full Load refuses it. Add one before loading (single-column and composite PKs both
-      work).
+- [ ] **You can enter the connection details again.** The tool keeps passwords only in memory, for
+      the session. After a restart, you enter them again. If you type a source password and deploy
+      CDC, the tool also stores it in an AWS Secrets Manager secret, because CDC reads it there.
+      → [§1.5](01-setup.md#15-connect-to-your-source-and-target)
+
+**What the tool changes on the source.** Without CDC, nothing. With CDC, it depends on the engine:
+
+- **MySQL, Full load + CDC:** when `gtid_mode` is not `ON`, the tool runs one `FLUSH BINARY LOGS`.
+  The source user needs the `RELOAD` privilege for it.
+- **PostgreSQL CDC:** the tool creates a replication slot and a publication, and drops them when you
+  delete the CDC infrastructure. It sets `REPLICA IDENTITY FULL` on a table whose CDC key you
+  changed. It adds a table that you select after the Full Load to the publication.
+
+## Your schema
+
+You do not have to search for these yourself. **Evaluation** grades each object **Automatic**,
+**Review needed** or **Unsupported**, and says what to do. Before you load data, resolve every
+**Unsupported** item and decide every **Review needed** one ([Chapter 2](02-evaluation-and-schema-conversion.md)).
+
+- [ ] **Every table has a primary key**, on one or more columns. This is a requirement of the tool.
+      Aurora DSQL itself can create a table without one, but Full Load refuses it. Add a key before
+      you load.
       → [§6.1](06-limitations.md#61-aurora-dsql-feature-limits-your-schema-must-fit-these)
 
-- [ ] **DSQL omits some features your source may have:** no **event scheduler**, a
-      **per-transaction row limit (≤ 3000)**, a **1 MiB per-value limit** and **no spatial
-      types**. (**Foreign keys are supported** and enforced — the tool preserves them and
-      re-creates them after the data load, for a CDC migration at cut over.) **Triggers
-      and PL/pgSQL functions and procedures are supported, but the tool does not migrate
-      them:** you re-create them yourself (a MySQL one rewritten in PL/pgSQL), a trigger
-      only after the data load (at cut over for a CDC migration). You don't have to hunt
-      for these: **Evaluation** flags every one as `AUTO` / `MANUAL` / `UNSUPPORTED` with a
-      recommended action. For a **PostgreSQL source** it also covers PG-only column types
-      DSQL can't store: most are re-typed to one that holds the same data (an array →
-      `jsonb`, `money` → `numeric`, `enum` → `text`) for you to review, and only a type with
-      no stand-in (a composite, an extension type such as pgvector) is
-      `UNSUPPORTED`; a domain is `MANUAL`: create it on Aurora DSQL first. Resolve the `UNSUPPORTED` items and decide the `MANUAL` ones before
-      loading data.
-      → [Chapter 2](02-evaluation-and-schema-conversion.md), [Chapter 6](06-limitations.md)
+- [ ] **No value is larger than 1 MiB.** Aurora DSQL refuses it, unless it is text or JSON that
+      compresses below 1 MiB. Check the sizes first, then store the value elsewhere or exclude the
+      column.
+      → [§13.5](13-excluding-tables-and-columns.md#135-oversized-lob-candidates-and-check-sizes)
 
-- [ ] **PostgreSQL row-level security needs a migration user that reads every row.** DSQL
-      has no row-level security, so Evaluation grades a table with policies `UNSUPPORTED`
-      (the rule moves into the application). The tool reads the source with
-      `row_security = off`, as `pg_dump` does, so the user must be a superuser, have
-      `BYPASSRLS`, or own the table (when it is not `FORCE ROW LEVEL SECURITY`) — otherwise
-      Full Load and Validation stop on it instead of copying a subset.
-      → [Chapter 2](02-evaluation-and-schema-conversion.md), [Chapter 6](06-limitations.md)
+- [ ] **Your application writes at most 3,000 rows per transaction, and retries conflicts.** Aurora
+      DSQL refuses a larger transaction. It takes no locks, so a conflicting transaction fails with
+      `40001` and the application must run it again.
+      → [§6.1](06-limitations.md#61-aurora-dsql-feature-limits-your-schema-must-fit-these)
 
-**Choosing CDC**
+- [ ] **You have a plan for triggers, functions and procedures.** Aurora DSQL supports them in
+      PL/pgSQL, but the tool does not migrate them. Create a trigger only after the data load (at cut
+      over for a CDC migration).
+      → [§2.4](02-evaluation-and-schema-conversion.md#triggers-and-routines)
 
-- [ ] **CDC is optional, and billable while it runs.** You only need streaming CDC for a
-      large-scale or near-zero-downtime cut-over; it provisions MSK + MSK Connect (and
-      possibly a NAT gateway) that cost money until you tear them down. For a one-shot
-      migration with a short freeze, **Full Load alone** is enough and provisions no
-      streaming infrastructure. → [Chapter 4](04-cdc-and-dsql-constraints.md),
-      [§10.1](10-conclusion.md#101-which-path-do-i-need)
+- [ ] **You have a plan for scheduled events and spatial columns.** Aurora DSQL has no event
+      scheduler and no spatial types.
+      → [§6.1](06-limitations.md#61-aurora-dsql-feature-limits-your-schema-must-fit-these)
 
-- [ ] **CDC needs source-side setup first, and it differs by engine.** The prerequisite
-      gate **blocks** CDC until it's done; Full Load alone needs none of it. **MySQL:**
-      ROW-format binary logging with a full row image, a replication user, and enough
-      binlog retention (the gate only warns, but too-short retention is a real silent-gap
-      risk). **PostgreSQL:** `wal_level=logical`, a replication user, the cluster
-      **writer** endpoint, and a usable `REPLICA IDENTITY` on every replicated table (`FULL`
-      works for any table except, on PostgreSQL 18, one with a generated column). On
-      RDS/Aurora use parameter groups and `mysql.rds_*` stored procedures, not `my.cnf` /
-      `SET GLOBAL`. → [§1.6](01-setup.md#16-prepare-the-source-for-cdc)
+- [ ] **You know when to apply foreign keys.** The tool keeps them, and you apply them after the
+      data load, or at cut over for a CDC migration.
+      → [§2.2](02-evaluation-and-schema-conversion.md#foreign-keys)
 
-- [ ] **CDC replicates data, not schema.** During CDC, source **DDL** changes are
-      **not** propagated to DSQL — you make the matching change on Aurora DSQL yourself
-      (**Fix target schema…** for an added or renamed column, `ALTER … DROP NOT NULL` for a
-      column that now allows NULL, a recreate with CDC stopped for a type or key change;
-      Schema Conversion's Apply is blocked while CDC streams). Some changes are written
-      with no dead letter, so validate.
+For a **PostgreSQL source**, also check the following:
+
+- [ ] **Column types.** Aurora DSQL cannot store some PostgreSQL types. Most are converted to one
+      that holds the same data, for you to review: an array becomes `jsonb`, `money` becomes
+      `numeric`, and an `enum` becomes `text`. A composite type or an extension type such as pgvector
+      has no replacement. Create a domain on Aurora DSQL yourself, before its tables.
+      → [§2.3](02-evaluation-and-schema-conversion.md#postgresql--aurora-dsql)
+
+- [ ] **Row-level security.** Aurora DSQL does not have it, so move the rule into the application.
+      The source user must be able to read every row. It must own the table, have `BYPASSRLS`, or be
+      a superuser. Owning the table is not enough with `FORCE ROW LEVEL SECURITY`. If the user cannot
+      read every row, Full Load and Validation stop.
+      → [Chapter 2](02-evaluation-and-schema-conversion.md)
+
+## CDC: do you need it?
+
+- [ ] **You have chosen a migration type.** Full Load alone is enough when the application can stop
+      writing for the whole load and validation. Use CDC when it can stop only briefly.
+      → [§10.1](10-conclusion.md#101-which-path-do-i-need)
+
+> [!WARNING]
+> CDC costs money until you delete its infrastructure. It creates Amazon MSK, MSK Connect and,
+> if needed, a NAT gateway.
+
+## If you use CDC
+
+- [ ] **The source is prepared.** Until the settings that the following table lists are in place, the
+      prerequisite checks block CDC. → [§1.6](01-setup.md#16-prepare-the-source-for-cdc)
+
+| Source | What CDC needs |
+|---|---|
+| MySQL | Binary logging in `ROW` format with full row images, and a user with replication privileges |
+| PostgreSQL | `wal_level=logical` (on RDS and Aurora, set `rds.logical_replication` to `1`), a user that can replicate, the cluster's **writer** endpoint, and a usable `REPLICA IDENTITY` on every table |
+
+On RDS and Aurora, you change these with a parameter group, not with `SET GLOBAL` or a
+configuration file. For the PostgreSQL `REPLICA IDENTITY`, `FULL` works for any table except, on
+PostgreSQL 18, one with a generated column.
+
+- [ ] **On MySQL, the binary logs are kept long enough.** Set the retention with
+      `mysql.rds_set_configuration`. The checks only warn about a short retention, but CDC can lose
+      changes when a log is deleted before CDC reads it.
+      → [§1.6](01-setup.md#16-prepare-the-source-for-cdc)
+
+- [ ] **Your team does not change the schema during the migration.** **CDC replicates data, not
+      schema.** If a source table does change, make the same change on Aurora DSQL yourself:
+      - For an added or renamed column, use **Fix target schema…**.
+      - For a column that now allows NULL, run `ALTER TABLE … ALTER COLUMN … DROP NOT NULL`.
+      - For a changed type or key, stop CDC and create the table again.
+
+      Some changes cause no error, so run Validation afterward.
       → [§4.2](04-cdc-and-dsql-constraints.md#42-cdc-replicates-data-not-schema--important)
 
-**Running the tool**
+## The tool itself
 
-- [ ] **AI assist is optional and Amazon Bedrock-only.** It is **off by default**; when
-      enabled it runs **exclusively through Amazon Bedrock** with your AWS credentials
-      (`bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream`), and the chosen
-      model must be enabled once for your AWS account (its AWS Marketplace agreement
-      accepted — Chapter 2). There is **no direct API-key entry**. Suggestions are
-      **review-only** and AI is never in the data path; the same assistant is the read-only
-      **AI DBA** panel on every step. → [Chapter 2](02-evaluation-and-schema-conversion.md),
-      [Chapter 9](09-query-validation.md)
+- [ ] **On AWS, you have chosen where it runs.** The usual choice is one ECS Fargate task behind a
+      load balancer, with its state in Amazon S3. Turn on the optional Amazon Cognito sign-in if the
+      load balancer is open to the internet. The other choice is a single EC2 host, which you open
+      through an SSM port-forward.
+      → [§1.3](01-setup.md#13-run-the-tool-on-aws-ecs-fargate),
+      [§1.4](01-setup.md#14-run-on-a-single-ec2-host-from-source)
 
-- [ ] **(If deploying on AWS) it's a single-task control plane with optional auth.** The
-      usual form is one **ECS Fargate** task behind an ALB with its **optional Cognito**
-      gate (enable it for any internet-facing deployment); job/session state is kept in a
-      managed S3 bucket, so a task swap resumes. A **single-EC2-host-from-source** mode
-      (state on a retained EBS volume, SSM port-forward, no ALB/Cognito) also exists.
-      → [§1.4](01-setup.md#14-run-on-a-single-ec2-host-from-source),
-      [§6.3](06-limitations.md#63-deployment-limits-the-aws-hosted-form)
+- [ ] **You have decided whether to use AI assist.** It is optional and off by default. It uses only
+      Amazon Bedrock with your AWS credentials, and the model must be enabled for your account. It
+      only gives suggestions for you to review, and it is never in the path of your migration data.
+      → [§2.5](02-evaluation-and-schema-conversion.md#25-ai-assist-optional)
 
 ---
 
-**Next:** [1. Set up →](01-setup.md)
+| ← Previous | Next → |
+| :--- | ---: |
+| [User Manual](README.md) | [1. Set up](01-setup.md) |

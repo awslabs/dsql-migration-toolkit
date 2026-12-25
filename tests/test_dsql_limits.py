@@ -91,8 +91,8 @@ def test_the_manual_states_the_schema_limit_the_code_enforces() -> None:
     figure = f"{dsql_limits.DSQL_MAX_SCHEMAS_PER_DATABASE:,}"
     stated = {
         "en": rf"{figure} schemas",
-        "ko": rf"스키마 {figure}개",
-        "ja": rf"スキーマ {figure}|{figure} 個を超えるスキーマ",
+        "ko": rf"스키마는? {figure}개",
+        "ja": rf"スキーマが? {figure}|{figure} 個を超えるスキーマ",
     }
     manual = pathlib.Path(__file__).resolve().parents[1] / "docs" / "manual"
     for lang, pattern in stated.items():

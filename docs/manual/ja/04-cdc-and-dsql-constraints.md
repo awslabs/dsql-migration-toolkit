@@ -1,276 +1,793 @@
 # 4. CDC の動作と DSQL 制約の処理方法
 
+[ユーザーマニュアル](README.md) › 4. CDC の動作と DSQL 制約の処理方法
+
 _言語: [English](../en/04-cdc-and-dsql-constraints.md) | [한국어](../ko/04-cdc-and-dsql-constraints.md) | **日本語**_
 
-> **前へ:** [3. Full Load](03-full-load.md)
->
-> **CDC から列を外すには** [13.8 CDC キャプチャリスト](13-excluding-tables-and-columns.md#138-cdc-キャプチャリスト)を参照してください。
+**CDC (変更データキャプチャ)** は、Full Load の後にソースで発生したすべての挿入、更新、削除を Aurora DSQL にストリーミングします。使うかどうかは選択できます。
 
-**CDC (Change Data Capture)** は、ほぼ無停止のカットオーバーを実現するための **オプション** のストリーミングパイプラインです。Full Load が既存の行をコピーした後、CDC はソース側で発生するすべての新規 insert/update/delete を反映し、DSQL を継続的に最新の状態に保ちます。これにより、長時間の停止を伴わず、最小限のダウンタイムでカットオーバーできます。
+- **CDC を使う場合:** データベースが大きい、または書き込みが多いときです。最小限のダウンタイムで切り替えられます。
+- **Full Load だけを使う場合:** 書き込みを短時間止められるときです。
 
-CDC が必要になるのは、**大規模または継続的な** マイグレーションの場合だけです。短時間の凍結が許容される一回限りのカットオーバーであれば、Full Load だけで十分です。
+CDC から列を外す方法は、[13.8 CDC キャプチャリスト](13-excluding-tables-and-columns.md#138-cdc-キャプチャリスト) を参照してください。
 
----
+**トピック**
+
+- [このページで使う用語](#このページで使う用語)
+- [4.1 パイプライン](#41-パイプライン)
+- [4.2 CDC は *スキーマ* ではなく *データ* を複製する — 重要](#42-cdc-は-スキーマ-ではなく-データ-を複製する--重要)
+- [4.3 Full Load から CDC へのギャップのない引き継ぎ](#43-full-load-から-cdc-へのギャップのない引き継ぎ)
+- [4.4 sink がデータパスで DSQL の制約を処理する方法](#44-sink-がデータパスで-dsql-の制約を処理する方法)
+- [4.5 値ごとの 1 MiB 上限、および DLQ](#45-値ごとの-1-mib-上限および-dlq)
+- [4.6 CDC 進捗のモニタリング (マイグレーションモニター)](#46-cdc-進捗のモニタリング-マイグレーションモニター)
+
+## このページで使う用語
+
+- **Full load + CDC** と **CDC only:** CDC を使う 2 つの移行タイプです。**CDC only** には Full Load ステップがありません。
+- **sink:** 変更を Aurora DSQL に書き込むコネクタです。
+- **dead letter:** sink が、適用できない変更を取り分けて、ほかの変更の処理を続けることです。取り分けた変更は dead-letter queue (**DLQ**) に送られます。
+- **ウォーターマーク:** CDC を開始する、ソースの変更ログ上の位置です。
+- **Stream lag:** Aurora DSQL がソースからどれだけ遅れているかを、時間で表したものです。
+- **Drop & reload:** Full Load の選択肢の 1 つです。ターゲットのテーブルを削除して作り直し、すべての行をロードします。
+- **CHECKSUM:** Validation の **Row count + checksum** モードです。行数だけでなく値も比較します。
+- **リキーされたテーブル:** Aurora DSQL の主キーに、ソースの主キーにない列を含むテーブルです。Schema Conversion で **Composite key** を選ぶと、リキーされます。
+- **`42703` や `23505` など:** Aurora DSQL が返すエラーコード (SQLSTATE) です。
 
 ## 4.1 パイプライン
 
-<p align="center"> <img src="../../images/architecture-cdc-pipeline.png" alt="CDC パイプライン: ソース変更ログ（MySQL binlog / PostgreSQL の論理レプリケーションスロット経由の WAL）→ Debezium ソースコネクタ → Amazon MSK（PK でキー付けしたテーブルごとのトピック + DLQ）→ カスタム DSQL シンクコネクタ → Aurora DSQL" width="900"> </p>
+<p align="center">
+  <img src="../../images/architecture-cdc-pipeline.png" alt="CDC パイプライン: ソース変更ログ（MySQL binlog / PostgreSQL の論理レプリケーションスロット経由の WAL）→ Debezium ソースコネクタ → Amazon MSK（PK でキー付けしたテーブルごとのトピック + DLQ）→ カスタム DSQL sink コネクタ → Aurora DSQL" width="900">
+</p>
 
-ソースの変更ログは 3 つのステージを通ります。両方の connector は **マネージドの MSK Connect** 上で実行され、ツール自身は **sink 用のコンピュートを一切持たず**、コントロールプレーンとして機能します (構成の作成、再開ポイントの確立、監視を行います)。
+変更は 3 つの部分を通ります。ツールがこれらをお使いの AWS アカウントにデプロイし、監視します。
 
-- **Debezium source connector（MySQL または PostgreSQL）** は、ソースの変更ログ — MySQL はバイナリログ、PostgreSQL は論理レプリケーションスロット経由の write-ahead log (WAL) — を読み込みます。ソースは読み取り専用のままで、認められた例外は 2 つです: PostgreSQL ソースではツールがマイグレーション対象テーブルだけにスコープした論理スロットと publication を作成（し、解体時に削除）します。また、`gtid_mode=ON` でない MySQL ソースでは、Full load + CDC の実行が開始位置を記録した直後に `FLUSH BINARY LOGS` を 1 回実行します ([§3.5](03-full-load.md#35-ウォーターマーク--cdc-への橋渡し))。
-- **Amazon MSK (Kafka)** は耐久性のあるバックボーンです。**テーブルごとに 1 トピック** を持ち、主キーでキーイングし (ある行のすべての変更が 1 つのパーティションで順序を保つ)、加えてデッドレター (DLQ) トピック、アイドル区間でもコミット済みソース位置を前進させる **ハートビート** トピック、MySQL に限り Debezium の **スキーマ履歴** トピックを備えます。再起動にギャップがないのは、sink が適用していなかった変更を CDC トピックがまだ保持している間だけです (§4.3)。
-- **カスタム DSQL sink connector** — このプロジェクトが所有する Java Kafka Connect プラグイン — が変更を DSQL に適用します。標準的な JDBC sink は DSQL の短命な IAM トークンで認証できず、楽観的並行性の競合 (`SQLSTATE 40001`) や DSQL が拒否する行も扱えません (§4.4)。CDC スタックはデプロイ時のプラグインをそのまま使い続けるため、このバージョンのツールに同梱されているものより古い sink プラグインをスタックが実行している間は CDC ステップがその旨を表示し (*This CDC infrastructure runs an older sink plugin*)、**Delete CDC infrastructure** の後に再デプロイすると同梱のプラグインが登録されます。
+1. **ソースコネクタ** が、ソースの変更ログを読み取ります。実体は Debezium で、MSK Connect 上で動作します。
+   - **MySQL:** 変更ログはバイナリログ (binlog) です。
+   - **PostgreSQL:** 変更ログは write-ahead log (WAL) です。論理レプリケーションスロットを通して読み取ります。
+2. **Amazon MSK** (Kafka) が、変更を保管します。テーブルごとに **トピック** があり、同じ行の変更は順序が保たれます。
+3. **sink コネクタ** が、変更を Aurora DSQL に適用します。これも MSK Connect 上で動作します。
 
----
+書き込みの競合 (`SQLSTATE 40001`) が起きた **トランザクション** は、sink が再試行します。Aurora DSQL が恒久的に拒否する行は、**dead letter** になります。dead letter は CDC ステップで確認できます ([§4.5](#dlq-を調べる))。
+
+### ツールがソースに書き込むもの
+
+ソースは読み取り専用のままです。例外は次の 2 つです。
+
+- **PostgreSQL:** ツールは、論理レプリケーションスロットと、移行対象のテーブルだけを含む publication を作成します。どちらも、CDC インフラを削除すると、ツールが削除します。
+- **`gtid_mode=ON` でない MySQL:** Full load + CDC の実行では、開始位置を記録した直後に `FLUSH BINARY LOGS` を 1 回実行します ([§3.5](03-full-load.md#35-ウォーターマーク--cdc-への橋渡し))。
 
 ## 4.2 CDC は *スキーマ* ではなく *データ* を複製する — 重要
 
-CDC は **行レベルのデータ変更** (insert / update / delete) を複製し、SQL 文や **DDL** は複製しません: ソースの `ALTER TABLE`、`CREATE`、`DROP` は **伝播されず**、Aurora DSQL のスキーマは **Schema Conversion** が作ったままです。
+CDC が複製するのは行の変更で、DDL ではありません。ソースの `ALTER TABLE`、`CREATE`、`DROP` は、Aurora DSQL に届きません。CDC の実行中にソースのスキーマを変更した場合は、対応する変更を Aurora DSQL に自分で適用してください。
 
-**CDC の実行中にソースのスキーマを変更する場合** は、対応する変更を Aurora DSQL に自分で行ってください (追加または名前変更された列は、ドリフトバナーの **Fix target schema…** が行います)。ただし Schema Conversion では行いません: CDC のストリーミング中は **Replace** を含めて Apply がブロックされます (Replace はテーブルとロード済みの行をまとめて削除し、その行は **Drop & reload** でしか戻せません)。ソースより先に Aurora DSQL へ NULL を許可する列を追加するのは安全です。
+両方の定義が一致するまで、Aurora DSQL が受け取れない行は dead letter になります。この行が再試行されることはありません。該当するテーブルがある間、Cut over はロックされたままです。ロックを解除するには、そのテーブルの最後の dead letter より後に開始した CHECKSUM に合格する必要があります ([§5.5](05-validation.md#55-cdc-の-dead-letter-と切り替え))。
 
-ターゲットが一致するまでの間、ターゲットが受け取れない行は **DLQ** に **デッドレター** されて再試行されず、そのようなテーブルが最後のデッドレターレコード以降に CHECKSUM を通過するまで Cut over はロックされたままです ([§5.5](05-validation.md#55-cdc-のデッドレターとカットオーバー))。デッドレターをまったく出さない変更もあります: 下の [デッドレターにならない変更](#デッドレターにならない変更-ソーススキーマの再確認) を参照してください。
+> [!TIP]
+> NULL を許容する列を追加するときは、ソースに追加する **前に** Aurora DSQL に追加してください。この順序なら安全で、dead letter は発生しません。
+
+**ソースのスキーマ変更に対処するには**
+
+1. CDC ステップで、**Source schema change detected** バナー、または **Source schema changed on N captured table(s)** の通知を読みます。各行に、テーブルと変更の内容が表示されます。
+2. Aurora DSQL でテーブルの定義を修復します。
+   - **列の追加または名前変更:** **Fix target schema…** を選択し、文を確認してから **Apply N statement(s)** を選択します。その後、Validation がこの列を比較できるように、Step 1 (Evaluation) を再実行します。
+   - **それ以外の変更:** 先に Step 1 を再実行します。次に、修復が必要かどうかと、その方法を [後述の表](#cdc-中のソーススキーマドリフトの検出と対処) で確認します。テーブルの作り直しや列の削除が必要な場合は、手順 3 で CDC を停止するまで待ちます。
+3. テーブルの行を最新の状態にします。すでに取り分けられた行は、後から適用されることはありません。
+   - **Full load + CDC:** 下の **CDC を停止してテーブルをロードし直すには** に従います。
+   - **CDC only:** [行を手作業で修正します](#cdc-only-でテーブルを修復する)。
+4. 赤い通知がまだ表示されている場合は、**Check again** を選択します。
+5. テーブルを CHECKSUM で検証します。
+
+手順 2 の代わりに、ソースの変更を元に戻すこともできます。
+
+**CDC を停止してテーブルをロードし直すには** (Full load + CDC)
+
+1. Stream lag が `caught up` になるまで待ち、**Stop CDC** を選択します。CDC の停止中は、移行対象のテーブルに DDL を実行しないでください。
+2. テーブルの作り直しや列の削除が必要な場合は、ここで行います。
+3. **Drop & reload** でテーブルをロードし直します。
+4. **Start CDC** を選択します。
+
+> [!WARNING]
+> CDC がストリーミングしている間は、修復に Schema Conversion を使わないでください。Apply は **Replace** も含めてブロックされます。Replace はテーブルをロード済みの行ごと削除します。行を戻せるのは **Drop & reload** だけです。
 
 ### CDC 中のソーススキーマドリフトの検出と対処
 
-ソースの `ALTER` を自分で気づく必要はありません。デッドレターされたレコードがソースの形状変更を示すと、CDC ステップに **「ソーススキーマ変更を検出」** バナーが表示されます。Aurora DSQL には `ALTER COLUMN … TYPE` も `SET NOT NULL` もなく、主キーをその場で変更することもできないため、下の各行は Aurora DSQL がサポートする修復方法を示します。ツールはターゲットのデータを自動で削除したり書き換えたりしません。
+dead letter からソースの構造の変更がわかると、CDC ステップに **Source schema change detected** バナーが表示されます。ツールが自分の判断でターゲットのデータを削除したり書き換えたりすることはありません。
 
-| バナーの行 | SQLSTATE | よくある原因 | Aurora DSQL での修復 |
-|---|---|---|---|
-| column added or renamed at the source | `42703` | `ADD COLUMN` / `RENAME COLUMN` | **Fix target schema…** (下記) |
-| a NOT NULL column got no value（再確認が裏付けると "column dropped at the source"） | `23502`、列が送られていない | `DROP COLUMN`、除外された列、または PostgreSQL で大きな（TOAST された）値を変更しなかった更新 | 削除された列なら **Drop & reload** の前に `DROP COLUMN`（その列がある間 Drop & reload は拒否されます。主キー列は削除できません）、それ以外は `ALTER COLUMN … DROP NOT NULL` |
-| a NULL sent for a NOT NULL column（裏付けられると "NULL rule changed at the source"） | `23502`、NULL が送られた | ソース列が NULL を許容するようになった | `ALTER COLUMN … DROP NOT NULL`（値は保たれます。NOT NULL に戻すことはできません） |
-| column type changed at the source | `42804`（削除では `42883`） | 互換性のない型変更 | 作り直し: **Replace** + **Drop & reload** |
-| a value its Aurora DSQL column cannot hold exactly | `22001`、`22003`、および sink の拒否 | 広げられたソースの型、または Schema Conversion で選んだより狭い型 | 同じ作り直し |
-| a CHECK constraint rejected the row | `23514` | MySQL の `ENUM` や PostgreSQL の enum に追加された値（どちらも `text` + `CHECK` に移植されます） | 理由に記された名前で `DROP CONSTRAINT` の後 `ADD CONSTRAINT … CHECK (…) NOT VALID`、トランザクションごとに 1 文 |
-| the change records' key no longer matches the Aurora DSQL primary key（赤: すべての insert と update が失われる） | `42P10` | ソースの主キーが変更された、またはテーブルが別のキーで再適用された | キーを戻すか作り直し（Step 1 を再実行、**Replace**、**Drop & reload**。キーを付け替えるテーブルは **Delete CDC infrastructure** と新しいデプロイも必要） |
+バナーのコードを、次の表で探してください。
 
-**CDC only** には再ロード元の Full Load ステップがありません: 表で **Drop & reload** とある箇所は、Aurora DSQL 上でテーブルを手作業で直し、その間に脇へ置かれた行を修正するか (型の変更なら新しい型の列を追加して値をコピーし、古い列を削除して新しい列の名前を変更します。トランザクションあたり最大 3,000 行)、**Start over** を使ってください。
+| バナーの行 | コード | Aurora DSQL での対処 |
+|---|---|---|
+| *Column added or renamed at the source* (列の追加または名前変更) | `42703` | [**Fix target schema…**](#fix-target-schema) を選択します。 |
+| *A NOT NULL column got no value* (NOT NULL の列に値が来ない) | `23502` | [列、または列の `NOT NULL` を削除します](#not-null-の列に値がない場合)。 |
+| *A NULL sent for a NOT NULL column* (NOT NULL の列に NULL が来た) | `23502` | [列の `NOT NULL` を削除します](#not-null-の列に値がない場合)。 |
+| *Column type changed at the source* (列の型の変更) | `42804` (削除では `42883`) | [テーブルを作り直します](#テーブルを作り直す)。 |
+| *A value does not fit its column* (値が列に収まらない) | `22001`、`22003`、または sink による拒否 | [値を保持できる型](#列が保持できない値) でテーブルを作り直します。 |
+| *A CHECK constraint rejected the row* (CHECK 制約による拒否) | `23514` | [`CHECK` を置き換えます](#enum-に値が追加された場合)。 |
+| *The key no longer matches the Aurora DSQL primary key* (キーの不一致) | `42P10` | [キーを元に戻すか、テーブルを作り直します](#主キーが変わった場合)。 |
 
-**Fix target schema…** (追加または名前変更された列用) は、正確な文を示し、承認したときだけ適用します (トランザクションごとに 1 DDL)。その後、そのテーブルの CDC は再開します。
+#### テーブルを作り直す
 
-- **新しい列** は追加されます (NULL 許容、デフォルトなし)。**名前変更された列** は、名前変更に見えるときに値を保ったまま名前が変更されます (たとえば Step 1 のインベントリの同じ位置に同じ型で古い名前がある、または大文字小文字だけ異なる場合)。それ以外は追加列として提示され、ソースにもうない Aurora DSQL の列を示す警告が付きます。ダイアログの推測が違っていたらキャンセルして手作業で直してください。
-- **追加しないもの:** **生成** 列、Aurora DSQL が保持できない型 (手作業で追加する方法をダイアログが示します)、除外設定で外している列 ([§13.8](13-excluding-tables-and-columns.md#138-cdc-キャプチャリスト)): キャプチャリストが変わるまでその行はデッドレターされ続けます。**ENUM** 列は `CHECK` なしの `text` として追加され、警告にその `CHECK` を追加する文が示されます。
-- **名前変更・削除・変更された主キーまたは CDC キーの列** には手を付けません: CDC はそのキーで行を書き込み、Aurora DSQL は主キーをその場で変更できないため、ダイアログは代わりに作り直す手順 (上の表の最後の行) を示します。
+次の変更は、Aurora DSQL ではその場で行えません。テーブルを作り直してください。
 
-**すでに脇へ置かれた行をバックフィルするには:**
+- 列の型の変更。
+- 主キーの変更。
+- 列を `NOT NULL` にする変更。
 
-- **Full Load + CDC:** Step 1 (Evaluation) を再実行 → Stop CDC → **Drop & reload** でテーブルをリロード (Schema Conversion でその DDL を編集していなければ、新しいキー・型・NULL 規則・ENUM の値で作り直されます) → Start CDC → Validation で再確認します (そのテーブルは CHECKSUM が自動です)。
-- **CDC only:** Aurora DSQL 上で行を手作業で修正する (トランザクションあたり最大 3,000 行) か、**Start over** を使います。デッドレターキューのカードは各レコードの主キーを示しますが、キーの値は整数か UUID のときだけ表示する（それ以外は伏せる）ため、キーの値が伏せられるテーブルには Start over を使ってください。
+**テーブルを作り直すには** (Full load + CDC)
 
-存在しなくなったターゲットテーブル (`42P01`)、一意キーの競合 (`23505`)、sink がバインドできない値 (`07006`) もバナーの行になり (*Stop CDC and reload these tables*、**CDC only** では *Stop CDC and repair these tables*)、修復は同じです。まずターゲットにテーブルがあることを確認してください (なければ Schema Conversion で再適用)。ターゲットで削除されたテーブルは、削除前に適用されたすべての行も失っており、どのデッドレターもそれらの行を挙げないため、そのテーブルには Start over を使ってください。`23505` の行は一意インデックスの名前と、起こり得る原因を示します (§4.4 と §4.6 を参照)。ソースがその `UNIQUE` インデックスを削除または緩和した場合 (CDC はこれを複製しません) は、Aurora DSQL でも削除してください。
+1. Stream lag が `caught up` になるまで待ち、**Stop CDC** を選択します。
+2. Schema Conversion で新しい定義を確認し、**Replace** で適用します。
+3. **Drop & reload** でテーブルをロードします。
+4. **Start CDC** を選択します。
 
-そのほかのデッドレターは専用のバナーの行にならず、デッドレターキューのカードにだけ表示され、SQLSTATE があればそれも表示されます:
+CDC only の場合は、[CDC only でテーブルを修復する](#cdc-only-でテーブルを修復する) を参照してください。
 
-- Aurora DSQL には大きすぎる値 ([§4.5](#45-値ごとの-1-mib-上限および-dlq));
-- sink が変換できない値。たとえば PostgreSQL の `timetz[]`、`bytea[]`、または制約のない `numeric[]` 列。Evaluation はこのような列を事前に示します (`CDC_UNCARRYABLE_COLUMN`。代わりに NULL で届く列も併せて: `interval[]`、`money[]`、`tsvector`、そして pgvector の `vector` のようなほとんどの拡張機能の型; [§6.2](06-limitations.md#62-移行プロセスの制限));
-- ソースの主キーが削除された後のキーのない変更レコード (MySQL または PostgreSQL): ソーススキーマの再確認が "primary key changed at the source" として報告します;
-- そのほかのすべての拒否 (たとえば `22P02`、`22007`/`22008`、`22021`、`23503`、`54000`)。
+#### NOT NULL の列に値がない場合
 
-テーブルにソース DDL を実行した後は、そのテーブルを CHECKSUM で検証してください。
+コードは `23502` です。対処は原因によって異なります。
 
-**列が正確に保持できない値** (MySQL・PostgreSQL ソース) は書き込まずに拒否します。sink は各数値を Aurora DSQL の列と照合するため、`boolean` 列に 0 または 1 以外の数値を `true`/`false` として黙って保存したり (MySQL の `TINYINT(1)` はソースの `ALTER` がまったくなくても 127 まで保持できます)、より少ない小数桁や整数に丸めたりすることはありません。その行はデッドレターになり、CDC ステップにはテーブルと列を示す **「Rows set aside: a value does not fit its Aurora DSQL column」** バナーが表示されます (値は決して記されません)。Aurora DSQL 自体も、`varchar`/`char` 列より長い文字列 (`22001`) や、整数・`numeric` 列の範囲を超える数値 (`22003`) を拒否し、そうした行にも同じバナーの行が示されます。バージョン 0.1.600 以降がデプロイした CDC インフラ (シンクプラグイン v59) では、その行に列とその型も示されます。バージョン 0.1.602 以降 (シンクプラグイン v60) では、数値か文字列かを問わず、その行で値を保持できない列がすべて (最大 6 列) 示されます。確認されず、引き続き丸められるもの: `numeric` 列に入る `FLOAT`/`DOUBLE` の値と、精度を指定せずに宣言された PostgreSQL の `numeric` (Schema Conversion が警告するとおり `numeric(18,6)` で保存されます)。Aurora DSQL は列の型をその場で変更できないため、値を保持できる型でテーブルを作り直してください (たとえば `TINYINT(1)` は `smallint` で **Replace** してから **Drop & reload**。**CDC only**: バナーの表の下の説明を参照)。
+| 原因 | Aurora DSQL での対処 |
+|---|---|
+| ソースで列が削除された | `DROP COLUMN` を実行してから、**Drop & reload** を行います。 |
+| 除外設定によって列が送られない | `ALTER COLUMN … DROP NOT NULL` を実行します。 |
+| PostgreSQL: 大きな値を変更しない更新だった | `ALTER COLUMN … DROP NOT NULL` を実行します。 |
+| ソースの列が NULL を許容するようになった | `ALTER COLUMN … DROP NOT NULL` を実行します。 |
 
-**ソースの `TRUNCATE`** (MySQL・PostgreSQL ソース) は複製されません。Aurora DSQL には `TRUNCATE` 文がなく、そのイベントは削除する行を示さないためです。代わりに sink はそのイベントをデッドレターにし (TRUNCATE されたテーブルごとに 1 件)、CDC ステップにはテーブル名を示す **「Source TRUNCATE was not replicated」** バナーが表示され、そのテーブルへのその後の変更はストリーミングされ続け、ターゲットにはソースが削除した行が残ります (Validation が extra 行として報告します)。復旧方法:
+- `NOT NULL` は、後から付け直せません。
+- 列が削除された場合は、ロードし直す前に `DROP COLUMN` を実行してください。ターゲットにその列が残っている間、**Drop & reload** は実行を拒否します。
+- 主キーの列は削除できません。代わりにテーブルを作り直してください。
 
-- **Full Load + CDC:** Stop CDC → Full Load ステップで **Drop & reload** によりテーブルをリロード（CDC の停止中にのみ表示されます。**Append** は欠けている行を追加するだけなので、余分な行は削除できません）→ Start CDC → Validation でそのテーブルを再確認します。
-- **CDC only:** リロード元の Full Load ステップはありません。Stop CDC → Aurora DSQL のテーブルから、ソースにもう存在しない行をトランザクションあたり最大 3,000 行ずつ自分で削除 → Start CDC → Validation でそのテーブルを再確認します。単一列の整数キーのテーブルなら、Validation の **Reconcile every record** が余分な行の数を数え、そのキーの一部を表示します。
+#### enum に値が追加された場合
 
-ワークロードが定期的に TRUNCATE するテーブル (ステージングやキューのテーブルなど) は TRUNCATE のたびにこの状態になるため、Aurora DSQL でそのデータが不要なら移行対象から外してください。パーティションの保守 (MySQL の `TRUNCATE PARTITION` や `DROP PARTITION`、PostgreSQL でのパーティションの drop・detach・truncate、行を持つパーティションの attach) は変更イベントなしに行を変えるため、CDC は何も報告せず、余分な (または欠けた) 行は Validation でしか確認できません。そのようなテーブルも同じ方法で修復するか、カットオーバーまでパーティションの保守を止めてください。
+MySQL の `ENUM` と PostgreSQL の enum は、どちらも `CHECK` 付きの `text` として格納されます。ソースで値が追加されると、`CHECK` がその値を拒否します (`23514`)。新しい値を含む `CHECK` に置き換えてください。制約の名前はバナーに表示されます。
 
-**ドリフト中の遅延。** ターゲットに列・テーブル・スキーマがない、キーが変わった、列の型が変わった、`NOT NULL` 列に値が来ない、または生成列に値が送られたという理由で Aurora DSQL がテーブルの行を拒否すると、シンクはそのテーブルの以後の変更だけを 1 トランザクション 1 行で適用し、他のテーブルはバッチ適用を続けます。他のテーブルも同じシンクを共有しているため、修復の間は stream lag が増えることがあります。修復すると、そのテーブルの INSERT または UPDATE が 1 件適用された時点、または最後の拒否から 60 秒後にバッチ適用に戻ります。値単位の拒否(一意制約・`CHECK` 違反、長すぎる値や範囲外の値、バインドできない値)ではテーブルは 1 行ずつの適用に切り替わりません。そのような行を含む変更バッチは、他のテーブルの行も含めて引き続き 1 トランザクション 1 行で再適用されます。
+たとえば `refunded` を許可するには、次の文を 1 つずつ別のトランザクションで実行します。
 
-### デッドレターにならない変更: ソーススキーマの再確認
+```sql
+ALTER TABLE orders DROP CONSTRAINT orders_status_check;
+ALTER TABLE orders ADD CONSTRAINT orders_status_check
+  CHECK (status IN ('new', 'paid', 'refunded')) NOT VALID;
+```
 
-ソースの DDL の中には、Aurora DSQL が 1 行も拒否しないまま CDC が書き込む値を変えるものがあり、デッドレターもバナーも現れません:
+#### 主キーが変わった場合
 
-- ターゲットの列が nullable か DEFAULT を持つ **列の削除**: 新しい行には NULL か DEFAULT が入り、更新された行は古い値のままになります;
-- ターゲットがすべての値をそのまま受け入れる **型の変更**(より広い `VARCHAR` や整数型)、または `numeric(p,s)` ターゲットで `FLOAT`/`DOUBLE` に変更された列(例: `DECIMAL(10,2)` → `DOUBLE`): このケースは確認しないため、値はデッドレターなしに丸められます(それ以外の丸められる値や `true`/`false` として保存される値はデッドレターになります。[上記参照](#cdc-中のソーススキーマドリフトの検出と対処));
-- **テーブルの削除・名前変更**(または別スキーマへの移動): CDC はデプロイ時の名前でテーブルをキャプチャするため、ターゲットのテーブルは変化しなくなります(MySQL では同じ名前で作り直したテーブルがそのまま流れ込み、PostgreSQL では名前変更後、コネクタが再起動するまでの間だけ古いターゲットに変更が届きます);
-- PostgreSQL で、CDC が変換できない型(たとえば `interval[]` や `money[]`)の **列の追加**、または **生成列**: その値はまったく届きません;
-- **NULL ルール** の変更、または **主キー** の変更。
+コードは `42P10` です。ソースの主キーが変わったか、別のキーでテーブルを適用し直したことが原因です。修復するまで、そのテーブルの挿入と更新はすべて dead letter になります。
 
-そのため CDC の実行中、ツールはソース上のキャプチャ対象テーブルの定義を読み直し(読み取り専用でテーブルのデータは読みません。CDC モニター・Validation・Cut over が開いている間、最大 5 分に 1 回)、移行の基準である Step 1(Evaluation)のインベントリと比較します: 各テーブルがまだ存在するか、列名(大文字小文字まで正確に)、型、NULL ルール、主キー。除外した列、CDC がキャプチャしない生成列、デフォルト・コメント・照合順序・インデックスは比較せず、**Fix target schema…** で追加した列は定義の一部とみなします(名前を変更した列はみなしません: Step 1 を再実行するまで、再確認は名前変更を報告し続け、Cut over を保留します)。差異は CDC ステップに表示され([§4.6](#ソーススキーマの再確認))、ソースが再び Step 1 のインベントリと一致し、その後テーブルが CHECKSUM で一致するまで、そのテーブルの Cut over を保留します([§5.7](05-validation.md#57-ソーススキーマの変更とカットオーバー))。
+- **Full load + CDC:** [テーブルを作り直す](#テーブルを作り直す) か、キーを元に戻してテーブルをロードし直します。**リキーされたテーブル** を作り直す場合は、Start CDC の前に **Delete CDC infrastructure** と再デプロイも必要です。
+- **CDC only:** **Start over** を使うか、キーを元に戻して [行を手作業で修正します](#cdc-only-でテーブルを修復する)。
 
----
+#### Fix target schema
 
-## 4.3 ギャップのない Full Load → CDC ハンドオフ
+**Fix target schema…** は、実行する文をそのまま表示し、承認したときだけ実行します。実行すると、そのテーブルの CDC が再開します。
 
-これは、バルクロードとストリームの間で **変更の取りこぼしも重複もない** ように設計された部分です。
+- **新しい列** は、NULL を許容し、DEFAULT を持たない列として追加されます。**ENUM** の列は、`CHECK` のない `text` として追加されます。`CHECK` を追加する文は、ダイアログの警告に表示されます。
+- **名前が変わった列** は、変更が名前変更と判断できる場合に、値を保ったまま名前が変更されます。たとえば、Step 1 のインベントリの同じ位置に、同じ型で古い名前の列がある場合です。
+- **ツールが名前変更と判断できない場合** は、新しい列として提示され、古い列についての警告が付きます。ダイアログの推測が間違っている場合は、キャンセルして手作業で変更してください。
+
+ダイアログは次の列を追加しません。代わりに、どうすればよいかを表示します。
+
+- 生成列。
+- Aurora DSQL が保持できない型の列。
+- 除外設定の対象になっている列 ([§13.8](13-excluding-tables-and-columns.md#138-cdc-キャプチャリスト))。キャプチャリストを変更するまで、この列を含む行は dead letter になります。
+
+**主キーまたは CDC キーの列** の名前変更、削除、変更にも、ダイアログは手を加えません。テーブルを作り直す手順を表示します。
+
+#### CDC only でテーブルを修復する
+
+CDC only には、ロードし直すための Full Load ステップがありません。この章で **Drop & reload** と書かれている箇所では、代わりに次のどちらかを行ってください。
+
+- Aurora DSQL で **テーブルを手作業で修正します**。1 トランザクションあたり最大 3,000 行です。
+- **Start over** で、テーブルをもう一度移行します。
+
+**該当する行を見つけるには、** dead-letter queue のカードを使います。各レコードの主キーが表示されます。ただし、キーの値が表示されるのは、整数か UUID の場合だけです。キーの値が表示されないテーブルでは、Start over を使ってください。
+
+**列の型を手作業で変更するには**
+
+1. 新しい型の列を追加します。
+2. 値を新しい列にコピーします。
+3. 古い列を削除します。
+4. 新しい列の名前を変更します。
+
+#### バナーに表示されるそのほかの拒否
+
+バナーには、次の表の拒否も表示されます。バナーの行の下に表示される通知は、移行タイプによって異なります。
+
+- **Full load + CDC:** *Stop CDC and reload these tables*
+- **CDC only:** *Stop CDC and repair these tables*
+
+| 拒否の内容 | 対処 |
+|---|---|
+| ターゲットのテーブルが存在しない (`42P01`) | Schema Conversion でテーブルを適用し直し、ロードし直します。CDC only では **Start over** を使います。 |
+| 一意キーの競合 (`23505`) | テーブルをロードし直すか、修復します。バナーの行に示された一意インデックスがソースで削除されている場合は、Aurora DSQL でも削除します ([§4.4](#主キー以外の一意インデックス))。 |
+| sink が送れない値 (`07006`) | テーブルをロードし直すか、修復します。 |
+
+CDC only でテーブルがなくなった場合に **Start over** が必要なのは、削除の前に適用された行も失われているためです。それらの行は、どの dead letter にも記録されていません。
+
+#### バナーに表示されない dead letter
+
+次の dead letter は、dead-letter queue のカードだけに表示されます。
+
+- Aurora DSQL には大きすぎる値 ([§4.5](#45-値ごとの-1-mib-上限および-dlq))。
+- sink が変換できない値。PostgreSQL の `timetz[]`、`bytea[]`、精度を指定していない `numeric[]` の列がその例です。
+- MySQL または PostgreSQL で、ソースの主キーが削除された後に届いた、キーのない変更。ソーススキーマの再確認が "primary key changed at the source" として報告します。
+- そのほかの拒否。たとえば `22P02`、`22007`、`22008`、`22021`、`23503`、`54000` です。
+
+CDC が複製できない列は、Evaluation が事前に `CDC_UNCARRYABLE_COLUMN` として示します。`interval[]`、`money[]`、`tsvector`、pgvector の `vector` など、NULL として届く列も示します ([§6.2](06-limitations.md#62-移行プロセスの制限))。
+
+#### 列が保持できない値
+
+後述する 2 つの場合を除き、CDC が値を丸めたり変えたりして列に収めることはありません。その行を dead letter にし、**Rows set aside: a value does not fit its Aurora DSQL column** バナーにテーブルと列を表示します。
+
+よくあるのは次の場合です。
+
+- **`boolean` の列に来た、0 と 1 以外の数値。** MySQL の `TINYINT(1)` は、ソースで `ALTER` を実行していなくても、このような数値を保持できます。
+- **小数点以下の桁数が、列で保持できる桁数より多い数値。**
+- **長すぎる文字列** (`22001`)、または **範囲外の数値** (`22003`)。
+
+ソースの型が広げられた場合や、Schema Conversion で狭い型を選んだ場合にも起こります。
+
+**対処:** 値を保持できる型で [テーブルを作り直します](#テーブルを作り直す)。たとえば `TINYINT(1)` には `smallint` を使います。
+
+> [!NOTE]
+> 次の 2 つの場合は、dead letter にならずに丸められます。
+>
+> - `numeric` の列に入る `FLOAT` または `DOUBLE` の値。
+> - 精度を指定せずに宣言した PostgreSQL の `numeric`。`numeric(18,6)` として格納されます。
+
+バナーの行には、該当する列が最大 6 つ表示されます。バージョン 0.1.600 より前 (sink プラグイン v59 より前) にデプロイした CDC インフラでは、`22001` と `22003` の列名は表示されません。
+
+#### ソースの TRUNCATE
+
+`TRUNCATE` は複製されません。そのため、ソースで削除した行がターゲットに残ります。`TRUNCATE` は dead letter になり、CDC ステップに **Source TRUNCATE was not replicated** と表示されます。その後の変更は引き続きストリーミングされます。ただし、そのテーブルが CHECKSUM に合格するまで、Cut over はロックされたままです。
+
+**TRUNCATE したテーブルを修復するには**
+
+1. **Stop CDC** を選択します。
+2. 余分な行を取り除きます。
+   - **Full load + CDC:** **Drop & reload** でテーブルをロードし直します。**Append** では行を取り除けません。
+   - **CDC only:** ソースにもう存在しない行を削除します。1 トランザクションあたり最大 3,000 行です。
+3. **Start CDC** を選択し、テーブルを CHECKSUM で検証します。
+
+単一列の整数キーを持つテーブルでは、Validation の **Reconcile every record** で余分な行を見つけられます。余分な行の数と、キーのサンプルが表示されます。
+
+ステージングテーブルのように、アプリケーションが定期的に TRUNCATE するテーブルで、データが不要な場合は、移行の対象から外してください。
+
+#### パーティションのメンテナンス
+
+**パーティションのメンテナンスは、切り替えまで止めてください。** パーティションを操作する文の中には、変更イベントを残さずに行を変えるものがあります。CDC は何も報告しません。余分な行や不足している行は、Validation でしか確認できません。
+
+- **MySQL:** `TRUNCATE PARTITION` と `DROP PARTITION`。
+- **PostgreSQL:** パーティションの削除、デタッチ、truncate。すでに行があるパーティションのアタッチも該当します。
+
+このような文をすでに実行した場合は、`TRUNCATE` と同じ手順でテーブルを修復してください。
+
+#### 定義が一致しない間は適用が遅くなる
+
+テーブルの定義が一致しない間、sink はそのテーブルの変更を 1 トランザクションに 1 行ずつ適用します。そのため、ほかのテーブルも含めて Stream lag が増えることがあります。次の場合に起こります。
+
+- 列またはテーブルがない。
+- キーまたは型が変わった。
+- `NOT NULL` の列に値がない。
+- 生成列に値が送られた。
+
+修復すると、バッチでの適用に戻ります。戻るまでの時間は、最後の拒否から最長 60 秒です。一意制約や `CHECK` の違反のように値が拒否された場合は、その値を含むバッチだけが遅くなります。
+
+### dead letter にならない変更: ソーススキーマの再確認
+
+ソースの変更の中には、拒否が起きないものがあります。この場合、dead letter もバナーも表示されません。
+
+| ソースの変更 | Aurora DSQL への影響 |
+|---|---|
+| 列の削除 (ターゲットの列が NULL を許容するか、DEFAULT を持つ場合) | 新しい行には NULL または DEFAULT が入ります。更新された行には古い値が残ります。 |
+| より広い `VARCHAR` や整数型への変更 (ターゲットが引き続き受け入れる場合) | 値はそのまま保たれます。 |
+| `FLOAT` または `DOUBLE` への変更 (ターゲットが `numeric(p,s)` の場合) | 値が丸められます。 |
+| テーブルの削除、名前変更、別のスキーマへの移動 | ターゲットのテーブルが更新されなくなります。 |
+| PostgreSQL: 生成列、または `interval[]` のように CDC が変換できない型の列 | その列の値は届きません。 |
+| NULL の可否、または主キーの変更 | まだ行が拒否されていなくても、定義が異なっています。 |
+
+このような変更を見つけるため、ツールはキャプチャ対象のテーブルの定義をソースから読み直し、Step 1 (Evaluation) のインベントリと比較します。
+
+- **タイミング:** 多くても 5 分に 1 回です。CDC モニター、Validation、Cut over のいずれかを開いている間だけ行います。テーブルのデータは読みません。
+- **比較するもの:** テーブルの有無、列名、型、NULL の可否、主キーです。
+- **比較しないもの:** 除外した列、CDC がキャプチャしない生成列、既定値、コメント、照合順序、インデックスです。
+
+違いがあると、CDC ステップに表示され ([§4.6](#ソーススキーマの再確認))、そのテーブルが原因で Cut over が保留されます。保留を解除するには、[変更に対処](#42-cdc-は-スキーマ-ではなく-データ-を複製する--重要) してから、CHECKSUM に合格してください ([§5.7](05-validation.md#57-ソーススキーマの変更と切り替え))。
+
+> [!NOTE]
+> **Fix target schema…** が追加した列は、定義の一部として扱われます。名前を変更した列は、定義の一部として扱われません。名前変更の後は、Step 1 を再実行してください。
+
+#### 名前変更または削除されたテーブル
+
+CDC がキャプチャするのは、デプロイしたときのテーブル名です。そのため、このようなテーブルをその場で修復することはできません。次のどちらかを選んでください。
+
+- **名前を変更した場合:** ソースで元の名前に戻すか、**Start over** で新しい名前のテーブルとして移行します。
+- **意図して削除した場合:** Step 1 を再実行します。その後、Cut over で、削除を了承するかどうかの確認を求められます。
+
+その後の変更の扱いは、エンジンによって異なります。
+
+- **MySQL:** 古い名前でテーブルを作り直すと、その変更は同じターゲットのテーブルに流れ込みます。
+- **PostgreSQL:** 名前を変更したテーブルの変更が古いターゲットに届くのは、コネクタが再起動するまでです。
+
+## 4.3 Full Load から CDC へのギャップのない引き継ぎ
+
+**Full load + CDC** では、Full Load が行をコピーし、CDC が Full Load の開始以降のすべての変更を適用します。変更が漏れることも、重複することもありません。
 
 ### 仕組み
 
-1. **Full Load がスナップショット時点でウォーターマークを記録します。** MySQL は binlog の file:position、GTID セットとソースの `gtid_mode`、PostgreSQL は論理レプリケーションスロットを作成したときに返される WAL LSN で、スロット名・publication 名とともに記録されます ([第 3 章 §3.5](03-full-load.md#35-ウォーターマーク--cdc-への橋渡し))。
-2. **Start CDC はまさにそのウォーターマークから再開します。** スナップショット後の最初の変更から始まり — 「今」からでもなく、行を再読み込みすることもありません。MySQL ではツールが connector の開始オフセットに file:position と GTID セットをシードし (`gtid_mode=ON` では Debezium はまさにその GTID セットの次から開始します)、使えない開始位置は拒否します ([第 6 章](06-limitations.md))。PostgreSQL では、Full Load の整合点で作成されたスロットがそのままウォーターマークなので、何もシードされません。
-3. **sink はすべての変更を PK で冪等に適用します。** そのため、オーバーラップやリトライがあっても重複は生じません。
+1. **Full Load が、開始時にウォーターマークを記録します** ([§3.5](03-full-load.md#35-ウォーターマーク--cdc-への橋渡し))。
+   - **MySQL:** binlog の `file:position`、GTID セット、ソースの `gtid_mode`。
+   - **PostgreSQL:** Full Load が作成するレプリケーションスロットの位置。
+2. **CDC が、そのウォーターマークから始まります。** 読み取るのはそれより後の変更だけで、行をもう一度読むことはありません。
+3. **すべての変更は、主キーで適用されます。** 同じ変更が 2 回届いても、結果は 1 行のままです。
 
-Manual の開始位置は、binlog file:position とともに保存された GTID セットをシードします。バージョン 0.1.565 以前が保存した Manual の開始位置は GTID セットなしで復元されるため、`gtid_mode=ON` のソースでは Start CDC の前に **Fetch current position** をもう一度行うか、ちょうどその位置で実行済みだった GTID セットを入力し直してください。
-
-> **これは `Full load + CDC` 実行についての説明です。** **Full load only** の後で CDC を開始しても無損失ですが、動作が異なります。**PostgreSQL** ではスロットを過去の位置に作成できないため、source connector が自前のスロットを作成し、**選択したすべてのテーブルを先に再スナップショット** します (ソースをもう一度読み込みます)。**MySQL** ではバイナリログが履歴を保持するため、再読み込みなしでウォーターマークから開始します — ただしストリーミングしたことのあるスタックでは Start CDC がより新しい開始位置を拒否するため、マイグレーションの種類を CDC only に切り替えてから、その CDC ステップで Delete CDC infrastructure して再デプロイし、Start CDC してください (Full load only には CDC ステップがありません。[第 3 章 §3.5](03-full-load.md#35-ウォーターマーク--cdc-への橋渡し))。どちらの場合も CDC はウォーターマークの後の変更しか運ばないため、その Full load only の実行が以前のロードがターゲットに残した行に append した場合は、先に **Drop & reload** で Re-run Full Load してください。`gtid_mode=ON` でないソースでは、MySQL のウォーターマークは処理中のコミットを待たずに記録された binlog の位置です: CDC が追いついたら CHECKSUM モードで検証するか、正確な開始位置が必要なら Full Load を Full load + CDC で再実行してください。選び方は [第 10 章 §10.1](10-conclusion.md) を参照してください。
+このウォーターマークが、**Automatic** の開始位置です。MySQL では、代わりに **Manual** の開始位置を選べます。
 
 ### CDC を開始する前に
 
-- **MySQL — binlog を維持してください。** ウォーターマーク位置の binlog が、CDC 開始時点でまだ存在している必要があります。Aurora MySQL はデフォルトで binlog を 24 時間しか保持せず、CDC スタックのデプロイだけで約 15〜20 分かかるため、**開始前に binlog の保持期間を延長してください** ([§1.6](01-setup.md#16-cdc-のためのソース準備))。すでに失われている場合は、**Drop & reload** で Full Load を再実行して新しいウォーターマークを取得します (ストリーミングしたことのあるスタックでは、Delete CDC infrastructure して再デプロイした後に)。
-- **PostgreSQL — スロットを健全に保ってください。** スロットは作成された時点から WAL を保持するため、前提条件は binlog の保持期間ではなく `wal_level=logical` です。スロットが遅れすぎる (`wal_status='lost'`) と Start CDC がブロックされます (下の「Start CDC がブロックされるとき」を参照)。
-- **Full Load を完了させてください。** Full Load が実行されている間、CDC ステップは *Start CDC waits for the Full Load to finish* を表示し、Start CDC は無効になります。逆に、CDC がストリーミングしている間は Full Load ステップは何も実行しません。先に Stop CDC してください。
-- **Full Load は append しましたか?** ターゲットに既にあった行を見つけた場合 (*already there*。たとえば既定の *Append* での再実行)、開始位置のカードが *Gapless only if this Full Load did not append* を示します。append はそれらの行をそのまま残し、CDC はウォーターマークの後の変更しか運ばないため、Start CDC の前に **Drop & reload** で Re-run Full Load してください (CDC only では、その実行の間はマイグレーションの種類を Full load + CDC に切り替えます)。この通知は Start をブロックせず、append しなかったコピーの後にも表示されることがあり、Drop & reload の後に消えます。Full Load のダイアログが事前に警告します (*CDC from this run's new start point needs 'Drop & reload' …*)。
-- **Full Load の後でテーブル集合を変更しますか?** [§13.7](13-excluding-tables-and-columns.md) を参照してください。
+**両方のエンジン**
+
+- **Full Load を完了させてください。** 完了するまで、CDC ステップには *Start CDC waits for the Full Load to finish* と表示されます。逆に、CDC がストリーミングしている間、Full Load ステップは何も実行しません。
+- **Full Load の後にテーブル集合を変更する場合** は、[§13.7](13-excluding-tables-and-columns.md) を参照してください。
+
+**MySQL: binlog を残してください。** CDC を開始するときに、ウォーターマークの位置の binlog が残っている必要があります。保持期間を設定していない場合、Aurora MySQL は通常 1 日以内に binlog を削除し、RDS for MySQL は binlog を保持しません。保持期間は Full Load の前に設定してください ([§1.6](01-setup.md#16-cdc-のためのソース準備))。
+
+binlog がすでにない場合は、**Re-run Full Load** を **Drop & reload** で実行し、新しいウォーターマークを記録します。ストリーミングしたことのあるスタックでは、先に CDC インフラを削除して再デプロイしてください。
+
+**PostgreSQL: スロットを監視してください。** ソースには `wal_level=logical` が必要です。スロットは CDC がまだ必要とする WAL を保持します。そのため、使われていないスロットがあると、ソースのディスクがいっぱいになることがあります。スロットが大きく遅れて `wal_status='lost'` になると、Start CDC はブロックされます。
+
+#### Full Load が Append で実行された場合
+
+**対処:** Start CDC の前に、**Re-run Full Load** を **Drop & reload** で実行します。CDC only の場合は、その実行の間だけ移行タイプを Full load + CDC に切り替えます。
+
+**理由:** 既定の *Append* は、ターゲットにすでにあった行をそのまま残します。その行がソースと違っていれば、違いも残ります。
+
+**画面の表示:**
+
+- Full Load のダイアログが事前に警告します。*CDC from this run's new start point needs 'Drop & reload' …* と表示されます。
+- その後、開始位置のカードに *Gapless only if this Full Load did not append* と表示されます。この通知は Start CDC をブロックしません。Append しなかったコピーの後にも表示されることがあります。Drop & reload の後に消えます。
+
+### CDC を開始する
+
+先にインフラをデプロイし、その後でコネクタを開始します。デプロイでは、MSK Serverless クラスター、VPC 内のネットワーク、コネクタのプラグイン、IAM ロールが作成されます。
+
+> [!IMPORTANT]
+> CDC インフラは、デプロイしてから削除するまで課金されます。CDC を停止している間も同じです。デプロイのダイアログに見積もりが表示されます。
+
+**CDC インフラをデプロイするには**
+
+1. Data Migration ステップで、CDC の前提条件チェックを実行します。
+2. チェックの下にある **CDC streaming infrastructure** を開くか、CDC ステップを開きます。Full load + CDC では、Full Load の実行中にもデプロイできます。
+3. VPC ID を入力し、ほかの値を確認します。
+4. **Deploy CDC infrastructure** を選択します。通知とコストを確認し、**Deploy** を選択します。通常は約 5 分かかります。この時点では、まだ何もストリーミングされません。
+
+**CDC を開始するには**
+
+1. Full Load が完了したら、CDC ステップを開きます。
+2. **CDC start point** カードで、**Automatic** のままにします。
+3. **Ready to start CDC** の下に表示されるテーブルを確認し、**Start CDC** を選択します。
+4. ダイアログで、赤い通知をすべて解消します。たとえば、この移行の外部キーがすでに Aurora DSQL にある場合は、**Remove foreign keys** を選択します。外部キーは Cut over で追加し直します。
+5. **Start CDC** を選択します。コネクタの開始には、通常約 5 分かかります。
+6. **Pipeline health** に両方のコネクタが実行中と表示されるまで待ち、その後は **Stream lag** を確認します ([§4.6](#46-cdc-進捗のモニタリング-マイグレーションモニター))。
+
+**Start の後にコネクタが 1 つしかない場合は、** **Retry CDC** を選択し、足りないコネクタを作成します。何度も失敗する場合は、**Clean up leftover connector** を選択してから、もう一度開始します。
+
+#### Manual の開始位置を使う (MySQL)
+
+手順 2 で **Manual** を選択します。次に **Fetch current position** を選択するか、位置を入力し、**Use this start point** を選択します。
+
+> [!NOTE]
+> バージョン 0.1.565 以前で保存した Manual の開始位置には、GTID セットが残っていません。`gtid_mode=ON` のソースでは、ちょうどその位置で実行済みだった GTID セットを入力してください。または、もう一度 **Fetch current position** を選択してください。この場合、開始位置は現在の位置に移ります。
+
+### Full load only の後に CDC を開始する
+
+Full load only で実行した後からでも、変更を失わずに CDC を開始できます。先に次の点を確認してください。
+
+- **以前のロードの行が残っているテーブルに Append した場合:** **Re-run Full Load** を **Drop & reload** で実行します。
+- **`gtid_mode=ON` でない MySQL:** ウォーターマークを記録した瞬間にコミット中だったトランザクションが、漏れることがあります。CDC が追いついたら、CHECKSUM モードで検証してください。正確な開始位置が必要な場合は、Full load + CDC として Full Load をもう一度実行します。
+
+Start CDC の動作は、エンジンによって異なります。
+
+- **PostgreSQL:** ソースコネクタが自分のスロットを作成し、**先に、選択したすべてのテーブルのスナップショットを取り直します**。そのため、ソースをもう一度読み取ります。過去の位置にスロットを作ることはできないためです。
+- **MySQL:** CDC はウォーターマークから始まります。もう一度読み取ることはありません。
+
+**MySQL で、ストリーミングしたことのあるスタックを使う場合、** Start CDC はより新しい開始位置を拒否します。次のようにしてください。
+
+1. 移行タイプを CDC only に変更します。
+2. CDC ステップで CDC インフラを削除し、もう一度デプロイします。
+3. CDC を開始します。
+
+移行タイプの選び方は、[§10.1](10-conclusion.md) を参照してください。
 
 ### 再開始
 
-**Stop CDC 後の再起動** は、最後に記録された位置から続き、記録されたスキーマ履歴を再生します。行は再読み込みしません。Stop CDC は sink をドレインせずにコネクタを削除するため、sink が適用していなかった変更は CDC トピックからしか Aurora DSQL に届きません。**再起動にギャップがないのは、トピックがその変更をまだ保持している間だけです** (MSK での保持期間で、Start CDC はこれを確認しません)。**Stop CDC** のダイアログと *Ready to resume CDC* のカードがこれを伝えます。
+**Stop CDC** は、2 つのコネクタを削除します。MSK、ネットワーク、記録済みの位置は残ります。そのため、次の Start はその位置から続きます。行をもう一度読むことはありません。
 
-| 状況 | Start CDC が行うこと | あなたが行うこと |
+**CDC を停止して再開始するには**
+
+1. CDC ステップで **Stop CDC** を選択し、確認します。
+2. テーブルの再ロードなど、CDC の停止が必要な作業を行います。
+3. カードに **Ready to resume CDC** と表示されたら、**Start CDC** を選択し、ダイアログでも **Start CDC** を選択します。
+
+> [!WARNING]
+> CDC を長く停止したままにしないでください。sink がまだ適用していない変更は、MSK のトピックにしかありません。そのため、変更が漏れずに再開始できるのは、トピックがその変更を保持している間だけです。MSK Serverless がトピックのデータを保持するのは、既定で 7 日間、パーティションあたり最大 250 GiB です。Start CDC はこの点を確認しません。
+
+次の点にも注意してください。
+
+- **PostgreSQL:** CDC の停止中も、スロットがソースに WAL を保持させます。ソースのディスク使用量が増えます。
+- **MySQL:** 再開始するときに、記録済みの位置の binlog が残っている必要があります。
+- **再開始を何度も行う場合:** 再開始のたびに MSK のパーティション容量が消費され、解放されません。回数が多くなると、CDC インフラの削除と再デプロイが必要になることがあります。
+
+#### 次の Start が行うこと
+
+Stop CDC の後、または CloudFormation が Start をロールバックした後、次の Start は記録済みの位置から続きます。PostgreSQL では、スロットの位置です。適用されていない変更をトピックが保持していれば、何もする必要はありません。
+
+次の状況では動作が異なります。
+
+| 状況 | Start CDC の動作 | 必要な操作 |
 |---|---|---|
-| Stop CDC 後の再起動、または CloudFormation がロールバックした Start の後 | 最後に記録された位置から続けます (PostgreSQL: スロットの位置)。スナップショットを完了しなかった source connector は、選択したすべてのテーブルをもう一度スナップショットします。 | トピックが未適用の変更をまだ保持している間は何もしません。保持期間が過ぎたら、Delete CDC infrastructure して再デプロイし、**Drop & reload** で Re-run Full Load してから Start CDC してください (CDC only: Delete CDC infrastructure して再デプロイし、Start CDC すると選択したすべてのテーブルをスナップショットします)。 |
-| ストリーミングしたことのあるスタックでの、より新しい開始位置 (Re-run Full Load またはより新しい Manual の位置) | 拒否します (*This CDC stack cannot start from a newer start point*): そのスタックのトピックにはどの sink も適用していない変更が残っている可能性があります。 | Delete CDC infrastructure して再デプロイ (新しい空のトピック) し、Re-run Full Load するか Manual の位置を設定してから Start CDC してください。 |
-| 新しい開始位置での最初の Start (MySQL) | まず、キャプチャ対象テーブルがその開始位置以降に変更されていないかをチェックし ([第 6 章](06-limitations.md))、行は再読み込みせずに、スキーマ履歴を現在のソーステーブルから再構築します。 | なし。 |
+| トピックの保持期間が過ぎた | 期限が切れた変更を、エラーなしで飛ばします。 | 下の手順で、新しいトピックに移します。 |
+| MySQL: ストリーミングしたことのあるスタックで、より新しい開始位置を使う | 拒否します。*This CDC stack cannot start from a newer start point* と表示されます。 | 下の手順で、新しいトピックに移します。 |
+| MySQL: 新しい開始位置での最初の Start | キャプチャ対象のテーブルが、その位置以降に変わっていないかを確認します ([第 6 章](06-limitations.md))。行をもう一度読むことはありません。 | なし。 |
+| PostgreSQL: ソースコネクタが最初のスナップショットを完了していない | 選択したすべてのテーブルのスナップショットを取り直します。 | なし。 |
+
+**新しいトピックに移すには**
+
+1. Manual の開始位置を使う場合と、MySQL で CDC only を使う場合は、先に [CDC を新しい開始位置に移す](06-limitations.md#cdc-を新しい開始位置に移す) を読みます。
+2. **Delete CDC infrastructure** を選択し、もう一度デプロイします。新しいスタックのトピックは空です。
+3. **Full load + CDC** では、**Re-run Full Load** を **Drop & reload** で実行します。**CDC only** では、この手順は不要です。
+4. **Start CDC** を選択します。PostgreSQL の CDC only では、選択したすべてのテーブルのスナップショットを取ります。
 
 ### Start CDC がブロックされるとき (PostgreSQL ソース)
 
-Start CDC は、コネクタを作成する前に、publication、レプリケーションスロットとその位置、継承の子テーブルを確認します。ブロックの通知はまずその原因自体の対処を、続いて下の手順を示します。
+Start CDC は、コネクタを作成する前に、publication、レプリケーションスロット、継承の子テーブルを確認します。表示されたメッセージを次から探してください。
 
-| 表示されるもの | 対処 |
-|---|---|
-| *Replication slot invalidated*、*CDC's replication slot is not at this Full Load's start point*、存在しない publication またはスロット、選択したテーブルが欠けた publication | 下の手順に従います。 |
-| *CDC's publication does not publish every change type* | publication の所有者として、ソースで `ALTER PUBLICATION … SET (publish = 'insert, update, delete')` を実行してから、下の手順に従います。publication が絞られていた間にコミットされた変更は戻りません。 |
-| 同じ名前のスロットがあるが CDC が使えない (別のデータベースのスロット、または論理 `pgoutput` スロットではない) | そのスロットを削除するか、このマイグレーションに独自の CDC スタック名を与え、その後に下の手順に従います (CDC only では Start CDC をもう一度実行します)。 |
-| *CDC cannot snapshot a table that has inheritance child tables* | **Drop & reload** で Re-run Full Load します (コネクタを以前に開始したスタックでは先に Delete CDC infrastructure して再デプロイし、Full Load ステップのない CDC only では、先にマイグレーションの種類を Full load + CDC に切り替えます)。または、テーブルの選択をまだ変更できる間に親の選択を外します。 |
-| *CDC's publication and replication slot could not be checked* | ツールがソースを読めません (たとえばアプリの再起動後の Secrets Manager ソース)。Start CDC はブロックされませんが、これらのチェックは実行されません。Connect ステップでソース接続をテストしてから、Start CDC をもう一度開いてチェックが実行されるようにしてください。 |
+**次の場合は、後述の手順だけで解決します。**
 
-**手順。** スタックのコネクタを開始したことがあるかどうかで異なります:
+- *Replication slot invalidated*
+- *CDC's replication slot is not at this Full Load's start point*
+- publication またはスロットがない
+- publication に、選択したテーブルが含まれていない
 
-- コネクタを **一度も開始していない** スタック: **Drop & reload** で Re-run Full Load すると、スロットを自身のスナップショット位置に作り直し、その後に Start CDC します (Full Load ステップのない CDC only では、先にマイグレーションの種類を Full load + CDC に切り替えます)。または **Re-snapshot every table instead** — Start CDC のダイアログは、再スナップショットする Start 自体がチェックを通る場合にのみこれを提示します (そうでなければ *Re-snapshot every table is not offered here: a Start that re-snapshots is refused too.* と表示し、通用する手順を示します)。
-- コネクタを **以前に開始した** スタック (その後停止した、または最後の Start がロールバックされた場合): CDC トピックにどの sink も適用していない変更が残っている可能性があり、Debezium は以降の Start でスナップショットをスキップするため、再スナップショットは提示されず、手順は新しいトピックからです: Delete CDC infrastructure して再デプロイし、**Drop & reload** で Re-run Full Load してから Start CDC します。Full Load ステップのない CDC only では、Delete CDC infrastructure して再デプロイし、新しいスタックで Start CDC すると、選択したすべてのテーブルをスナップショットします (その間にソースで削除された行は Aurora DSQL に残り、Validation が EXTRA の行として報告します)。
+**次の場合は、先に別の操作が必要です。**
 
-開始位置のカードの **Resume from the Full Load's slot instead** は、記録された再スナップショット (*Manual re-snapshots instead of resuming from this load's slot*) を元に戻します。スロット名は CDC スタック名から決まるため、同じソースのマイグレーションごとに独自の CDC スタック名を使ってください。
+| 表示される内容 | 先に行うこと | その後 |
+|---|---|---|
+| *CDC's publication does not publish every change type* | ソースで、publication の所有者として `ALTER PUBLICATION … SET (publish = 'insert, update, delete')` を実行します。 | 後述の手順に従います。その間に漏れた変更は、この手順でしか取り戻せません。 |
+| 同じ名前のスロットが別のデータベースのものであるか、論理 `pgoutput` スロットではない | そのスロットを削除するか、この移行に専用の CDC スタック名を付けます。 | 後述の手順に従います。CDC only では、代わりに CDC をもう一度開始します。 |
+| *CDC cannot snapshot a table that has inheritance child tables* | Full load + CDC: なし。CDC only: 移行タイプを Full load + CDC に切り替えます。 | 後述の手順に従います。テーブルの選択をまだ変更できる場合は、親テーブルのチェックを外しても解決します。 |
 
----
+**次のメッセージは、Start CDC をブロックしません。** *CDC's publication and replication slot could not be checked* と表示された場合、上の確認は実行されていません。Connect ステップでソースの接続をテストしてから、Start CDC をもう一度開いてください。
+
+**手順:** スタックのコネクタを開始したことがあるかどうかで異なります。CloudFormation がロールバックした Start も、開始したことがあるものとして扱います。
+
+**一度も開始していない場合**
+
+- **Full load + CDC:** **Re-run Full Load** を **Drop & reload** で実行します。これにより、スロットが作り直されます。次に **Start CDC** を選択します。
+- **CDC only:** 先に移行タイプを Full load + CDC に切り替え、同じ操作を行います。
+- **Full Load を再実行したくない場合:** Start CDC のダイアログで **Re-snapshot every table instead** を選択します。この選択肢が表示されるのは、スナップショットを取り直す Start が確認に合格する場合だけです。合格しない場合は、*Re-snapshot every table is not offered here: a Start that re-snapshots is refused too.* と表示されます。上のどちらかの方法を使ってください。
+
+**以前に開始したことがある場合:** どの sink も適用していない変更が、CDC のトピックに残っている可能性があります。そのため、スナップショットの取り直しは選べません。
+
+- **Full load + CDC:** **Delete CDC infrastructure** を選択してもう一度デプロイし、**Re-run Full Load** を **Drop & reload** で実行します。次に **Start CDC** を選択します。
+- **CDC only:** **Delete CDC infrastructure** を選択してもう一度デプロイし、**Start CDC** を選択します。選択したすべてのテーブルのスナップショットが取られます。その間にソースで削除された行は Aurora DSQL に残り、Validation が EXTRA の行として報告します。
+
+**記録されたスナップショットの取り直しを取り消すには** (*Manual re-snapshots instead of resuming from this load's slot* と表示されている場合)、開始位置のカードで **Resume from the Full Load's slot instead** を選択します。
+
+> [!IMPORTANT]
+> 同じソースから複数の移行を行う場合は、移行ごとに異なる CDC スタック名を付けてください。スロットの名前は、CDC スタック名から決まります。
 
 ## 4.4 sink がデータパスで DSQL の制約を処理する方法
 
-DSQL は分散型かつ PostgreSQL 互換であるため、sink は従来の MySQL/JDBC ライターのようには動作できません。各制約に対する処理は次のとおりです。
+Aurora DSQL の制約のほとんどは、sink が代わりに処理します。次の表に、利用者が気づく可能性のある動作をまとめます。
 
-| DSQL の制約 | カスタム sink の処理方法 |
+| Aurora DSQL の制約 | sink の動作 |
 |---|---|
-| **IAM トークン認証 (パスワードなし)** | 短命な IAM トークンを TLS 経由のパスワードとして使用し、**有効期限前に更新** して、長時間実行される CDC が期限切れトークンで停止しないようにします。 |
-| **楽観的並行性制御 (ロックなし)** | `SQLSTATE 40001` の場合、競合した **トランザクション** を指数バックオフ + ジッターで再実行します (最大 10 回): ≤3000 行のチャンク 1 つ (適用は冪等なので安全)、または拒否された行を隔離するために 1 行ずつ適用している間は 1 行。再実行は毎回クリーンなトランザクションから始まります: 失敗した試行を先にロールバックします。Aurora DSQL はコミット時だけでなく、ステートメントの実行中にも `40001` を返すことがあるためです。 |
-| **一時的なサービス状態 (`XX000` "server unavailable")** | Aurora DSQL は `XX000` を一時的な状態として文書化しているため、sink はこれを `40001` とまったく同じように扱います: 失敗した試行をロールバックしてから **トランザクション** を同じバックオフで再実行し、両者は最大 10 回の予算を共有します。その予算を超えて続く場合、sink は再接続し、Aurora DSQL が再び応答するまで Kafka Connect がバッチを再配信するため、そのような行は **デッドレター化されません**。その間、CDC ステップはシンクが停止していると表示し ("The sink is not applying changes")、シンクコネクタのログには `DSQL apply failed (transient sqlstate=XX000); Connect will retry` が繰り返し出力されます。Aurora DSQL が再び応答すると、ストリームは自動的に再開します。`XX000` が繰り返し発生する場合は AWS サポートに問い合わせてください。 |
-| **主キー以外の一意インデックス (`23505`)** | Aurora DSQL は一意インデックスを即座に検査するため、別の行がまだその値を持っている間は変更が拒否されることがあります: 主キーの `UPDATE` (Debezium はこれを古いキーの delete と新しいキーの insert として複製し、両者は別々のパーティションを通ることがあるため、insert が先に届くことがあります) や、ある行から別の行へ渡される一意の値です。sink (プラグイン v53 以降) はそのような変更と、そのパーティション上の以降の変更をすべて、値を空ける変更が適用されるまで保留します: ほかのパーティションがすべて適用され続ける間、間隔を伸ばしながら (500 ms から 10 s まで) 再試行し、最大 5 分間です (Aurora DSQL の障害で待機が中断された場合はそれより長くなります。詳細は [§6.2](06-limitations.md#62-移行プロセスの制限))。5 分は保留された変更ごとに適用されます。待機はそのテーブルの Stream lag として表れます (§4.6)。リキーされていないテーブルで同じ行の後の変更がそれを完全に置き換える場合は (通常の delete、または同じ列のイメージ)、競合した変更は代わりにスキップされます (デッドレターにはなりません)。リキーされた (Composite key) テーブルでは何もスキップしません。スキップした変更の行は、その置き換えが適用されるまでターゲット上の値がそのまま残ります。そのため、スキップした変更が空けるはずだった値を必要とする別の行の変更は、5 分後にデッドレターになることがあります ([§6.2](06-limitations.md#62-移行プロセスの制限) に該当するケースがあります)。5 分を超えると SQLSTATE `23505` とインデックス名でデッドレターになり (*a unique constraint rejected the row*)、デッドレターが出たすべてのテーブルと同じく、そのテーブルが CHECKSUM で一致するまで Cut over は保留されます ([§5.5](05-validation.md#55-cdc-のデッドレターとカットオーバー))。 |
-| **トランザクションあたり ≤ 3000 行** | ≤ 3000 行かつ最大 8 MiB のバイト予算のチャンク単位で適用し、チャンクごとに 1 回 `commit()` します。テキスト・JSON・バイナリの値はすべてそのサイズで数えるため、大きな JSON ドキュメントのまとまりも、Aurora DSQL のトランザクションあたり・メッセージあたり 10 MiB の上限を十分下回るように分割されます。 |
-| **ステートメント単位の UPDATE / リプレイなし** | すべての変更は **PK でキーイングされた冪等な upsert または delete** です (`INSERT ... ON CONFLICT (pk) DO UPDATE`、`DELETE ... WHERE pk = ?`)。同じイベントの再適用は安全です。 |
-| **接続の切断 (アイドルクローズ / トークン期限切れ / ワーカー再生成)** | 切断された接続やハーフオープンの接続を検出し、新しいトークンで再接続して **同じオフセットをリプレイ** します (適用が冪等なため安全)。レコードを破棄することはありません。接続エラーは一時的なものとして扱ってリトライし、poison row と誤認しません。Aurora DSQL が接続を開くこと自体を拒否した場合 — IAM トークン (`28xxx`)、開いている接続が多すぎる (`53300`)、接続レートの超過 (`53400`) — も同様です: 新しく署名したトークンでバッチを再試行し、何もデッドレターにしません。 |
-| **外部キー (ドレイン後のカットオーバーで適用)** | sink がストリーミングしている間、ターゲットに外部キーはありません: sink はテーブルをまたぐ変更を親→子の順序なしに適用するため、強制されたキーがあると先に届いた子行を拒否します(`23503`、デッドレター)。キーは最終ドレインの後、カットオーバーで追加されます: `NOT VALID` ですぐに(数秒、その時点からすべての新規書き込みを強制)追加し、ロード済みの行はその後 Aurora DSQL がバックグラウンドで検証します([第 2 章](02-evaluation-and-schema-conversion.md))。ソースの `ON DELETE` / `ON UPDATE` アクションはストリームに届かない(InnoDB がエンジン内部で適用する)ため、それが変更した子行でその検証が失敗することがあります: MySQL ソースでは **I've cut over** は、そうしたキーが検証されるまで、またはその検査なしでカットオーバーすると選ぶまで待ちます。 |
-| **トリガー (ツールは作成しません)** | ツールはトリガーもルーチンも移行しません。sink が書き込む行にはソースのトリガーが行った処理がすでに反映されているため (トリガーが変更した行も、ほかの変更と同じようにストリームに含まれます)、sink のストリーミング中にターゲットにトリガーがあると同じ処理がもう一度行われ、トリガー自身の書き込みも各チャンクの 3,000 行のトランザクションに算入されます。トリガーは最終ドレインの後、カットオーバーで作り直してください。前もって準備するには、まだ何もそのテーブルに書き込んでいないうちに作成してすぐに無効化し (`ALTER TABLE … DISABLE TRIGGER …`)、カットオーバーで有効にします (`ENABLE TRIGGER`)。Start CDC のダイアログは、キャプチャするテーブルで CDC の書き込みが起動させる有効なトリガーをそれぞれ警告し (*N enabled triggers on tables CDC writes*)、その `DISABLE TRIGGER` のステートメントを示します。ダイアログを開かない Retry CDC は、同じ警告をアクティビティログに書き込みます。ルーチンは、何かが呼び出す前ならいつ作成してもかまいません。**Drop & reload**、または Schema Conversion の Replace はテーブルのトリガーも削除するため、その後で作り直してください。 |
+| **IAM 認証 (パスワードなし)** | 有効期間の短いトークンで接続し、期限が切れる前に更新します。 |
+| **書き込みの競合 (`SQLSTATE 40001`)** | **トランザクション** 全体を、間隔を延ばしながら最大 10 回再試行します。その後も試行を続けます。 |
+| **一時的な状態 (`XX000`、"server unavailable")** | Aurora DSQL が応答するまで、同じように再試行します。この行は **dead letter になりません**。 |
+| **1 トランザクションあたり最大 3,000 行、10 MiB** | 変更を小さなトランザクションに分割します。 |
+| **接続の切断または拒否** | 新しいトークンで再接続し、同じ変更をもう一度適用します。dead letter は発生しません。 |
+| **一意インデックス** | 競合する変更を最大 5 分間保留します。[次のセクション](#主キー以外の一意インデックス) を参照してください。 |
 
-CDC スタックはデプロイ時のプラグインをそのまま使い続けます: 古い sink プラグインがこの表と異なる動作をする場合は CDC ステップがその旨を表示し (*This CDC infrastructure runs an older sink plugin*)、**Delete CDC infrastructure** して再デプロイするまでそのままです。Aurora DSQL で型を保つ PostgreSQL の `inet`、`cidr`、`macaddr`、`macaddr8` 列をストリーミングできるのは、バージョン 0.1.592 以降がデプロイした CDC インフラ (シンクプラグイン v58) だけです: それより古いスタックでは Start CDC と Retry CDC がそうした列を持つテーブルを拒否し (*This CDC infrastructure cannot stream network-address columns*)、Full load + CDC では Full Load ステップがロードの前に警告します ([第 6 章](06-limitations.md#postgresql-固有の事項))。テーブルは、Start CDC が開始の前に読み取る Aurora DSQL の列の型で、CDC が送る列だけを見て判定します: 以前のバージョンがそうした列を `text` として作成したテーブルは拒否されず、そうした列がキャプチャから除外されているテーブルや、それが STORED の生成列であるテーブルも拒否されません。
+`XX000` が続くと、CDC ステップに、sink が変更を適用していないと表示されます。ストリームは自動的に再開します。このエラーが繰り返し発生する場合は、AWS サポートに問い合わせてください。
 
----
+### 主キー以外の一意インデックス
+
+通常、ここで行うことはありません。sink が待つ間に、競合は解消します。
+
+Aurora DSQL は、一意インデックスをその場で検査します。そのため、別の行がまだ同じ値を持っていると、変更を拒否することがあります (`23505`)。原因になるソースの変更は、次の 2 つです。
+
+- **主キーの `UPDATE`。** CDC は、これを削除と挿入として複製します。どちらが先に届くかは決まっていません。
+- **ある行から別の行に移る一意の値。** たとえば、あるユーザーが手放したメールアドレスを、別のユーザーが使う場合です。
+
+**sink の動作。** 値を空ける変更が適用されるまで、拒否された変更と、同じパーティションにあるそれ以降の変更を保留します。ほかのパーティションでは適用が続きます。待っている時間は、そのテーブルの Stream lag に表れます。
+
+**待つ時間。** 最大 5 分です。5 分は、保留された変更ごとに数えます。Aurora DSQL の障害で待機が中断した場合は、さらに長くなります。それを過ぎると、変更は dead letter になります。*a unique constraint rejected the row* と表示され、インデックス名が付きます。
+
+**変更をスキップする場合。** リキーされていないテーブルでは、同じ行の後の変更が保留中の変更を完全に置き換える場合、sink は保留中の変更をスキップします。後の変更が適用されるまで、その行には以前の値が残ります。リキーされた (Composite key) テーブルでは、何もスキップしません。
+
+同じ一意の値を待っている変更は、それでも dead letter になることがあります。該当する場合と修復方法は、[§6.2](06-limitations.md#62-移行プロセスの制限) にあります。
+
+### 外部キー (切り替え時、ドレインの後に適用)
+
+**CDC がストリーミングしている間、Aurora DSQL に外部キーがあってはいけません。** 異なるテーブルの変更は、親、子の順に届くとは限りません。外部キーがあると、子の行が拒否されます (`23503`)。外部キーを削除するまで、Start CDC はブロックされます。
+
+**外部キーは、切り替えのときに追加します。** 最後の変更が適用された後に行ってください。
+
+1. 各キーは、すぐに `NOT VALID` として追加されます。この時点から、新しい書き込みがすべて検査されます。
+2. その後、Aurora DSQL がロード済みの行をバックグラウンドで検証します ([第 2 章](02-evaluation-and-schema-conversion.md))。
+
+> [!IMPORTANT]
+> **MySQL:** `ON DELETE` や `ON UPDATE` のアクションによる子の行の変更は、binlog に記録されません。そのため、Aurora DSQL には届かず、検証が失敗することがあります。**I've cut over to DSQL** は、このようなキーが検証されるまで待ちます。検証なしで切り替えることを選んだ場合は待ちません。
+
+### トリガーとルーチン
+
+**トリガーは、切り替えのときに作成してください。** 最後の変更が適用された後に行います。ツールは、トリガーもルーチンも作成しません。
+
+CDC が書き込む変更には、ソースのトリガーが行った処理がすでに含まれています。CDC のストリーミング中に同じトリガーが Aurora DSQL でも動くと、同じ処理が 2 回行われます。トリガーによる書き込みも、1 トランザクションあたり 3,000 行の上限に数えられます。
+
+- **トリガーを事前に用意するには、** テーブルへの書き込みがない間に作成します。すぐに `ALTER TABLE … DISABLE TRIGGER …` で無効にし、切り替えのときに `ENABLE TRIGGER` で有効にします。
+- **ルーチン** は、呼び出される前であれば、いつ作成してもかまいません。
+- **ロードし直した後は、** テーブルのトリガーを作り直してください。**Drop & reload** と Schema Conversion の Replace は、トリガーも削除します。
+
+CDC の書き込みで起動する有効なトリガーがあると、Start CDC のダイアログがそれぞれについて警告します (*N enabled triggers on tables CDC writes*)。トリガーを無効にする文も表示されます。Retry CDC ではダイアログが開かないため、警告はアクティビティログに書き込まれます。
+
+### 古い sink プラグインの CDC インフラ
+
+ツールをアップグレードしても、CDC インフラは、デプロイしたときの sink プラグインを使い続けます。その場合、CDC ステップに *This CDC infrastructure runs an older sink plugin* と表示されます。
+
+現在のプラグインにするには、**Delete CDC infrastructure** を選択し、もう一度デプロイします。以前のバージョンとの違いと、削除による影響は、[§6.2](06-limitations.md#以前のバージョンでデプロイした-cdc-インフラ) にあります。
+
+#### PostgreSQL のネットワークアドレス
+
+Aurora DSQL で `inet`、`cidr`、`macaddr`、`macaddr8` のいずれかになる列には、バージョン 0.1.592 以降 (sink プラグイン v58) でデプロイした CDC インフラが必要です。
+
+それより古いスタックでは、Start CDC と Retry CDC がそのテーブルを拒否します (*This CDC infrastructure cannot stream network-address columns*)。Full load + CDC では、Full Load ステップがロードの前に警告します。
+
+次の列には影響しません。
+
+- `text` として格納した列。
+- 除外設定の対象になっている列。
+- STORED の生成列。
 
 ## 4.5 値ごとの 1 MiB 上限、および DLQ
 
-DSQL は **1 MiB を超える単一の値** を拒否します。`bytea` 値は元のサイズで、`text`・`json`・`jsonb` 値は Aurora DSQL による圧縮後のサイズで判定されるため (`text` は実測)、圧縮して 1 MiB 未満になる大きな値は保存されます。パイプラインは特大サイズの値を **3 つの帯域** に分けて処理します。
+Aurora DSQL は、**1 MiB を超える単一の値** を拒否します。サイズの測り方は型によって異なります。
 
-| 値のサイズ | 処理内容 |
+- **`bytea`:** 元のサイズで測ります。
+- **`text`、`json`、`jsonb`:** Aurora DSQL が圧縮した後のサイズで測ります。そのため、1 MiB を超える値でも収まることがあります。
+
+結果は、値のサイズと、その値を運ぶ変更イベント全体のサイズで決まります。
+
+| サイズ | 結果 |
 |---|---|
-| **≤ 1 MiB** | 通常どおり適用されます。 |
-| **1 MiB – 8 MiB** | sink は 1 MiB を超える `bytea` 値を **書き込み前に** 拒否し、その行を **DLQ** に **隔離 (quarantine)** します (適用されることは決してありません)。`text` や JSON の値は Full Load と同じく Aurora DSQL に送られ、圧縮して 1 MiB 未満になれば保存されます。Aurora DSQL が拒否した場合、その行は特大サイズの値として **DLQ** に隔離され、列を特定できればその列名も示されます。いずれの場合も、そのレコードのテーブルの残りはそのまま流れ続けます。 |
-| **> 8 MiB** | Kafka にまったく入ることができません。これらは **キャプチャ時に除外** する必要があり、そうすれば特大サイズの LOB 列はパイプラインに到達しません。ドロップする列は Data Migration ステップのテーブル一覧の下にある **Exclude tables & columns** でルールにより除外します — その *Oversized-LOB candidates* セクションが Evaluation が `OVERSIZED_LOB` としてフラグ付けする列を示します。ただし、除外できないキー列と domain が `NOT NULL` の列は除きます ([§13.5](13-excluding-tables-and-columns.md#135-特大-lob-の候補と-check-sizes))。ツールが書き込む行では、除外した列は NULL になります。CDC 開始前から Aurora DSQL にあった行は値を保持し(CDC は除外した列を書き込みません)、Validation がそれらの行を数えます。 |
+| **1 MiB 以下の値** | 適用されます。 |
+| **1 MiB を超える `bytea` の値** | sink が **書き込む前に** 拒否し、行を dead letter にします。 |
+| **1 MiB を超える `text` または JSON の値** | Full Load と同じように、Aurora DSQL に送られます。圧縮して 1 MiB 未満になれば格納されます。ならなければ、行は dead letter になります。 |
+| **4 MiB を超える変更イベント** | ソースコネクタが停止し、**すべてのテーブルの CDC が止まります**。dead letter は発生しません。 |
 
-### デッドレター化される対象
+サイズが原因で拒否された行は、特大の値として dead letter になります。ほかの変更は流れ続けます。
 
-特大サイズの値に加えて、DLQ は DSQL が **恒久的に** 拒否するあらゆるレコードを隔離します — 型の不一致、制約違反、ターゲット列の欠落 (たとえば伝播されていないソースの `ALTER` の後) など — また、Aurora DSQL の列が値を変えてしまうために sink が拒否する値も隔離します ([§4.2](#cdc-中のソーススキーマドリフトの検出と対処))。一時的な失敗 (OCC `40001`、Aurora DSQL の一時的な `XX000` "server unavailable"、接続の切断) は **リトライ** され、デッドレター化はされません。ソースのスキーマ変更で説明できる拒否は修復方法とともにバナーの行として表示され (§4.2)、スキーマと関係のない値単位のデータエラー (たとえば `22P02`) は SQLSTATE だけが表示されます。値単位の拒否 (一意制約・`CHECK` 違反、長すぎる値や範囲外の値) では、その周りの行が 1 トランザクション 1 行で適用され、insert・update の一意制約違反 (`23505`) は、まず値を空ける変更のために最大 5 分間保留され (§4.4)、それより長く続く場合にだけデッドレターになります。
+> [!WARNING]
+> 変更イベントがこれほど大きくなる可能性のある列は、CDC インフラをデプロイする **前に** 除外してください。MySQL の `UPDATE` は、変更前と変更後の行を両方運びます。そのため、約 2 MiB の値でも、変更イベントが 4 MiB になることがあります。`REPLICA IDENTITY FULL` を設定した PostgreSQL のテーブルでも同じです。
 
-### DLQ が表面化する場所 — 読み取る Kafka トピックではなく CloudWatch
+**大きな列を除外するには**
 
-sink は隔離した各レコードをその **CloudWatch** connector ロググループに記録し、ツールの監視機能がそれらの行をパースして UI に反映します (テーブルごとの「Quarantined」件数と、ダウンロード可能な単一のエラーログ)。記録される理由には **SQL テンプレート** (列名 + `?` プレースホルダ) が含まれますが、**行の値や認証情報は一切含まれません**。適用もデッドレター化もできないレコードは、サイレントにスキップされるのではなくタスクを **明示的に失敗** させます。
+1. Data Migration ステップで、テーブル一覧の下にある **Exclude tables & columns...** を開きます。
+2. *Oversized-LOB candidates* セクションを確認します。Evaluation が `OVERSIZED_LOB` として示した列が表示されます。
+3. 列のルールを追加し、保存します。
 
-### Full Load が隔離した行に対する以後の変更を CDC はどう扱うか
+キー列と、ドメインが `NOT NULL` の列は除外できません ([§13.5](13-excluding-tables-and-columns.md#135-特大-lob-の候補と-check-sizes))。
 
-Full Load がある行を隔離した場合 (特大サイズの値を書き込めなかったため)、その行は **ターゲットに存在せず**、ソースには残っています。以後その行が変更されたときの挙動は、操作の種類によって分かれます:
+ツールが書き込む行では、除外した列は NULL になります。CDC の開始前から Aurora DSQL にあった行には値が残ります。そのような行は Validation が数えます。
 
-| 存在しない行に対するソースの操作 | CDC の動作 | 結果 |
-|---|---|---|
-| `DELETE` | `DELETE … WHERE pk = ?` が **0 行** に一致します。sink は 0 行の delete をエラーとして扱わないため、そのまま適用・コミットされます。 | **正常。** 意図した最終状態 (「その行がターゲットに無い」) が既に成立しています。 |
-| 値を 1 MiB 未満に縮める `UPDATE` | Debezium が **after-image 全体** を送り、sink が upsert として書き込みます。既存行が無いため、行は **INSERT** されます。 | **ギャップが自己修復します。** 対応不要。 |
-| 値が依然として特大サイズの `UPDATE` | 同じ理由で **DLQ** に隔離されます。`bytea` 値は sink が書き込み前に、`text` や JSON の値は Aurora DSQL が拒否します。 | ギャップは残りますが **可視** です (DLQ の深さ / モニターの「Quarantined」)。 |
-| *別の* 行の `INSERT` | 影響なし。 | 正常。 |
+### dead letter になる変更
 
-Full Load 後の隔離ギャップは自ら知らせてくれません: ソースがその行に二度と触れなければ CDC に複製するものはなく、0 行の delete は通常の再処理と区別できません。これを報告するのは **Validation (ステップ 4)** であり、だからこそ Full Load の完全性判定はそちらを指しています。実務上の指針は変わりません: カットオーバー前に特大サイズのソース値を修正して、CDC を停止した状態でそのテーブルを **Reload** するか (Stop CDC、Reload、それからもう一度 Start CDC: CDC のストリーミング中は Full Load ステップは再ロードを実行しません、[第 3 章 §3.5](03-full-load.md#35-ウォーターマーク--cdc-への橋渡し))、特大サイズの LOB 列をキャプチャ段階で除外し (§4.5) パイプラインに入れないようにしてください。
+sink が dead letter にする変更は、次の 2 種類です。
 
----
+- **Aurora DSQL が恒久的に拒否する変更。** 特大の値、列の不足、型の不一致、`CHECK` や一意制約の違反がその例です。
+- **列が正確に保持できない値** ([§4.2](#列が保持できない値))。
 
-## 4.6 CDC 進捗のモニタリング (マイグレーションモニター)
+一時的な失敗は再試行され、dead letter にはなりません。
 
-CDC 実行中、Data Migration 画面はテーブルごとのライブモニターを表示します。手動リロードなしで自動更新され、ソースに対しては**スキャン不要**です — 本番 DB に `COUNT(*)` を実行しません。列は次のとおりです。
-
-| 列 | 意味 |
-|---|---|
-| **Full Load rows** | ワンショットスナップショットがテーブルにロードした行数。 |
-| **Inserts** / **Updates** / **Deletes** | Full Load 以降にこのテーブルへ適用された CDC の insert・update・delete の累計数。 |
-| **Quarantined** | **DLQ** に隔離された変更イベントの件数(恒久的に拒否された行: 型の不一致、1 MiB を超える特大サイズの値、制約 / スキーマドリフト)。 |
-| **Source rows (est.)** | スキャン不要のカタログ **見積り**。**Target rows** — DSQL の正確なカウント。 |
-| **Stream lag** | ターゲットがソースより**時間的に**どれだけ遅れているか(下記参照)。 |
-| **Consistency** | 色付きバッジ: 緑 *consistent* = カウント一致 · *replicating…* = 追いつき中 · 赤 *rows missing* = 最新の変更は届いたが途中で行が消失 · 赤 *data quarantined* = DLQ に未適用イベントあり。 |
-
-### Stream lag — 行数ではなく実時間の指標
-
-**Stream lag** はエンドツーエンドのレプリケーション遅延です: 各変更について、シンクが **適用時刻 − ソースのコミット時刻** を記録し、モニターは、最近のウィンドウで観測された **最悪 (最大) の遅延** (直近の単一値ではありません) を時間で表示します: `caught up`(1 秒未満 / ストリーム消化済み)、`8.5s behind`、`2m 10s behind`、`1h 4m behind`。真の**時間**遅延なので、**あらゆる**プライマリキー型で正確であり、最新の insert だけでなく update/delete の遅延も反映します。シンクが**一意インデックスのために保留した変更**(§4.4)は、待っている間そのテーブルの遅延として数えられます。適用されるかデッドレターになると遅延は下がります。パーティション単位の遅延はありません。時間メトリクスがまだ利用できない場合(古いシンクプラグイン、またはデータポイントがまだ無い場合)、モニターは `N behind (PK)` または `caught up` を表示します。単一列の整数 PK でのみ機能します。
-
-遅延の送出は厳密に **best-effort** であり、レプリケーションに影響しません。ソースの最後の書き込みから少なくとも 5 分経った後の「Stream lag → caught up」を(保留された変更の遅延は表れるまでに 1〜2 分かかることがあります) [カットオーバー](10-conclusion.md)に進んで安全なシグナルとして使ってください。
-
-### パイプラインの健全性と change flow
-
-テーブル別テーブルの上に、**パイプライン健全性カード**が各コネクタの状態と **「change flow」** ステータス行を表示します — *Streaming*、*No changes flowing — idle*、または **「Sink stalled — changes are NOT reaching DSQL」** — ソース poll とシンク send の rec/s ゲージ 2 つとともに、アイドルなストリームと詰まったストリームを一目で見分けられます。**ライブ stream-lag チャート**は最悪のエンドツーエンド遅延を時系列で描きます。
-
-確定した stall の通知は、シンクコネクタのログを指します。シンクの send レートが回復するまで cut over しないでください。繰り返される行の意味:
-
-| ログの行 | 意味 | 対処 |
-|---|---|---|
-| `Commit of offsets timed out` | シンクのコンシューマーがグループから外れた | Stop CDC してから Start CDC し、再参加させる |
-| `DSQL apply failed (transient sqlstate=XX000)` | 一時的な Aurora DSQL の状態 | シンクは自動的に再開します。長引く場合は AWS サポートに問い合わせる |
-| `DSQL apply failed (transient sqlstate=…)` が `08xxx`、`57xxx` または `null` | シンクがクラスターに到達できない | クラスターがまだ存在するか、コネクタのサブネットがポート 5432 でそのエンドポイントに到達できるか — セキュリティグループ、NAT ゲートウェイまたは Aurora DSQL VPC エンドポイントとその DNS — そしてコネクタの IAM ロールがまだ接続できるかを確認する |
-| 同じ行が `28xxx`、`53300` または `53400` | Aurora DSQL が接続を開くことを拒否した | `28xxx` は IAM トークン(コネクタの IAM ロールがまだ接続できるかを確認)、`53300` はクラスターの開いている接続の上限(他の場所のアイドル接続を閉じるかクォータを引き上げる)、`53400` は新しい接続のレート。接続が開けばシンクは再開します |
-| 同じ行が `40001` | 別の何かが Aurora DSQL で同じ行に書き込んでいる | cut over まで止める |
-
-コネクタのタスクが停止すると、その行は赤に変わります。コネクタの CloudWatch ワーカーログにツールが認識する失敗 — Debezium が解析できない MySQL の DDL 文、スキーマ履歴の問題、作成できない PostgreSQL の publication、到達できないソースなど — があれば、行には *Stopped —* に続いて原因が表示され、コネクタの下のエラー通知が何をすべきかを示します。それ以外の場合、行には *Stopped — a task is not running. Restart required.* と表示され、詳細はロググループ `/msk-connect/<stack>-cdc` にあります。そのときライフサイクルカードは CDC がストリーミングしていないことを示し、**Stop CDC** を提示します: Retry CDC は既存のコネクタをそのままにするため、停止したコネクタを再起動できません。Stop CDC の後も、原因は次の Start まで Start CDC カードに残ります。
+dead letter が **再試行されることはありません**。ストリームのほかの部分は続きます。sink が変更を適用することも dead letter にすることもできない場合は、その変更を飛ばさずにコネクタが停止します。
 
 ### DLQ を調べる
 
-**DLQ インスペクター**が、デッドレターされたレコードを **Time / Table / SQLSTATE / Reason** で一覧します — ページング・フィルタ対応、テーブル別の内訳と depth バッジ付き — UI を離れずに poison 行をトリアージできます。**「Download CDC error log」** で NDJSON としてエクスポートします。(Reason には SQL テンプレートが含まれ、行の値は含まれません — §4.5 参照。) レコード一覧はメモリ上にしかなく、アプリの再起動後には残りません。テーブルごとの件数、最新時刻、ドリフトの種類は残り、Cut over が確認するのはそれです ([§5.5](05-validation.md#55-cdc-のデッドレターとカットオーバー))。
+CDC ステップの **Dead-letter queue (poison records)** カードに、取り分けられた変更が表示されます。バッジはレコードの数です。
+
+**dead letter を調べるには**
+
+1. CDC ステップで **Dead-letter queue (poison records)** カードを開きます。更新アイコンを選択すると、最新のレコードが読み込まれます。
+2. カードの上部にバナーがあれば読みます。原因と修復方法が表示されます ([§4.2](#cdc-中のソーススキーマドリフトの検出と対処))。
+3. **By table** で、影響を受けたテーブルを確認します。
+4. レコードの **Time**、**Table**、**SQLSTATE**、**Reason** を確認します。一覧には最新の 200 件が表示されます。絞り込むには、**Filter records** に入力します。
+5. すべてのレコードを保存するには、**Download CDC error log** を選択します。ファイルは JSON です。
+6. 各テーブルを修復し、CHECKSUM で検証します。
+
+**カードに表示されるもの**
+
+- **行の値は表示されません。** Reason には、値が `?` プレースホルダになった SQL 文が含まれます。認証情報は含まれません。
+- **特大の値** には **Exclude column…** ボタンがあります。除外ルールを用意するボタンで、ルールを変更できるときに適用されます。
+
+**カードの表示が完全でない場合**
+
+- **アプリの再起動後** は、レコードの一覧が空になります。テーブルごとの件数は残り、Cut over はこの件数を使います ([§5.5](05-validation.md#55-cdc-の-dead-letter-と切り替え))。
+- **"This count is a minimum, not a total"** は、ツールがログ全体を読み取れなかったことを示します。
+
+どちらの場合も、完全な記録は CloudWatch のロググループ `/msk-connect/<stack>-cdc` にあります。sink は、すべての dead letter をここにも書き込みます。
+
+### Full Load が隔離した行に対する、その後の変更
+
+Full Load も、行を取り分ける (**隔離する**) ことがあります。その行はソースにあり、Aurora DSQL にはありません。後でその行が変更されると、次のようになります。
+
+| ソースの変更 | Aurora DSQL での結果 |
+|---|---|
+| `DELETE` | 削除する行がありません。どちらの側にも行がなく、正しい状態です。 |
+| 値が十分に小さくなる `UPDATE` | 行が挿入されます。不足は解消します。 |
+| 値がまだ大きすぎる `UPDATE` | 行は dead letter になります。不足は残りますが、確認できます。 |
+| 変更なし | 不足は残り、CDC は何も報告しません。確認できるのは **Validation** だけです。 |
+
+**切り替えの前に不足を解消するには**
+
+1. ソースで値を修正します。
+2. **Stop CDC** を選択します。
+3. テーブルを **ロードし直します**。
+4. **Start CDC** を選択します。
+
+列を除外する方法もあります。
+
+## 4.6 CDC 進捗のモニタリング (マイグレーションモニター)
+
+CDC の実行中、Data Migration ステップにライブモニターが表示されます。モニターは自動で更新され、ソースで `COUNT(*)` を実行することはありません。2 つの行数の列を更新するには、**Refresh source/target counts** を選択します。
+
+| 列 | 意味 |
+|---|---|
+| **Full Load rows** | Full Load がロードした行数。 |
+| **Inserts**、**Updates**、**Deletes** | CDC がストリーミングを始めてから適用した変更の数。 |
+| **Source rows (est.)** | ソースのカタログから得た推定値。 |
+| **Target rows** | Aurora DSQL の正確な行数。 |
+| **Stream lag** | ターゲットがソースから遅れている時間。 |
+| **Quarantined** | dead letter になった変更の数。 |
+| **Consistency** | テーブルの全体的な状態。次の表を参照してください。 |
+
+| Consistency | 意味 |
+|---|---|
+| *consistent* (緑) | 問題は見つかっていません。一致を証明するものではありません。 |
+| *replicating…* (黄) | ターゲットはまだ追いついていません。 |
+| *rows missing* (赤) | 最新の行は届いていますが、それより前の行の一部がありません。 |
+| *data quarantined* (赤) | dead letter になった変更があります。 |
+| *refresh to check* | 先に **Refresh source/target counts** を選択してください。 |
+
+ソースとターゲットの一致を証明できるのは、Validation だけです。
+
+### Stream lag — 行数ではなく実時間の指標
+
+**Stream lag** は、ソースでコミットされてから Aurora DSQL に適用されるまでの時間です。モニターには、最近の最も大きい値が `8.5s behind` や `2m 10s behind` のように表示されます。1 秒未満の場合は `caught up` と表示されます。最も大きい遅れの推移は、グラフで確認できます。
+
+- **`caught up` だけでは、追いついた証拠になりません。** 最初のスナップショットがまだそのテーブルに達していない場合や、sink が何も適用していない場合にも表示されます。**Pipeline health** も確認してください。
+- **sink が一意インデックスのために保留している変更** は、待っている間、そのテーブルの遅れとして数えられます。
+- **`N behind (PK)`** は、時間の値をまだ取得できないときに表示されます。単一列の整数キーのテーブルだけで使えます。
+
+**切り替えの前に**
+
+1. ソースへの書き込みを止めます。
+2. 最後の書き込みから少なくとも 5 分待ち、Stream lag が `caught up` になったことを確認します。保留された変更が表示されるまでに、1〜2 分かかることがあります。
+3. [切り替えの手順](10-conclusion.md) に従います。
+
+### パイプラインの健全性と change flow
+
+**Pipeline health** カードには、各コネクタの状態と 2 つの速度が表示されます。ソースコネクタの読み取り速度と、sink の書き込み速度です。**Change flow** の行の意味は次のとおりです。
+
+| Change flow | 意味 |
+|---|---|
+| *Streaming — changes are flowing* | CDC は正常に動作しています。 |
+| *At or below the idle floor* | トラフィックがほとんどないか、まったくありません。すべての変更が適用されたことを示すものではありません。 |
+| **Sink stalled — changes are NOT reaching DSQL** | ソースに変更がありますが、sink が適用していません。切り替えないでください。 |
+
+sink が止まっている場合は、CloudWatch のロググループ `/msk-connect/<stack>-cdc` で sink コネクタのログを開き、繰り返し出力されている行を探します。
+
+**`Commit of offsets timed out`** は、sink がストリーム上の位置を見失ったことを示します。**Stop CDC** を選択し、次に **Start CDC** を選択します。
+
+**`DSQL apply failed (transient sqlstate=…)`** には、コードが含まれています。次の表でコードを探してください。
+
+| コード | 意味 | 対処 |
+|---|---|---|
+| `XX000` | Aurora DSQL の一時的な状態です。 | 待ちます。sink は自動的に再開します。長く続く場合は、AWS サポートに問い合わせます。 |
+| `08xxx`、`57xxx`、`null` | sink がクラスターに到達できません。 | [接続を確認します](#sink-から-aurora-dsql-への接続を確認する)。 |
+| `28xxx` | Aurora DSQL が IAM トークンを拒否しました。 | コネクタの IAM ロールに、接続の権限がまだあることを確認します。 |
+| `53300` | クラスターで開いている接続が多すぎます。 | ほかの場所のアイドル接続を閉じるか、クォータを引き上げます。 |
+| `53400` | 接続を開く速度が速すぎます。 | 待つか、ほかの場所で開く接続を減らします。 |
+| `40001` | ほかの何かが、Aurora DSQL の同じ行に書き込んでいます。 | 切り替えまで止めます。 |
+
+#### sink から Aurora DSQL への接続を確認する
+
+1. クラスターがまだ存在することを確認します。
+2. コネクタのサブネットから、ポート 5432 でクラスターのエンドポイントに到達できることを確認します。確認するのは、セキュリティグループと、NAT ゲートウェイまたは Aurora DSQL の VPC エンドポイントおよびその DNS です。
+3. コネクタの IAM ロールに、接続の権限がまだあることを確認します。
+
+接続できるようになると、sink は再開します。
+
+#### コネクタが停止した場合
+
+停止したコネクタの行は赤くなります。**Retry CDC** では再起動できません。
+
+1. 原因を確認します。ツールが原因を認識できる場合は、行に *Stopped —* と原因が表示され、エラー通知に対処が示されます。認識できない場合は、*Stopped — a task is not running. Restart required.* と表示されます。詳細は、前述のロググループにあります。
+2. 原因を解消します。
+3. **Stop CDC** を選択し、次に **Start CDC** を選択します。それまで、原因は Start CDC カードに表示され続けます。
+
+**Column values are arriving empty** の通知が表示された場合、ソースコネクタは、示された列の値を変換できず、NULL を送っています。行は適用されているため、dead letter は発生しません。通知に従ってください。
 
 ### リキーされた PostgreSQL テーブル: REPLICA IDENTITY の再確認
 
-CDC がリキーするテーブル(ソースの主キー外の列を加えた複合ターゲットキー)では、ソースの `REPLICA IDENTITY` がテーブルとすべてのパーティションで **FULL** である必要があります。FULL 未満では `DELETE` が追加された列を載せないため、エラーもデッドレターもなく Aurora DSQL に行が残ることがあり、追加された列だけを変更する `UPDATE` はデッドレターになり(*a unique constraint rejected the row*)、古い行が残ります。そのためモニターが `REPLICA IDENTITY` を読み直し(読み取り専用、最大 2 分に 1 回、MySQL ソースでは行いません)、次の通知を表示します:
+このセクションは、CDC が **リキーする** PostgreSQL のテーブルだけに当てはまります。Aurora DSQL の複合キーに、ソースの主キーにない列を追加したテーブルです。ソースのテーブルとすべてのパーティションに、`REPLICA IDENTITY` **FULL** が必要です。
 
-| 通知 | 意味 | 対処 |
-|---|---|---|
-| **赤 — 「Deletes on re-keyed tables can be lost」** | テーブル(またはそのパーティションのいずれか)が FULL 未満です。Cut over は保留され、修正前に行われた delete は再生されません。 | ソースで `ALTER TABLE <table> REPLICA IDENTITY FULL` を実行してください — 親は伝播せず、新しいパーティションは `DEFAULT` で始まるため、各パーティションにも — そのうえで **Check again** を押します。PostgreSQL 18 で生成列を持つテーブルには、通知が FULL の代わりに **Keep source PK** を示します([第 6 章](06-limitations.md) を参照)。 |
-| **黄 — 「REPLICA IDENTITY is FULL again」** | 修正は反映されましたが、FULL 未満だった間の delete が欠けている可能性があります。Validation がそのテーブルを自動的に CHECKSUM で比較し、Cut over は修正後に開始した一致を待ちます([§5.6](05-validation.md#56-リキーされた-postgresql-テーブルとカットオーバー))。ただし、そこで **Continue without this check** を選んだ場合は待ちません。 | テーブルが異なる場合: CDC を追いつかせてから Stop CDC、Full Load ステップで **Drop & reload** でリロード、Start CDC、再確認。CDC only には Full Load ステップがないため、代わりに Aurora DSQL 上の余分な行を手作業で削除してください。FULL 未満だったテーブルを CDC がリキーしなくなった場合(Schema Conversion でテーブルを **Keep source PK** に戻して CDC を再デプロイした、またはソースの主キーが複合キーを含むようになった)も、同じ通知が「REPLICA IDENTITY was below FULL on re-keyed tables」という見出しで表示されます: それ以前に失われた delete には引き続き CHECKSUM が必要です。 |
-| **情報 — 「Can't re-check REPLICA IDENTITY on the source」** | ソースのパスワードはメモリ上にしかないため、アプリの再起動後はツールが接続できません。 | Connect ステップで再接続してください。その間、これらのテーブルを FULL に保ってください。 |
-| **黄 — 「Can't re-check REPLICA IDENTITY on the source」** | 最後の読み取りが失敗しました(2 分後に再試行します)。 | その間、これらのテーブルを FULL に保ってください。 |
+> [!WARNING]
+> FULL でない場合、`DELETE` を実行した行が、エラーも dead letter もなく Aurora DSQL に残ることがあります。追加した列だけを変更する `UPDATE` は dead letter になり (*a unique constraint rejected the row*)、古い行が残ります。
+
+CDC の実行中、ツールは `REPLICA IDENTITY` を読み直します。読み直すのは、多くても 2 分に 1 回です。状況に応じて、次の通知を表示します。
+
+**Deletes on re-keyed tables can be lost** (赤)
+
+- **意味:** テーブルまたはパーティションのどれかが FULL ではありません。Cut over は保留されます。
+- **対処:** 後述の手順に従います。
+
+**REPLICA IDENTITY is FULL again** (黄)
+
+- **意味:** 設定は修正されましたが、それより前の削除が漏れている可能性があります。
+- **対処:** CHECKSUM を実行します。Cut over は、修正の後に開始した CHECKSUM の一致を待ちます ([§5.6](05-validation.md#56-リキーされた-postgresql-テーブルと切り替え))。
+
+**REPLICA IDENTITY was below FULL on re-keyed tables** (黄)
+
+- **意味:** 上と同じ状態で、CDC がもうリキーしていないテーブルに表示されます。**Keep source PK** に戻して CDC を再デプロイしたか、ソースの主キーが複合キーを含むようになった場合です。
+- **対処:** 上と同じように、CHECKSUM を実行します。
+
+**Can't re-check REPLICA IDENTITY on the source**
+
+- **意味:** アプリの再起動によってソースのパスワードがなくなったか、前回の読み取りが失敗しました。
+- **対処:** Connect ステップで再接続するか、次に読み取るまで 2 分待ちます。その間、テーブルは FULL のままにしてください。
+
+**FULL でないテーブルを修復するには**
+
+1. ソースで、テーブルと各パーティションに対して次の文を実行します。
+
+   ```sql
+   ALTER TABLE orders REPLICA IDENTITY FULL;
+   ```
+
+   パーティションは、この設定を引き継ぎません。新しいパーティションは `DEFAULT` で始まります。
+2. CDC ステップで **Check again** を選択します。
+3. Validation を実行します。このテーブルは CHECKSUM で比較されます。
+4. テーブルに違いがある場合は、行を修復します。
+   - **Full load + CDC:** CDC が追いつくまで待ち、**Stop CDC** を選択します。**Drop & reload** でテーブルをロードし直し、**Start CDC** を選択します。
+   - **CDC only:** Aurora DSQL の余分な行を手作業で削除します。
+5. 行を修復した場合は、テーブルをもう一度検証します。
+
+**PostgreSQL 18:** 生成列を持つテーブルでは、通知に FULL の代わりに **Keep source PK** が示されます ([第 6 章](06-limitations.md))。
 
 ### ソーススキーマの再確認
 
-モニターはソース上のキャプチャ対象テーブルの定義を読み直し([§4.2](#デッドレターにならない変更-ソーススキーマの再確認) 参照)、DLQ カードの中ではなくその隣に次の通知を表示します:
+CDC の実行中、ツールはキャプチャ対象のテーブルの定義を、Step 1 のインベントリと比較します ([§4.2](#dead-letter-にならない変更-ソーススキーマの再確認))。状況に応じて、次の通知を dead-letter queue のカードの隣に表示します。
 
-| 通知 | 意味 | 対処 |
-|---|---|---|
-| **赤 — 「Source schema changed on N captured table(s)」** | テーブルごとに 1 行で、何が変わったか(列の削除・追加・名前変更、型・NULL ルール・主キーの変更、テーブルが見つからない)と、それが CDC の書き込む行に与える影響を示します。Cut over は保留されます。DLQ バナーが同じ種類の変更としてすでに報告しているもの(それで拒否された行とともに)は、そのバナーにだけ表示されます。どちらの場合も Cut over は保留されます。 | ソースが最終的な定義になった後でテーブルを揃え直し(下記)、**Check again** を押します。 |
-| **黄 — 「The source schema changed while CDC ran」** | ソースが再び Step 1 のインベントリと一致しました(または Step 1 の再実行がテーブルの定義を変えた、またはテーブルがインベントリから外れた)が、その間に CDC が書き込んだ値が異なる可能性があります。 | Validation がこれらのテーブルを自動的に CHECKSUM で比較し、Cut over はその時刻以降に開始した一致を待ちます([§5.7](05-validation.md#57-ソーススキーマの変更とカットオーバー))。Step 1 のインベントリから外れたテーブルは比較できないため、Cut over ステップで **Continue without this check** により確認(acknowledge)してください。 |
-| **情報 — 「Can't re-check the source schema」** | ソースのパスワードはメモリ上にしかないため、アプリの再起動後はツールが接続できません。 | Connect ステップで再接続してください。 |
-| **黄 — 「Can't re-check the source schema」** | 最後の読み取りが失敗したか、キャプチャ対象テーブルを 1 つも見つけられませんでした(5 分後に再試行します)。 | その間、移行対象テーブルに DDL を実行しないでください。 |
+**Source schema changed on N captured table(s)** (赤)
 
-ソースが最終的な定義になった後でテーブルを揃え直すには:
+- **意味:** テーブルごとに 1 行で、変更の内容と行への影響が表示されます。Cut over は保留されます。dead letter のバナーがすでに報告している変更は、バナーだけに表示されます。
+- **対処:** [ソースのスキーマ変更に対処する手順](#42-cdc-は-スキーマ-ではなく-データ-を複製する--重要) に従い、**Check again** を選択します。
 
-| 変わったもの | 揃え直す方法 |
-|---|---|
-| 列の追加・名前変更 | **Fix target schema…** (そのテーブルに DLQ バナーがすでに表示している場合を除く): 新しい列は追加し、名前変更された列は値を保つよう名前を変更します。Validation がその列を比較できるよう、続けて Step 1 を再実行してください。キーの変更や、主キー・CDC キー列の名前変更では何も変更せず、生成列や除外設定で外している列は追加しません (ダイアログが理由と対処を示します)。 |
-| 列の削除、または型・NULL ルールの変更 | ソースの変更を元に戻すか: **Full Load + CDC** — Step 1 を再実行します (以後の再確認はそれと比較します)。Aurora DSQL のテーブルも変える必要がある場合は、CDC を追いつかせてから (Stream lag: caught up) Stop CDC、削除された列は先に Aurora DSQL で削除し (Drop & reload は新しい定義にないターゲット列を削除しません)、Full Load ステップで **Drop & reload** によりテーブルをリロードし、Start CDC します。列の型が変わった場合は、先に Schema Conversion で新しい型を指定します (Aurora DSQL は列の型をその場で変更できません)。CDC の停止中は移行対象テーブルにほかの DDL を実行しないでください。**CDC only** — ソースに合わせる必要がある部分は Aurora DSQL のテーブルを手作業で変更し、変更以降に CDC が書き込んだ行を修正してから (再生はされません)、Step 1 を再実行します。 |
-| 主キー | ソースでキーを戻すか、(Full Load + CDC) Step 1 を再実行して **Drop & reload** でリロードし、新しいキーで作り直します。キー列が名前変更または削除された場合は、先に Schema Conversion でテーブルを **Replace** により再適用します (Drop & reload は古いキー列の削除を拒否し、Aurora DSQL はその列を削除できません)。CDC only では **Start over** を使います。CDC キー列 (Composite key) が名前変更された場合、通知は Fix を表示せず、作り直す手順を自ら示します。 |
-| テーブルの名前変更・削除 | CDC は固定のテーブル一覧をキャプチャするため、その場で揃え直せません: ソースで名前を戻すか、**Start over** で新しい名前で移行してください。意図して削除した場合は Step 1 を再実行します: そのテーブルは再確認の対象から外れ、Cut over が確認(acknowledge)を求めます。 |
+**The source schema changed while CDC ran** (黄)
+
+- **意味:** 定義は再び一致していますが、その間に書き込まれた値が異なる可能性があります。
+- **対処:** CHECKSUM を実行します。Cut over は、その時点より後に開始した CHECKSUM の一致を待ちます ([§5.7](05-validation.md#57-ソーススキーマの変更と切り替え))。
+
+**Can't re-check the source schema**
+
+- **意味:** アプリの再起動によってソースのパスワードがなくなったか、前回の読み取りが失敗したか、テーブルが 1 つも見つかりませんでした。
+- **対処:** Connect ステップで同じデータベースに再接続するか、次に読み取るまで 5 分待ちます。その間、移行対象のテーブルに DDL を実行しないでください。
+
+Step 1 のインベントリにもうないテーブルは比較できません。Cut over ステップで **Continue without this check** を選択し、確認済みであることを示してください。
 
 ---
 
-**次へ:** [5. Validation →](05-validation.md)
+| ← 前へ | 次へ → |
+| :--- | ---: |
+| [3. Full Load の仕組み](03-full-load.md) | [5. Validation の仕組み](05-validation.md) |

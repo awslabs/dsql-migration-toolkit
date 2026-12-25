@@ -1012,7 +1012,7 @@ def test_the_manual_states_what_happens_to_these_keys(language: str) -> None:
     for spelled in ("`MATCH FULL`", "`RESTRICT`", "`NOT ENFORCED`"):
         assert spelled in schema, (language, spelled)
     assert "`DEFERRABLE" in schema, language
-    limits = _chapter(language, "06-limitations.md").split("## 6.1", 1)[1].split("## 6.2", 1)[0]
+    limits = _chapter(language, "06-limitations.md").split("## 6.1", 1)[1].split("## 6.3", 1)[0]
     for spelled in ("`PG_DEFERRABLE_KEY`", "`PG_FK_NOT_ENFORCED`", "`MATCH FULL`",
                     "`NOT ENFORCED`"):
         assert spelled in limits, (language, spelled)

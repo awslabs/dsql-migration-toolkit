@@ -93,51 +93,32 @@ def _state(*, streamed=False, checked=True, cdc_only=False, probe_error=None):
 
 _GATE = {
     "actions": {
-        "en": "on a **Full load + CDC** migration whose CDC stack has **streamed** — stopped "
-        "after a Start, its connectors in place, or a Start that CloudFormation rolled back — "
-        "every action that takes one is **refused**: **Start Full Load**, **Re-run Full Load** "
-        "and **Re-run all tables** are disabled, and the page header's **Re-run migration** starts "
-        "nothing",
-        "ko": "CDC 스택이 **스트리밍한 적 있는** **Full load + CDC** 마이그레이션 — Start 뒤에 멈췄거나, "
-        "커넥터가 그대로 있거나, CloudFormation이 Start를 롤백한 스택 — 에서는 새 워터마크를 가져가는 모든 "
-        "작업이 **거부됩니다**: **Start Full Load**, **Re-run Full Load**, **Re-run all tables**는 "
-        "비활성화되고, 페이지 헤더의 **Re-run migration**은 아무것도 시작하지 않습니다",
-        "ja": "CDC スタックが **ストリーミングしたことのある** **Full load + CDC** のマイグレーション — "
-        "Start の後に停止した、コネクタがそのまま残っている、または CloudFormation が Start をロールバック"
-        "したスタック — では、新しいウォーターマークを取る操作はすべて **拒否されます**: "
-        "**Start Full Load**、**Re-run Full Load**、**Re-run all tables** は無効になり、ページヘッダーの "
-        "**Re-run migration** は何も開始しません",
+        "en": "refuses every action that takes a new start point: **Start Full Load**, **Re-run "
+        "Full Load**, **Re-run all tables**, and **Re-run migration** in the page header",
+        "ko": "시작 지점을 새로 기록하는 동작을 모두 거부합니다. **Start Full Load**, **Re-run Full "
+        "Load**, **Re-run all tables**, 그리고 페이지 헤더의 **Re-run migration**입니다",
+        "ja": "新しい開始位置を記録する操作をすべて拒否します。対象は、**Start Full Load**、**Re-run "
+        "Full Load**、**Re-run all tables** と、ページヘッダーの **Re-run migration** です",
     },
     "why": {
-        "en": "Stop CDC (and a rolled-back Start) removes the sink without draining it, so its "
-        "consumer group would re-apply changes older than the new snapshot over the reloaded "
-        "tables, while the source skips the changes between the old stop point and the new "
-        "snapshot",
-        "ko": "Stop CDC(그리고 롤백된 Start)는 싱크를 드레인하지 않고 제거하므로, 그 싱크의 컨슈머 그룹은 "
-        "새 스냅샷보다 오래된 변경을 다시 적재한 테이블 위에 다시 적용하고, 그동안 소스는 이전 정지 지점과 "
-        "새 스냅샷 사이의 변경을 건너뜁니다",
-        "ja": "Stop CDC (およびロールバックされた Start) は sink をドレインせずに削除するため、その sink の"
-        "コンシューマグループは新しいスナップショットより古い変更を再ロードしたテーブルの上に再適用し、その"
-        "一方でソースは以前の停止位置と新しいスナップショットの間の変更をスキップします",
+        "en": "old changes that would overwrite the reloaded tables, and some newer changes would "
+        "be skipped",
+        "ko": "이전 변경이 다시 적재한 테이블을 덮어쓰고, 더 새로운 변경 중 일부는 건너뛰기 때문입니다",
+        "ja": "古い変更が、ロードし直したテーブルを上書きします。より新しい変更の一部は、飛ばされます",
     },
     "route": {
-        "en": "**Delete CDC infrastructure** and deploy it again (the new stack starts with "
-        "empty topics), then **Re-run Full Load** choosing **Drop & reload** (on PostgreSQL that "
-        "creates the replication slot again at its own snapshot point), then **Start CDC**",
-        "ko": "**Delete CDC infrastructure** 후 다시 배포(새 스택은 빈 토픽으로 시작), 그다음 **Re-run Full "
-        "Load**를 **Drop & reload**로(PostgreSQL에서는 복제 슬롯을 자신의 스냅샷 지점에 다시 만듦), 그다음 "
-        "**Start CDC**",
-        "ja": "**Delete CDC infrastructure** して再デプロイ (新しいスタックは空のトピックで始まります)、次に "
-        "**Drop & reload** で **Re-run Full Load** (PostgreSQL ではレプリケーションスロットが自身の"
-        "スナップショット位置に作り直されます)、次に **Start CDC** です",
+        "en": "**Delete CDC infrastructure**, and deploy it again. The new stack starts with empty "
+        "topics. 3. Choose **Re-run Full Load** with **Drop & reload**. 4. Choose **Start CDC**",
+        "ko": "**Delete CDC infrastructure**를 선택하고 다시 배포합니다. 새 스택의 토픽은 비어 있습니다. "
+        "3. **Drop & reload**로 **Re-run Full Load**를 실행합니다. 4. **Start CDC**를 선택합니다",
+        "ja": "**Delete CDC infrastructure** を選択し、もう一度デプロイします。新しいスタックは、空のトピックで"
+        "始まります。 3. **Re-run Full Load** を **Drop & reload** で実行します。 4. **Start CDC** を"
+        "選択します",
     },
     "unread": {
-        "en": "a new start point **waits** rather than guessing: the notice says so and points "
-        "at **Re-check CDC state** on the CDC step",
-        "ko": "새 시작 지점은 추측하지 않고 **기다립니다**: 알림이 그렇게 말하고 CDC 단계의 "
-        "**Re-check CDC state**를 알려 줍니다",
-        "ja": "新しい開始位置は推測せずに **待ちます**: 通知がそう述べ、CDC ステップの "
-        "**Re-check CDC state** を示します",
+        "en": "you cannot take a new start point yet. Choose **Re-check CDC state** on the CDC step",
+        "ko": "시작 지점을 새로 기록할 수 없습니다. CDC 단계에서 **Re-check CDC state**를 선택하세요",
+        "ja": "新しい開始位置を記録できません。CDC ステップで **Re-check CDC state** を選択してください",
     },
     # G25 round 7 moved this pin with the text: a restart after Stop CDC is gapless only while
     # the CDC topics retain the sink's unapplied changes (rule D), and switching to Full load
@@ -149,26 +130,22 @@ _GATE = {
     # (FullLoadRefusedError) are CHANGELOG detail ("the page header's Run starts nothing" stays in
     # "actions").
     "not-gated": {
-        "en": "Original start point: **Retry unfinished tables**, **Reload specific tables**, a "
-        "per-table **Reload**, **Change & reload**",
-        "ko": "원래 시작 지점: **Retry unfinished tables**, **Reload specific tables**, 테이블별 "
-        "**Reload**, **Change & reload**",
-        "ja": "元の開始位置: **Retry unfinished tables**、**Reload specific tables**、テーブルごとの "
-        "**Reload**、**Change & reload**",
+        "en": "\"Keeps the start point\" means **Retry unfinished tables**, **Reload specific "
+        "tables**, a table's **Reload**, and **Change & reload**",
+        "ko": "\"시작 지점을 유지하는 동작\"은 **Retry unfinished tables**, **Reload specific tables**, "
+        "테이블의 **Reload**, **Change & reload**입니다",
+        "ja": "「開始位置を維持する操作」は、**Retry unfinished tables**、**Reload specific tables**、"
+        "テーブルごとの **Reload**、**Change & reload** を指します",
     },
     "converge": {
-        "en": "Allowed: CDC continues from where it stopped (as above), and the reloaded tables "
-        "converge.",
-        "ko": "허용: CDC는 멈춘 곳에서 이어 가며(위와 같음), 다시 적재한 테이블은 수렴합니다.",
-        "ja": "許可: CDC は止まったところから続き(上と同じ)、再ロードしたテーブルは収束します。",
+        "en": "Stopped after it streamed | Refused. Use the procedure. | Allowed.",
+        "ko": "스트리밍한 뒤 멈춤 | 거부됩니다. 위 절차를 따릅니다. | 가능합니다.",
+        "ja": "ストリーミングした後に停止 | 拒否されます。上の手順に従います。 | 実行できます。",
     },
     "no-detour": {
-        "en": "The Full Load step does not gate a **Full load only** or **CDC only** migration, but "
-        "switching to one is no way around this gate",
-        "ko": "Full Load 단계는 **Full load only**와 **CDC only** 마이그레이션을 막지 않지만, 그 "
-        "유형으로 바꿔도 이 게이트를 우회할 수는 없습니다",
-        "ja": "Full Load ステップは **Full load only** と **CDC only** のマイグレーションを制限しませんが、"
-        "それらに切り替えてもこのゲートは回避できません",
+        "en": "Changing the migration type does not avoid this rule",
+        "ko": "마이그레이션 유형을 바꿔도 이 규칙을 피할 수 없습니다",
+        "ja": "移行タイプを変えても、この規則は変わりません",
     },
 }
 
@@ -228,31 +205,29 @@ def test_chapter_3_states_the_new_start_point_gate_as_the_code_applies_it(lang: 
 # per-table reload that is never gated.
 _RUNBOOK = {
     "steps": {
-        "en": "Stop CDC if it is running → **Delete CDC infrastructure** and deploy it again → "
-        "**Re-run Full Load** (**Re-run all tables** when some failed) choosing **Drop & reload** "
-        "→ **Start CDC**, which starts from the new Full Load's start point → **Re-run "
-        "validation**",
-        "ko": "CDC가 실행 중이면 Stop CDC → **Delete CDC infrastructure** 후 다시 배포 → **Re-run Full "
-        "Load**(일부가 실패했다면 **Re-run all tables**)를 **Drop & reload**로 → **Start CDC**(새 Full "
-        "Load의 시작 지점에서 시작) → **Re-run validation**",
-        "ja": "CDC が動いていれば Stop CDC → **Delete CDC infrastructure** して再デプロイ → **Drop & "
-        "reload** で **Re-run Full Load**（一部が失敗していれば **Re-run all tables**）→ **Start CDC**"
-        "（新しい Full Load の開始位置から始まります）→ **Re-run validation**",
+        # (English: a numbered list; the order is pinned by _STEP_ORDER_EN)
+        "en": "**Delete CDC infrastructure**, then deploy it again.",
+        "ko": "**Delete CDC infrastructure**를 선택하고, 인프라를 다시 배포합니다.",
+        "ja": "**Delete CDC infrastructure** を選択し、もう一度デプロイします。",
     },
     "not-gapless": {
-        "en": "a resume after a Full Load that took a new start point is **not** gapless",
-        "ko": "새 시작 지점을 가져간 Full Load 뒤의 재개는 **빈틈 없지 않습니다**",
-        "ja": "新しい開始位置を取った Full Load の後の再開には **ギャップがない保証がありません**",
+        "en": "after a Full Load with a new start point is **not** gapless",
+        "ko": "새 시작 지점으로 Full Load를 한 뒤 그 스택을 재개하면 **빈틈 없이 이어지지 않습니다**",
+        "ja": "新しい開始位置で Full Load を実行した後にそのスタックを再開しても、**ギャップのない"
+        "継続にはなりません**",
     },
     "one-table": {
-        "en": "of specific tables (CDC stopped) keeps the **original** start point, so the "
-        "per-table way forward in 5.5–5.7 is never gated",
-        "ko": "특정 테이블의 **Drop & reload**(CDC를 멈춘 채)는 **원래** 시작 지점을 유지하므로, 5.5~5.7의 "
-        "테이블별 해결 경로는 전혀 막히지 않습니다",
-        "ja": "特定のテーブルの **Drop & reload**（CDC を停止して）は **元の** 開始位置を維持するため、"
-        "5.5〜5.7 のテーブルごとの対処手順はまったく制限されません",
+        "en": "keeps the original CDC start point",
+        "ko": "원래의 CDC 시작 지점을 유지하므로",
+        "ja": "CDC の元の開始位置が維持されます",
     },
 }
+
+
+_STEP_ORDER_EN = (
+    "**Stop CDC**", "**Delete CDC infrastructure**", "**Re-run Full Load**", "**Drop & reload**",
+    "**Start CDC**", "**Re-run validation**",
+)
 
 
 @pytest.mark.parametrize("lang", LANGS)
@@ -291,6 +266,11 @@ def test_validations_runbook_puts_new_topics_before_the_re_run(lang: str) -> Non
     page = _page(lang, _PAGE_05)
     for key in ("steps", "not-gapless", "one-table"):
         assert _has(lang, page, _RUNBOOK[key][lang]), (lang, key)
+    card = {"en": "**Full load + CDC, or CDC only**", "ko": "**Full load + CDC 또는 CDC only** 카드는",
+            "ja": "**Full load + CDC または CDC only**"}
+    steps = page[page.index(_flat(lang, card[lang])) :]
+    at = [steps.index(_flat(lang, word)) for word in _STEP_ORDER_EN]
+    assert at == sorted(at), at
 
 
 # -- (B) the CDC monitor's invalidated-slot notice ------------------------------------------
@@ -565,38 +545,19 @@ def test_no_page_promises_a_resume_after_a_new_start_point_full_load(lang: str) 
 # a MySQL source Start CDC refuses a newer one whatever the migration type (decision A2).
 _CH06 = {  # 2026-10-26: the lead sentence and the route stay; the per-engine refusals are table cells now
     "en": (
-        "Wherever this chapter sends you to **Re-run Full Load with \"Drop & reload\"** (or "
-        "**Re-run all tables**), or to a newer **Manual** start point, to give CDC a newer start "
-        "point, that start point is **refused** while this migration's CDC stack has streamed — "
-        "stopped after a Start, its connectors in place, or a Start CloudFormation rolled back.",
-        "**Delete CDC infrastructure** and deploy it again first, then the re-run (or the Manual "
-        "point), then **Start CDC**",
-        "The Full Load step refuses the re-run",
-        "Start CDC refuses a start point newer than the one the stack last started from, whatever "
-        "the migration type, so a detour through **Full load only** does not get around it",
-    ),
+            'If the CDC stack has streamed, choose **Delete CDC infrastructure** and deploy it again',
+            'the Full Load step refuses the re-run',
+            'On MySQL, Start CDC refuses a newer start point, whatever the migration type',
+        ),
     "ko": (
-        "이 장에서 CDC에 더 새로운 시작 지점을 주기 위해 **Re-run Full Load를 \"Drop & reload\"로**(또는 "
-        "**Re-run all tables**) 실행하거나 더 새 **Manual** 시작 지점을 쓰라고 안내하는 곳은 모두, 이 "
-        "마이그레이션의 CDC 스택이 스트리밍한 적 있는 동안 — Start 뒤에 멈췄거나, 커넥터가 그대로 있거나, "
-        "CloudFormation이 Start를 롤백한 동안 — 그 시작 지점이 **거부됩니다**.",
-        "먼저 **Delete CDC infrastructure** 후 다시 배포하고, 그다음 재실행(또는 Manual 지점), "
-        "그다음 **Start CDC**",
+        "CDC 스택이 스트리밍한 적이 있으면 **Delete CDC infrastructure**를 선택하고 다시 배포합니다",
         "Full Load 단계가 재실행을 거부합니다",
-        "Start CDC가 마이그레이션 유형과 상관없이 스택이 마지막으로 시작한 지점보다 새 시작 지점을 "
-        "거부하므로, **Full load only**를 거쳐 돌아와도 우회되지 않습니다",
+        "마이그레이션 유형과 상관없이 Start CDC가 더 새로운 시작 지점을 거부합니다",
     ),
     "ja": (
-        "この章が CDC により新しい開始位置を与えるために **Drop & reload で Re-run Full Load**(または "
-        "**Re-run all tables**)、またはより新しい **Manual** の開始位置を案内している箇所はすべて、この"
-        "マイグレーションの CDC スタックがストリーミングしたことのある間 — Start の後に停止した、コネクタが"
-        "そのまま残っている、または CloudFormation が Start をロールバックした間 — その開始位置は "
-        "**拒否されます**。",
-        "先に **Delete CDC infrastructure** して再デプロイし、次に再実行 (または Manual の位置)、次に "
-        "**Start CDC** です",
-        "Full Load ステップがその再実行を拒否します",
-        "Start CDC がマイグレーションの種類にかかわらず、スタックが最後に開始した位置より新しい開始位置を"
-        "拒否するため、**Full load only** を経由しても回避できません",
+        "CDC スタックがストリーミングしたことがある場合は、**Delete CDC infrastructure** を選択し、もう一度デプロイします",
+        "Full Load ステップが再実行を拒否します",
+        "MySQL では、移行タイプにかかわらず、Start CDC がより新しい開始位置を拒否します",
     ),
 }
 # Chapter 4's binlog bullet carries the same condition in its parenthesis (the reason is §4.3's

@@ -132,7 +132,7 @@ set -a; source .env; set +a
 **`extra_on_target`**(아직 복제 안 된 소스 삭제)을 샘플 PK와 함께 리포트합니다. 판정이
 **`ZERO DATA LOSS`가** 되는 것은 모든 테이블에서 `missing == 0` 이고 `extra == 0` 일 때뿐입니다.
 
-**언제 쓰나:** 소스 변경이 멈추고 CDC가 드레인된 뒤 — 컷오버 전, 아무것도 손실되지 않았다는 증거.
+**언제 쓰나:** 소스 변경이 멈추고 CDC가 드레인된 뒤 — cut over 전, 아무것도 손실되지 않았다는 증거.
 
 ### 선택: op-log 교차 확인
 op-log(`{ts, op, table, pk}` 형식의 JSONL)를 기록하는 스크립트로 변경을 주입했다면, `--op-log <파일>`을
@@ -157,7 +157,7 @@ set -a; source .env; set +a
 # CDC 중: 타깃이 따라잡는지 확인
 .venv/bin/python scripts/compare_rows.py -t sales.orders --watch 10
 
-# 컷오버 전(소스 정지, CDC 드레인): 무손실 증명
+# cut over 전(소스 정지, CDC 드레인): 무손실 증명
 .venv/bin/python scripts/cdc_consistency_check.py --schema sales --tables orders customers payments
 ```
 

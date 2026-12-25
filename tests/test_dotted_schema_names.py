@@ -268,8 +268,8 @@ _BOTH_ENGINES = {"en": "#### Both engines", "ko": "#### 두 엔진 공통", "ja"
 # MySQL's RENAME TABLE refuses to move a table that has triggers into another database
 # (ER_TRG_IN_WRONG_SCHEMA), so the rename drops them first, as the finding says.
 _DROP_TRIGGERS_FIRST = {
-    "en": "dropping its triggers first",
-    "ko": "트리거를 먼저 삭제한 뒤",
+    "en": "drop the tables' triggers, and move each table",
+    "ko": "트리거를 삭제한 뒤, `RENAME TABLE`로 각 테이블을 옮기세요",
     "ja": "トリガーを先に削除してから",
 }
 
@@ -288,7 +288,7 @@ def test_the_manual_lists_the_finding_as_blocking_on_both_engines(language: str)
     blocking = evaluation.split(_BOTH_ENGINES[language], 1)[1].split("(Review needed)", 1)[0]
     assert "(Unsupported)" in blocking
     assert f"(`{DOTTED_SCHEMA_RULE_ID}`) |" in blocking
-    remedy = blocking.split(f"(`{DOTTED_SCHEMA_RULE_ID}`) |", 1)[1].split(" |", 1)[0]
+    remedy = blocking.split(f"(`{DOTTED_SCHEMA_RULE_ID}`) |", 1)[1]  # the steps are after the table
     assert "`RENAME TABLE`" in remedy and "`ALTER SCHEMA … RENAME TO …`" in remedy
     assert _DROP_TRIGGERS_FIRST[language] in remedy
     limits = " ".join((manual / "06-limitations.md").read_text(encoding="utf-8").split())

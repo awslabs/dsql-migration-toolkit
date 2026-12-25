@@ -1546,9 +1546,12 @@ def test_the_manual_says_finish_waits_for_the_pass_keys_in_two_holds() -> None:
         # (2026-10-28) The runbook keeps the two facts a user acts on: apply the keys again after
         # the final drain (a CDC start and Start CDC's Remove foreign keys clear the last apply),
         # and that keys not in place and keys not validated are two holds with a choice each.
-        "en": ("**Remove foreign keys**", "two separate holds, each with its own choice"),
-        "ko": ("**Remove foreign keys**", "서로 다른 두 보류이고 각각 따로 선택합니다"),
-        "ja": ("**Remove foreign keys**", "別々の二つの保留で、それぞれに別の選択があります"),
+        "en": ("**Remove foreign keys**", "**Cut over without enforced foreign keys**",
+               "**Cut over without this check**"),
+        "ko": ("**Remove foreign keys**", "**Cut over without enforced foreign keys**",
+               "**Cut over without this check**"),
+        "ja": ("**Remove foreign keys**", "**Cut over without enforced foreign keys**",
+               "**Cut over without this check**"),
     }
     for lang, phrases in needles.items():
         flat = " ".join((manual / lang / "10-conclusion.md").read_text(encoding="utf-8").split())

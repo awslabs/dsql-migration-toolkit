@@ -1,500 +1,540 @@
 # 7. Performance, tuning, and why this design
 
+[User Manual](README.md) › 7. Performance, tuning, and why this design
+
 _Language: **English** | [한국어](../ko/07-performance-and-tuning.md) | [日本語](../ja/07-performance-and-tuning.md)_
 
-> **Prev:** [6. Limitations](06-limitations.md)
+**Most migrations need no tuning.** The defaults fit Aurora DSQL's limits and put a modest load on
+your source. Use this chapter when a load is too slow, when the source is busy, or when you size the
+task for a large run.
 
-The defaults fit Aurora DSQL's limits and keep the load on your source modest, so **most
-migrations need no tuning**: a large table is already read and written in primary-key
-ranges, and the batches in flight are capped where Aurora DSQL stops gaining from more.
-For a large run, set *Tables in parallel* to the task's vCPU count, up to 16
-([§7.2](#72-tuning-parallelism)); if the source serves production traffic, start at 2–4
-instead and raise it while you watch the source
-([§7.3](#73-minimizing-impact-on-the-source)). What the tool already does to fit Aurora
-DSQL is in [§7.1](#71-what-the-tool-does-for-you-on-aurora-dsql).
+| Your case | What to do |
+|---|---|
+| A large migration | Set *Tables in parallel* to the task's vCPU count, up to 16 ([§7.2](#72-tuning-parallelism)). |
+| The source serves production traffic | Start *Tables in parallel* at 2 to 4, and raise it while you watch the source ([§7.3](#73-minimizing-impact-on-the-source)). |
+| CDC falls behind | Raise *Sink compute (MCU)* ([§7.2](#sink-compute)). |
+| Writes stay slow after cut over | Check the primary key ([§7.1](#primary-key-strategy--avoid-hot-partitions)) or tune the query ([§7.4](#74-tuning-an-individual-query)). |
 
-> Every design choice below maps to a documented Aurora DSQL behavior or limit. Sources:
-> [DSQL quotas & limits](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html),
-> [Concurrency control](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-concurrency-control.html),
-> [PostgreSQL→DSQL migration guide](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-postgresql-compatibility-migration-guide.html),
-> [Asynchronous indexes](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-create-index-async.html),
-> [Primary keys](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-primary-keys.html).
+**Topics**
 
----
+- [7.1 What the tool does for you on Aurora DSQL](#71-what-the-tool-does-for-you-on-aurora-dsql)
+- [7.2 Tuning parallelism](#72-tuning-parallelism)
+- [7.3 Minimizing impact on the source](#73-minimizing-impact-on-the-source)
+- [7.4 Tuning an individual query](#74-tuning-an-individual-query)
+- [7.5 Measured on live infrastructure — what backs §7.1 and §7.2](#75-measured-on-live-infrastructure--what-backs-71-and-72)
+- [7.6 The Settings dialog](#76-the-settings-dialog)
 
 ## 7.1 What the tool does for you on Aurora DSQL
 
-Each row pairs a documented Aurora DSQL behavior or limit with what the tool does about
-it:
+The tool already works within these Aurora DSQL limits and behaviors, so you configure nothing for
+them:
 
 | Aurora DSQL behavior | What the tool does |
 |---|---|
-| Write conflicts are detected at commit, and the losing transaction fails with `40001` (there are no row locks) | Keeps every write transaction small and idempotent (a Full Load batch or CDC chunk is at most 3,000 rows, written by primary key), so a re-run is cheap and safe |
-| A transaction holds at most 3,000 rows and 10 MiB, runs at most 5 minutes, and carries one DDL | Batches to at most 3,000 rows and an 8 MiB byte budget, and runs one DDL per transaction |
-| Storage is partitioned by primary key, so a primary-key-ordered stream of inserts goes to one key range at a time (in October 2026 measurements, before Aurora DSQL's November 2026 storage upgrade, about 20,000 rows/s whatever the batch size or the batches in flight) | Reads a large table in primary-key ranges, so its writes go to several key ranges at once, and caps the batches in flight at 2 per key range (never fewer than 4 per table or part unless *Batches per table* is lower) and 128 per run: more would only wait (§7.2) |
-| `CREATE INDEX ASYNC` builds an index in the background | Creates a table's secondary indexes while it is empty, before any row: Schema Conversion's apply does, and a **Drop & reload** does again and waits up to 10 minutes for the builds before loading. Measured, an index builds far faster on the empty table, so the load and its index builds end sooner (§7.5) |
-| IAM tokens last about 15 minutes, and connections end after 60 | Renews the token before it expires, and at once if Aurora DSQL refuses it, so an hours-long load or CDC stream never stalls on authentication |
-| There is no logical-replication slot to target | Copies with its own bulk loader (keyset streaming: resumable, bounded memory), then streams changes through Debezium → MSK → a custom sink; Kafka buffers the changes, so the sink can fall behind during a conflict burst without losing events |
+| A transaction holds at most 3,000 rows and 10 MiB, runs at most 5 minutes, and carries one DDL statement. | Writes batches of at most 3,000 rows and about 8 MiB. Runs one DDL statement per transaction. |
+| There are no row locks. A write conflict fails at commit with `40001`. | Retries the transaction. A repeated write never creates a duplicate row. |
+| Rows are stored in primary-key order, so inserts in key order all go to one key range. | Reads and writes a large table in several key ranges at once ([§7.2](#key-ranges-of-a-large-table)). |
+| Indexes are built in the background (`CREATE INDEX ASYNC`). | Creates secondary indexes on the empty table, where they build much faster. **Drop & reload** waits up to 10 minutes for them before it loads. |
+| Sign-in tokens are short-lived, and a connection ends after 60 minutes. | Renews tokens and connections itself, so a load or CDC stream can run for hours. |
 
-**When a write fails.** After a `40001` conflict the tool re-runs the **whole
-transaction** with exponential backoff and jitter, so workers that collided do not retry
-in lockstep. A dropped connection or an expired IAM token is reconnected and retried too.
-So is Aurora DSQL's `XX000` ("server unavailable"), a temporary service condition. If
-retrying outlasts its budget, the Full Load batch fails (use **Retry unfinished tables**;
-no row is quarantined for it) and the sink has Kafka Connect redeliver its batch (no row
-is dead-lettered for it); if it keeps recurring, contact AWS Support. Any other error is
-not retried: the Full Load splits the batch down to the rejected row and quarantines it,
-the sink sends it to the DLQ, and every healthy row still lands.
+The limits are in the AWS documentation:
+[quotas and limits](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html),
+[concurrency control](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-concurrency-control.html),
+[PostgreSQL compatibility](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-postgresql-compatibility-migration-guide.html),
+[asynchronous indexes](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-create-index-async.html) and
+[primary keys](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-primary-keys.html).
+
+### When a write fails
+
+What happens next depends on the error:
+
+| Error | Full Load | CDC |
+|---|---|---|
+| **Temporary:** a conflict (`40001`), Aurora DSQL briefly unavailable (`XX000`), a lost connection or an expired token | Runs the whole transaction again after a growing wait. If the attempts run out, the table fails and no row is quarantined for it. Choose **Retry unfinished tables**. | Runs the whole transaction again, and keeps trying. No row is dead-lettered for it. |
+| **Any other error,** such as a value that does not fit | Quarantines only the rejected row. The other rows are written. | Sends only the rejected row to the DLQ. The other rows are written. |
+
+If `XX000` keeps coming back, contact AWS Support.
 
 ### Primary-key strategy — avoid hot partitions
 
-Aurora DSQL **partitions and distributes storage by primary key**, and AWS's guidance is
-explicit: **"Choose a random primary key… Avoid patterns that increase contention on
-single keys."** A MySQL `AUTO_INCREMENT` key is monotonic, so every new row targets the
-same rightmost key range: the application's inserts after cut over (and CDC's while it
-streams them) converge on one partition, and write latency climbs **even though the rows
-never logically conflict**. The Full Load spreads a large table's writes over key ranges
-itself ([§7.2](#72-tuning-parallelism)).
+**A key that always increases sends every new row to the same partition.** A MySQL `AUTO_INCREMENT`
+key is an example. Under heavy inserts, write latency can then rise even though no two rows
+conflict. AWS recommends a randomly distributed primary key for tables with high write volumes.
 
-The tool flags such keys at **Evaluation** (`AUTO_INCREMENT` → `MANUAL`) and lets you
-choose a strategy per table in **Schema Conversion**: a cached identity column (the
-default for a single-column key that `bigint` holds), keeping the integer key, or a
-composite key
-([Choose the primary-key strategy](02-evaluation-and-schema-conversion.md#choose-the-primary-key-strategy)).
+This matters for your application's inserts after cut over, and for CDC's inserts before it. The Full
+Load spreads its own writes over several key ranges.
+
+Evaluation reports these keys (`AUTO_INCREMENT`). You choose a strategy for each table in Schema
+Conversion: a cached identity column, the source's integer key, or a composite key. A cached identity
+column is the default for a single-column key that `bigint` can hold. See
+[Choose the primary-key strategy](02-evaluation-and-schema-conversion.md#choose-the-primary-key-strategy).
 
 #### The composite-key option for a hot partition
 
-Schema Conversion can put a high-cardinality column you choose in front of a table's
-original key, such as `(customer_id, id)` instead of `(id)`, so inserts scatter across
-many key ranges instead of one rightmost partition.
+A composite key puts a column with many distinct values in front of the original key. For example,
+`(id)` becomes `(customer_id, id)`. Every write to the table is then spread over many key ranges,
+including CDC's writes and your application's writes after cut over.
 
-Reach for it when a table's writes are demonstrably hot-partitioned (`CommitLatency` shows
-a long tail under load, seconds at p99 and tens of seconds at the maximum, while the OCC
-conflict rate stays near zero) **and** the table has a natural high-cardinality grouping
-column. Measured on Aurora DSQL, bigger batches and more batches in flight do not move a
-hot key range (one took about 20,000 rows/s whatever was in flight); only spreading the
-writes across key ranges does. The Full Load does that for a large table by reading it in
-key ranges (§7.2); a composite key does it for every write to the table, the
-application's after cut over and CDC's included. If the load is bound by something else,
-such as client CPU, a composite key buys nothing: measure first (see
-[§7.5](#75-measured-on-live-infrastructure--what-backs-71-and-72)).
+Choose it only when both of these are true:
 
-- **The source is never changed**, only the Aurora DSQL target key. A
-  `CREATE UNIQUE INDEX ASYNC` keeps the original key unique, so lookups and constraints on
-  it still hold.
-- **Your application changes with it.** After cut over, its queries, joins and upserts
-  must use the composite key, and the leading column must never change (Aurora DSQL
-  primary keys cannot be updated in place). The list of leading columns offers only
-  columns that pass Aurora DSQL's key limits (`NOT NULL`, an indexable type, and at most 8
-  columns and 1 KiB in total).
-- **Full Load and CDC both handle it**, on both engines. CDC needs infrastructure deployed
-  by this version ([Chapter 6](06-limitations.md)). On a **PostgreSQL** source it also
-  needs **`REPLICA IDENTITY FULL` on the table and every partition for the whole run**,
-  because a `DELETE` otherwise does not carry the added key column: the prerequisites
-  block Start without it, and the CDC monitor re-checks it while CDC runs
+- **The writes hit one partition.** Under load, `CommitLatency` has a long tail (seconds at p99, tens
+  of seconds at the maximum), while conflicts (`OccConflicts`) stay near zero.
+- **The table has a natural leading column** with many distinct values, such as a customer ID.
+
+If something else limits the load, such as the task's CPU, a composite key does not help. Measure
+first.
+
+Before you choose it, consider the following:
+
+- **Your application must change.** After cut over, its queries, joins and upserts must use the
+  composite key.
+- **The leading column must never change its value.** Aurora DSQL cannot update a primary key in place.
+- **Not every column qualifies.** The app lists only `NOT NULL` columns of a type Aurora DSQL can
+  index. A key has at most 8 columns and 1 KiB in total.
+- **The original key stays unique.** The tool adds a unique index on it. The source is not changed.
+- **CDC needs current infrastructure.** If an earlier version of the tool deployed it, see
+  [Chapter 6](06-limitations.md#cdc-infrastructure-deployed-by-an-earlier-version).
+- **On a PostgreSQL source, CDC also needs `REPLICA IDENTITY FULL`** on the table and on every
+  partition, for the whole run. Without it, Start is blocked
   ([§5.6](05-validation.md#56-re-keyed-postgresql-tables-and-cut-over)).
-
----
 
 ## 7.2 Tuning parallelism
 
-Raise a setting when a phase is too slow and the hardware has room; lower it to protect a
-busy source. **Full Load** and **Validation** are tuned with environment variables or in
-**Settings** (§7.6); **CDC** is sized for you. For a Full Load the setting that matters is
-*Tables in parallel*: the key ranges and the batches in flight are already sized from the
-measurements in §7.5.
+Raise a setting when a phase is too slow and the hardware has room. Lower it to protect a busy source.
+For a Full Load, the setting that matters is *Tables in parallel*. CDC is sized for you.
+
+### Where to change a setting
+
+| Where | When it applies | How long it lasts |
+|---|---|---|
+| **Settings** in the sidebar ([§7.6](#76-the-settings-dialog)) | Full Load and Validation: the next run. CDC: the next Start CDC. | Until the app restarts |
+| An environment variable of the app | After a restart of the app, or a redeploy on Fargate | Until you change it |
+
+Experiment in **Settings**. Then put the values that you want to keep in environment variables:
+
+- **ECS Fargate:** add them to the container's `Environment` block in `deploy/cloudformation.yaml`, or in
+  your own task definition, and redeploy.
+- **Single EC2 host:** append each one to `/etc/dsql-migrator.env` with the following commands. Do not
+  open the file, because it also holds the app's cookie-signing secret.
+
+  ```bash
+  echo '<NAME>=<value>' | sudo tee -a /etc/dsql-migrator.env >/dev/null
+  sudo systemctl restart dsql-migrator
+  ```
+
+- **Local run:** export them in the shell you launch `dsql-migration-toolkit ui` from. The app does not
+  read these settings from `.env`.
 
 ### Full Load
 
-| Setting (env var) | Default | Bound | Effect |
+The next two tables list the Full Load settings. The names in italics are the labels in
+**Settings → Full Load**. Two of them exist only as environment variables.
+
+| Setting (env var) | Default | Range | What it does |
 |---|---|---|---|
-| `DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM` | 4 | ≤ 16 | How many tables, or parts of a large table, load at once: one worker process and one source connection each. Set it to the task's vCPU count, up to 16, for a large run. |
-| `DSQL_MIGRATOR_FULL_LOAD_BATCH_PARALLELISM` | 8 | ≤ 32 | At most this many batches in flight per table or part, each on its own Aurora DSQL connection. Within that, the tool keeps up to 2 per key range it is read in, never fewer than 4 unless this is lower (and at most 128 per run), so for a table read in one or two key ranges a value above 4 changes nothing. |
-| `DSQL_MIGRATOR_FULL_LOAD_BATCH_ROWS` | 2000 | ≤ 3000 | Rows per batched write (hard-capped at DSQL's 3000-row limit). |
-| `DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS` | 20 | 1–100 | How many times one batch is tried: a write conflict (`40001`), Aurora DSQL being briefly unavailable (`XX000`) or a lost connection retries it after a growing wait (at most about 66 s of waiting in all at 20). A batch that runs out fails its table, which **Retry unfinished tables** reloads; no row is quarantined for it. Raise it only if tables fail this way while many connections drop at once. |
-| `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS` | `0` (automatic) | ≤ 32 | How many primary-key ranges (K) a **large** table is read and written in ([§3.8](03-full-load.md#38-parallel-loading)). `0`: one range per 2,500,000 estimated rows from 5,000,000, at most 32; `1`: off; `2`–`32`: exactly that many. Needs *Tables in parallel* above 1 and an integer leading primary-key column. Also *Reader shards per large table* in **Settings → Full Load**. |
-| `DSQL_MIGRATOR_FULL_LOAD_SHARD_MIN_ROWS` | 1000000 | — | A table must have at least this many (estimated) rows to be split (automatic also needs 5,000,000); smaller tables use one reader. |
+| `DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM` | 4 | 1–16 | *Tables in parallel*: how many tables, or parts of a large table, load at once. Each uses one worker process and one source connection. |
+| `DSQL_MIGRATOR_FULL_LOAD_READER_SHARDS` | `0` (automatic) | ≤ 32 | *Reader shards per large table*: how many key ranges a large table is read and written in. `0` chooses by size, `1` turns it off, and `2`–`32` sets the number for every table large enough to split. |
+| `DSQL_MIGRATOR_FULL_LOAD_SHARD_MIN_ROWS` | 1000000 | ≥ 1 | The fewest estimated rows a table needs to be split. Automatic also needs 5,000,000. Environment variable only. |
+| `DSQL_MIGRATOR_FULL_LOAD_MAX_SOURCE_THREADS_RUNNING` | `0` (off) | 0–10000 | *Source-load throttle (max Threads_running)*: pauses reads while the source is busier than this ([§7.3](#pause-reads-when-the-source-is-busy)). |
 
-> **Key ranges: why they help, and what they cost.** Aurora DSQL writes one key range of a
-> table at about 20,000 rows/s whatever the batch size or the batches in flight (measured
-> in October 2026, before Aurora DSQL's November 2026 storage upgrade, which AWS says
-> raises write throughput, most for a table whose primary key always increases), so a
-> large table loads faster with its writes spread over several key ranges (a 150M-row
-> PostgreSQL table in 32 ranges loaded at about 205,000 rows/s, §7.5). How the ranges are
-> read depends on the source:
->
-> - **PostgreSQL:** the ranges share one snapshot and are read by as many worker processes
->   as the table's share of the run's estimated rows (at most *Tables in parallel*).
-> - **MySQL:** one reader session reads every range from one snapshot, so the table takes
->   one source connection and one worker process, which keeps about one core busy: a huge
->   MySQL table loads at one core's pace (about 25,000–55,000 rows/s in our runs,
->   depending on the host).
->   In **Full load + CDC** from a binlog start point, an explicit value of 2 or more reads
->   it in separate-snapshot parts instead, one process each, if every unique key includes
->   the leading key column (150M rows in 16 parts: about 164,000 rows/s overall, against
->   about 55,500 steady in one session). The copy is then consistent only once CDC
->   replays it, so the tool refuses the routes that would skip that replay: unticking the
->   table, switching to Full load only, or starting CDC from a later point
->   ([§3.8](03-full-load.md#38-parallel-loading)).
->
-> **The trade-off:** on PostgreSQL, and for MySQL's separate-snapshot parts, K > 1 turns
-> idle slots into concurrent reads of the same table for its whole read, so the source
-> read rate, the DSQL connections and the memory rise up to `TABLE_PARALLELISM`-fold for
-> that stretch, and a PostgreSQL source keeps the shared snapshot until the last of them
-> has finished. On a source still serving production traffic, pair it with the
-> `Threads_running` throttle (`FULL_LOAD_MAX_SOURCE_THREADS_RUNNING`, §7.3). A higher
-> *Batches per table* does not speed up a key range (§7.5): to take a huge MySQL table
-> past one core, use the separate-snapshot parts above.
+These settings affect only the writes to Aurora DSQL. They rarely need a change:
 
-> **Connection-quota guardrail.** A run's Aurora DSQL connections are at most its batches
-> in flight, which the tool caps at 2 per key range (never fewer than 4 per table or part
-> unless *Batches per table* is lower) and 128 per run, plus one per running table or part.
-> DSQL allows up to **10,000 connections per cluster** but only **100 new
-> connections/second**, so the caps keep a run well within the quota. More batches in
-> flight than the key ranges absorb add only commit latency and Aurora DSQL compute cost
-> (`ComputeDPU`), not rows/s: 4 per key range instead of 2 about doubled both at the same
-> rows/s (§7.5).
+| Setting (env var) | Default | Range | What it does |
+|---|---|---|---|
+| `DSQL_MIGRATOR_FULL_LOAD_BATCH_PARALLELISM` | 8 | 1–32 | *Batches per table*: the most batches in flight per table or part. Other caps, at most 128 per run, usually apply first ([below](#batches-in-flight-and-connections)). |
+| `DSQL_MIGRATOR_FULL_LOAD_BATCH_ROWS` | 2000 | 1–3000 | *Rows per batch*: rows in one write. Aurora DSQL allows 3,000 rows per transaction. |
+| `DSQL_MIGRATOR_FULL_LOAD_OCC_MAX_ATTEMPTS` | 20 | 1–100 | How many times one batch is tried after a temporary error. At 20, the waits add up to at most about 66 s. If a batch runs out, its table fails: choose **Retry unfinished tables**. Environment variable only. |
+
+Raise `OCC_MAX_ATTEMPTS` only if tables fail this way while many connections drop at once.
+
+#### Key ranges of a large table
+
+**A large table loads faster when it is written in several key ranges.** Aurora DSQL wrote one key
+range at about 20,000 rows/s, whatever the batch size or the number of batches in flight. This was
+measured in October 2026, before Aurora DSQL's November 2026 storage upgrade. AWS says the upgrade raises
+write throughput, most for a table whose primary key always increases.
+
+By default, a table of 5,000,000 estimated rows or more gets one range per 2,500,000 rows, at most 32.
+For example, 20 million rows give 8 ranges.
+
+A table is split only if its first primary-key column is an integer and *Tables in parallel* is above 1.
+
+What a split costs depends on the source:
+
+| Source | How the ranges are read | What to expect |
+|---|---|---|
+| **PostgreSQL** | By several worker processes that share one snapshot. A table gets workers by its share of the run's rows. | 150M rows in 32 ranges loaded at about 205,000 rows/s. The source keeps the snapshot until the last table that shares it has loaded. |
+| **MySQL** (default) | By one session, from one snapshot. | One connection and about one CPU core per table: about 25,000–55,000 rows/s, depending on the host. |
+| **MySQL in parts** | By one worker process per part, each from its own snapshot. | 150M rows in 16 parts loaded at about 164,000 rows/s. The copy needs CDC's replay to be consistent. |
+
+**To load one huge MySQL table faster**
+
+1. Use **Full load + CDC**, with a start point that has a binlog file and position. Every unique key of
+   the table must include the first primary-key column.
+2. In **Settings → Full Load**, set *Reader shards per large table* to 2 or more. Set *Tables in
+   parallel* to at least the same number, up to 16, so that the parts load at once.
+3. Run the Full Load, then start CDC from **Automatic**.
+
+After such a load, the tool refuses the actions that would skip CDC's replay. It refuses
+to untick the table, to switch to **Full load only**, or to start CDC from a later point.
+[§3.8](03-full-load.md#38-parallel-loading) lists these refusals and how to end them.
+
+> [!IMPORTANT]
+> On PostgreSQL, and for MySQL in parts, a split means concurrent reads of the same table for its whole
+> read. The source read rate, the Aurora DSQL connections and the task's memory can rise by up to
+> *Tables in parallel* times. On a production source, also set the
+> [throttle](#pause-reads-when-the-source-is-busy).
+
+#### Batches in flight and connections
+
+Within *Batches per table*, the tool applies its own caps:
+
+- At most 2 per key range, but never fewer than 4 per table or part unless *Batches per table* is lower.
+- At most 128 per run.
+
+For a table read in one or two key ranges, a *Batches per table* above 4 therefore changes nothing. More
+batches would not load more rows per second. They only add commit latency and Aurora DSQL compute cost
+(`ComputeDPU`).
+
+Each batch in flight uses one Aurora DSQL connection, and each running table or part uses one more. A run
+therefore stays far below the default quota of 10,000 connections per cluster. Aurora DSQL also limits new
+connections to 100 per second.
 
 ### Validation
 
-| Setting (env var) | Default | Bound | Effect |
+| Setting (env var) | Default | Range | What it does |
 |---|---|---|---|
-| `DSQL_MIGRATOR_VALIDATE_MAX_WORKERS` | 4 | ≤ 32 | How many tables are compared concurrently (each on its own read-only source + target connection). `1` = sequential. |
+| `DSQL_MIGRATOR_VALIDATE_MAX_WORKERS` | 4 | 1–32 | *Tables in parallel*: how many tables are compared at once. Each uses one source and one target connection. `1` compares them one after another. |
 
-Bounded at 32 to protect the source from too many concurrent scans.
+Validation scans the source tables, so lower this value on a busy source.
 
 ### CDC (data plane)
 
-**The tool sizes CDC for you; there is nothing to set in the UI.** Each captured table is
-its own Kafka topic, and the sink runs one task per topic partition, so sink parallelism =
-partitions per topic × tables. The tool picks the smallest partition count that brings
-that product up to a ceiling of 8 sink tasks and stops there:
+**The tool sizes CDC when it deploys the CDC infrastructure.** Each captured table has its own Kafka
+topic. One sink task reads one or more topic partitions, and the tool uses up to 8 sink tasks:
 
-| Captured tables | partitions / topic | `SinkTasksMax` | Effective parallelism |
-|---|---|---|---|
-| 1 | 8 | 8 | 8 |
-| 2 | 4 | 8 | 8 |
-| 3 | 3 | 8 | 8 |
-| 4 | 2 | 8 | 8 |
-| ≥ 8 | 1 | 8 | 8 |
-
-**Skewed workloads get more partitions for the big tables.** The rule above assumes load
-is spread evenly. With many tables it gives each topic one partition, and one partition is
-consumed by at most one sink task, so a hot table would stream through a single task while
-the rest sit idle. The tool therefore reads scan-free per-table row-count estimates (the
-Full Load watermark's or, if CDC infrastructure is deployed before Full Load, the source's
-at deploy time) and gives larger tables 2 or 4 partitions. On MySQL 8.0 and later
-(Aurora MySQL 3) both come from InnoDB, not from the copy MySQL caches (for a day by
-default, `information_schema_stats_expiry`). This is automatic: it applies only to a
-genuinely skewed capture and does nothing under even load. Because a topic's partition
-count is fixed at creation, changing it needs a fresh CDC deploy.
-
-Per-row ordering holds for every change that keeps the primary key (Debezium keys each
-record by primary key). Two kinds of change span partitions: an `UPDATE` that changes the
-primary key, and a unique value passed from one row to another. On a table with a unique
-index besides its primary key, CDC infrastructure deployed by this version holds such a
-change until the other row's change has applied: up to 5 minutes for each held change.
-Other partitions keep flowing, and the wait shows as Stream lag on its table. CDC
-infrastructure deployed by an earlier version dead-letters the change at once; Delete and
-Deploy CDC infrastructure to pick up the wait ([Chapter 6](06-limitations.md)).
-
-**Overriding the inference (advanced).** There is rarely a reason to: beyond 8 sink tasks,
-more partitions mostly add MCU cost without throughput (4 → 8 partitions gave about 1.4×,
-not 2×), because the sink is bound by Aurora DSQL write latency. If you do, set these
-environment variables before the tool deploys the cdc-stack (blank or invalid values fall
-back to the inferred default):
-
-| Environment variable | Overrides | Notes |
+| Captured tables | Partitions per topic | Sink tasks |
 |---|---|---|
-| `DSQL_MIGRATOR_CDC_TOPIC_PARTITIONS` | partitions per per-table topic | **Irreversible** once the topic exists. Also **forces a uniform count** — disables the size-proportional allocation above. |
-| `DSQL_MIGRATOR_CDC_SINK_TASKS_MAX` | sink connector `tasks.max` | Capped in effect by the partition count. |
-| `DSQL_MIGRATOR_CDC_MCU_COUNT` | MSK Connect MCUs per worker, **source** connector | Must be one of 1 / 2 / 4 / 8. |
+| 1 | 8 | 8 |
+| 2 | 4 | 8 |
+| 3 | 3 | 8 |
+| 4 to 7 | 2 | 8 |
+| 8 or more | 1, or more for the largest tables | 8 |
 
-#### Sink compute (the knob to reach for first)
+**Large tables get more partitions.** This applies when you capture 8 or more tables. A table with at
+least twice the average row count gets 2 partitions, and one with at least four times gets 4. If all
+tables are about the same size, each keeps 1.
 
-If the sink cannot keep up, raise the **sink's** compute, not the source's: under heavy
-load the sink is CPU-bound, while the single-task source has spare CPU. Set it in
-**Settings → CDC → "Sink compute (MCU)"** (or `DSQL_MIGRATOR_CDC_SINK_MCU_COUNT`); 1, 2, 4
-or 8 MCUs per worker are offered (1 MCU = 1 vCPU + 4 GiB; the default is 4). The measured
-curve is in the appendix (§12).
+The row counts are estimates, and no table is scanned. They come from the Full Load's start point, or
+from the source if you deploy the CDC infrastructure first. On MySQL 8.0 and later (Aurora MySQL 3), they
+come from InnoDB, not from the copy that MySQL caches for a day by default
+(`information_schema_stats_expiry`).
 
-**When it takes effect.** Unlike the Full Load knobs, it is applied when Start CDC creates
-or updates the sink connector:
+**The order of changes to a row is kept** as long as its primary key does not change. When another row
+still holds a unique value, CDC waits up to 5 minutes for each held change. The wait shows as Stream lag
+on its table. [§6.2](06-limitations.md#primary-key-changes-and-unique-values) has the details.
+
+#### Sink compute
+
+**If the sink cannot keep up, raise *Sink compute (MCU)* first.** The sink is the part that needs CPU.
+The source connector has CPU to spare. One MCU is 1 vCPU and 4 GiB of memory, and a higher value costs
+more for as long as the connector runs.
+
+| Setting (env var) | Default | Values | Where |
+|---|---|---|---|
+| `DSQL_MIGRATOR_CDC_SINK_MCU_COUNT` | 4 | 1, 2, 4 or 8 | **Settings → CDC → Sink compute (MCU)** |
+
+In our tests, 4 MCUs applied about 21,000 rows/s and 8 MCUs about 26,000
+([appendix](12-performance-test-results.md#cdc-throughput)).
+
+The new value applies at a Start CDC:
 
 | Pipeline state | Effect of changing it |
 |---|---|
 | No CDC deployed yet | Used by the next infrastructure deploy and Start CDC. |
-| Infra deployed, not started | Used by the next Start CDC. |
+| Infrastructure deployed, not started | Used by the next Start CDC. |
 | **Already streaming** | **Nothing changes until the next Start CDC: Stop CDC, then Start CDC.** |
 
-While CDC streams, the CDC step offers only **Stop CDC**, so a new sink capacity takes
-effect when you Stop CDC and Start CDC again. The connectors are then re-created with it
-(each connector create/delete uses MSK Serverless partitions), and the changes the sink
-had not applied at the Stop are applied from the CDC topics, so that restart is gapless
-only while the topics still retain them
-([§4.3](04-cdc-and-dsql-constraints.md#43-the-gapless-full-load--cdc-handoff)).
+**To change the sink compute while CDC streams**
 
-> **Source reboots are handled automatically.** The source connector retries for 10
-> minutes, so a source RDS/Aurora reboot (maintenance, failover, resize) is absorbed: the
-> connector retries across the reboot and resumes from the committed binlog offset with no
-> gap and no operator action — you do **not** need to Stop/Start CDC after a reboot.
+1. Set *Sink compute (MCU)* in **Settings → CDC**.
+2. Choose **Stop CDC**.
+3. Choose **Start CDC**. The connectors are created again with the new value. Each time a
+   connector is created or deleted, it uses MSK Serverless partitions.
 
-### On AWS (ECS Fargate)
+> [!WARNING]
+> The restart is gapless only while the CDC topics still retain the changes that the sink had not applied
+> at the Stop. Do not leave CDC stopped for long
+> ([§4.3](04-cdc-and-dsql-constraints.md#43-the-gapless-full-load--cdc-handoff)).
 
-Set the Full Load and Validation variables in the task definition's container
-`environment` block (in `deploy/cloudformation.yaml`, or your own task definition) and
-redeploy. The CDC settings are passed when the tool deploys the cdc-stack.
+#### Override the CDC sizing (advanced)
 
-> **Retune between runs without redeploying.** Open **Settings** (sidebar footer) and go
-> to its **Full Load** or **Validation** tab: the loader and validator re-read the config
-> on every run, so a value set there applies to the **next** run immediately. It is
-> app-wide and resets on restart, so put the values you want to keep in the task
-> definition and use **Settings** to experiment.
+There is rarely a reason to do this. In our tests, going from 4 to 8 partitions gave about 1.4 times the
+throughput, not twice. Set these variables on the app before it deploys the CDC infrastructure. A blank
+or invalid value is ignored.
 
-Size the task for the load, and set *Tables in parallel* to its vCPU count, up to 16: each
-table, or part of a large table, that loads at once is one worker process. **Memory is a
-hard limit.**
+| Environment variable | Default | What it sets |
+|---|---|---|
+| `DSQL_MIGRATOR_CDC_TOPIC_PARTITIONS` | By table count | Partitions of every table's topic. It also turns off the extra partitions for large tables. |
+| `DSQL_MIGRATOR_CDC_SINK_TASKS_MAX` | Up to 8 | The most sink tasks. Tasks beyond the number of partitions do nothing. |
+| `DSQL_MIGRATOR_CDC_MCU_COUNT` | 2 | MCUs per worker of the **source** connector: 1, 2, 4 or 8. |
 
-| Setting | Evaluation | A real large-scale Full Load |
+The partition count of a topic is fixed when the topic is created. To change it later, delete the CDC
+infrastructure and deploy it again. After the load, this also deletes the stream position, so read
+[Chapter 6](06-limitations.md#cdc-infrastructure-deployed-by-an-earlier-version) first.
+
+#### When the source restarts
+
+You do not need to stop and start CDC. The source connector retries for up to 10 minutes during a reboot,
+a failover or an instance resize. It then continues from where it stopped, with no gap.
+
+### Size the task (ECS Fargate)
+
+Set *Tables in parallel* to the task's vCPU count, up to 16. Then give the task enough memory:
+
+| Parameter | Evaluation only | A large Full Load |
 |---|---|---|
 | `ContainerCpu` | 0.5–1 vCPU (`512`–`1024`) | 4–16 vCPU (`4096`–`16384`) |
-| `ContainerMemory` | `1024` MiB | ≥ `8192` MiB at 4 vCPU, ≥ `32768` at 16 vCPU (Fargate's minimum for that CPU) |
+| `ContainerMemory` | `1024` MiB with `512`, `2048` MiB with `1024` | At least `8192` MiB with 4 vCPU, or `32768` MiB with 16 vCPU |
 
-- **A MySQL load is CPU-bound on the task.** Reading and converting MySQL rows keeps about
-  one core busy per running table or part, so throughput grows with the vCPUs up to
-  *Tables in parallel* (16 tables of 20M rows on 16 vCPU: about 193,000 rows/s, every core
-  busy).
-- **A PostgreSQL load is bound by Aurora DSQL.** Its values pass through almost unchanged,
-  so the task needs few cores (about 3.5 at 336,000 rows/s), and the throughput comes from
-  the key ranges (above).
-- **The host varies.** Fargate places a task on hosts with different CPUs, and the same
-  MySQL load ran up to about 1.8× faster on one task than on another: judge a change over
-  more than one run.
-- **Memory.** Exceeding `ContainerMemory` OOM-kills the task with no app shutdown (you see
-  only a CloudWatch spike and an ELB timeout). Wide rows (large `TEXT`/`BLOB` values) fill
-  a batch to its ~8 MiB cap, so the default `512` CPU / `1024` MiB has OOM-killed a real
-  load with concurrent source writes. The app logs a memory high-water mark and an
-  ~80%-of-limit warning (also to the activity log, which survives the task), so you can
-  right-size from evidence.
+> [!WARNING]
+> Memory is a hard limit. If the task exceeds it, the task is killed without a message in the app. You see
+> only a memory spike in CloudWatch and a load balancer timeout. The default size (`512` CPU, `1024` MiB)
+> has failed this way during a real load.
 
-Raising either is a redeploy: Fargate does not auto-scale a task's memory.
-[DEPLOYMENT.md → Task sizing](../../../deploy/REFERENCE.md#task-sizing--containercpu--containermemory)
-has the full CPU↔memory pairing table.
+- **Wide rows need more memory.** Rows with large `TEXT` or `BLOB` values fill each batch to about 8 MiB.
+- **Watch the activity log.** The app logs the peak memory use, and a warning at about 80% of the limit.
+- **A MySQL load needs CPU.** It uses about one core per table or part. On 16 vCPUs, 16 tables of 20M rows
+  loaded at about 193,000 rows/s, with every core busy.
+- **A PostgreSQL load needs little CPU.** It used about 3.5 cores at 336,000 rows/s. Aurora DSQL is the
+  limit, so key ranges matter more.
+- **Fargate hosts differ.** The same MySQL load ran up to about 1.8 times faster on one task than on
+  another. Compare more than one run.
 
-> **Local runs** read the same environment variables — export them in the shell you launch
-> `dsql-migration-toolkit ui` from. The app does not read them from `.env`, which only
-> prefills the **Connect** screen.
-
----
+A change of size is a redeploy. Fargate does not raise a task's memory by itself. All valid pairs are in
+[Task sizing](../../../deploy/REFERENCE.md#task-sizing--containercpu--containermemory).
 
 ## 7.3 Minimizing impact on the source
 
-**The source read is already light:** keyset streaming (no `OFFSET` re-scans), one page in
-flight per table, no global lock, and scan-free row-count estimates instead of `COUNT(*)`.
-What is left to manage is concurrent read pressure, and one setting controls almost all of
-it.
+**One setting controls the read load: *Tables in parallel*.** The tool reads small pages in key order,
+takes no global lock for the read, and uses estimates instead of `COUNT(*)`. What you manage is how many
+reads run at once.
 
 ### The one lever: table parallelism
 
-`DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM` (default **4**, max **16**) sets how many
-tables, or parts of a large table, are read from the source at once, one streaming
-connection each (plus one on PostgreSQL while a table shares its snapshot).
-`BATCH_PARALLELISM` and `BATCH_ROWS` change only the Aurora DSQL side, not the source read
-load. An opt-in `Threads_running` cap is a second safety valve (see the note below). Set
-the parallelism under **Settings → Full Load** to experiment between runs, or as the
-environment variable to persist it (§7.2).
+*Tables in parallel* (default 4, at most 16) is the number of tables, or parts of a large table, that are
+read at once. Each read uses one source connection. PostgreSQL uses one more while a table shares its
+snapshot. *Batches per table* and *Rows per batch* do not change the load on the source.
 
-### Start conservative, then tune under observation
+**To find a safe value**
 
-Treat parallelism as a **throttle, not a throughput dial** — ramp it against measured
-headroom, not the number of tables:
+1. Confirm that the source has room, with the [checklist](#check-the-source-before-you-start) below.
+2. Set *Tables in parallel* to 2–4, even on a large instance.
+3. Start the load, and watch the source for 5 to 10 minutes.
+4. If the source has clear room, raise the value a little. The change applies to the next run.
+5. Repeat steps 3 and 4. Go back a step at the first warning sign.
 
-1. **Start low (2–4)** even on a large instance. Finishing slower is far cheaper than
-   causing a production latency incident.
-2. **Watch the source** over a sustained 5–10 min window (not a single spike).
-3. **Raise in modest steps** only when there's clear headroom, and re-observe.
-   (Parallelism is read once per run, so a change applies to the **next** run.)
+Run the load off-peak, and outside the backup and maintenance windows.
 
-**Signals to watch** (Amazon RDS/Aurora — CloudWatch + Performance Insights):
+#### Signals to watch
 
-- **Green light to raise:** `CPUUtilization` well below the line, `ReadLatency` flat as
-  `ReadIOPS` rises, `DiskQueueDepth` low, `BurstBalance` / `EBSIOBalance%` /
-  `CPUCreditBalance` near 100%, Aurora `BufferCacheHitRatio` steady (~99%).
-- **Back off now:** `CPUUtilization` sustained > ~85–90%; `ReadLatency` inflating 2–5×
-  while IOPS plateaus; any burst/credit balance **trending toward 0** (throttle *before*
-  it hits zero — recovery is slow); `FreeableMemory` near zero / `SwapUsage`; Aurora
-  `BufferCacheHitRatio` dropping (your cold scans are evicting production's hot pages);
-  and above all, **your application's own query latency rising** — the ultimate back-off
-  trigger regardless of instance metrics.
+Your application's own query latency comes first. If it rises, lower the parallelism, whatever the
+instance metrics say. The other signals are in Amazon CloudWatch and CloudWatch Database Insights:
 
-> [!note] Source-load safety valve There is **no QPS rate limiter**, but there **is** an
-> opt-in concurrency throttle: `DSQL_MIGRATOR_FULL_LOAD_MAX_SOURCE_THREADS_RUNNING`
-> (default `0` = off, also settable in **Settings → Full Load**) pauses new source reads
-> while the source's global `Threads_running` exceeds the ceiling — a gh-ost-style
-> `--max-load` guard. Otherwise, lowering table parallelism is your control. Schedule the
-> bulk load **off-peak** and avoid overlapping the instance's backup/maintenance window (a
-> snapshot plus full scans is the worst case for gp2 `BurstBalance`).
+| Metric | Room to raise | Lower it now |
+|---|---|---|
+| `CPUUtilization` | Well below the limit | Above about 85–90% for a sustained time |
+| `ReadLatency` | Flat while `ReadIOPS` rises | 2 to 5 times higher while IOPS stop rising |
+| `DiskQueueDepth` | Low | Keeps growing |
+| `BurstBalance`, `EBSIOBalance%` | Near 100% | Falling toward 0. Recovery is slow. |
+| `CPUCreditBalance` (burstable instances) | Steady | Falling toward 0. Recovery is slow. |
+| `FreeableMemory`, `SwapUsage` | Enough free memory, little swap | Near zero free memory, or growing swap |
+| `BufferCacheHitRatio` (Aurora) | Steady, about 99% | Falling: the load pushes your application's pages out of memory |
 
-### Pre-flight headroom checklist
+#### Pause reads when the source is busy
 
-Baseline these over a representative peak, then confirm there's room to add the load:
-**CPU** headroom; **storage** — gp2 `BurstBalance` (a sustained scan can drain it to zero
-and collapse to baseline IOPS — the most common way to hurt production), plus
-`ReadIOPS`/`ReadThroughput`/`ReadLatency`/`DiskQueueDepth` (Aurora: `VolumeReadIOPS`);
-**buffer pool** `BufferCacheHitRatio`; **connections** `DatabaseConnections` vs
-`max_connections` (16-way + your app pool must stay under the limit with margin); **free
-space / memory**. For a busy RDS source, gp3 with headroom IOPS removes the gp2 burst
-cliff that most often bites full scans.
+*Source-load throttle (max Threads_running)* pauses new reads while the source runs more active queries
+than the value you set. The default, `0`, turns it off. On MySQL, it compares the value with
+`Threads_running`. On PostgreSQL, it counts the active sessions. The load never fails because of a pause.
+
+On PostgreSQL, the source user sees other users' sessions only with the `pg_read_all_stats` or `pg_monitor`
+role. Without it, the throttle does not react to your application's queries.
+
+Set it above your application's normal number of active queries, plus room for the load itself. The load's
+own reads count too, up to *Tables in parallel*. If the value is too low, the load stays paused. The
+progress caption shows the pause.
+
+There is no limit on queries per second.
+
+### Check the source before you start
+
+Record these values at a typical peak, and confirm that there is room for the load:
+
+- **CPU:** `CPUUtilization`.
+- **Storage:** `ReadIOPS`, `ReadThroughput`, `ReadLatency` and `DiskQueueDepth`. On Aurora, also
+  `VolumeReadIOPs`.
+- **gp2 volumes:** `BurstBalance`. A long scan can use it up, and the volume then falls to its baseline
+  IOPS. This is the most common way to slow down production. A gp3 volume with spare IOPS avoids it.
+- **Memory:** `FreeableMemory`, and on Aurora `BufferCacheHitRatio`.
+- **Connections:** `DatabaseConnections` against `max_connections`. Leave room for the load's reads, up to 16,
+  and a few more.
+- **Free storage:** `FreeStorageSpace` on RDS.
 
 ### Large tables on a write-heavy source
 
-Each table's read runs in a `REPEATABLE READ` snapshot held open for that table's whole
-read, even on a MySQL source configured `READ-COMMITTED` (the tool sets its own sessions
-to `REPEATABLE READ`,
-[§3.2](03-full-load.md#32-streaming-export--bounded-memory-at-any-table-size)); Validation
-does the same for each table it compares. On a write-heavy source an open read view keeps
-InnoDB from purging undo history (**History List Length**), so undo and disk usage grow
-and reads slow down, and with many tables in flight the **oldest** read view sets the
-purge horizon. To limit it:
+**A long read makes a busy source keep old row versions,** so its disk use grows and its reads can slow
+down. The oldest open read decides how much is kept.
 
-- Lower the parallelism, so fewer read views are open.
-- Expect a large table's read view to last for its whole read: the automatic split reads
-  every range in one session, from one snapshot. In Full load + CDC from a binlog start
-  point, an explicit *Reader shards per large table* of 2 or more shortens it, so each
-  read view lasts only while its own range is read, at the cost of concurrent reads of
-  that table (§7.2) and of the refusals in [§3.8](03-full-load.md#38-parallel-loading).
-- Monitor History List Length, and provision free-space headroom before you start so undo
-  growth cannot trip a storage-full condition.
+- **MySQL:** each table is read in one `REPEATABLE READ` snapshot, held for the table's whole read. This is
+  so even if the source is set to `READ-COMMITTED`
+  ([§3.2](03-full-load.md#32-streaming-export--bounded-memory-at-any-table-size)). InnoDB keeps the undo
+  history, which you see as **History List Length**. Validation does the same for each table it compares.
+- **PostgreSQL:** the source keeps old row versions until the last table that shares the snapshot has
+  loaded.
+
+To limit the effect:
+
+- Lower *Tables in parallel*, so that fewer reads are open.
+- Leave free storage before you start, and monitor it. On MySQL, also monitor History List Length.
+- For a huge MySQL table in Full load + CDC, consider
+  [reading it in parts](#key-ranges-of-a-large-table). Each snapshot is then shorter, but the parts are
+  read at the same time.
 
 ### What about reading from a read replica?
 
-Pointing Full Load at an **RDS read replica / Aurora reader endpoint** moves all the scan
-IOPS, CPU, and buffer-pool churn off the primary — the strongest way to protect
-production, and it lets you push parallelism harder.
+**For Full load only, a read replica is the best way to protect production.** It takes the whole read load
+off the primary. With CDC, connect to the primary (the writer):
 
-|  | Full Load only | Full Load + CDC |
+|  | Full load only | Full load + CDC |
 |---|---|---|
-| **Read from** | A **read replica** (gp3, up-sized for the window if needed) | The **primary/writer**, never a replica |
-| **Start parallelism at** | 4–8, then ramp only on clear headroom | 2–4, then ramp only on clear headroom |
-| **Also** | The snapshot reflects a slightly older point (replica lag): normal | Run off-peak, and set binlog retention to outlast the entire Full Load |
+| **Read from** | A read replica or an Aurora reader | The primary or writer, never a replica |
+| **Start *Tables in parallel* at** | 4–8 | 2–4 |
+| **Also** | The copy is slightly older than the primary, by the replica's lag. | Run off-peak. Keep the binlog longer than the whole Full Load takes. |
 
-**Why not a replica with CDC?** The tool captures the CDC handoff **watermark** (binlog
-file/position, GTID, `server_uuid`) from the same source you connect to, and the CDC
-connector streams from that same host. A replica's binlog coordinates live in a
-**different namespace** than the primary's, and RDS replicas often have binlog disabled or
-unretained, so a replica-sourced watermark can silently produce a **CDC data gap**
-(changes between the snapshot point and CDC start are lost). Set the retention with
+> [!WARNING]
+> Do not use a MySQL read replica as the source for CDC. CDC starts from the binlog position of the host
+> that you connect to. A replica has its own positions, and its binlog is often off or kept only briefly.
+> Changes can then be lost without an error.
+
+To set how long RDS for MySQL or Aurora MySQL keeps the binlog, run
 `CALL mysql.rds_set_configuration('binlog retention hours', N)`.
-
----
+[Chapter 1](01-setup.md) has the recommended value.
 
 ## 7.4 Tuning an individual query
 
-Beyond the parallelism knobs above, you can tune an individual query against Aurora DSQL's
-distributed execution model — where the primary key *is* the table, filter pushdown drives
-cost, and **DPU** (not PostgreSQL's `cost=`) is the unit. The optional **Query Converter**
-converts a query from your source, probes it read-only with `EXPLAIN` / `EXPLAIN ANALYZE`, and — with
-AI assist on — an **AI DBA** rewrites it for DSQL efficiency and re-tests the rewrite to
-prove the DPU improvement.
+To tune one query for Aurora DSQL, use the optional **Query Converter**. It converts a query from your
+source, and tests it on the target with `EXPLAIN` or `EXPLAIN ANALYZE`, read-only. With AI assist on, the
+**AI DBA** can rewrite the query and test the rewrite against the original.
 
-> See [Chapter 9 — The Query Converter and the AI DBA](09-query-validation.md) for the
-> full workflow.
-
----
+Compare queries by **DPU**, the unit that Aurora DSQL bills, not by PostgreSQL's `cost=`. The primary key
+and the filters decide most of the cost. See
+[Chapter 9](09-query-validation.md) for the full workflow.
 
 ## 7.5 Measured on live infrastructure — what backs §7.1 and §7.2
 
-These runs check that the design above shows up in practice. Read them **as an
-illustration of the method, not as a performance spec or guarantee**: the source, the
-task's host and Aurora DSQL's state all move the numbers, and you can reproduce them in
-your own environment with `scripts/measure_performance.py` (below).
+Read these results as an illustration, **not as a guarantee**. The source, the task's host and the state of
+Aurora DSQL all change the numbers.
 
-> [!note] The conditions these numbers came from Seoul (`ap-northeast-2`), the tool on one
-> ECS Fargate task of 16 vCPU / 120 GB, Aurora MySQL and Aurora PostgreSQL sources on
-> `db.r8g.16xlarge`, and every setting at its default except *Tables in parallel* 16
-> (Reader shards automatic unless a row says otherwise, Batches per table 8). They were
-> measured in October 2026, before Aurora DSQL's November 2026 storage upgrade, which AWS
-> says raises write throughput, so a run today can give other numbers.
+> [!NOTE]
+> Measured in October 2026, before Aurora DSQL's November 2026 storage upgrade, so a run today can give
+> other numbers. The tool ran on one Fargate task (16 vCPU, 120 GB) in Seoul (`ap-northeast-2`). The
+> sources were Aurora MySQL and Aurora PostgreSQL on `db.r8g.16xlarge`. *Tables in parallel* was 16, and
+> the other settings were at their defaults.
 
-| Load | Result |
+The [appendix](12-performance-test-results.md#at-a-glance) lists the throughput of each Full Load and CDC run.
+
+### What the results show
+
+These points also draw on smaller runs, on a 4 vCPU task with `db.r7g.large` sources.
+
+- **More key ranges help.** One key range took about 20,000 rows/s. This was measured before the November
+  2026 storage upgrade. In 4 ranges, a 10M-row table loaded at about 37,000–40,000 rows/s overall.
+- **More batches do not help.** The next table shows one key range with more batches in flight. Its compute
+  cost rose about 4 times, and its speed did not change.
+- **Secondary indexes build faster on an empty table.** With 8.5M rows and 25 secondary
+  indexes on MySQL, a **Drop & reload** took 512 s from start to end. With the indexes created after the
+  rows, it took 873 s.
+- **A new table starts slowly.** Aurora DSQL starts it on one partition and splits it as it grows. Judge a
+  short test by its steady phase, after the first minute or two.
+- **An earlier copy can slow the next load.** **Drop & reload** drops the old table in the background. For a
+  copy of 75M rows, this took over an hour.
+
+One key range, with more batches in flight:
+
+| Batches in flight | Rows/s | Commit latency |
+|---|---|---|
+| Light load | — | 26 ms |
+| 8 | about 20,000 | 0.7 s |
+| 32 | about 20,000 | 3 s |
+
+An 80M-row PostgreSQL table in 31–32 key ranges shows why the tool uses 2 batches per range:
+
+| Batches per key range | Rows/s | Commit latency | Compute cost (`ComputeDPU`) |
+|---|---|---|---|
+| 2 | about 150,000 | 1.4–1.6 s | About half as much |
+| 4 | about 150,000 | 2.8 s | About twice as much |
+
+With 2 batches, `TotalDPU` per row was about 5% lower.
+
+### CDC replication lag
+
+This is the time from the commit on the source until the row is visible on Aurora DSQL. It can grow with
+many tables or a high change rate.
+
+| Load | p50 | p95 |
+|---|---|---|
+| Sustained | 0.8 s | 1.3 s |
+| Burst | 0.5 s | 0.7 s |
+
+It was measured separately, in `us-east-1`, with an RDS for MySQL 8.0 source, a sink of 1 MCU and a table of
+one column.
+
+### Measure it yourself
+
+> [!WARNING]
+> `full-load` drops and creates the target tables again. Use it only on a non-production target.
+
+`scripts/measure_performance.py` has two commands:
+
+| Command | What it reports |
 |---|---|
-| PostgreSQL, 16 tables × 20M rows | about 336,000 rows/s overall, 600,000 in its steady phase |
-| PostgreSQL, one table of 150M rows (32 ranges) | about 205,000 rows/s overall |
-| MySQL, 16 tables × 20M rows | about 193,000 rows/s overall, the task's 16 vCPU saturated |
-| MySQL, one table of 150M rows, Full load only (one session) | about 55,500 rows/s steady, one process on one core (stopped after 25 minutes, 75M rows in) |
-| MySQL, the same table in Full load + CDC, Reader shards 16 | about 164,000 rows/s overall, beside an earlier copy's DROP (below) |
+| `full-load --yes` | Throughput per table and over time, retries, latencies, and when the index builds finished |
+| `cdc-lag` | Replication lag. It needs a running CDC pipeline. |
 
-What they, and smaller runs on a 4 vCPU task with `db.r7g.large` sources, show:
+For `full-load`, use these options to repeat the runs above:
 
-- **One key range is the wall, not the batches.** One primary-key-ordered stream into a
-  table took about 20,000 rows/s with 8 or 32 batches in flight and with 3,000-row batches
-  alike (measured in October 2026, before Aurora DSQL's November 2026 storage upgrade,
-  which AWS says raises write throughput, most for a table whose primary key always
-  increases); more in flight only raised Aurora DSQL's commit latency (26 ms at a light
-  load, 0.7 s at 8 in flight, 3 s at 32) and its compute cost (`ComputeDPU`, about 4×) at the
-  same rows/s. An 80M-row PostgreSQL table read in 31–32 key ranges, two per process,
-  loaded at about 150,000 rows/s with 2 batches in flight per range as with 4, at about
-  half the commit latency (1.4–1.6 s against 2.8 s) and half the `ComputeDPU` (`TotalDPU`
-  per row about 5% lower); so the tool keeps up to 2 per key range, never fewer than 4 per
-  table or part unless *Batches per table* is lower: one key range reached its 20,000
-  rows/s with 4. Spread over 4 key ranges, a 10M-row table loaded at about 37,000–40,000
-  rows/s overall (54,000–60,000 at its peak), and two such tables, one per engine, at
-  127,000 together and still rising. Against the ~20,000 rows/s of one key range, the
-  150M-row table above loaded about 10× faster on PostgreSQL and 8× on MySQL in parts
-  (overall), and 2.8× on MySQL in one session (steady).
-- **Secondary indexes go on the empty table.** With 25 secondary indexes over 8.5M rows
-  (MySQL), a Drop & reload that created them before the rows ended in 512 s end to end,
-  against 873 s with the indexes built after the load. The rows loaded more slowly into
-  the indexed tables (485 s against 262 s), but the builds took 13–41 s on the empty
-  tables and 10–11 minutes after a load.
-- **A fresh table warms up.** Aurora DSQL starts a new table on one partition and splits
-  it as it grows, so a load's first minute or two runs at about one key range's rate:
-  judge a short test by its steady phase.
-- **An earlier copy's DROP keeps running.** Dropping a loaded table, as a Drop & reload
-  does, is a background job on Aurora DSQL: it ran for minutes, and for over an hour for a
-  75M-row copy, beside whatever loaded next.
+- `--table-parallelism` and `--reader-shards` set the two settings.
+- `--cdc-mode` runs it as Full load + CDC.
+- `--wait-sys-jobs` first waits for Aurora DSQL's background jobs. For a fair comparison, drop the earlier
+  copy and use this option.
 
-**CDC replication lag — a latency floor.** Measured separately (RDS MySQL 8.0 source, MSK,
-`us-east-1`, a sink of 1 MCU and one worker, a single-column table): source commit →
-visible on DSQL at roughly p50 0.8s / p95 1.3s under a sustained load, and p50 0.5s / p95
-0.7s under a burst. It can grow with many tables or a high change rate; scale it with the
-§7.2 CDC parameters when you need throughput.
+The [appendix](12-performance-test-results.md#reproducing-these-measurements) shows how to run it on
+Fargate.
 
-> **Reproduce it:** `scripts/measure_performance.py full-load` reports the throughput (per
-> table and per time window), the write path's retries and latencies, and when Aurora DSQL
-> finished the index builds; `--table-parallelism`, `--reader-shards` and `--cdc-mode` set
-> up the rows above, and `scripts/measure_performance.py cdc-lag` measures replication lag
-> (it needs an active CDC pipeline). `full-load` **drops and recreates** the target tables
-> (needs `--yes`), so use it **only on a non-production target**. For a fair comparison,
-> drop the previous copy first and let Aurora DSQL finish its background jobs
-> (`--wait-sys-jobs` waits for them before the run starts).
+## 7.6 The Settings dialog
+
+Choose **Settings** at the bottom of the sidebar to change these settings without a restart. They apply to
+everyone who uses the app.
+
+- **Full Load** tab: *Tables in parallel*, *Batches per table*, *Rows per batch*, *Reader shards per large
+  table* and *Source-load throttle (max Threads_running)*. Its notice reads *Batches in flight are capped
+  at 2 per key range (never fewer than 4 per table or part unless Batches per table is lower) and 128 per
+  run*. Changes apply to the next run.
+- **CDC** tab: *Sink compute (MCU)*. Changes apply to the next Start CDC.
+- **Validation** tab: *Tables in parallel*. Changes apply to the next run.
+- **Activity log** tab: the log level (DEBUG or INFO), a switch that copies the log elsewhere, and the
+  download of the log. The switch is **"Mirror to CloudWatch Logs"** on ECS, where the copy survives a task
+  replacement. It is **"Mirror to the system journal"** on the EC2 host, where journald keeps the copy, and
+  **"Mirror to the console"** on a local run.
+  Changes apply immediately.
+
+> [!IMPORTANT]
+> Every change here is lost when the app restarts. To keep a value, set its environment variable
+> ([§7.2](#where-to-change-a-setting)). For the log level and the mirror, the variables are
+> `DSQL_MIGRATOR_LOG_LEVEL` and `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT`.
 
 ---
 
-## 7.6 The Settings dialog (tuning, diagnostics, activity log)
-
-The knobs above are also editable **in the UI** without a restart: the **Settings** entry
-(sidebar footer) opens a tabbed dialog with —
-
-- **Full Load**, **CDC** and **Validation** tabs — the tunable knobs from §7.2, each tab
-  opening with when its changes apply (*Changes apply to the next run.*; on the CDC tab,
-  *the next Start CDC*):
-  - **Full Load**: *Tables in parallel*, *Batches per table*, *Rows per batch*, *Reader
-    shards per large table* and *Source-load throttle (max Threads_running)*, under the
-    notice *Batches in flight are capped at 2 per key range (never fewer than 4 per table
-    or part unless Batches per table is lower) and 128 per run*;
-  - **CDC**: *Sink compute (MCU)*;
-  - **Validation**: *Tables in parallel*.
-- an **Activity log** tab — everything about the one activity/audit log in one place: set
-  the app **log level** (DEBUG / INFO), toggle the mirror (**"Mirror to CloudWatch Logs"**
-  on ECS, **"Mirror to the system journal"** on the EC2 host) so the log is also written
-  to the app's stdout (forwarded to CloudWatch on ECS — a durable copy that survives task
-  replacement — and kept by journald on the EC2 host), and **download** the session's
-  activity log (the same feed the AI DBA reads).
-
-Changes made in the dialog **revert on restart**; to persist one, set its
-`DSQL_MIGRATOR_*` environment variable (listed in §7.2) instead.
-
----
-
-**Next:** [8. Testing and verification →](08-testing-and-verification.md)
+| ← Previous | Next → |
+| :--- | ---: |
+| [6. Limitations](06-limitations.md) | [8. Testing and verification](08-testing-and-verification.md) |

@@ -555,17 +555,13 @@ _SAID = {
     # Chapter 2 is a user guide (2026-10-25): how link names and CURDATE() are written is
     # CHANGELOG detail; the manual keeps where the settings are shown.
     "en": (
-        ("lists them on the Evaluation screen under the source object counts (**Source server "
-         "settings**, collapsed; the downloaded reports leave the list out, though each item that "
-         "grades a setting quotes its value)"),
+        "under **Source server settings**, below the source object counts",
     ),
     "ko": (
-        ("읽은 설정은 Evaluation 화면의 소스 객체 수 아래(**Source server settings**, 접힌 상태)에 "
-         "보여 줍니다(내려받는 리포트에는 이 목록이 들어가지 않으며"),
+        "읽은 설정은 화면의 소스 객체 수 아래 **Source server settings**에 나옵니다",
     ),
     "ja": (
-        ("読み取った設定は、Evaluation 画面のソースオブジェクト数の下 (**Source server settings**、"
-         "折りたたみ表示) に一覧されます (ダウンロードするレポートにはこの一覧は含まれませんが"),
+        "Evaluation 画面のソースオブジェクト数の下にある **Source server settings** に表示されます",
     ),
 }
 _GONE = {

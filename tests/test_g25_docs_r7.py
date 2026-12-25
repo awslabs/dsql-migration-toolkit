@@ -74,23 +74,19 @@ def _all(lang: str, page: str, phrases: dict) -> None:
 # -- (A2) chapter 3: Start CDC refuses a newer MySQL start point --------------------------
 
 _CH03_A2 = {
+    "no-last-point": {
+        "en": "A stopped stack whose last Start had no start point refuses every point",
+        "ko": "멈춘 스택의 마지막 Start에 시작 지점이 없었다면 모든 지점을 거부합니다",
+        "ja": "停止したスタックの最後の Start に開始位置がなかった場合は、すべての位置が拒否されます",
+    },
     "what": {
-        "en": "**Start CDC refuses a newer start point (MySQL).** On a MySQL source, Start CDC "
-        "refuses to move a CDC stack that has streamed forward to a start point newer than the "
-        "one it last started from (or, once it is stopped, to any start point when its last "
-        "Start offered none), whatever the migration type: for example the watermark of a "
-        "Re-run Full Load made in **Full load only** after switching away from Full load + CDC, "
-        "or a later **Manual** point.",
-        "ko": "**Start CDC도 더 새 시작 지점을 거부합니다(MySQL).** MySQL 소스에서 Start CDC는 스트리밍한 "
-        "적 있는 CDC 스택을 마이그레이션 유형과 상관없이, 스택이 마지막으로 시작한 지점보다 새 시작 "
-        "지점으로(또는 멈춘 스택의 마지막 Start가 시작 지점을 주지 않았다면 어떤 시작 지점으로도) 앞당기는 "
-        "것을 거부합니다: 예를 들어 Full load + CDC에서 **Full load only**로 바꾼 뒤 Re-run Full Load가 "
-        "잡은 워터마크나, 더 뒤의 **Manual** 지점입니다.",
-        "ja": "**Start CDC もより新しい開始位置を拒否します (MySQL)。** MySQL ソースでは、Start CDC は、"
-        "ストリーミングしたことのある CDC スタックを、マイグレーションの種類にかかわらず、スタックが最後に"
-        "開始した位置より新しい開始位置へ (または、停止したスタックの最後の Start が開始位置を渡さなかった"
-        "場合は、どの開始位置へも) 進めることを拒否します: たとえば Full load + CDC から **Full load only** "
-        "に切り替えた後の Re-run Full Load が取ったウォーターマークや、より後の **Manual** の位置です。",
+        "en": "Start CDC refuses a start point that is newer than the one the stack last started "
+        "from. Examples are the watermark of a later Full load only run, or a later **Manual** "
+        "point.",
+        "ko": "MySQL에서 Start CDC는 스택이 마지막으로 시작한 지점보다 더 새로운 시작 지점을 거부합니다. "
+        "나중에 실행한 Full load only의 워터마크나 더 뒤의 **Manual** 지점이 그 예입니다.",
+        "ja": "MySQL では、スタックが最後に開始した位置より新しい開始位置を、Start CDC が拒否します。後から"
+        "実行した Full load only のウォーターマークや、より後の **Manual** の位置がその例です。",
     },
     # (2026-10-28, chapter 3 answer-first) The dialog, the click and the job that refuse the same
     # points, and the Manual point's way back to Automatic, are what the screen says at the moment:
@@ -99,12 +95,9 @@ _CH03_A2 = {
     # G25 round 8 moved the rolled-back Start's half of this pin to test_g25_docs_r8.py: after
     # an app restart every start point is refused there, not only a later one until it.
     "not-refused": {
-        "en": "A start point at or before that one, or none, continues the stream and is not "
-        "refused.",
-        "ko": "그 지점과 같거나 이전인 시작 지점, 또는 시작 지점이 없는 Start는 스트림을 이어 가며 거부되지 "
-        "않습니다.",
-        "ja": "その位置と同じかそれより前の開始位置、または開始位置のない Start はストリームを続け、拒否され"
-        "ません。",
+        "en": "A start point at or before the last one is accepted",
+        "ko": "마지막 시작 지점과 같거나 그보다 이전인 지점은 받아들이며",
+        "ja": "最後の位置と同じか、それより前の開始位置は受け付けられ",
     },
 }
 _CH03_STALE = {
@@ -197,22 +190,17 @@ def test_chapter_3_states_start_cdcs_newer_start_point_refusal_as_the_code_appli
 # snapshots first otherwise); the re-worded pins are in test_g25_docs_r8.py.
 _PG_CONTINUES = {
     _P03: {
-        "en": "On PostgreSQL there is no such refusal: Start CDC continues from the stack's own "
-        "replication slot whatever the Full Load's watermark says, and a Full load only run "
-        "leaves that slot alone",
-        "ko": "PostgreSQL에는 이런 거부가 없습니다: Start CDC는 Full Load의 워터마크와 상관없이 스택 자체의 "
-        "복제 슬롯에서 이어 가고, Full load only 실행은 그 슬롯을 건드리지 않으므로",
-        "ja": "PostgreSQL にはこの拒否はありません: Start CDC は Full Load のウォーターマークにかかわらず"
-        "スタック自身のレプリケーションスロットから続け、Full load only の実行はそのスロットに触れない"
-        "ため",
+        "en": "**PostgreSQL** has no such refusal. Start CDC continues from the stack's own "
+        "replication slot",
+        "ko": "**PostgreSQL**에는 이런 거부가 없습니다. 나중에 실행한 적재의 워터마크가 무엇이든, Start "
+        "CDC는 스택 자체의 복제 슬롯에서 이어 갑니다",
+        "ja": "**PostgreSQL** には、この拒否はありません。後のロードのウォーターマークにかかわらず、Start CDC は"
+        "スタック自身のレプリケーションスロットから続けます",
     },
     _P06: {
-        "en": "On a PostgreSQL source Start CDC has no such refusal: it continues from the "
-        "stack's own replication slot, which a Full load only run leaves as it is",
-        "ko": "PostgreSQL 소스의 Start CDC에는 이런 거부가 없습니다: 스택 자체의 복제 슬롯에서 이어 가고 "
-        "Full load only 실행은 그 슬롯을 그대로 두므로",
-        "ja": "PostgreSQL ソースの Start CDC にはこの拒否はありません: スタック自身のレプリケーション"
-        "スロットから続け、Full load only の実行はそのスロットをそのまま残すため",
+        "en": "**PostgreSQL.** Start CDC continues from the stack's own replication slot",
+        "ko": "**PostgreSQL.** Start CDC는 Full Load가 무엇을 기록했든 스택 자체의 복제 슬롯에서 이어 갑니다",
+        "ja": "**PostgreSQL。** Start CDC は、Full Load が何を記録したかにかかわらず、スタック自身のレプリケーションスロットから続行します",
     },
 }
 
@@ -261,21 +249,15 @@ def test_postgresql_refuses_no_newer_start_point_and_continues_from_its_slot(
 # the stack has streamed -- and Start CDC then refuses the newer start point.
 _LATER_START = {
     "pg": {
-        "en": "Start CDC instead continues from that stack's own slot",
-        "ko": "대신 Start CDC가 그 스택 자체의 슬롯에서 이어 가",
-        "ja": "代わりに Start CDC がそのスタック自身のスロットから続け",
+        "en": "**PostgreSQL:** on a new CDC stack, CDC first copies every selected table again",
+        "ko": "**PostgreSQL:** 새 CDC 스택에서는 CDC가 선택한 모든 테이블을 처음부터 다시 복사합니다",
+        "ja": "**PostgreSQL:** 新しい CDC スタックでは、CDC が最初に、選択したすべてのテーブルをもう一度"
+        "コピーします",
     },
     "mysql": {
-        "en": "On MySQL the binary log retains history with no consumer, so a later CDC start on "
-        "a CDC stack that has never streamed starts from the watermark with no re-read. On one "
-        "that has streamed, Start CDC refuses that newer start point",
-        "ko": "MySQL은 소비자가 없어도 바이너리 로그가 히스토리를 보관하므로, 스트리밍한 적 없는 CDC "
-        "스택에서는 나중에 CDC를 시작해도 재읽기 없이 워터마크부터 시작합니다. 스트리밍한 적 있는 "
-        "스택에서는 Start CDC가 그 더 새 시작 지점을 거부하므로",
-        "ja": "MySQL はコンシューマーがいなくてもバイナリログが履歴を保持するため、一度もストリーミングした"
-        "ことのない CDC スタックでは、後から CDC を開始してもウォーターマークから再読み込みなしで開始"
-        "します。ストリーミングしたことのあるスタックでは Start CDC がそのより新しい開始位置を拒否する"
-        "ため",
+        "en": "CDC starts from the point that the Full Load recorded",
+        "ko": "CDC는 Full Load가 기록한 지점에서 시작합니다",
+        "ja": "CDC は、Full Load が記録した位置から始まります",
     },
 }
 _LATER_START_STALE = {
@@ -335,25 +317,16 @@ def test_a_later_cdc_start_after_full_load_only_is_scoped_to_the_stack_it_meets(
 # while CDC streams they wait for Stop CDC like every Full Load (G129).
 _MANUAL_IS_NEW = {  # 2026-10-26: 6.2's start-point table says the first half in its Reload-specific-tables row
     "en": (
-        "They keep the original start point, so this refusal does not apply to them (while CDC "
-        "streams they wait for Stop CDC, like every Full Load).",
-        "A Manual point is a new start point: the changes between where CDC stopped and it are not "
-        "replicated, on the new stack too, so reload or correct those tables and validate with "
-        "CHECKSUM, as each remedy below says.",
-    ),
+            'keep the original start point, so you can run them once CDC is stopped',
+            'changes made between where CDC stopped and the new point are not replicated',
+        ),
     "ko": (
-        "원래 시작 지점을 유지하므로 이 거부는 적용되지 않습니다(CDC가 스트리밍하는 동안에는 모든 Full "
-        "Load처럼 Stop CDC를 기다립니다).",
-        "Manual 지점은 새 시작 지점입니다: CDC가 멈춘 곳과 그 지점 사이의 변경은 새 스택에서도 "
-        "복제되지 않으므로, 아래 각 해결 방법이 말하는 대로 그 테이블을 다시 적재하거나 바로잡고 "
-        "CHECKSUM으로 검증하세요.",
+        "원래 시작 지점을 유지하므로, CDC를 멈추면 바로 실행할 수 있습니다",
+        "CDC가 멈춘 곳과 새 지점 사이의 변경은 복제되지 않습니다",
     ),
     "ja": (
-        "元の開始位置を維持するため、この拒否は適用されません (CDC のストリーミング中は、すべての Full "
-        "Load と同じく Stop CDC を待ちます)。",
-        "Manual の位置は新しい開始位置です: CDC が停止した位置とその位置の間の変更は新しいスタックでも"
-        "複製されないため、以下の各対処方法が述べるとおり、それらのテーブルを再ロードまたは修正し、"
-        "CHECKSUM で検証してください。",
+        "元の開始位置を維持します。CDC が停止していれば実行できます",
+        "CDC が停止した位置から新しい開始位置までの変更は複製されません",
     ),
 }
 _MANUAL_STALE = {
@@ -407,56 +380,29 @@ def test_chapter_6_lead_says_a_manual_point_is_a_new_start_point(lang: str) -> N
 
 _CH06_ROUTES = {
     "ddl": {
-        "en": "**Way forward.** Stop CDC, then **Delete CDC infrastructure** and deploy it again: "
-        "the stack has streamed, so a new start point needs new, empty topics (until then the "
-        "Full Load step refuses a new start point, and Start CDC a newer one). Then give CDC a "
-        "start point after the statement:",
-        "ko": "**해결 방법.** CDC를 Stop한 다음 **Delete CDC infrastructure** 후 다시 배포하세요: 스택이 "
-        "스트리밍했으므로 새 시작 지점에는 새 빈 토픽이 필요합니다(그때까지 Full Load 단계는 새 시작 "
-        "지점을, Start CDC는 더 새 시작 지점을 거부합니다). 그다음 그 문 이후의 시작 지점을 CDC에 주세요:",
-        "ja": "**解決方法。** CDC を Stop してから **Delete CDC infrastructure** して再デプロイして"
-        "ください: スタックはストリーミングしたため、新しい開始位置には新しい空のトピックが必要です (それ"
-        "までは Full Load ステップが新しい開始位置を、Start CDC がより新しい開始位置を拒否します)。その後、"
-        "その文より後の開始位置を CDC に与えてください:",
+        "en": '[move CDC to a new start point](#moving-cdc-to-a-new-start-point) after the statement',
+        "ko": "[CDC를 그 DDL 문 이후의 새 시작 지점으로 옮기세요](#cdc를-새-시작-지점으로-옮기기)",
+        "ja": "その文より後の位置に [CDC を移します](#cdc-を新しい開始位置に移す)",
     },
     "schema-change": {
-        "en": "On a stack that has streamed (a restart after Stop CDC, or a connector that "
-        "stopped mid-run), **Delete CDC infrastructure** and deploy it again first: you get new, "
-        "empty topics, and until then the Full Load step refuses a new start point and Start "
-        "CDC refuses a newer one.",
-        "ko": "스트리밍한 적 있는 스택(Stop CDC 후의 재시작, 또는 실행 도중 멈춘 커넥터)이면 먼저 **Delete "
-        "CDC infrastructure** 후 다시 배포하세요: 새 빈 토픽을 얻으며, 그때까지 Full Load 단계는 새 시작 "
-        "지점을, Start CDC는 더 새 시작 지점을 거부합니다.",
-        "ja": "ストリーミングしたことのあるスタック (Stop CDC 後の再起動、または実行の途中で停止した"
-        "コネクタ) では、先に **Delete CDC infrastructure** して再デプロイしてください: 新しい空の"
-        "トピックが得られ、それまでは Full Load ステップが新しい開始位置を、Start CDC がより新しい開始"
-        "位置を拒否します。",
+        "en": 'If the CDC stack has streamed, choose **Delete CDC infrastructure** and deploy it again',
+        "ko": "CDC 스택이 스트리밍한 적이 있으면 **Delete CDC infrastructure**를 선택하고 다시 배포합니다",
+        "ja": "CDC スタックがストリーミングしたことがある場合は、**Delete CDC infrastructure** を選択し、もう一度デプロイします",
     },
     "schema-change-start": {
-        "en": "The new run's watermark is past the change, and Start CDC on the new stack (or the "
-        "stack's first Start) starts from it.",
-        "ko": "새 실행의 워터마크는 변경 이후이며, 새 스택에서의(또는 스택의 첫) Start CDC가 그 지점에서 "
-        "시작합니다.",
-        "ja": "新しい実行のウォーターマークは変更より後で、新しいスタックでの (または スタックの初回の) "
-        "Start CDC がそこから開始します。",
+        "en": 'To continue after a refusal, [move CDC to a new start point](#moving-cdc-to-a-new-start-point)',
+        "ko": "거부된 뒤 계속하려면 [CDC를 새 시작 지점으로 옮기세요](#cdc를-새-시작-지점으로-옮기기)",
+        "ja": "拒否された後に続行するには、[CDC を新しい開始位置に移す手順](#cdc-を新しい開始位置に移す) を行ってください",
     },
     "gtid-mode": {
-        "en": "or give CDC a new start point — for a restart after Stop CDC (a stack that has "
-        "streamed), after **Delete CDC infrastructure** and a new deploy first:",
-        "ko": "CDC에 새 시작 지점을 주세요 — Stop CDC 후의 재시작(스트리밍한 적 있는 스택)이라면 먼저 "
-        "**Delete CDC infrastructure** 후 다시 배포한 뒤:",
-        "ja": "CDC に新しい開始位置を与えてください — Stop CDC 後の再起動(ストリーミングしたことのある"
-        "スタック)では、先に **Delete CDC infrastructure** して再デプロイした後に:",
+        "en": 'and start CDC again. Or [move CDC to a new start point](#moving-cdc-to-a-new-start-point)',
+        "ko": "되돌리고 CDC를 다시 시작합니다. 또는 [CDC를 새 시작 지점으로 옮깁니다](#cdc를-새-시작-지점으로-옮기기)",
+        "ja": "CDC をもう一度開始します。または、[CDC を新しい開始位置に移します](#cdc-を新しい開始位置に移す)",
     },
     "purged": {
-        "en": "Or give CDC a new start point, as the message says: this stack has streamed, so "
-        "first **Delete CDC infrastructure** and deploy it again, then **Re-run Full Load with "
-        "\"Drop & reload\"** for all tables",
-        "ko": "또는 메시지대로 CDC에 새 시작 지점을 주세요: 이 스택은 스트리밍했으므로 먼저 **Delete CDC "
-        "infrastructure** 후 다시 배포한 뒤, 모든 테이블에 대해 **\"Drop & reload\"로 Re-run Full Load**",
-        "ja": "または、メッセージのとおり CDC に新しい開始位置を与えてください: このスタックはストリーミング"
-        "したため、先に **Delete CDC infrastructure** して再デプロイし、次にすべてのテーブルについて "
-        "**「Drop & reload」で Re-run Full Load**",
+        "en": 'and Start CDC again. - [Move CDC to a new start point](#moving-cdc-to-a-new-start-point)',
+        "ko": "Start CDC를 다시 실행합니다. - [CDC를 새 시작 지점으로 옮깁니다](#cdc를-새-시작-지점으로-옮기기)",
+        "ja": "CDC をもう一度開始します。 - [CDC を新しい開始位置に移します](#cdc-を新しい開始位置に移す)",
     },
 }
 _CH06_ROUTES_STALE = {
@@ -526,44 +472,31 @@ def test_chapter_6_remedies_put_new_topics_first_on_a_stack_that_has_streamed(
 
 _TOPICS_CONDITION = {
     _P04: {
-        "en": "A restart is gapless only while the CDC topics still retain the changes the sink "
-        "had not applied (§4.3)",
-        "ko": "재시작에 빈틈이 없는 것은 싱크가 적용하지 않은 변경을 CDC 토픽이 아직 보존하는 동안뿐입니다(§4.3)",
-        "ja": "再起動にギャップがないのは、sink が適用していなかった変更を CDC トピックがまだ保持している間だけです (§4.3)",
+        "en": "a restart is gapless only while the topics still retain them",
+        "ko": "토픽이 그 변경을 보존하는 동안에만 빈틈 없이 다시 시작할 수 있습니다",
+        "ja": "変更が漏れずに再開始できるのは、トピックがその変更を保持している間だけです",
     },
     _P06: {
-        "en": "which then continues from where it stopped: the changes the sink had not applied "
-        "at the Stop come from the CDC topics, so this is gapless only while the topics still "
-        "retain them",
-        "ko": "그 뒤에는 멈춘 곳에서 이어 갑니다(Stop 때 싱크가 적용하지 않은 변경은 CDC 토픽에서 오므로 "
-        "토픽이 그 변경을 아직 보존하는 동안만 빈틈이 없습니다",
-        "ja": "その後は停止した位置から続行します: Stop の時点で sink が適用していなかった変更は CDC "
-        "トピックから届くため、ギャップがないのはトピックがまだその変更を保持している間だけです",
+        "en": 'with no gap while the CDC topics still hold the changes that were not applied',
+        "ko": "아직 적용하지 않은 변경이 CDC 토픽에 남아 있는 동안에는 빈틈이 없습니다",
+        "ja": "まだ適用されていない変更が CDC のトピックに残っていれば、欠落は生じません",
     },
     _P07: {
         "en": "| **Already streaming** | **Nothing changes until the next Start CDC: Stop CDC, "
         "then Start CDC.** |",
-        "ko": "| **이미 스트리밍 중** | **다음 Start CDC까지 아무것도 바뀌지 않습니다: Stop CDC 후 Start "
-        "CDC.** |",
-        "ja": "| **すでにストリーミング中** | **次の Start CDC まで何も変わりません: Stop CDC の後に "
-        "Start CDC。** |",
+        "ko": "| **이미 스트리밍 중** | **다음 Start CDC까지 아무것도 바뀌지 않습니다. Stop CDC를 한 뒤 "
+        "Start CDC를 하세요.** |",
+        "ja": "| **すでにストリーミング中** | **次の Start CDC まで、何も変わりません。Stop CDC の後に "
+        "Start CDC を実行してください。** |",
     },
 }
 _SINK_CAPACITY = {
-    "en": "While CDC streams, the CDC step offers only **Stop CDC**, so a new sink capacity takes "
-    "effect when you Stop CDC and Start CDC again. The connectors are then re-created with it "
-    "(each connector create/delete uses MSK Serverless partitions), and the changes the sink "
-    "had not applied at the Stop are applied from the CDC topics, so that restart is gapless "
-    "only while the topics still retain them",
-    "ko": "CDC가 스트리밍하는 동안 CDC 단계는 **Stop CDC**만 제공하므로, 새 싱크 용량은 Stop CDC 후 "
-    "Start CDC를 다시 할 때 적용됩니다. 그때 커넥터가 새 용량으로 다시 만들어지고(커넥터 생성·삭제마다 "
-    "MSK Serverless 파티션을 씀), Stop 때 싱크가 적용하지 않은 변경은 CDC 토픽에서 적용되므로, 그 "
-    "재시작은 토픽이 그 변경을 아직 보존하는 동안만 빈틈이 없습니다",
-    "ja": "CDC のストリーミング中、CDC ステップには **Stop CDC** しかないため、新しいシンク容量は Stop "
-    "CDC の後にもう一度 Start CDC したときに反映されます。そのときコネクタはその容量で作り直され"
-    "（コネクタの作成・削除のたびに MSK Serverless のパーティションを使います）、Stop の時点でシンクが"
-    "適用していなかった変更は CDC トピックから適用されるため、その再起動にギャップがないのはトピックが"
-    "まだその変更を保持している間だけです",
+    "en": "gapless only while the CDC topics still retain the changes that the sink had not "
+    "applied",
+    "ko": "싱크가 아직 적용하지 않은 변경이 CDC 토픽에 남아 있는 동안에만 빈틈 없이 다시 시작할 수 "
+    "있습니다",
+    "ja": "ギャップなしで再開できるのは、Stop の時点で sink が適用していなかった変更が、CDC のトピックに"
+    "残っている間だけです",
 }
 _TOPICS_STALE = {
     "en": (
@@ -624,35 +557,24 @@ def test_no_restart_after_stop_cdc_is_called_gapless_without_the_topics_conditio
 # row is "the same without Stop CDC and the redeploy".
 _RUNBOOK_R7 = {
     "unread": {
-        "en": "or its CDC state has not been read yet (after an app restart, until the Data "
-        "Migration step reads it)",
-        "ko": "CDC 상태를 아직 읽지 못함(앱 재시작 후 Data Migration 단계가 읽기 전)",
-        "ja": "CDC の状態をまだ読み取っていない（アプリの再起動後、Data Migration ステップが読み取る"
-        "まで）",
+        "en": "until the Data Migration step has read the CDC state",
+        "ko": "Data Migration 단계가 CDC 상태를 읽을 때까지 카드에 모든 단계가 나옵니다",
+        "ja": "Data Migration ステップが CDC の状態を読み取るまで、すべての手順が表示されます",
     },
     "cdc-only": {
-        "en": "With CDC only, a step after the redeploy sets the migration type to Full load + "
-        "CDC, which has the Full Load step.",
-        "ko": "CDC only에서는 다시 배포한 다음 단계에서 마이그레이션 유형을 Full Load 단계가 있는 Full "
-        "load + CDC로 바꿉니다.",
-        "ja": "CDC only では、再デプロイの後の手順でマイグレーションの種類を、Full Load ステップのある "
-        "Full load + CDC に切り替えます。",
+        "en": "With CDC only, set the migration type to **Full load + CDC**",
+        "ko": "CDC only라면 마이그레이션 유형을 **Full load + CDC**로 바꿉니다",
+        "ja": "CDC only の場合は、移行タイプを **Full load + CDC** にします",
     },
     "full-load-only": {
-        "en": "*Re-run Full Load to backfill the gap*, then **Re-run validation**; there is no "
-        "CDC step",
-        "ko": "*Re-run Full Load to backfill the gap*, 그다음 **Re-run validation**; CDC 단계는 "
-        "없습니다",
-        "ja": "*Re-run Full Load to backfill the gap*、次に **Re-run validation**。CDC の手順は"
-        "ありません",
+        "en": "*Re-run Full Load to backfill the gap*",
+        "ko": "*Re-run Full Load to backfill the gap*",
+        "ja": "*Re-run Full Load to backfill the gap*",
     },
     "never-streamed": {
-        "en": "The same without Stop CDC and the redeploy (with CDC only, switch the migration "
-        "type to Full load + CDC first)",
-        "ko": "위 단계에서 Stop CDC와 재배포를 뺀 것입니다(CDC only에서는 먼저 마이그레이션 유형을 Full "
-        "load + CDC로 바꿈)",
-        "ja": "上記の手順から Stop CDC と再デプロイを除いたものです（CDC only では、先にマイグレー"
-        "ションの種類を Full load + CDC に切り替えます）",
+        "en": "has never streamed, the card leaves out steps 1 and 2",
+        "ko": "스트리밍한 적이 없으면 카드에서 1단계와 2단계가 빠집니다",
+        "ja": "一度もストリーミングしていなければ、カードに手順 1 と 2 は表示されません",
     },
 }
 
@@ -687,22 +609,19 @@ _CH13 = {
     # G25 round 8 (rule F): the Delete and the redeploy come after the type switch, on the CDC
     # step -- Full load only has none (the pin of that order: test_g25_docs_r8.py).
     "switch": {
-        "en": "a stack that has streamed only continues from where it stopped, never from a "
+        "en": "A stack that has streamed only continues from where it stopped, never from a "
         "newer start point",
-        "ko": "스트리밍한 적 있는 스택은 멈춘 곳에서만 이어 가며, 더 새 시작 지점에서는 결코 시작하지 "
-        "않습니다",
-        "ja": "ストリーミングしたことのあるスタックは停止した位置から続けるだけで、より新しい開始"
-        "位置から開始することは決してありません",
+        "ko": "그런 스택은 멈춘 위치에서만 이어 가며, 더 새로운 시작 지점에서 시작하지 못합니다",
+        "ja": "ストリーミングしたことのあるスタックは、止まった位置からしか再開できません。それより"
+        "新しい開始位置には移れません",
     },
     "re-copy": {
-        "en": "switch to Full load + CDC and run its Full Load before the new stack's first Start "
-        "CDC (once that stack has streamed, a new Full Load start point needs another Delete and "
-        "redeploy)",
-        "ko": "Full load + CDC로 전환해 새 스택의 첫 Start CDC 전에 그 Full Load를 실행하고(그 스택이 "
-        "스트리밍한 뒤에는 새 Full Load 시작 지점에 Delete와 재배포가 한 번 더 필요합니다)",
-        "ja": "Full load + CDC に切り替えて、新しいスタックの最初の Start CDC の前にその Full Load を実行し "
-        "(そのスタックがストリーミングした後では、新しい Full Load の開始位置にはもう一度 Delete と"
-        "再デプロイが必要です)",
+        "en": "Run the load before the first Start CDC on this stack. After the stack has "
+        "streamed, a new start point needs another delete and deploy.",
+        "ko": "이 스택에서 첫 Start CDC를 실행하기 전에 Full Load를 마치세요. 스택이 한 번 스트리밍하면, "
+        "새 시작 지점을 쓰기 위해 스택을 다시 삭제하고 배포해야 합니다.",
+        "ja": "Full Load は、このスタックで最初の Start CDC を実行する前に行ってください。スタックが"
+        "ストリーミングした後で開始位置を変えるには、もう一度削除とデプロイが必要になります。",
     },
     # (2026-10-28) Section 13.10 (Upgrading from 0.1.561) was deleted, and with it the sentence
     # that named the sink plugin versions a stack deployed before them lacks: that is in the
@@ -744,14 +663,12 @@ def test_chapter_13_names_new_topics_for_the_type_switch_and_the_re_copy(lang: s
 # -- accuracy: Full load only's cut-over re-run, and Start over on a kept CDC stack ---------
 
 _CUTOVER_RERUN = {
-    "en": "**Re-run Full Load choosing \"Drop & reload\"** if the source took writes since the "
-    "snapshot (the default *Append* only adds missing rows and applies no update or delete made "
-    "since), then validate with CHECKSUM.",
-    "ko": "**스냅샷 이후 소스에 쓰기가 있었다면 \"Drop & reload\"로 Full Load 재실행** — 기본값 *Append*는 "
-    "빠진 행만 채우고 그 뒤의 UPDATE/DELETE는 적용하지 않습니다 — 그다음 CHECKSUM으로 검증.",
-    "ja": "スナップショット以降にソースへの書き込みがあった場合は **「Drop & reload」で Full Load を"
-    "再実行** します (既定の *Append* は欠けている行を追加するだけで、その後の UPDATE や DELETE は"
-    "適用しません)。その後 CHECKSUM で検証します。",
+    "en": "Choose **Re-run Full Load** with **Drop & reload**. The default, *Append*, only adds "
+    "missing rows and applies no update or delete.",
+    "ko": "**Re-run Full Load**를 선택하고 **Drop & reload**를 고릅니다. 기본값인 *Append*는 빠진 행만 "
+    "추가하고, update와 delete는 반영하지 않습니다.",
+    "ja": "**Drop & reload** を選んで **Re-run Full Load** を実行します。既定の *Append* は欠けている行を"
+    "追加するだけで、更新と削除は反映しません。",
 }
 _CUTOVER_STALE = {
     "en": ("it's idempotent, so it only fills the unfinished work, never duplicates",),
@@ -759,15 +676,12 @@ _CUTOVER_STALE = {
     "ja": ("冪等なので、まだ終わっていない作業だけを埋め、決して重複を作りません",),
 }
 _START_OVER = {
-    "en": "If CDC has streamed on the CDC stack you keep, a fresh Full load + CDC run on it "
-    "needs **Delete CDC infrastructure** and a new deploy first: the Full Load step refuses a "
-    "new start point until then",
-    "ko": "남겨 둔 CDC 스택에서 CDC가 스트리밍한 적 있다면, 그 스택에서 새로 Full load + CDC를 실행하려면 "
-    "먼저 **Delete CDC infrastructure** 후 다시 배포해야 합니다: 그때까지 Full Load 단계가 새 시작 지점을 "
-    "거부합니다",
-    "ja": "残しておく CDC スタックで CDC がストリーミングしたことがある場合、そのスタックで新しく Full load "
-    "+ CDC を実行するには、先に **Delete CDC infrastructure** して再デプロイする必要があります: それまでは "
-    "Full Load ステップが新しい開始位置を拒否します",
+    "en": "Choose **Delete CDC infrastructure**, then deploy again. The Full Load step refuses "
+    "a new start point until then",
+    "ko": "**Delete CDC infrastructure**를 선택한 다음 다시 배포하세요. 그때까지 Full Load 단계가 새 시작 "
+    "지점을 거부합니다",
+    "ja": "**Delete CDC infrastructure** を選択してから、もう一度デプロイしてください。それまでは、Full "
+    "Load ステップが新しい開始位置を拒否します",
 }
 
 

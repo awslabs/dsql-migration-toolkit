@@ -139,19 +139,23 @@ def test_the_re_keyed_table_no_longer_holds_cdc() -> None:
 
 
 _LIMIT_HEAD = {
-    "en": "**PostgreSQL: CDC does not carry most extension types.**",
-    "ko": "**PostgreSQL: CDC는 대부분의 확장 타입을 옮기지 못함.**",
-    "ja": "**PostgreSQL: CDC はほとんどの拡張機能の型を運びません。**",
+    "en": '#### Extension types CDC does not carry',
+    "ko": "#### CDC가 옮기지 못하는 확장 타입",
+    "ja": "#### CDC が対応していない拡張機能の型",
 }
 _RE_KEY = {
-    "en": ("you change in Schema Conversion to one that leaves the column out is not held",
-           "CDC keys its changes by that key",
-           "except that a source primary-key column cannot be excluded"),
-    "ko": ("Conversion에서 그 컬럼을 뺀 기본 키로 바꾼 테이블은 막지 않습니다",
-           "CDC는 그 테이블의 변경을 그 키로 적용하고",
-           "다만 소스 기본 키 컬럼은 제외할 수 없습니다"),
-    "ja": ("変えたテーブルは止めません", "CDC はそのテーブルの変更をそのキーで適用し",
-           "ただし、ソースの主キー列は除外できません"),
+    "en": (
+            'a target key in Schema Conversion that leaves the column out',
+            'A source primary-key column cannot be excluded',
+        ),
+    "ko": (
+        "Schema Conversion에서 그 컬럼을 뺀 타깃 키를 지정하세요",
+        "소스의 기본 키 컬럼은 제외할 수 없습니다",
+    ),
+    "ja": (
+        "Schema Conversion で、その列を含まないターゲットのキーを選びます",
+        "ソースの主キー列は除外できません",
+    ),
 }
 
 

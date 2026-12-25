@@ -1923,9 +1923,9 @@ def test_a_dot_inside_a_table_name_reaches_the_stack_update_on_a_v57_stack(
 # ---------------------------------------------------------------------------
 
 _DOC_FACTS = {
-    "en": ("`.`, `_` and `-`", "**A table whose name CDC cannot stream**"),
-    "ko": ("`.`, `_`, `-`", "**CDC가 스트리밍할 수 없는 이름의 테이블**"),
-    "ja": ("`.`、`_`、`-`", "**CDC がストリーミングできない名前のテーブル**"),
+    "en": ("ASCII letters, digits, `_` and `-`", "**A table whose name CDC cannot stream**"),
+    "ko": ("ASCII 영문자, 숫자, `_`, `-`", "**CDC가 스트리밍할 수 없는 이름의 테이블**"),
+    "ja": ("ASCII の英字と数字、`_`、`-`", "**CDC がストリーミングできない名前のテーブル**"),
 }
 # Chapter 6 names, in every language, a pair that differs only in a '.' against a '_', and
 # how the refusal writes a character that does not show.
@@ -1956,13 +1956,13 @@ _DOC_FINDINGS_LINK = {
 }
 _DOC_UNTICK_ROUTE = {
     "en": "load it, then untick it before CDC starts",
-    "ko": "적재한 뒤 CDC를 시작하기 전에 선택을 해제하세요",
-    "ja": "ロードしてから CDC を開始する前に選択を外してください",
+    "ko": "테이블을 적재한 뒤, CDC를 시작하기 전에 체크를 해제합니다",
+    "ja": "テーブルをロードしてから、CDC を開始する前に選択を外します",
 }
 _DOC_OTHER_TABLE = {
-    "en": "For any other such table, with Full load + CDC, ",
-    "ko": "그 밖의 그런 테이블은, Full load + CDC에서는 ",
-    "ja": "それ以外のそのようなテーブルは、Full load + CDC では、",
+    "en": 'With **Full load + CDC**, ',
+    "ko": "**Full load + CDC**에서는 ",
+    "ja": "**Full load + CDC** では、",
 }
 
 
@@ -1990,43 +1990,25 @@ def test_the_manual_excepts_a_dotted_database_or_schema_before_the_routes(lang) 
 # infrastructure. The claim that CDC cannot capture any '.' inside a name is gone.
 _DOC_DOTTED_TABLE = {
     "en": (
-        "A `.` inside a table name, such as MySQL `shop`.`orders.v2` or PostgreSQL "
-        '`app."orders.v2"`, is no problem on CDC infrastructure deployed by version 0.1.589 '
-        "or later. CDC infrastructure deployed by an earlier version cannot stream such a "
-        "table: there Start CDC and Retry CDC refuse it until you **Delete CDC "
-        "infrastructure** and deploy it again",
-        "`shop.orders.v2` and `shop.orders_v2`",
-        "Evaluation lists such tables (`CDC_TOPIC_NAME`, advice only).",
-        "(table `orders.v2` of database `shop` and table `v2` of database `shop.orders` are "
-        "both `shop.orders.v2`)",
-        "or as a rolled-back Start on the Lambda path (MySQL on ECS Fargate or run locally), "
-        "whose activity log names the topic on CDC infrastructure deployed by version 0.1.589 "
-        "or later.",
-    ),
+            'A `.` inside the table name alone also works, on CDC infrastructure deployed by version 0.1.589 or later',
+            '`shop.orders.v2` and `shop.orders_v2`',
+            '`CDC_TOPIC_NAME` in Evaluation (advice only)',
+            '`orders.v2` in `shop` and `v2` in `shop.orders` are both `shop.orders.v2`',
+            'the activity log names the topic',
+        ),
     "ko": (
-        'MySQL `shop`.`orders.v2`나 PostgreSQL `app."orders.v2"`처럼 테이블 이름 안에 `.`이 있는 '
-        "테이블은 버전 0.1.589 이상이 배포한 CDC 인프라에서는 문제가 없습니다. 그 이전 버전이 배포한 "
-        "CDC 인프라는 그런 테이블을 스트리밍할 수 없으므로, 거기서는 **Delete CDC infrastructure** "
-        "후 다시 배포할 때까지 Start CDC와 Retry CDC가 그 테이블을 거부합니다",
+        "테이블 이름에만 있는 `.`도 버전 0.1.589 이상이 배포한 CDC 인프라에서는 쓸 수 있습니다",
         "`shop.orders.v2`와 `shop.orders_v2`",
-        "Evaluation은 그런 테이블을 알려 줍니다(`CDC_TOPIC_NAME`, 조언만).",
-        "(데이터베이스 `shop`의 테이블 `orders.v2`와 데이터베이스 `shop.orders`의 테이블 `v2`는 "
-        "둘 다 `shop.orders.v2`)",
-        "Lambda 경로(ECS Fargate나 로컬에서 실행하는 MySQL)에서는 Start가 롤백되며, 버전 0.1.589 "
-        "이상이 배포한 CDC 인프라에서는 그 활동 로그가 토픽을 명시합니다.",
+        "Evaluation에서는 `CDC_TOPIC_NAME`(조언만)입니다",
+        "`shop`의 `orders.v2`와 `shop.orders`의 `v2`는 둘 다 `shop.orders.v2`입니다",
+        "활동 로그에 토픽 이름이 나옵니다",
     ),
     "ja": (
-        'MySQL の `shop`.`orders.v2` や PostgreSQL の `app."orders.v2"` のようにテーブル名の中に '
-        "`.` を含むテーブルは、バージョン 0.1.589 以降がデプロイした CDC インフラでは問題ありません。"
-        "それより前のバージョンがデプロイした CDC インフラはそのようなテーブルをストリーミングできないため、"
-        "そこでは CDC インフラを削除 (**Delete CDC infrastructure**) して再デプロイするまで、Start CDC "
-        "と Retry CDC がそのテーブルを拒否します",
+        "テーブル名に限り、`.` も使えます。ただし、バージョン 0.1.589 以降でデプロイした CDC インフラが必要です",
         "`shop.orders.v2` と `shop.orders_v2`",
-        "Evaluation はそのようなテーブルを示します (`CDC_TOPIC_NAME`、助言のみ)。",
-        "(データベース `shop` のテーブル `orders.v2` とデータベース `shop.orders` のテーブル `v2` は"
-        "どちらも `shop.orders.v2` です)",
-        "Lambda の経路 (ECS Fargate またはローカルで実行する MySQL) では Start がロールバックされ、"
-        "バージョン 0.1.589 以降がデプロイした CDC インフラではそのアクティビティログがトピックを示します。",
+        "Evaluation では `CDC_TOPIC_NAME` (助言のみ)",
+        "`shop` の `orders.v2` と `shop.orders` の `v2` は、どちらも `shop.orders.v2` になります",
+        "トピックの名前は、エラーまたはアクティビティログに表示されます",
     ),
 }
 # What chapter 6 said before v57: CDC cannot capture a '.' inside any name.
@@ -2053,23 +2035,16 @@ def test_the_manual_says_a_dot_inside_a_table_name_streams_on_new_infrastructure
 
 _DOC_CH13_DOTTED = {
     "en": (
-        "or its database or schema name holds a `.`,",
-        "A `.` inside a table name is no problem on CDC infrastructure deployed by version "
-        "0.1.589 or later; on CDC infrastructure deployed by an earlier version, Start CDC "
-        "refuses such a table too, until you untick it here or Delete CDC infrastructure and "
-        "deploy it again.",
+        "A `.` in a database or schema name is not supported at any step",
+        "A `.` in a table name works on CDC infrastructure deployed by version 0.1.589 or later",
     ),
     "ko": (
-        "데이터베이스나 스키마 이름 안에 `.`이 있거나,",
-        "테이블 이름 안의 `.`은 버전 0.1.589 이상이 배포한 CDC 인프라에서는 문제가 없습니다. 그 이전 "
-        "버전이 배포한 CDC 인프라에서는 여기서 선택을 해제하거나 Delete CDC infrastructure 후 다시 "
-        "배포할 때까지 Start CDC가 그런 테이블도 거부합니다.",
+        "데이터베이스나 스키마 이름의 `.`은 적재를 포함한 모든 단계에서 지원하지 않습니다",
+        "버전 0.1.589 이상이 배포한 CDC 인프라에서는 테이블 이름의 `.`이 문제가 되지 않습니다",
     ),
     "ja": (
-        "データベースまたはスキーマの名前の中に `.` を含む、",
-        "テーブル名の中の `.` は、バージョン 0.1.589 以降がデプロイした CDC インフラでは問題ありません。"
-        "それより前のバージョンがデプロイした CDC インフラでは、ここで選択を外すか、Delete CDC "
-        "infrastructure して再デプロイするまで、Start CDC がそのようなテーブルも拒否します。",
+        "**データベース名またはスキーマ名に含まれる場合。** ロードを含め、どのステップでもサポートされません",
+        "**テーブル名に含まれる場合。** バージョン 0.1.589 以降でデプロイした CDC インフラなら使えます",
     ),
 }
 _DOC_CH13_DOTTED_STALE = {
@@ -2098,14 +2073,14 @@ def test_chapter_13_scopes_a_dot_inside_a_table_name_to_older_infrastructure(lan
 # that block's heading and the incomplete-report paragraph after it -- not among the findings
 # that block the migration.
 _DOC_ADVICE_BLOCK = {
-    "en": ("**Advice only** (Recommended)", "**When the report is incomplete,**"),
-    "ko": ("**조언만** (Recommended)", "**리포트가 불완전하면,**"),
+    "en": ("**Advice only** (Recommended)", "**When the report is incomplete**"),
+    "ko": ("**조언만** (Recommended)", "**리포트가 불완전하면**"),
     "ja": ("**助言のみ** (Recommended)", "**レポートが不完全なときは**"),
 }
 _DOC_ADVICE_CDC_TOPIC_NAME = {
-    "en": "- `CDC_TOPIC_NAME`: CDC cannot stream the table because of its Kafka topic name",
-    "ko": "- `CDC_TOPIC_NAME`: Kafka 토픽 이름 때문에 CDC가 그 테이블을 스트리밍할 수 없습니다",
-    "ja": "- `CDC_TOPIC_NAME`: Kafka のトピック名のために、CDC はそのテーブルをストリーミングできません",
+    "en": "| `CDC_TOPIC_NAME` | CDC cannot stream the table because of its name",
+    "ko": "| `CDC_TOPIC_NAME` | 이름 때문에 CDC가 그 테이블을 스트리밍할 수 없습니다",
+    "ja": "| `CDC_TOPIC_NAME` | テーブルの名前が原因で、CDC はこのテーブルをストリーミングできません",
 }
 _DOC_ADVICE_NOT_AFFECTED = {
     "en": "A Full load only migration is not affected.",

@@ -169,8 +169,8 @@ def test_a_domain_over_text_key_is_still_compared_by_count_only() -> None:
     ("en", "**Reconcile applies to single-column integer PKs** (a PostgreSQL domain over an "
            "integer type counts)"),
     ("ko", "**대조는 단일 컬럼 정수 PK에 적용됩니다**(정수 타입 위의 PostgreSQL 도메인도 포함)"),
-    ("ja", "**Reconcile は単一カラムの整数 PK に適用されます**（整数型の上の PostgreSQL ドメインも"
-           "含みます）"),
+    ("ja", "**Reconcile の対象は、単一の整数列の主キーです** (整数型の上に定義した PostgreSQL の"
+           "ドメインも含みます)"),
 ])
 def test_the_manual_says_a_domain_over_an_integer_key_is_reconciled(lang, needle) -> None:
     page = (Path(__file__).resolve().parents[1] / f"docs/manual/{lang}/05-validation.md"
@@ -450,18 +450,15 @@ def test_a_chain_over_a_base_this_tool_does_not_know_is_told_to_change_the_type(
 
 
 @pytest.mark.parametrize("lang, needles", [
-    ("en", ("graded by the type it is finally built on: create the domains inner first, or "
-            "change the column to that type and re-add every domain's CHECK.",
-            "(for a domain over a domain, the type it is finally built on and every domain's "
-            "CHECK)")),
-    ("ko", ("최종적으로 기반이 되는 타입으로 판정됩니다: domain을 안쪽부터 만들거나, 컬럼을 그 "
-            "타입으로 바꾸고 모든 domain의 CHECK를 다시 추가하세요.",
-            "(다른 domain을 기반으로 한 domain이면 최종적으로 기반이 되는 타입과 모든 domain의 "
-            "CHECK로)")),
-    ("ja", ("最終的に基になっている型で分類されます: domain を内側から作成するか、列をその型に"
-            "変更してすべての domain の CHECK を追加し直してください。",
-            "(別の domain を基にした domain の場合は、最終的に基になっている型とすべての domain "
-            "の CHECK に)")),
+    ("en", ("graded by the type it is finally built on",
+            "domains inner first, or change the column to that type and re-add every domain's "
+            "CHECK.")),
+    ("ko", ("최종적으로 기반이 되는 타입에 따라 분류됩니다.",
+            "안쪽 도메인부터 차례로 만들거나, 컬럼을 그 최종 타입으로 바꾸고 모든 도메인의 CHECK를 "
+            "다시 추가하세요.")),
+    ("ja", ("最終的に基になっている型で分類されます。",
+            "内側のドメインから順に作成するか、列をその型に変更してすべてのドメインの CHECK を"
+            "追加し直します。")),
 ])
 def test_the_manual_gives_a_chains_other_option_with_every_check(lang, needles) -> None:
     """Section 2.3's domain row and section 2.4's: changing the column of a domain over a
@@ -780,32 +777,21 @@ def test_the_popup_limits_and_measures_a_domain_column_by_its_base_type(
 
 
 @pytest.mark.parametrize("lang, needles", [
-    ("en", ("The size check (`OVERSIZED_LOB`) follows its base type: a domain over `text`, "
-            "`bytea`, `json` or `jsonb` is flagged as that type is.",
-            "`bpchar`) with no length, or a domain over one of these. A column that a CHECK "
-            "limits to a fixed set of literals is not listed. These are the columns Evaluation "
-            "flags `OVERSIZED_LOB`, less two kinds that are not listed: a primary-key column, "
-            "and a column whose domain is `NOT NULL` (unless Schema Conversion's target DDL "
-            "gives it another type, such as the type its domain is built on). Excluding the "
-            "latter would make every row fail, because the domain still refuses the NULL; the "
-            "prerequisite checks still measure its values.")),
-    ("ko", ("크기 확인(`OVERSIZED_LOB`)은 기본 타입을 따릅니다: `text`, `bytea`, `json`, "
-            "`jsonb`를 기반으로 한 domain은 그 타입과 똑같이 표시됩니다.",
-            "`bpchar`), 또는 이들 중 하나를 기반으로 한 domain. CHECK가 고정된 리터럴 집합으로 "
-            "제한하는 컬럼은 나열하지 않습니다. Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼에서, "
-            "나열하지 않는 두 종류를 뺀 컬럼들입니다: 기본 키 컬럼, 그리고 domain이 "
-            "`NOT NULL`인 컬럼입니다(Schema Conversion의 타깃 DDL이 domain이 기반으로 하는 타입 "
-            "같은 다른 타입을 주면 나열합니다). 후자는 제외해도 domain이 여전히 NULL을 거부하므로 "
-            "모든 행이 실패합니다. 사전 점검은 그런 컬럼의 값도 측정합니다.")),
-    ("ja", ("サイズの確認 (`OVERSIZED_LOB`) は基本型に従います: `text`、`bytea`、`json`、"
-            "`jsonb` を基にした domain は、その型と同じようにフラグ付けされます。",
-            "またはこれらのいずれかを基にした domain。CHECK によって固定のリテラル集合に制限され"
-            "ている列は一覧されません。 これらは、Evaluation が `OVERSIZED_LOB` としてフラグ付け"
-            "する列から、一覧されない 2 種類を除いたものです: 主キー列と、domain が "
-            "`NOT NULL` の列です (Schema Conversion のターゲット DDL が、domain の基になっている"
-            "型など別の型を与えている場合は一覧されます)。後者を除外すると、domain が引き続き "
-            "NULL を拒否するため、すべての行が失敗します。前提条件チェックは、その列の値も測定"
-            "します。")),
+    ("en", ("The size check (`OVERSIZED_LOB`) follows the base type.",
+            "or a domain over one of these. A column that a CHECK limits to a fixed set of "
+            "literals is not listed. These are the columns that Evaluation flags "
+            "`OVERSIZED_LOB`, except two kinds that cannot be excluded: - A primary-key column. "
+            "- A column whose domain is `NOT NULL`, unless you gave it another type")),
+    ("ko", ("크기 확인(`OVERSIZED_LOB`)은 기본 타입을 따릅니다.",
+            "이 타입들을 기반으로 한 도메인. CHECK가 정해진 리터럴 값으로 제한하는 컬럼은 나열하지 "
+            "않습니다. Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼과 같습니다. 다만 제외할 수 없는 "
+            "다음 두 종류는 빠집니다. - 기본 키 컬럼. - 도메인이 `NOT NULL`인 컬럼. Schema "
+            "Conversion의 타깃 DDL에서 다른 타입을 지정했다면 목록에 나옵니다.")),
+    ("ja", ("サイズの確認 (`OVERSIZED_LOB`) は基本型に従います。",
+            "およびこれらを基にしたドメイン。CHECK 制約で、決まったリテラルの値だけを許している列は"
+            "表示されません。 これは、Evaluation が `OVERSIZED_LOB` を付ける列と同じです。ただし、"
+            "除外できない次の 2 種類は表示されません。 - 主キー列。 - ドメインが `NOT NULL` の列。"
+            "Schema Conversion のターゲット DDL で別の型に変更した場合は表示されます。")),
 ])
 def test_the_manual_says_a_domain_gets_its_base_types_size_check(lang, needles) -> None:
     """Section 2.3's domain row, and chapter 13's list of the popup's oversized-LOB
@@ -1001,63 +987,49 @@ def test_the_oversized_lob_advice_says_a_not_null_domain_column_cannot_be_exclud
     ("en", {
         "13-excluding-tables-and-columns.md": (
             "| A PostgreSQL column whose domain, or a domain it is built on, is `NOT NULL` | "
-            "NOT NULL domain | Excluding the column drops its own NOT NULL, not the domain's: "
-            "the domain refuses the NULL, so every row would fail (23502). Change the column's "
-            "type in Schema Conversion's target DDL to the type its domain is built on, and it "
-            "can be excluded. |",
-            "A column referenced by a foreign key, or one whose domain is `NOT NULL`, \"stays "
-            "excluded, but: ...\".",
+            "NOT NULL domain | The domain refuses the NULL, so every row would fail (23502).",
+            "or one whose domain is `NOT NULL` | \"stays excluded, but: ...\" |",
         ),
         "04-cdc-and-dsql-constraints.md": (
-            "its *Oversized-LOB candidates* section lists the columns Evaluation flags "
-            "`OVERSIZED_LOB`, except a key column or one whose domain is `NOT NULL`, which "
-            "cannot be excluded ([§13.5](13-excluding-tables-and-columns.md#135-oversized-lob-"
-            "candidates-and-check-sizes)).",
+            "the *Oversized-LOB candidates* section",
+            "A key column, or one whose domain is `NOT NULL`, cannot be excluded ([§13.5]"
+            "(13-excluding-tables-and-columns.md#135-oversized-lob-candidates-and-check-sizes))",
         ),
         "11-customer-faq.md": (
-            "which lists the columns Evaluation flags `OVERSIZED_LOB` except a key column or "
-            "one whose domain is `NOT NULL`, which cannot be excluded ([Chapter 13 §13.5]"
-            "(13-excluding-tables-and-columns.md#135-oversized-lob-candidates-and-check-sizes));",
+            "You cannot exclude a key column or a column whose domain is `NOT NULL`.",
+            "(13-excluding-tables-and-columns.md#135-oversized-lob-candidates-and-check-sizes)",
         ),
     }),
     ("ko", {
         "13-excluding-tables-and-columns.md": (
-            "| domain(또는 그 domain이 기반으로 하는 domain)이 `NOT NULL`인 PostgreSQL 컬럼 | "
-            "NOT NULL domain | 컬럼을 제외하면 컬럼 자신의 NOT NULL은 제거되지만 domain의 NOT "
-            "NULL은 제거되지 않습니다: domain이 NULL을 거부하므로 모든 행이 실패합니다(23502). "
-            "Schema Conversion의 타깃 DDL에서 컬럼 타입을 domain이 기반으로 하는 타입으로 바꾸면 "
-            "제외할 수 있습니다. |",
-            "외래 키가 참조하는 컬럼과 domain이 `NOT NULL`인 컬럼은 \"stays excluded, but: "
-            "...\"로 보고됩니다.",
+            "| 컬럼의 도메인이나 그 도메인이 기반으로 하는 도메인이 `NOT NULL`인 PostgreSQL 컬럼 | "
+            "NOT NULL domain | 도메인이 NULL을 거부하므로 모든 행이 실패합니다(23502).",
+            "또는 도메인이 `NOT NULL`인 컬럼 | \"stays excluded, but: ...\" |",
         ),
         "04-cdc-and-dsql-constraints.md": (
-            "단, 제외할 수 없는 키 컬럼과 domain이 `NOT NULL`인 컬럼은 빠집니다([§13.5]"
+            "*Oversized-LOB candidates* 섹션",
+            "키 컬럼과, 도메인이 `NOT NULL`인 컬럼은 제외할 수 없습니다([§13.5]"
             "(13-excluding-tables-and-columns.md#135-초대형-lob-후보와-check-sizes)).",
         ),
         "11-customer-faq.md": (
-            "Evaluation이 `OVERSIZED_LOB`로 표시하는 컬럼을 보여 주고(단, 제외할 수 없는 키 "
-            "컬럼과 domain이 `NOT NULL`인 컬럼은 빠집니다. [13장 §13.5]"
-            "(13-excluding-tables-and-columns.md#135-초대형-lob-후보와-check-sizes) 참고),",
+            "키 컬럼과, 도메인이 `NOT NULL`인 컬럼은 제외할 수 없습니다.",
+            "(13-excluding-tables-and-columns.md#135-초대형-lob-후보와-check-sizes)",
         ),
     }),
     ("ja", {
         "13-excluding-tables-and-columns.md": (
-            "| domain (またはその domain の基になっている domain) が `NOT NULL` の PostgreSQL 列 | "
-            "NOT NULL domain | 列を除外すると列自身の NOT NULL は削除されますが、domain の NOT "
-            "NULL は削除されません: domain が NULL を拒否するため、すべての行が失敗します "
-            "(23502)。Schema Conversion のターゲット DDL で列の型を domain の基になっている型に"
-            "変えると、除外できます。 |",
-            "外部キーから参照される列と、domain が `NOT NULL` の列は「stays excluded, but: ...」"
-            "です。",
+            "| ドメイン、またはその基になっているドメインが `NOT NULL` である PostgreSQL の列 | "
+            "NOT NULL domain | ドメインが NULL を拒否するため、すべての行が失敗します (23502)。",
+            "またはドメインが `NOT NULL` の列 | \"stays excluded, but: ...\"",
         ),
         "04-cdc-and-dsql-constraints.md": (
-            "ただし、除外できないキー列と domain が `NOT NULL` の列は除きます ([§13.5]"
+            "*Oversized-LOB candidates* セクション",
+            "キー列と、ドメインが `NOT NULL` の列は除外できません ([§13.5]"
             "(13-excluding-tables-and-columns.md#135-特大-lob-の候補と-check-sizes))。",
         ),
         "11-customer-faq.md": (
-            "このセクションは Evaluation が `OVERSIZED_LOB` としてフラグ付けする列を示し "
-            "(ただし、除外できないキー列と domain が `NOT NULL` の列は除きます。[第 13 章 §13.5]"
-            "(13-excluding-tables-and-columns.md#135-特大-lob-の候補と-check-sizes) を参照)、",
+            "キー列と、ドメインが `NOT NULL` の列は除外できません。",
+            "(13-excluding-tables-and-columns.md#135-特大-lob-の候補と-check-sizes)",
         ),
     }),
 ])
@@ -1309,47 +1281,35 @@ def test_fix_target_schema_shows_a_bare_varchar_note_as_info(
 
 _SUMMARY_PINS = {
     "en": (
-        "A `varchar` with no length is created as `text`, which holds longer values on Aurora "
-        "DSQL. |",
-        "| `numeric` with no precision, every type changed because Aurora DSQL lacks it, ",
-        "A `varchar` with no length is also created as `text`, and stays AUTO: PostgreSQL "
-        "treats the two the same way, and Aurora DSQL holds a longer value in a `text`.",
+        "| `character varying` (`varchar`), with no length | `text` | AUTO |",
+        "PostgreSQL treats the two the same way",
     ),
     "ko": (
-        "길이 없는 `varchar`는 `text`로 생성되며, Aurora DSQL에서는 `text`가 더 긴 값을 "
-        "담습니다. |",
-        "| 정밀도 없는 `numeric`, Aurora DSQL에 없어서 바뀌는 모든 타입, ",
-        "길이 없는 `varchar`도 `text`로 생성되며 AUTO로 남습니다: PostgreSQL은 둘을 똑같이 "
-        "다루고, Aurora DSQL에서는 `text`가 더 긴 값을 담습니다.",
+        "| `character varying` (`varchar`), 길이 없음 | `text` | AUTO |",
+        "PostgreSQL은 둘을 똑같이 다루며, `text`가 더 긴 값을 담습니다.",
     ),
     "ja": (
-        "長さのない `varchar` は `text` として作成され、Aurora DSQL ではより長い値を保持"
-        "できます。 |",
-        "| 精度のない `numeric`、Aurora DSQL にないために変更されるすべての型、",
-        "長さのない `varchar` も `text` として作成され、AUTO のままです: PostgreSQL はこの 2 "
-        "つを同じように扱い、Aurora DSQL では `text` のほうが長い値を保持できます。",
+        "| `character varying` (`varchar`)、長さの指定なし | `text` | AUTO |",
+        "PostgreSQL はこの 2 つを同じように扱います。",
     ),
 }
 _STALE_SUMMARY = {
     "en": "every changed type", "ko": "바뀌는 모든 타입,", "ja": "変更されるすべての型、",
 }
 _FAQ_PINS = {
-    "en": "the types Aurora DSQL supports carry over **verbatim**, except a `character "
-          "varying` with no length, which is created as `text` (Aurora DSQL caps such a "
-          "`varchar` at 65,535 bytes per value, a `text` at 1 MiB).",
-    "ko": "Aurora DSQL이 지원하는 타입은 **그대로** 넘어갑니다. 단, 길이 없는 `character "
-          "varying`은 `text`로 생성됩니다(Aurora DSQL은 그런 `varchar`의 값을 65,535바이트까지, "
-          "`text`의 값을 1 MiB까지 받습니다).",
-    "ja": "Aurora DSQL がサポートする型は **そのまま** 引き継がれます。ただし、長さのない "
-          "`character varying` は `text` として作成されます (Aurora DSQL はそのような `varchar` "
-          "の値を 65,535 バイトまで、`text` の値を 1 MiB までに制限します)。",
+    "en": "a `character varying` with no length is created as `text`. Such a `varchar` holds at "
+          "most 65,535 bytes per value on Aurora DSQL, and a `text` holds 1 MiB.",
+    "ko": "길이가 없는 `character varying`은 `text`로 만듭니다. Aurora DSQL에서 그런 `varchar`는 값 "
+          "하나에 최대 65,535바이트를 담지만, `text`는 1 MiB까지 담기 때문입니다.",
+    "ja": "長さのない `character varying` は `text` として作成されます。Aurora DSQL では、このような "
+          "`varchar` の値は 65,535 バイトまでですが、`text` の値は 1 MiB まで格納できるためです。",
 }
 _ROW_ROUTINE_PINS = {
-    "en": "and a PL/pgSQL function that returns the column with `RETURN QUERY` as a `varchar` "
-          "result needs a `::varchar` cast.",
-    "ko": "이 컬럼을 `RETURN QUERY`로 반환하면서 결과 타입이 `varchar`인 PL/pgSQL 함수에는 "
-          "`::varchar` 캐스트가 필요합니다.",
-    "ja": "この列を `RETURN QUERY` で `varchar` の結果として返す PL/pgSQL 関数には "
+    "en": "function that returns the column with `RETURN QUERY` as `varchar` needs a "
+          "`::varchar` cast.",
+    "ko": "이 컬럼을 `RETURN QUERY`로 읽어 `varchar`로 반환하는 PL/pgSQL 함수에는 `::varchar` "
+          "캐스트가 필요합니다.",
+    "ja": "この列を `RETURN QUERY` で `varchar` として返す PL/pgSQL 関数には、"
           "`::varchar` のキャストが必要です。",
 }
 

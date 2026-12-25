@@ -202,23 +202,13 @@ def test_the_entry_no_longer_claims_a_mysql_view_lock_is_rewritten(language: str
 
 
 _MANUAL_CH2 = "docs/manual/{}/02-evaluation-and-schema-conversion.md"
-_MANUAL_STORED_WITHOUT_LOCK = {
-    "en": "MySQL drops a view's row lock (`FOR UPDATE`, `LOCK IN SHARE MODE`) when it stores the "
-          "view (tested on MySQL 8.0 and 8.4), so a MySQL view reaches Aurora DSQL without one.",
-    "ko": "MySQL은 뷰를 저장할 때 뷰의 행 잠금(`FOR UPDATE`, `LOCK IN SHARE MODE`)을 빼므로(MySQL "
-          "8.0과 8.4에서 확인), MySQL 뷰는 행 잠금 없이 Aurora DSQL에 전해집니다.",
-    "ja": "MySQL はビューを保存するときにビューの行ロック (`FOR UPDATE`、`LOCK IN SHARE MODE`) を外すため "
-          "(MySQL 8.0 と 8.4 で確認)、MySQL のビューは行ロックなしで Aurora DSQL に届きます。",
-}
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_manual_says_mysql_stores_a_view_without_its_row_lock(language: str) -> None:
+def test_the_manual_lists_no_row_lock_in_a_mysql_view(language: str) -> None:
     text = (_ROOT / _MANUAL_CH2.format(language)).read_text(encoding="utf-8")
-    flat = " ".join(text.split())
-    # The Views bullet's sentence (hard-wrapped in the file).
-    assert " ".join(_MANUAL_STORED_WITHOUT_LOCK[language].split()) in flat, language
-    # Section 2.4 no longer has a row for a row lock in a MySQL view, nor points at one.
+    # MySQL stores a view without its row lock, so there is nothing for the user to do: the
+    # page leaves it out. Section 2.4 no longer has a row for a row lock in a MySQL view, nor points at one.
     assert _GONE[language][2] not in text, language
     for pointer in ("(next row)", "(다음 행)", "(次の行)"):
         assert pointer not in text, (language, pointer)

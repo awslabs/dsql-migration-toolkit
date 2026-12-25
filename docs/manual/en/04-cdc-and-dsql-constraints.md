@@ -1,20 +1,44 @@
 # 4. How CDC works, and how DSQL constraints are handled
 
+[User Manual](README.md) › 4. How CDC works, and how DSQL constraints are handled
+
 _Language: **English** | [한국어](../ko/04-cdc-and-dsql-constraints.md) | [日本語](../ja/04-cdc-and-dsql-constraints.md)_
 
-> **Prev:** [3. Full Load](03-full-load.md)
->
-> **Leaving columns out of CDC?** See [13.8 The CDC capture list](13-excluding-tables-and-columns.md#138-the-cdc-capture-list).
+**CDC (change data capture)** streams every insert, update and delete from the source to
+Aurora DSQL after the Full Load. It is optional:
 
-**CDC (Change Data Capture)** is the **optional** streaming pipeline for a
-near-zero-downtime cut-over. After Full Load copies the existing rows, CDC keeps DSQL
-continuously up to date with every new insert/update/delete on the source — so you can cut
-over with minimal downtime instead of taking a long outage.
+- **Use CDC** for a large or busy database, so that you can cut over with minimal downtime.
+- **Use a Full Load alone** if a short write freeze is acceptable.
 
-You only need CDC for **large-scale or continuous** migrations. For a one-shot cut-over
-where a short freeze is acceptable, Full Load alone is enough.
+To leave columns out of CDC, see
+[13.8 The CDC capture list](13-excluding-tables-and-columns.md#138-the-cdc-capture-list).
 
----
+**Topics**
+
+- [Terms used on this page](#terms-used-on-this-page)
+- [4.1 The pipeline](#41-the-pipeline)
+- [4.2 CDC replicates *data*, not *schema* — important](#42-cdc-replicates-data-not-schema--important)
+- [4.3 The gapless Full Load → CDC handoff](#43-the-gapless-full-load--cdc-handoff)
+- [4.4 How the sink handles DSQL's constraints in the data path](#44-how-the-sink-handles-dsqls-constraints-in-the-data-path)
+- [4.5 The 1 MiB per-value limit, and the DLQ](#45-the-1-mib-per-value-limit-and-the-dlq)
+- [4.6 Monitoring CDC progress (the migration monitor)](#46-monitoring-cdc-progress-the-migration-monitor)
+
+## Terms used on this page
+
+- **Full load + CDC** and **CDC only:** the two migration types that use CDC. With **CDC
+  only**, there is no Full Load step.
+- **Sink:** the connector that writes the changes to Aurora DSQL.
+- **Dead-letter:** the sink sets aside a change that it cannot apply, and continues with the
+  others. The change goes to the dead-letter queue (**DLQ**).
+- **Watermark:** the position in the source's change log where CDC starts.
+- **Stream lag:** how far Aurora DSQL is behind the source, in time.
+- **Drop & reload:** a Full Load choice that drops the target table, creates it again and
+  loads all its rows.
+- **CHECKSUM:** the **Row count + checksum** mode of Validation, which compares values, not
+  only row counts.
+- **Re-keyed table:** a table whose primary key on Aurora DSQL has a column that is not in
+  the source primary key. **Composite key** in Schema Conversion makes one.
+- **`42703`, `23505` and similar:** error codes (SQLSTATE) that Aurora DSQL returns.
 
 ## 4.1 The pipeline
 
@@ -22,546 +46,982 @@ where a short freeze is acceptable, Full Load alone is enough.
   <img src="../../images/architecture-cdc-pipeline.png" alt="CDC pipeline: source change log (MySQL binlog / PostgreSQL WAL via a logical replication slot) → Debezium source connector → Amazon MSK (per-table topics keyed by PK + DLQ) → custom DSQL sink connector → Aurora DSQL" width="900">
 </p>
 
-The source's change log flows through three stages. Both connectors run on **managed MSK
-Connect**; the tool runs **no sink compute of its own**: it is the control plane (it
-builds the configs, sets the resume point and monitors).
+A change passes through three parts. The tool deploys them in your AWS account and
+monitors them.
 
-- **The Debezium source connector (MySQL or PostgreSQL)** reads the source's change log —
-  the binary log for MySQL, or the write-ahead log (WAL) through a logical replication
-  slot for PostgreSQL. The source stays read-only, with two sanctioned exceptions: for a
-  PostgreSQL source the tool creates (and at teardown drops) its logical slot and a
-  publication scoped to exactly the migrated tables, and on a MySQL source not running
-  `gtid_mode=ON` a Full load + CDC run issues one `FLUSH BINARY LOGS` right after
-  recording the start point ([§3.5](03-full-load.md#35-the-watermark--the-bridge-to-cdc)).
-- **Amazon MSK (Kafka)** is the durable backbone: **one topic per table**, keyed by
-  primary key (so all changes for a row stay ordered on one partition), plus a dead-letter
-  (DLQ) topic, a **heartbeat** topic that keeps the committed source position advancing
-  while the source is idle and, on MySQL only, a Debezium **schema-history** topic. A
-  restart is gapless only while the CDC topics still retain the changes the sink had not
-  applied (§4.3).
-- **The custom DSQL sink connector** — a Java Kafka Connect plugin this project owns —
-  applies the changes to DSQL. A stock JDBC sink cannot authenticate with DSQL's
-  short-lived IAM tokens, nor handle its optimistic-concurrency conflicts
-  (`SQLSTATE 40001`) or a row it rejects (§4.4). A CDC stack keeps the plugins it was
-  deployed with, so while it runs an older sink plugin than this version of the tool
-  bundles, the CDC step says so (*This CDC infrastructure runs an older sink plugin*);
-  **Delete CDC infrastructure** and a new deploy register the bundled one.
+1. **The source connector** reads the source's change log. It is Debezium, and it runs on
+   MSK Connect.
+   - **MySQL:** the change log is the binary log (binlog).
+   - **PostgreSQL:** the change log is the write-ahead log (WAL), read through a logical
+     replication slot.
+2. **Amazon MSK** (Kafka) stores the changes. Each table has its own **topic**, and the
+   changes of one row stay in order.
+3. **The sink connector** applies the changes to Aurora DSQL. It also runs on MSK Connect.
 
----
+The sink retries a **transaction** that meets a write conflict (`SQLSTATE 40001`). It
+**dead-letters** a row that Aurora DSQL permanently rejects. You read the dead letters on
+the CDC step ([§4.5](#inspect-dead-letters)).
+
+### What the tool writes to the source
+
+The source stays read-only, with these exceptions:
+
+- **PostgreSQL:** the tool creates a logical replication slot, and a publication for
+  exactly the migrated tables. It drops both when you delete the CDC infrastructure.
+- **MySQL without `gtid_mode=ON`:** a Full load + CDC run issues one `FLUSH BINARY LOGS`
+  right after it records the start point
+  ([§3.5](03-full-load.md#35-the-watermark--the-bridge-to-cdc)).
 
 ## 4.2 CDC replicates *data*, not *schema* — important
 
-CDC replicates **row-level data changes** (insert / update / delete), not SQL statements
-or **DDL**: a source `ALTER TABLE`, `CREATE` or `DROP` is **not** propagated, and the
-Aurora DSQL schema stays as **Schema Conversion** left it.
+CDC replicates row changes, not DDL. A source `ALTER TABLE`, `CREATE` or `DROP` does not
+reach Aurora DSQL. If you change the source schema while CDC runs, make the matching
+change on Aurora DSQL yourself.
 
-**If you change the source schema while CDC runs**, make the matching change on Aurora
-DSQL yourself (**Fix target schema…** on the drift banner does it for an added or renamed
-column), but not with Schema Conversion: while CDC streams, its Apply, **Replace**
-included, is blocked (Replace drops the table and the rows already loaded with it, which
-only a **Drop & reload** brings back). Adding a nullable column on Aurora DSQL before the
-source is safe.
+Until the two match, the rows that Aurora DSQL cannot take are dead-lettered and never
+retried. Cut over stays locked for each such table. To unlock it, the table must pass a
+CHECKSUM that started after its last dead letter
+([§5.5](05-validation.md#55-cdc-dead-letters-and-cut-over)).
 
-Until the target matches, rows it cannot take are **dead-lettered** to the **DLQ** and
-never retried, and Cut over stays locked for each such table until it passes a CHECKSUM
-after its last dead-lettered record
-([§5.5](05-validation.md#55-cdc-dead-letters-and-cut-over)). Some changes raise no dead
-letter at all: see
-[Changes that dead-letter nothing](#changes-that-dead-letter-nothing-the-source-schema-re-check)
-below.
+> [!TIP]
+> To add a nullable column, add it on Aurora DSQL **before** you add it on the source.
+> This order is safe and causes no dead letters.
+
+**To handle a source schema change**
+
+1. On the CDC step, read the **Source schema change detected** banner or the **Source
+   schema changed on N captured table(s)** notice. Each line names a table and what
+   changed.
+2. Repair the table's definition on Aurora DSQL:
+   - **An added or renamed column:** choose **Fix target schema…**, review the statements,
+     and choose **Apply N statement(s)**. Then re-run Step 1 (Evaluation), so that
+     Validation compares the column.
+   - **Any other change:** re-run Step 1 first. Then find the repair, if one is needed, in
+     [the table below](#detecting-and-handling-source-schema-drift). If the repair
+     recreates the table or drops a column, wait until CDC is stopped in step 3.
+3. Bring the table's rows up to date. Rows already set aside are not replayed.
+   - **Full load + CDC:** follow **To reload a table while CDC is stopped**, below.
+   - **CDC only:** [correct the rows by hand](#repair-a-table-with-cdc-only).
+4. If the red notice is still open, choose **Check again**.
+5. Validate the table with CHECKSUM.
+
+Instead of step 2, you can undo the change on the source.
+
+**To reload a table while CDC is stopped** (Full load + CDC)
+
+1. Wait until Stream lag shows `caught up`, then choose **Stop CDC**. Run no DDL on
+   migrated tables while CDC is stopped.
+2. If the repair recreates the table or drops a column, do it now.
+3. Reload the table with **Drop & reload**.
+4. Choose **Start CDC**.
+
+> [!WARNING]
+> Do not try to use Schema Conversion for the repair while CDC streams. Its Apply is
+> blocked, **Replace** included. Replace drops the table with its loaded rows, and only a
+> **Drop & reload** brings them back.
 
 ### Detecting and handling source schema drift
 
-You don't have to notice a source `ALTER` yourself: when dead-lettered records show the
-source shape changed, the CDC step shows a **"Source schema change detected"** banner.
-Aurora DSQL has no `ALTER COLUMN … TYPE` or `SET NOT NULL` and cannot change a primary key
-in place, so each row below gives the repair it does support. The tool never drops or
-rewrites target data by itself.
+When dead letters show that the source shape changed, the CDC step shows the **Source
+schema change detected** banner. The tool never drops or rewrites target data by itself.
 
-| Banner row | SQLSTATE | Usual cause | What to do on Aurora DSQL |
-|---|---|---|---|
-| column added or renamed at the source | `42703` | `ADD COLUMN` / `RENAME COLUMN` | **Fix target schema…** (below) |
-| a NOT NULL column got no value ("column dropped at the source" once the re-check confirms it) | `23502`, column not sent | `DROP COLUMN`, an excluded column, or on PostgreSQL an update that left a large (TOASTed) value unchanged | `DROP COLUMN` for a dropped column, before **Drop & reload** (which refuses while it exists; a primary-key column cannot be dropped), else `ALTER COLUMN … DROP NOT NULL` |
-| a NULL sent for a NOT NULL column ("NULL rule changed at the source" once confirmed) | `23502`, NULL sent | the source column now allows NULL | `ALTER COLUMN … DROP NOT NULL` (keeps the values; it cannot be made NOT NULL again) |
-| column type changed at the source | `42804` (`42883` on a delete) | an incompatible type change | recreate: **Replace** + **Drop & reload** |
-| a value its Aurora DSQL column cannot hold exactly | `22001`, `22003`, plus the sink's refusals | a widened source type or a narrower Schema Conversion type | the same recreate |
-| a CHECK constraint rejected the row | `23514` | a value added to a MySQL `ENUM` or a PostgreSQL enum (both ported to `text` + `CHECK`) | `DROP CONSTRAINT`, then `ADD CONSTRAINT … CHECK (…) NOT VALID` with the name the reason gives, one statement per transaction |
-| the change records' key no longer matches the Aurora DSQL primary key (red: every insert and update is lost) | `42P10` | the source primary key changed, or the table was re-applied with another key | restore the key, or recreate (re-run Step 1, **Replace**, **Drop & reload**; a re-keyed table also needs **Delete CDC infrastructure** and a new deploy) |
+Find the banner's code in this table:
 
-**CDC only** has no Full Load step to reload from: where a row says **Drop & reload**, fix
-the table on Aurora DSQL by hand and correct the rows set aside meanwhile (for a type
-change, add a column of the new type, copy the values across, drop the old column and
-rename the new one; at most 3,000 rows per transaction), or use **Start over**.
+| Banner row | Code | What to do on Aurora DSQL |
+|---|---|---|
+| Column added or renamed at the source | `42703` | Choose [**Fix target schema…**](#fix-target-schema). |
+| A NOT NULL column got no value | `23502` | [Drop the column or its `NOT NULL`](#a-not-null-column-without-a-value). |
+| A NULL sent for a NOT NULL column | `23502` | [Drop the column's `NOT NULL`](#a-not-null-column-without-a-value). |
+| Column type changed at the source | `42804`, or `42883` on a delete | [Recreate the table](#recreate-a-table). |
+| A value does not fit its column | `22001`, `22003`, or refused by the sink | Recreate the table with [a type that holds the values](#a-value-that-its-column-cannot-hold). |
+| A CHECK constraint rejected the row | `23514` | [Replace the `CHECK`](#a-new-enum-value). |
+| The key no longer matches the Aurora DSQL primary key | `42P10` | [Restore the key, or recreate the table](#a-changed-primary-key). |
 
-**Fix target schema…** (for an added or renamed column) shows the exact statements and
-applies them only when you approve (one DDL per transaction); CDC then resumes for that
-table.
+#### Recreate a table
 
-- A **new column** is added (nullable, no default). A **renamed column** is renamed,
-  keeping its values, when it looks like a rename (for example the Step 1 inventory has
-  the old name at the same position with the same type, or only the letter case differs);
-  otherwise it is offered as an added column, with a warning naming the Aurora DSQL column
-  the source no longer has. If the dialog guessed wrong, cancel and make the change by
-  hand.
-- **Not added:** a **generated** column, a type Aurora DSQL cannot hold (the dialog says
-  how to add it by hand) and a column your exclusions keep out
-  ([§13.8](13-excluding-tables-and-columns.md#138-the-cdc-capture-list)): its rows keep
-  being dead-lettered until the capture list changes. An **ENUM** column is added as
-  `text` without its `CHECK`; the warning gives the statement that adds it.
-- **A renamed, removed or changed primary-key or CDC key column** is left alone: CDC
-  writes by that key and Aurora DSQL cannot change a primary key in place, so the dialog
-  gives the recreate steps (the last row above) instead.
+Aurora DSQL cannot change these in place, so you recreate the table:
 
-**To backfill the rows already set aside:**
+- the type of a column;
+- the primary key;
+- a column that must become `NOT NULL`.
 
-- **Full Load + CDC:** re-run Step 1 (Evaluation), Stop CDC, reload the table with **Drop
-  & reload** (it recreates the new key, type, NULL rule and ENUM values unless you edited
-  its DDL in Schema Conversion), Start CDC, then re-check it in Validation (CHECKSUM is
-  automatic for it).
-- **CDC only:** correct the rows on Aurora DSQL by hand (at most 3,000 rows per
-  transaction) or use **Start over**: the dead-letter queue card names each record's
-  primary key but shows a key value only when it is an integer or a UUID (any other is
-  withheld), so use Start over for a table whose key values it withholds.
+**To recreate a table** (Full load + CDC)
 
-A target table that no longer exists (`42P01`), a unique-key conflict (`23505`) and a
-value the sink cannot bind (`07006`) get a banner row too (*Stop CDC and reload these
-tables*; with **CDC only**, *Stop CDC and repair these tables*): the same repair, once you
-have confirmed the table exists on the target (re-apply it in Schema Conversion if not). A
-table dropped on the target also lost every row applied before the drop, which no dead
-letter lists: use Start over for it. A `23505` row names the unique index and its likely
-causes (see §4.4 and §4.6); if the source dropped or relaxed that `UNIQUE` index, which
-CDC does not replicate, drop it on Aurora DSQL too.
+1. Wait until Stream lag shows `caught up`, then choose **Stop CDC**.
+2. In Schema Conversion, check the new definition and apply it with **Replace**.
+3. Load the table with **Drop & reload**.
+4. Choose **Start CDC**.
 
-Any other dead letter gets no banner row and shows up only in the dead-letter queue card,
-with its SQLSTATE where it has one:
+With CDC only, see [Repair a table with CDC only](#repair-a-table-with-cdc-only).
+
+#### A NOT NULL column without a value
+
+The code is `23502`. The repair depends on the cause:
+
+| Cause | What to do on Aurora DSQL |
+|---|---|
+| The source dropped the column | Run `DROP COLUMN`, then **Drop & reload**. |
+| Your exclusions keep the column out | Run `ALTER COLUMN … DROP NOT NULL`. |
+| PostgreSQL: an update left a large value unchanged | Run `ALTER COLUMN … DROP NOT NULL`. |
+| The source column now allows NULL | Run `ALTER COLUMN … DROP NOT NULL`. |
+
+- You cannot add `NOT NULL` again later.
+- For a dropped column, run `DROP COLUMN` before the reload. **Drop & reload** refuses to
+  run while the target still has the column.
+- A primary-key column cannot be dropped. Recreate the table instead.
+
+#### A new enum value
+
+A MySQL `ENUM` and a PostgreSQL enum are both stored as `text` with a `CHECK`. When the
+source adds a value, the `CHECK` rejects it (`23514`). Replace the `CHECK` with one that
+lists the new value. The banner gives the constraint's name.
+
+For example, to allow `refunded`, run each statement in its own transaction:
+
+```sql
+ALTER TABLE orders DROP CONSTRAINT orders_status_check;
+ALTER TABLE orders ADD CONSTRAINT orders_status_check
+  CHECK (status IN ('new', 'paid', 'refunded')) NOT VALID;
+```
+
+#### A changed primary key
+
+The code is `42P10`. Either the source primary key changed, or you applied the table again
+with another key. Every insert and update of the table is dead-lettered until you repair
+it.
+
+- **Full load + CDC:** [recreate the table](#recreate-a-table), or restore the key and
+  reload the table. A **re-keyed table** that you recreate also needs **Delete CDC
+  infrastructure** and a new deploy, before Start CDC.
+- **CDC only:** use **Start over**, or restore the key and
+  [correct the rows by hand](#repair-a-table-with-cdc-only).
+
+#### Fix target schema
+
+**Fix target schema…** shows the exact statements and runs them only when you approve. CDC
+then resumes for that table.
+
+- **A new column** is added as nullable, with no default. An **ENUM** column is added as
+  `text` without its `CHECK`. The dialog's warning gives the statement that adds it.
+- **A renamed column** is renamed and keeps its values, when the change looks like a
+  rename. For example, the Step 1 inventory has the old name at the same position with the
+  same type.
+- **A rename that the tool does not recognize** is offered as a new column, with a warning
+  about the old one. If the dialog guessed wrong, cancel it and make the change by hand.
+
+The dialog does not add these columns, and says what to do instead:
+
+- a generated column;
+- a column of a type Aurora DSQL cannot hold;
+- a column that your exclusions keep out
+  ([§13.8](13-excluding-tables-and-columns.md#138-the-cdc-capture-list)). Its rows are
+  dead-lettered until the capture list changes.
+
+The dialog also leaves alone **a primary-key or CDC key column** that was renamed, removed
+or changed. It gives the steps to recreate the table.
+
+#### Repair a table with CDC only
+
+CDC only has no Full Load step to reload from. Where this chapter says **Drop & reload**,
+do one of these instead:
+
+- **Correct the table by hand** on Aurora DSQL, at most 3,000 rows per transaction.
+- **Use Start over** to migrate the table again.
+
+**To find the rows,** use the dead-letter queue card. It names each record's primary key,
+but shows a key value only when it is an integer or a UUID. For a table whose key values
+it withholds, use Start over.
+
+**To change a column's type by hand**
+
+1. Add a column of the new type.
+2. Copy the values into it.
+3. Drop the old column.
+4. Rename the new column.
+
+#### Other tables the banner can name
+
+The banner also shows a row for the rejections in this table. The notice below it depends
+on the migration type:
+
+- **Full load + CDC:** *Stop CDC and reload these tables*.
+- **CDC only:** *Stop CDC and repair these tables*.
+
+| Rejection | What to do |
+|---|---|
+| The target table no longer exists (`42P01`) | Apply the table again in Schema Conversion, then reload it. With CDC only, use **Start over**. |
+| A unique-key conflict (`23505`) | Reload or repair the table. If the source dropped the unique index that the row names, drop it on Aurora DSQL too ([§4.4](#unique-indexes-besides-the-primary-key)). |
+| A value the sink cannot send (`07006`) | Reload or repair the table. |
+
+With CDC only, a missing table needs **Start over** because the rows applied before the
+drop are lost too. No dead letter lists them.
+
+#### Dead letters without a banner row
+
+You see these dead letters only in the dead-letter queue card:
 
 - a value too large for Aurora DSQL ([§4.5](#45-the-1-mib-per-value-limit-and-the-dlq));
 - a value the sink cannot convert, for example a PostgreSQL `timetz[]`, `bytea[]` or
-  unconstrained `numeric[]` column. Evaluation names such columns in advance
-  (`CDC_UNCARRYABLE_COLUMN`, with the columns that arrive NULL instead, such as
-  `interval[]`, `money[]`, `tsvector` and most extensions' types like pgvector's `vector`;
-  [§6.2](06-limitations.md#62-migration-process-limits));
-- a change record with no key after the source primary key was dropped (MySQL or
-  PostgreSQL): the source schema re-check reports it as "primary key changed at the
-  source";
-- any other rejection (for example `22P02`, `22007`/`22008`, `22021`, `23503` or `54000`).
+  unconstrained `numeric[]` column;
+- a change without a key, after the source primary key was dropped on MySQL or PostgreSQL.
+  The source schema re-check reports it as "primary key changed at the source";
+- any other rejection, for example `22P02`, `22007`, `22008`, `22021`, `23503` or `54000`.
 
-After any source DDL to a table, validate that table with CHECKSUM.
+Evaluation names the columns that CDC cannot carry in advance, as `CDC_UNCARRYABLE_COLUMN`.
+It also names those that arrive as NULL, for example `interval[]`, `money[]`, `tsvector`
+and pgvector's `vector` ([§6.2](06-limitations.md#62-migration-process-limits)).
 
-**A value its column cannot hold exactly** (MySQL or PostgreSQL source) is refused, not
-written: the sink checks each number against its Aurora DSQL column, so it never silently
-stores a number other than 0 or 1 as `true`/`false` in a `boolean` column (a MySQL
-`TINYINT(1)` can hold up to 127 with no source `ALTER` at all), or rounds one to fewer
-decimal places or to a whole number. The row is dead-lettered, and the CDC step shows a
-**"Rows set aside: a value does not fit its Aurora DSQL column"** banner naming the table
-and column (never the value); Aurora DSQL itself rejects a string longer than a
-`varchar`/`char` column (`22001`) or a number outside an integer or `numeric` column's
-range (`22003`), with the same banner row. On CDC infrastructure deployed by version
-0.1.600 or later (sink plugin v59), that row also names the column and its type; from
-version 0.1.602 (sink plugin v60) it names every column of the row that cannot hold its
-value, numbers and strings alike (up to six). Not checked, and still rounded: a
-`FLOAT`/`DOUBLE` value for a `numeric` column, and a PostgreSQL `numeric` declared without
-precision (stored as `numeric(18,6)`, as Schema Conversion warns). Aurora DSQL cannot
-change a column's type in place, so recreate the table with a type that holds the values
-(**Replace** with, say, `smallint` for a `TINYINT(1)`, then **Drop & reload**; **CDC
-only**: see the note under the banner table).
+#### A value that its column cannot hold
 
-**A source `TRUNCATE`** (MySQL or PostgreSQL source) is not replicated: Aurora DSQL has no
-`TRUNCATE` statement, and the event names no row to delete. The sink dead-letters it
-instead (one dead letter per truncated table), the CDC step shows a **"Source TRUNCATE was
-not replicated"** banner naming the table, later changes keep streaming, and the target
-keeps the rows the source removed (Validation reports them as extra rows). To repair it:
+CDC never rounds or changes a value to make it fit, except in the two cases below. It
+dead-letters the row and shows **Rows set aside: a value does not fit its Aurora DSQL
+column**, with the table and column.
 
-- **Full Load + CDC:** Stop CDC, reload the table on the Full Load step with **Drop &
-  reload** (offered only while CDC is stopped; **Append** only adds missing rows, so it
-  cannot remove the extra ones), Start CDC, then re-check the table in Validation.
-- **CDC only:** there is no Full Load step to reload from. Stop CDC, delete the rows the
-  source no longer has from the Aurora DSQL table yourself, at most 3,000 rows per
-  transaction, then Start CDC and re-check the table in Validation. For a table with a
-  single-column integer key, Validation's **Reconcile every record** counts the extra rows
-  and lists a sample of their keys.
+Common cases are:
 
-A table your workload truncates routinely (a staging or queue table) raises this on every
-`TRUNCATE`: leave it out of the migration if you don't need its data on Aurora DSQL.
-Partition maintenance (a MySQL `TRUNCATE PARTITION` or `DROP PARTITION`; on PostgreSQL
-dropping, detaching or truncating a partition, or attaching one that already holds rows)
-changes rows with no change event, so CDC reports nothing and only Validation shows the
-extra (or missing) rows: repair such a table the same way, or pause partition maintenance
-until cut over.
+- **A number other than 0 or 1 for a `boolean` column.** A MySQL `TINYINT(1)` can hold such
+  a number without any source `ALTER`.
+- **A number with more decimal places** than the column keeps.
+- **A string that is too long** (`22001`), or **a number out of range** (`22003`).
 
-**Lag while a table drifts.** After Aurora DSQL rejects one of a table's rows because the
-target lacks a column, the table or its schema, the key changed, a column's type changed,
-a `NOT NULL` column got no value, or a generated column was sent a value, the sink applies
-that table's later changes one row per transaction (the other tables stay in batches but
-share the sink, so their stream lag can still grow while you repair it). After the repair,
-the table goes back to batches as soon as one of its inserts or updates is applied, or 60
-seconds after its last rejection. A value-level rejection (a unique or `CHECK` violation, a
-value too long or out of range, a value that can't be bound) does not switch the table to
-one row per transaction, but each change batch that holds such a row is still replayed one
-row per transaction, the other tables' rows in it included.
+The cause can also be a wider source type, or a narrower type that you chose in Schema
+Conversion.
+
+**What to do:** [recreate the table](#recreate-a-table) with a type that holds the values.
+For example, use `smallint` for a `TINYINT(1)`.
+
+> [!NOTE]
+> Two cases are still rounded, with no dead letter:
+>
+> - a `FLOAT` or `DOUBLE` value for a `numeric` column;
+> - a PostgreSQL `numeric` declared without precision, which is stored as `numeric(18,6)`.
+
+The banner row names up to six such columns. CDC infrastructure deployed before version
+0.1.600 (sink plugin v59) names none for `22001` and `22003`.
+
+#### A source TRUNCATE
+
+A `TRUNCATE` is not replicated, so the target keeps the rows that the source removed. It is
+dead-lettered, and the CDC step shows **Source TRUNCATE was not replicated**. Later
+changes keep streaming, but Cut over stays locked for the table until it passes a CHECKSUM.
+
+**To repair a truncated table**
+
+1. Choose **Stop CDC**.
+2. Remove the extra rows:
+   - **Full load + CDC:** reload the table with **Drop & reload**. **Append** cannot
+     remove rows.
+   - **CDC only:** delete the rows that the source no longer has, at most 3,000 rows per
+     transaction.
+3. Choose **Start CDC**, then validate the table with CHECKSUM.
+
+To find the extra rows of a table with a single-column integer key, use Validation's
+**Reconcile every record**. It counts them and lists a sample of their keys.
+
+If your application truncates a table routinely, such as a staging table, and you do not
+need its data, leave the table out of the migration.
+
+#### Partition maintenance
+
+**Pause partition maintenance until cut over.** Some partition commands change rows without
+a change event, so CDC reports nothing. Only Validation shows the extra or missing rows.
+
+- **MySQL:** `TRUNCATE PARTITION` and `DROP PARTITION`.
+- **PostgreSQL:** dropping, detaching or truncating a partition, and attaching one that
+  already holds rows.
+
+If such a command already ran, repair the table as for a `TRUNCATE`.
+
+#### Slower apply while a table drifts
+
+While a table's definition does not match, the sink applies its changes one row per
+transaction. Stream lag can grow, for the other tables too. This happens for:
+
+- a missing column or table;
+- a key or type change;
+- a `NOT NULL` column without a value;
+- a value sent to a generated column.
+
+The table returns to batches after the repair, at the latest 60 seconds after its last
+rejection. A rejected value, such as a unique or `CHECK` violation, slows only the batch
+that holds it.
 
 ### Changes that dead-letter nothing: the source schema re-check
 
-Some source DDL changes what CDC writes without Aurora DSQL rejecting a single row, so no
-dead letter and no banner reveal it:
+Some source changes cause no rejection, so no dead letter or banner shows them:
 
-- a **dropped column** whose target column is nullable or has a DEFAULT: new rows get NULL
-  or the DEFAULT, updated rows keep the old value;
-- a **changed type** the target still accepts with every value intact (a wider `VARCHAR`
-  or integer type), or a column changed to `FLOAT`/`DOUBLE` on a `numeric(p,s)` target
-  (for example `DECIMAL(10,2)` → `DOUBLE`), whose values are rounded with no dead letter
-  because that case is not checked (any other value it would round or store as
-  `true`/`false` is dead-lettered,
-  [see above](#detecting-and-handling-source-schema-drift));
-- a **dropped or renamed table** (or one moved to another schema): CDC captures tables by
-  the names it was deployed with, so the target table stops changing (on MySQL a table
-  re-created under the old name streams into it as is; on PostgreSQL, after a rename,
-  changes reach the old target only until the connector restarts);
-- on PostgreSQL, an **added column** of a type CDC cannot convert (for example
-  `interval[]` or `money[]`), or a **generated** column: its values never arrive;
-- a **NULL-rule** change, or a **primary-key** change.
+| Source change | Effect on Aurora DSQL |
+|---|---|
+| A dropped column that is nullable or has a DEFAULT on the target | New rows get NULL or the DEFAULT. Updated rows keep the old value. |
+| A wider `VARCHAR` or integer that the target still accepts | Values stay intact. |
+| A column changed to `FLOAT` or `DOUBLE`, on a `numeric(p,s)` target | Values are rounded. |
+| A table dropped, renamed or moved to another schema | The target table stops changing. |
+| PostgreSQL: a generated column, or a column of a type CDC cannot convert, such as `interval[]` | The column's values never arrive. |
+| A NULL-rule or primary-key change | The definitions differ, even if no row is rejected yet. |
 
-So while CDC runs, the tool re-reads the definitions of the captured tables on the source
-(read-only, no table data, at most every 5 minutes while the CDC monitor, Validation or
-Cut over is open) and compares them with the Step 1 (Evaluation) inventory the migration
-was built from: whether each table still exists, its column names (exactly, case
-included), types, NULL rules and primary key. Excluded columns, generated columns CDC does
-not capture, defaults, comments, collations and indexes are not compared, and a column you
-added with **Fix target schema…** counts as part of the definition (one it renamed does
-not: the check keeps reporting the rename, and holding Cut over, until you re-run Step 1).
-A difference is shown on the CDC step ([§4.6](#the-source-schema-re-check)) and holds Cut
-over for that table until the source matches the Step 1 inventory again and the table then
-matches by CHECKSUM ([§5.7](05-validation.md#57-source-schema-changes-and-cut-over)).
+To find such changes, the tool reads the captured tables' definitions on the source again.
+It compares them with the Step 1 (Evaluation) inventory.
 
----
+- **When:** at most every 5 minutes, while the CDC monitor, Validation or Cut over is open.
+  It reads no table data.
+- **Compared:** whether the table exists, and its column names, types, NULL rules and
+  primary key.
+- **Not compared:** excluded columns, generated columns CDC does not capture, defaults,
+  comments, collations and indexes.
+
+The CDC step shows a difference ([§4.6](#the-source-schema-re-check)), and Cut over is held
+for that table. To release it, [handle the
+change](#42-cdc-replicates-data-not-schema--important), then pass a CHECKSUM
+([§5.7](05-validation.md#57-source-schema-changes-and-cut-over)).
+
+> [!NOTE]
+> A column that **Fix target schema…** added counts as part of the definition. A column
+> that it renamed does not, so re-run Step 1 after a rename.
+
+#### A renamed or dropped table
+
+You cannot repair such a table in place, because CDC captures the table names it was
+deployed with. Choose one:
+
+- **Renamed:** rename it back on the source, or use **Start over** to migrate it under its
+  new name.
+- **Dropped on purpose:** re-run Step 1. Cut over then asks you to acknowledge it.
+
+What happens to later changes differs by engine:
+
+- **MySQL:** a table created again under its old name streams into the same target table.
+- **PostgreSQL:** a renamed table's changes reach the old target only until the connector
+  restarts.
 
 ## 4.3 The gapless Full Load → CDC handoff
 
-This is the bit designed to ensure **no missed changes and no duplicates** between the
-bulk load and the stream.
+With **Full load + CDC**, the Full Load copies the rows, and CDC applies every change made
+since the Full Load started. No change is missed and none is duplicated.
 
 ### How it works
 
-1. **Full Load records a watermark** at the snapshot point: on MySQL the binlog
-   file:position, the GTID set and the source's `gtid_mode`; on PostgreSQL the WAL LSN
-   returned when the logical replication slot is created, together with the slot and
-   publication names
-   ([Chapter 3 §3.5](03-full-load.md#35-the-watermark--the-bridge-to-cdc)).
-2. **Start CDC resumes at exactly that watermark**, with the first change after the
-   snapshot — not "now", and without re-reading any row. On MySQL the tool seeds the
-   connector's start offset with the file:position and the GTID set (with `gtid_mode=ON`
-   Debezium starts after exactly that GTID set) and refuses a start point it cannot use
-   ([Chapter 6](06-limitations.md)). On PostgreSQL the slot created at the Full Load's
-   consistency point *is* the watermark, so nothing is seeded.
-3. **The sink applies every change idempotently by primary key**, so an overlap or a retry
-   cannot create a duplicate.
+1. **The Full Load records a watermark** when it starts
+   ([§3.5](03-full-load.md#35-the-watermark--the-bridge-to-cdc)):
+   - **MySQL:** the binlog `file:position`, the GTID set and the source's `gtid_mode`.
+   - **PostgreSQL:** the position of the replication slot that the load creates.
+2. **CDC starts at that watermark.** It reads only the changes after it, and no row a
+   second time.
+3. **Every change is applied by primary key.** If a change arrives twice, the result is
+   still one row.
 
-A Manual start point seeds its binlog file:position and the GTID set saved with it; one
-saved by version 0.1.565 or earlier comes back without its GTID set, so on a
-`gtid_mode=ON` source use **Fetch current position** again, or re-enter the GTID set
-executed at exactly that position, before Start CDC.
-
-> **This describes a `Full load + CDC` run.** After **Full load only**, a later CDC start
-> is still lossless but works differently. On **PostgreSQL** a slot cannot be created at a
-> past position, so the source connector creates its own slot and **re-snapshots every
-> selected table first** (the source is read a second time). On **MySQL** the binary log
-> keeps history, so CDC starts at the watermark with no re-read — unless the stack has
-> streamed: Start CDC then refuses the newer start point, so set the migration type to CDC
-> only, then on its CDC step Delete CDC infrastructure and deploy it again before Start
-> CDC (Full load only has no CDC step;
-> [Chapter 3 §3.5](03-full-load.md#35-the-watermark--the-bridge-to-cdc)). Either way CDC
-> carries only the changes after the watermark, so if that Full load only run appended to
-> rows an earlier load left on the target, first Re-run Full Load choosing **Drop &
-> reload**. Without `gtid_mode=ON` the MySQL watermark is a binlog position recorded
-> without waiting for in-flight commits: validate in CHECKSUM mode once CDC has caught up,
-> or, for an exact start point, re-run the Full Load through Full load + CDC. See
-> [Chapter 10 §10.1](10-conclusion.md) for choosing between them.
+The watermark is the **Automatic** start point. On MySQL you can choose a **Manual** one
+instead.
 
 ### Before you start CDC
 
-- **MySQL — keep the binlog.** The binlog at the watermark must still exist when CDC
-  starts. Aurora MySQL keeps binlogs 24 h by default and deploying the CDC stack takes
-  ~15–20 min, so **raise binlog retention before you start**
-  ([§1.6](01-setup.md#16-prepare-the-source-for-cdc)). If it is gone, re-run Full Load
-  with **Drop & reload** to capture a fresh watermark (on a stack that has streamed, after
-  Delete CDC infrastructure and a new deploy).
-- **PostgreSQL — keep the slot healthy.** The slot pins the WAL from the moment it is
-  created, so the prerequisite is `wal_level=logical`, not binlog retention. If the slot
-  falls too far behind (`wal_status='lost'`), Start CDC blocks (see *When Start CDC is
-  blocked* below).
-- **Let the Full Load finish.** While a Full Load runs, the CDC step shows *Start CDC
-  waits for the Full Load to finish* and Start CDC is disabled. The other way round, the
-  Full Load step runs nothing while CDC streams: Stop CDC first.
-- **Did the Full Load append?** If it found rows already on the target (*already there*;
-  for example a re-run with the default *Append*), the start-point card shows *Gapless
-  only if this Full Load did not append*. An append keeps those rows as they were and CDC
-  carries only the changes after the watermark, so Re-run Full Load choosing **Drop &
-  reload** before Start CDC (with CDC only, switch the migration type to Full load + CDC
-  for that run). The notice does not block Start, can also show after a copy that did not
-  append, and goes away after a Drop & reload. The Full Load dialog warns in advance (*CDC
-  from this run's new start point needs 'Drop & reload' …*).
-- **Changing the table set after the Full Load?** See
+**On both engines**
+
+- **Let the Full Load finish.** Until then, the CDC step shows *Start CDC waits for the
+  Full Load to finish*. While CDC streams, the Full Load step runs nothing.
+- **To change the table set** after the Full Load, see
   [§13.7](13-excluding-tables-and-columns.md).
+
+**On MySQL: keep the binlog.** The binlog at the watermark must still exist when CDC
+starts. If you set no retention, Aurora MySQL usually removes it within a day, and RDS for
+MySQL does not retain it. Set the retention before the Full Load ([§1.6](01-setup.md#16-prepare-the-source-for-cdc)).
+
+If the binlog is already gone, re-run Full Load with **Drop & reload** to record a new
+watermark. On a stack that has streamed, delete and redeploy the CDC infrastructure first.
+
+**On PostgreSQL: watch the slot.** The source needs `wal_level=logical`. The slot keeps the
+WAL that CDC still needs, so an unused slot can fill the source's disk. If the slot falls
+too far behind (`wal_status='lost'`), Start CDC is blocked.
+
+#### If the Full Load appended
+
+**What to do:** Re-run Full Load choosing **Drop & reload** before Start CDC. With CDC
+only, switch the migration type to Full load + CDC for that run.
+
+**Why:** the default choice, *Append*, keeps the rows that were already on the target as
+they were. If they differ from the source, they stay different.
+
+**What you see:**
+
+- The Full Load dialog warns in advance: *CDC from this run's new start point needs 'Drop &
+  reload' …*.
+- The start-point card then shows *Gapless only if this Full Load did not append*. This
+  notice does not block Start CDC. It can also appear after a copy that did not append. It
+  goes away after a Drop & reload.
+
+### Start CDC
+
+First deploy the infrastructure, then start the connectors. The deploy creates an MSK
+Serverless cluster, its networking in your VPC, the connector plugins and an IAM role.
+
+> [!IMPORTANT]
+> The CDC infrastructure costs money from the deploy until you delete it, even while CDC
+> is stopped. The deploy dialog shows an estimate.
+
+**To deploy the CDC infrastructure**
+
+1. On the Data Migration step, run the prerequisite checks for CDC.
+2. Open **CDC streaming infrastructure** below the checks, or open the CDC step. With Full
+   load + CDC you can deploy while the Full Load runs.
+3. Enter your VPC ID, and check the other values.
+4. Choose **Deploy CDC infrastructure**. Review the notices and the cost, then choose
+   **Deploy**. This usually takes about 5 minutes. Nothing streams yet.
+
+**To start CDC**
+
+1. When the Full Load is complete, open the CDC step.
+2. On the **CDC start point** card, keep **Automatic**.
+3. Check the tables listed under **Ready to start CDC**, then choose **Start CDC**.
+4. In the dialog, resolve each red notice. For example, if Aurora DSQL already has this
+   migration's foreign keys, choose **Remove foreign keys**. Cut over adds them again.
+5. Choose **Start CDC**. The connectors usually need about 5 minutes.
+6. Wait until **Pipeline health** shows both connectors running, then follow **Stream lag**
+   ([§4.6](#46-monitoring-cdc-progress-the-migration-monitor)).
+
+**If only one connector exists after a Start,** choose **Retry CDC** to create the missing
+one. If that keeps failing, choose **Clean up leftover connector**, then start again.
+
+#### Use a Manual start point (MySQL)
+
+In step 2, choose **Manual**. Then choose **Fetch current position** or enter a position,
+and choose **Use this start point**.
+
+> [!NOTE]
+> A Manual start point saved by version 0.1.565 or earlier has lost its GTID set. On a
+> source with `gtid_mode=ON`, enter the GTID set executed at exactly that position. Or
+> choose **Fetch current position** again, which moves the start point to now.
+
+### Start CDC after a Full load only run
+
+You can still start CDC later without losing changes. First check this:
+
+- **The run appended to rows from an earlier load:** Re-run Full Load choosing **Drop &
+  reload**.
+- **MySQL without `gtid_mode=ON`:** the watermark may miss a transaction that was
+  committing at that moment. Validate in CHECKSUM mode once CDC has caught up. For an exact
+  start point, run the Full Load again as Full load + CDC.
+
+What Start CDC then does depends on the engine:
+
+- **PostgreSQL:** the source connector creates its own slot and **re-snapshots every
+  selected table first**, so the source is read a second time. A slot cannot be created at
+  a past position.
+- **MySQL:** CDC starts at the watermark, with no second read.
+
+**MySQL, on a stack that has streamed before:** Start CDC refuses the newer start point.
+
+1. Set the migration type to CDC only.
+2. On the CDC step, delete the CDC infrastructure, then deploy it again.
+3. Start CDC.
+
+[§10.1](10-conclusion.md) helps you choose between the migration types.
 
 ### Starting again
 
-A **restart after Stop CDC** continues from the last recorded position and replays the
-recorded schema history; no row is re-read. Stop CDC removes the connectors without
-draining the sink, so the changes the sink had not applied reach Aurora DSQL only from the
-CDC topics: **a restart is gapless only while the topics still retain them** (their
-retention period on MSK, which Start CDC does not check). The **Stop CDC** dialog and the
-*Ready to resume CDC* card say so.
+**Stop CDC** deletes the two connectors. It keeps MSK, the networking and the recorded
+position, so the next Start continues from there. No row is read again.
+
+**To stop and restart CDC**
+
+1. On the CDC step, choose **Stop CDC**, then confirm.
+2. Do the work that needs CDC stopped, such as a reload.
+3. When the card shows **Ready to resume CDC**, choose **Start CDC**, then **Start CDC**
+   in the dialog.
+
+> [!WARNING]
+> Do not leave CDC stopped for long. The changes that the sink had not applied exist only
+> in the MSK topics, so a restart is gapless only while the topics still retain them. By
+> default, MSK Serverless keeps topic data for 7 days, and at most 250 GiB per partition.
+> Start CDC does not check this.
+
+Also mind these points:
+
+- **PostgreSQL:** while CDC is stopped, the slot makes the source keep its WAL, and the
+  source's disk usage grows.
+- **MySQL:** the binlog at the recorded position must still exist when you start again.
+- **Many restarts:** each one uses more MSK partition capacity, which is not freed. After
+  many restarts you may need to delete and redeploy the CDC infrastructure.
+
+#### What the next Start does
+
+After a Stop CDC, or after a Start that CloudFormation rolled back, the next Start continues
+from the recorded position. On PostgreSQL that is the slot's position. You do nothing, as
+long as the topics still retain the changes that were not applied.
+
+These situations are different:
 
 | Situation | What Start CDC does | What you do |
 |---|---|---|
-| Restart after Stop CDC, or after a Start that CloudFormation rolled back | Continues from the last recorded position (PostgreSQL: the slot's position). A source connector that never completed its snapshot snapshots every selected table again. | Nothing, while the topics still retain the unapplied changes. Once their retention period has passed: Delete CDC infrastructure and deploy it again, then Re-run Full Load with **Drop & reload**, then Start CDC (CDC only: Delete CDC infrastructure and deploy it again, then Start CDC, which snapshots every selected table). |
-| A newer start point (Re-run Full Load or a newer Manual point) on a stack that has streamed | Refuses it (*This CDC stack cannot start from a newer start point*): its topics may hold changes no sink applied. | Delete CDC infrastructure and deploy it again (new, empty topics), then Re-run Full Load or set the Manual point, then Start CDC. |
-| The first Start at a new start point (MySQL) | Rebuilds the schema history from the current source tables, without re-reading any row, after checking that the captured tables are unchanged since the start point ([Chapter 6](06-limitations.md)). | Nothing. |
+| The topics' retention period has passed | Skips the expired changes, with no error. | Move to new topics, as below. |
+| MySQL: a newer start point, on a stack that has streamed | Refuses it: *This CDC stack cannot start from a newer start point*. | Move to new topics, as below. |
+| MySQL: the first Start at a new start point | Checks that the captured tables are unchanged since that point ([Chapter 6](06-limitations.md)). No row is read again. | Nothing. |
+| PostgreSQL: the source connector never completed its first snapshot | Snapshots every selected table again. | Nothing. |
+
+**To move to new topics**
+
+1. For a Manual start point, or CDC only on MySQL, first read [Moving CDC to a new start
+   point](06-limitations.md#moving-cdc-to-a-new-start-point).
+2. Choose **Delete CDC infrastructure**, then deploy it again. The new stack has empty
+   topics.
+3. With **Full load + CDC**, Re-run Full Load with **Drop & reload**. With **CDC only**,
+   skip this step.
+4. Choose **Start CDC**. With CDC only on PostgreSQL, this snapshots every selected table.
 
 ### When Start CDC is blocked (PostgreSQL source)
 
-Start CDC checks the publication, the replication slot and its position, and inheritance
-child tables before it creates any connector. A block names its own fix first, then the
-route below.
+Start CDC checks the publication, the replication slot and inheritance child tables before
+it creates a connector. Find your message below.
 
-| What you see | What to do |
-|---|---|
-| *Replication slot invalidated*, *CDC's replication slot is not at this Full Load's start point*, a missing publication or slot, or a publication that misses a selected table | Take the route below. |
-| *CDC's publication does not publish every change type* | As the publication's owner, run `ALTER PUBLICATION … SET (publish = 'insert, update, delete')` on the source, then take the route below: changes committed while the publication was narrowed are not brought back. |
-| A slot of that name exists but CDC cannot use it (another database's, or not a logical `pgoutput` slot) | Drop it, or give this migration its own CDC stack name; then the route below (with CDC only, Start CDC again). |
-| *CDC cannot snapshot a table that has inheritance child tables* | Re-run Full Load with **Drop & reload** (on a stack whose connectors were started before, Delete CDC infrastructure and deploy it again first; with CDC only, which has no Full Load step, switch the migration type to Full load + CDC first), or untick the parent while the table picker can still change the set. |
-| *CDC's publication and replication slot could not be checked* | The tool cannot read the source (for example a Secrets Manager source after an app restart), so Start CDC is not blocked but these checks do not run. Test the source connection on the Connect step, then open Start CDC again so they run. |
+**These messages need only the route below:**
 
-**The route.** It depends on whether the stack's connectors were ever started:
+- *Replication slot invalidated*
+- *CDC's replication slot is not at this Full Load's start point*
+- a missing publication or slot
+- a publication that misses a selected table
 
-- A stack whose connectors were **never started**: Re-run Full Load with **Drop &
-  reload**, which creates the slot again at its own snapshot point, then Start CDC (with
-  CDC only, which has no Full Load step, switch the migration type to Full load + CDC
-  first); or **Re-snapshot every table instead**, which the Start CDC dialog offers only
-  when a Start that re-snapshots would itself pass its checks (otherwise it says
-  *Re-snapshot every table is not offered here: a Start that re-snapshots is refused too.*
-  and names the route that works).
-- A stack whose connectors were **started before** (stopped since, or its last Start
-  rolled back): the CDC topics may still hold changes no sink applied and Debezium skips
-  the snapshot on later Starts, so no re-snapshot is offered and the route is new topics
-  first: Delete CDC infrastructure and deploy it again, then Re-run Full Load with **Drop
-  & reload**, then Start CDC. With CDC only, which has no Full Load step, Delete CDC
-  infrastructure and deploy it again, then Start CDC on the new stack, which snapshots
-  every selected table (a row deleted on the source in between stays on Aurora DSQL;
-  Validation reports it as an EXTRA row).
+**These messages need something else first:**
 
-**Resume from the Full Load's slot instead**, on the start point card, undoes a recorded
-re-snapshot (*Manual re-snapshots instead of resuming from this load's slot*). The slot's
-name derives from the CDC stack name, so give each migration of one source its own CDC
-stack name.
+| What you see | What to do first | Then |
+|---|---|---|
+| *CDC's publication does not publish every change type* | On the source, as the publication's owner, run `ALTER PUBLICATION … SET (publish = 'insert, update, delete')`. | Follow the route below. Only the route brings back the changes missed meanwhile. |
+| A slot with that name belongs to another database, or is not a logical `pgoutput` slot | Drop it, or give this migration its own CDC stack name. | Follow the route below. With CDC only, start CDC again instead. |
+| *CDC cannot snapshot a table that has inheritance child tables* | Full load + CDC: nothing. CDC only: switch the migration type to Full load + CDC. | Follow the route below. Or untick the parent table, while the table picker can still change. |
 
----
+**This message does not block Start CDC:** *CDC's publication and replication slot could
+not be checked*. The checks above do not run. Test the source connection on the Connect
+step, then open Start CDC again.
+
+**The route.** It depends on whether the stack's connectors were ever started. A Start that
+CloudFormation rolled back counts as started.
+
+**If they were never started:**
+
+- **Full load + CDC:** Re-run Full Load with **Drop & reload**, which creates the slot
+  again. Then choose **Start CDC**.
+- **CDC only:** switch the migration type to Full load + CDC first, then do the same.
+- **Without a second Full Load:** choose **Re-snapshot every table instead** in the Start
+  CDC dialog. The dialog offers it only when that Start would pass its own checks.
+  Otherwise it says *Re-snapshot every table is not offered here: a Start that re-snapshots
+  is refused too.* Take one of the routes above.
+
+**If they were started before:** the CDC topics may still hold changes no sink applied.
+No re-snapshot is offered.
+
+- **Full load + CDC:** choose **Delete CDC infrastructure** and deploy it again, then Re-run
+  Full Load with **Drop & reload**. Then choose **Start CDC**.
+- **CDC only:** choose **Delete CDC infrastructure** and deploy it again, then choose
+  **Start CDC**. It snapshots every selected table. A row deleted on the source in between
+  stays on Aurora DSQL, and Validation reports it as an EXTRA row.
+
+**To undo a recorded re-snapshot** (*Manual re-snapshots instead of resuming from this
+load's slot*), choose **Resume from the Full Load's slot instead** on the start point card.
+
+> [!IMPORTANT]
+> Give each migration of one source its own CDC stack name. The slot's name derives from
+> the CDC stack name.
 
 ## 4.4 How the sink handles DSQL's constraints in the data path
 
-DSQL is distributed and PostgreSQL-compatible, so the sink can't behave like a classic
-MySQL/JDBC writer. Here is what it does for each constraint:
+The sink handles most Aurora DSQL constraints for you. This table lists what you may
+notice:
 
-| DSQL constraint | How the custom sink handles it |
+| Aurora DSQL constraint | What the sink does |
 |---|---|
-| **IAM-token auth (no password)** | Uses a short-lived IAM token as the password over TLS and **refreshes it before expiry**, so long-running CDC never stalls on an expired token. |
-| **Optimistic concurrency (no locks)** | On `SQLSTATE 40001` it re-runs the conflicting **transaction** with exponential backoff + jitter (up to 10 attempts): one chunk of ≤3000 rows (safe because apply is idempotent), or one row while it applies row by row to isolate a rejected row. Each re-run starts on a clean transaction (the failed attempt is rolled back first), because Aurora DSQL can also report `40001` while a statement runs, not only at commit. |
-| **Temporary service condition (`XX000` "server unavailable")** | Aurora DSQL documents `XX000` as temporary, so the sink handles it like a `40001`: it rolls the failed attempt back and re-runs the **transaction** with the same backoff (the two share the 10-attempt budget). If it outlasts that budget, the sink reconnects and Kafka Connect redelivers the batch until Aurora DSQL answers again, so such a row is **never dead-lettered**. While it lasts, the CDC step reports the sink as stalled ("The sink is not applying changes") and the sink connector log repeats `DSQL apply failed (transient sqlstate=XX000); Connect will retry`; the stream resumes on its own once Aurora DSQL answers. If `XX000` keeps recurring, contact AWS Support. |
-| **Unique indexes besides the primary key (`23505`)** | Aurora DSQL checks a unique index at once, so a change can be rejected while another row still holds its value: an `UPDATE` of the primary key (Debezium replicates it as a delete of the old key and an insert of the new key, which can travel on different partitions, so the insert can arrive first) or a unique value passed from one row to another. The sink (plugin v53 or later) holds such a change, and every later change on its partition, until the change that frees the value has applied: it retries with a growing wait (500 ms up to 10 s) while every other partition keeps applying, for at most 5 minutes (longer if an Aurora DSQL outage interrupts the wait; [§6.2](06-limitations.md#62-migration-process-limits) has the details). The 5 minutes apply to each held change. The wait shows as Stream lag on its table (§4.6). On a table that is not re-keyed, if a later change of the same row replaces it entirely (a plain delete, or an image of the same columns), the conflicting change is skipped instead (never dead-lettered). On a re-keyed (Composite key) table nothing is skipped. A skipped change leaves its row's values on the target as they were until its replacement applies, so a change of another row that needs a value the skipped change would have freed can still be dead-lettered after its 5 minutes ([§6.2](06-limitations.md#62-migration-process-limits) lists the cases). Past the 5 minutes it is dead-lettered with SQLSTATE `23505` and the index name (*a unique constraint rejected the row*), and, like every dead-lettered table, Cut over holds the table until it matches by CHECKSUM ([§5.5](05-validation.md#55-cdc-dead-letters-and-cut-over)). |
-| **≤ 3000 rows per transaction** | Applies in chunks of ≤ 3000 rows and at most an 8 MiB byte budget, one `commit()` per chunk. Every text, JSON or binary value counts at its size, so a batch of large JSON documents is split well under Aurora DSQL's 10 MiB limits on a transaction and on one message. |
-| **No UPDATE-by-statement / replays** | Every change is an **idempotent upsert or delete keyed by PK** (`INSERT ... ON CONFLICT (pk) DO UPDATE`, `DELETE ... WHERE pk = ?`). Re-applying the same event is safe. |
-| **Connections drop (idle close / token expiry / worker recycle)** | Detects a dead/half-open connection, reconnects with a fresh token, and **replays the same offsets** (safe because applies are idempotent) rather than dropping records. Connectivity errors are treated as transient and retried, not mistaken for poison rows. So is a connection Aurora DSQL refuses to open — its IAM token (`28xxx`), too many open connections (`53300`) or the connection rate (`53400`): the batch is retried with a newly signed token and nothing is dead-lettered. |
-| **Foreign keys (applied at cut over, after the drain)** | No foreign key exists on the target while the sink streams: it applies changes across tables in no parent-before-child order, so an enforced key would reject a child row that arrives first (`23503`, dead-lettered). The keys are added at cut over, after the final drain: `NOT VALID` at once (seconds; every new write is enforced from then on), and Aurora DSQL then validates the rows already loaded in the background ([Chapter 2](02-evaluation-and-schema-conversion.md)). A source `ON DELETE` / `ON UPDATE` action never reaches the stream (InnoDB applies it inside the engine), so the child rows it changed can fail that validation: for a MySQL source **I've cut over** waits until such a key has validated, or until you choose to cut over without that check. |
-| **Triggers (not created by the tool)** | The tool migrates no trigger or routine. The rows the sink writes already hold what a source trigger did (the trigger's own row changes are in the stream like any other), so a trigger on the target while the sink streams would do it again, and its own writes would count toward each chunk's 3,000-row transaction. Re-create triggers at cut over, after the final drain. To prepare one earlier, create it while nothing writes to the table yet and disable it at once (`ALTER TABLE … DISABLE TRIGGER …`), then enable it at cut over (`ENABLE TRIGGER`). Start CDC's dialog warns about each enabled trigger on a captured table that CDC's writes would fire (*N enabled triggers on tables CDC writes*), with its `DISABLE TRIGGER` statement; Retry CDC, which opens no dialog, writes the warning to the activity log. A routine can be created at any time before something calls it. A **Drop & reload**, or Replace in Schema Conversion, drops a table's triggers: re-create them afterwards. |
+| **IAM authentication, no password** | Signs in with a short-lived token and renews it before it expires. |
+| **Write conflicts (`SQLSTATE 40001`)** | Retries the whole **transaction** up to 10 times, with growing waits. After that, it keeps trying. |
+| **Temporary condition (`XX000`, "server unavailable")** | Retries in the same way until Aurora DSQL answers. The row is **never dead-lettered**. |
+| **At most 3,000 rows and 10 MiB per transaction** | Splits the changes into smaller transactions. |
+| **Lost or refused connections** | Reconnects with a new token and applies the same changes again. Nothing is dead-lettered. |
+| **Unique indexes** | Holds a conflicting change for up to 5 minutes. See [below](#unique-indexes-besides-the-primary-key). |
 
-A CDC stack keeps the plugin it was deployed with: where an older sink plugin behaves
-differently from this table, the CDC step says so (*This CDC infrastructure runs an older
-sink plugin*) until you **Delete CDC infrastructure** and deploy it again. A PostgreSQL
-`inet`, `cidr`, `macaddr` or `macaddr8` column, which keeps its type on Aurora DSQL,
-streams only on CDC infrastructure deployed by version 0.1.592 or later (sink plugin v58):
-on an older stack Start CDC and Retry CDC refuse a table that has one (*This CDC
-infrastructure cannot stream network-address columns*), and with Full load + CDC the Full
-Load step warns before the load ([Chapter 6](06-limitations.md#postgresql-specifics)). A
-table is judged by its column types on Aurora DSQL, which Start CDC reads before it
-starts, and only by the columns CDC sends: a table an earlier version created with such a
-column as `text` is not refused, nor is one whose such column is excluded from the capture
-or is a STORED generated column.
+If `XX000` lasts, the CDC step reports that the sink is not applying changes. The stream
+resumes by itself. If the error keeps coming back, contact AWS Support.
 
----
+### Unique indexes besides the primary key
+
+Usually you do nothing here: the sink waits, and the conflict resolves itself.
+
+Aurora DSQL checks a unique index at once. It can therefore reject a change (`23505`)
+because another row still holds the same value. Two source changes cause this:
+
+- **An `UPDATE` of the primary key.** CDC replicates it as a delete and an insert, which can
+  arrive in either order.
+- **A unique value that passes from one row to another.** For example, one user gives up an
+  email address and another user takes it.
+
+**What the sink does.** It holds the change, and the later changes on its partition, until
+the change that frees the value has applied. Other partitions keep applying. The wait shows
+as Stream lag on its table.
+
+**How long it waits.** Up to 5 minutes. The 5 minutes apply to each held change, longer if
+an Aurora DSQL outage interrupts the wait. After that, the change is dead-lettered (*a
+unique constraint rejected the row*) with the index name.
+
+**When it skips the change.** On a table that is not re-keyed, the sink skips the held
+change if a later change of the same row replaces it entirely. Until that later change
+applies, the row keeps its earlier values. On a re-keyed (Composite key) table nothing is
+skipped.
+
+A change that waits for the same unique value can still be dead-lettered.
+[§6.2](06-limitations.md#62-migration-process-limits) lists the cases, and how to repair
+them.
+
+### Foreign keys (applied at cut over, after the drain)
+
+**While CDC streams, Aurora DSQL must have no foreign keys.** The changes of different
+tables do not arrive in parent-before-child order, so a key would reject child rows
+(`23503`). Start CDC is blocked until the keys are removed.
+
+**At cut over, you add the keys,** after the last change has applied:
+
+1. Each key is added `NOT VALID` at once. It enforces every new write from then on.
+2. Aurora DSQL then validates the loaded rows in the background
+   ([Chapter 2](02-evaluation-and-schema-conversion.md)).
+
+> [!IMPORTANT]
+> **MySQL:** child-row changes made by an `ON DELETE` or `ON UPDATE` action are not in the
+> binlog, so they do not reach Aurora DSQL. The rows can then fail validation. **I've cut
+> over to DSQL** waits until such a key has validated, or until you choose to cut over without that
+> check.
+
+### Triggers and routines
+
+**Create triggers at cut over,** after the last change has applied. The tool does not create
+triggers or routines.
+
+The changes that CDC writes already include what the source trigger did. If the same trigger
+runs on Aurora DSQL while CDC streams, it does the work twice. Its writes also count toward
+the limit of 3,000 rows per transaction.
+
+- **To prepare a trigger earlier**, create it while nothing writes to the table. Disable it
+  at once with `ALTER TABLE … DISABLE TRIGGER …`. Enable it at cut over with
+  `ENABLE TRIGGER`.
+- **Routines** can be created at any time before something calls them.
+- **After a reload**, create the table's triggers again. **Drop & reload**, and Replace in
+  Schema Conversion, drop them.
+
+Start CDC's dialog warns about each enabled trigger that CDC's writes would fire (*N
+enabled triggers on tables CDC writes*). It also gives the statement that disables it.
+Retry CDC opens no dialog, so it writes the warning to the activity log.
+
+### CDC infrastructure with an older sink plugin
+
+CDC infrastructure keeps the sink plugin it was deployed with, even after you upgrade the
+tool. The CDC step then shows *This CDC infrastructure runs an older sink plugin*.
+
+To get the current plugin, choose **Delete CDC infrastructure** and deploy it again.
+[§6.2](06-limitations.md#cdc-infrastructure-deployed-by-an-earlier-version) lists what
+differs, and what the delete costs you.
+
+#### PostgreSQL network addresses
+
+A column that is `inet`, `cidr`, `macaddr` or `macaddr8` on Aurora DSQL needs CDC
+infrastructure deployed by version 0.1.592 or later (sink plugin v58).
+
+On an older stack, Start CDC and Retry CDC refuse the table (*This CDC infrastructure cannot
+stream network-address columns*). With Full load + CDC, the Full Load step warns before the
+load.
+
+These columns are not affected:
+
+- a column stored as `text`;
+- a column that your exclusions keep out;
+- a STORED generated column.
 
 ## 4.5 The 1 MiB per-value limit, and the DLQ
 
-DSQL rejects a **single value larger than 1 MiB**: a `bytea` value by its raw size, a `text`,
-`json` or `jsonb` value by its size after Aurora DSQL's compression (for `text` this is
-measured), so a larger value that compresses below 1 MiB is stored. The pipeline handles
-oversized values in **three bands**:
+Aurora DSQL rejects a **single value larger than 1 MiB**. How the size is measured depends
+on the type:
 
-| Value size | What happens |
+- **`bytea`:** the raw size.
+- **`text`, `json` and `jsonb`:** the size after Aurora DSQL's compression, so a larger
+  value can still fit.
+
+What happens depends on the size of the value, and of the whole change event that carries
+it:
+
+| Size | What happens |
 |---|---|
-| **≤ 1 MiB** | Applied normally. |
-| **1 MiB – 8 MiB** | The sink refuses a `bytea` value over 1 MiB **before writing** and **quarantines** its row to the **DLQ** (it can never be applied). A `text` or JSON value goes to Aurora DSQL, as in Full Load, and is stored if it compresses below 1 MiB; if Aurora DSQL refuses it, the row is dead-lettered as an oversized value, with the column named when it can be determined. Either way the rest of the record's table keeps flowing. |
-| **> 8 MiB** | Cannot enter Kafka at all. These must be **excluded at capture**, so the oversized LOB column never reaches the pipeline. You exclude it with a rule in **Exclude tables & columns** (under the table list on the Data Migration step); its *Oversized-LOB candidates* section lists the columns Evaluation flags `OVERSIZED_LOB`, except a key column or one whose domain is `NOT NULL`, which cannot be excluded ([§13.5](13-excluding-tables-and-columns.md#135-oversized-lob-candidates-and-check-sizes)). Rows the tool writes hold NULL in an excluded column; rows already on Aurora DSQL before CDC started keep their values (CDC never writes an excluded column), and Validation counts them. |
+| **Value up to 1 MiB** | It is applied. |
+| **`bytea` value over 1 MiB** | The sink refuses it **before writing**, and dead-letters the row. |
+| **`text` or JSON value over 1 MiB** | It goes to Aurora DSQL, as in Full Load. It is stored if it compresses below 1 MiB. Otherwise the row is dead-lettered. |
+| **Change event over 4 MiB** | The source connector stops, and **CDC stops for every table**. Nothing is dead-lettered. |
+
+A row refused for its size is dead-lettered as an oversized value, and the other changes
+keep flowing.
+
+> [!WARNING]
+> Exclude a column that can make a change event this large **before** you deploy the CDC
+> infrastructure. A MySQL `UPDATE` carries the old and the new row, so a value of about
+> 2 MiB can already make a 4 MiB change event. The same applies to a PostgreSQL table with
+> `REPLICA IDENTITY FULL`.
+
+**To exclude a large column**
+
+1. On the Data Migration step, open **Exclude tables & columns...** under the table list.
+2. Check the *Oversized-LOB candidates* section. It lists the columns that Evaluation flags
+   as `OVERSIZED_LOB`.
+3. Add a rule for the column, and save.
+
+A key column, or one whose domain is `NOT NULL`, cannot be excluded
+([§13.5](13-excluding-tables-and-columns.md#135-oversized-lob-candidates-and-check-sizes)).
+
+An excluded column is NULL in the rows the tool writes. Rows that were on Aurora DSQL
+before CDC started keep their values, and Validation counts them.
 
 ### What gets dead-lettered
 
-Beyond oversized values, the DLQ isolates any record DSQL **permanently** rejects — a type
-mismatch, a constraint violation, a missing target column (e.g. after an un-propagated
-source `ALTER`) — and any value the sink refuses because its Aurora DSQL column would
-change it ([§4.2](#detecting-and-handling-source-schema-drift)). Transient failures (OCC
-`40001`, Aurora DSQL's temporary `XX000` "server unavailable", connection drops) are
-**retried**, not dead-lettered. A rejection a source schema change explains gets a banner
-row with its repair (§4.2); a per-value data error with no schema meaning (for example
-`22P02`) is listed with its SQLSTATE only. A value-level rejection (a unique or `CHECK`
-violation, a value too long or out of range) makes the rows near it apply one per
-transaction, and a unique violation (`23505`) of an insert or update is first held up to 5
-minutes for the change that frees the value (§4.4) and dead-lettered only if it outlasts
-that.
+The sink dead-letters two kinds of change:
 
-### Where the DLQ surfaces — CloudWatch, not a Kafka topic you read
+- **A change that Aurora DSQL permanently rejects.** Examples are an oversized value, a
+  missing column, a type mismatch, and a `CHECK` or unique violation.
+- **A value that its column cannot hold exactly** ([§4.2](#a-value-that-its-column-cannot-hold)).
 
-The sink logs each quarantined record to its **CloudWatch** connector log group, and the
-tool's monitoring parses those lines into the UI (per-table "Quarantined" counts and a
-single downloadable error log). The logged reason includes the **SQL template** (column
-names + `?` placeholders) — **never row values or credentials**. A record that can be
-neither applied nor dead-lettered makes the task **fail loudly** rather than silently
-skip.
+The sink retries temporary failures and does not dead-letter them.
+
+A dead letter is **never retried**. The rest of the stream continues. If the sink can
+neither apply nor dead-letter a change, the connector stops instead of skipping it.
+
+### Inspect dead letters
+
+The **Dead-letter queue (poison records)** card on the CDC step shows what was set aside. A
+badge gives the number of records.
+
+**To inspect dead letters**
+
+1. On the CDC step, open the **Dead-letter queue (poison records)** card. Choose the
+   refresh icon to read the newest records.
+2. Read the banner at the top of the card, if there is one. It names the cause and the
+   repair ([§4.2](#detecting-and-handling-source-schema-drift)).
+3. See which tables are affected under **By table**.
+4. Look through the records: **Time**, **Table**, **SQLSTATE** and **Reason**. The list
+   shows the latest 200. To narrow it, type in **Filter records**.
+5. To keep all records, choose **Download CDC error log**. The file is JSON.
+6. Repair each table, then validate it with CHECKSUM.
+
+**What the card shows**
+
+- **Row values are never shown.** The reason contains the SQL statement with `?`
+  placeholders, and no credentials.
+- **An oversized value** has an **Exclude column…** button. It prepares an exclusion rule,
+  which applies when the rules can change.
+
+**When the card is not complete**
+
+- **After an app restart** the record list is empty, but the count per table remains. Cut
+  over uses that count ([§5.5](05-validation.md#55-cdc-dead-letters-and-cut-over)).
+- **"This count is a minimum, not a total"** means the tool could not read the whole log.
+
+In both cases, find the complete record in the CloudWatch log group
+`/msk-connect/<stack>-cdc`. The sink writes each dead letter there too.
 
 ### What CDC does with later changes to a row that Full Load quarantined
 
-If Full Load quarantined a row (its oversized value could not be written), the row is
-**absent from the target** while still present on the source. What happens when that same
-row changes later depends on the operation:
+The Full Load can also set a row aside (**quarantine** it). That row is on the source but
+not on Aurora DSQL. When it changes later:
 
-| Source operation on the missing row | What CDC does | Result |
-|---|---|---|
-| `DELETE` | `DELETE … WHERE pk = ?` matches **0 rows**; the sink does not treat that as an error, so it is applied and committed silently. | **Correct.** The intended end state — "the row is not on the target" — already holds. |
-| `UPDATE` that shrinks the value below 1 MiB | Debezium sends the **full after-image** and the sink writes it as an upsert; with no existing row, the row is **inserted**. | **The gap heals itself.** No action needed. |
-| `UPDATE` where the value is still oversized | The record is quarantined to the **DLQ** for the same reason: the sink refuses a `bytea` value before writing, and Aurora DSQL refuses a `text` or JSON value. | Gap persists, and it is **visible** (DLQ depth / "Quarantined" in the monitor). |
-| `INSERT` of a *different* row | Unaffected. | Normal. |
+| Source change | Result on Aurora DSQL |
+|---|---|
+| `DELETE` | Nothing to delete. The row is absent on both sides, which is correct. |
+| `UPDATE` that makes the value small enough | The row is inserted. The gap is closed. |
+| `UPDATE` with a value still too large | The row is dead-lettered. The gap remains, and you can see it. |
+| No change | The gap remains, and CDC reports nothing. Only **Validation** shows it. |
 
-A quarantine gap is not self-announcing after Full Load: if the source never touches that
-row again, CDC has nothing to replicate, and a 0-row delete is indistinguishable from a
-normal replay. **Validation (Step 4)** is what reports the gap, which is why the Full Load
-completeness verdict points you there. The practical guidance is unchanged: fix the
-oversized source value and **Reload** that table with CDC stopped (Stop CDC, Reload, then
-Start CDC again: the Full Load step runs no reload while CDC streams,
-[Chapter 3 §3.5](03-full-load.md#35-the-watermark--the-bridge-to-cdc)) before cutting
-over, or exclude the oversized LOB column at capture (§4.5) so it never enters the
-pipeline.
+**To close the gap before cut over**
 
----
+1. Fix the value on the source.
+2. Choose **Stop CDC**.
+3. **Reload** the table.
+4. Choose **Start CDC**.
+
+Or exclude the column.
 
 ## 4.6 Monitoring CDC progress (the migration monitor)
 
-While CDC runs, the Data Migration screen shows a live per-table monitor. It refreshes on
-its own (no manual reload) and is **scan-free** on the source — it never runs a `COUNT(*)`
-against your production database. The columns:
+While CDC runs, the Data Migration step shows a live monitor. It refreshes by itself and
+never runs a `COUNT(*)` on the source. To update the two row-count columns, choose
+**Refresh source/target counts**.
 
 | Column | What it means |
 |---|---|
-| **Full Load rows** | Rows the one-shot snapshot loaded into the table. |
-| **Inserts** / **Updates** / **Deletes** | Cumulative CDC inserts, updates and deletes applied to this table since Full Load. |
-| **Quarantined** | Change events set aside to the **DLQ** (permanently rejected rows: bad type, oversized > 1 MiB value, constraint / schema drift). |
-| **Source rows (est.)** | Scan-free catalog **estimate**. **Target rows** — exact DSQL count. |
-| **Stream lag** | How far the target is behind the source **in time** (see below). |
-| **Consistency** | A colored badge: green *consistent* = counts match · *replicating…* = catching up · red *rows missing* = the newest change landed but rows went missing mid-stream · red *data quarantined* = the DLQ has un-applied events. |
+| **Full Load rows** | Rows that the Full Load loaded. |
+| **Inserts**, **Updates**, **Deletes** | Changes applied since CDC started streaming. |
+| **Source rows (est.)** | An estimate from the source's catalog. |
+| **Target rows** | The exact count on Aurora DSQL. |
+| **Stream lag** | How far the target is behind the source, in time. |
+| **Quarantined** | Dead-lettered changes. |
+| **Consistency** | The overall state of the table, as below. |
+
+| Consistency | Meaning |
+|---|---|
+| *consistent* (green) | Nothing looks wrong. This is not a proven match. |
+| *replicating…* (amber) | The target is still catching up. |
+| *rows missing* (red) | The newest rows arrived, but some earlier rows are missing. |
+| *data quarantined* (red) | Changes were dead-lettered. |
+| *refresh to check* | Choose **Refresh source/target counts** first. |
+
+Only Validation proves that the source and the target match.
 
 ### Stream lag — a real time measure, not a row count
 
-**Stream lag** is the end-to-end replication delay: for each change, the sink records
-**apply time − the source commit time**, and the monitor shows the **worst (maximum) lag**
-over the recent window (not the latest single value) as a duration: `caught up`
-(sub-second / the stream has drained), `8.5s behind`, `2m 10s behind`, `1h 4m behind`.
-Being a true **time** lag, it is accurate for **any** primary-key type and reflects
-update/delete lag too, not just the newest insert. A change the sink **holds on a unique
-index** (§4.4) counts as lag on its table while it waits, and the lag drops once it
-applies or is dead-lettered; there is no per-partition lag. When the time metric isn't
-available yet (an older sink plugin, or no datapoint yet), the monitor shows
-`N behind (PK)` or `caught up`, which works only for a single-column integer PK.
+**Stream lag** is the time between the commit on the source and the apply on Aurora DSQL.
+The monitor shows the worst recent value, for example `8.5s behind` or `2m 10s behind`. Less
+than one second shows as `caught up`. A chart plots the worst lag over time.
 
-Lag is emitted strictly **best-effort** and never affects replication. Use "Stream lag →
-caught up", at least 5 minutes after the source's last write (a held change's lag can take
-a minute or two to show), as the signal that it's safe to proceed to
-[cut-over](10-conclusion.md).
+- **`caught up` is not proof on its own.** It can also mean that a first snapshot has not
+  reached the table yet, or that the sink applies nothing. Check **Pipeline health** too.
+- **A change that the sink holds for a unique index** counts as lag on its table while it
+  waits.
+- **`N behind (PK)`** appears when no time value is available yet. It works only for a
+  single-column integer key.
+
+**Before cut over**
+
+1. Stop writes on the source.
+2. Wait at least 5 minutes after the last write, until Stream lag shows `caught up`. A held
+   change can take a minute or two to show.
+3. Follow [the cut-over steps](10-conclusion.md).
 
 ### Pipeline health and change flow
 
-Above the per-table table, a **pipeline-health card** shows each connector's state and a
-**"change flow"** status line — *Streaming*, *No changes flowing — idle*, or **"Sink
-stalled — changes are NOT reaching DSQL"** — with two rec/s gauges (source poll vs sink
-send), so you can tell an idle stream from a stuck one at a glance. A **live stream-lag
-chart** plots the worst end-to-end lag over time.
+The **Pipeline health** card shows the state of each connector, and two rates: what the
+source connector reads and what the sink writes. The **Change flow** line says:
 
-A confirmed stall's notice points to the sink connector log. Do not cut over until the
-sink send rate recovers. What a repeating line means:
+| Change flow | Meaning |
+|---|---|
+| *Streaming — changes are flowing* | CDC is working. |
+| *At or below the idle floor* | There is little or no traffic. This does not prove that every change has applied. |
+| **Sink stalled — changes are NOT reaching DSQL** | The source has changes, but the sink applies none. Do not cut over. |
 
-| Log line | Means | What to do |
+When the sink is stalled, open the sink connector log in the CloudWatch log group
+`/msk-connect/<stack>-cdc`, and look for a repeating line.
+
+**`Commit of offsets timed out`** means that the sink lost its place in the stream. Choose
+**Stop CDC**, then **Start CDC**.
+
+**`DSQL apply failed (transient sqlstate=…)`** contains a code. Find the code in this table:
+
+| Code | What it means | What to do |
 |---|---|---|
-| `Commit of offsets timed out` | the sink consumer was ejected from its group | Stop CDC, then Start CDC to rejoin it |
-| `DSQL apply failed (transient sqlstate=XX000)` | a temporary Aurora DSQL condition | The sink resumes on its own; contact AWS Support if it lasts |
-| `DSQL apply failed (transient sqlstate=…)` with `08xxx`, `57xxx` or `null` | the sink cannot reach the cluster | Check that the cluster still exists, that the connector subnets reach its endpoint on port 5432 (security group, NAT gateway or Aurora DSQL VPC endpoint and its DNS), and that the connector's IAM role may still connect |
-| the same, with `28xxx`, `53300` or `53400` | Aurora DSQL refused to open the connection | `28xxx` is its IAM token (check that the connector's IAM role may still connect), `53300` the cluster's limit of open connections (close idle ones elsewhere or raise the quota), `53400` its rate of new connections; the sink resumes once one opens |
-| the same, with `40001` | something else is writing the same rows on Aurora DSQL | Stop it until cut over |
+| `XX000` | A temporary Aurora DSQL condition. | Wait: the sink resumes by itself. Contact AWS Support if it lasts. |
+| `08xxx`, `57xxx` or `null` | The sink cannot reach the cluster. | [Check the connection](#check-the-sinks-connection-to-aurora-dsql). |
+| `28xxx` | Aurora DSQL refused the IAM token. | Check that the connector's IAM role may still connect. |
+| `53300` | The cluster has too many open connections. | Close idle connections elsewhere, or raise the quota. |
+| `53400` | Connections are opened too fast. | Wait, or open fewer connections elsewhere. |
+| `40001` | Something else writes the same rows on Aurora DSQL. | Stop it until cut over. |
 
-When a connector's task stops, its row turns red. If the connector's CloudWatch worker log
-shows a failure the tool recognizes (a MySQL DDL statement Debezium cannot parse, a
-schema-history problem, a PostgreSQL publication it cannot create, an unreachable source,
-…), the row reads *Stopped —* followed by the cause, and an error notice under the
-connectors says what to do. Otherwise the row reads *Stopped — a task is not running.
-Restart required.* and the log group `/msk-connect/<stack>-cdc` has the details. The
-lifecycle card then says CDC is not streaming and offers **Stop CDC**: Retry CDC leaves
-connectors that exist as they are, so it cannot restart a stopped one. After Stop CDC, the
-cause stays on the Start CDC card until the next Start.
+#### Check the sink's connection to Aurora DSQL
 
-### Inspecting the DLQ
+1. Check that the cluster still exists.
+2. Check that the connector subnets reach its endpoint on port 5432: the security group,
+   and the NAT gateway or the Aurora DSQL VPC endpoint with its DNS.
+3. Check that the connector's IAM role may still connect.
 
-The **DLQ inspector** lists dead-lettered records — **Time / Table / SQLSTATE / Reason** —
-paged and filterable, with a per-table breakdown and a depth badge, so you can triage
-poison rows without leaving the UI. **"Download CDC error log"** exports them as NDJSON.
-(The reason carries the SQL template, never row values — see §4.5.) The record list lives
-in memory and is not kept across an app restart; the per-table count, latest time and
-drift kinds are, and they are what Cut over checks
-([§5.5](05-validation.md#55-cdc-dead-letters-and-cut-over)).
+The sink resumes once it can connect.
+
+#### A stopped connector
+
+A stopped connector's row turns red. **Retry CDC** cannot restart it.
+
+1. Read the cause. If the tool recognizes it, the row reads *Stopped —* with the cause, and
+   an error notice says what to do. Otherwise the row reads *Stopped — a task is not
+   running. Restart required.*, and the log group above has the details.
+2. Fix the cause.
+3. Choose **Stop CDC**, then **Start CDC**. The Start CDC card keeps the cause until then.
+
+If the notice **Column values are arriving empty** appears, the source connector could not
+convert the named columns and sent NULL. The rows were applied, so there is no dead
+letter. Follow the notice.
 
 ### Re-keyed PostgreSQL tables: the REPLICA IDENTITY re-check
 
-A table CDC re-keys (a composite target key that adds a column outside the source primary
-key) needs its source `REPLICA IDENTITY` to be **FULL** on the table and every partition.
-Below FULL, a `DELETE` does not carry the added column and can leave its row on Aurora
-DSQL with no error and no dead letter, and an `UPDATE` that changes only the added column
-is dead-lettered (*a unique constraint rejected the row*) and leaves the old row. So the
-monitor re-reads `REPLICA IDENTITY` (read-only, at most every 2 minutes, never on a MySQL
-source) and shows these notices:
+This section applies only to a PostgreSQL table that CDC **re-keys**: its composite key on
+Aurora DSQL adds a column outside the source primary key. The source table and every
+partition need `REPLICA IDENTITY` **FULL**.
 
-| Notice | What it means | What to do |
-|---|---|---|
-| **Red — "Deletes on re-keyed tables can be lost"** | A table (or one of its partitions) is below FULL. Cut over is held, and deletes made before the fix are not replayed. | Run `ALTER TABLE <table> REPLICA IDENTITY FULL` on the source — on each partition too, since the parent does not propagate and a new partition starts at `DEFAULT` — then choose **Check again**. On PostgreSQL 18, for a table with a generated column, the notice names **Keep source PK** instead of FULL (see [Chapter 6](06-limitations.md)). |
-| **Amber — "REPLICA IDENTITY is FULL again"** | The fix is in, but deletes made while it was below FULL may be missing. Validation compares the table by CHECKSUM automatically, and Cut over waits for a match started after the fix ([§5.6](05-validation.md#56-re-keyed-postgresql-tables-and-cut-over)), unless you chose **Continue without this check** there. | If the table differs: let CDC catch up, Stop CDC, reload it on the Full Load step with **Drop & reload**, Start CDC, and re-check it. CDC only has no Full Load step: delete the extra rows on Aurora DSQL by hand instead. The same notice, headed "REPLICA IDENTITY was below FULL on re-keyed tables", appears when CDC stops re-keying a table that was below FULL (the table was set back to **Keep source PK** in Schema Conversion and CDC redeployed, or the source primary key now covers the composite key): deletes lost before then still need the CHECKSUM. |
-| **Info — "Can't re-check REPLICA IDENTITY on the source"** | The source password is kept in memory only, so after an app restart the tool cannot connect. | Reconnect on the Connect step; keep these tables at FULL meanwhile. |
-| **Amber — "Can't re-check REPLICA IDENTITY on the source"** | The last read failed; the tool tries again in 2 minutes. | Keep these tables at FULL meanwhile. |
+> [!WARNING]
+> Below FULL, a `DELETE` can leave its row on Aurora DSQL with no error and no dead letter.
+> An `UPDATE` that changes only the added column is dead-lettered (*a unique constraint
+> rejected the row*) and leaves the old row.
+
+While CDC runs, the tool re-reads `REPLICA IDENTITY`, at most every 2 minutes. It shows
+these notices:
+
+**Deletes on re-keyed tables can be lost** (red)
+
+- **Meaning:** a table or one of its partitions is below FULL. Cut over is held.
+- **What to do:** follow the procedure below.
+
+**REPLICA IDENTITY is FULL again** (amber)
+
+- **Meaning:** the fix is in, but earlier deletes may be missing.
+- **What to do:** run a CHECKSUM. Cut over waits for a match that started after the fix
+  ([§5.6](05-validation.md#56-re-keyed-postgresql-tables-and-cut-over)).
+
+**REPLICA IDENTITY was below FULL on re-keyed tables** (amber)
+
+- **Meaning:** the same, for a table that CDC no longer re-keys. Either you set it back to
+  **Keep source PK** and redeployed CDC, or the source primary key now covers the composite
+  key.
+- **What to do:** run a CHECKSUM, as above.
+
+**Can't re-check REPLICA IDENTITY on the source**
+
+- **Meaning:** the tool has no source password after an app restart, or the last read
+  failed.
+- **What to do:** reconnect on the Connect step, or wait 2 minutes for the next read. Keep
+  the tables at FULL meanwhile.
+
+**To repair a table below FULL**
+
+1. On the source, run this for the table and for each partition:
+
+   ```sql
+   ALTER TABLE orders REPLICA IDENTITY FULL;
+   ```
+
+   Partitions do not inherit the setting, and a new partition starts at `DEFAULT`.
+2. On the CDC step, choose **Check again**.
+3. Run Validation. It compares the table by CHECKSUM.
+4. If the table differs, repair its rows:
+   - **Full load + CDC:** let CDC catch up and choose **Stop CDC**. Reload the table with
+     **Drop & reload**, then choose **Start CDC**.
+   - **CDC only:** delete the extra rows on Aurora DSQL by hand.
+5. If you repaired rows, validate the table again.
+
+**PostgreSQL 18:** for a table with a generated column, the notice names **Keep source PK**
+instead of FULL ([Chapter 6](06-limitations.md)).
 
 ### The source schema re-check
 
-The monitor re-reads the captured tables' definitions on the source (see
-[§4.2](#changes-that-dead-letter-nothing-the-source-schema-re-check)) and shows these
-notices, beside the dead-letter queue card rather than in it:
+While CDC runs, the tool compares the captured tables' definitions with the Step 1
+inventory ([§4.2](#changes-that-dead-letter-nothing-the-source-schema-re-check)). It shows
+these notices beside the dead-letter queue card:
 
-| Notice | What it means | What to do |
-|---|---|---|
-| **Red — "Source schema changed on N captured table(s)"** | One line per table says what changed (a column dropped, added or renamed; a type, NULL rule or primary key changed; a table not found) and what that does to the rows CDC writes. Cut over is held. A change the dead-letter banner already reports the same way (with the rows it rejected) is listed only in that banner; Cut over is held either way. | Realign the table once the source has its final definition (below), then choose **Check again**. |
-| **Amber — "The source schema changed while CDC ran"** | The source matches the Step 1 inventory again (or a Step 1 re-run changed a table's definition, or a table left the inventory), but values CDC wrote meanwhile may differ. | Validation compares these tables by CHECKSUM automatically; Cut over waits for a match started after that time ([§5.7](05-validation.md#57-source-schema-changes-and-cut-over)). A table no longer in the Step 1 inventory cannot be compared: acknowledge it on the Cut over step with **Continue without this check**. |
-| **Info — "Can't re-check the source schema"** | The source password is kept in memory only, so after an app restart the tool cannot connect. | Reconnect on the Connect step. |
-| **Amber — "Can't re-check the source schema"** | The last read failed, or found none of the captured tables; the tool tries again in 5 minutes. | Avoid DDL on migrated tables meanwhile. |
+**Source schema changed on N captured table(s)** (red)
 
-To realign a table once the source has its final definition:
+- **Meaning:** one line per table says what changed and what that does to the rows. Cut over
+  is held. A change that the dead-letter banner already reports is listed only there.
+- **What to do:** follow [To handle a source schema
+  change](#42-cdc-replicates-data-not-schema--important), then choose **Check again**.
 
-| What changed | How to realign |
-|---|---|
-| A column added or renamed | **Fix target schema…** (offered unless the dead-letter banner already offers it for that table): it adds a new column, or renames a renamed one so it keeps its values; re-run Step 1 afterwards so Validation compares the column. It changes nothing for a key change or a renamed primary-key or CDC key column, and it adds neither a generated column nor one your exclusions keep out (the dialog says why and what to do). |
-| A column dropped, or a type or NULL rule changed | Undo it on the source, or: **Full Load + CDC** — re-run Step 1 (the check then compares with it); where Aurora DSQL must change too, let CDC catch up (Stream lag: caught up), Stop CDC, drop a removed column on Aurora DSQL first (Drop & reload does not destroy a target column the new definition no longer has), reload the table with **Drop & reload**, then Start CDC. A changed column type needs the new type in Schema Conversion first (Aurora DSQL cannot change a column's type in place). Run no other DDL on migrated tables while CDC is stopped. **CDC only** — change the Aurora DSQL table by hand where it must follow the source, correct the rows CDC wrote since the change (they are not replayed), then re-run Step 1. |
-| A primary key | Restore the key on the source, or (Full Load + CDC) re-run Step 1 and reload the table with **Drop & reload**, which recreates it with the new key. If a key column was renamed or removed, first re-apply the table in Schema Conversion with **Replace** (Drop & reload refuses to destroy the old key column, and Aurora DSQL cannot drop it). CDC only: **Start over**. For a renamed CDC key column (Composite key) the notice offers no Fix and gives the recreate steps itself. |
-| A table renamed or dropped | CDC captures a fixed table list, so it cannot be realigned in place: rename it back on the source, or use **Start over** to migrate it under its new name. If you dropped it on purpose, re-run Step 1: it then leaves the check, and Cut over asks you to acknowledge it. |
+**The source schema changed while CDC ran** (amber)
+
+- **Meaning:** the definitions match again, but values written meanwhile may differ.
+- **What to do:** run a CHECKSUM. Cut over waits for a match that started after that time
+  ([§5.7](05-validation.md#57-source-schema-changes-and-cut-over)).
+
+**Can't re-check the source schema**
+
+- **Meaning:** the tool has no source password after an app restart, or the last read failed
+  or found none of the tables.
+- **What to do:** reconnect on the Connect step to the same database, or wait 5 minutes for
+  the next read. Avoid DDL on migrated tables meanwhile.
+
+A table that is no longer in the Step 1 inventory cannot be compared. Acknowledge it on the
+Cut over step with **Continue without this check**.
 
 ---
 
-**Next:** [5. Validation →](05-validation.md)
+| ← Previous | Next → |
+| :--- | ---: |
+| [3. How Full Load works](03-full-load.md) | [5. How Validation works](05-validation.md) |

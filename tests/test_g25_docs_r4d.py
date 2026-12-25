@@ -473,21 +473,12 @@ def test_a_retry_after_a_rollback_is_gapless_only_while_the_topics_retain_its_ch
 # after the type switch) or unticking the parent.
 _WITHHELD = {
     "13": {
-        "en": "otherwise the dialog shows that Start's refusal (for example for a captured table "
-        "with inheritance child tables; see [§4.3](04-cdc-and-dsql-constraints.md)) and then the "
-        "route that works there: after an inheritance refusal, Re-run Full Load with \"Drop & "
-        "reload\" instead, so the Start CDC after it takes no snapshot (with CDC only, switch the "
-        "migration type to Full load + CDC first)",
-        "ko": "그렇지 않으면 다이얼로그가 그 Start의 거부를 보여 줍니다(예컨대 상속 자식 테이블이 있는 "
-        "캡처 대상 테이블. [§4.3](04-cdc-and-dsql-constraints.md) 참고). 그 뒤에는 그곳에서 통하는 경로를 "
-        "알려 줍니다: 상속 때문에 거부되었다면 대신 \"Drop & reload\"로 Re-run Full Load를 실행하면 그 "
-        "뒤의 Start CDC는 스냅샷하지 않습니다(CDC only에서는 먼저 마이그레이션 유형을 Full load + CDC로 "
-        "바꿈)",
-        "ja": "そうでなければダイアログがその Start の拒否を表示します (たとえば継承の子テーブルを持つ"
-        "キャプチャ対象テーブル。[§4.3](04-cdc-and-dsql-constraints.md) を参照)。その後に、そこで使える"
-        "方法を示します: 継承のための拒否なら、代わりに「Drop & reload」で Re-run Full Load すると、その後"
-        "の Start CDC はスナップショットしません (CDC only では、先にマイグレーションの種類を Full load + "
-        "CDC に切り替えます)",
+        "en": "Re-run Full Load with **Drop & reload**, then Start CDC. For CDC only, switch the "
+        "type to Full load + CDC first.",
+        "ko": "**Drop & reload**로 Re-run Full Load를 실행한 뒤 Start CDC를 실행합니다. CDC only라면 "
+        "먼저 유형을 Full load + CDC로 바꿉니다.",
+        "ja": "**Drop & reload** を選んで Full Load を再実行し、その後 Start CDC を実行します。CDC only "
+        "の場合は、先に移行タイプを Full load + CDC に切り替えます。",
     },
 }
 # Stale since round 5: one route after every refusal, CDC only and a slot it cannot use alike.
@@ -534,9 +525,7 @@ def test_a_withheld_re_snapshot_names_the_full_load_rerun(lang: str) -> None:
     assert "and _pg_stack_started(" in dialog
 
     section = _section_43(lang)
-    # (in Korean the particle sits inside the italic: a ".*라고" would not close it)
-    quoted = f"*{lead}라고*" if lang == "ko" else f"*{lead}*"
-    assert _has(lang, section, quoted), lang
+    assert _has(lang, section, f"*{lead}*"), lang
     assert _fact(lang, section, "inheritance-rerun") and _fact(lang, section, "cdc-only-switch"), lang
     assert _has(lang, _page(lang, _PAGE["13"]), _WITHHELD["13"][lang]), lang
     assert not _stale(lang, _STALE_WITHHELD[lang]), lang

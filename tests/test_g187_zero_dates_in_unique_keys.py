@@ -210,24 +210,41 @@ def _chapter(language: str, name: str) -> str:
 
 
 _UNIQUE_BULLET = {
-    "en": ("**A unique key over such a column.**", "**The application's SQL.**",
-           ("Full Load leaves the value of a unique key's column as stored too",
-            "the load would fail on the duplicate", "so such a row is quarantined",
-            "dead-letters it when another row holds that value (`23505`)"),
+    "en": ('A primary key or unique key that holds such a date', 'SQL in your application',
+           (
+            'leaves the value as stored',
+            'one fixed date could make two keys equal',
+            'so the row is quarantined',
+            'dead-lettered when another row holds the value (`23505`)',
+        ),
            "fails to build"),
-    "ko": ("**그런 컬럼에 걸린 유니크 키.**", "**애플리케이션의 SQL.**",
-           ("Full Load는 유니크 키 컬럼의 값도 저장된 그대로 둡니다", "로드가 그 중복에서 실패하기",
-            "그런 행은 격리되고", "다른 행이 그 값을 가지고 있으면 dead-letter로 보냅니다(`23505`)"),
-           "인덱스 생성이 실패"),
-    "ja": ("**そうした列にかかる一意キー。**", "**アプリケーションの SQL。**",
-           ("Full Load は一意キーの列の値も保存されたままにします", "ロードがその重複で失敗する",
-            "そうした行は隔離され", "別の行がその値を持つ場合はデッドレターにします"),
-           "インデックスの作成が失敗"),
+    "ko": (
+        "#### 이런 날짜가 있는 기본 키나 고유 키",
+        "#### 애플리케이션의 SQL",
+        (
+    "값을 저장된 그대로 둡니다",
+    "고정된 날짜로 바꾸면 서로 다른 두 키가 같아질 수 있기",
+    "행은 격리되고",
+    "다른 행에 그 값이 있을 때 변경이 dead letter가 됩니다(`23505`)",
+),
+        "인덱스 생성이 실패",
+    ),
+    "ja": (
+        "#### このような日付を持つ主キーまたは一意キー",
+        "#### アプリケーションの SQL",
+        (
+            "保存されている値をそのまま書き込もうとします",
+            "2 つのキーが同じ値になることがある",
+            "行は隔離され",
+            "別の行が同じ値を持っていると、変更が dead letter になります (`23505`)",
+        ),
+        "インデックスの作成が失敗",
+    ),
 }
 _FULL_LOAD = {
-    "en": "A primary-key column's are left as stored, and so are a unique key's",
-    "ko": "기본 키 컬럼의 그런 값은 저장된 그대로 두며(유니크 키 컬럼의 값도 마찬가지)",
-    "ja": "主キー列のそうした値は保存されたままになり(一意キーの列の値も同様です)",
+    "en": "A date in a primary key or a unique key is left as stored",
+    "ko": "기본 키나 고유 키에 있는 이런 날짜는 저장된 그대로 둡니다",
+    "ja": "主キーや一意キーにあるこのような日付は、格納された値のまま送ります",
 }
 
 

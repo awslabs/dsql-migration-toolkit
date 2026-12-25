@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,9 @@ _DOCS = sorted(
         *_REPO.glob("connectors/**/README*.md"),
     }
 )
-_FENCED_SHELL = re.compile(r"^```(?:bash|sh|shell|zsh)\n(.*?)^```$", re.M | re.S)
+_FENCED_SHELL = re.compile(
+    r"^((?: {3,})?)```(?:bash|sh|shell|zsh)\n(.*?)^\1```$", re.M | re.S  # or in a numbered step
+)
 # Commands a block runs from PATH, and the repository files it runs by a relative path: each
 # is a logging stub in the directory a paste runs in, so no pasted block runs the real one.
 _PATH_STUBS = ("aws", "docker", "finch", "git", "mvn", "uv", "envprobe")
@@ -46,9 +49,9 @@ _CLONE = "dsql-migration-toolkit"  # the README's `git clone` then `cd` into it
 
 def _blocks() -> list[tuple[str, str]]:
     return [
-        (str(doc.relative_to(_REPO)), block)
+        (str(doc.relative_to(_REPO)), textwrap.dedent(block))
         for doc in _DOCS
-        for block in _FENCED_SHELL.findall(doc.read_text(encoding="utf-8"))
+        for _, block in _FENCED_SHELL.findall(doc.read_text(encoding="utf-8"))
     ]
 
 
@@ -85,8 +88,8 @@ def _paste(tmp_path: Path, block: str, shell: str) -> list[list[str]]:
 
 def test_the_docs_have_shell_blocks_to_check() -> None:
     # The glob still finds the docs: READMEs (3 each), the manual's setup and performance pages
-    # (2 + 1 per language), the scripts README (5 per language) and the sink README (1).
-    assert len(_blocks()) == 29, [doc for doc, _ in _blocks()]
+    # (at least 2 + 1 per language), the scripts README (5 per language) and the sink README (1).
+    assert len(_blocks()) >= 29, [doc for doc, _ in _blocks()]
 
 
 @pytest.mark.skipif(
