@@ -313,7 +313,7 @@ def check_source() -> tuple[bool, str]:
     host = cfg("DB_HOST")
     if not host or host.startswith("<") or not cfg("DB_PASSWORD"):
         return True, "source not configured — skipped (Tier-1 DSQL check is the gate)."
-    from dsql_migrator.config import SecretValue
+    from dsql_migrator.config import SecretValue, env_flag
     from dsql_migrator.core.models import SourceConnectionConfig, SourceType
     from dsql_migrator.ui.connect import make_source_engine_factory
     from sqlalchemy import text
@@ -326,6 +326,7 @@ def check_source() -> tuple[bool, str]:
         port=int(cfg("DB_PORT", "5432" if is_pg else "3306")),
         database=cfg("DB_NAME") or ("postgres" if is_pg else None),
         username=cfg("DB_USER", "admin"),
+        require_tls=env_flag(cfg("DB_REQUIRE_TLS")),
     )
     try:
         engine = make_source_engine_factory(SecretValue(cfg("DB_PASSWORD")))(source)

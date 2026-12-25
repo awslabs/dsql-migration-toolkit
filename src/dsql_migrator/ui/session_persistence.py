@@ -372,6 +372,7 @@ def capture_session_snapshot(
         snapshot.source_port = getattr(source, "port", None)
         snapshot.source_database = getattr(source, "database", None)
         snapshot.source_username = getattr(source, "username", None)
+        snapshot.source_require_tls = bool(getattr(source, "require_tls", False))
     result = eval_state.result  # type: ignore[attr-defined]
     if result is not None:
         snapshot.inventory = result.inventory
@@ -570,6 +571,7 @@ def apply_session_snapshot(
                 port=restored_source_port,
                 database=snapshot.source_database,
                 username=snapshot.source_username,
+                require_tls=snapshot.source_require_tls,
             ),
             None,  # password is re-entered by the user; never persisted (Property 7)
         )
@@ -1137,6 +1139,7 @@ def session_signature(
         getattr(source, "port", None),
         getattr(source, "database", None),
         getattr(source, "username", None),
+        bool(getattr(source, "require_tls", False)),
     )
     # Part of the dirty-check, or a newly-recorded secret reference / a just-accepted
     # quarantine gap would never be written and the restore would lose it again.

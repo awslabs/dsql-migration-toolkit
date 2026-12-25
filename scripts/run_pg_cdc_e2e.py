@@ -162,6 +162,7 @@ def _profile():
 
 
 def _source_config():
+    from dsql_migrator.config import env_flag
     from dsql_migrator.core.models import SourceConnectionConfig, SourceType
 
     return SourceConnectionConfig(
@@ -170,6 +171,7 @@ def _source_config():
         port=int(cfg("DB_PORT", "5432")),
         database=cfg("DB_NAME", "postgres"),
         username=cfg("DB_USER", "postgres"),
+        require_tls=env_flag(cfg("DB_REQUIRE_TLS")),
     )
 
 
@@ -540,6 +542,7 @@ def _build_pg_configs(allow_empty_sink, excluded=None, args=None):
         stack_name=STACK_NAME,
         column_exclude_list=cdc_column_exclude_list(excluded or {}, tables),
         message_key_columns=rekey,
+        require_tls=_source_config().require_tls,
     )
     sink_config = CdcPipelineOrchestrator().build_sink_config(
         "postgres-sink", tables, CDC_DEFAULT_DLQ_TOPIC, allow_empty=allow_empty_sink,
@@ -689,7 +692,7 @@ def stage_workload(args) -> None:
         return
     _require_creds()
     from sqlalchemy import create_engine, text
-    from sqlalchemy.engine import URL
+    from dsql_migrator.core.introspector import source_url
     from dsql_migrator.core.models import SourceType
     from dsql_migrator.core.source_dialect import dialect_for
 
@@ -717,17 +720,9 @@ def stage_workload(args) -> None:
     fq = f"{q(schema)}.{q(name)}"
     src = _source_config()
     dialect = dialect_for(SourceType.POSTGRES)
-    url = URL.create(
-        dialect.driver_scheme,
-        username=src.username,
-        password=_password().reveal(),
-        host=src.host,
-        port=src.port,
-        database=src.database,
-    )
-    engine = create_engine(url, **dialect.engine_kwargs()).execution_options(
-        isolation_level="AUTOCOMMIT"
-    )
+    engine = create_engine(
+        source_url(src, _password()), **dialect.engine_kwargs()
+    ).execution_options(isolation_level="AUTOCOMMIT")
     n = args.workload_rows
     log(f"Workload on {fq} (pk={pk}, {n} inserts + 1 update + 1 delete) …")
     try:
@@ -843,6 +838,8 @@ def stage_start_cdc(args) -> None:
             stack_name=STACK_NAME,
             params=params,
             deployer=deployer,
+            # As the app does: an older stack's own template may lack a parameter sent here.
+            template_body=open(TEMPLATE, encoding="utf-8").read(),
             on_log=lambda _ts, msg: log(f"  {msg}"),
             watermark=watermark,
             seed_mode="external",
@@ -977,6 +974,7 @@ def stage_teardown(args) -> None:
             region=region(),
             aws_profile=_profile(),
             cleanup_source_secret=True,
+            source_require_tls=_source_config().require_tls,
             delete_timeout_seconds=args.delete_timeout,
         )
 

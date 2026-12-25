@@ -128,7 +128,7 @@ root of the repository, one `KEY=value` per line. Restart the tool after you cha
 
 | Side | Keys |
 |---|---|
-| Source | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` |
+| Source | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_REQUIRE_TLS` (`true`) |
 | Aurora DSQL | `TARGET_ENDPOINT`, `TARGET_REGION`, `TARGET_USERNAME` |
 
 Git ignores this file. Use it for local work only, because the password in it is plain text.
@@ -265,6 +265,7 @@ If you plan to use Full load + CDC, also prepare the source
 |---|---|
 | **Host** | The endpoint of the database. For CDC, use the writer. |
 | **Port** | The default is `3306` for MySQL and `5432` for PostgreSQL. |
+| **Require TLS** | **On:** the tool connects only over TLS. **Off** (default): it uses TLS when the source offers it, and otherwise connects unencrypted. The server certificate is not verified. CDC uses the setting from the next Start CDC. |
 | **Database** | **MySQL:** leave it empty to assess every database, or name one. **PostgreSQL:** the one database to migrate, not a schema name. Empty means the user's default database. |
 | **Authentication** | **Username & password**, or **AWS Secrets Manager**. IAM authentication is not supported for a source. |
 

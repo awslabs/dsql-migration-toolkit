@@ -105,7 +105,7 @@ Aurora DSQL クラスターが必要です。ツールはクラスターを作�
 
 | 接続先 | キー |
 |---|---|
-| ソース | `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD` |
+| ソース | `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD`、`DB_REQUIRE_TLS` (`true`) |
 | Aurora DSQL | `TARGET_ENDPOINT`、`TARGET_REGION`、`TARGET_USERNAME` |
 
 このファイルは Git の管理対象外です。パスワードが平文で入るため、ローカルでの作業だけに使ってください。
@@ -209,6 +209,7 @@ Full load + CDC を使う予定なら、Full Load を開始する前にソース
 |---|---|
 | **Host** | データベースのエンドポイント。CDC を使う場合は、ライターを指定します。 |
 | **Port** | 既定値は、MySQL では `3306`、PostgreSQL では `5432` です。 |
+| **Require TLS** | **オン:** TLS でのみ接続します。**オフ** (既定値): ソースが対応していれば TLS を使い、対応していなければ暗号化せずに接続します。サーバー証明書は検証しません。CDC には、次の Start CDC から適用されます。 |
 | **Database** | **MySQL:** 空のままにすると、すべてのデータベースを評価します。1 つだけ指定することもできます。**PostgreSQL:** 移行するデータベースを 1 つ指定します。スキーマ名ではありません。空の場合は、ユーザーの既定のデータベースになります。 |
 | **Authentication** | **Username & password** または **AWS Secrets Manager**。ソースの IAM 認証はサポートしていません。 |
 

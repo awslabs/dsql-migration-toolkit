@@ -5,6 +5,29 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.604
+
+This release adds a Require TLS setting for the source connection.
+
+### Added
+
+- **Connect: with Require TLS on, the tool never connects to the source unencrypted** (MySQL and PostgreSQL; off by default, and the server certificate is not verified).
+- **If the source offers no TLS, the connection test says what to do.**
+- **CDC uses the setting from the next Start CDC,** so stop CDC first if it is running.
+- **`DB_REQUIRE_TLS=true` in `.env` turns the switch on.**
+- **Tested live with CDC on MySQL and PostgreSQL:** every source session, the CDC connector's included, used TLS.
+
+### Fixed
+
+- **The help of `status` and `destroy` names the right default region:** the profile's.
+
+### Upgrade notes
+
+- **App stack: image-only update, no IAM change** (stop running jobs first).
+- **CDC: nothing to redeploy;** the sink plugin stays v60.
+- **Before you go back to v0.1.603, turn Require TLS off and test the connection.**
+- **A CDC stack deployed or started by this version needs it for Start CDC.**
+
 ## v0.1.603
 
 This release adds one command that deploys, updates and deletes the app in your AWS account.

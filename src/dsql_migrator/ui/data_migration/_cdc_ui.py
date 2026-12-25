@@ -279,6 +279,18 @@ def _cdc_source_database(session) -> str:
     return getattr(getattr(session, "source_config", None), "database", "") or ""
 
 
+def _cdc_source_require_tls(session) -> bool:
+    """Whether the source connection requires TLS, so the source connector does too."""
+    return bool(getattr(getattr(session, "source_config", None), "require_tls", False))
+
+
+def _session_source_require_tls(session) -> Optional[bool]:
+    """The session's Require TLS for the teardown's slot drop; ``None`` with no source."""
+    if getattr(session, "source_config", None) is None:
+        return None
+    return _cdc_source_require_tls(session)
+
+
 def _session_source_credentials(session) -> Optional[tuple[str, str]]:
     """The session's own source username/password, for the teardown's slot drop.
 
@@ -1052,10 +1064,12 @@ def _cdc_start_connector_params(
 
     The preview was a second copy of this build, and the copies drifted: it never passed the
     composite record key, so a re-keyed table's file carried an empty ``MessageKeyColumns``
-    while Start CDC's set carried the key. ``run_cdc_start`` then judges two things against
+    while Start CDC's set carried the key. ``run_cdc_start`` then judges things against
     the LIVE stack, which a preview cannot see: the column exclusion (below) and the re-key
     routing (``choose_rekey_routing`` moves a re-keyed table's key to ``SinkKeyColumns`` on a
     stack whose sink plugin reads it); the file keeps the routing every sink plugin applies.
+    A third is Require TLS turned off: Start sends ``SourceRequireTls="false"`` only to a
+    stack that carries ``"true"``, so the file never has the ``"false"``.
     Everything that decides the parameters is resolved here --
     the engine, the start coordinate (MySQL: the ``seed`` Start offers the seeder;
     PostgreSQL: the job ``watermark``), the resume signal, the captured tables' key map, the
@@ -1096,6 +1110,7 @@ def _cdc_start_connector_params(
         # snapshot.mode=initial + autocreate=disabled -- guaranteed connector death, after
         # both connectors are billed -- became reachable.
         start_facts=start_facts,
+        require_tls=_cdc_source_require_tls(session),
     )
     # The sink config (topics, keying, DLQ). The DLQ name is the cdc-stack default -- NOT
     # derived from a connector that may not exist yet (pre-deploy).
@@ -10933,6 +10948,7 @@ async def _start_cdc_infra_deploy(
         column_exclude_list=exclude_list,
         resume_override=_resume_override,
         force_initial_snapshot=_force_initial_snapshot,
+        require_tls=_cdc_source_require_tls(session),
     )
     # Infra-only deploy (DeploySink=false, no connector yet): an empty table
     # selection is allowed here -- SinkTopics is populated later at Start CDC.
@@ -11062,6 +11078,7 @@ def submit_cdc_teardown(
     source_credentials: Optional[tuple[str, str]],
     source_identity: Optional[tuple],
     on_log,
+    source_require_tls: Optional[bool] = None,
     track_in_queue: Optional[list] = None,
     own_stack: bool = False,
 ) -> tuple[str, bool]:
@@ -11116,6 +11133,8 @@ def submit_cdc_teardown(
     the default name would otherwise fail the check for a stack the operator had renamed --
     no credentials even after a reconnect to that same source, and the recorded identity
     dropped from the new marker.
+    ``source_require_tls`` (:func:`_session_source_require_tls`) follows the identity: the
+    session's own stack only, and kept in the marker's ctx while it is on.
     ``on_log`` receives the deploy-log lines: the CDC step shows them, Start over and Retry
     cleanup drop them. ``track_in_queue``: a multi-stack Start over's list, appended
     ``(job_id, stack_name)`` whether or not this job claims the marker.
@@ -11134,7 +11153,7 @@ def submit_cdc_teardown(
 
     if not own_stack and stack_name != getattr(migration_state, "cdc_stack_name", None):
         # Not this session's stack: it may capture another source (see the docstring).
-        source_credentials = source_identity = None
+        source_credentials = source_identity = source_require_tls = None
     deployer = build_cdc_stack_deployer(
         region, aws_profile=aws_profile, assume_role_arn=role_arn
     )
@@ -11158,6 +11177,7 @@ def submit_cdc_teardown(
                 # replication slot does not depend on secretsmanager:GetSecretValue (which
                 # the app's identity is not granted for the tool-managed CDC secret).
                 source_credentials=source_credentials,
+                source_require_tls=source_require_tls,
                 on_residue=_residue.append,
                 # Destroying the slot/publication on the customer's source is as auditable
                 # as creating them (which Full Load already logs via its own _audit hook);
@@ -11223,6 +11243,7 @@ def submit_cdc_teardown(
                 "profile": aws_profile,
                 "cleanup_secret": cleanup_secret,
                 "source": source_identity,
+                **({"require_tls": True} if source_require_tls else {}),
             },
         )
     return job_id, claimed
@@ -11302,6 +11323,7 @@ def _start_cdc_delete(
         cleanup_secret=not getattr(session, "source_secret_id", None),
         source_credentials=_session_source_credentials(session),
         source_identity=_session_source_identity(session),
+        source_require_tls=_session_source_require_tls(session),
         on_log=migration_state.append_cdc_deploy_log,
     )
     migration_state.set_cdc_deploy_job_id(job_id, kind="delete")

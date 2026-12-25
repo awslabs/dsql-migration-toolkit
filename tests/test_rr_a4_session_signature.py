@@ -110,6 +110,7 @@ _SIGNATURE_COVERAGE: dict[str, str] = {
     "source_port": "signature",
     "source_database": "signature",
     "source_username": "signature",
+    "source_require_tls": "signature",
     "evaluation_source_label": "covered by eval_sig (the result's label) + the source coordinates",
     "evaluation_source_type": "covered by eval_sig (the result's engine) + the source engine",
     "ai_assist_enabled": "signature",
@@ -182,8 +183,16 @@ def _edit_target(field: str, value: str):  # noqa: ANN202
     return _edit
 
 
+def _edit_source_require_tls(session, _migration_state) -> None:  # noqa: ANN001
+    session.set_source(
+        session.source_config.model_copy(update={"require_tls": True}),
+        session.source_password,
+    )
+
+
 _ONE_FIELD_EDITS = {
     "source_username": _edit_source_username,
+    "source_require_tls": _edit_source_require_tls,
     "target_username": _edit_target("username", "migrator"),
     # Not editable on Connect (fixed at "postgres"); pinned at the state level so the
     # persisted field cannot fall out of the dirty-check.

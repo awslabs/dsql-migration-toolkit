@@ -743,11 +743,13 @@ def test_the_fargate_launchers_overrides_carry_the_secret_id_never_the_password(
         "PATH": "/usr/bin:/bin", "DB_HOST": "db.example", "DB_PORT": "3306", "DB_USER": "",
         "DB_PASSWORD": "pw-must-not-leave", "DB_SECRET_ID": "arn:aws:secretsmanager:x:1:secret:src",
         "MEASURE_SCHEMA": "shop", "CONTAINER": "app", "TARGET_ENDPOINT": "abc.dsql.us-east-1.on.aws",
+        "DB_REQUIRE_TLS": "true",
     }
     out = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=True)
     assert "pw-must-not-leave" not in out.stdout
     overrides = json.loads(out.stdout)["containerOverrides"][0]
     names = {e["name"]: e["value"] for e in overrides["environment"]}
     assert names["DB_SECRET_ID"] == "arn:aws:secretsmanager:x:1:secret:src"
+    assert names["DB_REQUIRE_TLS"] == "true"
     assert "DB_PASSWORD" not in names and "DB_USER" not in names   # unset: the secret's
     assert "DB_PASSWORD" not in _overrides_builder()                # not even on python3's argv

@@ -651,21 +651,15 @@ def build_pg_source_write_engine(
             f"(got {source_config.source_type.value})"
         )
     from sqlalchemy import create_engine
-    from sqlalchemy.engine import URL
+
+    from dsql_migrator.core.introspector import source_url
 
     dialect = dialect_for(SourceType.POSTGRES)
-    url = URL.create(
-        dialect.driver_scheme,
-        username=source_config.username,
-        password=password.reveal() if password is not None else None,
-        host=source_config.host,
-        port=source_config.port,
-        database=source_config.database,
-    )
     # NB: deliberately NO install_read_only_guard here -- this is the sanctioned write
     # path. AUTOCOMMIT so pg_create_logical_replication_slot is not wrapped in a txn.
     return create_engine(
-        url, **dialect.engine_kwargs(read_timeout_seconds=read_timeout_seconds)
+        source_url(source_config, password),
+        **dialect.engine_kwargs(read_timeout_seconds=read_timeout_seconds),
     ).execution_options(isolation_level="AUTOCOMMIT")
 
 

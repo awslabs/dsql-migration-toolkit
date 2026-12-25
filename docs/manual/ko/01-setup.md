@@ -123,7 +123,7 @@ Aurora DSQL 클러스터가 필요합니다. 도구가 대신 만들어 주지�
 
 | 대상 | 키 |
 |---|---|
-| 소스 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` |
+| 소스 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_REQUIRE_TLS` (`true`) |
 | Aurora DSQL | `TARGET_ENDPOINT`, `TARGET_REGION`, `TARGET_USERNAME` |
 
 Git은 이 파일을 무시합니다. 비밀번호가 평문으로 저장되므로 로컬 작업에만 쓰세요.
@@ -251,6 +251,7 @@ Full load + CDC를 쓸 계획이라면 Full Load를 시작하기 전에 소스�
 |---|---|
 | **Host** | 데이터베이스의 엔드포인트. CDC를 쓰려면 writer의 엔드포인트를 입력합니다. |
 | **Port** | 기본값은 MySQL이 `3306`, PostgreSQL이 `5432`입니다. |
+| **Require TLS** | **켜면** TLS로만 연결합니다. **끄면**(기본값) 소스가 TLS를 지원할 때 TLS를 쓰고, 아니면 암호화 없이 연결합니다. 서버 인증서는 검증하지 않습니다. CDC에는 다음 Start CDC부터 적용됩니다. |
 | **Database** | **MySQL:** 비워 두면 모든 데이터베이스를 평가합니다. 하나만 지정할 수도 있습니다. **PostgreSQL:** 마이그레이션할 데이터베이스 하나. 스키마 이름이 아닙니다. 비워 두면 그 사용자의 기본 데이터베이스를 씁니다. |
 | **Authentication** | **Username & password** 또는 **AWS Secrets Manager**. 소스에는 IAM 인증을 지원하지 않습니다. |
 

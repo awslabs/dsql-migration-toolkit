@@ -375,6 +375,7 @@ def build_cdc_teardown_hooks(
         cleanup_secret,
         source_credentials,
         source_identity,
+        source_require_tls: Optional[bool] = None,
         track_in_queue: Optional[list] = None,
         own_stack: bool = False,
     ) -> Optional[str]:
@@ -403,6 +404,7 @@ def build_cdc_teardown_hooks(
             cleanup_secret=cleanup_secret,
             source_credentials=source_credentials,
             source_identity=source_identity,
+            source_require_tls=source_require_tls,
             on_log=lambda _ts, _msg: None,
             track_in_queue=track_in_queue,
             own_stack=own_stack,
@@ -453,10 +455,12 @@ def build_cdc_teardown_hooks(
         from dsql_migrator.ui.data_migration._cdc_ui import (
             _session_source_credentials,
             _session_source_identity,
+            _session_source_require_tls,
         )
 
         source_credentials = _session_source_credentials(session)
         source_identity = _session_source_identity(session)
+        source_require_tls = _session_source_require_tls(session)
         # The durable marker tracks ONE teardown, so the banner follows the first stack
         # and the rest are launched behind it. Only the first claims the marker (the
         # ownership guard declines the others while it is still running); each still runs
@@ -479,6 +483,7 @@ def build_cdc_teardown_hooks(
                 cleanup_secret=stack_cleanup_secret,
                 source_credentials=source_credentials,
                 source_identity=source_identity,
+                source_require_tls=source_require_tls,
                 # Only the first claims the single durable marker; the queue below is
                 # what keeps the rest visible.
                 track_in_queue=launched_queue,
@@ -563,6 +568,7 @@ def build_cdc_teardown_hooks(
         from dsql_migrator.ui.data_migration._cdc_ui import (
             _session_source_credentials,
             _session_source_identity,
+            _session_source_require_tls,
         )
 
         # The live session's credentials, but ONLY while it still targets the source the
@@ -598,6 +604,12 @@ def build_cdc_teardown_hooks(
             # Carried forward, so a retry made while the session was empty does not stop
             # the next one (after a reconnect to the same source) from using its password.
             source_identity=recorded_source,
+            # The live setting for that same source, else the one recorded when it was on.
+            source_require_tls=(
+                _session_source_require_tls(session)
+                if same_source
+                else (ctx.get("require_tls") if recorded_source is not None else None)
+            ),
             # A recorded source is recorded only for the session's own stack (and dropped
             # when the marker moves to another), so it proves this is that stack: skip the
             # stack-name check, which Start over's reset to the default name would fail

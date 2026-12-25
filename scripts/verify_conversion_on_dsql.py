@@ -59,7 +59,7 @@ from typing import Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from _common import load_dotenv, log, validate_identifier  # noqa: E402
+from _common import load_dotenv, log, pymysql_tls_kwargs, validate_identifier  # noqa: E402
 
 from dsql_migrator.config import SecretValue  # noqa: E402
 from dsql_migrator.core.converter import (  # noqa: E402
@@ -224,7 +224,9 @@ def _reflect_source_tables(env: dict, schema: str) -> list[TableDef]:
         host=_cfg(env, "DB_HOST"),
         port=int(_cfg(env, "DB_PORT", "3306") or 3306),
     )
-    engine = sqlalchemy.create_engine(url)
+    engine = sqlalchemy.create_engine(
+        url, connect_args=pymysql_tls_kwargs(_cfg(env, "DB_REQUIRE_TLS"))
+    )
     try:
         tables = _reflect_tables(sqlalchemy.inspect(engine), schema=schema)
         # The enrichment pass is NOT optional: it is where information_schema overrides
@@ -250,7 +252,9 @@ def _source_schemas(env: dict) -> list[str]:
         host=_cfg(env, "DB_HOST"),
         port=int(_cfg(env, "DB_PORT", "3306") or 3306),
     )
-    engine = sqlalchemy.create_engine(url)
+    engine = sqlalchemy.create_engine(
+        url, connect_args=pymysql_tls_kwargs(_cfg(env, "DB_REQUIRE_TLS"))
+    )
     try:
         with engine.connect() as connection:
             rows = connection.execute(

@@ -291,6 +291,8 @@ class SessionSnapshot(BaseModel):
     source_port: Optional[int] = None
     source_database: Optional[str] = None
     source_username: Optional[str] = None
+    # Left out of the payload while False, so an older build still loads the snapshot.
+    source_require_tls: bool = Field(default=False, exclude_if=lambda v: not v)
     # The source the Evaluation result was read from (``EvaluationResult.source_label``:
     # engine plus host:port/database, no credential) when it is NOT the connected source
     # above -- the operator switched host or database on Connect after evaluating. The

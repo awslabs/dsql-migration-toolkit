@@ -34,6 +34,7 @@ _언어: [English](README.md) | **한국어**_
   | 변수 | 대상 | 비고 |
   |---|---|---|
   | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` | 소스 **MySQL** | 읽기 전용 연결(소스가 `gtid_mode=ON`이 아니면 `--watermark-out`에는 `RELOAD`도 필요) |
+  | `DB_REQUIRE_TLS` | 소스 **MySQL** | 선택: `true`면 암호화되지 않은 연결을 거부 |
   | `TARGET_ENDPOINT` | 타깃 **Aurora DSQL** | 예: `your-cluster-id.dsql.<region>.on.aws` |
   | `TARGET_REGION` | DSQL | 선택 — 엔드포인트에서 자동 도출 |
   | `TARGET_DATABASE`, `TARGET_USERNAME` | DSQL | 기본값 `postgres` / `admin` |

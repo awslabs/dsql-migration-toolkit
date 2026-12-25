@@ -38,6 +38,7 @@ otherwise) — so you can gate a shell script on them.
   | Variable | For | Notes |
   |---|---|---|
   | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` | source **MySQL** | read-only connection (plus `RELOAD` for `--watermark-out` unless the source runs `gtid_mode=ON`) |
+  | `DB_REQUIRE_TLS` | source **MySQL** | optional: `true` refuses an unencrypted connection |
   | `TARGET_ENDPOINT` | target **Aurora DSQL** | e.g. `your-cluster-id.dsql.<region>.on.aws` |
   | `TARGET_REGION` | DSQL | optional — auto-derived from the endpoint |
   | `TARGET_DATABASE`, `TARGET_USERNAME` | DSQL | default `postgres` / `admin` |

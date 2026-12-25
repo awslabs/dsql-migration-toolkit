@@ -249,20 +249,12 @@ def build_fence_engine(
             f"the start-point fence is MySQL-only (got {source_config.source_type.value})"
         )
     from sqlalchemy import create_engine
-    from sqlalchemy.engine import URL
 
+    from dsql_migrator.core.introspector import source_url
     from dsql_migrator.core.source_dialect import dialect_for
 
     dialect = dialect_for(SourceType.MYSQL)
-    url = URL.create(
-        dialect.driver_scheme,
-        username=source_config.username,
-        password=password.reveal() if password is not None else None,
-        host=source_config.host,
-        port=source_config.port,
-        database=source_config.database,
-    )
     # NB: deliberately NO install_read_only_guard -- this is the sanctioned fence path.
-    return create_engine(url, **dialect.engine_kwargs()).execution_options(
-        isolation_level="AUTOCOMMIT"
-    )
+    return create_engine(
+        source_url(source_config, password), **dialect.engine_kwargs()
+    ).execution_options(isolation_level="AUTOCOMMIT")

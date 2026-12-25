@@ -72,7 +72,7 @@ def test_it_imports_nothing_of_the_deployer_and_no_aws() -> None:
 
 
 def test_the_deployer_re_exports_every_name() -> None:
-    assert len(_NAMES) == 42
+    assert len(_NAMES) == 43
     for name in _NAMES:
         assert getattr(cdc_deployer, name) is getattr(diagnosis, name), name
 

@@ -499,6 +499,40 @@ def install_session_setup(engine: Engine, statements: "Sequence[str]") -> None:
     event.listen(engine, "connect", _set_up, insert=True)
 
 
+def source_url(conn: SourceConnectionConfig, password: Optional[SecretValue]) -> URL:
+    """The source URL of every engine the tool builds. ``require_tls`` travels in it, so an
+    engine built from another engine's URL (PostgreSQL's TimeZone probe) requires TLS too."""
+    from dsql_migrator.core.source_dialect import dialect_for
+
+    dialect = dialect_for(conn.source_type)
+    return URL.create(
+        dialect.driver_scheme,
+        username=conn.username,
+        password=password.reveal() if password is not None else None,
+        host=conn.host,
+        port=conn.port,
+        database=conn.database,
+        query=dialect.require_tls_query if conn.require_tls else {},
+    )
+
+
+# How PyMySQL and libpq say that the server offers no TLS and TLS was required.
+_TLS_NOT_OFFERED = (
+    "ssl is required but the server doesn't support it",
+    "server does not support ssl, but ssl was required",
+)
+SOURCE_TLS_NOT_OFFERED = (
+    "the source server does not offer TLS, and Require TLS is on, so the tool did not log "
+    "in. Enable TLS on the source, or turn Require TLS off to connect without encryption."
+)
+# libpq checks the certificate under sslmode=require when it finds a root CA file.
+PG_ROOT_CERT_REFUSED = (
+    "the source's TLS certificate was checked against the CA file on the machine that runs "
+    "this tool (~/.postgresql/root.crt, or the file PGSSLROOTCERT names) and refused. Add "
+    "the source's CA certificate to that file, or remove the file."
+)
+
+
 def build_source_engine(
     conn: SourceConnectionConfig,
     password: Optional[SecretValue] = None,
@@ -539,14 +573,7 @@ def build_source_engine(
     from dsql_migrator.core.source_dialect import dialect_for
 
     dialect = dialect_for(conn.source_type)
-    url = URL.create(
-        dialect.driver_scheme,
-        username=conn.username,
-        password=password.reveal() if password is not None else None,
-        host=conn.host,
-        port=conn.port,
-        database=conn.database,
-    )
+    url = source_url(conn, password)
     engine = create_engine(
         url, **dialect.engine_kwargs(read_timeout_seconds=read_timeout_seconds)
     )
@@ -1437,6 +1464,14 @@ class SourceIntrospector:
                 str(exc), redact.reveal() if redact is not None else None
             )
             reason = message or exc.__class__.__name__
+            if conn.require_tls and any(t in reason.lower() for t in _TLS_NOT_OFFERED):
+                reason = SOURCE_TLS_NOT_OFFERED
+            elif (
+                conn.require_tls
+                and conn.source_type is SourceType.POSTGRES
+                and "certificate verify failed" in reason.lower()
+            ):
+                reason = PG_ROOT_CERT_REFUSED
             return ConnectionResult(
                 success=False,
                 detail=f"Connection failed: {reason}",

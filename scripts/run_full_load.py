@@ -115,7 +115,7 @@ def main() -> int:
         return 2
 
     # Imported here so --help works without the package installed.
-    from dsql_migrator.config import SecretValue
+    from dsql_migrator.config import SecretValue, env_flag
     from dsql_migrator.core.error_log import ErrorLogStore
     from dsql_migrator.core.job_manager import JobManager
     from dsql_migrator.core.models import (
@@ -135,6 +135,7 @@ def main() -> int:
     source = SourceConnectionConfig(
         host=host, port=int(cfg("DB_PORT", "3306")),
         database=schema, username=cfg("DB_USER", "admin"),
+        require_tls=env_flag(cfg("DB_REQUIRE_TLS")),
     )
     target = TargetConnectionConfig(
         cluster_endpoint=endpoint, region=region(endpoint),

@@ -46,6 +46,7 @@
 #                    DB_PASSWORD is never sent: a task override is readable by anyone who
 #                    can describe the task, and RunTask's arguments by other local users.
 #   DB_USER          optional; defaults to the secret's username.
+#   DB_REQUIRE_TLS   optional; true = refuse an unencrypted source connection.
 #   TARGET_ENDPOINT  (required) the Aurora DSQL cluster endpoint: the app task-def
 #                    does not bake one in. TARGET_REGION / TARGET_DATABASE /
 #                    TARGET_USERNAME are passed on when set.
@@ -188,11 +189,12 @@ build_overrides_json() {
   local cmd_json="$1" prefetch_env="$2"
   python3 - "$cmd_json" "$DB_HOST" "$DB_PORT" "$DB_USER" "$DB_SECRET_ID" "$MEASURE_SCHEMA" \
             "$CONTAINER" "$prefetch_env" \
-            "${TARGET_ENDPOINT:-}" "${TARGET_REGION:-}" "${TARGET_DATABASE:-}" "${TARGET_USERNAME:-}" <<'PY'
+            "${TARGET_ENDPOINT:-}" "${TARGET_REGION:-}" "${TARGET_DATABASE:-}" "${TARGET_USERNAME:-}" \
+            "${DB_REQUIRE_TLS:-}" <<'PY'
 import json, sys
 cmd = json.loads(sys.argv[1])
 host, port, user, secret_id, schema, container, prefetch = sys.argv[2:9]
-tgt_ep, tgt_region, tgt_db, tgt_user = sys.argv[9:13]
+tgt_ep, tgt_region, tgt_db, tgt_user, require_tls = sys.argv[9:14]
 env = [
     {"name": "DB_HOST", "value": host},
     {"name": "DB_PORT", "value": port},
@@ -203,6 +205,7 @@ env = [
 # task-def's DSQL_MIGRATOR_SOURCE_SECRET_ARN; measure_performance defaults the target
 # region from the endpoint and database/username to postgres/admin.
 for name, val in (("DB_USER", user), ("DB_SECRET_ID", secret_id),
+                  ("DB_REQUIRE_TLS", require_tls),
                   ("TARGET_ENDPOINT", tgt_ep), ("TARGET_REGION", tgt_region),
                   ("TARGET_DATABASE", tgt_db), ("TARGET_USERNAME", tgt_user)):
     if val:

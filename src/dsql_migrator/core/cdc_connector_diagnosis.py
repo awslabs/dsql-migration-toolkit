@@ -154,6 +154,13 @@ _PURGED_GTIDS_GUIDANCE = (
     "mysql.rds_set_configuration('binlog retention hours', 168)). " + _NEW_START_POINT_ROUTE
 )
 
+_TLS_NOT_OFFERED_GUIDANCE = (
+    "{connector} failed: Require TLS is on, and the source database does not offer TLS. "
+    "Enable TLS on the source, or turn Require TLS off on the Connect screen and test the "
+    "connection again. Then Stop CDC if the CDC step still shows the connectors (or Clean "
+    "up leftover connector on an incomplete pipeline), and Start CDC."
+)
+
 
 _CONNECTOR_LOG_DIAGNOSES: tuple[tuple[str, str], ...] = (
     (
@@ -305,6 +312,16 @@ _CONNECTOR_LOG_DIAGNOSES: tuple[tuple[str, str], ...] = (
         _PURGED_GTIDS_GUIDANCE,
     ),
     (
+        # The source offers no TLS and SourceRequireTls is on: pgjdbc, the binlog client, and
+        # Connector/J (whose text can sit under a "Communications link failure").
+        "server does not support ssl",
+        _TLS_NOT_OFFERED_GUIDANCE,
+    ),
+    (
+        "ssl connection required, but not provided by server",
+        _TLS_NOT_OFFERED_GUIDANCE,
+    ),
+    (
         "communications link failure",
         "{connector} failed: the Debezium worker could not reach the source MySQL "
         "(TCP connection timed out). Check that the source database is reachable from "
@@ -431,6 +448,10 @@ _CONNECTOR_LOG_HEADLINES: dict[str, str] = {
     _ANONYMOUS_GTID_NEEDLE: "the source wrote changes without a GTID after CDC's start point",
     _PURGED_GTIDS_NEEDLE: "the source has purged binary logs CDC's GTID set does not cover",
     _PURGED_GTIDS_NEEDLE_57: "the source has purged binary logs CDC's GTID set does not cover",
+    "server does not support ssl": "the source offers no TLS and Require TLS is on",
+    "ssl connection required, but not provided by server": (
+        "the source offers no TLS and Require TLS is on"
+    ),
     "communications link failure": "the source MySQL could not be reached",
     "access denied for user": "the source MySQL rejected the CDC user's credentials",
     "publication autocreation is disabled": "the PostgreSQL CDC publication does not exist",

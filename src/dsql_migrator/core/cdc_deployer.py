@@ -62,6 +62,7 @@ from dsql_migrator.core.aws_session import BotoSessionLike, build_session
 from dsql_migrator.core.cdc import (
     CDC_EXACT_TABLE_INCLUDE_PARAM,
     CDC_PLACEHOLDER_PREFIX,
+    CDC_SOURCE_REQUIRE_TLS_PARAM,
     CDC_STACK_NAME_PREFIX,
     CDC_START_GTID_MODE_PARAM,
     CDC_WATERMARK_PARAM_KEYS,
@@ -319,6 +320,7 @@ from dsql_migrator.core.cdc_connector_diagnosis import (  # noqa: F401
     _SQL_LITERAL_PREFIX_RE,
     _STACK_FRAME_RE,
     _TASK_RUN_BOUNDARY_RE,
+    _TLS_NOT_OFFERED_GUIDANCE,
     _UNKNOWN_TABLE_GUIDANCE,
     _UNMATCHED_LOG_HINT,
     _UNPARSEABLE_DDL_GUIDANCE,
@@ -1516,6 +1518,17 @@ def run_cdc_start(
             for kv in params.filled
             if kv[0] not in {"MskBootstrapServers", "DeploySink"} and kv[0] not in _seed_keys
         ]
+        # Require TLS turned off since this stack was started with it: say so, or
+        # UsePreviousValue would keep it on. A stack without it is sent nothing.
+        if (
+            CDC_SOURCE_REQUIRE_TLS_PARAM not in dict(params.filled)
+            and discovery.current_parameters.get(CDC_SOURCE_REQUIRE_TLS_PARAM) == "true"
+        ):
+            connector_overrides.append((CDC_SOURCE_REQUIRE_TLS_PARAM, "false"))
+            driver.log(
+                "Require TLS is off for the source: the source connector uses TLS only when "
+                "the source offers it."
+            )
 
         # Watermark -> cdc-stack Watermark* params, applied on the SOURCE pass only
         # (a create-time seed concern). Blank/absent watermark -> SeedOffset false.
@@ -1787,6 +1800,7 @@ def _drop_pg_source_replication(
     region: Optional[str],
     aws_profile: Optional[str],
     source_credentials: Optional[tuple[str, str]] = None,
+    source_require_tls: Optional[bool] = None,
     on_source_write: Optional[Callable[[str], None]] = None,
 ) -> bool:
     """Drop the PostgreSQL CDC replication slot + publication on the source (teardown).
@@ -1814,6 +1828,8 @@ def _drop_pg_source_replication(
     Delete but not Get), so on a real teardown the drop failed with "Access denied reading
     the secret" while the very next step successfully DELETED that same secret. Using the
     credentials the tool already has needs no IAM at all and is the path that works.
+    ``source_require_tls`` is the session's Require TLS, which may have changed since the
+    stack was started; ``None`` (not known) uses the stack's ``SourceRequireTls``.
 
     Best-effort but LOUD: any failure logs a prominent manual-drop reminder (a surviving
     slot pins the source WAL) and returns without failing the already-complete teardown.
@@ -1894,6 +1910,11 @@ def _drop_pg_source_replication(
             port=port,
             database=database,
             username=username or "",
+            require_tls=(
+                stack_params.get(CDC_SOURCE_REQUIRE_TLS_PARAM) == "true"
+                if source_require_tls is None
+                else source_require_tls
+            ),
         )
         _announce = (
             f"Dropping the PostgreSQL replication slot '{slot}' + publication "
@@ -1953,6 +1974,7 @@ def run_cdc_delete(
     aws_profile: Optional[str] = None,
     cleanup_source_secret: bool = True,
     source_credentials: Optional[tuple[str, str]] = None,
+    source_require_tls: Optional[bool] = None,
     delete_timeout_seconds: float = 1800.0,
     poll_interval_seconds: float = 30.0,
     sleep: Callable[[float], None] = None,  # type: ignore[assignment]
@@ -2107,6 +2129,7 @@ def run_cdc_delete(
                 region=region,
                 aws_profile=aws_profile,
                 source_credentials=source_credentials,
+                source_require_tls=source_require_tls,
                 on_source_write=on_source_write,
             )
             if not _slot_dropped and on_residue is not None:

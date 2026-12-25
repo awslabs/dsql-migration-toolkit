@@ -59,6 +59,13 @@ def load_dotenv(path: str) -> dict:
     return values
 
 
+def pymysql_tls_kwargs(require_tls: str) -> dict:
+    """``pymysql.connect`` arguments for ``DB_REQUIRE_TLS``: refuse a plaintext connection
+    when it is on (no certificate check, as in the tool), nothing when it is off."""
+    on = (require_tls or "").strip().lower() in ("1", "true", "yes", "on")
+    return {"ssl": {"check_hostname": False}} if on else {}
+
+
 def log(msg: str) -> None:
     """Print ``msg`` prefixed with a local ``[HH:MM:SS]`` timestamp, flushed."""
     print(f"[{_dt.datetime.now():%H:%M:%S}] {msg}", flush=True)

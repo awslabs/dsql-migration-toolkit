@@ -47,7 +47,7 @@ import pymysql
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _common import validate_identifier  # noqa: E402
+from _common import pymysql_tls_kwargs, validate_identifier  # noqa: E402
 
 
 def load_dotenv(path: str) -> dict:
@@ -422,7 +422,8 @@ def main() -> int:
 
     weights = parse_weights(args.weights)
     conn = pymysql.connect(host=host, port=port, user=user, password=pwd,
-                           autocommit=False, connect_timeout=10)
+                           autocommit=False, connect_timeout=10,
+                           **pymysql_tls_kwargs(_cfg("DB_REQUIRE_TLS")))
     op_log = open(args.op_log, "a", encoding="utf-8") if args.op_log else None
     wl = Workload(conn, args.schema, dry_run=args.dry_run, op_log=op_log)
     print(f"CDC workload -> {host}:{port} schema={args.schema} "

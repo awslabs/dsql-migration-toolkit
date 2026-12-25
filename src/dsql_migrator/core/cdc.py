@@ -284,6 +284,11 @@ class DebeziumSourceConfig(BaseModel):
             "(choose_rekey_routing). Not a stack parameter itself."
         ),
     )
+    require_tls: bool = Field(
+        default=False,
+        description="Debezium database.ssl.mode=required (the source's Require TLS).",
+        exclude_if=lambda v: not v,
+    )
 
 
 class SinkConnectorConfig(BaseModel):
@@ -1228,6 +1233,7 @@ class CdcPipelineOrchestrator:
         resume_override: Optional[CdcResumePoint] = None,
         message_key_columns: Optional[Mapping[str, Sequence[str]]] = None,
         start_facts: Optional[MysqlStartFacts] = None,
+        require_tls: bool = False,
     ) -> DebeziumSourceConfig:
         """Build the Debezium source config for the selected tables.
 
@@ -1337,6 +1343,7 @@ class CdcPipelineOrchestrator:
                 message_key_columns or {},
                 {table.name: list(table.primary_key) for table in tables},
             ),
+            require_tls=require_tls,
         )
 
     def build_sink_config(
@@ -3267,6 +3274,15 @@ def normalize_start_gtid_mode(value: "Optional[str]") -> "Optional[str]":
 # part of params.filled.
 CDC_EXACT_TABLE_INCLUDE_PARAM = "ExactTableIncludeList"
 
+# The cdc-stack parameter that makes the source connector require TLS (Connect's Require TLS).
+# The builders send it only when on; Start CDC turns it back off on a stack that carries it.
+CDC_SOURCE_REQUIRE_TLS_PARAM = "SourceRequireTls"
+
+
+def source_tls_params(source_config: DebeziumSourceConfig) -> list[tuple[str, str]]:
+    """``SourceRequireTls`` when the source connection requires TLS, else nothing. Pure."""
+    return [(CDC_SOURCE_REQUIRE_TLS_PARAM, "true")] if source_config.require_tls else []
+
 
 def build_watermark_params(
     watermark: Optional[Watermark],
@@ -3442,6 +3458,7 @@ def build_cdc_stack_params(
         # the sink subscribes; an update (the tool's deploy path) sets true since
         # the topic already exists.
         ("DeploySink", "true" if deploy_sink else "false"),
+        *source_tls_params(source_config),
     ]
     placeholders = [
         (key, _placeholder(key, desc)) for key, desc in _CDC_PLACEHOLDER_PARAMS
@@ -3831,6 +3848,7 @@ def build_cdc_infra_params(
         ("SourceDbServerId", str(source_db_server_id)),
         ("SourceSecretArn", source_secret_arn),
         ("SourceSecretName", source_secret_name),
+        *source_tls_params(source_config),
         # Target DSQL
         ("DsqlClusterArn", dsql_cluster_arn),
         ("DsqlClusterEndpoint", target_endpoint),

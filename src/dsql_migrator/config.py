@@ -894,6 +894,7 @@ class ConnectDefaults:
     source_database: Optional[str] = None
     source_username: Optional[str] = None
     source_password: Optional[SecretValue] = None
+    source_require_tls: bool = False
     target_endpoint: Optional[str] = None
     target_region: Optional[str] = None
     target_database: Optional[str] = None
@@ -933,6 +934,11 @@ def read_env_file(path: str) -> dict[str, str]:
     return values
 
 
+def env_flag(value: Optional[str]) -> bool:
+    """True for the common truthy spellings; anything else (or unset) is False."""
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _read_plain(env: Mapping[str, str], name: str) -> Optional[str]:
     """Read an unprefixed env var, returning None when unset/blank."""
     raw = env.get(name)
@@ -964,6 +970,7 @@ def load_connect_defaults(
         source_port=int(port_raw) if port_raw and port_raw.isdecimal() and port_raw.isascii() else None,
         source_username=_read_plain(source, "DB_USER"),
         source_password=SecretValue(password_raw) if password_raw else None,
+        source_require_tls=env_flag(source.get("DB_REQUIRE_TLS")),
         target_endpoint=_read_plain(source, "TARGET_ENDPOINT"),
         target_region=_read_plain(source, "TARGET_REGION"),
         target_database=_read_plain(source, "TARGET_DATABASE"),
@@ -984,6 +991,7 @@ __all__ = [
     "current_tuning_values",
     "set_tuning_value",
     "ConnectDefaults",
+    "env_flag",
     "read_env_file",
     "load_connect_defaults",
 ]

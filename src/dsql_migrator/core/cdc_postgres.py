@@ -95,6 +95,11 @@ class PostgresSourceConfig(BaseModel):
     column_exclude_list: list[str] = Field(default_factory=list)
     message_key_columns: dict[str, list[str]] = Field(default_factory=dict)
     sink_keyable: dict[str, list[str]] = Field(default_factory=dict)
+    require_tls: bool = Field(
+        default=False,
+        description="Debezium database.sslmode=require (the source's Require TLS).",
+        exclude_if=lambda v: not v,
+    )
 
     def as_neutral_source(self) -> DebeziumSourceConfig:
         """Adapt to a :class:`DebeziumSourceConfig` carrying only the neutral fields.
@@ -113,6 +118,7 @@ class PostgresSourceConfig(BaseModel):
                 table: list(cols) for table, cols in self.message_key_columns.items()
             },
             sink_keyable={table: list(cols) for table, cols in self.sink_keyable.items()},
+            require_tls=self.require_tls,
         )
 
 
@@ -128,6 +134,7 @@ def build_pg_source_config(
     message_key_columns: Optional[Mapping[str, Sequence[str]]] = None,
     resume_override: Optional[CdcResumePoint] = None,
     force_initial_snapshot: bool = False,
+    require_tls: bool = False,
 ) -> PostgresSourceConfig:
     """Build the Debezium PostgreSQL source config for the selected tables.
 
@@ -182,6 +189,7 @@ def build_pg_source_config(
         sink_keyable=sink_keyable_rekeys(
             message_key_columns or {}, {table.name: list(table.primary_key) for table in tables}
         ),
+        require_tls=require_tls,
     )
 
 
@@ -408,6 +416,7 @@ def dispatch_source_config(
     force_initial_snapshot: bool = False,
     message_key_columns: Optional[Mapping[str, Sequence[str]]] = None,
     start_facts=None,
+    require_tls: bool = False,
 ):
     """Build the source connector config for ``source_type`` (MySQL or PostgreSQL).
 
@@ -454,6 +463,7 @@ def dispatch_source_config(
             message_key_columns=message_key_columns,
             resume_override=resume_override,
             force_initial_snapshot=force_initial_snapshot,
+            require_tls=require_tls,
         )
     from dsql_migrator.core.cdc import CdcPipelineOrchestrator
 
@@ -465,6 +475,7 @@ def dispatch_source_config(
         resume_override=resume_override,
         message_key_columns=message_key_columns,
         start_facts=start_facts,
+        require_tls=require_tls,
     )
 
 

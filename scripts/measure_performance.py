@@ -182,6 +182,7 @@ def region() -> str:
 
 
 def _configs(schema: str):
+    from dsql_migrator.config import env_flag
     from dsql_migrator.core.models import (
         SourceConnectionConfig, SourceType, TargetConnectionConfig,
     )
@@ -202,6 +203,7 @@ def _configs(schema: str):
         # introspection's schema-qualified names -- see the `f"{schema}.{t}"` below).
         database=(cfg("DB_NAME", "perfdb") if is_pg else schema),
         username=username,
+        require_tls=env_flag(cfg("DB_REQUIRE_TLS")),
     )
     target = TargetConnectionConfig(
         cluster_endpoint=cfg("TARGET_ENDPOINT"), region=region(),
@@ -1368,11 +1370,13 @@ _PERF_TABLE = "pulse"
 
 def _source_conn():
     import pymysql
+    from _common import pymysql_tls_kwargs
     username, password = _source_credentials()
     return pymysql.connect(
         host=cfg("DB_HOST"), port=int(cfg("DB_PORT", "3306")),
         user=username, password=password.reveal(),
         connect_timeout=15, read_timeout=60, charset="utf8mb4", autocommit=True,
+        **pymysql_tls_kwargs(cfg("DB_REQUIRE_TLS")),
     )
 
 

@@ -294,6 +294,15 @@ Parameters:
       letter case, as on every stack started before this parameter existed. Set by
       Start CDC on a stack's first Start; kept by every later update.
 
+  SourceRequireTls:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      "true": the source connector connects to the source only over TLS (the server
+      certificate is not verified). "false" (default): TLS when the source offers it.
+      Set from Require TLS on the Connect screen.
+
   TopicPrefix:
     Type: String
     Default: dsqlcdc
@@ -745,6 +754,11 @@ Conditions:
   # stack started before the parameter existed -- the connector configuration is unchanged.
   UseExactTableIncludeList:
     Fn::Equals: [Ref: ExactTableIncludeList, "true"]
+
+  # The source connector requires TLS. Otherwise the key is omitted (AWS::NoValue) and
+  # Debezium's default stays (TLS when the source offers it): the config is unchanged.
+  RequireSourceTls:
+    Fn::Equals: [Ref: SourceRequireTls, "true"]
 
   # Size-proportional topic.creation groups (skewed-workload fix). Each group is
   # emitted only when the tool supplies a non-empty include list for it, and the
@@ -1895,6 +1909,8 @@ Resources:
           Fn::Join: ["", ["${secretsManager:", Ref: SourceSecretName, ":username}"]]
         database.password:
           Fn::Join: ["", ["${secretsManager:", Ref: SourceSecretName, ":password}"]]
+        database.ssl.mode:
+          Fn::If: [RequireSourceTls, required, Ref: AWS::NoValue]
         database.server.id:
           Fn::Sub: "${SourceDbServerId}"
         topic.prefix:
@@ -2206,6 +2222,8 @@ Resources:
           Fn::Join: ["", ["${secretsManager:", Ref: SourceSecretName, ":username}"]]
         database.password:
           Fn::Join: ["", ["${secretsManager:", Ref: SourceSecretName, ":password}"]]
+        database.sslmode:
+          Fn::If: [RequireSourceTls, require, Ref: AWS::NoValue]
         # PostgreSQL captures a single database (unlike MySQL's server-wide capture).
         database.dbname:
           Ref: PgDatabaseName

@@ -67,6 +67,10 @@ load_dotenv(os.path.join(_PROJECT_ROOT, ".env"))
 
 def _source_conn():
     import pymysql
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from _common import pymysql_tls_kwargs
+
     return pymysql.connect(
         host=os.environ["DB_HOST"],
         port=int(os.environ.get("DB_PORT", "3306")),
@@ -75,6 +79,7 @@ def _source_conn():
         database=os.environ.get("DB_NAME", "customers_sample"),
         autocommit=True,
         charset="utf8mb4",
+        **pymysql_tls_kwargs(os.environ.get("DB_REQUIRE_TLS", "")),
     )
 
 

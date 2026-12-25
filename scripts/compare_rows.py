@@ -42,7 +42,8 @@ import pymysql
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _common import (  # noqa: E402
-    compare_verdict, count_result, load_dotenv, log, validate_identifier,
+    compare_verdict, count_result, load_dotenv, log, pymysql_tls_kwargs,
+    validate_identifier,
 )
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -106,6 +107,7 @@ def source_connect():
     return pymysql.connect(
         host=HOST, port=PORT, user=USER, password=pw,
         connect_timeout=15, read_timeout=60, charset="utf8mb4", autocommit=True,
+        **pymysql_tls_kwargs(_cfg("DB_REQUIRE_TLS")),
     )
 
 

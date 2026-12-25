@@ -436,6 +436,12 @@ class MySQLSourceDialect(SourceDialect):
     def system_schemas(self) -> frozenset[str]:
         return MYSQL_SYSTEM_SCHEMAS
 
+    @property
+    def require_tls_query(self) -> dict[str, str]:
+        # SQLAlchemy turns this into PyMySQL's ``ssl={"check_hostname": False}``: any
+        # non-empty ``ssl`` requires TLS, and one without a CA verifies no certificate.
+        return {"ssl_check_hostname": "false"}
+
     def engine_kwargs(
         self, *, read_timeout_seconds: Optional[int] = None
     ) -> dict[str, object]:

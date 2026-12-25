@@ -166,6 +166,7 @@ def build_source_config(
     database: Optional[str] = None,
     username: Optional[str] = None,
     source_type: SourceType = SourceType.MYSQL,
+    require_tls: bool = False,
 ) -> SourceConnectionConfig:
     """Build and validate a :class:`SourceConnectionConfig` from form input.
 
@@ -183,6 +184,7 @@ def build_source_config(
         database=(database or "").strip() or None,
         username=username or None,
         source_type=source_type,
+        require_tls=require_tls,
     )
 
 
@@ -904,6 +906,19 @@ def build_connect_page(
                 value=src_port or dialect_for(_engine["type"]).default_port,
                 format="%d",
             ).classes("w-full")
+            source_require_tls = ui.switch(
+                "Require TLS",
+                # A restored source has no password yet and must be tested again, so
+                # DB_REQUIRE_TLS applies to it; a choice tested in this session wins.
+                value=(_sc is not None and _sc.require_tls)
+                or (state.source_password is None and d.source_require_tls),
+            )
+            inline_hint(
+                ui,
+                "On: connect only over TLS. Off: use TLS when the source offers it, otherwise "
+                "connect unencrypted. The server certificate is not verified. CDC uses this "
+                "setting from the next Start CDC: if CDC is running, Stop CDC first.",
+            )
             # The "optional / scope" guidance lives on the field itself (Quasar
             # ``hint``) so it reads as part of the Database input, not as a separate
             # gray line below it. The hint is engine-aware (see _db_field_hint).
@@ -1030,6 +1045,7 @@ def build_connect_page(
             for _source_input in (
                 source_host,
                 source_port,
+                source_require_tls,
                 source_database,
                 source_username,
                 source_password,
@@ -1093,6 +1109,7 @@ def build_connect_page(
                         database=(source_database.value or "").strip(),
                         username=username_value,
                         source_type=_engine["type"],
+                        require_tls=bool(source_require_tls.value),
                     )
                 except (ValueError, TypeError):
                     fail_source("Please check the source connection fields.")

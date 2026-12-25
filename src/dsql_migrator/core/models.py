@@ -69,6 +69,14 @@ class SourceConnectionConfig(BaseModel):
         ),
     )
     username: Optional[str] = Field(default=None, description="Non-secret username.")
+    # Left OUT of the payload while False, so an older build (extra="forbid") still loads it.
+    require_tls: bool = Field(
+        default=False,
+        description=(
+            "Refuse an unencrypted source connection. False: TLS when the server offers it."
+        ),
+        exclude_if=lambda v: not v,
+    )
 
 
 class ConnectionResult(BaseModel):

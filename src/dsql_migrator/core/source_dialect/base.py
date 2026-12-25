@@ -231,6 +231,12 @@ class SourceDialect(ABC):
         """
         return None
 
+    @property
+    @abstractmethod
+    def require_tls_query(self) -> dict[str, str]:
+        """URL query that makes the driver refuse an unencrypted connection (encrypt only:
+        no certificate check, since the tool ships no CA)."""
+
     @abstractmethod
     def engine_kwargs(
         self, *, read_timeout_seconds: Optional[int] = None

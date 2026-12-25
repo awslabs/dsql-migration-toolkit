@@ -1677,6 +1677,12 @@ class PostgresSourceDialect(SourceDialect):
         # Engine-internal schemas never part of a user's migratable inventory.
         return frozenset({"pg_catalog", "information_schema", "pg_toast"})
 
+    @property
+    def require_tls_query(self) -> dict[str, str]:
+        # Outranks PGSSLMODE. libpq also checks the certificate if ~/.postgresql/root.crt
+        # exists (its own rule for ``require``): stricter, so left alone.
+        return {"sslmode": "require"}
+
     def engine_kwargs(
         self, *, read_timeout_seconds: Optional[int] = None
     ) -> dict[str, object]:
