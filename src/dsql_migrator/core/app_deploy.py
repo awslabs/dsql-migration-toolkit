@@ -2074,6 +2074,8 @@ def _apply(
         )
         if item.get("ResourceChange")
     ]
+    if not job.fargate:
+        changes = _host_restarts_only(changes)
     risky = _show_changes(ask, changes)
     _say_what_the_host_runs(job, values, changes)
     if job.previous is not None and changes:
@@ -2117,6 +2119,43 @@ def _apply(
     ask.say("")
     ask.say("Applying. This takes a few minutes.")
     return stack_id, seen
+
+
+# CloudFormation says "Conditional" for these two: they replace an instance-store host and only
+# restart an EBS-backed one, which every Amazon Linux 2023 host is (tried on AWS: a new
+# InstanceType kept the host and its state volume).
+_RESTART_ONLY = frozenset({"InstanceType", "UserData"})
+
+
+def _host_restarts_only(changes: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """``changes``, with "Conditional" cleared on the host when nothing but
+    :data:`_RESTART_ONLY` causes it, and on what may be replaced only because the host may."""
+
+    def causes(change: Mapping[str, Any]) -> list[tuple[str, str]]:
+        return [
+            (str((d.get("Target") or {}).get("Name")), str(d.get("CausingEntity") or ""))
+            for d in change.get("Details") or ()
+            if (d.get("Target") or {}).get("RequiresRecreation") != "Never"
+        ]
+
+    hosts = {
+        str(c.get("LogicalResourceId"))
+        for c in changes
+        if c.get("ResourceType") == "AWS::EC2::Instance"
+        and c.get("Replacement") == "Conditional"
+        and causes(c)
+        and all(name in _RESTART_ONLY for name, _ in causes(c))
+    }
+
+    def settled(change: Mapping[str, Any]) -> bool:
+        if change.get("Replacement") != "Conditional":
+            return False
+        if change.get("LogicalResourceId") in hosts:
+            return True
+        because = causes(change)
+        return bool(because) and all(by.split(".")[0] in hosts for _, by in because)
+
+    return [{**c, "Replacement": "False"} if settled(c) else c for c in changes]
 
 
 def _say_what_the_host_runs(

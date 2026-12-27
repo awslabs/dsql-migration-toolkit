@@ -13,6 +13,7 @@ This release fixes Start CDC on a single EC2 host, and the region that the `depl
 
 - **Start CDC no longer fails while it creates the Kafka topics.** This could happen on a single EC2 host and with a PostgreSQL source, most likely with many tables. Amazon MSK slows such requests down, and the tool took that for a connection failure. It now waits and goes on.
 - **The three commands now use `AWS_REGION`,** as the AWS CLI does. They ignored it, so `status` and `destroy` could answer that the stack does not exist. `--region` and the cluster's own region still come first.
+- **An update that only restarts a single EC2 host is no longer reported as replacing it,** such as `--set InstanceType=t3.xlarge`. With `--yes` it was refused.
 
 ### Upgrade notes
 

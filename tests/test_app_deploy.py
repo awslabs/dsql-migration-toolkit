@@ -1713,6 +1713,46 @@ def test_an_update_that_may_replace_the_host_says_what_happens_then(aws: FakeAws
     assert "first boot only" in before and "4 minutes" not in ask.text
 
 
+def _detail(name: str, needs: str, by: str = "") -> dict:
+    return {"Target": {"Attribute": "Properties", "Name": name, "RequiresRecreation": needs},
+            **({"CausingEntity": by} if by else {})}
+
+
+def _host_update(*details: dict) -> list:
+    host = _change("Modify", "AppHost", "AWS::EC2::Instance", "Conditional")
+    attachment = _change("Modify", "StateVolumeAttachment", "AWS::EC2::VolumeAttachment",
+                         "Conditional")
+    for change, rows in ((host, details), (attachment, [_detail("InstanceId", "Always", "AppHost")])):
+        change.get("ResourceChange", change)["Details"] = list(rows)
+    return [host, attachment]
+
+
+@pytest.mark.parametrize("name", ["InstanceType", "UserData"])
+def test_an_update_that_only_restarts_the_host_is_applied(aws: FakeAws, name: str) -> None:
+    # FAILS WITHOUT THE FIX: the guide's own example (--set InstanceType=...) warned that the
+    # update may fail, and --yes refused it. On AWS the host restarted and kept its volume.
+    _host(aws)
+    aws.changes = _host_update(_detail(name, "Conditionally"), _detail("Tags", "Never"))
+    ask = Person()
+    _deploy(aws, ask, target="ec2", yes=True)
+    assert "execute_change_set" in aws.names()
+    assert "MAY BE REPLACED" not in ask.text and "may replace" not in ask.text
+    assert "The update can restart the app" in ask.text
+
+
+@pytest.mark.parametrize("details", [
+    (_detail("InstanceType", "Conditionally"), _detail("SecurityGroupIds", "Conditionally")),
+    (_detail("InstanceType", "Conditionally"), _detail("ImageId", "Always")),
+    (),
+])
+def test_any_other_cause_still_stops_the_update(aws: FakeAws, details: tuple) -> None:
+    _host(aws)
+    aws.changes = _host_update(*details)
+    with pytest.raises(DeployError, match="would replace or remove AppHost"):
+        _deploy(aws, Person(), target="ec2", yes=True)
+    assert "execute_change_set" not in aws.names()
+
+
 def test_a_missing_target_is_named_before_an_unknown_parameter(aws: FakeAws) -> None:
     _host(aws)
     with pytest.raises(UsageError, match="single EC2 host.*Add --target ec2"):
