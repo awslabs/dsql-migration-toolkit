@@ -247,7 +247,7 @@ loosely in order.
 The tool moves each identity past the loaded ids after a complete Full Load, and again at cut over.
 The application's first insert after cut over then cannot collide
 ([§3.4](03-full-load.md#34-batched-idempotent-bounded-parallel-load),
-[§10.3](10-conclusion.md#103-the-cut-over-switching-your-application-to-dsql)).
+[§10.4](10-cut-over.md#move-the-sequences)).
 
 **On a MySQL source**, three insert habits no longer work as they did. Change them in the
 application:
@@ -290,7 +290,7 @@ Each table's keys appear in a read-only pane,
 - **Full load only**: after the load finishes, use the explicit **Apply foreign keys** action on the
   Data Migration step. The load does not apply them for you.
 - **CDC**: apply them on the Cut over step, after the final drain and before you repoint the
-  application ([§10.3](10-conclusion.md#103-the-cut-over-switching-your-application-to-dsql)). You
+  application ([§10.4](10-cut-over.md#apply-foreign-keys)). You
   can safely run this again.
 
 **Added first, validated after.** The tool adds each key as `NOT VALID`, the only form Aurora DSQL
@@ -346,7 +346,7 @@ following:
 
 On a MySQL source with CDC, **I've cut over to DSQL** waits until the following keys are validated, or until you choose to
 cut over without that check
-([§10.3](10-conclusion.md#103-the-cut-over-switching-your-application-to-dsql)):
+([§10.4](10-cut-over.md#apply-foreign-keys)):
 
 - A key with a cascading action, as described above.
 - A key on a text column that MySQL matches more loosely than Aurora DSQL does. Such a column has a
@@ -932,7 +932,7 @@ user is one of the following:
 | Finding | What to do |
 |---|---|
 | A `serial` or identity column that is not the key (`NON_KEY_SEQUENCE`) | Nothing generates its value on the target. Have the application supply the value, or keep the generator. See after this table. |
-| A sequence no column owns (`PG_STANDALONE_SEQUENCE`) | Create it before cut over with the finding's statement. At cut over, move it past the source's last value: the tool does not sync it ([§10.3](10-conclusion.md#103-the-cut-over-switching-your-application-to-dsql)). |
+| A sequence no column owns (`PG_STANDALONE_SEQUENCE`) | Create it before cut over with the finding's statement. At cut over, move it past the source's last value: the tool does not sync it ([§10.4](10-cut-over.md#move-the-sequences)). |
 | A domain column (`PG_UNSUPPORTED_TYPE`) | Create each domain on Aurora DSQL before you apply, or change the column to its base type ([Domains](#domains)). |
 | Rules Aurora DSQL cannot enforce as declared (`PG_EXCLUSION_CONSTRAINT`, `PG_TEMPORAL_KEY`, `PG_FK_PERIOD`) | An `EXCLUDE` constraint, a `WITHOUT OVERLAPS` key and a `FOREIGN KEY … PERIOD` are not enforced after cut over. Enforce the rule in the application, or change the design. |
 | A `DEFERRABLE` primary or unique key (`PG_DEFERRABLE_KEY`) | Aurora DSQL checks the key at once and cannot defer the check. With CDC, a primary key can need a change on the source. See after this table. |

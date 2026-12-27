@@ -3136,7 +3136,8 @@ def test_the_manual_triage_files_oversized_lob_under_manual_not_unsupported() ->
     sizes first, but ch02 "How to use the report" step 1 (UNSUPPORTED: "these block a
     clean migration") said to "exclude or split oversized LOB columns" -- with MySQL JSON
     now flagged, that told a reader with ordinary small JSON columns to exclude them (they
-    would migrate as NULL). ch10 §10.2 listed "oversized LOBs" as UNSUPPORTED too. The
+    would migrate as NULL). The end-to-end flow listed "oversized LOBs" as UNSUPPORTED too
+    (its examples are now in chapter 0, "Your schema"). The
     three languages must file it under MANUAL, with the size check first."""
     import re
     from pathlib import Path
@@ -3161,11 +3162,11 @@ def test_the_manual_triage_files_oversized_lob_under_manual_not_unsupported() ->
         steps[2] += steps[3]  # the size check is the step after it
         assert "LOB" in steps[2] and "OVERSIZED_LOB" in steps[2], (lang, steps[2])
         assert "Check sizes" in steps[2], (lang, steps[2])
-        ch10 = (root / lang / "10-conclusion.md").read_text(encoding="utf-8")
-        m = re.search(r"\*\*(?:UNSUPPORTED|Unsupported)\*\*\s*(?:item|項目|항목)\s*[（(]([^)）]*)[)）]", ch10)
+        ch00 = (root / lang / "00-before-you-begin.md").read_text(encoding="utf-8")
+        m = re.search(r"\*\*(?:UNSUPPORTED|Unsupported)\*\*\s*(?:item|項目|항목)\s*[（(]([^)）]*)[)）]", ch00)
         assert m, lang
         assert "LOB" not in m.group(1), (lang, m.group(1))
-        m = re.search(r"\*\*(?:MANUAL|Review needed)\*\*\s*(?:item|項目|항목)\s*[（(]([^)）]*)[)）]", ch10)
+        m = re.search(r"\*\*(?:MANUAL|Review needed)\*\*\s*(?:item|項目|항목)\s*[（(]([^)）]*)[)）]", ch00)
         assert m and "LOB/JSON" in m.group(1).replace("LOB·JSON", "LOB/JSON"), lang
 
 

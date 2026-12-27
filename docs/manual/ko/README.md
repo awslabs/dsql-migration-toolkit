@@ -39,13 +39,13 @@ over까지 안내합니다. 이 매뉴얼은 마이그레이션을 실행하는 
 
 | 장 | 내용 |
 |---|---|
-| [0. 시작하기 전에](00-before-you-begin.md) | 가장 먼저 읽을 체크리스트 |
+| [0. 시작하기 전에](00-before-you-begin.md) | 가장 먼저 읽을 체크리스트와 마이그레이션 유형을 고르는 방법 |
 | [1. 설정](01-setup.md) | 도구를 실행하고, 소스와 타깃에 연결하고, CDC를 위해 소스를 준비하기 |
 | [2. Evaluation과 Schema Conversion](02-evaluation-and-schema-conversion.md) | 리포트를 읽고, 스키마를 변환하고, 데이터 타입과 항목을 찾아보기 |
 | [3. Full Load](03-full-load.md) | 행을 복사하고, 다시 적재하고, 적재되지 않은 행을 해결하기 |
 | [4. CDC와 DSQL 제약](04-cdc-and-dsql-constraints.md) | CDC를 시작하고, 지켜보고, 멈추기. dead letter와 소스 스키마 변경에 대처하기 |
 | [5. Validation](05-validation.md) | 양쪽을 비교하고, 판정을 읽고, 불일치를 복구하기 |
-| [10. 결론](10-conclusion.md) | 마이그레이션 유형을 고르고, cut over와 롤백 순서를 따라 하기 |
+| [10. Cut over](10-cut-over.md) | 준비하고, 애플리케이션을 전환하고, 롤백하기 |
 
 **필요할 때 찾아보기**
 

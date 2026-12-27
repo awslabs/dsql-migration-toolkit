@@ -1526,13 +1526,13 @@ def test_the_manual_names_pad_space_keys() -> None:
     needles = {
         ("en", "02-evaluation-and-schema-conversion.md"): (
             "PAD SPACE", "`utf8mb4_bin`"),
-        ("en", "10-conclusion.md"): ("PAD SPACE",),
+        ("en", "10-cut-over.md"): ("PAD SPACE",),
         ("ko", "02-evaluation-and-schema-conversion.md"): (
             "PAD SPACE", "`utf8mb4_bin`"),
-        ("ko", "10-conclusion.md"): ("PAD SPACE",),
+        ("ko", "10-cut-over.md"): ("PAD SPACE",),
         ("ja", "02-evaluation-and-schema-conversion.md"): (
             "PAD SPACE", "`utf8mb4_bin`"),
-        ("ja", "10-conclusion.md"): ("PAD SPACE",),
+        ("ja", "10-cut-over.md"): ("PAD SPACE",),
     }
     for (lang, name), phrases in needles.items():
         flat = " ".join((manual / lang / name).read_text(encoding="utf-8").split())
@@ -1554,7 +1554,7 @@ def test_the_manual_says_finish_waits_for_the_pass_keys_in_two_holds() -> None:
                "**Cut over without this check**"),
     }
     for lang, phrases in needles.items():
-        flat = " ".join((manual / lang / "10-conclusion.md").read_text(encoding="utf-8").split())
+        flat = " ".join((manual / lang / "10-cut-over.md").read_text(encoding="utf-8").split())
         for phrase in phrases:
             assert phrase in flat, (lang, phrase)
 

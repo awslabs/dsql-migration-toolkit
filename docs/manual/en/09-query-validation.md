@@ -367,11 +367,11 @@ continues as the general chat.
 ## 9.6 Where to go next
 
 - To load data faster: [Chapter 7 — Performance and tuning](07-performance-and-tuning.md).
-- To finish the migration and cut over: [Chapter 10 — Conclusion](10-conclusion.md).
+- To finish the migration and cut over: [Chapter 10 — Cut over](10-cut-over.md).
 - For common questions: [Chapter 11 — Customer FAQ](11-customer-faq.md).
 
 ---
 
 | ← Previous | Next → |
 | :--- | ---: |
-| [8. Testing and verification](08-testing-and-verification.md) | [10. Conclusion](10-conclusion.md) |
+| [8. Testing and verification](08-testing-and-verification.md) | [10. Cut over](10-cut-over.md) |

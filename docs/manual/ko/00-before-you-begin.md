@@ -11,7 +11,7 @@ _언어: [English](../en/00-before-you-begin.md) | **한국어** | [日本語](.
 
 - [소스, 타깃, 접근 권한](#소스-타깃-접근-권한)
 - [스키마](#스키마)
-- [CDC가 필요한가?](#cdc가-필요한가)
+- [마이그레이션 유형 선택하기](#마이그레이션-유형-선택하기)
 - [CDC를 쓴다면](#cdc를-쓴다면)
 - [도구 실행](#도구-실행)
 
@@ -47,8 +47,13 @@ _언어: [English](../en/00-before-you-begin.md) | **한국어** | [日本語](.
 ## 스키마
 
 아래 항목을 스키마에서 직접 찾을 필요는 없습니다. **Evaluation**이 객체마다 **Automatic**, **Review needed**,
-**Unsupported** 중 하나로 분류하고 할 일을 알려 줍니다. 데이터를 적재하기 전에 **Unsupported** 항목을 모두
-해결하고, **Review needed** 항목을 어떻게 할지 모두 결정하세요([2장](02-evaluation-and-schema-conversion.md)).
+**Unsupported** 중 하나로 분류하고 할 일을 알려 줍니다. 데이터를 적재하기 전에 다음을
+하세요([2장](02-evaluation-and-schema-conversion.md)).
+
+- 모든 **Unsupported** 항목(예: 기본 키가 없는 테이블)을 해결합니다.
+- 모든 **Review needed** 항목(예: 트리거, 공간 컬럼, 큰 LOB/JSON 컬럼)을 어떻게 할지 결정합니다.
+
+다음도 확인하세요.
 
 - [ ] **모든 테이블에 기본 키가 있습니다.** 컬럼이 하나여도, 여러 개여도 됩니다. 이것은 도구의 요구
       사항입니다. Aurora DSQL 자체는 기본 키 없는 테이블도 만들 수 있지만, Full Load가 그런 테이블을
@@ -91,15 +96,33 @@ _언어: [English](../en/00-before-you-begin.md) | **한국어** | [日本語](.
       사용자가 모든 행을 읽을 수 없으면 Full Load와 Validation이 멈춥니다.
       → [2장](02-evaluation-and-schema-conversion.md)
 
-## CDC가 필요한가?
+## 마이그레이션 유형 선택하기
 
-- [ ] **마이그레이션 유형을 정했습니다.** 적재와 검증이 끝날 때까지 애플리케이션이 쓰기를 멈출 수 있다면 Full
-      Load만으로 충분합니다. 잠깐만 멈출 수 있다면 CDC를 쓰세요.
-      → [§10.1](10-conclusion.md#101-어떤-경로가-필요한가)
+- [ ] **마이그레이션 유형을 정했습니다.** 적재와 검증이 끝날 때까지 애플리케이션이 쓰기를 멈출 수 있다면
+      **Full load only**를 쓰세요. 더 단순하고 비용도 적게 듭니다. 쓰기를 잠깐만 멈출 수 있다면 CDC를 쓰세요.
+
+다음 표에서 마이그레이션 유형을 비교합니다.
+
+| 마이그레이션 유형 | 이럴 때 사용 | 쓰기를 멈추는 시간 | 추가 인프라 |
+|---|---|---|---|
+| **Full load only** | 점검 시간을 확보할 수 있을 때 | 적재와 검증 전체 | 없음 |
+| **Full load + CDC** | 데이터베이스가 크거나, 애플리케이션을 잠깐만 멈출 수 있을 때 | 마지막 변경 반영, 최종 확인, 전환 | Amazon MSK, MSK Connect, 필요하면 NAT 게이트웨이 |
+| **CDC only** | 타깃에 이미 데이터가 적재되어 있고, CDC를 시작하거나 재개해야 할 때 | Full load + CDC와 같음 | Full load + CDC와 같음 |
 
 > [!WARNING]
-> CDC는 인프라를 삭제할 때까지 비용이 듭니다. Amazon MSK와 MSK Connect를 만들고, 필요하면 NAT 게이트웨이도
-> 만듭니다.
+> CDC 인프라는 삭제할 때까지 비용이 듭니다.
+
+- [ ] **적재하기 전에 유형을 정했습니다.** CDC가 필요할 수도 있다면 처음부터 **Full load + CDC**를
+      선택하세요.
+
+Full load only로 실행한 뒤에도 CDC를 시작할 수 있지만, 다음과 같은 대가가 있습니다.
+
+- **PostgreSQL:** 새 CDC 스택에서는 CDC가 선택한 모든 테이블을 처음부터 다시 복사합니다.
+- **MySQL:** CDC는 Full Load가 기록한 지점에서 시작합니다. `gtid_mode`가 `ON`이 아니면 이 지점이 정확하지
+  않습니다. CDC 스택이 이미 스트리밍한 적이 있다면 스택을 삭제하고 다시 배포해야 합니다.
+
+순서는 [Full load only 실행 후에 CDC 시작하기](04-cdc-and-dsql-constraints.md#full-load-only-실행-후에-cdc-시작하기)를
+보세요.
 
 ## CDC를 쓴다면
 
@@ -122,12 +145,12 @@ PostgreSQL의 `REPLICA IDENTITY`는 `FULL`로 설정하면 어떤 테이블에�
 
 - [ ] **마이그레이션하는 동안 팀에서 스키마를 바꾸지 않습니다.** **CDC는 스키마가 아니라 데이터를
       복제합니다.** 그래도 소스 테이블이 바뀌었다면 Aurora DSQL에도 같은 변경을 직접 적용하세요.
-      - 컬럼이 추가되거나 이름이 바뀌었다면 **Fix target schema…** 버튼을 쓰세요.
-      - 컬럼이 이제 NULL을 허용한다면 `ALTER TABLE … ALTER COLUMN … DROP NOT NULL`을 실행하세요.
-      - 타입이나 키가 바뀌었다면 CDC를 멈추고 테이블을 다시 만드세요.
+  - 컬럼이 추가되거나 이름이 바뀌었다면 **Fix target schema…** 버튼을 쓰세요.
+  - 컬럼이 이제 NULL을 허용한다면 `ALTER TABLE … ALTER COLUMN … DROP NOT NULL`을 실행하세요.
+  - 타입이나 키가 바뀌었다면 CDC를 멈추고 테이블을 다시 만드세요.
 
-      오류가 나지 않는 변경도 있으므로, 그 뒤에 Validation을 실행하세요.
-      → [§4.2](04-cdc-and-dsql-constraints.md#42-cdc는-스키마가-아니라-데이터를-복제--중요)
+  오류가 나지 않는 변경도 있으므로, 그 뒤에 Validation을 실행하세요.
+  → [§4.2](04-cdc-and-dsql-constraints.md#42-cdc는-스키마가-아니라-데이터를-복제--중요)
 
 ## 도구 실행
 

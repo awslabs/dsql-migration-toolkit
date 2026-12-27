@@ -286,11 +286,11 @@ AI DBA は、次の内容を調べられます。
 ## 9.6 次に読む章
 
 - データのロードを速くするには: [第 7 章 — パフォーマンスとチューニング](07-performance-and-tuning.md)
-- 移行を完了して切り替えるには: [第 10 章 — まとめ](10-conclusion.md)
+- 移行を完了して切り替えるには: [第 10 章 — 切り替え (Cut over)](10-cut-over.md)
 - よくある質問: [第 11 章 — お客様向け FAQ](11-customer-faq.md)
 
 ---
 
 | ← 前へ | 次へ → |
 | :--- | ---: |
-| [8. テストと検証](08-testing-and-verification.md) | [10. まとめ](10-conclusion.md) |
+| [8. テストと検証](08-testing-and-verification.md) | [10. 切り替え (Cut over)](10-cut-over.md) |

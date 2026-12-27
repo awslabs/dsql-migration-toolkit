@@ -1,89 +1,33 @@
-# 10. Conclusion
+# 10. Cut over
 
-[User Manual](README.md) › 10. Conclusion
+[User Manual](README.md) › 10. Cut over
 
-_Language: **English** | [한국어](../ko/10-conclusion.md) | [日本語](../ja/10-conclusion.md)_
-
-Use this chapter to choose a migration type, to see the whole migration on one page, and to follow
-the steps on the day you switch your application to Aurora DSQL.
-
-**Topics**
-
-- [10.1 Which path do I need?](#101-which-path-do-i-need)
-- [10.2 A recommended end-to-end flow](#102-a-recommended-end-to-end-flow)
-- [10.3 The cut-over: switching your application to DSQL](#103-the-cut-over-switching-your-application-to-dsql)
-- [10.4 Principles the tool follows (so you can trust the verdicts)](#104-principles-the-tool-follows-so-you-can-trust-the-verdicts)
-- [10.5 Where to go next](#105-where-to-go-next)
-
-## 10.1 Which path do I need?
-
-If your application can stop writing for the whole load and validation, use **Full load only**. It is
-simpler and cheaper. Use CDC only when writes can stop just briefly. The following table compares the
-migration types.
-
-| Migration type | Use it when | Writes stop for | Extra infrastructure |
-|---|---|---|---|
-| **Full load only** | A maintenance window is acceptable. | The whole load and validation | None |
-| **Full load + CDC** | The database is large, or the application can stop only briefly. | The last changes, the final checks and the switch | Amazon MSK and MSK Connect, billed until you delete them |
-| **CDC only** | The target is already loaded, and you need to start or resume CDC. | As for Full load + CDC | As for Full load + CDC |
-
-**Choose before the load.** If you might need CDC, choose **Full load + CDC** from the start. You can
-start CDC after a Full load only run, but with these costs:
-
-- **PostgreSQL:** on a new CDC stack, CDC first copies every selected table again.
-- **MySQL:** CDC starts from the point that the Full Load recorded. That point is not exact unless
-  `gtid_mode` is `ON`. If the CDC stack has already streamed, you must delete it and deploy it again.
-
-For the steps, see
-[Start CDC after a Full load only run](04-cdc-and-dsql-constraints.md#start-cdc-after-a-full-load-only-run).
-
-## 10.2 A recommended end-to-end flow
-
-1. **Connect.** Enter the source and the Aurora DSQL cluster ([§1.5](01-setup.md#15-connect-to-your-source-and-target)).
-2. **Evaluation.** Read the report before you load anything
-   ([§2.1](02-evaluation-and-schema-conversion.md#21-evaluation--the-compatibility-assessment)).
-   - Resolve every **Unsupported** item (for example, a table without a primary key).
-   - Decide every **Review needed** item (for example, a trigger, a spatial column, or a large LOB/JSON column).
-   - For CDC from MySQL, look for foreign keys with a cascade. CDC does not see the rows that a
-     cascade changes, so it can leave orphan rows on Aurora DSQL.
-3. **Schema Conversion.** Review the converted definitions and apply them
-   ([§2.2](02-evaluation-and-schema-conversion.md#22-schema-conversion--generate-and-apply-the-dsql-ddl)).
-4. **Data Migration.**
-   1. Choose the migration type and run the prerequisite checks.
-   2. For CDC, deploy the CDC infrastructure now. It usually takes about 5 minutes, but allow 20. The Full Load
-      can run at the same time.
-   3. Run the **Full Load**, then read the list of quarantined rows. These are rows that Aurora DSQL
-      refused ([Chapter 3](03-full-load.md)).
-   4. For CDC, choose **Start CDC** and wait until the target catches up
-      ([Chapter 4](04-cdc-and-dsql-constraints.md)).
-5. **Validation.** Compare the two sides with **Row count + checksum**. Investigate each difference,
-   until the verdict is a match or only rows that the load reported are missing
-   ([Chapter 5](05-validation.md)).
-6. **Cut over.** Follow the steps in the next section.
-
-## 10.3 The cut-over: switching your application to DSQL
+_Language: **English** | [한국어](../ko/10-cut-over.md) | [日本語](../ja/10-cut-over.md)_
 
 The cut over is the moment when your application stops using the source and starts using Aurora DSQL.
 The tool shows the steps on the **Cut over** screen, but you switch the application yourself.
 
-The screen shows the steps only when Validation is a match, or when every difference is a row that the
-load reported and you accept that gap. For a CDC migration, the checks for
-[dead letters](05-validation.md#55-cdc-dead-letters-and-cut-over),
-[re-keyed PostgreSQL tables](05-validation.md#56-re-keyed-postgresql-tables-and-cut-over) and
-[source schema changes](05-validation.md#57-source-schema-changes-and-cut-over) must also be clear.
+Prepare with [§10.1](#101-before-the-cut-over-day) some days before. On the day, follow one procedure:
 
-This section has the following parts:
+- [§10.2](#102-cut-over-after-a-full-load-only-run) if you used **Full load only**.
+- [§10.3](#103-cut-over-with-cdc) if CDC is running.
 
-- [Before the cut-over day](#before-the-cut-over-day)
-- [Full load only (a short maintenance freeze)](#full-load-only-a-short-maintenance-freeze)
-- [Full load + CDC (near-zero-downtime)](#full-load--cdc-near-zero-downtime)
-- [Prepare Aurora DSQL before you repoint](#prepare-aurora-dsql-before-you-repoint): the details of
-  one step in both procedures
-- [Rollback anchor](#rollback-anchor)
+One step in both procedures sends you to [§10.4](#104-prepare-aurora-dsql-before-you-repoint) for its
+details.
 
-### Before the cut-over day
+**Topics**
 
-- **Decide when you would roll back**, and who decides it. See [Rollback anchor](#rollback-anchor).
+- [10.1 Before the cut-over day](#101-before-the-cut-over-day)
+- [10.2 Cut over after a Full load only run](#102-cut-over-after-a-full-load-only-run)
+- [10.3 Cut over with CDC](#103-cut-over-with-cdc)
+- [10.4 Prepare Aurora DSQL before you repoint](#104-prepare-aurora-dsql-before-you-repoint)
+- [10.5 Roll back](#105-roll-back)
+
+## 10.1 Before the cut-over day
+
+Complete the following preparations before the day that you switch the application:
+
+- **Decide when you would roll back**, and who decides it. See [§10.5](#105-roll-back).
 - **Turn on point-in-time recovery** for the Aurora DSQL cluster. It is off by default.
 - **If you want to return to Aurora or RDS with the new data**, set up dsql-fallback-replicator days
   ahead. See
@@ -92,7 +36,18 @@ This section has the following parts:
 - **Test the application against Aurora DSQL**: the IAM-token sign-in, and a retry when a
   transaction fails with `40001`.
 
-### Full load only (a short maintenance freeze)
+### When the Cut over screen shows the steps
+
+The **Cut over** screen shows the steps only when Validation is a match, or when every difference is a row that the
+load reported and you accept that gap. For a CDC migration, the following checks must also be clear:
+
+- [Dead letters](05-validation.md#55-cdc-dead-letters-and-cut-over)
+- [Re-keyed PostgreSQL tables](05-validation.md#56-re-keyed-postgresql-tables-and-cut-over)
+- [Source schema changes](05-validation.md#57-source-schema-changes-and-cut-over)
+
+## 10.2 Cut over after a Full load only run
+
+Writes stop from the first step until the application runs on Aurora DSQL.
 
 **To cut over after a Full Load**
 
@@ -103,12 +58,17 @@ This section has the following parts:
    dialog lists the triggers with their `CREATE TRIGGER`.
 3. **Validate** with **Row count + checksum**. Continue only on a match.
 4. **Prepare Aurora DSQL.** Complete the items that the **Cut over** screen lists
-   ([details](#prepare-aurora-dsql-before-you-repoint)).
-5. **Point the application at the Aurora DSQL endpoint.** Test the most important reads and writes.
-6. **End the maintenance mode.** The application now runs on Aurora DSQL. Keep the source read-only.
-7. Choose **I've cut over to DSQL**.
+   ([§10.4](#104-prepare-aurora-dsql-before-you-repoint)).
+5. **If you use dsql-fallback-replicator**, create its clone now
+   ([§10.5](#return-with-the-data-written-in-aurora-dsql)).
+6. **Point the application at the Aurora DSQL endpoint.** Test the most important reads and writes.
+7. **End the maintenance mode.** The application now runs on Aurora DSQL. Keep the source read-only.
+8. Choose **I've cut over to DSQL**.
 
-### Full load + CDC (near-zero-downtime)
+## 10.3 Cut over with CDC
+
+CDC keeps Aurora DSQL up to date while the application still writes to the source. Writes stop only
+from step 2 until the application runs on Aurora DSQL.
 
 **To cut over with CDC**
 
@@ -119,23 +79,25 @@ This section has the following parts:
    minute or two to show it.
 4. **Validate again.** Continue only on a match. The tool compares tables with dead letters by
    checksum automatically.
-5. **Prepare Aurora DSQL.** Complete the items that the **Cut over** screen lists
-   ([details](#prepare-aurora-dsql-before-you-repoint)). First select *I have frozen source writes,
-   both CDC connectors are RUNNING, and CDC has drained to zero lag*, if it is shown. The tool does
-   not check this for you.
-6. **Point the application at the Aurora DSQL endpoint.** Test the most important reads and writes.
-   If you use dsql-fallback-replicator, choose **Stop CDC** and create its clone before this step.
-7. Choose **I've cut over to DSQL**.
-8. **Delete the CDC infrastructure last**, when you are confident. Choose **Start over** at the top
-   right, then **Delete all CDC infrastructure**. This ends replication and stops the MSK, MSK Connect
-   and NAT gateway charges. You also need it before a new migration can deploy CDC.
+5. **Prepare Aurora DSQL.** First select *I have frozen source writes, both CDC connectors are RUNNING,
+   and CDC has drained to zero lag*, if it is shown. The tool does not check this for you. Then
+   complete the items that the **Cut over** screen lists
+   ([§10.4](#104-prepare-aurora-dsql-before-you-repoint)).
+6. **If you use dsql-fallback-replicator**, choose **Stop CDC**, then create its clone
+   ([§10.5](#return-with-the-data-written-in-aurora-dsql)).
+7. **Point the application at the Aurora DSQL endpoint.** Test the most important reads and writes.
+8. **End the maintenance mode.** The application now runs on Aurora DSQL. Keep the source read-only.
+9. Choose **I've cut over to DSQL**.
+10. **Delete the CDC infrastructure last**, when you are confident. Choose **Start over** at the top
+    right, then **Delete all CDC infrastructure**. This ends replication and stops the MSK, MSK Connect
+    and NAT gateway charges. You also need it before a new migration can deploy CDC.
 
-### Prepare Aurora DSQL before you repoint
+## 10.4 Prepare Aurora DSQL before you repoint
 
 The **Cut over** screen lists only the items that apply to your migration. Do them after the last load
 or the final drain, and before you point the application at Aurora DSQL.
 
-#### Apply foreign keys
+### Apply foreign keys
 
 Choose **Apply foreign keys**. It takes seconds, and you can run it again. Each key refuses new writes
 that break it from then on. Aurora DSQL then checks the loaded rows in the background. If that check
@@ -154,7 +116,7 @@ For a CDC migration, also note the following:
   on a text column with a case-insensitive or PAD SPACE collation. To continue without this check,
   choose **Cut over without this check**.
 
-#### Move the sequences
+### Move the sequences
 
 Without this step, the application's first insert can fail with a duplicate key (`23505`).
 
@@ -177,14 +139,14 @@ Without this step, the application's first insert can fail with a duplicate key 
      SELECT setval('<sequence>', <last_value>, <is_called>);
      ```
 
-#### Restore the DEFAULTs of excluded columns
+### Restore the DEFAULTs of excluded columns
 
 If you excluded columns, the tool may have dropped their DEFAULT so that they load as NULL. Choose
 **Restore DEFAULTs**, and decide on any column that the screen lists separately. Without the DEFAULT,
 new rows store NULL when the application leaves the column out
 ([§13.9](13-excluding-tables-and-columns.md#restore-the-dropped-defaults)).
 
-#### Create the triggers and routines
+### Create the triggers and routines
 
 The tool does not migrate triggers, functions or procedures. The screen lists each one that Evaluation
 found, with its advice.
@@ -206,7 +168,7 @@ The check compares names. If you gave a trigger another name, it shows *not foun
 lists the new name below. A PostgreSQL trigger that is disabled or replica-only on the source can stay
 disabled, or you can leave it out.
 
-#### Set the session time zone
+### Set the session time zone
 
 An Aurora DSQL session uses UTC unless it sets another time zone. If the screen shows this item
 and your application relies on the session's time zone, run the statement on every new connection. Test
@@ -224,7 +186,7 @@ In that case, a converted clock default can also need a change. If it reads
 ALTER TABLE <table> ALTER COLUMN <column> SET DEFAULT (now() AT TIME ZONE 'Asia/Seoul');
 ```
 
-### Rollback anchor
+## 10.5 Roll back
 
 Keep the source **read-only, and do not delete it**, until you have accepted Aurora DSQL. How you roll
 back depends on whether the application has written to Aurora DSQL.
@@ -239,7 +201,7 @@ cluster with AWS Backup. Point-in-time recovery is off by default, and you can r
 after you turned it on. A restore creates a new cluster with a new endpoint. It undoes a bad change on
 Aurora DSQL, but it does not take you back to the source.
 
-#### Return with the data written in Aurora DSQL
+### Return with the data written in Aurora DSQL
 
 A separate open-source project,
 [dsql-fallback-replicator](https://github.com/awslabs/dsql-fallback-replicator), replicates in the
@@ -256,7 +218,7 @@ wrote in Aurora DSQL. The original database stays unchanged.
 1. **Days before the cut over**, install it and create its Aurora DSQL change stream. The stream
    captures only what is committed after it is active.
 2. On the cut-over day, stop writes on the source. For a CDC migration, also wait for the final drain.
-3. Validate, and prepare Aurora DSQL as described in the previous sections.
+3. Validate, and prepare Aurora DSQL ([§10.4](#104-prepare-aurora-dsql-before-you-repoint)).
 4. For a CDC migration, choose **Stop CDC**, and do not start it again.
 5. Create the clone with the replicator's script.
 6. Point the application at Aurora DSQL, and start the replicator. The order of these two does not
@@ -271,37 +233,6 @@ It needs an EC2 host, an Amazon Kinesis data stream and the clone, all billed to
 not replicate schema changes. For the supported versions, see
 [FAQ Q28](11-customer-faq.md#f-cut-over-rollback--operations). For the steps, see its
 [getting started guide](https://github.com/awslabs/dsql-fallback-replicator/blob/main/docs/getting-started.md).
-
-## 10.4 Principles the tool follows (so you can trust the verdicts)
-
-- **Source is read-only.** The tool never writes your source's data. CDC needs a few other statements
-  there ([§1.1](01-setup.md#11-prerequisites)):
-  - On MySQL, a Full load + CDC run issues one `FLUSH BINARY LOGS` when the source does not run
-    `gtid_mode=ON`.
-  - On PostgreSQL, CDC creates a replication slot and a publication, and drops them when you delete
-    the CDC infrastructure. It can add a table to that publication, and set `REPLICA IDENTITY FULL` on
-    a table whose CDC key changed.
-- **Failures are visible.** A value that Aurora DSQL cannot hold is reported, not changed silently. An
-  incomplete load is never shown as a success.
-- **You can run it again.** Repeating a load batch or replaying CDC creates no duplicates. **Retry
-  unfinished tables** loads only what is left. For a fresh copy, use **Drop & reload**, because
-  *Append* only adds the missing rows.
-- **A match has evidence.** Validation reports one only when the row counts, checksums and keys that it
-  compared support it.
-- **Passwords stay in memory.** The tool never writes them to disk, logs, reports or job state. The one
-  exception is for CDC: a source password that you typed is stored in AWS Secrets Manager
-  ([FAQ Q29](11-customer-faq.md#f-cut-over-rollback--operations)).
-- **AI only advises.** Its suggestions are for you to review, and it is never in the path of your
-  migration data.
-
-## 10.5 Where to go next
-
-- **Common questions:** [Chapter 11 — Customer FAQ](11-customer-faq.md)
-- **Start a migration:** [Chapter 1 — Set up](01-setup.md)
-- **Deploy on AWS:** [deployment guide](../../../deploy/DEPLOYMENT.md)
-- **Architecture and AWS services:** [top-level README](../../../README.md)
-- **The connector that writes CDC changes to Aurora DSQL:**
-  [`connectors/dsql-sink/`](../../../connectors/dsql-sink)
 
 ---
 

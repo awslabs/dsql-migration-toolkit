@@ -576,7 +576,7 @@ _YOU_DISABLED = {
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_no_check_line(language: str) -> None:
     line = _bullet(_section(language, _KNOWN), "Check Aurora DSQL")
-    assert "§10.3" in line and _YOU_DISABLED[language] in line, language
+    assert "§10.4" in line and _YOU_DISABLED[language] in line, language
     # Check Aurora DSQL is the line's topic, not who disabled the triggers.
     assert line.startswith({"en": "- **Check Aurora DSQL lists ",
                             "ko": "- **Check Aurora DSQL은 ",
@@ -704,7 +704,8 @@ def test_each_section_the_bullet_names_holds_its_change() -> None:
     assert "A CHECKSUM difference on a table that has a trigger" in _manual_section(
         "05-validation.md", "5.4"
     )
-    assert "**Check Aurora DSQL**" in _manual_section("10-conclusion.md", "10.3")
+    # The released line says §10.3, the number it had; it is 10.4 since the chapter was split.
+    assert "**Check Aurora DSQL**" in _manual_section("10-cut-over.md", "10.4")
     assert "**Start migration** or **Re-run migration** button in the page header" in (
         _manual_section("13-excluding-tables-and-columns.md", "13.6")
     )

@@ -9,12 +9,12 @@ the tool does not have (v0.1.592 release follow-up).
   CDC qualifier the detailed sites already had (at cut over for a CDC migration): the root
   READMEs, chapter 0, chapter 2's most-common-findings bullet, the Korean manual index and
   section 10.2 (whose Korean and Japanese flow dropped the timing altogether).
-* Section 10.3's runbooks never mentioned triggers, though chapters 2, 4, 6 and 11 send the
+* Chapter 10's runbooks (10.2 and 10.3) never mentioned triggers, though chapters 2, 4, 6 and 11 send the
   reader to re-create them at cut over. The Full Load only runbook now says a Drop & reload
   drops a table's triggers, and the Full Load + CDC one says to re-create them after the
   final drain and before repointing (or ENABLE the ones created disabled), linking 4.4.
   (v0.1.596 step 10: the Cut over screen now lists Evaluation's triggers and routines under
-  "Before you repoint: re-create triggers and routines", so 10.3 says it does, and no longer
+  "Before you repoint: re-create triggers and routines", so 10.4 says it does, and no longer
   that the screen does not list them; this file's runbook pins follow.)
 * FAQ Q20 said a PostgreSQL scheduler like pg_cron is flagged UNSUPPORTED; the PostgreSQL
   collector returns no events and no rule reads pg_cron, so only a MySQL event is flagged.
@@ -86,7 +86,7 @@ _SUMMARY_SITES = {
             "Create each trigger only after the data load, or at cut over after the final drain "
             "for a CDC migration."
         ),
-        _MANUAL / "en" / "10-conclusion.md": (
+        _MANUAL / "en" / "10-cut-over.md": (
             "Create a trigger only after the data load. For a CDC migration, create it at cut over"
         ),
     },
@@ -99,7 +99,7 @@ _SUMMARY_SITES = {
             "트리거는 데이터 적재가 끝난 뒤에만 만드세요. CDC 마이그레이션이라면 최종 드레인 후 "
             "cut over 시점에 만듭니다."
         ),
-        _MANUAL / "ko" / "10-conclusion.md": (
+        _MANUAL / "ko" / "10-cut-over.md": (
             "트리거는 데이터 적재가 끝난 뒤에만 만듭니다. CDC 마이그레이션이라면 cut over 시점에, "
             "최종 드레인 후에 만듭니다."
         ),
@@ -115,7 +115,7 @@ _SUMMARY_SITES = {
             "トリガーはデータのロードが終わった後に作成します。CDC を使う移行では、切り替え時に、"
             "最終ドレインの後で作成します。"
         ),
-        _MANUAL / "ja" / "10-conclusion.md": (
+        _MANUAL / "ja" / "10-cut-over.md": (
             "トリガーはデータのロードが終わった後に作成します。CDC を使う移行では、切り替え時に、"
             "最終ドレインの後で作成します。"
         ),
@@ -150,23 +150,13 @@ def test_no_site_gives_the_trigger_timing_without_cut_over(language: str) -> Non
 
 # -- 2. The cut-over runbook reminds the reader to re-create triggers -----------------------
 
-_SECTION_10_3 = {"en": "## 10.3", "ko": "## 10.3", "ja": "## 10.3"}
-_FULL_LOAD_ONLY = {
-    "en": "### Full load only (a short maintenance freeze)",
-    "ko": "### Full load only (짧은 점검 시간)",
-    "ja": "### Full load only (メンテナンス時間を取る場合)",
-}
-_WITH_CDC = {
-    "en": "### Full load + CDC (near-zero-downtime)",
-    "ko": "### Full load + CDC (거의 무중단)",
-    "ja": "### Full load + CDC (ほぼ無停止)",
-}
+_RUNBOOKS = ("10.2", "10.3")  # Full load only, and with CDC
 _ANCHOR_4_4 = {
     "en": "04-cdc-and-dsql-constraints.md#44-how-the-sink-handles-dsqls-constraints-in-the-data-path",
     "ko": "04-cdc-and-dsql-constraints.md#44-싱크가-데이터-경로에서-dsql-제약을-처리하는-방식",
     "ja": "04-cdc-and-dsql-constraints.md#44-sink-がデータパスで-dsql-の制約を処理する方法",
 }
-# What 10.3 said while the Cut over screen listed no trigger: gone, since it now does.
+# What chapter 10 said while the Cut over screen listed no trigger: gone, since it now does.
 _SCREEN_DOES_NOT_LIST = {
     "en": ("does not list", "plus one task"),
     "ko": ("안내하지 않", "화면에는 없는 작업"),
@@ -204,23 +194,23 @@ def test_the_cut_over_screen_lists_the_inventorys_triggers(cdc_in_use: bool) -> 
 # shared trigger section's heading, and what that section says.
 _SHARED_PART = {
     "en": (
-        "(#prepare-aurora-dsql-before-you-repoint)",
+        "(#104-prepare-aurora-dsql-before-you-repoint)",
         "The dialog lists the triggers with their `CREATE TRIGGER`",
-        "#### Create the triggers and routines",
+        "### Create the triggers and routines",
         ("does not migrate triggers, functions or procedures",
          "Create each function and procedure before anything calls it", "after the final drain"),
     ),
     "ko": (
-        "(#애플리케이션을-전환하기-전에-aurora-dsql-준비하기)",
+        "(#104-애플리케이션을-전환하기-전에-aurora-dsql-준비하기)",
         "대화 상자가 삭제될 트리거를 `CREATE TRIGGER` 문과 함께 보여 줍니다",
-        "#### 트리거와 루틴 만들기",
+        "### 트리거와 루틴 만들기",
         ("트리거, 함수, 프로시저를 마이그레이션하지 않습니다",
          "함수와 프로시저는 그것을 호출하는 것보다 먼저 만듭니다", "최종 드레인 후에 만듭니다"),
     ),
     "ja": (
-        "(#接続先を変更する前に-aurora-dsql-を準備する)",
+        "(#104-接続先を変更する前に-aurora-dsql-を準備する)",
         "ダイアログには、削除されるトリガーが `CREATE TRIGGER` とともに表示されます",
-        "#### トリガーとルーチンを作成する",
+        "### トリガーとルーチンを作成する",
         ("トリガー、関数、プロシージャを移行しません",
          "関数とプロシージャは、それを呼び出すものより先に作成します", "最終ドレインの後で作成します"),
     ),
@@ -229,22 +219,21 @@ _SHARED_PART = {
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_runbooks_say_to_re_create_triggers(language: str) -> None:
-    # FAILS WITHOUT THE FIX: 10.3 never mentioned triggers, and said it was "the same
+    # FAILS WITHOUT THE FIX: chapter 10 never mentioned triggers, and said it was "the same
     # guidance" as the screen's runbook; then (v0.1.592..v0.1.595) it said the screen does
     # not list them, which the Cut over block of v0.1.596 made untrue.
-    chapter = _chapter(language, "10-conclusion.md")
-    section = chapter.split(_flat(language, _SECTION_10_3[language]), 1)[1]
-    section = section.split(_flat(language, "## 10.4"), 1)[0]
+    chapter = _chapter(language, "10-cut-over.md")
     for stale in _SCREEN_DOES_NOT_LIST[language]:
-        assert _flat(language, stale) not in section, (language, stale)
+        assert _flat(language, stale) not in chapter, (language, stale)
     # Both runbooks link to one shared part, which holds the trigger steps.
     link, dialog, title, facts = _SHARED_PART[language]
-    marker = _flat(language, "### ")
-    for heading in (_FULL_LOAD_ONLY[language], _WITH_CDC[language]):
-        runbook = section.split(_flat(language, heading + " "), 1)[1].split(marker, 1)[0]
-        assert link in runbook, heading
-    assert _has(language, section, dialog), language
-    shared = section.split(_flat(language, title), 1)[1].split(marker, 1)[0]
+    marker = _flat(language, "## ")
+    for number in _RUNBOOKS:
+        runbook = chapter.split(_flat(language, f"## {number} "), 1)[1].split(marker, 1)[0]
+        assert link in runbook, number
+        if number == "10.2":  # the reload is a step of the Full load only runbook
+            assert _has(language, runbook, dialog), language
+    shared = chapter.split(_flat(language, title), 1)[1].split(marker, 1)[0]
     for fact in (*facts, "ENABLE TRIGGER", _ANCHOR_4_4[language]):
         assert _has(language, shared, fact), fact
 

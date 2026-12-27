@@ -49,7 +49,8 @@ _P04 = "04-cdc-and-dsql-constraints.md"
 _P05 = "05-validation.md"
 _P06 = "06-limitations.md"
 _P07 = "07-performance-and-tuning.md"
-_P10 = "10-conclusion.md"
+_P00 = "00-before-you-begin.md"
+_P10 = "10-cut-over.md"
 _P11 = "11-customer-faq.md"
 _P13 = "13-excluding-tables-and-columns.md"
 _SRC = ROOT / "src" / "dsql_migrator"
@@ -237,13 +238,13 @@ def test_postgresql_refuses_no_newer_start_point_and_continues_from_its_slot(
         assert _has(lang, _page(lang, page), by_lang[lang]), (lang, page)
 
 
-# -- (A2) chapters 4 and 10: a later CDC start after a Full load only run ------------------
+# -- (A2) chapters 0 and 4: a later CDC start after a Full load only run ------------------
 
 # G25 round 8 re-worded the rest of both sentences -- PostgreSQL continues from the slot only if
 # the stack's source connector streamed, and MySQL's route switches the type before the CDC
 # step's Delete (rule F) with a Drop & reload copy after an append (rule E): those pins, and the
 # round-7 wording as stale, are in test_g25_docs_r8.py.
-# Chapter 10 keeps these sentences as written. §4.3 (answer-first) says the same in its note on a
+# Chapter 0 ("Choose a migration type") keeps these sentences as written. §4.3 (answer-first) says the same in its note on a
 # later CDC start after Full load only: PostgreSQL's source connector creates its own slot and
 # re-snapshots every selected table first, MySQL starts at the watermark with no re-read unless
 # the stack has streamed -- and Start CDC then refuses the newer start point.
@@ -301,9 +302,9 @@ def test_a_later_cdc_start_after_full_load_only_is_scoped_to_the_stack_it_meets(
         wm, has_committed_offset=False, deployed_watermark=None, **common
     ) is None
 
-    text = _page(lang, _P10)
+    text = _page(lang, _P00)
     for key in ("pg", "mysql"):
-        assert _has(lang, text, _LATER_START[key][lang]), (lang, _P10, key)
+        assert _has(lang, text, _LATER_START[key][lang]), (lang, _P00, key)
     section = _section_43(lang)
     assert _fact(lang, section, "pg-after-full-load-only"), lang
     assert _fact(lang, section, "mysql-after-full-load-only"), lang

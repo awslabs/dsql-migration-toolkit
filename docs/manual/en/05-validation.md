@@ -31,7 +31,7 @@ caught up, and again as the last check before cut over.
   test them again.
 - For the final check, stop writes to the source first. With CDC, then let the stream
   drain. Wait until Stream lag shows `caught up` and at least 5 minutes have passed since the last
-  source write ([§10.3](10-conclusion.md#103-the-cut-over-switching-your-application-to-dsql)).
+  source write ([§10.3](10-cut-over.md#103-cut-over-with-cdc)).
 
 ### Start and read a run
 

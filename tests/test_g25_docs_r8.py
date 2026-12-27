@@ -53,12 +53,13 @@ from tests.test_g25_docs_r7 import _joined
 from tests.test_g25_fl_r6 import NEVER_STARTED, ROLLED_BACK, STOPPED, _probe, _state
 from tests.test_ui_validation import _CopyUi, _drift_na, _release_summary
 
+_P00 = "00-before-you-begin.md"
 _P01 = "01-setup.md"
 _P03 = "03-full-load.md"
 _P04 = "04-cdc-and-dsql-constraints.md"
 _P05 = "05-validation.md"
 _P06 = "06-limitations.md"
-_P10 = "10-conclusion.md"
+_P10 = "10-cut-over.md"
 _P11 = "11-customer-faq.md"
 _P13 = "13-excluding-tables-and-columns.md"
 _SRC = ROOT / "src" / "dsql_migrator"
@@ -245,7 +246,7 @@ _TYPE_SWITCH_FIRST = {
         # infrastructure first; Full load only has no CDC step) went with section 13.10.
     },
 }
-_TYPE_SWITCH_FIRST[_P10] = {"route": {  # 10.1 gives the cost and links to 4.3 for the steps
+_TYPE_SWITCH_FIRST[_P00] = {"route": {  # chapter 0 gives the cost and links to 4.3 for the steps
     "en": "If the CDC stack has already streamed, you must delete it and deploy it again.",
     "ko": "CDC 스택이 이미 스트리밍한 적이 있다면 스택을 삭제하고 다시 배포해야 합니다.",
     "ja": "CDC スタックがすでにストリーミングしたことがある場合は、スタックを削除して、もう一度"
@@ -335,13 +336,14 @@ _DROP_AND_RELOAD = {
         "binlog-purged": _F43["binlog-purged"],
     },
     _P10: {
-        "principle": {
-            "en": "For a fresh copy, use **Drop & reload**, because *Append* only adds the "
-            "missing rows.",
-            "ko": "처음부터 새로 복사하려면 **Drop & reload**를 쓰세요. *Append*는 빠진 행만 "
-            "추가합니다.",
-            "ja": "最初からコピーし直すには、**Drop & reload** を使います。*Append* は、欠けている行を"
-            "追加するだけだからです。",
+        # The principles section is gone: the Full load only runbook says it (step 2).
+        "runbook": {
+            "en": "Choose **Re-run Full Load** with **Drop & reload**. The default, *Append*, only "
+            "adds missing rows",
+            "ko": "**Re-run Full Load**를 선택하고 **Drop & reload**를 고릅니다. 기본값인 *Append*는 "
+            "빠진 행만 추가하고",
+            "ja": "**Drop & reload** を選んで **Re-run Full Load** を実行します。既定の *Append* は"
+            "欠けている行を追加するだけで",
         },
     },
     _P11: {
@@ -385,12 +387,12 @@ _DROP_AND_RELOAD = {
         },
     },
 }
-_DROP_AND_RELOAD[_P10]["after-full-load-only"] = {
-    # 10.1 links to 4.3, which says it (its own pin above).
+_DROP_AND_RELOAD[_P00] = {"after-full-load-only": {
+    # Chapter 0 links to 4.3, which says it (its own pin above).
     "en": "04-cdc-and-dsql-constraints.md#start-cdc-after-a-full-load-only-run",
     "ko": "04-cdc-and-dsql-constraints.md#full-load-only-실행-후에-cdc-시작하기",
     "ja": "04-cdc-and-dsql-constraints.md#full-load-only-の後に-cdc-を開始する",
-}
+}}
 # The wording rule E retires: an Append re-run called idempotent, and new-copy routes with no
 # Drop & reload.
 _APPEND_STALE = {
@@ -460,11 +462,11 @@ _PG_SLOT = {
         "ja": "スタックのソースコネクタが一度もストリーミングしていない場合は、選択したすべてのテーブルを"
         "先にコピーし直します",
     },
-    # Chapter 10 keeps this sentence as written (en: only the new-stack case). §4.3 (answer-first) says the PostgreSQL half of a
+    # Chapter 0 keeps this sentence as written (en: only the new-stack case). §4.3 (answer-first) says the PostgreSQL half of a
     # later CDC start in its Full load only note (the source connector creates its own slot and
     # re-snapshots) and the bound in its restart row, without the "continues from that stack's
     # own slot" nuance.
-    _P10: {
+    _P00: {
         "en": "on a new CDC stack, CDC first copies every selected table again",
         "ko": "새 CDC 스택에서는 CDC가 선택한 모든 테이블을 처음부터 다시 복사합니다",
         "ja": "新しい CDC スタックでは、CDC が最初に、選択したすべてのテーブルをもう一度コピーします",

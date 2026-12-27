@@ -32,13 +32,13 @@ Aurora DSQL Migration Toolkit は、Amazon RDS または Aurora の **MySQL ま�
 
 | 章 | 内容 |
 |---|---|
-| [0. はじめる前に](00-before-you-begin.md) | 最初に読むチェックリスト |
+| [0. はじめる前に](00-before-you-begin.md) | 最初に読むチェックリストと、移行タイプの選び方 |
 | [1. セットアップ](01-setup.md) | ツールの実行、ソースとターゲットへの接続、CDC のためのソースの準備 |
 | [2. Evaluation と Schema Conversion](02-evaluation-and-schema-conversion.md) | レポートの読み方、スキーマの変換、データ型と検出結果のリファレンス |
 | [3. Full Load](03-full-load.md) | 行のコピー、再ロード、ロードできなかった行の修正 |
 | [4. CDC と DSQL の制約](04-cdc-and-dsql-constraints.md) | CDC の開始、監視、停止。dead letter とソーススキーマの変更への対処 |
 | [5. Validation](05-validation.md) | ソースとターゲットの比較、判定の読み方、不一致の修復 |
-| [10. まとめ](10-conclusion.md) | 移行タイプの選び方、切り替えとロールバックの手順 |
+| [10. 切り替え (Cut over)](10-cut-over.md) | 切り替えの準備、アプリケーションの切り替え、ロールバック |
 
 **必要なことを調べる**
 

@@ -92,13 +92,13 @@ Amazon RDS와 Aurora 데이터베이스를 Amazon Aurora DSQL로 마이그레이
   유지합니다. Amazon MSK와 MSK Connect가 추가되며, 배포되어 있는 동안 비용이 듭니다.
 
 예를 들어 적재와 검증에 6시간이 걸린다면, **Full load only**에서는 6시간 이상 쓰기를 멈춰야 합니다.
-[§10.1](10-conclusion.md#101-어떤-경로가-필요한가)을 참고하세요.
+[0장](00-before-you-begin.md#마이그레이션-유형-선택하기)을 참고하세요.
 
 **Q6. 도구가 애플리케이션 전환까지 해 주나요?**
 
 아니요. *Cut over*는 애플리케이션을 소스에서 Aurora DSQL로 전환하는 일입니다. 언제 할지는 직접 정하고,
 애플리케이션의 연결 정보도 직접 바꿉니다. **Cut over** 단계가 할 일을 순서대로 보여 줍니다.
-[§10.3](10-conclusion.md#103-cut-over-애플리케이션을-dsql로-전환)을 참고하세요.
+[10장](10-cut-over.md)을 참고하세요.
 
 ## B. Full Load (벌크 복사)
 
@@ -517,8 +517,8 @@ CDC 마이그레이션은 다음 순서로 진행하세요.
 6. 애플리케이션을 Aurora DSQL에 연결하고 테스트합니다.
 7. CDC 인프라를 삭제합니다.
 
-각 단계의 자세한 내용과 **Full load only**의 순서는
-[§10.3](10-conclusion.md#103-cut-over-애플리케이션을-dsql로-전환)에 있습니다.
+각 단계의 자세한 내용은 [§10.3](10-cut-over.md#103-cdc를-쓰는-cut-over)에, **Full load only**의 순서는
+[§10.2](10-cut-over.md#102-full-load-only-실행-후-cut-over)에 있습니다.
 
 **Q28. 롤백할 수 있나요?**
 
@@ -565,7 +565,7 @@ Cut over 당일에는 이 도구의 CDC를 멈춘 다음 복제 도구를 시작
 4. 클론을 만듭니다.
 5. 애플리케이션을 전환하고 복제 도구를 시작합니다.
 
-전체 절차는 [§10.3](10-conclusion.md#aurora-dsql에-쓴-데이터를-가지고-돌아가기)에 있습니다.
+전체 절차는 [§10.5](10-cut-over.md#aurora-dsql에-쓴-데이터를-가지고-돌아가기)에 있습니다.
 
 **Q29. 어떤 자격증명과 권한이 필요하고, 데이터는 어떻게 보호되나요?**
 
@@ -731,12 +731,12 @@ aws cloudformation delete-stack --stack-name dsql-cdc-stack
 
 ## G. 다음으로
 
-- **마이그레이션 계획:** [0장 — 시작하기 전에](00-before-you-begin.md).
+- **마이그레이션 계획과 유형 선택:** [0장 — 시작하기 전에](00-before-you-begin.md).
 - **한계 확인:** [6장 — 한계](06-limitations.md).
-- **경로 선택과 cut over:** [10장 — 결론](10-conclusion.md).
+- **Cut over:** [10장 — Cut over](10-cut-over.md).
 
 ---
 
 | ← 이전 | 다음 → |
 | :--- | ---: |
-| [10. 결론](10-conclusion.md) | [부록: 성능 테스트 결과](12-performance-test-results.md) |
+| [10. Cut over](10-cut-over.md) | [부록: 성능 테스트 결과](12-performance-test-results.md) |

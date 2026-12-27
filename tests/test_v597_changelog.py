@@ -902,7 +902,7 @@ _SOURCE_TRIGGER_STATE = {"en": "PostgreSQL source trigger state", "ko": "Postgre
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_still_line_names_them(language: str) -> None:
     line = _bullet(_section(language, _KNOWN), _STILL[language])
-    for marker in ("Replace", "Drop & reload", "Check Aurora DSQL", "§10.3",
+    for marker in ("Replace", "Drop & reload", "Check Aurora DSQL", "§10.4",
                    _SOURCE_TRIGGER_STATE[language], "`inet`", "`text`", "Evaluation",
                    "`varchar`", "MySQL 5.7", "`E'...'`", "`\\'`", "`NOT NULL`"):
         assert marker in line, (language, marker)

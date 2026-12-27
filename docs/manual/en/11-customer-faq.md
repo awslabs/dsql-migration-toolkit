@@ -98,14 +98,14 @@ Choose by how long your application can stop writing.
 
 For example, if the load and the validation take 6 hours, **Full load only** needs 6 hours or
 more without writes. See
-[§10.1](10-conclusion.md#101-which-path-do-i-need).
+[Chapter 0](00-before-you-begin.md#choose-a-migration-type).
 
 **Q6. Does the tool cut over my application for me?**
 
 No. *Cut over* means switching your application from the source to Aurora DSQL. You decide
 when to do it, and you change the application's connection yourself. The **Cut over** step
 shows the steps to follow. See
-[§10.3](10-conclusion.md#103-the-cut-over-switching-your-application-to-dsql).
+[Chapter 10](10-cut-over.md).
 
 ## B. Full Load (the bulk copy)
 
@@ -545,8 +545,8 @@ For a CDC migration:
 6. Point the application at Aurora DSQL and test it.
 7. Delete the CDC infrastructure.
 
-For each step in full, and for the sequence for **Full load only**, see
-[§10.3](10-conclusion.md#103-the-cut-over-switching-your-application-to-dsql).
+For each step in full, see [§10.3](10-cut-over.md#103-cut-over-with-cdc). For the sequence for
+**Full load only**, see [§10.2](10-cut-over.md#102-cut-over-after-a-full-load-only-run).
 
 **Q28. Can I roll back?**
 
@@ -596,7 +596,7 @@ undoes the other's changes. The order is:
 5. Switch the application, and start the replicator.
 
 For the full procedure, see
-[§10.3](10-conclusion.md#return-with-the-data-written-in-aurora-dsql).
+[§10.5](10-cut-over.md#return-with-the-data-written-in-aurora-dsql).
 
 **Q29. What credentials and permissions are needed, and how is my data protected?**
 
@@ -772,12 +772,12 @@ Two cases need one more action:
 
 ## G. Where to go next
 
-- **Plan your migration:** [Chapter 0 — Before you begin](00-before-you-begin.md).
+- **Plan your migration and choose a migration type:** [Chapter 0 — Before you begin](00-before-you-begin.md).
 - **Check the limits:** [Chapter 6 — Limitations](06-limitations.md).
-- **Choose a path and cut over:** [Chapter 10 — Conclusion](10-conclusion.md).
+- **Cut over:** [Chapter 10 — Cut over](10-cut-over.md).
 
 ---
 
 | ← Previous | Next → |
 | :--- | ---: |
-| [10. Conclusion](10-conclusion.md) | [Appendix: Performance test results](12-performance-test-results.md) |
+| [10. Cut over](10-cut-over.md) | [Appendix: Performance test results](12-performance-test-results.md) |

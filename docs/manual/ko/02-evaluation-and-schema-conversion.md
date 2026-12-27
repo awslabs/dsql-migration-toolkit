@@ -240,7 +240,7 @@ MySQL `AUTO_INCREMENT` 키, 또는 PostgreSQL `serial` 키나 identity 키에 �
 도구는 Full Load가 완전히 끝난 뒤, 그리고 cut over 때 한 번 더 각 identity를 적재된 id 다음으로 옮깁니다.
 그래서 cut over 후 애플리케이션의 첫 insert는 기존 id와 충돌하지
 않습니다([§3.4](03-full-load.md#34-다시-실행해도-안전한-병렬-배치-적재),
-[§10.3](10-conclusion.md#103-cut-over-애플리케이션을-dsql로-전환)).
+[§10.4](10-cut-over.md#시퀀스-옮기기)).
 
 **MySQL 소스에서는** insert 방식 세 가지가 더 이상 예전처럼 동작하지 않습니다. 애플리케이션을 바꾸세요.
 
@@ -281,7 +281,7 @@ Aurora DSQL은 외래 키를 강제하며, 도구는 기본적으로 외래 키�
 - **Full load only**: 적재가 끝난 뒤 Data Migration 단계에서 **Apply foreign keys**를 직접 실행하세요.
   적재가 자동으로 적용해 주지 않습니다.
 - **CDC**: Cut over 단계에서 적용하세요. 최종 드레인 후, 애플리케이션의 연결을 전환하기
-  전입니다([§10.3](10-conclusion.md#103-cut-over-애플리케이션을-dsql로-전환)). 다시 실행해도 안전합니다.
+  전입니다([§10.4](10-cut-over.md#외래-키-적용하기)). 다시 실행해도 안전합니다.
 
 **먼저 추가하고, 나중에 검증합니다.** 도구는 각 키를 Aurora DSQL이 받아들이는 유일한 형태인 `NOT VALID`로
 추가합니다. 자식 테이블의 크기와 상관없이 몇 초면 끝납니다. 이때부터 키는 새로운 쓰기를 모두 검사합니다.
@@ -332,7 +332,7 @@ CDC는 MySQL cascade가 바꾼 자식 행을 복제하지 않습니다. 그래�
 #### Cut over를 보류시키는 키
 
 MySQL 소스에서 CDC를 쓰면 **I've cut over to DSQL**은 다음 키가 검증될 때까지 기다립니다. 이 검사 없이 cut
-over하기로 직접 선택할 수도 있습니다([§10.3](10-conclusion.md#103-cut-over-애플리케이션을-dsql로-전환)).
+over하기로 직접 선택할 수도 있습니다([§10.4](10-cut-over.md#외래-키-적용하기)).
 
 - 위에서 설명한 cascade 동작이 있는 키.
 - MySQL이 Aurora DSQL보다 느슨하게 비교하는 텍스트 컬럼의 키. 대소문자 무시 collation이거나, 뒤쪽 공백을
@@ -901,7 +901,7 @@ over 시점에 만듭니다. 그보다 일찍 만들면 트리거가 복사된 �
 | 항목 | 할 일 |
 |---|---|
 | 키가 아닌 `serial` 컬럼이나 identity 컬럼(`NON_KEY_SEQUENCE`) | 타깃에서는 아무것도 값을 생성하지 않습니다. 애플리케이션이 값을 지정하게 하거나, 생성 기능을 유지하세요. 이 표 다음을 보세요. |
-| 어떤 컬럼도 소유하지 않는 시퀀스(`PG_STANDALONE_SEQUENCE`) | Cut over 전에 항목에 나온 SQL 문으로 만드세요. Cut over 때는 소스의 마지막 값 다음으로 직접 옮기세요. 도구는 이 시퀀스를 동기화하지 않습니다([§10.3](10-conclusion.md#103-cut-over-애플리케이션을-dsql로-전환)). |
+| 어떤 컬럼도 소유하지 않는 시퀀스(`PG_STANDALONE_SEQUENCE`) | Cut over 전에 항목에 나온 SQL 문으로 만드세요. Cut over 때는 소스의 마지막 값 다음으로 직접 옮기세요. 도구는 이 시퀀스를 동기화하지 않습니다([§10.4](10-cut-over.md#시퀀스-옮기기)). |
 | 도메인 컬럼(`PG_UNSUPPORTED_TYPE`) | 적용하기 전에 각 도메인을 Aurora DSQL에 만들거나, 컬럼을 기본 타입으로 바꾸세요([도메인](#도메인)). |
 | Aurora DSQL이 선언대로 강제할 수 없는 규칙(`PG_EXCLUSION_CONSTRAINT`, `PG_TEMPORAL_KEY`, `PG_FK_PERIOD`) | `EXCLUDE` 제약 조건, `WITHOUT OVERLAPS` 키, `FOREIGN KEY … PERIOD`는 cut over 후 강제되지 않습니다. 애플리케이션에서 규칙을 강제하거나 설계를 바꾸세요. |
 | `DEFERRABLE` 기본 키나 고유 키(`PG_DEFERRABLE_KEY`) | Aurora DSQL은 키를 즉시 검사하며, 검사를 미룰 수 없습니다. CDC를 쓰면 기본 키 때문에 소스를 바꿔야 할 수도 있습니다. 이 표 다음을 보세요. |

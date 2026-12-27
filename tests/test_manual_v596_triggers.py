@@ -27,7 +27,7 @@
   tests/test_manual_v597.py.) The fact pin below stays: How to recover gives Full load only
   the bullet's per-table Drop & reload for such a mismatch (v0.1.597: it gave an append),
   and a CDC type a Drop & reload of every table, which the bullet says.
-* (step 10) Section 10.3's runbooks point to the Cut over blocks: *Before you repoint:
+* (step 10) Chapter 10's runbooks point (section 10.4) to the Cut over blocks: *Before you repoint:
   re-create triggers and routines* (each trigger and routine Evaluation found) and its
   **Check Aurora DSQL**, shown only when Evaluation found a trigger, or a routine other than
   an aggregate or window function, which gives the ``ENABLE TRIGGER`` of each disabled
@@ -35,7 +35,7 @@
   and *Before you repoint: set the session time zone* with its ``SET TIME ZONE``. Chapter 2's
   time-zone paragraph says the Cut over step repeats the statement, and, for a zone
   Evaluation could not tell, what to run and how a MySQL source changes its clock defaults
-  on Aurora DSQL once the rows are loaded. (Step 10 follow-up) 10.3 says so too, without
+  on Aurora DSQL once the rows are loaded. (Step 10 follow-up) 10.4 says so too, without
   naming the engine: where the conversion wrote a clock default as ``(now() AT TIME ZONE
   'UTC')``, the block gives the ``ALTER TABLE … ALTER COLUMN … SET DEFAULT`` that keeps the
   loaded rows.
@@ -411,7 +411,7 @@ def test_fact_how_to_recover_reloads_a_row_a_trigger_changed_with_drop_and_reloa
         assert "every selected table is reloaded from a new start point" in joined
 
 
-# -- Section 10.3 (step 10) ------------------------------------------------------------------
+# -- Section 10.4 (step 10) ------------------------------------------------------------------
 
 _OBJECTS_LABEL = "Before you repoint: re-create triggers and routines"
 _TIME_ZONE_LABEL = "Before you repoint: set the session time zone"
@@ -419,7 +419,7 @@ _CHECK_BUTTON = "Check Aurora DSQL"
 _NOT_FOUND = "not found under this name"
 
 def test_the_cut_over_blocks_are_the_ones_the_manual_names() -> None:
-    """The labels, the button and the status 10.3 quotes are what the Cut over screen shows,
+    """The labels, the button and the status 10.4 quotes are what the Cut over screen shows,
     and its time-zone statement is the block's."""
     from dsql_migrator.ui.validation import _render_cutover_section
 
@@ -448,7 +448,7 @@ def test_the_cut_over_blocks_are_the_ones_the_manual_names() -> None:
 
 
 def test_the_check_lists_a_trigger_disabled_for_the_load_with_its_enable() -> None:
-    """10.3's "including the ones you disabled when the ... dialog warned": a disabled
+    """10.4's "including the ones you disabled when the ... dialog warned": a disabled
     trigger on a migrated table gets its ENABLE TRIGGER whether or not Evaluation listed it,
     and the screen says to run it only for one disabled for the load or CDC."""
     from tests.test_cutover_objects import _t
@@ -467,7 +467,7 @@ def test_the_check_lists_a_trigger_disabled_for_the_load_with_its_enable() -> No
 
 
 def test_the_check_is_offered_whether_or_not_evaluation_found_a_trigger() -> None:
-    """10.3's "It is there whether or not Evaluation found a trigger": a migrated table is
+    """10.4's "It is there whether or not Evaluation found a trigger": a migrated table is
     enough. An aggregate or a window function is never looked up by name."""
     from dsql_migrator.core.models import ObjectType
     from dsql_migrator.ui.cutover_objects import cutover_source_objects, has_objects_to_check
@@ -490,36 +490,32 @@ def test_the_check_is_offered_whether_or_not_evaluation_found_a_trigger() -> Non
     ])
 
 
-# The shared part's heading, and what it says of the check and of the loaded rows.
-_10_3_SHARED = {
+# What the shared part says of the check and of the loaded rows.
+_10_4_SHARED = {
     "en": (
-        "### Prepare Aurora DSQL before you repoint",
-        (f"**{_CHECK_BUTTON}**. It only reads the catalog", "which triggers are disabled",
-         "disabled or replica-only on the source", "The loaded rows do not change"),
+        f"**{_CHECK_BUTTON}**. It only reads the catalog", "which triggers are disabled",
+        "disabled or replica-only on the source", "The loaded rows do not change",
     ),
     "ko": (
-        "### 애플리케이션을 전환하기 전에 Aurora DSQL 준비하기\n",
-        (f"**{_CHECK_BUTTON}**을 선택합니다. 카탈로그를 읽기만 합니다",
-         "어떤 트리거가 비활성화되어 있는지", "소스에서 비활성화되었거나 replica 전용인",
-         "이미 적재된 행은 바뀌지 않습니다"),
+        f"**{_CHECK_BUTTON}**을 선택합니다. 카탈로그를 읽기만 합니다",
+        "어떤 트리거가 비활성화되어 있는지", "소스에서 비활성화되었거나 replica 전용인",
+        "이미 적재된 행은 바뀌지 않습니다",
     ),
     "ja": (
-        "### 接続先を変更する前に Aurora DSQL を準備する",
-        (f"**{_CHECK_BUTTON}** を選択します。カタログを読み取るだけで、何も変更しません",
-         "無効になっているトリガーが表示されます", "ソースで無効またはレプリカ専用になっている",
-         "ロード済みの行は変わりません"),
+        f"**{_CHECK_BUTTON}** を選択します。カタログを読み取るだけで、何も変更しません",
+        "無効になっているトリガーが表示されます", "ソースで無効またはレプリカ専用になっている",
+        "ロード済みの行は変わりません",
     ),
 }
 
 
 @pytest.mark.parametrize("lang", LANGS)
-def test_10_3_points_to_the_cut_over_blocks(lang: str) -> None:
-    # FAILS WITHOUT THE FIX: 10.3 said the Cut over step does not list the triggers and gave
+def test_10_4_points_to_the_cut_over_blocks(lang: str) -> None:
+    # FAILS WITHOUT THE FIX: chapter 10 said the Cut over step does not list the triggers and gave
     # no session time zone at all.
     # Both runbooks link to one shared part, which holds each Cut over block once.
-    heading, facts = _10_3_SHARED[lang]
-    shared = _section(lang, "10-conclusion.md", "## 10.3", "## 10.4").split(
-        _flat(lang, heading), 1)[1]
+    facts = _10_4_SHARED[lang]
+    shared = _section(lang, "10-cut-over.md", "## 10.4 ", "## 10.5 ")
     for fact in (*facts, f"*{_NOT_FOUND}*", "SET TIME ZONE 'Asia/Seoul'",
                  "(now() AT TIME ZONE 'UTC')", "ALTER COLUMN <column> SET DEFAULT"):
         assert _has(lang, shared, fact), fact
@@ -568,7 +564,7 @@ def test_the_advisory_block_says_what_to_run_and_how_mysql_changes_its_defaults(
 
 
 def test_the_advisory_block_gives_the_set_default_where_a_default_was_written_in_utc() -> None:
-    """10.3's engine-neutral "where the conversion wrote a clock default as (now() AT TIME
+    """10.4's engine-neutral "where the conversion wrote a clock default as (now() AT TIME
     ZONE 'UTC')": of the advisory blocks, exactly the ones whose finding says the conversion
     wrote that default (a MySQL source's) give the ALTER COLUMN ... SET DEFAULT, and one that
     says "in UTC" without it (a PostgreSQL source's, carried as written) does not."""

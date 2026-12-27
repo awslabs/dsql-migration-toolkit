@@ -41,13 +41,13 @@ The following tables list the chapters by what you want to do.
 
 | Chapter | What it covers |
 |---|---|
-| [0. Before you begin](00-before-you-begin.md) | The checklist to read first |
+| [0. Before you begin](00-before-you-begin.md) | The checklist to read first, and how to choose a migration type |
 | [1. Set up](01-setup.md) | Run the tool, connect to the source and target, and prepare the source for CDC |
 | [2. Evaluation and Schema Conversion](02-evaluation-and-schema-conversion.md) | Read the report, convert the schema, and look up data types and findings |
 | [3. Full Load](03-full-load.md) | Copy the rows, load again, and fix rows that did not load |
 | [4. CDC and DSQL constraints](04-cdc-and-dsql-constraints.md) | Start, watch and stop CDC, and handle dead letters and source schema changes |
 | [5. Validation](05-validation.md) | Compare both sides, read the verdict, and repair a mismatch |
-| [10. Conclusion](10-conclusion.md) | Choose a migration type, and follow the cut-over and rollback steps |
+| [10. Cut over](10-cut-over.md) | Prepare, switch the application, and roll back |
 
 **Look something up**
 

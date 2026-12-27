@@ -4,7 +4,7 @@
 """v0.1.593 A8: the manual's cut-over and setup advice, in every language.
 
 - Aurora DSQL's point-in-time recovery is off by default and its recovery window opens only
-  when it is turned on, so the rollback anchor (chapter 10.3, quoting the Cut over notice)
+  when it is turned on, so the rollback anchor (chapter 10.5, quoting the Cut over notice)
   and FAQ Q28 say to turn it on, or take an AWS Backup, before the repoint; a restore is a
   new cluster with a new endpoint.
 - The PostgreSQL 18 preview (`MVR.2026.1`) runs only on an ephemeral cluster (no backups or
@@ -17,7 +17,7 @@
 
 v0.1.595 D3: chapter 10's cut-over runbooks and rollback anchor say "the source", since a
 PostgreSQL source follows the same steps (only the foreign-key bullet is MySQL-only), and
-10.4's read-only principle names what CDC runs on a PostgreSQL source too.
+1.1 (the manual index links to it) names what CDC runs on a PostgreSQL source too.
 
 v0.1.595 D4: 7.5's conditions box and chapter 12's intro say when their figures were
 measured: Full Load in October 2026 and CDC in July 2026, both before the November 2026
@@ -43,7 +43,6 @@ from tests.test_g25_docs import LANGS, MANUAL, ROOT, _flat, _has, _page
 _README = {  # the environment-variable table is in the deployment reference
     "en": "deploy/REFERENCE.md", "ko": "deploy/REFERENCE.ko.md", "ja": "deploy/REFERENCE.ja.md"}
 
-_ROLLBACK = {"en": "### Rollback anchor", "ko": "### 롤백에 대비해 소스 보존하기", "ja": "### ロールバックに備えてソースを残す"}
 _PITR = {
     "en": ("point-in-time recovery", "off by default", "AWS Backup",
            "new cluster with a new endpoint"),
@@ -60,8 +59,8 @@ _UPGRADE = {"en": "November 2026 storage upgrade", "ko": "2026년 11월 스토�
 
 
 def _rollback_anchor(lang: str) -> str:
-    text = _page(lang, "10-conclusion.md")
-    return text.split(_flat(lang, _ROLLBACK[lang]), 1)[1].split(_flat(lang, "## 10.4").strip(), 1)[0]
+    text = _page(lang, "10-cut-over.md")
+    return text.split(_flat(lang, "## 10.5").strip(), 1)[1]
 
 
 def _faq_q28(lang: str) -> str:
@@ -87,28 +86,29 @@ def test_the_english_rollback_anchor_quotes_the_cut_over_notice(monkeypatch) -> 
 @pytest.mark.parametrize("lang", LANGS)
 def test_the_rollback_anchor_and_faq_q28_say_to_turn_on_point_in_time_recovery(lang) -> None:
     # FAILS WITHOUT THE FIX: neither said anything about restoring Aurora DSQL itself.
-    for where, text in (("10.3", _rollback_anchor(lang)), ("Q28", _faq_q28(lang))):
+    for where, text in (("10.5", _rollback_anchor(lang)), ("Q28", _faq_q28(lang))):
         for fact in _PITR[lang]:
             assert _has(lang, text, fact), (lang, where, fact)
 
 
-# 10.3's one bullet that is about a MySQL source only, in every language.
+# Chapter 10's one bullet that is about a MySQL source only, in every language.
 _MYSQL_ONLY_BULLET = ("- **I've cut over**", "- **For some keys from a MySQL source",
                       "- **MySQL 소스의 일부 키는", "- **MySQL ソースの一部のキーでは")
 _ONE_WAY = {"en": "this tool replicates only from the source to Aurora DSQL", "ko": "이 도구는 소스에서 Aurora DSQL로만 복제",
             "ja": "このツールが複製するのは、ソースから Aurora DSQL への方向だけ"}
 
 
-def _section_10_3_lines(lang: str) -> list:
-    text = (MANUAL / lang / "10-conclusion.md").read_text(encoding="utf-8")
-    return text.split("\n## 10.3", 1)[1].split("\n## 10.4", 1)[0].splitlines()
+def _chapter_10_lines(lang: str) -> list:
+    text = (MANUAL / lang / "10-cut-over.md").read_text(encoding="utf-8")
+    assert "\n## 10.5" in text, lang
+    return text.splitlines()
 
 
 @pytest.mark.parametrize("lang", LANGS)
 def test_the_cut_over_runbooks_say_the_source_for_either_engine(lang) -> None:
     # FAILS WITHOUT THE FIX: 10.3's intro, both runbooks and the rollback anchor said
     # "MySQL" for the source, though a PostgreSQL source follows the same steps.
-    lines = _section_10_3_lines(lang)
+    lines = _chapter_10_lines(lang)
     (start,) = [i for i, line in enumerate(lines) if line.lstrip().startswith(_MYSQL_ONLY_BULLET)]
     end = start + 1
     while end < len(lines) and lines[end].strip() and not re.match(r"\s*(- |\d+\. )", lines[end]):
@@ -127,38 +127,41 @@ def test_the_rollback_anchor_names_no_engine(lang) -> None:
     assert _has(lang, anchor, _ONE_WAY[lang]), lang
 
 
-_READ_ONLY = {"en": "**Source is read-only.**", "ko": "**소스는 읽기 전용.**",
-              "ja": "**ソースは読み取り専用。**"}
-_STALE_READ_ONLY = {"en": "your MySQL source", "ko": "MySQL 소스", "ja": "MySQL ソース"}
+_READ_ONLY = {"en": "The tool never writes your source's data", "ko": "도구는 소스의 데이터를 절대 바꾸지 않습니다",
+              "ja": "ツールがソースのデータに書き込むことはありません"}
+_STALE_READ_ONLY = {"en": "your MySQL source's data", "ko": "MySQL 소스의 데이터", "ja": "MySQL ソースのデータ"}
 _SETUP_ANCHOR = {"en": "(01-setup.md#11-prerequisites)", "ko": "(01-setup.md#11-사전-요구사항)",
                  "ja": "(01-setup.md#11-前提条件)"}
 _PG_SOURCE_WRITES = {
-    "en": ("On PostgreSQL, CDC creates a replication slot and a publication",
-           "drops them when you delete the CDC infrastructure", "add a table to that publication",
-           "`REPLICA IDENTITY FULL` on a table whose CDC key changed"),
-    "ko": ("PostgreSQL에서는 CDC가 복제 슬롯과 publication을 만들고",
-           "CDC 인프라를 삭제할 때 함께 삭제", "테이블을 그 publication에 추가",
-           "CDC 키가 바뀐 테이블에 `REPLICA IDENTITY FULL`을 설정"),
-    "ja": ("PostgreSQL では、CDC がレプリケーションスロットと publication を作成し",
-           "CDC インフラを削除するときに削除", "その publication にテーブルを追加する",
-           "CDC のキーを変更したテーブルに `REPLICA IDENTITY FULL` を設定する"),
+    "en": ("creates a logical replication slot, and a publication",
+           "drops both when you delete the CDC infrastructure",
+           "adds a table you select after the Full Load to the publication",
+           "`REPLICA IDENTITY FULL` on a table whose key you changed"),
+    "ko": ("논리 복제 슬롯을 만들고", "publication을 만듭니다", "인프라를 삭제할 때 둘 다 삭제",
+           "뒤에 선택한 테이블은 publication에 추가",
+           "키를 바꾼 테이블에는 `REPLICA IDENTITY FULL`을 설정"),
+    "ja": ("論理レプリケーションスロットと、移行するテーブルだけを含む publication を作成",
+           "CDC インフラを削除するときに削除", "Full Load の後に選択したテーブルを publication に追加",
+           "キーを変更したテーブルに `REPLICA IDENTITY FULL` を設定"),
 }
 
 
 @pytest.mark.parametrize("lang", LANGS)
-def test_the_read_only_principle_names_what_cdc_runs_on_either_source(lang) -> None:
+def test_setup_names_what_cdc_runs_on_either_source(lang) -> None:
     # FAILS WITHOUT THE FIX: 10.4 said the tool never writes "your MySQL source's data" and
     # that its one statement beyond reads is MySQL's FLUSH BINARY LOGS, leaving out the
     # replication slot and publication PostgreSQL CDC creates on the source. The step 13
     # review follow-up adds the ADD TABLE of a table selected after the Full Load (1.1 and
-    # chapter 0 list it; the first D3 version of 10.4 left it out).
-    raw = (MANUAL / lang / "10-conclusion.md").read_text(encoding="utf-8")
-    bullet = _flat(lang, raw.split(_READ_ONLY[lang], 1)[1].split("\n- ", 1)[0])
-    assert not _has(lang, bullet, _STALE_READ_ONLY[lang]), lang
-    assert _has(lang, bullet, "`FLUSH BINARY LOGS`") and "`gtid_mode=ON`" in bullet, lang
-    assert _SETUP_ANCHOR[lang] in bullet, lang
+    # chapter 0 list it; the first D3 version of 10.4 left it out). 10.4 is gone: the manual
+    # index says the tool never writes the source's data and links to 1.1, which has the list.
+    index = _page(lang, "README.md")
+    assert _has(lang, index, _READ_ONLY[lang]) and _SETUP_ANCHOR[lang] in index, lang
+    assert not _has(lang, index, _STALE_READ_ONLY[lang]), lang
+    raw = (MANUAL / lang / "01-setup.md").read_text(encoding="utf-8")
+    setup = _flat(lang, raw.split("\n## 1.1 ", 1)[1].split("\n## 1.2 ", 1)[0])
+    assert _has(lang, setup, "`FLUSH BINARY LOGS`") and "`gtid_mode`" in setup, lang
     for fact in _PG_SOURCE_WRITES[lang]:
-        assert _has(lang, bullet, fact), (lang, fact)
+        assert _has(lang, setup, fact), (lang, fact)
 
 
 @pytest.mark.parametrize("lang", LANGS)

@@ -24,7 +24,7 @@ the code fails here rather than leaving the entry wrong.
   ``B'...'`` ones (tests/test_v597_changelog.py pins the fixes); their released lines stay
   pinned here, and the MySQL 5.7 and ``E'...'`` ones still hold.
 * Documentation: the manual bullet names what PostgreSQL CDC changes on the source, which
-  10.4 lists.
+  1.1 lists.
 * Final review follow-up: the ``!`` line names ``!`` before a comparison, the continued-string
   bullet says a plain string, the two carried-over known issues keep what to do, and the
   guide bullet names the EC2 host's teardown check.
@@ -349,10 +349,10 @@ _SOURCE_WRITES = {
 
 
 def test_the_manual_names_what_postgresql_cdc_changes_on_the_source() -> None:
-    chapter = (_ROOT / "docs" / "manual" / "en" / "10-conclusion.md").read_text(encoding="utf-8")
-    principle = chapter.split("- **Source is read-only.**", 1)[1].split("\n- **", 1)[0]
+    chapter = (_ROOT / "docs" / "manual" / "en" / "01-setup.md").read_text(encoding="utf-8")
+    setup = chapter.split("\n## 1.1 ", 1)[1].split("\n## 1.2 ", 1)[0]
     for change in ("replication slot", "publication", "`REPLICA IDENTITY FULL`"):
-        assert change in principle, change
+        assert change in setup, change
 
 
 @pytest.mark.parametrize("language", LANGUAGES)

@@ -11,7 +11,7 @@ to decide, and links to the details.
 
 - [Source, target and access](#source-target-and-access)
 - [Your schema](#your-schema)
-- [CDC: do you need it?](#cdc-do-you-need-it)
+- [Choose a migration type](#choose-a-migration-type)
 - [If you use CDC](#if-you-use-cdc)
 - [The tool itself](#the-tool-itself)
 
@@ -48,8 +48,14 @@ to decide, and links to the details.
 ## Your schema
 
 You do not have to search for these yourself. **Evaluation** grades each object **Automatic**,
-**Review needed** or **Unsupported**, and says what to do. Before you load data, resolve every
-**Unsupported** item and decide every **Review needed** one ([Chapter 2](02-evaluation-and-schema-conversion.md)).
+**Review needed** or **Unsupported**, and says what to do. Before you load data, do the following
+([Chapter 2](02-evaluation-and-schema-conversion.md)):
+
+- Resolve every **Unsupported** item (for example, a table without a primary key).
+- Decide every **Review needed** item (for example, a trigger, a spatial column, or a large LOB/JSON
+  column).
+
+Also check the following:
 
 - [ ] **Every table has a primary key**, on one or more columns. This is a requirement of the tool.
       Aurora DSQL itself can create a table without one, but Full Load refuses it. Add a key before
@@ -93,15 +99,34 @@ For a **PostgreSQL source**, also check the following:
       read every row, Full Load and Validation stop.
       → [Chapter 2](02-evaluation-and-schema-conversion.md)
 
-## CDC: do you need it?
+## Choose a migration type
 
-- [ ] **You have chosen a migration type.** Full Load alone is enough when the application can stop
-      writing for the whole load and validation. Use CDC when it can stop only briefly.
-      → [§10.1](10-conclusion.md#101-which-path-do-i-need)
+- [ ] **You have chosen a migration type.** If your application can stop writing for the whole load
+      and validation, use **Full load only**. It is simpler and cheaper. Use CDC when writes can stop
+      only briefly.
+
+The following table compares the migration types.
+
+| Migration type | Use it when | Writes stop for | Extra infrastructure |
+|---|---|---|---|
+| **Full load only** | A maintenance window is acceptable. | The whole load and validation | None |
+| **Full load + CDC** | The database is large, or the application can stop only briefly. | The last changes, the final checks and the switch | Amazon MSK, MSK Connect and, if needed, a NAT gateway |
+| **CDC only** | The target is already loaded, and you need to start or resume CDC. | As for Full load + CDC | As for Full load + CDC |
 
 > [!WARNING]
-> CDC costs money until you delete its infrastructure. It creates Amazon MSK, MSK Connect and,
-> if needed, a NAT gateway.
+> The CDC infrastructure costs money until you delete it.
+
+- [ ] **You have chosen it before the load.** If you might need CDC, choose **Full load + CDC** from
+      the start.
+
+You can start CDC after a Full load only run, but with these costs:
+
+- **PostgreSQL:** on a new CDC stack, CDC first copies every selected table again.
+- **MySQL:** CDC starts from the point that the Full Load recorded. That point is not exact unless
+  `gtid_mode` is `ON`. If the CDC stack has already streamed, you must delete it and deploy it again.
+
+For the steps, see
+[Start CDC after a Full load only run](04-cdc-and-dsql-constraints.md#start-cdc-after-a-full-load-only-run).
 
 ## If you use CDC
 
@@ -124,12 +149,12 @@ PostgreSQL 18, one with a generated column.
 
 - [ ] **Your team does not change the schema during the migration.** **CDC replicates data, not
       schema.** If a source table does change, make the same change on Aurora DSQL yourself:
-      - For an added or renamed column, use **Fix target schema…**.
-      - For a column that now allows NULL, run `ALTER TABLE … ALTER COLUMN … DROP NOT NULL`.
-      - For a changed type or key, stop CDC and create the table again.
+  - For an added or renamed column, use **Fix target schema…**.
+  - For a column that now allows NULL, run `ALTER TABLE … ALTER COLUMN … DROP NOT NULL`.
+  - For a changed type or key, stop CDC and create the table again.
 
-      Some changes cause no error, so run Validation afterward.
-      → [§4.2](04-cdc-and-dsql-constraints.md#42-cdc-replicates-data-not-schema--important)
+  Some changes cause no error, so run Validation afterward.
+  → [§4.2](04-cdc-and-dsql-constraints.md#42-cdc-replicates-data-not-schema--important)
 
 ## The tool itself
 

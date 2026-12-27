@@ -464,7 +464,8 @@ Serverless cluster, its networking in your VPC, the connector plugins and an IAM
    load + CDC you can deploy while the Full Load runs.
 3. Enter your VPC ID, and check the other values.
 4. Choose **Deploy CDC infrastructure**. Review the notices and the cost, then choose
-   **Deploy**. This usually takes about 5 minutes. Nothing streams yet.
+   **Deploy**. This usually takes about 5 minutes, but allow 20.
+   Nothing streams yet.
 
 **To start CDC**
 
@@ -513,7 +514,7 @@ What Start CDC then does depends on the engine:
 2. On the CDC step, delete the CDC infrastructure, then deploy it again.
 3. Start CDC.
 
-[§10.1](10-conclusion.md) helps you choose between the migration types.
+To compare the migration types, see [Chapter 0](00-before-you-begin.md#choose-a-migration-type).
 
 ### Starting again
 
@@ -879,7 +880,7 @@ than one second shows as `caught up`. A chart plots the worst lag over time.
 1. Stop writes on the source.
 2. Wait at least 5 minutes after the last write, until Stream lag shows `caught up`. A held
    change can take a minute or two to show.
-3. Follow [the cut-over steps](10-conclusion.md).
+3. Follow [the cut-over steps](10-cut-over.md#103-cut-over-with-cdc).
 
 ### Pipeline health and change flow
 

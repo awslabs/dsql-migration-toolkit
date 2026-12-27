@@ -774,12 +774,12 @@ def test_every_page_that_lists_the_sources_footprint_names_the_flush(lang) -> No
     manual = root / "docs" / "manual" / lang
     pages = [manual / name for name in (
         "00-before-you-begin.md", "01-setup.md", "03-full-load.md",
-        "04-cdc-and-dsql-constraints.md", "10-conclusion.md", "11-customer-faq.md", "README.md",
+        "04-cdc-and-dsql-constraints.md", "11-customer-faq.md", "README.md",
     )]
     pages.append(root / ("README.md" if lang == "en" else f"README.{lang}.md"))
     for page in pages:
         text = page.read_text(encoding="utf-8")
         assert "FLUSH BINARY LOGS" in text, page
         # The pages that list the source user's privileges name the one it needs.
-        if not page.name.startswith(("04-", "10-")):
+        if not page.name.startswith("04-"):
             assert "RELOAD" in text, page

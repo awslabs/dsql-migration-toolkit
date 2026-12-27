@@ -247,7 +247,7 @@ docutils를 올리고, 수정된 릴리스가 없는 orjson을 뺀 보안 릴리
 - **바꾼 키에 있거나 외래 키가 참조하는 컬럼의 이름이 63바이트를 넘으면 append가 거부되거나 외래 키 단계가 실패할 수 있습니다:** 소스에서 이름을 줄이세요.
 - **MySQL은 비트 연산을 부호 없는 64비트로, Aurora DSQL은 부호 있는 타입으로 계산합니다:** `~`, 음수 피연산자, 큰 시프트에서는 결과가 다를 수 있습니다.
 - **대소문자를 구분하지 않는 `REGEXP_LIKE`는 MySQL이 찾는 일치를 놓칠 수 있습니다:** MySQL은 `ß`를 `ss`와, 켈빈 기호를 `k`와도 일치시킵니다.
-- **여전히:** Replace나 Drop & reload가 목록 없이 삭제하는 뷰의 트리거, Check Aurora DSQL의 한계(§10.3), PostgreSQL 소스 트리거의 상태, `text`로 저장한 `inet` 키, Evaluation 전의 대문자 예약어, 길이 없는 `varchar` 기반 domain, MySQL 5.7의 값만 쓴 조건 반올림, `\'`로 이어지는 `E'...'` 문자열, CDC 점검의 안쪽 domain `NOT NULL`.
+- **여전히:** Replace나 Drop & reload가 목록 없이 삭제하는 뷰의 트리거, Check Aurora DSQL의 한계(§10.4), PostgreSQL 소스 트리거의 상태, `text`로 저장한 `inet` 키, Evaluation 전의 대문자 예약어, 길이 없는 `varchar` 기반 domain, MySQL 5.7의 값만 쓴 조건 반올림, `\'`로 이어지는 `E'...'` 문자열, CDC 점검의 안쪽 domain `NOT NULL`.
 
 ### 문서
 
@@ -275,7 +275,7 @@ docutils를 올리고, 수정된 릴리스가 없는 orjson을 뺀 보안 릴리
 
 - **Replace나 Drop & reload가 다시 만드는 뷰의 트리거는 나열되지 않은 채 삭제됩니다:** 그 뒤에 다시 만드세요.
 - **Full Load의 활동 로그 경고는 키가 바뀌어 적재가 다시 만드는 빈 테이블의 트리거를 실행되는 트리거로 알려 줄 수 있습니다:** 적재가 끝난 뒤 다시 만드세요.
-- **Check Aurora DSQL은 Evaluation이 트리거나, 집계 함수·윈도 함수가 아닌 루틴을 찾았을 때만 직접 비활성화한 트리거를 나열합니다:** 그렇지 않으면 직접 활성화하세요(§10.3).
+- **Check Aurora DSQL은 Evaluation이 트리거나, 집계 함수·윈도 함수가 아닌 루틴을 찾았을 때만 직접 비활성화한 트리거를 나열합니다:** 그렇지 않으면 직접 활성화하세요(§10.4).
 - **확인은 이름으로만 대조합니다(MySQL 트리거는 테이블과 상관없이 스키마로):** 이름을 바꾼 객체는 "not found under this name"으로 표시됩니다.
 - **PostgreSQL 소스 트리거가 비활성화되었거나 replica 전용인 상태는 읽지 않습니다:** 그런 트리거는 소스의 상태 그대로 두세요.
 - **Validation은 CHECKSUM이 다른 테이블의 트리거를 밝히지 않습니다**(§5.4).

@@ -361,11 +361,11 @@ AI DBA가 조회할 수 있는 정보는 다음과 같습니다.
 ## 9.6 다음으로
 
 - 데이터를 더 빨리 적재하려면: [7장 — 성능과 튜닝](07-performance-and-tuning.md)
-- 마이그레이션을 마무리하고 cut over하려면: [10장 — 결론](10-conclusion.md)
+- 마이그레이션을 마무리하고 cut over하려면: [10장 — Cut over](10-cut-over.md)
 - 자주 묻는 질문: [11장 — 고객 FAQ](11-customer-faq.md)
 
 ---
 
 | ← 이전 | 다음 → |
 | :--- | ---: |
-| [8. 테스트 및 검증](08-testing-and-verification.md) | [10. 결론](10-conclusion.md) |
+| [8. 테스트 및 검증](08-testing-and-verification.md) | [10. Cut over](10-cut-over.md) |

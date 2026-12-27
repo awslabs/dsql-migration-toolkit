@@ -247,7 +247,7 @@ This release opens the Full Load dialog from the page header and fixes known iss
 - **A changed or referenced key column named over 63 bytes can refuse an append or fail the foreign-key pass:** shorten it on the source.
 - **MySQL's bit operators are unsigned 64-bit, Aurora DSQL's signed:** results can differ with `~`, a negative operand or a large shift.
 - **A case-insensitive `REGEXP_LIKE` can miss MySQL's matches such as `ß` to `ss` and the Kelvin sign to `k`.**
-- **Still:** view triggers Replace or Drop & reload drops unlisted, Check Aurora DSQL's limits (§10.3), PostgreSQL source trigger state, `inet` keys held as `text`, upper-case reserved words before Evaluation, bare-`varchar` domains, MySQL 5.7 bare-condition rounding, `E'...'` continued with `\'`, and the CDC check's inner-domain `NOT NULL`.
+- **Still:** view triggers Replace or Drop & reload drops unlisted, Check Aurora DSQL's limits (§10.4), PostgreSQL source trigger state, `inet` keys held as `text`, upper-case reserved words before Evaluation, bare-`varchar` domains, MySQL 5.7 bare-condition rounding, `E'...'` continued with `\'`, and the CDC check's inner-domain `NOT NULL`.
 
 ### Documentation
 
@@ -275,7 +275,7 @@ This release names the target's triggers before the tool writes to or drops thei
 
 - **A trigger on a view that a Replace or a Drop & reload re-creates is dropped and not listed:** re-create it afterwards.
 - **Full Load's activity-log warning can name, as firing, a trigger on an empty table the load recreates for a changed key:** re-create it after the load.
-- **Check Aurora DSQL lists the triggers you disabled only when Evaluation found a trigger, or a routine other than an aggregate or window function:** otherwise enable them yourself (§10.3).
+- **Check Aurora DSQL lists the triggers you disabled only when Evaluation found a trigger, or a routine other than an aggregate or window function:** otherwise enable them yourself (§10.4).
 - **The check matches by name only (a MySQL trigger by schema, whatever its table):** a renamed object reads "not found under this name".
 - **A PostgreSQL source trigger's disabled or replica-only state is not read:** leave such a trigger as the source has it.
 - **Validation does not name the triggers on a table whose CHECKSUM differs** (§5.4).
