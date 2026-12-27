@@ -108,7 +108,7 @@ def add_parsers(subparsers: Any) -> None:
         "--stack-name",
         help="default: " + " or ".join(s.default_name for s in app_deploy.APP_STACKS.values()),
     )
-    _add_session_options(where, "the cluster's, else the profile's")
+    _add_session_options(where, "the cluster's, else AWS_REGION, else the profile's")
     where.add_argument(
         "--subnets", type=_ids, metavar="ID,ID", help="subnets the app runs in"
     )
@@ -167,7 +167,7 @@ def _add_stack_options(parser: Any) -> None:
     parser.add_argument(
         "--stack-name", help=f"default: {app_deploy.APP_STACKS['fargate'].default_name}"
     )
-    _add_session_options(parser, "the profile's")
+    _add_session_options(parser, "AWS_REGION, else the profile's")
 
 
 def _ids(text: str) -> list[str]:

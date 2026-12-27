@@ -519,9 +519,9 @@ def test_the_region_help_says_where_each_command_gets_it(capsys) -> None:
     from dsql_migrator.cli.main import main
 
     for command, default in (
-        ("deploy", "the cluster's, else the profile's"),
-        ("status", "the profile's"),
-        ("destroy", "the profile's"),
+        ("deploy", "the cluster's, else AWS_REGION, else the profile's"),
+        ("status", "AWS_REGION, else the profile's"),
+        ("destroy", "AWS_REGION, else the profile's"),
     ):
         with pytest.raises(SystemExit):
             main([command, "--help"])

@@ -15,6 +15,7 @@ import sys
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import pytest
@@ -61,6 +62,11 @@ def _check_against_botocore(service: str, operation: str, kwargs: dict) -> None:
     shape = model.operation_model(names[operation]).input_shape
     report = ParamValidator().validate(kwargs, shape)
     assert not report.has_errors(), report.generate_report()
+
+
+@pytest.fixture(autouse=True)
+def _no_region_from_this_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AWS_REGION", raising=False)
 
 
 def _error(code: str, operation: str = "Op", message: str = "no") -> ClientError:
@@ -523,6 +529,15 @@ def test_the_cluster_by_arn_endpoint_or_identifier(aws: FakeAws, dsql: str) -> N
 def test_the_region_of_the_cluster_wins_over_the_sessions(aws: FakeAws) -> None:
     aws.region_name = "us-west-2"
     _deploy(aws, Person(True), **FIRST)  # FakeAws.client asserts the region
+
+
+def test_aws_region_wins_over_the_profiles_but_not_over_the_option(monkeypatch) -> None:
+    # FAILS WITHOUT THE FIX: boto3 ignores AWS_REGION, so `status` looked in the profile's region.
+    session = SimpleNamespace(region_name="us-east-1")
+    assert app_deploy.session_region(None, session) == "us-east-1"
+    monkeypatch.setenv("AWS_REGION", "ap-northeast-2")
+    assert app_deploy.session_region(None, session) == "ap-northeast-2"
+    assert app_deploy.session_region("eu-west-1", session) == "eu-west-1"
 
 
 def test_region_conflicts_are_refused() -> None:

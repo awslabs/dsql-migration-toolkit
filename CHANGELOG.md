@@ -5,6 +5,21 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.606
+
+This release fixes Start CDC on a single EC2 host, and the region that the `deploy`, `status` and `destroy` commands use.
+
+### Fixed
+
+- **Start CDC no longer fails while it creates the Kafka topics.** This could happen on a single EC2 host and with a PostgreSQL source, most likely with many tables. Amazon MSK slows such requests down, and the tool took that for a connection failure. It now waits and goes on.
+- **The three commands now use `AWS_REGION`,** as the AWS CLI does. They ignored it, so `status` and `destroy` could answer that the stack does not exist. `--region` and the cluster's own region still come first.
+
+### Upgrade notes
+
+- **ECS Fargate: image-only update, no IAM change** (stop running jobs first). A MySQL source is not affected by the CDC problem there.
+- **Single EC2 host: deploy a new stack** under another `--stack-name`. A host installs the app only at its first boot.
+- **For the commands, update your checkout** (`git pull`). The sink plugin stays v60.
+
 ## v0.1.605
 
 This release completes the steps on the Cut over screen.

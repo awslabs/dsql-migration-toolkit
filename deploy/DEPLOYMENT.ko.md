@@ -185,7 +185,7 @@ uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" \
 
 | 값 | 어디서 찾나 | 직접 정하려면 |
 | --- | --- | --- |
-| 리전 | 클러스터의 ARN 또는 엔드포인트 | 클러스터 식별자만 줄 때 `--region`(없으면 프로파일의 리전) |
+| 리전 | 클러스터의 ARN 또는 엔드포인트 | 클러스터 식별자만 줄 때 `--region`(없으면 `AWS_REGION`, 그것도 없으면 프로파일의 리전) |
 | VPC, 소스의 보안 그룹과 포트 | 소스 데이터베이스 | `--source` 대신 `--vpc-id`, `--source-cidr`, `--source-port` |
 | 두 가용 영역의 서브넷 | VPC의 라우트 테이블. 외부로 나갈 수 있는 프라이빗 서브넷을 쓰고, 없으면 퍼블릭 서브넷을 쓰면서 태스크에 공인 IP를 붙입니다. 프라이빗 서브넷이 있지만 주소가 부족한 경우처럼 쓸 수 없으면 먼저 묻습니다 | `--subnets`, `--alb-subnets` |
 | 앱을 열 수 있는 범위 | `internal` ALB, VPC 자체의 주소 범위에만 개방, 로그인 없음 | `--allow-cidr`, `--public` |
@@ -313,7 +313,7 @@ uv run dsql-migration-toolkit destroy
 
 `status`는 스택의 상태, 이미지, URL을 보여 줍니다. `deploy`를 다시 실행하면
 [업데이트](#새-이미지-버전으로-업데이트)하고, `destroy`는 스택을 [삭제](#teardown)합니다. `--stack-name`과
-`--region`을 주지 않으면 기본 스택 이름과 프로파일의 리전을 씁니다.
+`--region`을 주지 않으면 기본 스택 이름과 `AWS_REGION`의 리전(없으면 프로파일의 리전)을 씁니다.
 
 같은 템플릿을 Console이나 AWS CLI로 직접 배포하려면 [직접 배포하기](REFERENCE.ko.md#직접-배포하기-console-또는-aws-cli)를 보세요.
 
@@ -530,7 +530,8 @@ aws ssm start-session --target "$INSTANCE_ID" \
 이미 쓰고 있으면 `localPortNumber`를 바꾸고 그 포트로 여세요. 서비스 상태는 SSM Run Command로
 `systemctl is-active dsql-migrator.service`와 `journalctl -u dsql-migrator`를 실행해 확인합니다.
 
-앱을 쓰는 동안 포트포워드 명령을 계속 실행해 두세요. 도구는 **Connect** 화면에서 시작합니다.
+앱을 쓰는 동안 포트포워드 명령을 계속 실행해 두세요. 계정의 자동 패치로 호스트가 재시작되는 등의 이유로
+연결이 끊기면 명령을 다시 실행하세요. 앱은 호스트와 함께 시작됩니다. 도구는 **Connect** 화면에서 시작합니다.
 [필요한 것을 준비](#앱-열기)한 다음, 매뉴얼을
 [소스와 타깃 연결](../docs/manual/ko/01-setup.md#15-소스와-타깃-연결)부터 따라가세요.
 

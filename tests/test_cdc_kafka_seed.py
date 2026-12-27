@@ -53,7 +53,20 @@ class _FakeAdmin:
         self._rec = recorder
         recorder.admin_kwargs = kw
 
+    def _paused(self):
+        # MSK Serverless throttles CreateTopics; kafka-python then fails the next request.
+        if self._rec.pauses > 0:
+            self._rec.pauses -= 1
+            raise _NodeNotReady("Node paused: {'throttle'}")
+
+    def list_topics(self):
+        self._paused()
+        return sorted(self._rec.listed_topics)
+
     def create_topics(self, topics):
+        self._paused()
+        self._rec.create_calls += 1
+        self._rec.pauses = self._rec.pauses_per_create
         for t in topics:
             if t.name in self._rec.existing_topics:
                 raise self._rec.already_exists_exc()
@@ -149,6 +162,10 @@ class _FakeProducer:
 class _Recorder:
     def __init__(self):
         self.created = []            # (name, partitions, configs)
+        self.listed_topics = set()   # what list_topics returns
+        self.create_calls = 0
+        self.pauses = 0              # requests that fail as throttled from now on
+        self.pauses_per_create = 0   # ... after each create_topics
         self.produced = []           # (topic, key, value)
         self.existing_topics = set()  # names that raise TopicAlreadyExistsError
         self.invalid_topics = set()  # names Kafka refuses: they raise InvalidTopicError
@@ -176,6 +193,10 @@ class _Recorder:
 
 
 class _TopicAlreadyExists(Exception):
+    pass
+
+
+class _NodeNotReady(Exception):
     pass
 
 
@@ -208,6 +229,7 @@ def _fake_kafka(monkeypatch, rec):
     errors_mod = types.ModuleType("kafka.errors")
     errors_mod.TopicAlreadyExistsError = _TopicAlreadyExists
     errors_mod.InvalidTopicError = _InvalidTopic
+    errors_mod.NodeNotReadyError = _NodeNotReady
     # AbstractTokenProvider base for iam_sasl_args' subclass shim.
     net = types.ModuleType("kafka.net")
     net_sasl = types.ModuleType("kafka.net.sasl")
@@ -247,6 +269,42 @@ def _wm(gtids="UUID:1-9"):
 # --------------------------------------------------------------------------- #
 # ensure_topics
 # --------------------------------------------------------------------------- #
+def _specs(n: int) -> "list[TopicSpec]":
+    return [TopicSpec(f"p.app.t{i}", 1, {}) for i in range(n)]
+
+
+def test_ensure_topics_waits_out_the_throttle_after_each_create(rec) -> None:
+    # FAILS WITHOUT THE FIX: the second create raised NodeNotReadyError, so Start CDC on the EC2
+    # host (and for a PostgreSQL source) never got past the topics.
+    rec.pauses_per_create = 2
+    waits: "list[float]" = []
+    ensure_topics("b", "us-east-1", _specs(16), admin_factory=rec.admin, sleep=waits.append)
+    assert [name for name, _p, _c in rec.created] == [s.name for s in _specs(16)]
+    assert rec.create_calls == 16 and waits == [0.5, 1.0] * 15
+
+
+def test_ensure_topics_sends_no_request_for_a_topic_that_exists(rec) -> None:
+    rec.listed_topics = {s.name for s in _specs(3)}
+    ensure_topics("b", "us-east-1", _specs(4), admin_factory=rec.admin)
+    assert [name for name, _p, _c in rec.created] == ["p.app.t3"] and rec.create_calls == 1
+
+
+def test_ensure_topics_gives_up_on_an_endless_throttle_within_the_lambdas_bounds(rec) -> None:
+    import re
+    from pathlib import Path
+
+    rec.pauses = 10**6
+    waits: "list[float]" = []
+    with pytest.raises(_NodeNotReady):
+        ensure_topics("b", "us-east-1", _specs(1), admin_factory=rec.admin, sleep=waits.append)
+    assert waits == [0.5, 1.0, 2.0, 4.0, 8.0, 8.0, 8.0] and rec.admin_closed
+    seeder = Path(__file__).resolve().parents[1] / "deploy/cdc-stack/lambda/seeder.py"
+    text = seeder.read_text(encoding="utf-8")
+    for name in ("_THROTTLE_RETRIES", "_THROTTLE_FIRST_WAIT_S", "_THROTTLE_MAX_WAIT_S"):
+        theirs = re.search(rf"^{name} = (.+)$", text, re.MULTILINE)
+        assert theirs and float(theirs.group(1)) == getattr(cdc_kafka_seed, name), name
+
+
 def test_ensure_topics_creates_each_spec_with_rf_minus_one(rec) -> None:
     specs = [
         TopicSpec("offsets", 1, {"cleanup.policy": "compact"}),
@@ -735,6 +793,9 @@ def test_the_retry_wraps_the_real_kafka_calls_not_a_throwaway_probe() -> None:
     attempts = {"n": 0}
 
     class _Admin:
+        def list_topics(self):
+            return []
+
         def create_topics(self, _new):
             attempts["n"] += 1
             if attempts["n"] < 3:

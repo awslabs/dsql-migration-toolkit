@@ -513,10 +513,13 @@ def resolve_region(request: DeployRequest, session: Any) -> str:
 
 
 def session_region(region: Optional[str], session: Any) -> str:
-    found = region or getattr(session, "region_name", None)
+    # As the AWS CLI does. boto3 reads AWS_DEFAULT_REGION only, so without this an exported
+    # AWS_REGION (which the deployment guide sets) was ignored and the stack "not found".
+    found = region or os.environ.get("AWS_REGION") or getattr(session, "region_name", None)
     if not found:
         raise UsageError(
-            "No AWS region: give --region, or set a default region for the profile."
+            "No AWS region: give --region, set AWS_REGION, or set a default region for the "
+            "profile."
         )
     return str(found)
 

@@ -164,12 +164,40 @@ def _import_kafka():
 # --------------------------------------------------------------------------- #
 # Topic creation
 # --------------------------------------------------------------------------- #
+# MSK Serverless THROTTLES CreateTopics. kafka-python then pauses the broker connection for
+# the time the response carries (a few hundred ms), and the next request on it fails at once
+# with NodeNotReadyError ("Node paused: {'throttle'}") instead of waiting. The Lambda seeder
+# waits it out (``_throttle_tolerant``); this path did not, so creating the topics of 14
+# tables failed on the second request of all 24 broker-wait attempts, and the error blamed
+# the network and IAM (seen live on the EC2 host, 2026-12-27). Same bounds as the Lambda: at
+# most ~31 s per request. A test keeps the two in step.
+_THROTTLE_RETRIES = 8
+_THROTTLE_FIRST_WAIT_S = 0.5
+_THROTTLE_MAX_WAIT_S = 8.0
+
+
+def _throttle_tolerant(
+    call: Callable[[], _T], paused: type[BaseException], sleep: Callable[[float], None]
+) -> _T:
+    """Run ``call()``; while the broker connection is ``paused``, wait and retry, bounded."""
+    wait = _THROTTLE_FIRST_WAIT_S
+    for _ in range(_THROTTLE_RETRIES - 1):
+        try:
+            return call()
+        except paused:
+            _LOGGER.info("cdc-seed: broker throttled the request; retrying in %.1fs", wait)
+            sleep(wait)
+            wait = min(wait * 2, _THROTTLE_MAX_WAIT_S)
+    return call()
+
+
 def ensure_topics(
     bootstrap: str,
     region: str,
     specs: Sequence[TopicSpec],
     *,
     admin_factory: Optional[Callable[..., Any]] = None,
+    sleep: Optional[Callable[[float], None]] = None,
 ) -> None:
     """Create each topic in ``specs`` (idempotent), one by one.
 
@@ -178,8 +206,9 @@ def ensure_topics(
     replication_factor=-1, topic_configs=spec.configs)``. ``replication_factor=-1``
     lets the broker apply its default (required for MSK Serverless) and is supplied
     here because it is a uniform I/O-execution constant, not a per-topic decision.
-    An already-existing topic is left as-is (``TopicAlreadyExistsError`` swallowed),
-    matching the Lambda and keeping re-runs idempotent.
+    The existing topics are read once and only the missing ones are created, so a retry or
+    a Start after a Stop sends no request per existing topic (those trip the throttle too).
+    A topic that appears in between is left as-is (``TopicAlreadyExistsError`` swallowed).
 
     A topic Kafka refuses raises :class:`CdcSeedError` at once, naming it: the topics
     before it stay created and none after it is tried. kafka-python raises the error
@@ -197,20 +226,25 @@ def ensure_topics(
     (
         KafkaAdminClient, _C, _P, _TP, NewTopic, TopicAlreadyExistsError, InvalidTopicError,
     ) = _import_kafka()
+    from kafka.errors import NodeNotReadyError
+
+    _sleep = sleep or time.sleep
     factory = admin_factory or KafkaAdminClient
     admin = factory(bootstrap_servers=bootstrap, **iam_sasl_args(region))
     try:
+        existing = set(_throttle_tolerant(admin.list_topics, NodeNotReadyError, _sleep) or ())
         for spec in specs:
+            if spec.name in existing:
+                continue
+            new_topic = NewTopic(
+                name=spec.name,
+                num_partitions=spec.partitions,
+                replication_factor=-1,
+                topic_configs=dict(spec.configs),
+            )
             try:
-                admin.create_topics(
-                    [
-                        NewTopic(
-                            name=spec.name,
-                            num_partitions=spec.partitions,
-                            replication_factor=-1,
-                            topic_configs=dict(spec.configs),
-                        )
-                    ]
+                _throttle_tolerant(
+                    lambda: admin.create_topics([new_topic]), NodeNotReadyError, _sleep
                 )
             except TopicAlreadyExistsError:
                 continue
@@ -479,7 +513,9 @@ def seed_kafka_prep(
     )
     _retry(
         "creating the CDC topics",
-        lambda: ensure_topics(bootstrap, region, specs, admin_factory=admin_factory),
+        lambda: ensure_topics(
+            bootstrap, region, specs, admin_factory=admin_factory, sleep=sleep
+        ),
     )
 
     # (2) CONDITIONAL: seed the connect-offsets record only for a gapless handoff.

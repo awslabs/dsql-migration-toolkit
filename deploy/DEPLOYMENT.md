@@ -194,7 +194,7 @@ uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" \
 
 | Value | Where it comes from | To choose it yourself |
 | --- | --- | --- |
-| Region | The cluster's ARN or endpoint | `--region`, for a bare cluster identifier (else your profile's region) |
+| Region | The cluster's ARN or endpoint | `--region`, for a bare cluster identifier (else `AWS_REGION`, else your profile's region) |
 | VPC, source security group and port | The source database | `--vpc-id`, `--source-cidr`, `--source-port` instead of `--source` |
 | Subnets, in two Availability Zones | The VPC's route tables: private ones with an outbound route, else public ones with a public IP address for the task. It asks first when private ones exist but do not fit, such as full ones | `--subnets`, `--alb-subnets` |
 | Who can open the app | An `internal` ALB, open to the VPC's own address range, with no sign-in | `--allow-cidr`, `--public` |
@@ -324,7 +324,8 @@ uv run dsql-migration-toolkit destroy
 
 `status` shows the stack's state, image and URL. `deploy` again
 [updates](#update-to-a-new-image-version) it, and `destroy` [deletes](#teardown) it. They use
-the default stack name and your profile's region unless you give `--stack-name` and `--region`.
+the default stack name, and the region in `AWS_REGION` or else your profile's, unless you give
+`--stack-name` and `--region`.
 
 To deploy the same template yourself from the Console or the AWS CLI, see
 [Deploy by hand](REFERENCE.md#deploy-by-hand-console-or-aws-cli).
@@ -555,7 +556,8 @@ such as by the tool running locally, change `localPortNumber` and open that port
 service health over SSM Run Command with `systemctl is-active dsql-migrator.service` and
 `journalctl -u dsql-migrator`.
 
-Keep the port-forward command running while you use the app. The tool opens at **Connect**:
+Keep the port-forward command running while you use the app. If it stops, for example because your
+account's automatic patching restarted the host, run it again: the app starts with the host. The tool opens at **Connect**:
 [have these ready](#open-the-app), then follow the manual from
 [Connect to your source and target](../docs/manual/en/01-setup.md#15-connect-to-your-source-and-target).
 
