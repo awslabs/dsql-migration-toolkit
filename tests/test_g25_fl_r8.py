@@ -220,7 +220,7 @@ def test_full_load_only_cut_over_takes_a_fresh_copy_with_drop_and_reload() -> No
     # delete made since the snapshot, and a row-count MATCH cannot see a stale value, so the
     # application went live on stale rows.
     steps = _cutover_steps(cdc_in_use=False)
-    assert list(steps) == ["1", "2", "3", "4", "5"]
+    assert list(steps) == ["1", "2", "3", "4", "5", "6"]
     step2 = steps["2"]
     assert step2.startswith("If the source took writes since the snapshot, " + _DROP_RELOAD)
     assert ("the default Append only adds missing rows and applies no update or delete made "
@@ -244,9 +244,9 @@ def test_the_cut_over_step_matches_the_manual() -> None:
     assert "the default Append only adds missing rows and applies no update or delete" in step2
 
 
-def test_the_cdc_cut_over_steps_are_unchanged() -> None:
+def test_the_cdc_cut_over_steps_take_no_fresh_copy() -> None:
     steps = _cutover_steps(cdc_in_use=True)
-    assert list(steps) == ["1", "2", "3", "4", "5", "6"]
+    assert list(steps) == ["1", "2", "3", "4", "5", "6", "7", "8"]
     assert "Drop & reload" not in " ".join(steps.values())
 
 

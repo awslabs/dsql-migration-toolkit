@@ -380,7 +380,7 @@ def test_none_leaves_the_screen_unchanged(cdc_in_use: bool) -> None:
     assert "TIME ZONE" not in plain.body()
 
 
-@pytest.mark.parametrize("cdc_in_use, numbers", [(True, 6), (False, 5)])
+@pytest.mark.parametrize("cdc_in_use, numbers", [(True, 8), (False, 6)])
 def test_the_block_follows_the_triggers_block_and_precedes_the_rollback_notice(
     cdc_in_use: bool, numbers: int
 ) -> None:

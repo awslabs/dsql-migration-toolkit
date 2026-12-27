@@ -412,7 +412,7 @@ def test_with_no_item_the_result_is_a_success_row_or_the_enable_statements() -> 
     assert "source's list" not in ui.body() and "0 of 0" not in ui.body()
 
 
-@pytest.mark.parametrize("cdc_in_use, numbers", [(True, 6), (False, 5)])
+@pytest.mark.parametrize("cdc_in_use, numbers", [(True, 8), (False, 6)])
 def test_the_numbered_steps_stay_and_the_block_sits_before_the_rollback_notice(
     cdc_in_use: bool, numbers: int
 ) -> None:

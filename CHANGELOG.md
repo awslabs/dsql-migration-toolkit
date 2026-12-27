@@ -5,6 +5,21 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.605
+
+This release completes the steps on the Cut over screen.
+
+### Fixed
+
+- **The steps for a CDC migration now say when to end the maintenance mode:** after the application is repointed and tested.
+- **Both step lists name the items to complete before you repoint,** such as foreign keys and sequences.
+- **Both lists say to keep the source read-only,** so that you can still go back.
+
+### Upgrade notes
+
+- **App stack: image-only update, no IAM change** (stop running jobs first).
+- **CDC: no change;** the sink plugin stays v60.
+
 ## v0.1.604
 
 This release adds a Require TLS setting for the source connection.

@@ -3155,6 +3155,15 @@ def _render_cutover_section(
                 "switch with a rollback path."
             ),
         )
+        prepare = (
+            "Complete the items shown below these steps, if any, such as foreign keys and "
+            "sequences."
+        )
+        # The source stays read-only: only the application's maintenance mode ends.
+        end_maintenance = (
+            "End the maintenance mode: your application now runs on Aurora DSQL. Keep "
+            f"{source_engine} read-only."
+        )
         if cdc_in_use:
             steps = (
                 ("1", "Let CDC catch up: on the Data Migration step, watch the CDC "
@@ -3179,10 +3188,12 @@ def _render_cutover_section(
                  "CDC dead-letter queue before this runbook opens; a dead letter found "
                  "by a later read (each time you reopen this step, at most once a "
                  "minute) locks it again until that table is re-checked."),
-                ("5", "Repoint your application to the Aurora DSQL endpoint "
+                ("5", prepare),
+                ("6", "Repoint your application to the Aurora DSQL endpoint "
                  "(PostgreSQL wire, IAM-token auth — no password) and smoke-test "
                  "the critical read/write paths."),
-                ("6", "Once you're confident, tear the CDC pipeline down: click "
+                ("7", end_maintenance),
+                ("8", "Once you're confident, tear the CDC pipeline down: click "
                  "Start over (top right) and choose \"Delete all CDC "
                  "infrastructure\". Do this LAST — it ends replication. It stops "
                  "MSK / MSK Connect / NAT cost AND clears the old stack, which a "
@@ -3204,10 +3215,11 @@ def _render_cutover_section(
                  "here in CHECKSUM mode."),
                 ("3", "Confirm a clean MATCH on this screen — that's the go/no-go "
                  "gate."),
-                ("4", "Repoint your application to the Aurora DSQL endpoint "
+                ("4", prepare),
+                ("5", "Repoint your application to the Aurora DSQL endpoint "
                  "(PostgreSQL wire, IAM-token auth — no password) and smoke-test "
                  "the critical read/write paths."),
-                ("5", "Lift the freeze — your application is now live on DSQL."),
+                ("6", end_maintenance),
             )
         steps_heading = (
             "Steps to cut over (with CDC)"

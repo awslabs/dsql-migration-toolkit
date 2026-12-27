@@ -9,12 +9,9 @@ What they say of Require TLS is tested in test_require_tls.
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 import pytest
-
-from dsql_migrator.core import s3_provision
 
 LANGUAGES = ("en", "ko", "ja")
 _ROOT = Path(__file__).resolve().parents[1]
@@ -35,9 +32,10 @@ def _entry(language: str) -> str:
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
-def test_the_entry_is_on_top_and_the_languages_match(language: str) -> None:
+def test_the_entry_follows_0_1_605_and_the_languages_match(language: str) -> None:
     versions = re.findall(r"^## (v\d+\.\d+\.\d+)$", _text(language), re.MULTILINE)
-    assert versions[:2] == ["v0.1.604", "v0.1.603"]
+    assert versions.index("v0.1.604") == versions.index("v0.1.605") + 1
+    assert versions.index("v0.1.603") == versions.index("v0.1.604") + 1
     assert re.findall(r"^### (.+)$", _entry(language), re.MULTILINE) == _HEADINGS[language]
 
     def bullets(lang: str) -> "list[int]":
@@ -47,12 +45,6 @@ def test_the_entry_is_on_top_and_the_languages_match(language: str) -> None:
     assert bullets(language) == bullets("en")
     for name in ("Require TLS", "`DB_REQUIRE_TLS=true`", "Start CDC", "v60"):
         assert name in _entry(language), (language, name)
-
-
-def test_the_entry_is_pyprojects_version_and_keeps_the_sink_plugin() -> None:
-    pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.1.604"
-    assert int(s3_provision.PLUGIN_VERSION[1:]) >= 60
 
 
 @pytest.mark.parametrize("language", LANGUAGES)

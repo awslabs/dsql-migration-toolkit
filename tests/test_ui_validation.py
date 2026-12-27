@@ -2274,6 +2274,29 @@ def test_cutover_section_cdc_includes_drain_and_teardown() -> None:
     assert "rollback" in blob.lower()
 
 
+@pytest.mark.parametrize("cdc_in_use", (True, False))
+def test_cutover_steps_prepare_then_repoint_then_end_maintenance(cdc_in_use: bool) -> None:
+    # The CDC list never said when to end the maintenance mode; the Full Load one said
+    # "Lift the freeze", which reads as making the source writable again.
+    from dsql_migrator.ui.validation import _render_cutover_section
+
+    ui = _CutoverUi()
+    _render_cutover_section(ui, _cutover_summary(), _no_drift(), cdc_in_use=cdc_in_use)
+
+    def at(start: str) -> int:
+        (index,) = [i for i, text in enumerate(ui.texts) if text.startswith(start)]
+        return index
+
+    prepare = at("Complete the items shown below these steps, if any")
+    repoint = at("Repoint your application")
+    end = at("End the maintenance mode")
+    assert prepare < repoint < end
+    assert "Keep MySQL read-only" in ui.texts[end]
+    assert not any("Lift the freeze" in text for text in ui.texts)
+    if cdc_in_use:
+        assert end < at("Once you're confident, tear the CDC pipeline down")
+
+
 def test_source_engine_word_maps_source_type() -> None:
     # The cut-over runbook names the source engine ("stops writing to MySQL");
     # a PostgreSQL source must get "PostgreSQL", and an unresolvable source falls
