@@ -124,9 +124,10 @@ def test_orphan_rows_alone_are_fixed_on_the_source_not_reloaded(mtype, streamed,
         assert len(steps) == 4 and "Start CDC" not in body
     else:
         assert len(steps) == 3 and "Start CDC if it is not running" in steps[1]
-    # The check counts a source key whatever Schema Conversion strips.
-    assert ("leave it out in Schema Conversion, turn off Check for orphan records and re-run "
-            "Validation") in body
+    # The check counts a source key whatever Schema Conversion strips. No key can be left out
+    # on its own.
+    assert ("turn off Preserve foreign keys in Schema Conversion (this applies to all of them), "
+            "turn off Check for orphan records and re-run Validation") in body
 
 
 def test_only_a_mysql_cdc_stream_can_leave_orphans_the_source_does_not_have() -> None:

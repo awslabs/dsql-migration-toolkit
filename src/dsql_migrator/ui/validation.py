@@ -6717,8 +6717,9 @@ def _render_orphan_recovery(
                 if mysql_source and not full_load_only
                 else ""
             )
-            + " If you do not want a foreign key, leave it out in Schema Conversion, turn off "
-            "Check for orphan records and re-run Validation."
+            + " If you do not want foreign keys on Aurora DSQL, turn off Preserve foreign keys "
+            "in Schema Conversion (this applies to all of them), turn off Check for orphan "
+            "records and re-run Validation."
         ),
     )
     _render_recovery_steps(
@@ -7950,8 +7951,9 @@ def _render_orphans(ui: object, report: ValidationReport) -> None:
                     + (f" and {len(unchecked) - 5} more" if len(unchecked) > 5 else "")
                     + ": the parent table is not on Aurora DSQL, so their orphan rows "
                     "could not be counted, and the keys cannot be applied there either. "
-                    "Migrate the parent table, or leave the foreign key out in Schema "
-                    "Conversion."
+                    "Migrate the parent table, or turn off Preserve foreign keys in Schema "
+                    "Conversion if you do not want foreign keys on Aurora DSQL (this applies "
+                    "to all of them)."
                 ),
             )
         if not report.orphan_findings:

@@ -684,7 +684,10 @@ def foreign_key_columns(
                             table=name, column=column, column_type=column_type,
                             referenced_table=fk.referenced_table, referenced_column=referenced,
                             referenced_type=referenced_type,
-                            loaded=name in selected and fk.referenced_table in selected,
+                            not_loaded=next(
+                                (t for t in (name, fk.referenced_table) if t not in selected),
+                                None,
+                            ),
                         )
                     )
     return found

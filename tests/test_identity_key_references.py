@@ -484,20 +484,50 @@ def test_the_check_fails_on_the_ddl_and_warns_on_an_older_target() -> None:
     assert row.status is PrerequisiteStatus.FAIL and row.required and row.target == "app.orders"
     assert both.format("decimal(20,0)") in row.detail
     assert "change `user_id` to bigint" in row.remediation
+    # The one way to leave a key out: its statement is read-only in Schema Conversion.
+    assert "turn off Preserve foreign keys" in row.remediation
+    assert "ALTER TABLE" not in row.remediation
 
     # The DDL agrees, but app.orders was not applied again after the choice.
     held = {"app.orders": {"user_id": "numeric"}, "app.users": {"id": "bigint"}}
     (row,) = check_foreign_key_types([_key("bigint")], held)
     assert row.status is PrerequisiteStatus.WARN and not row.required
     assert row.detail.startswith("On the target, " + both.format("numeric"))
-    assert "Apply `app.orders`, `app.users` again with Replace" in row.remediation
+    # Only the table whose type is old, and in time for the load.
+    assert row.remediation.startswith("Apply `app.orders` again with Replace in Step 2")
+    assert "before the load, or choose Drop & reload" in row.remediation
+    assert "app.users" not in row.remediation
 
     # No row when the target agrees, or does not hold the tables yet.
     held["app.orders"]["user_id"] = "bigint"
     assert check_foreign_key_types([_key("bigint")], held) == []
     assert check_foreign_key_types([_key("bigint")], {}) == []
     # A parent this run does not load is judged by the target alone.
-    assert check_foreign_key_types([_key(loaded=False)], {}) == []
+    assert check_foreign_key_types([_key(not_loaded="app.users")], {}) == []
+
+
+def test_a_table_outside_the_run_is_loaded_again_not_only_replaced() -> None:
+    # FAILS WITHOUT THE FIX: "Apply app.orders, app.users again with Replace" emptied the
+    # child of an earlier run, which this one does not load.
+    held = {"app.orders": {"user_id": "numeric"}, "app.users": {"id": "bigint"}}
+    (row,) = check_foreign_key_types([_key("bigint", not_loaded="app.orders")], held)
+    assert row.status is PrerequisiteStatus.WARN
+    assert row.remediation == (
+        "This run does not load `app.orders`. Select it too and load it with Drop & reload: "
+        "Replace alone leaves it empty.")
+    # Its DDL has the old type as well: that is changed first.
+    (row,) = check_foreign_key_types([_key(not_loaded="app.orders")], held)
+    assert row.remediation.startswith(
+        "In Step 2 (Schema Conversion), edit the target DDL of `app.orders`: change `user_id` "
+        "to bigint. This run does not load `app.orders`.")
+
+
+def test_which_table_of_a_key_is_outside_the_run() -> None:
+    applied = _applied(SchemaConversionState(), [USERS, ORDERS])
+    for tables, expected in ((["app.users"], "app.orders"), (["app.orders"], "app.users"),
+                             (["app.users", "app.orders"], None)):
+        (key,) = [k for k in foreign_key_columns(applied, tables) if k.table == "app.orders"]
+        assert key.not_loaded == expected
 
 
 def test_the_prerequisite_report_blocks_the_load() -> None:
@@ -613,6 +643,7 @@ def test_the_load_does_not_start_on_a_mismatch(monkeypatch) -> None:
     assert built == [] and runs == []
     assert "The load did not start: `app.orders.user_id` is decimal, but `app.users.id`" in (
         state.error or "")
+    assert "turn off Preserve foreign keys" in state.error and "ALTER TABLE" not in state.error
 
 
 def test_the_load_starts_with_the_types_that_follow(monkeypatch) -> None:

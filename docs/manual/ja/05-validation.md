@@ -151,7 +151,7 @@ Validation は通常、テーブルを小さなページに分けて読みます
 | 結果 | 影響 | 対処 |
 |---|---|---|
 | 孤児行が見つかった | Not ready for cut-over になります。**Cut-over readiness** の **No orphan rows** の行が不合格になります。 | ソースで行を直します。[孤児行を直す](#孤児行を直す) を参照してください。 |
-| **N foreign key(s) not checked** | 判定には影響しません。親テーブルが Aurora DSQL にありません。 | 親テーブルを移行するか、Schema Conversion でその外部キーを外します。 |
+| **N foreign key(s) not checked** | 判定には影響しません。親テーブルが Aurora DSQL にありません。 | 親テーブルを移行します。Aurora DSQL に外部キーが不要な場合は、Schema Conversion で **Preserve foreign keys** をオフにします。この設定は、すべての外部キーに適用されます。 |
 | **The orphan check could not run** | テーブルは一致とみなされません。行数とチェックサムは表示されたままです。 | **Orphan records** に示された原因を解消して **Re-check** を選択するか、**Check for orphan records** をオフにしてもう一度実行します。 |
 
 検査が失敗する例として、外部キー列の型が親のキーと合わなくなった場合があります。データが一致していれば、テーブルの結果は *orphan check could not run* になり、**Cut-over readiness** の **Orphan check ran** の行が不合格になります。ロードし直しても解決しません。**How to recover** にも、埋め戻すものがないと表示されます。
@@ -171,7 +171,7 @@ Validation は通常、テーブルを小さなページに分けて読みます
 
 MySQL ソースで CDC を使う場合は、Aurora DSQL だけに孤児行があることがあります。`ON DELETE` や `ON UPDATE` の動作による変更を、CDC は伝えないためです。その場合は、[子のテーブルをロードし直してください](#テーブルを-1-つロードし直す)。
 
-外部キーが不要な場合は、Schema Conversion でそのキーを外し、**Check for orphan records** をオフにしてから、Validation をもう一度実行してください。この検査は、Schema Conversion で外したキーも含めて、ソースの外部キーを調べます。
+Aurora DSQL に外部キーが不要な場合は、Schema Conversion で **Preserve foreign keys** をオフにします。この設定は、すべての外部キーに適用されます。次に、**Check for orphan records** をオフにしてから、Validation をもう一度実行してください。この検査は、**Preserve foreign keys** がオフでも、ソースの外部キーを調べます。
 
 ## 5.4 不一致を調査して修復する
 

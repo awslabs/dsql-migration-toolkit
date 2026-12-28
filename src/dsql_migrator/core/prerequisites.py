@@ -590,12 +590,15 @@ _FOREIGN_KEY_KINDS = {
 _FOREIGN_KEY_NUMBERS = ("integer", "numeric", "float")
 
 
+def _foreign_key_kind(type_sql: str) -> Optional[str]:
+    return _FOREIGN_KEY_KINDS.get(type_sql.split("(", 1)[0].strip().lower())
+
+
 def foreign_key_types_match(column_type: str, referenced_type: str) -> bool:
     """Whether a foreign key may go from a ``column_type`` column to a ``referenced_type``
     one: PostgreSQL's rule (else 42804, "Key columns are of incompatible types"). ``True``
     for a type this does not know, so nothing is refused on a guess."""
-    child = _FOREIGN_KEY_KINDS.get(column_type.split("(", 1)[0].strip().lower())
-    parent = _FOREIGN_KEY_KINDS.get(referenced_type.split("(", 1)[0].strip().lower())
+    child, parent = _foreign_key_kind(column_type), _foreign_key_kind(referenced_type)
     if child is None or parent is None or child == parent:
         return True
     if child in _FOREIGN_KEY_NUMBERS and parent in _FOREIGN_KEY_NUMBERS:
@@ -606,8 +609,7 @@ def foreign_key_types_match(column_type: str, referenced_type: str) -> bool:
 @dataclass(frozen=True)
 class ForeignKeyColumns:
     """One column of a foreign key the migration adds, the column it references, and the
-    type of each. ``loaded``: both tables are in this run, so a Drop & reload creates them
-    with these types."""
+    type of each. ``not_loaded``: the one of the two tables this run does not load, if any."""
 
     table: str
     column: str
@@ -615,7 +617,7 @@ class ForeignKeyColumns:
     referenced_table: str
     referenced_column: str
     referenced_type: str
-    loaded: bool = True
+    not_loaded: Optional[str] = None
 
     @property
     def types_match(self) -> bool:
@@ -632,6 +634,50 @@ class ForeignKeyColumns:
         )
 
 
+def _change_foreign_key_columns(keys: "Sequence[ForeignKeyColumns]") -> str:
+    """The DDL edit that gives each of one table's columns the type of the one it references."""
+    return (
+        f"In Step 2 (Schema Conversion), edit the target DDL of `{keys[0].table}`: change "
+        + ", ".join(f"`{key.column}` to {key.referenced_type}" for key in keys)
+        + "."
+    )
+
+
+def _recreate_foreign_key_tables(
+    pairs: "Sequence[tuple[ForeignKeyColumns, ForeignKeyColumns]]",
+) -> str:
+    """What gives the target the types of the DDL, for one table's ``(DDL, live)`` columns:
+    only a table whose live type is not its DDL's is named, and one outside the run is
+    loaded again, not only replaced."""
+    to_edit = [key for key, _live in pairs if not key.types_match]
+    in_run: list[str] = []
+    outside: list[str] = []
+    for key, live in pairs:
+        stale = [
+            name
+            for name, ddl_type, live_type in (
+                (key.table, key.column_type, live.column_type),
+                (key.referenced_table, key.referenced_type, live.referenced_type),
+            )
+            if _foreign_key_kind(ddl_type) != _foreign_key_kind(live_type)
+        ]
+        for name in stale or [key.table]:
+            (outside if name == key.not_loaded else in_run).append(f"`{name}`")
+    steps = [_change_foreign_key_columns(to_edit)] if to_edit else []
+    if in_run:
+        steps.append(
+            f"Apply {', '.join(dict.fromkeys(in_run))} again with Replace in Step 2 (Schema "
+            "Conversion) before the load, or choose Drop & reload for the load, so that the "
+            "target has the types of the DDL there."
+        )
+    if outside:
+        steps.append(
+            f"This run does not load {', '.join(dict.fromkeys(outside))}. Select it too and "
+            "load it with Drop & reload: Replace alone leaves it empty."
+        )
+    return " ".join(steps)
+
+
 def check_foreign_key_types(
     foreign_keys: "Iterable[ForeignKeyColumns]",
     live_types: "Mapping[str, Mapping[str, str]]",
@@ -639,14 +685,15 @@ def check_foreign_key_types(
     """One row per table with a foreign key Aurora DSQL would refuse for its columns' types
     (42804); none when every key matches.
 
-    FAIL: the target DDL of the two tables disagrees. WARN: the DDL agrees, but the target
-    still holds a type from before -- a table not applied again after a primary-key choice --
-    which a Drop & reload also corrects.
+    FAIL: the target DDL of the two tables, both in this run, disagrees. WARN: the target
+    holds a type that does not match -- a table not applied again after a primary-key choice,
+    or one this run does not load. A Replace corrects it before the load, a Drop & reload
+    with it; a table outside the run would only be emptied by a Replace.
     """
     in_ddl: "dict[str, list[ForeignKeyColumns]]" = {}
-    on_target: "dict[str, list[ForeignKeyColumns]]" = {}
+    on_target: "dict[str, list[tuple[ForeignKeyColumns, ForeignKeyColumns]]]" = {}
     for key in foreign_keys:
-        if key.loaded and not key.types_match:
+        if key.not_loaded is None and not key.types_match:
             in_ddl.setdefault(key.table, []).append(key)
             continue
         held = live_types.get(key.table, {}).get(key.column)
@@ -655,7 +702,7 @@ def check_foreign_key_types(
             continue
         live = replace(key, column_type=held, referenced_type=referenced)
         if not live.types_match:
-            on_target.setdefault(key.table, []).append(live)
+            on_target.setdefault(key.table, []).append((key, live))
 
     title = "Foreign key columns have matching types"
     refused = (
@@ -671,18 +718,14 @@ def check_foreign_key_types(
             target=table,
             detail=f"{'; '.join(key.mismatch for key in keys)}. {refused}",
             remediation=(
-                f"In Step 2 (Schema Conversion), edit the target DDL of `{table}`: change "
-                + ", ".join(f"`{key.column}` to {key.referenced_type}" for key in keys)
-                + ". Then apply the table with Replace. If you do not want the foreign key on "
-                "Aurora DSQL, delete its ALTER TABLE statement from the DDL instead."
+                f"{_change_foreign_key_columns(keys)} Then apply the table with Replace. If "
+                "you do not want foreign keys on Aurora DSQL, turn off Preserve foreign keys "
+                "there instead (this applies to all of them)."
             ),
         )
         for table, keys in in_ddl.items()
     ]
-    for table, keys in on_target.items():
-        tables = ", ".join(
-            f"`{name}`" for name in dict.fromkeys((table, *(k.referenced_table for k in keys)))
-        )
+    for table, pairs in on_target.items():
         rows.append(
             PrerequisiteResult(
                 check_id=PrerequisiteCheckId.FOREIGN_KEY_TYPES,
@@ -690,11 +733,8 @@ def check_foreign_key_types(
                 status=PrerequisiteStatus.WARN,
                 required=False,
                 target=table,
-                detail=f"On the target, {'; '.join(key.mismatch for key in keys)}. {refused}",
-                remediation=(
-                    f"Apply {tables} again with Replace in Step 2 (Schema Conversion), so "
-                    "that the target has the types of the DDL there."
-                ),
+                detail=f"On the target, {'; '.join(live.mismatch for _, live in pairs)}. {refused}",
+                remediation=_recreate_foreign_key_tables(pairs),
             )
         )
     return rows

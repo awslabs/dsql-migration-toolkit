@@ -260,6 +260,8 @@ a PostgreSQL `numeric` column.
   `bigint` in the DDL.
 
 If the types of a foreign key do not match, the prerequisite check fails and the load does not start.
+If you do not want foreign keys on Aurora DSQL, turn off **Preserve foreign keys** instead. This
+applies to all of them.
 
 The tool moves each identity past the loaded ids after a complete Full Load, and again at cut over.
 The application's first insert after cut over then cannot collide

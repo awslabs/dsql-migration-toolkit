@@ -198,7 +198,7 @@ parent. The **Orphan records** section shows the result:
 | Result | Effect | What to do |
 |---|---|---|
 | Orphan rows found | Not ready for cut-over. **Cut-over readiness** shows a failed **No orphan rows** row. | Fix the rows on the source. See [Fix orphan rows](#fix-orphan-rows). |
-| **N foreign key(s) not checked** | None on the verdict. The parent table is not on Aurora DSQL. | Migrate the parent table, or leave the foreign key out in Schema Conversion. |
+| **N foreign key(s) not checked** | None on the verdict. The parent table is not on Aurora DSQL. | Migrate the parent table. If you do not want foreign keys on Aurora DSQL, turn off **Preserve foreign keys** in Schema Conversion. This applies to all of them. |
 | **The orphan check could not run** | The table is not matched. Its counts and checksum stay visible. | Fix the cause that **Orphan records** names and choose **Re-check**, or turn off **Check for orphan records** and run again. |
 
 A check can fail, for example, because a foreign key column's type no longer matches its
@@ -227,9 +227,10 @@ With a MySQL source and CDC, a row can be an orphan on Aurora DSQL only, because
 carry the changes of an `ON DELETE` or `ON UPDATE` action. In that case,
 [reload the child table](#reload-one-table).
 
-If you do not want a foreign key, leave it out in Schema Conversion, turn off **Check for
-orphan records** and run Validation again. The check covers the source's foreign keys, also
-those that you left out.
+If you do not want foreign keys on Aurora DSQL, turn off **Preserve foreign keys** in Schema
+Conversion. This applies to all of them. Then turn off **Check for orphan records** and run
+Validation again. The check covers the source's foreign keys, also when **Preserve foreign keys**
+is off.
 
 ## 5.4 Investigate and repair a mismatch
 

@@ -192,7 +192,7 @@ Validation은 보통 테이블을 작은 페이지로 나누어 읽습니다. �
 | 결과 | 영향 | 할 일 |
 |---|---|---|
 | 고아 행이 발견됨 | Cut over할 수 없습니다. **Cut-over readiness**의 **No orphan rows** 행이 실패로 나옵니다. | 소스에서 행을 고칩니다. [고아 행 고치기](#고아-행-고치기)를 보세요. |
-| **N foreign key(s) not checked** | 판정에는 영향이 없습니다. 부모 테이블이 Aurora DSQL에 없습니다. | 부모 테이블을 마이그레이션하거나, Schema Conversion에서 그 외래 키를 뺍니다. |
+| **N foreign key(s) not checked** | 판정에는 영향이 없습니다. 부모 테이블이 Aurora DSQL에 없습니다. | 부모 테이블을 마이그레이션합니다. Aurora DSQL에 외래 키가 필요 없다면 Schema Conversion에서 **Preserve foreign keys**를 끕니다. 이 설정은 모든 외래 키에 적용됩니다. |
 | **The orphan check could not run** | 테이블이 일치로 처리되지 않습니다. 행 수와 체크섬은 그대로 볼 수 있습니다. | **Orphan records**에 나온 원인을 고치고 **Re-check**를 선택합니다. 또는 **Check for orphan records**를 끄고 다시 실행합니다. |
 
 예를 들어 외래 키 컬럼의 타입이 부모 키와 더 이상 맞지 않으면 검사가 실패할 수 있습니다. 데이터가 일치했다면
@@ -219,8 +219,9 @@ DSQL에 없을 때도 고아 행이 생깁니다.
 MySQL 소스에서 CDC를 쓰면 Aurora DSQL에만 고아 행이 있을 수 있습니다. CDC는 `ON DELETE`나 `ON UPDATE` 동작이
 바꾼 행을 전달하지 않기 때문입니다. 이때는 [자식 테이블을 다시 적재](#테이블-하나-다시-적재하기)하세요.
 
-외래 키가 필요 없다면 Schema Conversion에서 그 키를 빼고, **Check for orphan records**를 끈 뒤 Validation을 다시
-실행하세요. 이 검사는 Schema Conversion에서 뺀 키까지 포함해 소스의 외래 키를 확인합니다.
+Aurora DSQL에 외래 키가 필요 없다면 Schema Conversion에서 **Preserve foreign keys**를 끄세요. 이 설정은 모든 외래
+키에 적용됩니다. 그런 다음 **Check for orphan records**를 끄고 Validation을 다시 실행하세요. 이 검사는 **Preserve
+foreign keys**를 꺼도 소스의 외래 키를 확인합니다.
 
 ## 5.4 불일치 조사와 복구
 

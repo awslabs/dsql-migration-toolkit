@@ -250,7 +250,8 @@ MySQL `AUTO_INCREMENT` 키, 또는 PostgreSQL `serial` 키나 identity 키에 �
 - 이 키를 참조하는 테이블도 다시 적용하세요. Aurora DSQL에 이미 있다면 **Replace**를 쓰세요.
 - 직접 편집한 DDL은 도구가 바꾸지 않습니다. 카드에 표시된 컬럼을 DDL에서 `bigint`로 바꾸세요.
 
-외래 키의 타입이 서로 맞지 않으면 사전 점검이 실패하고 적재가 시작되지 않습니다.
+외래 키의 타입이 서로 맞지 않으면 사전 점검이 실패하고 적재가 시작되지 않습니다. Aurora DSQL에 외래 키가 필요
+없다면 타입을 바꾸는 대신 **Preserve foreign keys**를 끄세요. 이 설정은 모든 외래 키에 적용됩니다.
 
 도구는 Full Load가 완전히 끝난 뒤, 그리고 cut over 때 한 번 더 각 identity를 적재된 id 다음으로 옮깁니다.
 그래서 cut over 후 애플리케이션의 첫 insert는 기존 id와 충돌하지

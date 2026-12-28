@@ -943,7 +943,7 @@ def build_data_migration_screen(
             for key in foreign_key_columns(
                 _applied_conversions, names, edited=conv_state.edited_target_ddls
             )
-            if key.loaded and not key.types_match
+            if key.not_loaded is None and not key.types_match
         ]
         if _refused_keys:
             _more = len(_refused_keys) - 5
@@ -952,8 +952,9 @@ def build_data_migration_screen(
                 + (f"; and {_more} more" if _more > 0 else "")
                 + ". Aurora DSQL refuses a foreign key between these types. In Step 2 "
                 "(Schema Conversion), change the column to the type of the column it "
-                "references, or delete the foreign key's ALTER TABLE statement. Then start "
-                "again."
+                "references and apply the table with Replace. If you do not want foreign "
+                "keys on Aurora DSQL, turn off Preserve foreign keys there instead (this "
+                "applies to all of them). Then start again."
             )
             return
         # The overlay of exactly the tables this run loads -- and it must be what the
