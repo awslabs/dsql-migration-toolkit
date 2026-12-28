@@ -690,7 +690,7 @@ class MySQLSourceDialect(SourceDialect):
     def live_number_shape(self, entry: object) -> "Optional[tuple[str, Optional[int]]]":
         # PyMySQL's 7-tuple (name, type_code, display_size, internal_size, precision, scale,
         # null_ok). DECIMAL (0) / NEWDECIMAL (246) carry their declared scale; FLOAT (4) and
-        # DOUBLE (5) are floating point.
+        # DOUBLE (5) are floating point; VARCHAR (15, 253), CHAR (254) and TEXT (252) are text.
         try:
             type_code = entry[1]  # type: ignore[index]
             if type_code in (0, 246):
@@ -698,6 +698,8 @@ class MySQLSourceDialect(SourceDialect):
                 return ("decimal", int(scale) if scale is not None else None)
             if type_code in (4, 5):
                 return ("float", None)
+            if type_code in (15, 252, 253, 254):
+                return ("text", None)
         except (IndexError, TypeError, ValueError):
             return None
         return None

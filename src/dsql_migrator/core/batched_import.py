@@ -112,6 +112,7 @@ import random
 import re
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -1143,6 +1144,11 @@ _TIME_TEXT_RE = re.compile(r"(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?")
 # ``datetime`` cannot hold stays text, spelled the same on both ends (ISO DateStyle, UTC).
 _DATE_KEY_OIDS = (DATE_OID, TIMESTAMP_OID, TIMESTAMPTZ_OID)
 
+# uuid keys, by the same type report. A CHAR(36) key whose target type was changed to uuid
+# arrives as text while the SELECT reads psycopg's ``uuid.UUID``: never equal. PostgreSQL
+# accepts several spellings of one uuid (upper case, no hyphens), so the text is parsed.
+_UUID_OID = 2950
+
 
 def _key_parameter(value: object) -> object:
     """A key value as the SELECT-filter binds it: a whole ``Decimal`` as an ``int``.
@@ -1162,7 +1168,8 @@ def _key_parameter(value: object) -> object:
 def _normalize_key(values: tuple, description: object) -> tuple:
     """Make a key tuple comparable across the wire's padding rules (see :data:`_BPCHAR_OID`)
     and the text and native forms of the network types (see :data:`_INET_OID`), of a time
-    (see :data:`_TIME_TEXT_RE`) and of a date or timestamp (see :data:`_DATE_KEY_OIDS`)."""
+    (see :data:`_TIME_TEXT_RE`), of a date or timestamp (see :data:`_DATE_KEY_OIDS`) and of
+    a uuid (see :data:`_UUID_OID`)."""
     columns = tuple(description or ())
     if not columns or len(columns) != len(values):
         return values
@@ -1191,7 +1198,39 @@ def _normalize_key_value(value: object, type_code: object) -> object:
             return (int(hour), int(minute), int(second), int((fraction or "").ljust(6, "0")))
     if type_code in _DATE_KEY_OIDS and value is not None:
         return _date_key_value(value, type_code)
+    if type_code == _UUID_OID and isinstance(value, str):
+        try:
+            return uuid.UUID(value)
+        except ValueError:
+            return value
     return value
+
+
+def _key_type_mismatch(
+    work: "_BatchWork", description: object, batch: "set[tuple]", existing: "set[tuple]"
+) -> str:
+    """The error for present rows whose keys compare equal to no key of the batch.
+
+    The SELECT was filtered by exactly the batch's keys, so this is never a concurrent
+    insert: the key column's Aurora DSQL type reads back as a value :func:`_normalize_key`
+    does not know, and every retry would insert the same rows into a unique violation.
+    Names the columns and their types, never a value."""
+    columns = tuple(description or ())
+    named = []
+    for position, name in enumerate(work.key_columns):
+        if {key[position] for key in batch} & {key[position] for key in existing}:
+            continue
+        type_code = getattr(columns[position], "type_code", None) if columns else None
+        info = psycopg.adapters.types.get(type_code) if type_code is not None else None
+        named.append(f"'{name}' ({info.name if info is not None else 'unknown type'})")
+    if not named:
+        named = [f"'{name}'" for name in work.key_columns]
+    return (
+        f"load for table '{work.table_name}' found rows already on Aurora DSQL but cannot "
+        f"match them to the source's: the values of key column {', '.join(named)} compare "
+        "differently from the source column's. Choose Drop & reload for this table, or give "
+        "the column the source column's type in Schema Conversion and apply the table again"
+    )
 
 
 def _date_key_value(value: object, type_code: object) -> object:
@@ -2346,13 +2385,14 @@ class BatchedImporter:
                         _normalize_key(tuple(row), key_types)
                         for row in cursor.fetchall()
                     }
-                    missing = [
-                        row
-                        for row in work.rows
-                        if _normalize_key(_key_of(row), key_types) not in existing
-                    ]
+                    keys = [_normalize_key(_key_of(row), key_types) for row in work.rows]
+                    missing = [row for row, key in zip(work.rows, keys) if key not in existing]
                     if not missing:
                         return 0, total
+                    if existing and len(missing) == total:
+                        raise BatchedImportError(
+                            _key_type_mismatch(work, key_types, set(keys), existing)
+                        )
                     insert_sql = self._inserts.statement(
                         work.table_name, work.columns, len(missing), OnConflictMode.NONE,
                         work.key_columns,

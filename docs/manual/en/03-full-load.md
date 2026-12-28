@@ -432,8 +432,8 @@ the value.
 
 | Source value | Example |
 |---|---|
-| A value other than 0 or 1 in a `TINYINT(1)` column that became `boolean` (MySQL) | `2` |
-| More decimal places than the target's `numeric(p,s)` keeps | `1.2345` for `numeric(10,2)` |
+| A value other than 0 or 1 in a column that became `boolean`, such as a MySQL `TINYINT(1)` | `2` |
+| More decimal places than the target's `numeric(p,s)` keeps, in a number or in a text column that you changed to `numeric` | `1.2345` for `numeric(10,2)` |
 | A fraction for an integer column | `1.5` for `bigint` |
 | A MySQL `TIME` below 00:00:00 or above 24:00:00 | `-01:00:00` |
 

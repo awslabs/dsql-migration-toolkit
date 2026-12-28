@@ -473,10 +473,12 @@ class SourceDialect(ABC):
         raise NotImplementedError("this source dialect cannot import a shared snapshot")
 
     def live_number_shape(self, entry: object) -> "Optional[tuple[str, Optional[int]]]":
-        """The numeric shape of one DBAPI ``cursor.description`` entry, or ``None``.
+        """The shape of one DBAPI ``cursor.description`` entry whose values Aurora DSQL could
+        round, or ``None``.
 
         ``("decimal", scale)`` for an exact decimal (``scale`` ``None`` when the column has
-        no declared scale), ``("float", None)`` for a floating-point column, ``None`` for
+        no declared scale), ``("float", None)`` for a floating-point column, ``("text", None)``
+        for a character column (its text can spell a number), ``None`` for
         anything else or an unknown shape. Read from the live result's type metadata, never
         from a value, so the Full Load value-fit check (:class:`~dsql_migrator.core.exporter.
         ValueFitGuard`) can decide once per stream which columns could need checking. The

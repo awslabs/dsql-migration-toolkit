@@ -514,7 +514,8 @@ Converter writes that for you.
 
 **Bit columns.** The target stores the number that the bits make: `b'101'` is `5`. Rewrite queries
 that use bit operators or `b'…'` literals. The type depends on the length: `smallint` up to `BIT(15)`,
-`integer` up to `BIT(31)`, `bigint` up to `BIT(63)`, and `numeric(20,0)` for `BIT(64)`.
+`integer` up to `BIT(31)`, `bigint` up to `BIT(63)`, and `numeric(20,0)` for `BIT(64)`. If the
+application uses a `BIT(1)` column as a flag, you can change its type to `boolean` before you apply.
 
 **Auto-increment keys.**
 

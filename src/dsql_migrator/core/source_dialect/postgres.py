@@ -2191,7 +2191,7 @@ class PostgresSourceDialect(SourceDialect):
         # psycopg's Column is a DB-API sequence (name, type_code, ..., scale at 5, null_ok).
         # numeric (oid 1700) reports its declared scale, or None when unconstrained (as is a
         # money column read through CAST(... AS numeric)); float4/float8 (700/701) are
-        # floating point.
+        # floating point; text (25), char (1042) and varchar (1043) are text.
         try:
             type_code = entry[1]  # type: ignore[index]
             if type_code == 1700:
@@ -2199,6 +2199,8 @@ class PostgresSourceDialect(SourceDialect):
                 return ("decimal", int(scale) if scale is not None else None)
             if type_code in (700, 701):
                 return ("float", None)
+            if type_code in (25, 1042, 1043):
+                return ("text", None)
         except (IndexError, TypeError, ValueError):
             return None
         return None
