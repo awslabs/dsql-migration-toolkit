@@ -921,6 +921,8 @@ def build_page(
         _cdc_teardown_on_reset,
         _cdc_teardown_retry,
         _cdc_teardown_dismiss,
+        _cdc_leftover_slot,
+        _cdc_slot_on_reset,
     ) = build_cdc_teardown_hooks(
         session_id=session_id,
         session_store=SESSION_STORE,
@@ -988,6 +990,8 @@ def build_page(
         cdc_op_in_flight_getter=_cdc_op_in_flight,
         running_jobs_getter=_running_jobs,
         cdc_probe=_cdc_probe,
+        cdc_leftover_slot_getter=_cdc_leftover_slot,
+        on_reset_slot=_cdc_slot_on_reset,
         state_bucket_refusals_getter=_state_bucket_refusals,
         on_ai_panel_ready=lambda handle: _ai_panel_holder.__setitem__("handle", handle),
         ai_context_getter=_ai_context,

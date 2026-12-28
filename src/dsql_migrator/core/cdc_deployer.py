@@ -54,7 +54,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, Optional, Sequence
+from typing import Callable, Collection, Optional, Sequence
 
 from dsql_migrator.config import SecretValue
 from dsql_migrator.core import cdc_pg_slot
@@ -1794,6 +1794,93 @@ def run_cdc_stop(
         raise
 
 
+# What a delete reads from the stack to clean up after it (no credentials: a secret's name
+# or ARN only). Kept by the caller, since they are gone with the stack.
+_CLEANUP_PARAMS: tuple[str, ...] = (
+    "EngineType",
+    "SourceDbHostname",
+    "SourceDbPort",
+    CDC_SOURCE_REQUIRE_TLS_PARAM,
+    "PgDatabaseName",
+    "PgSlotName",
+    "PgPublicationName",
+    "SourceSecretName",
+    "SourceSecretArn",
+)
+
+# The cdc-stack's resources that bill while they exist, whether or not anything uses them.
+BILLED_RESOURCE_TYPES: frozenset[str] = frozenset(
+    {
+        "AWS::MSK::ServerlessCluster",
+        "AWS::EC2::NatGateway",
+        "AWS::EC2::EIP",
+    }
+)
+
+
+def describe_retained_resources(resources: Sequence[dict]) -> str:
+    """``ConnectorSubnetA (AWS::EC2::Subnet subnet-0abc), ...`` for a message. Pure."""
+    return ", ".join(
+        f"{r.get('logical')} ({' '.join(filter(None, (r.get('type'), r.get('physical'))))})"
+        for r in resources
+    )
+
+
+def _retry_failed_delete(
+    deployer: CdcStackDeployer,
+    stack_name: str,
+    *,
+    driver: _StageDriver,
+    timeout: float,
+    interval: float,
+) -> list[dict]:
+    """Delete a DELETE_FAILED cdc-stack again; return the resources it left behind.
+
+    Retaining is the last resort: a retained resource stays in the account with no stack,
+    and an MSK cluster or a NAT gateway keeps billing. So the retry is a plain delete, once
+    the detached ENIs that pin the subnets are gone, and only what fails THAT time is
+    retained. Raises :class:`CdcDeployError` when the stack still does not go away."""
+
+    def _delete_again(**retain) -> None:
+        since = _now()
+        deployer.delete_stack(stack_name, **retain)
+        _wait_stack_settles(
+            deployer, stack_name, driver=driver, since=since,
+            timeout=timeout, interval=interval,
+            vanish_ok=True, watch_seeder_enis=True,
+        )
+
+    def _failed() -> list[dict]:
+        try:
+            return deployer.failed_resources(stack_name)
+        except Exception as exc:  # noqa: BLE001 - reported as the failure it is
+            raise CdcDeployError(
+                f"Could not read which resources of '{stack_name}' failed to delete: "
+                f"{str(exc).splitlines()[0]}"
+            ) from exc
+
+    driver.log(
+        "Stack delete blocked (likely leftover Lambda ENIs); clearing detached ENIs "
+        "and retrying the delete…"
+    )
+    deployer.delete_detached_enis(_failed())
+    try:
+        _delete_again()
+        return []
+    except CdcDeployError:
+        if deployer.stack_status(stack_name) != "DELETE_FAILED":
+            raise
+        retained = [r for r in _failed() if r.get("logical")]
+        if not retained:
+            raise
+    driver.log(
+        "These resources failed to delete again, so the rest of the stack is deleted "
+        f"without them: {describe_retained_resources(retained)}"
+    )
+    _delete_again(retain=[r["logical"] for r in retained])
+    return retained
+
+
 def _drop_pg_source_replication(
     driver,
     *,
@@ -1804,8 +1891,15 @@ def _drop_pg_source_replication(
     source_credentials: Optional[tuple[str, str]] = None,
     source_require_tls: Optional[bool] = None,
     on_source_write: Optional[Callable[[str], None]] = None,
+    leftover: bool = False,
+    created_at_lsn: Optional[str] = None,
 ) -> bool:
     """Drop the PostgreSQL CDC replication slot + publication on the source (teardown).
+
+    ``leftover``: the stack was already gone, so nothing here shows that this delete ended
+    the slot's use. The slot is then checked first
+    (:func:`~dsql_migrator.core.cdc_pg_slot.drop_leftover_pg_replication`, which also takes
+    ``created_at_lsn``) and one that may be another migration's is left alone.
 
     ``on_source_write`` mirrors every source write/failure into a DURABLE channel (the
     caller's audit log). Provisioning these same objects is audited; destroying them was
@@ -1853,9 +1947,13 @@ def _drop_pg_source_replication(
     except (TypeError, ValueError):
         port = 5432
     manual = (
-        f"Drop it manually on the source so it does not pin WAL: "
-        f"SELECT pg_drop_replication_slot('{slot}'); DROP PUBLICATION IF EXISTS "
-        f'"{publication}";'
+        (
+            "If no other migration uses it, drop it on the source: until then it keeps "
+            "holding WAL. "
+            if leftover
+            else "Drop it manually on the source so it does not pin WAL: "
+        )
+        + cdc_pg_slot.manual_drop_sql(slot, publication)
     )
     if not host:
         driver.log(
@@ -1947,12 +2045,15 @@ def _drop_pg_source_replication(
             source_config,
             SecretValue(password) if isinstance(password, str) else password,
         ) as connection:
-            cdc_pg_slot.deprovision_pg_replication(
-                connection,
-                slot_name=slot,
-                publication_name=publication,
-                on_log=_source_log,
-            )
+            names = {"slot_name": slot, "publication_name": publication}
+            if leftover:
+                cdc_pg_slot.drop_leftover_pg_replication(
+                    connection, **names, created_at_lsn=created_at_lsn, on_log=_source_log
+                )
+            else:
+                cdc_pg_slot.deprovision_pg_replication(
+                    connection, **names, on_log=_source_log
+                )
         _source_log("replication slot + publication dropped")
         return True
     except Exception as exc:  # noqa: BLE001 - teardown is already complete; never fatal
@@ -1964,6 +2065,80 @@ def _drop_pg_source_replication(
         if on_source_write is not None:
             on_source_write(_failure)
         return False
+
+
+def _delete_existing_stack(
+    driver: _StageDriver,
+    deployer: CdcStackDeployer,
+    existing,
+    *,
+    stack_name: str,
+    timeout: float,
+    interval: float,
+) -> list[dict]:
+    """Delete a stack that exists and wait until it is gone (steps 1-3 of
+    :func:`run_cdc_delete`); return the resources it had to leave in the account."""
+    # A stack mid-operation cannot be cleanly deleted yet. If a delete is ALREADY
+    # underway (DELETE_IN_PROGRESS) just wait for it -- re-submitting is wasteful
+    # and CloudFormation ignores it. For any OTHER in-flight operation (a
+    # create/update/rollback still running) submitting a delete now races the
+    # live operation and CloudFormation may reject it, so stop with a clear
+    # wait-and-retry message instead of a blind, possibly-doomed submit. This
+    # mirrors the deploy path's IN_PROGRESS guard.
+    status = existing.stack_status
+    already_deleting = status == "DELETE_IN_PROGRESS"
+    # In-flight == any live CloudFormation operation (statuses end in
+    # ``_IN_PROGRESS``, e.g. CREATE_/UPDATE_/UPDATE_ROLLBACK_IN_PROGRESS).
+    in_flight = bool(status) and status.upper().endswith("_IN_PROGRESS")
+    if in_flight and not already_deleting:
+        raise CdcDeployError(
+            f"cdc-stack '{stack_name}' is '{status}' — an operation is still "
+            "running, so it cannot be deleted yet. Wait for it to finish, then "
+            "try Delete CDC infrastructure again. (If it stays stuck, delete the "
+            f"'{stack_name}' stack in the AWS CloudFormation console.)"
+        )
+    driver.stage("discover_stack", "DONE")
+
+    if driver.cancelled:
+        return []
+
+    # 2. submit delete (skip the submit if a deletion is already in flight; just
+    #    fall through to wait for it to settle).
+    driver.stage("submit_delete", "IN_PROGRESS")
+    since = _now()
+    if already_deleting:
+        driver.log("Stack deletion already in progress — waiting for it to finish.")
+    else:
+        deployer.delete_stack(stack_name)
+        driver.log("Stack deletion submitted.")
+    driver.stage("submit_delete", "DONE")
+
+    # 3. wait for the stack to disappear
+    driver.stage("stack_delete", "IN_PROGRESS")
+    try:
+        _wait_stack_settles(
+            deployer, stack_name, driver=driver, since=since,
+            timeout=timeout, interval=interval,
+            vanish_ok=True,
+            watch_seeder_enis=True,
+        )
+    except CdcDeployError:
+        # DELETE_FAILED is usually the in-VPC offset-seeder Lambda's leftover (detached)
+        # ENIs still pinning the connector subnets / SG while AWS reclaims them.
+        # Auto-recover instead of dead-ending the teardown and leaving billable MSK/NAT
+        # behind (previously a manual ENI cleanup + delete-stack from the CLI).
+        try:
+            if deployer.stack_status(stack_name) != "DELETE_FAILED":
+                raise
+            retained = _retry_failed_delete(
+                deployer, stack_name, driver=driver, timeout=timeout, interval=interval
+            )
+        except CdcDeployError:
+            driver.stage("stack_delete", "FAILED")
+            raise
+        driver.log("Stack deletion completed on the retry.")
+        return retained
+    return []
 
 
 def run_cdc_delete(
@@ -1982,11 +2157,27 @@ def run_cdc_delete(
     sleep: Callable[[float], None] = None,  # type: ignore[assignment]
     on_residue: Optional[Callable[[str], None]] = None,
     on_source_write: Optional[Callable[[str], None]] = None,
+    captured: Optional[dict] = None,
+    submitted_at: Optional[datetime] = None,
+    only_statuses: Optional[Collection[str]] = None,
+    created_at_lsn: Optional[str] = None,
+    on_step: Optional[Callable[[str, object], None]] = None,
 ) -> None:
     """Delete the entire cdc-stack (full teardown / rollback recovery).
 
+    A stack can also go away OUTSIDE this job (deleted in the CloudFormation console after
+    a DELETE_FAILED, or this app restarted mid-delete), with the slot and the secret still
+    to clean up. ``on_step`` therefore tells the caller, as it happens, what a later run
+    needs: ``("captured", {...})`` (:data:`_CLEANUP_PARAMS`, no credentials), then
+    ``("slot", done)``, ``("secret", done)`` and ``("retained", [...])`` (resources left in
+    the account with no stack). The later run passes ``captured`` and ``submitted_at`` (when
+    the first delete was submitted: a secret written after it is a newer deployment's) back,
+    and they are used when the stack turns out to be gone. ``only_statuses`` makes it that
+    clean-up: a stack of this name in any other status (deployed again, say) is not touched.
+    ``created_at_lsn``: the Full Load's start point, for a slot no stack ever streamed from.
+
     ``on_residue`` receives one short line per object this teardown could NOT remove
-    from the customer's source. It exists because the teardown is deliberately
+    from the customer's source or account. It exists because the teardown is deliberately
     non-fatal -- the infrastructure is already gone, so a failed source cleanup must
     not fail the job -- which meant a surviving logical replication slot, the code's
     own "production hazard" (it pins source WAL until the source disk fills), was
@@ -2015,12 +2206,21 @@ def run_cdc_delete(
     # written since this moment, so a new deployment that upserted the same name while this
     # teardown was still polling keeps its credentials (see delete_source_secret).
     _teardown_started_at = datetime.now(timezone.utc)
+
+    def _step(name: str, value: object) -> None:
+        if on_step is not None:
+            on_step(name, value)
+
+    def _residue(line: str) -> None:
+        if on_residue is not None:
+            on_residue(line)
+
     try:
         # 1. discover (non-raising — a rolled-back stack must still be deletable)
         driver.stage("discover_stack", "IN_PROGRESS")
         driver.log(f"Discovering cdc-stack '{stack_name}'…")
         existing = deployer.describe_stack_or_none(stack_name)
-        if existing is None:
+        if existing is None and not captured:
             driver.log("Stack does not exist — nothing to delete.")
             # The stack is gone, so its parameters (engine, source host, secret) can no
             # longer be read to drop a PostgreSQL replication slot. If it was deleted
@@ -2036,81 +2236,41 @@ def run_cdc_delete(
             )
             driver.all_done()
             return
-        # Capture the stack's parameters NOW (while it still exists) so a PostgreSQL
-        # teardown can reconstruct the source connection (host/port/db + engine) after
-        # the stack is gone, to drop the replication slot + publication on the source.
-        stack_params = dict(existing.current_parameters or {})
-        # A stack mid-operation cannot be cleanly deleted yet. If a delete is ALREADY
-        # underway (DELETE_IN_PROGRESS) just wait for it -- re-submitting is wasteful
-        # and CloudFormation ignores it. For any OTHER in-flight operation (a
-        # create/update/rollback still running) submitting a delete now races the
-        # live operation and CloudFormation may reject it, so stop with a clear
-        # wait-and-retry message instead of a blind, possibly-doomed submit. This
-        # mirrors the deploy path's IN_PROGRESS guard.
-        status = existing.stack_status
-        already_deleting = status == "DELETE_IN_PROGRESS"
-        # In-flight == any live CloudFormation operation (statuses end in
-        # ``_IN_PROGRESS``, e.g. CREATE_/UPDATE_/UPDATE_ROLLBACK_IN_PROGRESS).
-        in_flight = bool(status) and status.upper().endswith("_IN_PROGRESS")
-        if in_flight and not already_deleting:
-            raise CdcDeployError(
-                f"cdc-stack '{stack_name}' is '{status}' — an operation is still "
-                "running, so it cannot be deleted yet. Wait for it to finish, then "
-                "try Delete CDC infrastructure again. (If it stays stuck, delete the "
-                f"'{stack_name}' stack in the AWS CloudFormation console.)"
-            )
-        driver.stage("discover_stack", "DONE")
-
-        if driver.cancelled:
-            return
-
-        # 2. submit delete (skip the submit if a deletion is already in flight; just
-        #    fall through to wait for it to settle).
-        driver.stage("submit_delete", "IN_PROGRESS")
-        since = _now()
-        if already_deleting:
-            driver.log("Stack deletion already in progress — waiting for it to finish.")
+        retained: list[dict] = []
+        if existing is None:
+            driver.log("Stack does not exist any more — finishing its cleanup.")
+            stack_params = dict(captured or {})
+            _teardown_started_at = submitted_at or _teardown_started_at
+            driver.stage("discover_stack", "DONE")
+            driver.stage("submit_delete", "DONE")
         else:
-            deployer.delete_stack(stack_name)
-            driver.log("Stack deletion submitted.")
-        driver.stage("submit_delete", "DONE")
-
-        # 3. wait for the stack to disappear
-        driver.stage("stack_delete", "IN_PROGRESS")
-        try:
-            _wait_stack_settles(
-                deployer, stack_name, driver=driver, since=since,
-                timeout=delete_timeout_seconds, interval=poll_interval_seconds,
-                vanish_ok=True,
-                watch_seeder_enis=True,
-            )
-        except CdcDeployError:
-            # DELETE_FAILED is usually the in-VPC offset-seeder Lambda's leftover
-            # (detached) ENIs still pinning the connector subnets / SG while AWS
-            # reclaims them. Auto-recover: delete those available ENIs and re-issue
-            # the delete (retaining anything still stuck), instead of dead-ending the
-            # teardown and leaving billable MSK/NAT behind (previously a manual ENI
-            # cleanup + delete-stack from the CLI).
-            status = deployer.stack_status(stack_name)
-            if status == "DELETE_FAILED":
-                driver.log(
-                    "Stack delete blocked (likely leftover Lambda ENIs); clearing "
-                    "detached ENIs and retrying the delete…"
+            if only_statuses is not None and existing.stack_status not in only_statuses:
+                raise CdcDeployError(
+                    f"cdc-stack '{stack_name}' exists ('{existing.stack_status}'), so "
+                    "nothing was changed: its replication slot and secret may be in use."
                 )
-                recovered = deployer.recover_delete_failed(stack_name)
-                if recovered == "" or deployer.stack_status(stack_name) is None:
-                    driver.log("Stack deletion completed after ENI cleanup.")
-                    driver.stage("stack_delete", "DONE")
-                else:
-                    driver.stage("stack_delete", "FAILED")
-                    raise
-            else:
-                driver.stage("stack_delete", "FAILED")
-                raise
-        else:
-            driver.stage("stack_delete", "DONE")
-        if driver.cancelled:
-            return
+            # Capture the stack's parameters NOW (while it still exists) so a PostgreSQL
+            # teardown can reconstruct the source connection (host/port/db + engine) after
+            # the stack is gone, to drop the replication slot + publication on the source.
+            stack_params = dict(existing.current_parameters or {})
+            _step(
+                "captured",
+                {k: stack_params[k] for k in _CLEANUP_PARAMS if stack_params.get(k)},
+            )
+            retained = _delete_existing_stack(
+                driver, deployer, existing, stack_name=stack_name,
+                timeout=delete_timeout_seconds, interval=poll_interval_seconds,
+            )
+            if driver.cancelled:
+                return
+        driver.stage("stack_delete", "DONE")
+        if retained:
+            _step("retained", retained)
+            _residue(
+                "CloudFormation could not delete "
+                f"{describe_retained_resources(retained)}, so the stack was deleted "
+                "without them -- delete them in the console"
+            )
 
         # 3b. PostgreSQL CDC: drop the logical replication slot + publication on the
         #     source. Runs here -- AFTER the stack (and its connectors) are gone, so the
@@ -2133,14 +2293,18 @@ def run_cdc_delete(
                 source_credentials=source_credentials,
                 source_require_tls=source_require_tls,
                 on_source_write=on_source_write,
+                leftover=existing is None,
+                created_at_lsn=created_at_lsn,
             )
-            if not _slot_dropped and on_residue is not None:
+            _step("slot", _slot_dropped)
+            if not _slot_dropped:
                 # Durable, not just the wiped-on-next-action deploy log: this is the
                 # one outcome of a teardown that can take the source down later.
-                on_residue(
+                _residue(
                     "the PostgreSQL logical replication slot "
                     f"'{(stack_params.get('PgSlotName') or '').strip() or cdc_pg_slot.pg_slot_name(stack_name)}' "
                     "is STILL ON THE SOURCE and keeps pinning WAL -- drop it manually"
+                    + (" if no other migration uses it" if existing is None else "")
                 )
 
         # 4. clean up the tool-managed source-credentials secret (best effort).
@@ -2170,6 +2334,7 @@ def run_cdc_delete(
             )
 
             secret_name = cdc_source_secret_name(stack_name)
+            result = None
             try:
                 result = delete_source_secret(
                     stack_name=stack_name, aws_profile=aws_profile, region=region,
@@ -2202,6 +2367,13 @@ def run_cdc_delete(
                     f"WARNING: could not delete the source secret '{secret_name}': "
                     f"{exc}. Delete it manually in Secrets Manager so the database "
                     "credentials do not linger."
+                )
+            secret_done = result not in (None, "skipped-unverified")
+            _step("secret", secret_done)
+            if not secret_done:
+                _residue(
+                    f"the source-credentials secret '{secret_name}' is still in Secrets "
+                    "Manager -- delete it there"
                 )
         else:
             driver.log("Skipped source-secret cleanup (no region or disabled).")

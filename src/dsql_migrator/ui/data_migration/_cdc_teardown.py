@@ -51,6 +51,8 @@ class CdcTeardownHooks(NamedTuple):
     cdc_teardown_on_reset: Callable[[str], None]
     cdc_teardown_retry: Callable[[], None]
     cdc_teardown_dismiss: Callable[[], None]
+    cdc_leftover_slot: Callable[[], Optional[dict]]
+    cdc_slot_on_reset: Callable[[bool], None]
 
 
 def build_cdc_teardown_hooks(
@@ -70,6 +72,8 @@ def build_cdc_teardown_hooks(
     SESSION_STORE = session_store
     DATA_MIGRATION_STORE = data_migration_store
     JOB_MANAGER = job_manager
+    # What the last ``_cdc_probe`` found out about a PostgreSQL slot with no cdc-stack.
+    leftover_slot: dict = {"found": None}
 
     def _cdc_deployed() -> bool:
         """True when ANY CDC AWS resource exists, so Start over can offer to tear it
@@ -173,7 +177,9 @@ def build_cdc_teardown_hooks(
         FAILED it returns ``{"state":"failed",...}`` (an actionable banner, marker
         kept so the user can retry/dismiss); when it settled OK (or the job was lost)
         it clears the marker and returns ``None`` so the banner disappears and the
-        Start-over guard releases.
+        Start-over guard releases. A stack that is gone while its slot or secret is not
+        cleaned up, or that left a resource behind, returns ``{"state":"unfinished",...}``
+        instead (:func:`_cdc_cleanup_open`): "deleted" would not be true of those.
         """
         from dsql_migrator.ui.data_migration._cdc_status import (
             cdc_teardown_banner_state,
@@ -195,7 +201,7 @@ def build_cdc_teardown_hooks(
                     "kind": "infra",
                     "stack": getattr(migration_state, "cdc_stack_name", None),
                 }
-            return None
+            return _cdc_cleanup_open(migration_state)
         state = cdc_teardown_banner_state(JOB_MANAGER, job_id)
         # Self-heal a stale FAILED banner: a DELETE_FAILED freezes both the job record
         # (state=="failed") and the cached stack status, so an out-of-band cleanup
@@ -204,7 +210,8 @@ def build_cdc_teardown_hooks(
         # only if CloudFormation DEFINITIVELY reports the stack gone do we neutralize
         # BOTH failed sources -- the job-derived state here and the cached status below
         # -- and fall through to the existing clean-completion path (which records the
-        # dismissable "deleted" notice and clears the marker). A still-present or
+        # dismissable "deleted" notice, unless a clean-up record says that the slot or the
+        # secret is still there, and clears the marker). A still-present or
         # ambiguous/errored read leaves the failed banner untouched (never hides a
         # real, still-billing failure). This is the only self-poll-less banner, so the
         # extra read fires only while a failure would be shown.
@@ -232,13 +239,18 @@ def build_cdc_teardown_hooks(
                 migration_state._cdc_teardown_gone_check_monotonic = _now
                 if _cdc_teardown_stack_confirmed_gone(migration_state):
                     migration_state.set_cdc_stack_phase("absent", status=None)
-                    state = None
+                    # Not while the job still has the slot or the secret to clean up. If
+                    # it hangs there, the stall watchdog fails it.
+                    if not _tracked_cleanup_open(migration_state):
+                        state = None
         if state in ("running", "failed"):
             info = {
                 "state": state,
                 "kind": getattr(migration_state, "cdc_teardown_kind", None),
                 "stack": getattr(migration_state, "cdc_teardown_stack", None),
             }
+            if state == "failed" and _tracked_cleanup_open(migration_state):
+                info["cleanup_open"] = True
             # With several stacks, say WHICH one of how many is being torn down -- the
             # banner names a single stack, so without this it looked like the only one.
             from dsql_migrator.ui.data_migration._cdc_status import (
@@ -301,15 +313,101 @@ def build_cdc_teardown_hooks(
         # never ran. Names every stack, since a multi-stack teardown showed only one.
         from dsql_migrator.ui.data_migration._cdc_status import finished_teardown_stacks
 
-        migration_state.set_cdc_teardown_done(
-            kind=getattr(migration_state, "cdc_teardown_kind", None),
-            stacks=finished_teardown_stacks(
-                getattr(migration_state, "cdc_teardown_queue", None) or [],
-                getattr(migration_state, "cdc_teardown_stack", None),
-            ),
+        _finished = finished_teardown_stacks(
+            getattr(migration_state, "cdc_teardown_queue", None) or [],
+            getattr(migration_state, "cdc_teardown_stack", None),
         )
+        _clean = [s for s in _finished if not _stack_cleanup_open(migration_state, s)]
+        if _clean or not _finished:
+            migration_state.set_cdc_teardown_done(
+                kind=getattr(migration_state, "cdc_teardown_kind", None), stacks=_clean
+            )
         migration_state.clear_cdc_teardown()
-        return None
+        return _cdc_cleanup_open(migration_state)
+
+    def _stack_cleanup_open(migration_state, stack: Optional[str]) -> bool:
+        """Whether a delete of ``stack`` still has something to clean up."""
+        from dsql_migrator.ui.data_migration._cdc_cleanup import cleanup_is_open
+
+        return cleanup_is_open(migration_state.cdc_cleanup_records.get(stack))
+
+    def _tracked_cleanup_open(migration_state) -> bool:
+        """:func:`_stack_cleanup_open` for the delete the marker tracks (not for a stop)."""
+        return getattr(
+            migration_state, "cdc_teardown_kind", None
+        ) == "delete" and _stack_cleanup_open(
+            migration_state, getattr(migration_state, "cdc_teardown_stack", None)
+        )
+
+    def _cdc_cleanup_open(migration_state) -> Optional[dict]:
+        """The banner for clean-up records no teardown marker tracks, else ``None``.
+
+        ``unfinished`` for the first stack with something left and no job on it, else
+        ``running`` while a job works on one. A record with nothing left goes away here,
+        and one that Finish cleanup completed is reported as done. No AWS call."""
+        from dsql_migrator.ui.data_migration._cdc_cleanup import (
+            cleanup_can_finish,
+            cleanup_is_open,
+            cleanup_left,
+            cleanup_slot_names,
+        )
+        from dsql_migrator.ui.data_migration._cdc_status import (
+            _current_job,
+            cdc_teardown_banner_state,
+        )
+
+        running = None
+        for stack, record in list(migration_state.cdc_cleanup_records.items()):
+            job_id = record.get("job_id")
+            finishing = bool(record.get("finishing"))
+            if cdc_teardown_banner_state(JOB_MANAGER, job_id) == "running":
+                running = running or {
+                    "state": "running",
+                    "kind": "cleanup" if finishing else "delete",
+                    "stack": stack,
+                }
+                continue
+            if cleanup_is_open(record):
+                error = None
+                if finishing and getattr(
+                    _current_job(JOB_MANAGER, job_id), "status", None
+                ) == "FAILED":
+                    error = JOB_MANAGER.get_error(job_id)
+                return {
+                    "state": "unfinished",
+                    "stack": stack,
+                    "slot_only": bool(record.get("slot_only")),
+                    "left": cleanup_left(record),
+                    "can_finish": cleanup_can_finish(record),
+                    "connect_first": bool(record.get("slot"))
+                    and not _session_holds(record.get("source")),
+                    "error": error,
+                }
+            migration_state.forget_cdc_cleanup(stack)
+            if finishing:
+                migration_state.set_cdc_teardown_done(
+                    kind="cleanup",
+                    stacks=[
+                        f"replication slot {cleanup_slot_names(record)[0]}"
+                        if record.get("slot_only")
+                        else stack
+                    ],
+                )
+        return running
+
+    def _session_holds(recorded_source) -> bool:
+        """Whether this session has the password of the source a record was made for."""
+        from dsql_migrator.ui.data_migration._cdc_ui import (
+            _session_source_credentials,
+            _session_source_identity,
+        )
+
+        session = SESSION_STORE.get_or_create(session_id)
+        return (
+            recorded_source is not None
+            and _session_source_identity(session) == tuple(recorded_source)
+            and _session_source_credentials(session) is not None
+        )
 
     def _cdc_teardown_done() -> Optional[dict]:
         """A finished-but-undismissed teardown for the completion banner, else ``None``."""
@@ -363,6 +461,184 @@ def build_cdc_teardown_hooks(
             _ensure_cdc_controller(migration_state, session)
         except Exception:  # noqa: BLE001 - leave cached state; dialog opens regardless
             pass
+        leftover_slot["found"] = None
+        try:
+            leftover_slot["found"] = _find_leftover_slot(migration_state, session)
+        except Exception:  # noqa: BLE001 - the dialog opens regardless
+            pass
+
+    def _target_region(session) -> Optional[str]:
+        """The session's target region, from the endpoint when it is not set."""
+        target = getattr(session, "target_config", None)
+        region = getattr(target, "region", None) if target else None
+        if not region and target is not None:
+            endpoint = getattr(target, "cluster_endpoint", "") or ""
+            if ".dsql." in endpoint and ".on.aws" in endpoint:
+                region = endpoint.split(".dsql.")[1].split(".on.aws")[0]
+        return region
+
+    def _find_leftover_slot(migration_state, session) -> Optional[dict]:
+        """The slot this session's Full Load created for CDC, when no cdc-stack uses it.
+
+        ``None`` when there is none to speak of: a MySQL source, a Full Load without CDC (no
+        AWS or source read for either), a cdc-stack that exists (deleting it drops the slot)
+        or a slot that is gone. Else the names, the statements and ``refusal``: why the app
+        does not drop it, ``None`` when it can. A check that failed is a refusal, never
+        "absent". Read-only."""
+        from dsql_migrator.core import cdc_pg_slot
+        from dsql_migrator.core.models import SourceType
+        from dsql_migrator.ui.data_migration._cdc_status import _current_job
+        from dsql_migrator.ui.data_migration._models import session_source_type
+
+        if session_source_type(session) is not SourceType.POSTGRES:
+            return None
+        job = _current_job(JOB_MANAGER, getattr(migration_state, "job_id", None))
+        watermark = getattr(job, "watermark", None)
+        slot = getattr(watermark, "slot_name", None)
+        if not slot:
+            return None
+        stack = migration_state.cdc_stack_name
+        if (migration_state.cdc_cleanup_records.get(stack) or {}).get("slot"):
+            return None  # the teardown banner has it, and Start over keeps that banner
+        publication = getattr(
+            watermark, "publication_name", None
+        ) or cdc_pg_slot.pg_publication_name(stack)
+        region = _target_region(session)
+        found = {
+            "stack": stack,
+            "region": region,
+            "slot": slot,
+            "publication": publication,
+            "lsn": getattr(watermark, "wal_lsn", None),
+            "sql": cdc_pg_slot.manual_drop_sql(slot, publication),
+        }
+        if cdc_pg_slot.pg_slot_name(stack) != slot:
+            # Named for another stack name, which cannot be read back from it.
+            return {
+                **found,
+                "refusal": "the CDC stack name was changed after the Full Load, so it cannot "
+                "check whether a cdc-stack uses the slot",
+            }
+        try:
+            from dsql_migrator.core.cdc_deployer import build_cdc_stack_deployer
+
+            if not region:
+                raise RuntimeError("no target region")
+            if (
+                build_cdc_stack_deployer(
+                    region,
+                    aws_profile=getattr(session, "aws_profile", None),
+                    assume_role_arn=getattr(migration_state, "cdc_deploy_role_arn", None),
+                ).describe_stack_or_none(stack)
+                is not None
+            ):
+                return None
+        except Exception:  # noqa: BLE001 - not read is not "absent"
+            return {
+                **found,
+                "refusal": f"it could not check whether the cdc-stack '{stack}' exists",
+            }
+        config = getattr(session, "source_config", None)
+        password = getattr(session, "source_password", None)
+        if config is None or password is None:
+            return {**found, "refusal": "this session does not hold the source password"}
+        from dsql_migrator.core.introspector import build_source_engine
+
+        try:
+            engine = build_source_engine(config, password, read_timeout_seconds=15)
+            try:
+                with engine.connect() as connection:
+                    exists, refusal = cdc_pg_slot.leftover_slot_refusal(
+                        connection, slot_name=slot, created_at_lsn=found["lsn"]
+                    )
+            finally:
+                engine.dispose()
+        except Exception:  # noqa: BLE001 - not read is not "gone"
+            return {**found, "refusal": "it could not read the slot on the source"}
+        if not exists:
+            return None
+        return {**found, "refusal": f"the slot {refusal}" if refusal else None}
+
+    def _cdc_leftover_slot() -> Optional[dict]:
+        """What the last probe found about a slot with no cdc-stack, for Start over."""
+        return leftover_slot["found"]
+
+    def _cdc_slot_on_reset(drop: bool) -> None:
+        """Start over's answer for that slot, taken BEFORE the reset: drop it in the
+        background, or keep it and say so in the activity log.
+
+        The job checks the stack and the slot again before it drops anything."""
+        found, leftover_slot["found"] = leftover_slot["found"], None
+        if not found:
+            return
+        from dsql_migrator.core.activity_log import ActivityStatus
+        from dsql_migrator.ui.data_migration._cdc_cleanup import new_cleanup_record
+        from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
+        from dsql_migrator.ui.data_migration._cdc_ui import (
+            _session_source_credentials,
+            _session_source_identity,
+            _session_source_require_tls,
+        )
+
+        if not drop or found["refusal"]:
+            _log_cdc_event(
+                "PostgreSQL replication slot left on the source",
+                status=ActivityStatus.WARNING,
+                detail=(
+                    f"slot '{found['slot']}' keeps holding WAL until it is dropped. If no "
+                    f"other migration uses it, run on the source: {found['sql']}"
+                ),
+            )
+            return
+        migration_state = DATA_MIGRATION_STORE.get_or_create(session_id)
+        session = SESSION_STORE.get_or_create(session_id)
+        source = session.source_config
+        earlier = migration_state.cdc_cleanup_records.get(found["stack"]) or {}
+        record = new_cleanup_record(
+            found["stack"],
+            region=found["region"],
+            role_arn=getattr(migration_state, "cdc_deploy_role_arn", None),
+            profile=getattr(session, "aws_profile", None),
+            source=_session_source_identity(session),
+            require_tls=_session_source_require_tls(session),
+            secret=bool(earlier.get("secret")),
+            captured={
+                "EngineType": "postgres",
+                "SourceDbHostname": source.host,
+                "SourceDbPort": str(source.port),
+                "PgDatabaseName": source.database,
+                "PgSlotName": found["slot"],
+                "PgPublicationName": found["publication"],
+            },
+            submitted_at=earlier.get("submitted_at"),
+        )
+        record.update(slot_only=True, created_at_lsn=found["lsn"])
+        _submit_cleanup(
+            migration_state, record, _session_source_credentials(session)
+        )
+
+    def _submit_cleanup(migration_state, record: dict, source_credentials) -> None:
+        """Finish a clean-up record as a background job (``submit_cdc_teardown``)."""
+        from dsql_migrator.ui.data_migration._cdc_ui import submit_cdc_teardown
+
+        record["finishing"] = True
+        source = record.get("source")
+        submit_cdc_teardown(
+            migration_state,
+            JOB_MANAGER,
+            mode="delete",
+            stack_name=record["stack"],
+            region=record["region"],
+            role_arn=record.get("role_arn"),
+            aws_profile=record.get("profile"),
+            cleanup_secret=bool(record.get("secret")),
+            source_credentials=source_credentials,
+            source_identity=tuple(source) if source is not None else None,
+            source_require_tls=record.get("require_tls"),
+            on_log=lambda _ts, _msg: None,
+            own_stack=True,
+            resume=record,
+        )
 
     def _launch_cdc_teardown(
         migration_state,
@@ -423,12 +699,7 @@ def build_cdc_teardown_hooks(
         """
         migration_state = DATA_MIGRATION_STORE.get_or_create(session_id)
         session = SESSION_STORE.get_or_create(session_id)
-        target = getattr(session, "target_config", None)
-        region = getattr(target, "region", None) if target else None
-        if not region and target is not None:
-            endpoint = getattr(target, "cluster_endpoint", "") or ""
-            if ".dsql." in endpoint and ".on.aws" in endpoint:
-                region = endpoint.split(".dsql.")[1].split(".on.aws")[0]
+        region = _target_region(session)
         # Act on EVERY stack the offer was made about -- the dialog now lists them by
         # name, so tearing down only the first would contradict what the operator just
         # read and confirmed. Reading cdc_stack_name directly here (or resolving a single
@@ -525,7 +796,17 @@ def build_cdc_teardown_hooks(
                 return
             if timer_ref["t"] is not None:
                 timer_ref["t"].active = False
-            if status == "DONE":
+            if status == "DONE" and any(
+                _stack_cleanup_open(migration_state, name) for name in stack_names
+            ):
+                ui.notify(  # type: ignore[attr-defined]
+                    "The cdc-stack is deleted, but something is left to clean up — see "
+                    "the banner.",
+                    type="warning",
+                    position="top",
+                    timeout=8000,
+                )
+            elif status == "DONE":
                 ui.notify(done, type="positive", position="top", timeout=8000)  # type: ignore[attr-defined]
             else:
                 ui.notify(  # type: ignore[attr-defined]
@@ -543,13 +824,31 @@ def build_cdc_teardown_hooks(
 
         Backs the failed-teardown banner's one-click "Retry cleanup": rebuilds the
         deployer from the saved region/role/profile (the session may have been wiped
-        by Start over) and re-submits the teardown, which retains any stuck resource
-        and re-issues the delete (recover_delete_failed). Sets the marker back to
-        running so the banner returns to the in-progress state.
+        by Start over) and re-submits the teardown, which deletes the stack again and
+        retains only what fails to delete a second time. Sets the marker back to
+        running so the banner returns to the in-progress state. With no marker it backs
+        the "unfinished" banner's Finish cleanup.
         """
         from nicegui import ui
 
         migration_state = DATA_MIGRATION_STORE.get_or_create(session_id)
+        if getattr(migration_state, "cdc_teardown_job_id", None) is None:
+            record = _unfinished_cleanup(migration_state)
+            if record is not None:
+                from dsql_migrator.ui.data_migration._cdc_ui import (
+                    _session_source_credentials,
+                )
+
+                session = SESSION_STORE.get_or_create(session_id)
+                _submit_cleanup(
+                    migration_state,
+                    record,
+                    _session_source_credentials(session)
+                    if _session_holds(record.get("source"))
+                    else None,
+                )
+                ui.notify("Finishing the CDC cleanup…", type="info", position="top")  # type: ignore[attr-defined]
+                return
         stack_name = getattr(migration_state, "cdc_teardown_stack", None)
         kind = getattr(migration_state, "cdc_teardown_kind", None) or "delete"
         ctx = dict(getattr(migration_state, "cdc_teardown_ctx", {}) or {})
@@ -618,12 +917,42 @@ def build_cdc_teardown_hooks(
         )
         ui.notify("Retrying CDC cleanup…", type="info", position="top")  # type: ignore[attr-defined]
 
+    def _unfinished_cleanup(migration_state) -> Optional[dict]:
+        """The record the "unfinished" banner is about, or ``None``."""
+        info = _cdc_cleanup_open(migration_state) or {}
+        if info.get("state") != "unfinished":
+            return None
+        return migration_state.cdc_cleanup_records.get(info["stack"])
+
     def _cdc_teardown_dismiss() -> None:
-        """Dismiss a FAILED teardown banner (clear the marker only). The AWS resources
-        are NOT touched -- the user chooses to stop tracking it here (e.g. they will
-        finish cleanup in the console)."""
+        """Dismiss a FAILED or unfinished teardown banner (stop tracking only). The AWS
+        resources and the source are NOT touched -- the user chooses to finish cleanup
+        themselves. What is left then goes to the activity log: nothing on screen names
+        it any more."""
         migration_state = DATA_MIGRATION_STORE.get_or_create(session_id)
+        if getattr(migration_state, "cdc_teardown_job_id", None) is not None:
+            record = (
+                migration_state.cdc_cleanup_records.get(migration_state.cdc_teardown_stack)
+                if migration_state.cdc_teardown_kind == "delete"
+                else None
+            )
+        else:
+            record = _unfinished_cleanup(migration_state)
         migration_state.clear_cdc_teardown()
+        if record is None:
+            return
+        from dsql_migrator.core.activity_log import ActivityStatus
+        from dsql_migrator.ui.data_migration._cdc_cleanup import cleanup_left
+        from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
+
+        left = cleanup_left(record)
+        if left:
+            _log_cdc_event(
+                "CDC cleanup dismissed",
+                status=ActivityStatus.WARNING,
+                detail=f"stack {record['stack']}: {' '.join(left)}",
+            )
+        migration_state.forget_cdc_cleanup(record["stack"])
 
     def _cdc_teardown_stack_confirmed_gone(migration_state) -> bool:
         """Best-effort live check: is the tracked teardown stack DEFINITIVELY gone?
@@ -670,4 +999,6 @@ def build_cdc_teardown_hooks(
         cdc_teardown_on_reset=_cdc_teardown_on_reset,
         cdc_teardown_retry=_cdc_teardown_retry,
         cdc_teardown_dismiss=_cdc_teardown_dismiss,
+        cdc_leftover_slot=_cdc_leftover_slot,
+        cdc_slot_on_reset=_cdc_slot_on_reset,
     )

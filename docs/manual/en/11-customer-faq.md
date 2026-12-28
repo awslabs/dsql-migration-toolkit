@@ -721,6 +721,10 @@ hand. If you only want to repeat the migration on the same deployment, see
    If it cannot drop the replication slot, it keeps that secret, because you need those
    credentials to drop the slot yourself.
 
+   If this delete fails and you delete the stack in the CloudFormation console, the secret
+   and the slot stay. The app then shows *CDC cleanup is not finished*. Choose
+   **Finish cleanup** there.
+
    If the app no longer runs, delete the CDC stack by hand. See
    [If the app is already gone](#if-the-app-is-already-gone).
 2. **Delete the app stack.** The command lists what it deletes and asks you to confirm:

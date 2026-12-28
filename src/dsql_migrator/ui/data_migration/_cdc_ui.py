@@ -38,6 +38,7 @@ from datetime import (
     datetime,
     timezone,
 )
+from functools import partial
 from typing import (
     Callable,
     Mapping,
@@ -179,6 +180,8 @@ from dsql_migrator.core.cdc_stack_deployer import is_stable_stack_status
 from dsql_migrator.ui.data_migration._cdc_status import (
     _CDC_ACTION_NOUN,
     _CDC_ACTION_TERMINAL,
+    FAILED_STACK_DELETE_ADVICE,
+    OTHER_STACK_DELETE_ADVICE,
     _CDC_ACTION_TITLE,
     _CDC_DEPLOY_STAGE_STYLE,
     _CDC_STAGE_ETA_SECONDS,
@@ -238,6 +241,11 @@ from dsql_migrator.ui.trigger_notices import firing_notice, trigger_log_detail
 from dsql_migrator.core.activity_log import ActivityStatus
 from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
 # Which source a stack reads, against this session's (its imports are core and leaf modules).
+from dsql_migrator.ui.data_migration._cdc_cleanup import (
+    cleanup_is_open,
+    new_cleanup_record,
+    resume_statuses,
+)
 from dsql_migrator.ui.data_migration._cdc_source_check import (
     attach_cdc_source_block,
     cdc_source_block,
@@ -578,10 +586,11 @@ def _logged_cdc_lifecycle(action: str, *, detail: str, work, residue=None):
                 detail=f"{detail} — cancelled after {_elapsed()}",
             )
             return
-        # A teardown that finished its own work can still have LEFT SOMETHING on the
-        # customer's source -- a logical replication slot that keeps pinning WAL until
-        # the source disk fills. That cleanup is deliberately non-fatal (the stack is
-        # already gone, so it must not fail the job), which meant the durable audit
+        # A teardown that finished its own work can still have LEFT SOMETHING behind: a
+        # logical replication slot on the customer's source that keeps pinning WAL until
+        # the source disk fills, or a resource in the account. That cleanup is
+        # deliberately non-fatal (the stack is already gone, so it must not fail the
+        # job), which meant the durable audit
         # line read "delete CDC infrastructure (success)" while the hazard survived and
         # its only record sat in the in-memory deploy log the next action wipes.
         # WARNING, not FAILURE: the action did complete; something needs doing next.
@@ -591,8 +600,8 @@ def _logged_cdc_lifecycle(action: str, *, detail: str, work, residue=None):
                 action,
                 status=ActivityStatus.WARNING,
                 detail=(
-                    f"{detail} — completed in {_elapsed()}, but LEFT BEHIND on the "
-                    f"source: {'; '.join(_left)}"
+                    f"{detail} — completed in {_elapsed()}, but LEFT BEHIND: "
+                    f"{'; '.join(_left)}"
                 ),
             )
             return
@@ -4755,10 +4764,8 @@ def _render_cdc_adopt_or_deploy_choice(
                 body=(
                     f"{stuck}. A previous teardown did not finish, so this stack cannot "
                     "be used or attached to (it is partly deleted) — but its Amazon MSK / "
-                    "NAT resources may still be incurring cost. Finish the delete first: "
-                    "use 'Delete CDC infrastructure' below, or delete the stack in the "
-                    "CloudFormation console (a DELETE_FAILED stack usually needs 'Retain "
-                    "resources' on whatever is stuck)."
+                    "NAT resources may still be incurring cost. "
+                    f"{FAILED_STACK_DELETE_ADVICE}"
                 ),
             )
 
@@ -4797,8 +4804,7 @@ def _render_cdc_adopt_or_deploy_choice(
                 f"It does not replicate {len(missing)} {noun} this session loaded "
                 f"({listed}), so attaching would mark the migration complete while those "
                 "tables received no ongoing changes. Deploy a pipeline for this table set "
-                "below. That existing stack keeps billing meanwhile — delete it below if "
-                "it is no longer needed."
+                f"below. {OTHER_STACK_DELETE_ADVICE}"
             ),
         )
 
@@ -11302,6 +11308,30 @@ async def _start_cdc_infra_deploy(
     ui.notify("Infrastructure deploy started (~5 min).", type="positive", position="top")  # type: ignore[attr-defined]
     refresh()
 
+def _probed_cleanup_params(migration_state, stack_name: str) -> dict:
+    """The clean-up parameters the last read-only probe saw on a stack, for a delete that
+    finds it already gone. ``{}`` when the probe did not read them."""
+    if stack_name == getattr(migration_state, "cdc_stack_name", None):
+        source = getattr(migration_state, "cdc_deployed_source", None)
+        slot = getattr(migration_state, "cdc_deployed_slot_name", None)
+    else:
+        source = (getattr(migration_state, "cdc_other_stack_sources", None) or {}).get(
+            stack_name
+        )
+        slot = None
+    if source is None:
+        return {}
+    engine, host, port, database = source
+    params = {
+        "EngineType": getattr(engine, "value", engine),
+        "SourceDbHostname": host,
+        "SourceDbPort": str(port or ""),
+        "PgDatabaseName": database,
+        "PgSlotName": slot,
+    }
+    return {name: value for name, value in params.items() if value}
+
+
 def submit_cdc_teardown(
     migration_state,
     job_manager,
@@ -11318,6 +11348,7 @@ def submit_cdc_teardown(
     source_require_tls: Optional[bool] = None,
     track_in_queue: Optional[list] = None,
     own_stack: bool = False,
+    resume: Optional[dict] = None,
 ) -> tuple[str, bool]:
     """Submit a CDC teardown as a background job; return ``(job_id, claimed_marker)``.
 
@@ -11381,6 +11412,11 @@ def submit_cdc_teardown(
     teardown is still running (:func:`should_replace_teardown_marker`): a two-tab race on
     the CDC step, and every stack after the first in a multi-stack Start over. The caller
     adds its own extras (the CDC step's lifecycle job link, notify, refresh).
+
+    A delete keeps a clean-up record (``_cdc_cleanup.new_cleanup_record``) of what the stack
+    does not own, so a stack that goes away outside this job still gets its slot and secret
+    cleaned up. ``resume`` is such a record to finish: the job then deletes no stack but one
+    whose own delete had begun, and takes no marker.
     """
     from dsql_migrator.core.cdc_deployer import (
         build_cdc_stack_deployer,
@@ -11398,8 +11434,28 @@ def submit_cdc_teardown(
     # read by _logged_cdc_lifecycle so the DURABLE audit line carries it -- the deploy
     # log this also goes to is in-memory and the next lifecycle action wipes it.
     _residue: list[str] = []
+    record: Optional[dict] = None
     if mode == "delete":
         _action = "delete CDC infrastructure"
+        record = resume
+        if resume is not None:
+            _action = "finish CDC cleanup"
+        else:
+            _earlier = migration_state.cdc_cleanup_records.get(stack_name) or {}
+            if not cleanup_is_open(_earlier):
+                _earlier = {}
+            record = new_cleanup_record(
+                stack_name,
+                region=region,
+                role_arn=role_arn,
+                profile=aws_profile,
+                source=source_identity,
+                require_tls=source_require_tls,
+                secret=cleanup_secret,
+                captured=_earlier.get("captured")
+                or _probed_cleanup_params(migration_state, stack_name),
+                submitted_at=_earlier.get("submitted_at"),
+            )
 
         def work(handle) -> None:
             run_cdc_delete(
@@ -11429,6 +11485,11 @@ def submit_cdc_teardown(
                     ),
                     detail=f"source ({stack_name}): {message}",
                 ),
+                captured=record["captured"],
+                submitted_at=datetime.fromisoformat(record["submitted_at"]),
+                only_statuses=None if resume is None else resume_statuses(record),
+                created_at_lsn=record.get("created_at_lsn"),
+                on_step=partial(migration_state.note_cdc_cleanup, record),
             )
 
     else:
@@ -11455,6 +11516,10 @@ def submit_cdc_teardown(
             residue=lambda: tuple(_residue),
         )
     )
+    if record is not None:
+        migration_state.track_cdc_cleanup(record, job_id)
+    if resume is not None:
+        return job_id, False
     # Record it in the caller's queue REGARDLESS of who wins the marker below: with
     # several stacks only the first claims the single marker, so the queue is the only
     # thing that keeps the rest tracked (and lets the banner advance to them).
@@ -11611,7 +11676,20 @@ def _render_cdc_deploy_live(ui, migration_state, job_manager, refresh) -> None:
             kind, _CDC_ACTION_NOUN["start"]
         )
         total = _deploy_total_duration(job)
-        if job.status == "DONE":
+        if (
+            job.status == "DONE"
+            and kind == "delete"
+            and cleanup_is_open(
+                migration_state.cdc_cleanup_records.get(migration_state.cdc_stack_name)
+            )
+        ):
+            render_notice(
+                ui,
+                tone="warning",
+                header="The cdc-stack is deleted, but the cleanup is not finished",
+                body="The banner at the top of the page says what is left and what to do.",
+            )
+        elif job.status == "DONE":
             render_notice(
                 ui,
                 tone="success",

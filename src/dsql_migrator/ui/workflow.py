@@ -1412,6 +1412,9 @@ def build_workflow_sidebar(
     # The session's running jobs Start over names ("full_load", "schema_apply").
     running_jobs_getter: Optional[Callable[[], Sequence[str]]] = None,
     cdc_probe: Optional[Callable[[], None]] = None,
+    # The replication slot no cdc-stack uses, as cdc_probe found it, and Start over's answer.
+    cdc_leftover_slot_getter: Optional[Callable[[], Optional[dict]]] = None,
+    on_reset_slot: Optional[Callable[[bool], None]] = None,
     # The job and the session state store's S3 bucket refusals (state_bucket_notice).
     state_bucket_refusals_getter: Optional[
         Callable[[], "tuple[Optional[str], Optional[str]]"]
@@ -1954,6 +1957,10 @@ def build_workflow_sidebar(
                     running_jobs=(
                         running_jobs_getter() if running_jobs_getter else ()
                     ),
+                    leftover_slot=(
+                        cdc_leftover_slot_getter() if cdc_leftover_slot_getter else None
+                    ),
+                    on_reset_slot=on_reset_slot,
                 )
 
             with ui.item(on_click=_open_start_over).props("clickable").classes(

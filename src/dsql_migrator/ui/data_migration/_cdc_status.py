@@ -125,6 +125,22 @@ _CDC_ACTION_TERMINAL = {
 }
 
 
+# How to remove a cdc-stack this session did not deploy: no Delete button here targets it, on
+# the plan banner or on the CDC step.
+FAILED_STACK_DELETE_ADVICE = (
+    "Delete it in the CloudFormation console (a DELETE_FAILED stack usually needs 'Retain "
+    "resources' on whatever is stuck). If it reads a PostgreSQL source, then drop its "
+    "replication slot on that source: it keeps holding WAL."
+)
+OTHER_STACK_DELETE_ADVICE = (
+    "That stack keeps billing meanwhile. If it is no longer needed, delete it from the "
+    "session that created it. Or use Start over (in the left menu) and choose to delete all "
+    "CDC infrastructure: that resets this session and deletes every cdc-stack it lists. Or "
+    "delete it in the CloudFormation console and, if it reads a PostgreSQL source, drop its "
+    "replication slot on that source yourself."
+)
+
+
 # Display labels per stage id, grouped by operation kind. Keys cover every
 # chunk_id the four orchestration functions emit (see core/cdc_deployer.py).
 _CDC_STAGE_LABELS = {

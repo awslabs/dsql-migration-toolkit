@@ -1,0 +1,647 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""What the UI says and does about the parts of a CDC teardown the cdc-stack does not own.
+
+Through the real teardown hooks (``build_cdc_teardown_hooks``) with stubbed core functions:
+no AWS and no source. ``run_cdc_delete`` itself is in tests/test_cdc_leftover_cleanup.py.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+
+import dsql_migrator.core.cdc_deployer as dep
+import dsql_migrator.core.introspector as introspector
+import dsql_migrator.ui.data_migration._cdc_log as cdc_log
+from dsql_migrator.core import cdc_pg_slot
+from dsql_migrator.core.models import (
+    SourceConnectionConfig,
+    SourceType,
+    TableSelection,
+    Watermark,
+)
+from dsql_migrator.ui.data_migration._models import MigrationType
+from dsql_migrator.ui.start_over import _cdc_teardown_banner_copy
+from tests.test_rr_a1_cdc_teardown_paths import PW, REGION, STACK, USER
+from tests.test_rr_as1_cdc_teardown_hooks import OTHER, SESSION, _hooks
+
+SLOT = cdc_pg_slot.pg_slot_name(STACK)
+PUB = cdc_pg_slot.pg_publication_name(STACK)
+DROP_SQL = cdc_pg_slot.manual_drop_sql(SLOT, PUB)
+SECRET = f"mysql-dsql-migrator/cdc/{STACK}/source"
+LSN = "0/16B3748"
+PG_PARAMS = {
+    "EngineType": "postgres",
+    "SourceDbHostname": "source.example.internal",
+    "SourceDbPort": "5432",
+    "PgDatabaseName": "app",
+    "PgSlotName": SLOT,
+    "PgPublicationName": PUB,
+}
+MSK = {"logical": "MskCluster", "physical": "arn:msk", "type": "AWS::MSK::ServerlessCluster"}
+SUBNET = {"logical": "ConnectorSubnetA", "physical": "subnet-1", "type": "AWS::EC2::Subnet"}
+
+
+class _Deployer:
+    """``describe_stack_or_none`` as scripted: a stack, ``None`` (gone) or an error."""
+
+    def __init__(self, stack=None) -> None:
+        self.stack = stack
+        self.reads = 0
+
+    def describe_stack_or_none(self, _name):
+        self.reads += 1
+        if isinstance(self.stack, Exception):
+            raise self.stack
+        return self.stack
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    """The hooks of a PostgreSQL session whose cdc-stack exists, and a scripted delete.
+
+    ``rig.steps``: what the next delete reports before ``rig.fails`` makes it raise."""
+    rig = _hooks(monkeypatch)
+    rig.deployer = _Deployer()
+    rig.steps, rig.fails, rig.runs, rig.events = [], None, [], []
+
+    def _delete(_handle, **kwargs):
+        rig.runs.append(kwargs)
+        for step in rig.steps:
+            kwargs["on_step"](*step)
+        if rig.fails:
+            raise dep.CdcDeployError(rig.fails)
+
+    monkeypatch.setattr(dep, "run_cdc_delete", _delete)
+    monkeypatch.setattr(dep, "build_cdc_stack_deployer", lambda *_a, **_k: rig.deployer)
+    monkeypatch.setattr(
+        cdc_log,
+        "_log_cdc_event",
+        lambda action, *, detail=None, status=None, exc=None: rig.events.append(
+            (action, getattr(status, "value", status), detail)
+        ),
+    )
+
+    def _run(job_id, *steps, fails=None):
+        rig.steps, rig.fails = list(steps), fails
+        try:
+            rig.jm.run(job_id)
+        except dep.CdcDeployError:
+            rig.jm.status[job_id] = "FAILED"
+
+    rig.run = _run
+
+    def _start_delete():
+        rig.hooks.cdc_teardown_on_reset("delete")
+        return list(rig.jm.works)[-1]
+
+    rig.start_delete = _start_delete
+    return rig
+
+
+def _text(info) -> str:
+    tone, header, body = _cdc_teardown_banner_copy(info)
+    return f"{tone} {header} {body}"
+
+
+# --- a delete that finishes outside the app --------------------------------------------
+
+
+def test_a_stack_deleted_in_the_console_leaves_its_slot_and_secret_to_finish(rig) -> None:
+    job = rig.start_delete()
+    submitted = rig.state.cdc_cleanup_records[STACK]["submitted_at"]
+    rig.deployer.stack = SimpleNamespace(stack_status="DELETE_FAILED")
+    rig.run(job, ("captured", PG_PARAMS), fails="Stack operation ended in 'DELETE_FAILED'.")
+
+    failed = rig.hooks.cdc_teardown_banner()
+    assert failed["state"] == "failed"
+    assert "leave this open" in _text(failed)  # the console deletes the stack only
+
+    rig.deployer.stack = None  # the operator deletes it in the console
+    info = rig.hooks.cdc_teardown_banner()
+    assert info["state"] == "unfinished"
+    text = _text(info)
+    assert text.startswith("warning")
+    assert SLOT in text and DROP_SQL in text and "holding WAL" in text
+    assert SECRET in text
+    # Not the green "CDC infrastructure deleted", now or on the next read.
+    assert rig.hooks.cdc_teardown_done() is None
+    assert rig.hooks.cdc_teardown_banner()["state"] == "unfinished"
+
+    rig.hooks.cdc_teardown_retry()  # Finish cleanup
+    finish = list(rig.jm.works)[-1]
+    assert finish != job
+    rig.run(finish, ("slot", True), ("secret", True))
+    kwargs = rig.runs[-1]
+    assert kwargs["captured"] == PG_PARAMS
+    assert kwargs["submitted_at"] == datetime.fromisoformat(submitted)
+    assert kwargs["cleanup_source_secret"] is True
+    assert kwargs["source_credentials"] == (USER, PW)
+    # A stack of this name that was deployed again is not deleted.
+    assert set(kwargs["only_statuses"]) == {"DELETE_IN_PROGRESS", "DELETE_FAILED"}
+    assert rig.hooks.cdc_teardown_banner() is None
+    assert "cleanup finished" in _text({**rig.hooks.cdc_teardown_done(), "state": "done"})
+    assert rig.state.cdc_cleanup_records == {}
+
+
+def test_a_mysql_stack_deleted_in_the_console_leaves_the_secret(rig) -> None:
+    job = rig.start_delete()
+    rig.run(job, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
+    text = _text(rig.hooks.cdc_teardown_banner())
+    assert SECRET in text and "slot" not in text
+
+
+def test_a_stack_gone_before_it_was_read_is_named_but_not_offered_to_finish(rig) -> None:
+    # Nothing says which source it read, so a finish job would have nothing to go on.
+    rig.run(rig.start_delete())
+    info = rig.hooks.cdc_teardown_banner()
+    assert info["state"] == "unfinished" and info["can_finish"] is False
+    text = _text(info)
+    assert "Remove it yourself:" in text and "Finish cleanup" not in text
+    assert DROP_SQL in text and SECRET in text
+
+
+def test_a_finish_attempt_that_fails_says_why(rig) -> None:
+    job = rig.start_delete()
+    rig.run(job, ("captured", PG_PARAMS), fails="DELETE_FAILED")
+    rig.hooks.cdc_teardown_banner()
+    rig.hooks.cdc_teardown_retry()
+    rig.jm.get_error = lambda _job: "cdc-stack exists ('CREATE_COMPLETE')"
+    rig.run(list(rig.jm.works)[-1], fails="exists")
+    assert "exists ('CREATE_COMPLETE')" in _text(rig.hooks.cdc_teardown_banner())
+
+
+def test_finish_never_sends_the_password_to_another_source(rig) -> None:
+    job = rig.start_delete()
+    rig.run(job, ("captured", PG_PARAMS), fails="DELETE_FAILED")
+    rig.hooks.cdc_teardown_banner()
+    config = rig.session.source_config
+    rig.session.set_source(
+        config.model_copy(update={"host": "other.example.internal"}),
+        rig.session.source_password,
+    )
+    info = rig.hooks.cdc_teardown_banner()
+    assert "Connect to that source again" in _text(info)
+    rig.hooks.cdc_teardown_retry()
+    rig.run(list(rig.jm.works)[-1])
+    assert rig.runs[-1]["source_credentials"] is None
+
+
+def test_a_running_delete_is_not_called_finished_while_it_cleans_up(rig) -> None:
+    job = rig.start_delete()
+    rig.state.note_cdc_cleanup(rig.state.cdc_cleanup_records[STACK], "captured", PG_PARAMS)
+    rig.deployer.stack = None  # gone, and the job is dropping the slot now
+    assert rig.hooks.cdc_teardown_banner()["state"] == "running"
+    rig.run(job, ("slot", True), ("secret", True))
+    assert rig.hooks.cdc_teardown_banner() is None
+    assert rig.hooks.cdc_teardown_done() == {"kind": "delete", "stacks": [STACK]}
+
+
+def test_the_clean_up_survives_start_over_and_a_restart(rig) -> None:
+    from dsql_migrator.ui.data_migration._state import DataMigrationState, DataMigrationStore
+    from dsql_migrator.ui.evaluation import EvaluationStore
+    from dsql_migrator.ui.schema_conversion import SchemaConversionStore
+    from dsql_migrator.ui.session import SessionStore
+    from dsql_migrator.ui.session_persistence import (
+        apply_session_snapshot,
+        capture_session_snapshot,
+        session_signature,
+    )
+
+    evaluation = EvaluationStore().get_or_create(SESSION)
+    conversion = SchemaConversionStore().get_or_create(SESSION)
+
+    def _signature():
+        return session_signature(rig.session, evaluation, conversion, rig.state)
+
+    before = _signature()
+    job = rig.start_delete()
+    store = DataMigrationStore()
+    store._states[SESSION] = rig.state
+    store.reset_in_place(SESSION)
+    rig.run(job, ("captured", PG_PARAMS), ("slot", False))
+    assert _signature() != before
+
+    snapshot = capture_session_snapshot(
+        SESSION, rig.session, evaluation, conversion, rig.state
+    )
+    payload = snapshot.model_dump_json()
+    assert PW not in payload and SLOT in payload
+
+    restored = DataMigrationState()
+    sessions = SessionStore()
+    apply_session_snapshot(
+        type(snapshot).model_validate_json(payload),
+        sessions.get_or_create(SESSION),
+        EvaluationStore().get_or_create(SESSION),
+        SchemaConversionStore().get_or_create(SESSION),
+        restored,
+    )
+    # A new process: no teardown marker, and the job is over or unknown.
+    from dsql_migrator.ui.data_migration._cdc_teardown import build_cdc_teardown_hooks
+
+    migrations = DataMigrationStore()
+    migrations._states[SESSION] = restored
+    hooks = build_cdc_teardown_hooks(
+        session_id=SESSION,
+        session_store=sessions,
+        data_migration_store=migrations,
+        job_manager=rig.jm,
+    )
+    info = hooks.cdc_teardown_banner()
+    assert info["state"] == "unfinished" and info["connect_first"] is True
+    assert DROP_SQL in _text(info)
+
+
+def test_an_empty_clean_up_leaves_the_snapshot_as_it_was() -> None:
+    from dsql_migrator.core.session_state_store import SessionSnapshot
+
+    assert "cdc_cleanup_records" not in SessionSnapshot(session_id="s").model_dump()
+
+
+def test_a_stack_deployed_again_takes_its_slot_and_secret_back(rig) -> None:
+    job = rig.start_delete()
+    rig.run(job, ("captured", PG_PARAMS), fails="DELETE_FAILED")
+    rig.state.set_cdc_deploy_job_id("deploy-1", kind="infra")
+    assert rig.state.cdc_cleanup_records == {}
+
+
+def test_a_new_full_load_takes_the_slot_back(rig) -> None:
+    job = rig.start_delete()
+    rig.run(job, ("captured", PG_PARAMS), fails="DELETE_FAILED")
+    rig.state.reuse_cdc_slot(STACK)
+    text = _text(rig.hooks.cdc_teardown_banner())
+    assert SLOT not in text and SECRET in text
+
+
+def test_dismiss_stops_tracking_and_says_what_is_left_in_the_activity_log(rig) -> None:
+    job = rig.start_delete()
+    rig.run(job, ("captured", PG_PARAMS), fails="DELETE_FAILED")
+    rig.hooks.cdc_teardown_banner()
+    rig.hooks.cdc_teardown_dismiss()
+    assert rig.hooks.cdc_teardown_banner() is None
+    ((action, status, detail),) = rig.events
+    assert (action, status) == ("CDC cleanup dismissed", "warning")
+    assert DROP_SQL in detail and SECRET in detail
+
+
+# --- a resource CloudFormation could not delete ---------------------------------------------
+
+
+@pytest.mark.parametrize("resource, billed", [(MSK, True), (SUBNET, False)])
+def test_a_retained_resource_is_never_reported_as_deleted(rig, resource, billed) -> None:
+    job = rig.start_delete()
+    rig.run(
+        job,
+        ("captured", PG_PARAMS),
+        ("retained", [resource]),
+        ("slot", True),
+        ("secret", True),
+    )
+    info = rig.hooks.cdc_teardown_banner()
+    text = _text(info)
+    assert info["state"] == "unfinished" and info["can_finish"] is False
+    assert resource["logical"] in text and resource["physical"] in text
+    assert ("keep billing" in text) is billed
+    assert rig.hooks.cdc_teardown_done() is None  # it says "MSK / NAT billing has stopped"
+
+
+def test_only_the_clean_stacks_of_a_multi_stack_delete_are_reported_deleted(rig) -> None:
+    rig.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
+    rig.hooks.cdc_teardown_on_reset("delete")
+    first, second = rig.jm.works
+    rig.run(first, ("captured", PG_PARAMS), ("slot", False))
+    rig.run(second, ("captured", {"EngineType": "mysql"}), ("secret", True))
+    assert rig.hooks.cdc_teardown_banner()["state"] == "unfinished"
+    assert rig.hooks.cdc_teardown_done() == {"kind": "delete", "stacks": [OTHER]}
+
+
+@pytest.mark.parametrize("can_finish", [True, False])
+def test_the_unfinished_banner_offers_finish_only_when_the_app_can(can_finish) -> None:
+    from dsql_migrator.ui.start_over import _render_cdc_teardown_banner
+
+    class _Ui(_Labels):
+        def button(self, text="", *_a, **_k):
+            self.texts.append(f"button: {text}")
+            return self
+
+        def refreshable(self, fn):
+            fn.refresh = lambda: None
+            return fn
+
+    ui = _Ui()
+    info = {
+        "state": "unfinished", "stack": STACK, "left": ["one", "two"], "can_finish": can_finish,
+    }
+    _render_cdc_teardown_banner(
+        ui, lambda: info, on_retry=lambda: None, on_dismiss=lambda: None
+    )
+    assert any("- one\n- two" in text for text in ui.texts)
+    assert ("button: Finish cleanup" in ui.texts) is can_finish
+    assert "button: Dismiss" in ui.texts
+
+
+# --- a replication slot with no cdc-stack ----------------------------------------------------
+
+
+class _Slot:
+    """A read-only source engine whose slot is ``row`` at ``at``."""
+
+    def __init__(self, row=(True, False, True, "app"), at=LSN) -> None:
+        self.row, self.at, self.sql = row, at, []
+
+    def connect(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return False
+
+    def dispose(self) -> None:
+        pass
+
+    def execute(self, statement, _params=None):
+        self.sql.append(str(statement))
+        row = (self.at,) if "confirmed_flush_lsn" in str(statement) else self.row
+        return SimpleNamespace(first=lambda: row)
+
+
+@pytest.fixture
+def no_stack(rig, monkeypatch):
+    """A Full Load that created its slot, and no cdc-stack."""
+    import dsql_migrator.ui.data_migration._cdc_status as status
+
+    monkeypatch.setattr(status, "_ensure_cdc_controller", lambda *_a: None)
+    rig.state.set_cdc_stack_phase("absent", status=None)
+    rig.source = _Slot()
+
+    def _engine(*_a, **_k):
+        if isinstance(rig.source, Exception):
+            raise rig.source
+        return rig.source
+
+    monkeypatch.setattr(introspector, "build_source_engine", _engine)
+    rig.watermark = Watermark(
+        snapshot_timestamp=datetime.now(timezone.utc),
+        wal_lsn=LSN,
+        slot_name=SLOT,
+        publication_name=PUB,
+    )
+    real = rig.jm.get_status
+    rig.jm.get_status = lambda job_id: (
+        SimpleNamespace(job_id=job_id, status="DONE", watermark=rig.watermark)
+        if job_id == "load"
+        else real(job_id)
+    )
+    rig.state.job_id = "load"
+
+    def _found():
+        rig.hooks.cdc_probe()
+        return rig.hooks.cdc_leftover_slot()
+
+    rig.found = _found
+    return rig
+
+
+def test_start_over_offers_to_drop_a_slot_no_stack_uses(no_stack) -> None:
+    rig = no_stack
+    found = rig.found()
+    assert found["refusal"] is None
+    assert (found["slot"], found["publication"], found["sql"]) == (SLOT, PUB, DROP_SQL)
+    assert not any("DROP" in sql.upper() for sql in rig.source.sql)  # the probe only reads
+
+    rig.hooks.cdc_slot_on_reset(True)
+    # Start over resets the session next: everything the job needs is captured.
+    rig.session.set_source(
+        SourceConnectionConfig(source_type=SourceType.MYSQL, host="x", port=1, username="u"),
+        None,
+    )
+    (job,) = rig.jm.works
+    rig.run(job, ("slot", True))
+    (kwargs,) = rig.runs
+    assert kwargs["captured"] == PG_PARAMS
+    assert kwargs["created_at_lsn"] == LSN
+    assert kwargs["source_credentials"] == (USER, PW)
+    assert kwargs["cleanup_source_secret"] is False
+    assert tuple(kwargs["only_statuses"]) == ()  # any stack of that name: hands off
+    assert rig.hooks.cdc_teardown_banner() is None
+    assert SLOT in _text({**rig.hooks.cdc_teardown_done(), "state": "done"})
+
+
+def test_a_slot_drop_that_fails_stays_on_the_banner(no_stack) -> None:
+    rig = no_stack
+    rig.found()
+    rig.hooks.cdc_slot_on_reset(True)
+    (job,) = rig.jm.works
+    assert _text(rig.hooks.cdc_teardown_banner()).startswith("info")  # running
+    rig.run(job, ("slot", False))
+    text = _text(rig.hooks.cdc_teardown_banner())
+    assert text.startswith("warning") and DROP_SQL in text
+    assert "The delete of" not in text  # there was no stack to delete
+
+
+def test_a_slot_the_operator_keeps_is_named_in_the_activity_log(no_stack) -> None:
+    rig = no_stack
+    rig.found()
+    rig.hooks.cdc_slot_on_reset(False)
+    assert rig.jm.works == {}
+    ((_action, status, detail),) = rig.events
+    assert status == "warning" and DROP_SQL in detail
+
+
+@pytest.mark.parametrize(
+    "change, why",
+    [
+        (lambda r: setattr(r.deployer, "stack", RuntimeError("AccessDenied")), "could not check"),
+        (lambda r: r.session.set_target(None), "could not check"),
+        (lambda r: r.session.set_source(r.session.source_config, None), "source password"),
+        (lambda r: setattr(r, "source", RuntimeError("timeout")), "could not read the slot"),
+        (lambda r: setattr(r, "source", _Slot((False, True, True, "app"))), "is in use"),
+        (lambda r: setattr(r, "source", _Slot(at="0/99")), "another migration"),
+        (lambda r: r.state.set_cdc_stack_name("dsql-cdc-renamed"), "stack name was changed"),
+    ],
+)
+def test_a_slot_the_app_cannot_prove_is_its_leftover_is_not_dropped(
+    no_stack, change, why
+) -> None:
+    rig = no_stack
+    change(rig)
+    found = rig.found()
+    assert why in found["refusal"] and found["sql"] == DROP_SQL
+    rig.hooks.cdc_slot_on_reset(True)  # even so
+    assert rig.jm.works == {}
+    assert DROP_SQL in rig.events[0][2]
+
+
+def _existing_stack(rig) -> None:
+    rig.deployer.stack = SimpleNamespace(stack_status="CREATE_COMPLETE")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _existing_stack,  # deleting that stack drops the slot
+        lambda r: setattr(r, "source", _Slot(None)),  # already gone
+        # An unfinished delete's banner has the slot, and it survives Start over.
+        lambda r: r.state.track_cdc_cleanup({"stack": STACK, "slot": True}, "old"),
+    ],
+)
+def test_no_slot_is_offered_when_there_is_nothing_to_drop(no_stack, change) -> None:
+    change(no_stack)
+    assert no_stack.found() is None
+
+
+@pytest.mark.parametrize("engine", ["mysql", "full_load_only"])
+def test_start_over_reads_nothing_more_without_a_slot(no_stack, monkeypatch, engine) -> None:
+    rig = no_stack
+    if engine == "mysql":
+        rig.session.set_source(
+            SourceConnectionConfig(
+                source_type=SourceType.MYSQL, host="db", port=3306, username="u"
+            ),
+            None,
+        )
+    else:
+        rig.watermark = rig.watermark.model_copy(update={"slot_name": None})
+    rig.source = AssertionError("the source must not be read")
+    assert rig.found() is None
+    assert rig.deployer.reads == 0
+    rig.hooks.cdc_slot_on_reset(True)
+    assert rig.jm.works == {} and rig.events == []
+
+
+def _dialog(found, *, tick=None):
+    """The Start over dialog with ``found``; returns its texts and the answers it gave."""
+    from tests.test_workflow import _DialogUi
+
+    from dsql_migrator.ui.session import SessionConnectionState
+    from dsql_migrator.ui.start_over import _open_start_over_dialog
+
+    boxes: list = []
+
+    class _Ui(_DialogUi):
+        def checkbox(self, text="", *, value=False, on_change=None, **_k):
+            self.texts.append(text)
+            boxes.append((value, on_change))
+            return self._El(self)
+
+    ui, order = _Ui(), []
+    _open_start_over_dialog(
+        ui,
+        SessionConnectionState(),
+        lambda: order.append("reset"),
+        lambda _v: None,
+        lambda: None,
+        object(),
+        leftover_slot=found,
+        on_reset_slot=lambda drop: order.append(("slot", drop)),
+    )
+    if tick is not None:
+        boxes[0][1](SimpleNamespace(value=tick))
+    ui.input_on_change(SimpleNamespace(value="RESET"))
+    ui.reset_click()
+    return " ".join(ui.texts), order, boxes
+
+
+FOUND = {"slot": SLOT, "publication": PUB, "sql": DROP_SQL, "refusal": None, "stack": STACK}
+
+
+@pytest.mark.parametrize("tick, answer", [(None, True), (False, False)])
+def test_the_dialog_drops_the_slot_only_with_the_operators_consent(tick, answer) -> None:
+    text, order, boxes = _dialog(FOUND, tick=tick)
+    assert SLOT in text and "holding WAL" in text
+    assert boxes[0][0] is True
+    assert order == [("slot", answer), "reset"]  # before the reset wipes the password
+
+
+def test_the_dialog_gives_the_statements_when_the_app_cannot_drop_the_slot() -> None:
+    text, order, boxes = _dialog(
+        {**FOUND, "refusal": "this session does not hold the source password"}
+    )
+    assert "does not hold the source password" in text and DROP_SQL in text
+    assert boxes == [] and order == [("slot", False), "reset"]
+
+
+def test_the_dialog_says_nothing_without_a_slot() -> None:
+    text, order, _boxes = _dialog(None)
+    assert "slot" not in text and order == ["reset"]
+
+
+# --- the migration type and the stacks of other sessions --------------------------------------
+
+
+class _Labels:
+    """Collects every text of a notice."""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    def label(self, text="", *_a, **_k):
+        self.texts.append(str(text))
+        return self
+
+    def __getattr__(self, _name):
+        return lambda *_a, **_k: self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return False
+
+
+@pytest.mark.parametrize(
+    "migration_type, slot, shown",
+    [
+        (MigrationType.FULL_LOAD_ONLY, SLOT, True),
+        (MigrationType.FULL_LOAD_AND_CDC, SLOT, False),
+        (MigrationType.FULL_LOAD_ONLY, None, False),
+    ],
+)
+def test_full_load_only_names_the_slot_its_last_full_load_left(
+    rig, migration_type, slot, shown
+) -> None:
+    import dsql_migrator.ui.data_migration as dm
+
+    rig.state.migration_type = migration_type
+    job = SimpleNamespace(watermark=SimpleNamespace(slot_name=slot, publication_name=PUB))
+    ui = _Labels()
+    dm._render_unused_cdc_slot(ui, rig.state, rig.session, job)
+    assert bool(ui.texts) is shown
+    if shown:
+        assert DROP_SQL in " ".join(ui.texts) and "Start over" in " ".join(ui.texts)
+        rig.state.cdc_dropped_slots.add(SLOT)
+        again = _Labels()
+        dm._render_unused_cdc_slot(again, rig.state, rig.session, job)
+        assert again.texts == []
+
+
+def test_the_advice_for_another_sessions_stack_names_only_controls_that_exist(rig) -> None:
+    """No Delete button on these screens targets a stack this session did not deploy."""
+    import dsql_migrator.ui.data_migration as dm
+    import dsql_migrator.ui.data_migration._cdc_ui as cdc_ui
+
+    rig.state.set_cdc_stack_phase("absent", status=None)
+    rig.state.set_cdc_other_stacks(
+        [("dsql-cdc-failed", "DELETE_FAILED"), (OTHER, "UPDATE_COMPLETE")]
+    )
+    rig.state.cdc_other_stack_tables = {OTHER: ("public.other",)}
+    rig.state.set_selection(TableSelection(selected_tables=["public.orders"]))
+    plan, step = _Labels(), _Labels()
+    dm._render_cdc_existing_infra_banner(plan, rig.state, lambda: None, job_manager=rig.jm)
+    cdc_ui._render_cdc_adopt_or_deploy_choice(
+        step, rig.state, rig.jm, lambda: None, rig.state.cdc_other_stacks
+    )
+    for ui in (plan, step):
+        text = " ".join(ui.texts)
+        assert "CloudFormation console" in text and "Retain resources" in text
+        assert "different set of tables" in text and "Start over" in text
+        assert "resets this session" in text and "replication slot" in text
+        for gone in ("below, or delete", "delete it below", "from the CDC step"):
+            assert gone not in text

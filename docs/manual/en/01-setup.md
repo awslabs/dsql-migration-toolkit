@@ -435,6 +435,14 @@ replication slot at the start of the Full Load, and the slot keeps the WAL that 
 > A slot that nothing reads keeps collecting WAL and can fill the source's disk. Monitor the
 > source's free storage from the Full Load until cut over.
 
+The Full Load creates the slot even if you have not deployed the CDC infrastructure. If you do
+not continue with CDC, drop the slot:
+
+- **To start again:** choose **Start over**. Its dialog offers to drop the slot and the
+  publication.
+- **To keep the session with Full load only:** run the statements that the Data Migration page
+  shows on the source.
+
 If the tool shows `wal_status='lost'`, PostgreSQL has invalidated the slot and Start CDC is
 blocked. With Full load + CDC, recover as follows:
 

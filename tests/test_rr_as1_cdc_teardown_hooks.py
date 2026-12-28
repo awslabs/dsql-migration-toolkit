@@ -65,6 +65,8 @@ _SIDEBAR_HOOKS = {
     "cdc_teardown_done_dismiss": "cdc_teardown_done_dismiss",
     "cdc_op_in_flight_getter": "cdc_op_in_flight",
     "cdc_probe": "cdc_probe",
+    "cdc_leftover_slot_getter": "cdc_leftover_slot",
+    "on_reset_slot": "cdc_slot_on_reset",
 }
 
 
@@ -222,8 +224,12 @@ def _forget(jm, job_id: str) -> None:
 
 
 def _start_over_three_stacks(monkeypatch) -> SimpleNamespace:
-    """Start over's delete with the session's own stack and two discovered ones."""
+    """Start over's delete with the session's own stack and two discovered ones.
+
+    A Secrets Manager source: the teardown has no secret to clean up, so a stack whose job
+    record is gone leaves nothing unfinished (tests/test_cdc_cleanup_banner.py has those)."""
     rig = _hooks(monkeypatch)
+    rig.session.set_source_secret_id("prod/source")
     discovered = ["dsql-cdc-as1-second", "dsql-cdc-as1-third"]
     rig.state.set_cdc_other_stacks([(name, "UPDATE_COMPLETE") for name in discovered])
     rig.hooks.cdc_teardown_on_reset("delete")

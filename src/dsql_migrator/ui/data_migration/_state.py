@@ -30,6 +30,7 @@ from dsql_migrator.core.cdc import (
     normalize_start_gtid_mode,
 )
 from dsql_migrator.core.cdc_coords import normalize_gtid_set
+from dsql_migrator.core.cdc_pg_slot import pg_slot_name
 from dsql_migrator.core.error_log import ErrorLogStore
 from dsql_migrator.core.models import (
     LoadStatusView,
@@ -40,6 +41,7 @@ from dsql_migrator.core.models import (
 )
 from dsql_migrator.core.msk_connect_controller import LagPoint
 
+from dsql_migrator.ui.data_migration._cdc_cleanup import cleanup_slot_names
 from dsql_migrator.ui.data_migration._models import MigrationType
 
 # The types whose prerequisite checks run in MigrationMode.CDC (prereq_mode_for_type).
@@ -707,6 +709,15 @@ class DataMigrationState:
         # credentials themselves (Property 7). Preserved with the marker across
         # reset_in_place; empty when no teardown is tracked.
         self.cdc_teardown_ctx: dict = {}
+        # What a delete still has to clean up that the stack does not own -- the replication
+        # slot on a PostgreSQL source, the source-credentials secret, a resource CloudFormation
+        # left behind -- per stack name (``_cdc_ui.submit_cdc_teardown`` builds a record). It
+        # outlives the job, Start over and an app restart (it is in the session snapshot): a
+        # stack deleted in the console, or while the app restarted, leaves these with nothing
+        # else to say so. No credentials in it.
+        self.cdc_cleanup_records: dict[str, dict] = {}
+        # Slots this process dropped, so a Full load only screen does not warn about them.
+        self.cdc_dropped_slots: set[str] = set()
         # UI-only: remembered open/closed state of the "Deploy log" expansion.
         # Anchored on the (session-scoped) state -- NOT a local of the render fn --
         # so the whole CDC panel's ~5s live-poll rebuild does not snap a log the
@@ -1373,6 +1384,8 @@ class DataMigrationState:
             if job_id is not None and kind in ("infra", "start") and self.cdc_stack_name:
                 self._cdc_redeployed_stacks.add(self.cdc_stack_name)
                 self._drop_redeployed_teardown_done_locked()
+                # Its slot and its secret are the new deployment's from here on.
+                self.cdc_cleanup_records.pop(self.cdc_stack_name, None)
 
     def _drop_redeployed_teardown_done_locked(self) -> None:
         """Leave the stacks deployed or started since their teardown out of the
@@ -1505,6 +1518,38 @@ class DataMigrationState:
             self.cdc_teardown_stack = None
             self.cdc_teardown_ctx = {}
             self.cdc_teardown_queue = []
+
+    def track_cdc_cleanup(self, record: dict, job_id: str) -> None:
+        """Keep a delete's clean-up record, with the job that works on it."""
+        with self._lock:
+            record["job_id"] = job_id
+            self.cdc_cleanup_records[record["stack"]] = record
+
+    def note_cdc_cleanup(self, record: dict, step: str, value: object) -> None:
+        """Record a step ``run_cdc_delete`` reports (its ``on_step``), on the job thread."""
+        with self._lock:
+            if step == "captured":
+                record["captured"] = dict(value)  # type: ignore[call-overload]
+                record["slot"] = record["captured"].get("EngineType") == "postgres"
+            elif step == "retained":
+                record["retained"] = list(value)  # type: ignore[call-overload]
+            elif value:
+                record[step] = False
+                if step == "slot":
+                    self.cdc_dropped_slots.add(cleanup_slot_names(record)[0])
+
+    def forget_cdc_cleanup(self, stack: str) -> None:
+        """Drop a stack's clean-up record: finished, or dismissed by the operator."""
+        with self._lock:
+            self.cdc_cleanup_records.pop(stack, None)
+
+    def reuse_cdc_slot(self, stack: str) -> None:
+        """A Full Load is about to create the slot of ``stack`` again: it is not a leftover."""
+        with self._lock:
+            self.cdc_dropped_slots.discard(pg_slot_name(stack))
+            record = self.cdc_cleanup_records.get(stack)
+            if record is not None:
+                record["slot"] = False
 
     def set_cdc_infra_inputs(self, inputs: dict[str, str]) -> None:
         """Replace the BYO-VPC infrastructure inputs (read-through to session)."""
@@ -3374,6 +3419,8 @@ class DataMigrationStore:
             # teardown_queue_progress / next_unfinished_teardown / advance_cdc_teardown
             # dead code in production, reachable only from tests that seed the queue.
             teardown_queue = list(getattr(state, "cdc_teardown_queue", []) or [])
+            # What a delete still has to clean up is not part of the journey this resets.
+            cleanup_records = dict(getattr(state, "cdc_cleanup_records", {}) or {})
             # The FINISHED-teardown notice is not carried over: it reports a stack that is
             # already gone, from before this fresh journey, and Start over promises to clear
             # saved session state (live PG E2E, 2026-10-09: a previous journey's "CDC
@@ -3389,3 +3436,4 @@ class DataMigrationStore:
                 )
             if teardown_queue:
                 state.set_cdc_teardown_queue(teardown_queue)
+            state.cdc_cleanup_records = cleanup_records

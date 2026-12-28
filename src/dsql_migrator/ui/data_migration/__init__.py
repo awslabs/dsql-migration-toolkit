@@ -128,6 +128,7 @@ from dsql_migrator.core.table_selection import TableSelector
 from dsql_migrator.core.watermark import WatermarkCapturer
 from dsql_migrator.ui.ai_assist import ai_is_usable
 from dsql_migrator.core.cdc import cdc_teardown_estimate, cdc_teardown_reason
+from dsql_migrator.core.cdc_pg_slot import manual_drop_sql, pg_publication_name
 from dsql_migrator.core.cdc_postgres import pg_snapshot_mode
 from dsql_migrator.ui.design import (
     NOTICE_STYLE,
@@ -324,6 +325,8 @@ from dsql_migrator.ui.data_migration._cdc_source_check import split_attachable_b
 # below resolves the pure helpers/constants it consumes, and the ``dm.<name>`` readers
 # the rest.
 from dsql_migrator.ui.data_migration._cdc_status import (
+    FAILED_STACK_DELETE_ADVICE,
+    OTHER_STACK_DELETE_ADVICE,
     _current_job,
     adopt_deployed_exclusions_if_safe,
     adopt_stack_tables_if_safe,
@@ -971,6 +974,8 @@ def build_data_migration_screen(
             # On the job thread, once the run is not refused: a refused one reads and writes
             # nothing, so what the previous load left must survive it.
             migration_state.clear_outputs()
+            if inputs.cdc_stack_name:
+                migration_state.reuse_cdc_slot(inputs.cdc_stack_name)
             # A new load supersedes any previous foreign-key application: nothing cleared
             # `fk_apply_result`, so the card kept reporting "N applied -- referential integrity
             # is in place" for constraints this run may be about to destroy (a replace DROPs the
@@ -1559,6 +1564,7 @@ def build_data_migration_screen(
                     else None
                 ),
             )
+            _render_unused_cdc_slot(ui, migration_state, session, _current)
             # Plan-level CDC discovery surfacing: the moment the plan includes CDC,
             # the discovery (armed below on has_cdc) populates cdc_other_stacks. Show
             # any existing CDC infrastructure right here -- where the user selects the
@@ -5117,6 +5123,39 @@ def selection_lock_reason(
     return None
 
 
+def _render_unused_cdc_slot(ui, migration_state, session, job) -> None:
+    """Full load only, after a PostgreSQL Full Load that prepared CDC: its replication slot
+    has no reader any more, so say that it holds WAL and how to drop it.
+
+    Read off the job's watermark: no AWS or source read, so it cannot say that the slot is
+    still there."""
+    if (
+        migration_state.migration_type is not MigrationType.FULL_LOAD_ONLY
+        or session_source_type(session) is not SourceType.POSTGRES
+    ):
+        return
+    watermark = getattr(job, "watermark", None)
+    slot = getattr(watermark, "slot_name", None)
+    if not slot or slot in migration_state.cdc_dropped_slots:
+        return
+    publication = getattr(watermark, "publication_name", None) or pg_publication_name(
+        migration_state.cdc_stack_name
+    )
+    render_notice(
+        ui,
+        tone="warning",
+        header="The replication slot of your last Full Load is not used by this migration type",
+        body=(
+            f"That Full Load created the replication slot '{slot}' on the PostgreSQL source "
+            "for CDC. Without CDC nothing reads it, and it keeps holding WAL until it is "
+            "dropped, which can fill the source's disk. Start over offers to drop it, or to "
+            "delete the CDC infrastructure that uses it. To keep this session instead, and if "
+            "no CDC infrastructure uses the slot, run on the source: "
+            f"{manual_drop_sql(slot, publication)}"
+        ),
+    )
+
+
 def _render_cdc_existing_infra_banner(
     ui, migration_state, refresh, *, job_manager=None, inventory=None, session=None
 ) -> None:
@@ -5175,10 +5214,8 @@ def _render_cdc_existing_infra_banner(
                 body=(
                     f"{listed}. A previous teardown did not finish, so this stack cannot "
                     "be used (it is partly deleted) and cannot be attached to — but its "
-                    "Amazon MSK / NAT resources may still be incurring cost. Delete it "
-                    "from the CloudFormation console (a DELETE_FAILED stack usually needs "
-                    "'Retain resources' on the leftovers), or retry the delete from the "
-                    "CDC step, before deploying anything new."
+                    "Amazon MSK / NAT resources may still be incurring cost. Remove it "
+                    f"before deploying anything new. {FAILED_STACK_DELETE_ADVICE}"
                 ),
             )
 
@@ -5247,9 +5284,8 @@ def _render_cdc_existing_infra_banner(
                     f"session loaded ({listed}). Attaching would mark the migration "
                     "complete while those tables received no ongoing changes at all. "
                     "Either deploy CDC for this table set, or (if that pipeline is the "
-                    "one you want) change the table selection to match it. Its "
-                    "infrastructure is still billing meanwhile — delete it from the CDC "
-                    "step if it is no longer needed."
+                    "one you want) change the table selection to match it. "
+                    f"{OTHER_STACK_DELETE_ADVICE}"
                 ),
             )
 
