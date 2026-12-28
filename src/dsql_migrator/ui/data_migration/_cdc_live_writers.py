@@ -239,9 +239,9 @@ def writers_route(migration_state, writers: "Sequence[CdcWriter]") -> str:
         text += (
             f" This session cannot attach {w.stack}, because {w.no_attach}. If you do not "
             "have the session that started it, open this tool in a private browser window, "
-            f"which starts a new session. There, connect {source} and to this target, choose "
-            f"Full load + CDC in Data Migration, attach {w.stack} without selecting tables, "
-            "and choose Stop CDC on the CDC step."
+            f"which starts a new session. There, connect {source} and to this target, run "
+            f"Evaluation, choose Full load + CDC in Data Migration, attach {w.stack} without "
+            "selecting tables, and choose Stop CDC on the CDC step."
         )
     return text
 

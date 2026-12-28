@@ -512,8 +512,9 @@ locked to those tables. Stop the pipeline from a new session instead:
 1. Open the tool in a private browser window. This starts a new session, and your session keeps
    its selection.
 2. Connect to the source that the stack reads, and to the same target.
-3. In Data Migration, choose **Full load + CDC**. Do not select tables. Attach the stack.
-4. On the CDC step, choose **Stop CDC**.
+3. Run Evaluation. Until then, Data Migration does not show the stack.
+4. In Data Migration, choose **Full load + CDC**. Do not select tables. Attach the stack.
+5. On the CDC step, choose **Stop CDC**.
 
 ##### Tables that a session takes from its pipeline
 

@@ -363,6 +363,8 @@ def _never_routes_to_attach_here(text, reason) -> None:
     assert "Stop CDC in the session that started it" in text and reason in text
     # The new session selects no table, so its attach is not held.
     assert "in a private browser window, which starts a new session" in text
+    # Data Migration shows no stack, and no table list, until Evaluation has run there.
+    assert "to this target, run Evaluation, choose Full load + CDC in Data Migration, " in text
     assert f"attach {OTHER} without selecting tables" in text
     assert text.count(f"attach {OTHER}") == text.count(f"attach {OTHER} without") + text.count(
         f"cannot attach {OTHER}")
