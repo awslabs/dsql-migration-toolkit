@@ -2028,12 +2028,12 @@ def _cdc_dlq_facts(migration_state, log_key: str, job_manager=None) -> str:
     # Bedrock here while the chat's DLQ tool stripped them.
     from types import SimpleNamespace
 
-    from dsql_migrator.ui.ai_tools import ai_safe_dlq_message
+    from dsql_migrator.ui.ai_tools import ai_safe_error_text
 
     lines.append(_summarize_errors([
         SimpleNamespace(
             table=r.table, error_code=getattr(r, "error_code", None),
-            message=ai_safe_dlq_message(cdc_dlq_shown_message(r)),
+            message=ai_safe_error_text(cdc_dlq_shown_message(r)),
         )
         for r in records
     ]))

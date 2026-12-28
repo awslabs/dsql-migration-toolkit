@@ -1104,7 +1104,8 @@ some latency.
 
 - Without AI assist, the workflow is the same.
 - Nothing that AI assist writes reaches the target until you apply it.
-- AI assist sees schema and DDL metadata, never Full Load or CDC row data.
+- AI assist sees schema, DDL and errors. The tool removes row values from an error before it
+  sends it ([§9.5](09-query-validation.md#95-the-ai-dba--your-app-wide-assistant)).
 
 ### Optional AI assist (Amazon Bedrock)
 

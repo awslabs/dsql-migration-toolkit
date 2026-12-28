@@ -340,43 +340,66 @@ _MAX_LISTED_CHARS = 11000
 # foreign-key choice and engine -- a lookup used to re-convert the whole schema.
 _DDL_TOOL_MEMO: dict = {}
 
-# What a dead-letter reason may carry that is row DATA, not the reason: the sink's
-# " | pk: id=14" and " | sql: ..." sections, and PostgreSQL's own echo of a value
-# ("Key (email)=(a@b.c) already exists", "Failing row contains (...)", a "Detail:" line).
-_DLQ_ROW_DATA = (
-    re.compile(r"\s*\|\s*pk:[^|]*"),
-    re.compile(r"\s*\|\s*sql:.*", re.DOTALL),
-    re.compile(r"Key \((?P<cols>[^)]*)\)=\([^)]*\)"),
-    re.compile(r"Failing row contains \(.*?\)(?=\.|$)", re.DOTALL),
-    re.compile(r"\s*Detail:[^\n|]*"),
-)
-# A PRIMARY message that echoes the value it refused (22P02, 22008, 22003): the value goes,
-# the message's own words stay.
-_DLQ_VALUE_ECHO = (
-    re.compile(
-        r'(?P<lead>invalid input syntax for type [^:"]+: |invalid input value for enum '
-        r'[^:"]+: |date/time field value out of range: |invalid input syntax for '
-        r'[^:"]+: )"(?:[^"]|"")*"'
+# A value as an error message quotes it: up to the LAST quote of the text, because the value may
+# hold quotes that the message does not escape, or to the end when the closing quote is missing
+# (a message cut short, a value with a line break).
+_QUOTED_VALUE = r'"(?:.*"|.*)'
+
+# What an error's text may carry that is row DATA, not the reason, and what is left of it.
+_ROW_VALUES_IN_ERRORS: tuple[tuple[re.Pattern, str], ...] = (
+    # The CDC sink's " | pk: id=14" and " | sql: ..." sections, and the "pk[id=14]" that names
+    # a row Full Load set aside.
+    (re.compile(r"\s*\|\s*pk:[^|]*"), ""),
+    (re.compile(r"\s*\|\s*sql:.*", re.DOTALL), ""),
+    (re.compile(r"\bpk\[[^\]]*\]"), "pk[...]"),
+    # The server's own echo of a row: "Key (email)=(a@b.c) already exists", "Failing row
+    # contains (...)" and the lines after the message.
+    (re.compile(r"Key \((?P<cols>[^)]*)\)=\([^)]*\)"), r"Key (\g<cols>)=(...)"),
+    (re.compile(r"Failing row contains \(.*?\)(?=\.|$)", re.DOTALL), ""),
+    (re.compile(r"\s*(?:Detail|DETAIL|Where|CONTEXT):[^\n|]*"), ""),
+    # A message that quotes the value it refuses: the value goes, its own words stay.
+    # 22P02, 22007, 22008: invalid input syntax for type uuid: "...", date/time field value
+    # out of range: "...", malformed array literal: "...".
+    (
+        re.compile(
+            r"(?P<lead>(?:out of range|(?:invalid|malformed|syntax error in)[^\n\[]*?): )"
+            + _QUOTED_VALUE,
+            re.DOTALL,
+        ),
+        r'\g<lead>"..."',
     ),
-    re.compile(r'(?P<lead>value )"(?:[^"]|"")*"(?= is out of range)'),
-    re.compile(r"(?P<lead>invalid byte sequence for encoding \S+: )(?:0x[0-9a-fA-F]{2}\s*)+"),
+    # 22003: value "..." is out of range for type integer, "1e400" is out of range for type
+    # double precision. Such a value is a number, so it holds no quote.
+    (
+        re.compile(r'(?P<lead>value |: |^)"[^"]*(?:"(?= is out of range)|\Z)'),
+        r'\g<lead>"..."',
+    ),
+    (
+        re.compile(r"(?P<lead>invalid byte sequence for encoding \S+: )(?:0x[0-9a-fA-F]{2}\s*)+"),
+        r'\g<lead>"..."',
+    ),
+    # psycopg, reading a source value Python has no form for: can't parse date '...',
+    # date too large (after year 10K): '...'.
+    (
+        re.compile(r"(?P<lead>can't parse \w+:? |too (?:large|small) \([^)]*\): )'[^']*(?:'|\Z)"),
+        r"\g<lead>'...'",
+    ),
 )
 
 
-def ai_safe_dlq_message(text: str) -> str:
-    """``text`` with every row value removed, for a model (Property 7): the failing row's
-    key, the server's echo of a value (its DETAIL, and a primary message that quotes the
-    refused value) and the statement go; the reason stays. Every DLQ text a model is given
-    goes through this. Pure."""
+def ai_safe_error_text(text: str) -> str:
+    """``text``, an error's, with every row value removed, for a model (Property 7).
+
+    The failing row's key, the server's echo of a value (its DETAIL, and a message that quotes
+    the value it refused) and the statement go; the reason stays. The screen and the error log
+    keep the refused value: it is what finds the row at the source. So every error text about
+    a row goes through this where it is handed to a model, which also covers a log written by
+    an earlier version. Pure."""
     out = text or ""
-    for pattern in _DLQ_ROW_DATA:
-        if "cols" in pattern.groupindex:
-            out = pattern.sub(lambda m: f"Key ({m.group('cols')})=(...)", out)
-        else:
-            out = pattern.sub("", out)
-    for pattern in _DLQ_VALUE_ECHO:
-        out = pattern.sub(lambda m: f'{m.group("lead")}"..."', out)
+    for pattern, kept in _ROW_VALUES_IN_ERRORS:
+        out = pattern.sub(kept, out)
     return re.sub(r"\s*\|\s*", " | ", re.sub(r"\s+\.$", ".", out)).strip()
+
 
 def build_ai_tool_executor(
     *,
@@ -829,11 +852,13 @@ def build_ai_tool_executor(
                          "row_count_match": getattr(_it, "row_count_match", None),
                          "checksum_match": getattr(_it, "checksum_match", None),
                          "rows_quarantined": getattr(_it, "rows_quarantined", None),
-                         "error": (str(getattr(_it, "error", "") or "")[:300]) or None,
+                         "error": ai_safe_error_text(
+                             str(getattr(_it, "error", "") or "")
+                         )[:300] or None,
                          # G140: why a table whose data may match is still not matched.
-                         "orphan_check_error": (
-                             str(getattr(_it, "orphan_check_error", "") or "")[:300]
-                         ) or None}
+                         "orphan_check_error": ai_safe_error_text(
+                             str(getattr(_it, "orphan_check_error", "") or "")
+                         )[:300] or None}
                     )
                 return _json.dumps(
                     {"status": "ok", "mismatched_count": len(_bad),
@@ -923,7 +948,7 @@ def build_ai_tool_executor(
                 # skipped / permanently dropped, so the chat can reason lag vs gap.
                 _failed = [
                     {"table": c.chunk_id,
-                     "error": str(_msgs.get(c.chunk_id, ""))[:500],
+                     "error": ai_safe_error_text(str(_msgs.get(c.chunk_id, "")))[:500],
                      "attempts": int(getattr(c, "attempts", 0) or 0),
                      "rows_loaded": int(getattr(c, "rows_loaded", 0) or 0),
                      "rows_skipped": int(getattr(c, "rows_skipped", 0) or 0),
@@ -1245,7 +1270,7 @@ def build_ai_tool_executor(
                     # record list's (no source TRUNCATE "reload ... on the Full Load step").
                     _samples.append(
                         {"table": _tbl, "sqlstate": _code,
-                         "message": ai_safe_dlq_message(cdc_dlq_shown_message(r))[:400],
+                         "message": ai_safe_error_text(cdc_dlq_shown_message(r))[:400],
                          "occurred_at": _occ.isoformat() if _occ else None}
                     )
                     if len(_samples) >= 20:

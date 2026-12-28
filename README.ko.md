@@ -40,8 +40,9 @@ Amazon RDS / Aurora **MySQL** 또는 **PostgreSQL**을 분산형 PostgreSQL 호�
 - **CDC는 별도의 선택적 스택입니다.** Amazon MSK Connect에서 Debezium과 이 프로젝트의
   [Aurora DSQL 싱크 커넥터](connectors/dsql-sink)가 돌고, Full Load의 스냅샷이 끝난 지점부터
   이어받으므로 변경이 유실되지 않습니다.
-- **AI 어시스트(Amazon Bedrock)는 기본으로 꺼져 있습니다.** 켜도 행 데이터는 보지 않고 스키마, DDL,
-  쿼리 플랜 메타데이터만 사용합니다.
+- **AI 어시스트(Amazon Bedrock)는 기본으로 꺼져 있습니다.** 켜면 스키마, DDL, 쿼리 플랜, 오류를
+  사용하며, 도구는 오류를 보내기 전에 행의 값을 지웁니다
+  ([볼 수 있는 것](docs/manual/ko/09-query-validation.md#95-ai-dba--앱-전역-어시스턴트)).
 
 > [전체 AWS 다이어그램](docs/images/architecture-aws.png) ·
 > [사용되는 AWS 서비스](deploy/REFERENCE.ko.md#사용되는-aws-서비스)

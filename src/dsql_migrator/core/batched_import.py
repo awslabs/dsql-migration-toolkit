@@ -2808,15 +2808,18 @@ def format_key_values(
 
 
 def _safe_error(exc: BaseException) -> str:
-    """Render an exception as a short, credential- and VALUE-free single line.
+    """Render an exception as a short, credential-free single line without the row's values.
 
     Keeps only the exception type and the FIRST line of its message. A psycopg
     error's ``str(exc)`` preserves the server ``DETAIL:``/``Failing row contains
     (...)`` lines, which carry the offending row's COLUMN VALUES (e.g. a duplicate
     email, a token) -- writing those to the error log / activity log / CloudWatch
     would violate Property 7. The primary line ("duplicate key value violates
-    unique constraint ...") is the actionable part and is value-free, so taking the
-    first line alone both explains the failure and drops the value dump. Mirrors
+    unique constraint ...") is the actionable part, so taking the first line alone
+    both explains the failure and drops the value dump. It can still quote the ONE value
+    Aurora DSQL refused ("invalid input syntax for type uuid: ..."), which is kept: it finds
+    the row at the source when the key is withheld. A model must not get it:
+    :func:`dsql_migrator.ui.ai_tools.ai_safe_error_text`. Mirrors
     :func:`dsql_migrator.core.validator._safe_error_message` (kept local to avoid a
     cross-module import). Collapsing with ``" ".join(str(exc).split())`` was NOT
     enough -- it merely folds the DETAIL line onto the same line, values intact.

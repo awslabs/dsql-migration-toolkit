@@ -358,8 +358,11 @@ continues as the general chat.
 **What the AI DBA can see and do**
 
 - It runs only on Amazon Bedrock, with the tool's AWS credentials. There is no API key.
-- Its lookups are read-only. They return schema, status, DDL and errors, never Full Load or CDC row
-  data, and never credentials.
+- Its lookups are read-only. They return schema, status, DDL and errors, never credentials.
+- An error can quote the value that Aurora DSQL refused. You see that value on the screen, but the
+  tool removes it before it sends the error to the AI DBA.
+- From Validation, it also receives up to five missing and five extra keys of a table that does not
+  match. These keys are always integers.
 - From the Query Converter, it also receives your query, its plan and its error. If the query
   contains sensitive values, replace them first.
 - It never applies a change by itself.

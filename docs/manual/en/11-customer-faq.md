@@ -617,11 +617,13 @@ You need a database user for the source and an IAM identity for Aurora DSQL.
   certificate of the source is not verified.
 - The tool keeps credentials only in memory, never on disk or in logs, reports or saved state.
   The one exception is the CDC source secret described below.
-- Logs and reports hold primary keys and counts, not other row values. The Full Load error log
+- Logs and reports hold primary keys and counts, not whole rows. The Full Load error log
   shows a key value only if it is an integer, a boolean or a UUID. It hides an email address,
   for example.
+- An error can also quote the one value that Aurora DSQL refused, such as text in a `uuid`
+  column. The error log keeps it, because it helps you find the row in the source.
 - AI assist (Amazon Bedrock) is off by default. It only advises, and is never part of the data
-  path.
+  path. It does not receive the refused value ([§9.5](09-query-validation.md#95-the-ai-dba--your-app-wide-assistant)).
 
 **Who needs the IAM permissions**
 

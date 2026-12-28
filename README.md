@@ -40,8 +40,9 @@ converts what converts deterministically, loads the data, optionally keeps it in
 - **CDC is a separate, optional stack:** Debezium and this project's
   [Aurora DSQL sink connector](connectors/dsql-sink) on Amazon MSK Connect. It resumes
   where the Full Load's snapshot ends, so no change is lost.
-- **AI assist (Amazon Bedrock) is off by default** and never sees row data, only schema,
-  DDL and query-plan metadata.
+- **AI assist (Amazon Bedrock) is off by default.** It works from schema, DDL, query plans and
+  errors, and the tool removes row values from an error before it sends it
+  ([what it can see](docs/manual/en/09-query-validation.md#95-the-ai-dba--your-app-wide-assistant)).
 
 > [Full AWS diagram](docs/images/architecture-aws.png) ·
 > [AWS services used](deploy/REFERENCE.md#aws-services-used)

@@ -40,8 +40,9 @@ Amazon RDS / Aurora の **MySQL** または **PostgreSQL** を、分散型の Po
 - **CDC は別の任意のスタックです。** Amazon MSK Connect 上で Debezium と本プロジェクトの
   [Aurora DSQL シンクコネクタ](connectors/dsql-sink)が動き、Full Load のスナップショットの終点から
   引き継ぐため、変更は失われません。
-- **AI アシスト（Amazon Bedrock）は既定でオフです。** 有効にしても行データは参照せず、スキーマ、DDL、
-  クエリプランのメタデータのみを使用します。
+- **AI アシスト（Amazon Bedrock）は既定でオフです。** 有効にすると、スキーマ、DDL、クエリプラン、エラーを
+  使用します。ツールは、エラーを送る前に行の値を取り除きます
+  （[参照できる情報](docs/manual/ja/09-query-validation.md#95-ai-dba--アプリ全体のアシスタント)）。
 
 > [AWS の全体図](docs/images/architecture-aws.png) ·
 > [使用する AWS サービス](deploy/REFERENCE.ja.md#使用する-aws-サービス)

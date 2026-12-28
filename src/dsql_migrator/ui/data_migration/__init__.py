@@ -2451,6 +2451,11 @@ def build_data_migration_screen(
                         AssessmentStrategist,
                         source_engine_word,
                     )
+                    from dsql_migrator.ui.ai_tools import ai_safe_error_text
+
+                    # The card shows the value Aurora DSQL refused; the model never gets it.
+                    error_message = ai_safe_error_text(error_message)
+                    seed = ai_safe_error_text(seed) if seed else None
 
                     def strategist_now() -> AssessmentStrategist:
                         # Resolved per SEND, not when the scope opens: the app-wide panel
