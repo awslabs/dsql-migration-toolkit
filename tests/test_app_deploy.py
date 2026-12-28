@@ -1343,6 +1343,29 @@ def test_a_long_silence_says_where_to_look_and_how_to_stop(aws: FakeAws, stack: 
         assert f"aws cloudformation {stop[stack]} --stack-name {NAME} --region {REGION}" in said[0]
 
 
+@pytest.mark.parametrize("why_not", ["events keep coming", "no ECS service"])
+def test_a_long_wait_without_a_starting_task_is_not_called_one(aws: FakeAws, why_not: str) -> None:
+    # A busy stack is not silent, and the stack of an EC2 host has no ECS cluster to open.
+    arn = aws.add_stack(NAME, "CREATE_IN_PROGRESS", {})["StackId"]
+    aws.event(NAME, "CREATE_IN_PROGRESS", "", stack=True)
+    service = why_not != "no ECS service"
+    aws.event("Service" if service else "Host", "CREATE_IN_PROGRESS", "")
+    if service:
+        aws.events[-1]["ResourceType"] = "AWS::ECS::Service"
+    waits = []
+
+    def sleep(_: float) -> None:
+        waits.append(1)
+        if len(waits) == 300:
+            aws.event(NAME, "CREATE_COMPLETE", "", stack=True)
+        elif service and len(waits) % 100 == 0:
+            aws.event(f"Other{len(waits)}", "CREATE_COMPLETE", "")
+
+    ask = Person()
+    app_deploy.follow(app_deploy.Aws(aws, REGION), NAME, arn, set(), ask, profile=None, sleep=sleep)
+    assert len(waits) == 300 and "No news" not in ask.text
+
+
 def test_failures_after_the_rollback_began_are_not_causes() -> None:
     stack = {"PhysicalResourceId": "s", "ResourceStatus": "UPDATE_ROLLBACK_IN_PROGRESS"}
     first = {"LogicalResourceId": "A", "ResourceStatus": "UPDATE_FAILED",

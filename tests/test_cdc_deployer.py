@@ -258,7 +258,8 @@ def test_discover_rollback_failed_stays_failed_when_recovery_errors(caplog) -> N
     with pytest.raises(CdcDeployError) as caught:
         _dep(client).discover_stack("mysql-dsql-cdc-stack")
     message = str(caught.value)
-    assert "stuck in 'UPDATE_ROLLBACK_FAILED'" in message
+    assert "stuck in 'UPDATE_ROLLBACK_FAILED'. Its last update failed and was not undone." in message
+    assert "Resources tab" not in message  # the names are in the command
     assert "Wait for the current operation" not in message
     assert "could not: AccessDenied: not authorized. " in message and "more" not in message
     assert message.endswith(
@@ -266,6 +267,14 @@ def test_discover_rollback_failed_stays_failed_when_recovery_errors(caplog) -> N
         "--region us-east-1 --resources-to-skip DsqlSinkConnector"
     )
     assert "AccessDenied" in caplog.text
+
+
+def test_discover_waits_before_it_reads_a_continued_rollback(monkeypatch) -> None:
+    # Right after the call the stack can still show its old status, which is not the outcome.
+    client = _wedged({})
+    monkeypatch.setattr("time.sleep", lambda _s: client._responses.update(
+        describe_stacks=_stack(status="UPDATE_ROLLBACK_COMPLETE")))
+    assert _dep(client).discover_stack("s").stack_status == "UPDATE_ROLLBACK_COMPLETE"
 
 
 def test_discover_rollback_failed_again_names_what_to_skip(monkeypatch) -> None:

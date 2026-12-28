@@ -540,13 +540,15 @@ def test_render_notice_busy_swaps_the_glyph_for_a_spinner_and_badge() -> None:
 def test_render_notice_busy_spinner_color_follows_the_tone() -> None:
     # ui.spinner takes a Quasar color name, while NOTICE_STYLE holds a Tailwind text
     # class -- so the mapping is explicit and must cover every tone.
-    from dsql_migrator.ui.design import _QUASAR_SPINNER_COLOR
+    from dsql_migrator.ui.design import _QUASAR_SPINNER_COLOR, quasar_color
 
     assert set(_QUASAR_SPINNER_COLOR) == set(NOTICE_STYLE)
     for tone, expected in _QUASAR_SPINNER_COLOR.items():
         ui = _RecordingUi()
         render_notice(ui, tone=tone, header="x", busy=True)
         assert ui.spinner_colors == [expected], tone
+
+        assert quasar_color(tone) == expected  # a badge beside the notice
 
     # An unknown tone still renders (falls back like the palette does).
     unknown = _RecordingUi()

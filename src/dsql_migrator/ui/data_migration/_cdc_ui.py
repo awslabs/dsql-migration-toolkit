@@ -222,6 +222,7 @@ from dsql_migrator.ui.design import (
     definition_row,
     inline_hint,
     notice_container,
+    quasar_color,
     render_notice,
     section_header,
 )
@@ -2828,9 +2829,8 @@ def cdc_unstable_message(
         return (
             "Stuck",
             "error",
-            "The last update of the CDC infrastructure was not undone",
-            f"The cdc-stack is '{raw}'. Delete CDC infrastructure also clears this, but loses "
-            f"the position the stream has reached. {stuck_stack_remedy(raw, stack_name, region)}",
+            "The last update of the CDC infrastructure failed and was not undone",
+            f"The cdc-stack is '{raw}'. {stuck_stack_remedy(raw, stack_name, region)}",
         )
     return (
         "Busy",
@@ -2844,16 +2844,30 @@ def cdc_unstable_message(
 def render_stacks_to_undo(
     ui, stacks: "Sequence[tuple[str, str]]", session
 ) -> "list[tuple[str, str]]":
-    """Say how to undo the failed update of each stack in ``stacks`` it left stuck, and return
-    the other stacks. Such a stack is whole and may still stream: the advice to finish its
-    deletion, which the others get, would lose the stream position."""
+    """Say how to undo the failed update of each stack in ``stacks`` it left stuck, or that it
+    is being undone, and return the other stacks. Such a stack is whole and may still stream:
+    the others are told that their infrastructure is being deleted, or to delete it, which
+    would lose the stream position."""
+    others = []
     for name, status in stacks:
         if stack_update_needs_undo(status):
             _, tone, header, body = cdc_unstable_message(
                 status, stack_name=name, region=_session_region(session)
             )
             render_notice(ui, tone=tone, header=f"{name}: {header}", body=body)
-    return [(n, s) for n, s in stacks if not stack_update_needs_undo(s)]
+        elif status == "UPDATE_ROLLBACK_IN_PROGRESS":
+            render_notice(
+                ui,
+                tone="info",
+                header=f"{name}: a failed update is being undone",
+                body=(
+                    "Its infrastructure stays and keeps billing. Wait until the stack is "
+                    "UPDATE_ROLLBACK_COMPLETE before you attach to it."
+                ),
+            )
+        else:
+            others.append((name, status))
+    return others
 
 
 def _session_region(session) -> Optional[str]:
@@ -3120,9 +3134,7 @@ def _render_cdc_start_action(
                     region=_session_region(session),
                 )
             )
-            _unstable_badge_color = {"info": "primary", "error": "negative"}.get(
-                _unstable_tone, "warning"
-            )
+            _unstable_badge_color = quasar_color(_unstable_tone)
             # A teardown in flight outranks the connector phase: CloudFormation has not
             # removed the connectors yet, so discovery still reports "running" and the
             # badge read a green "Streaming" beside a body saying "Deleting
@@ -4506,8 +4518,8 @@ def _cdc_prep_ready_badge(migration_state) -> tuple[str, str]:
     """
     status = getattr(migration_state, "cdc_stack_phase_status", None)
     if status and not is_stable_stack_status(status):
-        badge_text, _tone, _header, _body = cdc_unstable_message(status)
-        return (badge_text, "warning")
+        badge_text, tone, _header, _body = cdc_unstable_message(status)
+        return (badge_text, quasar_color(tone))
     return ("Ready", "positive")
 
 

@@ -83,17 +83,23 @@ def stuck_stack_remedy(
     undo = _UNDO_COMMANDS.get(str(status).strip().upper())
     if undo is None:
         return f"{waiting} Use Delete CDC infrastructure, then deploy it again."
-    skip = ""
+    skip = which = ""
     if undo == "continue-update-rollback":
-        skip = (
-            f" --resources-to-skip {' '.join(stuck)}" if stuck
-            else " --resources-to-skip <the resources that are UPDATE_FAILED>"
-        )
+        skip = f" --resources-to-skip {' '.join(stuck)}"
+        if not stuck:
+            skip = " --resources-to-skip <the resources that are UPDATE_FAILED>"
+            which = (
+                "The command needs the names of the resources that are UPDATE_FAILED: they are on "
+                "the stack's Resources tab in the CloudFormation console. Leave out those whose "
+                "reason is 'Resource update cancelled'. "
+            )
+    # The command comes last, so that it can be copied without a full stop.
     return (
-        f"Its last update failed and was not undone. {waiting} To keep the CDC infrastructure and "
-        "the position the stream has reached, run this command with AWS credentials that may "
-        "change the stack, wait until the stack is UPDATE_ROLLBACK_COMPLETE, then come back to "
-        f"the CDC step: aws cloudformation {undo} --stack-name {stack_name}"
+        f"{waiting} To keep the CDC infrastructure and the position the stream has reached, run "
+        "the command below with AWS credentials that are allowed to update the stack. When the "
+        "stack is UPDATE_ROLLBACK_COMPLETE, come back to the CDC step. Delete CDC infrastructure "
+        f"also clears this, but loses that position. {which}Command: "
+        f"aws cloudformation {undo} --stack-name {stack_name}"
         f"{f' --region {region}' if region else ''}{skip}"
     )
 
@@ -519,7 +525,10 @@ class CdcStackDeployer:
                 if status == "UPDATE_ROLLBACK_FAILED" else ()
             )
             raise CdcDeployError(
-                f"cdc-stack '{stack_name}' is stuck in '{status}'. {not_recovered}"
+                f"cdc-stack '{stack_name}' is stuck in '{status}'. "
+                + ("Its last update failed and was not undone. "
+                   if stack_update_needs_undo(status) else "")
+                + not_recovered
                 + stuck_stack_remedy(status, stack_name, self._region, stuck)
             )
         return CdcStackDiscovery(
