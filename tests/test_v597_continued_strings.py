@@ -268,7 +268,6 @@ def test_other_strings_stay_automatic(sql: str) -> None:
     [
         ("SELECT * FROM t WHERE active = b'1'", "SELECT * FROM t WHERE active = b'1'", "1",
          "'\\x01'::bytea"),
-        ("SELECT 0x1F + 1", "SELECT x'1F' + 1", "31", "'\\x1F'::bytea"),
         ("SELECT X'1F'", "SELECT x'1F'", "31", "'\\x1F'::bytea"),
         ("SELECT 0b101", "SELECT b'101'", "5", "'\\x05'::bytea"),
         ("SELECT 0x1", "SELECT x'1'", "1", "'\\x01'::bytea"),

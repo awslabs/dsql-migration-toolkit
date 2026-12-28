@@ -49,6 +49,11 @@ Query Converter は、文をソースの方言 (Connect で選択した **MySQL*
 | `JSON_UNQUOTE(JSON_EXTRACT(...))` | `JSON_EXTRACT_PATH_TEXT` を使った式 | 対処は不要です。 |
 | `SELECT` の別名を参照する `HAVING` | 別名が元の式に置き換わります。 | 対処は不要です。 |
 | `REGEXP_LIKE(s, p, 'i')` | `s ~* p`。大文字と小文字の違いを無視するのは、英字の A から Z だけです。 | ASCII 以外の文字 (`ß` など) を含むパターンは要確認になります。データも確認してください。たとえば、値 `Straße` はパターン `strasse` に一致しなくなります。 |
+| `SUBSTRING(s, -4)` | MySQL と同じく、末尾の 4 文字になります。 | 対処は不要です。`LOCATE('@', s)` のように、0 または負の数になる可能性がある計算された位置は要確認になります。位置を先に調べる条件を加えます。 |
+| 文字列の前の文字セット (`_utf8mb4'x'`、`N'x'`) | 取り除かれます。Aurora DSQL は UTF-8 で格納します。 | 対処は不要です。取り除くと値が変わる場合は要確認になります。 |
+| `COLLATE utf8mb4_bin`、`COLLATE utf8mb4_unicode_ci` | 取り除かれます。大文字と小文字を区別しない照合順序は要確認になります。 | 大文字と小文字を区別せずに比較または並べ替えるには、両辺に `LOWER()` を使います。 |
+| `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`。要確認。 | 結果を確認します。行の順序が重要な場合は、`ORDER BY` を加えます。 |
+| `MATCH ... AGAINST` | 要確認。Aurora DSQL には全文検索がありません。 | 検索をデータベースの外に移します。たとえば、Amazon OpenSearch Service を使います。 |
 | `CREATE PROCEDURE`、`CREATE FUNCTION`、`CREATE TRIGGER`、`CREATE EVENT` | 要確認。 | ルーチンやトリガーは、PL/pgSQL で書き直します。本体の文は、ここで 1 つずつ変換します。 |
 
 ストアドプログラムの本体にある `COMMIT`、`ROLLBACK`、`SET`、`CREATE INDEX` は、書かれたまま残ります。
@@ -103,7 +108,7 @@ Aurora DSQL は、連続した比較 (`x = y < z`) と、より大きな式の�
 - **演算の順序。** Aurora DSQL では評価の順序が変わる箇所で、MySQL のビット演算子 (`^`、`|`、`&`、`<<`、`>>`、`~`) を括弧で囲みます。たとえば、`2 * 3 ^ 1` は `2 * (3 # 1)` になります。
 - **ビット幅。** ビット演算は、MySQL と同じく 64 ビットで計算します。たとえば、`1 << 40` は `CAST(1 AS BIGINT) << 40` になります。`BIGINT UNSIGNED` と `DECIMAL` のオペランドは `BIGINT` にキャストします。`FLOAT` と `DOUBLE` のオペランドは要確認になります。
 - **符号。** Aurora DSQL の `BIGINT` は符号付きです。そのため、最上位ビットが立った結果は負の数になります。たとえば、`~0` は MySQL では 18446744073709551615 ですが、Aurora DSQL では -1 です。`~`、負のオペランド、符号を反転したシフト量 (`1 << -n`) は要確認になります。注記に、MySQL と同じ数値になる式が示されます。
-- **リテラル。** ビット値リテラルと 16 進リテラル (`b'101'`、`x'1F'`、`0x1F`) は、Aurora DSQL にビット型がないため、要確認になります。注記に、代わりに書く数値または `bytea` 文字列が示されます。
+- **リテラル。** Aurora DSQL にはビット型がありません。Evaluation の後は、数値と一緒に使われているビット値リテラルと 16 進リテラル (`b'101'`、`x'1F'`、`0x1F`) が数値になります。たとえば、`BIT(1)` 列の `active = b'1'` は `active = 1` になります。`BINARY`、`VARBINARY`、`BLOB` の列と一緒に使われている場合は、`bytea` 文字列になります。それ以外は要確認になり、注記に、代わりに書く数値または `bytea` 文字列が示されます。
 
 > [!IMPORTANT]
 > データによって結果が変わる次のケースは、**要確認になりません**。自分で確認してください。
@@ -122,6 +127,7 @@ PostgreSQL のクエリの多くは、そのまま Aurora DSQL で動作しま�
 | セッションで設定できないパラメータ (`session_replication_role`、`work_mem` など) を指定した `SET` または `set_config()` | 要確認。 | 通常は削除します。注記に対処が示されます。 |
 | すべての `SET TRANSACTION`、または `REPEATABLE READ` 以外の分離レベルを指定した `BEGIN` | 要確認。 | 分離レベルの指定を削除します。 |
 | ビット文字列 (`B'...'`、`X'...'`) | 要確認。Aurora DSQL にはビット型がありません。 | ビットをテキスト (`'10101'`) または数値で書きます。 |
+| `C`、`POSIX`、`default` 以外の照合順序を指定した `COLLATE` | 要確認。Aurora DSQL にはその照合順序がありません。`CREATE TABLE` と `ADD COLUMN` では取り除かれます。 | 削除します。テキストはコードポイントの順序で比較され、並べ替えられます。 |
 | Unicode エスケープ識別子 (`U&"..."`) | 要確認。変換されません。 | 名前を実際の文字で書きます。 |
 | `CREATE FUNCTION`、`CREATE PROCEDURE`、`CREATE TRIGGER` | 書かれたまま残ります。Aurora DSQL が拒否する種類は要確認になります。 | 注記に従います。 |
 

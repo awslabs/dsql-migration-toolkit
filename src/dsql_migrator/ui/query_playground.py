@@ -138,6 +138,7 @@ _WARNING_HEADERS: dict[str, str] = {
     "SESSION_SETTING": "Session setting to review",
     "CONNECTION_RELEASE": "RELEASE left out",
     "COLLATION_LEFT_OUT": "COLLATE left out",
+    "COLLATION_REFUSED": "Collation Aurora DSQL does not have",
     "UNTRANSLATED_CALL": "Function call left as written",
     "UNMAPPED_DATE_FORMAT": "Date format with no Aurora DSQL pattern",
     "MYSQL_SEMANTICS": "MySQL behaviour that differs on Aurora DSQL",

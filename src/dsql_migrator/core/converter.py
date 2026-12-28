@@ -180,6 +180,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     _any_value_as_value,
     _as_integer,
     _binds,
+    _collate_note,
     _column_type_resolver,
     _converted_mysql_view,
     _cte_named,
@@ -189,6 +190,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     _from_unixtime,
     _innermost_first,
     _integer_literal,
+    _introducer_note,
     _is_aggregate,
     _is_date_literal,
     _is_datetime_literal,
@@ -197,6 +199,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     _json_path,
     _json_path_steps,
     _json_path_text,
+    _literal_bytes,
     _mysql_assignments,
     _mysql_decimal_scale,
     _mysql_format_specifiers,
@@ -234,12 +237,16 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     _utc_clock_kind,
     _zone_clock,
     _zone_instant,
+    ROLLUP_NOTE,
+    bit_string_literals,
     inline_having_aliases,
+    mysql_bit_string_note,
     mysql_rounds_conditions,
     mysql_type_index,
     mysql_view_index,
     rewrite_mysql_expressions,
     rewrite_unsupported_lock_strength,
+    rewrite_with_rollup,
     row_lock_refusal,
     table_type_index,
     unquote_json_extracts,
@@ -3560,8 +3567,10 @@ def _invalid_composite_conversion(table: TableDef, reason: str) -> "TableConvers
     )
 
 
-def _strip_column_collation(column_def: exp.ColumnDef) -> Optional[str]:
-    """Remove a MySQL ``COLLATE <name>`` constraint from ``column_def`` in place.
+def _strip_column_collation(
+    column_def: exp.ColumnDef, *, engine: str = "MySQL"
+) -> Optional[str]:
+    """Remove a ``COLLATE <name>`` constraint from ``column_def`` in place.
 
     Returns a human message naming the dropped collation when one was removed, or
     ``None`` when the column had no collation. DSQL/PostgreSQL does not recognize
@@ -3583,7 +3592,7 @@ def _strip_column_collation(column_def: exp.ColumnDef) -> Optional[str]:
         return None
     column_def.set("constraints", kept)
     return (
-        f"MySQL collation {dropped!r} is dropped; Aurora DSQL uses the default "
+        f"{engine} collation {dropped!r} is dropped; Aurora DSQL uses the default "
         "collation. Sort order and case-/accent-insensitive equality may differ, "
         "which can affect unique keys and ORDER BY on this column."
     )
@@ -3783,6 +3792,43 @@ def pg_view_lock_note(clause: str) -> str:
     elif clause.endswith("NOWAIT"):
         note += " " + _ROW_LOCK_NOWAIT
     return note
+
+
+# A COLLATE in a PostgreSQL view, then its collation's name (pg_get_viewdef writes the
+# keyword upper case and quotes a name that needs it: COLLATE "en_US", COLLATE app.ci).
+_PG_VIEW_COLLATE_RE = re.compile(r"(?<![\w$])COLLATE(?![\w$])")
+_PG_VIEW_COLLATION_RE = re.compile(rf"\s+({_PG_LOCK_REL}(?:\.{_PG_LOCK_REL})*)")
+
+
+def pg_view_collations(definition: str) -> "tuple[str, ...]":
+    """The collations a PostgreSQL view's ``COLLATE`` names that Aurora DSQL does not have
+    (all but C, POSIX and default), as written, in order. Read from the text, as
+    :func:`pg_view_lock_rewrite` reads a lock: the view is carried as PostgreSQL wrote it,
+    and Aurora DSQL refuses its CREATE VIEW (42704, live). Pure."""
+    masked = _mask_sql_literals(definition or "")
+    unnamed = _PG_QUOTED_NAME_RE.sub(lambda match: " " * len(match.group(0)), masked)
+    names = [
+        name.group(1)
+        for match in _PG_VIEW_COLLATE_RE.finditer(unnamed)
+        if (name := _PG_VIEW_COLLATION_RE.match(masked, match.end())) is not None
+    ]
+    return tuple(dict.fromkeys(
+        name for name in names
+        if name.removeprefix("pg_catalog.") not in ('"C"', '"POSIX"', '"default"')
+    ))
+
+
+def pg_collation_note(names: "Sequence[str]") -> str:
+    """The MANUAL note on a PostgreSQL view's or statement's ``COLLATE`` of collations Aurora
+    DSQL does not have (``names``, as written), left as written. Pure."""
+    one = len(names) == 1
+    return (
+        f"COLLATE {', '.join(names)} names {'a collation' if one else 'collations'} Aurora DSQL "
+        "does not have: it accepts only C, POSIX and default, so this is left as written and "
+        "fails there (42704). Remove the COLLATE. Text is then compared and sorted by code "
+        "point: the order can change, and text that a case- or accent-insensitive collation "
+        "finds equal is different."
+    )
 
 
 def _wide_indexes(table: TableDef) -> list[tuple[str, int]]:
@@ -8672,10 +8718,10 @@ class SchemaConverter:
         already, and re-rendering it changed what views return (see
         :func:`pg_view_ddl`) -- but for a cast to an enum the conversion turns into text
         and a ``FOR SHARE`` / ``FOR NO KEY UPDATE`` written ``FOR UPDATE``
-        (:func:`pg_view_lock_rewrite`, MANUAL, with :func:`pg_view_lock_note`). Either
-        way it is re-targeted to the view's (possibly
-        schema-qualified, always quoted) name, with a ``CREATE SCHEMA IF NOT EXISTS``
-        for its schema. If the definition is missing or cannot be
+        (:func:`pg_view_lock_rewrite`, MANUAL, with :func:`pg_view_lock_note`); a COLLATE
+        Aurora DSQL refuses stays, noted (:func:`pg_collation_note`). Either way it is
+        re-targeted to the view's (possibly schema-qualified, always quoted) name, with a
+        ``CREATE SCHEMA IF NOT EXISTS`` for its schema. If the definition is missing or cannot be
         parsed/transpiled, the view is surfaced for manual reimplementation
         (``auto_converted=False``, a comment placeholder) with a ``MANUAL`` warning --
         never silently broken DDL. Table references inside the view come from the
@@ -8755,6 +8801,16 @@ class SchemaConverter:
                 schema_ddls=schema_ddls,
                 auto_converted=True,
                 warnings=[
+                    *(
+                        ConversionWarning(
+                            object_name=view.name,
+                            classification=Classification.MANUAL,
+                            kind=ConversionNoteKind.LOSS,
+                            message=pg_collation_note(names),
+                        )
+                        for names in [pg_view_collations(body)]
+                        if names
+                    ),
                     *_remodelled_reference_warnings(view, remodelling),
                     *(
                         ConversionWarning(
@@ -9206,6 +9262,8 @@ __all__ = [
     "PgViewRemodelling",
     "pg_view_lock_rewrite",
     "pg_view_lock_note",
+    "pg_view_collations",
+    "pg_collation_note",
     "dropped_default_notes",
     "zoned_default_columns",
     "collation_changes_behaviour",

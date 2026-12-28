@@ -1719,17 +1719,18 @@ def test_mysql_string_after_collate_or_an_alias_is_not_joined_into_it() -> None:
 @pytest.mark.parametrize(
     ("sql", "expected"),
     [
-        ("SELECT N'2024-01-' '01'", "SELECT N'2024-01-01'"),
-        ("SELECT n'a'\n'b' 'c'", "SELECT N'abc'"),
-        ("SELECT N'it''s' 'ok'", "SELECT N'it''sok'"),
-        ("INSERT INTO t (a) VALUES (N'a' 'b')", "INSERT INTO t (a) VALUES (N'ab')"),
+        ("SELECT N'2024-01-' '01'", "SELECT '2024-01-01'"),
+        ("SELECT n'a'\n'b' 'c'", "SELECT 'abc'"),
+        ("SELECT N'it''s' 'ok'", "SELECT 'it''sok'"),
+        ("INSERT INTO t (a) VALUES (N'a' 'b')", "INSERT INTO t (a) VALUES ('ab')"),
     ],
 )
 def test_mysql_national_string_and_the_strings_after_it_are_one_literal(
     sql: str, expected: str
 ) -> None:
     # MySQL reads N'2024-01-' '01' as N'2024-01-01'; it was N'2024-01-' AS "01", graded
-    # Automatic (the value cut short, an alias made up).
+    # Automatic (the value cut short, an alias made up). MySQL's N'x' is _utf8'x'; PostgreSQL's
+    # is a character(n), whose trailing spaces a concatenation drops.
     result = _convert_as("mysql", sql)
     assert result.converted_sql == expected
     assert result.classification is Classification.AUTO

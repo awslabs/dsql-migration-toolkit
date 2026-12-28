@@ -60,6 +60,11 @@ The table lists common MySQL syntax and its Aurora DSQL form.
 | `JSON_UNQUOTE(JSON_EXTRACT(...))` | An expression with `JSON_EXTRACT_PATH_TEXT` | Nothing. |
 | `HAVING` that names a `SELECT` alias | The alias is replaced by its expression | Nothing. |
 | `REGEXP_LIKE(s, p, 'i')` | `s ~* p`, which ignores case for the letters A to Z only | A pattern with any other letter is flagged. Check your data too: the value `Straße` no longer matches the pattern `strasse`. |
+| `SUBSTRING(s, -4)` | The last 4 characters, as on MySQL | Nothing. A computed position that can be 0 or negative, such as `LOCATE('@', s)`, is flagged: test it first. |
+| A character set before a string (`_utf8mb4'x'`, `N'x'`) | Left out. Aurora DSQL stores UTF-8. | Nothing. It is flagged where leaving it out would change the value. |
+| `COLLATE utf8mb4_bin`, `COLLATE utf8mb4_unicode_ci` | Left out. A case-insensitive collation is flagged. | For a case-insensitive comparison or order, use `LOWER()` on both sides. |
+| `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`, flagged | Check the result. Add an `ORDER BY` if the order of the rows matters. |
+| `MATCH ... AGAINST` | Flagged. Aurora DSQL has no full-text search. | Move the search outside the database, for example to Amazon OpenSearch Service. |
 | `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE EVENT` | Flagged | Write a routine or a trigger again in PL/pgSQL. Convert the statements of its body here one by one. |
 
 A `COMMIT`, `ROLLBACK`, `SET` or `CREATE INDEX` in a stored program's body is left as written.
@@ -138,8 +143,11 @@ becomes `CAST(x = y AS INT) < z`. Before it, a comparison beside a value of unkn
 - **Sign.** Aurora DSQL's `BIGINT` is signed, so a result with its top bit set is negative. For
   example, `~0` is 18446744073709551615 on MySQL and -1 on Aurora DSQL. `~`, a negative operand and
   a negated shift count (`1 << -n`) are flagged with the expression that gives MySQL's number.
-- **Literals.** A bit-value or hexadecimal literal (`b'101'`, `x'1F'`, `0x1F`) is flagged, because
-  Aurora DSQL has no bit type. The note gives the number or the `bytea` string to write instead.
+- **Literals.** Aurora DSQL has no bit type. After Evaluation, a bit-value or hexadecimal literal
+  (`b'101'`, `x'1F'`, `0x1F`) beside a number becomes a number: for a `BIT(1)` column,
+  `active = b'1'` becomes `active = 1`. Beside a `BINARY`, `VARBINARY` or `BLOB` column it becomes a
+  `bytea` string. Any other one is flagged, and the note gives the number or the `bytea` string to
+  write instead.
 
 > [!IMPORTANT]
 > Some cases depend on your data and are **not flagged**. Check these yourself:
@@ -161,6 +169,7 @@ as you wrote it. The table lists what the converter flags or rewrites.
 | `SET` or `set_config()` of a parameter that a session cannot set, such as `session_replication_role` or `work_mem` | Flagged | Usually leave it out. The note says what to do. |
 | Any `SET TRANSACTION`, or `BEGIN` with an isolation level other than `REPEATABLE READ` | Flagged | Leave the isolation level out. |
 | A bit string (`B'...'`, `X'...'`) | Flagged: Aurora DSQL has no bit type | Write the bits as text (`'10101'`) or as the number. |
+| `COLLATE` with a collation other than `C`, `POSIX` or `default` | Flagged: Aurora DSQL does not have the collation. A `CREATE TABLE` or `ADD COLUMN` leaves it out. | Remove it. Text is then compared and sorted by code point. |
 | A Unicode escape identifier (`U&"..."`) | Flagged, not converted | Write the name with its characters. |
 | `CREATE FUNCTION`, `CREATE PROCEDURE`, `CREATE TRIGGER` | Kept as written. A kind that Aurora DSQL refuses is flagged. | Follow the note. |
 

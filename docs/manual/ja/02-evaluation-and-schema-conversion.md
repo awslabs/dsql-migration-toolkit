@@ -187,6 +187,7 @@ MySQL のスキーマは、Aurora DSQL が受け付ける PostgreSQL の構文�
 - `check_option`、`security_invoker`、`security_barrier` の各オプションは保持されます。
 - `FOR SHARE` と `FOR NO KEY UPDATE` は `FOR UPDATE` になります (`VIEW_ROW_LOCK_REWRITTEN`)。
 - 型が変わった列を読むビューにはフラグが付きます (`VIEW_REMODELLED_COLUMN`)。
+- `COLLATE "en_US"` のように、Aurora DSQL にない照合順序を使うビューにはフラグが付きます (`VIEW_UNSUPPORTED_SQL`)。適用する前に、ターゲット DDL から `COLLATE` を削除してください。
 
 ### 主キー戦略を選ぶ
 
@@ -393,7 +394,7 @@ MySQL の表示幅 (`INT(11)`) と `ZEROFILL` は、数値の表示方法を変�
 
 **0 と 1 以外の数値を保持する `TINYINT(1)` 列。** 適用する前に、列の型を `smallint` に変更してください。変更後は、`WHERE flag` のように列を条件として評価するクエリには `flag <> 0` が必要です。Query Converter を使うと、そのように書き換えられます。
 
-**ビット列。** ターゲットには、ビットが表す数値が格納されます。たとえば `b'101'` は `5` です。ビット演算子や `b'…'` リテラルを使うクエリは書き換えてください。型は長さで決まります。`BIT(15)` までは `smallint`、`BIT(31)` までは `integer`、`BIT(63)` までは `bigint`、`BIT(64)` は `numeric(20,0)` です。
+**ビット列。** ターゲットには、ビットが表す数値が格納されます。たとえば `b'101'` は `5` です。ビット演算子や `b'…'` リテラルを使うクエリは、[Query Converter](09-query-validation.md#mysql-ビット演算子とリテラル) で変換してください。型は長さで決まります。`BIT(15)` までは `smallint`、`BIT(31)` までは `integer`、`BIT(63)` までは `bigint`、`BIT(64)` は `numeric(20,0)` です。
 
 **自動増分キー。**
 

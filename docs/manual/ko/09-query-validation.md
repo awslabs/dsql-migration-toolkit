@@ -58,6 +58,11 @@ Aurora DSQL에 맞게 고쳐 씁니다.
 | `JSON_UNQUOTE(JSON_EXTRACT(...))` | `JSON_EXTRACT_PATH_TEXT`를 쓰는 식 | 없음. |
 | `SELECT` 별칭을 쓰는 `HAVING` | 별칭 자리에 원래 식이 들어갑니다. | 없음. |
 | `REGEXP_LIKE(s, p, 'i')` | `s ~* p`. A부터 Z까지의 글자만 대소문자를 구분하지 않습니다. | 패턴에 영문자가 아닌 다른 언어의 글자가 있으면 검토 대상입니다. 데이터도 확인하세요. 예를 들어 값 `Straße`는 이제 패턴 `strasse`와 일치하지 않습니다. |
+| `SUBSTRING(s, -4)` | MySQL과 같이 마지막 4글자입니다. | 없음. `LOCATE('@', s)`처럼 0이나 음수가 될 수 있는 계산된 위치는 검토 대상입니다. 위치를 먼저 확인하는 조건을 넣으세요. |
+| 문자열 앞의 문자 집합(`_utf8mb4'x'`, `N'x'`) | 뺍니다. Aurora DSQL은 UTF-8로 저장합니다. | 없음. 빼면 값이 달라지는 경우에는 검토 대상입니다. |
+| `COLLATE utf8mb4_bin`, `COLLATE utf8mb4_unicode_ci` | 뺍니다. 대소문자 무시 collation은 검토 대상입니다. | 대소문자를 무시하고 비교하거나 정렬하려면 양쪽에 `LOWER()`를 쓰세요. |
+| `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`. 검토 대상입니다. | 결과를 확인하세요. 행의 순서가 중요하면 `ORDER BY`를 추가하세요. |
+| `MATCH ... AGAINST` | 검토 대상입니다. Aurora DSQL에는 전문 검색이 없습니다. | 검색을 데이터베이스 밖으로 옮기세요. 예를 들어 Amazon OpenSearch Service를 쓸 수 있습니다. |
 | `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE EVENT` | 검토 대상입니다. | 루틴과 트리거는 PL/pgSQL로 다시 작성하세요. 본문에 있는 SQL 문은 여기서 하나씩 변환할 수 있습니다. |
 
 저장 프로그램 본문 안의 `COMMIT`, `ROLLBACK`, `SET`, `CREATE INDEX`는 쓴 그대로 둡니다.
@@ -136,8 +141,10 @@ Converter는 괄호나 캐스트를 넣어 MySQL과 같은 의미를 유지합�
 - **부호.** Aurora DSQL의 `BIGINT`에는 부호가 있어서, 최상위 비트가 켜진 결과는 음수가 됩니다. 예를 들어
   `~0`은 MySQL에서 18446744073709551615이고 Aurora DSQL에서 -1입니다. `~`, 음수 피연산자, 부호를 뒤집은
   시프트 횟수(`1 << -n`)는 검토 대상입니다. 노트가 MySQL과 같은 수를 내는 식을 알려 줍니다.
-- **리터럴.** 비트 값 리터럴과 16진 리터럴(`b'101'`, `x'1F'`, `0x1F`)은 검토 대상입니다. Aurora DSQL에
-  비트 타입이 없기 때문입니다. 노트가 대신 쓸 숫자나 `bytea` 문자열을 알려 줍니다.
+- **리터럴.** Aurora DSQL에는 비트 타입이 없습니다. Evaluation을 실행한 뒤에는 숫자와 함께 쓴 비트 값
+  리터럴과 16진 리터럴(`b'101'`, `x'1F'`, `0x1F`)이 숫자가 됩니다. 예를 들어 `BIT(1)` 컬럼의
+  `active = b'1'`은 `active = 1`이 됩니다. `BINARY`, `VARBINARY`, `BLOB` 컬럼과 함께 쓰면 `bytea` 문자열이
+  됩니다. 그 밖의 리터럴은 검토 대상이며, 노트가 대신 쓸 숫자나 `bytea` 문자열을 알려 줍니다.
 
 > [!IMPORTANT]
 > 데이터에 따라 결과가 달라지는 다음 경우는 **검토 대상으로 나오지 않습니다**. 직접 확인하세요.
@@ -159,6 +166,7 @@ PostgreSQL 쿼리는 대부분 Aurora DSQL에서 그대로 실행됩니다. 그�
 | `session_replication_role`, `work_mem`처럼 세션에서 설정할 수 없는 파라미터의 `SET`이나 `set_config()` | 검토 대상입니다. | 대개는 빼면 됩니다. 노트가 할 일을 알려 줍니다. |
 | 모든 `SET TRANSACTION`, 그리고 `REPEATABLE READ`가 아닌 격리 수준을 쓴 `BEGIN` | 검토 대상입니다. | 격리 수준을 빼세요. |
 | 비트 문자열(`B'...'`, `X'...'`) | 검토 대상입니다. Aurora DSQL에는 비트 타입이 없습니다. | 비트를 텍스트(`'10101'`)나 숫자로 쓰세요. |
+| `C`, `POSIX`, `default`가 아닌 collation을 쓴 `COLLATE` | 검토 대상입니다. Aurora DSQL에 없는 collation입니다. `CREATE TABLE`과 `ADD COLUMN`에서는 뺍니다. | `COLLATE`를 빼세요. 그러면 텍스트를 코드 포인트 순서로 비교하고 정렬합니다. |
 | 유니코드 이스케이프 식별자(`U&"..."`) | 변환하지 않으며, 검토 대상입니다. | 이름을 실제 문자로 쓰세요. |
 | `CREATE FUNCTION`, `CREATE PROCEDURE`, `CREATE TRIGGER` | 쓴 그대로 둡니다. Aurora DSQL이 거부하는 종류는 검토 대상입니다. | 노트를 따르세요. |
 

@@ -49,6 +49,9 @@ _EXPECTED_PG_RULE_IDS = {
     # PG-specific: a view's FOR SHARE / FOR NO KEY UPDATE, which the conversion writes
     # FOR UPDATE (pg_get_viewdef keeps a view's lock; MySQL drops it).
     "VIEW_ROW_LOCK_REWRITTEN",
+    # A view that names a collation Aurora DSQL does not have: its own rule under the id of
+    # a view that fails to apply (the MySQL one runs the application linter).
+    "VIEW_UNSUPPORTED_SQL",
     "FK_PRESERVED",
     "CHECK_CONSTRAINT_DROPPED",
     # PG-specific (G151): EXCLUDE constraints and PostgreSQL 18 WITHOUT OVERLAPS keys,
@@ -104,7 +107,6 @@ _EXCLUDED_MYSQL_RULE_IDS = {
     "ON_UPDATE_TIMESTAMP",
     "UNSUPPORTED_INDEX_TYPE",
     "FK_CASCADE_CDC_GAP",  # MySQL-binlog framed
-    "VIEW_UNSUPPORTED_SQL",  # MySQL app-query linter
     "IDENTIFIER_LENGTH",  # PostgreSQL identifiers are already at most 63 bytes
 }
 
@@ -114,6 +116,7 @@ _MYSQL_ONLY_RULE_CLASSES = {
     "GeneratedColumnRule",
     "AutoIncrementRule",
     "OversizedLobRule",
+    "ViewCompatibilityRule",
 }
 
 
@@ -132,6 +135,7 @@ def test_pg_default_rules_are_exactly_the_structural_source_neutral_set() -> Non
         "PgGeneratedColumnRule",
         "PgIdentityKeyRule",
         "PgOversizedLobRule",
+        "PgViewCollationRule",
     } <= names
 
 

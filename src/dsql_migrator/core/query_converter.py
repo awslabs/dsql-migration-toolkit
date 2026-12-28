@@ -133,12 +133,15 @@ from dsql_migrator.core.models import Classification, SourceType
 from dsql_migrator.core.mysql_view_sql import (
     _COMMA_JOIN,
     MYSQL_EXPRESSION_DIALECT,
+    ROLLUP_NOTE,
     _IsAfterComparison,
     inline_having_aliases,
+    mysql_bit_string_note,
     mysql_rounds_conditions,
     parenthesize_mysql_operators,
     rewrite_mysql_expressions,
     rewrite_unsupported_lock_strength,
+    rewrite_with_rollup,
     row_lock_refusal,
     unquote_json_extracts,
 )
@@ -315,7 +318,7 @@ CODE_MYSQL_ONLY_DML = "MYSQL_ONLY_DML"
 CODE_MYSQL_ONLY_SELECT = "MYSQL_ONLY_SELECT"
 # MySQL's SET_VAR optimizer hint, left out: Aurora DSQL does not apply its setting.
 CODE_OPTIMIZER_HINT = "OPTIMIZER_HINT"
-# MySQL's GROUP BY ... WITH ROLLUP, written GROUP BY ROLLUP (...): confirm it on the target.
+# MySQL's GROUP BY ... WITH ROLLUP, written GROUP BY ROLLUP (...): check its result.
 CODE_WITH_ROLLUP = "WITH_ROLLUP"
 # A MySQL user variable (@x, @x := ...): Aurora DSQL has none.
 CODE_USER_VARIABLE = "USER_VARIABLE"
@@ -333,6 +336,8 @@ CODE_CONNECTION_RELEASE = "CONNECTION_RELEASE"
 # MySQL's SET NAMES utf8mb4 COLLATE x, written SET client_encoding = 'UTF8', has no COLLATE:
 # Aurora DSQL compares text by its C collation. For information (Automatic), no action needed.
 CODE_COLLATION_LEFT_OUT = "COLLATION_LEFT_OUT"
+# A PostgreSQL source's COLLATE "en_US": Aurora DSQL has only C, POSIX and default.
+CODE_COLLATION_REFUSED = "COLLATION_REFUSED"
 # A MySQL call the conversion leaves as written (a MySQL-only or user function): it fails
 # on Aurora DSQL unless the function exists there.
 CODE_UNTRANSLATED_CALL = "UNTRANSLATED_CALL"
@@ -341,7 +346,8 @@ CODE_UNMAPPED_DATE_FORMAT = "UNMAPPED_DATE_FORMAT"
 # A MySQL expression whose result Aurora DSQL computes differently (STR_TO_DATE on a value
 # that does not match, a format read at run time, ...).
 CODE_MYSQL_SEMANTICS = "MYSQL_SEMANTICS"
-# A PostgreSQL source's bit string (B'101', X'1F'): Aurora DSQL has no bit type.
+# A PostgreSQL source's bit string (B'101', X'1F'), or a MySQL bit-value or hexadecimal
+# literal whose meaning the statement does not tell: Aurora DSQL has no bit type.
 CODE_BIT_STRING = "BIT_STRING"
 # A DDL column type written as Schema Conversion writes it, with that step's note: a MySQL
 # TINYINT(1), BIT, YEAR, TIME, ENUM, SET or spatial column, a PostgreSQL array, range, money,
@@ -880,9 +886,13 @@ def _bit_string_warnings(tree: exp.Expression, *, is_postgres: bool) -> "list[Qu
     A PostgreSQL source's (``B'101'``, ``X'1F'``, also continued on the next line): Schema
     Conversion makes a bit / bit varying column ``text`` holding its bits, so the note gives
     the bits as that text, and the number. A MySQL source's bit-value and hexadecimal literals
-    (``b'101'``, ``x'1F'``, ``0x1F``), which sqlglot writes as bit strings: MySQL reads one as
-    a number where a number is meant (Schema Conversion makes a BIT column a number) and as a
-    binary string elsewhere, so the note gives the number and the bytea string."""
+    are those the expression rewrite could not write by what they are compared with or stored
+    in (:func:`mysql_bit_string_note`)."""
+    if not is_postgres:
+        message = mysql_bit_string_note(tree)
+        return [] if message is None else [
+            QueryWarning(code=CODE_BIT_STRING, classification=Classification.MANUAL, message=message)
+        ]
     literals = list(tree.find_all(exp.BitString, exp.HexString))
     if not literals:
         return []
@@ -898,38 +908,18 @@ def _bit_string_warnings(tree: exp.Expression, *, is_postgres: bool) -> "list[Qu
         number: Optional[int] = int(bits, 2)
     except ValueError:  # no digit, or one PostgreSQL refuses too (a continued part's)
         bits, number = "", None
-    small = number is not None and len(bits) <= 64
-    one = len(shown) == 1
-    if is_postgres:
-        example = f" ('{bits}'), or as the number it is ({number})" if small else ""
-        message = (
-            f"{listed} {'is a bit string' if one else 'are bit strings'}, left as written: "
-            "Aurora DSQL does not support the bit type and refuses a bit value (0A000). Schema "
-            "Conversion makes a bit or bit varying column text holding its bits: write the "
-            f"value as that text{example or ', or as the number it is'} where a number is "
-            "meant."
-        )
-    else:
-        kind = " or ".join(sorted(
-            {"bit-value" if isinstance(n, exp.BitString) else "hexadecimal" for n in literals}
-        ))
-        as_number = (
-            f"as the number{f' ({number})' if small else ''} for a number (Schema Conversion "
-            "makes a BIT column a number), or "
-            if number is None or small
-            else ""
-        )
-        as_bytea = (
-            f" ('\\x{number:0{-(-len(bits) // 8) * 2}X}'::bytea)" if number is not None else ""
-        )
-        message = (
-            f"{listed} {f'is a MySQL {kind} literal' if one else f'are MySQL {kind} literals'}, "
-            f"written as {'a bit string' if one else 'bit strings'}: Aurora DSQL does not "
-            "support the bit type and refuses a bit value (0A000). MySQL reads such a literal "
-            "as a number where a number is meant and as a binary string elsewhere: write "
-            f"{'it' if one else 'each'} {as_number}as a bytea string{as_bytea} for a BINARY, "
-            "VARBINARY or BLOB value."
-        )
+    example = (
+        f" ('{bits}'), or as the number it is ({number})"
+        if number is not None and len(bits) <= 64
+        else ""
+    )
+    message = (
+        f"{listed} {'is a bit string' if len(shown) == 1 else 'are bit strings'}, left as "
+        "written: Aurora DSQL does not support the bit type and refuses a bit value (0A000). "
+        "Schema Conversion makes a bit or bit varying column text holding its bits: write the "
+        f"value as that text{example or ', or as the number it is'} where a number is "
+        "meant."
+    )
     return [
         QueryWarning(code=CODE_BIT_STRING, classification=Classification.MANUAL, message=message)
     ]
@@ -1820,6 +1810,7 @@ def _rewrite_pg_ddl(tree: exp.Expression) -> "list[QueryWarning]":
     written as Schema Conversion writes them, in place, each with that step's MANUAL note
     (:func:`~dsql_migrator.core.converter_postgres.substitute_pg_unsupported_type`): an array
     is jsonb, a range text, money numeric(23,4), xml / bit / tsvector / a geometric type text.
+    A column's COLLATE of a collation Aurora DSQL lacks is left out, as there.
     An array is a column type Aurora DSQL refuses (0A000), not a value: in an expression, a
     cast (``x::int[]``), a function's parameter or result, or a SELECT's column definition
     list (``AS x(tags text[])``) it is supported and left alone (:func:`_column_place`). A
@@ -1828,6 +1819,7 @@ def _rewrite_pg_ddl(tree: exp.Expression) -> "list[QueryWarning]":
     ALTER TABLE does not have, an ADD COLUMN's constraints (a serial type's identity among
     them) and an ADD CONSTRAINT are flagged as for a MySQL source, also in an ALTER TABLE
     sqlglot read only as written (:func:`_command_alter_column_notes`)."""
+    from dsql_migrator.core.converter import _strip_column_collation
     from dsql_migrator.core.converter_postgres import substitute_pg_unsupported_type
 
     type_notes: dict[str, list[str]] = {}
@@ -1837,6 +1829,14 @@ def _rewrite_pg_ddl(tree: exp.Expression) -> "list[QueryWarning]":
         kind = column_def.args.get("kind")
         if place not in ("table", "add") or not isinstance(kind, exp.DataType):
             continue
+        if any(
+            isinstance(c.args.get("kind"), exp.CollateColumnConstraint)
+            and _key_collation_changes_order(c.args["kind"].this, is_postgres=True)
+            for c in column_def.args.get("constraints") or ()
+        ):
+            type_notes.setdefault(
+                _strip_column_collation(column_def, engine="PostgreSQL"), []
+            ).append(column_def.name)
         if place == "add":
             _add_column_constraints(column_def, alter_notes)
             if _pg_serial(kind) is not None:
@@ -3806,37 +3806,6 @@ def _set_order_warning(tree: exp.Expression) -> "Optional[QueryWarning]":
             "old value, so the statement writes other values, with no error. It is left as "
             "written: write the earlier assignment's expression in place of the column (SET a = "
             "a + 1, b = a + 1), or set the columns in two UPDATEs."
-        ),
-    )
-
-
-def _rewrite_with_rollup(tree: exp.Expression) -> "Optional[QueryWarning]":
-    """MySQL's GROUP BY a, b WITH ROLLUP written GROUP BY ROLLUP (a, b), in place -- the same
-    rows on PostgreSQL (each group's, then each subtotal with NULL in what it rolls up) --
-    and MANUAL: Aurora DSQL documents no ROLLUP. After the HAVING is inlined, which reads
-    the GROUP BY's own columns."""
-    rolled = False
-    for group in tree.find_all(exp.Group):
-        rollup = group.args.get("rollup") or []
-        # WITH ROLLUP reads as an empty Rollup beside the GROUP BY's own expressions.
-        if group.expressions and any(
-            isinstance(r, exp.Rollup) and not r.expressions for r in rollup
-        ):
-            group.set("rollup", [exp.Rollup(expressions=list(group.expressions))])
-            group.set("expressions", [])
-            rolled = True
-    if not rolled:
-        return None
-    return QueryWarning(
-        code=CODE_WITH_ROLLUP,
-        classification=Classification.MANUAL,
-        message=(
-            "GROUP BY ... WITH ROLLUP is written GROUP BY ROLLUP (...), which returns the same "
-            "rows on PostgreSQL: each group's, then a subtotal with NULL in each column it rolls "
-            "up. Aurora DSQL's documented GROUP BY lists only ALL and DISTINCT, so confirm it "
-            "with Test on target before relying on it. MySQL returns the rows in GROUP BY order, "
-            "each subtotal after its group; if that order matters, add ORDER BY GROUPING(col), "
-            "col for each grouped column in turn."
         ),
     )
 
@@ -7937,6 +7906,23 @@ def _key_collation_changes_order(collation: exp.Expression, *, is_postgres: bool
     return collation_name_changes_behaviour(collation.name, is_postgres=False)
 
 
+def _pg_collation_warnings(tree: exp.Expression) -> "list[QueryWarning]":
+    """The MANUAL note on a PostgreSQL statement's COLLATE of a collation Aurora DSQL does not
+    have, left as written: the note its view gets in Schema Conversion."""
+    from dsql_migrator.core.converter import pg_collation_note
+
+    names = list(dict.fromkeys(
+        node.expression.sql(dialect=_POSTGRES)
+        for node in tree.find_all(exp.Collate)
+        if _key_collation_changes_order(node.expression, is_postgres=True)
+    ))
+    return [QueryWarning(
+        code=CODE_COLLATION_REFUSED,
+        classification=Classification.MANUAL,
+        message=pg_collation_note(names),
+    )] if names else []
+
+
 def _pg_name(name: Optional[exp.Expression]) -> str:
     """The name PostgreSQL reads for ``name`` (an identifier, or a bare word sqlglot read as
     a variable): a quoted one as written, an unquoted one folded to lower case."""
@@ -8409,9 +8395,13 @@ class QueryConverter:
             warnings.extend(having_warnings)
             # After the HAVING is inlined: it reads the GROUP BY's own columns, and may copy
             # a user variable's assignment.
-            for found in (_rewrite_with_rollup(tree), _user_variable_warning(tree)):
-                if found is not None:
-                    warnings.append(found)
+            if rewrite_with_rollup(tree):
+                warnings.append(QueryWarning(
+                    code=CODE_WITH_ROLLUP, classification=Classification.MANUAL, message=ROLLUP_NOTE
+                ))
+            variables = _user_variable_warning(tree)
+            if variables is not None:
+                warnings.append(variables)
             # After every check that reads whether a name is quoted (mixed case, a quote
             # mismatch, case-only aliases, the HAVING inlining).
             reserved = _quote_postgres_reserved_names(
@@ -8470,6 +8460,8 @@ class QueryConverter:
         warnings.extend(_lock_statement_warnings(tree, is_postgres=self._is_postgres))
         warnings.extend(_bit_string_warnings(tree, is_postgres=self._is_postgres))
         if self._is_postgres:
+            # After the CREATE INDEX rewrite, which leaves out a key's own COLLATE.
+            warnings.extend(_pg_collation_warnings(tree))
             warnings.extend(w for w in self._routine_body_warnings(tree) if w not in warnings)
 
         try:
@@ -8624,6 +8616,7 @@ __all__ = [
     "CODE_SESSION_SETTING",
     "CODE_CONNECTION_RELEASE",
     "CODE_COLLATION_LEFT_OUT",
+    "CODE_COLLATION_REFUSED",
     "CODE_UNTRANSLATED_CALL",
     "CODE_UNMAPPED_DATE_FORMAT",
     "CODE_MYSQL_SEMANTICS",

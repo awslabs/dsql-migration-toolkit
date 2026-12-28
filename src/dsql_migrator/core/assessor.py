@@ -2714,7 +2714,11 @@ class MySqlViewConversionRule(Rule):
     rule_id = "VIEW_NOT_CONVERTED"
 
     def evaluate(self, inventory: SourceInventory) -> list[Finding]:
-        from dsql_migrator.core.converter import SchemaConverter, view_check_option_note
+        from dsql_migrator.core.converter import (
+            ROLLUP_NOTE,
+            SchemaConverter,
+            view_check_option_note,
+        )
         from dsql_migrator.core.source_time_zone import resolve_source_zone
 
         # A note on what the conversion already did gets its own advice: the view applies
@@ -2724,6 +2728,7 @@ class MySqlViewConversionRule(Rule):
             for kind in ("CASCADED", "LOCAL")
             for over_view in (False, True)
         }
+        advice[ROLLUP_NOTE] = "The view applies as converted: compare its rows with the source's."
 
         # In the source's time zone, as Schema Conversion converts each view (G149): under
         # one that is not UTC its SYSDATE() is written, not left untranslated.

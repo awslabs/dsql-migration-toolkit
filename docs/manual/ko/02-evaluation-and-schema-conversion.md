@@ -219,6 +219,8 @@ MySQL 스키마는 Aurora DSQL이 받아들이는 PostgreSQL 문법으로 번역
 - `check_option`, `security_invoker`, `security_barrier` 옵션은 유지됩니다.
 - `FOR SHARE`나 `FOR NO KEY UPDATE`는 `FOR UPDATE`로 바뀝니다(`VIEW_ROW_LOCK_REWRITTEN`).
 - 타입이 바뀐 컬럼을 읽는 뷰는 표시됩니다(`VIEW_REMODELLED_COLUMN`).
+- `COLLATE "en_US"`처럼 Aurora DSQL에 없는 collation을 쓰는 뷰는 표시됩니다(`VIEW_UNSUPPORTED_SQL`).
+  적용하기 전에 타깃 DDL에서 `COLLATE`를 빼세요.
 
 ### 기본 키 전략 선택
 
@@ -495,8 +497,9 @@ MySQL의 표시 폭(`INT(11)`)과 `ZEROFILL`은 MySQL이 숫자를 출력하는 
 대신 고쳐 줍니다.
 
 **비트 컬럼.** 타깃은 비트가 나타내는 숫자를 저장합니다. `b'101'`은 `5`입니다. 비트 연산자나 `b'…'`
-리터럴을 쓰는 쿼리는 다시 작성하세요. 타입은 길이에 따라 정해집니다. `BIT(15)`까지 `smallint`,
-`BIT(31)`까지 `integer`, `BIT(63)`까지 `bigint`, `BIT(64)`는 `numeric(20,0)`입니다.
+리터럴을 쓰는 쿼리는 [Query Converter](09-query-validation.md#mysql-비트-연산자와-리터럴)로 변환하세요. 타입은
+길이에 따라 정해집니다. `BIT(15)`까지 `smallint`, `BIT(31)`까지 `integer`, `BIT(63)`까지 `bigint`,
+`BIT(64)`는 `numeric(20,0)`입니다.
 
 **자동 증가 키.**
 

@@ -226,6 +226,8 @@ Compare each flagged view with its source, side by side, before you apply it.
 - The options `check_option`, `security_invoker` and `security_barrier` are kept.
 - `FOR SHARE` or `FOR NO KEY UPDATE` becomes `FOR UPDATE` (`VIEW_ROW_LOCK_REWRITTEN`).
 - A view over a column whose type changed is flagged (`VIEW_REMODELLED_COLUMN`).
+- A view that names a collation Aurora DSQL does not have, such as `COLLATE "en_US"`, is flagged
+  (`VIEW_UNSUPPORTED_SQL`). Remove the `COLLATE` from its target DDL before you apply.
 
 ### Choose the primary-key strategy
 
@@ -512,9 +514,11 @@ dropped.
 apply. A query that tests the column, such as `WHERE flag`, then needs `flag <> 0`. The Query
 Converter writes that for you.
 
-**Bit columns.** The target stores the number that the bits make: `b'101'` is `5`. Rewrite queries
-that use bit operators or `b'…'` literals. The type depends on the length: `smallint` up to `BIT(15)`,
-`integer` up to `BIT(31)`, `bigint` up to `BIT(63)`, and `numeric(20,0)` for `BIT(64)`.
+**Bit columns.** The target stores the number that the bits make: `b'101'` is `5`. Convert queries
+that use bit operators or `b'…'` literals with the
+[Query Converter](09-query-validation.md#mysql-bit-operators-and-literals). The type depends on the
+length: `smallint` up to `BIT(15)`, `integer` up to `BIT(31)`, `bigint` up to `BIT(63)`, and
+`numeric(20,0)` for `BIT(64)`.
 
 **Auto-increment keys.**
 

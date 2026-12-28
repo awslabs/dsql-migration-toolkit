@@ -1683,8 +1683,8 @@ class PgViewRowLockRule(Rule):
     SELECT from it (0A000). The view was graded AUTO and copied as written; Schema Conversion
     now writes the lock ``FOR UPDATE`` with a MANUAL note, and this gives one finding per
     rewritten clause with that note's own text, decided by the same rewrite. Its own id:
-    ``VIEW_UNSUPPORTED_SQL`` is the MySQL linter's (never run on a PostgreSQL source) and is
-    documented as a view that would fail to apply, which this one does not."""
+    ``VIEW_UNSUPPORTED_SQL`` is documented as a view that would fail to apply
+    (:class:`PgViewCollationRule`), which this one does not."""
 
     rule_id = "VIEW_ROW_LOCK_REWRITTEN"
 
@@ -1712,6 +1712,35 @@ class PgViewRowLockRule(Rule):
                 for clause in clauses
             )
         return findings
+
+
+class PgViewCollationRule(Rule):
+    """A PostgreSQL view that names a collation Aurora DSQL does not have (COLLATE "en_US").
+
+    The view is carried as written, so its CREATE VIEW fails; it was graded AUTO. The
+    conversion note's own text, decided by the same read."""
+
+    rule_id = "VIEW_UNSUPPORTED_SQL"
+
+    def evaluate(self, inventory: "SourceInventory") -> "list[Finding]":
+        from dsql_migrator.core.converter import pg_collation_note, pg_view_collations
+
+        return [
+            Finding(
+                object=ObjectKey(KIND_VIEW, view.name),
+                rule_id=self.rule_id,
+                classification=Classification.MANUAL,
+                risk=pg_collation_note(names),
+                recommendation=(
+                    "Remove the COLLATE from the view's target DDL in Schema Conversion before "
+                    "applying it."
+                ),
+                effort=EffortLevel.SIMPLE,
+            )
+            for view in inventory.views
+            if not getattr(view, "unsupported_kind", None)
+            and (names := pg_view_collations(view.definition or ""))
+        ]
 
 
 class PgCdcUncarryableColumnRule(Rule):
@@ -1857,6 +1886,7 @@ def default_rules() -> "list[Rule]":
         PgViewRemodelledColumnRule(),
         # ... and a view's FOR SHARE / FOR NO KEY UPDATE, which the conversion rewrites.
         PgViewRowLockRule(),
+        PgViewCollationRule(),
         # Conversion warnings Evaluation had no finding for (the parity test's known gaps).
         pg_index_not_preserved_rule(),
         expression_index_rule(),
