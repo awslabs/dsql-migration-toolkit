@@ -949,6 +949,106 @@ def test_only_the_clean_stacks_of_a_multi_stack_delete_are_reported_deleted(rig)
     assert rig.hooks.cdc_teardown_done() == {"kind": "delete", "stacks": [OTHER]}
 
 
+THIRD = "dsql-cdc-as1-third"
+EXISTS = SimpleNamespace(stack_status="DELETE_FAILED")
+
+
+def _delete_stacks(rig, *others) -> list:
+    """Start over's delete of the session's own stack and ``others``: the job ids."""
+    rig.session.set_source_secret_id("prod/source")  # no secret of the tool to clean up
+    rig.state.set_cdc_other_stacks([(name, "UPDATE_COMPLETE") for name in others])
+    rig.hooks.cdc_teardown_on_reset("delete")
+    return list(rig.jm.works)
+
+
+def _done_stacks(rig) -> list:
+    return (rig.hooks.cdc_teardown_done() or {}).get("stacks", [])
+
+
+def test_a_stack_that_failed_to_delete_before_the_first_one_finished_is_not_reported_deleted(
+    rig,
+) -> None:
+    first, second = _delete_stacks(rig, OTHER)
+    rig.deployer.stack = EXISTS
+    rig.run(second, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
+    assert rig.hooks.cdc_teardown_banner()["stack"] == STACK  # still running
+    rig.run(first, ("slot", True))
+
+    failed = {"state": "failed", "kind": "delete", "stack": OTHER, "index": 2, "total": 2}
+    assert rig.hooks.cdc_teardown_banner() == failed
+    assert rig.hooks.cdc_teardown_banner() == failed and _done_stacks(rig) == []
+
+    rig.hooks.cdc_teardown_retry()
+    retry = list(rig.jm.works)[-1]
+    assert rig.hooks.cdc_teardown_banner()["state"] == "running"
+    rig.run(retry)
+    assert rig.runs[-1]["stack_name"] == OTHER
+    assert rig.hooks.cdc_teardown_banner() is None
+    assert _done_stacks(rig) == [STACK, OTHER]
+
+
+def test_a_failed_stack_that_the_console_deleted_counts_as_deleted(rig) -> None:
+    first, second = _delete_stacks(rig, OTHER)
+    rig.run(second, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
+    rig.run(first, ("slot", True))
+    rig.deployer.stack = None
+    assert rig.hooks.cdc_teardown_banner() is None
+    assert _done_stacks(rig) == [STACK, OTHER]
+
+
+@pytest.mark.parametrize("act", ["cdc_teardown_retry", "cdc_teardown_dismiss"])
+def test_every_stack_that_failed_is_shown_in_turn(rig, act) -> None:
+    first, second, third = _delete_stacks(rig, OTHER, THIRD)
+    rig.deployer.stack = EXISTS
+    for job in (second, third):
+        rig.run(job, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
+    rig.run(first, ("slot", True))
+    assert rig.hooks.cdc_teardown_banner()["stack"] == OTHER
+    getattr(rig.hooks, act)()
+    if act == "cdc_teardown_retry":
+        rig.run(list(rig.jm.works)[-1])
+    info = rig.hooks.cdc_teardown_banner()
+    assert (info["state"], info["stack"]) == ("failed", THIRD)
+    assert _done_stacks(rig) == []
+
+
+def test_dismissing_a_failed_stack_keeps_following_one_that_still_deletes(rig) -> None:
+    first, _second = _delete_stacks(rig, OTHER)
+    rig.deployer.stack = EXISTS
+    rig.run(first, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
+    assert rig.hooks.cdc_teardown_banner()["stack"] == STACK
+    rig.hooks.cdc_teardown_dismiss()
+    info = rig.hooks.cdc_teardown_banner()
+    assert (info["state"], info["kind"], info["stack"]) == ("running", "delete", OTHER)
+    assert rig.hooks.cdc_teardown_in_flight() is True
+
+
+def test_a_stack_whose_job_record_is_lost_is_not_reported_deleted_while_it_exists(rig) -> None:
+    first, second = _delete_stacks(rig, OTHER)
+    rig.run(first, ("slot", True))
+    del rig.jm.works[second], rig.jm.status[second]
+    rig.deployer.stack = EXISTS
+    for _poll in range(2):
+        info = rig.hooks.cdc_teardown_banner()
+        assert (info["state"], info["stack"]) == ("failed", OTHER)
+        assert "DELETE_FAILED" in _text(info)
+    assert _done_stacks(rig) == []
+
+
+def test_a_retry_leaves_a_stack_that_was_deployed_again_out_of_the_notice(rig) -> None:
+    first, second = _delete_stacks(rig, OTHER)
+    rig.deployer.stack = EXISTS
+    rig.run(second, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
+    rig.run(first, ("slot", True))
+    assert rig.hooks.cdc_teardown_banner()["stack"] == OTHER
+    rig.state.set_cdc_deploy_job_id("deploy", kind="infra")  # the session's own stack again
+    rig.jm.status["deploy"] = "DONE"
+    rig.hooks.cdc_teardown_retry()
+    rig.run(list(rig.jm.works)[-1])
+    assert rig.hooks.cdc_teardown_banner() is None
+    assert _done_stacks(rig) == [OTHER]
+
+
 @pytest.mark.parametrize("can_finish", [True, False])
 def test_the_unfinished_banner_offers_finish_only_when_the_app_can(can_finish) -> None:
     from dsql_migrator.ui.start_over import _render_cdc_teardown_banner

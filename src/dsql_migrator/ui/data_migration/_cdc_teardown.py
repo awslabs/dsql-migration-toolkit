@@ -244,25 +244,7 @@ def build_cdc_teardown_hooks(
                     if not _tracked_cleanup_open(migration_state):
                         state = None
         if state in ("running", "failed"):
-            info = {
-                "state": state,
-                "kind": getattr(migration_state, "cdc_teardown_kind", None),
-                "stack": getattr(migration_state, "cdc_teardown_stack", None),
-            }
-            if state == "failed" and _tracked_cleanup_open(migration_state):
-                info["cleanup_open"] = True
-            # With several stacks, say WHICH one of how many is being torn down -- the
-            # banner names a single stack, so without this it looked like the only one.
-            from dsql_migrator.ui.data_migration._cdc_status import (
-                teardown_queue_progress,
-            )
-
-            progress = teardown_queue_progress(
-                getattr(migration_state, "cdc_teardown_queue", None) or [], job_id
-            )
-            if progress is not None:
-                info["index"], info["total"] = progress
-            return info
+            return _teardown_info(migration_state, state)
 
         # The tracked stack settled -- but with several stacks the others may still be
         # deleting. Re-point the marker at the next unfinished one instead of clearing,
@@ -275,15 +257,15 @@ def build_cdc_teardown_hooks(
 
             following = next_unfinished_teardown(JOB_MANAGER, queue)
             if following is not None:
-                next_job, next_stack, index, total = following
-                migration_state.advance_cdc_teardown(next_job, next_stack)
-                return {
-                    "state": "running",
-                    "kind": getattr(migration_state, "cdc_teardown_kind", None),
-                    "stack": next_stack,
-                    "index": index,
-                    "total": total,
-                }
+                migration_state.advance_cdc_teardown(*following[:2])
+                return _teardown_info(migration_state, "running")
+            # One that failed meanwhile gets its failed banner before anything is reported
+            # as deleted.
+            failed = _failed_in_queue(migration_state, queue)
+            if failed is not None:
+                failed_job, failed_stack, observed = failed
+                migration_state.advance_cdc_teardown(failed_job, failed_stack)
+                return _teardown_info(migration_state, **observed)
         # The job settled OK (DONE) or is unknown (lost across a restart) -- but the
         # JOB finishing is not the same as the STACK being gone. A delete that ended in
         # DELETE_FAILED, or a job whose record vanished with the process, previously
@@ -325,10 +307,66 @@ def build_cdc_teardown_hooks(
         migration_state.clear_cdc_teardown()
         return _cdc_cleanup_open(migration_state)
 
+    def _teardown_info(migration_state, state: str, **extra) -> dict:
+        """The banner info of the teardown the marker tracks."""
+        from dsql_migrator.ui.data_migration._cdc_status import teardown_queue_progress
+
+        info = {
+            "state": state,
+            "kind": getattr(migration_state, "cdc_teardown_kind", None),
+            "stack": getattr(migration_state, "cdc_teardown_stack", None),
+            **extra,
+        }
+        if state == "failed" and _tracked_cleanup_open(migration_state):
+            info["cleanup_open"] = True
+        # With several stacks, say WHICH one of how many is being torn down -- the
+        # banner names a single stack, so without this it looked like the only one.
+        progress = teardown_queue_progress(
+            getattr(migration_state, "cdc_teardown_queue", None) or [],
+            migration_state.cdc_teardown_job_id,
+        )
+        if progress is not None:
+            info["index"], info["total"] = progress
+        return info
+
+    def _failed_in_queue(migration_state, queue) -> Optional[tuple]:
+        """``(job_id, stack, banner state)`` of the first settled teardown in ``queue`` that
+        did not finish, else ``None``. A stack that is gone counts as deleted.
+
+        Reads CloudFormation only for a job that is not DONE. A lost job record counts as
+        finished, unless the stack it had to delete is read as still there."""
+        from dsql_migrator.ui.data_migration._cdc_status import (
+            _current_job,
+            settled_teardown_banner_state,
+        )
+
+        for job_id, stack in queue:
+            job_status = getattr(_current_job(JOB_MANAGER, job_id), "status", None)
+            if job_status == "DONE":
+                continue
+            status = None  # the stack could not be read
+            try:
+                found = _teardown_deployer(migration_state).describe_stack_or_none(stack)
+                if found is None:
+                    _note_delete_submitted(migration_state, stack)
+                    continue
+                status = found.stack_status
+            except Exception:  # noqa: BLE001 - not read is not "gone"
+                pass
+            if job_status is not None:
+                return job_id, stack, {"state": "failed"}
+            if status and migration_state.cdc_teardown_kind == "delete":
+                state = settled_teardown_banner_state(status) or "failed"
+                return job_id, stack, {"state": state, "status": status}
+        return None
+
     def _note_stack_gone(migration_state) -> None:
         """The tracked stack does not exist any more, whoever deleted it."""
         migration_state.set_cdc_stack_phase("absent", status=None)
-        record = migration_state.cdc_cleanup_records.get(migration_state.cdc_teardown_stack)
+        _note_delete_submitted(migration_state, migration_state.cdc_teardown_stack)
+
+    def _note_delete_submitted(migration_state, stack: Optional[str]) -> None:
+        record = migration_state.cdc_cleanup_records.get(stack)
         if record is not None:
             migration_state.note_cdc_cleanup(record, "submitted", True)
 
@@ -897,6 +935,8 @@ def build_cdc_teardown_hooks(
             return
         # Clear first so the ownership guard sees a fresh claim (the old FAILED job is
         # a different, settled one, so it would allow the write anyway).
+        failed_job = migration_state.cdc_teardown_job_id
+        queue = list(migration_state.cdc_teardown_queue)
         migration_state.clear_cdc_teardown()
         from dsql_migrator.ui.data_migration._cdc_ui import (
             _session_source_credentials,
@@ -923,7 +963,7 @@ def build_cdc_teardown_hooks(
             recorded_source is not None
             and _session_source_identity(session) == recorded_source
         )
-        _launch_cdc_teardown(
+        retried = _launch_cdc_teardown(
             migration_state,
             mode=kind,
             stack_name=stack_name,
@@ -952,6 +992,10 @@ def build_cdc_teardown_hooks(
                 (migration_state.cdc_cleanup_records.get(stack_name) or {}).get("slot_reused")
             ),
         )
+        # The other stacks of this Start over stay tracked behind the retried one.
+        migration_state.requeue_cdc_teardown(
+            [(retried if job == failed_job else job, stack) for job, stack in queue]
+        )
         ui.notify("Retrying CDC cleanup…", type="info", position="top")  # type: ignore[attr-defined]
 
     def _unfinished_cleanup(migration_state) -> Optional[dict]:
@@ -975,7 +1019,21 @@ def build_cdc_teardown_hooks(
             )
         else:
             record = _unfinished_cleanup(migration_state)
-        migration_state.clear_cdc_teardown()
+        rest = [
+            entry
+            for entry in migration_state.cdc_teardown_queue
+            if entry[0] != migration_state.cdc_teardown_job_id
+        ]
+        if rest:  # the other stacks of this Start over: the banner goes on with them
+            from dsql_migrator.ui.data_migration._cdc_status import (
+                next_unfinished_teardown,
+            )
+
+            following = next_unfinished_teardown(JOB_MANAGER, rest) or rest[0]
+            migration_state.advance_cdc_teardown(*following[:2])
+            migration_state.requeue_cdc_teardown(rest)
+        else:
+            migration_state.clear_cdc_teardown()
         if record is None:
             return
         from dsql_migrator.core.activity_log import ActivityStatus
@@ -1005,25 +1063,30 @@ def build_cdc_teardown_hooks(
         ``teardown_stack_confirmed_gone``, which returns True ONLY on a definitive
         does-not-exist. No ctx/region, or ANY error -> False (keep the banner).
         """
-        stack_name = getattr(migration_state, "cdc_teardown_stack", None)
-        ctx = dict(getattr(migration_state, "cdc_teardown_ctx", {}) or {})
-        region = ctx.get("region")
-        if not stack_name or not region:
-            return False
         try:
-            from dsql_migrator.core.cdc_deployer import build_cdc_stack_deployer
             from dsql_migrator.ui.data_migration._cdc_status import (
                 teardown_stack_confirmed_gone,
             )
 
-            deployer = build_cdc_stack_deployer(
-                region,
-                aws_profile=ctx.get("profile"),
-                assume_role_arn=ctx.get("role_arn"),
+            return teardown_stack_confirmed_gone(
+                _teardown_deployer(migration_state),
+                getattr(migration_state, "cdc_teardown_stack", None),
             )
-            return teardown_stack_confirmed_gone(deployer, stack_name)
         except Exception:  # noqa: BLE001 - never let the self-heal break the render
             return False
+
+    def _teardown_deployer(migration_state):
+        """A deployer from the durable marker's ctx, ``None`` without a region in it."""
+        ctx = dict(getattr(migration_state, "cdc_teardown_ctx", {}) or {})
+        if not ctx.get("region"):
+            return None
+        from dsql_migrator.core.cdc_deployer import build_cdc_stack_deployer
+
+        return build_cdc_stack_deployer(
+            ctx["region"],
+            aws_profile=ctx.get("profile"),
+            assume_role_arn=ctx.get("role_arn"),
+        )
 
     return CdcTeardownHooks(
         cdc_deployed=_cdc_deployed,

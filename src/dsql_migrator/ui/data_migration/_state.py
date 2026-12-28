@@ -1482,6 +1482,15 @@ class DataMigrationState:
                 stack for _job_id, stack in self.cdc_teardown_queue
             )
 
+    def requeue_cdc_teardown(self, entries: "list[tuple[str, str]]") -> None:
+        """The queue after one of its stacks was retried or dismissed.
+
+        Not :meth:`set_cdc_teardown_queue`: the other stacks are not torn down again, so one
+        that was deployed again since stays out of the finished-teardown notice.
+        """
+        with self._lock:
+            self.cdc_teardown_queue = list(entries)
+
     def advance_cdc_teardown(self, job_id: str, stack: str) -> None:
         """Re-point the durable marker at another still-running teardown in the queue.
 
