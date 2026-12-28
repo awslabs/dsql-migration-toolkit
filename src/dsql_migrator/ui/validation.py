@@ -3412,6 +3412,18 @@ def build_validation_screen(
         try:
             from dsql_migrator.core.validation_sql import checksum_target_types
 
+            # With the tables these reference: a column that references an identity key is
+            # bigint, which a conversion without that key's table does not see.
+            tables = {table.name: table for table in inv.tables}
+            everything = {t.name: t for t in (_inventory() or inv).tables}
+            pending = list(inv.tables)
+            while pending:
+                for fk in pending.pop().foreign_keys:
+                    parent = everything.get(fk.referenced_table)
+                    if parent is not None and parent.name not in tables:
+                        tables[parent.name] = parent
+                        pending.append(parent)
+            inv = inv.model_copy(update={"tables": list(tables.values())})
             _conversion, applied = session_applied_conversions(session, inv, conv_state)
             out: dict[str, dict[str, str]] = {}
             for name, conversion in applied.items():
@@ -3496,11 +3508,52 @@ def build_validation_screen(
                 found = None
         validation_state.set_checksum_triggers((item.table for item in items), found)
 
+    def _with_live_key_types(inputs: ValidationInputs) -> ValidationInputs:
+        """Compare a column that follows an identity key by the type the target holds.
+
+        The conversion makes it bigint, but a target that an earlier version created holds
+        it as boolean or numeric. ONE catalog read over those columns only (none without
+        any), on the job thread; a read that fails keeps the converted types."""
+        from dsql_migrator.core.converter import retyped_for_identity
+
+        follows = {
+            table.name: [
+                column.name
+                for column in table.columns
+                if retyped_for_identity(column)
+                and inputs.target_types.get(table.name, {}).get(column.name) == "bigint"
+            ]
+            for table in inputs.inventory.tables
+        }
+        follows = {table: columns for table, columns in follows.items() if columns}
+        if not follows:
+            return inputs
+        try:
+            from dsql_migrator.core.target_connection import DsqlConnector
+            from dsql_migrator.core.target_introspector import target_column_types
+
+            live = target_column_types(
+                follows,
+                connection_factory=DsqlConnector(
+                    inputs.target_config, aws_profile=session.aws_profile
+                ).connect,
+            )
+        except Exception:  # noqa: BLE001 - the comparison itself reports a broken target
+            return inputs
+        types = dict(inputs.target_types)
+        for table, columns in live.items():
+            older = {c for c, kind in columns.items() if kind in ("boolean", "numeric")}
+            # Without an applied type a column is read by its source type's default mapping,
+            # which is what that version created.
+            types[table] = {c: t for c, t in types[table].items() if c not in older}
+        return dataclasses.replace(inputs, target_types=types)
+
     def _with_live_proof(
         inputs: ValidationInputs, overlay_c, legacy_c, handle: object
     ) -> ValidationInputs:
         """ONE live catalog read for the proof candidates (none without any), on the
         job thread; its outcome narrows the proof to what exists on the target."""
+        inputs = _with_live_key_types(inputs)
         if not overlay_c and not legacy_c:
             return inputs
         names = sorted(set(overlay_c) | set(legacy_c))
