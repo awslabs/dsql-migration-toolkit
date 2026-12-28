@@ -31383,6 +31383,23 @@ def test_a_verified_session_runs_the_checks(monkeypatch) -> None:
     assert state.get_prereq_report(MigrationMode.FULL_LOAD) is not None
 
 
+@pytest.mark.parametrize(
+    ("read", "expected"),
+    [("infra", "infra"), ("absent", "absent"), (None, None), ("error", None)],
+)
+def test_the_msk_rows_are_judged_by_the_stack_state_of_the_page(monkeypatch, read, expected):
+    # The Prerequisites step says "CDC infrastructure is ready" from this same state.
+    import asyncio
+
+    _ui, captured, built, state = _render_prereq_screen(monkeypatch, verified=True)
+    if read is not None:
+        state.set_cdc_stack_phase("infra" if read == "error" else read)
+    if read == "error":
+        state.set_cdc_probe_error("denied")  # the last read failed: the state is not known
+    asyncio.run(captured["run_checks"](MigrationMode.CDC))
+    assert built[0]["cdc_stack_phase"] == expected
+
+
 def _resolvable_replication_objects_report(table):
     from dsql_migrator.core.prerequisites_postgres import (
         PostgresCdcFacts,

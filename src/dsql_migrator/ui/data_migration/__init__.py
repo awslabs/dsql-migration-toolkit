@@ -1267,6 +1267,12 @@ def build_data_migration_screen(
                 source_password=session.source_password,
                 target_config=target_config,
                 aws_profile=session.aws_profile,
+                cdc_stack_phase=(
+                    migration_state.cdc_stack_phase
+                    if migration_state.cdc_stack_phase_checked
+                    and not migration_state.cdc_probe_error
+                    else None
+                ),
             )
             # THE gate for CDC_REPLICATION_OBJECTS, derived from the PROVISIONER'S OWN
             # predicate rather than re-derived from the migration type. _pg_cdc_handoff_stack
