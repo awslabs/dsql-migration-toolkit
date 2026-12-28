@@ -5215,6 +5215,19 @@ def default_identity_tables(
     ]
 
 
+def default_bigint_columns(
+    tables: "Iterable[TableDef]", *, is_postgres: bool = False
+) -> "dict[str, frozenset[str]]":
+    """``{table: columns}`` the default conversion creates as bigint for an identity: each
+    generated key that becomes one, and the columns that reference it."""
+    tables = list(tables)
+    identity_tables = default_identity_tables(tables, is_postgres=is_postgres)
+    found = columns_following_identity(key_references(tables), identity_tables)
+    for table in identity_tables:
+        found[table.name] = found.get(table.name, frozenset()) | {table.auto_increment_column}
+    return found
+
+
 def _follow_identity_key(
     column_defs: "Mapping[str, exp.ColumnDef]", table: TableDef, columns: "Collection[str]"
 ) -> list[ConversionWarning]:

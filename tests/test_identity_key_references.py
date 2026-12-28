@@ -44,6 +44,7 @@ from dsql_migrator.core.models import (
     SourceInventory,
     SourceType,
     TableDef,
+    ViewDef,
 )
 from dsql_migrator.core.prerequisites import (
     ForeignKeyColumns,
@@ -205,6 +206,45 @@ def test_a_boolean_reference_takes_its_default_to_bigint(default, expected) -> N
     # CREATE TABLE was refused. The key is an identity without any choice.
     orders = _convert(_status_tables("tinyint(1)", default)).tables[1].target_ddl
     assert f'"status_id" BIGINT NOT NULL{expected},' in orders
+
+
+@pytest.mark.parametrize("sql", [
+    "INSERT INTO orders (id, status_id) VALUES (1, 2)",
+    "INSERT INTO orders (id, status_id) SELECT id, id FROM status",
+    "INSERT INTO orders (id, status_id) VALUES (1, 2) "
+    "ON DUPLICATE KEY UPDATE status_id = VALUES(status_id)",
+    "UPDATE orders SET status_id = 3 WHERE id = 1",
+    "SELECT id FROM orders WHERE NOT status_id",
+    "SELECT id FROM orders WHERE status_id = 2 AND flag",
+])
+def test_the_query_converter_reads_the_default_conversion_as_the_same_ddl_edited(sql) -> None:
+    # An integer written to the bigint column stays that integer: it was written as TRUE.
+    from dsql_migrator.core.query_converter import QueryConverter
+    from dsql_migrator.ui.query_playground import edited_column_types, query_column_types
+
+    tables = _status_tables("tinyint(1)")
+    tables[1].columns.append(ColumnDef(name="flag", mysql_type="tinyint(1)"))
+    edits = {t.table: render_target_ddl(t) for t in _convert(tables).tables}
+    assert _types(edits["app.orders"])["status_id"] == "bigint"
+    by_default, edited = (
+        QueryConverter(
+            column_types=query_column_types(tables, stored),
+            edited_column_types=edited_column_types(tables, stored),
+        ).convert(sql).converted_sql
+        for stored in ({}, edits)
+    )
+    assert by_default == edited
+    assert "TRUE" not in by_default
+
+
+def test_a_view_reads_a_boolean_reference_made_bigint_as_a_number() -> None:
+    view = ViewDef(
+        name="app.v",
+        definition="select `o`.`id` AS `id` from `app`.`orders` `o` where `o`.`status_id`",
+    )
+    inventory = SourceInventory(tables=_status_tables("tinyint(1)"), views=[view])
+    (converted,) = SchemaConverter(source_type=MYSQL).convert(inventory).views
+    assert '"o"."status_id" <> 0' in converted.target_ddl
 
 
 def test_a_reference_that_is_an_integer_anyway_is_not_named() -> None:
