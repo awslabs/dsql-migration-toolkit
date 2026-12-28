@@ -1090,7 +1090,7 @@ says how (`ALTER TABLE … ALTER COLUMN … SET DEFAULT`, which keeps the rows).
 
 | Setting on the source | Finding | What it means on Aurora DSQL |
 |---|---|---|
-| `sql_mode` without `ONLY_FULL_GROUP_BY` | `SQL_MODE` | A view or query that selects a column its `GROUP BY` does not determine is refused (`42803`). A view is refused when you apply it. |
+| `sql_mode` without `ONLY_FULL_GROUP_BY` | `SQL_MODE` | Outside the `GROUP BY` and the aggregates, Aurora DSQL accepts only columns of a table whose whole primary key is in the `GROUP BY`. It refuses a view or query that reads any other column there (`42803`). A view is refused when you apply it. |
 | `sql_mode` with `ANSI_QUOTES` or `PIPES_AS_CONCAT` | `SQL_MODE` | SQL that you paste into the Query Converter means something else. |
 | `explicit_defaults_for_timestamp=OFF` | `EXPLICIT_DEFAULTS_FOR_TIMESTAMP` | MySQL stores the current time when you write NULL to a `NOT NULL` `TIMESTAMP` column. Aurora DSQL refuses that write. Have the application write the time, or leave the column out of the `INSERT`. |
 | `auto_increment_increment` above 1 | `AUTO_INCREMENT_STEP` | The identity on Aurora DSQL steps by 1. Move any logic that relies on the step, such as key ranges per writer, into the application. |

@@ -1041,6 +1041,10 @@ def _integer_arguments(node: exp.Expression) -> "list[exp.Expression]":
 # _BITWISE says): arithmetic, the bit operators, the numeric functions and aggregates. Not
 # MIN / MAX: of their argument's type (MAX(name) a string), a number only when it is one.
 _NUMBER_OPERATIONS = tuple(cls for cls in _NUMERIC_OPERATIONS if cls not in (exp.Min, exp.Max))
+# The calls of text whose kind the typing read (kind_of) does not tell.
+_TEXT_CALLS = (
+    exp.DPipe, exp.Replace, exp.Left, exp.Right, exp.Pad, exp.Repeat, exp.Reverse, exp.SubstringIndex,
+)
 # What a left-deep chain of thousands of operators (a + b + c is ((a + b) + c)) is made of:
 # the typing reads walk one in a loop, not a Python frame per operator.
 _CHAINED = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)
@@ -1267,6 +1271,63 @@ def _condition_value_note(name: str, kind: str, declared: Optional[str]) -> str:
         f"{name} ({_CONDITION_KIND_NAMES.get(kind, 'not a number')}) is tested as a condition. "
         f"MySQL reads it as a number there, {refused} Write the test you mean, for example "
         f"{name} IS NOT NULL."
+    )
+
+
+def _listed(names: "Sequence[str]") -> str:
+    """The values a note names, five at most."""
+    return ", ".join(names[:5]) + (" ..." if len(names) > 5 else "")
+
+
+def _text_as_number_note(names: "Sequence[str]") -> str:
+    """The note on the texts (``names``) MySQL reads as numbers: compared with a number, in
+    arithmetic, a numeric function or an aggregate, or stored in a number column."""
+    one = len(names) == 1
+    example = next((name for name in names if re.fullmatch(r'[\w."]+', name)), "x")
+    return (
+        f"{_listed(names)} {'is' if one else 'are'} text, and MySQL reads {'it' if one else 'each'} as "
+        "a number here: '12abc' is 12, and 'abc' is 0. Aurora DSQL refuses that (42883, or 42804 for a "
+        "value stored in a number column), or fails at the first value that is not a number (22P02). To "
+        f"compare it with a whole number, write the number as text: {example} = '5'. Elsewhere, write "
+        f"CAST({example} AS NUMERIC), or, where some values are not numbers, CASE WHEN {example} ~ "
+        f"'^[0-9]+$' THEN CAST({example} AS NUMERIC) ELSE 0 END."
+    )
+
+
+def _member_as_number_note(names: "Sequence[str]") -> str:
+    """The note on the ENUM and SET columns (``names``) a statement reads as numbers."""
+    one = len(names) == 1
+    return (
+        f"{_listed(names)} {'is an ENUM or SET column' if one else 'are ENUM or SET columns'}, and MySQL "
+        f"reads {'it' if one else 'each'} as a number here: an ENUM value's position in the list, or the "
+        "sum of a SET's member bits. Aurora DSQL stores the value as text and has no such number, so the "
+        f"statement fails. Compare it with the value itself ({names[0]} = 'value'), or write the number "
+        f"you need for each value: CASE {names[0]} WHEN 'value' THEN 1 ... END."
+    )
+
+
+def _ungrouped_note(names: "Sequence[str]") -> str:
+    """The note on the columns (``names``) a query with a GROUP BY reads outside an
+    aggregate, of a table with no column in the GROUP BY."""
+    one = len(names) == 1
+    column = next((name for name in names if not name.endswith("*")), None)
+    value = f"MAX({column})" if column is not None else "MAX() of each column you need"
+    return (
+        f"{_listed(names)} {'is' if one else 'are'} read outside an aggregate, and no column of "
+        f"{'its' if one else 'their'} table is in the GROUP BY. MySQL accepts that where a join on a key "
+        "gives each group one value. Aurora DSQL refuses it (42803): outside the GROUP BY, it accepts only "
+        "columns of a table whose whole primary key is in the GROUP BY. Add "
+        f"{'it' if one else 'them'} to the GROUP BY, which returns the same rows where each group has one "
+        f"value, or write {value}."
+    )
+
+
+def _distinct_order_note(names: "Sequence[str]") -> str:
+    """The note on the ORDER BY items (``names``) a SELECT DISTINCT does not select."""
+    return (
+        f"A SELECT DISTINCT sorts by {_listed(names)}, which {'is' if len(names) == 1 else 'are'} not in "
+        "its select list. Aurora DSQL refuses that (42P10). Sort by a selected column, its alias or its "
+        "position, or sort in an outer query: SELECT ... FROM (SELECT DISTINCT ...) d ORDER BY ..."
     )
 
 
@@ -2297,6 +2358,103 @@ def _one_group(
     return None if unknown else False
 
 
+def _ungrouped_columns(tree: exp.Expression, resolver: "Optional[_ColumnTypes]") -> "list[str]":
+    """The columns the GROUP BY queries of ``tree`` select, test in HAVING or sort by outside
+    an aggregate, of a source with no column in the GROUP BY (PostgreSQL's 42803). A source
+    with a grouped column is not judged: its whole primary key may be grouped."""
+    found: list[str] = []
+
+    def own(root: exp.Expression) -> "Iterable[exp.Expression]":
+        """The nodes of ``root`` without what is in a subquery or an aggregate."""
+        return root.walk(prune=lambda node: isinstance(node, exp.Query) or (
+            isinstance(node, exp.AnyValue) or _is_aggregate(node)
+        ) and not _is_window_function(node))
+
+    def read(column: exp.Column, sources: "dict[int, tuple]") -> "list[int]":
+        """The sources a column may be one of: any, for a bare name beside an untyped one."""
+        name = column.name.lower()
+        if column.table:
+            table = column.table.lower()
+            return [key for key, (item, _) in sources.items() if item.alias_or_name.lower() == table]
+        if any(types is None for _, types in sources.values()):
+            return list(sources)
+        return [key for key, (_, types) in sources.items() if name in types]
+
+    for select in list(tree.find_all(exp.Select)):
+        group = select.args.get("group")
+        if group is None:
+            continue
+        sources = {
+            id(item): (item, resolver.table_types(item) if resolver is not None else None)
+            for item in _select_sources(select)
+        }
+        aliases = {p.alias.lower(): p.this for p in select.expressions if isinstance(p, exp.Alias)}
+        grouped: set = set()
+        for key in group.expressions:
+            position = _integer_literal(key)
+            if position is not None and 0 < position <= len(select.expressions):
+                key = select.expressions[position - 1]
+            elif isinstance(key, exp.Column) and not key.table and not read(key, sources):
+                key = aliases.get(key.name.lower(), key)
+            grouped.update(item for column in key.find_all(exp.Column) for item in read(column, sources))
+        ungrouped: list[str] = []
+        for clause in (*select.expressions, select.args.get("having"), select.args.get("order")):
+            for node in own(clause) if clause is not None else ():
+                if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Column):
+                    ungrouped += [f"{item.alias_or_name}.*" for key, (item, _) in sources.items() if key not in grouped]
+                elif isinstance(node, exp.Column) and (
+                    clause.arg_key == "expressions" or node.table or node.name.lower() not in aliases
+                ):
+                    held = read(node, sources)
+                    if held and grouped.isdisjoint(held):
+                        ungrouped.append(_shown_value(node))
+        found += ungrouped
+    return list(dict.fromkeys(found))
+
+
+def _unselected_order(select: exp.Select) -> "list[str]":
+    """The ORDER BY items of a SELECT DISTINCT that are not in its select list, as
+    PostgreSQL matches them: by an output's name or position, else by the expression."""
+    order = select.args.get("order")
+    if order is None:
+        return []
+
+    def spelled(value: exp.Expression) -> "tuple[str, list[str]]":
+        """The expression without its columns' qualifiers, and those."""
+        value = value.unnest().copy()
+        columns = list(value.find_all(exp.Column))
+        qualifiers = [column.table.lower() for column in columns]
+        for column in columns:
+            column.set("table", None)
+            column.set("db", None)
+        return value.sql(dialect=_POSTGRES).lower(), qualifiers
+
+    outputs = {projection.alias_or_name.lower() for projection in select.expressions}
+    starred = [
+        p.table.lower() if isinstance(p, exp.Column) else "" for p in select.expressions if p.is_star
+    ]  # "" for a bare *
+    listed: "Optional[list[tuple[str, list[str]]]]" = None
+    found: list[str] = []
+    for ordered in order.expressions:
+        key = (ordered.this if isinstance(ordered, exp.Ordered) else ordered).unnest()
+        if isinstance(key, (exp.Literal, exp.Null, exp.Placeholder)):
+            continue
+        if isinstance(key, exp.Column) and (
+            not key.table and (key.name.lower() in outputs or starred)
+            or key.table and ("" in starred or key.table.lower() in starred)
+        ):
+            continue
+        if listed is None:
+            listed = [spelled(projection.unalias()) for projection in select.expressions]
+        text, qualifiers = spelled(key)
+        if not any(
+            text == other and all(mine == its or not mine or not its for mine, its in zip(qualifiers, theirs))
+            for other, theirs in listed
+        ):
+            found.append(_shown_value(key))
+    return found
+
+
 def _any_value_as_value(
     tree: exp.Expression, holds: "Callable[[exp.Select, str], Optional[bool]]"
 ) -> None:
@@ -2984,8 +3142,12 @@ def _rewrite_mysql_calls(
       the text or the comparison reported; a bit-value or hexadecimal literal -> the number
       or the bytea its place says it is, else left;
     * a JOIN (or INNER JOIN) with no ON -> a CROSS JOIN, which binds as JOIN does (a comma
-      stays one), CROSS JOIN ... ON and STRAIGHT_JOIN -> JOIN.
-    MATCH ... AGAINST is left in MySQL's words, and reported.
+      stays one), CROSS JOIN ... ON and STRAIGHT_JOIN -> JOIN;
+    * CAST(text AS SIGNED / UNSIGNED / DECIMAL / DOUBLE) -> its leading number, 0 without one.
+    Left as written, and reported: MATCH ... AGAINST; a text, or an ENUM / SET column, read as
+    a number elsewhere (compared with one, in arithmetic, SUM, stored in a number column); a
+    zero date an INSERT stores; a column of a table with none in the GROUP BY, outside an
+    aggregate; a SELECT DISTINCT's ORDER BY item it does not select.
     The statistics are read right by :class:`_MySqlViewDialect` (VAR_SAMP, STDDEV ...)."""
     untranslated: list[str] = []
     issues: list[str] = []
@@ -3612,6 +3774,32 @@ def _rewrite_mysql_calls(
             true=exp.Coalesce(this=digits, expressions=[exp.Literal.number(0)]),
         )])
 
+    def text_value(node: Optional[exp.Expression]) -> bool:
+        """Whether a value is text on Aurora DSQL too -- not a string literal, which takes the
+        type of what it stands beside."""
+        node = node.unnest() if node is not None else None
+        if node is None or isinstance(node, (exp.Literal, *_NUMBER_OPERATIONS, *_PREDICATES)):
+            return False
+        return kind_of(node) in ("text", "char") or (
+            isinstance(node, _TEXT_CALLS) and kind_of(node.this) != "binary"
+        )
+
+    def member(node: exp.Expression) -> bool:
+        """An ENUM or SET column, whose number is not its text's."""
+        node = node.unnest()
+        declared = column_type(node) if column_type is not None and isinstance(node, exp.Column) else None
+        return re.match(r"(?:enum|set)\s*\(", (declared or "").strip(), re.IGNORECASE) is not None
+
+    # What MySQL reads as a number and Aurora DSQL does not: texts, and ENUM / SET columns.
+    number_texts: list[str] = []
+    number_members: list[str] = []
+
+    def text_as_number(value: exp.Expression) -> None:
+        found = number_members if member(value) else number_texts
+        name = _shown_value(value.unnest())
+        if name not in found:
+            found.append(name)
+
     def as_temporal(node: exp.Expression) -> exp.Expression:
         """A date function's operand as MySQL reads it: a TIME on the current date, an
         integer yyyymmdd as that date."""
@@ -3883,6 +4071,16 @@ def _rewrite_mysql_calls(
     if on_typed is not None:
         on_typed()
     unquote_json_extracts(select)
+    ungrouped = _ungrouped_columns(select, resolver) if exp.Group in present else []
+    if ungrouped:
+        issue(_ungrouped_note(ungrouped))
+    # The statement's own casts to a number, not those the rewrite writes; one of a JSON
+    # value is the JSON pass's below.
+    number_casts = {
+        id(node) for node in walked
+        if isinstance(node, exp.Cast) and _pg_type_kind(node.args.get("to")) in _NUMERIC_KINDS
+        and not isinstance(node.this.unnest(), (exp.JSONExtract, exp.JSONExtractScalar))
+    }
     for join in nodes(exp.Join):
         # A JOIN without ON is MySQL's CROSS JOIN -- MySQL stores JOIN ... CROSS JOIN c as
         # ((a join b on(...)) join c), and a LATERAL join with no ON -- which sqlglot writes
@@ -4884,6 +5082,15 @@ def _rewrite_mysql_calls(
             for o in others if o is not None
         )
 
+    def stored_date_note(literal: exp.Expression) -> None:
+        value, code = (f"'{literal.name}'", "22008") if literal.is_string else ("0, the zero date,", "42804")
+        issue(
+            f"The statement stores {value} in a date column. MySQL can store a zero date, a zero month or "
+            f"day, or a day the month does not have. Aurora DSQL refuses it ({code}). Store what Full Load "
+            "wrote for such a date: NULL, the column's DEFAULT or 1970-01-01 (see Limitations, zero and "
+            "invalid MySQL dates)."
+        )
+
     # A date MySQL stores and Aurora DSQL has no value for -- the zero date, a zero month or
     # day, a day the month does not have -- compared with a date (the soft-delete idiom
     # deleted_at = '0000-00-00 00:00:00', G156; NULLIF(d, '0000-00-00'), a simple CASE's WHEN
@@ -4893,7 +5100,12 @@ def _rewrite_mysql_calls(
     for literal in nodes(exp.Literal):
         if not literal.is_string:
             # MySQL reads the number 0 compared with a date as the zero date.
-            if re.fullmatch(r"0+", literal.name) and compared_as_date(*standing(literal)):
+            held, parent = standing(literal)
+            if not re.fullmatch(r"0+", literal.name) or not compared_as_date(held, parent):
+                continue
+            if assigned(parent):
+                stored_date_note(literal)
+            else:
                 issue(
                     "A date is compared with 0, MySQL's number for the zero date: Aurora DSQL "
                     "compares no date with a number (SQLSTATE 42883), and the rows it meant hold "
@@ -4911,7 +5123,9 @@ def _rewrite_mysql_calls(
         ) in ("date", "datetime", "timestamp")
         if typed:
             held, parent = standing(parent)
-        if compared_as_date(held, parent):
+        if assigned(parent) and compared_as_date(held, parent):
+            stored_date_note(literal)
+        elif compared_as_date(held, parent):
             issue(
                 f"A date is compared with '{literal.name}', a date MySQL stores and Aurora DSQL "
                 "has no value for (a zero date, a zero month or day, or a day the month does not "
@@ -4928,6 +5142,14 @@ def _rewrite_mysql_calls(
                 "what Full Load wrote for it -- NULL, the column's DEFAULT or 1970-01-01 (see "
                 "Limitations, zero and invalid MySQL dates). Write NULL or that value instead."
             )
+
+    for items, types in inserted() if exp.Literal in present else ():
+        for item, declared in zip(items, types):
+            bare = item.unnest()
+            if isinstance(bare, exp.Literal) and _mysql_kind(declared) in ("date", "datetime", "timestamp") and (
+                dateless_kind(bare.name) if bare.is_string else re.fullmatch(r"0+", bare.name)
+            ):
+                stored_date_note(bare)
 
     # A UNION column whose branches mix numbers, dates or booleans with strings is MySQL's
     # string, which PostgreSQL types by its branches (integer beside varchar refused, 'N/A'
@@ -5161,7 +5383,11 @@ def _rewrite_mysql_calls(
             kind = kind_of(operand)
             if kind is None and operand.find(exp.Div) is not None:
                 kind = "decimal"  # over a quotient of operands not typed: exact in MySQL, as like as not
-            if kind in _NUMERIC_KINDS or kind in ("text", "char"):
+            if text_value(operand):
+                kind = "text"
+            if member(operand):
+                text_as_number(operand)
+            elif kind in _NUMERIC_KINDS or kind in ("text", "char"):
                 # MySQL rounds first -- a FLOAT / DOUBLE half to even (rint, as PostgreSQL's
                 # round(double precision)), a decimal half away from zero; a string is its
                 # leading integer ('1.5' is 1) -- and wraps a negative result modulo 2^64:
@@ -5189,6 +5415,21 @@ def _rewrite_mysql_calls(
                     )],
                     default=rounded,
                 ))
+        elif id(node) in number_casts:
+            # CAST(x AS SIGNED) of a text is its leading integer in MySQL ('1.5' is 1, '' 0),
+            # AS DECIMAL / DOUBLE / FLOAT its leading number: PostgreSQL's cast fails there.
+            whole, text = _pg_type_kind(to) == "integer", operand.unnest()
+            if member(operand):
+                text_as_number(operand)
+            elif isinstance(text, exp.Literal) and re.fullmatch(
+                r"\s*[+-]?\d+\s*" if whole else r"\s*[+-]?\d+(?:\.\d+)?\s*", text.name
+            ) or isinstance(text, exp.Anonymous) and text.name == "TO_CHAR" and re.fullmatch(
+                '(?:YYYY|YY|MM|DDD|DD|HH24|MI|SS|"")+', text.expressions[-1].name
+            ):
+                pass  # a number as it stands; a DATE_FORMAT's digits
+            elif text_value(operand) or isinstance(text, exp.Literal) and text.is_string:
+                number = "BIGINT" if whole else "NUMERIC" if _pg_type_kind(to) == "decimal" else "DOUBLE PRECISION"
+                node.set("this", leading_number(operand, number, fraction=not whole))
     for key, aliased in aliased_keys:
         named = aliased.copy() if isinstance(aliased, (exp.Paren, exp.Column, exp.Literal)) else exp.Paren(
             this=aliased.copy()
@@ -6429,6 +6670,65 @@ def _rewrite_mysql_calls(
         ))
     if low:
         issue(_position_note(list(dict.fromkeys(reversed(low)))))
+
+    # A text MySQL reads as a number, where PostgreSQL has no operator or function for one: left
+    # as written and reported (a cast would keep an index from the comparison). A bit operator's
+    # is reported above; a string literal takes its type from the number.
+    def numeric(value: Optional[exp.Expression]) -> bool:
+        return value is not None and kind_of(value) in _NUMERIC_KINDS
+
+    def compared_set(query: Optional[exp.Expression]) -> "list[exp.Expression]":
+        """The output of a subquery a value is compared with (IN, ANY / ALL)."""
+        query = query.unnest() if query is not None else None
+        single = isinstance(query, exp.Select) and len(query.expressions) == 1
+        return [query.expressions[0].unalias()] if single else []
+
+    for node in nodes(*_NUMBER_OPERATIONS):
+        if isinstance(node, _BITWISE) or interval_of(node) is not None:
+            continue
+        for value in (_aggregated(node), node.args.get("expression")):
+            if isinstance(value, exp.Nullif) and isinstance(node, (exp.Mod, exp.IntDiv)):
+                value = value.this  # the divisor's own check for 0
+            if text_value(value):
+                text_as_number(value)
+    for node in nodes(*_IS_COMPARISONS, exp.NullSafeNEQ, exp.In, exp.Between, exp.Nullif, exp.Case):
+        first: Optional[exp.Expression] = node.this
+        if assigned(node):
+            if text_value(node.expression) and kind_of(first) in (*_NUMERIC_KINDS, "boolean"):
+                text_as_number(node.expression)
+            continue
+        if isinstance(node, exp.In):
+            others = [*node.expressions, *compared_set(node.args.get("query"))]
+        elif isinstance(node, exp.Between):
+            others = [node.args.get("low"), node.args.get("high")]
+        elif isinstance(node, exp.Case):
+            others = [branch.this for branch in node.args.get("ifs") or ()] if first is not None else []
+        else:
+            other = node.expression
+            others = compared_set(other.this) if isinstance(other, (exp.Any, exp.All)) else [other]
+        if text_value(first):
+            if any(numeric(other) for other in others):
+                text_as_number(first)
+        elif numeric(first):
+            for other in others:
+                if text_value(other):
+                    text_as_number(other)
+    for items, types in inserted():
+        for item, declared in zip(items, types):
+            if text_value(item) and _mysql_kind(declared) in (*_NUMERIC_KINDS, "boolean"):
+                text_as_number(item)
+    if number_texts:
+        issue(_text_as_number_note(number_texts))
+    if number_members:
+        issue(_member_as_number_note(number_members))
+
+    # A SELECT DISTINCT sorts by what it selects (PostgreSQL's 42P10), as converted: a
+    # quotient is selected at MySQL's scale, and sorted by its digits.
+    unlisted = [
+        name for query in nodes(exp.Select) if query.args.get("distinct") for name in _unselected_order(query)
+    ]
+    if unlisted:
+        issue(_distinct_order_note(list(dict.fromkeys(unlisted))))
 
     # REGEXP_LIKE's match type, after every pass above has read the REGEXP_LIKE as one of
     # MySQL's predicates.

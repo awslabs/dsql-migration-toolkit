@@ -53,6 +53,10 @@ Query Converter は、文をソースの方言 (Connect で選択した **MySQL*
 | 文字列の前の文字セット (`_utf8mb4'x'`、`N'x'`) | 取り除かれます。Aurora DSQL は UTF-8 で格納します。 | 対処は不要です。取り除くと値が変わる場合は要確認になります。 |
 | `COLLATE utf8mb4_bin`、`COLLATE utf8mb4_unicode_ci` | 取り除かれます。大文字と小文字を区別しない照合順序は要確認になります。 | 大文字と小文字を区別せずに比較または並べ替えるには、両辺に `LOWER()` を使います。 |
 | `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`。要確認。 | 結果を確認します。行の順序が重要な場合は、`ORDER BY` を加えます。 |
+| `GROUP BY` に含まれない、結合したテーブルの列。たとえば、`SELECT o.id, u.name ... GROUP BY o.id` の `u.name` | 要確認。Aurora DSQL が拒否します (`42803`)。 | その列を `GROUP BY` に加えるか、`MAX(...)` を使います。 |
+| 選択していない列で `ORDER BY` を行う `SELECT DISTINCT` | 要確認。Aurora DSQL が拒否します (`42P10`)。 | 選択した列で並べ替えるか、外側のクエリで並べ替えます。 |
+| Evaluation の後: 文字列の列に対する `CAST(s AS SIGNED)`、`CAST(s AS DECIMAL(10,2))` | MySQL と同じく、文字列の先頭にある数値を読む式になります。`'12abc'` は 12、`'abc'` は 0 です。 | 対処は不要です。`ENUM` または `SET` の列に対するキャストは要確認になります。 |
+| Evaluation の後: 日付の列に書き込む `'0000-00-00'` または存在しない日付 | 要確認。Aurora DSQL が拒否します (`22008`)。 | `NULL` または実在する日付を書きます。[MySQL のゼロの日付と無効な日付](06-limitations.md#mysql-のゼロの日付と無効な日付)を参照してください。 |
 | `MATCH ... AGAINST` | 要確認。Aurora DSQL には全文検索がありません。 | 検索をデータベースの外に移します。たとえば、Amazon OpenSearch Service を使います。 |
 | `CREATE PROCEDURE`、`CREATE FUNCTION`、`CREATE TRIGGER`、`CREATE EVENT` | 要確認。 | ルーチンやトリガーは、PL/pgSQL で書き直します。本体の文は、ここで 1 つずつ変換します。 |
 
@@ -102,6 +106,14 @@ MySQL では数値をそのまま条件として書けますが、Aurora DSQL �
 - **MySQL 5.7 ソースで、小数だけを条件にしたもの** は、Evaluation の後、要確認になります。MySQL 5.7 は小数を丸めるため、値が 0.4 のとき `WHERE v` は偽になります。MySQL 8.0 と Aurora DSQL は丸めません。
 
 Aurora DSQL は、連続した比較 (`x = y < z`) と、より大きな式の中にある `!` (`!x = y`) を拒否します。Query Converter は、括弧またはキャストを加えて、MySQL での意味を保ちます。Evaluation の後は、`x = y < z` は `CAST(x = y AS INT) < z` になります。Evaluation の前は、型が不明な値と比べている比較式が要確認になります。
+
+MySQL は文字列も数値として読み取りますが、Aurora DSQL は読み取りません。Evaluation の後は、文字列の列を数値として使っている箇所が要確認になります。たとえば、`name = 5`、`meta_value + 1`、`SUM(amount)` です。書き換えないと、文は失敗します (`42883`、`42804`、または `22P02`)。
+
+- **文字列を整数と比較する場合** は、数値を文字列として書きます (`name = '5'`)。
+- **文字列で計算する場合** は、`CAST(amount AS NUMERIC)` と書きます。数値ではない値が含まれる場合は、注記に示された `CASE` 式を使います。
+- **`ENUM` 列と `SET` 列** は、MySQL ではリスト内の位置を数値として持ちます。`status = 'paid'` のように、値そのものと比較してください。
+
+`points = '3'` のように、数値の列を引用符で囲んだ数値と比較する式は、そのまま実行できます。
 
 ### MySQL: ビット演算子とリテラル
 

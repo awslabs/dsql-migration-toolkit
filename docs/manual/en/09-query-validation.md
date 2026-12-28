@@ -64,6 +64,10 @@ The table lists common MySQL syntax and its Aurora DSQL form.
 | A character set before a string (`_utf8mb4'x'`, `N'x'`) | Left out. Aurora DSQL stores UTF-8. | Nothing. It is flagged where leaving it out would change the value. |
 | `COLLATE utf8mb4_bin`, `COLLATE utf8mb4_unicode_ci` | Left out. A case-insensitive collation is flagged. | For a case-insensitive comparison or order, use `LOWER()` on both sides. |
 | `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`, flagged | Check the result. Add an `ORDER BY` if the order of the rows matters. |
+| A column of a joined table that is outside the `GROUP BY`, such as `u.name` in `SELECT o.id, u.name ... GROUP BY o.id` | Flagged: Aurora DSQL refuses it (`42803`) | Add the column to the `GROUP BY`, or write `MAX(...)`. |
+| `SELECT DISTINCT` with an `ORDER BY` column that is not selected | Flagged: Aurora DSQL refuses it (`42P10`) | Sort by a selected column, or sort in an outer query. |
+| After Evaluation: `CAST(s AS SIGNED)`, `CAST(s AS DECIMAL(10,2))` of a text column | An expression that reads the number the text starts with, as MySQL does: `'12abc'` is 12, and `'abc'` is 0 | Nothing. For an `ENUM` or `SET` column, the cast is flagged. |
+| After Evaluation: `'0000-00-00'`, or a date that does not exist, written to a date column | Flagged: Aurora DSQL refuses it (`22008`) | Write `NULL` or a real date. See [Zero and invalid MySQL dates](06-limitations.md#zero-and-invalid-mysql-dates). |
 | `MATCH ... AGAINST` | Flagged. Aurora DSQL has no full-text search. | Move the search outside the database, for example to Amazon OpenSearch Service. |
 | `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE EVENT` | Flagged | Write a routine or a trigger again in PL/pgSQL. Convert the statements of its body here one by one. |
 
@@ -132,6 +136,18 @@ writes the test for you: `WHERE qty` becomes `WHERE qty <> 0`. The same applies 
 Aurora DSQL refuses a chain of comparisons (`x = y < z`) and a `!` inside a larger expression
 (`!x = y`). The converter keeps MySQL's meaning with parentheses or a cast. After Evaluation, `x = y < z`
 becomes `CAST(x = y AS INT) < z`. Before it, a comparison beside a value of unknown type is flagged.
+
+MySQL also reads text as a number, and Aurora DSQL does not. After Evaluation, the Query Converter flags
+each place where a text column is used as a number, such as `name = 5`, `meta_value + 1` and
+`SUM(amount)`. Without a change, the statement fails (`42883`, `42804` or `22P02`).
+
+- **To compare the text with a whole number**, write the number as text: `name = '5'`.
+- **To calculate with the text**, write `CAST(amount AS NUMERIC)`. If some values are not numbers, use the
+  `CASE` expression in the note.
+- **An `ENUM` or `SET` column** has a number of its own in MySQL: the position of the value in the list.
+  Compare the column with the value itself, such as `status = 'paid'`.
+
+A number column that is compared with a quoted number, such as `points = '3'`, runs unchanged.
 
 ### MySQL: bit operators and literals
 

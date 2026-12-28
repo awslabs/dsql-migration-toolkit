@@ -773,7 +773,7 @@ _VIEW_CONDITIONS = [
     ),
     (
         "select `t`.`n` AS `n`,(select count(0) from `shop`.`u` `u`) AS `pc` from `shop`.`t` `t` "
-        "group by `pc` having `pc`",
+        "group by `t`.`n`,`pc` having `pc`",
         'HAVING (SELECT COUNT(0) FROM "shop"."u" AS "u") <> 0',
     ),
     # A number the conversion writes as another call or as date arithmetic.

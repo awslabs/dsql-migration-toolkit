@@ -62,6 +62,10 @@ Aurora DSQL에 맞게 고쳐 씁니다.
 | 문자열 앞의 문자 집합(`_utf8mb4'x'`, `N'x'`) | 뺍니다. Aurora DSQL은 UTF-8로 저장합니다. | 없음. 빼면 값이 달라지는 경우에는 검토 대상입니다. |
 | `COLLATE utf8mb4_bin`, `COLLATE utf8mb4_unicode_ci` | 뺍니다. 대소문자 무시 collation은 검토 대상입니다. | 대소문자를 무시하고 비교하거나 정렬하려면 양쪽에 `LOWER()`를 쓰세요. |
 | `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`. 검토 대상입니다. | 결과를 확인하세요. 행의 순서가 중요하면 `ORDER BY`를 추가하세요. |
+| `GROUP BY`에 없는, 조인한 테이블의 컬럼. `SELECT o.id, u.name ... GROUP BY o.id`의 `u.name`이 그 예입니다. | 검토 대상입니다. Aurora DSQL이 거부합니다(`42803`). | 그 컬럼을 `GROUP BY`에 추가하거나 `MAX(...)`로 쓰세요. |
+| 선택하지 않은 컬럼으로 `ORDER BY`하는 `SELECT DISTINCT` | 검토 대상입니다. Aurora DSQL이 거부합니다(`42P10`). | 선택한 컬럼으로 정렬하거나 바깥 쿼리에서 정렬하세요. |
+| Evaluation 실행 후: 문자열 컬럼의 `CAST(s AS SIGNED)`, `CAST(s AS DECIMAL(10,2))` | MySQL처럼 문자열 앞부분의 숫자를 읽는 식이 됩니다. `'12abc'`는 12, `'abc'`는 0입니다. | 없음. `ENUM`이나 `SET` 컬럼의 캐스트는 검토 대상입니다. |
+| Evaluation 실행 후: 날짜 컬럼에 쓰는 `'0000-00-00'`이나 달력에 없는 날짜 | 검토 대상입니다. Aurora DSQL이 거부합니다(`22008`). | `NULL`이나 실제 날짜를 쓰세요. [MySQL의 0 날짜와 잘못된 날짜](06-limitations.md#mysql의-0-날짜와-잘못된-날짜)를 참고하세요. |
 | `MATCH ... AGAINST` | 검토 대상입니다. Aurora DSQL에는 전문 검색이 없습니다. | 검색을 데이터베이스 밖으로 옮기세요. 예를 들어 Amazon OpenSearch Service를 쓸 수 있습니다. |
 | `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE EVENT` | 검토 대상입니다. | 루틴과 트리거는 PL/pgSQL로 다시 작성하세요. 본문에 있는 SQL 문은 여기서 하나씩 변환할 수 있습니다. |
 
@@ -130,6 +134,18 @@ Aurora DSQL은 연달아 쓴 비교(`x = y < z`)와 더 큰 식 안에 있는 `!
 Converter는 괄호나 캐스트를 넣어 MySQL과 같은 의미를 유지합니다. Evaluation을 실행한 뒤라면
 `x = y < z`는 `CAST(x = y AS INT) < z`가 됩니다. Evaluation을 실행하기 전에는, 비교 결과를 타입을 모르는
 값과 함께 쓴 부분이 검토 대상이 됩니다.
+
+MySQL은 문자열도 숫자로 읽지만 Aurora DSQL은 그렇지 않습니다. Evaluation을 실행한 뒤에는 문자열 컬럼을
+숫자로 쓴 부분이 검토 대상이 됩니다. `name = 5`, `meta_value + 1`, `SUM(amount)`가 그 예입니다. 고치지
+않으면 SQL 문이 실패합니다(`42883`, `42804` 또는 `22P02`).
+
+- **문자열을 정수와 비교할 때**는 숫자를 문자열로 쓰세요. 예를 들면 `name = '5'`입니다.
+- **문자열로 계산할 때**는 `CAST(amount AS NUMERIC)`으로 쓰세요. 숫자가 아닌 값이 있으면 노트에 나온
+  `CASE` 식을 쓰세요.
+- **`ENUM`과 `SET` 컬럼**은 MySQL에서 목록 안의 순서를 숫자로 가집니다. `status = 'paid'`처럼 값 자체와
+  비교하세요.
+
+`points = '3'`처럼 숫자 컬럼을 따옴표로 감싼 숫자와 비교하는 식은 바꾸지 않아도 실행됩니다.
 
 ### MySQL: 비트 연산자와 리터럴
 

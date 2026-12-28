@@ -1053,7 +1053,7 @@ MySQL 소스라면 행을 적재한 뒤에도 그 기본값을 바꿀 수 있습
 
 | 소스의 설정 | 항목 | Aurora DSQL에서의 의미 |
 |---|---|---|
-| `ONLY_FULL_GROUP_BY`가 없는 `sql_mode` | `SQL_MODE` | `GROUP BY`로 값이 정해지지 않는 컬럼을 선택하는 뷰나 쿼리는 거부됩니다(`42803`). 뷰는 적용할 때 거부됩니다. |
+| `ONLY_FULL_GROUP_BY`가 없는 `sql_mode` | `SQL_MODE` | `GROUP BY`와 집계 함수 밖에서는 기본 키 전체가 `GROUP BY`에 있는 테이블의 컬럼만 쓸 수 있습니다. 다른 컬럼을 쓰는 뷰나 쿼리는 Aurora DSQL이 거부합니다(`42803`). 뷰는 적용할 때 거부됩니다. |
 | `ANSI_QUOTES`나 `PIPES_AS_CONCAT`이 있는 `sql_mode` | `SQL_MODE` | Query Converter에 붙여 넣는 SQL이 다른 뜻이 됩니다. |
 | `explicit_defaults_for_timestamp=OFF` | `EXPLICIT_DEFAULTS_FOR_TIMESTAMP` | MySQL은 `NOT NULL` `TIMESTAMP` 컬럼에 NULL을 쓰면 현재 시각을 저장합니다. Aurora DSQL은 그 쓰기를 거부합니다. 애플리케이션이 시각을 쓰게 하거나, `INSERT`에서 그 컬럼을 빼세요. |
 | 1보다 큰 `auto_increment_increment` | `AUTO_INCREMENT_STEP` | Aurora DSQL의 identity는 1씩 증가합니다. writer별 키 범위처럼 증가폭에 의존하는 로직은 애플리케이션으로 옮기세요. |
