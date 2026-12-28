@@ -600,6 +600,10 @@ UI에서 AI를 켜고 **Verify AI access**를 실행하세요. 모델이 지금 
 >    infrastructure"** (앱이 `cdc-stack` 삭제를 구동, ~15–25분). 앱이 이미 없으면 아래
 >    [앱 없이 CDC 인프라 제거하기](#앱-없이-cdc-인프라-제거하기)를 따르세요. `delete-stack`만 실행하면
 >    소스 시크릿이 남고, PostgreSQL 소스에는 WAL을 붙잡는 복제 슬롯도 남습니다.
+>
+>    **PostgreSQL 소스에서 Full load + CDC를 실행했다면** CDC 인프라를 배포하지 않았어도 앱이 떠 있는
+>    동안 **Start over**를 선택하세요. Full Load가 소스에 복제 슬롯을 만들었고, 대화 상자에서 슬롯과
+>    publication을 삭제할 수 있습니다. 앱이 이미 없으면 위 링크의 3단계로 삭제하세요.
 > 2. **app-stack** — `destroy`([가이드](DEPLOYMENT.ko.md#teardown)), 직접 하려면 `deploy/teardown.sh`(아래).
 > 3. **build-stack** — Option B(CodeBuild)를 썼을 때만 (아래).
 > 4. **플러그인 버킷 (있다면)** — 앱이 관리형 버킷을 직접 만들기 때문에 어떤 스택도 소유하지 않고,
@@ -623,8 +627,10 @@ UI에서 AI를 켜고 **Verify AI access**를 실행하세요. 모델이 지금 
 >
 >    CDC를 배포했다면 이 마이그레이션의 소스 시크릿이 남지 않았는지도 확인하세요
 >    (`aws secretsmanager list-secrets --filters Key=name,Values=mysql-dsql-migrator/cdc/ --query "SecretList[].Name" --region "$AWS_REGION"`).
->    PostgreSQL 소스라면 복제 슬롯과 publication도 남지 않아야 합니다([아래 3단계](#앱-없이-cdc-인프라-제거하기)의
->    조회문). 아직 쓰고 있는 다른 마이그레이션에는 그 마이그레이션의 것이 따로 있습니다.
+>
+>    PostgreSQL 소스에서 Full load + CDC를 실행했다면 CDC를 배포하지 않았어도 소스에 복제 슬롯과 publication이
+>    남지 않았는지 확인하세요([아래 3단계](#앱-없이-cdc-인프라-제거하기)의 조회문). 아직 쓰고 있는 다른
+>    마이그레이션에는 그 마이그레이션의 시크릿, 슬롯, publication이 따로 있습니다.
 
 직접 하려면 헬퍼 스크립트를 쓰세요(스택을 삭제하고 대기; 기본적으로 ECR repo 유지). 스택 이름을 지정해야 하며,
 리전에 그 이름의 스택이 없으면 아무것도 삭제하지 않고 그렇다고 알립니다. 스택을 이미 삭제했다면

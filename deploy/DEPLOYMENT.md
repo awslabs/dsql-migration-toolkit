@@ -401,6 +401,10 @@ Remove things in this order, so that nothing is left running and billing:
    still up: **Start over (at the bottom of the sidebar) → Delete all CDC infrastructure** (15–25 minutes for a MySQL source, 2–5 for
    PostgreSQL). If the app is already gone,
    [remove it by hand](REFERENCE.md#remove-the-cdc-infrastructure-without-the-app).
+
+   **PostgreSQL source with Full load + CDC:** if you never deployed the CDC infrastructure, still
+   choose **Start over** while the app is up. The Full Load created a replication slot, which keeps
+   WAL on the source. The dialog offers to drop the slot and the publication.
 2. **The app stack:**
 
    ```bash
@@ -592,7 +596,13 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 ### 5. Teardown
 
 Delete the CDC infrastructure first if you deployed it, **while the host is still running**:
-**Start over (at the bottom of the sidebar) → Delete all CDC infrastructure**. Then:
+**Start over (at the bottom of the sidebar) → Delete all CDC infrastructure**.
+
+**PostgreSQL source with Full load + CDC:** if you never deployed the CDC infrastructure, still
+choose **Start over** while the host is running. The Full Load created a replication slot, which
+keeps WAL on the source. The dialog offers to drop the slot and the publication.
+
+Then delete the stack:
 
 ```bash
 uv run dsql-migration-toolkit destroy --stack-name dsql-migration-toolkit-ec2

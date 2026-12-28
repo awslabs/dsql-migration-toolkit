@@ -655,6 +655,11 @@ account yet*, accept the agreement as above and verify again.
 >    [Remove the CDC infrastructure without the app](#remove-the-cdc-infrastructure-without-the-app)
 >    below: a `delete-stack` alone leaves the source secret and, on a PostgreSQL source, a
 >    replication slot that keeps WAL there.
+>
+>    **PostgreSQL source with Full load + CDC:** if you never deployed the CDC infrastructure,
+>    still choose **Start over** while the app is up. The Full Load created a replication slot
+>    on the source, and the dialog offers to drop the slot and the publication. If the app is
+>    already gone, drop them with step 3 of that section.
 > 2. **app-stack** — `destroy` ([the guide](DEPLOYMENT.md#teardown)), or by hand `deploy/teardown.sh` (below).
 > 3. **build-stack** — only if you used Option B (CodeBuild) (below).
 > 4. **Plugin bucket (if present)** — the app creates its managed bucket itself, so no
@@ -680,10 +685,12 @@ account yet*, accept the agreement as above and verify again.
 >    `aws acm delete-certificate --certificate-arn "<certificate ARN>" --region "$AWS_REGION"`
 >
 >    If you deployed CDC, also check that no source secret of this migration remains
->    (`aws secretsmanager list-secrets --filters Key=name,Values=mysql-dsql-migrator/cdc/ --query "SecretList[].Name" --region "$AWS_REGION"`)
->    and, on a PostgreSQL source, no replication slot or publication (the queries in
+>    (`aws secretsmanager list-secrets --filters Key=name,Values=mysql-dsql-migrator/cdc/ --query "SecretList[].Name" --region "$AWS_REGION"`).
+>
+>    If you ran Full load + CDC from a PostgreSQL source, also check that no replication slot or
+>    publication remains there, even if you never deployed CDC (the queries in
 >    [step 3 below](#remove-the-cdc-infrastructure-without-the-app)). Another migration that is
->    still in use has its own.
+>    still in use has its own secret, slot and publication.
 
 By hand, use the helper script (deletes the stack and waits; keeps the ECR repo by
 default). It needs the stack's name, and when no stack in the Region has that name it

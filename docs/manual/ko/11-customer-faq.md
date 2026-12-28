@@ -688,6 +688,10 @@ CDC 인프라를 먼저 삭제하고, 그다음 앱을, 마지막으로 S3 버�
    **Delete all CDC infrastructure**를 선택합니다. CDC 소스 시크릿도 함께 삭제되고, PostgreSQL이라면 복제
    슬롯과 publication도 삭제됩니다.
 
+   **PostgreSQL 소스에서 Full load + CDC를 실행했다면** CDC 인프라를 배포하지 않았어도 앱이 실행 중일 때
+   **Start over**를 선택하세요. Full Load가 소스에 복제 슬롯을 만들었고, 이 슬롯은 소스에 WAL을 계속 쌓습니다.
+   대화 상자에서 슬롯과 publication을 삭제할 수 있습니다.
+
    복제 슬롯을 삭제하지 못하면 그 시크릿은 남겨 둡니다. 슬롯을 직접 삭제할 때 그 자격증명이 필요하기
    때문입니다.
 

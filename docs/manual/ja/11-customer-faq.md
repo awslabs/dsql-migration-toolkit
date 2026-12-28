@@ -556,6 +556,8 @@ CDC で使う正確なアクションは、[`deploy/cloudformation.yaml`](../../
 
 1. **CDC インフラを削除します。** デプロイした場合だけ、アプリがまだ動いている間に行います。サイドバーの一番下にある **Start over** → **Delete all CDC infrastructure** の順に選択してください。CDC のソースシークレットも削除されます。PostgreSQL では、レプリケーションスロットと publication も削除されます。
 
+   **PostgreSQL ソースで Full load + CDC を実行した場合:** CDC インフラをデプロイしていなくても、アプリが動いている間に **Start over** を選択してください。Full Load がソースにレプリケーションスロットを作成しており、このスロットはソースに WAL を保持し続けます。ダイアログで、スロットと publication を削除できます。
+
    レプリケーションスロットを削除できなかった場合、シークレットは残ります。スロットを自分で削除するときに、その認証情報が必要になるためです。
 
    この削除が失敗し、CloudFormation コンソールでスタックを削除した場合、シークレットとスロットは残ります。アプリには *CDC cleanup is not finished* と表示されます。そこで **Finish cleanup** を選択してください。

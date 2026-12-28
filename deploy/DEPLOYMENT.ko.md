@@ -384,6 +384,10 @@ AI 어시스트는 내 AWS 자격증명으로 Amazon Bedrock에서만 동작합�
 1. **CDC 인프라**(배포했다면). 비용이 가장 큽니다. 앱이 떠 있는 동안 **Start over(사이드바 맨 아래) → Delete all
    CDC infrastructure**로 삭제하세요(MySQL 소스는 15–25분, PostgreSQL은 2–5분). 앱이 이미
    없다면 [직접 제거하세요](REFERENCE.ko.md#앱-없이-cdc-인프라-제거하기).
+
+   **PostgreSQL 소스에서 Full load + CDC를 실행했다면** CDC 인프라를 배포하지 않았어도 앱이 떠 있는 동안
+   **Start over**를 선택하세요. Full Load가 소스에 복제 슬롯을 만들었고, 이 슬롯은 소스에 WAL을 계속 쌓습니다.
+   대화 상자에서 슬롯과 publication을 삭제할 수 있습니다.
 2. **앱 스택:**
 
    ```bash
@@ -564,7 +568,13 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 ### 5. Teardown
 
 CDC 인프라를 배포했다면 **호스트가 실행 중일 때** 먼저 삭제하세요: **Start over(사이드바 맨 아래) → Delete all
-CDC infrastructure**. 그런 다음:
+CDC infrastructure**.
+
+**PostgreSQL 소스에서 Full load + CDC를 실행했다면** CDC 인프라를 배포하지 않았어도 호스트가 실행 중일 때
+**Start over**를 선택하세요. Full Load가 소스에 복제 슬롯을 만들었고, 이 슬롯은 소스에 WAL을 계속 쌓습니다. 대화
+상자에서 슬롯과 publication을 삭제할 수 있습니다.
+
+그런 다음 스택을 삭제하세요:
 
 ```bash
 uv run dsql-migration-toolkit destroy --stack-name dsql-migration-toolkit-ec2

@@ -2595,6 +2595,12 @@ def destroy(
     if certificate:
         ask.say(f"  - the certificate {certificate}")
     ask.say("  - the Aurora DSQL cluster and all data in it, and the source database")
+    # The Full Load makes the slot, so the check for CDC infrastructure above misses it.
+    ask.say(
+        "  - on a PostgreSQL source, the replication slot of a Full load + CDC run that Start "
+        "over did not drop (it keeps WAL there; while the app is up, Start over offers to "
+        "drop it)"
+    )
     ask.say("A Full Load or Validation running in the app stops.")
     if not yes and ask.type_name(f"Type the stack name ({name}) to delete it:") != name:
         raise Declined("Declined: nothing was deleted.")

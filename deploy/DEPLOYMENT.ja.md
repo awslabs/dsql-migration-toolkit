@@ -390,6 +390,10 @@ AI アシストは、ご自身の AWS 認証情報を使って Amazon Bedrock �
    Delete all CDC infrastructure** で削除します
    (MySQL ソースは 15–25 分、PostgreSQL は 2–5 分)。アプリがすでにない場合は、
    [手動で削除してください](REFERENCE.ja.md#アプリなしで-cdc-インフラを削除する)。
+
+   **PostgreSQL ソースで Full load + CDC を実行した場合:** CDC インフラをデプロイしていなくても、アプリが
+   動いている間に **Start over** を選択してください。Full Load がソースにレプリケーションスロットを作成しており、
+   このスロットはソースに WAL を保持し続けます。ダイアログで、スロットと publication を削除できます。
 2. **アプリのスタック:**
 
    ```bash
@@ -575,7 +579,13 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 ### 5. Teardown
 
 CDC インフラをデプロイした場合は、**ホストが動いている間に**先に削除します: **Start over (サイドバーの一番下) → Delete all
-CDC infrastructure**。その後:
+CDC infrastructure**。
+
+**PostgreSQL ソースで Full load + CDC を実行した場合:** CDC インフラをデプロイしていなくても、ホストが動いている
+間に **Start over** を選択してください。Full Load がソースにレプリケーションスロットを作成しており、このスロットは
+ソースに WAL を保持し続けます。ダイアログで、スロットと publication を削除できます。
+
+その後、スタックを削除します:
 
 ```bash
 uv run dsql-migration-toolkit destroy --stack-name dsql-migration-toolkit-ec2

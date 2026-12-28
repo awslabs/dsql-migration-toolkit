@@ -729,6 +729,10 @@ hand. If you only want to repeat the migration on the same deployment, see
    Choose **Start over** (at the bottom of the sidebar) → **Delete all CDC infrastructure**. This also deletes the
    CDC source secret and, on PostgreSQL, the replication slot and the publication.
 
+   **PostgreSQL source with Full load + CDC:** if you never deployed the CDC infrastructure, still
+   choose **Start over** while the app is running. The Full Load created a replication slot, which
+   keeps WAL on the source. The dialog offers to drop the slot and the publication.
+
    If it cannot drop the replication slot, it keeps that secret, because you need those
    credentials to drop the slot yourself.
 

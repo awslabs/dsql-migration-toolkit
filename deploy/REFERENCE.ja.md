@@ -651,6 +651,11 @@ yet* で拒否された場合は、上記のとおり契約を承諾してから
 >    [アプリなしで CDC インフラを削除する](#アプリなしで-cdc-インフラを削除する) に従ってください。
 >    `delete-stack` だけでは、ソースシークレットが残ります。PostgreSQL ソースでは、WAL を保持し続ける
 >    レプリケーションスロットも残ります。
+>
+>    **PostgreSQL ソースで Full load + CDC を実行した場合:** CDC インフラをデプロイしていなくても、
+>    アプリが起動している間に **Start over** を選択してください。Full Load がソースに
+>    レプリケーションスロットを作成しており、ダイアログでスロットと publication を削除できます。
+>    アプリがすでにない場合は、上のリンク先の手順 3 で削除してください。
 > 2. **app-stack** — `destroy`（[ガイド](DEPLOYMENT.ja.md#teardown)）、手動の場合は `deploy/teardown.sh`（下記）。
 > 3. **build-stack** — Option B（CodeBuild）を使用した場合のみ（下記）。
 > 4. **プラグインバケット（ある場合）** — アプリが管理バケットを自ら作成するため、どのスタックも
@@ -678,9 +683,11 @@ yet* で拒否された場合は、上記のとおり契約を承諾してから
 >
 >    CDC をデプロイした場合は、この移行のソースシークレットが残っていないことも確認してください
 >    （`aws secretsmanager list-secrets --filters Key=name,Values=mysql-dsql-migrator/cdc/ --query "SecretList[].Name" --region "$AWS_REGION"`）。
->    PostgreSQL ソースでは、レプリケーションスロットと publication も残っていないことを確認します
+>
+>    PostgreSQL ソースで Full load + CDC を実行した場合は、CDC をデプロイしていなくても、ソースに
+>    レプリケーションスロットと publication が残っていないことを確認してください
 >    （[下の手順 3](#アプリなしで-cdc-インフラを削除する) のクエリ）。まだ使用中の別の移行には、その移行の
->    ものがあります。
+>    シークレット、スロット、publication があります。
 
 手動の場合は、ヘルパースクリプトを使用します（スタックを削除して待機します。デフォルトでは ECR
 リポジトリを保持します）。スタック名の指定が必要で、リージョンにその名前のスタックがなければ

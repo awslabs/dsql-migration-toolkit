@@ -1968,6 +1968,8 @@ def test_destroy_shows_what_goes_and_stays_then_deletes_that_stack_only(aws: Fak
     assert "Deleted (1 resources)" in deleted and "Cluster (AWS::ECS::Cluster)" in deleted
     assert "Gone" not in deleted
     assert f"plugins-{ME}-{REGION}-an" in kept and CERT in kept and "all data in it" in kept
+    # The Full Load makes the slot, also when no CDC infrastructure was ever deployed.
+    assert "PostgreSQL" in kept and "replication slot" in kept and "Start over" in kept
     assert [kw for _, op, kw in aws.calls if op == "delete_stack"] == [
         {"StackName": stack["StackId"]}]
     assert not {"delete_certificate", "delete_bucket", "delete_object"} & set(aws.names())

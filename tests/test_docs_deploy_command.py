@@ -155,3 +155,32 @@ def test_an_ai_agent_is_told_to_run_the_dry_run_first(name: str) -> None:
     # In place of a prompt that had the agent run the AWS CLI itself: the command checks who
     # owns its bucket on every call (tests/test_app_deploy.py).
     assert "```text" not in text, name
+
+
+@pytest.mark.parametrize("ext,slot,cut", [
+    ("", "replication slot", "If you deployed CDC"),
+    (".ko", "복제 슬롯", "CDC를 배포했다면"),
+    (".ja", "レプリケーションスロット", "CDC をデプロイした場合は"),
+], ids=["en", "ko", "ja"])
+def test_every_teardown_names_the_slot_of_a_full_load_without_cdc_infrastructure(
+        ext: str, slot: str, cut: str) -> None:
+    """The Full Load of a Full load + CDC run creates the slot; it holds WAL on the source."""
+    guide = (_ROOT / f"deploy/DEPLOYMENT{ext}.md").read_text(encoding="utf-8")
+    reference = (_ROOT / f"deploy/REFERENCE{ext}.md").read_text(encoding="utf-8")
+    faq = (_ROOT / f"docs/manual/{ext[1:] or 'en'}/11-customer-faq.md").read_text(
+        encoding="utf-8")
+    fargate, host = guide.split("### Teardown\n")[1].split("### 5. Teardown\n")
+    by_hand = reference[reference.index("cdc-stack"):]
+    steps = {
+        "Fargate guide": fargate.split("\n2. ")[0],
+        "EC2 guide": host.split("```")[0],
+        "reference": by_hand[by_hand.index("> 1. "):].split("\n> 2. ")[0],
+        "FAQ": faq.split("**Q31.")[1].split("\n2. ")[0],
+    }
+    for name, step in steps.items():
+        (line,) = [p for p in re.split(r"\n[> ]*\n", step)
+                   if "PostgreSQL" in p and "Full load + CDC" in p] or [""]
+        assert slot in line and "Start over" in line, name
+    # The last check covers a source whose CDC infrastructure was never deployed.
+    check = next(p for p in re.split(r"\n>\n", reference) if "list-secrets" in p)
+    assert cut in check and slot not in check
