@@ -29,6 +29,8 @@ WORK, N, BROKEN = sys.argv[1], int(sys.argv[2]), "--broken" in sys.argv[3:]
 os.environ.update(
     {
         "NICEGUI_USER_SIMULATION": "true",
+        # As the container sets it: the load balancer's health check names the task's address.
+        "DSQL_MIGRATOR_APP_HOST": "0.0.0.0",
         "DSQL_MIGRATOR_JOB_STATE_PATH": f"{WORK}/job_state.sqlite",
         "DSQL_MIGRATOR_SESSION_STATE_PATH": f"{WORK}/session_state.sqlite",
         "DSQL_MIGRATOR_ACTIVITY_LOG_PATH": f"{WORK}/activity.log",

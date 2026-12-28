@@ -21,6 +21,7 @@ the process ends (Property 7 / Requirement 9.2).
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 from collections.abc import Callable
@@ -1475,6 +1476,36 @@ def _build_overlay_ledger(config, s3_cls, sqlite_cls):
         )
     return sqlite_cls(config.session_state_path)
 
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def restrict_allowed_hosts(app: object, config: AppConfig) -> None:
+    """Refuse a request for another host name while the tool listens on this machine only.
+
+    A web page can re-point its own DNS name to 127.0.0.1 (DNS rebinding): the browser then
+    treats the tool as part of that page, which can read the prefilled Connect form and use
+    the tool. Its requests still name that page's host. Only for a loopback address: behind a
+    load balancer the health check names the task's IP address, which is not known here.
+    """
+    if not _is_loopback(config.app_host):
+        return
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+    # Starlette cuts the Host header at its first colon, so "[::1]:8080" is compared as "[".
+    # That is always an address, which no page can re-point.
+    own = "[" if ":" in config.app_host else config.app_host
+    app.add_middleware(  # type: ignore[attr-defined]
+        TrustedHostMiddleware,
+        allowed_hosts=["localhost", "127.0.0.1", own, *config.allowed_hosts],
+    )
+
+
 def main() -> None:
     """Configure and launch the NiceGUI application."""
     import secrets as _secrets
@@ -1655,6 +1686,7 @@ def main() -> None:
             client, lambda: build_page(config, session_id, connect_defaults)
         )
 
+    restrict_allowed_hosts(app, config)
     ui.run(
         host=config.app_host,
         port=config.app_port,

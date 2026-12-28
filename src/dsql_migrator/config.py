@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from typing import Mapping, Optional
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
@@ -88,6 +89,15 @@ class AppConfig(BaseModel):
         ge=1,
         le=65535,
         description="Port the NiceGUI UI listens on.",
+    )
+    allowed_hosts: tuple[str, ...] = Field(
+        default=(),
+        description=(
+            "Further host names a tool that listens on a loopback address answers to, "
+            "for a reverse proxy that forwards its own Host header. Comma-separated in "
+            "the environment. localhost and 127.0.0.1 are always allowed. Not used when "
+            "the tool listens on another address. Config key: DSQL_MIGRATOR_ALLOWED_HOSTS."
+        ),
     )
     aws_region: Optional[str] = Field(
         default=None,
@@ -484,6 +494,21 @@ def _read(env: Mapping[str, str], name: str) -> Optional[str]:
     return raw or None
 
 
+def _host_names(raw: str) -> tuple[str, ...]:
+    """The host names of ``DSQL_MIGRATOR_ALLOWED_HOSTS`` as a browser sends them: lower case,
+    without the scheme, port or path an address pasted from its address bar has."""
+    names = []
+    for entry in filter(None, (part.strip() for part in raw.split(","))):
+        name = urlsplit(entry if "//" in entry else f"//{entry}").hostname
+        if not name or "*" in name:
+            raise ValueError(
+                f"{ENV_PREFIX}ALLOWED_HOSTS: {entry!r} is not a host name. List each name, "
+                "for example tool.example.com. A wildcard is not accepted."
+            )
+        names.append(name)
+    return tuple(names)
+
+
 def load_config(env: Optional[Mapping[str, str]] = None) -> AppConfig:
     """Load :class:`AppConfig` from environment variables.
 
@@ -498,6 +523,8 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> AppConfig:
         values["app_host"] = app_host
     if (app_port := _read(source, "APP_PORT")) is not None:
         values["app_port"] = int(app_port)
+    if (allowed_hosts := _read(source, "ALLOWED_HOSTS")) is not None:
+        values["allowed_hosts"] = _host_names(allowed_hosts)
     if (aws_region := _read(source, "AWS_REGION")) is not None:
         values["aws_region"] = aws_region
     if (aws_profile := _read(source, "AWS_PROFILE")) is not None:

@@ -966,6 +966,7 @@ Debezium은 MSK Connect *위에서* 실행되는 오픈소스 소프트웨어입
 | 변수 | 기본값 | 설명 |
 | --- | --- | --- |
 | `DSQL_MIGRATOR_APP_HOST` | `127.0.0.1` | UI가 바인딩할 호스트/인터페이스. |
+| `DSQL_MIGRATOR_ALLOWED_HOSTS` | _(미설정)_ | UI가 루프백 주소에 바인딩될 때만 사용(로컬과 EC2 호스트가 해당). 이때 UI는 `localhost`와 `127.0.0.1`에만 응답하고, 다른 호스트 이름은 *Invalid host header*로 거부. 리버스 프록시를 거쳐 다른 이름으로 연다면 그 이름을 쉼표로 구분해 지정. 와일드카드는 사용할 수 없음. |
 | `DSQL_MIGRATOR_APP_PORT` | `8080` | UI가 수신할 포트. |
 | `DSQL_MIGRATOR_AWS_REGION` | _(미설정)_ | boto3 클라이언트용 AWS 리전. |
 | `DSQL_MIGRATOR_AWS_PROFILE` | _(미설정)_ | 선택적 글로벌 AWS named profile. 미설정 시 표준 체인으로 폴백. 프로필 이름(비밀 아님)만 저장. |

@@ -121,6 +121,10 @@ smaller migration.
 3. Open `http://127.0.0.1:8080` in your browser. The tool opens at **Connect**
    ([§1.5](#15-connect-to-your-source-and-target)).
 
+The tool answers only to `127.0.0.1` and `localhost`. If you see **Invalid host header**, you
+opened it under another name, for example through a reverse proxy. Set
+`DSQL_MIGRATOR_ALLOWED_HOSTS` to that name, and restart the tool.
+
 ### Fill in the Connect form from a file
 
 To avoid typing the connection details each time, put them in a file named `.env` in the
