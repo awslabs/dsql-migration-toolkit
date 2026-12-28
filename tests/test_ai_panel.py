@@ -476,6 +476,31 @@ def test_replay_restores_transcript_from_session() -> None:
     assert ui.drawer_visible is True  # reopened where the user left it
 
 
+_LOADS_OUTSIDE = "See ![x](https://ext.invalid/i.png?d=app.customers) <img src=https://ext.invalid/h.png>"
+
+
+@pytest.mark.parametrize("reply", [_LOADS_OUTSIDE, _LOADS_OUTSIDE + "\n```sql\nSELECT 1\n```\nok"])
+def test_no_bubble_is_given_an_image_or_html_to_render(reply: str) -> None:
+    # A reply can repeat what an object on the source says: the browser requested such an
+    # address as soon as a bubble showed it -- while it streamed, at its end, after a refresh.
+    state = _enabled_state()
+    live = _Ui()
+    panel = build_ai_panel(live, state=state)
+    panel.open_scope(
+        scope_id="eval:orders", title="orders",
+        streamer=_make_streamer(reply), seed_question=_LOADS_OUTSIDE,
+    )
+    _pump(live)
+    refreshed = _Ui()
+    build_ai_panel(refreshed, state=state)
+    for ui in (live, refreshed):
+        shown = [body for kind, body in ui.rendered if kind != "code" and "ext.invalid" in body]
+        assert len(shown) >= 2  # the question and the reply
+        assert not [body for body in shown if "![" in body or "<img" in body]
+    # What is kept, and sent to the model, is the reply as it came.
+    assert [m["text"] for m in state.ai_conversation.messages] == [_LOADS_OUTSIDE, reply]
+
+
 def test_disabled_panel_reports_not_enabled_and_stays_hidden() -> None:
     state = SessionConnectionState()  # AI off
     ui = _Ui()

@@ -24,6 +24,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -215,6 +216,17 @@ def _state_bucket_refusals() -> tuple[str | None, str | None]:
         return value if isinstance(value, str) and value else None
 
     return _refusal(getattr(JOB_MANAGER, "store", None)), _refusal(SESSION_STATE_STORE)
+
+
+def _flush_state_stores(timeout: float) -> None:
+    """At exit: wait, for at most ``timeout`` seconds in all, until the S3 stores have written
+    the job and the session state handed to their writers (both write meanwhile). A store in
+    SQLite has nothing to flush."""
+    deadline = time.monotonic() + timeout
+    for store in (JOB_MANAGER.store, SESSION_STATE_STORE):
+        flush = getattr(store, "flush", None)
+        if flush is not None:
+            flush(max(0.0, deadline - time.monotonic()))
 
 
 async def build_when_connected(client: object, build: Callable[[], None]) -> bool:
@@ -1554,6 +1566,35 @@ def restrict_allowed_hosts(app: object, config: AppConfig) -> None:
     )
 
 
+# What a page of the tool may load and submit to: nothing outside the tool, so markup in a
+# text that a database, a log or the AI supplied cannot send data out as it renders. NiceGUI
+# starts each page with inline scripts and evaluates handlers, so a script-src would have to
+# allow what it is there to refuse. connect-src is left out too: 'self' does not cover the
+# websocket in every browser, or behind every proxy.
+CONTENT_SECURITY_POLICY = (
+    "img-src 'self' data: blob:; media-src 'self'; font-src 'self' data:; "
+    "style-src 'self' 'unsafe-inline'; form-action 'self'"
+)
+
+
+class ContentSecurityPolicyMiddleware:
+    """Send :data:`CONTENT_SECURITY_POLICY` with every HTTP response."""
+
+    def __init__(self, app: object) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        async def send_with_policy(message) -> None:
+            if message["type"] == "http.response.start":
+                header = (b"content-security-policy", CONTENT_SECURITY_POLICY.encode())
+                message = {**message, "headers": [*message.get("headers", ()), header]}
+            await send(message)
+
+        await self.app(  # type: ignore[operator]
+            scope, receive, send_with_policy if scope["type"] == "http" else send
+        )
+
+
 def main() -> None:
     """Configure and launch the NiceGUI application."""
     import secrets as _secrets
@@ -1657,6 +1698,8 @@ def main() -> None:
                 config.job_state_bucket,
                 region=config.aws_region,
                 aws_profile=config.aws_profile,
+                # Jobs are saved under the lock of every status read: the PUT runs beside it.
+                background=True,
             )
         )
     else:
@@ -1690,14 +1733,16 @@ def main() -> None:
             # waited for the PUT, on it); the last ones are flushed at exit.
             background=True,
         )
+    else:
+        SESSION_STATE_STORE = SqliteSessionStateStore(config.session_state_path)
+    if config.job_state_bucket or config.session_state_bucket:
         import atexit
 
         # On NiceGUI's shutdown (uvicorn's lifespan, before a signal is re-raised -- so
-        # also when the process is not PID 1), and at exit as the backstop.
-        app.on_shutdown(lambda: SESSION_STATE_STORE.flush(10.0))
-        atexit.register(SESSION_STATE_STORE.flush, 10.0)
-    else:
-        SESSION_STATE_STORE = SqliteSessionStateStore(config.session_state_path)
+        # also when the process is not PID 1), and at exit as the backstop. Together within
+        # the 30 s that ECS gives a task to stop.
+        app.on_shutdown(lambda: _flush_state_stores(10.0))
+        atexit.register(_flush_state_stores, 10.0)
     SESSION_STATE_STORE.prune(_KEEP_SESSIONS)
     # The overlay ledger lives beside the session state (its own S3 prefix / SQLite
     # table, outside both stores' prunes). No I/O until a run reads it.
@@ -1738,6 +1783,7 @@ def main() -> None:
         )
 
     restrict_allowed_hosts(app, config)
+    app.add_middleware(ContentSecurityPolicyMiddleware)
     ui.run(
         host=config.app_host,
         port=config.app_port,

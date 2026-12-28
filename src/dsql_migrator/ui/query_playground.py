@@ -66,7 +66,13 @@ from dsql_migrator.core.query_playground import (
 )
 from dsql_migrator.core.target_connection import DsqlConnector
 from dsql_migrator.ui.ai_assist import AI_OFF, ai_availability, ai_is_usable
-from dsql_migrator.ui.design import badge_classes, render_notice, section_header
+from dsql_migrator.ui.design import (
+    badge_classes,
+    fenced_code,
+    render_code,
+    render_notice,
+    section_header,
+)
 from dsql_migrator.ui.session import SessionStore
 
 # ---------------------------------------------------------------------------
@@ -374,12 +380,12 @@ def _pretty_sql(sql: str) -> str:
 
 def _sql_block(sql: str) -> str:
     """Wrap SQL in a fenced ```sql block (pretty-printed) for the chat markdown."""
-    return f"```sql\n{_pretty_sql(sql)}\n```"
+    return fenced_code(_pretty_sql(sql), "sql")
 
 
 def _plan_block(plan: Optional[str]) -> str:
     """Wrap an EXPLAIN plan in a plain fenced block, trimmed for the chat."""
-    return f"```\n{(plan or '').strip()[:2000]}\n```"
+    return fenced_code((plan or "").strip()[:2000])
 
 
 def _build_retest_turn(
@@ -1766,7 +1772,7 @@ def _render_sql_card(ui: object, title: str, sql: str) -> None:
             "items-center gap-2 w-full px-3 py-2 border-b border-gray-200 bg-gray-50"
         ):
             ui.label(title).classes("text-xs font-semibold text-gray-700")  # type: ignore[attr-defined]
-        ui.code(sql, language="sql").classes(  # type: ignore[attr-defined]
+        render_code(ui, sql, language="sql").classes(
             "qp-sql w-full text-xs"
         )
 
@@ -1858,7 +1864,7 @@ def _render_plan_card(ui: object, probe: ExecutionProbe) -> None:
         ):
             ui.icon("account_tree", color="primary").classes("text-base")  # type: ignore[attr-defined]
             ui.label(title).classes("text-xs font-semibold text-gray-700")  # type: ignore[attr-defined]
-        ui.code(probe.plan, language="text").classes(  # type: ignore[attr-defined]
+        render_code(ui, probe.plan, language="text").classes(
             "qp-plan w-full text-xs"
         )
 

@@ -57,6 +57,7 @@ from dsql_migrator.core.s3_ownership import (
     session_caller_account,
 )
 from dsql_migrator.core.s3_provision import state_bucket
+from dsql_migrator.core.state_writer import StateWriter
 
 
 class SessionSnapshot(BaseModel):
@@ -562,8 +563,9 @@ class S3SessionStateStore:
     serializes and uploads it. The UI saved on its event loop on every navigation and AI
     turn, re-serializing the whole Evaluation result and waiting for the PUT each time,
     which stalled every session's page. Saves of one session coalesce (only the newest
-    is written); :meth:`load` reads a pending one; :meth:`delete` and :meth:`prune` wait
-    for the writer first, so a Start over is never undone by a late upload.
+    is written); a failed one is tried again; :meth:`load` reads a pending one;
+    :meth:`delete` and :meth:`prune` wait for the writer first, so a Start over is never
+    undone by a late upload.
 
     **Bucket ownership (fail closed).** The bucket's name is derived (the app template sets
     it to the managed plugin bucket's), so another account can own a bucket by that name.
@@ -610,26 +612,25 @@ class S3SessionStateStore:
         # refusal, see _log_refusal).
         self._recorded: set[str] = set()
         self._ensured = False
-        self._background = background
-        # session id -> its newest snapshot not yet uploaded, and the one being uploaded.
-        self._pending: dict[str, SessionSnapshot] = {}
-        self._inflight: Optional[tuple[str, SessionSnapshot]] = None
-        self._writer_cv = threading.Condition()
-        self._writer: Optional[threading.Thread] = None
+        self._writer: Optional[StateWriter[SessionSnapshot]] = (
+            StateWriter(
+                lambda _session_id, snapshot: self._upload(snapshot),
+                name="session-snapshot-writer",
+            )
+            if background
+            else None
+        )
 
     # -- internals --------------------------------------------------------- #
     def _s3(self):
         """Return the boto3 S3 client, building it lazily (benign build race)."""
         client = self._client
         if client is None:
-            # Build through the shared session factory so this S3 client shares the
-            # one credential context (profile-or-default chain) as every other AWS
-            # client in the tool, instead of re-implementing that selection here.
-            from dsql_migrator.core.aws_session import build_session
+            # Built on the shared session factory, so this S3 client shares the one
+            # credential context (profile-or-default chain) of every AWS client in the tool.
+            from dsql_migrator.core.aws_session import build_state_s3_client
 
-            client = build_session(self._aws_profile).client(
-                "s3", region_name=self._region
-            )
+            client = build_state_s3_client(self._aws_profile, self._region)
             self._client = client
         return client
 
@@ -729,19 +730,15 @@ class S3SessionStateStore:
 
     # -- SessionStateStore protocol --------------------------------------- #
     def save(self, snapshot: SessionSnapshot) -> None:
-        if not self._background:
+        if self._writer is None:
             self._upload(snapshot)
-            return
-        with self._writer_cv:
-            self._pending[snapshot.session_id] = snapshot
-            if self._writer is None or not self._writer.is_alive():
-                self._writer = threading.Thread(
-                    target=self._drain, name="session-snapshot-writer", daemon=True
-                )
-                self._writer.start()
-            self._writer_cv.notify_all()
+        else:
+            self._writer.put(snapshot.session_id, snapshot)
 
-    def _upload(self, snapshot: SessionSnapshot) -> None:
+    def _upload(self, snapshot: SessionSnapshot) -> bool:
+        """Write ``snapshot``; ``False`` when the background writer should try it again. A
+        refused bucket is not tried again: the next save checks it first."""
+        payload: Optional[str] = None
         try:
             # Serialize INSIDE the guard: SessionSnapshot has no validate_assignment,
             # so a caller that set a field post-construction could (in theory) make
@@ -756,63 +753,36 @@ class S3SessionStateStore:
                 ContentType="application/json",
             )
         except Exception as exc:  # noqa: BLE001 - best-effort; must never break the UI
-            if not self._log_refusal(
+            if self._log_refusal(
                 f"Could not persist session {snapshot.session_id} to "
                 f"s3://{self._bucket_name()}",
                 exc,
             ):
-                _LOGGER.warning(
-                    "Could not persist session %s to s3://%s (resume may not work "
-                    "after a restart)",
-                    snapshot.session_id,
-                    self._bucket_name(),
-                    exc_info=True,
-                )
-
-    def _drain(self) -> None:
-        """The writer thread: upload each session's newest pending snapshot, in turn."""
-        while True:
-            with self._writer_cv:
-                while not self._pending:
-                    self._writer_cv.wait()
-                session_id = next(iter(self._pending))
-                snapshot = self._pending.pop(session_id)
-                self._inflight = (session_id, snapshot)
-            try:
-                self._upload(snapshot)
-            finally:
-                with self._writer_cv:
-                    self._inflight = None
-                    self._writer_cv.notify_all()
+                return True
+            _LOGGER.warning(
+                "Could not persist session %s to s3://%s (resume may not work "
+                "after a restart)",
+                snapshot.session_id,
+                self._bucket_name(),
+                exc_info=True,
+            )
+            return payload is None  # one that cannot be serialized never can
+        return True
 
     def flush(self, timeout: Optional[float] = None) -> bool:
         """Wait until every pending snapshot is uploaded; ``False`` on timeout -- logged with
         the sessions still unwritten (at exit they are lost, and nothing else says why a
         resumed session came back older)."""
-        with self._writer_cv:
-            done = self._writer_cv.wait_for(
-                lambda: not self._pending and self._inflight is None, timeout=timeout
-            )
-            unwritten = sorted(
-                {*self._pending, *([self._inflight[0]] if self._inflight is not None else [])}
-            )
-        if not done:
+        unwritten = self._writer.wait(timeout) if self._writer is not None else []
+        if unwritten:
             _LOGGER.warning(
                 "Session snapshots not uploaded to s3://%s within %ss: %s",
                 self._bucket_name(), timeout, ", ".join(unwritten),
             )
-        return done
-
-    def _unwritten(self, session_id: str) -> Optional[SessionSnapshot]:
-        """A snapshot of ``session_id`` saved but not uploaded yet (newest first)."""
-        with self._writer_cv:
-            pending = self._pending.get(session_id)
-            if pending is None and self._inflight is not None and self._inflight[0] == session_id:
-                pending = self._inflight[1]
-        return pending
+        return not unwritten
 
     def load(self, session_id: str) -> Optional[SessionSnapshot]:
-        unwritten = self._unwritten(session_id) if self._background else None
+        unwritten = self._writer.unwritten(session_id) if self._writer is not None else None
         if unwritten is not None:
             try:  # a detached copy, as a read from S3 would give
                 return SessionSnapshot.model_validate_json(unwritten.model_dump_json())
@@ -841,14 +811,8 @@ class S3SessionStateStore:
             return None
 
     def delete(self, session_id: str) -> None:
-        if self._background:
-            with self._writer_cv:
-                self._pending.pop(session_id, None)
-                # An upload already under way would land after the DELETE.
-                self._writer_cv.wait_for(
-                    lambda: self._inflight is None or self._inflight[0] != session_id,
-                    timeout=30,
-                )
+        if self._writer is not None:
+            self._writer.discard(session_id, timeout=30)
         try:
             self._ops().delete(self._key(session_id))
         except Exception as exc:  # noqa: BLE001 - best-effort
@@ -863,8 +827,7 @@ class S3SessionStateStore:
                 )
 
     def prune(self, keep_most_recent: int) -> list[str]:
-        if self._background:
-            self.flush(timeout=30)  # the listing must see what was saved
+        self.flush(timeout=30)  # the listing must see what was saved
         try:
             with self._lock:
                 self._ensure_bucket()

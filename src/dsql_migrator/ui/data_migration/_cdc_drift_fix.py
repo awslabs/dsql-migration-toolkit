@@ -30,7 +30,7 @@ import logging
 from typing import NamedTuple, Optional
 
 from dsql_migrator.core.models import SourceType
-from dsql_migrator.ui.design import render_notice, section_header
+from dsql_migrator.ui.design import render_code, render_notice, section_header
 
 # The package's logger (``dsql_migrator.ui.data_migration``), by name: importing it from the
 # package would make this module part of the package <-> ``_cdc_monitoring`` import order.
@@ -1544,7 +1544,7 @@ async def _open_add_column_dialog(
                         "until you backfill them, and new change events carry the real value."
                     )
                 ui.label(intro).classes("text-xs text-gray-700")  # type: ignore[attr-defined]
-                ui.code(plan.ddl_text, language="sql").classes("w-full text-xs")  # type: ignore[attr-defined]
+                render_code(ui, plan.ddl_text, language="sql").classes("w-full text-xs")
                 for step in adds:
                     if step.warning:
                         render_notice(
@@ -1565,7 +1565,7 @@ async def _open_add_column_dialog(
             ):
                 render_notice(ui, tone="warning", header=header, body=body)
                 if code:
-                    ui.code(code, language="sql").classes("w-full text-xs")  # type: ignore[attr-defined]
+                    render_code(ui, code, language="sql").classes("w-full text-xs")
             for skipped in plan.skipped:
                 render_notice(
                     ui,

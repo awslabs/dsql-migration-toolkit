@@ -227,6 +227,7 @@ from dsql_migrator.ui.design import (
     inline_hint,
     notice_container,
     quasar_color,
+    render_code,
     render_notice,
     section_header,
 )
@@ -1000,11 +1001,11 @@ def _render_cdc_source_config_card(
         ui.label("Debezium source connector").classes(  # type: ignore[attr-defined]
             "text-xs font-semibold text-gray-600"
         )
-        ui.code("\n".join(source_lines)).classes("w-full text-xs")  # type: ignore[attr-defined]
+        render_code(ui, "\n".join(source_lines)).classes("w-full text-xs")
         ui.label("Custom DSQL sink connector").classes(  # type: ignore[attr-defined]
             "text-xs font-semibold text-gray-600 mt-2"
         )
-        ui.code("\n".join(sink_lines)).classes("w-full text-xs")  # type: ignore[attr-defined]
+        render_code(ui, "\n".join(sink_lines)).classes("w-full text-xs")
         ui.label(  # type: ignore[attr-defined]
             "Poison rows are quarantined to the dead-letter queue, not dropped."
         ).classes("text-xs text-gray-500")
@@ -1032,7 +1033,7 @@ def _render_cdc_params_file(ui, params) -> None:
             tone="warning",
             classes="text-xs font-semibold",
         )
-        ui.code(params_json, language="json").classes("w-full text-xs")  # type: ignore[attr-defined]
+        render_code(ui, params_json, language="json").classes("w-full text-xs")
 
         def _copy() -> None:
             try:
@@ -5830,7 +5831,8 @@ def _render_cdc_least_privilege_note(ui, *, session=None) -> None:
                 "Stay connected as that role: Start CDC saves the user and password you "
                 "are connected with for the connector."
             ).classes("text-xs text-gray-600")
-            ui.code(  # type: ignore[attr-defined]
+            render_code(
+                ui,
                 "CREATE ROLE debezium WITH LOGIN PASSWORD '<strong-password>';\n"
                 "-- Self-managed PostgreSQL: ALTER ROLE debezium WITH REPLICATION;\n"
                 "GRANT rds_replication TO debezium;\n"
@@ -5862,7 +5864,8 @@ def _render_cdc_least_privilege_note(ui, *, session=None) -> None:
                 "Stay connected as that user: Start CDC saves the user and password you "
                 "are connected with for the connector."
             ).classes("text-xs text-gray-600")
-            ui.code(  # type: ignore[attr-defined]
+            render_code(
+                ui,
                 "CREATE USER 'dsql_cdc'@'%' IDENTIFIED BY '<strong-password>';\n"
                 "GRANT SELECT, RELOAD, SHOW DATABASES,\n"
                 "      REPLICATION SLAVE, REPLICATION CLIENT,\n"
@@ -8563,7 +8566,7 @@ async def _open_cdc_start_dialog(
             _render_notice(
                 ui, tone="warning", header=trigger_notice[0], body=trigger_notice[1]
             )
-            ui.code(trigger_notice[2], language="sql").classes(_TRIGGER_CODE_CLASSES)  # type: ignore[attr-defined]
+            render_code(ui, trigger_notice[2], language="sql").classes(_TRIGGER_CODE_CLASSES)
         if pg_unread and not conn_blocker:
             # The publication/slot gate could not read the source (G25): Start stays enabled
             # -- a missing publication or slot stops the connector loudly -- but the checks
@@ -9132,7 +9135,7 @@ def _open_cdc_delete_dialog(
         # (and copy) precisely what to type -- relying on the input placeholder
         # alone is a trap (it looks pre-filled but is empty).
         ui.label("Stack name to confirm:").classes("text-xs text-gray-500 mt-1")  # type: ignore[attr-defined]
-        ui.code(stack_name).classes("w-full text-sm")  # type: ignore[attr-defined]
+        render_code(ui, stack_name).classes("w-full text-sm")
         # Disclose what happens to the source-credentials secret (Property 7: the
         # operator must know whether their DB credentials are removed or retained).
         if uses_sm_auth:
@@ -12086,7 +12089,7 @@ def _render_deploy_log(ui, log_lines, log_state=None) -> None:
         text = "\n".join(
             f"{ts.strftime('%H:%M:%S')} UTC - {_ascii_log(msg)}" for ts, msg in log_lines
         )
-        ui.code(text).classes("w-full text-xs")  # type: ignore[attr-defined]
+        render_code(ui, text).classes("w-full text-xs")
 
 
 

@@ -96,6 +96,27 @@ def build_session(
     return factory()
 
 
+def build_state_s3_client(aws_profile: Optional[str], region: Optional[str]) -> Any:
+    """The S3 client of the job and session state stores.
+
+    botocore's defaults wait 60 s to connect to each address of the endpoint and 60 s for an
+    answer, with several tries, so one call to an S3 that does not answer takes minutes. The
+    stores hold small objects in the app's own Region, so this client gives up soon, and the
+    store's writer tries a failed save again.
+    """
+    from botocore.config import Config  # local import: like boto3 above
+
+    return build_session(aws_profile).client(
+        "s3",
+        region_name=region,
+        config=Config(
+            connect_timeout=3,
+            read_timeout=10,
+            retries={"mode": "standard", "total_max_attempts": 3},
+        ),
+    )
+
+
 def ensure_default_region(
     aws_region: Optional[str], *, env: Optional[dict] = None
 ) -> Optional[str]:
@@ -262,6 +283,7 @@ __all__ = [
     "BotoSessionLike",
     "SessionFactory",
     "build_session",
+    "build_state_s3_client",
     "ensure_default_region",
     "AssumeRoleError",
     "build_assumed_role_session",
