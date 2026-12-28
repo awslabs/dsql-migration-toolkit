@@ -190,7 +190,12 @@ def test_the_probe_reads_the_source_of_its_own_stack_and_of_each_attach_candidat
     # The same stack redeployed for another source must redraw the page.
     _probe(monkeypatch, state, session, {
         state.cdc_stack_name: _params(), "dsql-cdc-old": _params(), "dsql-cdc-new": {}})
-    assert cdc_discovery_fingerprint(state) != after
+    own_changed = cdc_discovery_fingerprint(state)
+    assert own_changed != after
+    # So must an attach candidate: its Attach is then offered, or withheld.
+    _probe(monkeypatch, state, session, {
+        state.cdc_stack_name: _params(), "dsql-cdc-old": _params(PROD), "dsql-cdc-new": {}})
+    assert cdc_discovery_fingerprint(state) != own_changed
     # A deleted stack leaves nothing to judge.
     _probe(monkeypatch, state, session, {})
     assert state.cdc_deployed_source is None and state.cdc_other_stack_sources == {}
@@ -419,6 +424,15 @@ def test_a_network_derived_from_an_earlier_source_is_dropped_with_it(monkeypatch
     assert _network(state, session) == (None, None)
     assert state.cdc_vpc_provenance is None
     # The next discovery derives it from the new source.
+    assert _derive(monkeypatch, state, session, "vpc-b", ("subnet-b",))
+    assert _network(state, session) == ("vpc-b", "subnet-b")
+
+
+def test_the_discovery_derives_the_network_of_a_new_source_by_itself(monkeypatch) -> None:
+    # It can run before the deploy form is drawn, which also drops the earlier source's.
+    state, session = _bound(_config(STAGING))
+    assert _derive(monkeypatch, state, session, "vpc-a", ("subnet-a",))
+    session.set_source(_config(PROD), SecretValue("pw"))
     assert _derive(monkeypatch, state, session, "vpc-b", ("subnet-b",))
     assert _network(state, session) == ("vpc-b", "subnet-b")
 

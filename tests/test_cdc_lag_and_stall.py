@@ -13,6 +13,7 @@ drives the REAL controller, poll and renderers, on a clock the test moves.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 from types import SimpleNamespace
 
@@ -272,6 +273,15 @@ class _Run:
         _cdc_monitoring._render_cdc_live_monitoring(self.ui, self.state, self)
         return self.ui.text()
 
+    def poll_callback(self):
+        """The 5 s poll that Live status arms."""
+        armed: list = []
+        ui = _Ui()
+        ui.timer = lambda _s, callback, **_kw: armed.append(callback)
+        _cdc_monitoring._render_cdc_live_monitoring(ui, self.state, self)
+        (poll,) = [c for c in armed if c.__name__ == "_poll_cdc"]
+        return poll
+
     def row(self) -> "tuple[str, str]":
         """The table's (Stream lag, Consistency) cells."""
         self.table_ui = _Ui()
@@ -359,9 +369,16 @@ def test_a_failed_read_is_unknown_and_never_level(watch, call) -> None:
     assert READ_FAILED not in run.screen()
 
 
-def test_a_poll_that_reads_nothing_at_all_leaves_no_current_lag(watch) -> None:
-    run = watch(lag_s=0.4).to(6)
-    run.state.record_cdc_lag_read(None)
+def test_a_poll_that_reads_nothing_at_all_leaves_no_current_lag(watch, monkeypatch) -> None:
+    import nicegui.run
+
+    async def _fails(*_args, **_kwargs):
+        raise RuntimeError("the read timed out")
+
+    run = watch(lag_s=0.4).to(1).refresh_counts().to(6)
+    assert run.row() == ("caught up", "consistent")
+    monkeypatch.setattr(nicegui.run, "io_bound", _fails)
+    asyncio.run(run.poll_callback()())
     assert run.row() == ("unknown", "validate to check")
 
 
@@ -523,6 +540,26 @@ def test_a_validation_run_checks_the_stall_after_it_stored_its_result(monkeypatc
         source_verified=True, target_verified=True
     )
     runner()
+    assert manager.wait(state.job_id, timeout=5.0) is True
+    assert seen == [True]
+
+
+def test_a_recheck_checks_the_stall_after_it_merged_its_result(monkeypatch) -> None:
+    from tests.test_ui_validation import _build_screen_for_recheck, _recheck_closure
+
+    content, _runner, state, manager, _fake = _build_screen_for_recheck()
+    state.set_result(ValidationReport(is_match=False, mode=ValidationMode.CHECKSUM, items=[
+        TableValidationResult(
+            table="orders", source_row_count=10, target_row_count=9, row_count_match=False,
+            matched=False,
+        ),
+    ]))
+    seen: list = []
+    monkeypatch.setattr(
+        validation, "clear_proven_sink_stall",
+        lambda _migration, _jobs, checked: seen.append(checked.result.is_match),
+    )
+    _recheck_closure(content)(["orders"])
     assert manager.wait(state.job_id, timeout=5.0) is True
     assert seen == [True]
 

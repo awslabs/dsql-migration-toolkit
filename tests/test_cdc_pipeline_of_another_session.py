@@ -418,6 +418,17 @@ def test_a_host_name_to_confirm_is_a_step_of_the_attach(monkeypatch) -> None:
     assert "source host names" not in _text(_start_dialog(monkeypatch, s))
 
 
+@pytest.mark.parametrize("stack", [
+    _stack(CDC_DEFAULT_STACK_NAME, tables="app.b", **_READS),
+    _stack(CDC_DEFAULT_STACK_NAME, **_READS_ANOTHER),
+], ids=["fewer tables", "another source"])
+def test_the_stack_this_session_targets_needs_no_attach(monkeypatch, stack) -> None:
+    s = _screen(monkeypatch, stack, mtype=FLC)
+    text = _text(_start_dialog(monkeypatch, s))
+    assert "If you do not have that session, choose Stop CDC on the CDC step." in text
+    assert "cannot attach" not in text
+
+
 # ---------------------------------------------------------------------------
 # The job thread: a pipeline that started after the click
 # ---------------------------------------------------------------------------
@@ -705,6 +716,30 @@ def test_only_a_pipeline_that_streams_is_followed(monkeypatch) -> None:
         _fresh(monkeypatch, _stack(OWN), mtype=FLO),
         _fresh(monkeypatch, _stack(OTHER)),  # not this session's stack
     ):
+        assert adopt_stack_tables_if_safe(state, _session(), INVENTORY) is None
+        assert _selected(state) == ([], False, None)
+
+
+def test_the_tables_of_a_stack_that_reads_another_source_are_not_taken(monkeypatch) -> None:
+    session = _session()
+    session.source_config = SOURCE
+    state = _fresh(monkeypatch, _stack(OWN, **_READS_ANOTHER))
+    assert adopt_stack_tables_if_safe(state, session, INVENTORY) is None
+    assert _selected(state) == ([], False, None)
+    state = _fresh(monkeypatch, _stack(OWN, **_READS))
+    assert adopt_stack_tables_if_safe(state, session, INVENTORY)
+
+
+def test_a_stack_that_could_not_be_read_now_is_not_followed(monkeypatch) -> None:
+    # What the last good read, or the saved session, says may be out of date.
+    failed = _fresh(monkeypatch, _stack(OWN))
+    _use(monkeypatch, _Account(_stack(OWN), describe_fails=True))
+    _probe_cdc_stack_phase(failed, _session())
+    assert failed.cdc_probe_error
+    unread = _fresh(monkeypatch, _stack(OWN))
+    unread.cdc_stack_phase_checked = False
+    for state in (failed, unread):
+        assert state.cdc_stack_phase == "running"
         assert adopt_stack_tables_if_safe(state, _session(), INVENTORY) is None
         assert _selected(state) == ([], False, None)
 
