@@ -1063,6 +1063,8 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #     number, a date, a uuid, a boolean or bytes (v60 sent its own type: 42883).
 #   * MySQL: a TIMESTAMP or a BIT(1) held as text is written, and looked up as a key, as the text
 #     Full Load writes, '2024-01-02 03:04:05' and '1' (v60 wrote '...+00' and 'true').
+#   * MySQL: a YEAR of 0000 is written as 0, as Full Load writes it (v60 wrote the binlog
+#     reader's 1900, a year MySQL's YEAR cannot hold).
 #   * PostgreSQL: a geometry or geography held as text is written as the hexadecimal EWKB Full
 #     Load writes, in upper case (v60 wrote bytea's text).
 #   * PostgreSQL: an unchanged large integer[], bigint[], date[], uuid[], text[] or json[] and an

@@ -551,7 +551,7 @@ See [Choose the primary-key strategy](#choose-the-primary-key-strategy).
 | `DATETIME`, `DATETIME(fsp)` | `timestamp` | AUTO | The same date and time: no time zone is applied. Fractional seconds are kept. |
 | `TIMESTAMP`, `TIMESTAMP(fsp)` | `timestamptz` | AUTO | The same instant, in UTC. Fractional seconds are kept. |
 | `TIME`, `TIME(fsp)` | `time` | MANUAL `TIME_TYPE` | Aurora DSQL `time` is a time of day. A value below `00:00:00` or above `24:00:00` is refused. |
-| `YEAR` | `smallint` | MANUAL `YEAR_TYPE` | Stored as the year number (`2024`). |
+| `YEAR` | `smallint` | MANUAL `YEAR_TYPE` | Stored as the year number (`2024`). `0000` is stored as `0`. |
 
 **Zero and invalid dates.** `0000-00-00` and `2024-02-30` have no Aurora DSQL value. This applies to
 `DATE`, `DATETIME` and `TIMESTAMP`. If the source can hold such dates, the `ZERO_DATES` finding says

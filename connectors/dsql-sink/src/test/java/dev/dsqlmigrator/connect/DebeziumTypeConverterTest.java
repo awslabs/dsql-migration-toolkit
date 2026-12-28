@@ -307,6 +307,17 @@ class DebeziumTypeConverterTest {
   }
 
   @Test
+  void yearZeroIsZeroNotTheBinlogReaders1900() {
+    // MySQL cannot hold the year 1900: that value is always 0000 (Full Load writes 0).
+    assertEquals(0, DebeziumTypeConverter.convert(DebeziumTypeConverter.YEAR, 1900));
+    for (int year : new int[] {1901, 2000, 2026, 2155}) {
+      assertEquals(year, DebeziumTypeConverter.convert(DebeziumTypeConverter.YEAR, year));
+    }
+    // A plain integer column holding 1900 has no such name and is left alone.
+    assertEquals(1900, DebeziumTypeConverter.convert(null, 1900));
+  }
+
+  @Test
   void microTimeToLocalTime() {
     // 05:24:39 = 19479 s past midnight -> micros; converts to a java.time.LocalTime
     // (NOT java.sql.Time, which would drop any sub-second component).

@@ -422,7 +422,7 @@ MySQL の表示幅 (`INT(11)`) と `ZEROFILL` は、数値の表示方法を変�
 | `DATETIME`, `DATETIME(fsp)` | `timestamp` | AUTO | 日付と時刻はそのままで、タイムゾーンの変換は行われません。小数秒は保たれます。 |
 | `TIMESTAMP`, `TIMESTAMP(fsp)` | `timestamptz` | AUTO | 同じ時点を UTC で格納します。小数秒は保たれます。 |
 | `TIME`, `TIME(fsp)` | `time` | MANUAL `TIME_TYPE` | Aurora DSQL の `time` は 1 日の中の時刻です。`00:00:00` より小さい値と `24:00:00` より大きい値は拒否されます。 |
-| `YEAR` | `smallint` | MANUAL `YEAR_TYPE` | 年の数値 (`2024`) として格納されます。 |
+| `YEAR` | `smallint` | MANUAL `YEAR_TYPE` | 年の数値 (`2024`) として格納されます。`0000` は `0` として格納されます。 |
 
 **ゼロの日付と無効な日付。** `0000-00-00` や `2024-02-30` に相当する値は、Aurora DSQL にはありません。これは `DATE`、`DATETIME`、`TIMESTAMP` に当てはまります。ソースがこのような日付を保持できる場合は、Full Load と CDC が代わりに何を書き込むかを `ZERO_DATES` の検出結果で確認できます。
 

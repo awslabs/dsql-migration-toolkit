@@ -65,6 +65,12 @@ final class DebeziumTypeConverter {
   // to a java.sql.Time. Mirrors the Full Load timedelta->time handling.
   static final String MICRO_TIME = "io.debezium.time.MicroTime";
   static final String TIME_MS = "io.debezium.time.Time";
+  // MySQL YEAR: the year number, except 0000. The binlog reader (mysql-binlog-connector-java
+  // 0.29.2, deserializeYear) adds 1900 to the stored byte, so 0000, stored as 0, arrives as
+  // 1900. MySQL's YEAR holds 0000 and 1901-2155, never 1900, so that is always 0000; Full Load
+  // writes it as 0. Only the MySQL connector emits this name.
+  static final String YEAR = "io.debezium.time.Year";
+  static final int BINLOG_YEAR_ZERO = 1900;
   // MySQL spatial types: Debezium encodes them as a Struct {wkb: byte[], srid: int}
   // under these logical types. DSQL has no geometry type, so the schema converter
   // maps the column to bytea and the value is stored as the raw WKB bytes -- the
@@ -191,6 +197,8 @@ final class DebeziumTypeConverter {
         return jsonObject(value.toString());
       case BITS_TYPE:
         return bitsToLong(value);
+      case YEAR:
+        return ((Number) value).intValue() == BINLOG_YEAR_ZERO ? Integer.valueOf(0) : value;
       case MICRO_TIME:
         return microsToTime(((Number) value).longValue());
       case TIME_MS:

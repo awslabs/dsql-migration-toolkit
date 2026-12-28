@@ -532,7 +532,7 @@ MySQL의 표시 폭(`INT(11)`)과 `ZEROFILL`은 MySQL이 숫자를 출력하는 
 | `DATETIME`, `DATETIME(fsp)` | `timestamp` | AUTO | 날짜와 시각이 그대로입니다. 시간대를 적용하지 않습니다. 소수 초는 유지됩니다. |
 | `TIMESTAMP`, `TIMESTAMP(fsp)` | `timestamptz` | AUTO | 같은 시점을 UTC로 담습니다. 소수 초는 유지됩니다. |
 | `TIME`, `TIME(fsp)` | `time` | MANUAL `TIME_TYPE` | Aurora DSQL의 `time`은 하루 중의 시각입니다. `00:00:00`보다 작거나 `24:00:00`보다 큰 값은 거부됩니다. |
-| `YEAR` | `smallint` | MANUAL `YEAR_TYPE` | 연도 숫자(`2024`)로 저장됩니다. |
+| `YEAR` | `smallint` | MANUAL `YEAR_TYPE` | 연도 숫자(`2024`)로 저장됩니다. `0000`은 `0`으로 저장됩니다. |
 
 **0 날짜와 잘못된 날짜.** `0000-00-00`과 `2024-02-30`에 해당하는 값은 Aurora DSQL에 없습니다. `DATE`,
 `DATETIME`, `TIMESTAMP`가 모두 해당합니다. 소스가 이런 날짜를 담을 수 있다면, Full Load와 CDC가 대신 무엇을
