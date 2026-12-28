@@ -263,6 +263,10 @@ If the types of a foreign key do not match, the prerequisite check fails and the
 If you do not want foreign keys on Aurora DSQL, turn off **Preserve foreign keys** instead. This
 applies to all of them.
 
+With **CDC only**, the check reads the types on Aurora DSQL, and only warns. Do not use **Replace**
+there: it deletes the rows of the table, and CDC only has no Full Load step. Switch the migration type
+to **Full load + CDC** and load the table with **Drop & reload**.
+
 The tool moves each identity past the loaded ids after a complete Full Load, and again at cut over.
 The application's first insert after cut over then cannot collide
 ([§3.4](03-full-load.md#34-batched-idempotent-bounded-parallel-load),
