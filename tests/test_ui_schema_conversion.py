@@ -1621,8 +1621,8 @@ def test_object_header_summary_empty_when_nothing_noteworthy() -> None:
     assert _object_header_summary(preview, edited=False, applied=None) == ""
 
 
-def test_schema_conversion_state_expand_all_defaults_collapsed() -> None:
-    assert SchemaConversionState().expand_all is False
+def test_schema_conversion_state_starts_with_every_object_collapsed() -> None:
+    assert SchemaConversionState().expanded_objects == set()
 
 
 # ---------------------------------------------------------------------------
@@ -5086,12 +5086,12 @@ def _render_schema_conversion_after_connecting(source_type):
         )
         # Previews render only for a GENERATED scope, and only the expanded ones emit the
         # PK tile + DDL panes -- so drive both, exactly as the "Generate DDL for selected"
-        # / "Expand all" handlers do (schema_conversion.py:2827, :3283). Without this the
+        # / "Expand all" handlers do. Without this the
         # source-DDL and PK-tile assertions below would be vacuous.
         conv_state_obj = conv_store.get_or_create(session_id)
         conv_state_obj.ticked_node_ids = [f"{sc.TABLE_PREFIX}ecommerce.orders"]
         conv_state_obj.generated_node_ids = list(conv_state_obj.ticked_node_ids)
-        conv_state_obj.expand_all = True
+        conv_state_obj.expanded_objects = {"ecommerce.orders"}
         content(lambda: None)
     finally:
         sc.SchemaConverter = real_converter_cls  # type: ignore[assignment]
@@ -5298,7 +5298,7 @@ def test_a_render_before_connecting_does_not_poison_the_conversion_memo() -> Non
         state = conv_store.get_or_create(session_id)
         state.ticked_node_ids = [f"{sc.TABLE_PREFIX}app.t"]
         state.generated_node_ids = list(state.ticked_node_ids)
-        state.expand_all = True
+        state.expanded_objects = {"app.t"}
 
         # Render while still unconnected (the MySQL default) -- this fills the memo...
         content(lambda: None)

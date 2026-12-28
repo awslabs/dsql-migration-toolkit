@@ -291,7 +291,8 @@ MySQL ソースで CDC を使う場合、**I've cut over to DSQL** は、次の�
 
 DDL を生成すると、画面に次の内容が表示されます。
 
-- **各オブジェクト:** ソースの DDL と Aurora DSQL の DDL が並んで表示され、変更箇所が強調表示されます。**Conversion warnings** と **Recommendations** も表示されます。
+- **各オブジェクト:** 開くと、ソースの DDL と Aurora DSQL の DDL が並んで表示され、変更箇所が強調表示されます。**Conversion warnings** と **Recommendations** も表示されます。
+- **長い一覧:** テーブルとビューは、1 ページに 50 個ずつ表示されます。**Expand all on this page** を選択すると、そのページのオブジェクトがすべて開きます。オブジェクトを探すには、フィルターに名前または状態を入力します。たとえば、*Review needed* や *failed* と入力します。フィルターを使っても、適用されるオブジェクトは変わりません。
 - **Export report:** の **HTML** / **JSON**: **Expand all** の横にあります。[変換レポート](#変換レポートをダウンロードする) をダウンロードします。
 
 CDC がターゲットに書き込んでいる間は適用できません ([最終状態](#最終状態))。
@@ -310,7 +311,7 @@ AI アシストをオンにしていれば、AI DBA が変更の下書きを作�
    - **Replace existing objects (destructive)** は、既存のオブジェクトを削除して作り直します。
 2. **Apply all N generated objects to target** を選択します。
 3. 置き換えを選んだ場合は、削除されるオブジェクトの一覧を確認し、**Confirm REPLACE** を選択します。
-4. **Apply results** を確認します。各オブジェクトが作成、スキップ、失敗のどれになったかが表示されます。失敗したオブジェクトの DDL を修正し、**Retry failed (N)** を選択します。
+4. **Apply results** を確認します。適用の実行中から、各オブジェクトが作成、スキップ、失敗のどれになったかが表示されます。結果が 50 件を超えると、失敗したオブジェクトが先に表示されます。失敗したオブジェクトの DDL を修正し、**Retry failed (N)** を選択します。
 
 **オブジェクトを 1 つだけ適用するには**、そのオブジェクトの **Apply to target** を選択します。すでに存在する場合は、**Replace**、**Skip**、**Cancel** のどれにするかを確認されます。DDL を変更した後にテーブルを再適用するには、**Replace** を使います。
 

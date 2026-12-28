@@ -380,8 +380,11 @@ cut over without that check
 
 After you generate the DDL, the screen shows the following:
 
-- **Each object:** its source DDL and Aurora DSQL DDL side by side, with the changes highlighted, and
-  its **Conversion warnings** and **Recommendations**.
+- **Each object:** open it to see its source DDL and Aurora DSQL DDL side by side, with the changes
+  highlighted, and its **Conversion warnings** and **Recommendations**.
+- **A long list:** tables and views are shown 50 at a time. **Expand all on this page** opens the
+  objects on the page. To find an object, enter its name or its status in the filter, for example
+  *Review needed* or *failed*. The filter does not change which objects are applied.
 - **Export report:** **HTML** / **JSON**, beside **Expand all**, to download the
   [conversion report](#download-the-conversion-report).
 
@@ -403,8 +406,9 @@ With AI assist on, the AI DBA can draft the change ([§2.5](#25-ai-assist-option
    - **Replace existing objects (destructive)** drops and re-creates it.
 2. Choose **Apply all N generated objects to target**.
 3. If you chose to replace, read the list of objects to drop, then choose **Confirm REPLACE**.
-4. Read **Apply results**, which shows each object as created, skipped or failed. Fix the DDL of
-   a failed object, then choose **Retry failed (N)**.
+4. Read **Apply results**, which shows each object as created, skipped or failed while the apply
+   runs. In a list of more than 50 results, the failed objects come first. Fix the DDL of a failed
+   object, then choose **Retry failed (N)**.
 
 **To apply one object**, choose **Apply to target** on it. If it already exists, the tool asks
 **Replace**, **Skip** or **Cancel**. Use **Replace** to re-apply a table after you change its DDL.

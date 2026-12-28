@@ -386,6 +386,7 @@ def test_a_foreign_key_toggle_reaches_the_schema_conversion_screen_and_cut_over(
         s.session, s.evals, s.convs, "s1", migration_state=None
     )
     s.conv.generated_node_ids = ["table:app.orders"]
+    s.conv.expanded_objects = {"app.orders"}
     shown = " ".join(s.render("schema"))
     assert pending() == 1 and "ADD CONSTRAINT" in shown and "are preserved" in shown
     s.conv.preserve_foreign_keys = False
