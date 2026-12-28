@@ -8106,11 +8106,13 @@ def run_full_load_retry(
     counts = counts._replace(
         real_failed=counts.real_failed + len(_not_loaded.intersection(_run_tables))
     )
+    # A selected table that no load ever ran is not part of what this run reports.
+    _recorded = retry_names | {c.chunk_id for c in prior_chunks}
     _fk_pending = pending_foreign_key_count(migrator, _run_tables)   # see run_full_load
     _finalize_run(
         handle,
         job_id,
-        _run_tables,
+        [name for name in _run_tables if name in _recorded],
         counts,
         error_log,
         # The identity-sequence sync must cover EVERY table the (now complete) run

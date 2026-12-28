@@ -55,8 +55,9 @@ class _Runs:
 
     def load(self, **outcomes):
         self.outcomes = outcomes
+        tables = [t for t in (DOCS, PLAIN) if t.name in outcomes]
         return self._submit(lambda h: engine.run_full_load(
-            h, [DOCS, PLAIN], migrator=self.rig.migrator, error_log=self.log,
+            h, tables, migrator=self.rig.migrator, error_log=self.log,
             inputs=self.rig.inputs))
 
     def retry(self, tables, **kw):
@@ -103,6 +104,28 @@ def test_a_table_no_longer_selected_does_not_hold_the_retry(
     runs.load(docs=_failed_result("docs"), plain=_failed_result("plain"))
     runs.outcomes["docs"] = _loaded_result("docs")
     assert runs.retry([DOCS], run_table_names=["docs"]) == "DONE"
+
+
+def test_a_selected_table_that_was_never_loaded_is_not_counted_by_the_retry(
+    monkeypatch,
+) -> None:
+    runs = _Runs(monkeypatch)
+    assert runs.load(docs=_loaded_result("docs")) == "DONE"
+
+    # plain was selected after the load, and this reload is of docs only.
+    assert runs.retry([DOCS], run_table_names=["docs", "plain"]) == "DONE"
+    assert runs.states() == {"docs": "DONE"}
+    assert runs.ended() == ("run completed", "1 table(s) loaded")
+
+    runs.outcomes["docs"] = _failed_result("docs")
+    assert runs.retry([DOCS], run_table_names=["docs", "plain"]) == "FAILED"
+    assert "1 of 1 table(s) did not fully load" in runs.error
+    assert "1 of 1 table(s) did not fully load" in runs.ended()[1]
+
+    # Once a retry loads it, it counts.
+    runs.outcomes.update(docs=_loaded_result("docs"), plain=_loaded_result("plain"))
+    assert runs.retry([DOCS, PLAIN], run_table_names=["docs", "plain"]) == "DONE"
+    assert runs.ended() == ("run completed", "2 table(s) loaded")
 
 
 def test_a_retry_counts_only_the_rows_dropped_from_tables_that_loaded(monkeypatch) -> None:
