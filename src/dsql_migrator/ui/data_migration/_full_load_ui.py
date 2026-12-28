@@ -1194,6 +1194,8 @@ def _open_confirm_dialog_now(
             _changes["triggers"] = lambda mode: _trigger_refreshable.refresh(mode)
 
             def _confirm() -> None:
+                if confirmed["v"]:
+                    return  # a second click before the browser closed the dialog
                 if selectable and not checked:
                     return  # guard: nothing selected (button is also disabled)
                 if ledger_error:

@@ -2639,14 +2639,22 @@ class ValidationState:
         with self._lock:
             return self._cutover_identity_sync_covered
 
-    def mark_run_started(self) -> None:
-        """Stamp the start of a run (clears any prior elapsed time)."""
+    def mark_run_started(self) -> datetime:
+        """Stamp the start of a run (clears any prior elapsed time) and return it: the
+        run's identity for :meth:`run_is_current`."""
         import time
 
         with self._lock:
             self._run_started = time.monotonic()
             self._run_elapsed = None
             self._run_started_wall = datetime.now(timezone.utc)
+            return self._run_started_wall
+
+    def run_is_current(self, started: datetime) -> bool:
+        """Whether the run that :meth:`mark_run_started` stamped ``started`` is still this
+        state's run: not after Start over re-initialised it, nor once a newer run began."""
+        with self._lock:
+            return self._run_started_wall is started
 
     def mark_run_finished(self) -> None:
         """Record the elapsed time + finish wall-clock time for the just-finished run."""
@@ -3367,7 +3375,7 @@ def build_validation_screen(
         validation_state.clear_outputs()
         validation_state.clear_progress()
         validation_state.cancel_requested = False
-        validation_state.mark_run_started()
+        _run_started = validation_state.mark_run_started()
         session.set_workflow(
             with_status(
                 session.workflow, WorkflowStep.VALIDATION, StepStatus.IN_PROGRESS
@@ -3434,7 +3442,8 @@ def build_validation_screen(
                 _beat = getattr(handle, "heartbeat", None)
                 if callable(_beat):
                     _beat()
-                validation_state.set_progress(table_name, index, total)
+                if validation_state.run_is_current(_run_started):
+                    validation_state.set_progress(table_name, index, total)
 
             _checksum_pass: list[str] = []
             _overrides: dict[str, datetime] = {}
@@ -3502,8 +3511,13 @@ def build_validation_screen(
                 # Stamp the elapsed time + clear progress whether the run finished,
                 # was cancelled, or errored -- so a completed report can show how
                 # long it took and a cancelled/failed run does not show a stale one.
-                validation_state.mark_run_finished()
-                validation_state.clear_progress()
+                if validation_state.run_is_current(_run_started):
+                    validation_state.mark_run_finished()
+                    validation_state.clear_progress()
+            if not validation_state.run_is_current(_run_started):
+                # Start over reset the session after this run's last cancel check: its
+                # verdict, and the identity sync below, belong to no session any more.
+                return
             validation_state.set_result(result, compared_overrides=_overrides)
             _note_checksum_triggers(result.items, inputs.target_config)
             # Record the verdict in the audit trail. Validation is the step that PROVES

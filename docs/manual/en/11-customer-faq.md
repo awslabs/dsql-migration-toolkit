@@ -762,6 +762,10 @@ Then continue with step 2 above.
 Choose **Start over (top right)**. It clears the session: the connections, the plan and the
 progress. It deletes AWS resources only if you choose that in its dialog.
 
+Start over also stops a running evaluation, Full Load or validation. A stopped Full Load
+finishes the batches it is writing. The rows already written stay in Aurora DSQL. A running
+schema apply cannot be stopped, so it finishes in the background.
+
 Two cases need one more action:
 
 - **If CDC has streamed on the stack you keep**, a new Full load + CDC run needs a new

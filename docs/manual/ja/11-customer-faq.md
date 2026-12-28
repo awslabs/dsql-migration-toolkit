@@ -586,6 +586,8 @@ aws cloudformation delete-stack --stack-name dsql-cdc-stack
 
 **Start over (top right)** を選択します。接続、計画、進捗など、セッションの内容が消去されます。AWS のリソースは、ダイアログで削除を選んだ場合だけ削除されます。
 
+Start over は、実行中の評価、Full Load、検証も停止します。停止した Full Load は、書き込み中のバッチだけを完了します。すでに書き込んだ行は Aurora DSQL に残ります。実行中のスキーマ適用は停止できないため、バックグラウンドで最後まで実行されます。
+
 次の 2 つの場合は、追加の操作が必要です。
 
 - **残しておくスタックで CDC がストリーミングしたことがある場合。** 新しく Full load + CDC を実行するには、スタックをデプロイし直す必要があります。**Delete CDC infrastructure** を選択してから、もう一度デプロイしてください。それまでは、Full Load ステップが新しい開始位置を拒否します ([§3.5](03-full-load.md#新しい開始位置には新しい-cdc-トピックが必要です))。

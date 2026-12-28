@@ -100,6 +100,7 @@ from dsql_migrator.core.job_manager import (
     JobHandle,
     JobManager,
     JobNotFoundError,
+    job_is_live,
 )
 from dsql_migrator.core.target_connection import DsqlConnector
 from dsql_migrator.core.target_introspector import (
@@ -761,7 +762,29 @@ def build_data_migration_screen(
         result = eval_state.result
         return getattr(result, "assessment", None) if result is not None else None
 
+    def _refuse_second_load() -> bool:
+        """Toast and return True while this session's Full Load is still live.
+
+        A double-click on the dialog's button, or a second tab, submitted a second load over
+        the same tables: it dropped tables the first one was filling, and Stop Full Load
+        reached only the newer job. Checked before a start consumes or changes anything; a
+        toast, because an error would read as the running load having failed. The stale
+        dialog's confirmed replace set goes with it, or the next run would take it."""
+        if not job_is_live(job_manager, migration_state.job_id):
+            return False
+        migration_state.clear_exclusion_forced_replace()
+        ui.notify(
+            "A Full Load is already running, so no second one was started. Wait for it to "
+            "finish, or stop it first with Stop Full Load.",
+            type="warning",
+            position="top",
+            multi_line=True,
+        )
+        return True
+
     def runner() -> None:
+        if _refuse_second_load():
+            return
         inventory = _inventory()
         if inventory is None:
             migration_state.set_error(
@@ -2089,6 +2112,8 @@ def build_data_migration_screen(
                 # source value), since it re-seeds exactly those chunks. ``index_only``
                 # (P4a, Retry unfinished tables): loaded tables among them that only get
                 # their secondary indexes -- never reloaded, never dropped.
+                if _refuse_second_load():
+                    return
                 _restore_block = cutover_restore_block_reason(migration_state)
                 if _restore_block:
                     ui.notify(_restore_block, type="warning", position="top")

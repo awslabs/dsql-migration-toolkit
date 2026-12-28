@@ -1409,6 +1409,8 @@ def build_workflow_sidebar(
     cdc_teardown_done_getter: Optional[Callable[[], Optional[dict]]] = None,
     cdc_teardown_done_dismiss: Optional[Callable[[], None]] = None,
     cdc_op_in_flight_getter: Optional[Callable[[], Optional[str]]] = None,
+    # The session's running jobs Start over names ("full_load", "schema_apply").
+    running_jobs_getter: Optional[Callable[[], Sequence[str]]] = None,
     cdc_probe: Optional[Callable[[], None]] = None,
     # The job and the session state store's S3 bucket refusals (state_bucket_notice).
     state_bucket_refusals_getter: Optional[
@@ -1948,6 +1950,9 @@ def build_workflow_sidebar(
                         cdc_op_in_flight_getter()
                         if cdc_op_in_flight_getter
                         else None
+                    ),
+                    running_jobs=(
+                        running_jobs_getter() if running_jobs_getter else ()
                     ),
                 )
 

@@ -721,6 +721,10 @@ aws cloudformation delete-stack --stack-name dsql-cdc-stack
 오른쪽 위의 **Start over**를 선택하세요. 연결, 계획, 진행 상황 등 세션을 비웁니다. AWS 리소스는 대화
 상자에서 삭제를 선택한 경우에만 삭제합니다.
 
+Start over는 실행 중인 평가, Full Load, 검증도 중지합니다. 중지된 Full Load는 쓰고 있던 배치까지만 마칩니다.
+이미 쓴 행은 Aurora DSQL에 그대로 남습니다. 실행 중인 스키마 적용은 중지할 수 없으므로 백그라운드에서
+끝까지 실행됩니다.
+
 다음 두 경우에는 한 가지를 더 해야 합니다.
 
 - **남겨 두는 스택에서 CDC가 스트리밍한 적이 있는 경우**, 새 Full load + CDC를 실행하려면 스택을 다시 배포해야
