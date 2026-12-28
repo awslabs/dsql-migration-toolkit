@@ -600,7 +600,10 @@ def test_the_full_load_step_copy_names_new_topics_and_the_retention_condition() 
     source = inspect.getsource(_full_load_ui)
     # The record is gone, so running the load again is a new start point.
     assert "Re-run the load, or check Validation" not in source
-    assert "stack has streamed, Delete CDC infrastructure and deploy it again first: a " in source
+    assert (
+        "stack has streamed, Delete CDC infrastructure and deploy it again first: a "
+        in _full_load_ui.FULL_LOAD_RECORD_LOST
+    )
     # The scoped reload converges; its gaplessness depends on the CDC topics there.
     assert "later CDC start is still gapless" not in source
     assert "gapless only while the CDC topics " in source

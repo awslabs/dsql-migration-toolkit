@@ -132,6 +132,16 @@ _POLL_INTERVAL_SECONDS = 1.5
 # watch itself polls with backoff and refreshes on a change.
 _FK_VALIDATION_POLL_SECONDS = 30.0
 
+# G25 (decision A): with the record gone there is no Retry or Reload, so running the load
+# again takes a new start point -- refused on a Full load + CDC migration whose CDC stack has
+# streamed until it is deployed again.
+FULL_LOAD_RECORD_LOST = (
+    "The Full Load job record was lost (the app restarted, or the job was reaped). Run the "
+    "Full Load again (on a Full load + CDC migration whose CDC stack has streamed, Delete CDC "
+    "infrastructure and deploy it again first: a new start point needs new CDC topics), or "
+    "check Validation — the rows already written are still on the target."
+)
+
 # G17: why a Full load + CDC table selected after its Full Load is forced to Drop & reload
 # (rendered as "{table}: {reason}."). True on both engines: the tool cannot tell how old the
 # rows are -- older than the Full Load's start point (MySQL replays only the changes since
@@ -1900,6 +1910,9 @@ def _render_full_load_step(
     def _live_detail() -> None:
         record = _current_job(job_manager, migration_state.job_id)
         if record is None:
+            # Its record is lost, and the page waits for the foreign-key pass to say so.
+            if bool(_call_or(foreign_keys_running, False)):
+                ui.timer(_POLL_INTERVAL_SECONDS, _poll_live, once=True)
             return
         current = _scoped(record)
         _tables = _view_tables(record, current)
@@ -2114,20 +2127,11 @@ def _render_full_load_step(
             if bool(_call_or(foreign_keys_running, False)):
                 _live_detail.refresh()
                 return
-            # G25 (decision A): with the record gone there is no Retry or Reload, so running
-            # the load again takes a new start point -- refused on a Full load + CDC
-            # migration whose CDC stack has streamed until it is deployed again.
-            migration_state.set_error(
-                "The Full Load job record was lost (the app restarted, or the job was "
-                "reaped). Run the Full Load again (on a Full load + CDC migration whose CDC "
-                "stack has streamed, Delete CDC infrastructure and deploy it again first: a "
-                "new start point needs new CDC topics), or check Validation — the rows "
-                "already written are still on the target."
-            )
+            migration_state.set_error(FULL_LOAD_RECORD_LOST)
             session.set_workflow(  # type: ignore[attr-defined]
                 with_status(
                     session.workflow,  # type: ignore[attr-defined]
-                    WorkflowStep.DATA_MIGRATION,
+                    WorkflowStep.FULL_LOAD,
                     StepStatus.FAILED,
                 )
             )

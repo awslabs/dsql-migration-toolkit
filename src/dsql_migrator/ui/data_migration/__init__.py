@@ -1125,6 +1125,19 @@ def build_data_migration_screen(
                 with_status(session.workflow, WorkflowStep.FULL_LOAD, promoted)
             )
             status = promoted
+        # Still in progress with no job record (a restart that could not restore it): no poll
+        # runs for such a job, so only this render can end the step.
+        if (
+            status is StepStatus.IN_PROGRESS
+            and migration_state.job_id is not None
+            and _current is None
+            and not fk_apply_running(migration_state, job_manager)
+        ):
+            migration_state.set_error(FULL_LOAD_RECORD_LOST)
+            session.set_workflow(  # type: ignore[attr-defined]
+                with_status(session.workflow, WorkflowStep.FULL_LOAD, StepStatus.FAILED)
+            )
+            status = StepStatus.FAILED
         # After a table-set change following the load (Full load only, G12; Full load + CDC
         # before CDC first starts, G16/G17): the step follows the CURRENT set (a selected
         # table not loaded yet -- in Full load + CDC one its watermark does not cover yet --
@@ -5833,6 +5846,7 @@ from dsql_migrator.ui.data_migration._table_set_lock import (  # noqa: E402
 # (mirrors the _cdc_ui.py split above). Re-exported here for the screen code above
 # (content()'s calls resolve as module globals) and the dm.<name> readers.
 from dsql_migrator.ui.data_migration._full_load_ui import (  # noqa: E402,F401
+    FULL_LOAD_RECORD_LOST,
     cdc_load_hold,
     full_load_step_for_scope,
     submit_scope_identity_sync,
