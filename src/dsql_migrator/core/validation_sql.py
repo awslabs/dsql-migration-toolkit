@@ -200,6 +200,10 @@ _TEXT_SOURCE_TYPES = frozenset({
     "tinytext", "mediumtext", "longtext",
 })
 
+_MYSQL_BINARY_TYPES = frozenset(
+    {"binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob"}
+)
+
 # The applied types a PostgreSQL character column is read as before it is rendered
 # (text_read_as). uuid, jsonb and numeric have a rendering of their own.
 _PG_TEXT_READ_AS = frozenset({
@@ -391,6 +395,8 @@ def _edited_target_kind(column: "ColumnDef", source_is_postgres: bool) -> Option
     * a character column to uuid: without case, dashes and braces, which uuid drops.
     * a PostgreSQL character column to most other types: see :func:`text_read_as`.
     * a BIT or a PostgreSQL number to boolean: 0 / 1 against false / true.
+    * a MySQL binary or spatial column to a character type: its bytes in hexadecimal, as Aurora
+      DSQL's cast from bytea writes them.
     * a MySQL character or ENUM column to boolean: the words a boolean accepts. MySQL compares
       text with 0 as a number, so 'true' was false.
     """
@@ -416,6 +422,12 @@ def _edited_target_kind(column: "ColumnDef", source_is_postgres: bool) -> Option
             return "boolean"
         if source in _TEXT_SOURCE_TYPES or source.startswith("enum("):
             return "text_boolean"
+    if (
+        not source_is_postgres
+        and applied in _CHARACTER_TARGET_KINDS
+        and (source in _MYSQL_BINARY_TYPES or is_spatial_mysql_type(column.mysql_type))
+    ):
+        return "text_binary"
     return None
 
 
@@ -446,8 +458,8 @@ def _checksum_kind(column: "ColumnDef", source_is_postgres: bool = False) -> str
     ``"json"`` (always excluded -- no byte-identical cross-engine
     text form), ``"inet"`` (a PostgreSQL inet, rendered through ``::inet::text`` so a text
     target's two spellings of a host address agree), one of :func:`_edited_target_kind`'s
-    (``"text_json"``, ``"text_uuid"``, ``"text_boolean"``, ``"flag"``, or ``"omitted"``:
-    left out like ``"json"``), or ``"plain"`` (all safe types
+    (``"text_json"``, ``"text_uuid"``, ``"text_boolean"``, ``"text_binary"``, ``"flag"``, or
+    ``"omitted"``: left out like ``"json"``), or ``"plain"`` (all safe types
     rendered by the engine's native text cast). Reuses the SAME converter classification
     the Full Load loader used to STORE the value (converter.map_mysql_type / the exporter's
     _target_kind), so the rendered text matches the stored value on the target.
@@ -467,11 +479,13 @@ def _checksum_kind(column: "ColumnDef", source_is_postgres: bool = False) -> str
     # ``run_validation`` (csum=None, ERROR=UndefinedFunction). PostgreSQL's own geometric
     # types are remodelled to text by Schema Conversion, so they are handled by the
     # textual-target rule below instead.
-    if not source_is_postgres and is_spatial_mysql_type(mysql_type):
-        return "binary"
+    #
+    # After the edited targets: a spatial column changed to text holds text, not bytea.
     edited = _edited_target_kind(column, source_is_postgres)
     if edited is not None:
         return edited
+    if not source_is_postgres and is_spatial_mysql_type(mysql_type):
+        return "binary"
     # BIT(n) maps to an integer target; the loader decoded the big-endian bytes.
     if base == "bit":
         return "bit"
@@ -661,12 +675,15 @@ def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[
     kind = _checksum_kind(column)
     mapping = None if key else zero_date_mapping(column)
     value = mapping.sql(ident) if mapping is not None else ident
-    if kind == "binary":
+    if kind in ("binary", "text_binary"):
         # Spatial -> ST_AsBinary (matches the loader's stored WKB); then lower-hex
         # to match PG encode(bytea,'hex'). MySQL HEX() is UPPERCASE -> LOWER().
-        if is_spatial_mysql_type(column.mysql_type):
-            return f"LOWER(HEX(ST_AsBinary({ident})))"
-        return f"LOWER(HEX({ident}))"
+        stored = f"ST_AsBinary({ident})" if is_spatial_mysql_type(column.mysql_type) else ident
+        digits = f"LOWER(HEX({stored}))"
+        if kind == "binary":
+            return digits
+        # bytea's own text: a backslash, x and the digits. CHAR(92) needs no sql_mode.
+        return f"CONCAT(CHAR(92 USING utf8mb4), 'x', {digits})"
     if kind == "bit":
         # BIT(n) target is an integer; render the numeric value (matches PG int text).
         return f"CAST({ident} AS UNSIGNED)"

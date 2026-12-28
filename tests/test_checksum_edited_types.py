@@ -16,6 +16,7 @@ an infinite timestamp).
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 from typing import Optional
 
 import pytest
@@ -397,6 +398,25 @@ def test_a_postgres_number_edited_to_boolean_is_compared_as_a_number(source_type
 def test_the_zero_year_is_compared_as_the_number_the_target_stores(target_type: str) -> None:
     """MySQL prints it as 0000; Full Load and CDC store 0, in a text column too."""
     assert _edited("year", target_type, False) == ("CAST(`c` + 0 AS CHAR)", _TEXT)
+
+
+@pytest.mark.parametrize("target_type", ["text", "varchar(80)", "char(80)"])
+@pytest.mark.parametrize(
+    "source_type",
+    ["binary(2)", "varbinary(32)", "tinyblob", "blob", "mediumblob", "longblob", "point",
+     "geometry"],
+)
+def test_mysql_bytes_edited_to_text_are_compared_as_the_text_that_is_stored(
+    source_type: str, target_type: str
+) -> None:
+    """Aurora DSQL's cast from bytea writes them as \\x and hexadecimal digits, on both write
+    paths. MySQL's own text of the bytes never matched, and encode() of a text column fails."""
+    contract = (Path(__file__).parent / "fixtures" / "text_key_contract.tsv").read_text("utf-8")
+    assert "binary(2)\tbytes\t00ab\tbytes\t00ab\t\\x00ab" in contract
+    value = "ST_AsBinary(`c`)" if source_type in ("point", "geometry") else "`c`"
+    # CHAR(92) is the backslash whatever NO_BACKSLASH_ESCAPES says.
+    source = f"CONCAT(CHAR(92 USING utf8mb4), 'x', LOWER(HEX({value})))"
+    assert _edited(source_type, target_type, False) == (source, _TEXT)
 
 
 # ---------------------------------------------------------------------------
