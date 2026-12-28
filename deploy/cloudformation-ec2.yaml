@@ -853,7 +853,7 @@ Resources:
         Fn::Sub: ${AWS::StackName}-cdc-deploy
       Description: >-
         Privileged role assumed by the app only for cdc-stack CloudFormation
-        lifecycle (create/update/delete). Holds CFN/MSK/KafkaConnect/Glue/EC2-SG/
+        lifecycle (create/update/delete). Holds CFN/MSK/KafkaConnect/EC2-SG/
         Logs/IAM-create + scoped PassRole permissions that are intentionally NOT on
         the host role.
       AssumeRolePolicyDocument:

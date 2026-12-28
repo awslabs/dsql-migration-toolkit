@@ -929,6 +929,10 @@ def test_cdc_deploy_role_logs_describe_unscoped_and_can_delete_msk(template: dic
     # Glue Schema Registry is no longer in the architecture (JSON converter, v0.1.5);
     # no Glue permissions should remain on the deploy role.
     assert not any(a.startswith("glue:") for a in actions)
+    # Nor may either template's description of the role still claim them.
+    for path in (CFN_TEMPLATE, DEPLOY_DIR / "cloudformation-ec2.yaml"):
+        role = yaml.safe_load(path.read_text(encoding="utf-8"))["Resources"]["CdcDeployRole"]
+        assert "Glue" not in role["Properties"]["Description"], path.name
 
 
 def test_task_role_does_not_hold_privileged_cdc_actions(template: dict) -> None:
