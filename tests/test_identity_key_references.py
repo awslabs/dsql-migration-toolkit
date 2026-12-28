@@ -190,6 +190,29 @@ def test_a_load_without_an_applied_conversion_creates_the_same_columns() -> None
         assert _derived_table_conversion(inputs, table).target_ddl == expected.target_ddl
 
 
+def _status_tables(child_type: str, default: "Optional[str]" = None):
+    status = _keyed("app.status", "tinyint(1)")
+    orders = _keyed("app.orders", "int", ("status_id", child_type, "app.status"))
+    orders.columns[1] = orders.columns[1].model_copy(update={"default": default})
+    return [status, orders]
+
+
+@pytest.mark.parametrize(("default", "expected"), [("0", " DEFAULT 0"), ("1", " DEFAULT 1"),
+                                                   ("TRUE", " DEFAULT 1"), (None, "")])
+def test_a_boolean_reference_takes_its_default_to_bigint(default, expected) -> None:
+    # FAILS WITHOUT THE FIX: BIGINT NOT NULL DEFAULT TRUE, which has no cast (42804), so the
+    # CREATE TABLE was refused. The key is an identity without any choice.
+    orders = _convert(_status_tables("tinyint(1)", default)).tables[1].target_ddl
+    assert f'"status_id" BIGINT NOT NULL{expected},' in orders
+
+
+def test_a_reference_that_is_an_integer_anyway_is_not_named() -> None:
+    # tinyint(1) unsigned is a smallint, which a bigint key accepts.
+    tables = _status_tables("tinyint(1) unsigned", "1")
+    assert '"status_id" SMALLINT NOT NULL DEFAULT 1,' in _convert(tables).tables[1].target_ddl
+    assert IdentityReferences(tables, {}.get, source_type=MYSQL).of_key(tables[0]) == []
+
+
 # ---------------------------------------------------------------------------
 # A primary-key choice in Schema Conversion
 # ---------------------------------------------------------------------------

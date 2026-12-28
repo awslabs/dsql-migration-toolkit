@@ -5151,7 +5151,7 @@ def _decimal_narrowing(data_type: exp.DataType) -> "Optional[tuple[bool, bool]]"
 def retyped_for_identity(column: ColumnDef) -> bool:
     """Whether Aurora DSQL refuses a foreign key from ``column``, as the conversion types it,
     to a bigint key: a numeric (a PostgreSQL ``numeric``, a MySQL ``bigint unsigned``) or a
-    boolean (a MySQL ``tinyint(1)``). An integer of any other width is accepted."""
+    boolean (a MySQL ``tinyint(1)``, signed). An integer of any other width is accepted."""
     declared = " ".join((column.mysql_type or "").lower().split())
     base = re.split(r"[\s(]", declared, maxsplit=1)[0]
     if column.type_kind == "domain":
@@ -5159,7 +5159,7 @@ def retyped_for_identity(column: ColumnDef) -> bool:
     return (
         base in ("numeric", "decimal")
         or (base == "bigint" and "unsigned" in declared)
-        or declared.startswith("tinyint(1)")
+        or (declared.startswith("tinyint(1)") and "unsigned" not in declared)
     )
 
 
@@ -5233,6 +5233,9 @@ def _follow_identity_key(
         narrowing = _decimal_narrowing(kind) if kind.this is exp.DataType.Type.DECIMAL else None
         was = kind.sql(dialect=_POSTGRES)
         column_def.set("kind", exp.DataType.build("BIGINT"))
+        for default in column_def.find_all(exp.DefaultColumnConstraint):
+            if isinstance(default.this, exp.Boolean):  # no cast from it to bigint
+                default.set("this", exp.Literal.number(int(default.this.this)))
         referenced = ", ".join(
             dict.fromkeys(
                 f"{fk.referenced_table}.{fk.referenced_columns[fk.columns.index(column.name)]}"
