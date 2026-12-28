@@ -1092,6 +1092,10 @@ def _predrop_dependent_views(
             pass
 
 
+class SchemaApplyRefusedError(RuntimeError):
+    """An apply job that ended before it changed the target; its first line says why."""
+
+
 def run_schema_apply(
     objects: Sequence[ApplyObject],
     *,

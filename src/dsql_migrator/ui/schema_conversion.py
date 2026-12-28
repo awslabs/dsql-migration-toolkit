@@ -169,6 +169,7 @@ from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
     ObjectApplyStatus,
     OccRetryingSchemaApplier,
     SchemaApplier,
+    SchemaApplyRefusedError,
     StatementApplyResult,
     TargetDdlExecutor,
     TargetExistenceChecker,
@@ -1893,6 +1894,7 @@ def build_schema_conversion_screen(
     # injected instance always wins).
     from dsql_migrator.ui.data_migration._cdc_live_writers import (
         CdcWriters,
+        cdc_writers_refusal,
         read_cdc_writers,
         render_writers_unread,
         writers_route,
@@ -2225,8 +2227,30 @@ def build_schema_conversion_screen(
                 session.workflow, WorkflowStep.SCHEMA_CONVERSION, StepStatus.IN_PROGRESS
             )
         )
+        migration_state = data_migration_state() if data_migration_state is not None else None
 
         def work(_handle: object) -> None:
+            replaced = (
+                replace_table_names(objects) if mode is ApplyMode.REPLACE and confirmed else []
+            )
+            # The dialog's check again: a CDC pipeline can start while the confirmation is open.
+            refusal = (
+                cdc_writers_refusal(
+                    session, migration_state, replaced, action="this REPLACE drops"
+                )
+                if replaced and migration_state is not None
+                else None
+            )
+            if refusal:
+                refusal = f"Nothing was dropped. {refusal}"
+                log_activity(
+                    ActivityCategory.SCHEMA_CONVERSION,
+                    "schema apply refused",
+                    status=ActivityStatus.FAILURE,
+                    detail=refusal,
+                )
+                raise SchemaApplyRefusedError(refusal)
+
             def _beat_then(fn):
                 """Wrap a per-object callback so it also reports job liveness."""
                 def _wrapped(*args, **kwargs):
@@ -2890,6 +2914,11 @@ def build_schema_conversion_screen(
             return None
 
         if mode is ApplyMode.REPLACE and confirmed and replace_table_names(one):
+            # The dialog's check again: a CDC pipeline can start while it is open.
+            writers = await _cdc_writers(replace_table_names(one))
+            if writers.found:
+                _safe_post_await_ui(client, lambda: _open_cdc_block_dialog(writers))
+                return None
             _invalidate_applied_foreign_keys(replace_table_names(one))
         results = await _run.io_bound(
             run_schema_apply, one, applier=applier, mode=mode, confirmed=confirmed,
@@ -3968,8 +3997,9 @@ def _install_poll_timer(
         if mapped is None:
             return
         if mapped is StepStatus.FAILED:
+            error = job_manager.get_error(job_id) or "Schema apply failed."
             conv_state.set_error(
-                job_manager.get_error(job_id) or "Schema apply failed."
+                error.removeprefix(f"{SchemaApplyRefusedError.__name__}: ")
             )
         elif mapped is StepStatus.DONE:
             # Request a one-shot target-browser refresh when the apply created at

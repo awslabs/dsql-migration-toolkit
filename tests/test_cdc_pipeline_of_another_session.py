@@ -904,6 +904,59 @@ def test_a_replace_of_a_table_a_pipeline_writes_is_refused(monkeypatch, go) -> N
     assert s.applier.calls == [] and s.jobs.works == []
 
 
+@pytest.mark.parametrize("go", [_apply_all, _retry_failed])
+def test_the_apply_job_is_refused_when_the_pipeline_started_after_the_click(
+    monkeypatch, go
+) -> None:
+    # FAILS WITHOUT THE FIX: nothing looked again, so the job dropped the tables.
+    s = _replace(monkeypatch, results=_failed_items())
+    go(s)
+    s.ui.click("Confirm REPLACE")
+    (work,) = s.jobs.works
+    s.account.stacks.append(_stack(cluster="c", tables=ORDERS_AND_ITEMS))
+    with pytest.raises(sc.SchemaApplyRefusedError) as refused:
+        work(SimpleNamespace(job_id="job-1"))
+    first = str(refused.value).split("\n", 1)[0]
+    assert first == (
+        f"Nothing was dropped. The CDC pipeline {OTHER} is writing to tables this REPLACE "
+        "drops: attach it in Data Migration and choose Stop CDC first."
+    )
+    assert s.applier.calls == []
+
+
+def test_a_refused_apply_job_says_why_on_the_screen(monkeypatch) -> None:
+    from dsql_migrator.core.job_manager import JobManager
+
+    s = _replace(monkeypatch)
+    jobs = JobManager()
+
+    def _refused(_handle):
+        raise sc.SchemaApplyRefusedError("Nothing was dropped. Because.\nMore.")
+
+    s.conv_state.job_id = jobs.submit(_refused)
+    jobs.wait(s.conv_state.job_id)
+    timers: list = []
+    monkeypatch.setattr(s.ui, "timer", lambda _seconds, fn, **_k: timers.append(fn))
+    sc._install_poll_timer(s.ui, jobs, s.session, s.conv_state, lambda: None)
+    timers[0]()
+    assert s.conv_state.error == "Nothing was dropped. Because."
+
+
+@pytest.mark.parametrize("mode,button", [
+    (ApplyMode.REPLACE, "Confirm REPLACE"), (ApplyMode.SKIP_IF_EXISTS, "Replace"),
+])
+def test_one_object_is_refused_when_the_pipeline_started_after_the_click(
+    monkeypatch, mode, button
+) -> None:
+    s = _replace(monkeypatch, mode=mode)
+    _one_object(s)
+    s.account.stacks.append(_stack(cluster="c", tables="shop.items"))
+    s.ui.click(button)
+    assert s.applier.calls == []
+    texts = "\n".join(s.ui.texts[s.ui.dialogs[-1]:])
+    assert "REPLACE is blocked" in texts and f"{OTHER} is writing to shop.items now." in texts
+
+
 def test_an_edited_object_is_refused_in_skip_mode_too(monkeypatch) -> None:
     s = _replace(monkeypatch, _stack(cluster="c", tables="shop.items"), mode=ApplyMode.SKIP_IF_EXISTS)
     s.conv_state.set_edited_target_ddl(
