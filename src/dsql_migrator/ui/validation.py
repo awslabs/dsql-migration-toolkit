@@ -1675,10 +1675,11 @@ def validation_stale_tables(
 
     ``loading``: a retry or a reload writes rows now (one that only submits indexes keeps
     every table loaded, so it does not count). ``unfinished``: the last load did not
-    complete the table. ``recreated``: a schema REPLACE emptied it and nothing loaded it
-    since. ``reloaded``: its last load ended after its comparison started, so a re-check is
-    all it needs. A table no longer selected is left out. A report saved without its compare
-    times is dated by when it finished. (A NEW Full Load discards the report instead.)
+    complete the table. ``recreated``: a schema REPLACE ran on it -- one that failed may have
+    left it as it was -- and nothing loaded it since. ``reloaded``: its last load ended after
+    its comparison started, so a re-check is all it needs. A table no longer selected is left
+    out. A report saved without its compare times is dated by when it finished. (A NEW Full
+    Load discards the report instead.)
     """
     from dsql_migrator.ui.data_migration._cdc_status import _current_job
     from dsql_migrator.ui.data_migration._models import _utc
@@ -1748,10 +1749,15 @@ def stale_tables_hold(
         )
     if stale.recreated:
         listed, one = _scope_missing_names(stale.recreated)
+        # Conditional: a Replace that failed may have dropped nothing.
         parts.append(
-            f"Schema Conversion recreated {listed} on Aurora DSQL after this validation, so "
-            f"{'it is' if one else 'they are'} empty: load {'it' if one else 'them'} again "
-            "on the Data Migration step (Reload specific tables)."
+            f"Schema Conversion ran Replace on {listed} after this validation. "
+            + (
+                "If that recreated the table, its rows are gone: load it again "
+                if one
+                else "The tables that it recreated have lost their rows: load them again "
+            )
+            + "on the Data Migration step (Reload specific tables)."
         )
     if stale.reloaded:
         listed, one = _scope_missing_names(stale.reloaded)
@@ -1763,7 +1769,7 @@ def stale_tables_hold(
     parts.append(f"{lead} {'it' if one else 'them'} {where}.")
     return (
         "warning",
-        "Tables changed after they were validated — cut over waits",
+        "Tables may have changed after they were validated — cut over waits",
         " ".join(parts),
     )
 
@@ -2376,7 +2382,7 @@ class ValidationState:
         self._compared_run_start: Optional[datetime] = None
         self._compared_overrides: dict[str, datetime] = {}
         self._recheck_started_wall: Optional[datetime] = None
-        # When a schema REPLACE last recreated each table (``note_tables_recreated``).
+        # When a schema REPLACE last ran on each table (``note_tables_recreated``).
         # Persisted with the report.
         self._tables_recreated_at: dict[str, datetime] = {}
         # The operator's recorded decision to cut over without the full CDC dead-letter
@@ -2496,16 +2502,16 @@ class ValidationState:
     def note_tables_recreated(
         self, tables: "Iterable[str]", *, at: Optional[datetime] = None
     ) -> None:
-        """A schema REPLACE dropped and recreated ``tables``: a comparison that started
-        before now no longer describes them (:func:`validation_stale_tables`). Kept across a
-        new run, which is dated against it."""
+        """A schema REPLACE runs on ``tables``: a comparison that started before now may no
+        longer describe them (:func:`validation_stale_tables`). Kept across a new run, which
+        is dated against it."""
         stamp = at or datetime.now(timezone.utc)
         with self._lock:
             self._tables_recreated_at.update({name: stamp for name in tables})
 
     @property
     def tables_recreated_at(self) -> "dict[str, datetime]":
-        """``{table: when a schema REPLACE last recreated it}`` (UTC)."""
+        """``{table: when a schema REPLACE last ran on it}`` (UTC)."""
         with self._lock:
             return dict(self._tables_recreated_at)
 
@@ -3740,7 +3746,7 @@ def build_validation_screen(
             if validation_stale_tables(validation_state, migration_state, job_manager):
                 _held_clause = (
                     _held_clause or ""
-                ) + "; cut over held: tables changed while they were compared"
+                ) + "; cut over held: tables may have changed while they were compared"
             # The CHECKSUM pass, named per reason (each table once): dead-lettered, then
             # REPLICA IDENTITY, then a source schema change -- as the state holds them now.
             _dlq_pass, _ri_pass, _g4_pass = forced_checksum_partition(
@@ -5516,8 +5522,8 @@ def _render_result(
     report simply covers the tables still selected, G16).
 
     ``stale`` (:func:`validation_stale_tables`): the tables whose Aurora DSQL copy changed
-    after this report compared them. The green verdict is held, and the reloaded ones get a
-    re-check button.
+    after this report compared them. The green verdict is held, and the reloaded and the
+    replaced ones get a re-check button.
 
     ``diagnose_provider`` (when given -- AI Assist on) opens the AI chat drawer
     for a mismatch; it is threaded to the verdict (run-level "Diagnose with AI"),
@@ -5582,13 +5588,14 @@ def _render_result(
     if stale and not summary.ready_for_cutover:
         _tone, _header, _stale_body = stale_tables_hold(stale, where="here")
         render_notice(ui, tone=_tone, header=_header, body=_stale_body)
-    if stale.reloaded:
+    _comparable = [*stale.recreated, *stale.reloaded]
+    if _comparable:
         with ui.row().classes("w-full justify-end items-center gap-2"):  # type: ignore[attr-defined]
             if recheck_provider is not None:
                 ui.button(  # type: ignore[attr-defined]
-                    f"Re-check {len(stale.reloaded)} table(s)",
+                    f"Re-check {len(_comparable)} table(s)",
                     icon="fact_check",
-                    on_click=lambda: recheck_provider(list(stale.reloaded)),
+                    on_click=lambda: recheck_provider(_comparable),
                 ).props("no-caps color=primary")
             elif rechecking_tables:
                 ui.spinner(size="sm")  # type: ignore[attr-defined]

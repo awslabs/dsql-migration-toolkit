@@ -25,7 +25,11 @@ from dsql_migrator.core.models import (
     ValidationReport,
 )
 from dsql_migrator.ui.data_migration import MigrationType
-from dsql_migrator.ui.validation import ValidationState
+from dsql_migrator.ui.validation import (
+    ValidationState,
+    stale_tables_hold,
+    validation_stale_tables,
+)
 from dsql_migrator.ui.workflow import WorkflowStep, get_status, with_status
 
 from tests.test_g12_table_set_after_load import _c, _cutover, _job, _Jobs, _report
@@ -41,8 +45,9 @@ BEFORE, COMPARED, AFTER = T0, T0 + timedelta(hours=1), T0 + timedelta(hours=2)
 
 PASSED = "Validation passed — you're ready to switch your app to DSQL"
 FINISH = "I've cut over to DSQL"
-CHANGED = "Tables changed after they were validated — cut over waits"
+CHANGED = "Tables may have changed after they were validated — cut over waits"
 LOADING = "A Full Load is running — cut over waits until it finishes"
+REPLACED_B = "Schema Conversion ran Replace on b after this validation"
 
 
 def _loaded(name, at=BEFORE, status="DONE", **kw):
@@ -191,19 +196,74 @@ def test_a_schema_replace_holds_until_the_table_is_loaded_and_compared(monkeypat
     s.ui.texts.clear()
     s.content(lambda: None)
     assert CHANGED in _body(s) and FINISH not in _body(s)
-    assert "Schema Conversion recreated b on Aurora DSQL after this validation" in _body(s)
-    assert "Reload specific tables" in _body(s)
+    assert REPLACED_B in _body(s) and "Reload specific tables" in _body(s)
     # Loaded again: only the comparison is left.
     job.chunks[1].finished_at = AFTER + timedelta(minutes=5)
     s.ui.texts.clear()
     s.content(lambda: None)
     assert "b was loaded again after this validation" in _body(s)
-    assert "Schema Conversion recreated" not in _body(s)
+    assert "ran Replace" not in _body(s)
     s.vstate._recheck_started_wall = AFTER + timedelta(minutes=10)
     s.vstate.merge_recheck_result(_report("b").items)
     s.ui.texts.clear()
     s.content(lambda: None)
     assert PASSED in _body(s)
+
+
+def test_a_validation_after_the_replace_releases_it(monkeypatch) -> None:
+    """The way on when the table was not reloaded, or the Replace changed nothing."""
+    job = _job("DONE", [_loaded("a"), _loaded("b")], counts={"a": 1, "b": 1})
+    s = _held(monkeypatch, job)
+    s.vstate.note_tables_recreated(["b"], at=AFTER)
+    s.vstate._run_started_wall = AFTER + timedelta(minutes=10)
+    s.vstate.set_result(_report("a", "b"))
+    s.ui.texts.clear()
+    s.content(lambda: None)
+    assert PASSED in _body(s) and CHANGED not in _body(s)
+
+
+def test_a_failed_replace_is_not_said_to_have_emptied_its_tables(monkeypatch) -> None:
+    """A Replace marks its tables before the first DROP, so it also holds them when Aurora DSQL
+    refused the DROP: the notice said they were recreated and empty, and asked for a reload."""
+    from tests.test_v596_replace_trigger_disclosure import _TABLES, _screen
+
+    vstate = ValidationState()
+    screen = _screen(monkeypatch, triggers={}, on_replaced=vstate.note_tables_recreated)
+
+    def _refused(*_args):
+        raise RuntimeError("cannot drop table because other objects depend on it")
+
+    monkeypatch.setattr(screen.applier, "apply_object", _refused)
+    screen.runner()
+    screen.ui.run_timers()
+    screen.ui.click("Confirm REPLACE")
+    screen.jobs.works[0](SimpleNamespace(heartbeat=lambda: None))
+    assert set(vstate.tables_recreated_at) == set(_TABLES)
+    vstate.set_result(_report(*_TABLES))
+    vstate._compared_run_start = COMPARED
+    _tone, header, body = stale_tables_hold(validation_stale_tables(vstate, None, None))
+    assert header == CHANGED
+    for claim in ("recreated shop", "are empty", "is empty"):
+        assert claim not in body
+    assert "Schema Conversion ran Replace on shop.orders, shop.items after" in body
+    assert "The tables that it recreated have lost their rows: load them again" in body
+    assert body.endswith("Then re-check them on the Validation step.")
+
+
+def test_one_objects_replace_marks_its_table_before_and_after(monkeypatch) -> None:
+    """A validation that started while the object was applied may have read the old table."""
+    import asyncio
+
+    from tests.test_v596_replace_trigger_disclosure import _screen
+
+    steps: list = []
+    s = _screen(monkeypatch, triggers={}, on_replaced=lambda names: steps.append(list(names)))
+    real = s.applier.apply_object
+    monkeypatch.setattr(
+        s.applier, "apply_object", lambda *a: (steps.append("apply"), real(*a))[1])
+    asyncio.run(s.apply_object("shop.orders"))
+    s.ui.click("Confirm REPLACE")
+    assert steps == [["shop.orders"], "apply", ["shop.orders"]]
 
 
 def test_the_schema_screen_names_the_tables_it_replaces(monkeypatch) -> None:
@@ -300,6 +360,24 @@ def test_the_validation_verdict_waits_for_a_reloaded_table_and_offers_the_re_che
     assert "Ready for cut-over" in s.ui.body() and CHANGED not in s.ui.body()
 
 
+def test_the_validation_step_offers_the_re_check_of_a_replaced_table(monkeypatch) -> None:
+    """It is what releases a table that the Replace left as it was, without a full run."""
+    job = _job("DONE", [_loaded("orders"), _loaded("customers")],
+               counts={"orders": 1, "customers": 1})
+    s = _validation(monkeypatch, job)
+    s.vstate.note_tables_recreated(["orders"], at=AFTER)
+    s.ui.texts.clear()
+    s.ui.clicks.clear()
+    s.content(lambda: None)
+    assert "Schema Conversion ran Replace on orders after this validation" in s.ui.body()
+    (recheck,) = [cb for text, cb in s.ui.clicks if text == "Re-check 1 table(s)"]
+    recheck()
+    assert s.manager.wait(s.vstate.job_id, timeout=5.0) is True
+    s.ui.texts.clear()
+    s.content(lambda: None)
+    assert "Ready for cut-over" in s.ui.body() and CHANGED not in s.ui.body()
+
+
 def test_the_validation_verdict_of_a_normal_run_is_unchanged(monkeypatch) -> None:
     job = _job("DONE", [_loaded("orders"), _loaded("customers")],
                counts={"orders": 1, "customers": 1})
@@ -321,7 +399,7 @@ def test_a_load_that_ends_during_the_comparison_is_logged_as_held(monkeypatch) -
         job.chunks[0], "finished_at", datetime.now(timezone.utc))
     s.run()
     detail = _g1_detail(s.logged, "validation completed")
-    assert "; cut over held: tables changed while they were compared" in detail
+    assert "; cut over held: tables may have changed while they were compared" in detail
     assert "ready for cut-over" not in detail
 
 

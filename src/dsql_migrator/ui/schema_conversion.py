@@ -2723,6 +2723,9 @@ def build_schema_conversion_screen(
             # reproduced the recreate failure verbatim until it was given the pre-drop too.
             predrop_foreign_keys=_predrop_replace_blocking_foreign_keys,
         )
+        if mode is ApplyMode.REPLACE and confirmed and replace_table_names(one):
+            # Again at the end, as the bulk apply does.
+            _invalidate_applied_foreign_keys(replace_table_names(one))
         _invalidate_applier_cache_if_target_changed(results)
         conv_state.merge_apply_results(results)
         # The same per-object audit line the bulk path writes. Without it this button --

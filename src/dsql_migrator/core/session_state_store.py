@@ -353,8 +353,8 @@ class SessionSnapshot(BaseModel):
     # none, which the gate reads as "compare time unknown" -- unproven, never resolved.
     validation_run_started_at: Optional[datetime] = None
     validation_compared_from: dict[str, datetime] = Field(default_factory=dict)
-    # When a schema REPLACE last recreated each table: a comparison from before it no longer
-    # describes the table.
+    # When a schema REPLACE last ran on each table: a comparison from before it may no longer
+    # describe the table.
     validation_tables_recreated_at: dict[str, datetime] = Field(default_factory=dict)
     validation_cdc_dlq_waiver: Optional[CdcDlqWaiver] = None
     # The operator's recorded decision to cut over without CHECKSUM proof for re-keyed tables

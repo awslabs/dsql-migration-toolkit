@@ -79,7 +79,7 @@ cut over 여부는 Validation 단계의 결과로 결정하세요.
 | **Row counts match, but records are unverified** | 단일 컬럼 정수 키를 가진 테이블이 없어서 레코드를 하나도 대조하지 못했습니다. | **Row count + checksum**으로 다시 실행합니다. 그때까지 Cut over는 열리지 않습니다. |
 | **Tables match — cut over waits until the result covers every migrated table** | 나중에 선택한 테이블의 결과가 없습니다. | 그 테이블을 적재하고 Validation을 다시 실행하거나, **Objects to validate**에서 끕니다. |
 | **Tables match — cut over waits …** 또는 **is held …** 뒤에 CDC 변경, REPLICA IDENTITY, 소스 스키마가 나옴 | 테이블은 일치하지만 CDC가 변경을 놓쳤을 수 있습니다. | **Re-check N table(s) with CHECKSUM**이 보이면 선택합니다. [§5.5](#55-cdc-dead-letter와-cut-over), [§5.6](#56-재키잉된-postgresql-테이블과-cut-over), [§5.7](#57-소스-스키마-변경과-cut-over) 중 해당하는 절을 보세요. |
-| **Tables changed after they were validated — cut over waits** 또는 **A Full Load is running — cut over waits until it finishes** | 비교한 뒤에 테이블을 다시 적재했거나 Schema Conversion에서 다시 만들었습니다. | 적재가 끝날 때까지 기다린 다음, 알림에 나온 테이블을 **Re-check**합니다. |
+| **Tables may have changed after they were validated — cut over waits** 또는 **A Full Load is running — cut over waits until it finishes** | 비교한 뒤에 테이블을 다시 적재했거나 Schema Conversion에서 **Replace**를 실행했습니다. | 적재가 실행 중이면 끝날 때까지 기다립니다. 적재가 덜 끝난 테이블이나 **Replace**로 다시 만들어진 테이블은 먼저 적재합니다(**Retry unfinished tables** 또는 **Reload specific tables**). 그런 다음 해당 테이블을 **Re-check**합니다. |
 | **The missing rows are explained — accept the gap or fix the source and reload** | 누락된 행이 모두 적재할 때 저장하지 못한 행입니다. 그 테이블의 나머지 행은 값이 같은지 확인되지 않았습니다. | [누락된 행](#누락된-행)을 보세요. |
 | **Not ready for cut-over** | 통과하지 못한 테이블이 있거나 고아 행이 발견되었습니다. | [§5.4](#54-불일치-조사와-복구)를 보세요. |
 
