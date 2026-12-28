@@ -519,9 +519,10 @@ def identity_sync_extras(
     table_names: "Sequence[str]",
 ) -> "dict[str, object]":
     """The keyword arguments every identity sync passes beyond the tables: the source's
-    own counters (a floor, so ids it issued and deleted are not issued again) and the
+    own counters (a floor, so ids it issued and deleted are not issued again), the
     tables whose applied conversion makes the key an identity (one that is not an identity
-    on the target is then reported, never a quiet no-op). Empty entries are left out."""
+    on the target is then reported, never a quiet no-op) and the generated column both are
+    about. Empty entries are left out."""
     from dsql_migrator.ui.schema_conversion_apply import identity_from_ddl
 
     names = set(table_names)
@@ -538,6 +539,9 @@ def identity_sync_extras(
     }
     if expected:
         extras["expected_identity"] = expected
+    generated = {t.name: t.auto_increment_column for t in in_scope if t.auto_increment_column}
+    if generated:
+        extras["generated_columns"] = generated
     return extras
 
 

@@ -2501,6 +2501,7 @@ def sync_identity_sequences(
     connection_factory: Callable[[], Any],
     source_next_values: "Optional[Mapping[str, int]]" = None,
     expected_identity: "Collection[str]" = (),
+    generated_columns: "Optional[Mapping[str, str]]" = None,
     heartbeat: "Optional[Callable[[], None]]" = None,
 ) -> dict[str, "Union[int, str, None]"]:
     """Advance each target identity sequence past the loaded rows.
@@ -2517,12 +2518,15 @@ def sync_identity_sequences(
     statements and a DDL per table, and hundreds of tables were one silence the job
     manager's stall watchdog reaps.
 
-    Every identity column of the table is restarted, the primary key's first. With several,
-    ``source_next_values`` is the key's floor only: it is the key's own counter.
+    Every identity column of the table is restarted, the generated key's first. The key is the
+    one ``generated_columns`` (table -> the source's generated column) names: the counters and
+    ``expected_identity`` are about that column, and MySQL allows AUTO_INCREMENT outside the
+    primary key. For a table it does not name, the key is the target's primary key. Any other
+    identity column continues past its own rows only.
 
-    Per-table result value (the key's, when the table has several identity columns):
+    Per-table result value (the key's, never another identity column's):
     - ``int`` -- the ``RESTART WITH`` value actually applied (the sequence advanced);
-    - ``None`` -- nothing to do (no identity column / empty table);
+    - ``None`` -- nothing to do (the key is no identity column / empty table);
     - ``str`` -- the sync **FAILED** for this table, carrying a short value-free reason.
       Either the identity-column catalog read errored (an unreadable table is NOT the
       same as "no identity column" -- treating it as the latter silently skips a table
@@ -2559,6 +2563,7 @@ def sync_identity_sequences(
     out: dict[str, Optional[int]] = {}
     floors = dict(source_next_values or {})
     expected = set(expected_identity or ())
+    generated = dict(generated_columns or {})
     # RECONNECT per table, and never let one table's connection loss discard the work
     # already recorded. This pass runs at the END of a load that can have taken hours, so
     # its connection is the most likely in the tool to be dead: a DSQL IAM token is
@@ -2613,13 +2618,14 @@ def sync_identity_sequences(
                         (pg_stored_name(bare),),
                     )
                 columns = [str(row[0]) for row in cursor.fetchall() or []]
-                # Which one is the key's: the catalog lists them in no set order, and a
-                # second identity column (declared for a sequence-fed non-key column) may
-                # come first.
-                key_columns = (
-                    set(read_target_primary_key(connection, name)) if len(columns) > 1
-                    else set(columns)
-                )
+                # Which one is the key's, even when there is only one: it can belong to a
+                # sequence-fed non-key column, beside a key applied as a plain integer.
+                if generated.get(name):
+                    key_columns = {pg_stored_name(generated[name])}
+                elif columns:
+                    key_columns = set(read_target_primary_key(connection, name))
+                else:
+                    key_columns = set()
             except Exception as exc:  # noqa: BLE001 - unreadable catalog is a FAILURE
                 _safe_close(cursor)
                 # A catalog read that ERRORED is not "no identity column" (a silent

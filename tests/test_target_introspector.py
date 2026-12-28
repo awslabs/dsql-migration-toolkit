@@ -801,7 +801,7 @@ class _SeqCursor:
 
 class _SeqConnection:
     def __init__(
-        self, *, identity_by_table: dict, max_pk, position=None, primary_key=()
+        self, *, identity_by_table: dict, max_pk, position=None, primary_key=("id",)
     ) -> None:
         # {table: its identity column, or several in the order the catalog lists them}
         self.identity_by_table = identity_by_table
@@ -936,21 +936,66 @@ def test_a_second_identity_column_that_fails_fails_its_table_by_name() -> None:
     assert len(conn.restarts) == 1 and '"id" RESTART WITH 743' in conn.restarts[0]
 
 
-def test_a_plain_key_beside_another_identity_column_is_still_reported() -> None:
+def test_a_key_that_fails_leaves_the_other_columns_for_the_retry() -> None:
+    from dsql_migrator.core.target_introspector import sync_identity_sequences
+
+    class _Fails(_SeqCursor):
+        def execute(self, statement: object, parameters: object = None) -> None:
+            super().execute(statement, parameters)
+            if 'MAX("id")' in self._c.executed[-1]:
+                raise RuntimeError("the connection is lost")
+
+    class _Connection(_SeqConnection):
+        def cursor(self) -> _SeqCursor:
+            return _Fails(self)
+
+    conn = _Connection(
+        identity_by_table={"o": ("ticket_no", "id")}, max_pk={"id": 742, "ticket_no": 7000},
+    )
+    out = sync_identity_sequences(["public.o"], connection_factory=lambda: conn)
+    # The key's own reason, and nothing sent on the connection it lost.
+    assert out == {"public.o": "RuntimeError: the connection is lost"}
+    assert conn.restarts == [] and conn.closed
+
+
+@pytest.mark.parametrize("generated", [{}, {"public.o": "id"}])
+@pytest.mark.parametrize("others", [("a_no",), ("a_no", "b_no")])
+def test_a_plain_key_beside_another_identity_column_is_still_reported(others, generated) -> None:
+    """With one such column, it took the key's restart and read as the key: an INSERT without
+    the key then failed after cut over."""
     from dsql_migrator.core.target_introspector import (
         NOT_AN_IDENTITY_REASON,
         sync_identity_sequences,
     )
 
-    conn = _SeqConnection(
-        identity_by_table={"o": ("a_no", "b_no")}, primary_key=("id",),
-        max_pk={"a_no": 1, "b_no": 2},
-    )
+    conn = _SeqConnection(identity_by_table={"o": others}, max_pk={"a_no": 90, "b_no": 90})
     out = sync_identity_sequences(
-        ["public.o"], connection_factory=lambda: conn, expected_identity={"public.o"}
+        ["public.o"], connection_factory=lambda: conn, expected_identity={"public.o"},
+        source_next_values={"public.o": 5001}, generated_columns=generated,
     )
     assert out == {"public.o": NOT_AN_IDENTITY_REASON}
-    assert len(conn.restarts) == 2
+    # The other columns still continue past their own rows, never at the key's counter.
+    assert [ddl.split("ALTER COLUMN ")[1] for ddl in conn.restarts] == [
+        f'"{column}" RESTART WITH 91' for column in others
+    ]
+
+
+def test_an_auto_increment_column_outside_the_primary_key_keeps_its_counter() -> None:
+    """MySQL allows AUTO_INCREMENT on any indexed column (a uuid key beside a running number):
+    the source's counter is that column's, and it is the one the conversion made an identity."""
+    from dsql_migrator.core.target_introspector import sync_identity_sequences
+
+    conn = _SeqConnection(
+        identity_by_table={"o": "order_no"}, primary_key=("order_uuid",), max_pk=90,
+    )
+    out = sync_identity_sequences(
+        ["shop.o"], connection_factory=lambda: conn, expected_identity={"shop.o"},
+        source_next_values={"shop.o": 5001}, generated_columns={"shop.o": "order_no"},
+    )
+    assert out == {"shop.o": 5001}
+    assert [ddl.split("ALTER COLUMN ")[1] for ddl in conn.restarts] == [
+        '"order_no" RESTART WITH 5001'
+    ]
 
 
 def test_a_key_the_conversion_makes_an_identity_but_the_target_does_not_is_reported() -> None:

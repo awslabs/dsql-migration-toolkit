@@ -86,6 +86,8 @@ class _Cur:
         text = statement if isinstance(statement, str) else statement.as_string(None)
         if "is_identity" in text:
             self.rows = [("id",)] if f"{params[0]}.{params[1]}" in self.target.t else []
+        elif "indisprimary" in text:
+            self.rows = [("id",)]
         elif text.startswith("SELECT MAX("):
             schema, table = re.search(r'FROM "([^"]+)"\."([^"]+)"', text).groups()
             self.rows = [(self.target.max_id(f"{schema}.{table}"),)]
@@ -252,6 +254,7 @@ def test_the_cut_over_sync_reaches_an_identity_table_left_out_of_the_validation(
     assert asked == [[EVENTS, ORDERS]]
     assert extras["source_next_values"] == {ORDERS: 1201, EVENTS: 5_800_101}
     assert set(extras["expected_identity"]) == {ORDERS, EVENTS}
+    assert extras["generated_columns"] == {ORDERS: "id", EVENTS: "id"}
     assert s.vstate.cutover_identity_sync == {ORDERS: 1201, EVENTS: 5_800_101}
     assert s.vstate.cutover_identity_sync_covered == (ORDERS, EVENTS)
 
