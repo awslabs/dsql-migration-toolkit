@@ -6324,7 +6324,10 @@ def _end_aborted_table_loop(
             # the error says what to do.
             reason, remedy = reason.removeprefix(f"{type(exc).__name__}: "), ""
         raise FullLoadIncompleteError(
-            aborted_load_message(reason, remedy, missing_views)
+            aborted_load_message(
+                reason, remedy, missing_views,
+                cdc=getattr(getattr(migrator, "_inputs", None), "is_cdc_migration", False),
+            )
         ) from exc
 
 
@@ -6976,11 +6979,14 @@ def incomplete_load_message(
     )
 
 
-def aborted_load_message(reason: str, remedy: str, missing_views: "Sequence[str]") -> str:
+def aborted_load_message(
+    reason: str, remedy: str, missing_views: "Sequence[str]", *, cdc: bool = False
+) -> str:
     """The ``FullLoadIncompleteError`` text of a run whose table loop raised; ``remedy`` is
     ``""`` for a ``reason`` that states its own. Within :data:`_PERSISTED_ERROR_CAP`: as many
     view names as fit beside the whole reason (the activity log has a line for each), and only
-    then is the reason cut, never the remedy."""
+    then is the reason cut, never the remedy. ``cdc``: a Full load + CDC run, whose views must
+    be back before CDC starts (Schema Conversion applies nothing while it streams)."""
     head, advice = f"{reason}{'' if reason.endswith(('.', ')')) else '.'}", ""
     if remedy:
         head, advice = f"Full Load incomplete: {reason}.", f" {remedy}."
@@ -6988,17 +6994,18 @@ def aborted_load_message(reason: str, remedy: str, missing_views: "Sequence[str]
     if missing_views:
         count = len(missing_views)
         noun = "this view" if count == 1 else "these views"
+        then = "Then, before CDC, apply" if cdc else "Then apply"
         for shown in range(min(count, 10), 0, -1):
             more = f" and {count - shown} more" if count > shown else ""
             views = (
-                f" Then apply {noun} again in Schema Conversion: "
+                f" {then} {noun} again in Schema Conversion: "
                 f"{', '.join(missing_views[:shown])}{more}."
             )
             if len(head) + len(views) <= room:
                 break
         else:
             views = (
-                f" Then apply {count} view{'' if count == 1 else 's'} again "
+                f" {then} {count} view{'' if count == 1 else 's'} again "
                 "(see the activity log)."
             )
         advice += views

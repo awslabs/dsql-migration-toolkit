@@ -679,7 +679,10 @@ def test_the_line_of_a_missing_view_says_to_apply_it_before_cdc_starts(
         if fails:
             raise RuntimeError("no connection")
 
-    _aborted_reload(monkeypatch, exc=RuntimeError("cannot go on"), create=_create, cdc=cdc)
+    rig, _dropped, _created = _aborted_reload(
+        monkeypatch, exc=RuntimeError("cannot go on"), create=_create, cdc=cdc)
+    # The step's message says it as well.
+    assert ("Then, before CDC, apply these views again" in rig.error) is cdc
     lines = [e[3] for e in events if e[0] == "view not re-created after reload"]
     assert len(lines) == (3 if fails else 2)
     for line in lines:
@@ -712,26 +715,28 @@ def test_a_run_whose_views_are_all_back_keeps_its_own_error(monkeypatch, events)
     assert rig.error == "RuntimeError: cannot go on"
 
 
-@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("retry,cdc", [(False, False), (True, False), (False, True)])
 @pytest.mark.parametrize("detail,kept", [
     ("constraint fk_lines_docs on table app.doc_lines depends on table app.docs",
      "the foreign key app.doc_lines.fk_lines_docs still depends on it and was not dropped. Drop it "
      "and re-run, or use Append. (Not DROP ... CASCADE — it deletes dependents.) Re-apply foreign "
-     "keys after the next load. Then apply"),
+     "keys after the next load. Then"),
     ("view app.v_other depends on table app.docs",
      "the view app.v_other still depends on it. Select that view in the object browser as well and "
      "re-run the apply — it is then dropped before the table is recreated, and recreated afterwards."),
 ])
 def test_a_table_that_cannot_be_dropped_keeps_its_own_remedy(
-    monkeypatch, events, detail, kept, retry  # noqa: F811
+    monkeypatch, events, detail, kept, retry, cdc  # noqa: F811
 ) -> None:
     # A retry meets the same DROP: only what the error says helps.
     views = {**_VIEWS, "app.v_both": 'CREATE VIEW "app"."v_both" AS SELECT p.id FROM "plain" p'}
     error = f"cannot drop table docs because other objects depend on it\nDETAIL:  {detail}"
     rig, _dropped, _created = _aborted_reload(
-        monkeypatch, exc=SchemaApplyError(dependent_objects_hint(error)), views=views, retry=retry)
+        monkeypatch, exc=SchemaApplyError(dependent_objects_hint(error)), views=views, retry=retry,
+        cdc=cdc)
     assert rig.error.startswith(f"FullLoadIncompleteError: Cannot replace this table: {kept}")
-    assert rig.error.endswith(" Then apply 3 views again (see the activity log).")
+    assert rig.error.endswith(
+        f" Then{', before CDC,' if cdc else ''} apply 3 views again (see the activity log).")
     assert "Use Retry unfinished tables" not in rig.error
     assert set(_missing_views(events)) == {"app.v_plain", "app.v_top", "app.v_both"}
 
@@ -765,11 +770,15 @@ def test_a_reason_that_fits_is_kept_whole_before_the_view_names() -> None:
 ])
 @pytest.mark.parametrize("count", [1, 2, 9, 250])
 @pytest.mark.parametrize("width", [8, 120])
-def test_the_message_keeps_the_advice_within_the_saved_length(reason, remedy, count, width) -> None:
+@pytest.mark.parametrize("cdc", [False, True])
+def test_the_message_keeps_the_advice_within_the_saved_length(
+    reason, remedy, count, width, cdc
+) -> None:
     views = [f"app.{i:0{width}d}" for i in range(count)]
-    text = engine.aborted_load_message(reason, remedy, views)
+    text = engine.aborted_load_message(reason, remedy, views, cdc=cdc)
     assert len(text) <= engine._PERSISTED_ERROR_CAP
-    assert f". {remedy}. Then apply " in text and (reason in text or len(reason) == 400)
+    then = "Then, before CDC, apply" if cdc else "Then apply"
+    assert f". {remedy}. {then} " in text and (reason in text or len(reason) == 400)
     named = sum(view in text for view in views)
     assert named == count or f" and {count - named} more." in text or (
         named == 0 and f"apply {count} view{'' if count == 1 else 's'} again (see the activity log)." in text)
