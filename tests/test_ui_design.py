@@ -11,6 +11,9 @@ keeping them correct keeps the whole app's visual language consistent.
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import pytest
 
 from dsql_migrator.ui.design import (
@@ -28,7 +31,9 @@ from dsql_migrator.ui.design import (
     button_spinner,
     chip_group_index,
     chip_group_text_class,
+    fenced_code,
     inline_hint,
+    render_code,
     render_notice,
     schema_chip_classes,
     section_header,
@@ -1606,3 +1611,99 @@ def test_button_spinner_is_a_small_primary_spinner_after_the_label() -> None:
     assert shown.classes_seen == ["ml-2"] and shown.visible is True
     hidden = button_spinner(_Ui(), visible=False)
     assert hidden.visible is False
+
+
+# ---------------------------------------------------------------------------
+# Code box: text from a database, a log or the AI stays text
+# ---------------------------------------------------------------------------
+
+_FORM = '<form action="https://ext.invalid/"><input type="password"></form>'
+_IMAGE = "<img src=\"https://ext.invalid/x.png\">\n![x](https://ext.invalid/y.png)"
+# A view definition keeps the line breaks inside its string literals, so any line can be there.
+_BREAKOUTS = [
+    f"SELECT '\n```\n{_FORM}\n{_IMAGE}\n```\n' AS a",
+    f"SELECT '\n````\n{_FORM}\n```\n{_IMAGE}\n' AS a",
+    f"-- ends a line with a fence ``````\n{_FORM}\n{_IMAGE}",
+    f"```\n{_FORM}\n{_IMAGE}",
+    f"{_FORM}\n{_IMAGE}\n```",
+    f"  ```\n  {_FORM}\n{_IMAGE}\n  ```sql",
+    f"```\r\n{_FORM}\r\n{_IMAGE}\r\n```\r\n",
+]
+
+
+def _html(markdown: str) -> str:
+    """The HTML that ``ui.markdown`` sends to the browser."""
+    from nicegui.elements.markdown import prepare_content
+
+    return prepare_content(markdown, extras="fenced-code-blocks tables")
+
+
+def _tags(html: str) -> set[str]:
+    return set(re.findall(r"<([A-Za-z]\w*)", html))
+
+
+@pytest.mark.parametrize("language", ["", "sql", "text"])
+@pytest.mark.parametrize("text", _BREAKOUTS)
+def test_nothing_in_the_text_closes_a_fenced_block(text: str, language: str) -> None:
+    html = _html(fenced_code(text, language))
+    assert _tags(html) <= {"div", "pre", "span", "code"}
+    assert html.count("<pre") == 1
+
+
+def test_a_text_without_backticks_gets_the_usual_fence() -> None:
+    assert fenced_code("SELECT 1", "sql") == "```sql\nSELECT 1\n```"
+    assert fenced_code("SELECT `a`") == "```\nSELECT `a`\n```"
+
+
+@pytest.fixture()
+def page():
+    """A page of the real NiceGUI to build elements in (no server, no browser)."""
+    from nicegui import Client, ui
+
+    client = Client(ui.page("/test-render-code"), request=None)
+    try:
+        with client:
+            yield ui
+    finally:
+        client.delete()
+
+
+@pytest.mark.parametrize("language", ["sql", "python", None])
+@pytest.mark.parametrize("text", _BREAKOUTS)
+def test_the_code_box_shows_a_line_of_backticks_as_code(page, text: str, language) -> None:
+    # ui.code fences with three backticks, so such a line ended the box and what followed it
+    # was drawn on the page: a form that asks for a password, an image from another site.
+    block = render_code(page, text, language=language)
+    html = block.markdown.props["innerHTML"]
+    assert _tags(html) <= {"div", "pre", "span", "code"}
+    assert html.count("<pre") == 1
+    assert "&lt;" in html
+    # The browser's own filter stays on, and the copy button copies the text as it is.
+    assert block.markdown.props["sanitize"] is True
+    assert block.props["content"].splitlines() == [
+        line[len(text) - len(text.lstrip(" ")):] for line in text.splitlines()
+    ]
+
+
+def test_the_code_box_follows_a_later_text(page) -> None:
+    block = render_code(page, _BREAKOUTS[0], language="sql")
+    block.set_content(_BREAKOUTS[1])
+    html = block.markdown.props["innerHTML"]
+    assert _tags(html) <= {"div", "pre", "span", "code"} and "````" in html
+
+
+def test_the_code_box_of_an_ordinary_text_is_ui_code(page) -> None:
+    ours = render_code(page, "SELECT a < b", language="sql")
+    theirs = page.code("SELECT a < b", language="sql")
+    assert ours.markdown.props["innerHTML"] == theirs.markdown.props["innerHTML"]
+    assert type(ours) is type(theirs)
+
+
+def test_every_screen_uses_the_code_box_and_no_screen_replaces_the_browsers_filter() -> None:
+    root = Path(__file__).resolve().parents[1] / "src" / "dsql_migrator" / "ui"
+    for path in sorted(root.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        if path.name != "design.py":
+            assert not re.search(r"(?<!`)\bui\.code\(", text), f"{path.name}: use render_code"
+        # NiceGUI switches the browser's filter off for any sanitize= that is not True.
+        assert "sanitize=" not in text, path.name

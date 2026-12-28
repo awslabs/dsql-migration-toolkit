@@ -61,3 +61,33 @@ def test_first_run_orientation_panel_expands(page: Page) -> None:
 def test_locked_step_is_gated_before_connect(page: Page) -> None:
     # A workflow step advertises it is locked until a connection is verified.
     expect(page.get_by_text("Locked until connected").first).to_be_visible()
+
+
+def test_no_page_breaks_the_content_security_policy(page_unlocked: Page) -> None:
+    # The page may load only what the tool serves. A blocked style, font or image shows as a
+    # console error, on the step that needs it.
+    refused: list[str] = []
+    page_unlocked.on(
+        "console",
+        lambda message: refused.append(message.text)
+        if "Content Security Policy" in message.text
+        else None,
+    )
+    page_unlocked.reload(wait_until="networkidle")
+    for step in (
+        "1. Evaluation",
+        "2. Schema Conversion",
+        "3. Data Migration",
+        "4. Validation",
+        "5. Cut over",
+        "Query Converter",
+    ):
+        page_unlocked.get_by_text(step, exact=False).first.click()
+        page_unlocked.wait_for_timeout(800)
+    assert refused == []
+    # And it is in force: an image of another site is not requested.
+    page_unlocked.evaluate(
+        "document.body.append(Object.assign(new Image(), {src: 'https://ext.invalid/x.png'}))"
+    )
+    page_unlocked.wait_for_timeout(300)
+    assert len(refused) == 1 and "ext.invalid" in refused[0]

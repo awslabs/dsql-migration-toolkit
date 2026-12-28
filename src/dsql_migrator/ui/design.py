@@ -34,10 +34,13 @@ Design rules:
   button (optionally with a "…"/"Stopping…" label, a separate ``ui.spinner``
   beside it, or :func:`button_spinner` after its label) -- not with
   ``button.props("loading")``.
+- **Code: :func:`render_code`, never ``ui.code``.** The text comes from a database, a log
+  or the AI, and ``ui.code`` lets a line of three backticks in it end the code box.
 """
 
 from __future__ import annotations
 
+import re
 from contextlib import contextmanager
 from typing import Optional, Tuple
 
@@ -226,6 +229,39 @@ def button_spinner(ui, *, visible: bool = True):
     spinner = ui.spinner(size="1em", color="primary").classes("ml-2")
     spinner.set_visibility(visible)
     return spinner
+
+
+# ---------------------------------------------------------------------------
+# Code box
+# ---------------------------------------------------------------------------
+
+
+def fenced_code(text: str, language: str = "") -> str:
+    """``text`` as a fenced Markdown code block that nothing in ``text`` can close.
+
+    A run of as many backticks as the fence has ends the block, and Markdown renders what
+    follows it, HTML included. The fence is one longer than the longest run in ``text``.
+    """
+    longest = max(map(len, re.findall("`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}{language}\n{text}\n{fence}"
+
+
+def render_code(ui, text: str, *, language: Optional[str] = "python"):
+    """``ui.code`` for any text: use this one everywhere, as :func:`fenced_code` says why.
+
+    ``ui.code`` always fences with three backticks. When ``text`` holds that many, the box
+    keeps its look and its copy button and only its Markdown is fenced again.
+    """
+    block = ui.code(text, language=language)
+    if "```" in text:
+        from nicegui import binding
+
+        binding.remove([block.markdown])
+        block.markdown.bind_content_from(
+            block, "content", lambda content: fenced_code(content, language or "")
+        )
+    return block
 
 
 # ---------------------------------------------------------------------------
@@ -890,6 +926,8 @@ __all__ = [
     "notice_box_classes",
     "notice_container",
     "render_notice",
+    "fenced_code",
+    "render_code",
     "ACTIVITY_EVENT_STYLE",
     "render_activity_event",
     "render_segmented_bar",

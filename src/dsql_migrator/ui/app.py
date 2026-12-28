@@ -1566,6 +1566,35 @@ def restrict_allowed_hosts(app: object, config: AppConfig) -> None:
     )
 
 
+# What a page of the tool may load and submit to: nothing outside the tool, so markup in a
+# text that a database, a log or the AI supplied cannot send data out as it renders. NiceGUI
+# starts each page with inline scripts and evaluates handlers, so a script-src would have to
+# allow what it is there to refuse. connect-src is left out too: 'self' does not cover the
+# websocket in every browser, or behind every proxy.
+CONTENT_SECURITY_POLICY = (
+    "img-src 'self' data: blob:; media-src 'self'; font-src 'self' data:; "
+    "style-src 'self' 'unsafe-inline'; form-action 'self'"
+)
+
+
+class ContentSecurityPolicyMiddleware:
+    """Send :data:`CONTENT_SECURITY_POLICY` with every HTTP response."""
+
+    def __init__(self, app: object) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        async def send_with_policy(message) -> None:
+            if message["type"] == "http.response.start":
+                header = (b"content-security-policy", CONTENT_SECURITY_POLICY.encode())
+                message = {**message, "headers": [*message.get("headers", ()), header]}
+            await send(message)
+
+        await self.app(  # type: ignore[operator]
+            scope, receive, send_with_policy if scope["type"] == "http" else send
+        )
+
+
 def main() -> None:
     """Configure and launch the NiceGUI application."""
     import secrets as _secrets
@@ -1754,6 +1783,7 @@ def main() -> None:
         )
 
     restrict_allowed_hosts(app, config)
+    app.add_middleware(ContentSecurityPolicyMiddleware)
     ui.run(
         host=config.app_host,
         port=config.app_port,

@@ -40,7 +40,7 @@ from dsql_migrator.core.target_introspector import (
     tables_with_rows,
     target_triggers,
 )
-from dsql_migrator.ui.design import inline_hint, render_notice
+from dsql_migrator.ui.design import inline_hint, render_code, render_notice
 from dsql_migrator.ui.trigger_notices import (
     ViewsDroppedWith,
     dropped_notice,
@@ -716,7 +716,7 @@ def _render_trigger_notices(
     if firing is not None:
         header, body, statements = firing
         render_notice(ui, tone="warning", header=header, body=body)
-        ui.code(statements, language="sql").classes(_TRIGGER_CODE_CLASSES)  # type: ignore[attr-defined]
+        render_code(ui, statements, language="sql").classes(_TRIGGER_CODE_CLASSES)
     gone = dropped_notice(
         _on(dropped), cdc_migration=cdc_migration, on_views=_on(dropped_views),
         view_copies=view_copies,
@@ -725,7 +725,7 @@ def _render_trigger_notices(
         header, body, definitions = gone
         render_notice(ui, tone="warning", header=header, body=body)
         if definitions:
-            ui.code(definitions, language="sql").classes(_TRIGGER_CODE_CLASSES)  # type: ignore[attr-defined]
+            render_code(ui, definitions, language="sql").classes(_TRIGGER_CODE_CLASSES)
 
 
 # ---------------------------------------------------------------------------

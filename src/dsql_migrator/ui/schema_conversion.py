@@ -129,6 +129,7 @@ from dsql_migrator.ui.design import (
     button_spinner,
     inline_hint,
     radio_tiles,
+    render_code,
     render_notice,
 )
 from dsql_migrator.ui.evaluation import (
@@ -1794,7 +1795,7 @@ def _render_trigger_definitions(ui, definitions: str) -> None:
     # Function-local: the data_migration package's __init__ imports this module at its top.
     from dsql_migrator.ui.data_migration._full_load_ui import _TRIGGER_CODE_CLASSES
 
-    ui.code(definitions, language="sql").classes(_TRIGGER_CODE_CLASSES)  # type: ignore[attr-defined]
+    render_code(ui, definitions, language="sql").classes(_TRIGGER_CODE_CLASSES)
 
 
 def build_schema_conversion_screen(
@@ -6088,14 +6089,14 @@ def _render_preview(
                 ).classes("text-sm font-semibold text-blue-800")
                 ui.space()  # type: ignore[attr-defined]
                 _render_copy_ddl_button(ui, preview.source_ddl, label="Source DDL")
-            ui.code(preview.source_ddl, language="sql").classes("w-full")  # type: ignore[attr-defined]
+            render_code(ui, preview.source_ddl, language="sql").classes("w-full")
             with ui.row().classes("items-center gap-1 w-full no-wrap"):  # type: ignore[attr-defined]
                 ui.label("Target DDL (Aurora DSQL)").classes(  # type: ignore[attr-defined]
                     "text-sm font-semibold text-green-800"
                 )
                 ui.space()  # type: ignore[attr-defined]
                 _render_copy_ddl_button(ui, preview.target_ddl, label="Target DDL")
-            ui.code(preview.target_ddl, language="sql").classes("w-full")  # type: ignore[attr-defined]
+            render_code(ui, preview.target_ddl, language="sql").classes("w-full")
             if is_ai_candidate:
                 _render_generate_suggestion(
                     ui,
