@@ -635,10 +635,14 @@ class ForeignKeyColumns:
 
 
 def _change_foreign_key_columns(keys: "Sequence[ForeignKeyColumns]") -> str:
-    """The DDL edit that gives each of one table's columns the type of the one it references."""
+    """The DDL edit that gives each of one table's columns the type of the one it references.
+    The card of a bigint identity key can make it for every table whose DDL is not edited."""
+    cards = dict.fromkeys(f"`{k.referenced_table}`" for k in keys if k.referenced_type == "bigint")
     return (
         f"In Step 2 (Schema Conversion), edit the target DDL of `{keys[0].table}`: change "
         + ", ".join(f"`{key.column}` to {key.referenced_type}" for key in keys)
+        + (f". Or choose Change to bigint on the card of {', '.join(cards)}, if it is there"
+           if cards else "")
         + "."
     )
 

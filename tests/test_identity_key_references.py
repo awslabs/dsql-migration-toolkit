@@ -283,6 +283,76 @@ def test_an_edited_table_is_not_changed_and_its_column_is_named() -> None:
     ]
 
 
+def test_nothing_is_refused_when_the_foreign_keys_are_off() -> None:
+    # FAILS WITHOUT THE FIX: the red "the load does not start" stayed after the user had
+    # turned the foreign keys off, which is how to leave them out.
+    state = SchemaConversionState()
+    state.preserve_foreign_keys = False
+    _edited_orders(state)
+    _choose(state, IDENTITY)
+    body = _render(state, USERS).body()
+    assert "Change these columns to bigint" not in body and "does not start" not in body
+    assert "The columns that reference this key are bigint too" in body
+    assert "refuses a foreign key" not in body
+
+
+def _earlier_version(state) -> None:
+    """The state an earlier version left: the identity stored for app.users, whose own
+    parent_id it kept as numeric, and nothing for the tables that reference the key."""
+    _choose(state, IDENTITY)
+    script = state.get_edited_target_ddl("app.users").replace(
+        '"parent_id" BIGINT', '"parent_id" DECIMAL(20, 0)')
+    assert "DECIMAL" in script
+    state.edited_target_ddls = {"app.users": script}
+
+
+@pytest.mark.parametrize("preserve", [True, False])
+def test_the_script_of_an_earlier_version_is_not_an_edit(preserve) -> None:
+    state = SchemaConversionState()
+    _earlier_version(state)
+    script = state.get_edited_target_ddl("app.users")
+    if not preserve:
+        script = script[: script.index("ALTER TABLE")]
+    assert not has_user_edits(USERS, script, preserve_foreign_keys=preserve)
+    assert has_user_edits(
+        USERS, script.replace('"parent_id" DECIMAL(20, 0)', '"parent_id" SMALLINT'),
+        preserve_foreign_keys=preserve)
+
+
+def test_a_key_chosen_in_an_earlier_version_is_brought_into_line_with_one_click() -> None:
+    # FAILS WITHOUT THE FIX: "The tool does not change a target DDL that you edited. Edit the
+    # DDL of each table", though the user edited none, and no control changed them.
+    state = SchemaConversionState()
+    _earlier_version(state)
+    assert len(_mismatches(_applied(state, SCHEMA), SCHEMA)) == 3
+    refreshed: list = []
+    ui = _render(state, USERS, refresh=lambda: refreshed.append(True))
+    assert "that you edited" not in ui.body()
+    notice = next(t for t in ui.texts if "Choose Change to bigint" in t)
+    assert "app.orders.user_id" in notice and "app.users.parent_id" in notice
+
+    assert ui.buttons["Change to bigint"]() is None  # done at once: nothing to await
+    assert refreshed == [True] and not ui.open
+    assert _mismatches(_applied(state, SCHEMA), SCHEMA) == []
+    assert identity_from_ddl(USERS, state.get_edited_target_ddl("app.users"))
+    after = _render(state, USERS)
+    assert "Change these columns to bigint" not in after.body()
+    assert "Change to bigint" not in after.buttons
+
+
+def test_one_click_leaves_the_edited_table_to_the_user() -> None:
+    state = SchemaConversionState()
+    _earlier_version(state)
+    script = _edited_orders(state)
+    ui = _render(state, USERS)
+    mine = next(t for t in ui.texts if "that you edited. Edit the DDL" in t)
+    tools = next(t for t in ui.texts if "Choose Change to bigint" in t)
+    assert mine.startswith("app.orders.user_id: ") and "app.orders" not in tools
+    ui.buttons["Change to bigint"]()
+    assert state.get_edited_target_ddl("app.orders") == script
+    assert len(_mismatches(_applied(state, SCHEMA), SCHEMA)) == 1
+
+
 def test_the_picker_and_the_notes_name_the_columns_that_follow() -> None:
     state = SchemaConversionState()
     before = _render(state, USERS)
@@ -306,6 +376,35 @@ def test_the_picker_and_the_notes_name_the_columns_that_follow() -> None:
         identity_columns=following["app.orders"], generated_ddl=generated.target_ddl)
     (note,) = [w for w in notes if w.column_name == "user_id"]
     assert note.target_type == "bigint" and "references app.users.id" in note.message
+    # The screen's previews carry the same notes.
+    (preview,) = sc.generate_previews(
+        ["table:app.orders"], SourceInventory(tables=SCHEMA), result,
+        stored_ddl_of=state.get_edited_target_ddl)
+    assert list(preview.warnings) == notes
+
+
+def test_the_conversion_report_has_the_note_of_a_column_that_follows() -> None:
+    from tests.test_schema_conversion_report import _column, _inputs, _json, _table
+
+    state = SchemaConversionState()
+    _choose(state, IDENTITY)
+    report = _json(_inputs(
+        SourceInventory(tables=SCHEMA), MYSQL, edited_target_ddls=state.edited_target_ddls))
+    (note,) = _column(_table(report, "app.orders"), "user_id")["notes"]
+    assert "references app.users.id" in note["message"]
+
+
+@pytest.mark.parametrize(("source_type", "key_type"), [
+    (MYSQL, "bigint unsigned"), (MYSQL, "tinyint(1)"), (PG, "numeric(20,0)"), (PG, "numeric")])
+def test_a_column_that_follows_has_one_note(source_type, key_type) -> None:
+    # Not also the note of the numeric or boolean type that its DDL no longer has.
+    users = _keyed("app.users", key_type)
+    orders = _keyed("app.orders", "int", ("user_id", key_type, "app.users"))
+    result = SchemaConverter(source_type=source_type).convert(
+        SourceInventory(tables=[users, orders]),
+        SchemaConvertOptions(primary_key_strategy=IDENTITY))
+    (note,) = [w for w in result.tables[1].warnings if w.column_name == "user_id"]
+    assert note.target_type == "bigint"
 
 
 def test_a_script_the_picker_stored_is_not_an_edit() -> None:
@@ -361,6 +460,9 @@ class _DialogUi(_PickerUi):
 
     def notify(self, message="", **_k) -> None:
         self.notified.append(str(message))
+
+    def spinner(self, *_a, **_k):
+        return _PickerEl(self, "spinner")
 
 
 @pytest.fixture(autouse=True)
@@ -447,6 +549,112 @@ def test_nothing_is_asked_when_nothing_is_lost() -> None:
 
 
 # ---------------------------------------------------------------------------
+# A key that many tables reference
+# ---------------------------------------------------------------------------
+
+_MANY = 30
+
+
+def _many_tables(scope: str) -> "list[TableDef]":
+    """A key that ``_MANY`` tables reference; ``scope`` keeps their conversions out of the
+    caches of another test."""
+    users = _keyed(f"{scope}.users", "bigint unsigned")
+    return [users] + [
+        _keyed(f"{scope}.t{i}", "int", ("user_id", "bigint unsigned", f"{scope}.users"))
+        for i in range(_MANY)
+    ]
+
+
+def _worker(monkeypatch) -> "tuple[list, list]":
+    """``run.io_bound`` in a thread. The names it ran, and every conversion with whether it
+    was made on the event loop's thread."""
+    import asyncio
+    import threading
+
+    import nicegui
+
+    ran: list = []
+    on_loop: list = []
+    loop_thread = threading.get_ident()
+
+    async def io_bound(fn, *args):
+        ran.append(fn.__name__)
+        return await asyncio.to_thread(fn, *args)
+
+    real = SchemaConverter.convert_table
+
+    def convert_table(self, *args, **kwargs):
+        on_loop.append(threading.get_ident() == loop_thread)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(nicegui, "run", SimpleNamespace(io_bound=io_bound))
+    monkeypatch.setattr(SchemaConverter, "convert_table", convert_table)
+    return ran, on_loop
+
+
+def test_a_key_with_many_references_is_converted_in_a_worker(monkeypatch) -> None:
+    # FAILS WITHOUT THE FIX: each click converted every referencing table on the event loop,
+    # and the next render converted each three more times.
+    import asyncio
+
+    tables = _many_tables("many")
+    users = tables[0]
+    state = SchemaConversionState()
+    result = _convert(tables)
+    refreshed: list = []
+    ui = _render(state, users, tables=tables, refresh=lambda: refreshed.append(True))
+    ran, on_loop = _worker(monkeypatch)
+
+    click = ui.tile_clicks[_tile(users, IDENTITY)]()
+    assert state.edited_target_ddls == {} and not refreshed  # nothing is done in the click
+    asyncio.run(click)
+    assert ran == ["_warm_key_change"] and refreshed == [True] and not ui.open
+    assert f"Generating the DDL of {_MANY} tables that reference this key" in ui.texts
+
+    # The worker made them all but the key's own table: neither the change nor the render
+    # after it converts a referencing table on the event loop.
+    def read_as_the_screen_does() -> None:
+        following = IdentityReferences(
+            tables, state.get_edited_target_ddl, source_type=MYSQL).following()
+        sc.generate_previews([f"table:{t.name}" for t in tables],
+                             SourceInventory(tables=tables), result,
+                             stored_ddl_of=state.get_edited_target_ddl)
+        for table in tables:
+            assert not has_user_edits(table, state.get_edited_target_ddl(table.name),
+                                      identity_columns=following.get(table.name, ()))
+
+    read_as_the_screen_does()
+    assert on_loop.count(True) <= 1 < on_loop.count(False)
+    assert _mismatches(_applied(state, tables), tables) == []
+
+
+def test_a_few_references_are_converted_at_once(monkeypatch) -> None:
+    ran, _on_loop = _worker(monkeypatch)
+    state = SchemaConversionState()
+    ui = _render(state, USERS)
+    assert ui.tile_clicks[_tile(USERS, IDENTITY)]() is None
+    assert ran == [] and "app.orders" in state.edited_target_ddls
+
+
+def test_discarding_edits_of_a_key_with_many_references_waits_for_the_worker(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    tables = _many_tables("asked")
+    users = tables[0]
+    state = SchemaConversionState()
+    state.set_edited_target_ddl(
+        users.name, render_target_ddl(_convert(tables).tables[0]) + "\n-- mine")
+    ui = _render(state, users, tables=tables)
+    ran, _on_loop = _worker(monkeypatch)
+    assert ui.tile_clicks[_tile(users, IDENTITY)]() is None  # it asks first
+    asyncio.run(ui.buttons["Discard edits"]())
+    assert ran == ["_warm_key_change"]
+    assert identity_from_ddl(users, state.get_edited_target_ddl(users.name))
+
+
+# ---------------------------------------------------------------------------
 # A mismatch is named before the load
 # ---------------------------------------------------------------------------
 
@@ -519,7 +727,8 @@ def test_a_table_outside_the_run_is_loaded_again_not_only_replaced() -> None:
     (row,) = check_foreign_key_types([_key(not_loaded="app.orders")], held)
     assert row.remediation.startswith(
         "In Step 2 (Schema Conversion), edit the target DDL of `app.orders`: change `user_id` "
-        "to bigint. This run does not load `app.orders`.")
+        "to bigint. ")
+    assert "This run does not load `app.orders`." in row.remediation
 
 
 def test_which_table_of_a_key_is_outside_the_run() -> None:
@@ -574,9 +783,9 @@ def test_only_the_foreign_keys_the_migration_adds_are_judged() -> None:
     assert _mismatches(_applied(state, SCHEMA), SCHEMA) == []
 
 
-def _load_screen(monkeypatch, scripts):
+def _load_screen(monkeypatch, scripts, tables=SCHEMA):
     """The REAL Data Migration screen over ``SCHEMA`` with ``scripts`` stored; its Start
-    callback, and the runs it submitted."""
+    callback, and the runs it submitted. ``tables``: the selected ones (default: all)."""
     import sys
     import types
 
@@ -622,7 +831,7 @@ def _load_screen(monkeypatch, scripts):
     migrations = DataMigrationStore()
     state = migrations.get_or_create("s1")
     state.bind_session(session)
-    state.set_selection(TableSelection(selected_tables=[t.name for t in SCHEMA]))
+    state.set_selection(TableSelection(selected_tables=[t.name for t in tables]))
     built: list = []
     content, _header = dm.build_data_migration_screen(
         sessions, "s1", job_manager=_Jobs({}), eval_store=evals, migration_store=migrations,
@@ -644,6 +853,78 @@ def test_the_load_does_not_start_on_a_mismatch(monkeypatch) -> None:
     assert "The load did not start: `app.orders.user_id` is decimal, but `app.users.id`" in (
         state.error or "")
     assert "turn off Preserve foreign keys" in state.error and "ALTER TABLE" not in state.error
+
+
+def test_a_key_to_a_table_outside_the_run_does_not_stop_the_load(monkeypatch) -> None:
+    conv = SchemaConversionState()
+    _edited_orders(conv)
+    _choose(conv, IDENTITY)
+    _state, _runs, built, start = _load_screen(monkeypatch, conv.edited_target_ddls, [ORDERS])
+    start()
+    assert len(built) == 1
+
+
+def test_run_checks_judges_the_foreign_keys_of_the_ddl_and_of_the_target(monkeypatch) -> None:
+    """The click on the REAL screen: the applied DDL and the live types reach the check."""
+    import asyncio
+
+    from dsql_migrator.core.prerequisites import PrerequisiteChecker
+    from dsql_migrator.ui import data_migration as dm
+    from tests.test_prerequisites import _FakeMsk, _FakeSource, _FakeTarget
+
+    class _Target(_FakeTarget):
+        def column_types(self, columns):
+            return {"app.badges": {"profile_id": "numeric"}, "app.profiles": {"id": "bigint"}}
+
+    clicks: dict = {}
+    real_panel = dm._render_prerequisites_panel
+    monkeypatch.setattr(
+        dm, "_render_prerequisites_panel",
+        lambda ui_, state_, run_checks, *a, **k: (
+            clicks.update(run=run_checks), real_panel(ui_, state_, run_checks, *a, **k))[1])
+    monkeypatch.setattr(dm, "build_prerequisite_checker", lambda **_k: PrerequisiteChecker(
+        source_probe=_FakeSource(), target_probe=_Target(existing={t.name for t in SCHEMA}),
+        msk_probe=_FakeMsk()))
+    conv = SchemaConversionState()
+    _edited_orders(conv)
+    _choose(conv, IDENTITY)
+    state, *_ = _load_screen(monkeypatch, conv.edited_target_ddls)
+    asyncio.run(clicks["run"](MigrationMode.FULL_LOAD))
+    rows = {r.target: r for r in state.get_prereq_report(MigrationMode.FULL_LOAD).results
+            if r.check_id is PrerequisiteCheckId.FOREIGN_KEY_TYPES}
+    assert {name: r.status for name, r in rows.items()} == {
+        "app.orders": PrerequisiteStatus.FAIL, "app.badges": PrerequisiteStatus.WARN}
+    assert not state.get_prereq_report(MigrationMode.FULL_LOAD).can_proceed
+
+
+def test_the_session_probe_reads_the_live_types() -> None:
+    from dsql_migrator.core.models import TargetConnectionConfig
+    from dsql_migrator.ui.prerequisite_probes import SessionTargetProbe
+
+    class _Connection:
+        def connect(self):
+            return self
+
+        cursor = connect
+
+        def execute(self, _query, params):
+            self.params = params
+
+        def fetchall(self):
+            return [("app", "orders", "user_id", "numeric")]
+
+        def close(self):
+            pass
+
+    probe = SessionTargetProbe(
+        TargetConnectionConfig(cluster_endpoint="c.dsql.us-east-1.on.aws", region="us-east-1"))
+    probe._connector = _Connection()
+    asked = {"app.orders": ["user_id"], "app.users": ["id"]}
+    assert probe.column_types(asked) == {"app.orders": {"user_id": "numeric"}}
+    assert probe._connector.params["tables"] == ["orders", "users"]
+    # An unreadable target is the reachability rows' to report.
+    probe._connector = SimpleNamespace(connect=lambda: 1 / 0)
+    assert probe.column_types(asked) == {}
 
 
 def test_the_load_starts_with_the_types_that_follow(monkeypatch) -> None:
@@ -740,6 +1021,10 @@ def _conversion_screen(monkeypatch, tables):
     from tests.test_ui_data_migration import _ScreenUi
 
     class _Ui(_ScreenUi):
+        def __init__(self) -> None:
+            super().__init__()
+            self.captions: list[str] = []  # of the objects' headers
+
         def button(self, text="", *_a, on_click=None, **_k):
             element = self._El(self)
             element.click = on_click
@@ -749,6 +1034,10 @@ def _conversion_screen(monkeypatch, tables):
 
         def badge(self, text="", *_a, **_k):
             self.texts.append(str(text))
+            return self._El(self)
+
+        def expansion(self, _text="", *_a, caption=None, **_k):
+            self.captions.append(caption or "")
             return self._El(self)
 
     fake = types.ModuleType("nicegui")
@@ -785,12 +1074,14 @@ def test_only_the_users_own_edit_shows_as_edited_and_reset_realigns(monkeypatch)
     _choose(state, IDENTITY)
     ui = render()
     assert "Edited" not in ui.texts and not _buttons(ui, "Reset to generated")
+    assert not [caption for caption in ui.captions if "edited" in caption]
 
     script = state.get_edited_target_ddl("app.users")
     state.set_edited_target_ddl(
         "app.users", script + "\n\nCREATE INDEX ASYNC x ON app.users (id);")
     ui = render()
     assert ui.texts.count("Edited") == 1
+    assert len([caption for caption in ui.captions if "edited" in caption]) == 1
     (reset,) = _buttons(ui, "Reset to generated")
     reset.click()
     # The key is back at its default (kept), and so are the columns that reference it.
