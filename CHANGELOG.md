@@ -5,6 +5,47 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.607
+
+This release fixes wrong values and wrong results that a review of the whole tool found, and updates the CDC sink plugin to v61.
+
+### Fixed
+
+- **Cut over no longer opens on a validation result from before the last load.** After a new load, a reload or a schema REPLACE, it waits until you compare the changed tables again.
+- **Validation calls a row shortfall explained only when the missing keys agree with the rows that the load dropped.** Other missing or extra rows could hide behind it.
+- **The checksum compares a column whose type you changed in Schema Conversion by its new type.** It reported false differences, and missed real ones after the sixth decimal place.
+- **Cut over names the unique indexes that are missing, not valid or still building,** with the statements to run.
+- **The identity sync advances every identity column of a table,** not only the first one.
+- **CDC writes a column whose type you changed, for example text to `uuid`, `jsonb` or `date`** (v61). Every change to such a table went to the dead-letter queue.
+- **CDC writes a MySQL `YEAR` of `0000` as 0, as Full Load does** (v61). It wrote 1900.
+- **PostgreSQL CDC keeps a large integer, text or `uuid` array that an UPDATE leaves unchanged** (v61). The prerequisite check names the columns where this is not possible, and what to run on the source.
+- **Start CDC refuses a pipeline that reads another source database than the one you are connected to.**
+- **A load or a REPLACE no longer starts on tables that a running CDC pipeline writes to,** even when another session started that pipeline.
+- **Stream lag no longer shows `caught up` when the sink has stopped** or the lag could not be read.
+- **A double-click or a second browser tab cannot start a second Full Load,** and Start over stops the running one.
+- **Append and Retry find the loaded rows of a table whose key you changed to `uuid` or `text`.**
+- **Full Load no longer rounds text to fit a `numeric` column:** it names the column instead.
+- **The Query Converter no longer freezes on a long run of spaces or hyphens after a string.**
+- **The Query Converter returns a PostgreSQL statement that needs no change exactly as you wrote it.** It could drop parts, such as the time zone of `date_trunc`.
+- **`SUBSTRING` with a negative position returns the same text as MySQL,** in queries and views.
+- **The Query Converter and MySQL views flag more of what Aurora DSQL refuses:** text used as a number, `MATCH ... AGAINST`, a compared `json` column, and a column outside the `GROUP BY`.
+- **The tool and the CDC sink verify the certificate and the host name of the Aurora DSQL cluster.**
+- **On your machine or a single EC2 host, the tool answers only to `localhost` and `127.0.0.1`,** so that a web page you visit cannot reach it under another name.
+- **AI assist no longer receives the value that Aurora DSQL refused.**
+- **Tested live on Aurora DSQL:** a MySQL migration with CDC, with edited column types, and the converted SQL.
+
+### Known issues
+
+- **MySQL source: the checksum compares a text column that you changed to a number, date or network type as text,** so `007` and `7` differ.
+- **PostgreSQL CDC writes an `hstore` value as JSON,** and Full Load as text. The prerequisite check says so.
+
+### Upgrade notes
+
+- **App stack: image-only update, no IAM change** (stop running jobs first).
+- **CDC: infrastructure on an older sink plugin keeps working.** To use v61, choose **Delete CDC infrastructure** and deploy it again. The Data Migration step names the columns that need it.
+- **Behind a reverse proxy on your machine or the EC2 host, add its name to `DSQL_MIGRATOR_ALLOWED_HOSTS`.**
+- **Behind a proxy that inspects TLS, set `SSL_CERT_FILE` to a file that includes the proxy's CA certificate.**
+
 ## v0.1.606
 
 This release fixes Start CDC on a single EC2 host, and the region that the `deploy`, `status` and `destroy` commands use.
