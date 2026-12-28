@@ -41,7 +41,19 @@ from dsql_migrator.core.models import (
 )
 from dsql_migrator.core.msk_connect_controller import LagPoint
 
-from dsql_migrator.ui.data_migration._cdc_cleanup import cleanup_slot_names
+from dsql_migrator.ui.data_migration._cdc_cleanup import (
+    cleanup_is_open,
+    cleanup_slot_names,
+    cleanup_source,
+    set_aside_slot,
+    slot_is_left,
+)
+from dsql_migrator.ui.data_migration._cdc_source_check import (
+    CdcSource,
+    cdc_source_difference,
+    is_same_source,
+    session_cdc_source,
+)
 from dsql_migrator.ui.data_migration._models import MigrationType
 
 # The types whose prerequisite checks run in MigrationMode.CDC (prereq_mode_for_type).
@@ -1378,6 +1390,7 @@ class DataMigrationState:
         :meth:`_drop_redeployed_teardown_done_locked`). A Start, Stop or Delete ends the
         connectors the throughput summary describes, and with them a sink stall it holds.
         """
+        source = self._connected_source()
         with self._lock:
             self.cdc_deploy_job_id = job_id
             self.cdc_action_kind = kind if job_id is not None else None
@@ -1387,7 +1400,7 @@ class DataMigrationState:
                 self._cdc_redeployed_stacks.add(self.cdc_stack_name)
                 self._drop_redeployed_teardown_done_locked()
                 # Its slot and its secret are the new deployment's from here on.
-                self.cdc_cleanup_records.pop(self.cdc_stack_name, None)
+                self._free_cleanup_name_locked(self.cdc_stack_name, source)
 
     def _drop_redeployed_teardown_done_locked(self) -> None:
         """Leave the stacks deployed or started since their teardown out of the
@@ -1521,9 +1534,26 @@ class DataMigrationState:
             self.cdc_teardown_ctx = {}
             self.cdc_teardown_queue = []
 
+    def _connected_source(self) -> Optional[CdcSource]:
+        """The source the bound session is connected to, or ``None``."""
+        return session_cdc_source(getattr(self._session, "source_config", None))
+
+    def _free_cleanup_name_locked(self, stack: str, source: Optional[CdcSource]) -> None:
+        """``stack`` is used for ``source`` from here on: drop its earlier clean-up record
+        (lock held). A slot which that one left on another source stays on the banner."""
+        earlier = self.cdc_cleanup_records.pop(stack, None)
+        if earlier is None or not slot_is_left(earlier):
+            return
+        slot_source = cleanup_source(earlier)
+        if slot_source and cdc_source_difference(slot_source, source) is not None:
+            set_aside_slot(earlier, slot_source.host)
+            self.cdc_cleanup_records[earlier["stack"]] = earlier
+
     def track_cdc_cleanup(self, record: dict, job_id: str) -> None:
         """Keep a delete's clean-up record, with the job that works on it."""
         with self._lock:
+            if self.cdc_cleanup_records.get(record["stack"]) is not record:
+                self._free_cleanup_name_locked(record["stack"], cleanup_source(record))
             record["job_id"] = job_id
             self.cdc_cleanup_records[record["stack"]] = record
             self._cdc_cleanup_tracked = True
@@ -1543,17 +1573,17 @@ class DataMigrationState:
 
     def note_cdc_cleanup(self, record: dict, step: str, value: object) -> None:
         """Record a step ``run_cdc_delete`` reports (its ``on_step``), on the job thread."""
+        # The slot of that name on the source this session is connected to, not on another.
+        here = cdc_source_difference(cleanup_source(record), self._connected_source()) is None
         with self._lock:
             if step == "captured":
                 record["captured"] = dict(value)  # type: ignore[call-overload]
-                record["slot"] = record["captured"].get(
-                    "EngineType"
-                ) == "postgres" and not record.get("slot_reused")
+                record["slot"] = record["captured"].get("EngineType") == "postgres"
             elif step == "retained":
                 record["retained"] = list(value)  # type: ignore[call-overload]
             elif value:
                 record[step] = False
-                if step == "slot":
+                if step == "slot" and here:
                     self.cdc_dropped_slots.add(cleanup_slot_names(record)[0])
 
     def forget_cdc_cleanup(self, stack: str) -> None:
@@ -1561,14 +1591,39 @@ class DataMigrationState:
         with self._lock:
             self.cdc_cleanup_records.pop(stack, None)
 
-    def reuse_cdc_slot(self, stack: str) -> None:
-        """A Full Load is about to create the slot of ``stack`` again: it is not a leftover,
-        and a delete that is still running, or is finished later, must not drop it."""
+    def reuse_cdc_slot(self, stack: str, source_config: object) -> "list[dict]":
+        """A Full Load of ``source_config`` is about to create the slot of ``stack`` again:
+        it is not a leftover, and a delete that is still running, or is finished later, must
+        not drop it.
+
+        That is every record of this slot on this source, whatever its stack name: a stack
+        renamed after its Full Load keeps that load's slot. The same name on another source
+        is another slot. Returns the records, for :meth:`release_cdc_slot`. On the job
+        thread: it can look up host names."""
+        slot, source = pg_slot_name(stack), session_cdc_source(source_config)
+        reused = [
+            record
+            for record in list(self.cdc_cleanup_records.values())
+            if cleanup_slot_names(record)[0] == slot
+            and is_same_source(cleanup_source(record), source)
+        ]
         with self._lock:
-            self.cdc_dropped_slots.discard(pg_slot_name(stack))
-            record = self.cdc_cleanup_records.get(stack)
-            if record is not None:
-                record.update(slot=False, slot_reused=True)
+            self.cdc_dropped_slots.discard(slot)
+            for record in reused:
+                record["slot_reused"] = True
+        return reused
+
+    def release_cdc_slot(self, reused: "list[dict]") -> None:
+        """Undo :meth:`reuse_cdc_slot`: that Full Load ended before it recorded a start
+        point, so a slot that is still on the source is what the delete left."""
+        with self._lock:
+            for record in reused:
+                record["slot_reused"] = False
+                current = self.cdc_cleanup_records.get(record["stack"])
+                if current is not None:
+                    current["slot_reused"] = False  # Retry cleanup made a new record since
+                elif cleanup_is_open(record):
+                    self.cdc_cleanup_records[record["stack"]] = record
 
     def set_cdc_infra_inputs(self, inputs: dict[str, str]) -> None:
         """Replace the BYO-VPC infrastructure inputs (read-through to session)."""

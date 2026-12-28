@@ -3,7 +3,8 @@
 
 """What a CDC teardown still has to clean up that the cdc-stack does not own.
 
-A record (one per stack name, ``DataMigrationState.cdc_cleanup_records``) holds the
+A record (one per stack name, ``DataMigrationState.cdc_cleanup_records``; a slot on another
+source than the one the name is used for now has its own, :func:`set_aside_slot`) holds the
 replication slot and publication on a PostgreSQL source, the source-credentials secret and
 the resources CloudFormation left behind, with what a later run needs to finish: the region,
 role and profile, the non-secret source identity, when the delete was submitted and the
@@ -22,6 +23,7 @@ from dsql_migrator.core.cdc_deployer import (
     describe_retained_resources,
 )
 from dsql_migrator.core.secrets import cdc_source_secret_name
+from dsql_migrator.ui.data_migration._cdc_source_check import CdcSource, cdc_stack_source
 
 
 def new_cleanup_record(
@@ -51,7 +53,7 @@ def new_cleanup_record(
         "require_tls": require_tls,
         "submitted_at": submitted_at or datetime.now(timezone.utc).isoformat(),
         "captured": captured,
-        "slot": captured.get("EngineType") == "postgres" and not slot_reused,
+        "slot": captured.get("EngineType") == "postgres",
         "slot_reused": slot_reused,
         "secret": secret,
         "retained": [],
@@ -68,6 +70,38 @@ def cleanup_slot_names(record: dict) -> "tuple[str, str]":
     )
 
 
+def cleanup_source(record: dict) -> Optional[CdcSource]:
+    """The source the record's slot is on: the stack's, else the one the session had when it
+    submitted the delete. ``None`` when neither is known."""
+    source = cdc_stack_source(record.get("captured"))
+    if source is None and record.get("source"):
+        host, port, database = record["source"]
+        source = CdcSource(None, host or "", port, database or "")
+    return source
+
+
+def slot_is_left(record: dict) -> bool:
+    """Whether the slot is still to drop. One that a newer Full Load created again is not."""
+    return bool(record.get("slot") and not record.get("slot_reused"))
+
+
+def set_aside_slot(record: dict, host: str) -> None:
+    """Make ``record`` one of its slot on ``host`` alone, under a name of its own: its stack
+    name is used for another source now, whose stack and secret Finish cleanup must not touch.
+    The banner keeps naming the slot, with the statements to drop it by hand."""
+    slot, publication = cleanup_slot_names(record)
+    record.update(
+        stack=f"{record['stack']} ({host})",
+        captured={
+            **(record.get("captured") or {}),
+            "PgSlotName": slot,
+            "PgPublicationName": publication,
+        },
+        secret=False,
+        by_hand=True,
+    )
+
+
 def resume_statuses(record: dict) -> "tuple[str, ...]":
     """The statuses in which finishing the record may still delete the stack: only those of
     a delete already begun, and none for a slot no stack ever used."""
@@ -77,14 +111,18 @@ def resume_statuses(record: dict) -> "tuple[str, ...]":
 def cleanup_is_open(record: "Optional[dict]") -> bool:
     """Whether anything of the record is still to clean up."""
     return bool(
-        record and (record.get("slot") or record.get("secret") or record.get("retained"))
+        record and (slot_is_left(record) or record.get("secret") or record.get("retained"))
     )
 
 
 def cleanup_can_finish(record: dict) -> bool:
     """Whether the app has what it needs to finish the record. A retained resource is for
     the operator, and so is everything of a stack that was gone before it was read."""
-    return bool(record.get("captured") and (record.get("slot") or record.get("secret")))
+    return bool(
+        record.get("captured")
+        and not record.get("by_hand")
+        and (slot_is_left(record) or record.get("secret"))
+    )
 
 
 def cleanup_left(record: dict) -> "list[str]":
@@ -98,7 +136,7 @@ def cleanup_left(record: dict) -> "list[str]":
             f"'{slot}' may still be there and keep holding WAL. To drop it, run on that "
             "source: " + cdc_pg_slot.manual_drop_sql(slot, publication)
         )
-    if record.get("slot"):
+    if slot_is_left(record):
         host = (record.get("captured") or {}).get("SourceDbHostname")
         left.append(
             f"The replication slot '{slot}' and its publication may still be on the "

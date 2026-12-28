@@ -7,7 +7,7 @@ A cdc-stack's source (host, port, engine, PostgreSQL database) is fixed when its
 infrastructure is deployed, and Start CDC sends none of it. A session connected to another
 source could therefore start, or attach to, a pipeline that streams the wrong database into
 the target. Everything here is judged from stack parameters a describe already returned: no
-AWS or database call.
+AWS or database call (:func:`is_same_source` alone looks up host names).
 
 A different engine, port or PostgreSQL database is another source. A different host name
 alone may not be (writer and cluster endpoint, CNAME, IP address), so that one the operator
@@ -16,6 +16,7 @@ can confirm. A value either side does not know never blocks.
 
 from __future__ import annotations
 
+import socket
 from typing import Mapping, NamedTuple, Optional
 
 from dsql_migrator.core.activity_log import ActivityStatus
@@ -128,6 +129,24 @@ def cdc_source_difference(
     if stack.engine is SourceType.POSTGRES and _differ(stack.database, session.database):
         return "source"
     return None if same_host(stack.host, session.host) else "host"
+
+
+def _addresses(source: CdcSource) -> set:
+    try:
+        found = socket.getaddrinfo(source.host, source.port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return set()
+    return {info[4][0] for info in found}
+
+
+def is_same_source(one: Optional[CdcSource], other: Optional[CdcSource]) -> bool:
+    """Whether two sources are one database, or may be (a side that is not known). Two host
+    names are when they resolve to a common address: this looks them up, so never call it on
+    the event loop."""
+    difference = cdc_source_difference(one, other)
+    if difference == "host":
+        return bool(_addresses(one) & _addresses(other))  # type: ignore[arg-type]
+    return difference is None
 
 
 def _confirmation(stack_name: str, stack: CdcSource, session: CdcSource) -> tuple:

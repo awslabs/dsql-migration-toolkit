@@ -350,6 +350,7 @@ def build_cdc_teardown_hooks(
             cleanup_is_open,
             cleanup_left,
             cleanup_slot_names,
+            slot_is_left,
         )
         from dsql_migrator.ui.data_migration._cdc_status import (
             _current_job,
@@ -379,7 +380,7 @@ def build_cdc_teardown_hooks(
                     "slot_only": bool(record.get("slot_only")),
                     "left": cleanup_left(record),
                     "can_finish": cleanup_can_finish(record),
-                    "connect_first": bool(record.get("slot"))
+                    "connect_first": slot_is_left(record)
                     and not _session_holds(record.get("source")),
                     "error": error,
                 }
@@ -487,6 +488,15 @@ def build_cdc_teardown_hooks(
         "absent". Read-only."""
         from dsql_migrator.core import cdc_pg_slot
         from dsql_migrator.core.models import SourceType
+        from dsql_migrator.ui.data_migration._cdc_cleanup import (
+            cleanup_slot_names,
+            cleanup_source,
+            slot_is_left,
+        )
+        from dsql_migrator.ui.data_migration._cdc_source_check import (
+            is_same_source,
+            session_cdc_source,
+        )
         from dsql_migrator.ui.data_migration._cdc_status import _current_job
         from dsql_migrator.ui.data_migration._models import session_source_type
 
@@ -498,7 +508,13 @@ def build_cdc_teardown_hooks(
         if not slot:
             return None
         stack = migration_state.cdc_stack_name
-        if (migration_state.cdc_cleanup_records.get(stack) or {}).get("slot"):
+        source = session_cdc_source(session.source_config)
+        if any(
+            slot_is_left(record)
+            and cleanup_slot_names(record)[0] == slot
+            and is_same_source(cleanup_source(record), source)
+            for record in list(migration_state.cdc_cleanup_records.values())
+        ):
             return None  # the teardown banner has it, and Start over keeps that banner
         if (
             migration_state.cdc_deployed_slot_name == slot

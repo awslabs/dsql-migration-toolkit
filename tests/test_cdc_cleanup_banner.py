@@ -18,13 +18,15 @@ import dsql_migrator.core.cdc_deployer as dep
 import dsql_migrator.core.introspector as introspector
 import dsql_migrator.ui.data_migration._cdc_log as cdc_log
 from dsql_migrator.core import cdc_pg_slot
+from dsql_migrator.core.cdc import CDC_DEFAULT_STACK_NAME
 from dsql_migrator.core.models import (
     SourceConnectionConfig,
     SourceType,
     TableSelection,
     Watermark,
 )
-from dsql_migrator.ui.data_migration._cdc_cleanup import cleanup_left
+from dsql_migrator.ui.data_migration import _cdc_source_check as source_check
+from dsql_migrator.ui.data_migration._cdc_cleanup import cleanup_left, slot_is_left
 from dsql_migrator.ui.data_migration._cdc_source_check import cdc_stack_source
 from dsql_migrator.ui.data_migration._models import MigrationType
 from dsql_migrator.ui.start_over import _cdc_teardown_banner_copy
@@ -36,9 +38,11 @@ PUB = cdc_pg_slot.pg_publication_name(STACK)
 DROP_SQL = cdc_pg_slot.manual_drop_sql(SLOT, PUB)
 SECRET = f"mysql-dsql-migrator/cdc/{STACK}/source"
 LSN = "0/16B3748"
+OLD_HOST = "source.example.internal"
+NEW_HOST = "source-2.example.internal"
 PG_PARAMS = {
     "EngineType": "postgres",
-    "SourceDbHostname": "source.example.internal",
+    "SourceDbHostname": OLD_HOST,
     "SourceDbPort": "5432",
     "PgDatabaseName": "app",
     "PgSlotName": SLOT,
@@ -107,6 +111,41 @@ def rig(monkeypatch):
 
     rig.start_delete = _start_delete
     return rig
+
+
+def _connect_to(rig, host: str) -> None:
+    config = rig.session.source_config
+    rig.session.set_source(
+        config.model_copy(update={"host": host}), rig.session.source_password
+    )
+
+
+def _new_full_load(rig, host: str = OLD_HOST) -> list:
+    """What a Full load + CDC run on ``host`` does before it creates its slot."""
+    _connect_to(rig, host)
+    return rig.state.reuse_cdc_slot(rig.state.cdc_stack_name, rig.session.source_config)
+
+
+def _resolve(monkeypatch, addresses: dict) -> None:
+    def _getaddrinfo(host, port, **_kwargs):
+        if host not in addresses:
+            raise OSError("Name or service not known")
+        return [(None, None, None, "", (addresses[host], port))]
+
+    monkeypatch.setattr(source_check.socket, "getaddrinfo", _getaddrinfo)
+
+
+def _left_by_an_earlier_delete(screen) -> dict:
+    record = {
+        "stack": screen.state.cdc_stack_name,
+        "captured": {
+            "EngineType": "postgres",
+            "SourceDbHostname": screen.session.source_config.host,
+        },
+        "slot": True,
+    }
+    screen.state.track_cdc_cleanup(record, "old-delete")
+    return record
 
 
 def _text(info) -> str:
@@ -433,7 +472,7 @@ def test_a_new_full_load_takes_the_slot_back(rig, monkeypatch) -> None:
 
     job = rig.start_delete()
     rig.run(job, ("captured", PG_PARAMS), fails="DELETE_FAILED")
-    rig.state.reuse_cdc_slot(STACK)
+    _new_full_load(rig)
     text = _text(rig.hooks.cdc_teardown_banner())
     assert SLOT not in text and SECRET in text
 
@@ -456,22 +495,216 @@ def test_starting_a_full_load_takes_the_slot_back(monkeypatch) -> None:
     from tests.test_g25_wire_r6b import _record_new_start_point_runs, _screen, _step_callbacks
 
     screen = _screen(monkeypatch, SourceType.POSTGRES, stack="absent")
-    record = {"stack": screen.state.cdc_stack_name, "captured": PG_PARAMS, "slot": True}
-    screen.state.track_cdc_cleanup(record, "old-delete")
+    record = _left_by_an_earlier_delete(screen)
     runs = _record_new_start_point_runs(monkeypatch)
     _step_callbacks(monkeypatch, screen)["start_full_load"]()
     (work,) = screen.jobs.submitted
     work(SimpleNamespace(job_id="job-2"))
-    assert record["slot"] is True  # a load that is refused creates no slot
+    assert slot_is_left(record)  # a load that is refused creates no slot
     runs[0][1]["on_accepted"]()
-    assert record["slot"] is False
+    assert not slot_is_left(record)
+
+
+@pytest.mark.parametrize("delete_ends", ["while the load prepares", "later"])
+@pytest.mark.parametrize("start_point", [True, False])
+def test_a_full_load_that_ends_before_its_start_point_gives_the_slot_back(
+    monkeypatch, delete_ends, start_point
+) -> None:
+    """The real run: a source it cannot read, a slot in use, a missing privilege..."""
+    import time
+
+    import dsql_migrator.ui.data_migration._full_load_engine as engine
+    from dsql_migrator.core.job_manager import JobManager
+    from tests.test_g25_wire_r6b import _screen, _step_callbacks
+
+    kept: list = []
+
+    class _Migrator:
+        def capture_watermark(self, _tables):
+            kept.append(not slot_is_left(record))
+            if delete_ends == "while the load prepares":
+                screen.state.forget_cdc_cleanup(record["stack"])  # done, the slot kept
+            if not start_point:
+                raise RuntimeError("the source refused the connection")
+            return Watermark(
+                snapshot_timestamp=datetime.now(timezone.utc), wal_lsn=LSN, slot_name=SLOT
+            )
+
+    def _stop(*_a) -> None:
+        raise RuntimeError("the target refused the connection")
+
+    monkeypatch.setattr(engine, "_log_captured_watermark", _stop)  # just after it is recorded
+    jobs = JobManager()
+    screen = _screen(
+        monkeypatch, SourceType.POSTGRES, stack="absent", jobs=jobs, migrator=_Migrator()
+    )
+    record = _left_by_an_earlier_delete(screen)
+    _step_callbacks(monkeypatch, screen)["start_full_load"]()
+    deadline = time.monotonic() + 20
+    while jobs.get_status(screen.state.job_id).status in ("PENDING", "RUNNING"):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert kept == [True]  # a delete that asks meanwhile does not drop it
+    assert slot_is_left(record) is not start_point
+    if not start_point:
+        assert screen.state.cdc_cleanup_records == {record["stack"]: record}
+
+
+def test_a_full_load_that_failed_early_gives_back_what_a_retry_recorded_since(rig) -> None:
+    rig.deployer.stack = SimpleNamespace(stack_status="DELETE_FAILED")
+    rig.run(rig.start_delete(), ("captured", PG_PARAMS), fails="DELETE_FAILED")
+    reused = _new_full_load(rig)
+    rig.hooks.cdc_teardown_banner()
+    rig.hooks.cdc_teardown_retry()
+    rig.state.release_cdc_slot(reused)
+    rig.run(list(rig.jm.works)[-1], ("captured", PG_PARAMS))
+    assert rig.runs[-1]["drop_slot"]() is True
+    assert slot_is_left(rig.state.cdc_cleanup_records[STACK])
+
+    # A clean-up that has nothing left does not come back.
+    reused = _new_full_load(rig)
+    rig.state.cdc_cleanup_records.pop(STACK)
+    for record in reused:
+        record.update(slot=False, secret=False)
+    rig.state.release_cdc_slot(reused)
+    assert rig.state.cdc_cleanup_records == {}
+
+
+# --- the next Full Load reads another source, or the stack was renamed ------------------------
+
+
+class _Slots(dict):
+    """The slots of every source, by host: who created each. ``_source`` serves one host."""
+
+    def serve(self, monkeypatch) -> None:
+        import dsql_migrator.core.secrets as secrets
+        from tests.test_cdc_leftover_cleanup import _Engine, _Source
+
+        slots = self
+
+        class _Host(_Source):
+            def __init__(self, host) -> None:
+                super().__init__(at="0/9999999")
+                self.here = slots[host]
+
+            def execute(self, statement, params=None):
+                sql, name = str(statement), (params or {}).get("name")
+                if "pg_drop_replication_slot" in sql:
+                    self.here.pop(name)
+                elif "FROM pg_replication_slots" in sql and name not in self.here:
+                    return SimpleNamespace(first=lambda: None)
+                return super().execute(statement, params)
+
+        monkeypatch.setattr(
+            cdc_pg_slot, "build_pg_source_write_engine", lambda cfg, _pw: _Engine(_Host(cfg.host))
+        )
+        monkeypatch.setattr(secrets, "delete_source_secret", lambda **_k: "deleted")
+        monkeypatch.setattr(dep, "run_cdc_delete", _REAL_DELETE)
+
+
+@pytest.mark.parametrize("delete", ["still runs", "is finished later"])
+@pytest.mark.parametrize(
+    "stack, host, addresses, kept",
+    [
+        (CDC_DEFAULT_STACK_NAME, OLD_HOST, {}, True),
+        # The name was changed after the first Full Load, and Start over set it back.
+        ("dsql-cdc-orders", OLD_HOST, {}, True),
+        (CDC_DEFAULT_STACK_NAME, NEW_HOST, {OLD_HOST: "10.0.0.1", NEW_HOST: "10.0.0.2"}, False),
+        (CDC_DEFAULT_STACK_NAME, NEW_HOST, {NEW_HOST: "10.0.0.2"}, False),  # no DNS answer
+        # Two names of one server.
+        (CDC_DEFAULT_STACK_NAME, NEW_HOST, {OLD_HOST: "10.0.0.1", NEW_HOST: "10.0.0.1"}, True),
+    ],
+)
+def test_a_delete_keeps_the_slot_of_a_newer_full_load_on_its_own_source_only(
+    rig, monkeypatch, delete, stack, host, addresses, kept
+) -> None:
+    from dsql_migrator.core.cdc_deployer import CdcStackDiscovery
+    from dsql_migrator.ui.data_migration._state import DataMigrationStore
+    from tests.test_cdc_leftover_cleanup import _Deployer as _Stack
+    from tests.test_cdc_leftover_cleanup import _Handle
+
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    _resolve(monkeypatch, addresses)
+    slot = cdc_pg_slot.pg_slot_name(CDC_DEFAULT_STACK_NAME)
+    slots = _Slots({OLD_HOST: {slot: "old"}, NEW_HOST: {}})
+    slots.serve(monkeypatch)
+    rig.state.set_cdc_stack_name(stack)
+    same_server = OLD_HOST if kept else host
+
+    def _next_migration() -> None:
+        store = DataMigrationStore()
+        store._states[SESSION] = rig.state
+        store.reset_in_place(SESSION)
+        assert rig.state.cdc_stack_name == CDC_DEFAULT_STACK_NAME
+        _new_full_load(rig, host)
+        slots[same_server][slot] = "new"
+
+    class _Deleted(_Stack):
+        def delete_stack(self, *args, **kwargs):
+            super().delete_stack(*args, **kwargs)
+            if delete == "still runs":
+                _next_migration()
+
+    rig.deployer = _Deleted(
+        CdcStackDiscovery("UPDATE_COMPLETE", {**PG_PARAMS, "PgSlotName": slot}, True),
+        statuses=(None,) if delete == "still runs" else ("DELETE_FAILED",) * 3,
+    )
+    job = rig.start_delete()
+    if delete == "still runs":
+        rig.jm.works[job](_Handle())
+        rig.jm.status[job] = "DONE"
+    else:
+        with pytest.raises(dep.CdcDeployError):
+            rig.jm.works[job](_Handle())
+        rig.jm.status[job] = "FAILED"
+        rig.deployer.existing = None  # deleted in the console
+        assert slot in _text(rig.hooks.cdc_teardown_banner())
+        _next_migration()
+        info = rig.hooks.cdc_teardown_banner()
+        assert (slot in _text(info)) is not kept
+        assert info["connect_first"] is not kept  # the secret alone needs no source
+        _connect_to(rig, OLD_HOST)  # as the banner says
+        rig.hooks.cdc_teardown_retry()
+        finish = list(rig.jm.works)[-1]
+        rig.jm.works[finish](_Handle())
+        rig.jm.status[finish] = "DONE"
+    assert slots[same_server] == {slot: "new"}
+    assert kept or slots[OLD_HOST] == {}
+    assert rig.hooks.cdc_teardown_banner() is None
+
+
+def test_a_deploy_for_another_source_keeps_the_slot_of_the_first_on_the_banner(rig) -> None:
+    rig.state.bind_session(rig.session)
+    rig.run(rig.start_delete(), ("captured", PG_PARAMS), fails="DELETE_FAILED")
+    assert rig.hooks.cdc_teardown_banner()["can_finish"] is True
+    _connect_to(rig, NEW_HOST)
+    rig.state.set_cdc_deploy_job_id("deploy-1", kind="infra")
+    info = rig.hooks.cdc_teardown_banner()
+    text = _text(info)
+    assert OLD_HOST in text and DROP_SQL in text
+    # The stack and the secret of that name are the new deployment's.
+    assert "Secrets Manager" not in text and info["can_finish"] is False
+    assert "Remove it yourself:" in text and "Finish cleanup" not in text
+
+    # Deleting the new stack does not end it either; the operator does.
+    rig.state.set_cdc_stack_phase("running", status="CREATE_COMPLETE")
+    rig.run(
+        rig.start_delete(),
+        ("captured", {**PG_PARAMS, "SourceDbHostname": NEW_HOST}),
+        ("slot", True),
+        ("secret", True),
+    )
+    assert DROP_SQL in _text(rig.hooks.cdc_teardown_banner())
+    rig.hooks.cdc_teardown_dismiss()
+    assert rig.hooks.cdc_teardown_banner() is None and rig.state.cdc_cleanup_records == {}
+    assert DROP_SQL in rig.events[-1][2]
 
 
 def test_a_retry_leaves_the_slot_of_a_newer_full_load_but_a_new_delete_drops_it(rig) -> None:
     rig.deployer.stack = SimpleNamespace(stack_status="DELETE_FAILED")
     rig.run(rig.start_delete(), ("captured", PG_PARAMS), fails="DELETE_FAILED")
     assert rig.runs[-1]["drop_slot"]() is True
-    rig.state.reuse_cdc_slot(STACK)
+    _new_full_load(rig)
     assert rig.runs[-1]["drop_slot"]() is False  # also for a delete that still runs
     assert rig.hooks.cdc_teardown_banner()["state"] == "failed"
     rig.hooks.cdc_teardown_retry()
@@ -485,10 +718,15 @@ def test_a_retry_leaves_the_slot_of_a_newer_full_load_but_a_new_delete_drops_it(
     assert SLOT in " ".join(cleanup_left(rig.state.cdc_cleanup_records[STACK]))
 
 
-def test_a_stack_never_read_does_not_advise_dropping_a_newer_full_loads_slot(rig) -> None:
+def test_a_stack_never_read_does_not_advise_dropping_a_newer_full_loads_slot(
+    rig, monkeypatch
+) -> None:
+    _resolve(monkeypatch, {})
     rig.run(rig.start_delete())
     assert SLOT in _text(rig.hooks.cdc_teardown_banner())
-    rig.state.reuse_cdc_slot(STACK)
+    _new_full_load(rig, NEW_HOST)
+    assert SLOT in _text(rig.hooks.cdc_teardown_banner())
+    _new_full_load(rig)
     text = _text(rig.hooks.cdc_teardown_banner())
     assert SLOT not in text and SECRET in text
 
@@ -723,6 +961,25 @@ def test_no_slot_is_offered_when_there_is_nothing_to_drop(no_stack, change) -> N
     assert no_stack.events == []
 
 
+def test_another_sources_unfinished_clean_up_does_not_hide_the_slot(no_stack, monkeypatch) -> None:
+    rig = no_stack
+    _resolve(monkeypatch, {})
+    earlier = {
+        "stack": STACK,
+        "captured": {**PG_PARAMS, "SourceDbHostname": NEW_HOST},
+        "slot": True,
+        "secret": True,
+    }
+    rig.state.track_cdc_cleanup(earlier, "old")
+    assert rig.found()["refusal"] is None
+    rig.hooks.cdc_slot_on_reset(True)
+    (job,) = rig.jm.works
+    rig.run(job, ("slot", True), ("secret", True))
+    # Its drop is done, and the other source's slot is still named.
+    text = _text(rig.hooks.cdc_teardown_banner())
+    assert NEW_HOST in text and DROP_SQL in text
+
+
 @pytest.mark.parametrize("engine", ["mysql", "full_load_only"])
 def test_start_over_reads_nothing_more_without_a_slot(no_stack, monkeypatch, engine) -> None:
     rig = no_stack
@@ -950,6 +1207,25 @@ def test_full_load_only_names_the_slot_its_last_full_load_left(
         again = _Labels()
         dm._render_unused_cdc_slot(again, rig.state, rig.session, job)
         assert again.texts == []
+
+
+@pytest.mark.parametrize("dropped_on, shown", [(OLD_HOST, False), (NEW_HOST, True)])
+def test_a_slot_dropped_on_another_source_does_not_hide_that_notice(
+    rig, dropped_on, shown
+) -> None:
+    import dsql_migrator.ui.data_migration as dm
+
+    rig.state.bind_session(rig.session)
+    rig.state.migration_type = MigrationType.FULL_LOAD_ONLY
+    rig.run(
+        rig.start_delete(),
+        ("captured", {**PG_PARAMS, "SourceDbHostname": dropped_on}),
+        ("slot", True),
+    )
+    job = SimpleNamespace(watermark=SimpleNamespace(slot_name=SLOT, publication_name=PUB))
+    ui = _Labels()
+    dm._render_unused_cdc_slot(ui, rig.state, rig.session, job)
+    assert bool(ui.texts) is shown
 
 
 def test_the_data_migration_screen_shows_that_slot(monkeypatch) -> None:

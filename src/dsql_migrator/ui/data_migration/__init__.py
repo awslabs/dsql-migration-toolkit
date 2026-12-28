@@ -969,13 +969,16 @@ def build_data_migration_screen(
         )
         migrator = migrator_factory(inputs)
         error_log = migration_state.error_log
+        reused_slots: list = []
 
         def _supersede_previous_load() -> None:
             # On the job thread, once the run is not refused: a refused one reads and writes
             # nothing, so what the previous load left must survive it.
             migration_state.clear_outputs()
             if inputs.cdc_stack_name:
-                migration_state.reuse_cdc_slot(inputs.cdc_stack_name)
+                reused_slots.extend(
+                    migration_state.reuse_cdc_slot(inputs.cdc_stack_name, inputs.source_config)
+                )
             # A new load supersedes any previous foreign-key application: nothing cleared
             # `fk_apply_result`, so the card kept reporting "N applied -- referential integrity
             # is in place" for constraints this run may be about to destroy (a replace DROPs the
@@ -1039,22 +1042,28 @@ def build_data_migration_screen(
         prior_index_builds = getattr(_previous, "index_builds", None)
 
         def work(handle: JobHandle) -> None:
-            run_full_load(
-                handle,
-                tables,
-                migrator=migrator,
-                error_log=error_log,
-                inputs=inputs,
-                # G25: the same gate, re-read on the job thread before the run seeds a chunk
-                # or captures its watermark -- the CDC state can change after the check
-                # above (its probe runs off the event loop). And the pipelines another
-                # session runs on these tables: one can start while the dialog is open.
-                start_point_refusal=lambda: new_start_point_refusal(migration_state, _engine)
-                or cdc_writers_refusal(session, migration_state, names),
-                carried_index_pending=carried_index_pending,
-                prior_index_builds=prior_index_builds,
-                on_accepted=_supersede_previous_load,
-            )
+            try:
+                run_full_load(
+                    handle,
+                    tables,
+                    migrator=migrator,
+                    error_log=error_log,
+                    inputs=inputs,
+                    # G25: the same gate, re-read on the job thread before the run seeds a chunk
+                    # or captures its watermark -- the CDC state can change after the check
+                    # above (its probe runs off the event loop). And the pipelines another
+                    # session runs on these tables: one can start while the dialog is open.
+                    start_point_refusal=lambda: new_start_point_refusal(migration_state, _engine)
+                    or cdc_writers_refusal(session, migration_state, names),
+                    carried_index_pending=carried_index_pending,
+                    prior_index_builds=prior_index_builds,
+                    on_accepted=_supersede_previous_load,
+                )
+            finally:
+                # No start point recorded: this run left no slot for CDC to start from.
+                _run = _current_job(job_manager, handle.job_id) if reused_slots else None
+                if getattr(getattr(_run, "watermark", None), "slot_name", None) is None:
+                    migration_state.release_cdc_slot(reused_slots)
 
         migration_state.before_load = before_load
         _mark_overlay_use(migration_state, inputs.overlay_columns)
