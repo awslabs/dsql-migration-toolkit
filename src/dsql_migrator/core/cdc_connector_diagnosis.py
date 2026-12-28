@@ -162,6 +162,23 @@ _TLS_NOT_OFFERED_GUIDANCE = (
 )
 
 
+_NULL_REQUIRED_FIELD_NEEDLE = "null used for required field"
+
+
+def _null_required_field_name(text: str) -> str:
+    """``" (`col` of schema.table)"`` for the last such failure in ``text``; ``""`` when it
+    names no column. The exception names the column, the conversion line logged just before
+    it the table. Names only, never a value."""
+    columns = re.findall(r'null used for required field: "([^"]+)"', text)
+    if not columns:
+        return ""
+    tables = re.findall(
+        r"Failed to properly convert data value for '([^']+)\." + re.escape(columns[-1]) + "'",
+        text,
+    )
+    return f" (`{columns[-1]}`" + (f" of {tables[-1]}" if tables else "") + ")"
+
+
 _CONNECTOR_LOG_DIAGNOSES: tuple[tuple[str, str], ...] = (
     (
         "quota exceeded for maximum number of partitions",
@@ -386,6 +403,29 @@ _CONNECTOR_LOG_DIAGNOSES: tuple[tuple[str, str], ...] = (
         "of the selection, deploy the infrastructure again and Start CDC.",
     ),
     (
+        # Connect's ConnectSchema.validateValue: a required (NOT NULL) field was left null.
+        # On PostgreSQL, an UPDATE that leaves a large value unchanged does not carry it, and
+        # the connector has no value to put there for most arrays and PostGIS types. The slot
+        # resends the same change after a restart, but the connector reads NOT NULL from the
+        # source's current catalog, so dropping it there lets the change pass. ABOVE
+        # "replication slot", which every PostgreSQL start logs.
+        _NULL_REQUIRED_FIELD_NEEDLE,
+        "{connector} stopped: a change arrived without the value of a NOT NULL column"
+        "{statement}. On a PostgreSQL source, an UPDATE does not send a large value (about 2 "
+        "KB or more) that it left unchanged, and Debezium cannot read it again for most array "
+        "types and for PostGIS geometry and geography. A restart reads the same change and "
+        "stops again. To continue: (1) On the source and on Aurora DSQL, run ALTER TABLE ... "
+        "ALTER COLUMN ... DROP NOT NULL for that column. (2) On the source, run ALTER TABLE "
+        "... REPLICA IDENTITY FULL for its table (each partition of a partitioned table), so "
+        "later changes carry the value. Skip this step on PostgreSQL 18 or later if the table "
+        "has a generated column. (3) Choose Stop CDC, then Start CDC. The changes made before "
+        "step 2 leave the column NULL on Aurora DSQL: at Cut over, after you stop CDC, reload "
+        "the table with 'Drop & reload', then run Validation with CHECKSUM. If CDC stops at the "
+        "same change again, "
+        + cdc_pg_slot.pg_cdc_route(None, started=True, cdc_only=None)
+        + ".",
+    ),
+    (
         "replication slot",
         "{connector} failed while setting up its PostgreSQL replication slot. Check that "
         "the source's wal_level is 'logical', that the CDC user has REPLICATION (or is "
@@ -458,6 +498,7 @@ _CONNECTOR_LOG_HEADLINES: dict[str, str] = {
     "filtered publication": (
         "the PostgreSQL CDC publication could not be created for the selected tables"
     ),
+    _NULL_REQUIRED_FIELD_NEEDLE: "a change arrived without the value of a NOT NULL column",
     "replication slot": "PostgreSQL replication slot setup failed",
     "failed testing connection": "the connection test to the source database failed",
 }
@@ -794,6 +835,8 @@ def diagnose_connector_log(
             if _failed_in_schema_snapshot(lowered):
                 guidance = _UNPARSEABLE_DEFINITION_GUIDANCE
                 headline = _UNPARSEABLE_DEFINITION_HEADLINE
+        elif needle == _NULL_REQUIRED_FIELD_NEEDLE:
+            statement = _null_required_field_name(text)
         return ConnectorLogDiagnosis(
             headline=headline,
             guidance=guidance.format(connector=connector, statement=statement),

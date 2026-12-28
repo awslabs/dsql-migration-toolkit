@@ -278,6 +278,30 @@ def classify_uncarryable_cdc_column(
     return _CDC_UNCARRYABLE_ARRAY_ELEMENTS.get(base_type_name)
 
 
+# An UPDATE that leaves an out-of-line (TOASTed) value unchanged does not carry it, only a
+# marker. cdc-stack.yaml's re-select looks the value up again for the types whose marker the
+# connector can put in the event: every string type, and the arrays of these elements.
+# bytea is left out by the sink. Every other array and PostGIS's two types arrive NULL, and
+# uuid[] as a made-up UUID. Run against the bundled Debezium 2.7.4 classes.
+_CDC_RESELECTED_ARRAY_ELEMENTS = frozenset(
+    {"text", "varchar", "json", "jsonb", "int4", "int8", "date"}
+)
+_CDC_NOT_RESELECTED_SCALARS = frozenset({"geometry", "geography"})
+
+
+def loses_unchanged_large_value(
+    *, is_array: bool, base_type_name: Optional[str], domain: bool = False
+) -> bool:
+    """Whether CDC loses this column's value when an UPDATE leaves a large one unchanged.
+
+    ``base_type_name`` is the element of an array, else the type itself, through a domain.
+    ``domain``: the column's own type is a domain. The connector recognises an array by its
+    type name, so no domain over an array is looked up again. Pure."""
+    if is_array:
+        return domain or base_type_name not in _CDC_RESELECTED_ARRAY_ELEMENTS
+    return base_type_name in _CDC_NOT_RESELECTED_SCALARS
+
+
 # format_type spellings whose pg_catalog name differs (the classifier keys on the latter).
 _FORMAT_TYPE_CATALOG_NAMES = {"time with time zone": "timetz", "bit varying": "varbit"}
 
@@ -445,6 +469,26 @@ class UncarryableCdcColumn:
 
 
 @dataclass(frozen=True)
+class UnchangedLargeValueColumn:
+    """A column of a table with out-of-line values whose value CDC loses when an UPDATE
+    leaves it unchanged (:func:`loses_unchanged_large_value`)."""
+
+    column: str
+    declared_type: str
+    # NOT NULL on the source: the change then stops the source connector.
+    nullable: bool = True
+    # uuid[]: the change carries a made-up UUID instead of NULL, so it stops nothing.
+    made_up: bool = False
+    # A NOT NULL column in which a stored out-of-line value was found. False: none was seen in
+    # the rows read, or it was not looked for.
+    stored: bool = False
+
+    @property
+    def stops_connector(self) -> bool:
+        return not self.nullable and not self.made_up
+
+
+@dataclass(frozen=True)
 class PostgresCdcFacts:
     """Read-only source facts for the PostgreSQL CDC prerequisite checks.
 
@@ -502,6 +546,13 @@ class PostgresCdcFacts:
     # {} would assert a clean bill of health nobody verified, and this is the only check
     # that looks at column types at all, so nothing else would contradict it.
     cdc_uncarryable_columns: Optional[Mapping[str, Sequence[UncarryableCdcColumn]]] = None
+    # Per selected table that holds out-of-line values and is not on REPLICA IDENTITY FULL
+    # (each partition, for a partitioned one), the columns whose value CDC loses when an UPDATE
+    # leaves it unchanged. ``None``: not read. It then adds nothing to the report: a catalog
+    # that cannot be read has its INFO row from the field above.
+    unchanged_large_values: Optional[
+        Mapping[str, Sequence[UnchangedLargeValueColumn]]
+    ] = None
     # Whether the source user can CREATE a publication: CREATE on the database AND
     # ownership of every table to be published. ``tables_not_owned`` names the offenders
     # so the remediation is actionable rather than "permission denied".
@@ -1348,12 +1399,14 @@ def check_inheritance_children(
 _COLUMN_REPLICABLE_TITLE = "Every column's type can be carried by CDC"
 
 
-def _describe_columns(columns: "Sequence[UncarryableCdcColumn]") -> str:
+def _describe_columns(
+    columns: "Sequence[UncarryableCdcColumn | UnchangedLargeValueColumn]",
+) -> str:
     """``\\`col\\` (type)`` for each column, in catalog order -- the house listing shape."""
     return ", ".join(f"`{c.column}` ({c.declared_type})" for c in columns)
 
 
-def _is_are(columns: "Sequence[UncarryableCdcColumn]") -> str:
+def _is_are(columns: "Sequence[object]") -> str:
     return "is" if len(columns) == 1 else "are"
 
 
@@ -1432,6 +1485,10 @@ def check_columns_replicable(
     The silent class is WARN rather than INFO for the opposite reason: ``INFO`` means
     expected / optional / no action needed, and a column that arrives NULL with no error is
     none of those -- it fails the table's CHECKSUM, which the cut-over gate reads.
+
+    The same row reports the columns CDC carries except when an UPDATE leaves a large value
+    unchanged (``facts.unchanged_large_values``). WARN too: it is FAIL only for a NOT NULL
+    column that already holds such a value, where that UPDATE stops CDC for every table.
     """
     per_table = facts.cdc_uncarryable_columns
     if per_table is None:
@@ -1455,8 +1512,26 @@ def check_columns_replicable(
     # The probe reads the SOURCE's NOT NULL; a NOT NULL added NOT VALID is created without
     # it on the target (G167), so what an insert there does is judged by the target's.
     probed = [c for c in (per_table.get(table.name) or ()) if c.column not in skip]
+    # A column CDC never carries is not reported a second time for its large values.
+    never = {c.column for c in probed}
+    large = [
+        c
+        for c in (facts.unchanged_large_values or {}).get(table.name) or ()
+        if c.column not in skip and c.column not in never
+    ]
     if not probed:
-        return None
+        if not large:
+            return None
+        detail, remediation, blocks = _unchanged_large_value_texts(table, facts, large)
+        return PrerequisiteResult(
+            check_id=PrerequisiteCheckId.COLUMN_REPLICABLE,
+            title=_COLUMN_REPLICABLE_TITLE,
+            status=PrerequisiteStatus.FAIL if blocks else PrerequisiteStatus.WARN,
+            required=blocks,
+            target=table.name,
+            detail=detail,
+            remediation=remediation,
+        )
     unvalidated = {c.name for c in table.columns if c.not_null_not_valid}
     by_name = {c.name: c for c in table.columns}
     applied = _applied_null_rules(by_name, applied_ddl)
@@ -1483,6 +1558,10 @@ def check_columns_replicable(
     blocks = bool(connector_stopping_columns(found)) or bool(
         uncarried_key_columns(found, keys)
     )
+    if large:
+        more, more_remedy, more_blocks = _unchanged_large_value_texts(table, facts, large)
+        detail, remediation = f"{detail} {more}", f"{remediation} {more_remedy}"
+        blocks = blocks or more_blocks
     return PrerequisiteResult(
         check_id=PrerequisiteCheckId.COLUMN_REPLICABLE,
         title=_COLUMN_REPLICABLE_TITLE,
@@ -1492,6 +1571,86 @@ def check_columns_replicable(
         detail=detail,
         remediation=remediation,
     )
+
+
+def _unchanged_large_value_texts(
+    table: TableDef,
+    facts: PostgresCdcFacts,
+    columns: "Sequence[UnchangedLargeValueColumn]",
+) -> "tuple[str, str, bool]":
+    """``(what happens, what to do, whether it blocks)`` for the columns whose value CDC loses
+    when an UPDATE leaves a large one unchanged. The statement is only named: the tool sets
+    REPLICA IDENTITY on a re-keyed table alone."""
+    stopping = [c for c in columns if c.stops_connector]
+    nulled = [c for c in columns if not c.stops_connector and not c.made_up]
+    made_up = [c for c in columns if c.made_up]
+    stored = [c for c in stopping if c.stored]
+    detail = [
+        "PostgreSQL stores a large value (about 2 KB or more) outside the row, and an UPDATE "
+        "that does not change it does not send it to CDC."
+    ]
+    if stopping:
+        holds = (
+            f" {_names([c.column for c in stored])} already "
+            f"{'holds' if len(stored) == 1 else 'hold'} such values."
+            if stored
+            else ""
+        )
+        detail.append(
+            f"{_describe_columns(stopping)} {_is_are(stopping)} NOT NULL, so such an UPDATE "
+            "stops the PostgreSQL source connector, and CDC stops for every captured table."
+            + holds
+        )
+    if nulled:
+        detail.append(
+            f"For {_describe_columns(nulled)}, CDC then writes NULL over the value on Aurora "
+            "DSQL."
+        )
+    if made_up:
+        detail.append(
+            f"For {_describe_columns(made_up)}, CDC then writes a UUID that is not in the "
+            "source over the value on Aurora DSQL."
+        )
+    if nulled or made_up:
+        detail.append(
+            "The row is applied and nothing is dead-lettered. Validation with CHECKSUM finds "
+            "the difference."
+        )
+
+    in_key = set(table.primary_key or ())
+    exclude = (
+        "exclude the column in Exclude tables & columns, or "
+        if any(c.column not in in_key for c in columns)
+        else ""
+    )
+    if facts.full_identity_refused.get(table.name):
+        remediation = (
+            f"Before the Full Load, {exclude}migrate this table with Full load only. Do not set "
+            "REPLICA IDENTITY FULL here: the table has a generated column, and PostgreSQL 18 "
+            "and later would then refuse every UPDATE and DELETE on it."
+        )
+        return " ".join(detail), remediation, bool(stored)
+    leaves = sorted(
+        leaf
+        for leaf, code in (facts.leaf_replica_identity.get(table.name) or {}).items()
+        if code != "f"
+    )
+    if leaves:
+        shown = ", ".join(leaves[:3]) + (f" (and {len(leaves) - 3} more)" if leaves[3:] else "")
+        statement = (
+            "ALTER TABLE ... REPLICA IDENTITY FULL on each partition of the source table "
+            f"({shown})"
+        )
+    else:
+        statement = f"ALTER TABLE {_quoted(table.name)} REPLICA IDENTITY FULL on the source"
+    remediation = (
+        f"Run {statement} before the Full Load (for CDC only, before Start CDC), then re-run "
+        "these checks. Every UPDATE made after it carries the value; one made before it does "
+        "not. The source then writes more WAL, and an UPDATE carries the row before and after "
+        f"the change, which counts toward CDC's 4 MiB limit. You can instead {exclude}"
+        "migrate this table with Full load only."
+    )
+    return " ".join(detail), remediation, bool(stored)
 
 
 def change_key_columns(table: TableDef, key_columns: "Iterable[str]" = ()) -> "list[str]":
@@ -2557,7 +2716,9 @@ def postgres_cdc_prerequisites_skipped() -> list[PrerequisiteResult]:
 __all__ = [
     "PostgresCdcFacts",
     "UncarryableCdcColumn",
+    "UnchangedLargeValueColumn",
     "classify_uncarryable_cdc_column",
+    "loses_unchanged_large_value",
     "cdc_drops_extension_type",
     "CDC_CARRIED_EXTENSION_TYPES",
     "CDC_UNCARRYABLE_CANDIDATE_ARRAY_ELEMENTS",

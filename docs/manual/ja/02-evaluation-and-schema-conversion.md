@@ -603,7 +603,7 @@ MySQL のテキスト列のほとんどは、このような照合順序を使�
 <!-- type-map: postgres -->
 | PostgreSQL の型 | Aurora DSQL の型 | 分類 | CDC | 知っておくべきこと |
 |---|---|---|---|---|
-| `integer[]`, `text[]` などの配列 | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | JSON 配列として格納されます。`{1,2}` は `[1, 2]` になります。配列の演算子と添字は、JSON のものに置き換えてください。 |
+| `integer[]`, `text[]` などの配列 | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | JSON 配列として格納されます。`{1,2}` は `[1, 2]` になります。配列の演算子と添字は、JSON のものに置き換えてください。CDC では、[`UPDATE` が変更しない大きな値](06-limitations.md#update-が変更しない大きな値)を保つために、ソースの設定が必要な配列の型があります。 |
 | `numeric[]` (精度の指定なし), `time with time zone[]`, `bytea[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | dead letter になる | ほかの配列と同じです。CDC は `numeric(p,s)[]` には対応しているため、`numeric[]` にはソースで精度を指定してください。 |
 | `interval[]`, `money[]`, `xml[]`, `point[]`, `bit(n)[]`, `bit varying(n)[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL で届く | ほかの配列と同じです。 |
 
@@ -618,7 +618,7 @@ MySQL のテキスト列のほとんどは、このような照合順序を使�
 |---|---|---|---|---|
 | `"char"`, `name`, `oid` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | PostgreSQL のシステム型です。列をそれぞれ `char(1)`、`varchar(63)`、`bigint` に変更してください。 |
 | `jsonpath`, `pg_lsn`, `xid`, `regclass` (および `regtype`, `regproc`, …) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | PostgreSQL のシステム型です。列を `text` に変更してください。 |
-| 拡張機能の型: `citext`, `hstore`, `ltree`, PostGIS の `geometry` と `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL には拡張機能がありません。列を `text` に変更すると、Full Load が値のテキスト形式をコピーします。変更後の `citext` 列は、大文字と小文字を区別して比較されます。 |
+| 拡張機能の型: `citext`, `hstore`, `ltree`, PostGIS の `geometry` と `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL には拡張機能がありません。列を `text` に変更すると、Full Load が値のテキスト形式をコピーします。変更後の `citext` 列は、大文字と小文字を区別して比較されます。CDC では、`geometry` と `geography` の[`UPDATE` が変更しない大きな値](06-limitations.md#update-が変更しない大きな値)を保つために、ソースの設定が必要です。 |
 | 拡張機能の型: pgvector の `vector`, `halfvec`, `sparsevec` と、`cube` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | 列を `jsonb` または `text` に変更してください (`sparsevec` は `text`)。どの型を選んでも、CDC では移行できません。 |
 
 #### 照合順序とインデックスを作れない列

@@ -834,6 +834,53 @@ be carried by CDC* name these columns. They also name the built-in types CDC can
 For a key column, only the first two options work, or a target key in Schema Conversion
 that leaves the column out. The column is then treated like any other column of its type.
 
+#### Large values an `UPDATE` leaves unchanged
+
+PostgreSQL stores a large value (about 2 KB or more) outside its row. An `UPDATE` that does
+not change the value does not send it to CDC. For most types, CDC then reads the value from
+the source again. For the following columns it cannot:
+
+| Column | Effect of such an `UPDATE` |
+|---|---|
+| `real[]`, `double precision[]`, `numeric(p,s)[]`, `smallint[]`, `boolean[]`, `timestamp[]` and other arrays, a domain over an array, PostGIS `geometry` and `geography` | CDC writes NULL over the value on Aurora DSQL. |
+| `uuid[]` | CDC writes a UUID that is not in the source over the value. |
+| A column of the first row that is `NOT NULL` | The source connector stops, and **CDC stops for every table**. |
+
+`integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]` and `jsonb[]` columns are
+not affected. Full Load carries every value. Nothing is dead-lettered when a value is
+overwritten; CHECKSUM finds the difference.
+
+The prerequisite check *Every column's type can be carried by CDC* names these columns when
+the table already stores large values. It holds the migration only if it finds such a value
+in a `NOT NULL` column.
+
+**To keep these values,** run this statement on the source before the Full Load (for CDC
+only, before **Start CDC**). The tool does not run it for you.
+
+```sql
+ALTER TABLE items REPLICA IDENTITY FULL;
+```
+
+- For a partitioned table, run it on each partition.
+- The source then writes more WAL. An `UPDATE` carries the old and the new row, and both count
+  toward the
+  [4 MiB limit of a change event](04-cdc-and-dsql-constraints.md#45-the-1-mib-per-value-limit-and-the-dlq).
+- On PostgreSQL 18 or later, do not run it on a table with a generated column. Every `UPDATE`
+  and `DELETE` on the table would fail. [Exclude the
+  column](13-excluding-tables-and-columns.md), or migrate the table with Full load only.
+
+**If values were already overwritten,** run the statement now. At Cut over, after you stop
+CDC, reload the table with **Drop & reload**.
+
+**If the source connector stopped** (*a change arrived without the value of a NOT NULL
+column*):
+
+1. Drop the column's `NOT NULL` on the source and on Aurora DSQL
+   (`ALTER TABLE … ALTER COLUMN … DROP NOT NULL`).
+2. Run the statement above on the source.
+3. Choose **Stop CDC**, then **Start CDC**.
+4. At Cut over, after you stop CDC, reload the table with **Drop & reload**.
+
 #### Network-address columns
 
 `inet`, `cidr`, `macaddr` and `macaddr8` columns stream only on CDC infrastructure

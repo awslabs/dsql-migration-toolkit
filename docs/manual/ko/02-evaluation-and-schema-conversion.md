@@ -739,7 +739,7 @@ primary key is stored as text on Aurora DSQL*).
 <!-- type-map: postgres -->
 | PostgreSQL 타입 | Aurora DSQL 타입 | 분류 | CDC | 알아 둘 점 |
 |---|---|---|---|---|
-| `integer[]`, `text[]`와 그 밖의 배열 | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | JSON 배열로 저장됩니다. `{1,2}`는 `[1, 2]`가 됩니다. 배열 연산자와 첨자는 JSON 연산자로 바꾸세요. |
+| `integer[]`, `text[]`와 그 밖의 배열 | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | JSON 배열로 저장됩니다. `{1,2}`는 `[1, 2]`가 됩니다. 배열 연산자와 첨자는 JSON 연산자로 바꾸세요. CDC를 쓰면 일부 배열 타입은 소스에 설정을 해야 [`UPDATE`가 바꾸지 않은 큰 값](06-limitations.md#update가-바꾸지-않은-큰-값)이 유지됩니다. |
 | `numeric[]` (정밀도 없음), `time with time zone[]`, `bytea[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | dead letter로 보냄 | 다른 배열과 같습니다. CDC는 `numeric(p,s)[]`는 옮기므로, 소스에서 `numeric[]`에 정밀도를 지정하세요. |
 | `interval[]`, `money[]`, `xml[]`, `point[]`, `bit(n)[]`, `bit varying(n)[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 다른 배열과 같습니다. |
 
@@ -756,7 +756,7 @@ primary key is stored as text on Aurora DSQL*).
 |---|---|---|---|---|
 | `"char"`, `name`, `oid` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | PostgreSQL 시스템 타입입니다. 컬럼을 각각 `char(1)`, `varchar(63)`, `bigint`로 바꾸세요. |
 | `jsonpath`, `pg_lsn`, `xid`, `regclass` (와 `regtype`, `regproc`, …) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | PostgreSQL 시스템 타입입니다. 컬럼을 `text`로 바꾸세요. |
-| 확장 타입: `citext`, `hstore`, `ltree`, PostGIS `geometry`, `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL에는 확장이 없습니다. 컬럼을 `text`로 바꾸면 Full Load가 값의 텍스트 형태를 복사합니다. 이때 `citext` 컬럼의 비교는 대소문자를 구분하게 됩니다. |
+| 확장 타입: `citext`, `hstore`, `ltree`, PostGIS `geometry`, `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL에는 확장이 없습니다. 컬럼을 `text`로 바꾸면 Full Load가 값의 텍스트 형태를 복사합니다. 이때 `citext` 컬럼의 비교는 대소문자를 구분하게 됩니다. CDC를 쓰면 `geometry`와 `geography`는 소스에 설정을 해야 [`UPDATE`가 바꾸지 않은 큰 값](06-limitations.md#update가-바꾸지-않은-큰-값)이 유지됩니다. |
 | 확장 타입: pgvector `vector`, `halfvec`, `sparsevec`, 그리고 `cube` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 컬럼을 `jsonb`나 `text`로 바꾸세요(`sparsevec`은 `text`). 어떤 타입을 골라도 CDC는 이 컬럼을 옮기지 못합니다. |
 
 #### Collation과 인덱싱할 수 없는 컬럼

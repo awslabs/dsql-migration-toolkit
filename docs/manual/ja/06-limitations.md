@@ -628,6 +628,39 @@ CDC が対応している拡張機能の型は、`citext`、`hstore`、`ltree`�
 
 キー列の場合に有効なのは、最初の 2 つだけです。または、Schema Conversion で、その列を含まないターゲットのキーを選びます。この場合、その列は、同じ型のほかの列と同じように扱われます。
 
+#### `UPDATE` が変更しない大きな値
+
+PostgreSQL は、大きな値 (約 2 KB 以上) を行の外に格納します。その値を変更しない `UPDATE` は、値を CDC に送りません。ほとんどの型では、CDC がソースから値を読み直しますが、次の列では読み直せません。
+
+| 列 | このような `UPDATE` の影響 |
+|---|---|
+| `real[]`、`double precision[]`、`numeric(p,s)[]`、`smallint[]`、`boolean[]`、`timestamp[]` などのその他の配列、配列に対するドメイン、PostGIS の `geometry` と `geography` | CDC が、Aurora DSQL の値を NULL で上書きします。 |
+| `uuid[]` | CDC が、ソースにない UUID で値を上書きします。 |
+| 最初の行の列が `NOT NULL` の場合 | ソースコネクタが停止し、**すべてのテーブルの CDC が止まります**。 |
+
+`integer[]`、`bigint[]`、`text[]`、`varchar[]`、`date[]`、`json[]`、`jsonb[]` の列は影響を受けません。Full Load は、すべての値を移行します。値が上書きされても dead letter は発生せず、違いは CHECKSUM で確認できます。
+
+テーブルに大きな値がすでに格納されている場合、前提条件チェックの *Every column's type can be carried by CDC* に、該当する列が表示されます。移行が止まるのは、`NOT NULL` の列に大きな値が見つかった場合だけです。
+
+**これらの値を保つには、** Full Load の前 (CDC only の場合は **Start CDC** の前) に、ソースで次の文を実行します。ツールは実行しません。
+
+```sql
+ALTER TABLE items REPLICA IDENTITY FULL;
+```
+
+- パーティションテーブルでは、パーティションごとに実行します。
+- ソースが書き込む WAL が増えます。`UPDATE` は変更前と変更後の行を両方運び、どちらも[変更イベントの 4 MiB の上限](04-cdc-and-dsql-constraints.md#45-値ごとの-1-mib-上限および-dlq)に含まれます。
+- PostgreSQL 18 以降では、生成列を持つテーブルに実行しないでください。そのテーブルに対する `UPDATE` と `DELETE` が、すべて失敗します。[列を除外](13-excluding-tables-and-columns.md)するか、テーブルを Full load only で移行してください。
+
+**値がすでに上書きされている場合は、** この文をすぐに実行してください。Cut over で CDC を停止した後、**Drop & reload** でテーブルをロードし直します。
+
+**ソースコネクタが停止した場合** (*a change arrived without the value of a NOT NULL column*) は、次の手順に従ってください。
+
+1. ソースと Aurora DSQL で、列の `NOT NULL` を外します (`ALTER TABLE … ALTER COLUMN … DROP NOT NULL`)。
+2. ソースで、前述の文を実行します。
+3. **Stop CDC**、**Start CDC** の順に選択します。
+4. Cut over で CDC を停止した後、**Drop & reload** でテーブルをロードし直します。
+
 #### ネットワークアドレスの列
 
 `inet`、`cidr`、`macaddr`、`macaddr8` の列を CDC で複製するには、バージョン 0.1.592 以降でデプロイした CDC インフラ (sink プラグイン v58) が必要です。

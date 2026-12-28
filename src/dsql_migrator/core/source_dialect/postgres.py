@@ -14,6 +14,7 @@ pass-through :class:`PostgresValueConverter`.
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import datetime  # noqa: F401 - referenced by string annotations
 from typing import Mapping, Optional, Sequence
 
@@ -537,6 +538,57 @@ _PG_CDC_UNCARRYABLE_COLUMNS_SQL = (
     "    OR et.typtype = 'd') "
     "ORDER BY qname, a.attnum"
 )
+
+
+# The array and PostGIS columns of the selected tables that hold out-of-line (TOASTed) values
+# and are not on REPLICA IDENTITY FULL: an UPDATE that leaves such a value unchanged does not
+# carry it (graded by ``loses_unchanged_large_value``). Catalog-only, and one round trip:
+# pg_relation_size reads the TOAST table's file size, not its rows. A partitioned table is
+# judged by its partitions, whose own identity and storage count. ``a.attstorage``: 'p' is
+# never stored out of line, and 'm' only when the row does not fit a page, so its size alone
+# proves nothing (``moved_out``). A generated column is not published.
+_PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
+    "SELECT n.nspname || '.' || c.relname AS qname, a.attname AS col, "
+    "pg_catalog.format_type(a.atttypid, a.atttypmod) AS declared_type, "
+    "(t.typtype = 'd') AS is_domain, "
+    "(et.oid IS NOT NULL) AS is_array, "
+    "COALESCE(et.typname, bt.typname) AS base_name, "
+    "(a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS not_null, "
+    "(a.attstorage IN ('x', 'e')) AS moved_out, "
+    "c.relkind AS relkind "
+    "FROM pg_catalog.pg_attribute a "
+    "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "JOIN pg_catalog.pg_type t ON t.oid = a.atttypid "
+    + _PG_DOMAIN_CHAIN_LATERAL
+    + "JOIN pg_catalog.pg_type bt "
+    "  ON bt.oid = CASE WHEN t.typtype = 'd' THEN dom.base_oid ELSE t.oid END "
+    # The element of a true array type.
+    "LEFT JOIN pg_catalog.pg_type et ON et.typarray = bt.oid "
+    "WHERE a.attnum > 0 AND NOT a.attisdropped "
+    "  AND a.attgenerated = '' AND a.attstorage <> 'p' "
+    "  AND c.relkind IN ('r', 'p') "
+    "  AND n.nspname || '.' || c.relname = ANY(:names) "
+    "  AND (et.oid IS NOT NULL OR bt.typname IN ('geometry', 'geography')) "
+    "  AND EXISTS ("
+    "    SELECT 1 FROM ("
+    "      SELECT c.oid AS relid WHERE c.relkind = 'r' "
+    "      UNION ALL "
+    "      SELECT p.relid::oid FROM pg_catalog.pg_partition_tree(c.oid) p "
+    "      WHERE c.relkind = 'p' AND p.isleaf) own "
+    "    JOIN pg_catalog.pg_class l ON l.oid = own.relid "
+    "    WHERE l.relreplident <> 'f' AND l.reltoastrelid <> 0 "
+    "      AND pg_catalog.pg_relation_size(l.reltoastrelid) > 0) "
+    "ORDER BY qname, a.attnum"
+)
+# How many rows of a table are read to find a NOT NULL column that already holds an
+# out-of-line value, and the size that proves one: a row keeps no value larger than about
+# 2 KB. pg_column_size reports the stored size without reading the out-of-line value.
+_PG_LARGE_VALUE_SAMPLE_ROWS = 1000
+_PG_LARGE_VALUE_BYTES = 2048
+# The time limit of each of these reads (milliseconds): they are advice, so a busy source
+# must not hold the checks.
+_PG_LARGE_VALUE_TIMEOUT_MS = 5000
 
 
 def _qualified_default_calls(default: str, functions: "Sequence[tuple[str, str]]") -> str:
@@ -2487,7 +2539,9 @@ class PostgresSourceDialect(SourceDialect):
             CDC_UNCARRYABLE_CANDIDATE_SCALARS,
             PostgresCdcFacts,
             UncarryableCdcColumn,
+            UnchangedLargeValueColumn,
             classify_uncarryable_cdc_column,
+            loses_unchanged_large_value,
         )
 
         # ROLL BACK after a failed statement. All ~13 statements share one connection,
@@ -2528,6 +2582,22 @@ class PostgresSourceDialect(SourceDialect):
             except Exception:  # noqa: BLE001 - best-effort probe
                 _rollback()
                 return None
+
+        def _bounded_rows(sql: str, params=None):
+            """:func:`_rows` under a time limit, in a transaction of its own (SET LOCAL ends
+            with it): for a read that is advice, on a source that may be busy."""
+            _rollback()
+            try:
+                connection.execute(  # type: ignore[attr-defined]
+                    text(f"SET LOCAL statement_timeout = {_PG_LARGE_VALUE_TIMEOUT_MS}")
+                )
+                return connection.execute(  # type: ignore[attr-defined]
+                    text(sql), params or {}
+                ).fetchall()
+            except Exception:  # noqa: BLE001 - best-effort probe
+                return None
+            finally:
+                _rollback()
 
         def _bool(value):
             """Tri-state: None stays None (unread), anything else becomes a real bool."""
@@ -2576,6 +2646,7 @@ class PostgresSourceDialect(SourceDialect):
         unlogged: dict[str, bool] = {}
         # None until the read SUCCEEDS -- an empty dict means "read, nothing offending".
         uncarryable: Optional[dict[str, tuple]] = None
+        large_values: Optional[dict[str, tuple]] = None
         # None until the read SUCCEEDS (G20): unknown, never "usable".
         identity_problems: Optional[dict[str, Optional[str]]] = None
         identity_remedies: Optional[dict[str, str]] = None
@@ -2726,6 +2797,36 @@ class PostgresSourceDialect(SourceDialect):
                         )
                     )
                 uncarryable = {k: tuple(v) for k, v in found.items()}
+            # The columns whose large value an UPDATE of other columns loses.
+            large_rows = _bounded_rows(_PG_CDC_UNCHANGED_LARGE_VALUES_SQL, {"names": names})
+            if large_rows is not None:
+                large_values = {}
+                for r in large_rows:
+                    qname, column, base, is_domain = str(r[0]), str(r[1]), r[5], bool(r[3])
+                    if not loses_unchanged_large_value(
+                        is_array=bool(r[4]), base_type_name=base, domain=is_domain
+                    ):
+                        continue
+                    lost = UnchangedLargeValueColumn(
+                        column=column,
+                        declared_type=str(r[2]),
+                        nullable=not bool(r[6]),
+                        # The connector knows uuid[] by its own name, not a domain over it.
+                        made_up=bool(r[4]) and base == "uuid" and not is_domain,
+                    )
+                    if lost.stops_connector and bool(r[7]):
+                        # Does it hold such a value already? The first rows answer, never a
+                        # scan: a miss leaves the finding a warning. FROM ONLY for a plain
+                        # table: an inheritance child's rows are not this table's.
+                        only = "" if str(r[8]) == "p" else "ONLY "
+                        sample = _bounded_rows(
+                            f"SELECT bool_or(pg_catalog.pg_column_size(s.c) > "
+                            f"{_PG_LARGE_VALUE_BYTES}) FROM (SELECT "
+                            f"{self.text_identifier(column)} AS c FROM {only}"
+                            f"{self.text_table(qname)} LIMIT {_PG_LARGE_VALUE_SAMPLE_ROWS}) s"
+                        )
+                        lost = replace(lost, stored=bool(sample and sample[0][0]))
+                    large_values[qname] = (*large_values.get(qname, ()), lost)
         return PostgresCdcFacts(
             wal_level=str(wal_level) if wal_level is not None else None,
             is_superuser=is_super,
@@ -2756,6 +2857,7 @@ class PostgresSourceDialect(SourceDialect):
             identity_index_is_primary=identity_index_is_primary,
             unlogged=unlogged,
             cdc_uncarryable_columns=uncarryable,
+            unchanged_large_values=large_values,
             replica_identity_problems=identity_problems,
             replica_identity_remedies=identity_remedies,
             full_identity_refused=full_refused,

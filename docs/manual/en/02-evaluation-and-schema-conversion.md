@@ -766,7 +766,7 @@ specifics](06-limitations.md#postgresql-specifics) gives the full steps.
 <!-- type-map: postgres -->
 | PostgreSQL type | Aurora DSQL type | Classification | CDC | What to know |
 |---|---|---|---|---|
-| `integer[]`, `text[]` and other arrays | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | Stored as a JSON array: `{1,2}` becomes `[1, 2]`. Replace array operators and subscripts with JSON ones. |
+| `integer[]`, `text[]` and other arrays | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | Stored as a JSON array: `{1,2}` becomes `[1, 2]`. Replace array operators and subscripts with JSON ones. With CDC, some array types need a setting on the source to keep [a large value an `UPDATE` leaves unchanged](06-limitations.md#large-values-an-update-leaves-unchanged). |
 | `numeric[]` (no precision), `time with time zone[]`, `bytea[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | Dead-lettered | As for other arrays. CDC carries a `numeric(p,s)[]`, so give a `numeric[]` a precision on the source. |
 | `interval[]`, `money[]`, `xml[]`, `point[]`, `bit(n)[]`, `bit varying(n)[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | Arrives NULL | As for other arrays. |
 
@@ -786,7 +786,7 @@ specifics](06-limitations.md#postgresql-specifics) gives the full steps.
 |---|---|---|---|---|
 | `"char"`, `name`, `oid` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | PostgreSQL system types. Change the column to `char(1)`, `varchar(63)` or `bigint`. |
 | `jsonpath`, `pg_lsn`, `xid`, `regclass` (and `regtype`, `regproc`, …) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives NULL | PostgreSQL system types. Change the column to `text`. |
-| Extension types: `citext`, `hstore`, `ltree`, PostGIS `geometry` and `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL has no extensions. Change the column to `text`, and Full Load copies the value's text form. A `citext` column then compares case-sensitively. |
+| Extension types: `citext`, `hstore`, `ltree`, PostGIS `geometry` and `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL has no extensions. Change the column to `text`, and Full Load copies the value's text form. A `citext` column then compares case-sensitively. With CDC, `geometry` and `geography` need a setting on the source to keep [a large value an `UPDATE` leaves unchanged](06-limitations.md#large-values-an-update-leaves-unchanged). |
 | Extension types: pgvector `vector`, `halfvec`, `sparsevec`, and `cube` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives NULL | Change the column to `jsonb` or `text` (`text` for `sparsevec`). CDC cannot carry it, whichever type you choose. |
 
 #### Collations and unindexable columns

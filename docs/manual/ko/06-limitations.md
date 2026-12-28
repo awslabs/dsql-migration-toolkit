@@ -783,6 +783,50 @@ Evaluation(`CDC_UNCARRYABLE_COLUMN`)과 사전 점검 *Every column's type can b
 키 컬럼이라면 처음 두 방법만 쓸 수 있습니다. 또는 Schema Conversion에서 그 컬럼을 뺀 타깃 키를
 지정하세요. 그러면 그 컬럼은 같은 타입의 다른 컬럼과 똑같이 취급됩니다.
 
+#### `UPDATE`가 바꾸지 않은 큰 값
+
+PostgreSQL은 큰 값(약 2 KB 이상)을 행 바깥에 저장합니다. 그 값을 바꾸지 않는 `UPDATE`는 값을 CDC로
+보내지 않습니다. 대부분의 타입은 CDC가 소스에서 값을 다시 읽지만, 다음 컬럼은 다시 읽지 못합니다.
+
+| 컬럼 | 이런 `UPDATE`의 영향 |
+|---|---|
+| `real[]`, `double precision[]`, `numeric(p,s)[]`, `smallint[]`, `boolean[]`, `timestamp[]` 등 그 밖의 배열, 배열에 대한 도메인, PostGIS `geometry`와 `geography` | CDC가 Aurora DSQL의 값을 NULL로 덮어씁니다. |
+| `uuid[]` | CDC가 소스에 없는 UUID로 값을 덮어씁니다. |
+| 첫 번째 행의 컬럼이 `NOT NULL`인 경우 | 소스 커넥터가 멈추고 **모든 테이블의 CDC가 중단됩니다**. |
+
+`integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`, `jsonb[]` 컬럼은 영향을 받지 않습니다.
+Full Load는 모든 값을 옮깁니다. 값이 덮어써져도 dead letter는 생기지 않으며, CHECKSUM에서 차이가
+드러납니다.
+
+테이블에 이미 큰 값이 저장되어 있으면 사전 점검 *Every column's type can be carried by CDC*가 이런
+컬럼을 알려 줍니다. `NOT NULL` 컬럼에서 큰 값을 찾았을 때만 마이그레이션을 막습니다.
+
+**이 값을 지키려면** Full Load 전에(CDC only는 **Start CDC** 전에) 소스에서 다음 문을 실행하세요. 툴이 대신
+실행하지 않습니다.
+
+```sql
+ALTER TABLE items REPLICA IDENTITY FULL;
+```
+
+- 파티션된 테이블이면 파티션마다 실행하세요.
+- 소스가 WAL을 더 많이 씁니다. `UPDATE` 하나에 이전 행과 새 행이 모두 들어가고, 둘 다 [변경 이벤트의 4 MiB
+  상한](04-cdc-and-dsql-constraints.md#45-1-mib-값당-한도-그리고-dlq)에 포함됩니다.
+- PostgreSQL 18 이상에서는 생성 컬럼이 있는 테이블에 실행하지 마세요. 그 테이블의 모든 `UPDATE`와
+  `DELETE`가 실패합니다. [컬럼을 제외](13-excluding-tables-and-columns.md)하거나, 테이블을 Full load only로
+  마이그레이션하세요.
+
+**값이 이미 덮어써졌다면** 지금 이 문을 실행하세요. Cut over에서 CDC를 멈춘 뒤 **Drop & reload**로 테이블을
+다시 적재합니다.
+
+**소스 커넥터가 멈췄다면**(*a change arrived without the value of a NOT NULL column*) 다음 순서로
+진행하세요.
+
+1. 소스와 Aurora DSQL에서 컬럼의 `NOT NULL`을 제거합니다
+   (`ALTER TABLE … ALTER COLUMN … DROP NOT NULL`).
+2. 소스에서 위의 문을 실행합니다.
+3. **Stop CDC**, **Start CDC**를 차례로 선택합니다.
+4. Cut over에서 CDC를 멈춘 뒤 **Drop & reload**로 테이블을 다시 적재합니다.
+
 #### 네트워크 주소 컬럼
 
 `inet`, `cidr`, `macaddr`, `macaddr8` 컬럼은 버전 0.1.592 이상이 배포한 CDC 인프라(싱크 플러그인

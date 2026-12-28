@@ -2353,20 +2353,24 @@ Resources:
           Fn::Sub: "${SourceMaxBatchSize}"
         max.queue.size:
           Fn::Sub: "${SourceMaxQueueSize}"
-        # ReselectColumnsPostProcessor (PostgreSQL-only). On an UPDATE of an UNCHANGED
-        # TOASTed value, PostgreSQL emits an "unavailable value" placeholder for that
-        # column rather than the value. The DSQL sink can only detect that placeholder
-        # for string/bytea (DebeziumEvents.isToastPlaceholder), so an unchanged TOASTed
-        # NON-string value (numeric, arrays, geometry) would be applied AS the placeholder
-        # -- silently overwriting the real DSQL value. This post-processor re-queries the
-        # unavailable column BY PRIMARY KEY before the after-image is emitted, so the sink
-        # always receives the true value (the fix is on the SOURCE, not a sink NULL-drop
-        # heuristic that would also discard a legitimate SET col=NULL). Scoped to
-        # unavailable (toasted) values only: reselect.unavailable.values=true triggers the
-        # re-query ONLY for placeholder columns, and reselect.null.values=false leaves a
-        # genuine NULL untouched. The re-select is a read (SELECT by PK) -- the source stays
-        # read-only. MySQL carries the full before/after image in the binlog, so its source
-        # connector deliberately omits this.
+        # ReselectColumnsPostProcessor (PostgreSQL-only). An UPDATE that leaves an
+        # out-of-line (TOASTed) value unchanged does not carry it: PostgreSQL sends a marker,
+        # and Debezium puts an "unavailable value" placeholder in the event. This
+        # post-processor then reads the value BY PRIMARY KEY (a SELECT, so the source stays
+        # read-only) before the event is emitted. It does so only where Debezium can put the
+        # placeholder in the column:
+        #   * read again: every string type (text, varchar, json, jsonb, citext, hstore, ...)
+        #     and text[], varchar[], json[], jsonb[], integer[], bigint[] and date[].
+        #   * bytea: the sink recognizes the placeholder and leaves the column out.
+        #   * every other array (real[], numeric(p,s)[], ...), a domain over an array,
+        #     PostGIS geometry and geography, and scalar numeric: the column arrives NULL. If
+        #     it is NOT NULL, the connector stops.
+        #   * uuid[]: arrives as a made-up UUID.
+        # Only REPLICA IDENTITY FULL on the source table, which the operator sets, carries
+        # those values: the prerequisite check names the columns and the statement.
+        # reselect.null.values stays "false", so a genuine NULL is never read again. MySQL
+        # carries the full before/after image in the binlog, so its source connector
+        # deliberately omits this.
         post.processors: reselector
         reselector.type: io.debezium.processors.reselect.ReselectColumnsPostProcessor
         reselector.reselect.unavailable.values: "true"
