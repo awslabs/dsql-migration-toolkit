@@ -3273,6 +3273,8 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
             cases.append("a geometry or geography column stored as text")
             cases.append("an array or hstore value too large to be sent again when an update "
                          "leaves it unchanged")
+        else:
+            cases.append("a TIMESTAMP or BIT(1) column stored as text")
     if postgres and not plugin_writes_inet_netmask(deployed):
         cases.append(
             "an inet column stored as text (it writes 1.2.3.4, and Full Load 1.2.3.4/32)"

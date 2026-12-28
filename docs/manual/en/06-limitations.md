@@ -1029,9 +1029,10 @@ unless the last column says that you do not need one.
   lose the row. Its insert is dead-lettered, then its delete applies.
 - **Before sink plugin v54.** A PostgreSQL infinite date or timestamp can be stored wrong or
   stop the sink.
-- **Before sink plugin v61.** A PostGIS value in a `text` column is written in another form
-  (`\x0101…`) than Full Load writes. An `UPDATE` that leaves a large `uuid[]` value unchanged
-  writes a UUID that is not in the source over it. Reload the affected tables.
+- **Before sink plugin v61.** Some values in a `text` column are written in another form than
+  Full Load writes: a MySQL `TIMESTAMP` (`2024-01-02 03:04:05+00`), a MySQL `BIT(1)` (`true`) and
+  a PostGIS value (`\x0101…`). An `UPDATE` that leaves a large `uuid[]` value unchanged writes a
+  UUID that is not in the source over it. Reload the affected tables.
 
 #### `gtid_mode=ON` and 0.1.565 or earlier
 

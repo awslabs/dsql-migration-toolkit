@@ -14,32 +14,41 @@
 package dev.dsqlmigrator.connect;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.dsqlmigrator.connect.DsqlSinkNetworkTypeBindTest.Bind;
 import dev.dsqlmigrator.connect.DsqlSinkNetworkTypeBindTest.FakeDsql;
 import dev.dsqlmigrator.connect.DsqlSinkNetworkTypeBindTest.RecordingReporter;
+import java.io.InputStream;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.connect.data.Decimal;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 class DsqlSinkEditedTypeBindTest {
 
@@ -237,6 +246,147 @@ class DsqlSinkEditedTypeBindTest {
                 change(
                     "mysql", "d", Schema.INT64_SCHEMA, 7L, Schema.OPTIONAL_STRING_SCHEMA, "x")));
     assertEquals(List.of(Bind.plain("7")), onlyCommittedBinds());
+  }
+
+  /** Each row of the contract shared with Full Load: a MySQL key value and its text. */
+  static List<Arguments> mysqlTextKeys() throws Exception {
+    List<Arguments> rows = new ArrayList<>();
+    try (InputStream in =
+        DsqlSinkEditedTypeBindTest.class.getResourceAsStream("/text_key_contract.tsv")) {
+      assertNotNull(in, "text_key_contract.tsv missing from src/test/resources");
+      for (String line : new String(in.readAllBytes(), StandardCharsets.UTF_8).split("\n")) {
+        if (!line.startsWith("#")) {
+          rows.add(Arguments.of((Object[]) line.split("\t", -1)));
+        }
+      }
+    }
+    assertEquals("mysql_type", rows.remove(0).get()[0]);
+    assertTrue(rows.size() >= 20, "rows: " + rows.size());
+    return rows;
+  }
+
+  private static SinkRecord textKey(String op, String type, String sent) {
+    Schema schema;
+    Object value;
+    switch (type) {
+      case "int16" -> {
+        schema = Schema.INT16_SCHEMA;
+        value = Short.valueOf(sent);
+      }
+      case "int32" -> {
+        schema = Schema.INT32_SCHEMA;
+        value = Integer.valueOf(sent);
+      }
+      case "int64" -> {
+        schema = Schema.INT64_SCHEMA;
+        value = Long.valueOf(sent);
+      }
+      case "boolean" -> {
+        schema = Schema.BOOLEAN_SCHEMA;
+        value = Boolean.valueOf(sent);
+      }
+      case "decimal" -> {
+        value = new BigDecimal(sent);
+        schema = Decimal.schema(((BigDecimal) value).scale());
+      }
+      case "bytes" -> {
+        schema = Schema.BYTES_SCHEMA;
+        value = HexFormat.of().parseHex(sent);
+      }
+      case "string" -> {
+        schema = Schema.STRING_SCHEMA;
+        value = sent;
+      }
+      case DebeziumTypeConverter.BITS_TYPE -> {
+        schema = SchemaBuilder.bytes().name(type).build();
+        value = HexFormat.of().parseHex(sent);
+      }
+      case DebeziumTypeConverter.DATE -> {
+        schema = SchemaBuilder.int32().name(type).build();
+        value = Integer.valueOf(sent);
+      }
+      case DebeziumTypeConverter.ZONED_TIMESTAMP -> {
+        schema = SchemaBuilder.string().name(type).build();
+        value = sent;
+      }
+      default -> {
+        schema = SchemaBuilder.int64().name(type).build();
+        value = Long.valueOf(sent);
+      }
+    }
+    return change("mysql", op, schema, value, Schema.OPTIONAL_STRING_SCHEMA, "x");
+  }
+
+  @ParameterizedTest
+  @MethodSource("mysqlTextKeys")
+  void aMysqlKeyMadeTextIsTheTextFullLoadWrote(
+      String mysqlType, String type, String sent, String driverType, String driverValue,
+      String text) throws Exception {
+    // FAILS WITHOUT THE FIX for a TIMESTAMP ('... 03:04:05+00') and a BIT(1) ('true'): the delete
+    // matched no row of Full Load's, with no error, and an update added a second row.
+    items("text", "text");
+    task().put(List.of(textKey("d", type, sent)));
+    assertEquals(List.of(Bind.plain(text)), onlyCommittedBinds());
+    dsql.committed.clear();
+    task().put(List.of(textKey("u", type, sent)));
+    Object written = onlyCommittedBinds().get(0).value(); // Aurora DSQL's cast makes it text
+    assertEquals(text, written instanceof String s ? s : DebeziumTypeConverter.keyText(written));
+  }
+
+  @Test
+  void aLaterChangeOfAHeldRowIsFoundByItsTextKey() throws Exception {
+    // A unique violation holds the change for one more poll, which brings the row's delete: the
+    // held change is skipped, not paused on.
+    items("text", "text");
+    dsql.reject = e -> e.sql().startsWith("INSERT") ? HoldHarness.uniqueViolation("uk_v") : null;
+    DsqlSinkNetworkTypeBindTest.Task task = (DsqlSinkNetworkTypeBindTest.Task) task();
+    String type = DebeziumTypeConverter.ZONED_TIMESTAMP;
+    task.put(List.of(textKey("c", type, "2024-01-02T03:04:05Z")));
+    SinkRecord delete = textKey("d", type, "2024-01-02T03:04:05Z");
+    task.put(
+        List.of(
+            new SinkRecord(
+                delete.topic(), 0, delete.keySchema(), delete.key(), delete.valueSchema(),
+                delete.value(), 1L)));
+    assertEquals(Map.of(new TopicPartition(delete.topic(), 0), 1L), task.ctx.rewinds);
+    assertTrue(task.ctx.paused.isEmpty(), task.ctx.calls::toString);
+  }
+
+  @Test
+  void aTimestampOrBitColumnThatStaysOneKeepsItsBind() throws Exception {
+    items("timestamp with time zone", "boolean");
+    Schema zoned = SchemaBuilder.string().name(DebeziumTypeConverter.ZONED_TIMESTAMP).build();
+    task()
+        .put(
+            List.of(
+                change(
+                    "mysql", "c", zoned, "2024-01-02T03:04:05Z", Schema.OPTIONAL_BOOLEAN_SCHEMA,
+                    true)));
+    assertEquals(
+        List.of(Bind.plain(OffsetDateTime.parse("2024-01-02T03:04:05Z")), Bind.plain(true)),
+        onlyCommittedBinds());
+  }
+
+  @Test
+  void aPostgresTimestamptzOrBooleanMadeTextKeepsPostgresText() throws Exception {
+    // Full Load reads these from PostgreSQL as that text ('...+00', 'true').
+    items("text", "text");
+    Schema zoned = SchemaBuilder.string().name(DebeziumTypeConverter.ZONED_TIMESTAMP).build();
+    task()
+        .put(
+            List.of(
+                change(
+                    "postgresql", "d", zoned, "2024-01-02T03:04:05Z",
+                    Schema.OPTIONAL_STRING_SCHEMA, "x")));
+    assertEquals(List.of(Bind.plain("2024-01-02 03:04:05+00")), onlyCommittedBinds());
+    dsql.committed.clear();
+    task()
+        .put(
+            List.of(
+                change(
+                    "postgresql", "d", Schema.BOOLEAN_SCHEMA, true, Schema.OPTIONAL_STRING_SCHEMA,
+                    "x")));
+    assertEquals(List.of(Bind.plain("true")), onlyCommittedBinds());
   }
 
   @Test

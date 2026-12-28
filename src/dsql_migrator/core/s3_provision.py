@@ -1061,6 +1061,8 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #     keeps is refused (VALUE_DOES_NOT_FIT) instead of rounded, as a number is.
 #   * a delete by a text, varchar or char key sends the text Aurora DSQL stores for a time, a
 #     number, a date, a uuid, a boolean or bytes (v60 sent its own type: 42883).
+#   * MySQL: a TIMESTAMP or a BIT(1) held as text is written, and looked up as a key, as the text
+#     Full Load writes, '2024-01-02 03:04:05' and '1' (v60 wrote '...+00' and 'true').
 #   * PostgreSQL: a geometry or geography held as text is written as the hexadecimal EWKB Full
 #     Load writes, in upper case (v60 wrote bytea's text).
 #   * PostgreSQL: an unchanged large integer[], bigint[], date[], uuid[], text[] or json[] and an

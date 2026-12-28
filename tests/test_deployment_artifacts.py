@@ -2937,7 +2937,8 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
     class_markers = {
         # v61: a string is bound by its column's type, untyped for any that is not text, varchar
         # or char (42804 before); a delete by a character key sends the key's text (42883
-        # before); a PostGIS value held as text is hex; the placeholder of an unchanged hstore,
+        # before); a MySQL TIMESTAMP or BIT(1), or a PostGIS value, held as text is written as
+        # Full Load writes it; the placeholder of an unchanged hstore,
         # array or uuid[] is left out; the connection verifies Aurora DSQL's certificate.
         "string bound by its column's type": (
             "dev/dsqlmigrator/connect/ValueFit$TargetType.class", b"bindsStringUntyped"
@@ -2948,7 +2949,9 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
         "text for a numeric column judged": (
             "dev/dsqlmigrator/connect/ValueRange.class", b"decimalText"
         ),
-        "PostGIS as text": ("dev/dsqlmigrator/connect/DsqlSinkTask.class", b"postgisText"),
+        "a value held as text written as Full Load writes it": (
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"asFullLoadSends"
+        ),
         "unchanged uuid[] placeholder": (
             "dev/dsqlmigrator/connect/DebeziumEvents.class",
             b"nameUUIDFromBytes",

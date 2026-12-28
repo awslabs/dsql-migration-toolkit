@@ -270,10 +270,12 @@ final class DebeziumTypeConverter {
 
   /**
    * The text Aurora DSQL stores for {@code value}, a value this class made, in a text, varchar or
-   * char column: its assignment cast writes it on an insert, and Full Load's rows hold the same.
-   * A delete's key compare has no such cast (42883), so it sends this text. {@code null} for a
-   * value whose text is not certain (a time with time zone, a float4, an interval in words),
-   * which keeps its own type and Aurora DSQL's answer: a wrong guess would match no row.
+   * char column: its assignment cast writes it on an insert. A delete's key compare has no such
+   * cast (42883), so it sends this text. Full Load's rows hold the same text, because DsqlSinkTask
+   * first gives the value the form Full Load sends ({@code asFullLoadSends}); the MySQL types are
+   * checked against it by text_key_contract.tsv. {@code null} for a value whose text is not
+   * certain (a time with time zone, a float4, an interval in words), which keeps its own type and
+   * Aurora DSQL's answer: a wrong guess would match no row.
    */
   static String keyText(Object value) {
     if (value instanceof BigDecimal d) {

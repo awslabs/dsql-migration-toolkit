@@ -16,6 +16,8 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -120,9 +122,9 @@ import software.amazon.awssdk.services.cloudwatch.model.StandardUnit;
  * runs inside a chunk transaction or a one-row replay. {@link #bind} then sends a string for any
  * column but a text, varchar or char one untyped, for Aurora DSQL to parse as the column's type
  * (as {@code varchar} it is rejected: 42804, or 42883 on a key compare), and a delete's key of
- * another type for a text, varchar or char column as its text. A PostGIS value for such a column
- * is PostGIS's own text, upper-case hex ({@link #postgisText}). A table whose column types could
- * not be read binds each value by its own type.
+ * another type for a text, varchar or char column as its text. A value of such a column first gets
+ * the form Full Load sends ({@link #asFullLoadSends}). A table whose column types could not be
+ * read binds each value by its own type.
  *
  * <p><b>The column a 22001 / 22003 refused (plugin v59).</b> Aurora DSQL's "value too long for
  * type character varying(n)", "numeric field overflow" and "integer out of range" name no column.
@@ -668,7 +670,7 @@ public class DsqlSinkTask extends SinkTask {
       if (event.isDelete() && !config.deleteEnabled()) {
         continue;
       }
-      event = postgisText(record, event, now);
+      event = asFullLoadSends(record, event, now);
       // Size guard: a bytea value over DSQL's 1 MiB limit can never be applied, so quarantine
       // it here (before any DSQL write) rather than send it. Text and JSON are limited by their
       // stored, compressed size, so they are sent and Aurora DSQL decides.
@@ -1290,7 +1292,7 @@ public class DsqlSinkTask extends SinkTask {
         }
         ChangeEvent le;
         try {
-          le = DebeziumEvents.parse(r, targetKeys);
+          le = asFullLoadSends(r, DebeziumEvents.parse(r, targetKeys), putNanos);
         } catch (RuntimeException e) {
           continue;
         }
@@ -1344,7 +1346,9 @@ public class DsqlSinkTask extends SinkTask {
       for (SinkRecord r : putRecords) {
         if (isHeldTail(r) && r.value() != null) { // a tombstone replaces nothing (see put)
           try {
-            tail.add(new Applicable(r, DebeziumEvents.parse(r, targetKeys)));
+            tail.add(
+                new Applicable(
+                    r, asFullLoadSends(r, DebeziumEvents.parse(r, targetKeys), putNanos)));
           } catch (RuntimeException e) {
             // not a replacement: fetched again with its partition
           }
@@ -2090,40 +2094,50 @@ public class DsqlSinkTask extends SinkTask {
   }
 
   /**
-   * {@code event} with each PostGIS value ({@code geometry}, {@code geography}) for a text,
-   * varchar or char column as PostGIS's own text: its bytes (EWKB) in upper-case hex, which Full
-   * Load reads from the source and writes there. Bound as bytes, Aurora DSQL would store
-   * {@code \x0101...}. Into a bytea column, and from a MySQL source (whose Full Load writes the
-   * bytes), it is unchanged. The table's column types are read only for a row that holds one.
+   * {@code event} with each value for a text, varchar or char column in the form Full Load sends
+   * it there, where Debezium's is another: the two then store one text, and a key finds the row
+   * the other wrote.
+   *
+   * <ul>
+   *   <li>A MySQL TIMESTAMP is its date and time in UTC, with no offset (else Aurora DSQL stores
+   *       {@code ...+00}), and a MySQL BIT(1) is 0 or 1 (else {@code false} or {@code true}).
+   *   <li>A PostGIS value of a PostgreSQL source is PostGIS's own text, its bytes (EWKB) in
+   *       upper-case hex (else {@code \x0101...}).
+   * </ul>
+   *
+   * Into a column of any other type the value is unchanged. The table's column types are looked up
+   * only for a value of one of these classes.
    */
-  private ChangeEvent postgisText(SinkRecord record, ChangeEvent event, long nowNanos) {
-    List<Object> values = null;
-    for (int i = 0; i < event.values().size(); i++) {
-      String column = event.columns().get(i);
-      if (!(event.values().get(i) instanceof byte[] wkb) || !isPostgisSource(record, column)) {
-        continue;
-      }
-      ValueFit.TargetType type =
-          targetTypes.get(event.table(), nowNanos).get(ValueRange.storedName(column));
-      if (type == null || type.kind() != ValueFit.Kind.CHARACTER) {
-        continue;
-      }
-      if (values == null) {
-        values = new ArrayList<>(event.values());
-      }
-      values.set(i, java.util.HexFormat.of().withUpperCase().formatHex(wkb));
-    }
-    return values == null ? event : event.withValues(values);
+  private ChangeEvent asFullLoadSends(SinkRecord record, ChangeEvent event, long nowNanos) {
+    return event.mapValues(
+        (column, value) -> {
+          if (!(value instanceof OffsetDateTime
+              || value instanceof Boolean
+              || value instanceof byte[])) {
+            return value;
+          }
+          ValueFit.TargetType type =
+              targetTypes.get(event.table(), nowNanos).get(ValueRange.storedName(column));
+          if (type == null || type.kind() != ValueFit.Kind.CHARACTER) {
+            return value;
+          }
+          if (DebeziumEvents.isPostgresSource((Struct) record.value())) {
+            return value instanceof byte[] wkb && isPostgis(record, column)
+                ? java.util.HexFormat.of().withUpperCase().formatHex(wkb)
+                : value;
+          }
+          if (value instanceof OffsetDateTime at) {
+            return at.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
+          }
+          return Boolean.TRUE.equals(value) ? 1 : Boolean.FALSE.equals(value) ? 0 : value;
+        });
   }
 
-  /** True when {@code column} is a PostGIS geometry or geography of a PostgreSQL source. */
-  private static boolean isPostgisSource(SinkRecord record, String column) {
+  /** True when {@code column}'s value is a PostGIS geometry or geography. */
+  private static boolean isPostgis(SinkRecord record, String column) {
     String type = afterFieldType(record, column);
-    if (!DebeziumTypeConverter.GEOMETRY_TYPE.equals(type)
-        && !DebeziumTypeConverter.GEOGRAPHY_TYPE.equals(type)) {
-      return false;
-    }
-    return DebeziumEvents.isPostgresSource((Struct) record.value());
+    return DebeziumTypeConverter.GEOMETRY_TYPE.equals(type)
+        || DebeziumTypeConverter.GEOGRAPHY_TYPE.equals(type);
   }
 
   /**

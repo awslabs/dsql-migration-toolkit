@@ -147,10 +147,12 @@ handling DSQL's constraints directly:
 - **Text for a `numeric` column (plugin v61)** — sent untyped, text with more decimal places
   than the column keeps would be rounded with no error, so the value-fit guard judges the
   number the text spells and dead-letters the row, naming the column, as Full Load refuses it.
-- **PostGIS values in a character column (plugin v61)** — a `geometry` or `geography` value of
-  a PostgreSQL source is written to a `text`, `varchar` or `char` column as PostGIS's own text
-  (upper-case hex), the text Full Load writes. In a `bytea` column it stays bytes, as a MySQL
-  spatial value does.
+- **Values Full Load writes as another text (plugin v61)** — in a `text`, `varchar` or `char`
+  column, a value is written as the text Full Load writes, and a key is looked up by it. A MySQL
+  `TIMESTAMP` is `2024-01-02 03:04:05`, without the `+00` that Aurora DSQL would add, and a MySQL
+  `BIT(1)` is `0` or `1`, not `false` or `true`. A PostgreSQL `geometry` or `geography` value is
+  PostGIS's own text (upper-case hex). In a `bytea` column it stays bytes, as a MySQL spatial
+  value does.
 - **Unchanged large values (PostgreSQL; arrays and `hstore` since plugin v61)** — an `UPDATE`
   that leaves a large value unchanged reaches the sink with Debezium's placeholder in its
   place. Such a column is left out of the upsert, so Aurora DSQL keeps its value: text, JSON

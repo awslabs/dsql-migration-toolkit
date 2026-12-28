@@ -55,7 +55,8 @@ def test_the_bundled_sink_plugin_is_v61_with_its_history_note() -> None:
     note = source.split("\n# v61 (", 1)[1].split('PLUGIN_VERSION = "v61"', 1)[0]
     note = " ".join(line.lstrip("# ") for line in note.splitlines())
     for fact in ("is bound untyped", "42804 on every insert and update", "42883",
-                 "VALUE_DOES_NOT_FIT", "hexadecimal EWKB", "in upper case", "uuid[]", "hstore",
+                 "VALUE_DOES_NOT_FIT", "a TIMESTAMP or a BIT(1) held as text",
+                 "hexadecimal EWKB", "in upper case", "uuid[]", "hstore",
                  "sslmode=verify-full", "No config key, template property or Start CDC change",
                  "needs Delete + Deploy CDC infrastructure", "restarts the stream"):
         assert fact in note, fact
@@ -79,6 +80,7 @@ def test_a_mysql_stack_is_told_when_the_redeploy_matters(monkeypatch, deployed) 
     assert "registers v61" in body
     assert "a text column whose type you changed in Schema Conversion" in body
     assert "a key of another type changed to text" in body
+    assert "a TIMESTAMP or BIT(1) column stored as text" in body
     assert "every other change the same way" in body
     assert "verifies the certificate of the Aurora DSQL endpoint" in body
     for other_engine in ("inet", "geometry", "hstore"):
@@ -93,6 +95,7 @@ def test_a_postgresql_stack_is_told_its_own_cases(monkeypatch, deployed, inet) -
                  "an array or hstore value too large"):
         assert case in hit["body"], case
     assert ("1.2.3.4/32" in hit["body"]) is inet
+    assert "TIMESTAMP" not in hit["body"]  # PostgreSQL's keeps its offset on both paths
     assert _advisories(monkeypatch, "v61", SourceType.POSTGRES) == []
 
 

@@ -967,7 +967,8 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
   새 키의 insert가 dead letter가 된 뒤 이전 키의 delete가 적용되기 때문입니다.
 - **싱크 플러그인 v54 이전.** PostgreSQL의 무한 date나 timestamp 값이 잘못 저장되거나 싱크를 멈출 수
   있습니다.
-- **싱크 플러그인 v61 이전.** `text` 컬럼의 PostGIS 값을 Full Load와 다른 형태(`\x0101…`)로 씁니다. 큰
+- **싱크 플러그인 v61 이전.** `text` 컬럼의 일부 값을 Full Load와 다른 형태로 씁니다. MySQL
+  `TIMESTAMP`(`2024-01-02 03:04:05+00`), MySQL `BIT(1)`(`true`), PostGIS 값(`\x0101…`)이 그렇습니다. 큰
   `uuid[]` 값을 바꾸지 않은 `UPDATE`는 그 값을 소스에 없는 UUID로 덮어씁니다. 해당하는 테이블을 다시
   적재하세요.
 
