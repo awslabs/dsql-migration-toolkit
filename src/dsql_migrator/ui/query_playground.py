@@ -596,13 +596,15 @@ class PlaygroundStore:
 
 
 # The MySQL type that holds what a column of an Aurora DSQL type (as _edited_types spells it)
-# does. Any other type has none: a uuid, a jsonb (its functions are not a json's), an interval ...
+# does: an interval, which is added to a date as a time is, is a time. Any other type has none (a
+# uuid, a jsonb: its functions are not a json's) and is read as "other", as text only.
 _MYSQL_TYPE_OF: "dict[str, str]" = {
     **{name: name for name in (
         "smallint", "int", "bigint", "decimal", "real", "float", "double precision", "varchar", "char",
         "text", "date", "time", "json",
     )},
     "boolean": "tinyint(1)", "bytea": "blob", "timestamp": "datetime", "timestamptz": "timestamp",
+    "interval": "time",
 }
 
 
@@ -615,9 +617,8 @@ def query_column_types(
     typed as that type. ``WHERE flag`` on a ``TINYINT(1)`` -- a boolean on Aurora DSQL -- changed
     to ``smallint`` is then written ``flag <> 0``, and ``CAST(code AS SIGNED)`` of a ``VARCHAR``
     changed to ``bigint`` does not read a text: both were Automatic statements Aurora DSQL
-    refuses. A type no MySQL type matches (a ``BINARY(16)`` changed to ``uuid``) leaves the column
-    untyped, so nothing is decided by its MySQL type. An edit whose CREATE TABLE does not parse
-    changes nothing."""
+    refuses. A column changed to a type no MySQL type matches (``uuid``) is read as text only. An
+    edit whose CREATE TABLE does not parse changes nothing."""
     from dsql_migrator.core.converter import table_type_index
 
     edits = edited_target_ddls or {}
@@ -635,18 +636,25 @@ def query_column_types(
 def _edited_mysql_type(mysql_type: str, applied: str, scale: "Optional[int]") -> str:
     """The MySQL type a column of ``mysql_type`` is read by when its edited table gives it the
     type ``applied`` (a ``decimal`` of ``scale`` digits): its own when that is the default type,
-    or one of the same kind (an ENUM made ``varchar`` is still an ENUM)."""
+    or one of the same kind (an ENUM made ``varchar`` is still an ENUM). Else the new type, and
+    after it what MySQL still reads the column as: ``enum`` or ``set``, whose number is a position
+    in its list, or ``binary``, the bytes of a type Aurora DSQL reads as text."""
     from dsql_migrator.core.mysql_view_sql import _mysql_kind
 
-    read_as = _MYSQL_TYPE_OF.get(applied, "")
+    read_as = _MYSQL_TYPE_OF.get(applied, "other")
     kind = _mysql_kind(read_as)
     if kind == _mysql_kind(mysql_type) or applied == _default_target_type(mysql_type):
         return mysql_type
     if kind == "decimal":
-        return f"decimal(38,{scale or 0})"
+        read_as = f"decimal(38,{scale or 0})"
     # The fractional digits the source's values have, which the edit's type may not name.
     digits = re.match(r"(?:datetime|timestamp|time)(\(\d\))", mysql_type)
-    return read_as + digits[1] if digits and kind in ("datetime", "timestamp", "time") else read_as
+    if digits and kind in ("datetime", "timestamp", "time"):
+        read_as += digits[1]
+    member = re.match(r"(enum|set)\s*\(", mysql_type)
+    if member:
+        return f"{read_as} {member[1]}"
+    return f"{read_as} binary" if kind == "other" and _mysql_kind(mysql_type) == "binary" else read_as
 
 
 @lru_cache(maxsize=1024)

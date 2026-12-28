@@ -993,12 +993,12 @@ _EXACT_KINDS = frozenset({"integer", "decimal"})
 _FLOAT_KINDS = frozenset({"float4", "float8"})
 _TEMPORAL_KINDS = frozenset({"date", "datetime", "timestamp", "time"})
 # The kinds MySQL writes as text where a string is wanted (as_text): all but text and bytes.
-_TEXTED_KINDS = _NUMERIC_KINDS | _TEMPORAL_KINDS | {"boolean", "char", "json"}
+_TEXTED_KINDS = _NUMERIC_KINDS | _TEMPORAL_KINDS | {"boolean", "char", "json", "other"}
 # The kinds whose values order as their text's bytes do (Aurora DSQL's C collation): MySQL's
 # BINARY x orders them as x itself. A number's digits do not (12 before 3).
 _BYTE_ORDERED_KINDS = _TEMPORAL_KINDS | {"text", "char", "binary", "boolean"}
 # The kinds known not to be text: a string compared with one is converted to it in MySQL.
-_UNTEXTED_KINDS = _TEMPORAL_KINDS | {"boolean", "json", "binary"}
+_UNTEXTED_KINDS = _TEMPORAL_KINDS | {"boolean", "json", "binary", "other"}
 # The nodes that are NULL exactly when an operand is, in MySQL and as written for Aurora
 # DSQL alike -- a division and a modulo also when the divisor is 0 (:func:`_null_strict`).
 _NULL_STRICT = (
@@ -1259,21 +1259,33 @@ def _shown_value(value: exp.Expression) -> str:
     return shown if len(shown) <= 60 else shown[:57] + "..."
 
 
+# An ENUM's or a SET's type: its own, or the one the Query Converter reads a column by that Schema
+# Conversion changed (``smallint enum``).
+_MEMBER_TYPE = re.compile(r"^\s*(enum|set)\s*\(|\s(enum|set)$", re.IGNORECASE)
+
+
 def _condition_value_note(name: str, kind: str, declared: Optional[str]) -> str:
     """The note on ``name``, a value MySQL reads as a number where it tests a condition and
     Aurora DSQL refuses there (a string, a date, JSON, bytes), of ``kind`` -- an ENUM or a
-    SET by its ``declared`` type: what to write instead."""
+    SET by its ``declared`` type, which Aurora DSQL tests by its value where Schema Conversion
+    changed it to a number or a boolean: what to write instead."""
     refused = "and Aurora DSQL refuses it (42804: it needs a boolean)."
-    declared = (declared or "").strip().lower()
-    if re.match(r"enum\s*\(", declared):
+    member = _MEMBER_TYPE.search(declared or "")
+    if member and kind in (*_NUMERIC_KINDS, "boolean"):
+        refused = (
+            "even '0'. Schema Conversion changed the column's type, so Aurora DSQL tests the value "
+            "itself: 0 is false."
+        )
+    if member and "enum" in member[0].lower():
         return (
             f"{name} (an ENUM) is tested as a condition. MySQL reads it as its position in the "
             f"list there, true for every value in the list, {refused} Write {name} IS NOT NULL."
         )
-    if re.match(r"set\s*\(", declared):
+    if member:
+        test = f"{name} <> ''" if kind in ("text", "char") else f"{name} IS NOT NULL"
         return (
             f"{name} (a SET) is tested as a condition. MySQL reads it as the number its members' "
-            f"bits make there, true for any set that is not empty, {refused} Write {name} <> ''."
+            f"bits make there, true for any set that is not empty, {refused} Write {test}."
         )
     if kind in ("text", "char"):
         return (
@@ -1316,15 +1328,43 @@ def _text_as_number_note(names: "Sequence[str]") -> str:
     )
 
 
-def _member_as_number_note(names: "Sequence[str]") -> str:
-    """The note on the ENUM and SET columns (``names``) a statement reads as numbers."""
+def _member_as_number_note(names: "Sequence[str]", *, changed: bool = False) -> str:
+    """The note on the ENUM and SET columns (``names``) a statement reads as numbers -- text on
+    Aurora DSQL, or ``changed`` to another type in Schema Conversion."""
     one = len(names) == 1
+    held = (
+        f"Schema Conversion changed {'its' if one else 'their'} type, so Aurora DSQL reads the value itself "
+        "there ('1' is 1, wherever it is in the list): the statement returns other rows, or fails."
+        if changed else
+        "Aurora DSQL stores the value as text and has no such number, so the statement fails."
+    )
     return (
         f"{_listed(names)} {'is an ENUM or SET column' if one else 'are ENUM or SET columns'}, and MySQL "
         f"reads {'it' if one else 'each'} as a number here: an ENUM value's position in the list, or the "
-        "sum of a SET's member bits. Aurora DSQL stores the value as text and has no such number, so the "
-        f"statement fails. Compare it with the value itself ({names[0]} = 'value'), or write the number "
-        f"you need for each value: CASE {names[0]} WHEN 'value' THEN 1 ... END."
+        f"sum of a SET's member bits. {held} Compare it with the value itself ({names[0]} = 'value'), or "
+        f"write the number you need for each value: CASE {names[0]} WHEN 'value' THEN 1 ... END."
+    )
+
+
+def _number_in_member_note(values: "Sequence[str]") -> str:
+    """The note on the numbers (``values``) a statement stores in an ENUM or SET column."""
+    one = len(values) == 1
+    return (
+        f"{_listed(values)} {'is a number' if one else 'are numbers'}, stored in an ENUM or SET column. "
+        "MySQL stores the ENUM value at that position in the list (1 is the first value), or the SET "
+        "members whose bits the number holds. Aurora DSQL stores the number itself, or refuses it. Write "
+        "the value as a string instead."
+    )
+
+
+def _bytes_as_text_note(name: str) -> str:
+    """The note on the text of ``name``, a BINARY or BLOB column Schema Conversion changed to a
+    type MySQL does not have."""
+    return (
+        f"MySQL reads the bytes of {name} here. Schema Conversion changed the column to a type that does "
+        "not hold bytes, and Aurora DSQL reads that type's text: for a uuid, 36 characters with hyphens "
+        "instead of 16 bytes. A length, a part or a hash of it is another value. Check what the "
+        "statement needs."
     )
 
 
@@ -1475,7 +1515,9 @@ def _mysql_kind(mysql_type: Optional[str]) -> Optional[str]:
     """What a MySQL column type holds, as the rewrites tell values apart: binary, boolean
     (TINYINT(1), a boolean on Aurora DSQL -- an unsigned one is a smallint there, an
     integer), integer, decimal, float4 / float8 (REAL / DOUBLE PRECISION on Aurora DSQL),
-    char (CHAR(n): blank-padded there), date, datetime, timestamp, time, json, else text."""
+    char (CHAR(n): blank-padded there), date, datetime, timestamp, time, json, else text. Also
+    other: a column Schema Conversion changed to a type MySQL does not have (a uuid, a jsonb),
+    of which the rewrites know only that it is not text."""
     if not mysql_type:
         return None
     kind = mysql_type.lower().strip()
@@ -1493,7 +1535,7 @@ def _mysql_kind(mysql_type: Optional[str]) -> Optional[str]:
         return "float8"
     if re.match(r"^char\b", kind):
         return "char"
-    for name in ("datetime", "timestamp", "date", "time", "json"):
+    for name in ("datetime", "timestamp", "date", "time", "json", "other"):
         if re.match(rf"^{name}\b", kind):
             return name
     return "text"
@@ -1776,6 +1818,7 @@ def _cte_named(table: exp.Table) -> Optional[exp.CTE]:
 _KIND_TYPES: "dict[str, str]" = {
     "binary": "blob", "boolean": "tinyint(1)", "integer": "bigint", "float4": "float",
     "float8": "double", "char": "char", "date": "date", "json": "json", "text": "text",
+    "other": "other",
 }
 
 
@@ -3751,6 +3794,12 @@ def _rewrite_mysql_calls(
                 "the text matters, round it (ROUND(x, 2)) or cast it (CAST(x AS DECIMAL(10,2)))."
             )
 
+    def bytes_text(node: exp.Expression) -> None:
+        """Note the text of a column of bytes changed to another type (``other binary``)."""
+        for column in node.find_all(exp.Column) if kind_of(node) == "other" else ():
+            if column_type is not None and (column_type(column) or "").endswith(" binary"):
+                issue(_bytes_as_text_note(_shown_value(column)))
+
     def as_text(node: exp.Expression, *, kept: bool = False) -> exp.Expression:
         """A value as MySQL makes it text: a CHAR(n) column without its padding, a
         TINYINT(1) (boolean here) or a comparison as its digit, a number or a date as its
@@ -3760,6 +3809,7 @@ def _rewrite_mysql_calls(
         FLOAT's, which MySQL writes with 6 digits, noted)."""
         kind = kind_of(node)
         float_text(kind)
+        bytes_text(node)
         if kind == "text":
             return node
         if kind == "boolean":
@@ -3804,17 +3854,24 @@ def _rewrite_mysql_calls(
         return kind_of(node) in ("text", "char")
 
     def member(node: exp.Expression) -> bool:
-        """An ENUM or SET column, whose number is not its text's."""
+        """An ENUM or SET column, whose number is not its text's -- nor the number's Schema
+        Conversion changed it to."""
         node = node.unnest()
         declared = column_type(node) if column_type is not None and isinstance(node, exp.Column) else None
-        return re.match(r"(?:enum|set)\s*\(", (declared or "").strip(), re.IGNORECASE) is not None
+        return _MEMBER_TYPE.search(declared or "") is not None
 
-    # What MySQL reads as a number and Aurora DSQL does not: texts, and ENUM / SET columns.
+    # What MySQL reads as a number and Aurora DSQL does not: texts, ENUM / SET columns, and those
+    # changed to another type. And the numbers stored in an ENUM or SET column.
     number_texts: list[str] = []
     number_members: list[str] = []
+    changed_members: list[str] = []
+    member_numbers: list[str] = []
 
-    def text_as_number(value: exp.Expression) -> None:
-        found = number_members if member(value) else number_texts
+    def text_as_number(value: exp.Expression, found: "Optional[list[str]]" = None) -> None:
+        if found is None:
+            found = number_texts if not member(value) else (
+                number_members if kind_of(value) in ("text", "char") else changed_members
+            )
         name = _shown_value(value.unnest())
         if name not in found:
             found.append(name)
@@ -4220,7 +4277,7 @@ def _rewrite_mysql_calls(
         """The kinds of the values a literal is computed with, compared with or stored beside,
         and the type of the column it is stored in, if it is."""
         held, parent = standing(literal)
-        stored_in = stores.get(id(literal))
+        stored_in = stores.get(id(literal), (None, None))[1]
         if assigned(parent) and parent.expression is held:
             stored_in = column_type(parent.this) if column_type is not None else None
         if isinstance(parent, exp.DefaultColumnConstraint):
@@ -4245,7 +4302,7 @@ def _rewrite_mysql_calls(
 
     byte_literals = nodes(exp.BitString, exp.HexString, exp.Introducer)
     stores = {
-        id(item): declared for items, types in (inserted() if byte_literals else ())
+        id(item): (item, declared) for items, types in inserted()
         for item, declared in zip(items, types)
     }
     for node in byte_literals:
@@ -4267,6 +4324,50 @@ def _rewrite_mysql_calls(
             node.replace(node.args["expression"])
         elif introduced:
             issue(_introducer_note(node.sql(dialect=_POSTGRES)))
+
+    def compared_set(query: Optional[exp.Expression]) -> "list[exp.Expression]":
+        """The output of a subquery a value is compared with (IN, ANY / ALL)."""
+        query = query.unnest() if query is not None else None
+        single = isinstance(query, exp.Select) and len(query.expressions) == 1
+        return [query.expressions[0].unalias()] if single else []
+
+    # An ENUM or SET column changed to a number or a boolean, where MySQL reads its position in
+    # the list, and a number stored in one: before the passes below write it as the number it is
+    # on Aurora DSQL. MIN / MAX and a choice (IFNULL, IF) read its value, as another one's does.
+    def plain_number(value: exp.Expression) -> bool:
+        return not member(value) and (
+            isinstance(value.unnest(), exp.Boolean) or kind_of(value) in (*_NUMERIC_KINDS, "boolean")
+        )
+
+    for node in walked:
+        if not isinstance(node, exp.Column) or not member(node):
+            continue
+        held, parent = standing(node)
+        others = compared_with(held, parent)
+        if assigned(parent) and parent.this is held:
+            if plain_number(parent.expression):
+                text_as_number(parent.expression, member_numbers)
+        elif kind_of(node) in ("text", "char"):
+            continue  # below, with the other texts
+        elif others is None:
+            chosen = isinstance(parent, (exp.Min, exp.Max, exp.Coalesce, exp.Greatest, exp.Least))
+            if isinstance(parent, _BIT_AGGREGATES) or not chosen and (
+                held.arg_key not in ("true", "false", "default") and read_as_number(held)
+            ):
+                text_as_number(node)
+        elif any(
+            plain_number(value)
+            for other in others or compared_set(parent.args.get("query"))
+            for value in (compared_set(other.this) if isinstance(other, (exp.Any, exp.All)) else [other])
+        ):
+            text_as_number(node)
+    for items, types in inserted():
+        for item, declared in zip(items, types):
+            if _MEMBER_TYPE.search(declared or ""):
+                if plain_number(item):
+                    text_as_number(item, member_numbers)
+            elif member(item) and _mysql_kind(declared) in (*_NUMERIC_KINDS, "boolean"):
+                text_as_number(item)
 
     # A TINYINT(1) -- a boolean on Aurora DSQL -- is MySQL's integer 0 / 1, and so is a
     # comparison or a condition (SUM(qty > 2) counts rows): where MySQL reads one as a number
@@ -4868,7 +4969,7 @@ def _rewrite_mysql_calls(
         kind = kind_of(value)
         if kind in ("text", "char"):
             return leading_number(value, to, fraction=True)
-        if kind in _TEMPORAL_KINDS or kind == "json":
+        if kind in _TEMPORAL_KINDS or kind in ("json", "other"):
             return leading_number(as_text(value), to, fraction=True)
         if kind == "boolean":
             value = _as_integer(value)
@@ -5025,12 +5126,17 @@ def _rewrite_mysql_calls(
         if isinstance(node, exp.Coalesce) and kinds and kinds <= _EXACT_KINDS and not literals:
             widened(node)
             return
-        json = "json" in kinds
-        if not ((strings and (dated or numbers or json)) or (numbers and (dated or json))):
+        json = bool(kinds & {"json", "other"})
+        if not (
+            (strings and (dated or numbers or json)) or (numbers and (dated or json)) or kinds >= {"json", "other"}
+        ):
             return
+        held, parent = standing(node)
+        column = kind_of(parent.this) if assigned(parent) else _mysql_kind(stores.get(id(node), (None, None))[1])
+        if column in ("time", "json", "other") and kinds == {column}:
+            return  # SET doc = IFNULL(doc, '{}'): stored in a column of that type, which reads the string
         if dated and alike and text_context(node) not in ("number", "remainder"):
             return  # a date beside dates of its sort: its text is MySQL's string, and a date wherever MySQL reads one
-        held, parent = standing(node)
         if dated and not (numbers or json) and (read_as_date(held, parent) or compared_with_date(held, parent)):
             dates = [literal for literal in literals if re.search(r"\d", literal.name)]
             if not kinds & {"text", "char"} and (
@@ -5191,7 +5297,7 @@ def _rewrite_mysql_calls(
             continue  # its columns cannot be lined up
         for position in range(min((len(b.expressions) for b in branches), default=0)):
             kinds = {kind_of(b.expressions[position].unalias()) for b in branches}
-            if not (kinds & {"text", "char"} and kinds & (_NUMERIC_KINDS | _TEMPORAL_KINDS | {"boolean"})):
+            if not (kinds & {"text", "char"} and kinds & (_NUMERIC_KINDS | _TEMPORAL_KINDS | {"boolean", "other"})):
                 continue
             values = [b.expressions[position].unalias() for b in branches]
             values = [value for value in values if not isinstance(value.unnest(), exp.Null)]
@@ -5383,6 +5489,7 @@ def _rewrite_mysql_calls(
             elif kind in _EXACT_KINDS:
                 node.set("this", shown(operand))
             float_text(kind)
+            bytes_text(operand)
             node.set("to", target)
         elif to.this == exp.DataType.Type.YEAR:
             # MySQL's CAST(x AS YEAR): Aurora DSQL has no YEAR type (42704), so the year is a
@@ -6573,6 +6680,9 @@ def _rewrite_mysql_calls(
             if value is None or isinstance(value, (exp.Boolean, exp.Null, exp.Placeholder)):
                 continue
             kind = kind_of(value)
+            declared = column_type(value) if column_type is not None and isinstance(value, exp.Column) else None
+            if kind in (*_NUMERIC_KINDS, "boolean") and member(value):
+                issue(_condition_value_note(_shown_value(value), kind, declared))
             if kind in _NUMERIC_KINDS or kind is None and unknown_number(value):
                 rounded = rounded_as(slot, value) if rounds_conditions and kind != "integer" and kind else None
                 if rounded is not None:
@@ -6588,7 +6698,6 @@ def _rewrite_mysql_calls(
                     flag.replace(paren)
                     paren.set("this", flag)
             elif kind is not None and kind != "boolean":
-                declared = column_type(value) if column_type is not None and isinstance(value, exp.Column) else None
                 issue(_condition_value_note(_shown_value(value), kind, declared))
             elif kind is None and isinstance(extreme_argument(value), exp.Column) and not view:
                 # A column of unknown type, or its MIN / MAX (named in a note of their own).
@@ -6696,12 +6805,6 @@ def _rewrite_mysql_calls(
     def numeric(value: Optional[exp.Expression]) -> bool:
         return value is not None and kind_of(value) in _NUMERIC_KINDS
 
-    def compared_set(query: Optional[exp.Expression]) -> "list[exp.Expression]":
-        """The output of a subquery a value is compared with (IN, ANY / ALL)."""
-        query = query.unnest() if query is not None else None
-        single = isinstance(query, exp.Select) and len(query.expressions) == 1
-        return [query.expressions[0].unalias()] if single else []
-
     for node in nodes(*_NUMBER_OPERATIONS):
         if isinstance(node, _BITWISE) or interval_of(node) is not None:
             continue
@@ -6730,7 +6833,7 @@ def _rewrite_mysql_calls(
                 text_as_number(first)
         elif numeric(first):
             for other in others:
-                if text_value(other):
+                if text_value(other) or member(other) and not member(first):
                     text_as_number(other)
     for items, types in inserted():
         for item, declared in zip(items, types):
@@ -6740,6 +6843,10 @@ def _rewrite_mysql_calls(
         issue(_text_as_number_note(number_texts))
     if number_members:
         issue(_member_as_number_note(number_members))
+    if changed_members:
+        issue(_member_as_number_note(changed_members, changed=True))
+    if member_numbers:
+        issue(_number_in_member_note(member_numbers))
 
     # A SELECT DISTINCT sorts by what it selects (PostgreSQL's 42P10), as converted: a
     # quotient is selected at MySQL's scale, and sorted by its digits.

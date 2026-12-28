@@ -145,7 +145,8 @@ each place where a text column is used as a number, such as `name = 5`, `meta_va
 - **To calculate with the text**, write `CAST(amount AS NUMERIC)`. If some values are not numbers, use the
   `CASE` expression in the note.
 - **An `ENUM` or `SET` column** has a number of its own in MySQL: the position of the value in the list.
-  Compare the column with the value itself, such as `status = 'paid'`.
+  Compare the column with the value itself, and store the value itself, such as `status = 'paid'`. This
+  also applies when you changed the type of the column in Schema Conversion.
 
 A number column that is compared with a quoted number, such as `points = '3'`, runs unchanged.
 
