@@ -927,10 +927,13 @@ def test_the_apply_job_is_refused_when_the_pipeline_started_after_the_click(
     assert logged == [("schema apply refused", "failure", str(refused.value))]
 
 
+@pytest.mark.parametrize("confirms", [1, 2])  # 2: the dialog was open in two pages
 @pytest.mark.parametrize("skipped", [False, True])
 @pytest.mark.parametrize("before", [StepStatus.DONE, StepStatus.NOT_STARTED, StepStatus.FAILED])
 @pytest.mark.parametrize("go", [_apply_all, _retry_failed])
-def test_a_refused_apply_job_leaves_the_step_as_it_was(monkeypatch, go, before, skipped) -> None:
+def test_a_refused_apply_job_leaves_the_step_as_it_was(
+    monkeypatch, go, before, skipped, confirms
+) -> None:
     # FAILS WITHOUT THE FIX: a Done step became Failed, which locked Data Migration, where the
     # refusal sends the user, and the results of the earlier apply were gone.
     from dsql_migrator.core.job_manager import JobManager
@@ -941,11 +944,12 @@ def test_a_refused_apply_job_leaves_the_step_as_it_was(monkeypatch, go, before, 
     s.session.set_workflow(with_status(s.session.workflow, step, before))
     s.session.set_schema_conversion_skipped(skipped)
     go(s)
-    s.ui.click("Confirm REPLACE")
+    for _ in range(confirms):
+        s.ui.click("Confirm REPLACE")
     assert get_status(s.session.workflow, step) is StepStatus.IN_PROGRESS
     s.account.stacks.append(_stack(cluster="c", tables=ORDERS_AND_ITEMS))
     jobs, timers = JobManager(), []
-    s.conv_state.job_id = jobs.submit(s.jobs.works[0])
+    s.conv_state.job_id = jobs.submit(s.jobs.works[-1])
     jobs.wait(s.conv_state.job_id)
     monkeypatch.setattr(s.ui, "timer", lambda _seconds, fn, **_k: timers.append(fn))
     for _tab in range(2):  # each open page has its own poll

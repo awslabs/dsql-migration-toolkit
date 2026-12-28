@@ -736,6 +736,15 @@ def test_a_table_that_cannot_be_dropped_keeps_its_own_remedy(
     assert set(_missing_views(events)) == {"app.v_plain", "app.v_top", "app.v_both"}
 
 
+def test_a_table_whose_reload_would_drop_a_column_keeps_its_own_remedy(monkeypatch, events) -> None:  # noqa: F811
+    refusal = "Table 'docs' was NOT reloaded: re-run Step 1 (Evaluation), then reload."
+    rig, _dropped, _created = _aborted_reload(monkeypatch, exc=engine.FullLoadIncompleteError(refusal))
+    assert rig.error == (
+        f"FullLoadIncompleteError: {refusal} Then apply these views again in Schema Conversion: "
+        "app.v_plain, app.v_top."
+    )
+
+
 def test_a_reason_that_fits_is_kept_whole_before_the_view_names() -> None:
     reason, views = "RuntimeError: " + "y" * 175 + " end", [f"app.view_{i}" for i in range(9)]
     text = engine.aborted_load_message(reason, "Use Retry unfinished tables", views)
