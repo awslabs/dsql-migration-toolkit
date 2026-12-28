@@ -6328,8 +6328,10 @@ class _PostgresQueryDialect(Postgres):
 
         def _parse_function_call(self, *args: Any, **kwargs: Any) -> Optional[exp.Expression]:
             """The call with its name as written in its meta (``_CALLED``), but for a CAST,
-            which is also what ``::`` is written as."""
+            which is also what ``::`` is written as. A quoted name keeps its case, and its quotes."""
             name = self._curr.text.upper() if self._curr else ""
+            if self._curr and self._curr.token_type is TokenType.IDENTIFIER:
+                name = f'"{self._curr.text}"'
             node = super()._parse_function_call(*args, **kwargs)
             if node is not None and name != "CAST":
                 node.meta[_CALLED] = [*node.meta.get(_CALLED, ()), name]
@@ -6519,6 +6521,10 @@ class _PostgresQueryDialect(Postgres):
             _InetContainedByOrEquals: lambda self, e: self.binary(e, "<<="),
         }
 
+        def normalize_func(self, name: str) -> str:
+            """A quoted name as written: ``"Func"(a)`` calls another function than ``"FUNC"(a)``."""
+            return name if name.startswith('"') else super().normalize_func(name)
+
         def create_sql(self, expression: exp.Create) -> str:
             """A CREATE PROCEDURE's ``BEGIN ATOMIC ... END`` body (``_ATOMIC_BODY``) written
             so, after the header: sqlglot wrote ``AS BEGIN``, which PostgreSQL refuses (AS
@@ -6607,16 +6613,18 @@ def _rewrite_difference_warning(
     ``converted`` is the text after them: a rewrite may write a lost one itself (an identity's
     MINVALUE)."""
 
-    def read(text: str) -> "Counter[str]":
+    def read(text: str, unread: exp.Expression) -> exp.Expression:
+        """``text`` parsed, or ``unread`` where sqlglot cannot (an identity's CACHE)."""
         try:
-            return _values_and_calls(text, sqlglot.parse_one(text, read=_PostgresQueryDialect))
+            return sqlglot.parse_one(text, read=_PostgresQueryDialect)
         except sqlglot.errors.SqlglotError:
-            return _values_and_calls(text, original)
+            return unread
 
-    source, before = _values_and_calls(sql, original), read(written)
+    kept = read(written, original)
+    source, before = _values_and_calls(sql, original), _values_and_calls(written, kept)
     lost, gained = source - before, before - source
     if lost or gained:
-        after = read(converted)
+        after = _values_and_calls(converted, read(converted, kept))
         lost, gained = lost & (source - after), gained & (after - source)
     if not lost and not gained:
         return None
