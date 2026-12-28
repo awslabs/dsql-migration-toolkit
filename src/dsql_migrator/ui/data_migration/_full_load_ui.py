@@ -2871,16 +2871,16 @@ def full_load_step_for_scope(
 ) -> "Optional[StepStatus]":
     """The Data Migration step status the CURRENT table set earns (G12, G16, G17). Pure.
 
-    For an unchanged set (``scoped is job``) this is exactly the live poll's mapping: the
-    job's status, with an accepted quarantine-only gap counting as DONE. After a set
-    change in Full load only (or a Full load + CDC set changed after its load before CDC
-    starts: tables dropped, G16, or added, G17 -- an added table the watermark does not
-    cover yet is presented PENDING until its guarded load extends the coverage), the view
-    decides instead: a selected table not loaded (unsettled) or an unaccepted quarantine in
-    it is FAILED; a DONE job is DONE; a failed
+    An accepted quarantine-only gap counts as DONE. The view (``scoped``; the record itself
+    for an unchanged set) decides: a selected table not loaded (unsettled) or an unaccepted
+    quarantine in it is FAILED -- also on a DONE job, which can be a retry that left that
+    table alone; a DONE job is DONE; a failed
     or cancelled job is DONE only when its unfinished work lies entirely in tables no
     longer selected -- a run-level failure or a cancel with every chunk loaded stays
-    FAILED. ``None`` while the job runs.
+    FAILED. ``None`` while the job runs. A set changes after the load in Full load only, or
+    in Full load + CDC before CDC starts (tables dropped, G16, or added, G17 -- an added
+    table the watermark does not cover yet is presented PENDING until its guarded load
+    extends the coverage).
 
     P4a: a selected table whose secondary indexes are not submitted yet
     (:func:`index_pending_tables`) is unfinished work like an unsettled one -- FAILED, so
@@ -2892,7 +2892,8 @@ def full_load_step_for_scope(
     mapped = job_status_to_step_status(job.status)
     if mapped is None:
         return None
-    if index_pending_tables(job if scoped is None else scoped):
+    scoped = job if scoped is None else scoped
+    if index_pending_tables(scoped) or unsettled_table_names(scoped):
         return StepStatus.FAILED
     if (
         mapped is StepStatus.FAILED
@@ -2900,10 +2901,6 @@ def full_load_step_for_scope(
         and _incomplete_is_quarantine_only(job, error_log)
     ):
         mapped = StepStatus.DONE
-    if scoped is job or scoped is None:
-        return mapped
-    if unsettled_table_names(scoped):
-        return StepStatus.FAILED
     if not accepted and _quarantined_row_count(
         scoped, error_log, _view_tables(job, scoped)
     ) > 0:

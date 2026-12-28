@@ -25840,6 +25840,12 @@ def test_run_level_quarantine_guidance_survives_the_persisted_error_cap() -> Non
     for option in ("re-run", "exclude column & reload", "accept quarantined rows"):
         assert option in low, f"{option!r} did not survive: {message}"
 
+    # Failed tables beside dropped rows, in a large run.
+    message = incomplete_load_message(
+        incomplete=1000, total=1000, quarantined_rows=10_000_000, quarantine_only=False
+    )
+    assert len(message) <= 300, f"{len(message)} chars: {message[290:]}"
+
 
 def test_a_source_reread_discards_the_batch_ordinal_resume_watermark() -> None:
     """A retry re-reads a DIFFERENT snapshot, so an ordinal resume skip loses rows.

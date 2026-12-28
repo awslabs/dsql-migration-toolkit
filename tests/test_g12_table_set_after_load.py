@@ -358,6 +358,11 @@ class _NoLog:
         ("FAILED", [_c("a", "FAILED")], ["a"], False, StepStatus.FAILED),
         ("CANCELLED", [_c("a")], ["a"], False, StepStatus.FAILED),
         ("FAILED", [_c("a", rows_quarantined=2)], ["a"], True, StepStatus.DONE),
+        # A DONE job can be a retry that left another selected table alone.
+        ("DONE", [_c("a"), _c("b", "FAILED")], ["a", "b"], False, StepStatus.FAILED),
+        ("DONE", [_c("a"), _c("b", "FAILED")], ["a"], False, StepStatus.DONE),
+        ("DONE", [_c("a"), _c("b", rows_quarantined=2)], ["a", "b"], False, StepStatus.FAILED),
+        ("DONE", [_c("a"), _c("b", rows_quarantined=2)], ["a", "b"], True, StepStatus.DONE),
         # Grow on a DONE job: the new table is not loaded yet.
         ("DONE", [_c("a")], ["a", "c"], False, StepStatus.FAILED),
         # The only unfinished table is no longer selected.

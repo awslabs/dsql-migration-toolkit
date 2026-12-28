@@ -361,9 +361,9 @@ def test_run_incomplete_gives_a_failed_tables_failure_not_a_row_it_refused(monke
     (detail,) = [kw["detail"] for a, kw in lines if a == "run incomplete"]
     assert "app.a: BatchesFailedError: 2 batch(es) failed: the cause" in detail
     assert "app.b: quarantined row pk[id=9]: too large" in detail
-    # A failed table lists only its first refused rows, so the count is a lower bound.
-    assert "at least 2 row(s) quarantined" in detail
-    assert "at least 2 row(s) were quarantined" in str(raised.value)
+    # The rows app.a refused are not dropped rows: it did not load.
+    assert "2 table(s) did not fully load; 1 row(s) quarantined" in detail
+    assert "some tables failed and 1 row(s) were quarantined" in str(raised.value)
 
 
 @pytest.mark.parametrize("status, badge", [("FAILED", "first 2 refused rows"),
@@ -508,13 +508,20 @@ def test_a_killed_worker_leaves_no_table_in_progress_and_says_why(
     monkeypatch, events, retry  # noqa: F811
 ) -> None:
     rig = _ProcRig(monkeypatch, excluded={}, overlay={})
+    applied, apply = threading.Event(), engine._apply_progress_message
+
+    def _applied(*args):
+        apply(*args)
+        applied.set()
 
     def _killed(args):
         if args.table.name == "docs":           # the other one never got to say it started
             engine._report_progress(
                 engine._worker_progress_queue, (engine._CHUNK_STARTED, args.table.name))
+            assert applied.wait(30)             # the queue hands it over from its own thread
         raise _DEAD
 
+    monkeypatch.setattr(engine, "_apply_progress_message", _applied)
     monkeypatch.setattr(engine, "_migrate_one_table_in_process", _killed)
     prior = [ChunkState(chunk_id=t.name, status="FAILED") for t in (DOCS, PLAIN)] if retry else None
     assert rig.run(retry_prior=prior) == {"docs": "FAILED", "plain": "PENDING"}

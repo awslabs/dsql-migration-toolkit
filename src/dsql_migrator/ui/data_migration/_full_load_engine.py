@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from functools import partial
 from itertools import islice
+from types import SimpleNamespace
 from typing import (
     Any, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple, Optional, Protocol,
     Sequence, Union,
@@ -6121,9 +6122,12 @@ def _finalize_run(
     total = len(table_names)
     if not incomplete:
         _raise_indexes_pending(index_pending)
+    failed_tables = {c.chunk_id for c in _job_chunks(handle) if c.status == "FAILED"}
     # Quarantine records are the error-log rows whose message marks an isolated
     # dropped row (PK + reason), distinct from a table-level load failure.
-    quarantined_rows = _count_quarantined_rows(error_log, job_id, error_job_ids)
+    quarantined_rows = _count_quarantined_rows(
+        error_log, job_id, error_job_ids, failed_tables
+    )
     quarantine_only = counts.real_failed == 0 and counts.quarantined > 0
     # Auto-accept only a gap NO LARGER than the one the operator actually consented to.
     # ``accepted_quarantine_rows`` is None for an acceptance recorded before this was
@@ -6168,12 +6172,7 @@ def _finalize_run(
     # and bounded so a 500-table run cannot flood the rotated log.
     detail_parts = [
         f"{incomplete} of {total} table(s) did not fully load"
-        + (
-            # A failed table's log lists only the first rows Aurora DSQL refused.
-            f"; {'at least ' if counts.real_failed else ''}{quarantined_rows} row(s) quarantined"
-            if quarantined_rows
-            else ""
-        )
+        + (f"; {quarantined_rows} row(s) quarantined" if quarantined_rows else "")
         + (
             f"; {index_pending} loaded table(s) still need their secondary indexes"
             if index_pending
@@ -6185,14 +6184,18 @@ def _finalize_run(
     # an unfiltered read could attribute a dead-lettered row's reason to a table in a
     # FULL_LOAD activity-log line. The quarantine count above is already safe (it keys
     # on QUARANTINE_PREFIX, which only the Full Load's quarantine writer emits).
-    from dsql_migrator.ui.data_migration._cdc_status import full_load_error_records
+    from dsql_migrator.ui.data_migration._cdc_status import full_load_error_records_for
 
-    failed_tables = {c.chunk_id for c in _job_chunks(handle) if c.status == "FAILED"}
-    for record in full_load_error_records(error_log, job_id):
+    # A table a retry left alone has its records under the run before.
+    left_alone = error_job_ids or {}
+    lineage = SimpleNamespace(job_id=job_id, table_error_job_ids=left_alone)
+    for record in full_load_error_records_for(error_log, lineage):
         table = str(getattr(record, "table", "") or "?")
         message = str(getattr(record, "message", "") or "").strip()
         if not message or table in reasons_by_table:
             continue  # first reason per table is the representative one
+        if table in left_alone and table not in failed_tables:
+            continue  # it loaded: not why this retry is incomplete
         if table in failed_tables and is_quarantine_message(message):
             continue  # a row it refused: the table's failure is recorded after it
         reasons_by_table[table] = message[:300]
@@ -6931,8 +6934,8 @@ def incomplete_load_message(
         )
     elif quarantined_rows:
         guidance = (
-            "some tables failed to load and at least "
-            f"{quarantined_rows} row(s) were quarantined; review the error log for each "
+            f"some tables failed and {quarantined_rows} row(s) were quarantined; "
+            "review the error log for each "
             "row's reason, then 'Retry unfinished tables', or 'Exclude column & reload' to "
             "load a table without that column."
         )
@@ -7433,8 +7436,16 @@ def _retry_error_lineage(
     return lineage
 
 
-def _count_quarantined_rows(error_log, job_id: str, owners: Optional[dict] = None) -> int:
+def _count_quarantined_rows(
+    error_log,
+    job_id: str,
+    owners: Optional[dict] = None,
+    failed_tables: "Collection[str]" = (),
+) -> int:
     """Count ``quarantined row pk[...]`` records for a run, across its retry lineage.
+
+    Not those of ``failed_tables``: they are the rows Aurora DSQL refused first in a table
+    that did not load, and its next load reads them again.
 
     Mirrors ``full_load_error_records_for``'s ownership rule. Reading only ``job_id``
     UNDERCOUNTED a retry: tables the retry did not re-run keep their quarantined rows
@@ -7460,6 +7471,7 @@ def _count_quarantined_rows(error_log, job_id: str, owners: Optional[dict] = Non
         total += sum(
             1 for r in _quarantined(key)
             if (owners.get(getattr(r, "table", "")) or job_id) == key
+            and getattr(r, "table", "") not in failed_tables
         )
     return total
 
@@ -8088,11 +8100,17 @@ def run_full_load_retry(
     else:
         # A retry table with no prior chunk (seeded above) belongs to the run as well.
         _run_tables += sorted(retry_names - set(_run_tables))
+    # The verdict covers the whole run too: a table this retry left alone that did not load
+    # keeps it incomplete, or Validation and CDC would open over its missing rows.
+    _not_loaded = {c.chunk_id for c in prior_chunks if c.status != "DONE"} - retry_names
+    counts = counts._replace(
+        real_failed=counts.real_failed + len(_not_loaded.intersection(_run_tables))
+    )
     _fk_pending = pending_foreign_key_count(migrator, _run_tables)   # see run_full_load
     _finalize_run(
         handle,
         job_id,
-        list(retry_names),
+        _run_tables,
         counts,
         error_log,
         # The identity-sequence sync must cover EVERY table the (now complete) run

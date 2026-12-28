@@ -1225,7 +1225,8 @@ def test_a_refused_addition_is_recorded_failed_and_the_other_tables_still_load(
     assert [r.message for r in run.errors if r.table == "app.c"] == ["Not loaded: a fixed reason."]
     assert any(a == "load table" and kw.get("target") == "app.c"
                and kw.get("detail") == "Not loaded: a fixed reason." for a, kw in run.lines)
-    assert run.job.status == "FAILED" and "1 of 2" in (run.error or "")  # counted as failed
+    # Counted as failed, of the run's three tables.
+    assert run.job.status == "FAILED" and "1 of 3" in (run.error or "")
     assert run.job.watermark.cdc_added_tables == {}
 
 
