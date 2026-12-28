@@ -889,6 +889,56 @@ def test_a_retained_resource_is_never_reported_as_deleted(rig, resource, billed)
     assert rig.hooks.cdc_teardown_done() is None  # it says "MSK / NAT billing has stopped"
 
 
+@pytest.mark.parametrize("then", ["deployed again", "deleted again", "a slot is dropped"])
+def test_a_retained_resource_stays_on_the_banner_until_it_is_dismissed(rig, then) -> None:
+    rig.run(
+        rig.start_delete(),
+        ("captured", PG_PARAMS), ("retained", [MSK]), ("slot", True), ("secret", True),
+    )
+    rig.hooks.cdc_teardown_banner()
+    if then == "deployed again":
+        rig.state.set_cdc_deploy_job_id("job-infra", kind="infra")
+    elif then == "deleted again":
+        rig.run(
+            rig.start_delete(),
+            ("captured", PG_PARAMS), ("retained", [CONNECTOR]), ("slot", True), ("secret", True),
+        )
+    else:
+        from dsql_migrator.ui.data_migration._cdc_cleanup import new_cleanup_record
+
+        rig.state.track_cdc_cleanup(
+            new_cleanup_record(
+                STACK, region=REGION, role_arn=None, profile=None, source=None,
+                require_tls=None, secret=False, captured=PG_PARAMS, submitted=True,
+            ),
+            "job-slot",
+        )
+    # No stack owns it, whatever happens under that name, and it bills until it is deleted.
+    shown = []
+    while (info := rig.hooks.cdc_teardown_banner()) is not None:
+        shown.append(_text(info))
+        rig.hooks.cdc_teardown_dismiss()
+    assert sum("MskCluster" in text for text in shown) == 1
+    text = next(text for text in shown if "MskCluster" in text)
+    assert "keep billing" in text and SLOT not in text and SECRET not in text
+    if then == "deleted again":
+        assert any("DsqlSinkConnector" in text for text in shown)
+    assert any("MskCluster" in detail for _action, _status, detail in rig.events)
+    assert rig.state.cdc_cleanup_records == {}
+
+
+def test_resources_two_deletes_left_are_both_named(rig) -> None:
+    for resource in (MSK, CONNECTOR):
+        rig.run(
+            rig.start_delete(),
+            ("captured", PG_PARAMS), ("retained", [resource]), ("slot", True), ("secret", True),
+        )
+        rig.hooks.cdc_teardown_banner()
+        rig.state.set_cdc_deploy_job_id("job-infra", kind="infra")
+    ((record),) = rig.state.cdc_cleanup_records.values()
+    assert record["retained"] == [MSK, CONNECTOR]
+
+
 def test_only_the_clean_stacks_of_a_multi_stack_delete_are_reported_deleted(rig) -> None:
     rig.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
     rig.hooks.cdc_teardown_on_reset("delete")

@@ -46,6 +46,7 @@ from dsql_migrator.ui.data_migration._cdc_cleanup import (
     cleanup_is_open,
     cleanup_slot_names,
     cleanup_source,
+    set_aside_retained,
     set_aside_slot,
     slot_is_left,
 )
@@ -1542,9 +1543,18 @@ class DataMigrationState:
 
     def _free_cleanup_name_locked(self, stack: str, source: Optional[CdcSource]) -> None:
         """``stack`` is used for ``source`` from here on: drop its earlier clean-up record
-        (lock held). A slot which that one left on another source stays on the banner."""
+        (lock held). A slot which that one left on another source stays on the banner, and so
+        do the resources CloudFormation left in the account."""
         earlier = self.cdc_cleanup_records.pop(stack, None)
-        if earlier is None or not slot_is_left(earlier):
+        if earlier is None:
+            return
+        if earlier.get("retained"):
+            kept = set_aside_retained(earlier)
+            before = self.cdc_cleanup_records.get(kept["stack"], {}).get("retained", [])
+            kept["retained"] = [*before, *earlier["retained"]]
+            self.cdc_cleanup_records[kept["stack"]] = kept
+            earlier["retained"] = []
+        if not slot_is_left(earlier):
             return
         slot_source = cleanup_source(earlier)
         if slot_source and cdc_source_difference(slot_source, source) is not None:

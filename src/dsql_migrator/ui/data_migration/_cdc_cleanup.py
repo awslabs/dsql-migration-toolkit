@@ -4,7 +4,8 @@
 """What a CDC teardown still has to clean up that the cdc-stack does not own.
 
 A record (one per stack name, ``DataMigrationState.cdc_cleanup_records``; a slot on another
-source than the one the name is used for now has its own, :func:`set_aside_slot`) holds the
+source than the one the name is used for now has its own, :func:`set_aside_slot`, and so have
+the resources of a stack whose name is used again, :func:`set_aside_retained`) holds the
 replication slot and publication on a PostgreSQL source, the source-credentials secret and
 the resources CloudFormation left behind, with what a later run needs to finish: the region,
 role and profile, the non-secret source identity, when the delete was submitted and the
@@ -105,6 +106,20 @@ def set_aside_slot(record: dict, host: str) -> None:
         submitted=True,
         by_hand=True,
     )
+
+
+def set_aside_retained(record: dict) -> dict:
+    """A record of the resources ``record``'s stack left in the account, under a name of its
+    own: they bill until the operator deletes them, whatever its stack name is used for next."""
+    return {
+        **record,
+        "stack": f"{record['stack']} (earlier delete)",
+        "slot": False,
+        "secret": False,
+        "finishing": False,
+        "submitted": True,
+        "by_hand": True,
+    }
 
 
 def resume_statuses(record: dict) -> "tuple[str, ...]":
