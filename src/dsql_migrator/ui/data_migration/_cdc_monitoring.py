@@ -36,6 +36,7 @@ from typing import Optional
 
 from dsql_migrator.core.activity_log import ActivityStatus
 from dsql_migrator.core.models import LoadStatusView, SourceType
+from dsql_migrator.core.msk_connect_controller import LAG_BUCKET_SECONDS
 from dsql_migrator.ui.data_migration._cdc_state import (
     _CDC_POLL_INTERVAL_SECONDS,
     _cdc_is_streaming,
@@ -49,6 +50,7 @@ from dsql_migrator.ui.data_migration._models import (
     cdc_handling_facts,
     connector_health_rows,
     format_column_exclude_list,
+    format_duration,
     per_table_counts_notice_body,
     session_source_type,
 )
@@ -66,6 +68,7 @@ from dsql_migrator.ui.data_migration._cdc_status import (
     cdc_dlq_summary,
     cdc_error_log_key,
     is_cdc_error_record,
+    sink_not_applying,
 )
 # The column-exclusion and table-set locks moved to _table_set_lock.py (cdcui-5); every name
 # defined there, private ones included, is re-exported here so an import from this module
@@ -200,28 +203,79 @@ _LOGGER = logging.getLogger(__package__)
 # a test can hold the claim without driving the whole live-monitoring render (and so a future
 # edit cannot quietly put a go/no-go back into a live metric).
 #
-# "safe to cut over" used to be attached to "caught up" here -- the only place the tool
-# turned a live metric into a go/no-go -- and it is wrong in one reachable state: a table an
-# initial snapshot has not REACHED yet has no lag datapoint at all, so it reads "caught up"
-# while none of its changes have arrived. Cut over is gated on Validation's exact comparison,
-# never on this column.
+# "safe to cut over" used to be attached to "caught up" here, on the column's header and on
+# the chart -- live metrics turned into a go/no-go. The sink reports lag only while it works
+# on a change, so a drained stream and a stopped sink look the same, and a table an initial
+# snapshot has not REACHED yet can read "caught up" while none of its changes have arrived.
+# Cut over is gated on Validation's exact comparison, never on this column.
 _STREAM_LAG_HELP = (
-    "How far behind the target is, in time — the age of the newest source change not yet "
-    "applied. “caught up” = no recent change is waiting; during an initial snapshot that "
-    "can also mean the snapshot has not reached this table yet, so it is not a cut-over "
-    "signal on its own. “N behind (PK)” is a fallback shown only when the time-based "
-    "metric isn't available yet."
+    "How late the newest change was applied, compared with its commit on the source. The "
+    "sink reports it only while it applies changes. “caught up” = no recent change is "
+    "waiting, or the highest primary keys were level at the last refresh; during an "
+    "initial snapshot that can also mean the snapshot has not reached this table yet, so it "
+    "is not a cut-over signal on its own. “no change applied for 9 min” = no change is "
+    "waiting, or the sink has stopped: check Pipeline health and refresh the counts. “N "
+    "behind (PK)” = the target's highest primary key trails the source's by N. “—” = no "
+    "applied change seen yet. “unknown” = the lag could not be read. Validation is the "
+    "proof."
+)
+_LAG_CHART_HELP = (
+    "Worst end-to-end replication lag across tables, live (max lag in ms). A rising line "
+    "means the pipeline is falling behind; flat near zero means that no recent change is "
+    "waiting. The line stops when the sink applies nothing: no change is waiting, or the "
+    "sink has stopped. It is not a cut-over signal: confirm with Validation."
 )
 # The legend stated only one direction ("non-green means investigate"). The reciprocal is
 # what a cut-over decision actually needs, and it is load-bearing on a start that
 # re-snapshots: green cannot prove the snapshot has reached this table, because a table it
 # has not reached yet has no lag datapoint and no missing-row signal either.
 _CONSISTENCY_LEGEND_HELP = (
-    "— any non-green badge means investigate. “consistent” means nothing looks wrong (the "
+    "— any non-green badge means investigate. “refresh to check” = the counts are missing or "
+    "older than the last applied change: refresh them. “validate to check” = the lag could "
+    "not be read or the sink had stopped, so only Validation can tell. “consistent” means nothing looks wrong (the "
     "source count is an estimate, so it is not a proven exact match), and on a start that "
     "re-snapshots it does not prove the snapshot has reached this table; Validation "
     "(step 4) is the exact check, and cut over is gated on it."
 )
+
+
+def _lag_span(ms: int) -> str:
+    """A replication lag as text: ``"under 1s"``, ``"2.5s"``, ``"12m 3s"``, ``"1h 2m"``."""
+    secs = ms / 1000.0
+    if secs < 1:
+        return "under 1s"
+    return f"{secs:.1f}s" if secs < 60 else format_duration(int(secs))
+
+
+def _stream_lag_text(row, *, now: datetime, read_failed: bool, stopped: bool) -> str:
+    """The "Stream lag" cell of one table (a ``MigrationTableStatus``).
+
+    A CURRENT datapoint is the lag. Without one (the sink reports lag only while it works on
+    a change) the high-water PKs answer when they are newer than the last applied change;
+    otherwise the cell says how long ago that was. The last lag is never shown as the
+    current one: a healthy sink that worked off a backlog leaves a high last value with
+    nothing waiting. ``stopped`` (an open sink stall) and ``read_failed`` never read
+    "caught up".
+    """
+    if read_failed:
+        return "unknown"
+    lag = row.replication_lag_ms
+    if lag is not None and not stopped:
+        return "caught up" if lag < 1000 else f"{_lag_span(lag)} behind"
+    gap = row.pk_gap if row.marks_current else None
+    if gap is not None and gap > 0:
+        return f"{gap:,} behind (PK)"
+    if gap is not None and not stopped:
+        return "caught up"
+    if row.last_lag is None:
+        return "—"
+    idle = (now - row.last_lag.at).total_seconds() - LAG_BUCKET_SECONDS
+    age = (
+        "under 1 min" if idle < 60
+        else f"{int(idle // 60)} min" if idle < 3600
+        else format_duration(idle)
+    )
+    return f"no change applied for {age} (last one was {_lag_span(row.last_lag.ms)} late)"
 
 
 def _source_estimate_header_tip(source_type) -> str:
@@ -376,6 +430,9 @@ def _render_migration_table_status(
                     migration_state, cdc_error_log_key(migration_state)
                 ).errors_by_table
             )
+            _read_failed = bool(getattr(migration_state, "cdc_lag_read_failed", False))
+            _stopped = sink_not_applying(migration_state)
+            _now = datetime.now(timezone.utc)
             rows_model = build_migration_table_status(
                 table_names,
                 full_load_job=job,
@@ -390,6 +447,11 @@ def _render_migration_table_status(
                 replication_lag_ms=getattr(
                     migration_state, "cdc_replication_lag_by_table", {}
                 ),
+                last_lag=getattr(migration_state, "cdc_lag_last", {}),
+                counts_fetched_at=getattr(
+                    migration_state, "row_counts_fetched_at", None
+                ),
+                level_unproven=_read_failed or _stopped,
             )
             # Columns separate the one-shot Full Load contribution from the ongoing
             # CDC contribution, then show the source-vs-target consistency verdict
@@ -429,20 +491,6 @@ def _render_migration_table_status(
                 # that op hasn't happened; the has_ops flag drives the "—" empty case.
                 return "0" if n is None else f"{n:,}"
 
-            def _fmt_lag(ms: "Optional[int]") -> str:
-                # Time-based replication lag (ms) -> human "behind" text. Sub-second
-                # rounds to "caught up" (effectively real-time); else s / m·s / h·m.
-                if ms is None:
-                    return "—"
-                if ms < 1000:
-                    return "caught up"
-                secs = ms / 1000.0
-                if secs < 60:
-                    return f"{secs:.1f}s behind"
-                if secs < 3600:
-                    return f"{int(secs // 60)}m {int(secs % 60)}s behind"
-                return f"{int(secs // 3600)}h {int((secs % 3600) // 60)}m behind"
-
             # User-facing consistency label + the verdict key (drives the badge color).
             # NB: there is deliberately no "target ahead" verdict. The source figure
             # here is an ESTIMATE that typically UNDERCOUNTS, so a target exceeding it
@@ -467,20 +515,6 @@ def _render_migration_table_status(
                     stats_at=_stats_at,
                     table=r.table,
                 )
-                # Stream lag: prefer the sink's TIME-based end-to-end lag
-                # (ReplicationLagMs = apply time − source commit time) — accurate and
-                # PK-agnostic. Fall back to the MAX(pk) leading-edge check (caught up /
-                # N behind) only when the metric is unavailable (older plugin) or the
-                # counts weren't refreshed. A metric present but idle (no recent
-                # datapoint) means the stream drained → "caught up".
-                if r.replication_lag_ms is not None:
-                    stream = _fmt_lag(r.replication_lag_ms)
-                elif r.stream_caught_up is True:
-                    stream = "caught up"
-                elif r.stream_caught_up is False:
-                    stream = f"{r.pk_gap:,} behind (PK)"
-                else:
-                    stream = "—"
                 verdict = r.consistency
                 table_rows.append(
                     {
@@ -507,9 +541,15 @@ def _render_migration_table_status(
                         "source": source_label,
                         "source_tip": source_tip,
                         "target": _fmt(r.target_rows),
-                        "stream": stream,
+                        "stream": _stream_lag_text(
+                            r, now=_now, read_failed=_read_failed, stopped=_stopped
+                        ),
                         "dlq": _fmt(r.dlq_count) if r.dlq_count else "0",
-                        "consistency": _CONSISTENCY_LABEL.get(verdict, verdict),
+                        # A refresh cannot settle it when the lag is unreadable or the
+                        # sink had stopped.
+                        "consistency": "validate to check"
+                        if verdict == "unknown" and r.level_unproven
+                        else _CONSISTENCY_LABEL.get(verdict, verdict),
                         "verdict": verdict,
                     }
                 )
@@ -617,13 +657,7 @@ def _render_migration_table_status(
             _hdr_info("ins", "Cumulative inserts CDC has applied since it started streaming.")
             _hdr_info("upd", "Cumulative updates CDC has applied since it started streaming.")
             _hdr_info("del", "Cumulative deletes CDC has applied since it started streaming.")
-            _hdr_info(
-                "stream",
-                "How far behind the target is, in time — the age of the newest "
-                "source change not yet applied. “caught up” = the target is current "
-                "(safe to cut over). “N behind (PK)” is a fallback shown only when "
-                "the time-based metric isn't available yet.",
-            )
+            _hdr_info("stream", _STREAM_LAG_HELP)
             _hdr_info(
                 "source",
                 # session_source_type, not source_config: after a restore the live
@@ -800,6 +834,8 @@ def _render_migration_table_status(
                 ui.badge("replicating…").props("color=warning outline")  # type: ignore[attr-defined]
                 ui.badge("rows missing").props("color=negative outline")  # type: ignore[attr-defined]
                 ui.badge("data quarantined").props("color=negative outline")  # type: ignore[attr-defined]
+                ui.badge("refresh to check").props("color=grey outline")  # type: ignore[attr-defined]
+                ui.badge("validate to check").props("color=grey outline")  # type: ignore[attr-defined]
                 ui.label(_CONSISTENCY_LEGEND_HELP).classes(  # type: ignore[attr-defined]
                     "text-xs text-gray-600"
                 )
@@ -1305,7 +1341,7 @@ def _render_cdc_live_monitoring(
     # every 5s (which flickered). The card is hidden until there are >=2 points (a
     # single dot is not a trend). The rolling series behind it is a hybrid: seeded
     # from CloudWatch's 1-min history (survives reload) then extended each poll.
-    lag = {"card": None, "chart": None, "empty": None, "stalled": None}
+    lag = {"card": None, "chart": None, "empty": None, "failed": None, "stalled": None}
     with ui.card().classes("w-full") as _lag_card:  # type: ignore[attr-defined]
         with ui.row().classes("items-center gap-1.5 no-wrap w-full"):  # type: ignore[attr-defined]
             ui.icon("show_chart", color="primary").classes("text-base")  # type: ignore[attr-defined]
@@ -1316,11 +1352,7 @@ def _render_cdc_live_monitoring(
             # y-axis "lag (ms)" carry the basics on their own.
             ui.icon("info").classes(  # type: ignore[attr-defined]
                 "text-gray-400 text-sm cursor-help"
-            ).tooltip(
-                "Worst end-to-end replication lag across tables, live (max lag in "
-                "ms). Flat near zero = caught up (safe to cut over); a rising line "
-                "means the pipeline is falling behind."
-            )
+            ).tooltip(_LAG_CHART_HELP)
         lag["chart"] = (  # type: ignore[assignment]
             ui.echart(  # type: ignore[attr-defined]
                 {"xAxis": {"type": "time"}, "yAxis": {"type": "value"}, "series": []}
@@ -1328,13 +1360,9 @@ def _render_cdc_live_monitoring(
             .classes("w-full")
             .style("height: 220px")
         )
-        # Shown INSTEAD of the chart when there is no >=2-point trend but CDC is live:
-        # the sink emits ReplicationLagMs only while applying events, so a drained /
-        # caught-up pipeline has no recent datapoint to plot. Without this the whole
-        # panel vanished after a session restore (the in-memory trend is not persisted
-        # and a caught-up pipeline can't be re-seeded from CloudWatch), so the operator
-        # saw NO stream-lag signal at all. Now the metric is always present when CDC is
-        # running -- as a "caught up" line when there is nothing to trend.
+        # One of three rows says why there is no CURRENT reading, below a line that stops
+        # there or in place of the chart (no >=2-point trend, e.g. after a session restore):
+        # nothing applied lately, the read failed, or the sink has stalled.
         with ui.row().classes("items-center gap-1.5 no-wrap") as _lag_empty:  # type: ignore[attr-defined]
             # The sink emits ReplicationLagMs only WHILE APPLYING, so "no datapoint" is
             # the absence of evidence, not evidence of zero lag -- and the same input is
@@ -1342,61 +1370,66 @@ def _render_cdc_live_monitoring(
             ui.icon("remove_circle_outline").classes("text-sky-600 text-base")  # type: ignore[attr-defined]
             ui.label(  # type: ignore[attr-defined]
                 "No replication-lag datapoint in the recent window "
-                "— the sink reports lag only while it is applying."
+                "— the sink reports lag only while it is applying changes, so this does "
+                "not prove that every change arrived. Refresh source/target counts, "
+                "then confirm with Validation."
             ).classes("text-sm text-gray-700")
         lag["empty"] = _lag_empty  # type: ignore[assignment]
-        # The SAME "no datapoints" input means the opposite thing when the sink has
-        # stalled: the sink emits ReplicationLagMs only while applying, so a DEAD sink
-        # produces no datapoint and rendered the green "Caught up" line above -- a total
-        # replication outage shown as the strongest possible all-clear. This row
-        # replaces it in that case (see _update_lag_chart).
+        with ui.column().classes("w-full") as _lag_failed:  # type: ignore[attr-defined]
+            render_notice(
+                ui,
+                tone="warning",
+                header="The replication lag could not be read",
+                body=(
+                    "The lag is unknown until the next successful read from Amazon "
+                    "CloudWatch. If this stays, check that the tool's IAM role allows "
+                    "cloudwatch:ListMetrics and cloudwatch:GetMetricData. Meanwhile, "
+                    "only Validation can show whether the target is level."
+                ),
+            )
+        lag["failed"] = _lag_failed  # type: ignore[assignment]
+        # The same silence from a sink that applies nothing while the source produces is a
+        # replication outage, never an idle stream.
         with ui.row().classes("items-center gap-1.5 no-wrap") as _lag_stalled:  # type: ignore[attr-defined]
             ui.icon("error").classes("text-red-600 text-base")  # type: ignore[attr-defined]
             ui.label(  # type: ignore[attr-defined]
-                "No lag data because the sink is applying nothing — this is a stall, "
-                "not being caught up."
+                "No new lag reading because the sink is applying nothing — this is a "
+                "stall, not being caught up."
             ).classes("text-sm font-semibold text-red-700")
         lag["stalled"] = _lag_stalled  # type: ignore[assignment]
     lag["card"] = _lag_card  # type: ignore[assignment]
 
     def _update_lag_chart() -> None:
-        """Push the latest rolling series into the persistent echart IN PLACE and
-        toggle the card's states: the trend chart (>=2 points), a "caught up" line (CDC
-        live but no trend to plot -- e.g. right after a session restore of a drained
-        pipeline), the STALLED line instead of that (no datapoints because the sink is
-        applying nothing -- the same input, opposite meaning), or fully hidden (CDC not
-        streaming)."""
+        """Push the latest rolling series into the persistent echart IN PLACE and toggle
+        the card's parts: the trend chart (>=2 points) and, while CDC streams, the row that
+        says why there is no current reading -- a stall first, whatever the line shows, then
+        a failed read, then nothing applied lately. Hidden when neither has anything to
+        show."""
         option = build_lag_chart_option(
-            getattr(migration_state, "cdc_replication_lag_series", None) or []
+            getattr(migration_state, "cdc_replication_lag_series", None) or [],
+            now_epoch=int(datetime.now(timezone.utc).timestamp()),
         )
-        card, chart, empty = lag["card"], lag["chart"], lag["empty"]
-        stalled_row = lag.get("stalled")
-        activity = getattr(migration_state, "cdc_activity", None)
-        stalled = bool(getattr(activity, "sink_stall_confirmed", False))
+        card, chart = lag["card"], lag["chart"]
         if card is None or chart is None:
             return
+        activity = getattr(migration_state, "cdc_activity", None)
+        shown = None
+        if _cdc_is_streaming(migration_state):
+            if getattr(activity, "sink_stall_confirmed", False):
+                shown = "stalled"
+            elif getattr(migration_state, "cdc_lag_read_failed", False):
+                shown = "failed"
+            elif not getattr(migration_state, "cdc_replication_lag_by_table", None):
+                shown = "empty"
+        for name in ("empty", "failed", "stalled"):
+            if lag[name] is not None:
+                lag[name].set_visibility(name == shown)  # type: ignore[attr-defined]
         if option is not None:
             chart.options.clear()  # type: ignore[attr-defined]
             chart.options.update(option)  # type: ignore[attr-defined]
             chart.update()  # type: ignore[attr-defined]
-            chart.set_visibility(True)  # type: ignore[attr-defined]
-            if empty is not None:
-                empty.set_visibility(False)  # type: ignore[attr-defined]
-            if stalled_row is not None:
-                stalled_row.set_visibility(False)  # type: ignore[attr-defined]
-            card.set_visibility(True)  # type: ignore[attr-defined]
-        elif _cdc_is_streaming(migration_state):
-            # No trend, and the pipeline is live. Which line to show depends on WHY
-            # there is no datapoint: caught up (sink applied everything) or stalled
-            # (sink applied nothing) -- never claim the former when it is the latter.
-            chart.set_visibility(False)  # type: ignore[attr-defined]
-            if empty is not None:
-                empty.set_visibility(not stalled)  # type: ignore[attr-defined]
-            if stalled_row is not None:
-                stalled_row.set_visibility(stalled)  # type: ignore[attr-defined]
-            card.set_visibility(True)  # type: ignore[attr-defined]
-        else:
-            card.set_visibility(False)  # type: ignore[attr-defined]
+        chart.set_visibility(option is not None)  # type: ignore[attr-defined]
+        card.set_visibility(option is not None or shown is not None)  # type: ignore[attr-defined]
 
     # The DLQ record table is rebuilt by every ~5s poll (it lives inside _cdc_live, which
     # refresh() clears), so any pagination/sort/filter hardcoded at build time is restored on
@@ -1514,6 +1547,8 @@ def _render_cdc_live_monitoring(
                 fetched = None
             if fetched is not None:
                 _apply_cdc_status(migration_state, fetched)
+            elif _cdc_is_streaming(migration_state):
+                migration_state.record_cdc_lag_read(None)  # nothing was read at all
 
         await land_detached(_fetch_and_land)
         # PostgreSQL re-keyed tables: start the throttled REPLICA IDENTITY re-read (at most
@@ -1724,6 +1759,18 @@ SINK_STALL_NOTICE_BODY = (
 )
 
 
+# A stall that ended without a sign of recovery: the source went quiet (writes frozen for cut
+# over) or a rate could not be read. A drained sink never sends again, so the way out is a
+# CHECKSUM match of every table (validation.clear_proven_sink_stall) or a restarted sink.
+SINK_STALL_UNRESOLVED_BODY = (
+    "The source went quiet, or a rate could not be read, before the sink applied another "
+    "change, so changes may still be waiting. Check the sink connector log. Then refresh "
+    "the source/target counts and run Validation with Row count + checksum: when every "
+    "table matches, nothing is waiting and this notice goes away. If a table does not "
+    "match, choose Stop CDC and then Start CDC, which restarts the sink where it stopped."
+)
+
+
 def _render_change_flow_status(ui, activity: "CdcActivitySummary") -> None:
     """The change-flow state line + CloudWatch throughput (inner block, no card).
 
@@ -1760,6 +1807,12 @@ def _render_change_flow_status(ui, activity: "CdcActivitySummary") -> None:
             ui.label("Sink stalled — changes are NOT reaching DSQL").classes(  # type: ignore[attr-defined]
                 "text-sm font-semibold text-red-700"
             )
+        elif activity.idle is False and activity.sink_stall_unresolved:
+            ui.icon("warning").classes("text-base text-amber-600")  # type: ignore[attr-defined]
+            ui.label(  # type: ignore[attr-defined]
+                "The source is producing changes; the sink has not applied one since it "
+                "stalled"
+            ).classes("text-sm text-gray-700")
         elif activity.idle is False:
             ui.icon("sync", color="primary").classes("text-base")  # type: ignore[attr-defined]
             ui.label("Streaming — changes are flowing").classes(  # type: ignore[attr-defined]
@@ -1778,6 +1831,13 @@ def _render_change_flow_status(ui, activity: "CdcActivitySummary") -> None:
             tone="error",
             header="The sink is not applying changes",
             body=SINK_STALL_NOTICE_BODY,
+        )
+    elif activity.sink_stall_unresolved:
+        render_notice(
+            ui,
+            tone="warning",
+            header="The sink had stopped applying changes, and nothing shows that it resumed",
+            body=SINK_STALL_UNRESOLVED_BODY,
         )
     # Visual rate gauges: source poll vs sink send on the SAME scale, so at a glance
     # you can see whether the sink is keeping up with the source (matched bars) or
@@ -2013,8 +2073,7 @@ def _cdc_dlq_facts(migration_state, log_key: str, job_manager=None) -> str:
         verified, held = {}, {}
     if verified:
         lines.append(_verified_facts_line(verified, held))
-    activity = getattr(migration_state, "cdc_activity", None)
-    if bool(getattr(activity, "sink_stall_confirmed", False)):
+    if sink_not_applying(migration_state):
         lines.append(
             "Sink stalled: yes (a zero DLQ depth would be EXPECTED during a stall)."
         )
@@ -2698,8 +2757,7 @@ def _render_cdc_dlq_panel(
     health = assess_dlq_health(status_view.dlq_depth)
     if health is None:
         return
-    _activity = getattr(migration_state, "cdc_activity", None)
-    _stalled = bool(getattr(_activity, "sink_stall_confirmed", False))
+    _stalled = sink_not_applying(migration_state)
     tone = _dlq_panel_tone(health, sink_stalled=_stalled)
     with notice_panel(
         ui, tone=tone, header="Dead-letter queue (poison records)"

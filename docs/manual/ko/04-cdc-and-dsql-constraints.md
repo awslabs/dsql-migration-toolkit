@@ -102,8 +102,8 @@ DSQL에 전달되지 않습니다. CDC가 실행되는 동안 소스 스키마�
 
 **CDC를 멈추고 테이블을 다시 적재하려면** (Full load + CDC)
 
-1. Stream lag가 `caught up`이 될 때까지 기다린 뒤 **Stop CDC**를 선택합니다. CDC가 멈춘 동안에는
-   마이그레이션하는 테이블에 DDL을 실행하지 마세요.
+1. [CDC가 따라잡을](#46-cdc-진행-모니터링-마이그레이션-모니터) 때까지 기다린 뒤 **Stop CDC**를 선택합니다. CDC가
+   멈춘 동안에는 마이그레이션하는 테이블에 DDL을 실행하지 마세요.
 2. 테이블을 다시 만들거나 컬럼을 삭제해야 한다면 지금 합니다.
 3. 테이블을 **Drop & reload**로 다시 적재합니다.
 4. **Start CDC**를 선택합니다.
@@ -140,7 +140,7 @@ Aurora DSQL은 다음 변경을 기존 테이블에서 할 수 없습니다. 그
 
 **테이블을 다시 만들려면** (Full load + CDC)
 
-1. Stream lag가 `caught up`이 될 때까지 기다린 뒤 **Stop CDC**를 선택합니다.
+1. [CDC가 따라잡을](#46-cdc-진행-모니터링-마이그레이션-모니터) 때까지 기다린 뒤 **Stop CDC**를 선택합니다.
 2. Schema Conversion에서 새 정의를 확인하고 **Replace**로 적용합니다.
 3. 테이블을 **Drop & reload**로 적재합니다.
 4. **Start CDC**를 선택합니다.
@@ -449,6 +449,48 @@ binlog가 이미 없어졌다면 **Drop & reload**로 Re-run Full Load를 실행
 
 **Start 후에 커넥터가 하나만 있으면** **Retry CDC**를 선택해 빠진 커넥터를 만드세요. 계속 실패하면 **Clean
 up leftover connector**를 선택한 뒤 다시 시작하세요.
+
+#### CDC 인프라가 다른 소스를 읽는 경우
+
+CDC 인프라는 배포할 때 연결되어 있던 소스를 읽습니다. CDC 단계에 *Source of this pipeline*으로 표시됩니다.
+지금 다른 소스에 연결되어 있으면 **Start CDC**와 **Retry CDC**가 차단되고, 그 스택을 연결(Attach)하는
+버튼도 나오지 않습니다.
+
+| 표시되는 내용 | 할 일 |
+|---|---|
+| *This CDC infrastructure reads a different source database*. 엔진, 포트 또는 PostgreSQL 데이터베이스가 다릅니다. | 이 파이프라인을 쓰려면 Connect 단계에서 그 소스에 연결합니다. 지금 소스를 그대로 쓰려면 알림 아래에 다른 CDC 스택 이름을 입력하고 **Use this name**을 선택한 뒤, 두 번째 파이프라인을 배포합니다. |
+| *Check that this CDC infrastructure reads your source database*. 호스트 이름만 다릅니다. | writer 엔드포인트와 클러스터 엔드포인트처럼 두 이름이 같은 데이터베이스라면 **Both names are the same database**를 선택합니다. 아니라면 위와 같이 합니다. |
+
+#### 다른 세션에서 CDC를 시작한 경우
+
+파이프라인을 직접 시작하지 않은 세션에는 그 파이프라인의 기록이 없습니다. 그래도 도구는 지금 타깃에 쓰고 있는
+파이프라인을 찾아, 그 파이프라인이 쓰는 테이블을 보호합니다.
+
+| 표시되는 내용 | 할 일 |
+|---|---|
+| Full Load 대화 상자의 *A CDC pipeline is writing to these tables now*. 모든 마이그레이션 유형에서 이 테이블의 Start, Retry, Reload가 차단됩니다. Schema Conversion의 **Replace**도 차단됩니다. | 파이프라인을 시작한 세션에서 **Stop CDC**를 선택합니다. 그 세션이 없으면 마이그레이션 유형을 **Full load + CDC**로 바꾸고, 메시지에 나온 스택을 연결(Attach)한 뒤, CDC 단계에서 **Stop CDC**를 선택합니다. 이 세션에서 그 스택을 연결할 수 없다는 메시지가 나오면 [새 세션을 사용합니다](#이-세션에서-연결할-수-없는-파이프라인-중지하기). |
+| *The tool could not check whether a running CDC pipeline writes to these tables*. 도구가 이 리전의 CloudFormation을 읽을 수 없습니다. | 계속 진행할 수 있습니다. 이 클러스터에서 CDC를 쓴다면 먼저 CDC가 중지되어 있는지 확인하세요. |
+
+##### 이 세션에서 연결할 수 없는 파이프라인 중지하기
+
+다른 소스를 읽는 스택, 또는 선택한 테이블을 모두 스트리밍하지는 않는 스택은 이 세션에 연결할 수 없습니다. 연결하려고
+선택을 줄이지 마세요. 한번 연결하면 테이블 목록이 그 테이블로 잠깁니다. 대신 새 세션에서 파이프라인을 중지합니다.
+
+1. 브라우저의 비공개(시크릿) 창에서 도구를 엽니다. 새 세션이 시작되고, 원래 세션의 선택은 그대로 남습니다.
+2. 스택이 읽는 소스와, 같은 타깃에 연결합니다.
+3. Evaluation을 실행합니다. 실행하기 전에는 Data Migration에 스택이 표시되지 않습니다.
+4. Data Migration에서 **Full load + CDC**를 선택합니다. 테이블은 선택하지 않고 스택을 연결합니다.
+5. CDC 단계에서 **Stop CDC**를 선택합니다.
+
+##### 세션이 파이프라인에서 가져오는 테이블
+
+CDC가 포함된 마이그레이션 유형에서 Full Load 기록도 테이블 선택도 없는 세션은, 파이프라인이 스트리밍하는 테이블을
+자동으로 선택합니다. 그러면 Validation과 Cut over도 그 테이블만 다룹니다. 이 선택은 스택을 연결했을 때, 또는
+스택 이름이 이 세션이 쓰는 이름과 같을 때 이루어집니다. 테이블 목록에 어느 스택에서 가져온 선택인지 표시됩니다.
+
+다른 테이블을 마이그레이션하려면, 그 CDC 인프라를 쓰는 다른 마이그레이션이 없는지 확인한 뒤 CDC 단계에서 인프라를
+삭제합니다. 그러면 Schema Conversion에서 변환한 테이블이 다시 선택됩니다. 계속하기 전에 사전 점검을 다시
+실행하세요. 이 세션의 Data Migration이 이미 완료된 상태라면 대신 **Start over**를 선택합니다.
 
 #### Manual 시작 지점 사용하기 (MySQL)
 
@@ -819,27 +861,42 @@ CDC가 실행되는 동안 Data Migration 단계에 실시간 모니터가 표�
 | *replicating…*(노랑) | 타깃이 아직 따라잡는 중입니다. |
 | *rows missing*(빨강) | 최신 행은 도착했지만 이전 행 일부가 빠져 있습니다. |
 | *data quarantined*(빨강) | Dead letter가 된 변경이 있습니다. |
-| *refresh to check* | 먼저 **Refresh source/target counts**를 선택합니다. |
+| *refresh to check* | 행 수를 아직 읽지 않았거나, 읽은 뒤에 변경이 더 적용되었습니다. **Refresh source/target counts**를 선택합니다. |
+| *validate to check* | 지연을 읽을 수 없거나 싱크가 멈춘 적이 있습니다. Validation으로만 확인할 수 있습니다. |
 
 소스와 타깃이 일치함을 증명하는 것은 Validation뿐입니다.
 
 ### Stream lag — 행 수가 아니라 실제 시간 척도
 
-**Stream lag**는 소스에서 커밋된 때부터 Aurora DSQL에 적용된 때까지의 시간입니다. 모니터는 최근 값 중 가장
-큰 값을 보여 줍니다. `8.5s behind`나 `2m 10s behind`가 그 예입니다. 1초 미만이면 `caught up`으로
-표시됩니다. 가장 큰 지연의 추이는 차트로 볼 수 있습니다.
+**Stream lag**는 소스에서 커밋된 때부터 Aurora DSQL에 적용된 때까지의 시간입니다. 싱크는 변경을 적용하는
+동안에만 이 값을 보고합니다. 가장 큰 지연의 추이는 차트로 볼 수 있습니다. 싱크가 아무것도 적용하지 않으면 차트의
+선이 거기서 멈춥니다. 0으로 내려가지 않습니다.
 
-- **`caught up`만으로는 증명이 되지 않습니다.** 첫 스냅샷이 아직 그 테이블에 이르지 않았거나, 싱크가 아무것도
-  적용하지 않을 때도 이렇게 표시될 수 있습니다. **Pipeline health**도 함께 확인하세요.
+| Stream lag | 의미 |
+|---|---|
+| `8.5s behind`, `2m 10s behind` | 가장 최근 변경이 적용되기까지 걸린 시간. |
+| `caught up` | 가장 최근 변경이 1초 안에 적용되었거나, 마지막으로 행 수를 새로 고쳤을 때 양쪽의 가장 큰 기본 키가 같았습니다. |
+| `no change applied for 9 min (last one was 2.5s late)` | 그 뒤로 이 테이블에 적용된 변경이 없습니다. 기다리는 변경이 없거나, 싱크가 멈춘 것입니다. |
+| `N behind (PK)` | 마지막으로 행 수를 새로 고쳤을 때 Aurora DSQL의 가장 큰 기본 키가 소스보다 N만큼 뒤처져 있었습니다. 단일 컬럼 정수 키에서만 동작합니다. |
+| `—` | 도구가 아직 적용된 변경을 보지 못했습니다. |
+| `unknown` | 도구가 지연을 읽을 수 없습니다. 도구의 IAM 역할에 `cloudwatch:ListMetrics`와 `cloudwatch:GetMetricData` 권한이 있는지 확인하세요. |
+
+- **`caught up`만으로는 증명이 되지 않습니다.** 첫 스냅샷이 아직 그 테이블에 이르지 않았을 때도 이렇게 표시될
+  수 있습니다. 증명은 Validation뿐입니다.
 - **싱크가 고유 인덱스 때문에 보류한 변경**은 기다리는 동안 그 테이블의 지연으로 집계됩니다.
-- **`N behind (PK)` 표시**는 시간 값이 아직 없을 때 나타납니다. 단일 컬럼 정수 키에서만 동작합니다.
+
+다음 두 가지가 모두 맞으면 **CDC가 따라잡은 것입니다**.
+
+- Stream lag가 몇 초 이내이거나, 5분 이상 `no change applied`로 표시됩니다.
+- **Pipeline health**에 두 커넥터가 모두 실행 중으로 나오고, 싱크가 멈췄다는 표시가 없습니다.
 
 **Cut over 전에**
 
 1. 소스에 대한 쓰기를 멈춥니다.
-2. 마지막 쓰기 후 최소 5분이 지나고 Stream lag가 `caught up`이 될 때까지 기다립니다. 보류된 변경은 나타나는
-   데 1~2분이 걸릴 수 있습니다.
-3. [Cut over 순서](10-cut-over.md#103-cdc를-쓰는-cut-over)를 따릅니다.
+2. 마지막 쓰기 후 최소 5분을 기다립니다. 싱크가 변경을 그만큼 오래 보류할 수 있습니다.
+3. **Refresh source/target counts**를 선택합니다. 뒤처진 테이블이 없는지, **Pipeline health**에 싱크가
+   멈췄다는 표시가 없는지 확인합니다.
+4. [Cut over 순서](10-cut-over.md#103-cdc를-쓰는-cut-over)를 따릅니다.
 
 ### 파이프라인 헬스와 change flow
 
@@ -850,7 +907,15 @@ CDC가 실행되는 동안 Data Migration 단계에 실시간 모니터가 표�
 |---|---|
 | *Streaming — changes are flowing* | CDC가 정상으로 동작하고 있습니다. |
 | *At or below the idle floor* | 트래픽이 거의 없거나 전혀 없습니다. 모든 변경이 적용되었다는 증명은 아닙니다. |
-| **Sink stalled — changes are NOT reaching DSQL** | 소스에 변경이 있지만 싱크가 아무것도 적용하지 않습니다. Cut over하지 마세요. |
+| **Sink stalled — changes are NOT reaching DSQL** | 소스에 변경이 들어온 시간이 모두 합쳐 약 3분인데 싱크가 아무것도 적용하지 않았습니다. Cut over하지 마세요. |
+
+싱크가 멈춘 동안 소스가 조용해지면(예: 쓰기를 멈춘 경우) 알림이 **The sink had stopped applying changes, and
+nothing shows that it resumed**로 바뀝니다. 아직 기다리는 변경이 있을 수 있습니다.
+
+1. **Refresh source/target counts**를 선택합니다.
+2. 모든 테이블을 **Row count + checksum**으로 검증합니다. 모두 일치하면 기다리는 변경이 없는 것이고, 알림도
+   사라집니다.
+3. 일치하지 않는 테이블이 있으면 **Stop CDC**를 선택한 뒤 **Start CDC**를 선택합니다.
 
 싱크가 멈췄다면 CloudWatch 로그 그룹 `/msk-connect/<stack>-cdc`에서 싱크 커넥터 로그를 열고, 반복되는 줄을
 찾으세요.

@@ -566,7 +566,7 @@ def _run_cutover_default_restore(
     cdc = _cdc_in_use(session)
     if cdc and not validation_state.cutover_cdc_drained_confirmed:
         return _refuse(
-            "Confirm first that source writes are frozen and CDC has drained to zero lag."
+            "Confirm first that source writes are frozen and CDC has drained."
         )
     snap = validation_state.cutover_defaults
     target = getattr(session, "target_config", None)
@@ -2068,7 +2068,7 @@ def build_cutover_screen(
                         f"Applying foreign keys is {_block}; try again when it finishes."
                         if _block
                         else "Confirm first that source writes are frozen and CDC has "
-                        "drained to zero lag.",
+                        "drained.",
                         type="warning",
                     )
                     refresh()
@@ -3247,8 +3247,8 @@ def _render_cutover_section(
     finish — repoint the application to DSQL — which is the one step the tool does
     not do for them. Mirrors :func:`_render_recovery_section` (same `_section`
     container, info notice, numbered steps, closing caveat) so go and no-go feel
-    symmetric. The steps branch on ``cdc_in_use``: a CDC path drains the stream to
-    zero lag and tears the cdc-stack down afterwards; a Full-Load-only path just
+    symmetric. The steps branch on ``cdc_in_use``: a CDC path waits for
+    the final drain and tears the cdc-stack down afterwards; a Full-Load-only path just
     needs a brief source write-freeze. Rollback is called out either way, because
     once the application writes to DSQL those rows live only on DSQL (this tool
     replicates MySQL -> DSQL, not the reverse).
@@ -3329,18 +3329,21 @@ def _render_cutover_section(
         )
         if cdc_in_use:
             steps = (
-                ("1", "Let CDC catch up: on the Data Migration step, watch the CDC "
-                 "status until replication lag is at (or near) zero — DSQL is "
-                 "tracking the source's live writes."),
+                ("1", "Let CDC catch up: on the Data Migration step, wait until Stream "
+                 "lag is a few seconds at most — DSQL is tracking the source's live "
+                 "writes. A table without new writes shows how long ago a change was "
+                 "last applied instead. Pipeline health must show no stall."),
                 ("2", "Freeze writes on the source: briefly put your application in "
                  f"read-only / maintenance mode so {source_engine} stops taking new "
                  "writes."),
-                ("3", "Wait for the final drain: let CDC apply the last in-flight "
-                 "change events until lag is zero again, and at least 5 minutes after "
+                ("3", "Wait for the final drain: at least 5 minutes after "
                  "the last source write — a change waiting on a unique index is held "
-                 "that long before it is applied or dead-lettered, and its lag can "
-                 f"take a minute or two to show. {source_engine} and DSQL now hold the "
-                 "same rows."),
+                 "that long before it is applied or dead-lettered. Stream lag then shows "
+                 "caught up or no change applied, because the sink reports lag only while "
+                 "it applies changes. On the Data Migration step, choose Refresh "
+                 "source/target counts, and check that no table is behind and that "
+                 "Pipeline health shows both connectors Running and no stall. A stall "
+                 "notice there means that changes may still be waiting."),
                 ("4", "Re-run validation here for the final go/no-go in Row count + "
                  "checksum mode — do this AFTER the drain (step 3). Equal row counts do "
                  "not show an UPDATE that never arrived; the checksum does. It reads "
@@ -3461,7 +3464,7 @@ def _render_cutover_section(
 
             ui.checkbox(  # type: ignore[attr-defined]
                 "I have frozen source writes, both CDC connectors are RUNNING, and CDC "
-                "has drained to zero lag",
+                "has drained",
                 value=bool(cdc_drained_confirmed),
                 on_change=_drained_toggle,
             ).props("dense")

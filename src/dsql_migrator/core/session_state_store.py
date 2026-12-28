@@ -103,6 +103,11 @@ class SessionSnapshot(BaseModel):
     migration_job_id: Optional[str] = None
     migration_selection: TableSelection = Field(default_factory=TableSelection)
     migration_selection_touched: bool = False
+    # The cdc-stack that selection was taken from; None when the operator chose it. Left out
+    # of the payload while None, so an older build still loads the snapshot.
+    migration_selection_cdc_stack: Optional[str] = Field(
+        default=None, exclude_if=lambda v: not v
+    )
     migration_active_substep: Optional[str] = None
     # The prerequisite mode ("FULL_LOAD" / "CDC") that gated the most recent
     # started Full Load. The reports themselves are deliberately not persisted, so

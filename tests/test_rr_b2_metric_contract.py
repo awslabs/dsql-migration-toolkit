@@ -179,7 +179,8 @@ def test_the_reader_finds_the_metrics_the_sink_publishes() -> None:
     assert controller.applied_ops_by_table(_STACK, [_TABLE]) == {
         _TABLE: {kind: int(count) for kind, count in counts.items()}
     }
-    assert controller.replication_lag_by_table(_STACK, [_TABLE]) == {_TABLE: 1500}
+    lag = controller.replication_lag_by_table(_STACK, [_TABLE])
+    assert {table: point.ms for table, point in lag.items()} == {_TABLE: 1500}
     series = controller.replication_lag_series(_STACK, [_TABLE])
     assert [lag for _, lag in series] == [1500], series
 

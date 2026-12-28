@@ -1079,6 +1079,9 @@ def build_ai_tool_executor(
                          for d in _drift
                      ],
                      "max_replication_lag_ms": _max_lag,
+                     "replication_lag_read_failed": bool(
+                         getattr(_dm, "cdc_lag_read_failed", False)
+                     ),
                      "source_schema_changes": _schema_rows[:20],
                      "source_schema_changes_total": len(_schema_rows),
                      "resolved_tables": _resolved_rows[:20],
@@ -1117,7 +1120,9 @@ def build_ai_tool_executor(
                               "too). "
                               "source_schema_changes come from the tool's re-read of the "
                               "source catalog (no dead letter needed); an open one holds "
-                              "Cut over.")}
+                              "Cut over. A null max_replication_lag_ms is NOT zero lag: the "
+                              "sink reports lag only while it applies changes (nothing "
+                              "waiting, or a stopped sink), or the read failed.")}
                 )
             if name == "get_cdc_pipeline_diagnostics":
                 # Why CDC is not streaming / a deploy failed. All CACHED/local state:
@@ -1193,6 +1198,9 @@ def build_ai_tool_executor(
                      "sink_stall_confirmed": bool(
                          getattr(_act, "sink_stall_confirmed", False)
                      ),
+                     "sink_stall_unresolved": bool(
+                         getattr(_act, "sink_stall_unresolved", False)
+                     ),
                      "deploy_action": getattr(_dm, "cdc_action_kind", None),
                      "failed_deploy_stage": _failed_stage,
                      "deploy_log_tail": _log_tail,
@@ -1205,7 +1213,10 @@ def build_ai_tool_executor(
                               "connector_states (any FAILED?), failed_deploy_stage + "
                               "deploy_log_tail (why the deploy stopped). "
                               "sink_stall_confirmed = connector RUNNING but nothing "
-                              "applied (silent data loss). watermark_handoff is the start "
+                              "applied (silent data loss). sink_stall_unresolved = that "
+                              "stall is no longer measured (the source went quiet or a "
+                              "rate is unknown) but nothing shows that the sink resumed: "
+                              "changes may still be waiting. watermark_handoff is the start "
                               "point a first Start CDC seeds; on a stack that has streamed "
                               "(stack_has_streamed) Start CDC continues from its committed "
                               "position instead, and refuses a newer start point until the "

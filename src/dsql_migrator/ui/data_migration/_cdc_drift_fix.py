@@ -455,6 +455,8 @@ def _value_fit_runbook(
     refusal among them). No engine sentence: nothing here deletes the CDC infrastructure, so
     the replication slot / stream position is kept.
     """
+    from dsql_migrator.ui.cdc_replica_identity_gate import CDC_CAUGHT_UP_SIGN
+
     shown = _fix_names(sorted({str(n) for n in names}))
     # A MySQL TINYINT(1) is the common no-DDL cause; PostgreSQL has no such type.
     remap_clause = (
@@ -476,7 +478,7 @@ def _value_fit_runbook(
         )
     return (
         "Aurora DSQL cannot change a column's type in place, so recreate the table with a type "
-        "that holds these values: let CDC catch up (Stream lag: caught up), Stop CDC, re-run "
+        f"that holds these values: let CDC catch up ({CDC_CAUGHT_UP_SIGN}), Stop CDC, re-run "
         f"Step 1 (Evaluation) if the source column's type changed, re-apply {shown} in Schema "
         "Conversion (Step 2) choosing Replace when asked, with the column given a type that "
         f"holds the values{remap_clause}, reload it on the Full Load step with 'Drop & reload', "
@@ -578,6 +580,8 @@ def _key_change_remedy(migration_type, shown: str, *, is_pg: bool, rekeyed) -> s
     no state, the deployed stack's key map not read yet, or several tables) adds it
     conditionally.
     """
+    from dsql_migrator.ui.cdc_replica_identity_gate import CDC_CAUGHT_UP_SIGN
+
     if _fix_is_cdc_only(migration_type):
         # Every insert and update was dead-lettered while the key did not match, and a
         # dead-lettered row is never replayed: restoring the key repairs only new writes.
@@ -590,7 +594,7 @@ def _key_change_remedy(migration_type, shown: str, *, is_pg: bool, rekeyed) -> s
         )
     remedy = (
         " Aurora DSQL cannot change a primary key in place or drop a primary-key column, "
-        "so recreate the table: let CDC catch up (Stream lag: caught up), Stop CDC, "
+        f"so recreate the table: let CDC catch up ({CDC_CAUGHT_UP_SIGN}), Stop CDC, "
         f"re-run Step 1 (Evaluation), re-apply {shown} in Schema Conversion (Step 2) "
         "choosing Replace when asked (it recreates the table empty, with the new key), "
         "reload it on the Full Load step with 'Drop & reload', then Start CDC and run "
@@ -850,6 +854,7 @@ def _fix_rename_notice(
         _quote_qualified,
         plan_add_columns,
     )
+    from dsql_migrator.ui.cdc_replica_identity_gate import CDC_CAUGHT_UP_SIGN
 
     old, new = step.old, step.column
     evidence = _FIX_RENAME_EVIDENCE.get(step.evidence, "").format(old=old, new=new)
@@ -882,8 +887,9 @@ def _fix_rename_notice(
         evidence
         + caveat
         + f" Renaming keeps the values already in the column; adding {new} instead would "
-        f"leave them in {old} and the new column empty. Apply it once Stream lag shows caught "
-        f"up: a change made on the source before the rename still carries {old}, and one "
+        f"leave them in {old} and the new column empty. Apply it once CDC has caught up "
+        f"({CDC_CAUGHT_UP_SIGN}): a change made on the source before the rename still "
+        f"carries {old}, and one "
         "still queued when this runs is set aside (the backfill below repairs it). Then "
         "re-run Step 1 (Evaluation) so the source-schema re-check and Validation compare the "
         "new name (until then the re-check still reports the rename and Cut over stays "

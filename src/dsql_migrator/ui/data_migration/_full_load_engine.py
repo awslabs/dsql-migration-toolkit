@@ -1149,8 +1149,9 @@ NO_START_POINT_RETRY_REFUSAL = (
 
 
 class FullLoadRefusedError(RuntimeError):
-    """Raised by :func:`run_full_load` when its new-start-point gate refuses the run, before
-    anything is written or read (G25): its message's first line is the refusal."""
+    """Raised by :func:`run_full_load` (G25) and :func:`run_full_load_retry` when a gate
+    refuses the run, before anything is written or read: its message's first line is the
+    refusal."""
 
 
 class OverlayRunError(FullLoadIncompleteError):
@@ -7688,6 +7689,9 @@ def run_full_load_retry(
     # submitted stay watched (and a failed one shown) on the retry's job. Defaulted: an
     # omitting caller starts the retry with no record.
     prior_index_builds: "Optional[IndexBuilds]" = None,
+    # Asked on this thread before anything is read or written, with the tables this retry
+    # reloads: the refusal (a CDC pipeline writes to one of them), or None.
+    refusal_for: "Optional[Callable[[Sequence[str]], Optional[str]]]" = None,
 ) -> None:
     """Re-run Full Load for only the previously failed ``tables_to_retry``.
 
@@ -7776,6 +7780,20 @@ def run_full_load_retry(
             # pass records its own beside them (and voids those of a table it recreates).
             job.index_builds = prior_index_builds.model_copy(deep=True)
 
+    refusal = refusal_for(sorted(reload)) if refusal_for is not None and reload else None
+    if refusal:
+        # The record keeps the earlier runs' tables as they were: nothing was reloaded.
+        reload = set()
+        handle.update(_seed)
+        if watermark is not None:
+            handle.update(lambda job: setattr(job, "watermark", watermark))
+        log_activity(
+            ActivityCategory.FULL_LOAD,
+            "retry refused",
+            status=ActivityStatus.FAILURE,
+            detail=f"nothing was read or written: {refusal}",
+        )
+        raise FullLoadRefusedError(refusal)
     handle.update(_seed)
     # A retry had NO run-level line at all, so the most common replace-one-table case --
     # the per-table Reload, and "Exclude column & reload", which FORCE a replace for that

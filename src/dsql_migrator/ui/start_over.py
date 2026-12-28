@@ -95,6 +95,7 @@ def _open_start_over_dialog(
     cdc_stack_names: Optional[Sequence[str]] = None,
     cdc_teardown_in_flight: bool = False,
     cdc_op_in_flight: Optional[str] = None,
+    running_jobs: Sequence[str] = (),
 ) -> None:
     """Type-to-confirm dialog that clears the session and returns to Connect.
 
@@ -112,6 +113,9 @@ def _open_start_over_dialog(
     ``cdc_op_in_flight`` (``"infra"``/``"start"``) instead only WARNS: a deploy/start
     is re-discoverable and shorter, so resetting stays allowed but the dialog notes
     the job keeps running in the background (no silent orphaning, no trapping).
+
+    ``running_jobs`` names the session's running ``"full_load"`` (the reset stops it) and
+    ``"schema_apply"`` (it cannot be stopped, so it finishes in the background).
     """
     with ui.dialog() as dialog, ui.card().classes("gap-2").style("min-width: 520px"):  # type: ignore[attr-defined]
         ui.label("Start over — reset this session").classes(  # type: ignore[attr-defined]
@@ -151,9 +155,32 @@ def _open_start_over_dialog(
         ui.label(  # type: ignore[attr-defined]
             "This clears your connections, migration plan, workflow progress, table "
             "selections and saved session state, returning you to a fresh Connect "
-            "screen, and cancels a running evaluation. It does NOT change or delete any "
-            "AWS resource (your DSQL cluster and migrated data are untouched)."
+            "screen, and stops a running evaluation, Full Load or validation. It does NOT "
+            "delete any AWS resource, and the data already in Aurora DSQL stays."
         ).classes("text-sm text-gray-700")
+        if "full_load" in running_jobs:
+            render_notice(
+                ui,
+                tone="warning",
+                header="A Full Load is still running",
+                body=(
+                    "Start over stops it. The batches it is writing now finish first, and "
+                    "the rows already written stay in Aurora DSQL. To load those tables "
+                    "again from the beginning, choose 'Drop & reload' in the Start Full "
+                    "Load dialog."
+                ),
+            )
+        if "schema_apply" in running_jobs:
+            render_notice(
+                ui,
+                tone="warning",
+                header="A schema apply is still running",
+                body=(
+                    "It cannot be stopped: it goes on creating the remaining objects on "
+                    "Aurora DSQL in the background after the reset. Wait for it to finish "
+                    "before you start over if you want to see its result."
+                ),
+            )
         # A non-teardown CDC job (Deploy infra / Start CDC) is still running. Unlike a
         # stop/delete (hard-blocked above), a deploy/start is re-discoverable and must
         # not trap a user escaping a stuck run -- so warn, don't block: reset is still

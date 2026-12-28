@@ -14,6 +14,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+import pytest
+
 from dsql_migrator.core.cdc import ConnectorState
 from dsql_migrator.core.msk_connect_controller import (
     _DLQ_INITIAL_LOOKBACK_SECONDS,
@@ -450,16 +452,21 @@ def _lag_responses(
     }
 
 
+def _ms(got) -> "dict[str, int]":
+    return {table: point.ms for table, point in got.items()}
+
+
 def test_replication_lag_by_table_takes_most_recent_ms() -> None:
     # Stat=Maximum, ScanBy=TimestampDescending -> Values[0] is the newest minute's
-    # worst lag (current lag), rounded to int ms. Idle table (no datapoint) -> absent.
+    # worst lag (current lag), rounded to int ms. A table with no datapoint -> absent.
     client = _FakeClient(_lag_responses(
         ["ecommerce_demo.orders", "ecommerce_demo.customers"],
         {"ecommerce_demo.orders": [8500.0, 12000.0], "ecommerce_demo.customers": []},
     ))
     got = _controller(client).replication_lag_by_table(
         "stk", ["ecommerce_demo.orders", "ecommerce_demo.customers"])
-    assert got == {"ecommerce_demo.orders": 8500}  # newest value; customers idle -> absent
+    assert _ms(got) == {"ecommerce_demo.orders": 8500}  # newest value; customers absent
+    assert got["ecommerce_demo.orders"].is_fresh(datetime.now(timezone.utc))
     assert [c[0] for c in client.calls] == ["list_metrics", "get_metric_data"]
     lm = [c for c in client.calls if c[0] == "list_metrics"][0][1]
     assert lm["MetricName"] == "ReplicationLagMs"
@@ -468,26 +475,42 @@ def test_replication_lag_by_table_takes_most_recent_ms() -> None:
 def test_replication_lag_by_table_suffix_match_single_db() -> None:
     # Single-db bare name resolves to the sink's schema-qualified Table dimension.
     client = _FakeClient(_lag_responses(["ecommerce_demo.orders"], {"orders": [3200.0]}))
-    assert _controller(client).replication_lag_by_table("stk", ["orders"]) == {"orders": 3200}
+    got = _controller(client).replication_lag_by_table("stk", ["orders"])
+    assert _ms(got) == {"orders": 3200}
 
 
-def test_replication_lag_by_table_ignores_stale_datapoint() -> None:
-    # ReplicationLagMs is event-driven: after the source is quiesced the pipeline
-    # drains and stops emitting, so the newest datapoint left in the window is the
-    # last applied event's lag (stale). A datapoint older than the freshness cutoff
-    # must be treated as absent -> the table reads as caught up (lag drops), not
-    # frozen at the last value. Same values as the "most recent" test, but aged out.
+def test_replication_lag_by_table_returns_a_stale_datapoint_with_its_time() -> None:
+    # ReplicationLagMs is event-driven: a drained pipeline and a sink that stopped applying
+    # both go quiet, so the newest datapoint left in the window is the last applied event's
+    # lag. It is returned WITH its time, so the caller neither freezes it as the current lag
+    # nor reads the silence as "caught up".
     client = _FakeClient(_lag_responses(
         ["ecommerce_demo.orders"], {"ecommerce_demo.orders": [8500.0, 12000.0]},
         age_seconds=600,  # newest datapoint is 10 min old -> past the 3-min cutoff
     ))
+    now = datetime.now(timezone.utc)
+    point = _controller(client).replication_lag_by_table(
+        "stk", ["ecommerce_demo.orders"])["ecommerce_demo.orders"]
+    assert point.ms == 8500 and not point.is_fresh(now)
+    assert 595 <= (now - point.at).total_seconds() <= 660
+
+
+@pytest.mark.parametrize("call", ["list_metrics", "get_metric_data"])
+def test_replication_lag_by_table_is_none_when_the_read_failed(call: str) -> None:
+    # None is not {}: an unreadable metric must not look like "the sink applied nothing".
+    client = _FakeClient(
+        _lag_responses(["ecommerce_demo.orders"], {"ecommerce_demo.orders": [1.0]}),
+        raise_on=call,
+    )
     assert _controller(client).replication_lag_by_table(
-        "stk", ["ecommerce_demo.orders"]) == {}  # stale -> caught up (absent)
+        "stk", ["ecommerce_demo.orders"]) is None
 
 
-def test_replication_lag_by_table_empty_on_error() -> None:
-    assert _controller(_FakeClient({}, raise_on="list_metrics")).replication_lag_by_table(
-        "stk", ["orders"]) == {}
+def test_replication_lag_by_table_is_none_when_cloudwatch_refuses_a_query() -> None:
+    responses = _lag_responses(["ecommerce_demo.orders"], {"ecommerce_demo.orders": []})
+    responses["get_metric_data"]["MetricDataResults"][0]["StatusCode"] = "Forbidden"
+    assert _controller(_FakeClient(responses)).replication_lag_by_table(
+        "stk", ["ecommerce_demo.orders"]) is None
 
 
 def test_replication_lag_by_table_no_call_without_stack_or_tables() -> None:
@@ -502,8 +525,7 @@ def test_replication_lag_by_table_batches_over_500_query_cap() -> None:
     # table, so >500 tables would exceed it in a single call -> raise -> blanket except
     # blanks the WHOLE lag surface (every table). The queries must be split into
     # <=500-query batches and merged by id so a large table set scales instead of
-    # failing (mirrors applied_ops_by_table). echo -> 1 ms per query, no Timestamps ->
-    # kept (the freshness cutoff only drops datapoints that HAVE a stale timestamp).
+    # failing (mirrors applied_ops_by_table). echo -> 1 ms per query, no Timestamps.
     tables = [f"cdc.t{i}" for i in range(600)]  # 600 tables -> 600 queries
     client = _FakeClient(
         {
@@ -515,7 +537,7 @@ def test_replication_lag_by_table_batches_over_500_query_cap() -> None:
     )
     got = _controller(client).replication_lag_by_table("stk", tables)
     assert len(got) == 600  # every table surfaced; none dropped by an over-cap failure
-    assert got["cdc.t0"] == 1
+    assert got["cdc.t0"].ms == 1
     gmd_calls = [c for c in client.calls if c[0] == "get_metric_data"]
     assert len(gmd_calls) == 2  # ceil(600 / 500) = 2 batches
     assert all(len(c[1]["MetricDataQueries"]) <= 500 for c in gmd_calls)  # cap respected

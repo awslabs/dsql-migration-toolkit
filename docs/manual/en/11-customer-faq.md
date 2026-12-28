@@ -541,7 +541,8 @@ For a CDC migration:
 
 1. Let CDC catch up.
 2. Stop writes on the source.
-3. Wait until Stream lag shows `caught up`, and at least 5 minutes after the last write.
+3. Wait at least 5 minutes after the last write. Then refresh the counts, and check that no
+   table is behind and that the sink has not stalled.
 4. Run Validation again with **Row count + checksum**. Continue only on a match. Equal row counts do
    not show an update that never arrived.
 5. Apply the foreign keys, and create the triggers and routines your application needs.
@@ -768,6 +769,10 @@ Then continue with step 2 above.
 
 Choose **Start over (top right)**. It clears the session: the connections, the plan and the
 progress. It deletes AWS resources only if you choose that in its dialog.
+
+Start over also stops a running evaluation, Full Load or validation. A stopped Full Load
+finishes the batches it is writing. The rows already written stay in Aurora DSQL. A running
+schema apply cannot be stopped, so it finishes in the background.
 
 Two cases need one more action:
 

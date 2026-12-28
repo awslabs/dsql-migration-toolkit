@@ -100,6 +100,7 @@ from dsql_migrator.core.job_manager import (
     JobHandle,
     JobManager,
     JobNotFoundError,
+    job_is_live,
 )
 from dsql_migrator.core.target_connection import DsqlConnector
 from dsql_migrator.core.target_introspector import (
@@ -312,12 +313,19 @@ from dsql_migrator.ui.data_migration._models import (
 # ``dm._log_cdc_event`` still reaches them), and ``_cdc_ui`` imports it from ``_cdc_log``
 # too -- no longer back from this package, which is what breaks the cycle (dmshared-05).
 from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
+from dsql_migrator.ui.data_migration._cdc_live_writers import (
+    cdc_writer,
+    cdc_writers_refusal,
+    render_writing_banner,
+)
+from dsql_migrator.ui.data_migration._cdc_source_check import split_attachable_by_source
 # CDC status / controller / deploy-formatting logic (NiceGUI-free): the render code
 # below resolves the pure helpers/constants it consumes, and the ``dm.<name>`` readers
 # the rest.
 from dsql_migrator.ui.data_migration._cdc_status import (
     _current_job,
     adopt_deployed_exclusions_if_safe,
+    adopt_stack_tables_if_safe,
     _CDC_STAGE_ETA_SECONDS,
     _format_eta_hint,
     _ascii_log,
@@ -329,6 +337,7 @@ from dsql_migrator.ui.data_migration._cdc_status import (
     is_stack_teardown_status,
     split_cleanup_by_progress,
     cdc_attach_scope_mismatch,
+    cdc_attach_scope_tables,
     split_attachable_stacks,
     _ensure_cdc_controller,
     cdc_discovery_fingerprint,
@@ -507,10 +516,13 @@ def build_data_migration_screen(
             names = set(_captured_names)
         else:
             selection = migration_state.selection
-            if selection is not None and selection.selected_tables:
+            names = set(getattr(migration_state, "cdc_reconciled_table_names", None) or ())
+            # A selection taken from the stack holds only the tables the inventory has: the
+            # stack's own list still names one dropped at the source.
+            if selection is not None and selection.selected_tables and not (
+                names and getattr(migration_state, "selection_cdc_stack", None)
+            ):
                 names = set(selection.selected_tables)
-            else:
-                names = set(getattr(migration_state, "cdc_reconciled_table_names", None) or ())
         try:
             captured = _cdc_tables_for_config(migration_state, inventory, watermark)
         except Exception:  # noqa: BLE001 - a selected table left the inventory
@@ -752,7 +764,29 @@ def build_data_migration_screen(
         result = eval_state.result
         return getattr(result, "assessment", None) if result is not None else None
 
+    def _refuse_second_load() -> bool:
+        """Toast and return True while this session's Full Load is still live.
+
+        A double-click on the dialog's button, or a second tab, submitted a second load over
+        the same tables: it dropped tables the first one was filling, and Stop Full Load
+        reached only the newer job. Checked before a start consumes or changes anything; a
+        toast, because an error would read as the running load having failed. The stale
+        dialog's confirmed replace set goes with it, or the next run would take it."""
+        if not job_is_live(job_manager, migration_state.job_id):
+            return False
+        migration_state.clear_exclusion_forced_replace()
+        ui.notify(
+            "A Full Load is already running, so no second one was started. Wait for it to "
+            "finish, or stop it first with Stop Full Load.",
+            type="warning",
+            position="top",
+            multi_line=True,
+        )
+        return True
+
     def runner() -> None:
+        if _refuse_second_load():
+            return
         inventory = _inventory()
         if inventory is None:
             migration_state.set_error(
@@ -993,8 +1027,10 @@ def build_data_migration_screen(
                 inputs=inputs,
                 # G25: the same gate, re-read on the job thread before the run seeds a chunk
                 # or captures its watermark -- the CDC state can change after the check
-                # above (its probe runs off the event loop).
-                start_point_refusal=lambda: new_start_point_refusal(migration_state, _engine),
+                # above (its probe runs off the event loop). And the pipelines another
+                # session runs on these tables: one can start while the dialog is open.
+                start_point_refusal=lambda: new_start_point_refusal(migration_state, _engine)
+                or cdc_writers_refusal(session, migration_state, names),
                 carried_index_pending=carried_index_pending,
                 prior_index_builds=prior_index_builds,
             )
@@ -2092,6 +2128,8 @@ def build_data_migration_screen(
                 # source value), since it re-seeds exactly those chunks. ``index_only``
                 # (P4a, Retry unfinished tables): loaded tables among them that only get
                 # their secondary indexes -- never reloaded, never dropped.
+                if _refuse_second_load():
+                    return
                 _restore_block = cutover_restore_block_reason(migration_state)
                 if _restore_block:
                     ui.notify(_restore_block, type="warning", position="top")
@@ -2353,6 +2391,11 @@ def build_data_migration_screen(
                         ),
                         index_only=sorted(_index_only),
                         prior_index_builds=prior_index_builds,
+                        # The Start dialog's check again, and the only one of the
+                        # exclusion popup's Change & reload.
+                        refusal_for=lambda asked: cdc_writers_refusal(
+                            session, migration_state, asked
+                        ),
                     )
 
                 reset_stale_manual_start_point(
@@ -2734,6 +2777,16 @@ def build_data_migration_screen(
                                 status=ActivityStatus.INFO,
                                 detail=_adopted,
                             )
+                        # Its tables too, in a session that chose none.
+                        _tables_adopted = adopt_stack_tables_if_safe(
+                            migration_state, session, inventory
+                        )
+                        if _tables_adopted:
+                            _log_cdc_event(
+                                "table set adopted",
+                                status=ActivityStatus.INFO,
+                                detail=_tables_adopted,
+                            )
                         # Prefill the CDC VpcId from the source DB's own DBSubnetGroup.
                         # Runs HERE, off the event loop, because render must not block on a
                         # control-plane round-trip (one asyncio loop serves every browser
@@ -2752,7 +2805,7 @@ def build_data_migration_screen(
                         # A real change (first probe reporting, a new stack found, a
                         # connector appearing/going away) still refreshes, so the
                         # duplicate-MSK adopt guard shows up as soon as it is known.
-                        if _adopted or _vpc_derived or (
+                        if _adopted or _vpc_derived or _tables_adopted or (
                             cdc_discovery_fingerprint(migration_state) != _before
                         ):
                             refresh()
@@ -4504,9 +4557,9 @@ def full_load_run_guard_reason(
                 "wasn't lost, but the results aren't kept across an app restart."
             )
         return "Run the prerequisite checks first (Prerequisites tab)."
-    # A report can outlive the selection it covered: nothing clears it, and (since the lock
-    # only holds once inputs are committed) the picker is editable while the checks are just
-    # a preview. Block on tables ADDED since -- they never saw TARGET_SCHEMA_READY, and
+    # A report can outlive the selection it covered: a tick does not clear it, and (since the
+    # lock only holds once inputs are committed) the picker is editable while the checks are
+    # just a preview. Block on tables ADDED since -- they never saw TARGET_SCHEMA_READY, and
     # run_full_load raises FullLoadIncompleteError on any per-table failure, so one unchecked
     # table fails the whole job. Removing tables is NOT a gap: the report is then a superset,
     # so everything still selected was checked and passed.
@@ -5092,6 +5145,12 @@ def _render_cdc_existing_infra_banner(
                 ),
             )
 
+    # A pipeline that reads another source is not offered: Attach would take its changes for
+    # this migration's.
+    attachable, _withheld = split_attachable_by_source(
+        ui, migration_state, session, attachable, refresh
+    )
+
     # Withhold attach for a pipeline that does not cover THIS session's tables. Attaching
     # promotes Data Migration to DONE and unlocks Validation, so attaching a stack that
     # streams a different table set would report the migration complete while every table
@@ -5099,7 +5158,7 @@ def _render_cdc_existing_infra_banner(
     # watermark, and letting the operator proceed to cut over on that. Scope is checked
     # against the loaded/selected set; an unknown set on either side does not block (see
     # cdc_attach_scope_mismatch).
-    loaded_tables = list(migration_state.selection.selected_tables)
+    loaded_tables = cdc_attach_scope_tables(migration_state)
     tables_by_stack = getattr(migration_state, "cdc_other_stack_tables", None) or {}
     in_scope: "list[tuple[str, str]]" = []
     out_of_scope: "list[tuple[str, str, list[str]]]" = []
@@ -5111,6 +5170,28 @@ def _render_cdc_existing_infra_banner(
             out_of_scope.append((name, status, missing))
         else:
             in_scope.append((name, status))
+
+    # A pipeline that writes to the selected tables now blocks their Full Load (the check at
+    # the Start click), so say it before the operator gets there.
+    if "full_load" in substeps_for_type(migration_state.migration_type):
+        selected = exclusion_scope(migration_state)
+        if selected is None:
+            selected = [t.name for t in getattr(inventory, "tables", None) or ()]
+        for name in sorted(getattr(migration_state, "cdc_other_stack_writers", None) or ()):
+            written = {str(t).lower() for t in tables_by_stack.get(name, ())}
+            shared = [t for t in selected if t.lower() in written]
+            if shared:
+                render_writing_banner(
+                    ui, migration_state,
+                    cdc_writer(
+                        session, migration_state, name, shared,
+                        streamed=tables_by_stack.get(name, ()),
+                        source=(
+                            getattr(migration_state, "cdc_other_stack_sources", None) or {}
+                        ).get(name),
+                    ),
+                    attachable=name in {n for n, _status in in_scope},
+                )
 
     if out_of_scope:
         for name, status, missing in out_of_scope:

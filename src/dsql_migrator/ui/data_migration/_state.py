@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import threading
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.cdc import (
@@ -35,8 +35,10 @@ from dsql_migrator.core.models import (
     LoadStatusView,
     MigrationMode,
     PrerequisiteReport,
+    StepStatus,
     TableSelection,
 )
+from dsql_migrator.core.msk_connect_controller import LagPoint
 
 from dsql_migrator.ui.data_migration._models import MigrationType
 
@@ -82,6 +84,9 @@ class DataMigrationState:
         # the picker shows the pre-selected default (all generated-DDL tables);
         # once touched, an explicit empty selection means "no tables selected".
         self.selection_touched: bool = False
+        # The cdc-stack the selection above was taken from (a session with no history that
+        # found it streaming, :meth:`adopt_stack_selection`); None = the operator's own.
+        self.selection_cdc_stack: Optional[str] = None
         # Whether the user has accepted permanently-quarantined rows (e.g. values
         # over DSQL's ~1 MiB per-value limit) so a quarantine-only incomplete Full
         # Load no longer blocks CDC. Set explicitly via "Accept quarantined rows";
@@ -595,10 +600,14 @@ class DataMigrationState:
         # Per-table end-to-end replication lag (milliseconds) from the sink's
         # ``ReplicationLagMs`` CloudWatch metric (apply time minus source commit time).
         # Refreshed every CDC poll; drives the time-based "Stream lag" column (a far
-        # more accurate signal than the MAX(pk) leading-edge fallback). name -> ms;
-        # empty/absent when the metric is unavailable (older plugin) or the table is
-        # idle/caught up.
+        # more accurate signal than the MAX(pk) leading-edge fallback). name -> ms; a table
+        # with no CURRENT reading is absent (nothing applied lately, an older plugin, or a
+        # failed read), so absence never means "caught up".
         self.cdc_replication_lag_by_table: dict[str, int] = {}
+        # The newest datapoint of each table with its time, kept once it is no longer
+        # current, and whether the latest read failed (see record_cdc_lag_read).
+        self.cdc_lag_last: dict[str, LagPoint] = {}
+        self.cdc_lag_read_failed: bool = False
         # PostgreSQL CDC only: the source logical replication slot's WAL-retention health
         # (a cdc_postgres.SlotHealth), refreshed when the source is read for the
         # consistency view. Drives the WAL-pressure warning panel; None when unknown or
@@ -727,6 +736,14 @@ class DataMigrationState:
         # Migration to DONE, so a mismatched pipeline would report the migration complete
         # while the loaded tables had no CDC. Missing/empty == unknown (does not block).
         self.cdc_other_stack_tables: dict[str, list[str]] = {}
+        # The source database this session's stack reads, and each attach candidate's (a
+        # ``_cdc_source_check.CdcSource``; None / missing == unknown, which never blocks), and
+        # the (stack, its host, the session's host) the operator confirmed as one database.
+        self.cdc_deployed_source: Optional[tuple] = None
+        self.cdc_other_stack_sources: "dict[str, tuple]" = {}
+        # The attach candidates that write to this session's target cluster now.
+        self.cdc_other_stack_writers: "frozenset[str]" = frozenset()
+        self.cdc_confirmed_source_hosts: "frozenset[tuple]" = frozenset()
         # Monotonic timestamp of the last render-time CDC discovery (describe +
         # list connectors); throttles those AWS reads across rapid re-renders.
         # Reset to None here so a Start-over (reset_in_place re-runs __init__)
@@ -880,6 +897,7 @@ class DataMigrationState:
                 after += [n for n in dict.fromkeys(keep_selected or ()) if n not in listed]
                 self.selection = TableSelection(selected_tables=after)
                 self.selection_touched = True
+                self.selection_cdc_stack = None
                 self._clear_fk_result_on_scope_change(before, after)
             self._rule_excluded_tables = set(resolution.rule_excluded_after)
             self._rule_reticked_tables = set()
@@ -1305,6 +1323,22 @@ class DataMigrationState:
         with self._lock:
             self.cdc_activity = activity
 
+    def clear_sink_stall(self, proven_from: datetime) -> bool:
+        """End an unresolved sink stall that a comparison started at ``proven_from`` proves
+        over; ``False`` when none is open or it went quiet later than that."""
+        with self._lock:
+            activity = self.cdc_activity
+            if activity is None or not activity.sink_stall_unresolved:
+                return False
+            quiet_at = activity.sink_stall_quiet_at
+            if quiet_at is None or proven_from <= quiet_at:
+                return False
+            self.cdc_activity = replace(
+                activity, sink_stalled_at=None, sink_stall_quiet_at=None,
+                sink_diverged_for=timedelta(0),
+            )
+            return True
+
     def set_cdc_deploy_job_id(
         self, job_id: Optional[str], *, kind: Optional[str] = None
     ) -> None:
@@ -1314,11 +1348,14 @@ class DataMigrationState:
         progress UI can label the right stage set; cleared with the job id. A deploy
         (``"infra"``) or Start (``"start"``) job targets ``cdc_stack_name`` and takes that
         stack out of the finished-teardown notice (see
-        :meth:`_drop_redeployed_teardown_done_locked`).
+        :meth:`_drop_redeployed_teardown_done_locked`). A Start, Stop or Delete ends the
+        connectors the throughput summary describes, and with them a sink stall it holds.
         """
         with self._lock:
             self.cdc_deploy_job_id = job_id
             self.cdc_action_kind = kind if job_id is not None else None
+            if job_id is not None and kind in ("start", "stop", "delete"):
+                self.cdc_activity = None
             if job_id is not None and kind in ("infra", "start") and self.cdc_stack_name:
                 self._cdc_redeployed_stacks.add(self.cdc_stack_name)
                 self._drop_redeployed_teardown_done_locked()
@@ -1505,6 +1542,7 @@ class DataMigrationState:
                 self.cdc_deployed_snapshot_mode = None
                 self.cdc_deployed_gtid_mode = None
                 self.cdc_deployed_plugin_version = None
+                self.cdc_deployed_source = None
                 self.cdc_history_missing = False
                 # ...and so does the start offset a Start offered its seeder (G26 repair): that
                 # stack's offset must not refuse a seed on this one (Start's earlier-offer
@@ -1513,6 +1551,12 @@ class DataMigrationState:
                 self.cdc_offered_seed = None
                 # ...and so does why its connectors stopped (names embed the stack name).
                 self._clear_cdc_connector_diagnoses_locked(None)
+                # ...and so does a table set taken from it: the operator chose none. (Not on
+                # a restore, which sets the marker first and then this same name.)
+                if self.selection_cdc_stack not in (None, candidate):
+                    if self.job_id is None:
+                        self._drop_stack_selection_locked()
+                    self.selection_cdc_stack = None
             self.cdc_stack_name = candidate
         return True
 
@@ -1532,8 +1576,35 @@ class DataMigrationState:
                 self.cdc_deployed_snapshot_mode = None
                 self.cdc_deployed_gtid_mode = None
                 self.cdc_deployed_plugin_version = None
+                self.cdc_deployed_source = None
                 self.cdc_history_missing = False
                 self._clear_cdc_connector_diagnoses_locked(None)
+                # ...and no table set taken from it: a stack that was only found stopped must
+                # not narrow the next migration. Kept once Data Migration is done: that
+                # pipeline moved these tables, and Validation and Cut over cover them.
+                if (
+                    self.selection_cdc_stack is not None
+                    and self.job_id is None
+                    and not self._data_migration_done()
+                ):
+                    self._drop_stack_selection_locked()
+                    self.selection_cdc_stack = None
+
+    def _drop_stack_selection_locked(self) -> None:
+        """With the lock held: the selection taken from a cdc-stack goes, and with it the
+        prerequisite results that covered it. Kept, they would pass for the default set this
+        session is back on: a load of tables they never saw, and an infrastructure sized for
+        no table, because only a prerequisite run pins that set."""
+        self.selection = TableSelection()
+        self.selection_touched = False
+        if self._prereq_reports:
+            self._prereq_reports.clear()
+            self.active_substep = None  # back to Prerequisites, the next thing to do
+
+    def _data_migration_done(self) -> bool:
+        """Whether the bound session's Data Migration step is done (``False`` unbound)."""
+        workflow = getattr(self._session, "workflow", None)
+        return getattr(workflow, "full_load", None) is StepStatus.DONE
 
     def set_cdc_probe_error(self, message: Optional[str]) -> None:
         """Record why the read-only CDC-state probe failed (or clear it with None).
@@ -1581,6 +1652,26 @@ class DataMigrationState:
                 name: list(tables) for name, tables in (tables_by_stack or {}).items()
             }
 
+    def set_cdc_deployed_source(self, source: Optional[tuple]) -> None:
+        """Cache the source database this session's cdc-stack reads (from its describe)."""
+        with self._lock:
+            self.cdc_deployed_source = source
+
+    def set_cdc_other_stack_sources(self, sources: "dict[str, tuple]") -> None:
+        """Cache the source database each attach candidate reads."""
+        with self._lock:
+            self.cdc_other_stack_sources = dict(sources or {})
+
+    def set_cdc_other_stack_writers(self, names: "Iterable[str]") -> None:
+        """Cache which attach candidates write to this session's target cluster now."""
+        with self._lock:
+            self.cdc_other_stack_writers = frozenset(names or ())
+
+    def confirm_cdc_source_hosts(self, confirmation: tuple) -> None:
+        """Record that the operator said two host names are one database."""
+        with self._lock:
+            self.cdc_confirmed_source_hosts = self.cdc_confirmed_source_hosts | {confirmation}
+
     def adopt_cdc_stack(self, name: str) -> bool:
         """Adopt an existing cdc-stack: point the session at ``name`` and force a
         fresh discovery so the CDC screen re-derives the TRUE live state (running /
@@ -1616,7 +1707,10 @@ class DataMigrationState:
             self.cdc_applied_logged_at = None
             self.cdc_ops_window_start = None
             self.cdc_replication_lag_by_table = {}
+            self.cdc_lag_last = {}
+            self.cdc_lag_read_failed = False
             self.cdc_replication_lag_series = []
+            self.cdc_activity = None
             # Slot health belongs to the previously-targeted stack's slot.
             self.cdc_slot_health = None
             self.cdc_slot_health_at = None
@@ -2508,16 +2602,27 @@ class DataMigrationState:
         with self._lock:
             return self._cdc_dlq_check_running_locked(_time.monotonic())
 
-    def set_cdc_replication_lag_by_table(self, lag_ms: "dict[str, int]") -> None:
-        """Record per-table replication lag in ms (from ``ReplicationLagMs``).
+    def record_cdc_lag_read(
+        self, points: "Optional[dict[str, LagPoint]]", *, now: Optional[datetime] = None
+    ) -> None:
+        """Record one poll's per-table lag read (``ReplicationLagMs``); ``None`` = it failed.
 
-        Time-based end-to-end lag read from CloudWatch on the live poll; drives the
-        "Stream lag" column. Replaces the prior map (empty when the metric is
-        unavailable or every table is idle/caught up).
+        ``cdc_replication_lag_by_table`` keeps only the CURRENT readings
+        (:meth:`LagPoint.is_fresh`), so a failed read leaves none. ``cdc_lag_last`` keeps
+        each table's newest datapoint past the read window: how long ago the sink last
+        applied a change to a quiet table.
         """
+        now = now or datetime.now(timezone.utc)
         with self._lock:
+            self.cdc_lag_read_failed = points is None
+            for table, point in (points or {}).items():
+                last = self.cdc_lag_last.get(table)
+                if last is None or point.at >= last.at:
+                    self.cdc_lag_last[table] = point
             self.cdc_replication_lag_by_table = {
-                str(k): int(v) for k, v in dict(lag_ms or {}).items()
+                table: point.ms
+                for table, point in (points or {}).items()
+                if point.is_fresh(now)
             }
 
     def record_cdc_lag_sample(
@@ -2541,8 +2646,8 @@ class DataMigrationState:
         * the buffer is trimmed to the last ``window_seconds`` and hard-capped at
           ``max_points`` so it stays bounded regardless of how long CDC runs.
 
-        ``current_ms`` is the current max lag in ms, ``0`` when caught up, or ``None``
-        to skip appending (metric unavailable / nothing to plot yet).
+        ``current_ms`` is the current max lag in ms, or ``None`` to append nothing: no
+        table has a current reading, so the line ends there (never a made-up ``0``).
         """
         with self._lock:
             buf = list(self.cdc_replication_lag_series)
@@ -2578,6 +2683,7 @@ class DataMigrationState:
             if bool(new) != bool(self.cdc_connector_running_names):
                 self.cdc_slot_health = None
                 self.cdc_slot_health_at = None
+                self.cdc_activity = None  # the other connectors' rates and stall
             self.cdc_connector_running_names = new
 
     def set_row_counts(
@@ -2756,7 +2862,31 @@ class DataMigrationState:
         with self._lock:
             self.selection = selection
             self.selection_touched = True
+            self.selection_cdc_stack = None
             self._clear_fk_result_on_scope_change(before, selection.selected_tables)
+
+    def adopt_stack_selection(self, stack: str, names: "Sequence[str]") -> bool:
+        """Take ``names``, the tables the cdc-stack ``stack`` streams, as the selection of a
+        session that has none. True when that changed it.
+
+        Without it the empty selection reads as "every table", so Validation and Cut over
+        covered tables this migration does not move. Only while no Full Load ran and the
+        operator chose no table; a set taken from the same stack before is kept in step with
+        it. ``selection_touched`` is set, or a prerequisite run would pin the untouched
+        default (every table on the target) over it."""
+        chosen = list(names)
+        with self._lock:
+            if self.job_id is not None or self.cdc_stack_name != stack or not chosen:
+                return False
+            if self.selection_cdc_stack != stack:
+                if self.selection_touched or self.selection.selected_tables:
+                    return False
+            elif set(chosen) == set(self.selection.selected_tables):
+                return False
+            self.selection = TableSelection(selected_tables=chosen)
+            self.selection_touched = True
+            self.selection_cdc_stack = stack
+            return True
 
     def _fk_scope_before(self) -> "Optional[list[str]]":
         """The effective selection before a change, when a previous foreign-key result
@@ -2821,6 +2951,9 @@ class DataMigrationState:
         before."""
         with self._lock:
             if (tuple(self.selection.selected_tables), bool(self.selection_touched)) != expected:
+                if not self.selection_touched:
+                    # The checked set was dropped during the run (its cdc-stack is gone).
+                    self._prereq_reports.clear()
                 return False
             if (
                 getattr(self, "job_id", None) is not None

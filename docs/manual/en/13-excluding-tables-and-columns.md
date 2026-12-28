@@ -924,8 +924,8 @@ ALTER TABLE "shop"."users" ALTER COLUMN "status" SET DEFAULT ('active'::text)
 **To restore the DEFAULTs**
 
 1. For a CDC migration, stop writes on the source and wait until CDC has drained.
-2. Select "I have frozen source writes, both CDC connectors are RUNNING, and CDC has drained to
-   zero lag". The tool cannot see the lag, so select it only when it is true.
+2. Select "I have frozen source writes, both CDC connectors are RUNNING, and CDC has
+   drained". The tool does not check this for you, so select it only when it is true.
 3. Choose **Restore DEFAULTs**.
 4. Under **Needs your decision**, read the reason for each remaining column. Choose
    **Restore**, or run the statement yourself if there is no button.

@@ -30,7 +30,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, Iterable, Optional, Sequence
+from typing import Callable, Iterable, NamedTuple, Optional, Sequence
 
 from dsql_migrator.core.aws_session import BotoSessionLike, build_session
 from dsql_migrator.core.cdc import CdcConnectorError, ConnectorState, ConnectorStatus
@@ -104,14 +104,27 @@ _GMD_MAX_QUERIES = 500
 # leading-edge check. Read with Stat=Maximum (worst recent lag) over a short window.
 _REPLICATION_LAG_METRIC = "ReplicationLagMs"
 # ReplicationLagMs is EVENT-DRIVEN: the sink emits a datapoint only when it applies
-# an event. When the source is quiesced and the pipeline drains, emission stops -- so
-# the newest datapoint still inside the read window is the LAST applied event's lag,
-# not the current state (nothing is in flight -> caught up). Treat a "current lag"
-# datapoint older than this cutoff as absent, so a drained pipeline reads as caught up
-# (lag drops to 0) instead of freezing at the last value until it ages out of the
-# window. Sized above the metric's 1-min resolution + CloudWatch ingestion delay so an
-# actively-streaming pipeline (which emits every offset-commit) is never falsely idled.
-_LAG_FRESHNESS_SECONDS = 180
+# an event. A drained pipeline and a sink that stopped applying both go quiet, so a
+# newest datapoint older than this is the LAST applied event's lag, not the current one:
+# it proves neither "behind" nor "caught up". Sized above the metric's 1-min resolution +
+# CloudWatch ingestion delay so an actively-streaming pipeline (which emits every
+# offset-commit) is never falsely idled.
+LAG_FRESHNESS_SECONDS = 180
+# ReplicationLagMs is read in buckets of this many seconds; a datapoint's time is its
+# bucket's START.
+LAG_BUCKET_SECONDS = 60
+
+
+class LagPoint(NamedTuple):
+    """One table's newest ``ReplicationLagMs`` datapoint: the lag and its bucket's start."""
+
+    ms: int
+    at: datetime
+
+    def is_fresh(self, now: datetime) -> bool:
+        """Whether it can still stand for the CURRENT lag (:data:`LAG_FRESHNESS_SECONDS`)."""
+        return (now - self.at).total_seconds() <= LAG_FRESHNESS_SECONDS
+
 
 # TTL for the per-(stack, metric) Table-dimension discovery cache. Every CDC poll
 # (~5 s) reads applied-ops (3 metrics) + per-table lag + the lag trend, each of which
@@ -968,7 +981,7 @@ class MskConnectController:
         tables: Sequence[str],
         *,
         window_seconds: int = 15 * 60,
-    ) -> dict[str, int]:
+    ) -> "Optional[dict[str, LagPoint]]":
         """Per-table end-to-end replication lag in **milliseconds**, from the sink's
         ``ReplicationLagMs`` metric (apply-wall-clock minus the event's source commit
         time). Time-based and PK-agnostic — a far more accurate replication-lag signal
@@ -977,22 +990,18 @@ class MskConnectController:
         Discovery + name matching are identical to :meth:`applied_ops_by_table` (the
         sink emits the same schema-qualified ``Table`` dimension). Read with ``Stat=Maximum``
         (worst lag) at 1-minute resolution over the trailing ``window_seconds`` and
-        return the **most recent** minute's value per table (current worst lag). Idle
-        tables (no recent events) have no datapoint and are simply absent — the stream
-        is caught up.
+        return the **most recent** minute per table WITH its time.
 
-        Because the metric is event-driven (a datapoint is emitted only when the sink
-        applies an event), a drained pipeline stops emitting: the newest datapoint left
-        in the window is then the LAST applied event's lag, which is stale, not the
-        current state. So a "most recent" datapoint older than ``_LAG_FRESHNESS_SECONDS``
-        is treated as absent — the table reads as caught up (lag drops) once the source
-        is quiesced, instead of freezing at the last value until it ages out of the
-        window. Best-effort: ``{}`` on any error / no (fresh) datapoint.
+        The metric is event-driven, so the newest datapoint of a quiet table is the LAST
+        applied event's lag, however old: the caller judges it by its time
+        (:meth:`LagPoint.is_fresh`). A table with no datapoint in the window is absent.
+        ``None`` when the read FAILED (an error, or CloudWatch refused a query) -- not the
+        same as an empty result, which means the sink applied nothing.
         """
         names = [t for t in tables if t]
         if not stack or not names:
             return {}
-        result: dict[str, int] = {}
+        result: dict[str, LagPoint] = {}
         try:
             client = self._client("cloudwatch")
             discovered = self._list_metric_dimensions(
@@ -1026,13 +1035,12 @@ class MskConnectController:
                             },
                             # 1-minute worst-lag buckets; the newest bucket is the
                             # current lag. Maximum (not Average) so a lag spike shows.
-                            "Period": 60,
+                            "Period": LAG_BUCKET_SECONDS,
                             "Stat": "Maximum",
                         },
                         "ReturnData": True,
                     }
                 )
-            fresh_cutoff = now.timestamp() - _LAG_FRESHNESS_SECONDS
             # get_metric_data caps at 500 MetricDataQueries/request (one per matched
             # table here), so at >500 tables a single call would exceed the cap and
             # raise -- which the outer except would swallow, blanking the WHOLE lag
@@ -1049,28 +1057,20 @@ class MskConnectController:
                     ScanBy="TimestampDescending",
                 )
                 for item in response.get("MetricDataResults", []):
+                    if item.get("StatusCode") in ("InternalError", "Forbidden"):
+                        return None
                     name = id_map.get(item.get("Id"))
                     values = item.get("Values", [])
                     if name is None or not values:
                         continue
-                    # Drop a stale "current lag": if the newest datapoint predates the
-                    # freshness cutoff, the pipeline has drained (no recent applies) ->
-                    # the table is caught up, so omit it rather than report the frozen
-                    # last-event lag. Timestamps[0] aligns with Values[0]
-                    # (TimestampDescending). When timestamps are absent (defensive /
-                    # older shape), keep the value.
-                    timestamps = item.get("Timestamps") or []
-                    if timestamps:
-                        newest = timestamps[0]
-                        newest_ts = (
-                            newest.timestamp() if hasattr(newest, "timestamp")
-                            else float(newest)
-                        )
-                        if newest_ts < fresh_cutoff:
-                            continue
-                    result[name] = int(round(float(values[0])))
+                    # Timestamps[0] aligns with Values[0] (TimestampDescending). Without
+                    # one (defensive / older shape) the value counts as current.
+                    newest = (item.get("Timestamps") or [now])[0]
+                    if not hasattr(newest, "timestamp"):
+                        newest = datetime.fromtimestamp(float(newest), tz=timezone.utc)
+                    result[name] = LagPoint(int(round(float(values[0]))), newest)
         except Exception:  # noqa: BLE001 - best-effort monitor signal only
-            return {}
+            return None
         return result
 
     def replication_lag_series(

@@ -288,7 +288,7 @@ def _render_prerequisites_panel(
             ui.label(running_text).classes("text-sm text-gray-600")
     if report is None:
         return False
-    # A report can outlive the selection it covered (nothing clears it, and the
+    # A report can outlive the selection it covered (a tick does not clear it, and the
     # picker stays editable until a migration commits). If tables were ADDED since,
     # the verdict below is stale for them -- they were never checked -- and the run
     # guard blocks on exactly this. Surface it here too so the reason sits next to

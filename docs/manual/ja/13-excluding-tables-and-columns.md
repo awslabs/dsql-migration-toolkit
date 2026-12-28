@@ -748,7 +748,7 @@ ALTER TABLE "shop"."users" ALTER COLUMN "status" SET DEFAULT ('active'::text)
 **DEFAULT を復元するには**
 
 1. CDC を使う移行では、ソースへの書き込みを止め、CDC のドレインが終わるまで待ちます。
-2. "I have frozen source writes, both CDC connectors are RUNNING, and CDC has drained to zero lag" にチェックを入れます。ツールはラグを確認できません。本当にそのとおりの状態になってからチェックしてください。
+2. "I have frozen source writes, both CDC connectors are RUNNING, and CDC has drained" にチェックを入れます。この状態になっているかどうかを、ツールは確認しません。本当にそのとおりの状態になってからチェックしてください。
 3. **Restore DEFAULTs** を選択します。
 4. **Needs your decision** に残った列ごとに、理由を読みます。**Restore** を選択するか、ボタンがなければ自分で文を実行します。
 

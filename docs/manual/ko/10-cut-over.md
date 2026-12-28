@@ -71,17 +71,21 @@ Cut over는 애플리케이션이 소스 사용을 멈추고 Aurora DSQL을 쓰�
 
 **CDC를 쓰면서 cut over하려면**
 
-1. **CDC가 따라잡을 때까지 기다립니다.** Data Migration 단계에서 지연(lag)이 0이거나 0에 가까워질 때까지
-   기다립니다.
+1. **CDC가 따라잡을 때까지 기다립니다.** Data Migration 단계에서 **Stream lag**가 몇 초 이내가 될 때까지
+   기다립니다. 새 쓰기가 없는 테이블에는 대신 `no change applied`가 표시됩니다.
 2. **소스의 쓰기를 멈춥니다.** 애플리케이션을 점검 모드나 읽기 전용 모드로 둡니다.
-3. **최종 드레인을 기다립니다.** Stream lag에 `caught up`이 다시 나오고, 소스의 마지막 쓰기 후 최소 5분이 지날
-   때까지 기다립니다. 고유 인덱스와 관련된 변경은 CDC가 그만큼 오래 붙잡고 있을 수 있고, 지연에 나타나기까지
-   1~2분이 걸릴 수 있습니다.
+3. **최종 드레인을 기다립니다.** 소스의 마지막 쓰기 후 최소 5분을 기다립니다. 고유 인덱스와 관련된 변경은 CDC가
+   그만큼 오래 붙잡고 있을 수 있습니다. 그다음 Stream lag에는 `caught up`이나 `no change applied`가
+   표시됩니다. CDC는 변경을 적용하는 동안에만 지연을 보고하기 때문입니다.
+   1. Data Migration 단계에서 **Refresh source/target counts**를 선택합니다.
+   2. 뒤처진 테이블이 없는지 확인합니다. 있으면 기다렸다가 다시 새로 고칩니다.
+   3. **Pipeline health**에 두 커넥터가 모두 실행 중으로 나오고, 싱크가 멈췄다는 표시가 없는지 확인합니다. 멈췄거나
+      멈춘 적이 있다고 나오면 [§4.6](04-cdc-and-dsql-constraints.md#파이프라인-헬스와-change-flow)을 보세요.
 4. **Row count + checksum**으로 **다시 검증합니다.** 일치할 때만 계속합니다. 행 수가 같아도 반영되지 않은
    update는 드러나지 않습니다. 체크섬은 쓰기가 멈춘 동안 양쪽의 모든 행을 읽으므로, 매우 큰 테이블이 있으면 그
    시간을 점검 시간에 포함하세요.
 5. **Aurora DSQL을 준비합니다.** *I have frozen source writes, both CDC connectors are RUNNING, and CDC has
-   drained to zero lag* 확인란이 있으면 먼저 선택하세요. 도구가 대신 확인해 주지 않으므로 실제로 그런지 직접
+   drained* 확인란이 있으면 먼저 선택하세요. 도구가 대신 확인해 주지 않으므로 실제로 그런지 직접
    확인해야 합니다. 그런 다음 **Cut over** 화면에 나온 항목을 모두
    처리합니다([§10.4](#104-애플리케이션을-전환하기-전에-aurora-dsql-준비하기)).
 6. **dsql-fallback-replicator를 쓴다면** **Stop CDC**를 선택한 다음 클론을

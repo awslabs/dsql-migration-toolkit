@@ -44,7 +44,7 @@ from dsql_migrator.core.assessment_strategist import (
     build_general_chat_system,
     source_engine_word,
 )
-from dsql_migrator.core.job_manager import JobManager
+from dsql_migrator.core.job_manager import JobManager, job_is_live
 from dsql_migrator.core.models import MigrationContext, SourceType
 from dsql_migrator.ui.ai_assist import ai_is_usable
 from dsql_migrator.ui.connect import build_connect_page
@@ -838,12 +838,17 @@ def build_page(
         # still reads the old (locked) one, so steps never unlock. Resetting the
         # SAME objects in place keeps every closure pointing at the live, wiped
         # state.
-        # A running evaluation is cancelled (it would keep reading the source for nothing);
-        # its token dies with the reset below, so nothing it returns lands in the session.
-        _eval = EVALUATION_STORE.get(session_id)
-        if _eval is not None and _eval.job_id is not None:
+        # Stop the running evaluation, Full Load and Validation, their ids read before the
+        # resets below drop them: a Full Load no page shows any more would keep writing to
+        # Aurora DSQL with nothing left to stop it. An evaluation's or a Validation's late
+        # result finds its run gone and lands nowhere.
+        for _store in (EVALUATION_STORE, DATA_MIGRATION_STORE, VALIDATION_STORE):
             try:
-                JOB_MANAGER.request_cancel(_eval.job_id)
+                _job_id = getattr(_store.get(session_id), "job_id", None)
+                if not _job_id or not JOB_MANAGER.request_cancel(_job_id):
+                    continue
+                if _store is DATA_MIGRATION_STORE:
+                    _log_full_load_stopped_by_reset()
             except Exception:  # noqa: BLE001 - reset is best-effort
                 pass
         SESSION_STORE.reset_in_place(session_id)
@@ -887,6 +892,17 @@ def build_page(
             "session reset",
             status=ActivityStatus.SUCCESS,
             detail="Start over — session workbench and saved snapshot cleared",
+        )
+
+    def _running_jobs() -> "tuple[str, ...]":
+        """This session's jobs the Start over dialog names, while they run."""
+        return tuple(
+            kind
+            for kind, _store in (
+                ("full_load", DATA_MIGRATION_STORE),
+                ("schema_apply", SCHEMA_CONVERSION_STORE),
+            )
+            if job_is_live(JOB_MANAGER, getattr(_store.get(session_id), "job_id", None))
         )
 
     # Start over's CDC teardown and the cross-view teardown banner: the sidebar's teardown
@@ -970,6 +986,7 @@ def build_page(
         cdc_teardown_done_getter=_cdc_teardown_done,
         cdc_teardown_done_dismiss=_cdc_teardown_done_dismiss,
         cdc_op_in_flight_getter=_cdc_op_in_flight,
+        running_jobs_getter=_running_jobs,
         cdc_probe=_cdc_probe,
         state_bucket_refusals_getter=_state_bucket_refusals,
         on_ai_panel_ready=lambda handle: _ai_panel_holder.__setitem__("handle", handle),
@@ -993,6 +1010,25 @@ def build_page(
                 content=query_playground_content,
             ),
         },
+    )
+
+
+def _log_full_load_stopped_by_reset() -> None:
+    """The durable log's line for a Full Load that Start over stops, as Stop Full Load's."""
+    from dsql_migrator.core.activity_log import (
+        ActivityCategory,
+        ActivityStatus,
+        log_activity,
+    )
+
+    log_activity(
+        ActivityCategory.FULL_LOAD,
+        "stop requested",
+        status=ActivityStatus.INFO,
+        detail=(
+            "Start over stopped the running Full Load -- in-flight batches finish first, "
+            "and every row already written stays in Aurora DSQL"
+        ),
     )
 
 

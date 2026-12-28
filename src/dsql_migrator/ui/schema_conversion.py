@@ -42,6 +42,7 @@ NiceGUI so they can be unit tested directly; only
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import inspect
 import logging
@@ -1744,7 +1745,8 @@ def build_schema_conversion_screen(
     The Generated DDL row's "Export report: HTML / JSON" downloads the conversion report
     of the generated objects (:mod:`dsql_migrator.ui.schema_conversion_report`), built in
     a worker from the DDL Schema Apply and Full Load use; ``data_migration_state`` gives
-    it the column exclusions.
+    it the column exclusions. It also says which cdc-stack this session targets when a REPLACE
+    looks for a CDC pipeline that writes to the tables it drops (it is then refused).
 
     Every REPLACE confirmation (Apply all and Retry failed in REPLACE mode, an object's
     Replace, its Replace / Skip choice) first reads the target's triggers on the tables and
@@ -1778,6 +1780,13 @@ def build_schema_conversion_screen(
     # Recovering needed a browser hard refresh, and nothing told the user to do that.
     # Same shape as ``query_playground.py``'s ``_query_converter`` (click-time resolve,
     # injected instance always wins).
+    from dsql_migrator.ui.data_migration._cdc_live_writers import (
+        CdcWriters,
+        read_cdc_writers,
+        render_writers_unread,
+        writers_route,
+        writers_text,
+    )
     from dsql_migrator.ui.data_migration._models import session_source_type
 
     def _source_type() -> SourceType:
@@ -2309,8 +2318,50 @@ def build_schema_conversion_screen(
             )
             return None
 
+    async def _cdc_writers(tables: Sequence[str]) -> "CdcWriters":
+        """The CDC pipelines that write to ``tables`` now, read off the event loop: another
+        session's too, which this session's own CDC state (``cdc_active_check``) does not
+        know. Nothing without a table, or where the data migration state is not wired."""
+        state = data_migration_state() if data_migration_state is not None else None
+        if state is None or not tables:
+            return CdcWriters()
+        from nicegui import run as _run
+
+        return await _run.io_bound(read_cdc_writers, session, state, list(tables))
+
+    def _render_cdc_writers(writers: "CdcWriters") -> None:
+        """In a dialog: why its REPLACE is refused, or that the pipelines are unknown."""
+        if not writers.found and writers.read_ok:
+            return
+        state = data_migration_state()  # type: ignore[misc]  # wired: something was read
+        if writers.found:
+            render_notice(
+                ui,
+                tone="warning",
+                header=CDC_APPLY_BLOCK_HEADER,
+                body=(
+                    f"{writers_text(writers.found)} {CDC_APPLY_BLOCK_BODY} "
+                    f"{writers_route(state, writers.found)}"
+                ),
+            )
+        else:
+            render_writers_unread(ui, state)
+
+    def _open_cdc_block_dialog(writers: "CdcWriters") -> None:
+        """The REPLACE dialog's place when a CDC pipeline writes to a table it would drop."""
+        with ui.dialog() as dialog, ui.card().classes("gap-2").style("min-width: 360px"):
+            ui.label("REPLACE is blocked").classes("text-lg font-semibold")
+            _render_cdc_writers(writers)
+            with ui.row().classes("justify-end w-full"):
+                ui.button("Close", on_click=dialog.close).props("flat")
+        dialog.open()
+
     def _open_replace_dialog(
-        detail: str, on_confirm: Callable[[], object], definitions: str = ""
+        detail: str,
+        on_confirm: Callable[[], object],
+        definitions: str = "",
+        *,
+        writers: "CdcWriters" = CdcWriters(),
     ) -> None:
         """Open the action-time destructive-REPLACE confirmation dialog.
 
@@ -2322,6 +2373,7 @@ def build_schema_conversion_screen(
         moment it runs, never left armed for an accidental later click.
         ``definitions`` -- the ``CREATE TRIGGER`` of each trigger its ``DROP TABLE``
         takes, which ``detail`` names -- are shown under the warning, to copy.
+        ``writers`` with a pipeline found opens the refusal instead.
         """
         from nicegui import context as _ctx
 
@@ -2333,6 +2385,9 @@ def build_schema_conversion_screen(
         dlg_client = _ctx.client
 
         def _build_dialog() -> None:
+            if writers.found:
+                _open_cdc_block_dialog(writers)
+                return
             with ui.dialog() as dialog, ui.card().classes("gap-2").style(
                 "min-width: 360px"
             ):
@@ -2341,6 +2396,7 @@ def build_schema_conversion_screen(
                 # confirm button below stays color=negative.
                 render_notice(ui, tone="warning", header="This cannot be undone", body=detail)
                 _render_trigger_definitions(ui, definitions)
+                _render_cdc_writers(writers)
                 with ui.row().classes("justify-end gap-2 w-full"):
                     ui.button("Cancel", on_click=dialog.close).props("flat")
 
@@ -2366,6 +2422,7 @@ def build_schema_conversion_screen(
         old_copy: Optional[str] = None,
         triggers: "Optional[Mapping[str, Sequence[TargetTrigger]]]" = _NO_TRIGGERS,
         view_copies: "Optional[Mapping[str, str]]" = None,
+        writers: "CdcWriters" = CdcWriters(),
     ) -> None:
         """Open the action-time REPLACE/SKIP choice dialog for one existing object.
 
@@ -2379,6 +2436,7 @@ def build_schema_conversion_screen(
         ``triggers`` (the target's triggers on its table, None when they could not be
         read) are named as dropped by Replace, with their ``CREATE TRIGGER`` to copy;
         ``view_copies`` are the lower-case copies of a view among what they are on.
+        ``writers`` with a pipeline found disables Replace and says why.
         """
         from nicegui import context as _ctx
 
@@ -2404,6 +2462,7 @@ def build_schema_conversion_screen(
                     + conflict_triggers_sentence(triggers, view_copies=view_copies)
                 ).classes("text-sm text-gray-600")
                 _render_trigger_definitions(ui, _replaced_trigger_definitions(triggers))
+                _render_cdc_writers(writers)
                 with ui.row().classes("justify-end gap-2 w-full"):
                     ui.button("Cancel", on_click=dialog.close).props("flat")
 
@@ -2422,9 +2481,11 @@ def build_schema_conversion_screen(
                     ui.button("Skip", on_click=_do_skip).props(
                         "outline no-caps color=grey-8"
                     )
-                    ui.button("Replace", on_click=_do_replace).props(
+                    replace_btn = ui.button("Replace", on_click=_do_replace).props(
                         "unelevated no-caps color=negative icon=find_replace"
                     )
+                    if writers.found:
+                        replace_btn.disable()
             dialog.open()
 
         with dlg_client:  # type: ignore[attr-defined]
@@ -2574,7 +2635,9 @@ def build_schema_conversion_screen(
 
             async def _open() -> None:
                 try:
-                    found = await _replaced_triggers(tables, views, copies)
+                    found, writers = await asyncio.gather(
+                        _replaced_triggers(tables, views, copies), _cdc_writers(tables)
+                    )
                 finally:
                     _replace_read_busy["value"] = False
                     if progress is not None:
@@ -2590,6 +2653,7 @@ def build_schema_conversion_screen(
                         ),
                         _confirmed,
                         _replaced_trigger_definitions(found),
+                        writers=writers,
                     ),
                 )
 
@@ -3041,10 +3105,13 @@ def build_schema_conversion_screen(
             # target is known not to hold, but for one whose existence is unknown (DROP ... IF
             # EXISTS takes it, and its triggers, if it is there), or whose lower-case copy
             # may be there (the snapshot may be older than it, and the drop looks live).
-            found = (
-                await _replaced_triggers(_tables, _views, _copies)
-                if exists or not existence_known or _copies
-                else {}
+            _read = exists or not existence_known or bool(_copies)
+            found, writers = await asyncio.gather(
+                _replaced_triggers(
+                    _tables if _read else (), _views if _read else (),
+                    _copies if _read else {},
+                ),
+                _cdc_writers(_tables),
             )
             detail = replace_confirmation_message(
                 ([object_name] if exists else [])
@@ -3062,7 +3129,8 @@ def build_schema_conversion_screen(
             _safe_post_await_ui(
                 client,
                 lambda: _open_replace_dialog(
-                    detail, _confirmed, _replaced_trigger_definitions(found)
+                    detail, _confirmed, _replaced_trigger_definitions(found),
+                    writers=writers,
                 ),
             )
             return
@@ -3098,14 +3166,17 @@ def build_schema_conversion_screen(
             _units = _object_units()
             _views = replace_view_names(_units)
             _copies = _view_copies(_views)
-            found = await _replaced_triggers(replace_table_names(_units), _views, _copies)
+            _tables = replace_table_names(_units)
+            found, writers = await asyncio.gather(
+                _replaced_triggers(_tables, _views, _copies), _cdc_writers(_tables)
+            )
             old_copy = _check_old_copy(existence_checker, object_name)
             # Through the client captured before the read: the clicked slot may be gone.
             _safe_post_await_ui(
                 client,
                 lambda: _open_conflict_dialog(
                     object_name, _on_replace, _on_skip, old_copy=old_copy, triggers=found,
-                    view_copies=_copies,
+                    view_copies=_copies, writers=writers,
                 ),
             )
             return

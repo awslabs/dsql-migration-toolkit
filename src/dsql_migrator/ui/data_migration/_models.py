@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import lru_cache
 from typing import Callable, Iterable, Mapping, Optional, Sequence
@@ -38,6 +38,11 @@ from dsql_migrator.core.models import (
     SourceType,
     TableStatusRow,
     Watermark,
+)
+from dsql_migrator.core.msk_connect_controller import (
+    LAG_BUCKET_SECONDS,
+    LAG_FRESHNESS_SECONDS,
+    LagPoint,
 )
 
 # The column-exclusion read-models live in _exclusion_models (dmshared-07); every name it
@@ -1392,7 +1397,7 @@ def format_duration(seconds: float) -> str:
 
 
 def build_lag_chart_option(
-    series: "Sequence[tuple[int, int]]",
+    series: "Sequence[tuple[int, int]]", *, now_epoch: "Optional[int]" = None
 ) -> Optional[dict]:
     """Build the ECharts option for the live "Stream lag" chart from
     ``[(epoch_seconds, lag_ms), ...]``, or ``None`` when there is nothing meaningful
@@ -1400,18 +1405,28 @@ def build_lag_chart_option(
 
     A CloudWatch-style live time series: X is a **time** axis (real timestamps), Y is
     **lag in milliseconds**. Data is ``[[epoch_ms, lag_ms], ...]`` (ECharts' time axis
-    expects epoch milliseconds). Pure / NiceGUI-free so it is unit-testable; the caller
+    expects epoch milliseconds). Where no reading exists for longer than
+    :data:`LAG_FRESHNESS_SECONDS` the line BREAKS, and with ``now_epoch`` the axis runs to
+    now, so a line that ends early shows that the readings stopped (nothing applied, or not
+    readable) -- never as a value. Pure / NiceGUI-free so it is unit-testable; the caller
     updates the chart IN PLACE (``chart.options`` + ``chart.update()``) each poll so
     the line extends without the whole element being recreated (no flicker).
     """
     points = sorted((int(ts), int(ms)) for ts, ms in (series or []))
     if len(points) < 2:
         return None
-    data = [[ts * 1000, ms] for ts, ms in points]  # ECharts time axis: epoch ms
+    data: list[list[Optional[int]]] = []  # ECharts time axis: epoch ms
+    for (ts, ms), before in zip(points, [points[0], *points]):
+        if ts - before[0] > LAG_FRESHNESS_SECONDS:
+            data.append([before[0] * 1000 + 1, None])  # null = a gap, not joined up
+        data.append([ts * 1000, ms])
+    x_axis: dict = {"type": "time"}
+    if now_epoch is not None:
+        x_axis["max"] = max(int(now_epoch), points[-1][0]) * 1000
     return {
         "tooltip": {"trigger": "axis"},
         "grid": {"left": 64, "right": 16, "top": 24, "bottom": 28},
-        "xAxis": {"type": "time"},
+        "xAxis": x_axis,
         "yAxis": {"type": "value", "name": "lag (ms)", "min": 0, "minInterval": 1},
         "series": [
             {
@@ -1574,9 +1589,16 @@ class MigrationTableStatus:
     # End-to-end replication lag in milliseconds from the sink's ``ReplicationLagMs``
     # CloudWatch metric (apply time minus the event's source commit time). Time-based
     # and PK-agnostic -- the accurate "Stream lag" signal, preferred over the MAX(pk)
-    # leading-edge (``pk_gap``) fallback. ``None`` when unavailable (older plugin) or
-    # the table is idle/caught up (no recent datapoint).
+    # leading-edge (``pk_gap``) fallback. ``None`` when there is no CURRENT reading: the
+    # sink applied nothing lately, the read failed, or an older plugin.
     replication_lag_ms: Optional[int] = None
+    # The newest lag datapoint however old: when the sink last applied a change here.
+    last_lag: Optional[LagPoint] = None
+    # False when the row counts and PK marks were read before that change, so they cannot
+    # say whether the table is level NOW.
+    marks_current: bool = True
+    # The lag read failed, or the sink stopped applying: no signal may read as "level".
+    level_unproven: bool = False
 
     @property
     def pk_gap(self) -> Optional[int]:
@@ -1605,9 +1627,13 @@ class MigrationTableStatus:
         with no single integer PK had no leading-edge signal at all.
 
         ``None`` lag means "no recent datapoint", which is how an IDLE or caught-up table
-        looks, so it must NOT be read as behind; the PK gap is consulted in that case. Only
+        looks, so it must NOT be read as behind; the PK gap is consulted in that case, when
+        the marks are newer than the last applied change (:attr:`marks_current`). Only
         a lag at or past :data:`_LAG_BEHIND_MS` counts as behind -- a live stream is always
         a little behind, and calling that a problem would flag every healthy table.
+
+        Never True while :attr:`level_unproven`: a stopped sink and a failed read look the
+        same as a drained stream.
 
         Independent of the row COUNT: True even if rows are missing mid-stream, as
         long as the leading edge has caught up. Lets the UI say "stream caught up, but N
@@ -1615,9 +1641,11 @@ class MigrationTableStatus:
         """
         lag = self.replication_lag_ms
         if lag is not None:
-            return lag < _LAG_BEHIND_MS
-        g = self.pk_gap
-        return None if g is None else g <= 0
+            caught: Optional[bool] = lag < _LAG_BEHIND_MS
+        else:
+            g = self.pk_gap if self.marks_current else None
+            caught = None if g is None else g <= 0
+        return None if caught and self.level_unproven else caught
 
     @property
     def cdc_inserts(self) -> Optional[int]:
@@ -1721,7 +1749,9 @@ class MigrationTableStatus:
           the source, or counts show the target short with no PK signal).
         - ``"gap"`` -- the leading edge HAS caught up, yet rows are missing
           mid-stream -- a real gap to investigate, not mere lag.
-        - ``"unknown"`` -- nothing to judge on yet (no counts and no lag signal).
+        - ``"unknown"`` -- nothing to judge on: no counts and no lag signal, counts older
+          than the last applied change, or (:attr:`level_unproven`) nothing that can tell a
+          drained stream from a stopped one.
 
         Crucially, a source ESTIMATE never produces ``"gap"`` from a small
         difference, and never produces the old ``"ahead"`` verdict at all: a target
@@ -1730,6 +1760,15 @@ class MigrationTableStatus:
         """
         if self.dlq_count:
             return "quarantined"
+        if self.replication_lag_ms is None and not self.marks_current:
+            return "unknown"  # the counts describe the table before its last change
+        verdict = self._counts_and_lag_verdict()
+        if verdict == "consistent" and self.level_unproven:
+            return "unknown"
+        return verdict
+
+    def _counts_and_lag_verdict(self) -> str:
+        """The :attr:`consistency` verdict of the counts and the lag signals alone."""
         caught = self.stream_caught_up
         d = self.delta
 
@@ -1816,6 +1855,9 @@ def build_migration_table_status(
     applied_ops_metric: "Optional[dict[str, dict[str, int]]]" = None,
     replication_lag_ms: "Optional[dict[str, Optional[int]]]" = None,
     source_is_estimate: bool = True,
+    last_lag: "Optional[dict[str, LagPoint]]" = None,
+    counts_fetched_at: Optional[datetime] = None,
+    level_unproven: bool = False,
 ) -> list["MigrationTableStatus"]:
     """Assemble the per-table migration status for ``table_names`` (pure).
 
@@ -1828,7 +1870,10 @@ def build_migration_table_status(
     ``applied_ops_metric`` (per-table ``{"inserts","updates","deletes"}`` counts from
     the sink's ``InsertsApplied`` / ``UpdatesApplied`` / ``DeletesApplied`` CloudWatch
     metrics) drives the scan-free "Changes since Full Load" (I/U/D) figures when
-    present, so those need no ``COUNT(*)`` on either side. NiceGUI-agnostic so it can
+    present, so those need no ``COUNT(*)`` on either side. ``last_lag`` (each table's newest
+    lag datapoint, however old) with ``counts_fetched_at`` decides whether the counts are
+    newer than the last applied change; ``level_unproven`` keeps every table from reading as
+    level while the lag read fails or the sink has stopped. NiceGUI-agnostic so it can
     be unit tested with plain dicts; the UI supplies the live counts from a read-only
     poll.
     """
@@ -1845,6 +1890,7 @@ def build_migration_table_status(
     target_max_pk = target_max_pk or {}
     applied_ops_metric = applied_ops_metric or {}
     replication_lag_ms = replication_lag_ms or {}
+    last_lag = last_lag or {}
 
     out: list[MigrationTableStatus] = []
     for name in table_names:
@@ -1864,6 +1910,7 @@ def build_migration_table_status(
             src, est = expected[name], True
         else:
             src, est = None, False
+        point = last_lag.get(name)
         out.append(
             MigrationTableStatus(
                 table=name,
@@ -1877,6 +1924,14 @@ def build_migration_table_status(
                 target_max_pk=target_max_pk.get(name),
                 cdc_applied_ops=applied_ops_metric.get(name),
                 replication_lag_ms=replication_lag_ms.get(name),
+                last_lag=point,
+                marks_current=(
+                    point is None
+                    or counts_fetched_at is None
+                    or counts_fetched_at
+                    >= point.at + timedelta(seconds=LAG_BUCKET_SECONDS)
+                ),
+                level_unproven=level_unproven,
             )
         )
     return out
@@ -1911,9 +1966,9 @@ def prereq_report_covered_tables(report: Optional[PrerequisiteReport]) -> set[st
     Derived from the report itself rather than tracked as new state: the checker emits one
     ``TABLE_PRIMARY_KEY`` and one ``TARGET_SCHEMA_READY`` result per selected table, each
     carrying that table in ``target`` (``core/prerequisites.py``), so the covered set is
-    already in the object. That matters because the reports are never persisted and nothing
-    clears them -- a report outlives the selection it was run for, and recording the scope
-    separately would add a second thing to keep in sync.
+    already in the object. That matters because the reports are never persisted and a tick
+    does not clear them -- a report outlives the selection it was run for, and recording the
+    scope separately would add a second thing to keep in sync.
 
     Returns an empty set for ``None`` or a report with no per-table results (a mode whose
     checks are all table-independent), which callers must read as "scope unknown", not as
@@ -4612,8 +4667,9 @@ def cdc_prerequisite_block_reason(
 
     ``cdc_checks_already_passed`` excuses an ABSENT report. The reports live in process
     memory only and are deliberately never persisted, so they vanish on an app restart.
-    (Nothing clears them otherwise -- this docstring used to claim the Full Load does,
-    which was never true; the start path only records the gated mode.) Without this the
+    (Otherwise they go only with a selection taken from a cdc-stack -- this docstring used
+    to claim the Full Load clears them, which was never true; the start path only records
+    the gated mode.) Without this the
     gate
     punished the normal Full-load-+-CDC flow: run the CDC prerequisites, let the load
     finish, and "Deploy CDC infrastructure" was blocked telling you to run checks you

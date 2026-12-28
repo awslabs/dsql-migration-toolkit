@@ -206,7 +206,8 @@ def test_run_full_load_records_per_table_progress() -> None:
     migrator = _FakeMigrator(rows_by_table={"orders": 10, "customers": 3})
     job = _run_job(migrator, _tables())
 
-    assert migrator.migrated == ["orders", "customers"]
+    # Two table workers start at the same time, in no fixed order.
+    assert sorted(migrator.migrated) == ["customers", "orders"]
     by_name = {chunk.chunk_id: chunk for chunk in job.chunks}
     assert by_name["orders"].status == "DONE"
     assert by_name["orders"].rows_loaded == 10
@@ -225,7 +226,8 @@ def test_run_full_load_isolates_per_table_failure() -> None:
     by_name = {chunk.chunk_id: chunk for chunk in job.chunks}
     assert by_name["orders"].status == "FAILED"
     assert by_name["customers"].status == "DONE"
-    assert migrator.migrated == ["orders", "customers"]
+    # Two table workers start at the same time, in no fixed order.
+    assert sorted(migrator.migrated) == ["customers", "orders"]
     assert job.error_count == 1
     # Isolation holds (other tables still migrate), but a run that did not load
     # every selected table is reported FAILED -- incomplete target data must
@@ -5530,8 +5532,10 @@ def test_fetch_cdc_status_windows_applied_ops_from_full_load_watermark() -> None
 def test_fetch_cdc_status_reads_replication_lag_when_controller_exposes_reader() -> None:
     # _fetch scopes the ReplicationLagMs read to the migrated table set and _apply
     # stores it on state (drives the time-based "Stream lag" column).
+    from datetime import datetime, timezone
+
     from dsql_migrator.core.cdc import ConnectorState, ConnectorStatus
-    from dsql_migrator.core.msk_connect_controller import ConnectorHealth
+    from dsql_migrator.core.msk_connect_controller import ConnectorHealth, LagPoint
     from dsql_migrator.ui.data_migration import _apply_cdc_status, _fetch_cdc_status
 
     seen: dict = {}
@@ -5540,7 +5544,8 @@ def test_fetch_cdc_status_reads_replication_lag_when_controller_exposes_reader()
         def replication_lag_by_table(self, stack, tables, **_kw):
             seen["stack"] = stack
             seen["tables"] = list(tables)
-            return {"orders": 8500, "customers": 200}
+            now = datetime.now(timezone.utc)
+            return {"orders": LagPoint(8500, now), "customers": LagPoint(200, now)}
 
     state = DataMigrationState()
     state.set_cdc_stack_name("mysql-dsql-cdc-seoul-test")
@@ -5562,13 +5567,16 @@ def test_fetch_cdc_status_reads_replication_lag_when_controller_exposes_reader()
 def test_fetch_cdc_status_records_lag_sample() -> None:
     # _fetch reads the per-table lag + the CloudWatch series; _apply APPENDS one live
     # sample to the rolling buffer (current worst-across-tables lag = the latest point).
+    from datetime import datetime, timezone
+
     from dsql_migrator.core.cdc import ConnectorState, ConnectorStatus
-    from dsql_migrator.core.msk_connect_controller import ConnectorHealth
+    from dsql_migrator.core.msk_connect_controller import ConnectorHealth, LagPoint
     from dsql_migrator.ui.data_migration import _apply_cdc_status, _fetch_cdc_status
 
     class _CtrlWithLag(_FakeCdcController):
         def replication_lag_by_table(self, stack, tables, **_kw):
-            return {"orders": 8000, "customers": 3000}
+            now = datetime.now(timezone.utc)
+            return {"orders": LagPoint(8000, now), "customers": LagPoint(3000, now)}
 
         def replication_lag_series(self, stack, tables, **_kw):
             return [(1000, 5000)]  # ancient seed → trimmed; the live append survives
@@ -9038,10 +9046,11 @@ def test_migration_table_status_consistency_verdicts() -> None:
 def test_the_monitoring_legend_never_turns_a_live_metric_into_a_cutover_verdict() -> None:
     """"caught up" must not be sold as "safe to cut over", and green must not mean done.
 
-    The Stream lag legend said `“caught up” = the target is current (safe to cut over)` --
-    the only place the tool converted a live metric into a go/no-go. It is wrong in one
-    reachable state: a table an initial snapshot has not REACHED yet has no lag datapoint,
-    so it reads "caught up" while none of its changes have arrived. The Consistency legend
+    The Stream lag legend, the column's header tooltip and the chart's tooltip said that
+    “caught up” / a flat zero is "safe to cut over" -- a live metric turned into a go/no-go.
+    It is wrong: a stopped sink reports no lag either, and a table an initial snapshot has
+    not REACHED yet can read "caught up" while none of its changes have arrived. The
+    rendered tooltips are held in tests/test_cdc_lag_and_stall.py. The Consistency legend
     had the matching gap: it explained only that non-green means investigate, never that
     green does not prove the snapshot got here.
 
@@ -13323,11 +13332,14 @@ def test_split_attachable_stacks_excludes_failed_and_deleting() -> None:
         ("mysql-dsql-cdc-rolled", "ROLLBACK_COMPLETE"),
         ("mysql-dsql-cdc-going", "DELETE_IN_PROGRESS"),
         ("mysql-dsql-cdc-updated", "UPDATE_COMPLETE"),
+        # A failed UPDATE was rolled back: the whole stack is as it was before it.
+        ("mysql-dsql-cdc-restored", "UPDATE_ROLLBACK_COMPLETE"),
     ]
     attachable, needs_cleanup = split_attachable_stacks(stacks)
     assert [n for n, _ in attachable] == [
         "mysql-dsql-cdc-good",
         "mysql-dsql-cdc-updated",
+        "mysql-dsql-cdc-restored",
     ]
     assert [n for n, _ in needs_cleanup] == [
         "mysql-dsql-cdc-stack-0727",
@@ -13356,6 +13368,8 @@ def test_stack_status_needs_cleanup_keeps_the_banner_alive() -> None:
     assert stack_status_needs_cleanup("DELETE_FAILED") is True
     assert stack_status_needs_cleanup("ROLLBACK_COMPLETE") is True
     assert stack_status_needs_cleanup("UPDATE_ROLLBACK_FAILED") is True
+    # A Stop whose update CloudFormation rolled back stopped nothing.
+    assert stack_status_needs_cleanup("UPDATE_ROLLBACK_COMPLETE") is True
     # A healthy or absent stack must NOT pin an alarming banner.
     assert stack_status_needs_cleanup("CREATE_COMPLETE") is False
     assert stack_status_needs_cleanup("UPDATE_COMPLETE") is False

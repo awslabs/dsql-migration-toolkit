@@ -229,7 +229,8 @@ When a table may already hold rows, the load adds only the rows whose primary ke
 It never overwrites an existing row, so it cannot replace a newer value that CDC wrote.
 
 It cannot know that CDC deleted a row, and would add that row again. For this reason, no Full
-Load runs while CDC streams, and Start CDC waits for a running Full Load.
+Load runs while CDC streams, and Start CDC waits for a running Full Load. This also applies to a
+pipeline that [another session started](04-cdc-and-dsql-constraints.md#if-another-session-started-cdc).
 
 ### Identity columns
 

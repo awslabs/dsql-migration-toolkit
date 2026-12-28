@@ -67,6 +67,7 @@ from dsql_migrator.core.cdc_catalog_drift import (
     split_qualified,
 )
 from dsql_migrator.ui.cdc_replica_identity_gate import (
+    CDC_CAUGHT_UP_SIGN,
     PROBE_NO_SOURCE,
     PROBE_READ_FAILED,
     PROBE_STATE_FAILED,
@@ -1259,7 +1260,7 @@ def monitor_runbook(migration_type: object) -> str:
     return (
         "To realign a table once the source has its final definition: re-run Step 1 "
         "(Evaluation) — this check then compares with it — and where the Aurora DSQL table "
-        "must change too, let CDC catch up (Stream lag: caught up), Stop CDC, reload the "
+        f"must change too, let CDC catch up ({CDC_CAUGHT_UP_SIGN}), Stop CDC, reload the "
         "table on the Full Load step with 'Drop & reload', then Start CDC. Rename a renamed "
         "column on Aurora DSQL first (Fix target schema… does it) and drop a removed one "
         "there: Drop & reload does not destroy a target column the new definition no longer "
@@ -1280,7 +1281,7 @@ def repair_line(migration_type: object) -> str:
             "no Full Load step to reload from), then re-check it."
         )
     return (
-        "If a table then differs, let CDC catch up (Stream lag: caught up), Stop CDC, reload "
+        f"If a table then differs, let CDC catch up ({CDC_CAUGHT_UP_SIGN}), Stop CDC, reload "
         "it on the Full Load step with 'Drop & reload', then Start CDC and re-check it."
     )
 
@@ -1396,7 +1397,7 @@ def monitor_open_notice(
             )
         else:
             sentences.append(
-                lead + "let CDC catch up (Stream lag: caught up), Stop CDC, re-run Step 1 "
+                lead + f"let CDC catch up ({CDC_CAUGHT_UP_SIGN}), Stop CDC, re-run Step 1 "
                 "(Evaluation), re-apply the table in Schema Conversion with Replace and choose "
                 "the Composite key again, reload it with 'Drop & reload', then Delete CDC "
                 "infrastructure and deploy it again before Start CDC."

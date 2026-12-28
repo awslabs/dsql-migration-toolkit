@@ -450,8 +450,12 @@ def test_the_cut_over_drain_step_waits_out_a_unique_index_hold() -> None:
     ui = _CutoverUi()
     _render_cutover_section(ui, _cutover_summary(), _no_drift(), cdc_in_use=True)
     (step,) = [t for t in ui.texts if t.startswith("Wait for the final drain")]
-    assert "until lag is zero again, and at least 5 minutes after the last source write" in step
+    assert "at least 5 minutes after the last source write" in step
     assert "a change waiting on a unique index is held that long" in step
+    # A condition a drained stream meets: the sink reports lag only while it applies
+    # changes, so "until lag is zero" never came true on a quiet table.
+    assert "Stream lag then shows caught up or no change applied" in step
+    assert "no table is behind" in step and "no stall" in step
 
 
 # --- residuals[3]: Start CDC refusals keep their remedy ----------------------------------------
