@@ -136,9 +136,18 @@ def value_fit_rule(
     return None
 
 
+# The text a PostgreSQL boolean accepts, in lower case without the spaces around it. Aurora DSQL
+# reads what the CDC sink sends by it, so Full Load and the CHECKSUM do too
+# (tests/fixtures/boolean_text_contract.tsv).
+BOOLEAN_TEXT: "dict[str, bool]" = {
+    **dict.fromkeys(("t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"), True),
+    **dict.fromkeys(("f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0"), False),
+}
+
+
 def boolean_value(column_name: str, value: object) -> bool:
-    """``value`` (not None) for a boolean column of Aurora DSQL: exactly 0 or 1, else
-    :class:`ValueConversionError` naming the column, never the value.
+    """``value`` (not None) for a boolean column of Aurora DSQL: exactly 0 or 1, or text of
+    :data:`BOOLEAN_TEXT`, else :class:`ValueConversionError` naming the column, never the value.
 
     A ``TINYINT(1)``'s (1) is display width, not a value constraint, so it can legally hold
     values outside {0, 1}; ``bool(int(value))`` would flatten 2 or -1 to True (and ``int(0.5)``
@@ -146,19 +155,22 @@ def boolean_value(column_name: str, value: object) -> bool:
     guard."""
     if isinstance(value, bool):
         return value
-    if isinstance(value, (int, float, Decimal)):
-        number: object = value
-    else:
+    number: object = value
+    if isinstance(value, str):
+        number = BOOLEAN_TEXT.get(value.strip(" \t\n\r\v\f").lower())
+    elif not isinstance(value, (int, float, Decimal)):
         try:
             number = int(value)  # type: ignore[call-overload]
         except (TypeError, ValueError):
-            # ``from None``: the cause quotes the value.
-            raise ValueConversionError(
-                f"column '{column_name}' maps to DSQL boolean, but the source holds text "
-                "other than 0 or 1 in it. In Schema Conversion, change this column's target "
-                "type back to varchar or text (the converted DDL is editable), re-apply, then "
-                "retry this table. Alternatively, restrict the source values to 0/1."
-            ) from None
+            number = None
+    if number is None:
+        raise ValueConversionError(
+            f"column '{column_name}' maps to DSQL boolean, but the source holds text in it "
+            "that a boolean does not accept (true, false, yes, no, on, off, 1 or 0). In "
+            "Schema Conversion, change this column's target type back to varchar or text (the "
+            "converted DDL is editable), re-apply, then retry this table. Alternatively, "
+            "restrict the source values to those words."
+        )
     if value_fit_rule(number, _BOOLEAN_SPEC) is not None:
         raise ValueConversionError(
             f"column '{column_name}' maps to DSQL boolean, but the source holds "

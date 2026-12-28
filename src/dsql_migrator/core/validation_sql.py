@@ -45,7 +45,11 @@ from dsql_migrator.core.converter import (
 )
 # The character types, and the target kinds a MySQL TIME duration lands in: the Full Load's
 # own sets (it writes the duration there as text).
-from dsql_migrator.core.exporter_mysql import _CHARACTER_TARGET_KINDS, _DURATION_TARGET_KINDS
+from dsql_migrator.core.exporter_mysql import (
+    _CHARACTER_TARGET_KINDS,
+    _DURATION_TARGET_KINDS,
+    BOOLEAN_TEXT,
+)
 from dsql_migrator.core.models import ColumnDef, ForeignKeyDef, SourceType, TableDef
 from dsql_migrator.core.mysql_zero_dates import (
     invalid_sql,
@@ -199,7 +203,7 @@ _TEXT_SOURCE_TYPES = frozenset({
 # The applied types a PostgreSQL character column is read as before it is rendered
 # (text_read_as). uuid, jsonb and numeric have a rendering of their own.
 _PG_TEXT_READ_AS = frozenset({
-    "bytea", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
+    "boolean", "bytea", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
     "smallint", "int", "integer", "bigint", "real", "double precision",
     "inet", "cidr", "macaddr", "macaddr8",
 })
@@ -387,6 +391,8 @@ def _edited_target_kind(column: "ColumnDef", source_is_postgres: bool) -> Option
     * a character column to uuid: without case, dashes and braces, which uuid drops.
     * a PostgreSQL character column to most other types: see :func:`text_read_as`.
     * a BIT or a PostgreSQL number to boolean: 0 / 1 against false / true.
+    * a MySQL character or ENUM column to boolean: the words a boolean accepts. MySQL compares
+      text with 0 as a number, so 'true' was false.
     """
     applied = _type_base(column.target_type)
     source = _source_base(column, source_is_postgres)
@@ -408,6 +414,8 @@ def _edited_target_kind(column: "ColumnDef", source_is_postgres: bool) -> Option
             return "flag" if source in _PG_FLAG_TYPES else None
         if source == "bit":
             return "boolean"
+        if source in _TEXT_SOURCE_TYPES or source.startswith("enum("):
+            return "text_boolean"
     return None
 
 
@@ -438,8 +446,8 @@ def _checksum_kind(column: "ColumnDef", source_is_postgres: bool = False) -> str
     ``"json"`` (always excluded -- no byte-identical cross-engine
     text form), ``"inet"`` (a PostgreSQL inet, rendered through ``::inet::text`` so a text
     target's two spellings of a host address agree), one of :func:`_edited_target_kind`'s
-    (``"text_json"``, ``"text_uuid"``, ``"flag"``, or ``"omitted"``: left out like
-    ``"json"``), or ``"plain"`` (all safe types
+    (``"text_json"``, ``"text_uuid"``, ``"text_boolean"``, ``"flag"``, or ``"omitted"``:
+    left out like ``"json"``), or ``"plain"`` (all safe types
     rendered by the engine's native text cast). Reuses the SAME converter classification
     the Full Load loader used to STORE the value (converter.map_mysql_type / the exporter's
     _target_kind), so the rendered text matches the stored value on the target.
@@ -670,6 +678,19 @@ def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[
         # a source-NULL vs target-TRUE row (both 'true'). Returning NULL for a NULL input
         # routes it through the shared COALESCE(..., '~N') sentinel like every other type.
         return f"CASE WHEN {ident} IS NULL THEN NULL WHEN {ident} = 0 THEN 'false' ELSE 'true' END"
+    if kind == "text_boolean":
+        # Text that is no such word is refused by every write path: it stays itself, so it
+        # matches neither boolean. TRIM takes spaces only: a word stored without the tab or line
+        # break around it is reported as a difference.
+        words = {
+            stored: ", ".join(f"'{word}'" for word, flag in BOOLEAN_TEXT.items() if flag is stored)
+            for stored in (True, False)
+        }
+        return (
+            f"CASE WHEN LOWER(TRIM({ident})) IN ({words[True]}) THEN 'true' "
+            f"WHEN LOWER(TRIM({ident})) IN ({words[False]}) THEN 'false' "
+            f"ELSE CAST({ident} AS CHAR) END"
+        )
     if kind in ("timestamp", "timestamptz"):
         # Fixed 6-digit fraction, no zone -> matches PG to_char(... 'YYYY-MM-DD HH24:MI:SS.US').
         return f"DATE_FORMAT({value}, '%Y-%m-%d %H:%i:%s.%f')"
