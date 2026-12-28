@@ -55,6 +55,7 @@ from dsql_migrator.ui.schema_conversion import (
     TABLE_PREFIX,
     VIEW_PREFIX,
     _render_source_default,
+    IdentityReferences,
     effective_table_notes,
 )
 from dsql_migrator.ui.schema_conversion_apply import (
@@ -414,6 +415,10 @@ def conversion_report_download(
         evaluation_findings=assessment is not None,
     )
 
+    following = IdentityReferences(
+        inventory.tables, edits.get, source_type=source_type
+    ).following()
+
     def table_records() -> "Iterator[cr.TableRecord]":
         # One record at a time: the renderer dumps and counts it, then drops it.
         for name in table_names:
@@ -424,6 +429,8 @@ def conversion_report_download(
             notes = effective_table_notes(
                 table, generated.warnings, edits[name] if stored else None,
                 source_type=source_type, index_names=renames,
+                identity_columns=following.get(name, ()),
+                generated_ddl=generated.target_ddl,
             )
             yield cr.table_record(
                 table,

@@ -51,7 +51,7 @@ import threading
 import functools
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Awaitable, Callable, Mapping, Optional, Protocol, Sequence
+from typing import Awaitable, Callable, Collection, Mapping, Optional, Protocol, Sequence
 
 from dsql_migrator.core.ai_assistant import validate_suggested_sql
 from dsql_migrator.core.assessment_strategist import (
@@ -71,10 +71,13 @@ from dsql_migrator.core.converter import (
     _BIT_HEX_LITERAL_RE,
     _mysql_print_unescape,
     _mysql_source_base,
+    columns_following_identity,
+    default_identity_tables,
     default_primary_key_strategy,
     identity_strategy_applies,
     is_composite_key_placeholder,
     is_name_collision_placeholder,
+    key_references,
     loss_severity,
     parse_target_primary_key,
     pg_view_ddl,
@@ -86,6 +89,7 @@ from dsql_migrator.core.converter import (
 )
 from dsql_migrator.core.sql_text import sql_without_comments, terminated_sql_statement
 from dsql_migrator.core.assessor import kind_label
+from dsql_migrator.core.prerequisites import foreign_key_types_match
 from dsql_migrator.core.source_dialect import dialect_for
 from dsql_migrator.core.source_time_zone import SourceZone, resolve_source_zone
 from dsql_migrator.core.models import (
@@ -182,6 +186,7 @@ from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
     applied_table_conversions,
     applied_view_ddls,
     apply_progress_text,
+    bigint_references_from_ddl,
     apply_unit_digest,
     build_apply_objects,
     build_composite_conversion,
@@ -208,6 +213,7 @@ from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
     replace_confirmation_message,
     run_schema_apply,
     schema_apply_is_complete,
+    script_column_types,
     split_glued_statements,
     split_sql_statements,
     split_target_ddl_fk_sections,
@@ -394,6 +400,11 @@ def generate_previews(
     than the default brings that strategy's notes (:func:`effective_table_notes`).
     """
     previews: list[DdlPreview] = []
+    following = (
+        IdentityReferences(inventory.tables, stored_ddl_of, source_type=source_type).following()
+        if stored_ddl_of is not None
+        else {}
+    )
     for node_id in node_ids:
         if node_id.startswith(TABLE_PREFIX) or node_id.startswith(VIEW_PREFIX):
             preview = preview_for_selection(
@@ -413,6 +424,8 @@ def generate_previews(
                     preview = replace(preview, warnings=tuple(effective_table_notes(
                         table, preview.warnings, stored, source_type=source_type,
                         index_names=result.index_renames.get(table.name),
+                        identity_columns=following.get(table.name, ()),
+                        generated_ddl=preview.target_ddl,
                     )))
             previews.append(preview)
     return previews
@@ -425,6 +438,8 @@ def effective_table_notes(
     *,
     source_type: SourceType = SourceType.MYSQL,
     index_names: "Optional[Mapping[str, str]]" = None,
+    identity_columns: "Collection[str]" = (),
+    generated_ddl: str = "",
 ) -> list[ConversionWarning]:
     """The notes the screen shows for ``table``: ``notes`` (its conversion's) with the
     primary-key strategy's notes swapped for the strategy ``stored`` encodes
@@ -437,9 +452,16 @@ def effective_table_notes(
     that reports a table's notes must use them too: a stored script's own conversion
     (:func:`applied_table_conversions`) copies the DEFAULT conversion's notes, so after a
     Keep source PK pick it still says the key keeps its value generation. Cached like
-    :func:`stored_strategy_notes`; makes no connection."""
+    :func:`stored_strategy_notes`; makes no connection.
+
+    ``identity_columns`` are the table's columns that reference an identity key now
+    (:meth:`IdentityReferences.following`) and ``generated_ddl`` the conversion's DDL: a
+    stored script that creates one as bigint, where the conversion did not, has its note."""
     swap = (
-        stored_strategy_notes(table, stored, source_type=source_type, index_names=index_names)
+        stored_strategy_notes(
+            table, stored, source_type=source_type, index_names=index_names,
+            identity_columns=identity_columns, generated_ddl=generated_ddl,
+        )
         if stored
         else None
     )
@@ -455,9 +477,12 @@ def stored_strategy_notes(
     *,
     source_type: SourceType = SourceType.MYSQL,
     index_names: "Optional[Mapping[str, str]]" = None,
+    identity_columns: "Collection[str]" = (),
+    generated_ddl: str = "",
 ) -> "Optional[tuple[list[ConversionWarning], list[ConversionWarning]]]":
     """``(the default strategy's own notes, the picked one's)`` when ``stored`` is the
-    script the primary-key picker made for a strategy other than the table's default --
+    script the primary-key picker made for a strategy other than the table's default, or
+    with other columns created as bigint for the identity keys they reference --
     ``None`` otherwise (nothing to swap).
 
     The picker stores only the script; the notes came from the whole-inventory default
@@ -472,6 +497,8 @@ def stored_strategy_notes(
     swap = _stored_strategy_notes(
         table.model_dump_json(), stored, source_type,
         tuple(sorted((index_names or {}).items())),
+        bigint_references_from_ddl(table, stored) & frozenset(identity_columns),
+        bigint_references_from_ddl(table, generated_ddl),
     )
     return None if swap is None else (list(swap[0]), list(swap[1]))
 
@@ -486,6 +513,8 @@ def _stored_strategy_notes(
     stored: str,
     source_type: SourceType,
     index_names: "tuple[tuple[str, str], ...]",
+    bigint_columns: "frozenset[str]",
+    generated_bigint_columns: "frozenset[str]",
 ) -> "Optional[tuple[tuple[ConversionWarning, ...], tuple[ConversionWarning, ...]]]":
     table = TableDef.model_validate_json(table_json)
     converter = SchemaConverter(source_type=source_type)
@@ -495,35 +524,117 @@ def _stored_strategy_notes(
     # renders differently today but keys the table the same way) -- by the one reader of
     # it (primary_key_strategy_from_ddl), so the notes and anything that names the
     # strategy agree. None: no strategy applies to the table, or the script declares its
-    # generated key in a form none produces (a uuid, a DEFAULT): there is nothing to swap.
+    # generated key in a form none produces (a uuid, a DEFAULT): there is nothing to swap,
+    # but for a table without a generated key whose columns follow an identity.
     strategy = primary_key_strategy_from_ddl(table, stored)
+    default_strategy = default_primary_key_strategy(
+        table, is_postgres=source_type is SourceType.POSTGRES
+    )
+    if strategy is None and not table.auto_increment_column:
+        strategy = default_strategy
     if strategy is None:
         return None
     if strategy is PrimaryKeyStrategy.COMPOSITE_KEY:
         leading = composite_leading_from_ddl(table, stored)
         assert leading is not None  # what COMPOSITE_KEY was read from
         picked = build_composite_conversion(
-            converter, table, leading, index_names=names, size_checked=False
+            converter, table, leading, index_names=names, size_checked=False,
+            bigint_columns=bigint_columns,
         )
         if is_composite_key_placeholder(picked.target_ddl):
             return None
-    elif strategy is default_primary_key_strategy(
-        table, is_postgres=source_type is SourceType.POSTGRES
-    ):
-        return None
+    elif strategy is default_strategy:
+        if bigint_columns == generated_bigint_columns:
+            return None
+        picked = converter.convert_table(
+            table, index_names=names, bigint_columns=bigint_columns
+        )
     else:
         build = (
             build_identity_conversion
             if strategy is PrimaryKeyStrategy.IDENTITY_WITH_CACHE
             else build_keep_conversion
         )
-        picked = build(converter, table, index_names=names)
-    default = converter.convert_table(table, index_names=names)
+        picked = build(converter, table, index_names=names, bigint_columns=bigint_columns)
+    default = converter.convert_table(
+        table, index_names=names, bigint_columns=generated_bigint_columns
+    )
     removed = tuple(w for w in default.warnings if w not in picked.warnings)
     added = tuple(w for w in picked.warnings if w not in default.warnings)
     if not removed and not added:
         return None
     return removed, added
+
+
+class IdentityReferences:
+    """Which foreign-key columns of a schema are created as bigint because the key they
+    reference, directly or through another such column, is an identity under the stored
+    scripts (``stored_ddl_of``; the conversion's default for a table without one)."""
+
+    def __init__(
+        self,
+        tables: "Sequence[TableDef]",
+        stored_ddl_of: "Callable[[str], Optional[str]]",
+        *,
+        source_type: SourceType,
+    ) -> None:
+        self._references = key_references(tables)
+        self._stored_ddl_of = stored_ddl_of
+        self._is_postgres = source_type is SourceType.POSTGRES
+        # Only a referenced key can change another column's type.
+        self._keys = [
+            table
+            for table in tables
+            if (table.name, table.auto_increment_column) in self._references
+        ]
+
+    def following(
+        self, chosen: "Optional[Mapping[str, bool]]" = None
+    ) -> "dict[str, frozenset[str]]":
+        """``{table: columns}`` now, with the keys in ``chosen`` taken as an identity or
+        not whatever is stored for them."""
+        identities = []
+        for table in self._keys:
+            is_identity = (chosen or {}).get(table.name)
+            if is_identity is None:
+                stored = self._stored_ddl_of(table.name)
+                is_identity = (
+                    _declares_identity(table.auto_increment_column or "", stored)
+                    if stored is not None
+                    else default_primary_key_strategy(table, is_postgres=self._is_postgres)
+                    is PrimaryKeyStrategy.IDENTITY_WITH_CACHE
+                )
+            if is_identity:
+                identities.append(table)
+        return columns_following_identity(self._references, identities)
+
+    def generated(self) -> "dict[str, frozenset[str]]":
+        """``{table: columns}`` of the conversion with nothing stored."""
+        return columns_following_identity(
+            self._references, default_identity_tables(self._keys, is_postgres=self._is_postgres)
+        )
+
+    def of_key(self, table: TableDef) -> "list[tuple[str, str]]":
+        """The ``(table, column)`` pairs that follow ``table``'s own key."""
+        return [
+            (name, column)
+            for name, columns in sorted(
+                columns_following_identity(self._references, [table]).items()
+            )
+            for column in sorted(columns)
+        ]
+
+
+@functools.lru_cache(maxsize=4096)
+def _declares_identity(column: str, stored: str) -> bool:
+    """:func:`identity_from_ddl`, cached: every render reads each stored script."""
+    return identity_from_ddl(
+        TableDef(
+            name="t", columns=[ColumnDef(name=column, mysql_type="bigint")],
+            primary_key=[column], auto_increment_column=column,
+        ),
+        stored,
+    )
 
 
 # Object-leaf node id prefixes (a tick on one maps back to a source object).
@@ -4820,12 +4931,53 @@ def _render_browser_and_preview(
             on_click=on_toggle_expand,
         ).props("flat dense")
     candidates = ai_candidates or set()
+    source_zone = resolve_source_zone(
+        getattr(inventory, "server_settings", None) or {}, source_type
+    )
+    references = IdentityReferences(
+        inventory.tables, conv_state.get_edited_target_ddl, source_type=source_type
+    )
+    following = references.following()
 
     def _render_preview_expansion(preview: DdlPreview) -> None:
+        source_table = _find_table(inventory, preview.object_name)
+
+        def _is_user_edit(stored: Optional[str]) -> bool:
+            # The script a primary-key choice stored is generated, not edited.
+            if source_table is None:
+                return stored is not None
+            return has_user_edits(
+                source_table, stored,
+                identity_columns=following.get(source_table.name, ()),
+                source_type=source_type, source_zone=source_zone,
+                index_names=conversion_result.index_renames.get(source_table.name),
+                preserve_foreign_keys=conv_state.preserve_foreign_keys,
+            )
+
+        def _on_reset() -> "Optional[Awaitable[None]]":
+            # The key goes back to its default with the rest of the DDL, and the columns
+            # that reference it follow.
+            assert source_table is not None
+            return _change_keys(
+                ui, conv_state,
+                lambda state: store_key_strategy(
+                    state, source_table,
+                    default_primary_key_strategy(
+                        source_table, is_postgres=source_type is SourceType.POSTGRES
+                    ),
+                    tables=inventory.tables, source_type=source_type,
+                    source_zone=source_zone, index_renames=conversion_result.index_renames,
+                ),
+                lambda _refused: refresh(),
+                converted=len({name for name, _column in references.of_key(source_table)}),
+                tables=inventory.tables, conversion=conversion_result,
+                source_type=source_type, source_zone=source_zone,
+            )
+
         caption = _object_header_summary(
             preview,
             edited=(
-                conv_state.get_edited_target_ddl(preview.object_name) is not None
+                _is_user_edit(conv_state.get_edited_target_ddl(preview.object_name))
                 and not is_name_collision_placeholder(preview.target_ddl)
             ),
             applied=conv_state.get_apply_result(preview.object_name),
@@ -4858,7 +5010,6 @@ def _render_browser_and_preview(
             # objects have no primary-key hot-partition concern). Changing it bakes
             # the composite DDL into edited_target_ddls, so the preview below and
             # Full Load pick it up.
-            source_table = _find_table(inventory, preview.object_name)
             if source_table is not None and not not_auto_converted:
                 _render_pk_strategy_picker(
                     ui,
@@ -4870,9 +5021,11 @@ def _render_browser_and_preview(
                     # whole-inventory conversion, or it would bring the collision back --
                     # and the same clock defaults, in the source's time zone (G149).
                     index_names=conversion_result.index_renames.get(source_table.name),
-                    source_zone=resolve_source_zone(
-                        getattr(inventory, "server_settings", None) or {}, source_type
-                    ),
+                    source_zone=source_zone,
+                    tables=inventory.tables,
+                    conversion=conversion_result,
+                    references=references,
+                    identity_columns=following.get(source_table.name, ()),
                 )
             _render_preview(
                 ui,
@@ -4888,6 +5041,8 @@ def _render_browser_and_preview(
                 on_ai_chat=on_ai_chat,
                 source_type=source_type,
                 index_renames=conversion_result.index_renames.get(preview.object_name),
+                is_user_edit=_is_user_edit,
+                on_reset=_on_reset if source_table is not None else None,
             )
 
     # Group the generated objects by kind (Tables, then Views) with a small
@@ -4957,6 +5112,330 @@ _IDENTITY_PK = "IDENTITY"
 _COMPOSITE_PK = "COMPOSITE"
 
 
+def _generated_script(
+    converter: SchemaConverter,
+    table: TableDef,
+    stored: Optional[str],
+    *,
+    index_names: "Optional[Mapping[str, str]]" = None,
+    bigint_columns: "Collection[str]" = (),
+) -> TableConversion:
+    """The conversion the tool itself makes of ``table`` for the key strategy ``stored``
+    encodes (the default one when nothing is stored)."""
+    strategy = primary_key_strategy_from_ddl(table, stored) if stored is not None else None
+    if strategy is PrimaryKeyStrategy.COMPOSITE_KEY:
+        return build_composite_conversion(
+            converter, table, composite_leading_from_ddl(table, stored or "") or "",
+            index_names=index_names, size_checked=False, bigint_columns=bigint_columns,
+        )
+    if strategy is None:
+        return converter.convert_table(
+            table, index_names=index_names, bigint_columns=bigint_columns
+        )
+    build = (
+        build_identity_conversion
+        if strategy is PrimaryKeyStrategy.IDENTITY_WITH_CACHE
+        else build_keep_conversion
+    )
+    return build(converter, table, index_names=index_names, bigint_columns=bigint_columns)
+
+
+@functools.lru_cache(maxsize=1024)
+def _generated_target_ddl(
+    table_json: str,
+    stored: Optional[str],
+    source_type: SourceType,
+    source_zone: "Optional[SourceZone]",
+    index_names: "tuple[tuple[str, str], ...]",
+    bigint_columns: "frozenset[str]",
+) -> str:
+    """:func:`_generated_script` as the target script to store. Cached: a change of many
+    tables is made twice (:func:`_change_keys`)."""
+    return render_target_ddl(
+        _generated_script(
+            SchemaConverter(source_type=source_type, source_zone=source_zone),
+            TableDef.model_validate_json(table_json), stored,
+            index_names=dict(index_names) or None, bigint_columns=bigint_columns,
+        )
+    )
+
+
+def has_user_edits(
+    table: TableDef,
+    stored: Optional[str],
+    *,
+    identity_columns: "Collection[str]" = (),
+    source_type: SourceType = SourceType.MYSQL,
+    source_zone: "Optional[SourceZone]" = None,
+    index_names: "Optional[Mapping[str, str]]" = None,
+    preserve_foreign_keys: bool = True,
+) -> bool:
+    """Whether ``stored`` holds something the tool cannot generate again: a script the
+    primary-key picker made (any strategy, any leading column, with the
+    ``identity_columns`` that follow an identity key now) holds nothing of the user's. Nor
+    does one that an earlier version made, which left a column that references the table's
+    own identity key as it was. Cached: the screen asks on each render."""
+    return stored is not None and _has_user_edits(
+        table.model_dump_json(), stored, source_type, source_zone,
+        tuple(sorted((index_names or {}).items())), preserve_foreign_keys,
+        bigint_references_from_ddl(table, stored) & frozenset(identity_columns),
+    )
+
+
+@functools.lru_cache(maxsize=1024)
+def _has_user_edits(
+    table_json: str,
+    stored: str,
+    source_type: SourceType,
+    source_zone: "Optional[SourceZone]",
+    index_names: "tuple[tuple[str, str], ...]",
+    preserve_foreign_keys: bool,
+    bigint_columns: "frozenset[str]",
+) -> bool:
+    table = TableDef.model_validate_json(table_json)
+    names = dict(index_names)
+    converter = SchemaConverter(source_type=source_type, source_zone=source_zone)
+    text = " ".join((rename_index_script(stored, names) if names else stored).split())
+
+    def generates(conversion: TableConversion) -> bool:
+        # Without the foreign keys too, when they are off: the editor then opens on that.
+        scripts = [conversion]
+        if not preserve_foreign_keys:
+            scripts.append(conversion.model_copy(update={"foreign_key_ddls": []}))
+        return any(text == " ".join(render_target_ddl(c).split()) for c in scripts)
+
+    conversion = _generated_script(
+        converter, table, stored, index_names=names or None, bigint_columns=bigint_columns,
+    )
+    if generates(conversion):
+        return False
+    others = [fk for fk in table.foreign_keys if fk.referenced_table != table.name]
+    if len(others) == len(table.foreign_keys):
+        return True
+    # An earlier version left a column that references the table's own identity key as it
+    # was, which is what the table without those keys converts to.
+    earlier = _generated_script(
+        converter, table.model_copy(update={"foreign_keys": others}), stored,
+        index_names=names or None, bigint_columns=bigint_columns,
+    )
+    return not generates(conversion.model_copy(update={"target_ddl": earlier.target_ddl}))
+
+
+def store_key_strategy(
+    conv_state: SchemaConversionState,
+    table: TableDef,
+    strategy: PrimaryKeyStrategy,
+    *,
+    leading: Optional[str] = None,
+    tables: "Sequence[TableDef]" = (),
+    source_type: SourceType = SourceType.MYSQL,
+    source_zone: "Optional[SourceZone]" = None,
+    index_renames: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+) -> Optional[str]:
+    """Store ``strategy`` for ``table``'s key, and bring the columns that reference the key
+    into line with its type in every other table whose DDL the user has not edited.
+
+    Aurora DSQL refuses a foreign key from a numeric column to a bigint one, and cannot
+    change a column's type after the load, so a key that becomes an identity takes its
+    referencing columns with it (and gives them back when it stops being one). A table the
+    user edited is left as it is: the picker names its columns. The script the strategy
+    generates is stored only when it differs from the table's conversion with nothing
+    stored. Returns why a composite key was refused (nothing is stored then), else ``None``.
+    """
+    is_postgres = source_type is SourceType.POSTGRES
+    tables = tables or [table]
+    converter = SchemaConverter(source_type=source_type, source_zone=source_zone)
+    references = IdentityReferences(
+        tables, conv_state.get_edited_target_ddl, source_type=source_type
+    )
+    before = references.following()
+    after = references.following(
+        {table.name: strategy is PrimaryKeyStrategy.IDENTITY_WITH_CACHE}
+    )
+    generated = references.generated()
+    renames = index_renames or {}
+    none: "frozenset[str]" = frozenset()
+
+    columns = after.get(table.name, none)
+    if strategy is PrimaryKeyStrategy.COMPOSITE_KEY:
+        conversion = build_composite_conversion(
+            converter, table, leading or "", index_names=renames.get(table.name),
+            bigint_columns=columns,
+        )
+        if is_composite_key_placeholder(conversion.target_ddl):
+            # Never the comment a refused key yields: it would be the table's only DDL.
+            return next(
+                (w.message for w in conversion.warnings), "the composite key was refused"
+            )
+        conv_state.set_edited_target_ddl(table.name, render_target_ddl(conversion))
+    elif strategy is default_primary_key_strategy(
+        table, is_postgres=is_postgres
+    ) and columns == generated.get(table.name, none):
+        conv_state.clear_edited_target_ddl(table.name)
+    else:
+        build = (
+            build_identity_conversion
+            if strategy is PrimaryKeyStrategy.IDENTITY_WITH_CACHE
+            else build_keep_conversion
+        )
+        conv_state.set_edited_target_ddl(
+            table.name,
+            render_target_ddl(
+                build(
+                    converter, table, index_names=renames.get(table.name),
+                    bigint_columns=columns,
+                )
+            ),
+        )
+
+    align_identity_references(
+        conv_state, [other for other in tables if other.name != table.name],
+        references=references, before=before, source_type=source_type,
+        source_zone=source_zone, index_renames=renames,
+    )
+    return None
+
+
+def align_identity_references(
+    conv_state: SchemaConversionState,
+    tables: "Sequence[TableDef]",
+    *,
+    references: IdentityReferences,
+    before: "Optional[Mapping[str, Collection[str]]]" = None,
+    source_type: SourceType = SourceType.MYSQL,
+    source_zone: "Optional[SourceZone]" = None,
+    index_renames: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+) -> None:
+    """Give each of ``tables`` whose DDL the user has not edited the bigint columns that the
+    stored key choices ask for (``references``, over the whole schema), and no others.
+
+    ``before``: the columns that followed a key when each stored script was made (default:
+    the ones that follow now), to tell a script the tool made from an edited one. A script is
+    stored only when it differs from the table's conversion with nothing stored."""
+    is_postgres = source_type is SourceType.POSTGRES
+    following = references.following()
+    generated = references.generated()
+    before = following if before is None else before
+    renames = index_renames or {}
+    none: "frozenset[str]" = frozenset()
+    for table in tables:
+        columns = following.get(table.name, none)
+        default_columns = generated.get(table.name, none)
+        stored = conv_state.get_edited_target_ddl(table.name)
+        held = (
+            default_columns if stored is None else bigint_references_from_ddl(table, stored)
+        )
+        if held == columns or has_user_edits(
+            table, stored, identity_columns=before.get(table.name, none),
+            source_type=source_type, source_zone=source_zone,
+            index_names=renames.get(table.name),
+            preserve_foreign_keys=conv_state.preserve_foreign_keys,
+        ):
+            continue
+        if columns == default_columns and (
+            stored is None
+            or primary_key_strategy_from_ddl(table, stored)
+            in (None, default_primary_key_strategy(table, is_postgres=is_postgres))
+        ):
+            conv_state.clear_edited_target_ddl(table.name)
+            continue
+        conv_state.set_edited_target_ddl(
+            table.name,
+            _generated_target_ddl(
+                table.model_dump_json(), stored, source_type, source_zone,
+                tuple(sorted((renames.get(table.name) or {}).items())), columns,
+            ),
+        )
+
+
+# A change to a key converts the tables that reference it again, some milliseconds each.
+# More than this many are converted in a worker first: the event loop serves the whole app.
+_INLINE_CONVERSIONS = 20
+
+
+def _change_keys(
+    ui: object,
+    conv_state: SchemaConversionState,
+    change: "Callable[[SchemaConversionState], Optional[str]]",
+    done: "Callable[[Optional[str]], None]",
+    *,
+    converted: int,
+    tables: "Sequence[TableDef]",
+    conversion: Optional[SchemaConversionResult],
+    source_type: SourceType,
+    source_zone: "Optional[SourceZone]",
+) -> "Optional[Awaitable[None]]":
+    """Make ``change`` in ``conv_state``, which converts ``converted`` tables again, and call
+    ``done`` with its result: at once for a few tables, else in the returned awaitable (an
+    event handler returns it), after a worker made the same change on a copy."""
+    if converted <= _INLINE_CONVERSIONS:
+        done(change(conv_state))
+        return None
+
+    async def in_worker_first() -> None:
+        from nicegui import context as _ctx
+        from nicegui import run as _run
+
+        client = _ctx.client
+        # Modal, so that nothing else changes these scripts meanwhile.
+        with client:
+            with ui.dialog().props("persistent") as dialog, ui.card():  # type: ignore[attr-defined]
+                render_notice(
+                    ui, tone="info", busy=True,
+                    header=f"Generating the DDL of {converted} tables that reference this key",
+                )
+            dialog.open()
+        try:
+            await _run.io_bound(
+                _warm_key_change, change, dict(conv_state.edited_target_ddls),
+                conv_state.preserve_foreign_keys, tables, conversion, source_type, source_zone,
+            )
+            result = change(conv_state)
+        finally:
+            _safe_post_await_ui(client, dialog.close)
+        _safe_post_await_ui(client, lambda: done(result))
+
+    return in_worker_first()
+
+
+def _warm_key_change(
+    change: "Callable[[SchemaConversionState], Optional[str]]",
+    scripts: "dict[str, str]",
+    preserve_foreign_keys: bool,
+    tables: "Sequence[TableDef]",
+    conversion: Optional[SchemaConversionResult],
+    source_type: SourceType,
+    source_zone: "Optional[SourceZone]",
+) -> None:
+    """Make ``change`` on a copy of the stored ``scripts``, and read from each script it
+    changes what the next render reads: the change and the render then find every conversion
+    cached. Runs in a worker; the session's own state is not touched."""
+    trial = SchemaConversionState()
+    trial.edited_target_ddls = dict(scripts)
+    trial.preserve_foreign_keys = preserve_foreign_keys
+    change(trial)
+    following = IdentityReferences(
+        tables, trial.get_edited_target_ddl, source_type=source_type
+    ).following()
+    generated = {c.table: c.target_ddl for c in (conversion.tables if conversion else ())}
+    for table in tables:
+        stored = trial.get_edited_target_ddl(table.name)
+        if stored is None or stored == scripts.get(table.name):
+            continue
+        shared = {
+            "source_type": source_type,
+            "index_names": conversion.index_renames.get(table.name) if conversion else None,
+            "identity_columns": following.get(table.name, ()),
+        }
+        has_user_edits(
+            table, stored, source_zone=source_zone,
+            preserve_foreign_keys=preserve_foreign_keys, **shared,
+        )
+        stored_strategy_notes(
+            table, stored, generated_ddl=generated.get(table.name, ""), **shared
+        )
+
+
 def _identity_eligible(table: TableDef) -> bool:
     """Return whether the "Server-generated (IDENTITY)" strategy applies to ``table``.
 
@@ -4977,6 +5456,10 @@ def _render_pk_strategy_picker(
     source_type: SourceType = SourceType.MYSQL,
     index_names: "Optional[Mapping[str, str]]" = None,
     source_zone: "Optional[SourceZone]" = None,
+    tables: "Sequence[TableDef]" = (),
+    conversion: Optional[SchemaConversionResult] = None,
+    references: Optional[IdentityReferences] = None,
+    identity_columns: "Collection[str]" = (),
 ) -> None:
     """Per-table primary-key strategy picker (Keep / Server-generated / Composite).
 
@@ -5014,6 +5497,15 @@ def _render_pk_strategy_picker(
 
     ``source_zone`` is the source's time zone the whole conversion wrote clock defaults in
     (G149): the stored script is re-converted with it, so it keeps those defaults.
+
+    A key that becomes an identity is bigint, so the columns that reference it have to be
+    too: a choice also re-generates the other ``tables`` whose DDL the user has not edited
+    (:func:`store_key_strategy`), and the picker names the columns, and the ones left to
+    the user. ``references`` and ``identity_columns`` (this table's columns that follow an
+    identity key now) are the render's, computed once for all its tables; ``conversion`` is
+    the whole inventory's.
+
+    A choice that would discard the user's own edits of the table's DDL asks first.
     """
     # Only tables with a primary key can have a monotonic-key hot partition to fix.
     if not table.primary_key:
@@ -5040,6 +5532,12 @@ def _render_pk_strategy_picker(
         is PrimaryKeyStrategy.IDENTITY_WITH_CACHE
     )
     name = table.name
+    tables = tables or [table]
+    if references is None:
+        references = IdentityReferences(
+            tables, conv_state.get_edited_target_ddl, source_type=source_type
+        )
+    following_key = references.of_key(table) if identity_ok else []
     stored = conv_state.get_edited_target_ddl(name)
     current_leading = (
         composite_leading_from_ddl(table, stored) if stored is not None else None
@@ -5055,69 +5553,94 @@ def _render_pk_strategy_picker(
         # that contradicts the DDL beside it.
         identity_from_ddl(table, stored) if stored is not None else identity_by_default
     )
-    converter = SchemaConverter(source_type=source_type, source_zone=source_zone)
+    index_renames = conversion.index_renames if conversion is not None else {name: index_names or {}}
 
-    def _store_composite(leading: str) -> bool:
-        """Store the composite script for ``leading`` -- never the comment a refused key
-        yields (it would be the table's only DDL): the reason is shown instead."""
-        conversion = build_composite_conversion(
-            converter, table, leading, index_names=index_names
+    def _change(
+        change: "Callable[[SchemaConversionState], Optional[str]]", *, converted: int
+    ) -> "Optional[Awaitable[None]]":
+        def done(refused: Optional[str]) -> None:
+            if refused is not None:
+                ui.notify(refused, type="negative")  # type: ignore[attr-defined]
+            refresh()  # a refused leader: the tiles and the dropdown go back to the stored one
+
+        return _change_keys(
+            ui, conv_state, change, done, converted=converted, tables=tables,
+            conversion=conversion, source_type=source_type, source_zone=source_zone,
         )
-        if is_composite_key_placeholder(conversion.target_ddl):
-            reason = next(
-                (w.message for w in conversion.warnings), "the composite key was refused"
-            )
-            ui.notify(reason, type="negative")  # type: ignore[attr-defined]
-            return False
-        conv_state.set_edited_target_ddl(name, render_target_ddl(conversion))
-        return True
 
-    def _select_strategy(choice: str) -> None:
+    def _user_edited(edited_table: TableDef, columns: "Collection[str]") -> bool:
+        return has_user_edits(
+            edited_table, conv_state.get_edited_target_ddl(edited_table.name),
+            identity_columns=columns, source_type=source_type, source_zone=source_zone,
+            index_names=index_renames.get(edited_table.name),
+            preserve_foreign_keys=conv_state.preserve_foreign_keys,
+        )
+
+    def _store(
+        strategy: PrimaryKeyStrategy, leading: Optional[str] = None
+    ) -> "Optional[Awaitable[None]]":
+        """Store the choice and re-render -- after asking, when that discards the user's
+        own edits of this table's DDL. What it returns, the event handler returns
+        (:func:`_change_keys`)."""
+
+        def store() -> "Optional[Awaitable[None]]":
+            return _change(
+                lambda state: store_key_strategy(
+                    state, table, strategy, leading=leading, tables=tables,
+                    source_type=source_type, source_zone=source_zone,
+                    index_renames=index_renames,
+                ),
+                converted=len({t for t, _column in following_key}),
+            )
+
+        if not _user_edited(table, identity_columns):
+            return store()
+        _open_discard_edits_dialog(
+            ui, name, PRIMARY_KEY_STRATEGY_LABELS[strategy], on_confirm=store,
+            on_cancel=refresh,
+        )
+        return None
+
+    def _select_strategy(choice: str) -> "Optional[Awaitable[None]]":
         """Apply a primary-key strategy choice (called with the tile's value)."""
-        if choice == _COMPOSITE_PK:
-            leading = default_composite_leading(
-                table, is_postgres=source_type is SourceType.POSTGRES
-            )
-            if leading is None:
-                ui.notify(  # type: ignore[attr-defined]
-                    "No NOT NULL column can lead a composite key here: with each one the "
-                    "key is estimated over Aurora DSQL's 1024-byte key limit.",
-                    type="negative",
-                )
-            else:
-                _store_composite(leading)  # refused: the refresh puts the tiles back
-        elif choice == _IDENTITY_PK and identity_by_default:
-            # The identity IS this table's default conversion: no override to keep.
-            conv_state.clear_edited_target_ddl(name)
-        elif choice == _IDENTITY_PK:
-            conv_state.set_edited_target_ddl(
-                name,
-                render_target_ddl(
-                    build_identity_conversion(converter, table, index_names=index_names)
-                ),
-            )
-        elif identity_by_default:
-            # Keep has to be STORED now: clearing the override would fall back to the
-            # converter's default, which for this table IS the identity -- so "Keep"
-            # would silently produce the very thing the operator just opted out of.
-            conv_state.set_edited_target_ddl(
-                name,
-                render_target_ddl(
-                    build_keep_conversion(converter, table, index_names=index_names)
-                ),
-            )
-        else:
-            # No generated key, so the default conversion already keeps the source key:
-            # drop the override and use the deterministic conversion again.
-            conv_state.clear_edited_target_ddl(name)
+        if choice == selected:
+            return None  # the tile already chosen: nothing to change, and nothing to discard
+        if choice == _IDENTITY_PK:
+            return _store(PrimaryKeyStrategy.IDENTITY_WITH_CACHE)
+        if choice == _KEEP_PK:
+            return _store(PrimaryKeyStrategy.KEEP_INTEGER)
+        leading = default_composite_leading(
+            table, is_postgres=source_type is SourceType.POSTGRES
+        )
+        if leading is not None:
+            return _store(PrimaryKeyStrategy.COMPOSITE_KEY, leading)
+        ui.notify(  # type: ignore[attr-defined]
+            "No NOT NULL column can lead a composite key here: with each one the "
+            "key is estimated over Aurora DSQL's 1024-byte key limit.",
+            type="negative",
+        )
         refresh()
+        return None
 
-    def _select_leading(event: object) -> None:
+    def _select_leading(event: object) -> "Optional[Awaitable[None]]":
         leading = getattr(event, "value", None)
-        if not leading:
-            return
-        _store_composite(leading)
-        refresh()  # a refused leader: the dropdown goes back to the stored one
+        if leading and leading != current_leading:
+            return _store(PrimaryKeyStrategy.COMPOSITE_KEY, leading)
+        return None
+
+    def _align() -> "Optional[Awaitable[None]]":
+        """Give the columns that reference an identity key its type, in the tables whose
+        DDL the user has not edited."""
+        return _change(
+            lambda state: align_identity_references(
+                state, tables,
+                references=IdentityReferences(
+                    tables, state.get_edited_target_ddl, source_type=source_type
+                ),
+                source_type=source_type, source_zone=source_zone, index_renames=index_renames,
+            ),
+            converted=len({t for t, _column in following_key}),
+        )
 
     # Offer only the strategies that actually apply to this table (radio_tiles has a
     # single group-level lock, so a tile that cannot be used is not shown rather than
@@ -5153,7 +5676,13 @@ def _render_pk_strategy_picker(
                 "DSQL fills the integer key (GENERATED BY DEFAULT AS IDENTITY, "
                 "CACHE 65536), spreading inserts across nodes. Faithful port of "
                 f"{_key_word}: the loader keeps the source ids; gaps/loose order "
-                "after.",
+                "after."
+                + (
+                    " The columns that reference this key become bigint too: "
+                    f"{_listing([f'{t}.{c}' for t, c in following_key], limit=5)}."
+                    if following_key
+                    else ""
+                ),
             )
         )
     if candidates or is_composite:
@@ -5286,6 +5815,10 @@ def _render_pk_strategy_picker(
                     "the app's later inserts do not collide."
                 ),
             )
+            _render_following_columns(
+                ui, table, following_key, conv_state, conversion,
+                tables=tables, references=references, user_edited=_user_edited, align=_align,
+            )
         elif not candidates and not identity_ok:
             # No alternative strategy applies to this table, so only Keep is offered --
             # say why the alternatives are absent, by the table's actual reasons.
@@ -5296,6 +5829,144 @@ def _render_pk_strategy_picker(
                 + ".",
                 tone="neutral",
             )
+
+
+def _open_discard_edits_dialog(
+    ui: object,
+    object_name: str,
+    choice: str,
+    *,
+    on_confirm: "Callable[[], Optional[Awaitable[None]]]",
+    on_cancel: Callable[[], None],
+) -> None:
+    """Ask before a primary-key choice replaces a target DDL that holds the user's edits."""
+    from nicegui import context as _ctx
+
+    # At the client's top level, like the REPLACE dialog: one built in the tile's own slot
+    # may never show. Persistent: closed only by a button, so Cancel puts the picker back.
+    with _ctx.client:
+        with ui.dialog().props("persistent") as dialog, ui.card().classes(  # type: ignore[attr-defined]
+            "gap-2"
+        ).style("min-width: 360px; max-width: 560px"):
+            ui.label("Discard your DDL edits?").classes(  # type: ignore[attr-defined]
+                "text-lg font-semibold"
+            )
+            render_notice(
+                ui,
+                tone="warning",
+                header=f"Your edits to the target DDL of '{object_name}' will be lost",
+                body=(
+                    f"'{choice}' generates the DDL of this table again, without your changes. "
+                    "To keep them, choose Cancel, copy the DDL, and make the changes again "
+                    "after you choose the key."
+                ),
+            )
+
+            def _answer(
+                then: "Callable[[], Optional[Awaitable[None]]]",
+            ) -> "Optional[Awaitable[None]]":
+                dialog.close()
+                return then()
+
+            with ui.row().classes("justify-end gap-2 w-full"):  # type: ignore[attr-defined]
+                ui.button("Cancel", on_click=lambda: _answer(on_cancel)).props(  # type: ignore[attr-defined]
+                    "flat"
+                )
+                ui.button(  # type: ignore[attr-defined]
+                    "Discard edits", on_click=lambda: _answer(on_confirm)
+                ).props("color=negative")
+        dialog.open()
+
+
+def _render_following_columns(
+    ui: object,
+    table: TableDef,
+    following: "Sequence[tuple[str, str]]",
+    conv_state: SchemaConversionState,
+    conversion: Optional[SchemaConversionResult],
+    *,
+    tables: "Sequence[TableDef]",
+    references: IdentityReferences,
+    user_edited: "Callable[[TableDef, Collection[str]], bool]",
+    align: "Callable[[], Optional[Awaitable[None]]]",
+) -> None:
+    """Name the columns that reference ``table``'s identity key: the ones created as bigint
+    with it, and the ones a table's DDL still gives a type Aurora DSQL refuses a foreign key
+    from. Of these, ``align`` changes the tables that ``user_edited`` tells are not edited (a
+    key chosen in an earlier version, or typed in the DDL); the others are the user's. With
+    the foreign keys off nothing is refused, and only the first are named."""
+    if not following:
+        return
+    wanted = {name for name, _column in following}
+    generated = {
+        c.table: c.target_ddl
+        for c in (conversion.tables if conversion is not None else ())
+        if c.table in wanted
+    }
+    bigint: list[str] = []
+    refused: "dict[str, list[str]]" = {}
+    for name, column in following:
+        script = conv_state.get_edited_target_ddl(name) or generated.get(name, "")
+        declared = script_column_types(script).get(column)
+        if declared is None or foreign_key_types_match(declared, "bigint"):
+            bigint.append(f"{name}.{column}")
+        else:
+            refused.setdefault(name, []).append(f"{name}.{column}")
+    if bigint:
+        render_notice(
+            ui,
+            tone="info",
+            header="The columns that reference this key are bigint too",
+            body=(
+                f"{_listing(bigint, limit=20)}: "
+                + (
+                    "Aurora DSQL refuses a foreign key from a numeric column to a bigint one."
+                    if conv_state.preserve_foreign_keys
+                    else "they have the type of the key."
+                )
+                + " Apply these tables too, with Replace if they are already on Aurora DSQL. "
+                "Full Load refuses a row whose value is above 9223372036854775807, the bigint "
+                "maximum."
+            ),
+        )
+    if not refused or not conv_state.preserve_foreign_keys:
+        return
+    now = references.following()
+    not_edited: list[str] = []
+    edited: list[str] = []
+    for other in tables:
+        if other.name in refused:
+            is_edited = user_edited(other, now.get(other.name, ()))
+            (edited if is_edited else not_edited).extend(refused[other.name])
+    why = (
+        f"'{table.name}.{table.auto_increment_column}' is bigint, and Aurora DSQL refuses a "
+        "foreign key to it from a column of another kind of type."
+    )
+    until = "A load that includes both tables does not start until the types match."
+    if not_edited:
+        render_notice(
+            ui,
+            tone="error",
+            header="Change these columns to bigint",
+            body=(
+                f"{_listing(not_edited, limit=20)}: {why} Choose Change to bigint: the tool "
+                f"generates the DDL of these tables again. Then apply the tables. {until}"
+            ),
+        )
+        ui.button("Change to bigint", on_click=align).props(  # type: ignore[attr-defined]
+            "color=primary dense no-caps"
+        )
+    if edited:
+        render_notice(
+            ui,
+            tone="error",
+            header="Change these columns to bigint in the DDL that you edited",
+            body=(
+                f"{_listing(edited, limit=20)}: {why} The tool does not change a target DDL "
+                "that you edited. Edit the DDL of each table, change the column to bigint, and "
+                f"apply the table. {until}"
+            ),
+        )
 
 
 def _no_alternative_reasons(table: TableDef, *, source_type: SourceType) -> str:
@@ -5351,6 +6022,8 @@ def _render_preview(
     on_ai_chat: Optional[Callable[..., None]] = None,
     source_type: SourceType = SourceType.MYSQL,
     index_renames: "Optional[Mapping[str, str]]" = None,
+    is_user_edit: "Optional[Callable[[Optional[str]], bool]]" = None,
+    on_reset: "Optional[Callable[[], Optional[Awaitable[None]]]]" = None,
 ) -> None:
     """Render one object's source-vs-target DDL diff (Req 10.2, 11.5).
 
@@ -5442,6 +6115,8 @@ def _render_preview(
                 on_apply_object,
                 source_type=source_type,
                 index_renames=index_renames,
+                is_user_edit=is_user_edit,
+                on_reset=on_reset,
             )
 
     if preview.warnings:
@@ -6135,6 +6810,8 @@ def _render_editable_target(
     read_only_caption: Optional[str] = None,
     source_type: SourceType = SourceType.MYSQL,
     index_renames: "Optional[Mapping[str, str]]" = None,
+    is_user_edit: "Optional[Callable[[Optional[str]], bool]]" = None,
+    on_reset: "Optional[Callable[[], Optional[Awaitable[None]]]]" = None,
 ) -> None:
     """Render the source/target DDL diff with an inline Edit toggle.
 
@@ -6150,7 +6827,9 @@ def _render_editable_target(
     state intact. Edits are stored per object on :class:`SchemaConversionState`
     so apply uses exactly what the user approved. 'Apply to target' applies this
     single object's DDL; 'Reset to generated' discards the edit and re-renders
-    inline.
+    inline -- or through ``on_reset``, for a table: its key choice, and the tables that
+    reference the key, can change with it. ``is_user_edit`` tells the user's own edit from
+    a script the primary-key picker stored (default: every stored script is one).
     """
     editor_box = ui.column().classes("w-full gap-2")  # type: ignore[attr-defined]
 
@@ -6188,14 +6867,19 @@ def _render_editable_target(
         except Exception:  # noqa: BLE001 - editor already rebuilt by the refresh
             logger.debug("Inline editor re-render skipped: slot already rebuilt")
 
-    def reset_click() -> None:
+    def reset_click() -> "Optional[Awaitable[None]]":
+        if on_reset is not None:
+            return on_reset()
         conv_state.clear_edited_target_ddl(preview.object_name)
         render(editing=False)
+        return None
 
     def render(*, editing: bool) -> None:
         editor_box.clear()  # type: ignore[attr-defined]
-        edited = _as_applied(conv_state.get_edited_target_ddl(preview.object_name))
+        stored = conv_state.get_edited_target_ddl(preview.object_name)
+        edited = _as_applied(stored)
         current = edited if edited is not None else preview.target_ddl
+        user_edited = is_user_edit(stored) if is_user_edit is not None else stored is not None
         # Present the deferred foreign keys in their OWN read-only section (see
         # _render_fk_section) instead of intermixed in the editable box, so a user
         # does not read the FK ALTERs as something Schema Apply will run. The editor
@@ -6223,7 +6907,7 @@ def _render_editable_target(
                     ui.button(  # type: ignore[attr-defined]
                         "Edit", on_click=lambda: render(editing=True)
                     ).props("outline dense no-caps color=primary icon=edit")
-                    if edited is not None:
+                    if user_edited:
                         ui.button(  # type: ignore[attr-defined]
                             "Reset to generated", on_click=reset_click
                         ).props("flat dense no-caps color=grey-7 icon=restart_alt")
@@ -6231,7 +6915,7 @@ def _render_editable_target(
                         ui.space()  # type: ignore[attr-defined]
                         extra_actions()
                     ui.space()  # type: ignore[attr-defined]
-                    if edited is not None:
+                    if user_edited:
                         ui.badge("Edited").props("color=amber-7")  # type: ignore[attr-defined]
                     if on_apply_object is not None:
                         _apply_btn = ui.button(  # type: ignore[attr-defined]

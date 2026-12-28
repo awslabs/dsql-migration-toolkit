@@ -640,9 +640,10 @@ def test_check_constraints_source_and_target() -> None:
 
 def test_notes_attach_to_their_column_and_severity_grades_losses_only() -> None:
     record = _one(TableDef(
-        name="t", columns=[_pk(), ColumnDef(name="f", mysql_type="tinyint(1)")],
+        name="t", columns=[_pk(), ColumnDef(name="f", mysql_type="tinyint(1)"),
+                           ColumnDef(name="p", mysql_type="int")],
         primary_key=["id"], auto_increment_column="id",
-        foreign_keys=[ForeignKeyDef(name="fk", columns=["f"], referenced_table="t",
+        foreign_keys=[ForeignKeyDef(name="fk", columns=["p"], referenced_table="t",
                                     referenced_columns=["id"])],
     ))
     assert all(n.message for n in _column(record, "f").notes)

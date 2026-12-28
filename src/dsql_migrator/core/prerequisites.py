@@ -38,6 +38,7 @@ never include credential or token values.
 from __future__ import annotations
 
 import inspect
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Iterable, Mapping, Optional, Protocol, Sequence
 
 if TYPE_CHECKING:
@@ -159,6 +160,15 @@ class TargetProbe(Protocol):
         by :func:`check_target_columns_loadable`. ``None`` means the target could not
         be read (missing table / catalog error), which the check treats as "not my
         failure to own" (TARGET_SCHEMA_READY reports it).
+        """
+
+    def column_types(
+        self, columns: Mapping[str, Sequence[str]]
+    ) -> Mapping[str, Mapping[str, str]]:
+        """Return ``{table: {column: type}}`` of the ``columns`` the target holds now.
+
+        Read only when :meth:`PrerequisiteChecker.check` is given foreign keys. Empty when
+        the target cannot be read (the reachability rows report that).
         """
 
 
@@ -554,6 +564,184 @@ def check_target_columns_loadable(
             "needed on the target. Columns present on the source are unaffected."
         ),
     )
+
+
+# The kind each type is compared as in a foreign key, as the applied DDL (sqlglot) and the
+# target catalog (information_schema) spell it. Two types of one kind share an equality
+# operator. A type that is not here is not judged.
+_FOREIGN_KEY_KINDS = {
+    **dict.fromkeys(("smallint", "int", "integer", "bigint", "int2", "int4", "int8"), "integer"),
+    **dict.fromkeys(("numeric", "decimal"), "numeric"),
+    **dict.fromkeys(("real", "float", "float4", "double precision", "float8"), "float"),
+    **dict.fromkeys(
+        ("text", "varchar", "character varying", "char", "character", "bpchar"), "text"
+    ),
+    **dict.fromkeys(
+        ("date", "timestamp", "timestamptz", "timestamp without time zone",
+         "timestamp with time zone"),
+        "timestamp",
+    ),
+    "uuid": "uuid",
+    "boolean": "boolean",
+    "bytea": "bytea",
+}
+# A child of an earlier kind is accepted by a parent of a later one: the cast is implicit
+# in that direction only.
+_FOREIGN_KEY_NUMBERS = ("integer", "numeric", "float")
+
+
+def _foreign_key_kind(type_sql: str) -> Optional[str]:
+    return _FOREIGN_KEY_KINDS.get(type_sql.split("(", 1)[0].strip().lower())
+
+
+def foreign_key_types_match(column_type: str, referenced_type: str) -> bool:
+    """Whether a foreign key may go from a ``column_type`` column to a ``referenced_type``
+    one: PostgreSQL's rule (else 42804, "Key columns are of incompatible types"). ``True``
+    for a type this does not know, so nothing is refused on a guess."""
+    child, parent = _foreign_key_kind(column_type), _foreign_key_kind(referenced_type)
+    if child is None or parent is None or child == parent:
+        return True
+    if child in _FOREIGN_KEY_NUMBERS and parent in _FOREIGN_KEY_NUMBERS:
+        return _FOREIGN_KEY_NUMBERS.index(child) < _FOREIGN_KEY_NUMBERS.index(parent)
+    return False
+
+
+@dataclass(frozen=True)
+class ForeignKeyColumns:
+    """One column of a foreign key the migration adds, the column it references, and the
+    type of each. ``not_loaded``: the one of the two tables this run does not load, if any."""
+
+    table: str
+    column: str
+    column_type: str
+    referenced_table: str
+    referenced_column: str
+    referenced_type: str
+    not_loaded: Optional[str] = None
+
+    @property
+    def types_match(self) -> bool:
+        """Whether Aurora DSQL accepts the foreign key between the two."""
+        return foreign_key_types_match(self.column_type, self.referenced_type)
+
+    @property
+    def mismatch(self) -> str:
+        """The two columns and their types, for a message."""
+        return (
+            f"`{self.table}.{self.column}` is {self.column_type}, but "
+            f"`{self.referenced_table}.{self.referenced_column}`, which it references, is "
+            f"{self.referenced_type}"
+        )
+
+
+def _change_foreign_key_columns(keys: "Sequence[ForeignKeyColumns]") -> str:
+    """The DDL edit that gives each of one table's columns the type of the one it references.
+    The card of a bigint identity key can make it for every table whose DDL is not edited."""
+    cards = dict.fromkeys(f"`{k.referenced_table}`" for k in keys if k.referenced_type == "bigint")
+    return (
+        f"In Step 2 (Schema Conversion), edit the target DDL of `{keys[0].table}`: change "
+        + ", ".join(f"`{key.column}` to {key.referenced_type}" for key in keys)
+        + (f". Or choose Change to bigint on the card of {', '.join(cards)}, if it is there"
+           if cards else "")
+        + "."
+    )
+
+
+def _recreate_foreign_key_tables(
+    pairs: "Sequence[tuple[ForeignKeyColumns, ForeignKeyColumns]]",
+) -> str:
+    """What gives the target the types of the DDL, for one table's ``(DDL, live)`` columns:
+    only a table whose live type is not its DDL's is named, and one outside the run is
+    loaded again, not only replaced."""
+    to_edit = [key for key, _live in pairs if not key.types_match]
+    in_run: list[str] = []
+    outside: list[str] = []
+    for key, live in pairs:
+        stale = [
+            name
+            for name, ddl_type, live_type in (
+                (key.table, key.column_type, live.column_type),
+                (key.referenced_table, key.referenced_type, live.referenced_type),
+            )
+            if _foreign_key_kind(ddl_type) != _foreign_key_kind(live_type)
+        ]
+        for name in stale or [key.table]:
+            (outside if name == key.not_loaded else in_run).append(f"`{name}`")
+    steps = [_change_foreign_key_columns(to_edit)] if to_edit else []
+    if in_run:
+        steps.append(
+            f"Apply {', '.join(dict.fromkeys(in_run))} again with Replace in Step 2 (Schema "
+            "Conversion) before the load, or choose Drop & reload for the load, so that the "
+            "target has the types of the DDL there."
+        )
+    if outside:
+        steps.append(
+            f"This run does not load {', '.join(dict.fromkeys(outside))}. Select it too and "
+            "load it with Drop & reload: Replace alone leaves it empty."
+        )
+    return " ".join(steps)
+
+
+def check_foreign_key_types(
+    foreign_keys: "Iterable[ForeignKeyColumns]",
+    live_types: "Mapping[str, Mapping[str, str]]",
+) -> "list[PrerequisiteResult]":
+    """One row per table with a foreign key Aurora DSQL would refuse for its columns' types
+    (42804); none when every key matches.
+
+    FAIL: the target DDL of the two tables, both in this run, disagrees. WARN: the target
+    holds a type that does not match -- a table not applied again after a primary-key choice,
+    or one this run does not load. A Replace corrects it before the load, a Drop & reload
+    with it; a table outside the run would only be emptied by a Replace.
+    """
+    in_ddl: "dict[str, list[ForeignKeyColumns]]" = {}
+    on_target: "dict[str, list[tuple[ForeignKeyColumns, ForeignKeyColumns]]]" = {}
+    for key in foreign_keys:
+        if key.not_loaded is None and not key.types_match:
+            in_ddl.setdefault(key.table, []).append(key)
+            continue
+        held = live_types.get(key.table, {}).get(key.column)
+        referenced = live_types.get(key.referenced_table, {}).get(key.referenced_column)
+        if held is None or referenced is None:
+            continue
+        live = replace(key, column_type=held, referenced_type=referenced)
+        if not live.types_match:
+            on_target.setdefault(key.table, []).append((key, live))
+
+    title = "Foreign key columns have matching types"
+    refused = (
+        "Aurora DSQL refuses a foreign key between these types, and the foreign keys are "
+        "added after the load."
+    )
+    rows = [
+        PrerequisiteResult(
+            check_id=PrerequisiteCheckId.FOREIGN_KEY_TYPES,
+            title=title,
+            status=PrerequisiteStatus.FAIL,
+            required=True,
+            target=table,
+            detail=f"{'; '.join(key.mismatch for key in keys)}. {refused}",
+            remediation=(
+                f"{_change_foreign_key_columns(keys)} Then apply the table with Replace. If "
+                "you do not want foreign keys on Aurora DSQL, turn off Preserve foreign keys "
+                "there instead (this applies to all of them)."
+            ),
+        )
+        for table, keys in in_ddl.items()
+    ]
+    for table, pairs in on_target.items():
+        rows.append(
+            PrerequisiteResult(
+                check_id=PrerequisiteCheckId.FOREIGN_KEY_TYPES,
+                title=title,
+                status=PrerequisiteStatus.WARN,
+                required=False,
+                target=table,
+                detail=f"On the target, {'; '.join(live.mismatch for _, live in pairs)}. {refused}",
+                remediation=_recreate_foreign_key_tables(pairs),
+            )
+        )
+    return rows
 
 
 # Aurora DSQL's documented per-value ceiling for a non-index column. Quoted, not
@@ -1380,8 +1568,12 @@ class PrerequisiteChecker:
         lob_limit_types: Optional[Mapping[str, Mapping[str, str]]] = None,
         cdc_stack_started: bool = False,
         applied_ddls: Optional[Mapping[str, str]] = None,
+        foreign_keys: "Sequence[ForeignKeyColumns]" = (),
     ) -> PrerequisiteReport:
         """Run all checks for ``request.mode`` over the resolved ``tables``.
+
+        ``foreign_keys`` (optional) are the foreign keys the migration adds, with each
+        column's type in the applied DDL (:func:`check_foreign_key_types`).
 
         ``applied_ddls`` (optional, table name -> its applied target DDL, PostgreSQL CDC only):
         what the column-replicable row judges each column's NULL rule on the target by.
@@ -1551,6 +1743,14 @@ class PrerequisiteChecker:
                     required_without_default,
                     overlay_nullable=(overlay_columns or {}).get(table.name, ()),
                 )
+            )
+        if foreign_keys:
+            wanted: dict[str, list[str]] = {}
+            for key in foreign_keys:
+                wanted.setdefault(key.table, []).append(key.column)
+                wanted.setdefault(key.referenced_table, []).append(key.referenced_column)
+            results.extend(
+                check_foreign_key_types(foreign_keys, self._target.column_types(wanted))
             )
 
         # CDC-only checks (SKIP in Full Load).

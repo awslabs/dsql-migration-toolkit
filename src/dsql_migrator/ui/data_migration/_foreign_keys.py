@@ -11,7 +11,8 @@ pre-gate (:func:`_pregate_orphans`, :func:`_count_orphans`). The Full Load's pos
 (``BatchedTableMigrator.apply_foreign_keys``) and Cut over, once the CDC stream has
 drained, both run it. Beside it: the key selection both share (:func:`foreign_keys_in_scope`,
 :func:`foreign_keys_pointing_in`, :func:`foreign_keys_to_apply`,
-:func:`foreign_keys_counted_before_add`), the Full Load's count of the keys it still has to
+:func:`foreign_keys_counted_before_add`), the types of their columns
+(:func:`foreign_key_columns`), the Full Load's count of the keys it still has to
 apply (:func:`pending_foreign_key_count`; Cut over counts its own over the same selection,
 ``ui/cutover.py``'s ``_cutover_pending_foreign_keys``, and lists them with
 ``_fk_validation.pending_foreign_keys``), and the constraint and index name readers
@@ -41,7 +42,9 @@ from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, 
 
 from dsql_migrator.core.activity_log import ActivityCategory, ActivityStatus, log_activity
 from dsql_migrator.core.converter import TableConversion
+from dsql_migrator.core.ddl_text import script_column_types
 from dsql_migrator.core.models import ForeignKeyDef
+from dsql_migrator.core.prerequisites import ForeignKeyColumns
 from dsql_migrator.core.schema_applier import apply_foreign_key, validate_foreign_key
 from dsql_migrator.core.target_introspector import pg_fold_unquoted, pg_stored_name
 from dsql_migrator.core.validation_sql import build_orphan_count_sql
@@ -647,6 +650,50 @@ def foreign_keys_in_scope(table_conversions, tables):
     return scoped
 
 
+def foreign_key_columns(
+    table_conversions, tables, *, edited: "Optional[Collection[str]]" = None
+) -> "list[ForeignKeyColumns]":
+    """Each column pair of the foreign keys the migration of ``tables`` adds
+    (:func:`foreign_keys_in_scope`), with its types in the applied DDL. Pure.
+
+    A key the user removed from the DDL, or wrote there without the source having it, is not
+    listed, nor is a pair whose type the DDL does not state. ``edited``: only the pairs with
+    one of these tables on a side (each table's DDL is parsed, and two generated ones
+    agree)."""
+    scoped = foreign_keys_in_scope(table_conversions, tables)
+    selected = set(tables or ()) or set(table_conversions or ())
+
+    def type_of(table: str, column: str) -> Optional[str]:
+        ddl = getattr((table_conversions or {}).get(table), "target_ddl", None)
+        return script_column_types(ddl).get(column) if ddl else None
+
+    found: "list[ForeignKeyColumns]" = []
+    for name, conv in scoped.items():
+        by_name = {fk.name: fk for fk in getattr(conv, "preserved_foreign_keys", ()) or ()}
+        for ddl in getattr(conv, "foreign_key_ddls", ()) or ():
+            fk = by_name.get(_constraint_name_from_ddl(ddl) or "")
+            if fk is None:
+                continue
+            if edited is not None and not {name, fk.referenced_table} & set(edited):
+                continue
+            for column, referenced in zip(fk.columns, fk.referenced_columns):
+                column_type = type_of(name, column)
+                referenced_type = type_of(fk.referenced_table, referenced)
+                if column_type and referenced_type:
+                    found.append(
+                        ForeignKeyColumns(
+                            table=name, column=column, column_type=column_type,
+                            referenced_table=fk.referenced_table, referenced_column=referenced,
+                            referenced_type=referenced_type,
+                            not_loaded=next(
+                                (t for t in (name, fk.referenced_table) if t not in selected),
+                                None,
+                            ),
+                        )
+                    )
+    return found
+
+
 def foreign_keys_pointing_in(scoped_conversions, tables) -> frozenset:
     """The unselected children :func:`foreign_keys_in_scope` kept for a key into the
     migration: they may legitimately be absent on the target (nothing to re-create)."""
@@ -819,6 +866,9 @@ _FK_CONSTRAINT_NAME_RE = re.compile(
 # distinguished via pg_index.indisvalid (see unique_index_state).
 _NO_MATCHING_UNIQUE_SQLSTATE = "42830"
 
+# SQLSTATE 42804 (datatype_mismatch): "Key columns ... are of incompatible types".
+_INCOMPATIBLE_TYPES_SQLSTATE = "42804"
+
 # How long to wait for a post-load ``CREATE INDEX ASYNC`` to become valid before giving up
 # on the FK that needs it. Generous because the build scales with the table: a composite-PK
 # parent's single-column unique index on a large table can take a while. Bounded so a
@@ -970,6 +1020,12 @@ def _fk_failure_detail(
         cause = (
             "the referenced table has no UNIQUE index on the referenced column(s), so "
             "DSQL cannot enforce this foreign key; create one first"
+        )
+    elif sqlstate == _INCOMPATIBLE_TYPES_SQLSTATE:
+        cause = (
+            "the two columns have types that Aurora DSQL cannot compare; in Schema "
+            "Conversion, give the referencing column the type of the column it references, "
+            "apply the table with Replace, and load it again"
         )
     else:
         cause = "apply it manually"

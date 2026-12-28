@@ -431,7 +431,7 @@ def test_a_per_table_re_conversion_keeps_the_zone() -> None:
         ui.tile_clicks[2]()  # Composite key
         assert expected in state.get_edited_target_ddl("orders")
     source = inspect.getsource(schema_conversion._render_browser_and_preview)
-    assert "source_zone=resolve_source_zone(" in source
+    assert "source_zone = resolve_source_zone(" in source and "source_zone=source_zone" in source
 
 
 # ---------------------------------------------------------------------------

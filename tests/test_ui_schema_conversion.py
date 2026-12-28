@@ -2286,9 +2286,10 @@ def test_pk_picker_offers_identity_tile_for_auto_increment_and_stores_identity_d
     # the tiles are Keep source PK, Server-generated (IDENTITY).
     assert len(ui.tile_clicks) == 2
     ui.tile_clicks[1]()  # the IDENTITY tile
-    # An int AUTO_INCREMENT key already defaults to the identity: nothing to store.
+    # An int AUTO_INCREMENT key already defaults to the identity: nothing to store, and
+    # nothing to render again.
     assert state.get_edited_target_ddl("orders") is None
-    assert refreshed
+    assert not refreshed
 
     # A bigint unsigned key is offered the tile but not defaulted to it (bigint cannot
     # hold its whole range): choosing it stores the identity form.
@@ -6231,7 +6232,7 @@ def test_generate_previews_shows_effective_table_notes(monkeypatch) -> None:
     sentinel = _one_note(Classification.MANUAL, ConversionNoteKind.LOSS)
     calls: list[str] = []
 
-    def stand_in(table, notes, stored, *, source_type, index_names):
+    def stand_in(table, notes, stored, *, source_type, index_names, **_references):
         calls.append(table.name)
         return [sentinel]
 

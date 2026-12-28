@@ -171,7 +171,7 @@ Validation은 보통 테이블을 작은 페이지로 나누어 읽습니다. �
 | **Source has advanced since the snapshot — expected with CDC** | Cut over 전에 소스 쓰기를 멈추고, CDC가 드레인된 뒤 Validation을 다시 실행합니다. |
 | **Source has advanced since the snapshot — not replicated** | 소스 쓰기를 멈추고 **Row count + checksum**으로 Validation을 다시 실행합니다. 차이가 나는 테이블이 있으면 **Drop & reload**로 Full Load를 다시 실행합니다. |
 | **Could not tell whether the source changed** | 소스 쓰기를 멈추고 Validation을 다시 실행합니다. |
-| **Compared against the live source (no snapshot)** | 비교할 시작 지점이 없었습니다. 소스 쓰기를 멈추고 Validation을 다시 실행합니다. |
+| **Compared against the live source (no snapshot)** | 비교할 시작 지점이 없었습니다. CDC only에서는 정상입니다. 소스 쓰기를 멈추고 Validation을 다시 실행합니다. |
 
 - **MySQL 소스:** 도구가 소스의 현재 GTID를 시작 지점의 GTID와 비교합니다. GTID가 없으면 binlog 위치를
   비교합니다.
@@ -191,13 +191,37 @@ Validation은 보통 테이블을 작은 페이지로 나누어 읽습니다. �
 
 | 결과 | 영향 | 할 일 |
 |---|---|---|
-| 고아 행이 발견됨 | Cut over할 수 없습니다. | 소스에서 자식 행을 바로잡거나 부모 행을 추가하고, 그 변경을 타깃에 반영합니다. |
-| **N foreign key(s) not checked** | 판정에는 영향이 없습니다. 부모 테이블이 Aurora DSQL에 없습니다. | 부모 테이블을 마이그레이션하거나, Schema Conversion에서 그 외래 키를 뺍니다. |
+| 고아 행이 발견됨 | Cut over할 수 없습니다. **Cut-over readiness**의 **No orphan rows** 행이 실패로 나옵니다. | 소스에서 행을 고칩니다. [고아 행 고치기](#고아-행-고치기)를 보세요. |
+| **N foreign key(s) not checked** | 판정에는 영향이 없습니다. 부모 테이블이 Aurora DSQL에 없습니다. | 부모 테이블을 마이그레이션합니다. Aurora DSQL에 외래 키가 필요 없다면 Schema Conversion에서 **Preserve foreign keys**를 끕니다. 이 설정은 모든 외래 키에 적용됩니다. |
 | **The orphan check could not run** | 테이블이 일치로 처리되지 않습니다. 행 수와 체크섬은 그대로 볼 수 있습니다. | **Orphan records**에 나온 원인을 고치고 **Re-check**를 선택합니다. 또는 **Check for orphan records**를 끄고 다시 실행합니다. |
 
 예를 들어 외래 키 컬럼의 타입이 부모 키와 더 이상 맞지 않으면 검사가 실패할 수 있습니다. 데이터가 일치했다면
 그 테이블의 결과는 *orphan check could not run*이 되고, **Cut-over readiness**의 **Orphan check ran** 행이
 실패로 나옵니다. 이때는 다시 적재해도 소용이 없습니다. **How to recover**에도 채워 넣을 것이 없다고 나옵니다.
+
+### 고아 행 고치기
+
+다시 적재하면 같은 고아 행이 그대로 복사됩니다. 따라서 소스에서 고쳐야 합니다.
+
+**고아 행을 고치려면**
+
+1. CDC가 실행 중이면 따라잡을 때까지 기다린 뒤 **Re-run validation**을 선택합니다. 자식 행이 부모 행보다
+   먼저 도착할 수 있기 때문입니다. 고아 행이 그대로 남아 있을 때만 다음 단계로 넘어갑니다.
+2. 소스에서 자식 행을 바로잡거나 부모 행을 추가합니다.
+3. 그 변경을 Aurora DSQL에 반영합니다. CDC를 쓴다면 CDC가 반영합니다. Full load only라면 Full Load 단계에서
+   **Reload specific tables**를 선택하고 바꾼 테이블을 고릅니다. 행을 바꾸거나 삭제했다면 **Drop & reload**를
+   선택합니다.
+4. **Re-run validation**을 선택합니다. 일치한 테이블에는 **Re-check**가 없습니다.
+
+다른 테이블에도 차이가 있으면 그 테이블을 먼저 복구하세요([§5.4](#54-불일치-조사와-복구)). 부모 행이 Aurora
+DSQL에 없을 때도 고아 행이 생깁니다.
+
+MySQL 소스에서 CDC를 쓰면 Aurora DSQL에만 고아 행이 있을 수 있습니다. CDC는 `ON DELETE`나 `ON UPDATE` 동작이
+바꾼 행을 전달하지 않기 때문입니다. 이때는 [자식 테이블을 다시 적재](#테이블-하나-다시-적재하기)하세요.
+
+Aurora DSQL에 외래 키가 필요 없다면 Schema Conversion에서 **Preserve foreign keys**를 끄세요. 이 설정은 모든 외래
+키에 적용됩니다. 그런 다음 **Check for orphan records**를 끄고 Validation을 다시 실행하세요. 이 검사는 **Preserve
+foreign keys**를 꺼도 소스의 외래 키를 확인합니다.
 
 ## 5.4 불일치 조사와 복구
 
@@ -238,7 +262,8 @@ CDC가 실행되는 동안 **타깃의 행이 더 많다면** 대개 소스의 `
 
 그래도 행이 남아 있으면 삭제가 유실된 것입니다. Full Load가 끝난 뒤, CDC가 새 스냅샷으로 시작하기 전에 행이
 삭제되었을 수도 있습니다. 이때 **How to recover**에 *The target holds rows the source does not — a delete never
-landed*가 나옵니다. Append로는 행을 없앨 수 없으므로 [그 테이블을 다시 적재](#테이블-하나-다시-적재하기)하세요.
+landed*가 나옵니다. CDC가 실행 중이면 제목이 *If the extra rows stay, a delete never landed*입니다. Append로는
+행을 없앨 수 없으므로 [그 테이블을 다시 적재](#테이블-하나-다시-적재하기)하세요.
 
 ### 행 수는 같고 체크섬이 다를 때
 
@@ -282,7 +307,10 @@ CDC only이고 이 세션에 Full Load 기록이 없으면 다시 적재할 테�
 ### 복구 방법
 
 설명되지 않은 불일치가 있으면 결과에 **How to recover** 카드가 나옵니다. 카드는 마이그레이션 유형에 맞는
-단계를 보여 줍니다.
+단계를 보여 줍니다. 다음 두 가지는 다시 적재하기만 해서는 해결되지 않으므로, 카드에 별도의 방법이 나옵니다.
+
+- **비교하지 못한 테이블(ERROR):** 원인을 고치고 **Re-check**를 선택합니다.
+- **고아 행:** [고아 행 고치기](#고아-행-고치기)를 보세요.
 
 **Full load only**
 
@@ -293,8 +321,13 @@ CDC only이고 이 세션에 Full Load 기록이 없으면 다시 적재할 테�
 
 **Full load + CDC 또는 CDC only**
 
-카드는 선택한 모든 테이블을 새 시작 지점에서 다시 적재하도록 안내합니다. 몇 개만 다르다면 [그
-테이블만 다시 적재](#테이블-하나-다시-적재하기)하세요.
+카드는 선택한 모든 테이블을 새 시작 지점에서 다시 적재하도록 안내합니다. 그 전에 다음을 확인하세요.
+
+- **지연 때문인지 확인합니다.** CDC가 아직 적용하지 않은 변경 때문에 차이가 날 수 있습니다. CDC가 따라잡을
+  때까지 기다린 뒤 **Re-check**를 선택하세요. CDC가 실행되지 않는 동안 소스가 바뀌었다면 먼저 CDC를 시작하세요.
+- **테이블 수를 확인합니다.** 몇 개만 다르다면 [그 테이블만 다시 적재](#테이블-하나-다시-적재하기)하세요.
+
+그래도 많은 테이블에 차이가 남아 있으면 카드의 단계를 따르세요.
 
 1. CDC가 실행 중이면 **Stop CDC**를 선택합니다.
 2. **Delete CDC infrastructure**를 선택하고, 인프라를 다시 배포합니다.

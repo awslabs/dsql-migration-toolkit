@@ -134,7 +134,7 @@ Validation は通常、テーブルを小さなページに分けて読みます
 | **Source has advanced since the snapshot — expected with CDC** | 切り替えの前に、ソースへの書き込みを止め、CDC をドレインしてから、Validation をもう一度実行します。 |
 | **Source has advanced since the snapshot — not replicated** | ソースへの書き込みを止め、**Row count + checksum** で Validation をもう一度実行します。違いのあるテーブルがあれば、**Drop & reload** で Full Load をもう一度実行します。 |
 | **Could not tell whether the source changed** | ソースへの書き込みを止め、Validation をもう一度実行します。 |
-| **Compared against the live source (no snapshot)** | 比較の基準になる開始位置がありませんでした。ソースへの書き込みを止め、Validation をもう一度実行します。 |
+| **Compared against the live source (no snapshot)** | 比較の基準になる開始位置がありませんでした。CDC only では正常です。ソースへの書き込みを止め、Validation をもう一度実行します。 |
 
 - **MySQL ソース:** ソースの現在の GTID を、開始位置の GTID と比較します。GTID がない場合は、binlog の位置を比較します。
 - **PostgreSQL ソース:** 結果は常に **Could not tell whether the source changed** です。
@@ -150,11 +150,28 @@ Validation は通常、テーブルを小さなページに分けて読みます
 
 | 結果 | 影響 | 対処 |
 |---|---|---|
-| 孤児行が見つかった | Not ready for cut-over になります。 | ソースで子の行を直すか、親の行を追加します。その変更をターゲットにも反映させます。 |
-| **N foreign key(s) not checked** | 判定には影響しません。親テーブルが Aurora DSQL にありません。 | 親テーブルを移行するか、Schema Conversion でその外部キーを外します。 |
+| 孤児行が見つかった | Not ready for cut-over になります。**Cut-over readiness** の **No orphan rows** の行が不合格になります。 | ソースで行を直します。[孤児行を直す](#孤児行を直す) を参照してください。 |
+| **N foreign key(s) not checked** | 判定には影響しません。親テーブルが Aurora DSQL にありません。 | 親テーブルを移行します。Aurora DSQL に外部キーが不要な場合は、Schema Conversion で **Preserve foreign keys** をオフにします。この設定は、すべての外部キーに適用されます。 |
 | **The orphan check could not run** | テーブルは一致とみなされません。行数とチェックサムは表示されたままです。 | **Orphan records** に示された原因を解消して **Re-check** を選択するか、**Check for orphan records** をオフにしてもう一度実行します。 |
 
 検査が失敗する例として、外部キー列の型が親のキーと合わなくなった場合があります。データが一致していれば、テーブルの結果は *orphan check could not run* になり、**Cut-over readiness** の **Orphan check ran** の行が不合格になります。ロードし直しても解決しません。**How to recover** にも、埋め戻すものがないと表示されます。
+
+### 孤児行を直す
+
+ロードし直すと、同じ孤児行がもう一度コピーされます。そのため、ソースで直してください。
+
+**孤児行を直すには**
+
+1. CDC が実行中の場合は、追いつくのを待ってから **Re-run validation** を選択します。子の行が親の行より先に届くことがあるためです。孤児行が残っている場合だけ、次の手順に進みます。
+2. ソースで子の行を直すか、親の行を追加します。
+3. その変更を Aurora DSQL に反映させます。CDC を使う場合は、CDC が反映します。Full load only の場合は、Full Load ステップで **Reload specific tables** を選択し、変更したテーブルを選びます。行を変更または削除した場合は、**Drop & reload** を選択します。
+4. **Re-run validation** を選択します。一致したテーブルには **Re-check** がありません。
+
+ほかのテーブルにも違いがある場合は、そのテーブルを先に修復してください ([§5.4](#54-不一致を調査して修復する))。親の行が Aurora DSQL にない場合も、孤児行になります。
+
+MySQL ソースで CDC を使う場合は、Aurora DSQL だけに孤児行があることがあります。`ON DELETE` や `ON UPDATE` の動作による変更を、CDC は伝えないためです。その場合は、[子のテーブルをロードし直してください](#テーブルを-1-つロードし直す)。
+
+Aurora DSQL に外部キーが不要な場合は、Schema Conversion で **Preserve foreign keys** をオフにします。この設定は、すべての外部キーに適用されます。次に、**Check for orphan records** をオフにしてから、Validation をもう一度実行してください。この検査は、**Preserve foreign keys** がオフでも、ソースの外部キーを調べます。
 
 ## 5.4 不一致を調査して修復する
 
@@ -183,7 +200,7 @@ Validation は通常、テーブルを小さなページに分けて読みます
 
 CDC の実行中に **ターゲットの行のほうが多い** 場合は、通常、ソースの `DELETE` がまだ適用されていません。ストリームが追いつくのを待ってから、**Re-check** を選択してください。
 
-それでも行が残る場合は、削除が失われています。または、Full Load から、新しいスナップショットを取った CDC の開始までの間に、ソースで行が削除されています。このとき **How to recover** には、*The target holds rows the source does not — a delete never landed* と表示されます。Append では行を消せません。[そのテーブルをロードし直してください](#テーブルを-1-つロードし直す)。
+それでも行が残る場合は、削除が失われています。または、Full Load から、新しいスナップショットを取った CDC の開始までの間に、ソースで行が削除されています。このとき **How to recover** には、*The target holds rows the source does not — a delete never landed* と表示されます。CDC の実行中は、見出しが *If the extra rows stay, a delete never landed* になります。Append では行を消せません。[そのテーブルをロードし直してください](#テーブルを-1-つロードし直す)。
 
 ### 行数が同じでチェックサムが異なる場合
 
@@ -219,7 +236,10 @@ CDC only で、このセッションに Full Load の記録がない場合は、
 
 ### How to recover カードの手順
 
-理由のわからない不一致があると、結果に **How to recover** カードが表示されます。カードには、移行タイプに合った手順が示されます。
+理由のわからない不一致があると、結果に **How to recover** カードが表示されます。カードには、移行タイプに合った手順が示されます。次の 2 つは、ロードし直すだけでは解決しないため、別の手順が表示されます。
+
+- **比較できなかったテーブル (ERROR):** 原因を解消してから **Re-check** を選択します。
+- **孤児行:** [孤児行を直す](#孤児行を直す) を参照してください。
 
 **Full load only**
 
@@ -228,7 +248,12 @@ CDC only で、このセッションに Full Load の記録がない場合は、
 
 **Full load + CDC または CDC only**
 
-カードの手順では、選択したすべてのテーブルを、新しい開始位置からロードし直します。違いのあるテーブルが少ない場合は、代わりに [そのテーブルだけをロードし直してください](#テーブルを-1-つロードし直す)。
+カードの手順では、選択したすべてのテーブルを、新しい開始位置からロードし直します。その前に、次のことを確認してください。
+
+- **遅延が原因かどうか:** CDC がまだ適用していない変更が、違いの原因になることがあります。CDC が追いつくのを待って **Re-check** を選択してください。CDC が動いていない間にソースが変更された場合は、先に CDC を開始します。
+- **テーブルの数:** 違いのあるテーブルが少ない場合は、代わりに [そのテーブルだけをロードし直してください](#テーブルを-1-つロードし直す)。
+
+それでも多くのテーブルに違いが残る場合は、カードの手順に従います。
 
 1. CDC が実行中の場合は、**Stop CDC** を選択します。
 2. **Delete CDC infrastructure** を選択し、もう一度デプロイします。

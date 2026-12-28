@@ -227,6 +227,9 @@ MySQL 스키마는 Aurora DSQL이 받아들이는 PostgreSQL 문법으로 번역
 적용하기 전에 각 테이블 카드에서 **Primary key** 전략을 고르세요. 나중에 키를 바꾸려면 CDC를 멈추고
 **Replace**를 실행한 뒤 테이블을 다시 적재해야 합니다([최종 상태](#최종-상태)).
 
+전략을 새로 고르면 테이블의 DDL이 다시 생성됩니다. 그 DDL을 편집했다면 도구가 편집 내용을 버리기 전에
+확인을 요청합니다.
+
 | 전략 | Aurora DSQL에서 키를 생성하는 주체 | 제공되는 경우 |
 |---|---|---|
 | **Server-generated (IDENTITY)** | Aurora DSQL | 소스가 생성하는 단일 컬럼 키일 때. 키가 `bigint`에 들어가면 기본값입니다. |
@@ -238,6 +241,17 @@ MySQL 스키마는 Aurora DSQL이 받아들이는 PostgreSQL 문법으로 번역
 MySQL `AUTO_INCREMENT` 키, 또는 PostgreSQL `serial` 키나 identity 키에 쓰는 전략입니다. 키는 캐시를 쓰는
 `bigint` identity가 됩니다. Full Load는 소스의 id를 그대로 유지합니다. 새 id에는 빈 번호가 생기고, 순서도
 대략적으로만 지켜집니다.
+
+**이 키를 참조하는 `numeric` 컬럼도 `bigint`가 됩니다.** Aurora DSQL은 `numeric` 컬럼에서 `bigint` 컬럼으로
+가는 외래 키를 거부합니다. MySQL `BIGINT UNSIGNED` 컬럼과 PostgreSQL `numeric` 컬럼이 여기에 해당합니다.
+
+- 바뀌는 컬럼은 카드와 **Conversion warnings**에 표시됩니다. 값이 9,223,372,036,854,775,807보다 큰 행은
+  적재되지 않습니다.
+- 이 키를 참조하는 테이블도 다시 적용하세요. Aurora DSQL에 이미 있다면 **Replace**를 쓰세요.
+- 직접 편집한 DDL은 도구가 바꾸지 않습니다. 카드에 표시된 컬럼을 DDL에서 `bigint`로 바꾸세요.
+
+외래 키의 타입이 서로 맞지 않으면 사전 점검이 실패하고 적재가 시작되지 않습니다. Aurora DSQL에 외래 키가 필요
+없다면 타입을 바꾸는 대신 **Preserve foreign keys**를 끄세요. 이 설정은 모든 외래 키에 적용됩니다.
 
 도구는 Full Load가 완전히 끝난 뒤, 그리고 cut over 때 한 번 더 각 identity를 적재된 id 다음으로 옮깁니다.
 그래서 cut over 후 애플리케이션의 첫 insert는 기존 id와 충돌하지
@@ -509,8 +523,8 @@ MySQL의 표시 폭(`INT(11)`)과 `ZEROFILL`은 MySQL이 숫자를 출력하는 
 - 복합 키에 속한 컬럼은 타입을 유지하고, 아무것도 값을 생성하지 않습니다. 애플리케이션이 값을 지정해야
   합니다.
 - `BIGINT UNSIGNED` 키는 `numeric(20,0)`이 되며, 마찬가지로 값이 생성되지 않습니다. 대신
-  **Server-generated (IDENTITY)** 전략을 고를 수 있습니다. 그러면 키가 `bigint`가 되고, 키가
-  9,223,372,036,854,775,807보다 큰 행은 적재되지 않습니다.
+  **Server-generated (IDENTITY)** 전략을 고를 수 있습니다. 그러면 키와 그 키를 참조하는 컬럼이 `bigint`가
+  되고, 키가 9,223,372,036,854,775,807보다 큰 행은 적재되지 않습니다.
 
 [기본 키 전략 선택](#기본-키-전략-선택)을 참고하세요.
 

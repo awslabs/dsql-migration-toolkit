@@ -99,7 +99,10 @@ def test_convert_table_extends_its_notes_with_the_helper() -> None:
         for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.Call) and "_pg_column_type_warnings" in ast.unparse(node.func)
     ]
-    assert calls == ["_pg_column_type_warnings(table, identity_key=identity_key)"]
+    assert calls == [
+        "_pg_column_type_warnings(table, identity_key=identity_key, "
+        "bigint_columns=bigint_columns)"
+    ]
     assert "unsupported_dsql_reason" not in source and "clamp_pg_character" not in source
 
 

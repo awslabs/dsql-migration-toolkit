@@ -176,7 +176,7 @@ point)**.
 | **Source has advanced since the snapshot — expected with CDC** | Before cut over, stop source writes, let CDC drain, and run Validation again. |
 | **Source has advanced since the snapshot — not replicated** | Stop source writes and run Validation again with **Row count + checksum**. If a table differs, run Full Load again with **Drop & reload**. |
 | **Could not tell whether the source changed** | Stop source writes and run Validation again. |
-| **Compared against the live source (no snapshot)** | The run had no start point to compare with. Stop source writes and run Validation again. |
+| **Compared against the live source (no snapshot)** | The run had no start point to compare with, which is normal with CDC only. Stop source writes and run Validation again. |
 
 - **MySQL source:** the tool compares the source's GTID with the start point's. Without GTID
   it compares the binlog position.
@@ -197,14 +197,40 @@ parent. The **Orphan records** section shows the result:
 
 | Result | Effect | What to do |
 |---|---|---|
-| Orphan rows found | Not ready for cut-over. | Correct the child rows or add the parent rows on the source, and get the change to the target. |
-| **N foreign key(s) not checked** | None on the verdict. The parent table is not on Aurora DSQL. | Migrate the parent table, or leave the foreign key out in Schema Conversion. |
+| Orphan rows found | Not ready for cut-over. **Cut-over readiness** shows a failed **No orphan rows** row. | Fix the rows on the source. See [Fix orphan rows](#fix-orphan-rows). |
+| **N foreign key(s) not checked** | None on the verdict. The parent table is not on Aurora DSQL. | Migrate the parent table. If you do not want foreign keys on Aurora DSQL, turn off **Preserve foreign keys** in Schema Conversion. This applies to all of them. |
 | **The orphan check could not run** | The table is not matched. Its counts and checksum stay visible. | Fix the cause that **Orphan records** names and choose **Re-check**, or turn off **Check for orphan records** and run again. |
 
 A check can fail, for example, because a foreign key column's type no longer matches its
 parent key. If the data matched, the table's result reads *orphan check could not run*, and
 **Cut-over readiness** shows a failed **Orphan check ran** row. A reload does not help: **How
 to recover** says there is nothing to backfill.
+
+### Fix orphan rows
+
+A reload copies the same orphan rows again, so fix them on the source.
+
+**To fix orphan rows**
+
+1. If CDC is running, let it catch up and choose **Re-run validation**. A child row can arrive
+   before its parent. Continue only if the orphan rows stay.
+2. On the source, correct the child rows or add their parent rows.
+3. Get the change to Aurora DSQL. CDC carries it. With Full load only, choose **Reload
+   specific tables** on the Full Load step and select the tables that you changed. Choose
+   **Drop & reload** if you changed or deleted rows.
+4. Choose **Re-run validation**. A table that matched has no **Re-check**.
+
+If other tables also differ, repair them first ([§5.4](#54-investigate-and-repair-a-mismatch)).
+A parent row that is missing on Aurora DSQL also leaves orphan rows.
+
+With a MySQL source and CDC, a row can be an orphan on Aurora DSQL only, because CDC does not
+carry the changes of an `ON DELETE` or `ON UPDATE` action. In that case,
+[reload the child table](#reload-one-table).
+
+If you do not want foreign keys on Aurora DSQL, turn off **Preserve foreign keys** in Schema
+Conversion. This applies to all of them. Then turn off **Check for orphan records** and run
+Validation again. The check covers the source's foreign keys, also when **Preserve foreign keys**
+is off.
 
 ## 5.4 Investigate and repair a mismatch
 
@@ -248,8 +274,8 @@ until the stream catches up, then choose **Re-check**.
 
 If the rows stay, the delete was lost, or the rows were deleted between the Full Load and a
 CDC start that took a new snapshot. **How to recover** then shows *The target holds rows the
-source does not — a delete never landed*. Appending cannot remove a row, so
-[reload that table](#reload-one-table).
+source does not — a delete never landed*. While CDC runs, the title is *If the extra rows stay,
+a delete never landed*. Appending cannot remove a row, so [reload that table](#reload-one-table).
 
 ### A checksum difference with equal row counts
 
@@ -295,7 +321,10 @@ CDC procedure in [How to recover](#how-to-recover).
 ### How to recover
 
 For an unexplained mismatch, the result shows a **How to recover** card with the steps for
-your migration.
+your migration. Two findings have their own steps, because a reload alone does not fix them:
+
+- **A table that could not be compared (ERROR):** fix the cause, then choose **Re-check**.
+- **Orphan rows:** see [Fix orphan rows](#fix-orphan-rows).
 
 **Full load only**
 
@@ -307,8 +336,14 @@ your migration.
 
 **Full load + CDC, or CDC only**
 
-The card reloads every selected table from a new start point. If only a few tables differ,
-[reload those tables](#reload-one-table) instead.
+The card reloads every selected table from a new start point. Before you do that:
+
+- **Rule out lag.** A difference can be a change that CDC has not applied yet. Let CDC catch
+  up and choose **Re-check**. If the source changed while CDC was not running, start CDC first.
+- **Count the tables.** If only a few tables differ, [reload those tables](#reload-one-table)
+  instead.
+
+If the difference stays on many tables, follow the steps on the card:
 
 1. If CDC is running, choose **Stop CDC**.
 2. Choose **Delete CDC infrastructure**, then deploy it again.

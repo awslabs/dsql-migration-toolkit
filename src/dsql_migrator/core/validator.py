@@ -3699,14 +3699,10 @@ def render_text_report(report: ValidationReport) -> str:
     match_label = "Data identical" if is_checksum else "Row counts match"
     # G141: a table not matched only because its orphan check could not run counts with the
     # data that matched (the Orphan check line below says why it is not matched), as on the
-    # Validation step's readiness panel.
+    # Validation step's readiness panel. Orphan rows have their own line too.
     matched_count = sum(1 for i in report.items if i.matched)
     orphan_only = sum(1 for i in report.items if i.orphan_check_only)
-    data_ok = report.is_match or (
-        orphan_only > 0
-        and matched_count + orphan_only == len(report.items)
-        and not report.orphan_findings
-    )
+    data_ok = matched_count + orphan_only == len(report.items)
     lines.append(
         f"- {match_label}: {'yes' if data_ok else 'NO'} "
         f"({matched_count}/{len(report.items)} tables matched"
@@ -3805,6 +3801,11 @@ def render_text_report(report: ValidationReport) -> str:
         f"- No table errors: {'yes' if not errored else 'NO'} "
         f"({len(errored)} table(s) errored)"
     )
+    if report.orphan_findings:
+        lines.append(
+            f"- No orphan rows: NO ({len(report.orphan_findings)} foreign key(s) with orphan "
+            "rows, listed below)"
+        )
     lines.append("")
 
     lines.append(f"Tables ({len(report.items)}):")
