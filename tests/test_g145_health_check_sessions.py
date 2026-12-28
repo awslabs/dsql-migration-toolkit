@@ -134,6 +134,7 @@ def test_health_checks_leave_no_session_and_a_browser_gets_its_page(tmp_path) ->
     assert result["clients_after_prune"] == 0
     assert result["browser_sees_app"] is True and result["browser_sees_failure"] is False
     assert set(result["after_browser"].values()) == {1}, result["after_browser"]  # one session
+    assert result["source_after_restart"] == "saved.example"
     assert result["aws_refused"] == []
 
 

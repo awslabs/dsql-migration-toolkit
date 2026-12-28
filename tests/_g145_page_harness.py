@@ -11,7 +11,9 @@ the app's real page in NiceGUI's in-process user simulation (no server, no socke
 2. prunes every client that never connected, as NiceGUI's prune timer does after 60 s;
 3. opens ``/`` in one simulated browser (``nicegui.testing.User``: the GET and the
    websocket handshake) and reads whether the app is shown and the store sizes;
-4. with ``--broken``, replaces ``build_page`` with one that raises and opens ``/`` in a
+4. saves a session for that browser, empties every store as a restart does, and opens ``/``
+   in the browser again: the page should bring the saved session back;
+5. with ``--broken``, replaces ``build_page`` with one that raises and opens ``/`` in a
    simulated browser, which should see the error notice.
 
 Every AWS request is refused, and all state goes to the directory given as the first
@@ -89,6 +91,25 @@ async def _sees(user: User, text: str) -> bool:
         return False
 
 
+async def _source_after_restart(user: User) -> "str | None":
+    """The source host of the browser's session after a save, a restart and a page load."""
+    from dsql_migrator.core.session_state_store import SessionSnapshot
+
+    (session_id,) = app_module.SESSION_STORE._states
+    app_module.SESSION_STATE_STORE.save(
+        SessionSnapshot(
+            session_id=session_id, source_type="mysql", source_host="saved.example",
+            source_port=3306, source_database="shop", source_username="app",
+        )
+    )
+    for name in STORES[:-1]:  # the last one holds nothing that is saved
+        getattr(app_module, name).clear(session_id)
+    await user.open("/")
+    await asyncio.sleep(0.5)
+    config = app_module.SESSION_STORE.get_or_create(session_id).source_config
+    return config and config.host
+
+
 async def run() -> dict:
     result: dict = {}
     if BROKEN:
@@ -116,6 +137,8 @@ async def run() -> dict:
             result["browser_sees_app"] = await _sees(user, "Aurora DSQL Migration Toolkit")
             result["browser_sees_failure"] = await _sees(user, "The page could not be built")
             result["after_browser"] = _sessions()
+            if not BROKEN:
+                result["source_after_restart"] = await _source_after_restart(user)
     result["aws_refused"] = REFUSED
     return result
 
