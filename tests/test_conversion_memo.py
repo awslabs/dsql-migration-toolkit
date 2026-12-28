@@ -340,6 +340,41 @@ def test_a_recheck_converts_only_on_its_job(
     assert [(inv is s.inventory, main) for inv, _e, main in conversions] == [(True, False)]
 
 
+def test_an_edit_during_a_recheck_does_not_change_its_second_part(
+    monkeypatch, no_target_catalog
+) -> None:
+    s = _Session(monkeypatch, _small())
+    s.validation.set_result(
+        _report("app.users", "app.orders").model_copy(update={"mode": ValidationMode.ROW_COUNT})
+    )
+    # A table with a dead-lettered change is compared by CHECKSUM: a part of its own, first.
+    monkeypatch.setattr(
+        "dsql_migrator.ui.validation.cdc_checksum_forced_tables", lambda _state: {"app.users"}
+    )
+    parts: list = []
+
+    class _Compare:
+        def __init__(self, inputs):
+            parts.append(inputs)
+
+        def validate(self, _source, _target, tables, *_a, **_k):
+            if len(parts) == 1:
+                _edited_ddl(s)
+                s.migrations.get_or_create("s1").set_lob_exclusion("app.orders", "placed_at", True)
+            return _report(*(t.name for t in tables))
+
+    monkeypatch.setattr(s, "_validator", _Compare)
+    content, _runner = s.screen("validation")
+    cells = dict(zip(content.__code__.co_freevars, content.__closure__ or ()))
+    cells["_recheck"].cell_contents(["app.users", "app.orders"])
+    assert s.jobs.wait(s.validation.job_id, timeout=30.0)
+    assert [[t.name for t in part.inventory.tables] for part in parts] == [
+        ["app.users"], ["app.orders"]
+    ]
+    assert parts[1].target_types["app.orders"]["placed_at"] == "timestamptz"
+    assert not parts[1].excluded_columns.get("app.orders")
+
+
 # ---------------------------------------------------------------------------
 # What the conversion depends on: a change of any of it is seen at once
 # ---------------------------------------------------------------------------
