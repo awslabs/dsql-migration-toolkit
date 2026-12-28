@@ -61,7 +61,8 @@ Validation は、移行した Aurora DSQL の各テーブルをソースのテ�
 | **Row counts match, but records are unverified** | キーが単一の整数列であるテーブルが 1 つもないため、レコードを突き合わせていません。 | **Row count + checksum** でもう一度実行します。Cut over は、その結果を待ちます。 |
 | **Tables match — cut over waits until the result covers every migrated table** | 後から選択したテーブルに、まだ結果がありません。 | そのテーブルをロードして Validation をもう一度実行するか、**Objects to validate** でオフにします。 |
 | **Tables match — cut over waits …** または **is held …** (CDC の変更、REPLICA IDENTITY、ソースのスキーマのいずれかが示される) | テーブルは一致していますが、CDC が変更を取りこぼした可能性があります。 | **Re-check N table(s) with CHECKSUM** が表示されていれば選択します。[§5.5](#55-cdc-の-dead-letter-と切り替え)、[§5.6](#56-リキーされた-postgresql-テーブルと切り替え)、[§5.7](#57-ソーススキーマの変更と切り替え) を参照してください。 |
-| **Every difference is explained — accept the gap or fix the source and reload** | 欠けているのは、ロードで格納できなかった行だけです。 | [欠けている行](#欠けている行) を参照してください。 |
+| **Tables changed after they were validated — cut over waits** または **A Full Load is running — cut over waits until it finishes** | 比較の後に、テーブルがロードし直されたか、Schema Conversion で作り直されました。 | ロードが終わるのを待ってから、通知に示されたテーブルを **Re-check** します。 |
+| **The missing rows are explained — accept the gap or fix the source and reload** | 欠けているのは、ロードで格納できなかった行だけです。そのテーブルのほかの行の値が同じかどうかは、確認されていません。 | [欠けている行](#欠けている行) を参照してください。 |
 | **Not ready for cut-over** | 合格しなかったテーブルがあるか、孤児行が見つかりました。 | [§5.4](#54-不一致を調査して修復する) を参照してください。 |
 
 **Per-table results** で **match** 以外になったテーブルには、次のいずれかの結果が表示されます。
@@ -72,7 +73,9 @@ Validation は、移行した Aurora DSQL の各テーブルをソースのテ�
 | *orphan check could not run* | データは一致しましたが、孤児行の検査が失敗しました。 | [§5.3](#53-孤児行の検査) を参照してください。 |
 | **ERROR** | テーブルを比較できませんでした。ほかのテーブルには影響しません。 | メッセージに示された原因を解消し、**Re-check** を選択します。 |
 
-**Cut over** ステップにランブックが表示されるのは、すべてのテーブルが合格し、孤児行がなく、§5.5〜§5.7 の CDC の確認にも問題がない場合だけです。例外は 2 つあり、どちらも Cut over ステップでの判断が必要です。1 つは、理由がわかっている不足を受け入れる場合です。もう 1 つは、CDC の確認を [省略して続ける](#continue-without-this-check-で続ける) 場合です。
+**Cut over** ステップにランブックが表示されるのは、すべてのテーブルが合格し、孤児行がなく、比較の後に変わったテーブルがなく、§5.5〜§5.7 の CDC の確認にも問題がない場合だけです。例外は 2 つあり、どちらも Cut over ステップでの判断が必要です。1 つは、理由がわかっている不足を受け入れる場合です。もう 1 つは、CDC の確認を [省略して続ける](#continue-without-this-check-で続ける) 場合です。
+
+新しい Full Load を開始すると、最後の結果は消去されます。ロードの後に Validation をもう一度実行してください。再試行や一部のテーブルのロードし直しでは結果が残るので、そのテーブルだけを **Re-check** します。
 
 Full load + CDC では、Full Load の後、CDC を開始する前に選択を外したテーブルは検証されません。最後のレポートがその変更より古い場合は、Validation をもう一度実行してください。
 
@@ -166,7 +169,9 @@ Validation は通常、テーブルを小さなページに分けて読みます
 **理由がすべてわかっている不足を解消するには**、次のどちらかを行います。
 
 - ソースの値を上限より小さくしてから、テーブルをロードし直します。値を直さずにロードし直しても、解消しません。
-- **Cut over** ステップで **Accept the N-row gap and continue to cut-over** を選択します。その行は Aurora DSQL に存在しないままになります。
+- **Cut over** ステップで **Accept the N-row gap and continue to cut-over** を選択します。その行は Aurora DSQL に存在しないままになります。Validation を新しく実行したとき、または **Re-check** で不足の内容が変わったときは、もう一度確認を求められます。
+
+行が欠けている間、チェックサムは必ず異なります。そのため、そのテーブルのほかの行の値が同じかどうかは、チェックサムでは確認できません。
 
 アプリを再起動すると、格納できなかった行の数の記録が失われ、不足は理由のわからないものとして報告されます。**Full Load error log** と照らし合わせてください。
 

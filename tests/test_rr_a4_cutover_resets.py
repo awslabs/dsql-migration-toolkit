@@ -37,9 +37,11 @@ _FK_OUTCOMES = {
     "_cutover_objects_check",
     "_cutover_objects_check_job_id",
 }
-# What belongs to one verdict: the cut-over identity sync and the three gate waivers. A
-# schema REPLACE keeps them (and the restore job id), a new verdict or a re-run does not.
+# What belongs to one verdict: the cut-over identity sync, the accepted row gap and the three
+# gate waivers. A schema REPLACE keeps them (and the restore job id), a new verdict or a
+# re-run does not.
 _VERDICT_SCOPED = {
+    "accept_explained_gap",
     "_cutover_identity_sync",
     "_cutover_identity_sync_failed",
     "_cutover_identity_sync_covered",

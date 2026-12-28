@@ -126,6 +126,7 @@ _SIGNATURE_COVERAGE: dict[str, str] = {
     "validation_rechecked_at": "signature",
     "validation_run_started_at": "covered by _validation_sig (set with the report it dates)",
     "validation_compared_from": "covered by _validation_sig (set with completed_at / rechecked_at)",
+    "validation_tables_recreated_at": "signature",
     "validation_cdc_dlq_waiver": "signature",
     "validation_cdc_replica_identity_waiver": "signature",
     "validation_cdc_catalog_drift_waiver": "signature",

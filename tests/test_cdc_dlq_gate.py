@@ -598,7 +598,7 @@ def test_the_release_gate_still_decides_first(monkeypatch, kind):
                                       missing_on_target=3, consistent=False),
         )
         s.validate(quarantined, mode=ValidationMode.CHECKSUM)
-        expect = "Every difference is explained — cut-over needs your sign-off"
+        expect = "The missing rows are explained — cut-over needs your sign-off"
     s.vs.cutover_dlq_waiver = _waiver({"app.t": 99}, read_problem="failed")
     s.render()
     assert expect in s.body()

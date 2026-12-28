@@ -934,6 +934,9 @@ def build_data_migration_screen(
         # validation record of those keys and Cut over's own result go too, so an old
         # settled read can never open Finish over keys this run drops.
         migration_state.forget_applied_foreign_keys()
+        # ...and so does the last validation. A retry or a per-table reload keeps it: a
+        # re-check of the reloaded tables updates that result.
+        migration_state.discard_validation(job_manager)
         # A NEW run is a NEW decision, so the previous run's accepted gap does not carry
         # into it. It used to: the flag was read at run time, so an operator who accepted a
         # 3-row gap and then pressed "Re-run Full Load" got a run that finished green with
@@ -958,7 +961,11 @@ def build_data_migration_screen(
         )
         session.set_workflow(
             with_status(
-                session.workflow, WorkflowStep.FULL_LOAD, StepStatus.IN_PROGRESS
+                with_status(
+                    session.workflow, WorkflowStep.VALIDATION, StepStatus.NOT_STARTED
+                ),
+                WorkflowStep.FULL_LOAD,
+                StepStatus.IN_PROGRESS,
             )
         )
 

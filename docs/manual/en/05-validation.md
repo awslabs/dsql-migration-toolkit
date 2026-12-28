@@ -81,7 +81,8 @@ The following table lists the verdicts at the top of the result.
 | **Row counts match, but records are unverified** | No table has a single-column integer key, so no record was reconciled. | Run again with **Row count + checksum**. Cut over waits for it. |
 | **Tables match — cut over waits until the result covers every migrated table** | A table you selected later has no result. | Load it and run Validation again, or turn it off under **Objects to validate**. |
 | **Tables match — cut over waits …** or **is held …**, naming CDC changes, REPLICA IDENTITY or the source schema | The tables match, but CDC may have missed a change. | Choose **Re-check N table(s) with CHECKSUM** if it is offered. See [§5.5](#55-cdc-dead-letters-and-cut-over), [§5.6](#56-re-keyed-postgresql-tables-and-cut-over) or [§5.7](#57-source-schema-changes-and-cut-over). |
-| **Every difference is explained — accept the gap or fix the source and reload** | The only missing rows are rows that the load could not store. | See [Missing rows](#missing-rows). |
+| **Tables changed after they were validated — cut over waits** or **A Full Load is running — cut over waits until it finishes** | A table was loaded again, or recreated in Schema Conversion, after the comparison. | Let the load finish, then **Re-check** the tables that the notice names. |
+| **The missing rows are explained — accept the gap or fix the source and reload** | The only missing rows are rows that the load could not store. The values of the other rows in those tables are not proven. | See [Missing rows](#missing-rows). |
 | **Not ready for cut-over** | At least one table did not pass, or orphan rows were found. | See [§5.4](#54-investigate-and-repair-a-mismatch). |
 
 A table in **Per-table results** that is not a **match** has one of these results:
@@ -93,9 +94,12 @@ A table in **Per-table results** that is not a **match** has one of these result
 | **ERROR** | The table could not be compared. Other tables are not affected. | Fix the cause that the message names, then choose **Re-check**. |
 
 The **Cut over** step shows its runbook only when every table passes, no orphan row was
-found, and the CDC checks in 5.5–5.7 are clear. Two exceptions need your decision there: an
-explained gap that you accept, and a CDC check that you
+found, no table changed after it was compared, and the CDC checks in 5.5–5.7 are clear. Two
+exceptions need your decision there: an explained gap that you accept, and a CDC check that you
 [continue without](#continue-without-this-check).
+
+A new Full Load clears the last result, so run Validation again after it. A retry or a reload of
+single tables keeps the result, and you **Re-check** only those tables.
 
 With Full load + CDC, a table that you deselect after the Full Load, before CDC starts, is not
 validated. If your last report is older than that change, run Validation again.
@@ -222,7 +226,11 @@ A table with fewer target rows has one of these causes:
 - Reduce the source value below the limit, then reload the table. A reload alone does not
   help.
 - On the **Cut over** step, choose **Accept the N-row gap and continue to cut-over**. Those
-  rows will not exist on Aurora DSQL.
+  rows will not exist on Aurora DSQL. A new Validation run, or a **Re-check** that finds a
+  different gap, asks you again.
+
+A checksum always differs while a row is missing. It therefore does not prove the values of the
+other rows in that table.
 
 After an app restart, the tool no longer knows how many rows were dropped and reports the
 gap as unexplained. Compare it with the **Full Load error log**.

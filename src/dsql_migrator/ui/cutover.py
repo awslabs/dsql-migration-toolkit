@@ -1754,6 +1754,11 @@ def build_cutover_screen(
             covered=full_load_covered_tables(migration_state, job_manager),
         )[0]
 
+    def _cutover_stale() -> StaleTables:
+        """The tables whose Aurora DSQL copy changed after the last validation compared
+        them (a retry, a reload, a schema REPLACE). One job read, no other I/O."""
+        return validation_stale_tables(validation_state, migration_state, job_manager)
+
     def _cutover_load_pending() -> bool:
         """Validation's own prerequisite (Data Migration) is not met: the scope hold then
         points at the step that can be opened. Reads the workflow only."""
@@ -1795,6 +1800,11 @@ def build_cutover_screen(
                 "first.",
                 type="warning",
             )
+            return
+        # ...nor rows that changed after it compared them.
+        _stale = _cutover_stale()
+        if _stale:
+            ui.notify(f"{stale_tables_hold(_stale)[1]}.", type="warning")  # type: ignore[attr-defined]
             return
         # No job: mark DONE as the user's acknowledgement that they've cut over.
         session.set_workflow(
@@ -2053,6 +2063,15 @@ def build_cutover_screen(
                 )
             return
 
+        # A match describes the rows it compared. While a reload runs, after one failed, and
+        # until the changed tables are compared again, it must not open the runbook.
+        _stale = _cutover_stale()
+        if _stale:
+            _tone, _header, _body = stale_tables_hold(_stale)
+            with _section(ui, icon="fact_check", title="Validate the changed tables"):
+                render_notice(ui, tone=_tone, header=_header, body=_body)
+            return
+
         release = cutover_release_state(
             summary, gap_accepted=validation_state.accept_explained_gap
         )
@@ -2072,13 +2091,13 @@ def build_cutover_screen(
                 render_notice(
                     ui,
                     tone="warning",
-                    header="Every difference is explained — cut-over needs your sign-off",
+                    header="The missing rows are explained — cut-over needs your sign-off",
                     body=(
-                        f"Validation found no unexplained difference. The {rows} "
-                        f"{row_noun} missing from {len(tables)} {table_noun} "
+                        f"The {rows} {row_noun} missing from {len(tables)} {table_noun} "
                         f"({', '.join(tables)}) are exactly the rows the migration "
                         "already reported dropping, because DSQL could not store those "
-                        "values — reloading will not change that. Cutting over means "
+                        "values — reloading will not change that. Every other table "
+                        f"matched. {explained_gap_unproven(tables)} Cutting over means "
                         f"accepting that those {row_noun} will not exist on the target. "
                         "Confirm below to unlock the runbook, or fix the source value(s) "
                         "and re-run Validation for a full match instead."
@@ -2378,7 +2397,8 @@ def build_cutover_screen(
                 header="Cutting over with an accepted gap",
                 body=(
                     f"You accepted that {rows} {row_noun} could not be migrated "
-                    f"({', '.join(tables)}). Everything else matched. Those {row_noun} "
+                    f"({', '.join(tables)}). Every other table matched. "
+                    f"{explained_gap_unproven(tables)} Those {row_noun} "
                     "will be absent on DSQL after cut-over — keep the source available "
                     "if you may still need them."
                 ),
@@ -3178,8 +3198,12 @@ def _render_cutover_section(
                  "that long before it is applied or dead-lettered, and its lag can "
                  f"take a minute or two to show. {source_engine} and DSQL now hold the "
                  "same rows."),
-                ("4", "Re-run validation here for the final go/no-go — do this AFTER "
-                 "the drain (step 3). Cut over only on a clean MATCH (or differences "
+                ("4", "Re-run validation here for the final go/no-go in Row count + "
+                 "checksum mode — do this AFTER the drain (step 3). Equal row counts do "
+                 "not show an UPDATE that never arrived; the checksum does. It reads "
+                 "every row on both sides while writes are stopped, so plan the "
+                 "maintenance window for it when tables are very large. Cut over only on "
+                 "a clean MATCH (or differences "
                  "you can fully explain). This final run also advances the sequence "
                  "of each identity key (only sequences a column owns) past the rows "
                  "CDC delivered, so the app's first insert after cut-over cannot "
@@ -4243,6 +4267,7 @@ def _render_cutover_defaults_block(
 # ITS end (to re-export the names above): either module can then be imported first.
 from dsql_migrator.ui.validation import (  # noqa: E402
     DriftDisplay,
+    StaleTables,
     ValidationState,
     ValidationStore,
     ValidationSummary,
@@ -4260,11 +4285,14 @@ from dsql_migrator.ui.validation import (  # noqa: E402
     _split_not_identity,
     _with_identity_tables,
     cutover_release_state,
+    explained_gap_unproven,
     format_drift,
     full_load_covered_tables,
     resync_identity_sequences,
     session_exclusion_split,
+    stale_tables_hold,
     summarize_validation,
     validation_scope_gap,
+    validation_stale_tables,
     verdict_evidence_caveats,
 )

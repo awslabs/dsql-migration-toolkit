@@ -37,8 +37,9 @@ Cut over는 애플리케이션이 소스 사용을 멈추고 Aurora DSQL을 쓰�
 
 ### Cut over 화면에 순서가 나오는 조건
 
-**Cut over** 화면의 순서는 Validation 결과가 일치해야 나옵니다. 일치하지 않더라도, 차이가 모두 적재가 보고한
-행이고 그 차이를 받아들이기로 했다면 나옵니다. CDC 마이그레이션이라면 다음 확인도 모두 통과해야 합니다.
+**Cut over** 화면의 순서는 Validation 결과가 일치해야 나옵니다. 일치하지 않더라도, 누락된 행이 모두 적재가
+보고한 행이고 그 차이를 받아들이기로 했다면 나옵니다. Validation 뒤에 테이블을 다시 적재하거나 다시 만들면, 그
+테이블을 **Re-check**할 때까지 순서가 나오지 않습니다. CDC 마이그레이션이라면 다음 확인도 모두 통과해야 합니다.
 
 - [Dead letter](05-validation.md#55-cdc-dead-letter와-cut-over)
 - [재키잉된 PostgreSQL 테이블](05-validation.md#56-재키잉된-postgresql-테이블과-cut-over)
@@ -76,8 +77,9 @@ Cut over는 애플리케이션이 소스 사용을 멈추고 Aurora DSQL을 쓰�
 3. **최종 드레인을 기다립니다.** Stream lag에 `caught up`이 다시 나오고, 소스의 마지막 쓰기 후 최소 5분이 지날
    때까지 기다립니다. 고유 인덱스와 관련된 변경은 CDC가 그만큼 오래 붙잡고 있을 수 있고, 지연에 나타나기까지
    1~2분이 걸릴 수 있습니다.
-4. **다시 검증합니다.** 일치할 때만 계속합니다. Dead letter가 있는 테이블은 도구가 자동으로 체크섬으로
-   비교합니다.
+4. **Row count + checksum**으로 **다시 검증합니다.** 일치할 때만 계속합니다. 행 수가 같아도 반영되지 않은
+   update는 드러나지 않습니다. 체크섬은 쓰기가 멈춘 동안 양쪽의 모든 행을 읽으므로, 매우 큰 테이블이 있으면 그
+   시간을 점검 시간에 포함하세요.
 5. **Aurora DSQL을 준비합니다.** *I have frozen source writes, both CDC connectors are RUNNING, and CDC has
    drained to zero lag* 확인란이 있으면 먼저 선택하세요. 도구가 대신 확인해 주지 않으므로 실제로 그런지 직접
    확인해야 합니다. 그런 다음 **Cut over** 화면에 나온 항목을 모두

@@ -2430,12 +2430,21 @@ class TableValidationResult(BaseModel):
         Requires an exact match, not merely "some rows were quarantined": a table that
         dropped 1 row but is 4 rows short has 3 rows unaccounted for, and calling that
         "expected" is how a real loss would slip through the one check meant to catch
-        it. Only meaningful when the table did not match and something was dropped.
+        it. A record reconciliation that ran must agree: 5 missing and 2 extra rows leave
+        the same deficit as 3 dropped ones. Only meaningful when the table did not match
+        and something was dropped.
         """
         return (
             not self.matched
             and self.rows_quarantined > 0
             and self.deficit == self.rows_quarantined
+            and (
+                self.reconcile is None
+                or (
+                    self.reconcile.extra_on_target == 0
+                    and self.reconcile.missing_on_target == self.rows_quarantined
+                )
+            )
             # Values in an excluded column are not explained by dropped rows.
             and not self.excluded_values_block
             # Nor is an orphan check that could not run (G140): accepting the gap must not

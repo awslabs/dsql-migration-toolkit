@@ -38,8 +38,9 @@ Complete the following preparations before the day that you switch the applicati
 
 ### When the Cut over screen shows the steps
 
-The **Cut over** screen shows the steps only when Validation is a match, or when every difference is a row that the
-load reported and you accept that gap. For a CDC migration, the following checks must also be clear:
+The **Cut over** screen shows the steps only when Validation is a match, or when every missing row is a row that the
+load reported and you accept that gap. If you load or recreate a table after Validation, the steps
+wait until you **Re-check** it. For a CDC migration, the following checks must also be clear:
 
 - [Dead letters](05-validation.md#55-cdc-dead-letters-and-cut-over)
 - [Re-keyed PostgreSQL tables](05-validation.md#56-re-keyed-postgresql-tables-and-cut-over)
@@ -77,8 +78,9 @@ from step 2 until the application runs on Aurora DSQL.
 3. **Wait for the final drain.** Wait until Stream lag shows `caught up` again, and at least 5 minutes after the
    last source write. CDC can hold a change to a unique index that long, and the lag can take a
    minute or two to show it.
-4. **Validate again.** Continue only on a match. The tool compares tables with dead letters by
-   checksum automatically.
+4. **Validate again** with **Row count + checksum**. Continue only on a match. Equal row counts do not
+   show an update that never arrived. The checksum reads every row on both sides while writes are
+   stopped, so allow time for it when tables are very large.
 5. **Prepare Aurora DSQL.** First select *I have frozen source writes, both CDC connectors are RUNNING,
    and CDC has drained to zero lag*, if it is shown. The tool does not check this for you. Then
    complete the items that the **Cut over** screen lists
