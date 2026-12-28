@@ -997,6 +997,19 @@ def test_an_apply_job_that_fails_is_not_put_back_as_a_refused_one(monkeypatch, g
     assert "the target closed the connection" in s.conv_state.error
 
 
+def test_a_retry_starts_its_progress_at_zero_while_it_asks_for_cdc_pipelines(monkeypatch) -> None:
+    # The job asks for up to 10 s before its first object, and the screen showed the counts
+    # of the run before: "45 of 45 objects".
+    s = _replace(monkeypatch, results=_failed_items())
+    s.conv_state.start_apply(45)
+    for _ in range(45):
+        s.conv_state.record_apply_progress(_failed_items()[0])
+    _retry_failed(s)
+    s.ui.click("Confirm REPLACE")
+    assert len(s.jobs.works) == 1
+    assert (s.conv_state.apply_done, s.conv_state.apply_total) == (0, 1)
+
+
 @pytest.mark.parametrize("mode,button", [
     (ApplyMode.REPLACE, "Confirm REPLACE"), (ApplyMode.SKIP_IF_EXISTS, "Replace"),
 ])

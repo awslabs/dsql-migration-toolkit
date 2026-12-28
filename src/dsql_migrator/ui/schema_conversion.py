@@ -1537,8 +1537,8 @@ class SchemaConversionState:
     def start_apply(self, total: int) -> None:
         """Reset live progress for a new apply run of ``total`` objects.
 
-        Called by the background apply worker before applying so the UI poller
-        can show ``done of total`` progress as objects finish.
+        Called before the apply job is submitted so the UI poller can show
+        ``done of total`` progress as objects finish.
         """
         with self._lock:
             self._apply_total = total
@@ -2248,7 +2248,6 @@ def build_schema_conversion_screen(
 
                 return _wrapped
 
-            conv_state.start_apply(len(objects))
             # Bracket the per-object stream with a run-level start/summary so the
             # downloadable log has a "42 of 45 applied, 3 failed" roll-up (mirroring
             # Full Load's run started/completed), not just an unbracketed list of
@@ -2332,6 +2331,9 @@ def build_schema_conversion_screen(
                     data=_apply_data,
                 )
 
+        # Before the job: it asks for CDC pipelines first, and the screen would show the
+        # counts of the run before.
+        conv_state.start_apply(len(objects))
         conv_state.job_id = job_manager.submit(work)
 
     def _selected_apply_names() -> set[str]:
