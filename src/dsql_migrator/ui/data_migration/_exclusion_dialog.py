@@ -29,6 +29,12 @@ from dsql_migrator.core.exclusion_rules import (
     split_rule_comment,
     synthesis_gaps,
 )
+from dsql_migrator.ui.data_migration._cdc_live_writers import (
+    CDC_WRITERS_HEADER,
+    read_cdc_writers,
+    writers_route,
+    writers_text,
+)
 from dsql_migrator.ui.data_migration._models import (
     SCROLL_TO_MIGRATION_TYPE_JS,
     _CDC_MIGRATION_TYPES,
@@ -1601,8 +1607,9 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
     )
     # The views a drop of the popup's tables re-creates (v0.1.601), resolved by the read.
     view_drops = _reload_view_drops(inputs)
+    # "writers": the running CDC pipelines that refused the last click.
     held = {"text": text, "timer": None, "shown": None, "action": None, "closed": False,
-            "triggers": _TRIGGERS_UNREAD if reads_triggers else {}}
+            "triggers": _TRIGGERS_UNREAD if reads_triggers else {}, "writers": ()}
     convert: set = set()
     view: dict = {}
     _apply_route_view(view, lob_filter)
@@ -1677,6 +1684,12 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
                     ui, ctx, held["triggers"], tables, dropped_views,
                     view_copies=view_drops.copies(dropped_views) if dropped_views else None,
                 )
+            if held["writers"]:
+                render_notice(
+                    ui, tone="error", header=CDC_WRITERS_HEADER,
+                    body=f"Nothing was saved. {writers_text(held['writers'])} "
+                    f"{writers_route(state, held['writers'])}",
+                )
             label = (f"Drop & reload {tables[0]}" if len(tables) == 1
                      else f"Drop & reload {len(tables)} tables" if tables else "Save")
             with ui.row().classes("w-full justify-end gap-2"):
@@ -1701,6 +1714,7 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
 
         def _on_edit(value: str) -> None:
             held["text"] = value or ""
+            held["writers"] = ()
             _sync_example(example, held["text"])
             # The confirm names the tables it drops: until the preview caught up with this
             # text, there is nothing to confirm.
@@ -1709,7 +1723,25 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
             _cancel_timer(held)
             held["timer"] = ui.timer(_DEBOUNCE_SECONDS, _run_preview_now, once=True)
 
-        def _save() -> None:
+        async def _check_writers(shown) -> None:
+            # Before anything is saved: rules whose reload is refused would be taken for what
+            # the tables were loaded with.
+            from nicegui import run
+
+            held["action"].set_enabled(False)
+            found = (await run.io_bound(
+                read_cdc_writers, ctx.session, state, shown[1])).found
+            if held["closed"] or held["shown"] != shown:
+                return  # closed or edited meanwhile: that click no longer counts
+            # The dialog's slot: a preview drawn meanwhile deleted the clicked button's.
+            with dialog:
+                held["writers"] = found
+                if not found:
+                    _save(checked=shown)
+                if not held["closed"]:
+                    _run_preview_now()
+
+        def _save(*, checked=None):
             # FIRST the one gate, at the click: a reason writes nothing and keeps the text.
             reason = _reload_gate(ctx)
             if reason:
@@ -1724,6 +1756,8 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
                 ui.notify("The rules changed since the tables to drop were listed: check the "
                           "list and click again.", type="warning")
                 return
+            if tables and checked is None:
+                return _check_writers(held["shown"])  # awaited by the button's click
             # No await from here on: the store, the forced set, the confirm and the submit
             # happen in one step, so nothing can interleave.
             classify_restored_exclusions(state, ctx.job_manager)

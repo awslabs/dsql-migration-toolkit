@@ -81,6 +81,7 @@ import dataclasses
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from typing import Callable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.activity_log import (
@@ -2141,7 +2142,8 @@ def build_data_migration_screen(
                 refresh()
 
             def _run_retry_for(
-                names_to_retry: Sequence[str], *, index_only: "Sequence[str]" = ()
+                names_to_retry: Sequence[str], *, index_only: "Sequence[str]" = (),
+                check_writers: bool = True,
             ) -> None:
                 # Shared scoped re-run: carries succeeded tables forward and re-runs
                 # ONLY ``names_to_retry`` (the failed set, or a single table picked
@@ -2149,7 +2151,8 @@ def build_data_migration_screen(
                 # DONE table too (e.g. reloading a quarantine table after fixing the
                 # source value), since it re-seeds exactly those chunks. ``index_only``
                 # (P4a, Retry unfinished tables): loaded tables among them that only get
-                # their secondary indexes -- never reloaded, never dropped.
+                # their secondary indexes -- never reloaded, never dropped. ``check_writers``
+                # False: the caller has just asked for the running CDC pipelines itself.
                 if _refuse_second_load():
                     return
                 _restore_block = cutover_restore_block_reason(migration_state)
@@ -2421,10 +2424,12 @@ def build_data_migration_screen(
                         ),
                         index_only=sorted(_index_only),
                         prior_index_builds=prior_index_builds,
-                        # The Start dialog's check again, and the only one of the
-                        # exclusion popup's Change & reload.
-                        refusal_for=lambda asked: cdc_writers_refusal(
-                            session, migration_state, asked
+                        # The Start dialog's check again.
+                        refusal_for=(
+                            (lambda asked: cdc_writers_refusal(
+                                session, migration_state, asked))
+                            if check_writers
+                            else None
                         ),
                         on_accepted=_supersede_previous_run,
                     )
@@ -2439,8 +2444,12 @@ def build_data_migration_screen(
                 )
                 refresh()
 
-            # The exclusion popup's Change & reload submits through this same scoped retry.
-            _exclusion_ctx.extra["run_retry_for"] = _run_retry_for
+            # The exclusion popup's Change & reload submits through this same scoped retry. It
+            # asks for the running CDC pipelines before it saves the rules: a refusal after
+            # that would leave rules that the tables were not loaded with.
+            _exclusion_ctx.extra["run_retry_for"] = partial(
+                _run_retry_for, check_writers=False
+            )
 
             def retry_failed_load() -> None:
                 # Re-run Full Load for the UNFINISHED tables (FAILED *or* still

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 from dsql_migrator.core.models import ColumnDef, SourceType, TableDef
@@ -175,7 +176,8 @@ class _Ui:
 
     def click(self, label, index=-1):
         handler, _el = self.buttons[label][index]
-        return handler()
+        result = handler()
+        return asyncio.run(result) if asyncio.iscoroutine(result) else result
 
     def type_text(self, value):
         editor = self.editors[-1]

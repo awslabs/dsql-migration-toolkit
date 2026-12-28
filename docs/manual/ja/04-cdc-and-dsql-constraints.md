@@ -386,7 +386,7 @@ CDC インフラは、デプロイしたときに接続していたソースを�
 
 | 画面の表示 | 対処 |
 |---|---|
-| Full Load のダイアログの *A CDC pipeline is writing to these tables now*。どの移行タイプでも、これらのテーブルの Start、Retry、Reload はブロックされます。Schema Conversion の **Replace** もブロックされます。 | パイプラインを開始したセッションで **Stop CDC** を選択します。そのセッションがない場合は、移行タイプを **Full load + CDC** に変更し、メッセージに表示されたスタックをアタッチしてから、CDC ステップで **Stop CDC** を選択します。このセッションではスタックをアタッチできないと表示された場合は、[新しいセッションを使います](#このセッションでアタッチできないパイプラインを停止する)。 |
+| Full Load のダイアログ、または **Change & reload** の *A CDC pipeline is writing to these tables now*。どの移行タイプでも、これらのテーブルの Start、Retry、Reload はブロックされます。Schema Conversion の **Replace** もブロックされます。 | パイプラインを開始したセッションで **Stop CDC** を選択します。そのセッションがない場合は、移行タイプを **Full load + CDC** に変更し、メッセージに表示されたスタックをアタッチしてから、CDC ステップで **Stop CDC** を選択します。このセッションではスタックをアタッチできないと表示された場合は、[新しいセッションを使います](#このセッションでアタッチできないパイプラインを停止する)。 |
 | Data Migration ステップの *The load did not start*。ツールはロードの開始時にもう一度確認し、その時点でパイプラインが実行中でした。 | 何も読み書きしていないため、前回のロードとその検証結果は引き続き有効です。上記の手順でパイプラインを停止してから、ロードをもう一度開始します。 |
 | *The tool could not check whether a running CDC pipeline writes to these tables*。ツールは、このリージョンの CloudFormation を読み取れません。 | そのまま続行できます。このクラスターで CDC を使用している場合は、先に CDC が停止していることを確認してください。 |
 

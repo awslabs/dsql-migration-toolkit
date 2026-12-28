@@ -487,9 +487,10 @@ def test_the_run_is_refused_when_the_pipeline_started_after_the_click(monkeypatc
 
 
 def test_the_retry_and_reload_hand_the_engine_the_same_check(monkeypatch) -> None:
-    s, retry, calls = _retry_route(monkeypatch, job=_loaded(), selected=["app.a", "app.b"])
+    s, _popup_retry, calls = _retry_route(
+        monkeypatch, job=_loaded(), selected=["app.a", "app.b"])
     account = _use(monkeypatch, _Account(_stack(cluster="c", tables="app.a")))
-    retry(["app.a"])
+    wire._step_callbacks(monkeypatch, s)["reload_table"]("app.a")
     ((_prior, _tables, kwargs),) = calls
     assert account.calls == []  # read on the job thread, when the engine asks
     assert OTHER in kwargs["refusal_for"](["app.a"])
@@ -711,6 +712,80 @@ def test_the_poll_puts_a_refused_load_back_too(monkeypatch) -> None:
     s.jobs.wait(s.state.job_id, timeout=10)
     poll()
     assert _left(s) == before
+
+
+# ---------------------------------------------------------------------------
+# Change exclusions & reload: asked at its click, before the rules are saved
+# ---------------------------------------------------------------------------
+
+
+def _reload_popup(monkeypatch, mtype, *stacks):
+    """The open popup of a finished load that excluded app.b.note, that line deleted."""
+    from tests.test_exclusion_dialog import _Ui
+    from tests.test_g12_table_set_after_load import _reload_screen
+
+    from dsql_migrator.ui.data_migration._exclusion_dialog import open_exclusion_dialog
+
+    s = _reload_screen(monkeypatch, mtype=mtype, rules="exclude app.b.note", rule_excluded=(),
+                       stored=[("app.b", "note")])
+    s.account = _use(monkeypatch, _Account(*stacks))
+    s.popup = _Ui()
+    open_exclusion_dialog(s.popup, s.ctx, mode="change_and_reload")
+    s.popup.type_text("")
+    return s
+
+
+def _rules(s):
+    return s.state.exclusion_rules_text(), s.state.lob_exclusions(), s.state.job_id
+
+
+@pytest.mark.parametrize("mtype", [FLO, FLC])
+def test_a_refused_change_and_reload_saves_nothing(monkeypatch, mtype) -> None:
+    # FAILS WITHOUT THE FIX: the rules were saved before the reload was refused, so app.b
+    # counted as loaded with a column that Aurora DSQL never got, and Cut over stayed open.
+    s = _reload_popup(monkeypatch, mtype, _stack(cluster="c", tables="app.b"))
+    before = _rules(s)
+    assert before[1] == {"app.b": {"note"}}
+    s.popup.texts.clear()
+    s.popup.click("Drop & reload app.b")
+    assert _rules(s) == before and s.calls == [] and s.popup.closed == 0
+    text = _text(s.popup)
+    assert BLOCKED in text and f"Nothing was saved. {OTHER} is writing to app.b now." in text
+    # The pipeline is stopped: the same click goes through, with one read for it.
+    s.account.stacks.clear()
+    s.account.calls.clear()
+    s.popup.click("Drop & reload app.b")
+    assert s.calls == [["app.b"]] and s.state.lob_exclusions() == {}
+    assert s.account.calls == ["list"]
+
+
+def test_the_popup_and_not_the_engine_asks_for_its_reload(monkeypatch) -> None:
+    """A second read on the job thread could refuse a reload whose rules are saved already."""
+    from dsql_migrator.ui import data_migration as dm
+
+    s = _reload_popup(monkeypatch, FLO)
+    asked: list = []
+    monkeypatch.setattr(dm, "run_full_load_retry",
+                        lambda *_a, refusal_for, **_k: asked.append(refusal_for))
+    s.popup.click("Drop & reload app.b")
+    assert asked == [None]
+
+
+@pytest.mark.parametrize("meanwhile", ["closed", "edited"])
+def test_a_popup_closed_or_edited_during_the_read_saves_nothing(monkeypatch, meanwhile) -> None:
+    s = _reload_popup(monkeypatch, FLO)
+    before, scan = _rules(s), live.stack_reader
+
+    def _during(*args):
+        if meanwhile == "closed":
+            s.popup.click("Cancel")
+        else:
+            s.popup.type_text("exclude app.*.note")
+        return scan(*args)
+
+    monkeypatch.setattr(live, "stack_reader", _during)
+    s.popup.click("Drop & reload app.b")
+    assert _rules(s) == before and s.calls == []
 
 
 # ---------------------------------------------------------------------------
