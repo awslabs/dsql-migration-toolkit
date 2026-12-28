@@ -131,7 +131,7 @@ def test_cut_over_holds_no_mysql_cdc_key_for_a_restored_postgresql_session():
 
 def test_the_cut_over_foreign_key_pass_converts_a_restored_session_as_postgresql(monkeypatch):
     import dsql_migrator.ui.cutover as uic
-    import dsql_migrator.ui.schema_conversion as schema_conversion
+    from dsql_migrator.ui import conversion_memo
     from dsql_migrator.ui.validation import ValidationState, _run_cutover_foreign_keys
 
     # One edit, for a table the inventory does not hold (applied_table_conversions only
@@ -142,7 +142,7 @@ def test_the_cut_over_foreign_key_pass_converts_a_restored_session_as_postgresql
         _pg_inventory(), {"public.not_migrated": "CREATE TABLE not_migrated (id integer)"})
     assert conv_state.edited_target_ddls
     captured: dict = {}
-    real = schema_conversion.applied_table_conversions
+    real = conversion_memo.applied_table_conversions
 
     def _spy(result, edited, **kw):
         captured.setdefault("edits", []).append(edited)
@@ -152,7 +152,7 @@ def test_the_cut_over_foreign_key_pass_converts_a_restored_session_as_postgresql
         captured["conversions"] = dict(conversions)
         return (1, 0, 0)
 
-    monkeypatch.setattr(schema_conversion, "applied_table_conversions", _spy)
+    monkeypatch.setattr(conversion_memo, "applied_table_conversions", _spy)
     monkeypatch.setattr(uic, "apply_preserved_foreign_keys", _fake_apply)
     monkeypatch.setattr("dsql_migrator.core.target_connection.DsqlConnector",
                         lambda *_a, **_k: SimpleNamespace(connect=lambda: object()))

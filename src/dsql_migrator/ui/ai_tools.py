@@ -336,10 +336,6 @@ _MAX_LISTED_OBJECTS = 200
 # A listing page stays below the tool-result bound (assessment_strategist's 12,000).
 _MAX_LISTED_CHARS = 11000
 
-# get_converted_ddl's one-entry memo: the conversion of the current inventory (by identity),
-# foreign-key choice and engine -- a lookup used to re-convert the whole schema.
-_DDL_TOOL_MEMO: dict = {}
-
 # A value as an error message quotes it: up to the LAST quote of the text, because the value may
 # hold quotes that the message does not escape, or to the end when the closing quote is missing
 # (a message cut short, a value with a line break).
@@ -457,11 +453,8 @@ def build_ai_tool_executor(
                      "converted": _names, "count": len(_names)}
                 )
             if name == "get_converted_ddl":
-                from dsql_migrator.core.converter import (
-                    SchemaConverter,
-                    SchemaConvertOptions,
-                )
                 from dsql_migrator.core.models import Classification
+                from dsql_migrator.ui.conversion_memo import conversion_memo
                 from dsql_migrator.ui.schema_conversion import (
                     TABLE_PREFIX,
                     VIEW_PREFIX,
@@ -486,18 +479,12 @@ def build_ai_tool_executor(
                 _stype = session_source_type(SESSION_STORE.get_or_create(session_id))
                 # The DDL Schema Conversion shows and applies: its foreign-key choice, and the
                 # operator's edit (a primary-key strategy is stored as one) when there is
-                # one. Converted once per inventory, not on every lookup.
+                # one. Read from the session's one conversion, not converted on every lookup.
                 _cs = SCHEMA_CONVERSION_STORE.get_or_create(session_id)
                 _pfk = bool(getattr(_cs, "preserve_foreign_keys", True))
-                # One tuple, swapped whole: sessions on other threads never see half of it.
-                _entry = _DDL_TOOL_MEMO.get("entry")
-                if _entry and _entry[0] is _inv and _entry[1] == _pfk and _entry[2] is _stype:
-                    _res = _entry[3]
-                else:
-                    _res = SchemaConverter(source_type=_stype).convert(
-                        _inv, SchemaConvertOptions(preserve_foreign_keys=_pfk)
-                    )
-                    _DDL_TOOL_MEMO["entry"] = (_inv, _pfk, _stype, _res)
+                _res = conversion_memo(_cs).conversion(
+                    _inv, _stype, preserve_foreign_keys=_pfk
+                )
                 _pv = generate_previews(
                     [f"{TABLE_PREFIX}{_obj}", f"{VIEW_PREFIX}{_obj}"],
                     _inv, _res, existence_checker=None, source_type=_stype,

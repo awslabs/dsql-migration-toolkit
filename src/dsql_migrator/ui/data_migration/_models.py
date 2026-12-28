@@ -2474,20 +2474,21 @@ def format_watermark(
 # data, mirroring format_watermark / format_error_summary.
 # ---------------------------------------------------------------------------
 
-def _convert_with_edits(inventory, conv_state, source_type):
-    """``(conversion, applied)`` for ``source_type``: the deterministic conversion of
-    ``inventory`` and the per-table APPLIED conversion (Schema Conversion's edits and its
-    foreign-key toggle). The one chain behind :func:`session_applied_conversions` (the
-    engine read off the session) and :func:`effective_target_ddls` (whose callers pass
-    :func:`session_source_type`); nothing else calls it. The edits are COPIED first: the
-    callers include job threads, and the UI thread may be editing that dict meanwhile."""
-    from dsql_migrator.core.converter import SchemaConverter
-    from dsql_migrator.ui.schema_conversion import applied_table_conversions
+def applied_schema(inventory, conv_state, source_type):
+    """``(conversion, applied, view DDLs)`` for ``source_type``: the deterministic conversion
+    of ``inventory``, and the per-table and per-view APPLIED conversion (Schema Conversion's
+    edits and its foreign-key toggle). The one chain behind
+    :func:`session_applied_conversions` (the engine read off the session),
+    :func:`effective_target_ddls` (whose callers pass :func:`session_source_type`) and the
+    exclusion gates' live inputs. Read from the session's one conversion
+    (:mod:`dsql_migrator.ui.conversion_memo`), so pass the WHOLE inventory: a filtered copy
+    is another object, converts again and takes the entry's place."""
+    from dsql_migrator.ui.conversion_memo import conversion_memo
 
-    conversion = SchemaConverter(source_type=source_type).convert(inventory)
-    return conversion, applied_table_conversions(
-        conversion,
-        dict(getattr(conv_state, "edited_target_ddls", None) or {}),
+    return conversion_memo(conv_state).applied(
+        inventory,
+        source_type,
+        getattr(conv_state, "edited_target_ddls", None),
         preserve_foreign_keys=getattr(conv_state, "preserve_foreign_keys", True),
     )
 
@@ -2506,8 +2507,13 @@ def session_applied_conversions(session, inventory, conv_state):
     as MySQL (a PG ``timestamp`` became TIMESTAMPTZ) and the foreign-key card's count
     raised and read 0. The edits are copied (safe on a job thread) and the toggle is
     always applied. Raises what the converter raises; each caller keeps its own fallback.
+    ``inventory`` is the whole one (:func:`applied_schema`); a caller that needs some of its
+    tables takes them from the result.
     """
-    return _convert_with_edits(inventory, conv_state, session_source_type(session))
+    conversion, applied, _views = applied_schema(
+        inventory, conv_state, session_source_type(session)
+    )
+    return conversion, applied
 
 
 def effective_target_ddls(inventory, conv_state, source_type) -> "Optional[dict[str, str]]":
@@ -2522,7 +2528,7 @@ def effective_target_ddls(inventory, conv_state, source_type) -> "Optional[dict[
     """
     if inventory is None or not getattr(inventory, "tables", None) or conv_state is None:
         return None
-    _conversion, applied = _convert_with_edits(inventory, conv_state, source_type)
+    _conversion, applied, _views = applied_schema(inventory, conv_state, source_type)
     return {name: conversion.target_ddl for name, conversion in applied.items()}
 
 

@@ -363,8 +363,11 @@ over하기로 직접 선택할 수도 있습니다([§10.4](10-cut-over.md#외�
 
 DDL을 생성하면 화면에 다음이 나옵니다.
 
-- **객체마다**: 소스 DDL과 Aurora DSQL DDL이 나란히 나오고 바뀐 부분이 강조됩니다.
+- **객체마다**: 객체를 열면 소스 DDL과 Aurora DSQL DDL이 나란히 나오고 바뀐 부분이 강조됩니다.
   **Conversion warnings**와 **Recommendations**도 함께 나옵니다.
+- **긴 목록**: 테이블과 뷰는 한 페이지에 50개씩 나옵니다. **Expand all on this page**는 그 페이지의
+  객체를 모두 엽니다. 객체를 찾으려면 필터에 이름이나 상태를 입력하세요. 예를 들어 *Review needed*나
+  *failed*를 입력합니다. 필터를 써도 적용되는 객체는 달라지지 않습니다.
 - **Export report:** **HTML** / **JSON**: **Expand all** 옆에 있으며,
   [변환 리포트](#변환-리포트-다운로드)를 내려받습니다.
 
@@ -386,8 +389,9 @@ AI 어시스트를 켰다면 AI DBA가 변경 초안을 작성해 줄 수 있습
    - **Replace existing objects (destructive)** 옵션은 객체를 삭제하고 다시 만듭니다.
 2. **Apply all N generated objects to target**을 선택하세요.
 3. 교체를 골랐다면 삭제할 객체 목록을 읽은 뒤 **Confirm REPLACE**를 선택하세요.
-4. **Apply results**를 읽으세요. 객체마다 생성됨, 건너뜀, 실패 중 하나로 나옵니다. 실패한 객체의 DDL을
-   고친 뒤 **Retry failed (N)** 버튼을 선택하세요.
+4. **Apply results**를 읽으세요. 적용이 진행되는 동안 객체마다 생성됨, 건너뜀, 실패 중 하나로 나옵니다.
+   결과가 50개를 넘으면 실패한 객체가 먼저 나옵니다. 실패한 객체의 DDL을 고친 뒤 **Retry failed (N)** 버튼을
+   선택하세요.
 
 **객체 하나만 적용하려면** 그 객체에서 **Apply to target**을 선택하세요. 객체가 이미 있으면 도구가
 **Replace**, **Skip**, **Cancel** 중 하나를 묻습니다. DDL을 바꾼 테이블을 다시 적용하려면 **Replace**를

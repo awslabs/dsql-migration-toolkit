@@ -104,6 +104,7 @@ from dsql_migrator.ui.cdc_replica_identity_gate import (
     replica_identity_waiver_log_detail,
     schedule_replica_identity_probe,
 )
+from dsql_migrator.ui.conversion_memo import render_conversion_wait
 from dsql_migrator.ui.cutover_defaults import (
     CutoverDefaultsSnapshot,
     CutoverRestoreOutcome,
@@ -662,12 +663,11 @@ def _cutover_pending_foreign_keys(
     Counts the SAME rendered ``foreign_key_ddls`` that ``apply_preserved_foreign_keys``
     will iterate at cut over (:func:`_cutover_fk_targets`, the pass's own selection: no
     key it leaves out by design) -- rebuilding the applied conversions exactly as
-    :func:`_run_cutover_foreign_keys` does (a pure, side-effect-free schema
-    re-conversion + Schema-Conversion edits/toggle; no DB). This excludes FKs on a
-    table that converts UNSUPPORTED (its ``foreign_key_ddls`` is empty even though the
-    source FK metadata survives on ``preserved_foreign_keys``), so the count never
-    over-states what apply actually does. The rebuild is heavier than a raw metadata
-    tally, but cut over is not a hot path.
+    :func:`_run_cutover_foreign_keys` does (the session's kept schema conversion +
+    Schema-Conversion edits/toggle; no DB). This excludes FKs on a table that converts
+    UNSUPPORTED (its ``foreign_key_ddls`` is empty even though the source FK metadata
+    survives on ``preserved_foreign_keys``), so the count never over-states what apply
+    actually does.
     """
     conv_state = conversion_store.get(session_id) if conversion_store is not None else None
     if conv_state is None or not conv_state.preserve_foreign_keys:
@@ -1644,7 +1644,7 @@ def build_cutover_screen(
     )
     # The migration's foreign keys for the FK block and the Finish gate (G142), derived
     # again only when what they come from changes: the screen re-renders while Aurora DSQL
-    # validates, and each derivation converts the schema again.
+    # validates, and each derivation reads every table's applied DDL.
     _fk_keys_memo: dict = {}
 
     def _fk_keys_now(cdc_in_use: bool) -> "tuple[list, frozenset, dict]":
@@ -2038,6 +2038,14 @@ def build_cutover_screen(
                     "safely, with a rollback path."
                 ),
             )
+
+        # The foreign keys and identity tables below come from the applied conversion.
+        if conversion_store is not None and eval_store is not None and render_conversion_wait(
+            ui, refresh, conversion_store.get(session_id),
+            getattr(eval_store.get_or_create(session_id).result, "inventory", None),
+            session_source_type(session),
+        ):
+            return
 
         report = validation_state.result
         summary = summarize_validation(report) if report is not None else None

@@ -64,7 +64,6 @@ from dsql_migrator.core.converter import (
     ConversionWarning,
     PrimaryKeyStrategy,
     SchemaConversionResult,
-    SchemaConvertOptions,
     SchemaConverter,
     TableConversion,
     ViewConversion,
@@ -121,20 +120,25 @@ from dsql_migrator.core.activity_log import (
 )
 from dsql_migrator.core.target_introspector import TargetTrigger, target_triggers
 from dsql_migrator.ui.ai_assist import ai_is_usable
+from dsql_migrator.ui.conversion_memo import ConversionMemo, render_conversion_wait
 from dsql_migrator.ui.design import (
     CODE_HEADER_CLASSES,
     CODE_HEADER_LABEL_CLASSES,
     CODE_SURFACE_CLASSES,
     CODE_TEXT_CLASSES,
     button_spinner,
+    filter_bar,
+    filter_input,
     inline_hint,
     radio_tiles,
     render_code,
     render_notice,
 )
 from dsql_migrator.ui.evaluation import (
+    OBJECTS_PER_PAGE,
     EvaluationStore,
     _utc_stamp,
+    assessment_page,
     classification_label,
     target_inventory_is_stale,
 )
@@ -1413,7 +1417,7 @@ class SchemaConversionState:
         # records the reason here for the screen to show.
         self.generate_error: Optional[str] = None
         # Which OBJECT-BROWSER tree nodes are expanded. The tree is rebuilt on every
-        # render (Generate DDL, an apply, the progress poll), and NiceGUI's tree keeps
+        # render (Generate DDL, an apply), and NiceGUI's tree keeps
         # its open/closed state client-side -- so without restoring it the whole tree
         # snapped shut the moment the user pressed "Generate DDL for selected", hiding
         # the very tables they had just drilled into and ticked. Ticks were already
@@ -1427,14 +1431,18 @@ class SchemaConversionState:
         # off strips FKs from the conversion and Full Load, leaving referential
         # integrity to the application. UI-only per-session choice.
         self.preserve_foreign_keys: bool = True
-        # Whether the generated-object expansions render expanded (Expand all /
-        # Collapse all toggle). UI-only; defaults to collapsed so a long list is
-        # scannable via each header's status summary before opening one.
-        self.expand_all: bool = False
         # Per-object expansion open-state (qualified object name) so a re-render
         # after an inline apply preserves which Generated-DDL panels are open
-        # instead of collapsing them all.
+        # instead of collapsing them all. Empty at first, so a long list is
+        # scannable via each header's status summary before opening one.
         self.expanded_objects: set[str] = set()
+        # The page each section (Tables, Views) of the Generated DDL list shows, and the text
+        # that filters the list. UI-only; never persisted.
+        self.list_pages: dict[str, int] = {}
+        self.list_filter: str = ""
+        # The object the next render of the list opens and shows, whatever its page (its
+        # DDL just changed from elsewhere). One-shot; UI-thread only.
+        self.object_to_show: Optional[str] = None
         self.apply_mode: ApplyMode = ApplyMode.SKIP_IF_EXISTS
         self.replace_confirmed: bool = False
         self.job_id: Optional[str] = None
@@ -1484,6 +1492,9 @@ class SchemaConversionState:
         # result and record the Replace that path sets for the apply as the current setting.
         # UI-thread only; never persisted.
         self.object_applies_in_progress: int = 0
+        # The conversion every screen of this session reads. Start over re-runs __init__,
+        # which drops it.
+        self.conversion_memo = ConversionMemo()
 
     @property
     def report_formats(self) -> tuple[str, ...]:
@@ -1542,13 +1553,14 @@ class SchemaConversionState:
     def record_apply_progress(self, result: ObjectApplyResult) -> None:
         """Upsert one finished object's result and advance the progress counter.
 
-        Lets the apply results table fill in live (one row per finished object)
-        while the run is still in progress, instead of appearing only at the end.
+        Lets the apply results table fill in live while the run is still in progress,
+        instead of appearing only at the end. The newest result is the last one.
         """
         with self._lock:
             by_name: dict[str, ObjectApplyResult] = {
                 item.object_name: item for item in (self._apply_results or [])
             }
+            by_name.pop(result.object_name, None)
             by_name[result.object_name] = result
             self._apply_results = list(by_name.values())
             self._apply_done += 1
@@ -1636,6 +1648,8 @@ class SchemaConversionState:
         """
         self.generated_node_ids = None
         self.generate_error = None
+        self.list_pages.clear()
+        self.list_filter = ""
         self.edited_target_ddls.clear()
         self.replace_confirmed = False
         self.job_id = None
@@ -1910,20 +1924,6 @@ def build_schema_conversion_screen(
         """The session's CURRENT source engine, re-read on every call."""
         return session_source_type(session)
 
-    # Rebuilt only when the live engine actually changes, so a render does not construct a
-    # converter per call. An INJECTED converter (tests) always wins and is NEVER rebuilt --
-    # same contract as ``existence_checker_injected`` below.
-    _converter_cache: dict[str, object] = {}
-
-    def _schema_converter() -> SchemaConverter:
-        if converter is not None:
-            return converter
-        source_type = _source_type()
-        if _converter_cache.get("source_type") is not source_type:
-            _converter_cache["source_type"] = source_type
-            _converter_cache["converter"] = SchemaConverter(source_type=source_type)
-        return _converter_cache["converter"]  # type: ignore[return-value]
-
     # An INJECTED existence checker (tests) always wins and is never rebuilt. A DERIVED one
     # (built from the browsed target inventory) must be rebuilt when that snapshot changes --
     # a "Refresh target" replaces the inventory, and a checker bound once to the first
@@ -1945,38 +1945,22 @@ def build_schema_conversion_screen(
         result = eval_state.result
         return result.inventory if result is not None else None
 
-    _conversion_cache: dict[str, object] = {}
-
-    def _conversion(inventory: SourceInventory) -> SchemaConversionResult:
-        """Deterministic conversion of ``inventory``, memoized per inventory identity.
-
-        The conversion (sqlglot parse/transpile of every table + view) is deterministic for
-        a given source inventory, but ``content`` re-renders on every action -- including the
-        0.5s apply-progress poll -- and ``_all_apply_objects`` / ``_mark_schema_done_if_complete``
-        both call this each render. Recomputing the full-schema conversion every render does
-        not scale (thousands of tables). Cache it against the inventory object identity: a new
-        Evaluation yields a new inventory -> ``is not`` miss -> recompute, and only the current
-        inventory is ever held (one entry).
-        """
-        preserve_fk = conv_state.preserve_foreign_keys
-        # Keyed on the CONVERTER too, not just the inventory: the converter is rebuilt when
-        # the live source engine changes, and without this key the memo would keep serving
-        # the MySQL-dialect result it had already computed -- correct labels over wrong
-        # target DDL, which is the harder half of the bug to notice.
-        schema_converter = _schema_converter()
-        if (
-            _conversion_cache.get("inventory") is not inventory
-            or _conversion_cache.get("preserve_fk") != preserve_fk
-            or _conversion_cache.get("converter") is not schema_converter
-        ):
-            _conversion_cache["inventory"] = inventory
-            _conversion_cache["preserve_fk"] = preserve_fk
-            _conversion_cache["converter"] = schema_converter
-            _conversion_cache["result"] = schema_converter.convert(
-                inventory,
-                SchemaConvertOptions(preserve_foreign_keys=preserve_fk),
-            )
-        return _conversion_cache["result"]  # type: ignore[return-value]
+    def _conversion(
+        inventory: SourceInventory, preserve_foreign_keys: Optional[bool] = None
+    ) -> SchemaConversionResult:
+        """The session's conversion of ``inventory``, under the foreign-key toggle unless the
+        caller says otherwise. Converted once per inventory and live source engine (an
+        INJECTED converter, for tests, always wins), and shared with the later steps."""
+        return conv_state.conversion_memo.conversion(
+            inventory,
+            _source_type(),
+            preserve_foreign_keys=(
+                conv_state.preserve_foreign_keys
+                if preserve_foreign_keys is None
+                else preserve_foreign_keys
+            ),
+            converter=converter,
+        )
 
     def _prepare_apply() -> Optional[tuple[SchemaApplier, ApplyMode, bool]]:
         """Validate apply preconditions and return (applier, mode, confirmed).
@@ -2054,9 +2038,7 @@ def build_schema_conversion_screen(
             return []
         try:
             conversions = applied_table_conversions(
-                _schema_converter().convert(
-                    inventory, SchemaConvertOptions(preserve_foreign_keys=True)
-                ),
+                _conversion(inventory, preserve_foreign_keys=True),
                 conv_state.edited_target_ddls,
                 preserve_foreign_keys=True,
             )
@@ -2151,13 +2133,7 @@ def build_schema_conversion_screen(
             return
         try:
             conversions = applied_table_conversions(
-                # Converted here rather than through the render memo: that memo is keyed on
-                # the live toggle, so asking it for the preserved view would evict and
-                # re-fill it on every apply. One conversion per confirmed REPLACE is
-                # negligible beside the apply.
-                _schema_converter().convert(
-                    inventory, SchemaConvertOptions(preserve_foreign_keys=True)
-                ),
+                _conversion(inventory, preserve_foreign_keys=True),
                 conv_state.edited_target_ddls,
                 preserve_foreign_keys=True,
             )
@@ -3364,6 +3340,11 @@ def build_schema_conversion_screen(
                 )
                 return
 
+            if render_conversion_wait(
+                ui, refresh, conv_state, inventory, _source_type(), converter
+            ):
+                return
+
             # "Skip conversion" path: when the target schema is already prepared
             # (conversion applied in a prior session or out of band), the user
             # can skip this step. Marking it Done unlocks Data Migration (which is
@@ -3441,18 +3422,8 @@ def build_schema_conversion_screen(
                     icon="skip_next",
                 ).props("outline")
 
-            # Defer the (possibly expensive) deterministic conversion until it
-            # is actually needed: opening the page shows only the object
-            # browser. The conversion runs when the user clicks "Generate DDL
-            # for selected" (preview) or when its index renames are needed (the
-            # target existence check, a conversion chat's "Use as target DDL").
-            # Memoized so one render computes it at most once.
-            conversion_cache: dict[str, SchemaConversionResult] = {}
-
             def get_conversion() -> SchemaConversionResult:
-                if "result" not in conversion_cache:
-                    conversion_cache["result"] = _conversion(inventory)
-                return conversion_cache["result"]
+                return _conversion(inventory)
 
             eval_result = eval_state.result
             # A catalog read from a DIFFERENT cluster must not be browsed as if it were
@@ -3759,6 +3730,8 @@ def build_schema_conversion_screen(
                         ui.notify(adoption.notice, type="warning")  # type: ignore[attr-defined]
                         return
                     conv_state.set_edited_target_ddl(object_name, adoption.script)
+                    # The operator may have turned the page, or closed it, since they asked.
+                    conv_state.object_to_show = object_name
                     ui.notify(adoption.notice, type="positive")  # type: ignore[attr-defined]
                     refresh()
 
@@ -3898,33 +3871,25 @@ def build_schema_conversion_screen(
                         body=error,
                     )
 
-                if status is StepStatus.IN_PROGRESS:
-                    done = conv_state.apply_done
-                    total = conv_state.apply_total
-                    current = conv_state.apply_current
-                    with ui.row().classes("items-center gap-2"):
-                        ui.spinner(size="sm")
-                        ui.label(apply_progress_text(done, total)).classes(
-                            "text-sm text-gray-500"
+                def draw_results() -> None:
+                    results = conv_state.apply_results
+                    if results is not None:
+                        _render_apply_results(
+                            ui,
+                            results,
+                            on_retry_failed=retry_failed,
+                            in_progress=status is StepStatus.IN_PROGRESS,
                         )
-                    if total > 0:
-                        ui.linear_progress(  # type: ignore[attr-defined]
-                            value=done / total, show_value=False
-                        ).props("instant-feedback").classes("w-full")
-                    if current is not None:
-                        ui.label(f"Currently applying: {current}").classes(
-                            "text-xs text-gray-500"
-                        )
-                    _install_poll_timer(ui, job_manager, session, conv_state, refresh)
 
-                apply_results = conv_state.apply_results
-                if apply_results is not None:
-                    _render_apply_results(
-                        ui,
-                        apply_results,
-                        on_retry_failed=retry_failed,
-                        in_progress=status is StepStatus.IN_PROGRESS,
+                if status is StepStatus.IN_PROGRESS:
+                    show_progress = _render_apply_progress(ui, conv_state, draw_results)
+                    _install_poll_timer(
+                        ui, job_manager, session, conv_state, refresh, show_progress
                     )
+                else:
+                    draw_results()
+
+                if conv_state.apply_results is not None:
                     ui.label(  # type: ignore[attr-defined]
                         "Newly created objects are reflected in the Target "
                         "(Aurora DSQL) browser above; use its refresh icon to "
@@ -3969,14 +3934,62 @@ def build_schema_conversion_screen(
     return content, runner
 
 
+def _render_apply_progress(
+    ui: object, conv_state: SchemaConversionState, draw_results: Callable[[], None]
+) -> Callable[[], None]:
+    """Render the running apply: its count, bar, current object and results so far.
+
+    Returns the update the poll makes, in place: re-rendering the step twice a second would
+    close an editor the operator types in, and costs time for the whole app. The elements
+    are created even before the worker has counted its objects, so there is always something
+    to update. ``draw_results`` draws the results table, again each time an object finishes.
+    """
+    with ui.row().classes("items-center gap-2"):  # type: ignore[attr-defined]
+        ui.spinner(size="sm")  # type: ignore[attr-defined]
+        count_label = ui.label("").classes("text-sm text-gray-500")  # type: ignore[attr-defined]
+    bar = (
+        ui.linear_progress(value=0, show_value=False)  # type: ignore[attr-defined]
+        .props("instant-feedback")
+        .classes("w-full")
+    )
+    current_label = ui.label("").classes("text-xs text-gray-500")  # type: ignore[attr-defined]
+    current_label.set_visibility(False)
+    results_box = ui.column().classes("w-full")  # type: ignore[attr-defined]
+    drawn: Optional[int] = None
+
+    def update() -> None:
+        nonlocal drawn
+        done, total = conv_state.apply_done, conv_state.apply_total
+        count_label.set_text(apply_progress_text(done, total))
+        bar.set_visibility(total > 0)
+        bar.set_value(done / total if total else 0)
+        current = conv_state.apply_current
+        if current is not None:  # None between two objects: the last one stays shown
+            current_label.set_text(f"Currently applying: {current}")
+            current_label.set_visibility(True)
+        if done == drawn:
+            return
+        if drawn is not None:
+            results_box.clear()  # type: ignore[attr-defined]
+        drawn = done
+        results_box.set_visibility(conv_state.apply_results is not None)  # type: ignore[attr-defined]
+        with results_box:  # type: ignore[attr-defined]
+            draw_results()
+
+    update()
+    return update
+
+
 def _install_poll_timer(
     ui: object,
     job_manager: JobManager,
     session: object,
     conv_state: SchemaConversionState,
     refresh: Callable[[], None],
+    show_progress: Callable[[], None] = lambda: None,
 ) -> None:
-    """Poll the running apply job and finalize the step status on completion."""
+    """Poll the running apply job: ``show_progress`` while it runs, and finalize the step
+    status when it ends."""
     job_id = conv_state.job_id
     if job_id is None:
         return
@@ -4009,6 +4022,7 @@ def _install_poll_timer(
             return
         mapped = job_status_to_step_status(job.status)
         if mapped is None:
+            show_progress()
             return
         if mapped is StepStatus.FAILED:
             error = job_manager.get_error(job_id) or "Schema apply failed."
@@ -4594,7 +4608,7 @@ def _render_browser_and_preview(
 
                 def on_expand(event: object) -> None:
                     # Record the open nodes so the next render can restore them. The
-                    # tree is rebuilt on Generate / apply / poll, and its open state
+                    # tree is rebuilt on Generate / apply, and its open state
                     # lives client-side, so anything not restored here collapses.
                     value = getattr(event, "value", None)
                     conv_state.expanded_node_ids = list(value) if value else []
@@ -4801,8 +4815,8 @@ def _render_browser_and_preview(
 
     def on_toggle_preserve_fk(value: object) -> None:
         # Aurora DSQL enforces FKs; toggling this changes whether the conversion
-        # (and Full Load) re-creates them. The base conversion is memoized on the
-        # flag, so a refresh recomputes the preview with/without the FK DDL.
+        # (and Full Load) re-creates them. A refresh shows the preview with or
+        # without the FK DDL.
         conv_state.preserve_foreign_keys = bool(value)
         refresh()
 
@@ -4961,14 +4975,41 @@ def _render_browser_and_preview(
                 on_click=lambda: on_reimplement_chat(),
             ).props("flat dense no-caps color=primary").classes("mt-1")
 
+    # The generated objects by kind (Tables, then Views), so a mixed selection reads by
+    # category instead of one flat list. previews only ever contain tables/views, so
+    # anything that is not a known view name is a table.
+    view_names = {view.name for view in inventory.views}
+    sections = [
+        ("Tables", [p for p in previews if p.object_name not in view_names]),
+        ("Views", [p for p in previews if p.object_name in view_names]),
+    ]
+    paged = any(len(group) > OBJECTS_PER_PAGE for _section, group in sections)
+    # Each section's rows on the page it shows: object name -> its expansion.
+    rows_shown: "dict[str, dict[str, object]]" = {}
+    expand_opens = True
+
+    def sync_expand_button() -> None:
+        nonlocal expand_opens
+        names = {name for rows in rows_shown.values() for name in rows}
+        expand_opens = not names or not names <= conv_state.expanded_objects
+        expand_button.set_text(
+            ("Expand all" if expand_opens else "Collapse all")
+            + (" on this page" if paged else "")
+        )
+
     def on_toggle_expand() -> None:
-        conv_state.expand_all = not conv_state.expand_all
-        if not conv_state.expand_all:
-            conv_state.expanded_objects.clear()
-        refresh()
+        # In place: a re-render would close an editor that is open in one of the rows.
+        for rows in list(rows_shown.values()):
+            for name, row in rows.items():
+                if expand_opens:
+                    conv_state.expanded_objects.add(name)
+                else:
+                    conv_state.expanded_objects.discard(name)
+                row.set_value(expand_opens)  # type: ignore[attr-defined]
+        sync_expand_button()
 
     with ui.row().classes("items-center gap-2 w-full no-wrap"):  # type: ignore[attr-defined]
-        ui.label(f"Generated DDL ({len(previews)} object(s))").classes(  # type: ignore[attr-defined]
+        ui.label(f"Generated DDL ({len(previews):,} object(s))").classes(  # type: ignore[attr-defined]
             "text-md font-semibold"
         )
         ui.space()  # type: ignore[attr-defined]
@@ -4983,8 +5024,8 @@ def _render_browser_and_preview(
                 requested=conv_state.report_formats,
                 on_drawn=functools.partial(setattr, conv_state, "report_buttons_view"),
             )
-        ui.button(  # type: ignore[attr-defined]
-            "Collapse all" if conv_state.expand_all else "Expand all",
+        expand_button = ui.button(  # type: ignore[attr-defined]
+            "Expand all on this page" if paged else "Expand all",
             on_click=on_toggle_expand,
         ).props("flat dense")
     candidates = ai_candidates or set()
@@ -4995,21 +5036,68 @@ def _render_browser_and_preview(
         inventory.tables, conv_state.get_edited_target_ddl, source_type=source_type
     )
     following = references.following()
+    source_tables = {table.name: table for table in inventory.tables}
 
-    def _render_preview_expansion(preview: DdlPreview) -> None:
-        source_table = _find_table(inventory, preview.object_name)
+    def _is_user_edit(name: str, stored: Optional[str]) -> bool:
+        # The script a primary-key choice stored is generated, not edited.
+        source_table = source_tables.get(name)
+        if source_table is None:
+            return stored is not None
+        return has_user_edits(
+            source_table, stored,
+            identity_columns=following.get(source_table.name, ()),
+            source_type=source_type, source_zone=source_zone,
+            index_names=conversion_result.index_renames.get(source_table.name),
+            preserve_foreign_keys=conv_state.preserve_foreign_keys,
+        )
 
-        def _is_user_edit(stored: Optional[str]) -> bool:
-            # The script a primary-key choice stored is generated, not edited.
-            if source_table is None:
-                return stored is not None
-            return has_user_edits(
-                source_table, stored,
-                identity_columns=following.get(source_table.name, ()),
-                source_type=source_type, source_zone=source_zone,
-                index_names=conversion_result.index_renames.get(source_table.name),
-                preserve_foreign_keys=conv_state.preserve_foreign_keys,
-            )
+    def _caption(preview: DdlPreview, applied: Optional[ObjectApplyResult]) -> str:
+        return _object_header_summary(
+            preview,
+            edited=(
+                _is_user_edit(
+                    preview.object_name,
+                    conv_state.get_edited_target_ddl(preview.object_name),
+                )
+                and not is_name_collision_placeholder(preview.target_ddl)
+            ),
+            applied=applied,
+        )
+
+    def _render_preview_expansion(preview: DdlPreview) -> object:
+        """One object's row. Its panel is built the first time the row opens: a panel is
+        about 80 elements, and a collapsed one stays on the page."""
+        name = preview.object_name
+        built = False
+
+        def build() -> None:
+            nonlocal built
+            if built:
+                return
+            built = True
+            with expansion:  # type: ignore[attr-defined]
+                _render_preview_panel(preview)
+
+        def _on_expand_change(event: object) -> None:
+            if getattr(event, "value", False):
+                conv_state.expanded_objects.add(name)
+                build()
+            else:
+                conv_state.expanded_objects.discard(name)
+
+        expanded = name in conv_state.expanded_objects
+        expansion = ui.expansion(  # type: ignore[attr-defined]
+            name,
+            caption=_caption(preview, conv_state.get_apply_result(name)) or None,
+            value=expanded,
+            on_value_change=_on_expand_change,
+        ).classes("w-full").props("expand-separator")
+        if expanded:
+            build()
+        return expansion
+
+    def _render_preview_panel(preview: DdlPreview) -> None:
+        source_table = source_tables.get(preview.object_name)
 
         def _on_reset() -> "Optional[Awaitable[None]]":
             # The key goes back to its default with the rest of the DDL, and the columns
@@ -5031,93 +5119,174 @@ def _render_browser_and_preview(
                 source_type=source_type, source_zone=source_zone,
             )
 
-        caption = _object_header_summary(
-            preview,
-            edited=(
-                _is_user_edit(conv_state.get_edited_target_ddl(preview.object_name))
-                and not is_name_collision_placeholder(preview.target_ddl)
-            ),
-            applied=conv_state.get_apply_result(preview.object_name),
-        )
-        expanded = (
-            conv_state.expand_all
-            or preview.object_name in conv_state.expanded_objects
-        )
-
-        def _on_expand_change(event: object, _name: str = preview.object_name) -> None:
-            if getattr(event, "value", False):
-                conv_state.expanded_objects.add(_name)
-            else:
-                conv_state.expanded_objects.discard(_name)
-
-        with ui.expansion(  # type: ignore[attr-defined]
-            preview.object_name,
-            caption=caption or None,
-            value=expanded,
-            on_value_change=_on_expand_change,
-        ).classes("w-full").props("expand-separator"):
-            # An object is an AI candidate when the assessment flagged it
-            # MANUAL/UNSUPPORTED, OR the deterministic converter did not
-            # produce a target DDL (views/triggers/routines/events/etc.).
-            # So any "Not auto-converted" object also gets the AI conversion
-            # button when AI assist is enabled.
-            not_auto_converted = not _is_applicable_target_ddl(preview.target_ddl)
-            # Per-table primary-key strategy picker (opt-in composite key), shown
-            # above the DDL preview for an auto-converted TABLE only (views/other
-            # objects have no primary-key hot-partition concern). Changing it bakes
-            # the composite DDL into edited_target_ddls, so the preview below and
-            # Full Load pick it up.
-            if source_table is not None and not not_auto_converted:
-                _render_pk_strategy_picker(
-                    ui,
-                    source_table,
-                    conv_state,
-                    refresh,
-                    source_type=source_type,
-                    # The re-conversion must emit the same (renamed) index names as the
-                    # whole-inventory conversion, or it would bring the collision back --
-                    # and the same clock defaults, in the source's time zone (G149).
-                    index_names=conversion_result.index_renames.get(source_table.name),
-                    source_zone=source_zone,
-                    tables=inventory.tables,
-                    conversion=conversion_result,
-                    references=references,
-                    identity_columns=following.get(source_table.name, ()),
-                    cdc_only=cdc_only,
-                )
-            _render_preview(
+        # An object is an AI candidate when the assessment flagged it
+        # MANUAL/UNSUPPORTED, OR the deterministic converter did not
+        # produce a target DDL (views/triggers/routines/events/etc.).
+        # So any "Not auto-converted" object also gets the AI conversion
+        # button when AI assist is enabled.
+        not_auto_converted = not _is_applicable_target_ddl(preview.target_ddl)
+        # Per-table primary-key strategy picker (opt-in composite key), shown
+        # above the DDL preview for an auto-converted TABLE only (views/other
+        # objects have no primary-key hot-partition concern). Changing it bakes
+        # the composite DDL into edited_target_ddls, so the preview below and
+        # Full Load pick it up.
+        if source_table is not None and not not_auto_converted:
+            _render_pk_strategy_picker(
                 ui,
-                preview,
+                source_table,
                 conv_state,
                 refresh,
-                # Not for names that share a stored form: only a source rename helps.
-                is_ai_candidate=(
-                    preview.object_name in candidates or not_auto_converted
-                )
-                and not is_name_collision_placeholder(preview.target_ddl),
-                on_apply_object=on_apply_object,
-                on_ai_chat=on_ai_chat,
                 source_type=source_type,
-                index_renames=conversion_result.index_renames.get(preview.object_name),
-                is_user_edit=_is_user_edit,
-                on_reset=_on_reset if source_table is not None else None,
+                # The re-conversion must emit the same (renamed) index names as the
+                # whole-inventory conversion, or it would bring the collision back --
+                # and the same clock defaults, in the source's time zone (G149).
+                index_names=conversion_result.index_renames.get(source_table.name),
+                source_zone=source_zone,
+                tables=inventory.tables,
+                conversion=conversion_result,
+                references=references,
+                identity_columns=following.get(source_table.name, ()),
+                cdc_only=cdc_only,
             )
-
-    # Group the generated objects by kind (Tables, then Views) with a small
-    # section header each, so a mixed selection reads by category instead of one
-    # flat list. previews only ever contain tables/views, so anything that is not
-    # a known view name is a table.
-    view_names = {view.name for view in inventory.views}
-    tables = [p for p in previews if p.object_name not in view_names]
-    views = [p for p in previews if p.object_name in view_names]
-    for section_label, group in (("Tables", tables), ("Views", views)):
-        if not group:
-            continue
-        ui.label(f"{section_label} ({len(group)})").classes(  # type: ignore[attr-defined]
-            "text-sm font-semibold text-gray-700 mt-2"
+        _render_preview(
+            ui,
+            preview,
+            conv_state,
+            refresh,
+            # Not for names that share a stored form: only a source rename helps.
+            is_ai_candidate=(
+                preview.object_name in candidates or not_auto_converted
+            )
+            and not is_name_collision_placeholder(preview.target_ddl),
+            on_apply_object=on_apply_object,
+            on_ai_chat=on_ai_chat,
+            source_type=source_type,
+            index_renames=conversion_result.index_renames.get(preview.object_name),
+            is_user_edit=functools.partial(_is_user_edit, preview.object_name),
+            on_reset=_on_reset if source_table is not None else None,
         )
-        for preview in group:
-            _render_preview_expansion(preview)
+
+    def _matching(group: "list[DdlPreview]") -> "list[DdlPreview]":
+        """The objects of ``group`` whose name or status line holds the filter's text."""
+        needle = conv_state.list_filter.lower()
+        if not needle:
+            return group
+        applied = {item.object_name: item for item in conv_state.apply_results or ()}
+        return [
+            p for p in group
+            if needle in p.object_name.lower()
+            or needle in _caption(p, applied.get(p.object_name)).lower()
+        ]
+
+    to_show, conv_state.object_to_show = conv_state.object_to_show, None
+    for section, group in sections:
+        if to_show not in [p.object_name for p in group]:
+            continue
+        names = [p.object_name for p in _matching(group)]
+        if to_show not in names:
+            conv_state.list_filter = ""
+            names = [p.object_name for p in group]
+        conv_state.list_pages[section] = names.index(to_show) // OBJECTS_PER_PAGE + 1
+        conv_state.expanded_objects.add(to_show)
+
+    def _render_section(section: str, group: "list[DdlPreview]") -> None:
+        """One page of a section's rows, under a page control when it has more than one
+        page. The page is kept in the session, so a re-render keeps it, and turning it
+        redraws this section's rows only. As in Evaluation's list."""
+        rows_box = ui.column().classes("w-full gap-1")  # type: ignore[attr-defined]
+        # The page THIS tab shows: the stored one is the session's, which another tab may
+        # already have turned to the page this one is asked for.
+        shown_page = 0
+
+        def turn(event: object) -> None:
+            page = int(getattr(event, "value", None) or 1)
+            if page == shown_page:
+                return
+            conv_state.list_pages[section] = page
+            rows_box.clear()  # type: ignore[attr-defined]
+            with rows_box:  # type: ignore[attr-defined]
+                draw()
+            sync_expand_button()
+
+        def draw() -> None:
+            nonlocal shown_page
+            rows, page, pages = assessment_page(group, conv_state.list_pages.get(section, 1))
+            shown_page = conv_state.list_pages[section] = page
+            if pages > 1:
+                first = (page - 1) * OBJECTS_PER_PAGE + 1
+                with ui.row().classes("items-center gap-2 w-full no-wrap"):  # type: ignore[attr-defined]
+                    inline_hint(
+                        ui,
+                        f"Showing {first:,} to {first + len(rows) - 1:,} of {len(group):,}.",
+                    )
+                    ui.space()  # type: ignore[attr-defined]
+                    ui.pagination(  # type: ignore[attr-defined]
+                        1, pages, direction_links=True, value=page, on_change=turn
+                    ).props("max-pages=7 boundary-numbers")
+            rows_shown[section] = {p.object_name: _render_preview_expansion(p) for p in rows}
+
+        with rows_box:  # type: ignore[attr-defined]
+            draw()
+
+    def _render_list() -> None:
+        rows_shown.clear()
+        found = [(section, group, _matching(group)) for section, group in sections]
+        if conv_state.list_filter:
+            matches = sum(len(visible) for _section, _group, visible in found)
+            with ui.row().classes("items-center gap-2"):  # type: ignore[attr-defined]
+                inline_hint(
+                    ui,
+                    f"{matches:,} of {len(previews):,} objects match. The filter changes only "
+                    "this list: Apply all still applies every generated object.",
+                )
+                ui.button("Clear filter", on_click=clear_filter).props(  # type: ignore[attr-defined]
+                    "flat dense no-caps color=primary"
+                )
+        for section, group, visible in found:
+            if not visible:
+                continue
+            of_all = "" if len(visible) == len(group) else f" of {len(group):,}"
+            ui.label(f"{section} ({len(visible):,}{of_all})").classes(  # type: ignore[attr-defined]
+                "text-sm font-semibold text-gray-700 mt-2"
+            )
+            _render_section(section, visible)
+        sync_expand_button()
+
+    def on_filter(event: object) -> None:
+        conv_state.list_filter = (getattr(event, "value", None) or "").strip()
+        conv_state.list_pages.clear()
+        list_box.clear()  # type: ignore[attr-defined]
+        with list_box:  # type: ignore[attr-defined]
+            _render_list()
+
+    def clear_filter() -> None:
+        filter_box.set_value("")
+        if conv_state.list_filter:  # set in another tab: this box was already empty
+            on_filter(None)
+
+    if len(previews) > OBJECTS_PER_PAGE or conv_state.list_filter:
+        # Outside the list it redraws, so a redraw never re-creates the box under the cursor.
+        with filter_bar(ui):
+            filter_box = filter_input(
+                ui,
+                placeholder="Filter by object name or status",
+                value=conv_state.list_filter,
+                on_change=on_filter,
+            )
+    list_box = ui.column().classes("w-full gap-2")  # type: ignore[attr-defined]
+    with list_box:
+        _render_list()
+
+    row = next((rows[to_show] for rows in rows_shown.values() if to_show in rows), None)
+    if row is not None:
+        # Only when the row's header line is out of view, and then clear of the app's header.
+        row.style("scroll-margin-top: 5rem")  # type: ignore[attr-defined]
+        ui.run_javascript(  # type: ignore[attr-defined]
+            f"const el=document.getElementById('c{row.id}');"  # type: ignore[attr-defined]
+            "const top=el?el.getBoundingClientRect().top:NaN;"
+            "if(top<64||top>window.innerHeight-64)"
+            "el.scrollIntoView({behavior:'smooth',block:'start'});"
+        )
 
 
 def _object_header_summary(
@@ -6951,8 +7120,13 @@ def _render_editable_target(
         render(editing=False)
         return None
 
+    drawn = False
+
     def render(*, editing: bool) -> None:
-        editor_box.clear()  # type: ignore[attr-defined]
+        nonlocal drawn
+        if drawn:  # NiceGUI's clear() scans every binding of the process, empty box or not
+            editor_box.clear()  # type: ignore[attr-defined]
+        drawn = True
         stored = conv_state.get_edited_target_ddl(preview.object_name)
         edited = _as_applied(stored)
         current = edited if edited is not None else preview.target_ddl
@@ -7272,6 +7446,10 @@ def _render_apply_results(
     button re-applies just those objects (using their current/edited DDL), so a
     user can fix a failed object's DDL and retry without re-applying everything.
     The button is disabled while an apply job is running.
+
+    Up to :data:`OBJECTS_PER_PAGE` results are listed in the order they were applied. More
+    are listed failed ones first, then the newest first: one page of them during the run,
+    which redraws the table each time an object finishes, and every page after it.
     """
     ui.label("Apply results").classes("text-lg font-semibold")  # type: ignore[attr-defined]
     summary = _summarize_apply(results)
@@ -7290,6 +7468,23 @@ def _render_apply_results(
             if in_progress:
                 retry_button.props("disable")  # type: ignore[attr-defined]
 
+    table_options: dict = {}
+    if len(results) > OBJECTS_PER_PAGE:
+        total = len(results)
+        # A stable sort: the newest first within each of the two groups.
+        results = sorted(
+            reversed(results), key=lambda item: item.status is not ObjectApplyStatus.FAILED
+        )
+        note = "Failed objects are listed first, then the newest."
+        if in_progress:
+            results = results[:OBJECTS_PER_PAGE]
+            note = f"Showing {len(results):,} of {total:,} results. {note}"
+        else:
+            table_options["pagination"] = OBJECTS_PER_PAGE
+        if failed_count:
+            note += ' To find the failed ones in the Generated DDL list, filter it by "failed".'
+        inline_hint(ui, note)
+
     columns = [
         {"name": "object_name", "label": "Object", "field": "object_name", "align": "left"},
         {"name": "status", "label": "Result", "field": "status"},
@@ -7303,7 +7498,9 @@ def _render_apply_results(
         }
         for item in results
     ]
-    ui.table(columns=columns, rows=rows, row_key="object_name").classes("w-full")  # type: ignore[attr-defined]
+    ui.table(  # type: ignore[attr-defined]
+        columns=columns, rows=rows, row_key="object_name", **table_options
+    ).classes("w-full")
 
 
 def _summarize_apply(

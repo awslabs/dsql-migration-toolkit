@@ -49,6 +49,10 @@ from dsql_migrator.core.job_manager import JobManager, job_is_live
 from dsql_migrator.core.models import MigrationContext, SourceType
 from dsql_migrator.ui.ai_assist import ai_is_usable
 from dsql_migrator.ui.connect import build_connect_page
+from dsql_migrator.ui.conversion_memo import (
+    CONVERSION_PREPARING_REASON,
+    conversion_pending,
+)
 from dsql_migrator.ui.ai_tools import (
     AI_TOOL_SCHEMAS as _AI_TOOL_SCHEMAS,
     AI_TOOLS_SYSTEM_HINT as _AI_TOOLS_SYSTEM_HINT,
@@ -730,13 +734,24 @@ def build_page(
         ai_tools=_AI_TOOL_SCHEMAS,
     )
 
+    def _conversion_wait_reason() -> str | None:
+        # The step's own screen shows the preparation and is drawn again after it: a Run
+        # meanwhile (and the exclusion gate below) would convert on the event loop.
+        result = EVALUATION_STORE.get_or_create(session_id).result
+        pending = conversion_pending(
+            SCHEMA_CONVERSION_STORE.get_or_create(session_id),
+            result.inventory if result is not None else None,
+            session_source_type(SESSION_STORE.get_or_create(session_id)),
+        )
+        return CONVERSION_PREPARING_REASON if pending else None
+
     def schema_run_guard() -> str | None:
         # Disable the bulk Run until the user has selected (ticked) at least one
         # object in the Schema Conversion object browser.
         conv_state = SCHEMA_CONVERSION_STORE.get_or_create(session_id)
         if not conv_state.ticked_node_ids:
             return "Select one or more objects in the Object browser first."
-        return None
+        return _conversion_wait_reason()
 
     def validation_run_guard() -> str | None:
         # Disable "Re-run validation" while a per-table re-check owns the single
@@ -752,6 +767,9 @@ def build_page(
         # selected migration type -- exactly as the in-content guard does -- so the
         # two never disagree: hardcoding FULL_LOAD here let the sidebar Run appear
         # enabled for a CDC type whose (superset) checks had not run.
+        waiting = _conversion_wait_reason()
+        if waiting:
+            return waiting
         migration_state = DATA_MIGRATION_STORE.get_or_create(session_id)
         eval_state = EVALUATION_STORE.get_or_create(session_id)
         result = eval_state.result

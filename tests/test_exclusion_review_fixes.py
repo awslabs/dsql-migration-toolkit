@@ -171,21 +171,22 @@ def test_a_cdc_only_session_that_streamed_can_change_its_columns_after_the_delet
 def test_the_live_inputs_see_a_tick_and_an_edit_and_convert_only_on_change(monkeypatch):
     import dsql_migrator.ui.data_migration as dm
     from dsql_migrator.core.table_selection import TableSelection
+    from dsql_migrator.ui import conversion_memo
+    from dsql_migrator.ui.schema_conversion import SchemaConversionState
 
     calls: list = []
-    real = dm.SchemaConverter
+    real = conversion_memo.SchemaConverter
 
     class _Counting(real):  # type: ignore[misc,valid-type]
         def convert(self, inventory, options=None):
             calls.append(1)
             return super().convert(inventory, options)
 
-    monkeypatch.setattr(dm, "SchemaConverter", _Counting)
+    monkeypatch.setattr(conversion_memo, "SchemaConverter", _Counting)
     monkeypatch.setattr(dm, "migratable_table_names", lambda inv_, *_a: [t.name for t in inv_.tables])
     monkeypatch.setattr(dm, "default_migration_selection", lambda *_a: [])
     inv = SourceInventory(tables=[_t("shop.a", ["id", "x"]), _t("shop.b", ["id", "y"])])
-    conv_state = SimpleNamespace(generated_node_ids=None, ticked_node_ids=None,
-                                 edited_target_ddls={}, preserve_foreign_keys=True)
+    conv_state = SchemaConversionState()
     state = _state()
     state.set_exclusion_inputs_resolver(dm.make_exclusion_inputs_resolver(
         state, inventory_fn=lambda: inv, target_inventory_fn=lambda: None, conv_state=conv_state,
@@ -196,13 +197,14 @@ def test_the_live_inputs_see_a_tick_and_an_edit_and_convert_only_on_change(monke
     assert state.resolved_selection() == ["shop.a", "shop.b"]
     for _ in range(5):
         state.applied_conversions()
-    assert len(calls) == 1  # memoized across calls
+    assert len(calls) == 1  # kept across calls
     conv_state.edited_target_ddls = {"shop.a": 'CREATE TABLE "shop"."a" ("id" INT PRIMARY KEY)'}
     applied, _ = state.applied_conversions()  # an edit made elsewhere, no render in between
-    assert len(calls) == 2 and applied["shop.a"].target_ddl.endswith("PRIMARY KEY)")
+    assert applied["shop.a"].target_ddl.endswith("PRIMARY KEY)")
+    assert len(calls) == 1  # the edit is applied to the kept conversion
 
 
-def test_the_screen_registers_and_seeds_the_live_inputs():
+def test_the_screen_registers_the_live_inputs():
     import ast
     import inspect
 
@@ -211,7 +213,7 @@ def test_the_screen_registers_and_seeds_the_live_inputs():
     src = inspect.getsource(dm.build_data_migration_screen)
     tree = ast.parse(src)
     calls = {getattr(n.func, "attr", getattr(n.func, "id", None)) for n in ast.walk(tree) if isinstance(n, ast.Call)}
-    assert {"make_exclusion_inputs_resolver", "set_exclusion_inputs_resolver", "seed",
+    assert {"make_exclusion_inputs_resolver", "set_exclusion_inputs_resolver",
             "resolve_migration_selection"} <= calls
 
 

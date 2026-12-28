@@ -95,7 +95,7 @@ from dsql_migrator.core.cdc import (
     CdcPipelineOrchestrator,
     composite_key_columns_for_cdc,
 )
-from dsql_migrator.core.converter import SchemaConverter, relation_clash_names
+from dsql_migrator.core.converter import relation_clash_names
 from dsql_migrator.core.error_log import ErrorLogStore
 from dsql_migrator.core.job_manager import (
     JobHandle,
@@ -127,6 +127,7 @@ from dsql_migrator.core.mysql_start_point_fence import start_point_unfenced
 from dsql_migrator.core.table_selection import TableSelector
 from dsql_migrator.core.watermark import WatermarkCapturer
 from dsql_migrator.ui.ai_assist import ai_is_usable
+from dsql_migrator.ui.conversion_memo import render_conversion_wait
 from dsql_migrator.core.cdc import cdc_teardown_estimate, cdc_teardown_reason
 from dsql_migrator.core.cdc_pg_slot import manual_drop_sql, pg_publication_name
 from dsql_migrator.core.cdc_postgres import pg_snapshot_mode
@@ -290,6 +291,7 @@ from dsql_migrator.ui.data_migration._models import (
     cdc_pre_load_inet_text_key_warning,
     cdc_inet_text_key_tables,
     applied_conversions_of,
+    applied_schema,
     mysql_reads_may_split,
     make_lob_candidates_for,
     cutover_restore_block_reason,
@@ -1100,6 +1102,10 @@ def build_data_migration_screen(
             )
 
     def content(refresh: Callable[[], None]) -> None:
+        if render_conversion_wait(
+            ui, refresh, conv_state, _inventory(), session_source_type(session)
+        ):
+            return
         migration_type = migration_state.migration_type
         prereq_mode = prereq_mode_for_type(migration_type)
 
@@ -1224,12 +1230,6 @@ def build_data_migration_screen(
             # (a Schema Conversion composite key, a preserved generated column).
             migration_state.set_applied_conversions(
                 _applied, preserve_foreign_keys=conv_state.preserve_foreign_keys
-            )
-            # ... and seed the live resolver with it, so the gates reuse THIS conversion
-            # instead of converting again.
-            _exclusion_resolver.seed(
-                inventory, _conversion_signature(conv_state, session), _applied,
-                applied_view_ddls(_conversion, conv_state.edited_target_ddls),
             )
             # Which FK constraints THIS migration OWNS, for the CDC-start precondition:
             # an enforced FK on the target dead-letters out-of-order child rows (23503),
@@ -4054,16 +4054,12 @@ def make_exclusion_inputs_resolver(
     """The live source of :class:`ExclusionInputs` the screen registers on the state.
 
     The selection is resolved on every call (cheap), so a picker tick reaches the gates
-    without a re-render. The applied conversion -- a full-inventory convert, ~1 s at 1,000
-    tables -- is memoized on the inventory OBJECT (held, so a reused ``id`` can never serve
-    a stale result) plus a signature of the edits, the engine and the FK toggle; the render
-    ``seed``s it with the conversion it computes anyway, so nothing is converted twice.
+    without a re-render. The applied conversion is the session's one
+    (:func:`~dsql_migrator.ui.data_migration._models.applied_schema`), which the render and
+    the later steps read too, so nothing is converted twice. Its two mappings are the same
+    objects until their content changes: ``popup_resolution`` keeps its result by them.
     """
     memo: dict = {}
-
-    def seed(inventory, signature, applied, view_ddls=None) -> None:
-        memo.update(inventory=inventory, signature=signature, applied=applied,
-                    view_ddls=view_ddls)
 
     def resolve():
         inventory = inventory_fn()
@@ -4071,22 +4067,13 @@ def make_exclusion_inputs_resolver(
             return None
         target_inventory = target_inventory_fn()
         signature = _conversion_signature(conv_state, session)
+        conversion, applied, view_ddls = applied_schema(inventory, conv_state, signature[0])
         if (
-            memo.get("inventory") is not inventory
-            or memo.get("signature") != signature
-            or memo.get("view_ddls") is None
+            memo.get("conversion") is not conversion
+            or memo["applied"] != applied
+            or memo["view_ddls"] != view_ddls
         ):
-            conversion = SchemaConverter(source_type=signature[0]).convert(inventory)
-            seed(
-                inventory,
-                signature,
-                applied_table_conversions(
-                    conversion,
-                    conv_state.edited_target_ddls,
-                    preserve_foreign_keys=conv_state.preserve_foreign_keys,
-                ),
-                applied_view_ddls(conversion, conv_state.edited_target_ddls),
-            )
+            memo.update(conversion=conversion, applied=applied, view_ddls=view_ddls)
         if "target" not in memo or memo["target"] is not target_inventory:
             memo.update(
                 target=target_inventory,
@@ -4109,7 +4096,6 @@ def make_exclusion_inputs_resolver(
             source_views=tuple(view.name for view in inventory.views),
         )
 
-    resolve.seed = seed  # type: ignore[attr-defined]
     return resolve
 
 

@@ -185,10 +185,11 @@ def test_every_path_reads_the_effective_set_not_the_raw_one():
         assert raw not in (root / name).read_text(encoding="utf-8")
     assert "_prereq_exclusions = effective_lob_exclusions(" in init
     val = (ui / "validation.py").read_text(encoding="utf-8")
-    # Both builders (run and re-check) take the omitted set from the ONE split, which
-    # starts from the effective set.
-    assert val.count("excluded_columns=_split[0]") == 2
-    assert val.count("_split = _exclusion_split(") == 2
+    # Both jobs (run and re-check) take the omitted set from the ONE split, which starts
+    # from the effective set.
+    assert val.count("excluded_columns=split[0]") == 1
+    assert val.count("_exclusion_split(inventory)") == 1
+    assert val.count("_with_applied_schema(inputs, inventory)") == 2
     assert "effective_lob_exclusions(migration_state, inv, **kwargs)," in val
     # CDC: every builder, the Start/Deploy gates and the CDC-only preview go through the ONE
     # helper (effective set + captured generated columns + the chooser); none formats alone.

@@ -1249,6 +1249,7 @@ def _conversion_screen(monkeypatch, tables):
         target_inventory=TargetInventory(schemas=[]), target_conflicts=[]))
     state = convs.get_or_create("s1")
     state.generated_node_ids = [f"table:{t.name}" for t in tables]
+    state.expanded_objects = {t.name for t in tables}
 
     def render() -> _Ui:
         fake.ui = _Ui()
