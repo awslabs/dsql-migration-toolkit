@@ -35,6 +35,7 @@ from collections.abc import Mapping, Sequence
 from typing import Optional
 
 from dsql_migrator.core.activity_log import ActivityStatus
+from dsql_migrator.core.cdc import CDC_DEFAULT_STACK_NAME
 from dsql_migrator.core.models import LoadStatusView, SourceType
 from dsql_migrator.core.msk_connect_controller import LAG_BUCKET_SECONDS
 from dsql_migrator.ui.data_migration._cdc_state import (
@@ -63,6 +64,8 @@ from dsql_migrator.ui.data_migration._cdc_status import (
     _fetch_cdc_status,
     _fetch_migration_row_counts,
     _migration_status_tables,
+    cdc_dlq_dropped_count,
+    cdc_dlq_log_group,
     cdc_dlq_records,
     cdc_dlq_shown_message,
     cdc_dlq_summary,
@@ -2043,9 +2046,14 @@ def _cdc_dlq_facts(migration_state, log_key: str, job_manager=None) -> str:
     from dsql_migrator.core.cdc_assist import _summarize_errors
     from dsql_migrator.ui.data_migration._cdc_status import cdc_dlq_records
 
-    records = list(cdc_dlq_records(migration_state, log_key))
-    lines = [f"CDC dead-letter queue: {len(records)} poison record(s)."]
-    by_table = Counter(r.table for r in records)
+    records = cdc_dlq_records(migration_state, log_key)
+    summary = cdc_dlq_summary(migration_state, log_key)
+    lines = [f"CDC dead-letter queue: {summary.total_errors} poison record(s)."]
+    if cdc_dlq_dropped_count(records):
+        lines.append(
+            f"The SQLSTATE counts and the sample below cover only the newest {len(records)}."
+        )
+    by_table = Counter(summary.errors_by_table)
     if by_table:
         lines.append(
             "Top tables: "
@@ -2991,7 +2999,8 @@ def _render_cdc_dlq_breakdown(
     )
 
 # Cap the inline DLQ record list so a flood of poison rows never renders an
-# unbounded table in the browser; the full set is always in the downloadable log.
+# unbounded table in the browser; the downloadable log has every record the tool holds
+# (core.error_log.CDC_RECORDS_KEPT).
 _DLQ_RECORD_LIST_LIMIT = 200
 
 # Rows shown per page in the record table; paging keeps a large DLQ readable
@@ -3017,6 +3026,7 @@ def _render_cdc_dlq_records(ui, migration_state, log_key: str, page_state=None) 
     records = cdc_dlq_records(migration_state, log_key)
     if not records:
         return
+    total = len(records) + cdc_dlq_dropped_count(records)
     ordered = sorted(
         records,
         key=lambda r: r.occurred_at or datetime.min.replace(tzinfo=timezone.utc),
@@ -3037,9 +3047,9 @@ def _render_cdc_dlq_records(ui, migration_state, log_key: str, page_state=None) 
         }
         for r in shown
     ]
-    extra = len(ordered) - len(shown)
+    extra = total - len(shown)
     caption = (
-        f"Quarantined records ({len(ordered)}"
+        f"Quarantined records ({total}"
         + (f", showing latest {len(shown)}" if extra > 0 else "")
         + ")"
     )
@@ -3048,6 +3058,17 @@ def _render_cdc_dlq_records(ui, migration_state, log_key: str, page_state=None) 
     # snap a just-opened list shut. A paged ui.table keeps a fixed, scrollable
     # viewport so even hundreds of rows stay readable and visible.
     ui.label(caption).classes("text-xs font-medium text-gray-700 mt-1")  # type: ignore[attr-defined]
+    if total > len(records):
+        render_notice(
+            ui,
+            tone="info",
+            header=f"The tool keeps the newest {len(records):,} of {total:,} records",
+            body=(
+                "The counts on this card include the older records. The list and the "
+                "download do not. The older records are in the CloudWatch log group "
+                f"{_dead_letter_log_group(migration_state)}."
+            ),
+        )
     # Seeded from a holder that lives OUTSIDE the ~5s poll refreshable, and written back on
     # change. Everything here used to be hardcoded with no ``on_pagination_change`` at all,
     # so the browser's choice never reached Python and the next tick restored it: raising
@@ -3127,6 +3148,13 @@ def _render_cdc_dlq_records(ui, migration_state, log_key: str, page_state=None) 
         if _filter:
             _filter_input.value = _filter
 
+def _dead_letter_log_group(migration_state) -> str:
+    """The log group with the dead letters the tool no longer holds."""
+    return cdc_dlq_log_group(
+        getattr(migration_state, "cdc_stack_name", None) or CDC_DEFAULT_STACK_NAME
+    )
+
+
 def _render_cdc_error_download(ui, migration_state, log_key: str) -> None:
     """Offer the CDC-sourced error records as a download.
 
@@ -3137,6 +3165,7 @@ def _render_cdc_error_download(ui, migration_state, log_key: str) -> None:
     records = cdc_dlq_records(migration_state, log_key)
     if not records:
         return
+    total = len(records) + cdc_dlq_dropped_count(records)
     # A filesystem-safe slug for the filename (the CDC fallback key is "cdc:<stack>").
     safe = log_key.replace(":", "_").replace("/", "_")
 
@@ -3151,6 +3180,11 @@ def _render_cdc_error_download(ui, migration_state, log_key: str) -> None:
                 records,
                 source="cdc",
                 stack=getattr(migration_state, "cdc_stack_name", "") or "",
+                total=total,
+                note=(
+                    f"Only the newest {len(records)} of {total} records. The older ones are "
+                    f"in the CloudWatch log group {_dead_letter_log_group(migration_state)}."
+                ),
             )
             ui.download.content(  # type: ignore[attr-defined]
                 payload, f"cdc_error_log_{safe}.json", "application/json"
@@ -3164,15 +3198,15 @@ def _render_cdc_error_download(ui, migration_state, log_key: str) -> None:
     # Named the same way as the Full Load download: WHAT it is and HOW MUCH, not the file
     # format. Saying "CDC" also matters here -- both steps offer a download, and
     # "Download error log" alone gave no way to tell which one you were getting.
-    noun = "error" if len(records) == 1 else "errors"
+    noun = "error" if total == 1 else "errors"
+    count = f"newest {len(records)} of {total}" if total > len(records) else f"{total}"
     ui.button(  # type: ignore[attr-defined]
-        f"Download CDC error log ({len(records)} {noun})",
+        f"Download CDC error log ({count} {noun})",
         on_click=_download_log,
         icon="download",
     ).props("outline dense no-caps").tooltip(  # type: ignore[attr-defined]
         "One line per error with the table, primary key, reason and timestamp — never "
-        "row values. Saved as NDJSON (one JSON object per line), readable in any text "
-        "editor."
+        "row values. Saved as one JSON document, readable in any text editor."
     )
 
 

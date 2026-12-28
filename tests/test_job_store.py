@@ -12,10 +12,14 @@ injected so no AWS is reached.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from dsql_migrator.core.job_store import PersistedJob, S3JobStore
+import pytest
+
+from dsql_migrator.core.job_manager import JobManager
+from dsql_migrator.core.job_store import PersistedJob, S3JobStore, SqliteJobStore
 from dsql_migrator.core.models import ChunkState, MigrationJob
 
 
@@ -283,3 +287,60 @@ def test_s3_job_store_load_all_ignores_corrupt_snapshot() -> None:
     )
     loaded = store.load_all()
     assert {p.job.job_id for p in loaded} == {"good"}  # corrupt one skipped
+
+
+# ---------------------------------------------------------------------------
+# a job another version saved, or a damaged one
+# ---------------------------------------------------------------------------
+
+
+def _s3_store_holding(payloads: dict[str, str]) -> S3JobStore:
+    fake = _FakeS3(buckets=("b",))
+    for number, (job_id, payload) in enumerate(payloads.items()):
+        fake._objects[f"jobs/{job_id}.json"] = (
+            json.dumps({"job": payload, "error": None}).encode("utf-8"),
+            datetime(2026, 7, 11 + number, tzinfo=timezone.utc),
+            {"status": "FAILED"},
+        )
+    return _store(fake)
+
+
+def _sqlite_store_holding(payloads: dict[str, str], path: str) -> SqliteJobStore:
+    store = SqliteJobStore(path)
+    for job_id, payload in payloads.items():
+        store.save(_job(job_id, "FAILED", []), None)
+        store._conn.execute("UPDATE jobs SET payload = ? WHERE job_id = ?", (payload, job_id))
+    store._conn.commit()
+    return store
+
+
+@pytest.mark.parametrize("kind", ["sqlite", "s3"])
+def test_a_job_another_version_saved_is_restored_and_a_damaged_one_is_skipped(
+    kind: str, tmp_path, caplog
+) -> None:
+    later = json.loads(_job("later", "FAILED", [("orders", "DONE", 7)]).model_dump_json())
+    later["a_later_field"] = "secret-value"
+    later["chunks"][0]["another_field"] = 1
+    payloads = {
+        "later": json.dumps(later),
+        "damaged": "{not valid json",
+        "good": _job("good", "DONE", [("t", "DONE", 1)]).model_dump_json(),
+    }
+    store = (
+        _s3_store_holding(payloads)
+        if kind == "s3"
+        else _sqlite_store_holding(payloads, str(tmp_path / "jobs.sqlite"))
+    )
+
+    # Attached as at startup: one unreadable row stopped the app from starting.
+    manager = JobManager(stall_timeout_seconds=None)
+    with caplog.at_level("WARNING"):
+        manager.attach_store(store)
+
+    assert {job.job_id for job in manager.list_jobs()} == {"later", "good"}
+    (chunk,) = manager.get_status("later").chunks
+    assert (chunk.chunk_id, chunk.status, chunk.rows_loaded) == ("orders", "DONE", 7)
+    text = caplog.text
+    assert "a_later_field, chunks.another_field" in text
+    assert "secret-value" not in text
+    assert "damaged" in text

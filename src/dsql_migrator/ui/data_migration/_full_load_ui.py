@@ -132,6 +132,16 @@ _POLL_INTERVAL_SECONDS = 1.5
 # watch itself polls with backoff and refreshes on a change.
 _FK_VALIDATION_POLL_SECONDS = 30.0
 
+# G25 (decision A): with the record gone there is no Retry or Reload, so running the load
+# again takes a new start point -- refused on a Full load + CDC migration whose CDC stack has
+# streamed until it is deployed again.
+FULL_LOAD_RECORD_LOST = (
+    "The Full Load job record was lost (the app restarted, or the job was reaped). Run the "
+    "Full Load again (on a Full load + CDC migration whose CDC stack has streamed, Delete CDC "
+    "infrastructure and deploy it again first: a new start point needs new CDC topics), or "
+    "check Validation — the rows already written are still on the target."
+)
+
 # G17: why a Full load + CDC table selected after its Full Load is forced to Drop & reload
 # (rendered as "{table}: {reason}."). True on both engines: the tool cannot tell how old the
 # rows are -- older than the Full Load's start point (MySQL replays only the changes since
@@ -1900,6 +1910,9 @@ def _render_full_load_step(
     def _live_detail() -> None:
         record = _current_job(job_manager, migration_state.job_id)
         if record is None:
+            # Its record is lost, and the page waits for the foreign-key pass to say so.
+            if bool(_call_or(foreign_keys_running, False)):
+                ui.timer(_POLL_INTERVAL_SECONDS, _poll_live, once=True)
             return
         current = _scoped(record)
         _tables = _view_tables(record, current)
@@ -2114,20 +2127,11 @@ def _render_full_load_step(
             if bool(_call_or(foreign_keys_running, False)):
                 _live_detail.refresh()
                 return
-            # G25 (decision A): with the record gone there is no Retry or Reload, so running
-            # the load again takes a new start point -- refused on a Full load + CDC
-            # migration whose CDC stack has streamed until it is deployed again.
-            migration_state.set_error(
-                "The Full Load job record was lost (the app restarted, or the job was "
-                "reaped). Run the Full Load again (on a Full load + CDC migration whose CDC "
-                "stack has streamed, Delete CDC infrastructure and deploy it again first: a "
-                "new start point needs new CDC topics), or check Validation — the rows "
-                "already written are still on the target."
-            )
+            migration_state.set_error(FULL_LOAD_RECORD_LOST)
             session.set_workflow(  # type: ignore[attr-defined]
                 with_status(
                     session.workflow,  # type: ignore[attr-defined]
-                    WorkflowStep.DATA_MIGRATION,
+                    WorkflowStep.FULL_LOAD,
                     StepStatus.FAILED,
                 )
             )
@@ -2867,16 +2871,16 @@ def full_load_step_for_scope(
 ) -> "Optional[StepStatus]":
     """The Data Migration step status the CURRENT table set earns (G12, G16, G17). Pure.
 
-    For an unchanged set (``scoped is job``) this is exactly the live poll's mapping: the
-    job's status, with an accepted quarantine-only gap counting as DONE. After a set
-    change in Full load only (or a Full load + CDC set changed after its load before CDC
-    starts: tables dropped, G16, or added, G17 -- an added table the watermark does not
-    cover yet is presented PENDING until its guarded load extends the coverage), the view
-    decides instead: a selected table not loaded (unsettled) or an unaccepted quarantine in
-    it is FAILED; a DONE job is DONE; a failed
+    An accepted quarantine-only gap counts as DONE. The view (``scoped``; the record itself
+    for an unchanged set) decides: a selected table not loaded (unsettled) or an unaccepted
+    quarantine in it is FAILED -- also on a DONE job, which can be a retry that left that
+    table alone; a DONE job is DONE; a failed
     or cancelled job is DONE only when its unfinished work lies entirely in tables no
     longer selected -- a run-level failure or a cancel with every chunk loaded stays
-    FAILED. ``None`` while the job runs.
+    FAILED. ``None`` while the job runs. A set changes after the load in Full load only, or
+    in Full load + CDC before CDC starts (tables dropped, G16, or added, G17 -- an added
+    table the watermark does not cover yet is presented PENDING until its guarded load
+    extends the coverage).
 
     P4a: a selected table whose secondary indexes are not submitted yet
     (:func:`index_pending_tables`) is unfinished work like an unsettled one -- FAILED, so
@@ -2888,7 +2892,8 @@ def full_load_step_for_scope(
     mapped = job_status_to_step_status(job.status)
     if mapped is None:
         return None
-    if index_pending_tables(job if scoped is None else scoped):
+    scoped = job if scoped is None else scoped
+    if index_pending_tables(scoped) or unsettled_table_names(scoped):
         return StepStatus.FAILED
     if (
         mapped is StepStatus.FAILED
@@ -2896,10 +2901,6 @@ def full_load_step_for_scope(
         and _incomplete_is_quarantine_only(job, error_log)
     ):
         mapped = StepStatus.DONE
-    if scoped is job or scoped is None:
-        return mapped
-    if unsettled_table_names(scoped):
-        return StepStatus.FAILED
     if not accepted and _quarantined_row_count(
         scoped, error_log, _view_tables(job, scoped)
     ) > 0:
@@ -3149,6 +3150,7 @@ def _quarantine_detail_row(
     reasons: "Sequence[str]" = (),
     action=None,
     hint: "Optional[str]" = None,
+    table_failed: bool = False,
 ) -> None:
     """Render one table's dropped rows: the table, every primary key, and the reason(s).
 
@@ -3162,7 +3164,8 @@ def _quarantine_detail_row(
     each repeating the same table name, reason and Reload button. Beyond that the chips are
     truncated with a "+N more" marker -- the full list is always in the downloadable error
     log, so the screen does not need to be exhaustive. ``hint``: what to do, under the
-    reasons (a named column no rule can exclude).
+    reasons (a named column no rule can exclude). ``table_failed``: the table did not load,
+    and these are the rows Aurora DSQL refused first, not its loss.
     """
     shown = list(primary_keys[:_QUARANTINE_PK_CHIP_LIMIT])
     hidden = max(0, len(primary_keys) - len(shown))
@@ -3178,7 +3181,12 @@ def _quarantine_detail_row(
                 # covers the truncated case where the chips alone under-report.
                 if primary_keys:
                     noun = "row" if len(primary_keys) == 1 else "rows"
-                    ui.badge(f"{len(primary_keys)} {noun} dropped").props("color=amber-8")
+                    if table_failed:
+                        count = "" if len(primary_keys) == 1 else f"{len(primary_keys)} "
+                        dropped = f"first {count}refused {noun}"
+                    else:
+                        dropped = f"{len(primary_keys)} {noun} dropped"
+                    ui.badge(dropped).props("color=amber-8")
                 else:
                     ui.badge("dropped").props("color=amber-8")
             if shown:
@@ -3611,18 +3619,25 @@ def _render_full_load_progress(
         # the per-table Reload. The AI chat is scoped to the quarantine reason so it is
         # not the generic "table failed" question -- these rows loaded, specific values
         # were dropped, and the useful advice is json-vs-text / chunk / accept-the-gap.
+        # In a table that did not load, they were not dropped and there is no gap to accept.
+        if table_name in _failed_tables:
+            seed = (
+                f"Aurora DSQL refused rows of {table_name}, so its load stopped: "
+                f'"{reason_text}". Why did that happen, and how do I fix it?'
+            )
+            tooltip = "Ask AI why Aurora DSQL refused these rows and how to fix it."
+        else:
+            seed = (
+                f"Rows in {table_name} were quarantined (permanently dropped) "
+                f'during Full Load: "{reason_text}". Why did that happen, and what '
+                "are my options — store the value differently (e.g. json vs text), "
+                "chunk it, or accept the gap?"
+            )
+            tooltip = "Ask AI why these rows were dropped and what your options are."
+
         def _render() -> None:
             _ai_btn(
-                table_name,
-                reason_text,
-                topic="quarantine",
-                seed=(
-                    f"Rows in {table_name} were quarantined (permanently dropped) "
-                    f'during Full Load: "{reason_text}". Why did that happen, and what '
-                    "are my options — store the value differently (e.g. json vs text), "
-                    "chunk it, or accept the gap?"
-                ),
-                tooltip="Ask AI why these rows were dropped and what your options are.",
+                table_name, reason_text, topic="quarantine", seed=seed, tooltip=tooltip
             )
             _quar_exclude_reload(table_name, reason_text, columns)()
             _quar_reload(table_name)()
@@ -3943,6 +3958,7 @@ def _render_full_load_progress(
                     reasons=reasons,
                     action=_quar_actions(table_name, reason_text, columns),
                     hint=blocked_column_hint(table_name, blocked) or None,
+                    table_failed=table_name in _failed_tables,
                 )
 
 def _render_foreign_key_action(
@@ -4454,6 +4470,6 @@ def _render_error_log(ui, migration_state, job: MigrationJob) -> None:
             ).props("outline no-caps size=sm").tooltip(
                 format_error_summary(summary)
                 + " One line per error with the table, primary key, reason and "
-                "timestamp — never row values. Saved as NDJSON (one JSON object per "
-                "line), readable in any text editor."
+                "timestamp — never row values. Saved as one JSON document, readable "
+                "in any text editor."
             )

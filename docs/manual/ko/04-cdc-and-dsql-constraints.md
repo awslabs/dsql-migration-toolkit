@@ -801,7 +801,7 @@ CDC 단계의 **Dead-letter queue (poison records)** 카드에서 따로 빼 둔
 3. **By table**에서 영향받은 테이블을 확인합니다.
 4. 레코드의 **Time**, **Table**, **SQLSTATE**, **Reason**을 살펴봅니다. 목록에는 최근 200개가 나옵니다.
    범위를 좁히려면 **Filter records**에 입력하세요.
-5. 모든 레코드를 보관하려면 **Download CDC error log**를 선택합니다. 파일은 JSON입니다.
+5. 레코드를 저장하려면 **Download CDC error log**를 선택합니다. 파일은 JSON입니다.
 6. 테이블을 하나씩 복구한 뒤 CHECKSUM으로 검증합니다.
 
 **카드에 나오는 내용**
@@ -815,10 +815,12 @@ CDC 단계의 **Dead-letter queue (poison records)** 카드에서 따로 빼 둔
 
 - **앱을 재시작하면** 레코드 목록은 비지만 테이블별 건수는 남습니다. Cut over는 이 건수를
   사용합니다([§5.5](05-validation.md#55-cdc-dead-letter와-cut-over)).
+- **Dead letter가 10,000개를 넘으면** 목록과 다운로드 파일에는 최신 10,000개만 있습니다. 건수에는 모든
+  레코드가 포함됩니다.
 - **"This count is a minimum, not a total" 문구**는 도구가 로그 전체를 읽지 못했다는 뜻입니다.
 
-두 경우 모두 전체 기록은 CloudWatch 로그 그룹 `/msk-connect/<stack>-cdc`에 있습니다. 싱크는 dead letter마다
-이 로그 그룹에도 기록합니다.
+세 경우 모두 전체 기록은 CloudWatch 로그 그룹 `/msk-connect/<stack>-cdc`에 있습니다. 싱크는 dead letter마다
+이 로그 그룹에도 기록하며, 로그 그룹은 기록을 30일 동안 보관합니다.
 
 ### Full Load가 격리한 행이 이후 변경되면 CDC는 어떻게 처리하는가
 

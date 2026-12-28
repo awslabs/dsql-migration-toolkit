@@ -300,7 +300,8 @@ Set *Tables in parallel* to the task's vCPU count, up to 16. Then give the task 
 > [!WARNING]
 > Memory is a hard limit. If the task exceeds it, the task is killed without a message in the app. You see
 > only a memory spike in CloudWatch and a load balancer timeout. The default size (`512` CPU, `1024` MiB)
-> has failed this way during a real load.
+> has failed this way during a real load. If only a load worker is killed, the load fails with the message
+> "a load worker process ended unexpectedly".
 
 - **Wide rows need more memory.** Rows with large `TEXT` or `BLOB` values fill each batch to about 8 MiB.
 - **Watch the activity log.** The app logs the peak memory use, and a warning at about 80% of the limit.

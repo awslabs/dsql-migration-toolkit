@@ -993,6 +993,7 @@ def build_ai_tool_executor(
                 from collections import Counter
 
                 from dsql_migrator.ui.data_migration._cdc_status import (
+                    cdc_dlq_dropped_count,
                     cdc_dlq_records,
                     cdc_dlq_summary,
                     cdc_error_log_key,
@@ -1004,7 +1005,7 @@ def build_ai_tool_executor(
                 _key = cdc_error_log_key(_dm)
                 try:
                     _dlq = cdc_dlq_summary(_dm, _key)
-                    _records = list(cdc_dlq_records(_dm, _key))
+                    _records = cdc_dlq_records(_dm, _key)
                     _drift = list(cdc_schema_drift_summary(_dm, _key))
                 except Exception:  # noqa: BLE001
                     _dlq, _records, _drift = None, [], []
@@ -1064,6 +1065,9 @@ def build_ai_tool_executor(
                      "top_sqlstates": [
                          {"sqlstate": s, "count": c} for s, c in _sqlstates
                      ],
+                     # The records behind them are the newest of a larger depth.
+                     **({"top_sqlstates_cover_newest": len(_records)}
+                        if cdc_dlq_dropped_count(_records) else {}),
                      "schema_drift": [
                          {"table": d.table, "kind": d.kind, "count": d.count,
                           # The value-free names the group's reasons give (never a value):

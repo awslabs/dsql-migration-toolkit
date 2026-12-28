@@ -419,13 +419,15 @@ exception: a value that would be changed without an error stops its whole table.
 
 If Aurora DSQL rejects a row, the load skips that row and loads the rest. The skipped row is
 **quarantined**: it is not on the target, and it is listed in the error log. Common reasons are a
-value over the 1 MiB limit, or a duplicate value for a unique index.
+value over the 1 MiB limit, a duplicate value for a unique index, or a NUL character (`0x00`) in a
+MySQL text value, which PostgreSQL text cannot hold.
 
 - **What the log shows.** The log has the table, the reason and the primary key, but no other
   values. A key value is shown only if it is an integer, a boolean or a UUID. For any other type,
   such as an email address, the log shows `<withheld>`.
-- **Limit.** A table fails when about 1,000 of its rows are quarantined. Fix the common cause,
-  then retry the table. A table read by several workers can reach the limit earlier.
+- **Limit.** A table fails when about 1,000 of its rows are quarantined. The table's message gives
+  the reason for the first row, and the error log lists the first rows. Fix the common cause, then
+  retry the table. A table read by several workers can reach the limit earlier.
 - **Temporary errors do not quarantine rows.** If a batch runs out of retries, the table fails and
   you can retry it, but no row is quarantined for it.
 
@@ -467,7 +469,8 @@ You have two ways to complete it:
 | *N dropped* on a table | Aurora DSQL rejected those rows. | See [Fix quarantined rows](#fix-quarantined-rows). |
 | A table is *Failed* after its retries | A temporary Aurora DSQL error lasted too long. | Choose **Retry unfinished tables**. |
 | *Failed*: the column "cannot be loaded without changing its values", or it maps to `boolean` or `time` | A value does not fit the column type. | See [Fix a column that does not fit](#fix-a-column-that-does-not-fit). |
-| *Failed*: "quarantine cap … reached" | Too many rows were rejected, usually for one common reason. | Fix that reason. Then choose **Retry unfinished tables**. |
+| *Failed*: "quarantine cap … reached" | Too many rows were rejected, usually for one common reason. The message gives the reason for the first row. | Fix that reason, or exclude the column. Then choose **Retry unfinished tables**. |
+| "a load worker process ended unexpectedly" | Usually, the task ran out of memory. | Lower *Tables in parallel* or *Batches per table*, or [give the task more memory](07-performance-and-tuning.md#size-the-task-ecs-fargate). Then choose **Retry unfinished tables**. |
 | Tables are *Pending* or *Failed* after a stop, a crash or a restart | The run was interrupted. | Verify both connections on **Connect** if the step asks. Then choose **Retry unfinished tables**. |
 | *N selected tables do not exist on the target* | The schema was not applied, or the table was deleted. | Apply Schema Conversion for those tables, then load them. |
 | *Full Load finished — counts differ from the pre-load estimate* | The source counts are estimates. | Nothing. Run Validation for the exact check. |

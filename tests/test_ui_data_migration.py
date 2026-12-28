@@ -5526,7 +5526,20 @@ def test_fetch_cdc_status_windows_applied_ops_from_full_load_watermark() -> None
     # CDC started from a Full Load watermark ~2h ago -> the window is ~2h.
     state.set_cdc_ops_window_start(datetime.now(timezone.utc) - timedelta(hours=2))
     _fetch_cdc_status(state, ["orders"])
-    assert 7000 <= seen["kw"]["window_seconds"] <= 7400  # ~7200s, bounded [60, 14d]
+    assert 7000 <= seen["kw"]["window_seconds"] <= 7400  # ~7200s, bounded [60, 180d]
+
+    # "Since it started streaming" holds for a CDC run longer than two weeks too: the
+    # window stopped at 14 days, so the counts fell from the 15th day on.
+    day = 24 * 3600
+    state.set_cdc_ops_window_start(datetime.now(timezone.utc) - timedelta(days=30))
+    _fetch_cdc_status(state, ["orders"])
+    assert 0 <= seen["kw"]["window_seconds"] - 30 * day <= 200
+
+    # One CloudWatch request reads 500 daily series, at most 100,800 data points.
+    state.set_cdc_ops_window_start(datetime.now(timezone.utc) - timedelta(days=400))
+    _fetch_cdc_status(state, ["orders"])
+    assert seen["kw"]["window_seconds"] == 180 * day
+    assert 500 * (180 + 1) <= 100_800
 
 
 def test_fetch_cdc_status_reads_replication_lag_when_controller_exposes_reader() -> None:
@@ -15021,14 +15034,17 @@ def test_every_load_path_logs_quarantined_rows(monkeypatch) -> None:
 
     src = inspect.getsource(_engine)
     # FL-3: the three paths share ONE writer, which makes the audit entry. One definition
-    # + one call (in the writer) for the helper; one definition + one call per load path
-    # for the writer. tests/test_rr_fl3_quarantine_codec.py pins each path's bytes.
+    # + one call (in the writer) for the helper; one definition + two calls per load path
+    # for the writer: the rows a loaded table dropped, and the first rows refused in a table
+    # that FAILED (table_failed: no audit entry, the table is loaded again).
+    # tests/test_rr_fl3_quarantine_codec.py pins each path's bytes.
     assert src.count("_log_quarantined_row(") == 2, (
         "expected the helper plus its one call, in _record_quarantined_rows"
     )
-    assert src.count("_record_quarantined_rows(") == 4, (
-        "expected the writer plus a call in each of the three load paths"
+    assert src.count("_record_quarantined_rows(") == 7, (
+        "expected the writer plus two calls in each of the three load paths"
     )
+    assert src.count("table_failed=True") == 3
 
 
 def test_run_incomplete_names_the_tables_and_reasons(monkeypatch) -> None:
@@ -18577,8 +18593,8 @@ def test_dlq_record_list_shows_only_cdc_rows() -> None:
 
 def test_cdc_dlq_records_memoizes_on_append_only_count() -> None:
     """The CDC poll + re-render call this 4-5x per tick; the expensive copy+filter of
-    the whole (uncapped) error log must run only when a NEW record arrived, not on
-    every call with an unchanged append-only count."""
+    the whole error log must run only when a NEW record arrived, not on every call with
+    an unchanged append-only count."""
     from dsql_migrator.core.models import DataErrorRecord
     from dsql_migrator.ui.data_migration._cdc_status import cdc_dlq_records
 
@@ -18586,21 +18602,21 @@ def test_cdc_dlq_records_memoizes_on_append_only_count() -> None:
     state.job_id = "job-fullload-1"
     key = _mixed_error_log(state, full_load=2, cdc=2)
 
-    calls = {"records": 0}
-    real_records = state.error_log.records
+    calls = {"held": 0}
+    real_held = state.error_log.held
 
     def _counting(job_id):
-        calls["records"] += 1
-        return real_records(job_id)
+        calls["held"] += 1
+        return real_held(job_id)
 
-    state.error_log.records = _counting  # type: ignore[assignment]
+    state.error_log.held = _counting  # type: ignore[assignment]
 
     first = cdc_dlq_records(state, key)
     # Repeated calls with an unchanged count reuse the cached filtered view -- no
     # re-copy, no re-filter, same object handed back.
     for _ in range(4):
         assert cdc_dlq_records(state, key) is first
-    assert calls["records"] == 1  # the expensive read ran exactly once
+    assert calls["held"] == 1  # the expensive read ran exactly once
 
     # A new record changes the append-only count -> recompute exactly once more.
     state.error_log.record(
@@ -18612,7 +18628,7 @@ def test_cdc_dlq_records_memoizes_on_append_only_count() -> None:
         ),
     )
     updated = cdc_dlq_records(state, key)
-    assert calls["records"] == 2
+    assert calls["held"] == 2
     assert len(updated) == len(first) + 1
 
 
@@ -22331,17 +22347,28 @@ def test_the_cdc_log_key_still_falls_back_per_stack_without_a_job() -> None:
     assert cdc_error_log_key(state) == "cdc:my-stack"
 
 
-def test_the_dlq_audit_write_is_idempotent_per_record() -> None:
+def test_the_dlq_audit_write_is_idempotent_per_record(monkeypatch) -> None:
     # The durable activity-log write had no dedup of its own -- only the controller's
     # in-memory cursor -- so any rebuild re-wrote every dead letter in the blind 6h
     # look-back window and N quarantines became 2N/3N audit lines.
+    from dsql_migrator.core.cdc_dlq import parse_dlq_log_message
+    from dsql_migrator.ui.data_migration._cdc_status import _fold_cdc_dlq_errors
     from dsql_migrator.ui.data_migration._state import DataMigrationState
 
+    lines: list = []
+    monkeypatch.setattr(
+        "dsql_migrator.core.activity_log.log_activity", lambda *a, **kw: lines.append(a[1])
+    )
     state = DataMigrationState()
-    assert state.cdc_dlq_audited_keys == set()
-    key = ("ecommerce.orders", "23503", "fk violation", "2026-09-18T05:00:00")
-    state.cdc_dlq_audited_keys.add(key)
-    assert key in state.cdc_dlq_audited_keys
+    assert not state.cdc_dlq_audited_keys
+    error = parse_dlq_log_message(
+        "Quarantined record to DLQ (topic=dsqlcdc.shop.orders, partition=0, offset=1): "
+        "sqlstate=23503 fk violation"
+    )
+    _fold_cdc_dlq_errors(state, [error])
+    _fold_cdc_dlq_errors(state, [error])  # a rebuilt controller reads it again
+    assert lines == ["quarantine record to DLQ"]
+    assert state.cdc_dlq_ledger["shop.orders"].count == 1
 
 
 def test_the_cdc_controller_cache_is_dropped_when_the_identity_changes() -> None:
@@ -24897,14 +24924,19 @@ def test_a_table_loop_abort_also_writes_run_failed(monkeypatch) -> None:
     assert "no rows were written" in failed[0][2]["detail"]
     assert "foreign key" in failed[0][2]["detail"]
 
-    # Tables DID finish -> their per-table lines plus _finalize_run's "run incomplete"
-    # already tell the story, so a second run-level line would be duplicate reporting.
+    # Tables DID finish: the raise skips _finalize_run, so its "run incomplete" is never
+    # written and this is still the only terminal line -- but it must not say that nothing
+    # was written.
     events.clear()
     with pytest.raises(RuntimeError):
         engine.run_full_load(
             _Handle(done=1), [table], migrator=_Migrator(), error_log=ErrorLogStore()
         )
-    assert [e for e in events if e[1] == "run failed"] == [], events
+    failed = [e for e in events if e[1] == "run failed"]
+    assert len(failed) == 1, [e[1] for e in events]
+    assert "no rows were written" not in failed[0][2]["detail"]
+    assert "1 of 1 table(s) loaded" in failed[0][2]["detail"]
+    assert "foreign key" in failed[0][2]["detail"]
 
 
 def test_an_operator_stopped_run_writes_a_terminal_line(monkeypatch) -> None:
@@ -25814,6 +25846,12 @@ def test_run_level_quarantine_guidance_survives_the_persisted_error_cap() -> Non
     low = message.lower()
     for option in ("re-run", "exclude column & reload", "accept quarantined rows"):
         assert option in low, f"{option!r} did not survive: {message}"
+
+    # Failed tables beside dropped rows, in a large run.
+    message = incomplete_load_message(
+        incomplete=1000, total=1000, quarantined_rows=10_000_000, quarantine_only=False
+    )
+    assert len(message) <= 300, f"{len(message)} chars: {message[290:]}"
 
 
 def test_a_source_reread_discards_the_batch_ordinal_resume_watermark() -> None:

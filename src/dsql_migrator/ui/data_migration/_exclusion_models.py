@@ -330,8 +330,8 @@ def quarantine_blocked_columns(
 ) -> "tuple[str, ...]":
     """The columns ``reason_text`` names (``[column: ...]``) that ``candidates`` -- what
     :func:`quarantine_candidates` returned -- do not offer: the primary key, a column the
-    rule refuses, or one the inventory no longer has. Only a type that holds the value helps
-    them (:func:`blocked_column_hint`)."""
+    rule refuses, or one the inventory no longer has. Only a type that holds the value, or
+    another value, helps them (:func:`blocked_column_hint`)."""
     from dsql_migrator.core.value_range import columns_from_reason
 
     offered = {column for column, _type in candidates}
@@ -343,8 +343,8 @@ def blocked_column_hint(table: str, columns: "Sequence[str]") -> str:
     card's line when it names one, and the route's note."""
     return " ".join(
         f"{table}.{c} holds the value Aurora DSQL refused and cannot be excluded: give it a "
-        "type that holds the value in this table's Schema Conversion (Step 2), then reload "
-        "this table."
+        "type that holds the value in this table's Schema Conversion (Step 2), or correct the "
+        "value at the source, then reload this table."
         for c in columns
     )
 

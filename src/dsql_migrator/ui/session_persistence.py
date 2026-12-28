@@ -1031,7 +1031,9 @@ def session_is_fresh(
 
     A restore must not clobber a live in-process session on a mere page reload.
     The session is "fresh" only when no step has started, no evaluation result
-    exists, and no migration job is linked -- i.e. a brand-new process.
+    exists, no migration job is linked and no connection is set -- i.e. a brand-new
+    process. A connection tested before the first Evaluation counts: the snapshot has no
+    password, and can hold an older source or target.
     """
     workflow = session.workflow  # type: ignore[attr-defined]
     any_started = any(
@@ -1041,6 +1043,8 @@ def session_is_fresh(
         not any_started
         and eval_state.result is None  # type: ignore[attr-defined]
         and migration_state.job_id is None  # type: ignore[attr-defined]
+        and session.source_config is None  # type: ignore[attr-defined]
+        and session.target_config is None  # type: ignore[attr-defined]
     )
 
 
