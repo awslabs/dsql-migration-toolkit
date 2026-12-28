@@ -266,6 +266,27 @@ def test_the_text_of_decoded_bytes_is_no_bytes() -> None:
 
 
 # ---------------------------------------------------------------------------
+# LOWER(HEX(x))
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("call", ["LOWER(HEX(uid))", "HEX(uid)"])
+def test_the_hex_of_a_binary_key_is_reported_by_its_name(call: str) -> None:
+    result = QueryConverter(source_type=SourceType.MYSQL, column_types=query_column_types(_TABLES, None)).convert(
+        f"SELECT {call} FROM orders"
+    )
+    assert result.converted_sql == f"SELECT {call} FROM orders"
+    assert [w.code for w in result.warnings] == ["UNTRANSLATED_CALL"] and "HEX()" in result.warnings[0].message
+
+
+def test_a_view_with_the_hex_of_a_binary_key_is_written_and_reported() -> None:
+    view = ViewDef(name="shop.v", definition="select lower(hex(`o`.`uid`)) AS `u` from `shop`.`orders` `o`")
+    converted = SchemaConverter().convert_view(view, tables=_TABLES)
+    assert 'LOWER(HEX("o"."uid"))' in converted.target_ddl
+    assert any("HEX" in warning.message for warning in converted.warnings)
+
+
+# ---------------------------------------------------------------------------
 # The manual
 # ---------------------------------------------------------------------------
 

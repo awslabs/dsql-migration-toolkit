@@ -78,6 +78,12 @@ def _node_names(**names: str) -> "dict[type, str]":
     return {getattr(exp, cls): name for cls, name in names.items() if hasattr(exp, cls)}
 
 
+def _node_name(node: exp.Expression, names: "dict[type, str]") -> str:
+    """``node``'s name in ``names``, by its class or one it is made from: sqlglot reads
+    LOWER(HEX(x)) as a LowerHex, a Hex."""
+    return next(names[cls] for cls in type(node).__mro__ if cls in names)
+
+
 _UNTRANSLATED_MYSQL_NODES: "dict[type, str]" = _node_names(
     Week="WEEK",
     TimestampDiff="TIMESTAMPDIFF",
@@ -7032,10 +7038,10 @@ def _rewrite_mysql_calls(
         if name:
             note(name)
     for node in nodes(*_UNTRANSLATED_MYSQL_NODES):
-        note(_UNTRANSLATED_MYSQL_NODES[type(node)])
+        note(_node_name(node, _UNTRANSLATED_MYSQL_NODES))
     for node in nodes(*_PG_ONLY_NODES):
         if not node.meta.get(_PG_WRITTEN):
-            note(_PG_ONLY_NODES[type(node)])
+            note(_node_name(node, _PG_ONLY_NODES))
     for node in nodes(exp.MatchAgainst):
         # Left as MySQL's own text, MATCH(a, b) AGAINST('x' IN BOOLEAN MODE): sqlglot writes
         # a @@ 'x', another search. An Introducer writes its two parts side by side.
