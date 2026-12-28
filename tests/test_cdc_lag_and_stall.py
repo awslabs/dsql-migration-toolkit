@@ -62,17 +62,21 @@ class _Pipeline:
     """Per-minute datapoints. The source writes until ``freeze``; the sink applies until
     ``stall`` (again from ``resume``); ``fail`` = (call, from, to) makes CloudWatch raise.
     ``residual``: the source's datapoint of the freeze minute still shows its last writes.
-    ``source_late_s``: its datapoints are visible that much later than the sink's."""
+    ``source_late_s``: its datapoints are visible that much later than the sink's.
+    ``burst`` = (on, off): it writes for ``on`` minutes, then not for ``off``."""
 
     def __init__(self, *, freeze=None, stall=None, resume=None, lag_s=0.4, fail=None,
-                 residual=False, source_late_s=0):
+                 residual=False, source_late_s=0, burst=None):
         self.freeze, self.stall, self.resume = freeze, stall, resume
         self.lag_s, self.fail = lag_s, fail
         self.residual, self.source_late_s = residual, source_late_s
+        self.burst = burst
 
     def source(self, minute):
         if self.freeze is None or minute < self.freeze:
-            return 50.0
+            on, off = self.burst or (1, 0)
+            into = minute % (on + off)
+            return 50.0 if into < on else 0.6 if self.residual and into == on else 0.03
         return 0.6 if self.residual and minute == self.freeze else 0.03
 
     def sink(self, minute):
@@ -469,6 +473,28 @@ def test_a_freeze_never_confirms_a_stall_on_a_healthy_stream(watch, late, residu
     assert run.row()[1] == "consistent" and UNRESOLVED not in run.screen()
 
 
+@pytest.mark.parametrize("burst, by", [((2, 3), 12), ((1, 4), 17), ((1, 1), 12)])
+def test_a_dead_sink_behind_a_source_that_writes_in_bursts_is_a_stall(watch, burst, by) -> None:
+    """FAILS WITHOUT THE FIX: the wait started again at each quiet gap, so no burst shorter
+    than it was ever reported and the screen said "changes are flowing"."""
+    run = watch(stall=5, freeze=30, burst=burst).to(8)
+    assert run.actions() == []
+    run.to(by)
+    assert run.actions()[0] == ("sink stalled", "FAILURE")
+    run.to(38)  # writes stopped: the cut over must still see it
+    assert UNRESOLVED in run.screen()
+    assert run.actions() == [("sink stalled", "FAILURE"), ("sink stall unresolved", "WARNING")]
+
+
+@pytest.mark.parametrize("late", [0, 45, 60])
+@pytest.mark.parametrize("burst", [(2, 3), (1, 4)])
+def test_a_healthy_stream_of_bursts_never_adds_up_to_a_stall(watch, burst, late) -> None:
+    """Each burst ends in a short divergence. What the sink applies in the next one ends the
+    sum, so the divergences of a whole day never make a stall."""
+    run = watch(burst=burst, residual=True, source_late_s=late).to(64.9)
+    assert run.actions() == [] and not _cdc_status.sink_not_applying(run.state)
+
+
 def test_two_short_divergences_around_an_absence_are_not_one_stall(watch) -> None:
     run = watch(freeze=5, source_late_s=45)
     run.to(6.2)
@@ -526,6 +552,12 @@ def test_a_checksum_of_every_table_ends_a_stall_that_went_quiet(watch) -> None:
     assert run.log[-1][:2] == ("sink stall ended", "SUCCESS")
     run.to(14)  # the next polls do not bring it back
     assert UNRESOLVED not in run.screen()
+    # Nor does what was measured before it: another stall is waited for in full.
+    pipe = state.cdc_controller._session._cloudwatch.pipe
+    pipe.source = lambda m: 50.0 if m == 14 else 0.03
+    logged = len(run.log)
+    run.to(18)
+    assert len(run.log) == logged and not _cdc_status.sink_not_applying(state)
 
 
 def test_a_validation_run_checks_the_stall_after_it_stored_its_result(monkeypatch) -> None:

@@ -2091,16 +2091,17 @@ def _sync_cdc_step_status(session, *, streaming: bool) -> None:
 # still producing, sink not sending) is NOT mislabelled idle.
 _CDC_IDLE_RATE_THRESHOLD = 0.1
 
-# How long the source-flowing-but-sink-silent divergence must hold before it is reported as
-# a stall. Both rates are 60-second CloudWatch datapoints, so they also diverge on a healthy
-# stream when its writes end: for the source's one residual minute, and for as long again
-# when the source's datapoint is published a minute after the sink's. An open stall ends
-# only on a sign that the sink applies again, which a drained sink never gives, so the wait
-# must outlast both. A real stall is permanent (an ejected consumer never rejoins by itself):
-# it is only reported later.
+# How long the source-flowing-but-sink-silent divergence must have been measured, in total
+# since the sink last applied a change, before it is reported as a stall. Both rates are
+# 60-second CloudWatch datapoints, so they also diverge on a healthy stream when its writes
+# end: for the source's one residual minute, and for as long again when the source's
+# datapoint is published a minute after the sink's. An open stall ends only on a sign that
+# the sink applies again, which a drained sink never gives, so the wait must outlast both. A
+# real stall is permanent (an ejected consumer never rejoins by itself): it is only reported
+# later. In total, not in one piece: a source that writes in bursts diverges only during each.
 _SINK_STALL_CONFIRM = timedelta(seconds=150)
-# Two diverging polls further apart than one datapoint (the page was closed) are not one
-# divergence.
+# The time between two diverging polls further apart than one datapoint (the page was closed)
+# was not measured, and is not counted.
 _SINK_STALL_MAX_POLL_GAP = timedelta(seconds=LAG_BUCKET_SECONDS)
 
 
@@ -2121,8 +2122,8 @@ class CdcActivitySummary:
     drained), which is exactly why the stall was invisible: not-idle renders as the
     reassuring "Streaming -- changes are flowing".
 
-    ``sink_stall_confirmed`` is what the UI acts on: the divergence held for
-    :data:`_SINK_STALL_CONFIRM` without a break. A shorter divergence is
+    ``sink_stall_confirmed`` is what the UI acts on: the divergence was measured for
+    :data:`_SINK_STALL_CONFIRM` with no change applied meanwhile. A shorter divergence is
     NOT a stall -- both rates are 60-second CloudWatch datapoints,
     and just after a burst of writes finishes the source still carries its residual
     (plus a Debezium heartbeat every 5 min, which is why the idle threshold is 0.1 and
@@ -2143,9 +2144,9 @@ class CdcActivitySummary:
     idle: Optional[bool] = None
     sink_stalled: Optional[bool] = None
     sink_stall_confirmed: bool = False
-    # Since when the divergence has held, and when a poll last measured it (kept when it
-    # ends). Carried forward by _apply_cdc_status.
-    sink_diverging_since: Optional[datetime] = None
+    # How long the divergence was measured since the sink last applied a change, and when a
+    # poll last measured it (both kept when it ends). Carried forward by _apply_cdc_status.
+    sink_diverged_for: timedelta = timedelta(0)
     sink_diverged_at: Optional[datetime] = None
     sink_stalled_at: Optional[datetime] = None
     # When the divergence last ended without a sign that the sink applies again.
@@ -2188,19 +2189,19 @@ def cdc_activity_summary(
     connector at RUNNING with no errored task, so no other signal here catches it.
     Both rates must be known; otherwise it is None (never asserted).
 
-    ``previous`` (the prior poll's summary) carries the start of the divergence
-    forward, so ``sink_stall_confirmed`` only becomes True once it has held for
-    :data:`_SINK_STALL_CONFIRM`. Pass ``None`` for the first poll. It starts again the moment
-    the sink sends anything -- and also when a rate becomes unknown, because an unreadable
-    metric is not evidence of a stall, and after a gap in the polls. While an episode is
-    open, a divergence measured again is the same stall: confirmed at once.
+    ``previous`` (the prior poll's summary) carries the measured time of the divergence
+    forward, so ``sink_stall_confirmed`` only becomes True once it adds up to
+    :data:`_SINK_STALL_CONFIRM`. Pass ``None`` for the first poll. Nothing is added while the
+    source is quiet, while a rate is unknown (an unreadable metric is not evidence of a stall)
+    or over a gap in the polls. While an episode is open, a divergence measured again is the
+    same stall: confirmed at once.
 
-    A confirmed stall's episode ends only on evidence that the sink applies again: a send
-    rate above the floor, or a lag datapoint whose bucket starts after the last poll that
-    measured the divergence (``last_applied_at``: the sink emits one only while it works on a
-    change). That poll, not this one: the sink can have resumed and drained while nobody
-    polled. The applied-row totals are NOT evidence: they carry no time, and CloudWatch can
-    deliver the work done before the stall after it.
+    The sum starts again, and a confirmed stall's episode ends, only on evidence that the
+    sink applies: a send rate above the floor, or a lag datapoint whose bucket starts after
+    the last poll that measured the divergence (``last_applied_at``: the sink emits one only
+    while it works on a change). That poll, not this one: the sink can have resumed and
+    drained while nobody polled. The applied-row totals are NOT evidence: they carry no time,
+    and CloudWatch can deliver the work done before the stall after it.
     """
     polls = [h.poll_rate for h in health.values() if getattr(h, "poll_rate", None) is not None]
     sends = [h.send_rate for h in health.values() if getattr(h, "send_rate", None) is not None]
@@ -2219,21 +2220,25 @@ def cdc_activity_summary(
     stalled_at = getattr(previous, "sink_stalled_at", None)
     quiet_at = getattr(previous, "sink_stall_quiet_at", None)
     diverged_at = getattr(previous, "sink_diverged_at", None)
+    diverged_for = getattr(previous, "sink_diverged_for", timedelta(0))
     if (sink_send is not None and sink_send > _CDC_IDLE_RATE_THRESHOLD) or (
         last_applied_at is not None
         and diverged_at is not None
         and last_applied_at > diverged_at
     ):
         stalled_at = quiet_at = diverged_at = None  # the sink applies again
-    since = None
+        diverged_for = timedelta(0)
     confirmed = False
-    # Only a TRUE divergence extends it; False or None (unknown rate) ends it.
+    # Only the time between two polls that both measured the divergence counts.
     if sink_stalled:
-        if diverged_at is not None and now - diverged_at <= _SINK_STALL_MAX_POLL_GAP:
-            since = previous.sink_diverging_since
-        since = since or now
+        if (
+            diverged_at is not None
+            and previous.sink_stalled
+            and now - diverged_at <= _SINK_STALL_MAX_POLL_GAP
+        ):
+            diverged_for += now - diverged_at
         diverged_at = now
-        confirmed = stalled_at is not None or now - since >= _SINK_STALL_CONFIRM
+        confirmed = stalled_at is not None or diverged_for >= _SINK_STALL_CONFIRM
         if confirmed:
             stalled_at = stalled_at or now
     elif stalled_at is not None and previous.sink_stall_confirmed:
@@ -2243,7 +2248,7 @@ def cdc_activity_summary(
         sink_send_rate=sink_send,
         idle=idle,
         sink_stalled=sink_stalled,
-        sink_diverging_since=since,
+        sink_diverged_for=diverged_for,
         sink_diverged_at=diverged_at,
         sink_stall_confirmed=confirmed,
         sink_stalled_at=stalled_at,

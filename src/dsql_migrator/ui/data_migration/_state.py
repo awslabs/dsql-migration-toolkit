@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import threading
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.cdc import (
@@ -1334,7 +1334,8 @@ class DataMigrationState:
             if quiet_at is None or proven_from <= quiet_at:
                 return False
             self.cdc_activity = replace(
-                activity, sink_stalled_at=None, sink_stall_quiet_at=None
+                activity, sink_stalled_at=None, sink_stall_quiet_at=None,
+                sink_diverged_for=timedelta(0),
             )
             return True
 

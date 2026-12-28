@@ -731,7 +731,7 @@ CDC の実行中、Data Migration ステップにライブモニターが表示�
 |---|---|
 | *Streaming — changes are flowing* | CDC は正常に動作しています。 |
 | *At or below the idle floor* | トラフィックがほとんどないか、まったくありません。すべての変更が適用されたことを示すものではありません。 |
-| **Sink stalled — changes are NOT reaching DSQL** | ソースに変更がありますが、sink が約 3 分間、何も適用していません。切り替えないでください。 |
+| **Sink stalled — changes are NOT reaching DSQL** | ソースに変更があった時間が合計で約 3 分になりますが、sink は何も適用していません。切り替えないでください。 |
 
 sink の停止中にソースの変更がなくなると (書き込みを止めた場合など)、通知は **The sink had stopped applying changes, and nothing shows that it resumed** に変わります。まだ待っている変更があるかもしれません。
 

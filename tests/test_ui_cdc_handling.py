@@ -598,7 +598,7 @@ def test_a_sustained_divergence_is_confirmed_as_a_stall() -> None:
 
 
 def test_polls_far_apart_do_not_add_up_to_a_stall() -> None:
-    # Nothing was measured while the page was closed: the second poll starts a new wait.
+    # Nothing was measured while the page was closed, so that time is not counted.
     assert _diverged(previous=_diverged(), at=600).sink_stall_confirmed is False
 
 
@@ -613,9 +613,10 @@ def test_the_stall_wait_restarts_as_soon_as_the_sink_sends() -> None:
     assert _diverged(previous=healthy, at=150).sink_stall_confirmed is False
 
 
-def test_an_unknown_rate_restarts_the_stall_wait() -> None:
+def test_an_unknown_rate_adds_nothing_to_the_stall_wait() -> None:
     # An unreadable CloudWatch metric is a monitoring failure, not a data one -- it
-    # must never accumulate toward a stall verdict.
+    # must never accumulate toward a stall verdict. What was measured before still counts:
+    # nothing shows that the sink applied a change meanwhile.
     unknown = cdc_activity_summary(
         {"src": ConnectorHealth(poll_rate=5.0)},
         previous=_diverged_for(140),
@@ -623,7 +624,10 @@ def test_an_unknown_rate_restarts_the_stall_wait() -> None:
     )
     assert unknown.sink_stalled is None
     assert unknown.sink_stall_confirmed is False
-    assert _diverged(previous=unknown, at=150).sink_stall_confirmed is False
+    again = _diverged(previous=unknown, at=150)
+    assert again.sink_stall_confirmed is False
+    assert _diverged(previous=again, at=155).sink_stall_confirmed is False
+    assert _diverged(previous=_diverged(previous=again, at=155), at=160).sink_stall_confirmed
 
 
 def test_drained_pipeline_is_idle_but_not_stalled() -> None:

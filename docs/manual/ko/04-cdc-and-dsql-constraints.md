@@ -890,7 +890,7 @@ CDC가 실행되는 동안 Data Migration 단계에 실시간 모니터가 표�
 |---|---|
 | *Streaming — changes are flowing* | CDC가 정상으로 동작하고 있습니다. |
 | *At or below the idle floor* | 트래픽이 거의 없거나 전혀 없습니다. 모든 변경이 적용되었다는 증명은 아닙니다. |
-| **Sink stalled — changes are NOT reaching DSQL** | 소스에 변경이 있지만 싱크가 약 3분 동안 아무것도 적용하지 않았습니다. Cut over하지 마세요. |
+| **Sink stalled — changes are NOT reaching DSQL** | 소스에 변경이 들어온 시간이 모두 합쳐 약 3분인데 싱크가 아무것도 적용하지 않았습니다. Cut over하지 마세요. |
 
 싱크가 멈춘 동안 소스가 조용해지면(예: 쓰기를 멈춘 경우) 알림이 **The sink had stopped applying changes, and
 nothing shows that it resumed**로 바뀝니다. 아직 기다리는 변경이 있을 수 있습니다.

@@ -951,7 +951,7 @@ source connector reads and what the sink writes. The **Change flow** line says:
 |---|---|
 | *Streaming — changes are flowing* | CDC is working. |
 | *At or below the idle floor* | There is little or no traffic. This does not prove that every change has applied. |
-| **Sink stalled — changes are NOT reaching DSQL** | The source has changes, but the sink has applied none for about 3 minutes. Do not cut over. |
+| **Sink stalled — changes are NOT reaching DSQL** | The source has had changes for about 3 minutes in total, but the sink has applied none. Do not cut over. |
 
 If the source goes quiet during a stall, for example because you stopped writes, the notice
 changes to **The sink had stopped applying changes, and nothing shows that it resumed**.
