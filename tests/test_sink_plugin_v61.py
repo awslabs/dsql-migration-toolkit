@@ -375,6 +375,18 @@ def test_the_full_load_card_says_it_before_the_load(monkeypatch) -> None:
         assert _warning(other) is None
 
 
+def test_the_full_load_card_leaves_an_excluded_edited_column_out() -> None:
+    from dsql_migrator.ui.data_migration import pre_load_edited_type_warning
+
+    state = _edited_state(
+        loaded=False, applied=_applied(starts="time"), live=_catalog(starts="time"))
+    state.set_lob_exclusion("shop.users", "uid", True)
+    assert pre_load_edited_type_warning(state, _Jobs({}), _session(), _inventory()) is None
+    state.set_lob_exclusion("shop.users", "uid", False)
+    _header, body = pre_load_edited_type_warning(state, _Jobs({}), _session(), _inventory())
+    assert _USER_ENTRY in body
+
+
 def test_the_full_load_card_renders_it(monkeypatch) -> None:
     from dsql_migrator.ui import data_migration as dm
     from dsql_migrator.ui.data_migration import _full_load_ui as fl
