@@ -14,6 +14,7 @@ import asyncio
 import sys
 import threading
 import types
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -669,10 +670,70 @@ def test_a_large_schema_is_converted_in_a_worker_behind_a_notice(
     assert len(conversions) == 1
 
 
+def _run_timers(ui) -> None:
+    for timer in list(ui.timers):
+        if asyncio.iscoroutinefunction(timer):
+            asyncio.run(timer())
+
+
 def test_the_validation_screen_needs_no_conversion(monkeypatch, conversions) -> None:
     s = _Session(monkeypatch, _large())
+    s.screen("data")  # the page builds every screen
     assert WAITING not in s.render("validation")
+    _run_timers(s.ui)
     assert conversions == []
+
+
+@pytest.mark.parametrize("engine", [MYSQL, PG])
+def test_the_validation_screen_of_a_cdc_migration_waits_for_the_conversion(
+    monkeypatch, conversions, engine
+) -> None:
+    # Its two re-checks of the source read the applied schema: the first one converted it on
+    # the event loop (PostgreSQL in the render, MySQL in the timer).
+    import dsql_migrator.ui.cdc_catalog_drift_gate as drift
+
+    async def _no_read(*_a, **_k) -> None:
+        return None
+
+    monkeypatch.setattr(drift, "_probe_and_land", _no_read)
+    monkeypatch.setattr(  # reads CloudWatch, not the conversion
+        "dsql_migrator.ui.validation.schedule_cdc_dlq_check", lambda *_a, **_k: None)
+    s = _Session(
+        monkeypatch, _large("bigint" if engine is PG else "bigint unsigned"),
+        mtype=MigrationType.FULL_LOAD_AND_CDC,
+    )
+    if engine is PG:
+        s.session.set_source(_POSTGRES, SecretValue("p"))
+    state = s.migrations.get_or_create("s1")
+    state.migration_type = MigrationType.FULL_LOAD_AND_CDC
+    state.cdc_connector_names = ["source", "sink"]
+    state.cdc_ops_window_start = datetime.now(timezone.utc)
+    s.screen("data")
+    assert WAITING in s.render("validation")
+    assert conversions == []
+    (convert,) = [t for t in s.ui.timers if asyncio.iscoroutinefunction(t)]
+    asyncio.run(convert())
+    assert WAITING not in s.render("validation")
+    _run_timers(s.ui)
+    assert [main for _inv, _e, main in conversions] == [False]
+
+
+def test_a_running_validation_shows_its_progress_and_not_the_wait(monkeypatch) -> None:
+    from dsql_migrator.core.models import StepStatus
+    from dsql_migrator.ui.workflow import WorkflowStep, with_status
+
+    s = _Session(monkeypatch, _large(), mtype=MigrationType.FULL_LOAD_AND_CDC)
+    s.migrations.get_or_create("s1").cdc_connector_names = ["source", "sink"]
+    s.screen("data")
+    release = threading.Event()
+    s.validation.job_id = s.jobs.submit(lambda _handle: release.wait(10))
+    s.session.set_workflow(
+        with_status(s.session.workflow, WorkflowStep.VALIDATION, StepStatus.IN_PROGRESS)
+    )
+    try:
+        assert WAITING not in s.render("validation")
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize("step", ["schema", "data", "cutover"])

@@ -115,6 +115,7 @@ from dsql_migrator.ui.cdc_catalog_drift_gate import (
 )
 from dsql_migrator.ui.cdc_replica_identity_gate import (
     cdc_checksum_forced_tables,
+    cdc_evidence,
     replica_identity_gate_for,
     replica_identity_held_log_clause,
     replica_identity_options_hint,
@@ -122,6 +123,7 @@ from dsql_migrator.ui.cdc_replica_identity_gate import (
     replica_identity_verdict_hold,
     schedule_replica_identity_probe,
 )
+from dsql_migrator.ui.conversion_memo import render_conversion_wait
 from dsql_migrator.ui.cutover_defaults import (
     CutoverDefaultsSnapshot,
     CutoverRestoreOutcome,
@@ -4369,6 +4371,17 @@ def build_validation_screen(
     def content(refresh: Callable[[], None]) -> None:
         status = get_status(session.workflow, WorkflowStep.VALIDATION)
         inventory = _inventory()
+
+        # With CDC, the re-checks of the source below read the applied schema. A run draws
+        # none of them, and its progress must stay visible.
+        if (
+            status is not StepStatus.IN_PROGRESS
+            and cdc_evidence(migration_state)
+            and render_conversion_wait(
+                ui, refresh, conv_state, inventory, session_source_type(session)
+            )
+        ):
+            return
 
         with ui.column().classes("w-full gap-3"):
             ui.label(
