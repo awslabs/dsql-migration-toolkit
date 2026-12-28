@@ -556,6 +556,8 @@ def _running_mine(raw_connectors, stack_name: str) -> list[str]:
 # rolled-back stack is the opposite: its resources are partly gone, so streaming from it
 # is impossible -- and offering "Attach" hides the real problem, which is that MSK/NAT
 # may still be BILLING with no session tracking it. These need cleanup, not adoption.
+# Not UPDATE_ROLLBACK_COMPLETE: the rollback of a failed UPDATE restores the whole stack, and
+# after a failed connector update its pipeline typically streams on.
 _UNATTACHABLE_STACK_STATUSES = frozenset(
     {
         "DELETE_FAILED",
@@ -565,7 +567,6 @@ _UNATTACHABLE_STACK_STATUSES = frozenset(
         "ROLLBACK_IN_PROGRESS",
         "CREATE_FAILED",
         "UPDATE_ROLLBACK_FAILED",
-        "UPDATE_ROLLBACK_COMPLETE",
         "UPDATE_ROLLBACK_IN_PROGRESS",
     }
 )
@@ -626,9 +627,11 @@ def stack_status_needs_cleanup(status: Optional[str]) -> bool:
     job record can vanish with an app restart. In both cases the cross-view banner used
     to go silent while the leftover Amazon MSK / NAT kept BILLING with nothing in the UI
     saying so. This lets the banner stay on the (cached) stack status instead of only
-    the job's. Pure.
+    the job's. A Stop that CloudFormation rolled back (``UPDATE_ROLLBACK_COMPLETE``) stopped
+    nothing, so it counts here although the stack itself is whole. Pure.
     """
-    return bool(status) and str(status).upper() in _UNATTACHABLE_STACK_STATUSES
+    current = str(status or "").upper()
+    return current in _UNATTACHABLE_STACK_STATUSES or current == "UPDATE_ROLLBACK_COMPLETE"
 
 
 def teardown_stack_confirmed_gone(deployer, stack_name: Optional[str]) -> bool:

@@ -407,6 +407,29 @@ def test_the_banner_never_routes_to_an_attach_it_withholds(monkeypatch, stack, r
     assert "Existing CDC infrastructure found" in text and f"attach {OTHER} below" in text
 
 
+@pytest.mark.parametrize("status", sorted(live._CAN_WRITE_STATUSES))
+def test_every_stack_that_can_be_writing_is_offered_for_attach(monkeypatch, status) -> None:
+    # FAILS WITHOUT THE FIX for UPDATE_ROLLBACK_COMPLETE: a pipeline that streams on after a
+    # failed connector update was called partly deleted, with no Attach button anywhere.
+    s = _screen(monkeypatch, _stack(status=status), mtype=FLC)
+    assert f"attach {OTHER} in Data Migration" in _text(_start_dialog(monkeypatch, s))
+    _probe_cdc_stack_phase(s.state, s.session)
+    s.ui.texts.clear()
+    s.content(lambda: None)
+    text = _text(s.ui)
+    assert "Leftover CDC infrastructure" not in text and "partly deleted" not in text
+    attach = [b for b in s.ui.buttons if b.text == f"Attach to {OTHER}"]
+    assert len(attach) >= 2  # by the migration type, and where the infrastructure is deployed
+    # The attach leads to what the route says next.
+    attach[0].on_click()
+    _probe_cdc_stack_phase(s.state, s.session)
+    s.ui.buttons.clear()
+    s.content(lambda: None)
+    # While a Start still creates the connectors, the CDC step waits for it.
+    assert any(b.text == "Stop CDC" for b in s.ui.buttons) is (
+        status not in ("UPDATE_IN_PROGRESS", "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS"))
+
+
 def test_the_replace_dialog_never_routes_to_an_attach_it_withholds(monkeypatch) -> None:
     s = _replace(monkeypatch, _stack(cluster="c", tables="shop.items"))
     s.migration_state.set_selection(TableSelection(selected_tables=["shop.orders", "shop.items"]))

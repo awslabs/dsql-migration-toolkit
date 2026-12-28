@@ -13332,11 +13332,14 @@ def test_split_attachable_stacks_excludes_failed_and_deleting() -> None:
         ("mysql-dsql-cdc-rolled", "ROLLBACK_COMPLETE"),
         ("mysql-dsql-cdc-going", "DELETE_IN_PROGRESS"),
         ("mysql-dsql-cdc-updated", "UPDATE_COMPLETE"),
+        # A failed UPDATE was rolled back: the whole stack is as it was before it.
+        ("mysql-dsql-cdc-restored", "UPDATE_ROLLBACK_COMPLETE"),
     ]
     attachable, needs_cleanup = split_attachable_stacks(stacks)
     assert [n for n, _ in attachable] == [
         "mysql-dsql-cdc-good",
         "mysql-dsql-cdc-updated",
+        "mysql-dsql-cdc-restored",
     ]
     assert [n for n, _ in needs_cleanup] == [
         "mysql-dsql-cdc-stack-0727",
@@ -13365,6 +13368,8 @@ def test_stack_status_needs_cleanup_keeps_the_banner_alive() -> None:
     assert stack_status_needs_cleanup("DELETE_FAILED") is True
     assert stack_status_needs_cleanup("ROLLBACK_COMPLETE") is True
     assert stack_status_needs_cleanup("UPDATE_ROLLBACK_FAILED") is True
+    # A Stop whose update CloudFormation rolled back stopped nothing.
+    assert stack_status_needs_cleanup("UPDATE_ROLLBACK_COMPLETE") is True
     # A healthy or absent stack must NOT pin an alarming banner.
     assert stack_status_needs_cleanup("CREATE_COMPLETE") is False
     assert stack_status_needs_cleanup("UPDATE_COMPLETE") is False
