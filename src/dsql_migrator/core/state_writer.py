@@ -40,6 +40,7 @@ class StateWriter(Generic[Value]):
         # being written. A wait covers what was put before it, not what comes meanwhile.
         self._pending: dict[str, tuple[int, Value]] = {}
         self._inflight: Optional[tuple[str, int, Value]] = None
+        self._dropped = False  # discard() was called for the one being written
         self._pause = 0.0
         self._retry_at = 0.0
 
@@ -59,7 +60,7 @@ class StateWriter(Generic[Value]):
         with self._cv:
             if key in self._pending:
                 return self._pending[key][1]
-            if self._inflight is not None and self._inflight[0] == key:
+            if self._inflight is not None and self._inflight[0] == key and not self._dropped:
                 return self._inflight[2]
             return None
 
@@ -84,16 +85,14 @@ class StateWriter(Generic[Value]):
 
     def discard(self, key: str, timeout: Optional[float]) -> None:
         """Drop what was put for ``key``, and wait for a write of it already under way (which
-        would land after the caller's delete)."""
+        would land after the caller's delete). That write is not tried again when it fails,
+        after ``timeout`` too."""
         with self._cv:
-            last = self._puts
-
-            def gone() -> bool:
-                if key in self._pending and self._pending[key][0] <= last:
-                    del self._pending[key]
-                return self._inflight is None or self._inflight[0] != key
-
-            self._cv.wait_for(gone, timeout=timeout)
+            self._pending.pop(key, None)
+            writing = self._inflight
+            if writing is not None and writing[0] == key:
+                self._dropped = True
+                self._cv.wait_for(lambda: self._inflight is not writing, timeout=timeout)
 
     def _run(self) -> None:
         while True:
@@ -110,10 +109,12 @@ class StateWriter(Generic[Value]):
                 written = self._write(key, value)
             finally:
                 with self._cv:
+                    dropped, self._dropped = self._dropped, False
                     self._inflight = None
                     if written is False:
-                        newer = self._pending.pop(key, None)
-                        self._pending[key] = (first, value if newer is None else newer[1])
+                        if not dropped:
+                            newer = self._pending.pop(key, None)
+                            self._pending[key] = (first, value if newer is None else newer[1])
                         self._pause = min(
                             max(self._pause * 2, _FIRST_RETRY_SECONDS), _MAX_RETRY_SECONDS
                         )

@@ -388,6 +388,49 @@ def test_a_failed_value_gives_way_to_a_newer_one_and_a_wait_tries_it_at_once() -
     assert sorted(written) == [("a", 2), ("b", 3)]
 
 
+def test_a_discarded_value_is_not_tried_again_when_its_write_fails_later() -> None:
+    # Start over deletes the state: the write under way when it did must not bring it back.
+    writing, gate = threading.Event(), threading.Event()
+    calls: list[tuple[str, int]] = []
+
+    def _write(key: str, value: int) -> bool:
+        calls.append((key, value))
+        writing.set()
+        return gate.wait(5) and value != 1  # the write of 1 fails, once S3 answers
+
+    writer: StateWriter[int] = StateWriter(_write, name="test-writer")
+    writer.put("a", 1)
+    assert writing.wait(5)
+    writer.discard("a", timeout=0.05)
+    assert writer.unwritten("a") is None  # a page that reloads now does not get it back either
+    gate.set()
+    assert writer.wait(5) == [] and calls == [("a", 1)]
+
+
+def test_a_value_put_after_a_discard_is_written_whatever_the_dropped_write_does() -> None:
+    writing, gate = threading.Event(), threading.Event()
+    calls: list[tuple[str, int]] = []
+
+    def _write(key: str, value: int) -> bool:
+        calls.append((key, value))
+        writing.set()
+        return gate.wait(5) and value != 1
+
+    writer: StateWriter[int] = StateWriter(_write, name="test-writer")
+    writer.put("a", 1)
+    assert writing.wait(5)
+    writer.discard("a", timeout=0.05)
+    writer.put("a", 2)
+    assert writer.unwritten("a") == 2
+    gate.set()
+    _until(lambda: writer._pause > 0)  # noqa: SLF001 - the write of 1 failed
+    assert writer.wait(5) == [] and calls == [("a", 1), ("a", 2)]
+    # Only that write was dropped: a later one that fails is tried again.
+    writer.put("a", 1)
+    _until(lambda: len(calls) == 3 and writer._pause > 0)  # noqa: SLF001
+    assert writer.unwritten("a") == 1
+
+
 # ---------------------------------------------------------------------------
 # the client, and the app's exit
 # ---------------------------------------------------------------------------
