@@ -36,11 +36,11 @@ This release removes dead ends in CDC, Full Load, long migrations and deployment
 
 ### Upgrade notes
 
-- **Update the app stack with `deploy` or the new template.** An image-only update leaves out the next two changes.
+- **Update the app stack with `deploy` or the new template.** An image-only update leaves out the next two changes. For a single EC2 host, deploy a new stack under another `--stack-name`.
 - **ECS Fargate: the service gets a deployment circuit breaker with rollback.**
 - **IAM: `CdcDeployRole` gets `cloudformation:ContinueUpdateRollback`.** With AI assist on an EC2 host, the role allows every Anthropic model in every Region; narrow it with `BedrockModelArns`.
 - **If you deployed an EC2 host with the earlier manual commands, set `MskEgressCidr` to a range that covers the CDC subnets.**
-- **CDC: the sink plugin stays v61.** You do not have to deploy the CDC infrastructure again.
+- **CDC: the sink plugin stays v61, as in v0.1.607.** Infrastructure on v61 does not have to be deployed again. An older one keeps working; the notes of v0.1.607 say how to update it.
 
 ## v0.1.607
 
@@ -78,7 +78,7 @@ This release fixes wrong values and wrong results that a review of the whole too
 
 ### Upgrade notes
 
-- **App stack: image-only update, no IAM change** (stop running jobs first).
+- **App stack: this version changes no template and no IAM permission** (stop running jobs first). v0.1.608 does, so follow its notes when you update to that version or a later one.
 - **CDC: infrastructure on an older sink plugin keeps working.** To use v61, choose **Delete CDC infrastructure** and deploy it again. The Data Migration step names the columns that need it.
 - **Behind a reverse proxy on your machine or the EC2 host, add its name to `DSQL_MIGRATOR_ALLOWED_HOSTS`.**
 - **Behind a proxy that inspects TLS, set `SSL_CERT_FILE` to a file that includes the proxy's CA certificate.**
