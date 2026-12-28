@@ -2907,6 +2907,8 @@ def build_schema_conversion_screen(
                 _safe_post_await_ui(client, lambda: _open_cdc_block_dialog(writers))
                 return None
             _invalidate_applied_foreign_keys(replace_table_names(one))
+        # Applying converted DDL means the step is no longer "skipped".
+        session.set_schema_conversion_skipped(False)
         results = await _run.io_bound(
             run_schema_apply, one, applier=applier, mode=mode, confirmed=confirmed,
             # The single-object path forces REPLACE for any EDITED object even in global
@@ -3176,8 +3178,6 @@ def build_schema_conversion_screen(
         """
         if _cdc_blocks_apply():
             return
-        # Applying converted DDL means the step is no longer "skipped".
-        session.set_schema_conversion_skipped(False)
         from nicegui import context as _ctx
 
         # Capture the client now so the post-apply refresh can re-enter a valid

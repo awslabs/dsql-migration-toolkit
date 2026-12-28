@@ -1013,6 +1013,24 @@ def test_a_retry_starts_its_progress_at_zero_while_it_asks_for_cdc_pipelines(mon
 @pytest.mark.parametrize("mode,button", [
     (ApplyMode.REPLACE, "Confirm REPLACE"), (ApplyMode.SKIP_IF_EXISTS, "Replace"),
 ])
+@pytest.mark.parametrize("then", ["cancelled", "refused", "applied"])
+def test_one_object_ends_the_skip_only_when_it_is_applied(monkeypatch, mode, button, then) -> None:
+    # The click ended it, so after Cancel or a refusal the conversion report called every
+    # object applied before a restart.
+    s = _replace(monkeypatch, mode=mode)
+    s.session.set_schema_conversion_skipped(True)
+    _one_object(s)
+    if then == "refused":
+        s.account.stacks.append(_stack(cluster="c", tables="shop.items"))
+    if then != "cancelled":
+        s.ui.click(button)
+    assert bool(s.applier.calls) is (then == "applied")
+    assert s.session.schema_conversion_skipped is (then != "applied")
+
+
+@pytest.mark.parametrize("mode,button", [
+    (ApplyMode.REPLACE, "Confirm REPLACE"), (ApplyMode.SKIP_IF_EXISTS, "Replace"),
+])
 def test_one_object_is_refused_when_the_pipeline_started_after_the_click(
     monkeypatch, mode, button
 ) -> None:
