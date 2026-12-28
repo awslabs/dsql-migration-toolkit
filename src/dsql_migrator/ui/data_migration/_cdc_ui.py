@@ -234,6 +234,16 @@ from dsql_migrator.ui.trigger_notices import firing_notice, trigger_log_detail
 # ``migration_type_lock_reason`` was imported and never used; it is gone.
 from dsql_migrator.core.activity_log import ActivityStatus
 from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
+# Which source a stack reads, against this session's (its imports are core and leaf modules).
+from dsql_migrator.ui.data_migration._cdc_source_check import (
+    attach_cdc_source_block,
+    cdc_source_block,
+    cdc_stack_source,
+    own_cdc_source_block,
+    render_own_cdc_source,
+    same_host,
+    split_attachable_by_source,
+)
 
 _LOGGER = logging.getLogger(__package__)
 _render_notice = render_notice
@@ -3111,6 +3121,11 @@ def _render_cdc_start_action(
             if deploying:
                 return  # all action buttons hidden while an operation runs
 
+        # The source this pipeline reads, above what the card offers: when it is not this
+        # session's, Start CDC and Retry CDC below are held.
+        if phase in ("provisioning", "running", "partial", "infra"):
+            render_own_cdc_source(ui, migration_state, session, refresh)
+
         if phase == "provisioning":
             # Both connectors exist but at least one is still CREATING/UPDATING on
             # MSK (~10-20 min). Show a clear "still coming up" notice instead of a
@@ -3459,6 +3474,11 @@ def _render_cdc_partial_actions(
             "CDC topics: gapless only while the topics still retain them (their retention "
             "period on MSK)."
         )
+        # The card's notice above says why, and the way out.
+        _source_block = own_cdc_source_block(migration_state, session)
+        if _source_block is not None:
+            retry_btn.props("disable")
+            retry_btn.tooltip(_source_block.header)
 
 # G16/G17 (Full load + CDC after its Full Load, before CDC first starts): the CDC step's
 # copy while the table list can still change the set.
@@ -3847,6 +3867,8 @@ def _render_cdc_start_button(
     _migration_type = getattr(migration_state, "migration_type", None)
     # G129: a Full Load (a Retry or a Reload too) is still copying: Start waits for it.
     _load_running = full_load_running(job)
+    # The stack reads another source than this session's, or may: the card says so above.
+    _source_block = own_cdc_source_block(migration_state, session)
     # A restart is a materially different operation from a first start -- it resumes an
     # existing position rather than establishing one -- so it must not be described with
     # the first-start copy. Saying only "begins streaming" left the operator to guess
@@ -3857,6 +3879,8 @@ def _render_cdc_start_button(
         render_notice(
             ui, tone="info", header=START_LOAD_RUNNING_HEADER, body=START_LOAD_RUNNING_BODY
         )
+    elif _source_block is not None:
+        pass  # no "Ready to start CDC" for a start that is held
     elif _empty_capture:
         # Nothing would stream (G16; G17: or only tables still to load are selected): the
         # source config card above says why, once -- the Will stream line below and the
@@ -4128,6 +4152,12 @@ def _render_cdc_start_button(
     # pre-flight via run.io_bound), so it MUST be awaited -- otherwise the dialog
     # never opens and "Start CDC" appears to do nothing.
     async def _confirm() -> None:
+        # Another tab may have connected another source since this card rendered.
+        _blocked = own_cdc_source_block(migration_state, session)
+        if _blocked is not None:
+            ui.notify(_blocked.header, type="negative", position="top")
+            refresh()
+            return
         await _open_cdc_start_dialog(
             ui, migration_state,
             lambda: _start_cdc_deploy(
@@ -4302,7 +4332,11 @@ def _render_cdc_start_button(
     start_btn = ui.button(  # type: ignore[attr-defined]
         "Start CDC", on_click=_confirm, icon="play_arrow"
     ).props("color=primary")
-    if prereq_block:
+    if _source_block is not None:
+        # First: every other hold is about a source this stack does not read.
+        start_btn.props("disable")
+        start_btn.tooltip(_source_block.header)
+    elif prereq_block:
         start_btn.props("disable")
         start_btn.tooltip(prereq_block)
     elif _load_running:
@@ -4500,6 +4534,10 @@ def _render_cdc_infra_prep_section(
                     _CDC_POLL_INTERVAL_SECONDS, refresh, once=True
                 )
             return
+        # Before the Full Load is the cheapest moment to learn that the stack reads another
+        # source, so it is not announced as ready for this migration.
+        if render_own_cdc_source(ui, migration_state, session, refresh) is not None:
+            return
         # "after the Full Load" is false for CDC only -- there is no Full Load in that
         # plan, and the operator's next action is Start CDC on the (now-expanded) CDC
         # step. Naming a step that does not exist reads as a missing prerequisite.
@@ -4600,6 +4638,12 @@ def _render_cdc_attach_row(
                 if _now:
                     ui.notify(_now, type="warning", position="top")
                     return
+                # Another tab may have connected another source since this row rendered.
+                _source = attach_cdc_source_block(migration_state, session, _name)
+                if _source is not None:
+                    ui.notify(_source.header, type="warning", position="top")
+                    refresh()
+                    return
                 if migration_state.adopt_cdc_stack(_name):
                     refresh()
             _attach_btn = ui.button(  # type: ignore[attr-defined]
@@ -4670,6 +4714,12 @@ def _render_cdc_adopt_or_deploy_choice(
                 ),
             )
 
+    # A pipeline that reads another source is not offered: Attach would take its changes for
+    # this migration's.
+    attachable, other_source = split_attachable_by_source(
+        ui, migration_state, session, attachable, refresh
+    )
+
     # Split the candidates by whether they actually cover THIS session's tables. Attaching
     # promotes Data Migration to DONE and unlocks Validation, so a pipeline streaming a
     # different table set would report the migration complete while every loaded table
@@ -4734,9 +4784,13 @@ def _render_cdc_adopt_or_deploy_choice(
     #
     # When a candidate IS attachable, a second MSK cluster is expensive and rarely
     # intended, so the deploy stays collapsed and de-emphasised as before.
-    deploy_is_the_way = bool(out_of_scope) and not in_scope
+    deploy_is_the_way = bool(out_of_scope or other_source) and not in_scope
     with ui.expansion(  # type: ignore[attr-defined]
-        "Deploy a CDC pipeline for this table set"
+        (
+            "Deploy a CDC pipeline for this table set"
+            if out_of_scope
+            else "Deploy a CDC pipeline for this source database"
+        )
         if deploy_is_the_way
         else "Deploy a separate CDC pipeline instead",
         icon="rocket_launch" if deploy_is_the_way else "warning",
@@ -5662,14 +5716,34 @@ _CDC_INFRA_FIELDS: tuple[tuple[str, str, str, bool], ...] = (
     ),
 )
 
+def _drop_network_of_another_source(migration_state, session) -> dict[str, str]:
+    """The saved infra inputs, without the VPC and subnets derived from a source this session
+    is no longer connected to (:func:`derive_cdc_vpc_from_source` records which host they came
+    from). A value the operator typed is kept."""
+    fields = migration_state.cdc_infra_inputs()
+    derived_from = fields.get("derived_from_host")
+    host = getattr(getattr(session, "source_config", None), "host", None)
+    if not derived_from or not host or same_host(derived_from, host):
+        return fields
+    for key in ("vpc_id", "connector_subnet_ids"):
+        derived = fields.pop(f"derived_{key}", None)
+        if derived and fields.get(key) == derived:
+            del fields[key]
+    del fields["derived_from_host"]
+    migration_state.set_cdc_infra_inputs(fields)
+    migration_state.cdc_vpc_provenance = None
+    return fields
+
+
 def _cdc_infra_prefill(
     migration_state, session, *, lookup_arn: bool = True
 ) -> dict[str, str]:
     """Seed the infra form from prior input + the known source/target config.
 
-    Previously-entered values win; otherwise we fill what the tool already knows:
-    the source host from the source config, and the DSQL cluster ARN looked up
-    (best effort, read-only) from the target endpoint. The VPC id is the only
+    Previously-entered values win for what the form asks. The source host has no field: it is
+    always the connected source's, never a saved one, so the stack reads the source whose
+    credentials its secret gets. The DSQL cluster ARN is looked up (best effort, read-only)
+    from the target endpoint. The VPC id is the only
     thing the customer must type; subnets, plugin bucket/keys, and (for SM auth)
     the secret are resolved at deploy time, not prefilled here.
 
@@ -5680,12 +5754,12 @@ def _cdc_infra_prefill(
     is acceptable. This keeps a render of the CDC step from blocking every
     connected browser session on a control-plane round-trip (Fargate: one loop).
     """
-    values = migration_state.cdc_infra_inputs()
-    source = getattr(session, "source_config", None) if session else None
-    if source is not None and not values.get("source_db_hostname"):
-        host = getattr(source, "host", "")
-        if host:
-            values["source_db_hostname"] = host
+    values = _drop_network_of_another_source(migration_state, session)
+    # An earlier version saved the host with the inputs.
+    values.pop("source_db_hostname", None)
+    host = getattr(getattr(session, "source_config", None), "host", "")
+    if host:
+        values["source_db_hostname"] = host
     # DsqlClusterArn is NOT derivable from the endpoint hostname; fetch it once
     # (read-only GetCluster) and cache it so the form never asks for it.
     target = getattr(session, "target_config", None) if session else None
@@ -5731,8 +5805,6 @@ def _render_cdc_infra_form(
     # GetCluster ARN lookup here -- it's not a displayed field and the submit
     # path resolves it off-loop just before deploy.
     values = _cdc_infra_prefill(migration_state, session, lookup_arn=False)
-    # Persist the prefill so a deploy submitted without edits still has the host.
-    migration_state.set_cdc_infra_inputs(values)
 
     # For the flush the Deploy click runs (see the docstring): each field's save, and the value
     # this form last saved in each field (or rendered it with).
@@ -6246,7 +6318,7 @@ def derive_cdc_vpc_from_source(migration_state, session) -> bool:
     host = getattr(getattr(session, "source_config", None), "host", None)
     if not host:
         return False
-    fields = migration_state.cdc_infra_inputs()
+    fields = _drop_network_of_another_source(migration_state, session)
     if (fields.get("vpc_id") or "").strip():
         return False  # the operator (or an earlier derivation) already supplied one
     # WHY it produced nothing, for the field's hint. Swallowing the reason is what made
@@ -6291,11 +6363,13 @@ def derive_cdc_vpc_from_source(migration_state, session) -> bool:
             "yourself."
         )
         return False
-    fields["vpc_id"] = info.vpc_id
+    fields["vpc_id"] = fields["derived_vpc_id"] = info.vpc_id
+    fields["derived_from_host"] = host
     # The advanced subnet override gets the same treatment: the source's own subnets are
     # the overwhelmingly common answer, and leaving it blank still auto-configures.
     if not (fields.get("connector_subnet_ids") or "").strip() and info.subnet_ids:
         fields["connector_subnet_ids"] = ",".join(info.subnet_ids)
+        fields["derived_connector_subnet_ids"] = fields["connector_subnet_ids"]
     migration_state.set_cdc_infra_inputs(fields)
     where = info.db_identifier or "the source database"
     group = f" (subnet group {info.db_subnet_group})" if info.db_subnet_group else ""
@@ -9658,6 +9732,14 @@ def _start_cdc_deploy(
             ui, tone="error", header=START_LOAD_RUNNING_HEADER, body=START_LOAD_RUNNING_BODY
         )
         return
+    # The stack must read this session's source: its host, port and credentials were fixed at
+    # its deploy, and nothing this Start sends changes them. Judged again by the job, on a
+    # fresh describe, against the source every parameter below is built for.
+    _start_source_config = getattr(session, "source_config", None)
+    _source_block = own_cdc_source_block(migration_state, session)
+    if _source_block is not None:
+        render_notice(ui, tone="error", header=_source_block.header, body=_source_block.body)
+        return
     # G17 backstop (the Start button and its dialog say it first; Retry CDC comes here
     # directly): a selected table not loaded under the Full Load's start point yet. Refused
     # before any parameter is built or job submitted -- CDC would not capture it, and once
@@ -10443,6 +10525,18 @@ def _start_cdc_deploy(
         _describe = getattr(deployer, "describe_stack_or_none", None)
         _pre = _describe(stack_name) if callable(_describe) else None
         _pre_params = getattr(_pre, "current_parameters", None)
+        _live_source = cdc_stack_source(_pre_params)
+        _source_block = cdc_source_block(
+            migration_state, stack_name, _live_source, _start_source_config
+        )
+        if _source_block is not None:
+            # The card then offers the way out from what the stack says now.
+            migration_state.set_cdc_deployed_source(_live_source)
+            raise _start_refusal(
+                migration_state,
+                ("error", "", _source_block.header, _source_block.body),
+                getattr(handle, "job_id", None),
+            )
         _seen_refusal = column_exclude_seen_refusal(params, _pre_params)
         if _seen_refusal:
             _log_cdc_event(
@@ -10972,7 +11066,7 @@ async def _start_cdc_infra_deploy(
     #     stack then uses the documented 0.0.0.0/0 fallback, as before).
     source_db_security_group_id = (fields.get("source_db_security_group_id") or "").strip()
     if not source_db_security_group_id:
-        # source_db_hostname was prefilled from the source config by _cdc_infra_prefill.
+        # source_db_hostname is the connected source's, from _cdc_infra_prefill.
         source_host = fields.get("source_db_hostname", "")
 
         def _lookup_source_sg():

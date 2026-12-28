@@ -1,0 +1,489 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""A cdc-stack that reads another source database than this session is not started, retried or
+attached (ui/data_migration/_cdc_source_check.py), and a deploy always reads the source the
+session is connected to.
+
+The stack's source host, port, engine and PostgreSQL database are fixed when its
+infrastructure is deployed. Start CDC compared none of them with the session's source, so on a
+stack left from another source it streamed that database into the target with no notice. And
+the Deploy form saved the first source's host, so a deploy after reconnecting still read it.
+Doubles only: no AWS, no source, no Aurora DSQL.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from dsql_migrator.config import SecretValue
+from dsql_migrator.core.models import SourceConnectionConfig, SourceType, TargetConnectionConfig
+from dsql_migrator.core.table_selection import TableSelection
+from dsql_migrator.ui.data_migration import (
+    DataMigrationState,
+    MigrationType,
+    _cdc_infra_prefill,
+    _render_cdc_existing_infra_banner,
+    _cdc_ui,
+    cdc_discovery_fingerprint,
+)
+from dsql_migrator.ui.data_migration._cdc_source_check import (
+    SAME_SOURCE_LABEL,
+    CdcSource,
+    cdc_source_difference,
+    cdc_stack_source,
+    own_cdc_source_block,
+    session_cdc_source,
+)
+from dsql_migrator.ui.session import SessionConnectionState
+
+from tests import test_ui_data_migration as udm
+
+MYSQL, PG = SourceType.MYSQL, SourceType.POSTGRES
+STAGING = "staging-a.abc.us-east-1.rds.amazonaws.com"
+PROD = "prod-b.abc.us-east-1.rds.amazonaws.com"
+OTHER = "This CDC infrastructure reads a different source database"
+CHECK = "Check that this CDC infrastructure reads your source database"
+
+
+def _params(host=STAGING, port="3306", engine="mysql", database="", **extra):
+    return {
+        "SourceDbHostname": host, "SourceDbPort": port, "EngineType": engine,
+        "PgDatabaseName": database, "DeploySink": "false", "MskBootstrapServers": "", **extra,
+    }
+
+
+def _config(host=PROD, port=3306, engine=MYSQL, database="app", username="u"):
+    return SourceConnectionConfig(
+        source_type=engine, host=host, port=port, database=database, username=username
+    )
+
+
+def _session(config=None):
+    session = SessionConnectionState()
+    if config is not None:
+        session.set_source(config, SecretValue("pw"))
+    session.set_target(TargetConnectionConfig(
+        cluster_endpoint="x.dsql.us-east-1.on.aws", region="us-east-1"))
+    return session
+
+
+@pytest.mark.parametrize(
+    ("stack", "config", "expected"),
+    [
+        (_params(PROD), _config(), None),
+        (_params(PROD.upper() + "."), _config(), None),  # DNS names ignore case
+        (_params(), _config(), "host"),
+        (_params(PROD, port="3307"), _config(), "source"),
+        (_params(PROD, engine="postgres", database="app"), _config(), "source"),
+        (_params(PROD, "5432", "postgres", "app"), _config(port=5432, engine=PG), None),
+        (_params(PROD, "5432", "postgres", "App"), _config(port=5432, engine=PG), "source"),
+        # MySQL captures every database, so the connection's one says nothing.
+        (_params(PROD, database="x"), _config(), None),
+        # Unknown on either side never blocks.
+        ({}, _config(), None),
+        (None, _config(), None),
+        ({"SourceDbHostname": PROD}, _config(), None),
+        (_params(PROD, "5432", "postgres", ""), _config(port=5432, engine=PG), None),
+        (_params(), None, None),
+    ],
+)
+def test_the_comparison(stack, config, expected) -> None:
+    assert cdc_source_difference(cdc_stack_source(stack), session_cdc_source(config)) == expected
+
+
+# --- Start CDC and Retry CDC ----------------------------------------------------------------
+
+
+def _start(monkeypatch, *, host=PROD, port=3306, stack=None, cached=None, confirm=False):
+    """The real Start CDC worker, with a session on ``host`` and a stack described as
+    ``stack``. ``cached``: what the last probe read (none: the worker's describe decides)."""
+    real = _cdc_ui._start_cdc_deploy
+
+    def _with_host(ui, state, jobs, refresh, *, inventory=None, session=None):
+        session.source_config.host = host
+        session.source_config.port = port
+        return real(ui, state, jobs, refresh, inventory=inventory, session=session)
+
+    monkeypatch.setattr(_cdc_ui, "_start_cdc_deploy", _with_host)
+    state = DataMigrationState()
+    state.migration_type = MigrationType.CDC_ONLY
+    state.set_selection(TableSelection(selected_tables=["app.orders"]))
+    state.set_cdc_deployed_source(cdc_stack_source(cached))
+    if confirm:
+        state.confirm_cdc_source_hosts((state.cdc_stack_name, STAGING.lower(), PROD.lower()))
+    udm._g5_patch_source(monkeypatch, live={"app.orders": udm._g5_live(udm._G5_OLD)})
+    return udm._g5_run(
+        monkeypatch, state=state, source_password=SecretValue("pw"), describe_params=stack,
+    )
+
+
+def test_start_is_refused_by_the_job_when_only_the_fresh_describe_shows_another_host(monkeypatch):
+    run = _start(monkeypatch, stack=_params())
+    assert run["kwargs"] == {}  # run_cdc_start never ran
+    message = str(run["error"])
+    assert message.startswith(f"Start CDC blocked: {CHECK}")
+    assert STAGING in message and PROD in message
+    # The card reads the same source, so it offers the confirmation.
+    assert run["state"].cdc_deployed_source.host == STAGING
+
+
+def test_start_is_refused_on_another_port_even_when_the_host_names_were_confirmed(monkeypatch):
+    run = _start(monkeypatch, stack=_params(port="3307"), confirm=True)
+    assert run["kwargs"] == {} and str(run["error"]).startswith(f"Start CDC blocked: {OTHER}")
+
+
+def test_retry_is_refused_before_a_job_when_the_probe_already_read_another_source(monkeypatch):
+    # Retry CDC opens no dialog and shows no Start button.
+    run = _start(monkeypatch, cached=_params(port="3307"), stack=_params(port="3307"))
+    assert not run["submitted"]
+    assert [n["header"] for n in run["notices"]] == [OTHER]
+
+
+@pytest.mark.parametrize("stack", [
+    _params(PROD.upper()),
+    {k: v for k, v in _params().items() if k != "SourceDbHostname"},
+])
+def test_start_runs_for_the_same_source_and_for_a_stack_that_does_not_say(monkeypatch, stack):
+    run = _start(monkeypatch, stack=stack)
+    assert run["error"] is None and run["kwargs"]
+
+
+def test_start_runs_once_the_operator_confirmed_the_two_host_names(monkeypatch) -> None:
+    run = _start(monkeypatch, stack=_params(), cached=_params(), confirm=True)
+    assert run["error"] is None and run["kwargs"]
+
+
+# --- the probe ------------------------------------------------------------------------------
+
+
+def _probe(monkeypatch, state, session, stacks):
+    import dsql_migrator.core.cdc_deployer as deployer
+    from dsql_migrator.ui.data_migration._cdc_status import _probe_cdc_stack_phase
+
+    class _Deployer:
+        def describe_stack_or_none(self, name):
+            if name not in stacks:
+                return None
+            return SimpleNamespace(
+                stack_status="CREATE_COMPLETE", is_stable=True, current_parameters=stacks[name])
+
+        def list_cdc_stacks(self):
+            return [(name, "CREATE_COMPLETE") for name in stacks]
+
+    monkeypatch.setattr(deployer, "build_cdc_stack_deployer", lambda *a, **k: _Deployer())
+    _probe_cdc_stack_phase(state, session)
+
+
+def test_the_probe_reads_the_source_of_its_own_stack_and_of_each_attach_candidate(monkeypatch):
+    state, session = DataMigrationState(), _session(_config())
+    before = cdc_discovery_fingerprint(state)
+    _probe(monkeypatch, state, session, {
+        state.cdc_stack_name: _params(PROD), "dsql-cdc-old": _params(), "dsql-cdc-new": {}})
+    assert state.cdc_deployed_source == CdcSource(MYSQL, PROD, 3306)
+    assert state.cdc_other_stack_sources == {"dsql-cdc-old": CdcSource(MYSQL, STAGING, 3306)}
+    after = cdc_discovery_fingerprint(state)
+    assert after != before
+    # The same stack redeployed for another source must redraw the page.
+    _probe(monkeypatch, state, session, {
+        state.cdc_stack_name: _params(), "dsql-cdc-old": _params(), "dsql-cdc-new": {}})
+    assert cdc_discovery_fingerprint(state) != after
+    # A deleted stack leaves nothing to judge.
+    _probe(monkeypatch, state, session, {})
+    assert state.cdc_deployed_source is None and state.cdc_other_stack_sources == {}
+
+
+# --- the CDC card ---------------------------------------------------------------------------
+
+
+class _Ui(udm._RecordingUi):
+    """The recording double, with the value a test typed into every input."""
+
+    typed = ""
+
+    def input(self, label="", *_a, **_k):
+        element = super().input(label)
+        element.value = self.typed
+        return element
+
+
+def _button(ui, text):
+    (button,) = [b for b in ui.buttons if b.text == text]
+    return button
+
+
+def _card(state, session, phase="infra", render=None, typed=""):
+    state.set_cdc_stack_phase(phase, status="CREATE_COMPLETE")
+    ui, refreshed = _Ui(), []
+    ui.typed = typed
+    (render or _cdc_ui._render_cdc_start_action)(
+        ui, state, udm._StubJobManager({}), lambda: refreshed.append(1), session=session)
+    return ui, refreshed
+
+
+def _card_state(stack):
+    state = udm._cdc_state_ready_for_deploy()  # the prerequisite checks passed
+    state.set_cdc_has_committed_offset(True)  # ...and it has a position to start from
+    state.migration_type = MigrationType.CDC_ONLY
+    state.set_selection(TableSelection(selected_tables=["app.orders"]))
+    state.set_cdc_stack_phase("infra", status="CREATE_COMPLETE")
+    state.set_cdc_deployed_source(cdc_stack_source(stack))
+    return state
+
+
+def test_the_card_names_the_source_and_says_nothing_more_when_it_is_the_session_s() -> None:
+    ui, _ = _card(_card_state(_params(PROD)), _session(_config()))
+    text = " ".join(ui.texts)
+    assert f"Source of this pipeline: MySQL {PROD}:3306" in text
+    assert OTHER not in text and CHECK not in text
+    assert "Ready to resume CDC" in text
+    assert "disable" not in _button(ui, "Start CDC").props_seen
+
+
+def test_the_card_blocks_start_on_another_source_and_offers_another_stack_name() -> None:
+    state = _card_state(_params(port="3307"))
+    ui, refreshed = _card(state, _session(_config()), typed="orders")
+    text = " ".join(ui.texts)
+    assert OTHER in ui.texts and "Ready to resume CDC" not in text
+    assert f"MySQL {STAGING}:3307" in text and f"MySQL {PROD}:3306" in text
+    assert "disable" in _button(ui, "Start CDC").props_seen and OTHER in ui.tooltips
+    assert SAME_SOURCE_LABEL not in ui.texts  # nothing to confirm: it is another source
+    _button(ui, "Use this name").on_click()
+    assert state.cdc_stack_name == "dsql-cdc-orders" and refreshed == [1]
+    assert state.cdc_deployed_source is None  # the other stack's; the next probe reads this one
+
+
+@pytest.mark.parametrize("typed", ["", "a b", "stack"])  # none, invalid, the current name
+def test_another_stack_name_must_be_a_new_valid_one(typed) -> None:
+    state = _card_state(_params(port="3307"))
+    ui, refreshed = _card(state, _session(_config()), typed=typed)
+    _button(ui, "Use this name").on_click()
+    assert state.cdc_stack_name == DataMigrationState().cdc_stack_name and refreshed == []
+
+
+def test_a_different_host_name_alone_is_confirmed_on_the_card() -> None:
+    state, session = _card_state(_params()), _session(_config())
+    ui, refreshed = _card(state, session)
+    assert CHECK in ui.texts and "disable" in _button(ui, "Start CDC").props_seen
+    (body,) = [t for t in ui.texts if "One database can have several host names" in t]
+    assert STAGING in body and PROD in body
+    _button(ui, SAME_SOURCE_LABEL).on_click()
+    assert refreshed == [1] and own_cdc_source_block(state, session) is None
+    ui, _ = _card(state, session)
+    assert CHECK not in ui.texts and "disable" not in _button(ui, "Start CDC").props_seen
+    # It covers these two names only.
+    session.set_source(_config("third-c.example.com"), SecretValue("pw"))
+    assert own_cdc_source_block(state, session).confirmable
+
+
+def test_a_start_clicked_after_another_tab_reconnected_opens_no_dialog(monkeypatch) -> None:
+    state, session = _card_state(_params(PROD)), _session(_config())
+    ui, refreshed = _card(state, session)
+    opened = []
+
+    async def _open(*_a, **_k):
+        opened.append(1)
+
+    monkeypatch.setattr(_cdc_ui, "_open_cdc_start_dialog", _open)
+    session.set_source(_config(STAGING), SecretValue("pw"))
+    asyncio.run(_button(ui, "Start CDC").on_click())
+    assert opened == [] and refreshed == [1]
+
+
+def test_retry_is_disabled_and_a_running_pipeline_says_it_reads_another_source() -> None:
+    state = _card_state(_params(port="3307"))
+    source, sink = _cdc_ui.cdc_expected_connector_names(state.cdc_stack_name)
+
+    def _partial(ui, state, jobs, refresh, *, session):
+        _cdc_ui._render_cdc_partial_actions(
+            ui, state, jobs, refresh, names=[source], expected=[source, sink], session=session)
+
+    ui, _ = _card(state, _session(_config()), "partial", _partial)
+    assert "disable" in _button(ui, "Retry CDC").props_seen
+    ui, _ = _card(state, _session(_config()), "running")
+    assert OTHER in ui.texts
+
+
+def test_the_prerequisites_step_does_not_call_another_source_s_stack_ready() -> None:
+    def _text(stack):
+        ui, _ = _card(_card_state(stack), _session(_config()), "infra",
+                      _cdc_ui._render_cdc_infra_prep_section)
+        return ui.texts
+
+    assert "CDC infrastructure is ready" in _text(_params(PROD))
+    texts = _text(_params(port="3307"))
+    assert OTHER in texts and "CDC infrastructure is ready" not in texts
+
+
+# --- Attach ---------------------------------------------------------------------------------
+
+
+def _panel(ui, state, refresh, session):
+    _cdc_ui._render_cdc_adopt_or_deploy_choice(
+        ui, state, udm._StubJobManager({}), refresh, state.cdc_other_stacks, session=session)
+
+
+def _banner(ui, state, refresh, session):
+    _render_cdc_existing_infra_banner(
+        ui, state, refresh, job_manager=udm._StubJobManager({}), session=session)
+
+
+@pytest.mark.parametrize("render", [_panel, _banner])
+def test_attach_is_withheld_for_another_source_and_offered_once_confirmed(render) -> None:
+    state, session = DataMigrationState(), _session(_config())
+    state.set_cdc_other_stacks([
+        ("dsql-cdc-port", "CREATE_COMPLETE"), ("dsql-cdc-host", "CREATE_COMPLETE"),
+        ("dsql-cdc-mine", "CREATE_COMPLETE"), ("dsql-cdc-unknown", "CREATE_COMPLETE")])
+    state.set_cdc_other_stack_sources({
+        "dsql-cdc-port": cdc_stack_source(_params(port="3307")),
+        "dsql-cdc-host": cdc_stack_source(_params()),
+        "dsql-cdc-mine": cdc_stack_source(_params(PROD))})
+
+    def _attachable(ui):
+        return [b.text for b in ui.buttons if b.text.startswith("Attach to ")]
+
+    ui, refreshed = _Ui(), []
+    render(ui, state, lambda: refreshed.append(1), session)
+    assert _attachable(ui) == ["Attach to dsql-cdc-mine", "Attach to dsql-cdc-unknown"]
+    assert "dsql-cdc-port reads a different source database" in ui.texts
+    assert "Check which source database dsql-cdc-host reads" in ui.texts
+    _button(ui, SAME_SOURCE_LABEL).on_click()  # one button: only the host-name case
+    assert refreshed == [1]
+    ui = _Ui()
+    render(ui, state, lambda: None, session)
+    assert "Attach to dsql-cdc-host" in _attachable(ui)
+    # The confirmation is the same one Start CDC reads after the attach.
+    assert state.adopt_cdc_stack("dsql-cdc-host")
+    state.set_cdc_deployed_source(cdc_stack_source(_params()))
+    assert own_cdc_source_block(state, session) is None
+
+
+def test_attach_rechecks_the_source_at_the_click() -> None:
+    state, session = DataMigrationState(), _session(_config())
+    state.set_cdc_other_stacks([("dsql-cdc-mine", "CREATE_COMPLETE")])
+    state.set_cdc_other_stack_sources({"dsql-cdc-mine": cdc_stack_source(_params(PROD))})
+    ui, refreshed = _Ui(), []
+    _panel(ui, state, lambda: refreshed.append(1), session)
+    session.set_source(_config(STAGING), SecretValue("pw"))
+    _button(ui, "Attach to dsql-cdc-mine").on_click()
+    assert state.cdc_stack_name != "dsql-cdc-mine" and refreshed == [1]
+
+
+# --- Deploy: always the connected source ----------------------------------------------------
+
+
+def _bound(config):
+    state, session = DataMigrationState(), _session(config)
+    state.bind_session(session)
+    return state, session
+
+
+def test_the_deploy_form_never_keeps_an_earlier_source_s_host() -> None:
+    state, session = _bound(_config(STAGING))
+    _cdc_ui._render_cdc_infra_form(udm._RecordingUi(), state, session=session)
+    assert "source_db_hostname" not in state.cdc_infra_inputs()
+    session.set_source(_config(PROD), SecretValue("pw"))
+    assert _cdc_infra_prefill(state, session, lookup_arn=False)["source_db_hostname"] == PROD
+    # A session saved by an earlier version carries one.
+    state.set_cdc_infra_inputs({"vpc_id": "vpc-1", "source_db_hostname": STAGING})
+    values = _cdc_infra_prefill(state, session, lookup_arn=False)
+    assert values == {"vpc_id": "vpc-1", "source_db_hostname": PROD}
+    session.source_config = None
+    assert _cdc_infra_prefill(state, session, lookup_arn=False) == {"vpc_id": "vpc-1"}
+
+
+def _derive(monkeypatch, state, session, vpc, subnets):
+    import dsql_migrator.core.rds_metadata as rds
+
+    monkeypatch.setattr(rds, "build_rds_client", lambda *a, **k: object())
+    monkeypatch.setattr(rds, "fetch_source_network", lambda *a, **k: vpc and rds.SourceInstanceInfo(
+        vpc_id=vpc, subnet_ids=subnets, db_subnet_group="g", db_identifier="db"))
+    return _cdc_ui.derive_cdc_vpc_from_source(state, session)
+
+
+def _network(state, session):
+    values = _cdc_infra_prefill(state, session, lookup_arn=False)
+    return values.get("vpc_id"), values.get("connector_subnet_ids")
+
+
+def test_a_network_derived_from_an_earlier_source_is_dropped_with_it(monkeypatch) -> None:
+    state, session = _bound(_config(STAGING))
+    assert _derive(monkeypatch, state, session, "vpc-a", ("subnet-a",))
+    # The same source again, in another case: kept.
+    session.set_source(_config(STAGING.upper()), SecretValue("pw"))
+    assert _network(state, session) == ("vpc-a", "subnet-a")
+    session.set_source(_config(PROD), SecretValue("pw"))
+    assert _network(state, session) == (None, None)
+    assert state.cdc_vpc_provenance is None
+    # The next discovery derives it from the new source.
+    assert _derive(monkeypatch, state, session, "vpc-b", ("subnet-b",))
+    assert _network(state, session) == ("vpc-b", "subnet-b")
+
+
+def test_a_typed_network_is_kept_when_the_source_changes(monkeypatch) -> None:
+    state, session = _bound(_config(STAGING))
+    _derive(monkeypatch, state, session, "vpc-a", ("subnet-a",))
+    fields = state.cdc_infra_inputs()
+    state.set_cdc_infra_inputs({**fields, "vpc_id": "vpc-typed"})
+    session.set_source(_config(PROD), SecretValue("pw"))
+    # The derived subnets are in the first source's VPC, not in the typed one.
+    assert _network(state, session) == ("vpc-typed", None)
+
+
+def test_deploy_after_a_reconnect_creates_the_stack_for_the_connected_source(monkeypatch) -> None:
+    import nicegui.run as nrun
+
+    import dsql_migrator.core.cdc_deployer as deployer
+    import dsql_migrator.core.dsql_metadata as metadata
+    import dsql_migrator.core.ec2_metadata as ec2
+    import dsql_migrator.core.rds_metadata as rds
+    import dsql_migrator.core.secrets as secrets
+    from dsql_migrator.core.cdc import MskSeedAdmission
+
+    from tests import test_g131_table_list_warning as g131
+
+    async def _inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    created: dict = {}
+    users: list = []
+    monkeypatch.setattr(nrun, "io_bound", _inline)
+    monkeypatch.setattr(ec2, "build_ec2_client", lambda *a, **k: object())
+    monkeypatch.setattr(ec2, "verify_subnet_egress", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(metadata, "build_dsql_client", lambda *a, **k: None)
+    monkeypatch.setattr(
+        metadata, "fetch_dsql_cluster_arn",
+        lambda *a, **k: "arn:aws:dsql:us-east-1:111122223333:cluster/c")
+    monkeypatch.setattr(rds, "parse_rds_region", lambda _host: None)
+    monkeypatch.setattr(
+        secrets, "ensure_source_secret", lambda **k: users.append(k["username"]) or "arn:s")
+    monkeypatch.setattr(deployer, "build_cdc_stack_deployer", lambda *a, **k: object())
+    monkeypatch.setattr(
+        deployer, "run_cdc_infra_deploy", lambda _h, **k: created.update(k["params"].filled))
+    monkeypatch.setattr(_cdc_ui, "_msk_seed_admission", lambda *a, **k: MskSeedAdmission())
+    monkeypatch.setattr(_cdc_ui, "_estimate_cdc_table_rows", lambda *a: None)
+    monkeypatch.setattr(_cdc_ui, "_log_cdc_event", lambda *a, **k: None)
+
+    class _Jobs(g131._Jobs):
+        def submit(self, work):
+            work(SimpleNamespace(cancelled=False))
+            return "job"
+
+    names = ["shop.a"]
+    state = g131._deploy_ready(names)
+    session = _session(_config("db.cluster-ro-abc.example.com", username="reader"))
+    state.bind_session(session)
+    # The form was only looked at while the first source was connected.
+    _cdc_ui._render_cdc_infra_form(udm._RecordingUi(), state, session=session)
+    state.set_cdc_infra_inputs({
+        **state.cdc_infra_inputs(), "vpc_id": "vpc-1",
+        "connector_subnet_ids": "subnet-a,subnet-b"})
+    session.set_source(_config("db.cluster-abc.example.com", username="writer"), SecretValue("pw"))
+    asyncio.run(_cdc_ui._start_cdc_infra_deploy(
+        SimpleNamespace(notify=lambda *a, **k: None), state, _Jobs({}), lambda: None,
+        inventory=g131._inventory(names), session=session))
+    assert created["SourceDbHostname"] == "db.cluster-abc.example.com"
+    assert users == ["writer"]

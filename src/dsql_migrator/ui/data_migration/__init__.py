@@ -311,6 +311,7 @@ from dsql_migrator.ui.data_migration._models import (
 # ``dm._log_cdc_event`` still reaches them), and ``_cdc_ui`` imports it from ``_cdc_log``
 # too -- no longer back from this package, which is what breaks the cycle (dmshared-05).
 from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
+from dsql_migrator.ui.data_migration._cdc_source_check import split_attachable_by_source
 # CDC status / controller / deploy-formatting logic (NiceGUI-free): the render code
 # below resolves the pure helpers/constants it consumes, and the ``dm.<name>`` readers
 # the rest.
@@ -5049,6 +5050,12 @@ def _render_cdc_existing_infra_banner(
                     "CDC step, before deploying anything new."
                 ),
             )
+
+    # A pipeline that reads another source is not offered: Attach would take its changes for
+    # this migration's.
+    attachable, _withheld = split_attachable_by_source(
+        ui, migration_state, session, attachable, refresh
+    )
 
     # Withhold attach for a pipeline that does not cover THIS session's tables. Attaching
     # promotes Data Migration to DONE and unlocks Validation, so attaching a stack that

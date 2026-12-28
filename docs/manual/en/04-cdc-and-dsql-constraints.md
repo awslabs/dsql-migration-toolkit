@@ -481,6 +481,17 @@ Serverless cluster, its networking in your VPC, the connector plugins and an IAM
 **If only one connector exists after a Start,** choose **Retry CDC** to create the missing
 one. If that keeps failing, choose **Clean up leftover connector**, then start again.
 
+#### If the CDC infrastructure reads another source
+
+CDC infrastructure reads the source that was connected when you deployed it. The CDC step
+shows it as *Source of this pipeline*. If you are now connected to another source, **Start
+CDC** and **Retry CDC** are blocked, and the tool does not offer to attach that stack.
+
+| What you see | What to do |
+|---|---|
+| *This CDC infrastructure reads a different source database*. The engine, the port or the PostgreSQL database differs. | To use this pipeline, connect to its source on the Connect step. To keep your source, enter another CDC stack name below the notice, choose **Use this name**, and deploy a second pipeline. |
+| *Check that this CDC infrastructure reads your source database*. Only the host name differs. | If both names are the same database, such as the writer and the cluster endpoint, choose **Both names are the same database**. If not, do the same as above. |
+
 #### Use a Manual start point (MySQL)
 
 In step 2, choose **Manual**. Then choose **Fetch current position** or enter a position,

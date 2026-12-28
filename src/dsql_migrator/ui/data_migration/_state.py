@@ -727,6 +727,12 @@ class DataMigrationState:
         # Migration to DONE, so a mismatched pipeline would report the migration complete
         # while the loaded tables had no CDC. Missing/empty == unknown (does not block).
         self.cdc_other_stack_tables: dict[str, list[str]] = {}
+        # The source database this session's stack reads, and each attach candidate's (a
+        # ``_cdc_source_check.CdcSource``; None / missing == unknown, which never blocks), and
+        # the (stack, its host, the session's host) the operator confirmed as one database.
+        self.cdc_deployed_source: Optional[tuple] = None
+        self.cdc_other_stack_sources: "dict[str, tuple]" = {}
+        self.cdc_confirmed_source_hosts: "frozenset[tuple]" = frozenset()
         # Monotonic timestamp of the last render-time CDC discovery (describe +
         # list connectors); throttles those AWS reads across rapid re-renders.
         # Reset to None here so a Start-over (reset_in_place re-runs __init__)
@@ -1505,6 +1511,7 @@ class DataMigrationState:
                 self.cdc_deployed_snapshot_mode = None
                 self.cdc_deployed_gtid_mode = None
                 self.cdc_deployed_plugin_version = None
+                self.cdc_deployed_source = None
                 self.cdc_history_missing = False
                 # ...and so does the start offset a Start offered its seeder (G26 repair): that
                 # stack's offset must not refuse a seed on this one (Start's earlier-offer
@@ -1532,6 +1539,7 @@ class DataMigrationState:
                 self.cdc_deployed_snapshot_mode = None
                 self.cdc_deployed_gtid_mode = None
                 self.cdc_deployed_plugin_version = None
+                self.cdc_deployed_source = None
                 self.cdc_history_missing = False
                 self._clear_cdc_connector_diagnoses_locked(None)
 
@@ -1580,6 +1588,21 @@ class DataMigrationState:
             self.cdc_other_stack_tables = {
                 name: list(tables) for name, tables in (tables_by_stack or {}).items()
             }
+
+    def set_cdc_deployed_source(self, source: Optional[tuple]) -> None:
+        """Cache the source database this session's cdc-stack reads (from its describe)."""
+        with self._lock:
+            self.cdc_deployed_source = source
+
+    def set_cdc_other_stack_sources(self, sources: "dict[str, tuple]") -> None:
+        """Cache the source database each attach candidate reads."""
+        with self._lock:
+            self.cdc_other_stack_sources = dict(sources or {})
+
+    def confirm_cdc_source_hosts(self, confirmation: tuple) -> None:
+        """Record that the operator said two host names are one database."""
+        with self._lock:
+            self.cdc_confirmed_source_hosts = self.cdc_confirmed_source_hosts | {confirmation}
 
     def adopt_cdc_stack(self, name: str) -> bool:
         """Adopt an existing cdc-stack: point the session at ``name`` and force a

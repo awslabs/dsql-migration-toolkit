@@ -450,6 +450,17 @@ binlog가 이미 없어졌다면 **Drop & reload**로 Re-run Full Load를 실행
 **Start 후에 커넥터가 하나만 있으면** **Retry CDC**를 선택해 빠진 커넥터를 만드세요. 계속 실패하면 **Clean
 up leftover connector**를 선택한 뒤 다시 시작하세요.
 
+#### CDC 인프라가 다른 소스를 읽는 경우
+
+CDC 인프라는 배포할 때 연결되어 있던 소스를 읽습니다. CDC 단계에 *Source of this pipeline*으로 표시됩니다.
+지금 다른 소스에 연결되어 있으면 **Start CDC**와 **Retry CDC**가 차단되고, 그 스택을 연결(Attach)하는
+버튼도 나오지 않습니다.
+
+| 표시되는 내용 | 할 일 |
+|---|---|
+| *This CDC infrastructure reads a different source database*. 엔진, 포트 또는 PostgreSQL 데이터베이스가 다릅니다. | 이 파이프라인을 쓰려면 Connect 단계에서 그 소스에 연결합니다. 지금 소스를 그대로 쓰려면 알림 아래에 다른 CDC 스택 이름을 입력하고 **Use this name**을 선택한 뒤, 두 번째 파이프라인을 배포합니다. |
+| *Check that this CDC infrastructure reads your source database*. 호스트 이름만 다릅니다. | writer 엔드포인트와 클러스터 엔드포인트처럼 두 이름이 같은 데이터베이스라면 **Both names are the same database**를 선택합니다. 아니라면 위와 같이 합니다. |
+
 #### Manual 시작 지점 사용하기 (MySQL)
 
 2번에서 **Manual**을 선택합니다. **Fetch current position**을 선택하거나 위치를 직접 입력한 뒤, **Use this

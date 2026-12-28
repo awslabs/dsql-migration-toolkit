@@ -57,6 +57,7 @@ from dsql_migrator.ui.workflow import WorkflowStep, get_status, with_status
 _CDC_DISCOVERY_THROTTLE_SECONDS = 5.0
 
 # Pure formatters/view-models from the sibling submodule (NiceGUI-free).
+from dsql_migrator.ui.data_migration._cdc_source_check import cdc_stack_source
 from dsql_migrator.ui.data_migration._models import format_duration
 
 
@@ -1503,6 +1504,11 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
         if _deployed_params and "ColumnExcludeList" in _deployed_params
         else None
     )
+    # ...and the source it reads, fixed at its deploy: Start CDC and Attach are held when that
+    # is not this session's source (_cdc_source_check).
+    _set_source = getattr(migration_state, "set_cdc_deployed_source", None)
+    if callable(_set_source):
+        _set_source(cdc_stack_source(_deployed_params))
     # ...and its PluginVersion: Start CDC never re-registers the plugins, so the CDC step
     # says when this version bundles a newer sink plugin than the stack runs.
     _set_plugin = getattr(migration_state, "set_cdc_deployed_plugin_version", None)
@@ -1519,30 +1525,32 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
         from dsql_migrator.core.cdc import deployed_rekey_map
 
         _set_keys(deployed_rekey_map(_deployed_params) if _deployed_params else None)
-    # Also read each ATTACH CANDIDATE's replicated table set, so the attach offer can be
-    # withheld when the pipeline does not cover what this session loaded. ``list_stacks``
-    # returns no parameters, so this needs one describe per candidate -- bounded by the
-    # number of cdc-* stacks in the account (normally 0-2) and only on the throttled
-    # discovery, not per render. Best-effort per stack: a candidate whose parameters
-    # cannot be read maps to an empty set, which the scope check treats as "unknown" and
-    # therefore does NOT block.
+    # Also read each ATTACH CANDIDATE's replicated table set and source, so the attach offer
+    # can be withheld when the pipeline does not cover what this session loaded or reads
+    # another source. ``list_stacks`` returns no parameters, so this needs one describe per
+    # candidate -- bounded by the number of cdc-* stacks in the account (normally 0-2) and
+    # only on the throttled discovery, not per render. Best-effort per stack: a candidate
+    # whose parameters cannot be read maps to an empty set, which the scope check treats as
+    # "unknown" and therefore does NOT block.
     candidate_tables: "dict[str, list[str]]" = {}
+    candidate_sources: "dict[str, tuple]" = {}
     for name, _status in others:
         try:
             candidate = deployer.describe_stack_or_none(name)
         except Exception:  # noqa: BLE001 - one unreadable candidate must not break others
             candidate = None
-        raw = (
-            (getattr(candidate, "current_parameters", None) or {}).get(
-                "TableIncludeList", ""
-            )
-            if candidate is not None
-            else ""
-        )
+        candidate_params = getattr(candidate, "current_parameters", None) or {}
+        raw = candidate_params.get("TableIncludeList", "")
+        candidate_source = cdc_stack_source(candidate_params)
+        if candidate_source is not None:
+            candidate_sources[name] = candidate_source
         candidate_tables[name] = [
             unescape_include_entry(n.strip()) for n in raw.split(",") if n.strip()
         ]
     migration_state.set_cdc_other_stack_tables(candidate_tables)
+    _set_sources = getattr(migration_state, "set_cdc_other_stack_sources", None)
+    if callable(_set_sources):
+        _set_sources(candidate_sources)
 
 
 def _list_connectors_checked(controller) -> "tuple[bool, list]":
@@ -3635,10 +3643,10 @@ def cdc_discovery_fingerprint(migration_state) -> tuple:
 
     Covers every field ``_ensure_cdc_controller`` / ``_probe_cdc_stack_phase`` write:
     controller presence, connector names, running-connector names, stack phase, the
-    other-stacks list, whether the phase probe has reported, and the offered start offset it
-    may read from a rolled-back Start's events. Presence (not identity)
-    for the controller: it is rebuilt on each probe, so comparing the object would
-    always look changed.
+    other-stacks list, whether the phase probe has reported, the offered start offset it
+    may read from a rolled-back Start's events, and the source each stack reads. Presence
+    (not identity) for the controller: it is rebuilt on each probe, so comparing the object
+    would always look changed.
     """
     return (
         getattr(migration_state, "cdc_controller", None) is not None,
@@ -3657,4 +3665,8 @@ def cdc_discovery_fingerprint(migration_state) -> tuple:
         # A rolled-back Start's offer, read from the stack's events (G26): once known, a
         # retry from it is no longer refused, so the cards must re-render.
         getattr(migration_state, "cdc_offered_seed", None),
+        # The source each stack reads: a stack redeployed for another source must show or lift
+        # the Start CDC / Attach hold.
+        getattr(migration_state, "cdc_deployed_source", None),
+        tuple(sorted((getattr(migration_state, "cdc_other_stack_sources", None) or {}).items())),
     )

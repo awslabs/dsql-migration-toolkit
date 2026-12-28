@@ -371,6 +371,15 @@ binlog がすでにない場合は、**Re-run Full Load** を **Drop & reload** 
 
 **Start の後にコネクタが 1 つしかない場合は、** **Retry CDC** を選択し、足りないコネクタを作成します。何度も失敗する場合は、**Clean up leftover connector** を選択してから、もう一度開始します。
 
+#### CDC インフラが別のソースを読み取っている場合
+
+CDC インフラは、デプロイしたときに接続していたソースを読み取ります。CDC ステップに *Source of this pipeline* と表示されます。現在、別のソースに接続している場合、**Start CDC** と **Retry CDC** はブロックされ、そのスタックをアタッチするボタンも表示されません。
+
+| 画面の表示 | 対処 |
+|---|---|
+| *This CDC infrastructure reads a different source database*。エンジン、ポート、または PostgreSQL のデータベースが違います。 | このパイプラインを使うには、Connect ステップでそのソースに接続します。現在のソースのまま進めるには、通知の下に別の CDC スタック名を入力して **Use this name** を選択し、2 つ目のパイプラインをデプロイします。 |
+| *Check that this CDC infrastructure reads your source database*。ホスト名だけが違います。 | ライターエンドポイントとクラスターエンドポイントのように、2 つの名前が同じデータベースを指す場合は、**Both names are the same database** を選択します。そうでない場合は、上の行と同じ対処をします。 |
+
 #### Manual の開始位置を使う (MySQL)
 
 手順 2 で **Manual** を選択します。次に **Fetch current position** を選択するか、位置を入力し、**Use this start point** を選択します。
