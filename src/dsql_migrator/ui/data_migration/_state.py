@@ -54,6 +54,7 @@ from dsql_migrator.ui.data_migration._cdc_cleanup import (
 from dsql_migrator.ui.data_migration._cdc_source_check import (
     CdcSource,
     cdc_source_difference,
+    cdc_stack_source,
     is_same_source,
     session_cdc_source,
 )
@@ -1595,9 +1596,21 @@ class DataMigrationState:
 
     def note_cdc_cleanup(self, record: dict, step: str, value: object) -> None:
         """Record a step ``run_cdc_delete`` reports (its ``on_step``), on the job thread."""
+        slot_source = cleanup_source(record)
         # The slot of that name on the source this session is connected to, not on another.
-        here = cdc_source_difference(cleanup_source(record), self._connected_source()) is None
+        here = cdc_source_difference(slot_source, self._connected_source()) is None
+        # Another session deployed a stack of this name for another source since: the slot on
+        # the first source is still left, and only this record names it.
+        moved = (
+            step in ("captured", "in_use")
+            and slot_is_left(record)
+            and not is_same_source(slot_source, cdc_stack_source(value))  # type: ignore[arg-type]
+        )
         with self._lock:
+            if moved:
+                kept = {**record, "retained": [], "finishing": False}
+                set_aside_slot(kept, slot_source.host)  # type: ignore[union-attr]
+                self.cdc_cleanup_records[kept["stack"]] = kept
             if step == "captured":
                 record["captured"] = dict(value)  # type: ignore[call-overload]
                 record["slot"] = record["captured"].get("EngineType") == "postgres"
@@ -1609,7 +1622,7 @@ class DataMigrationState:
                 record["submitted"] = True
             elif step == "in_use":
                 # A stack of this name is whole: its slot and its secret are no leftovers.
-                record.update(slot=False, secret=False, in_use=value)
+                record.update(slot=False, secret=False, in_use=True)
             elif value:
                 record[step] = False
                 if step == "slot" and here:

@@ -344,7 +344,8 @@ def test_the_clean_up_never_touches_a_stack_that_exists_again(
 ) -> None:
     source = _Source()
     _source(monkeypatch, source)
-    deployer = _Deployer(CdcStackDiscovery(status, dict(PG_PARAMS), True))
+    params = {**PG_PARAMS, "KafkaTopicPrefix": "app"}
+    deployer = _Deployer(CdcStackDiscovery(status, params, True))
     steps: list = []
     with pytest.raises(CdcDeployError, match=f"exists \\('{status}'\\)"):
         _run(
@@ -354,7 +355,8 @@ def test_the_clean_up_never_touches_a_stack_that_exists_again(
             only_statuses=only,
             on_step=lambda name, value: steps.append((name, value)),
         )
-    assert steps == ([("in_use", status)] if in_use else [])
+    # With the source it reads: a slot on another source is still left.
+    assert steps == ([("in_use", PG_PARAMS)] if in_use else [])
     assert deployer.deletes == []
     assert source.writes == [] and secret_deletes == []
 

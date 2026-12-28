@@ -1821,6 +1821,13 @@ _CLEANUP_PARAMS: tuple[str, ...] = (
     "SourceSecretArn",
 )
 
+
+def _cleanup_params(stack) -> dict:
+    """:data:`_CLEANUP_PARAMS` of a described stack."""
+    params = stack.current_parameters or {}
+    return {k: params[k] for k in _CLEANUP_PARAMS if params.get(k)}
+
+
 # The cdc-stack's resources that bill while they exist, whether or not anything uses them.
 BILLED_RESOURCE_TYPES: frozenset[str] = frozenset(
     {
@@ -2193,8 +2200,8 @@ def run_cdc_delete(
     and ``submitted_at`` (when the first delete was submitted: a secret written after it is a
     newer deployment's) back, and they are used when the stack turns out to be gone.
     ``only_statuses`` makes it that clean-up: a stack of this name in any other status
-    (deployed again, say) is not touched, and ``("in_use", status)`` says that it is not one
-    that is going away.
+    (deployed again, say) is not touched, and ``("in_use", {...})`` (its
+    :data:`_CLEANUP_PARAMS`) says that it is not one that is going away.
     ``created_at_lsn``: the Full Load's start point, for a slot no stack ever streamed from.
     ``drop_slot`` is asked when the stack is gone, just before the drop: ``False`` when a
     Full Load has created the slot again since, and its CDC needs it.
@@ -2271,7 +2278,7 @@ def run_cdc_delete(
         else:
             if only_statuses is not None and existing.stack_status not in only_statuses:
                 if not existing.stack_status.startswith("DELETE_"):
-                    _step("in_use", existing.stack_status)
+                    _step("in_use", _cleanup_params(existing))
                 raise CdcDeployError(
                     f"cdc-stack '{stack_name}' exists ('{existing.stack_status}'), so "
                     "nothing was changed: its replication slot and secret may be in use."
@@ -2280,10 +2287,7 @@ def run_cdc_delete(
             # teardown can reconstruct the source connection (host/port/db + engine) after
             # the stack is gone, to drop the replication slot + publication on the source.
             stack_params = dict(existing.current_parameters or {})
-            _step(
-                "captured",
-                {k: stack_params[k] for k in _CLEANUP_PARAMS if stack_params.get(k)},
-            )
+            _step("captured", _cleanup_params(existing))
             retained = _delete_existing_stack(
                 driver, deployer, existing, stack_name=stack_name,
                 timeout=delete_timeout_seconds, interval=poll_interval_seconds,

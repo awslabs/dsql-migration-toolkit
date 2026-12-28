@@ -408,6 +408,59 @@ def test_a_second_delete_that_is_refused_keeps_what_the_first_one_left(rig) -> N
     assert DROP_SQL in text and NOT_DELETED not in text
 
 
+@pytest.mark.parametrize(
+    "status, host, addresses, kept",
+    [
+        ("CREATE_COMPLETE", NEW_HOST, {OLD_HOST: "10.0.0.1", NEW_HOST: "10.0.0.2"}, True),
+        ("CREATE_COMPLETE", NEW_HOST, {}, True),  # no DNS answer
+        ("CREATE_COMPLETE", NEW_HOST, {OLD_HOST: "10.0.0.1", NEW_HOST: "10.0.0.1"}, False),
+        ("CREATE_COMPLETE", OLD_HOST, {}, False),
+        # Finish cleanup waits for a delete that has begun, here of the other stack.
+        ("DELETE_IN_PROGRESS", NEW_HOST, {}, True),
+    ],
+)
+def test_finish_keeps_a_slot_when_the_stack_name_is_used_for_another_source(
+    refused, monkeypatch, status, host, addresses, kept
+) -> None:
+    """The stack is gone and its slot is left; another session deploys the name again."""
+    _resolve(monkeypatch, addresses)
+    refused.deployer = _Deployer(None)
+    record = _failed_slot_drop(refused)
+    params = {**PG_PARAMS, "SourceDbHostname": host}
+    if status == "CREATE_COMPLETE":
+        refused.deployer = _Deployer(CdcStackDiscovery(status, params, True))
+        refused.hooks.cdc_teardown_retry()
+        refused.run_real(list(refused.jm.works)[-1])
+    else:
+        for step in (
+            ("captured", params), ("submitted", True), ("slot", True), ("secret", True),
+        ):
+            refused.state.note_cdc_cleanup(record, *step)
+    info = refused.hooks.cdc_teardown_banner()
+    if not kept:
+        assert info is None and refused.state.cdc_cleanup_records == {}
+        return
+    text = _text(info)
+    assert OLD_HOST in text and DROP_SQL in text
+    # The stack and the secret of that name are the other deployment's.
+    assert "Secrets Manager" not in text and info["can_finish"] is False
+    assert "The last attempt failed" not in text
+    refused.hooks.cdc_teardown_dismiss()
+    assert DROP_SQL in refused.events[-1][2]
+    assert refused.hooks.cdc_teardown_banner() is None
+
+
+def _failed_slot_drop(rig) -> dict:
+    """A delete that finished without its slot drop: its record."""
+    job = rig.start_delete()
+    record = rig.state.cdc_cleanup_records[STACK]
+    for step in (("captured", PG_PARAMS), ("submitted", True), ("slot", False)):
+        rig.state.note_cdc_cleanup(record, *step)
+    rig.jm.status[job] = "DONE"
+    assert rig.hooks.cdc_teardown_banner()["can_finish"] is True
+    return record
+
+
 def test_a_mysql_stack_deleted_in_the_console_leaves_the_secret(rig) -> None:
     job = rig.start_delete()
     rig.run(job, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
