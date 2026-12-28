@@ -2426,13 +2426,17 @@ def sync_identity_sequences(
     statements and a DDL per table, and hundreds of tables were one silence the job
     manager's stall watchdog reaps.
 
-    Per-table result value:
+    Every identity column of the table is restarted, the primary key's first. With several,
+    ``source_next_values`` is the key's floor only: it is the key's own counter.
+
+    Per-table result value (the key's, when the table has several identity columns):
     - ``int`` -- the ``RESTART WITH`` value actually applied (the sequence advanced);
     - ``None`` -- nothing to do (no identity column / empty table);
     - ``str`` -- the sync **FAILED** for this table, carrying a short value-free reason.
       Either the identity-column catalog read errored (an unreadable table is NOT the
       same as "no identity column" -- treating it as the latter silently skips a table
-      that may need advancing) or the ``RESTART WITH`` itself failed.
+      that may need advancing) or the ``RESTART WITH`` itself failed. It names the column
+      when it is not the key's.
 
     The ``str`` case is why the value is not just ``Optional[int]``: a failed ALTER MUST
     be distinguishable from a no-op, or the caller paints a swallowed failure green.
@@ -2461,8 +2465,6 @@ def sync_identity_sequences(
     error leaves that table untouched rather than failing the load -- but the caller MUST
     surface the outcome, because an unrepaired sequence is a post-cut-over failure.
     """
-    from psycopg import sql
-
     out: dict[str, Optional[int]] = {}
     floors = dict(source_next_values or {})
     expected = set(expected_identity or ())
@@ -2519,17 +2521,21 @@ def sync_identity_sequences(
                         "AND table_schema = ANY (current_schemas(false))",
                         (pg_stored_name(bare),),
                     )
-                rows = cursor.fetchall() or []
+                columns = [str(row[0]) for row in cursor.fetchall() or []]
+                # Which one is the key's: the catalog lists them in no set order, and a
+                # second identity column (declared for a sequence-fed non-key column) may
+                # come first.
+                key_columns = (
+                    set(read_target_primary_key(connection, name)) if len(columns) > 1
+                    else set(columns)
+                )
             except Exception as exc:  # noqa: BLE001 - unreadable catalog is a FAILURE
                 _safe_close(cursor)
                 # A catalog read that ERRORED is not "no identity column" (a silent
                 # skip): surface it as a FAILED entry (value-free reason, Property 7)
                 # so the caller never treats an unreadable table as safely synced
                 # (audit finding D2). Distinct from the None no-op below.
-                _head = (str(exc).strip().splitlines() or [""])[0].strip()
-                out[name] = (
-                    f"{type(exc).__name__}: {_head}" if _head else type(exc).__name__
-                )
+                out[name] = _first_error_line(exc)
                 # Drop the connection here too: the catalog read is the FIRST statement per
                 # table, so it is where a dead backend / expired token surfaces, and keeping
                 # the corpse made every remaining table fail for the same reason.
@@ -2537,95 +2543,95 @@ def sync_identity_sequences(
                 connection = None
                 continue
             _safe_close(cursor)
-            if not rows:
-                if name in expected:
-                    out[name] = NOT_AN_IDENTITY_REASON
-                continue  # no identity column: nothing to sync
-            column = str(rows[0][0])
-
-            # Split the SAME way the catalog read above did (``split(".", 1)`` -> parts),
-            # not on every dot: a table whose bare name CONTAINS a dot produced a 3-part
-            # identifier here while the catalog read produced the right 2-part one, so the
-            # MAX was sent to a relation that does not exist -- and the bare `continue`
-            # below then buried the failure.
-            table_id = sql.Identifier(*([schema_name, bare] if schema_name else [bare]))
-            col_id = sql.Identifier(column)
-            cursor = connection.cursor()
-            try:
-                cursor.execute(
-                    sql.SQL("SELECT MAX({col}) FROM {table}").format(
-                        col=col_id, table=table_id
+            if name in expected and not key_columns.intersection(columns):
+                out[name] = NOT_AN_IDENTITY_REASON
+            for column in sorted(columns, key=lambda c: (c not in key_columns, c)):
+                is_key = column in key_columns
+                try:
+                    restarted = _restart_identity(
+                        connection, schema_name, bare, column,
+                        floor=floors.get(name) if is_key else None,
                     )
-                )
-                row = cursor.fetchone()
-                current_max = row[0] if row is not None else None
-            except Exception as exc:  # noqa: BLE001
-                # Record the FAILURE, never a silent no-op. This function's own docstring
-                # states the invariant -- "a failed ALTER MUST be distinguishable from a
-                # no-op, or the caller paints a swallowed failure green" -- and the catalog
-                # read and the ALTER both honour it; only this step did not. ``None`` is
-                # classified as neither advanced nor failed, so the table was OMITTED from
-                # the activity log while the same entry told the operator that "the
-                # application's first insert after cut-over cannot collide". Any cause lands
-                # here: an expired DSQL IAM token, an OCC 40001, a reset connection. The
-                # result is the worst shape a migration failure can take -- counts and
-                # checksums MATCH, Validation passes, and it only surfaces after cut-over,
-                # with the source already frozen.
-                _safe_close(cursor)
-                out[name] = f"{type(exc).__name__}: {str(exc).strip().splitlines()[0]}"
-                # The connection may be the casualty (a dead backend, an expired token), so
-                # discard it: the next table reconnects instead of inheriting the corpse.
-                _safe_close(connection)
-                connection = None
-                continue
-            _safe_close(cursor)
-            floor = floors.get(name)
-            if not isinstance(current_max, int):
-                if not isinstance(floor, int) or floor <= 1:
-                    # Empty table (or a non-integer identity) with no source counter past
-                    # its start: the sequence's own start is already correct.
-                    continue
-                restart_at = floor
-            else:
-                restart_at = max(current_max + 1, floor if isinstance(floor, int) else 0)
-            # NEVER BACKWARDS. A sync can run again after cut over (the runbook says it is
-            # safe to repeat), when the application has drawn ids the table no longer holds
-            # (an outbox emptied by its consumer), or without the source counter (a restart
-            # dropped the password, the source is stopped): restarting at MAX + 1 or at the
-            # floor then reissued ids already handed out -- below a restart this tool made
-            # itself. The sequence's own position is the bound; unreadable, the sync does
-            # what it always did.
-            position = _identity_next_value(connection, schema_name, bare, column)
-            if isinstance(position, int) and restart_at <= position:
-                continue  # already at or past it: nothing to advance
-            cursor = connection.cursor()
-            try:
-                cursor.execute(
-                    sql.SQL(
-                        "ALTER TABLE {table} ALTER COLUMN {col} RESTART WITH {value}"
-                    ).format(
-                        table=table_id, col=col_id, value=sql.Literal(restart_at)
-                    )
-                )
-                out[name] = restart_at
-            except Exception as exc:  # noqa: BLE001
-                # Record the FAILURE as a string, distinct from a None no-op, so the
-                # caller can surface it instead of reporting the sync as clean. The
-                # RESTART WITH is a DDL under DSQL OCC (can raise 40001 /
-                # concurrent-DDL) and the IAM token can expire mid-session -- a
-                # swallowed one is a silent post-cut-over duplicate-key outage. The
-                # reason is first-line-only + type name (no row values; Property 7).
-                first = str(exc).strip().splitlines()
-                head = first[0].strip() if first else ""
-                out[name] = f"{type(exc).__name__}: {head}" if head else type(exc).__name__
-                _safe_close(connection)
-                connection = None
-            finally:
-                _safe_close(cursor)
+                except Exception as exc:  # noqa: BLE001
+                    # Record the FAILURE as a string, distinct from a None no-op, so the
+                    # caller can surface it instead of reporting the sync as clean: a
+                    # swallowed one is a silent post-cut-over duplicate-key outage (counts
+                    # and checksums MATCH, Validation passes). Any cause lands here: an
+                    # expired DSQL IAM token, an OCC 40001 / concurrent DDL, a reset
+                    # connection. First line + type name only (no row values; Property 7).
+                    reason = _first_error_line(exc)
+                    out[name] = reason if is_key else f"column {column}: {reason}"
+                    # The connection may be the casualty (a dead backend, an expired
+                    # token), so discard it: the next table reconnects instead of
+                    # inheriting the corpse. The table's other columns wait for the retry
+                    # its failure asks for.
+                    _safe_close(connection)
+                    connection = None
+                    break
+                if is_key and restarted is not None:
+                    out[name] = restarted
     finally:
         if connection is not None:
             _safe_close(connection)
     return out
+
+
+def _first_error_line(exc: BaseException) -> str:
+    """``Type: first line`` of an error (value-free, Property 7)."""
+    head = (str(exc).strip().splitlines() or [""])[0].strip()
+    return f"{type(exc).__name__}: {head}" if head else type(exc).__name__
+
+
+def _restart_identity(
+    connection: Any, schema_name: "Optional[str]", bare: str, column: str,
+    *, floor: Optional[int],
+) -> Optional[int]:
+    """Restart one identity column past the loaded rows and ``floor``: the ``RESTART WITH``
+    value applied, or ``None`` when its sequence is already right. RAISES."""
+    from psycopg import sql
+
+    # Split the SAME way the catalog read did (``split(".", 1)`` -> parts), not on every dot:
+    # a table whose bare name CONTAINS a dot produced a 3-part identifier here while the
+    # catalog read produced the right 2-part one, so the MAX was sent to a relation that does
+    # not exist.
+    table_id = sql.Identifier(*([schema_name, bare] if schema_name else [bare]))
+    col_id = sql.Identifier(column)
+    cursor = connection.cursor()
+    try:
+        cursor.execute(
+            sql.SQL("SELECT MAX({col}) FROM {table}").format(col=col_id, table=table_id)
+        )
+        row = cursor.fetchone()
+    finally:
+        _safe_close(cursor)
+    current_max = row[0] if row is not None else None
+    if not isinstance(current_max, int):
+        if not isinstance(floor, int) or floor <= 1:
+            # Empty table (or a non-integer identity) with no source counter past its start:
+            # the sequence's own start is already correct.
+            return None
+        restart_at = floor
+    else:
+        restart_at = max(current_max + 1, floor if isinstance(floor, int) else 0)
+    # NEVER BACKWARDS. A sync can run again after cut over (the runbook says it is safe to
+    # repeat), when the application has drawn ids the table no longer holds (an outbox
+    # emptied by its consumer), or without the source counter (a restart dropped the
+    # password, the source is stopped): restarting at MAX + 1 or at the floor then reissued
+    # ids already handed out -- below a restart this tool made itself. The sequence's own
+    # position is the bound; unreadable, the sync does what it always did.
+    position = _identity_next_value(connection, schema_name, bare, column)
+    if isinstance(position, int) and restart_at <= position:
+        return None  # already at or past it: nothing to advance
+    cursor = connection.cursor()
+    try:
+        cursor.execute(
+            sql.SQL("ALTER TABLE {table} ALTER COLUMN {col} RESTART WITH {value}").format(
+                table=table_id, col=col_id, value=sql.Literal(restart_at)
+            )
+        )
+    finally:
+        _safe_close(cursor)
+    return restart_at
 
 
 def _identity_next_value(
