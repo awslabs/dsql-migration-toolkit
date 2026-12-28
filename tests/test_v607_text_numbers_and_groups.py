@@ -122,7 +122,8 @@ def test_a_number_beside_a_part_of_a_text_is_text(value: str, expected: str) -> 
 
 def test_the_end_of_a_binary_value_is_not_taken_for_text() -> None:
     # RIGHT(blob, 3): Aurora DSQL has no RIGHT of bytes, so its length is still flagged.
-    assert "whose type cannot be told" in _note("SELECT LENGTH(RIGHT(photo, 3)) FROM meta")
+    refused, untyped = [note for _code, note in _mysql("SELECT LENGTH(RIGHT(photo, 3)) FROM meta")[1]]
+    assert "42883" in refused and "whose type cannot be told" in untyped
 
 
 def test_the_note_shows_the_change_with_the_statements_own_column() -> None:

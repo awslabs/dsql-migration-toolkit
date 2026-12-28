@@ -1,0 +1,250 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""v0.1.609: MySQL statements graded Automatic that fail, or give another value, on Aurora DSQL.
+
+* A column beside an aggregate in a query with no GROUP BY is reported (42803).
+* ``CAST(x AS DECIMAL)`` is MySQL's DECIMAL(10,0): it rounds to a whole number.
+* The text of a TIME column changed to ``interval`` keeps the hours past 24, and its sign.
+* LEFT, RIGHT, REPLACE ... of a BLOB or BINARY value are reported (42883)."""
+
+from __future__ import annotations
+
+import pytest
+
+from dsql_migrator.core.converter import SchemaConverter
+from dsql_migrator.core.models import ColumnDef, SourceType, TableDef, ViewDef
+from dsql_migrator.core.query_converter import QueryConverter
+from dsql_migrator.ui.query_playground import query_column_types
+from tests.test_g25_docs import LANGS, _has
+from tests.test_v595_manual_query_converter import _section_91
+
+
+def _table(table: str, **columns: str) -> TableDef:
+    return TableDef(
+        name=f"shop.{table}",
+        columns=[ColumnDef(name=column, mysql_type=declared) for column, declared in columns.items()],
+        primary_key=["id"],
+    )
+
+
+_TABLES = [
+    _table("users", id="bigint", name="varchar(100)", points="int"),
+    _table("orders", id="bigint", user_id="bigint", qty="int", total="decimal(12,2)", wide="decimal(20,4)",
+           whole="decimal(18,0)", rate="double", coupon="varchar(32)", paid="tinyint(1)", photo="blob",
+           uid="binary(16)", at="time(3)", dur="time"),
+]
+_INTERVALS = {
+    "shop.orders": "CREATE TABLE shop.orders (id bigint, user_id bigint, qty integer, total numeric(12,2), "
+    "wide numeric(20,4), whole numeric(18,0), rate double precision, coupon varchar(32), paid boolean, photo bytea, "
+    "uid bytea, at interval, dur interval, PRIMARY KEY (id))"
+}
+
+
+def _mysql(sql: str, *, typed: bool = True, edits: "dict[str, str] | None" = None) -> "tuple[str, list[str]]":
+    types = {"column_types": query_column_types(_TABLES, edits)} if typed else {}
+    result = QueryConverter(source_type=SourceType.MYSQL, **types).convert(sql)
+    assert {w.code for w in result.warnings} <= {"MYSQL_SEMANTICS"}, result.warnings
+    return result.converted_sql, [w.message for w in result.warnings]
+
+
+# ---------------------------------------------------------------------------
+# An aggregate and no GROUP BY
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("typed", [True, False])
+@pytest.mark.parametrize(
+    ("sql", "named"),
+    [
+        ("SELECT id, COUNT(*) FROM orders WHERE id = 5", "id"),
+        ("SELECT COUNT(*) FROM orders ORDER BY id", "id"),
+        ("SELECT qty FROM orders HAVING COUNT(*) > 0", "qty"),
+        ("SELECT id FROM orders ORDER BY COUNT(*)", "id"),
+        ("SELECT MAX(o.id), UPPER(u.name) FROM orders o JOIN users u ON u.id = o.user_id", "u.name"),
+        ("SELECT IF(COUNT(*) > 0, qty, 0) FROM orders", "qty"),
+        ("SELECT o.*, COUNT(*) FROM orders o", "o.*"),
+        ("SELECT *, COUNT(*) FROM orders", "orders.*"),
+        # A window function's own columns are read after the aggregate.
+        ("SELECT COUNT(*), ROW_NUMBER() OVER (ORDER BY id) FROM orders", "id"),
+        ("SELECT x.n FROM (SELECT id, COUNT(*) AS n FROM orders) x", "id"),
+        ("INSERT INTO users (id, points) SELECT id, COUNT(*) FROM orders", "id"),
+        # The aggregate is the enclosing query's, whose column it reads.
+        ("SELECT o.id, (SELECT MAX(o.total) FROM users) FROM orders o", "o.id"),
+    ],
+)
+def test_a_column_beside_an_aggregate_with_no_group_by_is_reported(sql: str, named: str, typed: bool) -> None:
+    (note,) = _mysql(sql, typed=typed)[1]
+    assert note.startswith(f"{named} is read outside an aggregate") and "no GROUP BY" in note and "42803" in note
+    assert ("MAX() of each column" if named.endswith("*") else f"MAX({named})") in note
+
+
+@pytest.mark.parametrize("typed", [True, False])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id, COUNT(*) OVER () FROM orders",
+        "SELECT SUM(SUM(qty)) OVER () FROM orders",
+        "SELECT COUNT(*), COUNT(*) OVER () FROM orders",
+        "SELECT MAX(qty), 1, 'a', NULL, NOW() FROM orders",
+        "SELECT COUNT(*), ANY_VALUE(qty), GROUP_CONCAT(coupon ORDER BY id) FROM orders",
+        "SELECT MAX(qty) AS qty FROM orders ORDER BY qty",
+        "SELECT COUNT(*) AS n FROM orders HAVING n > 1 ORDER BY n",
+        "SELECT id, (SELECT COUNT(*) FROM users) FROM orders",
+        "SELECT o.id, (SELECT COUNT(*) + o.qty FROM users u WHERE u.id = o.user_id) FROM orders o",
+        "SELECT o.id, (SELECT COUNT(*) + qty FROM users u WHERE u.id = o.user_id) FROM orders o",
+        "SELECT id FROM orders WHERE qty = (SELECT MAX(qty) FROM orders)",
+        "SELECT id FROM orders HAVING id > 5",
+        # A window's COUNT(*) reads no table of a grouped query either.
+        "SELECT o.id, COUNT(*) OVER () FROM orders o JOIN users u ON u.id = o.user_id GROUP BY o.id",
+    ],
+)
+def test_a_query_aurora_dsql_runs_is_not_reported(sql: str, typed: bool) -> None:
+    assert _mysql(sql, typed=typed)[1] == []
+
+
+def test_a_subquerys_bare_name_of_unknown_table_is_not_guessed_at() -> None:
+    sql = "SELECT o.id, (SELECT COUNT(*) + points FROM users u WHERE u.id = o.user_id) FROM orders o"
+    assert _mysql(sql, typed=False)[1] == []
+    assert "points is read" in _mysql(sql)[1][0]
+
+
+def test_a_view_with_an_aggregate_beside_a_column_is_reported() -> None:
+    view = ViewDef(name="shop.v", definition="select `o`.`id` AS `id`,count(0) AS `n` from `shop`.`orders` `o` where (`o`.`id` = 5)")
+    converted = SchemaConverter().convert_view(view, tables=_TABLES)
+    assert any("no GROUP BY" in warning.message for warning in converted.warnings)
+
+
+# ---------------------------------------------------------------------------
+# CAST(x AS DECIMAL)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["total", "rate", "12.5", "'12.5'", "SUM(total)", "?"])
+def test_a_bare_decimal_cast_rounds_to_a_whole_number(value: str) -> None:
+    assert _mysql(f"SELECT CAST({value} AS DECIMAL) FROM orders") == (
+        f"SELECT CAST({value} AS DECIMAL(10, 0)) FROM orders", []
+    )
+
+
+def test_the_number_a_text_starts_with_is_rounded_too() -> None:
+    converted, notes = _mysql("SELECT CONVERT(coupon, DECIMAL) FROM orders")
+    assert "SUBSTRING(coupon" in converted and converted.endswith("END AS DECIMAL(10, 0)) FROM orders") and not notes
+    assert _mysql("SELECT CAST(coupon AS DECIMAL) FROM orders", typed=False)[0] == (
+        "SELECT CAST(coupon AS DECIMAL(10, 0)) FROM orders"
+    )
+
+
+@pytest.mark.parametrize("value", ["qty", "id", "whole", "12", "'12'", "COUNT(*)", "SUM(qty)", "qty * 2"])
+def test_a_whole_number_is_left_as_written(value: str) -> None:
+    # The same with and without the (10,0).
+    assert _mysql(f"SELECT CAST({value} AS DECIMAL) FROM orders") == (f"SELECT CAST({value} AS DECIMAL) FROM orders", [])
+
+
+def test_a_cast_with_its_own_precision_is_left_as_written() -> None:
+    assert _mysql("SELECT CAST(total AS DECIMAL(12, 2)) FROM orders") == (
+        "SELECT CAST(total AS DECIMAL(12, 2)) FROM orders", []
+    )
+    assert _mysql("SELECT CAST(paid AS DECIMAL) FROM orders")[0] == "SELECT CAST(CAST(paid AS INT) AS DECIMAL) FROM orders"
+
+
+def test_a_column_of_more_than_ten_whole_digits_is_reported() -> None:
+    # MySQL gives 9999999999 for a longer value; Aurora DSQL refuses it (22003).
+    converted, (note,) = _mysql("SELECT CAST(wide AS DECIMAL) FROM orders")
+    assert converted == "SELECT CAST(wide AS DECIMAL(10, 0)) FROM orders"
+    assert note.startswith("CAST(... AS DECIMAL) is DECIMAL(10,0)") and "wide can hold more than 10 digits" in note
+    assert "9999999999" in note and "22003" in note and "CAST(wide AS DECIMAL(38,0))" in note
+    # A computed column's own digits are not known.
+    assert _mysql("SELECT CAST(x.part AS DECIMAL) FROM (SELECT total / 3 AS part FROM orders) x")[1] == []
+
+
+# ---------------------------------------------------------------------------
+# A TIME column changed to interval
+# ---------------------------------------------------------------------------
+
+
+def _interval_text(value: str, pattern: str) -> str:
+    return (
+        f"CASE WHEN {value} < CAST('0' AS INTERVAL) THEN '-' || TO_CHAR(-{value}, '{pattern}') "
+        f"ELSE TO_CHAR({value}, '{pattern}') END"
+    )
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT CONCAT(at, '') FROM orders", f"SELECT {_interval_text('at', 'HH24:MI:SS.FF3')} || '' FROM orders"),
+        ("SELECT CONCAT(MAX(at), '') FROM orders",
+         f"SELECT {_interval_text('MAX(at)', 'HH24:MI:SS.FF3')} || '' FROM orders"),
+        ("SELECT JSON_ARRAY(dur) FROM orders",
+         f"SELECT JSON_BUILD_ARRAY({_interval_text('dur', 'HH24:MI:SS.US')}) FROM orders"),
+        ("SELECT CONCAT(x.at, '') FROM (SELECT at FROM orders) x",
+         f"SELECT {_interval_text('x.at', 'HH24:MI:SS.FF3')} || '' FROM (SELECT at FROM orders) AS x"),
+        ("SELECT CONCAT(x.top, '') FROM (SELECT MAX(at) AS top FROM orders) x",
+         f"SELECT {_interval_text('x.top', 'HH24:MI:SS.FF3')} || '' FROM (SELECT MAX(at) AS top FROM orders) AS x"),
+        # Aurora DSQL's own text of an interval of whole seconds is MySQL's.
+        ("SELECT CONCAT(dur, '') FROM orders", "SELECT CAST(dur AS TEXT) || '' FROM orders"),
+    ],
+)
+def test_the_text_of_an_interval_keeps_its_hours_and_its_sign(sql: str, expected: str) -> None:
+    # On a day of its own, '26:00:00' was '02:00:00'.
+    assert _mysql(sql, edits=_INTERVALS) == (expected, [])
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT CONCAT(at, '') FROM orders",
+         "SELECT TO_CHAR((CAST('2000-01-01' AS DATE) + at), 'HH24:MI:SS.FF3') || '' FROM orders"),
+        ("SELECT JSON_ARRAY(dur) FROM orders",
+         "SELECT JSON_BUILD_ARRAY(TO_CHAR((CAST('2000-01-01' AS DATE) + dur), 'HH24:MI:SS.US')) FROM orders"),
+    ],
+)
+def test_the_text_of_a_time_is_written_as_before(sql: str, expected: str) -> None:
+    assert _mysql(sql) == (expected, [])
+
+
+# ---------------------------------------------------------------------------
+# A text function over bytes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "LEFT(photo, 2)", "RIGHT(photo, 2)", "REPLACE(photo, 'a', 'b')", "REPLACE(coupon, 'a', photo)",
+        "UPPER(uid)", "LPAD(uid, 20, '0')", "REVERSE(photo)", "LEFT(COALESCE(photo, ''), 2)", "LEFT(MAX(photo), 2)",
+        "LEFT(SUBSTRING(photo FROM 1 FOR 9), 2)",
+    ],
+)
+def test_a_text_function_over_bytes_is_reported(call: str) -> None:
+    converted, (note,) = _mysql(f"SELECT {call} FROM orders")
+    assert converted == f"SELECT {call} FROM orders"
+    assert note.startswith(f"{call} reads bytes") and "42883" in note and "SUBSTRING(x FROM 1 FOR n)" in note
+
+
+@pytest.mark.parametrize(
+    "call", ["LEFT(coupon, 2)", "SUBSTRING(photo, 1, 2)", "MD5(photo)", "REPLACE(coupon, 'a', 'b')", "LENGTH(photo)"]
+)
+def test_a_function_aurora_dsql_has_is_not_reported(call: str) -> None:
+    assert _mysql(f"SELECT {call} FROM orders")[1] == []
+
+
+def test_the_text_of_decoded_bytes_is_no_bytes() -> None:
+    (note,) = _mysql("SELECT LEFT(CONVERT(photo USING utf8mb4), 2) FROM orders")[1]
+    assert "42883" not in note  # the note on bytes that are not valid text
+
+
+# ---------------------------------------------------------------------------
+# The manual
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_9_1_lists_these_statements(lang: str) -> None:
+    section = _section_91(lang)
+    for fact in (
+        "`SELECT id, COUNT(*) FROM orders WHERE id = 5`", "`CAST(x AS DECIMAL)`", "`DECIMAL(10,0)`", "`22003`",
+        "`LEFT`", "`RIGHT`", "`REPLACE`", "`42883`", "`SUBSTRING(x FROM 1 FOR n)`",
+    ):
+        assert _has(lang, section, fact), (lang, fact)

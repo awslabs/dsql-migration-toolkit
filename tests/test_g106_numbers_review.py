@@ -300,17 +300,18 @@ def test_a_tinyint1_used_as_a_number_is_its_integer() -> None:
     MAX(paid), IFNULL(paid, 0) and paid = 1 failed at CREATE VIEW (no boolean + integer,
     no sum(boolean), no boolean = integer)."""
     ddl, view = _select(
-        "(`t`.`flag` / 2) AS `h`,(`t`.`flag` + 0) AS `z`,ifnull(`t`.`flag`,0) AS `n`,sum(`t`.`flag`) AS `s`,"
-        "max(`t`.`flag`) AS `m`,avg(`t`.`flag`) AS `a`",
+        "(`t`.`flag` / 2) AS `h`,(`t`.`flag` + 0) AS `z`,ifnull(`t`.`flag`,0) AS `n`",
         where="((`t`.`flag` = 1) and (`t`.`flag` in (0,1)) and (`t`.`flag` = true))",
     )
     flag = 'CAST("t"."flag" AS INT)'
     assert f"DIV(CAST({flag} AS DECIMAL) * 1000000000, NULLIF(2, 0))" in ddl
     assert f"({flag} + 0)" in ddl and f"COALESCE({flag}, 0)" in ddl
-    assert f"SUM({flag})" in ddl and f"MAX({flag})" in ddl
-    assert f"DIV(CAST(SUM({flag}) AS DECIMAL) * 1000000000, NULLIF(COUNT({flag}), 0))" in ddl  # G112: AVG's exact form
     assert f"({flag} = 1)" in ddl and f"({flag} IN (0, 1))" in ddl
     assert '("t"."flag" = TRUE)' in ddl  # a boolean beside a boolean is one
+    assert view.warnings == []
+    ddl, view = _select("sum(`t`.`flag`) AS `s`,max(`t`.`flag`) AS `m`,avg(`t`.`flag`) AS `a`")
+    assert f"SUM({flag})" in ddl and f"MAX({flag})" in ddl
+    assert f"DIV(CAST(SUM({flag}) AS DECIMAL) * 1000000000, NULLIF(COUNT({flag}), 0))" in ddl  # G112: AVG's exact form
     assert view.warnings == []
 
 

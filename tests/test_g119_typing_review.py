@@ -235,10 +235,10 @@ def test_greatest_of_a_number_and_a_clamp_string_stays_a_number() -> None:
     compared with a number or SET n = ..., graded AUTO; 5d955cc ran it. Compared as strings
     a number and a number string below 2 order as the numbers do (checked on 8.4); beside
     '5' MySQL's string order is not the numbers' (GREATEST(10, '5') is '5'): text, as G113."""
-    ddl, notes = _select(
-        "(greatest(`t`.`n`,'0') + 1) AS `a`,sum(least(`t`.`price`,'0.5')) AS `b`", where="(greatest(`t`.`n`,'1') > 3)"
-    )
-    assert "GREATEST(\"t\".\"n\", '0') END + 1" in ddl and "LEAST(\"t\".\"price\", '0.5') END)" in ddl
+    ddl, notes = _select("sum(least(`t`.`price`,'0.5')) AS `b`")
+    assert "LEAST(\"t\".\"price\", '0.5') END)" in ddl and "AS TEXT" not in ddl and notes == []
+    ddl, notes = _select("(greatest(`t`.`n`,'0') + 1) AS `a`", where="(greatest(`t`.`n`,'1') > 3)")
+    assert "GREATEST(\"t\".\"n\", '0') END + 1" in ddl
     assert "GREATEST(\"t\".\"n\", '1') END > 3" in ddl and "AS TEXT" not in ddl and notes == []
     sql, result = _query("UPDATE t SET n = GREATEST(n, '0') WHERE id IN (1, 2)")
     assert "GREATEST(n, '0')" in sql and result.classification.value == "AUTO"

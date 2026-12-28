@@ -1059,6 +1059,10 @@ _NUMBER_OPERATIONS = tuple(cls for cls in _NUMERIC_OPERATIONS if cls not in (exp
 _TEXT_CALLS = (
     exp.DPipe, exp.Replace, exp.Left, exp.Right, exp.Pad, exp.Repeat, exp.Reverse, exp.SubstringIndex,
 )
+# The functions PostgreSQL has for text only: over a bytea they fail (42883).
+_NO_BYTES_CALLS = (
+    exp.Left, exp.Right, exp.Replace, exp.Upper, exp.Lower, exp.Pad, exp.Repeat, exp.Reverse,
+)
 # What a left-deep chain of thousands of operators (a + b + c is ((a + b) + c)) is made of:
 # the typing reads walk one in a loop, not a Python frame per operator.
 _CHAINED = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)
@@ -1357,6 +1361,27 @@ def _number_in_member_note(values: "Sequence[str]") -> str:
     )
 
 
+def _bytes_call_note(calls: "Sequence[str]") -> str:
+    """The note on ``calls`` of a function Aurora DSQL has for text only, over bytes."""
+    return (
+        f"{_listed(calls)} {'reads' if len(calls) == 1 else 'read'} bytes (a BLOB, BINARY or VARBINARY "
+        "value). Aurora DSQL has the function for text only, so the statement fails there (42883). For the "
+        "first n bytes, write SUBSTRING(x FROM 1 FOR n). If the bytes are text, decode them first: "
+        "CONVERT_FROM(x, 'UTF8'). Otherwise, do this step in the application."
+    )
+
+
+def _decimal_cast_note(names: "Sequence[str]") -> str:
+    """The note on the DECIMAL columns (``names``) of more than 10 whole digits in a CAST(... AS
+    DECIMAL)."""
+    return (
+        "CAST(... AS DECIMAL) is DECIMAL(10,0) in MySQL, and is written so. "
+        f"{_listed(names)} can hold more than 10 digits before the decimal point. For such a value, MySQL "
+        "returns 9999999999, and the statement fails on Aurora DSQL (22003). If you have such values, give "
+        f"the cast enough digits: CAST({names[0]} AS DECIMAL(38,0))."
+    )
+
+
 def _bytes_as_text_note(name: str) -> str:
     """The note on the text of ``name``, a BINARY or BLOB column Schema Conversion changed to a
     type MySQL does not have."""
@@ -1381,6 +1406,20 @@ def _ungrouped_note(names: "Sequence[str]") -> str:
         "columns of a table whose whole primary key is in the GROUP BY. Add "
         f"{'it' if one else 'them'} to the GROUP BY, which returns the same rows where each group has one "
         f"value, or write {value}."
+    )
+
+
+def _one_row_note(names: "Sequence[str]") -> str:
+    """The note on the columns (``names``) a query with an aggregate and no GROUP BY reads
+    outside an aggregate."""
+    one = len(names) == 1
+    column = next((name for name in names if not name.endswith("*")), None)
+    value = f"MAX({column})" if column is not None else "MAX() of each column you need"
+    return (
+        f"{_listed(names)} {'is' if one else 'are'} read outside an aggregate, in a query with an aggregate "
+        "and no GROUP BY, which returns one row. MySQL takes the value from one of the rows it read. Aurora "
+        f"DSQL refuses it (42803). Write {value}, which returns the same value where all those rows have one "
+        "value. In an ORDER BY, leave it out: there is one row to sort."
     )
 
 
@@ -1508,6 +1547,14 @@ def _mysql_decimal_scale(mysql_type: Optional[str]) -> Optional[int]:
         return None
     match = re.match(r"^\w+\s*\(\s*\d+\s*,\s*(\d+)\s*\)", (mysql_type or "").strip())
     return int(match.group(1)) if match else 0
+
+
+def _mysql_whole_digits(mysql_type: Optional[str]) -> int:
+    """The digits a DECIMAL(p,s) column holds before its decimal point, 0 for another type --
+    and for a precision of 38 or more, which an edited or a computed column is given."""
+    match = re.match(r"^(?:decimal|numeric|dec|fixed)\s*\(\s*(\d+)", (mysql_type or "").strip(), re.IGNORECASE)
+    precision = int(match.group(1)) if match else 38
+    return precision - (_mysql_decimal_scale(mysql_type) or 0) if precision < 38 else 0
 
 
 @functools.lru_cache(maxsize=1024)
@@ -2417,11 +2464,26 @@ def _one_group(
     return None if unknown else False
 
 
-def _ungrouped_columns(tree: exp.Expression, resolver: "Optional[_ColumnTypes]") -> "list[str]":
+def _ungrouped_columns(
+    tree: exp.Expression, resolver: "Optional[_ColumnTypes]"
+) -> "tuple[list[str], list[str]]":
     """The columns the GROUP BY queries of ``tree`` select, test in HAVING or sort by outside
-    an aggregate, of a source with no column in the GROUP BY (PostgreSQL's 42803). A source
-    with a grouped column is not judged: its whole primary key may be grouped."""
-    found: list[str] = []
+    an aggregate, of a source with no column in the GROUP BY (PostgreSQL's 42803), and those
+    of its queries that an aggregate makes one row without a GROUP BY. A source with a grouped
+    column is not judged: its whole primary key may be grouped."""
+    found: "tuple[list[str], list[str]]" = ([], [])
+
+    def holds(scope: exp.Expression, name: str) -> Optional[bool]:
+        """:func:`_source_holds`, by the resolver's columns."""
+        types = [resolver.table_types(item) if resolver is not None else None for item in _select_sources(scope)]
+        if any(columns is not None and name in columns for columns in types):
+            return True
+        return None if any(columns is None for columns in types) else False
+
+    one_row = {
+        id(_aggregated_in(node, holds)) for node in tree.find_all(exp.AggFunc, exp.Anonymous)
+        if _is_aggregate(node) and not _is_window_function(node)
+    }
 
     def own(root: exp.Expression) -> "Iterable[exp.Expression]":
         """The nodes of ``root`` without what is in a subquery or an aggregate."""
@@ -2441,7 +2503,7 @@ def _ungrouped_columns(tree: exp.Expression, resolver: "Optional[_ColumnTypes]")
 
     for select in list(tree.find_all(exp.Select)):
         group = select.args.get("group")
-        if group is None:
+        if group is None and id(select) not in one_row:
             continue
         sources = {
             id(item): (item, resolver.table_types(item) if resolver is not None else None)
@@ -2449,7 +2511,12 @@ def _ungrouped_columns(tree: exp.Expression, resolver: "Optional[_ColumnTypes]")
         }
         aliases = {p.alias.lower(): p.this for p in select.expressions if isinstance(p, exp.Alias)}
         grouped: set = set()
-        for key in group.expressions:
+        # A bare name of a table not known may be the enclosing query's, but for a derived table's.
+        holder = select.parent
+        correlated = select.find_ancestor(exp.Select, exp.Update, exp.Delete) is not None and not (
+            isinstance(holder, (exp.Subquery, exp.CTE)) and isinstance(holder.parent, (exp.From, exp.Join, exp.With))
+        )
+        for key in group.expressions if group is not None else ():
             position = _integer_literal(key)
             if position is not None and 0 < position <= len(select.expressions):
                 key = select.expressions[position - 1]
@@ -2459,16 +2526,18 @@ def _ungrouped_columns(tree: exp.Expression, resolver: "Optional[_ColumnTypes]")
         ungrouped: list[str] = []
         for clause in (*select.expressions, select.args.get("having"), select.args.get("order")):
             for node in own(clause) if clause is not None else ():
-                if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Column):
+                if isinstance(node, exp.Star) and not isinstance(node.parent, (exp.Column, exp.Count)):
                     ungrouped += [f"{item.alias_or_name}.*" for key, (item, _) in sources.items() if key not in grouped]
                 elif isinstance(node, exp.Column) and (
                     clause.arg_key == "expressions" or node.table or node.name.lower() not in aliases
                 ):
                     held = read(node, sources)
+                    if group is None and correlated and not node.table and holds(select, node.name.lower()) is None:
+                        continue
                     if held and grouped.isdisjoint(held):
                         ungrouped.append(_shown_value(node))
-        found += ungrouped
-    return list(dict.fromkeys(found))
+        found[group is None].extend(ungrouped)
+    return list(dict.fromkeys(found[0])), list(dict.fromkeys(found[1]))
 
 
 def _unselected_order(select: exp.Select) -> "list[str]":
@@ -3206,7 +3275,8 @@ def _rewrite_mysql_calls(
     Left as written, and reported: MATCH ... AGAINST; a text, or an ENUM / SET column, read as
     a number elsewhere (compared with one, in arithmetic, SUM, stored in a number column); a
     zero date an INSERT stores; a column of a table with none in the GROUP BY, outside an
-    aggregate; a SELECT DISTINCT's ORDER BY item it does not select.
+    aggregate; a column beside an aggregate with no GROUP BY; a SELECT DISTINCT's ORDER BY item
+    it does not select; LEFT, RIGHT, REPLACE ... of bytes.
     The statistics are read right by :class:`_MySqlViewDialect` (VAR_SAMP, STDDEV ...)."""
     untranslated: list[str] = []
     issues: list[str] = []
@@ -3814,13 +3884,43 @@ def _rewrite_mysql_calls(
             digits = fraction_digits(node)
             if digits or kind == "timestamp":
                 pattern = "HH24:MI:SS" if kind == "time" else "YYYY-MM-DD HH24:MI:SS"
-                if kind == "time":  # TO_CHAR reads a timestamp: on a day of its own
-                    node = exp.Paren(this=exp.Add(
-                        this=exp.Cast(this=exp.Literal.string("2000-01-01"), to=exp.DataType.build("DATE")),
-                        expression=node,
-                    ))
-                return pg_call("TO_CHAR", node, exp.Literal.string(pattern + (f".FF{digits}" if digits else "")))
+                pattern += f".FF{digits}" if digits else ""
+                return time_text(node, pattern) if kind == "time" else pg_call(
+                    "TO_CHAR", node, exp.Literal.string(pattern)
+                )
         return exp.Cast(this=node, to=exp.DataType.build("TEXT"))
+
+    def interval_valued(node: Optional[exp.Expression]) -> bool:
+        """A TIME column Schema Conversion changed to an interval, or a value chosen from one."""
+        node = node.unnest() if node is not None else None
+        if isinstance(node, exp.Column):
+            declared = column_type(node) if column_type is not None else None
+            return re.search(r"\binterval\b", declared or "") is not None
+        if isinstance(node, (exp.Min, exp.Max, exp.AnyValue)):
+            return interval_valued(node.this)
+        return any(interval_valued(value) for value in choices(node))
+
+    def time_text(node: exp.Expression, pattern: str) -> exp.Expression:
+        """A TIME as TO_CHAR writes it by ``pattern``: a time of day on a day of its own, as
+        TO_CHAR reads no time. An interval as itself, which keeps the hours past 24, and one
+        below 0 as its opposite after a '-': TO_CHAR writes the sign in every field."""
+        written_as = exp.Literal.string(pattern)
+        if not interval_valued(node):
+            return pg_call("TO_CHAR", exp.Paren(this=exp.Add(
+                this=exp.Cast(this=exp.Literal.string("2000-01-01"), to=exp.DataType.build("DATE")),
+                expression=node,
+            )), written_as)
+        zero = exp.Cast(this=exp.Literal.string("0"), to=exp.DataType.build("INTERVAL", dialect=_POSTGRES))
+        return exp.Case(
+            ifs=[exp.If(
+                this=exp.LT(this=node.copy(), expression=zero),
+                true=exp.DPipe(
+                    this=exp.Literal.string("-"),
+                    expression=pg_call("TO_CHAR", exp.Neg(this=node.copy()), written_as.copy()),
+                ),
+            )],
+            default=pg_call("TO_CHAR", node, written_as),
+        )
 
     def unpadded(node: exp.Expression) -> exp.Expression:
         """A CHAR(n) value as MySQL reads it, without its padding."""
@@ -3958,7 +4058,7 @@ def _rewrite_mysql_calls(
             return (_QuotientType if carries_quotient(node) and not stored else str)(f"decimal(65,{scale})")
         if kind in ("datetime", "timestamp", "time"):
             precision = fraction_digits(node)
-            return f"{kind}({precision})" if precision else kind
+            return (f"{kind}({precision})" if precision else kind) + (" interval" if interval_valued(node) else "")
         if kind == "integer":  # of the width Aurora DSQL computes it with
             return {"int": "int", "numeric": "bigint unsigned"}.get(bit_type(node) or "", "bigint")
         if kind is None and bit_type(node) in ("int", "bigint"):  # of a bit operator's result
@@ -4141,9 +4241,12 @@ def _rewrite_mysql_calls(
     if on_typed is not None:
         on_typed()
     unquote_json_extracts(select)
-    ungrouped = _ungrouped_columns(select, resolver) if exp.Group in present else []
-    if ungrouped:
-        issue(_ungrouped_note(ungrouped))
+    if exp.Group in present or any(map(_is_aggregate, walked)):
+        ungrouped, beside_aggregate = _ungrouped_columns(select, resolver)
+        if ungrouped:
+            issue(_ungrouped_note(ungrouped))
+        if beside_aggregate:
+            issue(_one_row_note(beside_aggregate))
     # The statement's own casts to a number, not those the rewrite writes; one of a JSON
     # value is the JSON pass's below.
     number_casts = {
@@ -4151,6 +4254,25 @@ def _rewrite_mysql_calls(
         if isinstance(node, exp.Cast) and _pg_type_kind(node.args.get("to")) in _NUMERIC_KINDS
         and not isinstance(node.this.unnest(), (exp.JSONExtract, exp.JSONExtractScalar))
     }
+    # MySQL's CAST(x AS DECIMAL) is DECIMAL(10,0): it rounds to a whole number. Aurora DSQL's keeps
+    # the fraction. A value with none is the same there.
+    wide: list[str] = []
+    for node in walked:
+        to = node.args.get("to") if isinstance(node, exp.Cast) else None
+        if not isinstance(to, exp.DataType) or to.this != exp.DataType.Type.DECIMAL or to.expressions:
+            continue
+        value = node.this.unnest()
+        if kind_of(value) == "boolean" or (scales(value) or (0, 1))[1] == 0 or (
+            isinstance(value, exp.Literal) and re.fullmatch(r"[+-]?\d{1,10}", value.name)
+        ):
+            continue
+        to.set("expressions", [exp.DataTypeParam(this=exp.Literal.number(digits)) for digits in (10, 0)])
+        wide += [
+            _shown_value(column) for column in node.find_all(exp.Column)
+            if column_type is not None and _mysql_whole_digits(column_type(column)) > 10
+        ]
+    if wide:
+        issue(_decimal_cast_note(list(dict.fromkeys(wide))))
     for join in nodes(exp.Join):
         # A JOIN without ON is MySQL's CROSS JOIN -- MySQL stores JOIN ... CROSS JOIN c as
         # ((a join b on(...)) join c), and a LATERAL join with no ON -- which sqlglot writes
@@ -5716,6 +5838,20 @@ def _rewrite_mysql_calls(
         node.set("expressions", joined(node.expressions))
     for node in nodes(exp.Concat):
         node.set("expressions", joined(node.expressions))
+
+    def bytes_value(node: Optional[exp.Expression]) -> bool:
+        """Bytes on Aurora DSQL too, also a part of them or one of the values chosen between."""
+        node = node.unnest() if node is not None else None
+        return kind_of(node) == "binary" or (
+            bytes_value(node.this) if isinstance(node, exp.Substring) else any(map(bytes_value, choices(node)))
+        )
+
+    bytes_calls = [
+        _shown_value(node) for node in nodes(*_NO_BYTES_CALLS)
+        if any(bytes_value(node.args.get(key)) for key in ("this", "expression", "replacement"))
+    ]
+    if bytes_calls:
+        issue(_bytes_call_note(list(dict.fromkeys(bytes_calls))))
     for node in nodes(
         exp.Pad, exp.Left, exp.Right, exp.Substring, exp.Replace, exp.Upper, exp.Lower, exp.Like, exp.Trim,
         exp.Reverse, exp.Repeat, exp.MD5, exp.Ascii, exp.StrPosition, exp.RegexpLike,
@@ -6091,14 +6227,7 @@ def _rewrite_mysql_calls(
         if kind in ("datetime", "timestamp"):
             return pg_call("TO_CHAR", node, exp.Literal.string("YYYY-MM-DD HH24:MI:SS.US"))
         if kind == "time":
-            return pg_call(
-                "TO_CHAR",
-                exp.Paren(this=exp.Add(
-                    this=exp.Cast(this=exp.Literal.string("2000-01-01"), to=exp.DataType.build("DATE")),
-                    expression=node,
-                )),
-                exp.Literal.string("HH24:MI:SS.US"),
-            )
+            return time_text(node, "HH24:MI:SS.US")
         if kind == "boolean":
             # MySQL writes a comparison or a condition standing in the JSON as true / false,
             # as Aurora DSQL writes a boolean; a TINYINT(1) -- a column, a derived table's

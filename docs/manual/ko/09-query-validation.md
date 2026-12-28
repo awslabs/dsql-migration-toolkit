@@ -64,8 +64,11 @@ Aurora DSQL에 맞게 고쳐 씁니다.
 | `COLLATE utf8mb4_bin`, `COLLATE utf8mb4_unicode_ci` | 뺍니다. 대소문자 무시 collation은 검토 대상입니다. | 대소문자를 무시하고 비교하거나 정렬하려면 양쪽에 `LOWER()`를 쓰세요. |
 | `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`. 검토 대상입니다. | 결과를 확인하세요. 행의 순서가 중요하면 `ORDER BY`를 추가하세요. |
 | `GROUP BY`에 없는, 조인한 테이블의 컬럼. `SELECT o.id, u.name ... GROUP BY o.id`의 `u.name`이 그 예입니다. | 검토 대상입니다. Aurora DSQL이 거부합니다(`42803`). | 그 컬럼을 `GROUP BY`에 추가하거나 `MAX(...)`로 쓰세요. |
+| `GROUP BY` 없이 집계와 함께 쓴 컬럼. `SELECT id, COUNT(*) FROM orders WHERE id = 5`의 `id`가 그 예입니다. | 검토 대상입니다. Aurora DSQL이 거부합니다(`42803`). | `MAX(id)`로 쓰세요. 그 컬럼이 `ORDER BY`에 있으면 `ORDER BY`를 빼세요. 이 쿼리는 한 행만 반환합니다. |
 | 선택하지 않은 컬럼으로 `ORDER BY`하는 `SELECT DISTINCT` | 검토 대상입니다. Aurora DSQL이 거부합니다(`42P10`). | 선택한 컬럼으로 정렬하거나 바깥 쿼리에서 정렬하세요. |
 | Evaluation 실행 후: 문자열 컬럼의 `CAST(s AS SIGNED)`, `CAST(s AS DECIMAL(10,2))` | MySQL처럼 문자열 앞부분의 숫자를 읽는 식이 됩니다. `'12abc'`는 12, `'abc'`는 0입니다. | 없음. `ENUM`이나 `SET` 컬럼의 캐스트는 검토 대상입니다. |
+| `CAST(x AS DECIMAL)` | `CAST(x AS DECIMAL(10,0))`. MySQL(`DECIMAL(10,0)`)처럼 정수로 반올림합니다. | 10자리를 넘는 값이 있는지 확인하세요. 그런 값에 MySQL은 9999999999를 반환하고, Aurora DSQL에서는 문장이 실패합니다(`22003`). |
+| Evaluation 실행 후: `BLOB`, `BINARY`, `VARBINARY` 컬럼에 쓴 `LEFT`, `RIGHT`, `REPLACE` 같은 문자열 함수 | 검토 대상입니다. Aurora DSQL의 이 함수는 문자열만 받습니다(`42883`). | 앞의 n바이트가 필요하면 `SUBSTRING(x FROM 1 FOR n)`으로 쓰세요. 바이트가 문자열이면 먼저 `CONVERT_FROM(x, 'UTF8')`로 디코딩하세요. |
 | Evaluation 실행 후: 날짜 컬럼에 쓰는 `'0000-00-00'`이나 달력에 없는 날짜 | 검토 대상입니다. Aurora DSQL이 거부합니다(`22008`). | `NULL`이나 실제 날짜를 쓰세요. [MySQL의 0 날짜와 잘못된 날짜](06-limitations.md#mysql의-0-날짜와-잘못된-날짜)를 참고하세요. |
 | `MATCH ... AGAINST` | 검토 대상입니다. Aurora DSQL에는 전문 검색이 없습니다. | 검색을 데이터베이스 밖으로 옮기세요. 예를 들어 Amazon OpenSearch Service를 쓸 수 있습니다. |
 | `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE EVENT` | 검토 대상입니다. | 루틴과 트리거는 PL/pgSQL로 다시 작성하세요. 본문에 있는 SQL 문은 여기서 하나씩 변환할 수 있습니다. |
