@@ -1437,6 +1437,9 @@ class SchemaConversionState:
         self.apply_mode: ApplyMode = ApplyMode.SKIP_IF_EXISTS
         self.replace_confirmed: bool = False
         self.job_id: Optional[str] = None
+        # The step's status, whether it was skipped, and the results before the last Apply all
+        # or Retry failed: what a refused job (SchemaApplyRefusedError) leaves. Never persisted.
+        self.before_apply: "Optional[tuple[StepStatus, bool, Optional[list[ObjectApplyResult]]]]" = None
         # The current screen's refresh callback, recorded by ``content`` on each
         # render so deferred handlers (the REPLACE confirm dialog, the bulk
         # runner shared with the sidebar) can re-render after they act, even
@@ -2220,6 +2223,13 @@ def build_schema_conversion_screen(
         (used by "Retry failed" so a retry of a subset does not erase the rest of
         the table); the default replaces the results for a full apply run.
         """
+        status = get_status(session.workflow, WorkflowStep.SCHEMA_CONVERSION)
+        if status is not StepStatus.IN_PROGRESS:
+            conv_state.before_apply = (
+                status, session.schema_conversion_skipped, conv_state.apply_results
+            )
+        # Applying converted DDL means the step is no longer "skipped".
+        session.set_schema_conversion_skipped(False)
         if not merge:
             conv_state.clear_outputs()
         session.set_workflow(
@@ -2645,8 +2655,6 @@ def build_schema_conversion_screen(
         prepared = _prepare_apply()
         if prepared is None:
             return
-        # Applying converted DDL means the step is no longer "skipped".
-        session.set_schema_conversion_skipped(False)
         applier, mode, confirmed = prepared
         if objects is None:
             inventory = _inventory()
@@ -4003,9 +4011,20 @@ def _install_poll_timer(
             return
         if mapped is StepStatus.FAILED:
             error = job_manager.get_error(job_id) or "Schema apply failed."
-            conv_state.set_error(
-                error.removeprefix(f"{SchemaApplyRefusedError.__name__}: ")
-            )
+            reason = error.removeprefix(f"{SchemaApplyRefusedError.__name__}: ")
+            if reason != error and conv_state.before_apply is not None:
+                # The target did not change, so what the step had still holds: a Done step
+                # keeps Data Migration open, where the refusal sends the user.
+                mapped, skipped, results = conv_state.before_apply
+                session.set_schema_conversion_skipped(skipped)  # type: ignore[attr-defined]
+                if results is not None:
+                    conv_state.set_apply_results(results)
+                if mapped is not StepStatus.DONE:
+                    reason += (
+                        ' To open Data Migration, choose "Skip conversion & continue to Data '
+                        'Migration" above.'
+                    )
+            conv_state.set_error(reason)
         elif mapped is StepStatus.DONE:
             # Request a one-shot target-browser refresh when the apply created at
             # least one object, so newly created objects show without the user
