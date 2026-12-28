@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional, Protocol
 
+from pydantic import ValidationError
+
 from dsql_migrator.core.activity_log import ActivityCategory, ActivityStatus, log_activity
 from dsql_migrator.core.models import MigrationJob
 from dsql_migrator.core.s3_ownership import (
@@ -74,6 +76,38 @@ class JobStore(Protocol):
         Never deletes a non-terminal (resumable/active) job. Returns the ids of
         the snapshots that were deleted so the caller can drop them from memory.
         """
+
+
+def _persisted_job(payload: str, error: Optional[str], source: str) -> Optional[PersistedJob]:
+    """The saved job in ``payload``, or ``None`` (logged) when it cannot be read; one such
+    job must neither stop the app from starting nor hide the others.
+
+    A job a later version saved (an image rolled back) is restored without the fields this
+    version does not know, as the session snapshot is: without its job, a restored session
+    has no Full Load record. Their names are logged, never their values.
+    """
+    try:
+        try:
+            job = MigrationJob.model_validate_json(payload)
+        except ValidationError as exc:
+            errors = exc.errors(include_input=False, include_url=False)
+            if any(item["type"] != "extra_forbidden" for item in errors):
+                raise
+            job = MigrationJob.model_validate_json(payload, extra="ignore")
+            unknown = {
+                ".".join(str(part) for part in item["loc"] if not isinstance(part, int))
+                for item in errors
+            }
+            _LOGGER.warning(
+                "Job snapshot %s was saved by another version of the tool; restored it "
+                "without the fields this version does not know: %s",
+                source,
+                ", ".join(sorted(unknown)),
+            )
+    except Exception:  # noqa: BLE001 - corrupt / incompatible snapshot
+        _LOGGER.warning("Ignoring unreadable job snapshot %s", source)
+        return None
+    return PersistedJob(job=job, error=error)
 
 
 def _now_iso() -> str:
@@ -167,12 +201,10 @@ class SqliteJobStore:
     def load_all(self) -> list[PersistedJob]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT payload, error FROM jobs ORDER BY updated_at"
+                "SELECT job_id, payload, error FROM jobs ORDER BY updated_at"
             ).fetchall()
-        return [
-            PersistedJob(job=MigrationJob.model_validate_json(payload), error=error)
-            for payload, error in rows
-        ]
+        loaded = (_persisted_job(payload, error, job_id) for job_id, payload, error in rows)
+        return [job for job in loaded if job is not None]
 
     def delete(self, job_id: str) -> None:
         with self._lock:
@@ -450,10 +482,13 @@ class S3JobStore:
             try:
                 obj = self._ops().get(key)
                 data = json.loads(obj["Body"].read().decode("utf-8"))
-                job = MigrationJob.model_validate_json(data["job"])
-                out.append(PersistedJob(job=job, error=data.get("error")))
-            except Exception:  # noqa: BLE001 - skip a corrupt / incompatible snapshot
+                payload, error = data["job"], data.get("error")
+            except Exception:  # noqa: BLE001 - skip one that cannot be fetched
                 _LOGGER.warning("Ignoring unreadable job snapshot %s", key)
+                continue
+            job = _persisted_job(payload, error, key)
+            if job is not None:
+                out.append(job)
         return out
 
     def delete(self, job_id: str) -> None:
