@@ -128,6 +128,21 @@ def test_a_selected_table_that_was_never_loaded_is_not_counted_by_the_retry(
     assert runs.ended() == ("run completed", "2 table(s) loaded")
 
 
+def test_a_stopped_retry_counts_only_the_selected_tables(monkeypatch) -> None:
+    runs = _Runs(monkeypatch)
+    runs.load(docs=_failed_result("docs"), plain=_loaded_result("plain"))
+
+    def _stopped_after_docs(args):
+        runs.manager.request_cancel(runs.manager.list_jobs()[-1].job_id)
+        return _loaded_result(args.table.name)
+
+    monkeypatch.setattr(engine, "_migrate_one_table_in_process", _stopped_after_docs)
+    # plain loaded, and is no longer selected.
+    runs.retry([DOCS], run_table_names=["docs"])
+    action, detail = runs.ended()
+    assert action == "run stopped" and "-- 1 of 1 table(s) loaded." in detail
+
+
 def test_a_retry_counts_only_the_rows_dropped_from_tables_that_loaded(monkeypatch) -> None:
     runs = _Runs(monkeypatch)
     runs.load(docs=_failed_result("docs", rows=20), plain=_failed_result("plain", rows=20))

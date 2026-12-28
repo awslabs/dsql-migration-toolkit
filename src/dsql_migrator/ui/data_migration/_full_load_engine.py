@@ -6112,7 +6112,12 @@ def _finalize_run(
             # a reader six weeks later does not. WARNING, not FAILURE: nothing broke and the
             # loaded tables are kept; not INFO either, because a partial target is a fact
             # someone must act on.
-            _loaded = sum(1 for c in handle.snapshot().chunks if c.status == "DONE")
+            # A retry's record also holds tables that are no longer selected.
+            _loaded = sum(
+                1
+                for c in handle.snapshot().chunks
+                if c.status == "DONE" and c.chunk_id in table_names
+            )
             log_activity(
                 ActivityCategory.FULL_LOAD,
                 "run stopped",
