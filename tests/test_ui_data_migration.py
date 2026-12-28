@@ -5526,7 +5526,20 @@ def test_fetch_cdc_status_windows_applied_ops_from_full_load_watermark() -> None
     # CDC started from a Full Load watermark ~2h ago -> the window is ~2h.
     state.set_cdc_ops_window_start(datetime.now(timezone.utc) - timedelta(hours=2))
     _fetch_cdc_status(state, ["orders"])
-    assert 7000 <= seen["kw"]["window_seconds"] <= 7400  # ~7200s, bounded [60, 14d]
+    assert 7000 <= seen["kw"]["window_seconds"] <= 7400  # ~7200s, bounded [60, 180d]
+
+    # "Since it started streaming" holds for a CDC run longer than two weeks too: the
+    # window stopped at 14 days, so the counts fell from the 15th day on.
+    day = 24 * 3600
+    state.set_cdc_ops_window_start(datetime.now(timezone.utc) - timedelta(days=30))
+    _fetch_cdc_status(state, ["orders"])
+    assert 0 <= seen["kw"]["window_seconds"] - 30 * day <= 200
+
+    # One CloudWatch request reads 500 daily series, at most 100,800 data points.
+    state.set_cdc_ops_window_start(datetime.now(timezone.utc) - timedelta(days=400))
+    _fetch_cdc_status(state, ["orders"])
+    assert seen["kw"]["window_seconds"] == 180 * day
+    assert 500 * (180 + 1) <= 100_800
 
 
 def test_fetch_cdc_status_reads_replication_lag_when_controller_exposes_reader() -> None:

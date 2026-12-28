@@ -137,6 +137,12 @@ class LagPoint(NamedTuple):
 # DATA reads are never cached (they must stay current).
 _METRIC_DIM_CACHE_TTL_SECONDS = 30
 
+# ListMetrics leaves out a metric with no data point in the past two weeks, but
+# GetMetricData still reads it. The applied-ops read asks for such a table by its own
+# name, and only this often: its counts stand still, and each metric read is billed.
+_LISTED_METRIC_SECONDS = 14 * 24 * 3600
+_IDLE_TABLE_READ_SECONDS = 3600
+
 # Initial DLQ look-back on the FIRST poll (before a cursor exists). CDC often runs
 # headless / as a resumed stream and dead-letters rows for a while BEFORE an operator
 # opens the UI and the monitor first reads the log; a 1 h look-back silently omitted
@@ -301,6 +307,8 @@ class MskConnectController:
         # (and cross-poll re-discovery) so ListMetrics is not paged every 5 s for data
         # that changes only when a new table starts emitting. See the TTL constant.
         self._dim_cache: dict[tuple[str, str], tuple[float, list[str]]] = {}
+        # {(stack, table): when applied_ops_by_table may read the idle table again}.
+        self._idle_table_due: dict[tuple[str, str], float] = {}
 
     def seed_dlq_cursor(
         self, cursor_ms: Optional[dict] = None, seen_ids: Optional[dict] = None
@@ -893,7 +901,10 @@ class MskConnectController:
         while the tool's names can be bare or qualified, so we ``ListMetrics`` to
         discover the published dimension values (UNION across the three op metrics —
         an update-only table has no ``InsertsApplied`` dimension) then match each
-        requested name to one, working in either mode.
+        requested name to one, working in either mode. When the window is longer than
+        ListMetrics looks back, a qualified name it did not list is read by that name,
+        at most once per ``_IDLE_TABLE_READ_SECONDS``: a call may leave such a table out,
+        so the caller keeps its last value.
 
         Best-effort: returns ``{}`` on any error / no datapoint; approximate under
         replay (a monitor, not the exact reconciliation, which is Validation). Uses
@@ -912,10 +923,19 @@ class MskConnectController:
                 discovered |= set(
                     self._list_metric_dimensions(client, stack, metric) or []
                 )
-            if not discovered:
-                return {}
             # 2) Map each requested table name to a published dimension value.
             by_dim = _match_metric_tables(names, sorted(discovered))
+            idle: list[str] = []
+            if window_seconds > _LISTED_METRIC_SECONDS:
+                clock = self._monotonic()
+                idle = [
+                    name
+                    for name in names
+                    if "." in name
+                    and name not in by_dim
+                    and clock >= self._idle_table_due.get((stack, name), clock)
+                ]
+                by_dim.update((name, name) for name in idle)
             if not by_dim:
                 return {}
             now = datetime.now(timezone.utc)
@@ -971,6 +991,8 @@ class MskConnectController:
                         name, {"inserts": 0, "updates": 0, "deletes": 0}
                     )
                     bucket[op_key] = int(round(sum(float(v) for v in values)))
+            for name in idle:
+                self._idle_table_due[(stack, name)] = clock + _IDLE_TABLE_READ_SECONDS
         except Exception:  # noqa: BLE001 - best-effort monitor signal only
             return {}
         return result

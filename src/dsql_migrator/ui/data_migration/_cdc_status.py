@@ -1861,6 +1861,11 @@ def cdc_dlq_log_group(stack_name: str) -> str:
     return f"/msk-connect/{stack_name}-cdc"
 
 
+# The longest span the per-table change counts cover ("since CDC started streaming"). One
+# CloudWatch request returns at most 100,800 data points: 500 metrics by day for ~200 days.
+_APPLIED_OPS_MAX_WINDOW_SECONDS = 180 * 24 * 3600
+
+
 def _dlq_read_kwargs(migration_state, now: "Optional[datetime]" = None) -> dict:
     """The first-read look-back for this session's dead-letter reads (``{}``: the default).
 
@@ -2430,7 +2435,7 @@ def _fetch_cdc_status(migration_state, tables=None):
             try:
                 _elapsed = (datetime.now(timezone.utc) - _since).total_seconds()
                 _ops_kwargs["window_seconds"] = int(
-                    max(60, min(_elapsed, 14 * 24 * 3600))
+                    max(60, min(_elapsed, _APPLIED_OPS_MAX_WINDOW_SECONDS))
                 )
             except Exception:  # noqa: BLE001 - fall back to the default window
                 _ops_kwargs = {}

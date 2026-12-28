@@ -412,6 +412,80 @@ def test_applied_ops_by_table_empty_on_error() -> None:
     assert client and _controller(client).applied_ops_by_table("stk", ["orders"]) == {}
 
 
+def test_applied_ops_by_table_reads_a_table_idle_for_two_weeks_by_its_name() -> None:
+    # ListMetrics leaves out a metric with no data point in the past two weeks. After a
+    # restart such a table showed a dash instead of the changes CDC applied to it.
+    clock = [0.0]
+
+    class _Session:
+        def __init__(self, client):
+            self._client = client
+
+        def client(self, name, **kwargs):
+            return self._client
+
+    client = _FakeClient(
+        _applied_ops_responses(
+            ["shop.busy"],
+            {
+                "shop.busy": {"inserts": [4.0], "updates": [], "deletes": []},
+                "shop.idle": {"inserts": [7.0, 2.0], "updates": [], "deletes": [1.0]},
+            },
+        )
+    )
+    controller = MskConnectController(
+        "us-east-1", session=_Session(client), monotonic=lambda: clock[0]
+    )
+
+    def _tables_read(window_days: int) -> list[str]:
+        client.calls.clear()
+        controller.applied_ops_by_table(
+            "stk", ["shop.busy", "shop.idle", "bare"], window_seconds=window_days * 86400
+        )
+        (query,) = [c[1] for c in client.calls if c[0] == "get_metric_data"]
+        return sorted(
+            {
+                q["MetricStat"]["Metric"]["Dimensions"][1]["Value"]
+                for q in query["MetricDataQueries"]
+            }
+        )
+
+    # In a window ListMetrics covers, an unlisted table has published nothing.
+    assert _tables_read(14) == ["shop.busy"]
+
+    got = controller.applied_ops_by_table(
+        "stk", ["shop.busy", "shop.idle"], window_seconds=30 * 86400
+    )
+    assert got["shop.idle"] == {"inserts": 9, "updates": 0, "deletes": 1}
+
+    # Its counts stand still, so the ~5 s poll does not pay for it again until an hour later.
+    assert _tables_read(30) == ["shop.busy"]
+    clock[0] = 3600.0
+    assert _tables_read(30) == ["shop.busy", "shop.idle"]
+
+
+def test_applied_ops_by_table_reads_idle_tables_when_nothing_is_listed() -> None:
+    client = _FakeClient(
+        _applied_ops_responses([], {"shop.idle": {"inserts": [3.0]}})
+    )
+    got = _controller(client).applied_ops_by_table(
+        "stk", ["shop.idle"], window_seconds=30 * 86400
+    )
+    assert got == {"shop.idle": {"inserts": 3, "updates": 0, "deletes": 0}}
+
+
+def test_applied_ops_by_table_retries_an_idle_table_after_a_failed_read() -> None:
+    responses = _applied_ops_responses([], {"shop.idle": {"inserts": [3.0]}})
+    client = _FakeClient(responses, raise_on="get_metric_data")
+    controller = _controller(client)
+    args = ("stk", ["shop.idle"])
+    assert controller.applied_ops_by_table(*args, window_seconds=30 * 86400) == {}
+    client._raise_on = None
+    assert controller.applied_ops_by_table(*args, window_seconds=30 * 86400) == {
+        "shop.idle": {"inserts": 3, "updates": 0, "deletes": 0}
+    }
+
+
 def test_applied_ops_by_table_no_call_without_stack_or_tables() -> None:
     client = _FakeClient({"list_metrics": {"Metrics": []}})
     assert _controller(client).applied_ops_by_table("", ["orders"]) == {}
