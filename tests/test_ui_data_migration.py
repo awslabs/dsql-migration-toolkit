@@ -10926,7 +10926,7 @@ def test_least_privilege_note_hidden_for_sm_auth() -> None:
     assert ui.texts == []
 
 
-def test_least_privilege_note_postgres_shows_role_and_publication() -> None:
+def test_least_privilege_note_postgres_gives_the_grants_the_checks_require() -> None:
     from dsql_migrator.core.models import SourceConnectionConfig, SourceType
     from dsql_migrator.ui.data_migration import _render_cdc_least_privilege_note
 
@@ -10943,10 +10943,17 @@ def test_least_privilege_note_postgres_shows_role_and_publication() -> None:
     )()
     _render_cdc_least_privilege_note(ui, session=sess)
     blob = "\n".join(ui.texts)
-    # PostgreSQL guidance: a role + WAL/publication + logical decoding -- NOT MySQL grants.
+    # PostgreSQL guidance: what the prerequisite checks read (check_replication_role,
+    # check_publication_privilege) -- NOT MySQL grants.
     assert "least-privilege" in blob.lower() or "dedicated" in blob.lower()
-    assert "CREATE ROLE debezium" in blob
-    assert "CREATE PUBLICATION" in blob
+    assert "CREATE ROLE debezium WITH LOGIN PASSWORD" in blob
+    assert "GRANT rds_replication TO debezium" in blob
+    assert "GRANT CREATE ON DATABASE <database> TO debezium" in blob
+    assert "GRANT <table_owner> TO debezium" in blob
+    # RDS and Aurora refuse the REPLICATION attribute, and the tool makes its publication.
+    assert "LOGIN REPLICATION" not in blob
+    assert "CREATE PUBLICATION" not in blob
+    assert "before the prerequisite checks and the Full Load" in blob
     assert "wal_level=logical" in blob
     assert "REPLICATION SLAVE" not in blob
     assert "CREATE USER" not in blob

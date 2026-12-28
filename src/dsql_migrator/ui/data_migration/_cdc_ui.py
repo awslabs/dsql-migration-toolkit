@@ -5760,26 +5760,35 @@ def _render_cdc_least_privilege_note(ui, *, session=None) -> None:
         if is_pg:
             ui.label(  # type: ignore[attr-defined]
                 "The username/password you connected with will be stored in AWS "
-                "Secrets Manager and used by the CDC connector. Avoid using a "
-                "superuser account: create a dedicated PostgreSQL role granted "
-                "only what Debezium needs, reconnect on the Connect step as that "
-                "role, then deploy. This limits blast radius if the secret is "
-                "ever exposed."
+                "Secrets Manager and used by the CDC connector. Avoid using an "
+                "administrator account: create a dedicated PostgreSQL role with only "
+                "what CDC needs. Do this before the prerequisite checks and the Full "
+                "Load. If you change the user later, test the source connection on the "
+                "Connect step as the new role, then run the prerequisite checks again. "
+                "Stay connected as that role: Start CDC saves the user and password you "
+                "are connected with for the connector."
             ).classes("text-xs text-gray-600")
             ui.code(  # type: ignore[attr-defined]
-                "CREATE ROLE debezium WITH LOGIN REPLICATION PASSWORD '<strong-password>';\n"
-                "GRANT USAGE ON SCHEMA public TO debezium;\n"
-                "GRANT SELECT ON ALL TABLES IN SCHEMA public TO debezium;\n"
-                "CREATE PUBLICATION dbz_publication FOR TABLE <schema>.<table>;",
+                "CREATE ROLE debezium WITH LOGIN PASSWORD '<strong-password>';\n"
+                "-- Self-managed PostgreSQL: ALTER ROLE debezium WITH REPLICATION;\n"
+                "GRANT rds_replication TO debezium;\n"
+                "GRANT CREATE ON DATABASE <database> TO debezium;\n"
+                "-- For each schema you migrate:\n"
+                "GRANT USAGE ON SCHEMA <schema> TO debezium;\n"
+                "GRANT SELECT ON ALL TABLES IN SCHEMA <schema> TO debezium;\n"
+                "-- For each role that owns a table you migrate:\n"
+                "GRANT <table_owner> TO debezium;",
                 language="sql",
             ).classes("w-full text-xs")
             ui.label(  # type: ignore[attr-defined]
-                "REPLICATION lets Debezium read the WAL; SELECT reads table data "
-                "for the initial snapshot. Debezium also needs the publication "
-                "above (CREATE PUBLICATION FOR TABLE) and logical decoding enabled "
-                "on the server: set wal_level=logical (on RDS/Aurora, set the "
-                "rds.logical_replication=1 parameter and reboot). Scope the grant "
-                "to specific schemas if your policy requires it."
+                "rds_replication lets the connector read the WAL. CREATE on the "
+                "database and membership in the role that owns the tables are for "
+                "CDC's publication: the tool or its connector creates it, so do not "
+                "create one yourself. Run the last GRANT as a role that can grant the "
+                "owner role (on PostgreSQL 16 or later, it needs the ADMIN OPTION on "
+                "it). If no role can, connect as the table owner instead. The server "
+                "also needs wal_level=logical (on RDS/Aurora, set "
+                "rds.logical_replication=1 and reboot)."
             ).classes("text-xs text-gray-500")
         else:
             ui.label(  # type: ignore[attr-defined]
@@ -5787,7 +5796,9 @@ def _render_cdc_least_privilege_note(ui, *, session=None) -> None:
                 "Secrets Manager and used by the CDC connector. Avoid using an "
                 "admin/root account: create a dedicated MySQL user granted only what "
                 "Debezium needs, reconnect on the Connect step as that user, then "
-                "deploy. This limits blast radius if the secret is ever exposed."
+                "deploy. This limits blast radius if the secret is ever exposed. "
+                "Stay connected as that user: Start CDC saves the user and password you "
+                "are connected with for the connector."
             ).classes("text-xs text-gray-600")
             ui.code(  # type: ignore[attr-defined]
                 "CREATE USER 'dsql_cdc'@'%' IDENTIFIED BY '<strong-password>';\n"
