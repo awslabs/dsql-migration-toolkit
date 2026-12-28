@@ -18,6 +18,7 @@ copies of some of these — see "Offset-seeder Lambda" under bundled artifacts b
 | Package | License |
 |---|---|
 | boto3 | Apache-2.0 |
+| certifi | MPL-2.0 |
 | nicegui | MIT |
 | psycopg[binary] | LGPL-3.0 |
 | pydantic | MIT |

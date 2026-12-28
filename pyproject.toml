@@ -9,6 +9,8 @@ license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Amazon Web Services" }]
 dependencies = [
     "boto3==1.43.28",
+    # The CA certificates an Aurora DSQL cluster's certificate is verified against.
+    "certifi==2026.10.23",
     "nicegui==3.13.0",
     "psycopg[binary]==3.3.4",
     "pydantic==2.13.4",

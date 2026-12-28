@@ -984,6 +984,7 @@ Debezium은 MSK Connect *위에서* 실행되는 오픈소스 소프트웨어입
 | `DSQL_MIGRATOR_LOG_LEVEL` | `INFO` | 시작 로그 레벨. `DEBUG`는 실패 이벤트에 stacktrace(콜 스택만) 추가. 런타임에 **Settings → Activity log**(*Log level*)에서도 변경 가능. |
 | `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT` | `false` | 활동 로그 이벤트를 stdout에도 미러링(ECS에서는 → CloudWatch, EC2 호스트에서는 → journald). 런타임에 **Settings → Activity log**(ECS에서는 *Mirror to CloudWatch Logs*, EC2 호스트에서는 *Mirror to the system journal*)에서 토글 가능. |
 | `DB_REQUIRE_TLS` | `false` | `true`면 Connect의 **Require TLS**가 켜진 상태로 시작. |
+| `SSL_CERT_FILE` | _(미설정)_ | 도구가 Aurora DSQL에 연결할 때 인증서 검증에 쓰는 CA 인증서. 기본값은 도구와 함께 설치되는 공개 CA 인증서. 네트워크의 프록시가 TLS 트래픽을 검사한다면 공개 CA 인증서와 프록시의 인증서가 함께 든 PEM 파일을 지정. 검증을 끌 수는 없음. |
 | `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-5` | AI 어시스트용 Bedrock 모델 / 추론 프로파일 id. 항상 `global.*` 프로파일 — 모든 상용 리전에서 호출 가능하며, `us.*`는 us-east-1/us-east-2/us-west-2에서만 해석됩니다. |
 | `BEDROCK_REGION` | _(미설정)_ | Amazon Bedrock 호출용 리전. |
 

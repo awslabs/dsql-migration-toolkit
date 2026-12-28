@@ -1055,6 +1055,7 @@ Validation tabs) — no redeploy; resets on restart.
 | `DSQL_MIGRATOR_LOG_LEVEL` | `INFO` | Startup log level; `DEBUG` adds a stacktrace (call stack only) to failure events. Also changeable at runtime via **Settings → Activity log** (*Log level*). |
 | `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT` | `false` | Mirror activity-log events to stdout (→ CloudWatch on ECS, → journald on the EC2 host). Also toggleable at runtime via **Settings → Activity log** (*Mirror to CloudWatch Logs* on ECS, *Mirror to the system journal* on the EC2 host). |
 | `DB_REQUIRE_TLS` | `false` | `true`: **Require TLS** starts on in Connect. |
+| `SSL_CERT_FILE` | _(unset)_ | The CA certificates that connections from the tool to Aurora DSQL are verified against. By default, the tool uses the public CA certificates installed with it. If a proxy on your network inspects TLS traffic, set this to a PEM file that holds the public CA certificates and the proxy's. The verification cannot be turned off. |
 | `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-5` | Bedrock model / inference-profile id for AI assist. Always a `global.*` profile: those are reachable from any commercial region, while a `us.*` profile only resolves from us-east-1/us-east-2/us-west-2. |
 | `BEDROCK_REGION` | _(unset)_ | Region for Amazon Bedrock calls. |
 

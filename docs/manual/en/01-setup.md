@@ -287,6 +287,11 @@ the secret named in its stack's `SourceSecretArn` parameter. To set it, deploy w
 | **Database** | Always `postgres`. You cannot change it. |
 | **Username** | `admin` by default. There is no password. |
 
+The tool verifies the certificate and host name of the cluster before it connects. If a proxy
+on your network inspects TLS traffic, the test fails with a certificate error. Set
+[`SSL_CERT_FILE`](../../../deploy/REFERENCE.md#environment-variables) to a file that includes
+the proxy's CA certificate, and restart the tool.
+
 ### How your credentials are handled
 
 The tool keeps the credentials you enter in memory, for your session only. It never writes

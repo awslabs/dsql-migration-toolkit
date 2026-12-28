@@ -609,10 +609,12 @@ You need a database user for the source and an IAM identity for Aurora DSQL.
 
 **How your data is protected**
 
-- Connections to Aurora DSQL always use TLS. Connections to the source use TLS when the source
-  offers it. To enforce it, turn on **Require TLS** on the Connect screen
-  ([§1.5](01-setup.md#source-fields)), or set `require_secure_transport` (MySQL) or
-  `rds.force_ssl` (PostgreSQL) on the source.
+- Connections to Aurora DSQL always use TLS. The tool verifies the certificate and host name of
+  the cluster before it sends the token. CDC does the same from sink plugin v61.
+- Connections to the source use TLS when the source offers it. To enforce it, turn on
+  **Require TLS** on the Connect screen ([§1.5](01-setup.md#source-fields)), or set
+  `require_secure_transport` (MySQL) or `rds.force_ssl` (PostgreSQL) on the source. The
+  certificate of the source is not verified.
 - The tool keeps credentials only in memory, never on disk or in logs, reports or saved state.
   The one exception is the CDC source secret described below.
 - Logs and reports hold primary keys and counts, not other row values. The Full Load error log
