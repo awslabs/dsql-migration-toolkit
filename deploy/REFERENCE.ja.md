@@ -398,7 +398,7 @@ Fargate では CPU とメモリを**独立に選べません**: CPU 値ごとに
 
 ```bash
 aws elbv2 describe-load-balancers \
-  --names "$(aws cloudformation describe-stack-resource \
+  --load-balancer-arns "$(aws cloudformation describe-stack-resource \
     --stack-name dsql-migration-toolkit --logical-resource-id LoadBalancer \
     --query 'StackResourceDetail.PhysicalResourceId' --output text)" \
   --query 'LoadBalancers[0].[DNSName,CanonicalHostedZoneId]' --output text
@@ -555,17 +555,17 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > より後のバージョンは、知らないフィールドだけが異なるセッションを破棄せず、その
 > フィールドを除いて復元します。
 >
-> **このバージョンより古いイメージには `-an` バケットが見えません。** 管理バケットが
+> **v0.1.589 より古いイメージには `-an` バケットが見えません。** 管理バケットが
 > `mysql-dsql-migrator-plugins-<account>-<region>-an` の ECS Fargate デプロイ（デプロイが使用する
 > バケットはアクティビティログの *S3 bucket in use* エントリが示します）では、古い
 > イメージは以前の名前 `mysql-dsql-migrator-plugins-<account>-<region>` だけを使い、
 > そのバケットを作成します: 再接続するすべてのブラウザが新しく開始し、中断された
 > Full Load の記録が見つからないため再開できず、古いイメージが保存したものは以前の
-> バケットに残りますが、このバージョンは `-an` バケットがあれば以前のバケットを読まない
+> バケットに残りますが、v0.1.589 以降は `-an` バケットがあれば以前のバケットを読まない
 > ため、再びロールフォワードした後には見えません。単一の EC2 ホストでは、古い
-> バージョンの Start CDC が以前のバケットがないため止まり、CDC インフラを削除して
+> イメージの Start CDC が以前のバケットがないため止まり、CDC インフラを削除して
 > 再デプロイするよう案内します: そうしないでください。CDC インフラを削除すると、
-> ストリームが到達した位置が失われます。代わりにこのバージョン以降を実行してください。
+> ストリームが到達した位置が失われます。代わりに v0.1.589 以降を実行してください。
 
 ## AI アシスト変換の有効化 (オプション)
 
@@ -784,7 +784,7 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 | `SourceS3Uri` | `s3` の場合必須 | `""` | リポジトリルートの `s3://…/source.tar.gz` — 一時的な「ローカルコピーを実行」パス。バケットはこのアカウントのものである必要があります: ホストのダウンロードがそれを確認します。`SourceMode=s3` は、このオブジェクト 1 つに対する `s3:GetObject` の許可をホストロールに追加します。 |
 | `MskEgressCidr` | いいえ | `0.0.0.0/0` | インプロセスシードのためにホストが MSK 9098 に到達する CIDR。デフォルトのままにするか、CDC インフラのすべてのサブネットを含む範囲（その VPC の CIDR など）に絞ります。ホスト自身のサブネットのようにそれより狭い範囲では、Start CDC が失敗することがあります。 |
 | `InstanceType` | いいえ | `t3.large` | コントロールプレーンホストのサイズ。 |
-| `StateVolumeSizeGiB` | いいえ | `20` | 保持型 EBS 状態ボリューム。大きなテーブルの Full Load でローカル CSV がスピルする場合は大きく。 |
+| `StateVolumeSizeGiB` | いいえ | `20` | 保存されたセッション、ジョブの状態、アクティビティログを置く保持型 EBS ボリューム。テーブルのデータは保存しないため、テーブルの大きさに関係なくデフォルト値で十分です。 |
 | `SourceSecretArn` | いいえ | `""` | 既存のソース資格情報シークレットを再利用する場合のみ（それ以外は UI でユーザー名/パスワードを入力）。 |
 | `EnableActivityLogCloudWatch` | いいえ | `false` | `true` にすると、アプリはアクティビティログのイベントごとに JSON 1 行を stdout にも出力し、このホストでは CloudWatch ではなく journald がそれを記録します（`journalctl -u dsql-migrator`）。**Settings → Activity log**（*Mirror to the system journal*）から実行時にも切り替えられ、再起動すると `/etc/dsql-migrator.env` にある値に戻ります（[更新がホストで変えるもの](#更新がホストで変えるもの) を参照）。 |
 | `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | いいえ | off / `global.anthropic.claude-sonnet-5` | opt-in の Bedrock AI アシスト。ホストはすべてのリージョンのすべての Anthropic モデルを呼び出せます。`BedrockModelArns` で絞れます。 |
@@ -1136,15 +1136,28 @@ AI アシストは既定でオフです。UI からオンにできます。UI �
 
 ## セキュリティに関する注記
 
-- **最小権限**: タスクロールは、`dsql:DbConnect` + `dsql:DbConnectAdmin`（クラスターに
-  スコープ限定。アプリはデフォルトで DSQL の `admin` ロールとして接続します）、読み取り
-  専用の `dsql:GetCluster` + `dsql:ListTagsForResource`（クラスターにスコープ限定。
-  概要図にクラスターの `Name` タグを表示するためだけに使用）、および
-  `secretsmanager:GetSecretValue`（ソースシークレットにスコープ限定）のみを付与します。
-  `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream` は AI アシストを有効化した場合にのみ
-  追加され、Anthropic モデル(設定した場合は `BedrockModelArns`)にスコープ限定されます。別の実行ロールが ECR の pull + ログを処理し、自動生成の
-  セッションクッキーシークレットのみを読み取って（`secretsmanager:GetSecretValue` に
-  スコープ限定）、コンテナ起動時に注入します。
+- **最小権限**: アプリはタスクロールで動作します。このロールの権限は次のとおりです。
+  - **Aurora DSQL:** `dsql:DbConnect` + `dsql:DbConnectAdmin`（アプリはデフォルトで DSQL の
+    `admin` ロールとして接続します）と、読み取り専用の `dsql:GetCluster` +
+    `dsql:ListTagsForResource`。すべて対象のクラスターにスコープ限定されます。
+  - **ソースシークレット:** `SourceSecretArn` に対する `secretsmanager:GetSecretValue`。この
+    パラメータを設定した場合にのみ付与します。
+  - **AI アシスト:** `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream`。AI アシストを
+    有効化した場合にのみ付与し、Anthropic モデル（設定した場合は `BedrockModelArns`）に
+    スコープ限定されます。
+  - **ツールの S3 バケット:** バケットの作成と、オブジェクトの一覧表示、読み取り、書き込み、削除。
+    アプリは、セッションとジョブの状態、および CDC のファイルをここに置きます。
+  - **CDC（使用しない場合も付与）:** `mysql-dsql-migrator/cdc/` 配下のソースシークレットの作成、
+    読み取り、更新、削除。アカウントの VPC ネットワーク、Amazon RDS データベース、MSK Connect
+    コネクタの参照。CloudWatch メトリクスとコネクタのログの読み取り。CDC インフラの Amazon MSK
+    クラスターへの接続（トピックの作成と、CDC の開始位置の設定のため）。CDC デプロイロールの引き受け。
+- **CDC デプロイロール**（`<スタック名>-cdc-deploy`）は、IAM ロールと VPC ネットワークを含む CDC
+  インフラを作成、更新、削除できます。スタックは常にこのロールを作成します。引き受けられるのは
+  タスクロールだけで、アプリが引き受けるのは CDC スタックの操作のときだけです。権限のほとんどは、名前が
+  `dsql-cdc-*` または `mysql-dsql-cdc-*` のリソースに限定されます。主な例外は、EC2 ネットワークの
+  権限と、MSK Connect のコネクタとプラグインを作成する権限です。
+- **実行ロール** は別のロールです。イメージを取得し、ログを書き込みます。読み取るのは、コンテナの起動時に
+  注入する自動生成のセッションクッキーシークレットだけです。
 - **自動生成のセッションクッキーシークレット**: スタックは、ブラウザセッションクッキー
   （`DSQL_MIGRATOR_STORAGE_SECRET`）に署名する `AWS::SecretsManager::Secret`（運用者の
   入力なし）を作成します。これにより再起動をまたいでブラウザセッション id が安定して保たれ
@@ -1173,8 +1186,8 @@ AI アシストは既定でオフです。UI からオンにできます。UI �
   ロールを拒否します。以前の名前はアカウント ID とリージョンから決まるため、別の AWS アカウントがその
   名前のバケットを先に作成できます: ツールはそのようなバケットを決して使用せず、代わりに `-an` バケットを
   使用します。ツールが使用できるバケットがない場合（me-south-1 または me-central-1 で別のアカウントが
-  以前の名前を持っている間、またはそれ以外のリージョンでこの ID が `-an` バケットを作成できず — この
-  バージョンより古いアプリスタックのテンプレートは以前の名前だけを許可し、SCP やアクセス許可の境界が
+  以前の名前を持っている間、またはそれ以外のリージョンでこの ID が `-an` バケットを作成できず —
+  v0.1.589 より古いアプリスタックのテンプレートは以前の名前だけを許可し、SCP やアクセス許可の境界が
   禁止することもあります — 以前の名前も使用できない場合）、Deploy CDC infrastructure と Start CDC は
   試したバケットの名前と対処方法を示すエラーで止まり、ジョブとセッションの状態は保存されません（アプリの
   すべての画面の上に、それらのバケット名を示すエラー通知が表示され、アクティビティログに記録されます）。その記録（オーバーレイ台帳、マニュアル §13.6）がないと、
@@ -1226,8 +1239,9 @@ AI アシストは既定でオフです。UI からオンにできます。UI �
   6 を参照）を有効化してください。
 - **ネットワーク**: ALB は `AllowedIngressCidr` からのみ 443 を受け付けます。タスクは
   ALB からのトラフィックのみを受け付けます。タスクの egress は、ソース DB
-  （`SourceDbPort`）、アウトバウンド 443（AWS エンドポイント）、および 5432
-  （Aurora DSQL エンドポイント）にスコープ限定されます。`internal` ALB を推奨します。
+  （`SourceDbPort`）、アウトバウンド 443（AWS エンドポイント）、5432（Aurora DSQL
+  エンドポイント）、および 9098（CDC 用の Amazon MSK。`MskEgressCidr`）にスコープ限定されます。
+  `internal` ALB を推奨します。
 - **認証情報は決して保存されません** — テンプレートやイメージに保存されません。アプリは
   ランタイムでソースシークレットを読み取り、短命な IAM トークンで DSQL に認証します。
 - **コンテナイメージの CVE (perl)。** アプリイメージの ECR スキャンは、ベースイメージの

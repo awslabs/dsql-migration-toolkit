@@ -4,7 +4,7 @@
 """Auto-select MSK Connect subnets for a VPC (read-only EC2 discovery).
 
 The CDC connectors run as MSK Connect tasks on ENIs that have NO public IP, so
-they reach Aurora DSQL (public endpoint only), Secrets Manager, STS, Glue, and
+they reach Aurora DSQL (public endpoint only), Secrets Manager, STS, and
 CloudWatch through a NAT gateway. This module inspects a VPC's subnets + route
 tables and picks the subnets that have ``0.0.0.0/0 -> nat-…`` egress, one per
 Availability Zone (MSK Serverless wants >=2 AZs). This lets the deploy form ask
@@ -289,8 +289,8 @@ def select_connector_subnets(
     else:
         reason = (
             f"No NAT-gateway-routed subnets found in VPC '{vpc_id}'. The "
-            "connectors need NAT egress to reach DSQL, Secrets Manager, STS, "
-            "Glue and CloudWatch. Add a NAT gateway (in >=2 AZs), or — if you use "
+            "connectors need NAT egress to reach DSQL, Secrets Manager, STS "
+            "and CloudWatch. Add a NAT gateway (in >=2 AZs), or — if you use "
             "a Transit Gateway or VPC peering for egress — enter subnet ids "
             "manually."
         )

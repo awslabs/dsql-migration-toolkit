@@ -401,7 +401,7 @@ Create a Route 53 **alias A record** for `AppDomainName` targeting the ALB
 
 ```bash
 aws elbv2 describe-load-balancers \
-  --names "$(aws cloudformation describe-stack-resource \
+  --load-balancer-arns "$(aws cloudformation describe-stack-resource \
     --stack-name dsql-migration-toolkit --logical-resource-id LoadBalancer \
     --query 'StackResourceDetail.PhysicalResourceId' --output text)" \
   --query 'LoadBalancers[0].[DNSName,CanonicalHostedZoneId]' --output text
@@ -557,17 +557,17 @@ this account?* in the security notes below.
 > it, so re-run Evaluation and Schema Conversion there. Versions after v0.1.574 keep a
 > session whose only difference is fields they do not know, and restore it without them.
 >
-> **An image older than this version does not see the `-an` bucket.** On an ECS Fargate
+> **An image older than v0.1.589 does not see the `-an` bucket.** On an ECS Fargate
 > deployment whose managed bucket is `mysql-dsql-migrator-plugins-<account>-<region>-an`
 > (the activity log's *S3 bucket in use* entry names the bucket a deployment uses), an
 > older image uses only the earlier name, `mysql-dsql-migrator-plugins-<account>-<region>`,
 > and creates that bucket: every reconnecting browser starts fresh, an interrupted Full Load's
 > record is not found, so it cannot be resumed, and what the older image saves stays in
-> the earlier bucket, which this version does not read once the `-an` bucket exists, so it
-> is not seen after you roll forward again. On the single EC2 host, an older version's
-> Start CDC stops because the earlier bucket does not exist and tells you to delete the
+> the earlier bucket, which v0.1.589 and later do not read once the `-an` bucket exists, so it
+> is not seen after you roll forward again. On the single EC2 host, the
+> older image's Start CDC stops because the earlier bucket does not exist and tells you to delete the
 > CDC infrastructure and deploy it again: do not, because deleting the CDC infrastructure
-> loses the position the stream has reached; run this version or a later one instead.
+> loses the position the stream has reached; run v0.1.589 or later instead.
 
 ## Enable AI-assisted conversion (optional)
 
@@ -788,7 +788,7 @@ not own these, so deleting it leaves them behind:
 | `SourceS3Uri` | if `s3` | `""` | `s3://…/source.tar.gz` of the repo root — the temporary "run my local copy" path. The bucket must be this account's: the host's download asserts it. `SourceMode=s3` adds to the host role a grant of `s3:GetObject` on this one object. |
 | `MskEgressCidr` | no | `0.0.0.0/0` | CIDR the host may reach MSK on 9098 for the in-process seed. Leave the default, or narrow it to a range that covers every subnet of the CDC infrastructure, such as the CIDR of its VPC. With a narrower range, such as the host's own subnet, Start CDC can fail. |
 | `InstanceType` | no | `t3.large` | Control-plane host size. |
-| `StateVolumeSizeGiB` | no | `20` | Retained EBS state volume; size up for a large-table Full Load's local CSV spillover. |
+| `StateVolumeSizeGiB` | no | `20` | Retained EBS volume for the saved sessions, job state and activity log. It does not hold table data, so the default is enough whatever the size of the tables. |
 | `SourceSecretArn` | no | `""` | Only to reuse an existing source-creds secret (else enter username/password in the UI). |
 | `EnableActivityLogCloudWatch` | no | `false` | `true`: the app mirrors each activity-log event to stdout as a JSON line, which journald captures on this host (`journalctl -u dsql-migrator`), not CloudWatch. **Settings → Activity log** (*Mirror to the system journal*) also switches it at runtime; a restart returns it to the value in `/etc/dsql-migrator.env` (see [What an update changes](#what-an-update-changes-on-the-host)). |
 | `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | no | off / `global.anthropic.claude-sonnet-5` | Opt-in Bedrock AI assist. The host may call any Anthropic model in any Region; `BedrockModelArns` narrows that. |
@@ -1146,17 +1146,28 @@ Full background on the tuning knobs: manual
 
 ## Security notes
 
-- **Least privilege**: the task role grants only `dsql:DbConnect` +
-  `dsql:DbConnectAdmin` (scoped to the cluster; the app connects as the DSQL
-  `admin` role by default), the read-only `dsql:GetCluster` +
-  `dsql:ListTagsForResource` (scoped to the cluster; used only to show the
-  cluster's `Name` tag on the overview diagram), and
-  `secretsmanager:GetSecretValue` (scoped to the
-  source secret); `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream` are
-  added only when AI assist is enabled and are scoped to Anthropic models (or to
-  `BedrockModelArns` when set). A separate execution role handles
-  ECR pull + logs and reads only the auto-generated session-cookie secret
-  (scoped `secretsmanager:GetSecretValue`) to inject it at container start.
+- **Least privilege**: the app runs with the task role, which grants the following.
+  - **Aurora DSQL:** `dsql:DbConnect` + `dsql:DbConnectAdmin` (the app connects as the DSQL
+    `admin` role by default), and the read-only `dsql:GetCluster` + `dsql:ListTagsForResource`.
+    All are scoped to your cluster.
+  - **The source secret:** `secretsmanager:GetSecretValue` on `SourceSecretArn`, only when you
+    set it.
+  - **AI assist:** `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream`, only when AI
+    assist is enabled. They are scoped to Anthropic models (or to `BedrockModelArns` when set).
+  - **The tool's S3 bucket:** create the bucket, and list, read, write and delete its objects.
+    The app keeps the session and job state there, and the CDC files.
+  - **CDC, whether or not you use it:** create, read, update and delete the source secrets under
+    `mysql-dsql-migrator/cdc/`; describe the account's VPC networking, Amazon RDS databases and MSK
+    Connect connectors; read CloudWatch metrics and the connectors' logs; connect to the Amazon MSK
+    clusters of the CDC infrastructure, to create topics and to set where CDC starts; and assume
+    the CDC deploy role.
+- **The CDC deploy role** (`<stack name>-cdc-deploy`) can create, update and delete the CDC
+  infrastructure, including IAM roles and VPC networking. The stack always creates it. Only the
+  task role can assume it, and the app does so only for operations on the CDC stack. Most of its
+  permissions are limited to resources named `dsql-cdc-*` or `mysql-dsql-cdc-*`. The main
+  exceptions are EC2 networking, and creating MSK Connect connectors and plugins.
+- **The execution role** is separate. It pulls the image, writes the logs, and reads only the
+  auto-generated session-cookie secret, to inject it at container start.
 - **Auto-generated session-cookie secret**: the stack creates an
   `AWS::SecretsManager::Secret` (no operator input) that signs the browser
   session cookie (`DSQL_MIGRATOR_STORAGE_SECRET`), so the browser session id stays
@@ -1191,7 +1202,7 @@ Full background on the tuning knobs: manual
   bucket by that name first: the tool never uses such a bucket, and uses the `-an` bucket
   instead. If the tool has no bucket it can use (in me-south-1 or me-central-1 while
   another account holds the earlier name, or elsewhere when this identity may not create
-  the `-an` bucket — an app stack template older than this version grants only the earlier
+  the `-an` bucket — an app stack template older than v0.1.589 grants only the earlier
   name, and an SCP or a permissions boundary can forbid it — and the earlier name is not
   usable either), Deploy CDC infrastructure and Start CDC stop with an error that names
   the buckets it tried and what to do, and the job and session state are not saved (an
@@ -1247,8 +1258,8 @@ Full background on the tuning knobs: manual
   copy.
 - **Network**: the ALB accepts 443 only from `AllowedIngressCidr`; the task
   accepts traffic only from the ALB; task egress is scoped to the source DB
-  (`SourceDbPort`), outbound 443 (AWS endpoints), and 5432 (the Aurora DSQL
-  endpoint). Prefer an `internal` ALB.
+  (`SourceDbPort`), outbound 443 (AWS endpoints), 5432 (the Aurora DSQL
+  endpoint), and 9098 (Amazon MSK, for CDC; `MskEgressCidr`). Prefer an `internal` ALB.
 - **Credentials are never stored** in the template or image; the app reads the
   source secret at runtime and authenticates to DSQL with short-lived IAM
   tokens.

@@ -90,6 +90,7 @@ You need an Aurora DSQL cluster, which the tool does not create for you. See
 | `dsql:GetCluster` | Showing the cluster's name, and deploying the CDC infrastructure |
 | `secretsmanager:GetSecretValue` | Reading the source user name and password from AWS Secrets Manager (optional) |
 | `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` | AI assist (optional). It needs both. |
+| The CDC permissions listed in [FAQ Q29](11-customer-faq.md#f-cut-over-rollback--operations) | Deploying, starting and deleting the CDC infrastructure. Only a migration with CDC needs them. |
 
 ### To run the tool on AWS
 

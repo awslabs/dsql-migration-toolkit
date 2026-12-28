@@ -6,7 +6,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >
   Optional streaming CDC data plane (cdc-stack) for the MySQL/PostgreSQL -> Aurora DSQL
   migration tool. Provisions an MSK Serverless
-  cluster (IAM auth), a Glue Schema Registry, two MSK Connect custom plugins
+  cluster (IAM auth), two MSK Connect custom plugins
   (Debezium MySQL/PostgreSQL source + our custom DSQL sink), two MSK Connect connectors,
   and a least-privilege connector execution role. Runtime is managed MSK Connect
   (no EKS/compute cluster); scale via MSK partitions, MSK Connect MCU/worker
@@ -669,8 +669,8 @@ Parameters:
     Type: String
     Default: ""
     Description: >
-      Region for IAM token generation (sink) and Glue converters. Defaults to
-      the stack region when left empty.
+      Region for IAM token generation (sink). Defaults to the stack region when
+      left empty.
 
   # --- CDC start offset (drives the offset seeder) ----------------------------
   # The coordinates Start CDC offers the offset seeder: the binlog file:position plus
@@ -1086,7 +1086,7 @@ Resources:
         Fn::GetAtt: [ConnectorSecurityGroup, GroupId]
       Description: Egress to MSK brokers (IAM/TLS) within the security group.
 
-  # NOTE: the 443 HTTPS egress rule (Secrets Manager, Glue, CloudWatch, the DSQL IAM
+  # NOTE: the 443 HTTPS egress rule (Secrets Manager, CloudWatch, the DSQL IAM
   # token signer, STS -- and the offset-seeder's CloudFormation response) is INLINE on
   # ConnectorSecurityGroup, not a standalone resource here. A standalone
   # AWS::EC2::SecurityGroupEgress is deleted in parallel with the custom-resource
@@ -1150,7 +1150,7 @@ Resources:
   # --- Owned private networking (created only when ConnectorSubnetIds is empty) -
   # The stack creates its own 2 private subnets + a NAT gateway + a private route
   # table inside the customer's VPC, giving the connectors egress to DSQL / Secrets
-  # Manager / STS / Glue / CloudWatch WITHOUT touching the customer's existing route
+  # Manager / STS / CloudWatch WITHOUT touching the customer's existing route
   # tables. All deleted automatically when the stack is deleted. The tool computes
   # NatPublicSubnetId (an existing IGW-routed subnet) + the two free /24 CIDRs/AZs.
   ConnectorEip:

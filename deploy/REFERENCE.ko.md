@@ -375,7 +375,7 @@ Fargate는 CPU와 메모리를 **독립적으로 못 고릅니다**: CPU 값마�
 
 ```bash
 aws elbv2 describe-load-balancers \
-  --names "$(aws cloudformation describe-stack-resource \
+  --load-balancer-arns "$(aws cloudformation describe-stack-resource \
     --stack-name dsql-migration-toolkit --logical-resource-id LoadBalancer \
     --query 'StackResourceDetail.PhysicalResourceId' --output text)" \
   --query 'LoadBalancers[0].[DNSName,CanonicalHostedZoneId]' --output text
@@ -513,15 +513,15 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > 거기서 Evaluation과 Schema Conversion을 다시 실행하세요. v0.1.574보다 새로운 버전은 모르는 필드만
 > 다른 세션을 버리지 않고, 그 필드를 뺀 채 복원합니다.
 >
-> **이 버전보다 오래된 이미지는 `-an` 버킷을 보지 못합니다.** 관리형 버킷이
+> **v0.1.589보다 오래된 이미지는 `-an` 버킷을 보지 못합니다.** 관리형 버킷이
 > `mysql-dsql-migrator-plugins-<account>-<region>-an`인 ECS Fargate 배포(배포가 쓰는 버킷은 활동 로그의
 > *S3 bucket in use* 항목이 알려 줍니다)에서 오래된 이미지는 이전 이름
 > `mysql-dsql-migrator-plugins-<account>-<region>`만 쓰고 그 버킷을 만듭니다: 재연결하는 모든
 > 브라우저가 새로 시작하고, 중단된 Full Load의 기록을 찾지 못해 재개할 수 없으며, 오래된 이미지가
-> 저장한 것은 이전 버킷에 남는데, 이 버전은 `-an` 버킷이 있으면 이전 버킷을 읽지 않으므로 다시
-> 롤포워드한 뒤에는 보이지 않습니다. 단일 EC2 호스트에서는 오래된 버전의 Start CDC가 이전 버킷이 없어
+> 저장한 것은 이전 버킷에 남는데, v0.1.589 이후 버전은 `-an` 버킷이 있으면 이전 버킷을 읽지 않으므로 다시
+> 롤포워드한 뒤에는 보이지 않습니다. 단일 EC2 호스트에서는 오래된 이미지의 Start CDC가 이전 버킷이 없어
 > 멈추고 CDC 인프라를 삭제한 뒤 다시 배포하라고 안내합니다: 그렇게 하지 마세요. CDC 인프라를 삭제하면
-> 스트림이 도달한 위치를 잃습니다. 대신 이 버전이나 그 이후 버전을 실행하세요.
+> 스트림이 도달한 위치를 잃습니다. 대신 v0.1.589 이상을 실행하세요.
 
 ## AI 어시스트 변환 활성화 (Optional)
 
@@ -725,7 +725,7 @@ CDC 인프라를 배포한 앱이 이미 없을 때만 이 절차를 쓰세요. 
 | `SourceS3Uri` | `s3`면 필수 | `""` | 저장소 루트의 `s3://…/source.tar.gz` — 임시 "내 로컬 복사본 실행" 경로. 버킷은 이 계정의 것이어야 합니다: 호스트의 다운로드가 그것을 확인합니다. `SourceMode=s3`는 호스트 역할에 이 객체 하나에 대한 `s3:GetObject` 권한을 추가합니다. |
 | `MskEgressCidr` | 아니오 | `0.0.0.0/0` | 인프로세스 시드를 위해 호스트가 MSK 9098에 도달할 CIDR. 기본값 그대로 두거나, CDC 인프라의 모든 서브넷을 포함하는 범위(예: 그 VPC의 CIDR)로 좁히세요. 호스트의 서브넷처럼 더 좁은 범위를 쓰면 Start CDC가 실패할 수 있습니다. |
 | `InstanceType` | 아니오 | `t3.large` | 컨트롤 플레인 호스트 크기. |
-| `StateVolumeSizeGiB` | 아니오 | `20` | 보존형 EBS 상태 볼륨; 대형 테이블 Full Load의 로컬 CSV 스필오버는 크게. |
+| `StateVolumeSizeGiB` | 아니오 | `20` | 저장된 세션, 작업 상태, 활동 로그를 두는 보존형 EBS 볼륨. 테이블 데이터는 저장하지 않으므로 테이블 크기와 관계없이 기본값이면 충분합니다. |
 | `SourceSecretArn` | 아니오 | `""` | 기존 소스 자격증명 시크릿 재사용 시에만(그 외에는 UI에서 사용자/비밀번호 입력). |
 | `EnableActivityLogCloudWatch` | 아니오 | `false` | `true`면 앱이 활동 로그 이벤트마다 JSON 한 줄을 stdout으로도 내보내고, 이 호스트에서는 CloudWatch가 아니라 journald가 이를 수집(`journalctl -u dsql-migrator`). **Settings → Activity log**(*Mirror to the system journal*)에서 런타임에도 전환할 수 있고, 재시작하면 `/etc/dsql-migrator.env`에 있는 값으로 돌아감([업데이트가 호스트에서 바꾸는 것](#업데이트가-호스트에서-바꾸는-것) 참고). |
 | `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | 아니오 | off / `global.anthropic.claude-sonnet-5` | opt-in Bedrock AI 어시스트. 호스트는 모든 리전의 모든 Anthropic 모델을 호출할 수 있으며, `BedrockModelArns`로 좁힐 수 있습니다. |
@@ -1066,12 +1066,25 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
 
 ## 보안 노트
 
-- **최소 권한**: task role은 `dsql:DbConnect` + `dsql:DbConnectAdmin`(클러스터 범위; 앱은 기본적으로
-  DSQL `admin` 역할로 연결), 읽기 전용 `dsql:GetCluster` + `dsql:ListTagsForResource`(클러스터
-  범위; 개요 다이어그램에 클러스터의 `Name` 태그를 표시하는 데만 사용), `secretsmanager:GetSecretValue`
-  (소스 시크릿 범위)만 부여; `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream`은 AI 어시스트를 켤 때만
-  추가되며 Anthropic 모델로(설정했다면 `BedrockModelArns`로) 범위 제한됨. 별도의 execution role이 ECR pull + 로그를 처리하고 컨테이너 시작 시 주입할 자동 생성
-  세션 쿠키 시크릿만 읽음(범위 제한된 `secretsmanager:GetSecretValue`).
+- **최소 권한**: 앱은 task role로 실행됩니다. 이 역할의 권한은 다음과 같습니다.
+  - **Aurora DSQL:** `dsql:DbConnect` + `dsql:DbConnectAdmin`(앱은 기본적으로 DSQL `admin` 역할로
+    연결합니다)과 읽기 전용 `dsql:GetCluster` + `dsql:ListTagsForResource`. 모두 대상 클러스터로 제한됩니다.
+  - **소스 시크릿:** `SourceSecretArn`에 대한 `secretsmanager:GetSecretValue`. 이 파라미터를 설정했을 때만
+    부여합니다.
+  - **AI 어시스트:** `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream`. AI 어시스트를 켰을 때만
+    부여하며, Anthropic 모델로(설정했다면 `BedrockModelArns`로) 제한됩니다.
+  - **툴의 S3 버킷:** 버킷을 만들고, 객체를 나열하고 읽고 쓰고 삭제합니다. 앱은 세션과 작업 상태, CDC 파일을
+    여기에 둡니다.
+  - **CDC(사용하지 않아도 부여됨):** `mysql-dsql-migrator/cdc/` 아래 소스 시크릿의 생성·읽기·업데이트·삭제,
+    계정의 VPC 네트워크와 Amazon RDS 데이터베이스와 MSK Connect 커넥터 조회, CloudWatch 지표와 커넥터 로그
+    읽기, CDC 인프라의 Amazon MSK 클러스터에 연결해 토픽을 만들고 CDC 시작 위치를 설정하는 것, 그리고 CDC
+    배포 역할 맡기.
+- **CDC 배포 역할**(`<스택 이름>-cdc-deploy`)은 IAM 역할과 VPC 네트워크를 포함한 CDC 인프라를 만들고
+  업데이트하고 삭제할 수 있습니다. 스택은 이 역할을 항상 만듭니다. task role만 이 역할을 맡을 수 있고, 앱은 CDC
+  스택을 다루는 작업에만 맡습니다. 권한은 대부분 이름이 `dsql-cdc-*`나 `mysql-dsql-cdc-*`인 리소스로
+  제한됩니다. 주요 예외는 EC2 네트워크 권한과 MSK Connect 커넥터·플러그인 생성 권한입니다.
+- **execution role**은 별도의 역할입니다. 이미지를 받고 로그를 쓰며, 컨테이너를 시작할 때 주입할 자동 생성 세션
+  쿠키 시크릿만 읽습니다.
 - **자동 생성 세션 쿠키 시크릿**: 스택이 브라우저 세션 쿠키(`DSQL_MIGRATOR_STORAGE_SECRET`)를 서명하는
   `AWS::SecretsManager::Secret`(운영자 입력 없음)을 생성해, 재시작 간에도 브라우저 세션 id가 안정적으로
   유지됨 — 아래의 durable 스냅샷을 찾는 키. 쿠키만 서명 — DB/사용자 자격증명 아님 — 하고 템플릿에 평문으로 절대 없음.
@@ -1094,7 +1107,7 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
   계정에 있는 어느 이름의 버킷에도 S3가 역할을 거부함. 이전 이름은 계정 ID와 리전으로 정해지므로 다른
   AWS 계정이 그 이름의 버킷을 먼저 만들 수 있음: 툴은 그런 버킷을 절대 사용하지 않고, 대신 `-an` 버킷을
   씀. 툴이 쓸 수 있는 버킷이 없으면(me-south-1이나 me-central-1에서 다른 계정이 이전 이름을 가지고 있는
-  동안, 또는 그 밖의 리전에서 이 자격증명이 `-an` 버킷을 만들 수 없고 — 이 버전보다 오래된 앱 스택
+  동안, 또는 그 밖의 리전에서 이 자격증명이 `-an` 버킷을 만들 수 없고 — v0.1.589보다 오래된 앱 스택
   템플릿은 이전 이름만 허용하며, SCP나 권한 경계가 막을 수도 있음 — 이전 이름도 쓸 수 없을 때), Deploy
   CDC infrastructure와 Start CDC는 시도한 버킷의 이름과 조치 방법을 담은 오류로 멈추고, 작업·세션 상태는
   저장되지 않음(앱의 모든 화면 위에 그 버킷 이름을 담은 오류 알림이 표시되고, 활동 로그에 기록됨).
@@ -1136,7 +1149,7 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
   CloudWatch 미러(**검증** 섹션)를 켜기.
 - **네트워크**: ALB는 `AllowedIngressCidr`로부터만 443 수락; 태스크는 ALB로부터만 트래픽 수락;
   태스크 egress는 소스 DB(`SourceDbPort`), 아웃바운드 443(AWS 엔드포인트), 5432(Aurora DSQL
-  엔드포인트)로 범위 제한. `internal` ALB 선호.
+  엔드포인트), 9098(CDC용 Amazon MSK; `MskEgressCidr`)로 범위 제한. `internal` ALB 선호.
 - **자격증명은 절대 저장 안 됨** — 템플릿이나 이미지에. 앱이 런타임에 소스 시크릿을 읽고 단기 IAM
   토큰으로 DSQL에 인증.
 - **컨테이너 이미지 CVE (perl).** 앱 이미지를 ECR 스캔하면 base 이미지의 `perl 5.40.1-6`에 대해

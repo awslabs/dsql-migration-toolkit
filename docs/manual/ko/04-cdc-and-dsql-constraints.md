@@ -64,6 +64,9 @@ CDC에서 컬럼을 빼려면 [13.8 CDC 캡처 목록](13-excluding-tables-and-c
 
 - **PostgreSQL:** 도구가 논리 복제 슬롯을 만들고, 마이그레이션하는 테이블만 담은 publication을 만듭니다.
   CDC 인프라를 삭제할 때 둘 다 삭제합니다.
+- **PostgreSQL의 일부 경우:** 재키잉된 테이블에 `REPLICA IDENTITY FULL`을 설정합니다. Full Load 뒤에
+  선택한 테이블을 추가하는 경우처럼, 도구가 만든 publication을 수정하기도 합니다. `REPLICA IDENTITY` 설정은
+  CDC 인프라를 삭제한 뒤에도 남습니다.
 - **`gtid_mode=ON`이 아닌 MySQL:** Full load + CDC 실행이 시작 지점을 기록한 직후 `FLUSH BINARY LOGS`를
   한 번 실행합니다([§3.5](03-full-load.md#35-워터마크--full-load와-cdc를-잇는-시작-지점)).
 

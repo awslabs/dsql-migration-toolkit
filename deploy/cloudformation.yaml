@@ -2042,7 +2042,7 @@ Outputs:
   CdcDeployRoleArn:
     Description: >-
       Privileged role the app assumes for cdc-stack CloudFormation operations
-      (CFN/MSK/KafkaConnect/Glue/IAM-create). These privileges are intentionally
+      (CFN/MSK/KafkaConnect/IAM-create). These privileges are intentionally
       not on the task role.
     Value:
       Fn::GetAtt: [CdcDeployRole, Arn]

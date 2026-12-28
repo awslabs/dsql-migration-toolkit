@@ -738,21 +738,21 @@ def test_faq_q31_teardown_names_the_default_cdc_stack_and_how_to_remove_the_buck
 _ROLLBACK_NOTE = {
     "en": (
         "**Rolling back to an older image can cost you saved sessions.**",
-        "**An image older than this version does not see the `-an` bucket.**",
+        "**An image older than v0.1.589 does not see the `-an` bucket.**",
         "do not, because deleting the CDC infrastructure loses the position the stream has "
-        "reached; run this version or a later one instead.",
+        "reached; run v0.1.589 or later instead.",
     ),
     "ko": (
         "**이전 이미지로 롤백하면 저장된 세션을 잃을 수 있습니다.**",
-        "**이 버전보다 오래된 이미지는 `-an` 버킷을 보지 못합니다.**",
-        "그렇게 하지 마세요. CDC 인프라를 삭제하면 스트림이 도달한 위치를 잃습니다. 대신 이 버전이나 "
-        "그 이후 버전을 실행하세요.",
+        "**v0.1.589보다 오래된 이미지는 `-an` 버킷을 보지 못합니다.**",
+        "그렇게 하지 마세요. CDC 인프라를 삭제하면 스트림이 도달한 위치를 잃습니다. 대신 "
+        "v0.1.589 이상을 실행하세요.",
     ),
     "ja": (
         "**古いイメージにロールバックすると、保存されたセッションを失うことがあります。**",
-        "**このバージョンより古いイメージには `-an` バケットが見えません。**",
+        "**v0.1.589 より古いイメージには `-an` バケットが見えません。**",
         "そうしないでください。CDC インフラを削除すると、ストリームが到達した位置が失われます。"
-        "代わりにこのバージョン以降を実行してください。",
+        "代わりに v0.1.589 以降を実行してください。",
     ),
 }
 

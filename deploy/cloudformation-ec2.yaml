@@ -91,7 +91,7 @@ Metadata:
       InstanceType:
         default: "Instance type  [Optional, default t3.large]"
       StateVolumeSizeGiB:
-        default: "State volume size (GiB)  [Optional, default 20] — size up for large-table Full Load local CSV spillover"
+        default: "State volume size (GiB)  [Optional, default 20] — saved sessions, job state and activity log; no table data"
       KeyName:
         default: "SSH key  [Optional] — leave empty; SSM Session Manager is the primary access path"
       LatestAl2023Ami:
@@ -302,8 +302,9 @@ Parameters:
     Default: 20
     MinValue: 8
     Description: >
-      Size of the retained EBS state volume (job/session SQLite + activity log).
-      Size up for a large-table Full Load whose local CSV spillover is staged here.
+      Size of the retained EBS volume for the saved sessions, job state and activity
+      log. It does not hold table data, so the default is enough whatever the size of
+      the tables.
 
   MskEgressCidr:
     Type: String
@@ -1566,8 +1567,8 @@ Resources:
             systemctl daemon-reload
             systemctl enable --now dsql-migrator.service
 
-  # Durable state volume: job/session SQLite + activity log + Full Load CSV
-  # spillover. Retain on BOTH delete and replace so the migration's state survives
+  # Durable state volume: job/session SQLite + activity log (no table data).
+  # Retain on BOTH delete and replace so the migration's state survives
   # an instance replacement -- the integrity guarantee that makes the single-host
   # failure model acceptable (recreate the instance; re-attach; resume). Deleting
   # the stack keeps this volume too (delete it manually once the migration is done).
@@ -1613,7 +1614,7 @@ Outputs:
   CdcDeployRoleArn:
     Description: >-
       Privileged role the app assumes for cdc-stack CloudFormation operations
-      (CFN/MSK/KafkaConnect/Glue/IAM-create). These privileges are intentionally
+      (CFN/MSK/KafkaConnect/IAM-create). These privileges are intentionally
       not on the host role.
     Value:
       Fn::GetAtt: [CdcDeployRole, Arn]
