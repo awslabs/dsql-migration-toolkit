@@ -219,7 +219,7 @@ def build_cdc_teardown_hooks(
             getattr(migration_state, "cdc_stack_phase_status", None)
         )
         if would_show_failed and _cdc_teardown_stack_confirmed_gone(migration_state):
-            migration_state.set_cdc_stack_phase("absent", status=None)
+            _note_stack_gone(migration_state)
             if state == "failed":
                 state = None
         # Self-heal a stuck RUNNING banner: if the delete job hangs AFTER the stack is
@@ -238,7 +238,7 @@ def build_cdc_teardown_hooks(
             if (_now - _last) >= 30.0:
                 migration_state._cdc_teardown_gone_check_monotonic = _now
                 if _cdc_teardown_stack_confirmed_gone(migration_state):
-                    migration_state.set_cdc_stack_phase("absent", status=None)
+                    _note_stack_gone(migration_state)
                     # Not while the job still has the slot or the secret to clean up. If
                     # it hangs there, the stall watchdog fails it.
                     if not _tracked_cleanup_open(migration_state):
@@ -325,6 +325,13 @@ def build_cdc_teardown_hooks(
         migration_state.clear_cdc_teardown()
         return _cdc_cleanup_open(migration_state)
 
+    def _note_stack_gone(migration_state) -> None:
+        """The tracked stack does not exist any more, whoever deleted it."""
+        migration_state.set_cdc_stack_phase("absent", status=None)
+        record = migration_state.cdc_cleanup_records.get(migration_state.cdc_teardown_stack)
+        if record is not None:
+            migration_state.note_cdc_cleanup(record, "submitted", True)
+
     def _stack_cleanup_open(migration_state, stack: Optional[str]) -> bool:
         """Whether a delete of ``stack`` still has something to clean up."""
         from dsql_migrator.ui.data_migration._cdc_cleanup import cleanup_is_open
@@ -378,6 +385,7 @@ def build_cdc_teardown_hooks(
                     "state": "unfinished",
                     "stack": stack,
                     "slot_only": bool(record.get("slot_only")),
+                    "submitted": bool(record.get("submitted")),
                     "left": cleanup_left(record),
                     "can_finish": cleanup_can_finish(record),
                     "connect_first": slot_is_left(record)
@@ -387,7 +395,7 @@ def build_cdc_teardown_hooks(
             migration_state.forget_cdc_cleanup(stack)
             if finishing:
                 migration_state.set_cdc_teardown_done(
-                    kind="cleanup",
+                    kind="in_use" if record.get("in_use") else "cleanup",
                     stacks=[
                         f"replication slot {cleanup_slot_names(record)[0]}"
                         if record.get("slot_only")
@@ -636,7 +644,7 @@ def build_cdc_teardown_hooks(
             },
             submitted_at=earlier.get("submitted_at"),
         )
-        record.update(slot_only=True, created_at_lsn=found["lsn"])
+        record.update(slot_only=True, submitted=True, created_at_lsn=found["lsn"])
         _submit_cleanup(
             migration_state, record, _session_source_credentials(session)
         )
@@ -975,6 +983,8 @@ def build_cdc_teardown_hooks(
         from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
 
         left = cleanup_left(record)
+        if not record.get("submitted"):
+            left.insert(0, "its delete did not start, so nothing was deleted.")
         if left:
             _log_cdc_event(
                 "CDC cleanup dismissed",

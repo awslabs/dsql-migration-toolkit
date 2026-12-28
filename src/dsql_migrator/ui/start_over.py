@@ -494,6 +494,11 @@ def _open_start_over_dialog(
 
 _TEARDOWN_BANNER_POLL_SECONDS = 10.0
 
+_DELETE_IT = (
+    "To delete it, choose Delete CDC infrastructure on the CDC step again, or use Start over "
+    "(at the bottom of the sidebar)."
+)
+
 
 def _cdc_teardown_banner_copy(
     info: "Optional[dict]",
@@ -501,8 +506,9 @@ def _cdc_teardown_banner_copy(
     """Map CDC-lifecycle banner info to ``(tone, header, body)``, or ``None`` when
     nothing is in flight. Pure/side-effect-free so the copy is unit-testable
     independent of the render+poll wrapper. ``info`` is ``{"state":
-    "running"|"failed"|"unfinished"|"done", "kind": "stop"|"delete"|"infra"|"cleanup",
-    "stack": <name>}``; ``unfinished`` adds ``left`` (one text per thing left).
+    "running"|"failed"|"unfinished"|"done", "kind": "stop"|"delete"|"infra"|"cleanup"|
+    "in_use", "stack": <name>}``; ``unfinished`` adds ``left`` (one text per thing left) and
+    ``submitted`` (False: the delete never started, so nothing is left).
     """
     if not info:
         return None
@@ -516,6 +522,13 @@ def _cdc_teardown_banner_copy(
     if state == "done":
         stacks = [s for s in (info.get("stacks") or []) if s] or [stack]
         listed = ", ".join(stacks)
+        if kind == "in_use":
+            return (
+                "info",
+                "There is no CDC cleanup to finish",
+                f"The cdc-stack {listed} exists and uses its replication slot and its secret, "
+                f"so nothing was changed. {_DELETE_IT}",
+            )
         if kind == "cleanup":
             return (
                 "success",
@@ -538,6 +551,26 @@ def _cdc_teardown_banner_copy(
             "stream from where streaming left off (gapless only while the CDC topics still "
             "retain what the sink had not applied); a new Full Load start point on it needs "
             "Delete CDC infrastructure and deploy it again first.",
+        )
+    if state == "unfinished" and not info.get("submitted", True):
+        lines = [
+            f"The delete of '{stack}' did not start, so the stack is as it was and MSK / NAT "
+            f"keep billing. {_DELETE_IT}"
+        ]
+        if info.get("can_finish"):
+            lines.append(
+                "If you have deleted the stack in the AWS console since, "
+                + (
+                    "connect to its source again on the Connect screen, then "
+                    if info.get("connect_first")
+                    else ""
+                )
+                + "choose Finish cleanup: it cleans up what the stack did not own."
+            )
+        return (
+            "warning",
+            "The CDC infrastructure was not deleted — action needed",
+            "\n".join([" ".join(lines), *(f"- {item}" for item in info.get("left") or [])]),
         )
     if state == "unfinished":
         lines = [

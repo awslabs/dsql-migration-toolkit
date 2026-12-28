@@ -1583,6 +1583,11 @@ class DataMigrationState:
                 record["slot"] = record["captured"].get("EngineType") == "postgres"
             elif step == "retained":
                 record["retained"] = list(value)  # type: ignore[call-overload]
+            elif step == "submitted":
+                record["submitted"] = True
+            elif step == "in_use":
+                # A stack of this name is whole: its slot and its secret are no leftovers.
+                record.update(slot=False, secret=False, in_use=value)
             elif value:
                 record[step] = False
                 if step == "slot" and here:

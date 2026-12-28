@@ -38,11 +38,14 @@ def new_cleanup_record(
     captured: Optional[dict] = None,
     submitted_at: Optional[str] = None,
     slot_reused: bool = False,
+    submitted: bool = False,
 ) -> dict:
     """The record of a delete that is about to be submitted. JSON-safe.
 
     ``slot_reused``: a Full Load has created the slot again since the delete was first
-    submitted (``DataMigrationState.reuse_cdc_slot``), so it is no leftover."""
+    submitted (``DataMigrationState.reuse_cdc_slot``), so it is no leftover.
+    ``submitted``: CloudFormation accepted a delete of this stack, or the stack is gone. Until
+    then the stack is whole and uses its slot and secret."""
     captured = dict(captured or {})
     return {
         "stack": stack,
@@ -52,6 +55,7 @@ def new_cleanup_record(
         "source": list(source) if source is not None else None,
         "require_tls": require_tls,
         "submitted_at": submitted_at or datetime.now(timezone.utc).isoformat(),
+        "submitted": submitted,
         "captured": captured,
         "slot": captured.get("EngineType") == "postgres",
         "slot_reused": slot_reused,
@@ -98,6 +102,7 @@ def set_aside_slot(record: dict, host: str) -> None:
             "PgPublicationName": publication,
         },
         secret=False,
+        submitted=True,
         by_hand=True,
     )
 
@@ -126,17 +131,19 @@ def cleanup_can_finish(record: dict) -> bool:
 
 
 def cleanup_left(record: dict) -> "list[str]":
-    """One entry per thing left: what it is, what it costs, how to remove it by hand."""
+    """One entry per thing left: what it is, what it costs, how to remove it by hand. Of a
+    stack whose delete never started, the slot and the secret are in use, not left."""
     left = []
     slot, publication = cleanup_slot_names(record)
-    if not record.get("captured") and not record.get("slot_reused"):
+    submitted = record.get("submitted")
+    if submitted and not record.get("captured") and not record.get("slot_reused"):
         # Gone before anything was read from it: which source it had is not known.
         left.append(
             f"If '{record['stack']}' read a PostgreSQL source, the replication slot "
             f"'{slot}' may still be there and keep holding WAL. To drop it, run on that "
             "source: " + cdc_pg_slot.manual_drop_sql(slot, publication)
         )
-    if slot_is_left(record):
+    if submitted and slot_is_left(record):
         host = (record.get("captured") or {}).get("SourceDbHostname")
         left.append(
             f"The replication slot '{slot}' and its publication may still be on the "
@@ -144,7 +151,7 @@ def cleanup_left(record: dict) -> "list[str]":
             "which can fill the source's disk. To drop them yourself, run on the source: "
             + cdc_pg_slot.manual_drop_sql(slot, publication)
         )
-    if record.get("secret"):
+    if submitted and record.get("secret"):
         left.append(
             f"The secret '{cdc_source_secret_name(record['stack'])}' may still be in AWS "
             "Secrets Manager with the source user name and password. Delete it there if no "

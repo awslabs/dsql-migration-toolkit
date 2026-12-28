@@ -163,6 +163,7 @@ def _run(deployer, **kwargs):
     residue: list[str] = []
     steps: list[tuple] = []
     handle = _Handle()
+    kwargs.setdefault("on_step", lambda name, value: steps.append((name, value)))
     kwargs.setdefault("source_credentials", ("app_user", "pw"))
     kwargs.setdefault("region", "us-east-1")
     run_cdc_delete(
@@ -174,7 +175,6 @@ def _run(deployer, **kwargs):
         delete_timeout_seconds=5.0,
         poll_interval_seconds=0.0,
         on_residue=residue.append,
-        on_step=lambda name, value: steps.append((name, value)),
         **kwargs,
     )
     return handle, logs, residue, steps
@@ -190,8 +190,23 @@ def test_a_delete_reports_what_a_later_clean_up_needs(monkeypatch, secret_delete
     _handle, _logs, residue, steps = _run(deployer)
     # First, before the delete is submitted: afterwards the stack may be gone.
     assert steps[0] == ("captured", PG_PARAMS)
-    assert steps[1:] == [("slot", True), ("secret", True)]
+    assert steps[1:] == [("submitted", True), ("slot", True), ("secret", True)]
     assert residue == []
+
+
+@pytest.mark.parametrize("status", ["UPDATE_IN_PROGRESS", "UPDATE_COMPLETE"])
+def test_a_delete_that_was_refused_is_not_reported_as_submitted(status) -> None:
+    class _Refuses(_Deployer):
+        def delete_stack(self, _stack, *, retain=()):
+            raise CdcDeployError("DeleteStack failed: AccessDenied")
+
+    steps: list = []
+    with pytest.raises(CdcDeployError):
+        _run(
+            _Refuses(CdcStackDiscovery(status, dict(PG_PARAMS), True)),
+            on_step=lambda name, value: steps.append((name, value)),
+        )
+    assert steps == [("captured", PG_PARAMS)]
 
 
 def test_the_clean_up_runs_for_a_stack_deleted_outside_the_app(
@@ -208,7 +223,7 @@ def test_the_clean_up_runs_for_a_stack_deleted_outside_the_app(
     assert f'DROP PUBLICATION IF EXISTS "{PUB}"' in source.writes
     # A secret written after the FIRST delete was submitted belongs to a newer deployment.
     assert [c["not_modified_since"] for c in secret_deletes] == [SUBMITTED]
-    assert steps == [("slot", True), ("secret", True)]
+    assert steps == [("submitted", True), ("slot", True), ("secret", True)]
     assert residue == []
     assert {c.status for c in handle.job.chunks} == {"DONE"}
 
@@ -223,7 +238,7 @@ def test_the_mysql_clean_up_removes_the_secret_only(monkeypatch, secret_deletes)
         captured={"EngineType": "mysql", "SourceDbHostname": "db.example.com"},
         submitted_at=SUBMITTED,
     )
-    assert steps == [("secret", True)]
+    assert steps == [("submitted", True), ("secret", True)]
     assert len(secret_deletes) == 1
 
 
@@ -244,7 +259,7 @@ def test_a_slot_that_may_be_another_migrations_is_left_alone(
         _Deployer(None), captured=dict(PG_PARAMS), submitted_at=SUBMITTED
     )
     assert source.writes == []
-    assert steps == [("slot", False)]
+    assert steps == [("submitted", True), ("slot", False)]
     assert secret_deletes == []  # these credentials are what can still drop the slot
     line = next(m for m in logs if m.startswith("WARNING"))
     assert why in line and "If no other migration uses it" in line
@@ -267,7 +282,7 @@ def test_a_slot_no_stack_streamed_from_is_dropped_only_where_the_load_created_it
         created_at_lsn=LSN,
         cleanup_source_secret=False,
     )
-    assert steps == [("slot", dropped)]
+    assert steps == [("submitted", True), ("slot", dropped)]
     assert bool(source.writes) is dropped
     assert secret_deletes == []
 
@@ -302,19 +317,28 @@ def test_a_slot_a_newer_full_load_created_is_kept(
     assert any(SLOT in line and "newer Full Load" in line for line in logs)
 
 
+@pytest.mark.parametrize("status, only, in_use", [
+    ("CREATE_COMPLETE", ("DELETE_IN_PROGRESS", "DELETE_FAILED"), True),
+    ("UPDATE_ROLLBACK_FAILED", ("DELETE_IN_PROGRESS", "DELETE_FAILED"), True),
+    # A slot no stack ever used, and a stack of that name that is going away.
+    ("DELETE_FAILED", (), False),
+])
 def test_the_clean_up_never_touches_a_stack_that_exists_again(
-    monkeypatch, secret_deletes
+    monkeypatch, secret_deletes, status, only, in_use
 ) -> None:
     source = _Source()
     _source(monkeypatch, source)
-    deployer = _Deployer(CdcStackDiscovery("CREATE_COMPLETE", dict(PG_PARAMS), True))
-    with pytest.raises(CdcDeployError, match="exists \\('CREATE_COMPLETE'\\)"):
+    deployer = _Deployer(CdcStackDiscovery(status, dict(PG_PARAMS), True))
+    steps: list = []
+    with pytest.raises(CdcDeployError, match=f"exists \\('{status}'\\)"):
         _run(
             deployer,
             captured=dict(PG_PARAMS),
             submitted_at=SUBMITTED,
-            only_statuses=("DELETE_IN_PROGRESS", "DELETE_FAILED"),
+            only_statuses=only,
+            on_step=lambda name, value: steps.append((name, value)),
         )
+    assert steps == ([("in_use", status)] if in_use else [])
     assert deployer.deletes == []
     assert source.writes == [] and secret_deletes == []
 
@@ -327,7 +351,7 @@ def test_a_secret_that_could_not_be_deleted_is_reported(monkeypatch) -> None:
     _handle, _logs, residue, steps = _run(
         _Deployer(None), captured={"EngineType": "mysql"}, submitted_at=SUBMITTED
     )
-    assert steps == [("secret", False)]
+    assert steps == [("submitted", True), ("secret", False)]
     assert secrets.cdc_source_secret_name(STACK) in residue[0]
 
 

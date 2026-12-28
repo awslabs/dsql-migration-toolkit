@@ -11646,6 +11646,7 @@ def submit_cdc_teardown(
                 captured=_earlier.get("captured")
                 or _probed_cleanup_params(migration_state, stack_name),
                 submitted_at=_earlier.get("submitted_at"),
+                submitted=bool(_earlier.get("submitted")),
                 slot_reused=slot_reused,
             )
 

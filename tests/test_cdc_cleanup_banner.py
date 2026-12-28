@@ -19,6 +19,7 @@ import dsql_migrator.core.introspector as introspector
 import dsql_migrator.ui.data_migration._cdc_log as cdc_log
 from dsql_migrator.core import cdc_pg_slot
 from dsql_migrator.core.cdc import CDC_DEFAULT_STACK_NAME
+from dsql_migrator.core.cdc_stack_deployer import CdcStackDiscovery
 from dsql_migrator.core.models import (
     SourceConnectionConfig,
     SourceType,
@@ -74,15 +75,19 @@ class _Deployer:
 def rig(monkeypatch):
     """The hooks of a PostgreSQL session whose cdc-stack exists, and a scripted delete.
 
-    ``rig.steps``: what the next delete reports before ``rig.fails`` makes it raise."""
+    ``rig.steps``: what the next delete reports before ``rig.fails`` makes it raise. It
+    also says that CloudFormation accepted the delete, unless ``rig.refused``."""
     rig = _hooks(monkeypatch)
     rig.deployer = _Deployer()
     rig.steps, rig.fails, rig.runs, rig.events = [], None, [], []
+    rig.refused = False
 
     def _delete(_handle, **kwargs):
         rig.runs.append(kwargs)
         for step in rig.steps:
             kwargs["on_step"](*step)
+        if not rig.refused:
+            kwargs["on_step"]("submitted", True)
         if rig.fails:
             raise dep.CdcDeployError(rig.fails)
 
@@ -279,6 +284,128 @@ def test_the_page_a_delete_ends_on_says_whether_something_is_left(
     _cdc_ui._render_cdc_deploy_live(_Page(), rig.state, rig.jm, lambda: None)
     assert notices[0]["tone"] == ("success" if slot_dropped else "warning")
     assert ("not finished" in notices[0]["header"]) is not slot_dropped
+
+
+# --- a delete that CloudFormation never accepted ---------------------------------------
+
+
+class _Refuses(_Deployer):
+    """A whole stack: it is busy, or its delete is denied."""
+
+    def __init__(self, status) -> None:
+        super().__init__(CdcStackDiscovery(
+            status, {**PG_PARAMS, "MskBootstrapServers": "b:9098"}, not status.endswith("_PROGRESS")
+        ))
+
+    def delete_stack(self, _name, **_k):
+        raise dep.CdcDeployError("DeleteStack failed: AccessDenied: cloudformation:DeleteStack")
+
+
+class _LiveHandle:
+    cancelled = False
+
+    def update(self, _change) -> None:
+        pass
+
+    def heartbeat(self) -> None:
+        pass
+
+
+def _restart(rig) -> None:
+    """The snapshot keeps the clean-up records, not the marker of the failed delete."""
+    import json
+
+    records = json.loads(json.dumps(rig.state.cdc_cleanup_records))
+    rig.state.clear_cdc_teardown()
+    rig.state.cdc_cleanup_records, rig.state._cdc_cleanup_tracked = {}, False
+    rig.state.restore_cdc_cleanup(records)
+
+
+@pytest.fixture
+def refused(rig, monkeypatch):
+    """The rig with the real ``run_cdc_delete``; ``rig.run_real(job)`` runs a job of it."""
+    monkeypatch.setattr(dep, "run_cdc_delete", _REAL_DELETE)
+    errors: dict = {}
+    rig.jm.get_error = errors.get
+
+    def _run_real(job):
+        try:
+            rig.jm.works[job](_LiveHandle())
+            rig.jm.status[job] = "DONE"
+        except dep.CdcDeployError as exc:
+            rig.jm.status[job], errors[job] = "FAILED", str(exc)
+
+    rig.run_real = _run_real
+    return rig
+
+
+NOT_DELETED = "The CDC infrastructure was not deleted"
+
+
+@pytest.mark.parametrize("status", ["UPDATE_IN_PROGRESS", "UPDATE_COMPLETE"])
+def test_a_refused_delete_never_advises_to_drop_what_the_stack_uses(refused, status) -> None:
+    refused.deployer = _Refuses(status)
+    refused.run_real(refused.start_delete())
+    assert refused.hooks.cdc_teardown_banner()["state"] == "failed"
+
+    _restart(refused)
+    refused.deployer = _Refuses("UPDATE_COMPLETE")
+    text = _text(refused.hooks.cdc_teardown_banner())
+    assert NOT_DELETED in text and "did not start" in text
+    assert "Delete CDC infrastructure" in text and "keep billing" in text
+    assert "pg_drop_replication_slot" not in text and SECRET not in text
+
+    # Finish cleanup finds the stack whole: there is nothing to finish.
+    refused.hooks.cdc_teardown_retry()
+    refused.run_real(list(refused.jm.works)[-1])
+    assert refused.hooks.cdc_teardown_banner() is None
+    assert refused.state.cdc_cleanup_records == {}
+    text = _text({**refused.hooks.cdc_teardown_done(), "state": "done"})
+    assert "nothing was changed" in text and "Delete CDC infrastructure" in text
+    assert "finished" not in text
+
+
+@pytest.mark.parametrize("when", ["before a restart", "after a restart"])
+def test_dismissing_a_refused_delete_logs_no_statement_to_run(refused, when) -> None:
+    refused.deployer = _Refuses("UPDATE_COMPLETE")
+    refused.run_real(refused.start_delete())
+    if when == "after a restart":
+        _restart(refused)
+    refused.hooks.cdc_teardown_banner()
+    refused.events.clear()
+    refused.hooks.cdc_teardown_dismiss()
+    ((action, _status, detail),) = refused.events
+    assert action == "CDC cleanup dismissed" and "did not start" in detail
+    assert "pg_drop_replication_slot" not in detail and SECRET not in detail
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_refused_delete_can_be_finished_after_the_console_deleted_the_stack(
+    refused, restart
+) -> None:
+    refused.deployer = _Refuses("UPDATE_COMPLETE")
+    refused.run_real(refused.start_delete())
+    if restart:
+        _restart(refused)
+        info = refused.hooks.cdc_teardown_banner()
+        assert info["can_finish"] and "in the AWS console" in _text(info)
+        return
+    refused.deployer = _Deployer(None)
+    text = _text(refused.hooks.cdc_teardown_banner())
+    assert DROP_SQL in text and SECRET in text and NOT_DELETED not in text
+
+
+def test_a_second_delete_that_is_refused_keeps_what_the_first_one_left(rig) -> None:
+    job = rig.start_delete()
+    rig.deployer.stack = SimpleNamespace(stack_status="DELETE_FAILED")
+    rig.run(job, ("captured", PG_PARAMS), fails="DELETE_FAILED")
+    assert rig.hooks.cdc_teardown_banner()["state"] == "failed"
+    rig.hooks.cdc_teardown_retry()
+    rig.refused = True
+    rig.run(list(rig.jm.works)[-1], ("captured", PG_PARAMS), fails="AccessDenied")
+    _restart(rig)
+    text = _text(rig.hooks.cdc_teardown_banner())
+    assert DROP_SQL in text and NOT_DELETED not in text
 
 
 def test_a_mysql_stack_deleted_in_the_console_leaves_the_secret(rig) -> None:

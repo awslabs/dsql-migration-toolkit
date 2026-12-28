@@ -2089,9 +2089,11 @@ def _delete_existing_stack(
     stack_name: str,
     timeout: float,
     interval: float,
+    on_submitted: Callable[[], None],
 ) -> list[dict]:
     """Delete a stack that exists and wait until it is gone (steps 1-3 of
-    :func:`run_cdc_delete`); return the resources it had to leave in the account."""
+    :func:`run_cdc_delete`); return the resources it had to leave in the account.
+    ``on_submitted``: CloudFormation accepted the delete."""
     # A stack mid-operation cannot be cleanly deleted yet. If a delete is ALREADY
     # underway (DELETE_IN_PROGRESS) just wait for it -- re-submitting is wasteful
     # and CloudFormation ignores it. For any OTHER in-flight operation (a
@@ -2125,6 +2127,7 @@ def _delete_existing_stack(
     else:
         deployer.delete_stack(stack_name)
         driver.log("Stack deletion submitted.")
+    on_submitted()
     driver.stage("submit_delete", "DONE")
 
     # 3. wait for the stack to disappear
@@ -2184,11 +2187,14 @@ def run_cdc_delete(
     a DELETE_FAILED, or this app restarted mid-delete), with the slot and the secret still
     to clean up. ``on_step`` therefore tells the caller, as it happens, what a later run
     needs: ``("captured", {...})`` (:data:`_CLEANUP_PARAMS`, no credentials), then
-    ``("slot", done)``, ``("secret", done)`` and ``("retained", [...])`` (resources left in
-    the account with no stack). The later run passes ``captured`` and ``submitted_at`` (when
-    the first delete was submitted: a secret written after it is a newer deployment's) back,
-    and they are used when the stack turns out to be gone. ``only_statuses`` makes it that
-    clean-up: a stack of this name in any other status (deployed again, say) is not touched.
+    ``("submitted", True)`` (CloudFormation accepted the delete, or the stack is gone; before
+    it nothing is deleted), ``("slot", done)``, ``("secret", done)`` and ``("retained",
+    [...])`` (resources left in the account with no stack). The later run passes ``captured``
+    and ``submitted_at`` (when the first delete was submitted: a secret written after it is a
+    newer deployment's) back, and they are used when the stack turns out to be gone.
+    ``only_statuses`` makes it that clean-up: a stack of this name in any other status
+    (deployed again, say) is not touched, and ``("in_use", status)`` says that it is not one
+    that is going away.
     ``created_at_lsn``: the Full Load's start point, for a slot no stack ever streamed from.
     ``drop_slot`` is asked when the stack is gone, just before the drop: ``False`` when a
     Full Load has created the slot again since, and its CDC needs it.
@@ -2237,6 +2243,8 @@ def run_cdc_delete(
         driver.stage("discover_stack", "IN_PROGRESS")
         driver.log(f"Discovering cdc-stack '{stack_name}'…")
         existing = deployer.describe_stack_or_none(stack_name)
+        if existing is None:
+            _step("submitted", True)
         if existing is None and not captured:
             driver.log("Stack does not exist — nothing to delete.")
             # The stack is gone, so its parameters (engine, source host, secret) can no
@@ -2262,6 +2270,8 @@ def run_cdc_delete(
             driver.stage("submit_delete", "DONE")
         else:
             if only_statuses is not None and existing.stack_status not in only_statuses:
+                if not existing.stack_status.startswith("DELETE_"):
+                    _step("in_use", existing.stack_status)
                 raise CdcDeployError(
                     f"cdc-stack '{stack_name}' exists ('{existing.stack_status}'), so "
                     "nothing was changed: its replication slot and secret may be in use."
@@ -2277,6 +2287,7 @@ def run_cdc_delete(
             retained = _delete_existing_stack(
                 driver, deployer, existing, stack_name=stack_name,
                 timeout=delete_timeout_seconds, interval=poll_interval_seconds,
+                on_submitted=lambda: _step("submitted", True),
             )
             if driver.cancelled:
                 return
