@@ -1149,6 +1149,14 @@ _DATE_KEY_OIDS = (DATE_OID, TIMESTAMP_OID, TIMESTAMPTZ_OID)
 # accepts several spellings of one uuid (upper case, no hyphens), so the text is parsed.
 _UUID_OID = 2950
 
+# text, varchar and char keys, by the same type report. A number, date or binary key whose
+# target type was changed to one of them is stored as the text Aurora DSQL's cast gives it
+# (_key_text), and read back as that text.
+_CHARACTER_OIDS = (25, 1043, _BPCHAR_OID)
+
+# undefined_function: here, a comparison whose two types have no operator (text = smallint).
+_UNDEFINED_FUNCTION_SQLSTATE = "42883"
+
 
 def _key_parameter(value: object) -> object:
     """A key value as the SELECT-filter binds it: a whole ``Decimal`` as an ``int``.
@@ -1165,11 +1173,32 @@ def _key_parameter(value: object) -> object:
     return value
 
 
+def _key_text(value: object) -> object:
+    """The text Aurora DSQL stores for a key value loaded into a text, varchar or char column:
+    what its cast from the type psycopg binds the value as gives. The sink's
+    ``DebeziumTypeConverter.keyText`` gives the same for a change. A value whose text is not
+    certain (a float) is returned as it is."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, uuid.UUID)):
+        return str(value)
+    if isinstance(value, Decimal):
+        return format(value, "f")  # never an exponent, and the scale is kept, as numeric's
+    if isinstance(value, (datetime, time_of_day)) and value.tzinfo is None:
+        text = value.isoformat(" ") if isinstance(value, datetime) else value.isoformat()
+        return text.rstrip("0") if value.microsecond else text
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "\\x" + bytes(value).hex()
+    return value
+
+
 def _normalize_key(values: tuple, description: object) -> tuple:
     """Make a key tuple comparable across the wire's padding rules (see :data:`_BPCHAR_OID`)
     and the text and native forms of the network types (see :data:`_INET_OID`), of a time
-    (see :data:`_TIME_TEXT_RE`), of a date or timestamp (see :data:`_DATE_KEY_OIDS`) and of
-    a uuid (see :data:`_UUID_OID`)."""
+    (see :data:`_TIME_TEXT_RE`), of a date or timestamp (see :data:`_DATE_KEY_OIDS`), of
+    a uuid (see :data:`_UUID_OID`) and of a key held as text (see :data:`_CHARACTER_OIDS`)."""
     columns = tuple(description or ())
     if not columns or len(columns) != len(values):
         return values
@@ -1181,8 +1210,11 @@ def _normalize_key(values: tuple, description: object) -> tuple:
 
 def _normalize_key_value(value: object, type_code: object) -> object:
     """One key value as :func:`_normalize_key` compares it, by the SELECT's type report."""
-    if type_code == _BPCHAR_OID:
-        return value.rstrip(" ") if isinstance(value, str) else value
+    if type_code in _CHARACTER_OIDS:
+        value = _key_text(value)
+        if type_code == _BPCHAR_OID and isinstance(value, str):
+            return value.rstrip(" ")
+        return value
     if type_code in (_INET_OID, _CIDR_OID) and value is not None:
         parse = ipaddress.ip_interface if type_code == _INET_OID else ipaddress.ip_network
         try:
@@ -1209,7 +1241,8 @@ def _normalize_key_value(value: object, type_code: object) -> object:
 def _key_type_mismatch(
     work: "_BatchWork", description: object, batch: "set[tuple]", existing: "set[tuple]"
 ) -> str:
-    """The error for present rows whose keys compare equal to no key of the batch.
+    """The error for present rows whose keys compare equal to no key of the batch, or whose
+    keys Aurora DSQL cannot compare with the batch's at all (``description`` None).
 
     The SELECT was filtered by exactly the batch's keys, so this is never a concurrent
     insert: the key column's Aurora DSQL type reads back as a value :func:`_normalize_key`
@@ -1222,7 +1255,7 @@ def _key_type_mismatch(
             continue
         type_code = getattr(columns[position], "type_code", None) if columns else None
         info = psycopg.adapters.types.get(type_code) if type_code is not None else None
-        named.append(f"'{name}' ({info.name if info is not None else 'unknown type'})")
+        named.append(f"'{name}' ({info.name})" if info is not None else f"'{name}'")
     if not named:
         named = [f"'{name}'" for name in work.key_columns]
     return (
@@ -1327,6 +1360,8 @@ class BatchedImporter:
         # them with the records it carries.
         self._quarantine_seen: set[tuple] = set()
         self._quarantine_lock = threading.Lock()
+        # Tables with a key column held as text (see _select_present_keys).
+        self._text_key_tables: set[str] = set()
         # Each bulk INSERT shape (table, columns, rows, mode, keys) rendered once to the
         # bytes the server receives, in bounded memory (_RenderedInserts). For a typical
         # large-table load ~99.99% of batches have the same shape.
@@ -2366,7 +2401,6 @@ class BatchedImporter:
             table=_pg_table_identifier(work.table_name, _ParamSafeIdentifier),
             tuples=sql.SQL(", ").join(row_placeholder for _ in work.rows),
         )
-        select_params = [_key_parameter(row[name]) for row in work.rows for name in key_columns]
         max_attempts = max(1, self._occ_max_attempts)
         last_error: Optional[BaseException] = None
         for _attempt in range(max_attempts):
@@ -2377,7 +2411,7 @@ class BatchedImporter:
                 load_times_as_text(cursor, dates=True)
                 insert_cursor = None
                 try:
-                    cursor.execute(select_sql, select_params)
+                    self._select_present_keys(cursor, work, select_sql)
                     # getattr: a test double's cursor need not expose ``description``,
                     # and None simply means "no padding to normalise".
                     key_types = getattr(cursor, "description", None)
@@ -2432,6 +2466,32 @@ class BatchedImporter:
             f"load for table '{work.table_name}' exhausted {max_attempts} attempts "
             "due to concurrent unique violations"
         ) from last_error
+
+    def _select_present_keys(
+        self, cursor: Any, work: _BatchWork, select_sql: sql.Composable
+    ) -> None:
+        """Run ``select_sql`` for the batch's keys, each in its own type.
+
+        A number or date key held in a text, varchar or char column is compared as its text:
+        Aurora DSQL casts what an INSERT assigns, but not what it compares (42883), and that is
+        the column's type, never a row's data. Text is bound untyped, so a key column of any
+        other type still parses it as its own. Found once per table, then kept.
+        """
+        values = [row[name] for row in work.rows for name in work.key_columns]
+        if work.table_name not in self._text_key_tables:
+            try:
+                cursor.execute(select_sql, [_key_parameter(value) for value in values])
+                return
+            except Exception as exc:  # noqa: BLE001 - inspect sqlstate
+                if getattr(exc, "sqlstate", None) != _UNDEFINED_FUNCTION_SQLSTATE:
+                    raise
+            self._text_key_tables.add(work.table_name)
+        try:
+            cursor.execute(select_sql, [_key_text(value) for value in values])
+        except Exception as exc:  # noqa: BLE001 - inspect sqlstate
+            if getattr(exc, "sqlstate", None) != _UNDEFINED_FUNCTION_SQLSTATE:
+                raise
+            raise BatchedImportError(_key_type_mismatch(work, None, set(), set())) from exc
 
     def _violates_secondary_unique(
         self, connection: Any, work: _BatchWork, exc: BaseException
