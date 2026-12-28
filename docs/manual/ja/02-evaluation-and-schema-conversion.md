@@ -205,7 +205,7 @@ MySQL のスキーマは、Aurora DSQL が受け付ける PostgreSQL の構文�
 
 MySQL の `AUTO_INCREMENT` キーと、PostgreSQL の `serial` キーまたは identity キーのための戦略です。キーは、キャッシュ付きの `bigint` identity になります。Full Load はソースの ID をそのまま保ちます。新しい ID には欠番が生じ、順序も厳密ではありません。
 
-**このキーを参照する `numeric` 列も `bigint` になります。** Aurora DSQL は、`numeric` 列から `bigint` 列への外部キーを拒否します。MySQL の `BIGINT UNSIGNED` 列と、PostgreSQL の `numeric` 列が該当します。
+**このキーを参照する `numeric` 列または `boolean` 列も `bigint` になります。** Aurora DSQL は、`numeric` 列や `boolean` 列から `bigint` 列への外部キーを拒否します。MySQL の `BIGINT UNSIGNED` 列と `TINYINT(1)` 列、PostgreSQL の `numeric` 列が該当します。
 
 - 変わる列は、カードと **Conversion warnings** に表示されます。値が 9,223,372,036,854,775,807 を超える行はロードされません。
 - このキーを参照するテーブルも、もう一度適用します。Aurora DSQL にすでに存在する場合は **Replace** を使います。
@@ -397,7 +397,7 @@ MySQL の表示幅 (`INT(11)`) と `ZEROFILL` は、数値の表示方法を変�
 | MySQL の型 | Aurora DSQL の型 | 分類 | 知っておくべきこと |
 |---|---|---|---|
 | `TINYINT`, `TINYINT UNSIGNED` | `smallint` | AUTO | PostgreSQL には 1 バイトの整数型がありません。 |
-| `TINYINT(1)` (`BOOL`, `BOOLEAN`) | `boolean` | MANUAL `TINYINT_BOOLEAN` | `0` と `1` は `false` と `true` になります。それ以外の値は拒否されます。`TINYINT(1) UNSIGNED` は通常の `smallint` です。 |
+| `TINYINT(1)` (`BOOL`, `BOOLEAN`) | `boolean` | MANUAL `TINYINT_BOOLEAN` | `0` と `1` は `false` と `true` になります。それ以外の値は拒否されます。**Server-generated (IDENTITY)** のキーである列と、そのキーを参照する列は、代わりに `bigint` になり、数値をそのまま保ちます。`TINYINT(1) UNSIGNED` は通常の `smallint` です。 |
 | `SMALLINT` | `smallint` | AUTO | |
 | `SMALLINT UNSIGNED`, `MEDIUMINT`, `MEDIUMINT UNSIGNED`, `INT` (`INTEGER`) | `integer` | AUTO | すべての値が収まるように、必要に応じて大きい型になります。 |
 | `INT UNSIGNED`, `BIGINT` | `bigint` | AUTO | |

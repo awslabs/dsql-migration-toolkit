@@ -123,7 +123,8 @@ MySQL은 숫자를 조건으로 쓸 수 있지만 Aurora DSQL은 그렇지 않�
 Converter가 비교식을 대신 써 줍니다. 예를 들어 `WHERE qty`는 `WHERE qty <> 0`이 됩니다. `NOT qty`,
 `!qty`, `qty AND …`, `qty IS TRUE`, `IF(qty, …)`도 마찬가지입니다.
 
-- **`TINYINT(1)` 컬럼**은 Aurora DSQL에서 boolean이므로 그대로 둡니다.
+- **`TINYINT(1)` 컬럼**은 Aurora DSQL에서 boolean이므로 그대로 둡니다. identity 키이거나 그 키를 참조하는
+  컬럼은 `bigint`가 되므로 비교식을 씁니다.
 - **타입을 모르는 컬럼이나 숫자가 아닌 값**(문자열, 날짜, JSON)은 검토 대상입니다. 노트가 어떤 비교식을
   쓸지 알려 줍니다.
 - **MySQL 5.7 소스에서 소수 값 하나만 조건으로 쓴 경우**에는 Evaluation을 실행한 뒤 검토 대상이 됩니다.

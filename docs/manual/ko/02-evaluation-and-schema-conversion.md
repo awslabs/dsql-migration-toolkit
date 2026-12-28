@@ -242,8 +242,9 @@ MySQL `AUTO_INCREMENT` 키, 또는 PostgreSQL `serial` 키나 identity 키에 �
 `bigint` identity가 됩니다. Full Load는 소스의 id를 그대로 유지합니다. 새 id에는 빈 번호가 생기고, 순서도
 대략적으로만 지켜집니다.
 
-**이 키를 참조하는 `numeric` 컬럼도 `bigint`가 됩니다.** Aurora DSQL은 `numeric` 컬럼에서 `bigint` 컬럼으로
-가는 외래 키를 거부합니다. MySQL `BIGINT UNSIGNED` 컬럼과 PostgreSQL `numeric` 컬럼이 여기에 해당합니다.
+**이 키를 참조하는 `numeric`이나 `boolean` 컬럼도 `bigint`가 됩니다.** Aurora DSQL은 `numeric`이나 `boolean`
+컬럼에서 `bigint` 컬럼으로 가는 외래 키를 거부합니다. MySQL `BIGINT UNSIGNED`와 `TINYINT(1)` 컬럼,
+PostgreSQL `numeric` 컬럼이 여기에 해당합니다.
 
 - 바뀌는 컬럼은 카드와 **Conversion warnings**에 표시됩니다. 값이 9,223,372,036,854,775,807보다 큰 행은
   적재되지 않습니다.
@@ -503,7 +504,7 @@ MySQL의 표시 폭(`INT(11)`)과 `ZEROFILL`은 MySQL이 숫자를 출력하는 
 | MySQL 타입 | Aurora DSQL 타입 | 분류 | 알아 둘 점 |
 |---|---|---|---|
 | `TINYINT`, `TINYINT UNSIGNED` | `smallint` | AUTO | PostgreSQL에는 1바이트 정수가 없습니다. |
-| `TINYINT(1)` (`BOOL`, `BOOLEAN`) | `boolean` | MANUAL `TINYINT_BOOLEAN` | `0`과 `1`은 `false`와 `true`가 됩니다. 그 밖의 값은 거부됩니다. `TINYINT(1) UNSIGNED`는 일반 `smallint`입니다. |
+| `TINYINT(1)` (`BOOL`, `BOOLEAN`) | `boolean` | MANUAL `TINYINT_BOOLEAN` | `0`과 `1`은 `false`와 `true`가 됩니다. 그 밖의 값은 거부됩니다. **Server-generated (IDENTITY)** 키이거나 그 키를 참조하는 컬럼은 대신 `bigint`가 되고 숫자를 그대로 유지합니다. `TINYINT(1) UNSIGNED`는 일반 `smallint`입니다. |
 | `SMALLINT` | `smallint` | AUTO | |
 | `SMALLINT UNSIGNED`, `MEDIUMINT`, `MEDIUMINT UNSIGNED`, `INT` (`INTEGER`) | `integer` | AUTO | 필요하면 더 넓은 타입을 쓰므로 모든 값이 들어갑니다. |
 | `INT UNSIGNED`, `BIGINT` | `bigint` | AUTO | |

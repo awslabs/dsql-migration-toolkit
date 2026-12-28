@@ -101,7 +101,7 @@ Query Converter は、文をソースの方言 (Connect で選択した **MySQL*
 
 MySQL では数値をそのまま条件として書けますが、Aurora DSQL では書けません。Evaluation の後は、Query Converter が比較式を補います。たとえば、`WHERE qty` は `WHERE qty <> 0` になります。`NOT qty`、`!qty`、`qty AND …`、`qty IS TRUE`、`IF(qty, …)` も同様です。
 
-- **`TINYINT(1)` 列** は、Aurora DSQL では boolean になるため、そのまま残ります。
+- **`TINYINT(1)` 列** は、Aurora DSQL では boolean になるため、そのまま残ります。identity キーである列と、そのキーを参照する列は `bigint` になるため、比較式が書かれます。
 - **型が不明な列と、数値ではない値** (文字列、日付、JSON) は、要確認になります。注記に、書くべき条件が示されます。
 - **MySQL 5.7 ソースで、小数だけを条件にしたもの** は、Evaluation の後、要確認になります。MySQL 5.7 は小数を丸めるため、値が 0.4 のとき `WHERE v` は偽になります。MySQL 8.0 と Aurora DSQL は丸めません。
 

@@ -237,6 +237,28 @@ def test_the_query_converter_reads_the_default_conversion_as_the_same_ddl_edited
     assert "TRUE" not in by_default
 
 
+def _findings(rule, tables) -> "dict[str, str]":
+    return {f.object.name: f.risk for f in rule.evaluate(SourceInventory(tables=list(tables)))}
+
+
+def test_evaluation_leaves_out_the_references_that_become_bigint() -> None:
+    from dsql_migrator.core.assessor import TinyIntBooleanRule
+    from dsql_migrator.core.assessor_postgres import PgUnconstrainedNumericRule
+
+    tables = _status_tables("tinyint(1)")
+    assert _findings(TinyIntBooleanRule(), tables) == {}
+    tables[1].columns.append(ColumnDef(name="flag", mysql_type="tinyint(1)"))
+    found = _findings(TinyIntBooleanRule(), tables)
+    assert "flag" in found["app.orders"] and "status_id" not in found["app.orders"]
+
+    # numeric(p,s), the advice of this rule, is what a foreign key to a bigint key refuses.
+    dept = _keyed("hr.dept", "numeric")
+    emp = _keyed("hr.emp", "integer", ("dept_id", "numeric", "hr.dept"), extra={"pay": "numeric"})
+    found = _findings(PgUnconstrainedNumericRule(), [dept, emp])
+    assert list(found) == ["hr.emp"]
+    assert "pay" in found["hr.emp"] and "dept_id" not in found["hr.emp"]
+
+
 def test_a_view_reads_a_boolean_reference_made_bigint_as_a_number() -> None:
     view = ViewDef(
         name="app.v",

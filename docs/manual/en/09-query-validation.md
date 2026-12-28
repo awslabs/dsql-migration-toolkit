@@ -127,7 +127,8 @@ MySQL accepts a number as a condition, and Aurora DSQL does not. After Evaluatio
 writes the test for you: `WHERE qty` becomes `WHERE qty <> 0`. The same applies to `NOT qty`,
 `!qty`, `qty AND …`, `qty IS TRUE` and `IF(qty, …)`.
 
-- **A `TINYINT(1)` column** is a boolean on Aurora DSQL, so it is left as it is.
+- **A `TINYINT(1)` column** is a boolean on Aurora DSQL, so it is left as it is. If it is or references
+  an identity key, it is a `bigint` there and gets the test.
 - **A column of unknown type, or a value that is not a number** (a string, a date or JSON), is
   flagged with the test to write.
 - **A fraction that is the whole condition, on a MySQL 5.7 source,** is flagged after Evaluation.

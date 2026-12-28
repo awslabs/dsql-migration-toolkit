@@ -249,9 +249,9 @@ This strategy is for a MySQL `AUTO_INCREMENT` key, or a PostgreSQL `serial` or i
 becomes a cached `bigint` identity. Full Load keeps the source's ids. New ids have gaps and are only
 loosely in order.
 
-**A `numeric` column that references the key becomes `bigint` too.** Aurora DSQL refuses a foreign
-key from a `numeric` column to a `bigint` one. This applies to a MySQL `BIGINT UNSIGNED` column and to
-a PostgreSQL `numeric` column.
+**A `numeric` or `boolean` column that references the key becomes `bigint` too.** Aurora DSQL refuses a
+foreign key from a `numeric` or `boolean` column to a `bigint` one. This applies to a MySQL
+`BIGINT UNSIGNED` or `TINYINT(1)` column and to a PostgreSQL `numeric` column.
 
 - The card and the **Conversion warnings** name each column that changes. A row whose value is above
   9,223,372,036,854,775,807 does not load.
@@ -524,7 +524,7 @@ dropped.
 | MySQL type | Aurora DSQL type | Classification | What to know |
 |---|---|---|---|
 | `TINYINT`, `TINYINT UNSIGNED` | `smallint` | AUTO | PostgreSQL has no 1-byte integer. |
-| `TINYINT(1)` (`BOOL`, `BOOLEAN`) | `boolean` | MANUAL `TINYINT_BOOLEAN` | `0` and `1` become `false` and `true`. Any other value is refused. `TINYINT(1) UNSIGNED` is an ordinary `smallint`. |
+| `TINYINT(1)` (`BOOL`, `BOOLEAN`) | `boolean` | MANUAL `TINYINT_BOOLEAN` | `0` and `1` become `false` and `true`. Any other value is refused. A column that is or references a **Server-generated (IDENTITY)** key becomes `bigint` instead and keeps its numbers. `TINYINT(1) UNSIGNED` is an ordinary `smallint`. |
 | `SMALLINT` | `smallint` | AUTO | |
 | `SMALLINT UNSIGNED`, `MEDIUMINT`, `MEDIUMINT UNSIGNED`, `INT` (`INTEGER`) | `integer` | AUTO | Widened where needed, so every value fits. |
 | `INT UNSIGNED`, `BIGINT` | `bigint` | AUTO | |
