@@ -4056,7 +4056,8 @@ def make_exclusion_inputs_resolver(
     The selection is resolved on every call (cheap), so a picker tick reaches the gates
     without a re-render. The applied conversion is the session's one
     (:func:`~dsql_migrator.ui.data_migration._models.applied_schema`), which the render and
-    the later steps read too, so nothing is converted twice.
+    the later steps read too, so nothing is converted twice. Its two mappings are the same
+    objects until their content changes: ``popup_resolution`` keeps its result by them.
     """
     memo: dict = {}
 
@@ -4066,7 +4067,13 @@ def make_exclusion_inputs_resolver(
             return None
         target_inventory = target_inventory_fn()
         signature = _conversion_signature(conv_state, session)
-        _conversion, applied, view_ddls = applied_schema(inventory, conv_state, signature[0])
+        conversion, applied, view_ddls = applied_schema(inventory, conv_state, signature[0])
+        if (
+            memo.get("conversion") is not conversion
+            or memo["applied"] != applied
+            or memo["view_ddls"] != view_ddls
+        ):
+            memo.update(conversion=conversion, applied=applied, view_ddls=view_ddls)
         if "target" not in memo or memo["target"] is not target_inventory:
             memo.update(
                 target=target_inventory,
@@ -4077,13 +4084,13 @@ def make_exclusion_inputs_resolver(
             selected=resolve_migration_selection(
                 inventory, conv_state, migration_state, target_inventory
             ),
-            applied=applied,
+            applied=memo["applied"],
             preserve_foreign_keys=bool(conv_state.preserve_foreign_keys),
             live_columns=memo["live"],
             migratable=migratable_table_names(
                 inventory, conv_state.generated_node_ids, target_inventory
             ),
-            view_ddls=view_ddls,
+            view_ddls=memo["view_ddls"],
             signature=signature,
             live_column_types=memo["live_types"],
             source_views=tuple(view.name for view in inventory.views),

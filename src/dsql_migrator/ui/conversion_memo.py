@@ -21,6 +21,7 @@ The column exclusions are not an input: each reader applies them to the result.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from typing import Callable, Mapping, Optional
@@ -29,6 +30,8 @@ from dsql_migrator.core.converter import (
     SchemaConversionResult,
     SchemaConverter,
     TableConversion,
+    parse_target_column_names,
+    parse_target_primary_key,
     without_foreign_keys,
 )
 from dsql_migrator.core.models import SourceInventory, SourceType
@@ -45,6 +48,9 @@ _LOGGER = logging.getLogger(__name__)
 INLINE_CONVERSION_COLUMNS = 500
 # A view's conversion costs about as much as this many table columns.
 _COLUMNS_PER_VIEW = 20
+
+# How often a screen looks whether a conversion that another reader started has ended.
+_CONVERSION_POLL_SECONDS = 0.25
 
 # Why a step's Run button is off meanwhile.
 CONVERSION_PREPARING_REASON = "Wait until the schema conversion is ready."
@@ -88,6 +94,10 @@ class ConversionMemo:
         """Whether :meth:`conversion` answers for these inputs without converting."""
         return self._entry(inventory, source_type, converter) is not None
 
+    def converting(self) -> bool:
+        """Whether a conversion runs now, so that :meth:`conversion` may wait for it."""
+        return self._lock.locked()
+
     def conversion(
         self,
         inventory: SourceInventory,
@@ -113,6 +123,11 @@ class ConversionMemo:
                         result = (converter or SchemaConverter(source_type=source_type)).convert(
                             inventory
                         )
+                        # The first Data Migration render reads these of every table. They
+                        # are kept per DDL, so parse them here: a large schema is in a worker.
+                        for table in result.tables:
+                            parse_target_column_names(table.target_ddl)
+                            parse_target_primary_key(table.target_ddl)
                     except Exception as exc:  # noqa: BLE001 - raised to every reader below
                         _LOGGER.exception("The source schema could not be converted")
                         error = exc
@@ -211,12 +226,18 @@ def render_conversion_wait(
     async def _convert() -> None:
         from nicegui import run
 
+        # Wait here, not in a worker: every visit to a waiting screen would hold one of the
+        # few workers until the running conversion ends.
+        while memo.converting():
+            await asyncio.sleep(_CONVERSION_POLL_SECONDS)
         try:
             await run.io_bound(memo.conversion, inventory, source_type, converter=converter)
         except Exception:  # noqa: BLE001 - kept in the memo: the screen meets it at its read
             pass
-        refresh()
+        # Leaving this screen deletes the timer: do not draw the next one again. (io_bound
+        # returns when its task is canceled, so this line is reached then, too.)
+        if getattr(timer, "is_deleted", False) is not True:
+            refresh()
 
-    # Leaving this screen deletes the timer, so a late result does not redraw another one.
-    ui.timer(0.05, _convert, once=True)
+    timer = ui.timer(0.05, _convert, once=True)
     return True

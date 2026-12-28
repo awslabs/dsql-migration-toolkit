@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from dsql_migrator.config import SecretValue
+from dsql_migrator.core import converter as converter_module
 from dsql_migrator.core.converter import (
     PrimaryKeyStrategy,
     SchemaConverter,
@@ -254,6 +255,50 @@ def test_every_step_reads_the_one_conversion_of_the_session(monkeypatch, convers
     assert conversions[0][0] is s.inventory
 
 
+def test_data_migration_parses_no_ddl_in_a_render(monkeypatch) -> None:
+    import sqlglot
+
+    s = _Session(monkeypatch, _small())
+    s.conv.generated_node_ids = ["table:app.users", "table:app.orders"]
+    s.migrations.get_or_create("s1").active_substep = "full_load"
+    for reader in (converter_module._primary_key, converter_module.parse_target_column_names):
+        reader.cache_clear()  # another test may have read the same DDL
+    s.conv.conversion_memo.conversion(s.inventory, MYSQL)
+    parsed: list = []
+    real = sqlglot.parse_one
+    monkeypatch.setattr(
+        sqlglot, "parse_one", lambda sql, *a, **k: parsed.append(sql) or real(sql, *a, **k)
+    )
+    s.render("data")
+    s.render("data")
+    assert parsed == []
+
+
+def test_the_exclusion_rules_are_resolved_again_only_after_a_change(monkeypatch) -> None:
+    from dsql_migrator.ui.data_migration._models import popup_resolution
+
+    s = _Session(monkeypatch, _small())
+    s.render("data")
+    state = s.migrations.get_or_create("s1")
+    resolve = lambda: popup_resolution(  # noqa: E731
+        state, s.inventory, "exclude app.orders.placed_at", inputs=state.exclusion_inputs(),
+        source_type=MYSQL,
+    )
+    for change in (_foreign_key_toggle, _edited_ddl, _edited_view, _new_evaluation):
+        first, before = resolve(), state.exclusion_inputs()
+        assert before.applied is state.exclusion_inputs().applied
+        assert before.view_ddls is state.exclusion_inputs().view_ddls
+        assert resolve() is first
+        change(s)
+        after = state.exclusion_inputs()
+        assert (after.applied, after.view_ddls) == s.conv.conversion_memo.applied(
+            s.inventory, MYSQL, s.conv.edited_target_ddls,
+            preserve_foreign_keys=s.conv.preserve_foreign_keys,
+        )[1:]
+        assert (after.applied, after.view_ddls) != (before.applied, before.view_ddls)
+        assert resolve() is not first
+
+
 @pytest.fixture
 def no_target_catalog(monkeypatch):
     """The job reads which type an existing target has for a column that follows a key."""
@@ -315,6 +360,10 @@ def _edited_ddl(s: _Session) -> None:
     s.conv.set_edited_target_ddl(
         "app.orders", ddl.replace('"placed_at" TIMESTAMPTZ', '"placed_at" TIMESTAMP')
     )
+
+
+def _edited_view(s: _Session) -> None:
+    s.conv.set_edited_target_ddl("app.v", "CREATE VIEW app.v AS SELECT 1 AS id")
 
 
 def _key_strategy(s: _Session) -> None:
@@ -626,6 +675,68 @@ def test_the_screen_is_drawn_again_also_when_the_conversion_fails(monkeypatch) -
     asyncio.run(s.ui.timers[0]())
     assert refreshed == [1]
     assert render_conversion_wait(*args) is False
+
+
+class _Held(SchemaConverter):
+    """A converter that runs until ``release`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__(source_type=MYSQL)
+        self.started, self.release = threading.Event(), threading.Event()
+
+    def convert(self, inventory, *args, **kwargs):
+        self.started.set()
+        assert self.release.wait(10)
+        return super().convert(inventory, *args, **kwargs)
+
+
+def test_a_later_visit_takes_no_worker_while_the_conversion_runs(monkeypatch) -> None:
+    s = _Session(monkeypatch, _large())
+    held, workers, refreshed = _Held(), [], []
+
+    async def io_bound(callback, *args, **kwargs):
+        workers.append(callback)
+        return await asyncio.to_thread(callback, *args, **kwargs)
+
+    sys.modules["nicegui"].run.io_bound = io_bound
+    s.ui.timers.clear()
+    for visit in range(4):
+        assert render_conversion_wait(
+            s.ui, lambda visit=visit: refreshed.append(visit), s.conv, s.inventory, MYSQL, held
+        )
+
+    async def main() -> None:
+        first = asyncio.create_task(s.ui.timers[0]())
+        try:
+            assert await asyncio.to_thread(held.started.wait, 10)
+            later = [asyncio.create_task(visit()) for visit in s.ui.timers[1:]]
+            await asyncio.sleep(0.05)
+            assert len(workers) == 1 and refreshed == []
+        finally:
+            held.release.set()
+        await asyncio.wait_for(asyncio.gather(first, *later), 10)
+
+    asyncio.run(main())
+    assert sorted(refreshed) == [0, 1, 2, 3]  # each screen still shows its content
+
+
+def test_a_screen_that_was_left_is_not_drawn_again(monkeypatch) -> None:
+    s = _Session(monkeypatch, _large())
+    refreshed: list = []
+    timer = SimpleNamespace(is_deleted=False)
+    monkeypatch.setattr(s.ui, "timer", lambda _i, cb, **_k: s.ui.timers.append(cb) or timer)
+
+    async def left(*_a, **_k):
+        # Deleting the timer cancels its task, and NiceGUI's io_bound returns None for that.
+        timer.is_deleted = True
+
+    sys.modules["nicegui"].run.io_bound = left
+    s.ui.timers.clear()
+    assert render_conversion_wait(
+        s.ui, lambda: refreshed.append(1), s.conv, s.inventory, MYSQL
+    )
+    asyncio.run(s.ui.timers[0]())
+    assert refreshed == []
 
 
 def test_views_count_toward_a_large_schema() -> None:

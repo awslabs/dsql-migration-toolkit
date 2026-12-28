@@ -2211,7 +2211,15 @@ def parse_target_primary_key(create_ddl: str, *, for_exclusion: bool = False) ->
     protects the real key columns of an edited DDL. The default -- the loader, the CDC
     re-key -- is byte-identical to 0.1.561: recognising a named key there would change a
     deployed pipeline's MessageKeyColumns and turn a same-key edit into a "changed key".
+
+    Cached by DDL text (a Data Migration render reads every table's key); the returned list
+    is a fresh copy.
     """
+    return list(_primary_key(create_ddl or "", for_exclusion))
+
+
+@lru_cache(maxsize=DDL_CACHE_SIZE)
+def _primary_key(create_ddl: str, for_exclusion: bool) -> "tuple[str, ...]":
     try:
         # Same identity-clause strip as the sibling parsers: without it a table
         # whose target key is an identity column reported NO primary key, so the
@@ -2219,10 +2227,10 @@ def parse_target_primary_key(create_ddl: str, *, for_exclusion: bool = False) ->
         parsed = sqlglot.parse_one(
             _strip_identity_clauses(create_ddl), read="postgres"
         )
-    except Exception:  # noqa: BLE001 - unparseable DDL -> unknown (empty list)
-        return []
+    except Exception:  # noqa: BLE001 - unparseable DDL -> unknown (empty)
+        return ()
     if not isinstance(parsed, exp.Create):
-        return []
+        return ()
     # Table-level: PRIMARY KEY (a, b) lives as an exp.PrimaryKey inside the schema
     # expressions (the same list that holds the ColumnDefs).
     for schema in parsed.find_all(exp.Schema):
@@ -2237,21 +2245,21 @@ def parse_target_primary_key(create_ddl: str, *, for_exclusion: bool = False) ->
                 else []
             )
             for key in keys:
-                cols = [
+                cols = tuple(
                     _folded_name(c) if for_exclusion else c.name
                     for c in key.expressions
                     if c.name
-                ]
+                )
                 if cols:
                     return cols
     # Inline: col <type> PRIMARY KEY (single-column key on a ColumnDef).
     for column_def in parsed.find_all(exp.ColumnDef):
         for _ in column_def.find_all(exp.PrimaryKeyColumnConstraint):
             if column_def.name:
-                return [
-                    _folded_name(column_def.this) if for_exclusion else column_def.name
-                ]
-    return []
+                return (
+                    _folded_name(column_def.this) if for_exclusion else column_def.name,
+                )
+    return ()
 
 
 # ``CREATE [UNIQUE] INDEX ASYNC``: sqlglot reads the statement only without ASYNC.
