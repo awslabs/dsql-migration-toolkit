@@ -769,6 +769,10 @@ class ValidationSummary:
     # hold other values than the source's, which an append (it adds missing rows and keeps
     # every row already there) cannot repair -- a Drop & reload of the table does.
     checksum_only_tables: tuple[str, ...] = ()
+    # Tables whose comparison failed (``error``): nothing was found to differ in them.
+    errored_table_names: tuple[str, ...] = ()
+    # The foreign keys with orphan rows, as "table.key -> parent (N row(s))".
+    orphan_keys: tuple[str, ...] = ()
 
     @property
     def reconcile_inapplicable_for_all(self) -> bool:
@@ -955,6 +959,11 @@ def summarize_validation(report: ValidationReport) -> ValidationSummary:
             item.table
             for item in report.items
             if item.error is None and item.row_count_match and item.checksum_match is False
+        ),
+        errored_table_names=tuple(item.table for item in errored),
+        orphan_keys=tuple(
+            f"{f.table}.{f.foreign_key} -> {f.referenced_table} ({f.orphan_count:,} row(s))"
+            for f in report.orphan_findings
         ),
         **_proof_summary(report),
     )
@@ -2219,6 +2228,7 @@ def format_drift(report: ValidationReport, *, postgres_source: bool = False) -> 
             ),
             summary="Source changes since snapshot: not available (no watermark).",
             basis="",
+            postgres_source=postgres_source,
         )
 
     basis = getattr(drift, "basis", "") or ""
@@ -3802,6 +3812,11 @@ def build_validation_screen(
             _dlq_pass, _ri_pass, _g4_pass = forced_checksum_partition(
                 _checksum_pass, _forced_checksum_snapshot(migration_state)
             )
+            _orphans = (
+                f", {_summary.orphan_count} foreign key(s) with orphan rows"
+                if _summary.orphan_count
+                else ""
+            )
             log_activity(
                 ActivityCategory.VALIDATION,
                 "validation completed",
@@ -3812,6 +3827,7 @@ def build_validation_screen(
                     + f" — {_summary.matched_tables}/{_summary.total_tables} table(s) "
                     f"matched, {_summary.mismatched_tables} mismatched"
                     + (f", {_summary.errored_tables} errored" if _summary.errored_tables else "")
+                    + _orphans
                     + _recon
                     + (
                         f"; failing: {', '.join(_summary.failed_tables[:8])}"
@@ -3870,7 +3886,8 @@ def build_validation_screen(
                         else (
                             f"Validation MISMATCH: {_summary.matched_tables}/"
                             f"{_summary.total_tables} matched, "
-                            f"{_summary.mismatched_tables} mismatched ({_summary.mode})"
+                            f"{_summary.mismatched_tables} mismatched{_orphans} "
+                            f"({_summary.mode})"
                         )
                     ),
                     status="success" if _summary.is_match else "error",
@@ -4261,13 +4278,25 @@ def build_validation_screen(
                 render_notice(ui, tone=tone, header=header, body=body)
             if not conn_notices and _migration_watermark() is None:
                 # Expected/optional state (validation still runs live), so info —
-                # not an alarming warning (severity calibration).
+                # not an alarming warning (severity calibration). CDC only never has a
+                # watermark, so it is not sent back to Step 3 for one.
+                _cdc_only = (
+                    getattr(session, "migration_type", None) is MigrationType.CDC_ONLY
+                )
                 render_notice(
                     ui,
                     tone="info",
-                    header="No export watermark — comparing against the live source",
+                    header=(
+                        "Comparing against the live source"
+                        if _cdc_only
+                        else "No export watermark — comparing against the live source"
+                    ),
                     body=(
-                        "Run Step 3 (Data Migration) first to validate as-of the "
+                        "CDC only has no Full Load start point, so Validation compares "
+                        "with the live source. For the final check, stop source writes "
+                        "and let CDC drain."
+                        if _cdc_only
+                        else "Run Step 3 (Data Migration) first to validate as-of the "
                         "exact consistency point instead."
                     ),
                 )
@@ -4586,6 +4615,7 @@ def build_validation_screen(
                     postgres_source=_source_engine_word(session) == "PostgreSQL",
                     cdc_stack_streamed=_cdc_stack_streamed(migration_state),
                     cdc_state_unread=_cdc_state_unread(migration_state),
+                    cdc_running=bool(active),
                     migration_type=_mtype,
                     full_load_record=_full_load_record,
                     identity_sync=validation_state.identity_sync,
@@ -5550,6 +5580,7 @@ def _render_result(
     postgres_source: bool = False,
     cdc_stack_streamed: bool = False,
     cdc_state_unread: bool = False,
+    cdc_running: bool = False,
     migration_type: "Optional[object]" = None,
     full_load_record: bool = True,
     checksum_trigger_lines: "Optional[Mapping[str, str]]" = None,
@@ -5565,7 +5596,8 @@ def _render_result(
     :func:`_cdc_state_unread`) and ``migration_type`` pick the recovery runbook: on a CDC
     type, one that deletes and deploys the CDC infrastructure again before the Full Load
     re-run (:func:`_render_recovery_section`); ``full_load_record``
-    (:func:`_has_full_load_record`) its CDC only extra-row remedy.
+    (:func:`_has_full_load_record`) its CDC only extra-row remedy; ``cdc_running``
+    (:func:`cdc_active_connector_names`) puts "let CDC catch up" before any of it.
 
     ``scope_missing`` / ``scope_extra`` (:func:`validation_scope_gap`, after a table-set
     change): tables the migration now includes that this report has no row for (the
@@ -5807,6 +5839,7 @@ def _render_result(
             excluded_values_remedy=excluded_values_remedy,
             cdc_stack_streamed=cdc_stack_streamed,
             cdc_state_unread=cdc_state_unread,
+            cdc_running=cdc_running,
             migration_type=migration_type,
             full_load_record=full_load_record,
         )
@@ -6045,6 +6078,12 @@ def _render_verdict(
     # "Ready" verdict: rows really are absent from the target, so this stays a hold that
     # asks for a decision rather than an investigation.
     explained_tables = summary.quarantine_explained_tables
+    orphan_note = (
+        f" {summary.orphan_count} foreign key(s) also have orphan rows (child rows with no "
+        "parent row)."
+        if summary.orphan_count
+        else ""
+    )
     if explained_tables and summary.unexplained_mismatched_tables == 0:
         rows = summary.quarantine_explained_rows
         noun = "table" if len(explained_tables) == 1 else "tables"
@@ -6070,7 +6109,20 @@ def _render_verdict(
                 "limit first and then reload those tables to reach a full match — "
                 "reloading alone will not help, since DSQL still cannot store the "
                 "original values — or accept the gap deliberately and cut over knowing "
-                f"those {row_noun} will be absent from the target."
+                f"those {row_noun} will be absent from the target.{orphan_note}"
+            ),
+        )
+        return False
+
+    if summary.orphan_count and not summary.mismatched_tables:
+        render_notice(
+            ui,
+            tone="error",
+            header="Not ready for cut-over",
+            body=(
+                f"All {summary.total_tables} table(s) matched, but {summary.orphan_count} "
+                "foreign key(s) have orphan rows: child rows with no parent row. See How to "
+                "recover below."
             ),
         )
         return False
@@ -6089,6 +6141,7 @@ def _render_verdict(
                 if explained_tables
                 else ""
             )
+            + orphan_note
         ),
     )
     return False
@@ -6149,6 +6202,7 @@ def _render_recovery_section(
     excluded_values_remedy: str = "",
     cdc_stack_streamed: bool = False,
     cdc_state_unread: bool = False,
+    cdc_running: bool = False,
     migration_type: "Optional[object]" = None,
     full_load_record: bool = True,
 ) -> None:
@@ -6177,6 +6231,13 @@ def _render_recovery_section(
     ``full_load_record``: the session holds a Full Load job record (:func:`_has_full_load_record`)
     -- without one, CDC only has no table to reload on its own (no Reload specific tables),
     so its extra-row remedy is a new Full Load start point, behind new CDC topics.
+    ``cdc_running``: connectors stream now, so on a CDC type a difference can be changes CDC
+    has not applied yet: letting it catch up comes first, and the rest of the card is for a
+    difference that stays.
+
+    Two findings get their own notice and no reload steps, since a reload fixes neither: a
+    table whose comparison failed (nothing was found to differ) and orphan rows. The steps
+    are chosen by the tables that were compared and differ.
     """
     # Two genuinely different recoveries share this "no-go" gate, and conflating them
     # is the defect. When the WHOLE shortfall is rows the migration already reported
@@ -6199,25 +6260,24 @@ def _render_recovery_section(
     # or accept the gap"). For the fully-explained case reuse the Cut over step's exact
     # heading/icon ("Acknowledge the known gap" / fact_check), the same alignment
     # v0.1.256 made for the banner header, so the two screens speak with one voice.
-    _title = "Acknowledge the known gap" if fully_explained else "How to recover"
-    _icon = "fact_check" if fully_explained else "build"
+    _known_gap_only = fully_explained and not summary.orphan_count
+    _title = "Acknowledge the known gap" if _known_gap_only else "How to recover"
+    _icon = "fact_check" if _known_gap_only else "build"
     # Values in an excluded column cannot be "backfilled": the reload below is an
     # idempotent append, which keeps a stored value. Nor can a table that is not matched
     # only because its orphan check could not run (G141): its data matched, and no reload
-    # runs the check. Their own notices, and when they are the ONLY findings, the only ones.
+    # runs the check. Nor does a table whose comparison failed: nothing is known to be
+    # missing in it. Their own notices, and when they are the ONLY findings, the only ones.
     # The branch below is chosen by the OTHER failing tables: such a table must not make
     # rows already known to be dropped read as an unexplained gap.
     no_backfill = set(summary.excluded_values_only_tables) | set(
         summary.orphan_check_only_tables
     )
-    rest = set(summary.failed_tables) - no_backfill
-    nothing_to_backfill = bool(no_backfill) and not rest
-    rest_explained = (
-        bool(no_backfill)
-        and bool(rest)
-        and rest <= set(summary.quarantine_explained_tables)
-        and not summary.errored_tables
+    rest = set(summary.failed_tables) - no_backfill - set(summary.errored_table_names)
+    nothing_to_backfill = (
+        summary.mismatched_tables <= len(no_backfill) + summary.errored_tables
     )
+    rest_explained = bool(rest) and rest <= set(summary.quarantine_explained_tables)
     # The ordered click-path, for the backfill branches only (G25: set by both), numbered
     # as rendered.
     steps: "tuple[str, ...]" = ()
@@ -6232,11 +6292,55 @@ def _render_recovery_section(
         "Set the migration type to Full load + CDC at the top of the Data Migration step: "
         "CDC only has no Full Load step."
     )
+    cdc_running = cdc_running and not full_load_only
+    # A CDC type's differences can be changes CDC has not applied yet, so what makes one a
+    # standing gap is that it stays once CDC has caught up -- never this one comparison.
+    standing = (
+        "A difference that stays the same after CDC has caught up is a standing gap (rows "
+        "CDC won't re-deliver), not lag."
+    )
     with _section(ui, icon=_icon, title=_title):  # type: ignore[misc]
         if summary.excluded_values:
             _render_excluded_values_recovery(ui, summary, excluded_values_remedy)
         if summary.orphan_check_only_tables:
             _render_orphan_check_recovery(ui, summary)
+        if summary.errored_table_names:
+            _render_errored_recovery(ui, summary, others=not nothing_to_backfill)
+        repairable = not (nothing_to_backfill or fully_explained or rest_explained)
+        if repairable and not full_load_only:
+            render_notice(
+                ui,
+                tone="info",
+                header=(
+                    "CDC is still streaming — let it catch up, then Re-check"
+                    if cdc_running
+                    else "First rule out changes that CDC has not applied yet"
+                ),
+                body=(
+                    "A missing or changed row can be a change that CDC has not applied yet, "
+                    "and an extra row a DELETE that it has not applied yet. "
+                    + (
+                        "Wait until the CDC monitor (Data Migration step) shows no table "
+                        "behind, then choose Re-check on the tables below. For the final "
+                        "check, stop source writes first and let CDC drain. "
+                        if cdc_running
+                        else "If the source changed while CDC was not running, Start CDC, let "
+                        "it catch up and choose Re-check on the tables below. "
+                    )
+                    + "Do the rest of this card only for a difference that stays the same "
+                    "after CDC has caught up."
+                ),
+            )
+        # Extra rows have this same reload in their own notice below.
+        if (
+            repairable
+            and full_load_record
+            and not full_load_only
+            and not summary.has_extra_target_rows
+        ):
+            _render_few_tables_recovery(
+                ui, cdc_only=cdc_only, cdc_running=cdc_running, stop_cdc=new_topics_first
+            )
         if nothing_to_backfill:
             pass  # the reload runbooks below cannot clear a stored value or run a check
         elif fully_explained or rest_explained:
@@ -6295,7 +6399,11 @@ def _render_recovery_section(
             render_notice(
                 ui,
                 tone="warning",
-                header="The target holds rows the source does not — a delete never landed",
+                header=(
+                    "If the extra rows stay, a delete never landed"
+                    if cdc_running
+                    else "The target holds rows the source does not — a delete never landed"
+                ),
                 body=(
                     f"{summary.extra_on_target} row(s) exist on the target and not on the "
                     "source. Re-running the Full Load will NOT clear them: it is "
@@ -6376,11 +6484,14 @@ def _render_recovery_section(
             render_notice(
                 ui,
                 tone="info",
-                header="Re-run Full Load + CDC to backfill the gap",
+                header=(
+                    "If the difference stays, re-run Full Load + CDC to backfill the gap"
+                    if cdc_running
+                    else "Re-run Full Load + CDC to backfill the gap"
+                ),
                 body=(
-                    "These differences do not shrink over time, so they are a standing "
-                    "gap (rows CDC won't re-deliver), not lag. Backfill them by "
-                    f"re-running the migration from a new start point. {why}: Stop CDC "
+                    f"{standing} To backfill every selected table, re-run "
+                    f"the migration from a new start point. {why}: Stop CDC "
                     "removes the sink without a drain, so its consumer group would re-apply "
                     "changes older than the new snapshot over the reloaded tables, while the "
                     "source skips the changes between the old stop point and the new "
@@ -6408,18 +6519,21 @@ def _render_recovery_section(
                 header=(
                     "Re-run Full Load to backfill the gap"
                     if full_load_only
+                    else "If the difference stays, re-run Full Load + CDC to backfill the gap"
+                    if cdc_running
                     else "Re-run Full Load + CDC to backfill the gap"
                 ),
                 body=(
-                    "These differences do not shrink over time, so they are a standing "
-                    "gap (rows CDC won't re-deliver), not lag. Backfill them by "
-                    "re-running the migration. "
-                    + (
+                    (
+                        "Full load only has no CDC, so the missing rows do not arrive later. "
+                        "Backfill them by re-running the Full Load. "
                         "The Full Load is idempotent (INSERT ... ON CONFLICT) — it only "
                         "fills missing rows and never creates duplicates."
                         if full_load_only
                         # G25 (rule E): CDC continues from the re-run's new start point.
-                        else "CDC then starts from the new Full Load's start point, so "
+                        else f"{standing} To backfill every selected table, "
+                        "re-run the migration. "
+                        "CDC then starts from the new Full Load's start point, so "
                         "that re-run is a Drop & reload: an append would keep the rows "
                         "already on the target as they were, without the changes the "
                         "source made to them before that point."
@@ -6455,17 +6569,23 @@ def _render_recovery_section(
                 "Come back here and click Re-run validation to confirm a clean match.",
             )
         if steps:
-            ui.label("Steps to recover").classes(  # type: ignore[attr-defined]
-                "text-sm font-semibold text-gray-900 mt-1"
+            _render_recovery_steps(
+                ui,
+                "Steps to recover, only if the difference stays"
+                if cdc_running
+                else "Steps to recover",
+                steps,
             )
-            with ui.column().classes("w-full gap-1.5"):  # type: ignore[attr-defined]
-                for num, text in enumerate(steps, start=1):
-                    with ui.row().classes("items-start gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
-                        ui.label(str(num)).classes(  # type: ignore[attr-defined]
-                            "shrink-0 w-5 h-5 rounded-full bg-blue-100 text-blue-700 "
-                            "text-[11px] font-semibold flex items-center justify-center"
-                        )
-                        ui.label(text).classes("text-xs text-gray-700 leading-snug")  # type: ignore[attr-defined]
+        # Last: a parent row still missing on the target leaves orphans too, so the other
+        # tables come first.
+        if summary.orphan_count:
+            _render_orphan_recovery(
+                ui, summary,
+                others=summary.mismatched_tables > len(summary.orphan_check_only_tables),
+                full_load_only=full_load_only,
+                cdc_running=cdc_running,
+                mysql_source=not drift.postgres_source,
+            )
 
         # No quiesce/freeze caveat here: whether the source has drifted since the
         # snapshot -- and what to do about it -- is the whole subject of the dedicated
@@ -6492,6 +6612,141 @@ def _render_recovery_section(
                         chip="Validation · run",
                     ),
                 ).props("color=primary outline no-caps")
+
+
+def _render_recovery_steps(ui: object, title: str, steps: "Sequence[str]") -> None:
+    """A numbered click-path of the recovery card."""
+    ui.label(title).classes(  # type: ignore[attr-defined]
+        "text-sm font-semibold text-gray-900 mt-1"
+    )
+    with ui.column().classes("w-full gap-1.5"):  # type: ignore[attr-defined]
+        for num, text in enumerate(steps, start=1):
+            with ui.row().classes("items-start gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
+                ui.label(str(num)).classes(  # type: ignore[attr-defined]
+                    "shrink-0 w-5 h-5 rounded-full bg-blue-100 text-blue-700 "
+                    "text-[11px] font-semibold flex items-center justify-center"
+                )
+                ui.label(text).classes("text-xs text-gray-700 leading-snug")  # type: ignore[attr-defined]
+
+
+def _render_few_tables_recovery(
+    ui: object, *, cdc_only: bool, cdc_running: bool, stop_cdc: bool
+) -> None:
+    """The smaller repair of a CDC type, before the re-run of every table: it keeps the
+    start point, so the CDC infrastructure stays. ``stop_cdc``: the stack may be running."""
+    render_notice(
+        ui,
+        tone="info",
+        header=(
+            "If the difference stays on a few tables, reload only those"
+            if cdc_running
+            else "If only a few tables differ, reload only those"
+        ),
+        body=(
+            (
+                ""
+                if not stop_cdc
+                else "Let CDC catch up and Stop CDC first. "
+                if cdc_running
+                else "If CDC is running, let it catch up and Stop CDC first. "
+            )
+            + (
+                "Set the migration type to Full load + CDC (CDC only has no Full Load step). "
+                if cdc_only
+                else ""
+            )
+            + "On the Full Load step, click 'Reload specific tables…' (after Retry unfinished "
+            "tables, if the step shows it), tick those tables and choose 'Drop & reload': "
+            "each is dropped on Aurora DSQL and copied again. Then Start CDC, let it catch up "
+            "and Re-check. This keeps the start point, so the CDC infrastructure stays as it "
+            "is."
+        ),
+    )
+
+
+def _render_errored_recovery(
+    ui: object, summary: ValidationSummary, *, others: bool
+) -> None:
+    """The recovery for tables whose comparison failed: fix the cause and re-check. Nothing
+    was found to differ, so never a reload. ``others``: the card also has steps for tables
+    that were compared and differ."""
+    tables = list(summary.errored_table_names)
+    one = len(tables) == 1
+    render_notice(
+        ui,
+        tone="warning",
+        header=f"{len(tables)} table(s) could not be compared — fix the cause, then Re-check",
+        body=(
+            f"{bounded_table_names(tables)}: the comparison failed, so nothing was found to "
+            f"differ in {'it' if one else 'them'}. {'Its error is' if one else 'Their errors are'} "
+            "under Tables needing attention. Fix the cause (for example a missing SELECT "
+            "permission, a lost connection or a table that is not on Aurora DSQL yet), then "
+            "choose Re-check there."
+            + (" The rest of this card is for the other tables." if others else "")
+        ),
+    )
+
+
+def _render_orphan_recovery(
+    ui: object, summary: ValidationSummary, *, others: bool, full_load_only: bool,
+    cdc_running: bool, mysql_source: bool,
+) -> None:
+    """The recovery for orphan rows: they are fixed on the source and the change brought to
+    Aurora DSQL -- a reload or a new start point copies the same orphans again. ``others``:
+    other tables differ or could not be compared."""
+    render_notice(
+        ui,
+        tone="warning",
+        header=(
+            f"{summary.orphan_count} foreign key(s) have orphan rows — fix the rows on the "
+            "source"
+        ),
+        body=(
+            f"{bounded_table_names(summary.orphan_keys)}: these child rows have no parent row "
+            "on Aurora DSQL. Loading the same rows again does not fix them."
+            + (
+                " A parent row that is missing on Aurora DSQL also leaves orphan rows, so "
+                "finish the other tables on this card first and re-run Validation."
+                if others
+                else ""
+            )
+            + (
+                " If the source has no such child rows (a MySQL ON DELETE or ON UPDATE action "
+                "changed them, and CDC does not carry it), reload the child table with 'Drop "
+                "& reload' instead."
+                if mysql_source and not full_load_only
+                else ""
+            )
+            + " If you do not want a foreign key, leave it out in Schema Conversion, turn off "
+            "Check for orphan records and re-run Validation."
+        ),
+    )
+    _render_recovery_steps(
+        ui,
+        "Steps to fix the orphan rows",
+        (
+            *(
+                (
+                    "Let CDC catch up, then click Re-run validation: a child row can arrive "
+                    "before its parent. Continue only if the orphan rows stay.",
+                )
+                if cdc_running
+                else ()
+            ),
+            "On the source, correct the child rows or add their parent rows.",
+            (
+                "On the Full Load step, click 'Reload specific tables…' and tick the tables "
+                "you changed. Choose 'Drop & reload' if you changed or deleted rows: an "
+                "append only adds missing rows."
+                if full_load_only
+                else "Let CDC carry the change to Aurora DSQL and catch up."
+                if cdc_running
+                else "Let CDC carry the change to Aurora DSQL: Start CDC if it is not "
+                "running, and wait until it has caught up."
+            ),
+            "Come back here and click Re-run validation.",
+        ),
+    )
 
 
 def _render_excluded_values_recovery(
@@ -6559,7 +6814,8 @@ def _render_readiness_checks(
 
     1. Data identical -- per-table row counts (and, in checksum mode, checksums).
        Only when the orphan check could not run for some table (G141): Orphan check ran,
-       which names them -- a table whose data matched counts as matched data in 1.
+       which names them -- a table whose data matched counts as matched data in 1. Only
+       when orphan rows were found: No orphan rows, which fails instead of 1.
     2. No mismatched records -- full PK reconciliation (missing / extra rows).
     3. No table errors -- every table could be compared.
     4. No source drift -- the source has not advanced since the snapshot.
@@ -6644,8 +6900,7 @@ def _render_readiness_checks(
     orphan_only = len(summary.orphan_check_only_tables)
     data_mismatched = summary.mismatched_tables - orphan_only
     _check(
-        passed=summary.is_match
-        or (orphan_only > 0 and data_mismatched == 0 and summary.orphan_count == 0),
+        passed=data_mismatched == 0,
         label=_match_label,
         detail=(
             f"{summary.matched_tables}/{summary.total_tables} tables matched"
@@ -6684,6 +6939,15 @@ def _render_readiness_checks(
                 + ("It is" if len(_failed) == 1 else "They are")
                 + " not matched until it runs: fix what Orphan records names and re-check, "
                 "or turn off Check for orphan records and re-run Validation."
+            ),
+        )
+    if summary.orphan_count:
+        _check(
+            passed=False,
+            label="No orphan rows",
+            detail=(
+                f"{summary.orphan_count} foreign key(s) have child rows with no parent row: "
+                f"{bounded_table_names(summary.orphan_keys)}."
             ),
         )
 
@@ -7246,6 +7510,16 @@ def _validation_run_facts(summary: ValidationSummary, drift: DriftDisplay) -> st
         shown = ", ".join(summary.failed_tables[:10])
         more = "" if len(summary.failed_tables) <= 10 else " …(more)"
         lines.append(f"Failing tables: {shown}{more}")
+    if summary.errored_table_names:
+        lines.append(
+            "Could not be compared (an error, so no difference was found; fix the cause and "
+            f"re-check, nothing to backfill): {', '.join(summary.errored_table_names[:10])}"
+        )
+    if summary.orphan_keys:
+        lines.append(
+            "Foreign keys with orphan rows (a reload of the same rows does not fix them): "
+            f"{'; '.join(summary.orphan_keys[:10])}"
+        )
     if summary.orphan_check_only_tables:
         # G141: so the diagnosis never prescribes a reload for them.
         lines.append(

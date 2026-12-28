@@ -612,7 +612,9 @@ def test_the_runbook_on_a_streamed_stack_deletes_and_deploys_before_the_re_run()
     # resumes gaplessly from the new snapshot", the replay over the reload.
     body = _runbook(streamed=True)
     assert "Re-run Full Load + CDC to backfill the gap" in body and "Steps to recover" in body
-    order = [body.index(w) for w in (
+    # (The steps alone: a notice before them names the smaller reload of a few tables.)
+    steps = body[body.index("Steps to recover"):]
+    order = [steps.index(w) for w in (
         "click Stop CDC first", "click Delete CDC infrastructure, and deploy it again",
         "click Re-run Full Load", "'Drop & reload'", "Start CDC: it starts from the new Full "
         "Load's start point", "click Re-run validation")]

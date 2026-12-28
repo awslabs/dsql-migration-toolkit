@@ -392,8 +392,8 @@ def test_fact_how_to_recover_reloads_a_row_a_trigger_changed_with_drop_and_reloa
     # What section 5.4's bullet says of the card: a row a trigger changed matches in count and
     # key (no extra target row), so for Full load only the card gives the bullet's own
     # Reload specific tables with Drop & reload (v0.1.597: it gave the Start/Re-run backfill,
-    # an append that kept the changed rows), and for a CDC type whose stack streamed a re-run
-    # of every table from a new start point, choosing Drop & reload.
+    # an append that kept the changed rows), and for a CDC type whose stack streamed the same
+    # for a few tables, or a re-run of every table from a new start point, choosing Drop & reload.
     from dsql_migrator.ui.data_migration import MigrationType
     from tests.test_v597_recovery_checksum_only import _CHECKSUM_ONLY, _card, _steps
 
@@ -406,7 +406,10 @@ def test_fact_how_to_recover_reloads_a_row_a_trigger_changed_with_drop_and_reloa
         assert "click 'Reload specific tables…'" in joined
         assert "choose 'Drop & reload'" in joined
     else:
-        assert "Reload specific tables" not in " ".join(ui.texts)
+        # The re-run of every table is the steps; the reload of a few tables is named before
+        # them, as section 5.4 does.
+        assert "Reload specific tables" not in joined
+        assert "If only a few tables differ, reload only those" in ui.texts
         assert "Delete CDC infrastructure" in joined and "choose 'Drop & reload'" in joined
         assert "every selected table is reloaded from a new start point" in joined
 
