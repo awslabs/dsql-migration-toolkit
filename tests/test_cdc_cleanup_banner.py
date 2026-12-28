@@ -195,6 +195,53 @@ def test_a_stack_deleted_in_the_console_leaves_its_slot_and_secret_to_finish(rig
     assert rig.state.cdc_cleanup_records == {}
 
 
+def test_a_retry_keeps_the_time_of_the_first_delete(rig) -> None:
+    # A secret written after that belongs to a newer deployment, and stays.
+    rig.deployer.stack = SimpleNamespace(stack_status="DELETE_FAILED")
+    job = rig.start_delete()
+    submitted = rig.state.cdc_cleanup_records[STACK]["submitted_at"]
+    rig.run(job, ("captured", PG_PARAMS), fails="DELETE_FAILED")
+    assert rig.hooks.cdc_teardown_banner()["state"] == "failed"
+    rig.hooks.cdc_teardown_retry()
+    retry = list(rig.jm.works)[-1]
+    assert retry != job
+    rig.run(retry)
+    assert rig.runs[-1]["submitted_at"] == datetime.fromisoformat(submitted)
+    assert rig.state.cdc_cleanup_records[STACK]["submitted_at"] == submitted
+
+
+@pytest.mark.parametrize("slot_dropped", [True, False])
+def test_the_page_a_delete_ends_on_says_whether_something_is_left(
+    rig, monkeypatch, slot_dropped
+) -> None:
+    """Start over's toast, and the job card of a delete started on the CDC step."""
+    import sys
+
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    toasts, polls = [], []
+    ui = sys.modules["nicegui"].ui
+    ui.notify = lambda text, **kwargs: toasts.append((text, kwargs["type"]))
+    ui.timer = lambda _seconds, poll: polls.append(poll) or SimpleNamespace(active=True)
+    job = rig.start_delete()
+    rig.run(job, ("captured", PG_PARAMS), ("slot", slot_dropped), ("secret", True))
+    toasts.clear()
+    polls[0]()
+    ((text, tone),) = toasts
+    assert tone == ("positive" if slot_dropped else "warning")
+    assert ("left to clean up" in text) is not slot_dropped
+
+    notices: list = []
+    monkeypatch.setattr(_cdc_ui, "render_notice", lambda _ui, **kw: notices.append(kw))
+    monkeypatch.setattr(_cdc_ui, "_render_deploy_stages", lambda *_a, **_k: None)
+    monkeypatch.setattr(_cdc_ui, "_render_deploy_log", lambda *_a, **_k: None)
+    monkeypatch.setattr(_cdc_ui, "_deploy_total_duration", lambda _job: None)
+    rig.state.set_cdc_deploy_job_id(job, kind="delete")
+    _cdc_ui._render_cdc_deploy_live(_Page(), rig.state, rig.jm, lambda: None)
+    assert notices[0]["tone"] == ("success" if slot_dropped else "warning")
+    assert ("not finished" in notices[0]["header"]) is not slot_dropped
+
+
 def test_a_mysql_stack_deleted_in_the_console_leaves_the_secret(rig) -> None:
     job = rig.start_delete()
     rig.run(job, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
@@ -405,6 +452,21 @@ def test_a_new_full_load_takes_the_slot_back(rig, monkeypatch) -> None:
     assert rig.hooks.cdc_teardown_banner() is None
 
 
+def test_starting_a_full_load_takes_the_slot_back(monkeypatch) -> None:
+    from tests.test_g25_wire_r6b import _record_new_start_point_runs, _screen, _step_callbacks
+
+    screen = _screen(monkeypatch, SourceType.POSTGRES, stack="absent")
+    record = {"stack": screen.state.cdc_stack_name, "captured": PG_PARAMS, "slot": True}
+    screen.state.track_cdc_cleanup(record, "old-delete")
+    runs = _record_new_start_point_runs(monkeypatch)
+    _step_callbacks(monkeypatch, screen)["start_full_load"]()
+    (work,) = screen.jobs.submitted
+    work(SimpleNamespace(job_id="job-2"))
+    assert record["slot"] is True  # a load that is refused creates no slot
+    runs[0][1]["on_accepted"]()
+    assert record["slot"] is False
+
+
 def test_a_retry_leaves_the_slot_of_a_newer_full_load_but_a_new_delete_drops_it(rig) -> None:
     rig.deployer.stack = SimpleNamespace(stack_status="DELETE_FAILED")
     rig.run(rig.start_delete(), ("captured", PG_PARAMS), fails="DELETE_FAILED")
@@ -477,16 +539,7 @@ def test_only_the_clean_stacks_of_a_multi_stack_delete_are_reported_deleted(rig)
 def test_the_unfinished_banner_offers_finish_only_when_the_app_can(can_finish) -> None:
     from dsql_migrator.ui.start_over import _render_cdc_teardown_banner
 
-    class _Ui(_Labels):
-        def button(self, text="", *_a, **_k):
-            self.texts.append(f"button: {text}")
-            return self
-
-        def refreshable(self, fn):
-            fn.refresh = lambda: None
-            return fn
-
-    ui = _Ui()
+    ui = _Page()
     info = {
         "state": "unfinished", "stack": STACK, "left": ["one", "two"], "can_finish": can_finish,
     }
@@ -691,9 +744,31 @@ def test_start_over_reads_nothing_more_without_a_slot(no_stack, monkeypatch, eng
 
 def _dialog(found, *, tick=None, **kwargs):
     """The Start over dialog with ``found``; returns its texts and the answers it gave."""
+    from dsql_migrator.ui.session import SessionConnectionState
+
+    order: list = []
+    texts, boxes = _confirm_dialog(
+        (
+            SessionConnectionState(),
+            lambda: order.append("reset"),
+            lambda _v: None,
+            lambda: None,
+            object(),
+        ),
+        {
+            "leftover_slot": found,
+            "on_reset_slot": lambda drop: order.append(("slot", drop)),
+            **kwargs,
+        },
+        tick=tick,
+    )
+    return " ".join(texts), order, boxes
+
+
+def _confirm_dialog(args, kwargs, *, tick=None):
+    """Open the real dialog, change its checkbox to ``tick`` and confirm: its texts, boxes."""
     from tests.test_workflow import _DialogUi
 
-    from dsql_migrator.ui.session import SessionConnectionState
     from dsql_migrator.ui.start_over import _open_start_over_dialog
 
     boxes: list = []
@@ -704,22 +779,13 @@ def _dialog(found, *, tick=None, **kwargs):
             boxes.append((value, on_change))
             return self._El(self)
 
-    ui, order = _Ui(), []
-    _open_start_over_dialog(
-        ui,
-        SessionConnectionState(),
-        lambda: order.append("reset"),
-        lambda _v: None,
-        lambda: None,
-        object(),
-        leftover_slot=found,
-        **{"on_reset_slot": lambda drop: order.append(("slot", drop)), **kwargs},
-    )
+    ui = _Ui()
+    _open_start_over_dialog(ui, *args, **kwargs)
     if tick is not None:
         boxes[0][1](SimpleNamespace(value=tick))
     ui.input_on_change(SimpleNamespace(value="RESET"))
     ui.reset_click()
-    return " ".join([*ui.texts, *ui.notifications]), order, boxes
+    return [*ui.texts, *ui.notifications], boxes
 
 
 FOUND = {"slot": SLOT, "publication": PUB, "sql": DROP_SQL, "refusal": None, "stack": STACK}
@@ -731,6 +797,50 @@ def test_the_dialog_drops_the_slot_only_with_the_operators_consent(tick, answer)
     assert SLOT in text and "holding WAL" in text
     assert boxes[0][0] is True
     assert order == [("slot", answer), "reset"]  # before the reset wipes the password
+
+
+@pytest.mark.parametrize("tick, answer", [(None, True), (False, False)])
+def test_the_sidebars_start_over_passes_the_slot_and_the_answer_on(
+    monkeypatch, tick, answer
+) -> None:
+    import asyncio
+    import sys
+
+    from dsql_migrator.ui import workflow as wf
+    from dsql_migrator.ui.session import SessionStore
+    from tests.test_s3_bucket_owner import _NoPanel
+    from tests.test_ui_connect_ai_status import _io_bound, _Ui
+
+    page, order, dialogs = _Ui(), [], []
+    monkeypatch.setitem(
+        sys.modules,
+        "nicegui",
+        SimpleNamespace(ui=page, run=SimpleNamespace(io_bound=_io_bound, cpu_bound=_io_bound)),
+    )
+    monkeypatch.setattr(wf, "build_ai_panel", lambda *_a, **_k: _NoPanel())
+    monkeypatch.setattr(
+        wf,
+        "_open_start_over_dialog",
+        lambda _ui, *args, **kwargs: dialogs.append(_confirm_dialog(args, kwargs, tick=tick)),
+    )
+    wf.build_workflow_sidebar(
+        SessionStore(),
+        SESSION,
+        app_title="t",
+        version="v",
+        connect_builder=lambda *_a: None,
+        on_reset=lambda: order.append("reset"),
+        cdc_probe=lambda: order.append("probe"),
+        cdc_leftover_slot_getter=lambda: FOUND if order == ["probe"] else None,
+        on_reset_slot=lambda drop: order.append(("slot", drop)),
+    )
+    (start_over,) = [
+        el for el in page.els
+        if el.kind == "item" and getattr(el.click, "__name__", "") == "_open_start_over"
+    ]
+    asyncio.run(start_over.click())
+    assert len(dialogs) == 1
+    assert order == ["probe", ("slot", answer), "reset"]
 
 
 def test_the_dialog_gives_the_statements_when_the_app_cannot_drop_the_slot() -> None:
@@ -804,6 +914,18 @@ class _Labels:
         return False
 
 
+class _Page(_Labels):
+    """:class:`_Labels` with a page's buttons and refreshable regions."""
+
+    def button(self, text="", *_a, **_k):
+        self.texts.append(f"button: {text}")
+        return self
+
+    def refreshable(self, fn):
+        fn.refresh = lambda: None
+        return fn
+
+
 @pytest.mark.parametrize(
     "migration_type, slot, shown",
     [
@@ -828,6 +950,23 @@ def test_full_load_only_names_the_slot_its_last_full_load_left(
         again = _Labels()
         dm._render_unused_cdc_slot(again, rig.state, rig.session, job)
         assert again.texts == []
+
+
+def test_the_data_migration_screen_shows_that_slot(monkeypatch) -> None:
+    from dsql_migrator.core.models import StepStatus
+    from tests.test_g12_table_set_after_load import _loaded
+    from tests.test_g25_wire_r6b import _screen
+
+    job = _loaded()
+    job.watermark.slot_name, job.watermark.publication_name = SLOT, PUB
+    screen = _screen(
+        monkeypatch, SourceType.POSTGRES, job=job, status=StepStatus.DONE, stack="absent"
+    )
+    screen.content(lambda: None)
+    assert DROP_SQL not in " ".join(screen.ui.texts)
+    screen.state.migration_type = MigrationType.FULL_LOAD_ONLY
+    screen.content(lambda: None)
+    assert DROP_SQL in " ".join(screen.ui.texts)
 
 
 def test_the_advice_for_another_sessions_stack_names_only_controls_that_exist(rig) -> None:
