@@ -92,6 +92,7 @@ def test_a_computed_position_that_can_be_below_1_is_flagged(position: str) -> No
         "SUBSTRING(email, LOCATE('@', email) + 1)",
         "SUBSTRING(email, 1, LOCATE('@', email) - 1)",
         "SUBSTRING(email, LENGTH(email) - LOCATE('.', REVERSE(email)) + 2)",
+        "SUBSTRING(email, LENGTH(email) - LOCATE('.', REVERSE(email)) + 1)",  # at least 1
         "SUBSTRING(phone, (flags - 1) * 10 + 1, 10)",
         "SUBSTRING(phone, flags)",
         "SUBSTRING(phone, ?)",
@@ -125,6 +126,27 @@ def test_a_case_sensitive_collate_is_left_out(name: str) -> None:
     assert _mysql(f"SELECT id FROM users WHERE email = 'x' COLLATE {name}") == (
         "SELECT id FROM users WHERE email = 'x'", []
     )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        # COLLATE binds more tightly than any operator: only the collation is left out.
+        ("(flags + 1) COLLATE utf8mb4_bin * 2", "(flags + 1) * 2"),
+        ("flags * id COLLATE utf8mb4_bin * 2", "flags * id * 2"),
+        ("2 + flags COLLATE utf8mb4_bin * 3", "2 + flags * 3"),
+        ("flags COLLATE `utf8mb4_bin` + 1", "flags + 1"),
+        ("-flags COLLATE 'utf8mb4_bin' * 2", "-flags * 2"),
+        ("email COLLATE utf8mb4_bin COLLATE utf8mb4_0900_bin", "email"),
+        ("CONCAT(email, 'x') COLLATE utf8mb4_bin LIKE 'a%'", "email || 'x' LIKE 'a%'"),
+    ],
+)
+def test_what_follows_a_collate_is_kept(value: str, expected: str) -> None:
+    assert _mysql(f"SELECT {value} FROM users") == (f"SELECT {expected} FROM users", [])
+
+
+def test_a_collate_with_no_name_is_not_read() -> None:
+    assert [code for code, _ in _mysql("SELECT email COLLATE FROM users")[1]] == ["PARSE_ERROR"]
 
 
 def test_a_case_insensitive_collate_is_left_out_and_flagged_once() -> None:
@@ -251,6 +273,7 @@ def test_a_bit_default_is_the_columns_number() -> None:
         ("SELECT id FROM users WHERE email = 0x41", True),
         ("SELECT IFNULL(active, b'0') FROM users", True),
         ("SELECT b'101'", True),
+        ("SELECT id FROM users WHERE flags = 0x010000000000000001", True),  # MySQL's numbers have 64 bits
     ],
 )
 def test_a_bit_or_hex_literal_of_unknown_meaning_is_flagged(sql: str, typed: bool) -> None:

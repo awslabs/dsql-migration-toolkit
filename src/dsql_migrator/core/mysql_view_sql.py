@@ -595,6 +595,8 @@ class _MySqlViewDialect(_SqlglotMySQL):
       (``2 * 3 ^ 1`` is ``2 * (3 ^ 1)``), and ``|``, ``&`` then ``<<`` / ``>>`` on three
       levels below ``+`` and ``-`` (``4 | 1 & 2`` is ``4 | (1 & 2)``). sqlglot read the five
       on one level, ``(2 * 3) ^ 1`` and ``(4 | 1) & 2``.
+    * ``COLLATE`` binds more tightly than any binary operator, ``x COLLATE c * 2`` is
+      ``(x COLLATE c) * 2``: sqlglot read ``c * 2`` as the collation.
     * ``MATCH a, b AGAINST (...)`` takes its columns without parentheses too, as MySQL stores
       a view's: sqlglot reads them only in parentheses.
     The Query Converter writes the comparisons, ``!`` and the bit operators in parentheses
@@ -604,7 +606,10 @@ class _MySqlViewDialect(_SqlglotMySQL):
     ``(0 = x)``)."""
 
     class Parser(_IsAfterComparison, _ComparisonChains, _SqlglotMySQL.Parser):
-        TERM = {token: node for token, node in _SqlglotMySQL.Parser.TERM.items() if token != TokenType.MOD}
+        TERM = {
+            token: node for token, node in _SqlglotMySQL.Parser.TERM.items()
+            if token not in (TokenType.MOD, TokenType.COLLATE)
+        }
         FACTOR = {**_SqlglotMySQL.Parser.FACTOR, TokenType.MOD: exp.Mod}
         EXPONENT = {TokenType.CARET: exp.BitwiseXor}
         UNARY_PARSERS = {
@@ -670,6 +675,15 @@ class _MySqlViewDialect(_SqlglotMySQL):
                 bang.meta[_BANG] = True
                 return bang
             return self.expression(exp.Not(this=self._parse_equality()))
+
+        def _parse_unary(self) -> Any:
+            this = super()._parse_unary()
+            while this is not None and self._match(TokenType.COLLATE):
+                name = self._parse_string() or self._parse_id_var(any_token=False)
+                if isinstance(name, exp.Identifier) and not name.quoted:
+                    name = exp.var(name.name)
+                this = self.expression(exp.Collate(this=this, expression=name))  # none: a parse error
+            return this
 
         def _parse_bitwise(self) -> Any:
             # | then & then << / >>, each read left to right (^ is EXPONENT's). MySQL has no
@@ -1041,7 +1055,7 @@ def _integer_arguments(node: exp.Expression) -> "list[exp.Expression]":
 # _BITWISE says): arithmetic, the bit operators, the numeric functions and aggregates. Not
 # MIN / MAX: of their argument's type (MAX(name) a string), a number only when it is one.
 _NUMBER_OPERATIONS = tuple(cls for cls in _NUMERIC_OPERATIONS if cls not in (exp.Min, exp.Max))
-# The calls of text whose kind the typing read (kind_of) does not tell.
+# The calls that return text. Of a binary string they return bytes on MySQL, and fail on Aurora DSQL.
 _TEXT_CALLS = (
     exp.DPipe, exp.Replace, exp.Left, exp.Right, exp.Pad, exp.Repeat, exp.Reverse, exp.SubstringIndex,
 )
@@ -1279,9 +1293,16 @@ def _listed(names: "Sequence[str]") -> str:
     return ", ".join(names[:5]) + (" ..." if len(names) > 5 else "")
 
 
+# The number a text starts with, as MySQL reads it: a whole one, and one with a fraction and an
+# exponent. No capturing group: PostgreSQL's SUBSTRING(x, pattern) would return only that.
+_LEADING_INTEGER = r"^[[:space:]]*[+-]?[0-9]+"
+_LEADING_NUMBER = r"^[[:space:]]*[+-]?(?:[0-9]+[.]?[0-9]*|[.][0-9]+)(?:[eE][+-]?[0-9]+)?"
+
+
 def _text_as_number_note(names: "Sequence[str]") -> str:
     """The note on the texts (``names``) MySQL reads as numbers: compared with a number, in
-    arithmetic, a numeric function or an aggregate, or stored in a number column."""
+    arithmetic, a numeric function or an aggregate, or stored in a number column. The CASE is
+    what a CAST of one to a number is written as."""
     one = len(names) == 1
     example = next((name for name in names if re.fullmatch(r'[\w."]+', name)), "x")
     return (
@@ -1289,8 +1310,9 @@ def _text_as_number_note(names: "Sequence[str]") -> str:
         "a number here: '12abc' is 12, and 'abc' is 0. Aurora DSQL refuses that (42883, or 42804 for a "
         "value stored in a number column), or fails at the first value that is not a number (22P02). To "
         f"compare it with a whole number, write the number as text: {example} = '5'. Elsewhere, write "
-        f"CAST({example} AS NUMERIC), or, where some values are not numbers, CASE WHEN {example} ~ "
-        f"'^[0-9]+$' THEN CAST({example} AS NUMERIC) ELSE 0 END."
+        f"CAST({example} AS NUMERIC), or, where some values are not numbers, the number each starts "
+        f"with, as MySQL reads it: CASE WHEN NOT {example} IS NULL THEN COALESCE(CAST(SUBSTRING("
+        f"{example}, '{_LEADING_NUMBER}') AS NUMERIC), 0) END."
     )
 
 
@@ -3374,6 +3396,8 @@ def _rewrite_mysql_calls(
             return common([b.args.get("true") for b in node.args.get("ifs") or ()] + [node.args.get("default")])
         if isinstance(node, (exp.Concat, exp.ConcatWs, exp.GroupConcat, exp.Upper, exp.Lower, exp.Substring, exp.Trim)):
             return "text"
+        if isinstance(node, _TEXT_CALLS):
+            return "text" if kind_of(node.this) != "binary" else None
         if isinstance(node, _PREDICATES):
             return "boolean"  # MySQL's 0 / 1, as a TINYINT(1) is
         return None
@@ -3762,10 +3786,7 @@ def _rewrite_mysql_calls(
         """A string as MySQL reads it as a number: its leading digits after spaces and a
         sign ('1.5' is 1, ' -2x' -2, 'AB' and '' 0) -- with a ``fraction`` and an exponent
         ('1.5abc' is 1.5, '2e1' 20, as an INTERVAL ... SECOND reads it) -- NULL for NULL."""
-        # No capturing group: PostgreSQL's SUBSTRING(x, pattern) would return only that.
-        pattern = r"^[[:space:]]*[+-]?(?:[0-9]+[.]?[0-9]*|[.][0-9]+)(?:[eE][+-]?[0-9]+)?" if fraction else (
-            r"^[[:space:]]*[+-]?[0-9]+"
-        )
+        pattern = _LEADING_NUMBER if fraction else _LEADING_INTEGER
         digits = exp.Cast(
             this=pg_call("SUBSTRING", node.copy(), exp.Literal.string(pattern)), to=exp.DataType.build(to)
         )
@@ -3780,9 +3801,7 @@ def _rewrite_mysql_calls(
         node = node.unnest() if node is not None else None
         if node is None or isinstance(node, (exp.Literal, *_NUMBER_OPERATIONS, *_PREDICATES)):
             return False
-        return kind_of(node) in ("text", "char") or (
-            isinstance(node, _TEXT_CALLS) and kind_of(node.this) != "binary"
-        )
+        return kind_of(node) in ("text", "char")
 
     def member(node: exp.Expression) -> bool:
         """An ENUM or SET column, whose number is not its text's."""

@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from dsql_migrator.core.assessor import CompatibilityAssessor
@@ -33,7 +35,7 @@ _TABLES = [
     _table("users", id="bigint", name="varchar(100)", status="enum('active','blocked')", tags="set('a','b')",
            active="tinyint(1)", points="int", last_login="datetime", birth="date", prefs="json"),
     _table("orders", id="bigint", user_id="bigint", total="decimal(12,2)", coupon="varchar(32)", placed_at="datetime"),
-    _table("meta", id="bigint", meta_value="longtext"),
+    _table("meta", id="bigint", meta_value="longtext", photo="blob"),
 ]
 
 
@@ -76,6 +78,8 @@ def _note(sql: str, *, typed: bool = True) -> str:
         ("SELECT LEFT(name, 3) + 1 FROM users", "LEFT(name, 3)"),
         ("UPDATE users SET points = name", "name"),
         ("INSERT INTO users (id, points) SELECT id, coupon FROM orders", "coupon"),
+        ("SELECT t.y FROM (SELECT RIGHT(coupon, 4) AS y FROM orders) t WHERE t.y = 2024", "t.y"),
+        ("SELECT t.y FROM (SELECT REPLACE(coupon, '-', '') AS y FROM orders) t WHERE t.y > 5", "t.y"),
     ],
 )
 def test_a_text_read_as_a_number_is_reported_and_left_as_written(sql: str, named: str) -> None:
@@ -85,9 +89,63 @@ def test_a_text_read_as_a_number_is_reported_and_left_as_written(sql: str, named
     assert "CAST(" not in _mysql(sql)[0]  # a cast would keep an index from the comparison
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM orders WHERE {} = 2024",
+        "UPDATE orders SET user_id = {}",
+        "SELECT SUM({}) FROM orders",
+        "SELECT MAX({}) + 1 FROM orders",
+        "INSERT INTO users (id, points) SELECT id, {} FROM orders",
+        "SELECT u.id FROM users u JOIN orders o ON u.id = {}",
+        "SELECT t.y FROM (SELECT {} AS y FROM orders) t WHERE t.y = 2024",
+    ],
+)
+def test_the_end_of_a_text_read_as_a_number_is_reported_too(sql: str) -> None:
+    # SUBSTRING(coupon, -4) is written as a CASE, which is text as well.
+    assert "MySQL reads it as a number here" in _note(sql.format("SUBSTRING(coupon, -4)"))
+    assert _mysql("SELECT id FROM orders WHERE SUBSTRING(coupon, -4) = '2024'")[1] == []
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("COALESCE(LEFT(name, 3), 0)", "COALESCE(LEFT(name, 3), CAST(0 AS TEXT))"),
+        ("IF(active, REPLACE(name, 'a', 'b'), points)",
+         "CASE WHEN active THEN REPLACE(name, 'a', 'b') ELSE CAST(points AS TEXT) END"),
+    ],
+)
+def test_a_number_beside_a_part_of_a_text_is_text(value: str, expected: str) -> None:
+    # Aurora DSQL refuses a COALESCE or a CASE of a text and a number (42804).
+    assert _mysql(f"SELECT {value} FROM users") == (f"SELECT {expected} FROM users", [])
+
+
+def test_the_end_of_a_binary_value_is_not_taken_for_text() -> None:
+    # RIGHT(blob, 3): Aurora DSQL has no RIGHT of bytes, so its length is still flagged.
+    assert "whose type cannot be told" in _note("SELECT LENGTH(RIGHT(photo, 3)) FROM meta")
+
+
 def test_the_note_shows_the_change_with_the_statements_own_column() -> None:
     note = _note("UPDATE meta SET meta_value = meta_value + 1")
     assert "meta_value = '5'" in note and "CAST(meta_value AS NUMERIC)" in note
+
+
+def test_the_note_reads_a_text_that_is_not_all_numbers_as_mysql_does() -> None:
+    # SUM(meta_value) of the values a money column holds: a sign, decimals, a space and NULL
+    # are kept, and the rest is the number the text starts with.
+    note = _note("SELECT SUM(meta_value) FROM meta")
+    advised = _leading("meta_value", _FRACTION, "NUMERIC")
+    assert advised in note
+    pattern = _FRACTION.strip("'").replace("[[:space:]]", r"\s")
+    for text, number in (
+        ("12.50", 12.5), ("-5", -5), (" 7", 7), ("+.5", 0.5), ("1,200", 1), ("12abc", 12), ("2e1", 20), ("abc", 0), ("", 0),
+    ):
+        found = re.match(pattern, text)
+        assert float(found.group() if found else 0) == number, text
+    # NULL has no branch in the CASE, so it stays NULL: AVG and COUNT leave it out.
+    assert "ELSE" not in advised and "WHEN NOT meta_value IS NULL THEN" in advised
+    # It is what the converter itself writes for a CAST to a number.
+    assert advised.replace("NUMERIC", "DECIMAL") in _mysql("SELECT CAST(meta_value AS DECIMAL(10,2)) FROM meta")[0]
 
 
 def test_a_formatted_date_compared_with_a_number_is_reported() -> None:
@@ -192,6 +250,8 @@ _JOIN = "FROM orders o JOIN users u ON u.id = o.user_id"
         (f"SELECT *, COUNT(*) {_JOIN} GROUP BY o.id", "u.*"),
         (f"SELECT o.id, name {_JOIN} GROUP BY o.id", "name"),
         (f"SELECT o.id, ROW_NUMBER() OVER (ORDER BY u.name) {_JOIN} GROUP BY o.id", "u.name"),
+        # A window function's MAX is computed after the GROUP BY: no aggregate of the group.
+        (f"SELECT o.id, MAX(u.name) OVER () {_JOIN} GROUP BY o.id", "u.name"),
         ("SELECT o.id, d.n FROM orders o JOIN (SELECT id, COUNT(*) AS n FROM users GROUP BY id) d "
          "ON d.id = o.user_id GROUP BY o.id", "d.n"),
         (f"SELECT x.id FROM (SELECT o.id, u.name {_JOIN} GROUP BY o.id) x", "u.name"),
