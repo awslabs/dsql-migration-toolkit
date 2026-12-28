@@ -61,39 +61,49 @@ def page(monkeypatch, tmp_path):
     _forget()
 
 
-def _connect(session, source: str, target: str) -> None:
-    session.set_source(
-        SourceConnectionConfig(
-            host=source, port=3306, database="shop", username="app",
-        ),
-        SecretValue("typed"),
-    )
-    session.set_source_verified(True)
-    session.set_target(
-        TargetConnectionConfig(cluster_endpoint=target, region="us-east-1")
-    )
-    session.set_target_verified(True)
+def _connect(session, source: "str | None", target: "str | None") -> None:
+    if source is not None:
+        session.set_source(
+            SourceConnectionConfig(
+                host=source, port=3306, database="shop", username="app",
+            ),
+            SecretValue("typed"),
+        )
+        session.set_source_verified(True)
+    if target is not None:
+        session.set_target(
+            TargetConnectionConfig(cluster_endpoint=target, region="us-east-1")
+        )
+        session.set_target_verified(True)
 
 
 def _ends(session) -> tuple:
-    return session.source_config.host, session.target_config.cluster_endpoint
+    source, target = session.source_config, session.target_config
+    return source and source.host, target and target.cluster_endpoint
 
 
-def test_a_reload_keeps_the_password_and_the_endpoints_just_tested(page) -> None:
+@pytest.mark.parametrize("ends", [(True, False), (False, True), (True, True)],
+                         ids=["source only", "target only", "both"])
+def test_a_reload_keeps_the_password_and_the_endpoints_just_tested(page, ends) -> None:
+    def _tested(source, target) -> tuple:
+        return (source if ends[0] else None), (target if ends[1] else None)
+
+    def _assert_kept(session, tested) -> None:
+        assert _ends(session) == tested
+        assert (session.source_verified, session.target_verified) == ends
+        assert (session.source_password is not None) == ends[0]
+
     session = page.load()
-    _connect(session, "src-1", "aaaa.dsql.us-east-1.on.aws")
+    first = _tested("src-1", "aaaa.dsql.us-east-1.on.aws")
+    _connect(session, *first)
     page.save()
-
     session = page.load()
-    assert session.source_password is not None
-    assert _ends(session) == ("src-1", "aaaa.dsql.us-east-1.on.aws")
+    _assert_kept(session, first)
 
-    # Another source and target, tested and not saved yet.
-    _connect(session, "src-2", "bbbb.dsql.us-east-1.on.aws")
-    session = page.load()
-    assert _ends(session) == ("src-2", "bbbb.dsql.us-east-1.on.aws")
-    assert session.source_verified and session.target_verified
-    assert session.source_password is not None
+    # Another source or target, tested and not saved yet.
+    second = _tested("src-2", "bbbb.dsql.us-east-1.on.aws")
+    _connect(session, *second)
+    _assert_kept(page.load(), second)
 
 
 def test_a_new_process_still_restores_the_saved_connections_untested(page) -> None:
