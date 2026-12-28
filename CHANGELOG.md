@@ -5,6 +5,43 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.608
+
+This release removes dead ends in CDC, Full Load, long migrations and deployment.
+
+### Fixed
+
+- **Start CDC uses the source login that you tested last.** After a password change, the connector kept the login from the deploy.
+- **When Start CDC fails for a PostgreSQL source on ECS Fargate or EC2, the tool shows the cause from the connector's log.**
+- **On ECS Fargate and EC2, the MSK prerequisite checks no longer always say that the CDC infrastructure is not deployed.**
+- **The SQL for a dedicated PostgreSQL CDC user works on Amazon RDS and Aurora.**
+- **A failed Delete CDC infrastructure can be finished from the app.** A banner names what is left, such as the replication slot and the secret.
+- **Start over offers to drop the replication slot and publication of a PostgreSQL Full Load without CDC infrastructure,** and deletes the secret of every CDC stack that it deletes.
+- **A CDC stack that is stuck in a failed update is shown as stuck,** with the command to run. It still counts as writing to its tables.
+- **A flood of dead letters no longer uses up the memory.** The app keeps the newest 10,000 and counts all.
+- **The change counts per table cover the whole CDC run,** up to 180 days.
+- **A MySQL text value with a NUL character no longer fails its whole table:** only that row is left out, and the column is named.
+- **A table that stops gives the reason and what to do,** also when its load worker was killed, for example because the task ran out of memory.
+- **A retry of one table no longer completes the Data Migration step while another table is not loaded.**
+- **A browser keeps its session for 90 days after the last visit,** not for 14 days.
+- **A page reload before the first Evaluation keeps the connections that you tested.**
+- **A saved job that cannot be read no longer stops the app from starting.** If the record of an interrupted load is lost, Cut over waits for a new load.
+- **When Aurora DSQL generates a key, the columns that reference it become `bigint` too,** so that their foreign keys are accepted.
+- **The prerequisite checks find a foreign key whose column types do not match,** before the load.
+- **A new primary-key strategy asks before it discards your DDL edits.**
+- **Validation and Cut over report orphan rows separately,** and Validation names a reload or a rebuild only when it helps.
+- **ECS Fargate: a deploy whose task cannot start fails after a few attempts,** and an update goes back to the earlier version. `deploy` prints the reason, and the command that stops a running deploy.
+- **Single EC2 host: the commands for a manual deploy no longer block Amazon MSK,** the port-forward command works in zsh, and AI assist can use every Anthropic model.
+- **The deployment reference has the steps to remove the CDC infrastructure when the app is gone.**
+
+### Upgrade notes
+
+- **Update the app stack with `deploy` or the new template.** An image-only update leaves out the next two changes.
+- **ECS Fargate: the service gets a deployment circuit breaker with rollback.**
+- **IAM: `CdcDeployRole` gets `cloudformation:ContinueUpdateRollback`.** With AI assist on an EC2 host, the role allows every Anthropic model in every Region; narrow it with `BedrockModelArns`.
+- **If you deployed an EC2 host with the earlier manual commands, set `MskEgressCidr` to a range that covers the CDC subnets.**
+- **CDC: the sink plugin stays v61.** You do not have to deploy the CDC infrastructure again.
+
 ## v0.1.607
 
 This release fixes wrong values and wrong results that a review of the whole tool found, and updates the CDC sink plugin to v61.

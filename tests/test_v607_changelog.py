@@ -7,12 +7,9 @@ each fix."""
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 import pytest
-
-from dsql_migrator.core import s3_provision
 
 _ROOT = Path(__file__).resolve().parents[1]
 _CHANGELOG = {"en": "CHANGELOG.md", "ko": "CHANGELOG.ko.md", "ja": "CHANGELOG.ja.md"}
@@ -31,15 +28,13 @@ def _bullets(language: str) -> "list[int]":
 
 
 @pytest.mark.parametrize("language", ("en", "ko", "ja"))
-def test_the_entry_is_on_top_and_the_languages_match(language: str) -> None:
+def test_the_entry_follows_0_1_608_and_the_languages_match(language: str) -> None:
     versions = re.findall(r"^## (v\d+\.\d+\.\d+)$", _text(language), re.MULTILINE)
-    assert versions[:2] == ["v0.1.607", "v0.1.606"]
+    assert versions.index("v0.1.607") == versions.index("v0.1.608") + 1
+    assert versions.index("v0.1.606") == versions.index("v0.1.607") + 1
     assert _bullets(language) == _bullets("en") == [22, 2, 4]
 
 
-def test_the_entry_is_pyprojects_version_and_names_the_sink_plugin() -> None:
-    pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.1.607"
-    assert s3_provision.PLUGIN_VERSION == "v61"
+def test_the_entry_names_the_sink_plugin() -> None:
     for language in _CHANGELOG:
         assert _entry(language).count("(v61)") == 3
