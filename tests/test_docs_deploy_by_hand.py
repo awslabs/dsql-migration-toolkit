@@ -262,8 +262,28 @@ def test_the_pages_on_the_sources_footprint_name_the_replica_identity(lang: str)
     text = chapter.read_text(encoding="utf-8")
     (section,) = [s for s in re.split(r"^##+ ", text, flags=re.M)
                   if "`FLUSH BINARY LOGS`" in s and "publication" in s]
-    assert "`REPLICA IDENTITY FULL`" in readme, lang
-    assert "`REPLICA IDENTITY FULL`" in section, lang
+    big_picture = (chapter.parent / "03-full-load.md").read_text(encoding="utf-8")
+    (row,) = [r for r in big_picture.splitlines()
+              if r.startswith("|") and "`REPLICA IDENTITY FULL`" in r]
+    for place in (readme, section):
+        assert "`REPLICA IDENTITY FULL`" in place, lang
+    # CDC also changes the publication it made: a table selected later is added to it.
+    assert callable(cdc_pg_slot.add_table_to_publication)
+    for place in (readme, row, section):
+        assert place.count("publication") >= 2, (lang, place)
+
+
+@pytest.mark.parametrize("lang", _LANGS)
+def test_the_faq_says_when_the_app_takes_the_cdc_deploy_role(lang: str) -> None:
+    # It said: only to deploy or delete CDC. Start CDC, Stop CDC and the status take it too.
+    faq = (_REPO / "docs" / "manual" / lang / "11-customer-faq.md").read_text(encoding="utf-8")
+    role = {"en": "CDC deploy role", "ko": "CDC 배포 역할", "ja": "CDC 用のデプロイロール"}[lang]
+    uses = {"en": ("deploy", "start", "stop", "delete", "status"),
+            "ko": ("배포", "시작", "중지", "삭제", "상태"),
+            "ja": ("デプロイ", "開始", "停止", "削除", "状態")}[lang]
+    text = " ".join(faq.split())
+    said = text[text.index(role) + len(role):][:140]
+    assert [u for u in uses if u not in said] == [], said
 
 
 def test_the_cdc_stack_is_described_as_the_template_is() -> None:

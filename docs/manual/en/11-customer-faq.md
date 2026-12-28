@@ -635,7 +635,8 @@ You need a database user for the source and an IAM identity for Aurora DSQL.
   CDC.
 - **On ECS Fargate or the EC2 host:** the stack creates the roles, so the person who deploys the
   app stack needs permission to create IAM roles. The app itself has a small role. It takes the
-  CDC deploy role only while it deploys or deletes CDC.
+  CDC deploy role only for operations on the CDC stack: to deploy, start, stop and delete CDC,
+  and to read its status.
 
 This table lists the permissions for each feature. A Full Load needs none of the CDC permissions.
 

@@ -120,7 +120,7 @@ Full Load는 소스 데이터를 절대 바꾸지 않습니다. 도구가 소스
 |---|---|
 | MySQL **Full load + CDC**, 소스가 `gtid_mode=ON`이 아님 | **`FLUSH BINARY LOGS`** 문을 한 번 실행합니다. `RELOAD` 권한이 필요하며, 데이터를 쓰거나 테이블을 잠그지 않습니다. binlog가 새 파일로 넘어갑니다([§3.5](#mysql-시작-지점을-정확하게-맞추기)). |
 | PostgreSQL **CDC** | 논리 복제 슬롯과, 마이그레이션하는 테이블만 담은 publication을 만듭니다. CDC 인프라를 삭제할 때 둘 다 삭제합니다. |
-| PostgreSQL **CDC**, 일부 경우 | [재키잉된 테이블](04-cdc-and-dsql-constraints.md#이-페이지에서-쓰는-용어)에 `REPLICA IDENTITY FULL`을 설정합니다. publication의 `publish_via_partition_root` 설정이 잘못되어 있으면 바로잡습니다. |
+| PostgreSQL **CDC**, 일부 경우 | [재키잉된 테이블](04-cdc-and-dsql-constraints.md#이-페이지에서-쓰는-용어)에 `REPLICA IDENTITY FULL`을 설정합니다. publication의 `publish_via_partition_root` 설정이 잘못되어 있으면 바로잡습니다. Full Load 후에 선택한 테이블은 publication에 추가합니다. |
 | 그 밖의 실행 | 없습니다. |
 
 ### PostgreSQL: 처음 쓰기 전의 확인
