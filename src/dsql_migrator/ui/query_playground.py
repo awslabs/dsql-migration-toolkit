@@ -605,8 +605,8 @@ class PlaygroundStore:
 
 
 # The MySQL type that holds what a column of an Aurora DSQL type (as _edited_types spells it)
-# does: an interval, which is added to a date as a time is, is a time. Any other type has none (a
-# uuid, a jsonb: its functions are not a json's) and is read as "other", as text only.
+# does: an interval, which is added to a date as a time is, is a time (``time interval``). Any other
+# type has none (a uuid, a jsonb: its functions are not a json's) and is read as "other", as text only.
 _MYSQL_TYPE_OF: "dict[str, str]" = {
     **{name: name for name in (
         "smallint", "int", "bigint", "decimal", "real", "float", "double precision", "varchar", "char",
@@ -652,7 +652,8 @@ def _edited_mysql_type(mysql_type: str, applied: str, scale: "Optional[int]") ->
 
     read_as = _MYSQL_TYPE_OF.get(applied, "other")
     kind = _mysql_kind(read_as)
-    if kind == _mysql_kind(mysql_type) or applied == _default_target_type(mysql_type):
+    interval = applied == "interval"
+    if not interval and (kind == _mysql_kind(mysql_type) or applied == _default_target_type(mysql_type)):
         return mysql_type
     if kind == "decimal":
         read_as = f"decimal(38,{scale or 0})"
@@ -660,6 +661,8 @@ def _edited_mysql_type(mysql_type: str, applied: str, scale: "Optional[int]") ->
     digits = re.match(r"(?:datetime|timestamp|time)(\(\d\))", mysql_type)
     if digits and kind in ("datetime", "timestamp", "time"):
         read_as += digits[1]
+    if interval:  # its text can be more than a day, or negative
+        read_as += " interval"
     member = re.match(r"(enum|set)\s*\(", mysql_type)
     if member:
         return f"{read_as} {member[1]}"

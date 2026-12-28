@@ -102,7 +102,7 @@ def test_the_parser_reads_two_adjacent_bangs_as_one() -> None:
     ],
 )
 def test_a_mysql_regexp_like_keeps_its_operands(expression: str, written: str) -> None:
-    assert _auto(f"SELECT id, {expression} FROM b") == f"SELECT id, {written} FROM b"
+    assert _auto(f"SELECT {expression} FROM b") == f"SELECT {written} FROM b"
 
 
 def test_a_view_regexp_like_keeps_its_operands() -> None:

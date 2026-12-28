@@ -5617,7 +5617,7 @@ def test_cutover_screen_offers_the_sign_off_and_unlocks_only_after_it() -> None:
     body = ui.body()
     # Not the old dead end: the acknowledgement is offered...
     assert "The missing rows are explained" in body
-    assert "gap and continue to cut-over" in body
+    assert "Accept the 3-row gap and continue to cut-over" in body
     # ...and the alternative (reach a real match) is named.
     assert "fix the source value(s)" in body
     # The runbook itself is NOT released yet.

@@ -83,7 +83,7 @@ def test_a_derived_tables_and_a_ctes_columns_take_the_type_of_what_they_select()
     OCTET_LENGTH(numeric) -- refused at CREATE VIEW, graded AUTO."""
     ddl, notes = _view(
         "select length(`d`.`total`) AS `a`,length(`d`.`i`) AS `b` from (select sum(`o`.`dec2`) AS "
-        "`total`,`o`.`i` AS `i` from `shop`.`t` `o`) `d`"
+        "`total`,`o`.`i` AS `i` from `shop`.`t` `o` group by `o`.`i`) `d`"
     )
     assert 'OCTET_LENGTH(CAST("d"."total" AS TEXT))' in ddl and 'OCTET_LENGTH(CAST("d"."i" AS TEXT))' in ddl
     assert notes == []

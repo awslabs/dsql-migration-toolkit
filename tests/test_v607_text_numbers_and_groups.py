@@ -122,7 +122,8 @@ def test_a_number_beside_a_part_of_a_text_is_text(value: str, expected: str) -> 
 
 def test_the_end_of_a_binary_value_is_not_taken_for_text() -> None:
     # RIGHT(blob, 3): Aurora DSQL has no RIGHT of bytes, so its length is still flagged.
-    assert "whose type cannot be told" in _note("SELECT LENGTH(RIGHT(photo, 3)) FROM meta")
+    refused, untyped = [note for _code, note in _mysql("SELECT LENGTH(RIGHT(photo, 3)) FROM meta")[1]]
+    assert "42883" in refused and "whose type cannot be told" in untyped
 
 
 def test_the_note_shows_the_change_with_the_statements_own_column() -> None:
@@ -260,7 +261,7 @@ _JOIN = "FROM orders o JOIN users u ON u.id = o.user_id"
 def test_a_joined_tables_column_outside_the_group_by_is_reported(sql: str, named: str) -> None:
     note = _note(sql)
     assert note.startswith(f"{named} is read outside an aggregate") and "42803" in note
-    assert ("MAX() of each column" if named.endswith("*") else f"MAX({named})") in note
+    assert ("ANY_VALUE() of each column" if named.endswith("*") else f"ANY_VALUE({named})") in note
 
 
 @pytest.mark.parametrize(
@@ -392,7 +393,7 @@ def test_a_view_aurora_dsql_refuses_needs_a_review(body: str, said: str) -> None
 def test_9_1_lists_what_aurora_dsql_refuses(lang: str) -> None:
     section = _section_91(lang)
     for fact in (
-        "`42803`", "`MAX(...)`", "`42P10`", "`CAST(s AS SIGNED)`", "`'0000-00-00'`", "`22008`",
+        "`42803`", "`ANY_VALUE(...)`", "`42P10`", "`CAST(s AS SIGNED)`", "`'0000-00-00'`", "`22008`",
         "`name = 5`", "`name = '5'`", "`meta_value + 1`", "`SUM(amount)`", "`CAST(amount AS NUMERIC)`",
         "`points = '3'`", "`status = 'paid'`",
     ):

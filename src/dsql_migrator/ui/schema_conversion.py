@@ -170,6 +170,7 @@ from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
     ObjectApplyStatus,
     OccRetryingSchemaApplier,
     SchemaApplier,
+    SchemaApplyRefusedError,
     StatementApplyResult,
     TargetDdlExecutor,
     TargetExistenceChecker,
@@ -1437,6 +1438,9 @@ class SchemaConversionState:
         self.apply_mode: ApplyMode = ApplyMode.SKIP_IF_EXISTS
         self.replace_confirmed: bool = False
         self.job_id: Optional[str] = None
+        # The step's status, whether it was skipped, and the results before the last Apply all
+        # or Retry failed: what a refused job (SchemaApplyRefusedError) leaves. Never persisted.
+        self.before_apply: "Optional[tuple[StepStatus, bool, Optional[list[ObjectApplyResult]]]]" = None
         # The current screen's refresh callback, recorded by ``content`` on each
         # render so deferred handlers (the REPLACE confirm dialog, the bulk
         # runner shared with the sidebar) can re-render after they act, even
@@ -1894,12 +1898,13 @@ def build_schema_conversion_screen(
     # injected instance always wins).
     from dsql_migrator.ui.data_migration._cdc_live_writers import (
         CdcWriters,
+        cdc_writers_refusal,
         read_cdc_writers,
         render_writers_unread,
         writers_route,
         writers_text,
     )
-    from dsql_migrator.ui.data_migration._models import session_source_type
+    from dsql_migrator.ui.data_migration._models import MigrationType, session_source_type
 
     def _source_type() -> SourceType:
         """The session's CURRENT source engine, re-read on every call."""
@@ -2219,6 +2224,13 @@ def build_schema_conversion_screen(
         (used by "Retry failed" so a retry of a subset does not erase the rest of
         the table); the default replaces the results for a full apply run.
         """
+        status = get_status(session.workflow, WorkflowStep.SCHEMA_CONVERSION)
+        if status is not StepStatus.IN_PROGRESS:
+            conv_state.before_apply = (
+                status, session.schema_conversion_skipped, conv_state.apply_results
+            )
+        # Applying converted DDL means the step is no longer "skipped".
+        session.set_schema_conversion_skipped(False)
         if not merge:
             conv_state.clear_outputs()
         session.set_workflow(
@@ -2226,8 +2238,30 @@ def build_schema_conversion_screen(
                 session.workflow, WorkflowStep.SCHEMA_CONVERSION, StepStatus.IN_PROGRESS
             )
         )
+        migration_state = data_migration_state() if data_migration_state is not None else None
 
         def work(_handle: object) -> None:
+            replaced = (
+                replace_table_names(objects) if mode is ApplyMode.REPLACE and confirmed else []
+            )
+            # The dialog's check again: a CDC pipeline can start while the confirmation is open.
+            refusal = (
+                cdc_writers_refusal(
+                    session, migration_state, replaced, action="this REPLACE drops"
+                )
+                if replaced and migration_state is not None
+                else None
+            )
+            if refusal:
+                refusal = f"Nothing was dropped. {refusal}"
+                log_activity(
+                    ActivityCategory.SCHEMA_CONVERSION,
+                    "schema apply refused",
+                    status=ActivityStatus.FAILURE,
+                    detail=refusal,
+                )
+                raise SchemaApplyRefusedError(refusal)
+
             def _beat_then(fn):
                 """Wrap a per-object callback so it also reports job liveness."""
                 def _wrapped(*args, **kwargs):
@@ -2622,8 +2656,6 @@ def build_schema_conversion_screen(
         prepared = _prepare_apply()
         if prepared is None:
             return
-        # Applying converted DDL means the step is no longer "skipped".
-        session.set_schema_conversion_skipped(False)
         applier, mode, confirmed = prepared
         if objects is None:
             inventory = _inventory()
@@ -2891,6 +2923,11 @@ def build_schema_conversion_screen(
             return None
 
         if mode is ApplyMode.REPLACE and confirmed and replace_table_names(one):
+            # The dialog's check again: a CDC pipeline can start while it is open.
+            writers = await _cdc_writers(replace_table_names(one))
+            if writers.found:
+                _safe_post_await_ui(client, lambda: _open_cdc_block_dialog(writers))
+                return None
             _invalidate_applied_foreign_keys(replace_table_names(one))
         results = await _run.io_bound(
             run_schema_apply, one, applier=applier, mode=mode, confirmed=confirmed,
@@ -3787,6 +3824,11 @@ def build_schema_conversion_screen(
                     target_inventory=target_inventory,
                     ai_candidates=ai_candidates,
                     on_apply_object=apply_object_confirmed,
+                    cdc_only=(
+                        data_migration_state is not None
+                        and getattr(data_migration_state(), "migration_type", None)
+                        is MigrationType.CDC_ONLY
+                    ),
                     on_export_report=export_conversion_report,
                     on_refresh_source=refresh_source,
                     on_refresh_target=refresh_target,
@@ -3969,9 +4011,21 @@ def _install_poll_timer(
         if mapped is None:
             return
         if mapped is StepStatus.FAILED:
-            conv_state.set_error(
-                job_manager.get_error(job_id) or "Schema apply failed."
-            )
+            error = job_manager.get_error(job_id) or "Schema apply failed."
+            reason = error.removeprefix(f"{SchemaApplyRefusedError.__name__}: ")
+            if reason != error and conv_state.before_apply is not None:
+                # The target did not change, so what the step had still holds: a Done step
+                # keeps Data Migration open, where the refusal sends the user.
+                mapped, skipped, results = conv_state.before_apply
+                session.set_schema_conversion_skipped(skipped)  # type: ignore[attr-defined]
+                if results is not None:
+                    conv_state.set_apply_results(results)
+                if mapped is not StepStatus.DONE:
+                    reason += (
+                        ' To open Data Migration, choose "Skip conversion & continue to Data '
+                        'Migration" above.'
+                    )
+            conv_state.set_error(reason)
         elif mapped is StepStatus.DONE:
             # Request a one-shot target-browser refresh when the apply created at
             # least one object, so newly created objects show without the user
@@ -4438,6 +4492,8 @@ def _render_browser_and_preview(
     # to a DIFFERENT DSQL cluster than the one now connected, else None. Passed in rather
     # than derived here so this renderer stays free of session/eval-store coupling.
     stale_target: Optional[tuple] = None,
+    # The migration type is CDC only: nothing loads a table again after a Replace.
+    cdc_only: bool = False,
 ) -> None:
     """Render side-by-side source/target browsers and the selected DDL diff.
 
@@ -5027,6 +5083,7 @@ def _render_browser_and_preview(
                     conversion=conversion_result,
                     references=references,
                     identity_columns=following.get(source_table.name, ()),
+                    cdc_only=cdc_only,
                 )
             _render_preview(
                 ui,
@@ -5461,6 +5518,7 @@ def _render_pk_strategy_picker(
     conversion: Optional[SchemaConversionResult] = None,
     references: Optional[IdentityReferences] = None,
     identity_columns: "Collection[str]" = (),
+    cdc_only: bool = False,
 ) -> None:
     """Per-table primary-key strategy picker (Keep / Server-generated / Composite).
 
@@ -5819,6 +5877,7 @@ def _render_pk_strategy_picker(
             _render_following_columns(
                 ui, table, following_key, conv_state, conversion,
                 tables=tables, references=references, user_edited=_user_edited, align=_align,
+                cdc_only=cdc_only,
             )
         elif not candidates and not identity_ok:
             # No alternative strategy applies to this table, so only Keep is offered --
@@ -5879,6 +5938,14 @@ def _open_discard_edits_dialog(
         dialog.open()
 
 
+# As the foreign key type check of a CDC only migration says (core.prerequisites).
+_CDC_ONLY_NO_REPLACE = (
+    "With CDC only, do not use Replace for a table that is already on Aurora DSQL: Replace "
+    "deletes its rows, and CDC only has no Full Load step. Switch the migration type to Full "
+    "load + CDC and load the table with Drop & reload."
+)
+
+
 def _render_following_columns(
     ui: object,
     table: TableDef,
@@ -5890,12 +5957,14 @@ def _render_following_columns(
     references: IdentityReferences,
     user_edited: "Callable[[TableDef, Collection[str]], bool]",
     align: "Callable[[], Optional[Awaitable[None]]]",
+    cdc_only: bool = False,
 ) -> None:
     """Name the columns that reference ``table``'s identity key: the ones created as bigint
     with it, and the ones a table's DDL still gives a type Aurora DSQL refuses a foreign key
     from. Of these, ``align`` changes the tables that ``user_edited`` tells are not edited (a
     key chosen in an earlier version, or typed in the DDL); the others are the user's. With
-    the foreign keys off nothing is refused, and only the first are named."""
+    the foreign keys off nothing is refused, and only the first are named. ``cdc_only``: a
+    table that is already on the target is not replaced, because no load fills it again."""
     if not following:
         return
     wanted = {name for name, _column in following}
@@ -5925,8 +5994,12 @@ def _render_following_columns(
                     if conv_state.preserve_foreign_keys
                     else "they have the type of the key."
                 )
-                + " Apply these tables too, with Replace if they are already on Aurora DSQL. "
-                "Full Load refuses a row whose value is above 9223372036854775807, the bigint "
+                + " Apply these tables too"
+                + (
+                    f". {_CDC_ONLY_NO_REPLACE} " if cdc_only
+                    else ", with Replace if they are already on Aurora DSQL. "
+                )
+                + "Full Load refuses a row whose value is above 9223372036854775807, the bigint "
                 "maximum."
             ),
         )
@@ -5943,7 +6016,10 @@ def _render_following_columns(
         f"'{table.name}.{table.auto_increment_column}' is bigint, and Aurora DSQL refuses a "
         "foreign key to it from a column of another kind of type."
     )
-    until = "A load that includes both tables does not start until the types match."
+    until = (
+        _CDC_ONLY_NO_REPLACE if cdc_only
+        else "A load that includes both tables does not start until the types match."
+    )
     if not_edited:
         render_notice(
             ui,

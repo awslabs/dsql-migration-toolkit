@@ -452,6 +452,7 @@ Aurora DSQL이 어떤 행을 거부하면, 도구는 그 행을 건너뛰고 나
 | *Failed*: 컬럼 "cannot be loaded without changing its values", 또는 컬럼이 `boolean`이나 `time`에 매핑됨 | 값이 컬럼 타입에 맞지 않습니다. | [맞지 않는 컬럼 해결하기](#맞지-않는-컬럼-해결하기)를 봅니다. |
 | *Failed*: "quarantine cap … reached" | 거부된 행이 너무 많습니다. 보통 공통된 이유가 하나 있습니다. 메시지에 첫 번째 행의 이유가 나옵니다. | 그 이유를 해결하거나 컬럼을 제외한 뒤 **Retry unfinished tables**를 선택합니다. |
 | "a load worker process ended unexpectedly" | 대개 태스크의 메모리가 부족했습니다. | *Tables in parallel*이나 *Batches per table*을 낮추거나, [태스크 메모리를 늘립니다](07-performance-and-tuning.md#태스크-크기-정하기ecs-fargate). 그런 다음 **Retry unfinished tables**를 선택합니다. |
+| "apply this view again in Schema Conversion", "these views" 또는 "3 views again (see the activity log)" | 적재가 도중에 끝났습니다. 테이블을 읽는 뷰는 적재 전에 삭제했는데, 그 뷰가 읽는 테이블이 모두 적재되지는 않았습니다. | 메시지에 고칠 내용이 있으면 먼저 고칩니다. **Retry unfinished tables**를 선택합니다. 그런 다음 Schema Conversion에서 각 뷰의 **Apply to target**을 선택합니다. Full load + CDC 마이그레이션에서는 CDC를 시작하기 전에 하세요. CDC가 실행되는 동안에는 Schema Conversion에서 아무것도 적용할 수 없습니다. 뷰 이름은 활동 로그에 있습니다. |
 | 정지, 크래시, 재시작 뒤에 테이블이 *Pending* 또는 *Failed* | 실행이 중단되었습니다. | 단계가 요청하면 **Connect**에서 두 연결을 확인합니다. 그런 다음 **Retry unfinished tables**를 선택합니다. |
 | *N selected tables do not exist on the target* | 스키마를 적용하지 않았거나 테이블이 삭제되었습니다. | 그 테이블의 Schema Conversion을 적용한 뒤 적재합니다. |
 | *Full Load finished — counts differ from the pre-load estimate* | 소스 행 수가 추정치이기 때문입니다. | 없습니다. 정확한 비교는 Validation으로 합니다. |

@@ -53,9 +53,12 @@ Query Converter は、文をソースの方言 (Connect で選択した **MySQL*
 | 文字列の前の文字セット (`_utf8mb4'x'`、`N'x'`) | 取り除かれます。Aurora DSQL は UTF-8 で格納します。 | 対処は不要です。取り除くと値が変わる場合は要確認になります。 |
 | `COLLATE utf8mb4_bin`、`COLLATE utf8mb4_unicode_ci` | 取り除かれます。大文字と小文字を区別しない照合順序は要確認になります。 | 大文字と小文字を区別せずに比較または並べ替えるには、両辺に `LOWER()` を使います。 |
 | `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`。要確認。 | 結果を確認します。行の順序が重要な場合は、`ORDER BY` を加えます。 |
-| `GROUP BY` に含まれない、結合したテーブルの列。たとえば、`SELECT o.id, u.name ... GROUP BY o.id` の `u.name` | 要確認。Aurora DSQL が拒否します (`42803`)。 | その列を `GROUP BY` に加えるか、`MAX(...)` を使います。 |
+| `GROUP BY` に含まれない、結合したテーブルの列。たとえば、`SELECT o.id, u.name ... GROUP BY o.id` の `u.name` | 要確認。Aurora DSQL が拒否します (`42803`)。 | その列を `GROUP BY` に加えるか、`ANY_VALUE(...)` を使います。 |
+| `GROUP BY` のないクエリで、集計と並べて使う列。たとえば、`SELECT id, COUNT(*) FROM orders WHERE id = 5` の `id` | 要確認。Aurora DSQL が拒否します (`42803`)。 | `ANY_VALUE(id)` を使います。その列が `ORDER BY` にある場合は、`ORDER BY` を外します。このクエリが返すのは 1 行です。 |
 | 選択していない列で `ORDER BY` を行う `SELECT DISTINCT` | 要確認。Aurora DSQL が拒否します (`42P10`)。 | 選択した列で並べ替えるか、外側のクエリで並べ替えます。 |
 | Evaluation の後: 文字列の列に対する `CAST(s AS SIGNED)`、`CAST(s AS DECIMAL(10,2))` | MySQL と同じく、文字列の先頭にある数値を読む式になります。`'12abc'` は 12、`'abc'` は 0 です。 | 対処は不要です。`ENUM` または `SET` の列に対するキャストは要確認になります。 |
+| `CAST(x AS DECIMAL)` | `CAST(x AS DECIMAL(10,0))`。MySQL (`DECIMAL(10,0)`) と同じく、整数に丸めます。Evaluation の後は、`BIGINT` の列のようにすでに整数である値は `CAST(x AS DECIMAL)` のままです。 | 10 桁を超える値がないか確認します。そのような値に対して MySQL は 9999999999 を返します。Aurora DSQL では、`DECIMAL(10,0)` の場合は文が失敗し (`22003`)、`DECIMAL` の場合はすべての桁を返します。 |
+| Evaluation の後: `BLOB`、`BINARY`、`VARBINARY` の列に対する `LEFT`、`RIGHT`、`REPLACE`、`REGEXP` などの文字列関数やパターン照合 | 要確認。Aurora DSQL のこの関数は文字列だけを受け取ります (`42883`)。 | 先頭の n バイトが必要な場合は、`SUBSTRING(x FROM 1 FOR n)` を使います。バイト列が文字列の場合は、先に `CONVERT_FROM(x, 'UTF8')` でデコードします。 |
 | Evaluation の後: 日付の列に書き込む `'0000-00-00'` または存在しない日付 | 要確認。Aurora DSQL が拒否します (`22008`)。 | `NULL` または実在する日付を書きます。[MySQL のゼロの日付と無効な日付](06-limitations.md#mysql-のゼロの日付と無効な日付)を参照してください。 |
 | `MATCH ... AGAINST` | 要確認。Aurora DSQL には全文検索がありません。 | 検索をデータベースの外に移します。たとえば、Amazon OpenSearch Service を使います。 |
 | `CREATE PROCEDURE`、`CREATE FUNCTION`、`CREATE TRIGGER`、`CREATE EVENT` | 要確認。 | ルーチンやトリガーは、PL/pgSQL で書き直します。本体の文は、ここで 1 つずつ変換します。 |

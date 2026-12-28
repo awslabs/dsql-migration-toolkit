@@ -114,7 +114,7 @@ _BIT = "CAST((CAST(i AS BIGINT) >> 1) & 1 AS INT)"
         ("REGEXP_REPLACE('aca', 'c', 'x', i << 1, i << 1)", f"REGEXP_REPLACE('aca', 'c', 'x', {_I2}, {_I2})"),
         ("TRUNCATE(d, i >> 1 & 1)", f"TRUNC(d, {_BIT})"),
         ("LEFT(c, NULLIF(i << 1, 0))", "LEFT(c, CAST(NULLIF(CAST(i AS BIGINT) << 1, 0) AS INT))"),
-        ("LEFT(c, MAX(i << 1))", "LEFT(c, CAST(MAX(CAST(i AS BIGINT) << 1) AS INT))"),
+        ("LEFT(MAX(c), MAX(i << 1))", "LEFT(MAX(c), CAST(MAX(CAST(i AS BIGINT) << 1) AS INT))"),
         ("LEFT(c, (SELECT i << 1))", "LEFT(c, CAST((SELECT CAST(i AS BIGINT) << 1) AS INT))"),
         ("LEFT(c, MAX(i << 1) OVER ())", "LEFT(c, CAST(MAX(CAST(i AS BIGINT) << 1) OVER () AS INT))"),
         ("LEFT(c, (SELECT i << 1 AS k))", "LEFT(c, CAST((SELECT CAST(i AS BIGINT) << 1 AS k) AS INT))"),
@@ -163,7 +163,7 @@ def test_a_view_casts_an_integer_argument_too() -> None:
     for body, written in (
         ("maketime(((`t`.`i` >> 12) & 31),1,1)", "MAKE_TIME(CAST("),
         ("left(`t`.`c`,least((`t`.`i` << 1),3))", "LEFT(t.c, CAST(CASE"),
-        ("left(`t`.`c`,max((`t`.`i` << 1)))", "CAST(MAX(CAST("),
+        ("left(max(`t`.`c`),max((`t`.`i` << 1)))", "CAST(MAX(CAST("),
         ("regexp_substr('aca','c',(`t`.`i` << 1))", "'c', CAST(CAST("),
         ("bit_or(`t`.`tb`)", "BIT_OR(CAST("),
         ("bit_or((`t`.`i` > 1))", "BIT_OR(CAST("),

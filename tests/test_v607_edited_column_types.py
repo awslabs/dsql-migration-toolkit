@@ -102,10 +102,11 @@ def test_a_column_the_edit_keeps_has_its_mysql_type() -> None:
         ("status", "char(1)", "char enum"),
         ("flag", "boolean", "tinyint(1) enum"),
         ("opts", "numeric(3,1)", "decimal(38,1) set"),
-        # A length of time is computed with, and written, as a time of day is.
-        ("at", "interval", "time(3)"),
-        ("dur", "interval day to second", "time"),
-        ("coupon", "interval", "time"),
+        # A length of time is computed with as a time of day is, but its text can be longer than a day.
+        ("at", "interval", "time(3) interval"),
+        ("dur", "interval day to second", "time interval"),
+        ("coupon", "interval", "time interval"),
+        ("status", "interval", "time interval enum"),
         # No MySQL column type holds these: read as text only.
         ("ref", "uuid", "other"),
         ("uid", "uuid", "other binary"),

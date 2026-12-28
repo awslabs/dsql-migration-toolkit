@@ -904,6 +904,86 @@ def test_a_replace_of_a_table_a_pipeline_writes_is_refused(monkeypatch, go) -> N
     assert s.applier.calls == [] and s.jobs.works == []
 
 
+@pytest.mark.parametrize("go", [_apply_all, _retry_failed])
+def test_the_apply_job_is_refused_when_the_pipeline_started_after_the_click(
+    monkeypatch, go
+) -> None:
+    # FAILS WITHOUT THE FIX: nothing looked again, so the job dropped the tables.
+    s, logged = _replace(monkeypatch, results=_failed_items()), []
+    monkeypatch.setattr(sc, "log_activity", lambda _category, action, *, status, detail: logged.append(
+        (action, status.value, detail)))
+    go(s)
+    s.ui.click("Confirm REPLACE")
+    (work,) = s.jobs.works
+    s.account.stacks.append(_stack(cluster="c", tables=ORDERS_AND_ITEMS))
+    with pytest.raises(sc.SchemaApplyRefusedError) as refused:
+        work(SimpleNamespace(job_id="job-1"))
+    first = str(refused.value).split("\n", 1)[0]
+    assert first == (
+        f"Nothing was dropped. The CDC pipeline {OTHER} is writing to tables this REPLACE "
+        "drops: attach it in Data Migration and choose Stop CDC first."
+    )
+    assert s.applier.calls == []
+    assert logged == [("schema apply refused", "failure", str(refused.value))]
+
+
+@pytest.mark.parametrize("confirms", [1, 2])  # 2: the dialog was open in two pages
+@pytest.mark.parametrize("skipped", [False, True])
+@pytest.mark.parametrize("before", [StepStatus.DONE, StepStatus.NOT_STARTED, StepStatus.FAILED])
+@pytest.mark.parametrize("go", [_apply_all, _retry_failed])
+def test_a_refused_apply_job_leaves_the_step_as_it_was(
+    monkeypatch, go, before, skipped, confirms
+) -> None:
+    # FAILS WITHOUT THE FIX: a Done step became Failed, which locked Data Migration, where the
+    # refusal sends the user, and the results of the earlier apply were gone.
+    from dsql_migrator.core.job_manager import JobManager
+
+    s = _replace(monkeypatch, results=_failed_items())
+    results = s.conv_state.apply_results
+    step = WorkflowStep.SCHEMA_CONVERSION
+    s.session.set_workflow(with_status(s.session.workflow, step, before))
+    s.session.set_schema_conversion_skipped(skipped)
+    go(s)
+    for _ in range(confirms):
+        s.ui.click("Confirm REPLACE")
+    assert get_status(s.session.workflow, step) is StepStatus.IN_PROGRESS
+    s.account.stacks.append(_stack(cluster="c", tables=ORDERS_AND_ITEMS))
+    jobs, timers = JobManager(), []
+    s.conv_state.job_id = jobs.submit(s.jobs.works[-1])
+    jobs.wait(s.conv_state.job_id)
+    monkeypatch.setattr(s.ui, "timer", lambda _seconds, fn, **_k: timers.append(fn))
+    for _tab in range(2):  # each open page has its own poll
+        sc._install_poll_timer(s.ui, jobs, s.session, s.conv_state, lambda: None)
+        timers[-1]()
+        assert get_status(s.session.workflow, step) is before
+    done = before is StepStatus.DONE
+    assert is_prerequisite_met(s.session.workflow, WorkflowStep.FULL_LOAD) is done
+    assert s.conv_state.apply_results == results
+    assert s.session.schema_conversion_skipped is skipped
+    assert s.conv_state.error == (
+        f"Nothing was dropped. The CDC pipeline {OTHER} is writing to tables this REPLACE "
+        "drops: attach it in Data Migration and choose Stop CDC first."
+    ) + (
+        "" if done
+        else ' To open Data Migration, choose "Skip conversion & continue to Data Migration" above.'
+    )
+
+
+@pytest.mark.parametrize("mode,button", [
+    (ApplyMode.REPLACE, "Confirm REPLACE"), (ApplyMode.SKIP_IF_EXISTS, "Replace"),
+])
+def test_one_object_is_refused_when_the_pipeline_started_after_the_click(
+    monkeypatch, mode, button
+) -> None:
+    s = _replace(monkeypatch, mode=mode)
+    _one_object(s)
+    s.account.stacks.append(_stack(cluster="c", tables="shop.items"))
+    s.ui.click(button)
+    assert s.applier.calls == []
+    texts = "\n".join(s.ui.texts[s.ui.dialogs[-1]:])
+    assert "REPLACE is blocked" in texts and f"{OTHER} is writing to shop.items now." in texts
+
+
 def test_an_edited_object_is_refused_in_skip_mode_too(monkeypatch) -> None:
     s = _replace(monkeypatch, _stack(cluster="c", tables="shop.items"), mode=ApplyMode.SKIP_IF_EXISTS)
     s.conv_state.set_edited_target_ddl(
@@ -948,6 +1028,12 @@ def test_an_unreadable_account_adds_one_line_to_the_replace_dialog(monkeypatch, 
     texts = replace_screen._dialog_texts(s.ui)
     assert len([t for t in texts if UNREAD in t]) == 1
     assert {"Confirm REPLACE", "Replace"} & {b.text for b in s.ui.buttons}
+
+
+@pytest.mark.parametrize("mtype", list(MigrationType))
+def test_the_object_cards_are_told_when_the_type_is_cdc_only(monkeypatch, mtype) -> None:
+    s = _replace(monkeypatch, mtype=mtype)
+    assert s.browser["cdc_only"] is (mtype is MigrationType.CDC_ONLY)
 
 
 def test_a_view_only_replace_reads_no_stack(monkeypatch) -> None:

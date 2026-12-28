@@ -351,6 +351,7 @@ Aurora DSQL が行を拒否すると、ロードはその行を飛ばし、残�
 | *Failed* で、列が "cannot be loaded without changing its values" と表示される。または、列が `boolean` か `time` に対応付けられていると表示される | 列の型に合わない値があります。 | [型が合わない列を修正する](#型が合わない列を修正する) を参照してください。 |
 | *Failed* で、"quarantine cap … reached" と表示される | 拒否された行が多すぎます。通常は共通の原因が 1 つあります。メッセージには最初の行の理由が示されます。 | その原因を修正するか、列を除外します。その後、**Retry unfinished tables** を選択します。 |
 | "a load worker process ended unexpectedly" と表示される | 通常は、タスクのメモリが不足しました。 | *Tables in parallel* または *Batches per table* を下げるか、[タスクのメモリを増やします](07-performance-and-tuning.md#タスクのサイズを決める-ecs-fargate)。その後、**Retry unfinished tables** を選択します。 |
+| "apply this view again in Schema Conversion"、"these views"、または "3 views again (see the activity log)" と表示される | ロードが途中で終了しました。テーブルを参照するビューはロードの前に削除されましたが、そのビューが参照するテーブルがすべてロードされたわけではありません。 | メッセージに修正すべき内容がある場合は、先に修正します。**Retry unfinished tables** を選択します。その後、Schema Conversion で各ビューの **Apply to target** を選択します。Full load + CDC の移行では、CDC を開始する前に行います。CDC の実行中は、Schema Conversion で何も適用できません。ビューの名前はアクティビティログで確認できます。 |
 | 停止、クラッシュ、再起動の後に、テーブルが *Pending* または *Failed* になっている | 実行が中断されました。 | ステップに求められた場合は、**Connect** で両方の接続を確認します。その後、**Retry unfinished tables** を選択します。 |
 | *N selected tables do not exist on the target* | スキーマが適用されていないか、テーブルが削除されました。 | そのテーブルに Schema Conversion を適用してから、ロードします。 |
 | *Full Load finished — counts differ from the pre-load estimate* | ソースの行数は推定値です。 | 不要です。正確な確認には Validation を実行します。 |

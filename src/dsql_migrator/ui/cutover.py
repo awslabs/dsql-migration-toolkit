@@ -2210,7 +2210,7 @@ def build_cutover_screen(
                     refresh()
 
                 ui.button(  # type: ignore[attr-defined]
-                    f"Accept the {rows}-{row_noun} gap and continue to cut-over",
+                    f"Accept the {rows}-row gap and continue to cut-over",
                     icon="check",
                     on_click=_accept,
                 ).props("no-caps color=primary")

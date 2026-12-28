@@ -282,10 +282,12 @@ def writers_route(
     return text
 
 
-def cdc_writers_refusal(session, migration_state, tables: "Sequence[str]") -> Optional[str]:
-    """BLOCKING: :func:`read_cdc_writers` again on the job thread -- the refusal of a load of
-    ``tables``, or ``None``. The first line alone names the stack and the way on: a job error
-    keeps only that line."""
+def cdc_writers_refusal(
+    session, migration_state, tables: "Sequence[str]", *, action: str = "this run loads"
+) -> Optional[str]:
+    """BLOCKING: :func:`read_cdc_writers` again on the job thread -- the refusal of a load (or
+    of what else ``action`` does) of ``tables``, or ``None``. The first line alone names the
+    stack and the way on: a job error keeps only that line."""
     writers = read_cdc_writers(session, migration_state, tables).found
     if not writers:
         return None
@@ -302,7 +304,7 @@ def cdc_writers_refusal(session, migration_state, tables: "Sequence[str]") -> Op
     elif any(w.rolling_back for w in writers):
         first = f"wait until its failed update is undone, then {first}"
     return (
-        f"The CDC pipeline {stacks} is writing to tables this run loads: {first} first.\n"
+        f"The CDC pipeline {stacks} is writing to tables {action}: {first} first.\n"
         f"{writers_text(writers)} {writers_route(migration_state, writers)}"
     )
 
