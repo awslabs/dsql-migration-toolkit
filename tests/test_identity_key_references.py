@@ -365,7 +365,9 @@ def test_with_cdc_only_the_card_never_says_to_replace_a_loaded_table() -> None:
     state = SchemaConversionState()
     _edited_orders(state)
     _choose(state, IDENTITY)
-    assert "with Replace if they are already on Aurora DSQL" in _render(state, USERS).body()
+    body = _render(state, USERS).body()
+    assert "with Replace if they are already on Aurora DSQL" in body
+    assert "for a table that is already loaded, use Reload specific tables" in body
     ui = _render(state, USERS, cdc_only=True)
     advice = [t for t in ui.texts if "bigint" in t and "Replace" in t]
     assert len(advice) == 2  # the columns made bigint, and the one in the edited DDL
@@ -887,6 +889,33 @@ def test_cdc_only_judges_the_target_and_never_says_only_to_replace() -> None:
     assert check_foreign_key_types([_key()], held, loads_tables=False) == []
 
 
+@pytest.mark.parametrize("cdc", [False, True])
+@pytest.mark.parametrize("ddl_type", ["bigint", "decimal(20,0)"])
+def test_a_loaded_table_is_loaded_again_and_holds_nothing(cdc, ddl_type) -> None:
+    # The DDL alone blocked Start CDC and every reload of a finished Full Load, and the only
+    # way out was a Replace, which emptied the loaded table.
+    held = {"app.orders": {"user_id": "numeric"}, "app.users": {"id": "bigint"}}
+    both = ["app.orders", "app.users"]
+    (row,) = check_foreign_key_types([_key(ddl_type)], held, loaded=both, cdc=cdc)
+    assert row.status is PrerequisiteStatus.WARN and not row.required
+    assert row.detail.endswith(
+        "the foreign keys are added " + ("at cut over." if cdc else "after the load."))
+    assert row.remediation.endswith(
+        "On the Full Load step, load `app.orders` again with Reload specific tables, choosing "
+        f"Drop & reload{', before you start CDC' if cdc else ''}: Replace alone leaves it empty. "
+        "If you do not want foreign keys on Aurora DSQL, turn off Preserve foreign keys in Step 2 "
+        "(Schema Conversion) instead (this applies to all of them).")
+    assert row.remediation.startswith("In Step 2 (Schema Conversion), edit the target DDL") is (
+        ddl_type != "bigint")
+    assert "again with Replace" not in row.remediation
+    # The target holds types that match: nothing to do again.
+    held["app.orders"]["user_id"] = "bigint"
+    assert check_foreign_key_types([_key(ddl_type)], held, loaded=both, cdc=cdc) == []
+    # A child whose load is still to come is judged as before.
+    (row,) = check_foreign_key_types([_key()], held, loaded=["app.users"], cdc=cdc)
+    assert row.status is PrerequisiteStatus.FAIL
+
+
 def test_which_table_of_a_key_is_outside_the_run() -> None:
     applied = _applied(SchemaConversionState(), [USERS, ORDERS])
     for tables, expected in ((["app.users"], "app.orders"), (["app.orders"], "app.users"),
@@ -939,10 +968,12 @@ def test_only_the_foreign_keys_the_migration_adds_are_judged() -> None:
     assert _mismatches(_applied(state, SCHEMA), SCHEMA) == []
 
 
-def _load_screen(monkeypatch, scripts, tables=SCHEMA, migration_type="FULL_LOAD_ONLY"):
+def _load_screen(
+    monkeypatch, scripts, tables=SCHEMA, migration_type="FULL_LOAD_ONLY", job=None
+):
     """The REAL Data Migration screen over ``SCHEMA`` with ``scripts`` stored; its Start
     callback (none for CDC only, which has no Full Load step), and the runs it submitted.
-    ``tables``: the selected ones (default: all)."""
+    ``tables``: the selected ones (default: all); ``job``: the record of an earlier load."""
     import sys
     import types
 
@@ -989,9 +1020,11 @@ def _load_screen(monkeypatch, scripts, tables=SCHEMA, migration_type="FULL_LOAD_
     state = migrations.get_or_create("s1")
     state.bind_session(session)
     state.set_selection(TableSelection(selected_tables=[t.name for t in tables]))
+    state.job_id = "job-1" if job is not None else None
     built: list = []
     content, _header = dm.build_data_migration_screen(
-        sessions, "s1", job_manager=_Jobs({}), eval_store=evals, migration_store=migrations,
+        sessions, "s1", job_manager=_Jobs({"job-1": job} if job is not None else {}),
+        eval_store=evals, migration_store=migrations,
         conv_store=convs,
         migrator_factory=lambda inputs: built.append(inputs) or SimpleNamespace())
     runs = _record_new_start_point_runs(monkeypatch)
@@ -1024,7 +1057,7 @@ def test_a_key_to_a_table_outside_the_run_does_not_stop_the_load(monkeypatch) ->
     assert len(built) == 1
 
 
-def _run_checks(monkeypatch, conv, live, mode, migration_type="FULL_LOAD_ONLY"):
+def _run_checks(monkeypatch, conv, live, mode, migration_type="FULL_LOAD_ONLY", job=None):
     """The Run checks click on the REAL screen, over a target that holds the ``live`` types:
     the report, and its rows for the foreign keys by table."""
     import asyncio
@@ -1047,7 +1080,7 @@ def _run_checks(monkeypatch, conv, live, mode, migration_type="FULL_LOAD_ONLY"):
         source_probe=_FakeSource(), target_probe=_Target(existing={t.name for t in SCHEMA}),
         msk_probe=_FakeMsk()))
     state, *_ = _load_screen(
-        monkeypatch, conv.edited_target_ddls, migration_type=migration_type)
+        monkeypatch, conv.edited_target_ddls, migration_type=migration_type, job=job)
     asyncio.run(clicks["run"](mode))
     report = state.get_prereq_report(mode)
     return report, {r.target: r for r in report.results
@@ -1091,6 +1124,29 @@ def test_run_checks_of_cdc_only_never_empties_a_loaded_table(monkeypatch, ddl_fo
     report, rows = _run_checks(monkeypatch, conv, live, MigrationMode.CDC, "FULL_LOAD_AND_CDC")
     assert report.can_proceed is ddl_follows
     assert "before the load, or choose Drop & reload" in rows["app.users"].remediation
+
+
+def test_run_checks_after_the_full_load_leaves_start_cdc_and_the_reload_open(monkeypatch) -> None:
+    """An earlier version loaded app.orders with a numeric reference to the bigint key."""
+    from tests.test_g12_table_set_after_load import _c, _job
+
+    conv = SchemaConversionState()
+    _edited_orders(conv)
+    _choose(conv, IDENTITY)
+    live = {"app.users": {"id": "bigint"}, "app.orders": {"user_id": "numeric"}}
+    names = [t.name for t in SCHEMA]
+    done = _job("DONE", [_c(n) for n in names], counts=dict.fromkeys(names, 1))
+    report, rows = _run_checks(
+        monkeypatch, conv, live, MigrationMode.CDC, "FULL_LOAD_AND_CDC", job=done)
+    assert rows["app.orders"].status is PrerequisiteStatus.WARN and report.can_proceed
+    assert "load `app.orders` again with Reload specific tables" in rows["app.orders"].remediation
+    # app.orders failed: its load is still to come, and creates it from the DDL.
+    failed = _job(
+        "FAILED", [_c(n, status="FAILED" if n == "app.orders" else "DONE") for n in names],
+        counts=dict.fromkeys(names, 1))
+    report, rows = _run_checks(
+        monkeypatch, conv, live, MigrationMode.CDC, "FULL_LOAD_AND_CDC", job=failed)
+    assert rows["app.orders"].status is PrerequisiteStatus.FAIL and not report.can_proceed
 
 
 def test_the_session_probe_reads_the_live_types() -> None:

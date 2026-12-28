@@ -6171,7 +6171,9 @@ def _render_following_columns(
                 + " Apply these tables too"
                 + (
                     f". {_CDC_ONLY_NO_REPLACE} " if cdc_only
-                    else ", with Replace if they are already on Aurora DSQL. "
+                    else ", with Replace if they are already on Aurora DSQL. Replace deletes "
+                    "their rows: for a table that is already loaded, use Reload specific tables "
+                    "with Drop & reload on the Full Load step instead. "
                 )
                 + "Full Load refuses a row whose value is above 9223372036854775807, the bigint "
                 "maximum."

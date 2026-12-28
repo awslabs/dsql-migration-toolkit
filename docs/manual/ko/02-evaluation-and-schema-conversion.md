@@ -248,11 +248,17 @@ PostgreSQL `numeric` 컬럼이 여기에 해당합니다.
 
 - 바뀌는 컬럼은 카드와 **Conversion warnings**에 표시됩니다. 값이 9,223,372,036,854,775,807보다 큰 행은
   적재되지 않습니다.
-- 이 키를 참조하는 테이블도 다시 적용하세요. Aurora DSQL에 이미 있다면 **Replace**를 쓰세요.
+- 이 키를 참조하는 테이블도 다시 적용하세요. Aurora DSQL에 이미 있다면 **Replace**를 쓰세요. **Replace**는
+  테이블의 행을 삭제합니다. 이미 적재한 테이블이라면 대신 **Reload specific tables**에서 **Drop & reload**를
+  선택하세요.
 - 직접 편집한 DDL은 도구가 바꾸지 않습니다. 카드에 표시된 컬럼을 DDL에서 `bigint`로 바꾸세요.
 
 외래 키의 타입이 서로 맞지 않으면 사전 점검이 실패하고 적재가 시작되지 않습니다. Aurora DSQL에 외래 키가 필요
 없다면 타입을 바꾸는 대신 **Preserve foreign keys**를 끄세요. 이 설정은 모든 외래 키에 적용됩니다.
+
+Full Load로 이미 적재한 테이블이라면 사전 점검은 경고만 합니다. DDL에서 타입을 고친 다음, **Reload specific
+tables**에서 **Drop & reload**를 선택해 테이블을 다시 적재하세요. **Full load + CDC**에서는 CDC를 시작하기 전에
+하세요.
 
 **CDC only**에서는 사전 점검이 Aurora DSQL에 있는 타입을 확인하고, 경고만 합니다. 이때는 **Replace**를 쓰지
 마세요. 테이블의 행이 삭제되는데, CDC only에는 다시 적재할 Full Load 단계가 없습니다. 마이그레이션 유형을

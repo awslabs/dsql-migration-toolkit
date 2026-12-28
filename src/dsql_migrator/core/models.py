@@ -1712,6 +1712,9 @@ class PrerequisiteCheckRequest(BaseModel):
     # (Retry unfinished tables) adds them to CDC's publication before their copy starts, so
     # the existence check does not count them as missing from it.
     cdc_pending_tables: list[str] = Field(default_factory=list)
+    # The tables this migration's Full Load has loaded. FOREIGN_KEY_TYPES then judges what the
+    # target holds, not the DDL, and never says to replace one.
+    loaded_tables: list[str] = Field(default_factory=list)
 
 
 class PrerequisiteReport(BaseModel):

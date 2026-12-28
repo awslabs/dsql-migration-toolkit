@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Iterable, Mapping, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Collection, Iterable, Mapping, Optional, Protocol, Sequence
 
 if TYPE_CHECKING:
     from dsql_migrator.core.catalog_postgres import RowSecurityFacts
@@ -648,14 +648,19 @@ def _change_foreign_key_columns(keys: "Sequence[ForeignKeyColumns]") -> str:
 
 
 def _recreate_foreign_key_tables(
-    pairs: "Sequence[tuple[ForeignKeyColumns, ForeignKeyColumns]]", *, loads_tables: bool
+    pairs: "Sequence[tuple[ForeignKeyColumns, ForeignKeyColumns]]",
+    *,
+    loads_tables: bool,
+    loaded: "Collection[str]",
+    cdc: bool,
 ) -> str:
     """What gives the target the types of the DDL, for one table's ``(DDL, live)`` columns:
-    only a table whose live type is not its DDL's is named, and one that nothing in this run
-    loads (outside it, or CDC only) is loaded again, not only replaced."""
+    only a table whose live type is not its DDL's is named, and one that is ``loaded`` or that
+    nothing in this run loads (outside it, or CDC only) is loaded again, not only replaced."""
     to_edit = [key for key, _live in pairs if not key.types_match]
     in_run: list[str] = []
     outside: list[str] = []
+    again: list[str] = []
     for key, live in pairs:
         stale = [
             name
@@ -666,16 +671,21 @@ def _recreate_foreign_key_tables(
             if _foreign_key_kind(ddl_type) != _foreign_key_kind(live_type)
         ]
         for name in stale or [key.table]:
-            (outside if name == key.not_loaded else in_run).append(f"`{name}`")
+            (
+                outside if name == key.not_loaded else again if name in loaded else in_run
+            ).append(f"`{name}`")
     steps = [_change_foreign_key_columns(to_edit)] if to_edit else []
+    without_keys = (
+        "If you do not want foreign keys on Aurora DSQL, turn off Preserve foreign keys in "
+        "Step 2 (Schema Conversion) instead (this applies to all of them)."
+    )
     if not loads_tables:
-        names = ", ".join(dict.fromkeys((*in_run, *outside)))
+        names = ", ".join(dict.fromkeys((*in_run, *again, *outside)))
         select = f", select {', '.join(dict.fromkeys(outside))} too," if outside else ""
         steps.append(
             f"CDC only has no Full Load step, and Replace deletes the rows of {names}. Switch "
             f"the migration type to Full load + CDC{select} and load {names} with Drop & "
-            "reload. If you do not want foreign keys on Aurora DSQL, turn off Preserve foreign "
-            "keys in Step 2 (Schema Conversion) instead (this applies to all of them)."
+            f"reload. {without_keys}"
         )
         return " ".join(steps)
     if in_run:
@@ -689,6 +699,12 @@ def _recreate_foreign_key_tables(
             f"This run does not load {', '.join(dict.fromkeys(outside))}. Select it too and "
             "load it with Drop & reload: Replace alone leaves it empty."
         )
+    if again:
+        steps.append(
+            f"On the Full Load step, load {', '.join(dict.fromkeys(again))} again with Reload "
+            f"specific tables, choosing Drop & reload{', before you start CDC' if cdc else ''}: "
+            f"Replace alone leaves it empty. {without_keys}"
+        )
     return " ".join(steps)
 
 
@@ -697,6 +713,8 @@ def check_foreign_key_types(
     live_types: "Mapping[str, Mapping[str, str]]",
     *,
     loads_tables: bool = True,
+    loaded: "Collection[str]" = (),
+    cdc: bool = False,
 ) -> "list[PrerequisiteResult]":
     """One row per table with a foreign key Aurora DSQL would refuse for its columns' types
     (42804); none when every key matches.
@@ -708,11 +726,18 @@ def check_foreign_key_types(
 
     ``loads_tables`` False (CDC only): the target is loaded already and the DDL creates
     nothing, so only the target's types are judged, and no row says only to replace a table.
+    The same holds for a table this migration has ``loaded``: a FAIL held Start CDC and the
+    reload that corrects it. ``cdc``: the foreign keys are added at cut over.
     """
     in_ddl: "dict[str, list[ForeignKeyColumns]]" = {}
     on_target: "dict[str, list[tuple[ForeignKeyColumns, ForeignKeyColumns]]]" = {}
     for key in foreign_keys:
-        if loads_tables and key.not_loaded is None and not key.types_match:
+        if (
+            loads_tables
+            and key.not_loaded is None
+            and key.table not in loaded
+            and not key.types_match
+        ):
             in_ddl.setdefault(key.table, []).append(key)
             continue
         held = live_types.get(key.table, {}).get(key.column)
@@ -726,7 +751,7 @@ def check_foreign_key_types(
     title = "Foreign key columns have matching types"
     refused = (
         "Aurora DSQL refuses a foreign key between these types, and the foreign keys are "
-        f"added {'after the load' if loads_tables else 'at cut over'}."
+        f"added {'at cut over' if cdc or not loads_tables else 'after the load'}."
     )
     rows = [
         PrerequisiteResult(
@@ -753,7 +778,9 @@ def check_foreign_key_types(
                 required=False,
                 target=table,
                 detail=f"On the target, {'; '.join(live.mismatch for _, live in pairs)}. {refused}",
-                remediation=_recreate_foreign_key_tables(pairs, loads_tables=loads_tables),
+                remediation=_recreate_foreign_key_tables(
+                    pairs, loads_tables=loads_tables, loaded=loaded, cdc=cdc
+                ),
             )
         )
     return rows
@@ -1772,6 +1799,8 @@ class PrerequisiteChecker:
                     loads_tables=(
                         request.mode is not MigrationMode.CDC or request.records_start_point
                     ),
+                    loaded=set(request.loaded_tables),
+                    cdc=request.mode is MigrationMode.CDC,
                 )
             )
 

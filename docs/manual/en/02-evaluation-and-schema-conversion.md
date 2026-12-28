@@ -256,12 +256,18 @@ foreign key from a `numeric` or `boolean` column to a `bigint` one. This applies
 - The card and the **Conversion warnings** name each column that changes. A row whose value is above
   9,223,372,036,854,775,807 does not load.
 - Apply the tables that reference the key again, with **Replace** if they already exist on Aurora DSQL.
+  **Replace** deletes the rows of a table. For a table that is already loaded, use **Reload specific
+  tables** with **Drop & reload** instead.
 - The tool does not change a table whose DDL you edited. The card names the column. Change it to
   `bigint` in the DDL.
 
 If the types of a foreign key do not match, the prerequisite check fails and the load does not start.
 If you do not want foreign keys on Aurora DSQL, turn off **Preserve foreign keys** instead. This
 applies to all of them.
+
+For a table that Full Load has already loaded, the check only warns. Correct the type in the DDL. Then
+load the table again with **Reload specific tables** and **Drop & reload**. With **Full load + CDC**, do
+this before you start CDC.
 
 With **CDC only**, the check reads the types on Aurora DSQL, and only warns. Do not use **Replace**
 there: it deletes the rows of the table, and CDC only has no Full Load step. Switch the migration type

@@ -1418,6 +1418,11 @@ def build_data_migration_screen(
                     if _check_engine is SourceType.POSTGRES
                     else []
                 ),
+                loaded_tables=[
+                    chunk.chunk_id
+                    for chunk in getattr(_record_for_gate, "chunks", None) or ()
+                    if chunk.status == "DONE"
+                ],
             )
             from nicegui import run
 

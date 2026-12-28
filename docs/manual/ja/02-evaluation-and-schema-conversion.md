@@ -208,10 +208,12 @@ MySQL の `AUTO_INCREMENT` キーと、PostgreSQL の `serial` キーまたは i
 **このキーを参照する `numeric` 列または `boolean` 列も `bigint` になります。** Aurora DSQL は、`numeric` 列や `boolean` 列から `bigint` 列への外部キーを拒否します。MySQL の `BIGINT UNSIGNED` 列と `TINYINT(1)` 列、PostgreSQL の `numeric` 列が該当します。
 
 - 変わる列は、カードと **Conversion warnings** に表示されます。値が 9,223,372,036,854,775,807 を超える行はロードされません。
-- このキーを参照するテーブルも、もう一度適用します。Aurora DSQL にすでに存在する場合は **Replace** を使います。
+- このキーを参照するテーブルも、もう一度適用します。Aurora DSQL にすでに存在する場合は **Replace** を使います。**Replace** はテーブルの行を削除します。すでにロードしたテーブルでは、代わりに **Reload specific tables** で **Drop & reload** を選択します。
 - 編集した DDL は、ツールが変更しません。カードに表示された列を、DDL で `bigint` に変更します。
 
 外部キーの型が一致しない場合、前提条件チェックが失敗し、ロードは開始されません。Aurora DSQL に外部キーが不要な場合は、型を変える代わりに **Preserve foreign keys** をオフにします。この設定は、すべての外部キーに適用されます。
+
+Full Load ですでにロードしたテーブルについては、前提条件チェックは警告するだけです。DDL で型を修正します。その後、**Reload specific tables** で **Drop & reload** を選択し、テーブルをロードし直します。**Full load + CDC** では、CDC を開始する前に行います。
 
 **CDC only** では、前提条件チェックは Aurora DSQL にある型を調べ、警告するだけです。この場合、**Replace** は使わないでください。テーブルの行が削除されますが、CDC only には、ロードし直すための Full Load ステップがありません。移行タイプを **Full load + CDC** に切り替え、**Drop & reload** でテーブルをロードします。
 
