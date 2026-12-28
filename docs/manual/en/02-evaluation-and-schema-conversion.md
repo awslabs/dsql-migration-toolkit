@@ -786,7 +786,8 @@ specifics](06-limitations.md#postgresql-specifics) gives the full steps.
 |---|---|---|---|---|
 | `"char"`, `name`, `oid` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | PostgreSQL system types. Change the column to `char(1)`, `varchar(63)` or `bigint`. |
 | `jsonpath`, `pg_lsn`, `xid`, `regclass` (and `regtype`, `regproc`, …) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives NULL | PostgreSQL system types. Change the column to `text`. |
-| Extension types: `citext`, `hstore`, `ltree`, PostGIS `geometry` and `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL has no extensions. Change the column to `text`, and Full Load copies the value's text form. A `citext` column then compares case-sensitively. With CDC, `geometry` and `geography` need a setting on the source to keep [a large value an `UPDATE` leaves unchanged](06-limitations.md#large-values-an-update-leaves-unchanged). |
+| Extension types: `citext`, `ltree`, PostGIS `geometry` and `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL has no extensions. Change the column to `text`, and Full Load copies the value's text form. A `citext` column then compares case-sensitively. With CDC, `geometry` and `geography` need a setting on the source to keep [a large value an `UPDATE` leaves unchanged](06-limitations.md#large-values-an-update-leaves-unchanged). |
+| Extension type: `hstore` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives altered | Change the column to `text`. Full Load writes the value's text form (`"color"=>"red"`), and CDC writes it as JSON (`{"color":"red"}`). |
 | Extension types: pgvector `vector`, `halfvec`, `sparsevec`, and `cube` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives NULL | Change the column to `jsonb` or `text` (`text` for `sparsevec`). CDC cannot carry it, whichever type you choose. |
 
 #### Collations and unindexable columns

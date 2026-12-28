@@ -2361,11 +2361,11 @@ Resources:
         # placeholder in the column:
         #   * read again: every string type (text, varchar, json, jsonb, citext, hstore, ...)
         #     and text[], varchar[], json[], jsonb[], integer[], bigint[] and date[].
-        #   * bytea: the sink recognizes the placeholder and leaves the column out.
+        #   * bytea and uuid[]: the sink recognizes the placeholder and leaves the column out,
+        #     so Aurora DSQL keeps the value (it refuses the row when the column is NOT NULL).
         #   * every other array (real[], numeric(p,s)[], ...), a domain over an array,
         #     PostGIS geometry and geography, and scalar numeric: the column arrives NULL. If
         #     it is NOT NULL, the connector stops.
-        #   * uuid[]: arrives as a made-up UUID.
         # Only REPLICA IDENTITY FULL on the source table, which the operator sets, carries
         # those values: the prerequisite check names the columns and the statement.
         # reselect.null.values stays "false", so a genuine NULL is never read again. MySQL

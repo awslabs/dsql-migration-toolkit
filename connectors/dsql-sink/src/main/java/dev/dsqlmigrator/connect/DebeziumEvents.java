@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
@@ -82,6 +83,14 @@ final class DebeziumEvents {
   private static final byte[] TOAST_UNAVAILABLE_PLACEHOLDER_BYTES =
       TOAST_UNAVAILABLE_PLACEHOLDER.getBytes(StandardCharsets.UTF_8);
 
+  // What Debezium 2.7.4's PostgresValueConverter makes of it in a uuid[]: one name-based UUID.
+  private static final String TOAST_PLACEHOLDER_UUID =
+      UUID.nameUUIDFromBytes(TOAST_UNAVAILABLE_PLACEHOLDER_BYTES).toString();
+
+  // ... and in an hstore (hstore.handling.mode=json): itself as the one key and its value.
+  private static final String TOAST_PLACEHOLDER_HSTORE =
+      "{\"" + TOAST_UNAVAILABLE_PLACEHOLDER + "\":\"" + TOAST_UNAVAILABLE_PLACEHOLDER + "\"}";
+
   // Where Debezium puts a column's source type for the types datatype.propagate.source.type
   // matches (on the row schema, never on the key schema).
   private static final String SOURCE_COLUMN_TYPE_PARAMETER = "__debezium.source.column.type";
@@ -113,7 +122,7 @@ final class DebeziumEvents {
     //   - PG bit/varbit rendered as the bit-string text (see convertField / pgBitString).
     // A MySQL -- or unknown -- source keeps byte-identical prior behavior (MySQL
     // BIT stays an integer; the sentinel string is only ever real user data there).
-    boolean pgSource = source != null && "postgresql".equals(optString(source, "connector"));
+    boolean pgSource = isPostgresSource(envelope);
 
     List<String> pkColumns = new ArrayList<>();
     List<Object> pkValues = new ArrayList<>();
@@ -618,17 +627,12 @@ final class DebeziumEvents {
    * surface any residual gap -- a bounded, detectable gap is strictly better than silently
    * writing the sentinel string into the column.
    *
-   * <p><b>Known v1 limitation (unchanged TOASTed {@code numeric}):</b> Debezium substitutes
-   * a DETECTABLE placeholder only for string- and bytes-schema'd columns (text/varchar/
-   * char/json/jsonb and bytea) -- the realistic large-value types. For an unchanged TOASTed
-   * {@code numeric} its value converter yields a plain {@code NULL} (not the sentinel), which
-   * this method cannot distinguish from a genuine {@code NULL} update, so such a column is
-   * NOT omitted and the upsert would overwrite the real value with NULL. This requires a
-   * {@code numeric} large enough to be stored out-of-line (thousands of digits, &gt;~2 KiB) --
-   * effectively unreachable for real data (business numbers never reach that size; "very
-   * large values" are text/blob, which ARE handled). The robust fix is Debezium's
-   * {@code ReselectColumnsPostProcessor} (re-query the unavailable column from the source by
-   * PK), to be enabled on the source connector and validated live in Phase F.
+   * <p><b>Known limitation:</b> Debezium marks an unchanged TOASTed value only in the types
+   * {@link #isToastPlaceholder} reads. A {@code numeric} of thousands of digits, an array of any
+   * other element type and a PostGIS value arrive as a plain {@code NULL}, which this method
+   * cannot tell from an UPDATE that set NULL, so the upsert writes it over the real value. The
+   * source connector's {@code ReselectColumnsPostProcessor} reads such a value again from the
+   * source where it can; the prerequisite check names the columns it cannot cover.
    *
    * @return false when a placeholder column was omitted (the image is partial), else true
    */
@@ -651,21 +655,45 @@ final class DebeziumEvents {
   }
 
   /**
-   * True when a raw after-image value is Debezium's TOAST unavailable-value placeholder --
-   * as the sentinel string (text/varchar/char/json/jsonb columns) or its UTF-8 bytes (a
-   * bytea column). Checked on the RAW value BEFORE type conversion so a {@code json}
-   * sentinel is caught before it would be wrapped in a {@code PGobject}. Only consulted for
-   * a PostgreSQL source (see {@link #extractAfterImage}), so a MySQL row that happens to
-   * carry this exact string is never affected.
+   * True when a raw after-image value is Debezium's TOAST unavailable-value placeholder:
+   *
+   * <ul>
+   *   <li>the sentinel string (text/varchar/char/json/jsonb), or its UTF-8 bytes (bytea);
+   *   <li>an array holding only it (text[], varchar[], json[], jsonb[]) or only the UUID made
+   *       from it (uuid[]);
+   *   <li>an array of its 28 bytes as numbers (integer[], bigint[], date[]);
+   *   <li>an hstore's JSON with it as the one key and value.
+   * </ul>
+   *
+   * Checked on the RAW value BEFORE type conversion so a {@code json} sentinel is caught before
+   * it would be wrapped in a {@code PGobject}. Only consulted for a PostgreSQL source (see
+   * {@link #extractAfterImage}), so a MySQL row that happens to carry this exact string is
+   * never affected.
    */
   private static boolean isToastPlaceholder(Object raw) {
     if (raw instanceof String s) {
-      return TOAST_UNAVAILABLE_PLACEHOLDER.equals(s);
+      return TOAST_UNAVAILABLE_PLACEHOLDER.equals(s) || TOAST_PLACEHOLDER_HSTORE.equals(s);
     }
     if (raw instanceof byte[] b) {
       return Arrays.equals(b, TOAST_UNAVAILABLE_PLACEHOLDER_BYTES);
     }
-    return false;
+    if (!(raw instanceof List<?> elements)) {
+      return false;
+    }
+    if (elements.size() == 1) {
+      Object only = elements.get(0);
+      return TOAST_UNAVAILABLE_PLACEHOLDER.equals(only) || TOAST_PLACEHOLDER_UUID.equals(only);
+    }
+    if (elements.size() != TOAST_UNAVAILABLE_PLACEHOLDER_BYTES.length) {
+      return false;
+    }
+    for (int i = 0; i < elements.size(); i++) {
+      if (!(elements.get(i) instanceof Number n)
+          || n.doubleValue() != TOAST_UNAVAILABLE_PLACEHOLDER_BYTES[i]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -725,6 +753,12 @@ final class DebeziumEvents {
               + " written to a table read from a split name.");
     }
     return ns + "." + table;
+  }
+
+  /** Whether a change envelope comes from a PostgreSQL source (its {@code source.connector}). */
+  static boolean isPostgresSource(Struct envelope) {
+    Struct source = envelope != null ? optStruct(envelope, "source") : null;
+    return source != null && "postgresql".equals(optString(source, "connector"));
   }
 
   private static String optString(Struct struct, String field) {

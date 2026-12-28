@@ -149,7 +149,7 @@ ROW_PROBES: "dict[tuple[str, str], dict[str, list[Probe]]]" = {
     ("postgres", "integer[] | text[]"): {"extra": [
         Probe("character varying(20)[]"), Probe("numeric(10,2)[]"),
         Probe("timestamp with time zone[]"), Probe("ch02.mood[]")]},
-    ("postgres", "citext | hstore | ltree | geometry | geography"): {"extra": [
+    ("postgres", "citext | ltree | geometry | geography"): {"extra": [
         Probe("geometry(Point,4326)")]},
 }
 # Built-in range / multirange types carry a typtype the enrich step records as their kind.

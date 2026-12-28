@@ -605,7 +605,7 @@ Aurora DSQL は、`INSERT`、`UPDATE`、`WHERE` にあるこのような日付�
 
 #### CDC が対応していない拡張機能の型
 
-CDC が対応している拡張機能の型は、`citext`、`hstore`、`ltree`、`isbn`、PostGIS の `geometry` と `geography`、およびこれらの配列だけです。
+CDC が対応している拡張機能の型は、`citext`、`hstore`、`ltree`、`isbn`、PostGIS の `geometry` と `geography`、およびこれらの配列だけです。`hstore` の値は、CDC では JSON (`{"color":"red"}`) で、Full Load ではテキスト形式 (`"color"=>"red"`) で書き込まれます。そのため、列に 2 つの形式が混在します。dead letter は発生せず、CHECKSUM でしか確認できません。
 
 それ以外の拡張機能の型の列は、CDC では送られません。例として、pgvector の `vector`、`halfvec`、`sparsevec` のほか、`cube`、`seg`、`lquery`、`isbn` 以外の `isn` の型があります。Full Load では、これらの列も移行されます。
 
@@ -635,10 +635,10 @@ PostgreSQL は、大きな値 (約 2 KB 以上) を行の外に格納します�
 | 列 | このような `UPDATE` の影響 |
 |---|---|
 | `real[]`、`double precision[]`、`numeric(p,s)[]`、`smallint[]`、`boolean[]`、`timestamp[]` などのその他の配列、配列に対するドメイン、PostGIS の `geometry` と `geography` | CDC が、Aurora DSQL の値を NULL で上書きします。 |
-| `uuid[]` | CDC が、ソースにない UUID で値を上書きします。 |
+| `NOT NULL` の `uuid[]` | Aurora DSQL がその `UPDATE` を拒否し (`23502`)、CDC は dead letter にします。 |
 | 最初の行の列が `NOT NULL` の場合 | ソースコネクタが停止し、**すべてのテーブルの CDC が止まります**。 |
 
-`integer[]`、`bigint[]`、`text[]`、`varchar[]`、`date[]`、`json[]`、`jsonb[]` の列は影響を受けません。Full Load は、すべての値を移行します。値が上書きされても dead letter は発生せず、違いは CHECKSUM で確認できます。
+`integer[]`、`bigint[]`、`text[]`、`varchar[]`、`date[]`、`json[]`、`jsonb[]` の列と、NULL を許容する `uuid[]` の列は影響を受けません。Full Load は、すべての値を移行します。値が上書きされても dead letter は発生せず、違いは CHECKSUM で確認できます。
 
 テーブルに大きな値がすでに格納されている場合、前提条件チェックの *Every column's type can be carried by CDC* に、該当する列が表示されます。移行が止まるのは、`NOT NULL` の列に大きな値が見つかった場合だけです。
 
@@ -761,10 +761,12 @@ PostgreSQL 13 から 18 までをサポートしています。17 と 18 には�
 | sink プラグイン v51 より前 | 列が正確に保持できない値を、拒否せずに変えて書き込みます。 | 影響を受けたテーブルをロードし直し、CHECKSUM で検証します。 |
 | sink プラグイン v53 より前 | 一意の値の競合が、5 分間の待機なしで即座に dead letter になります。 | dead letter になったテーブルをロードし直します。 |
 | sink プラグイン v54 より前 | 古い日付が、変わった値で格納されます。[後述の説明](#sink-プラグイン-v54-より前の日付) を参照してください。 | 影響を受けたテーブルをロードし直し、CHECKSUM で検証します。 |
+| sink プラグイン v61 より前 | Schema Conversion で型を変更した列への変更が、dead letter になることがあります。 | [該当する列](04-cdc-and-dsql-constraints.md#型を変更した列) を参照してください。 |
 
 - **0.1.566 以前。** スタックには、最後に実行したときの `gtid_mode` の記録がありません。0.1.565 以前が記録した開始位置にも、この記録がありません。
 - **sink プラグイン v51 より前。** リキーされたテーブルで先頭のキー列の値が変わると、行が失われることがあります。挿入が dead letter になり、その後に削除が適用されるためです。
 - **sink プラグイン v54 より前。** PostgreSQL の無限の日付またはタイムスタンプが、誤った値で格納されるか、sink を停止させることがあります。
+- **sink プラグイン v61 より前。** `text` の列の PostGIS の値を、Full Load と異なる形式 (`\x0101…`) で書き込みます。大きな `uuid[]` の値を変更しない `UPDATE` は、その値を、ソースにない UUID で上書きします。影響を受けたテーブルをロードし直してください。
 
 #### `gtid_mode=ON` と 0.1.565 以前
 

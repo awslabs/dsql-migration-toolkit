@@ -146,6 +146,7 @@ from dsql_migrator.ui.data_migration._cdc_drift_fix import (  # noqa: F401
     _DROP_COLUMN_TOAST_PG,
     _CHECK_WHY_PG,
     _drift_why,
+    _edited_type_runbook,
     _CORROBORATED_KINDS,
     _catalog_confirming_changes,
     _catalog_label,

@@ -521,6 +521,66 @@ class DebeziumEventsTest {
   }
 
   @Test
+  void anUnchangedArrayOrHstorePlaceholderIsOmitted() {
+    // What Debezium 2.7.4 sends for an unchanged out-of-line array or hstore whose value could
+    // not be read again. FAILS WITHOUT THE FIX (plugin v60): each was written over the real
+    // value -- a made-up UUID in a uuid[], 28 character codes in an int[] or a date[].
+    byte[] sentinel =
+        DebeziumEvents.TOAST_UNAVAILABLE_PLACEHOLDER.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    List<Integer> ints = new java.util.ArrayList<>();
+    List<Long> longs = new java.util.ArrayList<>();
+    for (byte b : sentinel) {
+      ints.add((int) b);
+      longs.add((long) b);
+    }
+    Schema text = Schema.OPTIONAL_STRING_SCHEMA;
+    Schema uuid = SchemaBuilder.string().optional().name(DebeziumTypeConverter.UUID_TYPE).build();
+    Schema date = SchemaBuilder.int32().optional().name(DebeziumTypeConverter.DATE).build();
+    Schema json = SchemaBuilder.string().optional().name(DebeziumTypeConverter.JSON_TYPE).build();
+    String word = DebeziumEvents.TOAST_UNAVAILABLE_PLACEHOLDER;
+    String made = java.util.UUID.nameUUIDFromBytes(sentinel).toString();
+    assertEquals("b68a35a7-17ad-35b3-af2a-ae46edb4545a", made); // as measured
+    Object[][] cases = {
+      {SchemaBuilder.array(text).optional().build(), List.of(word), List.of(word, "b")},
+      {SchemaBuilder.array(json).optional().build(), List.of(word), List.of("\"" + word + "\"")},
+      {SchemaBuilder.array(uuid).optional().build(), List.of(made), List.of(made, made)},
+      {
+        SchemaBuilder.array(Schema.OPTIONAL_INT32_SCHEMA).optional().build(),
+        ints,
+        ints.subList(0, 27)
+      },
+      {SchemaBuilder.array(Schema.OPTIONAL_INT64_SCHEMA).optional().build(), longs, List.of(95L)},
+      {SchemaBuilder.array(date).optional().build(), ints, List.of(95)},
+      {
+        json, // an hstore: hstore.handling.mode=json
+        "{\"" + word + "\":\"" + word + "\"}",
+        "{\"" + word + "\":\"" + word + "\",\"a\":\"1\"}"
+      },
+    };
+    for (Object[] c : cases) {
+      Schema row =
+          SchemaBuilder.struct().field("id", Schema.INT64_SCHEMA).field("v", (Schema) c[0])
+              .optional().build();
+      Schema envelope =
+          SchemaBuilder.struct()
+              .field("op", Schema.STRING_SCHEMA)
+              .field("after", row)
+              .field("source", ENGINE_SOURCE)
+              .build();
+      for (int i = 1; i <= 2; i++) {
+        Struct change =
+            new Struct(envelope)
+                .put("op", "u")
+                .put("after", new Struct(row).put("id", 1L).put("v", c[i]))
+                .put("source", engineSource("postgresql", "t"));
+        ChangeEvent event = DebeziumEvents.parse(record(key(1L), change, "dsqlcdc.app.t"));
+        assertEquals(
+            i == 1 ? List.of("id") : List.of("id", "v"), event.columns(), String.valueOf(c[i]));
+      }
+    }
+  }
+
+  @Test
   void unqualifiedWhenSourceHasNoSchemaOrDb() {
     // Defensive: a source block with only a table name yields the bare table
     // (DSQL resolves it against the connection search_path).

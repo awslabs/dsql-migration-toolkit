@@ -1356,6 +1356,9 @@ def _render_full_load_step(
     # ...and a selected PostgreSQL table's inet primary key is text on Aurora DSQL or in the
     # DDL the load creates it from (pre_load_inet_text_key_warning). A fourth, never a hold.
     pre_load_inet_key_warning: Optional[tuple[str, str]] = None,
+    # ...and a selected table has a column whose edited type the deployed CDC infrastructure's
+    # sink plugin cannot write (pre_load_edited_type_warning). A fifth, never a hold.
+    pre_load_edited_type_warning: Optional[tuple[str, str]] = None,
 ) -> None:
     """Render the Full Load step: confirm the selected workloads, then run it.
 
@@ -2160,6 +2163,14 @@ def _render_full_load_step(
             tone="warning",
             header=pre_load_inet_key_warning[0],
             body=pre_load_inet_key_warning[1],
+        )
+    # ...or a column whose edited type the deployed sink plugin cannot write.
+    if pre_load_edited_type_warning and job is None and status is not StepStatus.IN_PROGRESS:
+        render_notice(
+            ui,
+            tone="warning",
+            header=pre_load_edited_type_warning[0],
+            body=pre_load_edited_type_warning[1],
         )
 
     if status is StepStatus.IN_PROGRESS:

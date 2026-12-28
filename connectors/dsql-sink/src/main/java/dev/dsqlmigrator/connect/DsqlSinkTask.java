@@ -115,15 +115,14 @@ import software.amazon.awssdk.services.cloudwatch.model.StandardUnit;
  * more decimal places than a {@code numeric(p,s)} keeps, or a fraction for an integer column
  * ({@link ValueFit}, fed by a per-table catalog read cached on this task).
  *
- * <p><b>Network-address columns (plugin v58).</b> The same pre-write pass -- for a delete too --
- * reads which of the table's columns are {@code inet}, {@code cidr}, {@code macaddr} or
- * {@code macaddr8} ({@link ValueFit.TargetTypeCache#untyped}) and keeps that set with the event
- * ({@link Applicable#untyped}), so no catalog read ever runs inside a chunk transaction or a
- * one-row replay. {@link #bind} then sends a string for one of those columns untyped
- * ({@code java.sql.Types.OTHER}), and Aurora DSQL parses it as the column's type; Debezium sends
- * these values as plain strings, which bound as {@code varchar} Aurora DSQL rejects (42804, and
- * 42883 on a key compare). A {@code text} column (the type the tool gave them before v0.1.592),
- * a MySQL table, or a table whose column types could not be read binds exactly as before.
+ * <p><b>How a value binds (plugin v61).</b> The same pre-write pass -- for a delete too -- keeps
+ * the table's column types with the event ({@link Applicable#types}), so no catalog read ever
+ * runs inside a chunk transaction or a one-row replay. {@link #bind} then sends a string for any
+ * column but a text, varchar or char one untyped, for Aurora DSQL to parse as the column's type
+ * (as {@code varchar} it is rejected: 42804, or 42883 on a key compare), and a delete's key of
+ * another type for a text, varchar or char column as its text. A PostGIS value for such a column
+ * is PostGIS's own text, upper-case hex ({@link #postgisText}). A table whose column types could
+ * not be read binds each value by its own type.
  *
  * <p><b>The column a 22001 / 22003 refused (plugin v59).</b> Aurora DSQL's "value too long for
  * type character varying(n)", "numeric field overflow" and "integer out of range" name no column.
@@ -208,8 +207,8 @@ public class DsqlSinkTask extends SinkTask {
   private Connection connection;
   private ErrantRecordReporter dlqReporter; // null if the runtime has no DLQ wired
 
-  // The target column types the value-fit guard checks against, and the network-address
-  // columns bind() sends untyped (see ValueFit): one catalog read per newly seen table, then at
+  // The target column types the value-fit guard checks against and bind() chooses each value's
+  // bind type by (see ValueFit): one catalog read per newly seen table, then at
   // most one per ValueFit.TTL_NANOS per table, dropped on 42703/42P01/3F000 and on a type
   // mismatch, 42804/42883 (ValueFit.invalidatesTargetTypes). Read only in a put's pre-write
   // pass, never inside a write transaction. In memory, per task: Stop CDC deletes the
@@ -256,10 +255,10 @@ public class DsqlSinkTask extends SinkTask {
 
   /**
    * The WARN when a table's Aurora DSQL column types cannot be read (permanent error). The read
-   * has two uses since plugin v58, and both are off for the table: the value-fit check of its
-   * inserts and updates, and the untyped bind of a network-address string, which therefore binds
-   * as varchar and is rejected (42804; 42883 on a delete's key compare). The read runs again on
-   * the table's next put once {@link ValueFit#UNKNOWN_RETRY_NANOS} have passed, or as soon as
+   * has two uses, and both are off for the table: the value-fit check of its inserts and
+   * updates, and the bind of a string for a column that is not a character one, which therefore
+   * goes as varchar and is rejected (42804; 42883 on a delete's key compare). The read runs again
+   * on the table's next put once {@link ValueFit#UNKNOWN_RETRY_NANOS} have passed, or as soon as
    * Aurora DSQL rejects one of its writes with a SQLSTATE that drops the entry
    * ({@link ValueFit#invalidatesTargetTypes}). Table name and SQLSTATE only, never a value
    * (Property 7). Package-private for tests.
@@ -267,10 +266,10 @@ public class DsqlSinkTask extends SinkTask {
   static final String TARGET_TYPES_WARN =
       "Column types of table {} could not be read from Aurora DSQL (sqlstate={}): its inserts and "
           + "updates are written without the value-fit check (Aurora DSQL still rejects a number "
-          + "other than 0 or 1 for a boolean column), and an inet, cidr, macaddr or macaddr8 value "
-          + "binds as varchar, which Aurora DSQL rejects (42804, or 42883 on a key compare); the "
-          + "read is retried on the table's next put after 60 s, or after Aurora DSQL rejects one "
-          + "of its writes with 42703, 42P01, 3F000, 42804 or 42883";
+          + "other than 0 or 1 for a boolean column), and a string for a column that is not text, "
+          + "varchar or char binds as varchar, which Aurora DSQL rejects (42804, or 42883 on a key "
+          + "compare); the read is retried on the table's next put after 60 s, or after Aurora "
+          + "DSQL rejects one of its writes with 42703, 42P01, 3F000, 42804 or 42883";
 
   /**
    * How long a table stays on the one-row-per-transaction path after its LAST structural
@@ -528,10 +527,7 @@ public class DsqlSinkTask extends SinkTask {
     // applyChunkBatched dedupes each same-SQL run to one row per PK first: a
     // rewritten multi-row upsert with a duplicate conflict key would otherwise fail
     // with "ON CONFLICT DO UPDATE command cannot affect row a second time".
-    String url =
-        String.format(
-            "jdbc:postgresql://%s:5432/%s?sslmode=require&reWriteBatchedInserts=true",
-            config.clusterEndpoint(), config.database());
+    String url = jdbcUrl(config.clusterEndpoint(), config.database());
     Properties props = new Properties();
     props.setProperty("user", config.username());
     String token;
@@ -553,6 +549,19 @@ public class DsqlSinkTask extends SinkTask {
     conn.setAutoCommit(false); // batch within a transaction (<=3000 rows)
     this.connection = conn;
     return conn;
+  }
+
+  /**
+   * Each connect sends a sign-in token, so the cluster's certificate and host name are verified
+   * ({@code verify-full}) before it goes. Against the JVM's own trust store, which holds the
+   * Amazon root: pgjdbc's default factory reads a root.crt file, which an MSK Connect worker has
+   * not. Package-private for tests.
+   */
+  static String jdbcUrl(String host, String database) {
+    return String.format(
+        "jdbc:postgresql://%s:5432/%s?sslmode=verify-full"
+            + "&sslfactory=org.postgresql.ssl.DefaultJavaSSLFactory&reWriteBatchedInserts=true",
+        host, database);
   }
 
   /**
@@ -659,6 +668,7 @@ public class DsqlSinkTask extends SinkTask {
       if (event.isDelete() && !config.deleteEnabled()) {
         continue;
       }
+      event = postgisText(record, event, now);
       // Size guard: a bytea value over DSQL's 1 MiB limit can never be applied, so quarantine
       // it here (before any DSQL write) rather than send it. Text and JSON are limited by their
       // stored, compressed size, so they are sent and Aurora DSQL decides.
@@ -689,11 +699,11 @@ public class DsqlSinkTask extends SinkTask {
         refused.add(record);
         continue;
       }
-      // The table's network-address columns, whose string values bind untyped (plugin v58):
-      // read here, for a delete too (its key may be one), so the catalog read -- one per table
-      // per ValueFit.TTL_NANOS, a cache hit otherwise -- never runs inside a chunk transaction.
-      // Kept with the event, so a later invalidation or expiry cannot change its bind.
-      Set<String> untyped = targetTypes.untyped(event.table(), now);
+      // The table's column types, which decide how each value binds: read here, for a delete too
+      // (its key binds by them), so the catalog read -- one per table per ValueFit.TTL_NANOS, a
+      // cache hit otherwise -- never runs inside a chunk transaction. Kept with the event, so a
+      // later invalidation or expiry cannot change its bind.
+      Map<String, ValueFit.TargetType> types = targetTypes.get(event.table(), now);
       // A source-keyed delete or move (G15): key its delete on the SOURCE key once Aurora
       // DSQL's unique index on exactly those columns is valid -- a REPLICA IDENTITY DEFAULT
       // before-image carries a placeholder in the added column, so the exact composite key
@@ -704,7 +714,7 @@ public class DsqlSinkTask extends SinkTask {
           && (event.isDelete() || event.isMove() || event.oldKeyUnknown())) {
         event = sourceKeySwitch(event, now);
       }
-      batch.add(new Applicable(record, event, untyped));
+      batch.add(new Applicable(record, event, types));
     }
     if (lookedAhead != null) {
       endLookaheads(lookedAhead);
@@ -1906,14 +1916,14 @@ public class DsqlSinkTask extends SinkTask {
   }
 
   /**
-   * The cache loader: the kept column types of a {@code schema.table} target (guarded, or bound
-   * untyped: {@link ValueFit.Kind}), or {@code null} when they are unknown. Mirrors the apply
+   * The cache loader: the column types of a {@code schema.table} target ({@link ValueFit.Kind}),
+   * or {@code null} when they are unknown. Mirrors the apply
    * path's failure semantics: a 40001 or an XX000 is retried ({@link OccRetry}); a transient
    * failure -- including a 40001 or XX000 whose budget ran out -- discards the connection and
    * throws a {@link RetriableException} so Connect redelivers the batch (a transient failure
    * never fails open); any other failure FAILS OPEN -- the table's values are written unchecked
-   * and bound as before plugin v58 (a string for a network-address column as varchar, which
-   * Aurora DSQL rejects with a 42804 naming the column), with one WARN per table per task
+   * and each bound by its own type (a string as varchar, which Aurora DSQL rejects for any but a
+   * character column with a 42804 naming the column), with one WARN per table per task
    * ({@link #TARGET_TYPES_WARN}), and the read is retried after
    * {@link ValueFit#UNKNOWN_RETRY_NANOS}, or sooner when a rejection drops the entry
    * ({@link ValueFit#invalidatesTargetTypes}). It never fails the task and never dead-letters a
@@ -2062,21 +2072,58 @@ public class DsqlSinkTask extends SinkTask {
    * {@link ValueFit}). Null-safe; any unexpected shape is {@code false}.
    */
   static boolean isVariableScaleSource(SinkRecord record, String column) {
+    return DebeziumTypeConverter.VARIABLE_SCALE_DECIMAL.equals(afterFieldType(record, column));
+  }
+
+  /** The Debezium type name of {@code column} in the after-image, or {@code null}. */
+  private static String afterFieldType(SinkRecord record, String column) {
     try {
       if (record == null || !(record.value() instanceof Struct envelope)) {
-        return false;
+        return null;
       }
       Field after = envelope.schema().field("after");
-      if (after == null) {
-        return false;
-      }
-      Schema afterSchema = after.schema();
-      Field field = afterSchema.field(column);
-      return field != null
-          && DebeziumTypeConverter.VARIABLE_SCALE_DECIMAL.equals(field.schema().name());
+      Field field = after == null ? null : after.schema().field(column);
+      return field == null ? null : field.schema().name();
     } catch (RuntimeException e) {
+      return null;
+    }
+  }
+
+  /**
+   * {@code event} with each PostGIS value ({@code geometry}, {@code geography}) for a text,
+   * varchar or char column as PostGIS's own text: its bytes (EWKB) in upper-case hex, which Full
+   * Load reads from the source and writes there. Bound as bytes, Aurora DSQL would store
+   * {@code \x0101...}. Into a bytea column, and from a MySQL source (whose Full Load writes the
+   * bytes), it is unchanged. The table's column types are read only for a row that holds one.
+   */
+  private ChangeEvent postgisText(SinkRecord record, ChangeEvent event, long nowNanos) {
+    List<Object> values = null;
+    for (int i = 0; i < event.values().size(); i++) {
+      String column = event.columns().get(i);
+      if (!(event.values().get(i) instanceof byte[] wkb) || !isPostgisSource(record, column)) {
+        continue;
+      }
+      ValueFit.TargetType type =
+          targetTypes.get(event.table(), nowNanos).get(ValueRange.storedName(column));
+      if (type == null || type.kind() != ValueFit.Kind.CHARACTER) {
+        continue;
+      }
+      if (values == null) {
+        values = new ArrayList<>(event.values());
+      }
+      values.set(i, java.util.HexFormat.of().withUpperCase().formatHex(wkb));
+    }
+    return values == null ? event : event.withValues(values);
+  }
+
+  /** True when {@code column} is a PostGIS geometry or geography of a PostgreSQL source. */
+  private static boolean isPostgisSource(SinkRecord record, String column) {
+    String type = afterFieldType(record, column);
+    if (!DebeziumTypeConverter.GEOMETRY_TYPE.equals(type)
+        && !DebeziumTypeConverter.GEOGRAPHY_TYPE.equals(type)) {
       return false;
     }
+    return DebeziumEvents.isPostgresSource((Struct) record.value());
   }
 
   /**
@@ -2121,7 +2168,7 @@ public class DsqlSinkTask extends SinkTask {
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         Described described = describe(ps); // once per statement
         for (Applicable a : run) {
-          bind(ps, a.event(), described.meta(), a.untyped());
+          bind(ps, a.event(), described.meta(), a.types());
           ps.addBatch();
         }
         try {
@@ -2173,7 +2220,7 @@ public class DsqlSinkTask extends SinkTask {
       }
       for (int j = i; j < end; j++) {
         Applicable move = chunk.get(j);
-        out.add(new Applicable(move.record(), move.event().moveDelete(), move.untyped()));
+        out.add(new Applicable(move.record(), move.event().moveDelete(), move.types()));
       }
       out.addAll(chunk.subList(i, end));
       i = end;
@@ -2331,15 +2378,16 @@ public class DsqlSinkTask extends SinkTask {
   /**
    * Execute one change event (upsert or delete) on the open connection. A move (G15) runs its
    * delete first, on the same connection and so in the same transaction: the caller commits or
-   * rolls back both together. {@code untyped} is the event's set from its put's pre-write pass
-   * ({@link Applicable#untyped}).
+   * rolls back both together. {@code types} is the event's, from its put's pre-write pass
+   * ({@link Applicable#types}).
    */
-  private void executeOne(Connection conn, ChangeEvent event, Set<String> untyped)
+  private void executeOne(
+      Connection conn, ChangeEvent event, Map<String, ValueFit.TargetType> types)
       throws SQLException {
     if (event.isMove()) {
-      executeStatement(conn, event.moveDelete(), untyped);
+      executeStatement(conn, event.moveDelete(), types);
     }
-    executeStatement(conn, event, untyped);
+    executeStatement(conn, event, types);
   }
 
   /**
@@ -2351,17 +2399,18 @@ public class DsqlSinkTask extends SinkTask {
     retried(
         () -> {
           Connection conn = connection();
-          executeOne(conn, a.event(), a.untyped());
+          executeOne(conn, a.event(), a.types());
           conn.commit();
           return null;
         });
   }
 
-  private void executeStatement(Connection conn, ChangeEvent event, Set<String> untyped)
+  private void executeStatement(
+      Connection conn, ChangeEvent event, Map<String, ValueFit.TargetType> types)
       throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(renderSql(event))) {
       Described described = describe(ps);
-      bind(ps, event, described.meta(), untyped);
+      bind(ps, event, described.meta(), types);
       try {
         ps.executeUpdate();
       } catch (SQLException e) {
@@ -2525,9 +2574,9 @@ public class DsqlSinkTask extends SinkTask {
     // A missing column / table / schema, or a type mismatch (42804 / 42883), means the table's
     // cached column types -- and its source-key index state -- may be stale (the target was
     // recreated or altered): read them again on the next put(). The cached types decide how a
-    // network-address string binds (plugin v58), so a stale entry would otherwise keep binding
-    // a column that became inet as varchar, dead-lettering its rows until the TTL expiry. This
-    // put's events keep the set they were read with: no catalog read inside a write.
+    // string binds, so a stale entry would otherwise keep binding a column that became inet or
+    // uuid as varchar, dead-lettering its rows until the TTL expiry. This put's events keep the
+    // types they were read with: no catalog read inside a write.
     if (ValueFit.invalidatesTargetTypes(cause.getSQLState())) {
       targetTypes.invalidate(event.table());
       sourceKeyIndex.invalidate(event.table());
@@ -2799,20 +2848,21 @@ public class DsqlSinkTask extends SinkTask {
    * Boolean: BIT(2..64) arrives as {@code io.debezium.data.Bits} bytes and TINYINT(1)
    * as an INT16, so this never mis-coerces a genuine boolean-target column.)
    *
-   * <p><b>Network-address columns (plugin v58).</b> A {@code String} for a column in
-   * {@code untyped} (the table's {@code inet}, {@code cidr}, {@code macaddr} and
-   * {@code macaddr8} columns, read before any write: {@link ValueFit.TargetTypeCache#untyped})
-   * is bound with {@code setObject(i, s, Types.OTHER)}, which pgjdbc sends untyped, so Aurora
-   * DSQL parses it as the column's type -- the way Full Load's text reaches such a column.
-   * Bound as {@code varchar} (pgjdbc's default for a string) it is rejected: 42804 on an insert
-   * or update, 42883 on the key compare of a delete. Every other value, and every value when
-   * {@code untyped} is empty, binds exactly as before. Static: it can read no catalog.
+   * <p><b>By the column's type (plugin v61).</b> {@code types} is the table's, read before any
+   * write ({@link Applicable#types}). A {@code String} for a column that is not text, varchar or
+   * char is bound with {@code setObject(i, s, Types.OTHER)}, which pgjdbc sends untyped, so Aurora
+   * DSQL parses it as the column's type -- the way Full Load's text reaches such a column. Bound
+   * as {@code varchar} (pgjdbc's default for a string) it is rejected: 42804 on an insert or
+   * update, 42883 on the key compare of a delete. A delete's value of another type for a text,
+   * varchar or char key is bound as its text ({@link DebeziumTypeConverter#keyText}): an insert
+   * casts it to the column's type, a compare does not (42883). Every other value, and every value
+   * when {@code types} is empty, binds by its own type. Static: it can read no catalog.
    */
   private static void bind(
       PreparedStatement ps,
       ChangeEvent event,
       java.sql.ParameterMetaData meta,
-      Set<String> untyped)
+      Map<String, ValueFit.TargetType> types)
       throws SQLException {
     List<Object> binds = event.isDelete() ? event.deleteBindValues() : event.values();
     for (int i = 0; i < binds.size(); i++) {
@@ -2838,11 +2888,19 @@ public class DsqlSinkTask extends SinkTask {
                 + " Schema Conversion, as for Full Load)",
             "22008");
       }
-      if (value instanceof String text
-          && !untyped.isEmpty()
-          && untyped.contains(ValueRange.storedName(bindColumn(event, i)))) {
+      ValueFit.TargetType type =
+          value instanceof String || event.isDelete()
+              ? types.get(ValueRange.storedName(bindColumn(event, i)))
+              : null;
+      if (type != null && value instanceof String text && type.bindsStringUntyped()) {
         ps.setObject(i + 1, text, java.sql.Types.OTHER); // untyped: Aurora DSQL parses it
         continue;
+      }
+      if (type != null && type.kind() == ValueFit.Kind.CHARACTER) {
+        String text = value instanceof String ? null : DebeziumTypeConverter.keyText(value);
+        if (text != null) {
+          value = text;
+        }
       }
       ps.setObject(i + 1, bindValue(value, booleanParam, integerParam));
     }
@@ -3370,31 +3428,32 @@ public class DsqlSinkTask extends SinkTask {
 
   /**
    * A change event paired with the SinkRecord it came from (for DLQ reporting), and its table's
-   * network-address columns as its put's pre-write pass read them ({@link #untyped}).
+   * column types as its put's pre-write pass read them ({@link #types}).
    */
   static final class Applicable {
     private final SinkRecord record;
     private final ChangeEvent event;
-    private final Set<String> untyped;
+    private final Map<String, ValueFit.TargetType> types;
 
     Applicable(SinkRecord record, ChangeEvent event) {
-      this(record, event, Set.of());
+      this(record, event, Map.of());
     }
 
-    Applicable(SinkRecord record, ChangeEvent event, Set<String> untyped) {
+    Applicable(
+        SinkRecord record, ChangeEvent event, Map<String, ValueFit.TargetType> types) {
       this.record = record;
       this.event = event;
-      this.untyped = untyped == null ? Set.of() : untyped;
+      this.types = types == null ? Map.of() : types;
     }
 
     /**
-     * The columns of this event's table whose string value binds untyped ({@link #bind}): its
-     * {@code inet}, {@code cidr}, {@code macaddr} and {@code macaddr8} columns, empty when it has
-     * none or its column types could not be read. Kept with the event, so a held change's later
-     * try, a one-row replay and a move's delete bind as its put read them, with no catalog read.
+     * The column types of this event's table, by stored name, which decide how its values bind
+     * ({@link #bind}); empty when they could not be read. Kept with the event, so a held change's
+     * later try, a one-row replay and a move's delete bind as its put read them, with no catalog
+     * read.
      */
-    Set<String> untyped() {
-      return untyped;
+    Map<String, ValueFit.TargetType> types() {
+      return types;
     }
 
     SinkRecord record() {

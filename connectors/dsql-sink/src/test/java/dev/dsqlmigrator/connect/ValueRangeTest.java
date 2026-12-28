@@ -195,10 +195,12 @@ class ValueRangeTest {
     assertTrue(out(new BigDecimal("32767.5"), int2, "22003"));
     assertFalse(out(new BigDecimal("-32768.4"), int2, "22003"));
     assertTrue(out(new BigDecimal("-32768.5"), int2, "22003"));
-    // A Boolean (a MySQL BIT(1) bound as 0/1) and a String are not numbers here.
+    // A Boolean (a MySQL BIT(1) bound as 0/1) is no number here; text is the one it spells.
     assertFalse(out(Boolean.TRUE, int2, "22003"));
-    assertFalse(out("40000", int2, "22003"));
-    assertFalse(out("1e100", N186, "22003"));
+    assertTrue(out("40000", int2, "22003"));
+    assertTrue(out("-" + "9".repeat(100), int2, "22003"));
+    assertFalse(out("4e4", int2, "22003")); // no integer literal: Aurora DSQL's 22P02
+    assertTrue(out("1e100", N186, "22003"));
   }
 
   @Test

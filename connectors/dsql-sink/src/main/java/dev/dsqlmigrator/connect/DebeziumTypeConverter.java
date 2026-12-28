@@ -247,7 +247,10 @@ final class DebeziumTypeConverter {
     return java.time.LocalTime.ofNanoOfDay(micros * NANOS_PER_MICRO);
   }
 
-  /** {@code [-]HH:MM:SS[.ffffff]} of a duration in microseconds (hours not capped at 24). */
+  /**
+   * {@code [-]HH:MM:SS[.f]} of a duration in microseconds, hours not capped at 24 and the
+   * fraction without its trailing zeros: Full Load's {@code duration_text}, and PostgreSQL's own.
+   */
   static String intervalText(long micros) {
     long abs = Math.abs(micros);
     long hours = abs / 3_600_000_000L;
@@ -255,10 +258,71 @@ final class DebeziumTypeConverter {
     long minutes = rest / 60_000_000L;
     rest %= 60_000_000L;
     long seconds = rest / MICROS_PER_SECOND;
-    long fraction = rest % MICROS_PER_SECOND;
-    String text = String.format(
-        java.util.Locale.ROOT, "%s%02d:%02d:%02d", micros < 0 ? "-" : "", hours, minutes, seconds);
-    return fraction == 0 ? text : text + String.format(java.util.Locale.ROOT, ".%06d", fraction);
+    StringBuilder out = new StringBuilder(String.format(
+        java.util.Locale.ROOT, "%s%02d:%02d:%02d", micros < 0 ? "-" : "", hours, minutes, seconds));
+    appendTrimmedFraction(out, (int) (rest % MICROS_PER_SECOND) * NANOS_PER_MICRO);
+    return out.toString();
+  }
+
+  // An interval as intervalText writes one; PostgreSQL's own ("P1M", "1 mon") is not.
+  private static final java.util.regex.Pattern CLOCK_INTERVAL =
+      java.util.regex.Pattern.compile("-?\\d+:\\d\\d:\\d\\d(\\.\\d+)?");
+
+  /**
+   * The text Aurora DSQL stores for {@code value}, a value this class made, in a text, varchar or
+   * char column: its assignment cast writes it on an insert, and Full Load's rows hold the same.
+   * A delete's key compare has no such cast (42883), so it sends this text. {@code null} for a
+   * value whose text is not certain (a time with time zone, a float4, an interval in words),
+   * which keeps its own type and Aurora DSQL's answer: a wrong guess would match no row.
+   */
+  static String keyText(Object value) {
+    if (value instanceof BigDecimal d) {
+      return d.toPlainString();
+    }
+    if (value instanceof Double d) {
+      return pgFloat8Text(d);
+    }
+    if (value instanceof Number && !(value instanceof Float)
+        || value instanceof Boolean || value instanceof java.util.UUID) {
+      return value.toString();
+    }
+    if (value instanceof byte[] b) {
+      return "\\x" + java.util.HexFormat.of().formatHex(b);
+    }
+    if (value instanceof PGobject pg) {
+      return switch (pg.getType()) {
+        case "time", "date", "timestamp", "timestamptz" -> pg.getValue();
+        case "interval" -> CLOCK_INTERVAL.matcher(pg.getValue()).matches() ? pg.getValue() : null;
+        default -> null;
+      };
+    }
+    StringBuilder out = new StringBuilder();
+    if (value instanceof LocalTime time) {
+      appendPgTimeParts(out, time);
+    } else if (value instanceof LocalDate date) {
+      appendDateTimeText(out, date, null, "");
+    } else if (value instanceof LocalDateTime at) {
+      appendDateTimeText(out, at.toLocalDate(), at.toLocalTime(), "");
+    } else if (value instanceof OffsetDateTime at) {
+      OffsetDateTime utc = at.withOffsetSameInstant(ZoneOffset.UTC);
+      appendDateTimeText(out, utc.toLocalDate(), utc.toLocalTime(), "+00");
+    } else {
+      return null;
+    }
+    return out.toString();
+  }
+
+  /** PostgreSQL's ISO text of a date, or of a timestamp: a year before 1 is {@code ... BC}. */
+  private static void appendDateTimeText(
+      StringBuilder out, LocalDate date, LocalTime time, String offset) {
+    int year = date.getYear();
+    out.append(String.format(java.util.Locale.ROOT, "%04d-%02d-%02d",
+        year > 0 ? year : 1 - year, date.getMonthValue(), date.getDayOfMonth()));
+    if (time != null) {
+      out.append(' ');
+      appendPgTimeParts(out, time);
+    }
+    out.append(offset).append(year > 0 ? "" : " BC");
   }
 
   /**

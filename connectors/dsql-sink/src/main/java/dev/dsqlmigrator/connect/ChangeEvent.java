@@ -193,6 +193,14 @@ final class ChangeEvent {
     return pkValues;
   }
 
+  /** This event with {@code values} for its {@link #columns()}, every one in the same place. */
+  ChangeEvent withValues(List<Object> values) {
+    return new ChangeEvent(
+        table, delete, netRowDelta, columns, values, pkColumns, pkValues, sourceTsMs,
+        sourceKeyColumns, sourceKeyValues, movedFromPkValues, moveBySourceKey, oldKeyUnknown,
+        unlessColumns, unlessValues);
+  }
+
   // --- Source-keyed records (re-keyed tables, G15) ---------------------------------------
 
   /** This event, carrying the record key ({@code columns}/{@code values}) as its source key. */

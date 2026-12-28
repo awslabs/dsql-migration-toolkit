@@ -754,7 +754,9 @@ Aurora DSQL은 `INSERT`, `UPDATE`, `WHERE`에 있는 이런 날짜를 거부합�
 #### CDC가 옮기지 못하는 확장 타입
 
 CDC가 옮기는 확장 타입은 `citext`, `hstore`, `ltree`, `isbn`, PostGIS의 `geometry`와 `geography`, 그리고
-이들의 배열뿐입니다.
+이들의 배열뿐입니다. `hstore` 값은 CDC가 JSON(`{"color":"red"}`)으로, Full Load가 텍스트
+형태(`"color"=>"red"`)로 씁니다. 그래서 컬럼에 두 형태가 섞입니다. Dead letter가 생기지 않으므로
+CHECKSUM에서만 드러납니다.
 
 그 밖의 확장 타입 컬럼은 빠집니다. pgvector의 `vector`, `halfvec`, `sparsevec`과 `cube`, `seg`,
 `lquery`, 그리고 `isbn`이 아닌 `isn` 타입이 그 예입니다. Full Load는 이런 컬럼도 옮깁니다.
@@ -791,12 +793,12 @@ PostgreSQL은 큰 값(약 2 KB 이상)을 행 바깥에 저장합니다. 그 값
 | 컬럼 | 이런 `UPDATE`의 영향 |
 |---|---|
 | `real[]`, `double precision[]`, `numeric(p,s)[]`, `smallint[]`, `boolean[]`, `timestamp[]` 등 그 밖의 배열, 배열에 대한 도메인, PostGIS `geometry`와 `geography` | CDC가 Aurora DSQL의 값을 NULL로 덮어씁니다. |
-| `uuid[]` | CDC가 소스에 없는 UUID로 값을 덮어씁니다. |
+| `NOT NULL`인 `uuid[]` | Aurora DSQL이 그 `UPDATE`를 거부하고(`23502`), CDC가 이를 dead letter로 보냅니다. |
 | 첫 번째 행의 컬럼이 `NOT NULL`인 경우 | 소스 커넥터가 멈추고 **모든 테이블의 CDC가 중단됩니다**. |
 
-`integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`, `jsonb[]` 컬럼은 영향을 받지 않습니다.
-Full Load는 모든 값을 옮깁니다. 값이 덮어써져도 dead letter는 생기지 않으며, CHECKSUM에서 차이가
-드러납니다.
+`integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`, `jsonb[]` 컬럼과 NULL을 허용하는
+`uuid[]` 컬럼은 영향을 받지 않습니다. Full Load는 모든 값을 옮깁니다. 값이 덮어써져도 dead letter는
+생기지 않으며, CHECKSUM에서 차이가 드러납니다.
 
 테이블에 이미 큰 값이 저장되어 있으면 사전 점검 *Every column's type can be carried by CDC*가 이런
 컬럼을 알려 줍니다. `NOT NULL` 컬럼에서 큰 값을 찾았을 때만 마이그레이션을 막습니다.
@@ -957,6 +959,7 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
 | 싱크 플러그인 v51 이전 | 컬럼이 정확히 담을 수 없는 값을 거부하지 않고 바꿔서 씁니다. | 해당하는 테이블을 다시 적재하고 CHECKSUM으로 검증하세요. |
 | 싱크 플러그인 v53 이전 | 고유 값 충돌이 5분 대기 없이 바로 dead letter가 됩니다. | Dead letter가 생긴 테이블을 다시 적재하세요. |
 | 싱크 플러그인 v54 이전 | 오래된 날짜가 바뀐 값으로 저장됩니다. [아래](#싱크-플러그인-v54-이전의-날짜)를 보세요. | 해당하는 테이블을 다시 적재하고 CHECKSUM으로 검증하세요. |
+| 싱크 플러그인 v61 이전 | Schema Conversion에서 타입을 바꾼 컬럼의 변경이 dead letter가 될 수 있습니다. | [해당하는 컬럼](04-cdc-and-dsql-constraints.md#타입을-바꾼-컬럼)을 참고하세요. |
 
 - **0.1.566 이하.** 스택에 마지막으로 실행했을 때의 `gtid_mode` 기록이 없습니다. 0.1.565 이하가 기록한
   시작 지점에도 없습니다.
@@ -964,6 +967,9 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
   새 키의 insert가 dead letter가 된 뒤 이전 키의 delete가 적용되기 때문입니다.
 - **싱크 플러그인 v54 이전.** PostgreSQL의 무한 date나 timestamp 값이 잘못 저장되거나 싱크를 멈출 수
   있습니다.
+- **싱크 플러그인 v61 이전.** `text` 컬럼의 PostGIS 값을 Full Load와 다른 형태(`\x0101…`)로 씁니다. 큰
+  `uuid[]` 값을 바꾸지 않은 `UPDATE`는 그 값을 소스에 없는 UUID로 덮어씁니다. 해당하는 테이블을 다시
+  적재하세요.
 
 #### `gtid_mode=ON`과 0.1.565 이하
 

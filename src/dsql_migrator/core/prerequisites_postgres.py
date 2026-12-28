@@ -190,14 +190,20 @@ CDC_UNCARRYABLE_CANDIDATE_SCALARS = tuple(
 _CDC_CARRIED_EXTENSION_TYPES = frozenset(
     {"citext", "geography", "geometry", "hstore", "isbn", "ltree"}
 )
-# What the probe binds: it returns every base type outside pg_catalog EXCEPT these.
 CDC_CARRIED_EXTENSION_TYPES = tuple(sorted(_CDC_CARRIED_EXTENSION_TYPES))
+# ...and of those, the one whose value CDC writes in another form than Full Load does: an
+# hstore is its own text there ("a"=>"1") and JSON in the change event ({"a": "1"}).
+_CDC_ALTERED_EXTENSION_TYPE = "hstore"
+# What the probe binds: it returns every base type outside pg_catalog EXCEPT these.
+CDC_UNALTERED_EXTENSION_TYPES = tuple(
+    sorted(_CDC_CARRIED_EXTENSION_TYPES - {_CDC_ALTERED_EXTENSION_TYPE})
+)
 
 # The extension types Evaluation recognises, by NAME: it reads no catalog for this check, and
 # an inventory type string does not say which schema a type lives in. Each one is a base type
 # outside pg_catalog that the connector does not know (verified on PostgreSQL 17.11 with
 # pgvector 0.8.7, and 13.23). Step 3's probe needs no list -- it reads the catalog and flags
-# EVERY base type outside pg_catalog but the six above -- so a type missing here is a miss at
+# EVERY base type outside pg_catalog the connector does not know -- so a type missing here is a miss at
 # Evaluation, never a false alarm, as a domain is.
 _CDC_DROPPED_EXTENSION_TYPES = frozenset(
     {
@@ -237,8 +243,9 @@ def classify_uncarryable_cdc_column(
     ``extension`` says that type is defined OUTSIDE pg_catalog, which the probe reads from
     the catalog: the connector then carries it only when it knows its name
     (:data:`_CDC_CARRIED_EXTENSION_TYPES`), scalar or array, whatever its modifier, and leaves
-    any other out of every change event, so the column arrives NULL. The pg_catalog tables
-    are not consulted for it: an extension's type that shares a built-in's name is not one.
+    any other out of every change event, so the column arrives NULL. A scalar hstore arrives
+    as JSON, not the text Full Load writes. The pg_catalog tables are not consulted for it: an
+    extension's type that shares a built-in's name is not one.
 
     ``element_domain`` says the column is an ARRAY whose element is a domain, at any depth
     and over any base: the connector has no schema for such an element and leaves the column
@@ -266,6 +273,8 @@ def classify_uncarryable_cdc_column(
     if not base_type_name:
         return None
     if extension:
+        if base_type_name == _CDC_ALTERED_EXTENSION_TYPE and not is_array:
+            return UNCARRYABLE_COLUMN_ARRIVES_WRONG
         if base_type_name in _CDC_CARRIED_EXTENSION_TYPES:
             return None
         return UNCARRYABLE_COLUMN_ARRIVES_NULL
@@ -281,22 +290,34 @@ def classify_uncarryable_cdc_column(
 # An UPDATE that leaves an out-of-line (TOASTed) value unchanged does not carry it, only a
 # marker. cdc-stack.yaml's re-select looks the value up again for the types whose marker the
 # connector can put in the event: every string type, and the arrays of these elements.
-# bytea is left out by the sink. Every other array and PostGIS's two types arrive NULL, and
-# uuid[] as a made-up UUID. Run against the bundled Debezium 2.7.4 classes.
+# bytea and uuid[] (sink plugin v61) are left out by the sink, so Aurora DSQL keeps the value.
+# Every other array and PostGIS's two types arrive NULL. Run against the bundled Debezium
+# 2.7.4 classes.
 _CDC_RESELECTED_ARRAY_ELEMENTS = frozenset(
     {"text", "varchar", "json", "jsonb", "int4", "int8", "date"}
 )
 _CDC_NOT_RESELECTED_SCALARS = frozenset({"geometry", "geography"})
 
 
+def left_out_when_unchanged(is_array: bool, base_type_name: Optional[str], domain: bool) -> bool:
+    """Whether the sink leaves an array column out of an UPDATE whose large value did not
+    change: ``uuid[]``, whose marker it knows. A domain over one has another type name. Pure."""
+    return is_array and not domain and base_type_name == "uuid"
+
+
 def loses_unchanged_large_value(
-    *, is_array: bool, base_type_name: Optional[str], domain: bool = False
+    *, is_array: bool, base_type_name: Optional[str], domain: bool = False,
+    nullable: bool = True,
 ) -> bool:
-    """Whether CDC loses this column's value when an UPDATE leaves a large one unchanged.
+    """Whether CDC loses this column's value, or the UPDATE, when the UPDATE leaves a large
+    value unchanged.
 
     ``base_type_name`` is the element of an array, else the type itself, through a domain.
     ``domain``: the column's own type is a domain. The connector recognises an array by its
-    type name, so no domain over an array is looked up again. Pure."""
+    type name, so no domain over an array is looked up again. ``nullable`` decides for a
+    ``uuid[]`` alone: Aurora DSQL refuses a row that leaves out a NOT NULL column. Pure."""
+    if left_out_when_unchanged(is_array, base_type_name, domain):
+        return not nullable
     if is_array:
         return domain or base_type_name not in _CDC_RESELECTED_ARRAY_ELEMENTS
     return base_type_name in _CDC_NOT_RESELECTED_SCALARS
@@ -366,13 +387,17 @@ def uncarryable_columns_of(table: TableDef) -> "list[UncarryableCdcColumn]":
     chain with one reader); a composite, a multirange and a range other than the built-in six
     by their kind. An ARRAY of a domain, or of a composite or range type of the user's, is
     not seen here (the inventory records no element kind), nor an extension's type
-    :func:`cdc_drops_extension_type` does not name; the probe still sees each of them.
+    :func:`cdc_drops_extension_type` does not name (hstore apart); the probe still sees each
+    of them.
     Pure."""
     found: list[UncarryableCdcColumn] = []
     for column in table.columns:
         declared, kind = _judged_type(column)
         is_array, base, typmod = _catalog_discriminators(declared)
-        extension = cdc_drops_extension_type(column)
+        extension = cdc_drops_extension_type(column) or (
+            kind not in _USER_DEFINED_TYPE_KINDS
+            and base.rpartition(".")[2] == _CDC_ALTERED_EXTENSION_TYPE
+        )
         if kind in ("composite", "multirange") or (
             kind == "range" and base.rpartition(".")[2] not in _CDC_CARRIED_RANGES
         ):
@@ -477,15 +502,15 @@ class UnchangedLargeValueColumn:
     declared_type: str
     # NOT NULL on the source: the change then stops the source connector.
     nullable: bool = True
-    # uuid[]: the change carries a made-up UUID instead of NULL, so it stops nothing.
-    made_up: bool = False
+    # A NOT NULL uuid[]: the sink leaves the column out, and Aurora DSQL refuses the UPDATE.
+    refused: bool = False
     # A NOT NULL column in which a stored out-of-line value was found. False: none was seen in
     # the rows read, or it was not looked for.
     stored: bool = False
 
     @property
     def stops_connector(self) -> bool:
-        return not self.nullable and not self.made_up
+        return not self.nullable and not self.refused
 
 
 @dataclass(frozen=True)
@@ -1582,8 +1607,8 @@ def _unchanged_large_value_texts(
     when an UPDATE leaves a large one unchanged. The statement is only named: the tool sets
     REPLICA IDENTITY on a re-keyed table alone."""
     stopping = [c for c in columns if c.stops_connector]
-    nulled = [c for c in columns if not c.stops_connector and not c.made_up]
-    made_up = [c for c in columns if c.made_up]
+    nulled = [c for c in columns if not c.stops_connector and not c.refused]
+    refused = [c for c in columns if c.refused]
     stored = [c for c in stopping if c.stored]
     detail = [
         "PostgreSQL stores a large value (about 2 KB or more) outside the row, and an UPDATE "
@@ -1604,17 +1629,14 @@ def _unchanged_large_value_texts(
     if nulled:
         detail.append(
             f"For {_describe_columns(nulled)}, CDC then writes NULL over the value on Aurora "
-            "DSQL."
+            "DSQL. The row is applied and nothing is dead-lettered. Validation with CHECKSUM "
+            "finds the difference."
         )
-    if made_up:
+    if refused:
         detail.append(
-            f"For {_describe_columns(made_up)}, CDC then writes a UUID that is not in the "
-            "source over the value on Aurora DSQL."
-        )
-    if nulled or made_up:
-        detail.append(
-            "The row is applied and nothing is dead-lettered. Validation with CHECKSUM finds "
-            "the difference."
+            f"{_describe_columns(refused)} {_is_are(refused)} NOT NULL, and such an UPDATE "
+            "carries no value there, so Aurora DSQL refuses the whole UPDATE (SQLSTATE 23502) "
+            "and it goes to the dead-letter queue."
         )
 
     in_key = set(table.primary_key or ())
@@ -2718,9 +2740,11 @@ __all__ = [
     "UncarryableCdcColumn",
     "UnchangedLargeValueColumn",
     "classify_uncarryable_cdc_column",
+    "left_out_when_unchanged",
     "loses_unchanged_large_value",
     "cdc_drops_extension_type",
     "CDC_CARRIED_EXTENSION_TYPES",
+    "CDC_UNALTERED_EXTENSION_TYPES",
     "CDC_UNCARRYABLE_CANDIDATE_ARRAY_ELEMENTS",
     "CDC_UNCARRYABLE_CANDIDATE_SCALARS",
     "UNCARRYABLE_ROW_DEAD_LETTERS",

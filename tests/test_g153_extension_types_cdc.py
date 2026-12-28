@@ -50,7 +50,9 @@ from dsql_migrator.core.models import (
 )
 from dsql_migrator.core.prerequisites_postgres import (
     CDC_CARRIED_EXTENSION_TYPES,
+    CDC_UNALTERED_EXTENSION_TYPES,
     UNCARRYABLE_COLUMN_ARRIVES_NULL,
+    UNCARRYABLE_COLUMN_ARRIVES_WRONG,
     PostgresCdcFacts,
     _CDC_CARRIED_EXTENSION_TYPES,
     _CDC_DROPPED_EXTENSION_TYPES,
@@ -118,8 +120,11 @@ def test_the_carried_extension_types_are_the_bundled_connectors_own() -> None:
     for blob in classes.values():
         for pgvector in (b"vector", b"halfvec", b"sparsevec"):
             assert not _utf8_constants(blob, pgvector), pgvector
-    # What the probe binds is the same set, sorted.
     assert CDC_CARRIED_EXTENSION_TYPES == tuple(sorted(_CDC_CARRIED_EXTENSION_TYPES))
+    # The probe leaves out the same set but hstore, which CDC writes in another form than Full
+    # Load does: it returns that one to be named.
+    assert CDC_UNALTERED_EXTENSION_TYPES == tuple(
+        sorted(_CDC_CARRIED_EXTENSION_TYPES - {"hstore"}))
     # The Evaluation list never names a type the connector carries.
     assert not _CDC_DROPPED_EXTENSION_TYPES & _CDC_CARRIED_EXTENSION_TYPES
 
@@ -181,10 +186,30 @@ def test_an_extension_type_the_connector_does_not_know_arrives_null(name: str) -
     assert _c(name, typmod=3) == UNCARRYABLE_COLUMN_ARRIVES_NULL
 
 
-@pytest.mark.parametrize("name", sorted(_CDC_CARRIED_EXTENSION_TYPES))
+@pytest.mark.parametrize("name", CDC_UNALTERED_EXTENSION_TYPES)
 def test_an_extension_type_the_connector_knows_is_not_flagged(name: str) -> None:
     assert _c(name) is None
     assert _c(name, array=True) is None
+
+
+def test_an_hstore_arrives_altered() -> None:
+    """Full Load writes hstore's own text ("a"=>"1") and the change event holds JSON
+    ({"a": "1"}), so a text column ends up with both forms and nothing is dead-lettered."""
+    assert _c("hstore") == UNCARRYABLE_COLUMN_ARRIVES_WRONG
+    assert _c("hstore", array=True) is None
+    _conn, facts = _probe([
+        ("app.items", "attrs", "hstore", False, "hstore", -1, False, True),
+        ("app.items", "attr_list", "hstore[]", True, "hstore", -1, False, True),
+    ])
+    ((column,),) = facts.cdc_uncarryable_columns.values()
+    assert (column.column, column.reason) == ("attrs", UNCARRYABLE_COLUMN_ARRIVES_WRONG)
+    # Evaluation judges it by name, as Step 3 does by the catalog.
+    concern = _concerns(_table(_col("attrs", "ext.hstore"), _col("list", "hstore[]")))[
+        "CDC_UNCARRYABLE_COLUMN"]
+    assert "`attrs` (ext.hstore) arrives with a different value than Full Load" in concern.risk
+    assert "`list`" not in concern.risk
+    enum = _table(_col("mood", "hstore", type_kind="enum", enum_labels=("a", "b")))
+    assert "CDC_UNCARRYABLE_COLUMN" not in _concerns(enum)
 
 
 def test_the_extension_flag_keeps_the_built_in_tables_apart() -> None:
@@ -204,9 +229,8 @@ def test_the_extension_flag_keeps_the_built_in_tables_apart() -> None:
 
 # (qname, column, declared_type, is_array, base name, element atttypmod, not_null,
 # outside_catalog) -- verbatim from the probe on PostgreSQL 17.11 with pgvector 0.8.7, over a
-# table that also held isbn, isbn[], ltree, ltree[], citext, citext[], hstore, hstore[], a base
-# type named geometry and its array, an enum, an enum[], a composite, text and text[] (none
-# returned). earth is earthdistance's domain over cube.
+# table that also held isbn, isbn[], ltree, ltree[], citext, citext[], a base type named geometry
+# and its array, an enum, an enum[], a composite, text and text[] (none returned). earth is earthdistance's domain over cube.
 _PG17_ROWS = [
     ("app.items", "emb", "vector(3)", False, "vector", 3, False, True),
     ("app.items", "emb_nn", "vector(3)", False, "vector", 3, True, True),
@@ -260,7 +284,7 @@ def _probe(rows):
     return conn, facts
 
 
-def test_the_probe_asks_for_every_base_type_outside_pg_catalog_but_the_carried_six() -> None:
+def test_the_probe_asks_for_every_base_type_outside_pg_catalog_but_the_carried_ones() -> None:
     sql = " ".join(_PG_CDC_UNCARRYABLE_COLUMNS_SQL.split())
     assert "<> 'pg_catalog'::regnamespace) AS outside_catalog" in sql
     # G171 widened the branch to the user's composite / range / multirange types as well.
@@ -274,7 +298,7 @@ def test_the_probe_asks_for_every_base_type_outside_pg_catalog_but_the_carried_s
     assert " FROM pg_catalog.pg_attribute a " in sql
     conn, _facts = _probe([])
     (params,) = conn.params
-    assert params["carried_extension_types"] == list(CDC_CARRIED_EXTENSION_TYPES)
+    assert params["carried_extension_types"] == list(CDC_UNALTERED_EXTENSION_TYPES)
     assert params["names"] == ["app.items"]
 
 
@@ -292,7 +316,7 @@ def test_the_probe_grades_each_extension_column_as_left_out_of_the_event() -> No
 
 
 def test_a_carried_name_or_an_older_row_shape_is_not_graded_as_an_extension() -> None:
-    """The server filters the six out; the classifier would too. A row without the eighth
+    """The server filters them out; the classifier would too. A row without the eighth
     column (a test double of the earlier shape) is a built-in row."""
     rows = [
         ("app.items", "ct", "citext", False, "citext", -1, False, True),
@@ -380,7 +404,6 @@ def test_evaluation_names_a_vector_column_as_step_3_does() -> None:
         _col("lq", "lquery"),
         _col("ct", "citext"),
         _col("ct_arr", "citext[]"),
-        _col("hs", "hstore"),
         _col("lt", "ltree"),
         _col("isbn_col", "isbn"),
         _col("geom", "geometry"),
@@ -395,7 +418,7 @@ def test_evaluation_names_a_vector_column_as_step_3_does() -> None:
                     "`hv_arr` (halfvec(3)[])", "`sv` (sparsevec(5))", "`cb` (cube)",
                     "`ean` (ean13)", "`lq` (lquery)", "`pair` (cube)"):
         assert flagged in concern.risk, flagged
-    for carried in ("`ct`", "`ct_arr`", "`hs`", "`lt`", "`isbn_col`", "`geom`", "`geog`",
+    for carried in ("`ct`", "`ct_arr`", "`lt`", "`isbn_col`", "`geom`", "`geog`",
                     "`mood`"):
         assert carried not in concern.risk, carried
     assert "dropped from the change event" in concern.risk
@@ -416,7 +439,7 @@ def test_a_not_null_vector_column_gets_the_not_null_route_at_evaluation_too() ->
 
 def test_a_table_of_carried_extension_types_has_no_cdc_finding() -> None:
     concerns = _concerns(
-        _table(_col("ct", "citext"), _col("hs", "hstore"), _col("lt", "ltree[]"),
+        _table(_col("ct", "citext"), _col("lt", "ltree[]"),
                _col("isbn_col", "isbn"), _col("geom", "geometry"))
     )
     assert "CDC_UNCARRYABLE_COLUMN" not in concerns

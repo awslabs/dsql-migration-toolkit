@@ -756,7 +756,8 @@ primary key is stored as text on Aurora DSQL*).
 |---|---|---|---|---|
 | `"char"`, `name`, `oid` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | PostgreSQL 시스템 타입입니다. 컬럼을 각각 `char(1)`, `varchar(63)`, `bigint`로 바꾸세요. |
 | `jsonpath`, `pg_lsn`, `xid`, `regclass` (와 `regtype`, `regproc`, …) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | PostgreSQL 시스템 타입입니다. 컬럼을 `text`로 바꾸세요. |
-| 확장 타입: `citext`, `hstore`, `ltree`, PostGIS `geometry`, `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL에는 확장이 없습니다. 컬럼을 `text`로 바꾸면 Full Load가 값의 텍스트 형태를 복사합니다. 이때 `citext` 컬럼의 비교는 대소문자를 구분하게 됩니다. CDC를 쓰면 `geometry`와 `geography`는 소스에 설정을 해야 [`UPDATE`가 바꾸지 않은 큰 값](06-limitations.md#update가-바꾸지-않은-큰-값)이 유지됩니다. |
+| 확장 타입: `citext`, `ltree`, PostGIS `geometry`, `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL에는 확장이 없습니다. 컬럼을 `text`로 바꾸면 Full Load가 값의 텍스트 형태를 복사합니다. 이때 `citext` 컬럼의 비교는 대소문자를 구분하게 됩니다. CDC를 쓰면 `geometry`와 `geography`는 소스에 설정을 해야 [`UPDATE`가 바꾸지 않은 큰 값](06-limitations.md#update가-바꾸지-않은-큰-값)이 유지됩니다. |
+| 확장 타입: `hstore` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | 바뀐 값으로 도착 | 컬럼을 `text`로 바꾸세요. Full Load는 값의 텍스트 형태(`"color"=>"red"`)를 쓰고, CDC는 JSON(`{"color":"red"}`)으로 씁니다. |
 | 확장 타입: pgvector `vector`, `halfvec`, `sparsevec`, 그리고 `cube` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 컬럼을 `jsonb`나 `text`로 바꾸세요(`sparsevec`은 `text`). 어떤 타입을 골라도 CDC는 이 컬럼을 옮기지 못합니다. |
 
 #### Collation과 인덱싱할 수 없는 컬럼

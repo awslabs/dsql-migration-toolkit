@@ -470,14 +470,15 @@ _PG_DOMAIN_CHAIN_LATERAL = (
 # A type defined OUTSIDE pg_catalog -- an extension's, such as pgvector's ``vector`` -- is
 # returned by a third branch with no candidate list (G153): every BASE type
 # (``typtype = 'b'``; an array's element type, through one domain) outside pg_catalog whose
-# name the bundled connector does not know (``:carried_extension_types``, see
-# ``prerequisites_postgres._CDC_CARRIED_EXTENSION_TYPES``), flagged ``outside_catalog``, and
+# name the bundled connector does not know, and hstore, which arrives as JSON
+# (``:carried_extension_types`` holds the others, see
+# ``prerequisites_postgres.CDC_UNALTERED_EXTENSION_TYPES``), flagged ``outside_catalog``, and
 # every COMPOSITE, RANGE or MULTIRANGE type outside pg_catalog (G171: the connector leaves
 # them out too, verified with its own schema builder). An enum is carried, so it is not
 # returned; a domain over a domain is judged by the type its chain is built on, as any
 # domain is by its base. Verified on PostgreSQL 17.11 (pgvector
 # 0.8.7) and 13.23: vector, halfvec, sparsevec, vector[], cube, seg, ean13, lquery, earth (a
-# domain over cube) and a domain over vector are returned; citext, hstore, ltree, isbn (and
+# domain over cube) and a domain over vector are returned; citext, ltree, isbn (and
 # their arrays), a base type named geometry, an enum and an enum[] are not (G153); and on
 # 17.11 a composite, a range and a multirange of the user's, their arrays and a domain over a
 # composite are returned (G171).
@@ -2534,13 +2535,14 @@ class PostgresSourceDialect(SourceDialect):
         # source degrades to "unknown" rather than erroring the gate). All plain SHOW /
         # SELECT on system catalogs, so it passes the read-only guard.
         from dsql_migrator.core.prerequisites_postgres import (
-            CDC_CARRIED_EXTENSION_TYPES,
+            CDC_UNALTERED_EXTENSION_TYPES,
             CDC_UNCARRYABLE_CANDIDATE_ARRAY_ELEMENTS,
             CDC_UNCARRYABLE_CANDIDATE_SCALARS,
             PostgresCdcFacts,
             UncarryableCdcColumn,
             UnchangedLargeValueColumn,
             classify_uncarryable_cdc_column,
+            left_out_when_unchanged,
             loses_unchanged_large_value,
         )
 
@@ -2761,7 +2763,7 @@ class PostgresSourceDialect(SourceDialect):
                     "names": names,
                     "array_elements": list(CDC_UNCARRYABLE_CANDIDATE_ARRAY_ELEMENTS),
                     "scalars": list(CDC_UNCARRYABLE_CANDIDATE_SCALARS),
-                    "carried_extension_types": list(CDC_CARRIED_EXTENSION_TYPES),
+                    "carried_extension_types": list(CDC_UNALTERED_EXTENSION_TYPES),
                 },
             )
             if carry_rows is not None:
@@ -2804,15 +2806,15 @@ class PostgresSourceDialect(SourceDialect):
                 for r in large_rows:
                     qname, column, base, is_domain = str(r[0]), str(r[1]), r[5], bool(r[3])
                     if not loses_unchanged_large_value(
-                        is_array=bool(r[4]), base_type_name=base, domain=is_domain
+                        is_array=bool(r[4]), base_type_name=base, domain=is_domain,
+                        nullable=not bool(r[6]),
                     ):
                         continue
                     lost = UnchangedLargeValueColumn(
                         column=column,
                         declared_type=str(r[2]),
                         nullable=not bool(r[6]),
-                        # The connector knows uuid[] by its own name, not a domain over it.
-                        made_up=bool(r[4]) and base == "uuid" and not is_domain,
+                        refused=left_out_when_unchanged(bool(r[4]), base, is_domain),
                     )
                     if lost.stops_connector and bool(r[7]):
                         # Does it hold such a value already? The first rows answer, never a

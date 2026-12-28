@@ -151,10 +151,12 @@ class ValueFitTest {
     assertEquals("numeric (Aurora DSQL default numeric(18,6))", bare.sqlName());
     assertTrue(ValueFit.TargetType.fromCatalog("numeric", 18, 6).defaultNumeric());
 
-    // Unguarded types are absent from the map.
-    assertNull(ValueFit.TargetType.fromCatalog("text", null, null));
-    assertNull(ValueFit.TargetType.fromCatalog("double precision", 53, null));
-    assertNull(ValueFit.TargetType.fromCatalog("real", 24, null));
+    // Unguarded types are kept only for how they bind.
+    assertEquals(
+        ValueFit.Kind.CHARACTER, ValueFit.TargetType.fromCatalog("text", null, null).kind());
+    assertEquals(
+        ValueFit.Kind.UNTYPED_TEXT,
+        ValueFit.TargetType.fromCatalog("double precision", 53, null).kind());
     assertNull(ValueFit.TargetType.fromCatalog(null, null, null));
   }
 
@@ -213,7 +215,8 @@ class ValueFitTest {
     assertTrue(reason.contains("'worked' of type time: a MySQL TIME outside"), reason);
     assertFalse(reason.contains("838"), reason); // value-free
     // A column remapped to interval is not guarded: the value lands.
-    assertNull(ValueFit.TargetType.fromCatalog("interval", null, null));
+    ValueFit.TargetType interval = ValueFit.TargetType.fromCatalog("interval", null, null);
+    assertNull(ValueFit.refusal(shift, Map.of("worked", interval), c -> false));
     assertNull(ValueFit.refusal(shift, Map.of(), c -> false));
   }
 
@@ -340,18 +343,26 @@ class ValueFitTest {
   }
 
   @Test
-  void networkAddressColumnsAreKeptToBindUntypedAndAreNeverRefused() throws Exception {
-    // FAILS WITHOUT THE FIX (plugin v57): these types were not kept (fromCatalog null), so the
-    // sink could not tell such a column from text and bound its string as varchar (42804).
-    for (String type : List.of("inet", "cidr", "macaddr", "macaddr8")) {
+  void everyUnguardedTypeIsKeptToBindAStringAndIsNeverRefused() throws Exception {
+    // FAILS WITHOUT THE FIX (plugin v60): only the network-address types were kept, so a string
+    // for a column made uuid, jsonb or date bound as varchar (42804).
+    for (String type :
+        List.of(
+            "inet", "cidr", "macaddr", "macaddr8", "uuid", "json", "jsonb", "date",
+            "timestamp without time zone", "timestamp with time zone", "interval", "real",
+            "double precision", "bytea", "text", "character varying", "character")) {
       ValueFit.TargetType target = ValueFit.TargetType.fromCatalog(type, null, null);
       assertNotNull(target, type);
-      assertEquals(ValueFit.Kind.UNTYPED_TEXT, target.kind(), type);
+      boolean character = List.of("text", "character varying", "character").contains(type);
+      assertEquals(
+          character ? ValueFit.Kind.CHARACTER : ValueFit.Kind.UNTYPED_TEXT, target.kind(), type);
+      assertEquals(!character, target.bindsStringUntyped(), type);
       assertEquals(type, target.sqlName());
       assertEquals(target, ValueFit.TargetType.fromCatalog(" " + type.toUpperCase() + " ", null, null));
-      // Never refused, whatever reaches it: the string Debezium sends, a number, an interval.
+      // Never refused, whatever reaches it: a string, a number, an interval.
       assertNull(rule(5L, target), type);
       assertNull(rule(new BigDecimal("1.5"), target), type);
+      assertNull(rule("1.5", target), type);
       org.postgresql.util.PGobject interval = new org.postgresql.util.PGobject();
       interval.setType("interval");
       interval.setValue("PT30H");
@@ -363,38 +374,27 @@ class ValueFitTest {
           ValueFit.refusal(event, Map.of("a", target, "b", target, "c", target), c -> false),
           type);
     }
-    // An array of them is jsonb on the target (data_type ARRAY): not kept.
-    assertNull(ValueFit.TargetType.fromCatalog("ARRAY", null, null));
+    // A guarded type takes a string untyped too: Aurora DSQL parses it.
+    for (ValueFit.TargetType guarded : List.of(BOOL, INT, NUM_10_2)) {
+      assertTrue(guarded.bindsStringUntyped(), guarded.sqlName());
+    }
   }
 
   @Test
-  void untypedColumnsAreReadOnceWithTheGuardedTypes() {
-    ValueFit.TargetType inet = ValueFit.TargetType.fromCatalog("inet", null, null);
-    ValueFit.TargetType mac = ValueFit.TargetType.fromCatalog("macaddr", null, null);
-    assertEquals(
-        java.util.Set.of("ip", "mac"),
-        ValueFit.untypedColumns(Map.of("flag", BOOL, "ip", inet, "mac", mac, "n", NUM_10_2)));
-    assertTrue(ValueFit.untypedColumns(Map.of("flag", BOOL)).isEmpty());
-    assertTrue(ValueFit.untypedColumns(Map.of()).isEmpty());
-
-    AtomicInteger loads = new AtomicInteger();
-    ValueFit.TargetTypeCache cache =
-        new ValueFit.TargetTypeCache(
-            table -> {
-              loads.incrementAndGet();
-              return table.equals("net.gone") ? null : Map.of("flag", BOOL, "ip", inet);
-            });
-    long t0 = 1_000_000_000L;
-    assertEquals(java.util.Set.of("ip"), cache.untyped("net.hosts", t0));
-    assertEquals(Map.of("flag", BOOL, "ip", inet), cache.get("net.hosts", t0 + 1));
-    assertEquals(java.util.Set.of("ip"), cache.untyped("net.hosts", t0 + 2));
-    assertEquals(1, loads.get(), "the set comes with the entry: one read");
-    cache.untyped("net.hosts", t0 + ValueFit.TTL_NANOS);
-    assertEquals(2, loads.get(), "read again after the TTL, like the guarded types");
-    // Unknown types bind as before: an empty set, retried like the guarded types.
-    assertTrue(cache.untyped("net.gone", t0).isEmpty());
-    assertTrue(cache.untyped("net.gone", t0 + TimeUnit.SECONDS.toNanos(59)).isEmpty());
-    assertEquals(3, loads.get());
+  void textForANumericColumnIsJudgedByTheNumberItSpells() {
+    assertEquals(ValueFit.Rule.SCALE, rule("12.345", NUM_10_2));
+    assertEquals(ValueFit.Rule.SCALE, rule("  -0.001 ", NUM_10_2));
+    assertNull(rule("12.34", NUM_10_2));
+    assertNull(rule("12.3400", NUM_10_2));
+    // An exponent that would need a gigabyte of digits is decided from the number's own.
+    assertEquals(ValueFit.Rule.SCALE, rule("1e-999999999", NUM_10_2));
+    assertNull(rule("1e999999999", NUM_10_2)); // Aurora DSQL refuses it (22003)
+    // Not a number, or text for another kind: Aurora DSQL refuses it itself (22P02).
+    for (String text : List.of("abc", "", "NaN", "Infinity", "1e99999999999", "1,5")) {
+      assertNull(rule(text, NUM_10_2), text);
+    }
+    assertNull(rule("7.5", INT));
+    assertNull(rule("2", BOOL));
   }
 
   @Test
@@ -413,7 +413,7 @@ class ValueFitTest {
   /**
    * The verdict table shared with the Full Load (tests/fixtures/value_fit_contract.tsv; this
    * is its byte-identical copy). Columns: data_type, numeric_precision, numeric_scale,
-   * ddl_type, value_kind (int|decimal|double), value, unconstrained_source, expected.
+   * ddl_type, value_kind (int|decimal|double|string), value, unconstrained_source, expected.
    */
   @Test
   void sharedValueFitContract() throws Exception {
@@ -442,6 +442,7 @@ class ValueFitTest {
               case "int" -> Long.valueOf(f[5]);
               case "decimal" -> new BigDecimal(f[5]);
               case "double" -> Double.valueOf(f[5]);
+              case "string" -> f[5];
               default -> throw new AssertionError("unknown value_kind: " + line);
             };
         boolean unconstrained = Boolean.parseBoolean(f[6]);

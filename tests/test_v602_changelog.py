@@ -114,9 +114,11 @@ def test_the_upgrade_notes_say_who_needs_the_new_sink_plugin(language: str) -> N
     assert "`inet`" in lines[2] and "Drop & reload" in lines[2], language
     assert "v0.1.601" in lines[3], language
     assert int(s3_provision.PLUGIN_VERSION[1:]) >= 60
+    # v0.1.602 bundled v60: for MySQL it changed only dead-letter text (v61, later, changed
+    # what the sink writes from both).
     for plugin in ("v58", "v59"):
-        assert cdc.plugin_writes_as_bundled(plugin)
-        assert not cdc.plugin_writes_as_bundled(plugin, postgres=True)
+        assert cdc.dead_letter_changes_since(plugin, "v60")
+    assert "v60" in cdc.POSTGRES_WRITE_BUMPS
     assert cdc.plugin_writes_inet_netmask("v60") and not cdc.plugin_writes_inet_netmask("v59")
 
 

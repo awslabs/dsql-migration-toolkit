@@ -342,7 +342,8 @@ class SchemaDriftKind(str, Enum):
     # the SQL template in the reason (see :func:`not_null_evidence`).
     DROP_COLUMN = "drop-column"
     # 42804 datatype_mismatch / 42883 undefined_function (a DELETE comparing a retyped key
-    # column): the source changed a column's type incompatibly.
+    # column): the source changed a column's type incompatibly, or Schema Conversion gave it a
+    # type the deployed sink plugin cannot write (edited_type_warning).
     TYPE_CHANGE = "type-change"
     MISSING_TABLE = "missing-table"  # 42P01 / 3F000: the TARGET table (or schema) is gone
     # 23505 unique_violation. NOT a schema change and not target-schema loss -- a KEY-MODEL
@@ -2205,6 +2206,13 @@ NETWORK_COLUMN_TYPES = frozenset({"inet", "cidr", "macaddr", "macaddr8"})
 # it). An older sink writes 1.2.3.4, so it does not find a row Full Load wrote by such a key
 # (:func:`plugin_writes_inet_netmask`).
 INET_NETMASK_MIN_PLUGIN_VERSION = "v60"
+# The sink plugin version that writes a value by its Aurora DSQL column's type: text into a
+# column that is not text, varchar or char (uuid, jsonb, date, numeric, ...), and a delete by a
+# character key as the text stored. An older sink sends text as varchar (42804; 42883 for a
+# delete) and such a key in its own type (42883), so it dead-letters the changes of a column
+# whose type was edited that way in Schema Conversion (:func:`plugin_writes_by_column_type`,
+# :func:`edited_type_warning`).
+COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION = "v61"
 # The sink plugin bumps from the newest one that changed what the sink writes up to the
 # bundled one, oldest first, with what a stack deployed with the version before each misses.
 # ``None``: the bump changed what the sink writes, so the CDC step's older-plugin notice warns
@@ -2220,6 +2228,7 @@ SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
     ("v59", "a dead letter for a value its Aurora DSQL column cannot hold names the column"),
     ("v60", "a dead letter for a row with both an out-of-range number and a too-long value "
             "names the columns of both"),
+    ("v61", None),  # writes a value by its column's type; keeps unchanged arrays and hstore
 )
 POSTGRES_WRITE_BUMPS = frozenset({"v60"})  # an inet value held as text gets its netmask
 # The oldest sink plugin version that writes every change as the bundled one does, whatever
@@ -2294,6 +2303,17 @@ def plugin_writes_inet_netmask(plugin_version: object) -> bool:
     any other shape are ``False``: an older sink writes ``1.2.3.4``. Pure.
     """
     return _plugin_at_least(plugin_version, INET_NETMASK_MIN_PLUGIN_VERSION)
+
+
+def plugin_writes_by_column_type(plugin_version: object) -> bool:
+    """Does a stack whose ``PluginVersion`` parameter is ``plugin_version`` write text into a
+    column that is not a character type, and delete by a character key whose source type is not?
+
+    ``v<N>`` with N at least :data:`COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION`'s. ``None``, ``""``
+    and any other shape are ``False``: an older sink dead-letters those changes
+    (:func:`edited_type_warning`). Pure.
+    """
+    return _plugin_at_least(plugin_version, COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION)
 
 
 def plugin_writes_as_bundled(plugin_version: object, *, postgres: bool = False) -> bool:
@@ -3196,6 +3216,78 @@ def inet_text_key_info(
         "an earlier version deployed or by another tool, reload it with Drop & reload before "
         "you start CDC: otherwise an update to such a row inserts a second copy and a delete "
         "leaves it in place."
+    )
+
+
+# The header of the warning that this CDC infrastructure's sink plugin cannot write a column
+# whose type was edited in Schema Conversion (edited_type_warning): the Full Load card before a
+# Full load + CDC load, the Start CDC section and its dialog.
+CDC_EDITED_TYPE_HEADER = "This CDC infrastructure cannot write a column whose type was changed"
+
+
+def _edited_type_entry(table: str, column: str, target_type: str, is_key: bool) -> str:
+    """``"app"."users" (column "uid", uuid)``; ``key column`` for a delete's key."""
+    schema, dot, obj = table.partition(".")
+    quoted = f"{_double_quoted(schema)}.{_double_quoted(obj)}" if dot else _double_quoted(table)
+    kind = "key column" if is_key else "column"
+    return f"{quoted} ({kind} {_double_quoted(column)}, {target_type})"
+
+
+def edited_type_warning(
+    entries: "Iterable[tuple[str, str, str, bool]]",
+    *,
+    sink_plugin: object = None,
+    before_load: bool = False,
+    cdc_only: bool = False,
+) -> "Optional[tuple[str, str]]":
+    """``(header, body)`` of the warning that a sink plugin older than
+    :data:`COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION` (``sink_plugin``) dead-letters the changes of
+    ``entries``, or ``None`` when it writes them or there are none. Pure.
+
+    ``entries`` are ``(table, column, target type, key as text)``: a source text column whose
+    Aurora DSQL type is not text, varchar or char (every insert and update refused, 42804), or
+    with the last item true a primary-key column of another type held as text (every delete
+    refused, 42883). Not a refusal: every other table streams, and one whose rows do not change
+    never meets it. At most five columns of each kind are named (:func:`_bounded_names`).
+    ``before_load``: nothing is loaded yet, so neither way out costs a stream position or a
+    reload. ``cdc_only``: no Full Load step is there to reload the table."""
+    if plugin_writes_by_column_type(sink_plugin):
+        return None
+    listed = list(dict.fromkeys(entries))
+    written = [_edited_type_entry(t, c, kind, False) for t, c, kind, key in listed if not key]
+    keyed = [_edited_type_entry(t, c, kind, True) for t, c, kind, key in listed if key]
+    if not listed:
+        return None
+    facts = []
+    if written:
+        facts.append(
+            f"{_bounded_names(written)}: the source column holds text and its Aurora DSQL type "
+            "is not text, varchar or char. A CDC sink plugin older than "
+            f"{COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION} cannot write text into such a column, so "
+            "every insert and update of the table would go to the dead-letter queue."
+        )
+    if keyed:
+        facts.append(
+            f"{_bounded_names(keyed)}: the key is stored as text and its source type is "
+            f"another one. A sink plugin older than {COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION} "
+            "cannot find a row by such a key, so every delete would go to the dead-letter "
+            "queue and the row would stay on Aurora DSQL."
+        )
+    if before_load:
+        redeploy = (
+            "Before you load, Delete CDC infrastructure and deploy it again with this version "
+            "of the tool: no stream position is lost yet."
+        )
+        reload = ""
+    else:
+        redeploy = f"Before you start CDC: {_PLUGIN_REDEPLOY}"
+        reload = (
+            " and load the table again" if cdc_only
+            else ", then reload the table on the Full Load step with Drop & reload"
+        )
+    return CDC_EDITED_TYPE_HEADER, (
+        f"{' '.join(facts)} {deployed_sink_plugin_sentence(sink_plugin)} {redeploy} Or set the "
+        f"column back to its converted type in Schema Conversion{reload}."
     )
 
 

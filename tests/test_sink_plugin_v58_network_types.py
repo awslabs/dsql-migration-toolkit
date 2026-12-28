@@ -68,25 +68,30 @@ def test_the_plugin_history_records_v58() -> None:
 
 
 def test_the_sink_reads_the_network_columns_before_any_write() -> None:
-    # Cross-language anchor (like test_cdc_dlq's value-fit one): the set is read in put()'s
-    # pre-write pass, between the value-fit guard and batch.add -- for every event, a delete
-    # included -- and travels with the event to the one bind site that sends it untyped.
+    # Cross-language anchor (like test_cdc_dlq's value-fit one): the column types are read in
+    # put()'s pre-write pass, between the value-fit guard and batch.add -- for every event, a
+    # delete included -- and travel with the event to the one bind site that sends a string
+    # untyped (from v61 on for every column that is not text, varchar or char).
     sink = _TASK.read_text(encoding="utf-8")
     pass_ = sink[sink.index("String unfit = valueFitRefusal(record, event, now);") :]
     pass_ = pass_[: pass_.index("batch.add(")]
     # Unconditional: no "a delete needs no types" shortcut (its key may be an inet).
-    assert "Set<String> untyped = targetTypes.untyped(event.table(), now);" in pass_
-    assert "batch.add(new Applicable(record, event, untyped));" in sink
+    assert "types = targetTypes.get(event.table(), now);" in " ".join(pass_.split())
+    assert "batch.add(new Applicable(record, event, types));" in sink
     assert "ps.setObject(i + 1, text, java.sql.Types.OTHER);" in sink
     assert sink.count("bind(ps, ") == 2
-    assert "bind(ps, a.event(), described.meta(), a.untyped());" in sink
-    assert "bind(ps, event, described.meta(), untyped);" in sink
+    assert "bind(ps, a.event(), described.meta(), a.types());" in sink
+    assert "bind(ps, event, described.meta(), types);" in sink
     # A move run as one event (a one-row replay, a held change's try) deletes its old key with
-    # the same set (DsqlSinkNetworkTypeBindTest's move replay test).
-    assert "executeStatement(conn, event.moveDelete(), untyped);" in sink
+    # the same types (DsqlSinkNetworkTypeBindTest's move replay test).
+    assert "executeStatement(conn, event.moveDelete(), types);" in sink
     value_fit = _VALUE_FIT.read_text(encoding="utf-8")
-    for type_ in ("inet", "cidr", "macaddr", "macaddr8"):
-        assert f'case "{type_}":\n          return new TargetType(Kind.UNTYPED_TEXT' in value_fit
+    # Every type the sink does not judge is kept, these four included, and only a character
+    # column takes a string as varchar.
+    assert "return kind != Kind.CHARACTER;" in value_fit
+    default = value_fit.index("default:\n          return new TargetType(Kind.UNTYPED_TEXT")
+    cases = value_fit[value_fit.index("switch (") : default]
+    assert "inet" not in cases and "macaddr" not in cases
 
 
 def test_a_type_mismatch_drops_the_cached_column_types() -> None:
@@ -106,14 +111,12 @@ def test_a_type_mismatch_drops_the_cached_column_types() -> None:
 def test_the_sink_readme_documents_the_untyped_bind() -> None:
     readme = " ".join((_SINK / "README.md").read_text(encoding="utf-8").split())
     for phrase in (
-        "**Network-address columns (plugin v58)**",
-        "Debezium sends a PostgreSQL `inet`, `cidr`, `macaddr` or `macaddr8` value as a plain "
-        "string",
+        "network addresses since v58)**",
+        "PostgreSQL's `inet`, `cidr`, `macaddr` and `macaddr8` values arrive as strings too",
         "(`42804` on an insert or update, `42883` on a delete's key compare)",
         "for a delete's table too, so no read runs inside a write transaction",
-        "binds a string for such a column untyped (`setObject(i, s, Types.OTHER)`)",
-        "A `text` column (the type the tool gave these columns before v0.1.592), a MySQL table, "
-        "and a table whose column types cannot be read bind exactly as before.",
+        "binds a string for any other column untyped (`setObject(i, s, Types.OTHER)`)",
+        "A table whose column types cannot be read binds each value by its own type.",
         "A `42804` or `42883` drops the table's cached types",
         "| `ValueFit.java` |",
         "`DsqlSinkNetworkTypeBindTest`",

@@ -89,3 +89,14 @@ integer	-	32	0	54000	int	2147483648	fit
 character varying	-	-	-	22001	string	abcdef	fit
 text	-	-	-	22001	string	abcdef	fit
 numeric	-	10	65534	22003	decimal	1E+100	fit
+numeric	-	10	2	22003	string	99999999.995	out numeric(10,2)
+numeric	-	10	2	22003	string	\u002099999999.99\u0020	fit
+numeric	-	10	2	22003	string	1e999999999	out numeric(10,2)
+numeric	-	10	2	22003	string	NaN	fit
+numeric	-	10	2	22003	string	-Infinity	out numeric(10,2)
+numeric	-	10	2	22003	string	abc	fit
+numeric	-	10	2	22003	string	123_456_789	out numeric(10,2)
+integer	-	32	0	22003	string	2147483648	out integer
+integer	-	32	0	22003	string	\u0020-2147483648\u0020	fit
+integer	-	32	0	22003	string	2147483648.5	fit
+integer	-	32	0	22003	string	abc	fit

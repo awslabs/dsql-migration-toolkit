@@ -1052,10 +1052,32 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   stream from its start point (MySQL re-reads from the watermark; the PostgreSQL slot is
 #   recreated). A table with an inet key held as text that an older plugin's CDC wrote to is
 #   reloaded (Drop & reload) first: its rows hold 1.2.3.4, which v60 does not look for.
+# v61 (a value written by its column's type): the sink ZIP's CONTENT changed --
+#   * a string for a column that is not text, varchar or char is bound untyped, as v58 did for a
+#     network address, so Aurora DSQL parses it: a source text column whose type Schema
+#     Conversion was told to make uuid, json, jsonb, date, time, timestamp, interval, boolean,
+#     an integer or numeric streams (v60 bound varchar: 42804 on every insert and update, 42883
+#     on a delete by such a key). Text for a numeric column with more decimal places than it
+#     keeps is refused (VALUE_DOES_NOT_FIT) instead of rounded, as a number is.
+#   * a delete by a text, varchar or char key sends the text Aurora DSQL stores for a time, a
+#     number, a date, a uuid, a boolean or bytes (v60 sent its own type: 42883).
+#   * PostgreSQL: a geometry or geography held as text is written as the hexadecimal EWKB Full
+#     Load writes, in upper case (v60 wrote bytea's text).
+#   * PostgreSQL: an unchanged large integer[], bigint[], date[], uuid[], text[] or json[] and an
+#     unchanged large hstore keep the stored value: Debezium's placeholder for each is
+#     recognised (v60 wrote it).
+#   * the JDBC connection verifies Aurora DSQL's certificate and host name against the JVM's own
+#     CA certificates (sslmode=verify-full with DefaultJavaSSLFactory; v60 only encrypted).
+#   No config key, template property or Start CDC change; the worker configuration, Debezium
+#   ZIPs, seeder Lambda and the sink's version() string are unchanged. The Data Migration step
+#   names the columns an older plugin cannot write (core.cdc edited_type_warning); a warning,
+#   never a hold. Bumped because the ZIP changed; picking up v61 needs Delete + Deploy CDC
+#   infrastructure (Start CDC does not re-register the plugin), which also restarts the stream
+#   from its start point (MySQL re-reads from the watermark; the PostgreSQL slot is recreated).
 # Every bump also adds its row to core.cdc SINK_PLUGIN_BUMPS: whether a stack deployed with the
 # version before writes every change the same (only dead-letter text changed, and in which
 # words), which decides the CDC step's older-plugin notice. A test fails until it does.
-PLUGIN_VERSION = "v60"
+PLUGIN_VERSION = "v61"
 
 
 class S3ProvisionError(RuntimeError):

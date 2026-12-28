@@ -19,6 +19,7 @@ import pytest
 from dsql_migrator.core import cdc, s3_provision
 from dsql_migrator.core.cdc_dlq import parse_dlq_log_message, value_fit_columns_from_reason
 from dsql_migrator.core.value_range import unfit_column_note, unfit_columns_from_reason
+from tests.test_sink_plugin_v60 import _bundled_v60  # noqa: F401 - a fixture
 
 ROOT = Path(__file__).resolve().parent.parent
 _JAVA = ROOT / "connectors" / "dsql-sink" / "src" / "main" / "java" / "dev" / "dsqlmigrator"
@@ -383,8 +384,7 @@ def test_the_v59_history_note() -> None:
                  "once per table per 30 s", "the first six", "fails open", "a stack deployed with v58 streams",
                  "picking up v59 is optional and needs Delete + Deploy CDC"):
         assert fact in " ".join(line.lstrip("# ") for line in note.splitlines()), fact
-    assert cdc.plugin_writes_as_bundled("v58")
-    assert cdc.plugin_writes_as_bundled("v59")
+    assert cdc.dead_letter_changes_since("v58", "v59")  # only dead-letter text
     for version in ("v57", "v9", None, "", "latest"):
         assert not cdc.plugin_writes_as_bundled(version), version
 
@@ -399,7 +399,9 @@ def _advisories(monkeypatch, deployed: str) -> list:
     return _card(state, monkeypatch)
 
 
-def test_a_v58_stack_gets_an_info_notice_that_says_no_action_is_needed(monkeypatch) -> None:
+def test_a_v58_stack_gets_an_info_notice_that_says_no_action_is_needed(
+    monkeypatch, _bundled_v60
+) -> None:
     (hit,) = _advisories(monkeypatch, "v58")
     assert hit["tone"] == "info"
     assert hit["header"] == "This CDC infrastructure runs an older sink plugin"
@@ -414,7 +416,9 @@ def test_a_v58_stack_gets_an_info_notice_that_says_no_action_is_needed(monkeypat
     assert "do not reach this pipeline" not in body and "inet" not in body
 
 
-def test_an_older_stack_still_gets_the_warning(monkeypatch) -> None:
+def test_an_older_stack_still_gets_the_warning(
+    monkeypatch, _bundled_v60
+) -> None:
     (hit,) = _advisories(monkeypatch, "v57")
     assert hit["tone"] == "warning"
     assert "do not reach this pipeline" in hit["body"] and "inet" in hit["body"]
@@ -454,8 +458,9 @@ def test_every_sink_plugin_bump_says_whether_an_older_stack_writes_the_same() ->
     src = (ROOT / "src" / "dsql_migrator" / "core" / "s3_provision.py").read_text("utf-8")
     for version in versions:
         assert f"\n# {version} (" in src, f"{version} has no history note"
-    # Today: v58 writes every change as v59 does; the words are the notice's.
-    assert cdc.BUNDLED_WRITES_MIN_PLUGIN_VERSION == "v58"
+    # Today: v61 changed what the sink writes. v58 writes every change as v59 does; the words
+    # are the notice's.
+    assert cdc.BUNDLED_WRITES_MIN_PLUGIN_VERSION == "v61"
     assert cdc.dead_letter_changes_since("v58", "v59") == (
         "a dead letter for a value its Aurora DSQL column cannot hold names the column",
     )
@@ -463,7 +468,9 @@ def test_every_sink_plugin_bump_says_whether_an_older_stack_writes_the_same() ->
         assert cdc.dead_letter_changes_since(deployed, "v59") == (), deployed
 
 
-def test_the_info_notice_is_told_from_the_bumps(monkeypatch) -> None:
+def test_the_info_notice_is_told_from_the_bumps(
+    monkeypatch, _bundled_v60
+) -> None:
     """FAILS WITHOUT THE FIX: the info notice hard-coded the v59 change and was chosen by the
     hand-moved constant alone, so a later bump with no row (or one that changed what the sink
     writes) still told a v58 stack no action is needed, in v59's words."""

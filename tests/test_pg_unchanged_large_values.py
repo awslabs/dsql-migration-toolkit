@@ -5,7 +5,8 @@
 
 The bundled connector looks the value up again only for some types. For most arrays and for
 PostGIS columns the change arrives without it, so CDC writes NULL over the value the Full Load
-copied (a made-up UUID for ``uuid[]``), and on a NOT NULL column the source connector stops.
+copied, and on a NOT NULL column the source connector stops. The sink knows the marker of a
+``uuid[]`` and leaves the column out (plugin v61), which a NOT NULL column refuses.
 Checked against the bundled Debezium 2.7.4 classes: which types are looked up again, that a
 domain over an array never is, the exception on a NOT NULL column, and that every value arrives
 under REPLICA IDENTITY FULL.
@@ -48,15 +49,23 @@ def test_the_array_types_the_connector_looks_up_again_are_not_reported(element) 
 @pytest.mark.parametrize(
     "element",
     ["float4", "float8", "numeric", "int2", "bool", "timestamp", "timestamptz", "time",
-     "inet", "bpchar", "uuid", "mood", "geometry"],
+     "inet", "bpchar", "mood", "geometry"],
 )
 def test_every_other_array_type_is_reported(element) -> None:
     assert loses_unchanged_large_value(is_array=True, base_type_name=element)
 
 
+def test_a_uuid_array_is_reported_only_when_it_is_not_null() -> None:
+    # The sink leaves the column out, so Aurora DSQL keeps the value -- unless the column is
+    # NOT NULL: then it refuses the row.
+    assert not loses_unchanged_large_value(is_array=True, base_type_name="uuid")
+    assert loses_unchanged_large_value(is_array=True, base_type_name="uuid", nullable=False)
+
+
 def test_a_domain_over_an_array_is_reported_whatever_the_array_holds() -> None:
     # The connector recognises the array types by name, and a domain has its own.
-    assert loses_unchanged_large_value(is_array=True, base_type_name="text", domain=True)
+    for element in ("text", "uuid"):
+        assert loses_unchanged_large_value(is_array=True, base_type_name=element, domain=True)
 
 
 @pytest.mark.parametrize("base", ["geometry", "geography"])
@@ -125,12 +134,13 @@ def _probe(source: _Source) -> PostgresCdcFacts:
 
 
 def test_the_probe_reports_the_affected_columns_of_a_table_with_out_of_line_values() -> None:
-    source = _Source([_NULLABLE, _TAGS, _UUIDS], sampled=())
+    nullable_uuids = (*_UUIDS[:1], "links", *_UUIDS[2:6], False, *_UUIDS[7:])
+    source = _Source([_NULLABLE, _TAGS, _UUIDS, nullable_uuids], sampled=())
     assert _probe(source).unchanged_large_values == {
         "app.items": (
             UnchangedLargeValueColumn(column="embedding", declared_type="real[]"),
             UnchangedLargeValueColumn(
-                column="refs", declared_type="uuid[]", nullable=False, made_up=True
+                column="refs", declared_type="uuid[]", nullable=False, refused=True
             ),
         )
     }
@@ -233,16 +243,18 @@ def test_a_nullable_column_warns_and_names_the_statement() -> None:
     assert "each partition" not in row.remediation, "not a partitioned table"
 
 
-def test_a_uuid_array_arrives_as_a_made_up_value() -> None:
+def test_a_not_null_uuid_array_has_the_update_refused() -> None:
     row = _row(
         UnchangedLargeValueColumn(
-            column="refs", declared_type="uuid[]", nullable=False, made_up=True, stored=True
+            column="refs", declared_type="uuid[]", nullable=False, refused=True
         )
     )
-    # NOT NULL does not stop the connector here: the change carries a value, a wrong one.
+    # The connector does not stop: the change arrives, and Aurora DSQL refuses it.
     assert row.status is PrerequisiteStatus.WARN
-    assert "UUID that is not in the source" in row.detail
-    assert "stops" not in row.detail
+    assert "refuses the whole UPDATE (SQLSTATE 23502)" in row.detail
+    assert "dead-letter queue" in row.detail
+    assert "stops" not in row.detail and "writes NULL" not in row.detail
+    assert _FULL in row.remediation
 
 
 def test_a_not_null_column_warns_that_cdc_would_stop_for_every_table() -> None:
