@@ -186,10 +186,12 @@ def conversion_pending(
     converter: Optional[SchemaConverter] = None,
 ) -> bool:
     """Whether reading the session's conversion on the event loop would stop every page:
-    it is not converted yet, and the schema is large."""
+    it is not converted yet, and the schema is large or another conversion runs."""
     memo = getattr(conv_state, "conversion_memo", None)
     if memo is None or inventory is None or memo.holds(inventory, source_type, converter):
         return False
+    if memo.converting():  # the read would wait for that conversion, of any size
+        return True
     columns = sum(len(table.columns) for table in inventory.tables)
     return columns + _COLUMNS_PER_VIEW * len(inventory.views) > INLINE_CONVERSION_COLUMNS
 

@@ -695,6 +695,14 @@ def test_a_large_schema_shows_the_notice_again_only_when_it_is_converted_again(
     assert pending()
 
 
+def test_a_small_schema_waits_behind_the_notice_while_another_conversion_runs() -> None:
+    conv, small = SimpleNamespace(conversion_memo=ConversionMemo()), _small()
+    assert not conversion_pending(conv, small, MYSQL)
+    with conv.conversion_memo._lock:  # as a conversion of the previous, large schema holds it
+        assert conversion_pending(conv, small, MYSQL)
+    assert not conversion_pending(conv, small, MYSQL)
+
+
 def test_the_screen_is_drawn_again_also_when_the_conversion_fails(monkeypatch) -> None:
     s = _Session(monkeypatch, _large())
     refreshed: list = []
