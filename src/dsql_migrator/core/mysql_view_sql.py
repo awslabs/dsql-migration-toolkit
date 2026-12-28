@@ -2589,8 +2589,12 @@ def _ungrouped_columns(
                 key = aliases.get(key.name.lower(), key)
             grouped.update(item for column in key.find_all(exp.Column) for item in read(column, sources))
         ungrouped: list[str] = []
-        for clause in (*select.expressions, select.args.get("having"), select.args.get("order")):
+        for clause in (
+            *select.expressions, *(select.args.get("windows") or ()), select.args.get("having"), select.args.get("order")
+        ):
             for node in own(clause) if clause is not None else ():
+                if _utc_clock_kind(node) is not None:
+                    continue  # UTC_DATE, a bare word
                 if isinstance(node, exp.Star) and not isinstance(node.parent, (exp.Column, exp.Count)):
                     ungrouped += [f"{item.alias_or_name}.*" for key, (item, _) in sources.items() if key not in grouped]
                 elif isinstance(node, exp.Column) and (

@@ -78,6 +78,7 @@ def _mysql_notes(sql: str) -> "list[str]":
         ("SELECT COUNT(*), ROW_NUMBER() OVER (ORDER BY id) FROM orders", "id"),
         ("SELECT x.n FROM (SELECT id, COUNT(*) AS n FROM orders) x", "id"),
         ("INSERT INTO users (id, points) SELECT id, COUNT(*) FROM orders", "id"),
+        ("SELECT COUNT(*), RANK() OVER w FROM orders WINDOW w AS (ORDER BY id)", "id"),
         # The aggregate is the enclosing query's, whose column it reads.
         ("SELECT o.id, (SELECT MAX(o.total) FROM users) FROM orders o", "o.id"),
     ],
@@ -105,6 +106,8 @@ def test_the_note_advises_a_function_that_takes_a_column_of_any_type(column: str
         "SELECT SUM(SUM(qty)) OVER () FROM orders",
         "SELECT COUNT(*), COUNT(*) OVER () FROM orders",
         "SELECT MAX(qty), 1, 'a', NULL, NOW() FROM orders",
+        "SELECT utc_date, utc_time, utc_timestamp, COUNT(*) FROM orders",
+        "SELECT user_id, COUNT(*), RANK() OVER w FROM orders GROUP BY user_id WINDOW w AS (ORDER BY user_id)",
         "SELECT COUNT(*), ANY_VALUE(qty), GROUP_CONCAT(coupon ORDER BY id) FROM orders",
         "SELECT MAX(qty) AS qty FROM orders ORDER BY qty",
         "SELECT COUNT(*) AS n FROM orders HAVING n > 1 ORDER BY n",
