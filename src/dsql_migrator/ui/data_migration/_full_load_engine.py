@@ -6316,11 +6316,15 @@ def _end_aborted_table_loop(
         exc=exc,
     )
     if worker_died or missing_views:
+        from dsql_migrator.core.schema_applier import SchemaApplyError
+
+        remedy = _WORKER_DIED_REMEDY if worker_died else "Use Retry unfinished tables"
+        if isinstance(exc, (SchemaApplyError, FullLoadIncompleteError)):
+            # A table that cannot be dropped or recreated: a retry meets the same refusal, and
+            # the error says what to do.
+            reason, remedy = reason.removeprefix(f"{type(exc).__name__}: "), ""
         raise FullLoadIncompleteError(
-            aborted_load_message(
-                reason, _WORKER_DIED_REMEDY if worker_died else "Use Retry unfinished tables",
-                missing_views,
-            )
+            aborted_load_message(reason, remedy, missing_views)
         ) from exc
 
 
@@ -6973,31 +6977,32 @@ def incomplete_load_message(
 
 
 def aborted_load_message(reason: str, remedy: str, missing_views: "Sequence[str]") -> str:
-    """The ``FullLoadIncompleteError`` text of a run whose table loop raised. Within
-    :data:`_PERSISTED_ERROR_CAP`: as many view names as fit (the activity log has a line for
-    each), and the reason is cut before the remedy."""
-    advice = f". {remedy}."
+    """The ``FullLoadIncompleteError`` text of a run whose table loop raised; ``remedy`` is
+    ``""`` for a ``reason`` that states its own. Within :data:`_PERSISTED_ERROR_CAP`: as many
+    view names as fit beside the whole reason (the activity log has a line for each), and only
+    then is the reason cut, never the remedy."""
+    head, advice = f"{reason}{'' if reason.endswith(('.', ')')) else '.'}", ""
+    if remedy:
+        head, advice = f"Full Load incomplete: {reason}.", f" {remedy}."
+    room = _PERSISTED_ERROR_CAP - len(advice)
     if missing_views:
         count = len(missing_views)
         noun = "this view" if count == 1 else "these views"
-        room = _PERSISTED_ERROR_CAP - len("Full Load incomplete: ") - len(advice)
-        room -= min(len(reason), 100)
         for shown in range(min(count, 10), 0, -1):
             more = f" and {count - shown} more" if count > shown else ""
             views = (
                 f" Then apply {noun} again in Schema Conversion: "
                 f"{', '.join(missing_views[:shown])}{more}."
             )
-            if len(views) <= room:
+            if len(head) + len(views) <= room:
                 break
         else:
             views = (
-                f" Then apply {count} view{'' if count == 1 else 's'} again in Schema "
-                "Conversion (the activity log names them)."
+                f" Then apply {count} view{'' if count == 1 else 's'} again "
+                "(see the activity log)."
             )
         advice += views
-    head = f"Full Load incomplete: {reason}"
-    room = _PERSISTED_ERROR_CAP - len(advice)
+        room -= len(views)
     return (head if len(head) <= room else head[: room - 3] + "...") + advice
 
 
@@ -10475,6 +10480,10 @@ class BatchedTableMigrator:
         )
         connect = self._view_connection_factory()
         missing: list[str] = []
+        # Schema Conversion applies nothing while CDC streams, a missing view neither.
+        apply_again = "apply it again from Schema Conversion" + (
+            ", before you start CDC." if self._inputs.is_cdc_migration else "."
+        )
 
         def _log_missing(view_ddl: str, why: str) -> None:
             name = next(iter(view_names([view_ddl])), "a dependent view")
@@ -10494,7 +10503,7 @@ class BatchedTableMigrator:
                 _log_missing(
                     view_ddl,
                     "the run ended before they all loaded: it is missing on the target. "
-                    "After they load, apply it again from Schema Conversion.",
+                    f"After they load, {apply_again}",
                 )
                 continue
             try:
@@ -10506,7 +10515,7 @@ class BatchedTableMigrator:
                 _log_missing(
                     view_ddl,
                     f"its CREATE failed ({type(exc).__name__}): it is missing on the "
-                    "target. Apply it again from Schema Conversion.",
+                    f"target. To restore it, {apply_again}",
                 )
         return missing
 

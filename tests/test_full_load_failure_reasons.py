@@ -51,6 +51,7 @@ from dsql_migrator.core.models import (
     SourceType,
     TableDef,
 )
+from dsql_migrator.core.schema_applier import SchemaApplyError, dependent_objects_hint
 from dsql_migrator.core.target_connection import target_error_hint
 from dsql_migrator.core.value_range import columns_from_reason
 from dsql_migrator.ui.data_migration._models import is_quarantine_message
@@ -613,11 +614,14 @@ _VIEWS = {
 }
 
 
-def _aborted_reload(monkeypatch, *, exc, retry=False, create=lambda ddl: None, views=_VIEWS):
+def _aborted_reload(
+    monkeypatch, *, exc, retry=False, create=lambda ddl: None, views=_VIEWS, cdc=False
+):
     """A Drop & reload of docs and plain whose table loop raises ``exc`` once docs loaded:
     ``(rig, dropped, created)``."""
     rig = _Rig(excluded={}, overlay={}, replace={"docs", "plain"})
-    rig.migrator.bind_run_inputs(replace(rig.inputs, dependent_view_ddls=views))
+    rig.migrator.bind_run_inputs(
+        replace(rig.inputs, dependent_view_ddls=views, is_cdc_migration=cdc))
     rig.inputs = rig.migrator._inputs
     dropped, created = [], []
     monkeypatch.setattr("dsql_migrator.core.schema_applier.drop_object",
@@ -665,6 +669,23 @@ def test_a_run_that_ends_early_restores_the_views_of_its_loaded_tables(
     )
 
 
+@pytest.mark.parametrize("cdc", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_line_of_a_missing_view_says_to_apply_it_before_cdc_starts(
+    monkeypatch, events, cdc, fails  # noqa: F811
+) -> None:
+    # While CDC streams, Schema Conversion applies nothing, a missing view neither.
+    def _create(ddl):
+        if fails:
+            raise RuntimeError("no connection")
+
+    _aborted_reload(monkeypatch, exc=RuntimeError("cannot go on"), create=_create, cdc=cdc)
+    lines = [e[3] for e in events if e[0] == "view not re-created after reload"]
+    assert len(lines) == (3 if fails else 2)
+    for line in lines:
+        assert line.endswith("Schema Conversion, before you start CDC." if cdc else "Schema Conversion.")
+
+
 def test_a_killed_worker_names_the_views_left_out(monkeypatch, events) -> None:  # noqa: F811
     views = {"app.v_plain": _VIEWS["app.v_plain"]}
     rig, _dropped, created = _aborted_reload(monkeypatch, exc=_DEAD, views=views)
@@ -691,6 +712,44 @@ def test_a_run_whose_views_are_all_back_keeps_its_own_error(monkeypatch, events)
     assert rig.error == "RuntimeError: cannot go on"
 
 
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("detail,kept", [
+    ("constraint fk_lines_docs on table app.doc_lines depends on table app.docs",
+     "the foreign key app.doc_lines.fk_lines_docs still depends on it and was not dropped. Drop it "
+     "and re-run, or use Append. (Not DROP ... CASCADE — it deletes dependents.) Re-apply foreign "
+     "keys after the next load. Then apply"),
+    ("view app.v_other depends on table app.docs",
+     "the view app.v_other still depends on it. Select that view in the object browser as well and "
+     "re-run the apply — it is then dropped before the table is recreated, and recreated afterwards."),
+])
+def test_a_table_that_cannot_be_dropped_keeps_its_own_remedy(
+    monkeypatch, events, detail, kept, retry  # noqa: F811
+) -> None:
+    # A retry meets the same DROP: only what the error says helps.
+    views = {**_VIEWS, "app.v_both": 'CREATE VIEW "app"."v_both" AS SELECT p.id FROM "plain" p'}
+    error = f"cannot drop table docs because other objects depend on it\nDETAIL:  {detail}"
+    rig, _dropped, _created = _aborted_reload(
+        monkeypatch, exc=SchemaApplyError(dependent_objects_hint(error)), views=views, retry=retry)
+    assert rig.error.startswith(f"FullLoadIncompleteError: Cannot replace this table: {kept}")
+    assert rig.error.endswith(" Then apply 3 views again (see the activity log).")
+    assert "Use Retry unfinished tables" not in rig.error
+    assert set(_missing_views(events)) == {"app.v_plain", "app.v_top", "app.v_both"}
+
+
+def test_a_reason_that_fits_is_kept_whole_before_the_view_names() -> None:
+    reason, views = "RuntimeError: " + "y" * 175 + " end", [f"app.view_{i}" for i in range(9)]
+    text = engine.aborted_load_message(reason, "Use Retry unfinished tables", views)
+    assert text == (
+        f"Full Load incomplete: {reason}. Use Retry unfinished tables. Then apply 9 views again "
+        "(see the activity log)."
+    )
+    # A reason that states its own remedy: nothing about a retry.
+    own = "table app.docs was DROPPED but could not be recreated. Underlying error: no such type"
+    assert engine.aborted_load_message(own, "", ["app.v"]) == (
+        f"{own}. Then apply this view again in Schema Conversion: app.v."
+    )
+
+
 @pytest.mark.parametrize("reason,remedy", [
     ("x" * 400, "Use Retry unfinished tables"), (engine._WORKER_DIED, engine._WORKER_DIED_REMEDY),
     ("RuntimeError", "Use Retry unfinished tables"),
@@ -701,7 +760,7 @@ def test_the_message_keeps_the_advice_within_the_saved_length(reason, remedy, co
     views = [f"app.{i:0{width}d}" for i in range(count)]
     text = engine.aborted_load_message(reason, remedy, views)
     assert len(text) <= engine._PERSISTED_ERROR_CAP
-    assert f". {remedy}. Then apply " in text and "again in Schema Conversion" in text
+    assert f". {remedy}. Then apply " in text and (reason in text or len(reason) == 400)
     named = sum(view in text for view in views)
     assert named == count or f" and {count - named} more." in text or (
-        named == 0 and f"apply {count} view" in text)
+        named == 0 and f"apply {count} view{'' if count == 1 else 's'} again (see the activity log)." in text)
