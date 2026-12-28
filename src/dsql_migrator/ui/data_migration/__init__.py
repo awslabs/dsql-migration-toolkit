@@ -5305,6 +5305,7 @@ def _render_cdc_existing_infra_banner(
         selected = exclusion_scope(migration_state)
         if selected is None:
             selected = [t.name for t in getattr(inventory, "tables", None) or ()]
+        status_of = dict(others)
         for name in sorted(getattr(migration_state, "cdc_other_stack_writers", None) or ()):
             written = {str(t).lower() for t in tables_by_stack.get(name, ())}
             shared = [t for t in selected if t.lower() in written]
@@ -5317,6 +5318,7 @@ def _render_cdc_existing_infra_banner(
                         source=(
                             getattr(migration_state, "cdc_other_stack_sources", None) or {}
                         ).get(name),
+                        status=status_of.get(name),
                     ),
                     attachable=name in {n for n, _status in in_scope},
                 )

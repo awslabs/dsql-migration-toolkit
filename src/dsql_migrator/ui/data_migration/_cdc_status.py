@@ -582,6 +582,7 @@ _UNATTACHABLE_STACK_STATUSES = frozenset(
         "ROLLBACK_FAILED",
         "ROLLBACK_IN_PROGRESS",
         "CREATE_FAILED",
+        "UPDATE_FAILED",
         "UPDATE_ROLLBACK_FAILED",
         "UPDATE_ROLLBACK_IN_PROGRESS",
     }
@@ -1033,6 +1034,15 @@ def _classify_cdc_stack_phase(discovery) -> tuple[str, Optional[str]]:
 _CDC_UPDATE_IN_PROGRESS = frozenset(
     {"UPDATE_IN_PROGRESS", "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS"}
 )
+# After a failed update: the stack is whole, and its connectors run or not as before it.
+_CDC_UPDATE_NOT_UNDONE = frozenset(
+    {
+        "UPDATE_FAILED",
+        "UPDATE_ROLLBACK_FAILED",
+        "UPDATE_ROLLBACK_IN_PROGRESS",
+        "UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS",
+    }
+)
 
 
 def cdc_stack_tables(parameters: "Optional[Mapping[str, str]]") -> "list[str]":
@@ -1041,13 +1051,15 @@ def cdc_stack_tables(parameters: "Optional[Mapping[str, str]]") -> "list[str]":
     return [unescape_include_entry(n.strip()) for n in raw.split(",") if n.strip()]
 
 
-def cdc_stack_writes_to(discovery, cluster_id: "Optional[str]") -> bool:
+def cdc_stack_writes_to(discovery, cluster_id: "Optional[str]") -> "Optional[bool]":
     """Does this described cdc-stack write to the Aurora DSQL cluster ``cluster_id`` now?
 
     Its ``DsqlClusterArn`` names that cluster, and its connectors are in place (the
-    ``running`` phase) or a Start is creating them (an update in progress that carries the
-    MSK brokers; a Stop's update blanks them). A stopped or never started stack also has a
-    ``TableIncludeList`` and writes nothing. Unknown is False. Pure."""
+    ``running`` phase, or an update that failed on a running pipeline) or a Start is creating
+    them (an update in progress that carries the MSK brokers; a Stop's update blanks them). A
+    stopped or never started stack also has a ``TableIncludeList`` and writes nothing. ``None``:
+    a failed update without the brokers, which may have left a connector running. Otherwise
+    unknown is False. Pure."""
     if discovery is None or not cluster_id:
         return False
     params = getattr(discovery, "current_parameters", None) or {}
@@ -1055,9 +1067,10 @@ def cdc_stack_writes_to(discovery, cluster_id: "Optional[str]") -> bool:
     if arn.rsplit("/", 1)[-1].lower() != cluster_id.lower():
         return False
     phase, status = _classify_cdc_stack_phase(discovery)
-    return phase == "running" or (
-        status in _CDC_UPDATE_IN_PROGRESS and bool(params.get("MskBootstrapServers"))
-    )
+    brokers = bool(params.get("MskBootstrapServers"))
+    if status in _CDC_UPDATE_NOT_UNDONE:
+        return True if brokers else None
+    return phase == "running" or (status in _CDC_UPDATE_IN_PROGRESS and brokers)
 
 
 def cdc_has_committed_offset(parameters: "Optional[Mapping[str, str]]") -> bool:

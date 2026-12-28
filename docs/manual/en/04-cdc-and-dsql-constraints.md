@@ -503,9 +503,9 @@ pipeline that writes to your target, and protects the tables that it writes.
 
 | What you see | What to do |
 |---|---|
-| *A CDC pipeline is writing to these tables now*, in the Full Load dialog or in **Change & reload**. Start, Retry and Reload are blocked for these tables with every migration type. **Replace** in Schema Conversion is blocked too. | Choose **Stop CDC** in the session that started the pipeline. If that session is gone, set the migration type to **Full load + CDC**, attach the stack that the message names, then choose **Stop CDC** on the CDC step. If the message says that this session cannot attach the stack, [use a new session](#stop-a-pipeline-that-this-session-cannot-attach). |
+| *A CDC pipeline is writing to these tables now*, in the Full Load dialog or in **Change & reload**. Start, Retry and Reload are blocked for these tables with every migration type. **Replace** in Schema Conversion is blocked too. | Choose **Stop CDC** in the session that started the pipeline. If that session is gone, set the migration type to **Full load + CDC**, attach the stack that the message names, then choose **Stop CDC** on the CDC step. If the message says that the stack's last update failed, first undo that update with the command in the message. If the message says that this session cannot attach the stack, [use a new session](#stop-a-pipeline-that-this-session-cannot-attach). |
 | *The load did not start*, on the Data Migration step. The tool checks again when the load begins, and the pipeline was running by then. | Nothing was read or written, and your last load and its validation still count. Stop the pipeline as above, then start the load again. |
-| *The tool could not check whether a running CDC pipeline writes to these tables*. The tool cannot read CloudFormation in this Region. | You can continue. If you use CDC on this cluster, make sure first that it is stopped. |
+| *The tool could not check whether a running CDC pipeline writes to these tables*. The tool cannot read CloudFormation in this Region, or the last update of a CDC stack failed and the stack does not show whether CDC runs. | You can continue. If you use CDC on this cluster, make sure first that it is stopped. |
 
 ##### Stop a pipeline that this session cannot attach
 

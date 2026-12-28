@@ -74,15 +74,16 @@ def stack_update_needs_undo(status: "Optional[str]") -> bool:
     return str(status or "").strip().upper() in _UNDO_COMMANDS
 
 
-def stuck_stack_remedy(
-    status: str, stack_name: str, region: "Optional[str]", stuck: "Sequence[str]" = ()
+def undo_update_command(
+    status: "Optional[str]", stack_name: str, region: "Optional[str]",
+    stuck: "Sequence[str]" = (),
 ) -> str:
-    """What to do about a cdc-stack in a settled state that takes no update. ``stuck``: the
+    """The command that undoes the failed update of a stack :func:`stack_update_needs_undo` is
+    True for, after what the user must fill in; ``""`` for any other stack. ``stuck``: the
     resources a rollback could not restore, when known. Pure."""
-    waiting = "Nothing is running, so waiting does not help."
-    undo = _UNDO_COMMANDS.get(str(status).strip().upper())
+    undo = _UNDO_COMMANDS.get(str(status or "").strip().upper())
     if undo is None:
-        return f"{waiting} Use Delete CDC infrastructure, then deploy it again."
+        return ""
     skip = which = ""
     if undo == "continue-update-rollback":
         skip = f" --resources-to-skip {' '.join(stuck)}"
@@ -95,12 +96,25 @@ def stuck_stack_remedy(
             )
     # The command comes last, so that it can be copied without a full stop.
     return (
+        f"{which}Command: aws cloudformation {undo} --stack-name {stack_name}"
+        f"{f' --region {region}' if region else ''}{skip}"
+    )
+
+
+def stuck_stack_remedy(
+    status: str, stack_name: str, region: "Optional[str]", stuck: "Sequence[str]" = ()
+) -> str:
+    """What to do about a cdc-stack in a settled state that takes no update. ``stuck``: as
+    :func:`undo_update_command`. Pure."""
+    waiting = "Nothing is running, so waiting does not help."
+    command = undo_update_command(status, stack_name, region, stuck)
+    if not command:
+        return f"{waiting} Use Delete CDC infrastructure, then deploy it again."
+    return (
         f"{waiting} To keep the CDC infrastructure and the position the stream has reached, run "
         "the command below with AWS credentials that are allowed to update the stack. When the "
         "stack is UPDATE_ROLLBACK_COMPLETE, come back to the CDC step. Delete CDC infrastructure "
-        f"also clears this, but loses that position. {which}Command: "
-        f"aws cloudformation {undo} --stack-name {stack_name}"
-        f"{f' --region {region}' if region else ''}{skip}"
+        f"also clears this, but loses that position. {command}"
     )
 
 

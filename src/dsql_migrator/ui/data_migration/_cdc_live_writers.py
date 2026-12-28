@@ -21,6 +21,7 @@ import threading
 from dataclasses import dataclass, replace
 from typing import Optional, Sequence
 
+from dsql_migrator.core.cdc_stack_deployer import undo_update_command
 from dsql_migrator.core.dsql_metadata import parse_dsql_cluster_id
 from dsql_migrator.ui.cdc_dlq_gate import bounded_table_names
 from dsql_migrator.ui.data_migration._cdc_source_check import (
@@ -44,7 +45,7 @@ _LOGGER = logging.getLogger(__name__)
 READ_TIMEOUT_SECONDS = 10.0
 
 # The listed statuses of a stack that can be writing (see cdc_stack_writes_to); any other --
-# a create, a delete, a rollback in progress -- needs no describe.
+# a create, a delete -- needs no describe.
 _CAN_WRITE_STATUSES = frozenset(
     {
         "CREATE_COMPLETE",
@@ -53,14 +54,19 @@ _CAN_WRITE_STATUSES = frozenset(
         "IMPORT_COMPLETE",
         "UPDATE_IN_PROGRESS",
         "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS",
+        "UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS",
+        "UPDATE_ROLLBACK_IN_PROGRESS",
+        "UPDATE_ROLLBACK_FAILED",
+        "UPDATE_FAILED",
     }
 )
 
 CDC_WRITERS_HEADER = "A CDC pipeline is writing to these tables now"
 _UNREAD = (
     "The tool could not check whether a running CDC pipeline writes to these tables: it could "
-    "not read the CloudFormation stacks in this Region. If you do not use CDC on this cluster, "
-    "continue. Otherwise, make sure CDC is stopped first."
+    "not read the CloudFormation stacks in this Region, or the last update of a CDC stack there "
+    "failed. If you do not use CDC on this cluster, continue. Otherwise, make sure CDC is "
+    "stopped first."
 )
 
 
@@ -68,19 +74,23 @@ _UNREAD = (
 class CdcWriter:
     """A cdc-stack that writes to this target now, and which of the asked tables it writes.
     ``no_attach`` is why this session cannot attach it, or ``None``; ``ask_source``: its
-    source has another host name, which the operator confirms first. Built by :func:`cdc_writer`."""
+    source has another host name, which the operator confirms first; ``undo``: the command
+    that undoes its failed update, which comes before a Stop, and ``rolling_back``: that is
+    running now. Built by :func:`cdc_writer`."""
 
     stack: str
     tables: "tuple[str, ...]"
     source: Optional[CdcSource] = None
     no_attach: Optional[str] = None
     ask_source: bool = False
+    undo: str = ""
+    rolling_back: bool = False
 
 
 @dataclass(frozen=True)
 class CdcWriters:
-    """The pipelines found. ``read_ok`` False: the stacks could not (all) be read, so an empty
-    ``found`` does not mean there is none."""
+    """The pipelines found. ``read_ok`` False: the stacks could not (all) be read, or one does
+    not say whether it writes, so an empty ``found`` does not mean there is none."""
 
     found: "tuple[CdcWriter, ...]" = ()
     read_ok: bool = True
@@ -102,10 +112,11 @@ def cdc_writer(
     *,
     streamed: "Sequence[str]",
     source: Optional[CdcSource],
+    status: Optional[str] = None,
 ) -> CdcWriter:
     """The :class:`CdcWriter` of ``stack``, judged by the checks of its Attach button:
-    ``streamed`` is every table it captures, ``source`` the database it reads. This
-    session's own stack needs no attach. Pure."""
+    ``streamed`` is every table it captures, ``source`` the database it reads, ``status`` its
+    CloudFormation status. This session's own stack needs no attach. Pure."""
     block = no_attach = None
     if stack != getattr(migration_state, "cdc_stack_name", None):
         block = cdc_source_block(
@@ -119,6 +130,10 @@ def cdc_writer(
     return CdcWriter(
         stack, tuple(tables), source, no_attach,
         ask_source=block is not None and block.confirmable,
+        undo=undo_update_command(
+            status, stack, getattr(getattr(session, "target_config", None), "region", None)
+        ),
+        rolling_back=status == "UPDATE_ROLLBACK_IN_PROGRESS",
     )
 
 
@@ -148,7 +163,9 @@ def _scan(session, migration_state, cluster_id: str, asked: "list[str]") -> CdcW
             _LOGGER.info("cdc-stack %s could not be read: %s", name, exc)
             read_ok = False
             continue
-        if not cdc_stack_writes_to(discovery, cluster_id):
+        writes = cdc_stack_writes_to(discovery, cluster_id)
+        if not writes:
+            read_ok = read_ok and writes is not None
             continue
         streamed = cdc_stack_tables(discovery.current_parameters)
         captured = {t.lower() for t in streamed}
@@ -157,6 +174,7 @@ def _scan(session, migration_state, cluster_id: str, asked: "list[str]") -> CdcW
             found.append(cdc_writer(
                 session, migration_state, name, tables, streamed=streamed,
                 source=cdc_stack_source(discovery.current_parameters),
+                status=discovery.stack_status,
             ))
     return CdcWriters(tuple(found), read_ok)
 
@@ -202,14 +220,26 @@ def _to_attach(migration_state, writers: "Sequence[CdcWriter]") -> str:
     )
 
 
-def writers_route(migration_state, writers: "Sequence[CdcWriter]") -> str:
+def writers_route(
+    migration_state, writers: "Sequence[CdcWriter]", *, name_command: bool = True
+) -> str:
     """How to stop them -- also for a session whose migration type has no CDC step, or that
     cannot attach one of them.
 
     A stack this session cannot attach is stopped from a new session: narrowing the selection
     here until it can be attached would lock this session to those tables, because an attached
-    pipeline completes Data Migration."""
-    text = "Stop CDC in the session that started it."
+    pipeline completes Data Migration. ``name_command`` False: the screen shows the command
+    that undoes a failed update above this text."""
+    stuck = bounded_table_names([w.stack for w in writers if w.undo])
+    waiting = bounded_table_names([w.stack for w in writers if w.rolling_back])
+    text = ""
+    if stuck:
+        text = f"First undo the failed update of {stuck}, " + (
+            "with the command below. " if name_command else "as described above. "
+        )
+    if waiting:
+        text += f"First wait until {waiting} is UPDATE_ROLLBACK_COMPLETE. "
+    text += f"{'Then choose ' if text else ''}Stop CDC in the session that started it."
     if any(w.no_attach is None for w in writers):
         full_load_only = (
             getattr(migration_state, "migration_type", None) is MigrationType.FULL_LOAD_ONLY
@@ -243,6 +273,12 @@ def writers_route(migration_state, writers: "Sequence[CdcWriter]") -> str:
             f"Evaluation, choose Full load + CDC in Data Migration, attach {w.stack} without "
             "selecting tables, and choose Stop CDC on the CDC step."
         )
+    if stuck and name_command:
+        text += (
+            " To undo a failed update, use AWS credentials that are allowed to update the "
+            "stack, and wait until the stack is UPDATE_ROLLBACK_COMPLETE. "
+            + " ".join(w.undo for w in writers if w.undo)
+        )
     return text
 
 
@@ -261,6 +297,10 @@ def cdc_writers_refusal(session, migration_state, tables: "Sequence[str]") -> Op
         if _to_attach(migration_state, writers)
         else "choose Stop CDC on the CDC step"
     )
+    if any(w.undo for w in writers):
+        first = f"undo its failed update, then {first}"
+    elif any(w.rolling_back for w in writers):
+        first = f"wait until its failed update is undone, then {first}"
     return (
         f"The CDC pipeline {stacks} is writing to tables this run loads: {first} first.\n"
         f"{writers_text(writers)} {writers_route(migration_state, writers)}"
@@ -290,7 +330,7 @@ def render_writing_banner(
                 f"To load again, attach {writer.stack} below, then choose Stop CDC on the "
                 "CDC step."
                 if attachable
-                else writers_route(migration_state, [writer])
+                else writers_route(migration_state, [writer], name_command=False)
             )
         ),
     )

@@ -169,7 +169,6 @@ def test_a_running_pipeline_on_this_cluster_is_found_with_the_shared_tables(
     pytest.param(_stack(brokers=""), id="stopped, or never started"),
     pytest.param(_stack(status="UPDATE_IN_PROGRESS", brokers=""), id="a Stop in progress"),
     pytest.param(_stack(status="DELETE_IN_PROGRESS"), id="being deleted"),
-    pytest.param(_stack(status="UPDATE_ROLLBACK_IN_PROGRESS"), id="rolling back"),
     pytest.param(_stack(DsqlClusterArn=""), id="no cluster recorded"),
     pytest.param(_stack("billing-app"), id="not a cdc-stack"),
 ])
@@ -181,6 +180,66 @@ def test_a_stack_that_does_not_write_these_tables_is_not_found(monkeypatch, stac
 def test_a_start_in_progress_counts_as_writing(monkeypatch) -> None:
     found, _account = _read(monkeypatch, _stack(status="UPDATE_IN_PROGRESS"))
     assert [w.stack for w in found.found] == [OTHER]
+
+
+# A failed update leaves the stack whole, with its connectors as they were.
+_AFTER_A_FAILED_UPDATE = [
+    "UPDATE_ROLLBACK_FAILED", "UPDATE_FAILED", "UPDATE_ROLLBACK_IN_PROGRESS",
+    "UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS",
+]
+
+
+@pytest.mark.parametrize("status", _AFTER_A_FAILED_UPDATE)
+def test_a_pipeline_whose_update_failed_counts_as_writing(monkeypatch, status) -> None:
+    # FAILS WITHOUT THE FIX: found nothing and said that the read was good.
+    found, _account = _read(monkeypatch, _stack(status=status))
+    assert [(w.stack, w.tables) for w in found.found] == [(OTHER, ("app.a", "app.b"))]
+    # Its parameters show no brokers: a failed Start or Stop may have left a connector.
+    found, _account = _read(monkeypatch, _stack(status=status, brokers=""))
+    assert found == live.CdcWriters(read_ok=False)
+    found, _account = _read(monkeypatch, _stack(status=status, brokers="", cluster="other1"))
+    assert found == live.CdcWriters()
+
+
+@pytest.mark.parametrize("mtype", [FLO, FLC])
+@pytest.mark.parametrize("status,command", [
+    ("UPDATE_ROLLBACK_FAILED",
+     f"aws cloudformation continue-update-rollback --stack-name {OTHER} --region us-east-1 "
+     "--resources-to-skip <the resources that are UPDATE_FAILED>"),
+    ("UPDATE_FAILED",
+     f"aws cloudformation rollback-stack --stack-name {OTHER} --region us-east-1"),
+])
+def test_a_stuck_pipeline_is_undone_before_it_is_stopped(
+    monkeypatch, mtype, status, command
+) -> None:
+    s = _screen(monkeypatch, _stack(status=status), mtype=mtype)
+    dialog = _start_dialog(monkeypatch, s)
+    text = _text(dialog)
+    assert BLOCKED in text and dialog.start().enabled is False
+    assert (f"First undo the failed update of {OTHER}, with the command below. Then choose "
+            "Stop CDC in the session that started it.") in text
+    assert f"attach {OTHER}" in text and command in text
+    first = live.cdc_writers_refusal(s.session, s.state, ["app.a"]).split("\n", 1)[0]
+    assert "undo its failed update, then attach it in Data Migration and choose Stop CDC" in first
+    # The screen names the command once, and offers no attach that cannot stop it.
+    if mtype is FLC:
+        _probe_cdc_stack_phase(s.state, s.session)
+        s.ui.texts.clear()
+        s.content(lambda: None)
+        text = _text(s.ui)
+        assert f"{OTHER} is writing to 2 of the selected tables now" in text
+        assert f"First undo the failed update of {OTHER}, as described above. Then" in text
+        assert not any(b.text == f"Attach to {OTHER}" for b in s.ui.buttons)
+
+
+def test_a_pipeline_being_rolled_back_is_waited_for(monkeypatch) -> None:
+    s = _screen(monkeypatch, _stack(status="UPDATE_ROLLBACK_IN_PROGRESS"), mtype=FLC)
+    text = _text(_start_dialog(monkeypatch, s))
+    assert (f"First wait until {OTHER} is UPDATE_ROLLBACK_COMPLETE. Then choose Stop CDC in "
+            "the session that started it.") in text
+    assert "aws cloudformation" not in text
+    first = live.cdc_writers_refusal(s.session, s.state, ["app.a"]).split("\n", 1)[0]
+    assert "wait until its failed update is undone, then attach it in Data Migration" in first
 
 
 def test_names_match_whatever_their_case_and_the_lists_escaping(monkeypatch) -> None:
@@ -413,7 +472,9 @@ def test_the_banner_never_routes_to_an_attach_it_withholds(monkeypatch, stack, r
     assert "Existing CDC infrastructure found" in text and f"attach {OTHER} below" in text
 
 
-@pytest.mark.parametrize("status", sorted(live._CAN_WRITE_STATUSES))
+@pytest.mark.parametrize("status", sorted(
+    live._CAN_WRITE_STATUSES
+    - {"UPDATE_ROLLBACK_FAILED", "UPDATE_FAILED", "UPDATE_ROLLBACK_IN_PROGRESS"}))
 def test_every_stack_that_can_be_writing_is_offered_for_attach(monkeypatch, status) -> None:
     # FAILS WITHOUT THE FIX for UPDATE_ROLLBACK_COMPLETE: a pipeline that streams on after a
     # failed connector update was called partly deleted, with no Attach button anywhere.
@@ -433,7 +494,7 @@ def test_every_stack_that_can_be_writing_is_offered_for_attach(monkeypatch, stat
     s.content(lambda: None)
     # While a Start still creates the connectors, the CDC step waits for it.
     assert any(b.text == "Stop CDC" for b in s.ui.buttons) is (
-        status not in ("UPDATE_IN_PROGRESS", "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS"))
+        not status.endswith("_IN_PROGRESS"))
 
 
 def test_the_replace_dialog_never_routes_to_an_attach_it_withholds(monkeypatch) -> None:
