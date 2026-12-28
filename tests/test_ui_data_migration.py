@@ -206,7 +206,8 @@ def test_run_full_load_records_per_table_progress() -> None:
     migrator = _FakeMigrator(rows_by_table={"orders": 10, "customers": 3})
     job = _run_job(migrator, _tables())
 
-    assert migrator.migrated == ["orders", "customers"]
+    # Two table workers start at the same time, in no fixed order.
+    assert sorted(migrator.migrated) == ["customers", "orders"]
     by_name = {chunk.chunk_id: chunk for chunk in job.chunks}
     assert by_name["orders"].status == "DONE"
     assert by_name["orders"].rows_loaded == 10
@@ -225,7 +226,8 @@ def test_run_full_load_isolates_per_table_failure() -> None:
     by_name = {chunk.chunk_id: chunk for chunk in job.chunks}
     assert by_name["orders"].status == "FAILED"
     assert by_name["customers"].status == "DONE"
-    assert migrator.migrated == ["orders", "customers"]
+    # Two table workers start at the same time, in no fixed order.
+    assert sorted(migrator.migrated) == ["customers", "orders"]
     assert job.error_count == 1
     # Isolation holds (other tables still migrate), but a run that did not load
     # every selected table is reported FAILED -- incomplete target data must
