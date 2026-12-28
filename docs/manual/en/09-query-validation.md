@@ -59,7 +59,7 @@ The table lists common MySQL syntax and its Aurora DSQL form.
 |---|---|---|
 | `ON DUPLICATE KEY UPDATE` | `INSERT ... ON CONFLICT DO UPDATE`, flagged | Add the conflict target: the primary key or unique key columns. |
 | `JSON_UNQUOTE(JSON_EXTRACT(...))` | An expression with `JSON_EXTRACT_PATH_TEXT` | Nothing. |
-| `HAVING` that names a `SELECT` alias | The alias is replaced by its expression | Nothing. |
+| `HAVING`, or an `ORDER BY` expression such as `ORDER BY n IS NULL`, that names a `SELECT` alias | The alias is replaced by its expression | Nothing. |
 | `REGEXP_LIKE(s, p, 'i')` | `s ~* p`, which ignores case for the letters A to Z only | A pattern with any other letter is flagged. Check your data too: the value `Straße` no longer matches the pattern `strasse`. |
 | `SUBSTRING(s, -4)` | The last 4 characters, as on MySQL | Nothing. A computed position that can be 0 or negative, such as `LOCATE('@', s)`, is flagged: test it first. |
 | A character set before a string (`_utf8mb4'x'`, `N'x'`) | Left out. Aurora DSQL stores UTF-8. | Nothing. It is flagged where leaving it out would change the value. |

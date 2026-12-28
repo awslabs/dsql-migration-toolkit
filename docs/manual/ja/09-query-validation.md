@@ -47,7 +47,7 @@ Query Converter は、文をソースの方言 (Connect で選択した **MySQL*
 |---|---|---|
 | `ON DUPLICATE KEY UPDATE` | `INSERT ... ON CONFLICT DO UPDATE`。要確認。 | 競合ターゲットとして、主キーまたは一意キーの列を書き加えます。 |
 | `JSON_UNQUOTE(JSON_EXTRACT(...))` | `JSON_EXTRACT_PATH_TEXT` を使った式 | 対処は不要です。 |
-| `SELECT` の別名を参照する `HAVING` | 別名が元の式に置き換わります。 | 対処は不要です。 |
+| `SELECT` の別名を参照する `HAVING`、または `ORDER BY n IS NULL` のような `ORDER BY` の式 | 別名が元の式に置き換わります。 | 対処は不要です。 |
 | `REGEXP_LIKE(s, p, 'i')` | `s ~* p`。大文字と小文字の違いを無視するのは、英字の A から Z だけです。 | ASCII 以外の文字 (`ß` など) を含むパターンは要確認になります。データも確認してください。たとえば、値 `Straße` はパターン `strasse` に一致しなくなります。 |
 | `SUBSTRING(s, -4)` | MySQL と同じく、末尾の 4 文字になります。 | 対処は不要です。`LOCATE('@', s)` のように、0 または負の数になる可能性がある計算された位置は要確認になります。位置を先に調べる条件を加えます。 |
 | 文字列の前の文字セット (`_utf8mb4'x'`、`N'x'`) | 取り除かれます。Aurora DSQL は UTF-8 で格納します。 | 対処は不要です。取り除くと値が変わる場合は要確認になります。 |

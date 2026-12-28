@@ -1670,6 +1670,17 @@ def _pg_type_kind(to: object) -> Optional[str]:
     return kinds.get(to.this)
 
 
+def _cast_charset(to: object) -> str:
+    """The character set a cast to text names, in lower case ("" for none), "binary" for a cast to
+    bytes."""
+    if not isinstance(to, exp.DataType):
+        return ""
+    if to.this in (exp.DataType.Type.BINARY, exp.DataType.Type.VARBINARY):
+        return "binary"
+    named = to.args.get("kind") or "" if to.this == exp.DataType.Type.CHARACTER_SET else ""
+    return (named.name if isinstance(named, exp.Expression) else str(named)).lower()
+
+
 def table_type_index(tables: "Iterable[TableDef]") -> "dict[str, tuple]":
     """``{name: (name, ((lower-cased column, type), ...))}`` -- one shared entry per table,
     which every view's cache key over it references (a copy per view held one table's whole
@@ -2529,6 +2540,52 @@ def _one_group(
     return None if unknown else False
 
 
+def _resolved_holds(
+    resolver: "Optional[_ColumnTypes]",
+) -> "Callable[[exp.Expression, str], Optional[bool]]":
+    """:func:`_source_holds`, by the resolver's columns."""
+
+    def holds(scope: exp.Expression, name: str) -> Optional[bool]:
+        types = [resolver.table_types(item) if resolver is not None else None for item in _select_sources(scope)]
+        if any(columns is not None and name in columns for columns in types):
+            return True
+        return None if any(columns is None for columns in types) else False
+
+    return holds
+
+
+def _ordered_by_name(item: exp.Expression) -> bool:
+    """Whether an ORDER BY item is a name alone, which both engines read as an output first --
+    after BINARY too, which :func:`_rewrite_mysql_calls` reads itself."""
+    key = item.this.unnest() if isinstance(item.this, exp.Expression) else None
+    if isinstance(key, exp.Cast) and _cast_charset(key.args.get("to")) == "binary":
+        key = key.this.unnest()
+    return isinstance(key, exp.Column)
+
+
+def _inline_order_aliases(tree: exp.Expression, resolver: "Optional[_ColumnTypes]", *, stored: bool) -> None:
+    """Write a select-list alias in an ORDER BY expression (ORDER BY n IS NULL, n) as the value it
+    names, in place: PostgreSQL reads an output name there only alone, else a column (42703). In
+    an expression MySQL reads a FROM column of the name first -- a view (``stored``) has that one
+    qualified. In a table not known the name is the alias, unless the alias's own value reads a
+    column of that name (ABS(qty) AS qty)."""
+    holds = _resolved_holds(resolver)
+    for select in list(tree.find_all(exp.Select)):
+        order = select.args.get("order")
+        items = [item for item in order.expressions if not _ordered_by_name(item)] if order is not None else []
+        aliases = {p.alias.lower(): p.this for p in select.expressions if isinstance(p, exp.Alias)} if items else {}
+        for item in items if aliases else ():
+            for column in list(item.walk(prune=lambda node: isinstance(node, exp.Query))):
+                name = column.name.lower() if isinstance(column, exp.Column) and not column.table else ""
+                if name not in aliases:
+                    continue
+                held = False if stored else holds(select, name)
+                if held is None:
+                    held = any(read.name.lower() == name for read in aliases[name].find_all(exp.Column))
+                if not held:
+                    _put(column, aliases[name].copy())
+
+
 def _ungrouped_columns(
     tree: exp.Expression, resolver: "Optional[_ColumnTypes]"
 ) -> "tuple[list[str], list[str]]":
@@ -2538,13 +2595,7 @@ def _ungrouped_columns(
     column is not judged: its whole primary key may be grouped."""
     found: "tuple[list[str], list[str]]" = ([], [])
 
-    def holds(scope: exp.Expression, name: str) -> Optional[bool]:
-        """:func:`_source_holds`, by the resolver's columns."""
-        types = [resolver.table_types(item) if resolver is not None else None for item in _select_sources(scope)]
-        if any(columns is not None and name in columns for columns in types):
-            return True
-        return None if any(columns is None for columns in types) else False
-
+    holds = _resolved_holds(resolver)
     one_row = {
         id(_aggregated_in(node, holds)) for node in tree.find_all(exp.AggFunc, exp.Anonymous)
         if _is_aggregate(node) and not _is_window_function(node)
@@ -2589,16 +2640,18 @@ def _ungrouped_columns(
                 key = aliases.get(key.name.lower(), key)
             grouped.update(item for column in key.find_all(exp.Column) for item in read(column, sources))
         ungrouped: list[str] = []
-        for clause in (
-            *select.expressions, *(select.args.get("windows") or ()), select.args.get("having"), select.args.get("order")
-        ):
+        order = select.args.get("order")
+        sorts = order.expressions if order is not None else []
+        # Where a bare name is an alias: in HAVING, and alone in ORDER BY.
+        named = {id(item) for item in sorts if _ordered_by_name(item)} | {id(select.args.get("having"))}
+        for clause in (*select.expressions, *(select.args.get("windows") or ()), select.args.get("having"), *sorts):
             for node in own(clause) if clause is not None else ():
                 if _utc_clock_kind(node) is not None:
                     continue  # UTC_DATE, a bare word
                 if isinstance(node, exp.Star) and not isinstance(node.parent, (exp.Column, exp.Count)):
                     ungrouped += [f"{item.alias_or_name}.*" for key, (item, _) in sources.items() if key not in grouped]
                 elif isinstance(node, exp.Column) and (
-                    clause.arg_key == "expressions" or node.table or node.name.lower() not in aliases
+                    id(clause) not in named or node.table or node.name.lower() not in aliases
                 ):
                     held = read(node, sources)
                     if group is None and correlated and not node.table and holds(select, node.name.lower()) is None:
@@ -4325,6 +4378,10 @@ def _rewrite_mysql_calls(
     if collations:
         issue(_collate_note(collations))
 
+    if select.find(exp.Order) is not None:
+        _inline_order_aliases(select, resolver, stored=view)
+        if resolver is not None:
+            resolver.forget()  # read before their columns could be typed
     # The node classes the statement holds, read in one walk: a pass over a construct it
     # does not hold is skipped -- each pass walks the whole tree, and Evaluation converts
     # thousands of views. No pass needs a class that only an earlier pass writes.
@@ -5726,11 +5783,8 @@ def _rewrite_mysql_calls(
         to = node.args.get("to")
         if not isinstance(to, exp.DataType) or node.meta.get(_PG_WRITTEN):
             continue
-        charset = ""
-        if to.this == exp.DataType.Type.CHARACTER_SET:
-            kind_arg = to.args.get("kind") or ""
-            charset = (kind_arg.name if isinstance(kind_arg, exp.Expression) else str(kind_arg)).lower()
-        binary = charset == "binary" or to.this in (exp.DataType.Type.BINARY, exp.DataType.Type.VARBINARY)
+        charset = _cast_charset(to)
+        binary = charset == "binary"
         operand = node.this
         if binary:
             length = [e for e in to.expressions]

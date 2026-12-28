@@ -57,7 +57,7 @@ Aurora DSQL에 맞게 고쳐 씁니다.
 |---|---|---|
 | `ON DUPLICATE KEY UPDATE` | `INSERT ... ON CONFLICT DO UPDATE`. 검토 대상입니다. | 충돌 대상(conflict target)으로 기본 키나 고유 키의 컬럼을 넣으세요. |
 | `JSON_UNQUOTE(JSON_EXTRACT(...))` | `JSON_EXTRACT_PATH_TEXT`를 쓰는 식 | 없음. |
-| `SELECT` 별칭을 쓰는 `HAVING` | 별칭 자리에 원래 식이 들어갑니다. | 없음. |
+| `SELECT` 별칭을 쓰는 `HAVING`이나 `ORDER BY n IS NULL` 같은 `ORDER BY` 식 | 별칭 자리에 원래 식이 들어갑니다. | 없음. |
 | `REGEXP_LIKE(s, p, 'i')` | `s ~* p`. A부터 Z까지의 글자만 대소문자를 구분하지 않습니다. | 패턴에 영문자가 아닌 다른 언어의 글자가 있으면 검토 대상입니다. 데이터도 확인하세요. 예를 들어 값 `Straße`는 이제 패턴 `strasse`와 일치하지 않습니다. |
 | `SUBSTRING(s, -4)` | MySQL과 같이 마지막 4글자입니다. | 없음. `LOCATE('@', s)`처럼 0이나 음수가 될 수 있는 계산된 위치는 검토 대상입니다. 위치를 먼저 확인하는 조건을 넣으세요. |
 | 문자열 앞의 문자 집합(`_utf8mb4'x'`, `N'x'`) | 뺍니다. Aurora DSQL은 UTF-8로 저장합니다. | 없음. 빼면 값이 달라지는 경우에는 검토 대상입니다. |

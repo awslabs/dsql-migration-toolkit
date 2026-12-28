@@ -8,6 +8,7 @@
 * The text of a TIME column changed to ``interval`` keeps the hours past 24, and its sign.
 * LEFT, RIGHT, REPLACE ... of a BLOB or BINARY value are reported (42883).
 * The MIN or MAX of bytes, and bytes read as a number, are reported (42883, 42846).
+* A SELECT alias in an ORDER BY expression (``ORDER BY n IS NULL``) is written as its value.
 * A date or a time read as a number (``created > 20240101``, ``NOW() + 0``) is reported.
 * GROUP_CONCAT of bytes gives their text, as CONCAT does, not their hex."""
 
@@ -134,6 +135,52 @@ def test_a_view_with_an_aggregate_beside_a_column_is_reported() -> None:
     view = ViewDef(name="shop.v", definition="select `o`.`id` AS `id`,count(0) AS `n` from `shop`.`orders` `o` where (`o`.`id` = 5)")
     converted = SchemaConverter().convert_view(view, tables=_TABLES)
     assert any("no GROUP BY" in warning.message for warning in converted.warnings)
+
+
+# ---------------------------------------------------------------------------
+# A SELECT alias in an ORDER BY expression
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("typed", [True, False])
+@pytest.mark.parametrize(
+    ("sql", "ordered"),
+    [
+        ("SELECT id, name AS n FROM users ORDER BY n IS NULL, n", "name IS NULL NULLS FIRST, n NULLS FIRST"),
+        ("SELECT id, name AS n FROM users ORDER BY N IS NULL", "name IS NULL NULLS FIRST"),
+        ("SELECT user_id, COUNT(*) AS n FROM orders GROUP BY user_id ORDER BY -n", "-COUNT(*) NULLS FIRST"),
+        ("SELECT id, qty + user_id AS s FROM orders ORDER BY s * 2", "(qty + user_id) * 2 NULLS FIRST"),
+        ("SELECT COUNT(*) AS n FROM orders ORDER BY n + 1", "COUNT(*) + 1 NULLS FIRST"),
+        # Alone, both engines read the alias.
+        ("SELECT id, name AS n FROM users ORDER BY n DESC", "n DESC NULLS LAST"),
+        # MySQL reads a table's own column first in an expression.
+        ("SELECT id, ABS(qty) AS qty FROM orders ORDER BY qty + 0", "qty + 0 NULLS FIRST"),
+        ("SELECT id AS k FROM orders ORDER BY (SELECT MAX(id) FROM users)", "(SELECT MAX(id) FROM users) NULLS FIRST"),
+    ],
+)
+def test_an_alias_in_an_order_by_expression_is_written_as_its_value(sql: str, ordered: str, typed: bool) -> None:
+    # Aurora DSQL reads one only alone.
+    converted, notes = _mysql(sql, typed=typed)
+    assert converted == sql.partition(" ORDER BY ")[0] + f" ORDER BY {ordered}" and notes == []
+
+
+def test_the_value_is_computed_as_in_the_select_list() -> None:
+    converted, notes = _mysql("SELECT user_id, COUNT(*) AS n FROM orders GROUP BY user_id ORDER BY n / 2 DESC")
+    assert "ORDER BY DIV(CAST(COUNT(*) AS DECIMAL)" in converted and notes == []
+
+
+def test_a_tables_column_in_the_order_by_of_one_row_is_reported() -> None:
+    (note,) = _mysql("SELECT COUNT(*) AS id FROM orders ORDER BY id + 1")[1]
+    assert note.startswith("id is read outside an aggregate")
+
+
+def test_a_view_that_sorts_by_an_expression_of_an_alias_is_written_with_its_value() -> None:
+    view = ViewDef(name="shop.v", definition=(
+        "select count(0) AS `qty` from `shop`.`orders` `o` group by `o`.`user_id` order by (`qty` is null),`qty`"
+    ))
+    converted = SchemaConverter().convert_view(view, tables=_TABLES)
+    # MySQL stores the table's own column as `o`.`qty`.
+    assert "COUNT(0) IS NULL" in converted.target_ddl and '"qty" IS NULL' not in converted.target_ddl
 
 
 # ---------------------------------------------------------------------------
@@ -524,7 +571,7 @@ def test_9_1_lists_these_statements(lang: str) -> None:
     for fact in (
         "`SELECT id, COUNT(*) FROM orders WHERE id = 5`", "`ANY_VALUE(id)`", "`CAST(x AS DECIMAL)`", "`DECIMAL(10,0)`",
         "`22003`", "`BIGINT`", "`LEFT`", "`RIGHT`", "`REPLACE`", "`REGEXP`", "`42883`", "`SUBSTRING(x FROM 1 FOR n)`",
-        "`GROUP_CONCAT`", "`CONVERT_FROM`", "`MAX(ENCODE(b, 'hex'))`", "`42846`",
+        "`ORDER BY n IS NULL`", "`GROUP_CONCAT`", "`CONVERT_FROM`", "`MAX(ENCODE(b, 'hex'))`", "`42846`",
     ):
         assert _has(lang, section, fact), (lang, fact)
 
