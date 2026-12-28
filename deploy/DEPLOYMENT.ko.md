@@ -499,7 +499,7 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --
 - 기본 스택 이름은 `dsql-migration-toolkit-ec2`입니다. `status`와 `destroy`에는 `--stack-name`으로 이
   이름을 주세요. [배포가 실패하거나 중단했을 때](#배포가-실패하거나-중단했을-때)도 마찬가지입니다.
 - 직접 만든 tarball을 실행하려면 `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>`를, CDC에서
-  호스트의 MSK egress 범위를 좁히려면 `--set MskEgressCidr=<CIDR>`를 쓰세요.
+  호스트의 MSK egress 범위를 좁히려면 `--set MskEgressCidr=<VPC CIDR>`를 쓰세요.
 
 끝나면 [UI를 여는](#3-ui-접속-ssm-포트포워드) 포트포워드 명령을 출력합니다. **이 명령은
 약 4분 기다린 뒤에 실행하세요.** `deploy`가 끝난 시점에 호스트는 아직 첫 부팅 중입니다. 호스트는

@@ -75,7 +75,7 @@ Metadata:
       HostSubnetId:
         default: "Host subnet  [Required] — a NAT-egress subnet, co-located with the CDC MSK; reached via SSM port-forward (no public IP needed)"
       MskEgressCidr:
-        default: "MSK egress CIDR  [Optional, default 0.0.0.0/0] — CIDR the host may reach MSK Serverless on 9098; narrow to the connector subnet CIDR"
+        default: "MSK egress CIDR  [Optional, default 0.0.0.0/0] — CIDR the host may reach MSK Serverless on 9098; narrow only to the CDC VPC's CIDR"
       HttpsEgressCidr:
         default: "Outbound HTTPS CIDR  [Optional] — tighten to your NAT/PrivateLink range"
       DsqlClusterArn:
@@ -310,7 +310,9 @@ Parameters:
     Default: 0.0.0.0/0
     Description: >
       CIDR the host may reach MSK Serverless on 9098 for the in-process CDC offset
-      seed (IAM/TLS SASL). Narrow to the connector subnet CIDR for least privilege.
+      seed (IAM/TLS SASL). Leave the default, or narrow to a range that covers
+      every subnet of the CDC infrastructure, such as the CIDR of its VPC: with a
+      narrower range, such as the host's own subnet, Start CDC can fail.
 
   KeyName:
     # AWS::EC2::KeyPair::KeyName would force an existing key pair; a plain String

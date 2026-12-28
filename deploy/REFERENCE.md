@@ -717,7 +717,7 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 | `SourceDbSecurityGroupId` / `SourceDbCidr` | one required | `""` | Opens host egress to the source DB (SG preferred over a raw CIDR). |
 | `SourceMode` | no | `git` | `git` (clone `SourceRepoUrl@SourceRepoRef` over public HTTPS) or `s3` (tarball from `SourceS3Uri`). |
 | `SourceS3Uri` | if `s3` | `""` | `s3://…/source.tar.gz` of the repo root — the temporary "run my local copy" path. The bucket must be this account's: the host's download asserts it. `SourceMode=s3` adds to the host role a grant of `s3:GetObject` on this one object. |
-| `MskEgressCidr` | no | `0.0.0.0/0` | CIDR the host may reach MSK on 9098 for the in-process seed; narrow to the connector subnet CIDR for least privilege. |
+| `MskEgressCidr` | no | `0.0.0.0/0` | CIDR the host may reach MSK on 9098 for the in-process seed. Leave the default, or narrow it to a range that covers every subnet of the CDC infrastructure, such as the CIDR of its VPC. With a narrower range, such as the host's own subnet, Start CDC can fail. |
 | `InstanceType` | no | `t3.large` | Control-plane host size. |
 | `StateVolumeSizeGiB` | no | `20` | Retained EBS state volume; size up for a large-table Full Load's local CSV spillover. |
 | `SourceSecretArn` | no | `""` | Only to reuse an existing source-creds secret (else enter username/password in the UI). |
@@ -757,11 +757,6 @@ export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
 # -----------------------------------------------------------------------------
 
-# The host subnet's CIDR — scopes the host's egress to MSK (MskEgressCidr below) and,
-# for CDC, admits the host on 9098 (see "Admit the host to MSK"):
-export HOST_SUBNET_CIDR=$(aws ec2 describe-subnets --subnet-ids "$HOST_SUBNET_ID" \
-  --region "$AWS_REGION" --query 'Subnets[0].CidrBlock' --output text)
-
 # This template exceeds the 51,200-byte CloudFormation inline-upload limit, so the CLI
 # needs an S3 bucket to stage it. Create one once, or reuse a bucket you already have
 # (set TEMPLATE_BUCKET to its name and skip "s3 mb"). The random suffix keeps another
@@ -786,8 +781,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     VpcId="$VPC_ID" \
     HostSubnetId="$HOST_SUBNET_ID" \
     DsqlClusterArn="$DSQL_CLUSTER_ARN" \
-    SourceDbSecurityGroupId="$SOURCE_DB_SG" \
-    MskEgressCidr="$HOST_SUBNET_CIDR"
+    SourceDbSecurityGroupId="$SOURCE_DB_SG"
     # Default SourceMode=git clones the public repo (no credentials). If the host
     # cannot reach it, add:  SourceMode=s3 SourceS3Uri=s3://$TEMPLATE_BUCKET/dsql-src.tar.gz
     # (the host downloads it only from a bucket this account owns)

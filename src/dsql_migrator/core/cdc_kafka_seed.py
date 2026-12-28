@@ -452,7 +452,9 @@ def with_bootstrap_retry(
         f"The MSK brokers at {bootstrap} did not accept {what} after {attempts} "
         f"attempts. A cluster created moments ago normally becomes reachable within a few "
         "minutes, so after this long the likely cause is the path rather than warm-up: "
-        "check that this app runs inside the cdc-stack VPC, that the cdc-stack's "
+        "check that this app runs inside the cdc-stack VPC, that its own security group lets "
+        "it out on TCP 9098 to every MSK subnet (MskEgressCidr in the app's stack; the "
+        "default does), that the cdc-stack's "
         "ConnectorSecurityGroup admits this app's range on TCP 9098, and that the task role "
         f"holds data-plane kafka-cluster permissions for the cluster. Last error: {last}"
     )

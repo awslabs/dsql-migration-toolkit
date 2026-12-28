@@ -659,7 +659,7 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 | `SourceDbSecurityGroupId` / `SourceDbCidr` | 하나 필수 | `""` | 소스 DB로의 호스트 egress를 개방(원시 CIDR보다 SG 선호). |
 | `SourceMode` | 아니오 | `git` | `git`(공개 HTTPS로 `SourceRepoUrl@SourceRepoRef` 클론) 또는 `s3`(`SourceS3Uri` tarball). |
 | `SourceS3Uri` | `s3`면 필수 | `""` | 저장소 루트의 `s3://…/source.tar.gz` — 임시 "내 로컬 복사본 실행" 경로. 버킷은 이 계정의 것이어야 합니다: 호스트의 다운로드가 그것을 확인합니다. `SourceMode=s3`는 호스트 역할에 이 객체 하나에 대한 `s3:GetObject` 권한을 추가합니다. |
-| `MskEgressCidr` | 아니오 | `0.0.0.0/0` | 인프로세스 시드를 위해 호스트가 MSK 9098에 도달할 CIDR; 최소 권한을 위해 커넥터 서브넷 CIDR로 좁히기. |
+| `MskEgressCidr` | 아니오 | `0.0.0.0/0` | 인프로세스 시드를 위해 호스트가 MSK 9098에 도달할 CIDR. 기본값 그대로 두거나, CDC 인프라의 모든 서브넷을 포함하는 범위(예: 그 VPC의 CIDR)로 좁히세요. 호스트의 서브넷처럼 더 좁은 범위를 쓰면 Start CDC가 실패할 수 있습니다. |
 | `InstanceType` | 아니오 | `t3.large` | 컨트롤 플레인 호스트 크기. |
 | `StateVolumeSizeGiB` | 아니오 | `20` | 보존형 EBS 상태 볼륨; 대형 테이블 Full Load의 로컬 CSV 스필오버는 크게. |
 | `SourceSecretArn` | 아니오 | `""` | 기존 소스 자격증명 시크릿 재사용 시에만(그 외에는 UI에서 사용자/비밀번호 입력). |
@@ -698,11 +698,6 @@ export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
 # -----------------------------------------------------------------------------
 
-# 호스트 서브넷 CIDR — 호스트의 MSK egress 범위 지정(아래 MskEgressCidr)과,
-# CDC의 경우 호스트를 9098로 허용하는 데 사용("호스트를 MSK 9098에 허용" 참고):
-export HOST_SUBNET_CIDR=$(aws ec2 describe-subnets --subnet-ids "$HOST_SUBNET_ID" \
-  --region "$AWS_REGION" --query 'Subnets[0].CidrBlock' --output text)
-
 # 이 템플릿은 CloudFormation 인라인 업로드 한도(51,200바이트)를 초과해서, CLI가
 # 스테이징할 S3 버킷이 필요합니다. 한 번만 만들거나, 이미 있는 버킷을 재사용하세요
 # (TEMPLATE_BUCKET을 그 이름으로 정하고 "s3 mb"는 건너뛰기). 무작위 접미사가 있으면 다른
@@ -727,8 +722,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     VpcId="$VPC_ID" \
     HostSubnetId="$HOST_SUBNET_ID" \
     DsqlClusterArn="$DSQL_CLUSTER_ARN" \
-    SourceDbSecurityGroupId="$SOURCE_DB_SG" \
-    MskEgressCidr="$HOST_SUBNET_CIDR"
+    SourceDbSecurityGroupId="$SOURCE_DB_SG"
     # 기본 SourceMode=git은 공개 저장소를 클론합니다(자격증명 불필요). 호스트가 저장소에
     # 닿지 못하면 추가:  SourceMode=s3 SourceS3Uri=s3://$TEMPLATE_BUCKET/dsql-src.tar.gz
     # (호스트는 이 계정이 소유한 버킷에서만 내려받습니다)

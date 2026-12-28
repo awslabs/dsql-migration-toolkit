@@ -522,7 +522,7 @@ differences:
 - The default stack name is `dsql-migration-toolkit-ec2`. Give it to `status` and `destroy`
   with `--stack-name`, also [if the deploy fails or you stop it](#if-the-deploy-fails-or-you-stop-it).
 - `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>` runs your own tarball, and
-  `--set MskEgressCidr=<CIDR>` narrows the host's egress to MSK for CDC.
+  `--set MskEgressCidr=<VPC CIDR>` narrows the host's egress to MSK for CDC.
 
 It ends with the port-forward command that [opens the UI](#3-reach-the-ui-ssm-port-forward).
 **Wait about 4 minutes before you run it:** the command returns while the host is still on its

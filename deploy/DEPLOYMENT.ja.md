@@ -507,7 +507,7 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>"
 - デフォルトのスタック名は `dsql-migration-toolkit-ec2` です。`status` と `destroy` には `--stack-name` でこの
   名前を指定してください。[デプロイが失敗したときや中断したとき](#デプロイが失敗したときまたは中断したとき) も同じです。
 - 自分で用意した tarball を実行するには `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>` を、CDC で
-  ホストから MSK への egress を絞るには `--set MskEgressCidr=<CIDR>` を使います。
+  ホストから MSK への egress を絞るには `--set MskEgressCidr=<VPC CIDR>` を使います。
 
 最後に、[UI を開く](#3-ui-に接続する-ssm-ポートフォワード) ためのポートフォワードコマンドを表示します。
 **このコマンドは、4 分ほど待ってから実行してください。** `deploy` が終わった時点では、ホストはまだ初回起動の途中です。

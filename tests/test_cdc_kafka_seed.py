@@ -771,6 +771,8 @@ def test_the_exhausted_wait_stops_blaming_the_three_static_conditions_first() ->
     assert "did not accept creating the CDC topics after 3 attempts" in msg
     assert "likely cause is the path rather than warm-up" in msg
     assert "9098" in msg and "kafka-cluster" in msg
+    # The app's own egress is a cause too: an app stack may have narrowed MskEgressCidr.
+    assert "MskEgressCidr" in msg
     assert "Unable to bootstrap" in msg  # the underlying error is not swallowed
 
 

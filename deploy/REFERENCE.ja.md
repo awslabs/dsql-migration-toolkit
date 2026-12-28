@@ -714,7 +714,7 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 | `SourceDbSecurityGroupId` / `SourceDbCidr` | いずれか必須 | `""` | ソース DB へのホスト egress を開放（生の CIDR より SG を推奨）。 |
 | `SourceMode` | いいえ | `git` | `git`（公開 HTTPS で `SourceRepoUrl@SourceRepoRef` をクローン）または `s3`（`SourceS3Uri` の tarball）。 |
 | `SourceS3Uri` | `s3` の場合必須 | `""` | リポジトリルートの `s3://…/source.tar.gz` — 一時的な「ローカルコピーを実行」パス。バケットはこのアカウントのものである必要があります: ホストのダウンロードがそれを確認します。`SourceMode=s3` は、このオブジェクト 1 つに対する `s3:GetObject` の許可をホストロールに追加します。 |
-| `MskEgressCidr` | いいえ | `0.0.0.0/0` | インプロセスシードのためにホストが MSK 9098 に到達する CIDR。最小権限のためコネクタサブネット CIDR に絞る。 |
+| `MskEgressCidr` | いいえ | `0.0.0.0/0` | インプロセスシードのためにホストが MSK 9098 に到達する CIDR。デフォルトのままにするか、CDC インフラのすべてのサブネットを含む範囲（その VPC の CIDR など）に絞ります。ホスト自身のサブネットのようにそれより狭い範囲では、Start CDC が失敗することがあります。 |
 | `InstanceType` | いいえ | `t3.large` | コントロールプレーンホストのサイズ。 |
 | `StateVolumeSizeGiB` | いいえ | `20` | 保持型 EBS 状態ボリューム。大きなテーブルの Full Load でローカル CSV がスピルする場合は大きく。 |
 | `SourceSecretArn` | いいえ | `""` | 既存のソース資格情報シークレットを再利用する場合のみ（それ以外は UI でユーザー名/パスワードを入力）。 |
@@ -753,11 +753,6 @@ export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
 # -----------------------------------------------------------------------------
 
-# ホストサブネットの CIDR — ホストの MSK への egress 範囲（下記 MskEgressCidr）と、
-# CDC の場合はホストを 9098 で許可するのに使用（「ホストを MSK 9098 に許可」を参照）:
-export HOST_SUBNET_CIDR=$(aws ec2 describe-subnets --subnet-ids "$HOST_SUBNET_ID" \
-  --region "$AWS_REGION" --query 'Subnets[0].CidrBlock' --output text)
-
 # このテンプレートは CloudFormation のインラインアップロード上限(51,200 バイト)を超えて
 # いるため、CLI がステージング用の S3 バケットを必要とします。一度だけ作成するか、既存の
 # バケットがあれば再利用してください（TEMPLATE_BUCKET をその名前にし、"s3 mb" は飛ばします）。
@@ -782,8 +777,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     VpcId="$VPC_ID" \
     HostSubnetId="$HOST_SUBNET_ID" \
     DsqlClusterArn="$DSQL_CLUSTER_ARN" \
-    SourceDbSecurityGroupId="$SOURCE_DB_SG" \
-    MskEgressCidr="$HOST_SUBNET_CIDR"
+    SourceDbSecurityGroupId="$SOURCE_DB_SG"
     # デフォルトの SourceMode=git は公開リポジトリをクローンします（認証情報不要）。ホストが
     # リポジトリに到達できない場合は追加:  SourceMode=s3 SourceS3Uri=s3://$TEMPLATE_BUCKET/dsql-src.tar.gz
     # （ホストはこのアカウントが所有するバケットからのみダウンロードします）
