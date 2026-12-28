@@ -5,6 +5,40 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.609
+
+This release keeps the app responsive with large schemas and a slow Amazon S3, and shows text from outside the tool only as text.
+
+### Fixed
+
+- **The app no longer stops for seconds on a source with hundreds of tables.** It converts the schema once per session. For a large schema it shows "Preparing the schema conversion", and you can use the other steps meanwhile.
+- **The Generated DDL list shows 50 tables and 50 views at a time.** A filter finds an object by its name or its status, such as "failed".
+- **While the schema is applied, the progress bar and the results are updated.** They stayed at "0 of N objects" until the end. After a large apply, the failed objects come first.
+- **"Use as target DDL" in AI DBA goes to the object and opens it.**
+- **On ECS Fargate, a slow Amazon S3 no longer freezes the app while a job runs.** The app saves the state in the background and tries again after a failure.
+- **The start point of CDC is saved before the first table loads.** A restart just after that moment could lose it.
+- **The activity log says when Amazon S3 does not accept the state of a job,** what to check, and when the state is saved again.
+- **The app writes the last state of its jobs before it stops,** for example during an update.
+- **Start over stays done when Amazon S3 fails a save that was under way.** The old session could come back.
+- **Text from a database, a log or a query plan is always shown as text.** A line of three backticks could draw other content on the page, such as a false password form.
+- **AI DBA replies no longer load images from other sites, and show HTML as text.** The AI is told that the text of your objects is data and never an instruction.
+- **The pages load images, styles and fonts only from the tool, and send forms only to it.**
+- **A Replace checks for a running CDC pipeline again before the first drop.** If one started while the confirmation was open, nothing is dropped.
+- **When a Full Load ends early, the views whose tables are all loaded are created again.** The message names the views that you must apply again.
+- **With CDC only, the primary-key card no longer tells you to replace a loaded table.**
+- **The Query Converter flags a column beside an aggregate in a query without GROUP BY,** which Aurora DSQL refuses. It no longer flags `COUNT(*) OVER ()`.
+- **`CAST(x AS DECIMAL)` becomes `DECIMAL(10,0)`,** so it rounds to a whole number as in MySQL.
+- **The text of a TIME column that you changed to `interval` keeps negative values and values over 24 hours.**
+- **`GROUP_CONCAT` of a binary column returns its text,** not its hex form, and `LOWER(HEX(x))` no longer stops the conversion.
+- **An `ORDER BY` expression that names a `SELECT` alias runs on Aurora DSQL.**
+- **The Query Converter flags more SQL that Aurora DSQL refuses:** functions that it does not have for binary columns, such as `LEFT` and `MAX`, and a date or a time used as a number.
+- **For a table that is already loaded, a foreign key whose column types do not match is a warning.** It says how to load the table again, and does not stop Start CDC.
+
+### Upgrade notes
+
+- **From v0.1.607 or earlier, update the app stack with `deploy` or the new template,** as the notes of v0.1.608 say. From v0.1.608, only the image changes.
+- **CDC: the sink plugin stays v61.** Infrastructure on an older one keeps working; the notes of v0.1.607 say how to update it.
+
 ## v0.1.608
 
 This release removes dead ends in CDC, Full Load, long migrations and deployment.
