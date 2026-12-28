@@ -176,6 +176,31 @@ def test_a_column_of_more_than_ten_whole_digits_is_reported() -> None:
     assert _mysql("SELECT CAST(x.part AS DECIMAL) FROM (SELECT total / 3 AS part FROM orders) x")[1] == []
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "wide", "-wide", "MAX(wide)", "SUM(wide)", "AVG(wide)", "wide * 2", "total + wide", "ROUND(wide, 1)",
+        "COALESCE(wide, 0)", "IF(qty > 1, wide, 0)", "CASE WHEN qty > 1 THEN total ELSE wide END",
+        "(SELECT MAX(wide) FROM orders)",
+    ],
+)
+def test_a_wide_column_that_becomes_the_value_is_reported(value: str) -> None:
+    (note,) = _mysql(f"SELECT CAST({value} AS DECIMAL) FROM orders")[1]
+    assert "wide can hold more than 10 digits" in note
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "IF(wide > 5, total, 0)", "CASE WHEN wide > 5 THEN total ELSE 0.5 END", "wide / total * 100",
+        "SUM(wide) / SUM(total) * 100", "(SELECT MAX(total) FROM orders WHERE wide > 3)", "NULLIF(total, wide)",
+    ],
+)
+def test_a_wide_column_that_is_only_read_is_not_reported(value: str) -> None:
+    converted, notes = _mysql(f"SELECT CAST({value} AS DECIMAL) FROM orders")
+    assert converted.endswith("AS DECIMAL(10, 0)) FROM orders") and notes == []
+
+
 # ---------------------------------------------------------------------------
 # A TIME column changed to interval
 # ---------------------------------------------------------------------------
@@ -287,6 +312,7 @@ def test_the_text_of_decoded_bytes_is_no_bytes() -> None:
         ("SELECT 1 + photo + 2 FROM orders", "photo"),
         ("SELECT -photo, ABS(photo) FROM orders", "photo"),
         ("SELECT CAST(photo AS SIGNED) FROM orders", "photo"),
+        ("SELECT CAST((SELECT photo FROM orders) AS SIGNED)", "(SELECT photo FROM orders)"),
         ("SELECT CAST(photo AS UNSIGNED) FROM orders", "photo"),
         ("SELECT CAST(photo AS DECIMAL(10, 2)) FROM orders", "photo"),
         ("SELECT CAST(SUBSTRING(photo, 1, 2) AS SIGNED) FROM orders", "SUBSTRING(photo FROM 1 FOR 2)"),

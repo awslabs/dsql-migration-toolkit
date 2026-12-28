@@ -4034,10 +4034,10 @@ def _rewrite_mysql_calls(
                 cached = held_bytes[id(value)] = (value, bytes_value(value))
             return cached[1]
 
-        node = node.unnest() if node is not None else None
         kind = kind_of(node)
         if kind is not None or node is None:
             return kind == "binary"
+        node = node.unnest()
         if isinstance(node, exp.Column):
             return resolver is not None and any(map(held, resolver.values_of(node)))
         if isinstance(node, (exp.Substring, exp.Min, exp.Max, exp.AnyValue)):
@@ -4063,7 +4063,7 @@ def _rewrite_mysql_calls(
             found = number_texts if not member(value) else (
                 number_members if kind_of(value) in ("text", "char") else changed_members
             )
-        name = _shown_value(value.unnest())
+        name = _shown_value(value if isinstance(value, exp.Subquery) else value.unnest())
         if name not in found:
             found.append(name)
 
@@ -4351,6 +4351,26 @@ def _rewrite_mysql_calls(
         if isinstance(node, exp.Cast) and _pg_type_kind(node.args.get("to")) in _NUMERIC_KINDS
         and not isinstance(node.this.unnest(), (exp.JSONExtract, exp.JSONExtractScalar))
     }
+    def value_columns(node: exp.Expression) -> "list[exp.Column]":
+        """The columns whose own size an exact value has -- not one a condition, a subquery's WHERE
+        or a division reads."""
+        found: "list[exp.Column]" = []
+        pending: "list[Optional[exp.Expression]]" = [node]
+        while pending:
+            value = pending.pop()
+            value = value.unnest() if value is not None else None
+            if isinstance(value, exp.Column):
+                found.append(value)
+            elif isinstance(value, (exp.Add, exp.Sub, exp.Mul)):
+                pending += [value.expression, value.this]
+            elif isinstance(value, exp.Query):  # a scalar subquery's
+                pending += [query.expressions[0].unalias() for query in _output_queries(value) if query.expressions]
+            elif isinstance(value, (exp.Avg, exp.Round, exp.Trunc, exp.Floor, exp.Ceil, exp.Cast, *_ARGUMENT_SCALED)):
+                pending.append(_aggregated(value))
+            else:
+                pending += reversed(choices(value))
+        return found
+
     # MySQL's CAST(x AS DECIMAL) is DECIMAL(10,0): it rounds to a whole number. Aurora DSQL's keeps
     # the fraction. A value with none is the same there.
     wide: list[str] = []
@@ -4365,7 +4385,7 @@ def _rewrite_mysql_calls(
             continue
         to.set("expressions", [exp.DataTypeParam(this=exp.Literal.number(digits)) for digits in (10, 0)])
         wide += [
-            _shown_value(column) for column in node.find_all(exp.Column)
+            _shown_value(column) for column in value_columns(value)
             if column_type is not None and _mysql_whole_digits(column_type(column)) > 10
         ]
     if wide:
@@ -4572,7 +4592,7 @@ def _rewrite_mysql_calls(
     # arithmetic of their own.
     number_bytes: list[str] = []
     number_dates: list[str] = []
-    dated: "list[tuple[str, str]]" = []  # the dates among them, and their kinds
+    dated: "list[tuple[str, str]]" = []  # the first date or time among them, and its kind
     extremes: list[str] = []
 
     def not_a_number(value: Optional[exp.Expression]) -> None:
@@ -4585,8 +4605,8 @@ def _rewrite_mysql_calls(
             text_as_number(value, number_bytes)
         elif kind in _TEMPORAL_KINDS:
             text_as_number(value, number_dates)
-            shown_as = _shown_value(value.unnest())
-            dated.append(("x" if shown_as.endswith("...") else shown_as, kind))
+            if not dated:
+                dated.append(("x" if number_dates[-1].endswith("...") else number_dates[-1], kind))
 
     def zero_date(value: Optional[exp.Expression]) -> bool:
         """The number 0, MySQL's zero date beside a date: reported on its own below."""
