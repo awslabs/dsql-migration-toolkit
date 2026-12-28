@@ -461,6 +461,20 @@ CDC 인프라는 배포할 때 연결되어 있던 소스를 읽습니다. CDC �
 | *This CDC infrastructure reads a different source database*. 엔진, 포트 또는 PostgreSQL 데이터베이스가 다릅니다. | 이 파이프라인을 쓰려면 Connect 단계에서 그 소스에 연결합니다. 지금 소스를 그대로 쓰려면 알림 아래에 다른 CDC 스택 이름을 입력하고 **Use this name**을 선택한 뒤, 두 번째 파이프라인을 배포합니다. |
 | *Check that this CDC infrastructure reads your source database*. 호스트 이름만 다릅니다. | writer 엔드포인트와 클러스터 엔드포인트처럼 두 이름이 같은 데이터베이스라면 **Both names are the same database**를 선택합니다. 아니라면 위와 같이 합니다. |
 
+#### 다른 세션에서 CDC를 시작한 경우
+
+파이프라인을 직접 시작하지 않은 세션에는 그 파이프라인의 기록이 없습니다. 그래도 도구는 지금 타깃에 쓰고 있는
+파이프라인을 찾아, 그 파이프라인이 쓰는 테이블을 보호합니다.
+
+| 표시되는 내용 | 할 일 |
+|---|---|
+| Full Load 대화 상자의 *A CDC pipeline is writing to these tables now*. 모든 마이그레이션 유형에서 이 테이블의 Start, Retry, Reload가 차단됩니다. Schema Conversion의 **Replace**도 차단됩니다. | 파이프라인을 시작한 세션에서 **Stop CDC**를 선택합니다. 그 세션이 없으면 마이그레이션 유형을 **Full load + CDC**로 바꾸고, 메시지에 나온 스택을 연결(Attach)한 뒤, CDC 단계에서 **Stop CDC**를 선택합니다. |
+| *The tool could not check whether a running CDC pipeline writes to these tables*. 도구가 이 리전의 CloudFormation을 읽을 수 없습니다. | 계속 진행할 수 있습니다. 이 클러스터에서 CDC를 쓴다면 먼저 CDC가 중지되어 있는지 확인하세요. |
+
+CDC가 포함된 마이그레이션 유형에서 Full Load 기록도 테이블 선택도 없는 세션은, 파이프라인이 스트리밍하는 테이블을
+자동으로 선택합니다. 그러면 Validation과 Cut over도 그 테이블만 다룹니다. 이 선택은 스택을 연결했을 때, 또는
+스택 이름이 이 세션이 쓰는 이름과 같을 때 이루어집니다.
+
 #### Manual 시작 지점 사용하기 (MySQL)
 
 2번에서 **Manual**을 선택합니다. **Fetch current position**을 선택하거나 위치를 직접 입력한 뒤, **Use this

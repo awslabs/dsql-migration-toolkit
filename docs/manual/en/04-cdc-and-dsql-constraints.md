@@ -492,6 +492,21 @@ CDC** and **Retry CDC** are blocked, and the tool does not offer to attach that 
 | *This CDC infrastructure reads a different source database*. The engine, the port or the PostgreSQL database differs. | To use this pipeline, connect to its source on the Connect step. To keep your source, enter another CDC stack name below the notice, choose **Use this name**, and deploy a second pipeline. |
 | *Check that this CDC infrastructure reads your source database*. Only the host name differs. | If both names are the same database, such as the writer and the cluster endpoint, choose **Both names are the same database**. If not, do the same as above. |
 
+#### If another session started CDC
+
+A session that did not start a pipeline has none of its history. The tool still finds a running
+pipeline that writes to your target, and protects the tables that it writes.
+
+| What you see | What to do |
+|---|---|
+| *A CDC pipeline is writing to these tables now*, in the Full Load dialog. Start, Retry and Reload are blocked for these tables with every migration type. **Replace** in Schema Conversion is blocked too. | Choose **Stop CDC** in the session that started the pipeline. If that session is gone, set the migration type to **Full load + CDC**, attach the stack that the message names, then choose **Stop CDC** on the CDC step. |
+| *The tool could not check whether a running CDC pipeline writes to these tables*. The tool cannot read CloudFormation in this Region. | You can continue. If you use CDC on this cluster, make sure first that it is stopped. |
+
+With a migration type that includes CDC, a session that has no Full Load and no table selection
+selects the tables that its pipeline streams. Validation and Cut over then cover those tables.
+This happens after you attach the stack, or without an attach when the stack has the name that
+this session uses.
+
 #### Use a Manual start point (MySQL)
 
 In step 2, choose **Manual**. Then choose **Fetch current position** or enter a position,

@@ -59,6 +59,7 @@ _SIGNATURE_COVERAGE: dict[str, str] = {
     "migration_job_id": "signature",
     "migration_selection": "signature",
     "migration_selection_touched": "signature",
+    "migration_selection_cdc_stack": "signature",
     "migration_active_substep": "signature",
     "migration_prereq_gated_mode": "signature",
     "migration_type": "signature",

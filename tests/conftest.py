@@ -160,3 +160,26 @@ def no_shared_managed_bucket():
         patch.setattr(s3_provision, "_MANAGED_BUCKETS", {})
         patch.setattr(s3_provision, "_REGIONAL_REFUSED", {})
         yield
+
+
+@pytest.fixture(autouse=True)
+def no_cdc_stack_in_the_account():
+    """Answer the read of the account's CDC stacks at a Full Load or a REPLACE with "none".
+
+    ``ui/data_migration/_cdc_live_writers.py`` asks CloudFormation at the click and again on
+    the job thread; a test about anything else is not about that read. A test that is patches
+    ``stack_reader`` again. An own MonkeyPatch, as above.
+    """
+    from types import SimpleNamespace
+
+    from dsql_migrator.ui.data_migration import _cdc_live_writers
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            _cdc_live_writers,
+            "stack_reader",
+            lambda session, migration_state: SimpleNamespace(
+                list_cdc_stacks_checked=lambda: (True, [])
+            ),
+        )
+        yield

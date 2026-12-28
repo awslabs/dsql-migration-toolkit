@@ -1,0 +1,694 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""A CDC pipeline this session did not start still blocks what would break it.
+
+A new session, a second operator or one that lost its history does not know the pipeline that
+streams into its target. A Full Load (any migration type, a Retry or a Reload too) and a schema
+REPLACE then dropped and reloaded tables the sink writes to, with no warning. Both now read the
+account's cdc-stacks at the click, the Full Load again on the job thread, and refuse a table a
+running pipeline on the SAME cluster captures. A stopped pipeline, one on another cluster, one
+over other tables and a failed read never block; the read changes nothing in the session.
+
+And a CDC migration with no history takes the running pipeline's table set as its selection,
+instead of every table.
+
+The REAL ``CdcStackDeployer`` over a fake boto session: no AWS, no source, no Aurora DSQL.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+from types import SimpleNamespace
+
+import pytest
+
+from dsql_migrator.core.cdc import CDC_DEFAULT_STACK_NAME
+from dsql_migrator.core.cdc_stack_deployer import CdcStackDeployer
+from dsql_migrator.core.models import (
+    ColumnDef,
+    SourceInventory,
+    SourceType,
+    StepStatus,
+    TableDef,
+    TableSelection,
+    TargetConnectionConfig,
+)
+from dsql_migrator.ui import schema_conversion as sc
+from dsql_migrator.ui.data_migration import MigrationType
+from dsql_migrator.ui.data_migration import _cdc_live_writers as live
+from dsql_migrator.ui.data_migration._cdc_status import (
+    _probe_cdc_stack_phase,
+    adopt_stack_tables_if_safe,
+    cdc_attach_scope_mismatch,
+    cdc_attach_scope_tables,
+    cdc_discovery_fingerprint,
+)
+from dsql_migrator.ui.data_migration._full_load_engine import (
+    FullLoadRefusedError,
+    run_full_load_retry,
+)
+from dsql_migrator.ui.data_migration._state import DataMigrationState
+from dsql_migrator.ui.schema_conversion_apply import ApplyMode
+
+import tests.test_g25_wire_r6b as wire
+import tests.test_v596_replace_trigger_disclosure as replace_screen
+from tests.test_g12_table_set_after_load import _c, _job, _Jobs, _loaded, _retry_route
+from tests.test_g25_fl_r6 import _click
+from tests.test_ui_data_migration import _ConfirmDialogUi
+
+FLO = MigrationType.FULL_LOAD_ONLY
+FLC = MigrationType.FULL_LOAD_AND_CDC
+OTHER = "dsql-cdc-prod"
+ENDPOINT = "abc123.dsql.us-east-1.on.aws"
+CLUSTER = "arn:aws:dsql:us-east-1:111122223333:cluster/"
+BLOCKED = live.CDC_WRITERS_HEADER
+UNREAD = "could not check whether a running CDC pipeline"
+
+
+def _stack(name=OTHER, *, tables="app.a,app.b", cluster="abc123", status="UPDATE_COMPLETE",
+           brokers="b-1:9098", **params):
+    return name, status, {
+        "DeploySink": "true", "MskBootstrapServers": brokers, "TableIncludeList": tables,
+        "DsqlClusterArn": f"{CLUSTER}{cluster}", **params,
+    }
+
+
+class _Account:
+    """A fake boto session over the CloudFormation stacks of one Region."""
+
+    def __init__(self, *stacks, list_fails=False, describe_fails=False):
+        self.stacks = list(stacks)
+        self.list_fails, self.describe_fails = list_fails, describe_fails
+        self.calls: list = []
+
+    def client(self, _service, **_kwargs):
+        return self
+
+    def list_stacks(self, **_kwargs):
+        self.calls.append("list")
+        if self.list_fails:
+            raise RuntimeError("AccessDenied: cloudformation:ListStacks")
+        return {"StackSummaries": [
+            {"StackName": n, "StackStatus": status} for n, status, _p in self.stacks
+        ]}
+
+    def describe_stacks(self, StackName):  # noqa: N803 - the boto3 keyword
+        self.calls.append(StackName)
+        if self.describe_fails:
+            raise RuntimeError("AccessDenied: cloudformation:DescribeStacks")
+        for name, status, params in self.stacks:
+            if name == StackName:
+                return {"Stacks": [{"StackStatus": status, "Parameters": [
+                    {"ParameterKey": k, "ParameterValue": v} for k, v in params.items()
+                ]}]}
+        raise RuntimeError(f"Stack with id {StackName} does not exist")
+
+
+def _use(monkeypatch, account) -> _Account:
+    """Both readers of the account: the click's, and the CDC discovery's."""
+    import dsql_migrator.core.cdc_deployer as dep
+
+    def _deployer(region, **_kwargs):
+        return CdcStackDeployer(region, session=account)
+
+    monkeypatch.setattr(dep, "build_cdc_stack_deployer", _deployer)
+    monkeypatch.setattr(live, "stack_reader", lambda *_a: _deployer("us-east-1"))
+    return account
+
+
+def _session(endpoint=ENDPOINT):
+    return SimpleNamespace(
+        target_config=(
+            TargetConnectionConfig(cluster_endpoint=endpoint, region="us-east-1")
+            if endpoint else None
+        ),
+        aws_profile=None, source_config=None,
+    )
+
+
+def _read(monkeypatch, *stacks, tables=("app.a", "app.b"), session=None, **account):
+    used = _use(monkeypatch, _Account(*stacks, **account))
+    return live.read_cdc_writers(
+        session or _session(), DataMigrationState(), list(tables)
+    ), used
+
+
+# ---------------------------------------------------------------------------
+# The read
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", [OTHER, CDC_DEFAULT_STACK_NAME, "mysql-dsql-cdc-old"])
+def test_a_running_pipeline_on_this_cluster_is_found_with_the_shared_tables(
+    monkeypatch, name
+) -> None:
+    found, account = _read(monkeypatch, _stack(name, tables="app.a,app.z"))
+    assert found.read_ok
+    assert [(w.stack, w.tables) for w in found.found] == [(name, ("app.a",))]
+    assert account.calls == ["list", name]  # one list, one describe
+
+
+@pytest.mark.parametrize("stack", [
+    pytest.param(_stack(cluster="other1"), id="another cluster"),
+    pytest.param(_stack(tables="app.x"), id="other tables"),
+    pytest.param(_stack(brokers=""), id="stopped, or never started"),
+    pytest.param(_stack(status="UPDATE_IN_PROGRESS", brokers=""), id="a Stop in progress"),
+    pytest.param(_stack(status="DELETE_IN_PROGRESS"), id="being deleted"),
+    pytest.param(_stack(status="UPDATE_ROLLBACK_IN_PROGRESS"), id="rolling back"),
+    pytest.param(_stack(DsqlClusterArn=""), id="no cluster recorded"),
+    pytest.param(_stack("billing-app"), id="not a cdc-stack"),
+])
+def test_a_stack_that_does_not_write_these_tables_is_not_found(monkeypatch, stack) -> None:
+    found, _account = _read(monkeypatch, stack)
+    assert found == live.CdcWriters()
+
+
+def test_a_start_in_progress_counts_as_writing(monkeypatch) -> None:
+    found, _account = _read(monkeypatch, _stack(status="UPDATE_IN_PROGRESS"))
+    assert [w.stack for w in found.found] == [OTHER]
+
+
+def test_names_match_whatever_their_case_and_the_lists_escaping(monkeypatch) -> None:
+    found, _account = _read(
+        monkeypatch, _stack(tables=r"Shop.Orders, shop.orders\.v2"),
+        tables=["shop.ORDERS", "shop.orders.v2", "shop.items"],
+    )
+    assert found.found[0].tables == ("shop.ORDERS", "shop.orders.v2")
+
+
+@pytest.mark.parametrize("session,tables", [
+    (_session(None), ["app.a"]), (_session(), []),
+])
+def test_no_aws_call_without_a_target_or_a_table(monkeypatch, session, tables) -> None:
+    found, account = _read(monkeypatch, _stack(), session=session, tables=tables)
+    assert found == live.CdcWriters() and account.calls == []
+
+
+def test_an_unreadable_account_is_unknown_not_none(monkeypatch) -> None:
+    found, account = _read(monkeypatch, _stack(), describe_fails=True)
+    assert found == live.CdcWriters(read_ok=False)
+    # Not allowed to list: this session's own stack is still described.
+    found, account = _read(monkeypatch, _stack(CDC_DEFAULT_STACK_NAME), list_fails=True)
+    assert not found.read_ok and [w.stack for w in found.found] == [CDC_DEFAULT_STACK_NAME]
+    assert account.calls == ["list", CDC_DEFAULT_STACK_NAME]
+
+
+def test_the_read_never_waits_longer_than_its_limit(monkeypatch) -> None:
+    import threading
+
+    stop = threading.Event()
+    monkeypatch.setattr(live, "READ_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(live, "stack_reader", lambda *_a: stop.wait(10))
+    assert live.read_cdc_writers(_session(), DataMigrationState(), ["app.a"]) == (
+        live.CdcWriters(read_ok=False)
+    )
+    stop.set()
+
+
+# ---------------------------------------------------------------------------
+# The Full Load click
+# ---------------------------------------------------------------------------
+
+
+def _screen(monkeypatch, *stacks, mtype=FLO, job=None, status=StepStatus.NOT_STARTED,
+            engine=SourceType.MYSQL, **account):
+    """The real Data Migration screen of a session that knows nothing of ``stacks``."""
+    s = wire._screen(
+        monkeypatch, engine, job=job, status=status, jobs=_Jobs({"job-1": job} if job else {}),
+        stack="absent",
+    )
+    s.session.set_migration_type(mtype)
+    s.session.set_target(TargetConnectionConfig(cluster_endpoint=ENDPOINT, region="us-east-1"))
+    s.session.set_target_verified(True)
+    s.account = _use(monkeypatch, _Account(*stacks, **account))
+    return s
+
+
+def _start_dialog(monkeypatch, s):
+    s.header_run()
+    return wire._open_header_dialog(monkeypatch, s, rows=wire.NAMES)
+
+
+def _text(ui) -> str:
+    return "\n".join(ui.texts)
+
+
+@pytest.mark.parametrize("engine", [SourceType.MYSQL, SourceType.POSTGRES])
+@pytest.mark.parametrize("mtype", [FLO, FLC])
+@pytest.mark.parametrize("name", [OTHER, CDC_DEFAULT_STACK_NAME])
+def test_a_full_load_over_tables_a_pipeline_writes_does_not_start(
+    monkeypatch, engine, mtype, name
+) -> None:
+    # FAILS WITHOUT THE FIX: the dialog offered Drop & reload and its confirm submitted it.
+    s = _screen(monkeypatch, _stack(name), mtype=mtype, engine=engine)
+    runs = wire._record_new_start_point_runs(monkeypatch)
+    before = cdc_discovery_fingerprint(s.state)
+    dialog = _start_dialog(monkeypatch, s)
+    text = _text(dialog)
+    assert dialog.opened == 1 and BLOCKED in text
+    assert f"{name} is writing to app.a, app.b now." in text
+    assert "choose Stop CDC on the CDC step" in text
+    assert ("change the migration type to Full load + CDC" in text) is (mtype is FLO)
+    assert (f"attach {name}" in text) is (name == OTHER)
+    assert not any("Drop & reload — DROP" in t for t in dialog.texts)
+    assert dialog.start().enabled is False
+    wire._confirm_dialog(dialog)
+    assert s.jobs.submitted == [] and runs == []
+    # The read is the click's own: the session's CDC state is what its discovery set.
+    assert cdc_discovery_fingerprint(s.state) == before
+
+
+@pytest.mark.parametrize("stack", [
+    _stack(brokers=""), _stack(cluster="other1"), _stack(tables="app.x"),
+], ids=["stopped", "another cluster", "other tables"])
+def test_a_pipeline_that_does_not_write_them_leaves_the_dialog_alone(monkeypatch, stack) -> None:
+    s = _screen(monkeypatch, stack)
+    runs = wire._record_new_start_point_runs(monkeypatch)
+    dialog = _start_dialog(monkeypatch, s)
+    assert BLOCKED not in _text(dialog) and UNREAD not in _text(dialog)
+    wire._confirm_dialog(dialog)
+    assert len(s.jobs.submitted) == 1
+    s.jobs.submitted[0](SimpleNamespace(job_id="job-2"))
+    assert [names for names, _kw in runs] == [wire.NAMES]
+
+
+@pytest.mark.parametrize("mtype,tone", [(FLO, "text-sky"), (FLC, "text-amber")])
+def test_an_unreadable_account_adds_one_line_and_blocks_nothing(
+    monkeypatch, mtype, tone
+) -> None:
+    from dsql_migrator.ui.design import INLINE_HINT_TEXT
+
+    drawn: list = []
+    monkeypatch.setattr(
+        live, "inline_hint", lambda ui, text, *, tone: drawn.append((text, tone))
+    )
+    s = _screen(monkeypatch, mtype=mtype, list_fails=True, describe_fails=True)
+    dialog = _start_dialog(monkeypatch, s)
+    ((text, used),) = drawn
+    assert UNREAD in text and INLINE_HINT_TEXT[used].startswith(tone)
+    assert BLOCKED not in _text(dialog)
+    wire._confirm_dialog(dialog)
+    assert len(s.jobs.submitted) == 1
+
+
+def test_a_session_whose_own_cdc_holds_the_run_reads_nothing(monkeypatch) -> None:
+    from dsql_migrator.ui.data_migration import _full_load_ui as fl
+
+    s = _screen(monkeypatch, _stack(), mtype=FLC)
+    monkeypatch.setattr(fl, "cdc_streaming_started", lambda *_a, **_k: True)
+    s.state.pending_full_load_confirm = True
+    dialog = wire._open_header_dialog(monkeypatch, s)
+    assert "CDC is currently streaming" in _text(dialog)
+    assert s.account.calls == []
+
+
+@pytest.mark.parametrize("mtype", [FLO, FLC])
+def test_a_retry_is_blocked_while_a_written_table_is_ticked(monkeypatch, mtype) -> None:
+    job = _job("FAILED", [_c("app.a", status="FAILED"), _c("app.b", status="FAILED")],
+               counts={"app.a": 1, "app.b": 1})
+    s = _screen(monkeypatch, _stack(tables="app.b"), mtype=mtype, job=job,
+                status=StepStatus.FAILED)
+    dialog = wire._open_header_dialog(monkeypatch, s)
+    _click(dialog, "Retry unfinished tables")
+    assert f"{OTHER} is writing to app.b now." in _text(dialog)
+    start = dialog.start()
+    assert start.enabled is False
+    wire._confirm_dialog(dialog)
+    assert s.jobs.submitted == []
+    # Unticking the written table leaves a retry that touches nothing CDC writes.
+    names = [t for t in dialog.texts if t in wire.NAMES][-2:]
+    untick = dict(zip(names, dialog.checkbox_handlers[-2:]))["app.b"]
+    untick(SimpleNamespace(value=False))
+    assert start.enabled is True
+
+
+def test_a_reload_of_one_table_is_blocked_too(monkeypatch) -> None:
+    from dsql_migrator.ui.data_migration import _full_load_ui as fl
+
+    s = _screen(monkeypatch, _stack(tables="app.b"), job=_loaded(), status=StepStatus.DONE)
+    captured: dict = {}
+    monkeypatch.setattr(fl, "_render_full_load_progress",
+                        lambda *_a, reload_confirm=None, **_k: captured.update(go=reload_confirm))
+    dialog = wire._open_header_dialog(monkeypatch, s)
+    asyncio.run(captured["go"]("app.b"))
+    assert BLOCKED in _text(dialog) and dialog.start().enabled is False
+    dialog.texts.clear()
+    asyncio.run(captured["go"]("app.a"))
+    assert BLOCKED not in _text(dialog) and dialog.start().enabled is True
+
+
+# ---------------------------------------------------------------------------
+# The job thread: a pipeline that started after the click
+# ---------------------------------------------------------------------------
+
+
+def test_the_run_is_refused_when_the_pipeline_started_after_the_click(monkeypatch) -> None:
+    # FAILS WITHOUT THE FIX: nothing looked again, so the run dropped the tables.
+    s = _screen(monkeypatch)
+    dialog = _start_dialog(monkeypatch, s)
+    wire._confirm_dialog(dialog)
+    (work,) = s.jobs.submitted
+    s.account.stacks.append(_stack())
+    with pytest.raises(FullLoadRefusedError) as refused:
+        work(SimpleNamespace(job_id="job-1"))
+    first, rest = str(refused.value).split("\n", 1)
+    assert OTHER in first and "choose Stop CDC first" in first and len(first) < 300
+    assert "app.a, app.b" in rest and "Stop CDC on the CDC step" in rest
+    # Refused by the real engine: no chunk was seeded (this handle has no update).
+
+
+def test_the_retry_and_reload_hand_the_engine_the_same_check(monkeypatch) -> None:
+    s, retry, calls = _retry_route(monkeypatch, job=_loaded(), selected=["app.a", "app.b"])
+    account = _use(monkeypatch, _Account(_stack(cluster="c", tables="app.a")))
+    retry(["app.a"])
+    ((_prior, _tables, kwargs),) = calls
+    assert account.calls == []  # read on the job thread, when the engine asks
+    assert OTHER in kwargs["refusal_for"](["app.a"])
+    assert kwargs["refusal_for"](["app.b"]) is None
+
+
+def test_a_refused_retry_reads_and_writes_nothing_and_keeps_the_record() -> None:
+    from dsql_migrator.core.error_log import ErrorLogStore
+    from dsql_migrator.core.job_manager import JobManager
+
+    prior = _job("FAILED", [_c("app.a", rows_loaded=7), _c("app.b", status="FAILED")],
+                 counts={"app.a": 1, "app.b": 1})
+    asked: list = []
+    jobs = JobManager()
+    job_id = jobs.submit(lambda handle: run_full_load_retry(
+        handle, prior.chunks,
+        [SimpleNamespace(name="app.a"), SimpleNamespace(name="app.b")],
+        migrator=object(), error_log=ErrorLogStore(), watermark=prior.watermark,
+        prior_job_id="job-1",
+        refusal_for=lambda names: asked.append(names) or "The pipeline writes.\nMore.",
+    ))
+    jobs.wait(job_id, timeout=10)
+    record = jobs.get_status(job_id)
+    assert asked == [["app.a", "app.b"]]
+    assert record.status == "FAILED" and "The pipeline writes." in jobs.get_error(job_id)
+    assert [(c.chunk_id, c.status, c.rows_loaded) for c in record.chunks] == [
+        (c.chunk_id, c.status, c.rows_loaded) for c in prior.chunks
+    ]
+    assert record.watermark == prior.watermark
+
+
+# ---------------------------------------------------------------------------
+# Schema Conversion: every REPLACE
+# ---------------------------------------------------------------------------
+
+
+def _replace(monkeypatch, *stacks, mtype=FLO, mode=ApplyMode.REPLACE, wired=True, results=None,
+             **account):
+    state = DataMigrationState()
+    state.migration_type = mtype
+    if wired:
+        monkeypatch.setattr(sc, "build_schema_conversion_screen", functools.partial(
+            sc.build_schema_conversion_screen, data_migration_state=lambda: state))
+    used = _use(monkeypatch, _Account(*stacks, **account))
+    s = replace_screen._screen(monkeypatch, mode=mode, results=results)
+    s.account = used
+    return s
+
+
+def _apply_all(s):
+    s.runner()
+    s.ui.run_timers()
+
+
+def _retry_failed(s):
+    s.retry_failed()
+    s.ui.run_timers()
+
+
+def _one_object(s):
+    asyncio.run(s.apply_object("shop.items"))
+
+
+def _failed_items():
+    from dsql_migrator.ui.schema_conversion_apply import ObjectApplyResult, ObjectApplyStatus
+
+    return [ObjectApplyResult(object_name="shop.items", status=ObjectApplyStatus.FAILED)]
+
+
+ORDERS_AND_ITEMS = "shop.orders,shop.items"
+
+
+@pytest.mark.parametrize("go", [_apply_all, _retry_failed, _one_object])
+def test_a_replace_of_a_table_a_pipeline_writes_is_refused(monkeypatch, go) -> None:
+    # FAILS WITHOUT THE FIX: the REPLACE confirmation opened, and its confirm dropped the table.
+    s = _replace(monkeypatch, _stack(cluster="c", tables=ORDERS_AND_ITEMS),
+                 results=_failed_items())
+    go(s)
+    texts = "\n".join(replace_screen._dialog_texts(s.ui))
+    assert sc.CDC_APPLY_BLOCK_HEADER in texts and sc.CDC_APPLY_BLOCK_BODY in texts
+    assert f"{OTHER} is writing to " in texts and "shop.items now." in texts
+    assert f"attach {OTHER}" in texts
+    assert "Confirm REPLACE" not in [b.text for b in s.ui.buttons]
+    assert s.applier.calls == [] and s.jobs.works == []
+
+
+def test_an_edited_object_is_refused_in_skip_mode_too(monkeypatch) -> None:
+    s = _replace(monkeypatch, _stack(cluster="c", tables="shop.items"), mode=ApplyMode.SKIP_IF_EXISTS)
+    s.conv_state.set_edited_target_ddl(
+        "shop.items", "CREATE TABLE shop.items (id integer PRIMARY KEY)")
+    _one_object(s)
+    assert sc.CDC_APPLY_BLOCK_HEADER in "\n".join(replace_screen._dialog_texts(s.ui))
+    assert s.applier.calls == []
+
+
+def test_the_replace_or_skip_choice_keeps_only_skip(monkeypatch) -> None:
+    disabled: list = []
+    monkeypatch.setattr(
+        replace_screen._Ui._El, "disable",
+        lambda self: disabled.append(getattr(self, "text", None)) or self, raising=False,
+    )
+    s = _replace(monkeypatch, _stack(cluster="c", tables="shop.items"), mode=ApplyMode.SKIP_IF_EXISTS)
+    _one_object(s)
+    assert sc.CDC_APPLY_BLOCK_HEADER in "\n".join(replace_screen._dialog_texts(s.ui))
+    assert disabled == ["Replace"]
+
+
+@pytest.mark.parametrize("stack", [
+    _stack(cluster="c", tables="shop.other"), _stack(cluster="x", tables=ORDERS_AND_ITEMS),
+    _stack(cluster="c", tables=ORDERS_AND_ITEMS, brokers=""),
+], ids=["other tables", "another cluster", "stopped"])
+def test_a_replace_a_pipeline_does_not_touch_is_confirmed_as_before(monkeypatch, stack) -> None:
+    s = _replace(monkeypatch, stack)
+    _apply_all(s)
+    texts = "\n".join(replace_screen._dialog_texts(s.ui))
+    assert sc.CDC_APPLY_BLOCK_HEADER not in texts and UNREAD not in texts
+    s.ui.click("Confirm REPLACE")
+    assert len(s.jobs.works) == 1
+
+
+@pytest.mark.parametrize("mode,go", [
+    (ApplyMode.REPLACE, _apply_all), (ApplyMode.REPLACE, _one_object),
+    (ApplyMode.SKIP_IF_EXISTS, _one_object),
+])
+def test_an_unreadable_account_adds_one_line_to_the_replace_dialog(monkeypatch, mode, go) -> None:
+    s = _replace(monkeypatch, mode=mode, list_fails=True, describe_fails=True)
+    go(s)
+    texts = replace_screen._dialog_texts(s.ui)
+    assert len([t for t in texts if UNREAD in t]) == 1
+    assert {"Confirm REPLACE", "Replace"} & {b.text for b in s.ui.buttons}
+
+
+def test_a_view_only_replace_reads_no_stack(monkeypatch) -> None:
+    s = _replace(monkeypatch, _stack(cluster="c", tables=ORDERS_AND_ITEMS))
+    s.conv_state.generated_node_ids = [f"{sc.VIEW_PREFIX}{replace_screen._VIEW}"]
+    _apply_all(s)
+    assert s.account.calls == []
+
+
+def test_a_screen_without_a_data_migration_reads_no_stack(monkeypatch) -> None:
+    s = _replace(monkeypatch, _stack(cluster="c", tables=ORDERS_AND_ITEMS), wired=False)
+    _apply_all(s)
+    assert s.account.calls == []
+
+
+# ---------------------------------------------------------------------------
+# The banner
+# ---------------------------------------------------------------------------
+
+
+def _inventory(*names):
+    return SourceInventory(tables=[
+        TableDef(name=n, columns=[ColumnDef(name="id", mysql_type="int", nullable=False)],
+                 primary_key=["id"]) for n in names
+    ])
+
+
+def _banner(monkeypatch, *stacks, mtype=FLC, selected=("app.a", "app.b")) -> str:
+    from dsql_migrator.ui.data_migration import _render_cdc_existing_infra_banner
+
+    _use(monkeypatch, _Account(*stacks))
+    state = DataMigrationState()
+    state.migration_type = mtype
+    if selected:
+        state.set_selection(TableSelection(selected_tables=list(selected)))
+    _probe_cdc_stack_phase(state, _session())
+    ui = _ConfirmDialogUi()
+    _render_cdc_existing_infra_banner(
+        ui, state, lambda: None, inventory=_inventory("app.a", "app.b", "app.c"))
+    return "\n".join(ui.texts)
+
+
+def test_the_banner_says_the_pipeline_writes_selected_tables_now(monkeypatch) -> None:
+    # FAILS WITHOUT THE FIX: the banner offered Attach only to save a second MSK cluster.
+    text = _banner(monkeypatch, _stack(tables="App.A,app.b,app.z"))
+    assert f"{OTHER} is writing to 2 of the selected tables now" in text
+    assert f"attach {OTHER} below, then choose Stop CDC" in text
+    # Attach is withheld (it does not stream app.b): only the session that started it can stop.
+    text = _banner(monkeypatch, _stack(tables="app.a"))
+    assert f"{OTHER} is writing to 1 of the selected tables now" in text
+    assert "stop CDC in the session that started it" in text and "below, then" not in text
+    # No selection yet = every table.
+    assert "is writing to 3 of" in _banner(
+        monkeypatch, _stack(tables="app.a,app.b,app.c"), selected=())
+
+
+@pytest.mark.parametrize("stack,mtype", [
+    (_stack(brokers=""), FLC), (_stack(cluster="other1"), FLC), (_stack(tables="app.x"), FLC),
+    (_stack(), MigrationType.CDC_ONLY),
+], ids=["stopped", "another cluster", "other tables", "CDC only"])
+def test_the_banner_does_not_warn_where_nothing_collides(monkeypatch, stack, mtype) -> None:
+    assert "is writing to" not in _banner(monkeypatch, stack, mtype=mtype)
+
+
+# ---------------------------------------------------------------------------
+# The running pipeline's table set
+# ---------------------------------------------------------------------------
+
+
+def _fresh(monkeypatch, *stacks, mtype=FLC):
+    """A CDC session with no history, after its discovery."""
+    _use(monkeypatch, _Account(*stacks))
+    state = DataMigrationState()
+    state.migration_type = mtype
+    _probe_cdc_stack_phase(state, _session())
+    return state
+
+
+OWN = CDC_DEFAULT_STACK_NAME
+INVENTORY = _inventory("app.a", "app.b", "app.c")
+
+
+def _selected(state):
+    return state.selection.selected_tables, state.selection_touched, state.selection_cdc_stack
+
+
+@pytest.mark.parametrize(
+    "stack", [_stack(OWN), _stack(OWN, brokers="")], ids=["running", "stopped"]
+)
+def test_a_session_with_no_history_takes_the_pipelines_tables(monkeypatch, stack) -> None:
+    # FAILS WITHOUT THE FIX: the empty selection read as "every table", app.c included.
+    state = _fresh(monkeypatch, stack)
+    detail = adopt_stack_tables_if_safe(state, _session(), INVENTORY)
+    assert _selected(state) == (["app.a", "app.b"], True, OWN)
+    assert OWN in detail and "app.a, app.b" in detail
+    # Quiet once taken, and in step with the stack afterwards.
+    assert adopt_stack_tables_if_safe(state, _session(), INVENTORY) is None
+    state.set_cdc_reconciled_table_names(["app.a", "app.c"])
+    assert adopt_stack_tables_if_safe(state, _session(), INVENTORY)
+    assert state.selection.selected_tables == ["app.a", "app.c"]
+
+
+def _chose(state):
+    state.set_selection(TableSelection(selected_tables=["app.c"]))
+
+
+def _cleared(state):
+    state.set_selection(TableSelection(selected_tables=[]))
+
+
+def _ran(state):
+    state.job_id = "job-1"
+
+
+@pytest.mark.parametrize("before", [_chose, _cleared, _ran])
+def test_an_operators_choice_or_a_full_load_is_never_overwritten(monkeypatch, before) -> None:
+    state = _fresh(monkeypatch, _stack(OWN))
+    before(state)
+    kept = _selected(state)
+    assert adopt_stack_tables_if_safe(state, _session(), INVENTORY) is None
+    assert _selected(state) == kept
+
+
+def test_only_a_pipeline_that_streams_is_followed(monkeypatch) -> None:
+    for state in (
+        # Deployed and never started: its table list is a plan.
+        _fresh(monkeypatch, _stack(OWN, brokers="", DeploySink="false")),
+        _fresh(monkeypatch, _stack(OWN), mtype=FLO),
+        _fresh(monkeypatch, _stack(OTHER)),  # not this session's stack
+    ):
+        assert adopt_stack_tables_if_safe(state, _session(), INVENTORY) is None
+        assert _selected(state) == ([], False, None)
+
+
+def test_a_table_the_operator_ticks_ends_the_following(monkeypatch) -> None:
+    state = _fresh(monkeypatch, _stack(OWN))
+    adopt_stack_tables_if_safe(state, _session(), INVENTORY)
+    _chose(state)
+    assert _selected(state) == (["app.c"], True, None)
+    assert adopt_stack_tables_if_safe(state, _session(), INVENTORY) is None
+
+
+def test_the_taken_set_never_holds_the_attach_of_another_stack(monkeypatch) -> None:
+    # The set taken from the default stack is not "loaded" tables: it withheld the attach.
+    state = _fresh(monkeypatch, _stack(OWN), _stack(OTHER, tables="app.c"))
+    adopt_stack_tables_if_safe(state, _session(), INVENTORY)
+    streamed = state.cdc_other_stack_tables[OTHER]
+    assert cdc_attach_scope_mismatch(streamed, cdc_attach_scope_tables(state)) == []
+    assert state.adopt_cdc_stack(OTHER)
+    assert _selected(state) == ([], False, None)
+    _probe_cdc_stack_phase(state, _session())
+    adopt_stack_tables_if_safe(state, _session(), INVENTORY)
+    assert _selected(state) == (["app.c"], True, OTHER)
+    # Tables a Full Load moved do hold it.
+    state.job_id = "job-1"
+    assert cdc_attach_scope_mismatch(["app.a"], cdc_attach_scope_tables(state)) == ["app.c"]
+
+
+def test_the_screen_takes_the_tables_at_its_discovery(monkeypatch) -> None:
+    import dsql_migrator.core.msk_connect_controller as controllers
+
+    s = _screen(monkeypatch, _stack(OWN), mtype=FLC)
+    s.state.selection, s.state.selection_touched = TableSelection(), False
+    s.state.migration_type = FLC
+    s.account.stacks[0][2]["TableIncludeList"] = "app.b"
+    monkeypatch.setattr(controllers, "build_msk_connect_controller", lambda *_a, **_k: None)
+    armed: list = []
+    s.ui.timer = lambda _i, callback, **_k: armed.append(callback)
+    refreshed: list = []
+    s.content(lambda: refreshed.append(True))
+    (discover,) = [c for c in armed if getattr(c, "__name__", "") == "_discover_cdc"]
+    asyncio.run(discover())
+    assert _selected(s.state) == (["app.b"], True, OWN) and refreshed
+    # The source schema re-check still follows the stack's own list.
+    s.state.set_cdc_reconciled_table_names(["app.b", "app.gone"])
+    assert s.state.cdc_catalog_baseline().capture_names == {"app.b", "app.gone"}
+
+
+def test_the_taken_set_is_still_followed_after_a_restart(monkeypatch) -> None:
+    from dsql_migrator.ui import session_persistence as persist
+    from tests.test_session_persistence import _populated_states
+
+    session, evaluation, conversion, _migration = _populated_states()
+    state = _fresh(monkeypatch, _stack(OTHER))
+    assert state.adopt_cdc_stack(OTHER)
+
+    def _saved():
+        return persist.capture_session_snapshot("s1", session, evaluation, conversion, state)
+
+    # Left out while unset, so an earlier version still loads the saved session.
+    assert "migration_selection_cdc_stack" not in _saved().model_dump_json()
+    _probe_cdc_stack_phase(state, _session())
+    before = persist.session_signature(session, evaluation, conversion, state)
+    assert adopt_stack_tables_if_safe(state, _session(), INVENTORY)
+    assert persist.session_signature(session, evaluation, conversion, state) != before
+    restored = DataMigrationState()
+    persist.apply_session_snapshot(_saved(), *_populated_states()[:3], restored)
+    assert restored.cdc_stack_name == OTHER
+    assert _selected(restored) == (["app.a", "app.b"], True, OTHER)

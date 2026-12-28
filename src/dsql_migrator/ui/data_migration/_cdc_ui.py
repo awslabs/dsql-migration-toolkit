@@ -194,6 +194,7 @@ from dsql_migrator.ui.data_migration._cdc_status import (
     _format_eta_hint,
     _is_inflight_stack_status,
     cdc_attach_scope_mismatch,
+    cdc_attach_scope_tables,
     cdc_stack_has_streamed,
     cdc_start_rolled_back,
     cdc_started_before_load,
@@ -4725,7 +4726,7 @@ def _render_cdc_adopt_or_deploy_choice(
     # different table set would report the migration complete while every loaded table
     # received no ongoing changes at all. (The same guard as the plan-level banner; this
     # panel is a separate render path and had none.)
-    loaded_tables = list(migration_state.selection.selected_tables)
+    loaded_tables = cdc_attach_scope_tables(migration_state)
     tables_by_stack = getattr(migration_state, "cdc_other_stack_tables", None) or {}
     in_scope: "list[tuple[str, str]]" = []
     out_of_scope: "list[tuple[str, str, list[str]]]" = []

@@ -41,6 +41,7 @@ from dsql_migrator.core.cdc import (
     cdc_expected_connector_names,
     unescape_include_entry,
 )
+from dsql_migrator.core.dsql_metadata import parse_dsql_cluster_id
 from dsql_migrator.core.job_manager import JobManager, JobNotFoundError
 from dsql_migrator.core.target_connection import DsqlConnector
 from dsql_migrator.core.target_introspector import count_target_rows
@@ -57,8 +58,11 @@ from dsql_migrator.ui.workflow import WorkflowStep, get_status, with_status
 _CDC_DISCOVERY_THROTTLE_SECONDS = 5.0
 
 # Pure formatters/view-models from the sibling submodule (NiceGUI-free).
-from dsql_migrator.ui.data_migration._cdc_source_check import cdc_stack_source
-from dsql_migrator.ui.data_migration._models import format_duration
+from dsql_migrator.ui.data_migration._cdc_source_check import (
+    cdc_stack_source,
+    own_cdc_source_block,
+)
+from dsql_migrator.ui.data_migration._models import MigrationType, format_duration
 
 
 def _current_job(
@@ -681,6 +685,18 @@ def cdc_attach_scope_mismatch(
     return sorted(name for name in loaded if name.lower() not in streamed)
 
 
+def cdc_attach_scope_tables(migration_state) -> "list[str]":
+    """The tables an attach candidate must stream: this session's selection, but not one taken
+    from another cdc-stack while no Full Load ran -- nothing was loaded and no table was
+    chosen, so it must not hold the attach. Pure."""
+    if (
+        getattr(migration_state, "selection_cdc_stack", None) is not None
+        and getattr(migration_state, "job_id", None) is None
+    ):
+        return []
+    return list(migration_state.selection.selected_tables)
+
+
 def cdc_teardown_stack_names(
     *,
     own_stack_name: "Optional[str]",
@@ -988,6 +1004,37 @@ def _classify_cdc_stack_phase(discovery) -> tuple[str, Optional[str]]:
     if bootstrap:
         return "running", status
     return "infra", status
+
+
+# A Start in progress: CloudFormation shows the update's new parameters while it runs.
+_CDC_UPDATE_IN_PROGRESS = frozenset(
+    {"UPDATE_IN_PROGRESS", "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS"}
+)
+
+
+def cdc_stack_tables(parameters: "Optional[Mapping[str, str]]") -> "list[str]":
+    """The tables a described cdc-stack captures (its ``TableIncludeList``, unescaped). Pure."""
+    raw = str((parameters or {}).get("TableIncludeList") or "")
+    return [unescape_include_entry(n.strip()) for n in raw.split(",") if n.strip()]
+
+
+def cdc_stack_writes_to(discovery, cluster_id: "Optional[str]") -> bool:
+    """Does this described cdc-stack write to the Aurora DSQL cluster ``cluster_id`` now?
+
+    Its ``DsqlClusterArn`` names that cluster, and its connectors are in place (the
+    ``running`` phase) or a Start is creating them (an update in progress that carries the
+    MSK brokers; a Stop's update blanks them). A stopped or never started stack also has a
+    ``TableIncludeList`` and writes nothing. Unknown is False. Pure."""
+    if discovery is None or not cluster_id:
+        return False
+    params = getattr(discovery, "current_parameters", None) or {}
+    arn = str(params.get("DsqlClusterArn") or "").strip()
+    if arn.rsplit("/", 1)[-1].lower() != cluster_id.lower():
+        return False
+    phase, status = _classify_cdc_stack_phase(discovery)
+    return phase == "running" or (
+        status in _CDC_UPDATE_IN_PROGRESS and bool(params.get("MskBootstrapServers"))
+    )
 
 
 def cdc_has_committed_offset(parameters: "Optional[Mapping[str, str]]") -> bool:
@@ -1527,27 +1574,32 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
         _set_keys(deployed_rekey_map(_deployed_params) if _deployed_params else None)
     # Also read each ATTACH CANDIDATE's replicated table set and source, so the attach offer
     # can be withheld when the pipeline does not cover what this session loaded or reads
-    # another source. ``list_stacks`` returns no parameters, so this needs one describe per
+    # another source, and whether it writes to this target now (the banner says so).
+    # ``list_stacks`` returns no parameters, so this needs one describe per
     # candidate -- bounded by the number of cdc-* stacks in the account (normally 0-2) and
     # only on the throttled discovery, not per render. Best-effort per stack: a candidate
     # whose parameters cannot be read maps to an empty set, which the scope check treats as
     # "unknown" and therefore does NOT block.
     candidate_tables: "dict[str, list[str]]" = {}
     candidate_sources: "dict[str, tuple]" = {}
+    candidate_writers: "set[str]" = set()
+    cluster_id = parse_dsql_cluster_id(getattr(target, "cluster_endpoint", None) or "")
     for name, _status in others:
         try:
             candidate = deployer.describe_stack_or_none(name)
         except Exception:  # noqa: BLE001 - one unreadable candidate must not break others
             candidate = None
         candidate_params = getattr(candidate, "current_parameters", None) or {}
-        raw = candidate_params.get("TableIncludeList", "")
         candidate_source = cdc_stack_source(candidate_params)
         if candidate_source is not None:
             candidate_sources[name] = candidate_source
-        candidate_tables[name] = [
-            unescape_include_entry(n.strip()) for n in raw.split(",") if n.strip()
-        ]
+        candidate_tables[name] = cdc_stack_tables(candidate_params)
+        if cdc_stack_writes_to(candidate, cluster_id):
+            candidate_writers.add(name)
     migration_state.set_cdc_other_stack_tables(candidate_tables)
+    _set_writers = getattr(migration_state, "set_cdc_other_stack_writers", None)
+    if callable(_set_writers):
+        _set_writers(candidate_writers)
     _set_sources = getattr(migration_state, "set_cdc_other_stack_sources", None)
     if callable(_set_sources):
         _set_sources(candidate_sources)
@@ -1712,6 +1764,35 @@ def adopt_deployed_exclusions_if_safe(
             "DEFAULT -- and a NOT NULL column with no DEFAULT rejects the row"
         )
     return detail
+
+
+def adopt_stack_tables_if_safe(migration_state, session, inventory) -> "Optional[str]":
+    """Take the tables this session's cdc-stack streams as the selection of a session that
+    has none (:meth:`DataMigrationState.adopt_stack_selection`). No I/O.
+
+    A session with no history showed "all tables selected" beside a running pipeline, so
+    Validation and Cut over covered tables this migration does not move. Only a stack that
+    streams or has streamed, from this session's source: before that its table list is a
+    plan. Returns the activity detail when it changed the selection, else ``None``."""
+    if getattr(migration_state, "migration_type", None) is MigrationType.FULL_LOAD_ONLY:
+        return None
+    if not getattr(migration_state, "cdc_stack_phase_checked", False) or getattr(
+        migration_state, "cdc_probe_error", None
+    ):
+        return None
+    if not (
+        getattr(migration_state, "cdc_stack_phase", None) == "running"
+        or getattr(migration_state, "cdc_has_committed_offset", False)
+    ):
+        return None
+    if own_cdc_source_block(migration_state, session) is not None:
+        return None
+    streamed = set(getattr(migration_state, "cdc_reconciled_table_names", None) or ())
+    names = [t.name for t in getattr(inventory, "tables", None) or () if t.name in streamed]
+    stack = migration_state.cdc_stack_name
+    if not migration_state.adopt_stack_selection(stack, names):
+        return None
+    return f"selected the {len(names)} table(s) that '{stack}' streams: {', '.join(names)}"
 
 
 def _ledger_tables(migration_state, session):
@@ -3644,9 +3725,9 @@ def cdc_discovery_fingerprint(migration_state) -> tuple:
     Covers every field ``_ensure_cdc_controller`` / ``_probe_cdc_stack_phase`` write:
     controller presence, connector names, running-connector names, stack phase, the
     other-stacks list, whether the phase probe has reported, the offered start offset it
-    may read from a rolled-back Start's events, and the source each stack reads. Presence
-    (not identity) for the controller: it is rebuilt on each probe, so comparing the object
-    would always look changed.
+    may read from a rolled-back Start's events, the source each stack reads, and which other
+    stacks write to this target. Presence (not identity) for the controller: it is rebuilt on
+    each probe, so comparing the object would always look changed.
     """
     return (
         getattr(migration_state, "cdc_controller", None) is not None,
@@ -3669,4 +3750,7 @@ def cdc_discovery_fingerprint(migration_state) -> tuple:
         # the Start CDC / Attach hold.
         getattr(migration_state, "cdc_deployed_source", None),
         tuple(sorted((getattr(migration_state, "cdc_other_stack_sources", None) or {}).items())),
+        # Another stack that starts or stops writing to this target shows or drops the
+        # banner's warning.
+        tuple(sorted(getattr(migration_state, "cdc_other_stack_writers", None) or ())),
     )

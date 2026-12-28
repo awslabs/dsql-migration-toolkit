@@ -921,8 +921,15 @@ class CdcStackDeployer:
 
         Best-effort: returns ``[]`` on any read error (e.g. the deploy role lacks
         ``cloudformation:ListStacks``), so this discovery is purely additive and
-        never blocks the screen. Paginates via ``NextToken``.
+        never blocks the screen. A caller that decides something from "none" uses
+        :meth:`list_cdc_stacks_checked`. Paginates via ``NextToken``.
         """
+        _ok, stacks = self.list_cdc_stacks_checked()
+        return stacks
+
+    def list_cdc_stacks_checked(self) -> "tuple[bool, list[tuple[str, str]]]":
+        """``(read_succeeded, stacks)``: :meth:`list_cdc_stacks`, with a failed read told
+        apart from an account that has no cdc-stack."""
         try:
             client = self._client("cloudformation")
             found: list[tuple[str, str]] = []
@@ -944,9 +951,9 @@ class CdcStackDeployer:
                 token = resp.get("NextToken")
                 if not token:
                     break
-            return found
+            return True, found
         except Exception:  # noqa: BLE001 - best-effort; discovery must never block
-            return []
+            return False, []
 
     def create_stack(
         self, stack_name: str, template_body: str, parameters: Sequence[tuple[str, str]]

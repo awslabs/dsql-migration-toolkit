@@ -10,7 +10,7 @@ quarantine helpers, the progress/completeness/error-log renderers -- plus the ti
 package ``__init__`` re-exports at its bottom the names its screen code uses and the ones
 its readers reach as ``dm.<name>`` / ``from ...data_migration import <name>``. One-directional: this
 module imports, at its top, from ``_full_load_engine`` / ``_models`` / ``_cdc_status`` /
-``_cdc_state`` / ``_index_builds`` and the shared ``core`` + ``ui`` modules -- never from
+``_cdc_state`` / ``_cdc_live_writers`` / ``_index_builds`` and the shared ``core`` + ``ui`` modules -- never from
 the package ``__init__``, or from ``_cdc_ui``, which imports this module through
 ``_cdc_monitoring``.
 """
@@ -104,6 +104,14 @@ from dsql_migrator.ui.data_migration._cdc_status import (
     full_load_latest_messages_for,
 )
 from dsql_migrator.ui.data_migration._cdc_state import cdc_streaming_started
+from dsql_migrator.ui.data_migration._cdc_live_writers import (
+    CDC_WRITERS_HEADER,
+    CdcWriters,
+    read_cdc_writers,
+    render_writers_unread,
+    writers_route,
+    writers_text,
+)
 from dsql_migrator.ui.data_migration._index_builds import (
     index_builds_pending,
     render_index_builds,
@@ -727,6 +735,7 @@ def _open_confirm_dialog_now(
     addition_forced=None, cdc_additions=frozenset(), index_only=frozenset(),
     engine, pg_publication, schema_recreate_candidates,
     refuse_new_start_point, refuse_cdc_live, triggers, view_drops=None,
+    cdc_writers: "Optional[CdcWriters]" = None,
 ) -> None:
     """Build + open the Full-Load confirm dialog in the TOP-LEVEL client.
 
@@ -792,6 +801,10 @@ def _open_confirm_dialog_now(
     ``view_drops`` (v0.1.601; a :class:`ViewsDroppedWith` the probe already resolved) names
     the views a drop of some tables re-creates: the triggers the probe read on those of the
     tables the run drops are listed with them.
+
+    ``cdc_writers`` is what the click read of the CDC pipelines that write to the load tables
+    now, whichever session started them. A run over such a table is refused; in a checklist
+    dialog only while that table is ticked. None: nothing was read.
     """
     from nicegui import context as _ctx
 
@@ -801,7 +814,11 @@ def _open_confirm_dialog_now(
     cdc_hold_now = cdc_load_hold(
         migration_state, job_manager, keeps_watermark=keeps_watermark
     )
-    cdc_live_now = cdc_hold_now is not None
+    _writers = cdc_writers or CdcWriters()
+    selectable = table_reasons is not None
+    # Another session's pipeline holds the run too: nothing below is then a choice. In a
+    # checklist only the ticks say what the run loads (_ticked_writers below).
+    cdc_live_now = cdc_hold_now is not None or (bool(_writers.found) and not selectable)
     # Empty targets whose primary key the load will RECREATE from the applied DDL.
     # A changed key is a schema change, so appending cannot deliver it; recreating an
     # empty table destroys nothing, which is why the load does it without asking --
@@ -865,7 +882,6 @@ def _open_confirm_dialog_now(
             n for n in load_tables
             if n not in _present and n not in _will_create
         ]
-    selectable = table_reasons is not None
     # Live set of checked tables (mutated by the per-row checkboxes). Retry starts
     # with the full action set (all pre-checked) -- the common "retry everything".
     # A scoped reload starts EMPTY: its action set is every loaded table, so
@@ -960,7 +976,7 @@ def _open_confirm_dialog_now(
                 render_notice(
                     ui, tone="info", header=_CDC_OP_WAIT_HEADER, body=cdc_hold_now[0]
                 )
-            elif cdc_live_now:
+            elif cdc_hold_now is not None:
                 render_notice(
                     ui,
                     tone="error",
@@ -970,6 +986,31 @@ def _open_confirm_dialog_now(
                         else _CDC_LIVE_NEW_START_POINT
                     ),
                 )
+            elif not _writers.read_ok and not _writers.found:
+                render_writers_unread(ui, migration_state)
+
+            def _ticked_writers() -> tuple:
+                if cdc_hold_now is not None:
+                    return ()
+                return _writers.on(_ticked(load_tables))
+
+            def _writers_block() -> None:
+                found = _ticked_writers()
+                if found:
+                    render_notice(
+                        ui,
+                        tone="error",
+                        header=CDC_WRITERS_HEADER,
+                        body=(
+                            f"{writers_text(found)} {_CDC_LIVE_COLLISION} "
+                            f"{writers_route(migration_state, found)}"
+                        ),
+                    )
+
+            if _writers.found:
+                _writers_refreshable = ui.refreshable(_writers_block)
+                _writers_refreshable()
+                _changes["writers"] = _writers_refreshable.refresh
             from dsql_migrator.ui.data_migration._models import (
                 start_dialog_exclusion_notes,
             )
@@ -1157,7 +1198,7 @@ def _open_confirm_dialog_now(
                     return  # guard: nothing selected (button is also disabled)
                 if ledger_error:
                     return  # guard: the record could not be read (button disabled)
-                if cdc_live_now:
+                if cdc_live_now or _ticked_writers():
                     return  # guard: CDC is streaming (button disabled; G129)
                 if refuse_new_start_point(keeps_watermark) or refuse_cdc_live(
                     keeps_watermark
@@ -1244,7 +1285,10 @@ def _open_confirm_dialog_now(
                     # Disabled when the retry checklist has nothing ticked, the
                     # record of excluded-column changes could not be read, or CDC is
                     # streaming (G129).
-                    if (selectable and not checked) or ledger_error or cdc_live_now:
+                    if (
+                        (selectable and not checked) or ledger_error or cdc_live_now
+                        or _ticked_writers()
+                    ):
                         start_btn.disable()
                     else:
                         start_btn.enable()
@@ -1253,6 +1297,8 @@ def _open_confirm_dialog_now(
                         _changes["refresh"](mode)
                     # So do the trigger notices (v0.1.596).
                     _changes["triggers"](mode)
+                    if _changes.get("writers") is not None:
+                        _changes["writers"]()
 
                 _sync_label()
                 # Guard must MATCH the radio's creation condition above
@@ -1544,6 +1590,21 @@ def _render_full_load_step(
         import asyncio
         await asyncio.sleep(0)
         try:
+            # Beside the target probe below, not after it: the pipelines that write to these
+            # tables now, whichever session started them. Not while this session's own CDC
+            # already holds the run.
+            writers_read = None
+            if load_tables and getattr(session, "target_config", None) is not None and (
+                cdc_load_hold(migration_state, job_manager, keeps_watermark=keeps_watermark)
+                is None
+            ):
+                from nicegui import run as _writers_run
+
+                writers_read = asyncio.ensure_future(
+                    _writers_run.io_bound(
+                        read_cdc_writers, session, migration_state, load_tables
+                    )
+                )
             # Probe which action tables already hold rows. Default the run-wide
             # choice to "append" (non-destructive); the confirm dialog lets the
             # user switch to "drop" for a clean reload.
@@ -1747,6 +1808,7 @@ def _render_full_load_step(
                     keeps_watermark=keeps_watermark, index_only=index_only,
                 )
 
+            cdc_writers = await writers_read if writers_read is not None else None
             _open_confirm_dialog_now(
                 ui,
                 migration_state,
@@ -1770,6 +1832,7 @@ def _render_full_load_step(
                 refuse_cdc_live=_refuse_cdc_live,
                 triggers=triggers,
                 view_drops=view_drops,
+                cdc_writers=cdc_writers,
             )
         finally:
             _confirm_busy["value"] = False

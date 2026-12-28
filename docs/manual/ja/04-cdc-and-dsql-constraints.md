@@ -380,6 +380,17 @@ CDC インフラは、デプロイしたときに接続していたソースを�
 | *This CDC infrastructure reads a different source database*。エンジン、ポート、または PostgreSQL のデータベースが違います。 | このパイプラインを使うには、Connect ステップでそのソースに接続します。現在のソースのまま進めるには、通知の下に別の CDC スタック名を入力して **Use this name** を選択し、2 つ目のパイプラインをデプロイします。 |
 | *Check that this CDC infrastructure reads your source database*。ホスト名だけが違います。 | ライターエンドポイントとクラスターエンドポイントのように、2 つの名前が同じデータベースを指す場合は、**Both names are the same database** を選択します。そうでない場合は、上の行と同じ対処をします。 |
 
+#### 別のセッションが CDC を開始した場合
+
+パイプラインを開始していないセッションには、その履歴がありません。その場合でも、ツールはターゲットに書き込んでいるパイプラインを見つけ、そのパイプラインが書き込むテーブルを保護します。
+
+| 画面の表示 | 対処 |
+|---|---|
+| Full Load のダイアログの *A CDC pipeline is writing to these tables now*。どの移行タイプでも、これらのテーブルの Start、Retry、Reload はブロックされます。Schema Conversion の **Replace** もブロックされます。 | パイプラインを開始したセッションで **Stop CDC** を選択します。そのセッションがない場合は、移行タイプを **Full load + CDC** に変更し、メッセージに表示されたスタックをアタッチしてから、CDC ステップで **Stop CDC** を選択します。 |
+| *The tool could not check whether a running CDC pipeline writes to these tables*。ツールは、このリージョンの CloudFormation を読み取れません。 | そのまま続行できます。このクラスターで CDC を使用している場合は、先に CDC が停止していることを確認してください。 |
+
+CDC を含む移行タイプでは、Full Load の記録もテーブルの選択もないセッションは、パイプラインがストリーミングするテーブルを自動で選択します。Validation と Cut over も、それらのテーブルだけを対象にします。この選択は、スタックをアタッチしたとき、またはスタック名がこのセッションで使う名前と同じときに行われます。
+
 #### Manual の開始位置を使う (MySQL)
 
 手順 2 で **Manual** を選択します。次に **Fetch current position** を選択するか、位置を入力し、**Use this start point** を選択します。

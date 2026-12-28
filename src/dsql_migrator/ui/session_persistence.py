@@ -248,6 +248,7 @@ def capture_session_snapshot(
         migration_job_id=migration_state.job_id,  # type: ignore[attr-defined]
         migration_selection=migration_state.selection.model_copy(deep=True),  # type: ignore[attr-defined]
         migration_selection_touched=migration_state.selection_touched,  # type: ignore[attr-defined]
+        migration_selection_cdc_stack=getattr(migration_state, "selection_cdc_stack", None),
         migration_active_substep=migration_state.active_substep,  # type: ignore[attr-defined]
         migration_prereq_gated_mode=_mode_value(
             getattr(migration_state, "prereq_gated_mode", None)
@@ -761,6 +762,7 @@ def apply_session_snapshot(
     migration_state.job_id = snapshot.migration_job_id  # type: ignore[attr-defined]
     migration_state.selection = snapshot.migration_selection.model_copy(deep=True)  # type: ignore[attr-defined]
     migration_state.selection_touched = snapshot.migration_selection_touched  # type: ignore[attr-defined]
+    migration_state.selection_cdc_stack = snapshot.migration_selection_cdc_stack  # type: ignore[attr-defined]
     migration_state.active_substep = snapshot.migration_active_substep  # type: ignore[attr-defined]
     _restore_prereq_gated_mode(
         migration_state, snapshot.migration_prereq_gated_mode
@@ -1158,6 +1160,7 @@ def session_signature(
         migration_state.job_id,  # type: ignore[attr-defined]
         selection,
         migration_state.selection_touched,  # type: ignore[attr-defined]
+        getattr(migration_state, "selection_cdc_stack", None),
         migration_state.active_substep,  # type: ignore[attr-defined]
         _mode_value(getattr(migration_state, "prereq_gated_mode", None)),
         migration_state.migration_type.value,  # type: ignore[attr-defined]

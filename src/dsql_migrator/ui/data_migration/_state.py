@@ -82,6 +82,9 @@ class DataMigrationState:
         # the picker shows the pre-selected default (all generated-DDL tables);
         # once touched, an explicit empty selection means "no tables selected".
         self.selection_touched: bool = False
+        # The cdc-stack the selection above was taken from (a session with no history that
+        # found it streaming, :meth:`adopt_stack_selection`); None = the operator's own.
+        self.selection_cdc_stack: Optional[str] = None
         # Whether the user has accepted permanently-quarantined rows (e.g. values
         # over DSQL's ~1 MiB per-value limit) so a quarantine-only incomplete Full
         # Load no longer blocks CDC. Set explicitly via "Accept quarantined rows";
@@ -732,6 +735,8 @@ class DataMigrationState:
         # the (stack, its host, the session's host) the operator confirmed as one database.
         self.cdc_deployed_source: Optional[tuple] = None
         self.cdc_other_stack_sources: "dict[str, tuple]" = {}
+        # The attach candidates that write to this session's target cluster now.
+        self.cdc_other_stack_writers: "frozenset[str]" = frozenset()
         self.cdc_confirmed_source_hosts: "frozenset[tuple]" = frozenset()
         # Monotonic timestamp of the last render-time CDC discovery (describe +
         # list connectors); throttles those AWS reads across rapid re-renders.
@@ -886,6 +891,7 @@ class DataMigrationState:
                 after += [n for n in dict.fromkeys(keep_selected or ()) if n not in listed]
                 self.selection = TableSelection(selected_tables=after)
                 self.selection_touched = True
+                self.selection_cdc_stack = None
                 self._clear_fk_result_on_scope_change(before, after)
             self._rule_excluded_tables = set(resolution.rule_excluded_after)
             self._rule_reticked_tables = set()
@@ -1520,6 +1526,13 @@ class DataMigrationState:
                 self.cdc_offered_seed = None
                 # ...and so does why its connectors stopped (names embed the stack name).
                 self._clear_cdc_connector_diagnoses_locked(None)
+                # ...and so does a table set taken from it: the operator chose none. (Not on
+                # a restore, which sets the marker first and then this same name.)
+                if self.selection_cdc_stack not in (None, candidate):
+                    if self.job_id is None:
+                        self.selection = TableSelection()
+                        self.selection_touched = False
+                    self.selection_cdc_stack = None
             self.cdc_stack_name = candidate
         return True
 
@@ -1598,6 +1611,11 @@ class DataMigrationState:
         """Cache the source database each attach candidate reads."""
         with self._lock:
             self.cdc_other_stack_sources = dict(sources or {})
+
+    def set_cdc_other_stack_writers(self, names: "Iterable[str]") -> None:
+        """Cache which attach candidates write to this session's target cluster now."""
+        with self._lock:
+            self.cdc_other_stack_writers = frozenset(names or ())
 
     def confirm_cdc_source_hosts(self, confirmation: tuple) -> None:
         """Record that the operator said two host names are one database."""
@@ -2761,7 +2779,31 @@ class DataMigrationState:
         with self._lock:
             self.selection = selection
             self.selection_touched = True
+            self.selection_cdc_stack = None
             self._clear_fk_result_on_scope_change(before, selection.selected_tables)
+
+    def adopt_stack_selection(self, stack: str, names: "Sequence[str]") -> bool:
+        """Take ``names``, the tables the cdc-stack ``stack`` streams, as the selection of a
+        session that has none. True when that changed it.
+
+        Without it the empty selection reads as "every table", so Validation and Cut over
+        covered tables this migration does not move. Only while no Full Load ran and the
+        operator chose no table; a set taken from the same stack before is kept in step with
+        it. ``selection_touched`` is set, or a prerequisite run would pin the untouched
+        default (every table on the target) over it."""
+        chosen = list(names)
+        with self._lock:
+            if self.job_id is not None or self.cdc_stack_name != stack or not chosen:
+                return False
+            if self.selection_cdc_stack != stack:
+                if self.selection_touched or self.selection.selected_tables:
+                    return False
+            elif set(chosen) == set(self.selection.selected_tables):
+                return False
+            self.selection = TableSelection(selected_tables=chosen)
+            self.selection_touched = True
+            self.selection_cdc_stack = stack
+            return True
 
     def _fk_scope_before(self) -> "Optional[list[str]]":
         """The effective selection before a change, when a previous foreign-key result
