@@ -80,6 +80,7 @@ from dsql_migrator.core.models import (
     ValidationMode,
     ValidationReport,
     Watermark,
+    WorkflowState,
     drift_is_determinable,
 )
 from dsql_migrator.core.table_selection import TableSelectionError, TableSelector
@@ -1668,23 +1669,31 @@ class StaleTables:
     (:func:`validation_stale_tables`). False when there is none."""
 
     loading: bool = False
+    record_lost: bool = False
     unfinished: tuple[str, ...] = ()
     recreated: tuple[str, ...] = ()
     reloaded: tuple[str, ...] = ()
 
     def __bool__(self) -> bool:
-        return bool(self.loading or self.unfinished or self.recreated or self.reloaded)
+        return bool(
+            self.loading or self.record_lost or self.unfinished or self.recreated
+            or self.reloaded
+        )
 
 
 def validation_stale_tables(
-    validation_state: "ValidationState", migration_state: object, job_manager: object
+    validation_state: "ValidationState",
+    migration_state: object,
+    job_manager: object,
+    workflow: Optional[WorkflowState] = None,
 ) -> StaleTables:
     """What changed on Aurora DSQL since the current report compared it: the report must not
     release cut over for rows it never read. One job read, no other I/O.
 
     ``loading``: a retry or a reload writes rows now (one that only submits indexes keeps
-    every table loaded, so it does not count). ``unfinished``: the last load did not
-    complete the table. ``recreated``: a schema REPLACE ran on it -- one that failed may have
+    every table loaded, so it does not count). ``record_lost``: the Full Load step
+    (``workflow``) did not finish, and nothing says which tables it changed. ``unfinished``:
+    the last load did not complete the table. ``recreated``: a schema REPLACE ran on it -- one that failed may have
     left it as it was -- and nothing loaded it since. ``reloaded``: its last load ended after
     its comparison started, so a re-check is all it needs. A table no longer selected is left
     out. A report saved without its compare times is dated by when it finished. (A NEW Full
@@ -1692,6 +1701,7 @@ def validation_stale_tables(
     """
     from dsql_migrator.ui.data_migration._cdc_status import _current_job
     from dsql_migrator.ui.data_migration._models import _utc
+    from dsql_migrator.ui.data_migration._table_set_lock import fk_apply_running
 
     report = validation_state.result
     if report is None:
@@ -1701,6 +1711,17 @@ def validation_stale_tables(
         if job_manager is not None
         else None
     )
+    if (
+        job is None
+        and job_manager is not None
+        and workflow is not None
+        and getattr(migration_state, "job_id", None) is not None
+        # A finished load's record is pruned after a while, and its tables did not change.
+        and get_status(workflow, WorkflowStep.FULL_LOAD)
+        in (StepStatus.IN_PROGRESS, StepStatus.FAILED)
+        and not fk_apply_running(migration_state, job_manager)
+    ):
+        return StaleTables(record_lost=True)
     chunks = {c.chunk_id: c for c in getattr(job, "chunks", None) or ()}
     if getattr(job, "status", None) in ("PENDING", "RUNNING") and (
         not chunks or any(c.status != "DONE" for c in chunks.values())
@@ -1748,6 +1769,14 @@ def stale_tables_hold(
             "A Full Load is running — cut over waits until it finishes",
             "It changes tables this validation compared. When it finishes, re-check the "
             f"tables it loaded {where}.",
+        )
+    if stale.record_lost:
+        return (
+            "warning",
+            "Tables may have changed after they were validated — cut over waits",
+            "The record of the last Full Load was lost, so the tool cannot tell which tables "
+            "it changed after this validation. Start a new Full Load on the Data Migration "
+            "step, then run Validation again.",
         )
     parts: list[str] = []
     if stale.unfinished:
@@ -3856,7 +3885,9 @@ def build_validation_screen(
                 if _held:
                     _held_clause = (_held_clause or "") + _held
             # ...nor the hold on tables loaded while they were compared.
-            if validation_stale_tables(validation_state, migration_state, job_manager):
+            if validation_stale_tables(
+                validation_state, migration_state, job_manager, session.workflow
+            ):
                 _held_clause = (
                     _held_clause or ""
                 ) + "; cut over held: tables may have changed while they were compared"
@@ -4652,7 +4683,7 @@ def build_validation_screen(
                     scope_missing=_scope_missing,
                     scope_extra=_scope_extra,
                     stale=validation_stale_tables(
-                        validation_state, migration_state, job_manager
+                        validation_state, migration_state, job_manager, session.workflow
                     ),
                     cdc_gate=_dlq_gate,
                     replica_identity_gate=_ri_gate,

@@ -172,6 +172,30 @@ def test_cut_over_waits_for_a_reloaded_table_until_it_is_compared_again(monkeypa
     assert s.ui.notes == []
 
 
+RECORD_LOST = "The record of the last Full Load was lost"
+
+
+@pytest.mark.parametrize("step", [StepStatus.IN_PROGRESS, StepStatus.FAILED])
+@pytest.mark.parametrize("mtype", [MigrationType.FULL_LOAD_ONLY, MigrationType.FULL_LOAD_AND_CDC])
+def test_cut_over_waits_when_the_record_of_an_unfinished_load_is_lost(
+        monkeypatch, step, mtype) -> None:
+    # A reload that a restart interrupted, whose job record could not be read back.
+    s = _held(monkeypatch, None, full_load=step, mtype=mtype)
+    body = _body(s)
+    assert CHANGED in body and PASSED not in body and FINISH not in body
+    assert RECORD_LOST in body and "Start a new Full Load on the Data Migration step" in body
+    s.runner()
+    assert s.ui.notes == [CHANGED + "."]
+    assert get_status(
+        s.sessions.get_or_create("s1").workflow, WorkflowStep.CUT_OVER) is not StepStatus.DONE
+
+
+def test_a_lost_record_of_a_finished_load_does_not_hold(monkeypatch) -> None:
+    # Old job records are pruned; the step says that the load finished.
+    body = _body(_held(monkeypatch, None))
+    assert PASSED in body and FINISH in body and RECORD_LOST not in body
+
+
 def test_an_index_only_retry_does_not_hold(monkeypatch) -> None:
     # It writes no rows: every table stays loaded, with its earlier end time.
     job = _job("RUNNING", [_loaded("a"), _loaded("b", indexes_pending=True)],
@@ -432,6 +456,18 @@ def test_a_table_the_result_never_compared_is_asked_for_first(monkeypatch) -> No
     assert "cut over waits until the result covers every migrated table" in body
     assert CHANGED not in body
     assert not [text for text, _cb in s.ui.clicks if text.startswith("Re-check 1")]
+
+
+def test_the_validation_step_waits_for_a_new_load_when_the_record_is_lost(monkeypatch) -> None:
+    job = _job("DONE", [_loaded("orders"), _loaded("customers")],
+               counts={"orders": 1, "customers": 1})
+    s = _validation(monkeypatch, job)
+    s.mstate.job_id = "lost"
+    s.session.set_workflow(
+        with_status(s.session.workflow, WorkflowStep.FULL_LOAD, StepStatus.FAILED))
+    s.ui.texts.clear()
+    s.content(lambda: None)
+    assert RECORD_LOST in s.ui.body() and "Ready for cut-over" not in s.ui.body()
 
 
 def test_no_re_check_is_offered_for_a_table_still_to_load(monkeypatch) -> None:

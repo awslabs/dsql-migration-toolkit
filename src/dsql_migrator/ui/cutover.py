@@ -1847,7 +1847,9 @@ def build_cutover_screen(
     def _cutover_stale() -> StaleTables:
         """The tables whose Aurora DSQL copy changed after the last validation compared
         them (a retry, a reload, a schema REPLACE). One job read, no other I/O."""
-        return validation_stale_tables(validation_state, migration_state, job_manager)
+        return validation_stale_tables(
+            validation_state, migration_state, job_manager, session.workflow
+        )
 
     def _cutover_load_pending() -> bool:
         """Validation's own prerequisite (Data Migration) is not met: the scope hold then
