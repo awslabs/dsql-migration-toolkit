@@ -6,7 +6,8 @@
 * A column beside an aggregate in a query with no GROUP BY is reported (42803).
 * ``CAST(x AS DECIMAL)`` is MySQL's DECIMAL(10,0): it rounds to a whole number.
 * The text of a TIME column changed to ``interval`` keeps the hours past 24, and its sign.
-* LEFT, RIGHT, REPLACE ... of a BLOB or BINARY value are reported (42883)."""
+* LEFT, RIGHT, REPLACE ... of a BLOB or BINARY value are reported (42883).
+* GROUP_CONCAT of bytes gives their text, as CONCAT does, not their hex."""
 
 from __future__ import annotations
 
@@ -266,6 +267,67 @@ def test_the_text_of_decoded_bytes_is_no_bytes() -> None:
 
 
 # ---------------------------------------------------------------------------
+# The text of bytes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("call", "written"),
+    [
+        ("GROUP_CONCAT(photo)", "STRING_AGG(CONVERT_FROM(photo, 'UTF8'), ',')"),
+        ("GROUP_CONCAT(photo ORDER BY id SEPARATOR ';')",
+         "STRING_AGG(CONVERT_FROM(photo, 'UTF8'), ';' ORDER BY id NULLS FIRST)"),
+        ("GROUP_CONCAT(coupon, ':', photo)",
+         "STRING_AGG(CAST(coupon AS TEXT) || ':' || CONVERT_FROM(photo, 'UTF8'), ',')"),
+        ("GROUP_CONCAT(DISTINCT uid)", "STRING_AGG(DISTINCT CONVERT_FROM(uid, 'UTF8'), ',')"),
+        ("GROUP_CONCAT(DISTINCT uid ORDER BY uid)",
+         "ARRAY_TO_STRING(ARRAY_AGG(DISTINCT CONVERT_FROM(uid, 'UTF8') ORDER BY CONVERT_FROM(uid, 'UTF8') NULLS FIRST) "
+         "FILTER(WHERE NOT CONVERT_FROM(uid, 'UTF8') IS NULL), ',')"),
+        ("GROUP_CONCAT(COALESCE(photo, ''))", "STRING_AGG(CONVERT_FROM(COALESCE(photo, ''), 'UTF8'), ',')"),
+        ("GROUP_CONCAT(SUBSTRING(photo, 1, 2))", "STRING_AGG(CONVERT_FROM(SUBSTRING(photo FROM 1 FOR 2), 'UTF8'), ',')"),
+        ("CONCAT(MAX(coupon), MAX(SUBSTRING(photo, 1, 2)))",
+         "MAX(coupon) || CONVERT_FROM(MAX(SUBSTRING(photo FROM 1 FOR 2)), 'UTF8')"),
+    ],
+)
+def test_bytes_joined_as_text_are_decoded(call: str, written: str) -> None:
+    # As text Aurora DSQL writes their hex, '\\x6162'.
+    converted, notes = _mysql(f"SELECT {call} FROM orders")
+    assert converted == f"SELECT {written} FROM orders"
+    assert any("joins bytes" in note and "CONVERT_FROM" in note for note in notes)
+
+
+def test_a_column_a_union_makes_of_two_byte_columns_is_bytes() -> None:
+    union = "(SELECT photo AS p FROM orders UNION ALL SELECT uid FROM orders)"
+    converted, (note,) = _mysql(f"SELECT GROUP_CONCAT(x.p) FROM {union} x")
+    assert converted == f"SELECT STRING_AGG(CONVERT_FROM(x.p, 'UTF8'), ',') FROM {union} AS x" and "joins bytes" in note
+    assert _mysql(f"SELECT LEFT(x.p, 3) FROM {union} x")[1][0].startswith("LEFT(x.p, 3) reads bytes")
+
+
+def test_a_view_that_groups_bytes_decodes_them() -> None:
+    view = ViewDef(name="shop.v", definition="select group_concat(`o`.`photo` separator ',') AS `p` from `shop`.`orders` `o`")
+    converted = SchemaConverter().convert_view(view, tables=_TABLES)
+    assert """STRING_AGG(CONVERT_FROM("o"."photo", 'UTF8'), ',')""" in converted.target_ddl
+    assert any("GROUP_CONCAT joins bytes" in warning.message for warning in converted.warnings)
+
+
+@pytest.mark.parametrize(
+    ("call", "written"),
+    [
+        ("GROUP_CONCAT(coupon)", "STRING_AGG(CAST(coupon AS TEXT), ',')"),
+        ("GROUP_CONCAT(coupon, paid)", "STRING_AGG(CAST(coupon AS TEXT) || CAST(CAST(paid AS INT) AS TEXT), ',')"),
+        ("MAX(id), MD5(CONCAT(MIN(coupon), 'x'))", "MAX(id), MD5(MIN(coupon) || 'x')"),
+    ],
+)
+def test_text_is_joined_as_it_is(call: str, written: str) -> None:
+    assert _mysql(f"SELECT {call} FROM orders") == (f"SELECT {written} FROM orders", [])
+
+
+def test_bytes_joined_with_bytes_stay_bytes() -> None:
+    assert _mysql("SELECT CONCAT(photo, uid) FROM orders") == ("SELECT photo || uid FROM orders", [])
+    assert _mysql("SELECT LEFT(CONCAT(photo, uid), 2) FROM orders")[1][0].startswith("LEFT(photo || uid, 2) reads bytes")
+
+
+# ---------------------------------------------------------------------------
 # LOWER(HEX(x))
 # ---------------------------------------------------------------------------
 
@@ -297,5 +359,6 @@ def test_9_1_lists_these_statements(lang: str) -> None:
     for fact in (
         "`SELECT id, COUNT(*) FROM orders WHERE id = 5`", "`ANY_VALUE(id)`", "`CAST(x AS DECIMAL)`", "`DECIMAL(10,0)`",
         "`22003`", "`BIGINT`", "`LEFT`", "`RIGHT`", "`REPLACE`", "`REGEXP`", "`42883`", "`SUBSTRING(x FROM 1 FOR n)`",
+        "`GROUP_CONCAT`", "`CONVERT_FROM`",
     ):
         assert _has(lang, section, fact), (lang, fact)

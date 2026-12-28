@@ -59,6 +59,7 @@ Query Converter は、文をソースの方言 (Connect で選択した **MySQL*
 | Evaluation の後: 文字列の列に対する `CAST(s AS SIGNED)`、`CAST(s AS DECIMAL(10,2))` | MySQL と同じく、文字列の先頭にある数値を読む式になります。`'12abc'` は 12、`'abc'` は 0 です。 | 対処は不要です。`ENUM` または `SET` の列に対するキャストは要確認になります。 |
 | `CAST(x AS DECIMAL)` | `CAST(x AS DECIMAL(10,0))`。MySQL (`DECIMAL(10,0)`) と同じく、整数に丸めます。Evaluation の後は、`BIGINT` の列のようにすでに整数である値は `CAST(x AS DECIMAL)` のままです。 | 10 桁を超える値がないか確認します。そのような値に対して MySQL は 9999999999 を返します。Aurora DSQL では、`DECIMAL(10,0)` の場合は文が失敗し (`22003`)、`DECIMAL` の場合はすべての桁を返します。 |
 | Evaluation の後: `BLOB`、`BINARY`、`VARBINARY` の列に対する `LEFT`、`RIGHT`、`REPLACE`、`REGEXP` などの文字列関数やパターン照合 | 要確認。Aurora DSQL のこの関数は文字列だけを受け取ります (`42883`)。 | 先頭の n バイトが必要な場合は、`SUBSTRING(x FROM 1 FOR n)` を使います。バイト列が文字列の場合は、先に `CONVERT_FROM(x, 'UTF8')` でデコードします。 |
+| Evaluation の後: `BLOB`、`BINARY`、`VARBINARY` の列を文字列として連結する `CONCAT` や `GROUP_CONCAT` | `CONVERT_FROM` でバイト列を UTF-8 の文字列にデコードします。要確認です。 | 列に文字列だけが入っていることを確認します。それ以外のバイト列があると、文は失敗します。 |
 | Evaluation の後: 日付の列に書き込む `'0000-00-00'` または存在しない日付 | 要確認。Aurora DSQL が拒否します (`22008`)。 | `NULL` または実在する日付を書きます。[MySQL のゼロの日付と無効な日付](06-limitations.md#mysql-のゼロの日付と無効な日付)を参照してください。 |
 | `MATCH ... AGAINST` | 要確認。Aurora DSQL には全文検索がありません。 | 検索をデータベースの外に移します。たとえば、Amazon OpenSearch Service を使います。 |
 | `CREATE PROCEDURE`、`CREATE FUNCTION`、`CREATE TRIGGER`、`CREATE EVENT` | 要確認。 | ルーチンやトリガーは、PL/pgSQL で書き直します。本体の文は、ここで 1 つずつ変換します。 |

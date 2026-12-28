@@ -1379,6 +1379,19 @@ def _bytes_call_note(calls: "Sequence[str]") -> str:
     )
 
 
+_GROUPED_BYTES = "GROUP_CONCAT joins bytes (a BLOB / BINARY value)"
+_JOINED_BYTES = "CONCAT / CONCAT_WS joins bytes (a BLOB / BINARY value) with text"
+
+
+def _decoded_note(joins: str) -> str:
+    """The note on bytes written as the text they hold where ``joins`` joins them."""
+    return (
+        f"{joins}: MySQL returns the bytes, Aurora DSQL decodes them here as UTF-8 (CONVERT_FROM) "
+        "-- bytes that are not valid UTF-8 (a NUL byte included) raise an error there, failing "
+        "every query that reads such a value."
+    )
+
+
 def _decimal_cast_note(names: "Sequence[str]") -> str:
     """The note on the DECIMAL columns (``names``) of more than 10 whole digits in a CAST(... AS
     DECIMAL)."""
@@ -3509,7 +3522,10 @@ def _rewrite_mysql_calls(
             return common([node.args.get("true"), node.args.get("false")])
         if isinstance(node, exp.Case):
             return common([b.args.get("true") for b in node.args.get("ifs") or ()] + [node.args.get("default")])
-        if isinstance(node, (exp.Concat, exp.ConcatWs, exp.GroupConcat, exp.Upper, exp.Lower, exp.Substring, exp.Trim)):
+        if isinstance(node, (exp.Substring, exp.Concat)):  # of bytes, bytes on Aurora DSQL too
+            parts = node.expressions if isinstance(node, exp.Concat) else [node.this]
+            return "binary" if parts and all(kind_of(part) == "binary" for part in parts) else "text"
+        if isinstance(node, (exp.ConcatWs, exp.GroupConcat, exp.Upper, exp.Lower, exp.Trim)):
             return "text"
         if isinstance(node, _TEXT_CALLS):
             return "text" if kind_of(node.this) != "binary" else None
@@ -3540,8 +3556,9 @@ def _rewrite_mysql_calls(
         if strings and not (
             (kinds and kinds <= {"date", "datetime", "timestamp"} and all(_is_datetime_literal(s) for s in strings))
             or (kinds == {"time"} and all(_is_time_literal(s) for s in strings))
+            or kinds == {"binary"}
         ):
-            kinds.add("text")  # else the date strings are read as the others' type
+            kinds.add("text")  # else the strings are read as the others' type
         if len(kinds) > 1 and kinds <= _TEMPORAL_KINDS:
             return "timestamp" if "timestamp" in kinds else "datetime"
         if len(kinds) > 1 and kinds <= _NUMERIC_KINDS:
@@ -3954,6 +3971,33 @@ def _rewrite_mysql_calls(
         if node is None or isinstance(node, (exp.Literal, *_NUMBER_OPERATIONS, *_PREDICATES)):
             return False
         return kind_of(node) in ("text", "char")
+
+    # Whether a derived table's or CTE's computed values are bytes, by id, each read once.
+    held_bytes: dict = {}
+
+    @bounded
+    def bytes_value(node: Optional[exp.Expression]) -> bool:
+        """Bytes on Aurora DSQL too, also a part of them, the least or greatest of them, one of
+        the values chosen between, or what a branch of a UNION a column is read from selects."""
+
+        def held(value: object) -> bool:
+            if not isinstance(value, exp.Expression):
+                return _mysql_kind(value) == "binary" if isinstance(value, str) else False
+            cached = held_bytes.get(id(value))
+            if cached is None or cached[0] is not value:
+                held_bytes[id(value)] = (value, False)  # one that reads itself tells nothing
+                cached = held_bytes[id(value)] = (value, bytes_value(value))
+            return cached[1]
+
+        node = node.unnest() if node is not None else None
+        kind = kind_of(node)
+        if kind is not None or node is None:
+            return kind == "binary"
+        if isinstance(node, exp.Column):
+            return resolver is not None and any(map(held, resolver.values_of(node)))
+        if isinstance(node, (exp.Substring, exp.Min, exp.Max, exp.AnyValue)):
+            return bytes_value(_aggregated(node))
+        return any(map(bytes_value, choices(node)))
 
     def member(node: exp.Expression) -> bool:
         """An ENUM or SET column, whose number is not its text's -- nor the number's Schema
@@ -5764,9 +5808,20 @@ def _rewrite_mysql_calls(
                         outputs = list(branch.expressions)
                         outputs[position] = exp.Cast(this=projection, to=declared[0].copy())
                         branch.set("expressions", outputs)
+    def decoded(value: exp.Expression, joins: str) -> exp.Expression:
+        """Bytes as the text they hold, reported: as text Aurora DSQL writes their hex."""
+        issue(_decoded_note(joins))
+        return pg_call("CONVERT_FROM", value, exp.Literal.string("UTF8"))
+
     def concatenated(value: exp.Expression) -> exp.Expression:
         """A GROUP_CONCAT value as text: a TINYINT(1) or a comparison as MySQL's digit
-        (as_text) -- Aurora DSQL's text of a boolean is 'true' -- else as written."""
+        (as_text) -- Aurora DSQL's text of a boolean is 'true' -- bytes decoded, else as
+        written. Of several values (GROUP_CONCAT(a, b)), each."""
+        if isinstance(value, exp.Concat):
+            value.set("expressions", [concatenated(part) for part in value.expressions])
+            return value
+        if bytes_value(value):
+            return decoded(value, _GROUPED_BYTES)
         return as_text(value) if kind_of(value) == "boolean" else _texted(shown(value))
 
     for node in nodes(exp.GroupConcat):
@@ -5783,7 +5838,10 @@ def _rewrite_mysql_calls(
             orders = [o.this for o in holder.expressions]
             if len(value.expressions) == 1 and len(orders) == 1 and orders[0] == value.expressions[0]:
                 first = value.expressions[0]  # typed while still in the tree
-                item = _as_integer(first.copy()) if kind_of(first) == "boolean" else unpadded(first).copy()
+                if bytes_value(first):  # sorted as text, UTF-8 orders as its bytes do
+                    item = decoded(first.copy(), _GROUPED_BYTES)
+                else:
+                    item = _as_integer(first.copy()) if kind_of(first) == "boolean" else unpadded(first).copy()
                 ordered_by = holder.expressions[0].copy()
                 ordered_by.set("this", item.copy())
                 aggregated = exp.ArrayAgg(
@@ -5828,17 +5886,8 @@ def _rewrite_mysql_calls(
         parts = [textual(part) for part in parts]
         if not any(kind_of(part) in ("text", "char") for part in parts):
             parts = [untyped_text(part) for part in parts]
-        if any(kind_of(part) == "binary" for part in parts) and not all(kind_of(part) == "binary" for part in parts):
-            issue(
-                "CONCAT / CONCAT_WS joins bytes (a BLOB / BINARY value) with text: MySQL returns "
-                "the bytes, Aurora DSQL decodes them here as UTF-8 (CONVERT_FROM) -- bytes that "
-                "are not valid UTF-8 (a NUL byte included) raise an error there, failing every "
-                "query that reads such a value."
-            )
-            parts = [
-                pg_call("CONVERT_FROM", part, exp.Literal.string("UTF8")) if kind_of(part) == "binary" else part
-                for part in parts
-            ]
+        if any(map(bytes_value, parts)) and not all(map(bytes_value, parts)):
+            parts = [decoded(part, _JOINED_BYTES) if bytes_value(part) else part for part in parts]
         return parts
 
     for node in nodes(exp.ConcatWs):
@@ -5846,13 +5895,6 @@ def _rewrite_mysql_calls(
         node.set("expressions", joined(node.expressions))
     for node in nodes(exp.Concat):
         node.set("expressions", joined(node.expressions))
-
-    def bytes_value(node: Optional[exp.Expression]) -> bool:
-        """Bytes on Aurora DSQL too, also a part of them or one of the values chosen between."""
-        node = node.unnest() if node is not None else None
-        return kind_of(node) == "binary" or (
-            bytes_value(node.this) if isinstance(node, exp.Substring) else any(map(bytes_value, choices(node)))
-        )
 
     def text_only(node: exp.Expression) -> "list[Optional[exp.Expression]]":
         """The arguments of a :data:`_NO_BYTES_CALLS` call that must be text."""
