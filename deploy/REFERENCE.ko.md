@@ -484,6 +484,11 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > 템플릿을 갱신하기 전에는, 시드할 수 없는 과금 MSK Serverless 클러스터를 만드는 대신
 > 도구가 CDC 인프라 배포를 **사전에 거부**합니다(메시지에 해결 방법 포함).
 > `MskEgressCidr`에는 기본값이 있어 새로 입력할 것은 없습니다. MySQL은 어느 쪽이든 무관합니다.
+>
+> **새 버전으로 올릴 때마다 이미지만이 아니라 템플릿도 업데이트하세요.** 이미지만 바꾸면 이전 템플릿이
+> 그대로 남아, 권한과 ECS 설정도 이전 것을 씁니다. 예를 들어 시작하지 못하는 태스크를 ECS가 포기하고 이전
+> 버전으로 되돌리는 것, 그리고 `UPDATE_ROLLBACK_FAILED`에서 멈춘 CDC 스택의 롤백을 앱이 끝내는 것은 현재
+> 템플릿에서만 됩니다. 이 변경으로 데이터를 가진 리소스가 교체되지는 않습니다.
 
 > [!WARNING]
 > 컨트롤 플레인은 **단일 태스크**로 실행되므로 교체 중 짧은 중단이 있습니다. 마이그레이션된 데이터,
@@ -659,7 +664,7 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 | `StateVolumeSizeGiB` | 아니오 | `20` | 보존형 EBS 상태 볼륨; 대형 테이블 Full Load의 로컬 CSV 스필오버는 크게. |
 | `SourceSecretArn` | 아니오 | `""` | 기존 소스 자격증명 시크릿 재사용 시에만(그 외에는 UI에서 사용자/비밀번호 입력). |
 | `EnableActivityLogCloudWatch` | 아니오 | `false` | `true`면 앱이 활동 로그 이벤트마다 JSON 한 줄을 stdout으로도 내보내고, 이 호스트에서는 CloudWatch가 아니라 journald가 이를 수집(`journalctl -u dsql-migrator`). **Settings → Activity log**(*Mirror to the system journal*)에서 런타임에도 전환할 수 있고, 재시작하면 `/etc/dsql-migrator.env`에 있는 값으로 돌아감([업데이트가 호스트에서 바꾸는 것](#업데이트가-호스트에서-바꾸는-것) 참고). |
-| `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | 아니오 | off / `global.anthropic.claude-sonnet-5` | opt-in Bedrock AI 어시스트(EC2에서는 IAM 범위를 모델에서 도출). |
+| `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | 아니오 | off / `global.anthropic.claude-sonnet-5` | opt-in Bedrock AI 어시스트. 호스트는 모든 리전의 모든 Anthropic 모델을 호출할 수 있으며, `BedrockModelArns`로 좁힐 수 있습니다. |
 | `KeyName` | 아니오 | `""` | 선택적 SSH 키; SSM이 기본 접속 경로라 보통 비워둠(호스트에 인바운드 규칙 자체가 없음). |
 
 > [!WARNING]

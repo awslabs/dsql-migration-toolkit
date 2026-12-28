@@ -247,6 +247,7 @@ extendedKeyUsage = serverAuth
 _POLL_SECONDS = 5.0
 _READ_FAILURES_TOLERATED = 5
 _CHANGE_SET_POLLS = 120
+_QUIET_POLLS = 120  # 10 minutes without an event: longer than a normal start of the app's task
 
 
 # --- AWS access ------------------------------------------------------------------------------
@@ -1308,7 +1309,11 @@ def next_step(status: str, name: str, region: str, profile: Optional[str] = None
     if status in _UPDATABLE or status == "REVIEW_IN_PROGRESS":
         return ""
     if status.endswith("_IN_PROGRESS"):
-        return f"Wait for it to finish; to look at it: {command('status', name, region, profile)}"
+        look = f"Wait for it to finish; to look at it: {command('status', name, region, profile)}"
+        stop = {
+            "CREATE_IN_PROGRESS": "delete-stack", "UPDATE_IN_PROGRESS": "cancel-update-stack",
+        }.get(status)
+        return f"{look}\nTo stop it now: aws cloudformation {stop} {aws_tail}" if stop else look
     if status in {"CREATE_FAILED", "ROLLBACK_COMPLETE", "ROLLBACK_FAILED", "DELETE_FAILED"}:
         return (
             "CloudFormation cannot update a stack in this state. Delete it with: "
@@ -1319,6 +1324,8 @@ def next_step(status: str, name: str, region: str, profile: Optional[str] = None
             "Its last update could not be undone. Fix what the stack's events name, then run: "
             f"aws cloudformation continue-update-rollback {aws_tail}"
         )
+    if status == "DELETE_COMPLETE":  # deleted while its first deploy was watched
+        return "It was stopped and deleted. To deploy it, run the same command again."
     return (
         "Its last update stopped halfway. Undo it with: aws cloudformation rollback-stack "
         f"{aws_tail}"
@@ -1355,7 +1362,8 @@ def follow(
     look = f"To look at it: {command('status', name, aws.region, profile)}"
     events: list[dict] = []
     shown: dict[str, str] = {}
-    failures = 0
+    failures = quiet = 0
+    service = ""
     try:
         while True:
             try:
@@ -1379,6 +1387,9 @@ def follow(
                 status = str(event.get("ResourceStatus"))
                 stamp = event.get("Timestamp")
                 clock = f"{stamp:%H:%M:%S}  " if isinstance(stamp, datetime) else ""
+                if event.get("ResourceType") == "AWS::ECS::Service":
+                    service = str(event.get("LogicalResourceId"))
+                    _add_why_no_task(aws, event)
                 reason = event.get("ResourceStatusReason")
                 tail = f"  {reason}" if reason and status.endswith("_FAILED") else ""
                 # CloudFormation repeats a resource's IN_PROGRESS event once it has an ID.
@@ -1390,11 +1401,53 @@ def follow(
                     "_IN_PROGRESS"
                 ):
                     return status, events
+            quiet = 0 if fresh else quiet + 1
+            if quiet == _QUIET_POLLS and {shown.get(name), shown.get(service)} <= {
+                "CREATE_IN_PROGRESS", "UPDATE_IN_PROGRESS",
+            }:
+                ask.say(
+                    "  No news for 10 minutes: the app's task may be failing to start. ECS gives "
+                    "up after a few tries, and CloudFormation then undoes this. The service's "
+                    f"events and stopped tasks say why: open the cluster {name}-cluster in the "
+                    f"ECS console. {next_step(shown[name], name, aws.region, profile)}"
+                )
             sleep(_POLL_SECONDS)
     except KeyboardInterrupt:
         raise DeployError(
             f"Stopped watching. The stack {name} goes on in AWS without this command. {look}"
         ) from None
+
+
+def _add_why_no_task(aws: Aws, event: dict) -> None:
+    """Add to a failed ECS service's reason why its last task stopped. CloudFormation says only
+    that the circuit breaker was triggered, and a first create then deletes the cluster."""
+    reason = str(event.get("ResourceStatusReason") or "")
+    # arn:aws:ecs:<region>:<account>:service/<cluster>/<service>
+    parts = str(event.get("PhysicalResourceId")).split("/")
+    if "circuit breaker" not in reason.lower() or len(parts) != 3:
+        return
+    doing = "read why the app's task stopped"
+    try:
+        arns = aws.call(
+            "ecs", "list_tasks", doing, cluster=parts[1], desiredStatus="STOPPED"
+        ).get("taskArns")
+        tasks = arns and aws.call(
+            "ecs", "describe_tasks", doing, cluster=parts[1], tasks=arns
+        ).get("tasks")
+    except DeployError:
+        return
+    # Not the task of the version before, which the deployment stopped ("Scaling activity ...").
+    failed = [
+        t for t in tasks or ()
+        if t.get("stoppedAt") and t.get("group") == f"service:{parts[2]}"
+        and "Scaling activity" not in str(t.get("stoppedReason"))
+    ]
+    if failed:
+        last = max(failed, key=lambda t: t["stoppedAt"])
+        why = [last.get("stoppedReason"), *(c.get("reason") for c in last.get("containers") or ())]
+        event["ResourceStatusReason"] = " ".join(
+            [reason, "The app's task stopped:", *dict.fromkeys(w for w in why if w)]
+        )
 
 
 def root_causes(events: Sequence[Mapping[str, Any]], stack_id: str) -> list[str]:
@@ -2333,9 +2386,12 @@ def _failed(job: _Deploy, status: str, causes: Sequence[str]) -> DeployError:
 def reach_lines(outputs: Mapping[str, str], parameters: Mapping[str, str]) -> list[str]:
     """How to open the app of a deployed stack."""
     if "SsmPortForwardCommand" in outputs:
+        # A stack from an earlier template ends it in a "# comment", which zsh does not ignore.
+        forward = outputs["SsmPortForwardCommand"].split("  # ")[0]
         return [
             "Open the app through an SSM port forward (AWS CLI and its session-manager-plugin):",
-            f"  {outputs['SsmPortForwardCommand']}",
+            f"  {forward}",
+            "Then open http://localhost:8080 in your browser.",
         ]
     url = outputs.get("AppUrl", "")
     if not url:

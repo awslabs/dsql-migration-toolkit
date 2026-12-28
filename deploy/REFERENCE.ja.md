@@ -519,6 +519,11 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > Serverless クラスターを作成する代わりに、ツールが CDC インフラのデプロイを事前に
 > **拒否**します（メッセージに対処方法を含みます）。`MskEgressCidr` にはデフォルトが
 > あるため、新たな入力は不要です。MySQL はいずれの場合も影響を受けません。
+>
+> **新しいバージョンにするたびに、イメージだけでなくテンプレートも更新してください。** イメージだけを変えると
+> 以前のテンプレートが残り、権限と ECS の設定も以前のままです。たとえば、起動できないタスクを ECS があきらめて
+> 前のバージョンに戻すこと、`UPDATE_ROLLBACK_FAILED` で止まった CDC スタックのロールバックをアプリが
+> 完了させることは、現在のテンプレートでのみ動作します。この変更で、データを持つリソースは置き換えられません。
 
 > [!WARNING]
 > コントロールプレーンは**単一タスク**として実行されるため、置き換え中は短い中断が
@@ -714,7 +719,7 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 | `StateVolumeSizeGiB` | いいえ | `20` | 保持型 EBS 状態ボリューム。大きなテーブルの Full Load でローカル CSV がスピルする場合は大きく。 |
 | `SourceSecretArn` | いいえ | `""` | 既存のソース資格情報シークレットを再利用する場合のみ（それ以外は UI でユーザー名/パスワードを入力）。 |
 | `EnableActivityLogCloudWatch` | いいえ | `false` | `true` にすると、アプリはアクティビティログのイベントごとに JSON 1 行を stdout にも出力し、このホストでは CloudWatch ではなく journald がそれを記録します（`journalctl -u dsql-migrator`）。**Settings → Activity log**（*Mirror to the system journal*）から実行時にも切り替えられ、再起動すると `/etc/dsql-migrator.env` にある値に戻ります（[更新がホストで変えるもの](#更新がホストで変えるもの) を参照）。 |
-| `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | いいえ | off / `global.anthropic.claude-sonnet-5` | opt-in の Bedrock AI アシスト（EC2 では IAM スコープをモデルから導出）。 |
+| `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | いいえ | off / `global.anthropic.claude-sonnet-5` | opt-in の Bedrock AI アシスト。ホストはすべてのリージョンのすべての Anthropic モデルを呼び出せます。`BedrockModelArns` で絞れます。 |
 | `KeyName` | いいえ | `""` | オプションの SSH キー。SSM が主要なアクセス経路なので通常は空（ホストにはインバウンドルールが一切なし）。 |
 
 > [!WARNING]

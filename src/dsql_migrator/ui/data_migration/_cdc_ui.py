@@ -175,7 +175,11 @@ from dsql_migrator.ui.data_migration._models import (
     table_list_hold_remedy,
     topic_name_hold_remedy,
 )
-from dsql_migrator.core.cdc_stack_deployer import is_stable_stack_status
+from dsql_migrator.core.cdc_stack_deployer import (
+    is_stable_stack_status,
+    stack_update_needs_undo,
+    stuck_stack_remedy,
+)
 from dsql_migrator.ui.data_migration._cdc_status import (
     _CDC_ACTION_NOUN,
     _CDC_ACTION_TERMINAL,
@@ -2776,17 +2780,24 @@ def _cdc_start_detail(
 
 
 def cdc_unstable_message(
-    status: Optional[str], *, has_seeder_lambda: Optional[bool] = None
+    status: Optional[str],
+    *,
+    has_seeder_lambda: Optional[bool] = None,
+    stack_name: str = CDC_DEFAULT_STACK_NAME,
+    region: Optional[str] = None,
 ) -> tuple[str, str, str, str]:
     """Message for the ``unstable`` CDC card, keyed on the raw stack status.
 
-    Returns ``(badge_text, tone, header, body)``. Three cases:
+    Returns ``(badge_text, tone, header, body)``. Four cases:
 
     - **DELETE_IN_PROGRESS** — a live teardown: the infra is being removed, so this
       is REASSURING (info), names the ~15-25 min native ENI-detach wait, and says
       billing stops on completion. Badge ``"Deleting…"``.
     - **any other ``*_IN_PROGRESS``** — some other live operation: wait for it
       (warning). Badge ``"Busy"``.
+    - **a failed update that was not undone** (UPDATE_ROLLBACK_FAILED/UPDATE_FAILED) —
+      the command that undoes it, which keeps the stream position (error). Badge
+      ``"Stuck"``.
     - **terminal stuck** (ROLLBACK_*/DELETE_FAILED/…) — will not clear on its own;
       delete then redeploy (warning). Badge ``"Busy"``.
 
@@ -2813,6 +2824,14 @@ def cdc_unstable_message(
             f"The cdc-stack is '{raw}'. Wait for the current operation to finish "
             "(progress refreshes), then the next action appears.",
         )
+    if stack_update_needs_undo(raw):
+        return (
+            "Stuck",
+            "error",
+            "The last update of the CDC infrastructure was not undone",
+            f"The cdc-stack is '{raw}'. Delete CDC infrastructure also clears this, but loses "
+            f"the position the stream has reached. {stuck_stack_remedy(raw, stack_name, region)}",
+        )
     return (
         "Busy",
         "warning",
@@ -2820,6 +2839,26 @@ def cdc_unstable_message(
         f"The cdc-stack is stuck in '{raw}' from a failed operation — it will not "
         "clear on its own. Use Delete CDC infrastructure below, then deploy again.",
     )
+
+
+def render_stacks_to_undo(
+    ui, stacks: "Sequence[tuple[str, str]]", session
+) -> "list[tuple[str, str]]":
+    """Say how to undo the failed update of each stack in ``stacks`` it left stuck, and return
+    the other stacks. Such a stack is whole and may still stream: the advice to finish its
+    deletion, which the others get, would lose the stream position."""
+    for name, status in stacks:
+        if stack_update_needs_undo(status):
+            _, tone, header, body = cdc_unstable_message(
+                status, stack_name=name, region=_session_region(session)
+            )
+            render_notice(ui, tone=tone, header=f"{name}: {header}", body=body)
+    return [(n, s) for n, s in stacks if not stack_update_needs_undo(s)]
+
+
+def _session_region(session) -> Optional[str]:
+    return getattr(getattr(session, "target_config", None), "region", None)
+
 
 def cdc_live_running_names(discovery_running, connector_states) -> list:
     """Narrow the discovery "running" set to connectors LIVE-reported RUNNING.
@@ -3076,10 +3115,14 @@ def _render_cdc_start_action(
             # from the single pure helper so badge and notice never diverge.
             _unstable_badge, _unstable_tone, _unstable_header, _unstable_body = (
                 cdc_unstable_message(
-                    getattr(migration_state, "cdc_stack_phase_status", None)
+                    getattr(migration_state, "cdc_stack_phase_status", None),
+                    stack_name=stack_name,
+                    region=_session_region(session),
                 )
             )
-            _unstable_badge_color = "primary" if _unstable_tone == "info" else "warning"
+            _unstable_badge_color = {"info": "primary", "error": "negative"}.get(
+                _unstable_tone, "warning"
+            )
             # A teardown in flight outranks the connector phase: CloudFormation has not
             # removed the connectors yet, so discovery still reports "running" and the
             # badge read a green "Streaming" beside a body saying "Deleting
@@ -4571,7 +4614,11 @@ def _render_cdc_infra_prep_section(
         # CDC card uses. No new action here -- Delete already lives one sub-step below.
         _raw_status = getattr(migration_state, "cdc_stack_phase_status", None)
         if _raw_status and not is_stable_stack_status(_raw_status):
-            _badge, _tone, _header, _body = cdc_unstable_message(_raw_status)
+            _badge, _tone, _header, _body = cdc_unstable_message(
+                _raw_status,
+                stack_name=stack,
+                region=_session_region(session),
+            )
             render_notice(ui, tone=_tone, header=_header, body=_body)
             # Re-poll while the status can still change on its own, so the section does
             # not sit on a stale in-flight message until something else refreshes. A
@@ -4727,7 +4774,9 @@ def _render_cdc_adopt_or_deploy_choice(
         # operator "a previous teardown did not finish" about a teardown progressing
         # normally, and recommended 'Retain resources', which would abandon the very MSK /
         # NAT resources the delete is about to remove (the opposite of stopping the cost).
-        _in_flight, _terminal = split_cleanup_by_progress(needs_cleanup)
+        _in_flight, _terminal = split_cleanup_by_progress(
+            render_stacks_to_undo(ui, needs_cleanup, session)
+        )
         if _in_flight:
             _busy = ", ".join(f"{name} ({status})" for name, status in _in_flight)
             _has_seeder = _cdc_stack_has_seeder_lambda(migration_state)

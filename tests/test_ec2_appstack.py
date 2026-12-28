@@ -341,3 +341,15 @@ def test_the_state_volume_is_mounted_by_uuid_and_the_service_requires_it() -> No
     assert {"DSQL_MIGRATOR_JOB_STATE_PATH", "DSQL_MIGRATOR_SESSION_STATE_PATH"} <= set(paths)
     for name, path in paths.items():
         assert path.startswith(f"{mount_point}/"), (name, path)
+
+
+def test_the_port_forward_output_has_no_shell_comment() -> None:
+    # zsh, the default shell on macOS, passes "# ..." on to the command as arguments.
+    value = _load()["Outputs"]["SsmPortForwardCommand"]["Value"]["Fn::Sub"]
+    assert value.startswith("aws ssm start-session") and "#" not in value
+
+
+def test_an_iam_change_does_not_reach_the_host() -> None:
+    # An update that changes only these policies must neither restart nor replace the host.
+    host = str(_load()["Resources"]["AppHost"])
+    assert "BedrockInvokePolicy" not in host and "CdcDeployRole" not in host

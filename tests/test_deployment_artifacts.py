@@ -417,6 +417,13 @@ def test_service_is_fargate_single_task(template: dict) -> None:
     assert svc["LaunchType"] == "FARGATE"
     # Single-tenant control plane: exactly one task (no horizontal scaling).
     assert svc["DesiredCount"] == 1
+    # A task that cannot start fails the deployment after a few tries, and ECS puts the
+    # previous one back. Without it CloudFormation waits for hours with the app down.
+    assert svc["DeploymentConfiguration"] == {
+        "DeploymentCircuitBreaker": {"Enable": True, "Rollback": True},
+        "MinimumHealthyPercent": 0,
+        "MaximumPercent": 100,
+    }
     # Public IP assignment is parameterized; defaults to DISABLED (private).
     assert svc["NetworkConfiguration"]["AwsvpcConfiguration"]["AssignPublicIp"] == {
         "Ref": "AssignPublicIp"
@@ -591,6 +598,19 @@ _PRIVILEGED_CDC_ACTIONS = {
     "iam:CreateRole",
     "iam:PassRole",
 }
+
+
+def test_cdc_deploy_role_can_finish_a_failed_rollback(template: dict) -> None:
+    # discover_stack recovers a cdc-stack in UPDATE_ROLLBACK_FAILED by itself; without the
+    # action that never worked in a deployed app. (Both templates share this policy.)
+    statements = {
+        s["Sid"]: s
+        for p in template["Resources"]["CdcDeployRole"]["Properties"]["Policies"]
+        for s in p["PolicyDocument"]["Statement"]
+    }
+    stack = statements["CloudFormationStack"]
+    assert "cloudformation:ContinueUpdateRollback" in stack["Action"]
+    assert all("-cdc-*" in arn["Fn::Sub"] for arn in stack["Resource"])
 
 
 def test_cdc_deploy_role_exists_and_is_iam_role(template: dict) -> None:
@@ -1676,6 +1696,13 @@ def test_bedrock_invoke_is_opt_in_and_scoped(template: dict) -> None:
     assert "foundation-model/anthropic." in fm_arn
     assert "foundation-model/*" not in str(derived)
     assert "inference-profile/*\"" not in str(derived)  # not a bare inference-profile/*
+    # The EC2 host grants the same: its Connect form offers the same models and Region field.
+    ec2 = yaml.safe_load(
+        (DEPLOY_DIR / "cloudformation-ec2.yaml").read_text(encoding="utf-8")
+    )
+    host_policy = ec2["Resources"]["BedrockInvokePolicy"]
+    assert host_policy["Condition"] == "AiAssistEnabled"
+    assert host_policy["Properties"]["PolicyDocument"] == policy["Properties"]["PolicyDocument"]
 
 
 def test_ai_role_never_needs_aws_marketplace_permissions(template: dict) -> None:

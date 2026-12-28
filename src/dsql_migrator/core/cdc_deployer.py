@@ -975,7 +975,7 @@ def run_cdc_infra_deploy(
         existing = deployer.describe_stack_or_none(stack_name)
         if existing is not None:
             status = existing.stack_status
-            if "ROLLBACK" in status:
+            if status.startswith("ROLLBACK"):  # not UPDATE_ROLLBACK_*: that stack is whole
                 raise CdcDeployError(
                     f"cdc-stack '{stack_name}' is in '{status}' from a failed "
                     "creation. Delete it (Delete CDC infrastructure) then retry."

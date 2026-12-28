@@ -522,6 +522,12 @@ this account?* in the security notes below.
 > CDC infrastructure deploy up front (with the remedy in the message) instead of
 > creating a billable MSK Serverless cluster it could never seed. `MskEgressCidr` has
 > a default, so no new input is required. MySQL is unaffected either way.
+>
+> **Update the template with every new version, not only the image.** An image-only update keeps
+> the old template, and with it the old permissions and ECS settings. For example, only the
+> current template lets ECS give up on a task that cannot start and put the version before back,
+> and lets the app finish the rollback of a CDC stack that is stuck in `UPDATE_ROLLBACK_FAILED`.
+> These changes replace no resource that holds data.
 
 > [!WARNING]
 > The control plane runs as a **single task**, so expect a brief interruption
@@ -716,7 +722,7 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 | `StateVolumeSizeGiB` | no | `20` | Retained EBS state volume; size up for a large-table Full Load's local CSV spillover. |
 | `SourceSecretArn` | no | `""` | Only to reuse an existing source-creds secret (else enter username/password in the UI). |
 | `EnableActivityLogCloudWatch` | no | `false` | `true`: the app mirrors each activity-log event to stdout as a JSON line, which journald captures on this host (`journalctl -u dsql-migrator`), not CloudWatch. **Settings → Activity log** (*Mirror to the system journal*) also switches it at runtime; a restart returns it to the value in `/etc/dsql-migrator.env` (see [What an update changes](#what-an-update-changes-on-the-host)). |
-| `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | no | off / `global.anthropic.claude-sonnet-5` | Opt-in Bedrock AI assist (on EC2 the IAM scope is derived from the model). |
+| `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | no | off / `global.anthropic.claude-sonnet-5` | Opt-in Bedrock AI assist. The host may call any Anthropic model in any Region; `BedrockModelArns` narrows that. |
 | `KeyName` | no | `""` | Optional SSH key; SSM is the primary access path, so usually left empty (the host has no inbound rule at all). |
 
 > [!WARNING]

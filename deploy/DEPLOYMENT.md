@@ -336,6 +336,10 @@ To deploy the same template yourself from the Console or the AWS CLI, see
   prepared, except the tool's own S3 bucket.
 - **Ctrl-C after that, or your credentials expire:** only the watching stops. CloudFormation goes
   on in AWS. Sign in again if you need to, and run the `status` command it prints.
+- **To stop a deploy that is already running:** `destroy` refuses until CloudFormation is done. Run
+  the AWS command that `status` prints: `aws cloudformation delete-stack` for a first deploy,
+  `aws cloudformation cancel-update-stack` for an update. On a single EC2 host the state volume can
+  stay after a first deploy: delete it, because it bills.
 - **A first deploy fails:** the command prints what failed. Run the `destroy` command it prints,
   fix the cause, and `deploy` again. On a single EC2 host `destroy` can also name a state volume
   that stays: delete it, because it bills.
@@ -353,7 +357,8 @@ git pull
 uv run dsql-migration-toolkit deploy
 ```
 
-The image moves to the checkout's version. Every parameter you do not give keeps its value, so
+The image and the template move to the checkout's version, so the update also brings changes to the
+app's permissions and to its ECS service. Every parameter you do not give keeps its value, so
 `--dsql` and `--source` are not needed. The command shows the changes, marks what would be
 replaced or removed, and asks. With `--yes` it stops instead if the update would replace or
 remove the sign-in users or the load balancer. A single EC2 host updates
@@ -415,7 +420,7 @@ Remove things in this order, so that nothing is left running and billing:
 | --- | --- |
 | The URL times out from your laptop | The app is `internal`: your address must reach the VPC and be in the allowed range. Over a VPN, run `deploy --allow-cidr <VPN range>` again. With no VPN, see [how you will open the app](#first-how-will-you-open-the-app). |
 | Connect cannot reach the source DB | Its security group does not accept the app's subnets: [add the rules](#let-the-source-accept-the-app). Then check that `SourceDbPort` and `SourceDbSecurityGroupId` (or `SourceDbCidr`) name the right database. |
-| Service never reaches `runningCount=1` | Usually the task cannot pull its image: see the ECS service's events. |
+| Service never reaches `runningCount=1` | Usually the task cannot pull its image. The service's events and stopped tasks in the ECS console say why. After a few failed starts ECS gives up: a first deploy fails, and an update goes back to the version before. To stop sooner, see [If the deploy fails or you stop it](#if-the-deploy-fails-or-you-stop-it). If you update by hand and change only the image of an older stack, ECS keeps trying for hours: [update the template too](REFERENCE.md#update-by-hand-what-survives-and-rolling-back). |
 | Task stuck pulling image / no egress (private subnets, no NAT) | The default image is on ECR Public, and VPC endpoints do not carry its image pulls. Add a NAT gateway, or name public subnets with `--subnets`. With VPC endpoints only, [build your own image](REFERENCE.md#appendix--build-your-own-image-ecs-fargate-restricted-network-only) into ECR and give both `--set ContainerImageUri=<image URI>` and `--subnets`; the task also needs endpoints for ecr.api, ecr.dkr, S3 (gateway), logs, secretsmanager, sts and your Aurora DSQL cluster. |
 | Target group unhealthy / 502 | App not listening on `0.0.0.0:AppPort`, or health check path `/` failing — check container logs. |
 | 504 / timeout from ALB | Task SG does not allow inbound from the ALB SG, or task is in a subnet without egress. |
@@ -574,6 +579,7 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 - **It does not move the host to a newer version of the app.** A host installs the app at first
   boot only. For a newer version, deploy a new stack with another `--stack-name` (it does not have
   this host's saved sessions), then `destroy` this one.
+- **It does bring the newer template's permissions**, such as those of the CDC and AI features.
 - **It stops before an update that would replace the host**, which happens once AWS has published a
   newer Amazon Linux image: the new host could not attach the state volume.
 - **Some settings also need a change on the host.** See
