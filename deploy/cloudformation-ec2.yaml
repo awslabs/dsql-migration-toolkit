@@ -75,7 +75,7 @@ Metadata:
       HostSubnetId:
         default: "Host subnet  [Required] — a NAT-egress subnet, co-located with the CDC MSK; reached via SSM port-forward (no public IP needed)"
       MskEgressCidr:
-        default: "MSK egress CIDR  [Optional, default 0.0.0.0/0] — CIDR the host may reach MSK Serverless on 9098; narrow to the connector subnet CIDR"
+        default: "MSK egress CIDR  [Optional, default 0.0.0.0/0] — CIDR the host may reach MSK Serverless on 9098; narrow only to the CDC VPC's CIDR"
       HttpsEgressCidr:
         default: "Outbound HTTPS CIDR  [Optional] — tighten to your NAT/PrivateLink range"
       DsqlClusterArn:
@@ -91,7 +91,7 @@ Metadata:
       InstanceType:
         default: "Instance type  [Optional, default t3.large]"
       StateVolumeSizeGiB:
-        default: "State volume size (GiB)  [Optional, default 20] — size up for large-table Full Load local CSV spillover"
+        default: "State volume size (GiB)  [Optional, default 20] — saved sessions, job state and activity log; no table data"
       KeyName:
         default: "SSH key  [Optional] — leave empty; SSM Session Manager is the primary access path"
       LatestAl2023Ami:
@@ -111,11 +111,11 @@ Metadata:
       EnableAiAssist:
         default: "Enable AI assist  [Optional, default off] — AI-assisted schema conversion via Amazon Bedrock"
       BedrockModelArns:
-        default: "Bedrock model ARN(s)  [Optional] — blank = auto-derive from the model id"
+        default: "Bedrock model ARN(s)  [Optional] — blank = any Anthropic model; set to narrow the IAM scope"
       BedrockRegion:
         default: "Bedrock region  [Optional]"
       BedrockModelId:
-        default: "Bedrock model id  [Optional] — Anthropic model for AI assist; IAM scope auto-derived"
+        default: "Bedrock model id  [Optional] — Anthropic model for AI assist (the IAM scope is any Anthropic model unless BedrockModelArns narrows it)"
 
 Parameters:
   # --- Reused verbatim from deploy/cloudformation.yaml -----------------------
@@ -235,16 +235,18 @@ Parameters:
     AllowedValues: ["true", "false"]
     Description: >
       Opt-in AI-assisted conversion. When false, bedrock:InvokeModel is NOT
-      granted. When true, it is granted scoped to BedrockModelArns only.
+      granted. When true, it is granted scoped to Anthropic models (or to
+      BedrockModelArns when that override is set).
 
   BedrockModelArns:
     Type: CommaDelimitedList
     Default: ""
     Description: >
       OPTIONAL override of the foundation-model/inference-profile ARN(s) the host
-      role may invoke when EnableAiAssist=true. Leave EMPTY (default) to have the
-      scope auto-derived from BedrockModelId. Set it only to use a model not in the
-      BedrockModelId list, or to scope differently (comma-separated ARNs).
+      role may invoke when EnableAiAssist=true. Leave EMPTY (default) for the
+      provider-scoped default (any Anthropic model in any region, so the UI can switch
+      models without a stack update). Set it to NARROW the scope to specific ARN(s), or
+      to allow a NON-Anthropic model (comma-separated ARNs).
 
   BedrockRegion:
     Type: String
@@ -253,11 +255,10 @@ Parameters:
 
   BedrockModelId:
     Type: String
-    # MUST match DEFAULT_BEDROCK_MODEL_ID in src/dsql_migrator/ui/ai_assist.py. The IAM
-    # scope below is derived from THIS value, while the app falls back to its own default
-    # when the Connect form's Model ID is left blank -- so a mismatch produces an
-    # AccessDenied on "Verify AI access" that looks like a permissions bug rather than a
-    # config drift. It was `us.` here against `global.` in the app for exactly that reason.
+    # SHOULD match DEFAULT_BEDROCK_MODEL_ID in src/dsql_migrator/ui/ai_assist.py: this is
+    # the model the app STARTS with (it seeds the Connect form's Model ID and the app
+    # falls back to it when that field is blank). The IAM scope below is provider-wide
+    # (any Anthropic model), NOT derived from this value.
     #
     # Every allowed value is a `global.` profile, which resolves from any commercial
     # region. The `us.` profiles this list used to offer only resolve from
@@ -268,21 +269,19 @@ Parameters:
       # GLOBAL cross-region inference profiles ONLY. These resolve from every commercial
       # region -- verified against us-east-1, us-west-2 and ap-northeast-2 -- so the `us.`
       # equivalents this list used to carry bought nothing: they work in three US regions
-      # and fail everywhere else, which is a trap rather than a choice. One geo prefix also
-      # keeps the derived IAM scope and the app default from drifting per deploy region.
+      # and fail everywhere else, which is a trap rather than a choice.
       - global.anthropic.claude-sonnet-5
       - global.anthropic.claude-opus-5
       - global.anthropic.claude-opus-4-8
       - global.anthropic.claude-sonnet-4-6
     Description: >
-      Anthropic cross-region inference profile for AI-assisted conversion
-      (BEDROCK_MODEL_ID). Every option is a `global.` profile, which resolves from
-      any commercial region -- including ap-northeast-2/Seoul and eu-*.
-      When EnableAiAssist=true, the host role's bedrock:InvokeModel scope is
-      DERIVED from this automatically (the profile ARN in the deploy region +
-      the underlying anthropic foundation-model, region-agnostic) -- you do not
-      need to supply BedrockModelArns. The model must be access-enabled in your
-      account and region.
+      Anthropic cross-region inference profile the app STARTS with for AI-assisted
+      conversion (BEDROCK_MODEL_ID). Every option is a `global.` profile, which
+      resolves from any commercial region -- including ap-northeast-2/Seoul and eu-*.
+      When EnableAiAssist=true, the host role may invoke ANY Anthropic model
+      (provider-scoped), so you can switch the Model ID in the UI without a stack
+      update and do not need to supply BedrockModelArns. Any model you use must be
+      access-enabled in your account/region.
 
   # --- New to the EC2 ("EC2 + MSK only") mode --------------------------------
   InstanceType:
@@ -303,15 +302,18 @@ Parameters:
     Default: 20
     MinValue: 8
     Description: >
-      Size of the retained EBS state volume (job/session SQLite + activity log).
-      Size up for a large-table Full Load whose local CSV spillover is staged here.
+      Size of the retained EBS volume for the saved sessions, job state and activity
+      log. It does not hold table data, so the default is enough whatever the size of
+      the tables.
 
   MskEgressCidr:
     Type: String
     Default: 0.0.0.0/0
     Description: >
       CIDR the host may reach MSK Serverless on 9098 for the in-process CDC offset
-      seed (IAM/TLS SASL). Narrow to the connector subnet CIDR for least privilege.
+      seed (IAM/TLS SASL). Leave the default, or narrow to a range that covers
+      every subnet of the CDC infrastructure, such as the CIDR of its VPC: with a
+      narrower range, such as the host's own subnet, Start CDC can fail.
 
   KeyName:
     # AWS::EC2::KeyPair::KeyName would force an existing key pair; a plain String
@@ -390,7 +392,7 @@ Conditions:
     Fn::Equals: [Ref: EnableAiAssist, "true"]
 
   # True when the operator supplied explicit BedrockModelArns; otherwise the IAM
-  # scope is auto-derived from BedrockModelId. BedrockModelArns is a
+  # scope is provider-wide (any `anthropic.` model; see BedrockInvokePolicy). BedrockModelArns is a
   # CommaDelimitedList, so join it and compare to "" to detect the empty default.
   HasBedrockModelArnsOverride:
     Fn::Not:
@@ -803,9 +805,9 @@ Resources:
       Roles:
         - Ref: HostRole
 
-  # Granted only when AI assist is enabled; scoped to the allowed model ARN(s).
-  # Attached to the HOST role (the Fargate stack attached the identical policy to
-  # its task role). Keeps EnableAiAssist / BedrockModelId functional in this mode.
+  # Granted only when AI assist is enabled; scoped to Anthropic models, or to the
+  # BedrockModelArns override. The identical policy is on the Fargate stack's task role
+  # (a test compares the two).
   BedrockInvokePolicy:
     Type: AWS::IAM::Policy
     Condition: AiAssistEnabled
@@ -822,25 +824,17 @@ Resources:
               - bedrock:InvokeModel
               - bedrock:InvokeModelWithResponseStream
             Resource:
-              # Explicit BedrockModelArns override, else auto-derived scope,
-              # REGION-AGNOSTIC so it works for us. / global. (and apac.) profiles:
-              #   1) the inference profile in THIS deploy region/account, plus
-              #   2) the underlying anthropic foundation-model, scoped to the exact
-              #      model id but ANY region (`*`) -- a geo profile routes to a
-              #      geo-specific and/or region-less set (us: us-east/west; global:
-              #      region-less + calling region; apac: 8 ap-* regions), so we
-              #      cannot enumerate member regions per geo. The `*` is on the
-              #      REGION only; the model id stays exact (never a blanket `*`).
-              # Fm = model id minus its geo prefix: split on "anthropic." (present in
-              # every profile id: us./global./apac.anthropic.<model>) and re-prepend.
+              # Explicit BedrockModelArns override, else any Anthropic model in any
+              # region: the Connect form offers other models and a Region field, and the
+              # host reads its settings at first boot only. The provider stays pinned to
+              # `anthropic.`: never another provider's model, never a blanket `*`. Two
+              # ARNs cover both invoke shapes (a cross-region profile of this account, and
+              # the AWS-owned foundation model, which has no account id).
               Fn::If:
                 - HasBedrockModelArnsOverride
                 - Ref: BedrockModelArns
-                - - Fn::Sub: arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelId}
-                  - Fn::Sub:
-                      - arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.${Fm}
-                      - Fm:
-                          Fn::Select: [1, Fn::Split: ["anthropic.", Ref: BedrockModelId]]
+                - - Fn::Sub: arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*.anthropic.*
+                  - Fn::Sub: arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.*
 
   # Dedicated privileged role the app assumes ONLY for cdc-stack lifecycle (keeps
   # CFN/MSK/iam:CreateRole/PassRole off the long-running host role). Explicit
@@ -883,6 +877,9 @@ Resources:
                   - cloudformation:CreateStack
                   - cloudformation:UpdateStack
                   - cloudformation:DeleteStack
+                  # Finishes a rollback that failed on a connector (UPDATE_ROLLBACK_FAILED);
+                  # no update is accepted before that.
+                  - cloudformation:ContinueUpdateRollback
                   - cloudformation:DescribeStacks
                   - cloudformation:DescribeStackEvents
                   - cloudformation:DescribeStackResources
@@ -1570,8 +1567,8 @@ Resources:
             systemctl daemon-reload
             systemctl enable --now dsql-migrator.service
 
-  # Durable state volume: job/session SQLite + activity log + Full Load CSV
-  # spillover. Retain on BOTH delete and replace so the migration's state survives
+  # Durable state volume: job/session SQLite + activity log (no table data).
+  # Retain on BOTH delete and replace so the migration's state survives
   # an instance replacement -- the integrity guarantee that makes the single-host
   # failure model acceptable (recreate the instance; re-attach; resume). Deleting
   # the stack keeps this volume too (delete it manually once the migration is done).
@@ -1612,12 +1609,12 @@ Outputs:
       http://localhost:8080 in your browser. Requires the AWS CLI + the
       session-manager-plugin locally, and ssm:StartSession on this instance.
     Value:
-      Fn::Sub: "aws ssm start-session --target ${AppHost} --document-name AWS-StartPortForwardingSession --parameters '{\"portNumber\":[\"${AppPort}\"],\"localPortNumber\":[\"8080\"]}' --region ${AWS::Region}  # then open http://localhost:8080"
+      Fn::Sub: "aws ssm start-session --target ${AppHost} --document-name AWS-StartPortForwardingSession --parameters '{\"portNumber\":[\"${AppPort}\"],\"localPortNumber\":[\"8080\"]}' --region ${AWS::Region}"
 
   CdcDeployRoleArn:
     Description: >-
       Privileged role the app assumes for cdc-stack CloudFormation operations
-      (CFN/MSK/KafkaConnect/Glue/IAM-create). These privileges are intentionally
+      (CFN/MSK/KafkaConnect/IAM-create). These privileges are intentionally
       not on the host role.
     Value:
       Fn::GetAtt: [CdcDeployRole, Arn]

@@ -105,7 +105,7 @@ Full Load は、次の順に進みます。
 |---|---|
 | MySQL の **Full load + CDC** で、ソースが `gtid_mode=ON` でない場合 | **`FLUSH BINARY LOGS`** 文を 1 回。`RELOAD` 権限が必要です。データは書き込まず、テーブルもロックしません。binlog は新しいファイルに切り替わります ([§3.5](#mysql-開始位置を正確にする))。 |
 | PostgreSQL の **CDC** | 論理レプリケーションスロットと、移行対象のテーブルだけを含む publication。どちらも、CDC インフラを削除するときに削除します。 |
-| PostgreSQL の **CDC** (一部の場合) | リキーされたテーブルの `REPLICA IDENTITY FULL`。修正が必要な場合は、publication の `publish_via_partition_root` 設定。 |
+| PostgreSQL の **CDC** (一部の場合) | リキーされたテーブルの `REPLICA IDENTITY FULL`。修正が必要な場合は、publication の `publish_via_partition_root` 設定。Full Load の後に選択したテーブルの、publication への追加。 |
 | それ以外の実行 | なし。 |
 
 ### PostgreSQL: 最初の書き込みの前の確認

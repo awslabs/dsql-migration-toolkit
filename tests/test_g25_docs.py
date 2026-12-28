@@ -712,7 +712,7 @@ def test_the_teardown_guides_delete_the_plugin_bucket_no_stack_owns(suffix: str)
         regional_rb = _RB.replace(_PLUGIN_BUCKET, regional)
         assert f"{regional_check} && {regional_rb}" in joined, suffix
     # The order deletes, then checks for, the DEFAULT cdc-stack name as well as a legacy one.
-    assert "--stack-name dsql-cdc-stack" in fargate, suffix
+    assert "export CDC_STACK=dsql-cdc-stack" in fargate, suffix
     assert "starts_with(StackName,\\`dsql-cdc-\\`)" in fargate, suffix
 
 
@@ -721,7 +721,7 @@ def test_faq_q31_teardown_names_the_default_cdc_stack_and_how_to_remove_the_buck
     text = (MANUAL / lang / "11-customer-faq.md").read_text(encoding="utf-8")
     start = text.index("**Q31.")
     q31 = text[start : text.index("\n---", start)]
-    assert "--stack-name dsql-cdc-stack" in q31, lang
+    assert "`dsql-cdc-stack`" in q31, lang
     assert "`dsql-cdc-*`" in q31, lang
     assert "`aws s3 rb`" in q31 and "`--force`" in q31, lang
     assert _PLUGIN_BUCKET.replace("<account>-<region>", "") in q31, lang
@@ -738,21 +738,21 @@ def test_faq_q31_teardown_names_the_default_cdc_stack_and_how_to_remove_the_buck
 _ROLLBACK_NOTE = {
     "en": (
         "**Rolling back to an older image can cost you saved sessions.**",
-        "**An image older than this version does not see the `-an` bucket.**",
+        "**An image older than v0.1.589 does not see the `-an` bucket.**",
         "do not, because deleting the CDC infrastructure loses the position the stream has "
-        "reached; run this version or a later one instead.",
+        "reached; run v0.1.589 or later instead.",
     ),
     "ko": (
         "**이전 이미지로 롤백하면 저장된 세션을 잃을 수 있습니다.**",
-        "**이 버전보다 오래된 이미지는 `-an` 버킷을 보지 못합니다.**",
-        "그렇게 하지 마세요. CDC 인프라를 삭제하면 스트림이 도달한 위치를 잃습니다. 대신 이 버전이나 "
-        "그 이후 버전을 실행하세요.",
+        "**v0.1.589보다 오래된 이미지는 `-an` 버킷을 보지 못합니다.**",
+        "그렇게 하지 마세요. CDC 인프라를 삭제하면 스트림이 도달한 위치를 잃습니다. 대신 "
+        "v0.1.589 이상을 실행하세요.",
     ),
     "ja": (
         "**古いイメージにロールバックすると、保存されたセッションを失うことがあります。**",
-        "**このバージョンより古いイメージには `-an` バケットが見えません。**",
+        "**v0.1.589 より古いイメージには `-an` バケットが見えません。**",
         "そうしないでください。CDC インフラを削除すると、ストリームが到達した位置が失われます。"
-        "代わりにこのバージョン以降を実行してください。",
+        "代わりに v0.1.589 以降を実行してください。",
     ),
 }
 

@@ -16,6 +16,7 @@ module never imports the orchestration).
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -41,6 +42,8 @@ from dsql_migrator.core.s3_ownership import (
 )
 from dsql_migrator.core.s3_provision import managed_bucket_remedy
 
+_LOGGER = logging.getLogger(__name__)
+
 # Stack statuses from which an UpdateStack can safely start. Anything in an
 # *_IN_PROGRESS / ROLLBACK / FAILED state means a deploy is unsafe right now.
 _STABLE_STACK_STATES = frozenset(
@@ -56,6 +59,49 @@ def is_stable_stack_status(status: "Optional[str]") -> bool:
     A missing status is NOT stable -- "unknown" must never read as settled.
     """
     return bool(status) and str(status).strip().upper() in _STABLE_STACK_STATES
+
+
+# A failed update that CloudFormation did not undo, and the command that undoes it. The stack is
+# whole: deleting it instead loses the position the stream has reached.
+_UNDO_COMMANDS = {
+    "UPDATE_ROLLBACK_FAILED": "continue-update-rollback",
+    "UPDATE_FAILED": "rollback-stack",
+}
+
+
+def stack_update_needs_undo(status: "Optional[str]") -> bool:
+    """True for a stack a failed update left stuck, which one AWS command puts right. Pure."""
+    return str(status or "").strip().upper() in _UNDO_COMMANDS
+
+
+def stuck_stack_remedy(
+    status: str, stack_name: str, region: "Optional[str]", stuck: "Sequence[str]" = ()
+) -> str:
+    """What to do about a cdc-stack in a settled state that takes no update. ``stuck``: the
+    resources a rollback could not restore, when known. Pure."""
+    waiting = "Nothing is running, so waiting does not help."
+    undo = _UNDO_COMMANDS.get(str(status).strip().upper())
+    if undo is None:
+        return f"{waiting} Use Delete CDC infrastructure, then deploy it again."
+    skip = which = ""
+    if undo == "continue-update-rollback":
+        skip = f" --resources-to-skip {' '.join(stuck)}"
+        if not stuck:
+            skip = " --resources-to-skip <the resources that are UPDATE_FAILED>"
+            which = (
+                "The command needs the names of the resources that are UPDATE_FAILED: they are on "
+                "the stack's Resources tab in the CloudFormation console. Leave out those whose "
+                "reason is 'Resource update cancelled'. "
+            )
+    # The command comes last, so that it can be copied without a full stop.
+    return (
+        f"{waiting} To keep the CDC infrastructure and the position the stream has reached, run "
+        "the command below with AWS credentials that are allowed to update the stack. When the "
+        "stack is UPDATE_ROLLBACK_COMPLETE, come back to the CDC step. Delete CDC infrastructure "
+        f"also clears this, but loses that position. {which}Command: "
+        f"aws cloudformation {undo} --stack-name {stack_name}"
+        f"{f' --region {region}' if region else ''}{skip}"
+    )
 
 
 def _stack_parameters(stack: "Mapping[str, object]") -> "dict[str, str]":
@@ -461,59 +507,89 @@ class CdcStackDeployer:
         # UPDATE_ROLLBACK_COMPLETE so the next Start/Retry can proceed. This turns a
         # dead-end that previously required manual CLI intervention into a
         # self-healing precondition.
+        not_recovered = ""
         if status == "UPDATE_ROLLBACK_FAILED":
-            status = self._recover_rollback_failed(stack_name)
+            status, not_recovered = self._recover_rollback_failed(stack_name)
             params = _stack_parameters(
                 client.describe_stacks(StackName=stack_name).get("Stacks", [{}])[0]
             )
         is_stable = status in _STABLE_STACK_STATES
         if not is_stable:
+            if status.endswith("_IN_PROGRESS"):
+                raise CdcDeployError(
+                    f"cdc-stack '{stack_name}' is '{status}', not a stable state. "
+                    "Wait for the current operation to finish, then try again."
+                )
+            stuck = (
+                self._rollback_stuck_resources(stack_name)
+                if status == "UPDATE_ROLLBACK_FAILED" else ()
+            )
             raise CdcDeployError(
-                f"cdc-stack '{stack_name}' is '{status}', not a stable state. "
-                "Wait for the current operation to finish, then try again."
+                f"cdc-stack '{stack_name}' is stuck in '{status}'. "
+                + ("Its last update failed and was not undone. "
+                   if stack_update_needs_undo(status) else "")
+                + not_recovered
+                + stuck_stack_remedy(status, stack_name, self._region, stuck)
             )
         return CdcStackDiscovery(
             stack_status=status, current_parameters=params, is_stable=is_stable
         )
 
-    def _recover_rollback_failed(self, stack_name: str) -> str:
+    def _rollback_stuck_resources(self, stack_name: str) -> list[str]:
+        """The resources a failed rollback could not restore; ``[]`` when unreadable.
+
+        Only the ones ``ResourcesToSkip`` takes: ``UPDATE_FAILED``, and not because another
+        resource's failure cancelled their own update.
+        """
+        try:
+            resources = self._client("cloudformation").describe_stack_resources(
+                StackName=stack_name
+            ).get("StackResources", []) or []
+        except Exception as exc:  # noqa: BLE001 - best-effort
+            _LOGGER.warning("Could not read the resources of cdc-stack %s: %s", stack_name, exc)
+            return []
+        return sorted(
+            {
+                r["LogicalResourceId"]
+                for r in resources
+                if r.get("LogicalResourceId")
+                and r.get("ResourceStatus") == "UPDATE_FAILED"
+                and "cancelled" not in str(r.get("ResourceStatusReason", "")).lower()
+            }
+        )
+
+    def _recover_rollback_failed(self, stack_name: str) -> tuple[str, str]:
         """Continue a failed rollback, skipping the resource(s) that are stuck.
 
-        Finds the resources currently in ``*_FAILED`` and calls
-        ``continue_update_rollback`` with them in ``ResourcesToSkip`` (CloudFormation
-        leaves those resources untouched and completes the rollback). Waits for the
-        stack to settle and returns the resulting status. Best-effort: on any error
-        it returns the original ``UPDATE_ROLLBACK_FAILED`` so the caller's stable
-        check raises the normal, actionable message.
+        Calls ``continue_update_rollback`` with :meth:`_rollback_stuck_resources` in
+        ``ResourcesToSkip`` (CloudFormation leaves those resources untouched and completes
+        the rollback), waits for the stack to settle and returns the resulting status, and
+        ``""`` or a sentence on why the call was refused (an app stack created from an
+        earlier template does not grant it) for the caller's message.
         """
         client = self._client("cloudformation")
+        stuck = self._rollback_stuck_resources(stack_name)
+        kwargs = {"StackName": stack_name}
+        if stuck:
+            kwargs["ResourcesToSkip"] = stuck  # type: ignore[assignment]
         try:
-            resources = client.describe_stack_resources(StackName=stack_name).get(
-                "StackResources", []
-            ) or []
-            stuck = sorted(
-                {
-                    r.get("LogicalResourceId", "")
-                    for r in resources
-                    if str(r.get("ResourceStatus", "")).endswith("FAILED")
-                    and r.get("LogicalResourceId")
-                }
-            )
-            kwargs = {"StackName": stack_name}
-            if stuck:
-                kwargs["ResourcesToSkip"] = stuck
             client.continue_update_rollback(**kwargs)  # type: ignore[attr-defined]
-        except Exception:  # noqa: BLE001 - best-effort; fall through to status read
-            return "UPDATE_ROLLBACK_FAILED"
-        # Poll briefly for the cleanup to settle (it is fast -- it only skips).
+        except Exception as exc:  # noqa: BLE001 - reported with what to do instead
+            _LOGGER.warning("continue-update-rollback of cdc-stack %s failed: %s", stack_name, exc)
+            return "UPDATE_ROLLBACK_FAILED", (
+                "The tool tried to finish the rollback and could not: "
+                f"{(str(exc).splitlines() or [type(exc).__name__])[0]}. "
+            )
+        # Poll briefly for the cleanup to settle (it is fast -- it only skips). The first
+        # read waits too: right after the call the stack can still show its old status.
         import time as _time
 
         for _ in range(60):
-            current = self.stack_status(stack_name)
-            if current is None or not current.endswith("IN_PROGRESS"):
-                return current or "UPDATE_ROLLBACK_FAILED"
             _time.sleep(5)
-        return self.stack_status(stack_name) or "UPDATE_ROLLBACK_FAILED"
+            current = self.stack_status(stack_name)
+            if current and not current.endswith("IN_PROGRESS"):
+                return current, ""
+        return "UPDATE_ROLLBACK_IN_PROGRESS", ""
 
     def failed_resources(self, stack_name: str) -> "list[dict[str, str]]":
         """The stack's resources whose last operation FAILED, as

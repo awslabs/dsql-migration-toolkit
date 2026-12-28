@@ -123,7 +123,7 @@ to a source.
 |---|---|
 | MySQL **Full load + CDC**, source not running `gtid_mode=ON` | One **`FLUSH BINARY LOGS`** statement. It needs the `RELOAD` privilege, writes no data and locks no table. The binlog moves to a new file ([§3.5](#mysql-making-the-start-point-exact)). |
 | PostgreSQL **CDC** | A logical replication slot, and a publication for exactly the migrated tables. Both are dropped when you delete the CDC infrastructure. |
-| PostgreSQL **CDC**, in some cases | `REPLICA IDENTITY FULL` on a re-keyed table. The publication's `publish_via_partition_root` setting, if it needs repair. |
+| PostgreSQL **CDC**, in some cases | `REPLICA IDENTITY FULL` on a re-keyed table. The publication's `publish_via_partition_root` setting, if it needs repair. A table that you select after the Full Load is added to the publication. |
 | Any other run | Nothing. |
 
 ### PostgreSQL checks before the first write

@@ -76,6 +76,11 @@ _QUASAR_SPINNER_COLOR: dict[str, str] = {
 }
 
 
+def quasar_color(tone: str) -> str:
+    """The Quasar color of a notice tone, for a badge that states the same status."""
+    return _QUASAR_SPINNER_COLOR.get(tone, "primary")
+
+
 def _notice_frame_classes(tone: str) -> str:
     """The notice box's frame for the tone: rounded, tone border, tint, padding.
 
@@ -193,7 +198,7 @@ def render_notice(
             # Quasar's spinner takes a Quasar color name, while the tone palette is a
             # Tailwind text class ("text-sky-600"); map it to the closest Quasar color
             # so the spinner still reads as part of the tone.
-            ui.spinner(size="sm", color=_QUASAR_SPINNER_COLOR.get(tone, "primary"))
+            ui.spinner(size="sm", color=quasar_color(tone))
         else:
             ui.icon(icon or default_icon).classes(f"{icon_color} text-lg")
         with ui.column().classes("gap-0 flex-1 min-w-0"):

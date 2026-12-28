@@ -5215,7 +5215,9 @@ def _render_cdc_existing_infra_banner(
         # Same split as the CDC step's adopt panel: an in-flight delete is not a failed
         # one, and recommending 'Retain resources' for it would abandon the resources it
         # is about to remove cleanly.
-        _in_flight, _terminal = split_cleanup_by_progress(needs_cleanup)
+        _in_flight, _terminal = split_cleanup_by_progress(
+            render_stacks_to_undo(ui, needs_cleanup, session)
+        )
         if _in_flight:
             _busy = ", ".join(f"{name} ({status})" for name, status in _in_flight)
             _has_seeder = _cdc_stack_has_seeder_lambda(migration_state)
@@ -5843,6 +5845,7 @@ from dsql_migrator.ui.data_migration._cdc_ui import (  # noqa: E402
     cdc_live_running_names,
     cdc_unstable_message,
     classify_cdc_card_phase,
+    render_stacks_to_undo,
 )
 # cdcui-10: the CDC phase predicates, the dead-letter-queue panel and the column-exclusion /
 # table-set locks come from the modules that define them, not relayed through _cdc_ui.

@@ -104,9 +104,12 @@ The source's security group must accept the app:
 
 ## What to know first
 
-- **The source's rows and schema are never changed.** The only statements CDC runs on it
-  are audited: a PostgreSQL replication slot and publication, and a MySQL Full load + CDC
-  run's `FLUSH BINARY LOGS` ([§3.1](docs/manual/en/03-full-load.md#31-the-big-picture)).
+- **The source's rows and columns are never changed.** The only statements CDC runs on it
+  are audited ([§3.1](docs/manual/en/03-full-load.md#31-the-big-picture)):
+  - On PostgreSQL, CDC creates a replication slot and a publication, and in some cases updates
+    that publication. On a table whose key you change, it also sets `REPLICA IDENTITY FULL`,
+    which stays after the migration.
+  - On MySQL, a Full load + CDC run issues `FLUSH BINARY LOGS`.
 - **From PostgreSQL, choose Full load + CDC up front if you will want CDC;** starting it
   after a **Full load only** run copies the tables again.
 - **Triggers and routines are not migrated.** Evaluation lists each one and says how to

@@ -102,9 +102,11 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --
 
 ## 먼저 알아둘 것
 
-- **소스의 행과 스키마는 바꾸지 않습니다.** CDC가 소스에 실행하는 구문은 감사 기록되는 몇 가지뿐입니다.
-  PostgreSQL의 복제 슬롯과 publication, MySQL Full load + CDC 실행의 `FLUSH BINARY LOGS`입니다
+- **소스의 행과 컬럼은 바꾸지 않습니다.** CDC가 소스에 실행하는 구문은 감사 기록되는 다음 몇 가지뿐입니다
   ([§3.1](docs/manual/ko/03-full-load.md#31-큰-그림)).
+  - PostgreSQL에서는 복제 슬롯과 publication을 만들고, 경우에 따라 그 publication을 수정합니다. 키를 바꾼
+    테이블에는 `REPLICA IDENTITY FULL`도 설정하며, 이 설정은 마이그레이션이 끝난 뒤에도 남습니다.
+  - MySQL에서는 Full load + CDC 실행이 `FLUSH BINARY LOGS`를 실행합니다.
 - **PostgreSQL에서 CDC를 쓸 계획이면 처음부터 Full load + CDC를 선택하세요.** Full Load만 실행한
   뒤에 CDC를 시작하면 테이블을 다시 복사합니다.
 - **트리거와 루틴은 마이그레이션하지 않습니다.** Evaluation이 각각을 나열하고 직접 다시 만드는 방법을

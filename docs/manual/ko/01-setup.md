@@ -85,6 +85,7 @@ Aurora DSQL 클러스터가 필요합니다. 도구가 대신 만들어 주지�
 | `dsql:GetCluster` | 클러스터 이름 표시, CDC 인프라 배포 |
 | `secretsmanager:GetSecretValue` | AWS Secrets Manager에서 소스의 사용자 이름과 비밀번호 읽기(선택 사항) |
 | `bedrock:InvokeModel`과 `bedrock:InvokeModelWithResponseStream` | AI 어시스트(선택 사항). 두 권한이 모두 필요합니다. |
+| [FAQ Q29](11-customer-faq.md#f-cut-over-롤백--운영)에 나열된 CDC 권한 | CDC 인프라 배포, 시작, 삭제. CDC를 쓰는 마이그레이션에만 필요합니다. |
 
 ### 도구를 AWS에서 실행할 때
 

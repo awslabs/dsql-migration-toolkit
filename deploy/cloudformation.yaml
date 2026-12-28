@@ -975,6 +975,9 @@ Resources:
                   - cloudformation:CreateStack
                   - cloudformation:UpdateStack
                   - cloudformation:DeleteStack
+                  # Finishes a rollback that failed on a connector (UPDATE_ROLLBACK_FAILED);
+                  # no update is accepted before that.
+                  - cloudformation:ContinueUpdateRollback
                   - cloudformation:DescribeStacks
                   - cloudformation:DescribeStackEvents
                   - cloudformation:DescribeStackResources
@@ -1966,6 +1969,15 @@ Resources:
       # ephemeral /tmp, so job/session snapshots already survive a task swap.
       DesiredCount: 1
       DeploymentConfiguration:
+        # After a few tasks in a row that stop before they are healthy, ECS fails the
+        # deployment and starts the previous task definition again; CloudFormation then
+        # rolls the stack back. Without this it waits for hours, with the app down on an
+        # update (the old task is stopped first, see below). On a first create there is no
+        # earlier deployment: the service, and so the stack, fails. A slow image pull is not
+        # a failure, and a failed health check counts only after the grace period below.
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
         # MinimumHealthyPercent: 0 lets the single task be replaced on deploy
         # (brief downtime). The cdc-stack (MSK/connectors) and the migrated DSQL
         # data are independent of this task, so a replacement never touches them; and
@@ -2030,7 +2042,7 @@ Outputs:
   CdcDeployRoleArn:
     Description: >-
       Privileged role the app assumes for cdc-stack CloudFormation operations
-      (CFN/MSK/KafkaConnect/Glue/IAM-create). These privileges are intentionally
+      (CFN/MSK/KafkaConnect/IAM-create). These privileges are intentionally
       not on the task role.
     Value:
       Fn::GetAtt: [CdcDeployRole, Arn]

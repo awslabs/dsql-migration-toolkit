@@ -323,6 +323,10 @@ uv run dsql-migration-toolkit destroy
   S3 버킷만 남기고 지웁니다.
 - **승인한 뒤에 Ctrl-C를 누르거나 자격증명이 만료된 경우:** 진행 상황 표시만 멈추고, 배포는 AWS의
   CloudFormation에서 계속됩니다. 필요하면 다시 로그인하고, 출력된 `status` 명령을 실행하세요.
+- **이미 진행 중인 배포를 멈추려는 경우:** CloudFormation이 끝날 때까지 `destroy`는 실행되지 않습니다.
+  `status`가 출력하는 AWS 명령을 실행하세요. 첫 배포는 `aws cloudformation delete-stack`, 업데이트는
+  `aws cloudformation cancel-update-stack`입니다. 단일 EC2 호스트의 첫 배포를 멈추면 상태 볼륨이 남을 수
+  있습니다. 과금되므로 삭제하세요.
 - **첫 배포가 실패한 경우:** 무엇이 실패했는지 출력합니다. 출력된 `destroy` 명령을 실행하고, 원인을 고친 뒤
   다시 `deploy`하세요. 단일 EC2 호스트에서는 `destroy`가 남아 있는 상태 볼륨을 알려 줄 수도 있습니다.
   과금되므로 삭제하세요.
@@ -340,7 +344,7 @@ git pull
 uv run dsql-migration-toolkit deploy
 ```
 
-이미지는 체크아웃의 버전으로 바뀝니다. 주지 않은 파라미터는 지금 값을 유지하므로 `--dsql`과
+이미지와 템플릿이 체크아웃의 버전으로 바뀌므로, 앱의 권한과 ECS 서비스 설정의 변경도 함께 적용됩니다. 주지 않은 파라미터는 지금 값을 유지하므로 `--dsql`과
 `--source`는 필요 없습니다. 변경 내용을 보여 주고 교체되거나 제거되는 것을 표시한 다음 확인을 받습니다.
 `--yes`를 주면, 로그인 사용자나 로드 밸런서를 교체하거나 제거하는 업데이트에서는 적용하지 않고 멈춥니다.
 단일 EC2 호스트는 업데이트 방식이 [다릅니다](#4-호스트-업데이트).
@@ -378,7 +382,8 @@ AI 어시스트는 내 AWS 자격증명으로 Amazon Bedrock에서만 동작합�
 남아서 과금되는 것이 없도록 이 순서로 제거하세요.
 
 1. **CDC 인프라**(배포했다면). 비용이 가장 큽니다. 앱이 떠 있는 동안 **Start over(우측 상단) → Delete all
-   CDC infrastructure**로 삭제하세요(MySQL 소스는 15–25분, PostgreSQL은 2–5분).
+   CDC infrastructure**로 삭제하세요(MySQL 소스는 15–25분, PostgreSQL은 2–5분). 앱이 이미
+   없다면 [직접 제거하세요](REFERENCE.ko.md#앱-없이-cdc-인프라-제거하기).
 2. **앱 스택:**
 
    ```bash
@@ -399,7 +404,7 @@ AI 어시스트는 내 AWS 자격증명으로 Amazon Bedrock에서만 동작합�
 | --- | --- |
 | 노트북에서 URL이 타임아웃됨 | 앱이 `internal`입니다. 내 주소가 VPC에 닿을 수 있고 허용된 범위 안에 있어야 합니다. VPN을 쓴다면 `deploy --allow-cidr <VPN 범위>`를 다시 실행하세요. VPN이 없으면 [앱을 어떻게 열지](#먼저-앱을-어떻게-열지-정하기)를 보세요. |
 | Connect에서 소스 DB에 연결 못 함 | 소스의 보안 그룹이 앱의 서브넷을 허용하지 않습니다. [규칙을 추가](#소스가-앱의-접속을-받게-하기)하세요. 그다음 `SourceDbPort`와 `SourceDbSecurityGroupId`(또는 `SourceDbCidr`)가 맞는 데이터베이스를 가리키는지 확인하세요. |
-| 서비스가 `runningCount=1`에 도달 못 함 | 대개 태스크가 이미지를 가져오지 못한 것입니다. ECS 서비스 이벤트를 보세요. |
+| 서비스가 `runningCount=1`에 도달 못 함 | 대개 태스크가 이미지를 가져오지 못한 것입니다. 원인은 ECS 콘솔에서 서비스의 이벤트와 중지된 태스크에 나옵니다. 시작이 몇 번 실패하면 ECS가 포기합니다. 첫 배포는 실패로 끝나고, 업데이트는 이전 버전으로 돌아갑니다. 더 빨리 멈추려면 [배포가 실패하거나 중단했을 때](#배포가-실패하거나-중단했을-때)를 보세요. 예전 스택을 직접 업데이트하면서 이미지만 바꾸면 ECS가 몇 시간 동안 계속 시도합니다. [템플릿도 함께 업데이트](REFERENCE.ko.md#직접-업데이트하기-유지되는-것-롤백)하세요. |
 | 이미지 pull에서 멈춤 / egress 없음(프라이빗 서브넷, NAT 없음) | 기본 이미지는 ECR Public에 있고, VPC 엔드포인트로는 ECR Public의 이미지를 가져올 수 없습니다. NAT 게이트웨이를 추가하거나 `--subnets`로 퍼블릭 서브넷을 지정하세요. VPC 엔드포인트만 쓸 수 있다면 ECR에 [자체 이미지를 빌드](REFERENCE.ko.md#부록--자체-이미지-빌드-ecs-fargate-전용-제한된-네트워크만)하고 `--set ContainerImageUri=<이미지 URI>`와 `--subnets`를 함께 주세요. 이때 태스크에는 ecr.api, ecr.dkr, S3(gateway), logs, secretsmanager, sts와 Aurora DSQL 클러스터의 엔드포인트도 필요합니다. |
 | 타깃 그룹 unhealthy / 502 | 앱이 `0.0.0.0:AppPort`에서 수신 안 함, 또는 헬스 체크 경로 `/` 실패 — 컨테이너 로그 확인. |
 | ALB에서 504 / 타임아웃 | 태스크 SG가 ALB SG 인바운드를 허용 안 함, 또는 태스크가 egress 없는 서브넷에 있음. |
@@ -495,7 +500,7 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --
 - 기본 스택 이름은 `dsql-migration-toolkit-ec2`입니다. `status`와 `destroy`에는 `--stack-name`으로 이
   이름을 주세요. [배포가 실패하거나 중단했을 때](#배포가-실패하거나-중단했을-때)도 마찬가지입니다.
 - 직접 만든 tarball을 실행하려면 `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>`를, CDC에서
-  호스트의 MSK egress 범위를 좁히려면 `--set MskEgressCidr=<CIDR>`를 쓰세요.
+  호스트의 MSK egress 범위를 좁히려면 `--set MskEgressCidr=<VPC CIDR>`를 쓰세요.
 
 끝나면 [UI를 여는](#3-ui-접속-ssm-포트포워드) 포트포워드 명령을 출력합니다. **이 명령은
 약 4분 기다린 뒤에 실행하세요.** `deploy`가 끝난 시점에 호스트는 아직 첫 부팅 중입니다. 호스트는
@@ -548,6 +553,7 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 - **앱을 새 버전으로 올리지는 않습니다.** 호스트는 처음 부팅할 때만 앱을 설치합니다. 새 버전이 필요하면 다른
   `--stack-name`으로 새 스택을 배포한 다음(이 호스트에 저장된 세션은 옮겨지지 않습니다) 이 스택을
   `destroy`로 삭제하세요.
+- **새 템플릿의 권한은 적용됩니다.** CDC와 AI 기능의 권한 등입니다.
 - **호스트를 교체하게 되는 업데이트는 적용 전에 멈춥니다.** AWS가 새 Amazon Linux 이미지를 내놓은 뒤의
   업데이트가 그렇습니다. 새 호스트가 상태 볼륨을 연결할 수 없기 때문입니다.
 - **일부 설정은 호스트에서도 바꿔야 합니다.** [업데이트가 바꾸는 것](REFERENCE.ko.md#업데이트가-호스트에서-바꾸는-것)을 보세요.

@@ -71,7 +71,7 @@ _CANNOT_RENAME = {
 }
 
 _FENCED_BASH = re.compile(r"^```bash\n(.*?)^```$", re.M | re.S)
-_STACK_NAME_ARG = re.compile(r"--stack-name[ =]+([^\s\\`\"]+)")
+_STACK_NAME_ARG = re.compile(r"(?:--stack-name[ =]+|\bCDC_STACK=)([^\s\\`\"]+)")
 _TEARDOWN_ARG = re.compile(r"deploy/teardown\.sh(?:[ \t]+([^\s`]+))?")
 # An old stack name as a whole name (not the ECR image, a bucket or a secret path).
 _OLD_NAME = re.compile(r"(?<![-/\w])mysql-dsql-migrator(?:-ec2)?(?![-/:\w])", re.A)

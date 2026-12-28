@@ -376,6 +376,17 @@ def test_infra_deploy_refuses_rollback_complete() -> None:
     assert "Delete" in str(exc.value)
 
 
+def test_infra_deploy_over_an_update_that_was_not_undone_does_not_say_delete_first() -> None:
+    # That stack is whole: Start CDC finishes the rollback, and Delete loses its position.
+    deployer = _FakeDeployer(existing=CdcStackDiscovery("UPDATE_ROLLBACK_FAILED", {}, False))
+    with pytest.raises(CdcDeployError, match="already exists.*Use Start CDC") as exc:
+        _run_infra(
+            _FakeHandle(), deployer, _logs()[1],
+            stack_name=STACK, template_body="T", params=_infra_params(),
+        )
+    assert "failed creation" not in str(exc.value)
+
+
 def test_infra_deploy_create_rollback_fails_stage() -> None:
     handle = _FakeHandle()
     _, on_log = _logs()

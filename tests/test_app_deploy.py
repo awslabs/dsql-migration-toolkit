@@ -140,6 +140,7 @@ class FakeAws:
         self.findings: list[dict] = []  # what the validation of a change set found
         self.pending = 0  # reads of the change set before it is made
         self.offered = ["a", "b"]  # the zones that offer the host's instance type
+        self.stopped: list[dict] = []  # the stopped ECS tasks
 
     @classmethod
     def _with(cls, **attributes: Any) -> "FakeAws":
@@ -336,6 +337,14 @@ class FakeAws:
 
     def cloudformation_list_stack_resources(self, StackName: str) -> dict:
         return {"StackResourceSummaries": self._stack(StackName).get("_resources", [])}
+
+    def ecs_list_tasks(self, cluster: str, desiredStatus: str) -> dict:
+        assert (cluster, desiredStatus) == (f"{NAME}-cluster", "STOPPED")
+        return {"taskArns": [t["taskArn"] for t in self.stopped]}
+
+    def ecs_describe_tasks(self, cluster: str, tasks: list) -> dict:
+        assert tasks, "an empty list is refused"
+        return {"tasks": [t for t in self.stopped if t["taskArn"] in tasks]}
 
     # --- setup ---
     def event(self, logical: str, status: str, reason: str, stack: bool = False) -> None:
@@ -1266,6 +1275,97 @@ def test_a_failed_create_shows_the_cause_first_and_what_to_do(aws: FakeAws) -> N
     assert "delete_stack" not in aws.names()
 
 
+BREAKER = "Error occurred during operation 'ECS Deployment Circuit Breaker was triggered'."
+
+
+def _service_fails(aws: FakeAws, tasks: list[dict]) -> str:
+    """A first deploy whose ECS service gives up; the message it ends with."""
+    group = {"group": f"service:{NAME}-Service-1"}
+    aws.stopped = [{"taskArn": f"t{i}", **group, **task} for i, task in enumerate(tasks)]
+    aws.outcome = [("Service", "CREATE_FAILED", BREAKER)]
+    aws.final = "ROLLBACK_COMPLETE"
+    real = aws.event
+
+    def event(logical: str, *args: Any, **kwargs: Any) -> None:
+        real(logical, *args, **kwargs)
+        if logical == "Service":
+            aws.events[-1] |= {
+                "ResourceType": "AWS::ECS::Service", "PhysicalResourceId":
+                f"arn:aws:ecs:{REGION}:{ME}:service/{NAME}-cluster/{NAME}-Service-1"}
+
+    aws.event = event  # type: ignore[method-assign]
+    with pytest.raises(DeployError) as caught:
+        _deploy(aws, Person(True), **FIRST)
+    return str(caught.value)
+
+
+def test_a_service_that_gave_up_says_why_its_task_stopped(aws: FakeAws) -> None:
+    # The rollback of a first create deletes the cluster, and the cause with it.
+    old = {"stoppedAt": NOW + timedelta(hours=2), "stoppedReason": "Scaling activity initiated"}
+    early = {"stoppedAt": NOW, "stoppedReason": "Task failed ELB health checks"}
+    pull = "CannotPullContainerError: not found"
+    late = {"stoppedAt": NOW + timedelta(hours=1), "stoppedReason": pull,
+            "containers": [{"reason": pull}, {}]}
+    other = {**late, "stoppedAt": NOW + timedelta(hours=3), "group": "family:x",
+             "stoppedReason": "not the app"}
+    message = _service_fails(aws, [old, early, late, other])
+    assert f"{BREAKER} The app's task stopped: {pull}\n" in message
+    assert f"destroy --stack-name {NAME}" in message
+
+
+def test_a_service_that_gave_up_without_a_readable_cause_still_fails_clearly(aws: FakeAws) -> None:
+    aws.errors["ecs", "list_tasks"] = _error("AccessDeniedException")
+    assert f"{BREAKER}\n" in _service_fails(aws, [])
+    assert f"{BREAKER}\n" in _service_fails(FakeAws(), [])
+
+
+@pytest.mark.parametrize("stack", ["CREATE_IN_PROGRESS", "UPDATE_IN_PROGRESS",
+                                   "UPDATE_ROLLBACK_IN_PROGRESS"])
+def test_a_long_silence_says_where_to_look_and_how_to_stop(aws: FakeAws, stack: str) -> None:
+    arn = aws.add_stack(NAME, stack, {})["StackId"]
+    aws.event(NAME, stack, "", stack=True)
+    aws.event("Service", stack.replace("_ROLLBACK", ""), "")
+    aws.events[-1]["ResourceType"] = "AWS::ECS::Service"
+    waits = []
+
+    def sleep(_: float) -> None:
+        waits.append(1)
+        if len(waits) == 300:
+            aws.event(NAME, "ROLLBACK_COMPLETE", "", stack=True)
+
+    ask = Person()
+    app_deploy.follow(app_deploy.Aws(aws, REGION), NAME, arn, set(), ask, profile=None, sleep=sleep)
+    stop = {"CREATE_IN_PROGRESS": "delete-stack", "UPDATE_IN_PROGRESS": "cancel-update-stack"}
+    said = [line for line in ask.lines if "No news for 10 minutes" in line]
+    assert len(said) == (stack in stop)
+    if said:
+        assert f"{NAME}-cluster" in said[0]
+        assert f"aws cloudformation {stop[stack]} --stack-name {NAME} --region {REGION}" in said[0]
+
+
+@pytest.mark.parametrize("why_not", ["events keep coming", "no ECS service"])
+def test_a_long_wait_without_a_starting_task_is_not_called_one(aws: FakeAws, why_not: str) -> None:
+    # A busy stack is not silent, and the stack of an EC2 host has no ECS cluster to open.
+    arn = aws.add_stack(NAME, "CREATE_IN_PROGRESS", {})["StackId"]
+    aws.event(NAME, "CREATE_IN_PROGRESS", "", stack=True)
+    service = why_not != "no ECS service"
+    aws.event("Service" if service else "Host", "CREATE_IN_PROGRESS", "")
+    if service:
+        aws.events[-1]["ResourceType"] = "AWS::ECS::Service"
+    waits = []
+
+    def sleep(_: float) -> None:
+        waits.append(1)
+        if len(waits) == 300:
+            aws.event(NAME, "CREATE_COMPLETE", "", stack=True)
+        elif service and len(waits) % 100 == 0:
+            aws.event(f"Other{len(waits)}", "CREATE_COMPLETE", "")
+
+    ask = Person()
+    app_deploy.follow(app_deploy.Aws(aws, REGION), NAME, arn, set(), ask, profile=None, sleep=sleep)
+    assert len(waits) == 300 and "No news" not in ask.text
+
+
 def test_failures_after_the_rollback_began_are_not_causes() -> None:
     stack = {"PhysicalResourceId": "s", "ResourceStatus": "UPDATE_ROLLBACK_IN_PROGRESS"}
     first = {"LogicalResourceId": "A", "ResourceStatus": "UPDATE_FAILED",
@@ -1618,7 +1718,8 @@ def test_another_stack_is_refused(aws: FakeAws) -> None:
     [
         ("ROLLBACK_COMPLETE", "destroy --stack-name"), ("ROLLBACK_FAILED", "destroy --stack-name"),
         ("CREATE_FAILED", "destroy --stack-name"), ("DELETE_FAILED", "destroy --stack-name"),
-        ("UPDATE_IN_PROGRESS", "status --stack-name"),
+        ("UPDATE_IN_PROGRESS", "(?s)status --stack-name.*cancel-update-stack --stack-name"),
+        ("CREATE_IN_PROGRESS", "(?s)status --stack-name.*delete-stack --stack-name"),
         ("DELETE_IN_PROGRESS", "status --stack-name"),
         ("UPDATE_ROLLBACK_FAILED", "continue-update-rollback --stack-name"),
         ("UPDATE_FAILED", "rollback-stack --stack-name"),
@@ -1631,6 +1732,13 @@ def test_a_stack_that_cannot_be_updated_says_what_to_do(
     with pytest.raises(DeployError, match=text):
         _deploy(aws, Person(), **FIRST)
     assert _changed_nothing(aws)
+
+
+def test_a_first_deploy_stopped_with_delete_stack_says_so(aws: FakeAws) -> None:
+    aws.final = "DELETE_COMPLETE"
+    with pytest.raises(DeployError, match="(?s)stopped and deleted. .*run the same command") as err:
+        _deploy(aws, Person(True), **FIRST)
+    assert "rollback-stack" not in str(err.value)
 
 
 def test_a_failed_update_says_the_stack_is_as_before(aws: FakeAws) -> None:
@@ -1686,6 +1794,16 @@ def test_an_ec2_update_prints_the_port_forward_and_what_it_does_not_do(aws: Fake
     ask = Person()
     _deploy(aws, ask, target="ec2")
     assert "first boot only" in ask.text
+
+
+def test_the_port_forward_line_of_an_older_stack_can_be_pasted(aws: FakeAws) -> None:
+    # Its output ends in a shell comment, which zsh, the default on macOS, hands to the command.
+    _host(aws)["Outputs"][0]["OutputValue"] = f"{FORWARD}  # then open http://localhost:8080"
+    ask = Person(True)
+    _deploy(aws, ask, target="ec2")
+    for text in (ask.text, _status(aws, HOST)):
+        assert f"  {FORWARD}\n" in text and "#" not in text
+        assert "Then open http://localhost:8080" in text
 
 
 @pytest.mark.parametrize("yes", [False, True])

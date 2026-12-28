@@ -103,9 +103,11 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>"
 
 ## 最初に知っておくこと
 
-- **ソースの行とスキーマは変更しません。** CDC がソースで実行するのは、監査される少数のステートメントだけです。
-  PostgreSQL のレプリケーションスロットと publication、および MySQL の Full load + CDC 実行の
-  `FLUSH BINARY LOGS` です（[§3.1](docs/manual/ja/03-full-load.md#31-全体像)）。
+- **ソースの行と列は変更しません。** CDC がソースで実行するのは、監査される次のステートメントだけです
+  （[§3.1](docs/manual/ja/03-full-load.md#31-全体像)）。
+  - PostgreSQL では、レプリケーションスロットと publication を作成し、場合によってはその publication を
+    変更します。キーを変更したテーブルには `REPLICA IDENTITY FULL` も設定し、この設定は移行後も残ります。
+  - MySQL では、Full load + CDC の実行が `FLUSH BINARY LOGS` を実行します。
 - **PostgreSQL から CDC を使う予定なら、最初から Full load + CDC を選んでください。** Full Load のみの
   実行後に CDC を開始すると、テーブルをもう一度コピーします。
 - **トリガーとルーチンは移行しません。** Evaluation がそれぞれを一覧し、ご自身で作り直す方法を示します。

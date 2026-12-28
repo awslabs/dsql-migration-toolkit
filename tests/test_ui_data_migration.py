@@ -10322,6 +10322,97 @@ def test_cdc_unstable_message_terminal_stuck_says_delete_then_retry() -> None:
         assert "Delete CDC infrastructure" in body
 
 
+def test_cdc_unstable_message_of_an_update_not_undone_gives_the_command() -> None:
+    # Deleting such a stack loses the stream position, and one command puts it right.
+    from dsql_migrator.ui.data_migration import cdc_unstable_message
+
+    _badge, tone, _header, body = cdc_unstable_message(
+        "UPDATE_ROLLBACK_FAILED", stack_name="dsql-cdc-a", region="eu-west-1"
+    )
+    assert tone == "error" and "loses that position" in body
+    # The command ends the text, so it can be copied, and the way that keeps the stream position
+    # is named before the one that loses it.
+    assert body.endswith(
+        "aws cloudformation continue-update-rollback --stack-name dsql-cdc-a "
+        "--region eu-west-1 --resources-to-skip <the resources that are UPDATE_FAILED>"
+    )
+    assert body.index("run the command") < body.index("Delete CDC infrastructure")
+    # Only the stack knows the names, and CloudFormation refuses to skip a cancelled update.
+    assert "Resources tab" in body and "'Resource update cancelled'" in body
+    assert "Wait for" not in body and "deploy again" not in body
+    assert "--region" not in cdc_unstable_message("UPDATE_ROLLBACK_FAILED")[3]
+    # `rollback-stack` takes no names.
+    assert "Resources tab" not in cdc_unstable_message("UPDATE_FAILED")[3]
+
+
+@pytest.mark.parametrize("surface", ["card", "preparation"])
+def test_a_stuck_stack_of_this_session_gives_its_own_name_and_region(surface) -> None:
+    # The defaults of cdc_unstable_message name another stack, in no Region.
+    from types import SimpleNamespace
+
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    class _Ui(_RecordingUi):
+        def badge(self, text="", *a, color=None, **k):
+            badges[text] = color, (el := super().badge(text, *a, **k))
+            return el
+
+    badges: dict = {}
+    ui = _Ui()
+    state = DataMigrationState()
+    state.set_cdc_stack_name("dsql-cdc-a")
+    state.set_cdc_stack_phase("unstable", status="UPDATE_ROLLBACK_FAILED")
+    render = (
+        _cdc_ui._render_cdc_start_action if surface == "card"
+        else _cdc_ui._render_cdc_infra_prep_section
+    )
+    render(
+        ui, state, _StubJobManager({}), lambda: None, inventory=None,
+        session=SimpleNamespace(target_config=SimpleNamespace(region="eu-west-1")),
+    )
+    assert [t for t in ui.texts if "continue-update-rollback" in t and (
+        "--stack-name dsql-cdc-a --region eu-west-1 " in t
+    )], ui.texts
+    # The colour of the error notice under it, given as an argument or as a prop.
+    color, el = badges["Stuck"]
+    assert color == "negative" or "color=negative outline" in el.props_seen
+
+
+@pytest.mark.parametrize("panel", ["plan", "adopt"])
+def test_another_stack_whose_update_was_not_undone_is_not_called_partly_deleted(panel) -> None:
+    from types import SimpleNamespace
+
+    from dsql_migrator.ui.data_migration import (
+        DataMigrationState,
+        _cdc_ui,
+        _render_cdc_existing_infra_banner,
+    )
+
+    stacks = [
+        ("dsql-cdc-a", "UPDATE_ROLLBACK_FAILED"), ("dsql-cdc-b", "DELETE_FAILED"),
+        ("dsql-cdc-c", "UPDATE_ROLLBACK_IN_PROGRESS"), ("dsql-cdc-d", "DELETE_IN_PROGRESS"),
+    ]
+    state = DataMigrationState()
+    state.set_cdc_other_stacks(stacks)
+    session = SimpleNamespace(target_config=SimpleNamespace(region="eu-west-1"))
+    ui = _RecordingUi()
+    if panel == "plan":
+        _render_cdc_existing_infra_banner(ui, state, lambda: None, session=session)
+    else:
+        _cdc_ui._render_cdc_adopt_or_deploy_choice(
+            ui, state, None, lambda: None, stacks, session=session
+        )
+    leftover = next(t for t in ui.texts if "A previous teardown did not finish" in t)
+    assert "dsql-cdc-b (DELETE_FAILED)" in leftover and "dsql-cdc-a" not in leftover
+    assert any("--stack-name dsql-cdc-a --region eu-west-1" in t for t in ui.texts)
+    # The command above brings the stack here: it is restored, not removed, and keeps billing.
+    removed = next(t for t in ui.texts if "billing stops" in t)
+    assert "dsql-cdc-d (DELETE_IN_PROGRESS)" in removed and "dsql-cdc-c" not in removed
+    undone = ui.texts.index("dsql-cdc-c: a failed update is being undone")
+    assert "stays and keeps billing" in ui.texts[undone + 1]
+    assert "UPDATE_ROLLBACK_COMPLETE before you attach" in ui.texts[undone + 1]
+
+
 def test_cdc_infra_form_stack_name_field_uses_fixed_prefix_prop() -> None:
     """The stack-name field renders the mandatory prefix via Quasar's `prefix` prop
     (inside the field, baseline-aligned) and prefills only the suffix — so the label
@@ -24519,9 +24610,8 @@ def test_cdc_prep_section_does_not_paint_a_deleting_stack_green() -> None:
     assert cdc_infra_prep_state(state, _NoJobs()) == "ready"
     # ...but the badge is no longer a green "Ready".
     badge, tone = _cdc_prep_ready_badge(state)
-    assert badge != "Ready"
-    assert tone != "positive"
     assert badge == "Deleting…"
+    assert tone == "primary"  # the CDC card's colour for the same status
 
     # A genuinely deployed stack keeps the green badge.
     ok = DataMigrationState()
@@ -24542,7 +24632,7 @@ def test_cdc_prep_ready_branch_renders_the_status_message_not_already_deployed()
     # The unstable branch must consult the RAW status and reuse the shared pure helper,
     # and must return before the "already deployed" copy.
     assert "cdc_stack_phase_status" in src
-    assert "cdc_unstable_message(_raw_status)" in src
+    assert "cdc_unstable_message(_raw_status," in "".join(src.split())
     assert "not is_stable_stack_status(_raw_status)" in src
     # Re-poll only while the status can still change on its own.
     assert "_is_inflight_stack_status(_raw_status)" in src

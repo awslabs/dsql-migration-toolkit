@@ -72,6 +72,7 @@ Aurora DSQL クラスターが必要です。ツールはクラスターを作�
 | `dsql:GetCluster` | クラスターの名前を表示する。CDC インフラをデプロイする |
 | `secretsmanager:GetSecretValue` | ソースのユーザー名とパスワードを AWS Secrets Manager から読み取る (任意) |
 | `bedrock:InvokeModel` と `bedrock:InvokeModelWithResponseStream` | AI アシストを使う (任意)。両方とも必要です。 |
+| [FAQ の Q29](11-customer-faq.md#f-切り替えロールバック運用) にある CDC 用の権限 | CDC インフラをデプロイ、開始、削除する。CDC を使う移行にだけ必要です。 |
 
 ### AWS 上で実行する場合
 

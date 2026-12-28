@@ -401,7 +401,7 @@ Create a Route 53 **alias A record** for `AppDomainName` targeting the ALB
 
 ```bash
 aws elbv2 describe-load-balancers \
-  --names "$(aws cloudformation describe-stack-resource \
+  --load-balancer-arns "$(aws cloudformation describe-stack-resource \
     --stack-name dsql-migration-toolkit --logical-resource-id LoadBalancer \
     --query 'StackResourceDetail.PhysicalResourceId' --output text)" \
   --query 'LoadBalancers[0].[DNSName,CanonicalHostedZoneId]' --output text
@@ -522,6 +522,12 @@ this account?* in the security notes below.
 > CDC infrastructure deploy up front (with the remedy in the message) instead of
 > creating a billable MSK Serverless cluster it could never seed. `MskEgressCidr` has
 > a default, so no new input is required. MySQL is unaffected either way.
+>
+> **Update the template with every new version, not only the image.** An image-only update keeps
+> the old template, and with it the old permissions and ECS settings. For example, only the
+> current template lets ECS give up on a task that cannot start and put the version before back,
+> and lets the app finish the rollback of a CDC stack that is stuck in `UPDATE_ROLLBACK_FAILED`.
+> These changes replace no resource that holds data.
 
 > [!WARNING]
 > The control plane runs as a **single task**, so expect a brief interruption
@@ -551,17 +557,17 @@ this account?* in the security notes below.
 > it, so re-run Evaluation and Schema Conversion there. Versions after v0.1.574 keep a
 > session whose only difference is fields they do not know, and restore it without them.
 >
-> **An image older than this version does not see the `-an` bucket.** On an ECS Fargate
+> **An image older than v0.1.589 does not see the `-an` bucket.** On an ECS Fargate
 > deployment whose managed bucket is `mysql-dsql-migrator-plugins-<account>-<region>-an`
 > (the activity log's *S3 bucket in use* entry names the bucket a deployment uses), an
 > older image uses only the earlier name, `mysql-dsql-migrator-plugins-<account>-<region>`,
 > and creates that bucket: every reconnecting browser starts fresh, an interrupted Full Load's
 > record is not found, so it cannot be resumed, and what the older image saves stays in
-> the earlier bucket, which this version does not read once the `-an` bucket exists, so it
-> is not seen after you roll forward again. On the single EC2 host, an older version's
-> Start CDC stops because the earlier bucket does not exist and tells you to delete the
+> the earlier bucket, which v0.1.589 and later do not read once the `-an` bucket exists, so it
+> is not seen after you roll forward again. On the single EC2 host, the
+> older image's Start CDC stops because the earlier bucket does not exist and tells you to delete the
 > CDC infrastructure and deploy it again: do not, because deleting the CDC infrastructure
-> loses the position the stream has reached; run this version or a later one instead.
+> loses the position the stream has reached; run v0.1.589 or later instead.
 
 ## Enable AI-assisted conversion (optional)
 
@@ -645,11 +651,10 @@ account yet*, accept the agreement as above and verify again.
 > 1. **cdc-stack first (if you ever deployed CDC)** — this is the costly one
 >    (Amazon MSK / MSK Connect / NAT). Remove it **while the app is still up**, from
 >    the UI: **Start over (top right) → "Delete all CDC infrastructure"** (the app
->    drives the `cdc-stack` deletion, ~15–25 min). If the app is already gone, delete it
->    manually: `aws cloudformation delete-stack --stack-name dsql-cdc-stack --region "$AWS_REGION"`
->    (use your actual cdc-stack name — the default is `dsql-cdc-stack`; a legacy
->    deployment may be named `mysql-dsql-cdc-stack`).
->    (CDC is the separate `cdc-stack`; see the CDC docs.)
+>    drives the `cdc-stack` deletion, ~15–25 min). If the app is already gone, follow
+>    [Remove the CDC infrastructure without the app](#remove-the-cdc-infrastructure-without-the-app)
+>    below: a `delete-stack` alone leaves the source secret and, on a PostgreSQL source, a
+>    replication slot that keeps WAL there.
 > 2. **app-stack** — `destroy` ([the guide](DEPLOYMENT.md#teardown)), or by hand `deploy/teardown.sh` (below).
 > 3. **build-stack** — only if you used Option B (CodeBuild) (below).
 > 4. **Plugin bucket (if present)** — the app creates its managed bucket itself, so no
@@ -673,6 +678,12 @@ account yet*, accept the agreement as above and verify again.
 >    self-signed **test certificate** in ACM (its ARN is in what `destroy` printed; ACM refuses
 >    while a load balancer still uses it):
 >    `aws acm delete-certificate --certificate-arn "<certificate ARN>" --region "$AWS_REGION"`
+>
+>    If you deployed CDC, also check that no source secret of this migration remains
+>    (`aws secretsmanager list-secrets --filters Key=name,Values=mysql-dsql-migrator/cdc/ --query "SecretList[].Name" --region "$AWS_REGION"`)
+>    and, on a PostgreSQL source, no replication slot or publication (the queries in
+>    [step 3 below](#remove-the-cdc-infrastructure-without-the-app)). Another migration that is
+>    still in use has its own.
 
 By hand, use the helper script (deletes the stack and waits; keeps the ECR repo by
 default). It needs the stack's name, and when no stack in the Region has that name it
@@ -696,6 +707,70 @@ has `EmptyOnDelete`, so images are removed with it):
 aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region "$AWS_REGION"
 ```
 
+### Remove the CDC infrastructure without the app
+
+Use these steps only when the app that deployed the CDC infrastructure is gone. The stack does
+not own these, so deleting it leaves them behind:
+
+- **The source secret**, if you typed the source password in. It holds the source's user name and
+  password.
+- **On a PostgreSQL source, a replication slot and a publication.** Until you drop the slot, the
+  source keeps WAL for it, which can fill the source's storage.
+
+**To remove the stack and what it leaves behind**
+
+1. Read the stack's settings and note them. Set `CDC_STACK` to your stack's name: the default is
+   `dsql-cdc-stack`, and an older stack can be named `mysql-dsql-cdc-stack`.
+
+   ```bash
+   export AWS_REGION=us-east-1
+   export CDC_STACK=dsql-cdc-stack
+   aws cloudformation describe-stacks --stack-name "$CDC_STACK" --region "$AWS_REGION" --output text \
+     --query "Stacks[0].Parameters[?contains(['EngineType','SourceDbHostname','PgDatabaseName','PgSlotName','PgPublicationName','SourceSecretName'], ParameterKey)].[ParameterKey,ParameterValue]"
+   ```
+
+   If the stack does not exist, check the name and the Region. If you already deleted it, continue
+   with step 3.
+2. Delete the stack and wait until it is gone. PostgreSQL does not drop a slot while a connector
+   still reads it.
+
+   ```bash
+   aws cloudformation delete-stack --stack-name "$CDC_STACK" --region "$AWS_REGION" \
+     && aws cloudformation wait stack-delete-complete --stack-name "$CDC_STACK" --region "$AWS_REGION"
+   ```
+
+   If the delete fails, the stack's events in the CloudFormation console say why. Then run the
+   command again.
+3. **PostgreSQL source only:** drop the slot and the publication. Connect to the database in
+   `PgDatabaseName` as the user the migration used, and list them:
+
+   ```sql
+   SELECT slot_name, active FROM pg_replication_slots WHERE slot_name LIKE 'dsqlmig%';
+   SELECT pubname FROM pg_publication WHERE pubname LIKE 'dsqlmig_pub%';
+   ```
+
+   Then drop the two that `PgSlotName` and `PgPublicationName` name:
+
+   ```sql
+   SELECT pg_drop_replication_slot('<slot name>');
+   DROP PUBLICATION IF EXISTS "<publication name>";
+   ```
+
+   Each CDC stack has its own slot and publication, so leave the others: another migration may use
+   them. If you did not note the names, look for your stack's name in them. For `dsql-cdc-stack`
+   they start with `dsqlmig_dsql_cdc_stack_` and `dsqlmig_pub_dsql_cdc_stack_`.
+4. Delete the source secret last, because it holds the credentials that step 3 needs. Do this only if
+   `SourceSecretName` is `mysql-dsql-migrator/cdc/<CDC stack name>/source`. Any other secret is your
+   own, so keep it.
+
+   ```bash
+   aws secretsmanager delete-secret --secret-id "mysql-dsql-migrator/cdc/$CDC_STACK/source" \
+     --recovery-window-in-days 7 --region "$AWS_REGION"
+   ```
+
+   You can restore the secret for 7 days. If the tool made no secret, the command says that it
+   cannot find it.
+
 ## Single EC2 host
 
 ### Parameters and deploying by hand
@@ -711,12 +786,12 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 | `SourceDbSecurityGroupId` / `SourceDbCidr` | one required | `""` | Opens host egress to the source DB (SG preferred over a raw CIDR). |
 | `SourceMode` | no | `git` | `git` (clone `SourceRepoUrl@SourceRepoRef` over public HTTPS) or `s3` (tarball from `SourceS3Uri`). |
 | `SourceS3Uri` | if `s3` | `""` | `s3://…/source.tar.gz` of the repo root — the temporary "run my local copy" path. The bucket must be this account's: the host's download asserts it. `SourceMode=s3` adds to the host role a grant of `s3:GetObject` on this one object. |
-| `MskEgressCidr` | no | `0.0.0.0/0` | CIDR the host may reach MSK on 9098 for the in-process seed; narrow to the connector subnet CIDR for least privilege. |
+| `MskEgressCidr` | no | `0.0.0.0/0` | CIDR the host may reach MSK on 9098 for the in-process seed. Leave the default, or narrow it to a range that covers every subnet of the CDC infrastructure, such as the CIDR of its VPC. With a narrower range, such as the host's own subnet, Start CDC can fail. |
 | `InstanceType` | no | `t3.large` | Control-plane host size. |
-| `StateVolumeSizeGiB` | no | `20` | Retained EBS state volume; size up for a large-table Full Load's local CSV spillover. |
+| `StateVolumeSizeGiB` | no | `20` | Retained EBS volume for the saved sessions, job state and activity log. It does not hold table data, so the default is enough whatever the size of the tables. |
 | `SourceSecretArn` | no | `""` | Only to reuse an existing source-creds secret (else enter username/password in the UI). |
 | `EnableActivityLogCloudWatch` | no | `false` | `true`: the app mirrors each activity-log event to stdout as a JSON line, which journald captures on this host (`journalctl -u dsql-migrator`), not CloudWatch. **Settings → Activity log** (*Mirror to the system journal*) also switches it at runtime; a restart returns it to the value in `/etc/dsql-migrator.env` (see [What an update changes](#what-an-update-changes-on-the-host)). |
-| `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | no | off / `global.anthropic.claude-sonnet-5` | Opt-in Bedrock AI assist (on EC2 the IAM scope is derived from the model). |
+| `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | no | off / `global.anthropic.claude-sonnet-5` | Opt-in Bedrock AI assist. The host may call any Anthropic model in any Region; `BedrockModelArns` narrows that. |
 | `KeyName` | no | `""` | Optional SSH key; SSM is the primary access path, so usually left empty (the host has no inbound rule at all). |
 
 > [!WARNING]
@@ -751,11 +826,6 @@ export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
 # -----------------------------------------------------------------------------
 
-# The host subnet's CIDR — scopes the host's egress to MSK (MskEgressCidr below) and,
-# for CDC, admits the host on 9098 (see "Admit the host to MSK"):
-export HOST_SUBNET_CIDR=$(aws ec2 describe-subnets --subnet-ids "$HOST_SUBNET_ID" \
-  --region "$AWS_REGION" --query 'Subnets[0].CidrBlock' --output text)
-
 # This template exceeds the 51,200-byte CloudFormation inline-upload limit, so the CLI
 # needs an S3 bucket to stage it. Create one once, or reuse a bucket you already have
 # (set TEMPLATE_BUCKET to its name and skip "s3 mb"). The random suffix keeps another
@@ -780,8 +850,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     VpcId="$VPC_ID" \
     HostSubnetId="$HOST_SUBNET_ID" \
     DsqlClusterArn="$DSQL_CLUSTER_ARN" \
-    SourceDbSecurityGroupId="$SOURCE_DB_SG" \
-    MskEgressCidr="$HOST_SUBNET_CIDR"
+    SourceDbSecurityGroupId="$SOURCE_DB_SG"
     # Default SourceMode=git clones the public repo (no credentials). If the host
     # cannot reach it, add:  SourceMode=s3 SourceS3Uri=s3://$TEMPLATE_BUCKET/dsql-src.tar.gz
     # (the host downloads it only from a bucket this account owns)
@@ -1077,17 +1146,28 @@ Full background on the tuning knobs: manual
 
 ## Security notes
 
-- **Least privilege**: the task role grants only `dsql:DbConnect` +
-  `dsql:DbConnectAdmin` (scoped to the cluster; the app connects as the DSQL
-  `admin` role by default), the read-only `dsql:GetCluster` +
-  `dsql:ListTagsForResource` (scoped to the cluster; used only to show the
-  cluster's `Name` tag on the overview diagram), and
-  `secretsmanager:GetSecretValue` (scoped to the
-  source secret); `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream` are
-  added only when AI assist is enabled and are scoped to Anthropic models (or to
-  `BedrockModelArns` when set). A separate execution role handles
-  ECR pull + logs and reads only the auto-generated session-cookie secret
-  (scoped `secretsmanager:GetSecretValue`) to inject it at container start.
+- **Least privilege**: the app runs with the task role, which grants the following.
+  - **Aurora DSQL:** `dsql:DbConnect` + `dsql:DbConnectAdmin` (the app connects as the DSQL
+    `admin` role by default), and the read-only `dsql:GetCluster` + `dsql:ListTagsForResource`.
+    All are scoped to your cluster.
+  - **The source secret:** `secretsmanager:GetSecretValue` on `SourceSecretArn`, only when you
+    set it.
+  - **AI assist:** `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream`, only when AI
+    assist is enabled. They are scoped to Anthropic models (or to `BedrockModelArns` when set).
+  - **The tool's S3 bucket:** create the bucket, and list, read, write and delete its objects.
+    The app keeps the session and job state there, and the CDC files.
+  - **CDC, whether or not you use it:** create, read, update and delete the source secrets under
+    `mysql-dsql-migrator/cdc/`; describe the account's VPC networking, Amazon RDS databases and MSK
+    Connect connectors; read CloudWatch metrics and the connectors' logs; connect to the Amazon MSK
+    clusters of the CDC infrastructure, to create topics and to set where CDC starts; and assume
+    the CDC deploy role.
+- **The CDC deploy role** (`<stack name>-cdc-deploy`) can create, update and delete the CDC
+  infrastructure, including IAM roles and VPC networking. The stack always creates it. Only the
+  task role can assume it, and the app does so only for operations on the CDC stack. Most of its
+  permissions are limited to resources named `dsql-cdc-*` or `mysql-dsql-cdc-*`. The main
+  exceptions are EC2 networking, and creating MSK Connect connectors and plugins.
+- **The execution role** is separate. It pulls the image, writes the logs, and reads only the
+  auto-generated session-cookie secret, to inject it at container start.
 - **Auto-generated session-cookie secret**: the stack creates an
   `AWS::SecretsManager::Secret` (no operator input) that signs the browser
   session cookie (`DSQL_MIGRATOR_STORAGE_SECRET`), so the browser session id stays
@@ -1125,7 +1205,7 @@ Full background on the tuning knobs: manual
   bucket by that name first: the tool never uses such a bucket, and uses the `-an` bucket
   instead. If the tool has no bucket it can use (in me-south-1 or me-central-1 while
   another account holds the earlier name, or elsewhere when this identity may not create
-  the `-an` bucket — an app stack template older than this version grants only the earlier
+  the `-an` bucket — an app stack template older than v0.1.589 grants only the earlier
   name, and an SCP or a permissions boundary can forbid it — and the earlier name is not
   usable either), Deploy CDC infrastructure and Start CDC stop with an error that names
   the buckets it tried and what to do, and the job and session state are not saved (an
@@ -1181,8 +1261,8 @@ Full background on the tuning knobs: manual
   copy.
 - **Network**: the ALB accepts 443 only from `AllowedIngressCidr`; the task
   accepts traffic only from the ALB; task egress is scoped to the source DB
-  (`SourceDbPort`), outbound 443 (AWS endpoints), and 5432 (the Aurora DSQL
-  endpoint). Prefer an `internal` ALB.
+  (`SourceDbPort`), outbound 443 (AWS endpoints), 5432 (the Aurora DSQL
+  endpoint), and 9098 (Amazon MSK, for CDC; `MskEgressCidr`). Prefer an `internal` ALB.
 - **Credentials are never stored** in the template or image; the app reads the
   source secret at runtime and authenticates to DSQL with short-lived IAM
   tokens.

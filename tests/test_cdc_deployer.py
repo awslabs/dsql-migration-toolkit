@@ -194,9 +194,10 @@ def test_discover_rejects_unfilled_placeholder() -> None:
         _dep(client).discover_stack("mysql-dsql-cdc-stack")
 
 
-def test_discover_auto_recovers_rollback_failed() -> None:
+def test_discover_auto_recovers_rollback_failed(monkeypatch) -> None:
     # A wedged UPDATE_ROLLBACK_FAILED stack auto-recovers: discover_stack continues
     # the rollback skipping the stuck resource, then returns the now-stable stack.
+    monkeypatch.setattr("time.sleep", lambda _s: None)
     client = _FakeClient(
         {
             # 1st read: FAILED. Recover polls status; then final read is COMPLETE.
@@ -215,6 +216,16 @@ def test_discover_auto_recovers_rollback_failed() -> None:
                         "LogicalResourceId": "MskCluster",
                         "ResourceStatus": "UPDATE_COMPLETE",
                     },
+                    # CloudFormation refuses to skip these two.
+                    {
+                        "LogicalResourceId": "ConnectorRole",
+                        "ResourceStatus": "UPDATE_FAILED",
+                        "ResourceStatusReason": "Resource update cancelled",
+                    },
+                    {
+                        "LogicalResourceId": "OldLogGroup",
+                        "ResourceStatus": "DELETE_FAILED",
+                    },
                 ]
             },
         }
@@ -227,18 +238,73 @@ def test_discover_auto_recovers_rollback_failed() -> None:
     assert cont[0][1].get("ResourcesToSkip") == ["DebeziumSourceConnector"]
 
 
-def test_discover_rollback_failed_stays_failed_when_recovery_errors() -> None:
-    # If continue_update_rollback itself errors, discovery surfaces the normal
-    # not-stable error rather than silently proceeding.
-    client = _FakeClient(
+def _wedged(raise_on: dict[str, Exception], resources: list[dict] | None = None) -> _FakeClient:
+    return _FakeClient(
         {
             "describe_stacks": _stack(status="UPDATE_ROLLBACK_FAILED"),
-            "describe_stack_resources": {"StackResources": []},
+            "describe_stack_resources": {"StackResources": resources or []},
         },
-        raise_on={"continue_update_rollback": RuntimeError("no can do")},
+        raise_on=raise_on,
     )
-    with pytest.raises(CdcDeployError):
+
+
+def test_discover_rollback_failed_stays_failed_when_recovery_errors(caplog) -> None:
+    # An app stack created from an earlier template does not grant the call. Nothing runs, so
+    # "wait" never helped: the message gives the command that puts the stack right.
+    client = _wedged(
+        {"continue_update_rollback": RuntimeError("AccessDenied: not authorized\nmore")},
+        [{"LogicalResourceId": "DsqlSinkConnector", "ResourceStatus": "UPDATE_FAILED"}],
+    )
+    with pytest.raises(CdcDeployError) as caught:
         _dep(client).discover_stack("mysql-dsql-cdc-stack")
+    message = str(caught.value)
+    assert "stuck in 'UPDATE_ROLLBACK_FAILED'. Its last update failed and was not undone." in message
+    assert "Resources tab" not in message  # the names are in the command
+    assert "Wait for the current operation" not in message
+    assert "could not: AccessDenied: not authorized. " in message and "more" not in message
+    assert message.endswith(
+        "aws cloudformation continue-update-rollback --stack-name mysql-dsql-cdc-stack "
+        "--region us-east-1 --resources-to-skip DsqlSinkConnector"
+    )
+    assert "AccessDenied" in caplog.text
+
+
+def test_discover_waits_before_it_reads_a_continued_rollback(monkeypatch) -> None:
+    # Right after the call the stack can still show its old status, which is not the outcome.
+    client = _wedged({})
+    monkeypatch.setattr("time.sleep", lambda _s: client._responses.update(
+        describe_stacks=_stack(status="UPDATE_ROLLBACK_COMPLETE")))
+    assert _dep(client).discover_stack("s").stack_status == "UPDATE_ROLLBACK_COMPLETE"
+
+
+def test_discover_rollback_failed_again_names_what_to_skip(monkeypatch) -> None:
+    # The continued rollback failed too, and the resources cannot be read.
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    client = _wedged({"describe_stack_resources": RuntimeError("no")})
+    with pytest.raises(CdcDeployError, match="--resources-to-skip <the resources that are"):
+        _dep(client).discover_stack("s")
+
+
+def test_discover_says_wait_while_a_continued_rollback_still_runs(monkeypatch) -> None:
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    client = _FakeClient({"describe_stacks": [
+        _stack(status="UPDATE_ROLLBACK_FAILED"), _stack(status="UPDATE_ROLLBACK_IN_PROGRESS")]})
+    with pytest.raises(CdcDeployError, match="Wait for the current operation to finish"):
+        _dep(client).discover_stack("s")
+
+
+@pytest.mark.parametrize(
+    ("status", "text"),
+    [
+        ("UPDATE_FAILED", "aws cloudformation rollback-stack --stack-name s"),
+        ("ROLLBACK_COMPLETE", "Use Delete CDC infrastructure, then deploy it again."),
+        ("DELETE_FAILED", "Use Delete CDC infrastructure, then deploy it again."),
+    ],
+)
+def test_discover_of_a_settled_stack_never_says_wait(status: str, text: str) -> None:
+    with pytest.raises(CdcDeployError) as caught:
+        _dep(_FakeClient({"describe_stacks": _stack(status=status)})).discover_stack("s")
+    assert text in str(caught.value) and "Wait for" not in str(caught.value)
 
 
 # ---------------------------------------------------------------------------

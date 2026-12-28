@@ -68,6 +68,9 @@ The source stays read-only, with these exceptions:
 
 - **PostgreSQL:** the tool creates a logical replication slot, and a publication for
   exactly the migrated tables. It drops both when you delete the CDC infrastructure.
+- **PostgreSQL, in some cases:** the tool sets `REPLICA IDENTITY FULL` on a re-keyed table, and
+  updates its own publication, for example to add a table that you select after the Full Load.
+  The `REPLICA IDENTITY` stays after you delete the CDC infrastructure.
 - **MySQL without `gtid_mode=ON`:** a Full load + CDC run issues one `FLUSH BINARY LOGS`
   right after it records the start point
   ([§3.5](03-full-load.md#35-the-watermark--the-bridge-to-cdc)).

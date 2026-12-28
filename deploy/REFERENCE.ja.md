@@ -398,7 +398,7 @@ Fargate では CPU とメモリを**独立に選べません**: CPU 値ごとに
 
 ```bash
 aws elbv2 describe-load-balancers \
-  --names "$(aws cloudformation describe-stack-resource \
+  --load-balancer-arns "$(aws cloudformation describe-stack-resource \
     --stack-name dsql-migration-toolkit --logical-resource-id LoadBalancer \
     --query 'StackResourceDetail.PhysicalResourceId' --output text)" \
   --query 'LoadBalancers[0].[DNSName,CanonicalHostedZoneId]' --output text
@@ -519,6 +519,11 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > Serverless クラスターを作成する代わりに、ツールが CDC インフラのデプロイを事前に
 > **拒否**します（メッセージに対処方法を含みます）。`MskEgressCidr` にはデフォルトが
 > あるため、新たな入力は不要です。MySQL はいずれの場合も影響を受けません。
+>
+> **新しいバージョンにするたびに、イメージだけでなくテンプレートも更新してください。** イメージだけを変えると
+> 以前のテンプレートが残り、権限と ECS の設定も以前のままです。たとえば、起動できないタスクを ECS があきらめて
+> 前のバージョンに戻すこと、`UPDATE_ROLLBACK_FAILED` で止まった CDC スタックのロールバックをアプリが
+> 完了させることは、現在のテンプレートでのみ動作します。この変更で、データを持つリソースは置き換えられません。
 
 > [!WARNING]
 > コントロールプレーンは**単一タスク**として実行されるため、置き換え中は短い中断が
@@ -550,17 +555,17 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > より後のバージョンは、知らないフィールドだけが異なるセッションを破棄せず、その
 > フィールドを除いて復元します。
 >
-> **このバージョンより古いイメージには `-an` バケットが見えません。** 管理バケットが
+> **v0.1.589 より古いイメージには `-an` バケットが見えません。** 管理バケットが
 > `mysql-dsql-migrator-plugins-<account>-<region>-an` の ECS Fargate デプロイ（デプロイが使用する
 > バケットはアクティビティログの *S3 bucket in use* エントリが示します）では、古い
 > イメージは以前の名前 `mysql-dsql-migrator-plugins-<account>-<region>` だけを使い、
 > そのバケットを作成します: 再接続するすべてのブラウザが新しく開始し、中断された
 > Full Load の記録が見つからないため再開できず、古いイメージが保存したものは以前の
-> バケットに残りますが、このバージョンは `-an` バケットがあれば以前のバケットを読まない
+> バケットに残りますが、v0.1.589 以降は `-an` バケットがあれば以前のバケットを読まない
 > ため、再びロールフォワードした後には見えません。単一の EC2 ホストでは、古い
-> バージョンの Start CDC が以前のバケットがないため止まり、CDC インフラを削除して
+> イメージの Start CDC が以前のバケットがないため止まり、CDC インフラを削除して
 > 再デプロイするよう案内します: そうしないでください。CDC インフラを削除すると、
-> ストリームが到達した位置が失われます。代わりにこのバージョン以降を実行してください。
+> ストリームが到達した位置が失われます。代わりに v0.1.589 以降を実行してください。
 
 ## AI アシスト変換の有効化 (オプション)
 
@@ -642,11 +647,10 @@ yet* で拒否された場合は、上記のとおり契約を承諾してから
 > 1. **最初に cdc-stack（一度でも CDC をデプロイした場合）** — これはコストのかかるもの
 >    です（Amazon MSK / MSK Connect / NAT）。**アプリがまだ起動している間に** UI から
 >    削除します: **Start over（右上） → 「Delete all CDC infrastructure」**（アプリが
->    `cdc-stack` の削除を実行、~15〜25 分）。アプリがすでにない場合は手動で削除します:
->    `aws cloudformation delete-stack --stack-name dsql-cdc-stack --region "$AWS_REGION"`
->    （実際の cdc-stack 名を使用してください — デフォルトは `dsql-cdc-stack` で、レガシーの
->    デプロイでは `mysql-dsql-cdc-stack` の場合があります）。
->    （CDC は別の `cdc-stack` です。CDC のドキュメントを参照。）
+>    `cdc-stack` の削除を実行、~15〜25 分）。アプリがすでにない場合は、下の
+>    [アプリなしで CDC インフラを削除する](#アプリなしで-cdc-インフラを削除する) に従ってください。
+>    `delete-stack` だけでは、ソースシークレットが残ります。PostgreSQL ソースでは、WAL を保持し続ける
+>    レプリケーションスロットも残ります。
 > 2. **app-stack** — `destroy`（[ガイド](DEPLOYMENT.ja.md#teardown)）、手動の場合は `deploy/teardown.sh`（下記）。
 > 3. **build-stack** — Option B（CodeBuild）を使用した場合のみ（下記）。
 > 4. **プラグインバケット（ある場合）** — アプリが管理バケットを自ら作成するため、どのスタックも
@@ -671,6 +675,12 @@ yet* で拒否された場合は、上記のとおり契約を承諾してから
 >    ACM の自己署名の**テスト証明書**（ARN は `destroy` の出力にあります。ロードバランサーがまだ使用している間、
 >    ACM は削除を拒否します）:
 >    `aws acm delete-certificate --certificate-arn "<証明書 ARN>" --region "$AWS_REGION"`
+>
+>    CDC をデプロイした場合は、この移行のソースシークレットが残っていないことも確認してください
+>    （`aws secretsmanager list-secrets --filters Key=name,Values=mysql-dsql-migrator/cdc/ --query "SecretList[].Name" --region "$AWS_REGION"`）。
+>    PostgreSQL ソースでは、レプリケーションスロットと publication も残っていないことを確認します
+>    （[下の手順 3](#アプリなしで-cdc-インフラを削除する) のクエリ）。まだ使用中の別の移行には、その移行の
+>    ものがあります。
 
 手動の場合は、ヘルパースクリプトを使用します（スタックを削除して待機します。デフォルトでは ECR
 リポジトリを保持します）。スタック名の指定が必要で、リージョンにその名前のスタックがなければ
@@ -694,6 +704,69 @@ DELETE_ECR=true deploy/teardown.sh dsql-migration-toolkit
 aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region "$AWS_REGION"
 ```
 
+### アプリなしで CDC インフラを削除する
+
+この手順は、CDC インフラをデプロイしたアプリがすでにない場合にだけ使ってください。次のものはスタックが
+所有していないため、スタックを削除しても残ります。
+
+- **ソースシークレット**: ソースのパスワードを直接入力した場合にあります。ソースのユーザー名とパスワードが
+  入っています。
+- **PostgreSQL ソースのレプリケーションスロットと publication**: スロットを削除するまで、ソースはそのスロット
+  のために WAL を保持し続けます。ソースのストレージがいっぱいになることがあります。
+
+**スタックと、スタックが残すものを削除するには**
+
+1. スタックの設定を読み取り、控えておきます。`CDC_STACK` には実際のスタック名を設定してください。デフォルトは
+   `dsql-cdc-stack` で、古いスタックの名前は `mysql-dsql-cdc-stack` のことがあります。
+
+   ```bash
+   export AWS_REGION=us-east-1
+   export CDC_STACK=dsql-cdc-stack
+   aws cloudformation describe-stacks --stack-name "$CDC_STACK" --region "$AWS_REGION" --output text \
+     --query "Stacks[0].Parameters[?contains(['EngineType','SourceDbHostname','PgDatabaseName','PgSlotName','PgPublicationName','SourceSecretName'], ParameterKey)].[ParameterKey,ParameterValue]"
+   ```
+
+   スタックが存在しないと表示された場合は、名前とリージョンを確認してください。すでに削除した場合は、手順 3 に
+   進みます。
+2. スタックを削除し、なくなるまで待ちます。コネクタがまだ読み取っているスロットは、PostgreSQL が削除しません。
+
+   ```bash
+   aws cloudformation delete-stack --stack-name "$CDC_STACK" --region "$AWS_REGION" \
+     && aws cloudformation wait stack-delete-complete --stack-name "$CDC_STACK" --region "$AWS_REGION"
+   ```
+
+   削除に失敗した場合は、CloudFormation コンソールでスタックのイベントを見て原因を確認します。その後、コマンドを
+   もう一度実行してください。
+3. **PostgreSQL ソースのみ:** スロットと publication を削除します。移行に使ったユーザーで `PgDatabaseName` の
+   データベースに接続し、一覧を確認します。
+
+   ```sql
+   SELECT slot_name, active FROM pg_replication_slots WHERE slot_name LIKE 'dsqlmig%';
+   SELECT pubname FROM pg_publication WHERE pubname LIKE 'dsqlmig_pub%';
+   ```
+
+   次に、`PgSlotName` と `PgPublicationName` に表示された 2 つを削除します。
+
+   ```sql
+   SELECT pg_drop_replication_slot('<スロット名>');
+   DROP PUBLICATION IF EXISTS "<publication 名>";
+   ```
+
+   スロットと publication は CDC スタックごとにあります。ほかのものは別の移行が使っている可能性があるため、
+   残してください。名前を控えていない場合は、スタック名を含むものを探します。`dsql-cdc-stack` の場合は、
+   `dsqlmig_dsql_cdc_stack_` と `dsqlmig_pub_dsql_cdc_stack_` で始まります。
+4. 最後にソースシークレットを削除します。手順 3 に必要な認証情報が入っているためです。`SourceSecretName` が
+   `mysql-dsql-migrator/cdc/<CDC スタック名>/source` の場合にだけ削除してください。それ以外の名前はご自身の
+   シークレットなので、残してください。
+
+   ```bash
+   aws secretsmanager delete-secret --secret-id "mysql-dsql-migrator/cdc/$CDC_STACK/source" \
+     --recovery-window-in-days 7 --region "$AWS_REGION"
+   ```
+
+   7 日間はシークレットを復元できます。ツールが作成したシークレットがない場合は、見つからないというエラーに
+   なります。
+
 ## 単一 EC2 ホスト
 
 ### パラメータと手動デプロイ
@@ -709,12 +782,12 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 | `SourceDbSecurityGroupId` / `SourceDbCidr` | いずれか必須 | `""` | ソース DB へのホスト egress を開放（生の CIDR より SG を推奨）。 |
 | `SourceMode` | いいえ | `git` | `git`（公開 HTTPS で `SourceRepoUrl@SourceRepoRef` をクローン）または `s3`（`SourceS3Uri` の tarball）。 |
 | `SourceS3Uri` | `s3` の場合必須 | `""` | リポジトリルートの `s3://…/source.tar.gz` — 一時的な「ローカルコピーを実行」パス。バケットはこのアカウントのものである必要があります: ホストのダウンロードがそれを確認します。`SourceMode=s3` は、このオブジェクト 1 つに対する `s3:GetObject` の許可をホストロールに追加します。 |
-| `MskEgressCidr` | いいえ | `0.0.0.0/0` | インプロセスシードのためにホストが MSK 9098 に到達する CIDR。最小権限のためコネクタサブネット CIDR に絞る。 |
+| `MskEgressCidr` | いいえ | `0.0.0.0/0` | インプロセスシードのためにホストが MSK 9098 に到達する CIDR。デフォルトのままにするか、CDC インフラのすべてのサブネットを含む範囲（その VPC の CIDR など）に絞ります。ホスト自身のサブネットのようにそれより狭い範囲では、Start CDC が失敗することがあります。 |
 | `InstanceType` | いいえ | `t3.large` | コントロールプレーンホストのサイズ。 |
-| `StateVolumeSizeGiB` | いいえ | `20` | 保持型 EBS 状態ボリューム。大きなテーブルの Full Load でローカル CSV がスピルする場合は大きく。 |
+| `StateVolumeSizeGiB` | いいえ | `20` | 保存されたセッション、ジョブの状態、アクティビティログを置く保持型 EBS ボリューム。テーブルのデータは保存しないため、テーブルの大きさに関係なくデフォルト値で十分です。 |
 | `SourceSecretArn` | いいえ | `""` | 既存のソース資格情報シークレットを再利用する場合のみ（それ以外は UI でユーザー名/パスワードを入力）。 |
 | `EnableActivityLogCloudWatch` | いいえ | `false` | `true` にすると、アプリはアクティビティログのイベントごとに JSON 1 行を stdout にも出力し、このホストでは CloudWatch ではなく journald がそれを記録します（`journalctl -u dsql-migrator`）。**Settings → Activity log**（*Mirror to the system journal*）から実行時にも切り替えられ、再起動すると `/etc/dsql-migrator.env` にある値に戻ります（[更新がホストで変えるもの](#更新がホストで変えるもの) を参照）。 |
-| `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | いいえ | off / `global.anthropic.claude-sonnet-5` | opt-in の Bedrock AI アシスト（EC2 では IAM スコープをモデルから導出）。 |
+| `EnableAiAssist` / `BedrockModelId` / `BedrockRegion` | いいえ | off / `global.anthropic.claude-sonnet-5` | opt-in の Bedrock AI アシスト。ホストはすべてのリージョンのすべての Anthropic モデルを呼び出せます。`BedrockModelArns` で絞れます。 |
 | `KeyName` | いいえ | `""` | オプションの SSH キー。SSM が主要なアクセス経路なので通常は空（ホストにはインバウンドルールが一切なし）。 |
 
 > [!WARNING]
@@ -748,11 +821,6 @@ export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
 # -----------------------------------------------------------------------------
 
-# ホストサブネットの CIDR — ホストの MSK への egress 範囲（下記 MskEgressCidr）と、
-# CDC の場合はホストを 9098 で許可するのに使用（「ホストを MSK 9098 に許可」を参照）:
-export HOST_SUBNET_CIDR=$(aws ec2 describe-subnets --subnet-ids "$HOST_SUBNET_ID" \
-  --region "$AWS_REGION" --query 'Subnets[0].CidrBlock' --output text)
-
 # このテンプレートは CloudFormation のインラインアップロード上限(51,200 バイト)を超えて
 # いるため、CLI がステージング用の S3 バケットを必要とします。一度だけ作成するか、既存の
 # バケットがあれば再利用してください（TEMPLATE_BUCKET をその名前にし、"s3 mb" は飛ばします）。
@@ -777,8 +845,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     VpcId="$VPC_ID" \
     HostSubnetId="$HOST_SUBNET_ID" \
     DsqlClusterArn="$DSQL_CLUSTER_ARN" \
-    SourceDbSecurityGroupId="$SOURCE_DB_SG" \
-    MskEgressCidr="$HOST_SUBNET_CIDR"
+    SourceDbSecurityGroupId="$SOURCE_DB_SG"
     # デフォルトの SourceMode=git は公開リポジトリをクローンします（認証情報不要）。ホストが
     # リポジトリに到達できない場合は追加:  SourceMode=s3 SourceS3Uri=s3://$TEMPLATE_BUCKET/dsql-src.tar.gz
     # （ホストはこのアカウントが所有するバケットからのみダウンロードします）
@@ -1069,15 +1136,28 @@ AI アシストは既定でオフです。UI からオンにできます。UI �
 
 ## セキュリティに関する注記
 
-- **最小権限**: タスクロールは、`dsql:DbConnect` + `dsql:DbConnectAdmin`（クラスターに
-  スコープ限定。アプリはデフォルトで DSQL の `admin` ロールとして接続します）、読み取り
-  専用の `dsql:GetCluster` + `dsql:ListTagsForResource`（クラスターにスコープ限定。
-  概要図にクラスターの `Name` タグを表示するためだけに使用）、および
-  `secretsmanager:GetSecretValue`（ソースシークレットにスコープ限定）のみを付与します。
-  `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream` は AI アシストを有効化した場合にのみ
-  追加され、Anthropic モデル(設定した場合は `BedrockModelArns`)にスコープ限定されます。別の実行ロールが ECR の pull + ログを処理し、自動生成の
-  セッションクッキーシークレットのみを読み取って（`secretsmanager:GetSecretValue` に
-  スコープ限定）、コンテナ起動時に注入します。
+- **最小権限**: アプリはタスクロールで動作します。このロールの権限は次のとおりです。
+  - **Aurora DSQL:** `dsql:DbConnect` + `dsql:DbConnectAdmin`（アプリはデフォルトで DSQL の
+    `admin` ロールとして接続します）と、読み取り専用の `dsql:GetCluster` +
+    `dsql:ListTagsForResource`。すべて対象のクラスターにスコープ限定されます。
+  - **ソースシークレット:** `SourceSecretArn` に対する `secretsmanager:GetSecretValue`。この
+    パラメータを設定した場合にのみ付与します。
+  - **AI アシスト:** `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream`。AI アシストを
+    有効化した場合にのみ付与し、Anthropic モデル（設定した場合は `BedrockModelArns`）に
+    スコープ限定されます。
+  - **ツールの S3 バケット:** バケットの作成と、オブジェクトの一覧表示、読み取り、書き込み、削除。
+    アプリは、セッションとジョブの状態、および CDC のファイルをここに置きます。
+  - **CDC（使用しない場合も付与）:** `mysql-dsql-migrator/cdc/` 配下のソースシークレットの作成、
+    読み取り、更新、削除。アカウントの VPC ネットワーク、Amazon RDS データベース、MSK Connect
+    コネクタの参照。CloudWatch メトリクスとコネクタのログの読み取り。CDC インフラの Amazon MSK
+    クラスターへの接続（トピックの作成と、CDC の開始位置の設定のため）。CDC デプロイロールの引き受け。
+- **CDC デプロイロール**（`<スタック名>-cdc-deploy`）は、IAM ロールと VPC ネットワークを含む CDC
+  インフラを作成、更新、削除できます。スタックは常にこのロールを作成します。引き受けられるのは
+  タスクロールだけで、アプリが引き受けるのは CDC スタックの操作のときだけです。権限のほとんどは、名前が
+  `dsql-cdc-*` または `mysql-dsql-cdc-*` のリソースに限定されます。主な例外は、EC2 ネットワークの
+  権限と、MSK Connect のコネクタとプラグインを作成する権限です。
+- **実行ロール** は別のロールです。イメージを取得し、ログを書き込みます。読み取るのは、コンテナの起動時に
+  注入する自動生成のセッションクッキーシークレットだけです。
 - **自動生成のセッションクッキーシークレット**: スタックは、ブラウザセッションクッキー
   （`DSQL_MIGRATOR_STORAGE_SECRET`）に署名する `AWS::SecretsManager::Secret`（運用者の
   入力なし）を作成します。これにより再起動をまたいでブラウザセッション id が安定して保たれ
@@ -1109,8 +1189,8 @@ AI アシストは既定でオフです。UI からオンにできます。UI �
   ロールを拒否します。以前の名前はアカウント ID とリージョンから決まるため、別の AWS アカウントがその
   名前のバケットを先に作成できます: ツールはそのようなバケットを決して使用せず、代わりに `-an` バケットを
   使用します。ツールが使用できるバケットがない場合（me-south-1 または me-central-1 で別のアカウントが
-  以前の名前を持っている間、またはそれ以外のリージョンでこの ID が `-an` バケットを作成できず — この
-  バージョンより古いアプリスタックのテンプレートは以前の名前だけを許可し、SCP やアクセス許可の境界が
+  以前の名前を持っている間、またはそれ以外のリージョンでこの ID が `-an` バケットを作成できず —
+  v0.1.589 より古いアプリスタックのテンプレートは以前の名前だけを許可し、SCP やアクセス許可の境界が
   禁止することもあります — 以前の名前も使用できない場合）、Deploy CDC infrastructure と Start CDC は
   試したバケットの名前と対処方法を示すエラーで止まり、ジョブとセッションの状態は保存されません（アプリの
   すべての画面の上に、それらのバケット名を示すエラー通知が表示され、アクティビティログに記録されます）。その記録（オーバーレイ台帳、マニュアル §13.6）がないと、
@@ -1162,8 +1242,9 @@ AI アシストは既定でオフです。UI からオンにできます。UI �
   6 を参照）を有効化してください。
 - **ネットワーク**: ALB は `AllowedIngressCidr` からのみ 443 を受け付けます。タスクは
   ALB からのトラフィックのみを受け付けます。タスクの egress は、ソース DB
-  （`SourceDbPort`）、アウトバウンド 443（AWS エンドポイント）、および 5432
-  （Aurora DSQL エンドポイント）にスコープ限定されます。`internal` ALB を推奨します。
+  （`SourceDbPort`）、アウトバウンド 443（AWS エンドポイント）、5432（Aurora DSQL
+  エンドポイント）、および 9098（CDC 用の Amazon MSK。`MskEgressCidr`）にスコープ限定されます。
+  `internal` ALB を推奨します。
 - **認証情報は決して保存されません** — テンプレートやイメージに保存されません。アプリは
   ランタイムでソースシークレットを読み取り、短命な IAM トークンで DSQL に認証します。
 - **コンテナイメージの CVE (perl)。** アプリイメージの ECR スキャンは、ベースイメージの
