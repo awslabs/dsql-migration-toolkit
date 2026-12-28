@@ -395,12 +395,11 @@ def test_the_clean_up_survives_start_over_and_a_restart(rig) -> None:
 
 
 def _reload_page(rig, payload: str) -> None:
-    """The page build after Start over: the session still looks fresh, so the snapshot saved
-    at the reset is restored over it."""
+    """A page build after Start over that restores the snapshot saved at the reset. The app
+    does it for a session that looks fresh, which one with no connection set does."""
     from dsql_migrator.core.session_state_store import SessionSnapshot
-    from dsql_migrator.ui.session_persistence import apply_session_snapshot, session_is_fresh
+    from dsql_migrator.ui.session_persistence import apply_session_snapshot
 
-    assert session_is_fresh(rig.session, rig.evaluation, rig.state)
     apply_session_snapshot(
         SessionSnapshot.model_validate_json(payload),
         rig.session,

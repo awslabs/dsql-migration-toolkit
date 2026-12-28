@@ -1563,9 +1563,9 @@ class DataMigrationState:
     def restore_cdc_cleanup(self, records: "dict[str, dict]") -> None:
         """Take a snapshot's clean-up records, once, in a process that has none of its own.
 
-        A session looks fresh after Start over, so every page build then restores its
-        snapshot. The records in it are copies from the reset: the running delete updates
-        the ones it was given, and a copy put in their place would stay open for ever.
+        After Start over, a session with no connection set looks fresh, so every page build
+        restores its snapshot. The records in it are copies from the reset: the running delete
+        updates the ones it was given, and a copy put in their place would stay open for ever.
         """
         with self._lock:
             if self._cdc_cleanup_tracked:
