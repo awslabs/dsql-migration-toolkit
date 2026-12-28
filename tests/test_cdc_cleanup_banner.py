@@ -950,6 +950,7 @@ def test_only_the_clean_stacks_of_a_multi_stack_delete_are_reported_deleted(rig)
 
 
 THIRD = "dsql-cdc-as1-third"
+OTHER_PARAMS = {"EngineType": "mysql", "SourceSecretName": "prod/other"}  # the user's secret
 EXISTS = SimpleNamespace(stack_status="DELETE_FAILED")
 
 
@@ -970,7 +971,7 @@ def test_a_stack_that_failed_to_delete_before_the_first_one_finished_is_not_repo
 ) -> None:
     first, second = _delete_stacks(rig, OTHER)
     rig.deployer.stack = EXISTS
-    rig.run(second, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
+    rig.run(second, ("captured", OTHER_PARAMS), fails="DELETE_FAILED")
     assert rig.hooks.cdc_teardown_banner()["stack"] == STACK  # still running
     rig.run(first, ("slot", True))
 
@@ -989,7 +990,7 @@ def test_a_stack_that_failed_to_delete_before_the_first_one_finished_is_not_repo
 
 def test_a_failed_stack_that_the_console_deleted_counts_as_deleted(rig) -> None:
     first, second = _delete_stacks(rig, OTHER)
-    rig.run(second, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
+    rig.run(second, ("captured", OTHER_PARAMS), fails="DELETE_FAILED")
     rig.run(first, ("slot", True))
     rig.deployer.stack = None
     assert rig.hooks.cdc_teardown_banner() is None
@@ -1001,7 +1002,7 @@ def test_every_stack_that_failed_is_shown_in_turn(rig, act) -> None:
     first, second, third = _delete_stacks(rig, OTHER, THIRD)
     rig.deployer.stack = EXISTS
     for job in (second, third):
-        rig.run(job, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
+        rig.run(job, ("captured", OTHER_PARAMS), fails="DELETE_FAILED")
     rig.run(first, ("slot", True))
     assert rig.hooks.cdc_teardown_banner()["stack"] == OTHER
     getattr(rig.hooks, act)()
@@ -1015,7 +1016,7 @@ def test_every_stack_that_failed_is_shown_in_turn(rig, act) -> None:
 def test_dismissing_a_failed_stack_keeps_following_one_that_still_deletes(rig) -> None:
     first, _second = _delete_stacks(rig, OTHER)
     rig.deployer.stack = EXISTS
-    rig.run(first, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
+    rig.run(first, ("captured", OTHER_PARAMS), fails="DELETE_FAILED")
     assert rig.hooks.cdc_teardown_banner()["stack"] == STACK
     rig.hooks.cdc_teardown_dismiss()
     info = rig.hooks.cdc_teardown_banner()
@@ -1035,10 +1036,41 @@ def test_a_stack_whose_job_record_is_lost_is_not_reported_deleted_while_it_exist
     assert _done_stacks(rig) == []
 
 
+@pytest.mark.parametrize("own_secret", [False, True])
+def test_start_over_deletes_the_secret_of_every_stack(rig, own_secret) -> None:
+    if own_secret:  # the session's source uses a secret of the user's
+        rig.session.set_source_secret_id("prod/source")
+    rig.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
+    rig.hooks.cdc_teardown_on_reset("delete")
+    first, second = rig.jm.works
+    rig.deployer.stack = EXISTS
+    rig.run(first, ("slot", True), ("secret", True))
+    rig.run(second, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
+    assert rig.hooks.cdc_teardown_banner()["stack"] == OTHER
+    rig.hooks.cdc_teardown_retry()
+    rig.run(list(rig.jm.works)[-1])
+    assert [(run["stack_name"], run["cleanup_source_secret"]) for run in rig.runs] == [
+        (STACK, not own_secret), (OTHER, True), (OTHER, True),
+    ]
+    info = rig.hooks.cdc_teardown_banner()  # nobody has said that the second secret is gone
+    assert info["stack"] == OTHER
+    assert f"mysql-dsql-migrator/cdc/{OTHER}/source" in _text(info)
+
+
+def test_a_secret_the_app_did_not_make_is_not_named_as_left(rig) -> None:
+    job = rig.start_delete()
+    captured = {"EngineType": "mysql", "SourceSecretName": "team/orders"}
+    rig.deployer.stack = EXISTS
+    rig.run(job, ("captured", captured), fails="DELETE_FAILED")
+    rig.deployer.stack = None  # deleted in the console
+    assert rig.hooks.cdc_teardown_banner() is None
+    assert _done_stacks(rig) == [STACK]
+
+
 def test_a_retry_leaves_a_stack_that_was_deployed_again_out_of_the_notice(rig) -> None:
     first, second = _delete_stacks(rig, OTHER)
     rig.deployer.stack = EXISTS
-    rig.run(second, ("captured", {"EngineType": "mysql"}), fails="DELETE_FAILED")
+    rig.run(second, ("captured", OTHER_PARAMS), fails="DELETE_FAILED")
     rig.run(first, ("slot", True))
     assert rig.hooks.cdc_teardown_banner()["stack"] == OTHER
     rig.state.set_cdc_deploy_job_id("deploy", kind="infra")  # the session's own stack again

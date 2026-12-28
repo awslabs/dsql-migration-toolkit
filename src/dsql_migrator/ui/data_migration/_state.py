@@ -41,6 +41,7 @@ from dsql_migrator.core.models import (
     TableSelection,
 )
 from dsql_migrator.core.msk_connect_controller import LagPoint
+from dsql_migrator.core.secrets import app_owns_source_secret
 
 from dsql_migrator.ui.data_migration._cdc_cleanup import (
     cleanup_is_open,
@@ -1600,6 +1601,8 @@ class DataMigrationState:
             if step == "captured":
                 record["captured"] = dict(value)  # type: ignore[call-overload]
                 record["slot"] = record["captured"].get("EngineType") == "postgres"
+                if not app_owns_source_secret(record["stack"], record["captured"]):
+                    record["secret"] = False
             elif step == "retained":
                 record["retained"] = list(value)  # type: ignore[call-overload]
             elif step == "submitted":

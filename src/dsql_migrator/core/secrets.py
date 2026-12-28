@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 import json
 import os
 import re
-from typing import Callable, Optional
+from typing import Callable, Mapping, Optional
 
 from dsql_migrator.config import SecretValue
 from dsql_migrator.core.aws_session import SessionFactory, build_session
@@ -303,6 +303,13 @@ def cdc_source_secret_name(stack_name: str) -> str:
     Deterministic per stack so re-deploys upsert the same secret.
     """
     return f"mysql-dsql-migrator/cdc/{stack_name}/source"
+
+
+def app_owns_source_secret(stack_name: str, parameters: Optional[Mapping]) -> bool:
+    """Whether the source secret of a cdc-stack is the one the app made for it, not one the
+    operator supplied. True when its ``parameters`` do not name a secret. Pure."""
+    name = (parameters or {}).get("SourceSecretName")
+    return not name or name == cdc_source_secret_name(stack_name)
 
 
 def extract_secret_name(secret_id: str) -> str:

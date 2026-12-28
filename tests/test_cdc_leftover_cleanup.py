@@ -194,6 +194,22 @@ def test_a_delete_reports_what_a_later_clean_up_needs(monkeypatch, secret_delete
     assert residue == []
 
 
+@pytest.mark.parametrize(
+    "secret, deleted", [(secrets.cdc_source_secret_name(STACK), True), ("team/orders", False)]
+)
+@pytest.mark.parametrize("gone", [False, True])
+def test_a_delete_removes_only_the_secret_the_app_made_for_the_stack(
+    secret_deletes, gone, secret, deleted
+) -> None:
+    params = {"EngineType": "mysql", "SourceSecretName": secret}
+    deployer = _Deployer(None if gone else CdcStackDiscovery("CREATE_COMPLETE", params, True))
+    _handle, logs, residue, steps = _run(deployer, captured=params if gone else None)
+    assert [call["stack_name"] for call in secret_deletes] == ([STACK] if deleted else [])
+    assert ("secret", True) in steps  # nothing is left either way
+    assert residue == []
+    assert any(f"'{secret}'" in line for line in logs)
+
+
 @pytest.mark.parametrize("status", ["UPDATE_IN_PROGRESS", "UPDATE_COMPLETE"])
 def test_a_delete_that_was_refused_is_not_reported_as_submitted(status) -> None:
     class _Refuses(_Deployer):

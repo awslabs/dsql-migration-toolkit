@@ -2349,7 +2349,15 @@ def run_cdc_delete(
         #    in Secrets Manager with production DB credentials. A failure here is
         #    logged, not fatal -- the infrastructure is already gone.
         driver.stage("cleanup_secret", "IN_PROGRESS")
-        if cleanup_source_secret and region and not _slot_dropped:
+        from dsql_migrator.core.secrets import app_owns_source_secret
+
+        if cleanup_source_secret and not app_owns_source_secret(stack_name, stack_params):
+            driver.log(
+                f"Left the source secret '{stack_params['SourceSecretName']}' in place: this "
+                "tool did not create it."
+            )
+            _step("secret", True)
+        elif cleanup_source_secret and region and not _slot_dropped:
             # The slot is still on the source pinning WAL, and this secret holds the only
             # stored credentials that can drop it. Deleting it here destroyed the operator's
             # own recovery path one second after telling them to go and use it -- so keep it,

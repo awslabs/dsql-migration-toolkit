@@ -820,28 +820,27 @@ def finished_teardown_stacks(
 
 
 def cdc_teardown_plan(
-    stack_names: "Sequence[str]", *, cleanup_secret: bool
+    stack_names: "Sequence[str]",
+    *,
+    cleanup_secret: bool,
+    without_secret: Optional[str] = None,
 ) -> "list[tuple[str, bool]]":
     """Per-stack teardown plan: ``[(stack_name, cleanup_secret), ...]``.
 
     One entry per stack the offer covered -- tearing down only the first would contradict
     the dialog, which now LISTS the stacks by name for the operator to confirm.
 
-    ``cleanup_secret`` is applied to the FIRST stack only. The tool-managed source
-    credentials secret is shared across stacks (it is created out-of-band, so
-    CloudFormation cannot own it); scheduling its deletion once per stack would retry a
-    delete on an already-scheduled secret for every extra stack. Pure.
+    ``cleanup_secret`` applies to every stack: the source-credentials secret is named for its
+    stack (``core.secrets.cdc_source_secret_name``), and CloudFormation does not own it.
+    ``without_secret``: the session's own stack when its source uses a secret of the
+    operator's, so the tool made none for it. Pure.
     """
     plan: list[tuple[str, bool]] = []
     for name in stack_names:
         cleaned = str(name).strip()
         if not cleaned:
             continue
-        # Index into the KEPT entries, not the raw input: a leading blank/whitespace name
-        # would otherwise consume position 0 and the shared secret cleanup would be
-        # dropped entirely (nothing else ever schedules it, so the source credentials
-        # would linger in Secrets Manager).
-        plan.append((cleaned, cleanup_secret and not plan))
+        plan.append((cleaned, cleanup_secret and cleaned != without_secret))
     return plan
 
 

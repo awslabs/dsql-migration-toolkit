@@ -226,12 +226,22 @@ def _forget(jm, job_id: str) -> None:
 def _start_over_three_stacks(monkeypatch) -> SimpleNamespace:
     """Start over's delete with the session's own stack and two discovered ones.
 
-    A Secrets Manager source: the teardown has no secret to clean up, so a stack whose job
+    Secrets Manager sources: the teardown has no secret to clean up, so a stack whose job
     record is gone leaves nothing unfinished (tests/test_cdc_cleanup_banner.py has those)."""
+    from dsql_migrator.ui.data_migration._cdc_source_check import cdc_stack_source
+
     rig = _hooks(monkeypatch)
     rig.session.set_source_secret_id("prod/source")
     discovered = ["dsql-cdc-as1-second", "dsql-cdc-as1-third"]
     rig.state.set_cdc_other_stacks([(name, "UPDATE_COMPLETE") for name in discovered])
+    source = cdc_stack_source(
+        {
+            "EngineType": "mysql",
+            "SourceDbHostname": "db.example.internal",
+            "SourceSecretName": "prod/other",
+        }
+    )
+    rig.state.set_cdc_other_stack_sources({name: source for name in discovered})
     rig.hooks.cdc_teardown_on_reset("delete")
     rig.stacks, rig.jobs = [STACK, *discovered], list(rig.jm.works)
     assert rig.state.cdc_teardown_queue == list(zip(rig.jobs, rig.stacks))

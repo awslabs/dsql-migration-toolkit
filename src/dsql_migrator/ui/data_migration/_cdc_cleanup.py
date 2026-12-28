@@ -23,7 +23,7 @@ from dsql_migrator.core.cdc_deployer import (
     BILLED_RESOURCE_TYPES,
     describe_retained_resources,
 )
-from dsql_migrator.core.secrets import cdc_source_secret_name
+from dsql_migrator.core.secrets import app_owns_source_secret, cdc_source_secret_name
 from dsql_migrator.ui.data_migration._cdc_source_check import CdcSource, cdc_stack_source
 
 
@@ -60,7 +60,7 @@ def new_cleanup_record(
         "captured": captured,
         "slot": captured.get("EngineType") == "postgres",
         "slot_reused": slot_reused,
-        "secret": secret,
+        "secret": secret and app_owns_source_secret(stack, captured),
         "retained": [],
     }
 

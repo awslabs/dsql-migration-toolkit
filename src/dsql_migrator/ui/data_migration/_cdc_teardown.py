@@ -782,9 +782,6 @@ def build_cdc_teardown_hooks(
             return
         aws_profile = getattr(session, "aws_profile", None)
         role_arn = getattr(migration_state, "cdc_deploy_role_arn", None)
-        cleanup_secret = mode == "delete" and not getattr(
-            session, "source_secret_id", None
-        )
         # The session's source username/password, read ONCE and NOW: the Start-over reset
         # runs right after this returns and wipes them, so a read when the job runs gets
         # None -- and on Fargate the app's identity cannot read the CDC secret instead, so
@@ -807,14 +804,20 @@ def build_cdc_teardown_hooks(
         # The durable marker tracks ONE teardown, so the banner follows the first stack
         # and the rest are launched behind it. Only the first claims the marker (the
         # ownership guard declines the others while it is still running); each still runs
-        # to completion as its own background job. The per-stack plan (including where the
-        # shared source-secret cleanup belongs) comes from the pure cdc_teardown_plan.
+        # to completion as its own background job. The per-stack plan (including which source
+        # secrets to clean up) comes from the pure cdc_teardown_plan.
         from dsql_migrator.ui.data_migration._cdc_status import cdc_teardown_plan
 
         job_id = None
         launched_queue: list[tuple[str, str]] = []
         for stack_name, stack_cleanup_secret in cdc_teardown_plan(
-            stack_names, cleanup_secret=cleanup_secret
+            stack_names,
+            cleanup_secret=mode == "delete",
+            without_secret=(
+                migration_state.cdc_stack_name
+                if getattr(session, "source_secret_id", None)
+                else None
+            ),
         ):
             launched = _launch_cdc_teardown(
                 migration_state,
@@ -933,6 +936,7 @@ def build_cdc_teardown_hooks(
                 position="top",
             )
             return
+        record = migration_state.cdc_cleanup_records.get(stack_name) or {}
         # Clear first so the ownership guard sees a fresh claim (the old FAILED job is
         # a different, settled one, so it would allow the write anyway).
         failed_job = migration_state.cdc_teardown_job_id
@@ -970,7 +974,8 @@ def build_cdc_teardown_hooks(
             region=region,
             role_arn=ctx.get("role_arn"),
             aws_profile=ctx.get("profile"),
-            cleanup_secret=bool(ctx.get("cleanup_secret")),
+            # The record's, not the marker's: the marker may have moved on from another stack.
+            cleanup_secret=bool(record.get("secret", ctx.get("cleanup_secret"))),
             source_credentials=(
                 _session_source_credentials(session) if same_source else None
             ),
@@ -988,9 +993,7 @@ def build_cdc_teardown_hooks(
             # stack-name check, which Start over's reset to the default name would fail
             # for a stack the operator had renamed.
             own_stack=recorded_source is not None,
-            slot_reused=bool(
-                (migration_state.cdc_cleanup_records.get(stack_name) or {}).get("slot_reused")
-            ),
+            slot_reused=bool(record.get("slot_reused")),
         )
         # The other stacks of this Start over stay tracked behind the retried one.
         migration_state.requeue_cdc_teardown(

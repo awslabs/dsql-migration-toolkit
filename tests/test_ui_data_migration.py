@@ -16663,25 +16663,26 @@ def test_start_over_teardown_acts_on_every_stack_it_offered() -> None:
     ) == ["own"]
 
 
-def test_cdc_teardown_plan_covers_every_stack_and_cleans_the_secret_once() -> None:
+def test_cdc_teardown_plan_covers_every_stack_and_its_secret() -> None:
     """Behavioral cover for the two survivors of the structural guard above.
 
     Two distinct mistakes, both invisible to a grep-style assertion:
     * tearing down only the FIRST stack -- the operator confirmed a named list, so the
       others would keep billing behind a success toast (the very bug being fixed);
-    * repeating the shared source-secret cleanup per stack -- it is created out-of-band
-      so CloudFormation cannot own it, and re-scheduling an already-scheduled secret
-      delete fails for every extra stack.
+    * cleaning up the source secret of the first stack only -- each stack has a secret of
+      its own, so the others kept the source user name and password in Secrets Manager.
     """
     from dsql_migrator.ui.data_migration._cdc_status import cdc_teardown_plan
 
-    plan = cdc_teardown_plan(["cdc-a", "cdc-b", "cdc-c"], cleanup_secret=True)
-    # EVERY stack is torn down, in the offered order.
-    assert [name for name, _ in plan] == ["cdc-a", "cdc-b", "cdc-c"]
-    # The shared secret is cleaned exactly once, with the first stack.
-    assert [cleanup for _, cleanup in plan] == [True, False, False]
+    # EVERY stack is torn down, in the offered order, and each one's secret with it.
+    assert cdc_teardown_plan(["cdc-a", "cdc-b", "cdc-c"], cleanup_secret=True) == [
+        ("cdc-a", True), ("cdc-b", True), ("cdc-c", True),
+    ]
+    # The session's source uses a secret of the user's: that is about its own stack only.
+    assert cdc_teardown_plan(
+        ["cdc-a", "cdc-b"], cleanup_secret=True, without_secret="cdc-a"
+    ) == [("cdc-a", False), ("cdc-b", True)]
 
-    # cleanup_secret=False (e.g. the source used Secrets Manager) never turns it on.
     assert cdc_teardown_plan(["cdc-a", "cdc-b"], cleanup_secret=False) == [
         ("cdc-a", False),
         ("cdc-b", False),
