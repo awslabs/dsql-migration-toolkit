@@ -716,6 +716,8 @@ class DataMigrationState:
         # stack deleted in the console, or while the app restarted, leaves these with nothing
         # else to say so. No credentials in it.
         self.cdc_cleanup_records: dict[str, dict] = {}
+        # Set once this process holds the session's records (see restore_cdc_cleanup).
+        self._cdc_cleanup_tracked = False
         # Slots this process dropped, so a Full load only screen does not warn about them.
         self.cdc_dropped_slots: set[str] = set()
         # UI-only: remembered open/closed state of the "Deploy log" expansion.
@@ -1524,6 +1526,20 @@ class DataMigrationState:
         with self._lock:
             record["job_id"] = job_id
             self.cdc_cleanup_records[record["stack"]] = record
+            self._cdc_cleanup_tracked = True
+
+    def restore_cdc_cleanup(self, records: "dict[str, dict]") -> None:
+        """Take a snapshot's clean-up records, once, in a process that has none of its own.
+
+        A session looks fresh after Start over, so every page build then restores its
+        snapshot. The records in it are copies from the reset: the running delete updates
+        the ones it was given, and a copy put in their place would stay open for ever.
+        """
+        with self._lock:
+            if self._cdc_cleanup_tracked:
+                return
+            self._cdc_cleanup_tracked = True
+            self.cdc_cleanup_records = dict(records)
 
     def note_cdc_cleanup(self, record: dict, step: str, value: object) -> None:
         """Record a step ``run_cdc_delete`` reports (its ``on_step``), on the job thread."""
@@ -3421,6 +3437,7 @@ class DataMigrationStore:
             teardown_queue = list(getattr(state, "cdc_teardown_queue", []) or [])
             # What a delete still has to clean up is not part of the journey this resets.
             cleanup_records = dict(getattr(state, "cdc_cleanup_records", {}) or {})
+            cleanup_tracked = getattr(state, "_cdc_cleanup_tracked", False)
             # The FINISHED-teardown notice is not carried over: it reports a stack that is
             # already gone, from before this fresh journey, and Start over promises to clear
             # saved session state (live PG E2E, 2026-10-09: a previous journey's "CDC
@@ -3437,3 +3454,4 @@ class DataMigrationStore:
             if teardown_queue:
                 state.set_cdc_teardown_queue(teardown_queue)
             state.cdc_cleanup_records = cleanup_records
+            state._cdc_cleanup_tracked = cleanup_tracked

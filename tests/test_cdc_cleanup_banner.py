@@ -301,6 +301,69 @@ def test_the_clean_up_survives_start_over_and_a_restart(rig) -> None:
     info = hooks.cdc_teardown_banner()
     assert info["state"] == "unfinished" and info["connect_first"] is True
     assert DROP_SQL in _text(info)
+    # Dismissed there, it stays dismissed on the next page build.
+    hooks.cdc_teardown_dismiss()
+    restored.restore_cdc_cleanup(snapshot.cdc_cleanup_records)
+    assert hooks.cdc_teardown_banner() is None
+
+
+def _reload_page(rig, payload: str) -> None:
+    """The page build after Start over: the session still looks fresh, so the snapshot saved
+    at the reset is restored over it."""
+    from dsql_migrator.core.session_state_store import SessionSnapshot
+    from dsql_migrator.ui.session_persistence import apply_session_snapshot, session_is_fresh
+
+    assert session_is_fresh(rig.session, rig.evaluation, rig.state)
+    apply_session_snapshot(
+        SessionSnapshot.model_validate_json(payload),
+        rig.session,
+        rig.evaluation,
+        rig.conversion,
+        rig.state,
+    )
+
+
+def _start_over_with_delete(rig) -> "tuple[str, str]":
+    """Start over's delete, the reset and the snapshot it saves: ``(job id, snapshot)``."""
+    from dsql_migrator.ui.data_migration._state import DataMigrationStore
+    from dsql_migrator.ui.evaluation import EvaluationStore
+    from dsql_migrator.ui.schema_conversion import SchemaConversionStore
+    from dsql_migrator.ui.session_persistence import capture_session_snapshot
+
+    rig.evaluation = EvaluationStore().get_or_create(SESSION)
+    rig.conversion = SchemaConversionStore().get_or_create(SESSION)
+    job = rig.start_delete()
+    store = DataMigrationStore()
+    store._states[SESSION] = rig.state
+    store.reset_in_place(SESSION)
+    snapshot = capture_session_snapshot(
+        SESSION, rig.session, rig.evaluation, rig.conversion, rig.state
+    )
+    return job, snapshot.model_dump_json()
+
+
+@pytest.mark.parametrize("reload", ["while it runs", "after it", "after its banner"])
+def test_a_page_reload_does_not_reopen_a_delete_that_cleaned_up(rig, reload) -> None:
+    job, payload = _start_over_with_delete(rig)
+    done = (("captured", PG_PARAMS), ("slot", True), ("secret", True))
+    if reload == "while it runs":
+        _reload_page(rig, payload)
+        rig.run(job, *done)
+    else:
+        rig.run(job, *done)
+        if reload == "after its banner":
+            assert rig.hooks.cdc_teardown_banner() is None
+        _reload_page(rig, payload)
+    assert rig.hooks.cdc_teardown_banner() is None
+    assert rig.hooks.cdc_teardown_done() == {"kind": "delete", "stacks": [STACK]}
+
+
+def test_a_page_reload_keeps_what_the_running_delete_leaves(rig) -> None:
+    job, payload = _start_over_with_delete(rig)
+    _reload_page(rig, payload)
+    rig.run(job, ("captured", PG_PARAMS), ("retained", [MSK]), ("slot", False))
+    text = _text(rig.hooks.cdc_teardown_banner())
+    assert MSK["physical"] in text and "may still be on the PostgreSQL source" in text
 
 
 def test_an_empty_clean_up_leaves_the_snapshot_as_it_was() -> None:

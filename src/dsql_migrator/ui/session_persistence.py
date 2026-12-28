@@ -897,7 +897,7 @@ def apply_session_snapshot(
     # What an earlier CDC delete left to clean up. After the lifecycle-job link above, which
     # drops the record of a stack this session deployed again.
     if getattr(snapshot, "cdc_cleanup_records", None):
-        migration_state.cdc_cleanup_records = dict(snapshot.cdc_cleanup_records)  # type: ignore[attr-defined]
+        migration_state.restore_cdc_cleanup(snapshot.cdc_cleanup_records)  # type: ignore[attr-defined]
     # Restore the DLQ read position BEFORE any poll rebuilds the controller: without it a
     # restarted task re-reads only its blind look-back window and the quarantine count
     # silently loses everything older (see SessionSnapshot.cdc_dlq_cursor_ms).
