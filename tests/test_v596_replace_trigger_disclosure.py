@@ -272,7 +272,7 @@ _INJECTED = object()
 
 def _screen(
     monkeypatch, *, triggers=None, exists=_TABLES, mode=ApplyMode.REPLACE, reader=True,
-    results=None, gone_on_read=False, old_copy=None, checker=_INJECTED,
+    results=None, gone_on_read=False, old_copy=None, checker=_INJECTED, on_replaced=None,
 ):
     """The real Schema Conversion screen over ``shop.orders``, ``shop.items`` and the view
     ``shop.v_orders``, all generated; ``exists`` exist on the target (``old_copy``: the
@@ -353,6 +353,7 @@ def _screen(
         applier_factory=lambda _config: applier,
         existence_checker=_Exists(exists, old_copy) if checker is _INJECTED else checker,
         **({"target_trigger_reader": _read} if reader else {}),
+        on_target_tables_replaced=on_replaced,
     )
     content(lambda: None)
     return types.SimpleNamespace(

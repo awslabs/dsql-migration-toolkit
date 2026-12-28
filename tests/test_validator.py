@@ -3636,6 +3636,38 @@ def test_stale_numeric_scale_grades_the_table_unverified_instead_of_matching() -
     assert not any("COUNT(" in statement.upper() for statement in source.executed)
 
 
+def test_a_changed_postgres_float_on_a_numeric_is_graded_unverified(monkeypatch) -> None:
+    """As MySQL spells it, a double is left out of the checksum, so a check that did not
+    know the source is PostgreSQL skipped the table and reported a match."""
+    import dsql_migrator.core.validator as v
+
+    table = _table("app.ratios", columns=("id", "ratio"))
+    table.columns[1].mysql_type = "double precision"
+    table.columns[1].target_type = "numeric(15,6)"
+    # The source readers are stubbed because the fakes speak the MySQL shape.
+    monkeypatch.setattr(v, "_source_checksum_for", lambda d, c, t, ps, **k: "42")
+    monkeypatch.setattr(v, "_source_row_count_live", lambda d, c, t, ps, **k: 2)
+    pg_config = SourceConnectionConfig(
+        host="db.example.com", database="app", source_type=SourceType.POSTGRES
+    )
+
+    def _run(current: str):
+        source = _FakeSourceConnection(column_types={"app.ratios": {"ratio": current}})
+        # The fake knows a qualified table by its schema.
+        target = _FakeTargetConnection(counts={"app": 2}, checksums={"app": "42"})
+        return _validator(source, target).validate(
+            pg_config, _TARGET_CONFIG, [table], ValidationMode.CHECKSUM
+        ).items[0]
+
+    item = _run("numeric(20,10)")
+    assert item.matched is False and item.checksum_match is None
+    assert item.error is not None and item.error.startswith("The source column type changed")
+    assert "'ratio' was double precision, is now numeric(20,10)" in item.error
+    # The control: the type Evaluation read is compared.
+    unchanged = _run("double precision")
+    assert unchanged.matched is True and unchanged.checksum_match is True
+
+
 def test_unchanged_numeric_scale_still_compares_and_matches() -> None:
     """The control: an up-to-date inventory is compared exactly as before.
 

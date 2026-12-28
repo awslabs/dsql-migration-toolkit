@@ -13,7 +13,8 @@ and produces a :class:`~dsql_migrator.core.models.ValidationReport`
   order-independent per-table checksum is computed on both sides and compared, so
   a reported match means the data itself is equal FOR EVERY COMPARED COLUMN. Note
   JSON columns -- and, for a MySQL source only, FLOAT/DOUBLE -- are NOT value-compared
-  (no byte-identical cross-engine form -- see the checksum note below); each table lists
+  (no byte-identical cross-engine form -- see the checksum note below), nor are a few columns
+  whose target type was edited (:func:`_edited_target_kind`); each table lists
   them in ``checksum_excluded_columns`` so a match is not read as "every column verified".
 - Optional orphan-record check (Requirement 6.3): Aurora DSQL now enforces foreign
   keys, and the tool re-creates them through the explicit "Apply foreign keys" action
@@ -130,7 +131,7 @@ from dsql_migrator.core.target_introspector import (
     read_target_primary_key,
 )
 from dsql_migrator.core.source_dialect import SourceDialect, dialect_for
-from dsql_migrator.core.source_dialect.base import keyset_param_names
+from dsql_migrator.core.source_dialect.base import error_candidates, keyset_param_names
 from dsql_migrator.core.source_dialect.mysql import (  # noqa: F401
     _cursor_value,
     is_single_precision_float,
@@ -286,6 +287,28 @@ KEYLESS_TABLE_LIMIT_HINT = (
     "with a primary key (Schema Conversion) and reload it, or turn its chip off under "
     "Objects to validate."
 )
+
+# invalid_text_representation, and untranslatable_character (a \u0000 escape, which json takes
+# and jsonb does not): what the CHECKSUM's cast to jsonb raises for a source value.
+_NOT_JSONB_SQLSTATES = frozenset({"22P02", "22P05"})
+
+
+def _not_jsonb_hint(exc: BaseException, table: TableDef) -> Optional[str]:
+    """What to do when a PostgreSQL source's text column, edited to jsonb, holds a value jsonb
+    refuses: the CHECKSUM reads it as jsonb, so the statement fails for the whole table.
+    ``None`` for any other error."""
+    names = [c.name for c in table.columns if _checksum_kind(c, True) == "text_json"]
+    if not names or not any(
+        getattr(candidate, "sqlstate", None) in _NOT_JSONB_SQLSTATES
+        for candidate in error_candidates(exc)
+    ):
+        return None
+    return (
+        f"Column(s) {', '.join(names)} are jsonb on Aurora DSQL, and a source value there is "
+        "not a document that jsonb accepts, so CHECKSUM cannot compare this table. Full Load "
+        "and CDC leave such a row out. Correct the value on the source, reload the table if "
+        "the row is still missing, then choose Re-check."
+    )
 
 
 def _first_row(result: object) -> Optional[tuple]:
@@ -795,7 +818,9 @@ def _stale_inventory_error(
             "the inventory, make sure the target table has the column and its data, "
             "then re-run Validation."
         )
-    if mode is not ValidationMode.CHECKSUM or not has_numeric_checksum_column(table):
+    if mode is not ValidationMode.CHECKSUM or not has_numeric_checksum_column(
+        table, source_is_postgres
+    ):
         return None
     stale = stale_numeric_render_scales(table, fresh_types, source_is_postgres)
     if not stale:
@@ -2688,6 +2713,10 @@ class Validator:
                 # Read in one statement because Aurora DSQL holds it with no primary key:
                 # the 300 s limit will stop it again; say how to get it compared.
                 error = f"{error} — {KEYLESS_TABLE_LIMIT_HINT}"
+            elif mode is ValidationMode.CHECKSUM and _source_is_postgres(source_dialect):
+                hint = _not_jsonb_hint(exc, table)
+                if hint is not None:
+                    error = f"{error} — {hint}"
             return TableValidationResult(
                 table=table.name,
                 source_row_count=0,
@@ -2934,7 +2963,8 @@ class Validator:
             # Columns the checksum could not value-compare (no byte-identical
             # cross-engine text form): JSON always, and FLOAT/DOUBLE only for a MySQL
             # source (a PostgreSQL source renders BOTH ends with the same to_jsonb
-            # expression, so its floats ARE compared). Asked of the renderers via
+            # expression, so its floats ARE compared), plus a few edited target types
+            # (validation_sql._edited_target_kind). Asked of the renderers via
             # _checksum_omits_column so this list cannot drift from what they omit.
             # Recorded so a MATCH is surfaced as "every column EXCEPT these was
             # value-compared" -- a non-key value diff confined to such a column is

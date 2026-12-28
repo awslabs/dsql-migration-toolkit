@@ -1054,7 +1054,7 @@ def test_a_failed_build_created_again_by_hand_reads_as_built(monkeypatch):
     assert stored.completed_by_table == {A: 1}
     assert stored.finished_at == stored.checked_at  # when it was seen built
     assert w.lines == [("index valid", "success", f"{A}.ux_email",
-                        "The UNIQUE index whose build had failed is valid on Aurora DSQL now.")]
+                        "The UNIQUE index that had failed is valid on Aurora DSQL now.")]
     assert refreshes == [1]
     assert _render(w.manager.get_status(w.job_id)).texts[0].startswith(
         "Secondary indexes built: all 2")
@@ -1194,9 +1194,9 @@ def test_id_less_builds_are_given_up_six_hours_after_their_submission() -> None:
 _GLYPHS = ("✓", "⚠", "ℹ", "…", "—")  # check, warning, info, ..., em dash
 
 
-def _render(job, *, now=None):
+def _render(job, *, now=None, listed=()):
     ui = _RecordingUi()
-    ib.render_index_builds(ui, job, now=now)
+    ib.render_index_builds(ui, job, now=now, listed=listed)
     for text in ui.texts:
         assert not any(glyph in text for glyph in _GLYPHS), text
     return ui
@@ -1299,6 +1299,54 @@ def test_id_less_builds_past_the_give_up_are_named_not_confirmed() -> None:
     assert "Not confirmed" not in " ".join(_render(_job(record), now=record.submitted_at).texts)
 
 
+def test_the_notice_names_the_unique_ones_to_wait_for_before_the_cut_over() -> None:
+    ui = _render(_job(_record(_build("ix_a"), _build("ux_b", unique=True))))
+    assert _tone_of(ui) == "info"
+    assert ui.texts[2].endswith(
+        "You can continue with the next step meanwhile. Before you cut over, wait for the "
+        f"UNIQUE ones ({A}.ux_b): each is a constraint of the source.")
+    # None UNIQUE: nothing to wait for.
+    assert "cut over" not in " ".join(_render(_job(_record(_build("ix_a")))).texts)
+
+
+def test_a_failed_create_is_named_after_a_restart() -> None:
+    from dsql_migrator.core.job_store import InMemoryJobStore
+
+    store = InMemoryJobStore()
+    manager = JobManager(store=store)
+
+    def _work(handle):
+        handle.update(lambda job: setattr(job, "index_builds", _record(completed=2, failures=[
+            _build("ux_email", unique=True, job_id=None, details="54000 too many indexes")])))
+
+    job_id = manager.submit(_work)
+    assert manager.wait(job_id, timeout=10.0)
+    restarted = JobManager(store=store)  # its error log starts empty
+    restarted.restore()
+    ui = _render(restarted.get_status(job_id))
+    assert _tone_of(ui) == "error"
+    assert ui.texts[0] == "UNIQUE index not created: a constraint is missing (1 of 3 failed)"
+    assert ui.texts[1] == (
+        "The data loaded, but Aurora DSQL could not create this index. "
+        f"{A}.ux_email (UNIQUE): 54000 too many indexes. Fix the cause Aurora DSQL reports and "
+        "create the index again before you cut over. If the table still lists it, drop it "
+        "first. Once an index is valid on Aurora DSQL, this step shows it as built.")
+
+
+def test_the_built_notice_does_not_say_all_beside_a_failure_named_above() -> None:
+    record = _record(completed=1, failures=[
+        _build("ux_email", unique=True, job_id=None, details="54000 too many indexes")])
+    ui = _render(_job(record), listed={(A, "ux_email")})
+    assert _tone_of(ui) == "info"
+    assert ui.texts == ["Secondary indexes built: 1 of 2"]
+
+
+def test_the_failure_notice_of_an_incomplete_load_does_not_say_the_data_loaded() -> None:
+    record = _record(failures=[_build("ix_b", details="boom")])
+    ui = _render(_job(record, status="FAILED"))
+    assert ui.texts[1].startswith("Aurora DSQL could not build this index.")
+
+
 def test_no_record_renders_nothing() -> None:
     assert _render(_job(None)).texts == []
     assert _render(_job(IndexBuilds())).texts == []
@@ -1328,13 +1376,27 @@ def test_the_progress_section_shows_the_builds_after_the_index_notice(monkeypatc
             return self._El(self)
 
     job = _ui_job("DONE", [_chunk(A), _chunk(B)])
-    job.index_builds = _record(_build("ix_a"), completed=1)
+    missing = IndexBuild(table=B, index="ix_b", details="too many indexes")
+    job.index_builds = _record(_build("ix_a"), completed=1, failures=[missing])
     records = [(B, "index not created: ix_b: too many indexes")]
     fl._render_full_load_progress(_Ui(), job, build_full_load_table_rows(job),
                                   quarantine_records=records)
     index_notice = next(i for i, h in enumerate(headers) if h.startswith("Indexes not created"))
-    assert headers[index_notice + 1] == (
-        "Aurora DSQL is building secondary indexes: 1 of 2 built")
+    # The index the first notice names is not named again by the second.
+    assert headers[index_notice + 1:] == [
+        "Aurora DSQL is building secondary indexes: 1 of 3 built"]
+    # The error log is gone after a restart: the job's record still names it.
+    headers.clear()
+    fl._render_full_load_progress(_Ui(), job, build_full_load_table_rows(job),
+                                  quarantine_records=[])
+    assert headers == ["Secondary indexes not created (1 of 3, 1 still building)"]
+    # Created by hand since, and seen valid by the step: neither notice names it any more.
+    headers.clear()
+    job.index_builds = _record(completed=3)
+    fl._render_full_load_progress(_Ui(), job, build_full_load_table_rows(job),
+                                  quarantine_records=records)
+    assert headers == ["Secondary indexes built: all 3"]
+    job.index_builds = _record(_build("ix_a"), completed=1, failures=[missing])
     # While the run runs, the record is the pass's: no notice yet.
     headers.clear()
     job.status = "RUNNING"

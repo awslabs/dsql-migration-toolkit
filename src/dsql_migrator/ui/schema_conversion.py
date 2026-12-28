@@ -1704,7 +1704,8 @@ def build_schema_conversion_screen(
     # Data Migration card kept rendering a green "referential integrity is in place on the
     # target" with its Apply button withdrawn, and the cut-over finish gate stayed
     # un-blocked. Injected because this screen owns no data-migration/validation state.
-    on_target_tables_replaced: Optional[Callable[[], None]] = None,
+    # Given the tables' names: a validation from before no longer describes them either.
+    on_target_tables_replaced: Optional[Callable[[Sequence[str]], None]] = None,
     open_ai_scope: Optional[Callable[..., object]] = None,
     ai_post_event: Optional[Callable[..., object]] = None,
     ai_tools: "Optional[Sequence[Mapping[str, object]]]" = None,
@@ -1967,8 +1968,9 @@ def build_schema_conversion_screen(
         if any(r.status is ObjectApplyStatus.CREATED for r in results):
             _applier_cache.clear()
 
-    def _invalidate_applied_foreign_keys() -> None:
-        """Tell the other steps their foreign-key verdicts no longer describe the target.
+    def _invalidate_applied_foreign_keys(tables: Sequence[str]) -> None:
+        """Tell the other steps their foreign-key verdicts, and the validation of
+        ``tables``, no longer describe the target.
 
         Fired on "a table is being replaced", NOT on "the pre-drop dropped something": the
         selector is parent-side only (``DROP TABLE`` takes a table's OWN constraints with
@@ -1979,7 +1981,7 @@ def build_schema_conversion_screen(
         if on_target_tables_replaced is None:
             return
         try:
-            on_target_tables_replaced()
+            on_target_tables_replaced(tables)
         except Exception:  # noqa: BLE001 - advisory; never fail the apply over it
             logger.warning("Could not invalidate the applied-foreign-key state", exc_info=True)
 
@@ -2151,7 +2153,7 @@ def build_schema_conversion_screen(
                 # Any recreated table loses its OWN constraints as well (DROP TABLE takes
                 # them with it), and that produces no pre-drop pair, so the invalidation is
                 # keyed on "a table is being replaced", not on what the pre-drop dropped.
-                _invalidate_applied_foreign_keys()
+                _invalidate_applied_foreign_keys(replace_table_names(objects))
             results = run_schema_apply(
                 objects,
                 predrop_foreign_keys=lambda objs: _predrop_replace_blocking_foreign_keys(
@@ -2168,6 +2170,10 @@ def build_schema_conversion_screen(
                 on_object_start=_beat_then(conv_state.begin_apply_object),
                 on_object_result=_beat_then(_record_and_log),
             )
+            if mode is ApplyMode.REPLACE and confirmed and replace_table_names(objects):
+                # Again at the end: a validation started meanwhile may have read a table
+                # before its turn.
+                _invalidate_applied_foreign_keys(replace_table_names(objects))
             _invalidate_applier_cache_if_target_changed(results)
             if merge:
                 conv_state.merge_apply_results(results)
@@ -2709,7 +2715,7 @@ def build_schema_conversion_screen(
             return None
 
         if mode is ApplyMode.REPLACE and confirmed and replace_table_names(one):
-            _invalidate_applied_foreign_keys()
+            _invalidate_applied_foreign_keys(replace_table_names(one))
         results = await _run.io_bound(
             run_schema_apply, one, applier=applier, mode=mode, confirmed=confirmed,
             # The single-object path forces REPLACE for any EDITED object even in global
@@ -2717,6 +2723,9 @@ def build_schema_conversion_screen(
             # reproduced the recreate failure verbatim until it was given the pre-drop too.
             predrop_foreign_keys=_predrop_replace_blocking_foreign_keys,
         )
+        if mode is ApplyMode.REPLACE and confirmed and replace_table_names(one):
+            # Again at the end, as the bulk apply does.
+            _invalidate_applied_foreign_keys(replace_table_names(one))
         _invalidate_applier_cache_if_target_changed(results)
         conv_state.merge_apply_results(results)
         # The same per-object audit line the bulk path writes. Without it this button --

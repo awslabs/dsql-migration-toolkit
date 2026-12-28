@@ -453,7 +453,9 @@ that the load already reported as dropped. The Cut over step then asks you to ac
 Two limits to know:
 
 - **A checksum does not compare every column.** The report names the columns it leaves out:
-  `FLOAT`, `DOUBLE` and `JSON` for a MySQL source, and only `json` for a PostgreSQL source.
+  `FLOAT`, `DOUBLE` and `JSON` for a MySQL source, and `json` for a PostgreSQL source. It also
+  leaves out a few columns whose target type you changed
+  ([§5.1](05-validation.md#columns-the-checksum-leaves-out)).
 - **Fast sweep** saves time by running the deeper checks only on tables whose row counts differ.
   The report says which tables it verified by row count only, and lets you check them later.
 
@@ -540,7 +542,8 @@ For a CDC migration:
 1. Let CDC catch up.
 2. Stop writes on the source.
 3. Wait until Stream lag shows `caught up`, and at least 5 minutes after the last write.
-4. Run Validation again. Continue only on a match.
+4. Run Validation again with **Row count + checksum**. Continue only on a match. Equal row counts do
+   not show an update that never arrived.
 5. Apply the foreign keys, and create the triggers and routines your application needs.
 6. Point the application at Aurora DSQL and test it.
 7. Delete the CDC infrastructure.

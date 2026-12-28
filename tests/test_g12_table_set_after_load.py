@@ -1009,7 +1009,8 @@ def _cutover(monkeypatch, *, selected, report_tables, mtype=MigrationType.FULL_L
     vstate = vstore.get_or_create("s1")
     vstate.set_result(_report(*report_tables))
     vstate.table_exclude = set(table_exclude)
-    return SimpleNamespace(content=content, runner=runner, ui=ui, sessions=sessions)
+    return SimpleNamespace(content=content, runner=runner, ui=ui, sessions=sessions,
+                           vstate=vstate, state=state)
 
 
 def test_cut_over_holds_until_the_report_covers_the_current_set(monkeypatch) -> None:

@@ -24,7 +24,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -110,8 +110,9 @@ DATA_MIGRATION_STORE = DataMigrationStore()
 VALIDATION_STORE = ValidationStore()
 
 
-def _forget_applied_foreign_keys(session_id: str) -> None:
-    """Drop every "foreign keys applied" verdict for ``session_id``.
+def _forget_applied_foreign_keys(session_id: str, tables: Sequence[str] = ()) -> None:
+    """Drop every "foreign keys applied" verdict for ``session_id``, and note that
+    ``tables`` are being recreated, so Cut over waits until they are validated again.
 
     Called when a confirmed Schema Conversion REPLACE is about to recreate target TABLES:
     DSQL drops a table's foreign keys with the table, so the verdicts held by Data Migration
@@ -134,7 +135,9 @@ def _forget_applied_foreign_keys(session_id: str) -> None:
             "Could not clear the Full Load foreign-key result", exc_info=True
         )
     try:
-        VALIDATION_STORE.get_or_create(session_id).clear_cutover_outcomes()
+        _validation = VALIDATION_STORE.get_or_create(session_id)
+        _validation.note_tables_recreated(tables)
+        _validation.clear_cutover_outcomes()
     except Exception:  # noqa: BLE001 - advisory
         logging.getLogger(__name__).warning(
             "Could not clear the cut-over foreign-key result", exc_info=True
@@ -618,7 +621,9 @@ def build_page(
         # "referential integrity is in place" with its Apply button withdrawn, and cut over's
         # finish gate stayed un-blocked with nothing enforced. Both setters are lock-guarded,
         # so calling them from the apply worker thread is safe.
-        on_target_tables_replaced=lambda: _forget_applied_foreign_keys(session_id),
+        on_target_tables_replaced=lambda tables: _forget_applied_foreign_keys(
+            session_id, tables
+        ),
         open_ai_scope=_open_ai_scope,
         ai_post_event=_ai_post_event,
         # Give the per-object conversion chat the same read-only tools as Evaluation,

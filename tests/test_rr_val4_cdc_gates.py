@@ -310,7 +310,8 @@ def test_the_cut_over_click_rechecks_each_gate_then_logs_the_three(monkeypatch, 
     (ack,) = s.acknowledged()
     assert ack["detail"] == (
         "operator acknowledged cut-over to Aurora DSQL (clean match); foreign keys: none in "
-        "scope; identity sequences not synced; CDC dead letters: none recorded"
+        "scope; identity sequences not synced; unique indexes not checked on Aurora DSQL; CDC "
+        "dead letters: none recorded"
     )
 
 

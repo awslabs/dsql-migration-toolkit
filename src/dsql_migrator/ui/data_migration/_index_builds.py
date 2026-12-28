@@ -27,10 +27,12 @@ live) and Validation and Start CDC need none of them. This module says when they
 
 Every change to that record lives here too (FL-11), beside the fold: :func:`_void_index_builds`
 (a recreated table's old builds leave it), :func:`_merge_index_builds` (a table's newly
-submitted builds go in, voiding what they replace), :func:`_stamp_data_loaded` (P4d, once
-every table's data has loaded) and :func:`_fold_builds_before_load` (P4d, the run's own read
-of the builds it put in before the rows). ``_full_load_engine``, which calls each of them on
-its job handle, re-exports all four under their own names.
+submitted builds and the indexes it could not create go in, voiding what they replace),
+:func:`_stamp_data_loaded` (P4d, once every table's data has loaded),
+:func:`_fold_builds_before_load` (P4d, the run's own read of the builds it put in before the
+rows) and :func:`_unsettled_index_builds` (what a new run that appends to a table keeps of
+the previous one's). ``_full_load_engine``, which calls each of them on its job handle,
+re-exports all five under their own names.
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 from dsql_migrator.core.activity_log import ActivityCategory, ActivityStatus, log_activity
 from dsql_migrator.core.job_manager import JobNotFoundError
 from dsql_migrator.core.models import IndexBuild, IndexBuilds, MigrationJob
+from dsql_migrator.core.pg_names import pg_stored_name
 from dsql_migrator.core.target_introspector import index_build_states
 from dsql_migrator.ui.data_migration._fk_validation import (
     _call_safely,
@@ -165,6 +168,19 @@ def fold_index_build_reads(
     return record, failed, finished
 
 
+def index_failure_record(table: str, failure: object) -> IndexBuild:
+    """The record of an index the importer reported failed (``"[UNIQUE ]name: reason"``): its
+    stored name, whether it is UNIQUE, and the reason's first line (Property 7)."""
+    label, _, reason = str(failure).partition(": ")
+    name = label.removeprefix("UNIQUE ")
+    return IndexBuild(
+        table=table,
+        index=pg_stored_name(name) or label,
+        unique=name != label,
+        details=sanitize_job_details(reason),
+    )
+
+
 def _void_index_builds(job: MigrationJob, tables: "Collection[str]") -> None:
     """P4b: this run DROP+recreated ``tables``, so every build an earlier run of the lineage
     recorded for them -- building, failed or completed, on relations that are gone -- leaves
@@ -209,10 +225,15 @@ def _merge_index_builds(
     builds: "Sequence[IndexBuild]",
     *,
     recreated: bool,
+    failures: "Sequence[IndexBuild]" = (),
     data_loaded_at: Optional[datetime] = None,
     before_load: bool = False,
 ) -> None:
     """Record on ``job`` the index builds the run's index pass submitted for ``table`` (P4b).
+
+    ``failures`` are the table's indexes whose CREATE failed: kept here, not only in the
+    error log, which a restart empties -- a UNIQUE one is a constraint Aurora DSQL does not
+    have. One whose CREATE may have landed is among ``builds``, with no job id.
 
     They void the records they replace: every record of a table this run recreated (its old
     relation went with its indexes, :func:`_void_index_builds`), else the building or
@@ -228,28 +249,29 @@ def _merge_index_builds(
     """
     if recreated:
         _void_index_builds(job, (table,))
-    if not builds:
+    if not builds and not failures:
         return
     record = job.index_builds or IndexBuilds()
-    again = {build.index for build in builds}
+    again = {build.index for build in (*builds, *failures)}
 
     def _kept(old: IndexBuild) -> bool:
         return old.table != table or old.index not in again
 
     building = [old for old in record.building if _kept(old)]
-    failures = [old for old in record.failures if _kept(old)]
-    voided_failures = len(record.failures) - len(failures)
+    earlier = [old for old in record.failures if _kept(old)]
+    voided_failures = len(record.failures) - len(earlier)
     voided = len(record.building) - len(building) + voided_failures
     now = datetime.now(timezone.utc)
-    job.index_builds = record.model_copy(update={
-        "submitted": max(0, record.submitted - voided) + len(builds),
-        "failed": max(0, record.failed - voided_failures),
+    update: dict = {
+        "submitted": max(0, record.submitted - voided) + len(builds) + len(failures),
+        "failed": max(0, record.failed - voided_failures) + len(failures),
         "building": building + list(builds),
-        "failures": failures,
+        "failures": earlier + list(failures),
         "data_loaded_at": None if before_load else (data_loaded_at or now),
-        "submitted_at": now,
-        "finished_at": None,
-    })
+    }
+    if builds:
+        update.update(submitted_at=now, finished_at=None)
+    job.index_builds = record.model_copy(update=update)
 
 
 def _stamp_data_loaded(job: MigrationJob, when: datetime) -> None:
@@ -261,36 +283,38 @@ def _stamp_data_loaded(job: MigrationJob, when: datetime) -> None:
         job.index_builds = record.model_copy(update={"data_loaded_at": when})
 
 
-def _fold_builds_before_load(
-    job: MigrationJob,
-    reads: "Mapping",
-    read_at: datetime,
-    failed: "Collection[tuple[str, str]]",
-) -> None:
+def _fold_builds_before_load(job: MigrationJob, reads: "Mapping", read_at: datetime) -> None:
     """P4d: one read of the builds submitted before the load, folded into the job's record as
-    the Data Migration step's watch folds it (P4b: a completed build is counted) -- except
-    that the ``failed`` ones ``(table, index)`` leave the record: the run reports each as an
-    index it could not create, with its table's index failures. The counts stay
-    ``submitted == completed + failed + len(building)``."""
+    the Data Migration step's watch folds it (P4b). A failed one stays in the record: the
+    error log that also reports it is gone after a restart."""
     record = job.index_builds
+    if record is not None:
+        job.index_builds = fold_index_build_reads(record, reads, read_at)[0]
+
+
+def _unsettled_index_builds(
+    record: Optional[IndexBuilds], tables: "Collection[str]"
+) -> Optional[IndexBuilds]:
+    """What a new run over ``tables`` keeps of the previous run's record: the builds still
+    running and the failures. An append creates no index, so one missing before it is missing
+    after it. A table the run recreates voids its own (:func:`_void_index_builds`). ``None``:
+    nothing left to report."""
     if record is None:
-        return
-    folded, _failed, _finished = fold_index_build_reads(record, reads, read_at)
-    gone = set(failed or ())
-    if gone:
-        building = [b for b in folded.building if (b.table, b.index) not in gone]
-        failures = [f for f in folded.failures if (f.table, f.index) not in gone]
-        dropped_failures = len(folded.failures) - len(failures)
-        dropped = len(folded.building) - len(building) + dropped_failures
-        folded = folded.model_copy(update={
-            "submitted": max(0, folded.submitted - dropped),
-            "failed": max(0, folded.failed - dropped_failures),
-            "building": building,
-            "failures": failures,
-            "finished_at": folded.finished_at
-            or (read_at if record.building and not building else None),
-        })
-    job.index_builds = folded
+        return None
+    names = set(tables or ())
+    building = [build for build in record.building if build.table in names]
+    failures = [build for build in record.failures if build.table in names]
+    if not building and not failures:
+        return None
+    return record.model_copy(update={
+        "submitted": len(building) + len(failures),
+        "completed": 0,
+        "completed_by_table": {},
+        "failed": len(failures),
+        "building": building,
+        "failures": failures,
+        "finished_at": None if building else record.finished_at,
+    })
 
 
 def _unlisted_decidable(record: IndexBuilds, now: datetime) -> bool:
@@ -399,8 +423,8 @@ def _log_resolved_build(build: IndexBuild) -> None:
         status=ActivityStatus.SUCCESS,
         target=f"{build.table}.{build.index}",
         detail=(
-            f"The {'UNIQUE ' if build.unique else ''}index whose build had failed is valid on "
-            "Aurora DSQL now."
+            f"The {'UNIQUE ' if build.unique else ''}index that had failed is valid on Aurora "
+            "DSQL now."
         ),
     )
 
@@ -651,57 +675,87 @@ def _not_confirmed(builds: "Sequence[IndexBuild]") -> str:
     )
 
 
-def render_index_builds(ui, job: object, *, now: Optional[datetime] = None) -> None:
+def _create_remedy(failures: "Sequence[IndexBuild]") -> str:
+    """The remedy when a CREATE itself failed: its cause is the one Aurora DSQL reports, not
+    duplicate keys in the loaded rows."""
+    each = "the index" if len(failures) == 1 else "each index"
+    when = " before you cut over" if any(f.unique for f in failures) else ""
+    return (
+        f"Fix the cause Aurora DSQL reports and create {each} again{when}. If the table still "
+        "lists it, drop it first."
+    )
+
+
+def render_index_builds(
+    ui,
+    job: object,
+    *,
+    now: Optional[datetime] = None,
+    listed: "Collection[tuple[str, str]]" = (),
+) -> None:
     """The Data Migration step's notice on Aurora DSQL's builds of the secondary indexes the
     Full Load submitted (``MigrationJob.index_builds``). No I/O.
 
-    Building: info, live ("n of m built", when the data loaded, and that nothing waits for
-    them). All built: success (when the last one finished, and how long after the data
-    loaded). Failed builds: error when a UNIQUE one is among them (a missing constraint),
-    else warning, naming each one (a UNIQUE one marked) with Aurora DSQL's reason and the
-    remedy, the builds still running counted in the header; the step reads a failed one
-    again, so one created again by hand reads as built once it is valid. An id-less build
-    past the give-up is named "not confirmed".
+    Building: info, live ("n of m built", when the data loaded, and that only the cut over
+    waits for the UNIQUE ones). All built: success (when the last one finished, and how long
+    after the data loaded). Failed builds: error when a UNIQUE one is among them (a missing
+    constraint), else warning, naming each one (a UNIQUE one marked) with Aurora DSQL's reason
+    and the remedy, the builds still running counted in the header; the step reads a failed
+    one again, so one created again by hand reads as built once it is valid. An id-less build
+    past the give-up is named "not confirmed". An index whose CREATE failed is named the same
+    way. ``listed``: the ``(table, index)`` the step's index notice above already names.
     """
     record = getattr(job, "index_builds", None)
     if record is None or not record.submitted:
         return
     moment = _now(now)
-    building = list(record.building)
+    shown_above = set(listed)
+    building = [b for b in record.building if (b.table, b.index) not in shown_above]
     unconfirmed = [b for b in building if _given_up(b, record, moment)]
+    running_unique = [b for b in building if b.unique and b not in unconfirmed]
     watched = len(building) - len(unconfirmed)
     loaded = _hhmm(record.data_loaded_at)
     not_confirmed = _not_confirmed(unconfirmed)
-    failures = list(record.failures)
+    failures = [f for f in record.failures if (f.table, f.index) not in shown_above]
     if failures:
         unique = sum(1 for f in failures if f.unique)
         others = len(failures) - unique
         counts = f"{len(failures)} of {record.submitted}"
         running = f", {watched} still building" if watched else ""
         # Each UNIQUE one is named as such: it is the missing constraint the header names.
-        listed = "; ".join(
+        named = "; ".join(
             f"{f.table}.{f.index}{' (UNIQUE)' if f.unique else ''}: "
             f"{f.details or 'no details reported'}"
             for f in failures[:_LISTED_MAX]
         ) + (
             f"; and {len(failures) - _LISTED_MAX} more" if len(failures) > _LISTED_MAX else ""
         )
+        # No build job: its CREATE failed.
+        not_created = any(f.job_id is None for f in failures)
         if unique:
             header = (
-                "UNIQUE index build failed: a constraint is missing"
+                f"UNIQUE index{'' if unique == 1 else 'es'} not created: "
+                f"{'a constraint is' if unique == 1 else f'{unique} constraints are'} missing"
+                if not_created
+                else "UNIQUE index build failed: a constraint is missing"
                 if unique == 1
                 else f"UNIQUE index builds failed: {unique} constraints are missing"
-            ) + f" ({counts} failed{running})"
+            )
+            header += f" ({counts} failed{running})"
         else:
-            header = f"Secondary index builds failed ({counts}{running})"
+            what = "indexes not created" if not_created else "index builds failed"
+            header = f"Secondary {what} ({counts}{running})"
         render_notice(
             ui,
             tone="error" if unique else "warning",
             header=header,
             body=(
-                "The data loaded, but Aurora DSQL could not build "
-                f"{'this index' if len(failures) == 1 else 'these indexes'}. "
-                f"{listed}. {_notice_remedy(unique, others)} {_RECHECK}"
+                # A failed table's rows did not all load: its retry creates its indexes again.
+                f"{'The data loaded, but ' if getattr(job, 'status', None) == 'DONE' else ''}"
+                f"Aurora DSQL could not {'create' if not_created else 'build'} "
+                f"{'this index' if len(failures) == 1 else 'these indexes'}. {named}. "
+                f"{_create_remedy(failures) if not_created else _notice_remedy(unique, others)} "
+                f"{_RECHECK}"
                 + (f" {not_confirmed}" if not_confirmed else "")
             ),
         )
@@ -720,6 +774,12 @@ def render_index_builds(ui, job: object, *, now: Optional[datetime] = None) -> N
                 + "Aurora DSQL builds the indexes in the background; queries that need one "
                 "are slower until it is built. You can continue with the next step "
                 "meanwhile."
+                + (
+                    f" Before you cut over, wait for the UNIQUE ones ({_names(running_unique)}): "
+                    "each is a constraint of the source."
+                    if running_unique
+                    else ""
+                )
                 + (f" {not_confirmed}" if not_confirmed else "")
             ),
         )
@@ -735,13 +795,20 @@ def render_index_builds(ui, job: object, *, now: Optional[datetime] = None) -> N
             body=not_confirmed,
         )
         return
+    missing = bool(record.building or record.failures)  # the ones the notice above names
+    if missing and not record.completed:
+        return
     after = _after_load(record)
     finished = _hhmm(record.finished_at)
     render_notice(
         ui,
-        tone="success",
+        tone="info" if missing else "success",
         header=(
-            f"Secondary indexes built: all {record.submitted}"
+            (
+                f"Secondary indexes built: {record.completed} of {record.submitted}"
+                if missing
+                else f"Secondary indexes built: all {record.submitted}"
+            )
             + (f", the last by {finished} UTC" if finished else "")
             + (f" ({after})" if after else "")
         ),

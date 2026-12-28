@@ -79,7 +79,8 @@ cut over 여부는 Validation 단계의 결과로 결정하세요.
 | **Row counts match, but records are unverified** | 단일 컬럼 정수 키를 가진 테이블이 없어서 레코드를 하나도 대조하지 못했습니다. | **Row count + checksum**으로 다시 실행합니다. 그때까지 Cut over는 열리지 않습니다. |
 | **Tables match — cut over waits until the result covers every migrated table** | 나중에 선택한 테이블의 결과가 없습니다. | 그 테이블을 적재하고 Validation을 다시 실행하거나, **Objects to validate**에서 끕니다. |
 | **Tables match — cut over waits …** 또는 **is held …** 뒤에 CDC 변경, REPLICA IDENTITY, 소스 스키마가 나옴 | 테이블은 일치하지만 CDC가 변경을 놓쳤을 수 있습니다. | **Re-check N table(s) with CHECKSUM**이 보이면 선택합니다. [§5.5](#55-cdc-dead-letter와-cut-over), [§5.6](#56-재키잉된-postgresql-테이블과-cut-over), [§5.7](#57-소스-스키마-변경과-cut-over) 중 해당하는 절을 보세요. |
-| **Every difference is explained — accept the gap or fix the source and reload** | 누락된 행이 모두 적재할 때 저장하지 못한 행입니다. | [누락된 행](#누락된-행)을 보세요. |
+| **Tables may have changed after they were validated — cut over waits** 또는 **A Full Load is running — cut over waits until it finishes** | 비교한 뒤에 테이블을 다시 적재했거나 Schema Conversion에서 **Replace**를 실행했습니다. | 적재가 실행 중이면 끝날 때까지 기다립니다. 적재가 덜 끝난 테이블이나 **Replace**로 다시 만들어진 테이블은 먼저 적재합니다(**Retry unfinished tables** 또는 **Reload specific tables**). 그런 다음 해당 테이블을 **Re-check**합니다. |
+| **The missing rows are explained — accept the gap or fix the source and reload** | 누락된 행이 모두 적재할 때 저장하지 못한 행입니다. 그 테이블의 나머지 행은 값이 같은지 확인되지 않았습니다. | [누락된 행](#누락된-행)을 보세요. |
 | **Not ready for cut-over** | 통과하지 못한 테이블이 있거나 고아 행이 발견되었습니다. | [§5.4](#54-불일치-조사와-복구)를 보세요. |
 
 **Per-table results**에서 **match**가 아닌 테이블에는 다음 결과 중 하나가 나옵니다.
@@ -90,9 +91,12 @@ cut over 여부는 Validation 단계의 결과로 결정하세요.
 | *orphan check could not run* | 데이터는 일치하지만 고아 행 검사가 실패했습니다. | [§5.3](#53-고아-행-검사)을 보세요. |
 | **ERROR** | 테이블을 비교하지 못했습니다. 다른 테이블에는 영향이 없습니다. | 메시지에 나온 원인을 고치고 **Re-check**를 선택합니다. |
 
-**Cut over** 단계는 모든 테이블이 통과하고, 고아 행이 발견되지 않고, 5.5~5.7의 CDC 확인도 모두 통과해야
-런북을 보여 줍니다. 예외가 두 가지 있으며, 둘 다 그 단계에서 사용자가 결정해야 합니다. 하나는 설명된 차이를
+**Cut over** 단계는 모든 테이블이 통과하고, 고아 행이 발견되지 않고, 비교한 뒤에 바뀐 테이블이 없고,
+5.5~5.7의 CDC 확인도 모두 통과해야 런북을 보여 줍니다. 예외가 두 가지 있으며, 둘 다 그 단계에서 사용자가 결정해야 합니다. 하나는 설명된 차이를
 수락하는 것이고, 다른 하나는 [확인 없이 계속하기](#확인-없이-계속하기)로 CDC 확인을 건너뛰는 것입니다.
+
+새 Full Load를 시작하면 마지막 결과가 지워지므로, 적재가 끝난 뒤 Validation을 다시 실행하세요. 재시도하거나
+일부 테이블만 다시 적재하면 결과가 유지되고, 그 테이블만 **Re-check**하면 됩니다.
 
 Full load + CDC에서는 Full Load가 끝나고 CDC를 시작하기 전에 선택을 해제한 테이블을 검증하지 않습니다. 마지막
 리포트가 그 변경보다 오래되었다면 Validation을 다시 실행하세요.
@@ -107,6 +111,10 @@ Validation은 실행할 때 양쪽의 행을 셉니다. 추정치가 아니라 �
 | **Checksum** | 비교하는 컬럼의 모든 차이. | 비교에서 빠지는 컬럼의 차이. | 모든 행을 읽음 |
 | **Reconcile every record** | 타깃에 없거나 타깃에만 있는 기본 키. | 다른 컬럼의 바뀐 값. | 모든 키를 읽음 |
 
+Validation은 행을 비교할 뿐 인덱스는 비교하지 않습니다. 따라서 결과가 일치하더라도 고유 인덱스가 모두 있다는
+뜻은 아닙니다. 고유 인덱스는 **Cut over** 화면이
+확인합니다([§10.4](10-cut-over.md#고유-인덱스-확인하기)).
+
 ### 체크섬에서 빠지는 컬럼
 
 두 엔진에서 똑같은 텍스트로 표현할 수 없는 타입이 있습니다. 리포트는 이런 컬럼을 **Some columns were not
@@ -115,7 +123,9 @@ value-compared**에 보여 줍니다.
 | 소스 | 빠지는 타입 |
 |---|---|
 | MySQL | `FLOAT`, `DOUBLE`, `JSON` |
+| MySQL, 타깃 타입을 바꾼 경우 | `jsonb`로 바꾼 텍스트 컬럼 |
 | PostgreSQL | `json` (`jsonb`와 부동소수점 타입은 비교합니다) |
+| PostgreSQL, 타깃 타입을 바꾼 경우 | 정밀도가 6보다 큰 `numeric`으로 바꾼 `real` 컬럼. 정밀도가 15보다 크거나 정밀도가 없는 `numeric`으로 바꾼 `double precision` 컬럼 |
 
 이런 컬럼의 값이 다르더라도 어떤 검사로도 찾아낼 수 없습니다. 값이 중요하다면 다른 방법으로 비교하세요.
 
@@ -213,7 +223,10 @@ Validation은 보통 테이블을 작은 페이지로 나누어 읽습니다. �
 
 - 소스의 값을 한도보다 작게 줄인 뒤 테이블을 다시 적재합니다. 다시 적재하기만 해서는 해결되지 않습니다.
 - **Cut over** 단계에서 **Accept the N-row gap and continue to cut-over**를 선택합니다. 그 행들은 Aurora
-  DSQL에 없는 상태로 남습니다.
+  DSQL에 없는 상태로 남습니다. Validation을 새로 실행하거나, **Re-check**한 결과 차이가 달라지면 다시 묻습니다.
+
+행이 누락된 테이블은 체크섬이 항상 다릅니다. 따라서 체크섬으로는 그 테이블의 나머지 행의 값이 같은지 확인할 수
+없습니다.
 
 앱을 재시작하면 도구가 저장하지 못한 행의 수를 알 수 없어, 차이를 설명되지 않은 것으로 보고합니다. 이때는
 차이를 **Full Load error log**와 비교하세요.

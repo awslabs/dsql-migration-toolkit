@@ -484,10 +484,13 @@ def test_a_failed_build_is_an_index_not_created_once_its_table_has_loaded(p4d) -
     assert "boom" in r.errors  # B's own failure, as before
     assert _KEY_VALUE not in json.dumps(r.errors)
     assert r.chunks[A].status == "DONE" and not r.chunks[A].indexes_pending
-    # The failed builds leave the record (they are the error log's now): no double report.
+    # Both stay in the job's record: the error log is gone after a restart, the missing
+    # constraint is not.
     record = r.record
-    assert (record.submitted, record.completed, record.failed, record.failures) == (
-        1, 1, 0, [])
+    assert (record.submitted, record.completed, record.failed) == (3, 1, 2)
+    assert [(f.table, f.index, f.unique) for f in record.failures] == [
+        (A, "ux_a", True), (B, "ux_b", True)]
+    assert _KEY_VALUE not in record.model_dump_json()
     assert _pass_lines(p4d.activity)[-1] == (
         "warning", "Aurora DSQL built 1 of the 3 secondary index(es) on the empty table(s) "
                    "in 1 s, and 2 failed (each is listed with its table's index failures "
@@ -644,6 +647,10 @@ def test_the_rest_of_a_cut_off_table_is_submitted_when_it_is_not_there(p4d) -> N
     record = r.record
     assert record.completed_by_table == {A: 1}
     assert [(b.index, b.job_id) for b in record.building] == [("ix_a2", "job-2")]
+    # Nor its failure: a UNIQUE index whose CREATE failed is still missing.
+    assert [(f.index, f.unique, f.job_id, f.details) for f in record.failures] == [
+        ("ux_bad", True, None, "54000 more than 24 indexes")]
+    assert (record.submitted, record.completed, record.failed) == (3, 1, 1)
 
 
 def test_with_nothing_to_load_the_pass_still_completes_carried_flags(p4d) -> None:
@@ -794,7 +801,11 @@ def test_a_failed_build_on_the_thread_path_is_recorded_once_the_table_loaded(
     assert message.startswith("index not created: UNIQUE ux_orders: Aurora DSQL's build of the "
                               "index failed:")
     assert _KEY_VALUE not in message
-    assert job.index_builds.submitted == 0  # it left the record: the error log reports it
+    # Kept in the job's record too: the error log is gone after a restart.
+    record = job.index_builds
+    assert (record.submitted, record.failed) == (1, 1)
+    assert [(f.index, f.unique) for f in record.failures] == [("ux_orders", True)]
+    assert _KEY_VALUE not in record.model_dump_json()
 
 
 def test_a_thread_path_table_that_fails_after_its_recreate_drops_its_old_builds(
@@ -928,7 +939,7 @@ def test_builds_before_the_load_have_no_data_loaded_time_until_every_table_loade
     assert again.index_builds == record and "data_loaded_at" not in job.model_dump_json()
 
 
-def test_a_fold_before_the_load_counts_completions_and_drops_failures() -> None:
+def test_a_fold_before_the_load_counts_completions_and_keeps_failures() -> None:
     at = datetime(2026, 10, 26, tzinfo=timezone.utc)
     job = MigrationJob(job_id="j", index_builds=IndexBuilds(
         submitted=3, building=[_build("ix_a"), _build("ux_a"), _build("ix_b", B)],
@@ -936,13 +947,15 @@ def test_a_fold_before_the_load_counts_completions_and_drops_failures() -> None:
     reads = {(A, "ix_a"): IndexBuildRead("completed"),
              (A, "ux_a"): IndexBuildRead("failed", "could not create unique index"),
              (B, "ix_b"): None}
-    engine._fold_builds_before_load(job, reads, at + timedelta(seconds=5), {(A, "ux_a")})
+    engine._fold_builds_before_load(job, reads, at + timedelta(seconds=5))
     record = job.index_builds
-    assert (record.submitted, record.completed, record.failed) == (2, 1, 0)
-    assert [b.index for b in record.building] == ["ix_b"] and record.failures == []
+    assert (record.submitted, record.completed, record.failed) == (3, 1, 1)
+    assert [b.index for b in record.building] == ["ix_b"]
+    assert [(f.index, f.details) for f in record.failures] == [
+        ("ux_a", "could not create unique index")]
     assert record.finished_at is None
     engine._fold_builds_before_load(job, {(B, "ix_b"): IndexBuildRead("completed")},
-                                    at + timedelta(seconds=9), set())
+                                    at + timedelta(seconds=9))
     assert job.index_builds.finished_at == at + timedelta(seconds=9)
 
 

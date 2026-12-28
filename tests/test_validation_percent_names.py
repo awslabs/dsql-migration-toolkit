@@ -587,7 +587,7 @@ def test_the_identity_resync_names_each_table_and_column_as_itself(offline) -> N
         def execute(self, statement: Any, params: Any = None) -> None:
             query = _target_sent(offline, statement, params)
             self.sent.append(query)
-            if b"information_schema.columns" in query:
+            if b"information_schema.columns" in query or b"indisprimary" in query:
                 self._rows = [("a%sb",)]
             elif query.startswith(b"SELECT MAX("):
                 self._rows = [(23,)]

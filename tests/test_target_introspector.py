@@ -772,10 +772,15 @@ class _SeqCursor:
         if "is_identity" in text:
             # Only an identity column is reported -- a plain integer PK yields nothing.
             table = (parameters or ("",))[-1]
-            column = self._c.identity_by_table.get(table)
-            self._rows = [(column,)] if column else []
+            column = self._c.identity_by_table.get(table) or ()
+            self._rows = [(c,) for c in ((column,) if isinstance(column, str) else column)]
+        elif "indisprimary" in text:
+            self._rows = [(c,) for c in self._c.primary_key]
         elif "MAX(" in text:
-            self._rows = [(self._c.max_pk,)]
+            max_pk = self._c.max_pk
+            if isinstance(max_pk, dict):
+                max_pk = max_pk[text.split('MAX("', 1)[1].split('"', 1)[0]]
+            self._rows = [(max_pk,)]
         elif "RESTART WITH" in text:
             self._c.restarts.append(text)
         elif "pg_get_serial_sequence" in text and self._c.position is not None:
@@ -795,9 +800,13 @@ class _SeqCursor:
 
 
 class _SeqConnection:
-    def __init__(self, *, identity_by_table: dict, max_pk, position=None) -> None:
+    def __init__(
+        self, *, identity_by_table: dict, max_pk, position=None, primary_key=("id",)
+    ) -> None:
+        # {table: its identity column, or several in the order the catalog lists them}
         self.identity_by_table = identity_by_table
-        self.max_pk = max_pk
+        self.primary_key = primary_key
+        self.max_pk = max_pk  # one value, or {column: value}
         # (last_value, is_called) of the identity's sequence; None: not readable.
         self.position = position
         self.executed: list[str] = []
@@ -878,6 +887,145 @@ def test_sync_identity_sequences_never_reissues_ids_the_source_already_issued() 
         source_next_values={"ecommerce.orders": 151},
     )
     assert out == {"ecommerce.orders": 901}
+
+
+@pytest.mark.parametrize("listed", [("ticket_no", "id"), ("id", "ticket_no")])
+def test_every_identity_column_is_restarted_and_the_result_is_the_keys(listed) -> None:
+    """Only the first column the catalog listed was restarted. Listed before the key, the
+    second identity took the restart: cut over read the table as advanced, and the
+    application's first insert hit a duplicate key."""
+    from dsql_migrator.core.target_introspector import sync_identity_sequences
+
+    conn = _SeqConnection(
+        identity_by_table={"o": listed}, primary_key=("id",),
+        max_pk={"id": 742, "ticket_no": 7000},
+    )
+    out = sync_identity_sequences(
+        ["public.o"], connection_factory=lambda: conn,
+        # The source's counter is the key's: it does not move the other column.
+        source_next_values={"public.o": 9000}, expected_identity={"public.o"},
+    )
+    assert out == {"public.o": 9000}
+    assert [ddl.split("ALTER COLUMN ")[1] for ddl in conn.restarts] == [
+        '"id" RESTART WITH 9000', '"ticket_no" RESTART WITH 7001',
+    ]
+
+
+def test_a_second_identity_column_that_fails_fails_its_table_by_name() -> None:
+    from dsql_migrator.core.target_introspector import sync_identity_sequences
+
+    class _Fails(_SeqCursor):
+        def execute(self, statement: object, parameters: object = None) -> None:
+            super().execute(statement, parameters)
+            if 'MAX("ticket_no")' in self._c.executed[-1]:
+                raise RuntimeError("canceling statement due to statement timeout")
+
+    class _Connection(_SeqConnection):
+        def cursor(self) -> _SeqCursor:
+            return _Fails(self)
+
+    conn = _Connection(
+        identity_by_table={"o": ("ticket_no", "id")}, primary_key=("id",),
+        max_pk={"id": 742, "ticket_no": 7000},
+    )
+    out = sync_identity_sequences(["public.o"], connection_factory=lambda: conn)
+    assert out == {
+        "public.o": "column ticket_no: RuntimeError: canceling statement due to "
+        "statement timeout"
+    }
+    assert len(conn.restarts) == 1 and '"id" RESTART WITH 743' in conn.restarts[0]
+
+
+@pytest.mark.parametrize("generated", [{}, {"public.o": "id"}])
+def test_an_identity_column_beside_a_key_that_is_none_is_reported(generated) -> None:
+    """A uuid key, or an integer one kept as it is, and a serial column kept as an identity:
+    the restart was sent, but cut over said no sequence needed advancing."""
+    from dsql_migrator.core.target_introspector import sync_identity_sequences
+
+    conn = _SeqConnection(
+        identity_by_table={"o": "ticket_no"}, primary_key=("order_uuid",), max_pk=7000,
+    )
+    out = sync_identity_sequences(
+        ["public.o"], connection_factory=lambda: conn, generated_columns=generated
+    )
+    assert out == {"public.o": 7001}
+    assert len(conn.restarts) == 1 and '"ticket_no" RESTART WITH 7001' in conn.restarts[0]
+
+
+def test_a_retry_that_restarts_only_the_other_column_is_reported() -> None:
+    """The first sync moved the key and failed on the other column: the retry read as
+    nothing to advance."""
+    from dsql_migrator.core.target_introspector import sync_identity_sequences
+
+    conn = _SeqConnection(
+        identity_by_table={"o": ("ticket_no", "id")}, max_pk={"id": 742, "ticket_no": 7000},
+        position=(743, False),
+    )
+    out = sync_identity_sequences(["public.o"], connection_factory=lambda: conn)
+    assert out == {"public.o": 7001}
+    assert len(conn.restarts) == 1 and '"ticket_no" RESTART WITH 7001' in conn.restarts[0]
+
+
+def test_a_key_that_fails_leaves_the_other_columns_for_the_retry() -> None:
+    from dsql_migrator.core.target_introspector import sync_identity_sequences
+
+    class _Fails(_SeqCursor):
+        def execute(self, statement: object, parameters: object = None) -> None:
+            super().execute(statement, parameters)
+            if 'MAX("id")' in self._c.executed[-1]:
+                raise RuntimeError("the connection is lost")
+
+    class _Connection(_SeqConnection):
+        def cursor(self) -> _SeqCursor:
+            return _Fails(self)
+
+    conn = _Connection(
+        identity_by_table={"o": ("ticket_no", "id")}, max_pk={"id": 742, "ticket_no": 7000},
+    )
+    out = sync_identity_sequences(["public.o"], connection_factory=lambda: conn)
+    # The key's own reason, and nothing sent on the connection it lost.
+    assert out == {"public.o": "RuntimeError: the connection is lost"}
+    assert conn.restarts == [] and conn.closed
+
+
+@pytest.mark.parametrize("generated", [{}, {"public.o": "id"}])
+@pytest.mark.parametrize("others", [("a_no",), ("a_no", "b_no")])
+def test_a_plain_key_beside_another_identity_column_is_still_reported(others, generated) -> None:
+    """With one such column, it took the key's restart and read as the key: an INSERT without
+    the key then failed after cut over."""
+    from dsql_migrator.core.target_introspector import (
+        NOT_AN_IDENTITY_REASON,
+        sync_identity_sequences,
+    )
+
+    conn = _SeqConnection(identity_by_table={"o": others}, max_pk={"a_no": 90, "b_no": 90})
+    out = sync_identity_sequences(
+        ["public.o"], connection_factory=lambda: conn, expected_identity={"public.o"},
+        source_next_values={"public.o": 5001}, generated_columns=generated,
+    )
+    assert out == {"public.o": NOT_AN_IDENTITY_REASON}
+    # The other columns still continue past their own rows, never at the key's counter.
+    assert [ddl.split("ALTER COLUMN ")[1] for ddl in conn.restarts] == [
+        f'"{column}" RESTART WITH 91' for column in others
+    ]
+
+
+def test_an_auto_increment_column_outside_the_primary_key_keeps_its_counter() -> None:
+    """MySQL allows AUTO_INCREMENT on any indexed column (a uuid key beside a running number):
+    the source's counter is that column's, and it is the one the conversion made an identity."""
+    from dsql_migrator.core.target_introspector import sync_identity_sequences
+
+    conn = _SeqConnection(
+        identity_by_table={"o": "order_no"}, primary_key=("order_uuid",), max_pk=90,
+    )
+    out = sync_identity_sequences(
+        ["shop.o"], connection_factory=lambda: conn, expected_identity={"shop.o"},
+        source_next_values={"shop.o": 5001}, generated_columns={"shop.o": "order_no"},
+    )
+    assert out == {"shop.o": 5001}
+    assert [ddl.split("ALTER COLUMN ")[1] for ddl in conn.restarts] == [
+        '"order_no" RESTART WITH 5001'
+    ]
 
 
 def test_a_key_the_conversion_makes_an_identity_but_the_target_does_not_is_reported() -> None:

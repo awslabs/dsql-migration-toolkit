@@ -4975,7 +4975,7 @@ def test_one_explained_table_does_not_soften_a_run_with_a_real_mismatch() -> Non
     _render_verdict(verdict, summary, _drift_na())
     verdict_body = verdict.body()
     assert "Not ready for cut-over" in verdict_body
-    assert "Nothing unexplained" not in verdict_body
+    assert "The missing rows are explained" not in verdict_body
     # It points out the known part rather than leaving all of it to be re-investigated.
     assert "already reported" in verdict_body
 
@@ -5050,8 +5050,9 @@ def test_verdict_says_what_is_outstanding_instead_of_review_the_failures() -> No
     assert "blocked" not in body.lower()
     # It names the decision and matches the Cut over step's wording so the two screens
     # read as the same situation.
-    assert "Every difference is explained" in body
-    assert "Nothing unexplained" in body
+    assert "The missing rows are explained" in body
+    # The rows only: a table with a dropped row never matches by checksum.
+    assert "did not prove the values of the other rows" in body
     assert "3 rows the migration could not store" in body
     # Both real options are offered: close the gap, or accept it knowingly.
     assert "reload those tables" in body
@@ -5615,7 +5616,7 @@ def test_cutover_screen_offers_the_sign_off_and_unlocks_only_after_it() -> None:
     ui, state = _render_cutover_screen(summary_kind="explained", accepted=False)
     body = ui.body()
     # Not the old dead end: the acknowledgement is offered...
-    assert "Every difference is explained" in body
+    assert "The missing rows are explained" in body
     assert "gap and continue to cut-over" in body
     # ...and the alternative (reach a real match) is named.
     assert "fix the source value(s)" in body
@@ -5630,7 +5631,7 @@ def test_cutover_screen_offers_the_sign_off_and_unlocks_only_after_it() -> None:
     # Released -- but it must still read as a knowingly-short target, not a clean match.
     assert "Cutting over with an accepted gap" in accepted_body
     assert "will be absent on DSQL after cut-over" in accepted_body
-    assert "Every difference is explained" not in accepted_body
+    assert "The missing rows are explained" not in accepted_body
 
 
 def test_cutover_screen_button_actually_records_the_acceptance() -> None:
@@ -5661,7 +5662,7 @@ def test_cutover_screen_stays_shut_on_an_unexplained_mismatch() -> None:
         assert "acknowledge that gap here" in body, accepted
         assert "Cutting over with an accepted gap" not in body, accepted
         assert "gap and continue to cut-over" not in body, accepted
-        assert "Every difference is explained" not in body, accepted
+        assert "The missing rows are explained" not in body, accepted
 
 
 def test_validation_state_defaults_to_not_accepting_the_gap() -> None:

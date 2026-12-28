@@ -2060,6 +2060,10 @@ def test_index_name_is_extracted_for_the_failure_message() -> None:
     assert _index_name_of('CREATE INDEX ASYNC "ix_a" ON "t" ("c")') == "ix_a"
     assert _index_name_of('CREATE UNIQUE INDEX ASYNC "ix_b" ON "t" ("c")') == "ix_b"
     assert _index_name_of("CREATE INDEX ix_c ON t (c)") == "ix_c"
+    # As the catalog names it: a quoted name whole, an unquoted one folded.
+    assert _index_name_of('CREATE UNIQUE INDEX ASYNC "ux ""a"" (b)" ON "t" ("c")') == (
+        'ux "a" (b)')
+    assert _index_name_of("CREATE INDEX ASYNC Ix_D ON t (c)") == "ix_d"
     # Unexpected shape degrades to a truncated DDL rather than raising.
     assert _index_name_of("SOMETHING ELSE") == "SOMETHING ELSE"
 

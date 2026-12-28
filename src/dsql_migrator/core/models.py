@@ -318,7 +318,7 @@ class ColumnDef(BaseModel):
         default=None,
         description=(
             "The APPLIED DSQL target type for this column (converter vocabulary, e.g. "
-            "'boolean' / 'smallint' / 'numeric' / 'timestamptz'), when known. Set only by "
+            "'boolean' / 'smallint' / 'numeric(12,2)' / 'timestamptz'), when known. Set only by "
             "Validation so its per-cell CHECKSUM renders each side by how the value was "
             "actually STORED on the target -- honoring a Schema-Conversion target-type "
             "remap (e.g. TINYINT(1) kept as smallint) instead of re-deriving the kind from "
@@ -1366,8 +1366,9 @@ class IndexBuild(BaseModel):
     ``index`` is the name the catalog stores; ``job_id`` the build's id the statement
     answered with (``None`` when it answered none), read back from ``sys.jobs`` by that id.
     ``details`` (a failed build only) is Aurora DSQL's reason, first line, with any
-    ``Key (...)=(...)`` part removed: value-free (Property 7). A failed UNIQUE build is a
-    missing constraint. Frozen; fields are left out of the payload while unset.
+    ``Key (...)=(...)`` part removed: value-free (Property 7). A failure with no ``job_id`` is
+    an index whose ``CREATE`` itself failed. A failed UNIQUE build is a missing constraint.
+    Frozen; fields are left out of the payload while unset.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -2339,8 +2340,9 @@ class TableValidationResult(BaseModel):
     matched: bool
     # Columns OMITTED from the CHECKSUM because no byte-identical cross-engine text form
     # exists: JSON always, plus FLOAT/DOUBLE for a MySQL source only (a PostgreSQL
-    # source's floats are compared -- one to_jsonb expression renders both ends; see
-    # validation_sql._checksum_omits_column, the single definition of this set).
+    # source's floats are compared -- one to_jsonb expression renders both ends), and a few
+    # columns whose target type was edited (see validation_sql._checksum_omits_column, the
+    # single definition of this set).
     # A difference confined to such a NON-KEY column is
     # NOT detected by any mode (row count is invariant under an in-place edit; reconcile
     # compares PK presence, not values), so a CHECKSUM match means "every column EXCEPT
@@ -2430,12 +2432,21 @@ class TableValidationResult(BaseModel):
         Requires an exact match, not merely "some rows were quarantined": a table that
         dropped 1 row but is 4 rows short has 3 rows unaccounted for, and calling that
         "expected" is how a real loss would slip through the one check meant to catch
-        it. Only meaningful when the table did not match and something was dropped.
+        it. A record reconciliation that ran must agree: 5 missing and 2 extra rows leave
+        the same deficit as 3 dropped ones. Only meaningful when the table did not match
+        and something was dropped.
         """
         return (
             not self.matched
             and self.rows_quarantined > 0
             and self.deficit == self.rows_quarantined
+            and (
+                self.reconcile is None
+                or (
+                    self.reconcile.extra_on_target == 0
+                    and self.reconcile.missing_on_target == self.rows_quarantined
+                )
+            )
             # Values in an excluded column are not explained by dropped rows.
             and not self.excluded_values_block
             # Nor is an orphan check that could not run (G140): accepting the gap must not

@@ -195,7 +195,9 @@ from dsql_migrator.ui.data_migration._index_builds import (  # noqa: F401
     _fold_builds_before_load,
     _merge_index_builds,
     _stamp_data_loaded,
+    _unsettled_index_builds,
     _void_index_builds,
+    index_failure_record,
 )
 from dsql_migrator.ui.data_migration._models import (
     is_quarantine_message,
@@ -517,9 +519,10 @@ def identity_sync_extras(
     table_names: "Sequence[str]",
 ) -> "dict[str, object]":
     """The keyword arguments every identity sync passes beyond the tables: the source's
-    own counters (a floor, so ids it issued and deleted are not issued again) and the
+    own counters (a floor, so ids it issued and deleted are not issued again), the
     tables whose applied conversion makes the key an identity (one that is not an identity
-    on the target is then reported, never a quiet no-op). Empty entries are left out."""
+    on the target is then reported, never a quiet no-op) and the generated column both are
+    about. Empty entries are left out."""
     from dsql_migrator.ui.schema_conversion_apply import identity_from_ddl
 
     names = set(table_names)
@@ -536,6 +539,9 @@ def identity_sync_extras(
     }
     if expected:
         extras["expected_identity"] = expected
+    generated = {t.name: t.auto_increment_column for t in in_scope if t.auto_increment_column}
+    if generated:
+        extras["generated_columns"] = generated
     return extras
 
 
@@ -711,6 +717,23 @@ def _index_build_of(table: str, ddl: object, job_id: Optional[str]) -> IndexBuil
         unique=bool(_UNIQUE_INDEX_DDL_RE.match(text)),
         job_id=str(job_id) if job_id else None,
     )
+
+
+def _index_failure_records(
+    table: str, failures: "Sequence[object]"
+) -> "tuple[list[IndexBuild], list[IndexBuild]]":
+    """``(not confirmed, failed)``: the records of the indexes of ``table`` the importer
+    reported failed. One whose CREATE may have landed is recorded as a build with no job id,
+    which the step's watch looks for by its name."""
+    unconfirmed: list[IndexBuild] = []
+    failed: list[IndexBuild] = []
+    for failure in failures or ():
+        record = index_failure_record(table, failure)
+        if is_unconfirmed_index_failure(failure):
+            unconfirmed.append(record.model_copy(update={"details": None}))
+        else:
+            failed.append(record)
+    return unconfirmed, failed
 
 
 def _void_recorded_index_builds(handle: JobHandle, tables: "Collection[str]") -> None:
@@ -4336,14 +4359,19 @@ def _submit_indexes_before_load(
             outcome.owed[name] = list(owed)
         if failures:
             outcome.failures.setdefault(name, []).extend(failures)
+        # The wait reads only the builds Aurora DSQL accepted: a CREATE that may have landed
+        # would hold the load to the bound when it did not.
         outcome.builds.extend(builds)
         # When its last build went in: a job id Aurora DSQL does not list yet is "still
         # building" for 15 minutes from there (P4b), never a failure at once.
         outcome.submitted_at = datetime.now(timezone.utc)
-        if builds:
+        unconfirmed, failed = _index_failure_records(name, failures)
+        if builds or unconfirmed or failed:
             handle.update(
-                lambda job, n=name, b=tuple(builds): _merge_index_builds(
-                    job, n, b, recreated=True, before_load=True
+                lambda job, n=name, b=(*builds, *unconfirmed), f=tuple(failed): (
+                    _merge_index_builds(
+                        job, n, b, failures=f, recreated=True, before_load=True
+                    )
                 )
             )
 
@@ -4438,8 +4466,8 @@ def _wait_for_index_builds_before_load(
     ``_index_build_reader``: ``index_build_states``, ``pg_index`` once Aurora DSQL no longer
     lists a job; never another ``sys.jobs`` row, never ``sys.wait_for_job``): right after the
     submissions, then 1 s later, doubling to 5 s apart. Each read is folded into the job's
-    record as the Data Migration step's watch folds it (P4b) -- a completed build is counted
-    -- except that a build Aurora DSQL reports failed leaves the record and joins its table's
+    record as the Data Migration step's watch folds it (P4b): a completed build is counted,
+    and one Aurora DSQL reports failed stays there as a failure. It also joins its table's
     ``failures``: an index the run could not create, reported with the table's other index
     failures once its data has loaded (a failed UNIQUE build is a missing constraint). A
     heartbeat per read: one slice of a deliberate wait. It ends when every build settled, on
@@ -4485,11 +4513,8 @@ def _wait_for_index_builds_before_load(
                         _failed_build_failure(build)
                     )
                 failed += len(failed_now)
-                gone = {(build.table, build.index) for build in failed_now}
                 handle.update(
-                    lambda job, r=reads, at=read_at, g=gone: _fold_builds_before_load(
-                        job, r, at, g
-                    )
+                    lambda job, r=reads, at=read_at: _fold_builds_before_load(job, r, at)
                 )
             else:
                 unanswered += 1
@@ -4690,27 +4715,41 @@ def _run_deferred_index_pass(
 
         checked = set(verify or ())
 
-        def _merge(job: MigrationJob, name: str, builds: "Sequence[IndexBuild]") -> None:
+        def _merge(
+            job: MigrationJob, name: str, builds: "Sequence[IndexBuild]",
+            failed: "Sequence[IndexBuild]" = (),
+        ) -> None:
             # A table whose submissions before its rows stopped partway (P4d) was not
             # recreated since: the builds it got then are of this relation and stay.
             _merge_index_builds(
-                job, name, builds, recreated=name in ddls_by_table and name not in checked,
+                job, name, builds, failures=failed,
+                recreated=name in ddls_by_table and name not in checked,
                 data_loaded_at=data_loaded_at,
             )
 
-        def _clear(name: str, builds: "Sequence[IndexBuild]" = ()) -> None:
+        def _clear(
+            name: str, builds: "Sequence[IndexBuild]" = (),
+            failed: "Sequence[IndexBuild]" = (),
+        ) -> None:
             # P4b: its builds are recorded in the update that clears its flag.
-            def _mutate(job: MigrationJob, n: str = name, b: tuple = tuple(builds)) -> None:
+            def _mutate(
+                job: MigrationJob, n: str = name, b: tuple = tuple(builds),
+                f: tuple = tuple(failed),
+            ) -> None:
                 _clear_indexes_pending(job, n)
-                _merge(job, n, b)
+                _merge(job, n, b, f)
 
             handle.update(_mutate)
             remaining.remove(name)
 
-        def _keep(name: str, builds: "Sequence[IndexBuild]") -> None:
+        def _keep(
+            name: str, builds: "Sequence[IndexBuild]", failed: "Sequence[IndexBuild]" = ()
+        ) -> None:
             # A table that stays flagged: the builds it did submit run all the same.
-            if builds:
-                handle.update(lambda job, n=name, b=tuple(builds): _merge(job, n, b))
+            if builds or failed:
+                handle.update(
+                    lambda job, n=name, b=tuple(builds), f=tuple(failed): _merge(job, n, b, f)
+                )
 
         recorded = {"builds": 0, "tables": 0}
 
@@ -4784,7 +4823,8 @@ def _run_deferred_index_pass(
                         )
                     except IndexTargetUnreachable as exc:
                         _record_failures(name, exc.failures)
-                        _keep(name, builds)
+                        unconfirmed, failed = _index_failure_records(name, exc.failures)
+                        _keep(name, [*builds, *unconfirmed], failed)
                         _count(builds)
                         log_activity(
                             ActivityCategory.FULL_LOAD,
@@ -4809,7 +4849,8 @@ def _run_deferred_index_pass(
                         _count(builds)
                         continue
                     _record_failures(name, failures)
-                    _clear(name, builds)
+                    unconfirmed, failed = _index_failure_records(name, failures)
+                    _clear(name, [*builds, *unconfirmed], failed)
                     _count(builds)
         if stopped:
             log_activity(
@@ -5810,7 +5851,7 @@ def _log_identity_sequence_sync_outcome(synced: "Mapping[str, object]") -> None:
             "identity sequences synced",
             status=ActivityStatus.SUCCESS,
             detail=(
-                f"{len(advanced)} identity primary key(s) advanced past the loaded "
+                f"Identity sequences of {len(advanced)} table(s) advanced past the loaded "
                 f"rows so the application's first insert after cut-over cannot collide: "
                 f"{detail}"
             ),
@@ -6956,6 +6997,9 @@ def run_full_load(
     # submitting (its chunks flagged indexes_pending). Flagged again at seeding, so a table
     # this run appends to still gets them in its index pass, minus the ones that exist.
     carried_index_pending: "Collection[str]" = (),
+    # The previous Full Load's record of its index builds: a table this run appends to keeps
+    # the ones still building or failed, so a missing UNIQUE index stays on the step.
+    prior_index_builds: "Optional[IndexBuilds]" = None,
 ) -> None:
     """Drive the Full Load export/import pipeline for the selected ``tables``.
 
@@ -7001,6 +7045,8 @@ def run_full_load(
         _seed_chunks(job, table_names)
         if _carried:
             _mark_indexes_pending(job, _carried)
+        if prior_index_builds is not None:
+            job.index_builds = _unsettled_index_builds(prior_index_builds, table_names)
 
     handle.update(_seed)
     log_activity(

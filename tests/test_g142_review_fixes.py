@@ -37,6 +37,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import dsql_migrator.ui.cutover as cutover
 import dsql_migrator.ui.data_migration._fk_validation as fkv
 import dsql_migrator.ui.data_migration._foreign_keys as fk_pass
 import dsql_migrator.ui.data_migration._full_load_engine as engine
@@ -73,6 +74,13 @@ def _read(*, present=True, validated=False, status=None, details=None):
     return ForeignKeyValidationRead(
         present=present, validated=validated, job_status=status, job_details=details
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_index_check(monkeypatch):
+    """Cut over's own read of the UNIQUE indexes (tests/test_cutover_indexes.py) is one more
+    job; the ones counted here are the foreign keys'."""
+    monkeypatch.setattr(cutover, "_run_cutover_index_check", lambda *_a, **_k: None)
 
 
 class _Jobs:

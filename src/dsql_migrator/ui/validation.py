@@ -125,6 +125,7 @@ from dsql_migrator.ui.cutover_defaults import (
     CutoverDefaultsSnapshot,
     CutoverRestoreOutcome,
 )
+from dsql_migrator.ui.cutover_indexes import CutoverIndexCheck
 from dsql_migrator.ui.cutover_objects import CutoverObjectsCheck
 from dsql_migrator.ui.connect import make_source_engine_factory
 from dsql_migrator.ui.data_migration import DataMigrationStore
@@ -239,7 +240,7 @@ class ValidationInputs:
     # verdict -- the rows really are missing -- it only explains the shortfall.
     quarantined_by_table: dict[str, int] = field(default_factory=dict)
     # Applied DSQL target types per table ({table: {column: target_type}}) in the
-    # converter's postgres vocabulary (parse_target_column_types of the APPLIED DDL).
+    # converter's postgres vocabulary (checksum_target_types of the APPLIED DDL).
     # Set from the Schema-Conversion result so the CHECKSUM renders each column by how
     # it was actually STORED -- honoring a target-type remap (e.g. TINYINT(1) kept as
     # smallint). Empty (default) uses the source-derived default mapping. run_validation
@@ -378,7 +379,7 @@ def _apply_target_types(
     """Stamp each column's APPLIED DSQL target type onto the TableDef (model copies).
 
     ``target_types`` maps table -> {column: applied_target_type} (converter postgres
-    vocabulary, from parse_target_column_types of the applied DDL). The Validator's
+    vocabulary, from checksum_target_types of the applied DDL). The Validator's
     CHECKSUM render prefers ``column.target_type``, so a Schema-Conversion target-type
     remap (e.g. TINYINT(1) kept as smallint) is compared by how the value was STORED
     instead of the default source-derived mapping -- which would else false-mismatch
@@ -805,6 +806,25 @@ class ValidationSummary:
         quarantine it reported work that does not exist.
         """
         return max(0, self.mismatched_tables - len(self.quarantine_explained_tables))
+
+
+def _explained_gaps(report: ValidationReport) -> "dict[str, int]":
+    """``{table: dropped rows}`` of the tables whose whole shortfall is explained."""
+    return {
+        item.table: item.rows_quarantined
+        for item in report.items
+        if item.deficit_explained_by_quarantine
+    }
+
+
+def explained_gap_unproven(tables: "Sequence[str]") -> str:
+    """What an explained row gap leaves open, in the words both screens use: a table with a
+    dropped row can never match by checksum, and a row count reads no value."""
+    return (
+        "This validation did not prove the values of the other rows in "
+        f"{bounded_table_names(list(tables))}: a row count does not compare values, and a "
+        "checksum always differs while a row is missing."
+    )
 
 
 def cutover_release_state(
@@ -1633,6 +1653,127 @@ def validation_scope_gap(
     return missing, extra
 
 
+@dataclass(frozen=True)
+class StaleTables:
+    """Tables of the current report whose Aurora DSQL copy changed after they were compared
+    (:func:`validation_stale_tables`). False when there is none."""
+
+    loading: bool = False
+    unfinished: tuple[str, ...] = ()
+    recreated: tuple[str, ...] = ()
+    reloaded: tuple[str, ...] = ()
+
+    def __bool__(self) -> bool:
+        return bool(self.loading or self.unfinished or self.recreated or self.reloaded)
+
+
+def validation_stale_tables(
+    validation_state: "ValidationState", migration_state: object, job_manager: object
+) -> StaleTables:
+    """What changed on Aurora DSQL since the current report compared it: the report must not
+    release cut over for rows it never read. One job read, no other I/O.
+
+    ``loading``: a retry or a reload writes rows now (one that only submits indexes keeps
+    every table loaded, so it does not count). ``unfinished``: the last load did not
+    complete the table. ``recreated``: a schema REPLACE ran on it -- one that failed may have
+    left it as it was -- and nothing loaded it since. ``reloaded``: its last load ended after
+    its comparison started, so a re-check is all it needs. A table no longer selected is left
+    out. A report saved without its compare times is dated by when it finished. (A NEW Full
+    Load discards the report instead.)
+    """
+    from dsql_migrator.ui.data_migration._cdc_status import _current_job
+    from dsql_migrator.ui.data_migration._models import _utc
+
+    report = validation_state.result
+    if report is None:
+        return StaleTables()
+    job = (
+        _current_job(job_manager, getattr(migration_state, "job_id", None))  # type: ignore[arg-type]
+        if job_manager is not None
+        else None
+    )
+    chunks = {c.chunk_id: c for c in getattr(job, "chunks", None) or ()}
+    if getattr(job, "status", None) in ("PENDING", "RUNNING") and (
+        not chunks or any(c.status != "DONE" for c in chunks.values())
+    ):
+        return StaleTables(loading=True)
+    selected = _migrated_tables(migration_state)
+    scope = None if selected is None else set(selected)
+    recreated_at = validation_state.tables_recreated_at
+    unfinished: list[str] = []
+    recreated: list[str] = []
+    reloaded: list[str] = []
+    for name in dict.fromkeys(item.table for item in report.items):
+        if scope is not None and name not in scope:
+            continue
+        chunk = chunks.get(name)
+        if chunk is not None and chunk.status != "DONE":
+            unfinished.append(name)
+            continue
+        compared = validation_state.compared_from(name) or validation_state.completed_at
+        if compared is None:
+            continue
+        compared = _utc(compared)
+        loaded = getattr(chunk, "finished_at", None)
+        loaded = _utc(loaded) if loaded is not None else None
+        emptied = recreated_at.get(name)
+        if emptied is not None and _utc(emptied) > compared and (
+            loaded is None or loaded <= _utc(emptied)
+        ):
+            recreated.append(name)
+        elif loaded is not None and loaded > compared:
+            reloaded.append(name)
+    return StaleTables(
+        unfinished=tuple(unfinished), recreated=tuple(recreated), reloaded=tuple(reloaded)
+    )
+
+
+def stale_tables_hold(
+    stale: StaleTables, *, where: str = "on the Validation step"
+) -> "tuple[str, str, str]":
+    """``(tone, header, body)`` of the hold on ``stale`` (true), the same on Validation and
+    Cut over. ``where``: where the reader finds the re-check."""
+    if stale.loading:
+        return (
+            "info",
+            "A Full Load is running — cut over waits until it finishes",
+            "It changes tables this validation compared. When it finishes, re-check the "
+            f"tables it loaded {where}.",
+        )
+    parts: list[str] = []
+    if stale.unfinished:
+        listed, one = _scope_missing_names(stale.unfinished)
+        parts.append(
+            f"{listed} {'is' if one else 'are'} not completely loaded: choose Retry "
+            "unfinished tables on the Data Migration step."
+        )
+    if stale.recreated:
+        listed, one = _scope_missing_names(stale.recreated)
+        # Conditional: a Replace that failed may have dropped nothing.
+        parts.append(
+            f"Schema Conversion ran Replace on {listed} after this validation. "
+            + (
+                "If that recreated the table, its rows are gone: load it again "
+                if one
+                else "The tables that it recreated have lost their rows: load them again "
+            )
+            + "on the Data Migration step (Reload specific tables)."
+        )
+    if stale.reloaded:
+        listed, one = _scope_missing_names(stale.reloaded)
+        parts.append(
+            f"{listed} {'was' if one else 'were'} loaded again after this validation."
+        )
+    one = len(stale.unfinished) + len(stale.recreated) + len(stale.reloaded) == 1
+    lead = "Then re-check" if stale.unfinished or stale.recreated else "Re-check"
+    parts.append(f"{lead} {'it' if one else 'them'} {where}.")
+    return (
+        "warning",
+        "Tables may have changed after they were validated — cut over waits",
+        " ".join(parts),
+    )
+
+
 def _scope_missing_names(missing: "Sequence[str]") -> "tuple[str, bool]":
     """``(listed, one)`` for the scope-gap copy."""
     return bounded_table_names(list(missing)), len(missing) == 1
@@ -2241,6 +2382,9 @@ class ValidationState:
         self._compared_run_start: Optional[datetime] = None
         self._compared_overrides: dict[str, datetime] = {}
         self._recheck_started_wall: Optional[datetime] = None
+        # When a schema REPLACE last ran on each table (``note_tables_recreated``).
+        # Persisted with the report.
+        self._tables_recreated_at: dict[str, datetime] = {}
         # The operator's recorded decision to cut over without the full CDC dead-letter
         # check (a core.models.CdcDlqWaiver), scoped to the state it was made on; a new
         # verdict drops it. Persisted with the report.
@@ -2324,6 +2468,10 @@ class ValidationState:
         # the live target).
         self._cutover_objects_check: "Optional[CutoverObjectsCheck]" = None
         self._cutover_objects_check_job_id: Optional[str] = None
+        # What Aurora DSQL has of the UNIQUE indexes, and the job that reads it, on the same
+        # terms; Cut over starts the read itself.
+        self._cutover_index_check: "Optional[CutoverIndexCheck]" = None
+        self._cutover_index_check_job_id: Optional[str] = None
         # The triggers Aurora DSQL has on each table whose CHECKSUM differs in the current
         # report ({table: (trigger, ...)}), read once after a run or a re-check that finds
         # such a table. Session-only, never snapshotted (a claim about the live target): a
@@ -2351,6 +2499,22 @@ class ValidationState:
             # ...and the dropped tables took their triggers with them.
             self._checksum_triggers = {}
 
+    def note_tables_recreated(
+        self, tables: "Iterable[str]", *, at: Optional[datetime] = None
+    ) -> None:
+        """A schema REPLACE runs on ``tables``: a comparison that started before now may no
+        longer describe them (:func:`validation_stale_tables`). Kept across a new run, which
+        is dated against it."""
+        stamp = at or datetime.now(timezone.utc)
+        with self._lock:
+            self._tables_recreated_at.update({name: stamp for name in tables})
+
+    @property
+    def tables_recreated_at(self) -> "dict[str, datetime]":
+        """``{table: when a schema REPLACE last ran on it}`` (UTC)."""
+        with self._lock:
+            return dict(self._tables_recreated_at)
+
     def _clear_cutover_fk_outcomes_locked(self) -> None:
         """Forget the cut-over foreign-key and DEFAULT-restore outcomes (lock held).
 
@@ -2366,7 +2530,8 @@ class ValidationState:
         re-read (a recreate brings them back). The running restore job id is KEPT, so the
         reverse gate still sees it. The **Check Aurora DSQL** result of the triggers and
         routines goes with its job id, so a check still running stores nothing (a REPLACE
-        drops a table's triggers).
+        drops a table's triggers); so does the one of the UNIQUE indexes (it drops those
+        too).
         """
         self._cutover_fk_apply = None
         self._cutover_fk_apply_job_id = None
@@ -2378,6 +2543,8 @@ class ValidationState:
         self._invalidate_cutover_defaults_locked()
         self._cutover_objects_check = None
         self._cutover_objects_check_job_id = None
+        self._cutover_index_check = None
+        self._cutover_index_check_job_id = None
 
     def _clear_verdict_scoped_cutover_locked(self) -> None:
         """Forget what belongs to ONE verdict: the cut-over identity sync and the gate
@@ -2386,9 +2553,11 @@ class ValidationState:
         A new verdict (``set_result``) and a re-run's start (``clear_outputs``) drop them:
         the target may have advanced since, so a stale red "identity sync failed" or a
         waiver signed against the previous comparison must not carry onto a run it does
-        not describe. A schema REPLACE (``clear_cutover_outcomes``) keeps them -- the
-        verdict they belong to still stands.
+        not describe. A schema REPLACE (``clear_cutover_outcomes``) keeps them: the report
+        stays, and Cut over waits until the replaced tables are compared again
+        (:func:`validation_stale_tables`).
         """
+        self.accept_explained_gap = False
         self._cutover_identity_sync = None
         self._cutover_identity_sync_failed = None
         self._cutover_identity_sync_covered = None
@@ -2555,6 +2724,32 @@ class ValidationState:
         with self._lock:
             return self._cutover_objects_check_job_id
 
+    # -- cut-over check of the UNIQUE indexes ----------------------------------------
+
+    def begin_cutover_index_check(self, job_id: str) -> None:
+        """A read of the UNIQUE indexes starts as ``job_id``: the previous result goes."""
+        with self._lock:
+            self._cutover_index_check = None
+            self._cutover_index_check_job_id = job_id
+
+    def finish_cutover_index_check(self, check: "CutoverIndexCheck", job_id: str) -> bool:
+        """Store what ``job_id`` read, only while it is still the current check."""
+        with self._lock:
+            if job_id != self._cutover_index_check_job_id:
+                return False
+            self._cutover_index_check = check
+            return True
+
+    @property
+    def cutover_index_check(self) -> "Optional[CutoverIndexCheck]":
+        with self._lock:
+            return self._cutover_index_check
+
+    @property
+    def cutover_index_check_job_id(self) -> Optional[str]:
+        with self._lock:
+            return self._cutover_index_check_job_id
+
     def set_cutover_fk_apply_job(self, job_id: Optional[str]) -> None:
         """Record the submitted cut-over foreign-key apply job (re-entrancy guard)."""
         with self._lock:
@@ -2699,6 +2894,7 @@ class ValidationState:
         cdc_dlq_waiver: object = None,
         replica_identity_waiver: object = None,
         catalog_drift_waiver: object = None,
+        tables_recreated_at: "Optional[Mapping[str, datetime]]" = None,
     ) -> None:
         """Re-hydrate a persisted result on reconnect (no elapsed time available).
 
@@ -2733,6 +2929,7 @@ class ValidationState:
             self.cutover_dlq_waiver = cdc_dlq_waiver
             self.cutover_replica_identity_waiver = replica_identity_waiver
             self.cutover_catalog_drift_waiver = catalog_drift_waiver
+            self._tables_recreated_at = dict(tables_recreated_at or {})
             self._checksum_triggers = {}
 
     @property
@@ -2867,6 +3064,9 @@ class ValidationState:
                 self._result, new_items, orphan_findings=orphan_findings,
                 orphan_unchecked=orphan_unchecked,
             )
+            # The operator accepted these rows of these tables, not any later gap.
+            if _explained_gaps(merged) != _explained_gaps(self._result):
+                self.accept_explained_gap = False
             self._result = merged
             names = {item.table for item in new_items} & {
                 item.table for item in merged.items
@@ -2879,6 +3079,9 @@ class ValidationState:
             if self._recheck_started_wall is not None:
                 for name in names:
                     self._compared_overrides[name] = self._recheck_started_wall
+            # A re-check follows a reload, which creates the tables' indexes again.
+            self._cutover_index_check = None
+            self._cutover_index_check_job_id = None
             # The report is no longer purely the restored snapshot -- part of it was
             # just measured live, so the "restored, may be stale" banner would be
             # misleading. The re-check note takes over the as-of story.
@@ -3153,12 +3356,12 @@ def build_validation_screen(
         if conv_state is None:
             return {}
         try:
-            from dsql_migrator.core.converter import parse_target_column_types
+            from dsql_migrator.core.validation_sql import checksum_target_types
 
             _conversion, applied = session_applied_conversions(session, inv, conv_state)
             out: dict[str, dict[str, str]] = {}
             for name, conversion in applied.items():
-                types = parse_target_column_types(conversion.target_ddl)
+                types = checksum_target_types(conversion.target_ddl)
                 if types:
                     out[name] = types
             return out
@@ -3539,6 +3742,11 @@ def build_validation_screen(
                     _held = None
                 if _held:
                     _held_clause = (_held_clause or "") + _held
+            # ...nor the hold on tables loaded while they were compared.
+            if validation_stale_tables(validation_state, migration_state, job_manager):
+                _held_clause = (
+                    _held_clause or ""
+                ) + "; cut over held: tables may have changed while they were compared"
             # The CHECKSUM pass, named per reason (each table once): dead-lettered, then
             # REPLICA IDENTITY, then a source schema change -- as the state holds them now.
             _dlq_pass, _ri_pass, _g4_pass = forced_checksum_partition(
@@ -3690,7 +3898,7 @@ def build_validation_screen(
                     "identity sequences re-synced",
                     status=ActivityStatus.SUCCESS,
                     detail=(
-                        f"{len(advanced)} identity primary key(s) advanced past the "
+                        f"Identity sequences of {len(advanced)} table(s) advanced past the "
                         f"current target rows so the application's first insert after "
                         f"cut-over cannot collide: {detail}"
                     ),
@@ -4309,6 +4517,9 @@ def build_validation_screen(
                     },
                     scope_missing=_scope_missing,
                     scope_extra=_scope_extra,
+                    stale=validation_stale_tables(
+                        validation_state, migration_state, job_manager
+                    ),
                     cdc_gate=_dlq_gate,
                     replica_identity_gate=_ri_gate,
                     catalog_drift_gate=_g4_gate,
@@ -5290,6 +5501,7 @@ def _render_result(
     migration_type: "Optional[object]" = None,
     full_load_record: bool = True,
     checksum_trigger_lines: "Optional[Mapping[str, str]]" = None,
+    stale: StaleTables = StaleTables(),
 ) -> None:
     """Render the cut-over readiness report: verdict, checks, then the details.
 
@@ -5308,6 +5520,10 @@ def _render_result(
     verdict is held, and Cut over waits -- a Full load only addition, G12, or a Full load +
     CDC one, G17), and rows for tables no longer selected (Full load only; a CDC type's
     report simply covers the tables still selected, G16).
+
+    ``stale`` (:func:`validation_stale_tables`): the tables whose Aurora DSQL copy changed
+    after this report compared them. The green verdict is held, and the reloaded and the
+    replaced ones get a re-check button.
 
     ``diagnose_provider`` (when given -- AI Assist on) opens the AI chat drawer
     for a mismatch; it is threaded to the verdict (run-level "Diagnose with AI"),
@@ -5362,11 +5578,30 @@ def _render_result(
         )
     summary = summarize_validation(report)
     drift = format_drift(report, postgres_source=postgres_source)
+    if scope_missing:
+        stale = StaleTables()  # the re-run that hold asks for compares every table again
     _hold_shown = _render_verdict(
         ui, summary, drift, cdc_gate=cdc_gate, scope_missing=scope_missing,
         replica_identity_gate=replica_identity_gate,
-        catalog_drift_gate=catalog_drift_gate,
+        catalog_drift_gate=catalog_drift_gate, stale=stale,
     )
+    if stale and not summary.ready_for_cutover:
+        _tone, _header, _stale_body = stale_tables_hold(stale, where="here")
+        render_notice(ui, tone=_tone, header=_header, body=_stale_body)
+    _comparable = [*stale.recreated, *stale.reloaded]
+    if _comparable:
+        with ui.row().classes("w-full justify-end items-center gap-2"):  # type: ignore[attr-defined]
+            if recheck_provider is not None:
+                ui.button(  # type: ignore[attr-defined]
+                    f"Re-check {len(_comparable)} table(s)",
+                    icon="fact_check",
+                    on_click=lambda: recheck_provider(_comparable),
+                ).props("no-caps color=primary")
+            elif rechecking_tables:
+                ui.spinner(size="sm")  # type: ignore[attr-defined]
+                ui.label("Re-checking…").classes(  # type: ignore[attr-defined]
+                    "text-xs text-gray-600"
+                )
     if scope_missing and not summary.ready_for_cutover:
         _listed, _one = _scope_missing_names(scope_missing)
         render_notice(
@@ -5471,7 +5706,7 @@ def _render_result(
             tone="info",
             header="Identity sequences advanced for cut-over",
             body=(
-                f"{len(identity_sync)} identity primary key(s) had their sequence "
+                f"The identity sequences of {len(identity_sync)} table(s) were "
                 "advanced past the current target rows, so the application's first "
                 "insert after cut-over will not collide with a migrated id (Full Load "
                 "and CDC insert explicit ids, which do not move a GENERATED BY DEFAULT "
@@ -5595,6 +5830,7 @@ def _render_verdict(
     *, cdc_gate: "Optional[object]" = None, scope_missing: "Sequence[str]" = (),
     replica_identity_gate: "Optional[object]" = None,
     catalog_drift_gate: "Optional[object]" = None,
+    stale: StaleTables = StaleTables(),
 ) -> bool:
     """Render the overall go/no-go cut-over verdict as a Cloudscape notice (hero).
 
@@ -5625,8 +5861,15 @@ def _render_verdict(
     ``catalog_drift_gate`` (Validation's view of the source-schema gate) holds the same way,
     rendered after the other two: an error while a table's source schema still differs from
     the Step 1 inventory, a warning while a resolved one lacks a CHECKSUM match after that.
+
+    ``stale`` (:func:`validation_stale_tables`) comes before every other reading of a
+    matching report: the match describes rows the target may no longer hold.
     """
     if summary.ready_for_cutover:
+        if stale:
+            tone, header, body = stale_tables_hold(stale, where="here")
+            render_notice(ui, tone=tone, header=header, body=body)
+            return False
         _is_checksum = str(summary.mode).upper().endswith("CHECKSUM")
         # Reconciliation was REQUESTED but no table was eligible (all composite/non-integer
         # PK). In ROW_COUNT mode the record sets are UNVERIFIED -- a same-count-but-
@@ -5709,10 +5952,18 @@ def _render_verdict(
                 "record-level PK reconciliation could not run (no single integer "
                 "primary key), but CHECKSUM mode value-compared every row"
             )
-        elif not summary.reconcile_performed:
+        elif not summary.reconcile_performed and _is_checksum:
             caveats.append(
                 "record-level reconciliation was off, so this is a "
                 "count/checksum match only"
+            )
+        if not _is_checksum:
+            # Equal counts and keys do not show an UPDATE that never arrived.
+            caveats.append(
+                ("only row counts and single-integer primary keys were"
+                 if summary.reconcile_performed else "only row counts were")
+                + " compared, not the other values — before you cut over, validate in "
+                "Row count + checksum mode"
             )
         if drift.available and drift.determinable and drift.drifted:
             caveats.append(
@@ -5754,14 +6005,16 @@ def _render_verdict(
             # "blocked" is a red-tier, full-stop word reserved for unexplained/errored
             # mismatches, so using it here contradicted the tool's own gate and read as
             # more severe than the actual "Not ready" red verdict. The header now names
-            # the DECISION, and matches the Cut over step's "Every difference is
-            # explained" wording so the two screens read as the same situation.
-            header="Every difference is explained — accept the gap or fix the source and reload",
+            # the DECISION, and matches the Cut over step's "The missing rows are
+            # explained" wording so the two screens read as the same situation. It claims
+            # the ROWS only: the values of the table's other rows are not proven.
+            header="The missing rows are explained — accept the gap or fix the source and reload",
             body=(
-                f"Nothing unexplained: every difference is in {len(explained_tables)} "
-                f"{noun} ({', '.join(explained_tables)}) and is exactly the {rows} "
-                f"{row_noun} the migration could not store — already reported, not new "
-                "data loss. Two paths: reduce the offending source value(s) below the "
+                f"The rows missing from {len(explained_tables)} {noun} "
+                f"({', '.join(explained_tables)}) are exactly the {rows} {row_noun} the "
+                "migration could not store — already reported, not new data loss. Every "
+                f"other table matched. {explained_gap_unproven(explained_tables)} "
+                "Two paths: reduce the offending source value(s) below the "
                 "limit first and then reload those tables to reach a full match — "
                 "reloading alone will not help, since DSQL still cannot store the "
                 "original values — or accept the gap deliberately and cut over knowing "
@@ -6294,7 +6547,7 @@ def _render_readiness_checks(
     if fully_explained:
         row_noun = "row" if explained_rows == 1 else "rows"
         ui.label(  # type: ignore[attr-defined]
-            "Same conclusion as the verdict above — nothing unexplained. Each "
+            "Same conclusion as the verdict above — the missing rows are explained. Each "
             f"'Heads-up' item below is the same {explained_rows} {row_noun} the "
             "migration already reported dropping, not a new problem."
         ).classes("text-xs text-gray-600")
@@ -6307,7 +6560,7 @@ def _render_readiness_checks(
         noun = "table" if len(explained_tables) == 1 else "tables"
         row_noun = "row" if explained_rows == 1 else "rows"
         explained_note = (
-            f" The difference in {len(explained_tables)} {noun} "
+            f" The row-count difference in {len(explained_tables)} {noun} "
             f"({', '.join(explained_tables)}) is exactly the {explained_rows} "
             f"{row_noun} dropped during the migration — already reported, not new "
             "data loss."
@@ -6994,8 +7247,11 @@ def _failure_reasons(item: TableValidationResult) -> list[str]:
                 "its ~1 MiB per-value limit) — this deficit is expected, not new data "
                 "loss. Fix the source value(s) and reload that table to close it."
             )
-        elif item.rows_quarantined > 0 and item.deficit > item.rows_quarantined:
-            unexplained = item.deficit - item.rows_quarantined
+        elif item.rows_quarantined > 0 and (
+            unexplained := (
+                item.deficit if item.reconcile is None else item.reconcile.missing_on_target
+            ) - item.rows_quarantined
+        ) > 0:
             reasons.append(
                 f"Partly explained: {item.rows_quarantined:,} row(s) were permanently "
                 f"dropped during the migration, but {unexplained:,} more are missing "
@@ -7606,6 +7862,8 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _ENABLE_INTRO,
     _FK_APPLY_POLL_SECONDS,
     _FK_VALIDATION_REFRESH_SECONDS,
+    _INDEX_CHECK_REFRESH_SECONDS,
+    _INDEX_STATEMENTS_SHOWN,
     _NO_FORM_HEADER,
     _NO_FORM_SENTENCE,
     _OBJECTS_CHECK_POLL_SECONDS,
@@ -7625,6 +7883,8 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _cutover_fk_targets,
     _cutover_foreign_keys_stripped,
     _cutover_gate_inputs_missing,
+    _cutover_index_ack_clause,
+    _cutover_index_inputs,
     _cutover_integrity_detail,
     _cutover_objects_ack_clause,
     _cutover_objects_check_row,
@@ -7641,6 +7901,8 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _fk_keys_phrase,
     _fk_validation_view_of,
     _identity_sync_missed,
+    _index_check_due,
+    _index_check_stamp,
     _job_live,
     _log_cutover_restore,
     _objects_check_stamp,
@@ -7648,6 +7910,7 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _render_catalog_drift_gate,
     _render_cdc_dlq_gate,
     _render_cutover_defaults_block,
+    _render_cutover_indexes_block,
     _render_cutover_objects_block,
     _render_cutover_section,
     _render_probe_gate,
@@ -7658,6 +7921,7 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _run_cutover_default_restore,
     _run_cutover_foreign_keys,
     _run_cutover_identity_sync,
+    _run_cutover_index_check,
     _run_cutover_objects_check,
     _safe_restore_error,
     _source_off_verb,

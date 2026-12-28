@@ -21,6 +21,7 @@ _MOVED = (
     "_merge_index_builds",
     "_stamp_data_loaded",
     "_fold_builds_before_load",
+    "_unsettled_index_builds",
 )
 _SRC = pathlib.Path(ib.__file__)
 _TREE = ast.parse(_SRC.read_text(encoding="utf-8"))

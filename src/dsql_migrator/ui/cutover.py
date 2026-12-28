@@ -11,7 +11,9 @@ acknowledgement, and runs the runbook's actions in the background: the identity-
 (:func:`_run_cutover_foreign_keys`), the restore of the DEFAULTs the column exclusions
 dropped (:func:`_run_cutover_default_restore`), and the read-only check of the triggers and
 routines Evaluation found, which the tool does not migrate (:func:`_run_cutover_objects_check`,
-listed by :func:`_render_cutover_objects_block`). The runbook also gives the session time
+listed by :func:`_render_cutover_objects_block`). It reads the UNIQUE indexes itself, once per
+verdict (:func:`_run_cutover_index_check`): one that is not in place on Aurora DSQL is a
+warning, never a hold (:func:`_render_cutover_indexes_block`). The runbook also gives the session time
 zone Evaluation reported (:func:`_render_session_time_zone_block`). The three CDC gates
 (dead-letter, REPLICA IDENTITY, source schema) hold the runbook until their check passes or
 is waived (:func:`_render_cdc_dlq_gate`, :func:`_render_probe_gate`); on a CDC migration,
@@ -106,6 +108,7 @@ from dsql_migrator.ui.cutover_defaults import (
     CutoverDefaultsSnapshot,
     CutoverRestoreOutcome,
 )
+from dsql_migrator.ui.cutover_indexes import CutoverIndexCheck, read_cutover_index_check
 from dsql_migrator.ui.cutover_objects import (
     STATUS_DISABLED,
     STATUS_ENABLED,
@@ -221,6 +224,11 @@ _FK_APPLY_POLL_SECONDS = 1.5
 # How often the Cut over screen comes back while Check Aurora DSQL reads the triggers and
 # routines, so the result shows even when the check's own refresh is lost.
 _OBJECTS_CHECK_POLL_SECONDS = 1.5
+# How old a read of the UNIQUE indexes is before Cut over takes it again by itself, when it
+# failed or an index was still building.
+_INDEX_CHECK_REFRESH_SECONDS = 60.0
+# The most statements the unique-index block shows.
+_INDEX_STATEMENTS_SHOWN = 50
 # The most names the triggers-and-routines block lists per group; Evaluation's report has
 # every one.
 _OBJECT_NAMES_SHOWN = 50
@@ -307,7 +315,7 @@ def _run_cutover_identity_sync(
                 "identity sequences re-synced (cut-over)",
                 status=ActivityStatus.SUCCESS,
                 detail=(
-                    f"{len(advanced)} identity primary key(s) advanced past the current "
+                    f"Identity sequences of {len(advanced)} table(s) advanced past the current "
                     "target rows before cut-over, so the application's first insert "
                     f"after cut-over cannot collide: {detail}"
                 ),
@@ -1355,6 +1363,88 @@ def _run_cutover_objects_check(
         refresh()
 
 
+def _cutover_index_inputs(
+    session: object,
+    eval_store: "Optional[EvaluationStore]",
+    conversion_store: "Optional[Any]",
+    session_id: str,
+    *,
+    migration_state: object = None,
+) -> "tuple[list[str], dict[str, Sequence[str]]]":
+    """The migrated tables, and each one's ``CREATE INDEX`` statements in the applied
+    conversion. Without the schema inputs the statements are ``{}``: an index that is not
+    there then goes unnamed, one that is not valid does not. Pure."""
+    context = _identity_sync_context(
+        session, eval_store, conversion_store, session_id, migration_state=migration_state
+    )
+    tables = _migrated_tables(migration_state) or _evaluated_tables(eval_store, session_id)
+    applied = context[1] if context is not None else {}
+    return tables, {name: tuple(conv.index_ddls or ()) for name, conv in applied.items()}
+
+
+def _run_cutover_index_check(
+    session: object,
+    validation_state: "ValidationState",
+    inputs: "Callable[[], tuple[Sequence[str], Mapping[str, Sequence[str]]]]",
+    *,
+    job_manager: JobManager,
+    refresh: "Callable[[], None]",
+) -> None:
+    """Read the UNIQUE indexes on Aurora DSQL in a background job (read-only,
+    :func:`~dsql_migrator.ui.cutover_indexes.read_cutover_index_check`, which never raises),
+    then refresh. The result is stored only while this read is still the current one."""
+    target = getattr(session, "target_config", None)
+    aws_profile = getattr(session, "aws_profile", None)
+    job_id = uuid.uuid4().hex
+
+    def _connect():
+        from dsql_migrator.core.target_connection import DsqlConnector
+
+        return DsqlConnector(target, aws_profile=aws_profile).connect()
+
+    def _work(_handle: object = None) -> None:
+        check = read_cutover_index_check(inputs, connection_factory=_connect)
+        validation_state.finish_cutover_index_check(check, job_id)
+        refresh()
+
+    validation_state.begin_cutover_index_check(job_id)
+    job_manager.submit(_work, job_id=job_id, durable=False)
+
+
+def _index_check_due(check: "Optional[CutoverIndexCheck]") -> bool:
+    """Whether Cut over reads the UNIQUE indexes by itself: never read since the last
+    verdict, or a read that failed or saw one still building, a minute ago or more."""
+    if check is None:
+        return True
+    age = (datetime.now(timezone.utc) - check.checked_at).total_seconds()
+    return not check.settled and age >= _INDEX_CHECK_REFRESH_SECONDS
+
+
+def _index_check_stamp(check: "CutoverIndexCheck") -> str:
+    return check.checked_at.astimezone(timezone.utc).strftime("%H:%M UTC")
+
+
+def _cutover_index_ack_clause(check: "Optional[CutoverIndexCheck]") -> str:
+    """The acknowledgement line's clause on the UNIQUE indexes, by the last read of Aurora
+    DSQL's catalog: ``""`` when the migrated tables have none. Counts only. Pure."""
+    if check is None:
+        return "; unique indexes not checked on Aurora DSQL"
+    stamp = _index_check_stamp(check)
+    if check.error is not None:
+        return f"; unique indexes not confirmed (Aurora DSQL could not be read at {stamp})"
+    if not check.total:
+        return ""
+    parts = [f"{check.valid} of {check.total} valid"]
+    for names, what in (
+        (check.building, "still building"),
+        (check.not_valid, "not valid"),
+        (check.missing, "not there"),
+    ):
+        if names:
+            parts.append(f"{len(names)} {what}")
+    return f"; unique indexes on Aurora DSQL: {', '.join(parts)} (checked {stamp})"
+
+
 def _identity_sync_missed(
     validation_state: "ValidationState", identity_tables: "Sequence[str]"
 ) -> "list[str]":
@@ -1754,6 +1844,11 @@ def build_cutover_screen(
             covered=full_load_covered_tables(migration_state, job_manager),
         )[0]
 
+    def _cutover_stale() -> StaleTables:
+        """The tables whose Aurora DSQL copy changed after the last validation compared
+        them (a retry, a reload, a schema REPLACE). One job read, no other I/O."""
+        return validation_stale_tables(validation_state, migration_state, job_manager)
+
     def _cutover_load_pending() -> bool:
         """Validation's own prerequisite (Data Migration) is not met: the scope hold then
         points at the step that can be opened. Reads the workflow only."""
@@ -1795,6 +1890,11 @@ def build_cutover_screen(
                 "first.",
                 type="warning",
             )
+            return
+        # ...nor rows that changed after it compared them.
+        _stale = _cutover_stale()
+        if _stale:
+            ui.notify(f"{stale_tables_hold(_stale)[1]}.", type="warning")  # type: ignore[attr-defined]
             return
         # No job: mark DONE as the user's acknowledgement that they've cut over.
         session.set_workflow(
@@ -1866,6 +1966,8 @@ def build_cutover_screen(
                     _cutover_source_objects(eval_store, session_id, session, migration_state),
                     validation_state.cutover_objects_check,
                 )
+                # Which UNIQUE indexes were in place, by this screen's last read.
+                + _cutover_index_ack_clause(validation_state.cutover_index_check)
                 # The go-live line must carry the same disclosure as the verdict it
                 # signs off; an auditor who reads only the closing line would otherwise
                 # see a clean cut-over over an unvalidated column or a count-only sweep.
@@ -2053,6 +2155,15 @@ def build_cutover_screen(
                 )
             return
 
+        # A match describes the rows it compared. While a reload runs, after one failed, and
+        # until the changed tables are compared again, it must not open the runbook.
+        _stale = _cutover_stale()
+        if _stale:
+            _tone, _header, _body = stale_tables_hold(_stale)
+            with _section(ui, icon="fact_check", title="Validate the changed tables"):
+                render_notice(ui, tone=_tone, header=_header, body=_body)
+            return
+
         release = cutover_release_state(
             summary, gap_accepted=validation_state.accept_explained_gap
         )
@@ -2072,13 +2183,13 @@ def build_cutover_screen(
                 render_notice(
                     ui,
                     tone="warning",
-                    header="Every difference is explained — cut-over needs your sign-off",
+                    header="The missing rows are explained — cut-over needs your sign-off",
                     body=(
-                        f"Validation found no unexplained difference. The {rows} "
-                        f"{row_noun} missing from {len(tables)} {table_noun} "
+                        f"The {rows} {row_noun} missing from {len(tables)} {table_noun} "
                         f"({', '.join(tables)}) are exactly the rows the migration "
                         "already reported dropping, because DSQL could not store those "
-                        "values — reloading will not change that. Cutting over means "
+                        "values — reloading will not change that. Every other table "
+                        f"matched. {explained_gap_unproven(tables)} Cutting over means "
                         f"accepting that those {row_noun} will not exist on the target. "
                         "Confirm below to unlock the runbook, or fix the source value(s) "
                         "and re-run Validation for a full match instead."
@@ -2378,7 +2489,8 @@ def build_cutover_screen(
                 header="Cutting over with an accepted gap",
                 body=(
                     f"You accepted that {rows} {row_noun} could not be migrated "
-                    f"({', '.join(tables)}). Everything else matched. Those {row_noun} "
+                    f"({', '.join(tables)}). Every other table matched. "
+                    f"{explained_gap_unproven(tables)} Those {row_noun} "
                     "will be absent on DSQL after cut-over — keep the source available "
                     "if you may still need them."
                 ),
@@ -2494,6 +2606,47 @@ def build_cutover_screen(
             # due): come back, so a watch starts again and the result shows when it lands.
             ui.timer(_FK_VALIDATION_REFRESH_SECONDS, refresh, once=True)  # type: ignore[attr-defined]
 
+        # The UNIQUE indexes on Aurora DSQL: read in the background when this screen opens,
+        # once per verdict, so an index that is not in place is named without a click.
+        def _check_indexes() -> None:
+            _run_cutover_index_check(
+                session, validation_state,
+                lambda: _cutover_index_inputs(
+                    session, eval_store, conversion_store, session_id,
+                    migration_state=migration_state,
+                ),
+                job_manager=job_manager, refresh=refresh,
+            )
+
+        def _indexes_checking() -> bool:
+            return validation_state.cutover_index_check is None and _job_live(
+                job_manager, validation_state.cutover_index_check_job_id
+            )
+
+        def _check_indexes_again() -> None:
+            if not _indexes_checking():
+                _check_indexes()
+            refresh()
+
+        _can_check_indexes = (
+            job_manager is not None and getattr(session, "target_config", None) is not None
+        )
+        if (
+            _can_check_indexes
+            and not _indexes_checking()
+            and _index_check_due(validation_state.cutover_index_check)
+        ):
+            _check_indexes()
+        _index_check = validation_state.cutover_index_check
+        _index_checking = _indexes_checking()
+        if _index_checking or (_index_check is not None and _index_check.building):
+            # Come back for the result, and while an index still builds.
+            ui.timer(  # type: ignore[attr-defined]
+                _OBJECTS_CHECK_POLL_SECONDS if _index_checking
+                else _INDEX_CHECK_REFRESH_SECONDS,
+                refresh, once=True,
+            )
+
         # The triggers and routines to re-create (Evaluation's report), and the last
         # read-only Check Aurora DSQL of them: it runs on its button, never on a render.
         _source_objects = _cutover_source_objects(
@@ -2567,6 +2720,9 @@ def build_cutover_screen(
             restore_outcome=validation_state.cutover_default_restore_outcome,
             on_recheck_defaults=_recheck_defaults,
             drained_gated=_drained_gated,
+            index_check=_index_check,
+            index_checking=_index_checking,
+            on_check_indexes=_check_indexes_again if _can_check_indexes else None,
             source_objects=_source_objects,
             objects_check=_objects_check,
             objects_checking=_objects_checking,
@@ -3076,6 +3232,9 @@ def _render_cutover_section(
     restore_outcome: "Optional[CutoverRestoreOutcome]" = None,
     on_recheck_defaults: "Optional[Callable[[], None]]" = None,
     drained_gated: "Optional[list]" = None,
+    index_check: "Optional[CutoverIndexCheck]" = None,
+    index_checking: bool = False,
+    on_check_indexes: "Optional[Callable[[], None]]" = None,
     source_objects: "Sequence[CutoverObjectGroup]" = (),
     objects_check: "Optional[CutoverObjectsCheck]" = None,
     objects_checking: bool = False,
@@ -3108,6 +3267,10 @@ def _render_cutover_section(
     ``standalone_sequences`` (Evaluation's ``PG_STANDALONE_SEQUENCE`` items) adds "Before
     you repoint: move standalone sequences past the source": no sync reaches a sequence no
     column owns, so each is named with the source read and the Aurora DSQL statement.
+
+    ``index_check`` (what Aurora DSQL has of the UNIQUE indexes; ``index_checking`` while it
+    is read) adds one line when all are in place and "Before you repoint: unique indexes"
+    when one is not (:func:`_render_cutover_indexes_block`).
 
     ``source_objects`` (Evaluation's triggers, functions, procedures and routines, grouped)
     adds "Before you repoint: re-create triggers and routines" after it: the tool migrates
@@ -3178,8 +3341,12 @@ def _render_cutover_section(
                  "that long before it is applied or dead-lettered, and its lag can "
                  f"take a minute or two to show. {source_engine} and DSQL now hold the "
                  "same rows."),
-                ("4", "Re-run validation here for the final go/no-go — do this AFTER "
-                 "the drain (step 3). Cut over only on a clean MATCH (or differences "
+                ("4", "Re-run validation here for the final go/no-go in Row count + "
+                 "checksum mode — do this AFTER the drain (step 3). Equal row counts do "
+                 "not show an UPDATE that never arrived; the checksum does. It reads "
+                 "every row on both sides while writes are stopped, so plan the "
+                 "maintenance window for it when tables are very large. Cut over only on "
+                 "a clean MATCH (or differences "
                  "you can fully explain). This final run also advances the sequence "
                  "of each identity key (only sequences a column owns) past the rows "
                  "CDC delivered, so the app's first insert after cut-over cannot "
@@ -3257,6 +3424,10 @@ def _render_cutover_section(
                     "\"nothing to do\"."
                 ),
             )
+
+        _render_cutover_indexes_block(
+            ui, index_check, checking=index_checking, on_check=on_check_indexes
+        )
 
         # ONE drained attestation for every action below that must wait for CDC to drain
         # (the FK ADD CONSTRAINT pass, the DEFAULT restores). Latched on ValidationState;
@@ -3586,6 +3757,113 @@ def _render_cutover_section(
                 "but it does not take you back to the source."
             ),
         )
+
+
+def _render_cutover_indexes_block(
+    ui: object,
+    check: "Optional[CutoverIndexCheck]",
+    *,
+    checking: bool = False,
+    on_check: "Optional[Callable[[], None]]" = None,
+) -> None:
+    """What Aurora DSQL has of the UNIQUE indexes (no I/O): nothing when the migrated tables
+    have none, one passed row when all are in place, else "Before you repoint: unique
+    indexes" with the ones that are not and the statements that create them. A warning at
+    most, never a hold: the user may have dropped one on purpose, as the source did."""
+    from dsql_migrator.ui.design import CODE_SURFACE_CLASSES
+
+    if checking:
+        with ui.row().classes("items-center gap-2 no-wrap"):  # type: ignore[attr-defined]
+            ui.spinner(size="sm")  # type: ignore[attr-defined]
+            ui.label("Checking the unique indexes on Aurora DSQL").classes(  # type: ignore[attr-defined]
+                "text-sm text-gray-700"
+            )
+        return
+    if check is None or (check.error is None and not check.total):
+        return
+    stamp = _index_check_stamp(check)
+    if check.error is None and check.valid == check.total:
+        _render_check_row(
+            ui, passed=True,
+            label=f"Unique indexes on Aurora DSQL: {check.valid} of {check.total} valid",
+            detail=f"checked {stamp}",
+        )
+        return
+    not_in_place = len(check.not_valid) + len(check.missing)
+    with ui.column().classes(  # type: ignore[attr-defined]
+        "w-full gap-1 mt-1 pt-2 border-t border-gray-100"
+    ):
+        ui.label("Before you repoint: unique indexes").classes(  # type: ignore[attr-defined]
+            "text-sm font-semibold text-gray-900"
+        )
+        if check.error is not None:
+            inline_hint(
+                ui,
+                f"Could not read the unique indexes on Aurora DSQL ({stamp}): {check.error}",
+                tone="warning",
+            )
+        else:
+            building = (
+                f"Still building: {bounded_table_names(check.building)}. Wait until "
+                f"{'it is' if len(check.building) == 1 else 'they are'} valid before you "
+                "repoint; this screen checks again every minute."
+                if check.building
+                else ""
+            )
+            body = [
+                "Aurora DSQL does not enforce a unique index that is missing or not valid, so "
+                "your application could store duplicate values."
+            ]
+            if check.not_valid:
+                body.append(
+                    f"Not valid: {bounded_table_names(check.not_valid)}. The usual cause is "
+                    "duplicate values in the loaded rows: remove them, then drop the index "
+                    "and create it again."
+                )
+            if check.missing:
+                body.append(
+                    f"Not on Aurora DSQL: {bounded_table_names(check.missing)}. Create "
+                    f"{'it' if len(check.missing) == 1 else 'each one'}, unless you dropped "
+                    "it on purpose or created it under another name."
+                )
+            render_notice(
+                ui,
+                tone="warning" if not_in_place else "info",
+                header=(
+                    f"{not_in_place} of {check.total} unique "
+                    f"index{'' if check.total == 1 else 'es'} "
+                    f"{'is' if not_in_place == 1 else 'are'} not in place on Aurora DSQL"
+                    if not_in_place
+                    else f"Aurora DSQL is still building {len(check.building)} of "
+                    f"{check.total} unique index{'' if check.total == 1 else 'es'}"
+                ),
+                body=" ".join([*(body if not_in_place else ()), *([building] if building else ())]),
+            )
+        if check.statements:
+            ui.label(  # type: ignore[attr-defined]
+                "Run on Aurora DSQL, one statement at a time:"
+            ).classes("text-xs text-gray-600 leading-snug")
+            with ui.column().classes(  # type: ignore[attr-defined]
+                f"w-full gap-0 p-2 {CODE_SURFACE_CLASSES}"
+            ):
+                for statement in check.statements[:_INDEX_STATEMENTS_SHOWN]:
+                    ui.label(statement).classes(  # type: ignore[attr-defined]
+                        "text-xs font-mono wrap-anywhere text-gray-800"
+                    )
+                more = len(check.statements) - _INDEX_STATEMENTS_SHOWN
+                if more > 0:
+                    ui.label(f"(+{more} more)").classes(  # type: ignore[attr-defined]
+                        "text-xs font-mono text-gray-500"
+                    )
+        if on_check is not None:
+            with ui.row().classes("items-center gap-3 mt-1"):  # type: ignore[attr-defined]
+                ui.button(  # type: ignore[attr-defined]
+                    "Check again", icon="fact_check", on_click=lambda: on_check()
+                ).props("color=primary outline no-caps")
+                inline_hint(
+                    ui, f"Checked {stamp}. Reads Aurora DSQL's catalog only; changes nothing.",
+                    tone="info",
+                )
 
 
 def _render_standalone_sequences_block(
@@ -4243,6 +4521,7 @@ def _render_cutover_defaults_block(
 # ITS end (to re-export the names above): either module can then be imported first.
 from dsql_migrator.ui.validation import (  # noqa: E402
     DriftDisplay,
+    StaleTables,
     ValidationState,
     ValidationStore,
     ValidationSummary,
@@ -4260,11 +4539,14 @@ from dsql_migrator.ui.validation import (  # noqa: E402
     _split_not_identity,
     _with_identity_tables,
     cutover_release_state,
+    explained_gap_unproven,
     format_drift,
     full_load_covered_tables,
     resync_identity_sequences,
     session_exclusion_split,
+    stale_tables_hold,
     summarize_validation,
     validation_scope_gap,
+    validation_stale_tables,
     verdict_evidence_caveats,
 )

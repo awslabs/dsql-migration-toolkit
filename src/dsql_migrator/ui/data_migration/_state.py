@@ -1683,6 +1683,24 @@ class DataMigrationState:
         except Exception:  # noqa: BLE001 - advisory; the load / the drop must still run
             _LOGGER.warning("Could not clear the cut-over foreign-key result", exc_info=True)
 
+    def discard_validation(self, job_manager: object) -> None:
+        """A new Full Load reloads every selected table, so the last validation describes
+        rows that are going: its result goes, and a comparison still running is stopped (it
+        reads tables this load drops). Best effort: Cut over also compares the load times."""
+        provider = getattr(self, "validation_state_provider", None)
+        if not callable(provider):
+            return
+        try:
+            validation = provider()
+            if validation is None:
+                return
+            job_id = getattr(validation, "job_id", None)
+            if job_id is not None:
+                job_manager.request_cancel(job_id)  # type: ignore[attr-defined]
+            validation.clear_outputs()
+        except Exception:  # noqa: BLE001 - advisory; the load must still run
+            _LOGGER.warning("Could not clear the validation result", exc_info=True)
+
     # -- G142: Aurora DSQL's validation of the foreign keys in place --------------------
 
     def record_fk_validation(self, submission, *, now: Optional[datetime] = None) -> None:

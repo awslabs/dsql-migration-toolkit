@@ -425,6 +425,9 @@ def capture_session_snapshot(
             snapshot.validation_compared_from = dict(
                 getattr(validation_state, "compared_overrides", None) or {}
             )
+            snapshot.validation_tables_recreated_at = dict(
+                getattr(validation_state, "tables_recreated_at", None) or {}
+            )
             snapshot.validation_cdc_dlq_waiver = getattr(
                 validation_state, "cutover_dlq_waiver", None
             )
@@ -595,6 +598,7 @@ def apply_session_snapshot(
                 rechecked_at=snapshot.validation_rechecked_at,
                 compared_run_start=snapshot.validation_run_started_at,
                 compared_overrides=dict(snapshot.validation_compared_from or {}),
+                tables_recreated_at=dict(snapshot.validation_tables_recreated_at or {}),
                 cdc_dlq_waiver=snapshot.validation_cdc_dlq_waiver,
                 replica_identity_waiver=getattr(
                     snapshot, "validation_cdc_replica_identity_waiver", None
@@ -1243,6 +1247,7 @@ def _validation_sig(validation_state: object) -> tuple:
     ri_waived_at = getattr(ri_waiver, "waived_at", None)
     g4_waiver = getattr(validation_state, "cutover_catalog_drift_waiver", None)
     g4_waived_at = getattr(g4_waiver, "waived_at", None)
+    recreated = getattr(validation_state, "tables_recreated_at", None) or {}
     return (
         True,
         completed.isoformat() if completed is not None else None,
@@ -1253,6 +1258,8 @@ def _validation_sig(validation_state: object) -> tuple:
         ri_waived_at.isoformat() if ri_waived_at is not None else None,
         # ...and a source-schema CHECKSUM-proof waiver.
         g4_waived_at.isoformat() if g4_waived_at is not None else None,
+        # A schema REPLACE since: the restored result must keep holding Cut over.
+        max((at.isoformat() for at in recreated.values()), default=None),
     )
 
 

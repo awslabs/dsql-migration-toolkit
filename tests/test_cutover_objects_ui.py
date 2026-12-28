@@ -787,6 +787,13 @@ class _Connector:
         return _Connector.catalog()
 
 
+@pytest.fixture(autouse=True)
+def _no_index_check(monkeypatch):
+    """Cut over's own read of the UNIQUE indexes (tests/test_cutover_indexes.py) is one more
+    job; the ones counted here are Check Aurora DSQL's."""
+    monkeypatch.setattr(uic, "_run_cutover_index_check", lambda *_a, **_k: None)
+
+
 def _screen(monkeypatch, *, postgres=False, mtype=MigrationType.FULL_LOAD_AND_CDC, groups_of=None,
             target=True, job_manager=None, logged=None, catalog=None, selection=None):
     from dsql_migrator.core import target_connection
@@ -1111,4 +1118,5 @@ def test_with_no_item_the_ack_line_is_unchanged(monkeypatch) -> None:
     runner()
     detail = _ack(logged)
     assert "trigger" not in detail and "routine" not in detail
-    assert detail.endswith("identity sequences not synced")
+    assert detail.endswith(
+        "identity sequences not synced; unique indexes not checked on Aurora DSQL")
