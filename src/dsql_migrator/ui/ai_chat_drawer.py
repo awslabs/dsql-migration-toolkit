@@ -85,9 +85,10 @@ def ends_in_open_fence(md: str) -> bool:
 
 
 # What a browser reads as the start of a tag (a backslash is one Markdown may drop; a bare
-# <https://...> is Markdown's link), and what Markdown reads as the start of an image, whose
-# address the browser requests with no click.
-_TAG_RE = re.compile(r"<(?=[A-Za-z/!?\\])(?!https?://[^\s'\"<>]+>)")
+# <https://...> is Markdown's link, and a bare <br> is the only line break a table cell can
+# have), and what Markdown reads as the start of an image, whose address the browser requests
+# with no click.
+_TAG_RE = re.compile(r"<(?=[A-Za-z/!?\\])(?!https?://[^\s'\"<>]+>)(?![bB][rR](?: ?/)?>)")
 _IMAGE_RE = re.compile(r"!+\[(\]?)")
 # A complete code block, or a code span within its paragraph.
 _CODE_RE = re.compile(
@@ -103,7 +104,8 @@ def safe_markdown(md: str) -> str:
     A reply can repeat what a database object says, and the browser would load an image or draw
     a form from it as soon as it renders. Code that holds such text is written as escaped HTML
     here, not left to Markdown: a partial or odd reply can make Markdown read as prose what
-    looks like code. So the result holds no tag but ``<pre>`` and ``<code>``, and no image.
+    looks like code. So the result holds no tag but ``<pre>``, ``<code>`` and a bare ``<br>``,
+    and no image.
     """
     out: list[str] = []
     pos = 0

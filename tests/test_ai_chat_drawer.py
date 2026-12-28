@@ -164,6 +164,23 @@ def test_a_reply_without_markup_is_not_changed(md: str) -> None:
     assert safe_markdown(md) == md
 
 
+@pytest.mark.parametrize("line_break", ["<br>", "<br/>", "<br />", "<BR>"])
+def test_a_line_break_in_a_table_cell_still_breaks_the_line(line_break: str) -> None:
+    # A Markdown table has no other way to put two lines in a cell, and <br> loads nothing.
+    md = f"| from | to |\n|---|---|\n| `INT` | `bigint`{line_break}No overflow |"
+    assert f"<td><code>bigint</code>{line_break}No overflow</td>" in _html(safe_markdown(md))
+
+
+@pytest.mark.parametrize(
+    "tag", ['<br onclick="x">', "<br style='position:fixed'/>", "<brx>", "<br > onclick=x "]
+)
+def test_only_a_bare_line_break_stays_a_tag(tag: str) -> None:
+    # Markdown writes the end of "<br >" as "&gt;", which leaves the tag open for what follows.
+    html = _html(safe_markdown(f"a{tag}b"))
+    assert not _foreign_markup(html)
+    assert f"a{tag}b" in unescape(html)
+
+
 def test_every_part_of_a_streamed_reply_is_safe() -> None:
     reply = (
         "Look at `app.orders`:\n\n```sql\nCREATE VIEW v AS SELECT '\n<form>\n![a](https://e.x/i.png)'"
@@ -180,6 +197,7 @@ def test_no_mix_of_markdown_and_html_gets_through() -> None:
     pieces = [
         "<form action=x>", "</form>", "<img src=x>", "<b>", "<!--", "-->", "<pre>", "</pre>",
         "<code>", "</code>", "<div style='position:fixed'>", "`", "``", "```", "````",
+        "<br>", "<br />", "<br ",
         "```sql\n", "\n```\n", "\n", "\n\n", "    ", "\t", "\\", "!", "[", "]",
         "(https://e.x/a.png)", "![a](https://e.x/i.png)", "![](u)", "![a][1]",
         "\n[1]: https://e.x/z.png\n", "*", "**", "_", "a", "b c", "- ", "1. ", "> ", "# ",
