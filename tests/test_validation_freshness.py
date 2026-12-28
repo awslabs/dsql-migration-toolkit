@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from dsql_migrator.core.models import (
+    OrphanFinding,
     ReconcileResult,
     SourceType,
     StepStatus,
@@ -542,6 +543,78 @@ def test_an_explained_gap_does_not_claim_the_other_rows_were_proven() -> None:
         for claim in ("no unexplained difference", "nothing unexplained", "Nothing unexplained",
                       "Everything else matched", "Every difference is explained"):
             assert claim not in text
+
+
+def _dropped_parent_report(orphans=40, *, unrelated=False) -> ValidationReport:
+    """3 rows of ``b`` were dropped, and ``a`` holds rows that reference ``b``."""
+    def _table(name, source, target, dropped=0):
+        same = source == target
+        return TableValidationResult(
+            table=name, source_row_count=source, target_row_count=target,
+            row_count_match=same, checksum_match=same, matched=same, rows_quarantined=dropped,
+            reconcile=ReconcileResult(
+                pk_column="id", source_count=source, target_count=target,
+                missing_on_target=dropped, extra_on_target=0, consistent=same))
+
+    findings = [OrphanFinding(table="a", foreign_key="fk_b", referenced_table="b",
+                              orphan_count=orphans)] if orphans else []
+    if unrelated:
+        findings.append(OrphanFinding(table="b", foreign_key="fk_a", referenced_table="a",
+                                      orphan_count=2))
+    return ValidationReport.build(
+        mode=ValidationMode.CHECKSUM, items=[_table("a", 100, 100), _table("b", 15, 12, 3)],
+        orphan_findings=findings, orphan_check_performed=True)
+
+
+def test_the_sign_off_of_a_dropped_parent_row_names_its_orphan_rows(monkeypatch) -> None:
+    job = _job("DONE", [_loaded("a"), _loaded("b")], counts={"a": 100, "b": 15})
+    s = _held(monkeypatch, job)
+    s.vstate.set_result(_dropped_parent_report())
+    s.vstate._compared_run_start = COMPARED
+    s.ui.texts.clear()
+    s.content(lambda: None)
+    offer = _body(s)
+    # Still an offer, never a dead end: the source's child rows are correct.
+    assert "gap and continue to cut-over" in offer and "How to cut over" not in offer
+
+    s.vstate.accept_explained_gap = True
+    s.ui.texts.clear()
+    s.content(lambda: None)
+    accepted = _body(s)
+    assert FINISH in accepted and "Cutting over with an accepted gap" in accepted
+    for text in (offer, accepted):
+        assert "a.fk_b -> b (40 row(s))" in text
+        assert "child rows with no parent row" in text
+        # What it means for the foreign keys that the runbook adds.
+        assert "check of the rows already loaded fails for" in text
+    # A target that is knowingly short is not "proven consistent".
+    assert "Validation passed" not in accepted and "proven the target" not in accepted
+    assert "you're ready to switch your app to DSQL" in accepted
+    # The record of the sign-off covers them too.
+    details = []
+    monkeypatch.setattr("dsql_migrator.ui.cutover.log_activity",
+                        lambda *a, **k: details.append(k.get("detail", "")))
+    s.runner()
+    assert any("on 1 foreign key(s) with orphan rows" in d for d in details), details
+
+
+def test_the_sign_off_says_nothing_of_orphans_when_there_are_none(monkeypatch) -> None:
+    for accepted in (False, True):
+        body = _render_cutover_screen(summary_kind="explained", accepted=accepted)[0].body()
+        assert "no parent row" not in body
+
+
+def test_a_recheck_that_finds_other_orphan_rows_asks_for_the_gap_again() -> None:
+    state = ValidationState()
+    before = _dropped_parent_report()
+    state.set_result(before)
+    state.accept_explained_gap = True
+    child = [item for item in before.items if item.table == "a"]
+    assert state.merge_recheck_result(child, orphan_findings=before.orphan_findings)
+    assert state.accept_explained_gap is True
+    assert state.merge_recheck_result(
+        child, orphan_findings=_dropped_parent_report(41).orphan_findings)
+    assert state.accept_explained_gap is False
 
 
 # ---------------------------------------------------------------------------

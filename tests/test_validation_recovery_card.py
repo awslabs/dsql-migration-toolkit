@@ -151,6 +151,38 @@ def test_orphan_rows_beside_a_real_gap_come_after_its_steps() -> None:
     assert "A parent row that is missing" not in _card(_ORPHAN_ONLY, migration_type=FLO).body()
 
 
+def _dropped_parent(*orphans) -> ValidationReport:
+    parent = _item("app.customers", target=2, missing=3).model_copy(
+        update={"rows_quarantined": 3})
+    assert parent.deficit_explained_by_quarantine
+    return _report(parent, _ok("app.orders"), _ok("app.regions"), orphans=orphans)
+
+
+@_TYPES
+def test_orphans_of_a_dropped_parent_row_are_not_fixed_in_the_child_table(mtype, streamed) -> None:
+    ui = _card(_dropped_parent(_ORPHANS), migration_type=mtype, cdc_stack_streamed=streamed)
+    body = ui.body()
+    assert "app.orders.fk_customer -> app.customers (3 row(s))" in body
+    assert "The load did not store some parent rows" in body
+    # The source has the parents: neither the child rows nor the parents need a correction.
+    assert "correct the child rows" not in body and "fix the rows on the source" not in body
+    assert "Steps to fix the orphan rows" not in ui.texts
+    assert "Do not change the child rows on the source." in body
+
+
+def test_orphans_of_another_parent_keep_their_steps_beside_a_dropped_parent() -> None:
+    other = OrphanFinding(table="app.customers", foreign_key="fk_region",
+                          referenced_table="app.regions", orphan_count=1)
+    ui = _card(_dropped_parent(_ORPHANS, other), migration_type=FLO)
+    body = ui.body()
+    assert "Do not change the child rows on the source." in body
+    assert "1 foreign key(s) have orphan rows — fix the rows on the source" in body
+    after = body[body.index("fix the rows on the source"):]
+    assert "app.customers.fk_region -> app.regions (1 row(s))" in after
+    assert "app.orders.fk_customer" not in after
+    assert "Steps to fix the orphan rows" in ui.texts
+
+
 def test_the_verdict_and_readiness_name_the_orphan_rows_not_a_failed_table() -> None:
     summary = summarize_validation(_ORPHAN_ONLY)
     verdict = _CopyUi()

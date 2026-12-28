@@ -1928,6 +1928,12 @@ def build_cutover_screen(
                     "clean match" if _release == "clean"
                     else "ACCEPTED gap: some rows were permanently dropped and the "
                          "operator signed off on migrating without them"
+                         + (
+                             f", and on {_summary.orphan_count} foreign key(s) with "
+                             "orphan rows"
+                             if _summary is not None and _summary.orphan_count
+                             else ""
+                         )
                     if _accepted_gap
                     else f"release state: {_release}"
                 )
@@ -2192,7 +2198,8 @@ def build_cutover_screen(
                         "already reported dropping, because DSQL could not store those "
                         "values — reloading will not change that. Every other table "
                         f"matched. {explained_gap_unproven(tables)} Cutting over means "
-                        f"accepting that those {row_noun} will not exist on the target. "
+                        f"accepting that those {row_noun} will not exist on the target."
+                        f"{orphan_sign_off(summary)} "  # type: ignore[arg-type]
                         "Confirm below to unlock the runbook, or fix the source value(s) "
                         "and re-run Validation for a full match instead."
                     ),
@@ -2495,6 +2502,7 @@ def build_cutover_screen(
                     f"{explained_gap_unproven(tables)} Those {row_noun} "
                     "will be absent on DSQL after cut-over — keep the source available "
                     "if you may still need them."
+                    f"{orphan_sign_off(summary)}"  # type: ignore[arg-type]
                 ),
             )
 
@@ -3311,11 +3319,20 @@ def _render_cutover_section(
         render_notice(
             ui,
             tone="success",
-            header="Validation passed — you're ready to switch your app to DSQL",
+            header=(
+                "Validation passed — you're ready to switch your app to DSQL"
+                if summary.ready_for_cutover
+                else "You accepted the known gap — you're ready to switch your app to DSQL"
+            ),
             body=(
                 f"Cut-over is the moment your application stops writing to {source_engine} "
-                "and starts using Aurora DSQL. The tool has proven the target is "
-                "consistent; repointing the application is the final operational "
+                "and starts using Aurora DSQL. "
+                + (
+                    "The tool has proven the target is consistent; repointing"
+                    if summary.ready_for_cutover
+                    else "Repointing"
+                )
+                + " the application is the final operational "
                 "step, and only you can do it. Follow the runbook below for a safe "
                 "switch with a rollback path."
             ),
@@ -4548,6 +4565,7 @@ from dsql_migrator.ui.validation import (  # noqa: E402
     explained_gap_unproven,
     format_drift,
     full_load_covered_tables,
+    orphan_sign_off,
     resync_identity_sequences,
     session_exclusion_split,
     stale_tables_hold,

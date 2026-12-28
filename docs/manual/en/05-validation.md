@@ -221,7 +221,9 @@ A reload copies the same orphan rows again, so fix them on the source.
 4. Choose **Re-run validation**. A table that matched has no **Re-check**.
 
 If other tables also differ, repair them first ([§5.4](#54-investigate-and-repair-a-mismatch)).
-A parent row that is missing on Aurora DSQL also leaves orphan rows.
+A parent row that is missing on Aurora DSQL also leaves orphan rows. If the load could not store
+the parent row, do not change the child rows. Close the gap in the parent table instead
+([Missing rows](#missing-rows)).
 
 With a MySQL source and CDC, a row can be an orphan on Aurora DSQL only, because CDC does not
 carry the changes of an `ON DELETE` or `ON UPDATE` action. In that case,
@@ -259,7 +261,8 @@ A table with fewer target rows has one of these causes:
   help.
 - On the **Cut over** step, choose **Accept the N-row gap and continue to cut-over**. Those
   rows will not exist on Aurora DSQL. A new Validation run, or a **Re-check** that finds a
-  different gap, asks you again.
+  different gap, asks you again. If child rows of the missing rows are left without a parent, the
+  step names them. Aurora DSQL's check of the loaded rows then fails for those foreign keys.
 
 A checksum always differs while a row is missing. It therefore does not prove the values of the
 other rows in that table.

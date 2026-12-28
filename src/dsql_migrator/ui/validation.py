@@ -774,6 +774,9 @@ class ValidationSummary:
     errored_table_names: tuple[str, ...] = ()
     # The foreign keys with orphan rows, as "table.key -> parent (N row(s))".
     orphan_keys: tuple[str, ...] = ()
+    #: Those of :attr:`orphan_keys` whose parent table is short by rows the load dropped: the
+    #: source can hold the parents, so its child rows are not what to correct.
+    dropped_parent_orphan_keys: tuple[str, ...] = ()
 
     @property
     def reconcile_inapplicable_for_all(self) -> bool:
@@ -813,13 +816,17 @@ class ValidationSummary:
         return max(0, self.mismatched_tables - len(self.quarantine_explained_tables))
 
 
-def _explained_gaps(report: ValidationReport) -> "dict[str, int]":
-    """``{table: dropped rows}`` of the tables whose whole shortfall is explained."""
-    return {
-        item.table: item.rows_quarantined
-        for item in report.items
-        if item.deficit_explained_by_quarantine
-    }
+def _sign_off_scope(report: ValidationReport) -> "tuple[dict[str, int], set]":
+    """What accepting the gap signs off: ``{table: dropped rows}`` of the tables whose whole
+    shortfall is explained, and the orphan rows of each foreign key."""
+    return (
+        {
+            item.table: item.rows_quarantined
+            for item in report.items
+            if item.deficit_explained_by_quarantine
+        },
+        {(f.table, f.foreign_key, f.orphan_count) for f in report.orphan_findings},
+    )
 
 
 def explained_gap_unproven(tables: "Sequence[str]") -> str:
@@ -829,6 +836,24 @@ def explained_gap_unproven(tables: "Sequence[str]") -> str:
         "This validation did not prove the values of the other rows in "
         f"{bounded_table_names(list(tables))}: a row count does not compare values, and a "
         "checksum always differs while a row is missing."
+    )
+
+
+def orphan_sign_off(summary: "ValidationSummary") -> str:
+    """The orphan rows that accepting an explained gap leaves on Aurora DSQL, and what they
+    mean for their foreign keys; ``""`` when there are none. Starts with a space."""
+    if not summary.orphan_keys:
+        return ""
+    return (
+        " The orphan check also found child rows with no parent row: "
+        f"{bounded_table_names(summary.orphan_keys)}. "
+        + (
+            "A parent row that the load dropped leaves its child rows like this. "
+            if summary.dropped_parent_orphan_keys
+            else ""
+        )
+        + "Once added, these foreign keys refuse every new row without a parent, but Aurora "
+        "DSQL's check of the rows already loaded fails for them while these rows stay."
     )
 
 
@@ -917,6 +942,13 @@ def summarize_validation(report: ValidationReport) -> ValidationSummary:
         if item.deficit_explained_by_quarantine
     )
     orphan_only = [item for item in report.items if item.orphan_check_only]
+
+    def _orphan_keys(findings: "Iterable[OrphanFinding]") -> "tuple[str, ...]":
+        return tuple(
+            f"{f.table}.{f.foreign_key} -> {f.referenced_table} ({f.orphan_count:,} row(s))"
+            for f in findings
+        )
+
     return ValidationSummary(
         total_tables=len(report.items),
         matched_tables=matched,
@@ -962,9 +994,9 @@ def summarize_validation(report: ValidationReport) -> ValidationSummary:
             if item.error is None and item.row_count_match and item.checksum_match is False
         ),
         errored_table_names=tuple(item.table for item in errored),
-        orphan_keys=tuple(
-            f"{f.table}.{f.foreign_key} -> {f.referenced_table} ({f.orphan_count:,} row(s))"
-            for f in report.orphan_findings
+        orphan_keys=_orphan_keys(report.orphan_findings),
+        dropped_parent_orphan_keys=_orphan_keys(
+            f for f in report.orphan_findings if f.referenced_table in quarantine_explained
         ),
         **_proof_summary(report),
     )
@@ -3147,8 +3179,8 @@ class ValidationState:
                 self._result, new_items, orphan_findings=orphan_findings,
                 orphan_unchecked=orphan_unchecked,
             )
-            # The operator accepted these rows of these tables, not any later gap.
-            if _explained_gaps(merged) != _explained_gaps(self._result):
+            # The operator accepted these rows (and orphan rows), not any later gap.
+            if _sign_off_scope(merged) != _sign_off_scope(self._result):
                 self.accept_explained_gap = False
             self._result = merged
             names = {item.table for item in new_items} & {
@@ -6776,17 +6808,34 @@ def _render_orphan_recovery(
     cdc_running: bool, mysql_source: bool,
 ) -> None:
     """The recovery for orphan rows: they are fixed on the source and the change brought to
-    Aurora DSQL -- a reload or a new start point copies the same orphans again. ``others``:
-    other tables differ or could not be compared."""
+    Aurora DSQL -- a reload or a new start point copies the same orphans again. Not those
+    whose parent rows the load dropped: the source can hold these parents. ``others``: other
+    tables differ or could not be compared."""
+    dropped = summary.dropped_parent_orphan_keys
+    if dropped:
+        render_notice(
+            ui,
+            tone="warning",
+            header=f"{len(dropped)} foreign key(s) have orphan rows after dropped parent rows",
+            body=(
+                f"{bounded_table_names(dropped)}: these child rows have no parent row on "
+                "Aurora DSQL. The load did not store some parent rows, and that leaves their "
+                "child rows without a parent. Do not change the child rows on the source. "
+                "Correct the source values that Aurora DSQL could not store, reload the "
+                "parent table and re-run Validation. Orphan rows that stay after that have no "
+                "parent row on the source either. If you accept the gap instead, these child "
+                "rows stay without a parent row."
+            ),
+        )
+    keys = [key for key in summary.orphan_keys if key not in dropped]
+    if not keys:
+        return
     render_notice(
         ui,
         tone="warning",
-        header=(
-            f"{summary.orphan_count} foreign key(s) have orphan rows — fix the rows on the "
-            "source"
-        ),
+        header=f"{len(keys)} foreign key(s) have orphan rows — fix the rows on the source",
         body=(
-            f"{bounded_table_names(summary.orphan_keys)}: these child rows have no parent row "
+            f"{bounded_table_names(keys)}: these child rows have no parent row "
             "on Aurora DSQL. Loading the same rows again does not fix them."
             + (
                 " A parent row that is missing on Aurora DSQL also leaves orphan rows, so "
