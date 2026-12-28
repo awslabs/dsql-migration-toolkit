@@ -24,6 +24,7 @@ from dsql_migrator.core.models import (
     TableSelection,
     Watermark,
 )
+from dsql_migrator.ui.data_migration._cdc_source_check import cdc_stack_source
 from dsql_migrator.ui.data_migration._models import MigrationType
 from dsql_migrator.ui.start_over import _cdc_teardown_banner_copy
 from tests.test_rr_a1_cdc_teardown_paths import PW, REGION, STACK, USER
@@ -44,6 +45,10 @@ PG_PARAMS = {
 }
 MSK = {"logical": "MskCluster", "physical": "arn:msk", "type": "AWS::MSK::ServerlessCluster"}
 SUBNET = {"logical": "ConnectorSubnetA", "physical": "subnet-1", "type": "AWS::EC2::Subnet"}
+CONNECTOR = {
+    "logical": "DsqlSinkConnector", "physical": "arn:sink", "type": "AWS::KafkaConnect::Connector",
+}
+_REAL_DELETE = dep.run_cdc_delete
 
 
 class _Deployer:
@@ -106,6 +111,47 @@ def rig(monkeypatch):
 def _text(info) -> str:
     tone, header, body = _cdc_teardown_banner_copy(info)
     return f"{tone} {header} {body}"
+
+
+# --- a delete of a stack the probe has read ------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["the CDC step", "Start over"])
+def test_a_delete_starts_on_the_stacks_the_probe_has_read(rig, path) -> None:
+    # What the read-only probe caches of every deployed cdc-stack before either button shows.
+    own = cdc_stack_source({**PG_PARAMS, "SourceSecretName": SECRET})
+    other = cdc_stack_source(
+        {"EngineType": "mysql", "SourceDbHostname": "db.example.internal", "SourceDbPort": "3306"}
+    )
+    rig.state.set_cdc_deployed_source(own)
+    rig.state.set_cdc_deployed_slot_name(SLOT)
+    rig.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
+    rig.state.set_cdc_other_stack_sources({OTHER: other})
+    if path == "Start over":
+        rig.hooks.cdc_teardown_on_reset("delete")
+        stacks = [STACK, OTHER]
+    else:
+        from dsql_migrator.ui.data_migration import _cdc_ui
+
+        _cdc_ui._start_cdc_delete(
+            _Labels(), rig.state, rig.jm, lambda: None, session=rig.session
+        )
+        stacks = [STACK]
+    for job in list(rig.jm.works):
+        rig.run(job)
+    assert [run["stack_name"] for run in rig.runs] == stacks
+    # Enough to clean up after a stack that is gone when its delete starts.
+    captured = {run["stack_name"]: run["captured"] for run in rig.runs}
+    assert captured[STACK] == {
+        **{k: v for k, v in PG_PARAMS.items() if k != "PgPublicationName"},
+        "SourceSecretName": SECRET,
+    }
+    if OTHER in stacks:
+        assert captured[OTHER] == {
+            "EngineType": "mysql",
+            "SourceDbHostname": "db.example.internal",
+            "SourceDbPort": "3306",
+        }
 
 
 # --- a delete that finishes outside the app --------------------------------------------
@@ -516,7 +562,7 @@ def test_start_over_reads_nothing_more_without_a_slot(no_stack, monkeypatch, eng
     assert rig.jm.works == {} and rig.events == []
 
 
-def _dialog(found, *, tick=None):
+def _dialog(found, *, tick=None, **kwargs):
     """The Start over dialog with ``found``; returns its texts and the answers it gave."""
     from tests.test_workflow import _DialogUi
 
@@ -540,13 +586,13 @@ def _dialog(found, *, tick=None):
         lambda: None,
         object(),
         leftover_slot=found,
-        on_reset_slot=lambda drop: order.append(("slot", drop)),
+        **{"on_reset_slot": lambda drop: order.append(("slot", drop)), **kwargs},
     )
     if tick is not None:
         boxes[0][1](SimpleNamespace(value=tick))
     ui.input_on_change(SimpleNamespace(value="RESET"))
     ui.reset_click()
-    return " ".join(ui.texts), order, boxes
+    return " ".join([*ui.texts, *ui.notifications]), order, boxes
 
 
 FOUND = {"slot": SLOT, "publication": PUB, "sql": DROP_SQL, "refusal": None, "stack": STACK}
@@ -571,6 +617,41 @@ def test_the_dialog_gives_the_statements_when_the_app_cannot_drop_the_slot() -> 
 def test_the_dialog_says_nothing_without_a_slot() -> None:
     text, order, _boxes = _dialog(None)
     assert "slot" not in text and order == ["reset"]
+
+
+def test_the_dialog_says_when_a_clean_up_it_was_asked_for_did_not_start(monkeypatch) -> None:
+    # The reset goes on, and then nothing on screen names the stack or the slot.
+    import dsql_migrator.ui.start_over as start_over
+
+    logged: list = []
+    monkeypatch.setattr(
+        start_over,
+        "log_activity",
+        lambda _category, action, *, status, detail, exc: logged.append(
+            (action, status.value, detail)
+        ),
+    )
+
+    def _fail(_answer):
+        raise RuntimeError("no credentials")
+
+    text, order, _boxes = _dialog(
+        FOUND,
+        cdc_deployed=True,
+        cdc_stack_names=[STACK],
+        on_reset_cdc=_fail,
+        on_reset_slot=_fail,
+    )
+    assert order == ["reset"]
+    assert "Start over could not stop CDC connectors: no credentials." in text
+    assert f"{STACK} may still be running and billing" in text
+    assert "Start over could not drop the replication slot: no credentials." in text
+    assert text.count(DROP_SQL) == 1
+    assert [(action, status) for action, status, _detail in logged] == [
+        ("stop CDC connectors", "failure"),
+        ("drop the replication slot", "failure"),
+    ]
+    assert STACK in logged[0][2] and DROP_SQL in logged[1][2]
 
 
 # --- the migration type and the stacks of other sessions --------------------------------------

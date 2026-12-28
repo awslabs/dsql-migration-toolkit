@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from typing import Callable, Optional, Sequence
 
+from dsql_migrator.core.activity_log import ActivityCategory, ActivityStatus, log_activity
 from dsql_migrator.core.cdc import cdc_teardown_estimate
 from dsql_migrator.ui.design import render_notice
 
@@ -121,6 +122,27 @@ def _render_leftover_slot(ui: object, found: Optional[dict]) -> dict:
         on_change=lambda e: choice.__setitem__("drop", bool(e.value)),
     )
     return choice
+
+
+def _report_not_started(ui: object, action: str, exc: Exception, text: str) -> None:
+    """Say that a clean-up the operator chose did not start: the reset goes on, and then
+    nothing else on screen names what is left. Kept open until it is read."""
+    cause = (str(exc).splitlines() or [""])[0].rstrip(".") or type(exc).__name__
+    log_activity(
+        ActivityCategory.CDC,
+        action,
+        status=ActivityStatus.FAILURE,
+        detail=f"Start over could not start it: {cause}. {text}",
+        exc=exc,
+    )
+    ui.notify(  # type: ignore[attr-defined]
+        f"Start over could not {action}: {cause}. {text}",
+        type="negative",
+        position="top",
+        multi_line=True,
+        timeout=0,
+        close_button="Close",
+    )
 
 
 def _open_start_over_dialog(
@@ -434,13 +456,29 @@ def _open_start_over_dialog(
             if mode in ("stop", "delete") and on_reset_cdc is not None:
                 try:
                     on_reset_cdc(mode)
-                except Exception:  # noqa: BLE001 - never block the reset
-                    pass
+                except Exception as exc:  # noqa: BLE001 - never block the reset
+                    _report_not_started(
+                        ui,
+                        "delete CDC infrastructure"
+                        if mode == "delete"
+                        else "stop CDC connectors",
+                        exc,
+                        f"{', '.join(targets) or 'The cdc-stack'} may still be running and "
+                        "billing. After you reconnect, choose Start over again, or delete "
+                        "the stack in the AWS CloudFormation console.",
+                    )
             if leftover_slot and on_reset_slot is not None:
                 try:
                     on_reset_slot(bool(slot_choice["drop"]))
-                except Exception:  # noqa: BLE001 - never block the reset
-                    pass
+                except Exception as exc:  # noqa: BLE001 - never block the reset
+                    _report_not_started(
+                        ui,
+                        "drop the replication slot",
+                        exc,
+                        f"The slot '{leftover_slot['slot']}' keeps holding WAL until it is "
+                        "dropped. If no other migration uses it, run on the source: "
+                        f"{leftover_slot['sql']}",
+                    )
             on_reset()
             select(connect_view)
             refresh_all()

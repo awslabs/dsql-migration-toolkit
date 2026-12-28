@@ -11448,13 +11448,13 @@ def _probed_cleanup_params(migration_state, stack_name: str) -> dict:
         slot = None
     if source is None:
         return {}
-    engine, host, port, database = source
     params = {
-        "EngineType": getattr(engine, "value", engine),
-        "SourceDbHostname": host,
-        "SourceDbPort": str(port or ""),
-        "PgDatabaseName": database,
+        "EngineType": source.engine.value if source.engine else None,
+        "SourceDbHostname": source.host,
+        "SourceDbPort": str(source.port or ""),
+        "PgDatabaseName": source.database,
         "PgSlotName": slot,
+        "SourceSecretName": source.secret,
     }
     return {name: value for name, value in params.items() if value}
 
