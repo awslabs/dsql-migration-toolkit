@@ -189,17 +189,17 @@ def test_the_2_3_tinyint_row_says_a_smallint_condition_needs_flag_not_zero(lang:
     assert (result.converted_sql, result.classification) == ("SELECT id FROM t WHERE flag", AUTO)
 
 
-# 9.1's sentence on a TINYINT(1) says it is left as it is unless Schema Conversion changed its
-# type, which the Query Converter reads (v0.1.597; the claim is checked by the 2.3 row's test).
+# 9.1 says that a column is read as the type Schema Conversion changed it to: a TINYINT(1) (the
+# 2.3 row's test above) as any other (tests/test_v607_edited_column_types.py).
 _UNLESS_CHANGED = {
-    "en": "If you changed its type in Schema Conversion, it is read as the new type.",
-    "ko": "그대로 둡니다. Schema Conversion에서 타입을 바꿨다면 바꾼 타입으로 읽습니다.",
-    "ja": "Schema Conversion で型を変更した場合は、変更後の型として扱います。",
+    "en": "If you changed the type of a column in Schema Conversion, it reads the column as its new type.",
+    "ko": "Schema Conversion에서 타입을 바꾼 컬럼은 바꾼 타입으로 읽습니다.",
+    "ja": "Schema Conversion で型を変更した列は、変更後の型として扱います。",
 }
 
 
 @pytest.mark.parametrize("lang", LANGS)
-def test_9_1_says_a_tinyint_changed_in_schema_conversion_is_read_as_its_new_type(lang: str) -> None:
+def test_9_1_says_a_column_changed_in_schema_conversion_is_read_as_its_new_type(lang: str) -> None:
     assert _has(lang, _section_91(lang), _UNLESS_CHANGED[lang]), lang
 
 

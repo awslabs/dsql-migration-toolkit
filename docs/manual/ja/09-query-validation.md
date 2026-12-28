@@ -23,7 +23,7 @@ Query Converter は、文をソースの方言 (Connect で選択した **MySQL*
 
 **クエリを変換するには**
 
-1. 先に Evaluation を実行します ([第 2 章](02-evaluation-and-schema-conversion.md))。列の型と名前の表記がわかるため、確認が必要になる文が減ります。
+1. 先に Evaluation を実行します ([第 2 章](02-evaluation-and-schema-conversion.md))。列の型と名前の表記がわかるため、確認が必要になる文が減ります。Schema Conversion で型を変更した列は、変更後の型として扱います。
 2. **Query Converter** を開き、**MySQL SQL** または **PostgreSQL SQL** のボックスに文を 1 つ貼り付けます。
 3. **Convert** を選択します。元の文と変換後の文が並んで表示されます。
 4. その下に表示される結果を読みます。
@@ -101,7 +101,7 @@ Query Converter は、文をソースの方言 (Connect で選択した **MySQL*
 
 MySQL では数値をそのまま条件として書けますが、Aurora DSQL では書けません。Evaluation の後は、Query Converter が比較式を補います。たとえば、`WHERE qty` は `WHERE qty <> 0` になります。`NOT qty`、`!qty`、`qty AND …`、`qty IS TRUE`、`IF(qty, …)` も同様です。
 
-- **`TINYINT(1)` 列** は、Aurora DSQL では boolean になるため、そのまま残ります。Schema Conversion で型を変更した場合は、変更後の型として扱います。
+- **`TINYINT(1)` 列** は、Aurora DSQL では boolean になるため、そのまま残ります。
 - **型が不明な列と、数値ではない値** (文字列、日付、JSON) は、要確認になります。注記に、書くべき条件が示されます。
 - **MySQL 5.7 ソースで、小数だけを条件にしたもの** は、Evaluation の後、要確認になります。MySQL 5.7 は小数を丸めるため、値が 0.4 のとき `WHERE v` は偽になります。MySQL 8.0 と Aurora DSQL は丸めません。
 

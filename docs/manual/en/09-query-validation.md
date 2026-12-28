@@ -29,7 +29,8 @@ The converter reads your statement in the source's dialect
 **To convert a query**
 
 1. Run Evaluation first ([Chapter 2](02-evaluation-and-schema-conversion.md)). The converter then
-   knows your column types and the spelling of your names, and flags fewer statements.
+   knows your column types and the spelling of your names, and flags fewer statements. If you
+   changed the type of a column in Schema Conversion, it reads the column as its new type.
 2. Open **Query Converter** and paste one statement into the **MySQL SQL** or
    **PostgreSQL SQL** box.
 3. Choose **Convert**. The original and the converted statement appear side by side.
@@ -126,8 +127,7 @@ MySQL accepts a number as a condition, and Aurora DSQL does not. After Evaluatio
 writes the test for you: `WHERE qty` becomes `WHERE qty <> 0`. The same applies to `NOT qty`,
 `!qty`, `qty AND …`, `qty IS TRUE` and `IF(qty, …)`.
 
-- **A `TINYINT(1)` column** is a boolean on Aurora DSQL, so it is left as it is. If you changed its
-  type in Schema Conversion, it is read as the new type.
+- **A `TINYINT(1)` column** is a boolean on Aurora DSQL, so it is left as it is.
 - **A column of unknown type, or a value that is not a number** (a string, a date or JSON), is
   flagged with the test to write.
 - **A fraction that is the whole condition, on a MySQL 5.7 source,** is flagged after Evaluation.

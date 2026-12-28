@@ -37,6 +37,7 @@ from __future__ import annotations
 import re
 import threading
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Callable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.assessment_strategist import (
@@ -594,31 +595,80 @@ class PlaygroundStore:
             state.__init__()  # type: ignore[misc]  # re-run init on the same object
 
 
+# The MySQL type that holds what a column of an Aurora DSQL type (as _edited_types spells it)
+# does. Any other type has none: a uuid, a jsonb (its functions are not a json's), an interval ...
+_MYSQL_TYPE_OF: "dict[str, str]" = {
+    **{name: name for name in (
+        "smallint", "int", "bigint", "decimal", "real", "float", "double precision", "varchar", "char",
+        "text", "date", "time", "json",
+    )},
+    "boolean": "tinyint(1)", "bytea": "blob", "timestamp": "datetime", "timestamptz": "timestamp",
+}
+
+
 def query_column_types(
     tables: "Sequence", edited_target_ddls: "Optional[Mapping[str, str]]" = None
 ) -> "tuple[tuple[str, tuple[tuple[str, str], ...]], ...]":
     """The column types the Query Converter writes a MySQL statement by: the Evaluation
-    inventory's (``table_type_index``), with a ``TINYINT(1)`` -- a boolean on Aurora DSQL --
-    that Schema Conversion's edit of its table (``edited_target_ddls``, by table name) gave
-    another type typed as that type. ``WHERE flag`` on one changed to ``smallint`` is then
-    written ``flag <> 0`` and a number written to it stays that number; read as a boolean,
-    both were Automatic statements Aurora DSQL refuses (42804). Every other column keeps its
-    MySQL type, which the other rewrites go by. An edit whose CREATE TABLE does not parse
+    inventory's (``table_type_index``), but for a column to which Schema Conversion's edit of
+    its table (``edited_target_ddls``, by table name) gave a type of another kind, which is
+    typed as that type. ``WHERE flag`` on a ``TINYINT(1)`` -- a boolean on Aurora DSQL -- changed
+    to ``smallint`` is then written ``flag <> 0``, and ``CAST(code AS SIGNED)`` of a ``VARCHAR``
+    changed to ``bigint`` does not read a text: both were Automatic statements Aurora DSQL
+    refuses. A type no MySQL type matches (a ``BINARY(16)`` changed to ``uuid``) leaves the column
+    untyped, so nothing is decided by its MySQL type. An edit whose CREATE TABLE does not parse
     changes nothing."""
     from dsql_migrator.core.converter import table_type_index
-    from dsql_migrator.core.mysql_view_sql import _mysql_kind
 
     edits = edited_target_ddls or {}
     typed = []
     for name, columns in table_type_index(tables).values():
         applied = _edited_types(edits.get(name))
+        scales = _edited_scales(edits.get(name)) if "decimal" in applied.values() else {}
         typed.append((name, tuple(
-            (column, applied[column])
-            if _mysql_kind(kind) == "boolean" and applied.get(column, "boolean") != "boolean"
-            else (column, kind)
+            (column, _edited_mysql_type(kind, applied[column], scales.get(column)) if column in applied else kind)
             for column, kind in columns
         )))
     return tuple(typed)
+
+
+def _edited_mysql_type(mysql_type: str, applied: str, scale: "Optional[int]") -> str:
+    """The MySQL type a column of ``mysql_type`` is read by when its edited table gives it the
+    type ``applied`` (a ``decimal`` of ``scale`` digits): its own when that is the default type,
+    or one of the same kind (an ENUM made ``varchar`` is still an ENUM)."""
+    from dsql_migrator.core.mysql_view_sql import _mysql_kind
+
+    read_as = _MYSQL_TYPE_OF.get(applied, "")
+    kind = _mysql_kind(read_as)
+    if kind == _mysql_kind(mysql_type) or applied == _default_target_type(mysql_type):
+        return mysql_type
+    if kind == "decimal":
+        return f"decimal(38,{scale or 0})"
+    # The fractional digits the source's values have, which the edit's type may not name.
+    digits = re.match(r"(?:datetime|timestamp|time)(\(\d\))", mysql_type)
+    return read_as + digits[1] if digits and kind in ("datetime", "timestamp", "time") else read_as
+
+
+@lru_cache(maxsize=1024)
+def _default_target_type(mysql_type: str) -> "Optional[str]":
+    """The type Schema Conversion gives a column of ``mysql_type`` by default, as
+    :func:`_edited_types` spells one."""
+    from dsql_migrator.core.converter import map_mysql_type
+
+    try:
+        return map_mysql_type(mysql_type)[0].split("(", 1)[0].strip().lower()
+    except ValueError:
+        return None
+
+
+def _edited_scales(edit: "Optional[str]") -> "dict[str, int]":
+    """``{column: scale}`` of an edited table's boolean and number columns, as
+    :func:`_edited_types` reads the edit."""
+    from dsql_migrator.core.converter import parse_target_value_specs
+    from dsql_migrator.core.ddl_text import _first_create_table
+
+    specs = parse_target_value_specs(_first_create_table(edit or ""))
+    return {column.lower(): spec.scale for column, spec in specs.items()}
 
 
 def edited_column_types(
@@ -756,7 +806,7 @@ def build_query_playground_screen(
         bytes, CONVERT(blob USING ...) its decoded text) -- its columns as the source
         spells them, which a NATURAL JOIN's labels are matched to -- and the server
         settings it read, which tell the zone SET time_zone = SYSTEM / DEFAULT names. A
-        TINYINT(1) Schema Conversion changed to another type is typed as that type
+        column Schema Conversion changed to a type of another kind is typed as that type
         (:func:`query_column_types`), and an index key of a table it changed is judged by the
         edit's types (:func:`edited_column_types`)."""
         if eval_store is None:

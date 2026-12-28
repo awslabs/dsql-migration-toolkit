@@ -29,7 +29,8 @@ Aurora DSQL에 맞게 고쳐 씁니다.
 **쿼리를 변환하려면**
 
 1. 먼저 Evaluation을 실행하세요([2장](02-evaluation-and-schema-conversion.md)). 그러면 Query Converter가
-   컬럼 타입과 이름의 정확한 표기를 알게 되어, 직접 검토해야 하는 SQL 문이 줄어듭니다.
+   컬럼 타입과 이름의 정확한 표기를 알게 되어, 직접 검토해야 하는 SQL 문이 줄어듭니다. Schema
+   Conversion에서 타입을 바꾼 컬럼은 바꾼 타입으로 읽습니다.
 2. **Query Converter**를 열고 **MySQL SQL** 또는 **PostgreSQL SQL** 입력란에 SQL 문 하나를 붙여 넣으세요.
 3. **Convert**를 선택하세요. 원래 SQL 문과 변환된 SQL 문이 나란히 나옵니다.
 4. 그 아래에 나온 결과를 읽으세요.
@@ -122,8 +123,7 @@ MySQL은 숫자를 조건으로 쓸 수 있지만 Aurora DSQL은 그렇지 않�
 Converter가 비교식을 대신 써 줍니다. 예를 들어 `WHERE qty`는 `WHERE qty <> 0`이 됩니다. `NOT qty`,
 `!qty`, `qty AND …`, `qty IS TRUE`, `IF(qty, …)`도 마찬가지입니다.
 
-- **`TINYINT(1)` 컬럼**은 Aurora DSQL에서 boolean이므로 그대로 둡니다. Schema Conversion에서 타입을
-  바꿨다면 바꾼 타입으로 읽습니다.
+- **`TINYINT(1)` 컬럼**은 Aurora DSQL에서 boolean이므로 그대로 둡니다.
 - **타입을 모르는 컬럼이나 숫자가 아닌 값**(문자열, 날짜, JSON)은 검토 대상입니다. 노트가 어떤 비교식을
   쓸지 알려 줍니다.
 - **MySQL 5.7 소스에서 소수 값 하나만 조건으로 쓴 경우**에는 Evaluation을 실행한 뒤 검토 대상이 됩니다.
