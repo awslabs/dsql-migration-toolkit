@@ -61,6 +61,7 @@ from dsql_migrator.core.query_converter import (
     classify_statement,
 )
 from dsql_migrator.core.query_playground import ProbeMode, ProbeOutcome, probe_statement
+from tests._rendered_query import rendered
 
 AUTO, MANUAL = Classification.AUTO, Classification.MANUAL
 SOURCES = ["mysql", "postgresql"]
@@ -711,7 +712,7 @@ def test_a_regular_table_is_no_temporary_one(source: str) -> None:
 )
 def test_a_name_temp_or_sequence_is_no_keyword(sql: str, converted: str) -> None:
     result = _pg(sql)
-    assert result.converted_sql == converted
+    assert result.converted_sql == sql and rendered(sql) == converted
     assert result.classification is AUTO and result.warnings == []
 
 
@@ -791,16 +792,19 @@ def test_create_index_async_is_written_as_given(
 ) -> None:
     # Was CREATE INDEX ASYNC ON ix ON T(a): ASYNC read as the index's name ("Converted
     # cleanly" from PostgreSQL, a bogus function-call note from MySQL). Already ASYNC, with
-    # nothing left out: no note.
+    # nothing left out: no note, and a PostgreSQL one is the source's own text.
     result = _convert(source, sql, pretty=pretty)
-    assert result.converted_sql == converted
+    if source == "postgresql":
+        assert result.converted_sql == sql and rendered(sql, pretty=pretty) == converted
+    else:
+        assert result.converted_sql == converted
     assert result.classification is AUTO and result.warnings == []
     assert result.statement_kind is StatementKind.DDL
 
 
 def test_create_index_async_after_a_comment_keeps_the_comment() -> None:
     result = _pg("/* build it */ CREATE INDEX ASYNC ix ON t (a)")
-    assert result.converted_sql == "/* build it */ CREATE INDEX ASYNC ix ON t(a)"
+    assert result.converted_sql == "/* build it */ CREATE INDEX ASYNC ix ON t (a)"
     assert result.classification is AUTO
 
 
@@ -1154,7 +1158,7 @@ def test_every_refused_part_of_one_index_is_left_out_and_named_once(pretty: bool
 )
 def test_nulls_not_distinct_is_kept_where_aurora_dsql_takes_it(sql: str, converted: str) -> None:
     result = _pg(sql)
-    assert result.converted_sql == converted
+    assert result.converted_sql == sql and rendered(sql) == converted
     assert result.classification is AUTO and result.warnings == []
 
 
@@ -1183,7 +1187,7 @@ def test_test_on_target_sends_create_index_async() -> None:
             pass
 
     for source, sql, sent in (
-        ("postgresql", "CREATE INDEX ASYNC ix ON t (a)", "CREATE INDEX ASYNC ix ON t(a)"),
+        ("postgresql", "CREATE INDEX ASYNC ix ON t (a)", "CREATE INDEX ASYNC ix ON t (a)"),
         ("postgresql", "CREATE INDEX CONCURRENTLY ix ON t (a DESC)", "CREATE INDEX ASYNC ix ON t(a)"),
         ("mysql", "CREATE UNIQUE INDEX ux ON t (a)", "CREATE UNIQUE INDEX ASYNC ux ON t(a NULLS FIRST)"),
     ):
@@ -1203,7 +1207,7 @@ def test_test_on_target_sends_create_index_async() -> None:
         (
             "postgresql",
             "BEGIN; CREATE INDEX ASYNC ix ON t (a); COMMIT",
-            "BEGIN; CREATE INDEX ASYNC ix ON t(a); COMMIT",
+            "BEGIN; CREATE INDEX ASYNC ix ON t (a); COMMIT",
             False,
         ),
         (
@@ -2044,7 +2048,7 @@ def test_a_key_collation_and_operator_class_in_parentheses_are_both_left_out() -
             "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC SELECT 1; "
             "CREATE INDEX ix ON t (a DESC); END",
             "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC SELECT 1; "
-            "CREATE INDEX ix ON t(a DESC); END",
+            "CREATE INDEX ix ON t (a DESC); END",
             [],
         ),
     ],
@@ -2783,14 +2787,19 @@ def test_a_sequences_no_cycle_in_a_block_never_becomes_cycle(
     engine: str, sql: str, converted: str
 ) -> None:
     result = _pg(sql) if engine == "postgres" else _mysql(sql)
-    assert result.converted_sql == converted
+    if engine == "postgres":
+        assert result.converted_sql == sql and rendered(sql) == converted
+    else:
+        assert result.converted_sql == converted
     assert result.classification is AUTO, _notes(result)
 
 
 def test_an_unread_sequences_no_cycle_leaves_no_double_space() -> None:
-    # NO MAXVALUE makes sqlglot read it only as written: the text itself is converted.
-    result = _pg("CREATE SEQUENCE s NO CYCLE NO MAXVALUE CACHE 65536")
-    assert result.converted_sql == "CREATE SEQUENCE s NO MAXVALUE CACHE 65536"
+    # NO MAXVALUE makes sqlglot read it only as written: the text itself is written again.
+    sql = "CREATE SEQUENCE s NO CYCLE NO MAXVALUE CACHE 65536"
+    result = _pg(sql)
+    assert result.converted_sql == sql
+    assert rendered(sql) == "CREATE SEQUENCE s NO MAXVALUE CACHE 65536"
 
 
 # --- Test on target: a connection it could not open is no rejection ------------------------------

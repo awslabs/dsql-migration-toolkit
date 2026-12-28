@@ -279,7 +279,7 @@ def test_binary_compared_with_a_value_of_unknown_type_is_the_value_itself() -> N
     )
     assert "(\"v\".\"ts\" = '2024-01-02 03:04:05') AND (\"v\".\"i\" = \"v\".\"n\")" in ddl and notes == []
     sql, result = _query("SELECT id FROM users WHERE BINARY username = ?", typed=False)
-    assert sql == "SELECT id FROM users WHERE username = %s" and result.classification.value == "AUTO"
+    assert sql == "SELECT id FROM users WHERE username = ?" and result.classification.value == "AUTO"
     sql, _ = _query("SELECT t.id FROM t JOIN items ON BINARY items.tid = t.id", typed=False)
     assert sql.endswith("ON items.tid = t.id")
     sql, _ = _query("SELECT id FROM t WHERE BINARY n = '010'")

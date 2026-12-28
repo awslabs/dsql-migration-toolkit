@@ -574,9 +574,7 @@ def test_an_add_column_constraint_is_flagged(
 
     # Each was "Converted cleanly"; Aurora DSQL's ADD COLUMN takes no constraint.
     result = _mysql(sql) if source == "mysql" else _pg(sql)
-    assert result.converted_sql == (converted or sql.replace(" int", " INT").replace(
-        " bigint", " BIGINT"
-    ))
+    assert result.converted_sql == (converted or sql)
     assert result.classification is MANUAL
     assert [(w.code, w.message) for w in result.warnings] == [
         ("ALTER_COLUMN", f"Column u: {_ADD_COLUMN_CONSTRAINT}")

@@ -95,9 +95,8 @@ def test_a_postgresql_source_is_untouched() -> None:
     # PostgreSQL's -> takes an expression; 'a' 'b' on one line is its syntax error, and a
     # DATE '...' literal stays as it is.
     pg = QueryConverter(source_type=SourceType.POSTGRES)
-    assert pg.convert("SELECT DATE '2024-01-01' AS d").converted_sql == (
-        "SELECT CAST('2024-01-01' AS DATE) AS d"
-    )
+    sql = "SELECT DATE '2024-01-01' AS d"
+    assert pg.convert(sql).converted_sql == sql
     assert [w.code for w in pg.convert("SELECT DATE '2024-01-01' 'd'").warnings] == [
         "PARSE_ERROR",
         "TEST_AS_WRITTEN",  # a SELECT: Test on target sends it as written

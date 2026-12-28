@@ -380,8 +380,14 @@ _PLAIN_STRING = {
 
 
 def test_a_continued_escape_string_keeps_its_line_break() -> None:
-    # Only a plain string becomes one; an E'' / U&'' one is copied with its line break.
-    assert _convert("SELECT 'a'\n'b'", SourceType.POSTGRES).converted_sql == "SELECT 'ab'"
+    # Only a plain string becomes one; an E'' / U&'' one is copied with its line break. In a
+    # statement written again, as beside an ABORT: one with nothing to change stays as it is.
+    assert _convert("ABORT; SELECT 'a'\n'b'", SourceType.POSTGRES).converted_sql == (
+        "ROLLBACK; SELECT 'ab'"
+    )
+    for sql in ("SELECT E'a'\n'b'", "SELECT U&'a'\n'b'"):
+        again = _convert(f"ABORT; {sql}", SourceType.POSTGRES)
+        assert again.converted_sql == f"ROLLBACK; {sql}"
     for sql in ("SELECT E'a'\n'b'", "SELECT U&'a'\n'b'"):
         result = _convert(sql, SourceType.POSTGRES)
         assert result.converted_sql == sql

@@ -29,7 +29,8 @@ Aurora DSQL에 맞게 고쳐 씁니다.
 **쿼리를 변환하려면**
 
 1. 먼저 Evaluation을 실행하세요([2장](02-evaluation-and-schema-conversion.md)). 그러면 Query Converter가
-   컬럼 타입과 이름의 정확한 표기를 알게 되어, 직접 검토해야 하는 SQL 문이 줄어듭니다.
+   컬럼 타입과 이름의 정확한 표기를 알게 되어, 직접 검토해야 하는 SQL 문이 줄어듭니다. Schema
+   Conversion에서 타입을 바꾼 컬럼은 바꾼 타입으로 읽습니다.
 2. **Query Converter**를 열고 **MySQL SQL** 또는 **PostgreSQL SQL** 입력란에 SQL 문 하나를 붙여 넣으세요.
 3. **Convert**를 선택하세요. 원래 SQL 문과 변환된 SQL 문이 나란히 나옵니다.
 4. 그 아래에 나온 결과를 읽으세요.
@@ -58,6 +59,15 @@ Aurora DSQL에 맞게 고쳐 씁니다.
 | `JSON_UNQUOTE(JSON_EXTRACT(...))` | `JSON_EXTRACT_PATH_TEXT`를 쓰는 식 | 없음. |
 | `SELECT` 별칭을 쓰는 `HAVING` | 별칭 자리에 원래 식이 들어갑니다. | 없음. |
 | `REGEXP_LIKE(s, p, 'i')` | `s ~* p`. A부터 Z까지의 글자만 대소문자를 구분하지 않습니다. | 패턴에 영문자가 아닌 다른 언어의 글자가 있으면 검토 대상입니다. 데이터도 확인하세요. 예를 들어 값 `Straße`는 이제 패턴 `strasse`와 일치하지 않습니다. |
+| `SUBSTRING(s, -4)` | MySQL과 같이 마지막 4글자입니다. | 없음. `LOCATE('@', s)`처럼 0이나 음수가 될 수 있는 계산된 위치는 검토 대상입니다. 위치를 먼저 확인하는 조건을 넣으세요. |
+| 문자열 앞의 문자 집합(`_utf8mb4'x'`, `N'x'`) | 뺍니다. Aurora DSQL은 UTF-8로 저장합니다. | 없음. 빼면 값이 달라지는 경우에는 검토 대상입니다. |
+| `COLLATE utf8mb4_bin`, `COLLATE utf8mb4_unicode_ci` | 뺍니다. 대소문자 무시 collation은 검토 대상입니다. | 대소문자를 무시하고 비교하거나 정렬하려면 양쪽에 `LOWER()`를 쓰세요. |
+| `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`. 검토 대상입니다. | 결과를 확인하세요. 행의 순서가 중요하면 `ORDER BY`를 추가하세요. |
+| `GROUP BY`에 없는, 조인한 테이블의 컬럼. `SELECT o.id, u.name ... GROUP BY o.id`의 `u.name`이 그 예입니다. | 검토 대상입니다. Aurora DSQL이 거부합니다(`42803`). | 그 컬럼을 `GROUP BY`에 추가하거나 `MAX(...)`로 쓰세요. |
+| 선택하지 않은 컬럼으로 `ORDER BY`하는 `SELECT DISTINCT` | 검토 대상입니다. Aurora DSQL이 거부합니다(`42P10`). | 선택한 컬럼으로 정렬하거나 바깥 쿼리에서 정렬하세요. |
+| Evaluation 실행 후: 문자열 컬럼의 `CAST(s AS SIGNED)`, `CAST(s AS DECIMAL(10,2))` | MySQL처럼 문자열 앞부분의 숫자를 읽는 식이 됩니다. `'12abc'`는 12, `'abc'`는 0입니다. | 없음. `ENUM`이나 `SET` 컬럼의 캐스트는 검토 대상입니다. |
+| Evaluation 실행 후: 날짜 컬럼에 쓰는 `'0000-00-00'`이나 달력에 없는 날짜 | 검토 대상입니다. Aurora DSQL이 거부합니다(`22008`). | `NULL`이나 실제 날짜를 쓰세요. [MySQL의 0 날짜와 잘못된 날짜](06-limitations.md#mysql의-0-날짜와-잘못된-날짜)를 참고하세요. |
+| `MATCH ... AGAINST` | 검토 대상입니다. Aurora DSQL에는 전문 검색이 없습니다. | 검색을 데이터베이스 밖으로 옮기세요. 예를 들어 Amazon OpenSearch Service를 쓸 수 있습니다. |
 | `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE EVENT` | 검토 대상입니다. | 루틴과 트리거는 PL/pgSQL로 다시 작성하세요. 본문에 있는 SQL 문은 여기서 하나씩 변환할 수 있습니다. |
 
 저장 프로그램 본문 안의 `COMMIT`, `ROLLBACK`, `SET`, `CREATE INDEX`는 쓴 그대로 둡니다.
@@ -69,6 +79,14 @@ Aurora DSQL에 맞게 고쳐 씁니다.
 - Evaluation을 실행한 뒤에는 테이블과 컬럼 이름을 소스에 있는 표기대로 씁니다. 결과 컬럼의 이름은
   쿼리에 쓴 그대로입니다. 컬럼이 `User`라면 `SELECT user`는 `SELECT "User" AS user`가 됩니다.
 - `AS` 뒤의 레이블은 쓴 그대로 둡니다.
+
+**파라미터**
+
+- `?`와 `:name`은 쓴 그대로 둡니다.
+- 변환된 SQL 문이 `?` 값을 다른 순서로 받으면 검토 대상이 되고, 노트가 순서를 알려 줍니다. 예를 들어
+  `LIMIT ?, ?`는 `LIMIT ? OFFSET ?`가 되므로 행 수를 먼저, 오프셋을 나중에 바인딩하세요.
+- `GREATEST(a, ?)`처럼 변환된 SQL 문이 값 하나를 두 번 이상 쓰면, 그 값을 쓰는 횟수만큼 바인딩하세요. 어떤
+  값인지는 노트가 알려 줍니다.
 
 ### MySQL: 세션 설정
 
@@ -105,8 +123,7 @@ MySQL은 숫자를 조건으로 쓸 수 있지만 Aurora DSQL은 그렇지 않�
 Converter가 비교식을 대신 써 줍니다. 예를 들어 `WHERE qty`는 `WHERE qty <> 0`이 됩니다. `NOT qty`,
 `!qty`, `qty AND …`, `qty IS TRUE`, `IF(qty, …)`도 마찬가지입니다.
 
-- **`TINYINT(1)` 컬럼**은 Aurora DSQL에서 boolean이므로 그대로 둡니다. Schema Conversion에서 타입을
-  바꿨다면 바꾼 타입으로 읽습니다.
+- **`TINYINT(1)` 컬럼**은 Aurora DSQL에서 boolean이므로 그대로 둡니다.
 - **타입을 모르는 컬럼이나 숫자가 아닌 값**(문자열, 날짜, JSON)은 검토 대상입니다. 노트가 어떤 비교식을
   쓸지 알려 줍니다.
 - **MySQL 5.7 소스에서 소수 값 하나만 조건으로 쓴 경우**에는 Evaluation을 실행한 뒤 검토 대상이 됩니다.
@@ -118,6 +135,18 @@ Converter는 괄호나 캐스트를 넣어 MySQL과 같은 의미를 유지합�
 `x = y < z`는 `CAST(x = y AS INT) < z`가 됩니다. Evaluation을 실행하기 전에는, 비교 결과를 타입을 모르는
 값과 함께 쓴 부분이 검토 대상이 됩니다.
 
+MySQL은 문자열도 숫자로 읽지만 Aurora DSQL은 그렇지 않습니다. Evaluation을 실행한 뒤에는 문자열 컬럼을
+숫자로 쓴 부분이 검토 대상이 됩니다. `name = 5`, `meta_value + 1`, `SUM(amount)`가 그 예입니다. 고치지
+않으면 SQL 문이 실패합니다(`42883`, `42804` 또는 `22P02`).
+
+- **문자열을 정수와 비교할 때**는 숫자를 문자열로 쓰세요. 예를 들면 `name = '5'`입니다.
+- **문자열로 계산할 때**는 `CAST(amount AS NUMERIC)`으로 쓰세요. 숫자가 아닌 값이 있으면 노트에 나온
+  `CASE` 식을 쓰세요.
+- **`ENUM`과 `SET` 컬럼**은 MySQL에서 목록 안의 순서를 숫자로 가집니다. 비교할 때도 저장할 때도
+  `status = 'paid'`처럼 값 자체를 쓰세요. Schema Conversion에서 컬럼 타입을 바꾼 경우에도 마찬가지입니다.
+
+`points = '3'`처럼 숫자 컬럼을 따옴표로 감싼 숫자와 비교하는 식은 바꾸지 않아도 실행됩니다.
+
 ### MySQL: 비트 연산자와 리터럴
 
 - **순서.** MySQL의 비트 연산자(`^`, `|`, `&`, `<<`, `>>`, `~`)를 Aurora DSQL이 다른 순서로 계산할
@@ -128,8 +157,10 @@ Converter는 괄호나 캐스트를 넣어 MySQL과 같은 의미를 유지합�
 - **부호.** Aurora DSQL의 `BIGINT`에는 부호가 있어서, 최상위 비트가 켜진 결과는 음수가 됩니다. 예를 들어
   `~0`은 MySQL에서 18446744073709551615이고 Aurora DSQL에서 -1입니다. `~`, 음수 피연산자, 부호를 뒤집은
   시프트 횟수(`1 << -n`)는 검토 대상입니다. 노트가 MySQL과 같은 수를 내는 식을 알려 줍니다.
-- **리터럴.** 비트 값 리터럴과 16진 리터럴(`b'101'`, `x'1F'`, `0x1F`)은 검토 대상입니다. Aurora DSQL에
-  비트 타입이 없기 때문입니다. 노트가 대신 쓸 숫자나 `bytea` 문자열을 알려 줍니다.
+- **리터럴.** Aurora DSQL에는 비트 타입이 없습니다. Evaluation을 실행한 뒤에는 숫자와 함께 쓴 비트 값
+  리터럴과 16진 리터럴(`b'101'`, `x'1F'`, `0x1F`)이 숫자가 됩니다. 예를 들어 `BIT(1)` 컬럼의
+  `active = b'1'`은 `active = 1`이 됩니다. `BINARY`, `VARBINARY`, `BLOB` 컬럼과 함께 쓰면 `bytea` 문자열이
+  됩니다. 그 밖의 리터럴은 검토 대상이며, 노트가 대신 쓸 숫자나 `bytea` 문자열을 알려 줍니다.
 
 > [!IMPORTANT]
 > 데이터에 따라 결과가 달라지는 다음 경우는 **검토 대상으로 나오지 않습니다**. 직접 확인하세요.
@@ -143,24 +174,29 @@ Converter는 괄호나 캐스트를 넣어 MySQL과 같은 의미를 유지합�
 ### PostgreSQL 소스
 
 PostgreSQL 쿼리는 대부분 Aurora DSQL에서 그대로 실행됩니다. 그래서 바로
-[타깃에서 테스트](#92-타깃에서-테스트-읽기-전용)해도 되는 경우가 많습니다. Query Converter가 검토 대상으로
-알리거나 고쳐 쓰는 구문은 다음과 같습니다.
+[타깃에서 테스트](#92-타깃에서-테스트-읽기-전용)해도 되는 경우가 많습니다. 바꿀 부분이 없는 SQL 문은 쓴 그대로
+돌려줍니다. Query Converter가 검토 대상으로 알리거나 고쳐 쓰는 구문은 다음과 같습니다.
 
 | PostgreSQL | 처리 결과 | 할 일 |
 |---|---|---|
 | `session_replication_role`, `work_mem`처럼 세션에서 설정할 수 없는 파라미터의 `SET`이나 `set_config()` | 검토 대상입니다. | 대개는 빼면 됩니다. 노트가 할 일을 알려 줍니다. |
 | 모든 `SET TRANSACTION`, 그리고 `REPEATABLE READ`가 아닌 격리 수준을 쓴 `BEGIN` | 검토 대상입니다. | 격리 수준을 빼세요. |
 | 비트 문자열(`B'...'`, `X'...'`) | 검토 대상입니다. Aurora DSQL에는 비트 타입이 없습니다. | 비트를 텍스트(`'10101'`)나 숫자로 쓰세요. |
+| `C`, `POSIX`, `default`가 아닌 collation을 쓴 `COLLATE` | 검토 대상입니다. Aurora DSQL에 없는 collation입니다. `CREATE TABLE`과 `ADD COLUMN`에서는 뺍니다. | `COLLATE`를 빼세요. 그러면 텍스트를 코드 포인트 순서로 비교하고 정렬합니다. |
 | 유니코드 이스케이프 식별자(`U&"..."`) | 변환하지 않으며, 검토 대상입니다. | 이름을 실제 문자로 쓰세요. |
 | `CREATE FUNCTION`, `CREATE PROCEDURE`, `CREATE TRIGGER` | 쓴 그대로 둡니다. Aurora DSQL이 거부하는 종류는 검토 대상입니다. | 노트를 따르세요. |
 
-문자열 리터럴의 값은 바뀌지 않지만, 표기가 달라지는 경우가 있습니다.
+SQL 문에서 바꿀 부분이 하나라도 있으면 문 전체를 다시 쓰므로 공백과 대소문자도 달라질 수 있습니다. 문자열
+리터럴의 값은 바뀌지 않지만, 표기가 달라지는 경우가 있습니다.
 
 - 이스케이프 문자열(`E'...'`, `U&'...'`)은 그대로 복사합니다. `LIKE`, `ILIKE`, `SIMILAR TO`의 `ESCAPE`
   뒤에서도 같습니다. 다음 줄의 `'...'`로 이어지면 그 사이의 줄바꿈과 주석도 남깁니다.
 - 그 밖의 문자열이 다음 줄로 이어지면 하나로 합칩니다. 예를 들어 `'2024-01-'` 다음 줄에 `'01'`이 있으면
   `'2024-01-01'`이 됩니다.
 - 루틴 본문 밖의 달러 인용 문자열은 일반 따옴표 문자열이 됩니다.
+
+리터럴, 파라미터, 함수 호출이 원래와 달라지면 검토 대상이 됩니다. 두 SQL 문을 비교해서 변환된 SQL 문을 바로잡은
+뒤에 쓰세요.
 
 Query Converter가 읽지 못하는 SQL 문이라도 `SELECT`나 DDL 하나라면 **Test on target**으로 쓴 그대로 보낼 수
 있습니다. `SELECT`는 실행하지 않고 실행 계획만 세웁니다.

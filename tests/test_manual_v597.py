@@ -381,9 +381,9 @@ _SENTENCES_9_1 = {
         "ja": "シフト量が負の数、または 64 以上になる可能性がある場合。",
     },
     "mysql_bit_literal": {
-        "en": "(`b'101'`, `x'1F'`, `0x1F`) is flagged, because Aurora DSQL has no bit type. The note gives the number or the `bytea` string",
-        "ko": "(`b'101'`, `x'1F'`, `0x1F`)은 검토 대상입니다. Aurora DSQL에 비트 타입이 없기 때문입니다. 노트가 대신 쓸 숫자나 `bytea` 문자열을 알려 줍니다.",
-        "ja": "(`b'101'`、`x'1F'`、`0x1F`) は、Aurora DSQL にビット型がないため、要確認になります。注記に、代わりに書く数値または `bytea` 文字列が示されます。",
+        "en": "for a `BIT(1)` column, `active = b'1'` becomes `active = 1`. Beside a `BINARY`, `VARBINARY` or `BLOB` column it becomes a `bytea` string. Any other one is flagged",
+        "ko": "`BIT(1)` 컬럼의 `active = b'1'`은 `active = 1`이 됩니다. `BINARY`, `VARBINARY`, `BLOB` 컬럼과 함께 쓰면 `bytea` 문자열이 됩니다. 그 밖의 리터럴은 검토 대상이며",
+        "ja": "`BIT(1)` 列の `active = b'1'` は `active = 1` になります。`BINARY`、`VARBINARY`、`BLOB` の列と一緒に使われている場合は、`bytea` 文字列になります。それ以外は要確認になり",
     },
     "bang_condition": {
         "en": "`WHERE qty` becomes `WHERE qty <> 0`. The same applies to `NOT qty`, `!qty`, `qty AND …`, `qty IS TRUE` and `IF(qty, …)`.",
@@ -467,17 +467,21 @@ _FACTS_9_1 = [
     (POSTGRES, "BEGIN ISOLATION LEVEL READ COMMITTED", "BEGIN ISOLATION LEVEL READ COMMITTED",
      MANUAL_GRADE, ["SESSION_SETTING"]),
     (POSTGRES, "SELECT set_config('work_mem', '64MB', false)",
-     "SELECT SET_CONFIG('work_mem', '64MB', FALSE)", MANUAL_GRADE, ["SESSION_SETTING"]),
+     "SELECT set_config('work_mem', '64MB', false)", MANUAL_GRADE, ["SESSION_SETTING"]),
     (POSTGRES, "BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN ISOLATION LEVEL REPEATABLE READ",
      AUTO, []),
     (POSTGRES, "SET search_path = app", "SET search_path = app", AUTO, []),
-    # Continued strings: N'', B'', X'' join; E'' / U&'' are copied, -- comment included.
-    (POSTGRES, "SELECT N'ab'\n'cd'", "SELECT N'abcd'", AUTO, []),
-    (POSTGRES, "SELECT B'101'\n'01'", "SELECT b'10101'", MANUAL_GRADE, ["BIT_STRING"]),
-    (POSTGRES, "SELECT X'1F'\n'2A'", "SELECT x'1F2A'", MANUAL_GRADE, ["BIT_STRING"]),
-    (POSTGRES, "SELECT E'a\\tb' -- c\n'c\\td'", "SELECT E'a\\tb' -- c\n'c\\td'", AUTO, []),
-    (POSTGRES, "SELECT U&'d\\0061t' -- c\n'\\0061'", "SELECT U&'d\\0061t' -- c\n'\\0061'", AUTO,
-     []),
+    # Continued strings in a statement written again (an ABORT is): N'', B'', X'' join; E'' /
+    # U&'' are copied, -- comment included.
+    (POSTGRES, "ABORT; SELECT N'ab'\n'cd'", "ROLLBACK; SELECT N'abcd'", AUTO, []),
+    (POSTGRES, "ABORT; SELECT B'101'\n'01'", "ROLLBACK; SELECT b'10101'", MANUAL_GRADE,
+     ["BIT_STRING"]),
+    (POSTGRES, "ABORT; SELECT X'1F'\n'2A'", "ROLLBACK; SELECT x'1F2A'", MANUAL_GRADE,
+     ["BIT_STRING"]),
+    (POSTGRES, "ABORT; SELECT E'a\\tb' -- c\n'c\\td'",
+     "ROLLBACK; SELECT E'a\\tb' -- c\n'c\\td'", AUTO, []),
+    (POSTGRES, "ABORT; SELECT U&'d\\0061t' -- c\n'\\0061'",
+     "ROLLBACK; SELECT U&'d\\0061t' -- c\n'\\0061'", AUTO, []),
 ]
 
 

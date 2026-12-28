@@ -29,7 +29,8 @@ The converter reads your statement in the source's dialect
 **To convert a query**
 
 1. Run Evaluation first ([Chapter 2](02-evaluation-and-schema-conversion.md)). The converter then
-   knows your column types and the spelling of your names, and flags fewer statements.
+   knows your column types and the spelling of your names, and flags fewer statements. If you
+   changed the type of a column in Schema Conversion, it reads the column as its new type.
 2. Open **Query Converter** and paste one statement into the **MySQL SQL** or
    **PostgreSQL SQL** box.
 3. Choose **Convert**. The original and the converted statement appear side by side.
@@ -60,6 +61,15 @@ The table lists common MySQL syntax and its Aurora DSQL form.
 | `JSON_UNQUOTE(JSON_EXTRACT(...))` | An expression with `JSON_EXTRACT_PATH_TEXT` | Nothing. |
 | `HAVING` that names a `SELECT` alias | The alias is replaced by its expression | Nothing. |
 | `REGEXP_LIKE(s, p, 'i')` | `s ~* p`, which ignores case for the letters A to Z only | A pattern with any other letter is flagged. Check your data too: the value `Straße` no longer matches the pattern `strasse`. |
+| `SUBSTRING(s, -4)` | The last 4 characters, as on MySQL | Nothing. A computed position that can be 0 or negative, such as `LOCATE('@', s)`, is flagged: test it first. |
+| A character set before a string (`_utf8mb4'x'`, `N'x'`) | Left out. Aurora DSQL stores UTF-8. | Nothing. It is flagged where leaving it out would change the value. |
+| `COLLATE utf8mb4_bin`, `COLLATE utf8mb4_unicode_ci` | Left out. A case-insensitive collation is flagged. | For a case-insensitive comparison or order, use `LOWER()` on both sides. |
+| `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`, flagged | Check the result. Add an `ORDER BY` if the order of the rows matters. |
+| A column of a joined table that is outside the `GROUP BY`, such as `u.name` in `SELECT o.id, u.name ... GROUP BY o.id` | Flagged: Aurora DSQL refuses it (`42803`) | Add the column to the `GROUP BY`, or write `MAX(...)`. |
+| `SELECT DISTINCT` with an `ORDER BY` column that is not selected | Flagged: Aurora DSQL refuses it (`42P10`) | Sort by a selected column, or sort in an outer query. |
+| After Evaluation: `CAST(s AS SIGNED)`, `CAST(s AS DECIMAL(10,2))` of a text column | An expression that reads the number the text starts with, as MySQL does: `'12abc'` is 12, and `'abc'` is 0 | Nothing. For an `ENUM` or `SET` column, the cast is flagged. |
+| After Evaluation: `'0000-00-00'`, or a date that does not exist, written to a date column | Flagged: Aurora DSQL refuses it (`22008`) | Write `NULL` or a real date. See [Zero and invalid MySQL dates](06-limitations.md#zero-and-invalid-mysql-dates). |
+| `MATCH ... AGAINST` | Flagged. Aurora DSQL has no full-text search. | Move the search outside the database, for example to Amazon OpenSearch Service. |
 | `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE EVENT` | Flagged | Write a routine or a trigger again in PL/pgSQL. Convert the statements of its body here one by one. |
 
 A `COMMIT`, `ROLLBACK`, `SET` or `CREATE INDEX` in a stored program's body is left as written.
@@ -72,6 +82,15 @@ A `COMMIT`, `ROLLBACK`, `SET` or `CREATE INDEX` in a stored program's body is le
   The result column keeps the name in your query: for a column `User`, `SELECT user` becomes
   `SELECT "User" AS user`.
 - A label after `AS` stays as written.
+
+**Parameters**
+
+- `?` and `:name` stay as written.
+- If the converted statement takes its `?` values in another order, it is flagged, and the note
+  gives the order. For example, `LIMIT ?, ?` becomes `LIMIT ? OFFSET ?`: bind the row count first,
+  then the offset.
+- If the converted statement uses a value more than once, as it does for `GREATEST(a, ?)`, bind that
+  value each time. The note says which value.
 
 ### MySQL: session settings
 
@@ -108,8 +127,7 @@ MySQL accepts a number as a condition, and Aurora DSQL does not. After Evaluatio
 writes the test for you: `WHERE qty` becomes `WHERE qty <> 0`. The same applies to `NOT qty`,
 `!qty`, `qty AND …`, `qty IS TRUE` and `IF(qty, …)`.
 
-- **A `TINYINT(1)` column** is a boolean on Aurora DSQL, so it is left as it is. If you changed its
-  type in Schema Conversion, it is read as the new type.
+- **A `TINYINT(1)` column** is a boolean on Aurora DSQL, so it is left as it is.
 - **A column of unknown type, or a value that is not a number** (a string, a date or JSON), is
   flagged with the test to write.
 - **A fraction that is the whole condition, on a MySQL 5.7 source,** is flagged after Evaluation.
@@ -118,6 +136,19 @@ writes the test for you: `WHERE qty` becomes `WHERE qty <> 0`. The same applies 
 Aurora DSQL refuses a chain of comparisons (`x = y < z`) and a `!` inside a larger expression
 (`!x = y`). The converter keeps MySQL's meaning with parentheses or a cast. After Evaluation, `x = y < z`
 becomes `CAST(x = y AS INT) < z`. Before it, a comparison beside a value of unknown type is flagged.
+
+MySQL also reads text as a number, and Aurora DSQL does not. After Evaluation, the Query Converter flags
+each place where a text column is used as a number, such as `name = 5`, `meta_value + 1` and
+`SUM(amount)`. Without a change, the statement fails (`42883`, `42804` or `22P02`).
+
+- **To compare the text with a whole number**, write the number as text: `name = '5'`.
+- **To calculate with the text**, write `CAST(amount AS NUMERIC)`. If some values are not numbers, use the
+  `CASE` expression in the note.
+- **An `ENUM` or `SET` column** has a number of its own in MySQL: the position of the value in the list.
+  Compare the column with the value itself, and store the value itself, such as `status = 'paid'`. This
+  also applies when you changed the type of the column in Schema Conversion.
+
+A number column that is compared with a quoted number, such as `points = '3'`, runs unchanged.
 
 ### MySQL: bit operators and literals
 
@@ -129,8 +160,11 @@ becomes `CAST(x = y AS INT) < z`. Before it, a comparison beside a value of unkn
 - **Sign.** Aurora DSQL's `BIGINT` is signed, so a result with its top bit set is negative. For
   example, `~0` is 18446744073709551615 on MySQL and -1 on Aurora DSQL. `~`, a negative operand and
   a negated shift count (`1 << -n`) are flagged with the expression that gives MySQL's number.
-- **Literals.** A bit-value or hexadecimal literal (`b'101'`, `x'1F'`, `0x1F`) is flagged, because
-  Aurora DSQL has no bit type. The note gives the number or the `bytea` string to write instead.
+- **Literals.** Aurora DSQL has no bit type. After Evaluation, a bit-value or hexadecimal literal
+  (`b'101'`, `x'1F'`, `0x1F`) beside a number becomes a number: for a `BIT(1)` column,
+  `active = b'1'` becomes `active = 1`. Beside a `BINARY`, `VARBINARY` or `BLOB` column it becomes a
+  `bytea` string. Any other one is flagged, and the note gives the number or the `bytea` string to
+  write instead.
 
 > [!IMPORTANT]
 > Some cases depend on your data and are **not flagged**. Check these yourself:
@@ -144,17 +178,21 @@ becomes `CAST(x = y AS INT) < z`. Before it, a comparison beside a value of unkn
 ### PostgreSQL source
 
 Most PostgreSQL queries already run on Aurora DSQL, so you can often go straight to
-[Test on target](#92-test-on-target-read-only). The table lists what the converter flags or rewrites.
+[Test on target](#92-test-on-target-read-only). A statement that needs no change is returned exactly
+as you wrote it. The table lists what the converter flags or rewrites.
 
 | PostgreSQL | What happens | What you do |
 |---|---|---|
 | `SET` or `set_config()` of a parameter that a session cannot set, such as `session_replication_role` or `work_mem` | Flagged | Usually leave it out. The note says what to do. |
 | Any `SET TRANSACTION`, or `BEGIN` with an isolation level other than `REPEATABLE READ` | Flagged | Leave the isolation level out. |
 | A bit string (`B'...'`, `X'...'`) | Flagged: Aurora DSQL has no bit type | Write the bits as text (`'10101'`) or as the number. |
+| `COLLATE` with a collation other than `C`, `POSIX` or `default` | Flagged: Aurora DSQL does not have the collation. A `CREATE TABLE` or `ADD COLUMN` leaves it out. | Remove it. Text is then compared and sorted by code point. |
 | A Unicode escape identifier (`U&"..."`) | Flagged, not converted | Write the name with its characters. |
 | `CREATE FUNCTION`, `CREATE PROCEDURE`, `CREATE TRIGGER` | Kept as written. A kind that Aurora DSQL refuses is flagged. | Follow the note. |
 
-String literals keep their value, but some are written differently:
+When something in a statement changes, the converter writes the whole statement again, so its
+spacing and letter case can change too. String literals keep their value, but some are written
+differently:
 
 - An escape string (`E'...'`, `U&'...'`) is copied unchanged, also after `ESCAPE` in a `LIKE`,
   `ILIKE` or `SIMILAR TO`. If it continues in a `'...'` on the next line, the line break and any
@@ -162,6 +200,9 @@ String literals keep their value, but some are written differently:
 - Any other string that continues on the next line becomes one string: `'2024-01-'` then `'01'`
   becomes `'2024-01-01'`.
 - A dollar-quoted string outside a routine's body becomes a plain quoted string.
+
+If a literal, a parameter or a function call comes out different, the statement is flagged. Compare
+the two statements, and correct the converted one before you use it.
 
 If the converter cannot read a single `SELECT` or DDL statement, **Test on target** can still send
 it as written. It plans a `SELECT` without running it.

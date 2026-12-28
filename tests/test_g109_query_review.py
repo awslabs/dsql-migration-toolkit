@@ -321,7 +321,7 @@ def test_explain_is_manual(sql: str) -> None:
 def test_with_rollup_is_rollup_and_manual(sql: str, group: str) -> None:
     converted, codes, result = _convert(sql)
     assert group in converted and "WITH ROLLUP" not in converted
-    assert codes == ["WITH_ROLLUP"] and "Test on target" in result.warnings[0].message
+    assert codes == ["WITH_ROLLUP"] and "check the result" in result.warnings[0].message
 
 
 @pytest.mark.parametrize(

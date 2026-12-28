@@ -61,6 +61,7 @@ from dsql_migrator.core.query_converter import (
     QueryConversionResult,
     QueryConverter,
 )
+from tests._rendered_query import rendered
 
 AUTO = Classification.AUTO
 MANUAL = Classification.MANUAL
@@ -700,7 +701,7 @@ def _pg(sql: str, *, pretty: bool = False) -> QueryConversionResult:
 )
 def test_a_procedures_begin_atomic_body_keeps_every_statement(sql: str, converted: str) -> None:
     result = _pg(sql)
-    assert result.converted_sql == converted
+    assert result.converted_sql == sql and rendered(sql) == converted
     assert result.classification is AUTO and result.warnings == []
     # Still a CREATE, dry-run by Test on target.
     assert result.statement_kind.value == "DDL"
@@ -733,12 +734,12 @@ def test_a_first_statement_the_converter_cannot_read_is_never_cut() -> None:
 
 
 def test_a_pretty_procedure_body_keeps_every_statement() -> None:
-    result = _pg(
+    written = rendered(
         "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1); "
         "INSERT INTO t VALUES (2); END",
         pretty=True,
     )
-    assert result.converted_sql == (
+    assert written == (
         "CREATE PROCEDURE p()\nLANGUAGE sql BEGIN ATOMIC\nINSERT INTO t\nVALUES\n  (1); "
         "INSERT INTO t\nVALUES\n  (2); END"
     )

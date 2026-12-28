@@ -24,6 +24,7 @@ import pytest
 
 from dsql_migrator.core.models import Classification, SourceType
 from dsql_migrator.core.query_converter import QueryConversionResult, QueryConverter
+from tests._rendered_query import rendered
 
 AUTO = Classification.AUTO
 MANUAL = Classification.MANUAL
@@ -57,8 +58,9 @@ def _convert(
 def test_a_continued_national_string_is_one_literal(
     template: str, literal: str, joined: str
 ) -> None:
-    result = _convert(template.format(literal))
-    assert result.converted_sql == template.format(joined)
+    sql = template.format(literal)
+    result = _convert(sql)
+    assert result.converted_sql == sql and rendered(sql) == template.format(joined)
     assert result.classification is AUTO
     assert result.warnings == []
 
@@ -66,8 +68,9 @@ def test_a_continued_national_string_is_one_literal(
 def test_a_comment_in_a_continued_national_string_is_kept() -> None:
     # Like a plain run's (SELECT 'a' -- c then 'b' is 'ab' /* c */): the string is rendered
     # from its joined text, so the comment is written after it.
-    result = _convert("SELECT N'ab' -- c\n'cd' AS v")
-    assert result.converted_sql == "SELECT N'abcd' AS v /* c */"
+    sql = "SELECT N'ab' -- c\n'cd' AS v"
+    result = _convert(sql)
+    assert result.converted_sql == sql and rendered(sql) == "SELECT N'abcd' AS v /* c */"
     assert result.classification is AUTO
 
 
@@ -82,8 +85,9 @@ def test_a_comment_in_a_continued_national_string_is_kept() -> None:
     ],
 )
 def test_a_continued_bit_string_is_one_literal(template: str, literal: str, joined: str) -> None:
-    result = _convert(template.format(literal))
-    assert result.converted_sql == template.format(joined)
+    sql = template.format(literal)
+    result = _convert(sql)
+    assert result.converted_sql == sql and rendered(sql) == template.format(joined)
     # Aurora DSQL has no bit type: Review needed (below).
     assert result.classification is MANUAL
     assert [w.code for w in result.warnings] == ["BIT_STRING"]
@@ -121,15 +125,15 @@ def test_an_escape_string_continued_after_a_comment_is_kept_as_written(
 
 
 def test_a_comment_after_or_before_the_run_is_kept_once() -> None:
-    after = _convert("SELECT E'a'\n-- c\n'b' -- t")
-    assert after.converted_sql == "SELECT E'a'\n-- c\n'b' /* t */"
-    assert after.classification is AUTO
-    around = _convert("SELECT\n-- lead\nE'a' -- trail\n'b' AS v -- after")
-    assert around.converted_sql is not None
+    after = "SELECT E'a'\n-- c\n'b' -- t"
+    assert rendered(after) == "SELECT E'a'\n-- c\n'b' /* t */"
+    assert _convert(after).classification is AUTO
+    around = "SELECT\n-- lead\nE'a' -- trail\n'b' AS v -- after"
+    written = rendered(around)
     for comment in ("lead", "trail", "after"):
-        assert around.converted_sql.count(comment) == 1, comment
-    assert "E'a' -- trail\n'b'" in around.converted_sql
-    assert around.classification is AUTO
+        assert written.count(comment) == 1, comment
+    assert "E'a' -- trail\n'b'" in written
+    assert _convert(around).classification is AUTO
 
 
 @pytest.mark.parametrize(
@@ -212,7 +216,7 @@ def test_the_characters_of_one_in_a_dollar_string_or_a_comment_are_not_read_as_o
 def test_a_bit_string_is_review_needed(sql: str, converted: str, bits: str, number: str) -> None:
     result = _convert(sql)
     # Left as written.
-    assert result.converted_sql == converted
+    assert result.converted_sql == sql and rendered(sql) == converted
     assert result.classification is MANUAL
     (warning,) = result.warnings
     assert warning.code == "BIT_STRING" and warning.classification is MANUAL
@@ -264,7 +268,6 @@ def test_other_strings_stay_automatic(sql: str) -> None:
     [
         ("SELECT * FROM t WHERE active = b'1'", "SELECT * FROM t WHERE active = b'1'", "1",
          "'\\x01'::bytea"),
-        ("SELECT 0x1F + 1", "SELECT x'1F' + 1", "31", "'\\x1F'::bytea"),
         ("SELECT X'1F'", "SELECT x'1F'", "31", "'\\x1F'::bytea"),
         ("SELECT 0b101", "SELECT b'101'", "5", "'\\x05'::bytea"),
         ("SELECT 0x1", "SELECT x'1'", "1", "'\\x01'::bytea"),
@@ -363,15 +366,26 @@ def test_a_postgresql_16_number_form_is_review_needed(
         ("SELECT 1 AS x, t.c1 FROM t", "SELECT 1 AS x, t.c1 FROM t"),
         ("SELECT a[1:2] FROM t", "SELECT a[1:2] FROM t"),
         ("SELECT 1+2", "SELECT 1 + 2"),
-        # A name right after a number, which PostgreSQL 15 and later refuse (trailing junk):
-        # 14's reading, a number and then an alias, as before.
+    ],
+)
+def test_other_numbers_stay_automatic(sql: str, converted: str) -> None:
+    result = _convert(sql)
+    assert result.converted_sql == sql and rendered(sql) == converted
+    assert result.classification is AUTO and result.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "converted"),
+    [
         ("SELECT 123abc", "SELECT 123 AS abc"),
         ("SELECT 1as x", "SELECT 1 AS x"),
         ("SELECT 0o19", "SELECT 0 AS o19"),
         ("SELECT 1_000abc", "SELECT 1 AS _000abc"),
     ],
 )
-def test_other_numbers_stay_automatic(sql: str, converted: str) -> None:
+def test_a_name_right_after_a_number_is_its_alias(sql: str, converted: str) -> None:
+    # PostgreSQL 15 and later, and Aurora DSQL, refuse the text (trailing junk): it is written
+    # as 14 reads it, a number and then an alias, though nothing else in it changes.
     result = _convert(sql)
     assert result.converted_sql == converted
     assert result.classification is AUTO and result.warnings == []

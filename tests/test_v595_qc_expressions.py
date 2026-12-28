@@ -55,6 +55,7 @@ from dsql_migrator.core.query_converter import (
     QueryConverter,
     _PostgresQueryDialect,
 )
+from tests._rendered_query import rendered
 
 SOURCES = ["mysql", "postgres"]
 
@@ -160,6 +161,9 @@ _MYSQL = [
 @pytest.mark.parametrize("sql, converted", _BOTH)
 def test_a_comparison_before_is_is_the_is_tests_operand(source, sql, converted) -> None:
     # FAILS WITHOUT THE FIX: each was written without the parentheses, the NOT inside.
+    if source == "postgres":  # nothing to change: the source's own text
+        assert rendered(sql) == converted
+        converted = sql
     _assert_auto(_convert(source, sql), converted)
 
 
@@ -769,7 +773,7 @@ _VIEW_CONDITIONS = [
     ),
     (
         "select `t`.`n` AS `n`,(select count(0) from `shop`.`u` `u`) AS `pc` from `shop`.`t` `t` "
-        "group by `pc` having `pc`",
+        "group by `t`.`n`,`pc` having `pc`",
         'HAVING (SELECT COUNT(0) FROM "shop"."u" AS "u") <> 0',
     ),
     # A number the conversion writes as another call or as date arithmetic.

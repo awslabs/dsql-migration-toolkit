@@ -49,6 +49,7 @@ from dsql_migrator.core.query_converter import (
     QueryConverter,
     StatementKind,
 )
+from tests._rendered_query import rendered
 
 SOURCES = ["mysql", "postgres"]
 
@@ -209,6 +210,9 @@ def test_statements_neither_engine_runs_stay_parse_errors(source, sql) -> None:
     ],
 )
 def test_unchained_statements_are_unchanged(source, sql, converted) -> None:
+    if source == "postgres":  # the source's own text
+        assert rendered(sql) == converted
+        converted = sql
     _assert_auto(_convert(source, sql), converted)
 
 
@@ -350,8 +354,9 @@ def test_a_comment_on_release_or_no_release_stays(sql, converted) -> None:
 def test_a_comment_after_the_keyword_alone_is_written_once(source, sql, converted) -> None:
     # FAILS WITHOUT THE FIX: written twice (COMMIT /* x */ /* x */) -- sqlglot gave the
     # statement its keyword's comments twice when nothing followed the keyword (final review,
-    # finding 2).
-    assert _convert(source, sql).converted_sql == converted
+    # finding 2). A PostgreSQL one has nothing to change: the source's own text.
+    expected = sql if source == "postgres" else converted
+    assert _convert(source, sql).converted_sql == expected
 
 
 @pytest.mark.parametrize(
@@ -393,8 +398,9 @@ def test_postgres_start_transaction_with_a_mode_stays_a_parse_error(sql) -> None
 
 
 def test_postgres_start_transaction_in_a_select_is_still_a_column() -> None:
-    result = _convert("postgres", "SELECT start transaction FROM t")
-    assert result.converted_sql == "SELECT start AS transaction FROM t"
+    sql = "SELECT start transaction FROM t"
+    assert _convert("postgres", sql).converted_sql == sql
+    assert rendered(sql) == "SELECT start AS transaction FROM t"
 
 
 # ---------------------------------------------------------------------------

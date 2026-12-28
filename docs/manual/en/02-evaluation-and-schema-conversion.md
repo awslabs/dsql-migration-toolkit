@@ -226,6 +226,8 @@ Compare each flagged view with its source, side by side, before you apply it.
 - The options `check_option`, `security_invoker` and `security_barrier` are kept.
 - `FOR SHARE` or `FOR NO KEY UPDATE` becomes `FOR UPDATE` (`VIEW_ROW_LOCK_REWRITTEN`).
 - A view over a column whose type changed is flagged (`VIEW_REMODELLED_COLUMN`).
+- A view that names a collation Aurora DSQL does not have, such as `COLLATE "en_US"`, is flagged
+  (`VIEW_UNSUPPORTED_SQL`). Remove the `COLLATE` from its target DDL before you apply.
 
 ### Choose the primary-key strategy
 
@@ -512,9 +514,11 @@ dropped.
 apply. A query that tests the column, such as `WHERE flag`, then needs `flag <> 0`. The Query
 Converter writes that for you.
 
-**Bit columns.** The target stores the number that the bits make: `b'101'` is `5`. Rewrite queries
-that use bit operators or `b'…'` literals. The type depends on the length: `smallint` up to `BIT(15)`,
-`integer` up to `BIT(31)`, `bigint` up to `BIT(63)`, and `numeric(20,0)` for `BIT(64)`. If the
+**Bit columns.** The target stores the number that the bits make: `b'101'` is `5`. Convert queries
+that use bit operators or `b'…'` literals with the
+[Query Converter](09-query-validation.md#mysql-bit-operators-and-literals). The type depends on the
+length: `smallint` up to `BIT(15)`, `integer` up to `BIT(31)`, `bigint` up to `BIT(63)`, and
+`numeric(20,0)` for `BIT(64)`. If the
 application uses a `BIT(1)` column as a flag, you can change its type to `boolean` before you apply.
 
 **Auto-increment keys.**
@@ -1088,7 +1092,7 @@ says how (`ALTER TABLE … ALTER COLUMN … SET DEFAULT`, which keeps the rows).
 
 | Setting on the source | Finding | What it means on Aurora DSQL |
 |---|---|---|
-| `sql_mode` without `ONLY_FULL_GROUP_BY` | `SQL_MODE` | A view or query that selects a column its `GROUP BY` does not determine is refused (`42803`). A view is refused when you apply it. |
+| `sql_mode` without `ONLY_FULL_GROUP_BY` | `SQL_MODE` | Outside the `GROUP BY` and the aggregates, Aurora DSQL accepts only columns of a table whose whole primary key is in the `GROUP BY`. It refuses a view or query that reads any other column there (`42803`). A view is refused when you apply it. |
 | `sql_mode` with `ANSI_QUOTES` or `PIPES_AS_CONCAT` | `SQL_MODE` | SQL that you paste into the Query Converter means something else. |
 | `explicit_defaults_for_timestamp=OFF` | `EXPLICIT_DEFAULTS_FOR_TIMESTAMP` | MySQL stores the current time when you write NULL to a `NOT NULL` `TIMESTAMP` column. Aurora DSQL refuses that write. Have the application write the time, or leave the column out of the `INSERT`. |
 | `auto_increment_increment` above 1 | `AUTO_INCREMENT_STEP` | The identity on Aurora DSQL steps by 1. Move any logic that relies on the step, such as key ranges per writer, into the application. |

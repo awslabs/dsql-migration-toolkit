@@ -279,7 +279,9 @@ def _quarantine_log_calls() -> list[tuple[str, list[str]]]:
     body = src[src.index(head) :]
     body = body[: body.index("\n  }\n")]
     calls = re.findall(
-        r'log\.\w+\(\s*((?:"(?:[^"\\]|\\.)*"\s*\+?\s*)+),\s*(.*?)\);', body, re.DOTALL
+        r'log\.\w+\(\s*("(?:[^"\\]|\\.)*"(?:\s*\+\s*"(?:[^"\\]|\\.)*")*)\s*,\s*(.*?)\);',
+        body,
+        re.DOTALL,
     )
     assert calls, "no log call found in quarantine()"
     return [(_joined(fmt), [a.strip() for a in args.split(",")]) for fmt, args in calls]

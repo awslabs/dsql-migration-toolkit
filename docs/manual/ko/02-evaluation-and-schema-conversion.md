@@ -219,6 +219,8 @@ MySQL 스키마는 Aurora DSQL이 받아들이는 PostgreSQL 문법으로 번역
 - `check_option`, `security_invoker`, `security_barrier` 옵션은 유지됩니다.
 - `FOR SHARE`나 `FOR NO KEY UPDATE`는 `FOR UPDATE`로 바뀝니다(`VIEW_ROW_LOCK_REWRITTEN`).
 - 타입이 바뀐 컬럼을 읽는 뷰는 표시됩니다(`VIEW_REMODELLED_COLUMN`).
+- `COLLATE "en_US"`처럼 Aurora DSQL에 없는 collation을 쓰는 뷰는 표시됩니다(`VIEW_UNSUPPORTED_SQL`).
+  적용하기 전에 타깃 DDL에서 `COLLATE`를 빼세요.
 
 ### 기본 키 전략 선택
 
@@ -495,9 +497,10 @@ MySQL의 표시 폭(`INT(11)`)과 `ZEROFILL`은 MySQL이 숫자를 출력하는 
 대신 고쳐 줍니다.
 
 **비트 컬럼.** 타깃은 비트가 나타내는 숫자를 저장합니다. `b'101'`은 `5`입니다. 비트 연산자나 `b'…'`
-리터럴을 쓰는 쿼리는 다시 작성하세요. 타입은 길이에 따라 정해집니다. `BIT(15)`까지 `smallint`,
-`BIT(31)`까지 `integer`, `BIT(63)`까지 `bigint`, `BIT(64)`는 `numeric(20,0)`입니다. 애플리케이션이
-`BIT(1)` 컬럼을 플래그로 쓴다면, 적용하기 전에 타입을 `boolean`으로 바꿀 수 있습니다.
+리터럴을 쓰는 쿼리는 [Query Converter](09-query-validation.md#mysql-비트-연산자와-리터럴)로 변환하세요. 타입은
+길이에 따라 정해집니다. `BIT(15)`까지 `smallint`, `BIT(31)`까지 `integer`, `BIT(63)`까지 `bigint`,
+`BIT(64)`는 `numeric(20,0)`입니다. 애플리케이션이 `BIT(1)` 컬럼을 플래그로
+쓴다면, 적용하기 전에 타입을 `boolean`으로 바꿀 수 있습니다.
 
 **자동 증가 키.**
 
@@ -1052,7 +1055,7 @@ MySQL 소스라면 행을 적재한 뒤에도 그 기본값을 바꿀 수 있습
 
 | 소스의 설정 | 항목 | Aurora DSQL에서의 의미 |
 |---|---|---|
-| `ONLY_FULL_GROUP_BY`가 없는 `sql_mode` | `SQL_MODE` | `GROUP BY`로 값이 정해지지 않는 컬럼을 선택하는 뷰나 쿼리는 거부됩니다(`42803`). 뷰는 적용할 때 거부됩니다. |
+| `ONLY_FULL_GROUP_BY`가 없는 `sql_mode` | `SQL_MODE` | `GROUP BY`와 집계 함수 밖에서는 기본 키 전체가 `GROUP BY`에 있는 테이블의 컬럼만 쓸 수 있습니다. 다른 컬럼을 쓰는 뷰나 쿼리는 Aurora DSQL이 거부합니다(`42803`). 뷰는 적용할 때 거부됩니다. |
 | `ANSI_QUOTES`나 `PIPES_AS_CONCAT`이 있는 `sql_mode` | `SQL_MODE` | Query Converter에 붙여 넣는 SQL이 다른 뜻이 됩니다. |
 | `explicit_defaults_for_timestamp=OFF` | `EXPLICIT_DEFAULTS_FOR_TIMESTAMP` | MySQL은 `NOT NULL` `TIMESTAMP` 컬럼에 NULL을 쓰면 현재 시각을 저장합니다. Aurora DSQL은 그 쓰기를 거부합니다. 애플리케이션이 시각을 쓰게 하거나, `INSERT`에서 그 컬럼을 빼세요. |
 | 1보다 큰 `auto_increment_increment` | `AUTO_INCREMENT_STEP` | Aurora DSQL의 identity는 1씩 증가합니다. writer별 키 범위처럼 증가폭에 의존하는 로직은 애플리케이션으로 옮기세요. |

@@ -10,7 +10,8 @@ for a column that holds other numbers), ``WHERE flag`` stayed a bare condition, 
 2`` became ``SET flag = TRUE`` and ``VALUES (1, 5)`` became ``VALUES (1, TRUE)``: Automatic
 statements Aurora DSQL refuses (42804 -- the argument of WHERE must be boolean, the column is
 smallint but the expression is boolean), and Test on target never sends an INSERT or UPDATE.
-The edit's type is read now; every other column keeps its MySQL type.
+The edit's type is read now. (Any other column the edit gives another kind of type is too:
+tests/test_v607_edited_column_types.py.)
 """
 
 from __future__ import annotations
