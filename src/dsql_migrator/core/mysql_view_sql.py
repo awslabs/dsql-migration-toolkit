@@ -1059,9 +1059,11 @@ _NUMBER_OPERATIONS = tuple(cls for cls in _NUMERIC_OPERATIONS if cls not in (exp
 _TEXT_CALLS = (
     exp.DPipe, exp.Replace, exp.Left, exp.Right, exp.Pad, exp.Repeat, exp.Reverse, exp.SubstringIndex,
 )
-# The functions PostgreSQL has for text only: over a bytea they fail (42883).
+# The functions PostgreSQL has for text only: over a bytea they fail (42883). A TRIM with no
+# character to trim is one, and so is REGEXP_SUBSTR, which sqlglot has no node for.
 _NO_BYTES_CALLS = (
     exp.Left, exp.Right, exp.Replace, exp.Upper, exp.Lower, exp.Pad, exp.Repeat, exp.Reverse,
+    exp.Trim, exp.Ascii, exp.RegexpLike, exp.RegexpReplace, exp.RegexpInstr, exp.Anonymous,
 )
 # What a left-deep chain of thousands of operators (a + b + c is ((a + b) + c)) is made of:
 # the typing reads walk one in a loop, not a Python frame per operator.
@@ -1398,7 +1400,7 @@ def _ungrouped_note(names: "Sequence[str]") -> str:
     aggregate, of a table with no column in the GROUP BY."""
     one = len(names) == 1
     column = next((name for name in names if not name.endswith("*")), None)
-    value = f"MAX({column})" if column is not None else "MAX() of each column you need"
+    value = f"ANY_VALUE({column})" if column is not None else "ANY_VALUE() of each column you need"
     return (
         f"{_listed(names)} {'is' if one else 'are'} read outside an aggregate, and no column of "
         f"{'its' if one else 'their'} table is in the GROUP BY. MySQL accepts that where a join on a key "
@@ -1414,12 +1416,12 @@ def _one_row_note(names: "Sequence[str]") -> str:
     outside an aggregate."""
     one = len(names) == 1
     column = next((name for name in names if not name.endswith("*")), None)
-    value = f"MAX({column})" if column is not None else "MAX() of each column you need"
+    value = f"ANY_VALUE({column})" if column is not None else "ANY_VALUE() of each column you need"
     return (
         f"{_listed(names)} {'is' if one else 'are'} read outside an aggregate, in a query with an aggregate "
         "and no GROUP BY, which returns one row. MySQL takes the value from one of the rows it read. Aurora "
-        f"DSQL refuses it (42803). Write {value}, which returns the same value where all those rows have one "
-        "value. In an ORDER BY, leave it out: there is one row to sort."
+        f"DSQL refuses it (42803). Write {value}, which takes it from one of the rows too. "
+        "In an ORDER BY, leave it out: there is one row to sort."
     )
 
 
@@ -5846,9 +5848,16 @@ def _rewrite_mysql_calls(
             bytes_value(node.this) if isinstance(node, exp.Substring) else any(map(bytes_value, choices(node)))
         )
 
+    def text_only(node: exp.Expression) -> "list[Optional[exp.Expression]]":
+        """The arguments of a :data:`_NO_BYTES_CALLS` call that must be text."""
+        if isinstance(node, exp.Anonymous):
+            return node.expressions[:2] if node.name.upper() == "REGEXP_SUBSTR" else []
+        if isinstance(node, exp.Trim) and node.args.get("expression") is not None:
+            return []
+        return [node.args.get(key) for key in ("this", "expression", "replacement")]
+
     bytes_calls = [
-        _shown_value(node) for node in nodes(*_NO_BYTES_CALLS)
-        if any(bytes_value(node.args.get(key)) for key in ("this", "expression", "replacement"))
+        _shown_value(node) for node in nodes(*_NO_BYTES_CALLS) if any(map(bytes_value, text_only(node)))
     ]
     if bytes_calls:
         issue(_bytes_call_note(list(dict.fromkeys(bytes_calls))))

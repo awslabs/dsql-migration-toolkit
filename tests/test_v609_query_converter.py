@@ -32,12 +32,12 @@ _TABLES = [
     _table("users", id="bigint", name="varchar(100)", points="int"),
     _table("orders", id="bigint", user_id="bigint", qty="int", total="decimal(12,2)", wide="decimal(20,4)",
            whole="decimal(18,0)", rate="double", coupon="varchar(32)", paid="tinyint(1)", photo="blob",
-           uid="binary(16)", at="time(3)", dur="time"),
+           uid="binary(16)", at="time(3)", dur="time", doc="json"),
 ]
 _INTERVALS = {
     "shop.orders": "CREATE TABLE shop.orders (id bigint, user_id bigint, qty integer, total numeric(12,2), "
     "wide numeric(20,4), whole numeric(18,0), rate double precision, coupon varchar(32), paid boolean, photo bytea, "
-    "uid bytea, at interval, dur interval, PRIMARY KEY (id))"
+    "uid bytea, at interval, dur interval, doc json, PRIMARY KEY (id))"
 }
 
 
@@ -76,7 +76,16 @@ def _mysql(sql: str, *, typed: bool = True, edits: "dict[str, str] | None" = Non
 def test_a_column_beside_an_aggregate_with_no_group_by_is_reported(sql: str, named: str, typed: bool) -> None:
     (note,) = _mysql(sql, typed=typed)[1]
     assert note.startswith(f"{named} is read outside an aggregate") and "no GROUP BY" in note and "42803" in note
-    assert ("MAX() of each column" if named.endswith("*") else f"MAX({named})") in note
+    assert ("ANY_VALUE() of each column" if named.endswith("*") else f"ANY_VALUE({named})") in note
+
+
+@pytest.mark.parametrize("column", ["qty", "doc", "paid", "photo"])
+def test_the_note_advises_a_function_that_takes_a_column_of_any_type(column: str) -> None:
+    # Aurora DSQL has no max() of json, boolean or bytea (42883).
+    (note,) = _mysql(f"SELECT {column}, COUNT(*) FROM orders")[1]
+    assert f"ANY_VALUE({column})" in note and "MAX(" not in note
+    advised = f"SELECT ANY_VALUE({column}), COUNT(*) FROM orders"
+    assert _mysql(advised) == (advised, [])
 
 
 @pytest.mark.parametrize("typed", [True, False])
@@ -182,6 +191,9 @@ def _interval_text(value: str, pattern: str) -> str:
          f"SELECT {_interval_text('x.at', 'HH24:MI:SS.FF3')} || '' FROM (SELECT at FROM orders) AS x"),
         ("SELECT CONCAT(x.top, '') FROM (SELECT MAX(at) AS top FROM orders) x",
          f"SELECT {_interval_text('x.top', 'HH24:MI:SS.FF3')} || '' FROM (SELECT MAX(at) AS top FROM orders) AS x"),
+        # A value chosen between a TIME and an interval is an interval.
+        ("SELECT CONCAT(COALESCE(at, dur), '') FROM orders",
+         f"SELECT {_interval_text('COALESCE(at, dur)', 'HH24:MI:SS.FF3')} || '' FROM orders"),
         # Aurora DSQL's own text of an interval of whole seconds is MySQL's.
         ("SELECT CONCAT(dur, '') FROM orders", "SELECT CAST(dur AS TEXT) || '' FROM orders"),
     ],
@@ -214,7 +226,8 @@ def test_the_text_of_a_time_is_written_as_before(sql: str, expected: str) -> Non
     [
         "LEFT(photo, 2)", "RIGHT(photo, 2)", "REPLACE(photo, 'a', 'b')", "REPLACE(coupon, 'a', photo)",
         "UPPER(uid)", "LPAD(uid, 20, '0')", "REVERSE(photo)", "LEFT(COALESCE(photo, ''), 2)", "LEFT(MAX(photo), 2)",
-        "LEFT(SUBSTRING(photo FROM 1 FOR 9), 2)",
+        "LEFT(SUBSTRING(photo FROM 1 FOR 9), 2)", "LOWER(photo)", "REPEAT(photo, 2)", "TRIM(photo)", "LTRIM(photo)",
+        "ASCII(photo)", "REGEXP_SUBSTR(photo, 'a')", "REGEXP_INSTR(photo, 'a')", "REGEXP_SUBSTR(coupon, photo)",
     ],
 )
 def test_a_text_function_over_bytes_is_reported(call: str) -> None:
@@ -224,7 +237,24 @@ def test_a_text_function_over_bytes_is_reported(call: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "call", ["LEFT(coupon, 2)", "SUBSTRING(photo, 1, 2)", "MD5(photo)", "REPLACE(coupon, 'a', 'b')", "LENGTH(photo)"]
+    ("call", "written"),
+    [
+        ("REGEXP_REPLACE(photo, 'a', 'b')", "REGEXP_REPLACE(photo, 'a', 'b', 'g')"), ("photo REGEXP 'a'", "photo ~ 'a'"),
+        ("coupon REGEXP photo", "coupon ~ photo"), ("REGEXP_LIKE(photo, 'a', 'i')", "photo ~ 'a'"),
+    ],
+)
+def test_a_pattern_over_bytes_is_reported(call: str, written: str) -> None:
+    (note,) = _mysql(f"SELECT {call} FROM orders")[1]
+    assert note.startswith(f"{written} reads bytes") and "42883" in note
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "LEFT(coupon, 2)", "SUBSTRING(photo, 1, 2)", "MD5(photo)", "REPLACE(coupon, 'a', 'b')", "LENGTH(photo)",
+        # PostgreSQL trims bytes of the ones given.
+        "TRIM(LEADING 'a' FROM photo)", "TRIM(coupon)", "ASCII(coupon)", "photo LIKE 'a%'", "coupon REGEXP 'a'",
+    ],
 )
 def test_a_function_aurora_dsql_has_is_not_reported(call: str) -> None:
     assert _mysql(f"SELECT {call} FROM orders")[1] == []
@@ -244,7 +274,7 @@ def test_the_text_of_decoded_bytes_is_no_bytes() -> None:
 def test_9_1_lists_these_statements(lang: str) -> None:
     section = _section_91(lang)
     for fact in (
-        "`SELECT id, COUNT(*) FROM orders WHERE id = 5`", "`CAST(x AS DECIMAL)`", "`DECIMAL(10,0)`", "`22003`",
-        "`LEFT`", "`RIGHT`", "`REPLACE`", "`42883`", "`SUBSTRING(x FROM 1 FOR n)`",
+        "`SELECT id, COUNT(*) FROM orders WHERE id = 5`", "`ANY_VALUE(id)`", "`CAST(x AS DECIMAL)`", "`DECIMAL(10,0)`",
+        "`22003`", "`BIGINT`", "`LEFT`", "`RIGHT`", "`REPLACE`", "`REGEXP`", "`42883`", "`SUBSTRING(x FROM 1 FOR n)`",
     ):
         assert _has(lang, section, fact), (lang, fact)
