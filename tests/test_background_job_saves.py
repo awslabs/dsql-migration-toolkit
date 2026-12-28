@@ -292,6 +292,66 @@ def test_a_session_save_that_s3_failed_is_tried_again_too(monkeypatch) -> None:
     assert store.flush(5) and list(fake._objects) == ["sessions/s1.json"]
 
 
+def _sessions(fake: _FakeS3):  # noqa: ANN202
+    from dsql_migrator.core.session_state_store import S3SessionStateStore
+
+    return S3SessionStateStore("b", sts_client=_OWNER_STS, s3_client=fake, background=True)
+
+
+def test_start_over_does_not_wait_for_a_silent_s3() -> None:
+    # It waited up to 30 s for the save under way, and as long again for the DELETE, on the
+    # UI's event loop: every page of the app stood still.
+    from dsql_migrator.core.session_state_store import SessionSnapshot
+
+    fake = _HeldS3()
+    store = _sessions(fake)
+    fake.gate.clear()
+    store.save(SessionSnapshot(session_id="s1", generated_node_ids=["table:a"]))
+    assert fake.putting.wait(5)
+    threading.Timer(3.0, fake.gate.set).start()
+    started = time.monotonic()
+    store.delete("s1")
+    assert time.monotonic() - started < 1.0
+    assert store.load("s1") is None  # a page that reloads now does not get it back
+    fake.gate.set()
+    assert store.flush(5) and fake._objects == {}  # the DELETE came after the save
+    assert store.load("s1") is None
+
+
+def test_a_delete_that_s3_failed_is_tried_again(monkeypatch) -> None:
+    from dsql_migrator.core.session_state_store import SessionSnapshot
+
+    monkeypatch.setattr(state_writer, "_FIRST_RETRY_SECONDS", 0.05)
+    fails = [True]
+
+    class _FailingDelete(_FakeS3):
+        def delete_object(self, **kwargs):  # noqa: ANN003, ANN201
+            if fails[0]:
+                raise RuntimeError("SlowDown")
+            return super().delete_object(**kwargs)
+
+    fake = _FailingDelete(buckets=("b",))
+    store = _sessions(fake)
+    store.save(SessionSnapshot(session_id="s1"))
+    assert store.flush(5)
+    store.delete("s1")
+    assert store.flush(0.05) is False and store.load("s1") is None
+    fails[0] = False
+    assert store.flush(5) and fake._objects == {}
+    # What the session saves after the Start over replaces the delete.
+    store.delete("s1")
+    store.save(SessionSnapshot(session_id="s1", generated_node_ids=["table:b"]))
+    assert store.flush(5) and store.load("s1").generated_node_ids == ["table:b"]
+
+
+def test_a_delete_in_a_bucket_that_is_gone_is_done() -> None:
+    fake = _FakeS3(buckets=("b",))
+    store = _sessions(fake)
+    fake.delete_object = lambda **_k: (_ for _ in ()).throw(_S3Error("NoSuchBucket", "gone"))
+    store.delete("s1")
+    assert store.flush(5)
+
+
 def test_a_reaped_job_is_saved_before_the_watchdog_goes_on() -> None:
     fake = _HeldS3()
     now = [0.0]

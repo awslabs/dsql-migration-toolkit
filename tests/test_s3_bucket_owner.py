@@ -27,6 +27,7 @@ Fakes only: no AWS. The one real boto3 client is short-circuited before any requ
 from __future__ import annotations
 
 import ast
+import asyncio
 import hashlib
 import io
 import json
@@ -1718,7 +1719,7 @@ def test_the_page_reads_each_state_stores_refusal_when_it_renders(monkeypatch) -
     _record_activity(monkeypatch)
     fake = types.ModuleType("nicegui")
     fake.ui = _PageUi()  # type: ignore[attr-defined]
-    fake.run = SimpleNamespace(io_bound=None, cpu_bound=None)  # type: ignore[attr-defined]
+    fake.run = SimpleNamespace(io_bound=asyncio.to_thread)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "nicegui", fake)
     from dsql_migrator.ui import app as app_module
 
@@ -1741,6 +1742,7 @@ def test_the_page_reads_each_state_stores_refusal_when_it_renders(monkeypatch) -
     sessions.prune(200)  # main(): so is the prune
     session_id = "s3own-page"
     try:
+        assert asyncio.run(app_module.read_saved_session(session_id)) is None
         app_module.build_page(app_module.AppConfig(), session_id)
     finally:
         for store in ("SESSION_STORE", "DATA_MIGRATION_STORE"):

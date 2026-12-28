@@ -10,6 +10,7 @@ the saved one -- both still shown as Connected.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
 from types import SimpleNamespace
@@ -33,7 +34,7 @@ def page(monkeypatch, tmp_path):
 
     fake = types.ModuleType("nicegui")
     fake.ui = _Ui()  # type: ignore[attr-defined]
-    fake.run = SimpleNamespace(io_bound=None, cpu_bound=None)  # type: ignore[attr-defined]
+    fake.run = SimpleNamespace(io_bound=asyncio.to_thread)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "nicegui", fake)
     from dsql_migrator.ui import app as app_module
 
@@ -53,7 +54,8 @@ def page(monkeypatch, tmp_path):
             getattr(app_module, store).clear(session_id)
 
     def _load():
-        app_module.build_page(app_module.AppConfig(), session_id)
+        saved = asyncio.run(app_module.read_saved_session(session_id))
+        app_module.build_page(app_module.AppConfig(), session_id, saved_session=saved)
         return app_module.SESSION_STORE.get_or_create(session_id)
 
     _forget()

@@ -541,6 +541,10 @@ class SqliteSessionStateStore:
             self._conn.close()
 
 
+# Handed to the background writer in place of a snapshot: the session's saved one is to go.
+_DELETED = object()
+
+
 class S3SessionStateStore:
     """An S3-backed :class:`SessionStateStore`: one JSON object per session.
 
@@ -563,9 +567,9 @@ class S3SessionStateStore:
     serializes and uploads it. The UI saved on its event loop on every navigation and AI
     turn, re-serializing the whole Evaluation result and waiting for the PUT each time,
     which stalled every session's page. Saves of one session coalesce (only the newest
-    is written); a failed one is tried again; :meth:`load` reads a pending one;
-    :meth:`delete` and :meth:`prune` wait for the writer first, so a Start over is never
-    undone by a late upload.
+    is written); a failed one is tried again; :meth:`load` reads a pending one.
+    :meth:`delete` goes through the same thread, so a Start over is never undone by a late
+    upload; :meth:`prune` waits for the writer first.
 
     **Bucket ownership (fail closed).** The bucket's name is derived (the app template sets
     it to the managed plugin bucket's), so another account can own a bucket by that name.
@@ -612,13 +616,8 @@ class S3SessionStateStore:
         # refusal, see _log_refusal).
         self._recorded: set[str] = set()
         self._ensured = False
-        self._writer: Optional[StateWriter[SessionSnapshot]] = (
-            StateWriter(
-                lambda _session_id, snapshot: self._upload(snapshot),
-                name="session-snapshot-writer",
-            )
-            if background
-            else None
+        self._writer: Optional[StateWriter[object]] = (
+            StateWriter(self._write, name="session-snapshot-writer") if background else None
         )
 
     # -- internals --------------------------------------------------------- #
@@ -735,6 +734,12 @@ class S3SessionStateStore:
         else:
             self._writer.put(snapshot.session_id, snapshot)
 
+    def _write(self, session_id: str, value: object) -> bool:
+        """The background writer's: upload the snapshot, or delete the saved one."""
+        if value is _DELETED:
+            return self._delete(session_id)
+        return self._upload(value)  # type: ignore[arg-type]
+
     def _upload(self, snapshot: SessionSnapshot) -> bool:
         """Write ``snapshot``; ``False`` when the background writer should try it again. A
         refused bucket is not tried again: the next save checks it first."""
@@ -783,7 +788,9 @@ class S3SessionStateStore:
 
     def load(self, session_id: str) -> Optional[SessionSnapshot]:
         unwritten = self._writer.unwritten(session_id) if self._writer is not None else None
-        if unwritten is not None:
+        if unwritten is _DELETED:
+            return None
+        if isinstance(unwritten, SessionSnapshot):
             try:  # a detached copy, as a read from S3 would give
                 return SessionSnapshot.model_validate_json(unwritten.model_dump_json())
             except Exception:  # noqa: BLE001 - fall back to what S3 holds
@@ -811,20 +818,28 @@ class S3SessionStateStore:
             return None
 
     def delete(self, session_id: str) -> None:
-        if self._writer is not None:
-            self._writer.discard(session_id, timeout=30)
+        if self._writer is None:
+            self._delete(session_id)
+        else:
+            self._writer.put(session_id, _DELETED)
+
+    def _delete(self, session_id: str) -> bool:
+        """Delete the saved snapshot; ``False`` when the background writer should try again."""
         try:
             self._ops().delete(self._key(session_id))
         except Exception as exc:  # noqa: BLE001 - best-effort
-            if not self._log_refusal(
+            if self._log_refusal(
                 f"Could not delete session {session_id} from s3://{self._bucket_name()}", exc
             ):
-                _LOGGER.warning(
-                    "Could not delete session %s from s3://%s",
-                    session_id,
-                    self._bucket_name(),
-                    exc_info=True,
-                )
+                return True
+            _LOGGER.warning(
+                "Could not delete session %s from s3://%s",
+                session_id,
+                self._bucket_name(),
+                exc_info=True,
+            )
+            return self._is_absent(exc)
+        return True
 
     def prune(self, keep_most_recent: int) -> list[str]:
         self.flush(timeout=30)  # the listing must see what was saved

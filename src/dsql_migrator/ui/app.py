@@ -25,9 +25,9 @@ import ipaddress
 import logging
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from dsql_migrator import __version__
 from dsql_migrator.config import (
@@ -94,6 +94,9 @@ from dsql_migrator.ui.workflow import (
     WorkflowStep,
     build_workflow_sidebar,
 )
+
+if TYPE_CHECKING:
+    from dsql_migrator.core.session_state_store import SessionSnapshot
 
 # Stable view key for the Query Playground optional tool (persisted active_view).
 _QUERY_PLAYGROUND_VIEW = "query_playground"
@@ -233,7 +236,9 @@ def _flush_state_stores(timeout: float) -> None:
             flush(max(0.0, deadline - time.monotonic()))
 
 
-async def build_when_connected(client: object, build: Callable[[], None]) -> bool:
+async def build_when_connected(
+    client: object, build: "Callable[[], Awaitable[None] | None]"
+) -> bool:
     """Run ``build`` once ``client``'s websocket is connected; ``False`` if it never was.
 
     A request that never opens the websocket -- the load balancer's health check, a GET
@@ -251,7 +256,9 @@ async def build_when_connected(client: object, build: Callable[[], None]) -> boo
     if client.is_deleted:  # type: ignore[attr-defined]
         return False
     try:
-        build()
+        building = build()
+        if building is not None:
+            await building
     except Exception:  # noqa: BLE001 - a blank page says nothing; show what happened
         logging.getLogger(__name__).exception("The page could not be built")
         _show_build_failure(client)
@@ -283,10 +290,32 @@ def _show_build_failure(client: object) -> None:
         )
 
 
+def _session_is_fresh(session_id: str) -> bool:
+    """Whether the live session holds nothing yet, so a saved one may be restored into it."""
+    from dsql_migrator.ui.session_persistence import session_is_fresh
+
+    return session_is_fresh(
+        SESSION_STORE.get_or_create(session_id),
+        EVALUATION_STORE.get_or_create(session_id),
+        DATA_MIGRATION_STORE.get_or_create(session_id),
+    )
+
+
+async def read_saved_session(session_id: str) -> "SessionSnapshot | None":
+    """The saved session that :func:`build_page` restores, read off the event loop: an S3
+    that does not answer held every page of the app for as long as the read waited."""
+    if SESSION_STATE_STORE is None or not _session_is_fresh(session_id):
+        return None
+    from nicegui import run
+
+    return await run.io_bound(SESSION_STATE_STORE.load, session_id)
+
+
 def build_page(
     config: AppConfig,
     session_id: str,
     connect_defaults: ConnectDefaults | None = None,
+    saved_session: "SessionSnapshot | None" = None,
 ) -> None:
     """Build the page content for one session.
 
@@ -295,7 +324,8 @@ def build_page(
     status), and a main content area that shows the selected screen. Only
     non-secret configuration is surfaced; credential values are never displayed
     in the UI. ``connect_defaults`` optionally prefills the Connect form for
-    local development; when ``None`` the form starts blank.
+    local development; when ``None`` the form starts blank. ``saved_session`` is what
+    :func:`read_saved_session` read; it is restored only into a session that holds nothing.
     """
     # The persistent AI panel is built by the shell (build_workflow_sidebar) and its
     # handle handed back here; screens deep-link into it via _open_ai_scope. The
@@ -822,43 +852,39 @@ def build_page(
     # just once per process. A reopened browser tab can hand back a brand-new,
     # empty session object for the same (cookie-stable) session_id; gating on
     # freshness re-hydrates it from the snapshot, while a populated/in-progress
-    # session is never clobbered (session_is_fresh is False for it). This is what
+    # session is never clobbered (session_is_fresh is False for it; another tab may have
+    # filled it since the read). This is what
     # makes "close the tab, reopen" resume instead of showing a blank workflow.
-    if SESSION_STATE_STORE is not None:
-        from dsql_migrator.ui.session_persistence import (
-            apply_session_snapshot,
-            session_is_fresh,
-        )
+    if saved_session is not None and _session_is_fresh(session_id):
+        from dsql_migrator.ui.session_persistence import apply_session_snapshot
 
         _session = SESSION_STORE.get_or_create(session_id)
-        _eval = EVALUATION_STORE.get_or_create(session_id)
-        _conv = SCHEMA_CONVERSION_STORE.get_or_create(session_id)
-        _mig = DATA_MIGRATION_STORE.get_or_create(session_id)
-        _val = VALIDATION_STORE.get_or_create(session_id)
-        if session_is_fresh(_session, _eval, _mig):
-            _snapshot = SESSION_STATE_STORE.load(session_id)
-            if _snapshot is not None:
-                apply_session_snapshot(
-                    _snapshot, _session, _eval, _conv, _mig, _val,
-                    # The restored exclusions' semantics are judged against the job
-                    # evidence (a pre-overlay session's rows may already have moved).
-                    job_manager=JOB_MANAGER,
-                )
-                # Back-compat: CDC was folded into the unified Data Migration nav
-                # step (WorkflowStep.FULL_LOAD). A session saved while viewing the
-                # old standalone "cdc" nav step would restore an active_view that
-                # no longer maps to a step_content entry; redirect it so the page
-                # opens the Data Migration step instead of a blank view.
-                if _session.active_view == WorkflowStep.CDC.value:
-                    _session.set_active_view(WorkflowStep.FULL_LOAD.value)
-                # Back-compat: the Migration plan step was retired (its CDC decision
-                # is the Data Migration type selector, and its infra deploy moved to
-                # that step's Prerequisites sub-step). A session parked on it would
-                # restore an active_view with no step_content entry, and _restore_view
-                # silently falls back to Connect -- losing the user's place. Send them
-                # to Evaluation, which is now the first workflow step.
-                if _session.active_view == WorkflowStep.MIGRATION_PLAN.value:
-                    _session.set_active_view(WorkflowStep.EVALUATION.value)
+        apply_session_snapshot(
+            saved_session,
+            _session,
+            EVALUATION_STORE.get_or_create(session_id),
+            SCHEMA_CONVERSION_STORE.get_or_create(session_id),
+            DATA_MIGRATION_STORE.get_or_create(session_id),
+            VALIDATION_STORE.get_or_create(session_id),
+            # The restored exclusions' semantics are judged against the job
+            # evidence (a pre-overlay session's rows may already have moved).
+            job_manager=JOB_MANAGER,
+        )
+        # Back-compat: CDC was folded into the unified Data Migration nav
+        # step (WorkflowStep.FULL_LOAD). A session saved while viewing the
+        # old standalone "cdc" nav step would restore an active_view that
+        # no longer maps to a step_content entry; redirect it so the page
+        # opens the Data Migration step instead of a blank view.
+        if _session.active_view == WorkflowStep.CDC.value:
+            _session.set_active_view(WorkflowStep.FULL_LOAD.value)
+        # Back-compat: the Migration plan step was retired (its CDC decision
+        # is the Data Migration type selector, and its infra deploy moved to
+        # that step's Prerequisites sub-step). A session parked on it would
+        # restore an active_view with no step_content entry, and _restore_view
+        # silently falls back to Connect -- losing the user's place. Send them
+        # to Evaluation, which is now the first workflow step.
+        if _session.active_view == WorkflowStep.MIGRATION_PLAN.value:
+            _session.set_active_view(WorkflowStep.EVALUATION.value)
 
     def _reset_session() -> None:
         # "Start over": wipe ALL per-session in-memory state + the durable
@@ -1796,9 +1822,13 @@ def main() -> None:
         # The cookie is sent only when the session changed, so a repeat visit never renewed
         # it. Before the wait: once the shell is sent, this storage is read-only.
         app.storage.browser["id"] = session_id
-        await build_when_connected(
-            client, lambda: build_page(config, session_id, connect_defaults)
-        )
+
+        async def _build() -> None:
+            saved = await read_saved_session(session_id)
+            if not client.is_deleted:  # closed while the read waited
+                build_page(config, session_id, connect_defaults, saved)
+
+        await build_when_connected(client, _build)
 
     restrict_allowed_hosts(app, config)
     app.add_middleware(ContentSecurityPolicyMiddleware)

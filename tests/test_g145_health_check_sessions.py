@@ -23,7 +23,9 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -60,6 +62,44 @@ def test_a_client_pruned_without_a_connection_builds_nothing() -> None:
     client, built = _Client(deleted=True), []
     assert asyncio.run(build_when_connected(client, lambda: built.append("page"))) is False
     assert client.waited and built == []
+
+
+def test_the_saved_session_is_read_off_the_event_loop(monkeypatch) -> None:
+    # An S3 that does not answer held every page of the app until its read timed out.
+    session_id, threads, saved = "read-off-the-loop", [], object()
+
+    def _load(key: str) -> object:
+        threads.append((key, threading.current_thread() is threading.main_thread()))
+        return saved
+
+    monkeypatch.setattr(app_module, "SESSION_STATE_STORE", SimpleNamespace(load=_load))
+    try:
+        assert asyncio.run(app_module.read_saved_session(session_id)) is saved
+        assert threads == [(session_id, False)]
+        # A session that has work in it is not restored, so nothing is read for it.
+        app_module.DATA_MIGRATION_STORE.get_or_create(session_id).job_id = "job-1"
+        assert asyncio.run(app_module.read_saved_session(session_id)) is None
+        assert len(threads) == 1
+    finally:
+        for store in ("SESSION_STORE", "EVALUATION_STORE", "DATA_MIGRATION_STORE"):
+            getattr(app_module, store).clear(session_id)
+
+
+def test_a_build_that_reads_first_is_waited_for_and_its_error_shown(monkeypatch) -> None:
+    shown, built = [], []
+    monkeypatch.setattr(app_module, "_show_build_failure", shown.append)
+
+    async def _build(error: "Exception | None" = None) -> None:
+        await asyncio.sleep(0)
+        if error is not None:
+            raise error
+        built.append("page")
+
+    client = _Client(deleted=False)
+    assert asyncio.run(build_when_connected(client, _build)) is True
+    assert built == ["page"] and shown == []
+    assert asyncio.run(build_when_connected(client, lambda: _build(OSError("s3")))) is False
+    assert shown == [client]
 
 
 def test_a_build_that_raises_is_logged_and_shown(monkeypatch, caplog) -> None:
