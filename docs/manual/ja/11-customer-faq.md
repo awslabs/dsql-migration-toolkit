@@ -546,7 +546,7 @@ CDC で使う正確なアクションは、[`deploy/cloudformation.yaml`](../../
 
 **すべてを削除するには**
 
-1. **CDC インフラを削除します。** デプロイした場合だけ、アプリがまだ動いている間に行います。**Start over (top right)** → **Delete all CDC infrastructure** の順に選択してください。CDC のソースシークレットも削除されます。PostgreSQL では、レプリケーションスロットも削除されます。
+1. **CDC インフラを削除します。** デプロイした場合だけ、アプリがまだ動いている間に行います。**Start over (top right)** → **Delete all CDC infrastructure** の順に選択してください。CDC のソースシークレットも削除されます。PostgreSQL では、レプリケーションスロットと publication も削除されます。
 
    レプリケーションスロットを削除できなかった場合、シークレットは残ります。スロットを自分で削除するときに、その認証情報が必要になるためです。
 
@@ -571,18 +571,15 @@ CDC で使う正確なアクションは、[`deploy/cloudformation.yaml`](../../
 
 ### アプリがすでにない場合
 
-CDC スタックを手動で削除します。古いスタックの名前は `mysql-dsql-cdc-stack` のことがあります。
+CDC スタックを手動で削除します。既定の名前は `dsql-cdc-stack` です。古いスタックの名前は `mysql-dsql-cdc-stack` のことがあります。
 
-```bash
-aws cloudformation delete-stack --stack-name dsql-cdc-stack
-```
-
-このコマンドでは、次の 2 つは削除されません。自分で削除してください。
+スタックを削除しても、次のものは残ります。自分で削除してください。
 
 - Secrets Manager にある CDC のソースシークレット。
 - PostgreSQL のレプリケーションスロット。削除するまで、ソースに WAL を保持し続けます。
+- PostgreSQL の publication。
 
-その後、上の手順 2 に進みます。
+コマンドは、[アプリなしで CDC インフラを削除する](../../../deploy/REFERENCE.ja.md#アプリなしで-cdc-インフラを削除する) を参照してください。スロットと publication の名前はスタックに記録されているため、スタックを削除する前にこの手順を始めてください。その後、上の手順 2 に進みます。
 
 ### 移行だけをやり直す
 

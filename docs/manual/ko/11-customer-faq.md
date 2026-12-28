@@ -678,7 +678,7 @@ CDC 인프라를 먼저 삭제하고, 그다음 앱을, 마지막으로 S3 버�
 
 1. **CDC 인프라를 삭제합니다.** CDC를 배포했다면 앱이 실행 중일 때 하세요. 오른쪽 위의 **Start over**를 열고
    **Delete all CDC infrastructure**를 선택합니다. CDC 소스 시크릿도 함께 삭제되고, PostgreSQL이라면 복제
-   슬롯도 삭제됩니다.
+   슬롯과 publication도 삭제됩니다.
 
    복제 슬롯을 삭제하지 못하면 그 시크릿은 남겨 둡니다. 슬롯을 직접 삭제할 때 그 자격증명이 필요하기
    때문입니다.
@@ -711,18 +711,18 @@ CDC 인프라를 먼저 삭제하고, 그다음 앱을, 마지막으로 S3 버�
 
 ### 앱이 이미 없다면
 
-CDC 스택을 직접 삭제하세요. 오래된 스택은 이름이 `mysql-dsql-cdc-stack`일 수 있습니다.
+CDC 스택을 직접 삭제하세요. 기본 이름은 `dsql-cdc-stack`이고, 오래된 스택은 이름이
+`mysql-dsql-cdc-stack`일 수 있습니다.
 
-```bash
-aws cloudformation delete-stack --stack-name dsql-cdc-stack
-```
-
-이 명령으로 제거되지 않는 것이 두 가지 있으니 직접 삭제하세요.
+스택을 삭제해도 다음은 남으니 직접 삭제하세요.
 
 - Secrets Manager의 CDC 소스 시크릿.
 - PostgreSQL이라면 복제 슬롯. 삭제할 때까지 소스에 WAL을 붙잡아 둡니다.
+- PostgreSQL이라면 publication.
 
-그런 다음 위의 2단계부터 계속하세요.
+명령은 [앱 없이 CDC 인프라 제거하기](../../../deploy/REFERENCE.ko.md#앱-없이-cdc-인프라-제거하기)에 있습니다.
+슬롯과 publication의 이름은 스택에 들어 있으므로 스택을 삭제하기 전에 그 절차부터 시작하세요. 그런 다음
+위의 2단계부터 계속하세요.
 
 ### 마이그레이션만 다시 시작하기
 

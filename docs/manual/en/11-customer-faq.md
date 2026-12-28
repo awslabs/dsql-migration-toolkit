@@ -716,7 +716,7 @@ hand. If you only want to repeat the migration on the same deployment, see
 
 1. **Delete the CDC infrastructure**, if you deployed it, while the app is still running.
    Choose **Start over (top right)** → **Delete all CDC infrastructure**. This also deletes the
-   CDC source secret and, on PostgreSQL, the replication slot.
+   CDC source secret and, on PostgreSQL, the replication slot and the publication.
 
    If it cannot drop the replication slot, it keeps that secret, because you need those
    credentials to drop the slot yourself.
@@ -752,18 +752,19 @@ For all the commands, see
 
 ### If the app is already gone
 
-Delete the CDC stack by hand. An older stack can be named `mysql-dsql-cdc-stack`.
+Delete the CDC stack by hand. The default name is `dsql-cdc-stack`. An older stack can be named
+`mysql-dsql-cdc-stack`.
 
-```bash
-aws cloudformation delete-stack --stack-name dsql-cdc-stack
-```
-
-This command does not remove two things, so delete them yourself:
+Deleting the stack does not remove these, so delete them yourself:
 
 - The CDC source secret in Secrets Manager.
 - On PostgreSQL, the replication slot. Until you drop it, it keeps WAL on the source.
+- On PostgreSQL, the publication.
 
-Then continue with step 2 above.
+For the commands, see
+[Remove the CDC infrastructure without the app](../../../deploy/REFERENCE.md#remove-the-cdc-infrastructure-without-the-app).
+Start there before you delete the stack, because the stack holds the names of the slot and the
+publication. Then continue with step 2 above.
 
 ### Restart the migration only
 

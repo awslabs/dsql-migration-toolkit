@@ -712,7 +712,7 @@ def test_the_teardown_guides_delete_the_plugin_bucket_no_stack_owns(suffix: str)
         regional_rb = _RB.replace(_PLUGIN_BUCKET, regional)
         assert f"{regional_check} && {regional_rb}" in joined, suffix
     # The order deletes, then checks for, the DEFAULT cdc-stack name as well as a legacy one.
-    assert "--stack-name dsql-cdc-stack" in fargate, suffix
+    assert "export CDC_STACK=dsql-cdc-stack" in fargate, suffix
     assert "starts_with(StackName,\\`dsql-cdc-\\`)" in fargate, suffix
 
 
@@ -721,7 +721,7 @@ def test_faq_q31_teardown_names_the_default_cdc_stack_and_how_to_remove_the_buck
     text = (MANUAL / lang / "11-customer-faq.md").read_text(encoding="utf-8")
     start = text.index("**Q31.")
     q31 = text[start : text.index("\n---", start)]
-    assert "--stack-name dsql-cdc-stack" in q31, lang
+    assert "`dsql-cdc-stack`" in q31, lang
     assert "`dsql-cdc-*`" in q31, lang
     assert "`aws s3 rb`" in q31 and "`--force`" in q31, lang
     assert _PLUGIN_BUCKET.replace("<account>-<region>", "") in q31, lang

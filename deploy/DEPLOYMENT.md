@@ -399,7 +399,8 @@ Remove things in this order, so that nothing is left running and billing:
 
 1. **The CDC infrastructure**, if you deployed it. It costs the most. Delete it while the app is
    still up: **Start over (top right) → Delete all CDC infrastructure** (15–25 minutes for a MySQL source, 2–5 for
-   PostgreSQL).
+   PostgreSQL). If the app is already gone,
+   [remove it by hand](REFERENCE.md#remove-the-cdc-infrastructure-without-the-app).
 2. **The app stack:**
 
    ```bash

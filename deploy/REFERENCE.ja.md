@@ -647,11 +647,10 @@ yet* で拒否された場合は、上記のとおり契約を承諾してから
 > 1. **最初に cdc-stack（一度でも CDC をデプロイした場合）** — これはコストのかかるもの
 >    です（Amazon MSK / MSK Connect / NAT）。**アプリがまだ起動している間に** UI から
 >    削除します: **Start over（右上） → 「Delete all CDC infrastructure」**（アプリが
->    `cdc-stack` の削除を実行、~15〜25 分）。アプリがすでにない場合は手動で削除します:
->    `aws cloudformation delete-stack --stack-name dsql-cdc-stack --region "$AWS_REGION"`
->    （実際の cdc-stack 名を使用してください — デフォルトは `dsql-cdc-stack` で、レガシーの
->    デプロイでは `mysql-dsql-cdc-stack` の場合があります）。
->    （CDC は別の `cdc-stack` です。CDC のドキュメントを参照。）
+>    `cdc-stack` の削除を実行、~15〜25 分）。アプリがすでにない場合は、下の
+>    [アプリなしで CDC インフラを削除する](#アプリなしで-cdc-インフラを削除する) に従ってください。
+>    `delete-stack` だけでは、ソースシークレットが残ります。PostgreSQL ソースでは、WAL を保持し続ける
+>    レプリケーションスロットも残ります。
 > 2. **app-stack** — `destroy`（[ガイド](DEPLOYMENT.ja.md#teardown)）、手動の場合は `deploy/teardown.sh`（下記）。
 > 3. **build-stack** — Option B（CodeBuild）を使用した場合のみ（下記）。
 > 4. **プラグインバケット（ある場合）** — アプリが管理バケットを自ら作成するため、どのスタックも
@@ -676,6 +675,12 @@ yet* で拒否された場合は、上記のとおり契約を承諾してから
 >    ACM の自己署名の**テスト証明書**（ARN は `destroy` の出力にあります。ロードバランサーがまだ使用している間、
 >    ACM は削除を拒否します）:
 >    `aws acm delete-certificate --certificate-arn "<証明書 ARN>" --region "$AWS_REGION"`
+>
+>    CDC をデプロイした場合は、この移行のソースシークレットが残っていないことも確認してください
+>    （`aws secretsmanager list-secrets --filters Key=name,Values=mysql-dsql-migrator/cdc/ --query "SecretList[].Name" --region "$AWS_REGION"`）。
+>    PostgreSQL ソースでは、レプリケーションスロットと publication も残っていないことを確認します
+>    （[下の手順 3](#アプリなしで-cdc-インフラを削除する) のクエリ）。まだ使用中の別の移行には、その移行の
+>    ものがあります。
 
 手動の場合は、ヘルパースクリプトを使用します（スタックを削除して待機します。デフォルトでは ECR
 リポジトリを保持します）。スタック名の指定が必要で、リージョンにその名前のスタックがなければ
@@ -698,6 +703,69 @@ DELETE_ECR=true deploy/teardown.sh dsql-migration-toolkit
 ```bash
 aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region "$AWS_REGION"
 ```
+
+### アプリなしで CDC インフラを削除する
+
+この手順は、CDC インフラをデプロイしたアプリがすでにない場合にだけ使ってください。次のものはスタックが
+所有していないため、スタックを削除しても残ります。
+
+- **ソースシークレット**: ソースのパスワードを直接入力した場合にあります。ソースのユーザー名とパスワードが
+  入っています。
+- **PostgreSQL ソースのレプリケーションスロットと publication**: スロットを削除するまで、ソースはそのスロット
+  のために WAL を保持し続けます。ソースのストレージがいっぱいになることがあります。
+
+**スタックと、スタックが残すものを削除するには**
+
+1. スタックの設定を読み取り、控えておきます。`CDC_STACK` には実際のスタック名を設定してください。デフォルトは
+   `dsql-cdc-stack` で、古いスタックの名前は `mysql-dsql-cdc-stack` のことがあります。
+
+   ```bash
+   export AWS_REGION=us-east-1
+   export CDC_STACK=dsql-cdc-stack
+   aws cloudformation describe-stacks --stack-name "$CDC_STACK" --region "$AWS_REGION" --output text \
+     --query "Stacks[0].Parameters[?contains(['EngineType','SourceDbHostname','PgDatabaseName','PgSlotName','PgPublicationName','SourceSecretName'], ParameterKey)].[ParameterKey,ParameterValue]"
+   ```
+
+   スタックが存在しないと表示された場合は、名前とリージョンを確認してください。すでに削除した場合は、手順 3 に
+   進みます。
+2. スタックを削除し、なくなるまで待ちます。コネクタがまだ読み取っているスロットは、PostgreSQL が削除しません。
+
+   ```bash
+   aws cloudformation delete-stack --stack-name "$CDC_STACK" --region "$AWS_REGION" \
+     && aws cloudformation wait stack-delete-complete --stack-name "$CDC_STACK" --region "$AWS_REGION"
+   ```
+
+   削除に失敗した場合は、CloudFormation コンソールでスタックのイベントを見て原因を確認します。その後、コマンドを
+   もう一度実行してください。
+3. **PostgreSQL ソースのみ:** スロットと publication を削除します。移行に使ったユーザーで `PgDatabaseName` の
+   データベースに接続し、一覧を確認します。
+
+   ```sql
+   SELECT slot_name, active FROM pg_replication_slots WHERE slot_name LIKE 'dsqlmig%';
+   SELECT pubname FROM pg_publication WHERE pubname LIKE 'dsqlmig_pub%';
+   ```
+
+   次に、`PgSlotName` と `PgPublicationName` に表示された 2 つを削除します。
+
+   ```sql
+   SELECT pg_drop_replication_slot('<スロット名>');
+   DROP PUBLICATION IF EXISTS "<publication 名>";
+   ```
+
+   スロットと publication は CDC スタックごとにあります。ほかのものは別の移行が使っている可能性があるため、
+   残してください。名前を控えていない場合は、スタック名を含むものを探します。`dsql-cdc-stack` の場合は、
+   `dsqlmig_dsql_cdc_stack_` と `dsqlmig_pub_dsql_cdc_stack_` で始まります。
+4. 最後にソースシークレットを削除します。手順 3 に必要な認証情報が入っているためです。`SourceSecretName` が
+   `mysql-dsql-migrator/cdc/<CDC スタック名>/source` の場合にだけ削除してください。それ以外の名前はご自身の
+   シークレットなので、残してください。
+
+   ```bash
+   aws secretsmanager delete-secret --secret-id "mysql-dsql-migrator/cdc/$CDC_STACK/source" \
+     --recovery-window-in-days 7 --region "$AWS_REGION"
+   ```
+
+   7 日間はシークレットを復元できます。ツールが作成したシークレットがない場合は、見つからないというエラーに
+   なります。
 
 ## 単一 EC2 ホスト
 

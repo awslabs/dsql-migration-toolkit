@@ -388,7 +388,8 @@ AI アシストは、ご自身の AWS 認証情報を使って Amazon Bedrock �
 
 1. **CDC インフラ** (デプロイした場合)。最もコストがかかります。アプリが動いている間に、**Start over (右上) →
    Delete all CDC infrastructure** で削除します
-   (MySQL ソースは 15–25 分、PostgreSQL は 2–5 分)。
+   (MySQL ソースは 15–25 分、PostgreSQL は 2–5 分)。アプリがすでにない場合は、
+   [手動で削除してください](REFERENCE.ja.md#アプリなしで-cdc-インフラを削除する)。
 2. **アプリのスタック:**
 
    ```bash

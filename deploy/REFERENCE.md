@@ -651,11 +651,10 @@ account yet*, accept the agreement as above and verify again.
 > 1. **cdc-stack first (if you ever deployed CDC)** — this is the costly one
 >    (Amazon MSK / MSK Connect / NAT). Remove it **while the app is still up**, from
 >    the UI: **Start over (top right) → "Delete all CDC infrastructure"** (the app
->    drives the `cdc-stack` deletion, ~15–25 min). If the app is already gone, delete it
->    manually: `aws cloudformation delete-stack --stack-name dsql-cdc-stack --region "$AWS_REGION"`
->    (use your actual cdc-stack name — the default is `dsql-cdc-stack`; a legacy
->    deployment may be named `mysql-dsql-cdc-stack`).
->    (CDC is the separate `cdc-stack`; see the CDC docs.)
+>    drives the `cdc-stack` deletion, ~15–25 min). If the app is already gone, follow
+>    [Remove the CDC infrastructure without the app](#remove-the-cdc-infrastructure-without-the-app)
+>    below: a `delete-stack` alone leaves the source secret and, on a PostgreSQL source, a
+>    replication slot that keeps WAL there.
 > 2. **app-stack** — `destroy` ([the guide](DEPLOYMENT.md#teardown)), or by hand `deploy/teardown.sh` (below).
 > 3. **build-stack** — only if you used Option B (CodeBuild) (below).
 > 4. **Plugin bucket (if present)** — the app creates its managed bucket itself, so no
@@ -679,6 +678,12 @@ account yet*, accept the agreement as above and verify again.
 >    self-signed **test certificate** in ACM (its ARN is in what `destroy` printed; ACM refuses
 >    while a load balancer still uses it):
 >    `aws acm delete-certificate --certificate-arn "<certificate ARN>" --region "$AWS_REGION"`
+>
+>    If you deployed CDC, also check that no source secret of this migration remains
+>    (`aws secretsmanager list-secrets --filters Key=name,Values=mysql-dsql-migrator/cdc/ --query "SecretList[].Name" --region "$AWS_REGION"`)
+>    and, on a PostgreSQL source, no replication slot or publication (the queries in
+>    [step 3 below](#remove-the-cdc-infrastructure-without-the-app)). Another migration that is
+>    still in use has its own.
 
 By hand, use the helper script (deletes the stack and waits; keeps the ECR repo by
 default). It needs the stack's name, and when no stack in the Region has that name it
@@ -701,6 +706,70 @@ has `EmptyOnDelete`, so images are removed with it):
 ```bash
 aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region "$AWS_REGION"
 ```
+
+### Remove the CDC infrastructure without the app
+
+Use these steps only when the app that deployed the CDC infrastructure is gone. The stack does
+not own these, so deleting it leaves them behind:
+
+- **The source secret**, if you typed the source password in. It holds the source's user name and
+  password.
+- **On a PostgreSQL source, a replication slot and a publication.** Until you drop the slot, the
+  source keeps WAL for it, which can fill the source's storage.
+
+**To remove the stack and what it leaves behind**
+
+1. Read the stack's settings and note them. Set `CDC_STACK` to your stack's name: the default is
+   `dsql-cdc-stack`, and an older stack can be named `mysql-dsql-cdc-stack`.
+
+   ```bash
+   export AWS_REGION=us-east-1
+   export CDC_STACK=dsql-cdc-stack
+   aws cloudformation describe-stacks --stack-name "$CDC_STACK" --region "$AWS_REGION" --output text \
+     --query "Stacks[0].Parameters[?contains(['EngineType','SourceDbHostname','PgDatabaseName','PgSlotName','PgPublicationName','SourceSecretName'], ParameterKey)].[ParameterKey,ParameterValue]"
+   ```
+
+   If the stack does not exist, check the name and the Region. If you already deleted it, continue
+   with step 3.
+2. Delete the stack and wait until it is gone. PostgreSQL does not drop a slot while a connector
+   still reads it.
+
+   ```bash
+   aws cloudformation delete-stack --stack-name "$CDC_STACK" --region "$AWS_REGION" \
+     && aws cloudformation wait stack-delete-complete --stack-name "$CDC_STACK" --region "$AWS_REGION"
+   ```
+
+   If the delete fails, the stack's events in the CloudFormation console say why. Then run the
+   command again.
+3. **PostgreSQL source only:** drop the slot and the publication. Connect to the database in
+   `PgDatabaseName` as the user the migration used, and list them:
+
+   ```sql
+   SELECT slot_name, active FROM pg_replication_slots WHERE slot_name LIKE 'dsqlmig%';
+   SELECT pubname FROM pg_publication WHERE pubname LIKE 'dsqlmig_pub%';
+   ```
+
+   Then drop the two that `PgSlotName` and `PgPublicationName` name:
+
+   ```sql
+   SELECT pg_drop_replication_slot('<slot name>');
+   DROP PUBLICATION IF EXISTS "<publication name>";
+   ```
+
+   Each CDC stack has its own slot and publication, so leave the others: another migration may use
+   them. If you did not note the names, look for your stack's name in them. For `dsql-cdc-stack`
+   they start with `dsqlmig_dsql_cdc_stack_` and `dsqlmig_pub_dsql_cdc_stack_`.
+4. Delete the source secret last, because it holds the credentials that step 3 needs. Do this only if
+   `SourceSecretName` is `mysql-dsql-migrator/cdc/<CDC stack name>/source`. Any other secret is your
+   own, so keep it.
+
+   ```bash
+   aws secretsmanager delete-secret --secret-id "mysql-dsql-migrator/cdc/$CDC_STACK/source" \
+     --recovery-window-in-days 7 --region "$AWS_REGION"
+   ```
+
+   You can restore the secret for 7 days. If the tool made no secret, the command says that it
+   cannot find it.
 
 ## Single EC2 host
 

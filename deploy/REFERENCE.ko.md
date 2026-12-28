@@ -597,11 +597,9 @@ UI에서 AI를 켜고 **Verify AI access**를 실행하세요. 모델이 지금 
 >
 > 1. **cdc-stack 먼저 (CDC를 배포한 적이 있다면)** — 비용의 핵심입니다(Amazon MSK / MSK Connect /
 >    NAT). **앱이 떠 있는 동안** UI에서 제거하세요: **Start over(우측 상단) → "Delete all CDC
->    infrastructure"** (앱이 `cdc-stack` 삭제를 구동, ~15–25분). 앱이 이미 없으면 수동 삭제:
->    `aws cloudformation delete-stack --stack-name dsql-cdc-stack --region "$AWS_REGION"`
->    (실제 cdc-stack 이름을 쓰세요 — 기본값은 `dsql-cdc-stack`이고, 레거시 배포는
->    `mysql-dsql-cdc-stack`일 수 있습니다).
->    (CDC는 별도 `cdc-stack` — CDC 문서 참고.)
+>    infrastructure"** (앱이 `cdc-stack` 삭제를 구동, ~15–25분). 앱이 이미 없으면 아래
+>    [앱 없이 CDC 인프라 제거하기](#앱-없이-cdc-인프라-제거하기)를 따르세요. `delete-stack`만 실행하면
+>    소스 시크릿이 남고, PostgreSQL 소스에는 WAL을 붙잡는 복제 슬롯도 남습니다.
 > 2. **app-stack** — `destroy`([가이드](DEPLOYMENT.ko.md#teardown)), 직접 하려면 `deploy/teardown.sh`(아래).
 > 3. **build-stack** — Option B(CodeBuild)를 썼을 때만 (아래).
 > 4. **플러그인 버킷 (있다면)** — 앱이 관리형 버킷을 직접 만들기 때문에 어떤 스택도 소유하지 않고,
@@ -622,6 +620,11 @@ UI에서 AI를 켜고 **Verify AI access**를 실행하세요. 모델이 지금 
 >    self-signed **테스트 인증서**(ARN은 `destroy`가 출력한 내용에 있으며, 로드 밸런서가 아직 쓰고 있으면
 >    ACM이 삭제를 거부함):
 >    `aws acm delete-certificate --certificate-arn "<인증서 ARN>" --region "$AWS_REGION"`
+>
+>    CDC를 배포했다면 이 마이그레이션의 소스 시크릿이 남지 않았는지도 확인하세요
+>    (`aws secretsmanager list-secrets --filters Key=name,Values=mysql-dsql-migrator/cdc/ --query "SecretList[].Name" --region "$AWS_REGION"`).
+>    PostgreSQL 소스라면 복제 슬롯과 publication도 남지 않아야 합니다([아래 3단계](#앱-없이-cdc-인프라-제거하기)의
+>    조회문). 아직 쓰고 있는 다른 마이그레이션에는 그 마이그레이션의 것이 따로 있습니다.
 
 직접 하려면 헬퍼 스크립트를 쓰세요(스택을 삭제하고 대기; 기본적으로 ECR repo 유지). 스택 이름을 지정해야 하며,
 리전에 그 이름의 스택이 없으면 아무것도 삭제하지 않고 그렇다고 알립니다. 스택을 이미 삭제했다면
@@ -643,6 +646,67 @@ DELETE_ECR=true deploy/teardown.sh dsql-migration-toolkit
 ```bash
 aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region "$AWS_REGION"
 ```
+
+### 앱 없이 CDC 인프라 제거하기
+
+CDC 인프라를 배포한 앱이 이미 없을 때만 이 절차를 쓰세요. 다음은 스택이 소유하지 않으므로 스택을
+삭제해도 남습니다.
+
+- **소스 시크릿**: 소스 비밀번호를 직접 입력했을 때 생깁니다. 소스의 사용자 이름과 비밀번호가 들어 있습니다.
+- **PostgreSQL 소스의 복제 슬롯과 publication**: 슬롯을 삭제할 때까지 소스가 그 슬롯을 위해 WAL을
+  보관하므로 소스의 스토리지가 가득 찰 수 있습니다.
+
+**스택과 스택이 남기는 것을 제거하려면**
+
+1. 스택의 설정을 읽고 적어 두세요. `CDC_STACK`에는 실제 스택 이름을 넣으세요. 기본값은
+   `dsql-cdc-stack`이고, 오래된 스택은 이름이 `mysql-dsql-cdc-stack`일 수 있습니다.
+
+   ```bash
+   export AWS_REGION=us-east-1
+   export CDC_STACK=dsql-cdc-stack
+   aws cloudformation describe-stacks --stack-name "$CDC_STACK" --region "$AWS_REGION" --output text \
+     --query "Stacks[0].Parameters[?contains(['EngineType','SourceDbHostname','PgDatabaseName','PgSlotName','PgPublicationName','SourceSecretName'], ParameterKey)].[ParameterKey,ParameterValue]"
+   ```
+
+   스택이 없다고 나오면 이름과 리전을 확인하세요. 이미 삭제했다면 3단계부터 계속하세요.
+2. 스택을 삭제하고 없어질 때까지 기다립니다. 커넥터가 아직 읽고 있는 슬롯은 PostgreSQL이 삭제하지
+   않습니다.
+
+   ```bash
+   aws cloudformation delete-stack --stack-name "$CDC_STACK" --region "$AWS_REGION" \
+     && aws cloudformation wait stack-delete-complete --stack-name "$CDC_STACK" --region "$AWS_REGION"
+   ```
+
+   삭제가 실패하면 CloudFormation 콘솔에서 스택의 이벤트를 보고 원인을 확인하세요. 그런 다음 명령을
+   다시 실행하세요.
+3. **PostgreSQL 소스만 해당:** 슬롯과 publication을 삭제합니다. 마이그레이션에 쓴 사용자로
+   `PgDatabaseName`의 데이터베이스에 연결해 목록을 조회하세요.
+
+   ```sql
+   SELECT slot_name, active FROM pg_replication_slots WHERE slot_name LIKE 'dsqlmig%';
+   SELECT pubname FROM pg_publication WHERE pubname LIKE 'dsqlmig_pub%';
+   ```
+
+   그런 다음 `PgSlotName`과 `PgPublicationName`에 나온 두 개를 삭제하세요.
+
+   ```sql
+   SELECT pg_drop_replication_slot('<슬롯 이름>');
+   DROP PUBLICATION IF EXISTS "<publication 이름>";
+   ```
+
+   슬롯과 publication은 CDC 스택마다 따로 있습니다. 나머지는 다른 마이그레이션이 쓰고 있을 수 있으니
+   그대로 두세요. 이름을 적어 두지 않았다면 스택 이름이 들어 있는 것을 찾으세요. `dsql-cdc-stack`이라면
+   `dsqlmig_dsql_cdc_stack_`과 `dsqlmig_pub_dsql_cdc_stack_`로 시작합니다.
+4. 소스 시크릿을 마지막으로 삭제합니다. 3단계에 필요한 자격증명이 들어 있기 때문입니다.
+   `SourceSecretName`이 `mysql-dsql-migrator/cdc/<CDC 스택 이름>/source`일 때만 삭제하세요. 다른 이름이면
+   직접 만든 시크릿이니 그대로 두세요.
+
+   ```bash
+   aws secretsmanager delete-secret --secret-id "mysql-dsql-migrator/cdc/$CDC_STACK/source" \
+     --recovery-window-in-days 7 --region "$AWS_REGION"
+   ```
+
+   7일 동안은 시크릿을 복원할 수 있습니다. 도구가 만든 시크릿이 없으면 찾을 수 없다는 오류가 나옵니다.
 
 ## 단일 EC2 호스트
 
