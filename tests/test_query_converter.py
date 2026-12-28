@@ -31,6 +31,7 @@ from dsql_migrator.core.query_converter import (
     StatementKind,
     classify_statement,
 )
+from tests._rendered_query import rendered
 
 
 def _convert(sql: str) -> QueryConversionResult:
@@ -1142,7 +1143,8 @@ def test_savepoint_passes_through(source: str, sql: str) -> None:
     # sqlglot read it as a column aliased sp1 -- SAVEPOINT AS sp1, refused by Aurora DSQL --
     # and graded it AUTO (on MySQL also with a bogus mixed-case-name note).
     result = _convert_as(source, sql)
-    assert result.converted_sql == "SAVEPOINT sp1"
+    assert result.converted_sql == (sql if source == "postgres" else "SAVEPOINT sp1")
+    assert source == "mysql" or rendered(sql) == "SAVEPOINT sp1"
     assert result.classification is Classification.AUTO
     assert result.warnings == []
     assert result.statement_kind is StatementKind.OTHER
@@ -1152,8 +1154,10 @@ def test_savepoint_passes_through(source: str, sql: str) -> None:
 @pytest.mark.parametrize("sql", ["RELEASE SAVEPOINT sp1", "RELEASE sp1", "release savepoint sp1"])
 def test_release_savepoint_passes_through(source: str, sql: str) -> None:
     # RELEASE SAVEPOINT sp1 did not parse at all, and RELEASE sp1 became RELEASE AS sp1.
+    # PostgreSQL's RELEASE sp1 is written with the SAVEPOINT too; its full form is left alone.
     result = _convert_as(source, sql)
-    assert result.converted_sql == "RELEASE SAVEPOINT sp1"
+    unchanged = source == "postgres" and "savepoint" in sql.lower()
+    assert result.converted_sql == (sql if unchanged else "RELEASE SAVEPOINT sp1")
     assert result.classification is Classification.AUTO
     assert result.warnings == []
     assert result.statement_kind is StatementKind.OTHER
@@ -1198,7 +1202,8 @@ def test_transaction_block_with_savepoints(source: str) -> None:
 )
 def test_rollback_to_savepoint_still_converts(source: str, sql: str) -> None:
     result = _convert_as(source, sql)
-    assert result.converted_sql == "ROLLBACK TO sp1"
+    assert result.converted_sql == (sql if source == "postgres" else "ROLLBACK TO sp1")
+    assert source == "mysql" or rendered(sql) == "ROLLBACK TO sp1"
     assert result.classification is Classification.AUTO
     assert result.warnings == []
 
@@ -1216,8 +1221,9 @@ def test_release_and_savepoint_stay_identifiers(source: str) -> None:
 
 @pytest.mark.parametrize("source", ["mysql", "postgres"])
 def test_savepoint_keeps_its_comments(source: str) -> None:
-    result = _convert_as(source, "/* step 2 */ SAVEPOINT sp1 -- before the batch")
-    assert result.converted_sql == "/* step 2 */ /* before the batch */ SAVEPOINT sp1"
+    sql = "/* step 2 */ SAVEPOINT sp1 -- before the batch"
+    converted = "/* step 2 */ /* before the batch */ SAVEPOINT sp1"
+    assert _convert_as(source, sql).converted_sql == (sql if source == "postgres" else converted)
 
 
 def test_mysql_savepoint_name_postgresql_reserves_is_quoted() -> None:
@@ -1268,8 +1274,8 @@ def test_rollback_to_a_savepoint_named_savepoint_keeps_its_name(source: str, sql
     # It became a plain ROLLBACK, AUTO: the whole transaction rolled back instead of
     # returning to the savepoint. sqlglot read the name as the optional SAVEPOINT keyword.
     result = _convert_as(source, sql)
-    assert result.converted_sql != "ROLLBACK"
-    assert result.converted_sql == "ROLLBACK TO savepoint"
+    assert result.converted_sql == (sql if source == "postgres" else "ROLLBACK TO savepoint")
+    assert source == "mysql" or rendered(sql) == "ROLLBACK TO savepoint"
     assert result.classification is Classification.AUTO
     assert result.warnings == []
 
@@ -1312,7 +1318,7 @@ def test_pg_transaction_block_with_a_savepoint_named_savepoint() -> None:
     [
         ("postgres", "RELEASE SAVEPOINT savepoint", "RELEASE SAVEPOINT savepoint"),
         ("mysql", "RELEASE SAVEPOINT `savepoint`", 'RELEASE SAVEPOINT "savepoint"'),
-        ("postgres", "ROLLBACK TO SAVEPOINT savepoint", "ROLLBACK TO savepoint"),
+        ("postgres", "ROLLBACK TO SAVEPOINT savepoint", "ROLLBACK TO SAVEPOINT savepoint"),
         ("mysql", "ROLLBACK TO SAVEPOINT savepoint", "ROLLBACK TO savepoint"),
         ("postgres", "ROLLBACK", "ROLLBACK"),
         ("mysql", "ROLLBACK", "ROLLBACK"),
@@ -1390,12 +1396,9 @@ def test_pg_e_string_hex_escape_is_not_confused_with_an_escaped_backslash() -> N
 
 
 def test_pg_e_string_kept_pretty_in_blocks_and_rewrites() -> None:
-    from dsql_migrator.core.models import SourceType
-
-    converter = QueryConverter(source_type=SourceType.POSTGRES)
-    pretty = converter.convert(r"SELECT E'a\\b' AS p FROM t WHERE id = 1", pretty=True)
-    assert "\n" in pretty.converted_sql
-    assert r"E'a\\b'" in pretty.converted_sql
+    pretty = rendered(r"SELECT E'a\\b' AS p FROM t WHERE id = 1", pretty=True)
+    assert "\n" in pretty
+    assert r"E'a\\b'" in pretty
     block = _convert_as("postgres", r"BEGIN; UPDATE t SET p = E'C:\\x' WHERE id = 1; COMMIT")
     assert block.converted_sql == r"BEGIN; UPDATE t SET p = E'C:\\x' WHERE id = 1; COMMIT"
     assert block.classification is Classification.AUTO
@@ -1449,12 +1452,11 @@ def test_pg_multi_line_escape_string_is_kept_pretty(sql: str) -> None:
     # literal got the indentation spaces in its value (E'line1\n  line2'), graded AUTO.
     import re
 
-    from dsql_migrator.core.models import SourceType
-
-    result = QueryConverter(source_type=SourceType.POSTGRES).convert(sql, pretty=True)
-    assert result.converted_sql is not None and "\n  " in result.converted_sql
+    pretty = rendered(sql, pretty=True)
+    assert "\n  " in pretty
     for literal in re.findall(r"(?:E|U&)'[^']*'", sql):
-        assert literal in result.converted_sql
+        assert literal in pretty
+    result = _convert_as("postgres", sql)
     assert result.classification is Classification.AUTO
     assert result.warnings == []
 
@@ -1485,7 +1487,7 @@ def test_pg_spaced_u_and_quoted_name_is_still_the_operator() -> None:
     # PostgreSQL reads U&" as one token only with nothing in between.
     for sql in ('SELECT U & "x" FROM t', 'SELECT U& "x" FROM t', 'SELECT "U"&"x" FROM t'):
         result = _convert_as("postgres", sql)
-        assert result.converted_sql is not None and " & " in result.converted_sql
+        assert result.converted_sql == sql and " & " in rendered(sql)
         assert result.classification is Classification.AUTO
     # In a string it is text.
     assert _convert_as("postgres", "SELECT 'U&\"x\"' FROM t").classification is Classification.AUTO
@@ -1496,10 +1498,12 @@ def test_pg_spaced_u_and_quoted_name_is_still_the_operator() -> None:
 
 
 def test_pg_dollar_quoted_and_plain_strings_still_convert() -> None:
-    assert _convert_as("postgres", r"SELECT $$a\b$$").converted_sql == r"SELECT 'a\b'"
-    assert _convert_as("postgres", "SELECT $q$it's$q$").converted_sql == "SELECT 'it''s'"
-    assert _convert_as("postgres", r"SELECT 'a\b'").converted_sql == r"SELECT 'a\b'"
-    assert _convert_as("postgres", "SELECT B'101', X'1F'").converted_sql == "SELECT b'101', x'1F'"
+    # In a statement written again; one with nothing to change keeps the quotes it has.
+    assert rendered(r"SELECT $$a\b$$") == r"SELECT 'a\b'"
+    assert rendered("SELECT $q$it's$q$") == "SELECT 'it''s'"
+    assert rendered(r"SELECT 'a\b'") == r"SELECT 'a\b'"
+    assert rendered("SELECT B'101', X'1F'") == "SELECT b'101', x'1F'"
+    assert _convert_as("postgres", "SELECT $q$it's$q$").converted_sql == "SELECT $q$it's$q$"
 
 
 # PostgreSQL LIKE / ILIKE / SIMILAR TO ... ESCAPE E'...' and a string continued on the next
@@ -1522,25 +1526,20 @@ def test_pg_like_escape_e_string_is_kept(operator: str, escape: str, pattern: st
         if operator == "NOT SIMILAR TO"
         else sql
     )
-    assert result.converted_sql == expected
+    assert result.converted_sql == sql and rendered(sql) == expected
     assert result.classification is Classification.AUTO
     assert result.warnings == []
 
 
 def test_pg_like_escape_e_string_through_rewrites() -> None:
-    from dsql_migrator.core.models import SourceType
-
     locked = _convert_as(
         "postgres", r"SELECT * FROM t WHERE a LIKE E'a\\_b' ESCAPE E'\\' FOR SHARE"
     )
     assert locked.converted_sql == r"SELECT * FROM t WHERE a LIKE E'a\\_b' ESCAPE E'\\' FOR UPDATE"
     assert [w.code for w in locked.warnings] == ["ROW_LOCK_REWRITTEN"]
-    pretty = QueryConverter(source_type=SourceType.POSTGRES).convert(
-        r"SELECT id FROM t WHERE a ILIKE E'a\\_b' ESCAPE E'\\'", pretty=True
-    )
-    assert "\n" in pretty.converted_sql
-    assert r"ILIKE E'a\\_b' ESCAPE E'\\'" in pretty.converted_sql
-    assert pretty.classification is Classification.AUTO
+    pretty = rendered(r"SELECT id FROM t WHERE a ILIKE E'a\\_b' ESCAPE E'\\'", pretty=True)
+    assert "\n" in pretty
+    assert r"ILIKE E'a\\_b' ESCAPE E'\\'" in pretty
 
 
 @pytest.mark.parametrize(
@@ -1596,8 +1595,7 @@ def test_pg_continued_escape_string_parts_are_not_joined() -> None:
 )
 def test_pg_continued_plain_string_is_one_literal(sql: str, expected: str) -> None:
     result = _convert_as("postgres", sql)
-    assert result.converted_sql == expected
-    assert "CONCAT" not in result.converted_sql
+    assert result.converted_sql == sql and rendered(sql) == expected
     assert result.classification is Classification.AUTO
     assert result.warnings == []
 
@@ -1633,7 +1631,7 @@ def test_pg_strings_postgresql_continues_are_joined(
     sql: str, expected: str, codes: list[str]
 ) -> None:
     result = _convert_as("postgres", sql)
-    assert result.converted_sql == expected
+    assert result.converted_sql == sql and rendered(sql) == expected
     assert [w.code for w in result.warnings] == codes
 
 

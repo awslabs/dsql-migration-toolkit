@@ -73,6 +73,15 @@ A `COMMIT`, `ROLLBACK`, `SET` or `CREATE INDEX` in a stored program's body is le
   `SELECT "User" AS user`.
 - A label after `AS` stays as written.
 
+**Parameters**
+
+- `?` and `:name` stay as written.
+- If the converted statement takes its `?` values in another order, it is flagged, and the note
+  gives the order. For example, `LIMIT ?, ?` becomes `LIMIT ? OFFSET ?`: bind the row count first,
+  then the offset.
+- If the converted statement uses a value more than once, as it does for `GREATEST(a, ?)`, bind that
+  value each time. The note says which value.
+
 ### MySQL: session settings
 
 The table lists the `SET` statements that have an Aurora DSQL form.
@@ -144,7 +153,8 @@ becomes `CAST(x = y AS INT) < z`. Before it, a comparison beside a value of unkn
 ### PostgreSQL source
 
 Most PostgreSQL queries already run on Aurora DSQL, so you can often go straight to
-[Test on target](#92-test-on-target-read-only). The table lists what the converter flags or rewrites.
+[Test on target](#92-test-on-target-read-only). A statement that needs no change is returned exactly
+as you wrote it. The table lists what the converter flags or rewrites.
 
 | PostgreSQL | What happens | What you do |
 |---|---|---|
@@ -154,7 +164,9 @@ Most PostgreSQL queries already run on Aurora DSQL, so you can often go straight
 | A Unicode escape identifier (`U&"..."`) | Flagged, not converted | Write the name with its characters. |
 | `CREATE FUNCTION`, `CREATE PROCEDURE`, `CREATE TRIGGER` | Kept as written. A kind that Aurora DSQL refuses is flagged. | Follow the note. |
 
-String literals keep their value, but some are written differently:
+When something in a statement changes, the converter writes the whole statement again, so its
+spacing and letter case can change too. String literals keep their value, but some are written
+differently:
 
 - An escape string (`E'...'`, `U&'...'`) is copied unchanged, also after `ESCAPE` in a `LIKE`,
   `ILIKE` or `SIMILAR TO`. If it continues in a `'...'` on the next line, the line break and any
@@ -162,6 +174,9 @@ String literals keep their value, but some are written differently:
 - Any other string that continues on the next line becomes one string: `'2024-01-'` then `'01'`
   becomes `'2024-01-01'`.
 - A dollar-quoted string outside a routine's body becomes a plain quoted string.
+
+If a literal, a parameter or a function call comes out different, the statement is flagged. Compare
+the two statements, and correct the converted one before you use it.
 
 If the converter cannot read a single `SELECT` or DDL statement, **Test on target** can still send
 it as written. It plans a `SELECT` without running it.

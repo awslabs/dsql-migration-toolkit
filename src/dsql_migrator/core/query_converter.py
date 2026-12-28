@@ -17,6 +17,14 @@ What it does:
   ``INSERT ... ON DUPLICATE KEY UPDATE`` idiom is rewritten to
   ``INSERT ... ON CONFLICT DO UPDATE SET`` with ``VALUES(col)`` references
   rewritten to ``EXCLUDED.col``.
+- **PostgreSQL source:** a statement in which nothing has to change for Aurora DSQL is
+  returned as the user wrote it. One a rewrite changes is written again from its parse, and
+  flagged when a literal, a parameter or a function call did not come through (see
+  :func:`_rewrite_difference_warning`).
+- **Parameters:** ``?`` and ``:name`` are kept, for the driver the application uses. When the
+  converted statement takes its ``?`` values in another order (``LIMIT ?, ?``) or one of them
+  twice, a MANUAL note gives the order to bind them in (see
+  :func:`_parameter_order_warning`).
 - **Reserved names:** an unquoted MySQL name that PostgreSQL reserves (``user``, ``end``,
   ``offset``, ``do``, ...), which Aurora DSQL refuses unquoted or, for ``user``, reads as
   the SQL function, is written quoted: in lower case, or as the Evaluation inventory spells
@@ -111,6 +119,7 @@ depend on the key the query filters by.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from enum import Enum
 from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
 
@@ -128,7 +137,6 @@ from dsql_migrator.core.mysql_view_sql import (
     inline_having_aliases,
     mysql_rounds_conditions,
     parenthesize_mysql_operators,
-    parenthesize_regexp_match,
     rewrite_mysql_expressions,
     rewrite_unsupported_lock_strength,
     row_lock_refusal,
@@ -378,6 +386,11 @@ CODE_INDEX_ASYNC = "INDEX_ASYNC"
 # btree, more than 8 key columns, a MySQL prefix key part written over the whole column, a
 # MySQL FULLTEXT / SPATIAL index, an index name with a schema.
 CODE_INDEX_FORM = "INDEX_FORM"
+# ? parameters the converted statement takes in another order than the source's, or twice.
+CODE_PARAMETER_ORDER = "PARAMETER_ORDER"
+# A PostgreSQL statement written again that lost or gained a literal, a parameter or a
+# function call, which no rewrite of the converter asks for.
+CODE_REWRITE_DIFFERENCE = "REWRITE_DIFFERENCE"
 
 # sqlglot underlines the token a ParseError stops at with terminal escape codes
 # (``c_cidr >\x1b[4m>=\x1b[0m c_inet``), which a notice shows as raw characters.
@@ -4024,6 +4037,9 @@ def _time_zone_note(
 # [NO] CHAIN (True for a chain), and MySQL's RELEASE.
 _CHAIN = "dsql_migrator.chain"
 _RELEASE = "dsql_migrator.release"
+# And on a statement the parser itself reads as the form Aurora DSQL documents (ABORT as
+# ROLLBACK, a trigger's EXECUTE PROCEDURE as EXECUTE FUNCTION): it is not left as written.
+_REWRITTEN = "dsql_migrator.rewritten"
 # node.meta keys on a statement: where the parser read it in the SQL (its first character),
 # and its place there (_mark_statement_places).
 _STATEMENT_AT = "dsql_migrator.statement_at"
@@ -5610,6 +5626,7 @@ class _SavepointStatements:
                 self._match_text_seq("CHAIN")
             if self._at_statement_end():
                 rollback = exp.Rollback()
+                rollback.meta[_REWRITTEN] = True
                 self._read_chain(rollback, start + 1)
                 read = self._tokens[start : self._index]
                 rollback.add_comments(
@@ -5626,6 +5643,7 @@ class _SavepointStatements:
             self._advance(2)
             if self._at_statement_end():
                 transaction = exp.Transaction()
+                transaction.meta[_REWRITTEN] = True
                 read = self._tokens[start : self._index]
                 transaction.add_comments(
                     [comment for token in read for comment in token.comments or ()]
@@ -5635,7 +5653,8 @@ class _SavepointStatements:
         if word in ("SAVEPOINT", "RELEASE"):
             self._advance()
             following = self._curr.text.upper() if self._curr.token_type == TokenType.VAR else ""
-            if word == "RELEASE" and following == "SAVEPOINT" and self._name_follows():
+            keyword = following == "SAVEPOINT" and self._name_follows()
+            if word == "RELEASE" and keyword:
                 self._advance()  # RELEASE [SAVEPOINT] name; alone, the word is the name
             name = self._parse_id_var(any_token=False)
             if name is not None and (not self._curr or self._curr.token_type == TokenType.SEMICOLON):
@@ -5644,6 +5663,7 @@ class _SavepointStatements:
                     this="SAVEPOINT" if word == "SAVEPOINT" else "RELEASE SAVEPOINT",
                     expression=exp.Literal.string(written),
                 )
+                command.meta[_REWRITTEN] = word == "RELEASE" and not keyword
                 read = self._tokens[start : self._index]
                 command.add_comments([comment for token in read for comment in token.comments or ()])
                 return command
@@ -5654,6 +5674,8 @@ class _SavepointStatements:
             statement.set("savepoint", self._savepoint_name(savepoint))
         if isinstance(statement, (exp.Commit, exp.Rollback, exp.Transaction)):
             self._drop_repeated_keyword_comments(statement, self._tokens[start])
+            if self._tokens[start].text.upper() == "END":  # PostgreSQL's END is a COMMIT
+                statement.meta[_REWRITTEN] = True
         return statement
 
     @staticmethod
@@ -5728,6 +5750,104 @@ _BODY_STATEMENTS = frozenset({
 })
 
 
+# node.meta key: where in the SQL a parameter bound by its position (?, psycopg's %s) is.
+_BOUND_AT = "dsql_migrator.bound_at"
+
+
+def _positional(parser: Any, parameter: exp.Placeholder) -> exp.Placeholder:
+    """``parameter``, just read, with its place in the SQL when it is bound by position."""
+    if parameter.args.get("this") is None:
+        parameter.meta[_BOUND_AT] = parser._prev.start
+    return parameter
+
+
+def _question_mark(parser: Any) -> exp.Placeholder:
+    """A ``?`` parameter, written ``?`` again: sqlglot writes a MySQL one as psycopg's ``%s``."""
+    return _positional(parser, parser.expression(exp.Placeholder(jdbc=True)))
+
+
+class _KeptParameters:
+    """Generator mixin: a ``:name`` parameter is written so, for the driver the application
+    uses; sqlglot writes psycopg's ``%(name)s``, which a PostgreSQL source may use itself
+    (sqlglot reads that name as an identifier, this one as a string)."""
+
+    def placeholder_sql(self, expression: exp.Placeholder) -> str:
+        name = expression.args.get("this")
+        return f":{name}" if isinstance(name, str) else super().placeholder_sql(expression)
+
+
+class _MySqlOutputDialect(Postgres):
+    """PostgreSQL as a MySQL source's converted statement is written."""
+
+    class Generator(_KeptParameters, Postgres.Generator):
+        pass
+
+
+def _parameter_order_warning(
+    tree: exp.Expression, bound: "Sequence[int]", write: Any
+) -> "Optional[QueryWarning]":
+    """The MANUAL note when the converted ``tree`` takes the parameters bound by position in
+    another order than the source, or another number of times: ``LIMIT ?, ?`` is ``LIMIT ?
+    OFFSET ?``, and ``GREATEST(a, ?)`` names its values twice. The application would bind the
+    offset as the row count, with no error. ``bound``: their places in the SQL, in order."""
+    parameters = [n for n in tree.find_all(exp.Placeholder) if _BOUND_AT in n.meta]
+    for node in parameters:
+        node.set("this", f"dsql_bind_{node.meta[_BOUND_AT]}_")
+    try:
+        written = tree.sql(dialect=write)
+    finally:
+        for node in parameters:
+            node.set("this", None)
+    number = {place: index for index, place in enumerate(bound, start=1)}
+    order = [number[int(place)] for place in re.findall(r":dsql_bind_(\d+)_", written)]
+    if order == list(number.values()):
+        return None
+    runs: list[list[int]] = []
+    for value in order:
+        if runs and value == runs[-1][1] + 1:
+            runs[-1][1] = value
+        else:
+            runs.append([value, value])
+    shown = ", ".join(
+        str(first) if first == last else f"{first}, {last}" if last == first + 1
+        else f"{first} to {last}"
+        for first, last in runs
+    )
+    message = (
+        "The converted statement takes its parameters in another order than yours. Bind your "
+        f"values in this order: {shown}. (Each number is a value's place in your statement.)"
+    )
+    for offset in tree.find_all(exp.Offset):
+        limit = offset.parent.args.get("limit") if offset.parent is not None else None
+        after = [n.meta[_BOUND_AT] for n in offset.find_all(exp.Placeholder) if _BOUND_AT in n.meta]
+        before = [
+            n.meta[_BOUND_AT]
+            for n in (limit.find_all(exp.Placeholder) if limit is not None else ())
+            if _BOUND_AT in n.meta
+        ]
+        if after and before and after[0] < before[0]:
+            message += " LIMIT ? OFFSET ? takes the row count first, then the offset."
+            break
+    counts = Counter(order)
+    repeated = [str(value) for value in number.values() if counts[value] > 1]
+    if repeated:
+        one = len(repeated) == 1
+        message += (
+            f" Bind {'value' if one else 'values'} {', '.join(repeated)} each time: the "
+            f"converted statement uses {'it' if one else 'them'} more than once."
+        )
+    unused = [str(value) for value in number.values() if not counts[value]]
+    if unused:
+        one = len(unused) == 1
+        message += (
+            f" Do not bind {'value' if one else 'values'} {', '.join(unused)}: the converted "
+            f"statement does not use {'it' if one else 'them'}."
+        )
+    return QueryWarning(
+        code=CODE_PARAMETER_ORDER, classification=Classification.MANUAL, message=message
+    )
+
+
 class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
     """MySQL as the Query Converter reads it: :data:`MYSQL_EXPRESSION_DIALECT` (a view's
     semantics) plus the savepoint statements, their names folded to lower case, and quoted
@@ -5751,6 +5871,10 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
     class Parser(_SavepointStatements, MYSQL_EXPRESSION_DIALECT.Parser):
         FOLD_SAVEPOINT_NAMES = True
         COMMIT_RELEASE_OPTION = True
+        PLACEHOLDER_PARSERS = {
+            **MYSQL_EXPRESSION_DIALECT.Parser.PLACEHOLDER_PARSERS,
+            TokenType.PLACEHOLDER: _question_mark,
+        }
         SIGNED_TO_UNSIGNED_TYPE_TOKEN = {
             **MYSQL_EXPRESSION_DIALECT.Parser.SIGNED_TO_UNSIGNED_TYPE_TOKEN,
             TokenType.FLOAT: TokenType.FLOAT,
@@ -5935,10 +6059,13 @@ class _MySqlQueryDialect(MYSQL_EXPRESSION_DIALECT):
 _BYTE_STRING = Postgres.Parser.PRIMARY_PARSERS[TokenType.BYTE_STRING]
 _UNICODE_STRING = Postgres.Parser.PRIMARY_PARSERS[TokenType.UNICODE_STRING]
 _WRITTEN = "dsql_migrator.written"  # node.meta key: a literal's text as the source wrote it
+_CALLED = "dsql_migrator.called"  # node.meta key: the names of the calls a node was read from
 # PostgreSQL's string continuation (scan.l quotecontinue): between a closing quote and the
-# next opening quote, only whitespace holding a line break, and -- comments.
+# next opening quote, only whitespace holding a line break, and -- comments. Each comment runs
+# to its line break and each space is one step, so no text can be read in two ways: a run of
+# hyphens or spaces that is not a gap is refused in linear time.
 _STRING_CONTINUATION_GAP = re.compile(
-    r"(?:[ \t\f]|--[^\n\r]*)*[\n\r](?:[ \t\n\r\f\v]+|--[^\n\r]*[\n\r])*"
+    r"[ \t\f]*(?:--[^\n\r]*)?[\n\r](?:[ \t\n\r\f\v]|--[^\n\r]*[\n\r])*"
 )
 # The strings a '...' on the next line continues. An E'...' / U&'...' run is kept as written
 # (the parser keeps its source text); every other is rendered from its joined text.
@@ -6107,35 +6234,14 @@ def _joined_string_continuations(sql: str, tokens: list) -> list:
     return out
 
 
-_REGEXP_CALL = "dsql_migrator.regexp_call"  # node.meta key: a regexp_like() call, no ~
-
-
-def _regexp_like_call(args: list) -> exp.RegexpLike:
-    """A PostgreSQL source's ``regexp_like(...)``, marked as the call it is: sqlglot reads the
-    ``~`` operator as the same node."""
-    node = exp.RegexpLike.from_arg_list(args)
-    node.meta[_REGEXP_CALL] = True
-    return node
-
-
-def _pg_regexp_operator(node: exp.RegexpLike) -> Optional[str]:
-    """The operator a PostgreSQL source's ``regexp_like(s, pattern, flags)`` is written as, with
-    its flags (sqlglot writes ``s ~ pattern`` without them), or None for a call kept. Flags of
-    only ``c`` and ``i`` are their last letter's, as in PostgreSQL (``i`` is ``~*``, ``c`` and
-    ``''`` ``~``); any other keeps the call, which Aurora DSQL reads as the source does."""
-    flag = node.args.get("flag")
-    letters = flag.name if isinstance(flag, exp.Literal) and flag.is_string else None
-    if flag is None or (letters is not None and set(letters) <= {"c", "i"}):
-        return "~*" if letters and letters.endswith("i") else "~"
-    return None
-
-
-def _pg_regexp_like_sql(generator: Any, node: exp.RegexpLike) -> str:
-    """:func:`_pg_regexp_operator`'s operator, or the call it keeps."""
-    operator = _pg_regexp_operator(node)
-    if operator is not None:
-        return generator.binary(node, operator)
-    return generator.func("REGEXP_LIKE", node.this, node.expression, node.args.get("flag"))
+# The functions PostgreSQL gives a syntax of their own (CAST(x AS t), EXTRACT(y FROM x), ...),
+# which sqlglot's own parsers read. JSON_OBJECT is one with a colon or VALUE only
+# (_parse_json_object_call).
+_PG_SYNTAX_FUNCTIONS = frozenset({
+    "CAST", "EXTRACT", "NORMALIZE", "OVERLAY", "POSITION", "SUBSTRING", "TRIM", "XMLELEMENT",
+    "XMLTABLE",
+})
+_JSON_ARROWS = (TokenType.ARROW, TokenType.DARROW)
 
 
 # node.meta key on a PostgreSQL CREATE PROCEDURE's body (an exp.Block) the source wrote BEGIN
@@ -6224,11 +6330,68 @@ class _PostgresQueryDialect(Postgres):
 
     class Parser(_IsAfterComparison, _SavepointStatements, Postgres.Parser):
         ABORT_IS_ROLLBACK = True
-        FUNCTIONS = {**Postgres.Parser.FUNCTIONS, "REGEXP_LIKE": _regexp_like_call}
+        PLACEHOLDER_PARSERS = {
+            **Postgres.Parser.PLACEHOLDER_PARSERS,
+            TokenType.PLACEHOLDER: _question_mark,
+            TokenType.MOD: lambda self: _positional(self, self._parse_query_parameter()),
+        }
+        # Every other call is kept with its name and its arguments. sqlglot reads one it knows as
+        # its own function and writes that: to_hex(x) was HEX(x), date_bin lost the quotes of
+        # its origin, date_trunc its time zone, date_part($1, x) was EXTRACT($1 FROM x).
+        FUNCTIONS: "dict[str, Callable]" = {}
+        FUNCTION_PARSERS = {
+            name: parse
+            for name, parse in Postgres.Parser.FUNCTION_PARSERS.items()
+            if name in _PG_SYNTAX_FUNCTIONS
+        }
+        FUNCTION_PARSERS["JSON_OBJECT"] = lambda self: self._parse_json_object_call()
+        # d -> key as the operator, whatever the key is: sqlglot wrote json_extract_path(d, key),
+        # which takes json only, for a parameter, a column or a negative number.
+        COLUMN_OPERATORS = {
+            **Postgres.Parser.COLUMN_OPERATORS,
+            TokenType.ARROW: lambda self, this, key: self.expression(
+                exp.JSONExtract(this=this, expression=key)
+            ),
+            TokenType.DARROW: lambda self, this, key: self.expression(
+                exp.JSONExtractScalar(this=this, expression=key)
+            ),
+        }
+
+        def _parse_function_call(self, *args: Any, **kwargs: Any) -> Optional[exp.Expression]:
+            """The call with its name as written in its meta (``_CALLED``), but for a CAST,
+            which is also what ``::`` is written as."""
+            name = self._curr.text.upper() if self._curr else ""
+            node = super()._parse_function_call(*args, **kwargs)
+            if node is not None and name != "CAST":
+                node.meta[_CALLED] = [*node.meta.get(_CALLED, ()), name]
+            return node
+
+        def _parse_unnest(self, with_alias: bool = True) -> Optional[exp.Unnest]:
+            """The ``n`` of ``unnest(a) WITH ORDINALITY AS u(x, n)`` stays among the alias's
+            columns, which sqlglot wrote without it after a LATERAL."""
+            unnest = super()._parse_unnest(with_alias)
+            if unnest is not None and isinstance(unnest.args.get("offset"), exp.Expression):
+                unnest.args["alias"].append("columns", unnest.args["offset"])
+                unnest.set("offset", True)
+            return unnest
+
+        def _parse_json_object_call(self) -> exp.Expression:
+            """``json_object(keys, values)``, a call as any other, or the SQL/JSON form
+            (``JSON_OBJECT('a': 1)``), as which sqlglot read the first one too."""
+            start = self._index
+            args = self._parse_function_args()
+            if self._curr and self._curr.token_type is TokenType.R_PAREN:
+                return self.expression(exp.Anonymous(this="JSON_OBJECT", expressions=args))
+            self._retreat(start)
+            return self._parse_json_object()
 
         def _parse_bitwise(self) -> Optional[exp.Expression]:
             """The network operators ``>>=`` / ``<<=``, at the level PostgreSQL gives an
-            operator of its own (with ``<<`` / ``>>``): above a comparison, below ``+``."""
+            operator of its own (with ``<<`` / ``>>``): above a comparison, below ``+``. The
+            minus of a JSON key is the key's: ``d -> -1 ->> 'a'`` is ``(d -> -1) ->> 'a'``,
+            which sqlglot read as ``d -> -(1 ->> 'a')``."""
+            if self._prev.token_type in _JSON_ARROWS and self._match(TokenType.DASH):
+                return self.expression(exp.Neg(this=self._parse_column_reference()))
             this = super()._parse_bitwise()
             while (
                 self._curr is not None
@@ -6276,6 +6439,7 @@ class _PostgresQueryDialect(Postgres):
                     "expression",
                     exp.Literal.string(f"{text[:start]}FUNCTION{text[start + len(word.text):]}"),
                 )
+                command.meta[_REWRITTEN] = True
             return command
 
         def _parse_block(self) -> exp.Block:
@@ -6374,10 +6538,14 @@ class _PostgresQueryDialect(Postgres):
             TokenType.UNICODE_STRING: STRING_PARSERS[TokenType.UNICODE_STRING],
         }
 
-    class Generator(Postgres.Generator):
+    class Generator(_KeptParameters, Postgres.Generator):
+        MULTI_ARG_DISTINCT = True  # string_agg(DISTINCT x, ',') as written, not a CASE
         TRANSFORMS = {
             **Postgres.Generator.TRANSFORMS,
-            exp.RegexpLike: _pg_regexp_like_sql,
+            exp.CurrentTime: lambda *_: "CURRENT_TIME",  # sqlglot's CURRENT_TIME() is refused
+            exp.JSONExtract: lambda self, e: self.binary(e, "->"),
+            exp.JSONExtractScalar: lambda self, e: self.binary(e, "->>"),
+            exp.Pow: lambda self, e: self.binary(e, "^"),  # POWER() is a call, read as one
             _InetContainsOrEquals: lambda self, e: self.binary(e, ">>="),
             _InetContainedByOrEquals: lambda self, e: self.binary(e, "<<="),
         }
@@ -6408,6 +6576,95 @@ class _PostgresQueryDialect(Postgres):
             if isinstance(written, str):
                 return self._replace_line_breaks(written)
             return super().unicodestring_sql(expression)
+
+
+_STRING_KINDS = (
+    TokenType.STRING, TokenType.NATIONAL_STRING, TokenType.RAW_STRING, TokenType.HEREDOC_STRING,
+    TokenType.BIT_STRING, TokenType.HEX_STRING,
+)
+_PSYCOPG_PARAMETER = re.compile(r"%(?:\(\w+\))?s\b")
+
+
+def _values_and_calls(sql: str, tree: exp.Expression) -> "Counter[str]":
+    """The literals and parameters of a PostgreSQL ``sql``, and the functions its parsed
+    ``tree`` calls. An interval's unit is part of its literal (``INTERVAL '1' day`` is written
+    ``INTERVAL '1 DAY'``)."""
+    found = Counter(
+        f"{name}()" for node in tree.walk() for name in node.meta.get(_CALLED, ())
+    )
+    tokens = _tokenized(sql, _PostgresQueryDialect)
+    for before, token, after in zip([None, *tokens], tokens, [*tokens[1:], None]):
+        kind, text = token.token_type, token.text
+        last = before.token_type if before is not None else None
+        if last is TokenType.COMMAND:
+            continue  # a command's text, kept as written
+        if kind in _STRING_KINDS:
+            if last is TokenType.INTERVAL:
+                unit = after.text.upper() if after is not None else ""
+                text = f"{text} {unit}" if unit in Postgres.VALID_INTERVAL_UNITS else text
+                text = text.upper()
+            found[f"'{text}'"] += 1
+        elif kind in _KEPT_KINDS:
+            found[sql[token.start : token.end + 1]] += 1
+        elif kind is TokenType.NUMBER and last is not TokenType.PARAMETER:
+            found[f"0.{text}" if last is TokenType.DOT else text] += 1
+        elif kind is TokenType.PLACEHOLDER:
+            found["?"] += 1
+        elif kind is TokenType.PARAMETER or (
+            kind is TokenType.COLON and after is not None and after.token_type is TokenType.VAR
+        ):
+            found[text + (after.text if after is not None else "")] += 1
+        elif kind is TokenType.MOD and (psycopg := _PSYCOPG_PARAMETER.match(sql, token.start)):
+            found[psycopg.group()] += 1
+    return found
+
+
+def _name_after_number(sql: str) -> bool:
+    """Whether a name follows a number of ``sql`` with nothing between them (``SELECT 1as x``):
+    PostgreSQL 14 reads the two, and later versions and Aurora DSQL refuse the text."""
+    return any(
+        token.token_type is TokenType.NUMBER
+        and _is_name_char(sql[token.end + 1 : token.end + 2])
+        for token in _tokenized(sql, _PostgresQueryDialect)
+    )
+
+
+def _rewrite_difference_warning(
+    sql: str, original: exp.Expression, written: str, converted: str
+) -> "Optional[QueryWarning]":
+    """The MANUAL note when a PostgreSQL statement does not keep its literals, parameters and
+    function calls as sqlglot writes it: ``original`` is ``sql`` as parsed, ``written`` that
+    tree's text before any rewrite, so nothing the converter changes on purpose is named.
+    ``converted`` is the text after them: a rewrite may write a lost one itself (an identity's
+    MINVALUE)."""
+
+    def read(text: str) -> "Counter[str]":
+        try:
+            return _values_and_calls(text, sqlglot.parse_one(text, read=_PostgresQueryDialect))
+        except sqlglot.errors.SqlglotError:
+            return _values_and_calls(text, original)
+
+    source, before = _values_and_calls(sql, original), read(written)
+    lost, gained = source - before, before - source
+    if lost or gained:
+        after = read(converted)
+        lost, gained = lost & (source - after), gained & (after - source)
+    if not lost and not gained:
+        return None
+    sentences = [
+        f"{', '.join(list(found)[:5])} {'is' if len(found) == 1 else 'are'} {what}."
+        for found, what in ((lost, "missing"), (gained, "new"))
+        if found
+    ]
+    return QueryWarning(
+        code=CODE_REWRITE_DIFFERENCE,
+        classification=Classification.MANUAL,
+        message=(
+            "The converter changed one part of this statement and had to write the rest again, "
+            f"and the result differs from yours: {' '.join(sentences)} Compare the two "
+            "statements, and correct the converted one before you use it."
+        ),
+    )
 
 
 def _statement_spans(tokens: "Sequence[Token]") -> "list[tuple[int, int]]":
@@ -7937,7 +8194,8 @@ class QueryConverter:
         notes each row-locking clause (``FOR SHARE`` / ``FOR NO KEY UPDATE`` written ``FOR
         UPDATE``), and renders the result in the ``postgres`` dialect (a PostgreSQL source's
         ``E'...'`` / ``U&'...'`` strings as written, also as an ESCAPE character and when
-        continued on the next line, see :class:`_PostgresQueryDialect`).
+        continued on the next line, see :class:`_PostgresQueryDialect`). A PostgreSQL
+        statement no rewrite changes is returned as ``sql``, not rendered.
         ``pretty`` renders
         the converted SQL multi-line and indented (sqlglot pretty-print) so a long
         statement is readable in the UI;
@@ -8051,6 +8309,11 @@ class QueryConverter:
             )
         warnings: list[QueryWarning] = []
         having_warnings: list[QueryWarning] = []
+        bound = sorted(
+            n.meta[_BOUND_AT] for n in tree.find_all(exp.Placeholder) if _BOUND_AT in n.meta
+        )
+        # A PostgreSQL statement before any rewrite, to tell whether one changes it.
+        original = tree.copy() if self._is_postgres else None
         # Both sources; before the time zone's rewrite reads which statements a transaction
         # holds. A statement after a new BEGIN is one place further on in the converted SQL.
         tree, chain_notes, chained = _rewrite_transaction_chains(tree)
@@ -8208,16 +8471,38 @@ class QueryConverter:
         warnings.extend(_bit_string_warnings(tree, is_postgres=self._is_postgres))
         if self._is_postgres:
             warnings.extend(w for w in self._routine_body_warnings(tree) if w not in warnings)
-        if self._is_postgres:
-            # A regexp_like() written as ~ / ~*: its operands and itself in parentheses where
-            # PostgreSQL would read the operator otherwise (a MySQL one's in the rewrite).
-            for node in list(tree.find_all(exp.RegexpLike)):
-                if node.meta.get(_REGEXP_CALL) and _pg_regexp_operator(node) is not None:
-                    parenthesize_regexp_match(node)
 
         try:
             # A PostgreSQL source's own dialect writes its escape strings as it wrote them.
-            write = read if self._is_postgres else _POSTGRES
+            write = read if self._is_postgres else _MySqlOutputDialect
+            if original is not None:
+                before, after = original.sql(dialect=write), tree.sql(dialect=write)
+                if (
+                    after == before
+                    and all(async_index)
+                    and not index_parts.removed
+                    and not index_rewrite.removed
+                    and not _name_after_number(sql)
+                    and not any(
+                        node.meta.get(_REWRITTEN) or _CHAIN in node.meta for node in original.walk()
+                    )
+                ):
+                    # Nothing to change for Aurora DSQL: the source's own text, never sqlglot's
+                    # rendering of it.
+                    return QueryConversionResult(
+                        original_sql=sql,
+                        converted_sql=sql,
+                        classification=_overall_classification(warnings),
+                        statement_kind=statement_kind,
+                        warnings=warnings,
+                    )
+                difference = _rewrite_difference_warning(parsed, original, before, after)
+                if difference is not None:
+                    warnings.append(difference)
+            if bound:
+                order_note = _parameter_order_warning(tree, bound, write)
+                if order_note is not None:
+                    warnings.append(order_note)
             # sqlglot pads a pretty TRUNCATE's table list with spaces ('TRUNCATE TABLE   t').
             pretty_ok = pretty and not isinstance(tree, exp.TruncateTable)
             converted_sql = tree.sql(dialect=write, pretty=pretty_ok)
@@ -8357,4 +8642,6 @@ __all__ = [
     "CODE_TEST_AS_WRITTEN",
     "CODE_INDEX_ASYNC",
     "CODE_INDEX_FORM",
+    "CODE_PARAMETER_ORDER",
+    "CODE_REWRITE_DIFFERENCE",
 ]

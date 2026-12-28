@@ -6,6 +6,7 @@ from __future__ import annotations
 import pytest
 
 from dsql_migrator.core.query_converter import QueryConverter
+from tests._rendered_query import rendered
 
 
 @pytest.mark.parametrize(
@@ -166,7 +167,8 @@ def test_a_postgresql_having_is_never_inlined() -> None:
         ("SELECT coalesce(region, 'n/a') AS Region, sum(amount) AS total FROM sales GROUP BY region "
          "HAVING region IS NOT NULL", "HAVING NOT region IS NULL"),
     ):
-        assert converter.convert(sql).converted_sql.endswith(tail), sql
+        assert converter.convert(sql).converted_sql == sql
+        assert rendered(sql).endswith(tail), sql
 
 
 @pytest.mark.parametrize(

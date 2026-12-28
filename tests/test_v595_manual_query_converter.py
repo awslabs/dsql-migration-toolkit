@@ -120,7 +120,8 @@ _FACTS = [
     (POSTGRES, "SELECT 1 WHERE 'a_b' LIKE 'a!_b' ESCAPE E'!'",
      "SELECT 1 WHERE 'a_b' LIKE 'a!_b' ESCAPE E'!'", AUTO, ["`ESCAPE`", "`E'...'`"]),
     (POSTGRES, "SELECT E'a\\n'\n'b'", "SELECT E'a\\n'\n'b'", AUTO, ["`'...'`"]),
-    (POSTGRES, "SELECT '2024-01-'\n'01'", "SELECT '2024-01-01'", AUTO,
+    # A statement something changes in is written again.
+    (POSTGRES, "ABORT; SELECT '2024-01-'\n'01'", "ROLLBACK; SELECT '2024-01-01'", AUTO,
      ["`'2024-01-'`", "`'01'`", "`'2024-01-01'`"]),
 ]
 

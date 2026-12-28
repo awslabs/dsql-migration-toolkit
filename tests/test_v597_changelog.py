@@ -539,7 +539,7 @@ def test_postgresql_source_sets_begins_and_bit_strings_are_review_needed() -> No
     for sql in ("BEGIN ISOLATION LEVEL READ COMMITTED",
                 "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED"):
         result = _convert(sql, SourceType.POSTGRES)
-        assert result.converted_sql == "BEGIN ISOLATION LEVEL READ COMMITTED", sql
+        assert result.converted_sql == sql
         assert result.classification is Classification.MANUAL, sql
         assert [w.code for w in result.warnings] == ["SESSION_SETTING"], sql
     pg_set = _convert("SET session_replication_role = replica", SourceType.POSTGRES)
@@ -549,10 +549,15 @@ def test_postgresql_source_sets_begins_and_bit_strings_are_review_needed() -> No
     bits = _convert("SELECT B'101'", SourceType.POSTGRES)
     assert bits.classification is Classification.MANUAL
     assert [w.code for w in bits.warnings] == ["BIT_STRING"]
-    # A continued N'' string is joined (it was a parse error), and so is a B'' one.
-    joined = _convert("SELECT N'a'\n'b'", SourceType.POSTGRES)
-    assert (joined.converted_sql, joined.classification) == ("SELECT N'ab'", Classification.AUTO)
-    assert _convert("SELECT B'10'\n'1'", SourceType.POSTGRES).converted_sql == "SELECT b'101'"
+    # A continued N'' string is joined (it was a parse error), and so is a B'' one, in a
+    # statement written again (an ABORT is).
+    joined = _convert("ABORT; SELECT N'a'\n'b'", SourceType.POSTGRES)
+    assert (joined.converted_sql, joined.classification) == (
+        "ROLLBACK; SELECT N'ab'", Classification.AUTO
+    )
+    assert _convert("ABORT; SELECT B'10'\n'1'", SourceType.POSTGRES).converted_sql == (
+        "ROLLBACK; SELECT b'101'"
+    )
     # PostgreSQL 16's 0x, 0o and underscore numbers: Review needed (v0.1.596 read 1_000 as 1
     # AS _000, Automatic).
     for sql in ("SELECT 0x1F", "SELECT 0o17", "SELECT 1_000"):

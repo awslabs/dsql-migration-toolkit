@@ -33,6 +33,7 @@ from sqlglot import exp
 from dsql_migrator.core.models import Classification, SourceType
 from dsql_migrator.core.mysql_view_sql import MYSQL_EXPRESSION_DIALECT
 from dsql_migrator.core.query_converter import CODE_SESSION_SETTING, QueryConverter
+from tests._rendered_query import rendered
 
 AUTO = Classification.AUTO
 
@@ -120,19 +121,21 @@ def test_a_view_regexp_like_keeps_its_operands() -> None:
 @pytest.mark.parametrize(
     ("sql", "written"),
     [
-        # FAILS WITHOUT THE FIX: s ~* '^' || 'a', the text 'truea'.
-        ("SELECT regexp_like(s, '^' || 'a', 'i') FROM b", "SELECT s ~* ('^' || 'a') FROM b"),
-        ("SELECT regexp_like(s, '^' || p) FROM b", "SELECT s ~ ('^' || p) FROM b"),
-        ("SELECT 'x' || regexp_like(s, 'a') FROM b", "SELECT 'x' || (s ~ 'a') FROM b"),
+        # FAILS WITHOUT THE FIX: s ~* '^' || 'a', the text 'truea'. The call is kept.
+        (
+            "SELECT regexp_like(s, '^' || 'a', 'i') FROM b",
+            "SELECT REGEXP_LIKE(s, '^' || 'a', 'i') FROM b",
+        ),
+        ("SELECT regexp_like(s, '^' || p) FROM b", "SELECT REGEXP_LIKE(s, '^' || p) FROM b"),
+        ("SELECT 'x' || regexp_like(s, 'a') FROM b", "SELECT 'x' || REGEXP_LIKE(s, 'a') FROM b"),
         # The source's own ~ is left as written: PostgreSQL reads it as the source does.
         ("SELECT s ~ '^' || 'a' FROM b", "SELECT s ~ '^' || 'a' FROM b"),
-        # A call kept as a call needs no parentheses.
         ("SELECT regexp_like(s, '^' || 'a', 'n') FROM b", "SELECT REGEXP_LIKE(s, '^' || 'a', 'n') FROM b"),
     ],
 )
 def test_a_postgresql_regexp_like_call_keeps_its_operands(sql: str, written: str) -> None:
     result = _convert(sql, source=SourceType.POSTGRES)
-    assert result.converted_sql == written
+    assert result.converted_sql == sql and rendered(sql) == written
     assert result.classification is AUTO
 
 

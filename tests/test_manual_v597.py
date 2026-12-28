@@ -467,17 +467,21 @@ _FACTS_9_1 = [
     (POSTGRES, "BEGIN ISOLATION LEVEL READ COMMITTED", "BEGIN ISOLATION LEVEL READ COMMITTED",
      MANUAL_GRADE, ["SESSION_SETTING"]),
     (POSTGRES, "SELECT set_config('work_mem', '64MB', false)",
-     "SELECT SET_CONFIG('work_mem', '64MB', FALSE)", MANUAL_GRADE, ["SESSION_SETTING"]),
+     "SELECT set_config('work_mem', '64MB', false)", MANUAL_GRADE, ["SESSION_SETTING"]),
     (POSTGRES, "BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN ISOLATION LEVEL REPEATABLE READ",
      AUTO, []),
     (POSTGRES, "SET search_path = app", "SET search_path = app", AUTO, []),
-    # Continued strings: N'', B'', X'' join; E'' / U&'' are copied, -- comment included.
-    (POSTGRES, "SELECT N'ab'\n'cd'", "SELECT N'abcd'", AUTO, []),
-    (POSTGRES, "SELECT B'101'\n'01'", "SELECT b'10101'", MANUAL_GRADE, ["BIT_STRING"]),
-    (POSTGRES, "SELECT X'1F'\n'2A'", "SELECT x'1F2A'", MANUAL_GRADE, ["BIT_STRING"]),
-    (POSTGRES, "SELECT E'a\\tb' -- c\n'c\\td'", "SELECT E'a\\tb' -- c\n'c\\td'", AUTO, []),
-    (POSTGRES, "SELECT U&'d\\0061t' -- c\n'\\0061'", "SELECT U&'d\\0061t' -- c\n'\\0061'", AUTO,
-     []),
+    # Continued strings in a statement written again (an ABORT is): N'', B'', X'' join; E'' /
+    # U&'' are copied, -- comment included.
+    (POSTGRES, "ABORT; SELECT N'ab'\n'cd'", "ROLLBACK; SELECT N'abcd'", AUTO, []),
+    (POSTGRES, "ABORT; SELECT B'101'\n'01'", "ROLLBACK; SELECT b'10101'", MANUAL_GRADE,
+     ["BIT_STRING"]),
+    (POSTGRES, "ABORT; SELECT X'1F'\n'2A'", "ROLLBACK; SELECT x'1F2A'", MANUAL_GRADE,
+     ["BIT_STRING"]),
+    (POSTGRES, "ABORT; SELECT E'a\\tb' -- c\n'c\\td'",
+     "ROLLBACK; SELECT E'a\\tb' -- c\n'c\\td'", AUTO, []),
+    (POSTGRES, "ABORT; SELECT U&'d\\0061t' -- c\n'\\0061'",
+     "ROLLBACK; SELECT U&'d\\0061t' -- c\n'\\0061'", AUTO, []),
 ]
 
 

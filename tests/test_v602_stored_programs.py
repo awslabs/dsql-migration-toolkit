@@ -503,7 +503,7 @@ def test_an_atomic_bodys_first_statement_gets_its_notes(head: str) -> None:
 @pytest.mark.parametrize(
     ("returned", "written", "code"),
     [
-        ("B'1'", "b'1'", "BIT_STRING"),
+        ("B'1'", "B'1'", "BIT_STRING"),
         ("(SELECT id FROM t FOR SHARE)", "(SELECT id FROM t FOR UPDATE)", "ROW_LOCK_REWRITTEN"),
     ],
 )

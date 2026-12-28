@@ -319,10 +319,10 @@ def test_the_refusals_bullet(language: str) -> None:
 
 def test_create_index_async_and_no_cycle_convert_as_written() -> None:
     result = _pg("CREATE INDEX ASYNC ix ON t (a)")
-    assert result.converted_sql == "CREATE INDEX ASYNC ix ON t(a)"
+    assert result.converted_sql == "CREATE INDEX ASYNC ix ON t (a)"
     assert result.classification is AUTO
     sequence = _pg("CREATE SEQUENCE s NO CYCLE CACHE 65536")
-    assert sequence.converted_sql == "CREATE SEQUENCE s CACHE 65536"
+    assert sequence.converted_sql == "CREATE SEQUENCE s NO CYCLE CACHE 65536"
     statistics = _pg("ALTER TABLE t ALTER COLUMN a SET STATISTICS 10")
     assert statistics.converted_sql is None and statistics.test_as_written is True
     assert statistics.classification is MANUAL

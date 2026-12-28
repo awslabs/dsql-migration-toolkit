@@ -36,6 +36,7 @@ from dsql_migrator.core.query_converter import (
     CODE_ROW_LOCK_REFUSED,
     QueryConverter,
 )
+from tests._rendered_query import rendered
 
 _LJ = "SELECT a.id FROM t a LEFT JOIN u b ON b.k = a.id"
 
@@ -304,27 +305,17 @@ def test_a_view_reports_a_match_type_it_cannot_keep(pattern, match_type, written
     assert phrase in note.message, note.message
 
 
-@pytest.mark.parametrize(
-    "flags, written",
-    [
-        # FAILS WITHOUT THE FIX: each written s ~ '^a', its flags dropped.
-        ("'i'", "s ~* '^a'"),
-        ("'ci'", "s ~* '^a'"),
-        ("'n'", "REGEXP_LIKE(s, '^a', 'n')"),
-        ("'in'", "REGEXP_LIKE(s, '^a', 'in')"),
-        ("t.f", "REGEXP_LIKE(s, '^a', t.f)"),
-        # As before: the last of c / i wins in PostgreSQL too ('ic' is case-sensitive).
-        ("'c'", "s ~ '^a'"),
-        ("'ic'", "s ~ '^a'"),
-        ("''", "s ~ '^a'"),
-    ],
-)
-def test_a_postgresql_regexp_like_keeps_its_flags(flags, written) -> None:
-    result = _convert(f"SELECT id FROM t WHERE regexp_like(s, '^a', {flags})", SourceType.POSTGRES)
-    assert result.converted_sql == f"SELECT id FROM t WHERE {written}"
+@pytest.mark.parametrize("flags", ["'i'", "'ci'", "'n'", "'in'", "t.f", "'c'", "'ic'", "''"])
+def test_a_postgresql_regexp_like_keeps_its_flags(flags) -> None:
+    # FAILS WITHOUT THE FIX: each written s ~ '^a', its flags dropped. The call is kept.
+    sql = f"SELECT id FROM t WHERE regexp_like(s, '^a', {flags})"
+    result = _convert(sql, SourceType.POSTGRES)
+    assert result.converted_sql == sql
+    assert rendered(sql) == f"SELECT id FROM t WHERE REGEXP_LIKE(s, '^a', {flags})"
     assert result.classification is Classification.AUTO, result.warnings
 
 
 def test_a_postgresql_regexp_like_without_flags_is_unchanged() -> None:
-    result = _convert("SELECT id FROM t WHERE regexp_like(s, '^a')", SourceType.POSTGRES)
-    assert result.converted_sql == "SELECT id FROM t WHERE s ~ '^a'"
+    sql = "SELECT id FROM t WHERE regexp_like(s, '^a')"
+    assert _convert(sql, SourceType.POSTGRES).converted_sql == sql
+    assert rendered(sql) == "SELECT id FROM t WHERE REGEXP_LIKE(s, '^a')"

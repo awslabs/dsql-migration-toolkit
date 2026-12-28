@@ -156,6 +156,8 @@ _WARNING_HEADERS: dict[str, str] = {
     "TEST_AS_WRITTEN": "Testable on the target as written",
     "INDEX_ASYNC": "Index written as CREATE INDEX ASYNC",
     "INDEX_FORM": "Index to review",
+    "PARAMETER_ORDER": "Parameters to bind in another order",
+    "REWRITE_DIFFERENCE": "Statement changed beyond the notes",
 }
 
 
@@ -932,7 +934,8 @@ def build_query_playground_screen(
                 except Exception:  # noqa: BLE001 - best-effort UI sync
                     pass
                 # Pretty-print the converted SQL (multi-line, indented) so a long
-                # statement is readable; formatting only, never semantics.
+                # statement is readable; formatting only, never semantics. A PostgreSQL
+                # statement with nothing to change keeps the user's own text.
                 state.set_result(
                     _query_converter().convert(sql, pretty=True), source_word=_engine_word()
                 )

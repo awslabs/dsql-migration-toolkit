@@ -59,25 +59,25 @@ def _note(result: QueryConversionResult) -> str:
 
 
 @pytest.mark.parametrize(
-    ("sql", "written"),
+    "sql",
     [
-        ("SET session_replication_role = replica", None),
-        ("SET session_replication_role TO 'replica'", "SET session_replication_role = 'replica'"),
-        ("SET SESSION session_replication_role = replica", None),
-        ("SET LOCAL session_replication_role = replica", None),
-        ("SET statement_timeout = 1000", None),
-        ("SET lock_timeout = '5s'", None),
-        ("SET LOCAL lock_timeout = '5s'", None),
-        ("SET work_mem = '64MB'", None),
-        ('SET "Work_Mem" = \'1MB\'', None),
-        ("SET client_min_messages = warning", None),
-        ("SET synchronous_commit = off", None),
-        ("SET temp_tablespaces TO ts1, ts2", None),
+        "SET session_replication_role = replica",
+        "SET session_replication_role TO 'replica'",
+        "SET SESSION session_replication_role = replica",
+        "SET LOCAL session_replication_role = replica",
+        "SET statement_timeout = 1000",
+        "SET lock_timeout = '5s'",
+        "SET LOCAL lock_timeout = '5s'",
+        "SET work_mem = '64MB'",
+        'SET "Work_Mem" = \'1MB\'',
+        "SET client_min_messages = warning",
+        "SET synchronous_commit = off",
+        "SET temp_tablespaces TO ts1, ts2",
     ],
 )
-def test_a_parameter_aurora_dsql_refuses_is_review_needed(sql: str, written: str) -> None:
+def test_a_parameter_aurora_dsql_refuses_is_review_needed(sql: str) -> None:
     result = _convert(sql)
-    assert result.converted_sql == (written or sql)
+    assert result.converted_sql == sql
     note = _note(result)
     assert "is left as written" in note and "(0A000)" in note
 
@@ -116,22 +116,21 @@ def test_an_unknown_dsql_parameter_is_review_needed() -> None:
 
 
 @pytest.mark.parametrize(
-    ("sql", "written", "advice"),
+    ("sql", "advice"),
     [
-        ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", None, "REPEATABLE READ and refuses"),
-        ("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", None, "FOR UPDATE to have them"),
-        ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", None, "every Aurora DSQL transaction"),
-        ("SET TRANSACTION READ ONLY", None, "only refuses writes"),
-        ("SET TRANSACTION READ WRITE", None, "only refuses writes"),
-        ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY", None, "only refuses writes"),
-        ("SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-         "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "FOR UPDATE to have them"),
-        ("SET LOCAL TRANSACTION READ ONLY", None, "only refuses writes"),
+        ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", "REPEATABLE READ and refuses"),
+        ("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "FOR UPDATE to have them"),
+        ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", "every Aurora DSQL transaction"),
+        ("SET TRANSACTION READ ONLY", "only refuses writes"),
+        ("SET TRANSACTION READ WRITE", "only refuses writes"),
+        ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY", "only refuses writes"),
+        ("SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE", "FOR UPDATE to have them"),
+        ("SET LOCAL TRANSACTION READ ONLY", "only refuses writes"),
     ],
 )
-def test_every_set_transaction_is_review_needed(sql: str, written: str, advice: str) -> None:
+def test_every_set_transaction_is_review_needed(sql: str, advice: str) -> None:
     result = _convert(sql)
-    assert result.converted_sql == (written or sql)
+    assert result.converted_sql == sql
     notes = _notes(result)
     assert all("refuses every SET TRANSACTION (0A000)" in note for note in notes)
     assert any(advice in note for note in notes)
@@ -166,22 +165,19 @@ def test_set_session_characteristics_aurora_dsql_refuses_is_review_needed(
 
 
 @pytest.mark.parametrize(
-    ("sql", "written", "advice"),
+    ("sql", "advice"),
     [
-        ("BEGIN ISOLATION LEVEL READ COMMITTED", None, "REPEATABLE READ and refuses"),
-        ("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED",
-         "BEGIN ISOLATION LEVEL READ COMMITTED", "REPEATABLE READ and refuses"),
-        ("BEGIN WORK ISOLATION LEVEL READ UNCOMMITTED",
-         "BEGIN ISOLATION LEVEL READ UNCOMMITTED", "REPEATABLE READ and refuses"),
-        ("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-         "BEGIN ISOLATION LEVEL SERIALIZABLE", "FOR UPDATE to have them"),
-        ("BEGIN DEFERRABLE", None, "SERIALIZABLE READ ONLY"),
-        ("BEGIN NOT DEFERRABLE", None, "SERIALIZABLE READ ONLY"),
+        ("BEGIN ISOLATION LEVEL READ COMMITTED", "REPEATABLE READ and refuses"),
+        ("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED", "REPEATABLE READ and refuses"),
+        ("BEGIN WORK ISOLATION LEVEL READ UNCOMMITTED", "REPEATABLE READ and refuses"),
+        ("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE", "FOR UPDATE to have them"),
+        ("BEGIN DEFERRABLE", "SERIALIZABLE READ ONLY"),
+        ("BEGIN NOT DEFERRABLE", "SERIALIZABLE READ ONLY"),
     ],
 )
-def test_a_begin_aurora_dsql_refuses_is_review_needed(sql: str, written: str, advice: str) -> None:
+def test_a_begin_aurora_dsql_refuses_is_review_needed(sql: str, advice: str) -> None:
     result = _convert(sql)
-    assert result.converted_sql == (written or sql)
+    assert result.converted_sql == sql
     note = _note(result)
     assert "is left as written, and fails on Aurora DSQL (0A000)" in note and advice in note
     assert "write BEGIN without" in note
