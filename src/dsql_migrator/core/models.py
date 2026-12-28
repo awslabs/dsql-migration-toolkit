@@ -1703,7 +1703,8 @@ class PrerequisiteCheckRequest(BaseModel):
     message_key_columns: dict[str, list[str]] = Field(default_factory=dict)
     # G147 (MySQL CDC): this migration's Full Load records CDC's start point and makes it
     # exact (Full load + CDC: its first run and every Re-run Full Load / Re-run all tables), so
-    # START_POINT_FENCE is graded; False (CDC only, which runs no Full Load) SKIPs it.
+    # START_POINT_FENCE is graded; False (CDC only, which runs no Full Load) SKIPs it, and the
+    # FOREIGN_KEY_TYPES rows of either engine then offer no load.
     # Defaults True so every existing caller keeps the graded row.
     records_start_point: bool = True
     # G17 (PostgreSQL, Full load + CDC after its Full Load, before CDC starts): selected

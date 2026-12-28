@@ -253,6 +253,10 @@ MySQL `AUTO_INCREMENT` 키, 또는 PostgreSQL `serial` 키나 identity 키에 �
 외래 키의 타입이 서로 맞지 않으면 사전 점검이 실패하고 적재가 시작되지 않습니다. Aurora DSQL에 외래 키가 필요
 없다면 타입을 바꾸는 대신 **Preserve foreign keys**를 끄세요. 이 설정은 모든 외래 키에 적용됩니다.
 
+**CDC only**에서는 사전 점검이 Aurora DSQL에 있는 타입을 확인하고, 경고만 합니다. 이때는 **Replace**를 쓰지
+마세요. 테이블의 행이 삭제되는데, CDC only에는 다시 적재할 Full Load 단계가 없습니다. 마이그레이션 유형을
+**Full load + CDC**로 바꾸고 **Drop & reload**로 테이블을 적재하세요.
+
 도구는 Full Load가 완전히 끝난 뒤, 그리고 cut over 때 한 번 더 각 identity를 적재된 id 다음으로 옮깁니다.
 그래서 cut over 후 애플리케이션의 첫 insert는 기존 id와 충돌하지
 않습니다([§3.4](03-full-load.md#34-다시-실행해도-안전한-병렬-배치-적재),
