@@ -6258,6 +6258,7 @@ def _end_aborted_table_loop(
     table_names: "Iterable[str]",
     exc: BaseException,
     *,
+    migrator: DataMigrator,
     retry: bool = False,
 ) -> None:
     """Settle a run whose table loop raised, and write its one terminal activity line.
@@ -6265,9 +6266,10 @@ def _end_aborted_table_loop(
     Nothing after the loop runs then (:func:`_finalize_run` included), so a table that was
     loading stayed "In progress" and nothing said why the run ended. Each table that was
     loading is FAILED with the reason; one that had not started stays PENDING, which the
-    screen explains and Retry unfinished tables loads. The caller re-raises ``exc``, except
-    for a worker process that died: its own text says neither what happened nor what to do,
-    so this raises :class:`FullLoadIncompleteError` instead.
+    screen explains and Retry unfinished tables loads. The views dropped for the reload are
+    re-created when all their tables loaded. The caller re-raises ``exc``, except for a worker
+    process that died or a view left out: its own text says neither what happened nor what to
+    do, so this raises :class:`FullLoadIncompleteError` instead.
     """
     names = set(table_names)
     chunks = [chunk for chunk in _job_chunks(handle) if chunk.chunk_id in names]
@@ -6287,6 +6289,8 @@ def _end_aborted_table_loop(
             ),
         )
         handle.update(lambda job, n=name: _fail_chunk(job, n))
+    loaded = {chunk.chunk_id for chunk in chunks if chunk.status == "DONE"}
+    missing_views = _recreate_dependent_views(migrator, not_loaded=names - loaded)
     # A killed process can take its "started" signal with it, so then a PENDING table proves
     # nothing about what was written.
     if not worker_died and all(chunk.status == "PENDING" for chunk in chunks):
@@ -6311,9 +6315,12 @@ def _end_aborted_table_loop(
         error_code=code,
         exc=exc,
     )
-    if worker_died:
+    if worker_died or missing_views:
         raise FullLoadIncompleteError(
-            f"Full Load incomplete: {_WORKER_DIED}. {_WORKER_DIED_REMEDY}."
+            aborted_load_message(
+                reason, _WORKER_DIED_REMEDY if worker_died else "Use Retry unfinished tables",
+                missing_views,
+            )
         ) from exc
 
 
@@ -6477,18 +6484,23 @@ def _predrop_dependent_views(migrator: DataMigrator) -> None:
             _LOGGER.warning("Dependent-view pre-drop pass failed", exc_info=True)
 
 
-def _recreate_dependent_views(migrator: DataMigrator) -> None:
+def _recreate_dependent_views(
+    migrator: DataMigrator, *, not_loaded: "Collection[str]" = ()
+) -> "list[str]":
     """Call the migrator's dependent-view recreate, if it supports one (else no-op).
 
     Best-effort post-pass: the tables/data are already loaded, so a failure here
     is logged and swallowed rather than failing an otherwise-successful run.
+    A run that ended early passes its tables ``not_loaded``; the views left missing are
+    returned.
     """
     hook = getattr(migrator, "recreate_dependent_views", None)
     if callable(hook):
         try:
-            hook()
+            return list((hook(not_loaded) if not_loaded else hook()) or ())
         except Exception:  # noqa: BLE001 - optional post-pass; never fail the run
             _LOGGER.warning("Dependent-view recreate pass failed", exc_info=True)
+    return []
 
 
 def _apply_foreign_keys(
@@ -6960,6 +6972,35 @@ def incomplete_load_message(
     )
 
 
+def aborted_load_message(reason: str, remedy: str, missing_views: "Sequence[str]") -> str:
+    """The ``FullLoadIncompleteError`` text of a run whose table loop raised. Within
+    :data:`_PERSISTED_ERROR_CAP`: as many view names as fit (the activity log has a line for
+    each), and the reason is cut before the remedy."""
+    advice = f". {remedy}."
+    if missing_views:
+        count = len(missing_views)
+        noun = "this view" if count == 1 else "these views"
+        room = _PERSISTED_ERROR_CAP - len("Full Load incomplete: ") - len(advice)
+        room -= min(len(reason), 100)
+        for shown in range(min(count, 10), 0, -1):
+            more = f" and {count - shown} more" if count > shown else ""
+            views = (
+                f" Then apply {noun} again in Schema Conversion: "
+                f"{', '.join(missing_views[:shown])}{more}."
+            )
+            if len(views) <= room:
+                break
+        else:
+            views = (
+                f" Then apply {count} view{'' if count == 1 else 's'} again in Schema "
+                "Conversion (the activity log names them)."
+            )
+        advice += views
+    head = f"Full Load incomplete: {reason}"
+    room = _PERSISTED_ERROR_CAP - len(advice)
+    return (head if len(head) <= room else head[: room - 3] + "...") + advice
+
+
 def index_pending_load_message(*, pending: int) -> str:
     """The ``FullLoadIncompleteError`` text of a run whose only gap is secondary indexes it
     could not submit (P4a): the data is complete, and the recovery submits them without a
@@ -7322,7 +7363,9 @@ def run_full_load(
             watermark=watermark, fresh_watermark=True, load_stats=load_stats,
         )
     except Exception as exc:  # noqa: BLE001 - settled and logged, then re-raised
-        _end_aborted_table_loop(handle, job_id, error_log, table_names, exc)
+        _end_aborted_table_loop(
+            handle, job_id, error_log, table_names, exc, migrator=migrator
+        )
         raise
     _recreate_dependent_views(migrator)
     # Foreign keys are NOT applied here any more -- they are an explicit operator action on
@@ -8082,7 +8125,8 @@ def run_full_load_retry(
         )
     except Exception as exc:  # noqa: BLE001 - as run_full_load
         _end_aborted_table_loop(
-            handle, job_id, error_log, [t.name for t in loop_tables], exc, retry=True
+            handle, job_id, error_log, [t.name for t in loop_tables], exc,
+            migrator=migrator, retry=True,
         )
         raise
     if index_only:
@@ -10406,45 +10450,65 @@ class BatchedTableMigrator:
             except Exception:  # noqa: BLE001 - best-effort; a real block surfaces on the table DROP
                 _LOGGER.warning("Could not pre-drop dependent view", exc_info=True)
 
-    def recreate_dependent_views(self) -> None:
-        """Recreate the views dropped by :meth:`predrop_dependent_views`.
+    def recreate_dependent_views(self, not_loaded: "Collection[str]" = ()) -> "list[str]":
+        """Recreate the views dropped by :meth:`predrop_dependent_views`, and return the ones
+        left missing.
 
         Run-level post-pass: after the replace tables are reloaded, recreate the
         dependent views so the user's views survive a clean reload (they were only
         dropped to clear the table-DROP dependency). Uses the same idempotent
         DROP-then-CREATE as a table recreate (``recreate_table`` with no schema
-        DDLs), so a re-run converges. No-op on an append run.
+        DDLs), so a re-run converges. No-op on an append run. A view that reads one of
+        ``not_loaded``, the tables of a run that ended early, is left out.
         """
         ddls = self._dependent_view_ddls_for_replace()
         if not ddls:
-            return
-        from dsql_migrator.core.schema_applier import parse_create_object, recreate_table
+            return []
+        from dsql_migrator.core.schema_applier import recreate_table
 
+        waiting = set(
+            _views_referencing(
+                self._inputs.dependent_view_ddls,
+                frozenset(not_loaded),
+                known_tables=list(self._inputs.table_conversions or ()),
+            )
+        )
         connect = self._view_connection_factory()
+        missing: list[str] = []
+
+        def _log_missing(view_ddl: str, why: str) -> None:
+            name = next(iter(view_names([view_ddl])), "a dependent view")
+            missing.append(name)
+            # Said only in the server log before: the run reported success with the
+            # view missing from the target.
+            log_activity(
+                ActivityCategory.FULL_LOAD,
+                "view not re-created after reload",
+                status=ActivityStatus.FAILURE,
+                target=name,
+                detail=f"dropped so its tables could be reloaded, but {why}",
+            )
+
         for view_ddl in ddls:  # each after the views it reads
+            if view_ddl in waiting:
+                _log_missing(
+                    view_ddl,
+                    "the run ended before they all loaded: it is missing on the target. "
+                    "After they load, apply it again from Schema Conversion.",
+                )
+                continue
             try:
                 # DROP VIEW IF EXISTS + CREATE VIEW (no schema DDLs -- the view's
                 # schema was already ensured when its tables were recreated).
                 recreate_table([], view_ddl, connection_factory=connect)
             except Exception as exc:  # noqa: BLE001 - the tables/data are already loaded
                 _LOGGER.warning("Could not recreate dependent view", exc_info=True)
-                try:
-                    name = parse_create_object(view_ddl)[0]
-                except Exception:  # noqa: BLE001 - name it generically
-                    name = "a dependent view"
-                # Said only in the server log before: the run reported success with the
-                # view missing from the target.
-                log_activity(
-                    ActivityCategory.FULL_LOAD,
-                    "view not re-created after reload",
-                    status=ActivityStatus.FAILURE,
-                    target=name,
-                    detail=(
-                        f"dropped so its tables could be reloaded, but its CREATE failed "
-                        f"({type(exc).__name__}): it is missing on the target. Apply it "
-                        "again from Schema Conversion."
-                    ),
+                _log_missing(
+                    view_ddl,
+                    f"its CREATE failed ({type(exc).__name__}): it is missing on the "
+                    "target. Apply it again from Schema Conversion.",
                 )
+        return missing
 
     def apply_foreign_keys(
         self,

@@ -12,6 +12,8 @@
   do, not only a batch count.
 * A load worker process that dies leaves no table "In progress" and an activity line that
   says what happened, on a run and on a retry.
+* A run that ends early re-creates the views it dropped for the reload when all their tables
+  loaded, and its message names the others.
 * A range that re-reads the shared PostgreSQL snapshot after a lost source connection counts
   each row it loaded once.
 
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures.process import BrokenProcessPool
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -601,3 +604,104 @@ def test_a_loop_that_ends_before_any_table_says_nothing_was_written(
                       f"{'reloaded' if retry else 'loaded'}, so no rows were written: "
                       "cannot drop it")
     assert rig.error == "RuntimeError: cannot drop it"
+
+
+_VIEWS = {
+    "app.v_docs": 'CREATE VIEW "app"."v_docs" AS SELECT d.id FROM "docs" d',
+    "app.v_plain": 'CREATE VIEW "app"."v_plain" AS SELECT p.id FROM "plain" p',
+    "app.v_top": 'CREATE VIEW "app"."v_top" AS SELECT v.id FROM "app"."v_plain" v',
+}
+
+
+def _aborted_reload(monkeypatch, *, exc, retry=False, create=lambda ddl: None, views=_VIEWS):
+    """A Drop & reload of docs and plain whose table loop raises ``exc`` once docs loaded:
+    ``(rig, dropped, created)``."""
+    rig = _Rig(excluded={}, overlay={}, replace={"docs", "plain"})
+    rig.migrator.bind_run_inputs(replace(rig.inputs, dependent_view_ddls=views))
+    rig.inputs = rig.migrator._inputs
+    dropped, created = [], []
+    monkeypatch.setattr("dsql_migrator.core.schema_applier.drop_object",
+                        lambda ddl, **_k: dropped.append(ddl))
+
+    def _recreate(_schema, ddl, **_k):
+        create(ddl)
+        created.append(ddl)
+
+    monkeypatch.setattr("dsql_migrator.core.schema_applier.recreate_table", _recreate)
+    monkeypatch.setattr(engine, "_log_full_load_triggers", lambda *_a: None)
+
+    def _loop(handle, *_a, **_k):
+        def _docs_done(job):
+            next(c for c in job.chunks if c.chunk_id == "docs").status = "DONE"
+
+        handle.update(_docs_done)
+        raise exc
+
+    monkeypatch.setattr(engine, "_migrate_tables_in_parallel", _loop)
+    prior = [ChunkState(chunk_id=t.name, status="FAILED") for t in (DOCS, PLAIN)] if retry else None
+    assert rig.run(retry_prior=prior) == {"docs": "DONE", "plain": "PENDING"}
+    return rig, dropped, created
+
+
+def _missing_views(got) -> list:
+    return [e[2] for e in got if e[0] == "view not re-created after reload"]
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_a_run_that_ends_early_restores_the_views_of_its_loaded_tables(
+    monkeypatch, events, retry  # noqa: F811
+) -> None:
+    # FAILS WITHOUT THE FIX: all three stayed dropped, and nothing said so.
+    rig, dropped, created = _aborted_reload(
+        monkeypatch, exc=RuntimeError("cannot go on"), retry=retry)
+    assert set(dropped) == set(_VIEWS.values())
+    assert created == [_VIEWS["app.v_docs"]]
+    assert _missing_views(events) == ["app.v_plain", "app.v_top"]
+    assert len(_terminal(events)) == 1
+    assert rig.error == (
+        "FullLoadIncompleteError: Full Load incomplete: RuntimeError: cannot go on. Use Retry "
+        "unfinished tables. Then apply these views again in Schema Conversion: app.v_plain, "
+        "app.v_top."
+    )
+
+
+def test_a_killed_worker_names_the_views_left_out(monkeypatch, events) -> None:  # noqa: F811
+    views = {"app.v_plain": _VIEWS["app.v_plain"]}
+    rig, _dropped, created = _aborted_reload(monkeypatch, exc=_DEAD, views=views)
+    assert created == []
+    assert "then use Retry unfinished tables. Then apply this view again in Schema Conversion: " \
+        "app.v_plain." in rig.error
+    assert not rig.error.endswith("...")
+
+
+def test_a_view_whose_create_fails_is_named_too(monkeypatch, events) -> None:  # noqa: F811
+    def _fail(ddl):
+        raise RuntimeError("no connection")
+
+    rig, _dropped, _created = _aborted_reload(
+        monkeypatch, exc=RuntimeError("cannot go on"), create=_fail)
+    assert set(_missing_views(events)) == set(_VIEWS)
+    assert "app.v_docs" in rig.error
+
+
+def test_a_run_whose_views_are_all_back_keeps_its_own_error(monkeypatch, events) -> None:  # noqa: F811
+    rig, _dropped, created = _aborted_reload(
+        monkeypatch, exc=RuntimeError("cannot go on"), views={"app.v_docs": _VIEWS["app.v_docs"]})
+    assert created == [_VIEWS["app.v_docs"]]
+    assert rig.error == "RuntimeError: cannot go on"
+
+
+@pytest.mark.parametrize("reason,remedy", [
+    ("x" * 400, "Use Retry unfinished tables"), (engine._WORKER_DIED, engine._WORKER_DIED_REMEDY),
+    ("RuntimeError", "Use Retry unfinished tables"),
+])
+@pytest.mark.parametrize("count", [1, 2, 9, 250])
+@pytest.mark.parametrize("width", [8, 120])
+def test_the_message_keeps_the_advice_within_the_saved_length(reason, remedy, count, width) -> None:
+    views = [f"app.{i:0{width}d}" for i in range(count)]
+    text = engine.aborted_load_message(reason, remedy, views)
+    assert len(text) <= engine._PERSISTED_ERROR_CAP
+    assert f". {remedy}. Then apply " in text and "again in Schema Conversion" in text
+    named = sum(view in text for view in views)
+    assert named == count or f" and {count - named} more." in text or (
+        named == 0 and f"apply {count} view" in text)
