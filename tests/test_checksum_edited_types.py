@@ -301,6 +301,51 @@ def test_postgres_json_text_edited_to_jsonb_is_compared_as_jsonb(source_type: st
     assert _edited(source_type, "jsonb", True) == (expected, expected)
 
 
+def _with_era(value: str, clock: str) -> str:
+    return (
+        f"CASE WHEN isfinite({value}) THEN to_char({clock}, 'YYYY-MM-DD HH24:MI:SS.US BC') "
+        f"ELSE {value}::text END"
+    )
+
+
+@pytest.mark.parametrize(
+    ("target_type", "expected"),
+    [
+        ("timestamp", _with_era('CAST("c" AS timestamp)', 'CAST("c" AS timestamp)')),
+        ("timestamp(3) without time zone",
+         _with_era('CAST("c" AS timestamp)', 'CAST("c" AS timestamp)')),
+        ("timestamptz", _with_era(
+            'CAST("c" AS timestamptz)', "CAST(\"c\" AS timestamptz) AT TIME ZONE 'UTC'")),
+        ("time", "to_char(CAST(\"c\" AS time), 'HH24:MI:SS.US')"),
+        ("timetz", "(CAST(\"c\" AS timetz) AT TIME ZONE 'UTC')::text"),
+        ("bytea", "encode(CAST(\"c\" AS bytea), 'hex')"),
+        ("date", 'CAST("c" AS date)::text'),
+        ("interval", 'CAST("c" AS interval)::text'),
+        ("integer", 'CAST("c" AS int)::text'),
+        ("bigint", 'CAST("c" AS bigint)::text'),
+        ("smallint", 'CAST("c" AS smallint)::text'),
+        ("double precision", 'to_jsonb(CAST("c" AS double precision))::text'),
+        ("real", 'to_jsonb(CAST("c" AS real))::text'),
+        ("inet", 'CAST("c" AS inet)::text'),
+    ],
+)
+@pytest.mark.parametrize("source_type", ["text", "character varying(64)", "character(40)"])
+def test_postgres_text_edited_to_another_type_is_compared_as_that_type(
+    source_type: str, target_type: str, expected: str
+) -> None:
+    """One expression runs on both ends, and the source's is text: to_char, isfinite and
+    encode do not take text (42883), and '2024/01/02' or '007' is not the text of the value
+    that Aurora DSQL stored."""
+    assert _edited(source_type, target_type, True) == (expected, expected)
+    assert _edited("app.label", target_type, True, base_type=source_type) == (expected, expected)
+
+
+@pytest.mark.parametrize("target_type", ["text", "varchar(20)", "char(5)", "json"])
+def test_postgres_text_kept_as_text_is_not_cast(target_type: str) -> None:
+    expected = None if target_type == "json" else _TEXT
+    assert _edited("text", target_type, True) == (expected, expected)
+
+
 @pytest.mark.parametrize("source_type", ["longtext", "text", "varchar(4000)"])
 def test_mysql_text_edited_to_jsonb_is_left_out_and_named(source_type: str) -> None:
     column = ColumnDef(name="c", mysql_type=source_type, target_type="jsonb")
@@ -355,7 +400,7 @@ def test_the_zero_year_is_compared_as_the_number_the_target_stores(target_type: 
 
 
 # ---------------------------------------------------------------------------
-# A source value that jsonb refuses
+# A source value that the new type refuses
 # ---------------------------------------------------------------------------
 
 
@@ -370,12 +415,16 @@ class _DriverError(Exception):
     [
         ("22P02", "jsonb", ValidationMode.CHECKSUM, True),
         ("22P05", "jsonb", ValidationMode.CHECKSUM, True),
+        ("22007", "timestamp", ValidationMode.CHECKSUM, True),
+        ("22008", "timestamptz", ValidationMode.CHECKSUM, True),
+        ("22003", "integer", ValidationMode.CHECKSUM, True),
         ("22P02", "text", ValidationMode.CHECKSUM, False),
+        ("22007", "text", ValidationMode.CHECKSUM, False),
         ("42501", "jsonb", ValidationMode.CHECKSUM, False),
         ("22P02", "jsonb", ValidationMode.ROW_COUNT, False),
     ],
 )
-def test_a_source_value_that_is_not_json_leaves_the_table_unverified_with_a_next_step(
+def test_a_source_value_the_new_type_refuses_leaves_the_table_unverified_with_a_next_step(
     monkeypatch, sqlstate: str, target_type: str, mode: ValidationMode, named: bool
 ) -> None:
     from dsql_migrator.core.source_dialect import dialect_for
@@ -404,7 +453,7 @@ def test_a_source_value_that_is_not_json_leaves_the_table_unverified_with_a_next
     )
     assert item.matched is False and "invalid input syntax for type json" in item.error
     assert "secret" not in item.error
-    assert ("Column(s) doc are jsonb on Aurora DSQL" in item.error) is named
+    assert (f"Column(s) doc are {target_type} on Aurora DSQL" in item.error) is named
     assert ("choose Re-check" in item.error) is named
 
 

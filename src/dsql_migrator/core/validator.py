@@ -176,6 +176,7 @@ from dsql_migrator.core.validation_sql import (  # noqa: F401
     integer_pk_column,
     pk_paging_columns,
     stale_numeric_render_scales,
+    text_read_as,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -288,24 +289,26 @@ KEYLESS_TABLE_LIMIT_HINT = (
     "Objects to validate."
 )
 
-# invalid_text_representation, and untranslatable_character (a \u0000 escape, which json takes
-# and jsonb does not): what the CHECKSUM's cast to jsonb raises for a source value.
-_NOT_JSONB_SQLSTATES = frozenset({"22P02", "22P05"})
 
-
-def _not_jsonb_hint(exc: BaseException, table: TableDef) -> Optional[str]:
-    """What to do when a PostgreSQL source's text column, edited to jsonb, holds a value jsonb
-    refuses: the CHECKSUM reads it as jsonb, so the statement fails for the whole table.
-    ``None`` for any other error."""
-    names = [c.name for c in table.columns if _checksum_kind(c, True) == "text_json"]
+def _unreadable_text_hint(exc: BaseException, table: TableDef) -> Optional[str]:
+    """What to do when a PostgreSQL source's text column, edited to another type, holds a value
+    that type refuses: the CHECKSUM reads it as that type, so the statement fails for the whole
+    table. ``None`` for any other error."""
+    names: dict[str, list[str]] = {}
+    for column in table.columns:
+        read_as = "jsonb" if _checksum_kind(column, True) == "text_json" else text_read_as(column)
+        if read_as is not None:
+            names.setdefault(read_as, []).append(column.name)
+    # Class 22, data exception: what a cast raises for a value it cannot read.
     if not names or not any(
-        getattr(candidate, "sqlstate", None) in _NOT_JSONB_SQLSTATES
+        str(getattr(candidate, "sqlstate", None) or "").startswith("22")
         for candidate in error_candidates(exc)
     ):
         return None
+    edited = "; ".join(f"{', '.join(columns)} are {kind}" for kind, columns in names.items())
     return (
-        f"Column(s) {', '.join(names)} are jsonb on Aurora DSQL, and a source value there is "
-        "not a document that jsonb accepts, so CHECKSUM cannot compare this table. Full Load "
+        f"Column(s) {edited} on Aurora DSQL, and a source value there is "
+        "not one that the type accepts, so CHECKSUM cannot compare this table. Full Load "
         "and CDC leave such a row out. Correct the value on the source, reload the table if "
         "the row is still missing, then choose Re-check."
     )
@@ -2714,7 +2717,7 @@ class Validator:
                 # the 300 s limit will stop it again; say how to get it compared.
                 error = f"{error} — {KEYLESS_TABLE_LIMIT_HINT}"
             elif mode is ValidationMode.CHECKSUM and _source_is_postgres(source_dialect):
-                hint = _not_jsonb_hint(exc, table)
+                hint = _unreadable_text_hint(exc, table)
                 if hint is not None:
                     error = f"{error} — {hint}"
             return TableValidationResult(

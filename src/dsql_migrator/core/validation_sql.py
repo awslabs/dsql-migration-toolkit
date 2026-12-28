@@ -196,6 +196,14 @@ _TEXT_SOURCE_TYPES = frozenset({
     "tinytext", "mediumtext", "longtext",
 })
 
+# The applied types a PostgreSQL character column is read as before it is rendered
+# (text_read_as). uuid, jsonb and numeric have a rendering of their own.
+_PG_TEXT_READ_AS = frozenset({
+    "bytea", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
+    "smallint", "int", "integer", "bigint", "real", "double precision",
+    "inet", "cidr", "macaddr", "macaddr8",
+})
+
 # PostgreSQL types whose 0 / 1 a boolean target stores as false / true, each with a cast to
 # integer, as boolean itself has.
 _PG_FLAG_TYPES = frozenset({
@@ -377,6 +385,7 @@ def _edited_target_kind(column: "ColumnDef", source_is_postgres: bool) -> Option
     * a character (or PostgreSQL json) column to jsonb: PostgreSQL re-serializes the document
       on both ends. MySQL has no such form, so there it is left out.
     * a character column to uuid: without case, dashes and braces, which uuid drops.
+    * a PostgreSQL character column to most other types: see :func:`text_read_as`.
     * a BIT or a PostgreSQL number to boolean: 0 / 1 against false / true.
     """
     applied = _type_base(column.target_type)
@@ -399,6 +408,21 @@ def _edited_target_kind(column: "ColumnDef", source_is_postgres: bool) -> Option
             return "flag" if source in _PG_FLAG_TYPES else None
         if source == "bit":
             return "boolean"
+    return None
+
+
+def text_read_as(column: "ColumnDef") -> Optional[str]:
+    """The type a PostgreSQL source's character column was edited to, when the CHECKSUM reads
+    the text as that type, or ``None``.
+
+    Full Load and the CDC sink send the text untyped, so Aurora DSQL parses it. One expression
+    renders both ends, and the source's is still text: ``to_char`` and ``encode`` do not take
+    text (42883), and '2024/01/02' or '007' is not how the stored value prints. The cast parses
+    it the same way, and is the identity on the target. A value the type refuses fails the
+    statement; Aurora DSQL refused that row too."""
+    applied = _type_base(column.target_type)
+    if applied in _PG_TEXT_READ_AS and _source_base(column, True) in _TEXT_SOURCE_TYPES:
+        return applied
     return None
 
 
@@ -731,8 +755,11 @@ def _pg_checksum_expr(
     bare numeric and NOT for a MySQL paren-less type such as ``bigint unsigned`` (see
     :func:`_numeric_render_scale`).
     """
-    ident = sql.Identifier(column.name)
+    ident: "sql.Composable" = sql.Identifier(column.name)
     kind = _checksum_kind(column, source_is_postgres)
+    read_as = text_read_as(column) if source_is_postgres else None
+    if read_as is not None:
+        ident = sql.SQL("CAST({col} AS {kind})").format(col=ident, kind=sql.SQL(read_as))
     if kind == "binary":
         return sql.SQL("encode({col}, 'hex')").format(col=ident)
     if kind == "array_json":
