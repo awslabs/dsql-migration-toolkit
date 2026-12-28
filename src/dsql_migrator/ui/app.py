@@ -199,6 +199,9 @@ OVERLAY_LEDGER: object | None = None
 # never pruned. Pruning runs once at startup.
 _KEEP_DONE_JOBS = 100
 _KEEP_SESSIONS = 200
+# How long a browser may stay away and still come back to its session. Every page load
+# renews the cookie, so this bounds the gap between two visits, not the migration.
+_SESSION_COOKIE_MAX_AGE = 90 * 24 * 3600
 
 
 def _state_bucket_refusals() -> tuple[str | None, str | None]:
@@ -1723,6 +1726,9 @@ def main() -> None:
         # same session (workflow progress, verified connections, results) instead
         # of starting over.
         session_id = app.storage.browser["id"]
+        # The cookie is sent only when the session changed, so a repeat visit never renewed
+        # it. Before the wait: once the shell is sent, this storage is read-only.
+        app.storage.browser["id"] = session_id
         await build_when_connected(
             client, lambda: build_page(config, session_id, connect_defaults)
         )
@@ -1735,6 +1741,8 @@ def main() -> None:
         reload=False,
         show=False,
         storage_secret=storage_secret,
+        # The default is 14 days, shorter than a CDC migration waiting for its cut over.
+        session_middleware_kwargs={"max_age": _SESSION_COOKIE_MAX_AGE},
         # Behind an ALB on Fargate the UI WebSocket can briefly drop (load-balancer
         # connection recycling, brief network blips). NiceGUI's default 3s
         # reconnect window is too short to ride those out, so the page would give

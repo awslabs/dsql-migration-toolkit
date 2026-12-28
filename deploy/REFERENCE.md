@@ -1103,7 +1103,10 @@ Full background on the tuning knobs: manual
   (a redeploy), not just an in-task restart. Combined with the stable cookie secret
   above, a reconnecting browser resumes its workbench instead of re-running Step 1
   (Evaluation). Non-secret only (Property 7) — the source DB password is re-entered
-  on the Connect screen.
+  on the Connect screen. The browser keeps its session for 90 days, and each page load
+  starts the 90 days again. After a longer gap, or in another browser, the tool starts a
+  new session; the target data and a deployed cdc-stack are not affected, and the new
+  session can attach that stack in Data Migration.
 - **Managed bucket ownership**: the app keeps the CDC plugin files and the cdc-stack
   template it stages and, on ECS Fargate, the job and session state and the record of the
   DEFAULTs that column exclusions drop in a bucket it creates itself, one per account and
