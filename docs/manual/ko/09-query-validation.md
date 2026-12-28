@@ -69,6 +69,7 @@ Aurora DSQL에 맞게 고쳐 씁니다.
 | Evaluation 실행 후: 문자열 컬럼의 `CAST(s AS SIGNED)`, `CAST(s AS DECIMAL(10,2))` | MySQL처럼 문자열 앞부분의 숫자를 읽는 식이 됩니다. `'12abc'`는 12, `'abc'`는 0입니다. | 없음. `ENUM`이나 `SET` 컬럼의 캐스트는 검토 대상입니다. |
 | `CAST(x AS DECIMAL)` | `CAST(x AS DECIMAL(10,0))`. MySQL(`DECIMAL(10,0)`)처럼 정수로 반올림합니다. Evaluation 실행 후에는 `BIGINT` 컬럼처럼 이미 정수인 값은 `CAST(x AS DECIMAL)`로 그대로 둡니다. | 10자리를 넘는 값이 있는지 확인하세요. 그런 값에 MySQL은 9999999999를 반환합니다. Aurora DSQL에서 `DECIMAL(10,0)`이면 문장이 실패하고(`22003`), `DECIMAL`이면 모든 자릿수를 반환합니다. |
 | Evaluation 실행 후: `BLOB`, `BINARY`, `VARBINARY` 컬럼에 쓴 `LEFT`, `RIGHT`, `REPLACE`, `REGEXP` 같은 문자열 함수나 패턴 비교 | 검토 대상입니다. Aurora DSQL의 이 함수는 문자열만 받습니다(`42883`). | 앞의 n바이트가 필요하면 `SUBSTRING(x FROM 1 FOR n)`으로 쓰세요. 바이트가 문자열이면 먼저 `CONVERT_FROM(x, 'UTF8')`로 디코딩하세요. |
+| Evaluation 실행 후: `BLOB`, `BINARY`, `VARBINARY` 컬럼의 `MIN`이나 `MAX`, 또는 이런 컬럼을 숫자로 쓴 식(`SUM(b)`, `b + 1`, `CAST(b AS SIGNED)`) | 검토 대상입니다. Aurora DSQL이 거부합니다(`42883`, `42846`). | `MAX(b)`는 `MAX(ENCODE(b, 'hex'))`로 쓰세요. 바이트가 숫자를 적은 문자열이면 `CAST(CONVERT_FROM(b, 'UTF8') AS NUMERIC)`으로 쓰세요. |
 | Evaluation 실행 후: `BLOB`, `BINARY`, `VARBINARY` 컬럼을 문자열로 잇는 `CONCAT`이나 `GROUP_CONCAT` | `CONVERT_FROM`으로 바이트를 UTF-8 문자열로 디코딩하고, 검토 대상으로 표시합니다. | 컬럼에 문자열만 들어 있는지 확인하세요. 다른 바이트가 있으면 문장이 실패합니다. |
 | Evaluation 실행 후: 날짜 컬럼에 쓰는 `'0000-00-00'`이나 달력에 없는 날짜 | 검토 대상입니다. Aurora DSQL이 거부합니다(`22008`). | `NULL`이나 실제 날짜를 쓰세요. [MySQL의 0 날짜와 잘못된 날짜](06-limitations.md#mysql의-0-날짜와-잘못된-날짜)를 참고하세요. |
 | `MATCH ... AGAINST` | 검토 대상입니다. Aurora DSQL에는 전문 검색이 없습니다. | 검색을 데이터베이스 밖으로 옮기세요. 예를 들어 Amazon OpenSearch Service를 쓸 수 있습니다. |

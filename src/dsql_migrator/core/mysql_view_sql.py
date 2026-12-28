@@ -1076,6 +1076,8 @@ _NO_BYTES_CALLS = (
 _CHAINED = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)
 # The equality operators, which sqlglot reads left to right as MySQL does ((a = b) = c).
 _EQUALITIES = (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.NullSafeNEQ)
+# What compares a value with others.
+_COMPARED = (*_IS_COMPARISONS, exp.NullSafeNEQ, exp.In, exp.Between, exp.Nullif, exp.Case)
 # MySQL's window functions that return a row's value of their argument.
 _VALUE_WINDOW_FUNCTIONS = (exp.Lag, exp.Lead, exp.FirstValue, exp.LastValue, exp.NthValue)
 # The nodes whose value has their argument's scale, and carries its quotient: -x, SUM, MIN /
@@ -1376,6 +1378,28 @@ def _bytes_call_note(calls: "Sequence[str]") -> str:
         "value). Aurora DSQL has the function for text only, so the statement fails there (42883). For the "
         "first n bytes, write SUBSTRING(x FROM 1 FOR n). If the bytes are text, decode them first: "
         "CONVERT_FROM(x, 'UTF8'). Otherwise, do this step in the application."
+    )
+
+
+def _bytes_extreme_note(calls: "Sequence[str]") -> str:
+    """The note on ``calls`` of MIN or MAX over bytes."""
+    extreme = calls[0].partition("(")[0]
+    return (
+        f"{_listed(calls)} {'reads' if len(calls) == 1 else 'read'} bytes (a BLOB, BINARY or VARBINARY "
+        "value). Aurora DSQL has no MIN or MAX of bytes, so the statement fails there (42883). Write "
+        f"{extreme}(ENCODE(x, 'hex')) for {extreme}(x): it returns the hex text, which sorts as the bytes do."
+    )
+
+
+def _bytes_as_number_note(names: "Sequence[str]") -> str:
+    """The note on the bytes (``names``) MySQL reads as numbers."""
+    one = len(names) == 1
+    return (
+        f"{_listed(names)} {'holds' if one else 'hold'} bytes (a BLOB, BINARY or VARBINARY value), and MySQL "
+        f"reads {'them' if one else 'each'} as a number here: '12abc' is 12. Aurora DSQL reads no number from "
+        "bytes, so the statement fails there (42883, 42846 for a CAST, or 42804 for a value stored in a number "
+        "column). If the bytes are the text of a number, decode them first: "
+        f"CAST(CONVERT_FROM({names[0]}, 'UTF8') AS NUMERIC)."
     )
 
 
@@ -3297,7 +3321,8 @@ def _rewrite_mysql_calls(
     a number elsewhere (compared with one, in arithmetic, SUM, stored in a number column); a
     zero date an INSERT stores; a column of a table with none in the GROUP BY, outside an
     aggregate; a column beside an aggregate with no GROUP BY; a SELECT DISTINCT's ORDER BY item
-    it does not select; LEFT, RIGHT, REPLACE ... of bytes.
+    it does not select; LEFT, RIGHT, REPLACE ... of bytes, their MIN / MAX, and bytes read as a
+    number.
     The statistics are read right by :class:`_MySqlViewDialect` (VAR_SAMP, STDDEV ...)."""
     untranslated: list[str] = []
     issues: list[str] = []
@@ -4498,6 +4523,64 @@ def _rewrite_mysql_calls(
         query = query.unnest() if query is not None else None
         single = isinstance(query, exp.Select) and len(query.expressions) == 1
         return [query.expressions[0].unalias()] if single else []
+
+    def numeric(value: Optional[exp.Expression]) -> bool:
+        return value is not None and kind_of(value) in _NUMERIC_KINDS
+
+    def number_operands(node: exp.Expression) -> "list[Optional[exp.Expression]]":
+        """The values an operation, a numeric function or an aggregate reads as numbers -- none for
+        a bit operator, which is reported on its own, and for date arithmetic."""
+        if not isinstance(node, _NUMBER_OPERATIONS) or isinstance(node, _BITWISE) or interval_of(node) is not None:
+            return []
+        return [_aggregated(node), node.args.get("expression")]
+
+    def compared_values(node: exp.Expression) -> "tuple[Optional[exp.Expression], list[Optional[exp.Expression]]]":
+        """The first value a comparison, NULLIF or simple CASE compares, and those it is compared
+        with."""
+        if isinstance(node, exp.In):
+            return node.this, [*node.expressions, *compared_set(node.args.get("query"))]
+        if isinstance(node, exp.Between):
+            return node.this, [node.args.get("low"), node.args.get("high")]
+        if isinstance(node, exp.Case):
+            branches = node.args.get("ifs") or () if node.this is not None else ()
+            return node.this, [branch.this for branch in branches]
+        other = node.expression
+        return node.this, compared_set(other.this) if isinstance(other, (exp.Any, exp.All)) else [other]
+
+    # Bytes where MySQL reads a number, and their MIN or MAX: Aurora DSQL has neither.
+    number_bytes: list[str] = []
+    extremes: list[str] = []
+
+    def not_a_number(value: Optional[exp.Expression]) -> None:
+        """Report ``value``, which MySQL reads as a number, where Aurora DSQL cannot."""
+        # What an operation computes is a number: a chain of thousands is not typed at each of them.
+        if value is None or isinstance(value.unnest(), _NUMBER_OPERATIONS):
+            return
+        if bytes_value(value):
+            text_as_number(value, number_bytes)
+
+    for node in walked:
+        for value in number_operands(node):
+            not_a_number(value)
+        if isinstance(node, exp.Cast) and _pg_type_kind(node.args.get("to")) in _NUMERIC_KINDS:
+            not_a_number(node.this)
+        elif isinstance(node, _COMPARED):
+            first, others = compared_values(node)
+            if not assigned(node) and any(map(numeric, others)):
+                not_a_number(first)
+            if numeric(first):
+                for other in others:
+                    not_a_number(other)
+        elif isinstance(node, (exp.Min, exp.Max)) and bytes_value(_aggregated(node)):
+            text_as_number(node, extremes)
+    for items, types in inserted():
+        for item, declared in zip(items, types):
+            if _mysql_kind(declared) in _NUMERIC_KINDS:
+                not_a_number(item)
+    if number_bytes:
+        issue(_bytes_as_number_note(number_bytes))
+    if extremes:
+        issue(_bytes_extreme_note(extremes))
 
     # An ENUM or SET column changed to a number or a boolean, where MySQL reads its position in
     # the list, and a number stored in one: before the passes below write it as the number it is
@@ -6999,32 +7082,18 @@ def _rewrite_mysql_calls(
     # A text MySQL reads as a number, where PostgreSQL has no operator or function for one: left
     # as written and reported (a cast would keep an index from the comparison). A bit operator's
     # is reported above; a string literal takes its type from the number.
-    def numeric(value: Optional[exp.Expression]) -> bool:
-        return value is not None and kind_of(value) in _NUMERIC_KINDS
-
     for node in nodes(*_NUMBER_OPERATIONS):
-        if isinstance(node, _BITWISE) or interval_of(node) is not None:
-            continue
-        for value in (_aggregated(node), node.args.get("expression")):
+        for value in number_operands(node):
             if isinstance(value, exp.Nullif) and isinstance(node, (exp.Mod, exp.IntDiv)):
                 value = value.this  # the divisor's own check for 0
             if text_value(value):
                 text_as_number(value)
-    for node in nodes(*_IS_COMPARISONS, exp.NullSafeNEQ, exp.In, exp.Between, exp.Nullif, exp.Case):
-        first: Optional[exp.Expression] = node.this
+    for node in nodes(*_COMPARED):
+        first, others = compared_values(node)
         if assigned(node):
             if text_value(node.expression) and kind_of(first) in (*_NUMERIC_KINDS, "boolean"):
                 text_as_number(node.expression)
             continue
-        if isinstance(node, exp.In):
-            others = [*node.expressions, *compared_set(node.args.get("query"))]
-        elif isinstance(node, exp.Between):
-            others = [node.args.get("low"), node.args.get("high")]
-        elif isinstance(node, exp.Case):
-            others = [branch.this for branch in node.args.get("ifs") or ()] if first is not None else []
-        else:
-            other = node.expression
-            others = compared_set(other.this) if isinstance(other, (exp.Any, exp.All)) else [other]
         if text_value(first):
             if any(numeric(other) for other in others):
                 text_as_number(first)

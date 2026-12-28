@@ -7,6 +7,7 @@
 * ``CAST(x AS DECIMAL)`` is MySQL's DECIMAL(10,0): it rounds to a whole number.
 * The text of a TIME column changed to ``interval`` keeps the hours past 24, and its sign.
 * LEFT, RIGHT, REPLACE ... of a BLOB or BINARY value are reported (42883).
+* The MIN or MAX of bytes, and bytes read as a number, are reported (42883, 42846).
 * GROUP_CONCAT of bytes gives their text, as CONCAT does, not their hex."""
 
 from __future__ import annotations
@@ -47,6 +48,12 @@ def _mysql(sql: str, *, typed: bool = True, edits: "dict[str, str] | None" = Non
     result = QueryConverter(source_type=SourceType.MYSQL, **types).convert(sql)
     assert {w.code for w in result.warnings} <= {"MYSQL_SEMANTICS"}, result.warnings
     return result.converted_sql, [w.message for w in result.warnings]
+
+
+def _mysql_notes(sql: str) -> "list[str]":
+    """The notes of any code."""
+    types = query_column_types(_TABLES, None)
+    return [w.message for w in QueryConverter(source_type=SourceType.MYSQL, column_types=types).convert(sql).warnings]
 
 
 # ---------------------------------------------------------------------------
@@ -226,7 +233,7 @@ def test_the_text_of_a_time_is_written_as_before(sql: str, expected: str) -> Non
     "call",
     [
         "LEFT(photo, 2)", "RIGHT(photo, 2)", "REPLACE(photo, 'a', 'b')", "REPLACE(coupon, 'a', photo)",
-        "UPPER(uid)", "LPAD(uid, 20, '0')", "REVERSE(photo)", "LEFT(COALESCE(photo, ''), 2)", "LEFT(MAX(photo), 2)",
+        "UPPER(uid)", "LPAD(uid, 20, '0')", "REVERSE(photo)", "LEFT(COALESCE(photo, ''), 2)",
         "LEFT(SUBSTRING(photo FROM 1 FOR 9), 2)", "LOWER(photo)", "REPEAT(photo, 2)", "TRIM(photo)", "LTRIM(photo)",
         "ASCII(photo)", "REGEXP_SUBSTR(photo, 'a')", "REGEXP_INSTR(photo, 'a')", "REGEXP_SUBSTR(coupon, photo)",
     ],
@@ -264,6 +271,67 @@ def test_a_function_aurora_dsql_has_is_not_reported(call: str) -> None:
 def test_the_text_of_decoded_bytes_is_no_bytes() -> None:
     (note,) = _mysql("SELECT LEFT(CONVERT(photo USING utf8mb4), 2) FROM orders")[1]
     assert "42883" not in note  # the note on bytes that are not valid text
+
+
+# ---------------------------------------------------------------------------
+# Bytes read as a number, and their MIN or MAX
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sql", "named"),
+    [
+        ("SELECT SUM(photo) FROM orders", "photo"),
+        ("SELECT AVG(DISTINCT photo) FROM orders", "photo"),
+        ("SELECT 1 + photo + 2 FROM orders", "photo"),
+        ("SELECT -photo, ABS(photo) FROM orders", "photo"),
+        ("SELECT CAST(photo AS SIGNED) FROM orders", "photo"),
+        ("SELECT CAST(photo AS UNSIGNED) FROM orders", "photo"),
+        ("SELECT CAST(photo AS DECIMAL(10, 2)) FROM orders", "photo"),
+        ("SELECT CAST(SUBSTRING(photo, 1, 2) AS SIGNED) FROM orders", "SUBSTRING(photo FROM 1 FOR 2)"),
+        ("SELECT id FROM orders WHERE photo = 5", "photo"),
+        ("SELECT id FROM orders WHERE qty IN (SELECT photo FROM orders)", "photo"),
+        ("UPDATE orders SET qty = photo WHERE id = 1", "photo"),
+        ("INSERT INTO orders (id, qty) SELECT id, photo FROM orders", "photo"),
+    ],
+)
+def test_bytes_read_as_a_number_are_reported(sql: str, named: str) -> None:
+    (note,) = _mysql(sql)[1]
+    assert note.startswith(f"{named} holds bytes") and "42883" in note and "42846" in note
+    assert f"CAST(CONVERT_FROM({named}, 'UTF8') AS NUMERIC)" in note
+
+
+@pytest.mark.parametrize(
+    ("sql", "named"),
+    [
+        ("SELECT MAX(uid) FROM orders", "MAX(uid)"),
+        ("SELECT user_id, MIN(uid) FROM orders GROUP BY user_id", "MIN(uid)"),
+        ("SELECT MAX(uid) OVER (PARTITION BY user_id) FROM orders", "MAX(uid)"),
+        ("SELECT MAX(x.p) FROM (SELECT photo AS p FROM orders UNION ALL SELECT uid FROM orders) x", "MAX(x.p)"),
+    ],
+)
+def test_the_min_or_max_of_bytes_is_reported(sql: str, named: str) -> None:
+    (note,) = _mysql(sql)[1]
+    assert note.startswith(f"{named} reads bytes") and "42883" in note and f"{named[:3]}(ENCODE(x, 'hex'))" in note
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM orders WHERE photo = '5'",
+        "SELECT MAX(coupon), SUM(LENGTH(photo)), COUNT(photo) FROM orders",
+        "SELECT MAX(ENCODE(photo, 'hex')) FROM orders",
+        "SELECT OCTET_LENGTH(photo) + 1 FROM orders",
+    ],
+)
+def test_bytes_not_read_as_a_number_are_not_reported(sql: str) -> None:
+    assert not [note for note in _mysql_notes(sql) if "bytes" in note]
+
+
+def test_a_view_with_the_max_of_bytes_is_reported() -> None:
+    view = ViewDef(name="shop.v", definition="select max(`o`.`uid`) AS `u` from `shop`.`orders` `o`")
+    converted = SchemaConverter().convert_view(view, tables=_TABLES)
+    assert any("MIN or MAX of bytes" in warning.message for warning in converted.warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +427,6 @@ def test_9_1_lists_these_statements(lang: str) -> None:
     for fact in (
         "`SELECT id, COUNT(*) FROM orders WHERE id = 5`", "`ANY_VALUE(id)`", "`CAST(x AS DECIMAL)`", "`DECIMAL(10,0)`",
         "`22003`", "`BIGINT`", "`LEFT`", "`RIGHT`", "`REPLACE`", "`REGEXP`", "`42883`", "`SUBSTRING(x FROM 1 FOR n)`",
-        "`GROUP_CONCAT`", "`CONVERT_FROM`",
+        "`GROUP_CONCAT`", "`CONVERT_FROM`", "`MAX(ENCODE(b, 'hex'))`", "`42846`",
     ):
         assert _has(lang, section, fact), (lang, fact)
