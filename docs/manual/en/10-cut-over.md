@@ -99,6 +99,21 @@ from step 2 until the application runs on Aurora DSQL.
 The **Cut over** screen lists only the items that apply to your migration. Do them after the last load
 or the final drain, and before you point the application at Aurora DSQL.
 
+### Check the unique indexes
+
+When you open the **Cut over** screen, the tool reads the unique indexes of the migrated tables on
+Aurora DSQL. If all of them are valid, the screen shows one line and you have nothing to do.
+Otherwise, *Before you repoint: unique indexes* names each index. Aurora DSQL does not enforce a
+unique index that is missing or not valid, so the application could store duplicate values.
+
+| Listed as | What to do |
+|---|---|
+| *Still building* | Wait until the index is valid. The screen checks again every minute. |
+| *Not valid* | Remove the duplicate rows. Then run the listed statements to drop the index and create it again. |
+| *Not on Aurora DSQL* | Run the listed statement. If you dropped the index on purpose, or created it under another name, leave it. |
+
+Then choose **Check again**. This item is a warning. It does not stop **I've cut over to DSQL**.
+
 ### Apply foreign keys
 
 Choose **Apply foreign keys**. It takes seconds, and you can run it again. Each key refuses new writes

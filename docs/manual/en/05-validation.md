@@ -114,6 +114,9 @@ Validation counts the rows on both sides when you run it. The counts are exact.
 | **Checksum** | Any difference in the compared columns. | A difference in a column it leaves out. | Reads every row |
 | **Reconcile every record** | The primary keys that are missing or extra on the target. | Changed values in other columns. | Reads every key |
 
+Validation compares rows, not indexes. A match does not show that every unique index is in place.
+The **Cut over** screen checks them ([§10.4](10-cut-over.md#check-the-unique-indexes)).
+
 ### Columns the checksum leaves out
 
 Some types have no text form that is the same on both engines. The report lists these

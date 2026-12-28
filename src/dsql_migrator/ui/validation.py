@@ -125,6 +125,7 @@ from dsql_migrator.ui.cutover_defaults import (
     CutoverDefaultsSnapshot,
     CutoverRestoreOutcome,
 )
+from dsql_migrator.ui.cutover_indexes import CutoverIndexCheck
 from dsql_migrator.ui.cutover_objects import CutoverObjectsCheck
 from dsql_migrator.ui.connect import make_source_engine_factory
 from dsql_migrator.ui.data_migration import DataMigrationStore
@@ -2461,6 +2462,10 @@ class ValidationState:
         # the live target).
         self._cutover_objects_check: "Optional[CutoverObjectsCheck]" = None
         self._cutover_objects_check_job_id: Optional[str] = None
+        # What Aurora DSQL has of the UNIQUE indexes, and the job that reads it, on the same
+        # terms; Cut over starts the read itself.
+        self._cutover_index_check: "Optional[CutoverIndexCheck]" = None
+        self._cutover_index_check_job_id: Optional[str] = None
         # The triggers Aurora DSQL has on each table whose CHECKSUM differs in the current
         # report ({table: (trigger, ...)}), read once after a run or a re-check that finds
         # such a table. Session-only, never snapshotted (a claim about the live target): a
@@ -2519,7 +2524,8 @@ class ValidationState:
         re-read (a recreate brings them back). The running restore job id is KEPT, so the
         reverse gate still sees it. The **Check Aurora DSQL** result of the triggers and
         routines goes with its job id, so a check still running stores nothing (a REPLACE
-        drops a table's triggers).
+        drops a table's triggers); so does the one of the UNIQUE indexes (it drops those
+        too).
         """
         self._cutover_fk_apply = None
         self._cutover_fk_apply_job_id = None
@@ -2531,6 +2537,8 @@ class ValidationState:
         self._invalidate_cutover_defaults_locked()
         self._cutover_objects_check = None
         self._cutover_objects_check_job_id = None
+        self._cutover_index_check = None
+        self._cutover_index_check_job_id = None
 
     def _clear_verdict_scoped_cutover_locked(self) -> None:
         """Forget what belongs to ONE verdict: the cut-over identity sync and the gate
@@ -2709,6 +2717,32 @@ class ValidationState:
     def cutover_objects_check_job_id(self) -> Optional[str]:
         with self._lock:
             return self._cutover_objects_check_job_id
+
+    # -- cut-over check of the UNIQUE indexes ----------------------------------------
+
+    def begin_cutover_index_check(self, job_id: str) -> None:
+        """A read of the UNIQUE indexes starts as ``job_id``: the previous result goes."""
+        with self._lock:
+            self._cutover_index_check = None
+            self._cutover_index_check_job_id = job_id
+
+    def finish_cutover_index_check(self, check: "CutoverIndexCheck", job_id: str) -> bool:
+        """Store what ``job_id`` read, only while it is still the current check."""
+        with self._lock:
+            if job_id != self._cutover_index_check_job_id:
+                return False
+            self._cutover_index_check = check
+            return True
+
+    @property
+    def cutover_index_check(self) -> "Optional[CutoverIndexCheck]":
+        with self._lock:
+            return self._cutover_index_check
+
+    @property
+    def cutover_index_check_job_id(self) -> Optional[str]:
+        with self._lock:
+            return self._cutover_index_check_job_id
 
     def set_cutover_fk_apply_job(self, job_id: Optional[str]) -> None:
         """Record the submitted cut-over foreign-key apply job (re-entrancy guard)."""
@@ -3039,6 +3073,9 @@ class ValidationState:
             if self._recheck_started_wall is not None:
                 for name in names:
                     self._compared_overrides[name] = self._recheck_started_wall
+            # A re-check follows a reload, which creates the tables' indexes again.
+            self._cutover_index_check = None
+            self._cutover_index_check_job_id = None
             # The report is no longer purely the restored snapshot -- part of it was
             # just measured live, so the "restored, may be stale" banner would be
             # misleading. The re-check note takes over the as-of story.
@@ -7815,6 +7852,8 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _ENABLE_INTRO,
     _FK_APPLY_POLL_SECONDS,
     _FK_VALIDATION_REFRESH_SECONDS,
+    _INDEX_CHECK_REFRESH_SECONDS,
+    _INDEX_STATEMENTS_SHOWN,
     _NO_FORM_HEADER,
     _NO_FORM_SENTENCE,
     _OBJECTS_CHECK_POLL_SECONDS,
@@ -7834,6 +7873,8 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _cutover_fk_targets,
     _cutover_foreign_keys_stripped,
     _cutover_gate_inputs_missing,
+    _cutover_index_ack_clause,
+    _cutover_index_inputs,
     _cutover_integrity_detail,
     _cutover_objects_ack_clause,
     _cutover_objects_check_row,
@@ -7850,6 +7891,8 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _fk_keys_phrase,
     _fk_validation_view_of,
     _identity_sync_missed,
+    _index_check_due,
+    _index_check_stamp,
     _job_live,
     _log_cutover_restore,
     _objects_check_stamp,
@@ -7857,6 +7900,7 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _render_catalog_drift_gate,
     _render_cdc_dlq_gate,
     _render_cutover_defaults_block,
+    _render_cutover_indexes_block,
     _render_cutover_objects_block,
     _render_cutover_section,
     _render_probe_gate,
@@ -7867,6 +7911,7 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _run_cutover_default_restore,
     _run_cutover_foreign_keys,
     _run_cutover_identity_sync,
+    _run_cutover_index_check,
     _run_cutover_objects_check,
     _safe_restore_error,
     _source_off_verb,

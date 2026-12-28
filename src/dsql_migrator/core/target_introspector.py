@@ -2121,6 +2121,97 @@ class IndexBuildRead:
     unlisted: bool = False
 
 
+# A UNIQUE index's state on Aurora DSQL (target_unique_indexes).
+INDEX_VALID = "valid"
+INDEX_BUILDING = "building"
+INDEX_NOT_VALID = "not valid"
+
+
+def target_unique_indexes(
+    table_names: "Collection[str]",
+    *,
+    connection_factory: Callable[[], Any],
+    sleep: Callable[[float], None] = _time.sleep,
+) -> "dict[str, dict[str, str]]":
+    """``{table: {index: state}}`` of the UNIQUE indexes, the primary keys' left out, that
+    Aurora DSQL has on each of ``table_names`` (``schema.table``; a name without a schema is
+    not read): :data:`INDEX_VALID`, :data:`INDEX_BUILDING` (not valid yet, its ``CREATE``
+    still listed as running) or :data:`INDEX_NOT_VALID` (a build that ended without it).
+    Index names are the stored ones; a table with none is absent.
+
+    One connection, two catalog reads bounded by the schemas' indexes. ``sys.jobs`` is read
+    first: read after ``pg_index``, a build that finished in between would be neither
+    running nor valid. A 40001 or an XX000 is read again. Raises when the target cannot be
+    read: an empty answer would read as "no unique index"."""
+    from dsql_migrator.core.occ import is_occ_conflict, with_occ_retry
+    from dsql_migrator.core.target_connection import is_server_unavailable
+
+    wanted: "dict[tuple[str, str], str]" = {}
+    for name in table_names:
+        schema, dot, table = str(name).partition(".")
+        if dot and schema and table:
+            wanted[(pg_stored_name(schema), pg_stored_name(table))] = str(name)
+    if not wanted:
+        return {}
+    connection = connection_factory()
+
+    def _rows(statement: str, params: Mapping[str, object]) -> list:
+        cursor = connection.cursor()
+        try:
+            cursor.execute(statement, params)
+            return list(cursor.fetchall() or ())
+        except Exception:
+            try:
+                connection.rollback()
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+            raise
+        finally:
+            _safe_close(cursor)
+
+    read = with_occ_retry(
+        max_attempts=_FACTS_OCC_ATTEMPTS,
+        base_delay=0.05,
+        sleep=sleep,
+        retryable=lambda exc: is_occ_conflict(exc) or is_server_unavailable(exc),
+    )(_rows)
+    try:
+        # "schema.index", as Aurora DSQL lists it.
+        running = {
+            str(row[0]).replace('"', "")
+            for row in read(
+                "SELECT object_name FROM sys.jobs "
+                "WHERE job_type = 'INDEX_BUILD' AND status IN ('submitted', 'processing')",
+                {},
+            )
+            if row and row[0]
+        }
+        rows = read(
+            "SELECT n.nspname, c.relname, i.relname, ix.indisvalid "
+            "FROM pg_catalog.pg_index ix "
+            "JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid "
+            "JOIN pg_catalog.pg_class c ON c.oid = ix.indrelid "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE ix.indisunique AND NOT ix.indisprimary AND n.nspname = ANY(%(schemas)s)",
+            {"schemas": sorted({schema for schema, _table in wanted})},
+        )
+    finally:
+        _safe_close(connection)
+    found: "dict[str, dict[str, str]]" = {}
+    for schema, table, index, valid in rows:
+        name = wanted.get((str(schema), str(table)))
+        if name is None:
+            continue
+        found.setdefault(name, {})[str(index)] = (
+            INDEX_VALID
+            if valid
+            else INDEX_BUILDING
+            if f"{schema}.{index}".replace('"', "") in running
+            else INDEX_NOT_VALID
+        )
+    return found
+
+
 def index_build_states(
     builds: Sequence[Any],
     *,
@@ -2723,6 +2814,7 @@ __all__ = [
     "target_unique_keys",
     "target_foreign_keys",
     "target_index_names",
+    "target_unique_indexes",
     "target_network_columns",
     "NETWORK_COLUMNS_QUERY",
     "TargetTrigger",
@@ -2732,6 +2824,9 @@ __all__ = [
     "target_triggers",
     "target_routine_names",
     "INDEX_BUILD_UNLISTED_DETAILS",
+    "INDEX_BUILDING",
+    "INDEX_NOT_VALID",
+    "INDEX_VALID",
     "IndexBuildRead",
     "index_build_states",
     "unique_index_state",
