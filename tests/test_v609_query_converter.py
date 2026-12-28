@@ -8,6 +8,7 @@
 * The text of a TIME column changed to ``interval`` keeps the hours past 24, and its sign.
 * LEFT, RIGHT, REPLACE ... of a BLOB or BINARY value are reported (42883).
 * The MIN or MAX of bytes, and bytes read as a number, are reported (42883, 42846).
+* A date or a time read as a number (``created > 20240101``, ``NOW() + 0``) is reported.
 * GROUP_CONCAT of bytes gives their text, as CONCAT does, not their hex."""
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ _TABLES = [
     _table("users", id="bigint", name="varchar(100)", points="int"),
     _table("orders", id="bigint", user_id="bigint", qty="int", total="decimal(12,2)", wide="decimal(20,4)",
            whole="decimal(18,0)", rate="double", coupon="varchar(32)", paid="tinyint(1)", photo="blob",
-           uid="binary(16)", at="time(3)", dur="time", doc="json"),
+           uid="binary(16)", at="time(3)", dur="time", doc="json", created="datetime", day="date"),
 ]
 _INTERVALS = {
     "shop.orders": "CREATE TABLE shop.orders (id bigint, user_id bigint, qty integer, total numeric(12,2), "
@@ -335,6 +336,73 @@ def test_a_view_with_the_max_of_bytes_is_reported() -> None:
 
 
 # ---------------------------------------------------------------------------
+# A date read as a number
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sql", "named"),
+    [
+        ("SELECT id FROM orders WHERE created > 20240101", "created"),
+        ("SELECT id FROM orders WHERE 20240101 <= created", "created"),
+        ("SELECT id FROM orders WHERE day IN (20240101, 20240102)", "day"),
+        ("SELECT id FROM orders WHERE day BETWEEN 20240101 AND 20240131", "day"),
+        ("SELECT CAST(NOW() AS UNSIGNED)", "NOW()"),
+        ("SELECT NOW() + 0", "NOW()"),
+        ("SELECT UTC_TIMESTAMP + 0", "UTC_TIMESTAMP"),
+        ("SELECT SUM(created) FROM orders", "created"),
+        ("SELECT CAST(day AS DECIMAL) FROM orders", "day"),
+        ("SELECT (created + INTERVAL '1 DAY') + 0 FROM orders", "created + INTERVAL '1 DAY'"),
+        ("SELECT created - created FROM orders", "created"),
+        ("SELECT MAX(day) * 1 FROM orders", "MAX(day)"),
+        ("SELECT at * 1 FROM orders", "at"),
+        ("UPDATE orders SET qty = day WHERE id = 1", "day"),
+        ("UPDATE orders SET day = 20240101 WHERE id = 1", "day"),
+        ("INSERT INTO orders (id, day) VALUES (1, 20240101)", "20240101"),
+        ("INSERT INTO orders (id, qty) SELECT id, day FROM orders", "day"),
+    ],
+)
+def test_a_date_read_as_a_number_is_reported(sql: str, named: str) -> None:
+    (note,) = [note for note in _mysql_notes(sql) if "used as a number" in note]
+    assert note.startswith(f"{named} is a date or a time") and "42883" in note and "42846" in note
+
+
+def test_the_note_gives_the_number_of_each_kind() -> None:
+    def note(value: str) -> str:
+        return _mysql(f"SELECT {value} + 0 FROM orders")[1][0]
+
+    assert "CAST(TO_CHAR(created, 'YYYYMMDDHH24MISS') AS NUMERIC)" in note("created")
+    assert "CAST(TO_CHAR(day, 'YYYYMMDD') AS NUMERIC)" in note("day") and "'2024-01-31'." in note("day")
+    # TO_CHAR reads no time.
+    assert "CAST(REPLACE(CAST(at AS TEXT), ':', '') AS NUMERIC)" in note("at")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM orders WHERE created > '2024-01-01' AND day = '20240101'",
+        "SELECT created - INTERVAL 1 DAY, INTERVAL 1 DAY + created, DATE_ADD(day, INTERVAL qty DAY) FROM orders",
+        "SELECT DATEDIFF(created, day) + 1, TO_DAYS(day) * 2, YEAR(created) + 1, COUNT(day) + 1 FROM orders GROUP BY id",
+        "SELECT CONCAT(at, ''), JSON_ARRAY(at), CONCAT(created, '') FROM orders",
+        "SELECT CAST(DATE_FORMAT(day, '%Y%m%d') AS UNSIGNED) FROM orders",
+        "SELECT id FROM orders WHERE created > day",
+        # The zero date has a note of its own.
+        "SELECT id FROM orders WHERE created = 0",
+        "UPDATE orders SET day = 0 WHERE id = 1",
+        "INSERT INTO orders (id, day) VALUES (1, 0)",
+    ],
+)
+def test_a_date_read_as_a_date_is_not_reported(sql: str) -> None:
+    assert not [note for note in _mysql_notes(sql) if "used as a number" in note]
+
+
+def test_a_view_that_compares_a_date_with_a_number_is_reported() -> None:
+    view = ViewDef(name="shop.v", definition="select `o`.`id` AS `id` from `shop`.`orders` `o` where (`o`.`created` >= 20240101)")
+    converted = SchemaConverter().convert_view(view, tables=_TABLES)
+    assert any("used as a number" in warning.message for warning in converted.warnings)
+
+
+# ---------------------------------------------------------------------------
 # The text of bytes
 # ---------------------------------------------------------------------------
 
@@ -428,5 +496,15 @@ def test_9_1_lists_these_statements(lang: str) -> None:
         "`SELECT id, COUNT(*) FROM orders WHERE id = 5`", "`ANY_VALUE(id)`", "`CAST(x AS DECIMAL)`", "`DECIMAL(10,0)`",
         "`22003`", "`BIGINT`", "`LEFT`", "`RIGHT`", "`REPLACE`", "`REGEXP`", "`42883`", "`SUBSTRING(x FROM 1 FOR n)`",
         "`GROUP_CONCAT`", "`CONVERT_FROM`", "`MAX(ENCODE(b, 'hex'))`", "`42846`",
+    ):
+        assert _has(lang, section, fact), (lang, fact)
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_9_1_says_what_to_write_for_a_date_used_as_a_number(lang: str) -> None:
+    section = _section_91(lang)
+    for fact in (
+        "`created > 20240101`", "`CAST(day AS UNSIGNED)`", "`created > '2024-01-01'`",
+        "`CAST(TO_CHAR(created, 'YYYYMMDDHH24MISS') AS NUMERIC)`",
     ):
         assert _has(lang, section, fact), (lang, fact)

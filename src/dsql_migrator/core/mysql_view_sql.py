@@ -1403,6 +1403,26 @@ def _bytes_as_number_note(names: "Sequence[str]") -> str:
     )
 
 
+def _date_as_number_note(names: "Sequence[str]", example: str, kind: str) -> str:
+    """The note on the dates and times (``names``) MySQL reads as numbers, and the numbers it
+    stores as dates, with what to write for ``example``, of ``kind``."""
+    number = (
+        f"REPLACE(CAST({example} AS TEXT), ':', '')" if kind == "time"
+        else f"TO_CHAR({example}, 'YYYYMMDD{'' if kind == 'date' else 'HH24MISS'}')"
+    )
+    text = {"date": "2024-01-31", "time": "10:30:00"}.get(kind, "2024-01-31 10:30:00")
+    used = (
+        "is a date or a time used as a number, or a number used as a date" if len(names) == 1
+        else "are dates or times used as numbers, or numbers used as dates"
+    )
+    return (
+        f"{_listed(names)} {used}. In MySQL, 2024-01-31 is the number 20240131, and 10:30:00 is 103000. "
+        "Aurora DSQL has no such number: the statement fails (42883, 42846 for a CAST, or 42804 for a stored "
+        "value), or returns another value (a date plus 1 is the next day). To compare or store a date or a "
+        f"time, write it as text: '{text}'. If you need the number itself, write CAST({number} AS NUMERIC)."
+    )
+
+
 _GROUPED_BYTES = "GROUP_CONCAT joins bytes (a BLOB / BINARY value)"
 _JOINED_BYTES = "CONCAT / CONCAT_WS joins bytes (a BLOB / BINARY value) with text"
 
@@ -3321,8 +3341,8 @@ def _rewrite_mysql_calls(
     a number elsewhere (compared with one, in arithmetic, SUM, stored in a number column); a
     zero date an INSERT stores; a column of a table with none in the GROUP BY, outside an
     aggregate; a column beside an aggregate with no GROUP BY; a SELECT DISTINCT's ORDER BY item
-    it does not select; LEFT, RIGHT, REPLACE ... of bytes, their MIN / MAX, and bytes read as a
-    number.
+    it does not select; LEFT, RIGHT, REPLACE ... of bytes, their MIN / MAX, and bytes, a date or
+    a time read as a number.
     The statistics are read right by :class:`_MySqlViewDialect` (VAR_SAMP, STDDEV ...)."""
     untranslated: list[str] = []
     issues: list[str] = []
@@ -4547,17 +4567,30 @@ def _rewrite_mysql_calls(
         other = node.expression
         return node.this, compared_set(other.this) if isinstance(other, (exp.Any, exp.All)) else [other]
 
-    # Bytes where MySQL reads a number, and their MIN or MAX: Aurora DSQL has neither.
+    # Bytes, dates and times where MySQL reads a number, a number it stores as a date, and the
+    # MIN or MAX of bytes: Aurora DSQL has none of them. Before the passes below write date
+    # arithmetic of their own.
     number_bytes: list[str] = []
+    number_dates: list[str] = []
+    dated: "list[tuple[str, str]]" = []  # the dates among them, and their kinds
     extremes: list[str] = []
 
     def not_a_number(value: Optional[exp.Expression]) -> None:
         """Report ``value``, which MySQL reads as a number, where Aurora DSQL cannot."""
         # What an operation computes is a number: a chain of thousands is not typed at each of them.
-        if value is None or isinstance(value.unnest(), _NUMBER_OPERATIONS):
+        if value is None or isinstance(value.unnest(), _NUMBER_OPERATIONS) and interval_of(value.unnest()) is None:
             return
+        kind = kind_of(value) or _utc_clock_kind(value)
         if bytes_value(value):
             text_as_number(value, number_bytes)
+        elif kind in _TEMPORAL_KINDS:
+            text_as_number(value, number_dates)
+            shown_as = _shown_value(value.unnest())
+            dated.append(("x" if shown_as.endswith("...") else shown_as, kind))
+
+    def zero_date(value: Optional[exp.Expression]) -> bool:
+        """The number 0, MySQL's zero date beside a date: reported on its own below."""
+        return _integer_literal(value) == 0
 
     for node in walked:
         for value in number_operands(node):
@@ -4566,7 +4599,10 @@ def _rewrite_mysql_calls(
             not_a_number(node.this)
         elif isinstance(node, _COMPARED):
             first, others = compared_values(node)
-            if not assigned(node) and any(map(numeric, others)):
+            numbers = [other for other in others if numeric(other)]
+            if numbers and kind_of(first) in ("date", "datetime", "timestamp"):
+                numbers = [number for number in numbers if not zero_date(number)]
+            if numbers and (not assigned(node) or kind_of(first) in _TEMPORAL_KINDS):
                 not_a_number(first)
             if numeric(first):
                 for other in others:
@@ -4577,6 +4613,10 @@ def _rewrite_mysql_calls(
         for item, declared in zip(items, types):
             if _mysql_kind(declared) in _NUMERIC_KINDS:
                 not_a_number(item)
+            elif _mysql_kind(declared) in _TEMPORAL_KINDS and numeric(item) and not zero_date(item):
+                text_as_number(item, number_dates)
+    if number_dates:
+        issue(_date_as_number_note(number_dates, *(dated[0] if dated else ("x", "datetime"))))
     if number_bytes:
         issue(_bytes_as_number_note(number_bytes))
     if extremes:

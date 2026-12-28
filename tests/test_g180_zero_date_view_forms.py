@@ -106,12 +106,18 @@ def test_each_zero_date_idiom_makes_the_view_manual(body: str, said: str) -> Non
         f"select greatest({_U}.`qty`,0) AS `q` from {_U}",
         f"select (case {_U}.`qty` when 0 then 'none' else 'some' end) AS `s` from {_U}",
         f"select {_U}.`id` AS `id` from {_U} where ({_U}.`qty` > 0) limit 0",
-        f"select {_U}.`id` AS `id` from {_U} where ({_U}.`at` = 0)",
     ],
 )
 def test_real_dates_and_numbers_beside_numbers_are_carried_as_before(body: str) -> None:
     converted = SchemaConverter().convert_view(_view(body), tables=[_users()])
     assert converted.warnings == [] and converted.auto_converted
+
+
+def test_a_time_compared_with_0_is_no_zero_date() -> None:
+    # 0 is 00:00:00 beside a TIME, which Aurora DSQL compares with no number.
+    view = _view(f"select {_U}.`id` AS `id` from {_U} where ({_U}.`at` = 0)")
+    (warning,) = SchemaConverter().convert_view(view, tables=[_users()]).warnings
+    assert "used as a number" in warning.message and "zero date" not in warning.message
 
 
 @pytest.mark.parametrize(

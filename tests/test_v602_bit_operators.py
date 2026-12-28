@@ -125,7 +125,6 @@ _BIT = "CAST((CAST(i AS BIGINT) >> 1) & 1 AS INT)"
         # A bigint without a bit operator fails there just the same (42883).
         ("LEFT(c, b)", "LEFT(c, CAST(b AS INT))"),
         ("LEFT(c, u)", "LEFT(c, CAST(u AS INT))"),
-        ("dt + (i << 1)", f"dt + {_I2}"),
         # An int, a literal and an unread type stay as written.
         ("LEFT(c, i)", "LEFT(c, i)"),
         ("LEFT(c, LEAST(i & 1, 3))", "LEFT(c, CASE WHEN (i & 1) IS NULL THEN NULL ELSE LEAST(i & 1, 3) END)"),
@@ -136,6 +135,11 @@ _BIT = "CAST((CAST(i AS BIGINT) >> 1) & 1 AS INT)"
 )
 def test_a_bigint_argument_is_cast_to_the_integer_aurora_dsql_takes(expression: str, written: str) -> None:
     assert _written(expression) == written
+
+
+def test_the_number_added_to_a_date_is_cast_and_reported() -> None:
+    # MySQL adds it to the number 20240131, and Aurora DSQL adds days.
+    assert _written("dt + (i << 1)", grade=Classification.MANUAL) == f"dt + {_I2}"
 
 
 @pytest.mark.parametrize("converter", [_CONVERTER, QueryConverter()], ids=["evaluated", "not evaluated"])

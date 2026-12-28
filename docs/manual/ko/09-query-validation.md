@@ -150,6 +150,9 @@ MySQL은 문자열도 숫자로 읽지만 Aurora DSQL은 그렇지 않습니다.
   `CASE` 식을 쓰세요.
 - **`ENUM`과 `SET` 컬럼**은 MySQL에서 목록 안의 순서를 숫자로 가집니다. 비교할 때도 저장할 때도
   `status = 'paid'`처럼 값 자체를 쓰세요. Schema Conversion에서 컬럼 타입을 바꾼 경우에도 마찬가지입니다.
+- **날짜나 시간을 숫자로 쓴 부분**도 검토 대상입니다. `created > 20240101`, `NOW() + 0`,
+  `CAST(day AS UNSIGNED)`이 그 예입니다. 날짜는 `created > '2024-01-01'`처럼 문자열로 쓰세요. 숫자가
+  필요하면 `CAST(TO_CHAR(created, 'YYYYMMDDHH24MISS') AS NUMERIC)`으로 쓰세요.
 
 `points = '3'`처럼 숫자 컬럼을 따옴표로 감싼 숫자와 비교하는 식은 바꾸지 않아도 실행됩니다.
 

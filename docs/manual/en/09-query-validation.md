@@ -153,6 +153,9 @@ each place where a text column is used as a number, such as `name = 5`, `meta_va
 - **An `ENUM` or `SET` column** has a number of its own in MySQL: the position of the value in the list.
   Compare the column with the value itself, and store the value itself, such as `status = 'paid'`. This
   also applies when you changed the type of the column in Schema Conversion.
+- **A date or a time that is used as a number** is flagged too, such as `created > 20240101`, `NOW() + 0`
+  and `CAST(day AS UNSIGNED)`. Write the date as text: `created > '2024-01-01'`. If you need the number,
+  write `CAST(TO_CHAR(created, 'YYYYMMDDHH24MISS') AS NUMERIC)`.
 
 A number column that is compared with a quoted number, such as `points = '3'`, runs unchanged.
 
