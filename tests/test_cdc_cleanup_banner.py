@@ -618,6 +618,15 @@ def test_a_slot_the_operator_keeps_is_named_in_the_activity_log(no_stack) -> Non
         (lambda r: setattr(r, "source", _Slot((False, True, True, "app"))), "is in use"),
         (lambda r: setattr(r, "source", _Slot(at="0/99")), "another migration"),
         (lambda r: r.state.set_cdc_stack_name("dsql-cdc-renamed"), "stack name was changed"),
+        # What an earlier probe read does not say that the stack is still there.
+        (
+            lambda r: (_renamed_then_deployed(r), r.state.set_cdc_probe_error("AccessDenied")),
+            "stack name was changed",
+        ),
+        (
+            lambda r: (_renamed_then_deployed(r), r.state.set_cdc_stack_phase("absent")),
+            "stack name was changed",
+        ),
     ],
 )
 def test_a_slot_the_app_cannot_prove_is_its_leftover_is_not_dropped(
@@ -636,10 +645,19 @@ def _existing_stack(rig) -> None:
     rig.deployer.stack = SimpleNamespace(stack_status="CREATE_COMPLETE")
 
 
+def _renamed_then_deployed(rig) -> None:
+    """The stack name was changed after the Full Load. Deploy gave the stack that load's slot,
+    and the probe has read it back."""
+    rig.state.set_cdc_stack_name("dsql-cdc-renamed")
+    rig.state.set_cdc_stack_phase("running", status="CREATE_COMPLETE")
+    rig.state.set_cdc_deployed_slot_name(SLOT)
+
+
 @pytest.mark.parametrize(
     "change",
     [
         _existing_stack,  # deleting that stack drops the slot
+        _renamed_then_deployed,
         lambda r: setattr(r, "source", _Slot(None)),  # already gone
         # An unfinished delete's banner has the slot, and it survives Start over.
         lambda r: r.state.track_cdc_cleanup({"stack": STACK, "slot": True}, "old"),
@@ -648,6 +666,8 @@ def _existing_stack(rig) -> None:
 def test_no_slot_is_offered_when_there_is_nothing_to_drop(no_stack, change) -> None:
     change(no_stack)
     assert no_stack.found() is None
+    no_stack.hooks.cdc_slot_on_reset(False)
+    assert no_stack.events == []
 
 
 @pytest.mark.parametrize("engine", ["mysql", "full_load_only"])

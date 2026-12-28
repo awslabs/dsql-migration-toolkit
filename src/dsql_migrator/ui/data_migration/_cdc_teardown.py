@@ -500,6 +500,14 @@ def build_cdc_teardown_hooks(
         stack = migration_state.cdc_stack_name
         if (migration_state.cdc_cleanup_records.get(stack) or {}).get("slot"):
             return None  # the teardown banner has it, and Start over keeps that banner
+        if (
+            migration_state.cdc_deployed_slot_name == slot
+            and migration_state.cdc_stack_phase not in (None, "absent")
+            and not migration_state.cdc_probe_error
+        ):
+            # The probe has just read it off this session's cdc-stack, whatever its name:
+            # deleting that stack drops the slot.
+            return None
         publication = getattr(
             watermark, "publication_name", None
         ) or cdc_pg_slot.pg_publication_name(stack)
