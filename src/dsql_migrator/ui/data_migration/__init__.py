@@ -4515,9 +4515,9 @@ def full_load_run_guard_reason(
                 "wasn't lost, but the results aren't kept across an app restart."
             )
         return "Run the prerequisite checks first (Prerequisites tab)."
-    # A report can outlive the selection it covered: nothing clears it, and (since the lock
-    # only holds once inputs are committed) the picker is editable while the checks are just
-    # a preview. Block on tables ADDED since -- they never saw TARGET_SCHEMA_READY, and
+    # A report can outlive the selection it covered: a tick does not clear it, and (since the
+    # lock only holds once inputs are committed) the picker is editable while the checks are
+    # just a preview. Block on tables ADDED since -- they never saw TARGET_SCHEMA_READY, and
     # run_full_load raises FullLoadIncompleteError on any per-table failure, so one unchecked
     # table fails the whole job. Removing tables is NOT a gap: the report is then a superset,
     # so everything still selected was checked and passed.

@@ -28,6 +28,11 @@ from dsql_migrator.core.cdc import CDC_DEFAULT_STACK_NAME
 from dsql_migrator.core.cdc_stack_deployer import CdcStackDeployer
 from dsql_migrator.core.models import (
     ColumnDef,
+    MigrationMode,
+    PrerequisiteCheckId,
+    PrerequisiteReport,
+    PrerequisiteResult,
+    PrerequisiteStatus,
     SourceConnectionConfig,
     SourceInventory,
     SourceType,
@@ -46,6 +51,7 @@ from dsql_migrator.ui.data_migration._cdc_status import (
     cdc_attach_scope_tables,
     cdc_discovery_fingerprint,
 )
+from dsql_migrator.ui.data_migration._cdc_ui import _cdc_tables_for_config
 from dsql_migrator.ui.data_migration._full_load_engine import (
     FullLoadRefusedError,
     run_full_load_retry,
@@ -828,6 +834,83 @@ def test_the_set_of_a_deleted_stack_never_narrows_a_new_migration(monkeypatch) -
     wire._confirm_dialog(_start_dialog(monkeypatch, s))
     s.jobs.submitted[0](SimpleNamespace(job_id="job-1"))
     assert [names for names, _kw in runs] == [["app.a", "app.b"]]
+
+
+def _run_checks(monkeypatch, s, during=lambda: None) -> None:
+    """Choose Check prerequisites on the screen; every check passes. ``during`` happens while
+    they run."""
+    from dsql_migrator.ui import data_migration as dm
+
+    captured: dict = {}
+    real_panel = dm._render_prerequisites_panel
+
+    class _Checker:
+        def check(self, request, **_kwargs):
+            during()
+            return PrerequisiteReport.build(request.mode, [
+                PrerequisiteResult(check_id=check, title="t", status=PrerequisiteStatus.PASS,
+                                   target=target)
+                for target in request.tables
+                for check in (PrerequisiteCheckId.TABLE_PRIMARY_KEY,
+                              PrerequisiteCheckId.BINLOG_ROW_FORMAT)
+            ])
+
+    def _panel(ui, state, run_checks, *args, **kwargs):
+        captured["run"] = run_checks
+        return real_panel(ui, state, run_checks, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(dm, "_render_prerequisites_panel", _panel)
+        patched.setattr(dm, "build_prerequisite_checker", lambda **_kwargs: _Checker())
+        s.content(lambda: None)
+        asyncio.run(captured["run"](MigrationMode.CDC))
+
+
+def _held(monkeypatch, s) -> "tuple[bool, bool]":
+    """Are Start Full Load and Deploy CDC infrastructure held by the prerequisite checks?"""
+    with monkeypatch.context() as patched:
+        guard = wire._step_callbacks(patched, s)["guard_reason"]
+    s.ui.buttons.clear()
+    s.ui.tooltips.clear()
+    s.content(lambda: None)
+    deploys = [b for b in s.ui.buttons if b.text == "Deploy CDC infrastructure"]
+    assert deploys
+    deploy_held = any(t.startswith("Run the CDC prerequisite checks") for t in s.ui.tooltips)
+    assert all(("disable" in b.props_seen) is deploy_held for b in deploys)
+    assert guard in (None, "Run the prerequisite checks first (Prerequisites tab).")
+    return guard is not None, deploy_held
+
+
+@pytest.mark.parametrize("tables", ["app.b", "app.a,app.b"], ids=["fewer tables", "every table"])
+@pytest.mark.parametrize("ends", ["deleted", "deleted while the checks run", "renamed"])
+def test_checks_of_a_dropped_set_do_not_open_the_next_run(monkeypatch, tables, ends) -> None:
+    # Start over, keep the stopped stack, run the checks, delete it. FAILS WITHOUT THE FIX: the
+    # checks still counted, so a load of every table started and a deploy was sized for none.
+    s = _unselected_screen(monkeypatch, _stack(OWN, tables=tables, brokers=""))
+    _discover(monkeypatch, s)
+
+    def _drop():
+        if ends == "renamed":
+            assert s.state.set_cdc_stack_name("dsql-cdc-next")
+        s.account.stacks.clear()
+        _probe_cdc_stack_phase(s.state, s.session)
+
+    if ends == "deleted while the checks run":
+        _run_checks(monkeypatch, s, during=_drop)
+    else:
+        _run_checks(monkeypatch, s)
+        s.state.set_active_substep("full_load")  # whose card asks to delete the stack
+        with monkeypatch.context() as patched:
+            assert wire._step_callbacks(patched, s)["guard_reason"] is None
+        _drop()
+    assert _selected(s.state) == ([], False, None)
+    assert _held(monkeypatch, s) == (True, True)
+
+    _run_checks(monkeypatch, s)
+    assert _held(monkeypatch, s) == (False, False)
+    # The deploy is sized for the set the checks covered.
+    captured = _cdc_tables_for_config(s.state, INVENTORY, None)
+    assert [t.name for t in captured] == ["app.a", "app.b"]
 
 
 def test_the_set_of_a_pipeline_that_ran_here_outlives_its_stack(monkeypatch) -> None:

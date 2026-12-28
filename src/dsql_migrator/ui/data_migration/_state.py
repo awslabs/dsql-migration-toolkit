@@ -1554,8 +1554,7 @@ class DataMigrationState:
                 # a restore, which sets the marker first and then this same name.)
                 if self.selection_cdc_stack not in (None, candidate):
                     if self.job_id is None:
-                        self.selection = TableSelection()
-                        self.selection_touched = False
+                        self._drop_stack_selection_locked()
                     self.selection_cdc_stack = None
             self.cdc_stack_name = candidate
         return True
@@ -1587,9 +1586,19 @@ class DataMigrationState:
                     and self.job_id is None
                     and not self._data_migration_done()
                 ):
-                    self.selection = TableSelection()
-                    self.selection_touched = False
+                    self._drop_stack_selection_locked()
                     self.selection_cdc_stack = None
+
+    def _drop_stack_selection_locked(self) -> None:
+        """With the lock held: the selection taken from a cdc-stack goes, and with it the
+        prerequisite results that covered it. Kept, they would pass for the default set this
+        session is back on: a load of tables they never saw, and an infrastructure sized for
+        no table, because only a prerequisite run pins that set."""
+        self.selection = TableSelection()
+        self.selection_touched = False
+        if self._prereq_reports:
+            self._prereq_reports.clear()
+            self.active_substep = None  # back to Prerequisites, the next thing to do
 
     def _data_migration_done(self) -> bool:
         """Whether the bound session's Data Migration step is done (``False`` unbound)."""
@@ -2923,6 +2932,9 @@ class DataMigrationState:
         before."""
         with self._lock:
             if (tuple(self.selection.selected_tables), bool(self.selection_touched)) != expected:
+                if not self.selection_touched:
+                    # The checked set was dropped during the run (its cdc-stack is gone).
+                    self._prereq_reports.clear()
                 return False
             if (
                 getattr(self, "job_id", None) is not None

@@ -523,8 +523,9 @@ This happens after you attach the stack, or without an attach when the stack has
 this session uses. The table list names the stack that the selection came from.
 
 To migrate other tables, delete that CDC infrastructure on the CDC step, if no other migration
-uses it. The tables that you converted in Schema Conversion are then selected again. If Data
-Migration is already complete in this session, choose **Start over** instead.
+uses it. The tables that you converted in Schema Conversion are then selected again. Run the
+prerequisite checks again before you continue. If Data Migration is already complete in this
+session, choose **Start over** instead.
 
 #### Use a Manual start point (MySQL)
 

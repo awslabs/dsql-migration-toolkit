@@ -4869,10 +4869,10 @@ def _render_cdc_infra_deploy_action(
     _prereq_block = cdc_prerequisite_block_reason(
         migration_state.get_prereq_report(MigrationMode.CDC),
         # The reports are never persisted, so a reconnected Full-load-+-CDC run
-        # legitimately has none. (Nothing CLEARS them either -- an earlier version of
-        # this comment said the Full Load does, which was never true: the start path
-        # only records prereq_gated_mode. A report therefore outlives the selection it
-        # covered, which is why the run guard also checks its scope.) The run could
+        # legitimately has none. (The Full Load does not clear them -- an earlier version
+        # of this comment said it does, which was never true: the start path only records
+        # prereq_gated_mode. A report therefore outlives a selection the operator changes,
+        # which is why the run guard also checks its scope.) The run could
         # only have STARTED once the CDC-superset checks passed, and THAT is recorded
         # durably -- use it instead of re-demanding the checks.
         cdc_checks_already_passed=(

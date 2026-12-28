@@ -1965,9 +1965,9 @@ def prereq_report_covered_tables(report: Optional[PrerequisiteReport]) -> set[st
     Derived from the report itself rather than tracked as new state: the checker emits one
     ``TABLE_PRIMARY_KEY`` and one ``TARGET_SCHEMA_READY`` result per selected table, each
     carrying that table in ``target`` (``core/prerequisites.py``), so the covered set is
-    already in the object. That matters because the reports are never persisted and nothing
-    clears them -- a report outlives the selection it was run for, and recording the scope
-    separately would add a second thing to keep in sync.
+    already in the object. That matters because the reports are never persisted and a tick
+    does not clear them -- a report outlives the selection it was run for, and recording the
+    scope separately would add a second thing to keep in sync.
 
     Returns an empty set for ``None`` or a report with no per-table results (a mode whose
     checks are all table-independent), which callers must read as "scope unknown", not as
@@ -4551,8 +4551,9 @@ def cdc_prerequisite_block_reason(
 
     ``cdc_checks_already_passed`` excuses an ABSENT report. The reports live in process
     memory only and are deliberately never persisted, so they vanish on an app restart.
-    (Nothing clears them otherwise -- this docstring used to claim the Full Load does,
-    which was never true; the start path only records the gated mode.) Without this the
+    (Otherwise they go only with a selection taken from a cdc-stack -- this docstring used
+    to claim the Full Load clears them, which was never true; the start path only records
+    the gated mode.) Without this the
     gate
     punished the normal Full-load-+-CDC flow: run the CDC prerequisites, let the load
     finish, and "Deploy CDC infrastructure" was blocked telling you to run checks you
