@@ -79,23 +79,28 @@ def test_the_websocket_is_passed_through() -> None:
 
 _MAIN = """
 import asyncio, json, httpx
-from nicegui import core
+from nicegui import core, ui
 import dsql_migrator.ui.app as app_module
+
+@ui.page("/broken")
+def _broken():
+    raise RuntimeError("boom")
 
 app_module.main()  # ui.run returns at once in user simulation
 
 async def policies():
     async with core.app.router.lifespan_context(core.app):
-        transport = httpx.ASGITransport(core.app)
+        transport = httpx.ASGITransport(core.app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as http:
-            page = await http.get("/")
-            return [page.status_code, page.headers.get_list("content-security-policy")]
+            pages = [await http.get(path) for path in ("/", "/nowhere", "/broken")]
+            return [[p.status_code, p.headers.get_list("content-security-policy")] for p in pages]
 
 print(json.dumps(asyncio.run(policies())))
 """
 
 
-def test_the_app_sends_it_with_the_page(tmp_path: Path) -> None:
+def test_the_app_sends_it_with_every_page(tmp_path: Path) -> None:
+    # The 500 page is sent outside every middleware that is added to the app, so it had none.
     env = {k: v for k, v in os.environ.items() if not k.startswith((ENV_PREFIX, "AWS_"))}
     env.update(
         {
@@ -113,4 +118,6 @@ def test_the_app_sends_it_with_the_page(tmp_path: Path) -> None:
         timeout=120,
     )
     assert done.returncode == 0, done.stderr[-2000:]
-    assert json.loads(done.stdout.strip().splitlines()[-1]) == [200, [CONTENT_SECURITY_POLICY]]
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == [
+        [status, [CONTENT_SECURITY_POLICY]] for status in (200, 404, 500)
+    ]

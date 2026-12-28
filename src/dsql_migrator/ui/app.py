@@ -1831,7 +1831,12 @@ def main() -> None:
         await build_when_connected(client, _build)
 
     restrict_allowed_hosts(app, config)
-    app.add_middleware(ContentSecurityPolicyMiddleware)
+    # Around the whole app, not with add_middleware: the 500 page is sent outside every
+    # middleware that is added.
+    build_middleware_stack = app.build_middleware_stack
+    app.build_middleware_stack = (  # type: ignore[method-assign]
+        lambda: ContentSecurityPolicyMiddleware(build_middleware_stack())
+    )
     ui.run(
         host=config.app_host,
         port=config.app_port,
