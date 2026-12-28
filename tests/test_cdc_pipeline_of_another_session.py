@@ -969,6 +969,34 @@ def test_a_refused_apply_job_leaves_the_step_as_it_was(
     )
 
 
+@pytest.mark.parametrize("go", [_apply_all, _retry_failed])
+def test_an_apply_job_that_fails_is_not_put_back_as_a_refused_one(monkeypatch, go) -> None:
+    # It may have dropped tables, so the Done step and the results from before it do not hold.
+    from dsql_migrator.core.job_manager import JobManager
+
+    s = _replace(monkeypatch, results=_failed_items())
+    step = WorkflowStep.SCHEMA_CONVERSION
+    s.session.set_workflow(with_status(s.session.workflow, step, StepStatus.DONE))
+    s.session.set_schema_conversion_skipped(True)
+    go(s)
+    s.ui.click("Confirm REPLACE")
+
+    def _dies(*_a, **_k):
+        raise RuntimeError("the target closed the connection")
+
+    monkeypatch.setattr(sc, "run_schema_apply", _dies)
+    jobs, timers = JobManager(), []
+    s.conv_state.job_id = jobs.submit(s.jobs.works[-1])
+    jobs.wait(s.conv_state.job_id)
+    monkeypatch.setattr(s.ui, "timer", lambda _seconds, fn, **_k: timers.append(fn))
+    sc._install_poll_timer(s.ui, jobs, s.session, s.conv_state, lambda: None)
+    timers[-1]()
+    assert get_status(s.session.workflow, step) is StepStatus.FAILED
+    assert not is_prerequisite_met(s.session.workflow, WorkflowStep.FULL_LOAD)
+    assert not s.session.schema_conversion_skipped
+    assert "the target closed the connection" in s.conv_state.error
+
+
 @pytest.mark.parametrize("mode,button", [
     (ApplyMode.REPLACE, "Confirm REPLACE"), (ApplyMode.SKIP_IF_EXISTS, "Replace"),
 ])
