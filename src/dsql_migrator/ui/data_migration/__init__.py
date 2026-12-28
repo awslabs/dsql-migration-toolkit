@@ -979,6 +979,7 @@ def build_data_migration_screen(
             for c in (getattr(_previous, "chunks", None) or ())
             if getattr(c, "indexes_pending", False)
         } & set(names)
+        prior_index_builds = getattr(_previous, "index_builds", None)
 
         def work(handle: JobHandle) -> None:
             run_full_load(
@@ -994,6 +995,7 @@ def build_data_migration_screen(
                 # above (its probe runs off the event loop).
                 start_point_refusal=lambda: new_start_point_refusal(migration_state, _engine),
                 carried_index_pending=carried_index_pending,
+                prior_index_builds=prior_index_builds,
             )
 
         reset_stale_manual_start_point(

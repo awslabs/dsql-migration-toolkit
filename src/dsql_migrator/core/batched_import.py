@@ -2649,18 +2649,21 @@ def _default_connection_factory(target: TargetConnectionConfig) -> ConnectionFac
 
 
 def _index_name_of(ddl: str) -> str:
-    """Extract the index name from a ``CREATE [UNIQUE] INDEX ASYNC <name> ON ...``.
+    """Extract the index name from a ``CREATE [UNIQUE] INDEX ASYNC <name> ON ...``: a quoted
+    one as written, an unquoted one folded, as the catalog names it.
 
     Best-effort labelling for a failure message so the operator can identify WHICH
     index did not get created. Falls back to a truncated DDL when the shape is
     unexpected (the DDL is tool-generated, so it never carries row values).
     """
     match = re.search(
-        r'CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:ASYNC\s+)?"?([^"\s(]+)"?',
+        r'CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:ASYNC\s+)?(?:"((?:[^"]|"")+)"|([^"\s(]+))',
         ddl,
         re.IGNORECASE,
     )
-    return match.group(1) if match else ddl[:60]
+    if match is None:
+        return ddl[:60]
+    return match.group(1).replace('""', '"') if match.group(1) else match.group(2).lower()
 
 
 # The index a unique violation's primary message names: PostgreSQL and Aurora DSQL write

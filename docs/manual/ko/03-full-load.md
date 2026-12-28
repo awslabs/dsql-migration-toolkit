@@ -244,9 +244,9 @@ Aurora DSQL은 인덱스를 백그라운드에서 빌드하므로, 적재가 끝
 | 메시지 | 의미 | 할 일 |
 |---|---|---|
 | *Waiting for Aurora DSQL to build the secondary indexes of N recreated table(s) before loading* | 인덱스가 다 빌드되거나 10분이 지나면 적재를 시작합니다. | 없습니다. |
-| *Aurora DSQL is building secondary indexes: n of m built* | 데이터는 적재되었습니다. 아직 빌드 중인 인덱스가 필요한 쿼리는 당분간 느립니다. | 다음 단계로 넘어갑니다. |
+| *Aurora DSQL is building secondary indexes: n of m built* | 데이터는 적재되었습니다. 아직 빌드 중인 인덱스가 필요한 쿼리는 당분간 느립니다. | 다음 단계로 넘어갑니다. 단, 알림에 이름이 나온 고유 인덱스는 cut over 전에 빌드가 끝나야 합니다. |
 | *Secondary indexes built: all m* | 모든 인덱스가 준비되었습니다. | 없습니다. |
-| *UNIQUE index build failed: a constraint is missing* 또는 *Secondary index builds failed* | Aurora DSQL이 인덱스를 빌드하지 못했습니다. 고유 인덱스라면 제약이 빠진 상태입니다. | cut over 전에, 표 아래의 절차대로 고칩니다. |
+| *UNIQUE index build failed: a constraint is missing*, *UNIQUE index not created: a constraint is missing* 또는 *Secondary index builds failed* | Aurora DSQL이 인덱스를 빌드하거나 만들지 못했습니다. 고유 인덱스라면 제약이 빠진 상태입니다. | cut over 전에, 표 아래의 절차대로 고칩니다. |
 | *Secondary indexes not created yet (N table(s))* | 이 인덱스를 만들기 전에 실행이 끝났습니다. 빠진 데이터는 없습니다. | **Retry unfinished tables**를 선택합니다. 데이터를 다시 적재하지 않고 인덱스만 만듭니다. |
 | 인덱스가 **not confirmed**로 표시됨 | 인덱스를 만드는 중에 연결이 끊겼습니다. 인덱스가 이미 있을 수 있습니다. | Aurora DSQL에서 테이블을 확인하고, 인덱스가 없을 때만 만듭니다. |
 
@@ -255,6 +255,10 @@ Aurora DSQL은 인덱스를 백그라운드에서 빌드하므로, 적재가 끝
 1. 알림에 나온 원인을 해결합니다. 고유 인덱스라면 중복된 행을 없앱니다.
 2. 테이블에 그 인덱스가 아직 남아 있으면 삭제합니다.
 3. 인덱스를 다시 만듭니다.
+
+이 알림은 인덱스가 유효해질 때까지 남아 있습니다. 도구를 다시 시작하거나 **Append**로 다시 실행해도 없어지지
+않습니다. 고유 인덱스는 **Cut over** 화면에서 한 번 더
+확인합니다([§10.4](10-cut-over.md#고유-인덱스-확인하기)).
 
 ### 타깃 테이블의 트리거
 

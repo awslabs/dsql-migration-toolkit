@@ -252,9 +252,9 @@ The step shows one of these messages:
 | Message | What it means | What to do |
 |---|---|---|
 | *Waiting for Aurora DSQL to build the secondary indexes of N recreated table(s) before loading* | The load starts when the indexes are built, or after 10 minutes. | Nothing. |
-| *Aurora DSQL is building secondary indexes: n of m built* | The data is loaded. Queries that need an unfinished index are slower for now. | Continue with the next step. |
+| *Aurora DSQL is building secondary indexes: n of m built* | The data is loaded. Queries that need an unfinished index are slower for now. | Continue with the next step. Before cut over, wait for the unique indexes that the notice names. |
 | *Secondary indexes built: all m* | Every index is ready. | Nothing. |
-| *UNIQUE index build failed: a constraint is missing*, or *Secondary index builds failed* | Aurora DSQL could not build an index. For a unique index, a constraint is missing. | Fix it before cut over, as described after this table. |
+| *UNIQUE index build failed: a constraint is missing*, *UNIQUE index not created: a constraint is missing*, or *Secondary index builds failed* | Aurora DSQL could not build or create an index. For a unique index, a constraint is missing. | Fix it before cut over, as described after this table. |
 | *Secondary indexes not created yet (N table(s))* | The run ended before it created these indexes. No data is missing. | Choose **Retry unfinished tables**. It creates the indexes without reloading data. |
 | An index is **not confirmed** | The connection failed while the index was created, so the index may exist. | Check the table on Aurora DSQL. Create the index only if it is missing. |
 
@@ -263,6 +263,10 @@ The step shows one of these messages:
 1. Fix the cause that the notice names. For a unique index, remove the duplicate rows.
 2. If the table still lists the index, drop it.
 3. Create the index again.
+
+The notice stays until the index is valid, also after the tool restarts and after another run with
+**Append**. The **Cut over** screen checks the unique indexes again
+([§10.4](10-cut-over.md#check-the-unique-indexes)).
 
 ### Triggers on the target tables
 

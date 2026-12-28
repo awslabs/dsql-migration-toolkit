@@ -106,6 +106,7 @@ from dsql_migrator.ui.data_migration._cdc_status import (
 from dsql_migrator.ui.data_migration._cdc_state import cdc_streaming_started
 from dsql_migrator.ui.data_migration._index_builds import (
     index_builds_pending,
+    index_failure_record,
     render_index_builds,
 )
 
@@ -3413,6 +3414,17 @@ def _render_full_load_progress(
         for message in _index_records.get(row.table)
         or ([row.error_message] if str(row.error_message).startswith(index_prefix) else [])
     ]
+
+    def _index_of(row: "FullLoadTableRow") -> "tuple[str, str]":
+        build = index_failure_record(row.table, str(row.error_message).split(": ", 1)[1])
+        return build.table, build.index
+
+    # The job's record holds each of them until Aurora DSQL has it (the step reads them again):
+    # one created by hand since leaves this notice too.
+    _builds = getattr(job, "index_builds", None)
+    if _builds is not None:
+        _open = {(b.table, b.index) for b in (*_builds.building, *_builds.failures)}
+        index_only = [row for row in index_only if _index_of(row) in _open]
     terminal = job.status in ("DONE", "FAILED", "CANCELLED")
 
     def _ai_btn(
@@ -3755,10 +3767,11 @@ def _render_full_load_progress(
                     message=row.error_message,
                     tone="info",
                 )
-    # P4b: Aurora DSQL's builds of the indexes the run DID submit (above: the ones it could
-    # not), read from the persisted record the step's background watch keeps current.
-    if terminal and getattr(job, "index_builds", None) is not None:
-        render_index_builds(ui, job)
+    # P4b: Aurora DSQL's builds of the indexes the run submitted, and the ones it could not
+    # create that the notice above does not name (its error log is gone after a restart), read
+    # from the persisted record the step's background watch keeps current.
+    if terminal and _builds is not None:
+        render_index_builds(ui, job, listed={_index_of(row) for row in index_only})
 
     # Prefer the FULL per-row records: one entry per dropped row. Falls back to the
     # per-table view when the caller passed none (an older call site, or a restored

@@ -195,9 +195,9 @@ Aurora DSQL は、インデックスをバックグラウンドで構築しま�
 | メッセージ | 意味 | 対処 |
 |---|---|---|
 | *Waiting for Aurora DSQL to build the secondary indexes of N recreated table(s) before loading* | インデックスの構築が終わるか、10 分が過ぎると、ロードが始まります。 | 不要です。 |
-| *Aurora DSQL is building secondary indexes: n of m built* | データはロード済みです。構築中のインデックスを必要とするクエリは、しばらく遅くなります。 | 次のステップに進みます。 |
+| *Aurora DSQL is building secondary indexes: n of m built* | データはロード済みです。構築中のインデックスを必要とするクエリは、しばらく遅くなります。 | 次のステップに進みます。ただし、通知に名前が表示された一意インデックスは、切り替えの前に構築が終わるまで待ちます。 |
 | *Secondary indexes built: all m* | すべてのインデックスを使えます。 | 不要です。 |
-| *UNIQUE index build failed: a constraint is missing* または *Secondary index builds failed* | Aurora DSQL がインデックスを構築できませんでした。一意インデックスの場合は、制約が欠けています。 | 切り替えの前に、この表の後の手順で修正します。 |
+| *UNIQUE index build failed: a constraint is missing*、*UNIQUE index not created: a constraint is missing* または *Secondary index builds failed* | Aurora DSQL がインデックスを構築または作成できませんでした。一意インデックスの場合は、制約が欠けています。 | 切り替えの前に、この表の後の手順で修正します。 |
 | *Secondary indexes not created yet (N table(s))* | これらのインデックスを作成する前に、実行が終わりました。データの欠落はありません。 | **Retry unfinished tables** を選択します。データをロードし直さずに、インデックスを作成します。 |
 | インデックスが **not confirmed** と表示される | インデックスの作成中に接続が切れました。インデックスは作成されている可能性があります。 | Aurora DSQL でテーブルを確認します。インデックスがない場合だけ作成します。 |
 
@@ -206,6 +206,8 @@ Aurora DSQL は、インデックスをバックグラウンドで構築しま�
 1. 通知に示された原因を取り除きます。一意インデックスの場合は、重複した行を削除します。
 2. テーブルにまだそのインデックスが残っている場合は、削除します。
 3. インデックスをもう一度作成します。
+
+この通知は、インデックスが有効になるまで残ります。ツールを再起動しても、**Append** でもう一度実行しても消えません。一意インデックスは、**Cut over** 画面でもう一度確認されます ([§10.4](10-cut-over.md#一意インデックスを確認する))。
 
 ### ターゲットのテーブルのトリガー
 

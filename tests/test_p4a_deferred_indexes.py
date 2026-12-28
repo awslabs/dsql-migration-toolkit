@@ -45,7 +45,13 @@ from dsql_migrator.core.batched_import import (
 from dsql_migrator.core.converter import TableConversion
 from dsql_migrator.core.error_log import ErrorLogStore
 from dsql_migrator.core.job_manager import JobManager
-from dsql_migrator.core.models import ChunkState, MigrationJob, StepStatus
+from dsql_migrator.core.models import (
+    ChunkState,
+    IndexBuild,
+    IndexBuilds,
+    MigrationJob,
+    StepStatus,
+)
 from dsql_migrator.ui.data_migration._full_load_engine import (
     BatchedTableMigrator,
     FullLoadIncompleteError,
@@ -396,6 +402,7 @@ def test_an_unreachable_target_leaves_the_table_and_the_rest_flagged(prig) -> No
     assert r.counts == (0, 0, 2)
     # The permanent failure it carried is recorded, as any index failure is.
     assert any("UNIQUE ix_b0" in e and e.startswith("index not created") for e in r.errors)
+    assert [(f.table, f.index) for f in r.handle.job.index_builds.failures] == [(B, "ix_b0")]
     assert _pass_lines(prig.activity)[-1] == ("warning", (
         "Aurora DSQL did not answer while secondary indexes were submitted: 2 table(s) still "
         "need them (their data is loaded); Retry unfinished tables submits them without "
@@ -417,6 +424,30 @@ def test_a_failed_index_never_fails_the_table(prig) -> None:
         "index not created: UNIQUE ix_a: 23505 could not create unique index — the table's "
         "DATA loaded completely; add the index later or reduce the table's index count "
         "(Aurora DSQL allows 24 per table, including the primary key)"]
+    # And kept in the job's record: the error log is gone after a restart.
+    record = r.handle.job.index_builds
+    assert (record.submitted, record.failed, record.building) == (1, 1, [])
+    assert [(f.table, f.index, f.unique, f.job_id, f.details) for f in record.failures] == [
+        (A, "ix_a", True, None, "23505 could not create unique index")]
+
+
+def test_an_index_not_confirmed_is_recorded_as_a_build_to_look_for(prig) -> None:
+    from dsql_migrator.core.batched_import import UNCONFIRMED_INDEX_NOTE
+
+    class _Unconfirmed(_PassImporter):
+        def _create(self, ddls):
+            super()._create(ddls)
+            return 0, [f"UNIQUE {d}: XX000 internal error {UNCONFIRMED_INDEX_NOTE}"
+                       for d in ddls]
+
+    prig.importer.__class__ = _Unconfirmed
+    prig.whole.update({A: {"ddls": ["ix_a"]}})
+    r = prig([g137._table(A)], replace=[A])
+    # It may exist after all, so it is not recorded as a missing constraint.
+    record = r.handle.job.index_builds
+    assert (record.submitted, record.failed, record.failures) == (1, 0, [])
+    assert [(b.table, b.index, b.unique, b.job_id, b.details) for b in record.building] == [
+        (A, "ix_a", True, None, None)]
 
 
 def test_with_nothing_to_load_the_pass_completes_the_carried_flags(prig) -> None:
@@ -885,6 +916,34 @@ def test_a_fresh_append_run_carries_the_pending_indexes(monkeypatch) -> None:
     assert not any(c.indexes_pending for c in job.chunks)
 
 
+@pytest.mark.parametrize("replace, kept", [((), ["ux_orders"]), (("orders",), [])])
+def test_a_fresh_run_keeps_the_missing_indexes_of_the_tables_it_appends_to(
+        monkeypatch, replace, kept) -> None:
+    monkeypatch.setenv("DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM", "1")
+    prior = IndexBuilds(
+        submitted=5, completed=2, failed=2, completed_by_table={"orders": 2},
+        building=[IndexBuild(table="customers", index="ix_c", job_id="j-9")],
+        failures=[IndexBuild(table="orders", index="ux_orders", unique=True, details="boom"),
+                  IndexBuild(table="not.in.run", index="ux_other", unique=True)])
+    migrator, tables = _thread_migrator([], replace=replace)
+    job = _run(lambda h: run_full_load(h, tables, migrator=migrator, error_log=ErrorLogStore(),
+                                       prior_index_builds=prior))
+    assert job.status == "DONE", job._error
+    record = job.index_builds
+    # A table the run recreates got a new relation: its old records left with the old one.
+    assert [f.index for f in record.failures] == kept
+    assert [b.index for b in record.building] == ["ix_c"]
+    assert (record.submitted, record.completed, record.failed) == (
+        1 + len(kept), 0, len(kept))
+    assert prior.submitted == 5  # the previous job's own record is not touched
+
+
+def test_a_fresh_run_with_nothing_unsettled_before_it_starts_no_record() -> None:
+    done = IndexBuilds(submitted=2, completed=2, completed_by_table={"orders": 2})
+    assert engine._unsettled_index_builds(done, ["orders"]) is None
+    assert engine._unsettled_index_builds(None, ["orders"]) is None
+
+
 # ---------------------------------------------------------------------------
 # 4. The persisted flag
 # ---------------------------------------------------------------------------
@@ -1290,6 +1349,8 @@ def test_a_fresh_run_carries_the_previous_runs_pending_indexes(monkeypatch) -> N
     job = _job("FAILED", [_c("app.a", indexes_pending=True), _c("app.b"),
                           _c("app.c", "FAILED", indexes_pending=True)],
                counts={"app.a": 1, "app.b": 1, "app.c": 1})
+    job.index_builds = IndexBuilds(submitted=1, failed=1, failures=[
+        IndexBuild(table="app.b", index="ux_b", unique=True)])
     s = _screen(monkeypatch, job=job, selected=["app.a", "app.b"])
     captured: dict = {}
     monkeypatch.setattr(dm, "_render_full_load_step", lambda *_a, **kw: captured.update(kw))
@@ -1301,6 +1362,8 @@ def test_a_fresh_run_carries_the_previous_runs_pending_indexes(monkeypatch) -> N
     work(SimpleNamespace(job_id="job-2"))
     # app.c owes them too (its reload failed with the flag) but is not in this run.
     assert runs[0]["carried_index_pending"] == {"app.a"}
+    # The previous run's failed and running builds go along: an append creates no index.
+    assert runs[0]["prior_index_builds"] == job.index_builds
 
 
 def test_the_completeness_verdict_does_not_call_the_load_complete_while_indexes_are_owed(

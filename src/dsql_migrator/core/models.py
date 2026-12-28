@@ -1366,8 +1366,9 @@ class IndexBuild(BaseModel):
     ``index`` is the name the catalog stores; ``job_id`` the build's id the statement
     answered with (``None`` when it answered none), read back from ``sys.jobs`` by that id.
     ``details`` (a failed build only) is Aurora DSQL's reason, first line, with any
-    ``Key (...)=(...)`` part removed: value-free (Property 7). A failed UNIQUE build is a
-    missing constraint. Frozen; fields are left out of the payload while unset.
+    ``Key (...)=(...)`` part removed: value-free (Property 7). A failure with no ``job_id`` is
+    an index whose ``CREATE`` itself failed. A failed UNIQUE build is a missing constraint.
+    Frozen; fields are left out of the payload while unset.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
