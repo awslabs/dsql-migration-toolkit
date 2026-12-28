@@ -7001,6 +7001,9 @@ def run_full_load(
     # The previous Full Load's record of its index builds: a table this run appends to keeps
     # the ones still building or failed, so a missing UNIQUE index stays on the step.
     prior_index_builds: "Optional[IndexBuilds]" = None,
+    # Called once the run is not refused, before it reads or writes anything: the caller
+    # drops what the previous load left (its validation, its applied foreign keys...).
+    on_accepted: "Optional[Callable[[], None]]" = None,
 ) -> None:
     """Drive the Full Load export/import pipeline for the selected ``tables``.
 
@@ -7040,6 +7043,8 @@ def run_full_load(
             detail=f"nothing was read or written: {refusal}",
         )
         raise FullLoadRefusedError(refusal)
+    if on_accepted is not None:
+        on_accepted()
     _carried = set(carried_index_pending or ()) & set(table_names)
 
     def _seed(job: MigrationJob) -> None:
@@ -7692,6 +7697,8 @@ def run_full_load_retry(
     # Asked on this thread before anything is read or written, with the tables this retry
     # reloads: the refusal (a CDC pipeline writes to one of them), or None.
     refusal_for: "Optional[Callable[[Sequence[str]], Optional[str]]]" = None,
+    # See run_full_load.
+    on_accepted: "Optional[Callable[[], None]]" = None,
 ) -> None:
     """Re-run Full Load for only the previously failed ``tables_to_retry``.
 
@@ -7794,6 +7801,8 @@ def run_full_load_retry(
             detail=f"nothing was read or written: {refusal}",
         )
         raise FullLoadRefusedError(refusal)
+    if on_accepted is not None:
+        on_accepted()
     handle.update(_seed)
     # A retry had NO run-level line at all, so the most common replace-one-table case --
     # the per-table Reload, and "Exclude column & reload", which FORCE a replace for that

@@ -54,6 +54,16 @@ def _utc(moment: datetime) -> datetime:
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
 
 
+@dataclass(frozen=True)
+class BeforeLoad:
+    """The job and the step statuses a session had when it submitted a Full Load, Retry or
+    Reload."""
+
+    job_id: Optional[str]
+    full_load: StepStatus
+    validation: StepStatus
+
+
 class DataMigrationState:
     """Per-session Data Migration sub-flow state (selection, prereqs, job, errors).
 
@@ -74,6 +84,10 @@ class DataMigrationState:
         # fallback for tests / call sites that construct a state without a session.
         self._session: object = None
         self.job_id: Optional[str] = None
+        # What the last submitted Full Load, Retry or Reload took the place of, and why its
+        # job thread refused it (undo_refused_load). Neither is persisted.
+        self.before_load: Optional[BeforeLoad] = None
+        self.load_refusal: Optional[str] = None
         self._error: Optional[str] = None
         # The migration type selected when _error was recorded, so the screen can tell
         # a live failure from one carried over across a type switch. None = unknown.
@@ -3247,10 +3261,11 @@ class DataMigrationState:
             return self._error_migration_type
 
     def clear_outputs(self) -> None:
-        """Discard the previous error before a (re-)run."""
+        """Discard the previous error, or refusal, before a (re-)run."""
         with self._lock:
             self._error = None
             self._error_migration_type = None
+            self.load_refusal = None
 
 
 # Everything ``build_data_migration_screen`` attaches to the state at BUILD time. The

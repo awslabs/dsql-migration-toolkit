@@ -23446,7 +23446,7 @@ def test_a_reload_that_replaces_a_table_clears_the_stale_fk_result() -> None:
     # 2. a retry clears it ONLY when it will actually replace a table -- an append-only
     #    retry leaves the constraints in place, and clearing then would nag for no reason.
     retry = src[src.index("retry_replace = ("):]
-    retry = retry[:retry.index("_retry_conversion, _applied_retry_conversion = ")]
+    retry = retry[:retry.index("job_manager.submit(work)")]
     assert "if retry_replace:" in retry, (
         "the retry's clear must be scoped to replacements:\n" + retry
     )

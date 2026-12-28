@@ -358,6 +358,7 @@ _LOGGER = logging.getLogger(__name__)
 # ``dm.<name>`` readers.
 # ---------------------------------------------------------------------------
 from dsql_migrator.ui.data_migration._state import (
+    BeforeLoad,
     DataMigrationState,
     DataMigrationStore,
 )
@@ -784,6 +785,13 @@ def build_data_migration_screen(
         )
         return True
 
+    def _before_load() -> BeforeLoad:
+        return BeforeLoad(
+            job_id=migration_state.job_id,
+            full_load=get_status(session.workflow, WorkflowStep.FULL_LOAD),
+            validation=get_status(session.workflow, WorkflowStep.VALIDATION),
+        )
+
     def runner() -> None:
         if _refuse_second_load():
             return
@@ -958,34 +966,41 @@ def build_data_migration_screen(
         migrator = migrator_factory(inputs)
         error_log = migration_state.error_log
 
-        migration_state.clear_outputs()
-        # A new load supersedes any previous foreign-key application: nothing cleared
-        # `fk_apply_result`, so the card kept reporting "N applied -- referential integrity
-        # is in place" for constraints this run may be about to destroy (a replace DROPs the
-        # table, and DSQL drops its foreign keys with it). Clearing makes the step fall back
-        # to "N foreign key(s) not yet applied" with the action offered -- true and
-        # actionable. NOT done inside clear_outputs(): its other caller is the read-only
-        # prerequisite check, which must not touch foreign-key state. G142: Aurora DSQL's
-        # validation record of those keys and Cut over's own result go too, so an old
-        # settled read can never open Finish over keys this run drops.
-        migration_state.forget_applied_foreign_keys()
-        # ...and so does the last validation. A retry or a per-table reload keeps it: a
-        # re-check of the reloaded tables updates that result.
-        migration_state.discard_validation(job_manager)
-        # A NEW run is a NEW decision, so the previous run's accepted gap does not carry
-        # into it. It used to: the flag was read at run time, so an operator who accepted a
-        # 3-row gap and then pressed "Re-run Full Load" got a run that finished green with
-        # "you accepted that gap" for a gap they had never been shown. Scoping the old flag
-        # by gap SIZE (``accepted_quarantine_rows``) was not enough either -- three DIFFERENT
-        # rows, or three rows in a DIFFERENT table, are the same count, and the operator
-        # consented to specific rows, not to a number. It is also exactly backwards for the
-        # commonest reason to re-run: having fixed the offending source values, the operator
-        # needs to SEE whether the gap is gone, and a carried-over acceptance hides that.
-        #
-        # Only the START path clears it. A RETRY (see ``_retry_failed_tables``) continues the
-        # SAME run's unfinished work, and the operator already consented to that run's gap,
-        # so re-asking there would be a click for nothing.
-        migration_state.set_accept_quarantined_rows(False)
+        def _supersede_previous_load() -> None:
+            # On the job thread, once the run is not refused: a refused one reads and writes
+            # nothing, so what the previous load left must survive it.
+            migration_state.clear_outputs()
+            # A new load supersedes any previous foreign-key application: nothing cleared
+            # `fk_apply_result`, so the card kept reporting "N applied -- referential integrity
+            # is in place" for constraints this run may be about to destroy (a replace DROPs the
+            # table, and DSQL drops its foreign keys with it). Clearing makes the step fall back
+            # to "N foreign key(s) not yet applied" with the action offered -- true and
+            # actionable. NOT done inside clear_outputs(): its other caller is the read-only
+            # prerequisite check, which must not touch foreign-key state. G142: Aurora DSQL's
+            # validation record of those keys and Cut over's own result go too, so an old
+            # settled read can never open Finish over keys this run drops.
+            migration_state.forget_applied_foreign_keys()
+            # ...and so does the last validation. A retry or a per-table reload keeps it: a
+            # re-check of the reloaded tables updates that result.
+            migration_state.discard_validation(job_manager)
+            # A NEW run is a NEW decision, so the previous run's accepted gap does not carry
+            # into it. It used to: the flag was read at run time, so an operator who accepted a
+            # 3-row gap and then pressed "Re-run Full Load" got a run that finished green with
+            # "you accepted that gap" for a gap they had never been shown. Scoping the old flag
+            # by gap SIZE (``accepted_quarantine_rows``) was not enough either -- three DIFFERENT
+            # rows, or three rows in a DIFFERENT table, are the same count, and the operator
+            # consented to specific rows, not to a number. It is also exactly backwards for the
+            # commonest reason to re-run: having fixed the offending source values, the operator
+            # needs to SEE whether the gap is gone, and a carried-over acceptance hides that.
+            #
+            # Only the START path clears it. A RETRY (see ``_retry_failed_tables``) continues the
+            # SAME run's unfinished work, and the operator already consented to that run's gap,
+            # so re-asking there would be a click for nothing.
+            migration_state.set_accept_quarantined_rows(False)
+            reset_stale_manual_start_point(
+                migration_state, migration_state.migration_type, session_source_type(session)
+            )
+
         # Record WHICH prerequisite mode cleared the gate for this run. The reports
         # are not persisted, so the run-guard excuses an absent report once a run
         # exists; scoping that excuse to this mode is what stops a later switch to a
@@ -994,6 +1009,7 @@ def build_data_migration_screen(
         migration_state.set_prereq_gated_mode(
             prereq_mode_for_type(migration_state.migration_type)
         )
+        before_load = _before_load()
         session.set_workflow(
             with_status(
                 with_status(
@@ -1022,8 +1038,6 @@ def build_data_migration_screen(
                 tables,
                 migrator=migrator,
                 error_log=error_log,
-                accept_quarantined_rows=migration_state.accept_quarantined_rows,
-                accepted_quarantine_rows=migration_state.accepted_quarantine_rows,
                 inputs=inputs,
                 # G25: the same gate, re-read on the job thread before the run seeds a chunk
                 # or captures its watermark -- the CDC state can change after the check
@@ -1033,11 +1047,10 @@ def build_data_migration_screen(
                 or cdc_writers_refusal(session, migration_state, names),
                 carried_index_pending=carried_index_pending,
                 prior_index_builds=prior_index_builds,
+                on_accepted=_supersede_previous_load,
             )
 
-        reset_stale_manual_start_point(
-            migration_state, migration_state.migration_type, session_source_type(session)
-        )
+        migration_state.before_load = before_load
         _mark_overlay_use(migration_state, inputs.overlay_columns)
         migration_state.job_id = job_manager.submit(work)
         # Mirror the Full Load start into the AI activity feed (deterministic; the
@@ -1065,6 +1078,7 @@ def build_data_migration_screen(
             None if migration_type is MigrationType.FULL_LOAD_ONLY else _exclusion_capture_tables
         )
         steps = substeps_for_type(migration_type)
+        undo_refused_load(session, migration_state, job_manager)
         # The unified Data Migration step is backed by WorkflowStep.FULL_LOAD for
         # all migration types (its status gates Validation).
         status = get_status(session.workflow, WorkflowStep.FULL_LOAD)
@@ -1654,6 +1668,14 @@ def build_data_migration_screen(
                 )
                 return
 
+            if migration_state.load_refusal and status is not StepStatus.IN_PROGRESS:
+                render_notice(
+                    ui,
+                    tone="warning",
+                    header="The load did not start",
+                    body=f"{migration_state.load_refusal} Nothing was read or written, so the "
+                    "tables on Aurora DSQL are as they were.",
+                )
             error = migration_state.error
             if error and status is not StepStatus.IN_PROGRESS:
                 # An error recorded under a DIFFERENT migration type is carried-over
@@ -2277,16 +2299,6 @@ def build_data_migration_screen(
                     else frozenset(taken_replace | set(recreated_unfinished(current)))
                     & set(names)
                 ) - _index_only  # P4a: an index-only table is never dropped
-                if retry_replace:
-                    # This retry will DROP+recreate these tables, and DSQL drops a table's
-                    # foreign keys with it -- so a previously-applied result no longer
-                    # describes the target. The reachable case is the tool's OWN recovery
-                    # advice: "Exclude column & reload" forces a replace for that table, and
-                    # the card went on claiming referential integrity was in place. An
-                    # append-only retry does NOT invalidate it (the constraints survive and
-                    # would reject a violating row), so this is scoped to replacements.
-                    # G142: with Aurora DSQL's validation record and Cut over's result.
-                    migration_state.forget_applied_foreign_keys()
                 _retry_conversion, _applied_retry_conversion = session_applied_conversions(
                     session, inventory, conv_state
                 )
@@ -2349,13 +2361,8 @@ def build_data_migration_screen(
                 # P4b: the earlier runs' index builds stay watched on the retry's job.
                 prior_index_builds = getattr(current, "index_builds", None)
                 accept_quarantined = migration_state.accept_quarantined_rows
-                # The previous run's failure no longer describes this lineage, exactly as
-                # the first Start clears it: left in place, a reload that fixed the gap
-                # (Exclude column & reload, Change & reload) kept a red "Migration
-                # failed" above "Full Load complete" and a Success step. A failed retry
-                # records its own error again.
-                migration_state.clear_outputs()
                 migration_state.set_active_substep("full_load")
+                before_load = _before_load()
                 session.set_workflow(
                     with_status(
                         session.workflow,
@@ -2363,6 +2370,29 @@ def build_data_migration_screen(
                         StepStatus.IN_PROGRESS,
                     )
                 )
+
+                def _supersede_previous_run() -> None:
+                    # On the job thread, once the retry is not refused (as for a new load).
+                    # The previous run's failure no longer describes this lineage: left in
+                    # place, a reload that fixed the gap (Exclude column & reload, Change &
+                    # reload) kept a red "Migration failed" above "Full Load complete" and a
+                    # Success step. A failed retry records its own error again.
+                    migration_state.clear_outputs()
+                    if retry_replace:
+                        # This retry will DROP+recreate these tables, and DSQL drops a table's
+                        # foreign keys with it -- so a previously-applied result no longer
+                        # describes the target. The reachable case is the tool's OWN recovery
+                        # advice: "Exclude column & reload" forces a replace for that table,
+                        # and the card went on claiming referential integrity was in place. An
+                        # append-only retry does NOT invalidate it (the constraints survive
+                        # and would reject a violating row), so this is scoped to
+                        # replacements. G142: with Aurora DSQL's validation record and Cut
+                        # over's result.
+                        migration_state.forget_applied_foreign_keys()
+                    reset_stale_manual_start_point(
+                        migration_state, migration_state.migration_type,
+                        session_source_type(session),
+                    )
 
                 def work(handle: JobHandle) -> None:
                     run_full_load_retry(
@@ -2396,12 +2426,10 @@ def build_data_migration_screen(
                         refusal_for=lambda asked: cdc_writers_refusal(
                             session, migration_state, asked
                         ),
+                        on_accepted=_supersede_previous_run,
                     )
 
-                reset_stale_manual_start_point(
-                    migration_state, migration_state.migration_type,
-                    session_source_type(session),
-                )
+                migration_state.before_load = before_load
                 _mark_overlay_use(migration_state, retry_inputs.overlay_columns)
                 migration_state.job_id = job_manager.submit(work)
                 ui.notify(
@@ -5821,6 +5849,7 @@ from dsql_migrator.ui.data_migration._full_load_ui import (  # noqa: E402,F401
     _rows_breakdown_tooltip,
     _rows_target_source_cell,
     format_selected_workloads,
+    undo_refused_load,
 )
 
 

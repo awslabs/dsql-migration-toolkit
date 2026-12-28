@@ -76,7 +76,12 @@ def _body(s) -> str:
 
 def test_a_new_full_load_discards_the_validation_result(monkeypatch) -> None:
     from tests.test_g12_table_set_after_load import _loaded as _loaded_job
-    from tests.test_g25_wire_r6b import NAMES, _screen, _step_callbacks
+    from tests.test_g25_wire_r6b import (
+        NAMES,
+        _record_new_start_point_runs,
+        _screen,
+        _step_callbacks,
+    )
 
     s = _screen(monkeypatch, SourceType.MYSQL, job=_loaded_job(), status=StepStatus.DONE)
     s.session.set_migration_type(MigrationType.FULL_LOAD_ONLY)
@@ -87,10 +92,16 @@ def test_a_new_full_load_discards_the_validation_result(monkeypatch) -> None:
     s.state.validation_state_provider = lambda: vstate
     cancelled: list = []
     monkeypatch.setattr(s.jobs, "request_cancel", cancelled.append)
+    runs = _record_new_start_point_runs(monkeypatch)
     s.session.set_workflow(
         with_status(s.session.workflow, WorkflowStep.VALIDATION, StepStatus.DONE))
     _step_callbacks(monkeypatch, s)["start_full_load"]()
-    assert len(s.jobs.submitted) == 1 and s.state.error is None
+    (work,) = s.jobs.submitted
+    assert s.state.error is None
+    # Not before the job thread accepted the run: a refused one reloads nothing.
+    assert vstate.result is not None and cancelled == []
+    work(SimpleNamespace(job_id="job-2"))
+    runs[0][1]["on_accepted"]()
     assert vstate.result is None
     assert cancelled == ["validation-1"]
     assert get_status(s.session.workflow, WorkflowStep.VALIDATION) is StepStatus.NOT_STARTED

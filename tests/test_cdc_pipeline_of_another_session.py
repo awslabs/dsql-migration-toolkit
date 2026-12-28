@@ -58,6 +58,12 @@ from dsql_migrator.ui.data_migration._full_load_engine import (
 )
 from dsql_migrator.ui.data_migration._state import DataMigrationState
 from dsql_migrator.ui.schema_conversion_apply import ApplyMode
+from dsql_migrator.ui.workflow import (
+    WorkflowStep,
+    get_status,
+    is_prerequisite_met,
+    with_status,
+)
 
 import tests.test_g25_wire_r6b as wire
 import tests.test_v596_replace_trigger_disclosure as replace_screen
@@ -513,6 +519,198 @@ def test_a_refused_retry_reads_and_writes_nothing_and_keeps_the_record() -> None
         (c.chunk_id, c.status, c.rows_loaded) for c in prior.chunks
     ]
     assert record.watermark == prior.watermark
+
+
+# ---------------------------------------------------------------------------
+# What a load refused on the job thread leaves behind: the session as it was
+# ---------------------------------------------------------------------------
+
+STARTED_AFTER_THE_CLICK = "started after the click"
+FIRST_READ_FAILED = "the dialog's read failed"
+
+
+def _finished_session(monkeypatch, mtype, *, loaded=True):
+    """The real screen over a real job manager: two tables loaded (one UNIQUE index missing),
+    validated, their foreign keys applied and an accepted gap -- or nothing run yet."""
+    from dsql_migrator.core.job_manager import JobManager
+    from dsql_migrator.core.models import IndexBuild, IndexBuilds
+    from dsql_migrator.ui.validation import ValidationState
+    from tests.test_g12_table_set_after_load import _report
+
+    jobs = JobManager(stall_timeout_seconds=None)
+    job = None
+    if loaded:
+        job = _job("DONE", [_c("app.a", rows_loaded=7), _c("app.b", rows_loaded=9)],
+                   counts={"app.a": 7, "app.b": 9})
+        job.index_builds = IndexBuilds(submitted=1, failed=1, failures=[
+            IndexBuild(table="app.a", index="uq_a", unique=True, details="duplicate key")])
+
+        def _record(live) -> None:
+            live.chunks, live.watermark = job.chunks, job.watermark
+            live.index_builds = job.index_builds
+
+        jobs.wait(jobs.submit(lambda handle: handle.update(_record), job_id="job-1"), timeout=5)
+    s = wire._screen(
+        monkeypatch, SourceType.MYSQL, job=job, jobs=jobs, stack="absent",
+        status=StepStatus.DONE if loaded else StepStatus.NOT_STARTED,
+    )
+    s.session.set_migration_type(mtype)
+    s.session.set_target(TargetConnectionConfig(cluster_endpoint=ENDPOINT, region="us-east-1"))
+    s.session.set_target_verified(True)
+    s.account = _use(monkeypatch, _Account())
+    s.validation = ValidationState()
+    s.state.validation_state_provider = lambda: s.validation
+    if loaded:
+        s.validation.set_result(_report(*wire.NAMES))
+        s.state.set_fk_apply_result((1, 0, 0))
+        s.state.set_accept_quarantined_rows(True, gap=3)
+        s.state.set_cdc_start_mode("manual")
+        s.session.set_workflow(
+            with_status(s.session.workflow, WorkflowStep.VALIDATION, StepStatus.DONE))
+    return s
+
+
+def _left(s) -> dict:
+    return {
+        "job": s.state.job_id,
+        "record": s.jobs.get_status(s.state.job_id) if s.state.job_id else None,
+        "validation": s.validation.result,
+        "foreign keys": s.state.fk_apply_result,
+        "accepted gap": (s.state.accept_quarantined_rows, s.state.accepted_quarantine_rows),
+        "error": s.state.error,
+        "CDC start point": s.state.cdc_start_mode(),
+        "steps": {step: get_status(s.session.workflow, step)
+                  for step in (WorkflowStep.FULL_LOAD, WorkflowStep.VALIDATION)},
+    }
+
+
+def _start_refused(monkeypatch, s, how) -> None:
+    if how == FIRST_READ_FAILED:
+        s.account.stacks.append(_stack())
+        s.account.list_fails = s.account.describe_fails = True
+    s.state.pending_full_load_confirm = True
+    dialog = wire._open_header_dialog(monkeypatch, s, rows=wire.NAMES)
+    assert BLOCKED not in _text(dialog)
+    s.account.list_fails = s.account.describe_fails = False
+    if how == STARTED_AFTER_THE_CLICK:
+        s.account.stacks.append(_stack())
+    wire._confirm_dialog(dialog)
+    s.jobs.wait(s.state.job_id, timeout=10)
+
+
+def _seen(monkeypatch, s) -> str:
+    """Every text of the page and of its real Full Load step after the refusal."""
+    s.ui.texts.clear()
+    s.account.stacks.clear()
+    dialog = wire._open_header_dialog(monkeypatch, s, rows=wire.NAMES)
+    return _text(s.ui) + "\n" + _text(dialog)
+
+
+def _shows_only_the_refusal(text) -> None:
+    assert text.count("The load did not start") == 1
+    assert OTHER in text and "choose Stop CDC first." in text
+    assert "Nothing was read or written" in text
+    for claim in ("Load failed", "Migration failed", "FullLoadRefusedError"):
+        assert claim not in text
+
+
+@pytest.mark.parametrize("mtype", [FLO, FLC])
+@pytest.mark.parametrize("how", [STARTED_AFTER_THE_CLICK, FIRST_READ_FAILED])
+def test_a_refused_start_keeps_the_finished_load(monkeypatch, mtype, how) -> None:
+    # FAILS WITHOUT THE FIX: the record, its CDC start point, the missing UNIQUE index, the
+    # validation match and the applied foreign keys were gone, although nothing was read.
+    s = _finished_session(monkeypatch, mtype)
+    before = _left(s)
+    _start_refused(monkeypatch, s, how)
+    assert s.state.job_id != "job-1"
+    _shows_only_the_refusal(_seen(monkeypatch, s))
+    assert _left(s) == before
+    # The next run keeps the missing index of the tables it appends to.
+    runs = wire._record_new_start_point_runs(monkeypatch)
+    s.state.pending_full_load_confirm = True
+    wire._confirm_dialog(wire._open_header_dialog(monkeypatch, s, rows=wire.NAMES))
+    s.jobs.wait(s.state.job_id, timeout=10)
+    ((_names, kwargs),) = runs
+    assert [b.index for b in kwargs["prior_index_builds"].failures] == ["uq_a"]
+
+
+def test_a_refused_first_start_is_a_load_not_started(monkeypatch) -> None:
+    s = _finished_session(monkeypatch, FLO, loaded=False)
+    _start_refused(monkeypatch, s, STARTED_AFTER_THE_CLICK)
+    _shows_only_the_refusal(_seen(monkeypatch, s))
+    assert s.state.job_id is None
+    assert get_status(s.session.workflow, WorkflowStep.FULL_LOAD) is StepStatus.NOT_STARTED
+
+
+@pytest.mark.parametrize("mtype", [FLO, FLC])
+def test_a_refused_reload_leaves_the_step_complete(monkeypatch, mtype) -> None:
+    # FAILS WITHOUT THE FIX: "Load failed" beside "Full Load complete", and Validation could
+    # not be opened until another load ran.
+    s = _finished_session(monkeypatch, mtype)
+    reload_table = wire._step_callbacks(monkeypatch, s)["reload_table"]
+    before = _left(s)
+    s.account.stacks.append(_stack())
+    s.state.set_replace_targets(frozenset({"app.b"}))
+    reload_table("app.b")
+    s.jobs.wait(s.state.job_id, timeout=10)
+    text = _seen(monkeypatch, s)
+    _shows_only_the_refusal(text)
+    assert "Full Load complete" in text
+    assert _left(s) == before
+    assert is_prerequisite_met(s.session.workflow, WorkflowStep.VALIDATION)
+
+
+@pytest.mark.parametrize("replace,mtype", [(True, FLO), (False, FLO), (True, FLC)])
+def test_an_accepted_reload_supersedes_what_it_reloads(monkeypatch, replace, mtype) -> None:
+    from dsql_migrator.ui import data_migration as dm
+
+    s = _finished_session(monkeypatch, mtype)
+    s.state.set_error("Three rows were dropped.")
+    if replace:
+        s.state.set_exclusion_forced_replace({"app.b": "read in parts"})
+        s.state.confirm_exclusion_forced_replace()
+    monkeypatch.setattr(dm, "run_full_load_retry", lambda *_a, on_accepted, **_k: on_accepted())
+    wire._step_callbacks(monkeypatch, s)["reload_table"]("app.b")
+    s.jobs.wait(s.state.job_id, timeout=10)
+    assert s.state.error is None and s.validation.result is not None
+    assert s.state.cdc_start_mode() == ("auto" if mtype is FLC else "manual")
+    # Aurora DSQL drops a table's foreign keys with it; an append keeps them.
+    assert (s.state.fk_apply_result is None) is replace
+
+
+def test_the_poll_puts_a_refused_load_back_too(monkeypatch) -> None:
+    """The step's own poll sees the end of the job before the page is drawn again."""
+    import threading
+
+    from dsql_migrator.ui import data_migration as dm
+    from dsql_migrator.ui.data_migration import _full_load_ui as fl
+
+    class _PollUi(_ConfirmDialogUi):
+        def __init__(self):
+            super().__init__()
+            self.timers: list = []
+
+        def timer(self, _interval, callback=None, *_a, **_k):
+            self.timers.append(callback)
+            return self._El(self)
+
+    s = _finished_session(monkeypatch, FLO)
+    before, answer = _left(s), threading.Event()
+    monkeypatch.setattr(dm, "cdc_writers_refusal", lambda *_a: (
+        answer.wait(10), f"The CDC pipeline {OTHER} is writing: choose Stop CDC first.")[1])
+    wire._step_callbacks(monkeypatch, s)["reload_table"]("app.b")
+    captured: dict = {}
+    monkeypatch.setattr(dm, "_render_full_load_step",
+                        lambda *a, **kw: captured.update(args=a, kw=kw))
+    s.content(lambda: None)
+    assert get_status(s.session.workflow, WorkflowStep.FULL_LOAD) is StepStatus.IN_PROGRESS
+    ui = _PollUi()
+    fl._render_full_load_step(ui, *captured["args"][1:], **captured["kw"])
+    poll = [t for t in ui.timers if getattr(t, "__name__", "") == "_poll_live"][-1]
+    answer.set()
+    s.jobs.wait(s.state.job_id, timeout=10)
+    poll()
+    assert _left(s) == before
 
 
 # ---------------------------------------------------------------------------

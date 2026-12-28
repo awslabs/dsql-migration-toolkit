@@ -47,9 +47,10 @@ from dsql_migrator.ui.trigger_notices import (
     firing_notice,
     read_triggers_with_views,
 )
-from dsql_migrator.ui.workflow import WorkflowStep, with_status
+from dsql_migrator.ui.workflow import WorkflowStep, get_status, with_status
 from dsql_migrator.ui.data_migration._full_load_engine import (
     NO_START_POINT_RETRY_REFUSAL,
+    FullLoadRefusedError,
     full_load_progress_caption,
     job_status_to_step_status,
     new_start_point_block,
@@ -2144,6 +2145,9 @@ def _render_full_load_step(
         if bool(_call_or(foreign_keys_running, False)):
             _live_detail.refresh()
             return
+        if undo_refused_load(session, migration_state, job_manager):
+            refresh()
+            return
         # An ACCEPTED quarantine gap makes this run complete, and the job's own status can
         # never say so: the job is terminally FAILED (its rows really were dropped) and
         # "Accept quarantined rows & continue" is an operator decision recorded on the
@@ -2830,6 +2834,32 @@ def _view_tables(job, view) -> "Optional[list[str]]":
     if view is job or view is None:
         return None
     return [c.chunk_id for c in view.chunks]
+
+
+def undo_refused_load(session, migration_state, job_manager) -> bool:
+    """Put the session back on the load it had, when the job thread refused the one that was
+    to take its place: that run read and wrote nothing, so the earlier record, its start point
+    and the step statuses still hold. The refusal is kept for the step's notice. Returns
+    whether it did."""
+    before = migration_state.before_load
+    if before is None or migration_state.job_id is None:
+        return False
+    try:
+        error = job_manager.get_error(migration_state.job_id) or ""
+    except JobNotFoundError:
+        return False
+    refused = f"{FullLoadRefusedError.__name__}: "
+    if not error.startswith(refused):
+        return False
+    migration_state.before_load = None
+    migration_state.job_id = before.job_id
+    migration_state.load_refusal = error[len(refused):]
+    workflow = with_status(session.workflow, WorkflowStep.FULL_LOAD, before.full_load)
+    # Only a new Full Load resets it; a comparison that ended meanwhile keeps its own status.
+    if get_status(workflow, WorkflowStep.VALIDATION) is StepStatus.NOT_STARTED:
+        workflow = with_status(workflow, WorkflowStep.VALIDATION, before.validation)
+    session.set_workflow(workflow)
+    return True
 
 
 def full_load_step_for_scope(

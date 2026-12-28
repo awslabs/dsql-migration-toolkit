@@ -469,6 +469,7 @@ CDC 인프라는 배포할 때 연결되어 있던 소스를 읽습니다. CDC �
 | 표시되는 내용 | 할 일 |
 |---|---|
 | Full Load 대화 상자의 *A CDC pipeline is writing to these tables now*. 모든 마이그레이션 유형에서 이 테이블의 Start, Retry, Reload가 차단됩니다. Schema Conversion의 **Replace**도 차단됩니다. | 파이프라인을 시작한 세션에서 **Stop CDC**를 선택합니다. 그 세션이 없으면 마이그레이션 유형을 **Full load + CDC**로 바꾸고, 메시지에 나온 스택을 연결(Attach)한 뒤, CDC 단계에서 **Stop CDC**를 선택합니다. 이 세션에서 그 스택을 연결할 수 없다는 메시지가 나오면 [새 세션을 사용합니다](#이-세션에서-연결할-수-없는-파이프라인-중지하기). |
+| Data Migration 단계의 *The load did not start*. 도구는 로드를 시작할 때 다시 확인하며, 그때 파이프라인이 실행 중이었습니다. | 읽거나 쓴 데이터가 없으므로 이전 로드와 검증 결과는 그대로 유효합니다. 위와 같이 파이프라인을 중지한 뒤 로드를 다시 시작합니다. |
 | *The tool could not check whether a running CDC pipeline writes to these tables*. 도구가 이 리전의 CloudFormation을 읽을 수 없습니다. | 계속 진행할 수 있습니다. 이 클러스터에서 CDC를 쓴다면 먼저 CDC가 중지되어 있는지 확인하세요. |
 
 ##### 이 세션에서 연결할 수 없는 파이프라인 중지하기
