@@ -781,8 +781,8 @@ class S3SessionStateStore:
         unwritten = self._writer.wait(timeout) if self._writer is not None else []
         if unwritten:
             _LOGGER.warning(
-                "Session snapshots not uploaded to s3://%s within %ss: %s",
-                self._bucket_name(), timeout, ", ".join(unwritten),
+                "Session snapshots not uploaded to s3://%s, lost if the app stops now: %s",
+                self._bucket_name(), ", ".join(unwritten),
             )
         return not unwritten
 

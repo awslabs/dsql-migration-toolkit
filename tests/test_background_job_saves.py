@@ -352,6 +352,29 @@ def test_a_delete_in_a_bucket_that_is_gone_is_done() -> None:
     assert store.flush(5)
 
 
+@pytest.mark.parametrize("kind", ["job", "session"])
+def test_the_exit_log_names_what_is_lost_without_the_time_left_to_its_store(
+    kind: str, caplog
+) -> None:
+    # The stores share one limit, so the second one logged "not uploaded within 0.0s", and
+    # the first one an unrounded float.
+    from dsql_migrator.core.session_state_store import SessionSnapshot
+
+    fake = _HeldS3()
+    fake.gate.clear()
+    if kind == "job":
+        store = _background(fake)
+        store.save(_job("lost", "DONE", []), None)
+    else:
+        store = _sessions(fake)
+        store.save(SessionSnapshot(session_id="lost"))
+    assert store.flush(0.0123) is False
+    (record,) = [r for r in caplog.records if "not uploaded" in r.getMessage()]
+    assert "lost" in record.getMessage() and "0.0" not in record.getMessage()
+    fake.gate.set()
+    assert store.flush(5)
+
+
 def test_a_reaped_job_is_saved_before_the_watchdog_goes_on() -> None:
     fake = _HeldS3()
     now = [0.0]
