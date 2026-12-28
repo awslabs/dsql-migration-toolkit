@@ -1825,6 +1825,7 @@ _CLEANUP_PARAMS: tuple[str, ...] = (
 BILLED_RESOURCE_TYPES: frozenset[str] = frozenset(
     {
         "AWS::MSK::ServerlessCluster",
+        "AWS::KafkaConnect::Connector",
         "AWS::EC2::NatGateway",
         "AWS::EC2::EIP",
     }

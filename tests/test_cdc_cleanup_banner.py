@@ -445,7 +445,7 @@ def test_dismiss_stops_tracking_and_says_what_is_left_in_the_activity_log(rig) -
 # --- a resource CloudFormation could not delete ---------------------------------------------
 
 
-@pytest.mark.parametrize("resource, billed", [(MSK, True), (SUBNET, False)])
+@pytest.mark.parametrize("resource, billed", [(MSK, True), (CONNECTOR, True), (SUBNET, False)])
 def test_a_retained_resource_is_never_reported_as_deleted(rig, resource, billed) -> None:
     job = rig.start_delete()
     rig.run(
