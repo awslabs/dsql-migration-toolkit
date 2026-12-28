@@ -272,6 +272,36 @@ def test_a_slot_no_stack_streamed_from_is_dropped_only_where_the_load_created_it
     assert secret_deletes == []
 
 
+@pytest.mark.parametrize("existing", [None, "DELETE_FAILED"])
+def test_a_slot_a_newer_full_load_created_is_kept(
+    monkeypatch, secret_deletes, existing
+) -> None:
+    # The newer load creates it under the same name, also while the stack is being deleted.
+    source = _Source(at="0/9999999")
+    _source(monkeypatch, source)
+    deployer = _Deployer(
+        CdcStackDiscovery(existing, dict(PG_PARAMS), True) if existing else None
+    )
+    created = existing is None
+
+    def _delete(stack, *, retain=()):
+        nonlocal created
+        created = True
+        _Deployer.delete_stack(deployer, stack, retain=retain)
+
+    deployer.delete_stack = _delete
+    _handle, logs, residue, steps = _run(
+        deployer,
+        captured=dict(PG_PARAMS),
+        submitted_at=SUBMITTED,
+        drop_slot=lambda: not created,
+    )
+    assert source.writes == []
+    assert "slot" not in dict(steps) and dict(steps)["secret"] is True
+    assert residue == [] and len(secret_deletes) == 1
+    assert any(SLOT in line and "newer Full Load" in line for line in logs)
+
+
 def test_the_clean_up_never_touches_a_stack_that_exists_again(
     monkeypatch, secret_deletes
 ) -> None:

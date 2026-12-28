@@ -654,6 +654,7 @@ def build_cdc_teardown_hooks(
         source_require_tls: Optional[bool] = None,
         track_in_queue: Optional[list] = None,
         own_stack: bool = False,
+        slot_reused: bool = False,
     ) -> Optional[str]:
         """Submit a CDC teardown (stop/delete) for Start over or the banner's one-click
         "Retry cleanup", through the CDC step's own ``submit_cdc_teardown`` -- the one
@@ -684,6 +685,7 @@ def build_cdc_teardown_hooks(
             on_log=lambda _ts, _msg: None,
             track_in_queue=track_in_queue,
             own_stack=own_stack,
+            slot_reused=slot_reused,
         )
         return job_id if claimed else None
 
@@ -914,6 +916,9 @@ def build_cdc_teardown_hooks(
             # stack-name check, which Start over's reset to the default name would fail
             # for a stack the operator had renamed.
             own_stack=recorded_source is not None,
+            slot_reused=bool(
+                (migration_state.cdc_cleanup_records.get(stack_name) or {}).get("slot_reused")
+            ),
         )
         ui.notify("Retrying CDC cleanup…", type="info", position="top")  # type: ignore[attr-defined]
 

@@ -24,6 +24,7 @@ from dsql_migrator.core.models import (
     TableSelection,
     Watermark,
 )
+from dsql_migrator.ui.data_migration._cdc_cleanup import cleanup_left
 from dsql_migrator.ui.data_migration._cdc_source_check import cdc_stack_source
 from dsql_migrator.ui.data_migration._models import MigrationType
 from dsql_migrator.ui.start_over import _cdc_teardown_banner_copy
@@ -379,9 +380,52 @@ def test_a_stack_deployed_again_takes_its_slot_and_secret_back(rig) -> None:
     assert rig.state.cdc_cleanup_records == {}
 
 
-def test_a_new_full_load_takes_the_slot_back(rig) -> None:
+def test_a_new_full_load_takes_the_slot_back(rig, monkeypatch) -> None:
+    import dsql_migrator.core.secrets as secrets
+    from tests.test_cdc_leftover_cleanup import _Handle, _Source, _source
+
     job = rig.start_delete()
     rig.run(job, ("captured", PG_PARAMS), fails="DELETE_FAILED")
+    rig.state.reuse_cdc_slot(STACK)
+    text = _text(rig.hooks.cdc_teardown_banner())
+    assert SLOT not in text and SECRET in text
+
+    # Finish cleanup, still offered for the secret, leaves the new load's slot alone.
+    source, deleted = _Source(at="0/9999999"), []
+    _source(monkeypatch, source)
+    monkeypatch.setattr(
+        secrets, "delete_source_secret", lambda **kwargs: deleted.append(kwargs) or "deleted"
+    )
+    monkeypatch.setattr(dep, "run_cdc_delete", _REAL_DELETE)
+    rig.hooks.cdc_teardown_retry()
+    finish = list(rig.jm.works)[-1]
+    rig.jm.works[finish](_Handle())
+    rig.jm.status[finish] = "DONE"
+    assert source.writes == [] and len(deleted) == 1
+    assert rig.hooks.cdc_teardown_banner() is None
+
+
+def test_a_retry_leaves_the_slot_of_a_newer_full_load_but_a_new_delete_drops_it(rig) -> None:
+    rig.deployer.stack = SimpleNamespace(stack_status="DELETE_FAILED")
+    rig.run(rig.start_delete(), ("captured", PG_PARAMS), fails="DELETE_FAILED")
+    assert rig.runs[-1]["drop_slot"]() is True
+    rig.state.reuse_cdc_slot(STACK)
+    assert rig.runs[-1]["drop_slot"]() is False  # also for a delete that still runs
+    assert rig.hooks.cdc_teardown_banner()["state"] == "failed"
+    rig.hooks.cdc_teardown_retry()
+    rig.run(list(rig.jm.works)[-1], ("captured", PG_PARAMS), fails="DELETE_FAILED")
+    assert rig.runs[-1]["drop_slot"]() is False
+    assert SLOT not in " ".join(cleanup_left(rig.state.cdc_cleanup_records[STACK]))
+
+    # The operator chooses the delete itself now, and its dialog says that the slot goes.
+    rig.run(rig.start_delete(), ("captured", PG_PARAMS), ("slot", False))
+    assert rig.runs[-1]["drop_slot"]() is True
+    assert SLOT in " ".join(cleanup_left(rig.state.cdc_cleanup_records[STACK]))
+
+
+def test_a_stack_never_read_does_not_advise_dropping_a_newer_full_loads_slot(rig) -> None:
+    rig.run(rig.start_delete())
+    assert SLOT in _text(rig.hooks.cdc_teardown_banner())
     rig.state.reuse_cdc_slot(STACK)
     text = _text(rig.hooks.cdc_teardown_banner())
     assert SLOT not in text and SECRET in text

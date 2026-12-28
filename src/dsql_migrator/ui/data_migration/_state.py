@@ -1546,7 +1546,9 @@ class DataMigrationState:
         with self._lock:
             if step == "captured":
                 record["captured"] = dict(value)  # type: ignore[call-overload]
-                record["slot"] = record["captured"].get("EngineType") == "postgres"
+                record["slot"] = record["captured"].get(
+                    "EngineType"
+                ) == "postgres" and not record.get("slot_reused")
             elif step == "retained":
                 record["retained"] = list(value)  # type: ignore[call-overload]
             elif value:
@@ -1560,12 +1562,13 @@ class DataMigrationState:
             self.cdc_cleanup_records.pop(stack, None)
 
     def reuse_cdc_slot(self, stack: str) -> None:
-        """A Full Load is about to create the slot of ``stack`` again: it is not a leftover."""
+        """A Full Load is about to create the slot of ``stack`` again: it is not a leftover,
+        and a delete that is still running, or is finished later, must not drop it."""
         with self._lock:
             self.cdc_dropped_slots.discard(pg_slot_name(stack))
             record = self.cdc_cleanup_records.get(stack)
             if record is not None:
-                record["slot"] = False
+                record.update(slot=False, slot_reused=True)
 
     def set_cdc_infra_inputs(self, inputs: dict[str, str]) -> None:
         """Replace the BYO-VPC infrastructure inputs (read-through to session)."""

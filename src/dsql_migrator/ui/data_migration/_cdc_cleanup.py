@@ -35,8 +35,12 @@ def new_cleanup_record(
     secret: bool,
     captured: Optional[dict] = None,
     submitted_at: Optional[str] = None,
+    slot_reused: bool = False,
 ) -> dict:
-    """The record of a delete that is about to be submitted. JSON-safe."""
+    """The record of a delete that is about to be submitted. JSON-safe.
+
+    ``slot_reused``: a Full Load has created the slot again since the delete was first
+    submitted (``DataMigrationState.reuse_cdc_slot``), so it is no leftover."""
     captured = dict(captured or {})
     return {
         "stack": stack,
@@ -47,7 +51,8 @@ def new_cleanup_record(
         "require_tls": require_tls,
         "submitted_at": submitted_at or datetime.now(timezone.utc).isoformat(),
         "captured": captured,
-        "slot": captured.get("EngineType") == "postgres",
+        "slot": captured.get("EngineType") == "postgres" and not slot_reused,
+        "slot_reused": slot_reused,
         "secret": secret,
         "retained": [],
     }
@@ -86,7 +91,7 @@ def cleanup_left(record: dict) -> "list[str]":
     """One entry per thing left: what it is, what it costs, how to remove it by hand."""
     left = []
     slot, publication = cleanup_slot_names(record)
-    if not record.get("captured"):
+    if not record.get("captured") and not record.get("slot_reused"):
         # Gone before anything was read from it: which source it had is not known.
         left.append(
             f"If '{record['stack']}' read a PostgreSQL source, the replication slot "

@@ -2174,6 +2174,7 @@ def run_cdc_delete(
     submitted_at: Optional[datetime] = None,
     only_statuses: Optional[Collection[str]] = None,
     created_at_lsn: Optional[str] = None,
+    drop_slot: Optional[Callable[[], bool]] = None,
     on_step: Optional[Callable[[str, object], None]] = None,
 ) -> None:
     """Delete the entire cdc-stack (full teardown / rollback recovery).
@@ -2188,6 +2189,8 @@ def run_cdc_delete(
     and they are used when the stack turns out to be gone. ``only_statuses`` makes it that
     clean-up: a stack of this name in any other status (deployed again, say) is not touched.
     ``created_at_lsn``: the Full Load's start point, for a slot no stack ever streamed from.
+    ``drop_slot`` is asked when the stack is gone, just before the drop: ``False`` when a
+    Full Load has created the slot again since, and its CDC needs it.
 
     ``on_residue`` receives one short line per object this teardown could NOT remove
     from the customer's source or account. It exists because the teardown is deliberately
@@ -2296,7 +2299,16 @@ def run_cdc_delete(
         #     prominent manual-drop reminder rather than failing the (already-complete)
         #     infra teardown.
         _slot_dropped = True
-        if stack_params.get("EngineType") == "postgres":
+        _is_pg = stack_params.get("EngineType") == "postgres"
+        _slot = (stack_params.get("PgSlotName") or "").strip() or cdc_pg_slot.pg_slot_name(
+            stack_name
+        )
+        if _is_pg and drop_slot is not None and not drop_slot():
+            driver.log(
+                f"Left the PostgreSQL replication slot '{_slot}' on the source: a newer Full "
+                "Load created it again, and CDC starts from it."
+            )
+        elif _is_pg:
             _slot_dropped = _drop_pg_source_replication(
                 driver,
                 stack_name=stack_name,
@@ -2315,7 +2327,7 @@ def run_cdc_delete(
                 # one outcome of a teardown that can take the source down later.
                 _residue(
                     "the PostgreSQL logical replication slot "
-                    f"'{(stack_params.get('PgSlotName') or '').strip() or cdc_pg_slot.pg_slot_name(stack_name)}' "
+                    f"'{_slot}' "
                     "is STILL ON THE SOURCE and keeps pinning WAL -- drop it manually"
                     + (" if no other migration uses it" if existing is None else "")
                 )

@@ -11476,6 +11476,7 @@ def submit_cdc_teardown(
     track_in_queue: Optional[list] = None,
     own_stack: bool = False,
     resume: Optional[dict] = None,
+    slot_reused: bool = False,
 ) -> tuple[str, bool]:
     """Submit a CDC teardown as a background job; return ``(job_id, claimed_marker)``.
 
@@ -11543,7 +11544,8 @@ def submit_cdc_teardown(
     A delete keeps a clean-up record (``_cdc_cleanup.new_cleanup_record``) of what the stack
     does not own, so a stack that goes away outside this job still gets its slot and secret
     cleaned up. ``resume`` is such a record to finish: the job then deletes no stack but one
-    whose own delete had begun, and takes no marker.
+    whose own delete had begun, and takes no marker. ``slot_reused`` (Retry cleanup): a Full
+    Load has created the slot again since the delete it retries, so the slot stays.
     """
     from dsql_migrator.core.cdc_deployer import (
         build_cdc_stack_deployer,
@@ -11582,6 +11584,7 @@ def submit_cdc_teardown(
                 captured=_earlier.get("captured")
                 or _probed_cleanup_params(migration_state, stack_name),
                 submitted_at=_earlier.get("submitted_at"),
+                slot_reused=slot_reused,
             )
 
         def work(handle) -> None:
@@ -11616,6 +11619,7 @@ def submit_cdc_teardown(
                 submitted_at=datetime.fromisoformat(record["submitted_at"]),
                 only_statuses=None if resume is None else resume_statuses(record),
                 created_at_lsn=record.get("created_at_lsn"),
+                drop_slot=lambda: not record.get("slot_reused"),
                 on_step=partial(migration_state.note_cdc_cleanup, record),
             )
 
