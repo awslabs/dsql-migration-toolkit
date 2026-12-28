@@ -28,6 +28,7 @@ from dsql_migrator.core.cdc import CDC_DEFAULT_STACK_NAME
 from dsql_migrator.core.cdc_stack_deployer import CdcStackDeployer
 from dsql_migrator.core.models import (
     ColumnDef,
+    SourceConnectionConfig,
     SourceInventory,
     SourceType,
     StepStatus,
@@ -340,6 +341,84 @@ def test_a_reload_of_one_table_is_blocked_too(monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
+# A pipeline whose Attach this session is not offered
+# ---------------------------------------------------------------------------
+
+SOURCE = SourceConnectionConfig(
+    source_type=SourceType.MYSQL, host="h", port=3306, database="app", username="u")
+_READS = {"EngineType": "mysql", "SourceDbHostname": "h", "SourceDbPort": "3306"}
+_READS_ANOTHER = {**_READS, "SourceDbPort": "3307"}
+NO_ATTACH = f"This session cannot attach {OTHER}, because "
+OTHER_TABLES = f"{NO_ATTACH}it does not stream every table that this session selected."
+OTHER_SOURCE = f"{NO_ATTACH}it reads a different source database."
+
+
+def _never_routes_to_attach_here(text, reason) -> None:
+    assert "Stop CDC in the session that started it" in text and reason in text
+    # The new session selects no table, so its attach is not held.
+    assert "in a private browser window, which starts a new session" in text
+    assert f"attach {OTHER} without selecting tables" in text
+    assert text.count(f"attach {OTHER}") == text.count(f"attach {OTHER} without") + text.count(
+        f"cannot attach {OTHER}")
+    assert "change the migration type" not in text
+
+
+@pytest.mark.parametrize("mtype", [FLO, FLC])
+@pytest.mark.parametrize("stack,reason", [
+    (_stack(tables="app.b", **_READS), OTHER_TABLES),
+    (_stack(**_READS_ANOTHER), OTHER_SOURCE),
+], ids=["fewer tables", "another source"])
+def test_the_full_load_never_routes_to_an_attach_it_withholds(
+    monkeypatch, mtype, stack, reason
+) -> None:
+    # FAILS WITHOUT THE FIX: "attach dsql-cdc-prod", next to a screen that refuses the attach.
+    s = _screen(monkeypatch, stack, mtype=mtype)
+    text = _text(_start_dialog(monkeypatch, s))
+    assert BLOCKED in text
+    _never_routes_to_attach_here(text, reason)
+    assert ("connect to the source it reads (MySQL h:3307)" in text) is (reason == OTHER_SOURCE)
+    # The job's error keeps its first line only.
+    refusal = live.cdc_writers_refusal(s.session, s.state, ["app.a", "app.b"])
+    first, rest = refusal.split("\n", 1)
+    assert "in the session that started it, or in a new session that attaches it, first" in first
+    _never_routes_to_attach_here(rest, reason)
+
+
+@pytest.mark.parametrize("stack,reason", [
+    (_stack(tables="app.a", **_READS), OTHER_TABLES),
+    (_stack(**_READS_ANOTHER), OTHER_SOURCE),
+], ids=["fewer tables", "another source"])
+def test_the_banner_never_routes_to_an_attach_it_withholds(monkeypatch, stack, reason) -> None:
+    text = _banner(monkeypatch, stack, source=SOURCE)
+    assert f"{OTHER} is writing to " in text
+    assert "Existing CDC infrastructure found" not in text  # no Attach button
+    _never_routes_to_attach_here(text, reason)
+    # What the route says to do there: a new session of that source is offered the attach.
+    there = SOURCE.model_copy(update={"port": 3307}) if reason == OTHER_SOURCE else SOURCE
+    text = _banner(monkeypatch, stack, source=there, selected=())
+    assert "Existing CDC infrastructure found" in text and f"attach {OTHER} below" in text
+
+
+def test_the_replace_dialog_never_routes_to_an_attach_it_withholds(monkeypatch) -> None:
+    s = _replace(monkeypatch, _stack(cluster="c", tables="shop.items"))
+    s.migration_state.set_selection(TableSelection(selected_tables=["shop.orders", "shop.items"]))
+    _apply_all(s)
+    _never_routes_to_attach_here(
+        "\n".join(replace_screen._dialog_texts(s.ui)), OTHER_TABLES)
+
+
+def test_a_host_name_to_confirm_is_a_step_of_the_attach(monkeypatch) -> None:
+    # Only the host name differs: this session can say that both are one database.
+    s = _screen(monkeypatch, _stack(**{**_READS, "SourceDbHostname": "writer"}), mtype=FLC)
+    text = _text(_start_dialog(monkeypatch, s))
+    assert ("confirm that both source host names are the same database, "
+            f"attach {OTHER} in Data Migration, and choose Stop CDC on the CDC step.") in text
+    assert NO_ATTACH not in text
+    s.state.confirm_cdc_source_hosts((OTHER, "writer", "h"))
+    assert "source host names" not in _text(_start_dialog(monkeypatch, s))
+
+
+# ---------------------------------------------------------------------------
 # The job thread: a pipeline that started after the click
 # ---------------------------------------------------------------------------
 
@@ -408,7 +487,7 @@ def _replace(monkeypatch, *stacks, mtype=FLO, mode=ApplyMode.REPLACE, wired=True
             sc.build_schema_conversion_screen, data_migration_state=lambda: state))
     used = _use(monkeypatch, _Account(*stacks, **account))
     s = replace_screen._screen(monkeypatch, mode=mode, results=results)
-    s.account = used
+    s.account, s.migration_state = used, state
     return s
 
 
@@ -520,18 +599,21 @@ def _inventory(*names):
     ])
 
 
-def _banner(monkeypatch, *stacks, mtype=FLC, selected=("app.a", "app.b")) -> str:
+def _banner(monkeypatch, *stacks, mtype=FLC, selected=("app.a", "app.b"), source=None) -> str:
     from dsql_migrator.ui.data_migration import _render_cdc_existing_infra_banner
 
     _use(monkeypatch, _Account(*stacks))
+    session = _session()
+    session.source_config = source
     state = DataMigrationState()
     state.migration_type = mtype
     if selected:
         state.set_selection(TableSelection(selected_tables=list(selected)))
-    _probe_cdc_stack_phase(state, _session())
+    _probe_cdc_stack_phase(state, session)
     ui = _ConfirmDialogUi()
     _render_cdc_existing_infra_banner(
-        ui, state, lambda: None, inventory=_inventory("app.a", "app.b", "app.c"))
+        ui, state, lambda: None, session=session,
+        inventory=_inventory("app.a", "app.b", "app.c"))
     return "\n".join(ui.texts)
 
 
@@ -543,7 +625,7 @@ def test_the_banner_says_the_pipeline_writes_selected_tables_now(monkeypatch) ->
     # Attach is withheld (it does not stream app.b): only the session that started it can stop.
     text = _banner(monkeypatch, _stack(tables="app.a"))
     assert f"{OTHER} is writing to 1 of the selected tables now" in text
-    assert "stop CDC in the session that started it" in text and "below, then" not in text
+    assert "Stop CDC in the session that started it" in text and "below, then" not in text
     # No selection yet = every table.
     assert "is writing to 3 of" in _banner(
         monkeypatch, _stack(tables="app.a,app.b,app.c"), selected=())

@@ -468,8 +468,20 @@ CDC 인프라는 배포할 때 연결되어 있던 소스를 읽습니다. CDC �
 
 | 표시되는 내용 | 할 일 |
 |---|---|
-| Full Load 대화 상자의 *A CDC pipeline is writing to these tables now*. 모든 마이그레이션 유형에서 이 테이블의 Start, Retry, Reload가 차단됩니다. Schema Conversion의 **Replace**도 차단됩니다. | 파이프라인을 시작한 세션에서 **Stop CDC**를 선택합니다. 그 세션이 없으면 마이그레이션 유형을 **Full load + CDC**로 바꾸고, 메시지에 나온 스택을 연결(Attach)한 뒤, CDC 단계에서 **Stop CDC**를 선택합니다. |
+| Full Load 대화 상자의 *A CDC pipeline is writing to these tables now*. 모든 마이그레이션 유형에서 이 테이블의 Start, Retry, Reload가 차단됩니다. Schema Conversion의 **Replace**도 차단됩니다. | 파이프라인을 시작한 세션에서 **Stop CDC**를 선택합니다. 그 세션이 없으면 마이그레이션 유형을 **Full load + CDC**로 바꾸고, 메시지에 나온 스택을 연결(Attach)한 뒤, CDC 단계에서 **Stop CDC**를 선택합니다. 이 세션에서 그 스택을 연결할 수 없다는 메시지가 나오면 [새 세션을 사용합니다](#이-세션에서-연결할-수-없는-파이프라인-중지하기). |
 | *The tool could not check whether a running CDC pipeline writes to these tables*. 도구가 이 리전의 CloudFormation을 읽을 수 없습니다. | 계속 진행할 수 있습니다. 이 클러스터에서 CDC를 쓴다면 먼저 CDC가 중지되어 있는지 확인하세요. |
+
+##### 이 세션에서 연결할 수 없는 파이프라인 중지하기
+
+다른 소스를 읽는 스택, 또는 선택한 테이블을 모두 스트리밍하지는 않는 스택은 이 세션에 연결할 수 없습니다. 연결하려고
+선택을 줄이지 마세요. 한번 연결하면 테이블 목록이 그 테이블로 잠깁니다. 대신 새 세션에서 파이프라인을 중지합니다.
+
+1. 브라우저의 비공개(시크릿) 창에서 도구를 엽니다. 새 세션이 시작되고, 원래 세션의 선택은 그대로 남습니다.
+2. 스택이 읽는 소스와, 같은 타깃에 연결합니다.
+3. Data Migration에서 **Full load + CDC**를 선택합니다. 테이블은 선택하지 않고 스택을 연결합니다.
+4. CDC 단계에서 **Stop CDC**를 선택합니다.
+
+##### 세션이 파이프라인에서 가져오는 테이블
 
 CDC가 포함된 마이그레이션 유형에서 Full Load 기록도 테이블 선택도 없는 세션은, 파이프라인이 스트리밍하는 테이블을
 자동으로 선택합니다. 그러면 Validation과 Cut over도 그 테이블만 다룹니다. 이 선택은 스택을 연결했을 때, 또는

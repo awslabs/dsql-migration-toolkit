@@ -500,8 +500,22 @@ pipeline that writes to your target, and protects the tables that it writes.
 
 | What you see | What to do |
 |---|---|
-| *A CDC pipeline is writing to these tables now*, in the Full Load dialog. Start, Retry and Reload are blocked for these tables with every migration type. **Replace** in Schema Conversion is blocked too. | Choose **Stop CDC** in the session that started the pipeline. If that session is gone, set the migration type to **Full load + CDC**, attach the stack that the message names, then choose **Stop CDC** on the CDC step. |
+| *A CDC pipeline is writing to these tables now*, in the Full Load dialog. Start, Retry and Reload are blocked for these tables with every migration type. **Replace** in Schema Conversion is blocked too. | Choose **Stop CDC** in the session that started the pipeline. If that session is gone, set the migration type to **Full load + CDC**, attach the stack that the message names, then choose **Stop CDC** on the CDC step. If the message says that this session cannot attach the stack, [use a new session](#stop-a-pipeline-that-this-session-cannot-attach). |
 | *The tool could not check whether a running CDC pipeline writes to these tables*. The tool cannot read CloudFormation in this Region. | You can continue. If you use CDC on this cluster, make sure first that it is stopped. |
+
+##### Stop a pipeline that this session cannot attach
+
+A session cannot attach a stack that reads another source, or that does not stream every table
+that you selected. Do not reduce the selection to attach it: after an attach, the table list stays
+locked to those tables. Stop the pipeline from a new session instead:
+
+1. Open the tool in a private browser window. This starts a new session, and your session keeps
+   its selection.
+2. Connect to the source that the stack reads, and to the same target.
+3. In Data Migration, choose **Full load + CDC**. Do not select tables. Attach the stack.
+4. On the CDC step, choose **Stop CDC**.
+
+##### Tables that a session takes from its pipeline
 
 With a migration type that includes CDC, a session that has no Full Load and no table selection
 selects the tables that its pipeline streams. Validation and Cut over then cover those tables.

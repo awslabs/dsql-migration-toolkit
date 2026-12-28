@@ -18,12 +18,19 @@ from __future__ import annotations
 
 import logging
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Sequence
 
 from dsql_migrator.core.dsql_metadata import parse_dsql_cluster_id
 from dsql_migrator.ui.cdc_dlq_gate import bounded_table_names
+from dsql_migrator.ui.data_migration._cdc_source_check import (
+    CdcSource,
+    cdc_source_block,
+    cdc_stack_source,
+)
 from dsql_migrator.ui.data_migration._cdc_status import (
+    cdc_attach_scope_mismatch,
+    cdc_attach_scope_tables,
     cdc_stack_tables,
     cdc_stack_writes_to,
 )
@@ -59,10 +66,15 @@ _UNREAD = (
 
 @dataclass(frozen=True)
 class CdcWriter:
-    """A cdc-stack that writes to this target now, and which of the asked tables it writes."""
+    """A cdc-stack that writes to this target now, and which of the asked tables it writes.
+    ``no_attach`` is why this session cannot attach it, or ``None``; ``ask_source``: its
+    source has another host name, which the operator confirms first. Built by :func:`cdc_writer`."""
 
     stack: str
     tables: "tuple[str, ...]"
+    source: Optional[CdcSource] = None
+    no_attach: Optional[str] = None
+    ask_source: bool = False
 
 
 @dataclass(frozen=True)
@@ -77,9 +89,37 @@ class CdcWriters:
         """The writers of ``tables`` (names as asked before), each with those tables only."""
         asked = set(tables)
         kept = (
-            CdcWriter(w.stack, tuple(t for t in w.tables if t in asked)) for w in self.found
+            replace(w, tables=tuple(t for t in w.tables if t in asked)) for w in self.found
         )
         return tuple(w for w in kept if w.tables)
+
+
+def cdc_writer(
+    session,
+    migration_state,
+    stack: str,
+    tables: "Sequence[str]",
+    *,
+    streamed: "Sequence[str]",
+    source: Optional[CdcSource],
+) -> CdcWriter:
+    """The :class:`CdcWriter` of ``stack``, judged by the checks of its Attach button:
+    ``streamed`` is every table it captures, ``source`` the database it reads. This
+    session's own stack needs no attach. Pure."""
+    block = no_attach = None
+    if stack != getattr(migration_state, "cdc_stack_name", None):
+        block = cdc_source_block(
+            migration_state, stack, source, getattr(session, "source_config", None),
+            attach=True,
+        )
+        if block is not None and not block.confirmable:
+            no_attach = "it reads a different source database"
+        elif cdc_attach_scope_mismatch(streamed, cdc_attach_scope_tables(migration_state)):
+            no_attach = "it does not stream every table that this session selected"
+    return CdcWriter(
+        stack, tuple(tables), source, no_attach,
+        ask_source=block is not None and block.confirmable,
+    )
 
 
 def stack_reader(session, migration_state):
@@ -110,10 +150,14 @@ def _scan(session, migration_state, cluster_id: str, asked: "list[str]") -> CdcW
             continue
         if not cdc_stack_writes_to(discovery, cluster_id):
             continue
-        captured = {t.lower() for t in cdc_stack_tables(discovery.current_parameters)}
+        streamed = cdc_stack_tables(discovery.current_parameters)
+        captured = {t.lower() for t in streamed}
         tables = tuple(t for t in asked if t.lower() in captured)
         if tables:
-            found.append(CdcWriter(name, tables))
+            found.append(cdc_writer(
+                session, migration_state, name, tables, streamed=streamed,
+                source=cdc_stack_source(discovery.current_parameters),
+            ))
     return CdcWriters(tuple(found), read_ok)
 
 
@@ -151,29 +195,55 @@ def writers_text(writers: "Sequence[CdcWriter]") -> str:
 
 
 def _to_attach(migration_state, writers: "Sequence[CdcWriter]") -> str:
-    """The stacks among ``writers`` this session does not target, or ``""``."""
+    """The stacks among ``writers`` this session does not target but could, or ``""``."""
     own = getattr(migration_state, "cdc_stack_name", None)
-    return bounded_table_names([w.stack for w in writers if w.stack != own])
+    return bounded_table_names(
+        [w.stack for w in writers if w.stack != own and w.no_attach is None]
+    )
 
 
 def writers_route(migration_state, writers: "Sequence[CdcWriter]") -> str:
-    """How to stop them -- also for a session whose migration type has no CDC step."""
-    attach = _to_attach(migration_state, writers)
-    full_load_only = (
-        getattr(migration_state, "migration_type", None) is MigrationType.FULL_LOAD_ONLY
-    )
-    steps = []
-    if full_load_only:
-        steps.append("change the migration type to Full load + CDC in Data Migration")
-    if attach:
-        steps.append(f"attach {attach}" + ("" if full_load_only else " in Data Migration"))
-    steps.append("choose Stop CDC on the CDC step")
-    joined = steps[-1] if len(steps) == 1 else ", ".join(steps[:-1]) + f", and {steps[-1]}"
-    return (
-        "Stop CDC in the session that started it. If you do not have that session, "
-        f"{joined}."
-        + (" You can then change the type back." if full_load_only else "")
-    )
+    """How to stop them -- also for a session whose migration type has no CDC step, or that
+    cannot attach one of them.
+
+    A stack this session cannot attach is stopped from a new session: narrowing the selection
+    here until it can be attached would lock this session to those tables, because an attached
+    pipeline completes Data Migration."""
+    text = "Stop CDC in the session that started it."
+    if any(w.no_attach is None for w in writers):
+        full_load_only = (
+            getattr(migration_state, "migration_type", None) is MigrationType.FULL_LOAD_ONLY
+        )
+        attach = _to_attach(migration_state, writers)
+        steps = []
+        if full_load_only:
+            steps.append("change the migration type to Full load + CDC in Data Migration")
+        if attach and any(w.ask_source for w in writers if w.no_attach is None):
+            steps.append("confirm that both source host names are the same database")
+        if attach:
+            steps.append(f"attach {attach}" + ("" if full_load_only else " in Data Migration"))
+        steps.append("choose Stop CDC on the CDC step")
+        joined = (
+            steps[-1] if len(steps) == 1 else ", ".join(steps[:-1]) + f", and {steps[-1]}"
+        )
+        text += f" If you do not have that session, {joined}." + (
+            " You can then change the type back." if full_load_only else ""
+        )
+    for w in writers:
+        if w.no_attach is None:
+            continue
+        source = (
+            f"to the source it reads ({w.source.label})" if w.source is not None
+            else "to its source"
+        )
+        text += (
+            f" This session cannot attach {w.stack}, because {w.no_attach}. If you do not "
+            "have the session that started it, open this tool in a private browser window, "
+            f"which starts a new session. There, connect {source} and to this target, choose "
+            f"Full load + CDC in Data Migration, attach {w.stack} without selecting tables, "
+            "and choose Stop CDC on the CDC step."
+        )
+    return text
 
 
 def cdc_writers_refusal(session, migration_state, tables: "Sequence[str]") -> Optional[str]:
@@ -185,7 +255,9 @@ def cdc_writers_refusal(session, migration_state, tables: "Sequence[str]") -> Op
         return None
     stacks = bounded_table_names([w.stack for w in writers])
     first = (
-        "attach it in Data Migration and choose Stop CDC"
+        "choose Stop CDC in the session that started it, or in a new session that attaches it,"
+        if any(w.no_attach for w in writers)
+        else "attach it in Data Migration and choose Stop CDC"
         if _to_attach(migration_state, writers)
         else "choose Stop CDC on the CDC step"
     )
@@ -202,21 +274,23 @@ def render_writers_unread(ui, migration_state) -> None:
     inline_hint(ui, _UNREAD, tone="warning" if cdc else "info")
 
 
-def render_writing_banner(ui, stack: str, tables: "Sequence[str]", *, attachable: bool) -> None:
+def render_writing_banner(
+    ui, migration_state, writer: CdcWriter, *, attachable: bool
+) -> None:
     """Data Migration's notice that another session's pipeline writes to selected tables."""
-    count = len(tables)
+    count = len(writer.tables)
     render_notice(
         ui,
         tone="warning",
-        header=f"{stack} is writing to {count} of the selected tables now",
+        header=f"{writer.stack} is writing to {count} of the selected tables now",
         body=(
-            f"{bounded_table_names(tables)}. A Full Load of "
-            f"{'these tables' if count != 1 else 'this table'} is blocked while CDC runs. To "
-            "load again, "
+            f"{bounded_table_names(writer.tables)}. A Full Load of "
+            f"{'these tables' if count != 1 else 'this table'} is blocked while CDC runs. "
             + (
-                f"attach {stack} below, then choose Stop CDC on the CDC step."
+                f"To load again, attach {writer.stack} below, then choose Stop CDC on the "
+                "CDC step."
                 if attachable
-                else "stop CDC in the session that started it."
+                else writers_route(migration_state, [writer])
             )
         ),
     )
@@ -226,6 +300,7 @@ __all__ = [
     "CDC_WRITERS_HEADER",
     "CdcWriter",
     "CdcWriters",
+    "cdc_writer",
     "cdc_writers_refusal",
     "read_cdc_writers",
     "render_writers_unread",

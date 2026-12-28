@@ -313,6 +313,7 @@ from dsql_migrator.ui.data_migration._models import (
 # too -- no longer back from this package, which is what breaks the cycle (dmshared-05).
 from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
 from dsql_migrator.ui.data_migration._cdc_live_writers import (
+    cdc_writer,
     cdc_writers_refusal,
     render_writing_banner,
 )
@@ -5139,7 +5140,15 @@ def _render_cdc_existing_infra_banner(
             shared = [t for t in selected if t.lower() in written]
             if shared:
                 render_writing_banner(
-                    ui, name, shared, attachable=name in {n for n, _status in in_scope}
+                    ui, migration_state,
+                    cdc_writer(
+                        session, migration_state, name, shared,
+                        streamed=tables_by_stack.get(name, ()),
+                        source=(
+                            getattr(migration_state, "cdc_other_stack_sources", None) or {}
+                        ).get(name),
+                    ),
+                    attachable=name in {n for n, _status in in_scope},
                 )
 
     if out_of_scope:
