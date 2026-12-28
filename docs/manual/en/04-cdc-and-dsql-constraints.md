@@ -506,7 +506,11 @@ pipeline that writes to your target, and protects the tables that it writes.
 With a migration type that includes CDC, a session that has no Full Load and no table selection
 selects the tables that its pipeline streams. Validation and Cut over then cover those tables.
 This happens after you attach the stack, or without an attach when the stack has the name that
-this session uses.
+this session uses. The table list names the stack that the selection came from.
+
+To migrate other tables, delete that CDC infrastructure on the CDC step, if no other migration
+uses it. The tables that you converted in Schema Conversion are then selected again. If Data
+Migration is already complete in this session, choose **Start over** instead.
 
 #### Use a Manual start point (MySQL)
 

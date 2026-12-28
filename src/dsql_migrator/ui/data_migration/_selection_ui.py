@@ -445,10 +445,12 @@ def _render_table_selection(
         and set(default_selection) != set(target_existing)
         else "already on the target"
     )
-    ui.label(
-        f"Pre-selected: {len(pre_selected)} of {len(migratable)} table(s) "
-        f"{origin} — tick or untick to change."
-    ).classes("text-xs text-gray-400")
+    from_stack = getattr(migration_state, "selection_cdc_stack", None)
+    if not from_stack:
+        ui.label(
+            f"Pre-selected: {len(pre_selected)} of {len(migratable)} table(s) "
+            f"{origin} — tick or untick to change."
+        ).classes("text-xs text-gray-400")
 
     migratable_order = list(migratable)
     if locked and locked_selection is not None:
@@ -467,6 +469,20 @@ def _render_table_selection(
             migration_state.selection,
             touched=migration_state.selection_touched,
             default=list(default_set),
+        )
+    if from_stack:
+        # Nobody ticked these: say whose set it is, and what holds it.
+        inline_hint(
+            ui,
+            f"{len(effective)} of {len(migratable)} table(s) selected: the ones that the CDC "
+            f"stack {from_stack} streams. This session took them because it had no selection "
+            "of its own. "
+            + (
+                (lock_reason or "They are locked.")
+                if locked
+                else "Tick or untick to change."
+            ),
+            tone="info",
         )
     # G16: which unticked leaves cannot be ticked now (Full load + CDC after its load).
     render_lock = add_lock_fn() if add_lock_fn is not None and not locked else None

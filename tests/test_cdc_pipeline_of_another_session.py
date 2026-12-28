@@ -651,24 +651,91 @@ def test_the_taken_set_never_holds_the_attach_of_another_stack(monkeypatch) -> N
     assert cdc_attach_scope_mismatch(["app.a"], cdc_attach_scope_tables(state)) == ["app.c"]
 
 
-def test_the_screen_takes_the_tables_at_its_discovery(monkeypatch) -> None:
+def _discover(monkeypatch, s) -> list:
+    """Render the screen and run the CDC discovery it arms. Returns its refreshes."""
     import dsql_migrator.core.msk_connect_controller as controllers
 
-    s = _screen(monkeypatch, _stack(OWN), mtype=FLC)
-    s.state.selection, s.state.selection_touched = TableSelection(), False
-    s.state.migration_type = FLC
-    s.account.stacks[0][2]["TableIncludeList"] = "app.b"
     monkeypatch.setattr(controllers, "build_msk_connect_controller", lambda *_a, **_k: None)
     armed: list = []
     s.ui.timer = lambda _i, callback, **_k: armed.append(callback)
+    s.state._cdc_discovery_monotonic = None
     refreshed: list = []
     s.content(lambda: refreshed.append(True))
     (discover,) = [c for c in armed if getattr(c, "__name__", "") == "_discover_cdc"]
     asyncio.run(discover())
+    return refreshed
+
+
+def _unselected_screen(monkeypatch, stack):
+    """The screen of a new Full load + CDC session: app.a and app.b generated, none ticked."""
+    s = _screen(monkeypatch, stack, mtype=FLC)
+    s.state.selection, s.state.selection_touched = TableSelection(), False
+    return s
+
+
+def _set_line(s) -> str:
+    """The line over the table list that says where its selection comes from."""
+    s.ui.texts.clear()
+    s.content(lambda: None)
+    (line,) = [t for t in s.ui.texts if " table(s) selected" in t]
+    return line
+
+
+def test_the_screen_takes_the_tables_at_its_discovery(monkeypatch) -> None:
+    s = _unselected_screen(monkeypatch, _stack(OWN, tables="app.b"))
+    refreshed = _discover(monkeypatch, s)
     assert _selected(s.state) == (["app.b"], True, OWN) and refreshed
     # The source schema re-check still follows the stack's own list.
     s.state.set_cdc_reconciled_table_names(["app.b", "app.gone"])
     assert s.state.cdc_catalog_baseline().capture_names == {"app.b", "app.gone"}
+
+
+def test_the_set_of_a_deleted_stack_never_narrows_a_new_migration(monkeypatch) -> None:
+    # Start over, keep the stopped stack, delete it, run again. FAILS WITHOUT THE FIX: the
+    # load took app.b only, and Validation and Cut over never named app.a.
+    s = _unselected_screen(monkeypatch, _stack(OWN, tables="app.b", brokers=""))
+    from_conversion = _set_line(s)
+    assert from_conversion.startswith("Pre-selected: 2 of 2 table(s) selected in Schema Conv")
+    _discover(monkeypatch, s)
+    assert _selected(s.state) == (["app.b"], True, OWN)
+    # While it is followed, the table list says so.
+    line = _set_line(s)
+    assert line.startswith(f"1 of 2 table(s) selected: the ones that the CDC stack {OWN} streams")
+    assert "delete the CDC infrastructure on the CDC step" in line
+
+    s.account.stacks.clear()
+    assert _discover(monkeypatch, s)  # the screen redraws
+    assert _selected(s.state) == ([], False, None)
+    assert _set_line(s) == from_conversion
+    runs = wire._record_new_start_point_runs(monkeypatch)
+    wire._confirm_dialog(_start_dialog(monkeypatch, s))
+    s.jobs.submitted[0](SimpleNamespace(job_id="job-1"))
+    assert [names for names, _kw in runs] == [["app.a", "app.b"]]
+
+
+def test_the_set_of_a_pipeline_that_ran_here_outlives_its_stack(monkeypatch) -> None:
+    # The pipeline moved these tables, so Validation and Cut over stay on them, and the locked
+    # table list keeps showing them, after its infrastructure is deleted.
+    s = _unselected_screen(monkeypatch, _stack(OWN, tables="app.b"))
+    _discover(monkeypatch, s)
+    s.content(lambda: None)  # a live pipeline completes Data Migration
+    s.account.stacks.clear()
+    _discover(monkeypatch, s)
+    assert s.state.cdc_stack_phase == "absent"
+    assert _selected(s.state) == (["app.b"], True, OWN)
+    line = _set_line(s)
+    assert line.startswith(f"1 of 2 table(s) selected: the ones that the CDC stack {OWN} streams")
+    assert "Start over" in line
+
+
+@pytest.mark.parametrize("before", [_chose, _ran])
+def test_a_deleted_stack_leaves_a_choice_or_a_loaded_set_alone(monkeypatch, before) -> None:
+    state = _fresh(monkeypatch, _stack(OWN))
+    adopt_stack_tables_if_safe(state, _session(), INVENTORY)
+    before(state)
+    kept = _selected(state)
+    state.set_cdc_stack_phase("absent")
+    assert _selected(state) == kept
 
 
 def test_the_taken_set_is_still_followed_after_a_restart(monkeypatch) -> None:

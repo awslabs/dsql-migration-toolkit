@@ -389,7 +389,9 @@ CDC インフラは、デプロイしたときに接続していたソースを�
 | Full Load のダイアログの *A CDC pipeline is writing to these tables now*。どの移行タイプでも、これらのテーブルの Start、Retry、Reload はブロックされます。Schema Conversion の **Replace** もブロックされます。 | パイプラインを開始したセッションで **Stop CDC** を選択します。そのセッションがない場合は、移行タイプを **Full load + CDC** に変更し、メッセージに表示されたスタックをアタッチしてから、CDC ステップで **Stop CDC** を選択します。 |
 | *The tool could not check whether a running CDC pipeline writes to these tables*。ツールは、このリージョンの CloudFormation を読み取れません。 | そのまま続行できます。このクラスターで CDC を使用している場合は、先に CDC が停止していることを確認してください。 |
 
-CDC を含む移行タイプでは、Full Load の記録もテーブルの選択もないセッションは、パイプラインがストリーミングするテーブルを自動で選択します。Validation と Cut over も、それらのテーブルだけを対象にします。この選択は、スタックをアタッチしたとき、またはスタック名がこのセッションで使う名前と同じときに行われます。
+CDC を含む移行タイプでは、Full Load の記録もテーブルの選択もないセッションは、パイプラインがストリーミングするテーブルを自動で選択します。Validation と Cut over も、それらのテーブルだけを対象にします。この選択は、スタックをアタッチしたとき、またはスタック名がこのセッションで使う名前と同じときに行われます。テーブル一覧には、どのスタックから取り込んだ選択かが表示されます。
+
+ほかのテーブルを移行するには、その CDC インフラをほかの移行が使っていないことを確認してから、CDC ステップで削除します。削除すると、Schema Conversion で変換したテーブルがもう一度選択されます。このセッションの Data Migration がすでに完了している場合は、代わりに **Start over** を選択します。
 
 #### Manual の開始位置を使う (MySQL)
 

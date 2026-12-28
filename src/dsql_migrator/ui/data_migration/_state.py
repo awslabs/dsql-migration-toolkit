@@ -35,6 +35,7 @@ from dsql_migrator.core.models import (
     LoadStatusView,
     MigrationMode,
     PrerequisiteReport,
+    StepStatus,
     TableSelection,
 )
 from dsql_migrator.core.msk_connect_controller import LagPoint
@@ -1578,6 +1579,22 @@ class DataMigrationState:
                 self.cdc_deployed_source = None
                 self.cdc_history_missing = False
                 self._clear_cdc_connector_diagnoses_locked(None)
+                # ...and no table set taken from it: a stack that was only found stopped must
+                # not narrow the next migration. Kept once Data Migration is done: that
+                # pipeline moved these tables, and Validation and Cut over cover them.
+                if (
+                    self.selection_cdc_stack is not None
+                    and self.job_id is None
+                    and not self._data_migration_done()
+                ):
+                    self.selection = TableSelection()
+                    self.selection_touched = False
+                    self.selection_cdc_stack = None
+
+    def _data_migration_done(self) -> bool:
+        """Whether the bound session's Data Migration step is done (``False`` unbound)."""
+        workflow = getattr(self._session, "workflow", None)
+        return getattr(workflow, "full_load", None) is StepStatus.DONE
 
     def set_cdc_probe_error(self, message: Optional[str]) -> None:
         """Record why the read-only CDC-state probe failed (or clear it with None).
