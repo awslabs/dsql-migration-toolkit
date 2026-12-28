@@ -452,6 +452,23 @@ def test_every_result_can_be_read_when_the_apply_has_ended(monkeypatch) -> None:
     assert not [t for t in short.texts if "Failed objects are listed first" in t]
 
 
+@pytest.mark.parametrize("generated,named", [(0, False), (3, False), (120, True)])
+def test_the_results_name_the_filter_of_the_ddl_list_only_when_it_has_one(
+    monkeypatch, generated, named
+) -> None:
+    # The step's Run applies the ticked objects without a Generated DDL list.
+    s = _Screen(monkeypatch, tables=120)
+    everything = s.state.generated_node_ids
+    s.state.ticked_node_ids = list(everything)
+    s.state.generated_node_ids = everything[:generated] or None
+    for i in range(120):
+        _finish(s, i, sc.ObjectApplyStatus.FAILED if i < 3 else sc.ObjectApplyStatus.CREATED)
+    s.render()
+    (note,) = [t for t in s.texts if "Failed objects are listed first" in t]
+    assert ("in the Generated DDL list" in note) is named
+    assert any("Filter by object name" in str(e.props) for e in s.of("Input")) is named
+
+
 def test_a_retried_object_is_the_newest_result() -> None:
     state = sc.SchemaConversionState()
     one = SimpleNamespace(object_name="app.a"), SimpleNamespace(object_name="app.b")

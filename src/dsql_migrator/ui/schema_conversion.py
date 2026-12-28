@@ -3853,15 +3853,17 @@ def build_schema_conversion_screen(
                     return
                 runner()
 
+            apply_count = len(_all_apply_objects(inventory))
+            generated = conv_state.generated_node_ids is not None
             with ui.card().classes("w-full"):
                 _render_apply_controls(
                     ui,
                     conv_state,
                     refresh,
                     on_apply_all=apply_all,
-                    table_count=len(_all_apply_objects(inventory)),
+                    table_count=apply_count,
                     in_progress=status is StepStatus.IN_PROGRESS,
-                    generated=conv_state.generated_node_ids is not None,
+                    generated=generated,
                 )
 
                 error = conv_state.error
@@ -3881,6 +3883,7 @@ def build_schema_conversion_screen(
                             results,
                             on_retry_failed=retry_failed,
                             in_progress=status is StepStatus.IN_PROGRESS,
+                            list_has_filter=generated and apply_count > OBJECTS_PER_PAGE,
                         )
 
                 if status is StepStatus.IN_PROGRESS:
@@ -7441,6 +7444,7 @@ def _render_apply_results(
     *,
     on_retry_failed: Optional[Callable[[], object]] = None,
     in_progress: bool = False,
+    list_has_filter: bool = False,
 ) -> None:
     """Render the per-object apply results table (Requirement 10.7).
 
@@ -7452,6 +7456,7 @@ def _render_apply_results(
     Up to :data:`OBJECTS_PER_PAGE` results are listed in the order they were applied. More
     are listed failed ones first, then the newest first: one page of them during the run,
     which redraws the table each time an object finishes, and every page after it.
+    ``list_has_filter``: the Generated DDL list is on the page, long enough for a filter.
     """
     ui.label("Apply results").classes("text-lg font-semibold")  # type: ignore[attr-defined]
     summary = _summarize_apply(results)
@@ -7483,7 +7488,7 @@ def _render_apply_results(
             note = f"Showing {len(results):,} of {total:,} results. {note}"
         else:
             table_options["pagination"] = OBJECTS_PER_PAGE
-        if failed_count:
+        if failed_count and list_has_filter:
             note += ' To find the failed ones in the Generated DDL list, filter it by "failed".'
         inline_hint(ui, note)
 
