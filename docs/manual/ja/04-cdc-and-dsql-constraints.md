@@ -651,7 +651,7 @@ CDC ステップの **Dead-letter queue (poison records)** カードに、取り
 2. カードの上部にバナーがあれば読みます。原因と修復方法が表示されます ([§4.2](#cdc-中のソーススキーマドリフトの検出と対処))。
 3. **By table** で、影響を受けたテーブルを確認します。
 4. レコードの **Time**、**Table**、**SQLSTATE**、**Reason** を確認します。一覧には最新の 200 件が表示されます。絞り込むには、**Filter records** に入力します。
-5. すべてのレコードを保存するには、**Download CDC error log** を選択します。ファイルは JSON です。
+5. レコードを保存するには、**Download CDC error log** を選択します。ファイルは JSON です。
 6. 各テーブルを修復し、CHECKSUM で検証します。
 
 **カードに表示されるもの**
@@ -662,9 +662,10 @@ CDC ステップの **Dead-letter queue (poison records)** カードに、取り
 **カードの表示が完全でない場合**
 
 - **アプリの再起動後** は、レコードの一覧が空になります。テーブルごとの件数は残り、Cut over はこの件数を使います ([§5.5](05-validation.md#55-cdc-の-dead-letter-と切り替え))。
+- **dead letter が 10,000 件を超えると**、一覧とダウンロードファイルに含まれるのは最新の 10,000 件だけになります。件数にはすべてのレコードが含まれます。
 - **"This count is a minimum, not a total"** は、ツールがログ全体を読み取れなかったことを示します。
 
-どちらの場合も、完全な記録は CloudWatch のロググループ `/msk-connect/<stack>-cdc` にあります。sink は、すべての dead letter をここにも書き込みます。
+いずれの場合も、完全な記録は CloudWatch のロググループ `/msk-connect/<stack>-cdc` にあります。sink は、すべての dead letter をここにも書き込み、ロググループは記録を 30 日間保持します。
 
 ### Full Load が隔離した行に対する、その後の変更
 

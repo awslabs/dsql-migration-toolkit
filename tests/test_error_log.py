@@ -12,8 +12,10 @@ Covers (Property 15 / Property 7 / Requirements 8.3, 8.4, 8.9):
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
+from dsql_migrator.core import error_log
 from dsql_migrator.core.error_log import ErrorLogStore
 from dsql_migrator.core.models import DataErrorRecord
 
@@ -114,3 +116,49 @@ def test_jobs_are_isolated() -> None:
     assert store.summary("a").total_errors == 1
     assert store.summary("b").total_errors == 1
     assert store.summary("a").errors_by_table == {"t1": 1}
+
+
+def _full_load_rec(table: str) -> DataErrorRecord:
+    return _rec(table).model_copy(update={"chunk_id": table})
+
+
+def test_only_the_newest_cdc_records_are_kept_and_every_one_is_counted(monkeypatch) -> None:
+    # One new source column dead-letters every later change of its table, for as long as CDC
+    # runs. The log kept them all and used up the task's memory.
+    monkeypatch.setattr(error_log, "CDC_RECORDS_KEPT", 3)
+    store = ErrorLogStore()
+    store.record("j", _full_load_rec("app.media"))
+    store.record("j", _rec("app.users", message="first"))
+    for n in range(5):
+        store.record("j", _rec("app.orders", message=f"m{n}"))
+    store.record("j", _full_load_rec("app.media"))
+
+    # The Full Load shares the job id, and its records are never dropped.
+    assert [(r.table, r.message) for r in store.records("j")] == [
+        ("app.media", "boom"),
+        ("app.orders", "m2"),
+        ("app.orders", "m3"),
+        ("app.orders", "m4"),
+        ("app.media", "boom"),
+    ]
+    records, dropped = store.held("j")
+    assert records == store.records("j")
+    assert dropped == {"app.users": 1, "app.orders": 2}
+
+    # The totals count the dropped ones, and count() still moves with every new record.
+    summary = store.summary("j")
+    assert summary.total_errors == 8
+    assert summary.errors_by_table == {"app.media": 2, "app.users": 1, "app.orders": 5}
+    assert store.count("j") == 8
+    store.record("j", _rec("app.orders"))
+    assert store.count("j") == 9
+    assert len(store.records("j")) == 5
+
+
+def test_the_export_says_when_it_holds_only_the_newest_records() -> None:
+    records = [_rec("app.orders"), _rec("app.orders")]
+    whole = json.loads(ErrorLogStore().render_json(records, source="cdc", total=2, note="n"))
+    assert "total_count" not in whole and "note" not in whole
+
+    part = json.loads(ErrorLogStore().render_json(records, source="cdc", total=9, note="n"))
+    assert (part["record_count"], part["total_count"], part["note"]) == (2, 9, "n")

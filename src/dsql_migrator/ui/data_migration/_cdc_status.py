@@ -2615,20 +2615,35 @@ def is_cdc_error_record(record) -> bool:
     return getattr(record, "chunk_id", None) is None
 
 
+class CdcDlqRecords(list):
+    """The CDC dead letters the error log still holds, oldest first; ``dropped`` counts, per
+    table, the older ones it no longer holds (``core.error_log.CDC_RECORDS_KEPT``)."""
+
+    def __init__(self, records=(), dropped=None) -> None:
+        super().__init__(records)
+        self.dropped: dict[str, int] = dict(dropped or {})
+
+
+def cdc_dlq_dropped_count(records) -> int:
+    """How many older dead letters the log no longer holds beside ``records``. Pure."""
+    return sum((getattr(records, "dropped", None) or {}).values())
+
+
 def cdc_dlq_records(migration_state, log_key: str) -> list:
     """Read the error log for ``log_key`` and keep only the CDC-sourced records.
+
+    The log keeps the newest of them only, so their number is not the depth: that is
+    :func:`cdc_dlq_summary`'s, which counts the dropped ones too.
 
     The one place the CDC/Full-Load split is applied. Every DLQ surface -- the depth
     badge, the per-table chips, the record list and the download -- must go through
     this, because they all read the same key: filtering one of them alone would make
     the count disagree with the rows beneath it.
 
-    Memoized on the log's append-only record COUNT: the CDC poll and the screen
-    re-render call this 4-5 times per ~5 s tick, and each call used to copy the whole
-    (uncapped, growing) error log and re-run the per-record CDC/Full-Load predicate --
-    O(records) work repeated 4-5x every tick, growing unbounded exactly during a drift
-    storm when the log is largest. Because the log is append-only, an unchanged count
-    means an unchanged view, so the expensive copy+filter runs only when a NEW record
+    Memoized on how many records ARRIVED (``ErrorLogStore.count``, which only grows): the
+    CDC poll and the screen re-render call this 4-5 times per ~5 s tick, and each call used
+    to copy the whole error log and re-run the per-record CDC/Full-Load predicate. An
+    unchanged count means an unchanged view, so the copy+filter runs only when a NEW record
     arrived; a log reset changes the count, and Start over (``reset_in_place`` re-runs the
     state's ``__init__``) drops the memo itself -- a CDC-only log key is the same across it.
     The returned list is a shared READ-ONLY view (all callers iterate it or ``sorted()`` a
@@ -2649,10 +2664,10 @@ def cdc_dlq_records(migration_state, log_key: str) -> list:
     if cache is not None and cache[0] == log_key and cache[1] == count:
         return cache[2]
     try:
-        records = error_log.records(log_key)
+        records, dropped = error_log.held(log_key)
     except Exception:  # noqa: BLE001 - advisory list; never break the panel
         return []
-    filtered = [r for r in records or () if is_cdc_error_record(r)]
+    filtered = CdcDlqRecords((r for r in records or () if is_cdc_error_record(r)), dropped)
     try:
         migration_state._cdc_dlq_records_cache = (log_key, count, filtered)
     except Exception:  # noqa: BLE001 - caching is best-effort; correctness unaffected
@@ -2805,16 +2820,17 @@ def cdc_dlq_summary(migration_state, log_key: str):
     Same shape as ``ErrorLogStore.summary`` (total + per-table counts +
     ``log_available``) so it drops into the DLQ panel's existing consumers, but built
     from :func:`cdc_dlq_records` so Full Load quarantines never inflate the DLQ depth
-    or add a table chip. See :func:`is_cdc_error_record` for why they were mixed.
+    or add a table chip. See :func:`is_cdc_error_record` for why they were mixed. The
+    counts include the older records the log no longer holds.
     """
     from dsql_migrator.core.models import ErrorLogSummary
 
     records = cdc_dlq_records(migration_state, log_key)
-    by_table: dict[str, int] = {}
+    by_table: dict[str, int] = dict(getattr(records, "dropped", None) or {})
     for record in records:
         by_table[record.table] = by_table.get(record.table, 0) + 1
     return ErrorLogSummary(
-        total_errors=len(records),
+        total_errors=sum(by_table.values()),
         errors_by_table=by_table,
         log_available=bool(records),
     )
@@ -2828,8 +2844,9 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
     :func:`~dsql_migrator.core.cdc.classify_schema_drift` (its code, and for a 23502 the
     record shape the reason proves), and returns one :class:`SchemaDriftSummary` per
     (table, kind) that had at least one such record. Ordinary poison rows (no drift kind)
-    are skipped, so an empty list means "nothing classified". Built from the whole error log
-    (not the per-poll delta) so the count is cumulative and survives a restored session.
+    are skipped, so an empty list means "nothing classified". The count is cumulative: every
+    fold calls this (:func:`_fold_cdc_dlq_errors`), so each record is counted while the log
+    still holds it.
     Best-effort and pure; never raises into the poller.
 
     Each group also carries its distinct normalized ``codes`` and the value-free names its
@@ -2842,9 +2859,10 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
     its ``columns`` list those first and fill the rest of the cap with the notes' names, so
     the column a TIME "why" speaks of is always among the ones the banner shows.
 
-    INCREMENTAL: the CDC poll and the AI tool call this every few seconds over an uncapped,
-    append-only log, so the fold is memoized on ``migration_state._cdc_drift_summary_cache``
-    by (log key, processed count, identity of the last processed record). An unchanged log
+    INCREMENTAL: the CDC poll and the AI tool call this every few seconds over a log that
+    drops its oldest records, so the fold is memoized on
+    ``migration_state._cdc_drift_summary_cache`` by (log key, processed count, identity of the
+    last processed record), the count including the dropped ones. An unchanged log
     returns the stored groups; a longer one parses only the new tail; anything else (a reset,
     another key, or new record objects under the same key and count) rebuilds from the start,
     and Start over drops the memo with the state's ``__init__``. No I/O; memory is O(groups).
@@ -2863,21 +2881,26 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
     from dsql_migrator.core.models import SchemaDriftSummary
 
     records = cdc_dlq_records(migration_state, log_key)
-    total = len(records)
-    if total == 0:
+    if not records:
         return []
+    # Positions count from the first record that ever arrived: ``records`` starts after the
+    # dropped ones.
+    dropped = cdc_dlq_dropped_count(records)
+    total = dropped + len(records)
     counts: dict[tuple[str, str], int] = {}
     names: dict[tuple[str, str], list[str]] = {}
     sink_names: dict[tuple[str, str], list[str]] = {}
     codes: dict[tuple[str, str], set[str]] = {}
-    start = 0
+    start = dropped
     cache = getattr(migration_state, "_cdc_drift_summary_cache", None)
-    if (
-        isinstance(cache, tuple)
-        and len(cache) == 8
-        and cache[0] == log_key
-        and 0 < cache[1] <= total
-        and records[cache[1] - 1] is cache[2]
+    if isinstance(cache, tuple) and (len(cache) != 8 or cache[0] != log_key):
+        cache = None
+    if cache is not None and 0 < dropped and cache[1] > total:
+        # A later fold already counted more than this (older) view holds: a rebuild from it
+        # would lose what was dropped.
+        return list(cache[7])
+    if cache is not None and 0 < cache[1] <= total and (
+        cache[1] <= dropped or records[cache[1] - dropped - 1] is cache[2]
     ):
         if cache[1] == total:
             return list(cache[7])
@@ -2886,9 +2909,8 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
         names = {key: list(value) for key, value in cache[4].items()}
         codes = {key: set(value) for key, value in cache[5].items()}
         sink_names = {key: list(value) for key, value in cache[6].items()}
-        start = cache[1]
-    for index in range(start, total):
-        record = records[index]
+        start = max(cache[1], dropped)
+    for record in records[start - dropped:]:
         code = getattr(record, "error_code", None)
         message = getattr(record, "message", None)
         kind = classify_schema_drift(code, message)
@@ -2943,7 +2965,7 @@ def cdc_schema_drift_summary(migration_state, log_key: str) -> list:
     )
     try:
         migration_state._cdc_drift_summary_cache = (
-            log_key, total, records[total - 1], counts, names, codes, sink_names, result
+            log_key, total, records[-1], counts, names, codes, sink_names, result
         )
     except Exception:  # noqa: BLE001 - caching is best-effort; correctness unaffected
         pass
@@ -3043,6 +3065,10 @@ def cdc_applied_rollup_detail(
     )
 
 
+# The dead letters of one table that get an activity-log line each (see _fold_cdc_dlq_errors).
+_DLQ_AUDIT_LINES_PER_TABLE = 100
+
+
 def _fold_cdc_dlq_errors(migration_state, dlq_errors) -> str:
     """Fold newly-read dead letters into the error log, the audit trail and the ledger.
 
@@ -3063,17 +3089,23 @@ def _fold_cdc_dlq_errors(migration_state, dlq_errors) -> str:
         CdcPipelineOrchestrator(error_source=lambda: dlq_errors).surface_errors(
             job_id, migration_state.error_log
         )
+        # Count the drift now, while the log still holds these records: it keeps only the
+        # newest, and the cut-over gate folds reads without building the drift view.
+        cdc_schema_drift_summary(migration_state, job_id)
         # Also record each NEW DLQ event in the durable activity-log file, so a
         # quarantine is auditable outside the live UI (the file persists; the UI's
         # in-memory error log does not). The controller's dlq_errors() already
         # cursor-dedups, so what reaches here is the new-since-last-poll set -- one
         # FAILURE line per quarantined record, credential-free (table + SQLSTATE +
-        # reason; no row values or SQL).
+        # reason; no row values or SQL). After a table's first _DLQ_AUDIT_LINES_PER_TABLE
+        # records, one line per read, table and SQLSTATE says how many more: a flood wrote
+        # every record, and the size-limited file lost all that was logged before it.
         from dsql_migrator.core.activity_log import (
             ActivityCategory,
             ActivityStatus,
             log_activity,
         )
+        from dsql_migrator.core.error_log import CDC_RECORDS_KEPT
 
         # Belt AND braces: the cursor above is the primary dedup, but this write is
         # DURABLE and was not idempotent, so any path that re-surfaced a record (a
@@ -3084,6 +3116,9 @@ def _fold_cdc_dlq_errors(migration_state, dlq_errors) -> str:
         # The same identity decides what the per-table ledger counts: only a record seen
         # for the first time, so a re-surfaced one never inflates the cut-over gate.
         _fresh = []
+        _ledger = getattr(migration_state, "cdc_dlq_ledger", None) or {}
+        _logged = {table: entry.count for table, entry in _ledger.items()}
+        _more: dict[tuple, list] = {}
         for err in dlq_errors:
             _key = (
                 getattr(err, "table", None),
@@ -3093,16 +3128,37 @@ def _fold_cdc_dlq_errors(migration_state, dlq_errors) -> str:
             )
             if _key in _audited:
                 continue
-            _audited.add(_key)
+            _audited[_key] = None
             _fresh.append(err)
+            _table = getattr(err, "table", None)
+            _logged[_table] = _logged.get(_table, 0) + 1
+            if _logged[_table] > _DLQ_AUDIT_LINES_PER_TABLE:
+                _more.setdefault((_table, _key[1]), []).append(_key[2])
+                continue
             log_activity(
                 ActivityCategory.CDC,
                 "quarantine record to DLQ",
                 status=ActivityStatus.FAILURE,
-                target=getattr(err, "table", None),
-                error_code=getattr(err, "error_code", None),
-                detail=getattr(err, "message", None),
+                target=_table,
+                error_code=_key[1],
+                detail=_key[2],
             )
+        for (_table, _code), _messages in _more.items():
+            log_activity(
+                ActivityCategory.CDC,
+                "quarantine records to DLQ",
+                status=ActivityStatus.FAILURE,
+                target=_table,
+                error_code=_code,
+                detail=(
+                    f"{len(_messages):,} more record(s) in this read, {_logged[_table]:,} for "
+                    f"the table so far. The first of them: {_messages[0]}"
+                ),
+            )
+        # The read cursor is the main guard against a record read twice; this one covers the
+        # latest records, not every record of a long flood.
+        while len(_audited) > CDC_RECORDS_KEPT:
+            _audited.popitem(last=False)
         _fold = getattr(migration_state, "fold_cdc_dlq_ledger", None)
         if _fresh and callable(_fold):
             _fold(_fresh)

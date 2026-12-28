@@ -18586,8 +18586,8 @@ def test_dlq_record_list_shows_only_cdc_rows() -> None:
 
 def test_cdc_dlq_records_memoizes_on_append_only_count() -> None:
     """The CDC poll + re-render call this 4-5x per tick; the expensive copy+filter of
-    the whole (uncapped) error log must run only when a NEW record arrived, not on
-    every call with an unchanged append-only count."""
+    the whole error log must run only when a NEW record arrived, not on every call with
+    an unchanged append-only count."""
     from dsql_migrator.core.models import DataErrorRecord
     from dsql_migrator.ui.data_migration._cdc_status import cdc_dlq_records
 
@@ -18595,21 +18595,21 @@ def test_cdc_dlq_records_memoizes_on_append_only_count() -> None:
     state.job_id = "job-fullload-1"
     key = _mixed_error_log(state, full_load=2, cdc=2)
 
-    calls = {"records": 0}
-    real_records = state.error_log.records
+    calls = {"held": 0}
+    real_held = state.error_log.held
 
     def _counting(job_id):
-        calls["records"] += 1
-        return real_records(job_id)
+        calls["held"] += 1
+        return real_held(job_id)
 
-    state.error_log.records = _counting  # type: ignore[assignment]
+    state.error_log.held = _counting  # type: ignore[assignment]
 
     first = cdc_dlq_records(state, key)
     # Repeated calls with an unchanged count reuse the cached filtered view -- no
     # re-copy, no re-filter, same object handed back.
     for _ in range(4):
         assert cdc_dlq_records(state, key) is first
-    assert calls["records"] == 1  # the expensive read ran exactly once
+    assert calls["held"] == 1  # the expensive read ran exactly once
 
     # A new record changes the append-only count -> recompute exactly once more.
     state.error_log.record(
@@ -18621,7 +18621,7 @@ def test_cdc_dlq_records_memoizes_on_append_only_count() -> None:
         ),
     )
     updated = cdc_dlq_records(state, key)
-    assert calls["records"] == 2
+    assert calls["held"] == 2
     assert len(updated) == len(first) + 1
 
 
@@ -22340,17 +22340,28 @@ def test_the_cdc_log_key_still_falls_back_per_stack_without_a_job() -> None:
     assert cdc_error_log_key(state) == "cdc:my-stack"
 
 
-def test_the_dlq_audit_write_is_idempotent_per_record() -> None:
+def test_the_dlq_audit_write_is_idempotent_per_record(monkeypatch) -> None:
     # The durable activity-log write had no dedup of its own -- only the controller's
     # in-memory cursor -- so any rebuild re-wrote every dead letter in the blind 6h
     # look-back window and N quarantines became 2N/3N audit lines.
+    from dsql_migrator.core.cdc_dlq import parse_dlq_log_message
+    from dsql_migrator.ui.data_migration._cdc_status import _fold_cdc_dlq_errors
     from dsql_migrator.ui.data_migration._state import DataMigrationState
 
+    lines: list = []
+    monkeypatch.setattr(
+        "dsql_migrator.core.activity_log.log_activity", lambda *a, **kw: lines.append(a[1])
+    )
     state = DataMigrationState()
-    assert state.cdc_dlq_audited_keys == set()
-    key = ("ecommerce.orders", "23503", "fk violation", "2026-09-18T05:00:00")
-    state.cdc_dlq_audited_keys.add(key)
-    assert key in state.cdc_dlq_audited_keys
+    assert not state.cdc_dlq_audited_keys
+    error = parse_dlq_log_message(
+        "Quarantined record to DLQ (topic=dsqlcdc.shop.orders, partition=0, offset=1): "
+        "sqlstate=23503 fk violation"
+    )
+    _fold_cdc_dlq_errors(state, [error])
+    _fold_cdc_dlq_errors(state, [error])  # a rebuilt controller reads it again
+    assert lines == ["quarantine record to DLQ"]
+    assert state.cdc_dlq_ledger["shop.orders"].count == 1
 
 
 def test_the_cdc_controller_cache_is_dropped_when_the_identity_changes() -> None:

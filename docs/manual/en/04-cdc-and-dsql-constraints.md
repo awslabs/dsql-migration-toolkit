@@ -861,7 +861,7 @@ badge gives the number of records.
 3. See which tables are affected under **By table**.
 4. Look through the records: **Time**, **Table**, **SQLSTATE** and **Reason**. The list
    shows the latest 200. To narrow it, type in **Filter records**.
-5. To keep all records, choose **Download CDC error log**. The file is JSON.
+5. To save the records, choose **Download CDC error log**. The file is JSON.
 6. Repair each table, then validate it with CHECKSUM.
 
 **What the card shows**
@@ -875,10 +875,13 @@ badge gives the number of records.
 
 - **After an app restart** the record list is empty, but the count per table remains. Cut
   over uses that count ([§5.5](05-validation.md#55-cdc-dead-letters-and-cut-over)).
+- **After 10,000 dead letters** the list and the download have only the newest 10,000. The
+  counts still include every record.
 - **"This count is a minimum, not a total"** means the tool could not read the whole log.
 
-In both cases, find the complete record in the CloudWatch log group
-`/msk-connect/<stack>-cdc`. The sink writes each dead letter there too.
+In all three cases, find the complete record in the CloudWatch log group
+`/msk-connect/<stack>-cdc`. The sink writes each dead letter there too, and the log group
+keeps it for 30 days.
 
 ### What CDC does with later changes to a row that Full Load quarantined
 

@@ -4465,6 +4465,6 @@ def _render_error_log(ui, migration_state, job: MigrationJob) -> None:
             ).props("outline no-caps size=sm").tooltip(
                 format_error_summary(summary)
                 + " One line per error with the table, primary key, reason and "
-                "timestamp — never row values. Saved as NDJSON (one JSON object per "
-                "line), readable in any text editor."
+                "timestamp — never row values. Saved as one JSON document, readable "
+                "in any text editor."
             )

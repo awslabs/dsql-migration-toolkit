@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Mapping, Optional, Sequence
@@ -343,7 +344,8 @@ class DataMigrationState:
         self.cdc_dlq_bound_audited: bool = False
         # Identities of dead letters already written to the DURABLE activity log, so a
         # re-surfaced record is audited once (the write is append-only and permanent).
-        self.cdc_dlq_audited_keys: set = set()
+        # Oldest first; the fold keeps the newest CDC_RECORDS_KEPT.
+        self.cdc_dlq_audited_keys: "OrderedDict[tuple, None]" = OrderedDict()
         # The per-table dead-letter LEDGER: {table: CdcDlqLedgerEntry} (count, latest time,
         # drift kinds), folded from each NEW dead letter as it is audited. PERSISTED on the
         # session snapshot: the records themselves live only in the in-memory error log and
@@ -598,8 +600,8 @@ class DataMigrationState:
         self.cdc_applied_logged_totals: Optional[tuple] = None
         self.cdc_applied_logged_at: Optional[float] = None
         # The dead-letter memos (_cdc_status.cdc_dlq_records / cdc_schema_drift_summary). On
-        # the state so reset_in_place / Start over drops them: both key on the log key and a
-        # record count, and a CDC-only "cdc:<stack>" key is the same across Start over, so a
+        # the state so reset_in_place / Start over drops them: both key on the log key and how
+        # many records arrived, and a CDC-only "cdc:<stack>" key is the same across Start over, so a
         # memo that survived the reset would serve the previous migration's dead letters.
         self._cdc_dlq_records_cache: Optional[tuple] = None
         self._cdc_drift_summary_cache: Optional[tuple] = None
