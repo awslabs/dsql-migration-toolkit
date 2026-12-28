@@ -267,6 +267,10 @@ def test_the_cut_over_sync_reaches_an_identity_table_left_out_of_the_validation(
     s.runner()
     (ack,) = [kw["detail"] for action, kw in logged if action == "cut over acknowledged"]
     assert "identity sequences synced (2 advanced)" in ack
+    (synced,) = [
+        kw["detail"] for action, kw in logged if action.startswith("identity sequences re-synced")
+    ]
+    assert synced.startswith("Identity sequences of 2 table(s) advanced past")
     # The application's first insert into either table draws a free id.
     assert target.app_insert(EVENTS) == (True, 5_800_101)
     assert target.app_insert(ORDERS) == (True, 1201)

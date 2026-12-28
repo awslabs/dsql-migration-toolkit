@@ -2524,9 +2524,10 @@ def sync_identity_sequences(
     primary key. For a table it does not name, the key is the target's primary key. Any other
     identity column continues past its own rows only.
 
-    Per-table result value (the key's, never another identity column's):
+    Per-table result value (the key's; another identity column's only when the key had
+    nothing to restart):
     - ``int`` -- the ``RESTART WITH`` value actually applied (the sequence advanced);
-    - ``None`` -- nothing to do (the key is no identity column / empty table);
+    - ``None`` -- nothing to do (no identity column / empty table / all already right);
     - ``str`` -- the sync **FAILED** for this table, carrying a short value-free reason.
       Either the identity-column catalog read errored (an unreadable table is NOT the
       same as "no identity column" -- treating it as the latter silently skips a table
@@ -2665,7 +2666,8 @@ def sync_identity_sequences(
                     _safe_close(connection)
                     connection = None
                     break
-                if is_key and restarted is not None:
+                # The key comes first, so its value or its reason stands.
+                if restarted is not None and out[name] is None:
                     out[name] = restarted
     finally:
         if connection is not None:

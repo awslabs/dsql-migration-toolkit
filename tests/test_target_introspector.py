@@ -936,6 +936,36 @@ def test_a_second_identity_column_that_fails_fails_its_table_by_name() -> None:
     assert len(conn.restarts) == 1 and '"id" RESTART WITH 743' in conn.restarts[0]
 
 
+@pytest.mark.parametrize("generated", [{}, {"public.o": "id"}])
+def test_an_identity_column_beside_a_key_that_is_none_is_reported(generated) -> None:
+    """A uuid key, or an integer one kept as it is, and a serial column kept as an identity:
+    the restart was sent, but cut over said no sequence needed advancing."""
+    from dsql_migrator.core.target_introspector import sync_identity_sequences
+
+    conn = _SeqConnection(
+        identity_by_table={"o": "ticket_no"}, primary_key=("order_uuid",), max_pk=7000,
+    )
+    out = sync_identity_sequences(
+        ["public.o"], connection_factory=lambda: conn, generated_columns=generated
+    )
+    assert out == {"public.o": 7001}
+    assert len(conn.restarts) == 1 and '"ticket_no" RESTART WITH 7001' in conn.restarts[0]
+
+
+def test_a_retry_that_restarts_only_the_other_column_is_reported() -> None:
+    """The first sync moved the key and failed on the other column: the retry read as
+    nothing to advance."""
+    from dsql_migrator.core.target_introspector import sync_identity_sequences
+
+    conn = _SeqConnection(
+        identity_by_table={"o": ("ticket_no", "id")}, max_pk={"id": 742, "ticket_no": 7000},
+        position=(743, False),
+    )
+    out = sync_identity_sequences(["public.o"], connection_factory=lambda: conn)
+    assert out == {"public.o": 7001}
+    assert len(conn.restarts) == 1 and '"ticket_no" RESTART WITH 7001' in conn.restarts[0]
+
+
 def test_a_key_that_fails_leaves_the_other_columns_for_the_retry() -> None:
     from dsql_migrator.core.target_introspector import sync_identity_sequences
 

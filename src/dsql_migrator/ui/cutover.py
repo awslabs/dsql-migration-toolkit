@@ -315,7 +315,7 @@ def _run_cutover_identity_sync(
                 "identity sequences re-synced (cut-over)",
                 status=ActivityStatus.SUCCESS,
                 detail=(
-                    f"{len(advanced)} identity primary key(s) advanced past the current "
+                    f"Identity sequences of {len(advanced)} table(s) advanced past the current "
                     "target rows before cut-over, so the application's first insert "
                     f"after cut-over cannot collide: {detail}"
                 ),

@@ -5851,7 +5851,7 @@ def _log_identity_sequence_sync_outcome(synced: "Mapping[str, object]") -> None:
             "identity sequences synced",
             status=ActivityStatus.SUCCESS,
             detail=(
-                f"{len(advanced)} identity primary key(s) advanced past the loaded "
+                f"Identity sequences of {len(advanced)} table(s) advanced past the loaded "
                 f"rows so the application's first insert after cut-over cannot collide: "
                 f"{detail}"
             ),
