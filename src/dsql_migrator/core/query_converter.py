@@ -8079,8 +8079,7 @@ class QueryConverter:
     """Converts source DML/SELECT to DSQL PostgreSQL and notes its row locks.
 
     See the module docstring for the full contract (Requirements 4.1-4.4,
-    Property 6). The converter is stateless and has no primary-key knowledge, which
-    none of its row-lock notes needs.
+    Property 6). The converter is stateless.
 
     ``source_type`` selects the READ dialect, defaulting to MySQL (the original engine) --
     the same constructor shape as ``converter.SchemaConverter``. It is not cosmetic: read
@@ -8100,6 +8099,7 @@ class QueryConverter:
         column_names: "Sequence[tuple[str, Sequence[str]]]" = (),
         server_settings: "Optional[Mapping[str, str]]" = None,
         edited_column_types: "Sequence[tuple[str, Sequence[tuple[str, str]]]]" = (),
+        primary_keys: "Sequence[tuple[str, tuple[str, ...]]]" = (),
     ) -> None:
         self._source_type = source_type
         # The Evaluation inventory's column types (table_type_index entries), so a MySQL
@@ -8116,6 +8116,9 @@ class QueryConverter:
         # them (ui.query_playground.edited_column_types), so a CREATE INDEX key is judged by
         # the type the column has on Aurora DSQL, not its source type.
         self._edited_column_types = tuple(edited_column_types)
+        # The primary key each table has on Aurora DSQL, and none for a view
+        # (ui.query_playground.query_primary_keys): what a MySQL GROUP BY lets a query read.
+        self._primary_keys = tuple(primary_keys)
 
     @property
     def _is_postgres(self) -> bool:
@@ -8385,6 +8388,7 @@ class QueryConverter:
                 self._column_types,
                 inline_having=inline_having,
                 rounds_conditions=mysql_rounds_conditions(self._server_settings),
+                primary_keys=self._primary_keys,
             )
             # JSON_UNQUOTE that is not over JSON_EXTRACT is reported by its own code above.
             untranslated = [name for name in untranslated if name.upper() != "JSON_UNQUOTE"]

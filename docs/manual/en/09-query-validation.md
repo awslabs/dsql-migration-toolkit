@@ -29,8 +29,9 @@ The converter reads your statement in the source's dialect
 **To convert a query**
 
 1. Run Evaluation first ([Chapter 2](02-evaluation-and-schema-conversion.md)). The converter then
-   knows your column types and the spelling of your names, and flags fewer statements. If you
-   changed the type of a column in Schema Conversion, it reads the column as its new type.
+   knows your column types, your primary keys and the spelling of your names, and checks more of
+   each statement. If you changed the type of a column in Schema Conversion, it reads the column as
+   its new type. If you changed a primary key there, it uses the new key.
 2. Open **Query Converter** and paste one statement into the **MySQL SQL** or
    **PostgreSQL SQL** box.
 3. Choose **Convert**. The original and the converted statement appear side by side.
@@ -66,6 +67,7 @@ The table lists common MySQL syntax and its Aurora DSQL form.
 | `COLLATE utf8mb4_bin`, `COLLATE utf8mb4_unicode_ci` | Left out. A case-insensitive collation is flagged. | For a case-insensitive comparison or order, use `LOWER()` on both sides. |
 | `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`, flagged | Check the result. Add an `ORDER BY` if the order of the rows matters. |
 | A column of a joined table that is outside the `GROUP BY`, such as `u.name` in `SELECT o.id, u.name ... GROUP BY o.id` | Flagged: Aurora DSQL refuses it (`42803`) | Add the column to the `GROUP BY`, or write `ANY_VALUE(...)`. |
+| After Evaluation: a column that is outside the `GROUP BY` when another column of its table is in it, such as `name` in `SELECT name, COUNT(*) FROM users GROUP BY country` | Flagged: Aurora DSQL refuses it (`42803`) unless the whole primary key of the table is in the `GROUP BY` | If each group has one value of the column, add the column to the `GROUP BY`. If not, write `ANY_VALUE(name)`. |
 | A column beside an aggregate in a query with no `GROUP BY`, such as `SELECT id, COUNT(*) FROM orders WHERE id = 5` | Flagged: Aurora DSQL refuses it (`42803`) | Write `ANY_VALUE(id)`. If the column is in the `ORDER BY`, leave the `ORDER BY` out: the query returns one row. |
 | `SELECT DISTINCT` with an `ORDER BY` column that is not selected | Flagged: Aurora DSQL refuses it (`42P10`) | Sort by a selected column, or sort in an outer query. |
 | After Evaluation: `CAST(s AS SIGNED)`, `CAST(s AS DECIMAL(10,2))` of a text column | An expression that reads the number the text starts with, as MySQL does: `'12abc'` is 12, and `'abc'` is 0 | Nothing. For an `ENUM` or `SET` column, the cast is flagged. |

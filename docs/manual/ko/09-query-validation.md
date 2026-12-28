@@ -29,8 +29,8 @@ Aurora DSQL에 맞게 고쳐 씁니다.
 **쿼리를 변환하려면**
 
 1. 먼저 Evaluation을 실행하세요([2장](02-evaluation-and-schema-conversion.md)). 그러면 Query Converter가
-   컬럼 타입과 이름의 정확한 표기를 알게 되어, 직접 검토해야 하는 SQL 문이 줄어듭니다. Schema
-   Conversion에서 타입을 바꾼 컬럼은 바꾼 타입으로 읽습니다.
+   컬럼 타입, 기본 키, 이름의 정확한 표기를 알게 되어 SQL 문을 더 자세히 검사합니다. Schema
+   Conversion에서 타입을 바꾼 컬럼은 바꾼 타입으로 읽습니다. 기본 키를 바꿨다면 바꾼 키를 씁니다.
 2. **Query Converter**를 열고 **MySQL SQL** 또는 **PostgreSQL SQL** 입력란에 SQL 문 하나를 붙여 넣으세요.
 3. **Convert**를 선택하세요. 원래 SQL 문과 변환된 SQL 문이 나란히 나옵니다.
 4. 그 아래에 나온 결과를 읽으세요.
@@ -64,6 +64,7 @@ Aurora DSQL에 맞게 고쳐 씁니다.
 | `COLLATE utf8mb4_bin`, `COLLATE utf8mb4_unicode_ci` | 뺍니다. 대소문자 무시 collation은 검토 대상입니다. | 대소문자를 무시하고 비교하거나 정렬하려면 양쪽에 `LOWER()`를 쓰세요. |
 | `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`. 검토 대상입니다. | 결과를 확인하세요. 행의 순서가 중요하면 `ORDER BY`를 추가하세요. |
 | `GROUP BY`에 없는, 조인한 테이블의 컬럼. `SELECT o.id, u.name ... GROUP BY o.id`의 `u.name`이 그 예입니다. | 검토 대상입니다. Aurora DSQL이 거부합니다(`42803`). | 그 컬럼을 `GROUP BY`에 추가하거나 `ANY_VALUE(...)`로 쓰세요. |
+| Evaluation 실행 후: 같은 테이블의 다른 컬럼은 `GROUP BY`에 있지만 자신은 없는 컬럼. `SELECT name, COUNT(*) FROM users GROUP BY country`의 `name`이 그 예입니다. | 검토 대상입니다. 테이블의 기본 키 전체가 `GROUP BY`에 있지 않으면 Aurora DSQL이 거부합니다(`42803`). | 그룹마다 컬럼 값이 하나뿐이면 그 컬럼을 `GROUP BY`에 추가하세요. 그렇지 않으면 `ANY_VALUE(name)`으로 쓰세요. |
 | `GROUP BY` 없이 집계와 함께 쓴 컬럼. `SELECT id, COUNT(*) FROM orders WHERE id = 5`의 `id`가 그 예입니다. | 검토 대상입니다. Aurora DSQL이 거부합니다(`42803`). | `ANY_VALUE(id)`로 쓰세요. 그 컬럼이 `ORDER BY`에 있으면 `ORDER BY`를 빼세요. 이 쿼리는 한 행만 반환합니다. |
 | 선택하지 않은 컬럼으로 `ORDER BY`하는 `SELECT DISTINCT` | 검토 대상입니다. Aurora DSQL이 거부합니다(`42P10`). | 선택한 컬럼으로 정렬하거나 바깥 쿼리에서 정렬하세요. |
 | Evaluation 실행 후: 문자열 컬럼의 `CAST(s AS SIGNED)`, `CAST(s AS DECIMAL(10,2))` | MySQL처럼 문자열 앞부분의 숫자를 읽는 식이 됩니다. `'12abc'`는 12, `'abc'`는 0입니다. | 없음. `ENUM`이나 `SET` 컬럼의 캐스트는 검토 대상입니다. |

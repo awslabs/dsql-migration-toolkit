@@ -710,6 +710,44 @@ def edited_column_types(
     return tuple(found)
 
 
+def query_primary_keys(
+    tables: "Sequence",
+    views: "Sequence" = (),
+    edited_target_ddls: "Optional[Mapping[str, str]]" = None,
+) -> "tuple[tuple[str, tuple[str, ...]], ...]":
+    """The primary key each Evaluation inventory table has on Aurora DSQL, by which the Query
+    Converter judges a MySQL GROUP BY (:func:`~dsql_migrator.core.converter.primary_key_index`),
+    but for a table whose CREATE TABLE Schema Conversion's edit (``edited_target_ddls``, by table
+    name) changed: the edit's key, such as the composite one its key picker writes. A table
+    whose edit does not tell its key is left out: a GROUP BY of it is not judged by a key."""
+    from dsql_migrator.core.converter import primary_key_index
+
+    keys = primary_key_index(tables, views)
+    for table in tables:
+        edit = (edited_target_ddls or {}).get(table.name)
+        if not edit:
+            continue
+        key = _edited_primary_key(edit)
+        if key is None:
+            keys.pop(table.name, None)
+        else:
+            keys[table.name] = (table.name, key)
+    return tuple(keys.values())
+
+
+def _edited_primary_key(edit: str) -> "Optional[tuple[str, ...]]":
+    """The primary key an edited table's CREATE TABLE declares, ``()`` for none; ``None`` when
+    it cannot be told (the edit does not parse, or names a key elsewhere)."""
+    from dsql_migrator.core.converter import parse_target_primary_key
+    from dsql_migrator.core.ddl_text import _first_create_table
+    from dsql_migrator.core.sql_text import _mask_sql_literals
+
+    key = tuple(parse_target_primary_key(_first_create_table(edit), for_exclusion=True))
+    if key or _edited_types(edit) and not re.search(r"\bPRIMARY\s+KEY\b", _mask_sql_literals(edit), re.I):
+        return key
+    return None
+
+
 def _edited_types(edit: "Optional[str]") -> "dict[str, str]":
     """``{column: type}`` of an edited table's CREATE TABLE (``parse_target_column_types``),
     each column lower-cased, as the inventory's are: the edit is the table's whole script,
@@ -811,16 +849,17 @@ def build_query_playground_screen(
         """
         if converter is not None:
             return converter
-        column_types, column_names, server_settings, edited_types = _inventory_inputs()
+        column_types, column_names, server_settings, edited_types, primary_keys = _inventory_inputs()
         return QueryConverter(
             source_type=session_source_type(session),
             column_types=column_types,
             column_names=column_names,
             server_settings=server_settings,
             edited_column_types=edited_types,
+            primary_keys=primary_keys,
         )
 
-    def _inventory_inputs() -> "tuple[tuple, tuple, dict, tuple]":
+    def _inventory_inputs() -> "tuple[tuple, tuple, dict, tuple, tuple]":
         """The Evaluation inventory's column types, when Step 1 ran: a MySQL expression
         is then written by what its columns hold, as a view's is (a BLOB's LENGTH its own
         bytes, CONVERT(blob USING ...) its decoded text) -- its columns as the source
@@ -828,9 +867,10 @@ def build_query_playground_screen(
         settings it read, which tell the zone SET time_zone = SYSTEM / DEFAULT names. A
         column Schema Conversion changed to a type of another kind is typed as that type
         (:func:`query_column_types`), and an index key of a table it changed is judged by the
-        edit's types (:func:`edited_column_types`)."""
+        edit's types (:func:`edited_column_types`). A GROUP BY is judged by the primary key each
+        table gets there (:func:`query_primary_keys`)."""
         if eval_store is None:
-            return (), (), {}, ()
+            return (), (), {}, (), ()
         try:
             result = eval_store.get_or_create(session_id).result  # type: ignore[attr-defined]
             inventory = getattr(result, "inventory", None) if result is not None else None
@@ -846,9 +886,10 @@ def build_query_playground_screen(
                 table_column_names(tables),
                 dict(settings) if isinstance(settings, dict) else {},
                 edited_column_types(tables, edits),
+                query_primary_keys(tables, getattr(inventory, "views", None) or (), edits),
             )
         except Exception:  # noqa: BLE001 - no inventory: the columns are untyped
-            return (), (), {}, ()
+            return (), (), {}, (), ()
 
     def _inferred_source_schema() -> Optional[str]:
         """The schema inferred from the connection: a MySQL DB maps to a same-named

@@ -884,7 +884,7 @@ MySQL ソースでは、行をロードした後にこれらの既定値を変�
 
 | ソースの設定 | 検出結果 | Aurora DSQL での意味 |
 |---|---|---|
-| `ONLY_FULL_GROUP_BY` を含まない `sql_mode` | `SQL_MODE` | `GROUP BY` と集計関数の外で使えるのは、主キー全体が `GROUP BY` に含まれるテーブルの列だけです。それ以外の列を使うビューやクエリは、Aurora DSQL が拒否します (`42803`)。ビューの場合は、適用時に拒否されます。 |
+| `ONLY_FULL_GROUP_BY` を含まない `sql_mode` | `SQL_MODE` | `GROUP BY` と集計関数の外で使えるのは、主キー全体が `GROUP BY` に含まれるテーブルの列だけです。それ以外の列を使うビューやクエリは、Aurora DSQL が拒否します (`42803`)。そのようなビューには Evaluation が、クエリには Query Converter がフラグを付けます。 |
 | `ANSI_QUOTES` または `PIPES_AS_CONCAT` を含む `sql_mode` | `SQL_MODE` | Query Converter に貼り付ける SQL の意味が変わります。 |
 | `explicit_defaults_for_timestamp=OFF` | `EXPLICIT_DEFAULTS_FOR_TIMESTAMP` | MySQL では、`NOT NULL` の `TIMESTAMP` 列に NULL を書き込むと、現在時刻が格納されます。Aurora DSQL は、この書き込みを拒否します。アプリケーションで時刻を書き込むか、`INSERT` で列を省略してください。 |
 | 1 より大きい `auto_increment_increment` | `AUTO_INCREMENT_STEP` | Aurora DSQL の identity は 1 ずつ増えます。書き込み元ごとにキー範囲を分けるなど、増分に依存するロジックはアプリケーションに移してください。 |

@@ -244,6 +244,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     mysql_rounds_conditions,
     mysql_type_index,
     mysql_view_index,
+    primary_key_index,
     rewrite_mysql_expressions,
     rewrite_unsupported_lock_strength,
     rewrite_with_rollup,
@@ -252,6 +253,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     unquote_json_extracts,
     view_check_option_note,
     view_column_types,
+    view_primary_keys,
 )
 
 # The quote-aware SQL text scan (the literal / comment skip and mask, the view name scan,
@@ -8839,6 +8841,7 @@ class SchemaConverter:
             if is_postgres
             else mysql_view_index(inventory.tables, inventory.views, zone, rounds_conditions)
         )
+        primary_keys = {} if is_postgres else primary_key_index(inventory.tables, inventory.views)
         view_conversions = [
             self.convert_view(
                 view,
@@ -8848,6 +8851,7 @@ class SchemaConverter:
                 read_only_views=read_only_views,
                 source_zone=zone,
                 rounds_conditions=rounds_conditions,
+                primary_keys=primary_keys,
             )
             for view in inventory.views
         ]
@@ -8897,6 +8901,7 @@ class SchemaConverter:
         read_only_views: "Collection[str]" = (),
         source_zone: "Optional[SourceZone]" = None,
         rounds_conditions: bool = False,
+        primary_keys: "Optional[Mapping[str, tuple]]" = None,
     ) -> ViewConversion:
         """Convert a single source view to a DSQL-compatible ``CREATE VIEW``.
 
@@ -8917,6 +8922,9 @@ class SchemaConverter:
 
         ``rounds_conditions``: a MySQL 5.7 source, which rounds a fraction it tests as a
         condition (:func:`mysql_rounds_conditions`): a view's is noted.
+
+        ``primary_keys``: the :func:`primary_key_index` of the inventory (default: of
+        ``tables``), which tells what a GROUP BY lets a MySQL view read.
 
         Aurora DSQL is PostgreSQL-compatible and supports views. A MySQL view's
         captured definition is transpiled to PostgreSQL via sqlglot; a PostgreSQL
@@ -9031,6 +9039,8 @@ class SchemaConverter:
             )
         if table_index is None:
             table_index = table_type_index(tables)
+        if primary_keys is None:
+            primary_keys = primary_key_index(tables)
         zone = source_zone if source_zone is not None else self._source_zone
         converted = _converted_mysql_view(
             view.name,
@@ -9041,6 +9051,7 @@ class SchemaConverter:
             if read_only_views
             else (),
             rounds_conditions,
+            view_primary_keys(definition, primary_keys, schema=schema_name),
         )
         if converted is None:
             return _manual_view_conversion(view.name, schema_ddls)

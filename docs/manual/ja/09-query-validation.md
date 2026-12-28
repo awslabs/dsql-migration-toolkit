@@ -23,7 +23,7 @@ Query Converter は、文をソースの方言 (Connect で選択した **MySQL*
 
 **クエリを変換するには**
 
-1. 先に Evaluation を実行します ([第 2 章](02-evaluation-and-schema-conversion.md))。列の型と名前の表記がわかるため、確認が必要になる文が減ります。Schema Conversion で型を変更した列は、変更後の型として扱います。
+1. 先に Evaluation を実行します ([第 2 章](02-evaluation-and-schema-conversion.md))。列の型、主キー、名前の表記がわかるため、文をより詳しく検査できます。Schema Conversion で型を変更した列は、変更後の型として扱います。主キーを変更した場合は、変更後のキーを使います。
 2. **Query Converter** を開き、**MySQL SQL** または **PostgreSQL SQL** のボックスに文を 1 つ貼り付けます。
 3. **Convert** を選択します。元の文と変換後の文が並んで表示されます。
 4. その下に表示される結果を読みます。
@@ -54,6 +54,7 @@ Query Converter は、文をソースの方言 (Connect で選択した **MySQL*
 | `COLLATE utf8mb4_bin`、`COLLATE utf8mb4_unicode_ci` | 取り除かれます。大文字と小文字を区別しない照合順序は要確認になります。 | 大文字と小文字を区別せずに比較または並べ替えるには、両辺に `LOWER()` を使います。 |
 | `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`。要確認。 | 結果を確認します。行の順序が重要な場合は、`ORDER BY` を加えます。 |
 | `GROUP BY` に含まれない、結合したテーブルの列。たとえば、`SELECT o.id, u.name ... GROUP BY o.id` の `u.name` | 要確認。Aurora DSQL が拒否します (`42803`)。 | その列を `GROUP BY` に加えるか、`ANY_VALUE(...)` を使います。 |
+| Evaluation の後: 同じテーブルの別の列は `GROUP BY` に含まれ、それ自体は含まれない列。たとえば、`SELECT name, COUNT(*) FROM users GROUP BY country` の `name` | 要確認。テーブルの主キー全体が `GROUP BY` に含まれない限り、Aurora DSQL が拒否します (`42803`)。 | グループごとに列の値が 1 つだけの場合は、その列を `GROUP BY` に加えます。それ以外の場合は、`ANY_VALUE(name)` を使います。 |
 | `GROUP BY` のないクエリで、集計と並べて使う列。たとえば、`SELECT id, COUNT(*) FROM orders WHERE id = 5` の `id` | 要確認。Aurora DSQL が拒否します (`42803`)。 | `ANY_VALUE(id)` を使います。その列が `ORDER BY` にある場合は、`ORDER BY` を外します。このクエリが返すのは 1 行です。 |
 | 選択していない列で `ORDER BY` を行う `SELECT DISTINCT` | 要確認。Aurora DSQL が拒否します (`42P10`)。 | 選択した列で並べ替えるか、外側のクエリで並べ替えます。 |
 | Evaluation の後: 文字列の列に対する `CAST(s AS SIGNED)`、`CAST(s AS DECIMAL(10,2))` | MySQL と同じく、文字列の先頭にある数値を読む式になります。`'12abc'` は 12、`'abc'` は 0 です。 | 対処は不要です。`ENUM` または `SET` の列に対するキャストは要確認になります。 |
