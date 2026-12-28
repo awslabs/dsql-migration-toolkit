@@ -121,6 +121,10 @@ smaller migration.
 3. Open `http://127.0.0.1:8080` in your browser. The tool opens at **Connect**
    ([§1.5](#15-connect-to-your-source-and-target)).
 
+The tool answers only to `127.0.0.1` and `localhost`. If you see **Invalid host header**, you
+opened it under another name, for example through a reverse proxy. Set
+`DSQL_MIGRATOR_ALLOWED_HOSTS` to that name, and restart the tool.
+
 ### Fill in the Connect form from a file
 
 To avoid typing the connection details each time, put them in a file named `.env` in the
@@ -282,6 +286,11 @@ the secret named in its stack's `SourceSecretArn` parameter. To set it, deploy w
 | **AWS region** | Filled in from the endpoint. |
 | **Database** | Always `postgres`. You cannot change it. |
 | **Username** | `admin` by default. There is no password. |
+
+The tool verifies the certificate and host name of the cluster before it connects. If a proxy
+on your network inspects TLS traffic, the test fails with a certificate error. Set
+[`SSL_CERT_FILE`](../../../deploy/REFERENCE.md#environment-variables) to a file that includes
+the proxy's CA certificate, and restart the tool.
 
 ### How your credentials are handled
 

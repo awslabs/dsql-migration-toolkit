@@ -421,7 +421,10 @@ def _build_retest_turn(
             "again once the target connection works."
         )
     if probe.outcome is ProbeOutcome.FAILED:
-        detail = probe.detail + (
+        from dsql_migrator.ui.ai_tools import ai_safe_error_text
+
+        # EXPLAIN ANALYZE runs the query, so its error can quote a value from a row.
+        detail = ai_safe_error_text(probe.detail) + (
             f" (SQLSTATE {probe.error_code})" if probe.error_code else ""
         )
         return (
@@ -1085,11 +1088,13 @@ def build_query_playground_screen(
                 from dsql_migrator.core.assessment_strategist import (
                     AssessmentStrategist,
                 )
+                from dsql_migrator.ui.ai_tools import ai_safe_error_text
 
                 probe = state.probe
                 # A test that could not connect sent nothing: no target error to fix.
+                # EXPLAIN ANALYZE runs the query, so its error can quote a value from a row.
                 target_error = (
-                    f"{probe.detail}"
+                    ai_safe_error_text(probe.detail)
                     + (f" (SQLSTATE {probe.error_code})" if probe.error_code else "")
                     if probe is not None
                     and probe.outcome is ProbeOutcome.FAILED

@@ -6869,8 +6869,11 @@ def _validation_table_facts(item: TableValidationResult) -> str:
 
     Counts, the match flags, a missing/extra SUMMARY (counts + a SHORT PK sample
     as a hint, never the full row set), and any per-table error -- the same facts
-    shown on screen, formatted for grounding. No row values (Property 7).
+    shown on screen, formatted for grounding. No row values (Property 7): an error
+    keeps its reason without the value it quotes.
     """
+    from dsql_migrator.ui.ai_tools import ai_safe_error_text
+
     lines = [
         f"Table: {item.table}",
         f"Source row count: {item.source_row_count:,}",
@@ -6878,13 +6881,13 @@ def _validation_table_facts(item: TableValidationResult) -> str:
         f"Row counts match: {item.row_count_match}",
     ]
     if item.error is not None:
-        lines.append(f"Could not be compared (error): {item.error}")
+        lines.append(f"Could not be compared (error): {ai_safe_error_text(item.error)}")
     if item.checksum_match is not None:
         lines.append(f"Checksum match: {item.checksum_match}")
     if item.orphan_check_error:
         lines.append(
             f"Orphan check could not run (so the table is not matched): "
-            f"{item.orphan_check_error}"
+            f"{ai_safe_error_text(item.orphan_check_error)}"
         )
     if item.deep_checks_skipped:
         lines.append(

@@ -2189,8 +2189,9 @@ def test_a_blank_padded_char_key_is_recognised_as_already_present() -> None:
     # A text/varchar key (any other oid) is NOT trimmed -- trailing spaces are data there.
     text = (_Col(25),)
     assert _normalize_key(("AB  ",), text) == ("AB  ",)
-    # Non-string values and a missing/short description pass through untouched.
-    assert _normalize_key((7,), bpchar) == (7,)
+    # A number key held in a char column meets the padded text stored for it.
+    assert _normalize_key((7,), bpchar) == _normalize_key(("7         ",), bpchar) == ("7",)
+    # A missing/short description passes through untouched.
     assert _normalize_key(("AB  ",), None) == ("AB  ",)
     assert _normalize_key(("A", "B"), bpchar) == ("A", "B")
 

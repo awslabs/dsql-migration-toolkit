@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from functools import lru_cache
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.models import (
@@ -3162,6 +3163,121 @@ def cdc_inet_text_key_tables(
             if _is_character_type(ddl_types.get(column)):
                 found.append((name, column, ddl_types[column]))
     return found
+
+
+# Source column types (base names) whose values Debezium sends as text, which the sink binds as
+# text; a MySQL json column is not one (it binds as jsonb), nor is a network address (its own
+# check). A PostgreSQL enumerated type is one by its kind.
+_SOURCE_TEXT_TYPES = _CHARACTER_COLUMN_TYPES | {
+    "tinytext", "mediumtext", "longtext", "enum", "set", "citext", "name", "xml",
+}
+# ...and the ones a primary key can have whose value the sink binds in its own type.
+_SOURCE_TYPED_KEY_TYPES = frozenset({
+    "tinyint", "smallint", "mediumint", "int", "integer", "bigint", "decimal", "numeric",
+    "float", "double", "real", "double precision", "bool", "boolean", "date", "time",
+    "datetime", "timestamp", "year", "time without time zone", "time with time zone",
+    "timestamp without time zone", "timestamp with time zone", "uuid", "bytea", "binary",
+    "varbinary",
+})
+# Aurora DSQL types besides the character ones that take the varchar an older sink sends.
+_VARCHAR_WRITABLE_TYPES = frozenset({"name", "citext"})
+_TYPE_MODIFIERS = re.compile(r"\([^)]*\)|\b(?:unsigned|zerofill)\b", re.IGNORECASE)
+
+
+@lru_cache(maxsize=4096)
+def _source_base_type(spelled: str) -> str:
+    """The base name of a source column type, lower case, without its length, precision or
+    MySQL attributes (``int(10) unsigned`` -> ``int``)."""
+    return " ".join(
+        _TYPE_MODIFIERS.sub(" ", spelled).lower().removeprefix("pg_catalog.").split()
+    )
+
+
+def cdc_edited_type_columns(
+    table_names: "Sequence[str]",
+    *,
+    inventory,
+    applied: "Optional[Mapping[str, object]]" = None,
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+    uncaptured: "Optional[Mapping[str, Iterable[str]]]" = None,
+    either: bool = False,
+) -> "list[tuple[str, str, str, bool]]":
+    """``(table, column, target type, key as text)`` for each column of the tables of
+    ``table_names`` (once, in order) whose changes a sink plugin older than core.cdc
+    ``COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION`` dead-letters (core.cdc ``edited_type_warning``).
+    Pure.
+
+    - A source text column (:data:`_SOURCE_TEXT_TYPES`) whose Aurora DSQL type is not a
+      character type: uuid, jsonb, date, numeric, ... (``False``). A network address is left to
+      its own check (:func:`cdc_network_type_tables`).
+    - A primary-key column of a number, date, time, boolean, uuid or binary type that is a
+      character type on Aurora DSQL (``True``).
+
+    Schema Conversion gives neither by itself, so each is a type someone chose. A column is
+    judged by the target catalog (``live_column_types``) and the applied DDL (``applied``), each
+    where it knows the column: by default both must agree, since a catalog read may predate a
+    reload that re-created the table; ``either`` (before a load, which may append or re-create)
+    takes the first that says so, the catalog's type first. ``uncaptured`` columns are never
+    sent, so not counted."""
+    live = live_column_types or {}
+    conversions = applied or {}
+    left_out = uncaptured or {}
+    tables = {t.name: t for t in getattr(inventory, "tables", None) or ()}
+    found: "list[tuple[str, str, str, bool]]" = []
+    for name in dict.fromkeys(table_names):
+        table = tables.get(name)
+        known = [k for k in (live.get(name), _applied_column_types(conversions, name)) if k]
+        if table is None or not known:
+            continue
+        skipped = set(left_out.get(name) or ())
+        keys = set(table.primary_key or ())
+        for column in table.columns:
+            if column.name in skipped:
+                continue
+            source = _source_base_type(column.base_type or column.mysql_type)
+            as_text = source in _SOURCE_TEXT_TYPES or column.type_kind == "enum"
+            if not as_text and not (column.name in keys and source in _SOURCE_TYPED_KEY_TYPES):
+                continue
+            types = [str(k[column.name]) for k in known if column.name in k]
+            hits = [
+                t for t in types
+                if _is_character_type(t) is not as_text and not (
+                    as_text and (_is_network_type(t) or t.lower() in _VARCHAR_WRITABLE_TYPES)
+                )
+            ]
+            if hits and (either or len(hits) == len(types)):
+                found.append((name, column.name, hits[0], not as_text))
+    return found
+
+
+def cdc_pre_load_edited_type_warning(
+    table_names: "Sequence[str]",
+    *,
+    planned: bool = False,
+    table_lock: "Optional[str]" = None,
+    split: bool = False,
+    inventory=None,
+    applied: "Optional[Mapping[str, object]]" = None,
+    live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
+    uncaptured: "Optional[Mapping[str, Iterable[str]]]" = None,
+    sink_plugin: object = None,
+) -> "Optional[tuple[str, str]]":
+    """``(header, body)`` of what Full load + CDC says before its load when ``table_names``
+    (the load's selection) holds a column the deployed CDC infrastructure's sink plugin cannot
+    write by its Aurora DSQL type (:func:`cdc_edited_type_columns` with ``either``), or
+    ``None``. A warning, never a hold. ``sink_plugin`` is the plugin CDC will run on: the one a
+    new deploy registers writes them. ``planned``, ``table_lock`` and ``split`` are the shared
+    gate's (``_pre_load_cdc_warning``) and change nothing. Pure."""
+    from dsql_migrator.core.cdc import edited_type_warning
+
+    return edited_type_warning(
+        cdc_edited_type_columns(
+            table_names, inventory=inventory, applied=applied,
+            live_column_types=live_column_types, uncaptured=uncaptured, either=True,
+        ),
+        sink_plugin=sink_plugin,
+        before_load=True,
+    )
 
 
 def cdc_tables_per_pipeline(table_count: int, list_bytes: int) -> int:

@@ -48,12 +48,12 @@ def test_the_only_occ_retry_call_is_retried_with_the_tasks_budget_and_step() -> 
 
 def test_the_one_row_transaction_is_commit_one_at_both_of_its_sites() -> None:
     src = _source()
-    # commitOne takes the Applicable (plugin v58): the event and the network-address columns
-    # its put read before any write, so the one-row transaction binds them with no catalog read.
+    # commitOne takes the Applicable (plugin v58): the event and the column types its
+    # put read before any write, so the one-row transaction binds by them with no catalog read.
     body = re.sub(r"\s+", " ", _body(src, "private void commitOne(Applicable a)"))
     assert (
         "retried( () -> { Connection conn = connection(); executeOne(conn, a.event(), "
-        "a.untyped()); conn.commit(); return null; });" in body
+        "a.types()); conn.commit(); return null; });" in body
     ), body
     assert "commitOne(a);" in _body(src, "private void applyRecordByRecord(")
     assert "commitOne(hold.head);" in _body(src, "private void resolveDueHolds()")

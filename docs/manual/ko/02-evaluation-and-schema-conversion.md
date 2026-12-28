@@ -496,7 +496,8 @@ MySQL의 표시 폭(`INT(11)`)과 `ZEROFILL`은 MySQL이 숫자를 출력하는 
 
 **비트 컬럼.** 타깃은 비트가 나타내는 숫자를 저장합니다. `b'101'`은 `5`입니다. 비트 연산자나 `b'…'`
 리터럴을 쓰는 쿼리는 다시 작성하세요. 타입은 길이에 따라 정해집니다. `BIT(15)`까지 `smallint`,
-`BIT(31)`까지 `integer`, `BIT(63)`까지 `bigint`, `BIT(64)`는 `numeric(20,0)`입니다.
+`BIT(31)`까지 `integer`, `BIT(63)`까지 `bigint`, `BIT(64)`는 `numeric(20,0)`입니다. 애플리케이션이
+`BIT(1)` 컬럼을 플래그로 쓴다면, 적용하기 전에 타입을 `boolean`으로 바꿀 수 있습니다.
 
 **자동 증가 키.**
 
@@ -738,7 +739,7 @@ primary key is stored as text on Aurora DSQL*).
 <!-- type-map: postgres -->
 | PostgreSQL 타입 | Aurora DSQL 타입 | 분류 | CDC | 알아 둘 점 |
 |---|---|---|---|---|
-| `integer[]`, `text[]`와 그 밖의 배열 | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | JSON 배열로 저장됩니다. `{1,2}`는 `[1, 2]`가 됩니다. 배열 연산자와 첨자는 JSON 연산자로 바꾸세요. |
+| `integer[]`, `text[]`와 그 밖의 배열 | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | JSON 배열로 저장됩니다. `{1,2}`는 `[1, 2]`가 됩니다. 배열 연산자와 첨자는 JSON 연산자로 바꾸세요. CDC를 쓰면 일부 배열 타입은 소스에 설정을 해야 [`UPDATE`가 바꾸지 않은 큰 값](06-limitations.md#update가-바꾸지-않은-큰-값)이 유지됩니다. |
 | `numeric[]` (정밀도 없음), `time with time zone[]`, `bytea[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | dead letter로 보냄 | 다른 배열과 같습니다. CDC는 `numeric(p,s)[]`는 옮기므로, 소스에서 `numeric[]`에 정밀도를 지정하세요. |
 | `interval[]`, `money[]`, `xml[]`, `point[]`, `bit(n)[]`, `bit varying(n)[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 다른 배열과 같습니다. |
 
@@ -755,7 +756,8 @@ primary key is stored as text on Aurora DSQL*).
 |---|---|---|---|---|
 | `"char"`, `name`, `oid` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | PostgreSQL 시스템 타입입니다. 컬럼을 각각 `char(1)`, `varchar(63)`, `bigint`로 바꾸세요. |
 | `jsonpath`, `pg_lsn`, `xid`, `regclass` (와 `regtype`, `regproc`, …) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | PostgreSQL 시스템 타입입니다. 컬럼을 `text`로 바꾸세요. |
-| 확장 타입: `citext`, `hstore`, `ltree`, PostGIS `geometry`, `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL에는 확장이 없습니다. 컬럼을 `text`로 바꾸면 Full Load가 값의 텍스트 형태를 복사합니다. 이때 `citext` 컬럼의 비교는 대소문자를 구분하게 됩니다. |
+| 확장 타입: `citext`, `ltree`, PostGIS `geometry`, `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL에는 확장이 없습니다. 컬럼을 `text`로 바꾸면 Full Load가 값의 텍스트 형태를 복사합니다. 이때 `citext` 컬럼의 비교는 대소문자를 구분하게 됩니다. CDC를 쓰면 `geometry`와 `geography`는 소스에 설정을 해야 [`UPDATE`가 바꾸지 않은 큰 값](06-limitations.md#update가-바꾸지-않은-큰-값)이 유지됩니다. |
+| 확장 타입: `hstore` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | 바뀐 값으로 도착 | 컬럼을 `text`로 바꾸세요. Full Load는 값의 텍스트 형태(`"color"=>"red"`)를 쓰고, CDC는 JSON(`{"color":"red"}`)으로 씁니다. |
 | 확장 타입: pgvector `vector`, `halfvec`, `sparsevec`, 그리고 `cube` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 컬럼을 `jsonb`나 `text`로 바꾸세요(`sparsevec`은 `text`). 어떤 타입을 골라도 CDC는 이 컬럼을 옮기지 못합니다. |
 
 #### Collation과 인덱싱할 수 없는 컬럼
@@ -1064,7 +1066,8 @@ Amazon Bedrock에서만 실행됩니다. 호출할 때마다 Bedrock 비용과 �
 
 - AI 어시스트가 없어도 작업 흐름은 같습니다.
 - AI 어시스트가 작성한 내용은 직접 적용하기 전에는 타깃에 반영되지 않습니다.
-- AI 어시스트는 스키마와 DDL 메타데이터만 봅니다. Full Load나 CDC의 행 데이터는 절대 보지 않습니다.
+- AI 어시스트는 스키마, DDL, 오류를 봅니다. 도구는 오류를 보내기 전에 행의 값을
+  지웁니다([§9.5](09-query-validation.md#95-ai-dba--앱-전역-어시스턴트)).
 
 ### 선택적 AI 어시스트 (Amazon Bedrock)
 

@@ -24,8 +24,9 @@ Guarantees implemented here:
   (:class:`_TokenSlot`): concurrent connects of one identity and cluster mint one
   token between them.
 - AUTOCOMMIT + TLS (Requirement 5.4 / DSQL specifics): every connection is set
-  to autocommit and connects with ``sslmode=require`` as the configured
-  ``username``/``database``.
+  to autocommit and connects with ``sslmode=verify-full`` as the configured
+  ``username``/``database``: the cluster's certificate and host name are verified
+  before the token is sent.
 - Credential confidentiality (Property 7 / Requirement 9.2): the IAM token is a
   short-lived credential. It is wrapped in :class:`~dsql_migrator.config.SecretValue`
   so it is masked in reprs/logs, is never persisted in serialized config, and is
@@ -43,6 +44,8 @@ import threading
 import time
 from concurrent.futures import Future
 from typing import Any, Callable, Optional
+
+import certifi
 
 from dsql_migrator.config import SecretValue
 from dsql_migrator.core.aws_session import build_session
@@ -243,6 +246,18 @@ def _resolve_ipv4(host: str) -> Optional[str]:
         if sockaddr and sockaddr[0]:
             return sockaddr[0]
     return None
+
+
+def _ca_file() -> str:
+    """The CA certificates a cluster's certificate is verified against: the file
+    ``SSL_CERT_FILE`` names, else certifi's, which holds the Amazon roots.
+
+    ``SSL_CERT_FILE`` is where a network that inspects TLS puts its own CA for OpenSSL and
+    Python. As they do, a file that does not exist is ignored. Not ``sslrootcert=system``:
+    the libpq in psycopg's binary wheel finds no system certificates.
+    """
+    named = os.environ.get("SSL_CERT_FILE", "").strip()
+    return named if named and os.path.isfile(named) else certifi.where()
 
 
 def _default_token_generator(
@@ -491,7 +506,8 @@ class DsqlConnector:
 
         The token is supplied as the connection password. The connection is set
         to ``autocommit`` (DSQL's OCC model has no multi-statement transactions
-        in the usual sense) and uses ``sslmode=require`` (DSQL mandates TLS).
+        in the usual sense) and uses ``sslmode=verify-full``: DSQL mandates TLS, and the
+        token must reach only the cluster it is for.
         """
         token = self._current_token()
         # Pin the TCP target to IPv4 when the endpoint resolves to one: DSQL is
@@ -509,7 +525,8 @@ class DsqlConnector:
             dbname=self._config.database,
             user=self._config.username,
             password=token.reveal(),
-            sslmode="require",
+            sslmode="verify-full",
+            sslrootcert=_ca_file(),
             autocommit=True,
             # Pin the output-formatting GUCs that Validation's checksum render depends on,
             # so a byte-identical value renders identically regardless of any role/cluster
@@ -760,6 +777,33 @@ def _dsql_access_denied_hint() -> str:
     )
 
 
+def _certificate_hint(reason: str) -> str:
+    """The next step when the cluster's certificate was refused, or ``""``.
+
+    libpq verifies it before it sends anything, so no token has left the tool.
+    """
+    low = reason.lower()
+    if "does not match host name" in low:
+        return (
+            "the server that answered has a certificate for another name, so nothing was "
+            "sent to it. Check the cluster endpoint, and that DNS or a proxy on your "
+            "network does not send it to another server"
+        )
+    if "certificate verify failed" in low:
+        return (
+            "the server's certificate could not be verified, so nothing was sent to it. If "
+            "a proxy on your network inspects TLS traffic, set the SSL_CERT_FILE environment "
+            "variable to a PEM file that holds the public CA certificates and the proxy's, "
+            f"then restart the tool. The CA certificates used were those in {_ca_file()}"
+        )
+    if "root certificate file" in low:
+        return (
+            f"the CA certificates in {_ca_file()} could not be read. Point the SSL_CERT_FILE "
+            "environment variable to a PEM file, or unset it, then restart the tool"
+        )
+    return ""
+
+
 def _failure_hint(reason: str) -> str:
     """Classify a DSQL connection failure into one actionable next step.
 
@@ -768,6 +812,9 @@ def _failure_hint(reason: str) -> str:
     specific hint so the UI says *what to fix*, not just *that it failed*. Returns
     "" when the cause is unclear (the raw reason already shows).
     """
+    # First: these messages can name the endpoint, whose id can hold any letters ("iam").
+    if certificate := _certificate_hint(reason):
+        return certificate
     low = reason.lower()
     # IAM / auth: PostgreSQL auth failures + AWS authorization signatures.
     if any(
@@ -825,6 +872,8 @@ def target_error_hint(exc: BaseException) -> Optional[str]:
     ``exc`` may be the driver exception (``sqlstate`` set) OR a ``RuntimeError`` whose
     text embeds the sanitized ``first_error``, so both the code and the text are checked.
     """
+    if certificate := _certificate_hint(str(exc)):
+        return certificate
     code = str(getattr(exc, "sqlstate", "") or "")
     low = str(exc).lower()
     # 40001 -- optimistic-concurrency conflict the retry budget could not clear.

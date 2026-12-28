@@ -100,7 +100,7 @@ dead letter からソースの構造の変更がわかると、CDC ステップ�
 | *Column added or renamed at the source* (列の追加または名前変更) | `42703` | [**Fix target schema…**](#fix-target-schema) を選択します。 |
 | *A NOT NULL column got no value* (NOT NULL の列に値が来ない) | `23502` | [列、または列の `NOT NULL` を削除します](#not-null-の列に値がない場合)。 |
 | *A NULL sent for a NOT NULL column* (NOT NULL の列に NULL が来た) | `23502` | [列の `NOT NULL` を削除します](#not-null-の列に値がない場合)。 |
-| *Column type changed at the source* (列の型の変更) | `42804` (削除では `42883`) | [テーブルを作り直します](#テーブルを作り直す)。 |
+| *A column's type does not accept the value* (列の型が値を受け付けない) | `42804` (削除では `42883`) | ソースで型が変わった場合は、[テーブルを作り直します](#テーブルを作り直す)。Schema Conversion で選んだ型の場合は、[型を変更した列](#型を変更した列) を参照してください。 |
 | *A value does not fit its column* (値が列に収まらない) | `22001`、`22003`、または sink による拒否 | [値を保持できる型](#列が保持できない値) でテーブルを作り直します。 |
 | *A CHECK constraint rejected the row* (CHECK 制約による拒否) | `23514` | [`CHECK` を置き換えます](#enum-に値が追加された場合)。 |
 | *The key no longer matches the Aurora DSQL primary key* (キーの不一致) | `42P10` | [キーを元に戻すか、テーブルを作り直します](#主キーが変わった場合)。 |
@@ -549,6 +549,20 @@ Aurora DSQL で `inet`、`cidr`、`macaddr`、`macaddr8` のいずれかにな�
 - `text` として格納した列。
 - 除外設定の対象になっている列。
 - STORED の生成列。
+
+#### 型を変更した列
+
+v61 より前の sink プラグインの CDC インフラは、次の列に書き込めません。
+
+| 列 | dead letter になる変更 |
+|---|---|
+| Schema Conversion で型を `uuid`、`jsonb`、`date`、`numeric` などに変更したテキストの列 | テーブルのすべての挿入と更新 |
+| `TIME` や `INT` などの別の型から `text` に変更した主キーの列 | すべての削除 |
+
+CDC ステップに、該当する列が表示されます (*This CDC infrastructure cannot write a column whose type was changed*)。Full load + CDC では、ロードの前に Full Load ステップにも表示されます。Start CDC は選択できるままなので、先に次のいずれかを行ってください。
+
+- **Delete CDC infrastructure** を選択し、もう一度デプロイします。
+- Schema Conversion で列を変換後の型に戻し、**Drop & reload** でテーブルをロードし直します。
 
 ## 4.5 値ごとの 1 MiB 上限、および DLQ
 

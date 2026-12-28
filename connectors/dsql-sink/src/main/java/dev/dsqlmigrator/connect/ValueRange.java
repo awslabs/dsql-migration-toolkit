@@ -39,10 +39,10 @@ import java.util.regex.Pattern;
  * +/-Infinity none; a {@code double} into an integer column is rounded half to even
  * ({@code rint}) and a NaN or infinite one is out of range, a {@code BigDecimal} rounded half
  * away from zero; a string is measured in characters (code points, not UTF-16 units), and
- * characters beyond {@code n} that are all spaces are cut silently. Not judged (the sink never
- * binds them for these columns, or the server's rendering is not proven): a string for a number
- * column (bound as varchar, refused with 42804 instead), and a {@code float} for a numeric
- * column (PostgreSQL renders a float4 with 6 digits).
+ * characters beyond {@code n} that are all spaces are cut silently; a string for a number column
+ * is the number it spells (plugin v61 sends it untyped). Not judged, because the server's
+ * rendering is not proven: a {@code float} for a numeric column (PostgreSQL renders a float4
+ * with 6 digits).
  */
 final class ValueRange {
 
@@ -173,6 +173,9 @@ final class ValueRange {
       case INTEGRAL -> integralFits(value, range.low(), range.high());
       case NUMERIC -> {
         BigDecimal number;
+        if (value instanceof String s && INFINITE_TEXT.matcher(s.strip()).matches()) {
+          yield false; // Infinity fits none
+        }
         if (value instanceof Double d) {
           if (d.isNaN()) {
             yield true; // NaN fits any numeric
@@ -201,7 +204,27 @@ final class ValueRange {
         || value instanceof Byte) {
       return BigDecimal.valueOf(((Number) value).longValue());
     }
-    return null; // a Float (not proven), a String (bound as varchar), anything else
+    if (value instanceof String s) {
+      return decimalText(s);
+    }
+    return null; // a Float (not proven), anything else
+  }
+
+  private static final Pattern INFINITE_TEXT =
+      Pattern.compile("[+-]?inf(inity)?", Pattern.CASE_INSENSITIVE);
+  private static final Pattern INTEGER_TEXT = Pattern.compile("[+-]?[0-9]+");
+
+  /**
+   * The number {@code text} spells, as Aurora DSQL reads text sent untyped for a numeric column
+   * (spaces around it and {@code _} between digits allowed), or {@code null} when it spells no
+   * finite one.
+   */
+  static BigDecimal decimalText(String text) {
+    try {
+      return new BigDecimal(text.strip().replace("_", ""));
+    } catch (NumberFormatException notANumber) {
+      return null;
+    }
   }
 
   /** The exponent of {@code v}'s leading digit (Python's {@code Decimal.adjusted()}). */
@@ -234,7 +257,8 @@ final class ValueRange {
   /**
    * An integer column's range check, as PostgreSQL casts each bound type: a {@code double} or
    * {@code float} is rounded half to even ({@code rint}) and a NaN or infinite one is out of
-   * range; a {@code BigDecimal} is rounded half away from zero.
+   * range; a {@code BigDecimal} is rounded half away from zero; a string must be an integer
+   * literal (any other is a 22P02, never this 22003).
    */
   static boolean integralFits(Object value, long low, long high) {
     if (value instanceof Long || value instanceof Integer || value instanceof Short
@@ -262,8 +286,10 @@ final class ValueRange {
         return true; // under 0.1 in absolute value: it rounds to 0
       }
       whole = bd.setScale(0, RoundingMode.HALF_UP);
+    } else if (value instanceof String s && INTEGER_TEXT.matcher(s.strip()).matches()) {
+      whole = new BigDecimal(s.strip());
     } else {
-      return true; // a String is bound as varchar (42804, never this 22003); anything else
+      return true;
     }
     return whole.compareTo(BigDecimal.valueOf(low)) >= 0
         && whole.compareTo(BigDecimal.valueOf(high)) <= 0;

@@ -3,7 +3,9 @@
 # connectors/dsql-sink/src/test/resources/value_fit_contract.tsv. Tab-separated; '-' is NULL.
 # data_type/numeric_precision/numeric_scale are what information_schema.columns reports for the
 # target column (the sink's source of truth); ddl_type is the same column in the applied DDL
-# (the Full Load's). 'double' rows into numeric are the documented residual (not checked).
+# (the Full Load's). 'double' rows into numeric are the documented residual (not checked). A
+# 'string' is text sent for a column changed to a number or boolean type: only its decimal places
+# are judged; Aurora DSQL refuses text that is no such value itself.
 data_type	numeric_precision	numeric_scale	ddl_type	value_kind	value	unconstrained_source	expected
 boolean	-	-	boolean	int	0	false	fit
 boolean	-	-	boolean	int	1	false	fit
@@ -32,3 +34,11 @@ numeric	-	-	numeric	decimal	1.1234567	true	fit
 numeric	-	-	numeric	decimal	1.123456	false	fit
 numeric	18	6	numeric(18,6)	decimal	1.1234567	true	fit
 numeric	18	6	numeric(18,6)	decimal	1.1234567	false	scale
+numeric	10	2	numeric(10,2)	string	12.34	false	fit
+numeric	10	2	numeric(10,2)	string	12.3400	false	fit
+numeric	10	2	numeric(10,2)	string	12.345	false	scale
+numeric	10	2	numeric(10,2)	string	-1e-3	false	scale
+numeric	10	2	numeric(10,2)	string	abc	false	fit
+numeric	-	-	numeric	string	1.1234567	false	scale
+integer	32	0	integer	string	7.5	false	fit
+boolean	-	-	boolean	string	2	false	fit

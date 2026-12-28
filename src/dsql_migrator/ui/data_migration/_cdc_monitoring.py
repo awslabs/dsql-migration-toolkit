@@ -146,6 +146,7 @@ from dsql_migrator.ui.data_migration._cdc_drift_fix import (  # noqa: F401
     _DROP_COLUMN_TOAST_PG,
     _CHECK_WHY_PG,
     _drift_why,
+    _edited_type_runbook,
     _CORROBORATED_KINDS,
     _catalog_confirming_changes,
     _catalog_label,
@@ -1196,7 +1197,7 @@ def _render_cdc_catalog_drift_notice(
 _VALUE_CONVERSION_LIST_LIMIT = 12
 
 
-def _render_cdc_value_conversion_notice(ui, migration_state) -> None:
+def _render_cdc_value_conversion_notice(ui, migration_state, session=None) -> None:
     """Flag columns the SOURCE connector could not convert and delivered as NULL.
 
     Distinct from the dead-letter panel BY CONSTRUCTION, and it has to stay that way:
@@ -1225,21 +1226,33 @@ def _render_cdc_value_conversion_notice(ui, migration_state) -> None:
     more = len(failures) - _VALUE_CONVERSION_LIST_LIMIT
     if more > 0:
         shown = f"{shown} (+{more} more)"
+    from dsql_migrator.ui.cdc_replica_identity_gate import _is_postgres
+
+    # The usual cause on PostgreSQL, and what prevents it (check_columns_replicable warns of
+    # it before the run). MySQL's binary log carries every value, changed or not.
+    unchanged = (
+        "For an array or PostGIS column, the usual cause is an UPDATE that left a large value "
+        "(about 2 KB or more) unchanged: PostgreSQL does not send that value. To keep it in "
+        "later changes, run ALTER TABLE ... REPLICA IDENTITY FULL on the source for the table "
+        "(for a partitioned table, on each partition). Do not run it on PostgreSQL 18 or later "
+        "if the table has a generated column. "
+        if _is_postgres(session)
+        else ""
+    )
     render_notice(
         ui,
         tone="error",
         header="Column values are arriving empty — the source connector cannot convert them",
         body=(
-            "The source connector could not convert these columns and delivered them as "
-            f"NULL, so the rows WERE applied with the column empty: {shown}. Nothing was "
+            "The source connector could not convert a value in these columns and sent NULL "
+            f"instead, so the rows WERE applied with the column empty: {shown}. Nothing was "
             "dead-lettered, so the dead-letter panel below does not count these rows and "
             "no row count can see them — Validation (step 4) will report the table as a "
             "checksum MISMATCH, and it is the only surface that can. Which rows are "
             "affected is not recorded, and the problem is broader than the columns "
             "listed: any value the connector cannot convert fails the same way, and this "
-            "list is only what it has logged so far. The change stream cannot carry these "
-            "columns at all, so reloading the table only helps once the stream is stopped "
-            "— at cut over, stop CDC, then reload the affected table(s) with "
+            f"list is only what it has logged so far. {unchanged}To repair the rows, stop CDC "
+            "at cut over, then reload the affected table(s) with "
             "'Drop & reload' (an append reload cannot repair them: it only inserts "
             "primary keys the target is missing, so a row already there keeps its empty "
             "column), then re-run Validation; if it still reports a mismatch, the value "
@@ -1443,7 +1456,7 @@ def _render_cdc_live_monitoring(
             # rendering them within a panel titled "poison records" would invite exactly
             # the reading this signal exists to prevent. Above the card so an error-level
             # integrity finding is not filed under a "0 quarantined" all-clear.
-            _render_cdc_value_conversion_notice(ui, migration_state)
+            _render_cdc_value_conversion_notice(ui, migration_state, session)
             _render_cdc_dlq_panel(
                 ui,
                 migration_state,
@@ -2015,12 +2028,12 @@ def _cdc_dlq_facts(migration_state, log_key: str, job_manager=None) -> str:
     # Bedrock here while the chat's DLQ tool stripped them.
     from types import SimpleNamespace
 
-    from dsql_migrator.ui.ai_tools import ai_safe_dlq_message
+    from dsql_migrator.ui.ai_tools import ai_safe_error_text
 
     lines.append(_summarize_errors([
         SimpleNamespace(
             table=r.table, error_code=getattr(r, "error_code", None),
-            message=ai_safe_dlq_message(cdc_dlq_shown_message(r)),
+            message=ai_safe_error_text(cdc_dlq_shown_message(r)),
         )
         for r in records
     ]))

@@ -132,7 +132,7 @@ Find the banner's code in this table:
 | Column added or renamed at the source | `42703` | Choose [**Fix target schema…**](#fix-target-schema). |
 | A NOT NULL column got no value | `23502` | [Drop the column or its `NOT NULL`](#a-not-null-column-without-a-value). |
 | A NULL sent for a NOT NULL column | `23502` | [Drop the column's `NOT NULL`](#a-not-null-column-without-a-value). |
-| Column type changed at the source | `42804`, or `42883` on a delete | [Recreate the table](#recreate-a-table). |
+| A column's type does not accept the value | `42804`, or `42883` on a delete | If the source changed the type, [recreate the table](#recreate-a-table). If you chose the type in Schema Conversion, see [Columns whose type you changed](#columns-whose-type-you-changed). |
 | A value does not fit its column | `22001`, `22003`, or refused by the sink | Recreate the table with [a type that holds the values](#a-value-that-its-column-cannot-hold). |
 | A CHECK constraint rejected the row | `23514` | [Replace the `CHECK`](#a-new-enum-value). |
 | The key no longer matches the Aurora DSQL primary key | `42P10` | [Restore the key, or recreate the table](#a-changed-primary-key). |
@@ -727,6 +727,23 @@ These columns are not affected:
 - a column stored as `text`;
 - a column that your exclusions keep out;
 - a STORED generated column.
+
+#### Columns whose type you changed
+
+CDC infrastructure with a sink plugin before v61 cannot write these columns:
+
+| Column | What goes to the dead-letter queue |
+|---|---|
+| A text column whose type you changed in Schema Conversion, for example to `uuid`, `jsonb`, `date` or `numeric` | Every insert and update of the table |
+| A primary-key column of another type, such as `TIME` or `INT`, that you changed to `text` | Every delete |
+
+The CDC step names these columns (*This CDC infrastructure cannot write a column whose type was
+changed*). With Full load + CDC, the Full Load step names them before the load. Start CDC stays
+available, so do one of the following first:
+
+- Choose **Delete CDC infrastructure** and deploy it again.
+- Set the column back to its converted type in Schema Conversion, then reload the table with
+  **Drop & reload**.
 
 ## 4.5 The 1 MiB per-value limit, and the DLQ
 

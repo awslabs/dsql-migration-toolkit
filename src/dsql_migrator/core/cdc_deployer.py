@@ -310,6 +310,7 @@ from dsql_migrator.core.cdc_connector_diagnosis import (  # noqa: F401
     _EXCEPTION_LINE_RE,
     _LOG_EXCERPT_MAX,
     _NEW_START_POINT_ROUTE,
+    _NULL_REQUIRED_FIELD_NEEDLE,
     _PURGED_GTIDS_GUIDANCE,
     _PURGED_GTIDS_NEEDLE,
     _PURGED_GTIDS_NEEDLE_57,
@@ -334,6 +335,7 @@ from dsql_migrator.core.cdc_connector_diagnosis import (  # noqa: F401
     _excerpt_line,
     _failed_in_schema_snapshot,
     _mask_sql_literals,
+    _null_required_field_name,
     _prose_apostrophe,
     _sanitized_log_line,
 )

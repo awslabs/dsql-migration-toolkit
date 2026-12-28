@@ -125,7 +125,7 @@ Dead letter를 보고 소스의 구조가 바뀐 것을 알 수 있으면, CDC �
 | Column added or renamed at the source | `42703` | [**Fix target schema…**](#fix-target-schema) 버튼을 선택합니다. |
 | A NOT NULL column got no value | `23502` | [컬럼이나 컬럼의 `NOT NULL`을 삭제합니다](#값이-오지-않는-not-null-컬럼). |
 | A NULL sent for a NOT NULL column | `23502` | [컬럼의 `NOT NULL`을 삭제합니다](#값이-오지-않는-not-null-컬럼). |
-| Column type changed at the source | `42804`(delete에서는 `42883`) | [테이블을 다시 만듭니다](#테이블-다시-만들기). |
+| A column's type does not accept the value | `42804`(delete에서는 `42883`) | 소스에서 타입이 바뀌었다면 [테이블을 다시 만듭니다](#테이블-다시-만들기). Schema Conversion에서 직접 고른 타입이라면 [타입을 바꾼 컬럼](#타입을-바꾼-컬럼)을 참고하세요. |
 | A value does not fit its column | `22001`, `22003`, 또는 싱크의 거부 | [값을 담을 수 있는 타입](#컬럼이-담을-수-없는-값)으로 테이블을 다시 만듭니다. |
 | A CHECK constraint rejected the row | `23514` | [`CHECK`를 바꿉니다](#새-enum-값). |
 | The key no longer matches the Aurora DSQL primary key | `42P10` | [키를 되돌리거나 테이블을 다시 만듭니다](#바뀐-기본-키). |
@@ -679,6 +679,22 @@ stream network-address columns*). Full load + CDC라면 Full Load 단계가 적�
 - `text`로 저장된 컬럼
 - 제외 설정으로 뺀 컬럼
 - STORED 생성 컬럼
+
+#### 타입을 바꾼 컬럼
+
+v61 이전 싱크 플러그인을 쓰는 CDC 인프라는 다음 컬럼에 쓰지 못합니다.
+
+| 컬럼 | Dead letter가 되는 변경 |
+|---|---|
+| Schema Conversion에서 타입을 `uuid`, `jsonb`, `date`, `numeric` 등으로 바꾼 텍스트 컬럼 | 테이블의 모든 insert와 update |
+| `TIME`이나 `INT` 같은 다른 타입을 `text`로 바꾼 기본 키 컬럼 | 모든 delete |
+
+CDC 단계가 이런 컬럼을 알려 줍니다(*This CDC infrastructure cannot write a column whose type was
+changed*). Full load + CDC라면 Full Load 단계가 적재 전에 알려 줍니다. Start CDC는 그대로 선택할 수 있으니,
+먼저 다음 중 하나를 하세요.
+
+- **Delete CDC infrastructure**를 선택하고 다시 배포합니다.
+- Schema Conversion에서 컬럼을 변환된 타입으로 되돌린 뒤, **Drop & reload**로 테이블을 다시 적재합니다.
 
 ## 4.5 1 MiB 값당 한도, 그리고 DLQ
 

@@ -2064,10 +2064,10 @@ def test_the_notice_is_wired_into_the_live_monitor_before_the_dlq_card() -> None
     from dsql_migrator.ui.data_migration import _cdc_monitoring
 
     src = inspect.getsource(_cdc_monitoring._render_cdc_live_monitoring)
-    assert "_render_cdc_value_conversion_notice(ui, migration_state)" in src
-    assert src.index("_render_cdc_value_conversion_notice(ui, migration_state)") < src.index(
-        "            _render_cdc_dlq_panel("
-    )
+    assert "_render_cdc_value_conversion_notice(ui, migration_state, session)" in src
+    assert src.index(
+        "_render_cdc_value_conversion_notice(ui, migration_state, session)"
+    ) < src.index("            _render_cdc_dlq_panel(")
 
 
 # ---------------------------------------------------------------------------

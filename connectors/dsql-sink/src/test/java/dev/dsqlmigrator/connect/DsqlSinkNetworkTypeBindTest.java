@@ -16,7 +16,7 @@
  * exactly as before.
  *
  * The JDBC double answers the catalog read from a per-table column map and rejects a write the
- * way Aurora DSQL does when a string meets a network-address column as varchar; it records
+ * way Aurora DSQL does when a value's bind type is not the column's; it records
  * every bind with how it was bound, and every Connection call in order.
  */
 package dev.dsqlmigrator.connect;
@@ -39,7 +39,6 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.function.Function;
@@ -53,12 +52,11 @@ import org.apache.kafka.connect.sink.SinkRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.util.PGobject;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.ServerErrorMessage;
 
 class DsqlSinkNetworkTypeBindTest {
-
-  private static final Set<String> NETWORK = Set.of("inet", "cidr", "macaddr", "macaddr8");
 
   /** A value of each type, in the text form Debezium sends it. */
   private static final Map<String, String> SAMPLE =
@@ -202,12 +200,13 @@ class DsqlSinkNetworkTypeBindTest {
 
   /**
    * Aurora DSQL, as far as binding goes: the catalog read answers {@link #columns} (or throws
-   * {@link #catalogFailure}); a write whose string meets a network-address column as varchar is
-   * rejected (42804 on an INSERT, 42883 on a DELETE's compare), else kept until COMMIT.
+   * {@link #catalogFailure}); a write whose bind type its column does not take is rejected
+   * (42804 on an INSERT, 42883 on a DELETE's compare), else kept until COMMIT.
    * {@link #reject} can refuse a row for another reason.
    */
-  private static final class FakeDsql {
-    // {schema.table: {column: data_type}}, in column order.
+  static final class FakeDsql {
+    // {schema.table: {column: data_type}}, in column order; numeric(p,s) reads back as numeric
+    // with its precision and scale.
     final Map<String, Map<String, String>> columns = new HashMap<>();
     final List<String> calls = new ArrayList<>(); // catalog / write / commit / rollback
     final List<Executed> committed = new ArrayList<>();
@@ -260,21 +259,74 @@ class DsqlSinkNetworkTypeBindTest {
         Bind b = row.binds().get(i);
         String column = i < bound.size() ? bound.get(i) : null;
         String type = types.get(column);
-        if (b.value() instanceof String && b.sqlType() == null && NETWORK.contains(type)) {
-          throw row.sql().startsWith("DELETE")
-              ? new SQLException(
-                  "operator does not exist: " + type + " = character varying", "42883")
-              : new SQLException(
-                  "column \"" + column + "\" is of type " + type
-                      + " but expression is of type character varying",
-                  "42804");
+        String bind = bindType(b);
+        boolean delete = row.sql().startsWith("DELETE");
+        if (type == null || bind == null || takes(type, bind, delete)) {
+          continue;
         }
+        throw delete
+            ? new SQLException("operator does not exist: " + type + " = " + bind, "42883")
+            : new SQLException(
+                "column \"" + column + "\" is of type " + type + " but expression is of type "
+                    + bind,
+                "42804");
       }
       SQLException refused = reject.apply(row);
       if (refused != null) {
         throw refused;
       }
       pending.add(row);
+    }
+
+    /** The type pgjdbc binds {@code b} as, or null for one sent untyped. */
+    private static String bindType(Bind b) {
+      Object v = b.value();
+      if (v == null || b.sqlType() != null) {
+        return null;
+      }
+      if (v instanceof PGobject pg) {
+        return pg.getType();
+      }
+      return switch (v.getClass().getSimpleName()) {
+        case "String" -> "character varying";
+        case "Short" -> "smallint";
+        case "Integer" -> "integer";
+        case "Long" -> "bigint";
+        case "BigDecimal" -> "numeric";
+        case "Boolean" -> "boolean";
+        case "LocalTime" -> "time without time zone";
+        case "LocalDate" -> "date";
+        case "LocalDateTime" -> "timestamp without time zone";
+        case "OffsetDateTime" -> "timestamp with time zone";
+        case "UUID" -> "uuid";
+        case "byte[]" -> "bytea";
+        default -> throw new AssertionError("no bind type for " + v.getClass());
+      };
+    }
+
+    private static String family(String type) {
+      return switch (type.replaceAll("\\(.*", "")) {
+        case "text", "character varying", "character" -> "character";
+        case "smallint", "integer", "bigint", "numeric", "double precision" -> "number";
+        case "json", "jsonb" -> "json";
+        default -> type;
+      };
+    }
+
+    /** An assignment casts anything to a character column; a compare casts nothing to one. */
+    private static boolean takes(String column, String bind, boolean compare) {
+      return family(column).equals(family(bind))
+          || (!compare && family(column).equals("character"));
+    }
+
+    /** {@code numeric(10,2)} as information_schema.columns reports it. */
+    private static Object[] catalogRow(String column, String type) {
+      Matcher m = Pattern.compile("numeric\\((\\d+),(\\d+)\\)").matcher(type);
+      return m.matches()
+          ? new Object[] {
+            column, "numeric", Integer.valueOf(m.group(1)), Integer.valueOf(m.group(2))
+          }
+          : new Object[] {column, type, null, null};
     }
 
     private ResultSet catalogRows(List<Object[]> rows) {
@@ -318,7 +370,7 @@ class DsqlSinkNetworkTypeBindTest {
                   List<Object[]> rows = new ArrayList<>();
                   columns
                       .getOrDefault(params.get(1) + "." + params.get(2), Map.of())
-                      .forEach((c, type) -> rows.add(new Object[] {c, type, null, null}));
+                      .forEach((c, type) -> rows.add(catalogRow(c, type)));
                   afterCatalogRead.run();
                   yield catalogRows(rows);
                 }
@@ -390,7 +442,7 @@ class DsqlSinkNetworkTypeBindTest {
   }
 
   /** A stand-in for the Connect DLQ: keeps every reported record and its cause. */
-  private static final class RecordingReporter implements ErrantRecordReporter {
+  static final class RecordingReporter implements ErrantRecordReporter {
     final List<Long> offsets = new ArrayList<>();
     final List<Throwable> causes = new ArrayList<>();
 
@@ -407,7 +459,7 @@ class DsqlSinkNetworkTypeBindTest {
    * its source key not valid yet (so a delete keeps the exact composite key); CloudWatch
    * stubbed.
    */
-  private static final class Task extends DsqlSinkTask {
+  static final class Task extends DsqlSinkTask {
     final RecordingSinkTaskContext ctx = new RecordingSinkTaskContext();
 
     @Override
@@ -832,23 +884,24 @@ class DsqlSinkNetworkTypeBindTest {
   }
 
   @Test
-  void aMovesDeleteKeepsTheUntypedColumnsOfItsMove() {
+  void aMovesDeleteKeepsTheColumnTypesOfItsMove() {
     // A re-keyed table's move runs its delete first (withMoveDeletes); the delete binds the
-    // same table's key, so it carries the move's set.
+    // same table's key, so it carries the move's column types.
     ChangeEvent move =
         ChangeEvent.upsert(
                 "net.peers", List.of("site", "ip", "note"), List.of(9, "10.0.0.1", "n"),
                 List.of("site", "ip"), List.of(9, "10.0.0.1"), 0L)
             .withSourceKey(List.of("ip"), List.of("10.0.0.1"))
             .withMovedFrom(List.of(5, "10.0.0.1"));
-    Set<String> untyped = Set.of("ip");
+    Map<String, ValueFit.TargetType> types =
+        Map.of("ip", ValueFit.TargetType.fromCatalog("inet", null, null));
     List<DsqlSinkTask.Applicable> out =
-        DsqlSinkTask.withMoveDeletes(List.of(new DsqlSinkTask.Applicable(null, move, untyped)));
+        DsqlSinkTask.withMoveDeletes(List.of(new DsqlSinkTask.Applicable(null, move, types)));
     assertEquals(2, out.size());
     assertTrue(out.get(0).event().isDelete());
-    assertSame(untyped, out.get(0).untyped());
-    assertSame(untyped, out.get(1).untyped());
-    // An Applicable built without a set binds as before.
-    assertTrue(new DsqlSinkTask.Applicable(null, move).untyped().isEmpty());
+    assertSame(types, out.get(0).types());
+    assertSame(types, out.get(1).types());
+    // An Applicable built without them binds as before.
+    assertTrue(new DsqlSinkTask.Applicable(null, move).types().isEmpty());
   }
 }

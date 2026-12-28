@@ -339,12 +339,21 @@ class DebeziumTypeConverterTest {
     assertEquals("838:59:59", interval.getValue());
     PGobject negative = assertInstanceOf(PGobject.class,
         DebeziumTypeConverter.convert(DebeziumTypeConverter.MICRO_TIME, -1_500_000L));
-    assertEquals("-00:00:01.500000", negative.getValue());
+    assertEquals("-00:00:01.5", negative.getValue());
     // Exactly 24:00:00 is PostgreSQL time's own upper bound.
     PGobject midnight = assertInstanceOf(PGobject.class,
         DebeziumTypeConverter.convert(DebeziumTypeConverter.MICRO_TIME, 86_400L * 1_000_000L));
     assertEquals("time", midnight.getType());
     assertEquals("24:00:00", midnight.getValue());
+  }
+
+  @Test
+  void aTimeDurationsTextIsTheOneFullLoadWrites() {
+    // Full Load's duration_text: a fraction without its trailing zeros. FAILS WITHOUT THE FIX
+    // (plugin v60): "30:00:00.500000", which a text key's delete compare would not match.
+    assertEquals("30:00:00.5", DebeziumTypeConverter.intervalText(108_000_500_000L));
+    assertEquals("-00:00:00.000001", DebeziumTypeConverter.intervalText(-1L));
+    assertEquals("838:59:59", DebeziumTypeConverter.intervalText(3_020_399_000_000L));
   }
 
   @Test

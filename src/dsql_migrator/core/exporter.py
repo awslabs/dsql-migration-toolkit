@@ -74,6 +74,7 @@ from dsql_migrator.core.exporter_mysql import (  # noqa: F401 - re-exported
     _digits_beyond,
     _target_kind,
     _utc,
+    boolean_value,
     duration_text,
     value_fit_rule,
 )
@@ -174,7 +175,8 @@ class ValueFitGuard:
     The Full Load twin of the CDC sink's pre-write value-fit guard: a decimal with more places
     than its ``numeric(p,s)`` column keeps, or a fraction for an integer column, is rounded by
     Aurora DSQL with no error. That happens when the source type was widened after Step 1, or a
-    narrower type was chosen in Schema Conversion. (The boolean case is refused by
+    narrower type was chosen in Schema Conversion -- for a text column too, whose text Aurora
+    DSQL parses and rounds the same way. (The boolean case is refused by
     :class:`ValueConverter` itself.)
 
     Zero cost in the steady state: :meth:`arm` compares the LIVE result description of the
@@ -237,6 +239,8 @@ class ValueFitGuard:
                             checks[name] = (spec, shape)
                     elif live_scale > spec.scale:
                         checks[name] = (spec, shape)
+                elif live_kind == "text":
+                    checks[name] = (spec, shape)
         except Exception:  # noqa: BLE001 - an odd driver shape must never fail the load
             return
         self._checks = checks
@@ -254,7 +258,9 @@ class ValueFitGuard:
             value = row.get(name)
             if value is None:
                 continue
-            rule = value_fit_rule(value, spec, unconstrained_source=shape[1] is None)
+            rule = value_fit_rule(
+                value, spec, unconstrained_source=shape == ("decimal", None)
+            )
             if rule is not None:
                 raise ValueConversionError(self._message(name, spec, shape, rule))
 
@@ -273,14 +279,16 @@ class ValueFitGuard:
         )
         if rule == VALUE_FIT_SCALE:
             has = (
-                "no declared scale"
+                "is text"
+                if live_kind == "text"
+                else "has no declared scale"
                 if live_scale is None
-                else f"{live_scale} decimal places"
+                else f"has {live_scale} decimal places"
             )
             return (
                 f"column '{name}' cannot be loaded without changing its values: its Aurora "
                 f"DSQL type is {spec.type_sql}, which keeps {spec.scale} decimal places, but "
-                f"the source column has {has} and a source value has a non-zero digit beyond "
+                f"the source column {has} and a source value has a non-zero digit beyond "
                 f"{spec.scale} decimal places, which Aurora DSQL would round." + remedy
             )
         if live_kind == "float":

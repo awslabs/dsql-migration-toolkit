@@ -803,7 +803,9 @@ Converter reports the statements.
 #### Extension types CDC does not carry
 
 CDC carries only these extension types, and arrays of them: `citext`, `hstore`, `ltree`,
-`isbn`, and PostGIS `geometry` and `geography`.
+`isbn`, and PostGIS `geometry` and `geography`. It writes an `hstore` value as JSON
+(`{"color":"red"}`), and Full Load writes its text form (`"color"=>"red"`). The column then holds
+both forms, nothing is dead-lettered, and only CHECKSUM shows it.
 
 It leaves out a column of any other one. Examples are pgvector's `vector`, `halfvec` and
 `sparsevec`, `cube`, `seg`, `lquery`, and another `isn` type. Full Load does carry the
@@ -833,6 +835,53 @@ be carried by CDC* name these columns. They also name the built-in types CDC can
 
 For a key column, only the first two options work, or a target key in Schema Conversion
 that leaves the column out. The column is then treated like any other column of its type.
+
+#### Large values an `UPDATE` leaves unchanged
+
+PostgreSQL stores a large value (about 2 KB or more) outside its row. An `UPDATE` that does
+not change the value does not send it to CDC. For most types, CDC then reads the value from
+the source again. For the following columns it cannot:
+
+| Column | Effect of such an `UPDATE` |
+|---|---|
+| `real[]`, `double precision[]`, `numeric(p,s)[]`, `smallint[]`, `boolean[]`, `timestamp[]` and other arrays, a domain over an array, PostGIS `geometry` and `geography` | CDC writes NULL over the value on Aurora DSQL. |
+| `uuid[]` that is `NOT NULL` | Aurora DSQL refuses the `UPDATE` (`23502`), and CDC sends it to the dead-letter queue. |
+| A column of the first row that is `NOT NULL` | The source connector stops, and **CDC stops for every table**. |
+
+`integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]` and `jsonb[]` columns, and
+`uuid[]` columns that allow NULL, are not affected. Full Load carries every value. Nothing is
+dead-lettered when a value is overwritten; CHECKSUM finds the difference.
+
+The prerequisite check *Every column's type can be carried by CDC* names these columns when
+the table already stores large values. It holds the migration only if it finds such a value
+in a `NOT NULL` column.
+
+**To keep these values,** run this statement on the source before the Full Load (for CDC
+only, before **Start CDC**). The tool does not run it for you.
+
+```sql
+ALTER TABLE items REPLICA IDENTITY FULL;
+```
+
+- For a partitioned table, run it on each partition.
+- The source then writes more WAL. An `UPDATE` carries the old and the new row, and both count
+  toward the
+  [4 MiB limit of a change event](04-cdc-and-dsql-constraints.md#45-the-1-mib-per-value-limit-and-the-dlq).
+- On PostgreSQL 18 or later, do not run it on a table with a generated column. Every `UPDATE`
+  and `DELETE` on the table would fail. [Exclude the
+  column](13-excluding-tables-and-columns.md), or migrate the table with Full load only.
+
+**If values were already overwritten,** run the statement now. At Cut over, after you stop
+CDC, reload the table with **Drop & reload**.
+
+**If the source connector stopped** (*a change arrived without the value of a NOT NULL
+column*):
+
+1. Drop the column's `NOT NULL` on the source and on Aurora DSQL
+   (`ALTER TABLE … ALTER COLUMN … DROP NOT NULL`).
+2. Run the statement above on the source.
+3. Choose **Stop CDC**, then **Start CDC**.
+4. At Cut over, after you stop CDC, reload the table with **Drop & reload**.
 
 #### Network-address columns
 
@@ -972,6 +1021,7 @@ unless the last column says that you do not need one.
 | Before sink plugin v51 | A value its column cannot hold exactly is written changed instead of refused. | Reload the affected tables and validate them with CHECKSUM. |
 | Before sink plugin v53 | A unique conflict is dead-lettered at once, without the 5-minute wait. | Reload a dead-lettered table. |
 | Before sink plugin v54 | Old dates are stored changed. See [below](#dates-before-sink-plugin-v54). | Reload the affected tables and validate them with CHECKSUM. |
+| Before sink plugin v61 | Changes to a column whose type you changed in Schema Conversion can be dead-lettered. | See [the columns this affects](04-cdc-and-dsql-constraints.md#columns-whose-type-you-changed). |
 
 - **0.1.566 or earlier.** The stack has no record of the `gtid_mode` it last ran with. Start
   points recorded by 0.1.565 or earlier have none either.
@@ -979,6 +1029,10 @@ unless the last column says that you do not need one.
   lose the row. Its insert is dead-lettered, then its delete applies.
 - **Before sink plugin v54.** A PostgreSQL infinite date or timestamp can be stored wrong or
   stop the sink.
+- **Before sink plugin v61.** Some values in a `text` column are written in another form than
+  Full Load writes: a MySQL `TIMESTAMP` (`2024-01-02 03:04:05+00`), a MySQL `BIT(1)` (`true`) and
+  a PostGIS value (`\x0101…`). An `UPDATE` that leaves a large `uuid[]` value unchanged writes a
+  UUID that is not in the source over it. Reload the affected tables.
 
 #### `gtid_mode=ON` and 0.1.565 or earlier
 

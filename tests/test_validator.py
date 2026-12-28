@@ -1848,6 +1848,51 @@ def test_checksum_kind_prefers_applied_target_type() -> None:
     assert _checksum_kind(ColumnDef(name="t", mysql_type="datetime", target_type="timestamptz")) == "timestamptz"
 
 
+@pytest.mark.parametrize("target_type", ["text", "varchar(40)", "char(40)"])
+def test_checksum_of_a_mysql_datetime_held_as_text_drops_trailing_zeros(target_type) -> None:
+    """MySQL prints every declared digit ('...05.120', '...05.000000'). Full Load and CDC store
+    '...05.12' and '...05', so the table was a MISMATCH that no reload could fix."""
+    from dsql_migrator.core.validator import _mysql_checksum_expr, _pg_checksum_expr
+
+    for mysql_type in ("timestamp(3)", "datetime(6)", "datetime", "timestamp"):
+        column = ColumnDef(name="at", mysql_type=mysql_type, target_type=target_type)
+        # %f is six digits, so the text always has a point and no whole second loses a zero.
+        default = ColumnDef(name="at", mysql_type=mysql_type)
+        fixed = _mysql_checksum_expr(default)
+        assert fixed.startswith("DATE_FORMAT(") and fixed.endswith(".%f')")
+        assert _mysql_checksum_expr(column) == (
+            f"TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM {fixed}))"
+        )
+        assert _pg_checksum_expr(column).as_string(None) == '"at"::text'
+    # A DATE has no time, and a PostgreSQL source prints the text it loads.
+    day = ColumnDef(name="at", mysql_type="date", target_type=target_type)
+    assert "TRIM" not in _mysql_checksum_expr(day)
+    pg = ColumnDef(name="at", mysql_type="timestamp(3) without time zone", target_type=target_type)
+    assert _pg_checksum_expr(pg, True).as_string(None) == '"at"::text'
+
+
+def test_checksum_of_a_datetime_key_held_as_text_keeps_a_zero_date_as_stored() -> None:
+    """A key's zero or invalid date is loaded as the text MySQL prints, all its digits."""
+    from dsql_migrator.core.exporter import ValueConverter
+    from dsql_migrator.core.validator import _mysql_checksum_expr
+
+    column = ColumnDef(name="at", mysql_type="datetime(6)", target_type="text")
+    table = TableDef(name="t", columns=[column], primary_key=["at"])
+    for stored in ("0000-00-00 00:00:00.000000", "2020-02-31 01:02:03.400000"):
+        converter = ValueConverter(table, target_types={"at": "text"})
+        assert converter.row_converter(["at"])((stored,))["at"] == stored
+
+    expr = _mysql_checksum_expr(column, key=True)
+
+    zero = "(YEAR(`at`) = 0 OR MONTH(`at`) = 0 OR DAYOFMONTH(`at`) = 0)"
+    invalid = "DAYOFMONTH(`at`) > DAYOFMONTH(LAST_DAY(`at`))"
+    assert expr == (
+        f"CASE WHEN {zero} OR {invalid} THEN CAST(`at` AS CHAR) ELSE "
+        "TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM "
+        "DATE_FORMAT(`at`, '%Y-%m-%d %H:%i:%s.%f'))) END"
+    )
+
+
 def test_checksum_zerofill_int_renders_plain_numeric() -> None:
     """A MySQL INT ZEROFILL migrates to a plain integer, so the checksum must render its
     numeric value ('42'), not the zero-padded display form ('00042') that
@@ -2271,6 +2316,26 @@ def test_integer_pk_column_rejects_non_integer_and_composite() -> None:
     assert integer_pk_column(composite) is None
 
 
+@pytest.mark.parametrize(
+    ("target_type", "expected"),
+    [
+        ("text", None), ("varchar", None), ("varchar(20)", None), ("character varying(20)", None),
+        ("char", None), ("character(20)", None), ("bpchar", None),
+        ("bigint", "id"), ("int", "id"), ("decimal", "id"), ("numeric(20,0)", "id"),
+        ("boolean", "id"), (None, "id"),
+    ],
+)
+def test_integer_pk_column_rejects_a_key_held_as_text(target_type, expected) -> None:
+    from dsql_migrator.core.validator import integer_pk_column
+
+    table = TableDef(
+        name="t",
+        columns=[ColumnDef(name="id", mysql_type="int", target_type=target_type)],
+        primary_key=["id"],
+    )
+    assert integer_pk_column(table) == expected
+
+
 # ---------------------------------------------------------------------------
 # Reconciliation wired through Validator.validate (streaming, multi-page)
 # ---------------------------------------------------------------------------
@@ -2382,6 +2447,29 @@ def test_reconcile_skipped_for_non_integer_pk_falls_back_to_count() -> None:
     assert report.items[0].matched is True
     assert not any("AS PK" in s.upper() and "LIMIT :PAGE" in s.upper()
                    for s in source.executed)
+
+
+@pytest.mark.parametrize("target_type", ["text", "bigint"])
+def test_an_integer_key_changed_to_text_is_not_reconciled(target_type) -> None:
+    """Aurora DSQL returns a text key as 1, 10, 11, ..., 2, and the merge needs both sides in
+    number order: every row was there, yet 2 to 9 were reported missing AND extra."""
+    keys = list(range(1, 31))
+    source = _FakeSourceConnection(counts={"orders": 30}, pk_sets={"orders": keys})
+    target = _FakeTargetConnection(counts={"orders": 30}, pk_sets={"orders": keys})
+    if target_type == "text":
+        target._pk_sets["orders"] = sorted(str(key) for key in keys)
+    table = _table("orders")
+    table.columns[0].target_type = target_type
+
+    report = _reconciling_validator(source, target, page_size=100).validate(
+        _SOURCE_CONFIG, _TARGET_CONFIG, [table], reconcile=True
+    )
+
+    item = report.items[0]
+    assert (item.source_row_count, item.target_row_count, item.matched) == (30, 30, True)
+    reconciled = target_type == "bigint"
+    assert item.reconcile_applicable is reconciled
+    assert (item.reconcile is not None) is reconciled
 
 
 def test_reconcile_off_issues_no_keyset_page() -> None:

@@ -125,10 +125,14 @@ _DRIFT_LABELS: dict[str, tuple[str, str]] = {
         "with no DEFAULT (SQLSTATE 23502): usually the source dropped that column, or now "
         "allows NULL in it, or it is a generated column CDC does not carry",
     ),
+    # Neutral too: a type chosen in Schema Conversion, on a sink plugin that cannot write it, is
+    # refused with the same codes as a source ALTER, which the re-check confirms (_catalog_label).
     "type-change": (
-        "column type changed at the source",
-        "the source changed a column's type incompatibly, so DSQL rejected the rows "
-        "(SQLSTATE 42804, or 42883 for a delete keyed on that column)",
+        "a column's type does not accept the value",
+        "Aurora DSQL refused the value CDC sent for a column of another type (SQLSTATE 42804, "
+        "or 42883 for a delete keyed on that column): the source changed the column's type, or "
+        "the type was changed in Schema Conversion to one this pipeline's sink plugin cannot "
+        "write",
     ),
     # TARGET-side, and the most destructive: every event for the table is dead-lettered
     # with its offset committed, so the rows are not waiting anywhere to be retried.
@@ -330,7 +334,9 @@ def _drift_why(group, *, is_pg: bool, cdc_only: bool = False) -> str:
 # the same kind for the same table (and column, when the records name one) upgrades the label
 # to the re-check's own ("column dropped at the source", ...). Render-time and label only: the
 # kind, the ledger, the gate and the activity marker stay record-level.
-_CORROBORATED_KINDS = frozenset({"drop-column", "nullability-change", "key-change"})
+_CORROBORATED_KINDS = frozenset(
+    {"drop-column", "nullability-change", "key-change", "type-change"}
+)
 
 
 def _catalog_confirming_changes(group, migration_state) -> list:
@@ -477,6 +483,34 @@ def _value_fit_runbook(
         "then "
         "Start CDC and run Validation (step 4). Until then CDC keeps setting such rows aside, "
         "and Cut over stays held for each table until it matches by CHECKSUM."
+    )
+
+
+def _edited_type_runbook(shown: str, migration_state, *, is_pg: bool, cdc_only: bool) -> str:
+    """What to do when a refused column's type was chosen in Schema Conversion and the source
+    did not change: give it its converted type, or, on a sink plugin that cannot write by the
+    column's type (core.cdc ``plugin_writes_by_column_type``; an unknown one too), redeploy.
+    Pure apart from the state read."""
+    from dsql_migrator.core.cdc import (
+        COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION,
+        plugin_writes_by_column_type,
+    )
+
+    text = (
+        f"If the source did not change it and you chose the column's type for {shown} in "
+        "Schema Conversion, set it back there to the type the conversion gave it (varchar or "
+        "text for a text column) before you recreate the table."
+    )
+    if plugin_writes_by_column_type(
+        getattr(migration_state, "cdc_deployed_plugin_version", None)
+    ):
+        return text
+    return (
+        f"{text} Or keep your type: a sink plugin older than "
+        f"{COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION} cannot write text into a uuid, JSON, date or "
+        "number column, nor delete by a key changed to text, so Delete CDC infrastructure and "
+        "deploy it again with this version of the tool."
+        + _fix_engine_sentence(is_pg=is_pg, cdc_only=cdc_only)
     )
 
 
@@ -758,6 +792,12 @@ def _ddl_runbook(drift, migration_type, *, is_pg: bool, migration_state=None) ->
     if recreate:
         parts.append(
             _value_fit_runbook(migration_type, recreate, is_pg=is_pg, remap=_value_fit_remap(drift))
+        )
+    if "type-change" in by_kind:
+        parts.append(
+            _edited_type_runbook(
+                names("type-change"), migration_state, is_pg=is_pg, cdc_only=cdc_only
+            )
         )
     if "source-truncate" in by_kind:
         parts.append(_truncate_runbook(migration_type, names("source-truncate")))

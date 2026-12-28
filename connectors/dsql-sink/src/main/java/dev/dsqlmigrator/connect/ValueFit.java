@@ -14,7 +14,6 @@ import java.math.RoundingMode;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
@@ -23,7 +22,8 @@ import java.util.function.Predicate;
 import org.postgresql.util.PGobject;
 
 /**
- * Refuse, never silently change, a number its Aurora DSQL column cannot hold exactly.
+ * Refuse, never silently change, a number its Aurora DSQL column cannot hold exactly; and tell
+ * how a string binds for its column.
  *
  * <p>Aurora DSQL ACCEPTS three kinds of value and stores something else, with no error:
  *
@@ -58,15 +58,17 @@ import org.postgresql.util.PGobject;
  * significant digits, so exact detection is not reliable), and any value for a
  * {@code real}/{@code double precision} column.
  *
- * <p><b>Network-address columns (plugin v58).</b> The same catalog read names the table's
- * {@code inet}, {@code cidr}, {@code macaddr} and {@code macaddr8} columns ({@link
- * Kind#UNTYPED_TEXT}), which are never refused. Debezium sends their values as plain strings
- * (the PostgreSQL connector does not propagate source column types), and a string binds as
- * {@code varchar}, which Aurora DSQL rejects for such a column (42804 on a write, 42883 on a
- * key compare). So the sink binds a string for one of them untyped ({@code
- * java.sql.Types.OTHER}), and Aurora DSQL parses it as the column's type, as it parses the
- * text Full Load sends. A column of any other type -- {@code text} included, the type the tool
- * gave these columns before v0.1.592 -- binds exactly as before.
+ * <p><b>A string for a column of another type (plugin v61; network addresses since v58).</b>
+ * Debezium sends many values as plain strings: every MySQL and PostgreSQL character column --
+ * whose Aurora DSQL type Schema Conversion lets the operator change to uuid, jsonb, a date, a
+ * number -- and PostgreSQL's network addresses. A string binds as {@code varchar}, which Aurora
+ * DSQL rejects for any type but {@code text}, {@code varchar} and {@code char} (42804 on a write,
+ * 42883 on a key compare). So the same catalog read keeps every column's type ({@link
+ * Kind#CHARACTER} or one that takes a string untyped, {@link TargetType#bindsStringUntyped}),
+ * and the sink sends a string for the latter with no type ({@code java.sql.Types.OTHER}): Aurora
+ * DSQL parses it as the column's type, as it parses the text Full Load sends. Parsed so, text
+ * with more decimal places than a {@code numeric(p,s)} keeps is rounded with no error, so the
+ * scale rule judges the number a string spells too.
  */
 final class ValueFit {
 
@@ -101,9 +103,8 @@ final class ValueFit {
   static final long RECHECK_BEFORE_REFUSE_NANOS = TimeUnit.SECONDS.toNanos(30);
 
   /**
-   * The target kinds the catalog read keeps: four guarded ones, and {@link #UNTYPED_TEXT},
-   * which is never refused and changes only how a string is bound. Every other type is absent
-   * from the map.
+   * The target kinds: four guarded ones, then two that are never refused and only decide how a
+   * value binds. A string binds untyped for every kind but {@link #CHARACTER}.
    */
   enum Kind {
     BOOLEAN,
@@ -111,14 +112,15 @@ final class ValueFit {
     NUMERIC,
     // A time-of-day column, guarded only against a MySQL TIME duration (bound as interval).
     TIME,
-    // A network-address column (inet, cidr, macaddr, macaddr8): never refused. A String value
-    // is bound untyped (Types.OTHER), so Aurora DSQL parses it as the column's type; bound as
-    // varchar it is rejected (42804, or 42883 on a key compare). See the class javadoc.
+    // text, varchar, char: a string binds as varchar; a delete's key of another type binds as
+    // its text (DsqlSinkTask.bind).
+    CHARACTER,
+    // Every other type (uuid, json, a date, inet ...): Aurora DSQL parses the string.
     UNTYPED_TEXT
   }
 
   /**
-   * One target column the catalog read keeps (see {@link Kind}).
+   * One target column (see {@link Kind}).
    *
    * @param scale the decimal places the column keeps (NUMERIC only; 6 for the default numeric)
    * @param defaultNumeric a bare {@code numeric}, or an explicit {@code numeric(18,6)} -- the
@@ -127,16 +129,21 @@ final class ValueFit {
    */
   record TargetType(Kind kind, int scale, boolean defaultNumeric, String sqlName) {
 
+    /** Whether a string for this column is sent with no type, for Aurora DSQL to parse. */
+    boolean bindsStringUntyped() {
+      return kind != Kind.CHARACTER;
+    }
+
     /**
-     * Map one {@code information_schema.columns} row to a kept type, or {@code null} when the
-     * type is neither guarded nor bound untyped. {@code precision}/{@code scale} are null for a
-     * numeric declared without them.
+     * Map one {@code information_schema.columns} row to its type, or {@code null} when it names
+     * none. {@code precision}/{@code scale} are null for a numeric declared without them.
      */
     static TargetType fromCatalog(String dataType, Integer precision, Integer scale) {
       if (dataType == null) {
         return null;
       }
-      switch (dataType.trim().toLowerCase(java.util.Locale.ROOT)) {
+      String name = dataType.trim().toLowerCase(java.util.Locale.ROOT);
+      switch (name) {
         case "boolean":
           return new TargetType(Kind.BOOLEAN, 0, false, "boolean");
         case "smallint":
@@ -149,14 +156,8 @@ final class ValueFit {
           return new TargetType(Kind.TIME, 0, false, "time");
         case "time with time zone":
           return new TargetType(Kind.TIME, 0, false, "time with time zone");
-        case "inet":
-          return new TargetType(Kind.UNTYPED_TEXT, 0, false, "inet");
-        case "cidr":
-          return new TargetType(Kind.UNTYPED_TEXT, 0, false, "cidr");
-        case "macaddr":
-          return new TargetType(Kind.UNTYPED_TEXT, 0, false, "macaddr");
-        case "macaddr8":
-          return new TargetType(Kind.UNTYPED_TEXT, 0, false, "macaddr8");
+        case "text", "character varying", "character":
+          return new TargetType(Kind.CHARACTER, 0, false, name);
         case "numeric":
           if (precision == null || scale == null) {
             return new TargetType(
@@ -168,7 +169,7 @@ final class ValueFit {
               precision == 18 && scale == 6,
               "numeric(" + precision + "," + scale + ")");
         default:
-          return null;
+          return new TargetType(Kind.UNTYPED_TEXT, 0, false, name);
       }
     }
   }
@@ -236,7 +237,19 @@ final class ValueFit {
   // caller passes a non-capturing function, so no per-value lambda is built.
   private static <C> Rule ruleFor(
       Object v, TargetType target, C ctx, BiPredicate<C, String> unconstrained, String column) {
-    if (!(v instanceof Number) || target == null) {
+    if (target == null) {
+      return null;
+    }
+    if (v instanceof String text) {
+      // Sent untyped, so Aurora DSQL parses and rounds it. Text that spells no number, and text
+      // for another kind, it refuses itself (22P02).
+      if (target.kind() != Kind.NUMERIC) {
+        return null;
+      }
+      BigDecimal number = ValueRange.decimalText(text);
+      return number != null && digitsBeyond(number, target.scale()) ? Rule.SCALE : null;
+    }
+    if (!(v instanceof Number)) {
       return null;
     }
     switch (target.kind()) {
@@ -256,12 +269,8 @@ final class ValueFit {
         }
         return null;
       case NUMERIC:
-        // Fast path: a scale the column keeps needs no arithmetic and no allocation.
-        if (!(v instanceof BigDecimal bd) || bd.scale() <= target.scale()) {
+        if (!(v instanceof BigDecimal bd) || !digitsBeyond(bd, target.scale())) {
           return null;
-        }
-        if (bd.setScale(target.scale(), RoundingMode.DOWN).compareTo(bd) == 0) {
-          return null; // only trailing zeros beyond the scale: stored exactly
         }
         if (target.defaultNumeric() && unconstrained.test(ctx, column)) {
           return null; // DSQL's documented numeric(18,6) default, warned in Schema Conversion
@@ -270,6 +279,12 @@ final class ValueFit {
       default:
         return null;
     }
+  }
+
+  /** Whether {@code v} has a non-zero digit past {@code places}: decided from its own digits. */
+  private static boolean digitsBeyond(BigDecimal v, int places) {
+    // Fast path: a scale the column keeps needs no arithmetic and no allocation.
+    return v.scale() > places && v.signum() != 0 && v.stripTrailingZeros().scale() > places;
   }
 
   /** The value-free dead-letter reason. Never contains the value, a {@code " | "} or a SQLSTATE. */
@@ -317,8 +332,8 @@ final class ValueFit {
         }
         continue;
       }
-      if (!(v instanceof Number)) {
-        continue; // before the map lookup: most cells are not numbers
+      if (!(v instanceof Number) && !(v instanceof String)) {
+        continue;
       }
       String column = columns.get(i);
       TargetType target = cols.get(ValueRange.storedName(column));
@@ -356,11 +371,11 @@ final class ValueFit {
   /**
    * The SQLSTATEs that mean a table's cached column types may be stale: a missing column,
    * table or schema (42703, 42P01, 3F000), and a type mismatch (42804 on a write, 42883 on a
-   * key compare). Since plugin v58 the cached types also decide how a network-address string
-   * is bound, so a column that became {@code inet} after the read (a Fix target schema ADD
-   * COLUMN that committed while a put was in flight, or a table recreated between two puts)
-   * would keep binding as {@code varchar} -- and every such row would be dead-lettered -- until
-   * the {@link #TTL_NANOS} expiry; dropping the entry limits that to the put that read it.
+   * key compare). The cached types also decide how a string is bound, so a column that got
+   * another type after the read (a Fix target schema ADD COLUMN that committed while a put was
+   * in flight, or a table recreated between two puts) would keep its old bind -- and every such
+   * row would be dead-lettered -- until the {@link #TTL_NANOS} expiry; dropping the entry limits
+   * that to the put that read it.
    */
   static boolean invalidatesTargetTypes(String sqlState) {
     return "42703".equals(sqlState)
@@ -371,38 +386,18 @@ final class ValueFit {
   }
 
   /**
-   * The columns of {@code cols} whose string value binds untyped ({@link Kind#UNTYPED_TEXT}),
-   * or an empty set (every MySQL table, and every PostgreSQL table without a network-address
-   * column). Pure; computed once per catalog read.
-   */
-  static Set<String> untypedColumns(Map<String, TargetType> cols) {
-    Set<String> out = null;
-    for (Map.Entry<String, TargetType> e : cols.entrySet()) {
-      if (e.getValue() != null && e.getValue().kind() == Kind.UNTYPED_TEXT) {
-        if (out == null) {
-          out = new java.util.HashSet<>();
-        }
-        out.add(e.getKey());
-      }
-    }
-    return out == null ? Set.of() : Set.copyOf(out);
-  }
-
-  /**
-   * Per-task cache: table -> kept column types (guarded, or bound untyped), with the untyped
-   * ones as a set. Bounded by captured tables x kept columns. Not thread-safe: {@code put()} is
-   * single-threaded per task.
+   * Per-task cache: table -> its column types. Bounded by captured tables x columns. Not
+   * thread-safe: {@code put()} is single-threaded per task.
    */
   static final class TargetTypeCache {
 
-    private record Entry(
-        Map<String, TargetType> cols, Set<String> untyped, long loadedAt, long lifeNanos) {}
+    private record Entry(Map<String, TargetType> cols, long loadedAt, long lifeNanos) {}
 
     private final Function<String, Map<String, TargetType>> loader;
     private final Map<String, Entry> entries = new HashMap<>();
 
     /**
-     * @param loader returns the kept columns of a table (possibly empty), or {@code null}
+     * @param loader returns the column types of a table, or {@code null}
      *     when they are unknown (unreadable, or the table is not visible); it may throw a
      *     {@code RetriableException}, which caches nothing
      */
@@ -410,31 +405,22 @@ final class ValueFit {
       this.loader = loader;
     }
 
-    Map<String, TargetType> get(String table, long nowNanos) {
-      return entry(table, nowNanos).cols();
-    }
-
     /**
-     * The table's columns whose string value binds untyped ({@link #untypedColumns}), read the
-     * way {@link #get} reads: from a fresh entry, else through the loader. Empty when the
-     * types are unknown, so such a table binds exactly as before.
+     * The table's column types, by stored name: from a fresh entry, else through the loader.
+     * Empty when they are unknown, so such a table is not checked and binds by value alone.
      */
-    Set<String> untyped(String table, long nowNanos) {
-      return entry(table, nowNanos).untyped();
-    }
-
-    private Entry entry(String table, long nowNanos) {
+    Map<String, TargetType> get(String table, long nowNanos) {
       Entry entry = entries.get(table);
       if (entry != null && nowNanos - entry.loadedAt() < entry.lifeNanos()) {
-        return entry;
+        return entry.cols();
       }
       Map<String, TargetType> loaded = loader.apply(table);
       Entry fresh =
           loaded == null
-              ? new Entry(Map.of(), Set.of(), nowNanos, UNKNOWN_RETRY_NANOS) // never final
-              : new Entry(Map.copyOf(loaded), untypedColumns(loaded), nowNanos, TTL_NANOS);
+              ? new Entry(Map.of(), nowNanos, UNKNOWN_RETRY_NANOS) // never final
+              : new Entry(Map.copyOf(loaded), nowNanos, TTL_NANOS);
       entries.put(table, fresh);
-      return fresh;
+      return fresh.cols();
     }
 
     /** Age of the table's entry, or {@link Long#MAX_VALUE} when there is none. */

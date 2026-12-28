@@ -230,6 +230,22 @@ class DsqlSinkTaskTest {
   }
 
   @Test
+  void theConnectionVerifiesTheClustersCertificateAndHostName() {
+    // Each connect sends a short-lived sign-in token. FAILS WITHOUT THE FIX (plugin v60):
+    // sslmode=require encrypts but accepts any certificate. The JVM's trust store holds the
+    // Amazon root, so no root certificate file is needed.
+    java.util.Properties url =
+        org.postgresql.Driver.parseURL(
+            DsqlSinkTask.jdbcUrl("abc.dsql.us-east-1.on.aws", "postgres"), null);
+    assertEquals("abc.dsql.us-east-1.on.aws", url.getProperty("PGHOST"));
+    assertEquals("5432", url.getProperty("PGPORT"));
+    assertEquals("postgres", url.getProperty("PGDBNAME"));
+    assertEquals("verify-full", url.getProperty("sslmode"));
+    assertEquals("org.postgresql.ssl.DefaultJavaSSLFactory", url.getProperty("sslfactory"));
+    assertEquals("true", url.getProperty("reWriteBatchedInserts"));
+  }
+
+  @Test
   void genuinePermanentErrorIsNotTransient() {
     // A real poison row (type mismatch, missing column, etc.) must stay permanent
     // so it is quarantined to the DLQ rather than retried forever.
@@ -708,18 +724,18 @@ class DsqlSinkTaskTest {
   @Test
   void theUnreadableColumnTypesWarningSaysBothUsesAndTheRetryTiming() {
     // FAILS WITHOUT THE FIX: the WARN said only that the value-fit check was off and that the
-    // read was retried every 60 s. Since v58 the same read decides how a network-address string
-    // binds (so such a value now binds as varchar and is rejected), and a 42804 / 42883
+    // read was retried every 60 s. The same read decides how a string binds for a column that is
+    // not a character one (v58: a network address; v61: every such type), and a 42804 / 42883
     // rejection drops the entry, so the read runs again on the next put. Table name and
     // SQLSTATE only, never a value (Property 7).
     String line = DsqlSinkTask.TARGET_TYPES_WARN;
     assertEquals(
         "Column types of table {} could not be read from Aurora DSQL (sqlstate={}): its inserts "
             + "and updates are written without the value-fit check (Aurora DSQL still rejects a "
-            + "number other than 0 or 1 for a boolean column), and an inet, cidr, macaddr or "
-            + "macaddr8 value binds as varchar, which Aurora DSQL rejects (42804, or 42883 on a "
-            + "key compare); the read is retried on the table's next put after 60 s, or after "
-            + "Aurora DSQL rejects one of its writes with 42703, 42P01, 3F000, 42804 or 42883",
+            + "number other than 0 or 1 for a boolean column), and a string for a column that is "
+            + "not text, varchar or char binds as varchar, which Aurora DSQL rejects (42804, or "
+            + "42883 on a key compare); the read is retried on the table's next put after 60 s, or "
+            + "after Aurora DSQL rejects one of its writes with 42703, 42P01, 3F000, 42804 or 42883",
         line);
     assertEquals(2, line.split("\\{\\}", -1).length - 1);
     // The SQLSTATEs it names are exactly those that drop the entry.
@@ -982,10 +998,11 @@ class DsqlSinkTaskTest {
     assertEquals("shop", jdbc.params.get(1));
     assertEquals("Orders", jdbc.params.get(2));
     // Keyed by the exact column_name: DsqlDialect quotes identifiers, so ValueFit looks a
-    // column up by its exact case. An unguarded type (text) is left out.
+    // column up by its exact case. Every type is kept: it decides how a value binds.
     assertEquals(
         Map.of(
             "Flag", ValueFit.TargetType.fromCatalog("boolean", null, null),
+            "note", ValueFit.TargetType.fromCatalog("text", null, null),
             "amount", ValueFit.TargetType.fromCatalog("numeric", 10, 2)),
         types);
     // The read transaction is ended before any chunk transaction starts.

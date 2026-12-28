@@ -1915,6 +1915,6 @@ def test_value_fit_rule_matches_the_shared_contract() -> None:
         spec = parse_target_value_specs(f"CREATE TABLE t (c {ddl_type})")["c"]
         # The DDL reading and the sink's catalog reading name the type identically.
         assert spec.type_sql == _catalog_type_sql(data_type, precision, scale), row
-        typed = {"int": int, "decimal": Decimal, "double": float}[value_kind](value)
+        typed = {"int": int, "decimal": Decimal, "double": float, "string": str}[value_kind](value)
         verdict = value_fit_rule(typed, spec, unconstrained_source=unconstrained == "true")
         assert (verdict or "fit") == expected, row

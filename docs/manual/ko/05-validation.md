@@ -122,7 +122,8 @@ value-compared**에 보여 줍니다.
 ### 대조하지 않는 테이블
 
 **대조는 단일 컬럼 정수 PK에 적용됩니다**(정수 타입 위의 PostgreSQL 도메인도 포함). MySQL의
-`TINYINT(1)` 키는 Aurora DSQL에서 boolean이 되지만 역시 대조합니다.
+`TINYINT(1)` 키는 Aurora DSQL에서 boolean이 되지만 역시 대조합니다. 타입을 `text`, `varchar`, `char`로
+바꾼 정수 키는 대조하지 않습니다.
 
 복합 키나 정수가 아닌 키를 가진 테이블은 **Missing**과 **Extra**에 *n/a*가 나옵니다. 이런 테이블도 행 수는
 비교하며, 체크섬 모드를 선택했다면 체크섬도 비교합니다.

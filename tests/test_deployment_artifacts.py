@@ -2935,6 +2935,31 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
     # A marker a shaded dependency also holds proves nothing blob-wide, so it is looked for
     # in the class that owns it.
     class_markers = {
+        # v61: a string is bound by its column's type, untyped for any that is not text, varchar
+        # or char (42804 before); a delete by a character key sends the key's text (42883
+        # before); a MySQL TIMESTAMP or BIT(1), or a PostGIS value, held as text is written as
+        # Full Load writes it; the placeholder of an unchanged hstore,
+        # array or uuid[] is left out; the connection verifies Aurora DSQL's certificate.
+        "string bound by its column's type": (
+            "dev/dsqlmigrator/connect/ValueFit$TargetType.class", b"bindsStringUntyped"
+        ),
+        "delete by a character key sends text": (
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"keyText"
+        ),
+        "text for a numeric column judged": (
+            "dev/dsqlmigrator/connect/ValueRange.class", b"decimalText"
+        ),
+        "a value held as text written as Full Load writes it": (
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"asFullLoadSends"
+        ),
+        "unchanged uuid[] placeholder": (
+            "dev/dsqlmigrator/connect/DebeziumEvents.class",
+            b"nameUUIDFromBytes",
+        ),
+        "verified TLS": (
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class",
+            b"sslmode=verify-full&sslfactory=org.postgresql.ssl.DefaultJavaSSLFactory",
+        ),
         # v60: a PostgreSQL inet value and key are written with the netmask Full Load writes
         # (the stack's source sends the column's type), every column a 22001 / 22003 row
         # cannot fit is named, and a name over 63 bytes is looked up as Aurora DSQL stores it.
@@ -2967,12 +2992,9 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
         ),
         # v58: a string for an inet, cidr, macaddr or macaddr8 column is bound untyped
         # (Types.OTHER), so Aurora DSQL parses it as the column's type; bound as varchar every
-        # insert and update was rejected (42804) and every delete keyed on one (42883). The
-        # catalog read keeps those four types (ValueFit.TargetType.fromCatalog), and bind names
-        # each placeholder's column (DsqlSinkTask.bindColumn) to look it up.
-        "network-address types kept": (
-            "dev/dsqlmigrator/connect/ValueFit$TargetType.class", b"macaddr8"
-        ),
+        # insert and update was rejected (42804) and every delete keyed on one (42883). bind
+        # names each placeholder's column (DsqlSinkTask.bindColumn) to look its type up. (From
+        # v61 on every type is kept, so none of these four is named.)
         "network-address string bound untyped": (
             "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"bindColumn"
         ),
@@ -2987,7 +3009,7 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
         # as varchar and is rejected -- and when it is read again (DsqlSinkTask.TARGET_TYPES_WARN).
         "unreadable column types WARN names the varchar bind": (
             "dev/dsqlmigrator/connect/DsqlSinkTask.class",
-            b"macaddr8 value binds as varchar, which Aurora DSQL rejects",
+            b"varchar or char binds as varchar, which Aurora DSQL rejects",
         ),
         # v57: a table name may hold a '.' (the sink reads a qualified name at its FIRST '.', so
         # `shop`.`orders.v2` is "shop"."orders.v2"), and a change whose database or schema name
@@ -3643,8 +3665,9 @@ def test_plugin_v52_history_records_the_g22_rebuild() -> None:
     text = (source / "s3_provision.py").read_text(encoding="utf-8")
     history = " ".join(text.replace("#", " ").split())
     # v55 A7, v56 T1, v57 dotted table names, v58 network-address types, v59 the column a
-    # 22001 / 22003 refused, v60 inet held as text (s3_provision's history lists every bump).
-    assert 'PLUGIN_VERSION = "v60"' in text
+    # 22001 / 22003 refused, v60 inet held as text, v61 a value written by its column's type
+    # (s3_provision's history lists every bump).
+    assert 'PLUGIN_VERSION = "v61"' in text
     assert "rebuilt in place (G22" in history
     assert "XX000" in history
     # G22 also changed paths other than XX000 (a failed error-path rollback drops the

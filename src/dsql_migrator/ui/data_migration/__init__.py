@@ -282,6 +282,7 @@ from dsql_migrator.ui.data_migration._models import (
     cdc_pre_load_table_list_warning,
     cdc_pre_load_topic_name_warning,
     cdc_pre_load_network_type_warning,
+    cdc_pre_load_edited_type_warning,
     cdc_pre_load_inet_text_key_warning,
     cdc_inet_text_key_tables,
     applied_conversions_of,
@@ -1936,6 +1937,11 @@ def build_data_migration_screen(
             _inet_key_warning = pre_load_inet_text_key_warning(
                 migration_state, job_manager, session, inventory
             )
+            # ...nor a column whose edited type the deployed CDC infrastructure's sink plugin
+            # cannot write: a redeploy before the load fixes it.
+            _edited_type_warning = pre_load_edited_type_warning(
+                migration_state, job_manager, session, inventory
+            )
             # After a set change (Full load only, G12): the tables selected since the load are
             # not vouched for by its prerequisite pass. Full load + CDC (G17): the tables its
             # watermark does not cover yet, whatever the record holds for them -- the same
@@ -2445,6 +2451,11 @@ def build_data_migration_screen(
                         AssessmentStrategist,
                         source_engine_word,
                     )
+                    from dsql_migrator.ui.ai_tools import ai_safe_error_text
+
+                    # The card shows the value Aurora DSQL refused; the model never gets it.
+                    error_message = ai_safe_error_text(error_message)
+                    seed = ai_safe_error_text(seed) if seed else None
 
                     def strategist_now() -> AssessmentStrategist:
                         # Resolved per SEND, not when the scope opens: the app-wide panel
@@ -2982,6 +2993,7 @@ def build_data_migration_screen(
                             pre_load_topic_warning=_topic_name_warning,
                             pre_load_network_warning=_network_type_warning,
                             pre_load_inet_key_warning=_inet_key_warning,
+                            pre_load_edited_type_warning=_edited_type_warning,
                             start_full_load=start_full_load,
                             retry_failed_load=retry_failed_load,
                             retry_tables=retry_tables,
@@ -4286,13 +4298,27 @@ def pre_load_inet_text_key_warning(
     )
 
 
+def pre_load_edited_type_warning(
+    migration_state, job_manager, session, inventory
+) -> Optional[tuple[str, str]]:
+    """Full load + CDC, before any load: ``(header, body)`` of the Full Load card's warning
+    that a selected table has a column whose edited type the deployed CDC infrastructure's sink
+    plugin cannot write (:func:`cdc_pre_load_edited_type_warning`), or ``None``. Not a hold,
+    under the same gate as :func:`pre_load_network_type_warning`."""
+    return _pre_load_cdc_warning(
+        cdc_pre_load_edited_type_warning, migration_state, job_manager, session, inventory,
+        edited_types=True,
+    )
+
+
 def _pre_load_cdc_warning(
     warning, migration_state, job_manager, session, inventory, *, topic_names: bool = False,
-    network_types: bool = False, inet_text_key: bool = False,
+    network_types: bool = False, inet_text_key: bool = False, edited_types: bool = False,
 ):
     """The one gate of the Full Load card's CDC warnings (:func:`pre_load_table_list_warning`,
     :func:`pre_load_topic_name_warning`, :func:`pre_load_network_type_warning`,
-    :func:`pre_load_inet_text_key_warning`), so they cannot drift apart: Full load + CDC, no
+    :func:`pre_load_inet_text_key_warning`, :func:`pre_load_edited_type_warning`), so they
+    cannot drift apart: Full load + CDC, no
     load yet, a selection, and CDC never started for this migration. Then ``warning`` (a
     ``_models`` pre-load warning) over the load's selection, ``planned`` when a cdc-stack
     already owns the partition plan (deployed, or deploying), with the table picker's lock and
@@ -4310,7 +4336,8 @@ def _pre_load_cdc_warning(
     ``inet_text_key`` (the inet-key warning, a PostgreSQL source only) is judged for the same
     stack and reads its own inputs on every sink plugin: the source inventory, the applied DDL and the target catalog's
     column types. The network-type context reads neither of the last two on a plugin that
-    streams network types, which is where such a key loses its changes.
+    streams network types, which is where such a key loses its changes. ``edited_types`` (the
+    edited-type warning) reads the same, and does not count a column CDC will not send.
     """
     if inet_text_key and session_source_type(session) is not SourceType.POSTGRES:
         return None
@@ -4344,7 +4371,7 @@ def _pre_load_cdc_warning(
             context["uncaptured"] = _network_uncaptured(migration_state, inventory, selected)
         # A reloaded table with an inet key held as text gets the inet-key warning's route.
         context["inventory"] = inventory
-    if inet_text_key:
+    if inet_text_key or edited_types:
         live_getter = getattr(migration_state, "live_target_column_types", None)
         context = {
             "inventory": inventory,
@@ -4354,6 +4381,12 @@ def _pre_load_cdc_warning(
                 migration_state, deploy=not (planned and prep == "ready")
             ),
         }
+    if edited_types:
+        from dsql_migrator.core.cdc import plugin_writes_by_column_type
+
+        if plugin_writes_by_column_type(context["sink_plugin"]):
+            return None
+        context["uncaptured"] = _network_uncaptured(migration_state, inventory, selected)
     return warning(
         [t.name for t in selected],
         planned=planned,
@@ -5517,6 +5550,7 @@ __all__ = [
     "pre_load_table_list_warning",
     "pre_load_topic_name_warning",
     "pre_load_network_type_warning",
+    "pre_load_edited_type_warning",
     "pre_load_inet_text_key_warning",
     "exclusion_card_locked",
     "table_set_lock_reason",

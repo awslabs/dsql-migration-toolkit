@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import partial
 from typing import Callable, Mapping, Optional, Sequence
 
@@ -96,7 +96,10 @@ def value_fit_rule(
       numeric is unconstrained, whose rounding is documented and warned in Schema Conversion.
 
     ``None`` and ``bool`` always fit. A float into ``numeric`` is not checked (PostgreSQL
-    renders it to 15 significant digits first; the sink leaves it unchecked too).
+    renders it to 15 significant digits first; the sink leaves it unchecked too). Text into
+    ``numeric`` is judged by the number it spells -- it is sent untyped, so Aurora DSQL parses
+    and rounds it -- while text that spells none, and any text into the other kinds, fits
+    here: Aurora DSQL refuses it itself (22P02).
     """
     if value is None or isinstance(value, bool):
         return None
@@ -118,6 +121,11 @@ def value_fit_rule(
             )
         return None
     if kind == "numeric":
+        if isinstance(value, str):
+            try:
+                value = Decimal(value)
+            except InvalidOperation:
+                return None
         if not isinstance(value, Decimal) or not value.is_finite():
             return None
         if not _digits_beyond(value, spec.scale):
@@ -128,10 +136,47 @@ def value_fit_rule(
     return None
 
 
-# Target kinds a MySQL TIME duration is written to as text (see ValueConverter).
-_DURATION_TARGET_KINDS = frozenset(
-    {"interval", "text", "varchar", "character varying", "char", "character", "bpchar"}
+def boolean_value(column_name: str, value: object) -> bool:
+    """``value`` (not None) for a boolean column of Aurora DSQL: exactly 0 or 1, else
+    :class:`ValueConversionError` naming the column, never the value.
+
+    A ``TINYINT(1)``'s (1) is display width, not a value constraint, so it can legally hold
+    values outside {0, 1}; ``bool(int(value))`` would flatten 2 or -1 to True (and ``int(0.5)``
+    to False) and silently lose the magnitude -- the same refusal as the CDC sink's value-fit
+    guard."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float, Decimal)):
+        number: object = value
+    else:
+        try:
+            number = int(value)  # type: ignore[call-overload]
+        except (TypeError, ValueError):
+            # ``from None``: the cause quotes the value.
+            raise ValueConversionError(
+                f"column '{column_name}' maps to DSQL boolean, but the source holds text "
+                "other than 0 or 1 in it. In Schema Conversion, change this column's target "
+                "type back to varchar or text (the converted DDL is editable), re-apply, then "
+                "retry this table. Alternatively, restrict the source values to 0/1."
+            ) from None
+    if value_fit_rule(number, _BOOLEAN_SPEC) is not None:
+        raise ValueConversionError(
+            f"column '{column_name}' maps to DSQL boolean, but the source holds "
+            "a value other than 0 or 1 in it, which a boolean cannot hold without data loss. "
+            "In Schema Conversion, "
+            "remap this column's target type to smallint/integer (the converted "
+            "DDL is editable), re-apply, then retry this table -- the value then "
+            "loads as an integer. Alternatively, restrict the source values to 0/1."
+        )
+    return number == 1
+
+
+_CHARACTER_TARGET_KINDS = frozenset(
+    {"text", "varchar", "character varying", "char", "character", "bpchar"}
 )
+
+# Target kinds a MySQL TIME duration is written to as text (see ValueConverter).
+_DURATION_TARGET_KINDS = _CHARACTER_TARGET_KINDS | {"interval"}
 
 
 def duration_text(value: timedelta) -> str:
@@ -252,6 +297,9 @@ class ValueConverter:
         result, the zero-date tally and every error stay convert_value's."""
         slow = partial(self.convert_value, column_name)
         if column_name in self._bit_columns:
+            if self._kinds.get(column_name) == "boolean":  # changed in Schema Conversion
+                return slow
+
             # Checked before the target kind, as convert_value does.
             def bit(value: object) -> object:
                 if type(value) is bytes:
@@ -329,35 +377,15 @@ class ValueConverter:
             # (e.g. b'\xdb'); decode to the unsigned integer the bit pattern holds.
             # A driver that already returns an int (some configs) passes through.
             if isinstance(value, (bytes, bytearray, memoryview)):
-                return int.from_bytes(bytes(value), byteorder="big")
+                value = int.from_bytes(bytes(value), byteorder="big")
+            if self._kinds.get(column_name) == "boolean":  # changed in Schema Conversion
+                return boolean_value(column_name, value)
             return value
         if column_name in self._duration_columns and isinstance(value, timedelta):
             return duration_text(value)
         kind = self._kinds.get(column_name)
         if kind == "boolean":
-            if isinstance(value, bool):
-                return value
-            # TINYINT(1) -> DSQL boolean. The (1) is display width, not a value
-            # constraint, so the column can legally hold values outside {0, 1};
-            # bool(int(value)) would flatten e.g. 2 or -1 to True (and int(0.5) to
-            # False) and silently lose the magnitude. Fail loudly so a wrong boolean
-            # never lands -- the same refusal as the CDC sink's value-fit guard -- naming
-            # the column, never the value. A genuine 0/1 boolean column is unaffected.
-            number = (
-                value
-                if isinstance(value, (int, float, Decimal))
-                else int(value)  # type: ignore[call-overload]
-            )
-            if value_fit_rule(number, _BOOLEAN_SPEC) is not None:
-                raise ValueConversionError(
-                    f"column '{column_name}' maps to DSQL boolean, but the source holds "
-                    "a value other than 0 or 1 in it; a TINYINT(1) storing values beyond "
-                    "0/1 cannot be a boolean without data loss. In Schema Conversion, "
-                    "remap this column's target type to smallint/integer (the converted "
-                    "DDL is editable), re-apply, then retry this table -- the value then "
-                    "loads as an integer. Alternatively, restrict the source values to 0/1."
-                )
-            return number == 1
+            return boolean_value(column_name, value)
         if kind == "bytea":
             if isinstance(value, (bytes, bytearray, memoryview)):
                 return bytes(value)
@@ -466,6 +494,7 @@ __all__ = [
     "VALUE_FIT_NOT_ZERO_OR_ONE",
     "VALUE_FIT_SCALE",
     "ValueConverter",
+    "boolean_value",
     "duration_text",
     "value_fit_rule",
 ]

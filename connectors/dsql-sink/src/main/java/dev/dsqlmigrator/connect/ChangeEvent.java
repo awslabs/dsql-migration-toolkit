@@ -8,6 +8,7 @@ package dev.dsqlmigrator.connect;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BiFunction;
 
 /**
  * A parsed Debezium change event ready to apply to DSQL.
@@ -191,6 +192,31 @@ final class ChangeEvent {
 
   List<Object> pkValues() {
     return pkValues;
+  }
+
+  /** This event with {@code f(column, value)} for every value it holds, its keys' included. */
+  ChangeEvent mapValues(BiFunction<String, Object, Object> f) {
+    return new ChangeEvent(
+        table, delete, netRowDelta, columns, map(columns, values, f), pkColumns,
+        map(pkColumns, pkValues, f), sourceTsMs, sourceKeyColumns,
+        map(sourceKeyColumns, sourceKeyValues, f), map(pkColumns, movedFromPkValues, f),
+        moveBySourceKey, oldKeyUnknown, unlessColumns, map(unlessColumns, unlessValues, f));
+  }
+
+  /** {@code values} itself when {@code f} changes none (or it is null). */
+  private static List<Object> map(
+      List<String> columns, List<Object> values, BiFunction<String, Object, Object> f) {
+    List<Object> out = values;
+    for (int i = 0; values != null && i < values.size(); i++) {
+      Object mapped = f.apply(columns.get(i), values.get(i));
+      if (mapped != values.get(i)) {
+        if (out == values) {
+          out = new ArrayList<>(values);
+        }
+        out.set(i, mapped);
+      }
+    }
+    return out;
   }
 
   // --- Source-keyed records (re-keyed tables, G15) ---------------------------------------

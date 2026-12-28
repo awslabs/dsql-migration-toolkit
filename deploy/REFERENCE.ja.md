@@ -1029,6 +1029,7 @@ MSK Connect *上で*動作するオープンソースソフトウェアです。
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
 | `DSQL_MIGRATOR_APP_HOST` | `127.0.0.1` | UI がバインドするホスト/インターフェース。 |
+| `DSQL_MIGRATOR_ALLOWED_HOSTS` | _(未設定)_ | UI がループバックアドレスにバインドしているときだけ使用（ローカルと EC2 ホストが該当）。このとき UI は `localhost` と `127.0.0.1` にだけ応答し、ほかのホスト名は *Invalid host header* で拒否する。リバースプロキシ経由で別の名前で開く場合は、その名前をカンマ区切りで指定。ワイルドカードは使用できない。 |
 | `DSQL_MIGRATOR_APP_PORT` | `8080` | UI がリッスンするポート。 |
 | `DSQL_MIGRATOR_AWS_REGION` | _(未設定)_ | boto3 クライアント用の AWS リージョン。 |
 | `DSQL_MIGRATOR_AWS_PROFILE` | _(未設定)_ | 任意のグローバル AWS 名前付きプロファイル。未設定時は標準チェーンにフォールバック。プロファイル名（非機密）のみ保存。 |
@@ -1046,6 +1047,7 @@ MSK Connect *上で*動作するオープンソースソフトウェアです。
 | `DSQL_MIGRATOR_LOG_LEVEL` | `INFO` | 起動時のログレベル。`DEBUG` は失敗イベントに stacktrace（コールスタックのみ）を追加。実行時に **Settings → Activity log**（*Log level*）からも変更可。 |
 | `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT` | `false` | アクティビティログイベントを標準出力にもミラーリング（ECS では → CloudWatch、EC2 ホストでは → journald）。実行時に **Settings → Activity log**（ECS では *Mirror to CloudWatch Logs*、EC2 ホストでは *Mirror to the system journal*）から切り替え可。 |
 | `DB_REQUIRE_TLS` | `false` | `true` にすると、Connect の **Require TLS** がオンの状態で始まる。 |
+| `SSL_CERT_FILE` | _(未設定)_ | ツールから Aurora DSQL への接続で、証明書の検証に使う CA 証明書。既定では、ツールと一緒にインストールされるパブリック CA 証明書を使用。ネットワークのプロキシが TLS トラフィックを検査する場合は、パブリック CA 証明書とプロキシの証明書の両方を含む PEM ファイルを指定。検証をオフにすることはできない。 |
 | `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-5` | AI アシスト用の Bedrock モデル / 推論プロファイル ID。常に `global.*` プロファイル — 全ての商用リージョンから呼び出せます（`us.*` は us-east-1/us-east-2/us-west-2 でのみ解決）。 |
 | `BEDROCK_REGION` | _(未設定)_ | Amazon Bedrock 呼び出し用のリージョン。 |
 

@@ -2090,8 +2090,8 @@ def _migrate_one_table_in_process(args: _TableWorkerArgs) -> _TableWorkerResult:
             status="FAILED",
             # safe_error_message, not f"{exc}": a psycopg error's str() keeps the
             # server DETAIL/"Failing row contains (...)" line, i.e. the offending
-            # row's COLUMN VALUES. This message is surfaced to the AI DBA via
-            # list_failed_full_load_tables, so it must be value-free (Property 7).
+            # row's COLUMN VALUES. This message goes to the screen and the error log
+            # (Property 7); the AI DBA gets it through ai_safe_error_text.
             error_message=_worker_error_message(exc, args.inputs),
             error_code=_error_code(exc),
             load_stats=stats.snapshot(),

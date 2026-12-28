@@ -578,14 +578,19 @@ Cut over 당일에는 이 도구의 CDC를 멈춘 다음 복제 도구를 시작
 
 **데이터를 보호하는 방법**
 
-- Aurora DSQL 연결에는 항상 TLS를 씁니다. 소스 연결은 소스가 TLS를 지원할 때 TLS를 씁니다. TLS를
-  강제하려면 Connect 화면에서 **Require TLS**를 켜거나([§1.5](01-setup.md#소스-필드)), 소스에서
-  `require_secure_transport`(MySQL)나 `rds.force_ssl`(PostgreSQL)을 설정하세요.
+- Aurora DSQL 연결에는 항상 TLS를 씁니다. 도구는 토큰을 보내기 전에 클러스터의 인증서와 호스트 이름을
+  검증합니다. CDC도 싱크 플러그인 v61부터 똑같이 검증합니다.
+- 소스 연결은 소스가 TLS를 지원할 때 TLS를 씁니다. TLS를 강제하려면 Connect 화면에서 **Require TLS**를
+  켜거나([§1.5](01-setup.md#소스-필드)), 소스에서 `require_secure_transport`(MySQL)나
+  `rds.force_ssl`(PostgreSQL)을 설정하세요. 소스의 인증서는 검증하지 않습니다.
 - 도구는 자격증명을 메모리에만 둡니다. 디스크, 로그, 리포트, 저장된 상태에는 남기지 않습니다. 유일한
   예외는 아래에서 설명하는 CDC 소스 시크릿입니다.
-- 로그와 리포트에는 기본 키와 건수만 있고 다른 행 값은 없습니다. Full Load 오류 로그는 키 값이 정수,
+- 로그와 리포트에는 기본 키와 건수가 있고 행 전체는 없습니다. Full Load 오류 로그는 키 값이 정수,
   boolean, UUID일 때만 그 값을 보여 줍니다. 예를 들어 이메일 주소는 숨깁니다.
+- 오류에는 Aurora DSQL이 거부한 값 하나가 들어 있을 수도 있습니다. `uuid` 컬럼에 들어온 텍스트가 그
+  예입니다. 소스에서 그 행을 찾는 데 필요하므로 오류 로그는 이 값을 남깁니다.
 - AI 어시스트(Amazon Bedrock)는 기본적으로 꺼져 있습니다. 조언만 하며 데이터 경로에는 관여하지 않습니다.
+  거부된 값은 받지 않습니다([§9.5](09-query-validation.md#95-ai-dba--앱-전역-어시스턴트)).
 
 **IAM 권한이 필요한 주체**
 

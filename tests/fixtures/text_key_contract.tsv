@@ -1,0 +1,32 @@
+# The text Aurora DSQL holds for a MySQL key column changed to text, varchar or char, as Full Load
+# (core/exporter ValueConverter, core/batched_import._key_text; tests/test_text_keys_already_present
+# .py) and the CDC sink (DebeziumTypeConverter.keyText; DsqlSinkEditedTypeBindTest) each write and
+# look it up. Byte-identical copy at connectors/dsql-sink/src/test/resources/text_key_contract.tsv.
+# Tab-separated. sent_as/sent: how Debezium sends the value (a plain type or its own type name;
+# bytes in hexadecimal). driver_type/driver_value: what PyMySQL returns (bytes in hexadecimal, a
+# timedelta in microseconds). FLOAT and DOUBLE are not here: Full Load does not guess their text.
+mysql_type	sent_as	sent	driver_type	driver_value	text
+tinyint(1)	int16	1	int	1	1
+smallint	int16	-7	int	-7	-7
+int	int32	7	int	7	7
+int unsigned	int64	4294967295	int	4294967295	4294967295
+bigint unsigned	decimal	18446744073709551615	int	18446744073709551615	18446744073709551615
+year	int32	2024	int	2024	2024
+decimal(10,2)	decimal	1.50	decimal	1.50	1.50
+decimal(10,2)	decimal	-20.00	decimal	-20.00	-20.00
+bit(1)	boolean	true	bytes	01	1
+bit(1)	boolean	false	bytes	00	0
+bit(16)	io.debezium.data.Bits	0201	bytes	0102	258
+bit(64)	io.debezium.data.Bits	ffffffffffffffff	bytes	ffffffffffffffff	18446744073709551615
+date	io.debezium.time.Date	19724	date	2024-01-02	2024-01-02
+datetime	io.debezium.time.Timestamp	1704164645000	datetime	2024-01-02 03:04:05	2024-01-02 03:04:05
+datetime(3)	io.debezium.time.Timestamp	1704164645120	datetime	2024-01-02 03:04:05.120000	2024-01-02 03:04:05.12
+datetime(6)	io.debezium.time.MicroTimestamp	1704164645000001	datetime	2024-01-02 03:04:05.000001	2024-01-02 03:04:05.000001
+timestamp	io.debezium.time.ZonedTimestamp	2024-01-02T03:04:05Z	datetime	2024-01-02 03:04:05	2024-01-02 03:04:05
+timestamp(3)	io.debezium.time.ZonedTimestamp	2024-01-02T03:04:05.12Z	datetime	2024-01-02 03:04:05.120000	2024-01-02 03:04:05.12
+time	io.debezium.time.MicroTime	30600000000	timedelta	30600000000	08:30:00
+time(6)	io.debezium.time.MicroTime	30600500000	timedelta	30600500000	08:30:00.5
+time	io.debezium.time.MicroTime	108000000000	timedelta	108000000000	30:00:00
+time(6)	io.debezium.time.MicroTime	-500000	timedelta	-500000	-00:00:00.5
+binary(2)	bytes	00ab	bytes	00ab	\x00ab
+varchar(20)	string	AB 1	str	AB 1	AB 1

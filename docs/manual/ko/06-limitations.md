@@ -754,7 +754,9 @@ Aurora DSQL은 `INSERT`, `UPDATE`, `WHERE`에 있는 이런 날짜를 거부합�
 #### CDC가 옮기지 못하는 확장 타입
 
 CDC가 옮기는 확장 타입은 `citext`, `hstore`, `ltree`, `isbn`, PostGIS의 `geometry`와 `geography`, 그리고
-이들의 배열뿐입니다.
+이들의 배열뿐입니다. `hstore` 값은 CDC가 JSON(`{"color":"red"}`)으로, Full Load가 텍스트
+형태(`"color"=>"red"`)로 씁니다. 그래서 컬럼에 두 형태가 섞입니다. Dead letter가 생기지 않으므로
+CHECKSUM에서만 드러납니다.
 
 그 밖의 확장 타입 컬럼은 빠집니다. pgvector의 `vector`, `halfvec`, `sparsevec`과 `cube`, `seg`,
 `lquery`, 그리고 `isbn`이 아닌 `isn` 타입이 그 예입니다. Full Load는 이런 컬럼도 옮깁니다.
@@ -782,6 +784,50 @@ Evaluation(`CDC_UNCARRYABLE_COLUMN`)과 사전 점검 *Every column's type can b
 
 키 컬럼이라면 처음 두 방법만 쓸 수 있습니다. 또는 Schema Conversion에서 그 컬럼을 뺀 타깃 키를
 지정하세요. 그러면 그 컬럼은 같은 타입의 다른 컬럼과 똑같이 취급됩니다.
+
+#### `UPDATE`가 바꾸지 않은 큰 값
+
+PostgreSQL은 큰 값(약 2 KB 이상)을 행 바깥에 저장합니다. 그 값을 바꾸지 않는 `UPDATE`는 값을 CDC로
+보내지 않습니다. 대부분의 타입은 CDC가 소스에서 값을 다시 읽지만, 다음 컬럼은 다시 읽지 못합니다.
+
+| 컬럼 | 이런 `UPDATE`의 영향 |
+|---|---|
+| `real[]`, `double precision[]`, `numeric(p,s)[]`, `smallint[]`, `boolean[]`, `timestamp[]` 등 그 밖의 배열, 배열에 대한 도메인, PostGIS `geometry`와 `geography` | CDC가 Aurora DSQL의 값을 NULL로 덮어씁니다. |
+| `NOT NULL`인 `uuid[]` | Aurora DSQL이 그 `UPDATE`를 거부하고(`23502`), CDC가 이를 dead letter로 보냅니다. |
+| 첫 번째 행의 컬럼이 `NOT NULL`인 경우 | 소스 커넥터가 멈추고 **모든 테이블의 CDC가 중단됩니다**. |
+
+`integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`, `jsonb[]` 컬럼과 NULL을 허용하는
+`uuid[]` 컬럼은 영향을 받지 않습니다. Full Load는 모든 값을 옮깁니다. 값이 덮어써져도 dead letter는
+생기지 않으며, CHECKSUM에서 차이가 드러납니다.
+
+테이블에 이미 큰 값이 저장되어 있으면 사전 점검 *Every column's type can be carried by CDC*가 이런
+컬럼을 알려 줍니다. `NOT NULL` 컬럼에서 큰 값을 찾았을 때만 마이그레이션을 막습니다.
+
+**이 값을 지키려면** Full Load 전에(CDC only는 **Start CDC** 전에) 소스에서 다음 문을 실행하세요. 툴이 대신
+실행하지 않습니다.
+
+```sql
+ALTER TABLE items REPLICA IDENTITY FULL;
+```
+
+- 파티션된 테이블이면 파티션마다 실행하세요.
+- 소스가 WAL을 더 많이 씁니다. `UPDATE` 하나에 이전 행과 새 행이 모두 들어가고, 둘 다 [변경 이벤트의 4 MiB
+  상한](04-cdc-and-dsql-constraints.md#45-1-mib-값당-한도-그리고-dlq)에 포함됩니다.
+- PostgreSQL 18 이상에서는 생성 컬럼이 있는 테이블에 실행하지 마세요. 그 테이블의 모든 `UPDATE`와
+  `DELETE`가 실패합니다. [컬럼을 제외](13-excluding-tables-and-columns.md)하거나, 테이블을 Full load only로
+  마이그레이션하세요.
+
+**값이 이미 덮어써졌다면** 지금 이 문을 실행하세요. Cut over에서 CDC를 멈춘 뒤 **Drop & reload**로 테이블을
+다시 적재합니다.
+
+**소스 커넥터가 멈췄다면**(*a change arrived without the value of a NOT NULL column*) 다음 순서로
+진행하세요.
+
+1. 소스와 Aurora DSQL에서 컬럼의 `NOT NULL`을 제거합니다
+   (`ALTER TABLE … ALTER COLUMN … DROP NOT NULL`).
+2. 소스에서 위의 문을 실행합니다.
+3. **Stop CDC**, **Start CDC**를 차례로 선택합니다.
+4. Cut over에서 CDC를 멈춘 뒤 **Drop & reload**로 테이블을 다시 적재합니다.
 
 #### 네트워크 주소 컬럼
 
@@ -913,6 +959,7 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
 | 싱크 플러그인 v51 이전 | 컬럼이 정확히 담을 수 없는 값을 거부하지 않고 바꿔서 씁니다. | 해당하는 테이블을 다시 적재하고 CHECKSUM으로 검증하세요. |
 | 싱크 플러그인 v53 이전 | 고유 값 충돌이 5분 대기 없이 바로 dead letter가 됩니다. | Dead letter가 생긴 테이블을 다시 적재하세요. |
 | 싱크 플러그인 v54 이전 | 오래된 날짜가 바뀐 값으로 저장됩니다. [아래](#싱크-플러그인-v54-이전의-날짜)를 보세요. | 해당하는 테이블을 다시 적재하고 CHECKSUM으로 검증하세요. |
+| 싱크 플러그인 v61 이전 | Schema Conversion에서 타입을 바꾼 컬럼의 변경이 dead letter가 될 수 있습니다. | [해당하는 컬럼](04-cdc-and-dsql-constraints.md#타입을-바꾼-컬럼)을 참고하세요. |
 
 - **0.1.566 이하.** 스택에 마지막으로 실행했을 때의 `gtid_mode` 기록이 없습니다. 0.1.565 이하가 기록한
   시작 지점에도 없습니다.
@@ -920,6 +967,10 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
   새 키의 insert가 dead letter가 된 뒤 이전 키의 delete가 적용되기 때문입니다.
 - **싱크 플러그인 v54 이전.** PostgreSQL의 무한 date나 timestamp 값이 잘못 저장되거나 싱크를 멈출 수
   있습니다.
+- **싱크 플러그인 v61 이전.** `text` 컬럼의 일부 값을 Full Load와 다른 형태로 씁니다. MySQL
+  `TIMESTAMP`(`2024-01-02 03:04:05+00`), MySQL `BIT(1)`(`true`), PostGIS 값(`\x0101…`)이 그렇습니다. 큰
+  `uuid[]` 값을 바꾸지 않은 `UPDATE`는 그 값을 소스에 없는 UUID로 덮어씁니다. 해당하는 테이블을 다시
+  적재하세요.
 
 #### `gtid_mode=ON`과 0.1.565 이하
 

@@ -9,7 +9,7 @@ Covers:
 - Token caching/auto-refresh: a valid token is reused; an expired/near-expiry
   token is regenerated automatically (Requirement 5.4).
 - DSQL connection specifics: connections are autocommit and use
-  ``sslmode=require`` as the configured username/database (Requirement 5.4).
+  ``sslmode=verify-full`` as the configured username/database (Requirement 5.4).
 - Credential confidentiality: the IAM token is never exposed in plaintext via
   repr/str and is redacted from failure messages (Property 7 / Requirement 9.2).
 - ``test_connection`` returns success/failure ``ConnectionResult`` appropriately.
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import certifi
 import pytest
 
 from dsql_migrator.config import SecretValue
@@ -330,7 +331,8 @@ def test_token_is_regenerated_after_full_expiry() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_connection_is_autocommit_and_requires_tls() -> None:
+def test_connection_is_autocommit_and_requires_tls(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     connect = _ConnectRecorder()
     connector = _connector(connect=connect)
 
@@ -338,7 +340,9 @@ def test_connection_is_autocommit_and_requires_tls() -> None:
 
     kwargs = connect.connections[0].kwargs
     assert kwargs["autocommit"] is True
-    assert kwargs["sslmode"] == "require"
+    # Encryption alone accepts any certificate (tests/test_target_certificate.py).
+    assert kwargs["sslmode"] == "verify-full"
+    assert kwargs["sslrootcert"] == certifi.where()
     assert connection.autocommit is True
 
 
