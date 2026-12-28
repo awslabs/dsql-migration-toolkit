@@ -122,7 +122,9 @@ columns under **Some columns were not value-compared**.
 | Source | Types left out |
 |---|---|
 | MySQL | `FLOAT`, `DOUBLE`, `JSON` |
+| MySQL, when you changed the target type | A text column that you changed to `jsonb` |
 | PostgreSQL | `json` (`jsonb` and floating-point types are compared) |
+| PostgreSQL, when you changed the target type | A `real` column that you changed to a `numeric` with a precision over 6. A `double precision` column that you changed to a `numeric` with a precision over 15, or with none |
 
 No check finds a different value in such a column. If the values matter, compare them
 another way.

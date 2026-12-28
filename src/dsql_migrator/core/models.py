@@ -318,7 +318,7 @@ class ColumnDef(BaseModel):
         default=None,
         description=(
             "The APPLIED DSQL target type for this column (converter vocabulary, e.g. "
-            "'boolean' / 'smallint' / 'numeric' / 'timestamptz'), when known. Set only by "
+            "'boolean' / 'smallint' / 'numeric(12,2)' / 'timestamptz'), when known. Set only by "
             "Validation so its per-cell CHECKSUM renders each side by how the value was "
             "actually STORED on the target -- honoring a Schema-Conversion target-type "
             "remap (e.g. TINYINT(1) kept as smallint) instead of re-deriving the kind from "
@@ -2339,8 +2339,9 @@ class TableValidationResult(BaseModel):
     matched: bool
     # Columns OMITTED from the CHECKSUM because no byte-identical cross-engine text form
     # exists: JSON always, plus FLOAT/DOUBLE for a MySQL source only (a PostgreSQL
-    # source's floats are compared -- one to_jsonb expression renders both ends; see
-    # validation_sql._checksum_omits_column, the single definition of this set).
+    # source's floats are compared -- one to_jsonb expression renders both ends), and a few
+    # columns whose target type was edited (see validation_sql._checksum_omits_column, the
+    # single definition of this set).
     # A difference confined to such a NON-KEY column is
     # NOT detected by any mode (row count is invariant under an in-place edit; reconcile
     # compares PK presence, not values), so a CHECKSUM match means "every column EXCEPT

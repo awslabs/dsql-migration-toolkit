@@ -119,7 +119,9 @@ value-compared**에 보여 줍니다.
 | 소스 | 빠지는 타입 |
 |---|---|
 | MySQL | `FLOAT`, `DOUBLE`, `JSON` |
+| MySQL, 타깃 타입을 바꾼 경우 | `jsonb`로 바꾼 텍스트 컬럼 |
 | PostgreSQL | `json` (`jsonb`와 부동소수점 타입은 비교합니다) |
+| PostgreSQL, 타깃 타입을 바꾼 경우 | 정밀도가 6보다 큰 `numeric`으로 바꾼 `real` 컬럼. 정밀도가 15보다 크거나 정밀도가 없는 `numeric`으로 바꾼 `double precision` 컬럼 |
 
 이런 컬럼의 값이 다르더라도 어떤 검사로도 찾아낼 수 없습니다. 값이 중요하다면 다른 방법으로 비교하세요.
 

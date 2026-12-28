@@ -239,7 +239,7 @@ class ValidationInputs:
     # verdict -- the rows really are missing -- it only explains the shortfall.
     quarantined_by_table: dict[str, int] = field(default_factory=dict)
     # Applied DSQL target types per table ({table: {column: target_type}}) in the
-    # converter's postgres vocabulary (parse_target_column_types of the APPLIED DDL).
+    # converter's postgres vocabulary (checksum_target_types of the APPLIED DDL).
     # Set from the Schema-Conversion result so the CHECKSUM renders each column by how
     # it was actually STORED -- honoring a target-type remap (e.g. TINYINT(1) kept as
     # smallint). Empty (default) uses the source-derived default mapping. run_validation
@@ -378,7 +378,7 @@ def _apply_target_types(
     """Stamp each column's APPLIED DSQL target type onto the TableDef (model copies).
 
     ``target_types`` maps table -> {column: applied_target_type} (converter postgres
-    vocabulary, from parse_target_column_types of the applied DDL). The Validator's
+    vocabulary, from checksum_target_types of the applied DDL). The Validator's
     CHECKSUM render prefers ``column.target_type``, so a Schema-Conversion target-type
     remap (e.g. TINYINT(1) kept as smallint) is compared by how the value was STORED
     instead of the default source-derived mapping -- which would else false-mismatch
@@ -3313,12 +3313,12 @@ def build_validation_screen(
         if conv_state is None:
             return {}
         try:
-            from dsql_migrator.core.converter import parse_target_column_types
+            from dsql_migrator.core.validation_sql import checksum_target_types
 
             _conversion, applied = session_applied_conversions(session, inv, conv_state)
             out: dict[str, dict[str, str]] = {}
             for name, conversion in applied.items():
-                types = parse_target_column_types(conversion.target_ddl)
+                types = checksum_target_types(conversion.target_ddl)
                 if types:
                     out[name] = types
             return out
