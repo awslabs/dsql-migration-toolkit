@@ -24,6 +24,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -215,6 +216,17 @@ def _state_bucket_refusals() -> tuple[str | None, str | None]:
         return value if isinstance(value, str) and value else None
 
     return _refusal(getattr(JOB_MANAGER, "store", None)), _refusal(SESSION_STATE_STORE)
+
+
+def _flush_state_stores(timeout: float) -> None:
+    """At exit: wait, for at most ``timeout`` seconds in all, until the S3 stores have written
+    the job and the session state handed to their writers (both write meanwhile). A store in
+    SQLite has nothing to flush."""
+    deadline = time.monotonic() + timeout
+    for store in (JOB_MANAGER.store, SESSION_STATE_STORE):
+        flush = getattr(store, "flush", None)
+        if flush is not None:
+            flush(max(0.0, deadline - time.monotonic()))
 
 
 async def build_when_connected(client: object, build: Callable[[], None]) -> bool:
@@ -1657,6 +1669,8 @@ def main() -> None:
                 config.job_state_bucket,
                 region=config.aws_region,
                 aws_profile=config.aws_profile,
+                # Jobs are saved under the lock of every status read: the PUT runs beside it.
+                background=True,
             )
         )
     else:
@@ -1690,14 +1704,16 @@ def main() -> None:
             # waited for the PUT, on it); the last ones are flushed at exit.
             background=True,
         )
+    else:
+        SESSION_STATE_STORE = SqliteSessionStateStore(config.session_state_path)
+    if config.job_state_bucket or config.session_state_bucket:
         import atexit
 
         # On NiceGUI's shutdown (uvicorn's lifespan, before a signal is re-raised -- so
-        # also when the process is not PID 1), and at exit as the backstop.
-        app.on_shutdown(lambda: SESSION_STATE_STORE.flush(10.0))
-        atexit.register(SESSION_STATE_STORE.flush, 10.0)
-    else:
-        SESSION_STATE_STORE = SqliteSessionStateStore(config.session_state_path)
+        # also when the process is not PID 1), and at exit as the backstop. Together within
+        # the 30 s that ECS gives a task to stop.
+        app.on_shutdown(lambda: _flush_state_stores(10.0))
+        atexit.register(_flush_state_stores, 10.0)
     SESSION_STATE_STORE.prune(_KEEP_SESSIONS)
     # The overlay ledger lives beside the session state (its own S3 prefix / SQLite
     # table, outside both stores' prunes). No I/O until a run reads it.

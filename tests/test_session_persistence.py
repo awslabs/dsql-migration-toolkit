@@ -376,7 +376,7 @@ def test_a_background_s3_store_uploads_off_the_caller_and_coalesces() -> None:
     store.save(SessionSnapshot(session_id="s1", generated_node_ids=["table:a"]))
     # The first PUT is in flight (held by the gate) before the next saves queue.
     for _ in range(500):
-        if store._unwritten("s1") is not None and store._inflight is not None:  # noqa: SLF001
+        if store._writer._inflight is not None:  # noqa: SLF001
             break
         time.sleep(0.002)
     for name in ("table:b", "table:c", "table:d"):

@@ -32,7 +32,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional, Protocol
+from typing import NamedTuple, Optional, Protocol
 
 from pydantic import ValidationError
 
@@ -46,6 +46,7 @@ from dsql_migrator.core.s3_ownership import (
     session_caller_account,
 )
 from dsql_migrator.core.s3_provision import state_bucket
+from dsql_migrator.core.state_writer import StateWriter
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,10 +60,15 @@ class PersistedJob:
 
 
 class JobStore(Protocol):
-    """Durable store for :class:`MigrationJob` snapshots (resumability)."""
+    """Durable store for :class:`MigrationJob` snapshots (resumability).
+
+    A store that writes in the background also has ``wait_saved(job_id)`` and
+    ``flush(timeout)`` (:class:`S3JobStore`).
+    """
 
     def save(self, job: MigrationJob, error: Optional[str]) -> None:
-        """Persist (upsert) ``job`` and its optional failure message."""
+        """Persist (upsert) ``job`` and its optional failure message. Called under the
+        JobManager's lock, so it must not wait for the network."""
 
     def load_all(self) -> list[PersistedJob]:
         """Return every persisted job snapshot (oldest update first)."""
@@ -230,6 +236,14 @@ class SqliteJobStore:
             self._conn.close()
 
 
+class _Snapshot(NamedTuple):
+    """One save of a job: its JSON, its (already-redacted) failure message and its status."""
+
+    job: str
+    error: Optional[str]
+    status: str
+
+
 class S3JobStore:
     """An S3-backed :class:`JobStore`: one JSON object per job under ``jobs/``.
 
@@ -250,12 +264,21 @@ class S3JobStore:
     *signature* (``job.status`` + each chunk's status) changes, and pure-progress
     updates between transitions are throttled to at most one PUT per
     ``min_write_interval_seconds``. This bounds PUTs to ~the number of status
-    transitions regardless of row count.
+    transitions regardless of row count. A changed watermark (CDC's start point) is part
+    of the signature too.
+
+    ``background``: :meth:`save` only takes the snapshot and hands it to one writer thread
+    (:class:`~dsql_migrator.core.state_writer.StateWriter`, as the session store does). The
+    JobManager saves under the lock that every status read takes, on the UI's event loop
+    too, so a slow PUT froze every page. Only a job's newest snapshot is written, and one
+    that S3 did not take is tried again. :meth:`wait_saved` waits for a state that a restart
+    needs; :meth:`load_all`, :meth:`delete` and :meth:`prune_terminal` wait for the writer.
 
     Best-effort by design: any S3 / permission error is logged and never raised, so
     a persistence failure degrades resume without breaking the live migration UI.
-    Concurrency: boto3 clients are thread-safe; the coalescing bookkeeping and the
-    lazy client build / one-time bucket ensure are guarded by ``_lock``.
+    Concurrency: boto3 clients are thread-safe; the one-time bucket ensure is guarded by
+    ``_lock``, which is held during its S3 calls, and the coalescing bookkeeping by
+    ``_save_lock``, which is not, so a save never waits for the bucket check.
 
     **Bucket ownership (fail closed).** The bucket's name is derived (the app template sets
     it to the managed plugin bucket's), so another account can own a bucket by that name.
@@ -274,6 +297,9 @@ class S3JobStore:
     #: operator named says to change).
     SETTING = "DSQL_MIGRATOR_JOB_STATE_BUCKET"
 
+    #: How long :meth:`wait_saved` waits for S3.
+    SAVE_WAIT_SECONDS = 20.0
+
     def __init__(
         self,
         bucket: str,
@@ -285,6 +311,7 @@ class S3JobStore:
         sts_client: object = None,
         min_write_interval_seconds: float = 5.0,
         clock=None,
+        background: bool = False,
     ) -> None:
         self._bucket = bucket
         self._region = region
@@ -305,24 +332,29 @@ class S3JobStore:
         self._ensured = False
         self._min_interval = float(min_write_interval_seconds)
         self._clock = clock or time.monotonic
-        # Coalescing bookkeeping (guarded by _lock): the last-persisted status
-        # signature and the monotonic time of the last PUT, per job id.
+        # Coalescing bookkeeping (guarded by _save_lock): the last-persisted (or handed to
+        # the writer) status signature and the monotonic time of that, per job id.
+        self._save_lock = threading.Lock()
         self._last_sig: dict[str, tuple] = {}
         self._last_put: dict[str, float] = {}
+        self._writer: Optional[StateWriter[_Snapshot]] = (
+            StateWriter(self._upload, name="job-snapshot-writer") if background else None
+        )
+        # Why the last upload failed, and the jobs whose wait_saved timed out and that are
+        # not saved since (both guarded by _save_lock).
+        self._last_error: Optional[str] = None
+        self._overdue: set[str] = set()
 
     # -- internals --------------------------------------------------------- #
     def _s3(self):
         """Return the boto3 S3 client, building it lazily (benign build race)."""
         client = self._client
         if client is None:
-            # Build through the shared session factory so this S3 client shares the
-            # one credential context (profile-or-default chain) as every other AWS
-            # client in the tool, instead of re-implementing that selection here.
-            from dsql_migrator.core.aws_session import build_session
+            # Built on the shared session factory, so this S3 client shares the one
+            # credential context (profile-or-default chain) of every AWS client in the tool.
+            from dsql_migrator.core.aws_session import build_state_s3_client
 
-            client = build_session(self._aws_profile).client(
-                "s3", region_name=self._region
-            )
+            client = build_state_s3_client(self._aws_profile, self._region)
             self._client = client
         return client
 
@@ -409,7 +441,8 @@ class S3JobStore:
 
     @staticmethod
     def _status_signature(job: MigrationJob) -> tuple:
-        """The state that matters for resume: job status + each chunk's status.
+        """The state that matters for resume: job status, each chunk's status and the
+        watermark (replaced, never changed in place, so an unchanged one compares at once).
 
         Excludes ``rows_loaded`` and timestamps so a pure-progress update does not
         change the signature (and so is subject to throttling), while any status
@@ -418,49 +451,121 @@ class S3JobStore:
         return (
             str(job.status),
             tuple((c.chunk_id, str(c.status)) for c in job.chunks),
+            job.watermark,
         )
 
     # -- JobStore protocol ------------------------------------------------- #
     def save(self, job: MigrationJob, error: Optional[str]) -> None:
         try:
             sig = self._status_signature(job)
-            with self._lock:
+            with self._save_lock:
                 changed = self._last_sig.get(job.job_id) != sig
                 last = self._last_put.get(job.job_id)
                 now = self._clock()
                 due = last is None or (now - last) >= self._min_interval
                 if not changed and not due:
                     return  # only progress changed and still inside the throttle window
-            # Store the job JSON plus its (already-redacted) error in one object;
-            # status is duplicated into object metadata so prune reads it via a
-            # cheap head_object without downloading + parsing every snapshot.
-            body = json.dumps({"job": job.model_dump_json(), "error": error})
-            with self._lock:
-                self._ensure_bucket()
-            self._ops().put(
-                self._key(job.job_id),
-                body.encode("utf-8"),
-                ContentType="application/json",
-                Metadata={"status": str(job.status)},
-            )
-            # Only mark persisted AFTER a successful PUT, so a failed write is retried
-            # on the next save (the signature stays "changed" / the window stays due).
-            with self._lock:
+            snapshot = _Snapshot(job.model_dump_json(), error, str(job.status))
+            if self._writer is not None:
+                self._writer.put(job.job_id, snapshot)
+            elif not self._upload(job.job_id, snapshot):
+                return  # the next save tries again (the signature stays "changed")
+            with self._save_lock:
                 self._last_sig[job.job_id] = sig
                 self._last_put[job.job_id] = self._clock()
         except Exception as exc:  # noqa: BLE001 - best-effort; must never break the UI
-            if not self._log_refusal(
-                f"Could not persist job {job.job_id} to s3://{self._bucket_name()}", exc
-            ):
-                _LOGGER.warning(
-                    "Could not persist job %s to s3://%s (resume may not work after a "
-                    "restart)",
-                    job.job_id,
-                    self._bucket_name(),
-                    exc_info=True,
-                )
+            self._log_unsaved(job.job_id, exc)
+
+    def _upload(self, job_id: str, snapshot: _Snapshot) -> bool:
+        """PUT ``snapshot``; ``False`` when S3 did not take it (logged, never raised)."""
+        try:
+            # Store the job JSON plus its (already-redacted) error in one object;
+            # status is duplicated into object metadata so prune reads it via a
+            # cheap head_object without downloading + parsing every snapshot.
+            body = json.dumps({"job": snapshot.job, "error": snapshot.error})
+            with self._lock:
+                self._ensure_bucket()
+            self._ops().put(
+                self._key(job_id),
+                body.encode("utf-8"),
+                ContentType="application/json",
+                Metadata={"status": snapshot.status},
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort; must never break the UI
+            with self._save_lock:
+                self._last_error = f"{type(exc).__name__}: {exc}".splitlines()[0]
+            self._log_unsaved(job_id, exc)
+            return False
+        with self._save_lock:
+            self._last_error = None
+            recovered = self._overdue == {job_id}
+            self._overdue.discard(job_id)
+        if recovered:
+            log_activity(
+                ActivityCategory.SYSTEM,
+                "Job state is saved",
+                status=ActivityStatus.SUCCESS,
+                detail="Amazon S3 took the state it had not taken before, so a restart of the "
+                "app keeps it.",
+            )
+        return True
+
+    def _log_unsaved(self, job_id: str, exc: BaseException) -> None:
+        if not self._log_refusal(
+            f"Could not persist job {job_id} to s3://{self._bucket_name()}", exc
+        ):
+            _LOGGER.warning(
+                "Could not persist job %s to s3://%s (resume may not work after a "
+                "restart)",
+                job_id,
+                self._bucket_name(),
+                exc_info=exc,
+            )
+
+    def flush(self, timeout: Optional[float] = None) -> bool:
+        """Wait until every snapshot saved before this call is uploaded; ``False`` on timeout,
+        logged with the jobs still unwritten (at exit they are lost)."""
+        unwritten = self._writer.wait(timeout) if self._writer is not None else []
+        if unwritten:
+            _LOGGER.warning(
+                "Job snapshots not uploaded to s3://%s within %ss: %s",
+                self._bucket_name(), timeout, ", ".join(unwritten),
+            )
+        return not unwritten
+
+    def wait_saved(self, job_id: str) -> None:
+        """Wait, for at most :attr:`SAVE_WAIT_SECONDS`, until what was saved of ``job_id`` is
+        in S3: for a state that a restart needs (the start point, how the job ended). Not for
+        the event loop, or under a lock.
+
+        When S3 does not take it in that time, the activity log says so, once until it does.
+        The writer goes on trying. A refused bucket is in the activity log already."""
+        if self._writer is None or not self._writer.wait(self.SAVE_WAIT_SECONDS, job_id):
+            return
+        if self.bucket_refusal is not None:
+            return
+        with self._save_lock:
+            first = not self._overdue
+            self._overdue.add(job_id)
+            cause = (
+                f"The save to Amazon S3 failed ({self._last_error})"
+                if self._last_error
+                else "Amazon S3 does not answer"
+            )
+        if first:
+            log_activity(
+                ActivityCategory.SYSTEM,
+                "Job state is not saved yet",
+                status=ActivityStatus.WARNING,
+                detail=f"{cause}. The migration goes on, and the tool keeps trying to save the "
+                "state. Do not restart or update the app until this log shows \"Job state is "
+                "saved\": the app could lose the CDC start point or the result of the job. "
+                "Check the app's network path to Amazon S3 and its permissions on bucket "
+                f"{self._bucket_name()}.",
+            )
 
     def load_all(self) -> list[PersistedJob]:
+        self.flush(timeout=30)
         out: list[PersistedJob] = []
         epoch = datetime.min.replace(tzinfo=timezone.utc)
         try:
@@ -492,6 +597,8 @@ class S3JobStore:
         return out
 
     def delete(self, job_id: str) -> None:
+        if self._writer is not None:
+            self._writer.discard(job_id, timeout=30)
         try:
             self._ops().delete(self._key(job_id))
         except Exception as exc:  # noqa: BLE001 - best-effort
@@ -504,11 +611,13 @@ class S3JobStore:
                     self._bucket_name(),
                     exc_info=True,
                 )
-        with self._lock:
+        with self._save_lock:
             self._last_sig.pop(job_id, None)
             self._last_put.pop(job_id, None)
 
     def prune_terminal(self, keep_most_recent: int) -> list[str]:
+        if not self.flush(timeout=30):
+            return []  # the listing would not see what was saved: the next start prunes
         epoch = datetime.min.replace(tzinfo=timezone.utc)
         try:
             with self._lock:
@@ -534,7 +643,7 @@ class S3JobStore:
             deleted: list[str] = []
             for job_id, key, _ in done[keep:]:
                 ops.delete(key)
-                with self._lock:
+                with self._save_lock:
                     self._last_sig.pop(job_id, None)
                     self._last_put.pop(job_id, None)
                 deleted.append(job_id)

@@ -325,6 +325,14 @@ class JobManager:
         if self._store is not None and record.durable:
             self._store.save(record.job, record.error)
 
+    def _wait_saved(self, job_id: str) -> None:
+        """Wait (bounded) until a store that writes in the background has written the job: a
+        restart needs its start point and how it ended. Must NOT hold the lock, and only a
+        worker or the watchdog calls it, never the event loop."""
+        wait_saved = getattr(self._store, "wait_saved", None)
+        if wait_saved is not None:
+            wait_saved(job_id)
+
     def prune_terminal(self, keep_most_recent: int) -> int:
         """Bound growth by keeping only the newest ``keep_most_recent`` DONE jobs.
 
@@ -440,16 +448,22 @@ class JobManager:
         """Apply ``mutator`` to the live job under the lock (used by handles).
 
         Prefer :meth:`JobHandle.update` from within a worker. Raises
-        :class:`JobNotFoundError` for an unknown ``job_id``.
+        :class:`JobNotFoundError` for an unknown ``job_id``. An update that records the
+        watermark (CDC's start point) returns once the store has it, or its wait ends: no
+        row is loaded before.
         """
         with self._lock:
             record = self._require(job_id)
+            start_point = record.job.watermark
             mutator(record.job)
             # Any progress update (chunk completion, row-count flush) refreshes
             # the watchdog's liveness clock, so a slow-but-progressing job is
             # never reaped -- only one that has gone silent for the whole window.
             record.last_progress_at = self._clock()
             self._persist_locked(record)
+            new_start_point = record.job.watermark is not start_point
+        if new_start_point:
+            self._wait_saved(job_id)
 
     def request_cancel(self, job_id: str) -> bool:
         """Request a cooperative stop of the job's running work.
@@ -565,6 +579,8 @@ class JobManager:
                 listener(job_id, unfinished, total, self._stall_timeout)
             except Exception:  # noqa: BLE001 - reporting must not break the reap
                 pass
+        for job_id in reaped:
+            self._wait_saved(job_id)
         return reaped
 
     def set_stall_listener(self, listener: "Optional[StallListener]") -> None:
@@ -600,6 +616,7 @@ class JobManager:
                 self._mark_cancelled(job_id)
             else:
                 self._mark_done(job_id)
+        self._wait_saved(job_id)
 
     def _set_status(
         self, job_id: str, status: str
