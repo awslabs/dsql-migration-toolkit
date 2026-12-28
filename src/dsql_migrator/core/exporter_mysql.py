@@ -171,10 +171,12 @@ def boolean_value(column_name: str, value: object) -> bool:
     return number == 1
 
 
-# Target kinds a MySQL TIME duration is written to as text (see ValueConverter).
-_DURATION_TARGET_KINDS = frozenset(
-    {"interval", "text", "varchar", "character varying", "char", "character", "bpchar"}
+_CHARACTER_TARGET_KINDS = frozenset(
+    {"text", "varchar", "character varying", "char", "character", "bpchar"}
 )
+
+# Target kinds a MySQL TIME duration is written to as text (see ValueConverter).
+_DURATION_TARGET_KINDS = _CHARACTER_TARGET_KINDS | {"interval"}
 
 
 def duration_text(value: timedelta) -> str:

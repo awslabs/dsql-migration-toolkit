@@ -2271,6 +2271,26 @@ def test_integer_pk_column_rejects_non_integer_and_composite() -> None:
     assert integer_pk_column(composite) is None
 
 
+@pytest.mark.parametrize(
+    ("target_type", "expected"),
+    [
+        ("text", None), ("varchar", None), ("varchar(20)", None), ("character varying(20)", None),
+        ("char", None), ("character(20)", None), ("bpchar", None),
+        ("bigint", "id"), ("int", "id"), ("decimal", "id"), ("numeric(20,0)", "id"),
+        ("boolean", "id"), (None, "id"),
+    ],
+)
+def test_integer_pk_column_rejects_a_key_held_as_text(target_type, expected) -> None:
+    from dsql_migrator.core.validator import integer_pk_column
+
+    table = TableDef(
+        name="t",
+        columns=[ColumnDef(name="id", mysql_type="int", target_type=target_type)],
+        primary_key=["id"],
+    )
+    assert integer_pk_column(table) == expected
+
+
 # ---------------------------------------------------------------------------
 # Reconciliation wired through Validator.validate (streaming, multi-page)
 # ---------------------------------------------------------------------------
@@ -2382,6 +2402,29 @@ def test_reconcile_skipped_for_non_integer_pk_falls_back_to_count() -> None:
     assert report.items[0].matched is True
     assert not any("AS PK" in s.upper() and "LIMIT :PAGE" in s.upper()
                    for s in source.executed)
+
+
+@pytest.mark.parametrize("target_type", ["text", "bigint"])
+def test_an_integer_key_changed_to_text_is_not_reconciled(target_type) -> None:
+    """Aurora DSQL returns a text key as 1, 10, 11, ..., 2, and the merge needs both sides in
+    number order: every row was there, yet 2 to 9 were reported missing AND extra."""
+    keys = list(range(1, 31))
+    source = _FakeSourceConnection(counts={"orders": 30}, pk_sets={"orders": keys})
+    target = _FakeTargetConnection(counts={"orders": 30}, pk_sets={"orders": keys})
+    if target_type == "text":
+        target._pk_sets["orders"] = sorted(str(key) for key in keys)
+    table = _table("orders")
+    table.columns[0].target_type = target_type
+
+    report = _reconciling_validator(source, target, page_size=100).validate(
+        _SOURCE_CONFIG, _TARGET_CONFIG, [table], reconcile=True
+    )
+
+    item = report.items[0]
+    assert (item.source_row_count, item.target_row_count, item.matched) == (30, 30, True)
+    reconciled = target_type == "bigint"
+    assert item.reconcile_applicable is reconciled
+    assert (item.reconcile is not None) is reconciled
 
 
 def test_reconcile_off_issues_no_keyset_page() -> None:

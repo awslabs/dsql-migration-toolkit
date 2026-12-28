@@ -41,9 +41,9 @@ from dsql_migrator.core.converter import (
     map_mysql_type,
     mysql_enum_set_members,
 )
-# The target kinds a MySQL TIME duration lands in: the Full Load's own set (it writes the
-# duration there as text).
-from dsql_migrator.core.exporter_mysql import _DURATION_TARGET_KINDS
+# The character types, and the target kinds a MySQL TIME duration lands in: the Full Load's
+# own sets (it writes the duration there as text).
+from dsql_migrator.core.exporter_mysql import _CHARACTER_TARGET_KINDS, _DURATION_TARGET_KINDS
 from dsql_migrator.core.models import ColumnDef, ForeignKeyDef, SourceType, TableDef
 from dsql_migrator.core.mysql_zero_dates import (
     temporal_base,
@@ -1439,13 +1439,17 @@ def integer_pk_column(table: TableDef) -> Optional[str]:
 
     A PostgreSQL DOMAIN is judged by its base type (``base_type``, set only for a
     domain), as the Full Load reader's shard-key check is: a key on a domain over
-    bigint is an integer key, which both engines order numerically.
+    bigint is an integer key, which both engines order numerically. An integer key whose
+    target type was changed to text is not one: Aurora DSQL orders it as text (1, 10, 2),
+    and the merge would report rows that are there as missing and extra.
     """
     if len(table.primary_key) != 1:
         return None
     pk = table.primary_key[0]
     column = next((c for c in table.columns if c.name == pk), None)
     if column is None:
+        return None
+    if (column.target_type or "").split("(", 1)[0].strip().lower() in _CHARACTER_TARGET_KINDS:
         return None
     # Strip a display width ("int(11)" -> "int") and modifiers ("int unsigned"
     # -> "int") to the base type token.

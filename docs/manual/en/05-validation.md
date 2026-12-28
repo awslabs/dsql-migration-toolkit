@@ -126,7 +126,8 @@ another way.
 ### Tables that are not reconciled
 
 **Reconcile applies to single-column integer PKs** (a PostgreSQL domain over an integer type
-counts). A MySQL `TINYINT(1)` key counts too, although it is a boolean on Aurora DSQL.
+counts). A MySQL `TINYINT(1)` key counts too, although it is a boolean on Aurora DSQL. An integer
+key that you changed to `text`, `varchar` or `char` does not count.
 
 A table with a composite or non-integer key shows *n/a* under **Missing** and **Extra**. Its
 row count is still compared, and so is its checksum if you chose that mode.

@@ -99,7 +99,7 @@ Validation は、実行した時点で両側の行を数えます。行数は正
 
 ### 突き合わせの対象外のテーブル
 
-**Reconcile の対象は、単一の整数列の主キーです** (整数型の上に定義した PostgreSQL のドメインも含みます)。MySQL の `TINYINT(1)` のキーは、Aurora DSQL では boolean になりますが、これも対象です。
+**Reconcile の対象は、単一の整数列の主キーです** (整数型の上に定義した PostgreSQL のドメインも含みます)。MySQL の `TINYINT(1)` のキーは、Aurora DSQL では boolean になりますが、これも対象です。`text`、`varchar`、`char` に変更した整数のキーは対象外です。
 
 複合キーや整数以外のキーを持つテーブルでは、**Missing** と **Extra** に *n/a* と表示されます。この場合も行数は比較します。チェックサムのモードを選んでいれば、チェックサムも比較します。
 
