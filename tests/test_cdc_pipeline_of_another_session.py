@@ -1003,6 +1003,12 @@ def test_an_unreadable_account_adds_one_line_to_the_replace_dialog(monkeypatch, 
     assert {"Confirm REPLACE", "Replace"} & {b.text for b in s.ui.buttons}
 
 
+@pytest.mark.parametrize("mtype", list(MigrationType))
+def test_the_object_cards_are_told_when_the_type_is_cdc_only(monkeypatch, mtype) -> None:
+    s = _replace(monkeypatch, mtype=mtype)
+    assert s.browser["cdc_only"] is (mtype is MigrationType.CDC_ONLY)
+
+
 def test_a_view_only_replace_reads_no_stack(monkeypatch) -> None:
     s = _replace(monkeypatch, _stack(cluster="c", tables=ORDERS_AND_ITEMS))
     s.conv_state.generated_node_ids = [f"{sc.VIEW_PREFIX}{replace_screen._VIEW}"]

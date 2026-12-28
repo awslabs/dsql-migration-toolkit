@@ -359,6 +359,22 @@ def test_nothing_is_refused_when_the_foreign_keys_are_off() -> None:
     assert "refuses a foreign key" not in body
 
 
+def test_with_cdc_only_the_card_never_says_to_replace_a_loaded_table() -> None:
+    # FAILS WITHOUT THE FIX: "with Replace if they are already on Aurora DSQL" emptied tables
+    # that no step of a CDC only migration loads again.
+    state = SchemaConversionState()
+    _edited_orders(state)
+    _choose(state, IDENTITY)
+    assert "with Replace if they are already on Aurora DSQL" in _render(state, USERS).body()
+    ui = _render(state, USERS, cdc_only=True)
+    advice = [t for t in ui.texts if "bigint" in t and "Replace" in t]
+    assert len(advice) == 2  # the columns made bigint, and the one in the edited DDL
+    for text in advice:
+        assert "do not use Replace for a table that is already on Aurora DSQL" in text
+        assert "Switch the migration type to Full load + CDC" in text
+        assert "with Replace if" not in text and "does not start" not in text
+
+
 def _earlier_version(state) -> None:
     """The state an earlier version left: the identity stored for app.users, whose own
     parent_id it kept as numeric, and nothing for the tables that reference the key."""
@@ -536,13 +552,15 @@ def _page(monkeypatch) -> None:
     monkeypatch.setattr(nicegui, "context", SimpleNamespace(client=nullcontext()))
 
 
-def _render(state, table, tables=SCHEMA, refresh=lambda: None, source_type=MYSQL) -> _DialogUi:
+def _render(
+    state, table, tables=SCHEMA, refresh=lambda: None, source_type=MYSQL, **kwargs
+) -> _DialogUi:
     ui = _DialogUi()
     references = IdentityReferences(tables, state.get_edited_target_ddl, source_type=source_type)
     _render_pk_strategy_picker(
         ui, table, state, refresh, source_type=source_type, tables=tables,
         conversion=_convert(tables, source_type), references=references,
-        identity_columns=references.following().get(table.name, ()),
+        identity_columns=references.following().get(table.name, ()), **kwargs,
     )
     return ui
 

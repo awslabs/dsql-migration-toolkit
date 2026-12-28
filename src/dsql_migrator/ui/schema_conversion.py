@@ -1900,7 +1900,7 @@ def build_schema_conversion_screen(
         writers_route,
         writers_text,
     )
-    from dsql_migrator.ui.data_migration._models import session_source_type
+    from dsql_migrator.ui.data_migration._models import MigrationType, session_source_type
 
     def _source_type() -> SourceType:
         """The session's CURRENT source engine, re-read on every call."""
@@ -3815,6 +3815,11 @@ def build_schema_conversion_screen(
                     target_inventory=target_inventory,
                     ai_candidates=ai_candidates,
                     on_apply_object=apply_object_confirmed,
+                    cdc_only=(
+                        data_migration_state is not None
+                        and getattr(data_migration_state(), "migration_type", None)
+                        is MigrationType.CDC_ONLY
+                    ),
                     on_export_report=export_conversion_report,
                     on_refresh_source=refresh_source,
                     on_refresh_target=refresh_target,
@@ -4467,6 +4472,8 @@ def _render_browser_and_preview(
     # to a DIFFERENT DSQL cluster than the one now connected, else None. Passed in rather
     # than derived here so this renderer stays free of session/eval-store coupling.
     stale_target: Optional[tuple] = None,
+    # The migration type is CDC only: nothing loads a table again after a Replace.
+    cdc_only: bool = False,
 ) -> None:
     """Render side-by-side source/target browsers and the selected DDL diff.
 
@@ -5056,6 +5063,7 @@ def _render_browser_and_preview(
                     conversion=conversion_result,
                     references=references,
                     identity_columns=following.get(source_table.name, ()),
+                    cdc_only=cdc_only,
                 )
             _render_preview(
                 ui,
@@ -5490,6 +5498,7 @@ def _render_pk_strategy_picker(
     conversion: Optional[SchemaConversionResult] = None,
     references: Optional[IdentityReferences] = None,
     identity_columns: "Collection[str]" = (),
+    cdc_only: bool = False,
 ) -> None:
     """Per-table primary-key strategy picker (Keep / Server-generated / Composite).
 
@@ -5848,6 +5857,7 @@ def _render_pk_strategy_picker(
             _render_following_columns(
                 ui, table, following_key, conv_state, conversion,
                 tables=tables, references=references, user_edited=_user_edited, align=_align,
+                cdc_only=cdc_only,
             )
         elif not candidates and not identity_ok:
             # No alternative strategy applies to this table, so only Keep is offered --
@@ -5908,6 +5918,14 @@ def _open_discard_edits_dialog(
         dialog.open()
 
 
+# As the foreign key type check of a CDC only migration says (core.prerequisites).
+_CDC_ONLY_NO_REPLACE = (
+    "With CDC only, do not use Replace for a table that is already on Aurora DSQL: Replace "
+    "deletes its rows, and CDC only has no Full Load step. Switch the migration type to Full "
+    "load + CDC and load the table with Drop & reload."
+)
+
+
 def _render_following_columns(
     ui: object,
     table: TableDef,
@@ -5919,12 +5937,14 @@ def _render_following_columns(
     references: IdentityReferences,
     user_edited: "Callable[[TableDef, Collection[str]], bool]",
     align: "Callable[[], Optional[Awaitable[None]]]",
+    cdc_only: bool = False,
 ) -> None:
     """Name the columns that reference ``table``'s identity key: the ones created as bigint
     with it, and the ones a table's DDL still gives a type Aurora DSQL refuses a foreign key
     from. Of these, ``align`` changes the tables that ``user_edited`` tells are not edited (a
     key chosen in an earlier version, or typed in the DDL); the others are the user's. With
-    the foreign keys off nothing is refused, and only the first are named."""
+    the foreign keys off nothing is refused, and only the first are named. ``cdc_only``: a
+    table that is already on the target is not replaced, because no load fills it again."""
     if not following:
         return
     wanted = {name for name, _column in following}
@@ -5954,8 +5974,12 @@ def _render_following_columns(
                     if conv_state.preserve_foreign_keys
                     else "they have the type of the key."
                 )
-                + " Apply these tables too, with Replace if they are already on Aurora DSQL. "
-                "Full Load refuses a row whose value is above 9223372036854775807, the bigint "
+                + " Apply these tables too"
+                + (
+                    f". {_CDC_ONLY_NO_REPLACE} " if cdc_only
+                    else ", with Replace if they are already on Aurora DSQL. "
+                )
+                + "Full Load refuses a row whose value is above 9223372036854775807, the bigint "
                 "maximum."
             ),
         )
@@ -5972,7 +5996,10 @@ def _render_following_columns(
         f"'{table.name}.{table.auto_increment_column}' is bigint, and Aurora DSQL refuses a "
         "foreign key to it from a column of another kind of type."
     )
-    until = "A load that includes both tables does not start until the types match."
+    until = (
+        _CDC_ONLY_NO_REPLACE if cdc_only
+        else "A load that includes both tables does not start until the types match."
+    )
     if not_edited:
         render_notice(
             ui,

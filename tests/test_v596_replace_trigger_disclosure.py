@@ -360,6 +360,7 @@ def _screen(
         ui=ui, client=client, reads=reads, runner=runner, session=session,
         conv_state=conv_state, applier=applier, jobs=jobs,
         apply_object=captured["on_apply_object"], retry_failed=captured.get("retry_failed"),
+        browser=captured,
     )
 
 
