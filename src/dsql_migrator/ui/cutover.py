@@ -3364,7 +3364,7 @@ def _render_cutover_section(
                  "the critical read/write paths."),
                 ("7", end_maintenance),
                 ("8", "Once you're confident, tear the CDC pipeline down: click "
-                 "Start over (top right) and choose \"Delete all CDC "
+                 "Start over (at the bottom of the sidebar) and choose \"Delete all CDC "
                  "infrastructure\". Do this LAST — it ends replication. It stops "
                  "MSK / MSK Connect / NAT cost AND clears the old stack, which a "
                  "future fresh Full Load or CDC needs removed before it can deploy. "

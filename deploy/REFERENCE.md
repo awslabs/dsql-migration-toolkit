@@ -650,7 +650,7 @@ account yet*, accept the agreement as above and verify again.
 >
 > 1. **cdc-stack first (if you ever deployed CDC)** — this is the costly one
 >    (Amazon MSK / MSK Connect / NAT). Remove it **while the app is still up**, from
->    the UI: **Start over (top right) → "Delete all CDC infrastructure"** (the app
+>    the UI: **Start over (at the bottom of the sidebar) → "Delete all CDC infrastructure"** (the app
 >    drives the `cdc-stack` deletion, ~15–25 min). If the app is already gone, follow
 >    [Remove the CDC infrastructure without the app](#remove-the-cdc-infrastructure-without-the-app)
 >    below: a `delete-stack` alone leaves the source secret and, on a PostgreSQL source, a

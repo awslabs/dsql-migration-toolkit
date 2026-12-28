@@ -753,6 +753,31 @@ def test_start_over_and_version_live_in_the_drawer_footer_not_the_header() -> No
     assert drawer_block.index("footer_extra()") < drawer_block.index(caption)
 
 
+def test_every_text_puts_start_over_at_the_bottom_of_the_sidebar() -> None:
+    # The app, the manual and the deployment guides sent the reader to the top right of the
+    # page, where only the AI controls are.
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    files = [
+        *(root / "src").rglob("*.py"),
+        *(root / "docs").rglob("*.md"),
+        *(root / "deploy").glob("*.md"),
+        *root.glob("README*.md"),
+    ]
+    elsewhere = re.compile(
+        r"Start over['*]*\s*[(（]?(?:at the top|top right|in the left menu|우측 상단|右上)"
+        r"|(?:오른쪽 위의|右上の)\s*\*\*Start over"
+    )
+    wrong = [
+        f"{path.relative_to(root)}: {match.group()}"
+        for path in files
+        for match in elsewhere.finditer(path.read_text(encoding="utf-8"))
+    ]
+    assert wrong == []
+
+
 def test_journey_header_shows_the_type_banner_only_on_data_migration() -> None:
     # The banner rides only on the Data Migration step (WorkflowStep.CDC), next to the
     # selector that owns the choice. It used to render on every step, but a single

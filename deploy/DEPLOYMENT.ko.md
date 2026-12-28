@@ -381,7 +381,7 @@ AI 어시스트는 내 AWS 자격증명으로 Amazon Bedrock에서만 동작합�
 
 남아서 과금되는 것이 없도록 이 순서로 제거하세요.
 
-1. **CDC 인프라**(배포했다면). 비용이 가장 큽니다. 앱이 떠 있는 동안 **Start over(우측 상단) → Delete all
+1. **CDC 인프라**(배포했다면). 비용이 가장 큽니다. 앱이 떠 있는 동안 **Start over(사이드바 맨 아래) → Delete all
    CDC infrastructure**로 삭제하세요(MySQL 소스는 15–25분, PostgreSQL은 2–5분). 앱이 이미
    없다면 [직접 제거하세요](REFERENCE.ko.md#앱-없이-cdc-인프라-제거하기).
 2. **앱 스택:**
@@ -563,7 +563,7 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 
 ### 5. Teardown
 
-CDC 인프라를 배포했다면 **호스트가 실행 중일 때** 먼저 삭제하세요: **Start over(우측 상단) → Delete all
+CDC 인프라를 배포했다면 **호스트가 실행 중일 때** 먼저 삭제하세요: **Start over(사이드바 맨 아래) → Delete all
 CDC infrastructure**. 그런 다음:
 
 ```bash

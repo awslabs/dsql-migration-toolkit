@@ -4241,12 +4241,13 @@ def _render_cdc_start_button(
                     # (G27) after a Full Load that is not this migration's first copy.
                     "It is drawn from the Full Load snapshot, which is what makes the "
                     "handoff gapless — streaming a different set means a fresh migration, "
-                    "via 'Start over' (top right)."
+                    "via 'Start over' (at the bottom of the sidebar)."
                     if full_load_ran
                     and not _resnapshots
                     and _gapless
                     else "It is drawn from the Full Load snapshot — streaming a different "
-                    "set means a fresh migration, via 'Start over' (top right)."
+                    "set means a fresh migration, via 'Start over' (at the bottom of "
+                    "the sidebar)."
                     if full_load_ran
                     else "To stream a different set, delete the CDC infrastructure below "
                     "and deploy it again for the tables you want."

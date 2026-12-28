@@ -95,9 +95,9 @@ from step 2 until the application runs on Aurora DSQL.
 7. **Point the application at the Aurora DSQL endpoint.** Test the most important reads and writes.
 8. **End the maintenance mode.** The application now runs on Aurora DSQL. Keep the source read-only.
 9. Choose **I've cut over to DSQL**.
-10. **Delete the CDC infrastructure last**, when you are confident. Choose **Start over** at the top
-    right, then **Delete all CDC infrastructure**. This ends replication and stops the MSK, MSK Connect
-    and NAT gateway charges. You also need it before a new migration can deploy CDC.
+10. **Delete the CDC infrastructure last**, when you are confident. Choose **Start over** at the
+    bottom of the sidebar, then **Delete all CDC infrastructure**. This ends replication and stops the
+    MSK, MSK Connect and NAT gateway charges. You also need it before a new migration can deploy CDC.
 
 ## 10.4 Prepare Aurora DSQL before you repoint
 

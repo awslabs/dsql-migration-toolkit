@@ -646,7 +646,7 @@ yet* で拒否された場合は、上記のとおり契約を承諾してから
 >
 > 1. **最初に cdc-stack（一度でも CDC をデプロイした場合）** — これはコストのかかるもの
 >    です（Amazon MSK / MSK Connect / NAT）。**アプリがまだ起動している間に** UI から
->    削除します: **Start over（右上） → 「Delete all CDC infrastructure」**（アプリが
+>    削除します: **Start over（サイドバーの一番下） → 「Delete all CDC infrastructure」**（アプリが
 >    `cdc-stack` の削除を実行、~15〜25 分）。アプリがすでにない場合は、下の
 >    [アプリなしで CDC インフラを削除する](#アプリなしで-cdc-インフラを削除する) に従ってください。
 >    `delete-stack` だけでは、ソースシークレットが残ります。PostgreSQL ソースでは、WAL を保持し続ける

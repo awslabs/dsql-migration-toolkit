@@ -134,8 +134,8 @@ FAILED_STACK_DELETE_ADVICE = (
 )
 OTHER_STACK_DELETE_ADVICE = (
     "That stack keeps billing meanwhile. If it is no longer needed, delete it from the "
-    "session that created it. Or use Start over (in the left menu) and choose to delete all "
-    "CDC infrastructure: that resets this session and deletes every cdc-stack it lists. Or "
+    "session that created it. Or use Start over (at the bottom of the sidebar) and choose to "
+    "delete all CDC infrastructure: that resets this session and deletes every cdc-stack it lists. Or "
     "delete it in the CloudFormation console and, if it reads a PostgreSQL source, drop its "
     "replication slot on that source yourself."
 )

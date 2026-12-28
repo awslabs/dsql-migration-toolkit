@@ -2567,8 +2567,8 @@ def destroy(
         raise DeployError(
             f"{exists} It bills by the hour, and the app that created it is what deletes it. If "
             "that is another app stack that is still migrating, wait until it is done. Then open "
-            "that app, go to Start over (top right) and choose Delete all CDC infrastructure; "
-            "then run this command again."
+            "that app, go to Start over (at the bottom of the sidebar) and choose Delete all CDC "
+            "infrastructure; then run this command again."
         )
     resources = [
         row

@@ -596,7 +596,7 @@ UI에서 AI를 켜고 **Verify AI access**를 실행하세요. 모델이 지금 
 > 소유하지 않는 S3 버킷 하나를 씁니다. 아무것도 — 비용도 — 남지 않도록 다음 순서로 제거하세요:
 >
 > 1. **cdc-stack 먼저 (CDC를 배포한 적이 있다면)** — 비용의 핵심입니다(Amazon MSK / MSK Connect /
->    NAT). **앱이 떠 있는 동안** UI에서 제거하세요: **Start over(우측 상단) → "Delete all CDC
+>    NAT). **앱이 떠 있는 동안** UI에서 제거하세요: **Start over(사이드바 맨 아래) → "Delete all CDC
 >    infrastructure"** (앱이 `cdc-stack` 삭제를 구동, ~15–25분). 앱이 이미 없으면 아래
 >    [앱 없이 CDC 인프라 제거하기](#앱-없이-cdc-인프라-제거하기)를 따르세요. `delete-stack`만 실행하면
 >    소스 시크릿이 남고, PostgreSQL 소스에는 WAL을 붙잡는 복제 슬롯도 남습니다.

@@ -398,7 +398,7 @@ permissions accepts the model's agreement once per account; then turn AI on in t
 Remove things in this order, so that nothing is left running and billing:
 
 1. **The CDC infrastructure**, if you deployed it. It costs the most. Delete it while the app is
-   still up: **Start over (top right) → Delete all CDC infrastructure** (15–25 minutes for a MySQL source, 2–5 for
+   still up: **Start over (at the bottom of the sidebar) → Delete all CDC infrastructure** (15–25 minutes for a MySQL source, 2–5 for
    PostgreSQL). If the app is already gone,
    [remove it by hand](REFERENCE.md#remove-the-cdc-infrastructure-without-the-app).
 2. **The app stack:**
@@ -592,7 +592,7 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 ### 5. Teardown
 
 Delete the CDC infrastructure first if you deployed it, **while the host is still running**:
-**Start over (top right) → Delete all CDC infrastructure**. Then:
+**Start over (at the bottom of the sidebar) → Delete all CDC infrastructure**. Then:
 
 ```bash
 uv run dsql-migration-toolkit destroy --stack-name dsql-migration-toolkit-ec2

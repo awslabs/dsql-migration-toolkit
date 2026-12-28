@@ -386,7 +386,7 @@ AI アシストは、ご自身の AWS 認証情報を使って Amazon Bedrock �
 
 残って課金され続けるものがないように、次の順序で削除します。
 
-1. **CDC インフラ** (デプロイした場合)。最もコストがかかります。アプリが動いている間に、**Start over (右上) →
+1. **CDC インフラ** (デプロイした場合)。最もコストがかかります。アプリが動いている間に、**Start over (サイドバーの一番下) →
    Delete all CDC infrastructure** で削除します
    (MySQL ソースは 15–25 分、PostgreSQL は 2–5 分)。アプリがすでにない場合は、
    [手動で削除してください](REFERENCE.ja.md#アプリなしで-cdc-インフラを削除する)。
@@ -574,7 +574,7 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 
 ### 5. Teardown
 
-CDC インフラをデプロイした場合は、**ホストが動いている間に**先に削除します: **Start over (右上) → Delete all
+CDC インフラをデプロイした場合は、**ホストが動いている間に**先に削除します: **Start over (サイドバーの一番下) → Delete all
 CDC infrastructure**。その後:
 
 ```bash

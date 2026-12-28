@@ -287,8 +287,8 @@ You can stop CDC and start it again, but you still pay while it is stopped. **St
 removes the two connectors. The MSK Serverless cluster stays and keeps billing, and so does
 a NAT gateway if the tool created one.
 
-To end the cost, delete the infrastructure after cut over: **Start over (top right)** →
-**Delete all CDC infrastructure**. For prices, see
+To end the cost, delete the infrastructure after cut over: **Start over** (at the bottom of the
+sidebar) → **Delete all CDC infrastructure**. For prices, see
 [Estimated cost](../../../deploy/DEPLOYMENT.md#estimated-cost). A Full Load alone creates
 none of this.
 
@@ -726,7 +726,7 @@ hand. If you only want to repeat the migration on the same deployment, see
 **To remove everything**
 
 1. **Delete the CDC infrastructure**, if you deployed it, while the app is still running.
-   Choose **Start over (top right)** → **Delete all CDC infrastructure**. This also deletes the
+   Choose **Start over** (at the bottom of the sidebar) → **Delete all CDC infrastructure**. This also deletes the
    CDC source secret and, on PostgreSQL, the replication slot and the publication.
 
    If it cannot drop the replication slot, it keeps that secret, because you need those
@@ -783,8 +783,9 @@ publication. Then continue with step 2 above.
 
 ### Restart the migration only
 
-Choose **Start over (top right)**. It clears the session: the connections, the plan and the
-progress. It deletes AWS resources only if you choose that in its dialog.
+Choose **Start over** at the bottom of the sidebar. In a narrow window, open the sidebar with the menu
+icon at the top left. Start over clears the session: the connections, the plan and the progress. It
+deletes AWS resources only if you choose that in its dialog.
 
 Start over also stops a running evaluation, Full Load or validation. A stopped Full Load
 finishes the batches it is writing. The rows already written stay in Aurora DSQL. A running
