@@ -59,14 +59,20 @@ def _at(minute: float) -> dt.datetime:
 
 class _Pipeline:
     """Per-minute datapoints. The source writes until ``freeze``; the sink applies until
-    ``stall`` (again from ``resume``); ``fail`` = (call, from, to) makes CloudWatch raise."""
+    ``stall`` (again from ``resume``); ``fail`` = (call, from, to) makes CloudWatch raise.
+    ``residual``: the source's datapoint of the freeze minute still shows its last writes.
+    ``source_late_s``: its datapoints are visible that much later than the sink's."""
 
-    def __init__(self, *, freeze=None, stall=None, resume=None, lag_s=0.4, fail=None):
+    def __init__(self, *, freeze=None, stall=None, resume=None, lag_s=0.4, fail=None,
+                 residual=False, source_late_s=0):
         self.freeze, self.stall, self.resume = freeze, stall, resume
         self.lag_s, self.fail = lag_s, fail
+        self.residual, self.source_late_s = residual, source_late_s
 
     def source(self, minute):
-        return 0.03 if self.freeze is not None and minute >= self.freeze else 50.0
+        if self.freeze is None or minute < self.freeze:
+            return 50.0
+        return 0.6 if self.residual and minute == self.freeze else 0.03
 
     def sink(self, minute):
         stopped = self.stall is not None and minute >= self.stall and (
@@ -96,7 +102,7 @@ class _CloudWatch:
     def get_metric_data(self, MetricDataQueries, StartTime, EndTime, ScanBy=""):  # noqa: N803
         self._maybe_fail("get_metric_data")
         first = (StartTime.timestamp() - BASE) / 60
-        last = int((EndTime.timestamp() - BASE) / 60 - 1)
+        last = (EndTime.timestamp() - BASE) / 60 - 1
         results = []
         for query in MetricDataQueries:
             metric = query["MetricStat"]["Metric"]
@@ -108,9 +114,10 @@ class _CloudWatch:
                 "RunningTaskCount": lambda _m: 1,
                 "ErroredTaskCount": lambda _m: 0,
             }.get(name)
+            late = self.pipe.source_late_s if name == "SourceRecordPollRate" else 0
             points = [
                 (_at(m), float(value(m)))
-                for m in range(last, -1, -1)
+                for m in range(int(last - late / 60), -1, -1)
                 if value is not None and m >= first and value(m) is not None
             ]
             if ScanBy == "TimestampAscending":
@@ -246,6 +253,11 @@ class _Run:
             self._next += 5
         return self
 
+    def away_until(self, minute):
+        """The page is closed: no poll until ``minute``."""
+        self._next = BASE + minute * 60
+        return self
+
     def refresh_counts(self, *, source_pk=1000, target_pk=1000):
         self.state.set_row_counts(
             source={TABLE: 1000}, target={TABLE: 1000},
@@ -357,11 +369,13 @@ def test_a_poll_that_reads_nothing_at_all_leaves_no_current_lag(watch) -> None:
 
 
 def test_a_stalled_sink_never_reads_level(watch) -> None:
-    run = watch(stall=5, lag_s=0.4).to(1).refresh_counts().to(6.5)
-    # Within the freshness window of its last, low reading...
+    run = watch(stall=5, lag_s=0.4).to(1).refresh_counts().to(7.5)
+    # Its last, low reading is no longer current...
     assert run.row()[0].startswith("no change applied for")
+    assert run.row()[1] == "refresh to check"
+    # ...then the stall is certain, with the line that stopped beside it.
+    run.to(9)
     assert run.row()[1] == "validate to check"
-    # ...and later, with the line that stopped beside the stall.
     run.to(12)
     assert run.row() == (
         "no change applied for 7 min (last one was under 1s late)", "validate to check"
@@ -424,6 +438,43 @@ def test_replacing_the_connectors_ends_the_stall_without_calling_it_a_recovery(
         run.state.set_cdc_deploy_job_id("deploy", kind=end)
     assert not _cdc_status.sink_not_applying(run.state)
     assert ("sink recovered", "SUCCESS") not in run.actions()
+
+
+@pytest.mark.parametrize("residual", [False, True])
+@pytest.mark.parametrize("late", [0, 20, 45, 60])
+def test_a_freeze_never_confirms_a_stall_on_a_healthy_stream(watch, late, residual) -> None:
+    """Both rates are 60-second datapoints, and the source's can be published later than the
+    sink's, so they diverge for up to two minutes when a healthy source stops writing. An open
+    stall waits for a sign of the sink, which a drained one never gives: it must not open."""
+    run = watch(freeze=5, source_late_s=late, residual=residual).to(12).refresh_counts()
+    assert run.actions() == []
+    assert not _cdc_status.sink_not_applying(run.state)
+    assert run.row()[1] == "consistent" and UNRESOLVED not in run.screen()
+
+
+def test_two_short_divergences_around_an_absence_are_not_one_stall(watch) -> None:
+    run = watch(freeze=5, source_late_s=45)
+    run.to(6.2)
+    assert run.state.cdc_activity.sink_stalled  # the freeze, seen once
+    pipe = run.state.cdc_controller._session._cloudwatch.pipe
+    pipe.source = lambda m: 0.03 if 5 <= m < 14 or m >= 16 else 50.0  # a second burst
+    run.away_until(17.2).to(17.4)
+    assert run.state.cdc_activity.sink_stalled
+    run.to(22)
+    assert run.actions() == []
+
+
+@pytest.mark.parametrize("resume, ends", [(10, True), (None, False)])
+def test_a_recovery_while_the_page_was_closed_ends_the_stall(watch, resume, ends) -> None:
+    """The changes the sink applied after the stall was last measured are the sign, although
+    the poll that finds the source quiet is later than all of them."""
+    run = watch(stall=5, resume=resume, freeze=14, lag_s=30).to(9.5)
+    assert run.state.cdc_activity.sink_stall_confirmed
+    run.away_until(17).to(18)
+    assert (UNRESOLVED in run.screen()) is not ends
+    assert run.actions()[1:] == [
+        ("sink recovered", "SUCCESS") if ends else ("sink stall unresolved", "WARNING")
+    ]
 
 
 # --- a CHECKSUM settles a stall that only went quiet ----------------------------------------------
