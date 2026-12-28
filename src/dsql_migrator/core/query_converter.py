@@ -6328,10 +6328,13 @@ class _PostgresQueryDialect(Postgres):
 
         def _parse_function_call(self, *args: Any, **kwargs: Any) -> Optional[exp.Expression]:
             """The call with its name as written in its meta (``_CALLED``), but for a CAST,
-            which is also what ``::`` is written as. A quoted name keeps its case, and its quotes."""
+            which is also what ``::`` is written as. A quoted name keeps its case and its quotes,
+            and its call its form: PostgreSQL itself writes ``"substring"(a, 1, 3)`` and
+            ``"position"(a, b)``, which is POSITION(b IN a)."""
             name = self._curr.text.upper() if self._curr else ""
             if self._curr and self._curr.token_type is TokenType.IDENTIFIER:
                 name = f'"{self._curr.text}"'
+                kwargs["anonymous"] = True
             node = super()._parse_function_call(*args, **kwargs)
             if node is not None and name != "CAST":
                 node.meta[_CALLED] = [*node.meta.get(_CALLED, ()), name]

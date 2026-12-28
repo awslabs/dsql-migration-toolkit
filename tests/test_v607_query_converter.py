@@ -245,6 +245,24 @@ def test_a_quoted_functions_name_keeps_its_case(
     assert '() is missing. "' in note.message
 
 
+@pytest.mark.parametrize(
+    ("call", "written"),
+    [
+        ('"substring"((name)::text, 1, 3)', '"substring"(CAST((name) AS TEXT), 1, 3)'),
+        # "position"(string, substring) has its arguments the other way round from POSITION(a IN b).
+        ("\"position\"(name, 'x'::text)", "\"position\"(name, CAST('x' AS TEXT))"),
+        ("\"overlay\"(name, 'a', 1, 2)", "\"overlay\"(name, 'a', 1, 2)"),
+        ("\"json_object\"('{a,1}'::text[])", "\"json_object\"(CAST('{a,1}' AS TEXT[]))"),
+        ("\"normalize\"(name, 'NFC')", "\"normalize\"(name, 'NFC')"),
+    ],
+)
+def test_a_call_postgresql_writes_with_a_quoted_name_is_kept(call: str, written: str) -> None:
+    # pg_dump, pg_get_indexdef() and pg_get_viewdef() quote a name that is also a keyword.
+    result = _pg(f"CREATE INDEX ix ON public.t USING btree ({call})")
+    assert result.converted_sql == f"CREATE INDEX ASYNC ix ON public.t({written})"
+    assert _codes(result) == _codes(_pg("CREATE INDEX ix ON public.t USING btree (lower(name))"))
+
+
 def test_a_part_lost_while_the_statement_is_written_again_is_flagged() -> None:
     # The SQL library writes the FROM 1 that a FOR alone means: a value the user did not write.
     result = _pg("SELECT id FROM t WHERE substring(a for 3) = 'abc' FOR SHARE")
