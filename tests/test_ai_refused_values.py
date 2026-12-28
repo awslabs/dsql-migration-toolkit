@@ -41,6 +41,10 @@ EMAIL = "jane.roe@example.com"
         ("can't parse date '20987-01-01'", "20987", "can't parse date"),
         ("date too large (after year 10K): '20987-01-01'", "20987", "after year 10K"),
         ('invalid byte sequence for encoding "UTF8": 0xe9 0x74', "0xe9", "UTF8"),
+        ('time zone "Jane/Secret" not recognized', "Secret", "not recognized"),
+        ('time zone "Jane/Sec', "Sec", "time zone"),
+        ('"7" is not a valid binary digit', "7", "is not a valid binary digit"),
+        ('"z" is not a valid hexadecimal digit', "z", "is not a valid hexadecimal digit"),
     ],
 )
 def test_the_value_goes_and_the_reason_stays(text: str, value: str, kept: str) -> None:

@@ -374,6 +374,13 @@ _ROW_VALUES_IN_ERRORS: tuple[tuple[re.Pattern, str], ...] = (
         re.compile(r'(?P<lead>value |: |^)"[^"]*(?:"(?= is out of range)|\Z)'),
         r'\g<lead>"..."',
     ),
+    # 22023, text in a timestamptz column: time zone "..." not recognized. 22P02, in a bit one:
+    # "z" is not a valid binary digit.
+    (
+        re.compile(r'(?P<lead>time zone )"[^"]*(?:"(?= not recognized)|\Z)'),
+        r'\g<lead>"..."',
+    ),
+    (re.compile(r'"[^"]*"(?= is not a valid (?:binary|hexadecimal) digit)'), '"..."'),
     (
         re.compile(r"(?P<lead>invalid byte sequence for encoding \S+: )(?:0x[0-9a-fA-F]{2}\s*)+"),
         r'\g<lead>"..."',
