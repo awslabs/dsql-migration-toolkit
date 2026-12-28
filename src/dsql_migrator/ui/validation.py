@@ -3461,7 +3461,9 @@ def build_validation_screen(
             return {}
         return quarantined_rows_by_table(job)
 
-    def _applied_target_types(inv: "SourceInventory") -> dict[str, dict[str, str]]:
+    def _applied_target_types(
+        tables: "Sequence[TableDef]", inventory: "SourceInventory"
+    ) -> dict[str, dict[str, str]]:
         """Per-table ``{column: applied DSQL target type}`` from the Schema-Conversion
         result, so the CHECKSUM renders each column by how it was actually STORED --
         honoring a target-type remap (e.g. TINYINT(1) kept as smallint) instead of the
@@ -3473,24 +3475,16 @@ def build_validation_screen(
         try:
             from dsql_migrator.core.validation_sql import checksum_target_types
 
-            # With the tables these reference: a column that references an identity key is
-            # bigint, which a conversion without that key's table does not see.
-            tables = {table.name: table for table in inv.tables}
-            everything = {t.name: t for t in (_inventory() or inv).tables}
-            pending = list(inv.tables)
-            while pending:
-                for fk in pending.pop().foreign_keys:
-                    parent = everything.get(fk.referenced_table)
-                    if parent is not None and parent.name not in tables:
-                        tables[parent.name] = parent
-                        pending.append(parent)
-            inv = inv.model_copy(update={"tables": list(tables.values())})
-            _conversion, applied = session_applied_conversions(session, inv, conv_state)
+            # The conversion of the WHOLE inventory, not of ``tables``: a column that
+            # references an identity key is bigint, which a conversion without that key's
+            # table does not see.
+            _conversion, applied = session_applied_conversions(session, inventory, conv_state)
             out: dict[str, dict[str, str]] = {}
-            for name, conversion in applied.items():
-                types = checksum_target_types(conversion.target_ddl)
+            for table in tables:
+                conversion = applied.get(table.name)
+                types = checksum_target_types(conversion.target_ddl) if conversion else None
                 if types:
-                    out[name] = types
+                    out[table.name] = types
             return out
         except Exception:  # noqa: BLE001 - never let target-type resolution break a run
             return {}
@@ -3510,6 +3504,29 @@ def build_validation_screen(
         return (
             {t: c for t, c in overlay.items() if t in wanted and c},
             {t: c for t, c in legacy.items() if t in wanted and c},
+        )
+
+    def _with_applied_schema(
+        inputs: ValidationInputs, inventory: "SourceInventory"
+    ) -> "tuple[ValidationInputs, dict[str, frozenset[str]], dict[str, frozenset[str]]]":
+        """``inputs`` with the column exclusions and the applied target types of its tables,
+        and the overlay / legacy proof candidates.
+
+        Call it on the job thread: it reads the applied conversion of the whole
+        ``inventory`` and parses each compared table's DDL, seconds for a large schema."""
+        split = _exclusion_split(inventory)
+        return (
+            dataclasses.replace(
+                inputs,
+                # Skip columns the migration excluded, so a column that was never written to
+                # the target can't cause a false checksum mismatch. The EFFECTIVE set (key
+                # columns dropped), the same one Full Load and CDC use. Empty for a migration
+                # that excluded nothing.
+                excluded_columns=split[0],
+                # Applied target types so a CHECKSUM honors a Schema-Conversion remap.
+                target_types=_applied_target_types(inputs.inventory.tables, inventory),
+            ),
+            *_proof_candidates(split, (t.name for t in inputs.inventory.tables)),
         )
 
     def _read_overlay_facts(names, columns) -> "Mapping[str, Any]":
@@ -3708,10 +3725,6 @@ def build_validation_screen(
         target_config = session.target_config
         assert source_config is not None  # guaranteed by has_source()
         assert target_config is not None  # guaranteed by has_target()
-        _split = _exclusion_split(scoped_inventory)
-        proof_overlay, proof_legacy = _proof_candidates(
-            _split, (t.name for t in scoped_tables)
-        )
         inputs = ValidationInputs(
             source_config=source_config,
             source_password=session.source_password,
@@ -3724,14 +3737,7 @@ def build_validation_screen(
             deep_only_on_count_mismatch=(
                 validation_state.deep_only_on_count_mismatch
             ),
-            # Skip columns the migration excluded, so a column that was never written to
-            # the target can't cause a false checksum mismatch. The EFFECTIVE set (key
-            # columns dropped), the same one Full Load and CDC use. Empty for a migration
-            # that excluded nothing.
-            excluded_columns=_split[0],
             quarantined_by_table=_migration_quarantined(),
-            # Applied target types so a CHECKSUM honors a Schema-Conversion remap.
-            target_types=_applied_target_types(scoped_inventory),
             null_proof_blocks_match=proof_blocks_match(migration_state),
         )
 
@@ -3811,7 +3817,7 @@ def build_validation_screen(
             _checksum_pass: list[str] = []
             _overrides: dict[str, datetime] = {}
             try:
-                live = _with_live_proof(inputs, proof_overlay, proof_legacy, handle)
+                live = _with_live_proof(*_with_applied_schema(inputs, inventory), handle)
                 result = run_validation(
                     live,
                     validator_factory=validator_factory,
@@ -4196,29 +4202,21 @@ def build_validation_screen(
         target_config = session.target_config
         assert source_config is not None  # guaranteed by the gate
         assert target_config is not None  # guaranteed by the gate
-        _split = _exclusion_split(inventory)
 
-        def _inputs_for(tables: list, mode: ValidationMode) -> tuple:
-            _inventory_part = inventory.model_copy(update={"tables": tables})
-            return (
-                ValidationInputs(
-                    source_config=source_config,
-                    source_password=session.source_password,
-                    target_config=target_config,
-                    inventory=_inventory_part,
-                    mode=mode,
-                    check_orphans=options.check_orphans,
-                    watermark=_migration_watermark(),
-                    reconcile=options.reconcile,
-                    # Always deep-check a re-check (see docstring).
-                    deep_only_on_count_mismatch=False,
-                    excluded_columns=_split[0],
-                    quarantined_by_table=_migration_quarantined(),
-                    # Applied target types so a CHECKSUM honors a Schema-Conversion remap.
-                    target_types=_applied_target_types(_inventory_part),
-                    null_proof_blocks_match=proof_blocks_match(migration_state),
-                ),
-                *_proof_candidates(_split, (t.name for t in tables)),
+        def _inputs_for(tables: list, mode: ValidationMode) -> ValidationInputs:
+            return ValidationInputs(
+                source_config=source_config,
+                source_password=session.source_password,
+                target_config=target_config,
+                inventory=inventory.model_copy(update={"tables": tables}),
+                mode=mode,
+                check_orphans=options.check_orphans,
+                watermark=_migration_watermark(),
+                reconcile=options.reconcile,
+                # Always deep-check a re-check (see docstring).
+                deep_only_on_count_mismatch=False,
+                quarantined_by_table=_migration_quarantined(),
+                null_proof_blocks_match=proof_blocks_match(migration_state),
             )
 
         runs = [_inputs_for(tables, mode) for tables, mode in _parts]
@@ -4231,9 +4229,10 @@ def build_validation_screen(
             orphans: list = []
             unchecked: list = []
             try:
-                for inputs, proof_overlay, proof_legacy in runs:
+                # Both parts first: an edit while the first is compared must not change the second.
+                for prepared in [_with_applied_schema(inputs, inventory) for inputs in runs]:
                     fresh = run_validation(
-                        _with_live_proof(inputs, proof_overlay, proof_legacy, handle),
+                        _with_live_proof(*prepared, handle),
                         validator_factory=validator_factory,
                         should_cancel=lambda: bool(getattr(handle, "cancelled", False)),
                         # The same liveness seam the full run passes. A re-check is

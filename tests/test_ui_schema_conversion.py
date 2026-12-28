@@ -5016,6 +5016,7 @@ def _render_schema_conversion_after_connecting(source_type):
     from dsql_migrator.core.assessor import AssessmentReport
     from dsql_migrator.core.models import SourceConnectionConfig, TargetInventory
     from dsql_migrator.core.job_manager import JobManager
+    from dsql_migrator.ui import conversion_memo
     from dsql_migrator.ui import schema_conversion as sc
     from dsql_migrator.ui.evaluation import EvaluationResult, EvaluationStore
     from dsql_migrator.ui.session import SessionStore
@@ -5051,6 +5052,7 @@ def _render_schema_conversion_after_connecting(source_type):
             return real_converter_cls(*args, **kwargs)
 
         sc.SchemaConverter = _spy  # type: ignore[assignment]
+        conversion_memo.SchemaConverter = _spy  # type: ignore[assignment]
 
         store = SessionStore()
         eval_store = EvaluationStore()
@@ -5093,6 +5095,7 @@ def _render_schema_conversion_after_connecting(source_type):
         content(lambda: None)
     finally:
         sc.SchemaConverter = real_converter_cls  # type: ignore[assignment]
+        conversion_memo.SchemaConverter = real_converter_cls  # type: ignore[assignment]
         if saved is None:
             sys.modules.pop("nicegui", None)
         else:
@@ -5146,6 +5149,7 @@ def _build_and_render_n_times(n, *, injected=None):
     from dsql_migrator.core.assessor import AssessmentReport
     from dsql_migrator.core.job_manager import JobManager
     from dsql_migrator.core.models import SourceConnectionConfig, TargetInventory
+    from dsql_migrator.ui import conversion_memo
     from dsql_migrator.ui import schema_conversion as sc
     from dsql_migrator.ui.evaluation import EvaluationResult, EvaluationStore
     from dsql_migrator.ui.session import SessionStore
@@ -5174,6 +5178,7 @@ def _build_and_render_n_times(n, *, injected=None):
             return real_converter_cls(*args, **kwargs)
 
         sc.SchemaConverter = _spy  # type: ignore[assignment]
+        conversion_memo.SchemaConverter = _spy  # type: ignore[assignment]
         store = SessionStore()
         eval_store = EvaluationStore()
         conv_store = sc.SchemaConversionStore()
@@ -5204,6 +5209,7 @@ def _build_and_render_n_times(n, *, injected=None):
             content(lambda: None)
     finally:
         sc.SchemaConverter = real_converter_cls  # type: ignore[assignment]
+        conversion_memo.SchemaConverter = real_converter_cls  # type: ignore[assignment]
         if saved is None:
             sys.modules.pop("nicegui", None)
         else:

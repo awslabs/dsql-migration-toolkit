@@ -5333,6 +5333,34 @@ def _foreign_key_warning(
     )
 
 
+def without_foreign_keys(
+    result: SchemaConversionResult, inventory: SourceInventory, source_type: SourceType
+) -> SchemaConversionResult:
+    """What ``inventory`` converts to with ``preserve_foreign_keys=False``, made from
+    ``result``, its conversion with them. The option changes only each table's foreign-key
+    DDL and note, and converting again takes seconds for a large schema."""
+    notes: dict[tuple[str, str], Optional[ConversionWarning]] = {}
+    for table in inventory.tables:
+        kept = _foreign_key_warning(table, is_postgres=source_type is SourceType.POSTGRES)
+        if kept is not None:
+            notes[table.name, kept.message] = _foreign_key_warning(table, preserve=False)
+
+    def _stripped(warnings: list[ConversionWarning]) -> list[ConversionWarning]:
+        return [notes.get((w.object_name, w.message)) or w for w in warnings]
+
+    return result.model_copy(
+        update={
+            "tables": [
+                table.model_copy(
+                    update={"foreign_key_ddls": [], "warnings": _stripped(table.warnings)}
+                )
+                for table in result.tables
+            ],
+            "warnings": _stripped(result.warnings),
+        }
+    )
+
+
 # Aurora DSQL limits + type sets the Evaluation rules also enforce, imported from the
 # assessor rather than restated, so the Evaluation rule and the matching conversion warning
 # can never disagree. Restating a literal in both places is exactly how the two screens
@@ -9417,6 +9445,7 @@ __all__ = [
     "ExecutionUnit",
     "SchemaConversionResult",
     "SchemaConverter",
+    "without_foreign_keys",
     "map_data_type",
     "map_mysql_type",
     "parse_target_column_constraints",

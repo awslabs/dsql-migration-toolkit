@@ -64,7 +64,6 @@ from dsql_migrator.core.converter import (
     ConversionWarning,
     PrimaryKeyStrategy,
     SchemaConversionResult,
-    SchemaConvertOptions,
     SchemaConverter,
     TableConversion,
     ViewConversion,
@@ -121,6 +120,7 @@ from dsql_migrator.core.activity_log import (
 )
 from dsql_migrator.core.target_introspector import TargetTrigger, target_triggers
 from dsql_migrator.ui.ai_assist import ai_is_usable
+from dsql_migrator.ui.conversion_memo import ConversionMemo, render_conversion_wait
 from dsql_migrator.ui.design import (
     CODE_HEADER_CLASSES,
     CODE_HEADER_LABEL_CLASSES,
@@ -1479,6 +1479,9 @@ class SchemaConversionState:
         # result and record the Replace that path sets for the apply as the current setting.
         # UI-thread only; never persisted.
         self.object_applies_in_progress: int = 0
+        # The conversion every screen of this session reads. Start over re-runs __init__,
+        # which drops it.
+        self.conversion_memo = ConversionMemo()
 
     @property
     def report_formats(self) -> tuple[str, ...]:
@@ -1904,20 +1907,6 @@ def build_schema_conversion_screen(
         """The session's CURRENT source engine, re-read on every call."""
         return session_source_type(session)
 
-    # Rebuilt only when the live engine actually changes, so a render does not construct a
-    # converter per call. An INJECTED converter (tests) always wins and is NEVER rebuilt --
-    # same contract as ``existence_checker_injected`` below.
-    _converter_cache: dict[str, object] = {}
-
-    def _schema_converter() -> SchemaConverter:
-        if converter is not None:
-            return converter
-        source_type = _source_type()
-        if _converter_cache.get("source_type") is not source_type:
-            _converter_cache["source_type"] = source_type
-            _converter_cache["converter"] = SchemaConverter(source_type=source_type)
-        return _converter_cache["converter"]  # type: ignore[return-value]
-
     # An INJECTED existence checker (tests) always wins and is never rebuilt. A DERIVED one
     # (built from the browsed target inventory) must be rebuilt when that snapshot changes --
     # a "Refresh target" replaces the inventory, and a checker bound once to the first
@@ -1939,38 +1928,22 @@ def build_schema_conversion_screen(
         result = eval_state.result
         return result.inventory if result is not None else None
 
-    _conversion_cache: dict[str, object] = {}
-
-    def _conversion(inventory: SourceInventory) -> SchemaConversionResult:
-        """Deterministic conversion of ``inventory``, memoized per inventory identity.
-
-        The conversion (sqlglot parse/transpile of every table + view) is deterministic for
-        a given source inventory, but ``content`` re-renders on every action -- including the
-        0.5s apply-progress poll -- and ``_all_apply_objects`` / ``_mark_schema_done_if_complete``
-        both call this each render. Recomputing the full-schema conversion every render does
-        not scale (thousands of tables). Cache it against the inventory object identity: a new
-        Evaluation yields a new inventory -> ``is not`` miss -> recompute, and only the current
-        inventory is ever held (one entry).
-        """
-        preserve_fk = conv_state.preserve_foreign_keys
-        # Keyed on the CONVERTER too, not just the inventory: the converter is rebuilt when
-        # the live source engine changes, and without this key the memo would keep serving
-        # the MySQL-dialect result it had already computed -- correct labels over wrong
-        # target DDL, which is the harder half of the bug to notice.
-        schema_converter = _schema_converter()
-        if (
-            _conversion_cache.get("inventory") is not inventory
-            or _conversion_cache.get("preserve_fk") != preserve_fk
-            or _conversion_cache.get("converter") is not schema_converter
-        ):
-            _conversion_cache["inventory"] = inventory
-            _conversion_cache["preserve_fk"] = preserve_fk
-            _conversion_cache["converter"] = schema_converter
-            _conversion_cache["result"] = schema_converter.convert(
-                inventory,
-                SchemaConvertOptions(preserve_foreign_keys=preserve_fk),
-            )
-        return _conversion_cache["result"]  # type: ignore[return-value]
+    def _conversion(
+        inventory: SourceInventory, preserve_foreign_keys: Optional[bool] = None
+    ) -> SchemaConversionResult:
+        """The session's conversion of ``inventory``, under the foreign-key toggle unless the
+        caller says otherwise. Converted once per inventory and live source engine (an
+        INJECTED converter, for tests, always wins), and shared with the later steps."""
+        return conv_state.conversion_memo.conversion(
+            inventory,
+            _source_type(),
+            preserve_foreign_keys=(
+                conv_state.preserve_foreign_keys
+                if preserve_foreign_keys is None
+                else preserve_foreign_keys
+            ),
+            converter=converter,
+        )
 
     def _prepare_apply() -> Optional[tuple[SchemaApplier, ApplyMode, bool]]:
         """Validate apply preconditions and return (applier, mode, confirmed).
@@ -2048,9 +2021,7 @@ def build_schema_conversion_screen(
             return []
         try:
             conversions = applied_table_conversions(
-                _schema_converter().convert(
-                    inventory, SchemaConvertOptions(preserve_foreign_keys=True)
-                ),
+                _conversion(inventory, preserve_foreign_keys=True),
                 conv_state.edited_target_ddls,
                 preserve_foreign_keys=True,
             )
@@ -2145,13 +2116,7 @@ def build_schema_conversion_screen(
             return
         try:
             conversions = applied_table_conversions(
-                # Converted here rather than through the render memo: that memo is keyed on
-                # the live toggle, so asking it for the preserved view would evict and
-                # re-fill it on every apply. One conversion per confirmed REPLACE is
-                # negligible beside the apply.
-                _schema_converter().convert(
-                    inventory, SchemaConvertOptions(preserve_foreign_keys=True)
-                ),
+                _conversion(inventory, preserve_foreign_keys=True),
                 conv_state.edited_target_ddls,
                 preserve_foreign_keys=True,
             )
@@ -3326,6 +3291,11 @@ def build_schema_conversion_screen(
                 )
                 return
 
+            if render_conversion_wait(
+                ui, refresh, conv_state, inventory, _source_type(), converter
+            ):
+                return
+
             # "Skip conversion" path: when the target schema is already prepared
             # (conversion applied in a prior session or out of band), the user
             # can skip this step. Marking it Done unlocks Data Migration (which is
@@ -3403,18 +3373,8 @@ def build_schema_conversion_screen(
                     icon="skip_next",
                 ).props("outline")
 
-            # Defer the (possibly expensive) deterministic conversion until it
-            # is actually needed: opening the page shows only the object
-            # browser. The conversion runs when the user clicks "Generate DDL
-            # for selected" (preview) or when its index renames are needed (the
-            # target existence check, a conversion chat's "Use as target DDL").
-            # Memoized so one render computes it at most once.
-            conversion_cache: dict[str, SchemaConversionResult] = {}
-
             def get_conversion() -> SchemaConversionResult:
-                if "result" not in conversion_cache:
-                    conversion_cache["result"] = _conversion(inventory)
-                return conversion_cache["result"]
+                return _conversion(inventory)
 
             eval_result = eval_state.result
             # A catalog read from a DIFFERENT cluster must not be browsed as if it were
@@ -4744,8 +4704,8 @@ def _render_browser_and_preview(
 
     def on_toggle_preserve_fk(value: object) -> None:
         # Aurora DSQL enforces FKs; toggling this changes whether the conversion
-        # (and Full Load) re-creates them. The base conversion is memoized on the
-        # flag, so a refresh recomputes the preview with/without the FK DDL.
+        # (and Full Load) re-creates them. A refresh shows the preview with or
+        # without the FK DDL.
         conv_state.preserve_foreign_keys = bool(value)
         refresh()
 
