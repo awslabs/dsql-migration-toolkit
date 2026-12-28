@@ -27,6 +27,7 @@ from dsql_migrator.core.converter import (
     SchemaConvertOptions,
 )
 from dsql_migrator.core.ddl_text import (
+    composite_leading_from_ddl,
     identity_from_ddl,
     primary_key_strategy_from_ddl,
     script_column_types,
@@ -557,8 +558,10 @@ _MANY = 30
 
 def _many_tables(scope: str) -> "list[TableDef]":
     """A key that ``_MANY`` tables reference; ``scope`` keeps their conversions out of the
-    caches of another test."""
+    caches of another test. ``tenant_id`` and ``region_id`` can lead a composite key."""
     users = _keyed(f"{scope}.users", "bigint unsigned")
+    users.columns += [ColumnDef(name=c, mysql_type="bigint", nullable=False)
+                      for c in ("tenant_id", "region_id")]
     return [users] + [
         _keyed(f"{scope}.t{i}", "int", ("user_id", "bigint unsigned", f"{scope}.users"))
         for i in range(_MANY)
@@ -626,6 +629,53 @@ def test_a_key_with_many_references_is_converted_in_a_worker(monkeypatch) -> Non
     read_as_the_screen_does()
     assert on_loop.count(True) <= 1 < on_loop.count(False)
     assert _mismatches(_applied(state, tables), tables) == []
+
+
+@pytest.mark.parametrize("control", ["keep", "composite", "leading column", "align"])
+def test_every_control_of_a_key_with_many_references_returns_its_worker(
+    monkeypatch, control
+) -> None:
+    """The page awaits only what the handler returns: with nothing returned the click does
+    nothing, and says nothing."""
+    import asyncio
+    import inspect
+
+    tables = _many_tables(f"control_{control.replace(' ', '_')}")
+    users, child = tables[0], tables[1].name
+    composite = PrimaryKeyStrategy.COMPOSITE_KEY
+    state = SchemaConversionState()
+    if control == "leading column":
+        _choose(state, composite, table=users, tables=tables, leading="tenant_id")
+    else:
+        _choose(state, IDENTITY, table=users, tables=tables)
+    if control == "align":  # an earlier version changed only the key's own table
+        state.edited_target_ddls = {users.name: state.get_edited_target_ddl(users.name)}
+    before = dict(state.edited_target_ddls)
+    refreshed: list = []
+    ui = _render(state, users, tables=tables, refresh=lambda: refreshed.append(True))
+    ran, _on_loop = _worker(monkeypatch)
+
+    click = {
+        "keep": lambda: ui.tile_clicks[_tile(users, KEEP)](),
+        "composite": lambda: ui.tile_clicks[_tile(users, composite)](),
+        "leading column": lambda: ui.select_el.on_change(_event("region_id")),
+        "align": lambda: ui.buttons["Change to bigint"](),
+    }[control]()
+    assert inspect.isawaitable(click)
+    assert state.edited_target_ddls == before and not refreshed
+    asyncio.run(click)
+    assert ran == ["_warm_key_change"] and refreshed == [True] and not ui.open
+    stored = state.get_edited_target_ddl(users.name)
+    if control == "align":
+        assert stored == before[users.name]
+        assert _types(state.get_edited_target_ddl(child))["user_id"] == "bigint"
+        return
+    assert child not in state.edited_target_ddls  # numeric again, as its key is
+    if control == "keep":
+        assert stored is None
+    else:
+        leading = "region_id" if control == "leading column" else "tenant_id"
+        assert composite_leading_from_ddl(users, stored) == leading
 
 
 def test_a_few_references_are_converted_at_once(monkeypatch) -> None:
@@ -1107,7 +1157,7 @@ def _conversion_screen(monkeypatch, tables):
             return self._El(self)
 
     fake = types.ModuleType("nicegui")
-    fake.run = SimpleNamespace()
+    fake.run, fake.context = SimpleNamespace(), SimpleNamespace(client=nullcontext())
     monkeypatch.setitem(sys.modules, "nicegui", fake)
     sessions, evals, convs = SessionStore(), EvaluationStore(), sc.SchemaConversionStore()
     session = sessions.get_or_create("s1")
@@ -1152,3 +1202,23 @@ def test_only_the_users_own_edit_shows_as_edited_and_reset_realigns(monkeypatch)
     reset.click()
     # The key is back at its default (kept), and so are the columns that reference it.
     assert state.edited_target_ddls == {}
+
+
+def test_reset_of_a_key_with_many_references_returns_its_worker(monkeypatch) -> None:
+    import asyncio
+    import inspect
+
+    tables = _many_tables("reset")
+    users = tables[0]
+    state, render = _conversion_screen(monkeypatch, tables)
+    _choose(state, IDENTITY, table=users, tables=tables)
+    state.set_edited_target_ddl(
+        users.name, state.get_edited_target_ddl(users.name) + "\n-- mine")
+    before = dict(state.edited_target_ddls)
+    assert len(before) == _MANY + 1
+    (reset,) = _buttons(render(), "Reset to generated")
+    ran, _on_loop = _worker(monkeypatch)
+    click = reset.click()
+    assert inspect.isawaitable(click) and state.edited_target_ddls == before
+    asyncio.run(click)
+    assert ran == ["_warm_key_change"] and state.edited_target_ddls == {}
