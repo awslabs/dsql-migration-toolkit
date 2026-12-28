@@ -40,6 +40,8 @@ class CdcSource(NamedTuple):
     host: str
     port: Optional[int]
     database: str = ""
+    # A stack's only: the secret its connector logs in with (the name, never a value).
+    secret: str = ""
 
     @property
     def label(self) -> str:
@@ -93,6 +95,7 @@ def cdc_stack_source(stack_params: "Optional[Mapping[str, str]]") -> Optional[Cd
         host=host,
         port=_port(params.get("SourceDbPort")),
         database=str(params.get("PgDatabaseName") or "").strip(),
+        secret=str(params.get("SourceSecretName") or "").strip(),
     )
 
 

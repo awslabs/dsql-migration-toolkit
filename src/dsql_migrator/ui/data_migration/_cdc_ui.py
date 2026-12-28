@@ -47,6 +47,7 @@ from typing import (
     Sequence,
 )
 
+from dsql_migrator.config import SecretValue
 from dsql_migrator.core.cdc import (
     CDC_NETWORK_TYPE_REDEPLOY,
     CDC_NETWORK_TYPE_REMEDY,
@@ -9885,6 +9886,9 @@ def _start_cdc_deploy(
     # its deploy, and nothing this Start sends changes them. Judged again by the job, on a
     # fresh describe, against the source every parameter below is built for.
     _start_source_config = getattr(session, "source_config", None)
+    # Its credentials with it, for the refresh of the connector's secret: a session that
+    # reconnects to another source while the job runs must not change what this job writes.
+    _start_login = _CdcSourceLogin.of(session)
     _source_block = own_cdc_source_block(migration_state, session)
     if _source_block is not None:
         render_notice(ui, tone="error", header=_source_block.header, body=_source_block.body)
@@ -10669,7 +10673,12 @@ def _start_cdc_deploy(
         # The exclusion-set staleness checks BEFORE anything changes (the overlay below
         # ALTERs the target and writes the ledger): judged against a fresh describe here,
         # and again by run_cdc_start against its own.
-        from dsql_migrator.core.cdc import apply_column_exclude_chooser, column_exclude_seen_refusal
+        from dsql_migrator.core.cdc import (
+            UNSEEDED_START_HEADER,
+            apply_column_exclude_chooser,
+            column_exclude_seen_refusal,
+            unseeded_start_refusal,
+        )
 
         _describe = getattr(deployer, "describe_stack_or_none", None)
         _pre = _describe(stack_name) if callable(_describe) else None
@@ -10684,6 +10693,13 @@ def _start_cdc_deploy(
             raise _start_refusal(
                 migration_state,
                 ("error", "", _source_block.header, _source_block.body),
+                getattr(handle, "job_id", None),
+            )
+        _unseeded = unseeded_start_refusal(seed_mode, stack_name, _pre_params)
+        if _unseeded:
+            raise _start_refusal(
+                migration_state,
+                ("error", "", UNSEEDED_START_HEADER, _unseeded),
                 getattr(handle, "job_id", None),
             )
         _seen_refusal = column_exclude_seen_refusal(params, _pre_params)
@@ -10708,6 +10724,19 @@ def _start_cdc_deploy(
         _apply_start_cdc_overlay(handle, **_overlay_plan)
         if getattr(handle, "cancelled", False):
             return
+        # The connector logs in with the secret Deploy wrote, not with this session's
+        # credentials: bring the tool's own secret up to date before the connector reads it.
+        _secret_note = _refresh_cdc_source_secret(
+            _start_login, stack_name=stack_name,
+            deployed_secret=(_pre_params or {}).get("SourceSecretName"),
+            aws_profile=aws_profile, region=region,
+        )
+        if _secret_note is not None:
+            _secret_status, _secret_text = _secret_note
+            migration_state.append_cdc_deploy_log(datetime.now(timezone.utc), _secret_text)
+            _log_cdc_event(
+                "CDC source secret", status=_secret_status, detail=_secret_text
+            )
         # SeedMode is derived ENGINE-AWARE above (FIX 4): a PostgreSQL source forces
         # "external" (its stack is always SeedMode=External) so the in-process Kafka prep
         # runs; MySQL keeps the host config ("Host is the mode": the in-VPC EC2 host sets
@@ -10717,22 +10746,10 @@ def _start_cdc_deploy(
         migration_state.note_cdc_offered_seed(seed)
         from dsql_migrator.core.cdc_deployer import history_missing_after_failure
 
-        # MySQL: a failed connector create is diagnosed from its worker log, read with the
-        # APP's identity (TaskRole / instance role, which may read the connector log
-        # group) before the deployer's -- on Fargate and EC2 the deployer acts as
-        # CdcDeployRole, which cannot, and the Start then showed only the CloudFormation
-        # status. PostgreSQL keeps today's exact call.
-        _log_kwargs: dict = {}
-        if not _is_pg_start:
-            from dsql_migrator.core.msk_connect_controller import (
-                build_msk_connect_controller,
-            )
+        from dsql_migrator.core.msk_connect_controller import build_msk_connect_controller
 
-            _log_kwargs["log_tail"] = build_msk_connect_controller(
-                region, aws_profile=aws_profile
-            ).connector_log_tail
-            # G20: MySQL only, like log_tail -- a PostgreSQL Start's call is unchanged.
-            _log_kwargs["start_gtid_mode"] = _start_gtid_mode
+        # G20: MySQL only.
+        _mysql_kwargs = {} if _is_pg_start else {"start_gtid_mode": _start_gtid_mode}
         try:
             run_cdc_start(
                 handle,
@@ -10760,7 +10777,15 @@ def _start_cdc_deploy(
                     else None
                 ),
                 pg_source_password=getattr(session, "source_password", None),
-                **_log_kwargs,
+                # A failed connector create is diagnosed from its worker log, read with the
+                # APP's identity (TaskRole / instance role, which may read the connector log
+                # group) before the deployer's -- on Fargate and EC2 the deployer acts as
+                # CdcDeployRole, which cannot, and the Start then showed only the
+                # CloudFormation status.
+                log_tail=build_msk_connect_controller(
+                    region, aws_profile=aws_profile
+                ).connector_log_tail,
+                **_mysql_kwargs,
             )
         except CdcDeployError as exc:
             # A schema_only RESUME that found this stack's schema history missing or
@@ -10918,6 +10943,97 @@ def _resolve_cdc_source_secret(
             error=f"Could not create the CDC source secret: {exc}",
             error_type="negative",
         )
+
+
+class _CdcSourceLogin(NamedTuple):
+    """How a session is logged in to its source, taken when Start CDC is clicked. In memory
+    only; the password stays masked (Property 7)."""
+
+    username: str
+    password: Optional[SecretValue]
+    verified: bool
+    secret_id: str
+
+    @classmethod
+    def of(cls, session) -> "_CdcSourceLogin":
+        config = getattr(session, "source_config", None)
+        return cls(
+            username=(getattr(config, "username", None) or "").strip(),
+            password=getattr(session, "source_password", None),
+            verified=bool(getattr(session, "source_verified", False)),
+            secret_id=getattr(session, "source_secret_id", None) or "",
+        )
+
+
+def _refresh_cdc_source_secret(
+    login: _CdcSourceLogin, *, stack_name: str, deployed_secret: Optional[str],
+    aws_profile, region,
+) -> "Optional[tuple[ActivityStatus, str]]":
+    """Write the session's source user and password to the secret the connector reads, when
+    that is the tool's own secret for this stack. BLOCKING; never raises.
+
+    Only for a username/password login that passed its connection test. Nothing is written to
+    a secret the tool did not create, and a session without a password (restored after an app
+    restart) leaves the stored one as it is. Returns ``(status, what happened and what to
+    do)`` for the deploy log and the activity log, or ``None`` when there is nothing to say.
+    Names the secret, never a value (Property 7)."""
+    from dsql_migrator.core.secrets import (
+        SecretProvisionError,
+        cdc_source_secret_name,
+        extract_secret_name,
+        update_source_secret,
+    )
+
+    if not deployed_secret:
+        return None
+    if login.secret_id:
+        connected = extract_secret_name(login.secret_id)
+        if connected == deployed_secret:
+            return None
+        return ActivityStatus.WARNING, (
+            f"The source connector reads the user and password from the secret "
+            f"'{deployed_secret}', which was set when the CDC infrastructure was deployed. "
+            f"This session is connected with the secret '{connected}'. If '{deployed_secret}' "
+            "no longer holds a valid user and password, correct it in AWS Secrets Manager, "
+            "then choose Stop CDC and Start CDC."
+        )
+    if (
+        deployed_secret != cdc_source_secret_name(stack_name)
+        or login.password is None
+        or not login.username
+    ):
+        return None
+    keeps = (
+        f"CDC uses the user and password that the secret '{deployed_secret}' already holds. "
+        "If they changed after the CDC infrastructure was deployed, "
+    )
+    if not login.verified:
+        return ActivityStatus.WARNING, (
+            "This session's source connection has not passed its test since it last changed, so "
+            f"its user and password were not saved for CDC. {keeps}test the source connection "
+            "on the Connect step, then choose Stop CDC and Start CDC."
+        )
+    try:
+        updated = update_source_secret(
+            stack_name=stack_name, username=login.username, password=login.password.reveal(),
+            aws_profile=aws_profile, region=region,
+        )
+    except SecretProvisionError as exc:
+        return ActivityStatus.WARNING, (
+            f"{str(exc).rstrip('.')}. {keeps}correct the secret in AWS Secrets Manager, or "
+            "allow this tool to update it, then choose Stop CDC and Start CDC."
+        )
+    if not updated:
+        return ActivityStatus.WARNING, (
+            f"The secret '{deployed_secret}' does not exist any more, and the source connector "
+            "can read only that secret. If the connector fails, choose Delete CDC "
+            "infrastructure, deploy it again, then Start CDC."
+        )
+    return ActivityStatus.INFO, (
+        f"Saved the source user and password of this session in the secret "
+        f"'{deployed_secret}'. The source connector logs in with them when it starts."
+    )
+
 
 async def _start_cdc_infra_deploy(
     ui, migration_state, job_manager, refresh, *, inventory=None, session=None

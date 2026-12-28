@@ -80,6 +80,7 @@ from dsql_migrator.core.cdc import (
     rekey_parameter_size_refusal,
     rekey_routing_log_lines,
     topic_name_refusal,
+    unseeded_start_refusal,
 )
 from dsql_migrator.core.cdc_coords import gtid_set_summary, normalize_gtid_set
 from dsql_migrator.core.models import (
@@ -299,6 +300,7 @@ from dsql_migrator.core.cdc_connector_diagnosis import (  # noqa: F401
     diagnose_connector_log,
     history_missing_after_failure,
     is_schema_history_failure,
+    name_source_secret,
     _ANONYMOUS_GTID_GUIDANCE,
     _ANONYMOUS_GTID_NEEDLE,
     _CAUSED_BY_RE,
@@ -318,6 +320,9 @@ from dsql_migrator.core.cdc_connector_diagnosis import (  # noqa: F401
     _QUOTA_REDEPLOY_COST,
     _SECRET_IN_LOG_RE,
     _SECRET_QUOTED_IN_LOG_RE,
+    _SLOT_NEEDLE,
+    _SOURCE_LOGIN_REMEDY,
+    _SOURCE_SECRET,
     _SQL_LITERAL_PREFIX_RE,
     _STACK_FRAME_RE,
     _TASK_RUN_BOUNDARY_RE,
@@ -338,6 +343,7 @@ from dsql_migrator.core.cdc_connector_diagnosis import (  # noqa: F401
     _null_required_field_name,
     _prose_apostrophe,
     _sanitized_log_line,
+    _without_quiet_lines,
 )
 
 _PARTITION_QUOTA_GUIDANCE = (
@@ -416,7 +422,7 @@ def _read_connector_log(
 ) -> str:
     """A connector's worker-log tail, read with ``log_tail`` first, then the deployer's.
 
-    ``log_tail`` is the app's own reader (MySQL Start CDC passes the MSK Connect
+    ``log_tail`` is the app's own reader (Start CDC passes the MSK Connect
     controller's): on Fargate and EC2 the deployer acts as CdcDeployRole, which cannot read
     the connector log group, while the app's own identity can. A reader that raises, or
     returns nothing, falls back to the deployer's (``""`` when neither reads anything).
@@ -447,6 +453,7 @@ _CONNECTOR_RESOURCE_INDEX = {
     "DebeziumSourceConnector": 0,
     "PostgresSourceConnector": 0,
     "DsqlSinkConnector": 1,
+    "DsqlSinkConnectorExternal": 1,
 }
 
 
@@ -630,7 +637,7 @@ def _wait_stack_settles(
     re-raises here before the per-connector RUNNING-waits (which diagnose on real
     names) are ever reached.
 
-    ``log_tail`` (MySQL Start CDC: the app's own log reader, see
+    ``log_tail`` (Start CDC: the app's own log reader, see
     :func:`_read_connector_log`) also records which resources the stack events report
     FAILED, and the rollback message then reads only the failed connectors' logs written
     since ``since`` (this Start), repeats a failed connector's last error line when no
@@ -1323,7 +1330,7 @@ def run_cdc_start(
     # restored session legitimately has none.
     pg_source_config: Optional[SourceConnectionConfig] = None,
     pg_source_password: Optional[object] = None,
-    # The app's own connector-log reader (MySQL Start CDC passes the MSK Connect
+    # The app's own connector-log reader (Start CDC passes the MSK Connect
     # controller's), read before the deployer's: see _read_connector_log.
     log_tail: Optional[ConnectorLogReader] = None,
     # MySQL only: the source gtid_mode this Start's GTID check read (G20), recorded on the
@@ -1404,11 +1411,16 @@ def run_cdc_start(
         handle, stages=CDC_START_STAGES, on_log=on_log, sleep=sleep
     )
     src_name, sink_name = cdc_expected_connector_names(stack_name)
+    source_secret: Optional[str] = None
     try:
         # 1. discover (raises if absent/unstable/placeholder)
         driver.stage("discover_stack", "IN_PROGRESS")
         driver.log(f"Discovering cdc-stack '{stack_name}'…")
         discovery = deployer.discover_stack(stack_name)
+        source_secret = (discovery.current_parameters or {}).get("SourceSecretName")
+        _unseeded = unseeded_start_refusal(seed_mode, stack_name, discovery.current_parameters)
+        if _unseeded:
+            raise CdcDeployError(_unseeded)
         # The UI judged the exclusion set against the stack value its last probe read; a
         # LIVE value that differs means another session started or redeployed the stack
         # since, and sending this session's set could change capture mid-stream.
@@ -1721,6 +1733,7 @@ def run_cdc_start(
         driver.log("CDC pipeline is running.")
         driver.stage("pipeline_running", "DONE")
     except CdcDeployError as exc:
+        exc.args = (name_source_secret(str(exc), source_secret),)
         driver.fail(exc)
         raise
 

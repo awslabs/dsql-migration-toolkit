@@ -26,7 +26,7 @@ the ones its readers reach through ``dsql_migrator.ui.data_migration``.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Mapping, Optional, Sequence
@@ -2312,8 +2312,9 @@ def _read_connector_diagnoses(migration_state, controller, statuses, health, *, 
         return
     import time as _time
 
-    from dsql_migrator.core.cdc_deployer import diagnose_connector_log
+    from dsql_migrator.core.cdc_deployer import diagnose_connector_log, name_source_secret
 
+    secret = getattr(getattr(migration_state, "cdc_deployed_source", None), "secret", "")
     when = _time.monotonic() if now is None else now
     for status in statuses or []:
         name = getattr(status, "name", None)
@@ -2334,7 +2335,8 @@ def _read_connector_diagnoses(migration_state, controller, statuses, health, *, 
         )
         del tail
         if diagnosis is not None:
-            record(name, diagnosis, epoch=epoch)
+            guidance = name_source_secret(diagnosis.guidance, secret)
+            record(name, replace(diagnosis, guidance=guidance), epoch=epoch)
 
 
 def _settle_cdc_connector_diagnoses(migration_state, adjusted, health) -> None:

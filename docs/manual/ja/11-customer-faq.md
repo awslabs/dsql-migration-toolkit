@@ -506,6 +506,14 @@ CDC で使う正確なアクションは、[`deploy/cloudformation.yaml`](../../
 
 ソースのパスワードを直接入力した場合だけの説明です。CDC のコネクタは、パスワードを Secrets Manager から読み取ります。そのため、**Deploy CDC infrastructure** がパスワードをシークレット `mysql-dsql-migrator/cdc/<CDC スタック名>/source` に保存します。**Delete CDC infrastructure** は、このシークレットの削除をスケジュールします。
 
+後でソースのユーザーやパスワードを変更した場合は、次の手順を実行します。
+
+1. Connect ステップで、新しいユーザー名とパスワードを使ってソースの接続をテストします。
+2. CDC が実行中の場合は、**Stop CDC** を選択します。
+3. **Start CDC** を選択します。コネクタが起動する前に、ユーザー名とパスワードがシークレットに保存されます。
+
+**Start CDC** は、いつも接続中のユーザーを保存します。CDC 用のユーザーで接続してから選択してください。
+
 シークレットは、AWS マネージドキー `aws/secretsmanager` で暗号化されます。これで十分な場合は、次の質問に進んでください。
 
 代わりに自分の KMS キーを使う場合は、最初の **Deploy CDC infrastructure** の前に、`DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID` にキー ID、ARN、エイリアスのいずれかを設定します。この設定が適用されるのは、シークレットを新しく作成するときだけです。

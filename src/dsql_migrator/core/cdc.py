@@ -619,6 +619,38 @@ def cdc_start_seed_mode(source_type: SourceType, host_seed_mode: str) -> str:
     return host_seed_mode
 
 
+UNSEEDED_START_HEADER = "This deployment of the tool cannot start this CDC stack"
+
+
+def unseeded_start_refusal(
+    seed_mode: str, stack_name: str, current_parameters: "Optional[Mapping[str, object]]"
+) -> Optional[str]:
+    """Why a first Start CDC with ``seed_mode`` would leave the start position and the CDC
+    topics to nobody, or ``None``. Pure.
+
+    A MySQL stack created ``SeedMode=External`` (the single EC2 host) has no seeder Lambda:
+    the app that starts it prepares Kafka itself. A Fargate or local app leaves that to the
+    Lambda, so neither happens, and the source connector fails minutes later. A Start does not
+    switch the mode: both sink variants use one connector name. A stack that was started
+    before has its topics and position, so any deployment may start it again.
+    """
+    params = current_parameters or {}
+    if (
+        seed_mode == "external"
+        or str(params.get("SeedMode") or "") != "External"
+        or str(params.get("EngineType") or "mysql") != "mysql"
+        or cdc_stack_params_started(params)
+    ):
+        return None
+    return (
+        f"'{stack_name}' was deployed by the tool on an EC2 host. For such a stack, the tool on "
+        "that host prepares the CDC topics and the start position itself, and this deployment "
+        "of the tool cannot. No connectors were created. Start CDC from the EC2 host that "
+        "deployed it. Or choose Delete CDC infrastructure on the CDC step, deploy it again "
+        "from here, and then Start CDC."
+    )
+
+
 def classify_schema_drift(
     error_code: Optional[str], message: Optional[str] = None
 ) -> Optional[SchemaDriftKind]:

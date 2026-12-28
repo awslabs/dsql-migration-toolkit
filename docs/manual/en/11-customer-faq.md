@@ -663,6 +663,16 @@ Secrets Manager, so **Deploy CDC infrastructure** stores it in the secret
 `mysql-dsql-migrator/cdc/<CDC stack name>/source`. **Delete CDC infrastructure** schedules
 that secret for deletion.
 
+If the source user or password changes later:
+
+1. On the Connect step, test the source connection with the new user name and password.
+2. If CDC is running, choose **Stop CDC**.
+3. Choose **Start CDC**. It saves the user name and password in the secret before the connector
+   starts.
+
+**Start CDC** always saves the user you are connected with, so connect as the CDC user before you
+choose it.
+
 The secret is encrypted with the AWS managed key `aws/secretsmanager`. If that is enough for you,
 go to the next question.
 

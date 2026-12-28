@@ -629,6 +629,14 @@ CDC 권한은 다음 리소스를 만들고, 업데이트하고, 삭제하는 �
 `mysql-dsql-migrator/cdc/<CDC 스택 이름>/source`에 저장합니다. **Delete CDC infrastructure**는 이 시크릿의
 삭제를 예약합니다.
 
+나중에 소스 사용자나 비밀번호가 바뀌면 다음과 같이 하세요.
+
+1. Connect 단계에서 새 사용자 이름과 비밀번호로 소스 연결을 테스트합니다.
+2. CDC가 실행 중이면 **Stop CDC**를 선택합니다.
+3. **Start CDC**를 선택합니다. 커넥터가 시작되기 전에 사용자 이름과 비밀번호가 시크릿에 저장됩니다.
+
+**Start CDC**는 항상 현재 연결된 사용자를 저장합니다. 따라서 CDC용 사용자로 연결한 다음 선택하세요.
+
 시크릿은 AWS 관리형 키 `aws/secretsmanager`로 암호화됩니다. 이것으로 충분하면 다음 질문으로 넘어가세요.
 
 자신의 KMS 키를 쓰려면 첫 **Deploy CDC infrastructure** 전에 `DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID`를 그

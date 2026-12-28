@@ -34958,7 +34958,9 @@ def test_g19_a_stack_whose_connectors_exist_is_not_checked(monkeypatch) -> None:
     assert run["gtid_reads"] == []
 
 
-def test_g19_a_postgres_start_is_unchanged(monkeypatch) -> None:
+def test_g19_a_postgres_start_reads_no_gtid(monkeypatch) -> None:
+    # It was pinned without a log_tail too, as the scope of the MySQL GTID work; the failed
+    # connector's log is now read with the app's identity for both engines (next test).
     from dsql_migrator.core.models import SourceType
 
     run = _run_start_cdc_capture(
@@ -34966,15 +34968,15 @@ def test_g19_a_postgres_start_is_unchanged(monkeypatch) -> None:
     )
     assert run["submitted"]
     assert run["gtid_reads"] == []
-    assert "log_tail" not in run["kwargs"]
     assert sorted(run["kwargs"]) == sorted([
         "stack_name", "params", "deployer", "on_log", "watermark", "seed_origin",
-        "template_body", "seed_mode", "pg_source_config", "pg_source_password",
+        "template_body", "seed_mode", "pg_source_config", "pg_source_password", "log_tail",
     ])
 
 
-def test_g19_a_mysql_start_reads_a_failed_connector_log_with_the_app_identity(
-    monkeypatch,
+@pytest.mark.parametrize("engine", ["mysql", "postgres"])
+def test_a_start_reads_a_failed_connector_log_with_the_app_identity(
+    monkeypatch, engine,
 ) -> None:
     from types import SimpleNamespace
 
@@ -34989,8 +34991,8 @@ def test_g19_a_mysql_start_reads_a_failed_connector_log_with_the_app_identity(
 
     monkeypatch.setattr(_mcc, "build_msk_connect_controller", _build)
     run = _run_start_cdc_capture(
-        monkeypatch, source_type=SourceType.MYSQL, start_mode="manual",
-        manual_binlog=_MANUAL,
+        monkeypatch, source_type=SourceType(engine),
+        **({"start_mode": "manual", "manual_binlog": _MANUAL} if engine == "mysql" else {}),
     )
     reader = run["kwargs"]["log_tail"]
     assert callable(reader) and reader("s", "c") == "tail s c"
